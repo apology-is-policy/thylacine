@@ -3,10 +3,10 @@ id: lock-cons-tx
 type: lock
 title: "g_cons_tx.lock — the console transmit ring"
 kind: spin (irqsave)
-guards: "the transmit ring and its indices, the armed flag, the writer-role flag, the drop and room-wait counters, and registration on the role wait list"
+guards: "the transmit ring and its indices, the armed flag, the writer-role flag, the room kept for a line of the kernel's, the counts of what left the ring, of drops and of room-waits, and registration on the role wait list"
 orders-before: [lock-poll-list]
 created: 2026-08-02
-updated: 2026-08-02
+updated: 2026-12-27
 ---
 ## Discipline
 

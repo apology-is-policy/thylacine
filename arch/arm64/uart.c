@@ -143,6 +143,30 @@ static void uart_imsc_update(uint32_t set, uint32_t clear) {
 // storm. Stalling therefore forces TXIM off first, then gates the arm.
 static bool g_uart_tx_test_stalled;   // relaxed-atomic: read in IRQ + process context
 
+#ifdef KERNEL_TESTS
+// The slow wire of uart_test_tx_sink. What it takes is written under the ring's lock.
+static uint32_t g_uart_tx_sink;                   // bytes that it takes in a wait; 0: it is not there
+static uint32_t g_uart_tx_sink_room;              // and still takes in this one
+static void (*g_uart_tx_sink_behind)(void);
+static uint8_t  g_uart_tx_sunk_last[UART_TEST_TX_SUNK];
+static uint32_t g_uart_tx_sunk;                   // all that it has taken
+#endif
+
+// Whether a stalled line takes this byte all the same.
+static bool uart_tx_stalled_takes(char c) {
+#ifdef KERNEL_TESTS
+    const uint32_t room = __atomic_load_n(&g_uart_tx_sink_room, __ATOMIC_RELAXED);
+    if (!room) return false;
+    __atomic_store_n(&g_uart_tx_sink_room, room - 1u, __ATOMIC_RELAXED);
+    const uint32_t at = __atomic_fetch_add(&g_uart_tx_sunk, 1u, __ATOMIC_RELAXED);
+    g_uart_tx_sunk_last[at % UART_TEST_TX_SUNK] = (uint8_t)c;
+    return true;
+#else
+    (void)c;
+    return false;
+#endif
+}
+
 // #75 / P1-F. Arm or disarm the PL011 TX interrupt. Called by the cons TX ring
 // (kernel/cons.c) under its ring lock, with the rule "TXIM armed iff the ring is
 // non-empty" evaluated in the same critical section -- so a drain that empties
@@ -169,7 +193,7 @@ void uart_tx_irq_clear(void) {
 // IRQ context (unlike uart_putc, whose bounded TXFF spin is #67's compromise for
 // the direct path).
 bool uart_tx_try_putc(char c) {
-    if (__atomic_load_n(&g_uart_tx_test_stalled, __ATOMIC_RELAXED)) return false;
+    if (__atomic_load_n(&g_uart_tx_test_stalled, __ATOMIC_RELAXED)) return uart_tx_stalled_takes(c);
     uintptr_t base = pl011_base;
     if (mmio_read32(base, PL011_FR) & PL011_FR_TXFF) return false;
     mmio_write32(base, PL011_DR, (uint32_t)(unsigned char)c);
@@ -189,6 +213,7 @@ void uart_test_tx_stall(bool on) {
         __atomic_store_n(&g_uart_tx_test_stalled, true, __ATOMIC_RELAXED);
     } else {
         __atomic_store_n(&g_uart_tx_test_stalled, false, __ATOMIC_RELAXED);
+        g_uart_tx_sink = 0;
     }
 }
 
@@ -197,6 +222,20 @@ void uart_test_tx_stall(bool on) {
 // deadline per byte -- see cons_test_release_owned_state.
 bool uart_test_tx_stalled(void) {
     return __atomic_load_n(&g_uart_tx_test_stalled, __ATOMIC_RELAXED);
+}
+
+void uart_test_tx_sink(uint32_t a_wait, void (*behind)(void)) {
+    __atomic_store_n(&g_uart_tx_sunk, 0u, __ATOMIC_RELAXED);
+    g_uart_tx_sink_behind = behind;
+    g_uart_tx_sink = a_wait;
+}
+
+uint32_t uart_test_tx_sunk(uint8_t *out, uint32_t n) {
+    const uint32_t all = __atomic_load_n(&g_uart_tx_sunk, __ATOMIC_RELAXED);
+    if (n > UART_TEST_TX_SUNK) n = UART_TEST_TX_SUNK;
+    if (n > all) n = all;
+    for (uint32_t i = 0; i < n; i++) out[i] = g_uart_tx_sunk_last[(all - n + i) % UART_TEST_TX_SUNK];
+    return n;
 }
 
 static uint32_t g_uart_tx_waits_out;   // the waits of uart_tx_drain_sync that a stall ended
@@ -402,6 +441,12 @@ bool uart_tx_drain_sync(void) {
 #ifdef KERNEL_TESTS
     if (uart_test_tx_stalled()) {
         __atomic_fetch_add(&g_uart_tx_waits_out, 1u, __ATOMIC_RELAXED);
+        if (g_uart_tx_sink) {
+            __atomic_store_n(&g_uart_tx_sink_room, g_uart_tx_sink, __ATOMIC_RELAXED);
+            cons_tx_drain_from_irq();        // as the interrupt does while the FIFO empties
+            __atomic_store_n(&g_uart_tx_sink_room, 0u, __ATOMIC_RELAXED);
+            if (g_uart_tx_sink_behind) g_uart_tx_sink_behind();
+        }
         return false;
     }
 #endif

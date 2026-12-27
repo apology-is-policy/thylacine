@@ -30,9 +30,11 @@
 
 #define USER 1000u
 
-static u32 g_offs, g_reboots, g_unsent;
+static u32 g_offs, g_reboots, g_unsent, g_sent;
+static u8 g_wire[UART_TEST_TX_SUNK];                 // the last that a slow wire took before the power went
 static int fake_firmware(bool reboot) {
     g_unsent = cons_test_tx_ring_count();
+    g_sent = uart_test_tx_sunk(g_wire, sizeof g_wire);
     if (reboot) g_reboots++; else g_offs++;
     return -1;
 }
@@ -170,15 +172,22 @@ void test_power_words(void) {
         if (say(p, bad[i]) != -(long)T_E_INVAL) taken++;
     const bool quiet = g_offs == 0 && g_reboots == 0 && proc_sessions_end() == SESSIONS_OPEN;
 
-    // What a program wrote last lies in the ring when the word comes.
+    // What a program wrote last lies in the ring when the word comes, and the kernel's own lines
+    // go behind it there, each whole.
     static const u8 last[] = "power.words: the last line of a program\n";
+    static const u8 told[] = "program\npower: switching off\r\npower: the firmware refused\r\n";
+    static u8 ring[256];
+    (void)cons_kernel_flush();
     uart_test_tx_stall(true);
     (void)cons_output_write(last, (long)sizeof last - 1);
     const u32 waits = uart_test_tx_waits_out();
     const long unread = say(p, "off");
     const u32 waited = uart_test_tx_waits_out() - waits;
     const bool lies = g_unsent != 0;
+    const u32 held = cons_test_tx_ring_peek(ring, sizeof ring);
     uart_test_tx_stall(false);
+    u32 same = 0;
+    while (same < sizeof told - 1 && same < held && ring[held - 1 - same] == told[sizeof told - 2 - same]) same++;
     long off = say(p, "off");
     const bool sent = g_unsent == 0;
     long off_nl = say(p, "off\n");
@@ -194,11 +203,78 @@ void test_power_words(void) {
     TEST_ASSERT(quiet, "and does nothing");
     TEST_ASSERT(off == -(long)T_E_OPNOTSUPP && off_nl == off && unread == off, "off: the firmware's refusal is EOPNOTSUPP");
     TEST_ASSERT(lies && sent, "what was written before goes to the wire before the power goes");
+    TEST_EXPECT_EQ(same, (u32)sizeof told - 1, "the kernel's lines go behind it through the ring");
     TEST_EXPECT_EQ(waited, 2u, "a wire that nobody reads is waited for once for the ring and once for the last line");
     TEST_ASSERT(offs == 3 && stray == 0, "off asks the firmware to switch off, each time");
     TEST_ASSERT(re == -(long)T_E_OPNOTSUPP && re_nl == re, "reboot: likewise");
     TEST_EXPECT_EQ(reboots, 2u, "reboot asks it to start anew");
     TEST_ASSERT(still_open, "neither closes the sessions");
+}
+
+static u8 g_ahead[512];
+static void write_behind(void) { (void)cons_output_write(g_ahead, 16); }
+static void write_all_the_room(void) { (void)cons_output_write(g_ahead, 32); }
+static void take_20_ms(void) {
+    const u64 begun = timer_now_ns();
+    while (timer_now_ns() - begun < 20ull * 1000ull * 1000ull) {}
+}
+
+// The switch-off with `ahead` bytes in the ring and a wire that takes `a_wait` of them each time
+// that it is waited for. How many bytes went out behind the line, or -1 if it is not on the wire.
+static long off_on_a_slow_wire(const struct Proc *p, u32 ahead, u32 a_wait, void (*behind)(void), u32 *waits) {
+    static const u8 line[] = "power: switching off\r\n";
+    const u32 n = sizeof line - 1, cap = cons_test_tx_ring_capacity();
+    for (u32 i = 0; i < sizeof g_ahead; i++) g_ahead[i] = (u8)' ';
+    (void)cons_kernel_flush();
+    uart_test_tx_stall(true);
+    uart_test_tx_sink(a_wait, behind);
+    for (u32 left = ahead; left;) {
+        const u32 now = left < sizeof g_ahead ? left : (u32)sizeof g_ahead;
+        (void)cons_output_write(g_ahead, (long)now);
+        left -= now;
+    }
+    const bool there = cons_test_tx_ring_count() == ahead;
+    const u32 before = uart_test_tx_waits_out();
+    (void)say(p, "off");
+    *waits = uart_test_tx_waits_out() - before;
+    cons_test_tx_ring_free(cap, true);               // spaces, and the line of the refusal
+    uart_test_tx_stall(false);
+    for (long at = (long)g_sent - (long)n; there && at >= 0; at--) {
+        u32 same = 0;
+        while (same < n && g_wire[at + (long)same] == line[same]) same++;
+        if (same == n) return (long)g_sent - (long)n - at;
+    }
+    return -1;
+}
+
+// A wait for the wire runs out on one that is read too, since the ring fills the FIFO again.
+// Then the ring still goes out before the power goes, however full it was, and no longer than
+// for what lay in it: programs may write on. A wire that would take four seconds gets two.
+void test_power_slow_wire(void) {
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    as_driver(p);
+    power_firmware_for_test(fake_firmware);
+    u32 slow_waits, full_waits, busy_waits, flood_waits, late_waits;
+    const long slow = off_on_a_slow_wire(p, 200, 16, NULL, &slow_waits);
+    const u32 slow_left = g_unsent;
+    const long full = off_on_a_slow_wire(p, cons_test_tx_ring_capacity(), 1024, NULL, &full_waits);
+    const u32 full_left = g_unsent;
+    const long busy = off_on_a_slow_wire(p, 200, 16, write_behind, &busy_waits);
+    const long flood = off_on_a_slow_wire(p, cons_test_tx_ring_capacity(), 32, write_all_the_room, &flood_waits);
+    (void)off_on_a_slow_wire(p, 200, 1, take_20_ms, &late_waits);
+    const u32 late_left = g_unsent;
+    power_firmware_for_test(NULL);
+    p->state = PROC_STATE_ZOMBIE;
+    proc_free(p);
+
+    TEST_ASSERT(slow == 0 && slow_left == 0, "a slow wire has the line last, and all before it");
+    TEST_EXPECT_EQ(slow_waits, 222u / 16 + 1 + 1, "after as many waits as that takes, and the one for the last bytes");
+    TEST_ASSERT(full == 0 && full_left == 0, "a full ring is waited for, and the line goes through it");
+    TEST_ASSERT(busy >= 0 && busy < 32, "a wire that programs write to all the time has the line whole");
+    TEST_ASSERT(busy_waits < 20, "and what they write behind it is not waited for");
+    TEST_ASSERT(flood >= 0 && flood <= 32, "nor does a program that takes each byte of room keep the line out");
+    TEST_ASSERT(late_waits > 2 && late_waits <= 102 && late_left != 0, "the power goes after two seconds, whatever is left");
 }
 
 void test_power_right(void) {

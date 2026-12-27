@@ -326,6 +326,7 @@ struct p9_client {
     u64                  frames_rx;
     u64                  demux_owned;
     u64                  demux_orphan;
+    u32                  demux_orphan_told;     // of those, on the serial line
     u64                  demux_orphan_clunk;
     u64                  demux_orphan_flush;
     u64                  demux_orphan_late;
