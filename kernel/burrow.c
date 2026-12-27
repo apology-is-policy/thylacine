@@ -1803,23 +1803,10 @@ static int advise_admits_in(struct AddrSpace *as, u64 vaddr, u64 end, bool share
 }
 
 // Whether a leaf of `v` that is taken out may come back by itself: the next touch faults and
-// finds the page where it was. A device's window is its driver's, and goes whole; a weave or a
-// GPU buffer that another Proc lent is memory like any other.
+// finds the page where it was, a device's too, though its mapping is taken in one hold
+// (may_leave, vma.c). Code is given back by calls that have pieces of their own.
 static bool leaves_return(const struct Vma *v) {
-    if (!v->burrow || v->burrow->magic != VMO_MAGIC) return false;
-    switch (v->burrow->type) {
-    case BURROW_TYPE_ANON:
-    case BURROW_TYPE_ANON_LAZY:
-    case BURROW_TYPE_ANON_SHARED:
-    case BURROW_TYPE_FILE:
-    case BURROW_TYPE_WATERHOLE:
-        return true;
-    case BURROW_TYPE_DMA:
-    case BURROW_TYPE_HOSTMEM:
-        return (v->flags & VMA_FLAG_SHARED_IN) != 0;
-    default:
-        return false;
-    }
+    return v->burrow && v->burrow->magic == VMO_MAGIC && v->burrow->type != BURROW_TYPE_CODE;
 }
 
 // Where a piece of the work on [at, end) ends: SCHED_LOOP_STRIDE resident pages on, a
@@ -2529,10 +2516,10 @@ int burrow_share_into(struct Proc *dst, struct Burrow *v, u64 vaddr, u32 prot) {
     // detach tell "the survivor is somebody else, so I can no longer reach
     // these pages -- release my charge" from "my own other claim survives
     // (a Loom registered buffer), so keep it until that claim drops". Set
-    // AFTER the map succeeds: a failed share leaves no second Proc, so it
-    // must leave no reason to release either. Monotonic -- never cleared,
-    // because a sharer that walked away does not get the charge back if the
-    // consumer later unmaps.
+    // AFTER the map succeeds: a share refused here leaves no reason to
+    // release. Monotonic -- never cleared: the consumer's unmap does not
+    // clear it, nor does a share whose page tables are refused next
+    // (burrow_fill), which is one that ended at once.
     spin_lock(&v->lock);
     v->shared_out = true;
     spin_unlock(&v->lock);
@@ -2649,31 +2636,39 @@ static struct Vma *made_at_in(struct AddrSpace *as, const struct Burrow *v, u64 
     return m && m->burrow == v && m->vaddr_start == vaddr && m->vaddr_end - vaddr == length ? m : NULL;
 }
 
+// Takes the mapping that was made of `v` at `vaddr` out again, if it is there still. Called with
+// as->lock held, in a hold that knows of a piece of leaves in it at most; the lock is free after.
+static void made_goes(struct Proc *p, struct Burrow *v, u64 vaddr, u64 length) {
+    struct AddrSpace *as = p->as;
+    struct vma_gone gone = { 0 };
+    // The JIT's memory is not a range detach's to end.
+    if (made_at_in(as, v, vaddr, length) &&
+        (v->type == BURROW_TYPE_CODE
+             ? burrow_unmap(p, vaddr, length)
+             : vma_unmap_in(as, proc_resource_exempt(p), p, vaddr, length, &gone)) != 0)
+        extinction("burrow_fill: a half-built mapping would not go");
+    spin_unlock(&as->lock);
+    burrow_gone_end(as, &gone);
+}
+
 int burrow_fill(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length) {
     struct AddrSpace *as = p->as;
     const bool exempt = proc_resource_exempt(p);
     const u64 end = vaddr + length, piece = (u64)SCHED_LOOP_STRIDE * PAGE_SIZE;
     for (u64 at = vaddr; ; at += piece) {
-        // Asked again in each hold: nobody knows the address yet, but the lock was free.
+        // Asked again in each hold, for the lock was free: a sibling knows an address that the
+        // program chose, and may guess one that the kernel did.
         // The leaves carry the rights and the pages of the mapping that is there now, and one
         // that a sibling's protect left without rights has none.
         const struct Vma *m = made_at_in(as, v, vaddr, length);
         if (!m || !m->prot) break;
         if (!leaves_in(as, exempt, m, at, end - at > piece ? at + piece : end)) {
-            struct vma_gone gone = { 0 };
             // In the first hold it has a piece of leaves at most, and nobody else has seen it.
             if (at != vaddr) {
                 spin_unlock(&as->lock);
                 if (burrow_unmap_ahead(p, vaddr, length) != 0) return -(int)T_E_IO;
-                m = made_at_in(as, v, vaddr, length);
             }
-            // The JIT's memory is not a range detach's to end.
-            if (m && (v->type == BURROW_TYPE_CODE
-                      ? burrow_unmap(p, vaddr, length)
-                      : vma_unmap_in(as, exempt, p, vaddr, length, &gone)) != 0)
-                extinction("burrow_fill: a half-built mapping would not go");
-            spin_unlock(&as->lock);
-            burrow_gone_end(as, &gone);
+            made_goes(p, v, vaddr, length);
             return -(int)T_E_NOMEM;
         }
         if (end - at <= piece) break;
@@ -2681,6 +2676,16 @@ int burrow_fill(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length) {
     }
     spin_unlock(&as->lock);
     return 0;
+}
+
+int burrow_fill_private(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length) {
+    const int rc = burrow_commit(p, vaddr, length);
+    // Refused for what is there: a sibling has unmapped or protected some of it.
+    if (rc == -(int)T_E_INVAL) return 0;
+    if (rc != -(int)T_E_NOMEM) return rc;
+    if (burrow_unmap_ahead(p, vaddr, length) != 0) return -(int)T_E_IO;
+    made_goes(p, v, vaddr, length);
+    return rc;
 }
 
 // The key of the futex word at `va`: the memory and the offset in it when spaces

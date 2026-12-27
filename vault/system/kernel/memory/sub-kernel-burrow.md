@@ -9,7 +9,7 @@ guarded-by: [inv-i7, inv-i32, inv-i44]
 validated-by: [spec-burrow, spec-cow, spec-capacity, spec-payer, gate-smp]
 locks: [lock-burrow]
 created: 2026-08-02
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 ## Purpose
 
@@ -509,15 +509,24 @@ program. `burrow_fill(p, v, vaddr, length)` is called in the hold that made the 
 lock go. Its callers are the attach, `map_shared_for_proc`, `weft_map_claimed`, both Loom setups, the DMA,
 MMIO, BAR and host-memory maps, and the sealed code region. `burrow_pages_there` answers where a page is
 and with which MAIR index it is mapped, for these types; the fault path asks the same function, so a leaf
-that a protect or an unmap took out comes back as it was. Lazy memory, files and a code region that
+that a protect or an unmap took out comes back as it was. Lazy memory, read-only files and a code region that
 fills as it is written are not its business, nor is what exec maps.
+
+A file's writable private copy is lazy memory whose pages are all there (`mmap_eager_copy`), and it owes its tables like the
+others (S29-651: a loader at its limit was ended by its first store into a library's data). `burrow_fill_private` has them by
+`burrow_commit` and not by `burrow_fill`: such memory may be forked between two holds, which shares its pages, and a leaf put in
+after that has to copy the page and not to name it. It runs once what the copy replaced has gone, for it may wait for that. Refused, the
+copy goes the way it would after an unmap, in pieces, and its pages and nodes are refunded by that though the caller still has its
+reference; so the caller's own unwind is for a copy that was never mapped. `-T_E_INVAL` from the commit means that a sibling
+has unmapped or protected some of it, which came after the call.
 
 It works 256 leaves a hold and 128 to a wait (`mmu_install_user_run`, [[sub-kernel-mmu]]). Each hold looks the mapping up again and takes its pages and its rights from what it
 finds: the lock was free, and a sibling that guesses the address may have unmapped it
 (the rest is left out, and the call answers as if that had come after it) or put another
-mapping there. The caller keeps its reference to the Burrow meanwhile, so the address of `v` names it for certain, and the
+mapping there. A fork in between is refused, as for any memory that is mapped here. A thread that is to die is told so (`-T_E_IO`) and the mapping stands with the leaves so far:
+the space may live on, and the next unmap finds it. Only `weft_map_claimed` has to take its own out ([[sub-kernel-weft]]). The caller keeps its reference to the Burrow meanwhile, so the address of `v` names it for certain, and the
 attach's drop of it settles the charge, for it can be the last. A page table that is refused in the first hold takes the mapping back out
-in the same hold, before a sibling has seen it; that is all there is for a sealed code region, one piece at most, which a range detach would not take. Later it goes by the ordinary unmap,
+in the same hold (`made_goes`), before a sibling has seen it; that is all there is for a sealed code region, one piece at most, which a range detach would not take. Later it goes by the ordinary unmap,
 if it is still there (`long_loops.map_a_waterhole`). `futex_id` names it and an ANON_SHARED Burrow to a
 futex ([[sub-kernel-torpor]]): a counter's next value, set while the creator's reference is
 the only one, never used again. It is not `shared_out`'s, which is set on a Burrow in use.
@@ -1068,7 +1077,10 @@ phenotype's `munmap`, for a range of any length. It has three steps.
    counting for 256 and so does a leaf table with no leaf. A hold waits for the other CPUs once,
    for the leaves of all its mappings. Nobody sees that: a touch puts a leaf back, and the
    next step takes what it finds. Only leaves that a fault brings back go this way
-   (`leaves_return`). Lent memory's do since 2026-12-26: a fault finds the page where it is. A
+   (`leaves_return`), which is any memory's but code's. Lent memory's go since 2026-12-26 and a device window's since
+   2026-12-27, when a window began to have all of its leaves from the call on, up to 49,152 of them (S29-655), also for a
+   window that its driver placed below the kernel's own (`sys_burrow_detach_for_proc`): the window
+   itself still ends in one hold (`may_leave`), for its claim has to be free when the call returns. A
    table that this empties goes back to the pool, and a touch may need one again, as it does in
    the program's own memory. Not so for a waterhole, whose touch never needs memory, not even
    after an unmap that was refused: `leaves_go_in` leaves it one leaf in each table that serves

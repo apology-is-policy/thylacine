@@ -25,7 +25,7 @@ design:
   - "docs/VIVARIUM.md"
   - "docs/LINEAGE.md"
 created: 2026-08-03
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -2173,7 +2173,8 @@ the eager record claimed and refunded iff the drop freed the pages or the
 region lives on only in another Proc (#130/#131), a whole shared-in mapping
 refunding its shared-in budget, a CODE alias anywhere refused (I-42), a CUT
 shared-in mapping refused, a middle cut refused at `PROC_VMA_MAX` -- is the
-core's ([[sub-kernel-vma]]), and the identity rule is unchanged: outside the
+core's ([[sub-kernel-vma]]). Such a map's leaves go ahead in pieces as others' do (`burrow_unmap_ahead`, since
+2026-12-27), between two looks at what is there. The identity rule is unchanged: outside the
 window only the exact geometry of a DMA / MMIO map, whole. Any length up to
 the window: `detach_in_window` bounds it by `BURROW_RESERVE_MAX`, which is the
 window since B-1a' (`_Static_assert(BURROW_RESERVE_MAX == EXEC_USER_BURROW_TOP
@@ -2205,7 +2206,9 @@ mapping in, and what it held given back after it (`burrow_unmap_ahead`,
 `burrow_map_fixed`, `burrow_gone_end`). A writable file arm that
 fails after its copy gives back the copy's footprint, pages and pagemap nodes
 (`mmap_eager_unwind`; `demand_page.eager_copy_charge_pairing` asks it of a
-run with nodes and of one without).
+run with nodes and of one without). Once it is mapped the copy has its page tables put in as well
+(2026-12-27, `burrow_fill_private`); refused those, it goes again by an unmap, which gives the footprint
+back by itself, and the window is left empty.
 
 **The other window bounds.** `sys_burrow_attach_lazy_for_proc` and
 `sys_burrow_reserve_for_proc` admit any length up to the window: a lazy

@@ -571,9 +571,17 @@ answered well. Now the map answers `-T_E_NOMEM`. The order is share into the spa
 (`vma_retain_in`), fill, bind. So a refused fill takes the mapping out with its claim, and the caller drops the
 registration's pin and the claim kept for the binding; the share is used up, as with every other refusal after the claim.
 
+A thread that is killed between two pieces of the leaves takes the mapping out as well (S29-654). A space that a child shares
+(`RFPROC|RFMEM`) lives on, and a mapping that no binding names is found by no close and by no reaper: the sharer's pages
+would be held, and counted against the client, until that space ends.
+
+A refused fill leaves `shared_out` set on the sharer's Burrow, as a share that has ended does: the mark is never cleared. What it
+decides is only when the sharer's charge is given back, at its detach and not at its last claim's drop (S29-653).
+
 A ring's mapping outlives its file on purpose (`weft_binding_clunk_unmap` refuses `WEFT_BIND_RING`), and its
 tables stay with it until the client detaches it or ends.
 
 Witness: `weft.map_comes_with_its_leaves`, over a compositor's window, a GPU buffer and a flow's ring: with every
 shortfall of page tables the map is refused, neither side pays, and nothing is bound; with exactly enough, every
-page can be written at once.
+page can be written at once. `weft.map_killed_between_the_leaves` kills the caller after the first 256 of 600 pages: nothing is
+bound, mapped or paid for.

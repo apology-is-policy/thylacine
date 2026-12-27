@@ -145,7 +145,7 @@ void test_mmio_map_proc_free_releases_kobj(void) {
 // the calling Proc, so a child makes them, as a user who has a budget. The device is made up:
 // nobody touches the pages.
 #define DEV_PA    0xF00070000ull
-#define DEV_SIZE  (4u * PAGE_SIZE)
+#define DEV_SIZE  (600u * PAGE_SIZE)      // three pieces, and two of the last level's tables
 #define DEV_VA    0x140000000ull
 enum { DEV_MMIO, DEV_BAR, DEV_HOSTMEM, DEV_KINDS };
 struct dev_map { struct Proc *p; hidx_t fd; int kind; };

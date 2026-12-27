@@ -49,6 +49,7 @@
 #include "../../arch/arm64/mmu.h"   // V-2: MAIR_IDX_* for burrow_create_hostmem
 #include "../../mm/slub.h"          // V-2: kmalloc/kfree/KP_ZERO
 #include <thylacine/syscall.h>
+#include <thylacine/thread.h>
 #include "../../arch/arm64/fault.h"     // M102: the refill tests' synthetic touch
 
 #define WEFT_TEST_VA 0x12000000ull
@@ -1438,19 +1439,22 @@ static struct dev9p_priv *pay_priv(struct Proc *server) {
     priv->client->server_stripes = proc_stripes(server);
     return priv;
 }
-// The server's buffer of two pages at WEFT_TEST_VA, shared; its id.
-static u64 pay_share(struct Proc *server, bool gpu_bo) {
-    struct KObj_DMA *k = gpu_bo ? kobj_dma_create_gpu_bo(2u * PAGE_SIZE, NULL)
-                                : kobj_dma_create_weave(2u * PAGE_SIZE, NULL);
+// The server's buffer at WEFT_TEST_VA, shared; its id.
+static u64 pay_share_of(struct Proc *server, bool gpu_bo, u64 length) {
+    struct KObj_DMA *k = gpu_bo ? kobj_dma_create_gpu_bo(length, NULL)
+                                : kobj_dma_create_weave(length, NULL);
     struct Burrow *v = k ? burrow_create_dma(k) : NULL;
     if (k) kobj_dma_unref(k);
     if (!v) return 0;
     spin_lock(&server->as->lock);
-    int rc = burrow_map(server, v, WEFT_TEST_VA, 2u * PAGE_SIZE, VMA_PROT_RW);
+    int rc = burrow_map(server, v, WEFT_TEST_VA, length, VMA_PROT_RW);
     spin_unlock(&server->as->lock);
     burrow_unref(v);
-    s64 id = rc ? 0 : sys_weft_share_for_proc(server, WEFT_TEST_VA, 2u * PAGE_SIZE);
+    s64 id = rc ? 0 : sys_weft_share_for_proc(server, WEFT_TEST_VA, length);
     return id > 0 ? (u64)id : 0;
+}
+static u64 pay_share(struct Proc *server, bool gpu_bo) {
+    return pay_share_of(server, gpu_bo, 2u * PAGE_SIZE);
 }
 // What dev9p_close does with a binding.
 static void pay_close(struct dev9p_priv *priv, struct Proc *client) {
@@ -1587,6 +1591,57 @@ void test_weft_map_comes_with_its_leaves(void) {
     TEST_ASSERT(!error[1], error[1]);
     TEST_ASSERT(!error[2], error[2]);
     TEST_ASSERT(none, "no claim, record or account is left");
+}
+// Killed between two pieces of the leaves, a map is not left behind: no binding says that it is
+// there, so in a space that lives on no close would take it out.
+#define LONG_WEAVE (600u * PAGE_SIZE)
+static struct Proc *g_killed_in_gap;
+static const char *volatile g_weft_dies;
+static void kill_in_gap(struct AddrSpace *as, u64 at) {
+    (void)as; (void)at;
+    if (g_killed_in_gap) __atomic_store_n(&g_killed_in_gap->group_exit_msg, "killed", __ATOMIC_RELEASE);
+    g_killed_in_gap = NULL;
+}
+static const char *map_killed(const struct share_pay *f, struct dev9p_priv *priv) {
+    struct Proc *self = current_thread()->proc;
+    const struct AddrSpace *as = f->client->as;
+    const u32 maps = as->vma_count, lent = as->shared_map_pages, paid = as->page_count;
+    u64 id = pay_share_of(f->server, false, LONG_WEAVE);
+    if (!id) return "a weave of three pieces, shared";
+    g_killed_in_gap = self;
+    burrow_piece_pause_hook_for_test(kill_in_gap);
+    s64 va = weft_map_claimed(f->client, priv, id, 0, 0);
+    burrow_piece_pause_hook_for_test(NULL);
+    __atomic_store_n(&self->group_exit_msg, NULL, __ATOMIC_RELEASE);
+    if (g_killed_in_gap || va != -(s64)T_E_IO)               return "killed between two pieces it says so";
+    if (priv->weft)                                          return "it is not bound";
+    if (as->vma_count != maps || as->shared_map_pages != lent || as->page_count != paid)
+        return "nor left mapped";
+    if (kept(f->maker) || kept(f->taker))                    return "and nobody pays for it";
+    s64 again = sys_weft_share_for_proc(f->server, WEFT_TEST_VA, LONG_WEAVE);
+    va = again > 0 ? weft_map_claimed(f->client, priv, (u64)again, 0, 0) : -1;
+    bool all = va > 0;
+    for (u64 at = 0; all && at < LONG_WEAVE; at += PAGE_SIZE)
+        all = mmu_user_pte_admits(f->client->as, (u64)va + at, true, false);
+    if (va > 0) pay_close(priv, f->client);
+    return all ? NULL : "control: one that is not killed has every leaf";
+}
+static void map_killed_child(void *arg) {
+    (void)arg;
+    struct share_pay f;
+    const char *error = share_pay_begin(&f) ? map_killed(&f, pay_priv(f.server))
+                                            : "two Procs and their accounts";
+    if (f.server) weft_share_release_owner(f.server);
+    if (!share_pay_end(&f) && !error) error = "no claim, record or account is left";
+    g_weft_dies = error;
+    exits("ok");
+}
+void test_weft_map_killed_between_the_leaves(void) {
+    g_weft_dies = "the child did not get here";
+    int status = -1, pid = rfork(RFPROC, map_killed_child, NULL);
+    const int ended = pid > 0 ? wait_pid(&status) : -1;
+    TEST_ASSERT(pid > 0 && ended == pid && status == 0, "fixture: a child");
+    TEST_ASSERT(!g_weft_dies, g_weft_dies);
 }
 void test_weft_map_pays_retention(void) {
     struct share_pay f;

@@ -21,6 +21,7 @@
 #include <thylacine/handle.h>
 #include <thylacine/image.h>
 #include <thylacine/memaccount.h>
+#include <thylacine/mmio_handle.h>
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
 #include <thylacine/retain.h>
@@ -2340,9 +2341,93 @@ void test_long_loops_map_file_over(void) {
     proc_free(p);
     TEST_ASSERT(ok, "fixture: a file, and 600 touched pages to map it over");
     TEST_EXPECT_EQ(at, va, "it is mapped there");
-    TEST_ASSERT(pauses == 2 && gaps == 3, "what was there went in pieces");
+    TEST_ASSERT(pauses == 2 + 4 && gaps == 3, "what was there went in pieces, and the copy's leaves come so, counted first");
     TEST_EXPECT_EQ((u32)last, 0x5Au, "the file's bytes are there");
     TEST_EXPECT_EQ(after, before, "and are all that is paid for");
+    TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
+}
+
+// The copy has its page tables from the call on, one of a page and one of three pieces: a
+// loader's first store into a library's data asks for nothing. Short of one it is not made.
+struct ll_copied { struct Proc *p; u64 length; };
+static s64 ll_copied_call(void *arg) {
+    const struct ll_copied *m = arg;
+    return ll_map_file_fixed(m->p, EXEC_USER_BURROW_BASE, m->length);
+}
+static void ll_copied_undo(void *arg, u64 va) {
+    const struct ll_copied *m = arg;
+    (void)sys_burrow_detach_for_proc(m->p, va, m->length);
+}
+// While what was there goes, a sibling unmaps what has come.
+static void ll_unmaps_the_new(u64 at) {
+    if (at || g_ll_did) return;
+    g_ll_did  = true;
+    g_ll_made = sys_burrow_detach_for_proc(g_ll_p, g_ll_lo, g_ll_hi - g_ll_lo);
+}
+void test_long_loops_file_copy_has_its_leaves(void) {
+    const u64 live = burrow_total_created() - burrow_total_destroyed();
+    struct Proc *p = ll_borrower();
+    TEST_ASSERT(p != NULL, "a user's Proc");
+    p->territory = territory_alloc();
+    struct Spoor *f = spoor_alloc(&g_ll_dev);
+    const char *of[2] = { "(premise) a file", "(premise) a file" };
+    g_ll_size = LL_DATA + 600 * (s64)PAGE_SIZE;
+    g_ll_fd   = p->territory && f ? handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, f) : -1;
+    for (u32 i = 0; i < 2 && g_ll_fd >= 0; i++) {
+        struct ll_copied m = { p, i ? 600 * PAGE_SIZE : PAGE_SIZE };
+        of[i] = test_comes_with_its_leaves(p, ll_copied_call, ll_copied_undo, &m, m.length, true);
+    }
+    const u32 paid = p->as->page_count;
+    const s64 va = sys_burrow_attach_lazy_for_proc(p, 600 * PAGE_SIZE);
+    const bool ok = g_ll_fd >= 0 && va > 0 && ll_touch(p, (u64)va, 600, PAGE_SIZE);
+    g_ll_beside = ll_unmaps_the_new;
+    const s64 at = ok ? ll_counted(ll_map_file_fixed, p, (u64)va, 600 * PAGE_SIZE) : -1;
+    const bool did = g_ll_did && g_ll_made == 0, none = !p->as->vmas && p->as->page_count == paid;
+    p->state = PROC_STATE_ZOMBIE;
+    proc_free(p);
+    TEST_ASSERT(!of[0], of[0]);
+    TEST_ASSERT(!of[1], of[1]);
+    TEST_ASSERT(ok && did, "fixture: a sibling unmaps the copy as soon as it is there");
+    TEST_ASSERT(at == va && none, "the call answers as if that had come after it, and nothing is paid for");
+    TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
+}
+
+// A device's window has all of its leaves from the call on, so an unmap takes them out in
+// pieces, as those of any memory, wherever its driver has placed it. The window itself goes
+// whole: its claim is free on return.
+void test_long_loops_windows_leaves_go_in_pieces(void) {
+    const u64 live = burrow_total_created() - burrow_total_destroyed();
+    const u64 length = 600 * PAGE_SIZE;
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    struct KObj_MMIO *regs = kobj_mmio_create(0xF00070000ull, length, NULL);
+    struct KObj_DMA *weave = kobj_dma_create_weave(length, NULL);
+    struct Burrow *of[2] = { regs ? burrow_create_mmio(regs) : NULL, weave ? burrow_create_dma(weave) : NULL };
+    bool made[4] = { false }, clean[4] = { false };
+    u32 pauses[4] = { 0 }, gaps[4] = { 0 };
+    for (u32 i = 0; i < 4; i++) {
+        struct Burrow *b = of[i % 2];
+        const u64 va = i < 2 ? EXEC_USER_BURROW_BASE : 0x40000000ull;   // below what the kernel hands out
+        if (!b) continue;
+        spin_lock(&p->as->lock);
+        made[i] = burrow_map(p, b, va, length, VMA_PROT_RW) == 0;
+        if (made[i]) made[i] = burrow_fill(p, b, va, length) == 0;
+        else         spin_unlock(&p->as->lock);
+        made[i] = made[i] && mmu_user_pte_admits(p->as, va + length - PAGE_SIZE, true, false) &&
+                  ll_counted_detach(p, va, length) == 0;
+        pauses[i] = g_ll_pauses, gaps[i] = g_ll_gaps;
+        clean[i]  = g_ll_clean && !p->as->vmas && !mmu_user_pte_admits(p->as, va, true, false) &&
+                    !mmu_user_pte_admits(p->as, va + length - PAGE_SIZE, true, false);
+    }
+    for (u32 i = 0; i < 2; i++) if (of[i]) burrow_unref(of[i]);
+    if (regs)  kobj_mmio_unref(regs);
+    if (weave) kobj_dma_unref(weave);
+    ll_space_free(p);
+    for (u32 i = 0; i < 4; i++) {
+        TEST_ASSERT(made[i], "fixture: 600 pages of a device, mapped with their leaves and unmapped");
+        TEST_EXPECT_EQ(pauses[i], 2u, "two pieces of them go ahead");
+        TEST_ASSERT(gaps[i] == 0 && clean[i], "and the window with the rest in one hold");
+    }
     TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
 }
 

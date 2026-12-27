@@ -1276,6 +1276,13 @@ bool burrow_pages_there(struct Burrow *v, u64 off, paddr_t *pa, u32 n, u32 *mair
 // as if that had come after the call.
 int burrow_fill(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length);
 
+// The same for lazy memory of the program's own, mapped RW with all of its pages there: a
+// file's private copy. A fork between two holds shares those pages, so the leaves are had as
+// burrow_commit has them, all paid for before the first goes in. Called without the lock, once
+// the mapping is made and what it replaced has gone. The answers are burrow_fill's; what a
+// refusal takes out gives its pages back too.
+int burrow_fill_private(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length);
+
 // The direct-map address of page `slot` of waterhole `v`, which the caller holds a
 // reference to; NULL past its end. Good for as long as the reference: a waterhole's
 // pages never leave it.

@@ -2482,7 +2482,7 @@ enum {
     // and duplicate enum values are legal C -- a second minting would compile
     // silently on both sides and surface as two dispatch cases colliding.
     SYS_DMA_SEGMENTS = 112,  // arg: handle(x0) buf_va(x1) max_entries(x2)
-    SYS_PCI_MAP_WINDOW = 113, // h, va, bar, prot, offset, length (page aligned)
+    SYS_PCI_MAP_WINDOW = 113, // h, va, bar, prot, offset, length (page aligned); answers as SYS_PCI_MAP_BAR
     SYS_PCI_WINDOWS = 114,    // h, out records, capacity; returns count, never truncates
 
     SYS_PCI_IRQ_CREATE = 115,
@@ -2557,7 +2557,10 @@ enum {
     //   a CODE alias or a cut shared-in mapping refuses, as munmap does) -- an
     //   R or R|X file window through the Image cache, an RW file window as an
     //   eager private copy (I-36: there is no writable file mapping), and fd -1
-    //   an anonymous demand-zero window (none, R or RW). Executable file bytes
+    //   an anonymous demand-zero window (none, R or RW). The private copy comes
+    //   with its page tables, so no store into it asks for memory; one that is
+    //   refused is -ENOMEM, and the window is empty then: what it held has gone,
+    //   as POSIX lets a refused MAP_FIXED do. Executable file bytes
     //   need a may_back_exec Dev on a mount not marked MNOEXEC (-EACCES, the
     //   vouching; the cores' EPERM is the Linux phenotype's, and returned
     //   natively -T_E_PERM would decode as EIO, errno.h). Refused before any lookup: W|X, X on the anonymous window,

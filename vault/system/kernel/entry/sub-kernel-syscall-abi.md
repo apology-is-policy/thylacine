@@ -1717,11 +1717,12 @@ had at the first touch, which has nobody to answer: at an account's limit it end
 | `SYS_LOOM_SETUP`, both kinds | -12 for the ring's pages | the same, and for its tables |
 | `SYS_DMA_MAP`, `SYS_MMIO_MAP`, `SYS_PCI_MAP_BAR` and its range form, `SYS_BURROW_FROM_HOSTMEM` | -1 for every refusal | -12 for the tables, -1 for the rest |
 | `SYS_JIT_CREATE_SEALED` (127) | -12 for the pages | the same, and for the tables |
+| `SYS_BURROW_MAP_FILE` (126), a writable window at a fixed address, and the phenotype's `mmap` of that shape | -12 for the copy's pages, what was there kept | the same; and -12 for its tables, when what was there has gone |
 
 A caller that tests `rc < 0` is unaffected. What a call costs is now the whole cost: a program that
 compares its account before and after an attach sees up to three pages of tables more. Lazy memory, a
-file's mapping and a region that a JIT fills by writing keep their tables at the touch, because their pages
+file's read-only mapping and a region that a JIT fills by writing keep their tables at the touch, because their pages
 come there too; `SYS_BURROW_COMMIT` (148) is how such memory is had beforehand. Two handlers,
 `sys_mmio_map_handler` and `sys_burrow_from_hostmem_handler`, are visible to the kernel's tests for
-`mmio_map.comes_with_its_leaves`; the other witnesses are `sys_burrow.memory_comes_with_its_leaves` and
-`weft.map_comes_with_its_leaves`.
+`mmio_map.comes_with_its_leaves`; the other witnesses are `sys_burrow.memory_comes_with_its_leaves`,
+`weft.map_comes_with_its_leaves` and `long_loops.file_copy_has_its_leaves`.

@@ -1257,7 +1257,8 @@ s64 sys_pci_claim_handler(u64 virtio_device_id, u64 a1) {
 // prot by the handle rights (R+W needs RIGHT_WRITE; EXEC rejected; W-without-R
 // rejected -- AArch64 has no W-only AP), resolves bar_index -> the BAR's
 // KObj_MMIO, wraps it in a BURROW_TYPE_MMIO Burrow, installs the VMA under
-// p->as->lock, and drops the construction ref. Returns 0 / -1.
+// p->as->lock with every leaf in, and drops the construction ref. Returns 0,
+// -T_E_NOMEM for a page table that is refused, or -1.
 static s64 pci_map_range(u64 hraw, u64 vaddr, u64 bar_index, u64 prot_raw,
                          u64 offset, u64 length, bool whole_bar) {
     if (hraw >= HANDLE_NUMBER_MAX) return -1;
@@ -7793,6 +7794,10 @@ s64 sys_burrow_detach_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw) {
     struct vma_dead gone = { 0 };
     int rc = -1;
     if (!addrspace_lock_change(p->as)) return -1;
+    const bool hw = detach_is_hw_map_locked(p, vaddr_raw, length);
+    spin_unlock(&p->as->lock);
+    // Its leaves go ahead, in pieces. What is there is asked again in the hold that takes it.
+    if (!hw || burrow_unmap_ahead(p, vaddr_raw, length) != 0) return -1;
     if (detach_is_hw_map_locked(p, vaddr_raw, length))
         rc = vma_detach_range_in(p->as, proc_resource_exempt(p), p,
                                  vaddr_raw, length, 0, &gone);
@@ -8433,6 +8438,8 @@ static s64 mmap_fixed_file_body(struct Proc *p, struct Spoor *sp, u64 addr,
         mmap_eager_unwind(p->as, b);
         return (s64)rc;                              // the surgery's -T_E_* (B-1a')
     }
+    // The copy is there and paid for, so its page tables come with it (ARCH 6.5).
+    if (writable) rc = burrow_fill_private(p, b, addr, (size_t)length);
     burrow_unref(b);
     if (rc != 0)                                     return (s64)rc;
     return (s64)addr;
@@ -9534,11 +9541,6 @@ s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
     }
     vma_retain_in(p->as, va, v, mapped);
     const int filled = burrow_fill(p, v, va, bsize);
-    if (filled != 0) {
-        burrow_unref(v);                 // the mapping's claim went with it
-        retain_hold_put(pinned);
-        return filled;
-    }
 
     // Build the binding -- it will OWN the registration pin (transferred from
     // the claim). RING: compute the kernel-private ring view (geometry) from
@@ -9546,8 +9548,10 @@ s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
     // §18.11 F10 framebuffer branch -- the map IS the deliverable; the kind
     // gate keeps every Tweftio consumer off it); record the mapping pid for
     // the clunk-unmap. On OOM / invalid geometry / a non-weave Burrow, drop
-    // BOTH the guest mapping AND the pin.
-    struct weft_binding *b = weft_kind_maponly(kind)
+    // BOTH the guest mapping AND the pin. For a thread that is to die too: the
+    // space may live on, and no close would end a mapping that has no binding.
+    // A refused page table has taken the mapping out already, and its claim.
+    struct weft_binding *b = filled != 0 ? NULL : weft_kind_maponly(kind)
         ? weft_binding_alloc_maponly(v, va, (u32)bsize, p->pid)
         : weft_binding_alloc(v, va, (u32)bsize, ring_entries);
     struct vma_dead gone = { 0 };
@@ -9558,7 +9562,7 @@ s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
         vma_dead_finish(&gone);
         burrow_unref(v);
         retain_hold_put(pinned);
-        return -1;
+        return filled != 0 ? filled : -1;
     }
     b->hold = pinned;
 

@@ -1639,8 +1639,12 @@ the clipboard are asked for with `spare_vec`, which is refused as if there were 
 The heap is not all that a frame touches. The pixels of a window are the compositor's memory, which `SYS_WEFT_MAP` shares into the
 session, and until 2026-12-27 their page tables were had at the first touch, from the session's account. At its limit the session was
 ended there, by painting a window it had just been given (S29-650; `ls-halcyon-ballast` found it). Now that call, and every other that
-hands out memory which is there, puts the leaves in before it answers, or answers `-ENOMEM` (ARCHITECTURE 6.5). The session
-treats that as any refused surface: the tile waits, and is asked for again.
+hands out memory which is there, puts the leaves in before it answers, or answers `-ENOMEM` (ARCHITECTURE 6.5).
+
+The session does not count on that answer. It asks for pixels only while the account has room for them and for what is to
+stay beside them, which is far more than their page tables. So the map is refused only when something else of the same account takes
+that room in between. The compositor has given the window its pane by then, and a pane goes with its window: a new tile is closed and the user is
+told why, and one that was to be shown again stays dark until it is shown the next time. It is not the wait of a tile that was refused its pixels.
 
 ### The host of a terminal
 
@@ -1666,7 +1670,7 @@ terminal keeps the size it has, and tries again every half second. A smaller siz
   first instruction, and is not refused to its parent.
 - Leaves that a program's own later call takes out: a protect or a fork may have a table go too.
 - The page table for a part of a program's own file that has not run yet, and the page itself when the machine has none.
-  Nobody can commit a file's mapping; Halcyon and the host of a terminal read their own once.
+  Nobody can commit a read-only mapping of a file; Halcyon and the host of a terminal read their own once.
 - A sibling's first touch of a page while a call for the same pages is under way at the limit. The call holds what
   that page will need, so the touch is refused as if the page were one too many. The heap gives nobody a page before
   its call is over.
