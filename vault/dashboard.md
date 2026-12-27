@@ -115,6 +115,7 @@ Generated — do not edit between the markers (`quaestor render`).
 
 ## Recent changes
 
+- 2026-12-27 [[chg-2026-12-27-a-copy-ends-the-clipboards-wait]] — What another Mac program copies ends the wait after a clipboard question that was given up
 - 2026-12-27 [[chg-2026-12-27-an-update-of-a-persons-system]] — A newer Mac app brings its system into the person's, and there is a way back
 - 2026-12-27 [[chg-2026-12-27-every-version-leaves-a-disk-behind]] — Every version for people leaves a used disk behind, and later builds start on it
 - 2026-12-27 [[chg-2026-12-27-the-clipboard-has-processes-of-its-own]] — The Mac app uses the clipboard in two processes apart from itself
@@ -122,5 +123,4 @@ Generated — do not edit between the markers (`quaestor render`).
 - 2026-12-26 [[chg-2026-12-26-a-disk-for-the-system]] — The system's files are on a read-only disk of their own, behind the person's in one tree
 - 2026-12-26 [[chg-2026-12-26-a-failing-test-spoils-no-other]] — The kernel suite's runner puts back what a failing test leaves
 - 2026-12-26 [[chg-2026-12-26-a-held-stop-is-not-slept-over]] — A ^Z that a program holds behind its mask stops it as soon as a wait lets the note in
-- 2026-12-26 [[chg-2026-12-26-a-kept-copy-under-every-name]] — nora finds a kept copy under every name of its file
 <!-- generated:end -->

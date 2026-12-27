@@ -659,7 +659,7 @@ and 424 with the reaper's folds: `reaped_run_ns`, `reaped_kstack_peak`,
 `proc_cpu_ns` and `proc_kstack_peak` start from; 432 with thread-model C3's
 `threads_lock` and `live_threads`; 456 with C5's `exec_task` and `exec_rendez`,
 and still 456 with C6's `thread_budget`, in the pad after `page_budget` at
-offset 364; 552 with exec's turn, `exec_builder` and `exec_waiters`, 560 with `login_sid`, at the end). Worth naming because the struct is
+offset 364; 552 with exec's turn, `exec_builder` and `exec_waiters`, 568 with the accounts' `voucher_maker` and `login_sid`, 576 with `left_caps`, 608 with `cap_grant`, at the end). Worth naming because the struct is
 otherwise grown strictly by appending, with **every** load-bearing offset
 individually `_Static_assert`ed and each assert carrying the reason its field
 landed where it did. `magic` is at offset 0 so SLUB's
@@ -946,7 +946,8 @@ not being hot. `proc_alloc_in`'s fallible-first ordering costs nothing;
 - `proc_find_by_pid` returns an **unrefcounted** pointer
   ([[seam-proc-find-no-refcount]]) — safe today only because every consumer
   either holds the table lock across its use or lets only *values* escape
-  (`proc_peer_snapshot_by_stripes` is the model to copy).
+  (`proc_peer_snapshot_by_stripes` is the model to copy; `proc_child_snapshot_by_stripes` takes the same
+  fields of a living direct child, found in the parent's own list inside that one walk).
 
 ## Seams
 

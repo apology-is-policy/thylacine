@@ -49,7 +49,7 @@ ADAPT=[
  ('if (w->cq->ready ||','if ('+READY%'w->cq->ready'+' ||'),
 ]
 
-ANY,LINKED,STATS,SOLO=0,1,2,4
+ANY,LINKED,STATS,SOLO,HELD=0,1,2,4,5
 WAKE='    if (posted == 0) poll_wake_deferred(&l->cq_owed);\n    spin_unlock(&l->lock);\n'
 KICK='        wakeup(&l->sqpoll_park);\n    } else {\n'
 HELD_SQE=' || l->chain != NULL ||\n           __atomic_load_n(&h->sq_tail, __ATOMIC_ACQUIRE) != l->sq_head;\n'
@@ -70,7 +70,7 @@ MUTANTS=[
  ('kick-once','address',100,ANY,[('            if (held) wakeup(&l->sqpoll_park);\n','')]),
  ('kick-no-sqe','address',100,ANY,[(HELD_SQE,' || l->chain != NULL;\n')]),
  ('kick-no-rearm','address',100,ANY,[('    return __atomic_load_n(&l->rearm_pending, __ATOMIC_ACQUIRE) != 0u || l->chain','    return l->chain')]),
- ('kick-no-chain','address',100,LINKED,[(HELD_SQE,' ||\n           __atomic_load_n(&h->sq_tail, __ATOMIC_ACQUIRE) != l->sq_head;\n')]),
+ ('kick-no-chain','address',100,HELD,[(HELD_SQE,' ||\n           __atomic_load_n(&h->sq_tail, __ATOMIC_ACQUIRE) != l->sq_head;\n')]),
  ('sqe-uncounted','address',100,SOLO,[('            bool sq_more    = l->async_inflight > 0 || l->admitting > 0 || loom_sqpoll_held(l);\n',
    '            bool sq_more    = l->async_inflight > 0 || l->admitting > 0 || l->rearm_pending || l->chain;\n')]),
  ('dropped-unwoken','address',100,SOLO,[('            poll_wake_deferred(&l->cq_owed);                // a waiter counted','            // a waiter counted')]),

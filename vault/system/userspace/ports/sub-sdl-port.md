@@ -30,7 +30,7 @@ hazards: []
 abis: [abi-caps]
 design: ["docs/LLVM-DESIGN.md", "docs/GPU-DESIGN.md"]
 created: 2026-09-07
-updated: 2026-12-25
+updated: 2026-12-27
 ---
 ## Purpose
 
@@ -494,6 +494,10 @@ link assertion that never runs: it proves a stock SDL-GL program (the
 `libSDL2.a`, and `#error`s if `SDL_VIDEO_OPENGL` is off. `gl-sdl-prove` (#138)
 is the GL-runs prover — it acquires CAP_JIT itself and says so or why not, so
 the backend's acquisition is a proven no-op for a program that already holds it.
+Its second argument is the word that GL_RENDERER must hold. With `virgl` it asks for
+no CAP_JIT, so a fall back to llvmpipe cannot draw. Before it reads its pixels back it
+has GL count the primitives of three queries, which a host of OpenGL ES cannot do and
+virglrenderer does there (`ls-gfx-gl-virgl.exp`).
 `thylacine_vk_sdl_prove.c` (mesa fork, W-3e) is the first-Vulkan-frame witness:
 an SDL window → the glue → an instance via the SDL-handed gipa → the W-3d
 swapchain → a real render pass → a copy-out pixel-pair check → three presents;

@@ -173,7 +173,11 @@ pub mod tests {
     use objc2::{define_class, msg_send, AnyThread};
     use objc2_app_kit::{NSPasteboardTypePNG, NSPasteboardTypeRTF};
     use objc2_foundation::NSData;
+    use std::io::{self, Write};
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
 
     define_class!(
         // SAFETY: NSObject may be subclassed freely, and this has no Drop.
@@ -190,14 +194,35 @@ pub mod tests {
         }
     );
 
+    /// While a test holds it: ends the run, with the test's name, when that takes two minutes. A
+    /// question without an end would hold the run for good, and nobody would learn which it was.
+    pub struct Ends(#[allow(dead_code)] mpsc::Sender<()>);
+
+    impl Ends {
+        pub fn soon() -> Ends {
+            let (held, gone) = mpsc::channel();
+            let test = thread::current().name().unwrap_or_default().to_owned();
+            thread::spawn(move || {
+                let late = gone.recv_timeout(Duration::from_secs(120));
+                if late == Err(mpsc::RecvTimeoutError::Timeout) {
+                    // Not eprintln, which the test harness would keep to itself.
+                    let _ = writeln!(io::stderr(), "{test}: no end in two minutes");
+                    std::process::exit(101);
+                }
+            });
+            Ends(held)
+        }
+    }
+
     /// A pasteboard of a test's own, which goes with it: the person's is not looked at.
-    pub struct Own(pub String);
+    pub struct Own(pub String, #[allow(dead_code)] Ends);
 
     impl Own {
         pub fn new() -> Own {
             static MADE: AtomicU64 = AtomicU64::new(0);
             let n = MADE.fetch_add(1, Ordering::Relaxed);
-            Own(format!("org.thylacine.mac.test.{}.{n}", std::process::id()))
+            let name = format!("org.thylacine.mac.test.{}.{n}", std::process::id());
+            Own(name, Ends::soon())
         }
 
         /// One test at a time is in AppKit.

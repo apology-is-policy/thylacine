@@ -48,8 +48,6 @@ void poll_wake_deferred(struct poll_deferred *d) { (void)d; }
 void poll_deferred_await(struct poll_deferred *d) { (void)d; }
 int wakeup(struct Rendez *r) { (void)r; return 0; }
 void larder_forget_all(struct larder *l) { (void)l; }
-static void uart_puts(const char *s) { (void)s; }
-static void uart_putdec(u64 n) { (void)n; }
 static int client_run(struct p9_client *c,size_t n,struct p9_dispatch_result *r) {
     (void)c;(void)n;(void)r;fputs("blocking engine reached\n",stderr);exit(1);
 }
@@ -73,6 +71,8 @@ int p9_client_reader_pump_ready(struct p9_client *c) {
     if (!c->progress) { fputs("blocking engine reached\n",stderr); exit(1); }
     return -P9_E_INVAL;
 }
+/* The console's half: the line about a frame that nobody waits for. */
+static bool say_ownerless(u32 tag, u32 type, u64 orphans) { (void)tag; (void)type; (void)orphans; return true; }
 /* ACTUAL_CLIENT */
 #include "private_client_fixture.h"
 int main(void) {

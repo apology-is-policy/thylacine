@@ -19,6 +19,14 @@
 //   argv[1]=="hold"     -> CHILD:  read fd 0 to its end, then exit 0.
 //   argv[1]=="leader"   -> CHILD:  exit 0 when it leads its group, may not start a
 //                                  session, and may not join a group nobody is in.
+//   argv[1]=="bare"     -> CHILD:  exit 0 when it can name nothing: no path is there.
+//   argv[1]=="inside"   -> CHILD:  exit 0 when "/" is what /bin is for the parent.
+//   argv[1]=="counted"  -> CHILD:  exit 0 when its memory is counted in the account
+//                                  argv[2], and a mapping made whole beyond that one's
+//                                  limit is refused while a small one is not. With
+//                                  argv[3]=="past": write twice the limit into memory
+//                                  that malloc gave (it reserves, and a page is counted
+//                                  when it is touched), and be ended on the way.
 // The child reading its own argv[1] also proves argv pass-through end to end.
 //
 // On success: "pouch-hello-spawn: ... ALL SPAWN TESTS PASS" + exit 0. Any
@@ -31,10 +39,27 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <signal.h>
 #include <spawn.h>
+#include <sys/random.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
+#include <thyla/account.h>
+
+#include "pouch-census.h"
 
 extern char **environ;
+
+// The memory-account call (SYS_ACCOUNT; docs/SHARED-MEMORY-ACCOUNTING.md section 13).
+#define PHS_SYS_ACCOUNT 140
+#define PHS_BUDGET (16ull << 20)
+// A mapping whose pages are there at once (SYS_BURROW_ATTACH): the kernel can refuse it with a number.
+// CAP_CSPRNG_READ (kernel/include/thylacine/caps.h), which joey gives this program: without it getrandom() is refused.
+#define PHS_CAP_RANDOM (1ull << 2)
+#define PHS_SYS_BURROW_ATTACH 37
+static struct t_account_rec_hdr account_head(size_t size, unsigned long long incarnation) {
+	return (struct t_account_rec_hdr){ .version = T_ACCOUNT_VERSION, .size = (unsigned)size, .incarnation = incarnation };
+}
 
 static int fail(const char *why, int extra) {
 	printf("pouch-hello-spawn: %s FAIL (errno=%d, x=%d)\n", why, errno, extra);
@@ -105,6 +130,52 @@ static pid_t group_child(const char *prog, const char *mode, short flags, pid_t 
 	return *rc == 0 ? pid : -1;
 }
 
+// Spawn `prog` in `mode` with the root `root` (posix_spawnattr_setroot_np's), in a group of
+// its own when `lead`; the actions, if any, are consumed. The pid, or -1 with *rc set.
+static pid_t root_child(const char *prog, const char *mode, int root, int lead,
+                        posix_spawn_file_actions_t *fa, int *rc) {
+	char *av[] = { (char *)prog, (char *)mode, NULL };
+	posix_spawnattr_t at;
+	pid_t pid = -1;
+	posix_spawnattr_init(&at);
+	if (lead) posix_spawnattr_setflags(&at, POSIX_SPAWN_SETPGROUP);
+	*rc = posix_spawnattr_setroot_np(&at, root);
+	if (*rc == 0) *rc = posix_spawn(&pid, prog, fa, &at, av, environ);
+	posix_spawnattr_destroy(&at);
+	if (fa) posix_spawn_file_actions_destroy(fa);
+	return *rc == 0 ? pid : -1;
+}
+
+// Spawn `prog` in `mode` with the environment `envp`, in the order in which a browser asks: its
+// capabilities cut to *caps unless that is NULL, then the root `root` unless that is -3.
+static pid_t cut_child(const char *prog, const char *mode, const unsigned long long *caps, int root, char **envp, int *rc) {
+	char *av[] = { (char *)prog, (char *)mode, NULL };
+	posix_spawnattr_t at;
+	pid_t pid = -1;
+	posix_spawnattr_init(&at);
+	*rc = caps ? posix_spawnattr_setcaps_np(&at, *caps) : 0;
+	if (*rc == 0 && root != -3) *rc = posix_spawnattr_setroot_np(&at, root);
+	if (*rc == 0) *rc = posix_spawn(&pid, prog, NULL, &at, av, envp);
+	posix_spawnattr_destroy(&at);
+	return *rc == 0 ? pid : -1;
+}
+
+// Spawn this program as "counted" under the account `handle`, with no root when `alone`,
+// and beyond the account's limit when `past`.
+static pid_t counted_child(const char *prog, int handle, unsigned long long incarnation, int alone, int past, int *rc) {
+	char text[24];
+	snprintf(text, sizeof text, "%llu", incarnation);
+	char *av[] = { (char *)prog, "counted", text, past ? "past" : NULL, NULL };
+	posix_spawnattr_t at;
+	pid_t pid = -1;
+	posix_spawnattr_init(&at);
+	*rc = posix_spawnattr_setaccount_np(&at, handle, incarnation);
+	if (*rc == 0 && alone) *rc = posix_spawnattr_setroot_np(&at, -1);
+	if (*rc == 0) *rc = posix_spawn(&pid, prog, NULL, &at, av, environ);
+	posix_spawnattr_destroy(&at);
+	return *rc == 0 ? pid : -1;
+}
+
 // The exit byte of `want` (a pid, or -N for a member of group N), -2 for anything else.
 static int reap(pid_t want, pid_t pid) {
 	int st = 0;
@@ -141,6 +212,24 @@ int main(int argc, char **argv) {
 			if (argc < 4) return 0;
 			return read(0, in, sizeof in - 1) > 0 && !strcmp(in, argv[3]) ? 0 : 12;
 		}
+		if (!strcmp(argv[1], "counted") && argc >= 3) {
+			struct t_account_query q = { .h = account_head(sizeof q, 0) };
+			if (syscall(PHS_SYS_ACCOUNT, (long)T_ACCOUNT_SELF, (long)T_ACCOUNT_QUERY, &q, sizeof q) != 0) return 41;
+			if (q.h.incarnation != strtoull(argv[2], NULL, 10)) return 42;
+			if (q.c[T_CLASS_ALLOC].limit != PHS_BUDGET) return 43;
+			char *some = malloc(1u << 20);
+			if (!some) return 44;
+			memset(some, 1, 1u << 20);
+			if (argc < 4) {
+				if (syscall(PHS_SYS_BURROW_ATTACH, (long)(1u << 20)) <= 0) return 45;
+				errno = 0;
+				return syscall(PHS_SYS_BURROW_ATTACH, (long)(2 * PHS_BUDGET)) == -1 && errno == ENOMEM ? 0 : 46;
+			}
+			volatile char *more = malloc(2 * PHS_BUDGET);
+			if (!more) return 47;
+			for (size_t at = 0; at < 2 * PHS_BUDGET; at += 4096) more[at] = 1;
+			return 48;
+		}
 		if (!strcmp(argv[1], "hold")) {
 			char c;
 			while (read(0, &c, 1) > 0) {}
@@ -150,6 +239,24 @@ int main(int argc, char **argv) {
 			if (getpgrp() != getpid()) return 21;
 			if (setsid() != -1 || errno != EPERM) return 22;
 			if (setpgid(0, 0x7fffffff) != -1 || errno != EPERM) return 23;
+			return 0;
+		}
+		if (!strcmp(argv[1], "random")) {
+			unsigned char drawn[16];
+			return getrandom(drawn, sizeof drawn, 0) == (ssize_t)sizeof drawn ? 0 : 61;
+		}
+		if (!strcmp(argv[1], "bare")) {
+			if (open("/", O_RDONLY) != -1 || errno != ENOENT) return 31;
+			if (open("/bin/version", O_RDONLY) != -1 || errno != ENOENT) return 32;
+			if (open("version", O_RDONLY) != -1 || errno != ENOENT) return 33;
+			return 0;
+		}
+		if (!strcmp(argv[1], "inside")) {
+			char at[256];
+			if (open("/version", O_RDONLY) < 0) return 41;
+			if (open("/bin/version", O_RDONLY) != -1 || errno != ENOENT) return 42;
+			if (open("/../bin/version", O_RDONLY) != -1 || errno != ENOENT) return 43;
+			if (!getcwd(at, sizeof at) || strcmp(at, "/") != 0) return 44;
 			return 0;
 		}
 		return 99;
@@ -414,11 +521,97 @@ int main(int argc, char **argv) {
 	bad |= env_leg(kid > 0 && getpgid(kid) == kid, "group and directory", (int)getpgid(kid), erc);
 	got = reap(kid, kid);
 	bad |= env_leg(got == 0, "group a leader's own calls", got, 0);
+
+	// === test 6: a root of the child's own, or none (the SPAWN_EXT_ROOT tail, 0090). It is
+	//     eight bytes long, so a group's tail behind it shows that both are where they belong. ===
+	int bin = open("/bin", O_RDONLY | O_DIRECTORY | O_CLOEXEC), walk = open("/bin", O_PATH | O_CLOEXEC);
+	int file = open(text, O_RDONLY | O_CLOEXEC);
+	if (bin < 0 || walk < 0 || file < 0) return fail("root premise: /bin and a file in it", 0);
+	const struct { const char *what, *mode; int root, lead, want; } rooted[] = {
+		{ "root control: the parent's own tree is no empty one", "bare", -3, 0, 31 },
+		{ "root none", "bare", -1, 0, 0 }, { "root none, and a group", "bare", -1, 1, 0 },
+		{ "root a directory", "inside", bin, 0, 0 }, { "root a directory, and a group", "inside", bin, 1, 0 },
+		{ "root a directory to walk from", "inside", walk, 0, 0 },
+	};
+	for (unsigned i = 0; i < sizeof rooted / sizeof rooted[0]; i++) {
+		kid = rooted[i].root == -3 ? group_child(own, rooted[i].mode, 0, 0, -1, NULL, &erc)
+			: root_child(own, rooted[i].mode, rooted[i].root, rooted[i].lead, NULL, &erc);
+		int led = !rooted[i].lead || getpgid(kid) == kid;
+		got = kid > 0 ? reap(kid, kid) : -1;
+		bad |= env_leg(got == rooted[i].want && led, rooted[i].what, got, erc);
+	}
+	// A child without a root cannot read /env, and what it was sent is on its stack all the same:
+	// it knows nothing only when nothing was sent. And capabilities are cut whatever else is asked.
+	const unsigned long long nothing = 0, random_alone = PHS_CAP_RANDOM;
+	char *marked[] = { (char *)"PHS_MARK=rich", NULL }, *unmarked[] = { NULL };
+	const struct { const char *what, *mode; const unsigned long long *caps; int root; char **envp; int want; } cut[] = {
+		{ "root none, and what it was sent", "envchk", NULL, -1, marked, ENV_MARK },
+		{ "root none, and nothing sent", "envcount", NULL, -1, unmarked, 0 },
+		{ "capabilities control: whole", "random", NULL, -3, environ, 0 },
+		{ "capabilities control: whole, without a root", "random", NULL, -1, environ, 0 },
+		{ "capabilities cut to the one that is asked for", "random", &random_alone, -1, environ, 0 },
+		{ "capabilities cut to none", "random", &nothing, -3, environ, 61 },
+		{ "capabilities cut to none, without a root", "random", &nothing, -1, environ, 61 },
+	};
+	for (unsigned i = 0; i < sizeof cut / sizeof cut[0]; i++) {
+		kid = cut_child(own, cut[i].mode, cut[i].caps, cut[i].root, cut[i].envp, &erc);
+		got = kid > 0 ? reap(kid, kid) : -1;
+		bad |= env_leg(got == cut[i].want, cut[i].what, got, erc);
+	}
+	const struct { const char *what; int root, want; } badr[] = {
+		{ "root a file", file, ENOTDIR }, { "root a number that holds nothing", 200, EBADF },
+		{ "root no number", -2, EBADF },
+	};
+	for (unsigned i = 0; i < sizeof badr / sizeof badr[0]; i++) {
+		got = (int)root_child(own, "bare", badr[i].root, 0, NULL, &erc);
+		bad |= env_leg(got == -1 && erc == badr[i].want, badr[i].what, got, erc);
+	}
+	ACTIONS(posix_spawn_file_actions_addopen(&da, 1, "/env/PHS_NEVER", O_WRONLY | O_CREAT, 0644), CHDIR("/env"));
+	got = (int)root_child(own, "bare", -1, 0, &da, &erc);
+	bad |= env_leg(got == -1 && erc == EINVAL, "root and a directory", got, erc);
+	bad |= env_leg(access("/env/PHS_NEVER", F_OK) != 0, "root refused, yet the open before it ran", 0, 0);
+	close(bin);
+	close(walk);
+	close(file);
+	errno = 0;
+	left = waitpid(-1, &stz, WNOHANG);
+	bad |= env_leg(left == -1 && errno == ECHILD, "root refusal made a child", (int)left, errno);
+
+	// === test 7: a memory account that the caller made for the child (the SPAWN_EXT_ACCOUNT
+	//     tail, 0093). The last one: whoever holds an account's control is seen by no debugger. ===
+	struct t_account_child_rec made = { .h = account_head(sizeof made, 0) };
+	int budget = (int)syscall(PHS_SYS_ACCOUNT, (long)T_ACCOUNT_SELF, (long)T_ACCOUNT_CHILD, &made, sizeof made);
+	if (budget < 0 || !made.created) return fail("account premise: one below the caller's own", budget);
+	struct t_account_limits_rec limits = { .h = account_head(sizeof limits, made.created),
+		.limit = { PHS_BUDGET, T_ACCOUNT_LIMIT_NONE, T_ACCOUNT_LIMIT_NONE, T_ACCOUNT_LIMIT_NONE } };
+	if (syscall(PHS_SYS_ACCOUNT, (long)budget, (long)T_ACCOUNT_SET_LIMITS, &limits, sizeof limits) != 0)
+		return fail("account premise: its limit", budget);
+	for (int alone = 0; alone < 2; alone++) {
+		kid = counted_child(own, budget, made.created, alone, 0, &erc);
+		got = kid > 0 ? reap(kid, kid) : -1;
+		bad |= env_leg(got == 0, alone ? "account, and no root" : "account", got, erc);
+	}
+	// Whoever goes on past the limit ends alone, as one that wrote where nothing is.
+	kid = counted_child(own, budget, made.created, 0, 1, &erc);
+	stz = 0;
+	left = kid > 0 ? waitpid(kid, &stz, 0) : -1;
+	bad |= env_leg(kid > 0 && left == kid && WIFSIGNALED(stz) && WTERMSIG(stz) == SIGSEGV, "account, past its limit", stz, erc);
+	const struct { const char *what; int handle; unsigned long long incarnation; int want; } bada[] = {
+		{ "account a number that holds nothing", 200, made.created, EBADF },
+		{ "account a number that holds something else", 1, made.created, EBADF },
+		{ "account another than meant", budget, made.created + 1, ESTALE },
+		{ "account no number", -1, made.created, EBADF }, { "account no incarnation", budget, 0, EINVAL },
+	};
+	for (unsigned i = 0; i < sizeof bada / sizeof bada[0]; i++) {
+		got = (int)counted_child(own, bada[i].handle, bada[i].incarnation, 0, 0, &erc);
+		bad |= env_leg(got == -1 && erc == bada[i].want, bada[i].what, got, erc);
+	}
+	close(budget);
+	errno = 0;
+	left = waitpid(-1, &stz, WNOHANG);
+	bad |= env_leg(left == -1 && errno == ECHILD, "account refusal made a child", (int)left, errno);
 	if (bad) return 1;
 
-	printf("pouch-hello-spawn: pipe+spawn+wait ok; WEXITSTATUS ok=0 fail=3; "
-	       "env block/environ/empty ok, 4 refusals; cwd 5 places, 1 search, 7 refusals; "
-	       "group new/joined/none, 4 refusals -- "
-	       "ALL SPAWN TESTS PASS\n");
+	printf("%s\n", POUCH_CENSUS_SPAWN);
 	return 0;
 }

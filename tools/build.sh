@@ -5751,9 +5751,10 @@ build_pouch_progs() {
         local extra_cflags=()
         case "$prog" in
             pouch-hello-jitthunk) extra_cflags=( -I"$REPO_ROOT/usr/lib/thylajit" ) ;;
-            # The native descriptor witnesses call the kernel through libt's
-            # header-inline wrappers; the ls-descriptors gate runs them.
-            pouch-hello-descriptor-ops|pouch-hello-dup2-self|pouch-hello-handle-query)
+            # These call the kernel through libt's header-inline wrappers: the
+            # native descriptor witnesses, which the ls-descriptors gate runs,
+            # and the spawn probe, which makes an account for its child.
+            pouch-hello-descriptor-ops|pouch-hello-dup2-self|pouch-hello-handle-query|pouch-hello-spawn)
                 extra_cflags=( -I"$REPO_ROOT/usr/lib/libt/include" ) ;;
         esac
         "$pouch_clang" -std=gnu11 -O2 -Wall -Wextra \

@@ -2140,7 +2140,8 @@ static inline long t_poll(void *fds, unsigned long nfds, long timeout_ms) {
 // t_cap_grant — register a pending CAP_HOSTOWNER grant for `target_stripes`
 // with the kernel `cap` device (CORVUS-DESIGN.md §5.5.1; P5-hostowner-b-b).
 // Caller must hold CAP_GRANT_HOSTOWNER. Returns 0 on success, -1 on gate
-// fail / bad args / table full. At v1.0 only CAP_HOSTOWNER is grantable.
+// fail / bad args / no living process with those stripes. At v1.0 only
+// CAP_HOSTOWNER is grantable.
 __attribute__((always_inline))
 static inline long t_cap_grant(unsigned long cap_mask,
                                unsigned long target_stripes) {

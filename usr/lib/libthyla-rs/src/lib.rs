@@ -188,7 +188,7 @@ pub const T_SYS_POLL: u64            = 29;
 // of PROC_FLAG_* bits on the spawned child, gated on caller console-attach).
 pub const T_SYS_SPAWN_WITH_PERMS: u64 = 31;
 // P5-hostowner-b-b: register / redeem a pending cap grant via the `cap`
-// device (CORVUS-DESIGN.md §5.5.1). Bridges the kernel cap-grant table
+// device (CORVUS-DESIGN.md §5.5.1). Bridges the kernel's pending grants
 // to userspace until a generic t_open lands.
 pub const T_SYS_CAP_GRANT: u64        = 32;
 pub const T_SYS_CAP_USE: u64          = 33;
@@ -218,6 +218,7 @@ pub const T_SYS_WATERHOLE: u64        = 143;
 pub const T_SYS_OFFER: u64            = 144;
 pub const T_SYS_CLAIM: u64            = 145;
 pub const T_SYS_VECTOR_IO: u64        = 146;
+pub const T_SYS_SRV_PEER_CHILD: u64   = 147;
 pub const T_SYS_BURROW_MAP_FILE: u64  = 126;
 /// SYS_BURROW_MAP_FILE: the file's own memory, which only a waterhole has.
 pub const T_BURROW_MAP_SHARED: u64    = 2;
@@ -2701,6 +2702,30 @@ pub unsafe fn t_srv_peer(connection_handle: i64, out: *mut TSrvPeerInfo) -> i64 
     x0
 }
 
+// t_srv_peer_child — the same record, of a living direct child of the
+// connection's peer, named by the pid the peer knows it by. For the service's
+// poster only. `stripes` is the child's; `console` says whether the child is
+// console-attached now.
+//
+// Returns 0, or -EACCES (the caller may not make out clearances,
+// T_CAP_GRANT_CLEARANCE), -EBADF (no connection of a service this process posted),
+// -ESRCH (no such living child, or the peer is gone), -EINVAL, -EFAULT.
+//
+// Safety: `out` must point to a writable TSrvPeerInfo.
+#[inline(always)]
+pub unsafe fn t_srv_peer_child(connection_handle: i64, child_pid: u32, out: *mut TSrvPeerInfo) -> i64 {
+    let mut x0: i64 = connection_handle;
+    asm!(
+        svc!(),
+        inlateout("x0") x0,
+        in("x1") child_pid as u64,
+        in("x2") out as u64,
+        in("x8") T_SYS_SRV_PEER_CHILD,
+        options(nostack)
+    );
+    x0
+}
+
 /// The memory account call, docs/SHARED-MEMORY-ACCOUNTING.md section 13. `rec` carries
 /// the record both ways. Returns 0 or a negated errno.
 ///
@@ -2906,7 +2931,8 @@ pub unsafe fn t_spawn_with_perms(name: *const u8, name_len: usize,
 //
 // t_cap_grant — register a pending grant for `target_stripes`. Caller
 // must hold CAP_GRANT_HOSTOWNER. Returns 0 on success, -1 on gate fail /
-// bad args / table full. At v1.0 only CAP_HOSTOWNER is grantable.
+// bad args / no living process with those stripes. At v1.0 only CAP_HOSTOWNER
+// is grantable.
 #[inline(always)]
 pub unsafe fn t_cap_grant(cap_mask: u64, target_stripes: u64) -> i64 {
     let mut x0: i64 = cap_mask as i64;
@@ -2944,7 +2970,7 @@ pub unsafe fn t_cap_use(cap_mask: u64) -> i64 {
 // lifetime duration (0 = no time bound); `session_id` is corvus's audit tag
 // (nonzero, fits u32). The target redeems via t_cap_use (SYS_CAP_USE) -> it
 // becomes a legate root. Returns 0 on success, -1 on gate fail / bad args /
-// table full.
+// no living process with those stripes.
 #[inline(always)]
 pub unsafe fn t_cap_grant_clearance(
     cap_mask: u64,
@@ -2972,7 +2998,8 @@ pub unsafe fn t_cap_grant_clearance(
 // must then be within DAC_OVERRIDE|CHOWN|KILL|POST_SERVICE|POWER). Caller must hold
 // CAP_GRANT_CLEARANCE (corvus). The target redeems via t_cap_use; a
 // PROPAGATING grant is redeemable only by a Proc in NO legate scope. Returns
-// 0 on success, -1 on gate fail / bad args / unknown flag / table full.
+// 0 on success, -1 on gate fail / bad args / unknown flag / no living process
+// with those stripes.
 ///
 /// # Safety
 /// A raw syscall: the kernel validates every argument and fails closed, so
