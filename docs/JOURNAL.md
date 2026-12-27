@@ -23,6 +23,24 @@ needed the operator.
 
 ---
 
+## 2026-12-27 -- aux: what is copied on the Mac is there at once, also after a question that was given up
+
+A guest that asks for the Mac's clipboard and takes the question back is made to wait before the next one, so that macOS does not ask the person each time. A copy on the Mac meanwhile was read up to 10 s late.
+
+**The cure and its price.** The wait looks at the clipboard's change count twenty times a second, and another count ends it. A review read what follows from that beside a program that copies all the time: a question to the person every second and a half, more than before the cure. So the look comes later each time a copy has ended a wait.
+
+**Two gaps that were there before.** A text that the app had set while the last question stood did not end the wait. And when macOS starts its pasteboard's server again, the counts begin again; only a question that stood for 2 s saw that, so a guest that gives up after one second got nothing any more.
+
+**A test that was wrong with the change.** An old test said that no process is started while nothing is known of the count. That is what the second gap needed, so the sentence went, and what it was there for stays: the question is not answered before its time.
+
+**Numbers.** 134 tests of the app's folder and clipboard part, 194 planted faults, each caught. Fifteen of them only made a test stand for good, which a run by hand sees and a machine does not name: such a test ends the run now after two minutes, with its name.
+
+**Beside it.** The test of the disks that versions leave behind was run by nobody but a release. `tools/test-kept-disk.py` makes it one of the host checkers.
+
+**Two things that no guest had shown.** `ut` keeps its own lines out of the machine's log when its terminal is gone, which a host test knew: `ut-errors` kills a terminal now and lets a script go on without it. And a program in a guest had never asked virglrenderer for the count of primitives that it keeps itself on a host of OpenGL ES: `gl-sdl-prove` does, on llvmpipe and on the Mac's GPU, and is told 1, 4 and 0 by both. That scenario has not met a helper without the cure; only the helper's own test has.
+
+**Not known.** Whether macOS asks for the change count is read out of AppKit's header, not measured.
+
 ## 2026-12-27 -- aux: the kernel's own lines on the serial wire are whole
 
 A guest that was switched off said `stratumdpower: swit ching opff`, once in some 40 times. The kernel emptied the console's ring and wrote its last line past it, while init was still telling of the file server's end.

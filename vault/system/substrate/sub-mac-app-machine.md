@@ -352,7 +352,8 @@ command line, where the person's own system comes from, and what is done when ei
   lists them (`out`), and the scenario starts on that list and nothing else. The page's line `tried` names the versions whose disks the
   guest has started on; `tried` holds it against what is out when the release is made, and `release.sh` asks that. The first version that
   counts is one line of the script (`SINCE`). `updates/kept-disk-test.sh` drives the script with a `gh` of its own and the scenario on a
-  stand-in for the machine: a run that fails anywhere leaves no disk to release.
+  stand-in for the machine: a run that fails anywhere leaves no disk to release. `tools/test-kept-disk.py` makes it one of the
+  host checkers that `tools/test-host-checkers.sh` runs, so a change of the scenarios' library that breaks it is seen before a release.
 
 ## Mechanism
 

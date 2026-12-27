@@ -107,12 +107,18 @@ user, and nothing else.
     questions and 256 reads that wait: past either, ENOMEM.
   - A question that no read waits for any more is not put. One that stands is given up: it has 300 ms to be
     answered, which most are, and then its process ends, since nothing calls it back from the pasteboard.
-    The next question then waits before it starts another: 1 s, and twice as long each time up to 10 s,
-    until one is answered or the app itself sets a text. When none was given up for 10 s it begins at 1 s
-    again. What another Mac program copies meanwhile does not end the wait. So a guest that asks and takes
-    it back in a loop neither starts a program each time nor has macOS ask the person each time. That is so
-    after a Tflush, a Tversion and a session's end. A clunk alone leaves it, and its reads get EBADF with
-    the answer.
+    The next question then waits before it asks for the text: 1 s, and twice as long each time up to 10 s,
+    until one is answered or the app itself sets a text, also one that was set while the last question
+    stood. When none was given up for 10 s it begins at 1 s again. What another Mac program copies meanwhile
+    ends the wait too: from the first second on the next process is there and is asked, twenty times a
+    second, for the change count alone. That macOS asks nobody for that is derived and not measured:
+    AppKit's header names the access to what the general pasteboard holds, and has nothing like it at
+    `changeCount`. Each wait that a copy ends makes the next look at the count later, 2 s and up to 10 s,
+    until a question is answered, so a program that copies all the time does not have the person asked
+    each time. A count needs no person: one that has not come after 10 s ends its process, and the next look
+    is later too. So a guest that asks and takes it back in a loop neither starts a program each time nor
+    has macOS ask the person each time. That is so after a Tflush, a Tversion and a session's end. A clunk
+    alone leaves it, and its reads get EBADF with the answer.
   - An EACCES that took as long as a person needs for an answer (100 ms) is taken for one: the text is not
     asked for again while the change count stays and macOS still says that it asks or denies, EACCES at
     once. So a guest that reads in a loop does not ask them in a loop. A promise that came to nothing
@@ -380,7 +386,8 @@ No ARCHITECTURE 28 invariant applies: this code runs on the Mac. Its rules are M
 - A process of the pasteboard's that ended while nobody asked is started again, once for each
   question or set. One that ended over a text is EIO, and that text is not asked for again while the
   change count stays: a guest that reads in a loop ends one process, not one after another. When the
-  counts begin again, as with a new server of macOS's pasteboard, that is forgotten. Such a
+  counts begin again, as with a new server of macOS's pasteboard, that is forgotten. That they have is
+  seen by a question that stands for 2 s, or by the count that a wait looks at for as long. Such a
   process catches the signal and leaves with a code of its own, so macOS writes no crash report.
 - Without a process (the program is gone, or speaks otherwise) a read and an open for writing are EIO.
   The program is looked for where it is now, since the app may have been moved.
@@ -394,7 +401,7 @@ No ARCHITECTURE 28 invariant applies: this code runs on the Mac. Its rules are M
 
 ## Prosecution
 
-Host tests (`cargo test interop` in macrunner/app), 126 of them (2026-12-27):
+Host tests (`cargo test interop` in macrunner/app), 128 of them (2026-12-27):
 - the line's cut rule, over a socket pair with a short wait: a first frame cut short ends the
   connection with its count, and so does a cut frame the HELLO completes as its last 19 bytes;
   a quiet line before the HELLO does not, nor a whole old frame followed by the HELLO, nor a
@@ -417,7 +424,8 @@ Host tests (`cargo test interop` in macrunner/app), 126 of them (2026-12-27):
     between its steps, many sessions at once, what such a process has of the app's, each signal that ends
     one, a set that stands with 30 behind it, a process that never says that it is ready, a refusal that
     is remembered and one that was too fast to be a person's, 200 questions taken back at once, questions
-    taken back in a loop, what ends the wait after them, an answer without a text beside a set, a pasteboard
+    taken back in a loop, what ends the wait after them (a text of the app's, another program's copy, and what is
+    asked meanwhile), an answer without a text beside a set, a pasteboard
     that never rests, and the memory of both after 200 texts of 1 MiB;
   - a session's end: every fid clunked, lowest first, an unclunked write set and recorded as the
     hangup's, the count recorded last, nothing left for a second end but its count of none (red
