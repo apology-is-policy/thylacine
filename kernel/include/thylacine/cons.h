@@ -137,7 +137,7 @@ long cons_log_write(const void *buf, long n);
 void cons_tx_drain_from_irq(void);
 
 // Arm the IRQ-driven path. Until this runs, every byte takes the direct bounded
-// uart_putc, so early-boot prints and the tooling-ABI banner are unaffected.
+// uart_putc, so early-boot prints do not need it.
 // boot_main calls it after gic_attach + gic_enable_irq for the UART SPI.
 void cons_tx_arm(void);
 
@@ -173,11 +173,10 @@ bool cons_tx_claimed_for_dump(void);
 //
 // They are complementary, not alternatives: the role works by making other
 // writers park, and the diag line exists precisely because some callers cannot.
-// The composition GAP that remains is main#144: cons_tx_drain_from_irq does not
-// consult the role, so a diagnostic pushed by a peer CPU can still DRAIN into a
-// bracketed direct-uart_puts run; the fix gates the DRAIN, never the pusher.
-// (The other half of the gap -- a diagnostic landing INSIDE a role writer's
-// ring pushes -- is closed by the unit rule: ARCH 23.5.2 "UNIT ATOMICITY".)
+// The role does not hold the DRAIN back, nor what is pushed without it: a diagnostic of a
+// peer CPU can land between two lines of a bracketed caller. It never lands inside one, nor
+// in a role writer's ring push: each is one push (ARCH 23.5.2 "UNIT ATOMICITY"). A run of
+// direct uart_puts has no such protection, so there is none left in a bracket (main#144).
 
 // #126 + the unit rule: the NON-BLOCKING kernel diagnostic LINE. Use this --
 // NOT uart_puts / uart_putdec / uart_puthex64 -- for any steady-state kernel
@@ -226,9 +225,16 @@ void cons_diag_line_puthex64(struct cons_diag_line *l, u64 v);
 bool cons_diag_line_emit(struct cons_diag_line *l);                  // one push; all-or-nothing.
 // Returns FALSE when the ring was too full and the unit was dropped whole. A
 // caller that spends a latch or a bounded budget on the line MUST check it.
+bool cons_diag_line_emit_serial(struct cons_diag_line *l);           // the same, and never on the screen
 
-// #152: bracket a KERNEL diagnostic emission (a run of uart_puts/uart_putdec)
-// so a peer's cons_output_write on another CPU cannot interleave with it. The
+// The same for a line that must not be lost to a full ring, from a caller that may wait and
+// holds no lock. The room that comes free is kept for the line until it fits, so programs that
+// write on, and what is echoed, do not hold it up. It is dropped, and counted, when two seconds
+// did not make that room, and at once on a wire that let nothing go since such a wait.
+void cons_diag_line_say(struct cons_diag_line *l);
+
+// #152: bracket a KERNEL diagnostic emission (a run of diagnostic lines) so that
+// a peer's cons_output_write on another CPU cannot come between them. The
 // writer role is the SAME one cons_output_write takes, so the two serialize.
 //
 // This closes the other half of the #75 writer set: P1-F gave cons_output_write
@@ -246,10 +252,10 @@ bool cons_diag_line_emit(struct cons_diag_line *l);                  // one push
 bool cons_kernel_writer_begin(void);
 void cons_kernel_writer_end(void);
 
-// What programs have written so far goes to the wire, for a caller after which nothing
-// drains the ring any more (power.c). It gives up when nobody reads the wire, and takes
-// no role, since the wait for that one has no bound.
-void cons_kernel_flush(void);
+// What lies in the ring now goes to the wire, for a caller after which nothing drains the
+// ring any more (power.c). False when nobody reads the wire, or it has not taken all of
+// that in two seconds, which a full ring needs below some 41000 baud. It takes no role, since the wait for that one has no bound.
+bool cons_kernel_flush(void);
 
 #ifdef KERNEL_TESTS
 // #75 test hooks (test-only). The RING needs no dedicated test -- every byte of
@@ -283,6 +289,7 @@ u32  cons_test_tx_ring_peek(u8 *out, u32 n);
 u32  cons_test_tx_dropped(void);
 u32  cons_test_tx_room_waits(void);
 bool cons_test_tx_armed(void);
+void cons_test_tx_disarm(void);          // as before cons_tx_arm, which ends it
 u32  cons_test_tx_ring_capacity(void);
 u64  cons_test_tx_room_wait_ns(void);
 #endif // KERNEL_TESTS

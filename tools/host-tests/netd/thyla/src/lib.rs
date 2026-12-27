@@ -253,10 +253,35 @@ pub unsafe fn t_burrow_protect(va: u64, len: u64, _prot: u64, _flags: u64) -> i6
     }
 }
 
-pub unsafe fn t_weft_share(_va: u64, _len: u64) -> i64 {
-    use std::sync::atomic::{AtomicI64, Ordering};
-    static NEXT: AtomicI64 = AtomicI64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+/// The shares that no guest has claimed, and the next one's number.
+static SHARES: std::sync::Mutex<(Vec<u64>, u64)> = std::sync::Mutex::new((Vec::new(), 1));
+
+/// As the kernel's: only what is mapped whole can be shared.
+pub unsafe fn t_weft_share(va: u64, len: u64) -> i64 {
+    if !MAPPED.lock().unwrap().contains(&(va, len)) {
+        return -1;
+    }
+    let mut s = SHARES.lock().unwrap();
+    let id = s.1;
+    s.1 += 1;
+    s.0.push(id);
+    id as i64
+}
+
+/// 0 for a share taken back, and -1 for one that is not there: claimed, or taken back before.
+pub unsafe fn t_weft_unshare(id: u64) -> i64 {
+    if claim(id) {
+        0
+    } else {
+        -1
+    }
+}
+
+/// What a guest's mapping does with a share. Is it still there?
+pub fn claim(id: u64) -> bool {
+    let mut s = SHARES.lock().unwrap();
+    let at = s.0.iter().position(|&i| i == id);
+    at.map(|i| s.0.swap_remove(i)).is_some()
 }
 
 /// Nothing here posts a service.

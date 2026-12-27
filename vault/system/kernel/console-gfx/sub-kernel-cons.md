@@ -20,7 +20,7 @@ design:
   - "docs/TAPESTRY.md section 18.7 (the renderer drain/feed)"
   - "docs/LIFE-SUPPORT.md LS-8"
 created: 2026-08-02
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 ## Graphical attention and serial posture
 
@@ -279,6 +279,11 @@ ring while the caller is still mid-emit. **A flush is a point in time; the
 hazard is an interval.** The role is what makes the peer park instead, and the
 flush now happens *under* it.
 
+**The role is not enough either.** An echo and a diagnostic line are pushed without it, and
+the ring drains on any CPU while `uart_puts` is at its bytes. The last line of a switched-off
+machine was torn that way (2026-12-27, [[sub-kernel-power]]). So the banner and the three
+lines before it are one push each now, still under the role, which keeps them together.
+
 The kernel-emitter bracket has two deliberate edges:
 
 - **It prefers a torn line to a dropped one.** The begin call returns false when
@@ -357,10 +362,23 @@ flag because its other caller, `cons_kernel_writer_begin`, has no EL0 to return
 `-EINTR` to: it passes false, and a caught note never ends that park. Every
 exit releases what the call took, the reader slot or the writer role.
 
-`cons_kernel_flush` sends what the ring holds to the UART and takes no role. It is
-for the one caller after which nothing drains the ring, the end of the machine
-([[sub-kernel-power]]). It ends when the ring is empty, or when the UART's own wait
-runs out: then nobody reads the wire, and another round would wait as long again.
+`cons_kernel_flush` sends what the ring holds at that moment to the UART and takes no
+role. It is for the one caller after which nothing drains the ring, the end of the machine
+([[sub-kernel-power]]). The ring counts the bytes that have left it (`gone`), so the flush
+knows when the last of those is out though programs write on. The same loop, until the
+ring is empty, runs under the writer role before the boot banner.
+
+The UART's own wait of 50 ms runs out on a wire that is read, too: the TX interrupt fills
+the FIFO again as long as the ring has bytes. Until 2026-12-27 the flush took that for a
+wire without a reader and gave up after one such wait. QEMU's serial line takes bytes at
+once, so no run had shown it.
+It goes on for two seconds now, and says whether it got there. A wire that let nothing go in
+all that time has no reader: the ring remembers that (`unread`), and nobody waits for the
+wire again until a byte has left. A wire that only stands for a moment is waited for. The
+loop offers the CPU after each wait, since a system call is not preempted. The boot waits at
+five places, before its lines and for the room of each. On a wire that nobody reads that is
+four seconds in all at most, since the FIFO still takes some bytes in the first wait. On one
+that goes on but is far too slow it is ten.
 
 A short write means the same to both sinks. The process write taps the renderer
 drain once, after its pushes, with what went out, so the count it returns is
@@ -877,3 +895,22 @@ primitive changes, not just the call.
 
 `kernel/proc.c`'s callers were checked and are fine -- they spend no latch and
 no budget, so a drop there loses one line and marks nothing.
+
+Two forms are for the serial side alone, as `uart_puts` is: neither reaches the screen
+(`cons.line_for_the_serial_side`). `cons_diag_line_emit_serial` is otherwise the same.
+`cons_diag_line_say` is for a line that must not be lost to a full ring, from a caller that
+may wait and holds no lock. The switch-off's lines and the boot banner use it.
+
+The line waits for its room in the same loop as the flush. A program that writes on is parked
+for room and takes each byte as soon as the ring has sent one, so a ring that is full stays
+full. While a line waits, its length is therefore kept from all others (`kept`, one function for
+each push and for the writer's wait: `tx_room`). An echo or another diagnostic line is dropped
+then, as on a full ring: at the pace of a paste, echoes would take each byte that comes free.
+The line goes in under the hold of the lock that saw the room, whole. It is never written past
+the ring: when two seconds did not make the room it is dropped and counted in `dropped`, as
+any other. Only before the ring is armed does it go to the wire itself. The witnesses are
+`cons.line_waits_for_its_room` and `cons.line_on_a_wire_that_stands`.
+
+The loop wakes the parked writer after a drain that moved bytes, as the interrupt does.
+`cons_tx_kick` does not. A writer that was asleep then would sleep on to its own deadline of
+20 ms. No test shows either.

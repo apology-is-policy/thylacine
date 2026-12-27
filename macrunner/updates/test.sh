@@ -51,6 +51,7 @@ release() { "$HERE/../release.sh" "$@" > "$D/release" 2>&1; }
 # <words>: release.sh said no, and said that
 refused() { [ "$r" = 1 ] && /usr/bin/grep -q -- "$1" "$D/release"; }
 
+"$HERE/kept-disk-test.sh" "$D/kept-disk" > "$D/kept-disk.said" 2>&1 & kept=$!
 python3 -B "$HERE/feed.py" self-test > /dev/null; say $? "feed.py's own test"
 app "$D/old" 1; say $? "an app that knows its feed"
 "$HERE/into.sh" "$D/old/Thylacine.app" short "$FEED" 2> /dev/null; [ $? = 1 ]; say $? "a key of another length is refused"
@@ -77,7 +78,7 @@ os.mkdir(out)
 with open(os.path.join(out, "data"), "wb") as f:
     f.write(data)
 with open(os.path.join(out, "manifest"), "w") as f:
-    f.write(f"thylacine guest 1\nfile ramfs.cpio {len(data)} 1\nrun 0 {len(data)}\nend {len(data)} {hashlib.sha256(data).hexdigest()}\n")
+    f.write(f"thylacine guest 2\nbuild 1\nfile ramfs.cpio {len(data)} 1\nrun 0 {len(data)}\nend {len(data)} {hashlib.sha256(data).hexdigest()}\n")
 EOF
 # <name> <commit> <whom the guest is for> [<feed> [<version for a person> [<the guest's commits>]]]: the newer version once
 # more, with a feed on GitHub
@@ -161,20 +162,41 @@ while read -r at code file; do
 done < "$NET/there"
 printf 404
 END
+: > "$NET/tags"
 cat > "$NET/gh" << 'END'
 #!/bin/sh
+[ "$1 $2" != "release list" ] || { cat "$NET/tags"; exit; }
 printf '%s\n' "$*" >> "$NET/told"
 [ ! -e "$NET/fails" ]
 END
 chmod 755 "$NET/curl" "$NET/gh"
-github() { : > "$NET/told"; rm -rf "${D:?}/build/release-0.0.2"; PATH=$NET:$PATH release "$D/good.dmg" --ed-key-file "$D/ours.private" --notes "$D/notes.md"; r=$?; }
+github() { : > "$NET/told"; rm -rf "${D:?}/build/release-0.0.2"; PATH=$NET:$PATH release "$D/good.dmg" --disk "$disk" --ed-key-file "$D/ours.private" --notes "$D/notes.md"; r=$?; }
+# The disk that a version leaves behind: a file with holes, its key, and the page of the scenario that made it.
+disk=$D/disk
+mkdir "$disk" && python3 -B - "$disk/pool.img" <<'EOF' && echo 'what opens it' > "$disk/pool.key"
+import os, sys
+with open(sys.argv[1], "wb") as f:
+    f.truncate(64 << 30)
+    for at in 0, 5 << 20, (64 << 30) - 4096:
+        os.pwrite(f.fileno(), b"%d" % at * 100, at)
+EOF
+printf '%s\n' 'thylacine kept disk 1' "archive $(python3 -B "$HERE/../pack-guest.py" --digest "$D/guest" ramfs.cpio)" 'name ada' 'tried {}' > "$disk/kept"; say $? "a disk that this guest has made"
+[ "$(sed -n 's/^archive //p' "$disk/kept")" = "$(shasum -a 256 "$D/guest/data" | cut -d' ' -f1)" ]; say $? "it names the archive by what is in it"
+no_disk() { PATH=$NET:$PATH release "$D/good.dmg" --ed-key-file "$D/ours.private" "$@"; r=$?; }
+no_disk; refused 'a version leaves a disk behind' && nothing; say $? "a version for people is not released without a disk"
+mkdir "$D/other-disk" && ln "$disk/pool.img" "$disk/pool.key" "$D/other-disk/" && sed "s/^archive .*/archive $(printf %064d 0)/" "$disk/kept" > "$D/other-disk/kept"
+no_disk --disk "$D/other-disk"; refused 'is not a disk that this app.s guest has made' && nothing; say $? "nor with a disk of another guest"
+echo mac-0.0.1 > "$NET/tags"
+no_disk --disk "$disk"; refused 'out, and not tried by the run that made .*: 0.0.1' && nothing; say $? "nor when its guest was not started on the disk of a version that is out"
+: > "$NET/tags"
 # What release.sh prints is run as it stands.
 publish() { sed '1,/^Nothing is published/d' "$D/release" > "$D/publish"; PATH=$NET:$PATH bash "$D/publish"; }
 told() { sed -n "$1p" "$NET/told"; }
 out=https://github.com/a/b/releases/download
 github; [ $r = 0 ] && /usr/bin/grep -q 'no feed is out yet' "$D/release"; say $? "a release for GitHub, the first"
 [ $r = 0 ] || sed 's/^/      /' "$D/release"
-publish; [ "$(wc -l < "$NET/told")" -eq 2 ] && [[ $(told 1) == "release create mac-0.0.2 --repo a/b --target $commit --latest=false "*"/release-0.0.2/good.dmg" ]] &&
+"$HERE/kept-disk.sh" unpack "$D/build/release-0.0.2/disk-0.0.2.tar.xz" "$D/again" && cmp -s "$disk/kept" "$D/again/kept" && rm -rf "${D:?}/again"; say $? "the version's disk is with it"
+publish; [ "$(wc -l < "$NET/told")" -eq 2 ] && [[ $(told 1) == "release create mac-0.0.2 --repo a/b --target $commit --latest=false "*"/release-0.0.2/good.dmg "*"/release-0.0.2/disk-0.0.2.tar.xz" ]] &&
     [[ $(told 2) == "release create mac-feed --repo a/b --target $commit --latest=false "*"/release-0.0.2/appcast.xml" ]]; say $? "what it prints makes two releases, the image's first"
 : > "$NET/told"; touch "$NET/fails"; publish; [ $? != 0 ] && [ "$(wc -l < "$NET/told")" -eq 1 ]; say $? "and no feed when the image's is not made"
 rm "$NET/fails"
@@ -185,9 +207,12 @@ echo "https://github.com/a/b/releases/tag/mac-feed 503" > "$NET/there"; github; 
 older=$D/old/Thylacine.app/Contents/Info.plist
 python3 -B "$HERE/feed.py" make "$new" "$older" "$out/mac-0.0.1/old.dmg" "$(sign ours -p "$new")" > "$D/older.xml" && sign ours "$D/older.xml" > /dev/null &&
     printf '%s\n' "$out/mac-feed/appcast.xml 302 $D/older.xml" "https://github.com/a/b/releases/tag/mac-feed 200" > "$NET/there"
+echo mac-0.0.1 > "$NET/tags"; sed -i '' 's/^tried .*/tried 0.0.1/' "$disk/kept"
 github; [ $r = 0 ] && /usr/bin/grep -q 'version 1 is out' "$D/release" && publish && [[ $(told 2) == "release upload mac-feed --repo a/b --clobber "*"/release-0.0.2/appcast.xml" ]]; say $? "a version after another takes its feed's place"
 [ $r = 0 ] || sed 's/^/      /' "$D/release"
 rm -rf "${D:?}/build/release-0.0.2"
+
+rm -rf "${D:?}/disk" "${D:?}/other-disk"
 
 # Which sources an app says that it is made of.
 of() { git -C "$D/repo" -c user.name=nobody -c user.email=nobody@example.org "$@" > /dev/null 2>&1; }
@@ -213,6 +238,7 @@ feed ours "$D/another.plist" && ! python3 -B "$HERE/feed.py" newest "$D/feed/app
 feed ours "$info" && [ "$(python3 -B "$HERE/feed.py" newest "$D/feed/appcast.xml" "$info")" = 2 ]; say $? "one of this app is"
 printf ' ' >> "$D/feed/appcast.xml"; python3 -B "$HERE/feed.py" newest "$D/feed/appcast.xml" "$info" > /dev/null; say $? "blanks behind the signature say nothing"
 printf '<x/>' >> "$D/feed/appcast.xml"; ! python3 -B "$HERE/feed.py" newest "$D/feed/appcast.xml" "$info" 2> /dev/null; say $? "anything else there does"
+wait $kept; r=$?; cat "$D/kept-disk.said"; say $r "the disks that versions leave behind"
 sum() { echo "updates: $([ $bad = 0 ] && echo 'all right' || echo 'NOT all right')"; exit $bad; }
 [ "$program" != - ] || sum
 

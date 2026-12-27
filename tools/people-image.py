@@ -19,7 +19,7 @@ name in a finished ramfs to be `in`: macrunner/pack-guest.py asks that once more
 What is `in` has to be there for people, too: a tool that a build did not find must not leave out what they are told
 that they have. ramfs and archive see all of theirs at once; pool notes what it lets through, and met asks at the end.
 --self-test also wants a line for each program that tools/build.sh names, before a build stages any, and a disk for each
-name of the pool (disk_of there): the system's, for all that people get but what the running system writes itself.
+name of the pool (disk_of there): the system's, for all that people get, since their pool is made with nothing in it.
 
 Exit 0: as the list has it. 3: something is `out`, or anybody may write to it. 4: something has no line. 5: something
 that is `in` is not there. Another: it could not be looked at."""
@@ -95,14 +95,12 @@ def programs(text):
     return sorted(names)
 
 
-# What is `in` and on the person's own disk, since the system writes it while it runs.
-WRITTEN = {"/lib/aurora/config", "/var/lib/corvus/unfounded"}
 # What is on both disks: each says of itself which build made it. A copy of anything else hides the newer one.
 BOTH = {"/thylacine-version"}
 
 
 def misplaced(rules, text):
-    """What tools/build.sh's disk_of has no disk for, or puts on the person's disk though the system brings it."""
+    """What tools/build.sh's disk_of has no disk for, or puts on the person's disk though people are to have it."""
     body = re.search(r"^disk_of\(\) \{\n.*?^\}\n", text, re.M | re.S)
     if not body:
         raise ValueError("tools/build.sh has no disk_of that this can read")
@@ -114,7 +112,42 @@ def misplaced(rules, text):
     if len(disks) != len(names):
         raise ValueError(f"disk_of was asked for {len(names)} names and answered {len(disks)}")
     return [f"{n}: {d or 'no disk'}" for n, d in zip(names, disks)
-            if d not in ("system", "pool", "system pool") or (rules[n] and d == "pool") != (n in WRITTEN) or (d == "system pool") != (n in BOTH)]
+            if d not in ("system", "pool", "system pool") or rules[n] and d == "pool" or (d == "system pool") != (n in BOTH)]
+
+
+def unprobed(text):
+    """The strings of joey.c without its boot probes, which an image for people is built without. Of any other
+    condition both sides count: one that this does not know keeps a probe in sight, and so does a guard that is lost."""
+    code = re.sub(r'("(?:\\.|[^"\\\n])*")|/\*.*?\*/|//[^\n]*',
+                  lambda m: m.group(1) or re.sub(r"[^\n]", " ", m.group()), text, flags=re.S)
+    depth, off, kept = 0, None, []
+    for line in code.splitlines():
+        word = re.match(r"\s*#\s*(if|else|elif|endif)", line)
+        if word and word.group(1) == "if":
+            depth += 1
+            if off is None and re.fullmatch(r"\s*#\s*if\s+THYLA_BOOT_PROBES\s*", line):
+                off, probes = depth, True
+        elif word and off == depth:
+            probes = False
+            off = None if word.group(1) == "endif" else off
+        depth -= bool(word) and word.group(1) == "endif"
+        kept.append("" if off is not None and probes else line)
+    if depth:
+        raise ValueError("the conditions of usr/joey/joey.c do not end")
+    return [s for m in re.finditer(r'"((?:\\.|[^"\\\n])*)"', "\n".join(kept)) for s in m.group(1).split("\\0")]
+
+
+# joey asks whether the first is there, and goes on without it. The second is the key of a person's pool, which
+# the app adds to their archive (macrunner/app/src/archive.rs).
+LOOKED_FOR = {"bin/pouch-hello-dlopen", "bin/system.key"}
+
+
+def started(rules, text):
+    """The programs that joey names also without its boot probes, and that people do not get: its start ends there."""
+    said = {s[1:] if s.startswith("/bin/") else f"bin/{s}" for s in unprobed(text)}
+    if "bin/stratumd" not in said:
+        raise ValueError("usr/joey/joey.c starts its programs in another way than this reads")
+    return sorted(n for n in said - LOOKED_FOR if is_in(rules, n) is False)
 
 
 def staged(top):
@@ -296,10 +329,22 @@ def self_test():
         except OSError:
             pass
     here = 'disk_of() {\n    case "$1" in /both|/thylacine-version) echo "system pool" ;; /sys*) echo system ;; /own*|/lib/aurora/config) echo pool ;; *) return 1 ;; esac\n}\n'
-    for text, wrong in (("in /both", ["/both: system pool"]), ("in /thylacine-version", []), ("in /sys/a/", []), ("in /lib/aurora/config", []), ("in /sys\nout /own/x*", []),
+    for text, wrong in (("in /both", ["/both: system pool"]), ("in /thylacine-version", []), ("in /sys/a/", []), ("in /lib/aurora/config", ["/lib/aurora/config: pool"]), ("in /sys\nout /lib/aurora/config", []), ("in /sys\nout /own/x*", []),
                         ("in /own/a", ["/own/a: pool"]), ("in /sys\nout /new/", ["/new/: no disk"]), ("in /new", ["/new: no disk"])):
         if misplaced(read_list(text), here) != wrong:
             bad.append(f"the disks of {text!r}: {misplaced(read_list(text), here)}, and not {wrong}")
+    joey = 'run("/bin/stratumd");\n%s\nrun("/bin/cat");\n'
+    probe = 'say("a://b"); x = "cat-probe\\0fast"; // "go-a"\n/* "go-b" */ say("no /bin/go-c here: \\"go-d\\"");'
+    for code, names in ((probe, ["bin/cat-probe"]), ("#if THYLA_BOOT_PROBES\n%s\n#endif", []), ('#if THYLA_BOOT_PROBES\n#if A\n%s\n#endif\nf("/bin/go-e");\n#else\nf("/bin/go-f");\n#endif', ["bin/go-f"]),
+                        ("#if A\n#else\n%s\n#endif", ["bin/cat-probe"]), ("#if THYLA_BOOT_PROBES\n#endif\n%s", ["bin/cat-probe"]), ("#if !THYLA_BOOT_PROBES\n%s\n#endif", ["bin/cat-probe"])):
+        text = joey % code.replace("%s", probe)
+        if started(rules, text) != names:
+            bad.append(f"what joey starts in {text!r}: {started(rules, text)}, and not {names}")
+    for text in ('run("/bin/cat");', joey % "#if THYLA_BOOT_PROBES"):
+        try:
+            bad.append(f"a joey that cannot be read is: {started(rules, text)}")
+        except ValueError:
+            pass
     for b in bad:
         print(f"people-image: SELF-TEST: {b}", file=sys.stderr)
     return 1 if bad else 0
@@ -309,6 +354,12 @@ def main(args):
     if args == ["--self-test"]:
         with open(LIST) as f, open(os.path.join(os.path.dirname(LIST), "build.sh")) as sh:
             rules, text = read_list(f.read()), sh.read()
+        with open(os.path.join(os.path.dirname(LIST), "../usr/joey/joey.c")) as f:
+            tests = started(rules, f.read())
+        if tests:
+            print(f"people-image: joey starts these without its boot probes too, and people do not get them: {few(tests)}\n"
+                  "    An image for people ends at its start. A test belongs inside `#if THYLA_BOOT_PROBES`.", file=sys.stderr)
+            return OUT
         new, wrong = sort_out(rules, programs(text))[1], misplaced(rules, text)
         for w in wrong:
             print(f"people-image: on the wrong disk (disk_of in tools/build.sh): {w}", file=sys.stderr)

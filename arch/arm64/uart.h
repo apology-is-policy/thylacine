@@ -110,6 +110,13 @@ void uart_tx_irq_clear(void);
 void uart_test_tx_stall(bool on);
 bool uart_test_tx_stalled(void);
 uint32_t uart_test_tx_waits_out(void);   // uart_tx_drain_sync's false answers under a stall
+// Under a stall: a wire that is read, but slowly. In each wait of uart_tx_drain_sync, which
+// runs out, `a_wait` bytes leave the ring, and `behind` (or NULL) may write more, or call this
+// again for a wire that changes. None of them reaches the real wire: uart_test_tx_sunk gives
+// the last of them. The stall's end ends it.
+#define UART_TEST_TX_SUNK 64u
+void uart_test_tx_sink(uint32_t a_wait, void (*behind)(void));
+uint32_t uart_test_tx_sunk(uint8_t *out, uint32_t n);
 #endif // KERNEL_TESTS
 
 // #75. Bounded wait for the TX FIFO and the shift register to drain to the wire. The extinction /

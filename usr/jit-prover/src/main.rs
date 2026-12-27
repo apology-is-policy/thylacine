@@ -32,6 +32,11 @@
 //      Destroy it by its own VA; a second destroy fails. (Step 2 also asserts
 //      the sealed create is refused without the capability.)
 //
+// `jit-prover child` proves the way of a process that cannot ask (CORVUS-DESIGN.md 5.7): it starts
+// itself without a root, has the clearance made out to that child by its pid, and the child, which
+// reaches no service, takes it and runs what it wrote. Before that the child is refused, and
+// corvus refuses this process's own pid and init's.
+//
 // Step 5 is the load-bearing one. It is also the only place in the tree where
 // the icache sync is genuinely load-bearing rather than merely correct: skip it
 // and the CPU may fetch the pre-write contents of those physical pages, which
@@ -46,6 +51,8 @@ extern crate alloc;
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
 use alloc::vec::Vec;
+use libthyla_rs::io::{Read, Write};
+use libthyla_rs::process::{Command, Stdio};
 use libthyla_rs::cap::{self, Caps};
 use libthyla_rs::jit::{a64, CodeRegion, JitError, SealedRegion};
 use libthyla_rs::{
@@ -62,6 +69,7 @@ const VERB_CLEARANCE_ACTIVATE: u8 = 15;
 // #139: the SELF form -- corvus authorizes the connection's kernel-stamped
 // principal, no bearer token. Reached by `jit-prover self`.
 const VERB_CLEARANCE_ACTIVATE_SELF: u8 = 18;
+const VERB_CLEARANCE_ACTIVATE_CHILD: u8 = 22;
 const CORVUS_PROTOCOL_VERSION: u8 = 1;
 const TOKEN_LEN: usize = 33;
 const LEVEL_JIT: &[u8] = b"jit";
@@ -218,8 +226,109 @@ fn emit_add7(region: &mut CodeRegion) -> bool {
     true
 }
 
+// The payload every activation ends with: the level, no restriction, the level's own time.
+fn activation(pid: Option<u32>) -> Vec<u8> {
+    let mut p: Vec<u8> = Vec::new();
+    if let Some(pid) = pid {
+        p.extend_from_slice(&pid.to_le_bytes());
+    }
+    p.push(LEVEL_JIT.len() as u8);
+    p.extend_from_slice(LEVEL_JIT);
+    p.extend_from_slice(&[0u8; 16]);
+    p
+}
+
+// The child: no root, so nothing it could name. Its status is all it says; 0 = it was refused
+// before the grant, took it, and ran what it had written.
+fn take_and_run() -> i64 {
+    let mut said = [0u8; 1];
+    if !matches!(CodeRegion::new(4096), Err(JitError::NotPermitted)) {
+        return 10;
+    }
+    if unsafe { t_open(T_WALK_OPEN_FROM_ROOT, b"/srv/corvus".as_ptr(), 11, T_OREAD) } >= 0 {
+        return 11;
+    }
+    if !unsafe { write_all(1, b"r") } {
+        return 12;
+    }
+    if !unsafe { read_exact(0, &mut said) } {
+        return 13;
+    }
+    if cap::use_grant(Caps::from_bits(T_CAP_JIT)).is_err() {
+        return 14;
+    }
+    let Ok(mut region) = CodeRegion::new(4096) else { return 15 };
+    if !emit_add7(&mut region) || !region.publish() {
+        return 16;
+    }
+    let f: extern "C" fn(u64, u64) -> u64 = unsafe { region.entry(0) };
+    if f(35, 100) == 142 { 0 } else { 17 }
+}
+
+fn give_to_child(conn: i64) -> ! {
+    let Ok(mut child) = Command::new("/bin/jit-prover")
+        .arg("taker")
+        .no_root()
+        .caps(0)
+        .env_clear()
+        .stdin(Stdio::Piped)
+        .stdout(Stdio::Piped)
+        .stderr(Stdio::Piped)
+        .spawn()
+    else {
+        fail("jit-prover: FAIL start a child without a root\n")
+    };
+    let pid = child.pid() as u32;
+    let mut ready = [0u8; 1];
+    let up = child.stdout.as_mut().map(|o| matches!(o.read(&mut ready), Ok(1)));
+    if up != Some(true) {
+        fail("jit-prover: FAIL the child was not refused, or did not come up\n");
+    }
+    // Who is not a child of this process is not found, itself included.
+    for other in [unsafe { libthyla_rs::t_getpid() } as u32, 1] {
+        match unsafe { exchange(conn, VERB_CLEARANCE_ACTIVATE_CHILD, &activation(Some(other))) } {
+            Some((3, _)) => {}
+            _ => fail("jit-prover: FAIL a pid that is no child was not refused as one\n"),
+        }
+    }
+    match unsafe { exchange(conn, VERB_CLEARANCE_ACTIVATE_CHILD, &activation(Some(pid))) } {
+        Some((0, r)) if r.len() == 12 && r[4..12] == T_CAP_JIT.to_le_bytes() => {}
+        Some((st, _)) => {
+            t_putstr("jit-prover: FAIL CLEARANCE_ACTIVATE_CHILD status=");
+            t_putstr(dec(st as i64, &mut [0u8; 24]));
+            t_putstr("\n");
+            unsafe { libthyla_rs::t_exits(1) }
+        }
+        None => fail("jit-prover: FAIL CLEARANCE_ACTIVATE_CHILD transport\n"),
+    }
+    if cap::use_grant(Caps::from_bits(T_CAP_JIT)).is_ok() {
+        fail("jit-prover: FAIL the parent took what was made out to its child\n");
+    }
+    let told = child.stdin.as_mut().map(|i| matches!(i.write(b"g"), Ok(1)));
+    if told != Some(true) {
+        fail("jit-prover: FAIL tell the child\n");
+    }
+    match child.wait() {
+        Ok(st) if st.success() => {
+            t_putstr("jit-prover: PASS (CHILD) a process that can name nothing took CAP_JIT and ran its code\n");
+            unsafe { libthyla_rs::t_exits(0) }
+        }
+        Ok(st) => {
+            t_putstr("jit-prover: FAIL the child ended with ");
+            t_putstr(dec(st.raw() as i64, &mut [0u8; 24]));
+            t_putstr("\n");
+            unsafe { libthyla_rs::t_exits(1) }
+        }
+        Err(_) => fail("jit-prover: FAIL wait for the child\n"),
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
+    let mode = libthyla_rs::env::args().nth(1);
+    if mode == Some(b"taker") {
+        return take_and_run();
+    }
     t_putstr("jit-prover: starting (CL-7k I-42 E2E)\n");
 
     // --- Step 2 (before any capability): creation must be REFUSED. -----------
@@ -285,20 +394,17 @@ pub extern "C" fn rs_main() -> i64 {
     //     own stamp (login spawns with SPAWN_IDENTITY_SET). It cannot AUTH at
     //     all -- login's session is bound and handle_auth refuses -- so the
     //     bearer form is unreachable, which is exactly the #139 defect.
-    let want_self =
-        libthyla_rs::env::args().nth(1).map(|a| a == b"self").unwrap_or(false);
+    let want_self = mode == Some(b"self");
+    if mode == Some(b"child") {
+        give_to_child(conn);
+    }
 
     let granted;
     if want_self {
         // No AUTH, no token, no CLEARANCE_LIST (which is itself token-gated).
         // The whole request is "activate jit"; corvus supplies the identity from
         // the kernel's stamp on this connection.
-        let mut act_pl: Vec<u8> = Vec::new();
-        act_pl.push(LEVEL_JIT.len() as u8);
-        act_pl.extend_from_slice(LEVEL_JIT);
-        act_pl.extend_from_slice(&0u64.to_le_bytes()); // self_restrict
-        act_pl.extend_from_slice(&0u64.to_le_bytes()); // valid_until_req
-        let (st, ar) = match unsafe { exchange(conn, VERB_CLEARANCE_ACTIVATE_SELF, &act_pl) } {
+        let (st, ar) = match unsafe { exchange(conn, VERB_CLEARANCE_ACTIVATE_SELF, &activation(None)) } {
             Some(x) => x,
             None => fail("jit-prover: FAIL CLEARANCE_ACTIVATE_SELF transport\n"),
         };

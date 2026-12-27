@@ -12,7 +12,7 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 ## The kernel's hand-overs (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
@@ -209,6 +209,8 @@ retirement rules are mechanically enforced.
   either way once it passed the guards.
 - `p9_dispatch_result.bound_new_fid`: the new fid a walk's reply bound, or
   `P9_NOFID`. An ownerless dispatch hands it to the client's orphan sink.
+  `weft_geom.share_id` is the other thing a late reply can leave the server holding for
+  nobody: an absorbed Rweft fills it, an Rweft that does not parse leaves it 0.
 
 ## Mechanism
 

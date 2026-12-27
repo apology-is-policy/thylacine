@@ -7,7 +7,6 @@
 
 # The system, as joey, login, the warden and the session start it.
 in bin/joey
-in bin/system.key
 in bin/system-disk.key
 in bin/system-disk.version
 in bin/stratumd
@@ -110,10 +109,10 @@ in bin/sntp
 in bin/tcpproxy
 in bin/wget
 
-# The pool.
+# The two disks. People get the system's, and a pool with nothing in it.
 in /thylacine-version
 in /etc/ssl/certs/ca-certificates.crt
-in /lib/aurora/config
+out /lib/aurora/config             # aurora's own, which it makes when somebody changes something
 in /lib/beacon/verbs
 in /lib/dosbox-x/dosbox-x.conf
 in /lib/halcyon/layouts/default
@@ -124,7 +123,6 @@ in /lib/halcyon/themes/
 in /lib/ndb/local
 in /manual/
 in /deck/                          # the manual's page on lantern shows them
-in /var/lib/corvus/unfounded
 in /goroot/VERSION
 in /goroot/go.env
 in /goroot/bin/ambush
@@ -144,6 +142,9 @@ in /goroot/pkg/tool/thylacine_arm64/cover
 in /goroot/pkg/tool/thylacine_arm64/link
 in /goroot/pkg/tool/thylacine_arm64/pack
 in /goroot/pkg/tool/thylacine_arm64/vet
+
+# What opens a disk of this build's. A person's disk has a key of its own, which the app puts into their archive.
+out bin/system.key
 
 # The system's own identity, whose passphrase is in this repository.
 out /var/lib/corvus/system-wrap

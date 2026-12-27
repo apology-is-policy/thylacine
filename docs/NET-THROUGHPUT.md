@@ -615,7 +615,10 @@ dataplane arc the user committed.
     serves itself needs none, it can count.
   - **Teardown / lifetime:** `share_id` is a transient kernel token, consumed exactly once at
     the kernel's `SYS_WEFT_MAP` completion, GC'd (netd-pin released) if the guest dies before
-    mapping. The binding lives in `dev9p_priv`; the data-fid clunk (`dev9p_close`) drops
+    mapping: the kernel's 9P client gives back the share that a late `Rweft` names
+    (`weft_share_give_back`, on a closer), and netd takes back at the flow's end what nobody
+    claimed (`SYS_WEFT_UNSHARE`), for an answer that never came. The registry has 64 entries
+    for the whole system, the compositor's windows among them. The binding lives in `dev9p_priv`; the data-fid clunk (`dev9p_close`) drops
     **both** #847 refs (the guest mapping + netd's registration pin) → the ring Burrow freed
     (I-7). This *is* the `ShareBoundedByFlow` / `NoStaleShareAccess` realization.
   - **Going live here:** the descriptor ring (Weft-3), the readiness ring's park/wake (Weft-4

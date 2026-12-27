@@ -39,6 +39,7 @@
 #include "../../arch/arm64/uart.h"
 #include <thylacine/types.h>
 #include <thylacine/vma.h>
+#include <thylacine/weft.h>
 
 #include "../../mm/phys.h"           // the user pool, full
 
@@ -2522,6 +2523,87 @@ void test_p9_closer_orphan_oom_on_dead_session_quiet(void) {
     spoor_clunk(root);
     p9_attached_unref(a);
     p9_mq_loopback_destroy(fx_mq_a());
+}
+
+// =============================================================================
+// A server named a share in an answer whose asker had died. The closer gives it
+// back to the registry, whose few entries are the whole system's. Not when the id
+// is another server's, and not without memory for the hand-off: then it is the
+// server's until it takes it back itself.
+// =============================================================================
+
+static u64 g_late_share;
+
+static int share_responder(void *ctx, const u8 *req, size_t req_len,
+                           u8 *resp, size_t resp_cap) {
+    int n = rec_responder(ctx, req, req_len, resp, resp_cap);
+    if (n == P9_HDR_LEN + 16 && resp[4] == P9_RWEFT)
+        for (u32 i = 0; i < 8; i++) resp[P9_HDR_LEN + i] = (u8)(g_late_share >> (8 * i));
+    return n;
+}
+
+static void late_asks(void *arg) {
+    struct p9_weft_geom geom;
+    (void)p9_client_weft((struct p9_client *)arg, 0, &geom);
+}
+
+void test_p9_closer_late_share_goes_back(void) {
+    enum { OWN, ANOTHERS, NO_NODE, LEGS };
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct p9_closer_stats base = closer_now();
+    struct Proc *server = proc_alloc();
+    struct Burrow *v = burrow_create_anon(PAGE_SIZE, false);
+    TEST_ASSERT(server && v, "a server and its ring");
+    g_rec_a = (struct srv_rec){0};
+    TEST_EXPECT_EQ(p9_mq_loopback_init(fx_mq_a(), share_responder, &g_rec_a), 0, "mq");
+    struct p9_attached *a = closer_session(p9_mq_loopback_ops_for(fx_mq_a()));
+    TEST_ASSERT(a != NULL, "session");
+    struct Spoor *root = p9_attached_root_spoor(a);   // installs the share sink
+    TEST_ASSERT(root != NULL, "root Spoor");
+    struct p9_client *c = a->client;
+
+    bool asked[LEGS], left[LEGS];
+    int  holds[LEGS];
+    for (int leg = 0; leg < LEGS; leg++) {
+        p9_client_set_server(c, proc_stripes(server) + (leg == ANOTHERS));
+        g_late_share = weft_share_register(server, v);
+        hold_reader(c, true);
+        asked[leg] = g_late_share && test_dying_start(&g_t1_dying, late_asks, c, false);
+        if (asked[leg]) {
+            TEST_YIELD_UNTIL_SOFT(test_dying_parked(&g_t1_dying));
+            test_dying_kill(&g_t1_dying);
+            TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_t1_dying));
+            asked[leg] = test_dying_done(&g_t1_dying);
+            if (asked[leg]) test_dying_reap(&g_t1_dying);
+        }
+        if (leg == NO_NODE) (void)p9_closer_fail_nodes_for_test(1);
+        hold_reader(c, false);
+        for (int i = 0; i < 2; i++) (void)p9_client_reader_pump_ready(c);   // the Rweft, the Rflush
+        (void)p9_closer_fail_nodes_for_test(0);
+        TEST_YIELD_UNTIL_SOFT(closer_quiet());
+        holds[leg] = burrow_handle_count(v);
+        struct Burrow *still = weft_share_claim_from(g_late_share, proc_stripes(server), NULL);
+        left[leg] = still != NULL;
+        if (still) burrow_unref(still);
+    }
+    const u64 handed = c->shares_handed, kept = c->shares_kept;
+    struct p9_closer_stats st = closer_now();
+    spoor_clunk(root);
+    p9_attached_unref(a);
+    p9_mq_loopback_destroy(fx_mq_a());
+    burrow_unref(v);
+    server->state = PROC_STATE_ZOMBIE;
+    proc_free(server);
+
+    TEST_ASSERT(asked[OWN] && asked[ANOTHERS] && asked[NO_NODE], "three askers died in their calls");
+    TEST_ASSERT(!left[OWN], "the share is out of the registry");
+    TEST_EXPECT_EQ(holds[OWN], 1, "and its hold on the ring has gone");
+    TEST_ASSERT(left[ANOTHERS], "a server gives back what it offered, and nobody else's");
+    TEST_ASSERT(left[NO_NODE], "without memory for the hand-off it stays the server's");
+    TEST_EXPECT_EQ(handed, (u64)2, "two were handed on");
+    TEST_EXPECT_EQ(kept, (u64)1, "and one was not");
+    TEST_EXPECT_EQ(st.jobs, base.jobs + 2, "a job each");
+    TEST_EXPECT_EQ(st.job_errors, base.job_errors, "none of them a loss");
 }
 
 // =============================================================================

@@ -10,7 +10,7 @@ validated-by: [gate-smp]
 locks: [lock-proc-table]
 design: ["docs/ARCHITECTURE.md", "docs/IDENTITY-DESIGN.md", "docs/LINEAGE.md"]
 created: 2026-08-01
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 ## Session posting ownership
 
@@ -180,6 +180,7 @@ explicit at both ends, and the paired ACQUIRE load lives in `devproc_debug_autho
 | `proc_setsid` / `setpgid` / `getpgid` / `getsid` | the POSIX session + process-group cores ([[sub-kernel-pts]] and [[sub-kernel-jobctl]] are what read them); `setsid` refuses a caller that leads its group, and one whose number any other process, a corpse too, still has as its group |
 | `proc_page_charge` / `vma_charge` / `shared_map_charge` (+ uncharges) | **policy only** since L-2 — "has an address space" and "is exempt"; the counters and their arithmetic live on the `AddrSpace` ([[lock-vma]] for what the lock does and does not buy) |
 | `proc_page_refund(p, as_id, n)` | the refund of a caller that is no thread of `p`'s, an exec of which may be swapping the space beside it: `n` pages back to `p`'s space if that is the one that paid them, looked at under `g_proc_table_lock`; otherwise to nobody |
+| `proc_page_refund_space(as_id, n)` | the same for a caller that knows no Proc of the space: the first Proc in the table that has it. Nothing when none has: the count ended with the space |
 | `proc_held_limit(p)` / `_for(principal, budget)` | the most memory of files a Proc's handle table may name: 128 MiB, or its page budget if smaller; none for the system principal. The count is the table's ([[sub-kernel-handle]]) |
 | `proc_thread_cap_ok` / `proc_child_cap_ok` | the I-32 creation gates (take the table lock themselves) |
 | `proc_exec_claim(p)` / `proc_exec_dooms(p, t)` | exec's claim on a process with live peers (thread-model C5, ARCH 7.3.3): -1 while a group claim or another exec holds it, or the Proc's death is committed (ARCH 8.8.2; a commit landing after the read crosses the exec, and the new image dies of it at its first EL0 return); otherwise it dooms every other thread, wakes them, and sleeps death-only until the caller is the only live thread, returning -1 only if group death ends the wait. `proc_exec_dooms` is the pointer compare every death predicate reads |
@@ -659,7 +660,7 @@ and 424 with the reaper's folds: `reaped_run_ns`, `reaped_kstack_peak`,
 `proc_cpu_ns` and `proc_kstack_peak` start from; 432 with thread-model C3's
 `threads_lock` and `live_threads`; 456 with C5's `exec_task` and `exec_rendez`,
 and still 456 with C6's `thread_budget`, in the pad after `page_budget` at
-offset 364; 552 with exec's turn, `exec_builder` and `exec_waiters`, 560 with `login_sid`, at the end). Worth naming because the struct is
+offset 364; 552 with exec's turn, `exec_builder` and `exec_waiters`, 568 with the accounts' `voucher_maker` and `login_sid`, 576 with `left_caps`, 608 with `cap_grant`, at the end). Worth naming because the struct is
 otherwise grown strictly by appending, with **every** load-bearing offset
 individually `_Static_assert`ed and each assert carrying the reason its field
 landed where it did. `magic` is at offset 0 so SLUB's
@@ -946,7 +947,8 @@ not being hot. `proc_alloc_in`'s fallible-first ordering costs nothing;
 - `proc_find_by_pid` returns an **unrefcounted** pointer
   ([[seam-proc-find-no-refcount]]) — safe today only because every consumer
   either holds the table lock across its use or lets only *values* escape
-  (`proc_peer_snapshot_by_stripes` is the model to copy).
+  (`proc_peer_snapshot_by_stripes` is the model to copy; `proc_child_snapshot_by_stripes` takes the same
+  fields of a living direct child, found in the parent's own list inside that one walk).
 
 ## Seams
 

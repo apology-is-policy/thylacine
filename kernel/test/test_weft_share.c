@@ -201,6 +201,68 @@ void test_weft_share_owner_gc(void) {
     drop_proc(b);
 }
 
+// A share that nobody came for goes back whole: the entry and its hold, and, where the sharer's
+// own mapping has gone, the memory and what the sharer pays for it. One that was claimed, or that
+// another server offers, is left alone.
+void test_weft_share_given_back(void) {
+    enum { MAPPED, UNMAPPED, CLAIMED, ANOTHERS, LEGS };
+    struct test_retained was = test_retained_now();
+    struct Proc *netd = make_proc(), *other = make_proc();
+    TEST_ASSERT(netd != NULL && other != NULL, "proc_alloc failed");
+    netd->caps = CAP_HW_CREATE;
+    const u64 me = proc_stripes(netd);
+    const u32 base = __atomic_load_n(&netd->as->page_count, __ATOMIC_ACQUIRE);
+    s64  va[LEGS], id[LEGS];
+    u32  pays[LEGS];
+    int  holds[LEGS];
+    u64  freed[LEGS];
+    bool left[LEGS];
+    proc_test_link(netd);                // a refund looks for the space among the Procs
+    proc_test_link(other);               // and finds this one's before it
+    const u32 had = other->as->page_count += 8;
+    for (int leg = 0; leg < LEGS; leg++) {
+        va[leg] = sys_burrow_attach_for_proc(netd, PAGE_SIZE);
+        id[leg] = va[leg] > 0 ? sys_weft_share_for_proc(netd, (u64)va[leg], PAGE_SIZE) : -1;
+        if (id[leg] <= 0) break;
+        struct Burrow *v = vma_lookup(netd, (u64)va[leg])->burrow;
+        struct Burrow *mine = leg == CLAIMED ? weft_share_claim_from((u64)id[leg], me, NULL) : NULL;
+        if (leg == UNMAPPED) (void)sys_burrow_detach_for_proc(netd, (u64)va[leg], PAGE_SIZE);
+        const u64 before = burrow_total_destroyed();
+        weft_share_give_back((u64)id[leg], me + (leg == ANOTHERS));
+        weft_share_give_back((u64)id[leg], 0);
+        freed[leg] = burrow_total_destroyed() - before;
+        pays[leg]  = __atomic_load_n(&netd->as->page_count, __ATOMIC_ACQUIRE) - base;
+        holds[leg] = freed[leg] ? 0 : burrow_handle_count(v);
+        struct Burrow *still = weft_share_claim_from((u64)id[leg], me, NULL);
+        left[leg] = still != NULL;
+        if (still) burrow_unref(still);
+        if (mine)  burrow_unref(mine);
+        if (leg != UNMAPPED) (void)sys_burrow_detach_for_proc(netd, (u64)va[leg], PAGE_SIZE);
+    }
+    const u32 end = __atomic_load_n(&netd->as->page_count, __ATOMIC_ACQUIRE) - base;
+    const u32 others = had - other->as->page_count;
+    other->as->page_count -= 8;
+    proc_test_unlink(other);
+    proc_test_unlink(netd);
+    drop_proc(other);
+    drop_proc(netd);
+
+    const u32 one = (u32)burrow_backing_pages(PAGE_SIZE);
+    for (int leg = 0; leg < LEGS; leg++) TEST_ASSERT(id[leg] > 0, "a ring is attached and shared");
+    TEST_ASSERT(!left[MAPPED] && !left[UNMAPPED], "the entry is free");
+    TEST_EXPECT_EQ(holds[MAPPED], 0, "its hold has gone");
+    TEST_EXPECT_EQ(freed[MAPPED], (u64)0, "the sharer still maps the memory");
+    TEST_EXPECT_EQ((u64)pays[MAPPED], (u64)one, "and pays for it");
+    TEST_EXPECT_EQ(freed[UNMAPPED], (u64)1, "unmapped by the sharer, the memory goes too");
+    TEST_EXPECT_EQ((u64)pays[UNMAPPED], (u64)0, "and the sharer pays no more");
+    TEST_EXPECT_EQ(holds[CLAIMED], 1, "whoever claimed the share keeps its hold");
+    TEST_ASSERT(left[ANOTHERS], "another server cannot give it back");
+    TEST_EXPECT_EQ(holds[ANOTHERS], 1, "nor touch its hold");
+    TEST_EXPECT_EQ((u64)end, (u64)0, "everything is paid back");
+    TEST_EXPECT_EQ((u64)others, (u64)0, "to the space that paid");
+    TEST_ASSERT(test_retained_same(&was), "and the sharer's account has no claim left");
+}
+
 void test_weft_syscall_share(void) {
     struct Proc *netd = make_proc();
     TEST_ASSERT(netd != NULL, "proc_alloc failed");

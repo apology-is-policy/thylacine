@@ -27,7 +27,7 @@ hazards: [haz-shared-stream-desync, haz-single-waiter-rendez, haz-death-path-wak
 abis: []
 design: ["docs/ARCHITECTURE.md sections 21 + 21.10 to 21.13 + 8.8.1.1"]
 created: 2026-07-31
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 ## The reclaim (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
@@ -546,7 +546,10 @@ abandoned WALK's late reply binds its new fid (the session's
 `honour_late_walk`, or the normal arm for an abandoned tag); the demux hands
 that fid to the orphan sink, only when the dispatch succeeded (`client_orphan_fid_locked`: `orphan_handed`, or
 `orphan_kept` when there is no sink or it cannot take the fid, and the fid
-then dies with the session). The `9p: op abandoned` line says which of
+then dies with the session). A late Rweft names a share that nobody will claim: the same arm hands its
+identifier to the share sink (`p9_client_set_share_sink`, `client_orphan_share_locked`:
+`shares_handed`, or `shares_kept`, and then it is the server's until it takes it back
+itself). The `9p: op abandoned` line says which of
 `flush sent` / `flush rolled back` / `flush send failed` / `no flush staged`
 happened; before 2026-09-29 a rolled-back flush read "flush sent".
 The flush sends are EAGAIN-aware WITHOUT pumping (a dying thread must not
@@ -812,7 +815,7 @@ three by-design flows as camouflage.
 |---|---|
 | `demux_orphan_clunk` | `p9_client_clunk_async` never registers an owner, so **every** async Rclunk is ownerless — constant background; so is a Tclunk whose owner died or abandoned it. Classified from the session's tag table (the entry `p9_session_entry(tag)`: `active && kind == P9_TCLUNK`), so an Rlerror answering a clunk counts here, and an Rclunk on any other tag falls to the residue |
 | `demux_orphan_flush` | the #845 abandon path sends its Tflush ownerless, so every abandon's Rflush lands here — death-driven. Classified from the session's tag table (the entry `p9_session_entry(tag)`: `active && kind == P9_TFLUSH`): an Rflush on any other tag falls to the residue |
-| `demux_orphan_late` | an abandoned op's late ORIGINAL reply, classified from the session's tag table (the entry `p9_session_entry(tag)`: `active && (awaiting_flush \|\| abandoned)`) under the same `c->lock`; a walk's bind goes to the orphan sink |
+| `demux_orphan_late` | an abandoned op's late ORIGINAL reply, classified from the session's tag table (the entry `p9_session_entry(tag)`: `active && (awaiting_flush \|\| abandoned)`) under the same `c->lock`; a walk's bind goes to the orphan sink, an Rweft's share to the share sink |
 | `demux_orphan` | **the residue** — a frame no living mechanism accounts for |
 
 The three named flows dispatch against a tag in flight
@@ -827,7 +830,8 @@ op's reply can fail. The residue's dispatch is best effort and never fatal.
 Only the last is a defect signal, and it reads **zero on every healthy
 boot including death flows**, which is what makes it usable: a
 single-digit non-zero is a misroute, tag corruption, or genuine loss
-surfacing. The first four per client are logged. Collapsing any of the
+surfacing. The first four per client that the console's ring had room for are logged
+(`demux_orphan_told`), each as one push that never waits. Collapsing any of the
 three named flows back into the residue would restore the original
 condition, where a constant stream of legitimate async Rclunks buried
 the one frame that mattered.

@@ -13,18 +13,21 @@
 //                                cap_mask all reject; pending count stays 0.
 //   devcap.grant_replace       — re-register for same stripes replaces;
 //                                pending count stays 1.
-//   devcap.grant_table_full    — CAP_GRANT_MAX+1 fresh stripes; last fails.
+//   devcap.grants_do_not_compete — many wait at once, each for its own Proc.
+//   devcap.grant_needs_a_living_target — stripes nobody carries, or a dead
+//                                Proc's → -1.
+//   devcap.grant_expires       — not taken in its window, it is gone.
+//   devcap.grant_stays_with_its_proc — a child is born without its parent's.
 //   devcap.use_gate_no_console — Proc without console-attached → -1.
 //   devcap.use_no_pending      — no grant exists → -1.
 //   devcap.use_basic           — grant + use → writer->caps gains
 //                                CAP_HOSTOWNER; pending count back to 0.
 //   devcap.use_one_shot        — second use after consume → -1.
 //   devcap.use_mismatched_cap  — grant for X, use for Y → -1, grant kept.
-//   devcap.exit_clears_grant   — cap_proc_exit_notify drops the target's
-//                                pending grant.
+//   devcap.exit_clears_grant   — a Proc's end is its grant's end.
 //
-// Each test calls cap_reset_table() first so it starts from an empty
-// grant table (the harness runs tests sequentially in one address space).
+// Each test calls cap_pending_drop_all() first so it starts with no grant
+// waiting (the harness runs tests sequentially in one address space).
 
 #include "test.h"
 
@@ -33,20 +36,27 @@
 #include <thylacine/devcap.h>
 #include <thylacine/proc.h>
 #include <thylacine/spoor.h>
+#include <thylacine/thread.h>
 #include <thylacine/types.h>
 
+#include "../../arch/arm64/timer.h"
 #include "../../mm/slub.h"   // kfree (for the Walkqid allocated by devcap.walk)
 
 // Test-only Proc construction. proc_alloc() draws a fresh stripes, so
 // each test Proc has a unique tag. The console-attached + cap setup is
 // the test's responsibility — the harness deliberately tests both
 // directions (gate-fail and gate-pass).
+//
+// Linked into the process table: a grant is made out only to a Proc that is
+// found there, alive.
 static struct Proc *make_test_proc(void) {
-    return proc_alloc();
+    struct Proc *p = proc_alloc();
+    if (p) proc_test_link(p);
+    return p;
 }
 
 static struct Proc *make_test_proc_with_caps(u64 caps) {
-    struct Proc *p = proc_alloc();
+    struct Proc *p = make_test_proc();
     if (!p) return NULL;
     p->caps = caps;
     return p;
@@ -61,8 +71,31 @@ static struct Proc *make_test_proc_with_caps_console(u64 caps) {
 
 static void drop_test_proc(struct Proc *p) {
     if (!p) return;
+    proc_test_unlink(p);
     p->state = PROC_STATE_ZOMBIE;
     proc_free(p);
+}
+
+// The seat's three calls, in the hold of the lock that proc_seat_op makes them in.
+static long seat_put(struct Proc *writer, caps_t caps, u64 stripes, u64 session) {
+    irq_state_t s = proc_table_lock_acquire();
+    long rc = cap_register_seat_grant_locked(writer, caps, stripes, 0, session,
+                                             CAP_GRANT_FLAG_PROPAGATING);
+    proc_table_lock_release(s);
+    return rc;
+}
+
+static bool seat_release(u64 stripes, u32 session) {
+    irq_state_t s = proc_table_lock_acquire();
+    bool released = cap_release_seat_grant_locked(stripes, session);
+    proc_table_lock_release(s);
+    return released;
+}
+
+static void seat_cancel(u64 stripes, u32 session) {
+    irq_state_t s = proc_table_lock_acquire();
+    cap_cancel_grant_locked(stripes, session);
+    proc_table_lock_release(s);
 }
 
 void test_devcap_registered(void) {
@@ -158,77 +191,173 @@ void test_devcap_open_writeonly(void) {
 }
 
 void test_devcap_grant_gate_no_cap(void) {
-    cap_reset_table();
+    cap_pending_drop_all();
     struct Proc *p = make_test_proc();          // caps = 0
     TEST_ASSERT(p != NULL, "alloc proc");
 
-    long rc = cap_register_grant_for_writer(p, CAP_HOSTOWNER, 0xDEADBEEF);
+    long rc = cap_register_grant_for_writer(p, CAP_HOSTOWNER, proc_stripes(p));
     TEST_EXPECT_EQ(rc, -1, "grant rejected: writer lacks CAP_GRANT_HOSTOWNER");
     TEST_EXPECT_EQ(cap_pending_count(), 0, "pending count stays 0");
+    p->caps = CAP_GRANT_HOSTOWNER;
+    TEST_EXPECT_EQ(cap_register_grant_for_writer(p, CAP_HOSTOWNER, proc_stripes(p)),
+        (long)CAP_GRANT_WRITE_LEN, "control: the capability alone was missing");
 
     drop_test_proc(p);
 }
 
 void test_devcap_grant_gate_bad_args(void) {
-    cap_reset_table();
+    cap_pending_drop_all();
     struct Proc *p = make_test_proc_with_caps(CAP_GRANT_HOSTOWNER);
     TEST_ASSERT(p != NULL, "alloc");
 
     TEST_EXPECT_EQ(cap_register_grant_for_writer(p, CAP_HOSTOWNER, 0), -1,
         "grant rejected: target_stripes == 0");
-    TEST_EXPECT_EQ(cap_register_grant_for_writer(p, 0, 0xABCDEF), -1,
+    TEST_EXPECT_EQ(cap_register_grant_for_writer(p, 0, proc_stripes(p)), -1,
         "grant rejected: cap_mask == 0");
     // CAP_HW_CREATE is not in CAP_GRANTABLE.
-    TEST_EXPECT_EQ(cap_register_grant_for_writer(p, CAP_HW_CREATE, 0xABCDEF), -1,
+    TEST_EXPECT_EQ(cap_register_grant_for_writer(p, CAP_HW_CREATE, proc_stripes(p)), -1,
         "grant rejected: cap_mask not subset of CAP_GRANTABLE");
     TEST_EXPECT_EQ(cap_pending_count(), 0, "pending count stays 0");
+    TEST_EXPECT_EQ(cap_register_grant_for_writer(p, CAP_HOSTOWNER, proc_stripes(p)),
+        (long)CAP_GRANT_WRITE_LEN, "control: the same target takes a right one");
 
     drop_test_proc(p);
 }
 
 void test_devcap_grant_replace(void) {
-    cap_reset_table();
+    cap_pending_drop_all();
     struct Proc *p = make_test_proc_with_caps(CAP_GRANT_HOSTOWNER);
     TEST_ASSERT(p != NULL, "alloc");
+    u64 target = proc_stripes(p);
 
-    TEST_EXPECT_EQ(cap_register_grant_for_writer(p, CAP_HOSTOWNER, 0x111),
+    TEST_EXPECT_EQ(cap_register_grant_for_writer(p, CAP_HOSTOWNER, target),
         (long)CAP_GRANT_WRITE_LEN, "first grant ok");
     TEST_EXPECT_EQ(cap_pending_count(), 1, "1 pending after first");
 
     // Re-register for same stripes — replace, not add.
-    TEST_EXPECT_EQ(cap_register_grant_for_writer(p, CAP_HOSTOWNER, 0x111),
+    TEST_EXPECT_EQ(cap_register_grant_for_writer(p, CAP_HOSTOWNER, target),
         (long)CAP_GRANT_WRITE_LEN, "re-register same stripes ok");
     TEST_EXPECT_EQ(cap_pending_count(), 1, "still 1 pending after replace");
 
     drop_test_proc(p);
-    cap_reset_table();
+    cap_pending_drop_all();
 }
 
-void test_devcap_grant_table_full(void) {
-    cap_reset_table();
-    struct Proc *p = make_test_proc_with_caps(CAP_GRANT_HOSTOWNER);
-    TEST_ASSERT(p != NULL, "alloc");
-
-    // Fill CAP_GRANT_MAX slots with distinct stripes.
-    for (u32 i = 0; i < CAP_GRANT_MAX; i++) {
-        long rc = cap_register_grant_for_writer(p, CAP_HOSTOWNER,
-                                                0x1000ull + i);
-        TEST_EXPECT_EQ(rc, (long)CAP_GRANT_WRITE_LEN, "fill slot ok");
+// Grants that nobody takes keep nobody else's out: a user who asks for many
+// processes and lets them wait does not stop the owner's own elevation.
+void test_devcap_grants_do_not_compete(void) {
+    enum { MANY = 40 };
+    static struct Proc *idle[MANY];
+    const char *why = NULL;
+    cap_pending_drop_all();
+    struct Proc *grantor = make_test_proc_with_caps(CAP_GRANT_CLEARANCE | CAP_GRANT_HOSTOWNER);
+    struct Proc *owner   = make_test_proc_with_caps_console(0);
+    for (u32 i = 0; i < MANY; i++) idle[i] = make_test_proc();
+    if (!grantor || !owner) { why = "alloc"; goto out; }
+    for (u32 i = 0; i < MANY; i++) {
+        if (!idle[i]) { why = "alloc"; goto out; }
+        if (cap_register_clearance_grant_for_writer(grantor, CAP_JIT, proc_stripes(idle[i]), 0, 0x5E55u + i) < 0) {
+            why = "a grant is refused because others wait"; goto out;
+        }
     }
-    TEST_EXPECT_EQ((u32)cap_pending_count(), CAP_GRANT_MAX,
-        "table full of pending");
+    if (cap_pending_count() != MANY) { why = "every one of them waits"; goto out; }
+    if (cap_register_grant_for_writer(grantor, CAP_HOSTOWNER, proc_stripes(owner)) < 0 ||
+        cap_redeem_grant_for_writer(owner, CAP_HOSTOWNER) < 0) {
+        why = "the owner is kept out by grants of others"; goto out;
+    }
+    // Each takes its own, whatever the order, and leaves the rest alone.
+    for (u32 i = MANY; i-- > 0;) {
+        if (cap_redeem_grant_for_writer(idle[i], CAP_JIT) < 0 ||
+            idle[i]->legate_session_id != 0x5E55u + i || cap_pending_count() != (int)i) {
+            why = "each Proc takes the grant that was made out to it"; goto out;
+        }
+    }
+out:
+    for (u32 i = 0; i < MANY; i++) { drop_test_proc(idle[i]); idle[i] = NULL; }
+    drop_test_proc(owner);
+    drop_test_proc(grantor);
+    cap_pending_drop_all();
+    TEST_ASSERT(why == NULL, why);
+}
 
-    // CAP_GRANT_MAX+1th distinct stripes → fails.
-    long rc = cap_register_grant_for_writer(p, CAP_HOSTOWNER,
-                                            0x1000ull + CAP_GRANT_MAX);
-    TEST_EXPECT_EQ(rc, -1, "registration past CAP_GRANT_MAX rejected");
+void test_devcap_grant_needs_a_living_target(void) {
+    cap_pending_drop_all();
+    struct Proc *grantor = make_test_proc_with_caps(CAP_GRANT_HOSTOWNER | CAP_GRANT_CLEARANCE);
+    struct Proc *target  = make_test_proc();
+    struct Proc *gone    = make_test_proc();
+    TEST_ASSERT(grantor && target && gone, "alloc");
+    u64 stripes = proc_stripes(target), nobody = proc_stripes(gone);
+    drop_test_proc(gone);
 
-    drop_test_proc(p);
-    cap_reset_table();
+    TEST_EXPECT_EQ(cap_register_grant_for_writer(grantor, CAP_HOSTOWNER, nobody), -1,
+        "no hostowner grant for stripes that nobody carries");
+    TEST_EXPECT_EQ(cap_register_clearance_grant_for_writer(grantor, CAP_JIT, nobody, 0, 0x5E55), -1,
+        "nor a clearance");
+    target->state = PROC_STATE_ZOMBIE;
+    long dead = cap_register_clearance_grant_for_writer(grantor, CAP_JIT, stripes, 0, 0x5E55);
+    target->state = PROC_STATE_ALIVE;
+    TEST_EXPECT_EQ(dead, -1, "nor one for a process that has ended");
+    TEST_EXPECT_EQ(cap_pending_count(), 0, "nothing waits");
+    TEST_EXPECT_EQ(cap_register_clearance_grant_for_writer(grantor, CAP_JIT, stripes, 0, 0x5E55),
+        (long)CAP_GRANT_CLEARANCE_WRITE_LEN, "control: alive, it gets one");
+
+    drop_test_proc(target);
+    drop_test_proc(grantor);
+    cap_pending_drop_all();
+}
+
+void test_devcap_grant_expires(void) {
+    cap_pending_drop_all();
+    struct Proc *grantor = make_test_proc_with_caps(CAP_GRANT_CLEARANCE);
+    struct Proc *target  = make_test_proc();
+    TEST_ASSERT(grantor && target, "alloc");
+    u64 before = timer_now_ns();
+    TEST_EXPECT_EQ(cap_register_clearance_grant_for_writer(grantor, CAP_JIT, proc_stripes(target), 0, 0x5E55),
+        (long)CAP_GRANT_CLEARANCE_WRITE_LEN, "grant ok");
+    u64 until = target->cap_grant.expiry_ns;
+    TEST_ASSERT(until >= before + CAP_GRANT_EXPIRY_NS && until <= timer_now_ns() + CAP_GRANT_EXPIRY_NS,
+        "it can be taken for the whole window and no longer");
+    target->cap_grant.expiry_ns = timer_now_ns();
+    TEST_EXPECT_EQ(cap_pending_count(), 0, "at its end it waits no more");
+    TEST_EXPECT_EQ(cap_redeem_grant_for_writer(target, CAP_JIT), -1, "and cannot be taken");
+    TEST_EXPECT_EQ(target->caps & CAP_JIT, (caps_t)0, "nothing was gained");
+    TEST_EXPECT_EQ(cap_register_clearance_grant_for_writer(grantor, CAP_JIT, proc_stripes(target), 0, 0x5E56),
+        (long)CAP_GRANT_CLEARANCE_WRITE_LEN, "a new one goes in its place");
+    TEST_EXPECT_EQ(cap_redeem_grant_for_writer(target, CAP_JIT), (long)CAP_USE_WRITE_LEN,
+        "control: in time, it is taken");
+
+    drop_test_proc(target);
+    drop_test_proc(grantor);
+    cap_pending_drop_all();
+}
+
+static caps_t g_child_grant;
+static void grant_child_thunk(void *arg) {
+    (void)arg;
+    __atomic_store_n(&g_child_grant, current_thread()->proc->cap_grant.cap_mask, __ATOMIC_RELEASE);
+    exits("ok");
+}
+
+void test_devcap_grant_stays_with_its_proc(void) {
+    cap_pending_drop_all();
+    irq_state_t s = proc_table_lock_acquire();
+    kproc()->cap_grant.cap_mask  = CAP_JIT;
+    kproc()->cap_grant.expiry_ns = ~0ull;
+    proc_table_lock_release(s);
+    int before = cap_pending_count();
+    __atomic_store_n(&g_child_grant, ~(caps_t)0, __ATOMIC_RELEASE);
+    int pid = rfork(RFPROC, grant_child_thunk, NULL);
+    int status = -1;
+    int reaped = pid > 0 ? wait_pid(&status) : -1;
+    cap_pending_drop_all();
+    TEST_EXPECT_EQ(before, 1, "the parent's grant waits while it forks");
+    TEST_ASSERT(pid > 0 && reaped == pid && status == 0, "a child was born and ended");
+    TEST_EXPECT_EQ(__atomic_load_n(&g_child_grant, __ATOMIC_ACQUIRE), (caps_t)0,
+        "and had no part in it");
 }
 
 void test_devcap_use_gate_no_console(void) {
-    cap_reset_table();
+    cap_pending_drop_all();
     // Set up: a grantor with CAP_GRANT_HOSTOWNER, a redeemer with no
     // console-attached.
     struct Proc *grantor = make_test_proc_with_caps(CAP_GRANT_HOSTOWNER);
@@ -247,11 +376,11 @@ void test_devcap_use_gate_no_console(void) {
 
     drop_test_proc(redeemer);
     drop_test_proc(grantor);
-    cap_reset_table();
+    cap_pending_drop_all();
 }
 
 void test_devcap_use_no_pending(void) {
-    cap_reset_table();
+    cap_pending_drop_all();
     struct Proc *p = make_test_proc_with_caps_console(0);
     TEST_ASSERT(p != NULL, "alloc");
 
@@ -262,7 +391,7 @@ void test_devcap_use_no_pending(void) {
 }
 
 void test_devcap_use_basic(void) {
-    cap_reset_table();
+    cap_pending_drop_all();
     struct Proc *grantor = make_test_proc_with_caps(CAP_GRANT_HOSTOWNER);
     TEST_ASSERT(grantor != NULL, "alloc grantor");
     struct Proc *redeemer = make_test_proc_with_caps_console(0);
@@ -281,7 +410,7 @@ void test_devcap_use_basic(void) {
 
     drop_test_proc(redeemer);
     drop_test_proc(grantor);
-    cap_reset_table();
+    cap_pending_drop_all();
 }
 
 // The precursor gate on the HOSTOWNER arm. The CLEARANCE arm reaches
@@ -292,7 +421,7 @@ void test_devcap_use_basic(void) {
 // test_devcap_use_basic is this test one variable away -- same fixtures, same
 // grant, untainted writer, admitted -- so a blanket refusal cannot pass both.
 void test_devcap_taint_refuses_hostowner_redeem(void) {
-    cap_reset_table();
+    cap_pending_drop_all();
     struct Proc *grantor  = make_test_proc_with_caps(CAP_GRANT_HOSTOWNER);
     struct Proc *redeemer = make_test_proc_with_caps_console(0);
     TEST_ASSERT(grantor && redeemer, "alloc the grantor and the redeemer");
@@ -322,11 +451,11 @@ void test_devcap_taint_refuses_hostowner_redeem(void) {
 
     drop_test_proc(redeemer);
     drop_test_proc(grantor);
-    cap_reset_table();
+    cap_pending_drop_all();
 }
 
 void test_devcap_use_one_shot(void) {
-    cap_reset_table();
+    cap_pending_drop_all();
     struct Proc *grantor = make_test_proc_with_caps(CAP_GRANT_HOSTOWNER);
     TEST_ASSERT(grantor != NULL, "alloc grantor");
     struct Proc *redeemer = make_test_proc_with_caps_console(0);
@@ -343,11 +472,11 @@ void test_devcap_use_one_shot(void) {
 
     drop_test_proc(redeemer);
     drop_test_proc(grantor);
-    cap_reset_table();
+    cap_pending_drop_all();
 }
 
 void test_devcap_use_mismatched_cap(void) {
-    cap_reset_table();
+    cap_pending_drop_all();
     struct Proc *grantor = make_test_proc_with_caps(CAP_GRANT_HOSTOWNER);
     TEST_ASSERT(grantor != NULL, "alloc grantor");
     struct Proc *redeemer = make_test_proc_with_caps_console(0);
@@ -364,25 +493,30 @@ void test_devcap_use_mismatched_cap(void) {
 
     drop_test_proc(redeemer);
     drop_test_proc(grantor);
-    cap_reset_table();
+    cap_pending_drop_all();
 }
 
 void test_devcap_exit_clears_grant(void) {
-    cap_reset_table();
-    struct Proc *grantor = make_test_proc_with_caps(CAP_GRANT_HOSTOWNER);
+    cap_pending_drop_all();
+    struct Proc *grantor = make_test_proc_with_caps(CAP_GRANT_CLEARANCE);
     TEST_ASSERT(grantor != NULL, "alloc grantor");
     struct Proc *target = make_test_proc();
     TEST_ASSERT(target != NULL, "alloc target");
 
-    u64 target_stripes = proc_stripes(target);
-    cap_register_grant_for_writer(grantor, CAP_HOSTOWNER, target_stripes);
-    TEST_EXPECT_EQ(cap_pending_count(), 1, "1 pending before exit-notify");
+    // Of the seat's kind: that one is also reached later by its target's stripes.
+    u64 stripes = proc_stripes(target);
+    TEST_EXPECT_EQ(seat_put(grantor, CAP_DAC_OVERRIDE, stripes, 0x5E55),
+        (long)CAP_GRANT_IMPERIUM_WRITE_LEN, "a held grant waits");
+    TEST_EXPECT_EQ(cap_pending_count(), 1, "1 pending while the target lives");
 
-    // Simulate the target's exit hook (the real exits() calls this).
-    cap_proc_exit_notify(target);
-    TEST_EXPECT_EQ(cap_pending_count(), 0, "pending dropped on target exit");
-
+    target->state = PROC_STATE_ZOMBIE;
+    bool dead = seat_release(stripes, 0x5E55);
+    target->state = PROC_STATE_ALIVE;
+    TEST_EXPECT_EQ(dead, false, "a dead target's grant cannot be released");
+    TEST_EXPECT_EQ(seat_release(stripes, 0x5E55), true, "control: alive, it is");
     drop_test_proc(target);
+    TEST_EXPECT_EQ(seat_release(stripes, 0x5E55), false, "nothing is left to release once it is gone");
+
     drop_test_proc(grantor);
 }
 
@@ -393,48 +527,56 @@ void test_devcap_exit_clears_grant(void) {
 // =============================================================================
 
 void test_devcap_clearance_grant_gate_no_cap(void) {
-    cap_reset_table();
+    cap_pending_drop_all();
     struct Proc *p = make_test_proc();   // caps = 0; lacks CAP_GRANT_CLEARANCE
     TEST_ASSERT(p != NULL, "alloc proc");
 
     long rc = cap_register_clearance_grant_for_writer(
-        p, CAP_DAC_OVERRIDE, 0xDEAD, 0, 0x5E55);
+        p, CAP_DAC_OVERRIDE, proc_stripes(p), 0, 0x5E55);
     TEST_EXPECT_EQ(rc, -1, "clearance grant rejected: lacks CAP_GRANT_CLEARANCE");
     TEST_EXPECT_EQ(cap_pending_count(), 0, "pending count stays 0");
+    p->caps = CAP_GRANT_CLEARANCE;
+    TEST_EXPECT_EQ(cap_register_clearance_grant_for_writer(
+        p, CAP_DAC_OVERRIDE, proc_stripes(p), 0, 0x5E55),
+        (long)CAP_GRANT_CLEARANCE_WRITE_LEN, "control: the capability alone was missing");
 
     drop_test_proc(p);
 }
 
 void test_devcap_clearance_grant_bad_args(void) {
-    cap_reset_table();
+    cap_pending_drop_all();
     struct Proc *p = make_test_proc_with_caps(CAP_GRANT_CLEARANCE);
     TEST_ASSERT(p != NULL, "alloc");
+    u64 mine = proc_stripes(p);
 
     TEST_EXPECT_EQ(cap_register_clearance_grant_for_writer(
         p, CAP_DAC_OVERRIDE, 0, 0, 0x5E55), -1, "reject: target_stripes == 0");
     TEST_EXPECT_EQ(cap_register_clearance_grant_for_writer(
-        p, 0, 0xABC, 0, 0x5E55), -1, "reject: cap_mask == 0");
+        p, 0, mine, 0, 0x5E55), -1, "reject: cap_mask == 0");
     // CAP_HOSTOWNER is NOT in CAP_GRANTABLE_CLEARANCE (it stays on the
     // console-gated hostowner path).
     TEST_EXPECT_EQ(cap_register_clearance_grant_for_writer(
-        p, CAP_HOSTOWNER, 0xABC, 0, 0x5E55), -1,
+        p, CAP_HOSTOWNER, mine, 0, 0x5E55), -1,
         "reject: cap_mask not subset of CAP_GRANTABLE_CLEARANCE");
     // A fork-grantable cap is likewise not clearance-grantable.
     TEST_EXPECT_EQ(cap_register_clearance_grant_for_writer(
-        p, CAP_HW_CREATE, 0xABC, 0, 0x5E55), -1, "reject: fork-grantable cap");
+        p, CAP_HW_CREATE, mine, 0, 0x5E55), -1, "reject: fork-grantable cap");
     TEST_EXPECT_EQ(cap_register_clearance_grant_for_writer(
-        p, CAP_DAC_OVERRIDE, 0xABC, 0, 0), -1, "reject: session_id == 0 sentinel");
+        p, CAP_DAC_OVERRIDE, mine, 0, 0), -1, "reject: session_id == 0 sentinel");
     TEST_EXPECT_EQ(cap_register_clearance_grant_for_writer(
-        p, CAP_DAC_OVERRIDE, 0xABC, 0, 0x100000000ull), -1,
+        p, CAP_DAC_OVERRIDE, mine, 0, 0x100000000ull), -1,
         "reject: session_id exceeds u32");
     TEST_EXPECT_EQ(cap_pending_count(), 0, "pending count stays 0");
+    TEST_EXPECT_EQ(cap_register_clearance_grant_for_writer(
+        p, CAP_DAC_OVERRIDE, mine, 0, 0xFFFFFFFFull),
+        (long)CAP_GRANT_CLEARANCE_WRITE_LEN, "control: the same target takes a right one");
 
     drop_test_proc(p);
-    cap_reset_table();
+    cap_pending_drop_all();
 }
 
 void test_devcap_clearance_redeem_basic(void) {
-    cap_reset_table();
+    cap_pending_drop_all();
     struct Proc *grantor  = make_test_proc_with_caps(CAP_GRANT_CLEARANCE);
     TEST_ASSERT(grantor != NULL, "alloc grantor");
     // The redeemer is NOT console-attached -- a clearance redeem must NOT
@@ -460,7 +602,7 @@ void test_devcap_clearance_redeem_basic(void) {
 
     drop_test_proc(redeemer);
     drop_test_proc(grantor);
-    cap_reset_table();
+    cap_pending_drop_all();
 }
 
 void test_devcap_clearance_audio_graph(void) {
@@ -469,7 +611,7 @@ void test_devcap_clearance_audio_graph(void) {
     // CAP_GRANTABLE_CLEARANCE) and a redeem yields the bit in the redeemer's
     // live caps, with the negative control one variable away (an ungranted
     // peer never carries it -- the exact state nocturned's gate must deny).
-    cap_reset_table();
+    cap_pending_drop_all();
     struct Proc *grantor  = make_test_proc_with_caps(CAP_GRANT_CLEARANCE);
     struct Proc *redeemer = make_test_proc();   // caps = 0, no console
     struct Proc *control  = make_test_proc();   // caps = 0, never granted
@@ -495,11 +637,11 @@ void test_devcap_clearance_audio_graph(void) {
     drop_test_proc(control);
     drop_test_proc(redeemer);
     drop_test_proc(grantor);
-    cap_reset_table();
+    cap_pending_drop_all();
 }
 
 void test_devcap_clearance_self_restriction(void) {
-    cap_reset_table();
+    cap_pending_drop_all();
     struct Proc *grantor  = make_test_proc_with_caps(CAP_GRANT_CLEARANCE);
     struct Proc *redeemer = make_test_proc();
     TEST_ASSERT(grantor && redeemer, "alloc");
@@ -516,11 +658,11 @@ void test_devcap_clearance_self_restriction(void) {
 
     drop_test_proc(redeemer);
     drop_test_proc(grantor);
-    cap_reset_table();
+    cap_pending_drop_all();
 }
 
 void test_devcap_clearance_redeem_beyond_grant(void) {
-    cap_reset_table();
+    cap_pending_drop_all();
     struct Proc *grantor  = make_test_proc_with_caps(CAP_GRANT_CLEARANCE);
     struct Proc *redeemer = make_test_proc();
     TEST_ASSERT(grantor && redeemer, "alloc");
@@ -538,11 +680,11 @@ void test_devcap_clearance_redeem_beyond_grant(void) {
 
     drop_test_proc(redeemer);
     drop_test_proc(grantor);
-    cap_reset_table();
+    cap_pending_drop_all();
 }
 
 void test_devcap_clearance_one_shot(void) {
-    cap_reset_table();
+    cap_pending_drop_all();
     struct Proc *grantor  = make_test_proc_with_caps(CAP_GRANT_CLEARANCE);
     struct Proc *redeemer = make_test_proc();
     TEST_ASSERT(grantor && redeemer, "alloc");
@@ -557,11 +699,11 @@ void test_devcap_clearance_one_shot(void) {
 
     drop_test_proc(redeemer);
     drop_test_proc(grantor);
-    cap_reset_table();
+    cap_pending_drop_all();
 }
 
 void test_devcap_clearance_cross_stripes(void) {
-    cap_reset_table();
+    cap_pending_drop_all();
     struct Proc *grantor  = make_test_proc_with_caps(CAP_GRANT_CLEARANCE);
     struct Proc *target   = make_test_proc();    // grant is FOR this one's stripes
     struct Proc *other    = make_test_proc();    // a DIFFERENT Proc tries to redeem
@@ -577,11 +719,11 @@ void test_devcap_clearance_cross_stripes(void) {
     drop_test_proc(other);
     drop_test_proc(target);
     drop_test_proc(grantor);
-    cap_reset_table();
+    cap_pending_drop_all();
 }
 
 void test_devcap_clearance_valid_until(void) {
-    cap_reset_table();
+    cap_pending_drop_all();
     struct Proc *grantor  = make_test_proc_with_caps(CAP_GRANT_CLEARANCE);
     struct Proc *r1       = make_test_proc();
     struct Proc *r2       = make_test_proc();
@@ -605,15 +747,15 @@ void test_devcap_clearance_valid_until(void) {
     drop_test_proc(r2);
     drop_test_proc(r1);
     drop_test_proc(grantor);
-    cap_reset_table();
+    cap_pending_drop_all();
 }
 
 void test_devcap_clearance_kind_isolation(void) {
     // A clearance grant then a hostowner re-register for the SAME stripes must
     // fully reset the entry to the hostowner kind -- a stale clearance flag
-    // must NOT let a no-console writer redeem. Proves cap_set_entry_locked
-    // resets every discriminator field.
-    cap_reset_table();
+    // must NOT let a no-console writer redeem. Proves that a grant is
+    // replaced as a whole.
+    cap_pending_drop_all();
     struct Proc *grantor  = make_test_proc_with_caps(
         CAP_GRANT_CLEARANCE | CAP_GRANT_HOSTOWNER);
     struct Proc *redeemer = make_test_proc();   // NOT console-attached
@@ -639,7 +781,7 @@ void test_devcap_clearance_kind_isolation(void) {
 
     drop_test_proc(redeemer);
     drop_test_proc(grantor);
-    cap_reset_table();
+    cap_pending_drop_all();
 }
 
 // =============================================================================
@@ -650,7 +792,7 @@ void test_devcap_clearance_kind_isolation(void) {
 // =============================================================================
 
 void test_devcap_imperium_grant_gate_and_bounds(void) {
-    cap_reset_table();
+    cap_pending_drop_all();
     struct Proc *nocap   = make_test_proc();
     struct Proc *grantor = make_test_proc_with_caps(CAP_GRANT_CLEARANCE);
     struct Proc *target  = make_test_proc();
@@ -703,41 +845,39 @@ void test_devcap_imperium_grant_gate_and_bounds(void) {
         CAP_GRANT_FLAG_PROPAGATING),
         (long)CAP_GRANT_IMPERIUM_WRITE_LEN, "propagating imperium level ok");
     TEST_EXPECT_EQ(cap_pending_count(), 1, "one pending (re-register replaced in place)");
-    cap_cancel_imperium_pending(stripes + 1, 0x1A7);
-    cap_cancel_imperium_pending(stripes, 0x1A8);
+    seat_cancel(stripes + 1, 0x1A7);
+    seat_cancel(stripes, 0x1A8);
     TEST_EXPECT_EQ(cap_pending_count(), 1, "cancellation needs exact process and session");
-    cap_cancel_imperium_pending(stripes, 0x1A7);
+    seat_cancel(stripes, 0x1A7);
     TEST_EXPECT_EQ(cap_pending_count(), 0, "failed graphical episode cancels unredeemed grant");
     TEST_EXPECT_EQ(cap_redeem_grant_for_writer(target, CAP_DAC_OVERRIDE), -1,
                    "cancelled grant cannot elevate");
 
-    TEST_EXPECT_EQ(cap_register_seat_grant(grantor, CAP_DAC_OVERRIDE, stripes,
-        0, 0x1A9, CAP_GRANT_FLAG_PROPAGATING), (long)CAP_GRANT_IMPERIUM_WRITE_LEN,
+    TEST_EXPECT_EQ(seat_put(grantor, CAP_DAC_OVERRIDE, stripes, 0x1A9), (long)CAP_GRANT_IMPERIUM_WRITE_LEN,
         "graphical grant published held");
     TEST_EXPECT_EQ(cap_redeem_grant_for_writer(target, CAP_DAC_OVERRIDE), -1,
         "requester cannot redeem before display restoration");
-    TEST_EXPECT_EQ(cap_release_seat_grant(stripes + 1, 0x1A9), false, "wrong incarnation cannot release");
-    TEST_EXPECT_EQ(cap_release_seat_grant(stripes, 0x1AA), false, "wrong session cannot release");
+    TEST_EXPECT_EQ(seat_release(stripes + 1, 0x1A9), false, "wrong incarnation cannot release");
+    TEST_EXPECT_EQ(seat_release(stripes, 0x1AA), false, "wrong session cannot release");
     TEST_EXPECT_EQ(cap_redeem_grant_for_writer(target, CAP_DAC_OVERRIDE), -1,
         "wrong release left grant held");
-    cap_cancel_imperium_pending(stripes, 0x1A9);
-    TEST_EXPECT_EQ(cap_release_seat_grant(stripes, 0x1A9), false, "failed restore cannot release cancelled grant");
-    TEST_EXPECT_EQ(cap_register_seat_grant(grantor, CAP_DAC_OVERRIDE, stripes,
-        0, 0x1AB, CAP_GRANT_FLAG_PROPAGATING), (long)CAP_GRANT_IMPERIUM_WRITE_LEN,
+    seat_cancel(stripes, 0x1A9);
+    TEST_EXPECT_EQ(seat_release(stripes, 0x1A9), false, "failed restore cannot release cancelled grant");
+    TEST_EXPECT_EQ(seat_put(grantor, CAP_DAC_OVERRIDE, stripes, 0x1AB), (long)CAP_GRANT_IMPERIUM_WRITE_LEN,
         "fresh graphical grant");
-    TEST_EXPECT_EQ(cap_release_seat_grant(stripes, 0x1AB), true, "restore commits exact grant");
-    TEST_EXPECT_EQ(cap_release_seat_grant(stripes, 0x1AB), false, "release is one-shot");
+    TEST_EXPECT_EQ(seat_release(stripes, 0x1AB), true, "restore commits exact grant");
+    TEST_EXPECT_EQ(seat_release(stripes, 0x1AB), false, "release is one-shot");
     TEST_EXPECT_EQ(cap_redeem_grant_for_writer(target, CAP_DAC_OVERRIDE), (long)CAP_USE_WRITE_LEN,
         "restored grant redeems");
 
     drop_test_proc(target);
     drop_test_proc(grantor);
     drop_test_proc(nocap);
-    cap_reset_table();
+    cap_pending_drop_all();
 }
 
 void test_devcap_imperium_redeem_propagating(void) {
-    cap_reset_table();
+    cap_pending_drop_all();
     struct Proc *grantor  = make_test_proc_with_caps(CAP_GRANT_CLEARANCE);
     struct Proc *redeemer = make_test_proc();
     TEST_ASSERT(grantor && redeemer, "alloc grantor + redeemer");
@@ -777,8 +917,8 @@ void test_devcap_imperium_redeem_propagating(void) {
     TEST_EXPECT_EQ(plain->legate_flags, (u32)0, "plain scope does NOT propagate");
 
     // Flags isolation on re-register: a PROPAGATING grant replaced in place by
-    // a plain one for the same stripes must redeem PLAIN -- cap_set_entry_locked
-    // resets `flags` with the other discriminators (the kind_isolation twin).
+    // a plain one for the same stripes must redeem PLAIN -- `flags` goes with the
+    // rest of what is replaced (the kind_isolation twin).
     struct Proc *replaced = make_test_proc();
     TEST_ASSERT(replaced != NULL, "alloc replaced");
     u64 rst = proc_stripes(replaced);
@@ -798,11 +938,11 @@ void test_devcap_imperium_redeem_propagating(void) {
     drop_test_proc(plain);
     drop_test_proc(redeemer);
     drop_test_proc(grantor);
-    cap_reset_table();
+    cap_pending_drop_all();
 }
 
 void test_devcap_imperium_nest_refused(void) {
-    cap_reset_table();
+    cap_pending_drop_all();
     struct Proc *grantor = make_test_proc_with_caps(CAP_GRANT_CLEARANCE);
     TEST_ASSERT(grantor != NULL, "alloc grantor");
 
@@ -825,7 +965,7 @@ void test_devcap_imperium_nest_refused(void) {
     TEST_EXPECT_EQ(plain->legate_scope_id, s1, "scope unchanged (no re-tag)");
     TEST_EXPECT_EQ(plain->legate_flags, (u32)0, "still not propagating");
     TEST_EXPECT_EQ(plain->caps & CAP_DAC_OVERRIDE, (u64)0, "no DAC_OVERRIDE gained");
-    cap_reset_table();
+    cap_pending_drop_all();
 
     // (b) Nor can a propagating ROOT redeem a second propagating grant.
     struct Proc *root = make_test_proc();
@@ -842,7 +982,7 @@ void test_devcap_imperium_nest_refused(void) {
     TEST_EXPECT_EQ(cap_pending_count(), 1, "not consumed");
     TEST_EXPECT_EQ(root->legate_caps, (u64)CAP_DAC_OVERRIDE, "flowing set unchanged");
     TEST_EXPECT_EQ(root->caps & CAP_CHOWN, (u64)0, "no CHOWN gained");
-    cap_reset_table();
+    cap_pending_drop_all();
 
     // (c) A MEMBER (scope tag, no ROOT flag) is refused too: the gate keys on
     //     the scope, not the root status.
@@ -862,11 +1002,11 @@ void test_devcap_imperium_nest_refused(void) {
     drop_test_proc(root);
     drop_test_proc(plain);
     drop_test_proc(grantor);
-    cap_reset_table();
+    cap_pending_drop_all();
 }
 
 void test_devcap_further_redeem_keeps_scope(void) {
-    cap_reset_table();
+    cap_pending_drop_all();
     struct Proc *grantor = make_test_proc_with_caps(CAP_GRANT_CLEARANCE);
     struct Proc *root    = make_test_proc();
     TEST_ASSERT(grantor && root, "alloc grantor + root");
@@ -918,5 +1058,5 @@ void test_devcap_further_redeem_keeps_scope(void) {
 
     drop_test_proc(root);
     drop_test_proc(grantor);
-    cap_reset_table();
+    cap_pending_drop_all();
 }

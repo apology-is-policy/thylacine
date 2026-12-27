@@ -148,7 +148,7 @@ struct cons_input {
     // by the display owner, never a termios flag), stored under g_cons.lock and
     // read LOCKLESSLY (relaxed-atomic) in the two cons_emit paths. It gates ONLY
     // the serial sink; the drain tap (aurora), kernel diagnostics + the boot
-    // banner + extinction (all direct uart_puts, never cons_emit) are untouched.
+    // banner + extinction (none goes through cons_emit) are untouched.
     bool        serial_silent;
     // Vote M134: with a renderer as the primary display the log -- what programs say
     // through SYS_PUTS -- goes to the serial line alone, and not between the words of
@@ -567,6 +567,9 @@ struct cons_tx {
     u32         head;                  // next byte to hand the FIFO
     u32         tail;                  // next slot to fill
     u32         count;
+    u64         gone;                  // bytes that have left it, ever
+    u32         kept;                  // room that nobody else takes: a line of the kernel's waits for it
+    bool        unread;                // two seconds were waited for, and nothing has left it since
     bool        armed;                 // the IRQ-driven path is live (post-GIC)
     bool        writing;               // the writer role (one cons_output_write)
     u32         dropped;               // overrun + deadline drops (diagnostic)
@@ -582,7 +585,7 @@ static struct cons_tx g_cons_tx = {
 // Single-waiter by construction -- see the header comment.
 static struct Rendez g_cons_tx_room = RENDEZ_INIT;
 
-// #75-audit F6: count + writing are written under g_cons_tx.lock but read
+// #75-audit F6: count + writing (and kept) are written under g_cons_tx.lock but read
 // LOCKLESSLY in the tsleep conds (cons_tx_has_room / cons_tx_role_free) and the
 // test hook -- a mixed atomic/non-atomic access to one object is a C11 data race
 // (the cons_count_store/load precedent, cons.c above). RELAXED is sufficient:
@@ -590,6 +593,11 @@ static struct Rendez g_cons_tx_room = RENDEZ_INIT;
 // an extra cond re-check), not from these accesses.
 static inline u32  tx_count_load(void)      { return __atomic_load_n(&g_cons_tx.count, __ATOMIC_RELAXED); }
 static inline void tx_count_store(u32 v)    { __atomic_store_n(&g_cons_tx.count, v, __ATOMIC_RELAXED); }
+// How many bytes may go in now.
+static inline u32 tx_room(void) {
+    const u32 taken = tx_count_load() + __atomic_load_n(&g_cons_tx.kept, __ATOMIC_RELAXED);
+    return taken < CONS_TX_RING_SIZE ? CONS_TX_RING_SIZE - taken : 0u;
+}
 static inline bool tx_writing_load(void)    { return __atomic_load_n(&g_cons_tx.writing, __ATOMIC_RELAXED); }
 static inline void tx_writing_store(bool v) { __atomic_store_n(&g_cons_tx.writing, v, __ATOMIC_RELAXED); }
 
@@ -601,6 +609,8 @@ static void cons_tx_drain_locked(void) {
     while (tx_count_load() != 0u) {
         if (!uart_tx_try_putc((char)g_cons_tx.ring[g_cons_tx.head])) break;  // FIFO full
         g_cons_tx.head = (g_cons_tx.head + 1u) & (CONS_TX_RING_SIZE - 1u);
+        g_cons_tx.gone++;
+        g_cons_tx.unread = false;
         tx_count_store(tx_count_load() - 1u);
     }
     uart_tx_irq_set_enabled(tx_count_load() != 0u);
@@ -625,11 +635,10 @@ void cons_tx_drain_from_irq(void) {
 }
 
 // Arm the IRQ-driven path. Until this runs (pre-GIC boot), every byte takes the
-// direct bounded uart_putc, so boot prints and the tooling-ABI banner are
-// unaffected. The ring is empty at arm time, so the transition cannot reorder.
+// direct bounded uart_putc. The ring is empty at arm time, so the transition cannot reorder.
 void cons_tx_arm(void) {
     irq_state_t s = spin_lock_irqsave(&g_cons_tx.lock);
-    g_cons_tx.armed = true;
+    __atomic_store_n(&g_cons_tx.armed, true, __ATOMIC_RELAXED);
     spin_unlock_irqrestore(&g_cons_tx.lock, s);
 }
 
@@ -638,7 +647,7 @@ void cons_tx_arm(void) {
 //
 // Every steady-state console producer pushes its unit under g_cons_tx.lock
 // (cons_tx_push_bulk) and every ring->FIFO drain pops under it (the TX IRQ arm,
-// cons_tx_kick, cons_tx_flush) -- so a CPU that HOLDS this lock owns the wire:
+// cons_tx_kick, cons_tx_drain_until) -- so a CPU that HOLDS this lock owns the wire:
 // no peer can put a byte into the FIFO between the winner's "\n" and its
 // "EXTINCTION: ...\n". The predecessor here (cons_tx_flush_for_dump) took the
 // lock by ONE trylock, drained, and RELEASED it -- so a peer mid-push made it
@@ -676,7 +685,7 @@ void cons_tx_arm(void) {
 // return-holding contract, and nothing exports a claim of the LIVE ring -- a
 // test that took it would silence the console for every test after it.
 //
-// The flush on success is the FULL bounded ring (the healthy cons_tx_flush's
+// The flush on success is the FULL bounded ring (the healthy cons_tx_drain_until's
 // loop shape, drained through the non-spinning try_putc, no TXIM re-eval, no
 // nested lock): with the lock held forever, whatever the pre-crash ring still
 // holds when we stop draining is lost, where the predecessor's one-FIFO flush
@@ -740,24 +749,59 @@ bool cons_tx_claimed_for_dump(void) {
 }
 #endif // KERNEL_TESTS
 
-// #75-audit F3: a bounded SYNCHRONOUS flush for a HEALTHY caller (unlike
-// cons_tx_claim_for_dump's raw try-spin, which is for the dying machine). #75 buffers
-// EL0 output that drains lazily via the TX IRQ, so a residual ring can drain
-// between the byte-by-byte uart_putc calls of the direct-path "Thylacine boot OK"
-// banner and TEAR that tooling-ABI line (TOOLING.md section 10; a torn banner =
-// a false boot-failure, the #74 gate-blindness class). Draining the ring to the
-// wire before the banner closes that window. Bounded: each iteration drains >= 1
-// FIFO or the ring is empty, and a wait that runs out ends it, since nobody reads
-// then. Blocking-lock is safe: the ring lock is held for one FIFO's worth.
-static void cons_tx_flush(void) {
-    for (u32 i = 0; i < CONS_TX_RING_SIZE + 1u; i++) {
+// Drains the ring to the wire until `reached` says so, which is asked under the ring's lock
+// after each drain. For a HEALTHY caller in process context, which holds no spin lock, unlike
+// cons_tx_claim_for_dump's raw try-spin for the dying machine: the lock is held until the FIFO
+// is full, and QEMU's never is.
+//
+// False after two seconds. A wait of uart_tx_drain_sync that runs out says little: on a wire of
+// finite speed the TX interrupt keeps the FIFO full while the ring has bytes. A wire that let
+// nothing go in all that time has no reader, and nobody waits for it again until something goes.
+#define CONS_TX_FLUSH_MAX_NS (2ull * 1000ull * 1000ull * 1000ull)   // a full ring at 115200 baud takes 0.7 s
+static bool cons_tx_drain_until(bool (*reached)(void *), void *arg) {
+    const u64 begun = timer_now_ns();
+    u64 at_first = 0;
+    for (u32 i = 0;; i++) {
+        const bool over = i > CONS_TX_RING_SIZE || timer_now_ns() - begun >= CONS_TX_FLUSH_MAX_NS;
         irq_state_t s = spin_lock_irqsave(&g_cons_tx.lock);
-        cons_tx_drain_locked();          // ring -> FIFO (as much as fits) + TXIM re-eval
-        bool empty = (tx_count_load() == 0u);
+        const u64 before = g_cons_tx.gone;
+        if (i == 0u) at_first = before;
+        cons_tx_drain_locked();              // ring -> FIFO (as much as fits) + TXIM re-eval
+        const u64 gone = g_cons_tx.gone;
+        const bool done = reached(arg);
+        if (over && !done && gone == at_first) g_cons_tx.unread = true;
+        const bool unread = g_cons_tx.unread;
         spin_unlock_irqrestore(&g_cons_tx.lock, s);
-        if (empty) return;
-        if (!uart_tx_drain_sync()) return;   // FIFO full -> wait it out, then drain more
+        if (gone != before) wakeup(&g_cons_tx_room);   // as cons_tx_drain_from_irq does
+        if (done) return true;
+        if (over || unread) return false;
+        (void)uart_tx_drain_sync();          // FIFO full -> wait it out, then drain more
+        sched_loop_offer(SCHED_LOOP_STRIDE - 1u);
     }
+}
+
+static void cons_tx_put_locked(const u8 *b, u32 n) {
+    for (u32 i = 0; i < n; i++) {
+        g_cons_tx.ring[g_cons_tx.tail] = b[i];
+        g_cons_tx.tail = (g_cons_tx.tail + 1u) & (CONS_TX_RING_SIZE - 1u);
+    }
+    tx_count_store(tx_count_load() + n);
+}
+
+static bool tx_is_empty(void *arg) {
+    (void)arg;
+    return tx_count_load() == 0u;
+}
+
+// `arg`: what `gone` is when all is out that lay in the ring at first.
+static bool tx_has_sent(void *arg) { return g_cons_tx.gone >= *(const u64 *)arg; }
+
+// `arg`: a line, which goes in as soon as there is room for the whole of it.
+static bool tx_has_taken(void *arg) {
+    const struct cons_diag_line *l = arg;
+    if (CONS_TX_RING_SIZE - tx_count_load() < l->len) return false;
+    cons_tx_put_locked(l->buf, l->len);
+    return true;
 }
 
 // Push a UNIT of `n` bytes under ONE lock hold (ARCH 23.5.2 "UNIT ATOMICITY").
@@ -777,18 +821,14 @@ static u32 cons_tx_push_bulk(const u8 *b, u32 n, bool all_or_nothing) {
         for (u32 i = 0; i < n; i++) uart_putc((char)b[i]);   // pre-GIC boot path: direct, bounded (#67)
         return n;
     }
-    u32 room = CONS_TX_RING_SIZE - tx_count_load();
+    u32 room = tx_room();
     u32 take = (n <= room) ? n : room;
     if (all_or_nothing && take != n) {
         g_cons_tx.dropped += n;
         spin_unlock_irqrestore(&g_cons_tx.lock, s);
         return 0u;
     }
-    for (u32 i = 0; i < take; i++) {
-        g_cons_tx.ring[g_cons_tx.tail] = b[i];
-        g_cons_tx.tail = (g_cons_tx.tail + 1u) & (CONS_TX_RING_SIZE - 1u);
-    }
-    tx_count_store(tx_count_load() + take);
+    cons_tx_put_locked(b, take);
     spin_unlock_irqrestore(&g_cons_tx.lock, s);
     return take;
 }
@@ -837,7 +877,7 @@ static void cons_tx_count_room_wait(void) {
 
 static int cons_tx_has_room(void *arg) {
     (void)arg;
-    return (int)(tx_count_load() < CONS_TX_RING_SIZE);
+    return (int)(tx_room() != 0u);
 }
 
 static int cons_tx_role_free(void *arg) {
@@ -905,12 +945,12 @@ static void cons_tx_role_release(void) {
 }
 
 // #152: let a KERNEL diagnostic emitter take the same writer role EL0 output
-// takes, so its uart_puts bytes cannot be interleaved by a peer's
-// cons_output_write on another CPU.
+// takes, so that a peer's cons_output_write on another CPU cannot come between
+// its lines.
 //
 // WHY THIS EXISTS RATHER THAN ROUTING THE CALLER THROUGH cons_output_write:
-// the kernel's diagnostics already carry their own CRLF (uart_puts translates
-// NL -> CR NL unconditionally), while cons_output_write applies ONLCR only when
+// the kernel's diagnostics already carry their own CRLF (cons_diag_line_puts
+// writes NL as CR NL unconditionally), while cons_output_write applies ONLCR only when
 // the flag is SET -- and `g_cons.termios` is BSS-zero at boot and set later by
 // the session chain, so at the "Thylacine boot OK" instant the flag state is
 // INDETERMINATE. Routing through it would make the wire bytes of a tooling-ABI
@@ -918,9 +958,9 @@ static void cons_tx_role_release(void) {
 // without touching the bytes.
 //
 // The flush inside begin() is the other half of the same guarantee, and it must
-// happen UNDER the role: cons_tx_flush alone (the #75-audit F3 fix) drains what
-// is ALREADY queued, but a peer that starts a cons_output_write immediately
-// afterwards refills the ring while the caller is mid-uart_puts. Holding the
+// happen UNDER the role: a flush alone (the #75-audit F3 fix) drains what is
+// ALREADY queued, but a peer that starts a cons_output_write immediately
+// afterwards refills the ring before the caller's lines are in it. Holding the
 // role first is what stops that -- the peer parks.
 //
 // Returns false only when a #811 death interrupted the park, in which case the
@@ -928,13 +968,18 @@ static void cons_tx_role_release(void) {
 // note never ends this park: a diagnostic line is not the call's to abandon.
 bool cons_kernel_writer_begin(void) {
     if (cons_tx_role_acquire(false) != 0) return false;
-    cons_tx_flush();
+    (void)cons_tx_drain_until(tx_is_empty, NULL);
     return true;
 }
 
 void cons_kernel_writer_end(void) { cons_tx_role_release(); }
 
-void cons_kernel_flush(void) { cons_tx_flush(); }
+bool cons_kernel_flush(void) {
+    irq_state_t s = spin_lock_irqsave(&g_cons_tx.lock);
+    u64 upto = g_cons_tx.gone + tx_count_load();
+    spin_unlock_irqrestore(&g_cons_tx.lock, s);
+    return cons_tx_drain_until(tx_has_sent, &upto);
+}
 
 #ifdef KERNEL_TESTS
 // #75 test hook -- the release half of cons_test_tx_role_hold.
@@ -964,6 +1009,8 @@ u32 cons_test_tx_ring_free(u32 n, bool wake) {
     u32 have  = tx_count_load();
     u32 freed = (n < have) ? n : have;
     g_cons_tx.head = (g_cons_tx.head + freed) & (CONS_TX_RING_SIZE - 1u);
+    g_cons_tx.gone += freed;
+    g_cons_tx.unread = false;
     tx_count_store(have - freed);
     uart_tx_irq_set_enabled(tx_count_load() != 0u);
     spin_unlock_irqrestore(&g_cons_tx.lock, s);
@@ -997,6 +1044,8 @@ u32 cons_test_tx_room_waits(void) {
     spin_unlock_irqrestore(&g_cons_tx.lock, s);
     return w;
 }
+
+void cons_test_tx_disarm(void) { __atomic_store_n(&g_cons_tx.armed, false, __ATOMIC_RELAXED); }
 
 bool cons_test_tx_armed(void) {
     irq_state_t s = spin_lock_irqsave(&g_cons_tx.lock);
@@ -1071,7 +1120,7 @@ static void cons_emit_bulk(const u8 *b, u32 n) {
     // silenced on the serial sink (the tap above already gave the renderer its
     // copy). Gate AFTER the tap and BEFORE the capture stand-in, so silence
     // suppresses the serial sink whole -- kernel diagnostics + the banner never
-    // reach here (direct uart_puts), so they are unaffected. The silence is
+    // come through here, so they are unaffected. The silence is
     // conditioned on `drain_armed` (a renderer is actually receiving the tap):
     // if the renderer dies, the drain disarms and serial output RESUMES -- else
     // a dead renderer would strand the console with no sink at all (audit F1).
@@ -1255,27 +1304,73 @@ void cons_diag_line_puthex64(struct cons_diag_line *l, u64 v) {
     for (int i = 60; i >= 0; i -= 4) cons_diag_line_putc(l, (u8)hexdigits[(v >> i) & 0xF]);
 }
 
-bool cons_diag_line_emit(struct cons_diag_line *l) {
-    if (!l || l->len == 0u) return true;
-    // A truncated line still ends as a line: the two reserved bytes take the
-    // terminator, so the next writer's output never joins it; the truncation
-    // is visible as the missing tail, not as a joined line. A dangling CR from
-    // a cut "\r\n" is dropped first.
-    if (l->truncated) {
-        if (l->buf[l->len - 1u] == (u8)'\r') l->len--;
-        l->buf[l->len++] = (u8)'\r';
-        l->buf[l->len++] = (u8)'\n';
-    }
-    cons_drain_tap_bulk(l->buf, l->len);
+// A truncated line still ends as a line: the two reserved bytes take the
+// terminator, so the next writer's output never joins it; the truncation
+// is visible as the missing tail, not as a joined line. A dangling CR from
+// a cut "\r\n" is dropped first.
+static void cons_diag_line_end(struct cons_diag_line *l) {
+    if (!l->truncated) return;
+    if (l->buf[l->len - 1u] == (u8)'\r') l->len--;
+    l->buf[l->len++] = (u8)'\r';
+    l->buf[l->len++] = (u8)'\n';
+    l->truncated = false;
+}
+
+static bool cons_diag_line_push(struct cons_diag_line *l, bool screen) {
+    cons_diag_line_end(l);
+    if (screen) cons_drain_tap_bulk(l->buf, l->len);
     // The push is ALL-OR-NOTHING, so a full ring drops the whole unit. Report
     // it: a caller that spent a one-shot latch or a bounded budget on this
     // line needs to know the line never landed, or its instrument silently
     // under-reports and still reads as a measurement.
     bool landed = cons_tx_push_bulk(l->buf, l->len, true) == l->len;
     if (landed) cons_tx_kick();
+    return landed;
+}
+
+static void cons_diag_line_empty(struct cons_diag_line *l) {
     l->len = 0u;
     l->truncated = false;
+}
+
+bool cons_diag_line_emit(struct cons_diag_line *l) {
+    if (!l || l->len == 0u) return true;
+    const bool landed = cons_diag_line_push(l, true);
+    cons_diag_line_empty(l);
     return landed;
+}
+
+bool cons_diag_line_emit_serial(struct cons_diag_line *l) {
+    if (!l || l->len == 0u) return true;
+    const bool landed = cons_diag_line_push(l, false);
+    cons_diag_line_empty(l);
+    return landed;
+}
+
+static void cons_tx_keep(u32 more, u32 less, u32 dropped) {
+    irq_state_t s = spin_lock_irqsave(&g_cons_tx.lock);
+    __atomic_store_n(&g_cons_tx.kept, g_cons_tx.kept + more - less, __ATOMIC_RELAXED);
+    g_cons_tx.dropped += dropped;
+    spin_unlock_irqrestore(&g_cons_tx.lock, s);
+}
+
+// A program that writes on is parked for room, and takes each byte of it as soon as the ring
+// has sent one, and so does the echo of what is typed: without what is kept the line would
+// never fit. The writer is woken when that is given back, since the kick can have emptied the
+// ring, and then no interrupt follows.
+void cons_diag_line_say(struct cons_diag_line *l) {
+    if (!l || l->len == 0u) return;
+    if (!__atomic_load_n(&g_cons_tx.armed, __ATOMIC_RELAXED)) {   // nothing drains the ring yet
+        (void)cons_diag_line_emit_serial(l);
+        return;
+    }
+    cons_diag_line_end(l);
+    cons_tx_keep(l->len, 0u, 0u);
+    const bool in = cons_tx_drain_until(tx_has_taken, l);
+    cons_tx_keep(0u, l->len, in ? 0u : l->len);
+    if (in) cons_tx_kick();
+    wakeup(&g_cons_tx_room);
+    cons_diag_line_empty(l);
 }
 
 // Stage one echoed/output byte into `echo[*necho]`, applying ONLCR (NL -> CR NL).

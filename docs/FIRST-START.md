@@ -12,8 +12,9 @@ spot (INSTALLER.md section 4, the live shape) is not part of this.
 
 - **No secret of a person's is in the image** (INSTALLER.md section 11). An image for others has no
   account, no system identity and no recovery phrase. Every copy makes its own.
-- **The disk's key is in the image** (vote M127), the same one in every copy, and what comes with the
-  image says so (`macrunner/Open me first.txt`). It protects nothing against somebody who has the file. A home has a key of its own,
+- **Nobody's disk key is in the image.** Vote M127 let the first test versions have one key for all; vote M148 gives each
+  person's disk a key of its own, which the app keeps in a file beside it (SYSTEM-DISK-DESIGN.md 7.2). It protects nothing against
+  somebody who has both files, and what comes with the image says so (`macrunner/Open me first.txt`). A home has a key of its own,
   which only its user's passphrase opens, so homes are not concerned.
 - **One name, one passphrase, one recovery phrase** (INSTALLER.md section 8) for the first user and
   for the system identity, which `ADMIN_ELEVATE` opens.
@@ -22,8 +23,8 @@ spot (INSTALLER.md section 4, the live shape) is not part of this.
 
 ## 2. A system without an owner
 
-`/var/lib/corvus/unfounded` says that the system has no owner. The build puts it there instead of the
-two identity files. Its being there is the whole test. A system that has neither the mark nor an
+`/var/lib/corvus/unfounded` says that the system has no owner. `joey` puts it there at the first start,
+into a pool that has nothing in it (SYSTEM-DISK-DESIGN.md 7.2). Its being there is the whole test. A system that has neither the mark nor an
 identity is damaged, and `corvus` refuses to start on it, as it always did: a lost file must not turn
 a founded system into one that takes the next comer for its owner. It refuses too when it cannot
 tell whether the mark is there (CORVUS-DESIGN.md 16.5: only a name that is not there is absent).
@@ -132,7 +133,7 @@ whose console is the serial line the phrase is shown on it, because there is no 
 
 ## 5. The build
 
-`FIRST_START=y` makes such an image: the mark in place of the identity files, no accounts, no recovery
+`FIRST_START=y` makes such an image: a pool with nothing in it, which `joey` fills, no accounts, no recovery
 phrase in `joey` and none in the build's log. It is refused together with anything that is not for
 people (`BC_NOT_FOR_PEOPLE` in `tools/build-config.sh`): the accounts with public passwords, the tests,
 the development levers and private interfaces, a console renderer that leaves the serial line on,
@@ -180,9 +181,10 @@ changed, and no second user can be made. That is for a tool of the host owner's,
 
 Built: `corvus` (`usr/corvus/src/founding.rs`, `handle_found`), `/bin/founding` (`usr/founding/`),
 `joey` (`owner_of_the_system`, `say_unreadable`, the getty loop), `login`'s word for status 9 and its
-`!recover`, the build's `FIRST_START`, and the scenario `ls-first-start` (five starts: the power is cut
-while the phrase is shown and again while the founding is written; the owner logs in, starts again and
-uses the phrase; the table of users is lost).
+`!recover`, the build's `FIRST_START`, and the scenario `ls-first-start` (seven starts: joey fills the empty
+pool, and once more after a cut in that; the power is cut while the phrase is shown and again while the founding is
+written; the owner logs in, starts again and uses the phrase; a founded disk that looks unfinished gets no other
+owner; the table of users is lost). The legs about the empty pool are written and have not run yet.
 
 Run on 2026-12-25 on an Apple M2, on the image that `FIRST_START=y` makes. The scenario passes with
 the power cut 0, 20, 40, 80, 160 and 320 ms behind "Saving.": up to 40 ms the next start asked again,

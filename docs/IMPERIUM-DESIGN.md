@@ -790,12 +790,12 @@ so the operator can veto any of them:**
    child->caps`), not the parent's offer: a spawn mask that omits a flowing bit
    (G9) narrows the flowing set for the whole subtree below and never widens it
    (`FlowNeverWidens`), and `rods` counts caps the Proc really carries.
-5. **The stamp runs under the cap-table lock, before the consume.**
-   `proc_become_legate` is called inside `cap_redeem_grant_for_writer`'s
-   `g_cap_grants.lock` hold (it takes no lock and cannot sleep): the lock is
+5. **The stamp runs under the lock of the pending grant, before the consume.**
+   `proc_become_legate_locked` is called inside `cap_redeem_grant_for_writer`'s
+   `g_proc_table_lock` hold: the lock is
    what serializes two redeems by peer threads of one Proc, which could
    otherwise both read scope 0 and mint two roots, the second overwriting the
-   first's flowing set. Stamping before `cap_clear_locked` means a refusal
+   first's flowing set. Stamping before `cap_grant_clear` means a refusal
    (the nest check, an invalid flag) never loses the grant.
 6. **The straggler close is the parent's `group_exit_msg` re-checked under the
    SAME `g_proc_table_lock` hold as `proc_link_child`.** The child's tag + caps
