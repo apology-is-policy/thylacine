@@ -10652,6 +10652,7 @@ static int joey_main(void) {
                 }
             }
 
+#if THYLA_BOOT_PROBES
             // === /capacity-probe vouchers (MM-2c) ===
             // Memory set aside at an end of a connection, as a program asks for it: a file
             // of the disk's session names the connection, so this waits for the pivot.
@@ -10674,6 +10675,7 @@ static int joey_main(void) {
                 }
                 t_putstr("joey: /capacity-probe vouchers reaped status=0; set aside, given back, ended by an exec\n");
             }
+#endif /* THYLA_BOOT_PROBES (capacity-probe's vouchers) */
 
             // #57: re-establish /proc + /ctl on the pivoted root (mirror /srv +
             // /bin). mkdir each (idempotent -- the Stratum pool persists across
