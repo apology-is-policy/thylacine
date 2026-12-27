@@ -170,15 +170,22 @@ void test_power_words(void) {
         if (say(p, bad[i]) != -(long)T_E_INVAL) taken++;
     const bool quiet = g_offs == 0 && g_reboots == 0 && proc_sessions_end() == SESSIONS_OPEN;
 
-    // What a program wrote last lies in the ring when the word comes.
+    // What a program wrote last lies in the ring when the word comes, and the kernel's own lines
+    // go behind it there, each whole.
     static const u8 last[] = "power.words: the last line of a program\n";
+    static const u8 told[] = "program\npower: switching off\r\npower: the firmware refused\r\n";
+    static u8 ring[256];
+    cons_kernel_flush();
     uart_test_tx_stall(true);
     (void)cons_output_write(last, (long)sizeof last - 1);
     const u32 waits = uart_test_tx_waits_out();
     const long unread = say(p, "off");
     const u32 waited = uart_test_tx_waits_out() - waits;
     const bool lies = g_unsent != 0;
+    const u32 held = cons_test_tx_ring_peek(ring, sizeof ring);
     uart_test_tx_stall(false);
+    u32 same = 0;
+    while (same < sizeof told - 1 && same < held && ring[held - 1 - same] == told[sizeof told - 2 - same]) same++;
     long off = say(p, "off");
     const bool sent = g_unsent == 0;
     long off_nl = say(p, "off\n");
@@ -194,6 +201,7 @@ void test_power_words(void) {
     TEST_ASSERT(quiet, "and does nothing");
     TEST_ASSERT(off == -(long)T_E_OPNOTSUPP && off_nl == off && unread == off, "off: the firmware's refusal is EOPNOTSUPP");
     TEST_ASSERT(lies && sent, "what was written before goes to the wire before the power goes");
+    TEST_EXPECT_EQ(same, (u32)sizeof told - 1, "the kernel's lines go behind it through the ring");
     TEST_EXPECT_EQ(waited, 2u, "a wire that nobody reads is waited for once for the ring and once for the last line");
     TEST_ASSERT(offs == 3 && stray == 0, "off asks the firmware to switch off, each time");
     TEST_ASSERT(re == -(long)T_E_OPNOTSUPP && re_nl == re, "reboot: likewise");

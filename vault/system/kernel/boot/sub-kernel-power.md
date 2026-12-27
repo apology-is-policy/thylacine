@@ -17,7 +17,7 @@ hazards: []
 abis: [abi-caps]
 design: ["docs/POWER-DESIGN.md"]
 created: 2026-12-24
-updated: 2026-12-25
+updated: 2026-12-27
 ---
 ## Purpose
 
@@ -117,10 +117,15 @@ the while. The count can rise from 0 for a few seconds: a child refused with
 ### The last lines reach the wire
 
 `off` ends the machine with whatever the console's ring still holds, and that is where
-the driver's last line lies. So `finish` empties the ring (`cons_kernel_flush`,
-[[sub-kernel-cons]]), writes its own line past it and waits for the UART. It takes no
-writer role, since the wait for that has no bound, so its line can stand inside another
-writer's. A wire that nobody reads ends each of the two waits after 50 ms.
+the driver's last line lies. So `finish` puts its own line behind that as one push
+(`tell`, with a `cons_diag_line`), empties the ring (`cons_kernel_flush`,
+[[sub-kernel-cons]]) and waits for the UART. Other programs still write then: init tells
+of the file server's end. With `uart_puts` past the ring their bytes got in between the
+kernel's (2026-12-27, once in some 40 switch-offs). `tell` takes no writer role, since the
+wait for that has no bound, so its line can stand inside a write that is longer than the
+ring's room, but nothing can stand inside the line. Only a ring without room, which is one
+that nobody reads, has it written past the ring. A wire that nobody reads ends each of the
+two waits after 50 ms.
 
 ### Why a hangup waits for the end of the start
 
