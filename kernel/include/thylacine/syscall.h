@@ -663,13 +663,15 @@ enum {
     // burrow_unref discipline: the installed VMA's mapping_count keeps
     // the Burrow alive, handle_count is 0 (no handle — Tier 1). Pages
     // are eagerly allocated by burrow_create_anon (power-of-2 page
-    // rounding); PTEs install on demand via the user-fault path.
+    // rounding), and every leaf is in when the call returns: no touch
+    // needs memory (ARCH 6.5).
     //
     // Returns the page-aligned base VA (≥ EXEC_USER_BURROW_BASE, so
-    // never negative) on success, -1 on:
+    // never negative) on success, -T_E_NOMEM when the pages or the page
+    // tables are refused, with nothing mapped or charged, -1 on:
     //   - length == 0 or length > BURROW_ATTACH_MAX
     //   - no free range of the rounded length in the burrow window
-    //   - burrow_create_anon / burrow_map OOM
+    //   - burrow_map OOM
     SYS_BURROW_ATTACH = 37,  // arg: length (x0)
 
     // P6-pouch-mem: SYS_BURROW_DETACH(vaddr, length) → 0 / -1
@@ -1759,8 +1761,11 @@ enum {
     //   Tweft). hint_va is reserved (v1.0 ignores it; the kernel picks the VA in
     //   the burrow-attach window). -1 on: bad fd / not a dev9p file / Tweft
     //   failure (e.g. a server with no Tweft handler) / a bad share_id / a share
-    //   that is not the server's to offer / OOM. The mapping can be written; no
-    //   right is asked for, except of a confined Proc: -T_E_ACCES without the write right.
+    //   that is not the server's to offer / OOM; -T_E_NOMEM when the caller's account
+    //   refuses the claim or a page table, and the share is then used up. Every leaf is in
+    //   when the call returns, so no touch needs memory (ARCH 6.5). The mapping can be
+    //   written; no right is asked for, except of a confined Proc: -T_E_ACCES without the
+    //   write right.
     SYS_WEFT_MAP = 82,     // arg: data_fd (x0), hint_va (x1)
 
     // Overcommit / I-32 (ARCH section 6.5 "The overcommit model"). A DEDICATED

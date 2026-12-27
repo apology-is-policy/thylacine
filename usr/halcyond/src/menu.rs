@@ -962,6 +962,78 @@ mod tests {
         );
     }
 
+    /// The cursor can be on an object that is right of the tile: it is at the edge, on its own row.
+    #[test]
+    fn an_object_right_of_the_tile_is_at_its_edge() {
+        let mut t = Transcript::new(libhalcyon::theme::daylight_palette());
+        let mut b = Vec::new();
+        wire::open(&mut b, BOp::Zone, &[("k", "output")]);
+        wire::open(&mut b, BOp::Table, &[("cols", "ll")]);
+        for first in ["short", "a much longer cell, which keeps the second column away from the first"] {
+            wire::open(&mut b, BOp::Row, &[]);
+            wire::open(&mut b, BOp::Cell, &[]);
+            b.extend_from_slice(first.as_bytes());
+            wire::close(&mut b, BOp::Cell);
+            wire::open(&mut b, BOp::Cell, &[]);
+            wire::open(&mut b, BOp::Obj, &[("type", "path"), ("ref", first)]);
+            b.extend_from_slice(b"there");
+            wire::close(&mut b, BOp::Obj);
+            wire::close(&mut b, BOp::Cell);
+            wire::close(&mut b, BOp::Row);
+            b.extend_from_slice(b"\n");
+        }
+        wire::close(&mut b, BOp::Table);
+        wire::close(&mut b, BOp::Zone);
+        t.feed(&b);
+        let flat = Rows::of(&t, 0);
+        let mut gs = GlyphSource::new_vendored(64);
+        for (i, width) in [(0, 200), (1, 200), (0, 900), (1, 900)] {
+            let fr = flat.get(&t, i).unwrap();
+            let run = &runs_on_row(&t, fr)[0];
+            let laid = layout_block(&t.frozen_blocks()[fr.block], width, &sheet(), &mut gs);
+            let (x, y, w, h) = run_rect(&laid, fr.item, fr.row, run.obj).expect("it has a place");
+            let line = laid.lines.iter().find(|l| (l.src_item, l.src_row) == (fr.item, fr.row)).unwrap();
+            assert_eq!((y, h), (line.y, line.h));
+            assert!(if width == 200 { (x, w) == (200, 0) } else { x + w < 900 && w > 0 }, "row {i} of {width}: {x}, {w}");
+            assert_eq!(run_rect(&laid, fr.item, fr.row + 7, run.obj), None, "a row that is not there has none");
+        }
+    }
+
+    /// A menu, a dialog and the help are measured without a glyph of them in the store, so one that is
+    /// full does not make them narrow.
+    #[test]
+    fn a_full_store_does_not_change_what_a_surface_measures() {
+        use crate::{dialog, help};
+        let instrument = crate::layout::sheet_for(
+            &libhalcyon::instrument::Bundle::builtin(libhalcyon::instrument::Profile::Instrument),
+            100,
+            crate::layout::TEST_DISPLAY_W,
+        );
+        let menu = tile_menu(7, "renderer.rs", 3, true);
+        let h = help::Help::from_chords("super+h split-h\nsuper+t picker\n");
+        crate::short::without_spare(|| {
+            for s in [sheet(), instrument] {
+                let sizes = |full: bool| {
+                    let mut gs = GlyphSource::new_vendored(512);
+                    while full && !gs.crowded() {
+                        let cp = 0x4E00 + gs.packer.store.glyphs.len() as u32;
+                        let _ = gs.glyph(FACE_BODY, 64.0, char::from_u32(cp).unwrap());
+                    }
+                    let held = gs.packer.store.glyphs.len();
+                    let d = dialog::Dialog::close_running("transcript", "a program with a long name");
+                    let all = [
+                        menu_size(&menu, &s, &mut gs, 900),
+                        dialog::dialog_size(&d, &s, 1440, 900, &mut gs),
+                        help::help_size(&h, &s, 1440, 900, &mut gs),
+                    ];
+                    assert_eq!(gs.packer.store.glyphs.len(), held, "nothing is packed to measure");
+                    all
+                };
+                assert_eq!(sizes(true), sizes(false));
+            }
+        });
+    }
+
     #[test]
     fn menu_shows_the_resolved_ref_and_the_typed_verbs() {
         let rules = parse(

@@ -1944,6 +1944,43 @@ mod tests {
         assert!((a.glyph as usize) < gs.packer.store.glyphs.len());
     }
 
+    /// A store without memory for a second page, and no room left in its first.
+    fn crowded_store() -> GlyphSource {
+        let mut gs = GlyphSource::new_vendored(512);
+        for cp in 0x4E00.. {
+            if gs.glyph(FACE_BODY, 64.0, char::from_u32(cp).unwrap()).is_none() {
+                return gs;
+            }
+        }
+        unreachable!()
+    }
+
+    #[test]
+    fn a_store_without_memory_for_a_page_is_begun_anew() {
+        crate::short::without_spare(|| {
+            let mut gs = crowded_store();
+            let (pages, glyphs) = (gs.packer.store.pages.len(), gs.packer.store.glyphs.len());
+            assert!(gs.crowded() && pages == 1 && glyphs > 20 && glyphs < 256, "{pages} pages, {glyphs} glyphs");
+            assert!(pages < MAX_ATLAS_PAGES && gs.evict_if_full(), "it is full for want of memory alone");
+            assert!(!gs.crowded() && !gs.evict_if_full());
+            assert!(gs.glyph(FACE_BODY, 64.0, 'x').is_some());
+
+            // A list that found no room is made again, over a store of its own.
+            let mut gs = crowded_store();
+            let mut made = Vec::new();
+            let refs = gs.whole(|gs| {
+                let refs = gs.shape_run(FACE_BODY, 64.0, "new".chars()).0;
+                made.push(refs.len());
+                refs
+            });
+            assert!(made.len() == 2 && made[0] < 3 && refs.len() == 3, "{made:?}");
+            assert!(refs.iter().all(|r| (r.glyph as usize) < gs.packer.store.glyphs.len()));
+            made.clear();
+            gs.whole(|_| made.push(0));
+            assert_eq!(made.len(), 1, "one that has room is made once");
+        });
+    }
+
     #[test]
     fn advance_measures_without_packing_and_agrees_with_glyph() {
         // Layout measures through `advance`: the atlas stays EMPTY however

@@ -5754,13 +5754,205 @@ mod tests {
                         crate::layout::paint_block(&mut to, laid, 0, &mut gs);
                         to.paint(&gs.packer.store);
                     }
-                    let same = px[0].chunks(w).zip(px[1].chunks(w)).all(|(a, b)| a[..w - 60] == b[..w - 60]);
-                    assert!(same || !table, "the same shows (table {table})");
+                    // The ground of a `pre` ends at the margin, and under Instrument its rows do too.
+                    let cut = !table && sheet.flow == crate::layout::Flow::Fractional;
+                    let upto = if table { w } else { w - sheet.pad_x as usize };
+                    let differ = (0..w * h).find(|&p| p % w < upto && px[0][p] != px[1][p]).map(|p| (p / w, p % w));
+                    assert!(differ.is_none() || cut, "the same shows (table {table}), but at {differ:?}");
                 }
                 assert!(rows >= 8, "premise: {rows} rows (table {table}, {:?})", sheet.flow);
                 assert!(most <= 12 * 400 * 60 + (96 << 10), "table {table}: {most} bytes");
             }
         }
+    }
+
+    /// The ballast is what a frame takes (`ballast::bytes_for`), whatever the letters and however often
+    /// they change what they wear.
+    #[test]
+    fn a_view_of_narrow_letters_fits_the_ballast() {
+        use beacon::wire::{self, Op as BOp};
+        use libhalcyon::instrument::{Bundle, Profile};
+        let inst = crate::layout::sheet_for(&Bundle::builtin(Profile::Instrument), 100, 1280);
+        let (w, h) = (1272usize, 360usize);
+        let may = (w * h / 2 * 3) as isize;
+        let (mut most, mut full) = (0, 0);
+        for sheet in [inst, crate::layout::daylight_sheet(100)] {
+            for ch in ['\u{ad}', '\u{200b}', '\u{200a}', '\u{2009}', '\u{2044}', 'i', ' '] {
+                for wears in [["\x1b[31m", "\x1b[32m"], ["\x1b[1m", "\x1b[0m"]] {
+                    for kind in ["raw", "prose", "pre", "table"] {
+                        let mut b = Vec::new();
+                        wire::open(&mut b, BOp::Zone, &[("k", "output")]);
+                        match kind {
+                            "table" => wire::open(&mut b, BOp::Table, &[("cols", "l")]),
+                            "pre" => wire::open(&mut b, BOp::Pre, &[]),
+                            _ => {}
+                        }
+                        for _ in 0..24 {
+                            match kind {
+                                "table" => {
+                                    wire::open(&mut b, BOp::Row, &[]);
+                                    wire::open(&mut b, BOp::Cell, &[]);
+                                }
+                                "prose" => {
+                                    wire::open(&mut b, BOp::Em, &[("class", "strong")]);
+                                    b.extend_from_slice(b"p");
+                                    wire::close(&mut b, BOp::Em);
+                                }
+                                _ => {}
+                            }
+                            for c in 0..700 {
+                                b.extend_from_slice(alloc::format!("{}{ch}", wears[c % 2]).as_bytes());
+                            }
+                            b.extend_from_slice(b"\x1b[0mx");
+                            if kind == "table" {
+                                wire::close(&mut b, BOp::Cell);
+                                wire::close(&mut b, BOp::Row);
+                            }
+                            b.extend_from_slice(b"\n");
+                        }
+                        match kind {
+                            "table" => wire::close(&mut b, BOp::Table),
+                            "pre" => wire::close(&mut b, BOp::Pre),
+                            _ => {}
+                        }
+                        wire::close(&mut b, BOp::Zone);
+                        let mut t = Transcript::new(sheet.theme.terminal);
+                        t.feed(&b);
+                        let mut gs = GlyphSource::new_vendored(512);
+                        let block = t.frozen_blocks().iter().find(|b| !b.items.is_empty()).expect("the lines");
+                        let view = crate::layout::View::Last(h as i32);
+                        let (laid, took, _) = crate::short::peak(|| {
+                            crate::layout::layout_block_in(block, w as i32, &sheet, &mut gs, None, view, None)
+                        });
+                        assert!(took <= may, "{kind} of {ch:?} with {:?}: {took} bytes, not {may}", wears[0]);
+                        most = most.max(took);
+                        full += usize::from(laid.lines.iter().any(|l| l.segs.len() > 150));
+                    }
+                }
+            }
+        }
+        assert!(most > may / 8 && full > 20, "premise: {most} bytes, {full} with a line of many runs");
+    }
+
+    /// Letters of no width beside the others: each column has its place, a click finds the letter that
+    /// shows there, and what shows is what shows without them.
+    #[test]
+    fn a_letter_without_width_belongs_to_the_one_before_it() {
+        use beacon::wire::{self, Op as BOp};
+        let sheet = crate::layout::sheet_for(
+            &libhalcyon::instrument::Bundle::builtin(libhalcyon::instrument::Profile::Instrument),
+            100,
+            1280,
+        );
+        let mut gs = GlyphSource::new_vendored(512);
+        let mut laid = |text: &str| {
+            let mut b = Vec::new();
+            wire::open(&mut b, BOp::Zone, &[("k", "output")]);
+            wire::open(&mut b, BOp::Em, &[("class", "strong")]);
+            b.extend_from_slice(b"nn ");
+            wire::close(&mut b, BOp::Em);
+            b.extend_from_slice(text.as_bytes());
+            b.extend_from_slice(b"\n");
+            wire::close(&mut b, BOp::Zone);
+            let mut t = Transcript::new(sheet.theme.terminal);
+            t.feed(&b);
+            let block = t.frozen_blocks().iter().find(|b| !b.items.is_empty()).expect("the line");
+            layout_block(block, 200, &sheet, &mut gs)
+        };
+        let many = "\u{ad}".repeat(600);
+        for text in [
+            "nnn\u{ad}nnn nnn",
+            "\u{ad}nnn nnn",
+            "nnn\u{ad}",
+            &alloc::format!("nn{many}nn nnn"),
+            &alloc::format!("{many}nn"),
+            "nnnn nnnn nnnn nnnn \u{ad}\u{ad}nnnn nnnn nnnn nnnn \u{ad}nnnn nnnn",
+            "nnnnnnnnnnnnnnnnnnnn\u{ad}nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+        ] {
+            let chars: Vec<char> = "nn ".chars().chain(text.chars()).collect();
+            let (with, without) = (laid(text), laid(&text.replace('\u{ad}', "")));
+            let shown = |l: &LaidBlock| -> Vec<(i32, i32, char)> {
+                let mut out = Vec::new();
+                for line in &l.lines {
+                    for s in &line.segs {
+                        let mut pen = s.x;
+                        for g in line.glyphs_of(s) {
+                            if g.ch != ' ' {
+                                out.push((line.y, pen, g.ch));
+                            }
+                            pen += g.advance;
+                        }
+                    }
+                }
+                out
+            };
+            assert_eq!(shown(&with), shown(&without), "{:?}", text.get(..12));
+            let held: usize = with.lines.iter().map(|l| l.glyphs.len()).sum();
+            assert!(held <= text.replace('\u{ad}', "").len() + 3 + 8, "{held} glyphs held");
+            for (col, &ch) in chars.iter().enumerate() {
+                let line = with.lines.iter().find(|l| l.cols().contains(&col)).unwrap_or_else(|| panic!("column {col} of {}", chars.len()));
+                let x = line.x_of(col).expect("it has a place");
+                if ch != '\u{ad}' && ch != ' ' {
+                    assert_eq!(col_at_x(line, x), Some(col), "the click on column {col}");
+                }
+            }
+        }
+    }
+
+    /// A row of the screen that is right of the tile, on a line that does not wrap, is still a row.
+    #[test]
+    fn a_row_right_of_the_tile_has_its_place() {
+        use beacon::wire::{self, Op as BOp};
+        let sheet = crate::layout::daylight_sheet(100);
+        let mut b = Vec::new();
+        wire::open(&mut b, BOp::Zone, &[("k", "output")]);
+        wire::open(&mut b, BOp::Table, &[("cols", "l")]);
+        wire::open(&mut b, BOp::Row, &[]);
+        wire::open(&mut b, BOp::Cell, &[]);
+        b.extend_from_slice("n".repeat(300).as_bytes());
+        wire::close(&mut b, BOp::Cell);
+        wire::close(&mut b, BOp::Row);
+        b.extend_from_slice(b"\n");
+        wire::close(&mut b, BOp::Table);
+        wire::close(&mut b, BOp::Zone);
+        let mut t = Transcript::new(sheet.theme.terminal);
+        t.feed(&b);
+        let block = t.frozen_blocks().iter().find(|b| !b.items.is_empty()).expect("the table");
+        let laid = layout_block(block, 300, &sheet, &mut GlyphSource::new_vendored(512));
+        let line = laid.lines.iter().find(|l| !l.segs.is_empty()).expect("its row");
+        let from = line.cols().start;
+        let prov: Vec<_> = (0..3).map(|r| (line.src_item, line.src_row, from + 100 * r)).collect();
+        for r in 0..3 {
+            assert_eq!(live_row_spans(&laid, &prov, r, 100), [(line.y, line.h)], "row {r}");
+        }
+        assert!(line.segs.last().unwrap().len < 100, "premise: the second row does not show");
+        assert_eq!(live_run_underline(&laid, &prov, 2, 5, 9, 1), [(line.y + line.h - 1, 300, 300)]);
+        let (x, y, _) = crate::layout::caret_in_block(&laid, line.src_item, line.src_row, from + 250, &sheet);
+        assert_eq!((x, y), (300, line.y), "a caret there is at the edge");
+        assert_eq!(live_row_spans(&laid, &[(line.src_item, line.src_row, from + 400)], 0, 100), []);
+    }
+
+    /// A label over a full store is whole: what waits is painted first, and the store begun anew.
+    #[test]
+    fn a_label_over_a_full_store_is_whole() {
+        let (w, h) = (300usize, 60usize);
+        let mut labels = Vec::new();
+        for full in [false, true] {
+            crate::short::without_spare(|| {
+                let mut gs = GlyphSource::new_vendored(512);
+                while full && !gs.crowded() {
+                    let cp = 0x4E00 + gs.packer.store.glyphs.len() as u32;
+                    let _ = gs.glyph(FACE_BODY, 64.0, char::from_u32(cp).unwrap());
+                }
+                let (mut cart, mut px) = (Cartoon::new(), vec![0u32; w * h]);
+                let mut to = Canvas::onto(&mut cart, &mut px, w);
+                let wide = paint_text(&mut to, &mut gs, 24.0, "Whole label", (5, 40), 0xFFFF_FFFF);
+                to.paint(&gs.packer.store);
+                assert_eq!(gs.gen(), u32::from(full));
+                labels.push((wide, px));
+            });
+        }
+        assert!(labels[0].1.iter().any(|&p| p != 0) && labels[0] == labels[1], "the label lacks something");
     }
 
     /// More glyphs in a frame than the store has room for: it is begun anew on the way, and nothing is blank.

@@ -182,13 +182,12 @@ mod tests {
 
     #[test]
     fn a_large_display_has_a_larger_one() {
-        assert_eq!([bytes_for(1280, 800), bytes_for(1920, 1080)], [LEAST; 2]);
-        assert_eq!(bytes_for(3840, 2160), 8_294_400);
+        assert_eq!([bytes_for(1280, 800), bytes_for(1920, 1080), bytes_for(3840, 2160)], [LEAST, 3_110_400, 12_441_600]);
         let mut b = Ballast::new(bytes_for(3840, 2160), true, 0);
         assert_eq!(b.turn(false, 60 * S, never, |_| panic!("laid")), Turn::Used { tell: true });
-        assert_eq!(b.turn(false, 60 * S, || 16_588_799, |_| panic!("laid without room")), Turn::Same);
+        assert_eq!(b.turn(false, 60 * S, || 12_441_599, |_| panic!("laid without room")), Turn::Same);
         let next = b.deadline(false, 60 * S).unwrap();
-        assert_eq!(b.turn(false, next, || 16_588_800, |n| n == 8_294_400), Turn::Back);
+        assert_eq!(b.turn(false, next, || 24_883_200, |n| n == 12_441_600), Turn::Back);
     }
 
     #[test]

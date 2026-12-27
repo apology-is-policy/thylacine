@@ -29,9 +29,9 @@
 //     where order = ceil_log2(page_count). Size rounded up to page_count
 //     * PAGE_SIZE. Wasted memory possible for non-power-of-two page_count
 //     (acceptable for tests; production-grade per-page allocation deferred).
-//   - burrow_map creates a VMA via vma_alloc + vma_insert. PTE installation
-//     is deferred to demand-paging via the user-mode fault path (P3-Dc);
-//     burrow_map only installs the VMA.
+//   - burrow_map creates a VMA via vma_alloc + vma_insert, and no PTE: a
+//     touch installs one (P3-Dc), or burrow_fill all of them, which every call
+//     that hands out memory that is there does.
 //   - SMP-safe lifecycle (#847): handle_count + mapping_count + the
 //     dual-counter free decision are serialized by a per-Burrow spin_lock.
 //     A multi-threaded Proc (stratumd) can have one thread close a Burrow
@@ -92,9 +92,8 @@ enum burrow_type {
     //     handle_close on the user's KObj_DMA handle and burrow_unmap on
     //     the user's VMA can race; either path drops a ref on KObj_DMA
     //     and the last one frees the pages).
-    //   - The PTE attrs at userland_demand_page time are Normal cacheable
-    //     (matches BURROW_TYPE_ANON; distinct from BURROW_TYPE_MMIO which
-    //     uses Device-nGnRnE).
+    //   - The PTE attrs are Normal cacheable (matches BURROW_TYPE_ANON;
+    //     distinct from BURROW_TYPE_MMIO which uses Device-nGnRnE).
     // burrow_unref of a DMA Burrow skips free_pages and calls
     // kobj_dma_unref(kobj_dma) to release the held reference.
     BURROW_TYPE_DMA     = 3,
@@ -496,10 +495,9 @@ struct Burrow *burrow_create_hostmem(struct KObj_PCI *kobj_pci, u64 pa,
 //   - kobj_dma->size == 0 (defensive; kobj_dma_create rejects).
 //   - SLUB OOM.
 //
-// Distinct from burrow_create_mmio at the demand-page layer: DMA Burrows
-// install Normal cacheable PTEs (CPU + device coherent on QEMU virt's
-// VirtIO transports), MMIO Burrows install Device-nGnRnE PTEs. The
-// dispatch happens in arch/arm64/fault.c::userland_demand_page.
+// Distinct from burrow_create_mmio in its leaves: DMA Burrows have Normal
+// cacheable PTEs (CPU + device coherent on QEMU virt's VirtIO transports),
+// MMIO Burrows Device-nGnRnE ones. burrow_pages_there decides.
 struct Burrow *burrow_create_dma(struct KObj_DMA *kobj_dma);
 
 // REVENANT / I-36: burrow_create_file — the file-backed demand-paged text
@@ -1246,7 +1244,7 @@ int burrow_share_into(struct Proc *dst, struct Burrow *v, u64 vaddr, u32 prot);
 struct Burrow *burrow_create_waterhole(size_t size, bool exempt);
 
 // Maps [offset, offset + length) of waterhole `v` at `vaddr`, R or RW, without a leaf:
-// burrow_fill_waterhole puts them in. Counts the WHOLE object against p's shared-in limit,
+// burrow_fill puts them in. Counts the WHOLE object against p's shared-in limit,
 // whatever part is mapped, because any part keeps the whole alive; the VMA carries
 // VMA_FLAG_SHARED_IN, so its teardown gives that back, a fork is refused, and no
 // protect, decommit or partial detach touches it.
@@ -1259,15 +1257,24 @@ struct Burrow *burrow_create_waterhole(size_t size, bool exempt);
 int burrow_map_waterhole(struct Proc *p, struct Burrow *v, u64 vaddr,
                          size_t length, u32 prot, u64 offset);
 
-// Every leaf of the mapping just made, SCHED_LOOP_STRIDE a hold, so that no touch of it
-// needs memory once the program has the address. Called with p->as->lock held, in the hold
-// that made it; the lock is free after. The page tables are charged to p's space as any
-// mapping's are.
+// The `n` pages of `v` from byte `off` on (page-aligned, all inside it), and the MAIR index
+// they are mapped with, for memory that is there from its birth: an eager block, a device's
+// window, a DMA buffer, host memory, a waterhole, a sealed code region. The one place that
+// knows, for a touch (arch/arm64/fault.c) and for burrow_fill. False for any other type, and
+// for a page that is not there.
+bool burrow_pages_there(struct Burrow *v, u64 off, paddr_t *pa, u32 n, u32 *mair);
+
+// Every leaf of the mapping of all or a part of `v` just made at [vaddr, vaddr + length),
+// SCHED_LOOP_STRIDE a hold. A call that hands out memory which is there owes its caller
+// the page tables too (ARCH 6.5): had at the touch, they are refused at the touch, and
+// that ends the program. `v` is as burrow_pages_there wants it. Called with p->as->lock
+// held, in the hold that made the mapping, and with a reference to `v` of the caller's own;
+// the lock is free after. The page tables are charged to p's space as any mapping's are.
 //   -T_E_NOMEM  a page table is refused: the mapping has gone, and all that it cost
 //   -T_E_IO     the thread is to die; the mapping stands, with the leaves so far
 // A sibling may unmap it between two holds. Then the rest is left out, and the answer is 0,
 // as if that had come after the call.
-int burrow_fill_waterhole(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length);
+int burrow_fill(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length);
 
 // The direct-map address of page `slot` of waterhole `v`, which the caller holds a
 // reference to; NULL past its end. Good for as long as the reference: a waterhole's

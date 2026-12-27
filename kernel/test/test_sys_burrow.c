@@ -28,6 +28,11 @@
 //   sys_burrow.detach_mmio_map_by_identity
 //     an MMIO map below the window, larger than BURROW_ATTACH_MAX,
 //     detaches and releases the device-register claim.
+//   sys_burrow.memory_comes_with_its_leaves
+//     an attach, a Loom's ring, a DMA map and a sealed code region: with room for
+//     exactly what it costs every page has its leaf, with less it is refused whole.
+//   sys_burrow.a_sibling_between_the_leaves
+//     what a sibling unmaps or protects while a long attach puts its leaves in.
 
 #include "test.h"
 
@@ -44,6 +49,10 @@
 #include <thylacine/thread.h>       // D-3c F1: current_thread()->preempt_count
 #include <thylacine/types.h>
 #include <thylacine/vma.h>
+#include <thylacine/caps.h>
+#include <thylacine/handle.h>
+#include <thylacine/loom.h>
+#include "../../arch/arm64/mmu.h"
 
 static void drop_proc(struct Proc *p) {
     if (!p) return;
@@ -1098,5 +1107,177 @@ void test_burrow_map_fixed_refuses_code_alias(void) {
     TEST_ASSERT(vma != NULL && vma->burrow == code,
                 "the CODE VMA survives the refused replace");
 
+    drop_proc(p);
+}
+
+// =============================================================================
+// A call that hands out memory which is there owes the page tables too (ARCH 6.5).
+// =============================================================================
+
+const char *test_comes_with_its_leaves(struct Proc *p, s64 (*call)(void *), void (*undo)(void *, u64),
+                                       void *arg, u64 length, bool write) {
+    struct AddrSpace *as = p->as;
+    const u32 budget = as->page_budget, paid = as->page_count, tables = as->pgtable_pages;
+    const u32 maps = as->vma_count, lent = as->shared_map_pages;
+#define UNCHANGED() (as->page_count == paid && as->pgtable_pages == tables && as->vma_count == maps && \
+                     as->shared_map_pages == lent)
+    s64 va = call(arg);
+    if (va <= 0) return "the call, with room to spare";
+    const u32 cost = as->page_count - paid, for_tables = as->pgtable_pages - tables;
+    undo(arg, (u64)va);
+    if (!UNCHANGED()) return "undone, it costs nothing";
+    if (!for_tables) return "(premise) it has page tables of its own";
+
+    const char *error = NULL;
+    for (u32 room = cost - for_tables; room <= cost && !error; room++) {
+        as->page_budget = paid + room;
+        va = call(arg);
+        if (room < cost && va != -(s64)T_E_NOMEM) error = "short of a page table it is refused";
+        else if (room < cost && !UNCHANGED())     error = "and leaves nothing behind";
+        else if (room == cost && va <= 0)         error = "with room for just what it costs it is made";
+        for (u64 at = 0; !error && va > 0 && at < length; at += PAGE_SIZE)
+            if (!mmu_user_pte_admits(as, (u64)va + at, write, !write)) error = "a page has no leaf";
+        if (va > 0) undo(arg, (u64)va);
+    }
+    as->page_budget = budget;
+    if (!error && !UNCHANGED()) error = "nothing is left of it";
+#undef UNCHANGED
+    return error;
+}
+
+struct maker {
+    struct Proc *p;
+    u64          length;
+    hidx_t       fd;
+};
+static s64 attach_call(void *arg) {
+    struct maker *m = arg;
+    return sys_burrow_attach_for_proc(m->p, m->length);
+}
+static void detach_undo(void *arg, u64 va) {
+    struct maker *m = arg;
+    (void)sys_burrow_detach_for_proc(m->p, va, m->length);
+}
+static s64 ring_call(void *arg) {
+    struct maker *m = arg;
+    struct loom_params kp = { 0 };
+    int rc = sys_loom_setup_for_proc(m->p, 64, 0, &kp, &m->fd);
+    m->length = kp.ring_size;
+    return rc ? rc : (s64)kp.ring_va;
+}
+static void ring_undo(void *arg, u64 va) {
+    struct maker *m = arg;
+    (void)handle_close(m->p, m->fd);
+    detach_undo(arg, va);
+}
+#define MAKER_DMA_VA 0x140000000ull
+static s64 dma_call(void *arg) {
+    struct maker *m = arg;
+    s64 pa = sys_dma_map_for_proc(m->p, (u64)m->fd, MAKER_DMA_VA, VMA_PROT_RW);
+    return pa < 0 ? pa : (s64)MAKER_DMA_VA;
+}
+static s64 sealed_call(void *arg) {
+    static const u8 code[8] = { 0 };
+    struct maker *m = arg;
+    u64 va = 0;
+    s64 rc = sys_jit_create_sealed_region(m->p, code, 0, sizeof(code), &va);
+    return rc ? rc : (s64)va;
+}
+static void sealed_undo(void *arg, u64 va) {
+    struct maker *m = arg;
+    (void)sys_jit_destroy_for_proc(m->p, va);
+}
+
+// Long enough for two of the last level's tables, and for three pieces.
+#define LONG_ATTACH (600u * PAGE_SIZE)
+
+void test_sys_burrow_memory_comes_with_its_leaves(void) {
+    struct maker m = { .p = proc_alloc(), .length = PAGE_SIZE };
+    TEST_ASSERT(m.p != NULL, "proc_alloc failed");
+    m.p->caps = CAP_HW_CREATE | CAP_JIT;
+    const char *of[5] = { 0 };
+    of[0] = test_comes_with_its_leaves(m.p, attach_call, detach_undo, &m, PAGE_SIZE, true);
+    m.length = LONG_ATTACH;
+    of[1] = test_comes_with_its_leaves(m.p, attach_call, detach_undo, &m, LONG_ATTACH, true);
+    s64 ring = ring_call(&m);
+    if (ring > 0) ring_undo(&m, (u64)ring);
+    of[2] = ring > 0 && m.length > PAGE_SIZE
+          ? test_comes_with_its_leaves(m.p, ring_call, ring_undo, &m, m.length, true) : "(premise) a ring";
+    struct KObj_DMA *k = kobj_dma_create(4u * PAGE_SIZE, NULL);
+    m.length = 4u * PAGE_SIZE;
+    m.fd = k ? handle_alloc(m.p, KOBJ_DMA, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, k) : -1;
+    of[3] = m.fd >= 0 ? test_comes_with_its_leaves(m.p, dma_call, detach_undo, &m, m.length, true)
+                      : "(premise) a buffer";
+    if (m.fd >= 0) (void)handle_close(m.p, m.fd);
+    of[4] = test_comes_with_its_leaves(m.p, sealed_call, sealed_undo, &m, PAGE_SIZE, false);
+    drop_proc(m.p);
+    TEST_ASSERT(!of[0], of[0]);
+    TEST_ASSERT(!of[1], of[1]);
+    TEST_ASSERT(!of[2], of[2]);
+    TEST_ASSERT(!of[3], of[3]);
+    TEST_ASSERT(!of[4], of[4]);
+}
+
+// A sibling's turn in the gaps of one attach: in gap `at` (from 1), once.
+static struct { struct Proc *p; u32 at, seen; bool protects; s64 rc; } g_beside;
+static void beside_the_leaves(struct AddrSpace *as, u64 at) {
+    (void)at;
+    if (!g_beside.p || as != g_beside.p->as || ++g_beside.seen != g_beside.at) return;
+    struct Proc *p = g_beside.p;
+    g_beside.p = NULL;                  // its own gaps are not another turn
+    g_beside.rc = g_beside.protects
+                ? sys_burrow_protect_for_proc(p, EXEC_USER_BURROW_BASE, LONG_ATTACH, 0, 0)
+                : sys_burrow_detach_for_proc(p, EXEC_USER_BURROW_BASE, LONG_ATTACH);
+}
+static s64 attach_beside(struct Proc *p, u32 at, bool protects) {
+    g_beside.p = p; g_beside.at = at; g_beside.seen = 0; g_beside.protects = protects; g_beside.rc = -1;
+    burrow_piece_pause_hook_for_test(beside_the_leaves);
+    s64 va = sys_burrow_attach_for_proc(p, LONG_ATTACH);
+    burrow_piece_pause_hook_for_test(NULL);
+    g_beside.p = NULL;
+    return va;
+}
+
+void test_sys_burrow_a_sibling_between_the_leaves(void) {
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc failed");
+    struct AddrSpace *as = p->as;
+    const u64 base = EXEC_USER_BURROW_BASE;
+    const u32 backing = (u32)burrow_backing_pages(LONG_ATTACH), budget = as->page_budget;
+
+    // Unmapped after its first piece, and after its second: the attach has its address, and
+    // whichever drop is the last gives the pages and their charge back.
+    for (u32 gap = 1; gap <= 2; gap++) {
+        u64 gone = burrow_total_destroyed();
+        s64 va = attach_beside(p, gap, false);
+        TEST_EXPECT_EQ(va, (s64)base, "the attach answers as if the unmap had come after it");
+        TEST_EXPECT_EQ(g_beside.rc, 0, "(premise) the sibling unmapped it in the gap");
+        TEST_ASSERT(vma_lookup(p, base) == NULL, "nothing is mapped");
+        TEST_EXPECT_EQ(as->page_count, 0u, "nothing is charged");
+        TEST_EXPECT_EQ(burrow_total_destroyed(), gone + 1, "the pages are back");
+    }
+
+    // Protected to none in the gap: the leaves that a touch may not have stay out.
+    s64 va = attach_beside(p, 1, true);
+    TEST_EXPECT_EQ(va, (s64)base, "attached");
+    TEST_EXPECT_EQ(g_beside.rc, 0, "(premise) the sibling took its rights away");
+    bool any = false;
+    for (u64 at = 0; at < LONG_ATTACH; at += PAGE_SIZE)
+        any |= mmu_user_pte_admits(as, base + at, false, false);
+    TEST_ASSERT(!any, "no page may be read");
+    TEST_EXPECT_EQ(sys_burrow_detach_for_proc(p, base, LONG_ATTACH), 0, "detached");
+    TEST_EXPECT_EQ(as->page_count, 0u, "for nothing");
+
+    // Refused its last table, which the third piece needs, and unmapped by a sibling while
+    // it is on its way out itself: refused, and given back once.
+    as->page_budget = backing + 3u;
+    u64 gone = burrow_total_destroyed();
+    va = attach_beside(p, 3, false);
+    as->page_budget = budget;
+    TEST_EXPECT_EQ(va, -(s64)T_E_NOMEM, "short of its last table it is refused");
+    TEST_EXPECT_EQ(g_beside.rc, 0, "(premise) the sibling was there first");
+    TEST_ASSERT(vma_lookup(p, base) == NULL, "nothing is mapped");
+    TEST_EXPECT_EQ(as->page_count, 0u, "nothing is charged");
+    TEST_EXPECT_EQ(burrow_total_destroyed(), gone + 1, "the pages are back");
     drop_proc(p);
 }

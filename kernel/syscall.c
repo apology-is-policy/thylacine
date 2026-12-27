@@ -478,6 +478,14 @@ static s64 sys_irq_wait_handler(u64 hraw, u64 timeout_ns) {
     return (s64)count;
 }
 
+// Maps the whole of `b` at `va` with every leaf in (burrow_fill), or not at all. Called with
+// p->as->lock held and with the caller's own reference to `b`; the lock is free after.
+static int map_and_fill(struct Proc *p, struct Burrow *b, u64 va, size_t length, u32 prot) {
+    if (burrow_map(p, b, va, length, prot) == 0) return burrow_fill(p, b, va, length);
+    spin_unlock(&p->as->lock);
+    return -1;
+}
+
 // =============================================================================
 // SYS_MMIO_MAP — install a user-VA mapping for a KObj_MMIO handle (P4-Ic2).
 // =============================================================================
@@ -487,11 +495,10 @@ static s64 sys_irq_wait_handler(u64 hraw, u64 timeout_ns) {
 // Validates the handle (KOBJ_MMIO + RIGHT_MAP), bounds the requested
 // prot by the handle's rights (a holder without RIGHT_WRITE can't map
 // RW), creates a BURROW_TYPE_MMIO Burrow wrapping the KObj_MMIO,
-// installs a VMA via burrow_map, and drops the construction reference
-// (transferring ownership to the VMA's mapping ref). The actual PTE
-// installation happens lazily via userland_demand_page on first access.
+// installs a VMA via burrow_map with its leaves in, and drops the construction
+// reference (transferring ownership to the VMA's mapping ref).
 //
-// Returns 0 on success, -1 on:
+// Returns 0 on success, -T_E_NOMEM when a page table is refused, -1 on:
 //   - NULL Proc / corrupted Proc (handler entry guard)
 //   - cap-missing CAP_HW_CREATE (defense-in-depth — spec invariant
 //     HwHandleImpliesCap already requires the cap to hold the handle)
@@ -560,25 +567,17 @@ static s64 sys_mmio_map_handler(u64 hraw, u64 vaddr, u64 prot_raw) {
     // P6 #713 vma_lock audit F1: burrow_map walks + splices p->as->vmas
     // (vma_insert), so it MUST hold p->as->lock -- same discipline as
     // SYS_BURROW_ATTACH. Without it a sibling thread's fault-path
-    // vma_lookup (or another mapper) races this vma_insert. Lock order
-    // as->lock -> buddy zone->lock holds (burrow_unref-on-failure ->
-    // free_pages). burrow_create_mmio stays outside (no VMA touch).
+    // vma_lookup (or another mapper) races this vma_insert. burrow_create_mmio
+    // stays outside (no VMA touch).
     if (!addrspace_lock_change(p->as)) {
         burrow_unref(b);
         handle_put(&hh);
         return -1;
     }
-    int rc = burrow_map(p, b, vaddr, km->size, prot);
-    if (rc < 0) {
-        burrow_unref(b);
-        spin_unlock(&p->as->lock);
-        handle_put(&hh);
-        return -1;
-    }
+    int rc = map_and_fill(p, b, vaddr, km->size, prot);
     burrow_unref(b);
-    spin_unlock(&p->as->lock);
     handle_put(&hh);
-    return 0;
+    return rc;
 }
 
 // =============================================================================
@@ -827,16 +826,10 @@ static s64 sys_burrow_from_hostmem_handler(u64 pci_hraw, u64 shmid, u64 offset,
         handle_put(&hh);
         return -1;
     }
-    if (burrow_map(p, b, va, (size_t)length, VMA_PROT_RW) != 0) {
-        spin_unlock(&p->as->lock);
-        burrow_unref(b);
-        handle_put(&hh);
-        return -1;
-    }
+    int rc = map_and_fill(p, b, va, (size_t)length, VMA_PROT_RW);
     burrow_unref(b);                    // drop construction ref; VMA owns it
-    spin_unlock(&p->as->lock);
     handle_put(&hh);
-    return (s64)va;
+    return rc == 0 ? (s64)va : rc;
 }
 
 // =============================================================================
@@ -951,6 +944,7 @@ static s64 sys_hostmem_refcount_handler(u64 va, u64 len) {
 //   - burrow_create_dma OOM.
 //   - burrow_map failure (overlap with existing VMA, vaddr misalign,
 //     overflow, SLUB OOM for the Vma struct).
+//   - no memory for the claim or for a page table: -T_E_NOMEM.
 //
 // NOT a failure case, listed here because it is the one non-obvious return:
 //   - the object is a skein (nblk > 1) -> SYS_DMA_MAP_PA_SCATTERED. The map
@@ -1032,8 +1026,12 @@ s64 sys_dma_map_for_proc(struct Proc *p, u64 hraw, u64 vaddr, u64 prot_raw) {
         return -1;
     }
     vma_retain_in(p->as, vaddr, b, hold);
+    rc = burrow_fill(p, b, vaddr, kd->size);
     burrow_unref(b);
-    spin_unlock(&p->as->lock);
+    if (rc != 0) {
+        handle_put(&hh);                // the claim went with the mapping
+        return rc;
+    }
 
     // WEAVE-SKEIN: FAIL CLOSED on a scattered object rather than approximate.
     // The mapping SUCCEEDED and is live at `vaddr` (it is the point of the
@@ -1318,17 +1316,10 @@ static s64 pci_map_range(u64 hraw, u64 vaddr, u64 bar_index, u64 prot_raw,
         handle_put(&hh);
         return -1;
     }
-    int rc = burrow_map(p, b, vaddr, length, prot);
-    if (rc < 0) {
-        burrow_unref(b);
-        spin_unlock(&p->as->lock);
-        handle_put(&hh);
-        return -1;
-    }
+    int rc = map_and_fill(p, b, vaddr, length, prot);
     burrow_unref(b);
-    spin_unlock(&p->as->lock);
     handle_put(&hh);
-    return 0;
+    return rc;
 }
 
 // The original four-argument syscall retains its ABI; a protected BAR now
@@ -7677,8 +7668,8 @@ s64 sys_burrow_attach_for_proc(struct Proc *p, u64 length_raw) {
     }
 
     // burrow_map installs the VMA (vma_alloc → burrow_acquire_mapping,
-    // mapping_count → 1). Then drop the construction handle: handle_count
-    // → 0, mapping_count = 1 keeps the Burrow alive — the exec.c
+    // mapping_count → 1). The construction handle is dropped once the leaves
+    // are in: mapping_count = 1 keeps the Burrow alive — the exec.c
     // discipline (Tier 1: no handle, the VMA owns the Burrow). On
     // burrow_map failure the construction handle is the only reference;
     // burrow_unref frees the Burrow (mapping_count still 0).
@@ -7692,13 +7683,15 @@ s64 sys_burrow_attach_for_proc(struct Proc *p, u64 length_raw) {
     // the record exists for every path that can later settle this region --
     // including one in another Proc, after this one has walked away. Recorded
     // only on success: the failure paths above uncharge directly and free the
-    // Burrow, so there is nothing left to attribute. The handle goes under this
-    // hold: after it a sibling's detach could drop the mapping first, and this
-    // drop, which settles nothing, would be the last.
+    // Burrow, so there is nothing left to attribute. The handle's drop settles
+    // too: it is the last one when a page table was refused, or when a sibling's
+    // detach dropped the mapping first.
     burrow_charge_record(b, p, npages);
-    burrow_unref(b);
-
-    spin_unlock(&p->as->lock);
+    const int rc = burrow_fill(p, b, vaddr, length);
+    u32 refund = 0;
+    (void)burrow_unref_settled(b, p, &refund);
+    if (refund) proc_page_uncharge(p, refund);
+    if (rc != 0)                                     return rc;
 
     // vaddr is in [EXEC_USER_BURROW_BASE, EXEC_USER_BURROW_TOP) — far
     // below the s64 sign bit, so a valid base is never mistaken for -1.
@@ -8715,7 +8708,7 @@ static s64 map_shared_for_proc(struct Proc *p, u64 fd_raw, u64 offset, u64 lengt
         if (rc == 0) {
             vma_retain_in(p->as, vaddr, v, hold);
             hold = NULL;
-            rc = burrow_fill_waterhole(p, v, vaddr, (size_t)length);
+            rc = burrow_fill(p, v, vaddr, (size_t)length);
         } else {
             spin_unlock(&p->as->lock);
         }
@@ -9036,8 +9029,7 @@ static s64 sys_jit_create_handler(u64 length_raw, u64 out_va) {
 // CAS-safe without the lock (proc_page_charge). Only then is the one alias
 // mapped, execute-only, under as->lock -- so no state of the region ever has
 // a writer, or a readable view of its bytes in EL0. Its pages are already
-// resident, so the first fetch maps a leaf and needs no sync (the CODE fault
-// arm's resident hit).
+// resident and synced, so its leaves go in with it.
 VISIBLE_IF_KERNEL_TESTS
 s64 sys_jit_create_sealed_region(struct Proc *p, const u8 *ksrc, u64 usrc,
                                  u64 length_raw, u64 *out_exec) {
@@ -9102,9 +9094,14 @@ s64 sys_jit_create_sealed_region(struct Proc *p, const u8 *ksrc, u64 usrc,
         spin_unlock(&p->as->lock);
         goto fail;
     }
+    // All of it in this hold, or, refused, none: what this space paid is still its own to
+    // give back, which a sibling's SYS_JIT_DESTROY could have done otherwise.
+    _Static_assert(JIT_SEALED_MAX <= (u64)SCHED_LOOP_STRIDE * PAGE_SIZE, "a sealed region is one piece");
+    rc = burrow_fill(p, b, xva, length);
+    if (rc == -T_E_NOMEM) goto fail;
     // The mapping owns the Burrow now (handle_count 0, mapping_count 1).
     burrow_unref(b);
-    spin_unlock(&p->as->lock);
+    if (rc != 0) return rc;
 
     *out_exec = xva;
     return 0;
@@ -9534,7 +9531,12 @@ s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
         return -1;
     }
     vma_retain_in(p->as, va, v, mapped);
-    spin_unlock(&p->as->lock);
+    const int filled = burrow_fill(p, v, va, bsize);
+    if (filled != 0) {
+        burrow_unref(v);                 // the mapping's claim went with it
+        retain_hold_put(pinned);
+        return filled;
+    }
 
     // Build the binding -- it will OWN the registration pin (transferred from
     // the claim). RING: compute the kernel-private ring view (geometry) from
@@ -9752,7 +9754,11 @@ int sys_loom_setup_held_for_proc(struct Proc *p, u32 entries, u32 flags,
     l->owner_pid  = p->pid;
     l->ring_pages = ring_pages;
     burrow_charge_record(l->ring, p, ring_pages);
-    spin_unlock(&p->as->lock);
+    const int filled = burrow_fill(p, l->ring, vaddr, (size_t)l->ring_size);
+    if (filled != 0) {
+        loom_unref(l);
+        return filled;
+    }
 #ifdef KERNEL_TESTS
     loom_setup_mapped_for_test(p, vaddr);
 #endif

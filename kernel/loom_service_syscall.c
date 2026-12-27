@@ -116,7 +116,8 @@ int loom_private_setup_held_for_proc(struct Proc *p, u32 entries, u32 flags,
         v->flags |= VMA_FLAG_PRIVATE_RING;
         mapped = true;
     }
-    if (lives) spin_unlock(&as->lock);
+    if (mapped)     rc = burrow_fill(p, l->ring, va, ring_size);
+    else if (lives) spin_unlock(&as->lock);
     if (!rc) rc = loom_private_start_executor(l, p);
 
     // Everything the caller learns is read before the handle exists: once it is

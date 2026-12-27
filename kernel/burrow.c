@@ -1517,7 +1517,7 @@ int burrow_map(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length, u32 p
 
 // LINEAGE L-2: map into an explicit address space. burrow_map's ONLY use of the
 // Proc was vma_insert's, so this is the whole of it -- the map installs no PTEs
-// (every page is demand-paged) and touches no per-Proc state, which is what
+// (a touch does, or burrow_fill) and touches no per-Proc state, which is what
 // makes the exec load path address-space-agnostic once the target is threaded
 // through. See vma.h for why exec needs a detached target.
 int burrow_map_in(struct AddrSpace *as, bool exempt, struct Burrow *v,
@@ -2551,9 +2551,6 @@ void *burrow_waterhole_kva(struct Burrow *v, size_t slot) {
     return pg ? pa_to_kva(page_to_pa(pg)) : NULL;
 }
 
-// Leaves installed between two waits for the other CPUs (mmu_install_user_run).
-#define WATERHOLE_RUN 128u
-
 int burrow_map_waterhole(struct Proc *p, struct Burrow *v, u64 vaddr,
                          size_t length, u32 prot, u64 offset) {
     if (!p || !p->as || !v || v->magic != VMO_MAGIC || v->type != BURROW_TYPE_WATERHOLE)
@@ -2582,53 +2579,99 @@ int burrow_map_waterhole(struct Proc *p, struct Burrow *v, u64 vaddr,
     return 0;
 }
 
-// The leaves of [at, end), which lies in the mapping `m` of a waterhole. False when a page
-// table is refused.
-static bool waterhole_leaves_in(struct AddrSpace *as, bool exempt, const struct Vma *m,
-                                u64 at, u64 end) {
-    struct Burrow *v = m->burrow;
-    paddr_t pa[WATERHOLE_RUN];
-    while (at < end) {
-        const size_t slot = (size_t)((m->burrow_offset + (at - m->vaddr_start)) / PAGE_SIZE);
-        u32 n = 0;
+// =============================================================================
+// Memory that is there from its birth, and its leaves.
+// =============================================================================
+
+bool burrow_pages_there(struct Burrow *v, u64 off, paddr_t *pa, u32 n, u32 *mair) {
+    *mair = MAIR_IDX_NORMAL_WB;
+    switch (v->type) {
+    case BURROW_TYPE_ANON:          // one contiguous block
+        if (!v->pages) return false;
+        for (u32 i = 0; i < n; i++) pa[i] = page_to_pa(v->pages) + off + (u64)i * PAGE_SIZE;
+        return true;
+    case BURROW_TYPE_MMIO:
+        if (!v->kobj_mmio) return false;
+        *mair = MAIR_IDX_DEVICE;
+        for (u32 i = 0; i < n; i++) pa[i] = v->pa + off + (u64)i * PAGE_SIZE;
+        return true;
+    case BURROW_TYPE_HOSTMEM:       // the host said at the create whether it is cached
+        if (!v->kobj_pci) return false;
+        *mair = v->hostmem_mair;
+        for (u32 i = 0; i < n; i++) pa[i] = v->pa + off + (u64)i * PAGE_SIZE;
+        return true;
+    case BURROW_TYPE_DMA:
+        // Through the skein, which may be many blocks: v->pa is 0, so that nothing takes it for
+        // a base. Cacheable: the VirtIO transports of QEMU's virt snoop. A device that does
+        // not will need a flag at the create.
+        if (!v->kobj_dma) return false;
+        for (u32 i = 0; i < n; i++)
+            if (!(pa[i] = kobj_dma_pa_at(v->kobj_dma, off + (u64)i * PAGE_SIZE))) return false;
+        return true;
+    case BURROW_TYPE_WATERHOLE:
+    case BURROW_TYPE_CODE: {        // a sealed region has all of its pages, another fills at the touch
+        u32 i = 0;
         spin_lock(&v->lock);
-        for (; n < WATERHOLE_RUN && at + (u64)n * PAGE_SIZE < end; n++) {
-            struct page *pg = pagemap_get(&v->pm, slot + n);
-            if (!pg) extinction("waterhole_leaves_in: a waterhole with a page missing");
-            pa[n] = page_to_pa(pg);
+        for (; i < n; i++) {
+            struct page *pg = pagemap_get(&v->pm, (size_t)(off / PAGE_SIZE) + i);
+            if (!pg) break;
+            pa[i] = page_to_pa(pg);
         }
         spin_unlock(&v->lock);
-        if (mmu_install_user_run(as, exempt, at, pa, n, m->prot, MAIR_IDX_NORMAL_WB) != 0)
-            return false;
+        return i == n;
+    }
+    default:
+        return false;
+    }
+}
+
+// Leaves installed between two waits for the other CPUs (mmu_install_user_run).
+#define FILL_RUN 128u
+
+// The leaves of [at, end), which lies in the mapping `m`. False when a page table is refused.
+static bool leaves_in(struct AddrSpace *as, bool exempt, const struct Vma *m, u64 at, u64 end) {
+    paddr_t pa[FILL_RUN];
+    while (at < end) {
+        const u32 n = end - at < (u64)FILL_RUN * PAGE_SIZE ? (u32)((end - at) / PAGE_SIZE) : FILL_RUN;
+        u32 mair;
+        if (!burrow_pages_there(m->burrow, m->burrow_offset + (at - m->vaddr_start), pa, n, &mair))
+            extinction("burrow_fill: a page is missing");
+        if (mmu_install_user_run(as, exempt, at, pa, n, m->prot, mair) != 0) return false;
         at += (u64)n * PAGE_SIZE;
     }
     return true;
 }
 
-// The mapping that burrow_map_waterhole made at `vaddr`, or one like it: a sibling that
-// guesses the address may have unmapped the first, and put anything in its place.
-static struct Vma *waterhole_at_in(struct AddrSpace *as, const struct Burrow *v,
-                                   u64 vaddr, u64 length) {
+// The mapping of `v` that was made at `vaddr`, or one like it: a sibling that guesses the
+// address may have unmapped the first, and put anything in its place.
+static struct Vma *made_at_in(struct AddrSpace *as, const struct Burrow *v, u64 vaddr, u64 length) {
     struct Vma *m = vma_lookup_in(as, vaddr);
     return m && m->burrow == v && m->vaddr_start == vaddr && m->vaddr_end - vaddr == length ? m : NULL;
 }
 
-int burrow_fill_waterhole(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length) {
+int burrow_fill(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length) {
     struct AddrSpace *as = p->as;
     const bool exempt = proc_resource_exempt(p);
     const u64 end = vaddr + length, piece = (u64)SCHED_LOOP_STRIDE * PAGE_SIZE;
     for (u64 at = vaddr; ; at += piece) {
         // Asked again in each hold: nobody knows the address yet, but the lock was free.
-        // The leaves carry the rights and the pages of the mapping that is there now.
-        const struct Vma *m = waterhole_at_in(as, v, vaddr, length);
-        if (!m) break;
-        if (!waterhole_leaves_in(as, exempt, m, at, end - at > piece ? at + piece : end)) {
-            spin_unlock(&as->lock);
+        // The leaves carry the rights and the pages of the mapping that is there now, and one
+        // that a sibling's protect left without rights has none.
+        const struct Vma *m = made_at_in(as, v, vaddr, length);
+        if (!m || !m->prot) break;
+        if (!leaves_in(as, exempt, m, at, end - at > piece ? at + piece : end)) {
             struct vma_gone gone = { 0 };
-            if (burrow_unmap_ahead(p, vaddr, length) != 0) return -(int)T_E_IO;
-            if (waterhole_at_in(as, v, vaddr, length) &&
-                vma_unmap_in(as, exempt, p, vaddr, length, &gone) != 0)
-                extinction("burrow_fill_waterhole: a half-built mapping would not go");
+            // In the first hold it has a piece of leaves at most, and nobody else has seen it.
+            if (at != vaddr) {
+                spin_unlock(&as->lock);
+                if (burrow_unmap_ahead(p, vaddr, length) != 0) return -(int)T_E_IO;
+                m = made_at_in(as, v, vaddr, length);
+            }
+            // The JIT's memory is not a range detach's to end.
+            if (m && (v->type == BURROW_TYPE_CODE
+                      ? burrow_unmap(p, vaddr, length)
+                      : vma_unmap_in(as, exempt, p, vaddr, length, &gone)) != 0)
+                extinction("burrow_fill: a half-built mapping would not go");
             spin_unlock(&as->lock);
             burrow_gone_end(as, &gone);
             return -(int)T_E_NOMEM;

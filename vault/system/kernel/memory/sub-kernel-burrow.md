@@ -498,12 +498,26 @@ sparse pagemap with every page installed at creation, nodes charged to the pool 
 payer. `burrow_create_waterhole` asks `sched_loop_pause` after each page ([[sub-kernel-sched]]),
 so its caller holds no lock, and answers NULL to a thread that is to die. `burrow_map_waterhole` is its only way into a space: it inserts the VMA, marks it
 `VMA_FLAG_SHARED_IN` and charges the whole object (`addrspace_charge_waterhole_map`).
-`burrow_fill_waterhole` then puts every leaf in before the call returns, 256 a hold and 128 to a
-wait (`mmu_install_user_run`, [[sub-kernel-mmu]]), so nothing is charged or allocated at a
-touch. Each hold looks the mapping up again and takes its pages and its rights from what it
+`burrow_fill` then puts every leaf in before the call returns, as for any memory that is there
+(below).
+
+### Memory that is there has its leaves
+
+A call that hands out memory which is there when it returns owes its caller the page tables too
+(ARCH 6.5; S29-650): had at the first touch, they are refused at the first touch, and that ends the
+program. `burrow_fill(p, v, vaddr, length)` is called in the hold that made the mapping and lets the
+lock go. Its callers are the attach, `map_shared_for_proc`, `weft_map_claimed`, both Loom setups, the DMA,
+MMIO, BAR and host-memory maps, and the sealed code region. `burrow_pages_there` answers where a page is
+and with which MAIR index it is mapped, for these types; the fault path asks the same function, so a leaf
+that a protect or an unmap took out comes back as it was. Lazy memory, files and a code region that
+fills as it is written are not its business, nor is what exec maps.
+
+It works 256 leaves a hold and 128 to a wait (`mmu_install_user_run`, [[sub-kernel-mmu]]). Each hold looks the mapping up again and takes its pages and its rights from what it
 finds: the lock was free, and a sibling that guesses the address may have unmapped it
 (the rest is left out, and the call answers as if that had come after it) or put another
-mapping there. A page table that is refused takes the mapping back out by the ordinary unmap,
+mapping there. The caller keeps its reference to the Burrow meanwhile, so the address of `v` names it for certain, and the
+attach's drop of it settles the charge, for it can be the last. A page table that is refused in the first hold takes the mapping back out
+in the same hold, before a sibling has seen it; that is all there is for a sealed code region, one piece at most, which a range detach would not take. Later it goes by the ordinary unmap,
 if it is still there (`long_loops.map_a_waterhole`). `futex_id` names it and an ANON_SHARED Burrow to a
 futex ([[sub-kernel-torpor]]): a counter's next value, set while the creator's reference is
 the only one, never used again. It is not `shared_out`'s, which is set on a Burrow in use.

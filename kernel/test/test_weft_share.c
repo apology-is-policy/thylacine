@@ -1542,6 +1542,51 @@ done:
 #undef MR
     return error;
 }
+// What is shared in comes with its leaves (ARCH 6.5): a compositor's window, a GPU buffer and a
+// flow's ring, claimed by a client with room for just that, or for a page less.
+struct shared_in { const struct share_pay *f; struct dev9p_priv *priv; bool ring; };
+static s64 shared_in_call(void *arg) {
+    struct shared_in *m = arg;
+    struct Proc *s = m->f->server;
+    s64 id = 0;
+    if (m->ring) {
+        struct Burrow *one = burrow_create_anon(2u * PAGE_SIZE, false);
+        if (one) { id = (s64)weft_share_register(s, one); burrow_unref(one); }
+    } else {
+        id = sys_weft_share_for_proc(s, WEFT_TEST_VA, 2u * PAGE_SIZE);
+    }
+    if (id <= 0) return -1;
+    s64 va = weft_map_claimed(m->f->client, m->priv, (u64)id, m->ring ? 8 : 0, 0);
+    // Refused, it is neither bound nor paid for on either side.
+    return va == -T_E_NOMEM && (m->priv->weft || kept(m->f->maker) || kept(m->f->taker)) ? -1 : va;
+}
+static void shared_in_undo(void *arg, u64 va) {
+    struct shared_in *m = arg;
+    (void)va;
+    pay_close(m->priv, m->f->client);
+}
+void test_weft_map_comes_with_its_leaves(void) {
+    const char *error[3] = { 0 };
+    bool none = true;
+    for (int kind = 0; kind < 3; kind++) {
+        struct share_pay f;
+        struct shared_in m = { .f = &f, .ring = kind == 2 };
+        if (!share_pay_begin(&f)) error[kind] = "two Procs and their accounts";
+        else {
+            m.priv = pay_priv(f.server);
+            u64 id = kind < 2 ? pay_share(f.server, kind == 1) : 0;     // made, and withdrawn
+            if (kind < 2 && (!id || weft_share_unregister(f.server, id) != 0)) error[kind] = "a buffer to share";
+            else error[kind] = test_comes_with_its_leaves(f.client, shared_in_call, shared_in_undo, &m,
+                                                          2u * PAGE_SIZE, true);
+        }
+        if (f.server) weft_share_release_owner(f.server);
+        none &= share_pay_end(&f);
+    }
+    TEST_ASSERT(!error[0], error[0]);
+    TEST_ASSERT(!error[1], error[1]);
+    TEST_ASSERT(!error[2], error[2]);
+    TEST_ASSERT(none, "no claim, record or account is left");
+}
 void test_weft_map_pays_retention(void) {
     struct share_pay f;
     const char *error = share_pay_begin(&f) ? map_retention(&f, pay_priv(f.server))

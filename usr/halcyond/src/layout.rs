@@ -1652,30 +1652,27 @@ impl<'a> LineBuilder<'a> {
                 continue;
             };
             // A sliver: a soft hyphen or a joiner has no width, a hair space not a pixel. Nothing of it
-            // shows, and a line can have any number of them. The glyph before it stands for it.
+            // shows, and a line can have any number of them. The glyph before it stands for it, and at a
+            // run's start one that is empty.
             if adv_q <= 0 || adv_q < GlyphSource::PEN_SCALE && ch.is_whitespace() {
                 let total = self.pen_q + if adv_q <= 0 { 0 } else { adv_q + track_q };
                 let step = total.div_euclid(GlyphSource::PEN_SCALE);
                 self.pen_q = total.rem_euclid(GlyphSource::PEN_SCALE);
+                self.pen_x += step;
                 i += 1;
-                let next = Seg { x: self.pen_x + step, src_col: (src_col + i) as u32, ..seg };
-                match self.glyphs.last_mut().filter(|_| !seg.is_empty()) {
-                    None => seg = next,
-                    Some(g) if g.after < u8::MAX => {
+                match self.glyphs.last_mut().filter(|g| !seg.is_empty() && g.after < u8::MAX) {
+                    Some(g) => {
                         g.after += 1;
                         g.advance += step;
                         if let Some((_, after)) = last_space.as_mut().filter(|(len, _)| *len == seg.len) {
                             *after = i;
                         }
                     }
-                    Some(_) => {
-                        seg.x_end = self.pen_x;
-                        self.push_seg(seg);
-                        seg = Seg { at: self.glyphs.len() as u32, len: 0, ..next };
-                        last_space = None;
+                    None => {
+                        self.glyphs.push(LaidGlyph { ch: ' ', advance: step, phase: 0, after: 0 });
+                        seg.len += 1;
                     }
                 }
-                self.pen_x += step;
                 continue;
             }
             let adv_q = adv_q + track_q;
@@ -1701,7 +1698,7 @@ impl<'a> LineBuilder<'a> {
             }
             // The first glyph of a run wraps too, when the line has something before it; a space that opens a
             // run of prose there hangs.
-            let opens = seg.is_empty() && (self.pen_x == self.x0 + pad || word_wrap && ch == ' ');
+            let opens = self.pen_x == self.x0 + pad || seg.is_empty() && word_wrap && ch == ' ';
             if !no_wrap && self.pen_x + provisional > right && !opens && !(hang && ch == ' ') {
                 match last_space.filter(|&(len, _)| word_wrap && len < seg.len) {
                     // At the last space of this run: what came after it is laid again from the new line's
@@ -3141,8 +3138,8 @@ pub(crate) mod tests {
             for seg in line.segs.iter() {
                 // The executor's arithmetic, replayed exactly.
                 let mut pen = seg.x;
-                for (i, gl) in line.glyphs_of(seg).iter().enumerate() {
-                    assert_eq!(pen, line.x_of(seg, i), "glyph {i}: executor pen != laid x");
+                for (col, gl) in line.cols_of(seg).zip(line.glyphs_of(seg)) {
+                    assert_eq!(Some(pen), line.x_of(col), "column {col}: executor pen != laid x");
                     assert!(gl.phase < 4, "phase {} out of range", gl.phase);
                     phases[gl.phase as usize] += 1;
                     pen += gl.advance;
@@ -3592,7 +3589,7 @@ pub(crate) mod tests {
         assert_eq!(ls[3].y, ls[2].y + ls[2].h + DECK_BOTTOM);
         assert_eq!(ls[1].segs[0].color, sheet.dim, "the deck is dim");
         // The hit map moved with the glyphs.
-        assert_eq!(ls[0].x_of(&ls[0].segs[0], 0), ls[0].segs[0].x);
+        assert_eq!(ls[0].x_of(ls[0].segs[0].src_col as usize), Some(ls[0].segs[0].x));
     }
 
     #[test]
@@ -4025,11 +4022,13 @@ pub(crate) mod tests {
                 fp_u32(h, l.src_item as u32);
                 fp_u32(h, s.src_col);
                 fp_u32(h, s.obj as u32);
-                for (i, g) in l.glyphs_of(s).iter().enumerate() {
+                let mut pen = s.x;
+                for g in l.glyphs_of(s) {
                     fp_u32(h, g.ch as u32);
                     fp_i32(h, g.advance);
                     fnv(h, &[g.phase]);
-                    fp_i32(h, l.x_of(s, i));
+                    fp_i32(h, pen);
+                    pen += g.advance;
                 }
             }
         }
@@ -4255,6 +4254,40 @@ pub(crate) mod tests {
         }
         assert!(cut > 100 && pictures > 10, "premise: {cut} views were cut and {pictures} showed a picture");
         assert!(part_and_whole > 2, "premise: {part_and_whole} views showed part of a picture and the whole of it below");
+    }
+
+    /// A line whose colour changes with every letter wraps where one of a single colour does.
+    #[test]
+    fn a_colour_for_each_letter_does_not_keep_a_line_from_wrapping() {
+        let mut g = gs();
+        for sheet in [inst_sheet(1440), daylight_sheet(100)] {
+            let mut lines = |coloured: bool, prose: bool| {
+                let t = inst_transcript(sheet.theme.terminal, |b| {
+                    wire::open(b, BOp::Zone, &[("k", "output")]);
+                    if prose {
+                        em(b, "strong", "p");
+                    }
+                    for c in 0..300u32 {
+                        if coloured {
+                            b.extend_from_slice(alloc::format!("\x1b[3{}m", 1 + c % 2).as_bytes());
+                        }
+                        b.push(b'a' + (c % 26) as u8);
+                    }
+                    b.push(b'\n');
+                    wire::close(b, BOp::Zone);
+                });
+                let block = t.frozen_blocks().iter().find(|b| !b.items.is_empty()).expect("the line");
+                let laid = layout_block(block, 400, &sheet, &mut g);
+                let ends = laid.lines.iter().filter_map(|l| l.segs.last()).map(|s| s.x_end).max().unwrap();
+                (laid.lines.iter().map(|l| l.cols()).collect::<Vec<_>>(), ends)
+            };
+            let plain = lines(false, false);
+            assert!(plain.0.len() > 3 && plain.0.last().unwrap().end == 300, "premise: {plain:?}");
+            assert_eq!(lines(true, false), plain);
+            let (cols, end) = lines(true, true);
+            assert!(end <= 400 - sheet.pad_x, "prose ends inside: {end}");
+            assert!(cols.windows(2).all(|w| w[0].end == w[1].start) && cols.last().unwrap().end == 301, "{cols:?}");
+        }
     }
 
     /// Of a row whose cells all begin right of the tile nothing is kept but its height.

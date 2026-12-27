@@ -1743,6 +1743,7 @@ struct test_case g_tests[] = {
     { "weft.unshare_disarm",              test_weft_unshare_disarm,           false, NULL },
     { "weft.share_pays_retention",        test_weft_share_pays_retention,     false, NULL },
     { "weft.map_pays_retention",          test_weft_map_pays_retention,       false, NULL },
+    { "weft.map_comes_with_its_leaves",   test_weft_map_comes_with_its_leaves, false, NULL },
     { "weft.retention_ends_last",         test_weft_retention_ends_last,      false, NULL },
     { "weft.reap_settles_retention",      test_weft_reap_settles_retention,   false, NULL },
     { "weft.shared_map_budget_cap",       test_weft_shared_map_budget_cap,    false, NULL },
@@ -2142,6 +2143,8 @@ struct test_case g_tests[] = {
     { "sys_burrow.attach_lazy_window_va",     test_sys_burrow_attach_lazy_window_va,     false, NULL },
     { "sys_burrow.attach_lazy_large",         test_sys_burrow_attach_lazy_large,         false, NULL },
     { "sys_burrow.lazy_len_from_args",        test_sys_burrow_lazy_len_from_args,        false, NULL },
+    { "sys_burrow.memory_comes_with_its_leaves", test_sys_burrow_memory_comes_with_its_leaves, false, NULL },
+    { "sys_burrow.a_sibling_between_the_leaves", test_sys_burrow_a_sibling_between_the_leaves, false, NULL },
     // B-1a: the permission ceiling.
     { "protect.reserve_mints_exactly",        test_protect_reserve_mints_exactly,        false, NULL },
     { "protect.reserve_refusals",             test_protect_reserve_refusals,             false, NULL },

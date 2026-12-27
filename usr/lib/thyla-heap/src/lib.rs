@@ -327,7 +327,7 @@ impl<B: Backend> Reservations<B> {
         let has = |len| len == 0 || self.backend.commit(base, len);
         let mut ahead = t.ahead;
         if !has(size + ahead) {
-            if t.spare || ahead >= size || !has(size) {
+            if t.spare || ahead == 0 || ahead >= size || !has(size) {
                 self.backend.detach(base, len);
                 return false;
             }
