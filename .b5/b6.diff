@@ -3044,10 +3044,10 @@ index 076d3c4..92cf077 100644
  #if USE(LIBWPE)
 diff --git b/Source/WebKit/UIProcess/thylacine/LocalFileReader.cpp b/Source/WebKit/UIProcess/thylacine/LocalFileReader.cpp
 new file mode 100644
-index 0000000..b21932c
+index 0000000..c2e01b9
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/thylacine/LocalFileReader.cpp
-@@ -0,0 +1,226 @@
+@@ -0,0 +1,225 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -3079,12 +3079,11 @@ index 0000000..b21932c
 +#include "AuxiliaryProcessMessages.h"
 +#include "EngineProgram.h"
 +#include "LocalPlace.h"
-+#include "WebErrors.h"
 +#include "URLSchemeTaskParameters.h"
++#include "WebErrors.h"
 +#include "WebPageProxy.h"
 +#include "WebProcessProxy.h"
 +#include "WebURLSchemeTask.h"
-+#include <WebCore/FormData.h>
 +#include <WebCore/MIMETypeRegistry.h>
 +#include <WebCore/ResourceError.h>
 +#include <WebCore/ResourceResponse.h>

@@ -1,0 +1,411 @@
+#include "config.h"
+#include "Downloads.h"
+
+#include "Address.h"
+#include "Tab.h"
+#include <WebKit/WKDownloadThylacine.h>
+#include <WebKit/WKErrorRef.h>
+#include <WebKit/WKURL.h>
+#include <WebKit/WKURLRequest.h>
+#include <algorithm>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unicode/uchar.h>
+#include <unistd.h>
+#include <utility>
+#include <wtf/FileSystem.h>
+#include <wtf/RunLoop.h>
+#include <wtf/SafeStrerror.h>
+#include <wtf/text/CString.h>
+#include <wtf/text/MakeString.h>
+#include <wtf/text/StringBuilder.h>
+#include <wtf/unix/UnixFileDescriptor.h>
+
+namespace Boosty {
+
+// A name in two parts, the second one its kind with the dot, or nothing.
+static std::pair<String, String> partsOf(const String& name)
+{
+    static constexpr unsigned longestKind = 16;
+    auto dot = name.reverseFind('.');
+    if (dot == notFound || !dot || name.length() - dot > longestKind)
+        return { name, emptyString() };
+    return { name.left(dot), name.substring(dot) };
+}
+
+String fileNameFor(const String& words)
+{
+    StringBuilder clean;
+    for (auto character : StringView { words }.codePoints()) {
+        auto type = u_charType(character);
+        if (character == '/' || character == '\\')
+            clean.clear();
+        else if (type == U_LINE_SEPARATOR || type == U_PARAGRAPH_SEPARATOR || type == U_CONTROL_CHAR)
+            clean.append(' ');
+        else if (type != U_FORMAT_CHAR && type != U_SURROGATE && type != U_UNASSIGNED && type != U_PRIVATE_USE_CHAR)
+            clean.append(character);
+    }
+    // One that begins with a dot is hidden, and one that begins with a dash is an option to the next program that gets it.
+    auto isAtEdge = [](char16_t character) {
+        return isUnicodeCompatibleASCIIWhitespace(character) || character == '.' || character == '-';
+    };
+    auto name = clean.toString();
+    unsigned begin = 0, end = name.length();
+    while (begin < end && isAtEdge(name[begin]))
+        ++begin;
+    while (end > begin && (isUnicodeCompatibleASCIIWhitespace(name[end - 1]) || name[end - 1] == '.'))
+        --end;
+    name = name.substring(begin, end - begin);
+    if (name.isEmpty())
+        return "file"_s;
+    // In bytes; what goes is the end of the first part.
+    static constexpr size_t longest = 200;
+    auto [stem, kind] = partsOf(name);
+    while (stem.length() > 1 && stem.utf8().length() + kind.utf8().length() > longest) {
+        auto length = stem.length() - 1;
+        stem = stem.left(U16_IS_TRAIL(stem[length]) && length > 1 ? length - 1 : length);
+    }
+    return makeString(stem, kind);
+}
+
+static String sizeFor(uint64_t bytes)
+{
+    if (bytes == 1)
+        return "1 byte"_s;
+    if (bytes < 1000)
+        return makeString(bytes, " bytes"_s);
+    if (bytes < 1000 * 1000)
+        return makeString(bytes / 1000, " kB"_s);
+    bool isLarge = bytes >= 1000 * 1000 * 1000;
+    auto tenths = bytes / (isLarge ? 100 * 1000 * 1000 : 100 * 1000);
+    return makeString(tenths / 10, '.', tenths % 10, isLarge ? " GB"_s : " MB"_s);
+}
+
+Downloads::Downloads(Function<void()>&& changed)
+    : m_changed(WTF::move(changed))
+    , m_queue(WorkQueue::create("Boosty: files that are complete"_s))
+{
+}
+
+Downloads::~Downloads()
+{
+    for (auto& file : m_files) {
+        if (file->download)
+            WKDownloadEnd(file->download.get());
+    }
+    // One that is being moved gets its place; one that is being copied is given up, and nothing of it stays.
+    m_isOver = true;
+    m_queue->dispatchSync([] { });
+}
+
+size_t Downloads::lines() const
+{
+    return std::ranges::count_if(m_files, [](auto& file) { return file->stage != Stage::Asked; });
+}
+
+size_t Downloads::onTheirWay() const
+{
+    return std::ranges::count_if(m_files, [](auto& file) { return file->stage == Stage::Comes || file->stage == Stage::Moves; });
+}
+
+auto Downloads::find(uint64_t number) const -> File*
+{
+    auto found = std::ranges::find_if(m_files, [&](auto& file) { return file->number == number; });
+    return found == m_files.end() ? nullptr : found->get();
+}
+
+void Downloads::forget(File& gone)
+{
+    if (gone.download)
+        WKDownloadSetTaker(gone.download.get(), nullptr);
+    m_files.removeFirstMatching([&](auto& file) { return file.get() == &gone; });
+    m_changed();
+}
+
+void Downloads::take(WKDownloadRef download, Ask&& ask)
+{
+    // One that nobody takes is refused.
+    static constexpr size_t mostWaiting = 16;
+    if (m_files.size() - lines() >= mostWaiting)
+        return;
+    m_files.append(makeUnique<File>(File { *this, ++m_lastNumber, download, WTF::move(ask) }));
+    WKDownloadTaker taker { };
+    taker.info = m_files.last().get();
+    static constexpr auto fileOf = [](const void* info) -> File& {
+        return *static_cast<File*>(const_cast<void*>(info));
+    };
+    taker.comes = [](WKDownloadRef, WKURLRef from, WKStringRef name, int64_t length, const void* info) {
+        auto& file = fileOf(info);
+        file.owner.comes(file, toString(adoptWK(WKURLCopyString(from)).get(), longestShown), toString(name, longestShown), length);
+    };
+    taker.wrote = [](WKDownloadRef, uint64_t bytes, const void* info) {
+        auto& file = fileOf(info);
+        auto before = wordsFor(file);
+        file.written += bytes;
+        if (before != wordsFor(file))
+            file.owner.m_changed();
+    };
+    taker.finished = [](WKDownloadRef, WKStringRef path, const void* info) {
+        auto& file = fileOf(info);
+        file.owner.isComplete(file, toString(path));
+    };
+    taker.failed = [](WKDownloadRef download, WKErrorRef error, const void* info) {
+        auto& file = fileOf(info);
+        static constexpr int notWritten = 23; // curl's number, which it does not change
+        file.trouble = WKErrorGetErrorCode(error) == notWritten ? "Not saved: there was no room for it"_s : "Not saved: it broke off"_s;
+        file.owner.isLost(file, WKDownloadGetWasUserInitiated(download));
+    };
+    WKDownloadSetTaker(download, &taker);
+}
+
+void Downloads::isLost(File& file, bool isUsersWish)
+{
+    bool wasAskedAbout = !file.ask;
+    if (!wasAskedAbout && !isUsersWish)
+        return forget(file);
+    auto download = std::exchange(file.download, nullptr);
+    if (!wasAskedAbout) {
+        URL url { toString(adoptWK(WKURLRequestCopyURL(adoptWK(WKDownloadCopyRequest(download.get())).get())), longestShown) };
+        file.name = fileNameFor(url.lastPathComponent().toString());
+    }
+    WKDownloadSetTaker(download.get(), nullptr);
+    // While the question stands, the answer to it says what became of the file.
+    if (file.stage == Stage::Asked && wasAskedAbout)
+        return;
+    if (file.stage == Stage::Asked)
+        makeRoom();
+    file.stage = Stage::Lost;
+    m_changed();
+}
+
+void Downloads::comes(File& file, const String& address, const String& name, int64_t length)
+{
+    if (length >= 0)
+        file.length = length;
+    file.name = fileNameFor(name);
+    URL url { address };
+    auto who = url.protocolIsInHTTPFamily() ? shownAddress(address).site : "This page"_s;
+    auto ask = std::exchange(file.ask, nullptr);
+    ask({ file.length ? makeString(who, " gives you a file of "_s, sizeFor(*file.length)) : makeString(who, " gives you a file"_s), { }, { }, { { "Save as"_s, file.name, false } }, "Save"_s, "Do not save"_s,
+        false, [this, number = file.number](Answer&& answer) { answered(number, WTF::move(answer)); } });
+}
+
+void Downloads::answered(uint64_t number, Answer&& answer)
+{
+    auto* file = find(number);
+    if (!file || file->stage != Stage::Asked)
+        return;
+    if (!answer.isYes) {
+        if (file->download)
+            WKDownloadTake(file->download.get(), false);
+        return forget(*file);
+    }
+    makeRoom();
+    file->name = fileNameFor(answer.fields[0]);
+    file->stage = file->download ? Stage::Comes : Stage::Lost;
+    if (file->download)
+        WKDownloadTake(file->download.get(), true);
+    m_changed();
+}
+
+// For one more line: what is over goes first, the oldest before the others.
+void Downloads::makeRoom()
+{
+    while (lines() >= mostShown) {
+        auto over = m_files.findIf([](auto& file) { return file->stage == Stage::Here || file->stage == Stage::Lost; });
+        if (over == notFound)
+            return;
+        m_files.removeAt(over);
+    }
+}
+
+void Downloads::isComplete(File& file, const String& path)
+{
+    file.stage = Stage::Moves;
+    WKDownloadSetTaker(std::exchange(file.download, nullptr).get(), nullptr);
+    m_changed();
+    m_queue->dispatch([&isOver = m_isOver, weak = WeakPtr { *this }, number = file.number, path = path.isolatedCopy(), name = file.name.isolatedCopy()]() mutable {
+        auto moved = move(path, name, isOver);
+        if (!moved.trouble.isNull())
+            unlink(path.utf8().data());
+        RunLoop::mainSingleton().dispatch([weak = WTF::move(weak), number, name = WTF::move(moved.name).isolatedCopy(), trouble = WTF::move(moved.trouble).isolatedCopy()] {
+            auto* file = weak ? weak->find(number) : nullptr;
+            if (!file)
+                return;
+            file->stage = trouble.isNull() ? Stage::Here : Stage::Lost;
+            if (trouble.isNull())
+                file->name = name;
+            file->trouble = trouble;
+            weak->m_changed();
+        });
+    });
+}
+
+static bool copy(int from, int to, const std::atomic<bool>& isOver)
+{
+    Vector<uint8_t> buffer(256 * 1024);
+    while (!isOver) {
+        auto got = read(from, buffer.mutableSpan().data(), buffer.size());
+        if (got < 0 && errno == EINTR)
+            continue;
+        if (got <= 0)
+            return !got;
+        for (auto left = buffer.span().first(got); !left.empty();) {
+            auto put = write(to, left.data(), left.size());
+            if (put < 0 && errno == EINTR)
+                continue;
+            if (put <= 0)
+                return false;
+            left = left.subspan(put);
+        }
+    }
+    errno = ECANCELED;
+    return false;
+}
+
+// Not on the main thread. The process that wrote the file reads what strangers send, so nothing is taken for granted of what lies there.
+auto Downloads::move(const String& path, const String& name, const std::atomic<bool>& isOver) -> Moved
+{
+    auto sentence = [](int error) {
+        return makeString("Not saved: "_s, String::fromUTF8(safeStrerror(error).data()));
+    };
+    auto* home = getenv("HOME");
+    if (!home || *home != '/')
+        return { name, "Not saved: there is no home to save it in"_s };
+    auto directory = makeString(String::fromUTF8(home), "/downloads"_s);
+    if (mkdir(directory.utf8().data(), 0755) && errno != EEXIST)
+        return { name, sentence(errno) };
+
+    auto source = path.utf8();
+    UnixFileDescriptor file { open(source.data(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC), UnixFileDescriptor::Adopt };
+    struct stat is;
+    if (!file || fstat(file.value(), &is) || !S_ISREG(is.st_mode))
+        return { name, "Not saved: the engine handed over no file"_s };
+
+    auto [stem, kind] = partsOf(name);
+    static constexpr unsigned mostOfOneName = 1000;
+    for (unsigned number = 1; number <= mostOfOneName; ++number) {
+        auto free = number == 1 ? name : makeString(stem, " ("_s, number, ')', kind);
+        auto target = makeString(directory, '/', free).utf8();
+        UnixFileDescriptor place { open(target.data(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644), UnixFileDescriptor::Adopt };
+        if (!place && errno == EEXIST)
+            continue;
+        if (!place)
+            return { name, sentence(errno) };
+        // From here on the name is this file's.
+        if (!rename(source.data(), target.data())) {
+            struct stat there;
+            if (lstat(target.data(), &there) || there.st_dev != is.st_dev || there.st_ino != is.st_ino) {
+                unlink(target.data());
+                return { name, "Not saved: the engine handed over no file"_s };
+            }
+            // What comes from outside is no program before its user says so.
+            fchmod(file.value(), 0644);
+            return { free, { } };
+        }
+        bool isCopied = copy(file.value(), place.value(), isOver);
+        auto error = errno;
+        unlink(source.data());
+        if (isCopied)
+            return { free, { } };
+        unlink(target.data());
+        return { name, sentence(error) };
+    }
+    return { name, "Not saved: too many files have this name"_s };
+}
+
+auto Downloads::shown() const -> Vector<File*>
+{
+    Vector<File*> shown;
+    for (size_t i = m_files.size(); i-- && shown.size() < mostShown;) {
+        if (m_files[i]->stage != Stage::Asked)
+            shown.append(m_files[i].get());
+    }
+    shown.reverse();
+    return shown;
+}
+
+String Downloads::wordsFor(const File& file)
+{
+    switch (file.stage) {
+    case Stage::Asked:
+        return emptyString();
+    case Stage::Comes:
+        return file.length ? makeString(sizeFor(file.written), " of "_s, sizeFor(*file.length)) : makeString(sizeFor(file.written), " so far"_s);
+    case Stage::Moves:
+        return "all here"_s;
+    case Stage::Here:
+        return "in ~/downloads"_s;
+    case Stage::Lost:
+        return file.trouble;
+    }
+    return emptyString();
+}
+
+IntRect Downloads::placeIn(const IntRect& room)
+{
+    int rows = shown().size() + (lines() > mostShown);
+    if (!rows) {
+        m_painted = emptyString();
+        return m_rect = { };
+    }
+    int height = std::min(rows * rowHeight + 2, std::max(room.height(), 0)), width = std::clamp(room.width() - 16, 0, widest);
+    return m_rect = { room.x() + 8, std::max(room.maxY() - 8 - height, room.y()), width, height };
+}
+
+IntRect Downloads::rowRect(size_t row) const
+{
+    return { m_rect.x() + 1, m_rect.y() + 1 + static_cast<int>(row) * rowHeight, std::max(m_rect.width() - 2, 0), rowHeight };
+}
+
+IntRect Downloads::signRect(size_t row) const
+{
+    auto rect = rowRect(row);
+    return { rect.maxX() - 28, rect.y() + 1, 26, 26 };
+}
+
+void Downloads::handlePress(const IntPoint& point)
+{
+    auto files = shown();
+    for (size_t row = 0; row < files.size(); ++row) {
+        if (!signRect(row).contains(point))
+            continue;
+        auto& file = *files[row];
+        if (file.stage == Stage::Moves)
+            return;
+        if (file.stage == Stage::Comes)
+            WKDownloadEnd(std::exchange(file.download, nullptr).get());
+        return forget(file);
+    }
+}
+
+void Downloads::paint(Ink& ink, const Colors& colors)
+{
+    ink.fill(m_rect, colors.lifted);
+    ink.frame(m_rect, colors.line);
+    StringBuilder painted;
+    auto files = shown();
+    for (size_t row = 0; row < files.size(); ++row) {
+        auto& file = *files[row];
+        auto rect = rowRect(row);
+        auto words = wordsFor(file);
+        static constexpr int side = 10;
+        int wide = std::min<int>(std::ceil(Ink::width(words, Type::Tab)), rect.width() / 2), right = signRect(row).x() - side;
+        ink.text(file.name, { rect.x() + side, rect.y(), std::max(right - wide - side - rect.x() - side, 0), rect.height() }, Type::OpenTab, colors.ink);
+        ink.text(words, { right - wide, rect.y(), wide, rect.height() }, Type::Tab, file.stage == Stage::Lost ? colors.warning : colors.quiet);
+        if (file.stage != Stage::Moves)
+            ink.sign(Ink::Sign::Stop, signRect(row), colors.quiet);
+        painted.append(row ? "/"_s : ""_s, file.name, '|', words);
+    }
+    if (auto all = lines(); all > files.size()) {
+        auto words = makeString("and "_s, all - files.size(), " more"_s);
+        auto rect = rowRect(files.size());
+        ink.text(words, { rect.x() + 10, rect.y(), std::max(rect.width() - 20, 0), rect.height() }, Type::Tab, colors.quiet);
+        painted.append('/', words);
+    }
+    m_painted = painted.toString();
+}
+
+} // namespace Boosty
