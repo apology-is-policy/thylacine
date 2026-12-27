@@ -26,7 +26,7 @@ runs=()
 run() {
     local n=$1 taken=${2-} kind kinds=kept; [ "$only" = "  " ] || [[ $only == *" $n "* ]] || { cat > /dev/null; return 0; }
     cat > "$n.run"; if grep -qE '^(back|forward|go=)' "$n.run" || [ "$n" = hurries ]; then kinds="kept fresh"; fi
-    case $n in stays | stays-here | overtaken | adds-on) kinds=fresh;; esac # their server gives a page once
+    case $n in stays | stays-here | overtaken | adds-on | reloads-on | replaces-*) kinds=fresh;; leaves-on) kinds=kept;; esac # their server gives a page once
     for kind in ${WALK_KINDS:-$kinds}; do [ ${#runs[@]} -lt 4 ] || all; one "$n" "$kind" $taken & runs+=("$! $n-$kind"); done
 }
 one() {
@@ -194,6 +194,42 @@ later!=300 =>
 stop => ~w\?on on - \| $o/w\.html\?on \| - \| 3/3( \(did not load, [0-9]+\))?
 back => ~w - - same \| $o/w\.html \| - \| 2/3
 js=history.pushState('more', '', '?more'); say() => ~w\?more more - \| $o/w\.html\?more \| - \| 3/3
+STEPS
+# The same when it is loaded once more: the entry that it adds then comes behind its own.
+run reloads-on <<STEPS
+open=$web/once-re-slow.html => once-re-slow - - | web/once-re-slow.html | - | 1/1
+open=$other/w.html => ~w - - \| $o/w\.html \| - \| 2/2
+back!= => 
+later!=700 => 
+reload => ~w - - \| $o/w\.html \| - \| 2/2( \(did not load, [0-9]+\))?
+js=history.pushState('on', '', '?on'); say() => ~w\?on on - \| $o/w\.html\?on \| - \| 3/3
+STEPS
+# And when it puts another page in its own place, one of another site and one of its own.
+run replaces-on <<STEPS
+open=$web/once-rp-slow.html => once-rp-slow - - | web/once-rp-slow.html | - | 1/1
+open=$other/w.html => ~w - - \| $o/w\.html \| - \| 2/2
+back!= => 
+later!=700 => 
+js=location.replace('$web/v.html') => ~v - - \| web/v.html \| - \| 2/2( \(did not load, [0-9]+\))?
+STEPS
+run replaces-here <<STEPS
+open=$web/once-rh-slow.html => once-rh-slow - - | web/once-rh-slow.html | - | 1/1
+open=$web/w.html => w - - | web/w.html | - | 2/2
+back!= => 
+later!=700 => 
+js=location.replace('$web/v.html') => ~v - - \| web/v.html \| - \| 2/2( \(did not load, [0-9]+\))?
+STEPS
+# And when it is left for a new address: it is kept under its own entry, and comes back as it was.
+run leaves-on <<STEPS
+open=$web/once-lv-slow.html => once-lv-slow - - | web/once-lv-slow.html | - | 1/1
+open=$other/w.html => ~w - - \| $o/w\.html \| - \| 2/2
+js=window.wasHere = 1; say(' marked') => ~w - - marked \| $o/w\.html \| - \| 2/2
+forget!= => 
+back!= => 
+later!=700 => 
+open=$web/v.html => v - - | web/v.html | - | 3/3
+back => ~w - - \| $o/w\.html \| - \| 2/3
+js=say(window.wasHere ? ' kept' : ' anew') => ~w - - kept \| $o/w\.html \| - \| 2/3
 STEPS
 run library <<STEPS
 open=file://$HOME/taken.html?loads#path=beside.js&path=lib/other.js&path=lib/webkit/own.js => loads: read read refused | /home/taken.html?loads# | /home/ | 1/1
