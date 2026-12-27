@@ -139,12 +139,18 @@ static int waits_for_a_copy(const char *what) {
     return SLEEP_INTR;
 }
 u64 timer_now_ns(void) { return g_now; }
+#ifdef COMMITS
+static bool held_beneath(void);         // by a call that this one runs inside, which goes on only after it
+#else
+static bool held_beneath(void) { return false; }
+#endif
 int tsleep(struct Rendez *r, int (*cond)(void *), void *arg, u64 until) {
     (void)r;
     if (cond(arg)) FAIL("a fork is called, and nobody has ended a copy");
     if (!until) return waits_for_a_copy("for its turn") == SLEEP_INTR ? TSLEEP_INTR : TSLEEP_AWOKEN;
     if (g_locks) FAIL("a sleep under a lock");
     if (until <= g_now) FAIL("a sleep that is over before it begins");
+    if (held_beneath()) return waits_for_a_copy("for a call that holds copies off") == SLEEP_INTR ? TSLEEP_INTR : TSLEEP_AWOKEN;
     g_now = until;
     if (!g_held) {
         g_rests++;
@@ -402,10 +408,12 @@ u32  mmu_tables_lacking(const struct AddrSpace *as, u64 va, u64 prev)         { 
 #endif
 
 #ifndef REAL_TABLES
+#ifndef COMMITS
 int mmu_install_user_run(struct AddrSpace *as, bool exempt, u64 vaddr,
                          const paddr_t *pa, u32 n, u32 prot, u32 mair_idx) {
     FAIL("mmu_install_user_run was called");
 }
+#endif
 paddr_t proc_pgtable_create(void)                { return 0x1000; }
 void    proc_pgtable_destroy(paddr_t root)       { (void)root; }
 #endif

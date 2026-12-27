@@ -343,6 +343,12 @@ struct Burrow {
     // refunds). Read under `lock`.
     bool             shared_out;
 
+    // The payer's last mapping went while a handle, its own, held the region: a call that has let
+    // the lock go in the middle has one, and so has a pin of a ring's. The last handle's drop
+    // settles then, though a fork may still map the region, for nobody of the payer's comes after
+    // it. A new mapping of the payer's takes it back. Under `lock`.
+    bool             payer_unmapped;
+
     // Set once: something writes the block past the mapping of the space that attached it.
     // The guests of a share do (SYS_WEFT_SHARE), and so does an I/O ring, which reaches its
     // own block and its registered buffers by the kernel's address, whatever has become of
@@ -833,7 +839,8 @@ void burrow_charge_record(struct Burrow *v, const struct Proc *p, u32 pages);
 // refund unconditionally on a nonzero scalar. Refund OUTSIDE the leaf lock --
 // these return a scalar precisely so the caller can.
 //
-// burrow_unref_settled*: handle drop. Qualifies iff this drop frees the region.
+// burrow_unref_settled*: handle drop. Qualifies iff this drop frees the region, or it is
+// the last handle's and the payer has no mapping any more (payer_unmapped).
 // burrow_release_mapping_settled_deferred: mapping drop, DEFERRED (D-3c F1,
 // above) -- returns the now-dead Burrow without freeing it, for a caller
 // holding as->lock to free after the unlock (or an image the cache should let go,
@@ -845,7 +852,7 @@ void burrow_charge_record(struct Burrow *v, const struct Proc *p, u32 pages);
 // a later observation can only ADD a reason to settle.
 //
 // burrow_unref_charged: the same drop for a caller that cannot hold the payer's space
-// still. The drop that frees the region hands its record out (zero pages: nothing was
+// still. The drop that settles hands its record out (zero pages: nothing was
 // owed), and the caller finds the space it names (proc_page_refund).
 struct burrow_charge { u64 as_id; u32 pages; };
 bool burrow_unref_charged(struct Burrow *v, struct burrow_charge *out);
@@ -1272,8 +1279,8 @@ bool burrow_pages_there(struct Burrow *v, u64 off, paddr_t *pa, u32 n, u32 *mair
 // the lock is free after. The page tables are charged to p's space as any mapping's are.
 //   -T_E_NOMEM  a page table is refused: the mapping has gone, and all that it cost
 //   -T_E_IO     the thread is to die; the mapping stands, with the leaves so far
-// A sibling may unmap or protect some of it between two holds. Then that has no leaves of ours,
-// and the answer is as if it had come after the call.
+// A sibling may unmap or protect some of it between two holds. What is left of it then has its
+// leaves, with the rights that are left, and the answer is as if that had come after the call.
 int burrow_fill(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length);
 
 // The same for lazy memory of the program's own, mapped RW with all of its pages there: a

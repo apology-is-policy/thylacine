@@ -525,9 +525,15 @@ finds: the lock was free, and a sibling that guesses the address may have unmapp
 (the rest is left out, and the call answers as if that had come after it), cut it with a protect (each piece gets the leaves that it may have) or put another
 mapping there. A fork in between is refused, as for any memory that is mapped here. A thread that is to die is told so (`-T_E_IO`) and the mapping stands with the leaves so far:
 the space may live on, and the next unmap finds it. Only `weft_map_claimed` has to take its own out ([[sub-kernel-weft]]). The caller keeps its reference to the Burrow meanwhile, so the address of `v` names it for certain, and the
-attach's drop of it settles the charge, for it can be the last. A page table that is refused in the first hold takes the mapping back out
+attach's drop of it settles the charge, for it can be the last. That may be the payer's last hold and not the block's: if a sibling forks meanwhile the child maps the block too, and if another unmaps it here,
+neither that unmap, for the handle is held, nor the handle's drop, for the child has a mapping, used to settle, and the space paid until its end (S29-673). `payer_unmapped`, set by the payer's last unmap that could not settle and taken back by a new mapping of the payer's, has the last handle do it. A
+ring's registered buffer is held in the same way. Witness: `burrow.settled_by_the_last_handle`, and `tools/test-burrow-ranges.py`, which found it. A page table that is refused in the first hold takes the mapping back out
 in the same hold (`made_goes`), before a sibling has seen it; that is all there is for a sealed code region, one piece at most, which a range detach would not take. Later it goes piece by piece, whatever a sibling's protect has
 cut it into (`made_rest_goes`; until S29-663 only the whole one was looked for, so a cut one stayed, paid for, behind a call that had said `-T_E_NOMEM`), and a thread that is to die goes on to the end of it (`long_loops.map_a_waterhole`).
+The pieces may be as many as the pages, with a sibling's own memory between them. So a hold looks at `SCHED_LOOP_STRIDE` mappings side by side, all of `v` or none of it, takes a
+piece of their leaves out or the mappings themselves (`range_goes`), and gives the CPU away behind that; one mapping a turn walked the list six times for each and paused nowhere (S29-668). A
+private copy's pages may be a long unmap, so each hold first waits for those of others (`burrow_leaving_finish`), and only there a thread that is to die ends early: `-T_E_IO`, and what is left stands as after any such end.
+Witness: `long_loops.file_copy_has_its_leaves`, a copy of 600 pages in 600 pieces, refused: 256 of them a hold.
 
 What the kernel unmaps without the program's asking goes the same way (S29-660): `burrow_unmap_made(p, v, vaddr, length)` takes out
 the mapping of `v` that is exactly there, its leaves in pieces first (`burrow_made_leaves_ahead`), and neither looks whether the
@@ -1286,6 +1292,9 @@ through a third mapping and back;
 asks for no page before it has ended; `commit.looks_for_room_a_step_at_a_time` has the reclaim give
 little and often. The model is
 `specs/capacity.tla` with `capacity_commit.cfg` and three buggy configurations ([[spec-capacity]]).
+`tools/test-burrow-ranges.py` has these among its random calls too (S29-669): an eager block with its leaves, a private copy with its own, page tables
+that are refused anywhere, siblings that cut, unmap and map between two pieces, and lent memory that the kernel takes back; each piece has its leaves when
+the lock goes, and refused, nothing that the call made is left and everything of a sibling's is.
 `tools/test-burrow-ranges.py` has a commit among its random calls: it must put in all of a plain range and refuse any
 other, hold no more than it put in when nobody else ran, in one payment, and leave no moment's charge on the space when it is refused.
 

@@ -272,7 +272,8 @@ registry go, and has their leaves out by `burrow_made_leaves_ahead`. A close may
 of the binding is read again, the buffer's address is compared and not followed, and copies of the space are held
 off, for by then the client's own memory may be there. A space that a death path walks is left alone from
 that hold on. The batch that follows decides everything anew, and finds the last piece and what the client has
-touched since.
+touched since. The reaper is a thread of the kernel's, which gives the CPU away between two pieces only as in the
+body of a call (`sched_body_begin`, S29-670).
 
 Witness: `weft.what_it_unmaps_goes_in_pieces`, 600 pages: closed, lost to a sibling's map, reaped, refilled; a client
 that puts memory of its own there between two pieces keeps it with every leaf; and a space quiesced between two

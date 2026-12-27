@@ -9,7 +9,7 @@ pub const LEAST: usize = fund::OWN as usize;
 
 /// The ballast for a display: what a frame of all its tiles takes at most, whatever the letters and
 /// their colours. A line has a run of 40 bytes for every three pixels at most (`layout::RUN_PX`) and 12
-/// bytes for each letter that has a width, and no line is lower than 15 pixels. Beside it a frame needs one
+/// bytes for each letter that has a width, or is a mark over one (`MARK_PX`), and no line is lower than 15 pixels. Beside it a frame needs one
 /// page of glyphs, which the session keeps.
 pub fn bytes_for(w: u32, h: u32) -> usize {
     fund::frame_bytes(w, h) as usize

@@ -4352,7 +4352,7 @@ second invariant and why both buggy cfgs are judged on it.
   pages, so its count may be stale; `CommitMore` covers that.
 - **`CommitPut(a)`** -> `put_piece_in`: `userland_put_in` per page, 256 in one hold of `as->lock`. The model puts one in at a
   time, which allows more than the kernel does.
-- **`CommitMore`** -> the second count in `burrow_commit`'s loop and the `stock_more` after it. It also covers
+- **`CommitMore`** -> the second count in the loop of `commit` (kernel/burrow.c, behind `burrow_commit`) and the `stock_more` after it. It also covers
   a fork that copied the space while the lock was free, which this model has not: the pages are copies then.
   The commit takes the lock as `fork_copy.tla`'s `Change` does (`addrspace_lock_change`), at its beginning, after each
   payment and after each piece.

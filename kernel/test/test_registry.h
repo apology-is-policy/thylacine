@@ -388,6 +388,7 @@ void test_vmo_handle_table_orphan_cleanup(void);
 void test_vmo_size_overflow_rejected(void);
 // AS-R9: settled drops + the JIT remaining-reference premise.
 void test_burrow_settled_drop_retains_nonfinal_charge(void);
+void test_burrow_settled_by_the_last_handle(void);
 void test_burrow_settled_drop_exact_payer(void);
 void test_burrow_settled_mapping_drop_defers_free(void);
 void test_burrow_unmap_failure_leaves_mapping_attached(void);

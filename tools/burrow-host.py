@@ -11,6 +11,7 @@ spec=importlib.util.spec_from_file_location('host_sanitizer_cc',ROOT/'tools/host
 OVERRIDES=[('page.h',r'(#define KERNEL_DIRECT_MAP_BASE\s+)0x[0-9A-Fa-f]+ull',r'\g<1>0ull'),
            ('thread.h',r'__asm__ __volatile__\("mrs %0, tpidr_el1" : "=r"\(v\)\);','extern void *host_thread(void); v = (u64)(uintptr_t)host_thread();')]
 SEEDS=range(1,7)
+FAULT_SEEDS=range(1,31)     # until one stops it: some need three calls to meet at one place
 # a: the driver's options, declared there because the gates look for them in its text;
 # kinds: how a clean run is started, by name, and how many things it counts; cut: a source that
 # cannot be compiled whole, its path and what makes it one that can
@@ -47,7 +48,7 @@ def main(a,name,sources,kinds,mutants,cut={}):
             def fault(m):
                 label,f,old,new,kind,want=m;s=original(f);assert s.count(old)==1,(label,s.count(old))
                 src=tmp/(label+'.c');src.write_text(source(f,s.replace(old,new)));obj=tmp/(label+'.o');compile_(src,obj,['-w']);bad=link(label,[obj if n==f else o for n,o in good.items()])
-                for seed in SEEDS:
+                for seed in FAULT_SEEDS:
                     r=run(bad,label,seed,kind)
                     if r.returncode:break
                 said=(r.stderr.strip().splitlines() or [''])[0]

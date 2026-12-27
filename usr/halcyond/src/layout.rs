@@ -701,8 +701,9 @@ impl Seg {
     }
 }
 
-/// The source columns of a line that are right of what the tile shows, of which nothing is kept: `from`
-/// to before `to`, none when they are equal. `x` is where they begin, at most the tile's edge.
+/// The source columns of a line of which nothing is kept, `from` to before `to`, none when they are equal:
+/// what is right of the tile, and in a table's row that has as many runs or letters as one may have, all
+/// that follows. `x` is where the first of them would begin, at most the tile's edge.
 #[derive(Clone, Copy, Default)]
 pub struct Cut {
     pub from: u32,
@@ -741,8 +742,8 @@ impl LaidLine {
         from..from + self.glyphs_of(s).iter().map(|g| 1 + g.after as usize).sum::<usize>()
     }
 
-    /// Where column `col` of its source row begins; the tile's edge when it is right of that. None for
-    /// one that this line does not have.
+    /// Where column `col` of its source row begins; for one that is not kept, where those begin (`Cut`).
+    /// None for one that this line does not have.
     pub fn x_of(&self, col: usize) -> Option<i32> {
         if let Some(s) = self.segs.iter().find(|s| self.cols_of(s).contains(&col)) {
             let (mut x, mut at) = (s.x, s.src_col as usize);
@@ -1118,6 +1119,8 @@ struct LineBuilder<'a> {
     edge: i32,
     /// The line under construction has had a glyph, kept or not.
     filled: bool,
+    /// The marks on it so far (`MARK_PX`).
+    marks: i32,
     /// What of it is right of the tile.
     cut: Cut,
     /// The source column after its last run.
@@ -1128,6 +1131,8 @@ struct LineBuilder<'a> {
 /// last run does, without pads or a chip, and belongs to an object only if that one does, to the same. Two
 /// colours closer than that are one to the eye, and what a frame holds has a bound.
 const RUN_PX: i32 = 3;
+/// And at most one mark over a letter for so many.
+const MARK_PX: i32 = 4;
 
 /// An inline image where the flow placed it: the cached image it shows, the
 /// raster, and its size there.
@@ -1180,6 +1185,7 @@ impl<'a> LineBuilder<'a> {
                 .fold(0, |most, px| round_px(*px).max(most)),
             edge: width,
             filled: false,
+            marks: 0,
             cut: Cut::default(),
             col_end: 0,
         }
@@ -1477,6 +1483,7 @@ impl<'a> LineBuilder<'a> {
         self.y_q = self.y_q.saturating_add(pitch_q);
         self.line(y, h, baseline, (asc_c, desc_c));
         self.filled = false;
+        self.marks = 0;
         self.pen_x = self.x0;
         self.pen_q = 0;
         self.any_body = false;
@@ -1670,8 +1677,8 @@ impl<'a> LineBuilder<'a> {
             let hung = word_wrap && !in_table && ch == ' ' && self.pen_x >= self.edge;
             // A sliver: a soft hyphen or a joiner has no width, a hair space not a pixel. Nothing of it
             // shows, and a line can have any number of them. A mark has no width either, but it shows, over
-            // the letter before it: a line has as many as it may have letters. (A terminal takes none.)
-            let mark = adv_q <= 0 && vt::is_combining(ch) && (self.glyphs.len() as i32) < self.edge;
+            // the letter before it: a line has as many as `MARK_PX` lets it. (A terminal takes none.)
+            let mark = adv_q <= 0 && vt::is_combining(ch) && self.marks < self.edge / MARK_PX;
             let sliver = hung || !mark && (adv_q <= 0 || adv_q < GlyphSource::PEN_SCALE && ch.is_whitespace());
             let adv_q = if hung || adv_q <= 0 { 0 } else { adv_q + track_q };
             // The pen advances in 1/256 px and so does the kern this glyph's
@@ -1759,6 +1766,7 @@ impl<'a> LineBuilder<'a> {
             self.pen_x += gr.advance;
             self.pen_q = total.rem_euclid(GlyphSource::PEN_SCALE);
             self.glyphs.push(gr);
+            self.marks += i32::from(mark);
             seg.len += 1;
             i += 1;
             if ch == ' ' {
@@ -5294,7 +5302,10 @@ pub(crate) mod tests {
         let end = |l: &LaidBlock| l.lines[0].segs.last().map(|r| r.x_end);
         assert_eq!(end(&bare), end(&marked), "and it moves nothing");
         let many = lay(&alloc::format!("e{}", "\u{301}".repeat(3000)));
-        assert!(many.lines[0].glyphs.len() <= 700, "{} letters", many.lines[0].glyphs.len());
+        let shown = many.lines[0].glyphs.iter().filter(|g| g.ch == '\u{301}').count();
+        assert_eq!(shown, 600 / MARK_PX as usize, "the marks that show");
+        let two = lay(&alloc::format!("e{}\ncafe\u{301}", "\u{301}".repeat(3000)));
+        assert_eq!(two.lines[1].glyphs.iter().map(|g| g.ch).collect::<String>(), "cafe\u{301}", "each line has its own");
     }
 
     /// Spaces that hang past the tile are the line's, each with its column, and the word after them begins

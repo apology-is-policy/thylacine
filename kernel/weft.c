@@ -800,6 +800,8 @@ static bool weft_reap_leaves_ahead(u64 now_ns, bool test_only, u64 pass) {
     }
     const bool more = wb != NULL;
     spin_unlock(&g_weft_reap_lock);
+    // A thread of the kernel's gives the CPU away between two pieces only as in a call's body.
+    const struct sched_body body = sched_body_begin();
     for (u32 i = 0; i < n; i++) {
         // What is there by now may be the client's own memory, which a fork may copy.
         addrspace_hold_copies(ahead[i].as);
@@ -807,6 +809,7 @@ static bool weft_reap_leaves_ahead(u64 now_ns, bool test_only, u64 pass) {
         addrspace_let_copies(ahead[i].as);
         addrspace_unpin(ahead[i].as);
     }
+    sched_body_end(body);
     return more;
 }
 

@@ -1631,6 +1631,7 @@ struct test_case g_tests[] = {
     // AS-R9: the charge decision inside the drop's lock interval.
     { "burrow.settled_drop_retains_nonfinal_charge",
       test_burrow_settled_drop_retains_nonfinal_charge, false, NULL },
+    { "burrow.settled_by_the_last_handle", test_burrow_settled_by_the_last_handle, false, NULL },
     { "burrow.settled_drop_exact_payer",
       test_burrow_settled_drop_exact_payer,             false, NULL },
     { "burrow.settled_mapping_drop_defers_free",
