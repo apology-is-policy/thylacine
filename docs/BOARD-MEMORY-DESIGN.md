@@ -240,3 +240,32 @@ compiled by `dtc` at test time. Host program `tools/test-board-tree.py`. Astra's
 
 **What this cannot show**: how the real firmware places things, caches that are really stale, and
 whether the ring can be read on the unit. That is the station after this one.
+
+## 11. Conditions from the review (Astra, #bare-metal 883), before M4 is trusted
+
+To be worked into sections 3, 4 and 6 with M1 and M4; each needs a test or a stated precondition.
+
+1. **The tree against the image, before the BSS is cleared.** `start.S` clears the BSS before any C has
+   looked at `x0`. A tree that lies in the BSS is gone by the time section 6's contract would notice. So the
+   entry code compares the tree's header and declared length with the image's whole extent first, and
+   stops there. The cpio is checked against the same extent, BSS included, before a page is given out.
+2. **A stop has to say why.** An unsound header has no console to say it on. That stop leaves a code
+   where a debugger or the next boot can find it, and differs from the stops of R6, which have a line.
+3. The initrd or the tree touching a `no-map` page is a contradiction (R6). The header's reserve table
+   naming the tree itself is not. That table is checked for its end entry, its bounds and intervals that
+   wrap when rounded.
+4. **Cache maintenance**: `dc ivac` only, never clean-and-invalidate, for a stale line written back would
+   overwrite what was just written past the cache. Only whole lines that the image owns; the stride from
+   `CTR_EL0`; after the last uncached store and complete before translation is on; no store by C, the
+   stack's included, in between. The loader owes us an image cleaned to the point of coherency and no
+   stale instruction lines. The entry of the other CPUs is looked at by itself: they never discard lines
+   that the running CPU may hold.
+5. **The spare page through which tables are written** is remapped for each table, so each remap owes
+   break-before-make and a TLB invalidate, although each table is new.
+6. **The EL2 test** reads out the level, `MIDR`, `MPIDR`, the timer and the FP state, with GICv2 and with
+   GICv3 (`ICC_SRE_EL2` there), and touches no EL2 register whose feature is absent.
+7. The firmware's default load address for 64-bit kernels is `0x200000` (Raspberry Pi's documentation of
+   `kernel_address`), which our high map cannot take: the package says `0x80000`, and the kernel checks
+   its own PC.
+8. The fixture has the newer name `emmc2-bus@fe000000`, the identity DMA window of the SD controller and
+   both `no-map` records.
