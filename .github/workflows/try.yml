@@ -1,0 +1,28 @@
+# THROWAWAY: not to land.
+name: aux-chords
+on:
+  push:
+    branches: ['try/aux-chords**']
+permissions:
+  contents: read
+jobs:
+  mac:
+    name: ${{ matrix.on }}
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        on: [macos-15, macos-26]
+    steps:
+      - uses: actions/checkout@v4
+      - run: swiftc -o "$RUNNER_TEMP/keys" trial/keys.swift 2>&1 | grep -E 'error' ; ls -l "$RUNNER_TEMP/keys"
+      - name: plain
+        if: always()
+        run: /usr/bin/perl -e 'alarm 120; exec @ARGV' "$RUNNER_TEMP/keys" plain
+      - name: first
+        if: always()
+        run: /usr/bin/perl -e 'alarm 120; exec @ARGV' "$RUNNER_TEMP/keys" first
+      - name: options
+        if: always()
+        run: /usr/bin/perl -e 'alarm 120; exec @ARGV' "$RUNNER_TEMP/keys" options
