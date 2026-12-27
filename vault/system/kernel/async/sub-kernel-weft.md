@@ -17,7 +17,7 @@ design:
   - "docs/NET-THROUGHPUT.md"
   - "docs/reference/125-weft.md"
 created: 2026-08-02
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 ## Purpose
 
@@ -561,3 +561,19 @@ graphical programs rely on it: libtapestry, SDL, Mesa and Lictor open the map fi
 the call asks nobody for the write right. Of a confined Proc it asks for both rights (`-T_E_ACCES`),
 because to such a Proc a file is no more than its rights ([[dec-2026-12-22-b4-same-file-again]]). Witness, both ways:
 `9p_srvconn_transport.weft_map_of_a_confined`.
+
+## A mapped region needs no memory at the touch (2026-12-27, S29-650)
+
+`weft_map_claimed` puts the whole region's last-level entries in before it binds anything
+([[sub-kernel-burrow]], `burrow_fill`). The client used to pay for the page tables at its first touch, and a
+compositor's client whose account was full ended there, inside its own drawing code, though the map had
+answered well. Now the map answers `-T_E_NOMEM`. The order is share into the space, hand the mapping its claim
+(`vma_retain_in`), fill, bind. So a refused fill takes the mapping out with its claim, and the caller drops the
+registration's pin and the claim kept for the binding; the share is used up, as with every other refusal after the claim.
+
+A ring's mapping outlives its file on purpose (`weft_binding_clunk_unmap` refuses `WEFT_BIND_RING`), and its
+tables stay with it until the client detaches it or ends.
+
+Witness: `weft.map_comes_with_its_leaves`, over a compositor's window, a GPU buffer and a flow's ring: with every
+shortfall of page tables the map is refused, neither side pays, and nothing is bound; with exactly enough, every
+page can be written at once.

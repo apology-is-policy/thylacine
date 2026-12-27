@@ -1562,8 +1562,9 @@ static s64 shared_in_call(void *arg) {
 }
 static void shared_in_undo(void *arg, u64 va) {
     struct shared_in *m = arg;
-    (void)va;
     pay_close(m->priv, m->f->client);
+    // A ring's mapping outlives its fd.
+    if (m->ring) (void)sys_burrow_detach_for_proc(m->f->client, va, 2u * PAGE_SIZE);
 }
 void test_weft_map_comes_with_its_leaves(void) {
     const char *error[3] = { 0 };
@@ -2071,6 +2072,7 @@ void test_weft_sharer_charge_released_at_detach(void) {
     // client match the sharer's record by coincidence rather than by identity.
     sharer->pid = 90011;
     client->pid = 90012;
+    TEST_ASSERT(test_tables_first(sharer), "page tables for what follows");
 
     u32 base  = __atomic_load_n(&sharer->as->page_count, __ATOMIC_ACQUIRE);
     u32 cbase = __atomic_load_n(&client->as->page_count, __ATOMIC_ACQUIRE);

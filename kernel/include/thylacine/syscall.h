@@ -68,7 +68,8 @@ enum {
     // handle (x0), vaddr (x1), prot (x2). The Burrow + VMA carry the
     // KObj_MMIO ref so the mapping lifetime is bound to the proc's
     // address space (proc exit → VMA tear-down → burrow_release_mapping
-    // → final unref of the kobj_mmio).
+    // → final unref of the kobj_mmio). 0; -T_E_NOMEM when a page table is
+    // refused, with nothing mapped (ARCH 6.5); -1 for the rest.
     SYS_MMIO_MAP    = 5,    // arg: handle (x0), vaddr (x1), prot (x2)
     // P4-Ic5b1b: DMA-buffer allocation + mapping. Caller must hold
     // CAP_HW_CREATE. Distinct from MMIO at the syscall level because
@@ -83,7 +84,8 @@ enum {
     // SYS_DMA_MAP installs a user-VA mapping for an existing KOBJ_DMA
     // handle and returns the underlying PA so the driver can embed it
     // into device-visible descriptors (VirtIO virtqueue rings etc.).
-    // Returns a non-negative PA on success; -1 on failure. PA fits in
+    // Returns a non-negative PA on success; -T_E_NOMEM when a page table
+    // is refused, with nothing mapped; -1 on any other failure. PA fits in
     // 40 bits (IPS bound at v1.0) so the sign bit is never set for a
     // valid PA; negative return is unambiguously an error.
     SYS_DMA_CREATE  = 6,    // arg: size (x0), rights (x1)
@@ -1685,7 +1687,7 @@ enum {
     //   for a function that fails its setup; -T_E_NOMEM for OOM.
     SYS_PCI_CLAIM = 76,    // arg: virtio_device_id | nth<<32 (x0)
 
-    // SYS_PCI_MAP_BAR(handle, vaddr, bar_index, prot) -> 0 / -1  (pci-1c)
+    // SYS_PCI_MAP_BAR(handle, vaddr, bar_index, prot) -> 0 / -T_E_NOMEM / -1  (pci-1c)
     //   Install a user-VA mapping at `vaddr` for BAR `bar_index` of a KOBJ_PCI
     //   handle. `prot` is bounded by the handle rights (R|W|MAP); EXEC is
     //   rejected (device memory is not executable) and W-without-R is rejected
@@ -1694,7 +1696,7 @@ enum {
     //   the offsets SYS_PCI_INFO reports. Requires RIGHT_MAP + CAP_HW_CREATE.
     //   Returns -1 on: bad handle / wrong kind / missing RIGHT_MAP / out-of-range
     //   or absent BAR / prot exceeds rights / EXEC / prot == 0 / W-without-R /
-    //   OOM / VMA overlap.
+    //   OOM / VMA overlap; -T_E_NOMEM when a page table is refused (ARCH 6.5).
     SYS_PCI_MAP_BAR = 77,  // arg: handle (x0), vaddr (x1), bar_index (x2), prot (x3)
 
     // SYS_PCI_INFO(handle, info_va) -> 0 / -1  (pci-1c)
@@ -2309,7 +2311,8 @@ enum {
     //   GPU translation -- and is recorded on KObj_DMA.gpu_bo.
     SYS_DMA_CREATE_GPU_BO = 106,   // arg: size (x0), rights (x1)
     // SYS_BURROW_FROM_HOSTMEM(pci_handle, shmid, offset, length, cache_policy)
-    //   -> mapped VA / -1  (Warp-6 V-2; GPU-DESIGN.md §6.2.1). Mints a Burrow
+    //   -> mapped VA / -T_E_NOMEM (a page table refused) / -1  (Warp-6 V-2;
+    //   GPU-DESIGN.md §6.2.1). Mints a Burrow
     //   over a subrange of a PCI hostmem BAR (host-visible shared memory,
     //   VIRTIO_PCI_CAP_SHARED_MEMORY_CFG / cfg_type=8) owned by the caller's
     //   pci_handle claim, and maps it into the caller's burrow-attach window at
@@ -4874,6 +4877,8 @@ s64 sys_open_finish_for_test(struct Proc *p, const char *kpath, u64 klen,
 s64 sys_pci_claim_handler(u64 virtio_device_id, u64 a1);
 s64 sys_pci_info_handler(u64 hraw, u64 info_va);
 s64 sys_pci_map_bar_handler(u64 hraw, u64 vaddr, u64 bar_index, u64 prot_raw);
+s64 sys_mmio_map_handler(u64 hraw, u64 vaddr, u64 prot_raw);
+s64 sys_burrow_from_hostmem_handler(u64 pci_hraw, u64 shmid, u64 offset, u64 length, u64 cache_policy);
 s64 sys_dma_map_for_proc(struct Proc *p, u64 hraw, u64 vaddr, u64 prot_raw);
 s64 sys_hypha_for_proc(struct Proc *p, u64 flags, u64 queue_bytes, hidx_t out[2]);
 s64 sys_waterhole_for_proc(struct Proc *p, u64 size, u64 flags);

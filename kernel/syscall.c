@@ -509,7 +509,8 @@ static int map_and_fill(struct Proc *p, struct Burrow *b, u64 va, size_t length,
 //   - burrow_create_mmio OOM
 //   - burrow_map failure (overlap with existing VMA, vaddr misalign,
 //     overflow, SLUB OOM for the Vma struct)
-static s64 sys_mmio_map_handler(u64 hraw, u64 vaddr, u64 prot_raw) {
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_mmio_map_handler(u64 hraw, u64 vaddr, u64 prot_raw) {
     struct Thread *t = current_thread();
     if (!t)                                          return -1;
     struct Proc *p = t->proc;
@@ -767,8 +768,9 @@ int hostmem_resolve_subrange(const struct KObj_PCI *k, u64 shmid, u64 offset,
 // cacheable/NC attribute conveying zero hardware authority. I-32: the caller's
 // page-budget is NOT charged (BAR pages, not RAM); a CLIENT that later maps this
 // via burrow_share_into is charged its own shared_map_pages.
-static s64 sys_burrow_from_hostmem_handler(u64 pci_hraw, u64 shmid, u64 offset,
-                                           u64 length, u64 cache_policy) {
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_burrow_from_hostmem_handler(u64 pci_hraw, u64 shmid, u64 offset,
+                                    u64 length, u64 cache_policy) {
     struct Thread *t = current_thread();
     if (!t)                                          return -1;
     struct Proc *p = t->proc;

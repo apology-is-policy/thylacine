@@ -5257,6 +5257,7 @@ struct test_case g_tests[] = {
     { "burrow_mmio.lifecycle_round_trip",
                                        test_burrow_mmio_lifecycle_round_trip, false, NULL },
     { "mmio_map.install_vma",          test_mmio_map_install_vma,          false, NULL },
+    { "mmio_map.comes_with_its_leaves", test_mmio_map_comes_with_its_leaves, false, NULL },
     { "mmio_map.overlap_rejected",     test_mmio_map_overlap_rejected,     false, NULL },
     { "mmio_map.proc_free_releases_kobj",
                                        test_mmio_map_proc_free_releases_kobj, false, NULL },

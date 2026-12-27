@@ -1145,6 +1145,8 @@ const char *test_comes_with_its_leaves(struct Proc *p, s64 (*call)(void *), void
     return error;
 }
 
+bool test_tables_first(struct Proc *p) { return sys_burrow_attach_for_proc(p, PAGE_SIZE) > 0; }
+
 struct maker {
     struct Proc *p;
     u64          length;
@@ -1210,27 +1212,38 @@ void test_sys_burrow_memory_comes_with_its_leaves(void) {
                       : "(premise) a buffer";
     if (m.fd >= 0) (void)handle_close(m.p, m.fd);
     of[4] = test_comes_with_its_leaves(m.p, sealed_call, sealed_undo, &m, PAGE_SIZE, false);
+    // An attach is one block of memory, so its leaves name one page after another.
+    const s64 va = sys_burrow_attach_for_proc(m.p, LONG_ATTACH);
+    struct Vma *v = va > 0 ? vma_lookup(m.p, (u64)va) : NULL;
+    bool each = v != NULL;
+    for (u64 at = 0; each && at < LONG_ATTACH; at += PAGE_SIZE)
+        each = (test_user_leaf(m.p->as->pgtable_root, (u64)va + at) & 0x0000fffffffff000ull) ==
+               page_to_pa(v->burrow->pages) + at;
     drop_proc(m.p);
     TEST_ASSERT(!of[0], of[0]);
     TEST_ASSERT(!of[1], of[1]);
     TEST_ASSERT(!of[2], of[2]);
     TEST_ASSERT(!of[3], of[3]);
     TEST_ASSERT(!of[4], of[4]);
+    TEST_ASSERT(each, "each leaf names its own page");
 }
 
 // A sibling's turn in the gaps of one attach: in gap `at` (from 1), once.
-static struct { struct Proc *p; u32 at, seen; bool protects; s64 rc; } g_beside;
+enum beside { DETACHES, PROTECTS, REPLACES };
+static struct { struct Proc *p; u32 at, seen; enum beside does; s64 rc; } g_beside;
 static void beside_the_leaves(struct AddrSpace *as, u64 at) {
     (void)at;
     if (!g_beside.p || as != g_beside.p->as || ++g_beside.seen != g_beside.at) return;
     struct Proc *p = g_beside.p;
     g_beside.p = NULL;                  // its own gaps are not another turn
-    g_beside.rc = g_beside.protects
+    g_beside.rc = g_beside.does == PROTECTS
                 ? sys_burrow_protect_for_proc(p, EXEC_USER_BURROW_BASE, LONG_ATTACH, 0, 0)
                 : sys_burrow_detach_for_proc(p, EXEC_USER_BURROW_BASE, LONG_ATTACH);
+    if (g_beside.does == REPLACES && g_beside.rc == 0)
+        g_beside.rc = sys_burrow_attach_lazy_for_proc(p, LONG_ATTACH) == (s64)EXEC_USER_BURROW_BASE ? 0 : -1;
 }
-static s64 attach_beside(struct Proc *p, u32 at, bool protects) {
-    g_beside.p = p; g_beside.at = at; g_beside.seen = 0; g_beside.protects = protects; g_beside.rc = -1;
+static s64 attach_beside(struct Proc *p, u32 at, enum beside does) {
+    g_beside.p = p; g_beside.at = at; g_beside.seen = 0; g_beside.does = does; g_beside.rc = -1;
     burrow_piece_pause_hook_for_test(beside_the_leaves);
     s64 va = sys_burrow_attach_for_proc(p, LONG_ATTACH);
     burrow_piece_pause_hook_for_test(NULL);
@@ -1249,7 +1262,7 @@ void test_sys_burrow_a_sibling_between_the_leaves(void) {
     // whichever drop is the last gives the pages and their charge back.
     for (u32 gap = 1; gap <= 2; gap++) {
         u64 gone = burrow_total_destroyed();
-        s64 va = attach_beside(p, gap, false);
+        s64 va = attach_beside(p, gap, DETACHES);
         TEST_EXPECT_EQ(va, (s64)base, "the attach answers as if the unmap had come after it");
         TEST_EXPECT_EQ(g_beside.rc, 0, "(premise) the sibling unmapped it in the gap");
         TEST_ASSERT(vma_lookup(p, base) == NULL, "nothing is mapped");
@@ -1258,7 +1271,7 @@ void test_sys_burrow_a_sibling_between_the_leaves(void) {
     }
 
     // Protected to none in the gap: the leaves that a touch may not have stay out.
-    s64 va = attach_beside(p, 1, true);
+    s64 va = attach_beside(p, 1, PROTECTS);
     TEST_EXPECT_EQ(va, (s64)base, "attached");
     TEST_EXPECT_EQ(g_beside.rc, 0, "(premise) the sibling took its rights away");
     bool any = false;
@@ -1268,11 +1281,18 @@ void test_sys_burrow_a_sibling_between_the_leaves(void) {
     TEST_EXPECT_EQ(sys_burrow_detach_for_proc(p, base, LONG_ATTACH), 0, "detached");
     TEST_EXPECT_EQ(as->page_count, 0u, "for nothing");
 
+    // Memory of the sibling's own in its place gets none of its leaves.
+    va = attach_beside(p, 1, REPLACES);
+    TEST_EXPECT_EQ(va, (s64)base, "attached");
+    TEST_EXPECT_EQ(g_beside.rc, 0, "(premise) the sibling put lazy memory there");
+    TEST_EXPECT_EQ(as->page_count, 0u, "which nobody has touched");
+    TEST_EXPECT_EQ(sys_burrow_detach_for_proc(p, base, LONG_ATTACH), 0, "detached");
+
     // Refused its last table, which the third piece needs, and unmapped by a sibling while
     // it is on its way out itself: refused, and given back once.
     as->page_budget = backing + 3u;
     u64 gone = burrow_total_destroyed();
-    va = attach_beside(p, 3, false);
+    va = attach_beside(p, 3, DETACHES);
     as->page_budget = budget;
     TEST_EXPECT_EQ(va, -(s64)T_E_NOMEM, "short of its last table it is refused");
     TEST_EXPECT_EQ(g_beside.rc, 0, "(premise) the sibling was there first");

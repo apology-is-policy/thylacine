@@ -469,6 +469,7 @@ void test_resource_child_count_rfork_reap(void) {
 
 void test_resource_page_cap_attach_enforced(void) {
     struct Proc *p = res_make((u32)PRINCIPAL_INVALID);   // non-exempt (bare default)
+    TEST_ASSERT(test_tables_first(p), "page tables for what follows");
 
     // Pre-charge one below the cap so the boundary is exercised WITHOUT a
     // budget-sized allocation (a direct store: the pool's count is untouched).
@@ -499,6 +500,7 @@ void test_resource_page_cap_attach_enforced(void) {
 
     // An exempt Proc's attach bypasses the cap in the real syscall path.
     struct Proc *sys = res_make((u32)PRINCIPAL_SYSTEM);
+    TEST_ASSERT(test_tables_first(sys), "page tables for what follows");
     const u32 scap = sys->as->page_budget;
     const u32 spc0 = __atomic_load_n(&sys->as->page_count, __ATOMIC_ACQUIRE);
     __atomic_store_n(&sys->as->page_count, scap - 1u, __ATOMIC_RELEASE);
@@ -574,9 +576,11 @@ void test_resource_attach_charges_buddy_rounded(void) {
     TEST_EXPECT_EQ((u32)burrow_backing_pages((size_t)kLen), kWant,
                    "3 pages must round to 4 (the helper agrees before we attach)");
 
+    TEST_ASSERT(test_tables_first(p), "page tables for what follows");
+    const u32 base = __atomic_load_n(&p->as->page_count, __ATOMIC_ACQUIRE);
     s64 va = sys_burrow_attach_for_proc(p, kLen);
     TEST_ASSERT(va >= 0, "the 3-page attach succeeds");
-    TEST_EXPECT_EQ(__atomic_load_n(&p->as->page_count, __ATOMIC_ACQUIRE), kWant,
+    TEST_EXPECT_EQ(__atomic_load_n(&p->as->page_count, __ATOMIC_ACQUIRE), base + kWant,
                    "#106: attach charges the buddy-rounded occupancy, not length/PAGE_SIZE");
 
     // And the refund must MATCH -- an uncharge computed the old way would leave
@@ -584,7 +588,7 @@ void test_resource_attach_charges_buddy_rounded(void) {
     // corruption in the opposite direction.
     s64 d = sys_burrow_detach_for_proc(p, (u64)va, kLen);
     TEST_EXPECT_EQ(d, 0L, "detach ok");
-    TEST_EXPECT_EQ(__atomic_load_n(&p->as->page_count, __ATOMIC_ACQUIRE), 0u,
+    TEST_EXPECT_EQ(__atomic_load_n(&p->as->page_count, __ATOMIC_ACQUIRE), base,
                    "#106: detach refunds exactly the rounded charge (no residue)");
 
     res_drop(p);

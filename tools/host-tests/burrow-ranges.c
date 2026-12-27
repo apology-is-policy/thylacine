@@ -995,6 +995,7 @@ static void share_in(int s) {
 // close before. An unmap cuts such a mapping, and the pieces share its claim.
 static struct KObj_DMA *g_buffer[4];
 void kobj_dma_ref(struct KObj_DMA *k) { k->ref++; }
+paddr_t kobj_dma_pa_at(const struct KObj_DMA *k, u64 off) { (void)k; (void)off; FAIL("no window here is filled"); }
 void kobj_dma_unref(struct KObj_DMA *k) {
     if (--k->ref) return;
     retain_object_gone(&k->retain);

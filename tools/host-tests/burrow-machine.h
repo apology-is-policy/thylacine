@@ -382,6 +382,7 @@ void extinction(const char *why) { FAIL("extinction: %s", why); }
 
 #define NOT_REACHED(name) void name(void) { FAIL(#name " was called"); }
 #ifndef WINDOWS
+NOT_REACHED(kobj_dma_pa_at)
 NOT_REACHED(kobj_dma_ref)
 NOT_REACHED(kobj_dma_retainee)
 NOT_REACHED(kobj_dma_unref)

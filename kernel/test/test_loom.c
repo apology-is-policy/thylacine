@@ -1704,6 +1704,7 @@ void test_loom_held_ops_need_room(void) {
     struct Proc *p = test_proc_make();
     TEST_ASSERT(p != NULL, "proc_alloc");
     p->principal_id = 1000u;
+    TEST_ASSERT(test_tables_first(p), "page tables for what follows");
     (void)image_cache_evict_idle_for_test();
     struct loom_params kp = { 0 };
     hidx_t fd = -1;
@@ -2334,6 +2335,7 @@ void test_loom_sqpoll_charges_thread_budget(void) {
 void test_loom_ring_charge_balance(void) {
     struct Proc *p = test_proc_make();
     TEST_ASSERT(p != NULL, "proc_alloc");
+    TEST_ASSERT(test_tables_first(p), "page tables for what follows");
 
     u32 base = __atomic_load_n(&p->as->page_count, __ATOMIC_ACQUIRE);
 
@@ -2374,6 +2376,7 @@ void test_loom_ring_charge_balance(void) {
 void test_loom_regbuf_charge_balance(void) {
     struct Proc *p = test_proc_make();
     TEST_ASSERT(p != NULL, "proc_alloc");
+    TEST_ASSERT(test_tables_first(p), "page tables for what follows");
 
     struct loom_params kp;
     hidx_t loom_fd = -1;
@@ -2501,6 +2504,7 @@ void test_loom_regbuf_foreign_charge_not_refunded(void) {
     // distinct monotonic pids; the fixture has to reproduce that, not assume it.
     payer->pid = 90001;
     user->pid  = 90002;
+    TEST_ASSERT(test_tables_first(payer) && test_tables_first(user), "page tables for what follows");
 
     struct loom_params kp;
     hidx_t loom_fd = -1;

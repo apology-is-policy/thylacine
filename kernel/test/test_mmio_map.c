@@ -20,13 +20,19 @@
 #include "test.h"
 
 #include <thylacine/burrow.h>
+#include <thylacine/caps.h>
 #include <thylacine/extinction.h>
+#include <thylacine/handle.h>
 #include <thylacine/mmio_handle.h>
 #include <thylacine/page.h>
+#include <thylacine/pci_handle.h>
 #include <thylacine/proc.h>
+#include <thylacine/syscall.h>
+#include <thylacine/thread.h>
 #include <thylacine/types.h>
 #include <thylacine/vma.h>
 
+#include "../../arch/arm64/mmu.h"
 #include "../../arch/arm64/uart.h"
 
 // Synthetic MMIO range; chosen to not overlap any real device.
@@ -133,4 +139,85 @@ void test_mmio_map_proc_free_releases_kobj(void) {
     proc_free(p);
     TEST_EXPECT_EQ(kobj_mmio_live_count(), live_before,
                    "kobj should be freed after proc_free");
+}
+
+// Device memory comes with its leaves (ARCH 6.5), by each of the calls that map it. They serve
+// the calling Proc, so a child makes them, as a user who has a budget. The device is made up:
+// nobody touches the pages.
+#define DEV_PA    0xF00070000ull
+#define DEV_SIZE  (4u * PAGE_SIZE)
+#define DEV_VA    0x140000000ull
+enum { DEV_MMIO, DEV_BAR, DEV_HOSTMEM, DEV_KINDS };
+struct dev_map { struct Proc *p; hidx_t fd; int kind; };
+static struct KObj_MMIO *g_dev_mmio;
+static struct KObj_PCI   g_dev_pci;
+static const char       *g_dev_error[DEV_KINDS];
+
+static s64 dev_map_call(void *arg) {
+    const struct dev_map *m = arg;
+    const u64 fd = (u64)m->fd;
+    if (m->kind == DEV_HOSTMEM) return sys_burrow_from_hostmem_handler(fd, 1, 0, DEV_SIZE, T_CACHE_WC);
+    const s64 rc = m->kind == DEV_MMIO ? sys_mmio_map_handler(fd, DEV_VA, VMA_PROT_RW)
+                                       : sys_pci_map_bar_handler(fd, DEV_VA, 0, VMA_PROT_RW);
+    return rc ? rc : (s64)DEV_VA;
+}
+static void dev_map_undo(void *arg, u64 va) {
+    (void)sys_burrow_detach_for_proc(((struct dev_map *)arg)->p, va, DEV_SIZE);
+}
+// Every leaf names its own page of the device, as the type of memory that the call maps.
+static const char *dev_map_leaves(struct dev_map *m) {
+    const s64 va = dev_map_call(m);
+    if (va <= 0) return "mapped once more";
+    const u64 type = m->kind == DEV_HOSTMEM ? MAIR_IDX_NORMAL_NC : MAIR_IDX_DEVICE;
+    const char *error = NULL;
+    for (u64 at = 0; at < DEV_SIZE && !error; at += PAGE_SIZE) {
+        const u64 leaf = test_user_leaf(m->p->as->pgtable_root, (u64)va + at);
+        if ((leaf & 0x0000fffffffff000ull) != DEV_PA + at)      error = "each leaf names its own page";
+        else if (((leaf >> 2) & 7u) != type)                    error = "as the memory it is";
+    }
+    dev_map_undo(m, (u64)va);
+    return error;
+}
+static void dev_map_entry(void *arg) {
+    (void)arg;
+    struct Proc *p = current_thread()->proc;
+    proc_apply_identity(p, 1000u, 1000u, NULL, 0);
+    __atomic_store_n(&p->caps, CAP_HW_CREATE, __ATOMIC_RELEASE);
+    for (int kind = 0; kind < DEV_KINDS; kind++) {
+        struct dev_map m = { .p = p, .kind = kind };
+        if (kind == DEV_MMIO) kobj_mmio_ref(g_dev_mmio);
+        else                  kobj_pci_ref(&g_dev_pci);
+        m.fd = handle_alloc(p, kind == DEV_MMIO ? KOBJ_MMIO : KOBJ_PCI, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP,
+                            kind == DEV_MMIO ? (void *)g_dev_mmio : (void *)&g_dev_pci);
+        g_dev_error[kind] = m.fd < 0 ? "(premise) a handle"
+                          : test_comes_with_its_leaves(p, dev_map_call, dev_map_undo, &m, DEV_SIZE, true);
+        if (!g_dev_error[kind]) g_dev_error[kind] = dev_map_leaves(&m);
+        if (m.fd >= 0) (void)handle_close(p, m.fd);
+    }
+    exits("ok");
+}
+
+void test_mmio_map_comes_with_its_leaves(void) {
+    for (int i = 0; i < DEV_KINDS; i++) g_dev_error[i] = "the child did not get here";
+    g_dev_mmio = kobj_mmio_create(DEV_PA, DEV_SIZE, NULL);
+    TEST_ASSERT(g_dev_mmio != NULL, "a device's registers");
+    g_dev_pci.magic           = KOBJ_PCI_MAGIC;
+    g_dev_pci.ref             = 1;
+    g_dev_pci.bars[0].present = true;
+    g_dev_pci.bars[0].pa      = DEV_PA;
+    g_dev_pci.bars[0].size    = DEV_SIZE;
+    g_dev_pci.bars[0].mmio    = g_dev_mmio;
+    g_dev_pci.shm[0].present  = true;       // the whole BAR is its window too
+    g_dev_pci.shm[0].shmid    = 1;
+    g_dev_pci.shm[0].length   = DEV_SIZE;
+
+    int status = -1, pid = rfork(RFPROC, dev_map_entry, NULL);
+    const int ended = pid > 0 ? wait_pid(&status) : -1;
+    const int mmio = g_dev_mmio->ref, pci = g_dev_pci.ref;
+    kobj_mmio_unref(g_dev_mmio);
+    TEST_ASSERT(pid > 0 && ended == pid && status == 0, "the child ran to its end");
+    TEST_ASSERT(!g_dev_error[DEV_MMIO], g_dev_error[DEV_MMIO]);
+    TEST_ASSERT(!g_dev_error[DEV_BAR], g_dev_error[DEV_BAR]);
+    TEST_ASSERT(!g_dev_error[DEV_HOSTMEM], g_dev_error[DEV_HOSTMEM]);
+    TEST_ASSERT(mmio == 1 && pci == 1, "and nothing holds the device any more");
 }

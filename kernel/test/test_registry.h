@@ -3209,6 +3209,7 @@ void test_burrow_mmio_unref_releases_kobj_ref(void);
 void test_burrow_mmio_acquire_mapping_works(void);
 void test_burrow_mmio_lifecycle_round_trip(void);
 void test_mmio_map_install_vma(void);
+void test_mmio_map_comes_with_its_leaves(void);
 void test_mmio_map_overlap_rejected(void);
 void test_mmio_map_proc_free_releases_kobj(void);
 
