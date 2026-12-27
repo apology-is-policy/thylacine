@@ -65,7 +65,7 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**822 owned · 35 unowned · 857 files (95% owned) · ~13551 unswept lines.**
+**822 owned · 35 unowned · 857 files (95% owned) · ~13567 unswept lines.**
 
 Excluded as harness and counted here rather than dropped: **108 files, ~56525 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
@@ -76,7 +76,7 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56525 li
 | usr/ports | 19 | 5 | 1864 |
 | kernel | 214 | 10 | 1243 |
 | usr/gl-sdl-prove | 0 | 1 | 262 |
-| usr/halcyond | 49 | 1 | 199 |
+| usr/halcyond | 49 | 1 | 215 |
 | usr/libthyla-rs | 40 | 1 | 196 |
 | usr/lib | 139 | 1 | 72 |
 | usr/bus-probe-child | 0 | 1 | 63 |
@@ -145,7 +145,7 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56525 li
 | kernel/include/thylacine/smp.h | 274 |
 | usr/gl-sdl-prove/gl-sdl-prove.c | 262 |
 | usr/ports/rust/r1-hello/src/main.rs | 233 |
-| usr/halcyond/src/ballast.rs | 199 |
+| usr/halcyond/src/ballast.rs | 215 |
 | usr/lib/libthyla-rs/src/sync.rs | 196 |
 | usr/pouch-hello/pouch-hello-sodium.c | 196 |
 | usr/ports/gnumake/generated/glob.h | 163 |

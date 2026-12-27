@@ -1311,9 +1311,9 @@ dropped at each look, or at each step of a drag, would be drawn anew for each fr
 
 **The session keeps room for itself when it asks for a terminal's pixels.** Its heap is charged to the same
 account, page by page as each is first touched, and the kernel ends a program that touches one past
-the limit: here with every terminal. What it touches next is above all the glyphs of what it shows, and
-those cover no more than the display. So it keeps a byte for each pixel of the display, and 2 MiB at
-the least. Without that a tile could take the very bytes that the caches had just given back, and the
+the limit: here with every terminal. What it touches next is above all the glyphs of what it shows, which
+cover no more than the display, and the runs that name them. So it keeps what a frame takes (section 21,
+`fund::frame_bytes`): three bytes for two pixels of the display, and 2 MiB at the least. Without that a tile could take the very bytes that the caches had just given back, and the
 first glyph painted in it would end the session.
 
 **What a surface has to leave goes with what it is** (`libhalcyon::fund::Leaves`). The room is there to

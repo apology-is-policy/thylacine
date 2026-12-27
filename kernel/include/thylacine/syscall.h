@@ -2558,9 +2558,10 @@ enum {
     //   R or R|X file window through the Image cache, an RW file window as an
     //   eager private copy (I-36: there is no writable file mapping), and fd -1
     //   an anonymous demand-zero window (none, R or RW). The private copy comes
-    //   with its page tables, so no store into it asks for memory; one that is
-    //   refused is -ENOMEM, and the window is empty then: what it held has gone,
-    //   as POSIX lets a refused MAP_FIXED do. Executable file bytes
+    //   with its page tables, so no store into it asks for memory. -ENOMEM for
+    //   its pages leaves the window as it was; -ENOMEM for its tables leaves it
+    //   empty: what it held has gone, as POSIX lets a refused MAP_FIXED do.
+    //   Executable file bytes
     //   need a may_back_exec Dev on a mount not marked MNOEXEC (-EACCES, the
     //   vouching; the cores' EPERM is the Linux phenotype's, and returned
     //   natively -T_E_PERM would decode as EIO, errno.h). Refused before any lookup: W|X, X on the anonymous window,

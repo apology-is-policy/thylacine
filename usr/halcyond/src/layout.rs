@@ -1125,8 +1125,8 @@ struct LineBuilder<'a> {
 }
 
 /// A line has at most one run for so many pixels of the tile's width: past that, what comes wears what the
-/// last run does, and belongs to an object only if that one does, to the same. Two colours closer than that
-/// are one to the eye, and what a frame holds has a bound. A run with pads never joins, for they are as wide.
+/// last run does, without pads or a chip, and belongs to an object only if that one does, to the same. Two
+/// colours closer than that are one to the eye, and what a frame holds has a bound.
 const RUN_PX: i32 = 3;
 
 /// An inline image where the flow placed it: the cached image it shows, the
@@ -1577,7 +1577,7 @@ impl<'a> LineBuilder<'a> {
         } else {
             CHROME_NONE
         };
-        let pad = match chrome {
+        let own_pad = match chrome {
             CHROME_OBJ => sheet.ipx(OBJ_PAD),
             CHROME_CODE => sheet.code_pad,
             _ => 0,
@@ -1606,7 +1606,7 @@ impl<'a> LineBuilder<'a> {
         // indicator lane's two-pass forever (r2 B-F1); without it the break
         // rule is monotone in the width again.
         if word_wrap && self.pen_x > self.x0 && !cells.iter().any(|c| c.ch == ' ') {
-            let w = 2 * pad
+            let w = 2 * own_pad
                 + run_width_fx(gs, face, px, track_em, cells.iter().map(|c| c.ch))
                     .div_euclid(GlyphSource::PEN_SCALE);
             let fits_a_line = w <= right_edge - self.x0;
@@ -1616,8 +1616,17 @@ impl<'a> LineBuilder<'a> {
         }
         let hdr = hdr_level(st.hdr);
         self.note_metrics(face, px, hdr);
+        let full = self.segs.len() as i32 >= self.edge / RUN_PX;
+        if full && in_table && self.col_end != src_col {
+            // The row has no run left for another cell.
+            self.filled = true;
+            self.cut(src_col, src_col + cells.len());
+            return;
+        }
+        let mut pad = if full { 0 } else { own_pad };
         self.pen_x += pad;
-        let mut seg = Seg {
+        // What the span wears on the next line, where nothing is before it.
+        let own = Seg {
             x: self.pen_x,
             x_end: self.pen_x,
             color,
@@ -1630,22 +1639,25 @@ impl<'a> LineBuilder<'a> {
             obj: st.obj,
             chrome,
         };
-        // What the span wears on the next line, where nothing is before it.
-        let own = seg;
-        if pad == 0 && self.segs.len() as i32 >= self.edge / RUN_PX && self.col_end == src_col {
-            let joins = |last: &mut Seg| last.x_end == self.pen_x && (last.obj == 0 || last.obj == own.obj);
+        let mut seg = own;
+        if full {
+            let goes_on = self.col_end == src_col;
+            let joins =
+                |last: &mut Seg| goes_on && last.x_end == self.pen_x && (last.obj == 0 || last.obj == own.obj);
             match self.segs.pop_if(joins) {
                 Some(last) => (seg, face, px) = (last, last.face, last.px),
                 // The next ones join this one, whatever they belong to.
-                None => seg.obj = 0,
+                None => (seg.obj, seg.chrome) = (0, CHROME_NONE),
             }
         }
         // The run's glyphs up to and with its last space, and the cell after it.
         let mut last_space: Option<(u32, usize)> = None;
         let mut i = 0;
-        let right = right_edge - pad;
+        let mut right = right_edge - pad;
         while i < cells.len() {
-            if self.pen_x >= end {
+            // The cells of a table may lie over one another, each as long as the tile is wide; a line of
+            // letters side by side has fewer than pixels.
+            if self.pen_x >= end || in_table && self.glyphs.len() as i32 >= self.edge {
                 self.filled = true;
                 break;
             }
@@ -1654,11 +1666,14 @@ impl<'a> LineBuilder<'a> {
                 i += 1;
                 continue;
             };
+            // A space that hangs past the tile, where nobody sees how wide it is.
+            let hung = word_wrap && !in_table && ch == ' ' && self.pen_x >= self.edge;
             // A sliver: a soft hyphen or a joiner has no width, a hair space not a pixel. Nothing of it
-            // shows, and a line can have any number of them. (A mark that has ink and no width never comes
-            // as a cell: the terminal takes none.)
-            let sliver = adv_q <= 0 || adv_q < GlyphSource::PEN_SCALE && ch.is_whitespace();
-            let adv_q = if adv_q <= 0 { 0 } else { adv_q + track_q };
+            // shows, and a line can have any number of them. A mark has no width either, but it shows, over
+            // the letter before it: a line has as many as it may have letters. (A terminal takes none.)
+            let mark = adv_q <= 0 && vt::is_combining(ch) && (self.glyphs.len() as i32) < self.edge;
+            let sliver = hung || !mark && (adv_q <= 0 || adv_q < GlyphSource::PEN_SCALE && ch.is_whitespace());
+            let adv_q = if hung || adv_q <= 0 { 0 } else { adv_q + track_q };
             // The pen advances in 1/256 px and so does the kern this glyph's
             // step carries toward the next (I-5d; 0 under legacy). The
             // glyph's own phase and whole step are resolved AFTER the wrap
@@ -1696,6 +1711,8 @@ impl<'a> LineBuilder<'a> {
                 self.break_line(gs);
                 (face, px) = (own.face, own.px);
                 self.note_metrics(face, px, hdr);
+                pad = own_pad;
+                right = right_edge - pad;
                 self.pen_x += pad;
                 seg = Seg { x: self.pen_x, x_end: self.pen_x, at: 0, src_col: (src_col + i) as u32, ..own };
                 last_space = None;
@@ -1720,6 +1737,9 @@ impl<'a> LineBuilder<'a> {
                         self.glyphs.push(LaidGlyph { ch: ' ', advance: step, phase: 0, after: 0 });
                         seg.len += 1;
                     }
+                }
+                if hung {
+                    last_space = Some((seg.len, i));
                 }
                 continue;
             }
@@ -5139,7 +5159,8 @@ pub(crate) mod tests {
     }
 
     /// A line has a bound on its runs (`RUN_PX`) whatever they are: inline code beside plain text, an
-    /// object of a prompt beside plain text, two objects in turn; and what they take fits the ballast.
+    /// object of a prompt beside plain text, two objects in turn, one with pads in two colours; it has no more
+    /// letters than pixels, however many of its spaces hang; and what all of it takes fits the ballast.
     #[test]
     fn a_line_has_a_bound_on_its_runs_whatever_they_are() {
         let (w, h) = (1272i32, 240i32);
@@ -5151,21 +5172,33 @@ pub(crate) mod tests {
         };
         let mut full = 0;
         for sheet in [inst_sheet(1280), daylight_sheet(100)] {
-            for ch in ['\u{200b}', '\u{200a}', 'i'] {
-                for kind in ["code", "object", "objects"] {
+            for ch in ['\u{200b}', '\u{200a}', 'i', ' '] {
+                for kind in ["code", "object", "objects", "padded", "blanks"] {
+                    let output = matches!(kind, "code" | "padded" | "blanks");
                     let t = inst_transcript(sheet.theme.terminal, |b| {
-                        wire::open(b, BOp::Zone, &[("k", if kind == "code" { "output" } else { "prompt" })]);
-                        for _ in 0..if kind == "code" { 12 } else { 1 } {
-                            if kind == "code" {
+                        wire::open(b, BOp::Zone, &[("k", if output { "output" } else { "prompt" })]);
+                        for _ in 0..if output { 12 } else { 1 } {
+                            if output {
                                 em(b, "strong", "p");
+                            }
+                            if kind == "padded" {
+                                wire::open(b, BOp::Obj, &[("type", "path"), ("ref", "/a")]);
                             }
                             for c in 0..4000 {
                                 match (kind, c % 2) {
+                                    ("padded", _) => b.extend_from_slice(
+                                        alloc::format!("\x1b[3{}m{ch}", c % 2 + 1).as_bytes(),
+                                    ),
+                                    ("blanks", _) => b.push(b' '),
                                     ("code", 0) => em(b, "code", &alloc::format!("{ch}")),
                                     ("object", 0) | ("objects", 0) => obj(b, "/a", ch),
                                     ("objects", _) => obj(b, "/b", ch),
                                     _ => b.extend_from_slice(alloc::format!("{ch}").as_bytes()),
                                 }
+                            }
+                            if kind == "padded" {
+                                b.extend_from_slice(b"\x1b[0m");
+                                wire::close(b, BOp::Obj);
                             }
                             b.extend_from_slice(b"\n");
                         }
@@ -5177,12 +5210,111 @@ pub(crate) mod tests {
                         crate::short::peak(|| layout_block_in(block, w, &sheet, &mut g, None, View::Last(h), None));
                     let most = laid.lines.iter().map(|l| l.segs.len()).max().unwrap_or(0);
                     assert!(most as i32 <= w / RUN_PX + 2, "{kind} of {ch:?}: {most} runs on a line");
+                    let letters = laid.lines.iter().map(|l| l.glyphs.len()).max().unwrap_or(0);
+                    assert!(letters as i32 <= w, "{kind} of {ch:?}: {letters} letters on a line");
                     assert!(took <= may, "{kind} of {ch:?}: {took} bytes, not {may}");
                     full += usize::from(most as i32 >= w / RUN_PX);
                 }
             }
         }
-        assert!(full >= 9, "premise: {full} have a line with as many runs as one may have");
+        assert!(full >= 12, "premise: {full} have a line with as many runs as one may have");
+    }
+
+    /// So has a table's row: cells whose pads are in no column's width, and the cells of a pair list that are
+    /// longer than their group, which lie over one another.
+    #[test]
+    fn a_tables_row_has_the_same_bound() {
+        let (w, h) = (1272i32, 240i32);
+        let may = (w * h / 2 * 3) as isize;
+        let pairs = "lr".repeat(8);
+        let (mut full, mut many, mut seen) = (0, 0, Vec::new());
+        for sheet in [inst_sheet(1280), daylight_sheet(100)] {
+            for (cols, cells, ch, n, looks) in
+                [("l", 200, '\u{200b}', 80, 2), (&pairs[..], 16, 'i', 340, 2), (&pairs[..], 16, 'i', 340, 1)]
+            {
+                let t = inst_transcript(sheet.theme.terminal, |b| {
+                    wire::open(b, BOp::Zone, &[("k", "output")]);
+                    wire::open(b, BOp::Table, &[("cols", cols)]);
+                    for _ in 0..3 {
+                        wire::open(b, BOp::Row, &[]);
+                        for _ in 0..cells {
+                            wire::open(b, BOp::Cell, &[]);
+                            wire::open(b, BOp::Obj, &[("type", "path"), ("ref", "/a")]);
+                            for c in 0..n {
+                                b.extend_from_slice(alloc::format!("\x1b[3{}m{ch}", c % looks + 1).as_bytes());
+                            }
+                            b.extend_from_slice(b"\x1b[0m");
+                            wire::close(b, BOp::Obj);
+                            wire::close(b, BOp::Cell);
+                        }
+                        wire::close(b, BOp::Row);
+                        b.extend_from_slice(b"\n");
+                    }
+                    wire::close(b, BOp::Table);
+                    wire::close(b, BOp::Zone);
+                });
+                let mut g = gs();
+                let block = t.frozen_blocks().iter().find(|b| !b.items.is_empty()).expect("the table");
+                assert!(block.items.iter().any(|i| matches!(i, Item::Table(t) if t.rows.len() == 3)), "premise: a table");
+                let (laid, took, _) =
+                    crate::short::peak(|| layout_block_in(block, w, &sheet, &mut g, None, View::Last(h), None));
+                let runs = laid.lines.iter().map(|l| l.segs.len()).max().unwrap_or(0) as i32;
+                let letters = laid.lines.iter().map(|l| l.glyphs.len()).max().unwrap_or(0) as i32;
+                assert!(runs <= w / RUN_PX + 2, "{runs} runs in a row of {ch:?}");
+                assert!(letters <= w, "{letters} letters in a row of {ch:?}");
+                assert!(took <= may, "{took} bytes for rows of {ch:?}, not {may}");
+                full += usize::from(runs >= w / RUN_PX);
+                many += usize::from(letters == w);
+                seen.push((runs, letters));
+            }
+        }
+        assert!(full >= 2 && many >= 2, "premise: {full} have a row with as many runs, {many} with as many letters: {seen:?}");
+    }
+
+    /// A mark has no width and is drawn over the letter before it; only so many are.
+    #[test]
+    fn a_mark_shows_over_its_letter() {
+        let s = inst_sheet(1280);
+        let mut g = gs();
+        assert_eq!(g.advance_fx(s.face_body, s.body_px, '\u{301}'), Some(0), "premise: no width");
+        let mut lay = |text: &str| {
+            let t = inst_transcript(s.theme.terminal, |b| {
+                wire::open(b, BOp::Zone, &[("k", "output")]);
+                em(b, "strong", "p");
+                b.extend_from_slice(text.as_bytes());
+                b.extend_from_slice(b"\n");
+                wire::close(b, BOp::Zone);
+            });
+            layout_block(&t.frozen_blocks()[0], 600, &s, &mut g)
+        };
+        let (bare, marked) = (lay("cafe x"), lay("cafe\u{301} x"));
+        let letters = |l: &LaidBlock| l.lines[0].glyphs.iter().map(|g| g.ch).collect::<String>();
+        assert_eq!(letters(&bare), "pcafe x");
+        assert_eq!(letters(&marked), "pcafe\u{301} x");
+        let end = |l: &LaidBlock| l.lines[0].segs.last().map(|r| r.x_end);
+        assert_eq!(end(&bare), end(&marked), "and it moves nothing");
+        let many = lay(&alloc::format!("e{}", "\u{301}".repeat(3000)));
+        assert!(many.lines[0].glyphs.len() <= 700, "{} letters", many.lines[0].glyphs.len());
+    }
+
+    /// Spaces that hang past the tile are the line's, each with its column, and the word after them begins
+    /// the next line.
+    #[test]
+    fn spaces_that_hang_past_the_tile_keep_their_columns() {
+        let s = inst_sheet(1280);
+        let t = inst_transcript(s.theme.terminal, |b| {
+            wire::open(b, BOp::Zone, &[("k", "output")]);
+            em(b, "strong", "p");
+            b.extend_from_slice(alloc::format!("one{}two\n", " ".repeat(900)).as_bytes());
+            wire::close(b, BOp::Zone);
+        });
+        let laid = layout_block(&t.frozen_blocks()[0], 300, &s, &mut gs());
+        assert_eq!(laid.lines.len(), 2, "two lines");
+        assert_eq!(laid.lines[0].cols(), 0..904, "the spaces are the first one's");
+        assert!(laid.lines[0].glyphs.len() < 150, "{} letters", laid.lines[0].glyphs.len());
+        assert!(laid.lines[0].x_of(903).is_some_and(|x| x >= 300), "past the tile");
+        assert_eq!(laid.lines[1].glyphs.iter().map(|g| g.ch).collect::<String>(), "two");
+        assert_eq!(laid.lines[1].cols(), 904..907);
     }
 
     /// Past that bound a run wears what the one before it does to the end of the line and no further, and
@@ -5223,6 +5355,28 @@ pub(crate) mod tests {
         assert!(segs.len() >= 100 && segs[0].obj != 0 && segs[0].obj != segs[1].obj, "premise: objects in turn");
         let word = segs.last().expect("the word");
         assert!(word.x_end - word.x > 10 && word.obj == 0, "the word is no object's");
+
+        // An object with a chip has neither it nor its pads past the bound, and both again on the next line.
+        let t = inst_transcript(s.theme.terminal, |b| {
+            wire::open(b, BOp::Zone, &[("k", "output")]);
+            wire::open(b, BOp::Obj, &[("type", "path"), ("ref", "/a")]);
+            for c in 0..200 {
+                b.extend_from_slice(["\x1b[31m ", "\x1b[32m "][c % 2].as_bytes());
+            }
+            b.extend_from_slice("word ".repeat(200).as_bytes());
+            wire::close(b, BOp::Obj);
+            b.extend_from_slice(b"\x1b[0m\n");
+            wire::close(b, BOp::Zone);
+        });
+        let laid = layout_block(&t.frozen_blocks()[0], 1200, &s, &mut gs());
+        let runs = |l: usize| &laid.lines[l].segs;
+        assert!(runs(0).len() >= 200 && runs(0).iter().all(|r| r.chrome == CHROME_OBJ), "premise: chips");
+        let next = &runs(1)[0];
+        assert_eq!((next.chrome, next.obj != 0), (CHROME_OBJ, true), "its own look on the next line");
+        assert_eq!(next.x, runs(0)[0].x, "and its pad");
+        let laid = layout_block(&t.frozen_blocks()[0], 300, &s, &mut gs());
+        let last = laid.lines.iter().find(|l| l.segs.len() as i32 >= 300 / RUN_PX).and_then(|l| l.segs.last());
+        assert!(last.is_some_and(|r| r.chrome == CHROME_NONE && r.obj == 0), "nothing of it past the bound");
     }
 
     /// Hair spaces have a width, if not a pixel, and a line of them ends where any other does; what has

@@ -971,6 +971,8 @@ fn a_ballast_takes_another_size_and_moves_with_the_heap() {
     }
     assert_eq!((h.reservations(), h.ballast()), (4, GRANULE));
     m.leave(2 * GRANULE);
+    assert!(h.alloc_spare(larger).is_null(), "but not for a block that can be done without");
+    assert_eq!((h.reservations(), h.ballast(), h.footprint()), (4, GRANULE, m.cost()));
     take(larger);
     assert_eq!((h.reservations(), h.ballast(), h.ballast_used()), (5, 0, true));
     for (p, l) in held {

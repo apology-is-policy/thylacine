@@ -9455,19 +9455,6 @@ s64 sys_weft_share_for_proc(struct Proc *p, u64 ring_va, u64 ring_size_raw) {
     return (s64)share_id;
 }
 
-// Undo a mapping of `b` this call made at [va, va + len), only while that is
-// still exactly what sits there. The caller dropped as->lock since the map,
-// and a sibling thread may have detached it and placed its own mapping at
-// the same VA: the weft clunk's identity guard (G-2 audit F1). Caller holds
-// as->lock, and finishes `gone` after it. No fork's copy runs if it is still there: a space
-// that maps lent memory is not copied.
-static void unmap_if_still_ours(struct Proc *p, struct Burrow *b, u64 va, size_t len,
-                                struct vma_dead *gone) {
-    struct Vma *v = vma_lookup(p, va);
-    if (v && v->burrow == b && v->vaddr_start == va && v->vaddr_end - va == len)
-        (void)burrow_unmap_dead_in(p->as, va, len, gone);
-}
-
 // The claim-and-map half of SYS_WEFT_MAP (after Tweft returned a share_id).
 // Claims the share (consume-once -> the registration pin transfers to us), maps
 // the ring whole into the guest, records the binding. Returns the guest ring VA,
@@ -9554,12 +9541,10 @@ s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
     struct weft_binding *b = filled != 0 ? NULL : weft_kind_maponly(kind)
         ? weft_binding_alloc_maponly(v, va, (u32)bsize, p->pid)
         : weft_binding_alloc(v, va, (u32)bsize, ring_entries);
-    struct vma_dead gone = { 0 };
     if (!b) {
-        spin_lock(&p->as->lock);
-        unmap_if_still_ours(p, v, va, bsize, &gone);
-        spin_unlock(&p->as->lock);
-        vma_dead_finish(&gone);
+        // The lock was free since the map: only if a sibling has not put its own there. After a
+        // refused page table there is nothing of ours, and the same buffer there is a sibling's.
+        if (filled != -(int)T_E_NOMEM) (void)burrow_unmap_made(p, v, va, bsize);
         burrow_unref(v);
         retain_hold_put(pinned);
         return filled != 0 ? filled : -1;
@@ -9574,10 +9559,7 @@ s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
     struct weft_binding *expected = NULL;
     if (!__atomic_compare_exchange_n(&priv->weft, &expected, b, false,
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        spin_lock(&p->as->lock);
-        unmap_if_still_ours(p, v, va, bsize, &gone);
-        spin_unlock(&p->as->lock);
-        vma_dead_finish(&gone);
+        (void)burrow_unmap_made(p, v, va, bsize);
         weft_binding_release(b);         // unrefs b->burrow (the pin) + frees b
         return (s64)expected->guest_va;  // expected == the winner's live binding
     }

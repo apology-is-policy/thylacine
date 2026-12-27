@@ -2149,12 +2149,12 @@ static struct lack lack_none(void) {
     return (struct lack){ .last = ~0ull, .run = __atomic_add_fetch(&g_lack_runs, 1, __ATOMIC_RELAXED) };
 }
 
-// Adds what [at, upto) lacks. What is not admitted any more is passed over. Caller holds
-// as->lock.
-static void lack_in(struct AddrSpace *as, u64 at, u64 upto, struct lack *l) {
+// Adds what [at, upto) lacks, of `of` alone when that is given. What is not admitted any more is
+// passed over. Caller holds as->lock.
+static void lack_in(struct AddrSpace *as, const struct Burrow *of, u64 at, u64 upto, struct lack *l) {
     for (struct Vma *v = vma_next_overlap_in(as, at, upto);
          v && v->vaddr_start < upto; v = v->next) {
-        if (!commit_admits(v)) continue;
+        if (!commit_admits(v) || (of && v->burrow != of)) continue;
         struct Burrow *b = v->burrow;
         const u64 lo = v->vaddr_start > at   ? v->vaddr_start : at;
         const u64 hi = v->vaddr_end   < upto ? v->vaddr_end   : upto;
@@ -2229,12 +2229,12 @@ static u64 commit_piece_end(u64 at, u64 end) {
 }
 
 // Everything [vaddr, end) lacks, into the stock. as->lock as in stock_more.
-static int stock_whole(struct AddrSpace *as, struct user_stock *stock, u64 vaddr, u64 end,
-                       struct MemoryAccount *payer, bool exempt) {
+static int stock_whole(struct AddrSpace *as, struct user_stock *stock, const struct Burrow *of,
+                       u64 vaddr, u64 end, struct MemoryAccount *payer, bool exempt) {
     struct lack all = lack_none();
     for (u64 at = vaddr; ; ) {
         const u64 upto = commit_piece_end(at, end);
-        lack_in(as, at, upto, &all);
+        lack_in(as, of, at, upto, &all);
         if (upto >= end) break;
         if (burrow_piece_pause(as, upto)) return -(int)T_E_IO;
         at = upto;
@@ -2244,10 +2244,11 @@ static int stock_whole(struct AddrSpace *as, struct user_stock *stock, u64 vaddr
 
 // The pages of [at, upto), each as the program's write would. The caller holds as->lock and
 // has counted in this hold that the stock has what they take.
-static bool put_piece_in(struct Proc *p, u64 at, u64 upto, struct user_stock *stock) {
+static bool put_piece_in(struct Proc *p, const struct Burrow *of, u64 at, u64 upto,
+                         struct user_stock *stock) {
     for (struct Vma *v = vma_next_overlap_in(p->as, at, upto);
          v && v->vaddr_start < upto; v = v->next) {
-        if (!commit_admits(v)) continue;
+        if (!commit_admits(v) || (of && v->burrow != of)) continue;
         const u64 lo = v->vaddr_start > at   ? v->vaddr_start : at;
         const u64 hi = v->vaddr_end   < upto ? v->vaddr_end   : upto;
         for (u64 va = lo; va < hi; va += PAGE_SIZE)
@@ -2256,7 +2257,9 @@ static bool put_piece_in(struct Proc *p, u64 at, u64 upto, struct user_stock *st
     return true;
 }
 
-int burrow_commit(struct Proc *p, u64 vaddr, size_t length) {
+// Of all that is there, which must be plain lazy memory; or, for a mapping that the kernel has
+// just made, of what is left of `of` in the range.
+static int commit(struct Proc *p, const struct Burrow *of, u64 vaddr, size_t length) {
     if (!p || !p->as)                return -(int)T_E_INVAL;
     if (length == 0)                 return -(int)T_E_INVAL;
     if (vaddr & (PAGE_SIZE - 1))     return -(int)T_E_INVAL;
@@ -2274,18 +2277,18 @@ int burrow_commit(struct Proc *p, u64 vaddr, size_t length) {
     // All of the range is in the space's count in the end, so this bounds the looks too.
     const u32 had = __atomic_load_n(&as->page_count, __ATOMIC_ACQUIRE);
     const u64 most = exempt ? phys_total_pages() : had > as->page_budget ? had : as->page_budget;
-    int rc = !commit_admits_in(as, vaddr, end) ? -(int)T_E_INVAL
-           : length / PAGE_SIZE > most         ? -(int)T_E_NOMEM : 0;
+    int rc = !of && !commit_admits_in(as, vaddr, end) ? -(int)T_E_INVAL
+           : !of && length / PAGE_SIZE > most         ? -(int)T_E_NOMEM : 0;
     if (rc != 0) {
         spin_unlock(&as->lock);
         return rc;
     }
-    rc = stock_whole(as, &stock, vaddr, end, payer, exempt);
+    rc = stock_whole(as, &stock, of, vaddr, end, payer, exempt);
     for (u64 at = vaddr; rc == 0; ) {
         const u64 upto = commit_piece_end(at, end);
         // The lock was free since the whole was counted.
         struct lack l = lack_none();
-        lack_in(as, at, upto, &l);
+        lack_in(as, of, at, upto, &l);
         if (l.pages > stock.pages || l.charged > stock.charged) {
             rc = stock_more(as, &stock, l.pages > stock.pages ? l.pages - stock.pages : 0u,
                             l.charged > stock.charged ? l.charged - stock.charged : 0u,
@@ -2293,7 +2296,7 @@ int burrow_commit(struct Proc *p, u64 vaddr, size_t length) {
             continue;
         }
         // A miscount would be ours, and is a refusal like another; the tests hold it exact.
-        if (!put_piece_in(p, at, upto, &stock)) rc = -(int)T_E_NOMEM;
+        if (!put_piece_in(p, of, at, upto, &stock)) rc = -(int)T_E_NOMEM;
         if (rc != 0 || upto >= end) {
             spin_unlock(&as->lock);
             break;
@@ -2303,6 +2306,10 @@ int burrow_commit(struct Proc *p, u64 vaddr, size_t length) {
     }
     stock_back(as, &stock);
     return rc;
+}
+
+int burrow_commit(struct Proc *p, u64 vaddr, size_t length) {
+    return commit(p, NULL, vaddr, length);
 }
 
 // burrow_lazy_resident_count: O(1) since B-1a' -- the pagemap keeps the count.
@@ -2651,6 +2658,57 @@ static void made_goes(struct Proc *p, struct Burrow *v, u64 vaddr, u64 length) {
     burrow_gone_end(as, &gone);
 }
 
+// A death path walks the list of the space it has quiesced without the lock.
+static bool list_is_anothers(const struct AddrSpace *as) {
+    const struct Thread *t = current_thread();
+    return as->quiesced && !(t->proc && t->proc->as == as);
+}
+
+void burrow_made_leaves_ahead(struct AddrSpace *as, const struct Burrow *v, u64 vaddr, size_t length) {
+    const u64 end = vaddr + length;
+    spin_lock(&as->lock);
+    for (u64 at = vaddr; v && !list_is_anothers(as) && made_at_in(as, v, vaddr, length); ) {
+        struct Vma *m;
+        const u64 upto = leaves_end_in(as, at, end, &m);
+        if (upto >= end) break;
+        struct user_clear clear = { .tables = ~0u };
+        leaves_go_in(as, m, at, upto, &clear);
+        mmu_clear_end(&clear);
+        at = upto;
+        leaving_gap(as);
+    }
+    spin_unlock(&as->lock);
+}
+
+bool burrow_unmap_made(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length) {
+    if (!v) return false;                // a guard has no Burrow either
+    burrow_made_leaves_ahead(p->as, v, vaddr, length);
+    spin_lock(&p->as->lock);
+    const bool there = made_at_in(p->as, v, vaddr, length) != NULL;
+    made_goes(p, v, vaddr, length);
+    return there;
+}
+
+// Takes out what is left of the mapping that a call has made of `v` at `vaddr`, before the call is
+// refused: between two holds a sibling may have cut it with a protect. Called with no lock held.
+static void made_rest_goes(struct Proc *p, struct Burrow *v, u64 vaddr, u64 length) {
+    struct AddrSpace *as = p->as;
+    const u64 end = vaddr + length;
+    addrspace_hold_copies(as);
+    for (u64 at = vaddr; at < end; ) {
+        spin_lock(&as->lock);
+        const struct Vma *m = vma_next_overlap_in(as, at, end);
+        while (m && m->vaddr_start < end && m->burrow != v) m = m->next;
+        const bool left = m && m->vaddr_start < end;
+        const u64 lo = left ? m->vaddr_start : end, hi = left ? m->vaddr_end : end;
+        spin_unlock(&as->lock);
+        // Cut again meanwhile, it is looked for again.
+        at = left && !burrow_unmap_made(p, v, lo, hi - lo) ? lo : hi;
+    }
+    addrspace_let_copies(as);
+    piece_gap(as, 0);
+}
+
 int burrow_fill(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length) {
     struct AddrSpace *as = p->as;
     const bool exempt = proc_resource_exempt(p);
@@ -2658,17 +2716,22 @@ int burrow_fill(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length) {
     for (u64 at = vaddr; ; at += piece) {
         // Asked again in each hold, for the lock was free: a sibling knows an address that the
         // program chose, and may guess one that the kernel did.
-        // The leaves carry the rights and the pages of the mapping that is there now, and one
-        // that a sibling's protect left without rights has none.
-        const struct Vma *m = made_at_in(as, v, vaddr, length);
-        if (!m || !m->prot) break;
-        if (!leaves_in(as, exempt, m, at, end - at > piece ? at + piece : end)) {
-            // In the first hold it has a piece of leaves at most, and nobody else has seen it.
-            if (at != vaddr) {
-                spin_unlock(&as->lock);
-                if (burrow_unmap_ahead(p, vaddr, length) != 0) return -(int)T_E_IO;
-            }
+        // The leaves carry the rights and the pages of what is there now: a sibling's protect may
+        // have cut the mapping, and what it left without rights has none.
+        const u64 upto = end - at > piece ? at + piece : end;
+        bool had = true;
+        for (const struct Vma *m = vma_next_overlap_in(as, at, upto);
+             had && m && m->vaddr_start < upto; m = m->next)
+            if (m->burrow == v && m->prot)
+                had = leaves_in(as, exempt, m, m->vaddr_start > at ? m->vaddr_start : at,
+                                m->vaddr_end < upto ? m->vaddr_end : upto);
+        if (!had && at == vaddr) {      // a piece of leaves at most, and nobody else has seen it
             made_goes(p, v, vaddr, length);
+            return -(int)T_E_NOMEM;
+        }
+        if (!had) {
+            spin_unlock(&as->lock);
+            made_rest_goes(p, v, vaddr, length);
             return -(int)T_E_NOMEM;
         }
         if (end - at <= piece) break;
@@ -2679,12 +2742,8 @@ int burrow_fill(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length) {
 }
 
 int burrow_fill_private(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length) {
-    const int rc = burrow_commit(p, vaddr, length);
-    // Refused for what is there: a sibling has unmapped or protected some of it.
-    if (rc == -(int)T_E_INVAL) return 0;
-    if (rc != -(int)T_E_NOMEM) return rc;
-    if (burrow_unmap_ahead(p, vaddr, length) != 0) return -(int)T_E_IO;
-    made_goes(p, v, vaddr, length);
+    const int rc = commit(p, v, vaddr, length);
+    if (rc == -(int)T_E_NOMEM) made_rest_goes(p, v, vaddr, length);
     return rc;
 }
 

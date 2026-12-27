@@ -2,15 +2,17 @@
 //! by itself, from the middle of whatever was refused; here, once in each turn of the loop, the
 //! session finds out, gives up what it can, and asks for what it lacks until it is whole.
 
+use libhalcyon::fund;
+
 /// The least it is.
-pub const LEAST: usize = 2 << 20;
+pub const LEAST: usize = fund::OWN as usize;
 
 /// The ballast for a display: what a frame of all its tiles takes at most, whatever the letters and
 /// their colours. A line has a run of 40 bytes for every three pixels at most (`layout::RUN_PX`) and 12
 /// bytes for each letter that has a width, and no line is lower than 15 pixels. Beside it a frame needs one
 /// page of glyphs, which the session keeps.
 pub fn bytes_for(w: u32, h: u32) -> usize {
-    (w as usize * h as usize / 2 * 3).max(LEAST)
+    fund::frame_bytes(w, h) as usize
 }
 
 /// The pause between the first two looks; each after it is twice as long as the last, up to
@@ -188,6 +190,20 @@ mod tests {
         assert_eq!(b.turn(false, 60 * S, || 12_441_599, |_| panic!("laid without room")), Turn::Same);
         let next = b.deadline(false, 60 * S).unwrap();
         assert_eq!(b.turn(false, next, || 24_883_200, |n| n == 12_441_600), Turn::Back);
+    }
+
+    /// Whatever window was granted, a ballast that is used after that is whole again from what the window
+    /// left, on every display: with less a shortage would last until something closes.
+    #[test]
+    fn a_window_leaves_room_for_the_ballast_to_come_back() {
+        for (w, h) in [(1280, 800), (1920, 1080), (2560, 1440), (3840, 2160), (7680, 4320)] {
+            let keep = fund::Keep::on(w, h, 100);
+            let left = fund::Leaves::Most.of(keep, w, h) - fund::table_bytes(w, h);
+            let mut b = Ballast::new(bytes_for(w, h), true, 0);
+            let room = left + b.bytes as u64;
+            assert_eq!(b.turn(false, 60 * S, never, |_| panic!("laid")), Turn::Used { tell: true });
+            assert_eq!(b.turn(false, 60 * S, || room, |_| true), Turn::Back, "{w}x{h}");
+        }
     }
 
     #[test]

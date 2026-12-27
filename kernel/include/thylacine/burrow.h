@@ -1272,8 +1272,8 @@ bool burrow_pages_there(struct Burrow *v, u64 off, paddr_t *pa, u32 n, u32 *mair
 // the lock is free after. The page tables are charged to p's space as any mapping's are.
 //   -T_E_NOMEM  a page table is refused: the mapping has gone, and all that it cost
 //   -T_E_IO     the thread is to die; the mapping stands, with the leaves so far
-// A sibling may unmap it between two holds. Then the rest is left out, and the answer is 0,
-// as if that had come after the call.
+// A sibling may unmap or protect some of it between two holds. Then that has no leaves of ours,
+// and the answer is as if it had come after the call.
 int burrow_fill(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length);
 
 // The same for lazy memory of the program's own, mapped RW with all of its pages there: a
@@ -1282,6 +1282,19 @@ int burrow_fill(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length);
 // the mapping is made and what it replaced has gone. The answers are burrow_fill's; what a
 // refusal takes out gives its pages back too.
 int burrow_fill_private(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length);
+
+// For a mapping that the kernel takes out by itself, whatever becomes of the thread: the
+// mapping of `v` that is exactly [vaddr, vaddr + length), and nothing else that a sibling has
+// put there. Its leaves go SCHED_LOOP_STRIDE a hold; a touch in between puts one back, and
+// nobody finds the mapping gone before all of it is. Called with no lock held. No fork copies
+// the space meanwhile: the caller holds copies off, or `v` is lent memory that it holds a
+// reference to, and a space that maps such is not copied.
+//
+// burrow_unmap_made: false when it is not there. The other takes only the leaves, all but the
+// last piece, for a caller with a hold of its own to follow; it compares `v` and does not
+// follow it, and leaves a space alone that a death path walks.
+bool burrow_unmap_made(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length);
+void burrow_made_leaves_ahead(struct AddrSpace *as, const struct Burrow *v, u64 vaddr, size_t length);
 
 // The direct-map address of page `slot` of waterhole `v`, which the caller holds a
 // reference to; NULL past its end. Good for as long as the reference: a waterhole's

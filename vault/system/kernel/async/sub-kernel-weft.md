@@ -257,6 +257,27 @@ A close that comes after its Proc has left its address space, from one of the la
 of a dying Proc ([[sub-kernel-death]]), unmaps nothing: the mapping went with the space
 (`weft_binding_clunk_unmap`). The reaper reads the same NULL as "teardown owns it".
 
+### What is unmapped without the program's asking goes in pieces too
+
+A framebuffer or a GPU buffer may have 16,384 leaves. A detach by the program takes them out
+`SCHED_LOOP_STRIDE` a hold of the space's lock ([[sub-kernel-burrow]]); since 2026-12-27 (S29-660) so does what
+Weft unmaps by itself: the fid's close, the two undos of a map (`weft_map_claimed`: no binding, or a sibling's map on
+the same fd came first) and the reaper. The first three are `burrow_unmap_made`: the leaves in pieces, then the
+mapping in one hold, and in each hold it is looked at again whether this buffer's whole mapping is still there. The
+thread may be one that is to die: it goes on to the end.
+
+The reaper takes a mapping with the registry's lock held, so it lets the leaves go before that
+(`weft_reap_leaves_ahead`): a sweep first collects the long ones that are due, with a pin on each space, lets the
+registry go, and has their leaves out by `burrow_made_leaves_ahead`. A close may end the binding meanwhile. So nothing
+of the binding is read again, the buffer's address is compared and not followed, and copies of the space are held
+off, for by then the client's own memory may be there. A space that a death path walks is left alone from
+that hold on. The batch that follows decides everything anew, and finds the last piece and what the client has
+touched since.
+
+Witness: `weft.what_it_unmaps_goes_in_pieces`, 600 pages: closed, lost to a sibling's map, reaped, refilled; a client
+that puts memory of its own there between two pieces keeps it with every leaf; and a space quiesced between two
+pieces keeps the rest.
+
 ### The orphan reaper
 
 If the compositor serving a framebuffer dies, a client's mapping keeps the pixel
@@ -570,6 +591,8 @@ compositor's client whose account was full ended there, inside its own drawing c
 answered well. Now the map answers `-T_E_NOMEM`. The order is share into the space, hand the mapping its claim
 (`vma_retain_in`), fill, bind. So a refused fill takes the mapping out with its claim, and the caller drops the
 registration's pin and the claim kept for the binding; the share is used up, as with every other refusal after the claim.
+It does not look for the mapping any more after such a refusal (S29-662): the address is free from then on, and the same buffer there is one
+that a sibling thread was given in the meantime (`weft.refused_map_leaves_a_siblings`).
 
 A thread that is killed between two pieces of the leaves takes the mapping out as well (S29-654). A space that a child shares
 (`RFPROC|RFMEM`) lives on, and a mapping that no binding names is found by no close and by no reaper: the sharer's pages

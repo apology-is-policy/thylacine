@@ -1231,7 +1231,8 @@ void test_sys_burrow_memory_comes_with_its_leaves(void) {
 }
 
 // A sibling's turn in the gaps of one attach: in gap `at` (from 1), once.
-enum beside { DETACHES, PROTECTS, REPLACES, FORKS, DIES };
+enum beside { DETACHES, PROTECTS, CUTS, REPLACES, FORKS, DIES };
+#define CUT_AT (EXEC_USER_BURROW_BASE + 300u * PAGE_SIZE)      // the page that is read-only then
 static struct { struct Proc *p; u32 at, seen; enum beside does; s64 rc; } g_beside;
 static void beside_the_leaves(struct AddrSpace *as, u64 at) {
     (void)at;
@@ -1249,7 +1250,9 @@ static void beside_the_leaves(struct AddrSpace *as, u64 at) {
         if (copy) addrspace_unref(copy);
         return;
     }
-    g_beside.rc = g_beside.does == PROTECTS
+    g_beside.rc = g_beside.does == CUTS
+                ? sys_burrow_protect_for_proc(p, CUT_AT, PAGE_SIZE, VMA_PROT_READ, 0)
+                : g_beside.does == PROTECTS
                 ? sys_burrow_protect_for_proc(p, EXEC_USER_BURROW_BASE, LONG_ATTACH, 0, 0)
                 : sys_burrow_detach_for_proc(p, EXEC_USER_BURROW_BASE, LONG_ATTACH);
     if (g_beside.does == REPLACES && g_beside.rc == 0)
@@ -1293,6 +1296,27 @@ void test_sys_burrow_a_sibling_between_the_leaves(void) {
     TEST_ASSERT(!any, "no page has a leaf, not one either that only the kernel could use");
     TEST_EXPECT_EQ(sys_burrow_detach_for_proc(p, base, LONG_ATTACH), 0, "detached");
     TEST_EXPECT_EQ(as->page_count, 0u, "for nothing");
+
+    // One page made read-only in the gap: each has the leaf that it may have.
+    va = attach_beside(p, 1, CUTS);
+    TEST_EXPECT_EQ(va, (s64)base, "attached");
+    TEST_EXPECT_EQ(g_beside.rc, 0, "(premise) the sibling cut it in three");
+    bool each = true;
+    for (u64 at = 0; at < LONG_ATTACH; at += PAGE_SIZE)
+        each &= mmu_user_pte_admits(as, base + at, base + at != CUT_AT, false);
+    TEST_ASSERT(each && !mmu_user_pte_admits(as, CUT_AT, true, false), "every page has its leaf, with its rights");
+    TEST_EXPECT_EQ(sys_burrow_detach_for_proc(p, base, LONG_ATTACH), 0, "detached");
+    TEST_EXPECT_EQ(as->page_count, 0u, "for nothing");
+
+    // Cut so and refused its last table, it goes in all of its pieces.
+    as->page_budget = backing + 3u;
+    u64 were = burrow_total_destroyed();
+    va = attach_beside(p, 1, CUTS);
+    as->page_budget = budget;
+    TEST_EXPECT_EQ(va, -(s64)T_E_NOMEM, "short of its last table it is refused");
+    TEST_EXPECT_EQ(g_beside.rc, 0, "(premise) the sibling cut it in three");
+    TEST_ASSERT(!as->vmas && as->page_count == 0u, "and leaves no piece, nor a charge");
+    TEST_EXPECT_EQ(burrow_total_destroyed(), were + 1, "the pages are back");
 
     // Memory of the sibling's own in its place gets none of its leaves.
     va = attach_beside(p, 1, REPLACES);

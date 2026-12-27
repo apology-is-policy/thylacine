@@ -37,6 +37,7 @@
 #include <thylacine/dev9p.h>        // struct dev9p_priv: a data fd's binding slot
 #include <thylacine/dma_handle.h>   // G-2: the weave mint + kobj live count
 #include <thylacine/errno.h>
+#include <thylacine/exec.h>
 #include <thylacine/memaccount.h>
 #include <thylacine/proc.h>
 #include <thylacine/retain.h>
@@ -1642,6 +1643,163 @@ void test_weft_map_killed_between_the_leaves(void) {
     const int ended = pid > 0 ? wait_pid(&status) : -1;
     TEST_ASSERT(pid > 0 && ended == pid && status == 0, "fixture: a child");
     TEST_ASSERT(!g_weft_dies, g_weft_dies);
+}
+
+// What Weft takes out by itself, a long weave or GPU buffer, goes as an unmap of the program's
+// does: its leaves in pieces, with the space's lock free between two of them, and the mapping at
+// the end. A sibling that puts something else there in between keeps it.
+enum { GOES_CLOSED, GOES_LOST, GOES_REAPED, GOES_REFILLED, GOES_REPLACED, GOES_QUIESCED, GOES };
+static struct { struct Proc *p; u64 va; u32 gaps; bool whole, replace, quiesce, ok; } g_goes;
+static bool goes_leaf(const struct AddrSpace *as, u64 at) {
+    return mmu_user_pte_admits((struct AddrSpace *)as, g_goes.va + at, true, false);
+}
+static void goes_gap(struct AddrSpace *as, u64 at) {
+    struct Proc *p = g_goes.p;
+    if (at || !p || as != p->as) return;             // a fill's pause, or another space's
+    const u32 gap = g_goes.gaps++;
+    const u64 piece = (u64)SCHED_LOOP_STRIDE * PAGE_SIZE;
+    spin_lock(&as->lock);
+    const struct Vma *m = vma_lookup_in(as, g_goes.va);
+    g_goes.whole &= m && m->vaddr_start == g_goes.va && m->vaddr_end == g_goes.va + LONG_WEAVE &&
+                    !goes_leaf(as, gap * piece) && goes_leaf(as, (gap + 1u) * piece);
+    if (g_goes.quiesce) as->quiesced = true;
+    spin_unlock(&as->lock);
+    if (!g_goes.replace || gap) return;
+    g_goes.p  = NULL;                                // these pause too
+    g_goes.ok = sys_burrow_detach_for_proc(p, g_goes.va, LONG_WEAVE) == 0;
+    struct Burrow *own = burrow_create_anon(LONG_WEAVE, false);
+    if (own && g_goes.ok) {
+        spin_lock(&as->lock);
+        g_goes.ok = burrow_map(p, own, g_goes.va, LONG_WEAVE, VMA_PROT_RW) == 0;
+        if (g_goes.ok) g_goes.ok = burrow_fill(p, own, g_goes.va, LONG_WEAVE) == 0;
+        else           spin_unlock(&as->lock);
+    }
+    g_goes.ok &= own != NULL;
+    if (own) burrow_unref(own);
+    g_goes.p = p;
+}
+static const char *weft_goes(const struct share_pay *f, struct dev9p_priv *priv, u32 how) {
+    struct Proc *s = f->server, *c = f->client;
+    const u32 lent = c->as->shared_map_pages;
+    u64 id = pay_share_of(s, how == GOES_REFILLED, LONG_WEAVE);
+    s64 va = id ? weft_map_claimed(c, priv, id, 0, 0) : -1, won = 0;
+    if (va <= 0) return "600 pages, shared and mapped";
+    struct weft_binding *b = priv->weft;
+    const u64 now = 9000ull * 1000 * 1000;
+    if (how == GOES_LOST) {
+        // Of two maps on one fd the second finds the first's binding, and takes its own out.
+        id = (u64)sys_weft_share_for_proc(s, WEFT_TEST_VA, LONG_WEAVE);
+        spin_lock(&c->as->lock);
+        const int gap = vma_find_gap(c, LONG_WEAVE, EXEC_USER_BURROW_BASE, EXEC_USER_BURROW_TOP, &g_goes.va);
+        spin_unlock(&c->as->lock);
+        if (gap != 0) return "room for another";
+    } else {
+        g_goes.va = (u64)va;
+        if (how >= GOES_REAPED) {
+            weft_reap_unregister(b);
+            weft_reap_register_for_test(b, priv->client);
+            proc_test_link(c);
+            reap_fake_session_kill();
+            (void)weft_reap_sweep_for_test(now);
+        }
+    }
+    g_goes.p = c;
+    g_goes.gaps = 0;
+    g_goes.whole = g_goes.ok = true;
+    g_goes.replace = how == GOES_REPLACED;
+    g_goes.quiesce = how == GOES_QUIESCED;
+    int swept = 1;
+    burrow_piece_pause_hook_for_test(goes_gap);
+    if (how == GOES_CLOSED)    pay_close(priv, c);
+    else if (how == GOES_LOST) won = weft_map_claimed(c, priv, id, 0, 0);
+    else                       swept = weft_reap_sweep_for_test(now + WEFT_REAP_GRACE_NS + 1);
+    burrow_piece_pause_hook_for_test(NULL);
+    if (how >= GOES_REAPED) proc_test_unlink(c);
+    c->as->quiesced = false;
+
+    const struct Vma *m = vma_lookup(c, g_goes.va);
+    const bool first = goes_leaf(c->as, 0), last = goes_leaf(c->as, LONG_WEAVE - PAGE_SIZE);
+    const u32 still = c->as->shared_map_pages;
+    const char *error = NULL;
+    if (!g_goes.whole)                                     error = "a piece a hold, and the mapping there until the end";
+    else if (g_goes.gaps != (how >= GOES_REPLACED ? 1u : 2u)) error = "three pieces of 600 leaves";
+    else if (swept != 1 || !g_goes.ok || (how == GOES_LOST && won != va)) error = "what was asked for came of it";
+    else if (how == GOES_QUIESCED ? !m || first || !last || still != lent + 600u
+           : how == GOES_REPLACED ? !m || !first || !last || still != lent
+           : how == GOES_REFILLED ? !m || first || last || still != lent
+           : m || first || last || still != (how == GOES_LOST ? lent + 600u : lent))
+        error = "what is there after it";
+    if (priv->weft) pay_close(priv, c);
+    if (how >= GOES_REPLACED && sys_burrow_detach_for_proc(c, g_goes.va, LONG_WEAVE) && !error)
+        error = "what was left alone goes with an unmap";
+    return error;
+}
+void test_weft_what_it_unmaps_goes_in_pieces(void) {
+    const char *error[GOES] = { 0 };
+    bool none[GOES];
+    for (u32 how = 0; how < GOES; how++) {
+        struct share_pay f;
+        error[how] = share_pay_begin(&f) ? weft_goes(&f, pay_priv(f.server), how)
+                                         : "two Procs and their accounts";
+        if (f.server) weft_share_release_owner(f.server);
+        none[how] = share_pay_end(&f);
+    }
+    for (u32 how = 0; how < GOES; how++) {
+        TEST_ASSERT(!error[how], error[how]);
+        TEST_ASSERT(none[how], "no claim, record or account is left");
+    }
+}
+
+// A map that is refused a page table has taken its mapping out by itself. A sibling that maps the
+// same buffer there before the call is through keeps what it was given.
+static struct { struct Proc *p; struct dev9p_priv *priv; u64 id; u32 budget, maps; s64 va; } g_again;
+static void maps_it_again(struct AddrSpace *as, u64 at) {
+    struct Proc *p = g_again.p;
+    if (at || !p || as != p->as || as->vma_count != g_again.maps) return;
+    g_again.p = NULL;
+    as->page_budget = g_again.budget;
+    g_again.va = weft_map_claimed(p, g_again.priv, g_again.id, 0, 0);
+}
+static const char *refused_beside(const struct share_pay *f, struct dev9p_priv *priv) {
+    struct Proc *s = f->server, *c = f->client;
+    struct AddrSpace *as = c->as;
+    const u32 paid = as->page_count, budget = as->page_budget;
+    g_again.priv   = priv;
+    g_again.budget = budget;
+    g_again.maps   = as->vma_count;
+    g_again.va     = -1;
+    u64 id = pay_share_of(s, false, LONG_WEAVE);
+    s64 va = id ? weft_map_claimed(c, priv, id, 0, 0) : -1;
+    if (va <= 0) return "600 pages, shared and mapped";
+    const u32 tables = as->page_count - paid;
+    pay_close(priv, c);
+    id         = (u64)sys_weft_share_for_proc(s, WEFT_TEST_VA, LONG_WEAVE);
+    g_again.id = (u64)sys_weft_share_for_proc(s, WEFT_TEST_VA, LONG_WEAVE);
+    if (as->page_count != paid || tables < 2u) return "(premise) it has page tables, and they go with it";
+    as->page_budget = paid + tables - 1u;
+    g_again.p = c;
+    burrow_piece_pause_hook_for_test(maps_it_again);
+    s64 rc = weft_map_claimed(c, priv, id, 0, 0);
+    burrow_piece_pause_hook_for_test(NULL);
+    as->page_budget = budget;
+    const char *error = NULL;
+    if (g_again.p || rc != -(s64)T_E_NOMEM) error = "short of its last table it is refused";
+    else if (g_again.va != va)              error = "(premise) the sibling is given the same address";
+    else if (!vma_lookup(c, (u64)va) || !priv->weft || priv->weft->guest_va != (u64)va)
+        error = "what the sibling was given stays";
+    for (u64 at = 0; !error && at < LONG_WEAVE; at += PAGE_SIZE)
+        if (!mmu_user_pte_admits(as, (u64)va + at, true, false)) error = "with every leaf";
+    if (priv->weft) pay_close(priv, c);
+    return error;
+}
+void test_weft_refused_map_leaves_a_siblings(void) {
+    struct share_pay f;
+    const char *error = share_pay_begin(&f) ? refused_beside(&f, pay_priv(f.server))
+                                            : "two Procs and their accounts";
+    if (f.server) weft_share_release_owner(f.server);
+    bool none = share_pay_end(&f);
+    TEST_ASSERT(!error, error);
+    TEST_ASSERT(none, "no claim, record or account is left");
 }
 void test_weft_map_pays_retention(void) {
     struct share_pay f;

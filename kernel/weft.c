@@ -30,6 +30,7 @@
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
 #include <thylacine/rendez.h>       // G-3: the reaper kthread's park/tick
+#include <thylacine/sched.h>        // SCHED_LOOP_STRIDE
 #include <thylacine/seat.h>         // proc_seat_relayed_stripes (the claim)
 #include <thylacine/spinlock.h>
 #include "../arch/arm64/timer.h"    // G-3: timer_now_ns for the grace clock
@@ -575,7 +576,6 @@ int weft_binding_clunk_unmap(struct weft_binding *wb, struct Proc *closer) {
     if (!weft_kind_maponly((int)wb->kind)) return -1; // RING keeps its lifetime
     // proc_alloc issues only positive pids, so the conversion is exact.
     if ((u32)closer->pid != wb->map_pid) return -1;   // not the mapping Proc
-    spin_lock(&closer->as->lock);
     // The G-2 audit F1 guard: the binding's guest_va is a RECORD, not a live
     // claim -- the client may have SYS_BURROW_DETACHed the weave and a fresh
     // unrelated mapping may have landed at the same VA (vma_find_gap reuses
@@ -583,14 +583,7 @@ int weft_binding_clunk_unmap(struct weft_binding *wb, struct Proc *closer) {
     // anything else survives untouched (the mapping Proc's own vma_drain, or
     // an earlier explicit detach, already handled -- or never will need to
     // handle -- the weave's mapping).
-    struct Vma *v = vma_lookup(closer, wb->guest_va);
-    int rc = -1;
-    struct vma_dead gone = { 0 };
-    if (v && v->burrow == wb->burrow && v->vaddr_start == wb->guest_va)
-        rc = burrow_unmap_dead_in(closer->as, wb->guest_va, (size_t)wb->ring_size, &gone);
-    spin_unlock(&closer->as->lock);
-    vma_dead_finish(&gone);
-    return rc;
+    return burrow_unmap_made(closer, wb->burrow, wb->guest_va, (size_t)wb->ring_size) ? 0 : -1;
 }
 
 // =============================================================================
@@ -617,6 +610,7 @@ static bool weft_reap_link(struct weft_binding *wb, const struct p9_attached *at
     wb->sess_cl = cl;
     wb->orphan_since_ns = 0;
     wb->reap_pass = 0;
+    wb->ahead_pass = 0;
 #ifdef KERNEL_TESTS
     wb->reap_test_only = test_only;
 #else
@@ -757,6 +751,65 @@ static struct Burrow *weft_reap_refill_in(struct AddrSpace *as, bool exempt,
     return z;
 }
 
+// Whether a sweep at `now_ns` takes `wb`: its session is dead, and was at a sweep the grace
+// ago. Keeps the entry's clock. Registry lock held.
+static bool weft_reap_due(struct weft_binding *wb, u64 now_ns) {
+    bool dead = wb->sess_att ? !p9_attached_is_open(wb->sess_att)
+                             : !p9_client_is_open(wb->sess_cl);
+    if (!dead) {
+        // A session can only die, never revive -- but keep the stamp
+        // honest anyway (a cleared stamp on a live session costs nothing
+        // and keeps the state machine two-valued).
+        wb->orphan_since_ns = 0;
+        return false;
+    }
+    if (wb->orphan_since_ns == 0) {
+        wb->orphan_since_ns = now_ns;
+        return false;
+    }
+    return now_ns - wb->orphan_since_ns >= WEFT_REAP_GRACE_NS;
+}
+
+// The batch below takes a mapping in one hold of its space's lock, with the registry's held
+// too. So the leaves of a long one go ahead of it, in pieces and with the registry free: a
+// close may end the binding meanwhile, and nothing of it is read again. What the client
+// touches in between is left for the batch. True when it stopped with its array full.
+static bool weft_reap_leaves_ahead(u64 now_ns, bool test_only, u64 pass) {
+    struct { struct AddrSpace *as; const struct Burrow *of; u64 va; u32 len; } ahead[WEFT_REAP_MAX_DROP];
+    u32 n = 0;
+#ifndef KERNEL_TESTS
+    (void)test_only;
+#endif
+    spin_lock(&g_weft_reap_lock);
+    struct weft_binding *wb = g_maponly_bindings;
+    for (; wb && n < WEFT_REAP_MAX_DROP; wb = wb->reap_next) {
+        if (wb->ahead_pass >= pass || wb->ring_size <= SCHED_LOOP_STRIDE * PAGE_SIZE) continue;
+#ifdef KERNEL_TESTS
+        if (wb->reap_test_only != test_only) continue;
+#endif
+        wb->ahead_pass = pass;
+        if (!weft_reap_due(wb, now_ns)) continue;
+        struct weft_reap_find_ctx ctx = { .pid = wb->map_pid };
+        (void)proc_for_each(weft_reap_find_cb, &ctx);
+        if (!ctx.pinned) continue;
+        ahead[n].as  = ctx.pinned;
+        ahead[n].of  = wb->burrow;
+        ahead[n].va  = wb->guest_va;
+        ahead[n].len = wb->ring_size;
+        n++;
+    }
+    const bool more = wb != NULL;
+    spin_unlock(&g_weft_reap_lock);
+    for (u32 i = 0; i < n; i++) {
+        // What is there by now may be the client's own memory, which a fork may copy.
+        addrspace_hold_copies(ahead[i].as);
+        burrow_made_leaves_ahead(ahead[i].as, ahead[i].of, ahead[i].va, ahead[i].len);
+        addrspace_let_copies(ahead[i].as);
+        addrspace_unpin(ahead[i].as);
+    }
+    return more;
+}
+
 // One batch of sweep `pass`. *more when it stopped with its arrays full: entries
 // the sweep has not looked at may follow.
 static int weft_reap_batch(u64 now_ns, bool test_only, u64 pass, bool *more) {
@@ -788,22 +841,7 @@ static int weft_reap_batch(u64 now_ns, bool test_only, u64 pass, bool *more) {
         }
 #endif
         wb->reap_pass = pass;
-        bool dead = wb->sess_att ? !p9_attached_is_open(wb->sess_att)
-                                 : !p9_client_is_open(wb->sess_cl);
-        if (!dead) {
-            // A session can only die, never revive -- but keep the stamp
-            // honest anyway (a cleared stamp on a live session costs nothing
-            // and keeps the state machine two-valued).
-            wb->orphan_since_ns = 0;
-            pp = &wb->reap_next;
-            continue;
-        }
-        if (wb->orphan_since_ns == 0) {
-            wb->orphan_since_ns = now_ns;
-            pp = &wb->reap_next;
-            continue;
-        }
-        if (now_ns - wb->orphan_since_ns < WEFT_REAP_GRACE_NS) {
+        if (!weft_reap_due(wb, now_ns)) {
             pp = &wb->reap_next;
             continue;
         }
@@ -883,6 +921,7 @@ static int weft_reap_sweep_in(u64 now_ns, bool test_only) {
     u64 pass = __atomic_add_fetch(&passes, 1u, __ATOMIC_RELAXED);
     int reclaimed = 0;
     bool more = true;
+    while (weft_reap_leaves_ahead(now_ns, test_only, pass)) {}
     while (more) reclaimed += weft_reap_batch(now_ns, test_only, pass, &more);
     return reclaimed;
 }

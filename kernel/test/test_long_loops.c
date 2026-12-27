@@ -2364,6 +2364,38 @@ static void ll_unmaps_the_new(u64 at) {
     g_ll_did  = true;
     g_ll_made = sys_burrow_detach_for_proc(g_ll_p, g_ll_lo, g_ll_hi - g_ll_lo);
 }
+// A sibling makes one page of the copy read-only, as soon as it is there or between two pieces
+// of what its leaves cost, and may take the last room with that.
+static struct Burrow *g_ll_was;
+static bool g_ll_early, g_ll_short;
+static void ll_cuts_the_new(u64 at) {
+    const struct Vma *v = vma_lookup(g_ll_p, g_ll_lo);
+    if (g_ll_did || !v || v->burrow == g_ll_was || (at == 0) != g_ll_early) return;
+    g_ll_did  = true;
+    g_ll_made = burrow_protect(g_ll_p, g_ll_lo + 300 * PAGE_SIZE, PAGE_SIZE, VMA_PROT_READ, false);
+    if (g_ll_short) g_ll_p->as->page_budget = g_ll_p->as->page_count;
+}
+static const char *ll_copy_cut(struct Proc *p, u32 how) {
+    struct AddrSpace *as = p->as;
+    const u32 paid = as->page_count, budget = as->page_budget;
+    const u64 length = 600 * PAGE_SIZE;
+    const s64 va = sys_burrow_attach_lazy_for_proc(p, length);
+    if (va <= 0 || !ll_touch(p, (u64)va, 600, PAGE_SIZE)) return "fixture: 600 touched pages";
+    g_ll_was    = vma_lookup(p, (u64)va)->burrow;
+    g_ll_early  = how == 0;
+    g_ll_short  = how == 2;
+    g_ll_beside = ll_cuts_the_new;
+    const s64 at = ll_counted(ll_map_file_fixed, p, (u64)va, length);
+    as->page_budget = budget;
+    if (!g_ll_did || g_ll_made != 0) return "(premise) a sibling cuts the copy";
+    if (g_ll_short) return at != -(s64)T_E_NOMEM ? "short of its tables it is refused"
+                         : as->vmas || as->page_count != paid ? "and goes in all of its pieces" : NULL;
+    if (at != va) return "it is mapped";
+    for (u32 i = 0; i < 600; i++)
+        if (mmu_user_pte_admits(as, (u64)va + i * PAGE_SIZE, true, false) != (i != 300))
+            return "each page that may be written to has its leaf";
+    return sys_burrow_detach_for_proc(p, (u64)va, length) || as->page_count != paid ? "and all goes" : NULL;
+}
 void test_long_loops_file_copy_has_its_leaves(void) {
     const u64 live = burrow_total_created() - burrow_total_destroyed();
     struct Proc *p = ll_borrower();
@@ -2383,12 +2415,15 @@ void test_long_loops_file_copy_has_its_leaves(void) {
     g_ll_beside = ll_unmaps_the_new;
     const s64 at = ok ? ll_counted(ll_map_file_fixed, p, (u64)va, 600 * PAGE_SIZE) : -1;
     const bool did = g_ll_did && g_ll_made == 0, none = !p->as->vmas && p->as->page_count == paid;
+    const char *cut[3];
+    for (u32 i = 0; i < 3; i++) cut[i] = ok && none ? ll_copy_cut(p, i) : NULL;
     p->state = PROC_STATE_ZOMBIE;
     proc_free(p);
     TEST_ASSERT(!of[0], of[0]);
     TEST_ASSERT(!of[1], of[1]);
     TEST_ASSERT(ok && did, "fixture: a sibling unmaps the copy as soon as it is there");
     TEST_ASSERT(at == va && none, "the call answers as if that had come after it, and nothing is paid for");
+    for (u32 i = 0; i < 3; i++) TEST_ASSERT(!cut[i], cut[i]);
     TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
 }
 

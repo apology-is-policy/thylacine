@@ -2890,9 +2890,9 @@ path and are never served by an extension; the anonymous arm drops its handle
 in the same hold on success, and a later kernel-placed reservation may extend
 the mapping like any lazy mapping in the window.
 
-`unmap_if_still_ours(p, b, va, len)` guards the five unmaps that re-take
-`as->lock` after dropping it since their own map -- the Loom ring setup's three
-failure paths and weft map's failure and CAS-loser paths. It unmaps only while
+Five unmaps re-take `as->lock` after dropping it since their own map: the Loom ring
+setup's three failure paths (`sys_loom_ring_detach`) and weft map's failure and CAS-loser
+paths (`burrow_unmap_made`, [[sub-kernel-burrow]]). Each unmaps only while
 the VMA at `va` is still the Burrow this call mapped, over exactly that range:
 the identity check the weft clunk already made (G-2 audit F1). Without it a
 sibling thread could swap its own lazy mapping in at the VA and have it

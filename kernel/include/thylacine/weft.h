@@ -435,6 +435,7 @@ struct weft_binding {
     struct weft_binding      *reap_next;
     u64                       orphan_since_ns;
     u64                       reap_pass;    // the last sweep that looked at it
+    u64                       ahead_pass;   // the last that took its leaves ahead, or had no need to
     const struct p9_attached *sess_att;
     const struct p9_client   *sess_cl;
 #ifdef KERNEL_TESTS

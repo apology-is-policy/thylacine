@@ -462,6 +462,8 @@ void test_weft_unshare_disarm(void);
 void test_weft_share_pays_retention(void);
 void test_weft_map_comes_with_its_leaves(void);
 void test_weft_map_killed_between_the_leaves(void);
+void test_weft_what_it_unmaps_goes_in_pieces(void);
+void test_weft_refused_map_leaves_a_siblings(void);
 void test_weft_map_pays_retention(void);
 void test_weft_retention_ends_last(void);
 void test_weft_reap_settles_retention(void);

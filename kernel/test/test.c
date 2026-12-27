@@ -1745,6 +1745,8 @@ struct test_case g_tests[] = {
     { "weft.map_pays_retention",          test_weft_map_pays_retention,       false, NULL },
     { "weft.map_comes_with_its_leaves",   test_weft_map_comes_with_its_leaves, false, NULL },
     { "weft.map_killed_between_the_leaves", test_weft_map_killed_between_the_leaves, false, NULL },
+    { "weft.what_it_unmaps_goes_in_pieces", test_weft_what_it_unmaps_goes_in_pieces, false, NULL },
+    { "weft.refused_map_leaves_a_siblings", test_weft_refused_map_leaves_a_siblings, false, NULL },
     { "weft.retention_ends_last",         test_weft_retention_ends_last,      false, NULL },
     { "weft.reap_settles_retention",      test_weft_reap_settles_retention,   false, NULL },
     { "weft.shared_map_budget_cap",       test_weft_shared_map_budget_cap,    false, NULL },
