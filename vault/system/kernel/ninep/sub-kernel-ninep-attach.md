@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 ## The closer's queue and the reclaim (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
@@ -510,6 +510,10 @@ the kick arrived before the retiree's switch.
   allocation and the Proc table lock under `c->lock`): with every closer busy
   and the last spawn failed, its entry waits for the next hand-off or for a
   closer to finish.
+- The share sink (`attached_share_sink`, installed beside it) has the same rules. It queues a
+  job alone (`late_share_run`, fid `P9_NOFID`), for the claim takes the process table's lock and
+  the last hold on a block frees it; `weft_share_give_back` ([[sub-kernel-weft]]) runs on the
+  closer. Without memory for the job the share stays the server's.
 - If a spare cannot be spawned in three attempts (memory is short), the
   queued sessions wait for a closer to finish or for the next hand-off's
   spawn; nothing is lost. Test knobs: `p9_closer_fail_spawns_for_test(n)` and

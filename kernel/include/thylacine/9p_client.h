@@ -202,6 +202,11 @@ struct p9_rpc {
 // its Tclunk's reservation carries (ARCH 21.12 part 6).
 typedef int (*p9_orphan_sink_fn)(void *arg, u32 fid, bool exempt);
 
+// Takes a share that a late Rweft named, whose asker is gone, to be given back
+// (weft_share_give_back). The orphan sink's rules: called with c->lock HELD, it
+// does not sleep, and returns 0 when it took the share.
+typedef int (*p9_share_sink_fn)(void *arg, u64 share_id);
+
 // Gives back the kernel's fids on this client's session (ARCH 21.12 part 7): its
 // parked directory fids, then the idle images whose file is on it, each one's
 // Tclunk sent for a Proc that is (`exempt`) or is not exempt -- the walk's class.
@@ -344,6 +349,12 @@ struct p9_client {
     void                *orphan_sink_arg;
     u64                  orphan_handed;
     u64                  orphan_kept;
+    // The same for a share (Weft): one not taken is the server's until it takes it
+    // back itself or ends, and is counted in shares_kept.
+    p9_share_sink_fn     share_sink;
+    void                *share_sink_arg;
+    u64                  shares_handed;
+    u64                  shares_kept;
     // ARCH 21.12 part 7: the attach path's reclaim, set with the orphan sink;
     // NULL on a session nothing parks on. One pass runs at a time:
     // `reclaiming`, from the unlock that starts it to the lock that ends it.
@@ -703,6 +714,8 @@ int  p9_client_clunk_nowait(struct p9_client *c, u32 fid);
 // before the client is published.
 void p9_client_set_orphan_sink(struct p9_client *c, p9_orphan_sink_fn fn,
                                void *arg);
+// Install the share sink, as the orphan sink is installed.
+void p9_client_set_share_sink(struct p9_client *c, p9_share_sink_fn fn, void *arg);
 // Install the reclaim (ARCH 21.12 part 7), as the orphan sink is installed.
 void p9_client_set_reclaim(struct p9_client *c, p9_reclaim_fn fn, void *arg);
 

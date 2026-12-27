@@ -17,7 +17,7 @@ design:
   - "docs/NET-THROUGHPUT.md"
   - "docs/reference/125-weft.md"
 created: 2026-08-02
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 ## Purpose
 
@@ -49,6 +49,14 @@ Three calls, and none of them hands a shared object to anyone:
   share's registration pin (`weft_share_release_owner`, from
   `proc_exit_last_out`) after the handle close has quiesced its devices, since
   a pin can be a DMA Burrow's last reference ([[sub-kernel-death]]).
+- **Give back** — a share whose asker died before the server's answer came. The 9P client
+  reads its identifier from the late Rweft and a closer calls
+  `weft_share_give_back(id, server_stripes)`: the claim of a map, with nothing mapped. The
+  sharer's charge ends with it where its own mapping has gone
+  (`proc_page_refund_space`). Until 2026-12-27 nobody took such a share back before its
+  server ended, and 64 of them left none for a window or a flow. Witnesses:
+  `weft.share_given_back`, `p9_closer.late_share_goes_back`,
+  `9p_client.late_weft_share_to_sink`.
 - **Import** (Lictor's seat import, 2026-09-22) — a trusted broker claims an
   identifier only if its registrant's stripes match the peer the broker's accepted
   connection names. The seat-import syscall checks the seat service and its

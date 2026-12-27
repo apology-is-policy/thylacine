@@ -6223,6 +6223,7 @@ void test_9p_client_async_full_tag_pool_is_eagain(void) {
 #define DY_READ         4
 #define DY_CLUNK_NOWAIT 5
 #define DY_WRITE        6
+#define DY_WEFT         7
 
 static struct test_dying g_dy;
 static struct {
@@ -6235,6 +6236,7 @@ static struct {
     bool marked;      // the call's mark as the op returned: the kernel may re-issue it
     u32  claim;       // the claim it held then
     u8   data[16];
+    struct p9_weft_geom geom;   // what a DY_WEFT was answered
 } g_dyop;
 
 static const struct viv_ksigaction g_dy_hand = { .handler = 0x4000u, .flags = 0,
@@ -6265,6 +6267,8 @@ static void dy_run(void *arg) {
         rc = p9_client_clunk_nowait(fx_client(), g_dyop.fid);
     else if (g_dyop.op == DY_WALK)
         rc = p9_client_walk_one(fx_client(), 0, &g_dyop.walked, (const u8 *)"w", 1, NULL);
+    else if (g_dyop.op == DY_WEFT)
+        rc = p9_client_weft(fx_client(), g_dyop.fid, &g_dyop.geom);
     else if (g_dyop.op == DY_WRITE) {
         u32 acc = 0;
         rc = p9_client_write(fx_client(), g_dyop.fid, 0, 16, g_dyop.data, &acc);
@@ -6289,6 +6293,7 @@ static bool dy_launch(int op, u32 fid, bool dying, bool noted) {
     g_dyop.marked   = false;
     g_dyop.claim    = 0xffffffffu;
     for (u32 i = 0; i < sizeof(g_dyop.data); i++) g_dyop.data[i] = 0;
+    g_dyop.geom.share_id = 0;
     return test_dying_start(&g_dy, dy_run, NULL, dying);
 }
 
@@ -7146,6 +7151,72 @@ static void dy_finish_of(struct test_dying *d, bool *killed) {
 }
 
 static void dy_finish(bool *killed) { dy_finish_of(&g_dy, killed); }
+
+static u32 g_shares_n;
+static u64 g_share_id;
+
+static int test_share_sink(void *arg, u64 share_id) {
+    (void)arg;
+    g_shares_n++;
+    g_share_id = share_id;
+    return 0;
+}
+
+// The server registers a share and names it in its Rweft. An asker that died first never
+// claims it, so the client hands it on: flushed or not, once, and only what a whole Rweft
+// named. The asker that lives keeps its answer.
+void test_9p_client_late_weft_share_to_sink(void) {
+    enum { FLUSHED, UNFLUSHED, MALFORMED, NO_SINK, LIVES, LEGS };
+    static const char *const what[LEGS] = {
+        "a flushed Tweft's share is handed on", "and that of one abandoned without a flush",
+        "no share is named by an Rweft that no parser takes", "without a sink it is counted as kept",
+        "the asker that lives has it",
+    };
+    for (int leg = 0; leg < LEGS; leg++) {
+        TEST_EXPECT_EQ(dy_client_open(), 0, "client over mq");
+        g_shares_n = 0;
+        g_share_id = 0;
+        if (leg != NO_SINK)   p9_client_set_share_sink(fx_client(), test_share_sink, NULL);
+        if (leg == MALFORMED) g_rec_bad_reply_to = P9_TWEFT;
+
+        dy_hold_reader(true);
+        TEST_ASSERT(dy_start(DY_WEFT, 0, /*dying=*/false), "an asker");
+        TEST_YIELD_UNTIL(test_dying_parked(&g_dy) && rec_count(P9_TWEFT) == 1);
+        if (leg == UNFLUSHED) p9_mq_loopback_set_eagain_budget(&g_mq, 1);
+        if (leg != LIVES) {
+            test_dying_kill(&g_dy);
+            TEST_YIELD_UNTIL(test_dying_done(&g_dy));
+        }
+        const u32 before = g_shares_n;
+        dy_hold_reader(false);
+        const int answer = p9_client_reader_pump_ready(fx_client());
+        const int flush  = leg == UNFLUSHED || leg == LIVES ? 1 : p9_client_reader_pump_ready(fx_client());
+        bool killed;
+        dy_finish(&killed);
+        const u32 flushes  = rec_count(P9_TFLUSH);
+        const u64 inflight = p9_session_inflight(&fx_client()->session);
+        const u64 handed   = fx_client()->shares_handed, kept = fx_client()->shares_kept;
+        const u64 strays   = fx_client()->demux_orphan;
+        const bool dead    = fx_client()->dead;
+        dy_client_close();
+
+        const bool goes = leg == FLUSHED || leg == UNFLUSHED;
+        TEST_EXPECT_EQ(answer, 1, "the Rweft");
+        TEST_EXPECT_EQ(flush, 1, "the Rflush");
+        TEST_EXPECT_EQ((u64)flushes, (u64)(leg != UNFLUSHED && leg != LIVES), "a Tflush where one could leave");
+        TEST_EXPECT_EQ((u64)before, (u64)0, "nothing before the answer came");
+        TEST_EXPECT_EQ((u64)g_shares_n, (u64)goes, what[leg]);
+        TEST_EXPECT_EQ(g_share_id, goes ? 0x1122334455667788ull : 0ull, "the share it named");
+        TEST_EXPECT_EQ(handed, (u64)goes, "counted as handed on");
+        TEST_EXPECT_EQ(kept, (u64)(leg == NO_SINK), "counted as kept");
+        TEST_EXPECT_EQ((u64)(s64)g_dyop.rc, leg == LIVES ? (u64)0 : (u64)(s64)-P9_E_IO, "the asker's answer");
+        TEST_EXPECT_EQ(g_dyop.geom.share_id, leg == LIVES ? 0x1122334455667788ull : 0ull, "and its share");
+        TEST_ASSERT(!killed, "it ended by itself");
+        TEST_EXPECT_EQ(inflight, (u64)0, "tags freed");
+        TEST_EXPECT_EQ(strays, (u64)0, "no unexplained frame");
+        TEST_ASSERT(!dead, "the session stays live");
+    }
+}
 
 // The server had already answered the read, so its Rread comes before the
 // Rflush: the read returns its bytes, not EINTR, and its tag stays reserved

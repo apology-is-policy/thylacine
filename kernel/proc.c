@@ -1457,6 +1457,14 @@ void proc_page_refund(struct Proc *p, u64 as_id, u32 npages) {
     proc_table_lock_release(s);
 }
 
+void proc_page_refund_space(u64 as_id, u32 npages) {
+    irq_state_t s = proc_table_lock_acquire();
+    struct Proc *q = kproc();
+    while (q && !(q->as && q->as->id == as_id)) q = proc_walk_next(kproc(), q);
+    if (q) addrspace_uncharge_pages(q->as, npages);
+    proc_table_lock_release(s);
+}
+
 #ifdef KERNEL_TESTS
 bool proc_vma_charge(struct Proc *p) {
     if (!p || !p->as) return false;   // no address space: nothing to charge

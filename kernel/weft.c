@@ -376,6 +376,16 @@ struct Burrow *weft_share_claim_offered(u64 share_id, u64 server_stripes,
                                          sharer);
 }
 
+void weft_share_give_back(u64 share_id, u64 server_stripes) {
+    struct retain_claim sharer;
+    struct Burrow *v = weft_share_claim_offered(share_id, server_stripes, &sharer);
+    if (!v) return;
+    struct burrow_charge paid;
+    (void)burrow_unref_charged(v, &paid);
+    if (paid.pages) proc_page_refund_space(paid.as_id, paid.pages);
+    retain_settle(&sharer);
+}
+
 // Drops a pin that `owner`'s registration held and gives its account the claim back.
 static void share_let_go(struct Proc *owner, struct Burrow *v) {
     struct retain_claim own = retain_name(burrow_retainee(v), owner->account);

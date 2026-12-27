@@ -26,6 +26,7 @@
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
 #include <thylacine/visibility.h>
+#include <thylacine/weft.h>     // weft_share_give_back
 
 #include "../arch/arm64/timer.h"
 #include "../mm/slub.h"
@@ -315,6 +316,7 @@ struct p9_attached *p9_attached_create(
 }
 
 static int attached_orphan_sink(void *arg, u32 fid, bool exempt);
+static int attached_share_sink(void *arg, u64 share_id);
 
 // ARCH 21.12 part 7. Called by a walk on this session with c->lock dropped; its
 // Spoor's priv holds a reference on `a`.
@@ -331,6 +333,7 @@ struct Spoor *p9_attached_root_spoor(struct p9_attached *a) {
     // Before the root publishes, so no walk runs on this client without a
     // place for its orphan fids (FID-LIFECYCLE section 9). Idempotent.
     p9_client_set_orphan_sink(a->client, attached_orphan_sink, a);
+    p9_client_set_share_sink(a->client, attached_share_sink, a);
     p9_client_set_reclaim(a->client, attached_reclaim, a);
     return dev9p_attach_client(a->client, a->root_fid);
 }
@@ -1091,6 +1094,43 @@ static int attached_orphan_sink(void *arg, u32 fid, bool exempt) {
     e->fid    = fid;
     e->job    = NULL;
     e->exempt = exempt;
+    spin_lock(&g_closer_lock);
+    closer_enqueue_locked(a, e);
+    spin_unlock(&g_closer_lock);
+    return 0;
+}
+
+// The client's share sink, under the same rules. The registry is not asked here: a claim
+// takes the process table's lock, and the last hold of a block frees it.
+struct late_share {
+    struct p9_close_job job;
+    u64                 share_id;
+};
+
+static int late_share_run(struct p9_close_job *job, struct p9_client *c, u32 fid) {
+    (void)fid;
+    weft_share_give_back(((struct late_share *)job)->share_id, c->server_stripes);
+    return 0;
+}
+
+static void late_share_release(struct p9_close_job *job) { kfree(job); }
+
+static int attached_share_sink(void *arg, u64 share_id) {
+    struct p9_attached *a = (struct p9_attached *)arg;
+    if (!a || a->magic != P9_ATTACHED_MAGIC) return -1;
+    struct late_share *l = kmalloc(sizeof(*l), 0);
+    struct p9_closer_entry *e = l ? closer_entry_alloc() : NULL;
+    if (!e || !attached_tryref(a)) {
+        if (e) kfree(e);
+        if (l) kfree(l);
+        return -1;
+    }
+    l->job.run     = late_share_run;
+    l->job.release = late_share_release;
+    l->share_id    = share_id;
+    e->fid         = P9_NOFID;
+    e->job         = &l->job;
+    e->exempt      = false;
     spin_lock(&g_closer_lock);
     closer_enqueue_locked(a, e);
     spin_unlock(&g_closer_lock);

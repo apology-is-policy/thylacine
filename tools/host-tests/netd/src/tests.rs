@@ -2229,6 +2229,36 @@ fn an_echo_has_its_size() {
     }
 }
 
+/// A guest may die between the ring's request and its answer, and then nobody claims the
+/// share: it ends with the flow, not with netd. The flow has one, and says so to who asks again.
+#[test]
+fn a_share_nobody_came_for_ends_with_its_flow() {
+    let mut m = alone();
+    for claimed in [false, true] {
+        let ctl = m.open("udp/clone").unwrap();
+        let n = String::from_utf8(m.read(ctl, 0, 16).unwrap()).unwrap();
+        let n: u32 = n.trim().parse().unwrap();
+        let d = m.open(&format!("udp/{n}/data")).unwrap();
+        let asked = [(); 2].map(|_| {
+            let t = m.start(p9::P9_TWEFT, &d.to_le_bytes());
+            m.wait(t).unwrap()
+        });
+        assert_eq!(asked[0], asked[1]);
+        let at = m.slot(n) as usize;
+        let ring = m.net.slots[at].weft.unwrap();
+        assert_eq!(asked[0][..8], ring.share_id.to_le_bytes());
+        assert!(!claimed || libthyla_rs::claim(ring.share_id));
+        for fid in [ctl, d] {
+            let t = m.start(p9::P9_TCLUNK, &fid.to_le_bytes());
+            m.wait(t).unwrap();
+        }
+        assert!(m.net.slots[at].weft.is_none());
+        assert!(!libthyla_rs::claim(ring.share_id), "claimed: {claimed}");
+        let gone = unsafe { libthyla_rs::t_burrow_protect(ring.ring_va, ring.ring_size, 0, 0) };
+        assert_eq!(gone, -12);
+    }
+}
+
 #[test]
 fn a_hole_where_the_numbers_begin_anew_is_reported() {
     let (mut m, far) = on_a_cable();
