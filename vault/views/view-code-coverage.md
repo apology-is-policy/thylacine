@@ -65,7 +65,7 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**842 owned · 33 unowned · 875 files (96% owned) · ~13236 unswept lines.**
+**842 owned · 38 unowned · 880 files (95% owned) · ~14619 unswept lines.**
 
 Excluded as harness and counted here rather than dropped: **108 files, ~56228 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
@@ -74,11 +74,11 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56228 li
 | usr/warp-prove | 1 | 1 | 7733 |
 | usr/ports | 19 | 5 | 1864 |
 | usr/pouch-hello | 32 | 12 | 1600 |
+| usr/lib | 139 | 6 | 1455 |
 | kernel | 214 | 10 | 1241 |
 | usr/gl-sdl-prove | 0 | 1 | 333 |
 | usr/libthyla-rs | 39 | 1 | 196 |
 | usr/corvus | 9 | 1 | 134 |
-| usr/lib | 139 | 1 | 72 |
 | usr/bus-probe-child | 0 | 1 | 63 |
 | arch | 58 | 0 | 0 |
 | mm | 14 | 0 | 0 |
@@ -138,6 +138,8 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56228 li
 |---|---:|
 | usr/warp-prove/src/main.rs | 7733 |
 | usr/ports/gnumake/config.h | 1357 |
+| usr/lib/sdhci/src/card.rs | 620 |
+| usr/lib/sdhci/src/model.rs | 592 |
 | usr/pouch-hello/pouch-hello-stream.c | 465 |
 | usr/gl-sdl-prove/gl-sdl-prove.c | 333 |
 | kernel/include/thylacine/spinlock.h | 287 |
@@ -155,10 +157,12 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56228 li
 | kernel/include/thylacine/9p_transport_loopback.h | 102 |
 | usr/pouch-hello/pouch-hello-exitgroup.c | 91 |
 | kernel/include/thylacine/9p_spoor_transport.h | 87 |
+| usr/lib/sdhci/src/disk.rs | 85 |
 | usr/pouch-hello/pouch-hello-getrandom.c | 79 |
 | kernel/include/thylacine/vdso.h | 73 |
 | usr/lib/pouch/compiler-rt/aarch64-thylacine.c | 72 |
 | kernel/vdso.c | 68 |
+| usr/lib/sdhci/src/table.rs | 64 |
 | usr/ports/gnumake/generated/fnmatch.h | 64 |
 | usr/pouch-hello/pouch-hello-printf.c | 64 |
 | kernel/include/thylacine/cpio.h | 63 |
@@ -169,4 +173,5 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56228 li
 | usr/pouch-hello/pouch-hello-stdio.c | 42 |
 | usr/pouch-hello/pouch-hello-fault.c | 40 |
 | kernel/include/thylacine/types.h | 30 |
+| usr/lib/sdhci/src/lib.rs | 22 |
 <!-- generated:end -->
