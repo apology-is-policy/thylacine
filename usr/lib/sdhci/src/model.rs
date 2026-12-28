@@ -18,13 +18,15 @@ pub enum Fault {
     Silence,
     /// Block `n` of the data comes with a wrong checksum, or is refused by the card.
     DataSpoiled(u32),
-    /// Block `n` never comes, or is never taken.
+    /// Block `n` never comes, or is never taken, and the controller says so.
     DataLate(u32),
+    /// The same, and the controller waits for ever.
+    DataNever(u32),
     /// The card's answer has these bits as well.
     Says(u32),
-    /// So does its answer at the end of several blocks.
+    /// So does its answer at the end of several blocks, whoever sends the CMD12.
     SaysAtTheEnd(u32),
-    /// That answer comes spoiled, and the controller says so when it says that the transfer is over.
+    /// The answer to the controller's own CMD12 comes spoiled, and it says so when it says that the transfer is over.
     EndSpoiled,
     /// It goes on being busy after a write, for ever.
     BusyForEver,
@@ -108,6 +110,16 @@ pub struct Model {
     pub out_at_reset: bool,
     /// So long nobody looks after each command, and after the last word of a write.
     pub sleeps: u64,
+    /// So much longer than it was asked for each pause is.
+    pub oversleeps: u64,
+    /// So much longer than it might each block takes.
+    pub block_ns: u64,
+    /// The controller does not end a reset of its lines.
+    pub lines_hang: bool,
+    /// It keeps the answer to its own CMD12 to itself.
+    pub end_untold: bool,
+    /// The card has extensions, and among them a cache that is on or off.
+    pub cache: Option<bool>,
     /// Writes to registers so far.
     pub writes: usize,
     /// The last command whose answer had an error of the card in it that is not about the wire.
@@ -123,10 +135,15 @@ pub struct Model {
     /// When it takes a command with data again. That is not when it has programmed.
     ready_from: u64,
     pulled_up: bool,
+    /// It takes no command before.
+    quiet_until: u64,
+    /// It never gets out of programming.
+    stuck: bool,
     // The controller.
     regs: [u32; 64],
     status: u32,
-    wedged: bool,
+    /// Its command line, and its data lines.
+    wedged: u32,
     power_at: u64,
     stable_at: u64,
     later: Vec<(u64, u32)>,
@@ -167,6 +184,11 @@ impl Model {
             noisy: false,
             out_at_reset: false,
             sleeps: 0,
+            oversleeps: 0,
+            block_ns: 0,
+            lines_hang: false,
+            end_untold: false,
+            cache: None,
             writes: 0,
             told_at: None,
             // Whoever had the card before us has left it here.
@@ -179,6 +201,8 @@ impl Model {
             busy_until: 0,
             ready_from: 0,
             pulled_up: true,
+            quiet_until: 0,
+            stuck: false,
             // It has left the controller with interrupts on, 1.8 V, and with events.
             regs: core::array::from_fn(|i| match i * 4 {
                 0x28 => 0x0f06,
@@ -187,7 +211,7 @@ impl Model {
                 _ => 0,
             }),
             status: 0x83,
-            wedged: false,
+            wedged: 0,
             power_at: 0,
             stable_at: 0,
             later: Vec::new(),
@@ -201,13 +225,14 @@ impl Model {
         &mut self.regs[at as usize / 4]
     }
 
+    /// Rounded up, so that a clock a hair above a limit is above it here.
     fn card_hz(&mut self) -> u32 {
         let c = *self.reg(0x2c);
         if c & 5 != 5 {
             return 0;
         }
         let n = c >> 8 & 0xff | (c >> 6 & 3) << 8;
-        if n == 0 { self.input_hz } else { self.input_hz / (2 * n) }
+        if n == 0 { self.input_hz } else { self.input_hz.div_ceil(2 * n) }
     }
 
     fn raise(&mut self, after: u64, bits: u32) {
@@ -234,11 +259,13 @@ impl Model {
         }
     }
 
-    /// Two writes to registers within two rounds of a slow clock: the first one is lost.
+    /// Two writes to registers within two rounds of a slow clock: the first one is lost. Here also within the 10 us
+    /// that Linux waits when the clock is off, though nobody says that it needs them.
     fn lost(&mut self, at: u32) {
         let hz = self.card_hz();
+        let apart = if hz == 0 { 10_000 } else { 2_000_000_000 / hz as u64 };
         if let Some((when, reg, old)) = self.last_set {
-            if hz != 0 && hz <= 400_000 && reg != 0x20 && at != 0x20 && self.t - when < 2_000_000_000 / hz as u64 {
+            if hz <= 400_000 && reg != 0x20 && at != 0x20 && self.t - when < apart {
                 self.regs[reg as usize / 4] = old;
                 panic!("the write to {reg:#x} is lost: the next one, to {at:#x}, came {} ns later", self.t - when);
             }
@@ -299,6 +326,7 @@ impl Model {
         let hz = self.card_hz();
         assert!(hz != 0, "a command without a clock");
         assert!(*self.reg(0x28) >> 8 & 0xf == 0xf, "a command without power");
+        assert!(self.t >= self.quiet_until, "a command less than a millisecond after CMD0");
         assert!(self.t - self.power_at > 1_000_000 + 74_000_000_000 / hz as u64, "a command before the card has its supply");
         assert!(*self.reg(0x3c) >> 16 & 8 == 0, "1.8 V");
         let (index, argument) = ((word >> 24 & 0x3f) as u8, *self.reg(8));
@@ -321,7 +349,7 @@ impl Model {
             return;
         }
         if self.has(Fault::Wedged) {
-            self.wedged = true;
+            self.wedged = 3;
         }
         if self.has(Fault::Deselected) {
             self.state = State::Standby;
@@ -407,6 +435,8 @@ impl Model {
         match (index, application, self.state) {
             (0, _, _) => {
                 self.pulled_up = true;
+                // Linux gives it that long. The standard asks for less.
+                self.quiet_until = self.t + 1_000_000;
                 (self.state, self.asked, self.card_lines, self.card_fast, self.told) = (Idle, 0, 1, false, 0);
                 one(0)
             }
@@ -440,7 +470,7 @@ impl Model {
             }
             (9, _, Standby) if addressed => {
                 let size = (self.sectors / 1024 - 1) as u128;
-                let csd = (self.csd_form as u128) << 126 | size << 48 | (self.protected as u128) << 12 | 0xa5;
+                let csd = (self.csd_form as u128) << 126 | 0x0e << 112 | size << 48 | (self.protected as u128) << 12 | 0xa5;
                 let r = csd >> 8;
                 Some([r as u32, (r >> 32) as u32, (r >> 64) as u32, (r >> 96) as u32])
             }
@@ -456,6 +486,9 @@ impl Model {
                 let a = self.card_status();
                 self.stop();
                 self.moving = None;
+                if self.stuck || self.has(Fault::BusyForEver) {
+                    self.busy_until = u64::MAX;
+                }
                 one(a)
             }
             (55, _, Transfer) if addressed => {
@@ -472,8 +505,15 @@ impl Model {
                 one(self.card_status())
             }
             (51, true, Transfer) => {
-                let scr = std::vec![0x02, 0x01 | (self.four_lines as u8) << 2, 0, 0, 0, 0, 0, 0];
+                let scr = std::vec![0x02, 0x01 | (self.four_lines as u8) << 2, 0, (self.cache.is_some() as u8) << 2, 0, 0, 0, 0];
                 self.special(8, scr)
+            }
+            (48, false, Transfer) => {
+                let on = self.cache.expect("CMD48 to a card that has none");
+                assert!(argument >> 31 == 0 && argument >> 26 & 1 == 0);
+                let (function, at, n) = (argument >> 27, (argument >> 9 & 0x1_ffff) as usize, (argument & 0x1ff) as usize + 1);
+                assert!(at % SECTOR + n <= SECTOR, "over the end of a page");
+                self.special(SECTOR, extension(function, on).into_iter().skip(at).take(n).chain(std::iter::repeat(0xff)).take(SECTOR).collect())
             }
             (6, false, Transfer) => {
                 let mut s = std::vec![0u8; 64];
@@ -495,7 +535,7 @@ impl Model {
                 let count = *self.reg(4) >> 16;
                 assert!(*self.reg(4) & 0xfff == 512);
                 assert!(several == (word >> 5 & 1 == 1), "one block or several?");
-                assert!(!several || word >> 2 & 3 == 1, "a transfer of several blocks that nobody ends");
+                assert!(!several || word >> 2 & 3 == to_host as u32, "who ends a transfer of several blocks?");
                 assert!(several || count == 1);
                 assert!((word >> 4 & 1 == 1) == to_host, "the wrong way");
                 assert!(word >> 1 & 1 == 1, "blocks that nobody counts");
@@ -567,9 +607,11 @@ impl Model {
             self.raise(20_000, 1 << 21);
             return;
         }
-        if self.faults.contains(&Fault::DataLate(n)) {
+        if self.faults.contains(&Fault::DataLate(n)) || self.faults.contains(&Fault::DataNever(n)) {
             m.open = false;
-            self.raise(400_000_000, 1 << 20);
+            if self.faults.contains(&Fault::DataLate(n)) {
+                self.raise(400_000_000, 1 << 20);
+            }
             return;
         }
         m.cursor = 0;
@@ -586,10 +628,10 @@ impl Model {
                 s[100] ^= (self.lies.0 && four || self.lies.1 && fast) as u8;
                 self.moving.as_mut().unwrap().buffer = s.to_vec();
             }
-            self.raise(20_000, 1 << 5);
+            self.raise(20_000 + self.block_ns, 1 << 5);
         } else {
             m.buffer = Vec::new();
-            self.raise(2_000, 1 << 4);
+            self.raise(2_000 + self.block_ns, 1 << 4);
         }
     }
 
@@ -611,29 +653,64 @@ impl Model {
         }
         let (several, to_host) = (m.several, m.to_host);
         self.moving = None;
-        if several {
-            let mut a = self.card_status();
-            for f in &self.faults {
-                if let Fault::SaysAtTheEnd(bits) = f {
-                    a |= bits;
-                }
+        let end = self.faults.iter().fold(0, |all, f| if let Fault::SaysAtTheEnd(bits) = f { all | bits } else { all });
+        let busy = if to_host { 0 } else { self.program_ns / 2 };
+        if several && !to_host {
+            // The card waits for the next block, or for a CMD12, and says in the answer to that what was wrong.
+            self.told |= end;
+            if self.has(Fault::BusyForEver) {
+                self.stuck = true;
+                return;
             }
-            if self.has(Fault::EndSpoiled) {
-                a = !0;
-            } else {
+            return self.over(5_000 + busy, 2);
+        }
+        let spoiled = several && self.has(Fault::EndSpoiled);
+        if several {
+            let a = self.card_status() | end;
+            if !spoiled {
                 self.told(a);
             }
-            *self.reg(0x1c) = a;
+            if !self.end_untold {
+                *self.reg(0x1c) = if spoiled { !0 } else { a };
+            }
         }
         self.stop();
         if !to_host && self.has(Fault::BusyForEver) {
             self.busy_until = u64::MAX;
         }
-        let busy = if to_host { 0 } else { self.program_ns / 2 };
-        let spoiled = (several && self.has(Fault::EndSpoiled)) as u32;
-        self.over(5_000 + busy, 2 | spoiled << 24);
+        self.over(5_000 + busy, 2 | (spoiled as u32) << 24);
     }
 }
+
+/// The registers of one of the card's extensions. The first tells where the others are.
+fn extension(function: u32, cache: bool) -> Vec<u8> {
+    let mut r = std::vec![0; 0x800];
+    let mut put = |at: usize, bytes: &[u8]| r[at..at + bytes.len()].copy_from_slice(bytes);
+    match function {
+        0 => {
+            put(2, &[112, 0, 2]);
+            // Power management comes first, with two sets of registers.
+            put(16, &[1, 0]);
+            put(16 + 40, &[72, 0, 2, 0]);
+            put(16 + 44, &(1u32 << 18).to_le_bytes());
+            put(16 + 48, &(1u32 << 18 | 0x200).to_le_bytes());
+            put(72, &[2, 0]);
+            put(72 + 40, &[0, 0, 1, 0]);
+            put(72 + 44, &(PERFORMANCE.0 << 18 | PERFORMANCE.1).to_le_bytes());
+        }
+        n if n == PERFORMANCE.0 => {
+            let at = PERFORMANCE.1 as usize;
+            // It has a cache, and all around the switch says something else than the switch.
+            put(at, &[1, 1, 3, 0, 1, 0, 31]);
+            put(at + 257, &[1 - cache as u8, 3 * (1 - cache as u8), 0, cache as u8 | 0xfe, 0, 1 - cache as u8]);
+        }
+        _ => {}
+    }
+    r
+}
+
+/// The number of the function, and where its registers begin.
+const PERFORMANCE: (u32, u32) = (5, 0x400);
 
 impl Regs for Model {
     fn get(&mut self, at: u32) -> u32 {
@@ -655,7 +732,7 @@ impl Regs for Model {
             0x24 => {
                 let commanding = self.later.iter().any(|(_, b)| b & 0x000f_0001 != 0) as u32;
                 let stuck = self.has(Fault::Silence) as u32;
-                (commanding | stuck) | self.wedged as u32 * 3 | (self.moving.is_some() as u32) << 1
+                (commanding | stuck) | self.wedged | (self.moving.is_some() as u32) << 1
             }
             0x30 => self.status,
             0x2c => *self.reg(at) & !((self.t < self.stable_at) as u32 * 2),
@@ -688,7 +765,7 @@ impl Regs for Model {
                 let divider = 0xffc0;
                 if value & 1 << 24 != 0 {
                     self.regs = [0; 64];
-                    (self.status, self.moving, self.wedged) = (0, None, false);
+                    (self.status, self.moving, self.wedged) = (0, None, 0);
                     self.later.clear();
                     *self.reg(0x2c) = if self.reset_hangs { 1 << 24 } else { 0 };
                     if self.tells && self.present {
@@ -697,14 +774,25 @@ impl Regs for Model {
                     return;
                 }
                 assert!(before & 4 == 0 || before & divider == value & divider, "the clock changes while the card has it");
-                if value & 3 << 25 != 0 {
-                    assert!(value & 3 << 25 == 3 << 25);
-                    (self.moving, self.wedged) = (None, false);
-                    self.later.clear();
-                    if core::mem::replace(&mut self.out_at_reset, false) {
-                        self.moved();
+                let lines = value >> 25 & 3;
+                if lines != 0 && self.lines_hang {
+                    *self.reg(0x2c) = value;
+                    return;
+                }
+                // Both at once do nothing in QEMU up to 11.0.0, which says that they have.
+                if matches!(lines, 1 | 2) {
+                    let mine = if lines == 1 { 0x000f_0001 } else { 0xfff0_ff3e };
+                    self.later.iter_mut().for_each(|(_, bits)| *bits &= !mine);
+                    self.later.retain(|(_, bits)| *bits != 0);
+                    self.wedged &= !lines;
+                    if lines == 1 {
+                        self.faults.retain(|f| *f != Fault::Silence);
+                    } else {
+                        self.moving = None;
+                        if core::mem::replace(&mut self.out_at_reset, false) {
+                            self.moved();
+                        }
                     }
-                    self.faults.retain(|f| *f != Fault::Silence);
                 }
                 let stable = if value & 1 != 0 { 2 } else { 0 };
                 if value & 1 == 1 && (before & 1 == 0 || before & divider != value & divider) {
@@ -727,6 +815,7 @@ impl Regs for Model {
             }
             0x28 => {
                 if value >> 8 & 1 == 1 && *self.reg(at) >> 8 & 1 == 0 {
+                    assert!(*self.reg(at) >> 9 & 7 == 7, "the power comes on before its voltage is chosen");
                     self.power_at = self.t;
                 }
                 *self.reg(at) = value;
@@ -743,6 +832,6 @@ impl Regs for Model {
     }
 
     fn pause(&mut self, ns: u64) {
-        self.t += ns;
+        self.t += ns + self.oversleeps;
     }
 }
