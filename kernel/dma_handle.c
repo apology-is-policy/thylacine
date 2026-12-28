@@ -370,21 +370,26 @@ struct KObj_DMA *kobj_dma_create_funded(size_t size, bool gpu_bo, int *err) {
         : dma_create_body(size, KOBJ_DMA_WEAVE_MAX_SIZE, DMA_SUBTYPE_WEAVE, true, err);
 }
 
-bool kobj_dma_enter_pool(struct KObj_DMA *k) {
-    // Every block of an object is in the pool or none is, and one that is stays there. A block that
-    // names no account yet is a voucher's, in the call that allocates it (kobj_dma_spend): its pages
-    // are in the pool with the voucher.
-    u32 *const flags = &k->blk[0].pages->flags;
-    const u32 had = __atomic_load_n(flags, __ATOMIC_RELAXED);
-    if ((had & PG_USER) || !(had & PG_SPONSORED)) return true;
-    const u32 pages = (u32)kobj_dma_plan_pages(k->size);
-    // Refused: unless another program's claim has taken it in meanwhile, with the last of the room.
-    if (!capacity_charge_in_turns(pages)) return (__atomic_load_n(flags, __ATOMIC_RELAXED) & PG_USER) != 0u;
+// Whether k's blocks are in the pool, which they enter when it has the room now. All of them are in
+// it or none is, and what is in it stays there. A block that names no account yet is a voucher's, in
+// the call that allocates it (kobj_dma_spend): its pages are in the pool with the voucher. Charged and
+// marked in one hold of the lock, so of two claims one pays.
+static bool dma_pooled(struct KObj_DMA *k, u32 pages) {
     irq_state_t irq = account_tree_lock();
-    const bool first = !(__atomic_load_n(flags, __ATOMIC_RELAXED) & PG_USER);
-    for (u32 i = 0; first && i < k->nblk; i++) account_block_pooled_locked(k->blk[i].pages);
+    const u32 had = __atomic_load_n(&k->blk[0].pages->flags, __ATOMIC_RELAXED);
+    const bool in = (had & PG_USER) || !(had & PG_SPONSORED);
+    const bool enters = !in && capacity_charge_now(pages);
+    for (u32 i = 0; enters && i < k->nblk; i++) account_block_pooled_locked(k->blk[i].pages);
     account_tree_unlock(irq);
-    if (!first) capacity_uncharge(pages);    // another program's claim came before this one
+    return in || enters;
+}
+
+bool kobj_dma_enter_pool(struct KObj_DMA *k) {
+    const u32 pages = (u32)kobj_dma_plan_pages(k->size);
+    while (!dma_pooled(k, pages)) {
+        // With nothing left to reclaim, another claim can have taken it in meanwhile.
+        if (!capacity_reclaim_in_turn(pages)) return dma_pooled(k, pages);
+    }
     return true;
 }
 

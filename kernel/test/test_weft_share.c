@@ -2051,9 +2051,9 @@ static u32 reserve_reclaim(u32 npages) {
     return gives;
 }
 // One more claim of the same buffer, that comes while the first looks for room: from inside the
-// first's reclaim. It takes half of what that gives, or all of it.
+// first's reclaim. It takes half of what that gives, or all of it, which the first may hear of or not.
 static struct KObj_DMA *g_reserve_beside;
-static bool g_reserve_beside_in;
+static bool g_reserve_beside_in, g_reserve_beside_tells;
 static u32 reserve_beside(u32 npages) {
     (void)npages;
     struct KObj_DMA *k = g_reserve_beside;
@@ -2063,26 +2063,28 @@ static u32 reserve_beside(u32 npages) {
     if (!k) return 0;
     capacity_pool_unpark_for_test(gives);
     g_reserve_beside_in = kobj_dma_enter_pool(k);
-    return gives;
+    return g_reserve_beside_tells ? gives : 0u;
 }
 // A weave of two blocks enters the pool whole, and once: beside another claim, with room for both
 // charges for a moment, or for one. A buffer whose voucher is still to be spent is there already.
 static const char *enters_the_pool_once(u32 *parked) {
     const u64 size = SKEIN_BLOCK + PAGE_SIZE;
     const u32 plan = (u32)kobj_dma_plan_pages(size);
-    for (u32 leg = 0; leg < 4u; leg++) {                 // alone; beside, room for two; for one; a voucher's
+    enum { ALONE, FOR_TWO, FOR_ONE, FOR_ONE_UNTOLD, VOUCHER, LEGS };
+    for (u32 leg = 0; leg < LEGS; leg++) {
         const u32 pool = capacity_pool_charged();
         const u64 outside = account_unpooled();
         int err = 0;
-        struct KObj_DMA *k = leg == 3u ? kobj_dma_create_funded(size, false, &err) : kobj_dma_create_weave(size, &err);
+        struct KObj_DMA *k = leg == VOUCHER ? kobj_dma_create_funded(size, false, &err) : kobj_dma_create_weave(size, &err);
         if (!k) return "two blocks";
         const u64 out = account_unpooled() - outside;
-        const u32 room = leg == 0u ? plan : 0u;
+        const u32 room = leg == ALONE ? plan : 0u;
         *parked = capacity_pool_pages() - capacity_pool_charged() - room;
-        const u32 gives = leg == 1u ? 2u * plan : leg == 2u ? plan : 0u;
+        const u32 gives = leg == FOR_TWO ? 2u * plan : leg == FOR_ONE || leg == FOR_ONE_UNTOLD ? plan : 0u;
         capacity_pool_park_for_test(*parked);
         g_reserve_beside = gives ? k : NULL;
         g_reserve_beside_in = false;
+        g_reserve_beside_tells = leg != FOR_ONE_UNTOLD;
         g_reserve_gives = gives;
         *parked -= gives;
         const u32 before = capacity_pool_charged() - gives;
@@ -2096,12 +2098,12 @@ static const char *enters_the_pool_once(u32 *parked) {
         const bool back = capacity_pool_charged() == before && account_unpooled() == outside;
         capacity_pool_unpark_for_test(*parked);
         *parked = 0;
-        if (out != (leg == 3u ? 0u : plan)) return "(premise) outside the pool, but for a voucher's";
+        if (out != (leg == VOUCHER ? 0u : plan)) return "(premise) outside the pool, but for a voucher's";
         if (gives && !beside) return "(premise) another claim came first";
         if (!in) return "it is in the pool, whoever took it in";
-        if (took != (leg == 3u ? 0u : plan) || left != 0u) return "with all its blocks, and once";
-        if (leg != 3u && (!back || capacity_pool_charged() != pool)) return "and all of it comes back";
-        if (leg == 3u && (account_unpooled() != outside || capacity_pool_charged() != pool))
+        if (took != (leg == VOUCHER ? 0u : plan) || left != 0u) return "with all its blocks, and once";
+        if (leg != VOUCHER && (!back || capacity_pool_charged() != pool)) return "and all of it comes back";
+        if (leg == VOUCHER && (account_unpooled() != outside || capacity_pool_charged() != pool))
             return "a voucher's block that no account holds is not charged again";
     }
     return NULL;

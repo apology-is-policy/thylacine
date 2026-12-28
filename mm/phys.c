@@ -314,7 +314,7 @@ struct pressure *capacity_pressure(void) { return &g_user_pool_pressure; }
 
 // Refuses a non-exempt charge that would take the pool past its size, counts
 // every charge that proceeds. Returns false having changed nothing.
-static bool pool_charge(u32 npages, bool exempt) {
+static bool pool_take(u32 npages, bool exempt) {
     u32 pool = g_user_pool_pages;
     u64 cur  = __atomic_load_n(&g_user_pool_charged, __ATOMIC_RELAXED);
     for (;;) {
@@ -323,10 +323,14 @@ static bool pool_charge(u32 npages, bool exempt) {
         if (__atomic_compare_exchange_n(&g_user_pool_charged, &cur, cur + npages,
                                         true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
             pressure_rose(&g_user_pool_pressure, cur + npages);
-            pressure_deliver();
             return true;
         }
     }
+}
+static bool pool_charge(u32 npages, bool exempt) {
+    const bool room = pool_take(npages, exempt);
+    if (room) pressure_deliver();
+    return room;
 }
 
 // Whether that would succeed now.
@@ -482,22 +486,24 @@ void capacity_uncharge(u32 npages) {
     pool_uncharge(npages);
 }
 
-// A step of the reclaim for a caller that holds no lock. There are as many steps as the caches are
-// large, so it offers the CPU after each. False when nothing was left, or the thread is to die.
-static bool reclaim_in_turn(u32 want) {
-    return capacity_reclaim(want) != 0 && !sched_loop_pause(SCHED_LOOP_STRIDE - 1u);
+bool capacity_charge_now(u32 npages) {
+    return pool_take(npages, false);
+}
+
+bool capacity_reclaim_in_turn(u32 npages) {
+    return capacity_reclaim(pool_shortfall(npages)) != 0 && !sched_loop_pause(SCHED_LOOP_STRIDE - 1u);
 }
 
 bool capacity_charge_in_turns(u32 npages) {
     while (!pool_charge(npages, false)) {
-        if (!reclaim_in_turn(pool_shortfall(npages))) return false;
+        if (!capacity_reclaim_in_turn(npages)) return false;
     }
     return true;
 }
 
 bool capacity_within_size(void) {
     while (capacity_pool_charged() > g_user_pool_pages) {
-        if (!reclaim_in_turn(pool_shortfall(0))) return false;
+        if (!capacity_reclaim_in_turn(0)) return false;
     }
     return true;
 }
