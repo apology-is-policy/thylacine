@@ -183,7 +183,7 @@ void test_devmem_who_learns_where_a_surface_lies(void) {
         const s64 list = sys_dma_segments_for_proc(p, h, AT, 64);
         const bool by_list = k->aside;
         const s64 map = sys_dma_map_for_proc(p, h, AT, VMA_PROT_RW);
-        const bool by_map = k->aside, there = burrow_unmap(p, AT, PAGE_SIZE) == 0;
+        const bool by_map = k->aside, there = sys_burrow_detach_for_proc(p, AT, PAGE_SIZE) == 0;
         drop(p);
         kobj_dma_unref(k);
         if (list != -1 || by_list != learns) wrong = learns ? "the list does not tell an address" : "the list tells a surface's address";
