@@ -213,11 +213,13 @@ impl Seat {
         self.phase == 0 && (ep::call(ep::STATUS, &mut m).is_err()
             || (m.phase, m.generation) != (self.phase, self.generation))
     }
-    fn deliver(&mut self, input: &mut Input, event: RawInputEvent, lost: &mut bool) {
+    fn deliver(&mut self, input: &mut Input, mut event: RawInputEvent, lost: &mut bool) {
         #[cfg(feature = "test-mode")]
         if event.etype == EV_KEY && event.code == intake::test::BLIND_KEY && event.value == 1 { self.test_blind = true; }
         if event.etype == EV_KEY && (event.code as usize) < input.held.len() {
-            input.held[event.code as usize] = event.value != 0;
+            let held = &mut input.held[event.code as usize];
+            if input.keyboard { event.value = keymap::key_value(event.value, *held); }
+            *held = event.value != 0;
         }
         if input.keyboard && event.etype == EV_KEY && event.code < 256 {
             self.mods.update(event.code, event.value != 0);

@@ -577,6 +577,181 @@ void test_image_reclaim_counts_what_it_closes(void) {
     TEST_EXPECT_EQ(image_cache_live_count_for_test(), 0, "both entries gone");
 }
 
+// A file that lost a name: its idle images go at once, one in use with its last user, and no
+// other file's do, neither then nor when that last user lets go.
+void test_image_a_lost_name_lets_the_file_go(void) {
+    keep_reset();
+    struct Spoor *fd = mk_spoor_keep(0xF020, 1), *other = mk_spoor_keep(0xF021, 1);
+    TEST_ASSERT(fd != NULL && other != NULL, "two open files");
+    bool mapped = map_once(fd, 0) && map_once(fd, PAGE_SIZE) && map_once(other, 0);
+    spoor_ref(fd);
+    struct Burrow *used = image_lookup_or_create(fd, 2 * PAGE_SIZE, PAGE_SIZE, /*exec=*/false,
+                                                 BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
+    if (!used) spoor_clunk(fd);
+    spoor_clunk(fd);
+
+    image_cache_name_gone('K', 1, 0xF020);              // the same number on another device
+    image_cache_name_gone('J', 0, 0xF020);              // and of another kind
+    int before = image_cache_live_count_for_test();
+    image_cache_name_gone('K', 0, 0xF020);
+    int after = image_cache_live_count_for_test();
+    u32 closed_in_use = g_image_keep_closes;
+    int refs = used ? burrow_handle_count(used) : -1;
+    if (used) burrow_unref(used);                        // its last user
+    int idle = image_cache_live_count_for_test();
+    u32 closed = g_image_keep_closes;
+    u64 made = image_cache_creates_for_test();
+    bool again = map_once(other, 0);
+    made = image_cache_creates_for_test() - made;
+    spoor_clunk(other);
+    int left = image_cache_evict_idle_for_test();
+
+    TEST_ASSERT(mapped && used != NULL && again, "three idle images and one in use");
+    TEST_EXPECT_EQ(before, 4, "control: another file's name is none of theirs");
+    TEST_EXPECT_EQ(after, 2, "the file's two idle images are gone");
+    TEST_EXPECT_EQ((u64)closed_in_use, 0ull, "the one in use has the file open");
+    TEST_EXPECT_EQ(refs, 2, "and is an entry still");
+    TEST_EXPECT_EQ(idle, 1, "it goes with its last user");
+    TEST_EXPECT_EQ((u64)closed, 1ull, "and the file is closed");
+    TEST_EXPECT_EQ(made, 0ull, "the other file's image is the one that stays");
+    TEST_EXPECT_EQ(left, 1, "and the only one");
+}
+
+// The images of a file leave a few at a time, and all of them.
+void test_image_a_lost_name_takes_every_window(void) {
+    enum { WINDOWS = 20 };
+    keep_reset();
+    struct Spoor *fd = mk_spoor_keep(0xF060, 1);
+    TEST_ASSERT(fd != NULL, "an open file");
+    bool mapped = true;
+    for (u32 i = 0; i < WINDOWS; i++) mapped = map_once(fd, (u64)i * PAGE_SIZE) && mapped;
+    spoor_clunk(fd);
+    int before = image_cache_live_count_for_test();
+    image_cache_name_gone('K', 0, 0xF060);
+    int after = image_cache_live_count_for_test();
+    u32 closed = g_image_keep_closes;
+    (void)image_cache_evict_idle_for_test();
+
+    TEST_ASSERT(mapped, "mapped through many windows");
+    TEST_EXPECT_EQ(before, (int)WINDOWS, "each an idle image");
+    TEST_EXPECT_EQ(after, 0, "none is left");
+    TEST_EXPECT_EQ((u64)closed, 1ull, "and the file is closed");
+}
+
+// The name goes on one CPU and the last user on another. Each looks at what the other did in the
+// hold in which it does its own part, so in every order one of them lets the image go, and one alone.
+static struct Burrow   *g_meet;
+static enum burrow_hold g_meet_at;
+static void meet(const struct Burrow *v, enum burrow_hold at) {
+    (void)v;
+    if (at != g_meet_at) return;
+    burrow_hold_hook_for_test(NULL, NULL);
+    if (at == BURROW_AFTER_DROP) image_cache_name_gone('K', 0, 0xF050);
+    else                         burrow_unref(g_meet);
+}
+void test_image_a_lost_name_meets_the_last_drop(void) {
+    bool made = true, idle[3] = { false, true, true };
+    int  live[3] = { -1, -1, -1 };
+    u32  closed[3] = { 0, 0, 0 };
+    for (u32 at = BURROW_BEFORE_MARK; at <= BURROW_AFTER_DROP; at++) {
+        keep_reset();
+        struct Spoor *fd = mk_spoor_keep(0xF050, 1);
+        g_meet = fd ? image_lookup_or_create(fd, 0, PAGE_SIZE, /*exec=*/false, BURROW_FILE_LIMIT_UNKNOWN, NULL, false) : NULL;
+        if (!g_meet) {
+            spoor_clunk(fd);
+            made = false;
+            break;
+        }
+        g_meet_at = (enum burrow_hold)at;
+        burrow_hold_hook_for_test(g_meet, meet);
+        if (at == BURROW_AFTER_DROP) burrow_unref(g_meet);
+        else                         idle[at] = burrow_lose_name(g_meet);
+        burrow_hold_hook_for_test(NULL, NULL);
+        live[at]   = image_cache_live_count_for_test();
+        closed[at] = g_image_keep_closes;
+    }
+    keep_reset();
+
+    TEST_ASSERT(made, "an image in use, three times");
+    TEST_ASSERT(idle[BURROW_BEFORE_MARK], "the user went first: the mark finds the image idle");
+    TEST_EXPECT_EQ(live[BURROW_BEFORE_MARK], 1, "which is for the one that marks to let go");
+    TEST_ASSERT(!idle[BURROW_AFTER_MARK], "the mark went first: it found the image in use");
+    TEST_EXPECT_EQ(live[BURROW_AFTER_MARK], 0, "and the user, who sees the mark, lets it go");
+    TEST_EXPECT_EQ((u64)closed[BURROW_AFTER_MARK], 1ull, "with its file");
+    TEST_EXPECT_EQ(live[BURROW_AFTER_DROP], 0, "a user who saw no mark leaves it to the name");
+    TEST_EXPECT_EQ((u64)closed[BURROW_AFTER_DROP], 1ull, "and the file is closed once");
+}
+
+// The number of a file that was removed can be another's while an image of the old one is in use.
+// The old one's last user takes none of the new one's images, nor marks them.
+void test_image_a_lost_names_number_is_anothers(void) {
+    keep_reset();
+    struct Spoor *fd[2] = { mk_spoor_keep(0xF040, 1), mk_spoor_keep(0xF040, 2) };
+    TEST_ASSERT(fd[0] != NULL && fd[1] != NULL, "two files of one number, one after the other");
+    struct Burrow *used[2] = { NULL, NULL };
+    bool mapped = true;
+    for (u32 i = 0; i < 2; i++) {
+        spoor_ref(fd[i]);
+        used[i] = image_lookup_or_create(fd[i], 0, PAGE_SIZE, /*exec=*/false, BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
+        if (!used[i]) spoor_clunk(fd[i]);
+        if (i == 0) image_cache_name_gone('K', 0, 0xF040);
+        else        mapped = map_once(fd[1], PAGE_SIZE);
+        spoor_clunk(fd[i]);
+    }
+    int live0 = image_cache_live_count_for_test();
+    if (used[0]) burrow_unref(used[0]);
+    int live1 = image_cache_live_count_for_test();
+    if (used[1]) burrow_unref(used[1]);
+    int live2 = image_cache_live_count_for_test();
+    u32 closed = g_image_keep_closes;
+    int left = image_cache_evict_idle_for_test();
+
+    TEST_ASSERT(mapped && used[0] != NULL && used[1] != NULL && used[0] != used[1], "an image each, and an idle one of the new file");
+    TEST_EXPECT_EQ(live0, 3, "all of them entries");
+    TEST_EXPECT_EQ(live1, 2, "the old file's goes with its last user, alone");
+    TEST_EXPECT_EQ(live2, 2, "the new file's stay when nobody uses them");
+    TEST_EXPECT_EQ((u64)closed, 1ull, "one file was closed");
+    TEST_EXPECT_EQ(left, 2, "until they are evicted");
+}
+
+// A file can have another name. An image in use that lost one serves whoever maps the file
+// by the other, and goes with the last of them; the image that comes after it stays.
+void test_image_a_lost_name_and_another(void) {
+    keep_reset();
+    struct Spoor *fd = mk_spoor_keep(0xF030, 1);
+    TEST_ASSERT(fd != NULL, "an open file");
+    struct Burrow *used[2] = { NULL, NULL };
+    u64 made[3];
+    for (u32 i = 0; i < 2; i++) {
+        spoor_ref(fd);
+        used[i] = image_lookup_or_create(fd, 0, PAGE_SIZE, /*exec=*/false, BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
+        if (!used[i]) spoor_clunk(fd);
+        if (i == 0) { image_cache_name_gone('K', 0, 0xF030); image_cache_name_gone('K', 0, 0xF030); }
+    }
+    bool one = used[0] != NULL && used[0] == used[1];
+    if (used[0]) burrow_unref(used[0]);
+    int  live0 = image_cache_live_count_for_test();
+    if (used[1]) burrow_unref(used[1]);
+    int  live1 = image_cache_live_count_for_test();
+    made[0] = image_cache_creates_for_test();
+    bool mapped = map_once(fd, 0);
+    made[1] = image_cache_creates_for_test();
+    mapped = map_once(fd, 0) && mapped;
+    made[2] = image_cache_creates_for_test();
+    int  live2 = image_cache_live_count_for_test();
+    spoor_clunk(fd);
+    int  left = image_cache_evict_idle_for_test();
+
+    TEST_ASSERT(one, "the second mapper has the image of the first");
+    TEST_EXPECT_EQ(live0, 1, "one of its two users is left");
+    TEST_EXPECT_EQ(live1, 0, "it goes with the last");
+    TEST_ASSERT(mapped, "the file is mapped again, twice");
+    TEST_EXPECT_EQ(made[1] - made[0], 1ull, "by a new image");
+    TEST_EXPECT_EQ(made[2] - made[1], 0ull, "and by that one again");
+    TEST_EXPECT_EQ(live2, 1, "which stays");
+    TEST_EXPECT_EQ(left, 1, "until it is evicted");
+}
+
 // The reclaim for one session evicts only that device's idle entries.
 void test_image_reclaim_dev_takes_only_its_idle(void) {
     image_cache_evict_idle_for_test();

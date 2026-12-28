@@ -1261,6 +1261,17 @@ original owners and schedules a full repaint. Failure leaves authorization close
 owner death, stale generation, timeout or failed device completion cannot become
 a successful graphical grant.
 
+A press of a key that is down already is handed on as a repeat, the value 2
+(`keymap::key_value`, which `Seat::deliver` asks with what `held` says, for a keyboard).
+QEMU's keyboard has no word for a repeat: each one of the host's came as a press. The
+kernel takes the text of a press alone, so an Enter that is held gives the trusted screen
+one Enter, and does not close the panel that comes after it (`ls-graphical-sak`, and the
+kernel's `cons.graphical_seat_gate` for a value 2 that has text); a Backspace held at a
+passphrase takes back one letter. The compositor acts on a chord's press alone, so
+Super+Shift+Q held closes one tile ([[sub-tapestryd]]; `ls-halcyon-login-close`). A
+program has the repeats as such, and a letter that is held types with each (`ls-gfx`).
+After an overrun `held` says up for a key that is down, and its next repeat is a press.
+
 A failed seat is recoverable. The kernel has already cancelled the grant and
 scrubbed the key queue, so Lictor shows the failure notice for 1.5 s, waits
 for every key to come up, restores scanout 0 as the ordinary return does

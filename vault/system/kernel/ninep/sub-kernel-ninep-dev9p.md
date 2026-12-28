@@ -15,7 +15,7 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: [docs/LARDER-DESIGN.md, docs/FID-LIFECYCLE-DESIGN.md, docs/POUNCE-DESIGN.md]
 created: 2026-07-31
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 ## An op refused for want of room goes out once more (vote 214, 2026-12-22)
 
@@ -685,6 +685,13 @@ DOWNGRADE the parent dirs, and drop the touched (dir,name) bindings.
 Errors latch `fid_suspect` on the borrowed dir privs. Neither allocates a
 transient fid (borrow-only — the create-path leak class structurally
 absent).
+Each then tells the image cache that the victim lost a name (`image_cache_name_gone`, 2026-12-28, [[sub-kernel-image]]):
+an image keeps its file open, and a server keeps the bytes of an open file. The call (`name_gone`) comes after the
+server's yes, and also when the caller is dying and took no answer, since the server may have done it. After a
+refusal it does not come. It may close files, so it can sleep, and it holds no lock. A victim
+that the dentry cache does not know has no `qid_path` here, and its images stay until their turn.
+Witnesses: `dev9p.a_removed_files_image_goes` (the fids of an idle image go to the server with the unlink, and those of
+a rename's victim), `dev9p.a_removed_programs_last_mapping`, `dev9p.a_killed_removal_lets_the_image_go`.
 
 **Both now report WHY they failed** (#80): local argument rejects answer
 `-T_E_INVAL`; the server's verdict passes through `dev9p_wire_errno` and
@@ -939,9 +946,10 @@ leaf, taken under an open's `wb_lock` at a refusal and with no lock held
 elsewhere ([[lock-dev9p-wb-priv]]).
 
 **A file's name** (votes M31, M33, 2026-11-18). Stratum's qid.path is the
-inode number alone: it frees the number at the last unlink, while opens of the
-file stand (their fids then answer `ESTALE`), and gives it to the next file
-created. So write-behind names a file by number and generation, as Linux's NFS
+inode number alone. It frees the number when the last name is gone and no fid has the
+file open (until its b4d5301a of 2026-12-22 at the last unlink, open or not), and gives it to the next file
+created. A fid that only walked to the file, or serves a cached open, holds nothing there and then answers
+`ESTALE`. So write-behind names a file by number and generation, as Linux's NFS
 client names a file by a handle that carries the generation: `struct
 dev9p_fkey` (`path`, `gen`, `has_gen`). Every registry entry, pin and lost-run
 record carries the name, and `wb_same` compares two: the same number, and the

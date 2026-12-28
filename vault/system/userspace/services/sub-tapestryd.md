@@ -2824,7 +2824,9 @@ audit-close restructure: `Comp.menu_swallow_btn` is GONE, replaced by
 retired, live-routes only when unrecorded. `chord_down` widened to
 `[u64; KEYCODE_SPAN/64]` (was `[u64;4]` & 0xff -- aliased codes >= 256).
 `ptr_btn`'s click-away marks `OWNER_SWALLOWED` AFTER `menu_dismiss` (the old
-order let retire's arm clear the record -> the release leaked).
+order let retire's arm clear the record -> the release leaked). A repeat (value
+2) never runs a chord; which event is one is judged below, at the seat, for a
+keyboard that says "down" again ([[sub-lictor]]).
 
 **COMPOSITOR-OWNED DISMISS** = `retire`'s menu arm (unplace first,
 `menu N dismissed (<reason>)`, `menu_heal` at the tail -- *since 2026-09-16

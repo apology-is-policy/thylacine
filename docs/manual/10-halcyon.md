@@ -14,7 +14,8 @@ and is drawn as a block of its own, and a full-screen program such as the
 The session is driven mainly from the keyboard. Chords, which are key
 combinations held with the Super key (the key with the Windows logo on most PC
 keyboards), split the display, move the focus between tiles, zoom a tile,
-switch workspaces, and open the key reference and the theme picker. The mouse
+switch workspaces, and open the key reference and the theme picker. A chord
+acts once each time it is pressed, however long the keys are held. The mouse
 focuses tiles, resizes them by their dividers, opens menus on tile headers and
 on the objects a program prints, and presses the controls on the rails, the
 two bars along the top and bottom of the display.

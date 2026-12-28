@@ -145,8 +145,33 @@ key "ret"
 lc_expect "corvus: imperium: DECLINED at the prompt" "operator cancellation"
 after 1000
 witness cancelled
+# Enter held down is one Enter. With nothing typed it declines, and the panel that says so
+# comes up while the key still repeats: the repeats must not close it unread. Corvus prints
+# its line when that panel closes, which it does by itself after ten seconds, so the second
+# Enter has to bring the line well before that.
+type "imperium chown\n"
+after 1200
+key "ctrl+alt+f10"
+after 1000
+key "ret*12"
+lc_within 4 {
+    -ex "corvus: imperium: DECLINED at the prompt (empty key)" { lc_fail "the held Enter closed the panel after its own" }
+    -re {EXTINCTION:} { lc_extinction_fail "a held Enter" }
+    timeout {}
+    eof { lc_fail "EOF (a held Enter)" }
+}
+capture declined
+key "ret"
+lc_within 3 {
+    -ex "corvus: imperium: DECLINED at the prompt (empty key)" { lc_pass "Enter held down is one Enter, and the panel after it stays" }
+    -re {EXTINCTION:} { lc_extinction_fail "the panel after a held Enter" }
+    timeout { lc_fail "the panel was not up: a second Enter did not close it" }
+    eof { lc_fail "EOF (the panel after a held Enter)" }
+}
+after 1000
+witness held
 capture final
-# Each of the four episodes above must have closed through its restore. A seat
+# Each of the five episodes above must have closed through its restore. A seat
 # that fails at the restore cancels the episode's grant and then recovers by
 # itself, and the chords after it work, so nothing above would notice it.
 log_file
@@ -156,8 +181,8 @@ set seen [read $fh]
 close $fh
 if {[regexp {lictor: seat failed: [^\r\n]*} $seen hit]} { lc_fail "a trusted episode failed: $hit" }
 set closed [regexp -all {lictor: episode closed: frame rebound generation=[0-9]+} $seen]
-if {$closed != 4} { lc_fail "$closed of the 4 trusted episodes closed with the compositor's frame rebound" }
-lc_pass "all four trusted episodes closed through their restore, the compositor's frame rebound, and the seat never failed"
+if {$closed != 5} { lc_fail "$closed of the 5 trusted episodes closed with the compositor's frame rebound" }
+lc_pass "all five trusted episodes closed through their restore, the compositor's frame rebound, and the seat never failed"
 # Test builds start the GPU wire fence sequence just short of its rewind point
 # (usr/lictor/src/fence.rs), so a session that reached the desktop has crossed
 # a REAL rewind against the real device, and every present, takeover and
@@ -168,5 +193,5 @@ if {[catch {exec grep -a -q {lictor: gpu fence sequence rewound at [0-9]* (devic
 }
 lc_pass "the wire fence sequence rewound while the device was idle, and the scenario ran on the rewound ids"
 catch {file delete -force $transcript}
-lc_pass "graphical SAK: empty, confer, real DAC authority, abdicate, wrong key, cancel"
+lc_pass "graphical SAK: empty, confer, real DAC authority, abdicate, wrong key, cancel, a held Enter"
 lc_quit

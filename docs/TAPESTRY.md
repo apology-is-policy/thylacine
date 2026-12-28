@@ -1284,7 +1284,8 @@ Super is held every non-modifier key is compositor input — bound chords
 act, unbound ones drop, none reaches a surface (the WHOLE plane is
 reserved, so no client can come to depend on a Super combo); a
 swallowed press swallows its release/repeats even if Super lifted
-first, and a key pressed before Super keeps flowing. The baked
+first, so a chord that is held acts once, and a key pressed before
+Super keeps flowing. The baked
 i3-flavored table (compositor policy, a halcyon.rc concern eventually,
 like the keymap): Super+arrows = spatial focus, +Shift+arrows = move,
 h/v = split, f = zoom toggle, t/s = tabbed/stacked, e = split-toggle,
