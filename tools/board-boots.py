@@ -54,7 +54,8 @@ TREE = 0xBFC00000                       # near the end of RAM, away from what QE
 PI_IMAGE = 0x80000
 PI_TREE = 0x2E000000
 KEPT = struct.Struct("<8sIIQ16384s")
-ENDS = re.compile(r"^EXTINCTION: .*|^Thylacine boot OK|^power: (?:switching off|restarting)$", re.M)
+ENDS = re.compile(r"^EXTINCTION: .*|^Thylacine boot OK", re.M)
+OFF = re.compile(ENDS.pattern + "|^power: (?:switching off|restarting)$", re.M)     # the kernel's own tests print it too
 WENT = r"EXTINCTION: joey: bin/joey not found|Thylacine boot OK"
 
 
@@ -458,6 +459,7 @@ def boot(name: str, base: bytes, at: dict[str, int], work: pathlib.Path, seconds
          generator: bool, ends_as: str) -> tuple[list[str], str]:
     """What is wrong with this boot, and the last line it printed."""
     case = CASES[name]
+    ends = OFF if ends_as else ENDS
     work.mkdir()
     (work / "tree").write_bytes(case.blob(base, generator))
     more = ["-S", "-device", f"loader,file={work / 'tree'},addr={case.tree:#x},force-raw=on"]
@@ -485,7 +487,7 @@ def boot(name: str, base: bytes, at: dict[str, int], work: pathlib.Path, seconds
                 said.add(record)
                 serial = (work / case.wire).read_text(errors="replace").replace("\r", "")
                 now = (serial, record)
-                quiet = quiet + 1 if stop or (ENDS.search(serial or said.text()) and was == now) else 0
+                quiet = quiet + 1 if stop or (ends.search(serial or said.text()) and was == now) else 0
                 was = now
             said.add(record, last=True)
             wrong = said.wrong
@@ -512,7 +514,7 @@ def boot(name: str, base: bytes, at: dict[str, int], work: pathlib.Path, seconds
         pattern = {WENT: went, GENERATOR: GENERATOR + "OK$"}.get(want) or (want if isinstance(want, re.Pattern) else re.escape(want))
         if not any(re.match(pattern, line) for line in lines):
             bad.append(f"it does not say {want.pattern if isinstance(want, re.Pattern) else went if want is WENT else want!r}")
-    if WENT in case.says and (other := [line for line in lines if ENDS.match(line) and not re.match(went, line)]):
+    if WENT in case.says and (other := [line for line in lines if ends.match(line) and not re.match(went, line)]):
         bad.append(f"it ends otherwise: {other[0]!r}")
     if case.pi and (other := (work / OTHER_WIRE[case.wire]).read_bytes()):
         bad.append(f"{OTHER_WIRE[case.wire]}, which is not its console, has {len(other)} characters")
@@ -528,8 +530,8 @@ def boot(name: str, base: bytes, at: dict[str, int], work: pathlib.Path, seconds
             kept = kept.partition("\n")[2]
         if not kept or not serial.endswith(kept):
             bad.append(f"its memory has another end than its console: {kept[-80:]!r}")
-    ends = ENDS.search(text)
-    return bad, f"{time.time() - began:.0f} s, " + (ends[0][:100] if ends else f"stop {stop}" if stop else "no end")
+    end = ends.search(text)
+    return bad, f"{time.time() - began:.0f} s, " + (end[0][:100] if end else f"stop {stop}" if stop else "no end")
 
 
 def main() -> int:
