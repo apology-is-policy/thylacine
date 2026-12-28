@@ -1,19 +1,16 @@
 // ARM64 MMU — page table setup + enable.
 //
-// At P1-C-extras Part B, the kernel is linked at high VA
-// KASLR_LINK_VA (0xFFFFA00000080000) and randomized at boot by a
-// window-aligned offset. mmu.c builds TWO mappings sharing
-// KERNEL_L3_TABLES contiguous L3 page-grain tables (the kernel's
-// window, which holds the image):
+// The kernel is linked at a high VA, KASLR_LINK_VA, and randomized at boot by a
+// window-aligned offset. Two mappings share KERNEL_L3_TABLES contiguous L3
+// page-grain tables (the kernel's window, which holds the image):
 //
-//   - TTBR0 identity for the low 4 GiB. Required for early boot
-//     (PC = load PA pre-branch), DTB access (DTB at PA 0x48000000),
-//     and MMIO (PL011 et al). Will retire to user-space once Phase 2
-//     introduces process address spaces.
+//   - TTBR0, each address at itself, for the boot alone: the image, which the
+//     boot CPU and then each secondary turns the MMU on in, and the firmware's
+//     device tree (firstmap.h). mmu_retire_ttbr0_identity takes it away.
 //
 //   - TTBR1 kernel high-half at KASLR_LINK_VA + slide. The boot stub
-//     long-branches into this VA after mmu_enable() returns. From
-//     then on, kernel code runs through TTBR1.
+//     long-branches into this VA once the MMU is on. From then on, kernel
+//     code runs through TTBR1.
 //
 // Per-section permissions (W^X invariant I-12) live in the shared L3
 // tables — same memory under either translation. The boot-stack guard
@@ -28,14 +25,6 @@
 //   VA[20:12]  L3 index (each entry covers 4 KiB; 4 KiB pages at this level)
 //   VA[11:0]   page offset
 //
-// TTBR0 layout (low 4 GiB identity):
-//   - L0[0] -> l0_ttbr0_l1.
-//   - l0_ttbr0_l1[0..3] -> l2_ttbr0[0..3], one L2 per GiB.
-//   - L2 entries default to 2 MiB Normal-WB RW blocks.
-//   - L2 entry covering PL011 (0x09000000) -> Device-nGnRnE block.
-//   - L2 entry covering kernel image -> table descriptor pointing at
-//     l3_kernel (page-grain perms).
-//
 // TTBR1 layout (kernel high-half):
 //   - L0[KASLR_L0_IDX] -> l1_ttbr1.
 //   - L1[L1_idx_for(slide)] -> l2_ttbr1.
@@ -44,9 +33,13 @@
 // Per ARCHITECTURE.md §5.3 + §6 + §24.
 
 #include "mmu.h"
+#include "directmap.h"
+#include "firstmap.h"
 #include "kaslr.h"
+#include "pte.h"
 #include "asid.h"             // asid_hw_bits (TCR_EL1.AS sizing, RW-1 B-F1)
 #include "hwfeat.h"           // hw_icache_aliasing (arch_icache_sync_range)
+#include "sctlr.h"
 #include "sections.h"         // kernel.ld: the image, section and boot-stack bounds
 
 #include <stddef.h>           // size_t (P3-Bb mmu_map_mmio)
@@ -63,13 +56,12 @@
 // Page table memory.
 //
 // All BSS-allocated and 4 KiB-aligned. Cleared by start.S's BSS clear
-// before mmu_enable() runs.
+// before mmu_build_first() runs.
 //
 // Sizing:
-//   TTBR0 (low 4 GiB identity):
-//     - 1 L0 table (only entry 0 used).
-//     - 1 L1 table (entries 0-3 used; one per GiB).
-//     - 4 L2 tables (one per GiB; 1 GiB each via 512 × 2 MiB blocks).
+//   TTBR0 (the image and the device tree, each page at its own address):
+//     - 1 L0 table, which stays as the empty table of the kernel's own threads.
+//     - FIRSTMAP_TABLES below it, taken as they are needed.
 //   TTBR1 (kernel high-half):
 //     - 1 L0 table (only one entry used — KASLR_L0_IDX).
 //     - 1 L1 table (one entry used — L1 index of slide).
@@ -79,22 +71,13 @@
 //     - KERNEL_L3_TABLES L3 tables for the kernel's window (fine-grained
 //       perms; serve both TTBR0 and TTBR1 mappings).
 //
-// Memory cost: 9 tables and the shared ones, 52 KiB with a window of 8 MiB.
 // ---------------------------------------------------------------------------
 
-#define ENTRIES_PER_TABLE 512
 #define PAGE_SHIFT        12
 #define PAGE_SIZE         (1ull << PAGE_SHIFT)
-#define BLOCK_SHIFT_L2    21
-#define BLOCK_SIZE_L2     (1ull << BLOCK_SHIFT_L2)   // 2 MiB
-#define BLOCK_SHIFT_L1    30
-#define BLOCK_SIZE_L1     (1ull << BLOCK_SHIFT_L1)   // 1 GiB
-#define BLOCK_SHIFT_L0    39
 
-// TTBR0 tables (low 4 GiB identity).
 static u64 l0_ttbr0[ENTRIES_PER_TABLE]    __attribute__((aligned(PAGE_SIZE)));
-static u64 l1_ttbr0[ENTRIES_PER_TABLE]    __attribute__((aligned(PAGE_SIZE)));
-static u64 l2_ttbr0[4][ENTRIES_PER_TABLE] __attribute__((aligned(PAGE_SIZE)));
+static u64 g_firstmap_tables[FIRSTMAP_TABLES][ENTRIES_PER_TABLE] __attribute__((aligned(PAGE_SIZE)));
 
 // TTBR1 tables (kernel high-half). Sparse — only one entry populated
 // at each level.
@@ -121,17 +104,15 @@ static u64 l3_kernel[ENTRIES_PER_TABLE * KERNEL_L3_TABLES]
 _Static_assert((1ull << KASLR_ALIGN_BITS) >= KERNEL_L3_SPAN,
                "the KASLR slide must be aligned to the kernel's window, so that "
                "it maps to KERNEL_L3_TABLES consecutive same-table L2 entries "
-               "(build_page_tables TTBR1 wiring)");
+               "(mmu_build_first TTBR1 wiring)");
 
 // =============================================================================
 // P3-Bb: Direct map + vmalloc tables (TTBR1 high half).
 // =============================================================================
 //
 // Direct map (linear PA→KVA at base 0xFFFF_0000_0000_0000):
-//   - l0_ttbr1[0] -> l1_directmap.
-//   - l1_directmap[1..8] -> 1 GiB blocks at PA 1 GiB..9 GiB (RAM range).
-//   - l1_directmap[0] = invalid (PA 0..1 GiB is MMIO on QEMU virt; not
-//     part of direct map).
+//   - l0_ttbr1[0] -> l1_directmap, linked by mmu_map_ram when the board's map of
+//     memory is known. The tables below it lie in free memory (directmap.c).
 //
 // vmalloc range (page-grain MMIO at base 0xFFFF_8000_0000_0000):
 //   - l0_ttbr1[256] -> l1_vmalloc.
@@ -140,8 +121,8 @@ _Static_assert((1ull << KASLR_ALIGN_BITS) >= KERNEL_L3_SPAN,
 //   - l2_vmalloc[1] -> l3_vmalloc2 (next 2 MiB; VA-contiguous).
 //   - both populated by mmu_map_mmio at runtime (4 MiB MMIO window).
 //
-// All direct-map PTEs unconditionally R/W + XN (PTE_KERN_RW_BLOCK has
-// PTE_PXN | PTE_UXN built in). All vmalloc-MMIO PTEs are
+// The direct map writes nowhere that the image itself is read only, and executes
+// nowhere: a write through the alias of .text would undo I-12. All vmalloc-MMIO PTEs are
 // PTE_DEVICE_RW (Device-nGnRnE + PXN + UXN). W^X invariant I-12 holds
 // at the alias level.
 
@@ -175,51 +156,28 @@ static u64 l2_kstack[KSTACK_L2_TABLES][ENTRIES_PER_TABLE] __attribute__((aligned
 
 // Compile-time guard: the pool MUST back the declared CPU max. Worst-case
 // boot MMIO = ECAM(1 MiB=256) + GIC dist(64 KiB=16) + GIC redist(32 pages/CPU
-// * DTB_MAX_CPUS) + virtio/uart slack(64) + 1 permanently-reserved W1.5
-// patch-scratch slot (patch_scratch_init bumps the cursor once + never
-// returns it). If DTB_MAX_CPUS is ever raised past what the pool backs, this
+// * DTB_MAX_CPUS) + virtio/uart slack(64) + the 2 scratch slots, which
+// are never given back (scratch_map). If DTB_MAX_CPUS is ever raised past what the pool backs, this
 // fires -- add another l3_vmalloc L3 table.
 _Static_assert(VMALLOC_MMIO_ENTRIES >=
-                   256u + 16u + 32u * (unsigned)DTB_MAX_CPUS + 64u + 1u,
+                   256u + 16u + 32u * (unsigned)DTB_MAX_CPUS + 64u + 2u,
                "MMIO vmalloc pool too small to map all GIC redistributors at "
-               "DTB_MAX_CPUS (+ the W1.5 patch-scratch slot); add another "
+               "DTB_MAX_CPUS (+ the scratch slots); add another "
                "l3_vmalloc L3 table");
-
-// P3-Bb-hardening: direct-map demotion for the kernel image's 1 GiB.
-//
-// Without these tables, `l1_directmap[gib_for_kernel]` is a 1 GiB R/W +
-// XN block. Every byte of physical RAM in that GiB is writable via
-// direct map — INCLUDING the kernel image's `.text` pages. An attacker
-// with an arbitrary-write primitive could rewrite kernel `.text` via
-// the direct-map alias even though `.text` is R/X-only via its kernel-
-// image VA mapping. W^X invariant I-12 is satisfied per-translation but
-// VIOLATED at the physical-page-aliasing level.
-//
-// Mitigation: demote the GiB to a 2-MiB-block L2; further demote the
-// 2 MiB block containing the kernel image to a page-grain L3
-// (`l3_directmap_kernel`). The L3 mirrors `l3_kernel`'s per-section
-// perms but FORCES `PTE_PXN | PTE_UXN` on every entry (no execution
-// via direct map → preserves KASLR for executable jumps; .text becomes
-// RO + XN; .rodata becomes RO + XN; .data + .bss become RW + XN).
-//
-// Other 2 MiB blocks within the kernel's GiB remain default R/W + XN
-// (struct_pages, free RAM for buddy/SLUB).
-static u64 l2_directmap_kernel[ENTRIES_PER_TABLE]   __attribute__((aligned(PAGE_SIZE)));
-// KERNEL_L3_TABLES contiguous L3 tables — the direct-map alias of the
-// kernel's window, matching l3_kernel's span in lockstep (the
-// RO/XN demotion must cover every PA the image can occupy, or .text bytes
-// past the alias span stay writable via the direct map).
-static u64 l3_directmap_kernel[ENTRIES_PER_TABLE * KERNEL_L3_TABLES]
-    __attribute__((aligned(PAGE_SIZE)));
 
 // vmalloc bump-allocator cursor. Tracks the next free L3 entry index across
 // the two MMIO L3 tables (l3_vmalloc, then l3_vmalloc2). Each mmu_map_mmio
 // call advances by ceil(size / PAGE_SIZE). Bounded by VMALLOC_MMIO_ENTRIES
 // (1024 = 4 MiB). At -smp 4 boot uses ~407 entries (ECAM 256 + GIC redist
 // 128 + dist 16 + virtio/uart); at the DTB_MAX_CPUS=8 max ~535 (redist 256).
+//
+// The lock is for the cursor and the entries that it gives out: a driver's claim of a PCI
+// function maps its registers on whatever CPU it runs. A leaf. Before the MMU is on one CPU
+// runs, and an exclusive to Device memory may never complete.
 static u32 g_vmalloc_next_idx;
+static spin_lock_t g_vmalloc_lock = SPIN_LOCK_INIT;
 
-// P3-Bdb: PA of l0_ttbr0 captured at build_page_tables. Used as the
+// P3-Bdb: PA of l0_ttbr0 captured at mmu_build_first. Used as the
 // "kernel-only" TTBR0 root for kproc threads. Captured pre-MMU when
 // PC = load PA so `(uintptr_t)l0_ttbr0` resolves to load PA via PIC.
 //
@@ -239,58 +197,9 @@ paddr_t mmu_kernel_ttbr0_pa(void) {
 
 // Build a table descriptor pointing at a next-level table (L0/L1/L2 -> next).
 // In PIE/PIC mode, (uintptr_t)table is PC-relative — gives the runtime
-// PA when build_page_tables() runs with MMU off and PC = load PA.
+// PA when mmu_build_first() runs with MMU off and PC = load PA.
 static inline u64 make_table_pte(const void *table) {
     return ((u64)(uintptr_t)table) | PTE_VALID | PTE_TYPE_TABLE;
-}
-
-VISIBLE_IF_KERNEL_TESTS
-bool pte_violates_wxe(u64 pte) {
-    if (!(pte & PTE_VALID)) return false;
-    bool writable = !(pte & PTE_AP_RO_EL1);          // AP[2:1] != RO_EL1 / RO_ANY
-    // (PTE_AP_RO_EL1 sets bit 7; PTE_AP_RO_ANY sets bits 7+6. Bit 7 is the
-    // "RO" indicator — if it's clear, AP[2:1] is 0b00 (RW EL1) or 0b01
-    // (RW any), which means writable.)
-    // RW-1 F5: W^X is violated by writable + executable at EITHER EL. The
-    // EL0 leg (UXN clear) matters for any future caller that validates a
-    // user PTE: user PTEs always set PXN, so an EL1-only check would miss a
-    // writable + user-executable page. Checking both keeps the function
-    // true to its name (a full W^X check, not EL1-only).
-    bool exec_el1 = !(pte & PTE_PXN);
-    bool exec_el0 = !(pte & PTE_UXN);
-    return writable && (exec_el1 || exec_el0);
-}
-
-// I-12 at the encoders. Every leaf descriptor this file builds -- kernel or
-// user, page or block -- comes from make_block_pte_l1, make_block_pte_l2,
-// make_page_pte_l3 or make_user_pte_l3, and each hands its value through here
-// before any table can hold it. A leaf composed by hand would bypass the check,
-// so none is. Every kernel caller passes a constant composite, so the compiler
-// decides a kernel leaf's check: a W^X composite (the static asserts below)
-// folds it away, and one edited past the asserts folds to an unconditional
-// extinction wherever it is used. The user encoder's prot is a run-time value,
-// so its check runs on every user leaf.
-static inline u64 pte_wxe_checked(u64 pte, const char *msg) {
-    if (pte_violates_wxe(pte)) extinction(msg);
-    return pte;
-}
-
-// Build a 1 GiB block descriptor at L1 with the given attribute mask.
-static inline u64 make_block_pte_l1(paddr_t pa, u64 attrs) {
-    return pte_wxe_checked((pa & ~(BLOCK_SIZE_L1 - 1)) | attrs,
-                           "PTE violates W^X at install (kernel L1 block)");
-}
-
-// Build a 2 MiB block descriptor at L2 with the given attribute mask.
-static inline u64 make_block_pte_l2(paddr_t pa, u64 attrs) {
-    return pte_wxe_checked((pa & ~(BLOCK_SIZE_L2 - 1)) | attrs,
-                           "PTE violates W^X at install (kernel L2 block)");
-}
-
-// Build a 4 KiB page descriptor at L3 with the given attribute mask.
-static inline u64 make_page_pte_l3(paddr_t pa, u64 attrs) {
-    return pte_wxe_checked((pa & ~(PAGE_SIZE - 1)) | attrs,
-                           "PTE violates W^X at install (kernel page)");
 }
 
 // ---------------------------------------------------------------------------
@@ -350,27 +259,34 @@ _Static_assert((PTE_KERN_TEXT & PTE_GP) != 0,
 // Build the page tables (TTBR0 identity + TTBR1 kernel high-half).
 // ---------------------------------------------------------------------------
 
-#define PL011_BASE_FALLBACK 0x09000000ull
+#ifdef THYLACINE_FAULT_TEST_extinction_mmu_off
+// A W+X leaf encoded with stage 1 still off: its extinction must reach the wire through
+// extinction()'s MMU-off path (tools/test-fault.sh). Nothing returns from it, so the call is
+// the last instruction here and its return address the next function's first: the dump has
+// to name the call.
+static __attribute__((noinline)) _Noreturn void provoke_wxe_mmu_off(void) {
+    volatile u64 pte = make_page_pte_l3(0, PTE_KERN_RW & ~PTE_PXN);
+    (void)pte;
+    __builtin_unreachable();
+}
+#endif
 
-static void build_page_tables(u64 slide) {
+// Every descriptor written here goes past the cache, and what the CPU may hold of these
+// lines in it is thrown away before the first walk (start.S).
+void mmu_build_first(u64 slide, paddr_t tree, u64 tree_size) {
 #ifdef THYLACINE_FAULT_TEST_vbar_pre_mmu
     fault_test_unaligned_load();
 #endif
 #ifdef THYLACINE_FAULT_TEST_extinction_mmu_off
-    // A W+X leaf encoded with stage 1 still off: its extinction must reach the
-    // wire through extinction()'s MMU-off path (tools/test-fault.sh).
-    {
-        volatile u64 pte = make_page_pte_l3(0, PTE_KERN_RW & ~PTE_PXN);
-        (void)pte;
-    }
+    provoke_wxe_mmu_off();
 #endif
     // PA of kernel start. In PIC mode this is PC-relative — gives the
     // runtime load PA when called pre-MMU-on with PC = load PA.
     u64 pa_kernel_start = (u64)(uintptr_t)_kernel_start;
     // The 2 MiB-aligned PA below the load PA. It is also the base of the
-    // kernel's L3-mapped window [kernel_2mib_pa, +KERNEL_L3_SPAN): the load PA
-    // is fixed (0x40080000 on QEMU virt) so this is aligned to the window, and
-    // per-page L3 overrides index off it linearly.
+    // kernel's L3-mapped window [kernel_2mib_pa, +KERNEL_L3_SPAN), and the per-page
+    // entries index off it linearly. start.S has checked that the image lies in its
+    // 2 MiB as it was linked, 512 KiB from its start.
     u64 kernel_2mib_pa  = pa_kernel_start & ~(BLOCK_SIZE_L2 - 1);
 
     // P3-Bdb: capture the PA of l0_ttbr0 — used as the kernel-only
@@ -379,83 +295,35 @@ static void build_page_tables(u64 slide) {
     // PA via PIC adrp+add.
     g_l0_ttbr0_pa = (paddr_t)(uintptr_t)l0_ttbr0;
 
-    // TTBR0 identity: L0[0] -> L1; L1[0..3] -> L2[0..3].
-    l0_ttbr0[0] = make_table_pte(l1_ttbr0);
-    for (int i = 0; i < 4; i++) {
-        l1_ttbr0[i] = make_table_pte(l2_ttbr0[i]);
-    }
-
-    // TTBR0 L2 entries: default 2 MiB Normal-WB RW blocks across 4 GiB.
-    for (int gib = 0; gib < 4; gib++) {
-        for (int j = 0; j < ENTRIES_PER_TABLE; j++) {
-            paddr_t pa = ((paddr_t)gib << BLOCK_SHIFT_L1) +
-                         ((paddr_t)j << BLOCK_SHIFT_L2);
-            l2_ttbr0[gib][j] = make_block_pte_l2(pa, PTE_KERN_RW_BLOCK);
-        }
-    }
-
-    // TTBR0 override: PL011 region (covers 0x09000000) -> Device block.
-    {
-        u32 gib = (u32)(PL011_BASE_FALLBACK >> BLOCK_SHIFT_L1);
-        u32 idx = (u32)((PL011_BASE_FALLBACK >> BLOCK_SHIFT_L2) & 0x1ff);
-        paddr_t pa = (PL011_BASE_FALLBACK & ~(BLOCK_SIZE_L2 - 1));
-        l2_ttbr0[gib][idx] = make_block_pte_l2(pa, PTE_DEVICE_RW_BLOCK);
-    }
-
     // Build the SHARED kernel L3 tables — KERNEL_L3_TABLES contiguous
     // 512-entry L3 tables covering the window that contains the kernel
     // image. Same content under TTBR0 (low VA) and TTBR1 (high VA): page
-    // descriptors mapping to PA. Per-section perm overrides below index
-    // l3_kernel[] linearly by page offset from kernel_2mib_pa, so an offset
-    // in a later 2 MiB lands in the corresponding table with no special-
-    // casing.
-    for (int j = 0; j < ENTRIES_PER_TABLE * KERNEL_L3_TABLES; j++) {
-        paddr_t pa = kernel_2mib_pa + ((paddr_t)j << PAGE_SHIFT);
-        l3_kernel[j] = make_page_pte_l3(pa, PTE_KERN_RW);
-    }
-
-    // Per-section overrides on l3_kernel.
+    // descriptors mapping to PA. l3_kernel[] is indexed linearly by page offset
+    // from kernel_2mib_pa, so an offset in a later 2 MiB lands in the
+    // corresponding table with no special-casing. Only the image has entries: what
+    // lies before it in its 2 MiB is firmware's, and what lies behind it is memory
+    // like any other, whose one kernel mapping is the direct map's.
     {
         u64 ks   = (u64)(uintptr_t)_kernel_start;
         u64 te   = (u64)(uintptr_t)_text_end;
         u64 re   = (u64)(uintptr_t)_rodata_end;
-        u64 de   = (u64)(uintptr_t)_data_end;
-        u64 bs   = (u64)(uintptr_t)_bss_start;
         u64 ke   = (u64)(uintptr_t)_kernel_end;
-
-        // R6-B F114: firmware-area pages [kernel_2mib_pa, _kernel_start)
-        // → invalid. These are pages 0..(_kernel_start - kernel_2mib_pa)
-        // / PAGE_SIZE of the 2 MiB block — typically PA [0x40000000,
-        // 0x40080000) on QEMU virt (the 512 KiB UEFI / firmware
-        // reservation per phys.c res[0]). Phys_init reserves them so
-        // nothing else allocates them, but their content is firmware-
-        // residue of unknown provenance. Marking them invalid in the
-        // kernel-image L3 makes any access fault rather than silently
-        // read/write post-kernel-boot residue.
-        for (u64 p = kernel_2mib_pa; p < ks; p += PAGE_SIZE) {
-            u32 i = (u32)((p - kernel_2mib_pa) >> PAGE_SHIFT);
-            l3_kernel[i] = 0;
-        }
 
         // .text — RX
         for (u64 p = ks; p < te; p += PAGE_SIZE) {
             u32 i = (u32)((p - kernel_2mib_pa) >> PAGE_SHIFT);
             l3_kernel[i] = make_page_pte_l3(p, PTE_KERN_TEXT);
         }
-        // .rodata + .rela.dyn + .dynamic-family — R
-        // (.rela.dyn / .dynamic etc. live between .rodata and .bss in
-        // the linker layout; treating them as R is conservative and
-        // correct.)
+        // .rodata — R
         for (u64 p = te; p < re; p += PAGE_SIZE) {
             u32 i = (u32)((p - kernel_2mib_pa) >> PAGE_SHIFT);
             l3_kernel[i] = make_page_pte_l3(p, PTE_KERN_RO);
         }
-        // .data + .bss + .dynamic-family writable bits — RW
-        for (u64 p = de; p < ke; p += PAGE_SIZE) {
+        // .data, .rela.dyn, .dynamic and its family, .bss — RW
+        for (u64 p = re; p < ke; p += PAGE_SIZE) {
             u32 i = (u32)((p - kernel_2mib_pa) >> PAGE_SHIFT);
             l3_kernel[i] = make_page_pte_l3(p, PTE_KERN_RW);
         }
-        (void)bs;       // keep symbol referenced for future use
 
         // Boot-stack guard page → non-present (PTE_VALID=0).
         u64 guard_pa = (u64)(uintptr_t)_boot_stack_guard;
@@ -504,22 +372,20 @@ static void build_page_tables(u64 slide) {
         }
     }
 
-    // TTBR0: link the shared kernel L3 tables into the identity map (so the
-    // kernel image is reachable at PA pre-branch). The image lies in the
-    // window = KERNEL_L3_TABLES contiguous 2 MiB L2 entries; wire each to its
-    // L3 slice. kernel_2mib_pa derives from the fixed KERNEL_LOAD_PA, so
-    // the KERNEL_L3_TABLES consecutive `idx` values stay inside one
-    // per-GiB l2_ttbr0 table — that the window does not straddle a
-    // 1 GiB (L2-table) boundary is pinned at link time by kernel.ld's
-    // "window within a single 1 GiB L2 table" ASSERT. (The TTBR1 path
-    // below is guarded at runtime instead — its index derives from the
-    // KASLR slide, a runtime value, not a link-time constant.)
-    for (int slice = 0; slice < KERNEL_L3_TABLES; slice++) {
-        u64 sub_pa = kernel_2mib_pa + (u64)slice * BLOCK_SIZE_L2;
-        u32 gib = (u32)(sub_pa >> BLOCK_SHIFT_L1);
-        u32 idx = (u32)((sub_pa >> BLOCK_SHIFT_L2) & 0x1ff);
-        l2_ttbr0[gib][idx] =
-            make_table_pte(&l3_kernel[slice * ENTRIES_PER_TABLE]);
+    // The first map. The tree's pages are read only: whoever wipes the seeds in it does so
+    // through the direct map.
+    {
+        struct firstmap first;
+        first.root = l0_ttbr0;
+        first.image.start = pa_kernel_start;
+        first.image.end = ((u64)(uintptr_t)_kernel_end + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+        first.image_tables = l3_kernel;
+        first.tables = g_firstmap_tables;
+        first.used = 0;
+        bool ok = firstmap_image(&first);
+        for (paddr_t p = tree & ~(PAGE_SIZE - 1); ok && p < tree + tree_size; p += PAGE_SIZE)
+            ok = firstmap_page(&first, p, PTE_KERN_RO);
+        if (!ok) extinction("the first map has no room for the kernel and the device tree");
     }
 
     // TTBR1: kernel high-half mapping at KASLR_LINK_VA + slide.
@@ -560,136 +426,6 @@ static void build_page_tables(u64 slide) {
                 make_table_pte(&l3_kernel[s * ENTRIES_PER_TABLE]);
     }
 
-    // P3-Bb: TTBR1 direct map at base KERNEL_DIRECT_MAP_BASE
-    // (0xFFFF_0000_0000_0000). Linear PA→KVA for physical RAM.
-    //
-    // VA decode for 0xFFFF_0000_0000_0000:
-    //   bits 47:39 = 0 → l0_ttbr1[0].
-    //   bits 38:30 = 0..N → l1_directmap[gib] (1 GiB block per entry).
-    //
-    // Map PA 1 GiB..9 GiB (l1_directmap[1..8]). PA < 1 GiB is conventionally
-    // MMIO and is not part of direct map (l1_directmap[0] left invalid).
-    // PA ≥ 9 GiB (l1_directmap[9..]) left invalid; v1.0 caps at 8 GiB.
-    //
-    // R6-B F122: BSS zero-initialization guarantees l1_directmap[0] AND
-    // l1_directmap[9..511] = 0 (PTE_VALID=0 ⇒ invalid translation).
-    // The loop below populates only the in-range slots; do NOT modify
-    // unset entries — the BSS-init invariant makes them inaccessible.
-    //
-    // P3-Bb-hardening: the GiB containing the kernel image is demoted
-    // to 2-MiB-block L2 + page-grain L3 for the kernel's window.
-    // The L3 enforces PTE_PXN | PTE_UXN on every entry — .text accessed
-    // via direct map is RO + XN (vs R/X via kernel image VA), .rodata
-    // is RO + XN, .data + .bss are R/W + XN. Closes the W^X alias-
-    // level violation that an unhardened direct map would otherwise
-    // introduce.
-    {
-        l0_ttbr1[0] = make_table_pte(l1_directmap);
-
-        u32 kernel_gib = (u32)(kernel_2mib_pa >> BLOCK_SHIFT_L1);
-        u32 kernel_l2_idx = (u32)((kernel_2mib_pa >> BLOCK_SHIFT_L2) & 0x1ff);
-
-        for (u32 gib = 1; gib <= 8; gib++) {
-            paddr_t pa = (paddr_t)gib << BLOCK_SHIFT_L1;
-
-            if (gib == kernel_gib) {
-                // Demote to L2: populate l2_directmap_kernel with default
-                // 2 MiB R/W + XN blocks for this GiB; the kernel's
-                // window is overridden with page-grain tables.
-                for (u32 i = 0; i < ENTRIES_PER_TABLE; i++) {
-                    paddr_t block_pa = pa + ((paddr_t)i << BLOCK_SHIFT_L2);
-                    l2_directmap_kernel[i] = make_block_pte_l2(block_pa, PTE_KERN_RW_BLOCK);
-                }
-
-                // Build l3_directmap_kernel: mirror l3_kernel's per-
-                // section perms but force PTE_PXN | PTE_UXN. Default
-                // R/W + XN; sections override below. KERNEL_L3_TABLES
-                // contiguous L3 tables span the kernel's window.
-                for (u32 j = 0; j < ENTRIES_PER_TABLE * KERNEL_L3_TABLES; j++) {
-                    paddr_t page_pa = kernel_2mib_pa + ((paddr_t)j << PAGE_SHIFT);
-                    l3_directmap_kernel[j] = make_page_pte_l3(page_pa, PTE_KERN_RW);
-                }
-
-                u64 ks = (u64)(uintptr_t)_kernel_start;
-                u64 te = (u64)(uintptr_t)_text_end;
-                u64 re = (u64)(uintptr_t)_rodata_end;
-
-                // R6-B F114: firmware-area pages → invalid in the
-                // direct-map L3 too. Same rationale as l3_kernel above.
-                for (u64 p = kernel_2mib_pa; p < ks; p += PAGE_SIZE) {
-                    u32 i = (u32)((p - kernel_2mib_pa) >> PAGE_SHIFT);
-                    l3_directmap_kernel[i] = 0;
-                }
-
-                // .text mirror: RO + XN (PTE_KERN_RO has both bits).
-                for (u64 p = ks; p < te; p += PAGE_SIZE) {
-                    u32 i = (u32)((p - kernel_2mib_pa) >> PAGE_SHIFT);
-                    l3_directmap_kernel[i] = make_page_pte_l3(p, PTE_KERN_RO);
-                }
-                // .rodata mirror: RO + XN.
-                for (u64 p = te; p < re; p += PAGE_SIZE) {
-                    u32 i = (u32)((p - kernel_2mib_pa) >> PAGE_SHIFT);
-                    l3_directmap_kernel[i] = make_page_pte_l3(p, PTE_KERN_RO);
-                }
-                // .data + .bss + tail: RW + XN — already set by the
-                // default loop. No-op.
-
-                // Boot-stack guard page: invalid in l3_kernel; keep
-                // invalid in l3_directmap_kernel to prevent direct-map
-                // probes from sidestepping the guard.
-                u64 guard_pa = (u64)(uintptr_t)_boot_stack_guard;
-                u32 guard_idx = (u32)((guard_pa - kernel_2mib_pa) >> PAGE_SHIFT);
-                l3_directmap_kernel[guard_idx] = 0;
-
-                // P5-secondary-stack-guard: secondary boot-stack guard
-                // pages — invalid in the direct-map alias too, so a
-                // direct-map probe cannot sidestep the guard.
-                for (unsigned c = 0; c < DTB_MAX_CPUS - 1; c++) {
-                    u64 sg_pa  = (u64)(uintptr_t)&g_secondary_boot_stacks[c].guard[0];
-                    u32 sg_idx = (u32)((sg_pa - kernel_2mib_pa) >> PAGE_SHIFT);
-                    l3_directmap_kernel[sg_idx] = 0;
-                }
-
-                // #867: cpu0's idle stack guard -- invalid in the direct-map
-                // alias too, so a direct-map probe cannot sidestep it. Same
-                // bounds check as the l3_kernel path above.
-                {
-                    u64 ig_pa = (u64)(uintptr_t)&g_bootcpu_idle_stack.guard[0];
-                    if (ig_pa < kernel_2mib_pa ||
-                        ((ig_pa - kernel_2mib_pa) >> PAGE_SHIFT) >=
-                            (u64)(ENTRIES_PER_TABLE * KERNEL_L3_TABLES))
-                        extinction("g_bootcpu_idle_stack guard outside the kernel's window (directmap)");
-                    u32 ig_idx = (u32)((ig_pa - kernel_2mib_pa) >> PAGE_SHIFT);
-                    l3_directmap_kernel[ig_idx] = 0;
-                }
-
-                // The overflow stacks' guards: the l3_kernel pass above checked
-                // the same bounds.
-                for (unsigned c = 0; c < DTB_MAX_CPUS; c++) {
-                    u64 og_pa = (u64)(uintptr_t)&g_overflow_stacks[c].guard[0];
-                    l3_directmap_kernel[(og_pa - kernel_2mib_pa) >> PAGE_SHIFT] = 0;
-                }
-
-                // Wire the kernel's window → l3_directmap_kernel's
-                // KERNEL_L3_TABLES L3 tables (consecutive L2 entries).
-                // kernel_l2_idx derives from the fixed KERNEL_LOAD_PA, so
-                // the run stays inside this per-GiB l2_directmap_kernel
-                // table — that the window does not straddle a 1 GiB
-                // boundary is pinned at link time by kernel.ld's "window
-                // within a single 1 GiB L2 table" ASSERT (the same pin
-                // as the TTBR0 path).
-                for (u32 s = 0; s < KERNEL_L3_TABLES; s++)
-                    l2_directmap_kernel[kernel_l2_idx + s] =
-                        make_table_pte(&l3_directmap_kernel[s * ENTRIES_PER_TABLE]);
-
-                l1_directmap[gib] = make_table_pte(l2_directmap_kernel);
-            } else {
-                // Other GiBs: 1 GiB R/W + XN block.
-                l1_directmap[gib] = make_block_pte_l1(pa, PTE_KERN_RW_BLOCK);
-            }
-        }
-    }
-
     // P3-Bb: TTBR1 vmalloc range at base VMALLOC_BASE
     // (0xFFFF_8000_0000_0000). Page-grain MMIO mappings populated by
     // mmu_map_mmio at runtime.
@@ -720,7 +456,7 @@ static void build_page_tables(u64 slide) {
 }
 
 // ---------------------------------------------------------------------------
-// MMU enable. Sets MAIR / TCR / TTBR / SCTLR in the canonical order:
+// mmu_program_this_cpu sets MAIR / TCR / TTBR / SCTLR in the canonical order:
 //
 //   1. MAIR_EL1 (memory attributes). Must be set before any cacheable
 //      mapping is enabled.
@@ -758,27 +494,35 @@ static void build_page_tables(u64 slide) {
      TCR_T1SZ_48BIT | TCR_TG1_4K | TCR_SH1_INNER | TCR_ORGN1_WB | TCR_IRGN1_WB | \
      TCR_IPS_VALUE)
 
-#define SCTLR_M  (1ull << 0)
-#define SCTLR_C  (1ull << 2)
-#define SCTLR_I  (1ull << 12)
+#define TCR_E0PD1        (1ull  << 56)        // FEAT_E0PD: a program's look into TTBR1 faults in no time
+                                              // that says whether something is there
+
+// Whether the CPU has it: ID_AA64MMFR2_EL1.E0PD. No program has a use for the upper half, and by
+// the time that a fault takes it could find the kernel's slide (I-16).
+static inline u64 tcr_e0pd1(void) {
+    u64 mmfr2;
+    __asm__ __volatile__("mrs %0, S3_0_C0_C7_2" : "=r"(mmfr2));
+    return (mmfr2 >> 60) ? TCR_E0PD1 : 0ull;
+}
 
 // mmu_program_this_cpu — program the MMU registers on the calling CPU
 // using the already-built page tables (l0_ttbr0 / l0_ttbr1). Idempotent
 // modulo SCTLR.M (the OR-in is harmless when already set).
 //
 // Called from:
-//   1. mmu_enable (primary CPU at boot, after build_page_tables).
-//   2. secondary CPUs from start.S after PSCI brings them up — they
-//      re-use the primary's tables (the kernel image is shared, the
-//      user-VA TTBR0 identity map covers the same low 4 GiB).
+//   1. start.S on the boot CPU, after mmu_build_first and the sweep of
+//      the caches.
+//   2. secondary CPUs from start.S as they come up — they
+//      re-use the primary's tables, the first map's image among them.
 //
-// SMP coherence: TTBR0 / TTBR1 point at tables the primary builds and
-// mutates through CACHEABLE mappings, with NO clean-to-PoC anywhere —
+// SMP coherence: TTBR0 / TTBR1 point at tables the primary builds past
+// the cache (mmu_build_first) and then mutates through CACHEABLE
+// mappings, with NO clean-to-PoC anywhere —
 // and that is sound for every walker, because TCR programs the walks
 // themselves cacheable + inner-shareable (IRGN/ORGN=WB, SH=Inner
 // above): a secondary's table walker participates in coherency and
 // observes the primary's dirty table lines directly. (#214: an earlier
-// revision of this comment claimed build_page_tables cleans the tables
+// revision of this comment claimed that the tables' maker cleans them
 // "to PoC ... with dc cvau" — false twice over: no such clean exists,
 // and CVAU targets PoU, not PoC. Nothing was broken because the WBWA-IS
 // walker never needed it.) The genuinely non-coherent accesses on the
@@ -790,11 +534,11 @@ static void build_page_tables(u64 slide) {
 // MMU OFF and returns with it ON — a call frame would be PUSHED as a
 // non-coherent Device write and POPPED as a cacheable read of possibly
 // stale lines. It must remain a frameless register-only leaf: no calls
-// (asid_hw_bits below is a static-inline mrs — keep it that way), no
+// (asid_hw_bits and tcr_e0pd1 below are static-inline mrs — keep them that way), no
 // locals that spill. Verified by disassembly at #214; re-check if this
 // function grows.
 void mmu_program_this_cpu(void) {
-    u64 tcr = (u64)TCR_VALUE | (asid_hw_bits() == 16u ? TCR_AS_16BIT : 0ull);
+    u64 tcr = (u64)TCR_VALUE | (asid_hw_bits() == 16u ? TCR_AS_16BIT : 0ull) | tcr_e0pd1();
     __asm__ __volatile__(
         "msr mair_el1, %0\n"
         "msr tcr_el1, %1\n"
@@ -833,18 +577,9 @@ void mmu_program_this_cpu(void) {
            "r" (tcr),
            "r" ((u64)(uintptr_t)l0_ttbr0),
            "r" ((u64)(uintptr_t)l0_ttbr1),
-           "r" ((u64)(SCTLR_M | SCTLR_C | SCTLR_I))
+           "r" ((u64)SCTLR_EL1_MCI)
         : "x9", "memory"
     );
-}
-
-void mmu_enable(u64 slide) {
-    build_page_tables(slide);
-    mmu_program_this_cpu();
-
-    // After this point, all loads/stores go through the page tables.
-    // PC is still load PA via TTBR0; the boot stub now long-branches
-    // to the high VA via TTBR1 and continues from there.
 }
 
 static inline void dsb_ish(void)   { __asm__ __volatile__("dsb ish"   ::: "memory"); }
@@ -858,27 +593,26 @@ static inline void tlbi_vmalle1is(void) {
 // P3-Bda: retire TTBR0 identity map.
 // =============================================================================
 
+static bool g_first_map_gone;
+
+bool mmu_first_map_stands(void) {
+    return !__atomic_load_n(&g_first_map_gone, __ATOMIC_RELAXED);
+}
+
 void mmu_retire_ttbr0_identity(void) {
-    // Zero every L2 entry across all 4 L2 tables (l2_ttbr0[0..3] each
-    // holds 512 entries covering 1 GiB). After this, the TTBR0 walk for
-    // any low VA reaches l2_ttbr0[gib][idx] = 0 and faults (translation
-    // fault at L2). The L0 + L1 tables stay populated so TTBR0_EL1 can
-    // continue pointing at l0_ttbr0 — the walk goes one level deeper
-    // before hitting the invalid entry.
+    // The first level goes, and with it all that hangs from it. TTBR0_EL1 can go on
+    // pointing at l0_ttbr0, whose walks end there.
     //
     // Per ARM ARM B2.7.1 break-before-make: zero the entries, drain the
     // stores, broadcast TLB invalidate (inner-shareable, all CPUs),
     // wait for completion, ISB to discard speculative translations on
     // this CPU.
-    for (int gib = 0; gib < 4; gib++) {
-        for (int j = 0; j < ENTRIES_PER_TABLE; j++) {
-            l2_ttbr0[gib][j] = 0;
-        }
-    }
+    for (u32 i = 0; i < ENTRIES_PER_TABLE; i++) l0_ttbr0[i] = 0;
     dsb_ishst();
     tlbi_vmalle1is();
     dsb_ish();
     isb();
+    __atomic_store_n(&g_first_map_gone, true, __ATOMIC_RELAXED);
 }
 
 // ---------------------------------------------------------------------------
@@ -894,17 +628,12 @@ void mmu_retire_ttbr0_identity(void) {
 // up to PAGE_SIZE. Returns NULL if the vmalloc l3 table runs out of
 // entries (logged but not fatal — the caller decides).
 //
-// Threading: at v1.0 P3-Bb mmu_map_mmio is called only from boot_main
-// (single-threaded). The bump cursor is not lock-protected. Phase 3+
-// callers from other contexts (driver init, exec) need to acquire a
-// vmalloc lock before calling. Documented as a trip-hazard.
-//
 // R6-B F121: TLB flush issued post-PTE-write. Some ARMv8 implementations
 // cache invalid PTEs in the TLB (per ARM ARM D5.7 implementation-defined);
 // secondary CPUs that already walked TTBR1 may TLB-cache the prior-zero
 // entry. After populating real PTEs, broadcast `tlbi vmalle1is` removes
-// any stale invalid entry. Cost is one flush per call (rare; boot-time
-// only at v1.0).
+// any stale invalid entry. Cost is one flush per call (rare: the boot, and
+// the first claim of each PCI function).
 
 void *mmu_map_mmio(paddr_t pa, size_t size) {
     if (size == 0) return NULL;
@@ -931,6 +660,8 @@ void *mmu_map_mmio(paddr_t pa, size_t size) {
     size_t aligned_size = (size + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1);
     u32 n_pages = (u32)(aligned_size >> PAGE_SHIFT);
 
+    const bool alone = extinction_mmu_off() != 0;
+    const irq_state_t s = alone ? 0 : spin_lock_irqsave(&g_vmalloc_lock);
     // R6-B F117: subtraction-form bound. Cannot wrap; safe even if
     // ENTRIES_PER_TABLE were reduced or g_vmalloc_next_idx grew.
     if (n_pages > VMALLOC_MMIO_ENTRIES - g_vmalloc_next_idx) {
@@ -960,8 +691,97 @@ void *mmu_map_mmio(paddr_t pa, size_t size) {
     __asm__ __volatile__("tlbi vmalle1is" ::: "memory");
     __asm__ __volatile__("dsb ish"        ::: "memory");
     __asm__ __volatile__("isb"            ::: "memory");
+    if (!alone) spin_unlock_irqrestore(&g_vmalloc_lock, s);
 
     return (void *)(uintptr_t)(VMALLOC_BASE + ((u64)start_idx << PAGE_SHIFT));
+}
+
+#ifdef KERNEL_TESTS
+spin_lock_t *mmu_vmalloc_lock_for_test(void) { return &g_vmalloc_lock; }
+#endif
+
+// ---------------------------------------------------------------------------
+// Two pages of the vmalloc range through which the boot CPU writes a page that it has
+// no writable mapping of: .text while it is patched, and the direct map's tables, one of
+// each level at a time, before the direct map is there. Boot only, one CPU, so no lock.
+// ---------------------------------------------------------------------------
+
+static bool g_scratch_taken;
+static u32  g_scratch_idx;              // the first of the two entries
+
+static u64 *scratch_entry(u32 which) {
+    if (!g_scratch_taken) {
+        if (VMALLOC_MMIO_ENTRIES - g_vmalloc_next_idx < 2)
+            extinction("vmalloc pool: no place for the scratch pages");
+        g_scratch_idx = g_vmalloc_next_idx;
+        g_vmalloc_next_idx += 2;
+        g_scratch_taken = true;
+    }
+    const u32 idx = g_scratch_idx + which;
+    return &(idx < ENTRIES_PER_TABLE ? l3_vmalloc : l3_vmalloc2)[idx % ENTRIES_PER_TABLE];
+}
+
+static void scratch_unmap(u32 which) {
+    *scratch_entry(which) = 0;
+    dsb_ishst();
+    tlbi_vmalle1is();
+    dsb_ish();
+    isb();
+}
+
+// Writable and never executable. What the slot had before is broken first.
+static void *scratch_map(u32 which, paddr_t page_pa) {
+    u64 *const entry = scratch_entry(which);
+    if (*entry != 0) scratch_unmap(which);
+    *entry = make_page_pte_l3(page_pa, PTE_KERN_RW);
+    dsb_ishst();
+    isb();
+    return (void *)(uintptr_t)(VMALLOC_BASE + ((u64)(g_scratch_idx + which) << PAGE_SHIFT));
+}
+
+#ifdef KERNEL_TESTS
+// Each page filled through the same scratch page, one right behind the other: word j of it
+// is its own address and j. Where the scratch page was, for a look at it afterwards.
+const void *mmu_scratch_fill_for_test(const paddr_t *pages, u32 n) {
+    const u64 *where = 0;
+    for (u32 i = 0; i < n; i++) {
+        u64 *const p = scratch_map(0, pages[i]);
+        for (u32 j = 0; j < ENTRIES_PER_TABLE; j++) p[j] = pages[i] + j;
+        where = p;
+    }
+    scratch_unmap(0);
+    return where;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// The direct map, when the board's map of memory is there (directmap.h).
+// ---------------------------------------------------------------------------
+
+static u64 *directmap_table(u32 level, paddr_t table) {
+    return scratch_map(level - 2u, table);
+}
+
+void mmu_map_ram(struct ram_map *ram) {
+    const paddr_t image = (paddr_t)kaslr_kernel_pa_start();
+    const paddr_t end = ((paddr_t)kaslr_kernel_pa_end() + PAGE_SIZE - 1) & ~(paddr_t)(PAGE_SIZE - 1);
+    struct directmap d = {
+        .ram = ram,
+        .image = { image, end },
+        .image_pages = &l3_kernel[(image & (BLOCK_SIZE_L2 - 1)) >> PAGE_SHIFT],
+        .table_at = directmap_table,
+    };
+    const u64 bytes = (u64)directmap_tables(&d) * PAGE_SIZE;
+    if (!ram_find(ram, bytes, PAGE_SIZE, ram->top, &d.tables) || !ram_hold(ram, d.tables, bytes, false))
+        extinction("no free run of memory holds the tables of the direct map");
+    directmap_fill(&d, l1_directmap);
+    scratch_unmap(0);
+    scratch_unmap(1);
+    // All of it is written before any walk can reach it.
+    dsb_ishst();
+    l0_ttbr1[0] = make_table_pte_pa(image + ((u64)(uintptr_t)l1_directmap - kaslr_kernel_high_base()));
+    dsb_ishst();
+    isb();
 }
 
 // ---------------------------------------------------------------------------
@@ -969,7 +789,7 @@ void *mmu_map_mmio(paddr_t pa, size_t size) {
 //
 // mmu_patch_text writes `n` bytes from `src` over kernel .text at `dst` (a
 // canonical RO+X high VA) WITHOUT ever making an executable page writable.
-// It maps a transient RW-not-X alias of the target page at a dedicated
+// It maps a transient RW-not-X alias of the target page at a
 // scratch VA, writes through the alias, does the ARM-ARM-B2 instruction-
 // cache maintenance, and tears the alias down. The canonical RO+X mapping
 // and the RO+XN direct-map alias are untouched throughout, so no page is
@@ -977,8 +797,7 @@ void *mmu_map_mmio(paddr_t pa, size_t size) {
 // (PORTABILITY.md 4.5).
 //
 // Boot-only, single-CPU, DAIF-masked (apply_alternatives holds the mask), so
-// no other agent executes `dst` during the [write .. isb] window and the
-// dedicated scratch slot needs no lock. A region spanning a page boundary
+// no other agent executes `dst` during the [write .. isb] window. A region spanning a page boundary
 // is handled by looping per page. extincts on an AT translation failure
 // (dst not mapped) -- a patch entry not pointing into mapped .text is a
 // build/link bug, not a runtime condition.
@@ -989,22 +808,6 @@ void *mmu_map_mmio(paddr_t pa, size_t size) {
 // straddles a page (a multi-instruction LSE form) is its first live use and
 // owes a targeted unit test.
 // ---------------------------------------------------------------------------
-
-// One reserved L3 vmalloc entry, used only by the patch pass. Lazily
-// claimed on first use (a single bump of the boot-time cursor) and reused
-// for every page, so the whole pass consumes exactly one vmalloc slot.
-static u64 *g_patch_l3_slot;
-static u64  g_patch_scratch_va;
-
-static void patch_scratch_init(void) {
-    if (g_patch_scratch_va) return;
-    if (g_vmalloc_next_idx >= VMALLOC_MMIO_ENTRIES)
-        extinction("mmu_patch: vmalloc pool exhausted reserving patch scratch");
-    u32 idx = g_vmalloc_next_idx++;
-    u64 *tbl = (idx < ENTRIES_PER_TABLE) ? l3_vmalloc : l3_vmalloc2;
-    g_patch_l3_slot    = &tbl[idx % ENTRIES_PER_TABLE];
-    g_patch_scratch_va = VMALLOC_BASE + ((u64)idx << PAGE_SHIFT);
-}
 
 // VA -> PA via the hardware stage-1 EL1-read translation. Works for any
 // alias and any KASLR slide (no assumption about the link-VA -> load-PA
@@ -1019,29 +822,6 @@ static paddr_t patch_kva_to_pa(uintptr_t va) {
     if (par & 1ull)                       // PAR_EL1.F = 1 -> translation fault
         extinction("mmu_patch: AT s1e1r translation fault on .text VA");
     return (paddr_t)((par & 0x0000FFFFFFFFF000ull) | (va & 0xFFFull));
-}
-
-// Map the 4 KiB page containing `page_pa` RW+PXN+UXN at the scratch VA. The
-// slot was invalidated (+ TLB-flushed) by the prior patch_unmap, so this
-// invalid->valid transition needs no break-before-make.
-static u8 *patch_map(paddr_t page_pa) {
-    patch_scratch_init();
-    *g_patch_l3_slot = make_page_pte_l3(page_pa, PTE_KERN_RW);
-    dsb_ishst();
-    __asm__ __volatile__("isb" ::: "memory");
-    return (u8 *)(uintptr_t)g_patch_scratch_va;
-}
-
-static void patch_unmap(void) {
-    *g_patch_l3_slot = 0;
-    // Break: invalidate the PTE then drop any cached translation for the
-    // scratch VA so the next patch_map's fresh PA is not shadowed by the
-    // stale entry. vmalle1is matches the codebase idiom (inner-shareable
-    // broadcast); cost is irrelevant at boot.
-    dsb_ishst();
-    __asm__ __volatile__("tlbi vmalle1is" ::: "memory");
-    dsb_ish();
-    __asm__ __volatile__("isb" ::: "memory");
 }
 
 // Instruction-cache maintenance to PoU for the modified range (ARM ARM
@@ -1109,11 +889,11 @@ void mmu_patch_text(void *dst, const void *src, u32 n) {
         u32 chunk = (u32)(PAGE_SIZE - page_off);
         if (chunk > n) chunk = n;
         paddr_t pa = patch_kva_to_pa(va);
-        u8 *scratch = patch_map(pa & ~(paddr_t)(PAGE_SIZE - 1));
+        u8 *scratch = scratch_map(0, pa & ~(paddr_t)(PAGE_SIZE - 1));
         u8 *wp = scratch + page_off;
         for (u32 i = 0; i < chunk; i++) wp[i] = s[i];
         patch_sync_icache(wp, d, chunk);
-        patch_unmap();
+        scratch_unmap(0);
         d += chunk; s += chunk; n -= chunk;
     }
 }
@@ -1121,14 +901,6 @@ void mmu_patch_text(void *dst, const void *src, u32 n) {
 #include <thylacine/page.h>
 
 #include "../../mm/phys.h"
-
-// Build a table descriptor from an explicit PA. The `make_table_pte`
-// helper above takes a pointer (used at boot when PC == load PA so
-// pointer arithmetic IS the PA); this variant takes a PA directly,
-// which is what runtime-allocated tables produce via page_to_pa.
-static inline u64 make_table_pte_pa(paddr_t pa) {
-    return pa | PTE_VALID | PTE_TYPE_TABLE;
-}
 
 // The operand of an invalidate by VA of one kernel page: VA[55:12] in bits [43:0]
 // with every bit above zero. A TTBR1 VA shifted right by 12 carries ones into
@@ -1269,11 +1041,11 @@ void mmu_kstack_unmap(u64 va, paddr_t *pa, unsigned n) {
 #ifdef KERNEL_TESTS
 // Whether the 2 MiB of the direct map holding `pa` is page-mapped: l1_directmap[gib]
 // and the covering L2 entry are both table descriptors. False for PAs outside the
-// direct map. Nothing writes a direct-map leaf at runtime, so this is true only of
-// the kernel's window, and everything else keeps the blocks build_page_tables gave it.
+// direct map. Nothing writes a direct-map leaf at runtime, so this is true only where
+// the image lies or the memory has an edge.
 bool mmu_directmap_is_pagemapped(paddr_t pa) {
     u32 gib = (u32)(pa >> BLOCK_SHIFT_L1);
-    if (gib < 1 || gib > 8) return false;
+    if (gib >= ENTRIES_PER_TABLE) return false;
 
     u64 l1e = l1_directmap[gib];
     if (!(l1e & PTE_VALID) || !(l1e & PTE_TYPE_TABLE)) return false;

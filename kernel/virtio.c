@@ -2,7 +2,7 @@
 //
 // Per ARCHITECTURE.md §13 + ROADMAP §6.1 + VIRTIO 1.2 spec. Walks DTB
 // for "virtio,mmio" nodes; per node, maps the MMIO range via the
-// kernel's vmalloc-style mmu_map_mmio + reads MagicValue / Version /
+// kernel's vmalloc range (kobj_mmio_map_kernel) + reads MagicValue / Version /
 // DeviceID. Provides per-virtqueue allocation that drivers (P4-I+
 // userspace + future kernel-side) call into.
 //
@@ -14,13 +14,13 @@
 
 #include <thylacine/dtb.h>
 #include <thylacine/extinction.h>
+#include <thylacine/mmio_handle.h>
 #include <thylacine/page.h>
 #include <thylacine/types.h>
 #include <thylacine/virtio.h>
 #include <thylacine/visibility.h>
 
 #include "../arch/arm64/mmio.h"
-#include "../arch/arm64/mmu.h"
 #include "../arch/arm64/uart.h"
 #include "../mm/phys.h"
 #include "../mm/slub.h"
@@ -111,29 +111,15 @@ static int virtio_mmio_probe_cb(u32 match_idx, u64 reg_base, u64 reg_size,
                                  void *arg) {
     (void)arg;
     if (g_virtio_mmio_dev_count >= VIRTIO_MMIO_DEV_MAX) return 1;
-    if (reg_size == 0) return 0;     // skip nodes with empty reg
+    if (reg_size < VIRTIO_MMIO_CONFIG) return 0;     // fewer registers than every transport has
 
     struct virtio_mmio_dev *d = &g_virtio_mmio_devs[g_virtio_mmio_dev_count];
     d->pa     = (paddr_t)reg_base;
     d->size   = (size_t)reg_size;
 
-    // QEMU virt's virtio-mmio slots are 0x200 (512) bytes apart so
-    // most slots' PAs are NOT page-aligned (only every 8th slot starts
-    // a fresh page). mmu_map_mmio requires a page-aligned PA + size
-    // rounded up to a page; we map the page containing the slot, then
-    // compute the slot's KVA as base + intra-page-offset.
-    paddr_t page_pa  = d->pa & ~(paddr_t)(PAGE_SIZE - 1);
-    size_t  page_off = (size_t)(d->pa - page_pa);
-    size_t  span     = page_off + d->size;
-    span = (span + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1);
-
-    void *page_kva = mmu_map_mmio(page_pa, span);
-    if (!page_kva) {
-        // mmu_map_mmio extincts on its own failure modes; this branch is
-        // defensive against a future relaxation. v1.0 it's unreachable.
-        return 1;
-    }
-    d->base = (u8 *)page_kva + page_off;
+    // A slot that the tree puts over memory is none.
+    d->base = kobj_mmio_map_kernel(reg_base, reg_size < PAGE_SIZE ? reg_size : PAGE_SIZE);
+    if (!d->base) return 0;
 
     // Read the immutable transport identity. Per VIRTIO 1.2 §4.2.3.1
     // a slot with no device still publishes MagicValue + Version, but

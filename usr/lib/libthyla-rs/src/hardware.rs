@@ -369,9 +369,17 @@ impl Mmio {
 /// matching GIC dispatches to the handle's per-Proc pending counter.
 ///
 /// Block on [`Irq::wait`] to consume one or more pending IRQs, or poll it beside
-/// other handles: `POLLIN` says that `wait` would return a count at once. A poll
-/// consumes nothing and re-enables nothing. One `poll` call at a time may have it;
-/// a second gets `POLLERR` for the entry.
+/// other handles: `POLLIN` says that `wait` would return a count at once, and a poll
+/// takes no count. One `poll` call at a time may have it; a second gets `POLLERR` for
+/// the entry.
+///
+/// For a level line (the device tree says which it is) a fire masks the interrupt,
+/// and the next look that finds nothing counted lets it through again, whether that
+/// look is a `wait` or a poll. So acknowledge the device, and let that write complete
+/// (read one of its registers back), BEFORE the next of either. Every look before
+/// that costs one more fire for the same cause, and merely telling another thread to
+/// acknowledge can become a storm in which that thread does not run. No fire is lost
+/// in any order.
 ///
 /// Non-transferable per invariant I-5.
 pub struct Irq {
@@ -383,7 +391,9 @@ impl Irq {
     /// Claim the GIC SPI `intid` for this Proc.
     ///
     /// `intid` MUST be in the SPI range (32..1019); the kernel
-    /// rejects SGI / PPI (already-claimed by the kernel itself).
+    /// rejects SGI / PPI (already-claimed by the kernel itself), and with
+    /// `T_E_INVAL` a line about which the device tree contradicts itself.
+    /// One that it does not name is taken for an edge.
     ///
     /// Required capability: `CAP_HW_CREATE`. Required rights:
     /// `Rights::SIGNAL` (the kernel `SYS_IRQ_WAIT` handler checks for
@@ -411,11 +421,7 @@ impl Irq {
     ///
     /// Multiple GIC dispatches collapse into one wake; the returned count
     /// reflects dispatches consumed atomically under the kernel rendez lock.
-    /// Trigger mode comes from the device's DTB description. For a level line,
-    /// dispatch masks the interrupt and this call re-enables it: acknowledge
-    /// the device (including completion of its MMIO access) BEFORE waiting
-    /// again. Merely waking another thread to acknowledge later can cause an
-    /// interrupt storm that starves that thread. Used-ring state, not the
+    /// When to acknowledge the device is said at [`Irq`]. Used-ring state, not the
     /// collapsed count, determines which device completions to consume.
     pub fn wait(&self) -> Result<u32> {
         let rc = unsafe { t_irq_wait(self.handle.raw() as i64) };

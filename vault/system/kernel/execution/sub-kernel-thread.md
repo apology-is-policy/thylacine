@@ -9,7 +9,7 @@ guarded-by: [inv-i21, inv-i31, inv-i32, inv-i44, inv-i48]
 validated-by: [gate-smp, spec-thread-reap]
 locks: [lock-proc-threads, lock-proc-table]
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -113,6 +113,9 @@ pages, contiguous only in that address space, with `ctx.sp` starting at the top.
 so the release reads the pages back from the PTEs. A frame bound for the guard is
 caught at the 0x200 vector ([[sub-kernel-exception]]), which is why the span is twice
 the stack and aligned to itself: one bit tells the halves apart.
+
+**The range's size follows the RAM that is used**, `RAM_USED_MAX` (8 GiB, `mm/rammap.h`),
+and not the reach of the direct map: RAM runs out before slots do, and an assertion says so.
 
 **Slots.** `g_kstack_slots` holds a bit per span and a `u64` per L3 table's worth of
 stacks (64), taken lowest first under `g_kstack_lock`, so the tables in use follow the

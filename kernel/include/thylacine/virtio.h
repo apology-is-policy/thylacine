@@ -139,7 +139,7 @@ struct vring_used {
 // + queues reconfigured by individual drivers, but the transport
 // identity stays fixed).
 struct virtio_mmio_dev {
-    void   *base;        // KVA of the MMIO range (mapped via mmu_map_mmio)
+    volatile void *base; // KVA of the MMIO range, of its first page at most
     paddr_t pa;          // PA of the MMIO range (for diagnostics)
     size_t  size;        // MMIO range size in bytes
     u32     version;     // VIRTIO_MMIO_VERSION value
@@ -174,7 +174,7 @@ struct virtio_virtqueue {
 // =============================================================================
 
 // Bring up VirtIO. Walks DTB for "virtio,mmio" nodes; per node, maps
-// MMIO via mmu_map_mmio + reads MagicValue / Version / DeviceID /
+// MMIO via kobj_mmio_map_kernel + reads MagicValue / Version / DeviceID /
 // VendorID; populates g_virtio_mmio_devs[]. Idempotent guard extincts
 // on re-call. Must run after slub_init + dev_init (since the MMIO
 // mapping uses the kernel direct map which is set up earlier).
