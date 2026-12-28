@@ -53,37 +53,44 @@ static void joey_put_line(const char *const *parts, size_t count) {
     (void)t_puts(line, len);
 }
 
-// bootarg_after: where the text behind the first `needle` begins in `buf`, which gets the whole
-// line and a NUL; -1 without one. The launcher writes some thirty words, so one read is not all.
-static long bootarg_after(char *buf, long cap, const char *needle, long nlen) {
-    long fd = t_open(T_WALK_OPEN_FROM_ROOT, "/hw/chosen/bootargs", 19, T_OREAD);
-    if (fd < 0) return -1;  // no bootargs property -> nothing opted out
-    long n = 0, got = 0;
-    while (n < cap - 1 && (got = t_read(fd, buf + n, (size_t)(cap - 1 - n))) > 0) n += got;
-    (void)t_close(fd);
-    if (got < 0 || nlen <= 0) return -1;
-    buf[n] = 0;
-    for (long i = 0; i + nlen <= n; i++) {
-        long j = 0;
-        while (j < nlen && buf[i + j] == needle[j]) j++;
-        if (j == nlen) return i + nlen;
-    }
-    return -1;
+static char g_bootargs[4096];   // joey's main thread's alone
+#define BOOTARG_TWICE (-2L)
+
+// What stands between two words of the command line, as the Warden reads it too: the two must see the same words.
+static int bootarg_blank(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r' || c == 0;
 }
 
-static char g_bootargs[4096];   // joey's main thread's alone
+// bootarg_after: where the text behind `name` begins in g_bootargs, which gets the whole line and a NUL, in the one word
+// that starts with it. -1 without one, BOOTARG_TWICE with more: neither of two that differ is the right one. The
+// launcher writes some thirty words, so one read is not all.
+static long bootarg_after(const char *name, long nlen) {
+    long fd = t_open(T_WALK_OPEN_FROM_ROOT, "/hw/chosen/bootargs", 19, T_OREAD);
+    if (fd < 0) return -1;  // no bootargs property -> nothing opted out
+    long cap = (long)sizeof(g_bootargs), n = 0, got = 0, found = -1;
+    while (n < cap - 1 && (got = t_read(fd, g_bootargs + n, (size_t)(cap - 1 - n))) > 0) n += got;
+    (void)t_close(fd);
+    if (got < 0 || nlen <= 0) return -1;
+    g_bootargs[n] = 0;
+    for (long i = 0; i + nlen <= n; i++) {
+        long j = 0;
+        if (i > 0 && !bootarg_blank(g_bootargs[i - 1])) continue;
+        while (j < nlen && g_bootargs[i + j] == name[j]) j++;
+        if (j == nlen) found = found < 0 && found != BOOTARG_TWICE ? i + nlen : BOOTARG_TWICE;
+    }
+    return found;
+}
 
-// The number below `limit` behind `name`, which ends in '='; -1 without the word, for anything else, and for one that
-// the buffer may have cut.
-static long bootarg_number(const char *name, long nlen, long limit) {
-    long at = bootarg_after(g_bootargs, sizeof(g_bootargs), name, nlen), v = 0, digits = 0;
-    if (at < 0 || (at > nlen && g_bootargs[at - nlen - 1] != ' ')) return -1;
+// The number below `limit` that is the rest of the word from `at` on; -1 for anything else, and for one that the buffer
+// may have cut.
+static long bootarg_number(long at, long limit) {
+    long v = 0, digits = 0;
     for (; g_bootargs[at] >= '0' && g_bootargs[at] <= '9'; at++, digits++) {
         v = v * 10 + (g_bootargs[at] - '0');
         if (v >= limit) return -1;
     }
     if (digits == 0 || at == (long)sizeof(g_bootargs) - 1) return -1;
-    return g_bootargs[at] == ' ' || g_bootargs[at] == 0 || g_bootargs[at] == '\n' ? v : -1;
+    return bootarg_blank(g_bootargs[at]) ? v : -1;
 }
 
 static const char *itoa_dec(long v, char *buf, size_t buf_sz) {
@@ -5369,7 +5376,8 @@ static int gl_gate(void) {
 // devhw is `.seekable = false`, so this MUST be a sequential read -- a
 // positioned pread is rejected by the #37 ESPIPE gate.
 static int bootarg_has(const char *needle, long nlen) {
-    return bootarg_after(g_bootargs, sizeof(g_bootargs), needle, nlen) >= 0;
+    long at = bootarg_after(needle, nlen);
+    return at == BOOTARG_TWICE || (at >= 0 && bootarg_blank(g_bootargs[at]));
 }
 
 // Gated on /storm/Makefile: a normal (non-clade) boot skips silently.
@@ -7788,16 +7796,18 @@ static int sysdisk_wanted(void) {
 #define CARD_POOL   3
 
 struct disk {
-    long at;     // where the command line says that it is; -1 when it does not
+    long at;     // where the command line says that it is; below 0 when it does not
     long file;   // on a card its file, open; else -1
 };
 
-// Where a word puts a disk. A place on a card that is no number is place 0, which no disk has: such a word must not be
-// taken for a missing one.
-static long disk_at(const char *word, unsigned long len, const char *card, unsigned long card_len) {
-    long n = bootarg_number(word, (long)len, 1024);
-    if (n >= 0 || bootarg_after(g_bootargs, sizeof(g_bootargs), card, (long)card_len) < 0) return n;
-    n = bootarg_number(card, (long)card_len, 1024);
+// Where a word puts a disk: below 0 when none does. A place on a card that is no number is place 0, which no disk has:
+// such a word must not be taken for a missing one.
+static long disk_at(const char *word, unsigned long len) {
+    static const char card[] = "card/";
+    long at = bootarg_after(word, (long)len), n = at < 0 ? at : bootarg_number(at, 1024);
+    if (n >= 0 || at < 0) return n;
+    for (long i = 0; i < (long)sizeof(card) - 1; i++, at++) if (g_bootargs[at] != card[i]) return -1;
+    n = bootarg_number(at, 1024);
     return DISK_CARD + (n > 0 ? n : 0);
 }
 
@@ -7821,11 +7831,12 @@ static int card_open(struct disk *sys, struct disk *pool) {
 // the pool, whose slot may then be -1, for a search from the highest one down. That search could end at the system's
 // disk, when the pool is missing, and take it from its own server: so with two disks both words are needed.
 static int disks_find(struct disk *sys, struct disk *pool) {
-    static const char sys_word[] = "thylacine.system-disk=", sys_card[] = "thylacine.system-disk=card/";
-    static const char pool_word[] = "thylacine.pool-disk=", pool_card[] = "thylacine.pool-disk=card/";
+    static const char sys_word[] = "thylacine.system-disk=", pool_word[] = "thylacine.pool-disk=";
     int wanted = sysdisk_wanted();
-    *sys = (struct disk){ disk_at(sys_word, sizeof(sys_word) - 1, sys_card, sizeof(sys_card) - 1), -1 };
-    *pool = (struct disk){ disk_at(pool_word, sizeof(pool_word) - 1, pool_card, sizeof(pool_card) - 1), -1 };
+    *sys = (struct disk){ disk_at(sys_word, sizeof(sys_word) - 1), -1 };
+    *pool = (struct disk){ disk_at(pool_word, sizeof(pool_word) - 1), -1 };
+    if (sys->at == BOOTARG_TWICE || pool->at == BOOTARG_TWICE)
+        return sysdisk_no("the command line says more than once where a disk is: ", sys->at == BOOTARG_TWICE ? sys_word : pool_word);
     if (sys->at >= DISK_CARD || pool->at >= DISK_CARD) {
         if (!wanted) return sysdisk_no("this image has none, and on a card the pool is not used without it", "");
         if (sys->at != DISK_CARD + CARD_SYSTEM || pool->at != DISK_CARD + CARD_POOL)

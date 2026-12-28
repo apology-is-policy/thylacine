@@ -3,6 +3,7 @@
 (disks_find, card_open, sd_start), cut out of usr/joey/joey.c and run over a made-up card and spawn. That the two then
 serve is a guest's to show."""
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 import argparse, importlib.util, os, shlex, subprocess, tempfile
 ROOT = Path(__file__).resolve().parent.parent
 def load(name, path):
@@ -31,6 +32,14 @@ MUTANTS = [
     ("the-systems-word-alone-is-asked", "if (sys->at >= DISK_CARD || pool->at >= DISK_CARD) {", "if (sys->at >= DISK_CARD) {", "a pool alone on a card:"),
     ("a-pool-without-the-system", "        if (!wanted) return sysdisk_no(\"this image has none", "        if (0) return sysdisk_no(\"this image has none", "a card for an image without the system's disk:"),
     ("a-bad-place-is-no-word", "    return DISK_CARD + (n > 0 ? n : 0);", "    return n < 0 ? n : DISK_CARD + n;", "a pool on a card at no number:"),
+    ("any-text-is-a-word", "        if (i > 0 && !bootarg_blank(g_bootargs[i - 1])) continue;\n", "", "words that only end like them:"),
+    ("a-tab-is-no-blank", " || c == '\\t'", "", "tabs between the words:"),
+    ("a-line-feed-is-no-blank", " || c == '\\n'", "", "a line feed between them:"),
+    ("a-form-feed-is-no-blank", " || c == '\\f'", "", "a form feed between them:"),
+    ("a-carriage-return-is-no-blank", " || c == '\\r'", "", "a carriage return between them:"),
+    ("the-first-of-two", "found < 0 && found != BOOTARG_TWICE ? i + nlen : BOOTARG_TWICE", "found < 0 ? i + nlen : found", "the system's disk twice:"),
+    ("the-third-counts-again", "found < 0 && found != BOOTARG_TWICE ?", "found < 0 ?", "the system's disk three times:"),
+    ("the-pool-may-be-twice", "sys->at == BOOTARG_TWICE || pool->at == BOOTARG_TWICE)\n", "sys->at == BOOTARG_TWICE)\n", "a pool in a slot and on a card:"),
     ("the-pool-is-searched-for", "    if (pool->at < 0) return sysdisk_no(", "    if (pool->at < -1) return sysdisk_no(", "no slot for the pool:"),
     ("any-length", "tail_len > 256 || ", "", "more arguments than there is room for"),
 ]
@@ -41,13 +50,14 @@ def main():
     p = argparse.ArgumentParser(); p.add_argument("--mutants", action="store_true"); p.add_argument("--sanitize", action="store_true")
     p.add_argument("--logs", type=Path, required=True); a = p.parse_args(); a.logs.mkdir(parents=True, exist_ok=True)
     joey = (ROOT / "usr/joey/joey.c").read_text()
-    source = cut(joey, "// bootarg_after: where the text behind", "static const char *itoa_dec(") \
+    source = cut(joey, "static char g_bootargs[4096];", "static const char *itoa_dec(") \
         + cut(joey, "static int sysdisk_no(", "// What the pool has in the way") \
         + cut(joey, "static int sysdisk_wanted(void) {", "// Its root, once its server says that it serves.")
     template = (ROOT / "tools/host-tests/joey-disks.c").read_text(); assert template.count("/* ACTUAL_DISKS */") == 1
     cc, extra = sanitizer_cc.select(a.logs, a.sanitize)
     with tempfile.TemporaryDirectory(prefix="joey-disks-") as tmp:
-        for name, old, new, want in [("clean", None, None, None)] + (MUTANTS if a.mutants else []):
+        def one(case):
+            name, old, new, want = case
             s = source
             if old: assert s.count(old) == 1, (name, s.count(old)); s = s.replace(old, new)
             c = Path(tmp) / (name + ".c"); c.write_text(template.replace("/* ACTUAL_DISKS */", s)); exe = c.with_suffix("")
@@ -56,5 +66,8 @@ def main():
             sanitizer_cc.build(cmd, a.logs / (name + "-build.log"))
             r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15); (a.logs / (name + ".log")).write_text(r.stdout + r.stderr)
             sanitizer_cc.check(name, r, want)
-            print("PASS " + name + (": " + want if want else ""), flush=True)
+            return "PASS " + name + (": " + want if want else "")
+        print(one(("clean", None, None, None)), flush=True)
+        with ThreadPoolExecutor(4) as four:
+            for line in four.map(one, MUTANTS if a.mutants else []): print(line, flush=True)
 if __name__ == "__main__": main()

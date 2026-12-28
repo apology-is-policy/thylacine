@@ -146,6 +146,22 @@ int main(void) {
         NO("this image has none, and on a card the pool is not used without it"));
     run("a pool on a card at no number", 0, "thylacine.pool-disk=card/x", NULL,
         NO("this image has none, and on a card the pool is not used without it"));
+    /* What the Warden takes for a word, joey does: any blank ends one, and what only ends like one of the two is neither. */
+    run("tabs between the words", 1, "a\tthylacine.system-disk=card/2\tthylacine.pool-disk=card/3\t", NULL, card);
+    run("a line feed between them", 1, "thylacine.system-disk=card/2\nthylacine.pool-disk=card/3", NULL, card);
+    run("a carriage return between them", 1, "thylacine.system-disk=card/2\rthylacine.pool-disk=card/3", NULL, card);
+    run("a form feed between them", 1, "thylacine.system-disk=card/2\fthylacine.pool-disk=card/3", NULL, card);
+    run("words that only end like them", 1,
+        "xthylacine.system-disk=card/9 thylacine.system-disk=card/2 -thylacine.pool-disk=4 thylacine.pool-disk=card/3", NULL, card);
+    run("two slots behind other words", 1, "xthylacine.pool-disk=30 thylacine.pool-disk=31\tthylacine.system-disk=23", NULL, virtio);
+#define TWICE(word) NO("the command line says more than once where a disk is: " word)
+    run("the system's disk twice", 1, "thylacine.system-disk=card/2 thylacine.pool-disk=card/3 thylacine.system-disk=card/2", NULL,
+        TWICE("thylacine.system-disk="));
+    run("the system's disk three times", 1, "thylacine.system-disk=1 thylacine.system-disk=1 thylacine.system-disk=1", NULL,
+        TWICE("thylacine.system-disk="));
+    run("a pool in a slot and on a card", 1, "thylacine.pool-disk=31 thylacine.system-disk=23 thylacine.pool-disk=card/3", NULL,
+        TWICE("thylacine.pool-disk="));
+    run("one disk, with two slots", 0, "thylacine.pool-disk=7 thylacine.pool-disk=8", NULL, TWICE("thylacine.pool-disk="));
     static const char *const other[] = {
         "thylacine.system-disk=card/2", "thylacine.pool-disk=card/3",
         "thylacine.system-disk=card/3 thylacine.pool-disk=card/2",
@@ -156,6 +172,7 @@ int main(void) {
         "thylacine.system-disk=card/2 thylacine.pool-disk=card/3/", "thylacine.system-disk=card/20 thylacine.pool-disk=card/3",
         "thylacine.system-disk=card/2 thylacine.pool-disk=card/1027", "thylacine.system-disk=card/2 no-thylacine.pool-disk=card/3",
         "thylacine.system-disk=card/-2 thylacine.pool-disk=card/3",
+        "thylacine.system-disk=card/2\vthylacine.pool-disk=card/3 thylacine.pool-disk=card/3",
     };
     for (size_t i = 0; i < sizeof(other) / sizeof(other[0]); i++) run(other[i], 1, other[i], NULL, OTHER);
 
