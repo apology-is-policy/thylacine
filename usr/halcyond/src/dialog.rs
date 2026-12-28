@@ -21,6 +21,7 @@ use cartoon::{Cartoon, Op};
 use libhalcyon::theme::Argb;
 
 use crate::layout::Sheet;
+use crate::menu::Pointer;
 use crate::raster::GlyphSource;
 
 pub const MAX_W: i32 = 480;
@@ -79,6 +80,9 @@ pub struct Dialog {
     /// The focused button (keyboard); the caller pre-focuses the default,
     /// never a destructive one.
     pub focus: usize,
+    /// It opens in the middle of the display, where the hand may be that asked
+    /// for it: a double click on a menu's `Close` is not an answer too.
+    pub pointer: Pointer,
 }
 
 impl Dialog {
@@ -96,6 +100,7 @@ impl Dialog {
             body,
             buttons,
             focus,
+            pointer: Pointer::Unseen,
         }
     }
 
@@ -197,6 +202,31 @@ impl Dialog {
             .iter()
             .find(|(_, r)| x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3)
             .map(|(i, _)| *i)
+    }
+
+    /// The pointer is at `at` of the w x h surface: a button under it takes the
+    /// focus. True when that changed it.
+    pub fn point(&mut self, at: (i32, i32), w: u32, h: u32, sheet: &Sheet, gs: &mut GlyphSource) -> bool {
+        if !self.pointer.moved_to(at, sheet) {
+            return false;
+        }
+        match self.button_at(at.0, at.1, w, h, sheet, gs) {
+            Some(i) if i != self.focus => {
+                self.focus = i;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The primary button went down at `at`: the tag of the button there,
+    /// unless the pointer is held.
+    pub fn press(&mut self, at: (i32, i32), w: u32, h: u32, sheet: &Sheet, gs: &mut GlyphSource) -> Option<String> {
+        if self.pointer != Pointer::Free {
+            return None;
+        }
+        self.focus = self.button_at(at.0, at.1, w, h, sheet, gs)?;
+        self.key(DialogKey::Activate)
     }
 }
 
@@ -498,5 +528,34 @@ mod tests {
         assert_eq!(hit, Some(idx));
         // A point outside every button is None.
         assert_eq!(d.button_at(2, 2, w, h, &s, &mut gs), None);
+    }
+
+    /// The hand that asked for the dialog may be over any of its buttons.
+    #[test]
+    fn a_double_click_answers_no_question() {
+        for pct in [100, 150, 200] {
+            let s = sheet_for(&Bundle::builtin(Profile::Instrument), pct, crate::layout::TEST_DISPLAY_W);
+            let mut gs = crate::raster::GlyphSource::new_vendored(512);
+            let far = s.ipx(crate::menu::HOLD_SLOP);
+            for asked in [Dialog::reset(), Dialog::close_running("build", "make")] {
+                let (w, h) = dialog_size(&asked, &s, 1440 * pct as u32 / 100, 900 * pct as u32 / 100, &mut gs);
+                for (i, r) in layout(&asked, w, h, &s, &mut gs).buttons {
+                    let at = (r.0 + r.2 / 2, r.1 + r.3 / 2);
+                    let mut d = asked.clone();
+                    assert_eq!(d.press(at, w, h, &s, &mut gs), None, "nobody has seen the pointer");
+                    for (dx, dy) in [(0, 0), (1, 0), (-far, far), (0, -far)] {
+                        let at = (at.0 + dx, at.1 + dy);
+                        assert!(!d.point(at, w, h, &s, &mut gs) && d.focus == asked.focus, "{pct} %, {i}: {dx},{dy}");
+                        assert_eq!((d.press(at, w, h, &s, &mut gs), d.focus), (None, asked.focus), "{pct} %, {i}: {dx},{dy}");
+                    }
+                    // The hand moves, and then it answers.
+                    let to = (at.0 + far + 1, at.1);
+                    assert_eq!(d.button_at(to.0, to.1, w, h, &s, &mut gs), Some(i), "premise: still on the button");
+                    assert_eq!((d.point(to, w, h, &s, &mut gs), d.focus), (i != asked.focus, i));
+                    assert_eq!(d.press((2, 2), w, h, &s, &mut gs), None, "beside the buttons");
+                    assert_eq!(d.press(at, w, h, &s, &mut gs).as_deref(), Some(asked.buttons[i].tag.as_str()));
+                }
+            }
+        }
     }
 }

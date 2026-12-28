@@ -673,9 +673,11 @@ pub struct Reflowed {
 /// logical cell (the deferred-wrap state included; a cursor parked on a
 /// final row's padding keeps its distance past the content, clamped to
 /// the row). Cursor-anchored like a scroll: when the re-cut content no
-/// longer fits above the cursor, the window slides down just enough to
-/// keep the cursor row, and the rows it slides past are returned as
-/// `scrolled` (a consumer's history); rows below the window are dropped.
+/// longer fits, the window slides down just enough to keep the cursor's
+/// line to its end, which lies below the cursor after a carriage return or
+/// in a command line under edit, but never past the cursor's own row. The
+/// rows it slides past are returned as `scrolled` (a consumer's history);
+/// rows below the window are dropped.
 /// No history reflow -- the consumer's transcript owns history and
 /// re-wraps it itself. Shared by `Vt::resize` and halcyond's grid mirror,
 /// which must agree with the producer cell for cell.
@@ -702,6 +704,8 @@ pub fn reflow(
     let mut out: Vec<Cell> = Vec::with_capacity(cells.len().max(ncols * nrows));
     let mut out_wrapped: Vec<bool> = Vec::with_capacity(rows.max(nrows));
     let mut cur: Option<(usize, usize)> = None;
+    // The last row of the cursor's line.
+    let mut cur_end = 0;
     let mut r = 0;
     while r < rows {
         let mut r_end = r;
@@ -757,6 +761,7 @@ pub fn reflow(
         }
         if let Some(o) = cur_o {
             let last = out_wrapped.len();
+            cur_end = last;
             let end = row.len();
             cur = Some(if o < len {
                 pos[o]
@@ -774,7 +779,7 @@ pub fn reflow(
         r = r_end + 1;
     }
     let (cr, cc) = cur.unwrap_or((0, 0));
-    let shift = if cr >= nrows { cr + 1 - nrows } else { 0 };
+    let shift = (cur_end + 1).saturating_sub(nrows).min(cr);
     let scrolled: Vec<(Vec<Cell>, bool)> = (0..shift)
         .map(|i| (out[i * ncols..(i + 1) * ncols].to_vec(), out_wrapped[i]))
         .collect();
@@ -1437,8 +1442,8 @@ impl Vt {
     /// and CURSOR-ANCHORED. The MAIN screen REFLOWS (`reflow`): every logical
     /// line is re-cut at the new width, so a column change never crops a
     /// soft-wrapped row (and never hands a consumer that rejoins rows a line
-    /// with its middle cut out); on a row shrink the window slides down just
-    /// enough to keep the cursor row (the prompt), and the rows it slides
+    /// with its middle cut out); on a shrink the window slides down just
+    /// enough to keep the cursor's line (the prompt), and the rows it slides
     /// past are scrolled off, not lost -- under capture each becomes a
     /// Scroll boundary so a consumer's scrollback keeps them (xterm's
     /// behaviour on a shrink), whichever screen is showing. The main screen
@@ -4141,6 +4146,40 @@ keeps an arrangement, and $HOME/lib/halcyon.rc runs at every login (an empty one
         assert!(vt.cells[3].attrs & ATTR_WIDE != 0, "the left half keeps its width mark");
         assert!(vt.wrapped()[0] && !vt.wrapped()[1]);
         assert_eq!((vt.cx, vt.cy), (3, 1), "deferred at the end of the full row");
+    }
+
+    #[test]
+    fn a_shrink_keeps_the_end_of_the_cursors_line() {
+        // A carriage return leaves the cursor at the start of the line's last
+        // row; cut narrower, the line ends below the cursor.
+        let mut vt = Vt::new(10, 3);
+        vt.set_capture_events(true);
+        feed(&mut vt, b"one\r\nabcdefghijklmno\r");
+        assert_eq!((vt.cx, vt.cy), (0, 2));
+        vt.resize(4, 3);
+        // one | abcd | efgh | ijkl | mno: the cursor is on 'k'.
+        assert_eq!(lines_of(&vt), alloc::vec!["efghijklmno"], "to its last letter");
+        assert_eq!((vt.cx, vt.cy), (2, 1), "on the same cell");
+        assert_eq!(drive(&mut vt, b"").len(), 2, "what it slid past is history");
+        assert!(vt.top_continues());
+        // The same for a command line whose cursor went back to its start, in
+        // a screen that loses rows only.
+        let mut vt = Vt::new(4, 4);
+        feed(&mut vt, b"a\r\n$ abcdefgh\x1b[2A\x1b[3G");
+        assert_eq!((vt.cx, vt.cy), (2, 1));
+        vt.resize(4, 3);
+        assert_eq!(lines_of(&vt), alloc::vec!["$ abcdefgh"]);
+        assert_eq!((vt.cx, vt.cy), (2, 0));
+        // The cursor's row is never given up for the rows below it.
+        vt.resize(4, 2);
+        assert_eq!(lines_of(&vt), alloc::vec!["$ abcdef"]);
+        assert_eq!((vt.cx, vt.cy), (2, 0));
+        // Lines of their own below the cursor's move nothing.
+        let mut vt = Vt::new(4, 4);
+        feed(&mut vt, b"a\r\nb\r\nc\r\nd\x1b[2A");
+        vt.resize(4, 2);
+        assert_eq!(lines_of(&vt), alloc::vec!["a", "b"]);
+        assert_eq!((vt.cx, vt.cy), (1, 1));
     }
 
     #[test]
