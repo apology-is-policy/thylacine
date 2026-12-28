@@ -23,7 +23,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-03
-updated: 2026-12-26
+updated: 2026-12-28
 area: userspace
 ---
 ## Graphical elevation banner
@@ -124,6 +124,27 @@ width drew a wrapped line again below itself or erased output above it. `nora-ti
 witness: it resizes a tile under nora and types a line that wraps once nora has gone. On a serial console the
 file has no size, and the answer from the start stands. F3 with a modifier has the shape of that answer
 and is not taken for one ([[sub-kaua]]).
+
+**A prompt begins on a row of its own (2026-12-28).** The prompt erases the row it begins on, so the last
+line of a command that ended without a line break was gone as soon as it was written: `cat` of a file of one
+such line showed nothing. `fresh_row` writes `ESC[m`, `ESC[?7h`, a row's width of blanks and `\r` after a
+command, before the report of a job that is done, and before a session's first prompt. From the middle of a
+row that ends at the start of the next one; from column 0 it ends where it began. The shell cannot ask for
+the column: children write to the terminal themselves. zsh does the same, with a sign at the end of the
+unfinished line; there is none here, since it would be copied with the text. The blanks lie inside the output
+zone, before the exit mark.
+
+They are written where a grid with a right edge shows them: not to a file or a pipe (`set_on_terminal`), and
+not on a console that draws zones, whose screen is halcyond's transcript: it has no edge to go round, and ends
+the line with the zone. The line is still lost where the width is unknown (a serial console that gave no size)
+or over 4096, where the terminal is wider than the shell takes it to be, with the cursor on the last row below
+a scroll region that a program left, and behind an escape sequence that a program did not finish. A terminal
+that is narrower gets an empty row before each prompt instead; that lasts where the width came from the
+terminal's one answer at the start and the window was made smaller since.
+
+The host tests put a command's text and the prompt after it on a [[sub-lib-vt]] screen; `ls-last-line.exp` is
+the image's own shell, at two widths; halcyond's `a_last_line_without_a_line_break_is_a_line_of_the_output`
+holds what a tile keeps of it.
 
 **Degradation is the house style.** Every optional facility — completion, history,
 the pts dance, the consctl mode-set, `$home` — fails to *absent*, never to fatal.
