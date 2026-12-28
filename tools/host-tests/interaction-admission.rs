@@ -151,6 +151,7 @@ pub mod pty_observer {
     }
 }
 mod pane {
+    pub const MAX_PANES: usize = 2;
     pub enum Kind {
         Leaf { surface: Option<usize> },
     }
@@ -523,7 +524,17 @@ fn by_owner(controller: u64, subject: u64) -> Request {
 fn focus(c: &mut Comp, n: Option<usize>) {
     c.layout.focused = n;
     c.layout.epoch += 1;
-    c.owner_focus();
+    c.interaction_sweep();
+}
+/// By a loss whose epoch no record can hold.
+fn poison(c: &mut Comp) {
+    let epoch = std::mem::replace(&mut c.layout.epoch, u64::MAX);
+    let at = c.layout.focused.take();
+    c.interaction_sweep();
+    (c.layout.epoch, c.layout.focused) = (epoch, at);
+}
+fn heard(c: &mut Comp) -> Option<interaction_events::Body> {
+    c.ordered_pop(3).unwrap().map(|r| r.body)
 }
 #[test]
 fn an_owner_binds_only_with_a_tile_it_made_itself() {
@@ -574,7 +585,7 @@ fn a_later_registration_replaces_an_owner_s_and_an_earlier_one_is_refused() {
     assert!(check(&mut c, r), "a refusal takes nothing away");
     let next = by_owner(6, 40);
     c.interaction_request(3, next).unwrap();
-    assert_eq!(c.ordered_pop(3).unwrap().unwrap().body, Body::Retired { leaf: 0, binding: r.binding });
+    assert_eq!(heard(&mut c), Some(Body::Retired { leaf: 0, binding: r.binding }));
     assert!(!check(&mut c, r) && check(&mut c, next));
     // Two slots: the replacement took its own, so there is one for another process.
     c.interaction_request(3, by_owner(7, 50)).unwrap();
@@ -596,7 +607,7 @@ fn an_owner_ends_with_its_last_tile_and_with_its_session() {
     // The slot of its other surface now holds another process's.
     c.others[1] = c.others[2];
     c.interaction_sweep();
-    assert_eq!(c.ordered_pop(3).unwrap().unwrap().body, Body::Retired { leaf: 0, binding: r.binding });
+    assert_eq!(heard(&mut c), Some(Body::Retired { leaf: 0, binding: r.binding }));
     assert!(c.owners.iter().all(Option::is_none));
     let (mut c, r) = owners();
     c.interaction_request(3, r).unwrap();
@@ -619,13 +630,25 @@ fn an_owner_loses_the_focus_when_the_last_of_its_tiles_does() {
     focus(&mut c, Some(3));
     let away = c.layout.epoch;
     focus(&mut c, None);
-    assert_eq!(c.ordered_pop(3).unwrap().unwrap().body, lost(away));
+    assert_eq!(heard(&mut c), Some(lost(away)));
     assert_eq!(c.ordered_pop(3), Ok(None), "once");
     // Its tile closes under it: the surface is gone before the focus is looked at.
     focus(&mut c, Some(1));
     c.others[0] = None;
     focus(&mut c, Some(0));
-    assert_eq!(c.ordered_pop(3).unwrap().unwrap().body, lost(c.layout.epoch));
+    let epoch = c.layout.epoch;
+    assert_eq!(heard(&mut c), Some(lost(epoch)));
+    // The other takes the focus and closes onto a pane that nothing is in.
+    let (mut c, r) = owners();
+    c.ordered_install(3).unwrap();
+    c.ordered_pop(3).unwrap();
+    c.interaction_request(3, r).unwrap();
+    c.others[0] = None;
+    c.layout.tiles = vec![2, 3];
+    focus(&mut c, None);
+    let away = c.layout.epoch;
+    focus(&mut c, Some(2));
+    assert_eq!(heard(&mut c), Some(lost(away)), "its focus was away in between");
 }
 #[test]
 fn an_owner_does_not_outlive_the_seat_or_its_stream() {
@@ -636,13 +659,15 @@ fn an_owner_does_not_outlive_the_seat_or_its_stream() {
     c.interaction_request(3, r).unwrap();
     c.gpu.seat += 1;
     assert!(!check(&mut c, r));
-    assert_eq!(c.ordered_pop(3).unwrap().unwrap().body, Body::Reset);
+    assert_eq!(heard(&mut c), Some(Body::Reset));
     c.interaction_request(3, by_owner(2, 40)).unwrap();
-    for _ in 0..65 {
+    for _ in 0..1000 {
         focus(&mut c, None);
         focus(&mut c, Some(1));
     }
-    assert_eq!(c.ordered_pop(3), Err(E_IO), "a full journal");
+    assert!(check(&mut c, by_owner(2, 40)), "no program can fill the journal");
+    poison(&mut c);
+    assert_eq!(c.ordered_pop(3), Err(E_IO), "a journal that failed");
     assert!(!check(&mut c, by_owner(2, 40)));
     c.ordered_remove(3);
     c.ordered_install(3).unwrap();
@@ -676,10 +701,10 @@ fn ordered_producer_replays_decision_without_repeating_kernel_authority() {
     conn.ordered_control(&mut c,0,&p.encode()).unwrap();
     assert!(matches!(c.ordered_pop(3).unwrap().unwrap().body,Body::Terminal{subject:30,..}));
     assert!(matches!(c.ordered_pop(3).unwrap().unwrap().body,Body::Decision{result:Ok(_),..}));
-    c.layout.epoch=10;c.interaction_focus_lost(0);c.layout.epoch=12;c.interaction_focus_lost(0);
+    // Twice away and back before anybody reads: the first time is told.
+    c.layout.epoch=9;focus(&mut c,None);focus(&mut c,Some(0));focus(&mut c,None);focus(&mut c,Some(0));
     let q=Request{op:Op::Check,request:3,..p};conn.ordered_control(&mut c,0,&q.encode()).unwrap();
-    assert!(matches!(c.ordered_pop(3).unwrap().unwrap().body,Body::FocusLost{epoch:10,..}));
-    assert!(matches!(c.ordered_pop(3).unwrap().unwrap().body,Body::FocusLost{epoch:12,..}));
+    let lost=heard(&mut c);assert!(matches!(lost,Some(Body::FocusLost{epoch:10,..})),"{lost:?}");
     let decision=c.ordered_pop(3).unwrap().unwrap();
     let checks=K.with(|k|k.borrow().checks);conn.ordered_control(&mut c,0,&q.encode()).unwrap();
     assert_eq!(c.ordered_pop(3).unwrap().unwrap().body,decision.body);
@@ -691,7 +716,8 @@ fn ordered_producer_replays_decision_without_repeating_kernel_authority() {
 fn ordered_overflow_retires_context_and_reopen_cannot_revive_it() {
     let (mut c,p)=active();c.ordered_install(3).unwrap();
     let first=c.ordered_pop(3).unwrap().unwrap();
-    for _ in 0..65 {c.interaction_focus_lost(0);}
+    for _ in 0..1000 {focus(&mut c,None);focus(&mut c,Some(0));}
+    assert!(check(&mut c,p));poison(&mut c);
     assert_eq!(c.ordered_pop(3),Err(E_IO));
     assert!(!check(&mut c,p));
     c.ordered_remove(3);c.ordered_install(3).unwrap();

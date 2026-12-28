@@ -30,12 +30,15 @@ def run(name, body, selected=None, negative=False):
     r = subprocess.run([str(binary)]+([selected,'--exact'] if selected else []), capture_output=True, text=True)
     (out/(name+'.log')).write_text(r.stdout+r.stderr)
     if negative:
-        assert r.returncode != 0 and selected+' ... FAILED' in r.stdout and '1 failed' in r.stdout, name
+        assert r.returncode != 0 and selected+' ... FAILED' in r.stdout and '1 failed' in r.stdout and 'assertion' in r.stdout, (name, r.stdout)
     else:
         assert r.returncode == 0, name
     results.append(dict(name=name, exit=r.returncode, intended_failure=negative))
 run('admission', fixture)
 server = (ROOT/'usr/tapestryd/src/server.rs').read_text()
+# The one place that every change of the layout comes by; what follows it can return early.
+after = server[server.index('    fn reconcile(&mut self) {\n'):].split('\n')[1]
+assert after.strip() == 'self.interaction_sweep();', 'the focus is not followed where the layout changes'
 a = server.index('    pub fn next_conn_id(')
 b = server.index('\n    }',a)+6
 method = server[a:b]
@@ -70,6 +73,8 @@ for name,old,new,selected in [
  ('owner-orphan','!self.session_declared(o.conn) || ','','an_owner_ends_with_its_last_tile_and_with_its_session'),
  ('owner-each-tile','if had && !has {','if had {','an_owner_loses_the_focus_when_the_last_of_its_tiles_does'),
  ('owner-stale-focus','.unwrap().focused = has;','.unwrap().focused |= has;','an_owner_loses_the_focus_when_the_last_of_its_tiles_does'),
+ ('terminal-focus','if core::mem::replace(&mut b.focused, has) && !has {','if false {','ordered_producer_replays_decision_without_repeating_kernel_authority'),
+ ('terminal-unfocused','focused: self.layout.focused_surface() == Some(surface),','focused: false,','ordered_producer_replays_decision_without_repeating_kernel_authority'),
  ('owner-seat','self.owners.fill_with(|| None);','','an_owner_does_not_outlive_the_seat_or_its_stream'),
  ('owner-stream','if o.as_ref().is_some_and(|o| o.conn == conn) {\n                *o','if false {\n                *o','an_owner_does_not_outlive_the_seat_or_its_stream'),
 ]:

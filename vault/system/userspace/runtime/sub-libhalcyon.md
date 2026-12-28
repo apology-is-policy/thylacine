@@ -82,10 +82,15 @@ same messages, so the session compositor's rebuild after a compositor restart
 ## Ordered ownership codec and journal
 
 `interaction_events` defines the strict 80-byte HIO1 notification/decision record,
-a 64-record journal and contiguous-sequence receiver. Sequence gaps, malformed
-records or journal overflow poison the history. Initial normal seat generation
-zero is valid; it is not absence of seat membership. Inline journal storage is
-bounded to 8 KiB. See HALCYON-INTERACTION-ORDERED for the field table and limits.
+a journal and contiguous-sequence receiver. Sequence gaps, malformed records or
+journal overflow poison the history. Initial normal seat generation zero is valid; it
+is not absence of seat membership. `Journal::push` merges what is unread (the first
+FocusLost, the last foreground epoch, the end), never across a Decision, and
+`CAPACITY` is derived from what that can leave, so no program can fill it; the room is
+reserved whole in `Journal::new`. `pop` gives the numbers. That a reader ends the same
+is shown by `a_merged_journal_tells_a_reader_no_less` in halcyond's interaction owner,
+which hears the same happenings merged and one by one. See
+HALCYON-INTERACTION-ORDERED for the field table and limits.
 
 ## Seat control core (October 2)
 

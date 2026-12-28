@@ -8738,6 +8738,7 @@ impl Comp {
     }
 
     fn reconcile(&mut self) {
+        self.interaction_sweep();
         self.reap_orphan_chrome();
         let (dw, dh) = (self.gpu.width, self.gpu.height);
         // H-3d: the carve -- a registered status bar takes the bottom strip
@@ -9224,8 +9225,6 @@ impl Comp {
         }
         let prev = self.last_focus;
         self.last_focus = cur; // set first: a wedge-retire below re-enters
-        if let Some(n) = prev { self.interaction_focus_lost(n); }
-        self.owner_focus();
         let t = self.tick;
         let focus_ev = |value: u32| Tevent {
             kind: TEV_FOCUS,

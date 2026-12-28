@@ -17,6 +17,7 @@ pub(super) struct Binding {
     state: TPtyInteractionState,
     context: Option<Request>,
     last_controller: u64,
+    focused: bool,
 }
 impl Drop for Binding {
     fn drop(&mut self) {
@@ -75,6 +76,9 @@ impl Comp {
             }
         }
     }
+    /// Called where the layout changes, before anything is drawn, and before a request is
+    /// decided. A focus that was away is told of even if it is back by then: what it
+    /// cancels was begun before.
     pub fn interaction_sweep(&mut self) {
         for i in 0..self.interactions.len() {
             let stale = self.interactions[i].as_ref().is_some_and(|b| {
@@ -92,6 +96,7 @@ impl Comp {
                 self.owner_retire(i);
             }
         }
+        self.interaction_focus();
     }
     /// Process `stripes` made surface `n` itself. The session's own surfaces are its
     /// terminals', which bind as terminals.
@@ -116,9 +121,25 @@ impl Comp {
             let _ = self.ordered_emit(o.conn, Body::Retired { leaf, binding });
         }
     }
-    /// At every change of the focus. One tile of a program to another of its own is
-    /// none: the program keeps the keyboard.
-    pub(super) fn owner_focus(&mut self) {
+    /// Tells whoever had the focus and has it no more. From one tile of a program to
+    /// another of its own is no loss: the program keeps the keyboard.
+    fn interaction_focus(&mut self) {
+        let (at, epoch) = (self.layout.focused_surface(), self.layout.epoch);
+        for i in 0..self.interactions.len() {
+            let Some(b) = self.interactions[i].as_mut() else {
+                continue;
+            };
+            let has = at == Some(b.surface);
+            if core::mem::replace(&mut b.focused, has) && !has {
+                let (conn, leaf, binding) = (b.conn, b.leaf, b.id.locator());
+                let lost = Body::FocusLost {
+                    leaf,
+                    binding,
+                    epoch,
+                };
+                let _ = self.ordered_emit(conn, lost);
+            }
+        }
         for i in 0..self.owners.len() {
             let Some((conn, bound, had)) = self.owners[i]
                 .as_ref()
@@ -134,7 +155,7 @@ impl Comp {
                     Body::FocusLost {
                         leaf: 0,
                         binding: bound.binding,
-                        epoch: self.layout.epoch,
+                        epoch,
                     },
                 );
             }
@@ -294,6 +315,7 @@ impl Comp {
                 state: s,
                 context: None,
                 last_controller: 0,
+                focused: self.layout.focused_surface() == Some(surface),
             });
             self.interaction_notify_terminal(slot);
             return Ok(Reply {
@@ -402,7 +424,8 @@ impl Conn {
     }
 }
 
-use libhalcyon::interaction_events::{Body, Journal, Record};
+use libhalcyon::interaction_events::{Body, Journal, Record, BINDINGS};
+const _: () = assert!(super::pane::MAX_PANES < BINDINGS);
 pub(super) struct Feed {
     conn: u64,
     journal: Journal,
@@ -418,7 +441,7 @@ impl Comp {
             .position(Option::is_none)
             .ok_or(p9::E_NOMEM)?;
         let next = self.next_ordered.checked_add(1).ok_or(p9::E_NOMEM)?;
-        let mut journal = Journal::new(self.next_ordered).ok_or(p9::E_INVAL)?;
+        let mut journal = Journal::new(self.next_ordered).ok_or(p9::E_NOMEM)?;
         for b in self
             .interactions
             .iter()
@@ -474,23 +497,6 @@ impl Comp {
             .journal
             .pop()
             .map_err(|_| super::E_IO)
-    }
-    pub(super) fn interaction_focus_lost(&mut self, surface: usize) {
-        for i in 0..self.interactions.len() {
-            if let Some(b) = &self.interactions[i] {
-                if b.surface == surface {
-                    let (conn, event) = (
-                        b.conn,
-                        Body::FocusLost {
-                            leaf: b.leaf,
-                            binding: b.id.locator(),
-                            epoch: self.layout.epoch,
-                        },
-                    );
-                    let _ = self.ordered_emit(conn, event);
-                }
-            }
-        }
     }
     fn interaction_retire(&mut self, i: usize) {
         if let Some(b) = self.interactions[i].take() {

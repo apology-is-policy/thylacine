@@ -99,6 +99,15 @@ lc_expect "corvus: imperium: SAK with nothing pending" "trusted episode complete
 after 1500
 key "ret"
 lc_expect "clipboard-probe: hold PASS" "old connection retired; fresh binding after SAK reads intact clipboard"
+after 500
+type "kaua-term-probe --clipboard own-hold\n"
+lc_expect "clipboard-probe: own SAK READY" "a program with a tile of its own is registered when secure attention comes"
+key "ctrl+alt+f10"
+key "ret"
+lc_expect "corvus: imperium: SAK with nothing pending" "second trusted episode completed"
+after 1500
+key "ret"
+lc_expect "clipboard-probe: own-hold PASS" "its connection is retired; it registers again and reads the clipboard"
 capture clipboard-restored
 lc_pass "native clipboard: two process identities, fragmented20KiB, physical F10 cancellation and reconnect"
 lc_quit

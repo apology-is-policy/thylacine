@@ -820,6 +820,78 @@ mod tests {
         i.seat(Some(2));
         assert!(!i.registered(peer(), s));
     }
+    /// The compositor merges what nobody has read yet. Told one by one or merged, the same
+    /// happenings leave a reader the same.
+    #[test]
+    fn a_merged_journal_tells_a_reader_no_less() {
+        use libhalcyon::interaction_events::{Body, Journal};
+        let mut seed = 1u64;
+        let mut some = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for round in 0..5000 {
+            let waits = some(6);
+            let start = || {
+                let mut i = owner();
+                let t = register(&mut i);
+                let (bound, o) = register_own(&mut i);
+                copy(&mut i, t, b"text");
+                let s = if waits % 2 == 0 { t } else { o };
+                let staged = stage(&mut i, s, b"half");
+                let q = match waits / 2 {
+                    0 => Some(i.get(peer(), s, target(), 0).unwrap()),
+                    1 => Some(i.commit(peer(), s, target(), staged, i.generation(), 0).unwrap()),
+                    _ => None,
+                };
+                (i, q, [t, o], s, staged, bound.binding)
+            };
+            let hear = |i: &mut Interaction, q: Option<Request>, body: Body| match body {
+                Body::Decision { result, .. } => i.complete(q.unwrap(), Some(peer()), Ok(result.unwrap()), 0),
+                body => i.observe(body).unwrap().map(Completion::Clipboard),
+            };
+            let (mut told, q, scopes, s, staged, own) = start();
+            let mut merged = start().0;
+            let mut journal = Journal::new(1).unwrap();
+            journal.pop().unwrap();
+            let (mut of_told, mut of_merged) = (alloc::vec::Vec::new(), alloc::vec::Vec::new());
+            let (mut epoch, mut job) = (10, 5);
+            let (count, decided) = (some(12), some(12));
+            for k in 0..=count {
+                if let Some(q) = q.filter(|_| k == decided.min(count)) {
+                    let body = Body::decision(q, Ok(receipt(q, epoch)));
+                    of_told.extend(hear(&mut told, Some(q), body));
+                    journal.push(body).unwrap();
+                }
+                epoch += 1;
+                job += some(3) / 2;
+                let body = match some(20) {
+                    0..=5 => Body::FocusLost { leaf: 2, binding: 4, epoch },
+                    6..=11 => Body::FocusLost { leaf: 0, binding: own, epoch },
+                    12..=16 => Body::Terminal { leaf: 2, binding: 4, foreground: job, subject: some(2) * 17 },
+                    17 => Body::Retired { leaf: 2, binding: 4 },
+                    18 => Body::Retired { leaf: 0, binding: own },
+                    _ => Body::Reset,
+                };
+                of_told.extend(hear(&mut told, q, body));
+                journal.push(body).unwrap();
+                if some(3) == 0 {
+                    let r = journal.pop().unwrap().unwrap();
+                    of_merged.extend(hear(&mut merged, q, r.body));
+                }
+            }
+            while let Some(r) = journal.pop().unwrap() {
+                of_merged.extend(hear(&mut merged, q, r.body));
+            }
+            let rest = |i: &mut Interaction| {
+                (scopes.map(|s| i.registered(peer(), s)), i.busy(), i.write(peer(), s, staged, 0, b"half", 0))
+            };
+            assert_eq!(alloc::format!("{of_merged:?}"), alloc::format!("{of_told:?}"), "round {round}");
+            assert_eq!(rest(&mut merged), rest(&mut told), "round {round}");
+        }
+    }
     fn control_request(i: &mut Interaction, publish: bool, now: u64) -> Request {
         if publish {
             i.publish(terminal(), peer(), now).unwrap()

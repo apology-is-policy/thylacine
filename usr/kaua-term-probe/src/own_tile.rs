@@ -11,7 +11,7 @@ use libhalcyon::{interaction_body::Request, interaction_wire::Mode};
 use libthyla_rs::{
     io::Read,
     process::Command,
-    t_putstr,
+    t_putstr, t_read,
     time::{monotonic_ns, sleep, Duration},
     T_OREAD,
 };
@@ -69,16 +69,58 @@ fn tile(ring: &EventRing) -> Result<(Surface, u32)> {
     Ok((surface, id))
 }
 
-/// Another process, which `parent` started and which has no tile: refused while its
-/// parent has two.
+/// Another process, started by one that has two tiles and is registered: refused by
+/// those, and taken by one of its own, beside its parent.
 fn child() -> Result<()> {
-    expect(asked()?.1, EPERM, "a child came in by its parent's tile")
+    expect(asked()?.1, EPERM, "a child came in by its parent's tile")?;
+    let ring = EventRing::connect().map_err(|_| "compositor")?;
+    let (_surface, at) = tile(&ring)?;
+    focus(&ring, at)?;
+    let (mut own, errno) = asked()?;
+    expect(errno, 0, "a second program refused with a tile")?;
+    reads(&mut own, "in the child's tile")
+}
+/// Registers as soon as the service has let the earlier connection go.
+fn again() -> Result<Client> {
+    let deadline = monotonic_ns() + PATIENCE_NS;
+    loop {
+        if let Ok((c, 0)) = asked() {
+            return Ok(c);
+        }
+        if monotonic_ns() >= deadline {
+            return Err("not registered again");
+        }
+        sleep(Duration::from_millis(50)).map_err(|_| "a pause")?;
+    }
+}
+/// Secure attention with a registration of this kind alive. The keyboard is the
+/// terminal's meanwhile, for the key that says it is over.
+fn hold() -> Result<()> {
+    let ring = EventRing::connect().map_err(|_| "compositor")?;
+    let terminal = focused(&ring)?;
+    let (_surface, at) = tile(&ring)?;
+    focus(&ring, at)?;
+    let mut own = again()?;
+    own.replace(TEXT)?;
+    focus(&ring, terminal)?;
+    t_putstr("clipboard-probe: own SAK READY\n");
+    let mut key = [0u8; 1];
+    if unsafe { t_read(0, key.as_mut_ptr(), 1) } <= 0 {
+        return Err("hold input");
+    }
+    if own.text().is_ok_and(|r| r.is_ok()) || own.call(Request::Hello).is_ok() {
+        return Err("SAK retained the connection of a program with a tile");
+    }
+    drop(own);
+    focus(&ring, at)?;
+    reads(&mut again()?, "after SAK, registered again")
 }
 
 pub fn test(mode: &str) -> Result<()> {
     match mode {
         "own" => {}
         "own-child" => return child(),
+        "own-hold" => return hold(),
         _ => return Err("mode"),
     }
     expect(asked()?.1, EPERM, "registered without a tile")?;
@@ -117,6 +159,22 @@ pub fn test(mode: &str) -> Result<()> {
     }
     focus(&ring, at_first)?;
     reads(&mut own, "back in its tile, on the same registration")?;
+    // What was begun before the focus went is over, though it has come back.
+    let (transfer, generation) = own.staged(b"never")?;
+    focus(&ring, terminal)?;
+    focus(&ring, at_first)?;
+    if own.commit(transfer, generation).is_ok() {
+        return Err("a copy outlived the loss of the focus");
+    }
+    reads(&mut own, "the copy before that one")?;
+    // One connection a process, also when it is not registered at the moment.
+    own.call(Request::Unbind { scope: own.scope })?;
+    if matches!(asked(), Ok((_, 0))) {
+        return Err("two connections of one program");
+    }
+    drop(own);
+    let mut own = again()?;
+    reads(&mut own, "registered again")?;
     t_putstr("clipboard-probe: own TILES\n");
     // One tile closes, the registration stays; with the other it ends, unasked.
     drop(first);

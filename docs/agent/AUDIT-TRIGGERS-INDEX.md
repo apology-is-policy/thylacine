@@ -242,6 +242,7 @@
 - HI-1 application transaction records: `usr/halcyond/src/apprecord.rs`, observed publication, servicewire aggregate budgets and `tools/test-app-records.py`.
 
 - HI-1 application operation dispatcher: `usr/halcyond/src/application.rs`, borrowed `interaction_body` response encoding and `tools/test-application-dispatch.py`.
+- HI-1 a program with a tile of its own: `own/interaction` and BindOwner -- `usr/tapestryd/src/interaction.rs` (`owners`), `interaction_control.rs`, `interaction_events.rs`, `controllers.rs` (`prepare_own`), `paneroute.rs` (`Door`), `Locator::own`; authority is the kernel-sampled peer's surface in the layout, with the focus at every CHECK.
 
 - HI-1 native application adapter: paneplace/session_seat/session, pool/wire/application, actual protocol fixture and native clipboard/deadline probes.
 

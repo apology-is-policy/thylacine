@@ -41,6 +41,7 @@ cases = [
     ('leaked-publish', 'application', '                owner.disconnect(self.peer.connection);', '', 'clunk_cancels_publication_and_late_receipt_cannot_bind_reused_fid'),
     ('leaked-owner', 'application', 'Op::Publish | Op::BindOwner', 'Op::Publish', 'a_program_with_a_tile_of_its_own_registers_without_a_route'),
     ('own-as-a-pane', 'application', 'Door::Own => owner.publish_own(peer, context, epoch, now),', 'Door::Own => Err(Failure::Gone),', 'a_program_with_a_tile_of_its_own_registers_without_a_route'),
+    ('slot-a-connection', 'application', 'Door::Own => self.peer.stripes | OWNER,', 'Door::Own => self.peer.connection | OWNER,', 'a_program_with_a_tile_of_its_own_registers_without_a_route'),
     ('ninth-fid', 'application', 'pub const FIDS: usize = 8;', 'pub const FIDS: usize = 9;', 'aggregate_fid_input_uses_transport_remainder_and_never_per_fid_quota'),
 ]
 

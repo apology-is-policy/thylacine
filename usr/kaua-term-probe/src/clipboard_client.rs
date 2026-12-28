@@ -41,8 +41,18 @@ impl Client {
         Err("registration deadline")
     }
     /// A connection that has said Hello, and the session: by the terminal's locator, or
-    /// by `own`, for a process with a tile.
+    /// by `own`, for a process with a tile. The service takes one new connection of a
+    /// process at a time, and one that was just dropped can still be the one.
     pub(crate) fn open(own: bool) -> Result<(Self, u64)> {
+        for _ in 0..20 {
+            if let Ok(found) = Self::open_once(own) {
+                return Ok(found);
+            }
+            time::sleep(time::Duration::from_millis(50)).map_err(|_| "connection wait")?;
+        }
+        Self::open_once(own)
+    }
+    fn open_once(own: bool) -> Result<(Self, u64)> {
         let mut addr = env::var("HALCYON_INTERACTION").ok_or("no interaction locator")?;
         if own {
             let at = interaction_native::parse_locator(addr.as_bytes()).ok_or("locator shape")?;
@@ -222,6 +232,11 @@ pub(crate) fn publish(text: &[u8]) -> Result<()> {
 }
 impl Client {
     pub(crate) fn replace(&mut self, text: &[u8]) -> Result<()> {
+        let (transfer, generation) = self.staged(text)?;
+        self.commit(transfer, generation)
+    }
+    /// All of a copy but its commit.
+    pub(crate) fn staged(&mut self, text: &[u8]) -> Result<(u64, u64)> {
         let c = self;
         let (old, generation, _) = c.get()?;
         c.call(Request::Cancel { transfer: old })?;
@@ -242,6 +257,10 @@ impl Client {
                 data: part,
             })?;
         }
+        Ok((transfer, generation))
+    }
+    pub(crate) fn commit(&mut self, transfer: u64, generation: u64) -> Result<()> {
+        let c = self;
         let id = c.next;
         let b = c.call(Request::Commit {
             scope: c.scope,
@@ -308,7 +327,15 @@ fn test(mode: &str) -> Result<()> {
             return Err("park input");
         }
         let mut output = [0u8; 24];
-        if unsafe { t_pread(c.file.as_raw_fd() as i64, output.as_mut_ptr(), output.len(), 0) } >= 0 {
+        if unsafe {
+            t_pread(
+                c.file.as_raw_fd() as i64,
+                output.as_mut_ptr(),
+                output.len(),
+                0,
+            )
+        } >= 0
+        {
             return Err("park connection survived SAK");
         }
         drop(c);

@@ -10,7 +10,7 @@ use crate::{apprecord::{CachedReply, Progress, Record, Ticket},
     clipbroker::{Completed, Outcome, Target}, controllers::Peer,
     hostbindings::{Bindings, Desired}, interaction::{Completion, Interaction}, paneroute::Door};
 use libhalcyon::{interaction_body::{EncodedResponse, Request, Response, Scope},
-    interaction_control::{Op, Request as Admission}, interaction_wire::{Failure, MAX_RECORD}};
+    interaction_control::{Op, Request as Admission, OWNER}, interaction_wire::{Failure, MAX_RECORD}};
 
 /// Borrowed service-executor state for one bounded native dispatch pass.
 /// The one queued request belongs to the HIA owner even if its client closes.
@@ -76,6 +76,15 @@ impl Application {
     }
     pub fn output_reserved(&self) -> usize { 0 } // all reply metadata is inline
     pub fn door(&self) -> Option<Door> { self.door }
+    /// Whose control connection this is, of which there is one at a time: a pane's, or a
+    /// program's that has a tile of its own. Never the registration, which a client can
+    /// end and make again with the connection left open.
+    pub fn holder(&self) -> Option<u64> {
+        self.door.map(|d| match d {
+            Door::Pane(route) => route.incarnation,
+            Door::Own => self.peer.stripes | OWNER,
+        })
+    }
     pub fn valid(&self, owner: &Interaction) -> bool {
         self.scope.is_none_or(|scope| owner.registered(self.peer, scope))
     }
@@ -503,6 +512,18 @@ mod tests {
         own.open(1, Door::Own).unwrap(); own.open(2, Door::Own).unwrap();
         assert_eq!(own.open(3, h.route), Err(Failure::Denied));
         assert_eq!(own.door(), Some(Door::Own));
+        let held = |stripes, connection| {
+            let peer = Peer { stripes, connection, ..peer };
+            let mut app = Application::new(3, peer).unwrap();
+            assert_eq!(app.holder(), None);
+            app.open(1, Door::Own).unwrap();
+            app.holder()
+        };
+        assert_eq!(own.holder(), held(peer.stripes, 9), "a process has one, on any connection");
+        assert_ne!(own.holder(), held(peer.stripes + 1, 8), "another process has its own");
+        let Door::Pane(route) = h.route else { panic!() };
+        assert_eq!(h.app.holder(), Some(route.incarnation));
+        assert_ne!(h.app.holder(), own.holder());
         core::mem::swap(&mut h.app, &mut own); h.peer = peer;
         let sent = h.send(1, 1, Request::Bind { session: 3, context: 4, epoch: 5 });
         assert_ne!(sent, WriteResult::Answered, "refused");

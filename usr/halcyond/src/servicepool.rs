@@ -47,7 +47,7 @@ pub enum Error {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Class {
     Handshake { deadline: u64 },
-    Control { leaf: u64 },
+    Control { holder: u64 },
     Media,
 }
 #[derive(Clone, Copy)]
@@ -130,15 +130,16 @@ impl Pool {
         }
     }
 
-    /// Only after authenticated live leaf ownership has been verified. The leaf
-    /// is the session's monotone pane identity, not a reusable layout slot.
+    /// Only after authenticated live leaf ownership has been verified. The holder
+    /// is `Application::holder`: the session's monotone pane identity or a process,
+    /// not a reusable layout slot.
     /// Success reserves capacity; it does NOT confer clipboard/focus authority.
-    pub fn promote_control(&mut self, id: Connection, leaf: u64, now: u64) -> Result<(), Error> {
+    pub fn promote_control(&mut self, id: Connection, holder: u64, now: u64) -> Result<(), Error> {
         let index = self.handshake(id, now)?;
         let mut count = 0;
         for e in self.entries.iter().flatten() {
-            if let Class::Control { leaf: held } = e.class {
-                if held == leaf {
+            if let Class::Control { holder: held } = e.class {
+                if held == holder {
                     return Err(Error::LeafBusy);
                 }
                 count += 1;
@@ -147,7 +148,7 @@ impl Pool {
         if count == CONTROL_SLOTS {
             return Err(Error::Full);
         }
-        self.entries[index].as_mut().unwrap().class = Class::Control { leaf };
+        self.entries[index].as_mut().unwrap().class = Class::Control { holder };
         Ok(())
     }
 

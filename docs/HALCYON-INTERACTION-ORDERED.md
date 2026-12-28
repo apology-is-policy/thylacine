@@ -54,6 +54,10 @@ its records carry leaf 0, and a Decision's foreground is 0. It has FocusLost,
 Retired and Decision records and never a Terminal one. FocusLost is sent when the
 focus leaves the last of its tiles, not when it goes from one of them to another.
 
+FocusLost, of either kind, is made where the layout changes and before anything is
+drawn or any request decided, also when the focus goes to a pane that no surface is
+in. A focus that has come back by the time somebody reads is told of all the same.
+
 A successful Decision may have seat generation zero: that is the initial normal
 seat before any secure-attention episode. Seat membership is an explicit option,
 not a nonzero test. A failed Decision has zero focus/seat/foreground. Receipt validation remains in
@@ -61,9 +65,31 @@ the existing controller/Broker owner. Sequences start at one for Ready and never
 wrap or skip; duplicate, missing, malformed or stale records poison the client.
 No application can select a stream or manufacture its source metadata.
 
-Each subscribed connection has a 64-record fixed journal, at most eight journals
-(the existing Tapestry connection ceiling). Inline metadata is compile-time
-bounded to 8 KiB per journal, 64 KiB total, plus eight small routing records.
+Each subscribed connection has a journal whose room, for 334 records or about
+21 KiB, is reserved whole when the stream is selected; a stream that finds no room
+is refused with ENOMEM. At most eight connections can have one, and only a declared
+session's does.
+
+Programs decide how fast the focus and the foreground job change, and the session
+reads one record a round trip, so records that nobody has read yet are merged
+(December 28; by reading, shells that run many short commands in a few panes could
+fill the 64 records the journal had, and a journal that is full ends the session).
+Merged is only what leaves a reader the same, and never across a Decision:
+
+- of one binding the first unread FocusLost stays and later ones add nothing. The
+  Broker keeps the earliest boundary, and whatever a loss cancels was begun by a
+  Decision;
+- a Terminal takes out the unread ones of its binding that have another foreground
+  epoch, for an epoch is never used again. Under the SAME epoch each state is told
+  (three at most: two that differ have ended every registration there was), since a
+  nomination that went and came back would show no trace in the last state;
+- Retired takes out what is unread of its binding, and a second Reset adds nothing.
+
+One request is out at a time, so one Decision at most is unread, with a run of
+records before it and one after. The room is what 33 terminals and 33 programs with
+tiles of their own can leave in two such runs, so no program can fill it. Sequence
+numbers are given as records are read; there is no gap.
+
 Each consumer retains one 80-byte read buffer and one 80-byte write buffer,
 page-rounded by Loom registration. One read and one write may be in flight,
 with distinct buffers/tags. Teardown joins/removes the ring before freeing
@@ -74,7 +100,8 @@ sleeps on readiness. Consuming a record therefore cannot depend on an unrelated
 HSC timeout to arm the next read. No 100 Hz polling or unsolicited 9P reply is
 introduced.
 
-Overflow or sequence exhaustion poisons the stream, discards unread entries,
+Overflow (which the bound above excludes), a record that no reader would take or
+sequence exhaustion poisons the stream, discards unread entries,
 invalidates that connection's published interaction contexts and fails pending
 reads. It never overwrites an old loss event with a new focus state. Consumers
 retire local controllers/transfers and stop admission on any stream fault.

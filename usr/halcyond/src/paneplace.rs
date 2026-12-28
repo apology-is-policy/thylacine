@@ -371,12 +371,8 @@ impl crate::session_seat::Applications for Applications<'_> {
         let app = c.protocol.application.as_mut().ok_or(Error::Io)?;
         if app.decision(owner, q, fresh, result, now).is_err() { self.remove(i, owner)?; return Ok(true); }
         if !c.charged && app.scope().is_some() {
-            // One control connection a pane, and one a program with its own tile.
-            let leaf = match app.door().ok_or(Error::Io)? {
-                Door::Pane(route) => route.incarnation,
-                Door::Own => q.binding,
-            };
-            if self.pool.promote_control(c.id, leaf, libthyla_rs::time::monotonic_ns()).is_err() {
+            let holder = app.holder().ok_or(Error::Io)?;
+            if self.pool.promote_control(c.id, holder, libthyla_rs::time::monotonic_ns()).is_err() {
                 self.remove(i, owner)?;
             } else { c.charged = true; }
         }

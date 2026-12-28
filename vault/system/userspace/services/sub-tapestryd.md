@@ -201,7 +201,7 @@ series against a server, an account and the kernel's own rounding, on every buil
 
 A fresh live kernel peer matching the declared session may select HIO1 on one
 unused ctl fid. The normal compositor owner orders terminal snapshots, focus
-loss, retirement, reset and HIA decisions in one bounded 64-record journal per
+loss, retirement, reset and HIA decisions in one bounded, merging journal per
 connection. At most one read parks on that fid. Clunk/reset/disconnect removes
 it; flush cancels the pending tag. Overflow poisons all unread history and clears
 that connection's published contexts. Exact HIA retries use the existing cached
@@ -264,10 +264,15 @@ process: the declared connection, the request and whether the program has the fo
 It is accepted while a surface with the subject's `owner_peer`, not made by the
 session's own connection, stands in the layout; a later one of the same process
 replaces it, and no controller generation is taken twice. An owner's Check wants
-the stored scope and one of the program's surfaces focused. `owner_focus`, at every
-focus change, sends FocusLost only when the focus leaves the last of its tiles; the
-sweep retires an owner without a tile; a seat change, a full journal or the end of
-the stream drops every owner, for its registration is also its published context.
+the stored scope and one of the program's surfaces focused. `interaction_sweep` retires
+an owner without a tile, and tells terminals and owners of a focus they have lost, an
+owner only when it leaves the last of its tiles. It is the FIRST thing `reconcile` does,
+before a pass can end early for want of a screen, and it runs before every request is
+decided. `focus_sync` at the tail of reconcile is for the clients' own focus events and
+has no part in it: it compares with a remembered surface that `retire` clears, so a tile
+that closed onto an empty pane used to leave no notice. A seat change, a failed journal
+or the end of the stream drops every owner, for its registration is also its published
+context.
 The number (bit 63 set) says the kind before any table is looked at.
 
 ## October 1 startup recheck
