@@ -587,6 +587,51 @@ STEPS
 run fills-website <<STEPS
 open=$web/fills.html => $full | web/fills.html | - | 1/1
 STEPS
+# An index is as large as its keys, which lie in memory with the records; a page cannot make many of them for nothing. Nor is a said
+# size believed for what the cache keeps: it is charged the real size that it holds in memory, the address and the words along with it.
+cat > one/fills-index.html <<'PAGE'
+<!DOCTYPE html><title>...</title><script>
+const big = 'x'.repeat(1 << 20), records = 30, indexes = 40;
+const open = (name, version, upgrade) => new Promise((done, fail) => {
+    const request = indexedDB.open(name, version);
+    if (upgrade) request.onupgradeneeded = () => upgrade(request.result, request.transaction);
+    request.onsuccess = () => done(request.result);
+    request.onerror = () => fail(request.error || new Error('open'));
+    request.onblocked = () => fail(new Error('blocked'));
+});
+(async () => {
+    const base = await open('fill', 1, db => db.createObjectStore('s', { keyPath: 'id' }));
+    await new Promise((done, fail) => {
+        const all = base.transaction('s', 'readwrite'), store = all.objectStore('s');
+        for (let i = 0; i < records; i++) store.put({ id: i, idx: big });
+        all.oncomplete = done; all.onabort = () => fail(all.error);
+    });
+    base.close();
+    let kept = 'kept';
+    try { (await open('fill', 2, (db, all) => { const store = all.objectStore('s'); for (let i = 0; i < indexes; i++) store.createIndex('i' + i, 'idx'); })).close(); }
+    catch (error) { kept = 'refused'; }
+    document.title = `fills-index: indexes ${kept}`;
+})().catch(error => { document.title = `fills-index: ${error}`; });
+</script>
+PAGE
+cat > one/fills-cache.html <<'PAGE'
+<!DOCTYPE html><title>...</title><script>
+const big = 'p'.repeat(1 << 20), most = 150;
+(async () => {
+    const cache = await caches.open('fill');
+    let kept = 0, title;
+    try { for (let n = 0; n < most; n++) { await cache.put(new Request('http://localhost/' + n + big), new Response('x')); kept = n + 1; } title = `all ${most} kept`; }
+    catch (error) { title = `${error.name} at ${kept}`; }
+    document.title = `fills-cache: ${title}`;
+})().catch(error => { document.title = `fills-cache: ${error}`; });
+</script>
+PAGE
+run fills-index <<STEPS
+open=file://$one/fills-index.html => fills-index: indexes refused | /one/fills-index.html | /one/ | 1/1
+STEPS
+run fills-cache <<STEPS
+open=file://$one/fills-cache.html => ~fills-cache: \w+ at \d+ \| /one/fills-cache\.html \| /one/ \| 1/1
+STEPS
 # Workers of a website. One that is asked for in the name of another process is refused, and none runs in a local page's process.
 run works --taken <<STEPS
 open=$L?leads#then=works&$its => works: its own registered, for another refused | web/taken.html?works# | - | 2/2
