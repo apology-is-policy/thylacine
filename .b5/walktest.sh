@@ -509,6 +509,21 @@ open=$other/w.html => ~.*
 open=about://localhost/ => ~.*about://localhost/.*
 granted=https://localhost/ => ~.*\(not granted\)
 STEPS
+run pries-data <<STEPS
+open=$other/w.html => ~.*
+open=data://localhost/,x => ~.*
+granted=https://localhost/ => ~.*\(not granted\)
+STEPS
+run pries-x <<STEPS
+open=$other/w.html => ~.*
+open=x://localhost/ => ~.*
+granted=https://localhost/ => ~.*\(not granted\)
+STEPS
+run pries-about-locally <<STEPS
+open=file://$one/a.html => ~.*
+open=about://localhost/ => ~.*about://localhost/.*
+granted=https://localhost/ => ~.*\(not granted\)
+STEPS
 # A process is for one website. The way to it leads over another one, in a process that has shown nothing yet; then that one is opened, and is not shown by the
 # process of before.
 run crosses-over --taken <<STEPS

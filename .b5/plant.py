@@ -225,6 +225,9 @@ F=[
  (107,'walk:embeds-locally','the same for a local page',None,None,None),
  # A non-http address that carries a website's host gives a process that website. (review 6 F1, the grant gate; mayBeThereAt is fault 109's, not here.)
  (126,'walk:pries-about','a non-http address that carries a website\'s host gives a process that website',U+'Network/NetworkProcessProxy.cpp','    if (!firstPartyForCookies.domain().isEmpty() && firstPartyForCookies.protocol() != "http"_s && firstPartyForCookies.protocol() != "https"_s)\n        return completionHandler();\n','    if (!planted(126) && !firstPartyForCookies.domain().isEmpty() && firstPartyForCookies.protocol() != "http"_s && firstPartyForCookies.protocol() != "https"_s)\n        return completionHandler();\n'),
+ (126,'walk:pries-data','the same by a data address that carries a host',None,None,None),
+ (126,'walk:pries-x','the same by a scheme nobody knows',None,None,None),
+ (126,'walk:pries-about-locally','the same for a local page',None,None,None),
  (109,'walk:says-part-site','a website says that its page is at another one',W,'    return mayBeAddressOf(process, url) && (!isOfWebsite ||','    return mayBeAddressOf(process, url) && (planted(109) || !isOfWebsite ||'),
  (109,'walk:says-open-site','the same, as what a script opened',None,None,None),
  (110,'walk:poses','the history brings a process another website',PO,'(site.protocol() == "http"_s || site.protocol() == "https"_s) && !process.isOnlyFor(','!planted(110) && !(planted(112) && (!process.hasCommittedAnyProvisionalLoads() || process.hasGoneTo(url))) && (site.protocol() == "http"_s || site.protocol() == "https"_s) && !process.isOnlyFor('),
