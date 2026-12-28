@@ -252,6 +252,27 @@ fn it_is_said_how_it_went_before_nobody_waits_any_more() {
     assert!(good > 300 && late > 60);
 }
 
+/// The first sector has come late, and the card then answers at once, each time, that it is still programming. With an end of its
+/// own the way back took the start past the 10 s after which nobody listens (Astra's case).
+#[test]
+fn the_way_back_ends_with_the_start() {
+    let slow = || {
+        let mut m = model();
+        (m.gets_up_after, m.block_ns, m.cache) = (190, 700_000_000, Some(false));
+        (m.four_lines, m.high_speed) = (false, false);
+        m
+    };
+    let mut m = slow();
+    let _ = started(&mut m);
+    let last = m.commands;
+    assert!(m.seen.ends_with(&[17, 13]) && m.t < 7_000_000_000);
+    let mut m = slow();
+    // Its answer is there before anybody looks.
+    (m.sleeps, m.asleep, m.for_good) = (5_000_000, last..usize::MAX, Some((last, Fault::Says(3 << 9))));
+    let e = Card::start(&mut m, HOST_HZ, Slot::Mute, Pace::Best).err();
+    assert!(matches!(e, Some(Error::Card { index: 13, .. })) && (8_500_000_000..8_700_000_000).contains(&m.t), "{e:?} after {} ms", m.t / 1_000_000);
+}
+
 /// The second start has no time left. That says nothing about the card, and what went wrong with the first one does.
 #[test]
 fn it_is_the_cards_fault_that_is_told() {
