@@ -21,7 +21,8 @@ when the power goes. `docs/MAC-RUNNER.md` 4.4 has the Mac app's side (Quit).
   program, `fshalt`, then only asks.
 - **Every login session ends first** (vote M125). A program's unsaved work is lost, as at a logout.
 - **A machine that can save nothing more is switched off when a person insists** (vote M133): the first
-  try says so and leaves it on, the next goes on without the save.
+  try says so and leaves it on, the next goes on without the save. Where nobody can read a button, nobody can insist:
+  there it says so and goes a minute later (operator, 2026-12-28; section 7).
 
 ## 2. The right
 
@@ -201,6 +202,15 @@ line, the polarity and the key from that node (I-15): the child whose `linux,cod
   it. Once a shutdown has begun, only the button brings another try. While none has, a shell may still
   begin one.
 
+**On a machine without a button it keeps the shutdown alone.** `fshalt` asks for a keeper, and where nobody can read the button yet (the uConsole's
+hangs on its power chip) there would be none. The warden starts the same program there under the name `thylacine,shutdown`, which no node of a tree
+can ask for, with `CAP_POWER` and `CAP_TCB_DIAL` and no hardware at all; the driver refuses to start with any. A program's request is carried through as
+above. Nobody can insist there, and vote M133 wants a person who does. So a save that fails is tried again after a minute, then after two, up to once an hour, and the
+machine never goes on without one that could still be made. The console says each time that whoever cuts the power loses what is not saved. An answer that does not
+come is waited for without a bound, and the console says the same at the same pace. What a file server took with it when it ended is lost already, and so is what one
+holds that can save nothing more: no later try can end otherwise. That is said, and a minute later the machine goes. On a card that is the usual end of a write that
+failed: the card's server says yes to no flush after it, and the pool then takes no write until the machine has been started again.
+
 It serves no name (`serves = "none"`), so the warden gives it no right to post one. Nobody holds a
 connection to it either, so the warden starts it again when it dies, within the budget it has for the
 compositor (COMPOSITOR-SUPERVISION.md section 3), and stays resident for that on a machine without a
@@ -216,12 +226,15 @@ display too.
 | the file server does not save, for any reason | the console says why; the machine stays up without logins. The next press tries again, and if that fails too, off without the save |
 | an earlier write was lost, or one write to the disk failed | asked again at once; if that saves, on, and the console says it |
 | the file server does not answer | 30 seconds, then the console says so; its answer ends the machine in order, and a press ends it without the save |
-| there is no file server | nothing is left to save, and on |
+| there never was a file server | nothing is left to save, and on. The driver starts before the file server, so it looks when it starts, when the machine is up, and at each try |
+| there was one, and it came and ended between two of those looks, before the machine was up | it is taken for one that never was: the console says that nothing is left to save, and the machine goes. What it had not saved was lost when it ended, so only the message is wrong. The last such moment is the one between the end of the start and the look that follows it |
+| there is none, and the driver was started when the machine was up already | it cannot know whether there was one: the console says that what one had not saved is lost, and the next press ends the machine |
 | the file server ends without an answer, before it is asked or after | the console says that what it had not saved is lost; the next press ends the machine |
 | a panel of the trusted path is open | the sessions are ended at once; the lines wait until the panel is over, for a minute at most, and the next steps with them |
 | the file server does not end | 20 seconds, then on: what the commit covered is safe |
 | the driver dies | the warden starts it again, and it finds the state closing and goes on; it does not know what the file server has answered, so one that had saved and ends then is said to have given no answer |
 | neither PSCI nor a power block that the kernel knows | the console says that the machine can be switched off by hand |
+| there is no button | every "next press" of this table is a new try after a while, and none goes on without a save that could still be made. Where nothing can be saved any more, the machine goes a minute after it has said so. An answer that does not come is waited for, and the console repeats what cutting the power costs |
 
 The Mac app has its own bound over all of it (MAC-RUNNER 4.4).
 
@@ -230,4 +243,35 @@ The Mac app has its own bound over all of it (MAC-RUNNER 4.4).
 - A warning to the user's programs before they are ended.
 - The system's services are not ended. What one of them has written to a file that it still holds open,
   and has not synced, may be lost, as when the power is cut. Corvus syncs what it keeps.
-- The power button of a board whose key hangs on another controller; suspending.
+- The power button of a board whose key hangs on another controller (its shutdown is kept, section 7); suspending.
+
+## 10. When nobody shuts the machine down (draft, 2026-12-28)
+
+A battery that is empty and a plug that is pulled ask nobody. Until now a program's `fsync` alone put a change on the
+disk, besides memory pressure and an orderly end: a file closed 115 s before the machine was killed came back with
+14.4 of its 20 MB, and one closed 25 s before was not there. Nothing was damaged, for a commit of Stratum's is whole or
+not there at all. The question is only how much of the last work is missing.
+
+**The promise.** What a program has written is on the disk about 6 seconds later, synced or not: up to 1 s in the
+kernel, up to 5 s in the file server, and the commit itself. A program that needs to know calls `fsync`, as ever.
+
+| Where a change waits | Until now | From here on |
+|---|---|---|
+| the kernel, a file's small appends (up to 256 KiB per open file) | until the file is closed, synced, full, or looked at through another open | 1 s after the oldest of them (LARDER-DESIGN 12.7) |
+| Stratum, its buffer and the trees in memory | until somebody syncs, or room is short | 5 s after the oldest change that no commit holds (Stratum, SPECIFICATION 6.4) |
+| a program's own buffer | its own business | the same |
+
+**Why the oldest change and not the last.** A log that gets a line each second would put the save off for ever.
+Counted from the oldest, a pool that nobody writes to is not written to either, and the disk of an idle machine rests.
+
+**What it costs.** A commit writes about 124 KiB at the least, with two flushes of the disk. While somebody writes all the time that
+is one each 5 s; it is the number to look at on an SD card, whose cells wear out. The seconds can be set for that:
+
+**A word on the kernel's command line**, `thylacine.commit-interval=S`, whole seconds from 0 to 86400. joey hands it to the
+pool's server; the system's own disk is read only and has no use for it. Without the word it is 5. With 0 nothing is saved by the
+clock, in the server or in the kernel, and joey says so in one line at the start: that is for the tests that have to
+show that a shutdown saves (`ls-power`), and for whoever wants the old behaviour. A word that is no such number, or that stands there
+twice, is said on the console and 5 stands: it is the safe side, and no reason not to start.
+
+**What fails.** A save by the clock that fails is tried again after 1, 2, 4 and up to 16 intervals; the next `fsync` hears of
+lost data as before, and the shutdown's own save (section 5) is unchanged. A pool that is wedged says so once.

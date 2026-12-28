@@ -3439,6 +3439,8 @@ void test_p9_closer_unheld_session_ends_at_a_handle(void);
 void test_p9_closer_unheld_session_ends_behind_a_closer(void);
 void test_p9_closer_unheld_session_ends_behind_the_pump(void);
 void test_p9_closer_unheld_counts_an_open_once(void);
+void test_p9_closer_an_old_run_lands(void);
+void test_p9_closer_an_old_run_is_queued_once(void);
 void test_p9_closer_dying_lock_release_flushes_shared_run(void);
 void test_9p_srvconn_transport_attach_stamps_conn_ends(void);
 void test_9p_srvconn_transport_unread_answers_free_the_server(void);

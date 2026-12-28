@@ -3626,7 +3626,7 @@ building them buys no v1.0 fidelity the baked bundle does not already deliver;
 **The manifest is a `config.json` subset** (OCI runtime-spec shaped, so a future
 `viv pull`'s output composes without translation): v1.0 reads `root.path`,
 `process.args`, `process.env`, `process.cwd`, and the annotation
-`org.thylacine.net` (`"granted"` mounts `/net`). Unknown fields are ignored;
+`org.thylacine.net` (`"granted"` mounts `/net`; without a network there the run is refused). Unknown fields are ignored;
 missing required fields fail closed. The phenotype declaration (§12.1 rule 1)
 rides this same manifest once V-1b lands the kernel side.
 

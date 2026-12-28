@@ -807,6 +807,8 @@ void dev9p_wb_test_loss_gen(struct p9_client *cl, u64 path, u64 gen, int err) {
 }
 #endif // KERNEL_TESTS
 
+static void wb_ager_arm(void);
+
 // The dev9p_write staging decision. Returns:
 //   > 0  -- staged (== count); no wire op, no invalidate (moved to flush)
 //   == 0 -- not staged; any ordering-required flush already done; the caller
@@ -897,10 +899,15 @@ static long wb_write_prepare(struct dev9p_priv *p, struct Spoor *c,
             p->wb_buf = nb;
             p->wb_cap = ncap;
         }
-        if (p->wb_len == 0) p->wb_off = offset;
+        bool begins = p->wb_len == 0;
+        if (begins) {
+            p->wb_off   = offset;
+            p->wb_since = timer_now_ns();
+        }
         co_copy(p->wb_buf + p->wb_len, data, count);
         p->wb_len += count;
         spin_unlock(&p->wb_lock);
+        if (begins) wb_ager_arm();
         return (long)count;
     }
 }
@@ -3707,7 +3714,9 @@ static int dev9p_lock_flush_job_run(struct p9_close_job *job,
         rc = wb_flush_locked(p, c->qid.path);
     wb_release_dead_locked(p);       // a no-op while the anchor stands
     bool gone = p->wb_len == 0 && p->wb_flushers == 0;
+    p->wb_aging = false;
     spin_unlock(&p->wb_lock);
+    if (!gone) wb_ager_arm();        // a run that stands still has an age
     if (!j->release_locks) return rc;
     // Past the last close nothing stages again, so with its run gone the open
     // leaves the registry now, not at its last reference (12.6): another open
@@ -3759,6 +3768,106 @@ static int dev9p_lock_flush_queue(struct dev9p_priv *p, struct Spoor *c,
     }
     return 0;
 }
+
+// =============================================================================
+// The ager (LARDER-DESIGN 12.7): a held run is flushed DEV9P_WB_AGE_NS after its
+// first byte came, whether or not anybody looks at the file.
+// =============================================================================
+
+// Set by whoever begins a run, once that run is visible; cleared by the ager
+// before it looks. A look takes the bucket's lock and each holder's wb_lock, so of
+// a run and a look one sees the other: the look finds the run, or the run began
+// behind the look's locks and finds the flag clear.
+static bool          g_wb_armed;
+static struct Rendez g_wb_ager;        // starts zeroed, as rendez_init leaves it
+
+static void wb_ager_arm(void) {
+    if (__atomic_load_n(&g_wb_armed, __ATOMIC_ACQUIRE)) return;
+    if (!__atomic_exchange_n(&g_wb_armed, true, __ATOMIC_ACQ_REL))
+        (void)wakeup(&g_wb_ager);
+}
+
+static int wb_ager_armed_cond(void *arg) {
+    (void)arg;
+    return __atomic_load_n(&g_wb_armed, __ATOMIC_ACQUIRE) ? 1 : 0;
+}
+
+// Have each run that is old enough at `now` flushed by its session's closer, so
+// this never waits for a server. When to look again, or 0 with nothing held that
+// is not on its way.
+static u64 wb_sweep(u64 now) {
+    u64 next = 0;
+    for (u32 i = 0; i < WB_REG_BUCKETS; i++) {
+        struct wb_reg_bucket *b = &g_wb_reg[i];
+        for (bool more = true; more;) {
+            struct Spoor *due[WB_LEG_VISIT_MAX];
+            u32 n = 0;
+            more = false;
+            spin_lock(&b->lock);
+            for (struct dev9p_wb_reg *e = b->head; e; e = e->next) {
+                struct dev9p_priv *h = e->holder;
+                if (!h) continue;                        // a closer has the run already
+                if (n == WB_LEG_VISIT_MAX) { more = true; break; }
+                spin_lock(&h->wb_lock);
+                u64  at  = h->wb_since + DEV9P_WB_AGE_NS;
+                bool any = h->wb_len != 0 && !h->wb_aging;
+                bool old = any && at <= now;
+                // A Spoor past its last reference is closing, and its close hands
+                // the run on.
+                if (old && !spoor_tryref(h->wb_spoor)) any = old = false;
+                if (old) h->wb_aging = true;
+                spin_unlock(&h->wb_lock);
+                if (old)                              due[n++] = h->wb_spoor;
+                else if (any && (!next || at < next)) next = at;
+            }
+            spin_unlock(&b->lock);
+            for (u32 k = 0; k < n; k++) {
+                struct dev9p_priv *h = priv_of(due[k]);
+                if (dev9p_lock_flush_queue(h, due[k], /*release_locks=*/false,
+                                           /*staged=*/true) != 0) {
+                    // No memory, or a test's bare client: a second later again.
+                    spin_lock(&h->wb_lock);
+                    h->wb_aging = false;
+                    spin_unlock(&h->wb_lock);
+                    if (!next || now + DEV9P_WB_AGE_NS < next) next = now + DEV9P_WB_AGE_NS;
+                    more = false;                        // it would be found again now
+                }
+                spoor_clunk(due[k]);   // may be the last reference: dev9p_close, which never waits
+            }
+        }
+    }
+    return next;
+}
+
+void dev9p_wb_ager_main(void) {
+    for (;;) {
+        (void)sleep(&g_wb_ager, wb_ager_armed_cond, NULL);
+        for (;;) {
+            __atomic_store_n(&g_wb_armed, false, __ATOMIC_RELEASE);
+            u64 next = wb_sweep(timer_now_ns());
+            if (!next) break;
+            (void)tsleep(&g_wb_ager, wb_flush_wait_never, NULL, next);
+        }
+    }
+}
+
+#ifdef KERNEL_TESTS
+u64 dev9p_wb_sweep_for_test(u64 now) {
+    __atomic_store_n(&g_wb_armed, false, __ATOMIC_RELEASE);
+    return wb_sweep(now);
+}
+
+u64 dev9p_wb_since_for_test(struct Spoor *c) {
+    struct dev9p_priv *p = priv_of(c);
+    if (!p) return 0;
+    spin_lock(&p->wb_lock);
+    u64 since = p->wb_len ? p->wb_since : 0;
+    spin_unlock(&p->wb_lock);
+    return since;
+}
+
+bool dev9p_wb_ager_armed_for_test(void) { return wb_ager_armed_cond(NULL) != 0; }
+#endif // KERNEL_TESTS
 
 // A loose cached open binds a fid on its first need, by walking the run that
 // minted it again from the start it kept. It accepts only the same file: the
