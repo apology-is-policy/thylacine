@@ -194,7 +194,7 @@ Only the board shows: real cards and their timing, the caches, the power, and wh
 - Vote 42: when the card's server dies, the machine says so and wants a restart (section 6), until a later design does better. Refused: to design
   the recovery first.
 
-## 11. Who vouches for the slot (draft, 2026-12-28; with Astra, #bare-metal 1214 to 1220)
+## 11. Who vouches for the slot (draft, 2026-12-28; with Astra, #bare-metal 1214 to 1223; her review: docs/BOARD-CARD-OWNER-REVIEW.md in 349fbe9a0)
 
 The card's driver may not touch a real slot before somebody has said two things about it: its signals are at 3.3 V, and its input clock lies between two
 known bounds. The registers for neither belong to the card's server. A program of its own asks the firmware, the **board's owner**, and the Warden
@@ -206,11 +206,21 @@ boards join the card's supply to the system's 3.3 V, and the switch for the slot
 **The clock.** A sample is no bound, so the profile of the unit pins a pair, L = 71,000,000 and U = 140,000,000 Hz, that the owner and the server both know. The owner
 refuses a sample outside of it. The driver divides by an even number d for which every input of the pair is right in the slow phase: 200,000 d <= L and
 U <= 400,000 d. For this pair that is 350. It refuses a pair that has no such d. The pair leaves a factor of 1.4 to either side of the sample, far more than a crystal and a PLL
-drift. What it does not hold off is a firmware that sets the clock anew while the card is used: the configuration forbids it, and the owner asks
-again while it lives, which finds it late. A checksum makes a wrong byte unlikely and does not exclude it.
+drift. What it does not hold off is a firmware that sets the clock anew while the card is used. The owner asks again while it lives, which finds that
+late and proves nothing about the time between. A checksum makes a wrong byte unlikely and does not exclude it. So the bounds want a reason of their own,
+and **this is a prerequisite that is not met yet**. What there is:
+
+- The mailbox belongs to the owner alone, so nothing in Thylacine asks the firmware for another rate.
+- The firmware scales its core clock by itself, 200 to 500 MHz on this chip. `core_freq_fixed=1` in `config.txt` ends that, and is documented to keep "any
+  peripherals that use the core clock" at one speed (Raspberry Pi's documentation, *Overclocking options*).
+- Whether the slot's clock hangs on the core's PLL at all is not known. The unit's own Linux can say it: `clk_parent` of `emmc2` in debugfs. To be read
+  before the first start with a card.
+- The core clock stays at 500 MHz or below: neither `hdmi_enable_4kp60`, which makes it 550, nor a `core_freq` or `gpu_freq` above it. A patch for
+  Linux's tree of the Pi 4 B (N. Saenz Julienne, February 2021) reports commands that hang without a card in the slot, with the slot's clock at 100 MHz and the core
+  above 500; its author gives no mechanism. A command that hangs ends at the driver's own limit here.
 
 What changes in the driver: `Card::start` takes both bounds; the time between two writes in the slow phase comes from the 200 kHz floor, 20 us, since a
-rate computed from U would make it too short (Astra, 1215); the server prints the rate with "at most".
+rate computed from U would make it too short (Astra, 1215); the server prints the rate with "at most", rounded up to the next kHz.
 
 **The voltage.** Anything but a selector that is an output, not inverted, and low is refused, and so is every answer that is not whole. A low selector says
 where the switch stands now and nothing about the card. That the firmware has just read the kernel from it speaks for 3.3 V, and is written down as an
@@ -222,17 +232,29 @@ It asks Astra's four questions in one text, by `usr/lib/vcmail`: one at a time, 
 and nothing is asked any more. A good answer goes to the Warden as one record of 16 bytes over a pipe that it was born with (`EMC1`, the controller's address, U,
 3300), then the end of the file, then READY. It lives on as long as the server does. It is not started again; when it is gone, the server is stopped.
 
-**The Warden's half** is Astra's: the owner first, one deadline for both, the record compared with the grant, the server's two words made from it, and the watch over both.
+**The Warden's half** is Astra's: the shutdown keeper first, then the owner, then the server. One deadline covers the owner's two pipes: the record, its end, READY, and an owner that
+still lives. The server has a time of its own after that (its start alone may take 8.5 s), and the owner is looked at all through it and once more before the
+service is posted. The record is compared with the grant, the server's two words are made from it, and no other leaf ever gets the mailbox's page, not even after the owner's end.
 
 **The order on the unit**
 
-1. The owner alone: it asks, and the console has the four answers. The card is not touched.
-2. The server reads alone, both partitions for reading, on a card made for this. A program compares both ends of each with hashes from the Mac. joey starts
-   nothing from the card.
+1. The owner alone, from RAM: it asks, and the console has the four answers as they came, those that it cannot use too. This build has neither the record nor a
+   grant of the controller in it, so the card is not touched whatever the firmware says.
+2. Reading alone, from RAM, both partitions, on a card made for this. The bytes to compare with are in the image: both ends of each partition, the middle, reads that
+   begin and end inside of a sector, and data that differs from sector to sector and between the partitions, for the same wrong sector read twice agrees with
+   itself. One comparison is wrong on purpose and has to fail. A write is refused by the server, and the log of commands has none. joey starts nothing from the card:
+   it opens the pool for writing.
+   When the owner ends, or a later sample leaves the pair, the owner exits, the Warden ends the reader, and the whole comparison is void, what was on its way too: the end of a
+   process takes its rights and not the command that the card has already got. A result counts when the reader has ended and the owner was asked once more after it.
 3. Only then a pool on a card that may be lost, and later the cuts of the power (section 9, step 6).
+
+**A card that cannot be at 1.8 V** would take one unknown out of step 2: an SDHC card of the older kind (SD 2.0, 4 to 32 GB, without the UHS mark), for 1.8 V came
+with SD 3.0. Its own register says it (SD_SPEC 2, SD_SPEC3 clear). The slot's voltage, its settling and the clock have to be shown for it all the same. The unit's own
+card is no such card: it ran at 1.8 V there.
 
 **Tests.** `tools/test-mailbox.py` has the channel over a made-up firmware. QEMU's firmware knows the state of the clock, and leaves the measured rate and both
 questions about the selector without an answer (QEMU 10.0), so there the owner has to refuse: that is its test in a guest. A good answer is seen on the host and
 on the unit only.
 
-**Open.** What ends the server when the owner's later sample leaves the pair, and how a request on its way ends then. Whether the unit's `config.txt` can pin the clock.
+**Open.** The reason for the clock's bounds (above). What a pool that is written does when the owner ends: step 3 needs its own answer, for a write that is cut
+there is not void as a comparison is.
