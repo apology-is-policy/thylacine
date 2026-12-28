@@ -1430,15 +1430,17 @@ load-bearing invariant is I-9's deferred poll-wake (`cons_poll.tla`), not I-20.
 
 ## pressure.tla -- who is told that a level of memory pressure has changed (2026-12-25)
 
-Status: **written beside the mechanism (SHARED-MEMORY-ACCOUNTING 18), not run yet.** One limit with its three levels, one
-or two who charge, refund and are refused, a poller, another program that only asks, and the teller.
+Status: **written beside the mechanism (SHARED-MEMORY-ACCOUNTING 18) and run whole, last on 2026-12-28.** One limit with its
+three levels, one or two who charge, refund and are refused, a poller, another program that only asks, and the teller. The pool
+has a second count, of what caches give back.
 
 | Spec | Code |
 |---|---|
 | `Move` / `Look` / `Cross` / `Done` | `charge` or `account_refund`: the count, `pressure_rose` or `pressure_fell`, `pressure_cross`, `pressure_deliver` |
 | `Take` / `Judge` / `Fall` | `pressure_judge` under the tree lock, for an account (`judge`) and for the pool (`capacity_judge`) |
 | `Again` | the end of `pressure_judge`: `pressure_moved` with the count read once more |
-| `Lessen` / `Both` / `JudgeLess` / `Reread` | the second count's load: `pool_taken`, `capacity_spare_moved`, `counted` in `kernel/pressure.c` |
+| `Lessen` / `Both` / `JudgeLess` / `Reread` | the second count's load: `pool_taken`, `capacity_spare_moved`, `pressure_counted` (which reads it before the first count too; the model has the weaker form) |
+| `Late` | no code: the wrong order of `BUGGY_READS_FIRST`, the other count read before the own one is moved |
 | `Shift` | `capacity_spare_moved` (`spare_settle_locked` in `kernel/burrow.c`): an image's first user, or its last |
 | `Cache` / `Cached` | `alloc_user_cache_page`, and `free_pages` of a `PG_SPARE` page: the second count first, then the charge |
 | `Refuse` / `Refused` | `refused` in `kernel/account.c`: the count, then `pressure_tell`; `Done` is the `pressure_deliver` after it |
@@ -1459,8 +1461,10 @@ or two who charge, refund and are refused, a poller, another program that only a
 | `pressure_blind_clear_buggy.cfg` | `NothingMissed` | violation | -- |
 | `pressure_tells_first_buggy.cfg` | `NothingMissed` | violation | -- |
 | `pressure_no_due_buggy.cfg` | `NothingMissed` | violation | -- |
-| `pressure_spare.cfg` | `TypeOk`, `NothingMissed`, `Rested` | NOT RUN YET (2026-12-28) | -- |
-| `pressure_spare_quiet_buggy.cfg`, `pressure_reads_first_buggy.cfg`, `pressure_quiet_last_buggy.cfg` | `NothingMissed` | NOT RUN YET | -- |
+| `pressure_spare.cfg` | `TypeOk`, `NothingMissed`, `Rested` | clean | 13487500 |
+| `pressure_spare_quiet_buggy.cfg` | `NothingMissed` | violation | -- |
+| `pressure_reads_first_buggy.cfg` | `NothingMissed` | violation | -- |
+| `pressure_quiet_last_buggy.cfg` | `NothingMissed` | violation | -- |
 
 `specs/check-pressure.sh` checks every verdict.
 
