@@ -24,8 +24,10 @@
 # -k sends a chord: '+'-separated qcodes pressed in order, released in
 # reverse (the G-6c Super-chord leg; qcodes pass through verbatim, e.g.
 # meta_l, shift, left/right/up/down, letters). A trailing @MS holds the
-# chord down for MS milliseconds first: -k "ctrl+alt+f10@6500". Several, with
-# spaces between them, go one after the other in the SAME QMP session.
+# chord down for MS milliseconds first: -k "ctrl+alt+f10@6500". A trailing *N
+# sends the last key's press N times more, 30 ms apart, as a keyboard that is
+# held does it: -k "meta_l+h*8". Several, with spaces between them, go one
+# after the other in the SAME QMP session.
 # -c CHORD types TEXT after one chord in the SAME QMP session, so nothing but
 # the pacing lies between them (two processes put a start-up between them).
 # -p sends ONE pointer op to the virtio tablet (G-7c): `abs X Y` moves
@@ -137,7 +139,7 @@ def send_events(events):
     cmd("input-send-event", events=events)
 
 
-def chord(codes, hold_ms=0):
+def chord(codes, hold_ms=0, repeats=0):
     # Whatever went down comes up, even when a later qcode is refused. A
     # release that fails fails the helper, unless an earlier failure is
     # already on its way out; with no session (the reconnect after a hold
@@ -149,6 +151,9 @@ def chord(codes, hold_ms=0):
         for q in codes:
             key(q, True)
             pressed.append(q)
+            time.sleep(0.03)
+        for _ in range(repeats):
+            key(codes[-1], True)
             time.sleep(0.03)
         if hold_ms:
             s.close()
@@ -243,15 +248,16 @@ if mode == "chord":
     chords = []
     for one in text.split():
         one, at, ms = one.partition("@")
-        if at and not ms.isdigit():
-            print(f"qmp-sendtext: bad hold {ms!r}", file=sys.stderr)
+        one, star, n = one.partition("*")
+        if at and not ms.isdigit() or star and not n.isdigit():
+            print(f"qmp-sendtext: bad hold {ms or n!r}", file=sys.stderr)
             sys.exit(1)
-        chords.append(([c for c in one.split("+") if c], int(ms) if at else 0))
-    if not chords or not all(codes for codes, _ in chords):
+        chords.append(([c for c in one.split("+") if c], int(ms) if at else 0, int(n) if star else 0))
+    if not chords or not all(codes for codes, _, _ in chords):
         print("qmp-sendtext: empty chord", file=sys.stderr)
         sys.exit(1)
-    for codes, hold_ms in chords:
-        chord(codes, hold_ms)
+    for codes, hold_ms, repeats in chords:
+        chord(codes, hold_ms, repeats)
     print(f"qmp-sendtext: chorded {text!r}")
     sys.exit(0)
 text = text.replace("\\n", "\n")

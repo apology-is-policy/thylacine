@@ -110,8 +110,8 @@ NEVER = [
     ("p9_attached_unhold", ["=attached_destroy_inner"], "the file that is handed over holds its session"),
     ("attached_let_go", ["=attached_destroy_inner", "=p9_attached_unhold"],
      "the caller's reference keeps the session, and the cache's files of it are no holders"),
-    ("weft_binding_clunk_unmap", ["=image_cache_reclaim_dev", "=burrow_free_counted"], "the binding holds the ring's memory"),
-    ("weft_binding_release", ["=image_cache_reclaim_dev", "=spoor_unkeep", "=spoor_clunk"], "a ring's memory is no file's"),
+    ("weft_binding_clunk_unmap", ["=image_cache_reclaim_dev", "=image_cache_reclaim_unnamed", "=burrow_free_counted"], "the binding holds the ring's memory"),
+    ("weft_binding_release", ["=image_cache_reclaim_dev", "=image_cache_reclaim_unnamed", "=spoor_unkeep", "=spoor_clunk"], "a ring's memory is no file's"),
 ]
 # (functions, times, reason): how often each of them may be in one chain.
 AGAIN = [

@@ -9,7 +9,7 @@ guarded-by: [inv-i7, inv-i32, inv-i44]
 validated-by: [spec-burrow, spec-cow, spec-capacity, spec-payer, gate-smp]
 locks: [lock-burrow]
 created: 2026-08-02
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -131,6 +131,10 @@ reports a freed region (`burrow_release_mapping_freed`, `vma_free_deferred`'s `o
 whether the Burrow handed back is dead, and not only whether there is one.
 An unmap that gives back in pieces hands such an image back with the piece it is in
 (`p9_closer.unheld_session_ends_at_a_long_unmap`).
+The same goes for an image whose file lost a name (`burrow_lose_name`, 2026-12-28). The mark, `unnamed`, lies on the
+Burrow under `v->lock` and is never cleared; `burrow_only_cached_locked` asks it before it asks the Dev. The drop takes
+the device by value under the lock (`dc`, `devno`), since the Burrow may be gone when the cache is called, and goes to
+`image_cache_reclaim_unnamed` with it.
 
 **Charge attribution** is `burrow_charge_record` plus the settled drops —
 `burrow_unref_settled` / `burrow_unref_settled_in` and

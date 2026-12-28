@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/EXEC-LOAD-DESIGN.md"]
 created: 2026-08-03
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -319,6 +319,27 @@ come with the session's number. Witnesses: `p9_closer.unheld_session_ends_at_a_c
 `_at_a_hand_over`, `_at_an_unmap`, `_at_a_long_unmap`, `_at_a_handle`, `_behind_a_closer`; on a guest `ls-logout`;
 on the host, with random calls inside each other, `tools/test-burrow-files.py`.
 
+**A file that lost its name is not kept for its images (2026-12-28).** A server keeps the bytes of a removed
+file while somebody has it open, and an entry has. A program that had run and was removed, or that a new build
+was renamed over, so kept its room on the disk until 128 other images had pushed it out: a loop of build, run and
+`rm` filled the pool with files that nobody could see. `dev9p_unlink` and `dev9p_rename` now call
+`image_cache_name_gone(dc, devno, qid_path)` for the file that lost the name ([[sub-kernel-ninep-dev9p]]). One loop
+serves this call and the one before (`idle_leave`). The idle images of the file leave at once. One in use is marked
+(`burrow_lose_name`: `Burrow.unnamed`, never cleared), and the drop that leaves the cache's own reference as the
+only one lets the marked idle images of the device go (`image_cache_reclaim_unnamed`). It goes by the mark and not by
+the file's number, which Stratum gives to the next file it creates while the old one is still open. The mark is set and the counts are read in one hold of the Burrow's lock, and a
+drop counts down and reads the mark in one hold too, so whichever of the two comes second sees the other.
+An image in use stays an entry until then. Out of the table its pages would be charged to nobody, and 128 would
+bound nothing (vote 118: a cached image's pages are the cache's). A program started again from another name of the
+same file (a hard link) makes a new image, which has no mark; all it lost is a cached text.
+Not covered, and then the entry leaves by its turn as before: a victim whose name the Larder does not know, so that
+no `qid_path` is at hand; a program whose file was opened before the removal and registered after it; a removal that
+another client of the server made; and one through a Loom, whose child operations do not pass dev9p's slots
+([[seam-larder-loom-bypass]]).
+Witnesses: `image.a_lost_name_lets_the_file_go`, `image.a_lost_name_and_another`, `image.a_lost_names_number_is_anothers`,
+`dev9p.a_removed_files_image_goes`, `dev9p.a_removed_programs_last_mapping`; on the host, with random calls inside
+each other, `tools/test-burrow-files.py`.
+
 ## The cache is the pool's reserve under pressure (2026-09-23; B-1a' audit F8)
 
 The round-2 audit of B-1a' prosecuted the cache against the physical user pool
@@ -356,7 +377,7 @@ Diagnostics: `g_image_reclaims` (calls that freed a page) and
 through `image_lookup_or_create`, which takes this lock, so an entry showing
 exactly one handle reference and no mappings has no in-flight claimant and
 cannot gain one while the lock is held. Two references come without the lock. The
-last unmap of an image whose session nobody else holds keeps a handle until it
+last unmap of an image whose file lost a name, or whose session nobody else holds, keeps a handle until it
 holds no lock ([[sub-kernel-burrow]]), and a fault pins the image over its read, while a
 sibling may unmap it ([[sub-kernel-fault]]). Since the counts are read one after the other,
 {2,0} can be read as {1,0}. Neither puts a page of the image into a page table: the first

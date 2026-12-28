@@ -15,7 +15,7 @@ hazards: [haz-shared-stream-desync]
 abis: []
 design: [docs/LARDER-DESIGN.md, docs/FID-LIFECYCLE-DESIGN.md, docs/POUNCE-DESIGN.md]
 created: 2026-07-31
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 ## An op refused for want of room goes out once more (vote 214, 2026-12-22)
 
@@ -685,6 +685,12 @@ DOWNGRADE the parent dirs, and drop the touched (dir,name) bindings.
 Errors latch `fid_suspect` on the borrowed dir privs. Neither allocates a
 transient fid (borrow-only — the create-path leak class structurally
 absent).
+Each then tells the image cache that the victim lost a name (`image_cache_name_gone`, 2026-12-28, [[sub-kernel-image]]):
+an image keeps its file open, and a server keeps the bytes of an open file. The call comes after the server's yes and
+after the victim's own fid and attr are let go. It may close files, so it can sleep, and it holds no lock. A victim
+that the dentry cache does not know has no `qid_path` here, and its images stay until their turn.
+Witnesses: `dev9p.a_removed_files_image_goes` (the fids of an idle image go to the server with the unlink, and those of
+a rename's victim), `dev9p.a_removed_programs_last_mapping`.
 
 **Both now report WHY they failed** (#80): local argument rejects answer
 `-T_E_INVAL`; the server's verdict passes through `dev9p_wire_errno` and

@@ -32,8 +32,8 @@
 // cannot rise.
 //
 // Two references are taken without g_image_lock. The last unmap of an image whose
-// session nobody else holds turns its mapping into a handle, in one hold of
-// v->lock, and drops that handle once it holds no lock
+// file lost a name, or whose session nobody else holds, turns its mapping into a
+// handle, in one hold of v->lock, and drops that handle once it holds no lock
 // (burrow_release_mapping_settled_deferred). And a fault pins the image over its
 // read, while a sibling may unmap it. The counts are read here one after the other
 // and without v->lock, so {2,0} can be read as {1,0}. The eviction is good all the
@@ -349,7 +349,12 @@ static u32 image_cache_reclaim(u32 want) {
 // are detached under the lock and freed outside it, as in find_install_slot's
 // eviction.
 #define IMAGE_RECLAIM_BATCH 8
-int image_cache_reclaim_dev(int dc, u64 devno) {
+// The idle images of a device: all of them, or a file's that has just lost a name (those
+// in use are marked), or the marked ones, for which the last drop of each comes here
+// (burrow_only_cached_locked). That drop does not go by the file's number: a server may
+// give it to a new file while the old one is still open.
+enum leaving { LEAVE_ALL, LEAVE_FILE, LEAVE_UNNAMED };
+static int idle_leave(int dc, u64 devno, enum leaving which, u64 qid_path) {
     int total = 0;
     u32 gone  = 0;
     for (;;) {
@@ -360,7 +365,11 @@ int image_cache_reclaim_dev(int dc, u64 devno) {
             if (!g_image[i].used || g_image[i].dc != dc || g_image[i].devno != devno)
                 continue;
             struct Burrow *b = g_image[i].burrow;
-            if (burrow_handle_count(b) == 1 && burrow_mapping_count(b) == 0) {
+            if ((which == LEAVE_FILE && g_image[i].qid_path != qid_path) ||
+                (which == LEAVE_UNNAMED && !b->unnamed))
+                continue;
+            if (which == LEAVE_FILE ? burrow_lose_name(b)
+                                    : burrow_handle_count(b) == 1 && burrow_mapping_count(b) == 0) {
                 victims[nv++] = entry_leave(&g_image[i]);
                 g_image_evictions++;
             }
@@ -377,6 +386,9 @@ int image_cache_reclaim_dev(int dc, u64 devno) {
         if (nv < IMAGE_RECLAIM_BATCH) return total;
     }
 }
+int  image_cache_reclaim_dev(int dc, u64 devno)             { return idle_leave(dc, devno, LEAVE_ALL, 0); }
+void image_cache_reclaim_unnamed(int dc, u64 devno)         { (void)idle_leave(dc, devno, LEAVE_UNNAMED, 0); }
+void image_cache_name_gone(int dc, u64 devno, u64 qid_path) { (void)idle_leave(dc, devno, LEAVE_FILE, qid_path); }
 
 #ifdef KERNEL_TESTS
 int image_cache_live_count_for_test(void) {
