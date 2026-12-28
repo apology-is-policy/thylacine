@@ -87,19 +87,19 @@ lc_run_expect "umask 027 && echo m8-set | tr a-z A-Z" "M8-SET"
 
 # What a container is handed without the right to execute has to be a tree of its own: that rule goes by
 # device, and a bare directory of the pool under such a name would take the right from the container's own
-# programs. In a shell each, for an unmount is the shell's own and its children's.
+# programs. In a script each: an unmount is the shell's own and its children's, and a program that the
+# console's shell starts, a second shell too, gets an input that has ended.
 foreach {gone said} {
     /net "manifest grants /net but no network is mounted there"
     /env "/env here is a directory of the container's own disk, and no tree of its own"
 } {
-    lc_send "ut"
-    lc_expect "Thylacine textual shell" "a shell to take $gone from"
-    sleep 1
-    lc_send "unmount $gone; viv run /vivarium/pheno"
+    set word without-[string trimleft $gone /]
+    lc_run_expect "echo 'unmount $gone && viv run /vivarium/pheno' > /tmp/$word.ut && echo $word-there | tr a-z A-Z" \
+        "[string toupper $word]-THERE"
+    lc_send "ut /tmp/$word.ut; echo $word-ran \$status | tr a-z A-Z"
     lc_expect $said "the container is refused in words without $gone"
-    sleep 1
-    lc_send "exit"
-    sleep 1
+    lc_expect_re "[string toupper $word]-RAN +1\[\r\n\]" "the refusal is the script's status without $gone"
+    lc_send "rm /tmp/$word.ut"
 }
 lc_run_expect "echo viv-back | tr a-z A-Z" "VIV-BACK"
 lc_pass "VIV-RUN: without /net or /env of its own a container is refused in words"
@@ -111,7 +111,7 @@ lc_pass "VIV-RUN: without /net or /env of its own a container is refused in word
 set lc_bundle "/home/michael/off-[pid]"
 set lc_offline "$lc_bundle/rootfs/pheno-scratch"
 lc_run_expect "cp -r /vivarium/pheno-offline $lc_bundle && echo offline-there | tr a-z A-Z" "OFFLINE-THERE"
-lc_run_expect "echo unsaid > $lc_offline && echo offline-is-\$(head -n 1 $lc_offline) | tr a-z A-Z" "OFFLINE-IS-UNSAID"
+lc_run_expect "echo unsaid > $lc_offline && echo offline-is \$(head -n 1 $lc_offline) | tr a-z A-Z" "OFFLINE-IS UNSAID"
 lc_send "viv run $lc_bundle; echo offline-ran \$status | tr a-z A-Z"
 lc_within $lc_boot_timeout {
     -re {OFFLINE-RAN +([0-9]+)[\r\n]} { set lc_offline_rc $expect_out(1,string) }
@@ -120,9 +120,9 @@ lc_within $lc_boot_timeout {
     eof { lc_fail "EOF in the Linux probe without a network" }
 }
 set lc_offline_says ""
-lc_send "echo offline-says-\$(head -n 1 $lc_offline) | tr a-z A-Z"
+lc_send "echo offline-says \$(head -n 1 $lc_offline) | tr a-z A-Z"
 lc_within $lc_cmd_timeout {
-    -re {OFFLINE-SAYS- *([^\r\n]*)[\r\n]} { set lc_offline_says $expect_out(1,string) }
+    -re {OFFLINE-SAYS *([^\r\n]*)[\r\n]} { set lc_offline_says $expect_out(1,string) }
     -re {EXTINCTION:} { lc_extinction_fail "reading the probe's report" }
     timeout {}
     eof { lc_fail "EOF reading the probe's report" }
