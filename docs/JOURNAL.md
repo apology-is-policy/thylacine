@@ -327,6 +327,54 @@ Measured: kernel suite 3404 of 3404 on the Mac under GIC 3 and GIC 2 and on the 
 
 Not covered: this branch has not been on a Venus device itself; the one on top of it, which has its page-table code (S29-650), has, with rings, host memory and images shared between programs, on a Pi 400. No machine with less than 2 GiB; the Mac and that Pi are the only processors.
 
+### The merges, and the landing
+
+The operator said yes to the landing on the 28th, once the last checks on the Mac had passed. Two landings came first: leda's and Astra's half of
+the kernel for the first board (4acdad990), and aux's last line without a line break (70e2a6d27). Each was merged into this branch, not the
+other way round, and each merge showed something that neither side could see alone.
+
+- **Two halves that fit did not fit together (S29-766).** The kernel's image lives in a window of 8 MiB, and the linker stops 256 KiB before its
+  end. Each branch ended about 64 KiB under that line, and merged they passed it. What had grown was not the kernel but its tests: nineteen
+  large static objects. They come from the heap now, for as long as their test runs, and the line stays where it was.
+- **Five checkers did not build any more (S29-767), and that was this branch's own.** They compile Halcyon's sources one file at a time, and a file
+  named a neighbour that they had not been given. A run of the kernel alone does not run them, so the branch had been called ready without them.
+- **One real conflict, in the terminal host.** aux's cure keeps a flag for each row, whether it goes on in the next. This branch had meanwhile given
+  the terminal all its memory before its program starts, so that no output can fail for want of a page. The flags belong to that memory now.
+- **Four scenarios red on the Pi, and the archive was at fault.** Its base was two days old, and so was the compositor in it. That one asks the
+  kernel where its pictures lie in physical memory, and since 4acdad990 it is not told: Lictor, which drives the display, asks for itself. With
+  the compositor of the same tree they are green.
+
+### A processor that stops for seconds, and a landing that waits (S29-774)
+
+The last run on the Mac was green in the 93 host checkers, the UBSan kernel's link and four of five scenarios, and red in two boots of the kernel
+suite, each time in one test out of 3435. Both tests let a wait run into its limit of 5 s and give it 2 s more. The landing stands still for
+that, as the operator's yes says it must.
+
+What the measurements say, over some fifty boots with instruments:
+
+- **The kernel's timer is on time.** The limit fired in the first tick after it was due, and the thread was put on the queue. Then the guest's
+  first processor did nothing more for 3.39 s.
+- **There are two kinds of stop.** With nine busy loops beside it the Mac left the guest's thread without a processor for 90 to 284 ms, and the
+  guest stood still for about as long: that is a host with too much to do, and the suite was green in all five boots. The other kind is not
+  that. In a stop of 1981 ms and in one of 1774 ms the thread had processor time, the timer was due from the first millisecond, and
+  no interrupt was taken.
+- **Load brings them out, and nothing else has.** Five of 19 boots at a load average of 16 and more had a long stop, none of 23 below it.
+- **The Pi does not have them.** The same kernel there, under KVM: eleven boots, three of them at a load of 17, and no stop over 160 ms.
+
+The cause of the second kind is open. What was said too early on the way, and what took it back:
+
+- "The Mac is short of memory" was the first guess, from one stop of 188 ms in which the thread waited inside the Mac's kernel. The next long stop
+  had it busy, not waiting. The Mac's own log of its memory looks the same in good minutes and in bad ones.
+- "Our kernel runs with interrupts masked" was the next. A busy thread is not proof of it: the Mac's kernel may work on the guest's account.
+  The monitor tells the two apart now; no long stop has come since.
+- "Somebody's guest runs beside mine" went to the other agents, and was wrong. The script looks for a guest by name before it starts one, and
+  found the monitor's own search for that name. Ten boots had not run.
+- "The trace points inside sched() hide it" came from three long stops in four boots without them and two in fourteen with them. Fifteen boots
+  without them then had none at all, on a quieter Mac: the load was the difference, not the trace points.
+
+Found beside it, and on the list: on the Pi, beside sixteen busy loops, fork_copy.notes_beside_forks is red in three boots of three. It wants
+400 notes to meet a copy within 30 s of the wall clock, and with a fifth of a processor they do not (S29-775).
+
 ---
 
 ## 2026-12-28 -- leda and Astra: a cure that took the desktop's windows, and a disk for the board
