@@ -1,0 +1,284 @@
+#!/usr/bin/expect -f
+# The wheel over a Halcyon tile moves its view through the history. What a
+# program says meanwhile does not move it, a key to the program takes it back to
+# the prompt, and a program that has the whole screen is not touched.
+#
+# Every leg measures how far the text moved between two pictures of the same tile
+# (gfx_down.py), so a view that only changed is not taken for one that scrolled.
+set ::env(THYLACINE_ACCEL) [expr {[info exists ::env(LS_CI_GFX_ACCEL)] ? $::env(LS_CI_GFX_ACCEL) : "hvf"}]
+set ::env(THYLACINE_SERIAL_SAK) 0
+set ::env(THYLACINE_GPU_RES) 1280x800
+set ::env(THYLACINE_SCALE) 100
+source [file join [file dirname [info script]] lib.exp]
+set repo $lc_repo
+set qmp [lc_qmp_sock]
+
+proc key {chord} {
+    global repo qmp
+    if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp -k $chord} e]} {
+        lc_fail $e
+    }
+    after 1500
+}
+proc login {which} {
+    lc_raw_send "michael\r" "login user ($which session)"
+    set got ""
+    lc_within 20 {
+        -re {(password: |aurora: CLOSE received; exiting)} {
+            set got $expect_out(1,string)
+        }
+        timeout {
+            lc_fail "no password prompt for the $which login: the console did not take the user name"
+        }
+        eof {
+            lc_fail "EOF before the $which login's password prompt"
+        }
+    }
+    if {$got ne "password: "} {
+        lc_fail "the console exited before the $which login's password prompt"
+    }
+    lc_raw_send "correct-horse-battery-staple-v1\r" "login password ($which session)"
+    set got ""
+    lc_within 60 {
+        -re {(login: session compositor \(halcyond\) spawned|Thylacine textual shell|aurora: CLOSE received; exiting)} {
+            set got $expect_out(1,string)
+        }
+        timeout {
+            lc_fail "no graphical session from the $which login"
+        }
+        eof {
+            lc_fail "EOF at the $which session's start"
+        }
+    }
+    if {$got eq "Thylacine textual shell"} {
+        # A lever the image lacks is a SKIP, never a FAIL.
+        puts "\nLS-CI SKIP: default (ut) image -- this scenario drives the session\
+ compositor. Bake with: THYLACINE_HALCYON_SESSION=1 THYLACINE_HALCYON_PROFILE=instrument tools/build.sh kernel --config ci"
+        lc_quit
+        exit 77
+    } elseif {$got ne "login: session compositor (halcyond) spawned"} {
+        lc_fail "the console exited during the $which login"
+    }
+    # The legacy bar shows no count of panes and says none when one is added:
+    # the line waited for below is the instrument profile's.
+    lc_within 60 {
+        -re {halcyond: theme [^\r\n]*; profile (\w+) \(} {
+            set got $expect_out(1,string)
+        }
+        timeout {
+            lc_fail "the $which session did not say its profile"
+        }
+        eof {
+            lc_fail "EOF before the $which session said its profile"
+        }
+    }
+    if {$got ne "instrument"} {
+        puts "\nLS-CI SKIP: the image's profile is $got -- this scenario reads the\
+ instrument bar. Bake with: THYLACINE_HALCYON_SESSION=1 THYLACINE_HALCYON_PROFILE=instrument tools/build.sh kernel --config ci"
+        lc_quit
+        exit 77
+    }
+    lc_within 60 {
+        -re {halcyond: status bar [^\r\n]*running false panes 2} {
+        }
+        -re {EXTINCTION:} {
+            lc_extinction_fail "the $which session"
+        }
+        timeout {
+            lc_fail "the $which session's welcome and shell did not become ready"
+        }
+        eof {
+            lc_fail "EOF before the $which session was ready"
+        }
+    }
+    lc_pass "the $which login started a session"
+}
+
+lc_boot
+set timeout $lc_boot_timeout
+expect {
+    -re {aurora: console up [^\r\n]*[\r\n]} {
+    }
+    -re {EXTINCTION:} {
+        lc_extinction_fail "boot"
+    }
+    timeout {
+        lc_fail "no aurora at boot"
+    }
+    eof {
+        lc_fail "EOF before aurora"
+    }
+}
+expect {
+    -ex "Thylacine login: " {
+    }
+    -re {EXTINCTION:} {
+        lc_extinction_fail "boot"
+    }
+    timeout {
+        lc_fail "no login prompt"
+    }
+    eof {
+        lc_fail "EOF before the login prompt"
+    }
+}
+set timeout 60
+
+login first
+after 1500
+proc typed {t} {
+    global repo qmp
+    if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp $t} e]} {
+        lc_fail $e
+    }
+}
+proc ptr {what} {
+    global repo qmp
+    if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp -p $what} e]} {
+        lc_fail $e
+    }
+    after 150
+}
+proc wheel {way n} {
+    for {set i 0} {$i < $n} {incr i} {
+        ptr "wheel $way"
+    }
+    after 900
+}
+set dir [file join $repo build wheel-[pid]]
+file mkdir $dir
+proc shot {name} {
+    global repo qmp dir
+    if {[catch {exec $repo/tools/screendump.sh -s $qmp [file join $dir $name.png]} e]} {
+        lc_fail "no picture $name: $e"
+    }
+}
+# The zoomed tile without its header, its position indicator and its last rows,
+# where the prompt's cursor is.
+proc moved {a b {end 680}} {
+    global repo dir
+    if {[catch {exec python3 $repo/tools/interactive/gfx_down.py [file join $dir $a.png] [file join $dir $b.png] 0 120 1200 $end} e]} {
+        lc_fail $e
+    }
+    lc_step "from $a to $b: $e"
+    return $e
+}
+proc is {a b want what {end 680}} {
+    set got [moved $a $b $end]
+    if {$got ne $want} {
+        lc_fail "$what: the text moved by $got, want $want (pictures $a and $b in $::dir)"
+    }
+    lc_pass $what
+}
+proc running {how what} {
+    lc_within 60 {
+        -re "halcyond: status bar \\d+ painted \[^\\r\\n\]*running $how panes" {
+        }
+        -re {EXTINCTION:} {
+            lc_extinction_fail $what
+        }
+        timeout {
+            lc_fail "$what: the bar never said running $how"
+        }
+        eof {
+            lc_fail "EOF: $what"
+        }
+    }
+}
+
+key meta_l+f
+ptr "abs 16000 16000"
+typed "sleep 1; seq 1 200\n"
+running true "seq begins"
+running false "seq is over"
+after 1500
+shot end
+
+wheel up 1
+shot one
+set step [moved end one]
+if {![string is integer -strict $step] || $step <= 0} {
+    lc_fail "a step of the wheel moved the text by $step"
+}
+lc_pass "a step of the wheel up shows older rows ($step pixels)"
+wheel up 4
+shot five
+is end five [expr {5 * $step}] "five steps are five times as far"
+wheel down 2
+shot three
+is end three [expr {3 * $step}] "and two steps down come back"
+wheel down 9
+shot back
+is end back 0 "the view ends at the prompt"
+
+# A key to the program: its text is not left out of sight.
+wheel up 5
+typed "x"
+after 900
+key backspace
+shot typed
+is end typed 0 "a key takes the view back to the prompt"
+
+# A program goes on while the reader is `up` steps in the history. That the first
+# picture was taken before it did is read from the bar and not from a clock: a
+# pause that was too short is tried again, twice as long.
+proc meanwhile {up said rows what} {
+    for {set pause 8} {1} {set pause [expr {2 * $pause}]} {
+        if {$pause > 64} {
+            lc_fail "premise: the program was never slower than two pictures"
+        }
+        typed "sleep $pause; $said\n"
+        running true "the pause begins"
+        after 900
+        wheel up $up
+        shot before
+        set early 0
+        lc_within 1 {
+            -re {halcyond: status bar \d+ painted [^\r\n]*running false panes} {
+                set early 1
+            }
+            timeout {
+            }
+        }
+        if {!$early} {
+            break
+        }
+    }
+    running false "the program is over"
+    after 1500
+    shot after
+    is before after 0 $what $rows
+}
+meanwhile 5 "seq 201 230" 680 "what is said meanwhile does not move the view"
+wheel down 40
+shot tail
+if {[moved before tail] eq "0"} {
+    lc_fail "premise: nothing was said below the view"
+}
+lc_pass "and it is there at the end"
+
+# After short commands, and one step from the end, the rows in view are still the
+# screen's own. They go into the history as more is said, each command into a
+# block of its own. The rows of the upper half are looked at: further down is
+# where the new ones come.
+for {set i 1} {$i <= 14} {incr i} {
+    typed "echo short $i\n"
+    after 400
+}
+meanwhile 1 "for (n in \$(seq 1 9)) { echo said \$n }" 400 "rows of the screen that go into the history stay where they are"
+wheel down 40
+
+# A program with the whole screen: no history, no movement.
+typed "seq 1 200 > /home/michael/wheel.txt; nora /home/michael/wheel.txt\n"
+running true "the editor begins"
+after 2500
+shot nora
+wheel up 5
+shot norawheel
+is nora norawheel 0 "a full-screen program's picture is left alone"
+foreach f [glob -nocomplain -directory $dir *.png] {
+    file delete $f
+}
+file delete $dir
+lc_pass "the wheel in a tile"
+lc_quit
