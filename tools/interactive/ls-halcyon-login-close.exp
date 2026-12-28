@@ -16,6 +16,10 @@
 #            chord). The same press and the same refusal; a second login
 #            starts a session.
 #
+# Between them the first session, with two tiles, is given the chord held
+# down, the last key's press again and again as QEMU's keyboard sends a
+# repeat: one tile closes, and the session goes on.
+#
 # Each prompt's first line about the chord is read whichever it is (the
 # refusal, `no rail`, a delivery, aurora's exit), with one pattern, and only
 # the refusal passes. A console that exits at any point before its session is
@@ -106,6 +110,25 @@ proc login {which} {
     } elseif {$got ne "login: session compositor (halcyond) spawned"} {
         lc_fail "the console exited during the $which login"
     }
+    # The legacy bar shows no count of panes and says none when one is added:
+    # the line waited for below is the instrument profile's.
+    lc_within 60 {
+        -re {halcyond: theme [^\r\n]*; profile (\w+) \(} {
+            set got $expect_out(1,string)
+        }
+        timeout {
+            lc_fail "the $which session did not say its profile"
+        }
+        eof {
+            lc_fail "EOF before the $which session said its profile"
+        }
+    }
+    if {$got ne "instrument"} {
+        puts "\nLS-CI SKIP: the image's profile is $got -- this scenario reads the\
+ instrument bar. Bake with: THYLACINE_HALCYON_SESSION=1 THYLACINE_HALCYON_PROFILE=instrument tools/build.sh kernel --config ci"
+        lc_quit
+        exit 77
+    }
     lc_within 60 {
         -re {halcyond: status bar [^\r\n]*running false panes 2} {
         }
@@ -154,6 +177,38 @@ set timeout 60
 
 close_at_prompt first
 login first
+
+# A chord that is held is one chord. Every line about it and about the panes is
+# read for as long as repeats could still act.
+set closes 0
+set panes 2
+after 1000
+key "meta_l+shift+q*12"
+lc_within 10 {
+    -re {(tapestryd: chord close|halcyond: status bar|halcyond: session logout|aurora: CLOSE received)([^\r\n]*)[\r\n]} {
+        set what $expect_out(1,string)
+        if {$what eq "tapestryd: chord close"} {
+            incr closes
+        } elseif {$what ne "halcyond: status bar"} {
+            lc_fail "Super+Shift+Q held down ended the first session ('$what' after $closes closes)"
+        } else {
+            regexp { panes (\d+) } $expect_out(2,string) -> panes
+        }
+        exp_continue -continue_timer
+    }
+    -re {EXTINCTION:} {
+        lc_extinction_fail "the close chord held down"
+    }
+    timeout {
+    }
+    eof {
+        lc_fail "EOF after the close chord held down"
+    }
+}
+if {$closes != 1 || $panes != 1} {
+    lc_fail "Super+Shift+Q held down: $closes closes and $panes panes, where one close and one pane were due"
+}
+lc_pass "Super+Shift+Q held down closed one tile of two"
 
 # Every tile closed is the logout. A press that finds the session gone lands
 # on the login prompt, which refuses it.
