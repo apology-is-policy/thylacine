@@ -29,7 +29,7 @@ MM = {name: hostc.ROOT / name for name in ("mm/rammap.c", "mm/buddy.c", "arch/ar
 PROGRAM = hostc.ROOT / "tools/host-tests/board-ram.c"
 FAKES = hostc.ROOT / "tools/host-tests/ram-env"
 BOARDS, SEED = 600, 1
-FOR_A_FAULT = 200
+FOR_A_FAULT = 300
 PARTS = 3                               # of the boards, at a time
 
 PAGE, MIB, BLOCK, GIB = 1 << 12, 1 << 20, 1 << 21, 1 << 30

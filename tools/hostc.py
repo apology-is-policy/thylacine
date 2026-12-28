@@ -83,6 +83,11 @@ def verdicts(exe: pathlib.Path, work: pathlib.Path, say, seconds: int = 12) -> i
     return rc
 
 
+# A division by zero ends the program here as it does on x86. Arm's gives an answer, and a fault that
+# leads to one would be seen on some machines and not on others.
+BY_ZERO = ("-fsanitize=integer-divide-by-zero", "-fsanitize-trap=integer-divide-by-zero")
+
+
 def unseen(program: pathlib.Path, src: pathlib.Path, faults: dict[str, tuple[str, ...]],
            logs: pathlib.Path, check, others: list[pathlib.Path] = [],
            env: pathlib.Path | None = None) -> int:
@@ -102,7 +107,7 @@ def unseen(program: pathlib.Path, src: pathlib.Path, faults: dict[str, tuple[str
             planted = planted.replace(old, new)
         copy.write_text(planted)
         lines: list[str] = []
-        check(build(once, copy, logs / f"{name}.exe", "-Wno-unused", "-Wno-unused-parameter", *objects,
+        check(build(once, copy, logs / f"{name}.exe", "-Wno-unused", "-Wno-unused-parameter", *BY_ZERO, *objects,
                     home=src.parent, env=env),
               logs / name, lines.append)
         (logs / name / "lines").write_text("\n".join(lines) + "\n")

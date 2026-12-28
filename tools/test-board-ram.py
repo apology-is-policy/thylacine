@@ -184,6 +184,7 @@ pages 524288
         "cm4-reach-above": (*cm4((soc, window(1 << 30, 1 << 30) + ";")), above),
         "cm4-reach-of-48-mib-and-more": (*cm4((soc, f"{window(0x5400000, 0x3000000)}, {window(1 << 30, 1 << 30, 0x40000000)};")), above),
         "cm4-reach-in-no-order": (*cm4((soc, f"{window(1 << 30, 1 << 30)}, {window(0x10000000, 0x10000000, 0x40000000)};")), at(0x10000000)),
+        "cm4-reach-in-order": (*cm4((soc, f"{window(0x10000000, 0x10000000)}, {window(1 << 30, 1 << 30, 0x40000000)};")), at(0x10000000)),
         "cm4-reach-from-within-4-mib": (*cm4((soc, window(0x10100000, 0x10000000) + ";")), at(0x10400000)),
         "cm4-reach-of-just-enough": (*cm4((soc, window(0x10100000, 0x4300000) + ";")), at(0x10400000)),
         "cm4-reach-of-a-page-less": (*cm4((soc, window(0x10100000, 0x42ff000) + ";")), BARE),

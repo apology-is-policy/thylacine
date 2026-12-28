@@ -143,18 +143,18 @@ all that firmware keeps were on the map by then; only then can the console be lo
 it, and the image, the tree and the file system are held for that question first. A request for room (`size` without
 `reg`) is no place and is passed over.
 
-`tools/test-board-ram.py` takes 64 boards from their trees to the pages given out, with
+`tools/test-board-ram.py` takes 94 boards from their trees to the pages given out, with
 the real reader, map and buddy: the uConsole's and QEMU's layouts written down by hand,
 and what is said when something lies over something. Every page comes from the buddy once
 and is a free one, and no merged block lies over a hole. It asks each board for its console as well
-([[sub-kernel-uart]]). 53 planted faults, all seen.
+([[sub-kernel-uart]]). 52 planted faults.
 
 `tools/test-ram-trees.py` (2026-12-28; the review's, taken over) makes 600 boards up, among them ones
 whose first bank begins beside a boundary, and works out from the text, page by page, what each means:
 the banks, what is held and not mapped, the places of the direct map's tables and of the frames, the
 free runs, or that the boot is refused. The real reader, map, table count and buddy have to say the
-same; the pages go back to the buddy in no order. 13 planted faults in the map, the buddy and the
-direct map, all seen.
+same; the pages go back to the buddy in no order. A few boards have a bank with a whole GiB in it, which
+one block of the direct map covers. 14 planted faults in the map, the buddy and the direct map.
 
 **The devices' region** (`ram_place_for_devices`, 2026-12-28). A bus that is on and has a `dma-ranges` that
 is not empty reaches a part of memory only ([[sub-kernel-dtb]]). Where there is one, 64 MiB on a multiple

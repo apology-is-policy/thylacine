@@ -103,7 +103,7 @@ static bool hold_loaded(struct ram_map *m, const struct loaded *l, u32 n) {
 }
 
 // The lowest place at *at or behind it that lies in one window of this bus.
-static enum dtb_reg within_reach(u32 bus, u64 *at) {
+static enum dtb_reg within_reach(u32 bus, paddr_t *at) {
     enum dtb_reg r, any = DTB_REG_NONE;
     u64 pa, size, best = 0;
     for (u32 i = 0; (r = dtb_dma_window(bus, i, &pa, &size)) != DTB_REG_NONE; i++) {
@@ -120,10 +120,10 @@ static enum dtb_reg within_reach(u32 bus, u64 *at) {
 }
 
 enum ram_devices ram_place_for_devices(struct ram_map *m) {
-    u64 at = 0;
+    paddr_t at = 0;
     // Whoever moves it on has all the others asked again, and nobody moves it back.
     for (;;) {
-        const u64 asked = at;
+        const paddr_t asked = at;
         bool limited = false;
         for (u32 bus = DTB_NODE_NONE; dtb_next_dma_bus(&bus); limited = true) {
             const enum dtb_reg r = within_reach(bus, &at);
