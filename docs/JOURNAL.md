@@ -23,6 +23,88 @@ needed the operator.
 
 ---
 
+## 2026-12-25 (corona, 21:30Z-2026-12-28 07:28Z): MM-4 meets its reviews, and the 128 MiB constant held two more things up
+
+Branch corona/mm4-ceiling, tip e617a558c. Opus 5.6. S29-701 to 715, 717 to 722, 738 to 744, 748 to 754.
+
+The branch takes away `PROC_SHARED_MAP_MAX_PAGES`, 128 MiB of others' memory for each address
+space. Its argument was that the memory accounts had replaced it. The first review asked who else
+had leaned on it, and found two that no account sees.
+
+**The system's reserve (S29-701, P1).** A service is exempt from the pool's size, and its device
+memory is outside the pool. What it makes for a client can therefore come out of the reserve. A
+program that maps a flow's ring, closes the flow, keeps the mapping and opens the next one could take
+the reserve apart, 256 KiB at a time; the constant was what stopped it. On main several processes together can still do it.
+A new constant would have kept that hole. The cure asks the pool instead, at the claim, and a buffer from outside
+the pool enters it then.
+
+**The GPU's window (S29-702, P2).** Lictor charged a context for its rings and forgot them with the
+context, while the window's extent stays for as long as a program maps it. Lictor cannot see programs, so the
+request that makes a Venus context names the payer now, as a texture's does.
+
+**A wrong turn that reading caught.** My design said that a ring which is still mapped should be a flat
+refusal, since it is not on its way back. The code had it the other way: a parked ring is in `frees_coming`, so a
+live context's client is told to ask again. Following it instead was right for both cases. A program
+whose other thread is about to unmap gets its room, and one that never lets go is out of memory after the 35 s that Mesa asks for.
+
+**A red test that was a statement and not a defect.** The suite's one red after the cure was
+`mm0.today_dma_bypasses_the_pool`. Its file says that such a red means the behaviour moved and that
+the commit which moves it changes the test and says why. A GPU buffer is in the pool now, on purpose; the other two kinds are still outside, and
+the test says both.
+
+**Twenty faults that were never planted.** The first run of the planted faults ended in ten seconds with
+"END", and its one green line was the control. The script did not know the faults' names: the prefix I had chosen was taken by an older set, and
+so was the next one I tried. What gave it away was the time, and the word "unknown" twenty times in a log that nobody would
+have opened for a green ending. The run checks every name first now, and compares each faulty
+kernel's hash with that of the control built the same way, which the old comparison could never have matched.
+
+**The second round, and an exception that ate itself.** The first cure asked the pool for every GPU buffer without a
+voucher, the compositor's own probe pages among them. With the pool full the compositor would have been refused the page it looks at
+its own screen with. They are weaves now, as its screens are. The same round found the "charged, then marked" of a
+shared object in two holds of a lock, and a second claim between the two; it is one hold now.
+
+**The third round, and tests that leaned on what went away.** It found the code sound and two tests not. One scenario of the
+landing gate kept old pixels until the 128 MiB refused, so it was bound to go red on the first branch without them; I had searched
+for the constant's name and not for its effect. The old program was run on the new kernel first and failed with the very
+words, and only then the new one. The other was a leg for a Venus device that held a context open with a lever which that
+context's own destroy lets go of. It had never run, and would have passed or failed by the speed of a fence.
+
+**A share that was a number, and a window that is a place.** Three quarters of the bytes said nothing of where they lie: a program
+with small places all over the window left the others no long run (S29-711). It took three tries. The first counted the window's
+quarters that a program is in, and allowed three. The review took it apart in one round: the rule bound the victim, whose own first
+places fell into the holes that the other had left, and refused it the quarter that was empty (S29-738, P1).
+
+Then the question was put to the window itself. It is addresses and no memory; 256 MiB was our own setting. With 4 GiB, which I booted on the Pi
+before writing a line, each program got a part of its own, and a check on the device said "yes, the other one has its memory".
+The next review asked what that check would say without the parts. It would say the same (S29-748). The size had done
+it, and the parts had only added two faults of their own: a newcomer was sent to the part that a scatterer had spoiled, since
+that one held the least, and a program quite alone could run out of room in its own.
+
+So I measured what one program can spoil at worst: 853 MiB with a share of 192, in the worst order of requests that I found. A window of
+4 GiB is whole behind that. The parts went, the separate free list went with them, and what is left is one sorted list of places and
+less code than there was before the first cure. The lesson is an old one of this project, met from the other side: the control of a
+test has to take away the thing that is claimed. Mine had taken away the size and the parts together.
+
+**What was broken on purpose.** Each cure was taken away again, in the round that brought it: 42 faults in the kernel and 27 in Lictor.
+Three of them went by at first, and each time it was the test that was too weak. A full pool that refuses what was already paid for had no
+test at all. In the window's list one test asked for more than its hole could hold, so it would have been refused either way, and
+another never tried to give back a part of a place. All three are red now. The faults of what was thrown away (the quarters, the parts) went with it.
+
+### What ran
+
+Measured on the Pi 400: the kernel suite, 3416 of 3416, twice, with heap-commit 2d16d904d and main 449e138f3 in it, and the host checkers that run there; the
+ballast, relief and footprint scenarios with an earlier kernel of the branch (10b929dd0) and `tapestry-storage` with 262e72a97; net-echo and netperf over real flows,
+three times each; and the seven runs on the real GPU with the programs of 46326e2ef: the window with 4 GiB ("yes") and with 256 MiB ("no"), the
+rings between two programs, a host ring, a ring that is freed late, two compositors one after the other, and images shown and closed.
+
+Not covered: the Mac. The whole boot, the limit scenarios and `tapestry-storage` are owed there with this kernel before it lands, and so are the
+checkers that need a sanitizer. `vkquake` has not run with a window of 4 GiB.
+
+What it leaves to the operator: SYS_WEFT_MAP answers -1 when the caller's budget has no room, where other shortages say ENOMEM (S29-699). A GPU buffer that
+a service makes for a client without a voucher is refused as a program's memory would be, which ARCHITECTURE 6.5 and I-32 name as the one exception.
+
+---
+
 ## 2026-12-26 (corona, 17:05Z-2026-12-28 07:26Z): a program may ask for its memory first, and a heap that can be refused
 
 Branch corona/heap-commit, tip b15884e40. Opus 5.6. S29-518.
