@@ -4110,13 +4110,17 @@ build_stratum_pool_fixture() {
         # within stratum-mkfs's parse_hex64 bound.
         mkfs_seed="0x$(od -An -N8 -tx8 /dev/urandom | tr -d ' \n')"
     fi
+    # A seed gives a pool its identity, so the system's disk has another one.
+    local seed_digits="${mkfs_seed#0[xX]}" system_seed
+    [[ "$seed_digits" =~ ^[0-9a-fA-F]{1,16}$ ]] || { echo "==> THYLACINE_MKFS_SEED=$mkfs_seed is no number of up to 16 hexadecimal digits" >&2; exit 2; }
+    system_seed="$(printf '0x%016x' $(( 16#$seed_digits ^ 1 )))"
     # The image's own choice, never the build machine's: mkfs's default asks the
     # processor it runs on, and the pool is read on another one.
     local mkfs_cipher="${THYLACINE_MKFS_CIPHER:-aegis256}"
     # A person's own has the one that the Mac app gives it (docs/SYSTEM-DISK-DESIGN.md 7.2).
     local own_cipher="$mkfs_cipher"
     [[ "$first_start" != ON ]] || own_cipher=xchacha20-siv
-    echo "==> stratum pool fixture: cipher=$own_cipher, seed=$mkfs_seed (set THYLACINE_MKFS_SEED=<hex64> to pin, THYLACINE_MKFS_PRESERVE=1 to reuse existing files)"
+    echo "==> stratum pool fixture: cipher=$own_cipher, seed=$mkfs_seed, the system disk's $system_seed (set THYLACINE_MKFS_SEED=<hex64> to pin, THYLACINE_MKFS_PRESERVE=1 to reuse existing files)"
 
     # Reproducible regenerate: blow away existing files so stratum-mkfs
     # doesn't reuse the previous keyfile (which would otherwise mismatch
@@ -4263,12 +4267,12 @@ build_stratum_pool_fixture() {
     echo "==> generating stratum pool fixture ($pool_img, system.key, size=$pool_size)"
     # Two pools with a key each: the system's is the same for everybody, the other one is to become its owner's.
     make_pool() {
-        "$mkfs_bin" "$1" --size "$2" --keyfile "$3" --seed "$mkfs_seed" --cipher "$4" \
+        "$mkfs_bin" "$1" --size "$2" --keyfile "$3" --cipher "$4" --seed "$5" \
             --root-uid "$bake_owner" --root-gid "$bake_owner" > "$fixtures/mkfs.log" 2>&1 && [[ -f "$1" && -f "$3" ]] \
             || { echo "==> stratum-mkfs made no ${1##*/} with its key:" >&2; cat "$fixtures/mkfs.log" >&2; return 1; }
     }
-    make_pool "$pool_img" "$pool_size" "$keyfile" "$own_cipher" || exit 2
-    make_pool "$system_img" "$system_size" "$system_key" "$mkfs_cipher" || exit 2
+    make_pool "$pool_img" "$pool_size" "$keyfile" "$own_cipher" "$mkfs_seed" || exit 2
+    make_pool "$system_img" "$system_size" "$system_key" "$mkfs_cipher" "$system_seed" || exit 2
     echo "==> stratum pool fixture: $(wc -c < "$system_img" | tr -d ' ') bytes ($system_img, size=$system_size)"
     echo "==> stratum pool fixture: $(wc -c < "$pool_img" | tr -d ' ') bytes ($pool_img), $(wc -c < "$keyfile" | tr -d ' ') bytes ($keyfile)"
     ledger "pool.img + system.key: REGENERATED (fresh random key, seed=$mkfs_seed, cipher=$own_cipher, the system disk's $mkfs_cipher) -- the ramfs MUST be re-baked so /bin/system.key matches"

@@ -86,9 +86,9 @@ The table has one form, agreed with Astra for the test images:
 | 3 | personal | 0x39 | served |
 | 4 | empty | all 16 bytes zero | |
 
-In this order on the card too, without overlap, all within the card. Anything else is refused as a whole. The place says which is which. **What is in the partitions has to say it as well**, and today it
-does not: a developer's image puts the same version text on both, and both pools are made from one seed, so they have the same identity. Swapping both disks and both keys goes unnoticed. The two get
-identities of their own when they are made, and joey compares each with what the ramfs says for that place.
+In this order on the card too, without overlap, all within the card. Anything else is refused as a whole. The place says which is which. **What is in the partitions has to say it as well.** Each of the two has a key
+of its own in the ramfs, so two disks that are swapped do not open. The build gives each a seed of its own too, and with it an identity. What nobody notices yet is both disks and both keys swapped, since a developer's image
+puts the same version text on both: joey is to compare an identity for each place, once Stratum says it to whoever is attached.
 
 ## 5. When a write is on the card
 
