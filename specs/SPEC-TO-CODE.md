@@ -1436,8 +1436,11 @@ or two who charge, refund and are refused, a poller, another program that only a
 | Spec | Code |
 |---|---|
 | `Move` / `Look` / `Cross` / `Done` | `charge` or `account_refund`: the count, `pressure_rose` or `pressure_fell`, `pressure_cross`, `pressure_deliver` |
-| `Take` / `Judge` / `Fall` | `pressure_judge` under the tree lock, for an account (`judge`) and for the pool (`judge_pool`) |
+| `Take` / `Judge` / `Fall` | `pressure_judge` under the tree lock, for an account (`judge`) and for the pool (`capacity_judge`) |
 | `Again` | the end of `pressure_judge`: `pressure_moved` with the count read once more |
+| `Lessen` / `Both` / `JudgeLess` / `Reread` | the second count's load: `pool_taken`, `capacity_spare_moved`, `counted` in `kernel/pressure.c` |
+| `Shift` | `capacity_spare_moved` (`spare_settle_locked` in `kernel/burrow.c`): an image's first user, or its last |
+| `Cache` / `Cached` | `alloc_user_cache_page`, and `free_pages` of a `PG_SPARE` page: the second count first, then the charge |
 | `Refuse` / `Refused` | `refused` in `kernel/account.c`: the count, then `pressure_tell`; `Done` is the `pressure_deliver` after it |
 | `Drop` / `Decide` | the end of `look`, `account_tree_unlock` and its `pressure_deliver`; then `account_poll`'s answer, with `poll_waiter_due` as `timed` |
 | `Register` | `pressure_watch`, before `look` in `account_poll` |
@@ -1456,6 +1459,8 @@ or two who charge, refund and are refused, a poller, another program that only a
 | `pressure_blind_clear_buggy.cfg` | `NothingMissed` | violation | -- |
 | `pressure_tells_first_buggy.cfg` | `NothingMissed` | violation | -- |
 | `pressure_no_due_buggy.cfg` | `NothingMissed` | violation | -- |
+| `pressure_spare.cfg` | `TypeOk`, `NothingMissed`, `Rested` | NOT RUN YET (2026-12-28) | -- |
+| `pressure_spare_quiet_buggy.cfg`, `pressure_reads_first_buggy.cfg`, `pressure_quiet_last_buggy.cfg` | `NothingMissed` | NOT RUN YET | -- |
 
 `specs/check-pressure.sh` checks every verdict.
 
