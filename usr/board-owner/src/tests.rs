@@ -279,7 +279,7 @@ fn looking_for_a_minute_vouches_for_nothing() {
     assert_eq!(w.now, 59 * SECOND);
     let said = w.said();
     assert_eq!(said.len(), 11);
-    assert_eq!(said[4], "a card would be started with this");
+    assert_eq!(said[4], "this answer fits, and says nothing of a card");
     assert_eq!(said[7], "its measured rate: 00030047 answered 80000008: 0000000c 05f5e2f4", "the rate of that answer, not of the first");
     assert_eq!((said[5], said[9]), ("answer 13 is another one:", "its level: 00030041 answered 80000008: 00000000 00000001"));
     assert_eq!(said[10], "60 answers in 59 s; the rate was between 99999000 and 100000900 Hz");
@@ -288,7 +288,7 @@ fn looking_for_a_minute_vouches_for_nothing() {
 
     let (good_end, w) = run(Task::AskOnly, vec![Some(high())], Warden::default());
     assert!(good_end, "an answer that nobody can use is what it is there to say");
-    assert_eq!((w.acts(), w.said()[4]), (vec!["READY"], "a card would not be started with this"));
+    assert_eq!((w.acts(), w.said()[4]), (vec!["READY"], "this answer does not fit: no card with it"));
 
     let (good_end, w) = run(Task::AskOnly, vec![Some(high()), None], Warden::default());
     assert!(!good_end);

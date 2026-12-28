@@ -129,7 +129,7 @@ fn look<M: Mail, W: World>(first: [u32; QUERY.len()], mail: &mut Channel<M>, w: 
     /// Where the measured rate stands: the one word that differs from second to second on a good board.
     const RATE: usize = 11;
     tell(w, &first);
-    w.say(format_args!("a card would{} be started with this", if vouch(&first).is_some() { "" } else { " not" }));
+    w.say(format_args!("this answer {}", if vouch(&first).is_some() { "fits, and says nothing of a card" } else { "does not fit: no card with it" }));
     if !w.ready() {
         return false;
     }
