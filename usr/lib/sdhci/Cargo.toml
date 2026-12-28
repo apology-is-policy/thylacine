@@ -5,6 +5,10 @@ edition.workspace = true
 publish.workspace = true
 license.workspace = true
 
+# The controller and the card that are made up, for the tests of what stands on this.
+[features]
+model = []
+
 [lib]
 name = "sdhci"
 path = "src/lib.rs"

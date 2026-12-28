@@ -222,7 +222,7 @@ fn the_end_of_the_card_is_no_error_and_elsewhere_it_is() {
     assert!(matches!(run(SECTORS - 3), Err(Error::Card { index: 18, .. })));
 }
 
-const FAULTS: [Fault; 21] = [
+const FAULTS: [Fault; 22] = [
     Fault::NoAnswer,
     Fault::AnswerSpoiled,
     Fault::Silence,
@@ -243,6 +243,7 @@ const FAULTS: [Fault; 21] = [
     Fault::SaysAtTheEnd(1 << 31),
     Fault::Wedged,
     Fault::BusyLong,
+    Fault::EndSpoiled,
     Fault::OutAndIn,
 ];
 
@@ -455,7 +456,7 @@ fn some_faults_at_random() {
 #[test]
 fn an_answer_that_nobody_has_read_is_read() {
     const WORN: u32 = 1 << 19;
-    let slow = asleep_to_start(600_000_000);
+    let (start, slow) = (to_start(), asleep_to_start(600_000_000));
     for tells in [false, true] {
         for (what, blocks, sleeps, plan) in [
             ("the write, and its data late", 1, 600_000_000, vec![(1, Fault::Says(WORN)), (1, Fault::DataLate(0))]),
@@ -469,10 +470,27 @@ fn an_answer_that_nobody_has_read_is_read() {
             assert!(matches!(r[0], Err(Error::Card { answer, .. }) if answer & WORN != 0), "{what}: {r:?}");
             assert_eq!((r[1], &had_to[..]), (r[0], &[true, true][..]), "{what}");
         }
+        // The same word twice is told twice.
+        let mut m = model();
+        m.tells = tells;
+        let mut c = started(&mut m);
+        for (at, more) in [(5, Fault::SaysAtTheEnd(WORN)), (7, Fault::BusyLong)] {
+            let n = c.regs().commands;
+            c.regs().plan = vec![(n + 1, Fault::SaysAtTheEnd(WORN)), (n + 1, more)];
+            assert!(matches!(c.write(at, &[1; 2 * S]), Err(Error::Card { index: 25, .. })), "at {at}");
+            assert_eq!(c.regs().seen[n..].iter().filter(|c| **c == 25).count(), 1);
+        }
         // One that is spoiled is not believed, whatever it says.
         let plan = vec![(slow + 1, Fault::Says(WORN)), (slow + 1, Fault::AnswerSpoiled)];
         let (_, _, r, _) = run(tells, 600_000_000, plan, &[Do::Write(5, 1), Do::Settle]);
         assert_eq!(r, [Ok(()), Ok(())]);
+        // Nor is the end's. That the transfer is over does not make it better, and the write is done again.
+        let mut m = model();
+        (m.tells, m.plan) = (tells, vec![(start + 1, Fault::EndSpoiled)]);
+        let mut c = started(&mut m);
+        assert_eq!((c.write(5, &[1; 2 * S]), c.settle()), (Ok(()), Ok(())));
+        drop(c);
+        assert_eq!(m.seen.iter().filter(|c| **c == 25).count(), 2);
         // Nor is an old one: what a read at the end of the card has left there, when the write has none of its own.
         let plan = vec![(slow + 1, Fault::SaysAtTheEnd(1 << 31)), (slow + 2, Fault::DataSpoiled(0))];
         let (_, _, r, _) = run(tells, 600_000_000, plan, &[Do::Read(SECTORS - 2, 2), Do::Write(5, 2), Do::Settle]);

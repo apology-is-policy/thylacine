@@ -193,6 +193,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cardfs"
+version = "0.1.0"
+dependencies = [
+ "ninep",
+ "sdhci",
+]
+
+[[package]]
 name = "cartoon"
 version = "0.1.0"
 

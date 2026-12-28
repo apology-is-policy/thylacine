@@ -158,7 +158,8 @@ enum Data<'a> {
 struct Asked {
     index: u8,
     answer: Answer,
-    /// For several blocks, what stood where the answer to the controller's own CMD12 comes.
+    /// For several blocks, what stood where the answer to the controller's own CMD12 comes. If that is still there
+    /// after an error, no answer has come.
     end: Option<u32>,
 }
 
@@ -228,8 +229,8 @@ impl<R: Regs> Card<R> {
         (self.hz, if self.control & FOUR_LINES != 0 { 4 } else { 1 })
     }
 
-    #[cfg(test)]
-    pub(crate) fn regs(&mut self) -> &mut R {
+    #[cfg(any(test, feature = "model"))]
+    pub fn regs(&mut self) -> &mut R {
         &mut self.r
     }
 
@@ -576,7 +577,7 @@ impl<R: Regs> Card<R> {
             self.put(BLOCK, block);
         }
         self.put(ARGUMENT, argument);
-        let asked = Asked { index, answer, end: if block >> 16 > 1 { Some(self.r.get(ANSWER + 12)) } else { None } };
+        let mut asked = Asked { index, answer, end: if block >> 16 > 1 { Some(self.r.get(ANSWER + 12)) } else { None } };
         self.put(COMMAND, word);
         self.done(&asked, COMMAND_DONE, 1_000 * MS)?;
         let a = [self.r.get(ANSWER), self.r.get(ANSWER + 4), self.r.get(ANSWER + 8), self.r.get(ANSWER + 12)];
@@ -603,6 +604,9 @@ impl<R: Regs> Card<R> {
                         self.r.set(DATA, u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
                     }
                 }
+                // The CMD12 is due now, and its answer may well be the same word as the last one's. An error that is
+                // told once too often is better than one that is not told.
+                asked.end = asked.end.map(|_| !0);
                 self.done(&asked, TRANSFER_DONE, PROGRAM)?;
             }
         }

@@ -1,6 +1,7 @@
 # A disk for a board: the SD card
 
-Draft, 2026-12-28 (leda). Nothing of it is built. What waits for the operator's vote stands in section 10.
+Draft, 2026-12-28 (leda). What waits for the operator's vote stands in section 10. Built so far are two libraries that make no system call, with their tests on the host: the card's driver
+(`usr/lib/sdhci`) and the server's half that speaks 9P (`usr/cardfs`). No program has them yet, and no controller but a made-up one has been driven.
 
 The first board is ClockworkPi's uConsole with a Compute Module 4 (docs/BOARD-MEMORY-DESIGN.md). The facts about it come from Astra's review of
 that machine. This is the design for S1 to S3 of its storage part.
@@ -25,7 +26,9 @@ client: its file backend (`src/block/posix.c`) does this already, for images on 
 backend is chosen for a file that was open at birth and never falls back to a path; a descriptor that is no regular file, has another size than
 the partition, the wrong access mode or `O_APPEND` is refused before anything is read; and `fcntl`, `fstat`, short transfers, EINTR and the last sector beyond 4 GiB are tried on Thylacine.
 
-So there is **no new protocol between the two**. What crosses is 9P2000.L as every file server here speaks it: Tread, Twrite, Tfsync, Tgetattr.
+So there is **no new protocol between the two**. What crosses is 9P2000.L as every file server here speaks it: Tread, Twrite, Tfsync, Tgetattr. A long transfer goes in pieces of at most one
+message, and the kernel's client cuts it at the message's size. So the server names a size that holds a Twrite's head and whole pages (124 KiB of data). With a round number each piece would end
+inside a sector, which is then read first and written twice.
 
 **The kernel must not cache these files.** It begins to when a server answers one Twalkgetattr, on any mount (`dev9p.c`, the `cacheable` latch), and then it would read on from its
 memory after the card is gone. So the server answers that extension ENOSYS, as netd does. A test reads a sector, ends the server, and reads the same sector again: it has to fail.
@@ -50,6 +53,7 @@ It costs two more switches for each request. Section 8 says how that is measured
   compared. Today it is the other way round, and a pool may be written (it notes who has it open) beside a system disk that is refused. A test with an old system disk and a good pool wants not one Twrite.
 - The system's file is opened for reading alone. The kernel refuses a write through that handle, whatever the stratumd that has it does (I-6). `--read-only`
   stays as well, but nothing rests on it. The server refuses writes to that partition too, and on both files every change of size, every creation and every truncation.
+- Each file is open once at a time. A write that would reach past its end is refused whole.
 - A stratumd on a board gets no `CAP_HW_CREATE` and names no device. That is less than it has on QEMU today.
 - The server lists the partitions that have one of our types in the card's partition table. The firmware's partition is not among them, so nothing here can
   write what the board starts from. Updating it is a design of its own.

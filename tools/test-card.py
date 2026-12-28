@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""The SD card behind an SDHCI controller (usr/lib/sdhci), against a controller and a card that are made up.
+"""The SD card: its driver (usr/lib/sdhci) and its server (usr/cardfs), against a controller and a card that are made up.
 
-The crate's own tests are the program here: they run every fault of the wire and of the card at every
-command. --mutants plants faults in copies of the driver, the disk and the partition table, and each has to
-turn a test red. docs/BOARD-STORAGE-DESIGN.md section 8.
+The crates' own tests are the program here: they run every fault of the wire and of the card at every command,
+and every message that a client may send. --mutants plants faults in copies of the sources, and each has to
+turn a test of its crate red. docs/BOARD-STORAGE-DESIGN.md section 8.
 
 Needs rustc. With all faults about a minute on four processors.
 """
@@ -20,8 +20,10 @@ import sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import hostc  # noqa: E402
 
-SRC = hostc.ROOT / "usr/lib/sdhci/src"
-CARD, DISK, TABLE = "card.rs", "disk.rs", "table.rs"
+USR = hostc.ROOT / "usr"
+DRIVER, SERVER = USR / "lib/sdhci/src", USR / "cardfs/src"
+CARD, DISK, TABLE = DRIVER / "card.rs", DRIVER / "disk.rs", DRIVER / "table.rs"
+WIRE, FILES = SERVER / "lib.rs", SERVER / "card.rs"
 WAIT = "if self.wait(PRESENT, busy, 0, 100 * MS).is_err() {\n            let _ = self.reset_lines();\n"
 STABLE = '        self.wait(CLOCK, CLOCK_STABLE, CLOCK_STABLE, 150 * MS).map_err(|_| Error::Controller("its clock does not settle"))?;\n'
 FAULTS = {
@@ -82,6 +84,7 @@ FAULTS = {
     "an_answer_beside_an_error": (CARD, "            answer = self.r.get(ANSWER);\n", ""),
     "a_spoiled_answer_is_believed": (CARD, "status & (COMMAND_DONE | NO_ANSWER) == COMMAND_DONE", "status & COMMAND_DONE != 0"),
     "the_end_beside_an_error": (CARD, "                answer |= now;\n", "                let _ = now;\n"),
+    "the_same_word_twice": (CARD, "                asked.end = asked.end.map(|_| !0);\n", ""),
     "an_older_end_is_believed": (CARD, "if now != before && ", "if before != !now && "),
     "an_answer_is_not_read": (CARD, "if matches!(answer, Answer::Status | Answer::Busy) && a[0] & CARD_ERRORS != 0", "if false"),
     "busy_is_not_waited_for": (CARD, "Data::None if answer == Answer::Busy => self.done(&asked, TRANSFER_DONE, PROGRAM)?,\n", ""),
@@ -145,13 +148,67 @@ FAULTS = {
     "an_overlap": (TABLE, "        if e.first < end {\n            return Err(TableError::Overlap { entry });\n        }\n", ""),
     "a_fourth_entry": (TABLE, "if last.iter().any(|b| *b != 0)", "if last[4] != 0"),
     "the_two_disks_swapped": (TABLE, "Ok([out[1], out[2]])", "Ok([out[2], out[1]])"),
+    # The server: messages.
+    "a_frame_without_a_head": (WIRE, "size < P9_HDR_LEN || ", ""),
+    "a_frame_too_long": (WIRE, " || size > most {", " {"),
+    "a_length_that_lies": (WIRE, "if h.size as usize != msg.len()", "if false"),
+    "before_the_version": (WIRE, "if self.msize == 0 && h.mtype != P9_TVERSION", "if false"),
+    "fids_outlive_the_version": (WIRE, "                self.fids = [None; 16];\n                let msize", "                let msize"),
+    "any_version": (WIRE, 'a.version != b"9P2000.L" || ', ""),
+    "a_message_without_room": (WIRE, " || msize == 0 {", " {"),
+    "pieces_of_sectors": (WIRE, "if whole == 0 { 0 } else { HEAD + whole }", "if whole == 0 { 0 } else { HEAD + data }"),
+    "sectors_and_not_pages": (WIRE, "if data >= PAGE { data / PAGE * PAGE } else", "if false { 0 } else"),
+    "an_authentication": (WIRE, "if a.afid != P9_NOFID", "if false"),
+    "more_data_than_it_says": (WIRE, "if msg.len() != HEAD + a.data.len()", "if false"),
+    "cached_by_the_kernel": (WIRE, "TWALKGETATTR => Err(E_NOSYS)", "TWALKGETATTR => Err(E_PERM)"),
+    "a_remove_leaves_the_fid": (WIRE, "                self.drop(parse_tfid_only(msg).map_err(proto)?)?;\n                Err(E_PERM)", "                Err(E_PERM)"),
+    # Names and who has them open.
+    "another_name": (WIRE, '(Node::Root, b"2") =>', '(Node::Root, b"2" | b"1") =>'),
+    "the_two_names_swapped": (WIRE, 'b"2") => Node::Disk(Which::System)', 'b"2") => Node::Disk(Which::Pool)', 'b"3") => Node::Disk(Which::Pool)', 'b"3") => Node::Disk(Which::System)'),
+    "a_later_name_that_fails": (WIRE, "                _ if n > 0 => return build_rwalk(out, tag, &qids[..n]).map_err(|()| E_IO),\n", ""),
+    "walked_from_an_open_one": (WIRE, "        if from.open.is_some() {\n            return Err(E_INVAL);\n        }\n", ""),
+    "a_fid_in_use": (WIRE, "if a.newfid != a.fid && self.fid(a.newfid).is_ok()", "if false"),
+    "a_fid_twice": (WIRE, "number == P9_NOFID || self.fid(number).is_ok()", "number == P9_NOFID"),
+    "the_fid_of_nobody": (WIRE, "number == P9_NOFID || ", ""),
+    "opened_twice": (WIRE, "if f.open.is_some() || access == 3", "if access == 3"),
+    "a_fourth_way_to_open": (WIRE, "if f.open.is_some() || access == 3", "if f.open.is_some()"),
+    "a_directory_for_writing": (WIRE, "Node::Root if access != 0 =>", "Node::Root if false =>"),
+    "cut_off_at_opening": (WIRE, "0o100 | 0o200 | 0o1000 | 0o2000", "0o100 | 0o200 | 0o2000"),
+    "appended_to": (WIRE, "0o100 | 0o200 | 0o1000 | 0o2000", "0o100 | 0o200 | 0o1000"),
+    "the_system_for_writing": (WIRE, "Node::Disk(Which::System) if access != 0 =>", "Node::Disk(Which::System) if false =>"),
+    "two_who_use_it": (WIRE, "o.node == f.node && o.open.is_some()", "false"),
+    "read_without_the_right": (WIRE, "Some(access)) if access != but", "Some(_)) if true || but == 9"),
+    "synced_and_not_open": (WIRE, "f.node == Node::Root || f.open.is_none()", "f.node == Node::Root"),
+    "the_system_looks_writable": (WIRE, "if w == Which::System { 0o100400 }", "if w == Which::System { 0o100600 }"),
+    # Bytes.
+    "past_the_end_of_the_file": (WIRE, "end > self.disks.bytes(which)", "false"),
+    "an_offset_that_wraps_around": (WIRE, "a.offset.checked_add(a.data.len() as u64).is_none_or(|end| end > self.disks.bytes(which))", "a.offset.wrapping_add(a.data.len() as u64) > self.disks.bytes(which)"),
+    "a_read_ends_in_a_sector": (WIRE, "        most - over\n", "        most - over * 0\n"),
+    "a_read_as_long_as_it_likes": (WIRE, "        if count < most {\n            return count;\n        }\n", "        if count != 0 {\n            return count;\n        }\n"),
+    "a_failed_read": (WIRE, "self.disks.read(which, a.offset, body).map_err(|()| E_IO)?", "self.disks.read(which, a.offset, body).unwrap_or(0)"),
+    "a_failed_write": (WIRE, "self.disks.write(which, a.offset, a.data).map_err(|()| E_IO)?;", "let _ = self.disks.write(which, a.offset, a.data);"),
+    "a_failed_sync": (WIRE, "self.disks.settle().map_err(|()| E_IO)?;", "let _ = self.disks.settle();"),
+    "a_sync_asks_nobody": (WIRE, "                self.disks.settle().map_err(|()| E_IO)?;\n", ""),
+    "the_system_is_written": (FILES, "Disk::new(system, false)", "Disk::new(system, true)", "Which::Pool => self.pool,", "Which::Pool => self.system,"),
+    "it_is_said_twice": (FILES, "self.wrong.take()", "self.wrong"),
 }
 
+RUSTC = ["rustc", "--edition", "2021", "-Awarnings", "-Cdebug-assertions=on"]
 
-def tests(src: pathlib.Path, exe: pathlib.Path) -> tuple[int, str]:
-    """Compiles the crate with its tests and runs them. How many passed, or -1, and what was red."""
-    made = subprocess.run(["rustc", "--edition", "2021", "--test", "-Awarnings", "-Copt-level=1", "-Cdebug-assertions=on", str(src / "lib.rs"), "-o", str(exe)],
-                          text=True, capture_output=True)
+
+def library(name: str, src: pathlib.Path, logs: pathlib.Path) -> None:
+    run = subprocess.run([*RUSTC, "-Copt-level=1", "--crate-type", "rlib", "--crate-name", name, "--cfg", 'feature="model"', str(src / "lib.rs"), "-o", str(logs / f"lib{name}.rlib")],
+                         text=True, capture_output=True)
+    if run.returncode:
+        sys.exit(f"FAIL: {src} does not compile\n{run.stderr[:3000]}")
+
+
+def tests(crate: str, src: pathlib.Path, exe: pathlib.Path, libs: pathlib.Path) -> tuple[int, str]:
+    """Compiles a crate with its tests and runs them. How many passed, or -1, and what was red."""
+    # The driver's tests run for longer than they take to compile, and the server's do not.
+    fast = ["-Copt-level=1"] if crate == "sdhci" else []
+    made = subprocess.run([*RUSTC, *fast, "--test", "-L", str(libs), "--extern", f"sdhci={libs}/libsdhci.rlib", "--extern", f"ninep={libs}/libninep.rlib",
+                           str(src / "lib.rs"), "-o", str(exe)], text=True, capture_output=True)
     if made.returncode:
         sys.exit(f"FAIL: {src} does not compile\n{made.stderr[:3000]}")
     try:
@@ -167,23 +224,28 @@ def tests(src: pathlib.Path, exe: pathlib.Path) -> tuple[int, str]:
 
 def main() -> int:
     logs, mutants = hostc.arguments(__doc__, "rustc")
-    text = {name: (SRC / name).read_text() for name in (CARD, DISK, TABLE)}
+    text = {file: file.read_text() for file in (CARD, DISK, TABLE, WIRE, FILES)}
     if lost := [n for n, (file, *pairs) in FAULTS.items() if len(pairs) % 2 or any(text[file].count(old) != 1 for old in pairs[::2])]:
         print(f"FAIL: these faults do not find their text once: {lost}")
         return 1
-    passed, red = tests(SRC, logs / "true")
-    if passed < 20:
-        print(f"FAIL: {red or f'only {passed} tests ran'}")
-        return 1
+    library("ninep", USR / "lib/ninep/src", logs)
+    library("sdhci", DRIVER, logs)
+    passed = 0
+    for src, least in ((DRIVER, 24), (SERVER, 11)):
+        ran, red = tests(src.parent.name, src, logs / src.parent.name, logs)
+        if ran < least:
+            print(f"FAIL {src.parent.name}: {red or f'only {ran} tests ran'}")
+            return 1
+        passed += ran
 
     def plant(name: str) -> str:
         file, *pairs = FAULTS[name]
         home, planted = logs / name, text[file]
-        shutil.copytree(SRC, home)
+        shutil.copytree(file.parent, home)
         for old, new in zip(pairs[::2], pairs[1::2]):
             planted = planted.replace(old, new)
-        (home / file).write_text(planted)
-        return tests(home, logs / f"{name}.exe")[1]
+        (home / file.name).write_text(planted)
+        return tests(file.parent.parent.name, home, logs / f"{name}.exe", logs)[1]
 
     unseen = []
     if mutants:

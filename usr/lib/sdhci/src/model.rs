@@ -24,6 +24,8 @@ pub enum Fault {
     Says(u32),
     /// So does its answer at the end of several blocks.
     SaysAtTheEnd(u32),
+    /// That answer comes spoiled, and the controller says so when it says that the transfer is over.
+    EndSpoiled,
     /// It goes on being busy after a write, for ever.
     BusyForEver,
     /// It is taken out.
@@ -616,7 +618,11 @@ impl Model {
                     a |= bits;
                 }
             }
-            self.told(a);
+            if self.has(Fault::EndSpoiled) {
+                a = !0;
+            } else {
+                self.told(a);
+            }
             *self.reg(0x1c) = a;
         }
         self.stop();
@@ -624,7 +630,8 @@ impl Model {
             self.busy_until = u64::MAX;
         }
         let busy = if to_host { 0 } else { self.program_ns / 2 };
-        self.over(5_000 + busy, 2);
+        let spoiled = (several && self.has(Fault::EndSpoiled)) as u32;
+        self.over(5_000 + busy, 2 | spoiled << 24);
     }
 }
 
