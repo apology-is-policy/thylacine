@@ -1023,6 +1023,44 @@ void test_srvconn_client_send_blocking_backpressure(void) {
     srvconn_unref(cn);
 }
 
+// The same with a server that reads as a POSIX one does, by the call that waits for data: that call
+// makes room at a place of its own, and has to wake the client there.
+void test_srvconn_a_blocking_read_wakes_a_blocked_client(void) {
+    struct SrvConn *cn = srvconn_create(0xAAAAu, 111, PRINCIPAL_INVALID, false, 0, PRINCIPAL_INVALID, SRVCONN_MSIZE);
+    TEST_ASSERT(cn != NULL, "srvconn_create");
+    g_rp_conn = cn;
+    g_cs_ran  = 0;
+    g_cs_ret  = -999;
+    fill_pattern(g_cs_payload, sizeof g_cs_payload, 0x5a);
+    long filled = 0, put = 1;
+    while (put > 0) {
+        put = srvconn_client_send(cn, g_sc_chunk, (long)sizeof g_sc_chunk);
+        if (put > 0) filled += put;
+    }
+    const bool full = filled == (long)cn->c2s.cap && cn->c2s.count == cn->c2s.cap;
+
+    const bool started = full && test_dying_start(&g_srv_slot[0], cs_send_producer, NULL, /*dead_now=*/false);
+    if (started) TEST_YIELD_UNTIL_SOFT(g_cs_ran >= 1u && test_dying_parked(&g_srv_slot[0]));
+    const bool parked = started && test_dying_parked(&g_srv_slot[0]) &&
+                        test_dying_is(&g_srv_slot[0], cn->c2s.wrendez.waiter) && g_cs_ret == -999;
+    u8 in[256];
+    const long got = parked ? srvconn_server_recv_blocking(cn, in, sizeof in) : 0;
+    if (parked) TEST_YIELD_UNTIL_SOFT(g_cs_ran >= 2u);
+    const bool woke = g_cs_ran >= 2u;
+    const long sent = g_cs_ret;
+    // A client that nothing woke is let go by the end of the connection, on every path.
+    if (started && !woke) { srvconn_teardown(cn); TEST_YIELD_UNTIL_SOFT(g_cs_ran >= 2u); }
+    const bool reaped = !started || srv_reap(0);
+    if (reaped) srvconn_unref(cn);
+
+    TEST_ASSERT(full, "premise: the way to the server is full");
+    TEST_ASSERT(parked, "premise: the client waits for room");
+    TEST_EXPECT_EQ(got, (long)sizeof in, "the server's read has data at once");
+    TEST_ASSERT(woke, "and wakes the client");
+    TEST_EXPECT_EQ(sent, (long)sizeof g_cs_payload, "whose write went in whole");
+    TEST_ASSERT(reaped, "the helper returned and was reaped");
+}
+
 // ---------------------------------------------------------------------------
 // srvconn.client_send_blocking_poll_edge (CF-3 B audit F1)
 // ---------------------------------------------------------------------------

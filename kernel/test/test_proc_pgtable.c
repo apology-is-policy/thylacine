@@ -113,8 +113,8 @@ static void ttbr0_swap_child(void *arg) {
     g_ttbr0_test_pgtable[idx] = t->proc->as->pgtable_root;
 
     __atomic_fetch_add(&g_ttbr0_test_there, 1u, __ATOMIC_ACQ_REL);
-    const u64 until = timer_now_ns() + 5000000000ull;
-    while (!ttbr0_test_both() && timer_now_ns() < until) sched();
+    struct test_limit until = test_limit(TEST_YIELD_BUDGET_NS);
+    while (!ttbr0_test_both() && test_limit_left(&until)) sched();
     exits(ttbr0_test_both() ? "ok" : "alone");
 }
 

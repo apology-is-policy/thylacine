@@ -1162,9 +1162,9 @@ static struct ss_hold ss_measure_hold(unsigned cpu0) {
     for (u32 k = 1; k <= 10 && !h.ok; k++) {
         u64 req_t = gic_barrier_requests(cpu0);
         __atomic_store_n(&g_ss_hold_req, k, __ATOMIC_RELEASE);
-        u64 start = timer_now_ns();
+        struct test_limit start = test_limit(TEST_YIELD_BUDGET_NS);
         while (__atomic_load_n(&g_ss_hold_ack, __ATOMIC_ACQUIRE) != k)
-            if (timer_now_ns() - start > 2000000000ull) return h;
+            if (!test_limit_left(&start)) return h;
         u64 until = __atomic_load_n(&g_ss_hold_until, __ATOMIC_RELAXED);
         // Begun too late, the call could return after the deadline without
         // waiting; let the hold lapse and take another.
@@ -1208,13 +1208,13 @@ void test_jit_space_sync_targets(void) {
     }
 
     bool up = forked == np;
-    u64 start = timer_now_ns();
+    struct test_limit start = test_limit(TEST_YIELD_BUDGET_NS);
     while (up) {
         bool all = true;
         for (unsigned i = 0; i < np; i++)
             if (!__atomic_load_n(&g_ss_cpu[i], __ATOMIC_ACQUIRE)) all = false;
         if (all) break;
-        if (timer_now_ns() - start > 2000000000ull) { up = false; break; }
+        if (!test_limit_left(&start)) { up = false; break; }
         (void)sched_yield_hint();
     }
 
@@ -1243,9 +1243,9 @@ void test_jit_space_sync_targets(void) {
     for (unsigned i = 0; i < forked; i++) {
         int status = -1;
         int r = 0;
-        u64 t0 = timer_now_ns();
+        struct test_limit t0 = test_limit(TEST_YIELD_BUDGET_NS);
         while ((r = wait_pid_for(pid[i], WAIT_WNOHANG, &status)) == 0 &&
-               timer_now_ns() - t0 < 2000000000ull)
+               test_limit_left(&t0))
             (void)sched_yield_hint();
         if (r == pid[i] && status == 0) reaped++;
     }

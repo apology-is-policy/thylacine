@@ -2314,8 +2314,8 @@ static void stalled_run(enum stall_mode mode) {
     p9_closer_hold_spawn_for_test(false);
     (void)p9_closer_fail_spawns_for_test(0);
     if (fx_stall()->inited) stall_release(fx_stall());
-    u64 deadline = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (!closer_quiet() && timer_now_ns() < deadline) sched();
+    struct test_limit deadline = test_limit(TEST_YIELD_BUDGET_NS);
+    while (!closer_quiet() && test_limit_left(&deadline)) sched();
     if (g_st_b) p9_attached_unref(g_st_b);
     if (g_st_a) p9_attached_unref(g_st_a);
     p9_mq_loopback_destroy(fx_mq_b());
@@ -2404,9 +2404,9 @@ void test_p9_closer_clunk_killed_while_self_pumping(void) {
     if (fx_stall()->inited) stall_release(fx_stall());
     if (g_sp_dying.proc) {
         test_dying_kill(&g_sp_dying);
-        u64 deadline = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+        struct test_limit deadline = test_limit(TEST_YIELD_BUDGET_NS);
         while (!__atomic_load_n(&g_sp_dying.exited, __ATOMIC_ACQUIRE) &&
-               timer_now_ns() < deadline)
+               test_limit_left(&deadline))
             sched();
         if (!__atomic_load_n(&g_sp_dying.exited, __ATOMIC_ACQUIRE)) return;   // leak, not UAF
         test_dying_reap(&g_sp_dying);

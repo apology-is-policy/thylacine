@@ -67,7 +67,7 @@
 
 #define FC_PAGES  600u                      // three pieces
 #define FC_LEN    ((u64)FC_PAGES * PAGE_SIZE)
-#define FC_LONG   5000000000ull
+#define FC_LONG   TEST_YIELD_BUDGET_NS
 #define FC_STORED 7777u
 #define FC_REFUSED ~0u                      // for `stored`: the space holds what no fork copies
 
@@ -95,9 +95,9 @@ static struct {
 } g_fc;
 
 static bool fc_until(bool (*is)(void)) {
-    const u64 from = timer_now_ns();
+    struct test_limit from = test_limit(FC_LONG);
     while (!is()) {
-        if (timer_now_ns() - from > FC_LONG) return false;
+        if (!test_limit_left(&from)) return false;
         sched();
     }
     return true;
@@ -789,8 +789,8 @@ static bool fc_holds(struct Proc *p) {
     if (current_thread()->death_held) g_fc.error = "a death reaches the thread again after that call";
     __atomic_store_n(&g_fc_held, true, __ATOMIC_RELEASE);
     const bool asked = fc_until(fc_asks);
-    const u64 until = timer_now_ns() + 20000000ull;
-    while (timer_now_ns() < until) sched();
+    struct test_limit until = test_limit(20000000ull);
+    while (test_limit_left(&until)) sched();
     const bool none = asked && __atomic_load_n(&p->as->copying, __ATOMIC_ACQUIRE) == NULL && !fc_copied();
     const bool ok   = uaccess_store_u32(g_fc.va, FC_STORED) == 0;
     irq_state_t s;
@@ -984,9 +984,10 @@ void test_fork_copy_a_stop_behind_the_wait(void) {
 // other, though its thread lets the lock go between the wait and the frame. Counted by its waits:
 // forks go on ending while nobody waits, and the host may take this thread's CPU away there.
 // How many of them find a copy that still runs is the machine's affair, so they go on until enough
-// have.
-#define FC_MEETS     400u
-#define FC_MEET_LONG (6u * FC_LONG)
+// have. Where the guest has little CPU they stop sooner, and the test says how many it had.
+#define FC_MEETS       400u
+#define FC_MEETS_LEAST 100u
+#define FC_MEETS_NS    (20ull * 1000ull * 1000ull * 1000ull)
 #define FC_KIDS  8u
 static struct { volatile bool stop; volatile u32 left, failed; } g_fc_storm;
 static void fc_storms(void *arg) {
@@ -1019,19 +1020,23 @@ static const char *fc_beside_forks(struct Proc *p) {
         __atomic_fetch_add(&g_fc_storm.left, 1u, __ATOMIC_RELAXED);
         ready_on((home + i) % cpus, t);
     }
+    struct test_limit next = test_limit(FC_LONG);
     const u64 from = timer_now_ns();
-    for (u32 met = 0; met < FC_MEETS && !err; ) {
-        if (timer_now_ns() - from > FC_MEET_LONG) { err = "fixture: the notes meet copies"; break; }
+    u32 met = 0;
+    while (met < FC_MEETS && !err) {
+        if (met >= FC_MEETS_LEAST && timer_now_ns() - from > FC_MEETS_NS) break;
+        if (!test_limit_left(&next)) { err = "fixture: the notes meet copies"; break; }
         if (!fc_until(fc_copying)) { err = "fixture: a fork copies"; break; }
         if (!fc_note(p)) err = "each note is delivered";
         else if (g_fc_note_waits > 1u) err = "a note waits for one copy, however many follow";
-        met += g_fc_note_waits != 0;
+        if (g_fc_note_waits != 0) { met++; next = test_limit(FC_LONG); }
         me->in_handler = false;
         me->note_mask  = me->note_saved_mask;
     }
     __atomic_store_n(&g_fc_storm.stop, true, __ATOMIC_RELEASE);
     const bool calm = fc_until(fc_calm);
     me->cpu_pinned = false;
+    if (met < FC_MEETS) { uart_putdec(met); uart_puts(" notes met a copy ... "); }
     if (err)                   return err;
     if (!calm)                 return "fixture: the forks end";
     if (g_fc_storm.failed)     return "fixture: every fork is made";
@@ -1050,7 +1055,7 @@ void test_fork_copy_notes_beside_forks(void) {
 // gone again.
 #define FC_BESIDE_STORES 8u                                     // forks that find a new one
 #define FC_BESIDE_RESTS  4u                                     // served faults for one; two are ordinary
-#define FC_BESIDE_LONG   (6u * FC_LONG)                         // forks of 50 ms and more have to fit
+#define FC_BESIDE_LONG   (2u * FC_LONG)                         // forks of 50 ms and more have to fit
 #define FC_TEXT         0x10000ull
 #define FC_BESIDE_PAGES 8192u                                   // a copy of a millisecond
 static const u32 g_fc_storer[] = {

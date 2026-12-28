@@ -167,7 +167,7 @@ void test_context_switch_irq_safe(void) {
 // A thread entered by thread_switch that outstays its slice. The tick that ends the
 // slice asks for a preemption, and only the hold turns it down: preempted, the thread
 // would be queued, and the ask gone by the time it looked.
-#define DIRECT_SPIN_MAX_NS 1000000000ull
+#define DIRECT_SPIN_MAX_NS TEST_YIELD_BUDGET_NS
 
 static void direct_spins_entry(void) {
     u64  t0  = timer_now_ns();
