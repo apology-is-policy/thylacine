@@ -358,10 +358,10 @@ index 437e9be..66548e5 100644
  )
 diff --git b/Source/WebKit/UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp b/Source/WebKit/UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp
 new file mode 100644
-index 0000000..814ebd8
+index 0000000..952dbb3
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp
-@@ -0,0 +1,261 @@
+@@ -0,0 +1,259 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -558,10 +558,8 @@ index 0000000..814ebd8
 +{
 +    Ref page = *toImpl(pageRef);
 +    Ref item = *toImpl(itemRef);
-+    // The page may have taken it out of the list since. Whoever still holds it keeps it alive, so only the list itself says that.
-+    bool isInList = page->backForwardList().entries().containsIf([&](auto& entry) {
-+        return entry.ptr() == item.ptr();
-+    });
++    // The page may have taken it out of the list since.
++    bool isInList = page->backForwardList().holds(item);
 +    if (!isInList)
 +        return nullptr;
 +    return begun(page, page->goToBackForwardItem(item));
@@ -776,6 +774,19 @@ index e24e9a2..cd42008 100644
      // On process swap, we tell the previous process to ignore the load, which causes it to restore its current back forward item to its previous
      // value. Since the load is really going on in a new provisional process, we want to ignore such requests from the committed process.
      // Any real new load in the committed process would have cleared m_provisionalPage.
+diff --git a/Source/WebKit/UIProcess/WebBackForwardList.h b/Source/WebKit/UIProcess/WebBackForwardList.h
+index ad09973..a2b33d4 100644
+--- a/Source/WebKit/UIProcess/WebBackForwardList.h
++++ b/Source/WebKit/UIProcess/WebBackForwardList.h
+@@ -116,6 +116,8 @@ public:
+     // has come. standAtPage() takes it back when that page does not come, or when the one that is there goes on.
+     RefPtr<WebBackForwardListItem> itemOfPage() const;
+     void standAtPage();
++    // Whoever has an item keeps it alive, so its number says nothing of that.
++    bool holds(const WebBackForwardListItem& item) const { return m_entries.containsIf([&](auto& entry) { return entry.ptr() == &item; }); }
+ #endif
+ 
+     void replaceFrameStateForChild(WebBackForwardListItem&, WebCore::FrameIdentifier, Ref<FrameState>&& newFrameState);
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.cpp b/Source/WebKit/UIProcess/WebPageProxy.cpp
 index e1f5e55..54209ba 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.cpp

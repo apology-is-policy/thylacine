@@ -1,9 +1,7 @@
 #include "config.h"
 #include "Address.h"
-#include "Clipboard.h"
 #include "Screen.h"
 
-#include <WebKit/WKContextPrivateThylacine.h>
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -34,79 +32,19 @@ namespace Boosty {
 //   shot FILE     writes the paper
 //   whole         asks for all of it again: nothing on the paper may change
 //   tabs N        there are N tabs
-//   asleep N      waits until N tabs have been put aside
-//   short N       the user's memory is running short, and is so still when the browser asks for the first N times
-//   list TEXT     waits until the user has the list TEXT before their eyes (Menu.h says how it is written), nothing for none
-//   drags TEXT    waits until what the user drags has been painted as TEXT: "nothing" or "a picture", and "|taken" or "|refused"; nothing for none
-//   saves TEXT    waits until the lines of the files that are saved have been painted as TEXT (Downloads.h), nothing for none
-//   close?        asks the window to close when it may stay
-//   find TEXT     waits until the finder has been painted as TEXT (Finder.h says how that is written), nothing for none
-//   asks TEXT     waits until the user has the question TEXT before their eyes (Sheet.h says how it is written), nothing for none; "asks!" looks once
 //   process NAME  the page's process is called NAME from now on
-//   same NAME     the page's process is the one that was called NAME; other NAME: it is not
+//   other NAME    the page's process is not the one that was called NAME
 //   line TEXT     waits until the address line has been painted as TEXT (Screen.h says how that is written); "line!" looks once
 //   notice TEXT   waits until the window says TEXT, or something that begins with it when it ends in "..."; nothing for an empty one
 //   trouble TEXT  the same for the heading that stands in the page's place
 //   because TEXT  the same for the words below it
 //   goes WORDS => ADDRESS     what the address line makes of the words, or "!SENTENCE" for what it says of them
 //   shows ADDRESS => LINE     how an address would be shown: BEFORE|SITE|AFTER|SIGN. "N*x" in the address stands for N letters x
-//   clip TEXT     somebody else copies TEXT; \\n in it is the end of a line, here and below
-//   clip? TEXT    waits until the clipboard holds TEXT, or something that begins with it when it ends in "..."; "clip!" looks once
-//   clipboard well | slow MS | dead | refuses     how it answers from now on
 //   sh COMMAND    runs it, with the browser's process as $BROWSER and the page's as $PAGE; it has to end with 0
 //   sleep MS
 //   say TEXT      writes TEXT, a mark in the output
 //
 // A step that waits for more than 40 seconds ends the program with 1.
-class PaperClipboard final : public OwnClipboard {
-public:
-    enum class Mood : uint8_t { Well, Slow, Dead, Refuses };
-
-    void setMood(Mood mood, Seconds pause = { })
-    {
-        m_mood = mood;
-        m_pause = pause;
-    }
-
-    const String& text() const { return m_text; }
-
-    // From another program.
-    void take(String&& text)
-    {
-        m_text = WTF::move(text);
-        ++m_which;
-    }
-
-    void paste(Pasted&& pasted) final
-    {
-        answer([pasted = WTF::move(pasted), content = Content { m_text, m_which }](bool isRefused) mutable {
-            pasted(isRefused ? Content { .trouble = Trouble::Refused } : WTF::move(content));
-        });
-    }
-
-private:
-    void put(String&& text, Copied&& copied) final
-    {
-        if (m_mood != Mood::Refuses)
-            take(WTF::move(text));
-        answer([copied = WTF::move(copied), which = m_which](bool isRefused) {
-            isRefused ? copied(Trouble::Refused, 0) : copied(Trouble::None, which);
-        });
-    }
-
-    void answer(Function<void(bool isRefused)>&& function)
-    {
-        if (m_mood == Mood::Dead)
-            return;
-        RunLoop::mainSingleton().dispatchAfter(m_mood == Mood::Slow ? m_pause : 0_s, [function = WTF::move(function), isRefused = m_mood == Mood::Refuses] {
-            function(isRefused);
-        });
-    }
-
-    Mood m_mood { Mood::Well };
-    Seconds m_pause;
-};
-
 class PaperScreen final : public Screen {
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED(PaperScreen);
 public:
@@ -170,9 +108,6 @@ private:
     }
 
     void setTitle(const String& title) final { m_title = title.utf8().data(); }
-    Clipboard& clipboard() final { return m_clipboard; }
-
-    std::string clip() const { return words(makeStringByReplacingAll(m_clipboard.text(), '\n', "\\n"_s)); }
 
     void nextStep()
     {
@@ -183,7 +118,7 @@ private:
         }
         m_stepBegan = Clock::now();
         // Who clicks sees the page first. "click!" does not wait for that.
-        static constexpr std::array ofTheMouse { "click ", "press ", "middle ", "right ", "move " };
+        static constexpr std::array ofTheMouse { "click ", "press ", "middle ", "move " };
         if (std::ranges::any_of(ofTheMouse, [&](auto* word) { return line.starts_with(word); }))
             return waitFor(line, [this] { return !m_client.state().awaitsPicture; }, { }, [this, line] { doStep(line); });
         doStep(line);
@@ -353,20 +288,7 @@ private:
                 wrong(line, is);
         } else if (step == "because")
             return waitFor(line, [this, rest] { return matches(PaperScreen::words(m_client.state().reason), rest); }, [this] { return PaperScreen::words(m_client.state().reason); });
-        else if (step == "clip")
-            m_clipboard.take(makeStringByReplacingAll(String::fromUTF8(rest.c_str()), "\\n"_s, "\n"_s));
-        else if (step == "clip?")
-            return waitFor(line, [this, rest] { return matches(clip(), rest); }, [this] { return clip(); });
-        else if (step == "clip!") {
-            if (auto is = clip(); !matches(is, rest))
-                wrong(line, is);
-        } else if (step == "clipboard") {
-            std::string mood;
-            int pause = 0;
-            words >> mood >> pause;
-            using Mood = PaperClipboard::Mood;
-            m_clipboard.setMood(mood == "slow" ? Mood::Slow : mood == "dead" ? Mood::Dead : mood == "refuses" ? Mood::Refuses : Mood::Well, Seconds::fromMilliseconds(pause));
-        } else if (step == "goes" || step == "shows")
+        else if (step == "goes" || step == "shows")
             look(step, line, rest);
         else if (step == "sh") {
             setenv("BROWSER", std::to_string(getpid()).c_str(), 1);
@@ -392,11 +314,10 @@ private:
                 press(Event::Button::Left, true);
                 press(Event::Button::Left, false);
             }
-        } else if (step == "middle" || step == "right") {
-            auto button = step == "middle" ? Event::Button::Middle : Event::Button::Right;
+        } else if (step == "middle") {
             moveTo(words);
-            press(button, true);
-            press(button, false);
+            press(Event::Button::Middle, true);
+            press(Event::Button::Middle, false);
         } else if (step == "move")
             moveTo(words);
         else if (step == "wheel") {
@@ -411,9 +332,7 @@ private:
             event.kind = Event::Kind::Focus;
             words >> event.isDown;
             m_client.handle(event);
-        } else if (step == "close?")
-            m_client.closeWasAsked();
-        else if (step == "close")
+        } else if (step == "close")
             return m_client.closeWasAsked();
         else if (step == "title")
             return waitFor(line, [this, rest] { return m_title == rest; });
@@ -459,33 +378,9 @@ private:
             words >> wanted;
             if (auto there = m_client.state().tabs; there != wanted)
                 printf("paper: wrong: %s, there are %zu\n", line.c_str(), there);
-        } else if (step == "list")
-            return waitFor(line, [this, rest] { return matches(PaperScreen::words(m_client.state().list), rest); }, [this] { return PaperScreen::words(m_client.state().list); });
-        else if (step == "saves")
-            return waitFor(line, [this, rest] { return matches(PaperScreen::words(m_client.state().files), rest); }, [this] { return PaperScreen::words(m_client.state().files); });
-        else if (step == "drags")
-            return waitFor(line, [this, rest = String::fromUTF8(rest.c_str())] { return m_client.state().drag == rest; });
-        else if (step == "find")
-            return waitFor(line, [this, rest] { return matches(PaperScreen::words(m_client.state().finder), rest); }, [this] { return PaperScreen::words(m_client.state().finder); });
-        else if (step == "asks")
-            return waitFor(line, [this, rest] { return matches(PaperScreen::words(m_client.state().question), rest); }, [this] { return PaperScreen::words(m_client.state().question); });
-        else if (step == "asks!") {
-            if (auto is = PaperScreen::words(m_client.state().question); !matches(is, rest))
-                wrong(line, is);
-        } else if (step == "asleep") {
-            size_t wanted = 0;
-            words >> wanted;
-            return waitFor(line, [this, wanted] { return m_client.state().asleep == wanted; });
-        } else if (step == "short") {
-            unsigned times = 0;
-            words >> times;
-            WKContextPretendMemoryIsShort(times);
         } else if (step == "process")
             m_processes[rest] = m_client.state().pageProcess;
-        else if (step == "same") {
-            if (int process = m_client.state().pageProcess; process <= 0 || process != m_processes[rest])
-                printf("paper: wrong: %s, it is %d\n", line.c_str(), process);
-        } else if (step == "other") {
+        else if (step == "other") {
             auto named = m_processes.find(rest);
             int process = m_client.state().pageProcess;
             if (process <= 0 || named == m_processes.end() || named->second <= 0 || process == named->second)
@@ -508,7 +403,6 @@ private:
     std::vector<uint32_t> m_before;
     std::string m_title;
     std::map<std::string, int> m_processes;
-    PaperClipboard m_clipboard;
     IntPoint m_position;
     Clock::time_point m_lastShown;
     struct Together {
