@@ -457,11 +457,23 @@ Electrical quiescence and shared-INTx endpoints are implemented and pass boot
 and Instrument regressions. MSI-X delivery and the full interrupt verification
 matrix remain unfinished. Layout, alias and function-retention tests pass.
 
+Since 2026-12-28 the reservation has all registers of every node of a kind that the kernel drives,
+those that are off as well (`reserve_compat`): before, a driver could claim a GICv2's two virtual
+interfaces, since the kernel does not use them. `mmio_handle.kernel_holds_every_frame` asks each
+frame's first page and last. A tuple that the tree does not place is held by nobody, and a line of
+the boot says so ("not held, for the device tree does not place them"): a node on a bus without
+`ranges` is such a one, and no error. The interrupt controller in use never comes that far, since
+[[sub-kernel-gic]] refuses it. The kernel's own mappings of such registers go through
+`kobj_mmio_map_kernel`, which refuses what the CPU cannot reach and what shares a page with memory.
 Kernel MMIO reservation includes DTB-translated GICv2m and ITS frames, even
 when unreferenced by PCI or disabled. Overlapping kernel regions are merged as
 a union; overlap alone is not full coverage. Overflow and non-kernel collisions
 fail closed. The guest regression covers extending tails, transitive unions and
 rejection without losing prior protection.
+
+**What a Raspberry Pi adds to them (2026-12-28).** The AUX UART and the block that has its switch
+([[sub-kernel-uart]]), the random number generator, and the power block, whose holder could end the machine
+without `CAP_POWER` ([[sub-kernel-power]]).
 
 ## Quiescent PCI claims and config serialization (2026-09-17)
 

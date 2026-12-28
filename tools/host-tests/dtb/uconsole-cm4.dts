@@ -1,0 +1,223 @@
+// A ClockworkPi uConsole with a Raspberry Pi Compute Module 4 (BCM2711), as far as the
+// kernel asks: written by hand from two scans of the unit under Linux
+// (docs/uconsole-cm4-review/UNIT.md) and the public BCM2711 bindings. It holds nothing
+// that belongs to one unit: no serial number, address or seed.
+//
+// What it is for: root cells 2/1, two banks in one property, a soc bus of 1/1 cells with
+// three ranges, buses of 2/1, 2/2 and 1/2 cells beside it, disabled twins of the console's
+// kind before and behind the enabled one, a GIC with four frames, spin-table start, and a
+// console that is not a PL011.
+/dts-v1/;
+
+/memreserve/ 0x0 0x1000;
+
+/ {
+	compatible = "raspberrypi,4-compute-module", "brcm,bcm2711";
+	model = "Raspberry Pi Compute Module 4 Rev 1.1";
+	#address-cells = <2>;
+	#size-cells = <1>;
+	interrupt-parent = <1>;
+
+	aliases {
+		serial0 = "/soc/serial@7e215040";
+		serial1 = "/soc/serial@7e201000";
+		mmc0 = "/emmc2-bus@fe000000/mmc@7e340000";
+	};
+
+	chosen {
+		bootargs = "console=ttyS0,115200";
+		stdout-path = "serial0:115200n8";
+		linux,initrd-start = <0x08000000>;
+		linux,initrd-end = <0x08400000>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <1>;
+		ranges;
+
+		linux,cma {
+			compatible = "shared-dma-pool";
+			size = <0x20000000>;
+			alloc-ranges = <0x0 0x00000000 0x30000000>;
+			reusable;
+			linux,cma-default;
+		};
+		nvram@0 {
+			compatible = "raspberrypi,bootloader-config", "nvmem-rmem";
+			reg = <0x0 0x3ef750a0 0x1b4>;
+			no-map;
+			status = "okay";
+		};
+		nvram@1 {
+			compatible = "raspberrypi,bootloader-public-key", "nvmem-rmem";
+			reg = <0x0 0x3ef74e60 0x200>;
+			no-map;
+			status = "okay";
+		};
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a72";
+			reg = <0>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0x0 0x000000d8>;
+		};
+		cpu@1 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a72";
+			reg = <1>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0x0 0x000000e0>;
+		};
+		cpu@2 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a72";
+			reg = <2>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0x0 0x000000e8>;
+		};
+		cpu@3 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a72";
+			reg = <3>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0x0 0x000000f0>;
+		};
+	};
+
+	soc {
+		compatible = "simple-bus";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges = <0x7e000000 0x0 0xfe000000 0x01800000>,
+			 <0x7c000000 0x0 0xfc000000 0x02000000>,
+			 <0x40000000 0x0 0xff800000 0x00800000>;
+		dma-ranges = <0xc0000000 0x0 0x00000000 0x40000000>,
+			     <0x7c000000 0x0 0xfc000000 0x03800000>;
+
+		mailbox@7e00b880 {
+			compatible = "brcm,bcm2835-mbox";
+			reg = <0x7e00b880 0x40>;
+			interrupts = <0 33 4>;
+		};
+		// Not in the scans either: from the public tree for this board (bcm2711.dtsi). Its other
+		// two ranges, bridges of the video units, are left out.
+		watchdog@7e100000 {
+			compatible = "brcm,bcm2711-pm", "brcm,bcm2835-pm-wdt";
+			reg = <0x7e100000 0x114>;
+			system-power-controller;
+		};
+		rng@7e104000 {
+			compatible = "brcm,bcm2711-rng200";
+			reg = <0x7e104000 0x28>;
+		};
+		serial@7e201400 {
+			compatible = "arm,pl011", "arm,primecell";
+			reg = <0x7e201400 0x200>;
+			status = "disabled";
+		};
+		serial@7e201000 {
+			compatible = "arm,pl011", "arm,primecell";
+			reg = <0x7e201000 0x200>;
+			interrupts = <0 121 4>;
+			status = "okay";
+		};
+		serial@7e201600 {
+			compatible = "arm,pl011", "arm,primecell";
+			reg = <0x7e201600 0x200>;
+			status = "disabled";
+		};
+		// This node and the `clocks` of the next are not in the scans, which did not ask for
+		// them: from the public tree for this board (bcm283x.dtsi).
+		aux@7e215000 {
+			compatible = "brcm,bcm2835-aux";
+			reg = <0x7e215000 0x8>;
+			#clock-cells = <1>;
+			phandle = <0x11>;
+		};
+		serial@7e215040 {
+			compatible = "brcm,bcm2835-aux-uart";
+			reg = <0x7e215040 0x40>;
+			interrupts = <0 93 4>;
+			clocks = <0x11 0>;
+			status = "okay";
+		};
+		dsi@7e700000 {
+			compatible = "brcm,bcm2711-dsi1";
+			reg = <0x7e700000 0x8c>;
+			status = "okay";
+		};
+		usb@7e980000 {
+			compatible = "brcm,bcm2835-usb";
+			reg = <0x7e980000 0x10000>, <0x7e00b200 0x200>;
+			interrupts = <0 73 4>, <0 40 4>;
+		};
+		local_intc@40000000 {
+			compatible = "brcm,bcm2836-l1-intc";
+			reg = <0x40000000 0x100>;
+		};
+		interrupt-controller@40041000 {
+			compatible = "arm,gic-400";
+			interrupt-controller;
+			phandle = <1>;
+			#interrupt-cells = <3>;
+			reg = <0x40041000 0x1000>, <0x40042000 0x2000>,
+			      <0x40044000 0x2000>, <0x40046000 0x2000>;
+			interrupts = <1 9 0xf04>;
+		};
+	};
+
+	emmc2-bus@fe000000 {
+		compatible = "simple-bus";
+		#address-cells = <2>;
+		#size-cells = <1>;
+		ranges = <0x0 0x7e000000 0x0 0xfe000000 0x01800000>;
+		dma-ranges = <0x0 0x00000000 0x0 0x00000000 0xfc000000>;
+		mmc@7e340000 {
+			compatible = "brcm,bcm2711-emmc2";
+			reg = <0x0 0x7e340000 0x100>;
+			interrupts = <0 126 4>;
+			status = "okay";
+		};
+	};
+
+	scb {
+		compatible = "simple-bus";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges = <0x0 0x7c000000 0x0 0xfc000000 0x0 0x03800000>,
+			 <0x6 0x00000000 0x6 0x00000000 0x0 0x40000000>;
+		ethernet@7d580000 {
+			compatible = "brcm,bcm2711-genet-v5";
+			reg = <0x0 0x7d580000 0x0 0x10000>;
+			status = "okay";
+		};
+	};
+
+	v3dbus {
+		compatible = "simple-bus";
+		#address-cells = <1>;
+		#size-cells = <2>;
+		ranges = <0x7c500000 0x0 0xfc500000 0x0 0x03300000>,
+			 <0x40000000 0x0 0xff800000 0x0 0x00800000>;
+		v3d@7ec04000 {
+			compatible = "brcm,2711-v3d";
+			reg = <0x7ec00000 0x0 0x4000>, <0x7ec04000 0x0 0x4000>;
+		};
+	};
+
+	timer {
+		compatible = "arm,armv8-timer";
+		interrupts = <1 13 0xf08>, <1 14 0xf08>, <1 11 0xf08>, <1 10 0xf08>;
+	};
+
+	memory@0 {
+		device_type = "memory";
+		reg = <0x0 0x00000000 0x3b400000>, <0x0 0x40000000 0xbc000000>;
+	};
+};

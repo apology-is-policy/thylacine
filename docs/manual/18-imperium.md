@@ -129,6 +129,11 @@ sends BREAK, the serial secure-attention gesture. The development launcher
 `THYLACINE_SERIAL_SAK=0` to test graphical-only operation. Boot firmware that
 omits the token leaves serial authorization disabled.
 
+Some serial ports cannot report BREAK, among them the mini UART of a Raspberry
+Pi. On such a port the gesture does nothing, whatever the token says, and the
+boot log has the line `cons:  this wire knows no break: no secure attention from
+it`. Use a graphical session, or a port that reports BREAK.
+
 BREAK and Ctrl–C act as soon as they arrive, even while a program that reads
 nothing holds the console and earlier typing is still waiting. About 4,600 typed
 bytes wait, in order, for the next program that reads; past that the newest

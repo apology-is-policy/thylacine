@@ -14,6 +14,7 @@
 
 #include "../arch/arm64/mmu.h"
 #include "../arch/arm64/uart.h"
+#include <thylacine/power.h>
 #include <thylacine/proc.h>
 #include <thylacine/sched.h>
 #include <thylacine/thread.h>
@@ -580,6 +581,14 @@ void fault_test_run(void) {
 #elif defined(THYLACINE_FAULT_TEST_extinction_peer_chatter)
     uart_puts("  fault-test: invoking extinction_peer_chatter...\n");
     provoke_extinction_peer_chatter();
+#elif defined(THYLACINE_FAULT_TEST_machine_off) || defined(THYLACINE_FAULT_TEST_machine_reboot)
+    // No fault, and no line of its own: tools/board-boots.py --ends asks the emulator how it ended.
+#ifdef THYLACINE_FAULT_TEST_machine_off
+    (void)power_write(kproc(), "off", 3);
+#else
+    (void)power_write(kproc(), "reboot", 6);
+#endif
+    uart_puts("FAIL: the machine is still there\n");
 #else
     // No fault test selected — production build.
 #endif
