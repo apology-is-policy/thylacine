@@ -303,6 +303,11 @@ impl Model {
         self.state == State::Transfer
     }
 
+    /// This stands where the controller has the answer to its own CMD12, until something else does.
+    pub fn stands(&mut self, what: u32) {
+        *self.reg(0x1c) = what;
+    }
+
     /// The card leaves the slot, or another one comes into it, and the controller sees that if it can.
     pub fn moved(&mut self) {
         if self.tells {

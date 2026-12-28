@@ -616,6 +616,14 @@ fn nothing_is_waited_for_longer_than_it_needs() {
         let took = c.regs().t - before;
         assert!(r == end && (longest..longest + S1 / 10).contains(&took), "{what}: {r:?} after {took} ns");
     }
+    // A card that says after a read that it is programming has nothing to do: it is not given a write's time, but for the way back.
+    let mut m = model();
+    m.for_good = Some((start + 2, Fault::Says(3 << 9)));
+    let mut c = started(&mut m);
+    let before = c.regs().t;
+    assert_eq!(c.read(5, &mut [0; S]), gone);
+    let took = c.regs().t - before;
+    assert!((51 * S1 / 10..52 * S1 / 10).contains(&took), "{took}");
     // Lines that stay taken: before a command, and then at both resets.
     let mut m = model();
     m.plan = vec![(start + 2, Fault::Wedged)];
@@ -697,6 +705,18 @@ fn a_read_is_good_when_every_block_has_come() {
     let r = started(&mut m).read(5, &mut [0; 4 * S]);
     assert_eq!(m.seen[start..], [18, 13, 12, 13].repeat(3));
     assert!(matches!(r, Err(Error::Card { index: 13, answer }) if answer & 1 << 31 != 0), "{r:?}");
+    // Nor is it when the card says at its end that the data is wrong. Only the answer to the controller's CMD12 has that, if it is one.
+    let ends = |answer: Option<u32>| {
+        let mut m = model();
+        (m.end_untold, m.plan) = (answer.is_some(), vec![(start + 1, Fault::SaysAtTheEnd(1 << 21))]);
+        let mut c = started(&mut m);
+        c.regs().stands(answer.unwrap_or(0));
+        let good = c.read(5, &mut [0; 4 * S]).is_ok();
+        (good, m.seen[start..].iter().filter(|c| **c == 18).count())
+    };
+    // What stands there stands there each time.
+    assert_eq!((ends(None), ends(Some(1 << 21 | 5 << 9))), ((true, 2), (false, 3)));
+    assert_eq!((ends(Some(1 << 21 | 4 << 9)), ends(Some(1 << 21))), ((true, 1), (true, 1)));
     // The controller's CMD12 may still be on its way when the card is asked first. Then it needs no other one.
     let mut m = model();
     m.plan = vec![(start + 2, Fault::Says(1 << 9))];
