@@ -1293,7 +1293,7 @@ index 0000000..337b5fc
 +
 +} // namespace WebCore
 diff --git a/Source/WebKit/PlatformThylacine.cmake b/Source/WebKit/PlatformThylacine.cmake
-index 66548e5..0836054 100644
+index 66548e5..79442d5 100644
 --- a/Source/WebKit/PlatformThylacine.cmake
 +++ b/Source/WebKit/PlatformThylacine.cmake
 @@ -45,6 +45,12 @@ list(APPEND WebKit_SOURCES
@@ -1309,7 +1309,7 @@ index 66548e5..0836054 100644
      UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp
      UIProcess/API/C/thylacine/WKPagePrivateThylacine.cpp
  
-@@ -64,7 +70,12 @@ list(APPEND WebKit_SOURCES
+@@ -64,11 +70,18 @@ list(APPEND WebKit_SOURCES
      UIProcess/thylacine/LocalFileReader.cpp
      UIProcess/thylacine/LocalPlace.cpp
      UIProcess/thylacine/WebContextMenuProxyThylacine.cpp
@@ -1322,7 +1322,13 @@ index 66548e5..0836054 100644
      UIProcess/thylacine/WebProcessPoolThylacine.cpp
  
      WebProcess/InjectedBundle/thylacine/InjectedBundleThylacine.cpp
-@@ -128,5 +139,13 @@ list(APPEND WebKit_PUBLIC_FRAMEWORK_HEADERS
+ 
++    WebProcess/WebCoreSupport/thylacine/WebDragClientThylacine.cpp
++
+     WebProcess/WebPage/CoordinatedGraphics/AcceleratedSurfacePlayStation.cpp
+     WebProcess/WebPage/CoordinatedGraphics/CompositingRunLoop.cpp
+     WebProcess/WebPage/CoordinatedGraphics/CoordinatedSceneState.cpp
+@@ -128,5 +141,13 @@ list(APPEND WebKit_PUBLIC_FRAMEWORK_HEADERS
      UIProcess/API/C/playstation/WKRunLoop.h
      UIProcess/API/C/playstation/WKView.h
      UIProcess/API/C/playstation/WKViewClient.h
@@ -2532,7 +2538,7 @@ index c806a38..28264ad 100644
      RELEASE_ASSERT(!posix_spawnattr_setcaps_np(&attributes, 0));
      RELEASE_ASSERT(!posix_spawnattr_setroot_np(&attributes, -1));
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.cpp b/Source/WebKit/UIProcess/WebPageProxy.cpp
-index 54209ba..a17c5d8 100644
+index 982540a..35f8381 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.cpp
 +++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
 @@ -117,6 +117,9 @@
@@ -2553,7 +2559,7 @@ index 54209ba..a17c5d8 100644
  #include <wtf/CallbackAggregator.h>
  #include <wtf/CheckedArithmetic.h>
  #include <wtf/CoroutineUtilities.h>
-@@ -1927,6 +1931,10 @@ void WebPageProxy::close()
+@@ -1928,6 +1932,10 @@ void WebPageProxy::close()
  
      m_isClosed = true;
  
@@ -2564,7 +2570,7 @@ index 54209ba..a17c5d8 100644
  #if ENABLE(WEB_AUTHN) && ENABLE(WEBDRIVER_BIDI)
      abortPendingDigitalCredentialWaitHandlers("Page closed."_s);
  #endif
-@@ -2054,6 +2062,35 @@ void WebPageProxy::close()
+@@ -2055,6 +2063,35 @@ void WebPageProxy::close()
          protect(browsingContextGroup())->removePage(*this);
  }
  
@@ -2600,7 +2606,7 @@ index 54209ba..a17c5d8 100644
  bool WebPageProxy::tryClose()
  {
      if (!hasRunningProcess())
-@@ -6055,7 +6092,13 @@ void WebPageProxy::receivedNavigationActionPolicyDecision(WebProcessProxy& proce
+@@ -6087,7 +6124,13 @@ void WebPageProxy::receivedNavigationActionPolicyDecision(WebProcessProxy& proce
  
      Site site { navigation.currentRequest().url() };
      Site mainFrameSite = frame.isMainFrame() ? site : Site { pageLoadState().activeURL() };
@@ -2614,7 +2620,7 @@ index 54209ba..a17c5d8 100644
          this,
          protectedThis = Ref { *this },
          policyAction,
-@@ -6083,6 +6126,13 @@ void WebPageProxy::receivedNavigationActionPolicyDecision(WebProcessProxy& proce
+@@ -6121,6 +6164,13 @@ void WebPageProxy::receivedNavigationActionPolicyDecision(WebProcessProxy& proce
              return;
          }
  
@@ -2628,7 +2634,7 @@ index 54209ba..a17c5d8 100644
          RefPtr pageClientProtector = pageClient();
          Ref processNavigatingFrom = [&] {
              RefPtr provisionalPage = m_provisionalPage;
-@@ -6192,6 +6242,17 @@ void WebPageProxy::receivedNavigationActionPolicyDecision(WebProcessProxy& proce
+@@ -6233,6 +6283,17 @@ void WebPageProxy::receivedNavigationActionPolicyDecision(WebProcessProxy& proce
          receivedPolicyDecision(processInitiatingNavigation, policyAction, navigation.ptr(), websitePoliciesAndProcess(navigation->websitePolicies(), processNavigatingTo), WTF::move(navigationAction), WillContinueLoadInNewProcess::No, WTF::move(optionalHandle), WTF::move(message), WTF::move(completionHandler));
      };
  
@@ -2646,7 +2652,7 @@ index 54209ba..a17c5d8 100644
      browsingContextGroup->sharedProcessForSite(websiteDataStore, policies.get(), preferences, site, mainFrameSite, lockdownMode, enhancedSecurity, protect(m_configuration), frame.isMainFrame() ? IsMainFrame::Yes : IsMainFrame::No, [
          this,
          protectedThis = Ref { *this },
-@@ -6207,7 +6268,11 @@ void WebPageProxy::receivedNavigationActionPolicyDecision(WebProcessProxy& proce
+@@ -6248,7 +6309,11 @@ void WebPageProxy::receivedNavigationActionPolicyDecision(WebProcessProxy& proce
          loadedWebArchive,
          frameInfo = FrameInfoData { frameInfo },
          websiteDataStore = websiteDataStore.copyRef(),
@@ -2658,7 +2664,7 @@ index 54209ba..a17c5d8 100644
      ](FrameProcess* sharedProcess) mutable {
          if (sharedProcess) {
              navigation->setPendingSharedProcess(*sharedProcess);
-@@ -11836,9 +11901,20 @@ void WebPageProxy::runBeforeUnloadConfirmPanel(IPC::Connection& connection, Fram
+@@ -11921,9 +11986,20 @@ void WebPageProxy::runBeforeUnloadConfirmPanel(IPC::Connection& connection, Fram
      webProcess->stopResponsivenessTimer();
      bool shouldResumeTimerAfterPrompt = internals().tryCloseTimeoutTimer.isActive();
      internals().tryCloseTimeoutTimer.stop();
@@ -2680,7 +2686,7 @@ index 54209ba..a17c5d8 100644
                  protectedThis->internals().tryCloseTimeoutTimer.startOneShot(tryCloseTimeoutDelay);
              completionHandler(shouldClose);
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.h b/Source/WebKit/UIProcess/WebPageProxy.h
-index 7e11bdc..79a556d 100644
+index 7535a8b..3ab8c8a 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.h
 +++ b/Source/WebKit/UIProcess/WebPageProxy.h
 @@ -526,6 +526,7 @@ class NativeWebTouchEvent;
@@ -2711,7 +2717,7 @@ index 7e11bdc..79a556d 100644
      // The origin that the page writes with which is there: "null" when it shares it with nobody.
      const String& originOfPage() const { return m_originOfPage; }
  #endif
-@@ -4373,6 +4380,11 @@ private:
+@@ -4374,6 +4381,11 @@ private:
  #if PLATFORM(THYLACINE)
      RefPtr<API::Navigation> m_awaitedNavigation;
      bool m_looksAfterAwaitedNavigation { false };

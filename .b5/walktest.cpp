@@ -239,7 +239,10 @@ void takeStep()
     else if (word == "forget")
         page().configuration().processPool().backForwardCache().clear();
     else if (word == "later") {
-        RunLoop::mainSingleton().dispatchAfter(Seconds::fromMilliseconds(atoi(what.c_str())), [] { takeStep(); });
+        RunLoop::mainSingleton().dispatchAfter(Seconds::fromMilliseconds(atoi(what.c_str())), [waits] {
+            walk.began = WTF::MonotonicTime::now();
+            waits ? wait() : takeStep();
+        });
         return;
     } else if (word == "js") {
         WKPageEvaluateJavaScriptInMainFrame(walk.page, adoptWK(WKStringCreateWithUTF8CString(what.c_str())).get(), nullptr, [](WKTypeRef, WKErrorRef error, void*) {

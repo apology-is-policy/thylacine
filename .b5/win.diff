@@ -759,10 +759,10 @@ index 295db51..0acc028 100644
      error.setType(WebCore::ResourceError::Type::Cancellation);
      auto securityOriginData = SecurityOriginData::fromURLWithoutStrictOpaqueness(m_request.url());
 diff --git a/Source/WebKit/UIProcess/WebBackForwardList.cpp b/Source/WebKit/UIProcess/WebBackForwardList.cpp
-index e24e9a2..cd42008 100644
+index 7652939..fead554 100644
 --- a/Source/WebKit/UIProcess/WebBackForwardList.cpp
 +++ b/Source/WebKit/UIProcess/WebBackForwardList.cpp
-@@ -1085,6 +1085,11 @@ void WebBackForwardList::backForwardGoToItem([[maybe_unused]] IPC::Connection& c
+@@ -1107,6 +1107,11 @@ void WebBackForwardList::backForwardGoToItem([[maybe_unused]] IPC::Connection& c
          return completionHandler(rawCounts());
  #endif
  
@@ -788,7 +788,7 @@ index ad09973..a2b33d4 100644
  
      void replaceFrameStateForChild(WebBackForwardListItem&, WebCore::FrameIdentifier, Ref<FrameState>&& newFrameState);
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.cpp b/Source/WebKit/UIProcess/WebPageProxy.cpp
-index e1f5e55..54209ba 100644
+index dcfd3dc..982540a 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.cpp
 +++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
 @@ -107,6 +107,9 @@
@@ -801,7 +801,7 @@ index e1f5e55..54209ba 100644
  #include "NetworkProcessMessages.h"
  #include "NetworkProcessProxy.h"
  #include "NodeHitTestResult.h"
-@@ -2762,6 +2765,15 @@ void WebPageProxy::stopLoading()
+@@ -2792,6 +2795,15 @@ void WebPageProxy::stopLoading()
  
      WEBPAGEPROXY_RELEASE_LOG(Loading, "stopLoading:");
  
@@ -817,7 +817,7 @@ index e1f5e55..54209ba 100644
      if (!hasRunningProcess()) {
          WEBPAGEPROXY_RELEASE_LOG(Loading, "stopLoading: page is not valid");
          return;
-@@ -8384,8 +8396,140 @@ void WebPageProxy::didDestroyNavigationShared(Ref<WebProcessProxy>&& process, We
+@@ -8425,8 +8437,140 @@ void WebPageProxy::didDestroyNavigationShared(Ref<WebProcessProxy>&& process, We
      RefPtr protectedPageClient { pageClient() };
  
      m_navigationState->didDestroyNavigation(process->coreProcessIdentifier(), navigationID);
@@ -958,7 +958,7 @@ index e1f5e55..54209ba 100644
  #if PLATFORM(THYLACINE)
  // A process has its place before it hears of the page, so an honest one names no other.
  static bool mayBeAddressOf(const WebProcessProxy& process, const URL& url)
-@@ -8697,6 +8841,22 @@ void WebPageProxy::didFailProvisionalLoadForFrameShared(Ref<WebProcessProxy>&& p
+@@ -8748,6 +8892,22 @@ void WebPageProxy::didFailProvisionalLoadForFrameShared(Ref<WebProcessProxy>&& p
      if (frame.isMainFrame() && navigationID)
          navigation = m_navigationState->takeNavigation(*navigationID);
  
@@ -981,7 +981,7 @@ index e1f5e55..54209ba 100644
  #if PLATFORM(THYLACINE)
      if (frame.isMainFrame() && (process.ptr() != m_legacyMainFrameProcess.ptr() || (navigation && navigation->targetItem() && navigation->targetItem() == backForwardList().currentItem())))
          backForwardList().standAtPage();
-@@ -8747,7 +8907,7 @@ void WebPageProxy::didFailProvisionalLoadForFrameShared(Ref<WebProcessProxy>&& p
+@@ -8798,7 +8958,7 @@ void WebPageProxy::didFailProvisionalLoadForFrameShared(Ref<WebProcessProxy>&& p
  #endif
  
      if (willInternallyHandleFailure == WillInternallyHandleFailure::No) {
@@ -990,7 +990,7 @@ index e1f5e55..54209ba 100644
              if (m_loaderClient)
                  m_loaderClient->didFailProvisionalLoadWithErrorForFrame(*this, frame, navigation.get(), error, process->transformHandlesToObjects(protectedObject.get()).get());
              else {
-@@ -8946,6 +9106,16 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
+@@ -9000,6 +9160,16 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
      }
  #endif
  
@@ -1007,7 +1007,7 @@ index e1f5e55..54209ba 100644
      m_hasCommittedAnyProvisionalLoads = true;
  
      process->didCommitProvisionalLoad();
-@@ -9501,6 +9671,13 @@ void WebPageProxy::didSameDocumentNavigationForFrame(IPC::Connection& connection
+@@ -9564,6 +9734,13 @@ void WebPageProxy::didSameDocumentNavigationForFrame(IPC::Connection& connection
  
      WEBPAGEPROXY_RELEASE_LOG(Loading, "didSameDocumentNavigationForFrame: frameID=%" PRIu64 ", isMainFrame=%d, type=%u", frameID.toUInt64(), frame->isMainFrame(), std::to_underlying(navigationType));
  
@@ -1021,7 +1021,7 @@ index e1f5e55..54209ba 100644
      // Same-document main-frame traversals advance the index without a load commit, so settle here too.
      if (frame->isMainFrame())
          m_sessionHistoryTraversalQueue->traversalDidSettle();
-@@ -9673,6 +9850,9 @@ void WebPageProxy::viewIsBecomingInvisible()
+@@ -9744,6 +9921,9 @@ void WebPageProxy::viewIsBecomingInvisible()
  void WebPageProxy::processIsNoLongerAssociatedWithPage(WebProcessProxy& process)
  {
      m_navigationState->clearNavigationsFromProcess(process.coreProcessIdentifier());
@@ -1031,7 +1031,7 @@ index e1f5e55..54209ba 100644
  }
  
  void WebPageProxy::isNoLongerAssociatedWithRemotePage(RemotePageProxy&)
-@@ -10006,6 +10186,9 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+@@ -10083,6 +10263,9 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
      }
  
      navigationID = navigation->navigationID();
@@ -1041,7 +1041,7 @@ index e1f5e55..54209ba 100644
  
      // Make sure the provisional page always has the latest navigationID.
      if (auto* provisionalPage = m_provisionalPage.get(); provisionalPage && &provisionalPage->process() == process.ptr())
-@@ -14055,6 +14238,9 @@ void WebPageProxy::resetStateAfterProcessTermination(ProcessTerminationReason re
+@@ -14140,6 +14323,9 @@ void WebPageProxy::resetStateAfterProcessTermination(ProcessTerminationReason re
          // If it does *during* process swapping, and the client triggers a reload, that causes bizarre WebKit re-entry.
          // FIXME: This might have to change
          m_navigationState->clearAllNavigations();
@@ -1051,7 +1051,7 @@ index e1f5e55..54209ba 100644
  
          if (m_controlledByAutomation) {
              if (RefPtr automationSession = configuration().processPool().automationSession())
-@@ -14066,7 +14252,22 @@ void WebPageProxy::resetStateAfterProcessTermination(ProcessTerminationReason re
+@@ -14151,7 +14337,22 @@ void WebPageProxy::resetStateAfterProcessTermination(ProcessTerminationReason re
  void WebPageProxy::provisionalProcessDidTerminate()
  {
      ASSERT(m_provisionalPage);
@@ -1075,7 +1075,7 @@ index e1f5e55..54209ba 100644
  
  static bool NODELETE shouldReloadAfterProcessTermination(ProcessTerminationReason reason)
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.h b/Source/WebKit/UIProcess/WebPageProxy.h
-index fe0a0d9..7e11bdc 100644
+index 253af5b..7535a8b 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.h
 +++ b/Source/WebKit/UIProcess/WebPageProxy.h
 @@ -1821,6 +1821,27 @@ public:
@@ -1106,7 +1106,7 @@ index fe0a0d9..7e11bdc 100644
      void dispatchProcessDidTerminate(WebProcessProxy&, ProcessTerminationReason);
      void willChangeProcessIsResponsive();
      void didChangeProcessIsResponsive();
-@@ -4349,6 +4370,16 @@ private:
+@@ -4350,6 +4371,16 @@ private:
      bool m_hasNetworkRequestsInProgress { false };
  
      HashSet<CheckedRef<WebProcessProxy>> m_unresponsiveProcesses;
