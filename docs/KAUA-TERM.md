@@ -123,7 +123,8 @@ kaua-term -> halcyond (ordered):
   live screen. `wrapped` is the grid's per-row soft-wrap snapshot (length == rows),
   carried like `cursor` so halcyond can rejoin soft-wrapped live rows into logical
   lines for the normal-mode proportional render (PL-4), the live analogue of
-  ScrollOff's per-row flag (PL-3). `top_continues` is the vt's flag for the row
+  ScrollOff's per-row flag (PL-3). A flag that changes alone is sent too: a screen
+  erased from the start of a row ends the join of the row above it. `top_continues` is the vt's flag for the row
   ABOVE row 0 (`wrapped[-1]`, which the vector cannot carry): true iff the row
   that last scrolled off ended by autowrap and row 0 still holds its
   continuation. halcyond joins the scrolled-off fragment it holds

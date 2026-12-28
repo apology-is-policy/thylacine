@@ -455,6 +455,7 @@ fn shell() -> i64 {
     if io::stdout_is_live() {
         repl.probe_winsize(&mut out);
     }
+    repl.set_on_terminal(libthyla_rs::stdout_is_terminal());
     // Draw the first prompt (no-op to the UART if fd 1 is absent).
     repl.draw_prompt(&mut out);
 

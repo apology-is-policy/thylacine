@@ -1218,7 +1218,8 @@ pub struct Vt {
     // cursor hit the right margin and the next glyph wrapped to y+1), so a
     // consumer can rejoin y and y+1 into one logical line. Set ONLY in
     // `put_char` (never on an explicit LF/IND); cleared when a col-0 glyph
-    // restarts the row or the row is blanked/erased; mirrors `cells` on every
+    // restarts the row, the row is blanked/erased, or the screen is erased from
+    // the start of the row below it; mirrors `cells` on every
     // scroll / resize / IL / DL. `alt_wrapped` isolates the alt buffer so an
     // alt-screen autowrap never corrupts the main buffer's flags (and keeps
     // the vec length == rows across the alt swap).
@@ -1523,6 +1524,33 @@ impl Vt {
             }
             self.top_continues = false;
         }
+    }
+
+    /// The screen erased from the cursor's row on, its first cell included: a
+    /// line of its own begins here, whatever the row above ran into it. A
+    /// shell's prompt relies on it. It goes round the edge with blanks after a
+    /// command that stopped in the middle of a row; those that stay behind
+    /// the text are cells that nothing was written to.
+    fn restart_row(&mut self) {
+        if self.cy == 0 {
+            self.restart_top();
+            return;
+        }
+        let above = self.cy - 1;
+        if !self.wrapped[above] {
+            return;
+        }
+        self.wrapped[above] = false;
+        let blank = Cell::blank(self.pal.fg, self.pal.bg);
+        let row = &mut self.cells[above * self.cols..(above + 1) * self.cols];
+        for i in (0..row.len()).rev() {
+            let half = i > 0 && row[i - 1].attrs & ATTR_WIDE != 0;
+            if half || (Cell { span: 0, ..row[i] }) != blank {
+                break;
+            }
+            row[i] = blank;
+        }
+        self.mark(above);
     }
 
     /// Resumable feed for the event-capture consumer (KT-1). Processes bytes
@@ -2320,9 +2348,12 @@ impl Vt {
         if whole {
             self.screen_to_history();
         }
-        // An erase that reaches row 0's first cell restarts row 0.
-        if mode != 0 || cur == 0 {
+        // An erase that reaches a row's first cell restarts that row. ED 1 and
+        // the clears reach row 0's, and take the marks of the rows below it.
+        if mode != 0 {
             self.restart_top();
+        } else if cx == 0 {
+            self.restart_row();
         }
         match mode {
             0 => {
@@ -3443,6 +3474,63 @@ mod tests {
         feed(&mut vt, b"abcde\x1b[2K");
         assert!(vt.wrapped[0], "premise: row 0 still reads as continued");
         assert_eq!(erase_trace(&drive(&mut vt, b"\x1b[2J")), ["abcd", "ERASED"]);
+    }
+
+    #[test]
+    fn a_screen_erased_from_a_rows_first_cell_starts_a_line_there() {
+        // "abcd" runs into row 1's "ef"; the row above it is no part of this.
+        // EL is for an editor that writes the row again: it stays the rest.
+        for (erase, whole) in [
+            (&b"\r\x1b[J"[..], true),
+            (b"\x1b[D\x1b[J", false),
+            (b"\r\x1b[K", false),
+            (b"\x1b[2K", false),
+        ] {
+            let mut vt = Vt::new(4, 4);
+            feed(&mut vt, b"0123abcdef");
+            assert_eq!(vt.wrapped[..3], [true, true, false], "premise");
+            feed(&mut vt, erase);
+            assert_eq!(vt.wrapped[..3], [true, !whole, false], "{:?}", String::from_utf8_lossy(erase));
+            let above: String = vt.cells[4..8].iter().map(|c| c.ch).collect();
+            assert_eq!(above, "abcd", "the row above keeps its cells");
+        }
+        // On the alternate screen it is that screen's rows.
+        let mut vt = Vt::new(4, 4);
+        feed(&mut vt, b"abcdef\x1b[?1049h\x1b[Habcdef\r\x1b[J");
+        assert!(!vt.wrapped()[0] && vt.main_wrapped()[0]);
+    }
+
+    #[test]
+    fn blanks_that_went_round_the_edge_are_no_text() {
+        // What a prompt does to a line without a line break, in a tagged zone.
+        let zone = "\x1b]1936;v1;zone;k=output\x1b\\";
+        let after = |said: &str, cols: usize| {
+            let mut vt = Vt::new(cols, 4);
+            vt.set_capture_events(true);
+            drive(&mut vt, alloc::format!("{zone}{said}{}\r", " ".repeat(cols)).as_bytes());
+            vt.dirty.fill(false);
+            vt
+        };
+        let mut vt = after("a b", 8);
+        assert!(vt.wrapped[0] && vt.cells[3..8].iter().all(|c| c.span != 0), "premise");
+        drive(&mut vt, b"\x1b[J");
+        let blank = Cell::blank(vt.pal.fg, vt.pal.bg);
+        assert!(vt.cells[3..].iter().all(|c| *c == blank));
+        assert!(vt.cells[..3].iter().all(|c| c.span != 0), "a blank inside the text is text");
+        assert!(vt.dirty[0], "the row above is painted again");
+        // So a narrower screen has no row for them.
+        vt.resize(4, 4);
+        let rows: Vec<String> = vt.cells.chunks(4).map(|r| r.iter().map(|c| c.ch).collect()).collect();
+        assert_eq!(rows, ["a b ", "    ", "    ", "    "]);
+        assert_eq!(vt.cy, 1);
+        // The second half of a wide glyph is no blank, nor is a painted one.
+        let mut vt = after("ab\u{4e16}", 4);
+        assert!(vt.cells[2].attrs & ATTR_WIDE != 0 && vt.wrapped[0], "premise");
+        drive(&mut vt, b"\x1b[J");
+        assert!(vt.cells[3].span != 0 && !vt.wrapped[0]);
+        let mut vt = after("ab\x1b[41m \x1b[m", 4);
+        drive(&mut vt, b"\x1b[J");
+        assert!(vt.cells[2].span != 0 && vt.cells[3] == blank);
     }
 
     #[test]
