@@ -494,6 +494,14 @@ STEPS
 run says-blob --taken <<STEPS
 open=$web/taken.html?says#by=part&blobbed=1&$its => says: sent | web/taken.html?came# | - | 1/1
 STEPS
+# A website says that its page is another website's.
+for w in part open; do run "says-$w-site" --taken <<STEPS
+open=$web/taken.html?says#by=$w&site=1&$its => says: sent | web/taken.html?came# | - | 1/1
+STEPS
+done
+run poses --taken <<STEPS
+open=$web/taken.html?poses#$its => ~turned: in a process of its own \| $o/taken\.html\?turned# \| - \| 1/2.*
+STEPS
 # Numbers that are there already, and frames that no page has. The browser goes on, and the list is what it was.
 for w in doubles twins orphans hangs deepens; do run "$w" --taken <<STEPS
 open=$L?came => came: here | /one/taken.html?came | /one/ | 1/1

@@ -209,6 +209,14 @@ const deeds = {
         const reply = IPC.sendSyncMessage('Networking', 0, id('NetworkStorageManager_ConnectToStorageAreaSync'), 2, body64(its.get('body')));
         tell(places(new Uint8Array(reply.buffer), 'precious').length ? 'read' : 'nothing');
     },
+    // A website writes another one's address into its own entry of the history and has the browser go back there. A page that is left writes its entry once more, so the
+    // next one does it. Whoever is there then says whether it is the same process.
+    poses: async () => {
+        const other = `${web.replace('localhost', '127.0.0.1')}taken.html?turned#was=${IPC.pageID}&`.padEnd(120, 'p'), { address, body } = await own(other);
+        location.href = `${web}taken.html?leadsBack#port=${its.get('port')}&body=${text64(written(body, address, other))}`;
+    },
+    leadsBack: async () => { const forged = body64(its.get('body')), { to } = await own(); say(to, updates, forged); await later(300); history.back(); },
+    turned: async () => tell(String(IPC.pageID) === its.get('was') ? 'where the other one was' : 'in a process of its own'),
     // Written word by word: the question for a store that a site keeps as a page of its own. This page's own answers, which shows that the words are right; then
     // another website's. With a frame of that site in this page (framed) it is no other.
     pries: async () => {
@@ -497,7 +505,7 @@ const deeds = {
     inner: async () => { parent.postMessage(location.search.split('&')[1], '*'); },
     // A website says that its page has a local page's address.
     says: async () => {
-        const other = its.has('blobbed') ? `blob:${localPage()}`.slice(0, 150) : localPage(), [name, honest, act] = saysOf[its.get('by')](`${web}taken.html?came#`.padEnd(other.length, 'p')), message = await caught('UI', name, honest, act);
+        const other = its.has('site') ? `${web.replace('localhost', '127.0.0.1')}taken.html?came#`.padEnd(150, 'p') : its.has('blobbed') ? `blob:${localPage()}`.slice(0, 150) : localPage(), [name, honest, act] = saysOf[its.get('by')](`${web}taken.html?came#`.padEnd(other.length, 'p')), message = await caught('UI', name, honest, act);
         await later(300); say(message.destinationID, name, written(body(message), honest, other)); await later(300); tell('sent');
     },
     // A website adds an item and says that it was the frame of the local page before it that went on.

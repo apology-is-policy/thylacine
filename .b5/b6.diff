@@ -3021,7 +3021,7 @@ index 72b27ed..5a3f92f 100644
          dataStore->webLockRegistry().clientIsGoingAway(m_process->sessionID(), WTF::move(clientOrigin), clientID);
  }
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.cpp b/Source/WebKit/UIProcess/WebPageProxy.cpp
-index a3ca585..2c99758 100644
+index a3ca585..c20f763 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.cpp
 +++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
 @@ -1610,6 +1610,13 @@ void WebPageProxy::swapToProvisionalPage(Ref<ProvisionalPageProxy>&& provisional
@@ -3344,7 +3344,7 @@ index a3ca585..2c99758 100644
          }
  
          // FIXME: Work out timing of responding with the last policy delegate, etc
-@@ -8257,6 +8423,15 @@ void WebPageProxy::didDestroyNavigationShared(Ref<WebProcessProxy>&& process, We
+@@ -8257,6 +8423,21 @@ void WebPageProxy::didDestroyNavigationShared(Ref<WebProcessProxy>&& process, We
      m_navigationState->didDestroyNavigation(process->coreProcessIdentifier(), navigationID);
  }
  
@@ -3355,12 +3355,18 @@ index a3ca585..2c99758 100644
 +    bool isLocal = url.protocolIsFile() || (url.protocolIsBlob() && url.path().startsWith("file:"_s));
 +    return !isLocal || process.localPlace().mayHaveShown(url);
 +}
++
++// The same for the page that is there. The browser has decided on every way to a website before a page of it can come.
++static bool mayBeThereAt(const WebProcessProxy& process, const URL& url)
++{
++    return mayBeAddressOf(process, url) && (!url.protocolIsInHTTPFamily() || process.hasGoneTo(url));
++}
 +#endif
 +
  void WebPageProxy::didStartProvisionalLoadForFrame(IPC::Connection& connection, FrameIdentifier frameID, FrameInfoData&& frameInfo, ResourceRequest&& request, std::optional<WebCore::NavigationIdentifier> navigationID, URL&& url, URL&& unreachableURL, const UserData& userData, WallTime timestamp)
  {
      Ref process = WebProcessProxy::fromConnection(connection);
-@@ -8284,6 +8459,10 @@ void WebPageProxy::didStartProvisionalLoadForFrameShared(Ref<WebProcessProxy>&&
+@@ -8284,6 +8465,10 @@ void WebPageProxy::didStartProvisionalLoadForFrameShared(Ref<WebProcessProxy>&&
          return;
      MESSAGE_CHECK_URL(process, url);
      MESSAGE_CHECK_URL(process, unreachableURL);
@@ -3371,7 +3377,7 @@ index a3ca585..2c99758 100644
  
      if (frame->isMainFrame()) {
          m_pageLoadTiming = nullptr;
-@@ -8320,6 +8499,9 @@ void WebPageProxy::didStartProvisionalLoadForFrameShared(Ref<WebProcessProxy>&&
+@@ -8320,6 +8505,9 @@ void WebPageProxy::didStartProvisionalLoadForFrameShared(Ref<WebProcessProxy>&&
          m_provisionalPage = nullptr;
      }
  
@@ -3381,17 +3387,17 @@ index a3ca585..2c99758 100644
      // FIXME: We should message check that navigationID is not zero here, but it's currently zero for some navigations through the back/forward cache.
      RefPtr<API::Navigation> navigation;
      if (frame->isMainFrame() && navigationID)
-@@ -8379,6 +8561,9 @@ void WebPageProxy::didExplicitOpenForFrame(IPC::Connection& connection, FrameIde
+@@ -8379,6 +8567,9 @@ void WebPageProxy::didExplicitOpenForFrame(IPC::Connection& connection, FrameIde
          WEBPAGEPROXY_RELEASE_LOG_ERROR(Process, "Ignoring WebPageProxy::DidExplicitOpenForFrame() IPC from the WebContent process because the file URL is outside the sandbox");
          return;
      }
 +#if PLATFORM(THYLACINE)
-+    MESSAGE_CHECK(process, !frame->isMainFrame() || mayBeAddressOf(process, url));
++    MESSAGE_CHECK(process, !frame->isMainFrame() || mayBeThereAt(process, url));
 +#endif
  
      Ref pageLoadState = internals().pageLoadState;
      auto transaction = pageLoadState->transaction();
-@@ -8411,9 +8596,15 @@ void WebPageProxy::didReceiveServerRedirectForProvisionalLoadForFrameShared(Ref<
+@@ -8411,9 +8602,15 @@ void WebPageProxy::didReceiveServerRedirectForProvisionalLoadForFrameShared(Ref<
      if (!frame)
          return;
      MESSAGE_CHECK_URL(process, request.url());
@@ -3407,7 +3413,7 @@ index a3ca585..2c99758 100644
      // FIXME: We should message check that navigationID is not zero here, but it's currently zero for some navigations through the back/forward cache.
      RefPtr navigation = navigationID ? m_navigationState->navigation(*navigationID) : nullptr;
      if (navigation) {
-@@ -8489,6 +8680,9 @@ void WebPageProxy::didChangeProvisionalURLForFrameShared(Ref<WebProcessProxy>&&
+@@ -8489,6 +8686,9 @@ void WebPageProxy::didChangeProvisionalURLForFrameShared(Ref<WebProcessProxy>&&
          return;
      MESSAGE_CHECK(process, frame->frameLoadState().state() == FrameLoadState::State::Provisional);
      MESSAGE_CHECK_URL(process, url);
@@ -3417,7 +3423,7 @@ index a3ca585..2c99758 100644
  
      Ref pageLoadState = internals().pageLoadState;
      auto transaction = pageLoadState->transaction();
-@@ -8542,11 +8736,19 @@ void WebPageProxy::didFailProvisionalLoadForFrameShared(Ref<WebProcessProxy>&& p
+@@ -8542,11 +8742,19 @@ void WebPageProxy::didFailProvisionalLoadForFrameShared(Ref<WebProcessProxy>&& p
              automationSession->navigationOccurredForFrame(frame);
      }
  
@@ -3437,7 +3443,7 @@ index a3ca585..2c99758 100644
      if (protect(preferences())->siteIsolationEnabled()) {
          // A provisional frame does not necessarily know the current frame URL as previous URL is not sent to provisional process.
          auto currentFrameURL = frame.url();
-@@ -8730,6 +8932,9 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
+@@ -8730,6 +8938,9 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
  
      WEBPAGEPROXY_RELEASE_LOG(Loading, "didCommitLoadForFrame: frameID=%" PRIu64 ", isMainFrame=%d", frameID.toUInt64(), frame->isMainFrame());
  
@@ -3447,7 +3453,7 @@ index a3ca585..2c99758 100644
      // FIXME: We should message check that navigationID is not zero here, but it's currently zero for some navigations through the back/forward cache.
      RefPtr<API::Navigation> navigation;
      if (frame->isMainFrame() && navigationID && (navigation = m_navigationState->navigation(*navigationID))) {
-@@ -8748,6 +8953,10 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
+@@ -8748,6 +8959,10 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
              m_mainFrameWebsitePolicies = websitePolicies->copy();
      }
  
@@ -3458,13 +3464,13 @@ index a3ca585..2c99758 100644
      if (redirectReplaceFrameState) {
          MESSAGE_CHECK_BASE(!frame->isMainFrame(), connection);
          MESSAGE_CHECK_BASE(redirectReplaceFrameState->children.isEmpty(), connection);
-@@ -8772,6 +8981,21 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
+@@ -8772,6 +8987,21 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
          }
      }
  
 +#if PLATFORM(THYLACINE)
 +    // A process has its place before it is told to load a local page, so an honest one shows no other.
-+    MESSAGE_CHECK(process, mayBeAddressOf(process, request.url()));
++    MESSAGE_CHECK(process, frame->isMainFrame() ? mayBeThereAt(process, request.url()) : mayBeAddressOf(process, request.url()));
 +    if (frame->isMainFrame()) {
 +        if (!request.url().protocolIsFile())
 +            process->willShow(request.url(), { });
@@ -3480,7 +3486,7 @@ index a3ca585..2c99758 100644
      m_hasCommittedAnyProvisionalLoads = true;
  
      process->didCommitProvisionalLoad();
-@@ -8953,6 +9177,9 @@ void WebPageProxy::didFinishDocumentLoadForFrame(IPC::Connection& connection, Fr
+@@ -8953,6 +9183,9 @@ void WebPageProxy::didFinishDocumentLoadForFrame(IPC::Connection& connection, Fr
      if (!frame)
          return;
  
@@ -3490,7 +3496,7 @@ index a3ca585..2c99758 100644
      if (m_pageLoadTiming && frame->isMainFrame() && !frame->url().isAboutBlank()) {
          m_pageLoadTiming->setDocumentFinishedLoading(timestamp);
          generatePageLoadTimingSoon();
-@@ -9178,6 +9405,9 @@ void WebPageProxy::didFinishLoadForFrame(IPC::Connection& connection, FrameIdent
+@@ -9178,6 +9411,9 @@ void WebPageProxy::didFinishLoadForFrame(IPC::Connection& connection, FrameIdent
  
      WEBPAGEPROXY_RELEASE_LOG(Loading, "didFinishLoadForFrame: frameID=%" PRIu64 ", isMainFrame=%d", frameID.toUInt64(), frame->isMainFrame());
  
@@ -3500,7 +3506,7 @@ index a3ca585..2c99758 100644
      // FIXME: We should message check that navigationID is not zero here, but it's currently zero for some navigations through the back/forward cache.
      RefPtr<API::Navigation> navigation;
      if (frame->isMainFrame() && navigationID && m_navigationState->hasNavigation(*navigationID))
-@@ -9259,6 +9489,9 @@ void WebPageProxy::didFailLoadForFrame(IPC::Connection& connection, FrameIdentif
+@@ -9259,6 +9495,9 @@ void WebPageProxy::didFailLoadForFrame(IPC::Connection& connection, FrameIdentif
      MESSAGE_CHECK(process, (!frameInfo.webPageProxyID || process->isAssociatedWithPage(*frameInfo.webPageProxyID)));
      MESSAGE_CHECK_URL(process, error.failingURL());
  
@@ -3510,17 +3516,17 @@ index a3ca585..2c99758 100644
      // FIXME: We should message check that navigationID is not zero here, but it's currently zero for some navigations through the back/forward cache.
      RefPtr<API::Navigation> navigation;
      if (frame->isMainFrame() && navigationID)
-@@ -9321,6 +9554,9 @@ void WebPageProxy::didSameDocumentNavigationForFrame(IPC::Connection& connection
+@@ -9321,6 +9560,9 @@ void WebPageProxy::didSameDocumentNavigationForFrame(IPC::Connection& connection
          return;
  
      MESSAGE_CHECK_URL(m_legacyMainFrameProcess, url);
 +#if PLATFORM(THYLACINE)
-+    MESSAGE_CHECK(m_legacyMainFrameProcess, !frame->isMainFrame() || mayBeAddressOf(m_legacyMainFrameProcess, url));
++    MESSAGE_CHECK(m_legacyMainFrameProcess, !frame->isMainFrame() || mayBeThereAt(m_legacyMainFrameProcess, url));
 +#endif
  
      WEBPAGEPROXY_RELEASE_LOG(Loading, "didSameDocumentNavigationForFrame: frameID=%" PRIu64 ", isMainFrame=%d, type=%u", frameID.toUInt64(), frame->isMainFrame(), std::to_underlying(navigationType));
  
-@@ -9328,6 +9564,9 @@ void WebPageProxy::didSameDocumentNavigationForFrame(IPC::Connection& connection
+@@ -9328,6 +9570,9 @@ void WebPageProxy::didSameDocumentNavigationForFrame(IPC::Connection& connection
      if (frame->isMainFrame())
          m_sessionHistoryTraversalQueue->traversalDidSettle();
  
@@ -3530,7 +3536,7 @@ index a3ca585..2c99758 100644
      // FIXME: We should message check that navigationID is not zero here, but it's currently zero for some navigations through the back/forward cache.
      RefPtr<API::Navigation> navigation;
      if (frame->isMainFrame() && navigationID)
-@@ -9378,6 +9617,9 @@ void WebPageProxy::didSameDocumentNavigationForFrameViaJS(IPC::Connection& conne
+@@ -9378,6 +9623,9 @@ void WebPageProxy::didSameDocumentNavigationForFrameViaJS(IPC::Connection& conne
          return;
      }
  
@@ -3540,7 +3546,7 @@ index a3ca585..2c99758 100644
      MESSAGE_CHECK_URL(process, url);
      MESSAGE_CHECK(process, url.protocolIsFile() || frame->url().isEmpty() || protocolHostAndPortAreEqual(url, frame->url()));
  
-@@ -9425,6 +9667,11 @@ void WebPageProxy::didChangeMainDocument(IPC::Connection& connection, FrameIdent
+@@ -9425,6 +9673,11 @@ void WebPageProxy::didChangeMainDocument(IPC::Connection& connection, FrameIdent
  {
      RefPtr frame = WebFrameProxy::webFrame(frameID);
  
@@ -3552,7 +3558,7 @@ index a3ca585..2c99758 100644
  #if ENABLE(MEDIA_STREAM)
      if (m_userMediaPermissionRequestManager) {
          auto shouldClearAllGrantedRequests = [&] {
-@@ -9700,6 +9947,38 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+@@ -9700,6 +9953,38 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
          }
      }
  
@@ -3591,7 +3597,7 @@ index a3ca585..2c99758 100644
      auto completionHandler = [
          originalCompletionHandler = WTF::move(originalCompletionHandler),
          frameStateForBackForwardNavigation
-@@ -9753,6 +10032,10 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+@@ -9753,6 +10038,10 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
          if (auto targetBackForwardItemIdentifier = navigationActionData.targetBackForwardItemIdentifier) {
              if (RefPtr item = backForwardList().itemForID(*targetBackForwardItemIdentifier)) {
                  RefPtr fromItem = navigationActionData.sourceBackForwardItemIdentifier ? backForwardList().itemForID(*navigationActionData.sourceBackForwardItemIdentifier) : nullptr;
@@ -3602,7 +3608,7 @@ index a3ca585..2c99758 100644
                  if (!fromItem)
                      fromItem = backForwardList().currentItem();
                  navigation = m_navigationState->createBackForwardNavigation(process->coreProcessIdentifier(), item->mainFrameItem(), WTF::move(fromItem), FrameLoadType::IndexedBackForward);
-@@ -9766,6 +10049,13 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+@@ -9766,6 +10055,13 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
      if (frameStateForBackForwardNavigation && navigation)
          navigation->setBackForwardFrameState(WTF::move(frameStateForBackForwardNavigation));
  
@@ -3616,7 +3622,7 @@ index a3ca585..2c99758 100644
      if (!checkURLReceivedFromCurrentOrPreviousWebProcess(process, request.url())) {
          WEBPAGEPROXY_RELEASE_LOG_ERROR(Process, "Ignoring request to load this main resource because it is outside the sandbox");
  #if PLATFORM(COCOA)
-@@ -10241,6 +10531,11 @@ void WebPageProxy::decidePolicyForNewWindowAction(IPC::Connection& connection, N
+@@ -10241,6 +10537,11 @@ void WebPageProxy::decidePolicyForNewWindowAction(IPC::Connection& connection, N
          return completionHandler({ });
  
      Ref process = WebProcessProxy::fromConnection(connection);
@@ -3628,7 +3634,7 @@ index a3ca585..2c99758 100644
      MESSAGE_CHECK_COMPLETION(process, frame->page() == this, completionHandler({ }));
      MESSAGE_CHECK_COMPLETION(process, !frameInfo.webPageProxyID || *frameInfo.webPageProxyID == m_identifier, completionHandler({ }));
      MESSAGE_CHECK_URL_COMPLETION(process, request.url(), completionHandler({ }));
-@@ -10291,6 +10586,9 @@ void WebPageProxy::decidePolicyForResponseShared(Ref<WebProcessProxy>&& process,
+@@ -10291,6 +10592,9 @@ void WebPageProxy::decidePolicyForResponseShared(Ref<WebProcessProxy>&& process,
          return completionHandler({ });
      MESSAGE_CHECK_URL_COMPLETION(process, request.url(), completionHandler({ }));
      MESSAGE_CHECK_URL_COMPLETION(process, response.url(), completionHandler({ }));
@@ -3638,7 +3644,7 @@ index a3ca585..2c99758 100644
      RefPtr navigation = navigationID ? m_navigationState->navigation(*navigationID) : nullptr;
  
      // COOP only applies to top-level browsing contexts.
-@@ -10544,6 +10842,11 @@ void WebPageProxy::triggerBrowsingContextGroupSwitchForNavigation(WebCore::Navig
+@@ -10544,6 +10848,11 @@ void WebPageProxy::triggerBrowsingContextGroupSwitchForNavigation(WebCore::Navig
      WEBPAGEPROXY_RELEASE_LOG(ProcessSwapping, "triggerBrowsingContextGroupSwitchForNavigation: bcgDecision=%u, navigation=%p, existingNetworkResourceLoadIdentifierToResume=%" PRIu64, static_cast<unsigned>(browsingContextGroupSwitchDecision), navigation.get(), existingNetworkResourceLoadIdentifierToResume.toUInt64());
      if (!navigation)
          return completionHandler(std::nullopt);
@@ -3650,7 +3656,7 @@ index a3ca585..2c99758 100644
  
      m_openedMainFrameName = { };
      setBrowsingContextGroup(BrowsingContextGroup::create());
-@@ -10766,6 +11069,12 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
+@@ -10766,6 +11075,12 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
      bool openedBlobURL = request.url().protocolIsBlob();
      Ref process = WebProcessProxy::fromConnection(connection);
  
@@ -3663,7 +3669,7 @@ index a3ca585..2c99758 100644
      MESSAGE_CHECK_URL_COMPLETION(process, navigationActionData.invalidURLString, reply(std::nullopt, std::nullopt));
      MESSAGE_CHECK_COMPLETION(process, navigationActionData.invalidURLString.isNull() || !URL(navigationActionData.invalidURLString).isValid(), reply(std::nullopt, std::nullopt));
  
-@@ -13033,6 +13342,9 @@ void WebPageProxy::didChooseFilesForOpenPanelWithDisplayStringAndIcon(const Vect
+@@ -13033,6 +13348,9 @@ void WebPageProxy::didChooseFilesForOpenPanelWithDisplayStringAndIcon(const Vect
  
          openPanelResultListener->invalidate();
      };
@@ -3673,7 +3679,7 @@ index a3ca585..2c99758 100644
      protect(protect(websiteDataStore())->networkProcess())->sendWithAsyncReply(Messages::NetworkProcess::AllowFilesAccessFromWebProcess(process->coreProcessIdentifier(), fileURLs), WTF::move(completionHandler));
  }
  #endif
-@@ -13172,6 +13484,9 @@ void WebPageProxy::didChooseFilesForOpenPanel(const Vector<String>& fileURLs, co
+@@ -13172,6 +13490,9 @@ void WebPageProxy::didChooseFilesForOpenPanel(const Vector<String>& fileURLs, co
  
          openPanelResultListener->invalidate();
      };
@@ -3683,7 +3689,7 @@ index a3ca585..2c99758 100644
      protect(protect(websiteDataStore())->networkProcess())->sendWithAsyncReply(Messages::NetworkProcess::AllowFilesAccessFromWebProcess(process->coreProcessIdentifier(), fileURLs), WTF::move(completionHandler));
  }
  
-@@ -14155,6 +14470,12 @@ void WebPageProxy::resetStateAfterProcessExited(ProcessTerminationReason termina
+@@ -14155,6 +14476,12 @@ void WebPageProxy::resetStateAfterProcessExited(ProcessTerminationReason termina
      if (terminationReason != ProcessTerminationReason::NavigationSwap)
          m_provisionalPage = nullptr;
  
@@ -3696,7 +3702,7 @@ index a3ca585..2c99758 100644
      if (protectedPageClient) {
          if (terminationReason == ProcessTerminationReason::NavigationSwap)
              protectedPageClient->processWillSwap();
-@@ -19433,14 +19754,18 @@ Vector<Ref<WebProcessProxy>> WebPageProxy::activeRemoteFrameProcesses() const
+@@ -19433,14 +19760,18 @@ Vector<Ref<WebProcessProxy>> WebPageProxy::activeRemoteFrameProcesses() const
  
  // When enabled, resolves a WebContent-supplied identifier through the page's own list.
  // When disabled, falls back to the process-global map.
@@ -3717,7 +3723,7 @@ index a3ca585..2c99758 100644
      if (!item) {
          WEBPAGEPROXY_RELEASE_LOG_ERROR(ProcessSwapping, "didCacheBackForwardItem: unknown itemID %" PUBLIC_LOG_STRING, itemID.toString().utf8().data());
          return completionHandler(false);
-@@ -19454,6 +19779,10 @@ void WebPageProxy::didCacheBackForwardItem(BackForwardItemIdentifier itemID, Com
+@@ -19454,6 +19785,10 @@ void WebPageProxy::didCacheBackForwardItem(BackForwardItemIdentifier itemID, Com
          WEBPAGEPROXY_RELEASE_LOG(ProcessSwapping, "didCacheBackForwardItem: redirecting cache from stale itemID %" PUBLIC_LOG_STRING " to current itemID %" PUBLIC_LOG_STRING, itemID.toString().utf8().data(), currentItem->identifier().toString().utf8().data());
          item = WTF::move(currentItem);
          itemID = item->identifier();
@@ -3728,7 +3734,7 @@ index a3ca585..2c99758 100644
      }
  
      // Race guard: skip when the item is the target of a pending API navigation
-@@ -19509,7 +19838,7 @@ void WebPageProxy::didEvictBackForwardItem(BackForwardItemIdentifier itemID)
+@@ -19509,7 +19844,7 @@ void WebPageProxy::didEvictBackForwardItem(BackForwardItemIdentifier itemID)
      // WP-initiated eviction (capacity / expiration). Idempotent: drop our entry
      // if any. UI→WP discard IPCs are NOT sent because the WP that informed us
      // has already evicted on its side.
@@ -3737,7 +3743,7 @@ index a3ca585..2c99758 100644
      if (!item || !item->backForwardCacheEntry())
          return;
      protect(backForwardCache())->removeEntry(*item);
-@@ -19521,7 +19850,7 @@ void WebPageProxy::didTakeBackForwardItemForRestoration(BackForwardItemIdentifie
+@@ -19521,7 +19856,7 @@ void WebPageProxy::didTakeBackForwardItemForRestoration(BackForwardItemIdentifie
      // immediately after BackForwardCache::take() succeeds, ahead of any
      // DidCacheBackForwardItem for the outgoing page in the same load. Drops
      // the UI-side entry.
@@ -3746,7 +3752,7 @@ index a3ca585..2c99758 100644
      if (!item) {
          WEBPAGEPROXY_RELEASE_LOG_ERROR(ProcessSwapping, "didTakeBackForwardItemForRestoration: unknown itemID %" PUBLIC_LOG_STRING, itemID.toString().utf8().data());
          return;
-@@ -19540,7 +19869,7 @@ void WebPageProxy::didTakeBackForwardItemForRestoration(BackForwardItemIdentifie
+@@ -19540,7 +19875,7 @@ void WebPageProxy::didTakeBackForwardItemForRestoration(BackForwardItemIdentifie
  
  void WebPageProxy::discardBackForwardCacheEntry(BackForwardItemIdentifier itemID)
  {
@@ -3799,7 +3805,7 @@ index c5dc3c6..f8ff89d 100644
  }
  
 diff --git a/Source/WebKit/UIProcess/WebProcessPool.cpp b/Source/WebKit/UIProcess/WebProcessPool.cpp
-index 3b284fd..99f2b8e 100644
+index 3b284fd..73086c3 100644
 --- a/Source/WebKit/UIProcess/WebProcessPool.cpp
 +++ b/Source/WebKit/UIProcess/WebProcessPool.cpp
 @@ -961,6 +961,14 @@ WebProcessDataStoreParameters WebProcessPool::webProcessDataStoreParameters(WebP
@@ -3817,7 +3823,7 @@ index 3b284fd..99f2b8e 100644
      return WebProcessDataStoreParameters {
          websiteDataStore.sessionID(),
          WTF::move(mediaCacheDirectory),
-@@ -2206,6 +2214,27 @@ unsigned WebProcessPool::prewarmedProcessCountLimit() const
+@@ -2206,6 +2214,35 @@ unsigned WebProcessPool::prewarmedProcessCountLimit() const
      return m_hasUsedSiteIsolation ? 2 : 1;
  }
  
@@ -3829,6 +3835,14 @@ index 3b284fd..99f2b8e 100644
 +    RefPtr item = navigation.reloadItem() ? navigation.reloadItem() : navigation.targetItem();
 +    if (item && item->isClosedTo(process))
 +        return false;
++    // A process that has shown a page gets no website that it has not gone to, whatever address its page says it has, and whatever its entries in the history say.
++    // Only windows that hold on to each other stay in one process: short of a process for each site one would lose hold of the other.
++    if (url.protocolIsInHTTPFamily() && process.hasCommittedAnyProvisionalLoads() && !process.hasGoneTo(url)) {
++        RefPtr frame = page.mainFrame();
++        bool isHeld = (navigation.openedByDOMWithOpener() && frame && (frame->opener() || frame->disownedOpener())) || (navigation.hasOpenedFrames() && page.hasOpenedPage());
++        if (&process != &asking || !isHeld || (navigation.isRequestFromClientOrUserInput() && !navigation.substituteData()))
++            return false;
++    }
 +    // A Blob's address is what the process wrote that made it. So a local page's process shows one only when it asks for it itself, or has shown it before.
 +    bool isOwn = item ? item->wasWrittenBy(process.coreProcessIdentifier()) : &process == &asking;
 +    if (!process.mayShow(url, isOwn))
@@ -3845,7 +3859,7 @@ index 3b284fd..99f2b8e 100644
  void WebProcessPool::processForNavigation(WebPageProxy& page, WebFrameProxy& frame, const API::Navigation& navigation, const URL& sourceURL, BrowsingContextGroup& browsingContextGroup, WebProcessProxy::IsolatedProcessType isolatedProcessType, const Site& mainFrameSite, ProcessSwapRequestedByClient processSwapRequestedByClient, WebProcessProxy::LockdownMode lockdownMode, EnhancedSecurity enhancedSecurity, LoadedWebArchive loadedWebArchive, const FrameInfoData& frameInfo, Ref<WebsiteDataStore>&& dataStore, CompletionHandler<void(Ref<WebProcessProxy>&&, SuspendedPageProxy*, ASCIILiteral)>&& completionHandler)
  {
      Site site { navigation.currentRequest().url() };
-@@ -2273,6 +2302,22 @@ void WebProcessPool::processForNavigation(WebPageProxy& page, WebFrameProxy& fra
+@@ -2273,6 +2310,22 @@ void WebProcessPool::processForNavigation(WebPageProxy& page, WebFrameProxy& fra
      ASSERT(isolatedProcessType != WebProcessProxy::IsolatedProcessType::Shared);
      auto [process, suspendedPage, reason] = processForNavigationInternal(page, frame, navigation, sourceURL, isolatedProcessType, mainFrameSite, processSwapRequestedByClient, lockdownMode, enhancedSecurity, frameInfo, dataStore.copyRef());
  
@@ -3868,7 +3882,7 @@ index 3b284fd..99f2b8e 100644
      // We are process-swapping so automatic process prewarming would be beneficial if the client has not explicitly enabled / disabled it.
      bool doingAnAutomaticProcessSwap = processSwapRequestedByClient == ProcessSwapRequestedByClient::No && process.ptr() != sourceProcess.ptr();
      Ref configuration = this->configuration();
-@@ -2320,6 +2365,12 @@ void WebProcessPool::prepareProcessForNavigation(Ref<WebProcessProxy>&& process,
+@@ -2320,6 +2373,12 @@ void WebProcessPool::prepareProcessForNavigation(Ref<WebProcessProxy>&& process,
          completionHandler(WTF::move(process), suspendedPage, reason);
      };
  
@@ -3882,10 +3896,29 @@ index 3b284fd..99f2b8e 100644
          if (RefPtr suspendedPage = weakSuspendedPage.get())
              suspendedPage->waitUntilReadyToUnsuspend(WTF::move(callCompletionHandler));
 diff --git a/Source/WebKit/UIProcess/WebProcessProxy.cpp b/Source/WebKit/UIProcess/WebProcessProxy.cpp
-index 15b71da..278a909 100644
+index 15b71da..7af837b 100644
 --- a/Source/WebKit/UIProcess/WebProcessProxy.cpp
 +++ b/Source/WebKit/UIProcess/WebProcessProxy.cpp
-@@ -1142,6 +1142,16 @@ void WebProcessProxy::assumeReadAccessToBaseURLs(WebPageProxy& page, const Vecto
+@@ -292,6 +292,18 @@ void WebProcessProxy::forWebPagesWithOrigin(PAL::SessionID sessionID, const Secu
+     }
+ }
+ 
++#if PLATFORM(THYLACINE)
++bool WebProcessProxy::hasGoneTo(const URL& url) const
++{
++    RegistrableDomain domain { url };
++    for (auto& site : m_allowedFirstPartiesForCookies.second) {
++        if (site.domain() == domain)
++            return true;
++    }
++    return false;
++}
++#endif
++
+ void WebProcessProxy::addAllowedFirstPartyForCookies(const WebCore::Site& site, LoadedWebArchive loadedWebArchive)
+ {
+     m_allowedFirstPartiesForCookies.second.add(site);
+@@ -1142,6 +1154,16 @@ void WebProcessProxy::assumeReadAccessToBaseURLs(WebPageProxy& page, const Vecto
      });
  }
  
@@ -3902,7 +3935,7 @@ index 15b71da..278a909 100644
  bool WebProcessProxy::hasAssumedReadAccessToURL(const URL& url) const
  {
      if (!url.protocolIsFile()) {
-@@ -2994,6 +3004,9 @@ void WebProcessProxy::disableRemoteWorkers(OptionSet<RemoteWorkerType> workerTyp
+@@ -2994,6 +3016,9 @@ void WebProcessProxy::disableRemoteWorkers(OptionSet<RemoteWorkerType> workerTyp
  void WebProcessProxy::enableRemoteWorkers(RemoteWorkerType workerType, const WebUserContentControllerProxy& userContentController)
  {
      WEBPROCESSPROXY_RELEASE_LOG(ServiceWorker, "enableWorkers: workerType=%u", static_cast<unsigned>(workerType));
@@ -3913,7 +3946,7 @@ index 15b71da..278a909 100644
      ASSERT(!workerInformation);
  
 diff --git a/Source/WebKit/UIProcess/WebProcessProxy.h b/Source/WebKit/UIProcess/WebProcessProxy.h
-index 1fe271c..4ff03d5 100644
+index 1fe271c..e4dc5d8 100644
 --- a/Source/WebKit/UIProcess/WebProcessProxy.h
 +++ b/Source/WebKit/UIProcess/WebProcessProxy.h
 @@ -56,6 +56,9 @@
@@ -3939,12 +3972,14 @@ index 1fe271c..4ff03d5 100644
  
      bool checkURLReceivedFromWebProcess(const String&, CheckBackForwardList = CheckBackForwardList::Yes);
      bool checkURLReceivedFromWebProcess(const URL&, CheckBackForwardList = CheckBackForwardList::Yes);
-@@ -402,6 +411,12 @@ public:
+@@ -402,6 +411,14 @@ public:
      void didExceedMemoryFootprintThreshold(uint64_t);
  
      void didCommitProvisionalLoad() { m_hasCommittedAnyProvisionalLoads = true; }
 +#if PLATFORM(THYLACINE)
 +    const LocalPlace& localPlace() const { return m_localPlace; }
++    // Whether the browser has sent it to a page of that website, or is about to. http and https are one here, as where the network's process compares sites.
++    bool hasGoneTo(const URL&) const;
 +    bool mayShow(const URL& url, bool isOwnBlob = false) const { return m_localPlace.mayShow(url, !m_hasCommittedAnyProvisionalLoads, isOwnBlob); }
 +    // Before it is told to load the page.
 +    void willShow(const URL&, const URL& directory);
@@ -3952,7 +3987,7 @@ index 1fe271c..4ff03d5 100644
      bool hasCommittedAnyProvisionalLoads() const { return m_hasCommittedAnyProvisionalLoads; }
  
      void didCommitMeaningfulProvisionalLoad() { m_hasCommittedAnyMeaningfulProvisionalLoads = true; }
-@@ -835,6 +850,10 @@ private:
+@@ -835,6 +852,10 @@ private:
  
      bool m_mayHaveUniversalFileReadSandboxExtension { false }; // True if a read extension for "/" was ever granted - we don't track whether WebProcess still has it.
      HashSet<String> m_localPathsWithAssumedReadAccess;
