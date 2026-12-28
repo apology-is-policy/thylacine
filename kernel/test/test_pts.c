@@ -1334,8 +1334,8 @@ static void pts_test_interaction_retirement_race(void) {
         // Rebinding races the writer's post-unlock wake. Busy is allowed only
         // until retirement has actually committed; there is no sleep in a lock.
         s64 replacement = -T_E_BUSY;
-        u64 deadline = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-        while (replacement == -T_E_BUSY && timer_now_ns() < deadline) {
+        struct test_limit deadline = test_limit(TEST_YIELD_BUDGET_NS);
+        while (replacement == -T_E_BUSY && test_limit_left(&deadline)) {
             replacement = proc_pts_interaction(host, PTY_INTERACTION_BIND, &c);
             if (replacement == -T_E_BUSY) sched();
         }

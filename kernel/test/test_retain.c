@@ -499,13 +499,13 @@ void test_retain_a_hold_refused_leaves_nothing(void) {
 // Two siblings claim one object and let it go, each on a CPU of its own, and the parent has room
 // for that object once. Whoever comes first pays for both, so neither is ever refused, and the
 // parent is charged once whoever goes last. Every PAIR_MEETth time each waits for the other. In
-// PAIR_GOES goes: a join waits 2 s, and an emulated guest needs 1.8 for the turns of them all.
+// PAIR_GOES goes: an emulated guest needs 1.8 s for the turns of them all.
 #define PAIR       2u
 #define PAIR_GOES  4u
 #define PAIR_TURNS 5000u
 #define PAIR_MEET  64u
 #define PAIR_PAGES 20ull
-#define PAIR_WAIT_NS 2000000000ull
+#define PAIR_WAIT_NS TEST_YIELD_BUDGET_NS
 static struct MemoryAccount *g_pair_up, *g_pair_a[PAIR];
 static struct retain_unit *g_pair_obj;
 static volatile u32 g_pair_at[PAIR];
@@ -520,10 +520,10 @@ static const char *pair_turn(u32 id, u32 turn) {
     const char *error = NULL;
     __atomic_store_n(&g_pair_at[id], turn, __ATOMIC_SEQ_CST);
     if (turn % PAIR_MEET == 0u) {
-        u64 since = timer_now_ns();
+        struct test_limit since = test_limit(PAIR_WAIT_NS);
         if (__atomic_load_n(&g_pair_at[1u - id], __ATOMIC_SEQ_CST) >= turn) g_pair_met[id]++;
         while (__atomic_load_n(&g_pair_at[1u - id], __ATOMIC_SEQ_CST) < turn && !error)
-            if (timer_now_ns() - since > PAIR_WAIT_NS) error = "the other claims it at the same time";
+            if (!test_limit_left(&since)) error = "the other claims it at the same time";
     }
     if (!error && (kept(a) != PAIR_PAGES || kept(g_pair_up) != PAIR_PAGES))
         error = "each pays for the object, and their parent once";

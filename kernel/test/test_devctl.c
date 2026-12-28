@@ -1090,12 +1090,12 @@ void test_devctl_status_of_the_dead_has_its_peak(void) {
     int pid = rfork(RFPROC, dead_peak_child, NULL), status = -1;
     TEST_ASSERT(pid > 0, "rfork failed");
     long got = -1, left = -1;
-    const u64 from = timer_now_ns();
+    struct test_limit from = test_limit(TEST_YIELD_BUDGET_NS);
     do {
         sched();
         got  = read_status_of(pid, buf, sizeof buf);
         left = status_number(buf, got, "exit:");
-    } while (left < 0 && timer_now_ns() - from < 5000000000ull);
+    } while (left < 0 && test_limit_left(&from));
     const long pages = status_number(buf, got, "pages:"), peak = status_number(buf, got, "peak:");
     TEST_EXPECT_EQ(wait_pid(&status), pid, "the child is reaped");
     TEST_EXPECT_EQ(status, 0, "and had its memory");

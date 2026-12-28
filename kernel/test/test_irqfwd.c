@@ -215,9 +215,9 @@ void test_irqfwd_level_mask_ack(void) {
     (void)gic_set_pending_spi(intid);
 
     // Wait: entry unmasks -> the latched pending delivers -> dispatch masks the
-    // level line + counts -> the wait returns. 2 s guard so a broken re-arm
+    // level line + counts -> the wait returns. A guard so a broken re-arm
     // fails via timeout (count 0), never a suite hang.
-    u32 c1 = kobj_irq_wait_timed(k, 2000000000ull);
+    u32 c1 = kobj_irq_wait_timed(k, TEST_YIELD_BUDGET_NS);
     TEST_ASSERT(c1 >= 1, "level IRQ delivered on re-arm");
     TEST_ASSERT(!gic_intid_enabled(intid),
                 "LEVEL line MASKED by dispatch (mask+ack) -- the discriminator");
@@ -225,7 +225,7 @@ void test_irqfwd_level_mask_ack(void) {
     // Re-assert while masked, then wait: the unmask on re-entry re-fires the
     // latched assertion -- it is NOT lost (the property edge-forcing dropped).
     (void)gic_set_pending_spi(intid);
-    u32 c2 = kobj_irq_wait_timed(k, 2000000000ull);
+    u32 c2 = kobj_irq_wait_timed(k, TEST_YIELD_BUDGET_NS);
     TEST_ASSERT(c2 >= 1, "level IRQ re-fires after a re-assertion (unmask on re-wait)");
     TEST_ASSERT(!gic_intid_enabled(intid),
                 "masked again after the re-fire");
@@ -255,8 +255,8 @@ void test_irqfwd_level_line_opens_over_nothing(void) {
     // It asks again while it is masked; the driver polls next.
     (void)gic_set_pending_spi(intid);
     short again = 0;
-    const u64 since = timer_now_ns();
-    while (!(again & POLLIN) && timer_now_ns() - since < 2000000000ull) again = kobj_irq_poll(k, POLLIN, NULL);
+    struct test_limit since = test_limit(TEST_YIELD_BUDGET_NS);
+    while (!(again & POLLIN) && test_limit_left(&since)) again = kobj_irq_poll(k, POLLIN, NULL);
     const u32 second = kobj_irq_wait_timed(k, 1000000ull);
     const bool then_masked = !gic_intid_enabled(intid);
 
@@ -361,14 +361,14 @@ void test_irqfwd_device_that_goes_on_asking(void) {
 
     // It asks. One fire, however long nobody tells it.
     io_write32(at + PL061_IE, ie | PL061_BIT);
-    const u32 first = kobj_irq_wait_timed(k, 2000000000ull);
+    const u32 first = kobj_irq_wait_timed(k, TEST_YIELD_BUDGET_NS);
     rest(2000000ull);
     const u64 once = kobj_irq_total_fires() - before;
 
     // A look before it is told costs one more, and that one is for the hook which the look left behind.
     const short now = kobj_irq_poll(k, POLLIN, &pw);
-    const u64 since = timer_now_ns();
-    while (!__atomic_load_n(&pw.ready, __ATOMIC_ACQUIRE) && timer_now_ns() - since < 2000000000ull) busy_spin_loops(10);
+    struct test_limit since = test_limit(TEST_YIELD_BUDGET_NS);
+    while (!__atomic_load_n(&pw.ready, __ATOMIC_ACQUIRE) && test_limit_left(&since)) busy_spin_loops(10);
     const bool woken = pw.ready;
     rest(2000000ull);
     const u64 twice = kobj_irq_total_fires() - before;
@@ -413,7 +413,7 @@ void test_irqfwd_wait_timeout(void) {
     u64 dt = timer_now_ns() - t0;
     TEST_EXPECT_EQ((u64)c, (u64)0u, "timeout returns count 0 (no IRQ)");
     TEST_ASSERT(dt >= 30000000ull, "waited ~ the deadline (not an instant return)");
-    TEST_ASSERT(dt < 2000000000ull, "bounded -- did not block forever");
+    TEST_ASSERT(dt < TEST_YIELD_BUDGET_NS, "bounded -- did not block forever");
 
     kobj_irq_destroy(k);
 }

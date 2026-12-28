@@ -411,7 +411,7 @@ done:
 // was announced: by lifting every limit, by asking for one too high, which is refused, and by moving
 // one that stands on another class.
 enum { LATE_ALONE, LATE_LIFTED, LATE_REFUSED, LATE_BESIDE, LATES };
-#define LATE_WAIT_NS 2000000000ull
+#define LATE_WAIT_NS TEST_YIELD_BUDGET_NS
 static struct {
     struct MemoryAccount *up;
     volatile bool go, set, exited;
@@ -420,8 +420,8 @@ static struct {
 } g_late;
 static void late_setter(void *arg) {
     (void)arg;
-    u64 since = timer_now_ns();
-    while (!__atomic_load_n(&g_late.go, __ATOMIC_ACQUIRE) && timer_now_ns() - since < 2u * LATE_WAIT_NS) { }
+    struct test_limit since = test_limit(2u * LATE_WAIT_NS);
+    while (!__atomic_load_n(&g_late.go, __ATOMIC_ACQUIRE) && test_limit_left(&since)) { }
     __atomic_store_n(&g_late.set, own_limit(g_late.up, CLASS_ALLOC, 10), __ATOMIC_RELEASE);
     test_kthread_park_terminal(&g_late.exited);
 }
@@ -429,8 +429,9 @@ static void late_window(struct MemoryAccount *a) {
     (void)a;
     __atomic_store_n(&g_late.go, true, __ATOMIC_RELEASE);
     u64 since = timer_now_ns();
+    struct test_limit since_limit = test_limit(LATE_WAIT_NS);
     while (!(g_late.announced = account_announced_for_test(g_late.up, CLASS_ALLOC)))
-        if (timer_now_ns() - since > LATE_WAIT_NS) return;
+        if (!test_limit_left(&since_limit)) return;
     switch (g_late.round) {
     case LATE_LIFTED:  g_late.other = own_limit(g_late.up, CLASS_ALLOC, ACCOUNT_LIMIT_NONE); break;
     case LATE_REFUSED: g_late.other = own_limit(g_late.up, CLASS_ALLOC, (u64)capacity_pool_pages() + 1u); break;
@@ -504,7 +505,7 @@ done:
 #define RACE_LEAST   (RACERS * RACE_LATE)
 #define RACE_ROUNDS  20000u
 #define RACE_FOR_NS  1000000000ull
-#define RACE_WAIT_NS 2000000000ull
+#define RACE_WAIT_NS TEST_YIELD_BUDGET_NS
 static struct MemoryAccount *volatile g_race_a;
 static volatile bool g_race_exited[RACERS], g_race_done[RACERS];
 static volatile u32  g_race_at[RACERS], g_race_asked[RACERS], g_race_refused[RACERS], g_race_first[RACERS];
@@ -533,9 +534,9 @@ static void race_give_back(struct MemoryAccount *a, u32 id) {
 }
 
 static bool race_await(const volatile u32 *at, u32 round, const char *or_else) {
-    u64 since = timer_now_ns();
+    struct test_limit since = test_limit(RACE_WAIT_NS);
     while (__atomic_load_n(at, __ATOMIC_ACQUIRE) < round) {
-        if (timer_now_ns() - since > RACE_WAIT_NS) race_wrong(or_else);
+        if (!test_limit_left(&since)) race_wrong(or_else);
         if (__atomic_load_n(&g_race_error, __ATOMIC_ACQUIRE)) return false;
     }
     return true;
@@ -566,10 +567,10 @@ static void racer(void *arg) {
             continue;
         }
         __atomic_store_n(&g_race_refused[id], round, __ATOMIC_RELEASE);
-        u64 since = timer_now_ns();
+        struct test_limit since = test_limit(RACE_WAIT_NS);
         bool got;
         while (!(got = race_ask(a, id)) && !__atomic_load_n(&g_race_error, __ATOMIC_ACQUIRE))
-            if (timer_now_ns() - since > RACE_WAIT_NS) race_wrong("a page that was given back is not had again");
+            if (!test_limit_left(&since)) race_wrong("a page that was given back is not had again");
         if (got) race_give_back(a, id);
     }
     __atomic_store_n(&g_race_done[id], true, __ATOMIC_RELEASE);
@@ -604,9 +605,9 @@ void test_account_one_page_has_one_owner(void) {
         (void)gic_send_ipi(peer, IPI_RESCHED);
     }
     // A join waits no longer than a racer does before it says what is wrong.
-    u64 since = timer_now_ns();
+    struct test_limit since = test_limit(2u * RACE_WAIT_NS);
     for (u32 i = 0; i < RACERS; i++)
-        while (!__atomic_load_n(&g_race_done[i], __ATOMIC_ACQUIRE) && timer_now_ns() - since < 5u * RACE_WAIT_NS)
+        while (!__atomic_load_n(&g_race_done[i], __ATOMIC_ACQUIRE) && test_limit_left(&since))
             sched();
     bool joined = true;
     for (u32 i = 0; i < RACERS; i++)
@@ -699,9 +700,9 @@ static void sib_give(struct sib *s, struct sib_hold *h, u32 order) {
 static void sib_meet(struct sib *s, u32 at) {
     const struct sib *other = &g_sib[s == g_sib];
     __atomic_store_n(&s->at, at, __ATOMIC_RELEASE);
-    u64 since = timer_now_ns();
+    struct test_limit since = test_limit(RACE_WAIT_NS);
     while (__atomic_load_n(&other->at, __ATOMIC_ACQUIRE) < at && !s->error)
-        if (timer_now_ns() - since > RACE_WAIT_NS) s->error = "the other does not come";
+        if (!test_limit_left(&since)) s->error = "the other does not come";
 }
 
 static void sib_run(void *arg) {

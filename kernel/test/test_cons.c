@@ -3993,11 +3993,11 @@ void test_cons_ring_claim_core_bounded_when_held(void) {
     spin_unlock(&l);
 
     TEST_ASSERT(!got, "a held lock must NOT be claimed -- the miss is the caller's cue to emit unserialized");
-    // The bound is 20 ms wall clock with an iteration backstop; 5 s is the
+    // The bound is 20 ms wall clock with an iteration backstop; this is the
     // generous ceiling that says "it returned because of the bound", not "it
     // returned because the host was fast". Returning at all is the load-bearing
     // half: an unbounded spin here never reaches this line.
-    TEST_ASSERT(dt < 5000000000ull, "the miss must return within its bound (measured >= 5 s)");
+    TEST_ASSERT(dt < TEST_YIELD_BUDGET_NS, "the miss must return within its bound");
 }
 
 void test_cons_ring_unclaimed_on_clean_boot(void) {

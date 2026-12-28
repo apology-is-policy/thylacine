@@ -2186,8 +2186,8 @@ static long fc_waits(void *arg) {
 // No note is posted before both waits are over.
 static bool fc_until_over(void *arg) {
     (void)arg;
-    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (!__atomic_load_n(&g_fc.over, __ATOMIC_ACQUIRE) && timer_now_ns() < dl) sched();
+    struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+    while (!__atomic_load_n(&g_fc.over, __ATOMIC_ACQUIRE) && test_limit_left(&dl)) sched();
     return false;
 }
 

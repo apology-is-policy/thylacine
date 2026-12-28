@@ -1979,6 +1979,7 @@ void test_srvconn_role_park_second_writer(void);
 void test_srvconn_role_park_second_reader(void);
 void test_srvconn_role_timeout_keeps_the_holders_role(void);
 void test_srvconn_client_send_blocking_backpressure(void);
+void test_srvconn_a_blocking_read_wakes_a_blocked_client(void);
 void test_srvconn_client_send_blocking_poll_edge(void);
 void test_devsrv_walk_service(void);
 void test_devsrv_open_connect_byte(void);

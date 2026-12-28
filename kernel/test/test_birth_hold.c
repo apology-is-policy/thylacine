@@ -76,7 +76,7 @@ struct spawn_allowance;
 // "born NONE" control would pass on a child that did nothing.
 #define BH_UNSEEN 0xDEADu
 
-#define BH_BUDGET_NS (3ull * 1000ull * 1000ull * 1000ull)
+#define BH_BUDGET_NS TEST_YIELD_BUDGET_NS
 
 // Long enough for a thread spinning on a checkpoint to be switched in again
 // many times over: the scheduler's tick is milliseconds.
@@ -86,9 +86,9 @@ struct spawn_allowance;
 // kernel thunk cannot TEST_ASSERT: the macro returns, and an rfork entry that
 // returns halts in thread_trampoline's wfe instead of exiting.
 static bool bh_wait(bool (*pred)(void *), void *arg, u64 budget_ns) {
-    u64 deadline = timer_now_ns() + budget_ns;
+    struct test_limit deadline = test_limit(budget_ns);
     while (!pred(arg)) {
-        if (timer_now_ns() >= deadline) return false;
+        if (!test_limit_left(&deadline)) return false;
         sched();
     }
     return true;
@@ -497,7 +497,7 @@ static void bh_orphan_launcher_thunk(void *arg) {
 // up during the kernel tests) by the time the grandchild is polled for.
 static int bh_reap_bounded(int pid, int *st) {
     if (pid <= 0) return -1;
-    u64 deadline = timer_now_ns() + BH_BUDGET_NS + BH_BUDGET_NS;
+    struct test_limit deadline = test_limit(BH_BUDGET_NS + BH_BUDGET_NS);
     for (;;) {
         int s = -1;
         int r = wait_pid_for(pid, WAIT_WNOHANG, &s);
@@ -505,7 +505,7 @@ static int bh_reap_bounded(int pid, int *st) {
             if (st) *st = s;
             return r;
         }
-        if (timer_now_ns() >= deadline) return 0;
+        if (!test_limit_left(&deadline)) return 0;
         sched();
     }
 }
@@ -919,8 +919,8 @@ static bool bh_head_parked(struct Proc *c, u64 *nsched) {
 // switched in within the window, so the count moves; its state alone would read
 // the same had it run and parked again.
 static bool bh_head_quiet_since(struct Proc *c, u64 since, u64 window_ns) {
-    u64 deadline = timer_now_ns() + window_ns;
-    while (timer_now_ns() < deadline)
+    struct test_limit deadline = test_limit(window_ns);
+    while (test_limit_left(&deadline))
         sched();
     u64 at = since;
     return bh_head_parked(c, &at) && at == since;
@@ -1207,8 +1207,8 @@ void test_first_entry_spawn_into_stop_parks(void) {
         // Never switched in again across the window: a woken thread is readied
         // at once, so its dispatch count would move.
         u64 since = w.nsched;
-        u64 deadline = timer_now_ns() + BH_QUIET_NS;
-        while (timer_now_ns() < deadline)
+        struct test_limit deadline = test_limit(BH_QUIET_NS);
+        while (test_limit_left(&deadline))
             sched();
         quiet = fe_parked_read(&w) && w.nsched == since;
     }

@@ -837,7 +837,7 @@ EOF
     # P4-Ia2: copy any built Rust-side userspace binaries from
     # build/usr-rs/<target>/release/. Same curation discipline.
     # Binary name = crate's [[bin]] name = directory under usr/.
-    local usr_rs_bins=( "hello-rs" "mmio-probe" "irq-probe" "virtio-blk-probe" "virtio-blk-rw" "virtio-net-probe" "virtio-net-arp" "virtio-net-loop" "netdev-driver" "netd" "nocturned" "virtio-serial" "power-key" "fshalt" "founding" "mac-line-probe" "newns" "nocturne-probe" "nocturne-vol" "nocturne-vol-probe" "nocturne-tap-probe" "nocturne-capture-probe" "ring-voice-probe" "lictor" "tapestryd" "tapestry-demo" "tapestry-battery" "aurora" "halcyon" "halcyond" "view" "view-decode" "gallery" "manual" "lantern" "warden" "menagerie-probe" "crash-probe" "virtio-mmio-source" "virtio-input" "virtio-gpu" "irq-bench" "corvus" "ptyfs" "pty-probe" "diorama" "diorama-probe" "viv" "viv-probe" "viv-pheno-probe" "ptyhost" "jc-probe" "susp-mask-child" "alloc-smoke" "protect-probe" "protect-guard-child" "bus-probe-child" "capacity-probe" "srvfull-probe" "heap-probe" "burrow-torture" "u-test" "u-redir-test" "u-builtin-test" "u-readdir-test" "u-glob-test" "u-subst-test" "u-repl-test" "u-6-test" "u-job-test" "u-7-test" "argv-smoke" "exec-probe" "fork-probe" "mycelium-probe" "coreutil-smoke" "fs-mut-smoke" "symlink-probe" "echo" "cat" "wc" "head" "tail" "true" "false" "seq" "sort" "uniq" "tr" "cut" "grep" "ls" "ps" "stat" "chmod" "clear" "mkdir" "rmdir" "rm" "touch" "cp" "mv" "tee" "basename" "dirname" "pwd" "sleep" "hexdump" "cmp" "yes" "realpath" "which" "env" "uname" "ns" "pelt" "qid" "realm" "ipconfig" "netstat" "nslookup" "ping" "nc" "dial" "con" "tcpproxy" "id" "whoami" "date" "aurora-push" "pipe-src" "pipe-sink" "legate-prover" "imperium-probe" "imperium" "jit-prover" "login" "ut" "nora" "prowl" "quarry" "loom-smoke" "loom-stress" "loom-bench" "loom-fixture" "loom-native-probe" "loom-death-probe" "debug-child" "debug-probe" "stack-child" "stack-probe" "hwbp-verify" "parley-echo" "parley-probe" "lsp-probe" "ambush-probe" "dap-probe" "cpubench" "fsbench" "net-echo" "netperf" "tlsperf" "sntp" "tls-smoke" "https" "curl" "wget" "httpd" "nettest" "weft-bench" "warp-prove" "haul" "kaua-term" "kaua-term-probe" "caps-probe" )
+    local usr_rs_bins=( "hello-rs" "mmio-probe" "irq-probe" "virtio-blk-probe" "virtio-blk-rw" "virtio-net-probe" "virtio-net-arp" "virtio-net-loop" "netdev-driver" "netd" "nocturned" "virtio-serial" "power-key" "cardfs" "fshalt" "founding" "mac-line-probe" "newns" "nocturne-probe" "nocturne-vol" "nocturne-vol-probe" "nocturne-tap-probe" "nocturne-capture-probe" "ring-voice-probe" "lictor" "tapestryd" "tapestry-demo" "tapestry-battery" "aurora" "halcyon" "halcyond" "view" "view-decode" "gallery" "manual" "lantern" "warden" "menagerie-probe" "crash-probe" "virtio-mmio-source" "virtio-input" "virtio-gpu" "irq-bench" "corvus" "ptyfs" "pty-probe" "diorama" "diorama-probe" "viv" "viv-probe" "viv-pheno-probe" "ptyhost" "jc-probe" "susp-mask-child" "alloc-smoke" "protect-probe" "protect-guard-child" "bus-probe-child" "capacity-probe" "srvfull-probe" "heap-probe" "burrow-torture" "u-test" "u-redir-test" "u-builtin-test" "u-readdir-test" "u-glob-test" "u-subst-test" "u-repl-test" "u-6-test" "u-job-test" "u-7-test" "argv-smoke" "exec-probe" "fork-probe" "mycelium-probe" "coreutil-smoke" "fs-mut-smoke" "symlink-probe" "echo" "cat" "wc" "head" "tail" "true" "false" "seq" "sort" "uniq" "tr" "cut" "grep" "ls" "ps" "stat" "chmod" "clear" "mkdir" "rmdir" "rm" "touch" "cp" "mv" "tee" "basename" "dirname" "pwd" "sleep" "hexdump" "cmp" "yes" "realpath" "which" "env" "uname" "ns" "pelt" "qid" "realm" "ipconfig" "netstat" "nslookup" "ping" "nc" "dial" "con" "tcpproxy" "id" "whoami" "date" "aurora-push" "pipe-src" "pipe-sink" "legate-prover" "imperium-probe" "imperium" "jit-prover" "login" "ut" "nora" "prowl" "quarry" "loom-smoke" "loom-stress" "loom-bench" "loom-fixture" "loom-native-probe" "loom-death-probe" "debug-child" "debug-probe" "stack-child" "stack-probe" "hwbp-verify" "parley-echo" "parley-probe" "lsp-probe" "ambush-probe" "dap-probe" "cpubench" "fsbench" "net-echo" "netperf" "tlsperf" "sntp" "tls-smoke" "https" "curl" "wget" "httpd" "nettest" "weft-bench" "warp-prove" "haul" "kaua-term" "kaua-term-probe" "caps-probe" )
     local rs_release="$USR_RS_BUILD/$USR_RS_TARGET/release"
     for bin in "${usr_rs_bins[@]}"; do
         local src="$rs_release/$bin"
@@ -1827,6 +1827,25 @@ VIVEOF
 }
 VIVEOF
         echo "==> viv bundles: pheno bundle staged at $hb"
+        # Its twin without the grant of /net: for a machine that has no network, where
+        # what needs no socket is still to be seen. A copy, for a container writes in its rootfs.
+        cp -Rp "$hb" "$hb-offline"
+        cat > "$hb-offline/config.json" <<'VIVEOF'
+{
+    "ociVersion": "1.0.2",
+    "root": { "path": "rootfs", "readonly": false },
+    "process": {
+        "args": ["/bin/viv-pheno-probe", "linux-offline"],
+        "env": [],
+        "cwd": "/"
+    },
+    "annotations": {
+        "org.thylacine.phenotype": "linux",
+        "org.thylacine.sigpipe-selftest": "yes"
+    }
+}
+VIVEOF
+        echo "==> viv bundles: pheno-offline bundle staged at $hb-offline"
     else
         echo "==> viv bundles: viv-pheno-probe not built -- pheno bundle skipped" >&2
     fi
@@ -4110,13 +4129,17 @@ build_stratum_pool_fixture() {
         # within stratum-mkfs's parse_hex64 bound.
         mkfs_seed="0x$(od -An -N8 -tx8 /dev/urandom | tr -d ' \n')"
     fi
+    # A seed gives a pool its identity, so the system's disk has another one.
+    local seed_digits="${mkfs_seed#0[xX]}" system_seed
+    [[ "$seed_digits" =~ ^[0-9a-fA-F]{1,16}$ ]] || { echo "==> THYLACINE_MKFS_SEED=$mkfs_seed is no number of up to 16 hexadecimal digits" >&2; exit 2; }
+    system_seed="$(printf '0x%016x' $(( 16#$seed_digits ^ 1 )))"
     # The image's own choice, never the build machine's: mkfs's default asks the
     # processor it runs on, and the pool is read on another one.
     local mkfs_cipher="${THYLACINE_MKFS_CIPHER:-aegis256}"
     # A person's own has the one that the Mac app gives it (docs/SYSTEM-DISK-DESIGN.md 7.2).
     local own_cipher="$mkfs_cipher"
     [[ "$first_start" != ON ]] || own_cipher=xchacha20-siv
-    echo "==> stratum pool fixture: cipher=$own_cipher, seed=$mkfs_seed (set THYLACINE_MKFS_SEED=<hex64> to pin, THYLACINE_MKFS_PRESERVE=1 to reuse existing files)"
+    echo "==> stratum pool fixture: cipher=$own_cipher, seed=$mkfs_seed, the system disk's $system_seed (set THYLACINE_MKFS_SEED=<hex64> to pin, THYLACINE_MKFS_PRESERVE=1 to reuse existing files)"
 
     # Reproducible regenerate: blow away existing files so stratum-mkfs
     # doesn't reuse the previous keyfile (which would otherwise mismatch
@@ -4263,12 +4286,12 @@ build_stratum_pool_fixture() {
     echo "==> generating stratum pool fixture ($pool_img, system.key, size=$pool_size)"
     # Two pools with a key each: the system's is the same for everybody, the other one is to become its owner's.
     make_pool() {
-        "$mkfs_bin" "$1" --size "$2" --keyfile "$3" --seed "$mkfs_seed" --cipher "$4" \
+        "$mkfs_bin" "$1" --size "$2" --keyfile "$3" --cipher "$4" --seed "$5" \
             --root-uid "$bake_owner" --root-gid "$bake_owner" > "$fixtures/mkfs.log" 2>&1 && [[ -f "$1" && -f "$3" ]] \
             || { echo "==> stratum-mkfs made no ${1##*/} with its key:" >&2; cat "$fixtures/mkfs.log" >&2; return 1; }
     }
-    make_pool "$pool_img" "$pool_size" "$keyfile" "$own_cipher" || exit 2
-    make_pool "$system_img" "$system_size" "$system_key" "$mkfs_cipher" || exit 2
+    make_pool "$pool_img" "$pool_size" "$keyfile" "$own_cipher" "$mkfs_seed" || exit 2
+    make_pool "$system_img" "$system_size" "$system_key" "$mkfs_cipher" "$system_seed" || exit 2
     echo "==> stratum pool fixture: $(wc -c < "$system_img" | tr -d ' ') bytes ($system_img, size=$system_size)"
     echo "==> stratum pool fixture: $(wc -c < "$pool_img" | tr -d ' ') bytes ($pool_img), $(wc -c < "$keyfile" | tr -d ' ') bytes ($keyfile)"
     ledger "pool.img + system.key: REGENERATED (fresh random key, seed=$mkfs_seed, cipher=$own_cipher, the system disk's $mkfs_cipher) -- the ramfs MUST be re-baked so /bin/system.key matches"

@@ -30,7 +30,7 @@
 #include "../../arch/arm64/timer.h"
 #include "../../arch/arm64/uaccess.h"
 
-#define SJ_BUDGET_NS (6ull * 1000ull * 1000ull * 1000ull)
+#define SJ_BUDGET_NS TEST_FAR_NS
 #define SJ_NOBODY    0x7ffffff0u
 
 // Each test is a Proc of its own, because it needs a session of its own. The first check
@@ -62,13 +62,13 @@ static bool sj_corpse(int pid) {
     proc_birth_hold_release_locked(c);
     proc_debug_resume(c);
     proc_table_lock_release(s);
-    u64 end = timer_now_ns() + SJ_BUDGET_NS;
+    struct test_limit end = test_limit(SJ_BUDGET_NS);
     for (;;) {
         s = proc_table_lock_acquire();
         bool ended = c->state == PROC_STATE_ZOMBIE;
         proc_table_lock_release(s);
         if (ended) return true;
-        if (timer_now_ns() >= end) return false;
+        if (!test_limit_left(&end)) return false;
         sched();
     }
 }
@@ -91,8 +91,8 @@ static bool sj_in(int pid, u32 pgid, u32 sid) {
 }
 // A session is not in the birth record: the child starts it, in the first steps it takes.
 static bool sj_leads_a_session(int pid) {
-    u64 end = timer_now_ns() + SJ_BUDGET_NS;
-    while (pid > 0 && proc_getsid(current_thread()->proc, pid) != pid && timer_now_ns() < end) sched();
+    struct test_limit end = test_limit(SJ_BUDGET_NS);
+    while (pid > 0 && proc_getsid(current_thread()->proc, pid) != pid && test_limit_left(&end)) sched();
     return sj_in(pid, (u32)pid, (u32)pid);
 }
 static bool sj_childless(void) {
@@ -274,9 +274,9 @@ static void ls_live(int who) {
     g_ls[who].sid = self->sid;
     g_ls[who].login_sid = self->login_sid;
     __atomic_or_fetch(&g_ls_up, 1u << who, __ATOMIC_ACQ_REL);
-    const u64 end = timer_now_ns() + SJ_BUDGET_NS;
+    struct test_limit end = test_limit(SJ_BUDGET_NS);
     bool told = false;
-    while (!told && !__atomic_load_n(&g_ls_over, __ATOMIC_ACQUIRE) && timer_now_ns() < end) {
+    while (!told && !__atomic_load_n(&g_ls_over, __ATOMIC_ACQUIRE) && test_limit_left(&end)) {
         told = __atomic_load_n(&self->group_exit_msg, __ATOMIC_ACQUIRE) != NULL;
         if (!told) sched();
     }
@@ -284,8 +284,8 @@ static void ls_live(int who) {
     exits("ok");
 }
 static bool ls_wait(const u32 *word, u32 want) {
-    const u64 end = timer_now_ns() + SJ_BUDGET_NS / 2;
-    while ((__atomic_load_n(word, __ATOMIC_ACQUIRE) & want) != want && timer_now_ns() < end) sched();
+    struct test_limit end = test_limit(SJ_BUDGET_NS / 2);
+    while ((__atomic_load_n(word, __ATOMIC_ACQUIRE) & want) != want && test_limit_left(&end)) sched();
     return (__atomic_load_n(word, __ATOMIC_ACQUIRE) & want) == want;
 }
 static void ls_member(void *arg) { (void)arg; ls_live(LS_MEMBER); }
@@ -351,8 +351,8 @@ void test_spawn_job_a_login_ends_all(void) {
     bool reaped = true;
     for (int i = 0; i < LS_N; i++)
         reaped = g_ls[i].pid > 0 && wait_pid_for(g_ls[i].pid, 0, &st) == g_ls[i].pid && reaped;
-    const u64 end = timer_now_ns() + SJ_BUDGET_NS / 2;
-    while (!reaped && timer_now_ns() < end && wait_pid_for(-1, WAIT_WNOHANG, &st) >= 0) sched();
+    struct test_limit end = test_limit(SJ_BUDGET_NS / 2);
+    while (!reaped && test_limit_left(&end) && wait_pid_for(-1, WAIT_WNOHANG, &st) >= 0) sched();
 
     TEST_ASSERT(!g_sj_why, g_sj_why);
     TEST_ASSERT(other > 0 && logout, "a login's session began and ended");

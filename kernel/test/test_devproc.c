@@ -506,8 +506,8 @@ void test_proc_cpu_ns_survives_thread_free(void) {
     TEST_ASSERT(w != NULL, "worker created");
     w->cpu_pinned = true;   // run here, charged here: no peer's idle steals it
     ready(w);
-    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (!__atomic_load_n(&g_cnf_exited, __ATOMIC_ACQUIRE) && timer_now_ns() < dl) sched();
+    struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+    while (!__atomic_load_n(&g_cnf_exited, __ATOMIC_ACQUIRE) && test_limit_left(&dl)) sched();
     TEST_ASSERT(__atomic_load_n(&g_cnf_exited, __ATOMIC_ACQUIRE), "the worker ran to its exit");
     u64 ran = __atomic_load_n(&w->run_ns, __ATOMIC_RELAXED);
     TEST_ASSERT(ran > 0, "the worker was charged for its 3 ms");
@@ -4738,8 +4738,8 @@ void test_devproc_zombie_records_departure(void) {
     long holder_maps = -2;
     char buf[256];
     if (pid > 0) {
-        u64 deadline = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-        while (timer_now_ns() < deadline) {
+        struct test_limit deadline = test_limit(TEST_YIELD_BUDGET_NS);
+        while (test_limit_left(&deadline)) {
             struct Proc *q = proc_find_by_pid(pid);
             if (q && __atomic_load_n(&q->state, __ATOMIC_ACQUIRE) == PROC_STATE_ZOMBIE) {
                 zombie = true;

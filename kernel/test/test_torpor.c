@@ -199,9 +199,9 @@ static bool tq_done(u32 i) { return __atomic_load_n(&g_tq_done[i], __ATOMIC_ACQU
 // Thread `i` sleeps in its wait, which it registered for first. It may run on a peer
 // CPU, so one sched() here does not show that it ran.
 static bool tq_asleep(struct Proc *p, u32 i) {
-    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+    struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
     while (!test_thread_sleeping(p, g_tq_tid[i]) && test_proc_holds_tid(p, g_tq_tid[i]) &&
-           timer_now_ns() < dl)
+           test_limit_left(&dl))
         sched();
     return test_thread_sleeping(p, g_tq_tid[i]);
 }
@@ -212,8 +212,8 @@ static bool tq_start(struct Proc *p, u32 i) {
 }
 
 static bool tq_finished(u32 i) {
-    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (!tq_done(i) && timer_now_ns() < dl) sched();
+    struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+    while (!tq_done(i) && test_limit_left(&dl)) sched();
     return tq_done(i);
 }
 
@@ -295,8 +295,8 @@ void test_torpor_wake_two_waiters_count_bound(void) {
     slept = made1 && tq_asleep(p, 1) && slept;
 
     s64 wake1 = sys_torpor_wake_for_proc(p, g_tq_va, 1);
-    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (!tq_done(0) && !tq_done(1) && timer_now_ns() < dl) sched();
+    struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+    while (!tq_done(0) && !tq_done(1) && test_limit_left(&dl)) sched();
     bool one    = tq_done(0) != tq_done(1);
     bool stands = test_thread_sleeping(p, g_tq_tid[0]) != test_thread_sleeping(p, g_tq_tid[1]);
 
@@ -485,8 +485,8 @@ void test_torpor_wake_counts_only_a_sleeper(void) {
     // Every step from here is bounded and only recorded. The child and the sharer are
     // released below whatever happened, so the asserts come after that.
     struct Proc *stopped = NULL;
-    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (!(stopped = __atomic_load_n(&g_tqs_proc, __ATOMIC_ACQUIRE)) && timer_now_ns() < dl)
+    struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+    while (!(stopped = __atomic_load_n(&g_tqs_proc, __ATOMIC_ACQUIRE)) && test_limit_left(&dl))
         sched();
     struct Thread *th = NULL;
     int stid = 0;
@@ -497,13 +497,13 @@ void test_torpor_wake_counts_only_a_sleeper(void) {
         proc_threads_unlock(stopped, ts);
     }
     bool slept = false;
-    dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (th && !(slept = test_thread_sleeping(stopped, stid)) && timer_now_ns() < dl) sched();
+    dl = test_limit(TEST_YIELD_BUDGET_NS);
+    while (th && !(slept = test_thread_sleeping(stopped, stid)) && test_limit_left(&dl)) sched();
 
     int fan = slept ? proc_job_stop_pgrp((u32)pid) : -1;
     bool parked = false;
-    dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (fan == 1 && !parked && timer_now_ns() < dl) {
+    dl = test_limit(TEST_YIELD_BUDGET_NS);
+    while (fan == 1 && !parked && test_limit_left(&dl)) {
         irq_state_t ws = spin_lock_irqsave(&th->wait_lock);
         parked = th->rendez_blocked_on == &th->debug_rendez;
         spin_unlock_irqrestore(&th->wait_lock, ws);
@@ -524,8 +524,8 @@ void test_torpor_wake_counts_only_a_sleeper(void) {
 
     int cont = fan == 1 ? proc_job_cont_pgrp((u32)pid) : -1;
     if (stopped) (void)sys_torpor_wake_for_proc(stopped, g_tqs_va, (u32)~0u);
-    dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (!__atomic_load_n(&g_tqs_done, __ATOMIC_ACQUIRE) && timer_now_ns() < dl) sched();
+    dl = test_limit(TEST_YIELD_BUDGET_NS);
+    while (!__atomic_load_n(&g_tqs_done, __ATOMIC_ACQUIRE) && test_limit_left(&dl)) sched();
     s64 stopped_rc = g_tqs_rc;
     int st = -42;
     int reaped = wait_pid_for(pid, 0, &st);
@@ -585,8 +585,8 @@ void test_torpor_record_outlives_the_wake(void) {
         ready_on(peer, w);
         (void)gic_send_ipi(peer, IPI_RESCHED);
         // No sched() here: a yield onto an empty tree could steal the wake back.
-        u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-        while (!(stalled = torpor_wake_stalled_for_test()) && timer_now_ns() < dl)
+        struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+        while (!(stalled = torpor_wake_stalled_for_test()) && test_limit_left(&dl))
             __asm__ __volatile__("yield" ::: "memory");
     }
 
@@ -604,17 +604,17 @@ void test_torpor_record_outlives_the_wake(void) {
     // The wake queued it on this CPU, so this yield runs it, unless an idle peer took it
     // first; either way not on the waker's CPU, which is all it needs. Done is read
     // before the stall: done, with the stall still standing, means it left under the hold.
-    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+    struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
     while (torpor_held_spins_for_test() == spins_before && !tq_done(0) &&
-           torpor_wake_stalled_for_test() && timer_now_ns() < dl)
+           torpor_wake_stalled_for_test() && test_limit_left(&dl))
         sched();
     bool spun = torpor_held_spins_for_test() != spins_before;
     bool left_in_hold = tq_done(0) && torpor_wake_stalled_for_test();
 
     torpor_stall_wakes_for_test(false);
     bool finished = tq_finished(0);
-    dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (g_tqw_woken == (s64)-999 && timer_now_ns() < dl) sched();
+    dl = test_limit(TEST_YIELD_BUDGET_NS);
+    while (g_tqw_woken == (s64)-999 && test_limit_left(&dl)) sched();
     s64 woken = g_tqw_woken, rc = g_tq_rc[0];
 
     (void)sys_torpor_wake_for_proc(p, g_tq_va, (u32)~0u);
@@ -647,8 +647,8 @@ static volatile bool g_tqc_exited;
 static struct Proc  *g_tqc_proc;
 
 static void tqc_entry(void) {
-    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (!torpor_cond_stalled_for_test() && timer_now_ns() < dl)
+    struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+    while (!torpor_cond_stalled_for_test() && test_limit_left(&dl))
         __asm__ __volatile__("yield" ::: "memory");
     g_tqc_woken = sys_torpor_wake_for_proc(g_tqc_proc, g_tq_va, 1);
     test_thread_park_terminal(&g_tqc_exited);
@@ -665,7 +665,7 @@ void test_torpor_mark_takes_the_rendez_lock(void) {
     TEST_ASSERT(r > 0, "burrow_attach failed");
     // Past a yield budget, so a stranded waiter reads as not finished, and short enough
     // that it then leaves on its own deadline: a wake can no longer find it.
-    tq_reset((u64)r, 3ll * 1000000ll);
+    tq_reset((u64)r, (s64)(TEST_FAR_NS / 1000u));
     g_tqc_proc = p; g_tqc_woken = (s64)-999; g_tqc_exited = false;
 
     struct Thread *w = thread_create(p, tqc_entry);
@@ -679,12 +679,12 @@ void test_torpor_mark_takes_the_rendez_lock(void) {
     if (g_tq_t[0]) ready(g_tq_t[0]);
     bool finished = tq_finished(0);
 
-    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (g_tqc_woken == (s64)-999 && timer_now_ns() < dl) sched();
+    struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+    while (g_tqc_woken == (s64)-999 && test_limit_left(&dl)) sched();
     s64 woken = g_tqc_woken, rc = g_tq_rc[0];
 
-    dl = timer_now_ns() + 4000000000ull;
-    while (!tq_done(0) && timer_now_ns() < dl) sched();
+    dl = test_limit(TEST_FAR_NS + TEST_YIELD_BUDGET_NS);
+    while (!tq_done(0) && test_limit_left(&dl)) sched();
     if (w) test_thread_join_last(p, &g_tqc_exited);
     if (g_tq_t[0]) test_thread_join_last(p, &g_tq_exited[0]);
     test_proc_free_drained(p);
@@ -735,7 +735,7 @@ static void tr_entry(void) {
     struct Proc *p = current_thread()->proc;
     torpor_after_prefault_for_test(tr_replace, p);
     for (int i = 0; i < 2; i++) {
-        g_tr_rc[i] = sys_torpor_wait_for_proc(p, g_tq_va, 0, 1000000);
+        g_tr_rc[i] = sys_torpor_wait_for_proc(p, g_tq_va, 0, (s64)(TEST_FAR_NS / 1000u));
         g_tr_reads_at[i] = g_tr_reads;
     }
     __atomic_store_n(&g_tq_done[0], 1u, __ATOMIC_RELEASE);
@@ -757,7 +757,7 @@ void test_torpor_word_replaced_under_the_wait(void) {
     g_tr_map_rc = -999;
     g_tr_rc[0] = g_tr_rc[1] = (s64)-999;
     g_tr_reads_at[0] = g_tr_reads_at[1] = -1;
-    tq_reset((u64)r, 1000000);
+    tq_reset((u64)r, (s64)(TEST_FAR_NS / 1000u));
 
     struct Thread *waiter = thread_create(p, tr_entry);
     if (waiter) ready(waiter);

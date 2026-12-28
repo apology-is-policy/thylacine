@@ -432,8 +432,8 @@ static bool nw_start(struct nw_run *r, struct Proc *p) {
 // Runs the thread until it blocks or is done. Which of them a caller expected is the
 // caller's to read off g_nw_done.
 static bool nw_until_blocked(struct nw_run *r) {
-    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (timer_now_ns() < dl) {
+    struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+    while (test_limit_left(&dl)) {
         if (g_nw_done) return false;
         if (test_thread_sleeping(r->p, r->tid)) return true;
         sched();
@@ -442,8 +442,8 @@ static bool nw_until_blocked(struct nw_run *r) {
 }
 
 static bool nw_until_done(void) {
-    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (!g_nw_done && timer_now_ns() < dl) sched();
+    struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+    while (!g_nw_done && test_limit_left(&dl)) sched();
     return g_nw_done != 0;
 }
 
@@ -1020,8 +1020,8 @@ static void nw_open_window(struct Proc *q, bool posted) {
 }
 
 static bool nw_view_until(struct nw_run *r, bool stopped) {
-    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (timer_now_ns() < dl && !g_nw_done) {
+    struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+    while (test_limit_left(&dl) && !g_nw_done) {
         struct test_thread_view v = test_thread_view(r->p, r->tid);
         if (v.present && v.state == THREAD_SLEEPING && v.on_debug_rendez == stopped &&
             (stopped || v.blocked_on))

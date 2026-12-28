@@ -3297,7 +3297,7 @@ void test_dev9p_poll_death_in_the_settle(void) {
 static void np_poll_entry(void) {
     struct pollfd pfd = { .fd = g_np_poll_fd, .events = POLLIN, .revents = 0 };
     u64 t0 = timer_now_ns();
-    s64 r = sys_poll_for_proc(g_np_poll_proc, &pfd, 1, 2000);
+    s64 r = sys_poll_for_proc(g_np_poll_proc, &pfd, 1, TEST_FAR_MS);
     g_np_poll_took    = timer_now_ns() - t0;
     g_np_poll_revents = pfd.revents;
     __atomic_store_n(&g_np_poll_result, r, __ATOMIC_RELEASE);
@@ -3322,7 +3322,7 @@ void test_dev9p_poll_arm_wakes_the_parked_poller(void) {
 
     TEST_EXPECT_EQ(g_np_poll_result, 1L, "the woken poller reports the socket ready");
     TEST_EXPECT_EQ((s64)g_np_poll_revents, (s64)POLLIN, "revents POLLIN");
-    TEST_ASSERT(g_np_poll_took < 1000ull * 1000ull * 1000ull,
+    TEST_ASSERT(g_np_poll_took < TEST_YIELD_BUDGET_NS,
                 "woken by the arm, not by the deadline");
     TEST_EXPECT_EQ((u64)g_np_snaps, (u64)2, "the verdict came from a fresh snapshot");
     np_teardown(f);
@@ -3344,7 +3344,7 @@ void test_dev9p_poll_retry_timer_is_a_wake(void) {
     u64 retries0 = poll_total_arm_retries();
     u64 fs0      = poll_total_snap_failsafes();
     struct pollfd pfd = { .fd = f->fd, .events = POLLIN, .revents = 0 };
-    s64 r = sys_poll_for_proc(f->proc, &pfd, 1, 10000);
+    s64 r = sys_poll_for_proc(f->proc, &pfd, 1, TEST_FAR_MS);
     TEST_EXPECT_EQ(r, 1L, "the retry woke a pass that found the socket ready");
     TEST_EXPECT_EQ((s64)pfd.revents, (s64)POLLIN, "revents POLLIN");
     TEST_EXPECT_EQ((u64)g_np_snaps, (u64)5, "four looks found nothing, the fifth the socket");
