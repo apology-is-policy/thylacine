@@ -328,6 +328,7 @@ bool uart_selftest_tx_bounded(void) {
 #endif // KERNEL_TESTS
 
 static void uart_tx_init(void);
+static void uart_rx_drain_locked(void);
 
 // A-4c-1: enable the PL011 RX path. QEMU's virt PL011 comes up in its reset
 // state (CR=0x300: TXE|RXE set, UARTEN clear) and is lenient about TX without
@@ -341,9 +342,15 @@ void uart_rx_init(void) {
     uintptr_t base = pl011_base;
     uint32_t cr = mmio_read32(base, PL011_CR);
     mmio_write32(base, PL011_CR, cr | PL011_CR_UARTEN | PL011_CR_RXE);
-    mmio_write32(base, PL011_ICR, PL011_ICR_RXIC | PL011_ICR_RTIC);
     uart_imsc_update(PL011_IMSC_RXIM | PL011_IMSC_RTIM, 0u);
     uart_tx_init();   // #75 / P1-F: same bring-up covers the TX direction
+    // The receive interrupt is raised as the FIFO reaches its level, and QEMU's receives
+    // whether it is on or not. A byte from before this left it there with nothing to raise it
+    // again: one key pressed during the boot, and the console heard nothing any more, the
+    // break of the secure attention included. So it is emptied once, behind the unmask.
+    irq_state_t s = spin_lock_irqsave(&g_uart_rx_lock);
+    uart_rx_drain_locked();
+    spin_unlock_irqrestore(&g_uart_rx_lock, s);
 }
 
 #ifdef KERNEL_TESTS

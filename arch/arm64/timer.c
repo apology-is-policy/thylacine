@@ -428,8 +428,7 @@ void timer_busy_wait_ticks(u64 n) {
 #define CNTKCTL_EL0VCTEN  (1ull << 1)
 
 void timer_enable_el0_counter_access(void) {
-    u64 v;
-    __asm__ __volatile__("mrs %0, cntkctl_el1" : "=r"(v));
-    v |= CNTKCTL_EL0PCTEN | CNTKCTL_EL0VCTEN;
-    __asm__ __volatile__("msr cntkctl_el1, %0\nisb\n" :: "r"(v));
+    // Written whole: its reset value is unknown, and EL0VTEN (bit 8) left in it gives every
+    // program the timer that is this CPU's tick.
+    __asm__ __volatile__("msr cntkctl_el1, %0\nisb\n" :: "r"(CNTKCTL_EL0PCTEN | CNTKCTL_EL0VCTEN));
 }
