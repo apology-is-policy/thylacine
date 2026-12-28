@@ -3714,10 +3714,10 @@ static int dev9p_lock_flush_job_run(struct p9_close_job *job,
         rc = wb_flush_locked(p, c->qid.path);
     wb_release_dead_locked(p);       // a no-op while the anchor stands
     bool gone = p->wb_len == 0 && p->wb_flushers == 0;
+    // The run has landed or is lost: a closer takes no note, does not die, and waits
+    // for no room (p9_attached_closes_owed). So none stands that the ager has to hear of.
     p->wb_aging = false;
-    if (!gone) p->wb_since = timer_now_ns();  // one that stands still is tried again, a second on
     spin_unlock(&p->wb_lock);
-    if (!gone) wb_ager_arm();
     if (!j->release_locks) return rc;
     // Past the last close nothing stages again, so with its run gone the open
     // leaves the registry now, not at its last reference (12.6): another open

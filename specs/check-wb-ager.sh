@@ -14,7 +14,6 @@ trap 'rm -rf "$TMP"' EXIT
 ALL="wb_ager:clean:26256
 wb_ager_buggy_clear_late:NoneForgotten
 wb_ager_buggy_arm_early:NoneForgotten
-wb_ager_buggy_job_silent:NoneForgotten
 wb_ager_buggy_refused_marked:NoneForgotten
 wb_ager_buggy_young_ignored:NoneForgotten"
 export JAVA_OPTS="${JAVA_OPTS:--Xmx900m}"

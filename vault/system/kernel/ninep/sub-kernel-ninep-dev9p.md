@@ -808,7 +808,8 @@ clears `g_wb_armed` before `wb_sweep` walks the holders' registry, so of a run a
 other (`specs/wb_ager.tla`, `NoneForgotten`). It never waits for a server: a run that is due goes to
 its session's closer as the job that a lock's release uses (`dev9p_lock_flush_queue`, without the
 release), with a reference on the holder's Spoor, and `wb_aging` keeps a second one from being queued
-while that stands. A job that finds its run still standing afterwards gives it a new second. A refusal
+while that stands. On a closer a flush ends its run, landed or refused (it takes no note, does not die,
+and `p9_attached_closes_owed` gives it nothing to wait for), so a job has nothing to arm the ager for. A refusal
 latches on the holder and in the client's record as every flush's does. Tests:
 `p9_closer.an_old_run_lands`, `.an_old_run_is_queued_once`; `ls-power-cut` in a guest.
 

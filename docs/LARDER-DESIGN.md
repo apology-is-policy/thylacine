@@ -1227,8 +1227,8 @@ see them. Linux's client, whose `cache=loose` 12.1 follows, hands such pages to 
   holder's Spoor (`spoor_tryref`, as a leg takes it). It never waits for a server itself, so a server that does not answer keeps
   its own session's closer and nobody else's runs.
 - **Armed once.** A stager arms the ager when it finds it unarmed, after its run is visible; the ager disarms before it looks. One of the two sees the other
-  (I-9; `specs/wb_ager.tla`: while the ager sleeps without an end, each held run has a job on its way). A flush that leaves its run standing arms it again, and
-  the run's second begins anew: it is tried once a second, and not as fast as the server refuses.
+  (I-9; `specs/wb_ager.tla`: while the ager sleeps without an end, each held run has a job on its way). A job leaves no run
+  standing that it would have to be told of: on a closer a flush ends its run, landed or refused, and a refused one is lost and said so, as ever.
 - **What it costs.** A file written and closed within a second, which is nearly all of 12's mix, never meets it. A slow writer sends one
   Twrite a second instead of none. Appends made while the flush is in the air go through (12.2), at most once a second for a file.
 - **Off** with `thylacine.commit-interval=0` (POWER-DESIGN 10): the shutdown's test has to find such bytes still in the kernel. The kernel reads that word

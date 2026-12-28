@@ -5049,6 +5049,6 @@ flushed a second after its first byte. That thread sleeps without an end while n
 | `HolderFlush` | any other flush of the run (`wb_flush_locked`) |
 | `Clear`, `Look`, `Looked`, `Wake` | `dev9p_wb_ager_main`: the flag down, `wb_sweep` over the holders' registry, `tsleep` to the time it found or `sleep` until armed |
 | `LookQueue`, `LookRefused` | `wb_sweep`: `wb_aging` up and `dev9p_lock_flush_queue`; its refusal takes the mark down and looks again a second later |
-| `JobLands`, `JobStands`, `JobArm` | `dev9p_lock_flush_job_run`: the flush, `wb_aging` down, a new `wb_since` for a run that stands, `wb_ager_arm` behind the unlock |
+| `Job` | `dev9p_lock_flush_job_run`: the flush and `wb_aging` down, in one hold of `wb_lock` at its end. A closer's flush ends its run, landed or lost |
 
-Gate: `specs/check-wb-ager.sh`. Clean count: 26,256 distinct. The five buggy cfgs each fire `NoneForgotten`.
+Gate: `specs/check-wb-ager.sh`. Clean count: 26,256 distinct. The four buggy cfgs each fire `NoneForgotten`.
