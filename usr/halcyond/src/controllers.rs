@@ -697,7 +697,7 @@ mod tests {
             ..other
         };
         let taken = c.prepare_own(4, 5, second, 3);
-        assert!(taken.is_ok(), "another process is refused");
+        assert_eq!(taken.as_ref().err(), None, "another process is refused");
         let q = taken.unwrap();
         c.finish(q, second, Ok(reply(q)), |_| {}).unwrap();
         assert_ne!(q.binding, r.binding);
