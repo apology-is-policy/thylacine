@@ -9,6 +9,8 @@ code:
   - tools/host-tests/joey-owner.c
   - tools/test-joey-sessions.py
   - tools/host-tests/joey-sessions.c
+  - tools/test-joey-disks.py
+  - tools/host-tests/joey-disks.c
   - tools/test-joey-sysdisk.py
   - tools/host-tests/joey-sysdisk.c
   - tools/test-joey-warden.py
@@ -20,7 +22,7 @@ locks: []
 abis: []
 design: ["docs/reference/86-pouch-stratumd-boot.md (the 16c design section)"]
 created: 2026-08-02
-updated: 2026-12-27
+updated: 2026-12-28
 ---
 ## Session factory handoff
 
@@ -352,10 +354,26 @@ console only if the boot ends while joey still owns the console: the settle
 
 **The system's files come from a second stratumd, when the initrd says that there is one.**
 `/bin/system-disk.version` is that word (`sysdisk_wanted`; `docs/SYSTEM-DISK-DESIGN.md`). joey takes the
-slots of both disks from the command line, `thylacine.pool-disk` and `thylacine.system-disk`, starts
-`stratumd /dev/virtio-blk/<slot> --listen /srv/system-fs --keyfile /bin/system-disk.key --read-only` beside
-the pool's, and each has a drainer of its own (`struct sd_daemon`). Without the pool's word it starts
+slots of both disks from the command line, `thylacine.pool-disk` and `thylacine.system-disk` (`disks_find`), and starts
+`stratumd /dev/virtio-blk/<slot> --listen /srv/system-fs --keyfile /bin/system-disk.key --read-only`. When that
+disk has been compared with the initrd (below) the pool's stratumd is started, and not before: it writes to its pool
+as soon as it has it. Each has a drainer of its own (`struct sd_daemon`). Without the pool's word joey starts
 neither: the driver's search for a pool could end at the system's disk and take it from its server.
+
+All of that up to the pool's stratumd is `disks_start`, which `tools/test-joey-disks.py` cuts out and runs with a made-up attach and comparison.
+A word that names no place (`3x`, `sd/3`, nothing behind the sign) ends the start on every image: taken for a missing one, it would let the
+driver search from the highest slot down and serve what it finds for writing.
+
+**On a card both disks lie behind one program** (`docs/BOARD-STORAGE-DESIGN.md`), and the words are
+`thylacine.system-disk=card/2 thylacine.pool-disk=card/3`: these two places and no others, both words, in an image that has the system's
+disk. Anything else ends the start with a sentence, a word like `card/x` too, which is never taken for a missing one.
+`bootarg_after` finds only whole words, between the same blanks as the Warden's, which reads the line too and starts the card's server; a disk
+that is named twice ends the start (`BOOTARG_TWICE`), two slots as well. A name that does not end in `=`, a lever of the probes
+(`bootarg_has`), is a word of its own or it is not there; twice is there.
+`card_open` connects to `/srv/card` once, opens `2` for reading alone and `3` for both, and drops the connection. `sd_start` then
+gives a stratumd its one file as descriptor 3 (`--device-fd 3`), without `CAP_HW_CREATE`, and closes joey's own. The mount of the card is
+not LOOSE, and its server keeps the kernel from caching it. `tools/test-joey-disks.py` runs these functions over a made-up card server and a
+made-up spawn: what is said, and what each stratumd is born with. In a guest the card's half has not run yet.
 
 What goes where is found out on the two bare trees, before the pivot and before the first mount: a walk
 through the namespace would cross into what is mounted by then. `sysdisk_plan` starts from the system's top
@@ -748,7 +766,7 @@ X-search.
 
 The capability grant is where the hardware-authority chain starts: joey
 holds `CAP_HW_CREATE` and confers it on its two file servers and the warden. A file server can claim the
-one page that its disk's slot is in. `CAP_CSPRNG_READ`
+one page that its disk's slot is in. One whose disk is on a card gets none of it, only the open file. `CAP_CSPRNG_READ`
 is needed because libsodium's `sodium_init` reaches `getrandom` before the
 mount can proceed.
 

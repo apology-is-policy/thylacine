@@ -1,0 +1,174 @@
+// What the program is told, and how it talks: everything of it that makes no system call.
+
+use core::cell::UnsafeCell;
+use core::fmt::{self, Write};
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::{Disks, Hangup, Server, MOST};
+
+/// The rate of the controller's input clock, out of the two words that stand behind the grant. Whoever starts
+/// the program has asked the board for both. A slot at 1.8 V cannot be served: the card in it stays there
+/// until its power goes.
+pub fn input_hz(words: &[Option<&str>]) -> Result<u32, &'static str> {
+    let [Some(rate), Some(volts)] = words else {
+        return Err("it wants the rate of the controller's clock and the voltage of its lines, and nothing else");
+    };
+    if *volts != "emmc2-io-mv=3300" {
+        return Err("the card's lines are not known to be at 3.3 V: the machine has to be switched off and on");
+    }
+    let bad = "the rate of the controller's clock is not one";
+    let digits = rate.strip_prefix("emmc2-hz=").ok_or(bad)?;
+    if digits.starts_with('0') || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return Err(bad);
+    }
+    digits.parse().ok().filter(|hz| (200_000..=818_400_000).contains(hz)).ok_or(bad)
+}
+
+/// The client's end: bytes both ways, as many at a time as it likes.
+pub trait Line {
+    /// Waits for some. 0 when there will be no more.
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()>;
+    fn write(&mut self, buf: &[u8]) -> Result<usize, ()>;
+}
+
+/// Why there is nobody to serve any more.
+#[derive(Debug, PartialEq, Eq)]
+pub enum End {
+    /// The client has let go.
+    Closed,
+    Broken(&'static str),
+}
+
+/// Answers the client until it goes, one request after the other. `after` is called when an answer is out, for what
+/// is to be said about it.
+pub fn talk<D: Disks>(server: &mut Server<D>, line: &mut impl Line, asked: &mut [u8; MOST], answer: &mut [u8; MOST], mut after: impl FnMut(&mut D)) -> End {
+    let mut have = 0;
+    loop {
+        // There is room: a message that is not whole is shorter than the longest.
+        match line.read(&mut asked[have..]) {
+            Ok(0) if have == 0 => return End::Closed,
+            Ok(0) => return End::Broken("the client went in the middle of a message"),
+            Ok(n) => have += n,
+            Err(()) => return End::Broken("the client cannot be read"),
+        }
+        let mut at = 0;
+        loop {
+            let size = match server.frame(&asked[at..have]) {
+                Ok(Some(size)) if size <= have - at => size,
+                Ok(_) => break,
+                Err(Hangup(why)) => return End::Broken(why),
+            };
+            let mut left = match server.answer(&asked[at..at + size], answer) {
+                Ok(n) => &answer[..n],
+                Err(Hangup(why)) => return End::Broken(why),
+            };
+            while !left.is_empty() {
+                match line.write(left) {
+                    Ok(n) if n > 0 => left = &left[n.min(left.len())..],
+                    _ => return End::Broken("the client does not take its answer"),
+                }
+            }
+            after(server.disks());
+            at += size;
+        }
+        asked.copy_within(at..have, 0);
+        have -= at;
+    }
+}
+
+/// A line for the console, made without the heap. What does not fit is cut.
+pub struct Text {
+    at: usize,
+    buf: [u8; 240],
+}
+
+impl Text {
+    const EMPTY: Text = Text { at: 0, buf: [0; 240] };
+
+    pub fn line(what: fmt::Arguments) -> Text {
+        let mut t = Text::EMPTY;
+        let _ = write!(t, "cardfs: {what}");
+        t.buf[t.at] = b'\n';
+        t.at += 1;
+        t
+    }
+
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.at]).unwrap_or("")
+    }
+}
+
+impl fmt::Write for Text {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for c in s.chars().filter(|c| c.is_ascii()) {
+            if self.at < self.buf.len() - 1 {
+                self.buf[self.at] = c as u8;
+                self.at += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// So many sentences while it serves, and then no more: a card that is gone fails every request.
+pub const SENTENCES: usize = 32;
+
+/// What there is to say once both disks hang on this program. The console may take no line for as long as somebody
+/// has a trusted panel open, and the disks must not wait for that. So the server leaves its sentences here, and a
+/// thread that serves nobody says them. Each has a place of its own, and there is one more for the end.
+pub struct Said {
+    texts: [UnsafeCell<Text>; SENTENCES + 1],
+    left: AtomicUsize,
+}
+
+// SAFETY: a place is written by the one Pen before `left` counts it, and only read from then on.
+unsafe impl Sync for Said {}
+
+impl Said {
+    pub const fn new() -> Said {
+        Said { texts: [const { UnsafeCell::new(Text::EMPTY) }; SENTENCES + 1], left: AtomicUsize::new(0) }
+    }
+
+    pub fn split(&mut self) -> (Pen<'_>, Reader<'_>) {
+        (Pen(self), Reader(self))
+    }
+}
+
+impl Default for Said {
+    fn default() -> Said {
+        Said::new()
+    }
+}
+
+/// There is one for each `Said`, for `split` borrows it whole.
+pub struct Pen<'a>(&'a Said);
+
+impl Pen<'_> {
+    /// Whether there was a place for it.
+    pub fn leave(&mut self, what: fmt::Arguments) -> bool {
+        let n = self.0.left.load(Ordering::Relaxed);
+        n < SENTENCES && self.put(n, format_args!("{what}{}", if n == SENTENCES - 1 { " (no more of these are told)" } else { "" }))
+    }
+
+    /// The last one, which always has a place.
+    pub fn end(mut self, what: fmt::Arguments) {
+        let n = self.0.left.load(Ordering::Relaxed);
+        self.put(n, what);
+    }
+
+    fn put(&mut self, n: usize, what: fmt::Arguments) -> bool {
+        // SAFETY: the one Pen, and nobody reads a place that is not counted yet.
+        unsafe { *self.0.texts[n].get() = Text::line(what) };
+        self.0.left.store(n + 1, Ordering::Release);
+        true
+    }
+}
+
+pub struct Reader<'a>(&'a Said);
+
+impl Reader<'_> {
+    pub fn get(&self, i: usize) -> Option<&str> {
+        // SAFETY: it is counted, so it is written and stays.
+        (i < self.0.left.load(Ordering::Acquire)).then(|| unsafe { (*self.0.texts[i].get()).as_str() })
+    }
+}
