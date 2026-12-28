@@ -193,3 +193,46 @@ Only the board shows: real cards and their timing, the caches, the power, and wh
   Refused with it: the driver inside stratumd.
 - Vote 42: when the card's server dies, the machine says so and wants a restart (section 6), until a later design does better. Refused: to design
   the recovery first.
+
+## 11. Who vouches for the slot (draft, 2026-12-28; with Astra, #bare-metal 1214 to 1220)
+
+The card's driver may not touch a real slot before somebody has said two things about it: its signals are at 3.3 V, and its input clock lies between two
+known bounds. The registers for neither belong to the card's server. A program of its own asks the firmware, the **board's owner**, and the Warden
+starts it before the server.
+
+**What is known of the unit.** Under its Linux the slot ran at 1.8 V, and the firmware measured 99,997,560 Hz where Linux said 100,000,003. The published
+boards join the card's supply to the system's 3.3 V, and the switch for the slot (`SD_PWR_ON`) is not connected: nobody here can take the power from the card.
+
+**The clock.** A sample is no bound, so the profile of the unit pins a pair, L = 71,000,000 and U = 140,000,000 Hz, that the owner and the server both know. The owner
+refuses a sample outside of it. The driver divides by an even number d for which every input of the pair is right in the slow phase: 200,000 d <= L and
+U <= 400,000 d. For this pair that is 350. It refuses a pair that has no such d. The pair leaves a factor of 1.4 to either side of the sample, far more than a crystal and a PLL
+drift. What it does not hold off is a firmware that sets the clock anew while the card is used: the configuration forbids it, and the owner asks
+again while it lives, which finds it late. A checksum makes a wrong byte unlikely and does not exclude it.
+
+What changes in the driver: `Card::start` takes both bounds; the time between two writes in the slow phase comes from the 200 kHz floor, 20 us, since a
+rate computed from U would make it too short (Astra, 1215); the server prints the rate with "at most".
+
+**The voltage.** Anything but a selector that is an output, not inverted, and low is refused, and so is every answer that is not whole. A low selector says
+where the switch stands now and nothing about the card. That the firmware has just read the kernel from it speaks for 3.3 V, and is written down as an
+observation: the firmware may have moved the switch afterwards. The sentence is *SD signalling or card reset state unverified. Card boot disabled.*
+It says nothing of buttons, for none of them is known to take the slot's power away.
+
+**The owner.** It holds the page of the mailbox (0xfe00b000, which the second window of the USB controller shares, and no other driver gets) and one page of the memory for devices.
+It asks Astra's four questions in one text, by `usr/lib/vcmail`: one at a time, one second for an answer, and after a question without a good answer the page is the firmware's
+and nothing is asked any more. A good answer goes to the Warden as one record of 16 bytes over a pipe that it was born with (`EMC1`, the controller's address, U,
+3300), then the end of the file, then READY. It lives on as long as the server does. It is not started again; when it is gone, the server is stopped.
+
+**The Warden's half** is Astra's: the owner first, one deadline for both, the record compared with the grant, the server's two words made from it, and the watch over both.
+
+**The order on the unit**
+
+1. The owner alone: it asks, and the console has the four answers. The card is not touched.
+2. The server reads alone, both partitions for reading, on a card made for this. A program compares both ends of each with hashes from the Mac. joey starts
+   nothing from the card.
+3. Only then a pool on a card that may be lost, and later the cuts of the power (section 9, step 6).
+
+**Tests.** `tools/test-mailbox.py` has the channel over a made-up firmware. QEMU's firmware knows the state of the clock, and leaves the measured rate and both
+questions about the selector without an answer (QEMU 10.0), so there the owner has to refuse: that is its test in a guest. A good answer is seen on the host and
+on the unit only.
+
+**Open.** What ends the server when the owner's later sample leaves the pair, and how a request on its way ends then. Whether the unit's `config.txt` can pin the clock.
