@@ -704,18 +704,12 @@ void boot_main(void) {
     // throughout (PORTABILITY.md 4.5; audit-trigger surface, ARCH 25.4).
     apply_alternatives();
 
-    // SMP secondary bring-up (P2-Ca). Reads /psci/method, brings up
-    // each /cpus/cpu@N (N>0) via PSCI_CPU_ON pointing at the asm
-    // trampoline secondary_entry. Each secondary flips its online
-    // flag + parks at WFI; primary waits with timeout. Failures are
-    // logged but do not abort the boot.
-    bool psci_ok = psci_init();
-    unsigned secondaries_online = psci_ok ? smp_init() : 0;
-    if (!psci_ok && dtb_cpu_count() > 1) {
-        // Multi-CPU DTB but no PSCI — UP fallback. smp_init still
-        // marks boot online + caches the count.
-        smp_init();
-    }
+    // SMP secondary bring-up (P2-Ca): each /cpus/cpu@N (N>0) by PSCI or by
+    // its spin table, to the asm trampoline secondary_entry. Each secondary
+    // flips its online flag + parks at WFI; primary waits with timeout. One
+    // that cannot be started, or does not come up, ends the boot.
+    (void)psci_init();
+    unsigned secondaries_online = smp_init();
 
     // Take the first map away: the image and the firmware's device tree at their own
     // addresses. All secondaries are through their trampoline, which turns the MMU on in
@@ -730,9 +724,12 @@ void boot_main(void) {
     uart_putdec((u64)smp_cpu_count());
     uart_puts(" cpus online (boot + ");
     uart_putdec((u64)secondaries_online);
-    uart_puts(" secondaries via PSCI ");
-    {
+    struct dtb_cpu second;
+    if (dtb_cpu(1, &second) && second.start == DTB_CPU_SPIN) {
+        uart_puts(" secondaries via spin tables");
+    } else {
         dtb_psci_method_t m = dtb_psci_method();
+        uart_puts(" secondaries via PSCI ");
         uart_puts(m == DTB_PSCI_HVC ? "HVC" : m == DTB_PSCI_SMC ? "SMC" : "NONE");
     }
     uart_puts(")\n");

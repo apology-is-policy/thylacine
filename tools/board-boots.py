@@ -122,10 +122,10 @@ class Case:
     """A board: what is changed in its tree, how it is entered, and what must come of it."""
 
     def __init__(self, change=None, *, says: list[str | re.Pattern], silent=False, reserve=(), entry=IMAGE, tree=TREE,
-                 x0: int | None = None, cut: int | None = None, stop=0, pi=False):
+                 x0: int | None = None, cut: int | None = None, stop=0, pi=False, words=()):
         self.change, self.says, self.silent, self.reserve = change, says, silent, list(reserve)
         self.entry, self.tree, self.x0, self.cut, self.stop = entry, tree, tree if x0 is None else x0, cut, stop
-        self.pi = pi
+        self.pi, self.words = pi, words         # words: (address, value) that lie in memory at the start
 
     def blob(self, base: bytes, generator: bool) -> bytes:
         tokens, reserve = fdt.decode(base)
@@ -175,6 +175,29 @@ def frames(*areas: int):
     return lambda t: prop(t, GIC, "reg", cells(*areas))
 
 
+def cpu(n: int, **props: bytes):
+    """What the node of one CPU says: `enable_method` is its enable-method, and so on."""
+    def change(t: list[tuple]) -> None:
+        for name, value in props.items():
+            prop(t, f"cpus/cpu@{n}", name.replace("_", "-"), value)
+    return change
+
+
+def spinning(at: int):
+    return cpu(2, enable_method=b"spin-table\0", cpu_release_addr=cells(at))
+
+
+def two_for_one_word(t: list[tuple]) -> None:
+    """One of them is off, and waits there all the same."""
+    spinning(RAM + 0x20000000)(t)
+    cpu(3, status=b"disabled\0", cpu_release_addr=cells(RAM + 0x20000000))(t)
+
+
+def cpus_turned_round(t: list[tuple]) -> None:
+    for n in range(4):
+        cpu(n, reg=struct.pack(">I", 3 - n))(t)
+
+
 def another_uart(t: list[tuple]) -> None:
     node(t, "", "serial@9050000", ("compatible", b"arm,pl011\0arm,primecell\0"), ("reg", cells(NOWHERE, 0x1000)))
 
@@ -213,10 +236,13 @@ UNPLACED = "EXTINCTION: gic_init: the device tree does not place all of the inte
 UNFIT = re.compile("EXTINCTION: gic_init: the GICv[23] distributor's registers cannot be used")
 # A Raspberry Pi 4 takes its strong random bytes from here alone.
 GENERATOR = "  random: BCM2711 generator reseed "
+ALL_FOUR = re.compile(r"  smp:  4/4 cpus online \(boot \+ 3 secondaries via PSCI (HVC|SMC)\)$")
+SPUN = "  smp:  4/4 cpus online (boot + 3 secondaries via spin tables)"
+UNSTARTED = "EXTINCTION: smp: the device tree's CPUs cannot all be started"
 UNSEEDED = "EXTINCTION: CSPRNG unseeded"
 NO_CONSOLE = "  uart: none: {}; what is printed stays in memory"
 CASES = {
-    "as_it_is": Case(says=["  uart: 0xffff8", "  dtb:  0x00000000bfc00000 (parsed)", WENT]),
+    "as_it_is": Case(says=["  uart: 0xffff8", "  dtb:  0x00000000bfc00000 (parsed)", ALL_FOUR, WENT]),
     "console_not_named": Case(stdout(None), says=["  uart: 0xffff8", WENT]),
     "console_with_a_speed": Case(speed, says=["  uart: 0xffff8", WENT]),
     # Nothing may come out, though a PL011 is there.
@@ -249,6 +275,16 @@ CASES = {
     "one_frame_alone": Case(frames(0x8000000, 0x10000), says=[UNPLACED]),
     "a_frame_too_short": Case(frames(0x8000000, 4, 0x80A0000, 0xF60000), says=[UNFIT]),
     "a_frame_at_an_odd_place": Case(frames(0x8000200, 0x10000, 0x80A0000, 0xF60000), says=[UNFIT]),
+    # The CPUs. Their numbers count and not their order, and all of them are started or none.
+    "cpus_turned_round": Case(cpus_turned_round, says=[ALL_FOUR, WENT]),
+    "a_cpu_is_off": Case(cpu(3, status=b"disabled\0"), says=["  smp:  3/3 cpus online", WENT]),
+    "a_cpu_out_of_line": Case(cpu(3, reg=struct.pack(">I", 5)), says=["  smp: cpu 3 cannot be started: the CPUs are not numbered from 0 on", UNSTARTED]),
+    "a_cpu_of_another_kind": Case(cpu(2, enable_method=b"other\0"), says=["  smp: cpu 2 cannot be started: nobody knows how to start it", UNSTARTED]),
+    "a_cpu_waits_nowhere": Case(spinning(0x9050000), says=["  smp: cpu 2 cannot be started: the word that it waits for is in no memory of ours", UNSTARTED]),
+    "a_cpu_let_go_before": Case(spinning(RAM + 0x20000000), words=[(RAM + 0x20000000, 0x80000)], says=["  smp: cpu 2 cannot be started: the word that it waits for is taken", UNSTARTED]),
+    "two_for_one_word": Case(two_for_one_word, says=["  smp: cpu 2 cannot be started: another one waits for the same word", UNSTARTED]),
+    "no_cpu_is_on": Case(lambda t: [cpu(n, status=b"disabled\0")(t) for n in range(4)], says=["  smp: CPUs that are on in the device tree: 0", "EXTINCTION: smp: the device tree has no CPU that is on"]),
+    "a_cpu_does_not_come": Case(spinning(RAM + 0x20000000), says=["  smp: cpu 2 did not leave its spin table (stage 0", "EXTINCTION: smp: secondary bring-up incomplete"]),
     # Other places.
     "tree_below_image": Case(tree=RAM + 0x10000, says=["  dtb:  0x0000000040010000 (parsed)", WENT]),
     "image_elsewhere": Case(entry=OTHER, says=["  uart: 0xffff8", WENT]),
@@ -268,10 +304,10 @@ CASES = {
     # The Raspberry Pi 4. As the uConsole's firmware has it, its console is one without a driver.
     "pi4": Case(pi4(b"/soc/serial@7e201000"), pi=True, entry=PI_IMAGE, tree=PI_TREE,
                 says=["  el-entry: EL2 -> EL1", "  bank: 0x0000000040000000 to 0x0000000080000000", "  uart: 0xffff8",
-                      "  gic:  v2 dist PA=0x00000000ff841000", GENERATOR, WENT]),
+                      "  gic:  v2 dist PA=0x00000000ff841000", GENERATOR, SPUN, WENT]),
     "pi4_as_the_uconsole": Case(pi4(), pi=True, entry=PI_IMAGE, tree=PI_TREE, silent=True,
                                 says=[NO_CONSOLE.format("no driver for the one that the device tree names"),
-                                      "  gic:  v2 dist PA=0x00000000ff841000", GENERATOR, WENT]),
+                                      "  gic:  v2 dist PA=0x00000000ff841000", GENERATOR, SPUN, WENT]),
 }
 
 
@@ -405,6 +441,8 @@ def boot(name: str, base: bytes, at: dict[str, int], work: pathlib.Path, seconds
     work.mkdir()
     (work / "tree").write_bytes(case.blob(base, generator))
     more = ["-S", "-device", f"loader,file={work / 'tree'},addr={case.tree:#x},force-raw=on"]
+    for where, value in case.words:
+        more += ["-device", f"loader,addr={where:#x},data={value:#x},data-len=8"]
     if case.entry not in (IMAGE, PI_IMAGE):
         more += ["-device", f"loader,file={ROOT / 'build/kernel/thylacine.bin'},addr={case.entry:#x},force-raw=on"]
     said, wrong, serial = Kept(), "", ""
@@ -442,7 +480,7 @@ def boot(name: str, base: bytes, at: dict[str, int], work: pathlib.Path, seconds
     lines = text.splitlines()
     says = case.says
     if case.pi and not generator:       # what comes before that stop, and it
-        went, says = UNSEEDED, ["  random: virtio-rng reseed FAILED: no-device", *(want for want in says if want is not GENERATOR)]
+        went, says = UNSEEDED, ["  random: virtio-rng reseed FAILED: no-device", *(want for want in says if want not in (SPUN, GENERATOR))]
         if GENERATOR in text:
             bad.append("it has a generator that is not there")
     for want in says:

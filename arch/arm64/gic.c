@@ -1139,9 +1139,9 @@ bool gic_redist_for_cpu(unsigned cpu, u64 *va, u64 *pa, u64 *typer) {
     if (g_version != GIC_VERSION_V3 || cpu >= dtb_cpu_count()) return false;
     u64 base = cpu_redist_base(cpu);
     u64 t = io_read64((void *)(uintptr_t)(base + GICR_TYPER));
-    u64 mpidr;
-    if (!dtb_cpu_mpidr(cpu, &mpidr)) return false;
-    u32 affinity = (u32)(mpidr & 0xffffffu) | (u32)((mpidr >> 8) & 0xff000000u);
+    struct dtb_cpu it;
+    if (!dtb_cpu(cpu, &it)) return false;
+    u32 affinity = (u32)(it.mpidr & 0xffffffu) | (u32)((it.mpidr >> 8) & 0xff000000u);
     if ((u32)(t >> 32) != affinity || affinity != cpu || (t & (1ull << 1)) ||
         (cpu + 1 < dtb_cpu_count() && (t & (1ull << 4)))) return false;
     if (va) *va = base;

@@ -2,7 +2,7 @@
 //
 // smp.bringup_smoke
 //   Verifies smp_init produced a consistent CPU count + every secondary
-//   came online. The actual PSCI bring-up happens in main.c before the
+//   came online. The actual bring-up happens in main.c before the
 //   test harness runs; this test just inspects the state.
 //
 //   On QEMU virt with -smp 4: dtb_cpu_count() == 4, smp_cpu_count() == 4,
@@ -67,7 +67,7 @@ void test_smp_bringup_smoke(void) {
     TEST_ASSERT(online >= 1,
         "boot CPU must be online");
     TEST_EXPECT_EQ((u64)online, (u64)smp_cpus,
-        "all CPUs must be online (PSCI bring-up succeeded)");
+        "all CPUs must be online");
 
     // Boot CPU's online + alive flags set by smp_init.
     TEST_ASSERT(g_cpu_online[0] == 1,

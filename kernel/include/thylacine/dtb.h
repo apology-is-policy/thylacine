@@ -302,40 +302,26 @@ void dtb_wipe_seeds_in(u8 *copy, u8 *orig);
 // or when it ends before it starts.
 enum dtb_reg dtb_chosen_initrd(u64 *start, u64 *end);
 
-// CPU enumeration (P2-Ca). Counts and inspects /cpus/cpu@* nodes —
-// identified by device_type = "cpu". QEMU virt convention: each
-// cpu@N has reg = single u32 cell holding the MPIDR aff bits (linear
-// 0..N-1), and enable-method = "psci".
-//
-// Bound at v1.0: DTB_MAX_CPUS = 8 (matches ARCH §20.7 v1.0 SMP cap).
-// Cores past this are reported in count but not enumerable via
-// dtb_cpu_mpidr(). Phase 7 hardening would raise the bound.
-#define DTB_MAX_CPUS 8u
-
-// Number of /cpus/cpu@* nodes whose device_type = "cpu". Returns 0 if
-// dtb_init has not run or no cpu nodes are present (impossible on a
-// well-formed ARM64 DTB).
+// The CPUs that are on, under /cpus, in the order of their numbers, whatever the order in
+// the tree. The table is read once.
+#define DTB_MAX_CPUS 8u                 // ARCH 20.7
+#define DTB_CPU_NO_NUMBER (~0ull)
+enum dtb_cpu_start {
+    DTB_CPU_UNNAMED,                    // it has no `enable-method`
+    DTB_CPU_PSCI,
+    DTB_CPU_SPIN,                       // it waits until the word at `release` is an address
+    DTB_CPU_OTHER,                      // a way nobody knows, or one that contradicts itself
+};
+struct dtb_cpu {
+    u64 mpidr;                          // its `reg`, the affinity that MPIDR_EL1 has;
+                                        // DTB_CPU_NO_NUMBER when that cannot be read
+    u64 release;
+    u32 capacity;                       // `capacity-dmips-mhz` (ARCH 8.4.4), 0 without one
+    enum dtb_cpu_start start;
+};
+// How many there are, those past DTB_MAX_CPUS too; dtb_cpu has only the first ones.
 u32 dtb_cpu_count(void);
-
-// MPIDR aff value for the `idx`-th cpu node (0-based, in DTB
-// declaration order). Returns false if idx >= dtb_cpu_count() or
-// idx >= DTB_MAX_CPUS. The return is the raw `reg` cell value; on
-// QEMU virt this is the linear core index (0, 1, 2, ...). Real
-// hardware may pack aff0/aff1/aff2/aff3 into the value; the caller
-// passes the raw value to PSCI_CPU_ON.
-bool dtb_cpu_mpidr(u32 idx, u64 *out_mpidr);
-
-// Raw `capacity-dmips-mhz` for the `idx`-th cpu node (0-based, DTB
-// declaration order) — the per-core relative-performance hint the HMP
-// scheduler normalizes into a capacity class (ARCH §8.4.4; composes with
-// I-15, "the hardware view derives entirely from the DTB"). The property
-// is a single u32 cell; a higher value means a more capable core (Linux's
-// `capacity-dmips-mhz` convention). Returns true and writes *out only when
-// the node declares the property with a positive value; returns false (out
-// untouched) when absent — the QEMU-virt / homogeneous case, where every
-// core is treated at the default full capacity. idx >= dtb_cpu_count() or
-// idx >= DTB_MAX_CPUS also returns false.
-bool dtb_cpu_capacity(u32 idx, u32 *out_dmips_mhz);
+bool dtb_cpu(u32 idx, struct dtb_cpu *cpu);
 
 // PSCI calling-convention method. Encoded as:
 //   DTB_PSCI_NONE = 0  — no /psci node, or method missing/unknown.

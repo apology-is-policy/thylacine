@@ -696,7 +696,22 @@ pac_apply_this_cpu:
 // PIC; primary already populated the slide globals before secondaries
 // come up.
 // ---------------------------------------------------------------------------
+//
+// A CPU that waits in a spin table comes by secondary_spin_entry: its loader hands it nothing
+// (armstub8 and QEMU's stub clear x0 to x3), so it takes its index from its own number, which
+// smp_init has found to be the same thing.
 .section ".text", "ax"
+.globl secondary_spin_entry
+.type secondary_spin_entry, %function
+secondary_spin_entry:
+    bti     jc
+    mrs     x0, mpidr_el1
+    mov     x1, #0xffffff                   // Aff2, Aff1, Aff0
+    orr     x1, x1, #(0xff << 32)           // Aff3
+    and     x0, x0, x1
+    b       secondary_entry
+.size secondary_spin_entry, . - secondary_spin_entry
+
 .globl secondary_entry
 .type secondary_entry, %function
 secondary_entry:
@@ -709,7 +724,7 @@ secondary_entry:
     b.ne    1f
     bl      drop_to_el1                     // keeps x0
 1:
-    // x0 = secondary CPU index (passed as PSCI context_id).
+    // x0 = secondary CPU index (PSCI's context_id, or secondary_spin_entry's).
     // Validate: 0 < idx < DTB_MAX_CPUS. If out of range, hang silently
     // (no UART access — we have no MMU and no DTB-discovered base).
     mov     x9, #1

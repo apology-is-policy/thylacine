@@ -108,27 +108,10 @@ static inline bool k_streq(const char *a, const char *b) {
     return *a == *b;
 }
 
-// True iff the NUL-terminated string `needle` appears in the NUL-separated
-// list of strings in `[buf, buf+len)`. The DTB's "compatible" property is
-// a list of NUL-terminated strings packed back-to-back; we scan it linearly.
 static bool k_strneq(const char *a, const char *b, size_t n) {
     for (size_t i = 0; i < n; i++)
         if (a[i] != b[i]) return false;
     return true;
-}
-
-static bool stringlist_contains(const char *buf, uint32_t len, const char *needle) {
-    uint32_t i = 0;
-    while (i < len) {
-        const char *entry = buf + i;
-        if (k_streq(entry, needle)) {
-            return true;
-        }
-        // Advance past this entry's NUL.
-        size_t l = k_strlen(entry);
-        i += (uint32_t)(l + 1);
-    }
-    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -1231,129 +1214,65 @@ bool dtb_wipe_seeds(void) {
 }
 
 // ---------------------------------------------------------------------------
-// CPU enumeration + PSCI method (P2-Ca).
+// The CPUs, and the PSCI method.
 // ---------------------------------------------------------------------------
-//
-// /cpus/cpu@N nodes are identified by device_type = "cpu". Each holds
-// a `reg` property — under /cpus' #address-cells = 1 and #size-cells = 0
-// (QEMU virt convention), `reg` is a single u32 cell holding the CPU's
-// MPIDR aff bits.
-//
-// We don't track the parent — instead, we match by device_type =
-// "cpu" globally. On QEMU virt this is unambiguous (only the 4 cpu@*
-// nodes have device_type = "cpu"). On stranger boards a /cpus
-// container check could be added; the trade-off is parser complexity
-// vs precision. For v1.0 the global match suffices.
 
-static u32 g_cpu_count_cached = 0;
+#define CPU_NUMBER_BITS 0xff00ffffffull     // the affinity fields of MPIDR_EL1
 
-// Walk callback: for each node with device_type = "cpu", report the
-// cpu's reg cell (and, when present, its capacity-dmips-mhz). Stops
-// recording past max_count but keeps counting.
-//
-// out_mpidrs: pre-allocated buffer of at least DTB_MAX_CPUS u64s.
-// out_caps:   optional (NULL to ignore) buffer of at least DTB_MAX_CPUS
-//             u32s; entry i = the cpu's raw capacity-dmips-mhz, or 0 if
-//             the node did not declare it (capacity-dmips-mhz is a
-//             positive value, so 0 is an unambiguous "absent" sentinel).
-// returns: count actually populated (≤ DTB_MAX_CPUS).
-static u32 dtb_walk_cpus(u64 *out_mpidrs, u32 *out_caps, u32 max_count) {
-    if (!g_dtb.ready) return 0;
+static struct dtb_cpu g_cpus[DTB_MAX_CPUS];
+static u32 g_cpu_count;                     // of all, those past the table as well
+static bool g_cpus_known;
 
-    struct fdt_walker w;
-    walker_start(&w);
+static struct dtb_cpu cpu_of(u32 bus, u32 node) {
+    struct dtb_cpu cpu = { .mpidr = DTB_CPU_NO_NUMBER };
+    const u8 *p; u32 len, ac, sc; bool usable;
+    if (bus_widths(bus, &ac, &sc, &usable) && (ac == 1 || ac == 2) && sc == 0 &&
+        node_prop(node, "reg", &p, &len) == 1 && len == ac * 4 && (prop_cells(p, ac) & ~CPU_NUMBER_BITS) == 0)
+        cpu.mpidr = prop_cells(p, ac);
+    (void)node_u32(node, "capacity-dmips-mhz", &cpu.capacity);
+    const int method = node_prop(node, "enable-method", &p, &len);
+    if (method == 0) return cpu;
+    cpu.start = DTB_CPU_OTHER;
+    if (method == 1 && prop_says(p, len, "psci")) {
+        cpu.start = DTB_CPU_PSCI;
+    } else if (method == 1 && prop_says(p, len, "spin-table") &&
+               node_prop(node, "cpu-release-addr", &p, &len) == 1 && len == 8 && (prop_cells(p, 2) & 7u) == 0) {
+        cpu.start = DTB_CPU_SPIN;
+        cpu.release = prop_cells(p, 2);
+    }
+    return cpu;
+}
 
-    // Per-node accumulator stack — track device_type, reg, capacity per node.
-    struct {
-        bool      is_cpu;
-        u32       reg_cell;
-        bool      reg_present;
-        u32       cap_dmips;
-    } stack[DTB_MAX_DEPTH];
-    int sp = 0;
-    u32 count = 0;
-
-    for (;;) {
-        const char *name = NULL, *propname = NULL;
-        const uint8_t *propdata = NULL;
-        uint32_t proplen = 0;
-        uint32_t tok = walker_next(&w, &name, &propname, &propdata, &proplen);
-        if (tok == FDT_END) break;
-
-        if (tok == FDT_BEGIN_NODE) {
-            if (sp < DTB_MAX_DEPTH) {
-                stack[sp].is_cpu      = false;
-                stack[sp].reg_cell    = 0;
-                stack[sp].reg_present = false;
-                stack[sp].cap_dmips   = 0;
-            }
-            sp++;
-            continue;
-        }
-        if (tok == FDT_END_NODE) {
-            if (sp > 0) {
-                sp--;
-                if (sp < DTB_MAX_DEPTH &&
-                    stack[sp].is_cpu && stack[sp].reg_present) {
-                    if (count < max_count) {
-                        out_mpidrs[count] = (u64)stack[sp].reg_cell;
-                        if (out_caps) out_caps[count] = stack[sp].cap_dmips;
-                    }
-                    count++;
-                }
-            }
-            continue;
-        }
-        if (tok == FDT_PROP && sp > 0 && sp <= DTB_MAX_DEPTH) {
-            int si = sp - 1;
-            if (k_streq(propname, "device_type") &&
-                proplen >= 4 &&
-                stringlist_contains((const char *)propdata, proplen, "cpu")) {
-                stack[si].is_cpu = true;
-            } else if (k_streq(propname, "reg") && proplen >= 4) {
-                // /cpus has #address-cells = 1; reg is a single u32 cell.
-                stack[si].reg_cell    = be32_load(propdata);
-                stack[si].reg_present = true;
-            } else if (k_streq(propname, "capacity-dmips-mhz") && proplen >= 4) {
-                // A single u32 cell — the per-core relative-performance hint
-                // (ARCH §8.4.4). Absent on QEMU virt / homogeneous boards.
-                stack[si].cap_dmips = be32_load(propdata);
-            }
+static void read_cpus(void) {
+    if (g_cpus_known || !g_dtb.ready) return;
+    u32 top = 0, at, held = 0;
+    struct dtb_node_entry cpus, e;
+    while (dtb_node_iter(DTB_NODE_ROOT, &top, &cpus)) {
+        if (!cpus.is_node || !k_streq(cpus.name, "cpus")) continue;
+        for (at = 0; dtb_node_iter(cpus.off, &at, &e); ) {
+            const u8 *p; u32 len;
+            if (!e.is_node || !dtb_node_enabled(e.off) || node_prop(e.off, "device_type", &p, &len) != 1 ||
+                !prop_says(p, len, "cpu")) continue;
+            const struct dtb_cpu cpu = cpu_of(cpus.off, e.off);
+            g_cpu_count++;
+            u32 i = held < DTB_MAX_CPUS ? held++ : DTB_MAX_CPUS;
+            for (; i > 0 && g_cpus[i - 1].mpidr > cpu.mpidr; i--)
+                if (i < DTB_MAX_CPUS) g_cpus[i] = g_cpus[i - 1];
+            if (i < DTB_MAX_CPUS) g_cpus[i] = cpu;
         }
     }
-    return count;
+    g_cpus_known = true;
 }
 
 u32 dtb_cpu_count(void) {
-    if (g_cpu_count_cached) return g_cpu_count_cached;
-    u64 ignore[DTB_MAX_CPUS];
-    g_cpu_count_cached = dtb_walk_cpus(ignore, NULL, DTB_MAX_CPUS);
-    return g_cpu_count_cached;
+    read_cpus();
+    return g_cpu_count;
 }
 
-bool dtb_cpu_mpidr(u32 idx, u64 *out_mpidr) {
-    if (!out_mpidr) return false;
-    if (idx >= DTB_MAX_CPUS) return false;
-
-    u64 ids[DTB_MAX_CPUS];
-    u32 count = dtb_walk_cpus(ids, NULL, DTB_MAX_CPUS);
-    if (idx >= count) return false;
-
-    *out_mpidr = ids[idx];
-    return true;
-}
-
-bool dtb_cpu_capacity(u32 idx, u32 *out_dmips_mhz) {
-    if (!out_dmips_mhz) return false;
-    if (idx >= DTB_MAX_CPUS) return false;
-
-    u64 ids[DTB_MAX_CPUS];
-    u32 caps[DTB_MAX_CPUS];
-    u32 count = dtb_walk_cpus(ids, caps, DTB_MAX_CPUS);
-    if (idx >= count) return false;
-    if (caps[idx] == 0) return false;     // property absent on this node
-
-    *out_dmips_mhz = caps[idx];
+bool dtb_cpu(u32 idx, struct dtb_cpu *cpu) {
+    read_cpus();
+    if (!cpu || idx >= DTB_MAX_CPUS || idx >= g_cpu_count) return false;
+    *cpu = g_cpus[idx];
     return true;
 }
 

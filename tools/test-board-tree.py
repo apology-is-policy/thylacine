@@ -62,6 +62,11 @@ node cpu@0 on 0
 initrd 8000000-8400000
 timer 27
 stdout serial@7e215040
+cpus 4
+cpu 0 spin d8 0
+cpu 1 spin e0 0
+cpu 2 spin e8 0
+cpu 3 spin f0 0
 """
 VIRT = """
 bank 40000000+80000000
@@ -73,6 +78,9 @@ each virtio,mmio a000000+200 a000200+200
 node cpu@0 on 0
 initrd 48000000-49000000
 stdout pl011@9000000
+cpus 2
+cpu 0 psci 0
+cpu 1 psci 0
 """
 GICV3 = """
 kind arm,gic-v3 8000000+10000 80a0000+f60000
@@ -414,6 +422,39 @@ def line(node: Node, every: list[Node]) -> str:
     return f"line {32 + number} {'level' if flags == 4 else 'edge'}"
 
 
+def processors(root: Node) -> list[str]:
+    """The CPUs that are on, by their numbers, one without a number last; eight of them at most."""
+    those = []
+    for top in root.kids:
+        for node in top.kids if top.name == "cpus" else ():
+            if not node.on() or [value for key, value in node.props if key == "device_type"] != [b"cpu\0"]:
+                continue
+            number, size, how = None, 0, "other"
+            try:
+                width, size_width = top.widths()
+                value = node.prop("reg")
+                if width in (1, 2) and size_width == 0 and value is not None and len(value) == 4 * width and not int.from_bytes(value, "big") & ~0xff00ffffff:
+                    number = int.from_bytes(value, "big")
+            except Bad:
+                pass
+            try:
+                value = node.prop("capacity-dmips-mhz") or b""
+                size = int.from_bytes(value, "big") if len(value) == 4 else 0
+            except Bad:
+                pass
+            try:
+                method = node.prop("enable-method")
+                if method in (None, b"psci\0"):
+                    how = "psci" if method else "unnamed"
+                elif method == b"spin-table\0" and len(at := node.prop("cpu-release-addr") or b"") == 8 and at[7] % 8 == 0:
+                    how = f"spin {int.from_bytes(at, 'big'):x}"
+            except Bad:
+                pass
+            those.append((TOP if number is None else number, f"cpu {'none' if number is None else f'{number:x}'} {how} {size}"))
+    those.sort(key=lambda x: x[0])
+    return [f"cpus {len(those)}", *(text for _, text in those[:8])]
+
+
 def model(tokens: list[tuple], reserve: list[tuple[int, int]]) -> tuple[str, list[tuple[int, str]]]:
     """What tools/host-tests/board-tree.c must print, and for each tuple its depth and answer."""
     root, lines, seen = tree_of(tokens), ["health 0"], []
@@ -490,6 +531,7 @@ def model(tokens: list[tuple], reserve: list[tuple[int, int]]) -> tuple[str, lis
         lines += [f"stdout {console.name or '/'}"] if console else []
     except Bad:
         lines.append("stdout bad")
+    lines += processors(root)
     return "\n".join(lines) + "\n", seen
 
 
@@ -504,7 +546,7 @@ def cells(value: int, width: int) -> bytes:
 
 class Random:
     def __init__(self, seed: int):
-        self.r = random.Random(seed)
+        self.r, self.cpus = random.Random(seed), random.Random(f"cpus {seed}")
         self.tokens: list[tuple] = []
         self.count = 0
 
@@ -665,6 +707,28 @@ class Random:
                 self.put("prop", name, one() + (b"" if self.often(0.04) else b"\0"))
             self.put("end")
 
+    def processors(self) -> list[tuple]:
+        """By a generator of its own, so that the rest of the tree is what it was without them."""
+        r, out = self.cpus, []
+        for _ in range(r.choices([1, 0, 2], [20, 1, 2])[0]):
+            width = r.choices([1, 2, 0, 3], [12, 6, 1, 1])[0]
+            out += [("node", r.choices(["cpus", "cpus@0", "cpu"], [20, 1, 1])[0]), ("prop", "#address-cells", cells(width, r.choices([1, 2], [30, 1])[0])),
+                    *([("prop", "#size-cells", cells(r.choices([0, 1], [20, 1])[0], 1))] if r.random() < 0.95 else []), *([("prop", "status", b"disabled\0")] if r.random() < 0.03 else [])]
+            numbers = r.sample(range(8), 8) + [0x100, 0x1_0000_0000, 0x100_0000, 3]
+            for i in range(r.choices([4, 1, 8, 12, 0], [8, 2, 4, 4, 1])[0]):
+                props = [("reg", cells(numbers[i], r.choices([max(1, width), 2, 1], [20, 1, 1])[0])), ("device_type", r.choices([b"cpu\0", b"cpu", b"cache\0"], [40, 1, 1])[0]),
+                         ("cpu-release-addr", cells(r.choice([0xd8, 0xe0, 0x1_0000_0000, 0xdc, 0]), r.choices([2, 1, 3], [20, 1, 2])[0])),
+                         ("enable-method", r.choices([b"spin-table\0", b"psci\0", b"spin-table", b"spin-table\0psci\0", b"other\0"], [9, 6, 1, 1, 1])[0]),
+                         ("capacity-dmips-mhz", cells(r.choice([446, 1024, 0]), r.choices([1, 2], [20, 1])[0])),
+                         ("status", r.choice([b"okay\0", b"disabled\0", b"fail\0", b"ok\0"]))]
+                props = [p for p, share in zip(props, (0.97, 0.98, 0.8, 0.85, 0.4, 0.3)) if r.random() < share]
+                props += [r.choice(props)] if props and r.random() < 0.05 else []
+                props += [p for p in props if p[0] == "cpu-release-addr"][:1] if r.random() < 0.04 else []
+                r.shuffle(props)
+                out += [("node", f"cpu@{i:x}"), *(("prop", *p) for p in props), *([("node", "cpu"), ("prop", "device_type", b"cpu\0"), ("prop", "reg", cells(9, 1)), ("end",)] if r.random() < 0.05 else []), ("end",)]
+            out.append(("end",))
+        return out
+
     def tree(self) -> tuple[bytes, list[tuple], list[tuple[int, int]]]:
         r = self.r
         ac, sc = r.choice([1, 2]), r.choice([1, 2])
@@ -709,7 +773,7 @@ class Random:
             self.put("end")
             self.device(areas, ac, sc, "memory", [("device_type", b"memory\0")])
         self.console()
-        self.tokens += [("end",), ("stop",)]
+        self.tokens += self.processors() + [("end",), ("stop",)]
         reserve = [(self.somewhere(2), r.choice([0x1000, 0x80])) for _ in range(r.randrange(4))]
         blob = fdt.encode(self.tokens, reserve, strings_first=self.often(0.3), gap=8 * r.randrange(3))
         return blob, [t for t in self.tokens if t != ("nop",)], reserve
@@ -897,6 +961,25 @@ FAULTS: dict[str, tuple[str, ...]] = {
     "always_a_level": ("*out_level = flags == DTB_IRQ_LEVEL_HIGH;", "*out_level = true;"),
     "line_by_the_low_bits": ("flags = prop_be32(p + 8);", "flags = prop_be32(p + 8) & DTB_IRQ_SENSE_MASK;"),
     "fourth_cell_unseen": ("return cells > DTB_GIC_INT_CELLS && prop_be32(p + 12) != 0 ? NULL : p;", "return p;"),
+    "cpu_that_is_off": ("!dtb_node_enabled(e.off) || node_prop(e.off, \"device_type\"", "node_prop(e.off, \"device_type\""),
+    "cpu_anywhere": ('!k_streq(cpus.name, "cpus")', "0"),
+    "cpu_of_any_type": (""" ||
+                !prop_says(p, len, "cpu")) continue;""", ") continue;"),
+    "cpus_in_the_tree's_order": ("g_cpus[i - 1].mpidr > cpu.mpidr", "0"),
+    "cpus_like_ones_turned": ("g_cpus[i - 1].mpidr > cpu.mpidr", "g_cpus[i - 1].mpidr >= cpu.mpidr"),
+    "cpus_past_eight_by_order": ("held < DTB_MAX_CPUS ? held++ : DTB_MAX_CPUS;", "held; if (held == DTB_MAX_CPUS) continue; held++;"),
+    "cpus_eight_counted": ("            g_cpu_count++;\n", "            if (g_cpu_count < 8) g_cpu_count++;\n"),
+    "cpu_number_of_one_cell": ("len == ac * 4 && (prop_cells", "len >= 4 && (prop_cells"),
+    "cpu_number_any_bits": (" && (prop_cells(p, ac) & ~CPU_NUMBER_BITS) == 0", ""),
+    "cpu_number_24_bits": ("0xff00ffffffull", "0xffffffull"),
+    "cpu_default_width": ("bus_widths(bus, &ac, &sc, &usable) && (ac == 1 || ac == 2) && sc == 0", "((ac = 1), (void)sc, (void)usable, (void)bus, true)"),
+    "cpu_sizes_in_cpus": (" && sc == 0 &&\n", " &&\n"),
+    "cpu_method_first_word": ('prop_says(p, len, "spin-table")', 'k_streq((const char *)p, "spin-table")'),
+    "cpu_method_unknown_is_none": ("    cpu.start = DTB_CPU_OTHER;\n", ""),
+    "cpu_release_crooked": (" && (prop_cells(p, 2) & 7u) == 0) {", ") {"),
+    "cpu_release_short": ('node_prop(node, "cpu-release-addr", &p, &len) == 1 && len == 8', 'node_prop(node, "cpu-release-addr", &p, &len) == 1 && len >= 4'),
+    "cpu_release_twice": ('node_prop(node, "cpu-release-addr", &p, &len) == 1', 'node_prop(node, "cpu-release-addr", &p, &len) != 0'),
+    "cpu_past_the_table": ("idx >= DTB_MAX_CPUS || idx >= g_cpu_count", "idx > DTB_MAX_CPUS || idx >= g_cpu_count"),
     "timer_first": ("#define DTB_TIMER_VIRTUAL    2u", "#define DTB_TIMER_VIRTUAL    0u"),
     "timer_second": ("#define DTB_TIMER_VIRTUAL    2u", "#define DTB_TIMER_VIRTUAL    1u"),
     "timer_shared": ("prop_be32(p) != DTB_GIC_PPI_TYPE || ", ""),
@@ -983,7 +1066,7 @@ def main() -> int:
         want[name] = f"health {health}\n", []
     rare = [f"{answer} behind {depth} buses" for depth in range(4) for answer in ("ok", "bad", "none")
             if tally[depth, answer] < (10 if answer == "none" or depth == 0 else 100)]
-    rare += [word for word in ("bank", "away", "keep", "hold", "initrd", "initrd bad", "stdout", "stdout bad", "line", "timer") if words[word] < 5]
+    rare += [word for word in ("bank", "away", "keep", "hold", "initrd", "initrd bad", "stdout", "stdout bad", "line", "timer", "cpus", "cpu") if words[word] < 5]
     if rare:
         print(f"FAIL: the random trees hardly ask for: {rare}: {dict(tally)} {dict(words)}")
         return 1

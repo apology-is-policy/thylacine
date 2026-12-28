@@ -13,6 +13,7 @@
 //   line INTID level|edge     its interrupt, when that is a shared line of the GIC
 //   kind, each                dtb_get_compat_reg_n and dtb_for_each_compat_reg
 //   initrd
+//   cpus N, cpu NUMBER psci|spin AT|unnamed|other CAPACITY   the CPUs that are on, by number
 //
 // Registers are ADDRESS+SIZE in hex, "none" or "bad". Status: 0 done, 5 the reader
 // contradicts itself, 2 anything else.
@@ -62,6 +63,22 @@ static void kind(FILE *out, const char *name) {
     fprintf(out, "\n");
 }
 
+static int cpus(FILE *out) {
+    struct dtb_cpu cpu = { .capacity = 77 };
+    const u32 n = dtb_cpu_count();
+    fprintf(out, "cpus %u\n", n);
+    for (u32 i = 0; i < n && i < DTB_MAX_CPUS; i++) {
+        if (!dtb_cpu(i, &cpu)) return 5;
+        if (cpu.mpidr == DTB_CPU_NO_NUMBER) fprintf(out, "cpu none");
+        else fprintf(out, "cpu %llx", (unsigned long long)cpu.mpidr);
+        if (cpu.start == DTB_CPU_SPIN) fprintf(out, " spin %llx", (unsigned long long)cpu.release);
+        else fprintf(out, " %s", cpu.start == DTB_CPU_PSCI ? "psci" : cpu.start == DTB_CPU_UNNAMED ? "unnamed" : "other");
+        fprintf(out, " %u\n", cpu.capacity);
+    }
+    cpu.capacity = 77;
+    return dtb_cpu(n, &cpu) || dtb_cpu(DTB_MAX_CPUS, &cpu) || dtb_cpu(0, NULL) || cpu.capacity != 77 || dtb_cpu_count() != n ? 5 : 0;
+}
+
 static int show(size_t shift, const char *in, const char *to, char **kinds) {
     size_t len;
     unsigned char *blob = load(in, &len);
@@ -81,7 +98,7 @@ static int show(size_t shift, const char *in, const char *to, char **kinds) {
         u32 node = DTB_NODE_NONE, intid;
         bool level;
         struct dtb_reserved r = { .node = DTB_NODE_NONE };
-        const bool silent = !dtb_node_spi(4, 4, &intid, &level) && !dtb_timer_ppi(4, &intid) && dtb_stdout(&node) != DTB_REG_OK && !dtb_next_node(&node) && !dtb_next_reserved(&r) && dtb_next_memory(&m) != DTB_REG_OK &&
+        const bool silent = dtb_cpu_count() == 0 && !dtb_cpu(0, &(struct dtb_cpu){ 0 }) && !dtb_node_spi(4, 4, &intid, &level) && !dtb_timer_ppi(4, &intid) && dtb_stdout(&node) != DTB_REG_OK && !dtb_next_node(&node) && !dtb_next_reserved(&r) && dtb_next_memory(&m) != DTB_REG_OK &&
                             dtb_next_memreserve(&next, &a, &b) != DTB_REG_OK && dtb_chosen_initrd(&a, &b) != DTB_REG_OK;
         return fclose(out) != 0 ? 2 : silent ? 0 : 5;
     }
@@ -132,6 +149,7 @@ static int show(size_t shift, const char *in, const char *to, char **kinds) {
         fprintf(out, "stdout %s\n", *name ? name : "/");
     } else if (r == DTB_REG_BAD)
         fprintf(out, "stdout bad\n");
+    if (cpus(out) != 0) return 5;
     return fclose(out) != 0 ? 2 : 0;
 }
 
