@@ -487,3 +487,21 @@ with a port of our own that has 8 places and all the bits above.
 
 What is not known: whether the firmware leaves the PL011's speed set when `disable-bt` gives it to the header. If it does
 not, the speed is ours to set, and its clock is the mailbox's to say.
+
+## 18. The end of the machine without PSCI (2026-12-28)
+
+`/ctl/power` had PSCI's two calls. The uConsole's board has no PSCI, so `off` and `reboot` answered that the firmware
+refused. The way is the watchdog of the power block (`watchdog@7e100000`, `brcm,bcm2835-pm-wdt`), by the vendor's
+Linux, U-Boot and QEMU 11.2, which agree (facts, no code):
+
+- `RSTC` +0x1c, `RSTS` +0x20, `WDOG` +0x24. A write needs 0x5a in its top byte. `RSTC` bits 5:4 say what happens as the counter
+  runs out; 2 is a reset of everything. The counter runs at 65536 a second.
+- `RSTS` bits 0, 2, 4, 6, 8, 10 are the partition that firmware starts from. All six, 63, is "halt": it stays there.
+- The bits beside them say why the last start came, and stay.
+
+`arch/arm64/bcm2835_pm.c` does that and nothing else: no watchdog of ours, and none of firmware's is stopped
+(`kernel_watchdog_timeout` in `config.txt` would start one; the first card's config has no such line, and Astra's checker
+refuses it). A halted board is not off: the uConsole's power controller has to cut the rails (Astra).
+
+How it is tested: a block of our own on the host, and QEMU's `raspi4b`, which tells a halt from a reset.
+

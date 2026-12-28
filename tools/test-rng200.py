@@ -20,7 +20,7 @@ import hostc  # noqa: E402
 
 SRC = hostc.ROOT / "arch/arm64/rng200.c"
 PROGRAM = hostc.ROOT / "tools/host-tests/rng200.c"
-ENV = hostc.ROOT / "tools/host-tests/rng200-env"
+ENV = hostc.ROOT / "tools/host-tests/device-env"
 FAULTS = {
     "span": ("size < RNG_SPAN || ", ""),
     "odd": (" || (pa & 3u) != 0", ""),

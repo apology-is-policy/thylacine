@@ -2,7 +2,7 @@
 """The entry of the kernel, its console and its CPUs on boards that QEMU's `virt` is not.
 
 usage: tools/board-boots.py --logs DIR [--jobs N] [--only NAME...] [--pi] [--list]
-                                [--no-generator] [--seconds N] [--went REGEX]
+                                [--no-generator] [--seconds N] [--went REGEX] [--ends REASON]
 
 Each case is one short boot of build/kernel under tools/run-vm.sh. QEMU writes down the
 device tree it would hand over, the case changes it, and the first CPU is started by way
@@ -22,7 +22,9 @@ arch/arm64/uart.h). Where there is one, that memory has the end of what the cons
 
 It is quickest with a kernel that has no tests in it and no file system beside it; such a
 boot ends where the first program is missing. For the whole suite on one of the boards,
---seconds gives it the time and --went says how a good boot ends.
+--seconds gives it the time and --went says how a good boot ends. A kernel built with
+THYLACINE_FAULT_TEST=machine_off or machine_reboot asks for the end of the machine: --ends
+guest-shutdown or guest-reset is what QEMU has to say of it then.
 """
 from __future__ import annotations
 
@@ -52,7 +54,7 @@ TREE = 0xBFC00000                       # near the end of RAM, away from what QE
 PI_IMAGE = 0x80000
 PI_TREE = 0x2E000000
 KEPT = struct.Struct("<8sIIQ16384s")
-ENDS = re.compile(r"^EXTINCTION: .*|^Thylacine boot OK", re.M)
+ENDS = re.compile(r"^EXTINCTION: .*|^Thylacine boot OK|^power: (?:switching off|restarting)$", re.M)
 WENT = r"EXTINCTION: joey: bin/joey not found|Thylacine boot OK"
 
 
@@ -251,6 +253,7 @@ UNFIT = re.compile("EXTINCTION: gic_init: the GICv[23] distributor's registers c
 GENERATOR = "  random: BCM2711 generator reseed "
 ALL_FOUR = re.compile(r"  smp:  4/4 cpus online \(boot \+ 3 secondaries via PSCI (HVC|SMC)\)$")
 SPUN = "  smp:  4/4 cpus online (boot + 3 secondaries via spin tables)"
+WATCHDOG = "  power: no PSCI; the BCM2835's watchdog ends this machine"
 UNSTARTED = "EXTINCTION: smp: the device tree's CPUs cannot all be started"
 UNSEEDED = "EXTINCTION: CSPRNG unseeded"
 NO_CONSOLE = "  uart: none: {}; what is printed stays in memory"
@@ -319,9 +322,9 @@ CASES = {
     # The Raspberry Pi 4. As the uConsole's stock firmware has it, its console is the AUX UART.
     "pi4": Case(pi4(b"/soc/serial@7e201000"), pi=True, entry=PI_IMAGE, tree=PI_TREE,
                 says=["  el-entry: EL2 -> EL1", "  bank: 0x0000000040000000 to 0x0000000080000000", "  uart: 0xffff8",
-                      "  gic:  v2 dist PA=0x00000000ff841000", GENERATOR, SPUN, WENT]),
+                      "  gic:  v2 dist PA=0x00000000ff841000", GENERATOR, SPUN, WATCHDOG, WENT]),
     "pi4_as_the_uconsole": Case(pi4(), pi=True, entry=PI_IMAGE, tree=PI_TREE, wire="aux",
-                                says=["  uart: 0xffff8", "  gic:  v2 dist PA=0x00000000ff841000", GENERATOR, SPUN,
+                                says=["  uart: 0xffff8", "  gic:  v2 dist PA=0x00000000ff841000", GENERATOR, SPUN, WATCHDOG,
                                       "  cons:  UART RX live (INTID 125); console_mgr kthread up",
                                       "  cons:  this wire knows no break: no secure attention from it", WENT]),
 }
@@ -331,7 +334,7 @@ class Lines:
     """A connection to one of QEMU's sockets, which it has made or is about to."""
 
     def __init__(self, path: pathlib.Path, until: float):
-        self.s, self.got = socket.socket(socket.AF_UNIX), b""
+        self.s, self.got, self.all = socket.socket(socket.AF_UNIX), b"", b""
         self.s.settimeout(20)
         while True:
             try:
@@ -348,6 +351,7 @@ class Lines:
             if not more:
                 raise OSError("QEMU closed the connection")
             self.got += more
+            self.all += more
         self.got = self.got[m.end():]
         return m
 
@@ -451,17 +455,19 @@ class Kept:
 
 
 def boot(name: str, base: bytes, at: dict[str, int], work: pathlib.Path, seconds: int, went: str,
-         generator: bool) -> tuple[list[str], str]:
+         generator: bool, ends_as: str) -> tuple[list[str], str]:
     """What is wrong with this boot, and the last line it printed."""
     case = CASES[name]
     work.mkdir()
     (work / "tree").write_bytes(case.blob(base, generator))
     more = ["-S", "-device", f"loader,file={work / 'tree'},addr={case.tree:#x},force-raw=on"]
+    if ends_as:         # and stays to be asked
+        more += ["-action", "shutdown=pause,reboot=shutdown"]
     for where, value in case.words:
         more += ["-device", f"loader,addr={where:#x},data={value:#x},data-len=8"]
     if case.entry not in (IMAGE, PI_IMAGE):
         more += ["-device", f"loader,file={ROOT / 'build/kernel/thylacine.bin'},addr={case.entry:#x},force-raw=on"]
-    said, wrong, serial, quiet = Kept(), "", "", 0
+    said, wrong, serial, quiet, ended = Kept(), "", "", 0, []
     stop, began = 0, time.time()
     with tempfile.TemporaryDirectory() as directory:
         sockets = pathlib.Path(directory)
@@ -483,6 +489,7 @@ def boot(name: str, base: bytes, at: dict[str, int], work: pathlib.Path, seconds
                 was = now
             said.add(record, last=True)
             wrong = said.wrong
+            ended = [m.decode() for m in re.findall(rb'"event": "SHUTDOWN", "data": \{[^}]*"reason": "([a-z-]+)"', monitor.all)]
         except (OSError, ValueError) as e:
             wrong = f"{e}: {(work / 'qemu').read_text(errors='replace')[-300:]}"
         finally:
@@ -493,10 +500,12 @@ def boot(name: str, base: bytes, at: dict[str, int], work: pathlib.Path, seconds
     bad = [wrong] if wrong else []
     if stop != case.stop:
         bad.append(f"the stop before the first line is {stop}, not {case.stop}")
+    if ends_as and ended != [ends_as]:
+        bad.append(f"the machine's end is {ended or 'none'}, not {ends_as}")
     lines = text.splitlines()
     says = case.says
     if case.pi and not generator:       # what comes before that stop, and it
-        went, says = UNSEEDED, ["  random: virtio-rng reseed FAILED: no-device", *(want for want in says if want not in (SPUN, GENERATOR) and not want.startswith("  cons:"))]
+        went, says = UNSEEDED, ["  random: virtio-rng reseed FAILED: no-device", *(want for want in says if want not in (SPUN, GENERATOR, WATCHDOG) and not want.startswith("  cons:"))]
         if GENERATOR in text:
             bad.append("it has a generator that is not there")
     for want in says:
@@ -532,6 +541,7 @@ def main() -> int:
     ap.add_argument("--no-generator", action="store_true", help="the Raspberry Pi 4 is without its random number generator, as QEMU's is before 11.2")
     ap.add_argument("--seconds", type=int, default=120, help="for one boot (default 120)")
     ap.add_argument("--went", default=WENT, metavar="REGEX", help="the line that ends a good boot")
+    ap.add_argument("--ends", default="", metavar="REASON", help="what QEMU has to say of the machine's end: guest-shutdown or guest-reset")
     ap.add_argument("--list", action="store_true", help="name the cases")
     args = ap.parse_args()
     if args.list:
@@ -546,7 +556,7 @@ def main() -> int:
     base = {pi: scanned() if pi else dumped(logs / "base") for pi in {CASES[n].pi for n in names}}
     failed = 0
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-        for name, (bad, end) in zip(names, pool.map(lambda n: boot(n, base[CASES[n].pi], at, logs / n, args.seconds, args.went, not args.no_generator), names)):
+        for name, (bad, end) in zip(names, pool.map(lambda n: boot(n, base[CASES[n].pi], at, logs / n, args.seconds, args.went, not args.no_generator, args.ends), names)):
             print(f"{'FAIL' if bad else 'ok  '} {name}: {'; '.join(bad) + ' | ' if bad else ''}{end}", flush=True)
             failed += bool(bad)
     print(f"{'FAIL' if failed else 'PASS'}: {len(names) - failed} of {len(names)} boards")

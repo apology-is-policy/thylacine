@@ -105,6 +105,13 @@
 			reg = <0x7e00b880 0x40>;
 			interrupts = <0 33 4>;
 		};
+		// Not in the scans either: from the public tree for this board (bcm2711.dtsi). Its other
+		// two ranges, bridges of the video units, are left out.
+		watchdog@7e100000 {
+			compatible = "brcm,bcm2711-pm", "brcm,bcm2835-pm-wdt";
+			reg = <0x7e100000 0x114>;
+			system-power-controller;
+		};
 		rng@7e104000 {
 			compatible = "brcm,bcm2711-rng200";
 			reg = <0x7e104000 0x28>;

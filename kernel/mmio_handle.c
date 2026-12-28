@@ -448,6 +448,10 @@ void kobj_mmio_reserve_kernel_ranges(void) {
     // CSPRNG is seeded with.
     reserve_compat("brcm,bcm2711-rng200");
 
+    // The power block of those boards: who holds it can end the machine (CAP_POWER's to do), and
+    // it has the switches of the graphics unit's power too.
+    reserve_compat("brcm,bcm2835-pm-wdt");
+
     // PCIe ECAM: kernel uses for VirtIO PCI enumeration (P4-H). The
     // ECAM mapping is per-bus; we reserve the WHOLE ECAM range (typically
     // 256 MiB on QEMU virt). Drivers should use individual VirtIO PCI

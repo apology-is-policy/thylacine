@@ -24,6 +24,7 @@
 #include "../arch/arm64/kaslr.h"
 #include "../arch/arm64/early.h"
 #include "../arch/arm64/mmu.h"          // mmu_retire_ttbr0_identity (P3-Bda)
+#include "../arch/arm64/bcm2835_pm.h"
 #include "../arch/arm64/rng200.h"
 #include "../arch/arm64/timer.h"
 #include "../arch/arm64/rtc.h"          // rtc_read_epoch_seconds (LS-K wall clock)
@@ -708,7 +709,7 @@ void boot_main(void) {
     // its spin table, to the asm trampoline secondary_entry. Each secondary
     // flips its online flag + parks at WFI; primary waits with timeout. One
     // that cannot be started, or does not come up, ends the boot.
-    (void)psci_init();
+    if (!psci_init()) bcm2835_pm_init();
     unsigned secondaries_online = smp_init();
 
     // Take the first map away: the image and the firmware's device tree at their own
@@ -733,6 +734,9 @@ void boot_main(void) {
         uart_puts(m == DTB_PSCI_HVC ? "HVC" : m == DTB_PSCI_SMC ? "SMC" : "NONE");
     }
     uart_puts(")\n");
+    if (!psci_is_ready())
+        uart_puts(bcm2835_pm_present() ? "  power: no PSCI; the BCM2835's watchdog ends this machine\n"
+                                       : "  power: no PSCI; nothing here can switch this machine off\n");
 
     uart_puts("  exception: uniform EL1h (SPSel=1; exception frames on the per-thread kernel stack)\n");
 

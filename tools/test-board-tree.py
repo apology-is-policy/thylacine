@@ -32,7 +32,7 @@ PROGRAM = hostc.ROOT / "tools/host-tests/board-tree.c"
 BOARDS = hostc.ROOT / "tools/host-tests/dtb"
 TOP = (1 << 64) - 1
 KINDS = ["arm,pl011", "brcm,bcm2835-aux-uart", "brcm,bcm2835-aux", "arm,gic-400", "arm,cortex-a15-gic", "arm,gic-v3", "arm,gic-v3-its",
-         "arm,pl031", "pci-host-ecam-generic", "virtio,mmio", "brcm,bcm2711-rng200", "brcm,bcm2711-emmc2",
+         "arm,pl031", "pci-host-ecam-generic", "virtio,mmio", "brcm,bcm2711-rng200", "brcm,bcm2835-pm-wdt", "brcm,bcm2711-emmc2",
          "brcm,bcm2835-usb", "brcm,bcm2711-dsi1", "brcm,bcm2711-genet-v5", "brcm,2711-v3d", "k,a", "k,b", "k,c"]
 
 # By hand, from the boards' manuals and their Linux: the lines that name an address.
@@ -51,6 +51,7 @@ clock aux@7e215000 0
 kind arm,gic-400 ff841000+1000 ff842000+2000 ff844000+2000 ff846000+2000
 each arm,gic-400 ff841000+1000
 kind brcm,bcm2711-rng200 fe104000+28
+kind brcm,bcm2835-pm-wdt fe100000+114
 kind brcm,bcm2711-emmc2 fe340000+100
 kind brcm,bcm2835-usb fe980000+10000 fe00b200+200
 kind brcm,bcm2711-dsi1 fe700000+8c

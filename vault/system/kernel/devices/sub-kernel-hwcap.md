@@ -471,6 +471,10 @@ a union; overlap alone is not full coverage. Overflow and non-kernel collisions
 fail closed. The guest regression covers extending tails, transitive unions and
 rejection without losing prior protection.
 
+**What a Raspberry Pi adds to them (2026-12-28).** The AUX UART and the block that has its switch
+([[sub-kernel-uart]]), the random number generator, and the power block, whose holder could end the machine
+without `CAP_POWER` ([[sub-kernel-power]]).
+
 ## Quiescent PCI claims and config serialization (2026-09-17)
 
 Enumeration now disables supported unclaimed functions' INTx and bus mastering;

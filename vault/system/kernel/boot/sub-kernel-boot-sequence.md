@@ -472,6 +472,12 @@ not all of it is used.
 find no tree that was read, so it says that nothing was wiped. The boot must stop there, again with
 `  tests:` absent: it is the one check that the answer of `dtb_wipe_seeds` is acted on.
 
+**Two variants that are no faults (2026-12-28).** `machine_off` and `machine_reboot` write the word to
+`power_write` as the kernel itself ([[sub-kernel-power]]). Such a kernel prints no extinction, so
+`tools/test-fault.sh` has neither; `tools/board-boots.py --ends` asks the emulator how the machine
+ended. Without PSCI `boot_main` looks for the board's power block behind `psci_init`, and the banner's
+`power:` line says what it found.
+
 **Fault variant append (2026-10-27).** `extinction_mmu_off` encodes a W+X kernel
 page at the top of `mmu_build_first`, with stage 1 still off, so its
 extinction must print through `extinction()`'s MMU-off path, which executes no

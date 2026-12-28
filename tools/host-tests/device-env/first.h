@@ -1,6 +1,6 @@
-// Registers and a clock of tools/host-tests/rng200.c, in place of the machine's.
-#ifndef RNG200_FIRST_H
-#define RNG200_FIRST_H
+// Registers and a clock of a test's own, in place of the machine's.
+#ifndef DEVICE_FIRST_H
+#define DEVICE_FIRST_H
 #define THYLACINE_ARM64_MMIO_H
 #define THYLACINE_ARCH_ARM64_TIMER_H
 #include <thylacine/types.h>
