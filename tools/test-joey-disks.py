@@ -37,10 +37,13 @@ MUTANTS = [
     ("a-line-feed-is-no-blank", " || c == '\\n'", "", "a line feed between them:"),
     ("a-form-feed-is-no-blank", " || c == '\\f'", "", "a form feed between them:"),
     ("a-carriage-return-is-no-blank", " || c == '\\r'", "", "a carriage return between them:"),
-    ("the-first-of-two", "found < 0 && found != BOOTARG_TWICE ? i + nlen : BOOTARG_TWICE", "found < 0 ? i + nlen : found", "the system's disk twice:"),
-    ("the-third-counts-again", "found < 0 && found != BOOTARG_TWICE ?", "found < 0 ?", "the system's disk three times:"),
+    ("the-first-of-two", "found == -1 ? i + nlen : BOOTARG_TWICE", "found == -1 ? i + nlen : found", "the system's disk twice:"),
+    ("the-third-counts-again", "found == -1 ?", "found < 0 ?", "the system's disk three times:"),
     ("the-pool-may-be-twice", "sys->at == BOOTARG_TWICE || pool->at == BOOTARG_TWICE)\n", "sys->at == BOOTARG_TWICE)\n", "a pool in a slot and on a card:"),
     ("the-pool-is-searched-for", "    if (pool->at < 0) return sysdisk_no(", "    if (pool->at < -1) return sysdisk_no(", "no slot for the pool:"),
+    ("a-lever-is-any-start", "(name[nlen - 1] == '=' || bootarg_blank(g_bootargs[i + nlen]))", "1", "a lever: thylacine.leverX thylacine.leverY"),
+    ("a-lever-once-alone", "    return bootarg_after(needle, nlen) != -1;", "    return bootarg_after(needle, nlen) >= 0;", "a lever: thylacine.lever thylacine.lever"),
+    ("a-disk-is-a-whole-word", "(name[nlen - 1] == '=' || bootarg_blank(", "(bootarg_blank(", "two slots:"),
     ("any-length", "tail_len > 256 || ", "", "more arguments than there is room for"),
 ]
 def cut(text, a, b):
@@ -51,6 +54,7 @@ def main():
     p.add_argument("--logs", type=Path, required=True); a = p.parse_args(); a.logs.mkdir(parents=True, exist_ok=True)
     joey = (ROOT / "usr/joey/joey.c").read_text()
     source = cut(joey, "static char g_bootargs[4096];", "static const char *itoa_dec(") \
+        + cut(joey, "static int bootarg_has(const char *needle, long nlen) {", "// Gated on /storm/Makefile") \
         + cut(joey, "static int sysdisk_no(", "// What the pool has in the way") \
         + cut(joey, "static int sysdisk_wanted(void) {", "// Its root, once its server says that it serves.")
     template = (ROOT / "tools/host-tests/joey-disks.c").read_text(); assert template.count("/* ACTUAL_DISKS */") == 1

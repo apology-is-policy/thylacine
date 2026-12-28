@@ -364,7 +364,8 @@ neither: the driver's search for a pool could end at the system's disk and take 
 `thylacine.system-disk=card/2 thylacine.pool-disk=card/3`: these two places and no others, both words, in an image that has the system's
 disk. Anything else ends the start with a sentence, a word like `card/x` too, which is never taken for a missing one.
 `bootarg_after` finds only whole words, between the same blanks as the Warden's, which reads the line too and starts the card's server; a disk
-that is named twice ends the start (`BOOTARG_TWICE`), two slots as well. The probes' levers (`bootarg_has`) are whole words too.
+that is named twice ends the start (`BOOTARG_TWICE`), two slots as well. A name that does not end in `=`, a lever of the probes
+(`bootarg_has`), is a word of its own or it is not there; twice is there.
 `card_open` connects to `/srv/card` once, opens `2` for reading alone and `3` for both, and drops the connection. `sd_start` then
 gives a stratumd its one file as descriptor 3 (`--device-fd 3`), without `CAP_HW_CREATE`, and closes joey's own. The mount of the card is
 not LOOSE, and its server keeps the kernel from caching it. `tools/test-joey-disks.py` runs these functions over a made-up card server and a

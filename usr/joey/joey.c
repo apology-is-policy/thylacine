@@ -62,8 +62,8 @@ static int bootarg_blank(char c) {
 }
 
 // bootarg_after: where the text behind `name` begins in g_bootargs, which gets the whole line and a NUL, in the one word
-// that starts with it. -1 without one, BOOTARG_TWICE with more: neither of two that differ is the right one. The
-// launcher writes some thirty words, so one read is not all.
+// that is `name`, or starts with it when it ends in '='. -1 without one, BOOTARG_TWICE with more: neither of two that
+// differ is the right one. The launcher writes some thirty words, so one read is not all.
 static long bootarg_after(const char *name, long nlen) {
     long fd = t_open(T_WALK_OPEN_FROM_ROOT, "/hw/chosen/bootargs", 19, T_OREAD);
     if (fd < 0) return -1;  // no bootargs property -> nothing opted out
@@ -76,7 +76,8 @@ static long bootarg_after(const char *name, long nlen) {
         long j = 0;
         if (i > 0 && !bootarg_blank(g_bootargs[i - 1])) continue;
         while (j < nlen && g_bootargs[i + j] == name[j]) j++;
-        if (j == nlen) found = found < 0 && found != BOOTARG_TWICE ? i + nlen : BOOTARG_TWICE;
+        if (j == nlen && (name[nlen - 1] == '=' || bootarg_blank(g_bootargs[i + nlen])))
+            found = found == -1 ? i + nlen : BOOTARG_TWICE;
     }
     return found;
 }
@@ -5376,8 +5377,7 @@ static int gl_gate(void) {
 // devhw is `.seekable = false`, so this MUST be a sequential read -- a
 // positioned pread is rejected by the #37 ESPIPE gate.
 static int bootarg_has(const char *needle, long nlen) {
-    long at = bootarg_after(needle, nlen);
-    return at == BOOTARG_TWICE || (at >= 0 && bootarg_blank(g_bootargs[at]));
+    return bootarg_after(needle, nlen) != -1;
 }
 
 // Gated on /storm/Makefile: a normal (non-clade) boot skips silently.

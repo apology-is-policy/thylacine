@@ -186,6 +186,17 @@ int main(void) {
         "  has in in in card/2:read, random\n" NO("its server does not start") "holds card/3:write\n");
     run("no pipe", 1, "thylacine.pool-disk=31 thylacine.system-disk=23", "in", NO("its server does not start"));
 
+    /* A lever is a word of its own, once or more often. */
+    static const struct { const char *line; int is; } lever[] = {
+        { "a thylacine.lever b", 1 }, { "thylacine.lever\n", 1 }, { "thylacine.lever thylacine.lever", 1 }, { "thylacine.leverX\tthylacine.lever", 1 },
+        { "thylacine.leverX", 0 }, { "thylacine.leverX thylacine.leverY", 0 }, { "thylacine.lever=1", 0 }, { "xthylacine.lever", 0 }, { "thylacine.leve", 0 }, { "", 0 },
+    };
+    fails = NULL;
+    for (size_t i = 0; i < sizeof(lever) / sizeof(lever[0]); i++) {
+        line = lever[i].line;
+        if (bootarg_has("thylacine.lever", 15) != lever[i].is) { bad = 1; fprintf(stderr, "FAIL a lever: %s\n", line); }
+    }
+
     static char much[300]; struct disk d = { 1, -1 }; long rd;
     said[0] = 0; fails = NULL;
     if (sd_start(&d, "x", much, 257, 1, &rd) != -1 || said[0]) { bad = 1; fprintf(stderr, "FAIL more arguments than there is room for\n"); }
