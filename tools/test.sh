@@ -426,6 +426,13 @@ case "$result" in
             echo "-----------------------------" >&2
             exit 1
         fi
+        # A netd that warden never brought up says nothing of itself, and joey goes on
+        # without it, in every build shape. This guest has a network device.
+        if [[ "${THYLACINE_NO_NET:-0}" != "1" ]] && grep -aq 'joey: net-2c-1 /srv/net absent' "$LOG_FILE"; then
+            echo "==> FAIL: the guest has a network device, and no netd serves it:" >&2
+            grep -aE 'warden: .*(netd|virtio.*net)' "$LOG_FILE" >&2 || true
+            exit 1
+        fi
         # netd's boot selftests print PASS or FAIL, and until this block nothing
         # read the verdict: a netd whose selftest regressed still booted green.
         # Keyed on netd having STARTED (`grant compat=`, printed before it opens

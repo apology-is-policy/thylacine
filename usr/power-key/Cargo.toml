@@ -2,8 +2,8 @@
 # PL061 whose line the device tree's gpio-keys node calls KEY_POWER: it carries a shutdown
 # through at a press, and one that somebody else began.
 #
-# Host tests (the device tree's words and the controller's registers): `cargo test -p power-key
-#   --lib --no-default-features --target <host-triple>`.
+# Host tests (the device tree's words, the controller's registers, and what the warden hands over where there is no
+# button): tools/test-shutdown.py.
 
 [package]
 name = "power-key"
@@ -23,9 +23,9 @@ required-features = ["driver"]
 
 [features]
 default = ["driver"]
-driver = ["dep:fshalt", "dep:libdriver", "dep:libthyla-rs"]
+driver = ["dep:fshalt", "libdriver/driver", "dep:libthyla-rs"]
 
 [dependencies]
 fshalt = { path = "../fshalt", optional = true }
-libdriver = { path = "../lib/libdriver", optional = true }
+libdriver = { path = "../lib/libdriver", default-features = false }
 libthyla-rs = { path = "../lib/libthyla-rs", optional = true }

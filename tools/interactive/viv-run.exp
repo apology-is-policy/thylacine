@@ -85,6 +85,25 @@ lc_send "rm /tmp/m8-ut && umask"
 lc_expect_re {\n0277\r?\n} "the mask set reads back"
 lc_run_expect "umask 027 && echo m8-set | tr a-z A-Z" "M8-SET"
 
+# What a container is handed without the right to execute has to be a tree of its own: that rule goes by
+# device, and a bare directory of the pool under such a name would take the right from the container's own
+# programs. In a shell each, for an unmount is the shell's own and its children's.
+foreach {gone said} {
+    /net "manifest grants /net but no network is mounted there"
+    /env "/env here is a directory of the container's own disk, and no tree of its own"
+} {
+    lc_send "ut"
+    lc_expect "Thylacine textual shell" "a shell to take $gone from"
+    sleep 1
+    lc_send "unmount $gone; viv run /vivarium/pheno"
+    lc_expect $said "the container is refused in words without $gone"
+    sleep 1
+    lc_send "exit"
+    sleep 1
+}
+lc_run_expect "echo viv-back | tr a-z A-Z" "VIV-BACK"
+lc_pass "VIV-RUN: without /net or /env of its own a container is refused in words"
+
 # --- 2. the pts (ptyhost) --------------------------------------------------
 if {$have_ash} {
     lc_send "ptyhost"

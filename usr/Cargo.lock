@@ -196,6 +196,8 @@ dependencies = [
 name = "cardfs"
 version = "0.1.0"
 dependencies = [
+ "libdriver",
+ "libthyla-rs",
  "ninep",
  "sdhci",
 ]
