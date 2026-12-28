@@ -170,6 +170,9 @@ latch, and close alone cannot establish authority. The shared handshake driver
 flushes pending output, then accepts an authenticated completed handshake or
 rejects an early close without another blocking read.
 
+On a machine without a clock chip the wall clock begins at 1970 (ARCH 22.6), and no certificate is valid yet. `tls-smoke` then wants just that:
+the handshake is refused as not valid yet, and it says that there is no date. `tools/test.sh` refuses those words on QEMU's machine, which has a chip.
+
 The deterministic real-driver regression in tls-smoke failed Io before the
 fix; it now passes coalesced Finished+close, bytewise delivery and early-close
 refusal. The untrusted-certificate control still rejects. Instrumented live

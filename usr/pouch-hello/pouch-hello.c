@@ -217,14 +217,23 @@ int main(void) {
             (void)emit("pouch-hello: FAIL MONOTONIC went backward\n");
             return 1;
         }
+        // The date of a machine with a clock chip is after 2020-01-01. Without one the wall
+        // clock begins at 1970 and is the time since the start (ARCH 22.6): the same number.
+        struct timespec t3;
         errno = 0;
-        if (clock_gettime(CLOCK_REALTIME, &t1) != 0 || t1.tv_sec < 1577836800) {
-            // 2020-01-01 floor: the LS-K RTC anchor guarantees a post-2020
-            // wall clock on QEMU-virt (PL031 present).
-            (void)emit("pouch-hello: FAIL clock_gettime REALTIME\n");
+        if (clock_gettime(CLOCK_REALTIME, &t1) != 0 || clock_gettime(CLOCK_MONOTONIC, &t3) != 0) {
+            (void)emit("pouch-hello: FAIL clock_gettime REALTIME rc\n");
             return 1;
         }
-        if (emit("pouch-hello: clock_gettime ok (wired to 75: MONOTONIC advances, REALTIME > 2020)\n") != 0)
+        const long long before = t2.tv_sec * 1000000000ll + t2.tv_nsec, at = t1.tv_sec * 1000000000ll + t1.tv_nsec,
+                        after = t3.tv_sec * 1000000000ll + t3.tv_nsec;
+        const _Bool dated = t1.tv_sec >= 1577836800;
+        if (!dated && (at < before || at > after)) {
+            (void)emit("pouch-hello: FAIL clock_gettime REALTIME is neither a date nor the time since the start\n");
+            return 1;
+        }
+        if (emit(dated ? "pouch-hello: clock_gettime ok (wired to 75: MONOTONIC advances, REALTIME > 2020)\n"
+                       : "pouch-hello: clock_gettime ok (wired to 75: MONOTONIC advances, REALTIME is the time since the start: no clock chip)\n") != 0)
             return 1;
     }
 

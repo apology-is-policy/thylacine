@@ -1,0 +1,675 @@
+// The controller and the card in its slot. docs/BOARD-STORAGE-DESIGN.md sections 5 to 7.
+//
+// What the BCM2711's controller asks for and others do not mind:
+//   - registers are written 32 bits at a time;
+//   - while the card's clock is slow, a write to one may be lost if the next one comes before the
+//     card's clock has gone round a few times (not for the data port);
+//   - it ends a read of several blocks with a CMD12 of its own, asked or not. So it is always asked.
+//
+// Never here: 1.8 V signalling (CMD11), for a card stays in it until its power goes, and the slot's
+// power cannot be cut on every board.
+
+/// Bytes of a sector, on every card that is driven here.
+pub const SECTOR: usize = 512;
+
+/// The registers of one controller, and a clock.
+pub trait Regs {
+    fn get(&mut self, at: u32) -> u32;
+    fn set(&mut self, at: u32, value: u32);
+    /// Nanoseconds, from any start. Never goes back.
+    fn now(&mut self) -> u64;
+    /// Lets at least so many nanoseconds go by.
+    fn pause(&mut self, ns: u64);
+}
+
+impl<T: Regs + ?Sized> Regs for &mut T {
+    fn get(&mut self, at: u32) -> u32 {
+        (**self).get(at)
+    }
+    fn set(&mut self, at: u32, value: u32) {
+        (**self).set(at, value)
+    }
+    fn now(&mut self) -> u64 {
+        (**self).now()
+    }
+    fn pause(&mut self, ns: u64) {
+        (**self).pause(ns)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The request leaves the card, is not made of whole sectors, or writes where nothing may.
+    Argument,
+    /// Nothing in the slot answers.
+    NoCard,
+    /// A controller or a card that is not driven here.
+    Unfit(&'static str),
+    /// The controller did not do in time what it was asked.
+    Controller(&'static str),
+    /// The command ended with these bits in the controller's status.
+    Command { index: u8, status: u32 },
+    /// The card's answer to the command has these bits, and one of them is an error.
+    Card { index: u8, answer: u32 },
+    /// It was taken out, stopped answering or never got ready again. It is not asked for anything any more.
+    Gone,
+}
+
+impl Error {
+    /// Whether it is the card that says that something went wrong, and not the way there.
+    fn of_the_card(&self) -> bool {
+        matches!(self, Error::Card { answer, .. } if answer & CARD_ERRORS & !WIRE_ERRORS != 0)
+    }
+}
+
+const BLOCK: u32 = 0x04; // size, and count << 16
+const ARGUMENT: u32 = 0x08;
+const COMMAND: u32 = 0x0c; // transfer mode, and command << 16
+const ANSWER: u32 = 0x10;
+const DATA: u32 = 0x20;
+const PRESENT: u32 = 0x24;
+const CONTROL: u32 = 0x28; // host control 1, and power << 8
+const CLOCK: u32 = 0x2c; // and timeout << 16, and reset << 24
+const STATUS: u32 = 0x30; // and the errors << 16
+const STATUS_ON: u32 = 0x34;
+const SIGNAL_ON: u32 = 0x38;
+const CONTROL2: u32 = 0x3c; // in the upper half
+const VERSION: u32 = 0xfc; // in the upper half
+
+const CMD_BUSY: u32 = 1 << 0; // PRESENT
+const DAT_BUSY: u32 = 1 << 1;
+
+const FOUR_LINES: u32 = 1 << 1; // CONTROL
+const HIGH_SPEED: u32 = 1 << 2;
+const POWER_3V3: u32 = 0x0e << 8;
+const POWER_ON: u32 = 0x01 << 8;
+
+const CLOCK_RUNS: u32 = 1 << 0; // CLOCK
+const CLOCK_STABLE: u32 = 1 << 1;
+const CLOCK_TO_CARD: u32 = 1 << 2;
+const TIMEOUT_LONGEST: u32 = 0x0e << 16;
+const RESET_ALL: u32 = 1 << 24;
+const RESET_LINES: u32 = 3 << 25;
+
+const COMMAND_DONE: u32 = 1 << 0; // STATUS
+const TRANSFER_DONE: u32 = 1 << 1;
+const ROOM_TO_WRITE: u32 = 1 << 4;
+const THERE_TO_READ: u32 = 1 << 5;
+const PUT_IN: u32 = 1 << 6;
+const TAKEN_OUT: u32 = 1 << 7;
+const ERRORS: u32 = 0xffff_0000;
+
+const COUNTED: u32 = 1 << 1; // COMMAND, transfer mode
+const AUTO_CMD12: u32 = 1 << 2;
+const TO_HOST: u32 = 1 << 4;
+const SEVERAL: u32 = 1 << 5;
+const WITH_DATA: u32 = 1 << 21;
+const ABORT: u32 = 3 << 22;
+
+// Bits of the card's status (R1).
+const CARD_ERRORS: u32 = 0xfdf9_a008;
+/// A command came with a wrong checksum, or one that did not fit, as after one that was lost.
+const WIRE_ERRORS: u32 = 3 << 22;
+const OUT_OF_RANGE: u32 = 1 << 31;
+const LOCKED: u32 = 1 << 25;
+const READY: u32 = 1 << 8;
+const TRANSFER: u32 = 4; // the state in which it takes the next command
+const SENDING: u32 = 5;
+const RECEIVING: u32 = 6;
+const PROGRAMMING: u32 = 7;
+
+const US: u64 = 1_000;
+const MS: u64 = 1_000_000;
+/// The clock for a card that nobody knows yet. The BCM2711's controller can hang at 100 kHz.
+const SLOWEST: u32 = 200_000;
+const SLOW: u32 = 400_000;
+/// Divided by the largest divider there is it is just slow enough.
+const FASTEST_INPUT: u32 = 2 * 1023 * SLOW;
+/// The longest that a card may take over one write: the standard says 500 ms, and cards say otherwise.
+const PROGRAM: u64 = 5_000 * MS;
+const TRIES: u32 = 3;
+/// Sectors in one command.
+const MOST: usize = 256;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    None,
+    /// The card's status.
+    Status,
+    /// The same, and then the card holds a line until it has done it.
+    Busy,
+    /// 128 bits.
+    Long,
+    /// 32 bits without a checksum.
+    Plain,
+    /// 32 bits that are not its status.
+    Word,
+}
+
+enum Data<'a> {
+    None,
+    In(&'a mut [u8], usize),
+    Out(&'a [u8]),
+}
+
+/// How fast the card is taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pace {
+    /// One line at 25 MHz.
+    Careful,
+    /// Four lines and 50 MHz, if the card has them.
+    Best,
+}
+
+/// What the controller knows of its slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot {
+    /// It says when the card is taken out.
+    Tells,
+    /// It has no line for that, or one that means nothing (`broken-cd` in the device tree).
+    Mute,
+}
+
+pub struct Card<R: Regs> {
+    r: R,
+    slot: Slot,
+    input_hz: u32,
+    hz: u32,
+    control: u32,
+    address: u32,
+    sectors: u64,
+    read_only: bool,
+    gone: bool,
+    /// The first write or `settle` that failed.
+    lost: Option<Error>,
+}
+
+impl<R: Regs> Card<R> {
+    /// Takes the controller over from whoever had it, and the card as well. `input_hz` is the rate of the
+    /// controller's input clock.
+    pub fn start(r: R, input_hz: u32, slot: Slot, pace: Pace) -> Result<Card<R>, Error> {
+        if !(SLOWEST..=FASTEST_INPUT).contains(&input_hz) {
+            return Err(Error::Unfit("the controller's input clock cannot be right"));
+        }
+        let mut c = Card { r, slot, input_hz, hz: 0, control: 0, address: 0, sectors: 0, read_only: false, gone: false, lost: None };
+        c.controller()?;
+        c.identify()?;
+        c.clock(25_000_000)?;
+        if pace == Pace::Best {
+            c.widen()?;
+        }
+        Ok(c)
+    }
+
+    pub fn sectors(&self) -> u64 {
+        self.sectors
+    }
+
+    /// The card says that it takes no writes.
+    pub fn read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn gone(&self) -> bool {
+        self.gone
+    }
+
+    /// The card's clock, in Hz, and over how many lines.
+    pub fn pace(&self) -> (u32, u32) {
+        (self.hz, if self.control & FOUR_LINES != 0 { 4 } else { 1 })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn regs(&mut self) -> &mut R {
+        &mut self.r
+    }
+
+    pub fn read(&mut self, at: u64, buf: &mut [u8]) -> Result<(), Error> {
+        self.fits(at, buf.len())?;
+        for (i, part) in buf.chunks_mut(MOST * SECTOR).enumerate() {
+            let at = at + (i * MOST) as u64;
+            self.tried(true, |c| c.read_once(at, part))?;
+        }
+        Ok(())
+    }
+
+    /// When this comes back without an error the card has programmed all of it. With one, any part of the
+    /// range may have the new bytes, and `settle` fails from then on.
+    pub fn write(&mut self, at: u64, buf: &[u8]) -> Result<(), Error> {
+        self.fits(at, buf.len())?;
+        if self.read_only {
+            return Err(Error::Argument);
+        }
+        for (i, part) in buf.chunks(MOST * SECTOR).enumerate() {
+            let at = at + (i * MOST) as u64;
+            self.lasting(|c| c.write_once(at, part))?;
+        }
+        Ok(())
+    }
+
+    /// Whether all that was written is on the card. Nothing is held back here and the card's own cache is off, so
+    /// this asks whether the card stands and has no error. After a write that failed, or this, it never says yes again:
+    /// a card tells an error once, and a later yes would cover it.
+    pub fn settle(&mut self) -> Result<(), Error> {
+        if self.gone {
+            return Err(Error::Gone);
+        }
+        if let Some(e) = self.lost {
+            return Err(e);
+        }
+        self.lasting(|c| c.ready())
+    }
+
+    /// Notes that something that was to be on the card is not.
+    pub(crate) fn lose(&mut self, e: Error) -> Error {
+        self.lost.get_or_insert(e);
+        e
+    }
+
+    fn lasting(&mut self, what: impl FnMut(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
+        self.tried(false, what).map_err(|e| self.lose(e))
+    }
+
+    fn fits(&self, at: u64, bytes: usize) -> Result<(), Error> {
+        let n = (bytes / SECTOR) as u64;
+        if self.gone {
+            return Err(Error::Gone);
+        }
+        if bytes % SECTOR != 0 || at > self.sectors || n > self.sectors - at {
+            return Err(Error::Argument);
+        }
+        Ok(())
+    }
+
+    /// Does it again when it failed on the way and the card is ready once more. The same blocks written twice are the
+    /// same blocks, however many of them came over the first time.
+    ///
+    /// An error of the card itself is asked away for a read alone, for then it is about that read: every write before it
+    /// was over, and without an error, before anything else was asked. After a write it can be about any sector.
+    fn tried(&mut self, reading: bool, mut what: impl FnMut(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
+        let mut left = TRIES;
+        loop {
+            let mut e = match what(self) {
+                Ok(()) => return Ok(()),
+                Err(e) => e,
+            };
+            left -= 1;
+            let answer = self.recover()?;
+            if !e.of_the_card() && answer != 0 {
+                e = Error::Card { index: 13, answer };
+            }
+            if left == 0 || (!reading && e.of_the_card()) {
+                return Err(e);
+            }
+        }
+    }
+
+    fn read_once(&mut self, at: u64, buf: &mut [u8]) -> Result<(), Error> {
+        let n = buf.len() / SECTOR;
+        let index = if n == 1 { 17 } else { 18 };
+        self.command(index, at as u32, Answer::Status, Data::In(buf, SECTOR))?;
+        // A card may look past its last sector before it is told to stop, and complain about it.
+        let last = at + n as u64 == self.sectors;
+        self.stopped(index, n, if last { OUT_OF_RANGE } else { 0 })
+    }
+
+    fn write_once(&mut self, at: u64, buf: &[u8]) -> Result<(), Error> {
+        let n = buf.len() / SECTOR;
+        let index = if n == 1 { 24 } else { 25 };
+        self.command(index, at as u32, Answer::Status, Data::Out(buf))?;
+        self.stopped(index, n, 0)?;
+        self.ready()
+    }
+
+    /// The answer to the CMD12 that the controller sent after several blocks. What went wrong with one of them
+    /// stands there and nowhere else, for the card forgets it when it has said it.
+    fn stopped(&mut self, index: u8, blocks: usize, forgive: u32) -> Result<(), Error> {
+        if blocks == 1 {
+            return Ok(());
+        }
+        let answer = self.r.get(ANSWER + 12);
+        if answer & CARD_ERRORS & !forgive != 0 {
+            return Err(Error::Card { index, answer });
+        }
+        Ok(())
+    }
+
+    /// Waits until the card takes the next command.
+    fn ready(&mut self) -> Result<(), Error> {
+        let end = self.r.now() + PROGRAM;
+        loop {
+            let late = self.r.now() >= end;
+            let a = self.command(13, self.address, Answer::Status, Data::None)?[0];
+            if a & READY != 0 && state(a) == TRANSFER {
+                return Ok(());
+            }
+            if late {
+                return Err(Error::Card { index: 13, answer: a });
+            }
+            self.r.pause(20 * US);
+        }
+    }
+
+    /// Brings controller and card back to where the next command may come, and says which errors the card told of
+    /// meanwhile, for it tells each of them once. A card that does not get there is gone.
+    fn recover(&mut self) -> Result<u32, Error> {
+        let end = self.r.now() + PROGRAM;
+        let (mut misses, mut told) = (0, 0);
+        if self.gone || self.reset_lines().is_err() {
+            misses = TRIES;
+        }
+        while misses < TRIES && !self.gone {
+            let late = self.r.now() >= end;
+            let a = match self.command(13, self.address, Answer::Word, Data::None) {
+                Ok(a) => a[0],
+                Err(_) => {
+                    misses += 1;
+                    continue;
+                }
+            };
+            told |= a;
+            match state(a) {
+                TRANSFER if a & READY != 0 => return Ok(told & CARD_ERRORS & !WIRE_ERRORS),
+                SENDING | RECEIVING => match self.command(12, 0, Answer::Busy, Data::None) {
+                    Ok(a) => told |= a[0],
+                    Err(Error::Card { answer, .. }) => told |= answer,
+                    Err(_) => {}
+                },
+                TRANSFER | PROGRAMMING => self.r.pause(100 * US),
+                // Any other state is one that only a card has which was started anew.
+                _ => break,
+            }
+            if late {
+                break;
+            }
+        }
+        self.gone = true;
+        Err(Error::Gone)
+    }
+
+    fn controller(&mut self) -> Result<(), Error> {
+        if self.r.get(VERSION) >> 16 & 0xff < 2 {
+            return Err(Error::Unfit("the controller is older than version 3 of the standard"));
+        }
+        self.put(CLOCK, RESET_ALL);
+        self.wait(CLOCK, RESET_ALL, 0, 100 * MS).map_err(|_| Error::Controller("it does not end its reset"))?;
+        self.put(CONTROL2, 0);
+        self.put(CONTROL, POWER_3V3);
+        self.control = POWER_3V3 | POWER_ON;
+        self.put(CONTROL, self.control);
+        self.put(CLOCK, TIMEOUT_LONGEST);
+        self.put(SIGNAL_ON, 0);
+        self.put(STATUS_ON, if self.slot == Slot::Tells { !0 } else { !(PUT_IN | TAKEN_OUT) });
+        self.clock(SLOW)?;
+        // The supply rises, and the card wants 74 rounds of its clock.
+        self.r.pause(5 * MS);
+        Ok(())
+    }
+
+    /// Sets the card's clock to at most `hz`. Not while a command is on its way.
+    fn clock(&mut self, hz: u32) -> Result<(), Error> {
+        let half = if self.input_hz <= hz { 0 } else { self.input_hz.div_ceil(2 * hz) };
+        let bits = TIMEOUT_LONGEST | (half & 0xff) << 8 | (half >> 8) << 6;
+        self.put(CLOCK, TIMEOUT_LONGEST);
+        self.put(CLOCK, bits | CLOCK_RUNS);
+        self.wait(CLOCK, CLOCK_STABLE, CLOCK_STABLE, 150 * MS).map_err(|_| Error::Controller("its clock does not settle"))?;
+        self.put(CLOCK, bits | CLOCK_RUNS | CLOCK_TO_CARD);
+        self.hz = if half == 0 { self.input_hz } else { self.input_hz / (2 * half) };
+        Ok(())
+    }
+
+    fn identify(&mut self) -> Result<(), Error> {
+        let mut seen = false;
+        for _ in 0..TRIES {
+            self.command(0, 0, Answer::None, Data::None)?;
+            self.r.pause(MS);
+            match self.command(8, 0x1aa, Answer::Word, Data::None) {
+                Ok(a) if a[0] & 0xfff == 0x1aa => {
+                    seen = true;
+                    break;
+                }
+                Ok(_) => return Err(Error::Unfit("the card does not run at 3.3 V")),
+                Err(_) => {}
+            }
+        }
+        if !seen {
+            // A card of the first version answers this one.
+            return match self.command(55, 0, Answer::Word, Data::None) {
+                Ok(_) => Err(Error::Unfit("a card of the first version (2 GB at most)")),
+                Err(_) => Err(Error::NoCard),
+            };
+        }
+        // It starts itself up while it is asked. 2.7 to 3.6 V, large cards welcome, and no word of 1.8 V.
+        let end = self.r.now() + 2_000 * MS;
+        let ocr = loop {
+            let late = self.r.now() >= end;
+            self.command(55, 0, Answer::Status, Data::None)?;
+            let a = self.command(41, 0x40ff_8000, Answer::Plain, Data::None)?[0];
+            if a >> 31 != 0 {
+                break a;
+            }
+            if late {
+                return Err(Error::Unfit("the card does not get up"));
+            }
+            self.r.pause(10 * MS);
+        };
+        if ocr >> 30 & 1 == 0 {
+            return Err(Error::Unfit("a card of standard capacity (2 GB at most)"));
+        }
+        self.command(2, 0, Answer::Long, Data::None)?;
+        for _ in 0..TRIES {
+            let a = self.command(3, 0, Answer::Word, Data::None)?[0];
+            if a & 0xe000 != 0 {
+                return Err(Error::Card { index: 3, answer: a });
+            }
+            // It may choose 0, which selects nobody, and is asked for another one then.
+            self.address = a & 0xffff_0000;
+            if self.address != 0 {
+                break;
+            }
+        }
+        if self.address == 0 {
+            return Err(Error::Unfit("the card has no address"));
+        }
+        let csd = self.command(9, self.address, Answer::Long, Data::None)?;
+        if bits(&csd, 127, 126) != 1 {
+            return Err(Error::Unfit("the card describes itself in a form that is not known here"));
+        }
+        self.sectors = (bits(&csd, 69, 48) as u64 + 1) * 1024;
+        self.read_only = bits(&csd, 13, 12) != 0;
+        let a = self.command(7, self.address, Answer::Busy, Data::None)?[0];
+        if a & LOCKED != 0 {
+            return Err(Error::Unfit("the card is locked with a password"));
+        }
+        self.ready()
+    }
+
+    /// Four lines and High Speed, each if the card has it, and each only if the first sector then reads as before.
+    fn widen(&mut self) -> Result<(), Error> {
+        let mut before = [0u8; SECTOR];
+        self.read_once(0, &mut before)?;
+
+        let mut scr = [0u8; 8];
+        self.command(55, self.address, Answer::Status, Data::None)?;
+        self.command(51, 0, Answer::Status, Data::In(&mut scr, 8))?;
+        if scr[1] & 4 != 0 {
+            // First its pull-up on the third line goes, by which a slot sees that there is a card.
+            self.command(55, self.address, Answer::Status, Data::None)?;
+            self.command(42, 0, Answer::Status, Data::None)?;
+            self.command(55, self.address, Answer::Status, Data::None)?;
+            self.command(6, 2, Answer::Status, Data::None)?;
+            self.control |= FOUR_LINES;
+            self.put(CONTROL, self.control);
+            self.reads_as(&before, "four lines read other bytes than one")?;
+        }
+        // CMD6 came with version 1.10.
+        if scr[0] & 0xf != 0 {
+            let mut now = [0u8; 64];
+            self.command(6, 0x00ff_fff1, Answer::Status, Data::In(&mut now, 64))?;
+            if now[13] & 2 != 0 {
+                self.command(6, 0x80ff_fff1, Answer::Status, Data::In(&mut now, 64))?;
+                if now[16] & 0xf == 1 {
+                    self.control |= HIGH_SPEED;
+                    self.put(CONTROL, self.control);
+                    self.clock(50_000_000)?;
+                    self.reads_as(&before, "High Speed reads other bytes than 25 MHz")?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn reads_as(&mut self, before: &[u8; SECTOR], what: &'static str) -> Result<(), Error> {
+        let mut now = [0u8; SECTOR];
+        self.read_once(0, &mut now)?;
+        if now != *before {
+            return Err(Error::Controller(what));
+        }
+        Ok(())
+    }
+
+    /// One command, its answer, and its data. After an error the controller's lines are free again, and nothing is
+    /// known about the card.
+    fn command(&mut self, index: u8, argument: u32, answer: Answer, data: Data) -> Result<[u32; 4], Error> {
+        let mut word = (index as u32) << 24;
+        word |= match answer {
+            Answer::None => 0,
+            Answer::Long => 1 << 16 | 1 << 19,
+            Answer::Plain => 2 << 16,
+            Answer::Status | Answer::Word => 2 << 16 | 3 << 19,
+            Answer::Busy => 3 << 16 | 3 << 19,
+        };
+        let block = match &data {
+            Data::None => 0,
+            Data::In(buf, size) => {
+                word |= WITH_DATA | TO_HOST | COUNTED;
+                (*size | (buf.len() / size) << 16) as u32
+            }
+            Data::Out(buf) => {
+                word |= WITH_DATA | COUNTED;
+                (SECTOR | (buf.len() / SECTOR) << 16) as u32
+            }
+        };
+        if block >> 16 > 1 {
+            word |= SEVERAL | AUTO_CMD12;
+        }
+        let mut busy = CMD_BUSY;
+        if index == 12 {
+            word |= ABORT;
+        } else if block != 0 || answer == Answer::Busy {
+            busy |= DAT_BUSY;
+        }
+
+        if self.wait(PRESENT, busy, 0, 100 * MS).is_err() {
+            let _ = self.reset_lines();
+            return Err(Error::Controller("its lines are not free"));
+        }
+        self.put(STATUS, !TAKEN_OUT);
+        self.status()?;
+        if block != 0 {
+            self.put(BLOCK, block);
+        }
+        self.put(ARGUMENT, argument);
+        self.put(COMMAND, word);
+        self.done(index, COMMAND_DONE, 1_000 * MS)?;
+        let a = [self.r.get(ANSWER), self.r.get(ANSWER + 4), self.r.get(ANSWER + 8), self.r.get(ANSWER + 12)];
+        if matches!(answer, Answer::Status | Answer::Busy) && a[0] & CARD_ERRORS != 0 {
+            let _ = self.reset_lines();
+            return Err(Error::Card { index, answer: a[0] });
+        }
+        match data {
+            Data::None if answer == Answer::Busy => self.done(index, TRANSFER_DONE, PROGRAM)?,
+            Data::None => {}
+            Data::In(buf, size) => {
+                for block in buf.chunks_exact_mut(size) {
+                    self.done(index, THERE_TO_READ, 1_000 * MS)?;
+                    for w in block.chunks_exact_mut(4) {
+                        w.copy_from_slice(&self.r.get(DATA).to_le_bytes());
+                    }
+                }
+                self.done(index, TRANSFER_DONE, 1_000 * MS)?;
+            }
+            Data::Out(buf) => {
+                for block in buf.chunks_exact(SECTOR) {
+                    self.done(index, ROOM_TO_WRITE, PROGRAM)?;
+                    for w in block.chunks_exact(4) {
+                        self.r.set(DATA, u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+                    }
+                }
+                self.done(index, TRANSFER_DONE, PROGRAM)?;
+            }
+        }
+        Ok(a)
+    }
+
+    /// Waits for one bit of the status and takes it away, so that the next one is a new one.
+    fn done(&mut self, index: u8, bit: u32, ns: u64) -> Result<(), Error> {
+        let end = self.r.now() + ns;
+        let mut nap = US;
+        loop {
+            let late = self.r.now() >= end;
+            let status = self.status()?;
+            if status & ERRORS != 0 || (late && status & bit == 0) {
+                let _ = self.reset_lines();
+                return Err(Error::Command { index, status });
+            }
+            if status & bit != 0 {
+                self.put(STATUS, bit);
+                return Ok(());
+            }
+            self.r.pause(nap);
+            nap = (nap * 2).min(50 * US);
+        }
+    }
+
+    fn reset_lines(&mut self) -> Result<(), Error> {
+        let clock = self.r.get(CLOCK) & 0x00ff_ffff;
+        self.put(CLOCK, clock | RESET_LINES);
+        self.wait(CLOCK, RESET_LINES, 0, 100 * MS).map_err(|_| Error::Controller("it does not free its lines"))?;
+        self.put(STATUS, !TAKEN_OUT);
+        Ok(())
+    }
+
+    /// The controller's status. That the card was taken out goes before all else that stands there, and is never
+    /// wiped away: whatever answers after that is another card, or the same one without what it was doing.
+    fn status(&mut self) -> Result<u32, Error> {
+        let status = self.r.get(STATUS);
+        if self.slot == Slot::Tells && status & TAKEN_OUT != 0 {
+            self.gone = true;
+            return Err(Error::Gone);
+        }
+        Ok(status)
+    }
+
+    fn wait(&mut self, at: u32, mask: u32, want: u32, ns: u64) -> Result<(), ()> {
+        let end = self.r.now() + ns;
+        loop {
+            let late = self.r.now() >= end;
+            if self.r.get(at) & mask == want {
+                return Ok(());
+            }
+            if late {
+                return Err(());
+            }
+            self.r.pause(US);
+        }
+    }
+
+    fn put(&mut self, at: u32, value: u32) {
+        self.r.set(at, value);
+        if self.hz <= SLOW {
+            let round = 1_000_000_000 / self.hz.max(SLOW / 2) as u64;
+            self.r.pause(4 * round);
+        }
+    }
+}
+
+fn state(answer: u32) -> u32 {
+    answer >> 9 & 0xf
+}
+
+/// Bits of a 128-bit answer, numbered as the card's standard has them. The lowest eight, a checksum, are not there.
+fn bits(a: &[u32; 4], high: u32, low: u32) -> u32 {
+    let whole = a[0] as u128 | (a[1] as u128) << 32 | (a[2] as u128) << 64 | (a[3] as u128) << 96;
+    (whole >> (low - 8)) as u32 & ((1u64 << (high - low + 1)) - 1) as u32
+}
