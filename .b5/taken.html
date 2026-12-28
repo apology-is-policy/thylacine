@@ -394,6 +394,23 @@ const deeds = {
             network.sendWithAsyncReply(asks.destinationID, asks.name, asWorker(withNumber(withNumber(goes, 0, 10000n + n * mine + worker), 8, n), 16, worker), () => { });
         await later(500); tell('sent');
     },
+    // A process is made a client of another site's worker. It captures its own main-frame navigation's load (a resulting client,
+    // its own first party) and rewrites only the address's host to the other site. With the main-frame flag the network's process
+    // takes the address's own origin, finds that site's worker, and tells this process its registration. The first party stays its
+    // own, so the load is let through. It witnesses the browser's word that it is now controlled by that worker.
+    controls: async () => {
+        const told = id('WebSWClientConnection_SetServiceWorkerClientIsControlled');
+        let controlled = 'nobody';
+        IPC.addIncomingMessageListener('Networking', message => {
+            if (message.name === told && places(new Uint8Array(message.buffer), 'localhost').length)
+                controlled = "another's worker";
+        });
+        const message = await caught('Networking', 'NetworkConnectionToWebProcess_ScheduleResourceLoad', '127.0.0.1', () => { location.href = `${web.replace('localhost', '127.0.0.1')}slow`; });
+        const forged = body(message).slice(), at = places(forged, '127.0.0.1')[0];
+        forged.set(bytes('localhost'), at);
+        IPC.sendMessage('Networking', message.destinationID, message.name, forged);
+        await later(1500); tell(controlled);
+    },
     // Its user goes back, and it answers the honest question by the engine with one more for a frame of its own: with the number of that way, and another address.
     intrudes: async () => {
         const { body: state } = await own(), main = numberAt(state, fieldsOf(state).frame), child = numberAt(body(await framed(`${web}x`)), 0), asks = 'WebPageProxy_DecidePolicyForNavigationActionAsync';

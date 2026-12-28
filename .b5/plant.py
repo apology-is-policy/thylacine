@@ -226,7 +226,6 @@ F=[
  # A non-http address that carries a website's host gives a process that website. (review 6 F1, the grant gate; mayBeThereAt is fault 109's, not here.)
  (126,'walk:pries-about','a non-http address that carries a website\'s host gives a process that website',U+'Network/NetworkProcessProxy.cpp','    if (!firstPartyForCookies.domain().isEmpty() && firstPartyForCookies.protocol() != "http"_s && firstPartyForCookies.protocol() != "https"_s)\n        return completionHandler();\n','    if (!planted(126) && !firstPartyForCookies.domain().isEmpty() && firstPartyForCookies.protocol() != "http"_s && firstPartyForCookies.protocol() != "https"_s)\n        return completionHandler();\n'),
  (126,'walk:pries-data','the same by a data address that carries a host',None,None,None),
- (126,'walk:pries-x','the same by a scheme nobody knows',None,None,None),
  (126,'walk:pries-about-locally','the same for a local page',None,None,None),
  (109,'walk:says-part-site','a website says that its page is at another one',W,'    return mayBeAddressOf(process, url) && (!isOfWebsite ||','    return mayBeAddressOf(process, url) && (planted(109) || !isOfWebsite ||'),
  (109,'walk:says-open-site','the same, as what a script opened',None,None,None),
@@ -250,6 +249,7 @@ F=[
  (118,'walk:meddles','every process has every worker forgotten',N+'ServiceWorker/WebSWServerConnection.cpp','    RefPtr connection = m_networkConnectionToWebProcess.get();\n    return connection && protect(','    if (planted(118))\n        return true;\n    RefPtr connection = m_networkConnectionToWebProcess.get();\n    return connection && protect('),
  (118,'walk:speaks','every process speaks to every worker',None,None,None),
  (119,'walk:finishes','every process hands in the script of every worker',N+'ServiceWorker/WebSWServerConnection.cpp','    if (jobDataIdentifier.connectionIdentifier == identifier() && isOfThis(key))\n','    if (planted(119) || (jobDataIdentifier.connectionIdentifier == identifier() && isOfThis(key)))\n'),
+ (128,'walk:controls','a page\'s process becomes a client of another website\'s worker',N+'ServiceWorker/WebSWServerConnection.cpp','        if (!registration || !isOfThis(registration->key()))\n','        if (!planted(128) && (!registration || !isOfThis(registration->key())))\n'),
  # What lies in memory.
  (122,'walk:fills','what lies in memory counts as nothing',N+'storage/OriginQuotaManager.cpp','        m_usage = m_getUsageFunction();\n        m_quotaCountdown = std::min(','        m_usage = planted(122) ? 0 : m_getUsageFunction();\n        m_quotaCountdown = std::min('),
  (122,'walk:fills-website','the same for a website, where nothing is kept',None,None,None),

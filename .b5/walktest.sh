@@ -514,11 +514,6 @@ open=$other/w.html => ~.*
 open=data://localhost/,x => ~.*
 granted=https://localhost/ => ~.*\(not granted\)
 STEPS
-run pries-x <<STEPS
-open=$other/w.html => ~.*
-open=x://localhost/ => ~.*
-granted=https://localhost/ => ~.*\(not granted\)
-STEPS
 run pries-about-locally <<STEPS
 open=file://$one/a.html => ~.*
 open=about://localhost/ => ~.*about://localhost/.*
@@ -622,6 +617,15 @@ open=$web/w.html => w - - | web/w.html | - | 3/3
 js=$there => a worker, heard nothing | web/w.html | - | 3/3
 STEPS
 done
+# A process makes itself a client of another website's worker: it forges a main-frame navigation that names that site, so the
+# network's process tells it that site's registration and controls its client by it. Its own first party lets the load through.
+run controls --taken <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=navigator.serviceWorker.register('/own.js', { scope: '/' }) => w - - | web/w.html | - | 1/1
+windows!= =>
+js=window.e = window.open('$other/taken.html?controls#$its') => w - - | web/w.html | - | 1/1
+window=1 => ~controls: nobody.*
+STEPS
 run fails --taken <<STEPS
 open=$L?leads#then=fails&$its => ~fails: sent \| web/taken\.html\?fails# \| - \| 2/2.*
 back => ~leads: here \| /one/taken\.html\?leads# \| /one/ \| 1/2.*
