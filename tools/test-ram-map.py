@@ -29,7 +29,7 @@ FAULTS: dict[str, tuple[str, ...]] = {
     "ram_of_whole_pages": ("return unite(&m->ram, some) && (whole.start >= whole.end || unite(&m->banks, whole));", "return whole.start >= whole.end || (unite(&m->ram, some) && unite(&m->banks, whole));"),
     "ram_may_overflow": ("return unite(&m->ram, some) && (", "unite(&m->ram, some);\n    return ("),
     "bank_start_down": ("{ page_up(start), page_down(start + size) }", "{ page_down(start), page_down(start + size) }"),
-    "hold_rounded_in": ("r = { page_down(start), page_up(start + size) }", "{ page_up(start), page_down(start + size) }"),
+    "hold_rounded_in": ("r = { page_down(start), page_up(start + size) }", "r = { page_up(start), page_down(start + size) }"),
     "hold_end_down": ("r = { page_down(start), page_up(start + size) }", "r = { page_down(start), page_down(start + size) }"),
     "empty_hold": ("    if (size == 0) return true;\n    if (wraps(start, size)) return false;\n    const struct ram_range r", "    if (wraps(start, size)) return false;\n    const struct ram_range r"),
     "empty_bank": ("    if (size == 0) return true;\n    if (wraps(start, size)) return false;\n    const struct ram_range some", "    if (wraps(start, size)) return false;\n    const struct ram_range some"),
