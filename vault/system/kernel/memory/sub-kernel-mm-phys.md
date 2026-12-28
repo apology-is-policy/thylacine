@@ -3,13 +3,13 @@ id: sub-kernel-mm-phys
 type: sub
 parent: moc-kernel-memory
 title: "The page allocator — phys bootstrap, buddy, per-CPU magazines"
-code: ["mm/phys.c", "mm/phys.h", "mm/buddy.c", "mm/buddy.h", "mm/magazines.c", "mm/magazines.h", "kernel/include/thylacine/page.h", "kernel/test/test_phys.c"]
+code: ["mm/phys.c", "mm/phys.h", "mm/rammap.c", "mm/rammap.h", "mm/buddy.c", "mm/buddy.h", "mm/magazines.c", "mm/magazines.h", "kernel/include/thylacine/page.h", "kernel/test/test_phys.c", "tools/test-ram-map.py", "tools/host-tests/ram-map.c"]
 audit: hard
 guarded-by: [inv-i32]
 validated-by: [gate-smp, spec-capacity, gate-magazines-tsan]
 locks: [lock-buddy-zone, lock-magazine-set]
 created: 2026-08-01
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 
 ## Shared-memory accounting review
@@ -104,6 +104,27 @@ table lists it as a trigger surface in its own right.
   the allocator.
 
 ## Mechanism
+
+**One map of a board's memory** (`mm/rammap.c`, 2026-12-28; `docs/BOARD-MEMORY-DESIGN.md`).
+A real board has more than one bank, holes between them and pages that its firmware keeps,
+and until now the allocator, the direct map and the claims of hardware registers each had
+an idea of their own where RAM is. `struct ram_map` is to be asked by all of them. It has
+three sorted lists of whole pages in which no two ranges touch: the banks, what is held,
+and the part of it that nobody may map. A bank counts with the pages that lie in one of
+its tuples whole, a hold with every page it touches. An addition that wraps or finds the
+list of 32 full is refused, and the boot has to stop on it: a map that is short of
+something would give out a page that is somebody's.
+
+One number, `top`, says how much of the RAM is used. The reach of the direct map, the
+span from the first bank (which decides how many frames there are) and the sum each lower
+it. RAM above it stays in the banks, so that no hardware claim can have it. One walk,
+"the banks below `top` less a list", gives the free runs with one list and the mapped
+runs with the other.
+
+The file knows no device tree and no register. `tools/test-ram-map.py` holds it against
+one flag for each of 96 pages, over 120,000 random maps at address 0, at 1 GiB and at the
+last address there is; 46 planted faults, all seen. **Nothing calls it yet**: `phys_init`
+below still takes the first bank.
 
 **The F3 cap**: `zone_end = min(DTB end, mem_base + 8 GiB)` — the
 direct map (`l1_directmap[1..8]`) reaches PA [1 GiB, 9 GiB), and

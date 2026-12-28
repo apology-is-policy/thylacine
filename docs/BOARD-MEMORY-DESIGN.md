@@ -290,7 +290,7 @@ To be worked into sections 3, 4 and 6 with M1 and M4; each needs a test or a sta
 15. `lib/dtb.c` is built with `-mstrict-align`: it runs with the MMU off, and clang joined the loads of two
     cells. M4 asks the same of the other C that runs there (`kaslr.c`, `mmu.c`).
 
-## 12. M2 as decided before it is written (2026-12-28)
+## 12. M2 as decided before it was written (2026-12-28; written the same day, `mm/rammap.c`)
 
 - `mm/rammap.{h,c}`: one type of list, `struct ram_list { u32 n; struct ram_range r[RAM_RANGES_MAX]; }` with 32
   places, sorted, disjoint, not touching; `struct ram_map { struct ram_list banks, held, nomap; paddr_t top; }`.

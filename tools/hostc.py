@@ -71,7 +71,7 @@ def unseen(program: pathlib.Path, src: pathlib.Path, faults: dict[str, tuple[str
     if lost := [name for name, pairs in faults.items() if any(text.count(old) != 1 for old in pairs[::2])]:
         print(f"FAIL: these faults do not find their text once: {lost}")
         return len(lost)
-    once = compiled(program, logs / "program.o", "-c")
+    once = compiled(program, logs / "program.o", "-c", home=src.parent)
 
     def plant(name: str) -> list[str]:
         copy, planted = logs / f"{name}.c", text

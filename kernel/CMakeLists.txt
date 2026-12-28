@@ -56,6 +56,7 @@ set(KERNEL_SRCS
     ../mm/buddy.c
     ../mm/magazines.c
     ../mm/phys.c
+    ../mm/rammap.c
     ../mm/slub.c
     territory.c
     clockwatch.c
