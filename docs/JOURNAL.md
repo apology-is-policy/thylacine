@@ -23,6 +23,23 @@ needed the operator.
 
 ---
 
+## 2026-12-28 -- leda and Astra: five cures on main, and memory that the board's devices reach
+
+**On main** (`449e138f3`): what the reviewers had found in the bare metal half and main has too. A key that is pressed during the boot no longer leaves the console deaf, two PCI claims at once no longer share an address, and three smaller ones. On the Mac: 3374 of 3374, the whole boot in 120 s against 118 s without the cures. `ls-early-key` is green on it. On main's old kernel it sends the user's name and gets no password prompt, so the deaf console has been seen in a guest now and not only read in the code.
+
+**The second review** (rounds 48 and 49, Opus on Opus, over the cures of the first): 0 P0, 0 P1, 2 P2, 20 P3. The P2 on main's side: a frame of messages behind a bus that translates was held no more. The other one was a sentence: I had told drivers two different things about when to acknowledge a level line, both wrong. All cured (`867ee85c4`, `a01dcf30d`) but three points: two devices on one line, which wants a vote first; a press of the power button in a guest; and random boards at the limits of 8 and 16 GiB.
+
+**Memory for devices** (`364efd5f4` to `47c9ac2c1`, design section 20). Some of the uConsole's devices reach the first GiB only, none sees the CPU's caches, and a device goes on writing when its driver has died, since the kernel can stop virtio and PCI and nothing else. So 64 MiB that all of them reach are held at boot, not cacheable in any map, and each piece is given out once. Astra's list of what the first drivers hold comes to 12.4 MiB. On GitHub 58 of 58 boards; the kernel's suite on a board with the region has the same red tests as without it, name for name. **Not yet: its review, a boot on our own machines, the board.**
+
+**Wrong turns of mine.**
+- I told the operator that a boot had missed its 90 seconds because of a heavy test beside it. The image has Go in it and wants 300; the script looks for `build/go/goroot`, which my copied tree did not have.
+- The first suite with the region ended in "kobj_dma_unref of corrupted KObj_DMA". It was the test: it waited for a claim to be refused, and a buffer that costs nothing has no claim. Seven tests asked a driver's buffer who pays for it.
+- Three planted faults were not seen, in three host programs. One of them took away a check against a division by zero; Arm answers that division, and the answer happened to be right. Planted faults trap there now.
+- `ram_find` took a pointer to another type on the Mac than on GitHub's machines. The compiler on the Mac said so at once, two GitHub runs did not.
+- An automatic merge made one function out of two whose "false" was the other's success. Every PCI claim would have been refused. I saw it because I read the merged function and not the conflicts alone.
+
+**Open.** Audit round 50 over all of this, a run of everything over the merge (`78163892d`), the first boot of this branch under HVF since its register changes, and the operator's vote on the texts of ARCHITECTURE.md.
+
 ## 2026-12-28 -- leda and Astra: what four reviewers found in the bare metal half, and what the cures broke
 
 Four reviewers read the kernel's half at `edb0b2116` side by side: 36 findings, none P0, one P1, twelve P2, twenty-three P3. All are cured on `bare-metal` but two halves that `docs/BOARD-MEMORY-DESIGN.md` section 19 names. **Nothing has run on the board, and the cures have not had their own review yet**: it began when this was written.

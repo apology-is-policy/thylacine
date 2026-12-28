@@ -561,7 +561,7 @@ reason. The planted faults of the run on GitHub said so.
 
 A second review reads the cures alone, since thirteen of the findings were P1 or P2.
 
-## 20. Memory for a device: how far it reaches, and what it still writes (2026-12-28; written, not booted yet)
+## 20. Memory for a device: how far it reaches, and what it still writes (2026-12-28; boots on GitHub's machines, under review)
 
 Third form, after Astra's 1018 to 1020. Two things that QEMU's machine never asked, and both have to stand before the first driver
 whose device goes to memory by itself.
