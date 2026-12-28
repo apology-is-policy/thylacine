@@ -14,7 +14,7 @@ hazards: []
 abis: []
 design: ["docs/AURORA.md", "docs/HALCYON.md section 13.4", "docs/HALCYON.md section 14.3", "docs/KAUA-TERM.md", "docs/UTOPIA-VISUAL.md section 1", "docs/AURORA-CONFIG.md"]
 created: 2026-09-05
-updated: 2026-12-25
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -243,6 +243,20 @@ the fragment it holds before the next row leaves; coalesced into one
 `ScrollOff`, the two rows used to glue. Inside an ED 2/3 or RIS byte the erased
 rows are pushed BEFORE the restart, so row 0's continuation reaches the
 fragment before it is ended (round-2 F4).
+
+**A screen erased from the start of a row begins a line there (2026-12-28).** ED 0
+from column 0 goes through `restart_row`: for row 0 that is `restart_top`, for any
+other it clears `wrapped` of the row ABOVE, turns that row's blanks behind its
+text into cells that nothing was written to (default ink, no span), and marks the
+row. A shell's prompt depends on it ([[sub-utopia-interactive]]): it reaches a
+fresh row by going round the edge with blanks. In a tagged zone each of those has
+the zone's serial, so without the second step the reflow and a tile would keep
+them as text, and the line above the prompt would have an empty row below it.
+The price: an editor that erases the screen from the start of a continuation row,
+and writes only that row again, has its line cut in two. EL does not do this (row
+0 excepted, where it always did), nor does a glyph written at column 0 after a
+`\r`. On a screen of one row the text has scrolled off before the erase, blanks
+and all.
 
 **AltLeave carries the main screen as it stood (round-2 F1).** The boundary
 holds the restored main's cells, wrap flags, cursor and top flag at the leave,
