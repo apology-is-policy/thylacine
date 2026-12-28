@@ -170,9 +170,8 @@ dev9p serves the five lock slots of [[sub-kernel-dev]] for
   what stood at the close (`j->staged`), since a flush can retire before the closer looks,
   as the first of a lock's two jobs always does. It also gives back the buffer, and
   reports a failure itself, its own or the latch that flush left, since nobody reads the
-  latch from there. A thread no death
-  reaches sleeps out a peer's flush (`wb_flush_wait`, doubling to 64 ms) rather than
-  yield for as long as a server hangs. A dying last close of an attach root queues the
+  latch from there. It sleeps out
+  a peer's flush as every waiter does (`wb_flush_wait`, doubling to 64 ms). A dying last close of an attach root queues the
   job with no holder, since no clunk follows it. Legs:
   `p9_closer.dying_last_close_with_holder`, `.job_loses_a_run_loudly`,
   `.job_waits_out_a_peer_flush`, `.job_drops_a_flush_that_retired_first`,
@@ -765,18 +764,21 @@ completed flushes and through-writes), `wb_flushers` (freezes the run),
 `wb_err` (the latched NFS-model errno).
 
 `wb_write_prepare` decides: latched error → return it; stageable (anchored
-+ exactly-append + ≤ `DEV9P_WB_STAGE_MAX` 32 KiB + no flusher) → stage;
-run-full → inline flush then retry the stage; non-append with a live run →
-if DISJOINT from a frozen mid-flight run, write through immediately
-(appends-never-wait); if overlapping, flush FIRST (ordering: the staged
-older bytes must land before an interior pwrite) then write through;
-budget/alloc denial → write through (graceful — the budget is a DoS floor,
-not correctness).
++ exactly-append + ≤ `DEV9P_WB_STAGE_MAX` 32 KiB) → stage, behind the wait for a
+flush that is in the air; run-full → inline flush then retry the stage;
+everything else goes through, and so does an append with no budget or no memory to
+be held (graceful — the budget is a DoS floor, not correctness).
+`wb_go_through_locked` is the one way there: what is held is flushed FIRST, so the
+server has the older bytes before the write. An append sent beside the run would
+be disjoint from it and still not order-free: the server takes requests in any
+order, and a commit between the two leaves zeros in the run's place after a power cut.
 
 `wb_flush_locked` is **single-flight** (the SA-F1 close): a second
-flush-needing party yield-waits (`sched()` loop — the on_cpu-spin class:
-bounded by the flusher's independent progress incl. its #811 death-unwind;
-no Rendez → no new I-9 leg). A duplicate flush would be UNSOUND, not
+flush-needing party waits in `wb_flight_wait_locked`, a sleep that doubles from 1
+to 64 ms (`wb_flush_wait`) and that nobody wakes: no new I-9 leg. The flusher can
+be a closer with the ager's job, so a program with one thread meets this wait, for
+as long as the server takes. A death ends it with EIO and a caught note with
+EINTR, the run staged as it was. A duplicate flush would be UNSOUND, not
 redundant: it completes while the first flusher's stale residual chunks
 still fly, an ordering-dependent through-write lands between, and the
 residuals silently overwrite it. The flusher count freezes the run (no
@@ -811,7 +813,20 @@ release), with a reference on the holder's Spoor, and `wb_aging` keeps a second 
 while that stands. On a closer a flush ends its run, landed or refused (it takes no note, does not die,
 and `p9_attached_closes_owed` gives it nothing to wait for), so a job has nothing to arm the ager for. A refusal
 latches on the holder and in the client's record as every flush's does. Tests:
-`p9_closer.an_old_run_lands`, `.an_old_run_is_queued_once`; `ls-power-cut` in a guest.
+`p9_closer.an_old_run_lands`, `.an_old_run_is_queued_once`, `.old_runs_land_in_their_turn`,
+`.old_runs_past_one_look_land`, `.an_old_run_without_a_job_is_tried_again`,
+`.a_run_behind_the_look_arms_the_ager`; `.the_ager_lands_a_run_by_itself` runs the thread's own body
+(`wb_ager_turn`), since the suite runs before `kernel/main.c` makes the thread. `ls-power-cut` is the
+one test of the thread that main makes, on a file of the system's: a home is a strict mount, and the
+kernel holds nothing for it.
+
+**What a flush by another thread voids.** Before the ager, a run left `wb_len` by an operation of its
+own open or by another open's leg. Now it can go at any moment, so an answer and a look at the run
+are two steps with a flush between them. `wb_held_end` is taken before an fstat asks for the size
+(`dev9p.wb_fstat_while_the_run_lands`), and a stat by name asks again when an event named the file
+between its answer and its look (`wb_answer_is_older`, `larder_changed_since`;
+`dev9p.m23_stat_by_name_while_the_run_lands`). The cached open needs neither: its pages fail closed on
+the same event.
 
 ### The file's holder (LARDER-DESIGN 12.6, vote M23, 2026-11-15)
 
@@ -1108,7 +1123,7 @@ between an fsync's leg and its loss report), `dev9p_wb_test_loss` and
 `dev9p_wb_test_loss_gen` (a lost run by hand, by number or under a
 generation), `dev9p_wb_fail_close_jobs_for_test` (the hand-off's no-job arm),
 `dev9p_wb_test_release_knobs` (the runner's CLOSER-KNOB release after every
-test: the close-job failures, the two windows and the budget bias, named when
+test: the close-job failures, the four windows and the budget bias, named when
 a test left one set; round 8 F5, round 9 F4), and `dev9p_wb_test_purge`, which
 the runner's WB-REGISTRY release calls after every test, so a test that
 fails with a holder registered on the suite's shared client leaves no entry
@@ -1425,9 +1440,9 @@ Legs: `dev9p.lock_close_order`, `dev9p.wb_last_close_with_holder`,
   `stat_native` is the real surface — its `valid`-mask gating on
   mode/uid/gid is fail-closed for the A-3 enforcement, and `qid_type` maps
   through `qid_type_p9_to_kernel` including the QTPOLL carry-through).
-- `wb_patch_stat_size` patches fstat on the STAGING fd only (the Go
-  buildid truncate-gate); path-stats via other fids see last-flushed state
-  (close-to-open-legal).
+- An fstat on the STAGING fd reports the held run's end (`wb_held_end`; the Go
+  buildid truncate-gate); a stat through any other name or open lands the run first
+  (12.6).
 - `t_stat_from_p9_attr` is shared by stat_native and walk_attrs — the two
   MUST report identical shapes or the pounce X-search diverges from the
   per-component loop. It takes the client because the identity cape is
@@ -1462,8 +1477,9 @@ return AND the dentry drop), the Larder integration
 `dev9p.create_invalidates_reused_child_pages`,
 `dev9p.page_cache_serve_and_gate`), the wb battery
 (`dev9p.wb_{coalesce_one_twrite,overlay_read,flush_at_close,
-fsync_flush_and_error,nonappend_writethrough,fstat_staged_size,cap_flush,
-budget_fallback,populate_readback,append_chain,failed_flush,
+fsync_flush_and_error,nonappend_writethrough,fstat_staged_size,
+fstat_while_the_run_lands,cap_flush,flush_wait_sleeps,flush_wait_ends_for_a_caught_note,
+budget_fallback,budget_keeps_the_order,populate_readback,append_chain,failed_flush,
 writethrough_range}`), the G2 dirfid battery
 (`dev9p.dirfid_{consume_and_recycle,perm_only_leaf_consume,
 create_reuse_drop,rmdir_drop_and_no_stale_repark,suspect_not_reparked,

@@ -47,22 +47,6 @@ proc until {last seconds phase} {
     return [string map {\r ""} $expect_out(buffer)]\n
 }
 
-# A shell that holds what `rights` ask for: the request, the SAK, the panel, the key.
-proc elevate {rights shown} {
-    lc_send "imperium $rights"
-    lc_expect "as pid" "the request is posted"
-    lc_raw_send "\001b" "the SAK"
-    lc_expect "cons: SAK (episode)" "the trusted path opens"
-    lc_expect "CONFERRING IMPERIUM" "the panel"
-    foreach name $shown { lc_expect $name "the panel names $name" }
-    lc_expect "imperium key: " "the key prompt"
-    lc_raw_send "imperium-key-michael-v1\r" "the fixture key"
-    lc_expect "Authority conferred to the requesting process." "the verdict"
-    lc_raw_send "\r" "Enter closes the panel"
-    lc_expect "imperium: conferred" "the grant is redeemed"
-    lc_expect "Thylacine textual shell" "the elevated shell"
-}
-
 # ---------- boot 1 ----------
 lc_boot
 lc_login michael correct-horse-battery-staple-v1
@@ -90,7 +74,7 @@ lc_run_expect "fshalt" "fshalt: permission denied: run it under `imperium power`
 lc_run_expect "cat /ctl/power" "open"
 lc_pass "ls-power: a plain shell ends nothing"
 
-elevate power CAP_POWER
+lc_elevate power CAP_POWER
 lc_send "imperium --list"
 lc_expect "elevated -- scope" "the shell is in an imperium"
 lc_expect "CAP_POWER" "which holds the right"
@@ -101,7 +85,7 @@ lc_in_order $said "boot 2, from the shell" [lreplace [lreplace $lc_power_steps 0
 lc_expect "Thylacine v" "the kernel speaks again"
 lc_login michael correct-horse-battery-staple-v1
 lc_pass "ls-power: fshalt -r under an imperium started the machine anew"
-elevate dac CAP_DAC_OVERRIDE
+lc_elevate dac CAP_DAC_OVERRIDE
 lc_send "debug-child unsynced /thylacine-version"
 lc_expect "WRITTEN" "a program has written a line to a file of the system's"
 lc_power_button

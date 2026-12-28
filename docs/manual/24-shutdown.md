@@ -90,7 +90,7 @@ In the Mac app, a sheet shows the reason and offers **Press Power Button** and *
 
 ### When the power is cut
 
-The system saves what programs write about 6 seconds after it was written. After a cut of the power, or an empty battery, the disk holds every file as it was at one moment shortly before the cut. Later changes are lost: usually those of the last 6 seconds, and more if the disk was slow or refused a write. Text that a program still holds itself, such as an edit that has not been saved, is lost as well.
+The system saves what programs write about 6 seconds after it was written. After a cut of the power, or an empty battery, the disk holds each file as it was shortly before the cut. Two files can be from moments up to a second apart. Later changes are lost: usually those of the last 6 seconds, and more if the disk was slow or refused a write. Text that a program still holds itself, such as an edit that has not been saved, is lost as well.
 
 A program that saves a file with a request to the disk, as the editor Nora does, has it on the disk when the save is reported.
 

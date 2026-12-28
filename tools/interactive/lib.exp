@@ -1279,6 +1279,22 @@ proc lc_saves_when_asked {} {
     lc_step "the pool is saved by the clock: $::env(THYLACINE_COMMIT_INTERVAL) s, 0 is never"
 }
 
+# A shell that holds what `rights` ask for: the request, the SAK, the panel, the key.
+proc lc_elevate {rights shown} {
+    lc_send "imperium $rights"
+    lc_expect "as pid" "the request is posted"
+    lc_raw_send "\001b" "the SAK"
+    lc_expect "cons: SAK (episode)" "the trusted path opens"
+    lc_expect "CONFERRING IMPERIUM" "the panel"
+    foreach name $shown { lc_expect $name "the panel names $name" }
+    lc_expect "imperium key: " "the key prompt"
+    lc_raw_send "imperium-key-michael-v1\r" "the fixture key"
+    lc_expect "Authority conferred to the requesting process." "the verdict"
+    lc_raw_send "\r" "Enter closes the panel"
+    lc_expect "imperium: conferred" "the grant is redeemed"
+    lc_expect "Thylacine textual shell" "the elevated shell"
+}
+
 # End the machine as a power cut does: at once, and nothing that is not saved is on the disk. The
 # next lc_boot starts one on the same disk.
 proc lc_cut_power {phase} {
