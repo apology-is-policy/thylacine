@@ -560,3 +560,47 @@ reason. The planted faults of the run on GitHub said so.
 - The pins, their clock and the mailbox (section 17).
 
 A second review reads the cures alone, since thirteen of the findings were P1 or P2.
+
+## 20. Memory for a device: how far it reaches, and what it still writes (DRAFT, 2026-12-28, for Astra; no code)
+
+Two things that QEMU's machine never asked, and both have to stand before the first driver whose device writes memory by itself
+(mailbox, USB, SD, display).
+
+**Half one: the reach.** `SYS_DMA_CREATE` takes any frame. On the CM4 the devices below `soc` reach the first GiB
+(`dma-ranges = <c0000000 0_00000000 40000000>`), those on `emmc2bus` up to 0xfc000000, and RAM goes on beyond both.
+
+- **One number for the board**, worked out from the tree at boot: RAM below it is reached by every enabled bus that has a
+  `dma-ranges`. A bus without one says nothing, as today. On the CM4 it is 1 GiB, on QEMU `virt` there is none.
+- **The buddy has two zones, below and above it**, each with its own lists and lock; `buddy.h` takes the zone as an argument already.
+  Everybody else is served from above first and from below when that is empty. A buffer for a device comes from below, always.
+  So low memory is kept for those who need it, and nobody has to say which device a buffer is for: no new argument, no new
+  field, no driver that forgets it.
+- **What stays in the lower zone for devices alone**: 64 MiB while there is an upper one, counted out of the users' pool. A
+  driver that is started again finds memory on a machine that is full.
+- The frames of `struct page` go to the upper zone (what section 19 left open).
+- The address that the *device* uses is another one still (0xc0000000 more, for `soc`). It is the driver's to add, from the same
+  `dma-ranges`. The kernel's answer stays the CPU's address.
+- Not chosen: a bound for each device in its allowance. It is finer, but it changes a structure that programs are built
+  against, and it helps only somebody who needs more than the first GiB has.
+
+**Half two: a device whose driver has died.** Before a dead driver's pages are used again, the kernel stops its device: a virtio
+slot by its status register, a PCI function by its right to write memory (`kernel/proc.c`, `quiesce_fd_devices`). **It knows no
+other kind.** An armed USB or SD controller of the board goes on, and writes into pages that are somebody else's by then. Nothing
+reaches this today, for no such driver exists; the first one does.
+
+- **Who**: a driver that claims registers which are neither a virtio slot nor a PCI function's.
+- **What**: its buffers never go back to everybody. They are put on a shelf with the name of the device, which is the first page
+  of the registers that the claim covers, and only a buffer for the same device is served from there, zeroed again. What a stray
+  write can still hit is then the same device's own next driver, which resets the device before it trusts anything.
+- **What it costs**: at most what the drivers of that device ever held at one time.
+- **When a shelf is emptied**: when the kernel can stop that kind of device. A table of kinds with a stop of their own (one
+  register, bounded) can grow with the board; an unknown kind is safe without an entry.
+- **A mailbox is the hard case**: a request that ran into its timeout is answered later. The driver keeps its one buffer for
+  good; if it dies, the shelf does.
+
+**Asked of Astra:**
+
+1. Which devices write memory by themselves, how much at most (frames of the panel, USB, SD), and does one need more than
+   the first GiB together with the others?
+2. Does any driver claim the registers of two devices, or none and only a buffer?
+3. Which of them has one bounded register write after which it surely writes nothing any more?
