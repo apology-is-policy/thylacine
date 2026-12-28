@@ -861,6 +861,10 @@ the window, with the same `Room`. A parked ring that the program still maps is n
 (S29-708): nobody else can let go of it, and Mesa's client would ask for 35 seconds in the thread
 that has to unmap it. One that only lictor maps is (`ParkedRing::let_go`), and the request reaps it.
 The share is of bytes, so blobs that lie scattered can still leave the others no long run (S29-711).
+A program within its share for which the window has no extent, because others have the rest, is told
+the same two things (S29-715): `Later` while a place that it gave back itself is on its way
+(`Objects::window_owed`), and else `TooManyResources`, with nothing made. It was `Hardware`, which
+the client reads as an object that may be there.
 `warp-prove ring-xproc` has the share on a Venus host, asked by the program that has it and by
 another; the asker of its owed and busy retires is that other program, since the holder's own share
 would refuse it whatever the window has free. The

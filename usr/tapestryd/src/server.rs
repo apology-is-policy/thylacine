@@ -398,10 +398,9 @@ const WARP_CTX_BACKING_MAX: u64 = 64 * 1024 * 1024;
 /// IMGS stop at the blob (create_presentable takes no window offset -- no
 /// map, no guest VA), so the window does NOT bound the img half and this
 /// constant is the imgs' only bound (behind the trusted host). Past the
-/// window the host refuses a MEM mint and the seam surfaces E_IO (the
-/// maybe-installed arm; the client resolves it by asking for a destroy,
-/// slot_reclaim in Mesa's warp_client.c), NOT the clean E_NOMEM this comment
-/// used to claim. So this cap is per-ctx FAIRNESS inside the window (one
+/// window lictor refuses a MEM mint with nothing made, and the seam answers
+/// E_NOMEM, or E_AGAIN while something the program gave back is still on its
+/// way (S29-715). So this cap is per-ctx FAIRNESS inside the window (one
 /// game cannot starve a second client's swapchain). What a program maps of
 /// a dead ctx still holds window bytes until it lets go or dies; lictor
 /// counts those in the program's share of the window, with all its live

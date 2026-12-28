@@ -3989,8 +3989,8 @@ impl Gpu {
     /// exactly what it acquired (offset -> resource -> subregion) so no half-minted
     /// ring is left behind. `res_id` is the caller's, unique among LIVE rings (an
     /// id may be reused once its ring is retired -- the probe's re-mint does).
-    /// Fails Hardware without a hostmem region, when the region is full, or when
-    /// `len` page-rounds past a u32 (holotype F3 -- the engine carries its own
+    /// Fails TooManyResources when the region has no room for it, with nothing made, and
+    /// Hardware without a hostmem region or when `len` page-rounds past a u32 (holotype F3 -- the engine carries its own
     /// size bound rather than inheriting the region size as an accidental guard).
     pub fn mint_host3d_ring(
         &mut self,
@@ -4021,10 +4021,10 @@ impl Gpu {
         // and the region is still full.
         let off = loop {
             let reclaimed = self.reap_hostmem_parked();
-            match self.hostmem.as_mut().and_then(|a| a.alloc(size)) {
+            match self.hostmem.as_mut().ok_or(Error::Hardware)?.alloc(size) {
                 Some(o) => break o,
                 None if reclaimed > 0 => continue,
-                None => return Err(Error::Hardware),
+                None => return Err(Error::TooManyResources),
             }
         };
         if let Err(e) = self.create_host3d_blob(
