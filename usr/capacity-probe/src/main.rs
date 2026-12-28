@@ -38,8 +38,8 @@ use libthyla_rs::process::{Child, Command, Stdio};
 use libthyla_rs::time::{monotonic_ns, sleep, Duration};
 use libthyla_rs::{
     t_account, t_account_child, t_account_query, t_account_query_of, t_account_set_limits,
-    t_burrow_attach, t_burrow_attach_lazy, t_burrow_detach, t_burrow_protect, t_burrow_reserve, t_close, t_execve,
-    t_getpid, t_handle_flags_get, t_handle_flags_set, t_open, t_pipe, t_poll, t_pread, t_putstr, t_read,
+    t_burrow_attach, t_burrow_attach_lazy, t_burrow_commit, t_burrow_detach, t_burrow_protect, t_burrow_reserve,
+    t_close, t_execve, t_getpid, t_handle_flags_get, t_handle_flags_set, t_open, t_pipe, t_poll, t_pread, t_putstr, t_read,
     t_spawn_full_argv, t_voucher_create, t_wait_pid_for, t_write, TPollFd, TSpawnArgs,
     TSpawnExtAccount, T_BURROW_PROT_READ, T_BURROW_PROT_WRITE, T_ORDWR, T_OREAD, T_OWRITE, T_POLLIN,
     T_SPAWN_EXT_ACCOUNT, T_WALK_OPEN_FROM_ROOT,
@@ -636,6 +636,33 @@ fn set_room(h: u32, made: u64, line: &[u8]) -> bool {
     true
 }
 
+// What the kernel keeps for speed alone, the images of programs that nobody runs and the pages of
+// files, counts as taken and goes to whoever would be refused: a machine that has nothing left by
+// its count may still have many MiB for the next who asks. A commit of all that this program may
+// ever have asks for them, and is refused with nothing taken. Answers how many bytes came back.
+fn caches_back() -> Option<u64> {
+    let mut buf = [0u8; 1024];
+    let n = read_own(b"/status", &mut buf)?;
+    // The program's own bound is asked before the machine, and the tables and nodes for the
+    // pages, two in 512 of them, are within it as well.
+    let may = field(&buf[..n], b"budget:")?.checked_sub(field(&buf[..n], b"pages:")? + 64)?;
+    let len = may / 257 * 256 * PAGE;
+    let mut q = AccountQuery::default();
+    if t_account_query(&mut q) != 0 || q.headroom >= len {
+        return None;
+    }
+    let before = q.headroom;
+    let va = unsafe { t_burrow_attach_lazy(len) };
+    if va <= 0 {
+        return None;
+    }
+    let rc = unsafe { t_burrow_commit(va as u64, len) };
+    if unsafe { t_burrow_detach(va as u64, len) } != 0 || rc != -ENOMEM || t_account_query(&mut q) != 0 {
+        return None;
+    }
+    Some(q.headroom.saturating_sub(before))
+}
+
 // What the machine has left for programs from now on, by a line `free N`: N MiB and less than one
 // more, the rest being held here, and `free all` for all of it. It is taken a page at a time, so it
 // does not matter in what blocks it is free, and never more than half of what is still to take:
@@ -653,6 +680,13 @@ fn leave_free(held: &mut Option<(u64, u64)>, line: &[u8]) -> bool {
     if let Some((va, len)) = held.take() {
         if unsafe { t_burrow_detach(va, len) } != 0 {
             return false;
+        }
+    }
+    let mut back = 0;
+    if least.is_some() {
+        match caches_back() {
+            Some(n) => back = n,
+            None => return false,
         }
     }
     let mut q = AccountQuery::default();
@@ -683,10 +717,11 @@ fn leave_free(held: &mut Option<(u64, u64)>, line: &[u8]) -> bool {
         }
     }
     t_putstr(&alloc::format!(
-        "capacity-probe: under {}: {} KiB left, level {}\n",
+        "capacity-probe: under {}: {} KiB left, level {}, {} KiB of caches came back\n",
         core::str::from_utf8(line).unwrap_or("?"),
         q.headroom >> 10,
-        q.level
+        q.level,
+        back >> 10
     ));
     true
 }
