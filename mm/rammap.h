@@ -18,6 +18,9 @@ struct ram_list {
     struct ram_range r[RAM_RANGES_MAX];
 };
 
+// The most RAM that is used of any board. The range of kernel stacks is sized by it.
+#define RAM_USED_MAX (8ull << 30)
+
 struct ram_map {
     struct ram_list banks;      // all RAM there is, also what we do not use
     struct ram_list held;       // never given out
@@ -45,6 +48,11 @@ bool ram_next_mapped(const struct ram_map *m, struct ram_range *r);
 // The lowest free place for `size` bytes that is aligned to `align`, a power of two and
 // at least a page, and ends at `below` or before.
 bool ram_find(const struct ram_map *m, u64 size, u64 align, paddr_t below, paddr_t *at);
+
+// Room for `each` bytes for every page from the first bank to the last page in use, holes
+// among them: *span is what they cover, *at where they lie, and that is held from then
+// on. False when no free run has the room.
+bool ram_place_frames(struct ram_map *m, u64 each, struct ram_range *span, struct ram_range *at);
 
 // Pages of RAM in use, and those of them that are free.
 u64 ram_pages(const struct ram_map *m);

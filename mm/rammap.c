@@ -114,6 +114,18 @@ bool ram_find(const struct ram_map *m, u64 size, u64 align, paddr_t below, paddr
     return false;
 }
 
+bool ram_place_frames(struct ram_map *m, u64 each, struct ram_range *span, struct ram_range *at) {
+    span->start = span->end = 0;
+    for (u32 i = 0; i < m->banks.n && m->banks.r[i].start < m->top; i++) {
+        if (i == 0) span->start = m->banks.r[i].start;
+        span->end = lower(m->banks.r[i].end, m->top);
+    }
+    const u64 bytes = page_up((span->end - span->start) / PAGE_SIZE * each);
+    if (!ram_find(m, bytes, PAGE_SIZE, m->top, &at->start)) return false;
+    at->end = at->start + bytes;
+    return ram_hold(m, at->start, bytes, false);
+}
+
 static u64 pages_in(const struct ram_map *m, const struct ram_list *less) {
     u64 pages = 0;
     for (struct ram_range r = { 0, 0 }; next_run(m, less, &r); ) pages += (r.end - r.start) / PAGE_SIZE;

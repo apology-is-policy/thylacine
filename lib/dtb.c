@@ -689,6 +689,7 @@ bool dtb_next_reserved(struct dtb_reserved *r) {
             if (!dtb_node_enabled(e.off)) continue;
             r->node     = e.off;
             r->name     = e.name;
+            r->placed   = node_prop(e.off, "reg", &p, &len) != 0;
             // A property that is there twice counts as there: both only hold back.
             r->nomap    = node_prop(e.off, "no-map", &p, &len) != 0;
             r->reusable = node_prop(e.off, "reusable", &p, &len) != 0;
@@ -696,6 +697,19 @@ bool dtb_next_reserved(struct dtb_reserved *r) {
         }
     }
     return false;
+}
+
+enum dtb_reg dtb_next_release(u32 *node, u64 *pa) {
+    if (!pa) return DTB_REG_BAD;
+    while (dtb_next_node(node)) {
+        const u8 *p; u32 len;
+        const int present = node_prop(*node, "cpu-release-addr", &p, &len);
+        if (present == 0) continue;
+        if (present < 0 || len != 8) return DTB_REG_BAD;
+        *pa = prop_cells(p, 2);
+        return (*pa & 7u) == 0 ? DTB_REG_OK : DTB_REG_BAD;
+    }
+    return DTB_REG_NONE;
 }
 
 // =============================================================================

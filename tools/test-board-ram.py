@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""From a board's device tree to the pages that the kernel gives out.
+
+mm/ramtree.c fills the map of memory from the tree and from where the loader put the
+kernel, the tree and the initial file system; the page frames are laid into it, and the
+buddy gets what is left. The layouts of two boards are written down here by hand, and so
+is what is said of boards on which something lies over something else.
+
+Needs clang ($CC, or $LLVM_PREFIX's). The code runs under the address and undefined-
+behaviour sanitizers. --mutants plants faults in a copy of mm/ramtree.c; each must be
+seen.
+"""
+from __future__ import annotations
+
+import pathlib
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import fdt  # noqa: E402
+import hostc  # noqa: E402
+
+SRC = hostc.ROOT / "mm/ramtree.c"
+OTHERS = [hostc.ROOT / x for x in ("lib/dtb.c", "mm/rammap.c", "mm/buddy.c")]
+PROGRAM = hostc.ROOT / "tools/host-tests/board-ram.c"
+FAKES = hostc.ROOT / "tools/host-tests/ram-env"
+BOARDS = hostc.ROOT / "tools/host-tests/dtb"
+
+GIB9 = 9 << 30
+# image, its end, tree, its size, reach
+AT_CM4 = (0x80000, 0x792000, 0x1000000, 0x5000, GIB9)
+AT_VIRT = (0x40080000, 0x40792000, 0x4a000000, 0x100000, GIB9)
+
+# 0xfc000 frames of 48 bytes are 0x2f40000: no room between the kernel and the tree.
+CM4 = """bank 0-3b400000
+bank 40000000-fc000000
+held 0-792000
+held 1000000-1005000
+held 8000000-8400000
+held 3ef74000-3ef76000
+nomap 3ef74000-3ef76000
+frames 1005000-3f45000
+free 792000-1000000
+free 3f45000-8000000
+free 8400000-3b400000
+free 40000000-fc000000
+pages 1012736
+"""
+VIRT = """bank 40000000-c0000000
+held 40000000-40792000
+held 48000000-49000000
+held 4a000000-4a100000
+frames 40792000-41f92000
+free 41f92000-48000000
+free 49000000-4a000000
+free 4a100000-c0000000
+pages 524288
+"""
+CLASH = "contradicts itself in the device tree"
+FULL = "finds no place in the map of memory"
+OUTSIDE = "does not lie in one bank of the memory in use"
+
+
+def cases() -> dict[str, tuple[bytes, tuple[int, ...], str]]:
+    """Each: a tree, where things lie, and the whole answer."""
+    texts = {name: (BOARDS / f"{name}.dts").read_text() for name in ("uconsole-cm4", "qemu-virt")}
+
+    def blob(name: str, *swaps: tuple[str, str]) -> bytes:
+        text = texts[name]
+        for old, new in swaps:
+            if text.count(old) != 1:
+                sys.exit(f"FAIL: {name} does not hold {old!r} once")
+            text = text.replace(old, new)
+        return fdt.encode(*fdt.parse(text))
+
+    def cm4(*swaps, at=AT_CM4, **moved):
+        names = ("image", "image_end", "tree", "tree_size", "reach")
+        return blob("uconsole-cm4", *swaps), tuple(moved.get(n, x) for n, x in zip(names, at))
+
+    def virt(*swaps, **moved):
+        names = ("image", "image_end", "tree", "tree_size", "reach")
+        return blob("qemu-virt", *swaps), tuple(moved.get(n, x) for n, x in zip(names, AT_VIRT))
+    release = "cpu-release-addr = <0x0 0x000000f0>;"
+    nvram = "reg = <0x0 0x3ef750a0 0x1b4>;"
+    initrd = lambda a, b: (("<0x08000000>", f"<{a:#x}>"), ("<0x08400000>", f"<{b:#x}>"))  # noqa: E731
+    memory = "reg = <0x0 0x40000000 0x0 0x80000000>;"
+    many = "".join(f"\t\tkeep@{i} {{ reg = <0x0 {0x10000000 + i * 0x2000:#x} 0x1000>; }};\n" for i in range(40))
+    out = {
+        "uconsole-cm4": (*cm4(), CM4),
+        "qemu-virt": (*virt(), VIRT),
+        # The kernel may lie at 2 MiB and a half as well; what is below is still firmware's page 0.
+        "cm4-kernel-at-280000": (*cm4(image=0x280000, image_end=0x992000), CM4.replace("held 0-792000", "held 0-1000\nheld 200000-992000")
+                                 .replace("free 792000-1000000", "free 1000-200000\nfree 992000-1000000")),
+        # A disabled CPU waits as the others do, and its word may lie anywhere.
+        "cm4-word-elsewhere": (*cm4((release, 'status = "disabled"; cpu-release-addr = <0x0 0x04000ff8>;')),
+                               CM4.replace("held 8000000", "held 4000000-4001000\nheld 8000000").replace("free 3f45000-8000000", "free 3f45000-4000000\nfree 4001000-8000000")),
+        # Firmware may name the tree itself in its table.
+        "cm4-table-names-the-tree": (*cm4(("/memreserve/ 0x0 0x1000;", "/memreserve/ 0x0 0x1000; /memreserve/ 0x1000000 0x4321;")), CM4),
+        "cm4-reserve-in-a-bank": (*cm4((nvram, "reg = <0x0 0x20000800 0x1000>;")),
+                                  CM4.replace("held 3ef74000", "held 20000000-20002000\nheld 3ef74000").replace("nomap 3ef74000", "nomap 20000000-20002000\nnomap 3ef74000")
+                                  .replace("free 8400000-3b400000", "free 8400000-20000000\nfree 20002000-3b400000")),
+        "cm4-no-initrd": (*cm4(("linux,initrd-start = <0x08000000>;", "")), CM4.replace("held 8000000-8400000\n", "").replace("free 3f45000-8000000\nfree 8400000-3b400000", "free 3f45000-3b400000")),
+        # 12 GiB: the lowest 8 are used, and they have 96 MiB of frames.
+        "virt-12-gib": (*virt((memory, "reg = <0x0 0x40000000 0x3 0x0>;")), VIRT.replace("bank 40000000-c0000000", "bank 40000000-340000000")
+                        .replace("frames 40792000-41f92000\nfree 41f92000-48000000\nfree 49000000-4a000000\nfree 4a100000-c0000000", "frames 40792000-46792000\nfree 46792000-48000000\nfree 49000000-4a000000\nfree 4a100000-240000000").replace("524288", "2097152")),
+        # RAM at 0 and nobody who names page 0.
+        "virt-from-zero": (*virt((memory, "reg = <0x0 0x0 0x0 0x80000000>;"), image=0x280000, image_end=0x992000), """bank 0-80000000
+held 0-1000
+held 200000-992000
+held 48000000-49000000
+held 4a000000-4a100000
+frames 992000-2192000
+free 1000-200000
+free 2192000-48000000
+free 49000000-4a000000
+free 4a100000-80000000
+pages 524288
+"""),
+        "virt-low-reach": (*virt(reach=0x80000000), VIRT.replace("frames 40792000-41f92000\nfree 41f92000", "frames 40792000-41392000\nfree 41392000").replace("-c0000000\npages 524288", "-80000000\npages 262144")),
+
+        "tree-over-kernel": (*cm4(tree=0x791000), "the device tree lies over the kernel\n"),
+        "initrd-over-kernel": (*cm4(*initrd(0x791fff, 0x800000)), "the initial file system lies over the kernel\n"),
+        "initrd-over-tree": (*cm4(*initrd(0x1004fff, 0x1200000)), "the initial file system lies over the device tree\n"),
+        "initrd-behind-tree": (*cm4(*initrd(0x1005000, 0x1200000)), CM4.replace("held 1000000-1005000\nheld 8000000-8400000", "held 1000000-1200000").replace("frames 1005000-3f45000", "frames 1200000-4140000").replace("free 3f45000-8000000\nfree 8400000-3b400000", "free 4140000-3b400000")),
+        "kernel-over-firmware": (*cm4(("/memreserve/ 0x0 0x1000;", "/memreserve/ 0x791000 0x10;")), "the kernel lies over memory that firmware keeps\n"),
+        "kernel-in-the-hole": (*cm4(image=0x3b280000, image_end=0x3b992000), f"the kernel {OUTSIDE}\n"),
+        "tree-in-the-hole": (*cm4(tree=0x3c000000), f"the device tree {OUTSIDE}\n"),
+        "initrd-in-the-hole": (*cm4(*initrd(0x3b000000, 0x3b400001)), f"the initial file system {OUTSIDE}\n"),
+        "initrd-above-the-reach": (*cm4(*initrd(0x7ff00000, 0x80100000), reach=0x80000000), f"the initial file system {OUTSIDE}\n"),
+        "tree-on-nomap": (*cm4((nvram, "reg = <0x0 0x01004000 0x10>;")), "the device tree lies where firmware allows no map\n"),
+        "initrd-on-nomap": (*cm4((nvram, "reg = <0x0 0x083ff000 0x10>;")), "the initial file system lies where firmware allows no map\n"),
+        "bad-bank": (*cm4(("0xbc000000>;", "0xbc000000 0>;")), f"a bank of memory {CLASH}\n"),
+        "no-memory": (*cm4(('device_type = "memory";', "")), "the memory is not in the device tree\n"),
+        "bad-table": (*cm4(("/memreserve/ 0x0 0x1000;", "/memreserve/ 0xfffffffffffff000 0x1000;")), f"an entry of the table of reserved memory {CLASH}\n"),
+        "table-at-the-top": (*cm4(("/memreserve/ 0x0 0x1000;", "/memreserve/ 0xfffffffffffff000 0x10;")), f"an entry of the table of reserved memory {FULL}\n"),
+        "reserve-of-an-odd-length": (*cm4((nvram, "reg = <0x0 0x3ef750a0>;")), f"nvram@0 {CLASH}\n"),
+        "reserve-that-wraps": (*cm4((nvram, "reg = <0xffffffff 0xfffffff0 0x100>;")), f"nvram@0 {CLASH}\n"),
+        "reserve-of-unknown-cells": (*cm4(("reserved-memory {\n\t\t#address-cells = <2>;", "reserved-memory {\n\t\t#address-cells = <3>;")), f"nvram@0 {CLASH}\n"),
+        "too-many-reserves": (*cm4(("\t\tnvram@0 {", many + "\t\tnvram@0 {")), f"keep@31 {FULL}\n"),
+        "word-of-one-cell": (*cm4((release, "cpu-release-addr = <0xf0>;")), f"the word that releases a CPU {CLASH}\n"),
+        "word-not-aligned": (*cm4((release, "cpu-release-addr = <0x0 0xf4>;")), f"the word that releases a CPU {CLASH}\n"),
+        # 128 MiB, the kernel at its end, and the file system over most of it.
+        "no-room": (*cm4(("<0x0 0x00000000 0x3b400000>, <0x0 0x40000000 0xbc000000>", "<0x0 0x0 0x08000000>, <0x0 0xf0000000 0x1000>"),
+                         *initrd(0x1800000, 0x7f00000)), None),
+    }
+    # The same with a direct map that would reach further: 8 GiB are the most that is used.
+    out["virt-12-gib-far-reach"] = (out["virt-12-gib"][0], (*AT_VIRT[:4], 1 << 36), out["virt-12-gib"][2])
+    out["no-room"] = (*out["no-room"][:2], """bank 0-8000000
+bank f0000000-f0001000
+held 0-792000
+held 1000000-1005000
+held 1800000-7f00000
+held 3ef74000-3ef76000
+nomap 3ef74000-3ef76000
+no room for the frames
+""")
+    return out
+
+
+FAULTS: dict[str, tuple[str, ...]] = {
+    "bad_bank_is_the_last": ("if (r == DTB_REG_BAD) return wrong(f, who, CONTRADICTS, i, 0);", "if (r == DTB_REG_BAD) break;"),
+    "no_bank_is_well": ("return m->banks.n != 0 || wrong(f, \"the memory\", \"is not in the device tree\", 0, 0);", "return true;"),
+    "table_unread": ("const enum dtb_reg r = dtb_memreserve(i, &pa, &size);", "const enum dtb_reg r = DTB_REG_NONE;"),
+    "bad_table_is_its_end": ("if (r == DTB_REG_BAD) return wrong(f, table, CONTRADICTS, i, 0);", "if (r == DTB_REG_BAD) break;"),
+    "table_may_overflow": ("if (!ram_hold(m, pa, size, false)) return wrong(f, table, TOO_MANY, pa, size);", "ram_hold(m, pa, size, false);"),
+    "unreadable_reserve": ("if (r.placed && tuples <= 0) return wrong(f, r.name, CONTRADICTS, 0, 0);", ""),
+    "a_request_is_a_place": ("if (r.placed && tuples <= 0)", "if (tuples <= 0)"),
+    "bad_reserve": ("if (got == DTB_REG_BAD) return wrong(f, r.name, CONTRADICTS, (u64)i, 0);", "if (got == DTB_REG_BAD) continue;"),
+    "reserves_may_overflow": ("if (!ram_hold(m, pa, size, r.nomap)) return wrong(f, r.name, TOO_MANY, pa, size);", "ram_hold(m, pa, size, r.nomap);"),
+    "nomap_dropped": ("ram_hold(m, pa, size, r.nomap)", "ram_hold(m, pa, size, false)"),
+    "words_unread": ("const enum dtb_reg r = dtb_next_release(&node, &pa);", "const enum dtb_reg r = DTB_REG_NONE;"),
+    "bad_word": ("if (r == DTB_REG_BAD) return wrong(f, word, CONTRADICTS, 0, 0);", "if (r == DTB_REG_BAD) continue;"),
+    "no_limit": ("ram_limit(m, b->reach, SPAN_MAX, RAM_USED_MAX);", ""),
+    "no_reach": ("ram_limit(m, b->reach, ", "ram_limit(m, ~0xfffull, "),
+    "no_sum": ("SPAN_MAX, RAM_USED_MAX);", "SPAN_MAX, ~0xfffull);"),
+    "initrd_unread": ("dtb_get_chosen_initrd(&from, &to) ? 3 : 2", "2"),
+    "anywhere": ("if (!ram_covers(m, start, size))", "if (false)"),
+    "on_nomap": ("if (ram_meets_nomap(m, start, size))", "if (false)"),
+    "kernel_over_firmware": ("if (i == 0 && ram_meets_held(m, start, size))", "if (false)"),
+    "nothing_over_firmware": ("if (i == 0 && ram_meets_held(m, start, size))", "if (ram_meets_held(m, start, size))"),
+    "over_each_other": ("for (u32 k = 0; k < i; k++)", "for (u32 k = 0; k < 0; k++)"),
+    "over_the_first_alone": ("for (u32 k = 0; k < i; k++)", "for (u32 k = 0; k < 1 && k < i; k++)"),
+    "touching_is_over": ("return a.start < b.end && b.start < a.end;", "return a.start <= b.end && b.start <= a.end;"),
+    "page_0_is_free": ("bool ok = !ram_covers(m, 0, PAGE_SIZE) || ram_hold(m, 0, PAGE_SIZE, false);", "bool ok = true;"),
+    "page_0_always": ("bool ok = !ram_covers(m, 0, PAGE_SIZE) || ram_hold(m, 0, PAGE_SIZE, false);", "bool ok = ram_hold(m, 0, PAGE_SIZE, false);"),
+    "kernel_not_held": ("ok = ok && ram_hold(m, block, b->image.end - block, false);", "(void)block;"),
+    "block_not_held": ("const u64 block = b->image.start & ~(IMAGE_BLOCK - 1);", "const u64 block = b->image.start;"),
+    "tree_not_held": ("for (u32 i = 1; i < n; i++)", "for (u32 i = 2; i < n; i++)"),
+    "initrd_not_held": ("for (u32 i = 1; i < n; i++)", "for (u32 i = 1; i < 2; i++)"),
+}
+
+
+def main() -> int:
+    logs, mutants = hostc.arguments(__doc__)
+    trees, todo = logs / "trees", cases()
+    trees.mkdir()
+    for name, (blob, _, _) in todo.items():
+        (trees / f"{name}.dtb").write_bytes(blob)
+
+    def check(exe: pathlib.Path, work: pathlib.Path, say) -> int:
+        work.mkdir()
+        bad = 0
+        lines = [f"{trees / name}.dtb {work / name}.text " + " ".join(f"{x:x}" for x in at) for name, (_, at, _) in todo.items()]
+        for (name, (_, _, want)), code in zip(todo.items(), hostc.answers(exe, [], lines, work / "stderr")):
+            text = (work / f"{name}.text").read_text(errors="replace") if (work / f"{name}.text").exists() else ""
+            why = f"the program ends with {code}" if code else ""
+            if text != want:
+                pairs = [(g, w) for g, w in zip(text.splitlines() + ["(end)"], want.splitlines() + ["(end)"]) if g != w]
+                why = f"it says {pairs[0][0]!r}, not {pairs[0][1]!r}" + (f" ({why})" if why else "")
+            bad += bool(why)
+            say(f"{'FAIL' if why else 'ok  '} {name}{': ' + why if why else ''}")
+        return bad
+
+    if check(hostc.build(PROGRAM, SRC, logs / "board-ram", *hostc.SANE, *map(str, OTHERS), env=FAKES), logs / "true", print):
+        print("FAIL")
+        return 1
+    if mutants and hostc.unseen(PROGRAM, SRC, FAULTS, logs, check, others=OTHERS, env=FAKES):
+        print("FAIL")
+        return 1
+    print(f"PASS: {len(todo)} boards" + (f", {len(FAULTS)} faults seen" if mutants else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

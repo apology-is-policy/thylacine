@@ -457,6 +457,14 @@ would extinct before the provoker, builds that variant with `--config default
 suite's first line, `  tests:`, absent -- a refusal printed once the suite
 had started came too late.
 
+**The board's memory is laid out before the banner's line on it (2026-12-28).**
+`phys_discover` fills the map from the device tree ([[sub-kernel-mm-phys]]) right before
+`mem:`, once the console has its place. A board that contradicts itself ends there, with a
+line that says who lies where and why that cannot be, then `EXTINCTION: this board's
+memory cannot be laid out`. The `mem:` line gives all RAM and the first bank's address, as
+before for a board with one; with more, a `bank:` line each follows, and one more line when
+not all of it is used.
+
 **Fault variant append (2026-12-28).** `seeds_left` has the wipe of the seeds
 find no tree that was read, so it says that nothing was wiped. The boot must stop there, again with
 `  tests:` absent: it is the one check that the answer of `dtb_wipe_seeds` is acted on.

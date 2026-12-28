@@ -33,11 +33,13 @@ def compiler() -> str:
     return os.environ.get("CC") or (str(ours) if ours.exists() else "clang")
 
 
-def compiled(src: pathlib.Path, out: pathlib.Path, *more: str, home: pathlib.Path | None = None) -> pathlib.Path:
+def compiled(src: pathlib.Path, out: pathlib.Path, *more: str, home: pathlib.Path | None = None,
+             env: pathlib.Path | None = None) -> pathlib.Path:
     """`src` as an object, or linked when `more` has the objects and no -c. Its own headers
-    are looked for in `home`, for a copy that lies elsewhere."""
+    are looked for in `home`, for a copy that lies elsewhere; a header of the kernel that a
+    host program cannot use has a stand-in in `env`."""
     cmd = [compiler(), "-std=gnu11", "-g", "-O1", "-Wall", "-Wextra", "-Werror", "-DKERNEL_TESTS",
-           "-I", str(ROOT / "kernel/include"), "-iquote", str(home or src.parent),
+           *(["-I", str(env)] if env else []), "-I", str(ROOT / "kernel/include"), "-iquote", str(home or src.parent),
            "-ffunction-sections", "-fdata-sections", *more, str(src), "-o", str(out)]
     run = subprocess.run(cmd, text=True, capture_output=True)
     if run.returncode != 0:
@@ -46,10 +48,10 @@ def compiled(src: pathlib.Path, out: pathlib.Path, *more: str, home: pathlib.Pat
 
 
 def build(program: pathlib.Path, src: pathlib.Path, out: pathlib.Path, *more: str,
-          home: pathlib.Path | None = None) -> pathlib.Path:
+          home: pathlib.Path | None = None, env: pathlib.Path | None = None) -> pathlib.Path:
     """The program, a source of tools/host-tests or its object, with `src` of the kernel."""
     gc = "-Wl,-dead_strip" if platform.system() == "Darwin" else "-Wl,--gc-sections"
-    return compiled(src, out, gc, *more, str(program), home=home)
+    return compiled(src, out, gc, *more, str(program), home=home, env=env)
 
 
 def answers(exe: pathlib.Path, args: list[str], commands: list[str], log: pathlib.Path) -> list[int]:
@@ -64,14 +66,17 @@ def answers(exe: pathlib.Path, args: list[str], commands: list[str], log: pathli
 
 
 def unseen(program: pathlib.Path, src: pathlib.Path, faults: dict[str, tuple[str, ...]],
-           logs: pathlib.Path, check) -> int:
+           logs: pathlib.Path, check, others: list[pathlib.Path] = [],
+           env: pathlib.Path | None = None) -> int:
     """Plants each fault: a text that `src` has once and what takes its place, and so on.
-    check(exe, work, say) must then find something red. How many it did not see."""
+    check(exe, work, say) must then find something red. How many it did not see. `others`
+    are the kernel's files beside `src`, compiled once."""
     text = src.read_text()
     if lost := [name for name, pairs in faults.items() if any(text.count(old) != 1 for old in pairs[::2])]:
         print(f"FAIL: these faults do not find their text once: {lost}")
         return len(lost)
-    once = compiled(program, logs / "program.o", "-c", home=src.parent)
+    once = compiled(program, logs / "program.o", "-c", home=src.parent, env=env)
+    objects = [str(compiled(x, logs / f"{x.stem}.o", "-c", env=env)) for x in others]
 
     def plant(name: str) -> list[str]:
         copy, planted = logs / f"{name}.c", text
@@ -79,7 +84,8 @@ def unseen(program: pathlib.Path, src: pathlib.Path, faults: dict[str, tuple[str
             planted = planted.replace(old, new)
         copy.write_text(planted)
         lines: list[str] = []
-        check(build(once, copy, logs / f"{name}.exe", "-Wno-unused", "-Wno-unused-parameter", home=src.parent),
+        check(build(once, copy, logs / f"{name}.exe", "-Wno-unused", "-Wno-unused-parameter", *objects,
+                    home=src.parent, env=env),
               logs / name, lines.append)
         (logs / name / "lines").write_text("\n".join(lines) + "\n")
         return [line for line in lines if line.startswith("FAIL")]

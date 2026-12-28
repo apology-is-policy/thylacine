@@ -255,6 +255,32 @@ bool boot_mark_complete(void) {
     return true;
 }
 
+// The banner's word on memory: all there is, from the first bank on, and with more than
+// one each by itself.
+static void print_banks(void) {
+    const struct ram_list *banks = &phys_map()->banks;
+    u64 bytes = 0;
+    for (u32 i = 0; i < banks->n; i++) bytes += banks->r[i].end - banks->r[i].start;
+    uart_puts("  mem:  ");
+    uart_putdec(bytes / (1024UL * 1024UL));
+    uart_puts(" MiB at ");
+    uart_puthex64(banks->r[0].start);
+    uart_puts("\n");
+    for (u32 i = 0; i < banks->n && banks->n > 1; i++) {
+        uart_puts("  bank: ");
+        uart_puthex64(banks->r[i].start);
+        uart_puts(" to ");
+        uart_puthex64(banks->r[i].end);
+        uart_puts("\n");
+    }
+    const u64 used = ram_pages(phys_map()) * PAGE_SIZE;
+    if (used < bytes) {
+        uart_puts("  mem:  only the lowest ");
+        uart_putdec(used / (1024UL * 1024UL));
+        uart_puts(" MiB are used\n");
+    }
+}
+
 void boot_main(void) {
 #ifdef THYLACINE_FAULT_TEST_vbar_boot_main
     // A W^X fault before the banner and before exception_vectors_verify: only
@@ -285,13 +311,10 @@ void boot_main(void) {
     // uart_remap_to_vmalloc() below will update it before the banner prints).
     bool dtb_ok = dtb_init((paddr_t)_saved_dtb_ptr);
 
-    u64 mem_base = 0, mem_size = 0;
-    bool mem_ok = false;
     u64 dtb_uart_base = 0, dtb_uart_size = 0;
     bool uart_ok = false;
 
     if (dtb_ok) {
-        mem_ok  = dtb_get_memory(&mem_base, &mem_size);
         uart_ok = dtb_get_compat_reg("arm,pl011", &dtb_uart_base, &dtb_uart_size);
         if (uart_ok) {
             // P3-Bca: remap PL011 into the kernel vmalloc range. After
@@ -325,15 +348,12 @@ void boot_main(void) {
         uart_puts(" (DTB-reported; secondaries bring up at smp_init)\n");
     }
 
-    uart_puts("  mem:  ");
-    if (mem_ok) {
-        uart_putdec(mem_size / (1024UL * 1024UL));
-        uart_puts(" MiB at ");
-        uart_puthex64(mem_base);
+    if (dtb_ok) {
+        phys_discover();
+        print_banks();
     } else {
-        uart_puts("unknown (DTB parse failed or /memory absent)");
+        uart_puts("  mem:  unknown (DTB parse failed)\n");
     }
-    uart_puts("\n");
 
     uart_puts("  dtb:  ");
     uart_puthex64(_saved_dtb_ptr);

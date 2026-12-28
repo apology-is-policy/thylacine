@@ -130,10 +130,15 @@ enum dtb_reg dtb_memreserve(u32 idx, u64 *pa, u64 *size);
 struct dtb_reserved {
     u32 node;
     const char *name;
+    bool placed;        // it has a `reg`, whether or not that can be read
     bool nomap;
     bool reusable;
 };
 bool dtb_next_reserved(struct dtb_reserved *r);
+
+// The word that starts a CPU which waits in firmware's code (`cpu-release-addr`), node
+// after node, those of disabled CPUs too. Start with DTB_NODE_NONE; NONE is the end.
+enum dtb_reg dtb_next_release(u32 *node, u64 *pa);
 
 // The first bank alone.
 bool dtb_get_memory(u64 *base, u64 *size);

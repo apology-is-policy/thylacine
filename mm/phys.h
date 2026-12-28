@@ -13,39 +13,39 @@
 #include <thylacine/page.h>
 #include <thylacine/types.h>
 
-// Bring up the physical allocator. Reads the DTB-discovered RAM
-// range, computes reservations (low-firmware area, kernel image,
-// struct page array, DTB blob), initializes the single zone, and
-// pushes the free regions onto the buddy. Then initializes
-// magazines.
-//
-// Returns true on success; false if the DTB isn't ready or something
-// in the layout doesn't fit.
+#include "rammap.h"
+
+// Ask the device tree what memory the board has and who has what of it already
+// (ramtree.h). Extincts, with a line before it that says why, when the tree contradicts
+// itself or something was loaded over something. After dtb_init, once, before phys_init.
+void phys_discover(void);
+
+// What it found. Read only.
+const struct ram_map *phys_map(void);
+
+// Bring up the physical allocator on that map: place the page frames, give the free runs
+// to the buddy, reset the magazines. Returns true; whatever does not fit extincts.
 bool phys_init(void);
 
 // Diagnostic accessors used by the boot banner.
-#define DIRECTMAP_USABLE_RAM_MAX (8ull << 30)   // what the direct map reaches: 8 GiB
-
-u64 phys_total_pages(void);     // total pages in the zone
+u64 phys_total_pages(void);     // pages of RAM in use, over all banks
 u64 phys_free_pages(void);      // free pages, the buddy's and what the CPUs keep in stock
 u64 phys_reserved_pages(void);  // total - free, computed at init
 
-// True iff `pa` lies in the zone: the RAM the buddy allocator manages,
-// reservations included. Every page the allocator hands out is in it and has a
-// writable direct-map alias; a device's registers are outside it and have no
-// alias at all.
+// True iff `pa` lies in RAM that is in use and that firmware lets us map, reservations
+// included. Every page the allocator hands out is such a one and has a writable
+// direct-map alias; a device's registers are not and have no alias at all.
 bool phys_pa_is_ram(paddr_t pa);
 
-// True iff [pa, pa + size) shares a byte with the memory bank the DTB names:
-// the zone, and what the direct map's cap left out above it. The caller has
-// shown the range does not wrap.
+// True iff [pa, pa + size) shares a byte with any RAM, also what is not in use, or with
+// anything that is held: no device has its registers there. A range that wraps does.
 bool phys_range_touches_ram(paddr_t pa, u64 size);
 
 #ifdef KERNEL_TESTS
-// Buddy zone bounds [base, end) after the direct-map 8 GiB-reach cap.
+// The pages that have a frame, [base, end): from the first bank to the last page in use.
 // NULL args are skipped. Used by the direct-map sweep test.
 void phys_zone_bounds(paddr_t *base, paddr_t *end);
-// The end of the memory bank before the cap (== the zone's end under 8 GiB).
+// The end of the last bank, in use or not.
 paddr_t phys_ram_end(void);
 #endif // KERNEL_TESTS
 

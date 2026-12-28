@@ -310,3 +310,10 @@ To be worked into sections 3, 4 and 6 with M1 and M4; each needs a test or a sta
 - Host test `tools/test-ram-map.py` with `tools/host-tests/ram-map.c`: random tuples in quarters of a page over
   some 96 pages, at a base of 0, 1 GiB and near the top, against one flag per page that is worked out from the
   tuples alone; helpers in `tools/hostc.py`.
+
+**M3, as built (2026-12-28).** `mm/ramtree.c` fills the map (`ram_from_tree`), `phys_discover` calls it before the
+banner's `mem:` line, `phys_init` places the frames and feeds the buddy from the free runs. The claims of hardware
+ask `phys_range_touches_ram`, which knows holds and unused RAM now. The direct map is still the old one: a first
+bank below 1 GiB stops the boot (`DIRECTMAP_START` in `mm/phys.c`, to go with M4), and `test_directmap` sweeps from
+the first to the last page without asking for holes. Owed to the host test: `ram_place_frames` in
+`tools/host-tests/ram-map.c`, against the flags.

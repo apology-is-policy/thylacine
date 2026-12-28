@@ -92,7 +92,9 @@ tuples of all enabled nodes at the root with `device_type` "memory", the empty o
 passed over. One that contradicts itself ends the list with `BAD`, not with a
 shorter list. `dtb_memreserve` reads the header's table, `dtb_next_reserved` the
 children of every `/reserved-memory`; one without registers asks for room somewhere
-and names no place.
+and names no place; `placed` tells it from one whose registers cannot be read.
+`dtb_next_release` gives the words that start the CPUs which wait in firmware's code, of
+disabled CPUs too. [[sub-kernel-mm-phys]] makes the map of memory from all of this.
 
 **The walker is a token loop**, and nearly all lookups go through two functions
 above it: `dtb_next_node` gives the nodes in the tree's order, and `node_prop` one
