@@ -476,6 +476,18 @@ STEPS
 run joins --taken <<STEPS
 open=$L?stores#$its => ~joins: nothing \| web/taken\.html\?joins# \| - \| 2/2.*
 STEPS
+# What the pages of an origin say to each other by a channel is for them. A page says it all the time while it is left, and the next one, in a process of its own, names that origin.
+talks="const channel = new BroadcastChannel('talk'); onpagehide = () => { const end = performance.now() + 900; for (let now, next = 0; (now = performance.now()) < end;) if (now > next) { channel.postMessage('secret'); next = now + 5; } }; document.title = 'talks'"
+run listens --taken <<STEPS
+open=file://$one/a.html => a - - | /one/a.html | /one/ | 1/1
+js=$talks => talks | /one/a.html | /one/ | 1/1
+open=$other/taken.html?listens#named=local&$its => ~listens: nobody \| $o/taken\.html\?listens# \| - \| 2/2
+STEPS
+run listens-locally --taken <<STEPS
+open=$web/stores.html => stores localhost: nothing | web/stores.html | - | 1/1
+js=$talks => talks | web/stores.html | - | 1/1
+open=$L?listens#$its => listens: nobody | /one/taken.html?listens# | /one/ | 2/2
+STEPS
 # Anybody names a website, and asks for what that one keeps as a page of its own. A frame of that site in the page does not help.
 for w in pries embeds; do framed=; [ $w = pries ] || framed="&framed=1"
 run "$w" --taken <<STEPS

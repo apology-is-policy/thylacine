@@ -75,6 +75,7 @@ const blobSize = (name, words) => {
     return Number(reply?.arguments?.[0]?.value ?? -1);
 };
 const word = (type, value) => ({ type, value });
+const originOf = (protocol, host, port) => [word('uint8_t', 0), word('String', protocol), word('String', host), word('bool', port ? 1 : 0), ...(port ? [word('uint16_t', +port)] : [])];
 // A Blob has two names: the one that a page gives away, and one that only the engine writes.
 const innerName = 'blob:blobinternal:///', nameAt = (body, at) => new TextDecoder().decode(body.slice(at)).match(/^blob:[ -~]*?[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/)[0];
 const lentName = () => its.get('blob').padEnd(innerName.length + 36, '#').replace(/#+$/, end => `#${'p'.repeat(end.length - 1)}`);
@@ -221,15 +222,24 @@ const deeds = {
     // another website's. With a frame of that site in this page (framed) it is no other.
     pries: async () => {
         const keeps = (protocol, host, port) => {
-            const origin = [word('uint8_t', 0), word('String', protocol), word('String', host), word('bool', !!port), ...(port ? [word('uint16_t', +port)] : [])];
+            const origin = originOf(protocol, host, port);
             const reply = IPC.sendSyncMessage('Networking', 0, id('NetworkStorageManager_ConnectToStorageAreaSync'), 2,
-                [word('uint8_t', 1), word('uint64_t', 1000000 + performance.now()), word('bool', false), ...origin, ...origin]);
+                [word('uint8_t', 1), word('uint64_t', 1000000 + Math.floor(performance.now())), word('bool', 0), ...origin, ...origin]);
             return text => places(new Uint8Array(reply.buffer), text).length > 0;
         };
         localStorage.setItem('own', 'mine');
         if (its.get('framed')) await new Promise(done => { const frame = document.createElement('iframe'); frame.onload = done; frame.src = `${web}w.html`; document.body.append(frame); });
         await later(300);
         tell(`${keeps(location.protocol.slice(0, -1), location.hostname, location.port)('mine') ? 'its own' : 'not even its own'}, ${keeps('http', 'localhost', its.get('port'))('localhost') ? "another's" : "nobody else's"}`);
+    },
+    // It names the origin of other pages, and hears what those say to each other by a channel.
+    listens: async () => {
+        const origin = its.get('named') === 'local' ? originOf('file', '') : originOf('http', 'localhost', its.get('port')), said = id('WebBroadcastChannelRegistry_PostMessageToRemote');
+        let words = 0;
+        IPC.addIncomingMessageListener('Networking', message => { words += message.name === said; });
+        IPC.sendMessage('Networking', 0, id('NetworkBroadcastChannelRegistry_RegisterChannel'), [...origin, ...origin, word('String', 'talk')]);
+        await later(1500);
+        tell(words ? 'heard them' : 'nobody');
     },
     asks: async () => tell(await readBy(written(body64(its.get('body')), from, to))),
     // A website has a file of the network's process made into a Blob.
@@ -366,7 +376,10 @@ const deeds = {
             // Before this process does what it is asked to, and long after.
             for (let at = 0; at + 8 <= whole.length; at += 8) if (numberAt(whole, at) === number) {
                 const lies = () => say(message.destinationID, failure, withNumber(whole, at, way));
-                lies(); for (let after = 0; after < 1000; after += 20) setTimeout(lies, after);
+                // The browser may believe it only after it has chosen another process and before that one has a page: a short time, so there is no gap between the lies.
+                const pipe = new MessageChannel, end = performance.now() + 500;
+                pipe.port1.onmessage = () => { lies(); if (performance.now() < end) pipe.port2.postMessage(0); };
+                lies(); pipe.port2.postMessage(0);
             }
         });
         tell('sent');
