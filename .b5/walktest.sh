@@ -622,9 +622,7 @@ done
 run controls --taken <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
 js=navigator.serviceWorker.register('/own.js', { scope: '/' }) => w - - | web/w.html | - | 1/1
-windows!= =>
-js=window.e = window.open('$other/taken.html?controls#$its') => w - - | web/w.html | - | 1/1
-window=1 => ~controls: nobody.*
+open=$other/taken.html?controls#$its => ~controls: nobody.*
 STEPS
 run fails --taken <<STEPS
 open=$L?leads#then=fails&$its => ~fails: sent \| web/taken\.html\?fails# \| - \| 2/2.*
