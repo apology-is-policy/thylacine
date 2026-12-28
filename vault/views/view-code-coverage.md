@@ -65,7 +65,7 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**842 owned · 42 unowned · 884 files (95% owned) · ~15570 unswept lines.**
+**851 owned · 33 unowned · 884 files (96% owned) · ~13236 unswept lines.**
 
 Excluded as harness and counted here rather than dropped: **108 files, ~56228 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
@@ -73,17 +73,17 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56228 li
 |---|---:|---:|---:|
 | usr/warp-prove | 1 | 1 | 7733 |
 | usr/ports | 19 | 5 | 1864 |
-| usr/lib | 139 | 6 | 1726 |
 | usr/pouch-hello | 32 | 12 | 1600 |
 | kernel | 214 | 10 | 1241 |
-| usr/cardfs | 0 | 4 | 680 |
 | usr/gl-sdl-prove | 0 | 1 | 333 |
 | usr/libthyla-rs | 39 | 1 | 196 |
 | usr/corvus | 9 | 1 | 134 |
+| usr/lib | 144 | 1 | 72 |
 | usr/bus-probe-child | 0 | 1 | 63 |
 | arch | 58 | 0 | 0 |
 | mm | 14 | 0 | 0 |
 | usr/aurora | 5 | 0 | 0 |
+| usr/cardfs | 4 | 0 | 0 |
 | usr/coreutils | 69 | 0 | 0 |
 | usr/curl | 3 | 0 | 0 |
 | usr/diorama | 2 | 0 | 0 |
@@ -139,16 +139,12 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56228 li
 |---|---:|
 | usr/warp-prove/src/main.rs | 7733 |
 | usr/ports/gnumake/config.h | 1357 |
-| usr/lib/sdhci/src/model.rs | 749 |
-| usr/lib/sdhci/src/card.rs | 720 |
 | usr/pouch-hello/pouch-hello-stream.c | 465 |
 | usr/gl-sdl-prove/gl-sdl-prove.c | 333 |
-| usr/cardfs/src/lib.rs | 325 |
 | kernel/include/thylacine/spinlock.h | 287 |
 | kernel/include/thylacine/smp.h | 272 |
 | usr/pouch-hello/pouch-hello-pty.c | 256 |
 | usr/ports/rust/r1-hello/src/main.rs | 233 |
-| usr/cardfs/src/main.rs | 202 |
 | usr/lib/libthyla-rs/src/sync.rs | 196 |
 | usr/pouch-hello/pouch-hello-sodium.c | 196 |
 | usr/ports/gnumake/generated/glob.h | 163 |
@@ -160,12 +156,8 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56228 li
 | kernel/include/thylacine/9p_transport_loopback.h | 102 |
 | usr/pouch-hello/pouch-hello-exitgroup.c | 91 |
 | kernel/include/thylacine/9p_spoor_transport.h | 87 |
-| usr/lib/sdhci/src/disk.rs | 86 |
-| usr/cardfs/src/card.rs | 80 |
 | usr/pouch-hello/pouch-hello-getrandom.c | 79 |
-| usr/lib/sdhci/src/table.rs | 77 |
 | kernel/include/thylacine/vdso.h | 73 |
-| usr/cardfs/src/boot.rs | 73 |
 | usr/lib/pouch/compiler-rt/aarch64-thylacine.c | 72 |
 | kernel/vdso.c | 68 |
 | usr/ports/gnumake/generated/fnmatch.h | 64 |
@@ -178,5 +170,4 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56228 li
 | usr/pouch-hello/pouch-hello-stdio.c | 42 |
 | usr/pouch-hello/pouch-hello-fault.c | 40 |
 | kernel/include/thylacine/types.h | 30 |
-| usr/lib/sdhci/src/lib.rs | 22 |
 <!-- generated:end -->
