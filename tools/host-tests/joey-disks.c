@@ -132,7 +132,8 @@ static void run(const char *name, int image, const char *words, const char *refu
 
 #define NO(what) "joey: the system's disk: " what " FAILED\n"
 #define SYSTEM_TAIL " --listen /srv/system-fs --keyfile /bin/system-disk.key --read-only --fs-workers 4\n"
-#define POOL_TAIL " --listen /srv/stratum-fs --keyfile /bin/system.key --ctl-listen /srv/stratum-ctl --corvus-socket /srv/corvus/ctl --system-uid 4294967294 --fs-workers 4\n"
+#define POOL_TAIL_BUT " --listen /srv/stratum-fs --keyfile /bin/system.key --ctl-listen /srv/stratum-ctl --corvus-socket /srv/corvus/ctl --system-uid 4294967294 --fs-workers 4 --commit-interval "
+#define POOL_TAIL POOL_TAIL_BUT "5\n"
 #define SYSTEM_IS "  is stratumd-system\n  serves what is behind out\n  compared by its system's root\n"
 #define OTHER NO("on a card it is card/2 and the pool is card/3, and the command line says something else")
 
@@ -144,6 +145,19 @@ int main(void) {
         "spawn stratumd /dev/virtio-blk" POOL_TAIL "  has in in in, random, hardware\n  is stratumd\nholds out\n");
     run("one disk, with a slot", 0, "thylacine.pool-disk=7", NULL,
         "spawn stratumd /dev/virtio-blk/7" POOL_TAIL "  has in in in, random, hardware\n  is stratumd\nholds out\n");
+    /* How often the pool is saved. */
+    static const struct { const char *is, *gives; int said; } every[] = {
+        { "30", "30", 0 }, { "1", "1", 0 }, { "86400", "86400", 0 }, { "0", "0", 1 }, { "86401", "5", 2 }, { "", "5", 2 }, { "5s", "5", 2 },
+        { "-1", "5", 2 }, { "30 thylacine.commit-interval=30", "5", 2 },
+    };
+    for (size_t i = 0; i < sizeof(every) / sizeof(every[0]); i++) {
+        char l[120], w[1024];
+        snprintf(l, sizeof(l), "a thylacine.commit-interval=%s", every[i].is);
+        snprintf(w, sizeof(w), "%sspawn stratumd /dev/virtio-blk" POOL_TAIL_BUT "%s\n  has in in in, random, hardware\n  is stratumd\nholds out\n",
+                 every[i].said == 1 ? "joey: thylacine.commit-interval=0, so the pool is saved when somebody asks for it, and not by the clock\n" :
+                 every[i].said == 2 ? "joey: thylacine.commit-interval= wants one number of seconds, up to 86400; the pool is saved after 5\n" : "", every[i].gives);
+        run(l, 0, l, NULL, w);
+    }
     run("no slot for the system's", 1, "thylacine.pool-disk=7", NULL,
         NO("this image has one, and the command line does not say its slot: thylacine.system-disk="));
     run("no slot for the pool", 1, "thylacine.system-disk=7", NULL,

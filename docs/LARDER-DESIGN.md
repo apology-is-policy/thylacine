@@ -1212,6 +1212,28 @@ pinned by a runtime test.
 
 ---
 
+### 12.7 A held run has an age (draft, 2026-12-28)
+
+12.2 bounds how much a run holds and not how long. A program that appends a line now and then to a file that it keeps open
+has its last lines, up to 256 KiB, in the kernel's memory alone for as long as it runs, and no timer of the file server's can
+see them. Linux's client, whose `cache=loose` 12.1 follows, hands such pages to its writeback after a time. Here:
+
+- **The rule.** A run is flushed no later than 1 s after its first byte was held. `wb_since` is that moment, set under `wb_lock` where
+  `wb_len` leaves 0. The bound is on the oldest byte, so appending does not put it off.
+- **It is an observing leg** (12.6) with nobody behind it: the holder's run is landed and the holder keeps staging. So it adds no new
+  way for bytes to reach the server, and a server's refusal latches on the holder and in the client's record as it does for every other leg.
+- **Who does it.** One kernel thread, the *ager*. It sleeps without a deadline while nothing is held. The first run held arms it; it then wakes at the oldest run's
+  second, walks the holders' registry, and hands each run that is due to the closer of its own session as a flush job, with a reference on the
+  holder's Spoor (`spoor_tryref`, as a leg takes it). It never waits for a server itself, so a server that does not answer keeps
+  its own session's closer and nobody else's runs.
+- **Armed once.** A stager arms the ager when it finds it unarmed, after its run is visible; the ager disarms before its last look at the registry. One of the two sees the other
+  (I-9: the same argument as a condition checked under the sleeper's lock, and it gets the same model).
+- **What it costs.** A file written and closed within a second, which is nearly all of 12's mix, never meets it. A slow writer sends one
+  Twrite a second instead of none. Appends made while the flush is in the air go through (12.2), at most once a second for a file.
+- **Off** with `thylacine.commit-interval=0` (POWER-DESIGN 10): the shutdown's test has to find such bytes still in the kernel.
+
+Strict mounts hold nothing, so there is nothing to age.
+
 ## 13. Write-populate (G1 -- term-4; the flush installs OWN pages)
 
 The F1 write-behind's per-flush page invalidate (section 12) discarded the
