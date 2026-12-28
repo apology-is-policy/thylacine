@@ -2,8 +2,8 @@
 //
 //   fshalt [-r]    end the sessions, save everything, switch off; -r starts the machine anew
 //
-// It writes one word to /ctl/power and is ended with its own session. The power button's driver has
-// the file open, sees that a shutdown has begun, and carries it through with this crate's library.
+// It writes one word to /ctl/power and is ended with its own session. power-key has the file open,
+// sees that a shutdown has begun, and carries it through with this crate's library.
 
 #![no_std]
 #![no_main]
@@ -54,7 +54,7 @@ fn ask(end: End) -> i64 {
             1
         }
         Err(Error::Unsupported) => {
-            eprintln!("fshalt: the power button's driver is not running, so nothing would switch this machine off");
+            eprintln!("fshalt: power-key is not running, so nothing would switch this machine off");
             1
         }
         Err(Error::WouldBlock) => {

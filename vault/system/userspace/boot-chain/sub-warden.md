@@ -5,6 +5,11 @@ title: "The warden — the hardware broker, and the one grant nothing re-derives
 parent: moc-userspace-boot-chain
 code:
   - usr/warden/src/main.rs
+  - usr/warden/src/lib.rs
+  - usr/warden/src/card.rs
+  - usr/warden/examples/qemu-card.rs
+  - tools/test-warden-card.py
+  - tools/host-tests/warden-card.rs
   - usr/warden/Cargo.toml
 audit: hard
 guarded-by: [inv-i34]
@@ -13,12 +18,53 @@ locks: []
 hazards: []
 abis: []
 design:
+  - docs/BOARD-STORAGE-DESIGN.md sections 4 and 6-8
+  - docs/BOARD-CARD-WARDEN.md
+  - docs/POWER-DESIGN.md section 7
   - docs/MENAGERIE.md sections 3-6
   - docs/COMPOSITOR-SUPERVISION.md section 3
   - docs/NET-SUPERVISION-DESIGN.md section 3
 created: 2026-08-04
-updated: 2026-12-25
+updated: 2026-12-28
 ---
+## Required card storage (2026-12-28)
+
+The ordinary entry point refuses a card boot until a trusted board owner can
+supply the clock bounds and line voltage. The separate QEMU example requires
+the empty marker in `/chosen` and the complete pair of card disk arguments.
+No flag on the installed warden enables the example.
+
+The broker reads the enabled CM4 EMMC2 child below its simple bus, verifies
+`mmc0` and translates its single 2/1 register tuple through the bus range.
+It passes one resolved grant to the descriptor and allowance builders
+([[inv-i34]]). The descriptor names 256 bytes, the actual allowance one
+page wholly inside that range. Polling needs no IRQ or DMA. Only the server
+maps registers. The two words behind its descriptor describe the controller
+input rate ceiling and the signalling voltage.
+
+After ordinary binds succeed a card boot requires a shutdown keeper
+([[sub-shutdown]]). Reuse one live, ready power key. If none bound,
+Warden alone can select the internal `thylacine,shutdown` manifest.
+It launches `power-key` with `POWER`, `TCB_DIAL` and an explicit empty
+allowance. This is a narrowed leaf with no hardware creation or posting
+right. Its `READY` promises an open writer on `/ctl/power`. A clean exit
+is also restartable within the usual budget. Each restart repeats the
+same grant. The regular PL061 policy is unchanged.
+
+Warden then waits for cardfs to post `/srv/card` and say `READY`, checks
+both children for exit, then reports its own readiness (`STAYING` without
+a display). A failed card start or failed publication rolls back the new
+keeper. A failed second keeper check stops the card. Publication does
+not guarantee that either child survives. The card PID is watched outside
+the restart set. The sole client's existing partition files cannot follow a
+new server. On a card exit, `reap` retires that PID before any other wait
+or spawn, distinguishes clean shutdown from failure and drains the current
+round. The machine needs a restart to regain its disks. Warden continues
+to supervise the compositor, network and power key on their existing
+budgets. The card boot's failure status survives PID reuse. Warden returns
+1 once nothing remains to keep. See `docs/BOARD-CARD-WARDEN.md` for the
+regressions and guest checks.
+
 ## Trusted graphical seat bootstrap
 
 The GPU/input gather manifest starts [[sub-lictor]] with its physical function
@@ -46,8 +92,8 @@ A Lictor started after one that crashed, or that warden ended with a compositor 
 never became ready, is told so by a second argument (`RESTARTED_ARG`; [[sub-lictor]]).
 Each restart cuts the descriptor and DMA-only allowance from the gathered grant
 again, and the kernel designates the new incarnation only while the seat is
-NORMAL with no client. When the budget is spent the warden says so and exits 0:
-the display stays Lictor's. Any other resident child that exits (Lictor, netd)
+NORMAL with no client. When the budget is spent the warden says so and
+exits 0 if no other service needs it to stay. The display stays Lictor's. Any other resident child that exits (Lictor, netd)
 is reaped and named, never restarted, but for the drivers below. A warden with nothing to
 keep exits 0 after binding and writes nothing, and a structural failure still exits 1
 before any line. The warden's own death leaves the compositor unsupervised;
@@ -109,10 +155,10 @@ the boot's verdict on hardware, and it distinguishes two
 kinds of failure that most systems conflate. **A device that came up wrong is
 not the same as a broker that could not do its job.** A driver that crashes
 and exhausts its restarts leaves *its own device* unavailable while the rest
-of the system is fine, so it does not fail the boot. Only a structural
+of the system is fine, so it does not fail the boot. For optional devices only a structural
 failure — a missing binary, an unspawnable child, a driver that cannot be
 observed at all — is fatal, and init treats a non-zero exit as a boot
-failure.
+failure. Required storage also fails boot on an unsuccessful probe or early exit.
 
 To the drivers it spawns, its contract is: **you are given a device and told
 what you were given, and those two are the same thing.** The authority (the
