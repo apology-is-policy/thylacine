@@ -130,6 +130,11 @@ impl Owed {
         self.whole || self.show.is_some() || !self.push.is_empty()
     }
 
+    /// Does the display show other pixels at `r` than it should?
+    pub fn owes_at(&self, r: Rect) -> bool {
+        self.whole || self.push.iter().chain(&self.show).any(|p| !p.intersect(r).is_empty())
+    }
+
     /// Is a flush owed to `res`, the resource the device scans?
     pub fn owes_direct(&self, res: u32) -> bool {
         self.direct == Some(res)
@@ -168,6 +173,26 @@ mod tests {
         // The pane between them is in neither: its pixels are not the buffer's.
         assert_eq!(o.take_composed(), Debt::Rects(alloc::vec![r(0, 0, 800, 4), r(0, 596, 800, 4)], None));
         assert!(!o.owes_composed(), "taken");
+    }
+
+    #[test]
+    fn a_place_is_owed_by_a_push_a_flush_or_the_whole_screen() {
+        let card = r(100, 100, 200, 200);
+        let mut o = Owed::new();
+        assert!(!o.owes_at(card));
+        o.push(r(0, 0, 800, 4));
+        o.show(r(300, 100, 50, 50));
+        assert!(!o.owes_at(card), "both are beside it");
+        o.push(r(299, 299, 10, 10));
+        assert!(o.owes_at(card));
+        o.landed(r(299, 299, 1, 1));
+        assert!(!o.owes_at(card), "what is left of the push is beside it");
+        o.show(r(90, 90, 11, 11));
+        assert!(o.owes_at(card), "uploaded and not flushed");
+        o.settled();
+        assert!(!o.owes_at(card));
+        o.whole();
+        assert!(o.owes_at(card));
     }
 
     #[test]
