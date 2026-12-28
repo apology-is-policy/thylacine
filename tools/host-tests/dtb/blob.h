@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -25,10 +26,12 @@ static _Noreturn void quit(int status) {
     _exit(status);
 }
 
-// Each command runs in a child of its own, and one that does not end is ended.
+// Each command runs in a child of its own, and one that does not end is ended. It has so many seconds
+// of a CPU, not of the clock: the largest tree takes 2.5 of them, and beside a build 8 on the clock.
+#define CASE_SECONDS 20
 static pid_t fork_a_case(void) {
     const pid_t child = fork();
-    if (child == 0) alarm(8);
+    if (child == 0 && setitimer(ITIMER_PROF, &(struct itimerval){ .it_value.tv_sec = CASE_SECONDS }, NULL) != 0) _exit(2);
     return child;
 }
 
@@ -39,7 +42,7 @@ static int case_ended(pid_t child) {
     if (waitpid(child, &status, 0) != child) return 2;
     printf("%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status));
     fflush(stdout);
-    return WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM ? 3 : 0;
+    return WIFSIGNALED(status) && WTERMSIG(status) == SIGPROF ? 3 : 0;
 }
 
 static unsigned char *room(size_t len) {
