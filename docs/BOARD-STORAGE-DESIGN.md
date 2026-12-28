@@ -1,0 +1,129 @@
+# A disk for a board: the SD card
+
+Draft, 2026-12-28 (leda). Nothing of it is built. What waits for the operator's vote stands in section 10.
+
+The first board is ClockworkPi's uConsole with a Compute Module 4 (docs/BOARD-MEMORY-DESIGN.md). The facts about it come from Astra's review of
+that machine. This is the design for S1 to S3 of its storage part.
+
+## 1. What is missing
+
+The firmware loads the kernel and the ramfs from the card by itself, so a board starts without a driver of ours. Then joey wants two disks: the
+system's, which is read only, and the pool with everybody's files (docs/SYSTEM-DISK-DESIGN.md). Without them there is no login.
+
+On QEMU each stratumd drives a virtio disk of its own, inside its process (Stratum, `src/block/bdev_thylacine.c`). A card is one device with one set
+of registers and one interrupt, and both disks lie on it. Two processes cannot both drive it.
+
+## 2. One process has the card, and each disk is a file of it
+
+The card belongs to one program, the card server. It is a driver like any other: the Warden starts it when the device tree has a card controller,
+with that controller's registers, its interrupt and a bounded amount of memory for devices, and nothing else (I-34). It serves the partitions as
+files over 9P, as Plan 9's `sd(3)` does and as docs/MENAGERIE.md section 6 has it for drivers (`/dev/mmc0`).
+
+A stratumd is given one of these files, open, when it is born. It reads and writes it with `pread`, `pwrite` and `fsync`. For that Stratum needs no new
+client: its file backend (`src/block/posix.c`) does this already, for images on Linux and on the Mac, and it can take a file that somebody else has opened
+(`claimed_fd`). It is left out of our build because our C library had no positioned I/O when it was written. It has now.
+
+So there is **no new protocol between the two**. What crosses is 9P2000.L as every file server here speaks it: Tread, Twrite, Tfsync, Tgetattr.
+
+What was looked at instead:
+
+| Way | Why not |
+|---|---|
+| A block protocol of our own over a private channel | It would have offset, length, data, flush, size and errors. 9P has all of them, and its client in the kernel has been reviewed many times. Ours would be new on both sides |
+| Rings in shared memory (Loom, Weft) | They save copies. A card in this slot moves at most 25 MB/s at 3.3 V (50 MHz, four lines), so there is nothing to save yet. It can come later behind the same files, when a measurement asks for it |
+| A card driver inside stratumd, one pool for everything | One server, but the system's files and the people's would be in one pool again, which SYSTEM-DISK-DESIGN has just ended, and a program that parses a file system would hold the device |
+| Two drivers that take turns | One queue, one reset, one interrupt: each would have to undo what the other one left |
+
+It costs two more switches for each request. Section 8 says how that is measured.
+
+## 3. Who may open what
+
+- joey connects to the server once, before the root is there, opens the two files and hands each of them to its stratumd at birth (I-4). Then it drops
+  the connection's root. After its first client the server takes no other, so no name of it leads anywhere for the rest of the system.
+- The system's file is opened for reading alone. The kernel refuses a write through that handle, whatever the stratumd that has it does (I-6). `--read-only`
+  stays as well, but nothing rests on it.
+- A stratumd on a board gets no `CAP_HW_CREATE` and names no device. That is less than it has on QEMU today.
+- The server lists the partitions that have one of our types in the card's partition table. The firmware's partition is not among them, so nothing here can
+  write what the board starts from. Updating it is a design of its own.
+- The server can spoil the card, for it drives it. It cannot read what is on it: the pool is encrypted, and each block's hash is checked by Stratum (I-14).
+
+Each file begins at its partition's first byte and ends at its last. An offset or a length that leaves it is refused before a command goes to the card, with the
+sums done so that they cannot wrap. A partition table whose entries overlap, or leave the card, is refused as a whole.
+
+## 4. Which file is which
+
+Whoever makes the machine says so on the kernel's command line, as today:
+
+    thylacine.system-disk=card/2 thylacine.pool-disk=card/3
+
+A plain number goes on to mean a virtio slot. joey compares the system disk's version with the ramfs's, as it does now. There is no guessing: two words
+that name one file, a file that is not there, or a system disk without a pool end the start with a sentence.
+
+## 5. When a write is on the card
+
+- The server answers a Twrite when the card has taken the data **and** has finished programming it: the busy line is released and the card's status says
+  that it is ready and has no error. So nothing that was answered is still on its way, and after the last answer the power may go.
+- A card may have a cache of its own (SD 6.0, eMMC). It is off until a host turns it on, and we do not. So a Tfsync has nothing to flush. It asks for the card's
+  status and answers with that. If a card is ever found with its cache on, Tfsync flushes it, and if it cannot, the server refuses to serve for writing. A flush
+  that did nothing is never called a success.
+- What the card really does with its promise cannot be seen from here. Some cards lie. That wants power cuts on a card that may be lost (section 8).
+- Writes are not ordered between two flushes, and Stratum does not count on it.
+- Stratum writes lengths that are no multiple of 512 bytes, for an extent has its tag at the end. The server reads the last sector, puts the new bytes in and writes it
+  back. It has one queue, so nobody comes in between. `bdev_thylacine.c` does the same today, and it once was a bug there: the rest of the sector was zeroed.
+
+## 6. What goes wrong
+
+- **A command fails.** The controller is reset, the card is asked where it stands, and a read is tried again up to three times. A write is tried again
+  only when the card says it took none or some of the blocks and is ready, for writing the same blocks twice does no harm. After that the request is answered with
+  EIO. Every wait has an end.
+- **The card is taken out, or stops answering.** From then on every request gets EIO, for good. A card that is put in later is not taken for the old one,
+  even in the same slot. On the uConsole the slot hangs on a supply that cannot be switched, so there is no last resort by cutting its power either.
+- **The server dies.** Both files are dead and so are both pools. It is not started again behind their backs: the Warden names it in the log, the machine says what
+  happened, and a restart is what helps. Stratum never overwrites what it has committed, so what was synced is there afterwards. Starting it again under a
+  living system is a later step, and wants the clients' side first.
+- **Memory.** After it says READY the server allocates nothing. Its buffers are there from the start, and its program lies in the ramfs. So it never waits for the disk that
+  it serves.
+
+## 7. The controller
+
+The CM4's `brcm,bcm2711-emmc2` is an SDHCI controller of version 3 with peculiarities. Only facts are taken from the Linux drivers, no code.
+
+- Registers are written 32 bits at a time. The block size and count and the transfer mode are held back and written together with the command.
+- Its input clock is CPRMAN's channel 51, which the firmware has set up. The board's service (Astra's) reads the rate and hands it to the server when it is started, for clocks, supplies and
+  the mailbox are not the server's. It changes none of them. For identification 200 to 400 kHz: at 100 kHz this chip can hang.
+- 3.3 V only, no switch to 1.8 V (CMD11) and no UHS modes. The slot's power cannot be cut here, so a card that has been switched stays at 1.8 V until the machine is
+  without power. The board's service reads the voltage line too. If it says 1.8 V, or its state cannot be known, the server does not start, and the machine says that it needs a cold start.
+- Four data lines if the card has them (it says so in its SCR), and High Speed at 50 MHz if CMD6 offers it.
+- First by polling and one block at a time. Then the interrupt, many blocks with CMD23 or CMD12, and ADMA2 out of the memory for devices. Each step has to give
+  the same bytes as the one before it.
+- Its interrupt line, 158, is shared with the controller of the WiFi. Until section 21 of BOARD-MEMORY-DESIGN is built, the server has the line and the other
+  controller's interrupts stay off.
+- An eMMC module instead of a card is another start sequence and eight lines. It is left out until there is such a machine.
+
+The driver is a library without any system call: it is given registers, a clock and buffers. So the same code runs in the host tests, on QEMU and on the board.
+
+## 8. How it is seen without a board
+
+1. **On the host**: a card and a controller that are made up, with every fault of section 6 at every step: no answer, a wrong checksum, an error in the middle of many
+   blocks, busy for ever, a card that goes away, a status that lies. Planted faults in the driver have to turn it red.
+2. **QEMU's `raspi4b`** has the controller at its place and takes an image with `-drive if=sd`. With the uConsole's own tree this is the whole way: firmware's
+   memory map, Warden, card server, two stratumds, login. It is slow (no HVF), so it runs on GitHub's machines.
+3. **QEMU's `virt`** takes `-device sdhci-pci -device sd-card`: the same registers behind PCI, and fast on the Mac. The Warden sees only virtio functions
+   today, so this asks for a second kind of PCI function in `/hw/pci`. It is worth it if step 2 proves too slow to work with.
+4. **Measured there**: a login and a build with the pool on a virtio disk directly, and on a file of the server. That is the price of the two switches.
+
+Only the board shows: real cards and their timing, the caches, the power, and whether synced data survives a cut.
+
+## 9. Order
+
+1. Stratum: the file backend in our build, and an argument that names a file which was open at birth. Seen on QEMU with a pool that lies in a file.
+2. The driver's library and its host tests.
+3. The card server, its manifest, the partition table, 9P.
+4. joey: the two words, one connection, two files, stratumds without hardware.
+5. A login on the emulated Pi, with a card image by Astra's tool.
+6. The board: first reading alone, with both ends of each partition compared with hashes from the Mac. Then writing on a card that may be lost. Then cuts of the power.
+
+## 10. For the operator
+
+- The way as a whole: one server for the card, two files, no new protocol. The names `/srv/card` and `card/<n>` on the command line.
+- When the card's server dies, the machine says so and wants a restart (section 6), until a later design does better.
