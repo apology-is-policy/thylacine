@@ -84,12 +84,14 @@ template<class Place> static unsigned wrongAnswers(bool isLoud)
         IS(true, local.path() == "/home/u/doc/"_s);
         local.willShow(url(ownBlob), { });
         IS(true, local.path() == "/home/u/doc/"_s);
-        // Whatever led to a website here: no file any more.
+        // Whatever led to a website here: it stays a process that may read files, and each website is refused to it.
         local.willShow(url(site), { });
-        IS(false, local.holds(url(page)));
-        IS(false, local.mayShow(url(page), true));
-        local.willShow(url(page), { });
-        IS(false, local.holds(url(page)));
+        IS(true, local.path() == "/home/u/doc/"_s);
+        IS(false, local.hasWebsite());
+        IS(false, local.mayShow(url(site), true));
+        local.willRunWebsite();
+        IS(true, local.isGiven());
+        IS(false, local.hasWebsite());
     }
     {
         Place worker;

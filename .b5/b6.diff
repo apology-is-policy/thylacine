@@ -1152,18 +1152,19 @@ index abca699..05ce434 100644
      void NODELETE updateFrameID(WebCore::FrameIdentifier);
  
 diff --git a/Source/WebKit/Shared/WebBackForwardListItem.cpp b/Source/WebKit/Shared/WebBackForwardListItem.cpp
-index a21607f..2161758 100644
+index a21607f..f3ababa 100644
 --- a/Source/WebKit/Shared/WebBackForwardListItem.cpp
 +++ b/Source/WebKit/Shared/WebBackForwardListItem.cpp
-@@ -34,6 +34,7 @@
+@@ -34,6 +34,8 @@
  #include "WebFrameProxy.h"
  #include "WebProcessPool.h"
  #include "WebProcessProxy.h"
++#include <WebCore/Page.h>
 +#include <wtf/CryptographicallyRandomNumber.h>
  #include <wtf/DebugUtilities.h>
  #include <wtf/URL.h>
  #include <wtf/text/MakeString.h>
-@@ -53,6 +54,9 @@ WebBackForwardListItem::WebBackForwardListItem(Ref<FrameState>&& mainFrameState,
+@@ -53,6 +55,9 @@ WebBackForwardListItem::WebBackForwardListItem(Ref<FrameState>&& mainFrameState,
      , m_navigatedFrameID(navigatedFrameID)
      , m_pageID(pageID)
      , m_lastProcessIdentifier(navigatedFrameItem().identifier().processIdentifier())
@@ -1173,7 +1174,7 @@ index a21607f..2161758 100644
      , m_browsingContextGroup(browsingContextGroup)
  {
      auto result = allItems().add(m_identifier, *this);
-@@ -79,6 +83,119 @@ WebBackForwardListItem* WebBackForwardListItem::itemForID(BackForwardItemIdentif
+@@ -79,6 +84,161 @@ WebBackForwardListItem* WebBackForwardListItem::itemForID(BackForwardItemIdentif
      return allItems().get(identifier);
  }
  
@@ -1197,7 +1198,7 @@ index a21607f..2161758 100644
 +    if (belongsTo(identifier))
 +        return;
 +
-+    m_before = Before { m_process, m_writer, m_lastProcessIdentifier, m_isOfLocalPage, copyMainFrameStateWithChildren(), false };
++    m_before = Before { m_process, m_writer, m_lastProcessIdentifier, m_isOfLocalPage, copyMainFrameStateWithChildren() };
 +    m_process = identifier;
 +    URL page { url() };
 +    bool isAnotherPage = nextPage && *nextPage != page;
@@ -1243,15 +1244,57 @@ index a21607f..2161758 100644
 +    m_holdsAnotherPage = false;
 +    if (isPage)
 +        m_writer = process.coreProcessIdentifier();
-+    if (m_before && m_before->process != process.coreProcessIdentifier())
-+        m_before->isWrittenOver = true;
 +}
 +
-+void WebBackForwardListItem::wasChangedBy(const WebProcessProxy& process)
++static RefPtr<FrameState> frameBelow(FrameState& state, BackForwardFrameItemIdentifier identifier)
 +{
-+    // The page that had it goes on while the next one is on its way. What it has written is there when that one does not come.
-+    if (m_before && m_before->process == process.coreProcessIdentifier() && !belongsTo(process.coreProcessIdentifier()) && !m_before->isWrittenOver)
-+        m_before->state = copyMainFrameStateWithChildren();
++    if (state.frameItemID && *state.frameItemID == identifier)
++        return &state;
++    for (auto& child : state.children) {
++        if (RefPtr found = frameBelow(child, identifier))
++            return found;
++    }
++    return nullptr;
++}
++
++static unsigned numberOfFrames(const FrameState& state)
++{
++    unsigned number = 1;
++    for (auto& child : state.children)
++        number += numberOfFrames(child);
++    return number;
++}
++
++RefPtr<FrameState> WebBackForwardListItem::stateBefore(const WebProcessProxy& process, const WebBackForwardListFrameItem& frameItem) const
++{
++    if (!m_before || m_before->process != process.coreProcessIdentifier() || belongsTo(process.coreProcessIdentifier()))
++        return nullptr;
++    return frameBelow(m_before->state, frameItem.identifier());
++}
++
++void WebBackForwardListItem::didWriteFrame(const WebProcessProxy& process, WebBackForwardListFrameItem& frameItem)
++{
++    if (RefPtr before = stateBefore(process, frameItem))
++        before->replacePayloadFrom(frameItem.copyFrameState());
++}
++
++void WebBackForwardListItem::didSetChild(const WebProcessProxy& process, WebBackForwardListFrameItem& parent, WebBackForwardListFrameItem& child)
++{
++    RefPtr before = stateBefore(process, parent);
++    if (!before)
++        return;
++    before->children.removeFirstMatching([&](auto& other) {
++        return other->frameID == child.frameID();
++    });
++    Ref state = child.copyFrameStateWithChildren();
++    if (numberOfFrames(m_before->state) + numberOfFrames(state) <= static_cast<unsigned>(Page::maxNumberOfFrames))
++        before->children.append(WTF::move(state));
++}
++
++void WebBackForwardListItem::didClearChildren(const WebProcessProxy& process, WebBackForwardListFrameItem& frameItem)
++{
++    if (RefPtr before = stateBefore(process, frameItem))
++        before->children.clear();
 +}
 +
 +bool WebBackForwardListItem::isGivenTo(const WebProcessProxy& process) const
@@ -1294,7 +1337,7 @@ index a21607f..2161758 100644
  {
      for (auto& child : frameState.children) {
 diff --git a/Source/WebKit/Shared/WebBackForwardListItem.h b/Source/WebKit/Shared/WebBackForwardListItem.h
-index c3e86cd..54df467 100644
+index c3e86cd..064ac3d 100644
 --- a/Source/WebKit/Shared/WebBackForwardListItem.h
 +++ b/Source/WebKit/Shared/WebBackForwardListItem.h
 @@ -44,6 +44,9 @@ class SuspendedPageProxy;
@@ -1307,7 +1350,7 @@ index c3e86cd..54df467 100644
  
  class WebBackForwardListItem : public API::ObjectImpl<API::Object::Type::BackForwardListItem>, public CanMakeWeakPtr<WebBackForwardListItem> {
  public:
-@@ -59,6 +62,35 @@ public:
+@@ -59,6 +62,37 @@ public:
      WebCore::ProcessIdentifier lastProcessIdentifier() const { return m_lastProcessIdentifier; }
      void setLastProcessIdentifier(const WebCore::ProcessIdentifier& identifier) { m_lastProcessIdentifier = identifier; }
  
@@ -1330,8 +1373,10 @@ index c3e86cd..54df467 100644
 +    // The page has come. Returns whose the item was before it was given, when it is the same page still.
 +    std::optional<WebCore::ProcessIdentifier> wasShownBy(const WebProcessProxy&);
 +    void wasWritten(const WebProcessProxy&, bool isPage);
-+    // To be said behind each change that a process has made.
-+    void wasChangedBy(const WebProcessProxy&);
++    // A page that is there while the next one is on its way writes on, and all of that is there when that one does not come. To be said behind each such change.
++    void didWriteFrame(const WebProcessProxy&, WebBackForwardListFrameItem&);
++    void didSetChild(const WebProcessProxy&, WebBackForwardListFrameItem& parent, WebBackForwardListFrameItem& child);
++    void didClearChildren(const WebProcessProxy&, WebBackForwardListFrameItem&);
 +    // Whether the process has it for a page that has not come yet.
 +    bool isGivenTo(const WebProcessProxy&) const;
 +    // What stands in it is of the page before, until the process that it was given to has written it.
@@ -1343,7 +1388,7 @@ index c3e86cd..54df467 100644
      BrowsingContextGroup* browsingContextGroup() const { return m_browsingContextGroup.get(); }
  
      const FrameState& NODELETE mainFrameState() const;
-@@ -123,6 +155,26 @@ private:
+@@ -123,6 +157,26 @@ private:
      URL m_resourceDirectoryURL;
      const WebPageProxyIdentifier m_pageID;
      WebCore::ProcessIdentifier m_lastProcessIdentifier;
@@ -1359,9 +1404,9 @@ index c3e86cd..54df467 100644
 +        WebCore::ProcessIdentifier lastProcess;
 +        bool isOfLocalPage;
 +        Ref<FrameState> state;
-+        bool isWrittenOver { false };
 +    };
 +    std::optional<Before> m_before;
++    RefPtr<FrameState> stateBefore(const WebProcessProxy&, const WebBackForwardListFrameItem&) const;
 +    void takeBack();
 +    // Given for another page than the one that it had.
 +    bool m_isReplaced { false };
@@ -2474,7 +2519,7 @@ index 9315e87..b7fdbbe 100644
      void sendStoreHandleToProcess(WebProcessProxy&);
  
 diff --git a/Source/WebKit/UIProcess/WebBackForwardList.cpp b/Source/WebKit/UIProcess/WebBackForwardList.cpp
-index e8bbbf5..7652939 100644
+index e8bbbf5..6b86894 100644
 --- a/Source/WebKit/UIProcess/WebBackForwardList.cpp
 +++ b/Source/WebKit/UIProcess/WebBackForwardList.cpp
 @@ -590,6 +590,9 @@ void WebBackForwardList::restoreFromState(BackForwardListState backForwardListSt
@@ -2650,7 +2695,7 @@ index e8bbbf5..7652939 100644
          addItem(WTF::move(item));
      }
  }
-@@ -843,17 +982,45 @@ void WebBackForwardList::backForwardSetChildItem(IPC::Connection& connection, Ba
+@@ -843,17 +982,55 @@ void WebBackForwardList::backForwardSetChildItem(IPC::Connection& connection, Ba
          return;
  
      RefPtr item = currentItem();
@@ -2670,9 +2715,19 @@ index e8bbbf5..7652939 100644
 +#endif
 +
      if (RefPtr frameItem = WebBackForwardListFrameItem::itemForID(item->identifier(), frameItemID))
-         frameItem->setChild(WTF::move(frameState));
 +#if PLATFORM(THYLACINE)
-+    item->wasChangedBy(process);
++    {
++        auto frameID = frameState->frameID;
++        frameItem->setChild(WTF::move(frameState));
++        for (Ref child : frameItem->children()) {
++            if (child->frameID() == frameID) {
++                item->didSetChild(process, *frameItem, child);
++                break;
++            }
++        }
++    }
++#else
+         frameItem->setChild(WTF::move(frameState));
 +#endif
  }
  
@@ -2692,13 +2747,13 @@ index e8bbbf5..7652939 100644
          frameItem->clearChildren();
 +#if PLATFORM(THYLACINE)
 +        if (RefPtr item = frameItem->backForwardListItem())
-+            item->wasChangedBy(WebProcessProxy::fromConnection(connection));
++            item->didClearChildren(WebProcessProxy::fromConnection(connection), *frameItem);
 +#endif
 +    }
  }
  
  void WebBackForwardList::backForwardUpdateItem(IPC::Connection& connection, Ref<FrameState>&& frameState)
-@@ -865,6 +1032,10 @@ void WebBackForwardList::backForwardUpdateItem(IPC::Connection& connection, Ref<
+@@ -865,6 +1042,10 @@ void WebBackForwardList::backForwardUpdateItem(IPC::Connection& connection, Ref<
      // We can safely skip the message check in these cases.
      if (!m_handlingProvisionalMessage && !messageCheckItemURLs(frameState, process))
          return;
@@ -2709,7 +2764,7 @@ index e8bbbf5..7652939 100644
  
      RefPtr frameItem = frameState->itemID && frameState->frameItemID ? WebBackForwardListFrameItem::itemForID(*frameState->itemID, *frameState->frameItemID) : nullptr;
      if (!frameItem)
-@@ -873,25 +1044,51 @@ void WebBackForwardList::backForwardUpdateItem(IPC::Connection& connection, Ref<
+@@ -873,25 +1054,51 @@ void WebBackForwardList::backForwardUpdateItem(IPC::Connection& connection, Ref<
      RefPtr item = frameItem->backForwardListItem();
      if (!item)
          return;
@@ -2743,7 +2798,7 @@ index e8bbbf5..7652939 100644
 -            updateFrameIdentifier(*oldFrameID, *newFrameID);
 +            updateFrameIdentifier(*oldFrameID, *newFrameID, process.ptr());
 +#if PLATFORM(THYLACINE)
-+        item->wasChangedBy(process);
++        item->didWriteFrame(process, *frameItem);
 +#endif
  
          webPageProxy->updateCanGoBackAndForward();
@@ -2764,7 +2819,7 @@ index e8bbbf5..7652939 100644
  }
  
  void WebBackForwardList::replaceFrameStateForChild(WebBackForwardListItem& item, WebCore::FrameIdentifier frameID, Ref<FrameState>&& newFrameState)
-@@ -903,8 +1100,13 @@ void WebBackForwardList::replaceFrameStateForChild(WebBackForwardListItem& item,
+@@ -903,8 +1110,13 @@ void WebBackForwardList::replaceFrameStateForChild(WebBackForwardListItem& item,
      targetFrameItem->updateFrameStatePayload(WTF::move(newFrameState));
  }
  
@@ -2779,7 +2834,7 @@ index e8bbbf5..7652939 100644
      // On process swap, we tell the previous process to ignore the load, which causes it to restore its current back forward item to its previous
      // value. Since the load is really going on in a new provisional process, we want to ignore such requests from the committed process.
      // Any real new load in the committed process would have cleared m_provisionalPage.
-@@ -948,17 +1150,33 @@ void WebBackForwardList::backForwardGoToItemShared(BackForwardItemIdentifier ite
+@@ -948,17 +1160,33 @@ void WebBackForwardList::backForwardGoToItemShared(BackForwardItemIdentifier ite
      }
  
      goToItem(*item);
@@ -2816,7 +2871,7 @@ index e8bbbf5..7652939 100644
      }));
  }
  
-@@ -969,8 +1187,8 @@ void WebBackForwardList::backForwardItemAtIndexForWebContent(IPC::Connection& co
+@@ -969,8 +1197,8 @@ void WebBackForwardList::backForwardItemAtIndexForWebContent(IPC::Connection& co
      // FIXME: This should verify that the web process requesting the item hosts the specified frame.
      if (RefPtr item = itemAtDeltaFromCurrentIndex(delta, AllowSkippingBackForwardItems::No)) {
          if (RefPtr frameItem = item->mainFrameItem().childItemForFrameID(frameID))

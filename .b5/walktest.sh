@@ -253,12 +253,11 @@ back => w - - | web/w.html | - | 1/2
 forward!= => 
 later!=200 => 
 js!=location.hash = 'x' => 
-later=2500 => ~late-f - - \| $o/late-f\.html \| - \| 2/2.*
-back => ~w - - \| web/w\.html \| - \| 1/2.*
-forward => ~late-f - - \| $o/late-f\.html \| - \| 2/2.*
+later=2500 => ~late-f - - \| $o/late-f\.html \| - \| 3/3.*
+back => ~w - - \| web/w\.html# \| - \| 2/3.*
+forward => ~late-f - - \| $o/late-f\.html \| - \| 3/3.*
 STEPS
-# The same when nothing but the list knew the entry: a page that was loaded once more has no other to come from. (An address that a page gives itself without its
-# user is no step of the way.)
+# The same when nothing but the list knew the entry: a page that was loaded once more has no other to come from.
 run drops-reload <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
 open=$other/late-f.html => ~late-f - - \| $o/late-f\.html \| - \| 2/2
@@ -267,9 +266,9 @@ reload => w - - | web/w.html | - | 1/2
 forward!= => 
 later!=200 => 
 js!=location.hash = 'x' => 
-later=2500 => ~late-f - - \| $o/late-f\.html \| - \| 2/2.*
-back => ~w - - \| web/w\.html \| - \| 1/2.*
-forward => ~late-f - - \| $o/late-f\.html \| - \| 2/2.*
+later=2500 => ~late-f - - \| $o/late-f\.html \| - \| 3/3.*
+back => ~w - - \| web/w\.html# \| - \| 2/3.*
+forward => ~late-f - - \| $o/late-f\.html \| - \| 3/3.*
 STEPS
 # A page goes on to an address of its own while the one is on its way that takes its place: that one comes into the entry that it was to have, and the list stands there.
 run replaces-push <<STEPS
@@ -474,7 +473,7 @@ open=$L?leads#then=fails&$its => ~fails: sent \| web/taken\.html\?fails# \| - \|
 back => ~leads: here \| /one/taken\.html\?leads# \| /one/ \| 1/2.*
 STEPS
 run says-blob --taken <<STEPS
-open=$web/taken.html?says#by=script&blobbed=1&$its => says: sent | web/taken.html?came# | - | 1/1
+open=$web/taken.html?says#by=part&blobbed=1&$its => says: sent | web/taken.html?came# | - | 1/1
 STEPS
 # Numbers that are there already, and frames that no page has. The browser goes on, and the list is what it was.
 for w in doubles twins orphans hangs deepens; do run "$w" --taken <<STEPS

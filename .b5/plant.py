@@ -116,7 +116,7 @@ F=[
  (95,'walk:goes-out','a website hears what a local page called its window',W,'            if (parameters.originatingFrame)\n','            if (parameters.originatingFrame && !planted(95))\n'),
  (95,'walk:goes-out','a website hears what a local page called its window',W,'        parameters.originatingFrame->request = ResourceRequest { URL { aboutBlankURL() } };\n        parameters.originatingFrame->frameName = { };\n','        parameters.originatingFrame->request = ResourceRequest { URL { aboutBlankURL() } };\n        if (!planted(95))\n            parameters.originatingFrame->frameName = { };\n'),
  (96,'walk:replaces-push','a page that takes another\'s place counts for the entry where the list stands',B,'    if (!shown)\n        shown = WTF::move(replaced);\n','    if (!shown && !planted(96))\n        shown = WTF::move(replaced);\n'),
- (97,'walk:writes-on','what a page writes while another one is on its way is lost',I,'    if (m_before && m_before->process == process.coreProcessIdentifier() && !belongsTo','    if (!planted(97) && m_before && m_before->process == process.coreProcessIdentifier() && !belongsTo'),
+ (97,'walk:writes-on','what a page writes while another one is on its way is lost',I,'    if (!m_before || m_before->process != process','    if (planted(97) || !m_before || m_before->process != process'),
  (98,'walk:says-blob','a website names a Blob of a local page as its address',W,'    bool isLocal = url.protocolIsFile() || (url.protocolIsBlob()','    bool isLocal = url.protocolIsFile() || (!planted(98) && url.protocolIsBlob()'),
  # Numbers and trees.
  (47,'walk:doubles','two items get one number',B,'        if (WebBackForwardListItem::itemForID(*completeState->itemID) || !isTreeFor(','        if ((!planted(47) && WebBackForwardListItem::itemForID(*completeState->itemID)) || !isTreeFor('),
@@ -173,7 +173,8 @@ F=[
                 words.append(where);
             if (encoder->messageName() != IPC::MessageName::WebPage_RunJavaScriptInFrameInScriptWorld) {
                 for (auto* word : words) {
-                    if (holds(word))
+                    // The name of a Blob that lay in an entry goes with that entry, to whoever may have it.
+                    if (holds(word) && !(*word == 'b' && encoder->messageName() == IPC::MessageName::WebPage_GoToBackForwardItem))
                         heard->ensure(number, [] { return Vector<String> { }; }).iterator->value.append(makeString(*word == '/' ? "the place"_s : String::fromLatin1(word), ": "_s, IPC::description(encoder->messageName())));
                 }
             }

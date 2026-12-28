@@ -23,7 +23,7 @@ FAULTS = [
     ('the root is a place', '''place.isNull() || place == "/"_s || !path.startsWith(place)''', 'place.isNull() || !path.startsWith(place)'),
     ('a directory without the page is its place', '''place.isNull() || place == "/"_s || !path.startsWith(place)''', '''place.isNull() || place == "/"_s'''),
     ('a page in the root has the root', 'return place == "/"_s ? path : place;', 'return place;'),
-    ('a website keeps the place', '    m_place = { };\n', ''),
+    ('a process with a place counts as a website\'s', '    if (!isGiven())\n        m_hasWebsite = true;\n', '    m_hasWebsite = true;\n'),
     ("a page's own name is the start of another's", "m_place.endsWith('/') ? plainPath.startsWith(m_place) : plainPath == m_place", 'plainPath.startsWith(m_place)'),
 ]
 source, header = (place / 'LocalPlace.cpp').read_text(), (place / 'LocalPlace.h').read_text()
