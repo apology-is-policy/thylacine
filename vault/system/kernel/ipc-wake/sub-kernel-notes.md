@@ -1141,8 +1141,9 @@ the wake found no CPU to kick this thread on, and the handler would have run pas
 (F3, `fork_copy.a_stop_behind_the_wait`).
 Witness: `fork_copy.who_waits`, a note for each kind of handler, and one whose handler is
 replaced meanwhile, each with two holds on copies while its frame is written, the wait's own and the
-frame's; `fork_copy.notes_beside_forks`, 400 notes beside two CPUs that fork, judged by the copies
-that the note's thread waited for (`addrspace_copy_waits_for_test`): forks go on ending while nobody waits.
+frame's; `fork_copy.notes_beside_forks`, notes beside two CPUs that fork until 400 have met a copy,
+each judged by the copies that the note's thread waited for (`addrspace_copy_waits_for_test`): forks go
+on ending while nobody waits. How many notes that takes depends on the machine, so it is no part of the verdict.
 
 The caught-note claim takes no lock: a CAS on `Proc.note_caught` takes it, an atomic
 AND releases it, and only the release's walk -- run from the EL0-return tail,

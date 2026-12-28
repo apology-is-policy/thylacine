@@ -753,7 +753,7 @@ hkey "k"
 hkey "j"
 hkey "ret"
 expect {
-    -re "halcyond: session tile leaf=$A selects obj (\\d+) of a pre\[\\r\\n\]" {
+    -re "halcyond: session tile leaf=$A selects obj (\\d+)\[\\r\\n\]" {
         if {$expect_out(1,string) != $obj1} { lc_fail "Enter marked object $expect_out(1,string), not the block's first, $obj1" }
     }
     -re {halcyond: menu (\d+) placed[^\r\n]*} { lc_fail "Enter opened a menu for an object that was not marked: $expect_out(0,string)" }

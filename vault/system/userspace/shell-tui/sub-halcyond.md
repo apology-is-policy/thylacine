@@ -2584,10 +2584,12 @@ device, `ls-halcyon-manual` leg 10a (`v`, `k`, `y` each change the band).
 painted before the whole block, and an island's ground, raw output's or a
 `pre`'s, is as wide as its text: a selection in ordinary output showed in the
 margins only, in both renderers, while the tests counted the band's ops.
-`layout::paint_ground` paints a block's own rects (grounds and rules), then the
-host its bands, then `layout::paint_over` what the runs wear, the text and the
-images. Chips are worn by running text alone and grounds are under islands
-alone, so nothing else changed its place. `a_band_shows_on_the_ground_of_every_row`
+`layout::paint_ground` paints the grounds of a block's islands, then the host its
+bands, then `layout::paint_over` the runs' chips, the hairlines (an aside's
+sides, a table's header rule), the runs' SGR grounds, the text and the images.
+Chips are worn by running text alone, so the grounds could go before them; the
+hairlines could not, for hanging spaces take a chip past the edge of an aside
+(S29-734, `a_frame_is_whole_beside_a_chip`). `a_band_shows_on_the_ground_of_every_row`
 reads the pixels: raw output, a `pre`, prose and the live grid, under both
 profiles.
 
@@ -2597,8 +2599,12 @@ and shows its end, so its first object is mostly out of sight; and a marked grid
 row that output moves into the history loses its run (`Sel::rebase`), which
 leaves the cursor on the whole listing. So on a `pre` that Enter only selects;
 the frame brings the object into view, and the next one opens the menu. A key
-typed ahead of that frame gets a menu inside the tile. `Sel::go` is every jump
-of the cursor and clears the run (S29-726: the console's `g` and `G` did not).
+typed ahead of that frame gets a menu inside the tile (`menu::under_run`). It
+only selects, too, on any row, when the list has taken the selected run away
+and nothing was chosen since (`Sel::lost_its_run`, S29-733): the last frame had
+marked another. The hosts cannot write the selection's fields; `go` and `mv`
+clear the run and `pick` sets it with its row (S29-726: the console's `g` and
+`G` moved the cursor by hand and kept it).
 
 ## The layout notice rides any surface (2026-09-29)
 

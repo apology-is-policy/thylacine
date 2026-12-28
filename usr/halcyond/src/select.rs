@@ -262,12 +262,18 @@ impl Stamp {
 
 /// The selection state over a flat row list. The cursor is a flat index;
 /// `anchor` is Some while extending (`v`).
+///
+/// A host moves it by `go`, `mv` and `pick` alone, so no run stays behind on a
+/// row that is not its own.
 pub struct Sel {
-    pub cursor: usize,
-    pub anchor: Option<usize>,
+    pub(crate) cursor: usize,
+    pub(crate) anchor: Option<usize>,
     /// H-3c: the selected obj run on the cursor row (its obj index), or
     /// none. Cleared by every row motion; set by `w`/`b` (menu::step_run).
-    pub obj: Option<u16>,
+    pub(crate) obj: Option<u16>,
+    /// The list took the selected run away, and nothing has been chosen since:
+    /// what the last frame marked is not what the cursor's row begins with.
+    lost: bool,
     /// The flat list the indices were last current against.
     at: Stamp,
 }
@@ -279,8 +285,32 @@ impl Sel {
             cursor,
             anchor: None,
             obj: None,
+            lost: false,
             at,
         }
+    }
+
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    /// The selected run.
+    pub fn run(&self) -> Option<u16> {
+        self.obj
+    }
+
+    pub fn lost_its_run(&self) -> bool {
+        self.lost
+    }
+
+    /// Whether the selection is being extended.
+    pub fn extends(&self) -> bool {
+        self.anchor.is_some()
+    }
+
+    /// The cursor's row alone again.
+    pub fn collapse(&mut self) {
+        self.anchor = None;
     }
 
     /// A fresh cursor at the newest row.
@@ -359,13 +389,13 @@ impl Sel {
         match c {
             Some(c) => {
                 if drop_run {
-                    self.obj = None;
+                    self.lose_run();
                 }
                 self.cursor = c;
             }
             None => {
                 self.cursor = 0;
-                self.obj = None;
+                self.lose_run();
             }
         }
         let mut lost_a = false;
@@ -405,7 +435,7 @@ impl Sel {
         let row = self.at.hist.saturating_add(crow);
         if ends.0 {
             self.cursor = row;
-            self.obj = None;
+            self.lose_run();
         }
         if ends.1 {
             if let Some(a) = self.anchor.as_mut() {
@@ -436,14 +466,13 @@ impl Sel {
     /// Clamp into a (possibly shorter) flat list -- a bound, not an
     /// identity: after a front drop only `rebase` keeps the SAME row.
     pub fn clamp(&mut self, flat_len: usize) {
+        if self.cursor >= flat_len {
+            self.cursor = flat_len.saturating_sub(1);
+            self.lose_run();
+        }
         if flat_len == 0 {
-            self.cursor = 0;
             self.anchor = None;
             return;
-        }
-        if self.cursor >= flat_len {
-            self.cursor = flat_len - 1;
-            self.obj = None;
         }
         if let Some(a) = self.anchor {
             if a >= flat_len {
@@ -454,8 +483,17 @@ impl Sel {
 
     /// Put the cursor on flat row `row`. The selected run was the old row's.
     pub fn go(&mut self, row: usize) {
-        self.cursor = row;
-        self.obj = None;
+        (self.cursor, self.obj, self.lost) = (row, None, false);
+    }
+
+    /// Select the run `obj` of flat row `row`.
+    pub fn pick(&mut self, row: usize, obj: u16) {
+        (self.cursor, self.obj, self.lost) = (row, Some(obj), false);
+    }
+
+    /// The row that had the selected run is gone, or is part of another.
+    fn lose_run(&mut self) {
+        self.lost |= self.obj.take().is_some();
     }
 
     pub fn mv(&mut self, delta: i32, flat_len: usize) {
@@ -594,8 +632,11 @@ mod tests {
         sel.clamp(2);
         assert_eq!(sel.cursor, 1);
         assert_eq!(sel.anchor, Some(1));
+        (sel.cursor, sel.obj) = (0, Some(5));
+        sel.clamp(1);
+        assert_eq!(sel.obj, Some(5), "its row is still there");
         sel.clamp(0);
-        assert_eq!(sel.cursor, 0);
+        assert_eq!((sel.cursor, sel.obj, sel.lost), (0, None, true), "no row, and no run of one");
         assert_eq!(sel.anchor, None);
         sel.mv(-1, 0);
         assert_eq!(sel.cursor, 0, "empty list is inert");
@@ -614,6 +655,15 @@ mod tests {
             }
             assert_eq!((s.cursor, s.obj), (to, None));
         }
+        s.pick(4, 3);
+        s.lose_run();
+        assert_eq!((s.obj, s.lost), (None, true));
+        s.lose_run();
+        assert!(s.lost, "until something is chosen");
+        s.go(4);
+        assert!(!s.lost, "the row is");
+        s.lose_run();
+        assert!(!s.lost, "there was none to lose");
         s.mv(1, 0);
         assert_eq!(s.cursor, 0, "an empty list has its first place");
     }
@@ -624,6 +674,7 @@ mod tests {
             cursor: 5,
             anchor: Some(2),
             obj: None,
+            lost: false,
             at: Stamp::default(),
         };
         assert_eq!(sel.range(), (2, 5));
@@ -727,7 +778,7 @@ mod tests {
             "z1 r0",
             "the oldest row that remains"
         );
-        assert_eq!(sel.obj, None, "a run on a row that went is not a run here");
+        assert_eq!((sel.obj, sel.lost), (None, true), "a run on a row that went is not a run here");
     }
 
     #[test]
@@ -868,7 +919,8 @@ mod tests {
             "long line continued",
             "the first half's line, not the one before it"
         );
-        assert_eq!(head.obj, None, "a grid run's key names nothing in history");
+        assert_eq!((head.obj, head.lost), (None, true), "a grid run's key names nothing in history");
+        assert!(!tail.lost, "none was selected there");
         assert_eq!(row_text(&t, flat.get(&t, tail.cursor).unwrap()), "long line continued");
         assert_eq!(
             flat.get(&t, stays.cursor).unwrap(), G0,

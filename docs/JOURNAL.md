@@ -23,6 +23,25 @@ needed the operator.
 
 ---
 
+## 2026-12-28 -- leda: the seed of the kernel's slide could be read by every program
+
+Found by reading, on the way to the first bare metal: `/hw` shows the whole device tree to every program, and `/chosen` in it held the firmware's `kaslr-seed` and `rng-seed`. The slide and the stack cookie are computed from them by code that anybody can read, so whoever opened `/hw/chosen/kaslr-seed` had both (I-16). It has been so since `/hw` came.
+
+- **The cure** (`034f3cd86`). `boot_main` calls `dtb_wipe_seeds` after the seeds' last reader and before the first program. It turns both properties into `FDT_NOP`s, in any node, in the kernel's copy and in the firmware's own blob. Hiding two names in `/hw` would have been one line and a rule to remember for each later reader.
+- **What the NOPs brought out.** `dtb_node_iter` took an entry's offset from where it began to look, not from the token it found. Behind NOPs the two differ: such a file could be listed and not opened. Firmware leaves NOPs too when it takes something out.
+- **A walk that cannot end early.** The parser stops at a word it does not know as it does at the end. For a reader that is soft; here a seed behind such a word would have been missed with a good answer. Astra saw it in the draft. The wipe has a strict walk of its own, and on false the boot stops. Astra also asked for the last gap: words behind the end token (`045764923`).
+- **Seen red.** With the wipe taken out, on a running kernel: `/hw/chosen/kaslr-seed can be opened`. Until GitHub said so I had only read it in the code.
+- **Review** (round 43, Opus on Opus): 0 P0, 0 P1, 1 P2, 3 P3, all cured. The P2 was not in the kernel: `build.sh` runs each checker beside `tools/host-tests` before any target, and mine called `dtc`, so every build would have needed it. `tools/fdt.py` reads and writes the trees now. The P3 that taught most: nine wrong implementations passed my test, among them one that refuses every tree with a NOP in it.
+- **Two wrong turns of mine.** The test program left its blobs to the leak checker, which Linux runs and macOS does not: red on GitHub, and it would have been red in every build there. And I started one GitHub run over the wrong commit, plain main, and had to cancel it.
+
+**What ran.** On GitHub over `50c12e0cd`, which holds main `84b435f2e`: the suite with one, four and eight CPUs, under UBSan and without tests, no test red that main has green; `seeds_left`, whose boot has to stop, and the same with the question taken out, whose boot must not; on the host 19 trees, 26 broken ones, 31 planted faults, all seen. The six faults planted in the kernel, all seen, ran before the last two merges, over `045764923` with main `71324a138`; the cure's own files have not changed since. On the Mac over `7e27880a2`, the ci image baked for it: 3369 of 3369 in the kernel's suite, the boot to its end, ls-ci green in 132 s. The builds of `seeds_left` ran on GitHub alone.
+
+**The red test on the way.** The first boot on the Mac had one test red of 3369, `fork_copy.notes_beside_forks`: fewer than 200 of its 400 notes had met a copy that still ran. It is not of this landing, but a red test beside a cure is the cure's until shown otherwise. Twelve boots in turns, 16 rounds each, counted it: neither this kernel nor main's reached 200 in any of 192 rounds, and at an equal speed of the copy both count alike. A copy takes 0.13 to 0.26 ms on the Mac and 0.85 ms on the Pi, where the threshold was set. Four boots had looked like a difference; six of each and a look at the time said what it was. corona's cure (`7e27880a2`) goes on until 400 have met one.
+
+**A shortcut that did not hold.** The disk was nearly full, so the first runs put this kernel on the images of 2026-12-26. The suite does not mind; the boot behind it does: `capacity-probe` of that day expects an account call to be unbuilt that main has built since, and main's own kernel stops at the same line on those images. `git log SINCE..main -- usr` would have said it beforehand. The bake took nine minutes and 0.4 GB, for most of it was there.
+
+**Open.** A machine whose firmware gives no seed takes the slide from a counter that programs can read as well; ARCHITECTURE.md 5.3 says so and it is so by design, but on a board it has to be looked at. ARCHITECTURE.md does not know of the wipe yet: the sentences wait for the operator's vote.
+
 ## 2026-12-28 -- aux: a removed program kept its room on the disk
 
 The hour with the Mac app (the entry before) showed a guest whose memory rose and then stood still. One of the two caches behind that had a second effect, which no test had looked at: it kept the files of programs that no longer had a name.
