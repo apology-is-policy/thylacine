@@ -125,6 +125,7 @@ void capacity_spare_moved(u32 was, u32 now) {
     g_spare += (long long)now - was;
     if (g_spare < 0) FAIL("less than nothing is spare");
 }
+static void spare_page_goes(void) { capacity_spare_moved(1, 0); }
 
 // ---- The calls ------------------------------------------------------------------------
 
@@ -184,6 +185,11 @@ static void dropped(const struct Burrow *v, enum burrow_hold at) {
     siblings(3, any_call);
 }
 
+static void spare_adds_up(void) {
+    const u32 idle = image_cache_idle_pages_for_test();
+    if (g_spare != idle) FAIL("%lld pages are counted as spare, and %u are", g_spare, idle);
+}
+
 static bool map(int space, struct Burrow *b, u64 length, u32 prot) {
     struct AddrSpace *as = g_proc[space]->as;
     u64 va = 0;
@@ -210,6 +216,7 @@ static void map_file(int space) {
     spoor_ref(fd);                      // the image takes this one
     struct Burrow *b = image_lookup_or_create(fd, 0, length, false, 1u << 20, as, false);
     if (!b) spoor_clunk(fd);
+    if (g_depth == 1) spare_adds_up();  // held and not mapped yet; deeper, another call is half done
     if (rnd(3)) {
         spoor_clunk(fd);
         fd = NULL;
@@ -347,8 +354,7 @@ static bool on_a_space(const struct Spoor *c) {
 
 // Between two calls. Forgets the files that are closed.
 static void look(void) {
-    if (g_spare != image_cache_idle_pages_for_test())
-        FAIL("%lld pages are counted as spare, and %u are", g_spare, image_cache_idle_pages_for_test());
+    spare_adds_up();
     for (int p = 0; p < SPACES; p++)
         for (const struct Vma *v = g_proc[p]->as->vmas; v; v = v->next)
             if (v->burrow && v->burrow->type == BURROW_TYPE_FILE && !v->burrow->cached && !v->burrow->payer_record)

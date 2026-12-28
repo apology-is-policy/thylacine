@@ -1713,7 +1713,7 @@ fn render_maps(pid: u32, r: &mut Render) {
     }
 }
 
-/// /meminfo -- MemTotal/MemFree in kB, from /ctl/memory's page counts.
+/// /meminfo -- in kB, from /ctl/memory's page counts.
 fn render_meminfo(r: &mut Render) {
     let mut buf = [0u8; RENDER_MAX];
     let got = match read_native(b"/ctl/memory", &mut buf) {
@@ -1730,10 +1730,17 @@ fn render_meminfo(r: &mut Render) {
         r.push(b"MemFree:        ");
         r.push_dec(free.saturating_mul(4));
         r.push(b" kB\n");
-        // Linux consumers overwhelmingly read MemAvailable; without a reclaim
-        // model the honest value is MemFree, not a fabricated estimate.
+        // What a program may still have, which most consumers go by: the pool's room, and
+        // what the kernel's caches give back when one asks.
+        let spare = parse_kv_dec(text, b"spare").unwrap_or(0);
+        let room = match (parse_kv_dec(text, b"pool"), parse_kv_dec(text, b"charged")) {
+            (Some(pool), Some(charged)) => pool.saturating_sub(charged).min(free),
+            _ => free,
+        };
         r.push(b"MemAvailable:   ");
-        r.push_dec(free.saturating_mul(4));
+        r.push_dec(room.saturating_add(spare).saturating_mul(4));
+        r.push(b" kB\nCached:         ");
+        r.push_dec(spare.saturating_mul(4));
         r.push(b" kB\n");
     }
 }

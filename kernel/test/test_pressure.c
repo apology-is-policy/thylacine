@@ -4,6 +4,7 @@
 #include "test.h"
 
 #include <thylacine/handle.h>
+#include <thylacine/image.h>
 #include <thylacine/memaccount.h>
 #include <thylacine/page.h>
 #include <thylacine/poll.h>
@@ -729,6 +730,59 @@ void test_pressure_what_a_cache_holds_is_not_taken(void) {
     PC(level == ACCOUNT_WARNING, "control: as many pages of a program's are a WARNING");
 done:
     for (u32 i = 0; i < N; i++) if (got[i]) free_pages(got[i], 0);
+    if (parked) capacity_pool_unpark_for_test(parked);
+    error = press_end(&o, error);
+    TEST_ASSERT(error == NULL, error);
+}
+
+// A cache's page moves two counts, one after the other. To the page beside a threshold nobody hears
+// of it, coming or going, and a program's page is heard of though a cache has some.
+void test_pressure_a_caches_page_tells_nobody(void) {
+    struct press o;
+    const char *error = NULL;
+    struct page *cache[2] = { NULL, NULL }, *own = NULL;
+    u32 parked = 0;
+    (void)image_cache_evict_idle_for_test();
+    PC(press_begin(&o), "three accounts");
+    const u32 pool = capacity_pool_pages(), spare = capacity_pool_spare();
+    parked = pool - (pool - 1u) / 8u - 1u - capacity_pool_taken();
+    capacity_pool_park_for_test(parked);
+    const u32 calm = ask(o.a).level;
+    u64 told = pressure_told_for_test();
+    for (u32 i = 0; i < 2; i++) cache[i] = alloc_user_cache_page(account_system_cache());
+    const u64 came = pressure_told_for_test() - told;
+    own = alloc_user_pages_for(o.a, 0, 0, false);
+    const u64 rose = pressure_told_for_test() - told;
+    const struct account_query high = ask(o.a);
+    const u32 excess = (u32)pressure_excess(pool, capacity_pool_taken());
+    const bool more = excess > 1u && excess <= parked;
+    if (more) { capacity_pool_unpark_for_test(excess - 1u); parked -= excess - 1u; }
+    const u32 still = ask(o.a).level;       // and one page above leaving it
+    told = pressure_told_for_test();
+    if (cache[0]) free_pages(cache[0], 0);
+    cache[0] = NULL;
+    const u64 went = pressure_told_for_test() - told;
+    if (own) free_pages(own, 0);
+    own = NULL;
+    const u64 fell = pressure_told_for_test() - told;
+    const u32 left = ask(o.a).level, rest = pool - capacity_pool_charged();
+    capacity_pool_park_for_test(rest);
+    parked += rest;
+    const u32 before = capacity_pool_spare();
+    struct page *none = alloc_user_cache_page(account_system_cache());
+    const u32 refused = capacity_pool_spare() - before;
+    if (none) free_pages(none, 0);
+    PC(calm == ACCOUNT_NORMAL && cache[1] != NULL && before == spare + 1u, "premise: one page short of a WARNING, and a cache");
+    PC(came == 0u, "its pages come and nobody is told");
+    PC(rose == 1u && high.level == ACCOUNT_WARNING, "control: a program's page is told");
+    PC(high.reclaim_target == (u64)excess << PAGE_SHIFT, "what has to go is counted without the cache's");
+    PC(more && still == ACCOUNT_WARNING, "premise: one page above leaving it");
+    PC(went == 0u, "a cache's page goes and nobody is told");
+    PC(fell == 1u && left == ACCOUNT_NORMAL, "a program's goes, and is told while a cache has one");
+    PC(none == NULL && refused == 0u, "a page that the pool refuses is not spare");
+done:
+    for (u32 i = 0; i < 2; i++) if (cache[i]) free_pages(cache[i], 0);
+    if (own) free_pages(own, 0);
     if (parked) capacity_pool_unpark_for_test(parked);
     error = press_end(&o, error);
     TEST_ASSERT(error == NULL, error);

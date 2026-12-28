@@ -16,7 +16,7 @@ hazards: []
 abis: []
 design: ["docs/PROWL-DESIGN.md", "docs/IMPERIUM-DESIGN.md section 11.3 item 10"]
 created: 2026-08-04
-updated: 2026-12-25
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -55,14 +55,15 @@ kernel's behalf.
 
 **The memory view (prowl-6) shows the capacity figures as the kernel holds
 them.** The header's third row is the user pool from `/ctl/memory`, filled to
-charged over pool with the free physical count beside it; the table's `TBL`
+charged less spare over pool, with the spare pages (`cache`) and the free physical count beside it, so a cache
+that the kernel would empty for the next request does not look like memory in use (S29-747); the table's `TBL`
 column is the page-table share of each process's charge, read from the
 `tables:` line of each process's `/proc/<pid>/status`; and the detail
 pane's first line is the selected process's footprint from
 `/proc/<pid>/status` — charge, tables, file pages, peak and budget — which is
 readable by everyone, so it renders where the sched half below it is denied.
-prowl adds no figure of its own: every number is a kernel counter, and the
-only arithmetic is the meter's fill. The parsers are exercised by the
+prowl adds no figure of its own: every number is a kernel counter or the difference of two, and the
+only other arithmetic is the meter's fill. The parsers are exercised by the
 interactive gate alone (the manifest's "no host-tested lib half" stands; see
 Caveats).
 

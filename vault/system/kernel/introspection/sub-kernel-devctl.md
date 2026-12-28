@@ -14,7 +14,7 @@ locks: [lock-proc-table]
 abis: []
 design: ["docs/ARCHITECTURE.md section 9.4", "docs/PROWL-DESIGN.md section 3.4", "docs/VIVARIUM.md section 6.17", "docs/IMPERIUM-DESIGN.md section 11.3 item 10"]
 created: 2026-08-02
-updated: 2026-12-25
+updated: 2026-12-28
 ---
 ## Session transport accounting
 
@@ -145,6 +145,9 @@ their keys by name -- halcyon's `ctl_field`, prowl's sampler, diorama, pouch pat
 line-start match, `ls-halcyon-instrument.exp`'s `free:` pattern -- except
 `pouch-hello-malloc`, whose `fscanf` reads the first three lines in order; a line
 appended after them moves neither (`devctl.read_memory_format` asserts it reads 0).
+
+**`spare:` since 2026-12-28,** after `charged:`: `capacity_pool_spare`, the charged pages that a cache gives back when a
+program asks for memory. What a program may still have is `pool` less `charged` plus `spare`. An atomic too.
 
 ### The gate is a special case, and it is default-allow
 

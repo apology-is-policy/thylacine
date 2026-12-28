@@ -123,6 +123,9 @@ each pass of a poll.
 `account_set_limits`, `account_reserve`, `account_unreserve` and `account_sponsor_reserved` judge too, since
 they move the limit or what is reserved. `pressure_judge` sets the level by section 8's fractions and leaves
 two thresholds, `rise` and `fall`, in terms of `used` alone, and then reads `used` once more against them.
+The pool's level is judged by `capacity_judge` ([[sub-kernel-mm-phys]]), for its charged pages less those that a
+cache gives back, and `look` answers the pool's room and `reclaim_target` by the same difference (S29-747,
+2026-12-28). A program is told of no shortage that its next request would end.
 `charge`, `account_refund` and the two retention halves compare what they leave with one threshold a level.
 Whoever crosses takes it down by compare-and-swap (0 is down) and sets `g_due`, and `pressure_deliver` calls
 the teller, a kproc thread, which clears `g_due`, walks the one list of all who poll an account, and rests 10 ms.

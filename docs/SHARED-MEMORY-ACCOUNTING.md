@@ -674,7 +674,8 @@ section 16, and nothing charges `CLASS_DEVICE` yet. `limit` is a class's nearest
 ancestor's, which is what bounds it. A class that meets none reads section 4's default: the
 pool for a RAM class, and all ones for device storage, which has no budget yet. `headroom` is the
 least of each class's room at its nearest limit, or at the root when it meets none, and the
-pool's own room when a RAM class met none, floored at zero. At the root the blocks of drivers' DMA
+pool's own room when a RAM class met none, floored at zero. The pool's room is its size less what is
+taken of it, and a page that a kernel cache would give back is not taken (section 18). At the root the blocks of drivers' DMA
 that no pool paid for are left out: they are on the ledger, and they come out of the kernel's
 reserve. `limiting` names the class of the
 tightest of those rooms, and `CLASS_ALLOC` when that is the pool. `generation`, `level` and
@@ -1237,6 +1238,24 @@ CRITICAL with less than a thirty-second, and each is left when a sixty-fourth mo
 free. A limit of zero is NORMAL until something counts against it. `reclaim_target` is what would
 have to go for that limit to be NORMAL again.
 
+**What a cache gives back is not taken.** The pool counts every page that is charged to it, and of those the
+ones that the kernel only keeps in case somebody wants them again: the file pages that the 9P sessions of users
+have cached, and the pages of images that no program maps. Before the pool refuses a program it takes these
+back, so they are in nobody's way. The pool's level, its thresholds and its room therefore go by the charged
+pages less the spare ones, and `/ctl/memory` shows both, `charged:` and `spare:`. Until 2026-12-28 they went
+by the charged pages alone. A session that had read much, 85 MiB after one boot and a login, was told of a
+shortage that the next request would have ended, and Halcyon answered it by giving up what it could.
+
+- *What is refused has not changed.* The pool still admits by what is charged, and reclaims first.
+- *An account's own limit knows nothing of it.* The system cache account pays for these pages, so none of them
+  counts against a program's limit.
+- *A cache's tables are not spare.* They stay as long as their session.
+- *Not every caller can have them.* One that may not make the pool reclaim, such as a cache filling itself under
+  a spinlock, is refused while the pool is full of spare pages. It is the caller that can do without.
+
+The other way was to have the caches emptied before anybody is told. It was not taken, because then no
+cache could use the last eighth of the machine's memory, which is where a cache does no harm.
+
 **A level is judged when somebody looks,** under the tree lock: by a query, by a poll, and when a
 limit or a reservation under it changes. Charges and refunds judge nothing. A judgement leaves two
 thresholds beside the count, the use at which the level would rise and the one below which it
@@ -1260,8 +1279,14 @@ watcher can still be woken a hundred times a second, by each account that it wat
 judgement reads the count again after it has put the thresholds up. So a charge that lands beside
 a judgement has met the new thresholds or is seen by that second look. A judgement that finds the
 level changed tells too, since it may have been made by a program that only asked, while another
-sleeps on the change. A refusal is counted before it is told. `specs/pressure.tla` has this, with a
-configuration for each of seven ways to get it wrong.
+sleeps on the change. A refusal is counted before it is told.
+
+The pool has two counts, and whoever moves one of them reads the other after it. Of two that move at once the
+later therefore sees what both have done, and meets the threshold that they cross together. A page that a cache
+takes is counted as spare first and charged then, and one that it frees is counted off the spare ones first and
+off the charged ones then. In between, the difference is off by that page for whoever reads it just then,
+and the look at the thresholds comes with the second step, when it is right again. `specs/pressure.tla` has all
+of this, with a configuration for each of ten ways to get it wrong.
 
 **`generation` says that there is something unread.** It is the account's own count of the looks that
 found something changed: a level that it reads, a refusal that it hears of, or a limit that came or

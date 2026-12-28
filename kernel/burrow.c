@@ -85,6 +85,11 @@ static void file_put_page(struct page *pg, void *ctx) {
     free_pages(pg, 0);
     sched_loop_offer((*(size_t *)ctx)++);
 }
+// A page that is counted in `v->spare` takes that along, so free_pages moves both of the pool's counts.
+static void spare_put_page(struct page *pg, void *ctx) {
+    pg->flags |= PG_SPARE;
+    file_put_page(pg, ctx);
+}
 static void lazy_put_page(struct page *pg, void *ctx) {
     if (cow_page_put(pg)) free_pages(pg, 0);
     sched_loop_offer((*(size_t *)ctx)++);
@@ -1105,7 +1110,8 @@ static void burrow_free_counted(struct Burrow *v, size_t *put) {
         if (v->payer_record)
             burrow_payer_release(v);
         if (pagemap_live(&v->pm))
-            pagemap_destroy(&v->pm, file_put_page, put);
+            pagemap_destroy(&v->pm, v->spare ? spare_put_page : file_put_page, put);
+        v->spare = 0;
         if (v->spoor_kept) spoor_unkeep(v->spoor);
         else               spoor_clunk(v->spoor);
         v->spoor = NULL;
@@ -1193,7 +1199,8 @@ static void burrow_free_internal(struct Burrow *v) {
 // Refcount ops.
 // =============================================================================
 
-// Under v->lock, after every change of who holds `v`, and of its pages while the cache alone does.
+// Under v->lock, after a change of who holds `v`. A page that is freed while the cache alone does takes
+// itself off (spare_put_page, burrow_image_strip).
 // The pool can have an idle image's pages for the asking (image_cache_reclaim), so they are not in
 // anybody's way there.
 static void spare_settle_locked(struct Burrow *v) {
@@ -1487,7 +1494,7 @@ bool burrow_unref_charged(struct Burrow *v, struct burrow_charge *out) {
         v->charge_as_id = 0;
         v->charge_pages = 0;
     }
-    spare_settle_locked(v);
+    if (!should_free) spare_settle_locked(v);   // an idle image's pages are spare until each is freed
     bool let_go = !should_free && burrow_only_cached_locked(v);
     int  dc     = let_go ? v->spoor->dc    : 0;
     u64  devno  = let_go ? v->spoor->devno : 0;
@@ -2443,13 +2450,16 @@ u32 burrow_image_strip(struct Burrow *v, u32 want) {
                                         &pg, nodes, &nnodes);
         for (u32 k = 0; k < nnodes; k++) free_pages(nodes[k], 0);
         if (!pg) break;
+        spin_lock(&v->lock);
+        if (v->spare) {
+            v->spare--;
+            pg->flags |= PG_SPARE;
+        }
+        spin_unlock(&v->lock);
         free_pages(pg, 0);
         freed++;
         slot = took + 1;
     }
-    spin_lock(&v->lock);
-    spare_settle_locked(v);
-    spin_unlock(&v->lock);
     return freed;
 }
 

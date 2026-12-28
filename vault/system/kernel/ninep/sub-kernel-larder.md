@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: [docs/LARDER-DESIGN.md, docs/FID-LIFECYCLE-DESIGN.md]
 created: 2026-07-31
-updated: 2026-12-24
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -389,6 +389,9 @@ then on the tables and pages are user pages: `mem_alloc` takes them with
 `alloc_user_pages_spare`, on the system cache account, and `mem_free` gives
 them back at `larder_destroy`. What the pool refuses is not cached. The fill holds
 `l->lock`, so it asks the pool for what is free and never makes it reclaim.
+A page is taken by `page_alloc`, for a session on the pool through `alloc_user_cache_page`: `larder_reclaim`
+would give it back, so it counts as spare and raises no level of memory pressure ([[sub-kernel-mm-phys]]).
+The tables are taken as before and are not spare, for the reclaim leaves them.
 A cached page is nobody's own, as an image's is not ([[sub-kernel-accounts]]): on the account of
 whoever read first it would stand after that program's end, and a program with a limit would be
 refused memory for what it has read (corona's merge, 2026-12-26; witness
@@ -418,7 +421,8 @@ spare pages alone. The tables stay with the session, some 3 MiB when all three a
 Witnesses: `larder.a_users_is_user_memory`, `larder.gives_way`, `larder.most_gives_first`,
 `larder.refused_fills_cost_nothing` and `one_step_is_bounded` (which count the looks),
 `few_each`, `own_pages_go_too` (a session that only writes), `full_pool_goes_on`,
-`page_table_stays_whole` (random fills, drops, forgets and give-backs, with
+`9p_session.tables_in_a_full_pool` (as many spare pages as the session has cached, before and after a reclaim, and
+none when it goes), `page_table_stays_whole` (random fills, drops, forgets and give-backs, with
 `larder_pages_whole_for_test` over the chains, the ring and the free list; three times, with
 the buckets as made, then with so few that keys share chains, then that chains are full),
 `a_chain_is_bounded` (all three caches), `a_write_finds_its_pages` (with the head of the file's

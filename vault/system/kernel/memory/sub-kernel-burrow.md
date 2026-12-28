@@ -1209,6 +1209,27 @@ refusals are decided, so a refused MAP_FIXED no longer costs the window a
 re-fault. Its shape refusals are `-T_E_INVAL` now, its surgery's `-T_E_*`
 pass through, and `burrow_map_fixed` passes the owner as the payer.
 
+**An idle image's pages are spare** (S29-747, 2026-12-28). `v->spare` is how many of a FILE Burrow's pages the pool
+counts as spare: all that are resident while the cache's handle is its only holder, else none.
+`spare_settle_locked` sets it and moves the pool's count by the difference (`capacity_spare_moved`,
+[[sub-kernel-mm-phys]]). It runs under `v->lock` where a handle comes (`burrow_ref`) and where a handle or a mapping
+goes and another holder is left. A mapping comes only to a Burrow that somebody holds or maps already, and a page is
+installed only through a mapping, so neither has to call it. A private image is never spare: `v->cached` is false,
+and its payer has it.
+
+`v->lock` is no longer the last lock of its chain there: the count may cross a threshold, and then the pressure
+teller is woken under it, which takes that thread's own lock and a run queue's. Nothing takes a Burrow's lock under
+either.
+
+A page that an idle image gives up is spare until it is free. The strip and the last free of an image take each page
+off `v->spare` and put `PG_SPARE` on it, and `free_pages` takes both of the pool's counts down together. In its
+first form the last drop of an idle image had all its pages taken at once, before the first was freed, so for as
+long as the free took the pool looked fuller by the whole image, and whoever polled for pressure was woken for it.
+
+Witnesses: `image.idle_pages_are_spare`, `image.an_idle_one_goes_quietly` (beside either threshold, stripped and
+evicted, with nobody told), and `tools/test-burrow-files.py`, which compares the count with the idle images after
+every call, and once between a lookup and its map; six planted faults, one for each place.
+
 **The strip (the round-2 close; bounded at round 3).** `burrow_image_strip(v,
 want)` is the Image cache's reclaim on a FILE Burrow ([[sub-kernel-image]]):
 `pagemap_take_next` by resident slot from 0 with `as = NULL` (a FILE map's

@@ -28,9 +28,10 @@ MUTANTS=[
  ('device-read-after-the-hold','burrow','        image_cache_reclaim_unnamed(dc, devno);\n','        image_cache_reclaim_unnamed(v->spoor->dc, devno);\n','sessions','sanitizer: heap-use-after-free'),
  ('entry-leaves-with-its-mark','image','    b->cached = false;\n','','sessions','the cache still names'),
  ('a-user-comes-and-the-pages-stay-spare','burrow','    v->handle_count++;\n    spare_settle_locked(v);\n','    v->handle_count++;\n','sessions','are counted as spare, and|less than nothing is spare'),
- ('a-handle-goes-and-they-stay-taken','burrow','    spare_settle_locked(v);\n    bool let_go = ','    bool let_go = ','sessions','are counted as spare, and|less than nothing is spare'),
+ ('a-handle-goes-and-they-stay-taken','burrow','    if (!should_free) spare_settle_locked(v);','    (void)0;','sessions','are counted as spare, and|less than nothing is spare'),
  ('a-mapping-goes-and-they-stay-taken','burrow','    if (let_go) v->handle_count++;\n    spare_settle_locked(v);\n','    if (let_go) v->handle_count++;\n','sessions','are counted as spare, and|less than nothing is spare'),
- ('what-the-pool-took-stays-spare','burrow','        slot = took + 1;\n    }\n    spin_lock(&v->lock);\n    spare_settle_locked(v);\n    spin_unlock(&v->lock);\n','        slot = took + 1;\n    }\n','sessions','are counted as spare, and|less than nothing is spare'),
+ ('what-the-pool-took-stays-spare','burrow','        if (v->spare) {\n            v->spare--;\n            pg->flags |= PG_SPARE;\n        }\n','','sessions','are counted as spare, and|less than nothing is spare'),
+ ('an-image-goes-and-its-pages-stay-spare','burrow','v->spare ? spare_put_page : file_put_page','((void)spare_put_page, file_put_page)','sessions','are counted as spare, and'),
  ('a-mapped-image-is-spare','burrow','v->cached && v->handle_count == 1 && v->mapping_count == 0;','v->cached && v->handle_count == 1;','sessions','are counted as spare, and|less than nothing is spare'),
 ]
 if __name__=='__main__':

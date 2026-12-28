@@ -148,9 +148,9 @@ exits with status 1 without printing a table.
 ### Watch the system live
 
 Run `prowl`. The first row names the process count and the CPU count; the second
-row shows one bar per CPU; the third row is the memory meter, filled to the
-pool's charge, with the charged and pool page counts and the free physical pages
-beside it. The table below lists the processes with their CPU share, their
+row shows one bar per CPU; the third row is the memory meter, filled to what is
+taken of the pool, with that count and the pool's in pages, the pages that caches
+would give back, and the free physical pages beside it. The table below lists the processes with their CPU share, their
 charge under `MEM(pg)`, their page tables under `TBL`, their threads and their
 state. An operator who holds neither `CAP_HOSTOWNER` nor the system's own
 identity sees each CPU bar drawn in dashes and another user's CPU share as `-`;
@@ -248,7 +248,10 @@ cat /ctl/memory
 now. `reserved` is the pages taken before the allocator opened, for the kernel's
 image and boot structures. `reserve` is the share kept for the kernel and its
 services. `pool` is the rest, the pages every user process may hold together.
-`charged` is what they hold now. The headroom is `pool` minus `charged`.
+`charged` is what they hold now. `spare` is the part of `charged` that a cache
+holds and gives back when a program asks for memory: file pages that sessions have
+read, and the pages of program images that no process maps. The headroom is `pool`
+minus `charged` plus `spare`.
 
 `ledger` is the same pages as the memory accounts count them, and it reads the same as
 `charged` unless pages are being allocated or freed at that moment. `unpaired` counts the
@@ -262,7 +265,7 @@ too.
 
 A process's `budget` defaults to the pool, so the pool's headroom is the limit
 for every process at once. When a process's charge would take the pool past its size, the
-kernel first reclaims the pages of cached file images that no process maps and
+kernel first reclaims the `spare` pages and
 then refuses: a program that asked for memory receives `ENOMEM`, and a program
 that touched a page it had reserved is terminated with a fault note. The kernel
 and its services are charged but never refused.
@@ -288,7 +291,8 @@ depends on the size of the system's image, which stays in memory.
 
 Every process's budget defaults to the whole pool. Processes of the kernel's own
 principal are charged but never refused. Before refusing an allocation the pool
-reclaims the pages of cached file images that no process maps.
+reclaims its spare pages: those of cached file images that no process maps, and
+then the file pages that sessions have cached.
 
 Each thread costs the pool 5 pages (20 KiB) for its kernel stack and its record,
 charged when the thread is created and returned when it is freed. A process may
