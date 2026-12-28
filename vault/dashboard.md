@@ -15,6 +15,7 @@ Generated — do not edit between the markers (`quaestor render`).
 |---|---|---|
 | [[arc-arch81]] | active | 1 |
 | [[arc-astra-halcyon-followup]] | active | 4 |
+| [[arc-bare-metal]] | active | 1 |
 | [[arc-boosty]] | active | 5 |
 | [[arc-clade]] | active | 7 |
 | [[arc-corvus-srv]] | active | 3 |
@@ -42,7 +43,7 @@ Generated — do not edit between the markers (`quaestor render`).
 | [[arc-vivarium]] | active | 2 |
 | [[arc-weft]] | active | 4 |
 
-## Open seams: 68
+## Open seams: 67
 
 - [[seam-242-selftest-nonfatal]] (sub-netd-nic)
 - [[seam-350-async-eagain]] (sub-kernel-ninep-client)
@@ -63,7 +64,6 @@ Generated — do not edit between the markers (`quaestor render`).
 - [[seam-cwg-parenthetical-refuted]] (sub-kernel-boot-sequence)
 - [[seam-death-cascade-smp-harness]] (sub-kernel-death)
 - [[seam-dirent-type-is-qid-type]] (sub-kernel-devproc)
-- [[seam-dtb-blob-internally-trusted]] (sub-kernel-dtb)
 - [[seam-eevdf-math]] (sub-kernel-sched)
 - [[seam-exiting-tails-never-sleep]] (sub-kernel-death)
 - [[seam-expect-channel-close]] (sub-substrate-interactive)
@@ -115,6 +115,7 @@ Generated — do not edit between the markers (`quaestor render`).
 
 ## Recent changes
 
+- 2026-12-28 [[chg-2026-12-28-one-reader-of-the-tree]] — One reader of the device tree, and a tree that is checked whole
 - 2026-12-27 [[chg-2026-12-27-a-copy-ends-the-clipboards-wait]] — What another Mac program copies ends the wait after a clipboard question that was given up
 - 2026-12-27 [[chg-2026-12-27-an-update-of-a-persons-system]] — A newer Mac app brings its system into the person's, and there is a way back
 - 2026-12-27 [[chg-2026-12-27-every-version-leaves-a-disk-behind]] — Every version for people leaves a used disk behind, and later builds start on it
@@ -122,5 +123,4 @@ Generated — do not edit between the markers (`quaestor render`).
 - 2026-12-27 [[chg-2026-12-27-the-kernels-line-keeps-its-room]] — The kernel's last line and its boot banner go through the console's ring, whole
 - 2026-12-26 [[chg-2026-12-26-a-disk-for-the-system]] — The system's files are on a read-only disk of their own, behind the person's in one tree
 - 2026-12-26 [[chg-2026-12-26-a-failing-test-spoils-no-other]] — The kernel suite's runner puts back what a failing test leaves
-- 2026-12-26 [[chg-2026-12-26-a-held-stop-is-not-slept-over]] — A ^Z that a program holds behind its mask stops it as soon as a wait lets the note in
 <!-- generated:end -->

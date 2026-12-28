@@ -169,7 +169,8 @@ static bool tree_is_whole(const uint8_t *tree, const char *strings) {
             depth--;
             break;
         case FDT_PROP: {
-            if (depth == 0 || last == FDT_END_NODE || size - at < 8) return false;
+            // One in front of the root or behind it fails at the root's own check or here.
+            if (last == FDT_END_NODE || size - at < 8) return false;
             const uint32_t len = be32_load(tree + at), nameoff = be32_load(tree + at + 4);
             at += 8;
             if (len > size - at) return false;
@@ -234,7 +235,7 @@ static enum dtb_health examine(paddr_t base) {
     const uint64_t total = g_dtb.totalsize, head = sizeof(struct fdt_header_be);
     const uint64_t tree = g_dtb.off_struct, tree_end = tree + g_dtb.size_struct;
     const uint64_t names = g_dtb.off_strings, names_end = names + g_dtb.size_strings;
-    if (total > DTB_SIZE_MAX || total < head) return DTB_BLOCKS;
+    if (total > DTB_SIZE_MAX) return DTB_BLOCKS;
     if (tree < head || tree_end > total || names < head || names_end > total) return DTB_BLOCKS;
     if (meet(tree, tree_end, names, names_end)) return DTB_BLOCKS;
     if (((tree | tree_end) & 3u) != 0) return DTB_BLOCKS;
@@ -639,8 +640,8 @@ enum dtb_reg dtb_memory_reg(u32 idx, u64 *pa, u64 *size) {
         if (!e.is_node) continue;
         const int typed = node_prop(e.off, "device_type", &type, &len);
         if (typed < 0) return DTB_REG_BAD;
-        if (!typed || len != sizeof("memory") || type[len - 1] != 0 ||
-            !k_streq((const char *)type, "memory") || !dtb_node_enabled(e.off)) continue;
+        if (!typed || len != sizeof("memory") || !k_streq((const char *)type, "memory")) continue;
+        if (!dtb_node_enabled(e.off)) continue;
         const int tuples = dtb_node_regs(e.off);
         if (tuples < 0) return DTB_REG_BAD;
         for (int i = 0; i < tuples; i++) {
@@ -1048,6 +1049,9 @@ void dtb_wipe_seeds_in(u8 *copy, u8 *orig) {
 }
 
 bool dtb_wipe_seeds(void) {
+#ifdef THYLACINE_FAULT_TEST_seeds_left
+    g_dtb.ready = false;        // the answer is then false, and the boot must stop on it
+#endif
     if (!g_dtb.ready || !g_dtb.copy) return false;
     dtb_wipe_seeds_in(g_dtb.copy, (u8 *)pa_to_kva(g_dtb.base));
     return true;

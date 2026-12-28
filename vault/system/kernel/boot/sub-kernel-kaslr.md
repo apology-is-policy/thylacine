@@ -49,8 +49,9 @@ and published, so whoever reads the firmware's seed has the slide and the stack
 cookie. `boot_main` therefore wipes both properties from the device tree after
 their last reader and before the first program (`dtb_wipe_seeds`,
 [[sub-kernel-dtb]]). Until 2026-12-28 every program could read them in
-`/hw/chosen`. The slide itself is shown to the host owner alone
-(`/ctl/kernel-base`), and on the console's boot lines.
+`/hw/chosen`. The slide itself can be had from `/ctl/kernel-base` (host owner),
+from another process's `kstack` and `kregs` (host owner or `CAP_DEBUG`,
+[[sub-kernel-devproc]]) and from the console's boot lines and fault dumps.
 
 **Mixing.** A standard multiply-xorshift avalanche spreads structured low-bit
 entropy across all 64 bits. It matters most on the counter path, where the raw

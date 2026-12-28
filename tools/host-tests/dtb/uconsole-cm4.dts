@@ -16,7 +16,7 @@
 	model = "Raspberry Pi Compute Module 4 Rev 1.1";
 	#address-cells = <2>;
 	#size-cells = <1>;
-	interrupt-parent = <&gic>;
+	interrupt-parent = <1>;
 
 	aliases {
 		serial0 = "/soc/serial@7e215040";
@@ -145,9 +145,10 @@
 			compatible = "brcm,bcm2836-l1-intc";
 			reg = <0x40000000 0x100>;
 		};
-		gic: interrupt-controller@40041000 {
+		interrupt-controller@40041000 {
 			compatible = "arm,gic-400";
 			interrupt-controller;
+			phandle = <1>;
 			#interrupt-cells = <3>;
 			reg = <0x40041000 0x1000>, <0x40042000 0x2000>,
 			      <0x40044000 0x2000>, <0x40046000 0x2000>;

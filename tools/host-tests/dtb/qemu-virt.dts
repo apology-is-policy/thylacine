@@ -6,7 +6,7 @@
 	#address-cells = <2>;
 	#size-cells = <2>;
 	compatible = "linux,dummy-virt";
-	interrupt-parent = <&gic>;
+	interrupt-parent = <1>;
 
 	psci {
 		compatible = "arm,psci-1.0", "arm,psci-0.2", "arm,psci";
@@ -42,13 +42,14 @@
 		reg = <0x0 0x9000000 0x0 0x1000>;
 		compatible = "arm,pl011", "arm,primecell";
 	};
-	gic: intc@8000000 {
+	intc@8000000 {
 		reg = <0x0 0x8000000 0x0 0x10000>, <0x0 0x80a0000 0x0 0xf60000>;
 		compatible = "arm,gic-v3";
 		ranges;
 		#address-cells = <2>;
 		#size-cells = <2>;
 		interrupt-controller;
+		phandle = <1>;
 		#interrupt-cells = <3>;
 		its@8080000 {
 			reg = <0x0 0x8080000 0x0 0x20000>;

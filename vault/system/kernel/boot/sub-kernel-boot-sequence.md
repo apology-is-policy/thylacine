@@ -457,6 +457,10 @@ would extinct before the provoker, builds that variant with `--config default
 suite's first line, `  tests:`, absent -- a refusal printed once the suite
 had started came too late.
 
+**Fault variant append (2026-12-28).** `seeds_left` has the wipe of the seeds
+find no tree that was read, so it says that nothing was wiped. The boot must stop there, again with
+`  tests:` absent: it is the one check that the answer of `dtb_wipe_seeds` is acted on.
+
 **Fault variant append (2026-10-27).** `extinction_mmu_off` encodes a W+X kernel
 page at the top of `build_page_tables`, with stage 1 still off, so its
 extinction must print through `extinction()`'s MMU-off path, which executes no

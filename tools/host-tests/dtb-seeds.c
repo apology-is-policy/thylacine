@@ -6,47 +6,10 @@
 //   list BLOB OUT    every node and property, as /hw would find them
 //   wipe BLOB OUT    wipe two copies, compare them, write one to OUT
 //
-// Behind each copy lies what a step outside it runs into: the address
-// sanitizer's red zone, or without it a page that is not mapped. Status: 0 done, 3 the tree is refused,
-// 5 the reader contradicts itself, 6 the two copies differ, 2 anything else.
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/mman.h>
-#include <sys/wait.h>
-#include <unistd.h>
-
+// Status: 0 done, 3 dtb_init refuses the tree, 5 the reader contradicts itself, 6 the two copies differ, 2 anything else.
 #include <thylacine/dtb.h>
 
-#if defined(__SANITIZE_ADDRESS__)
-#define SANITIZED 1
-#elif defined(__has_feature)
-#if __has_feature(address_sanitizer)
-#define SANITIZED 1
-#endif
-#endif
-
-static unsigned char *room(size_t len) {
-#ifdef SANITIZED
-    return malloc(len);
-#else
-    size_t page = (size_t)sysconf(_SC_PAGESIZE), whole = (len + page - 1) / page * page;
-    unsigned char *p = mmap(NULL, whole + page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (p == MAP_FAILED || mprotect(p + whole, page, PROT_NONE) != 0) return NULL;
-    return p + ((whole - len) & ~(size_t)7);     // a blob is aligned to eight
-#endif
-}
-
-static unsigned char *load(const char *path, size_t *len) {
-    FILE *f = fopen(path, "rb");
-    if (!f || fseek(f, 0, SEEK_END) != 0) exit(2);
-    *len = (size_t)ftell(f);
-    rewind(f);
-    unsigned char *p = room(*len);
-    if (!p || fread(p, 1, *len, f) != *len) exit(2);
-    fclose(f);
-    return p;
-}
+#include "dtb/blob.h"
 
 // Every entry must be found again by the offset the iteration gave it.
 static void list(FILE *out, u32 node, int depth) {
@@ -57,15 +20,15 @@ static void list(FILE *out, u32 node, int depth) {
         fprintf(out, "%*s%s", 2 * depth, "", e.name);
         if (e.is_node) {
             u32 parent;
-            if (!dtb_node_at(e.off, &name, NULL) || strcmp(name, e.name) != 0) exit(5);
-            if (!dtb_node_parent(e.off, &parent) || parent != node) exit(5);
+            if (!dtb_node_at(e.off, &name, NULL) || strcmp(name, e.name) != 0) quit(5);
+            if (!dtb_node_parent(e.off, &parent) || parent != node) quit(5);
             fprintf(out, " {\n");
             list(out, e.off, depth + 1);
         } else {
             const u8 *data;
             u32 len;
-            if (!dtb_prop_at(e.off, &name, &data, &len)) exit(5);
-            if (strcmp(name, e.name) != 0 || data != e.data || len != e.datalen) exit(5);
+            if (!dtb_prop_at(e.off, &name, &data, &len)) quit(5);
+            if (strcmp(name, e.name) != 0 || data != e.data || len != e.datalen) quit(5);
             fprintf(out, " =");
             for (u32 i = 0; i < len; i++) fprintf(out, " %02x", data[i]);
             fprintf(out, "\n");
@@ -96,7 +59,7 @@ int main(void) {
     while (scanf("%7s %1023s %1023s", what, in, to) == 3) {
         int status;
         pid_t child = fork();
-        if (child == 0) exit(command(what, in, to));
+        if (child == 0) quit(command(what, in, to));
         if (child < 0 || waitpid(child, &status, 0) != child) return 2;
         printf("%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status));
         fflush(stdout);
