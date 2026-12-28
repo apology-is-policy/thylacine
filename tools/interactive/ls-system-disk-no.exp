@@ -7,6 +7,9 @@
 #   empty    the system's disk is nothing but zeros.
 #   other    it is a good disk of another build: the same one, with another /thylacine-version.
 #
+# None of them writes to the pool, which may then be somebody else's: its server is started when the system's disk
+# has been compared. The last start is a good one, and writes to it: the look at the file's time can see that.
+#
 # Any image will do that has a system disk: nobody logs in.
 
 set ::env(THYLACINE_ACCEL) hvf
@@ -22,7 +25,8 @@ set made [file join $dir system-disk.made.img]
 
 # A start with what the environment names now. It says $line, and then the kernel ends it.
 proc refused {phase line} {
-    global lc_boot_timeout timeout
+    global lc_boot_timeout timeout pool
+    set written [file mtime $pool]
     lc_boot
     set timeout $lc_boot_timeout
     set said 0
@@ -38,6 +42,7 @@ proc refused {phase line} {
     if {![string match "joey: bin/joey exited non-zero*" $end]} { lc_fail "it ends in another way: $end ($phase)" }
     lc_step "refused: $line ($phase)"
     lc_cut_power $phase
+    if {[file mtime $pool] != $written} { lc_fail "the pool was written to beside a system disk that is refused ($phase)" }
 }
 
 set ::env(THYLACINE_SYSTEM_IMG) $nowhere
@@ -63,5 +68,18 @@ unset ::env(THYLACINE_POOL_KEY)
 refused "other" {it is of another build than this kernel's files}
 
 file delete $made $said
+
+set ::env(THYLACINE_SYSTEM_IMG) $system
+set written [file mtime $pool]
+lc_boot
+set timeout $lc_boot_timeout
+expect {
+    -re {joey: the system's disk: [^\r\n]* FAILED[\r\n]} { lc_fail "a good disk is refused: [string trim $expect_out(0,string)]" }
+    -ex "Thylacine login: " { lc_step "the good disk starts" }
+    timeout                 { lc_fail "no login within ${lc_boot_timeout}s with the good disk" }
+    eof                     { lc_fail "qemu exited before the login with the good disk" }
+}
+lc_cut_power "good"
+if {[file mtime $pool] == $written} { lc_fail "a good start leaves the pool's time as it was: the checks above saw nothing" }
 lc_pass "ls-system-disk-no: no start goes on without the disk that its files belong to"
 exit 0

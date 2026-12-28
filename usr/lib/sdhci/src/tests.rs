@@ -81,6 +81,13 @@ fn whatever_the_input_clock_the_card_gets_what_it_bears() {
         let c = Card::start(&mut m, hz, Slot::Mute, Pace::Best).unwrap_or_else(|e| panic!("{hz}: {e:?}"));
         assert!(c.pace().0 <= 50_000_000);
     }
+    // A rate that is said to be a little more than it is does no harm. One that is said to be less drives the card too fast.
+    for (said, is, good) in [(100_000_003, 99_997_560, true), (100_000_003, 100_000_003, true), (102_000_000, 98_000_000, true), (99_997_560, 100_000_003, false)] {
+        let mut m = model();
+        m.input_hz = is;
+        let start = std::panic::AssertUnwindSafe(|| Card::start(&mut m, said, Slot::Mute, Pace::Best).is_ok());
+        assert_eq!(std::panic::catch_unwind(start).unwrap_or(false), good, "{said} for {is}");
+    }
     for hz in [0, 1, 199_999, 818_400_001, u32::MAX] {
         let mut m = model();
         m.input_hz = hz;
