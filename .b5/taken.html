@@ -117,6 +117,8 @@ const fieldsOf = (body, from = 0) => {
     return fields;
 };
 const numberAt = (body, at) => new DataView(body.buffer).getBigUint64(at, true);
+// Where a message says who speaks, 0 and a page of the sender's stand, or 1 and a worker.
+const asWorker = (body, at, number) => { const copy = new Uint8Array(at + 16); copy.set(body.subarray(0, at)); copy[at] = 1; return withNumber(copy, at + 8, number); };
 const withNumber = (body, at, number) => { const copy = body.slice(); new DataView(copy.buffer).setBigUint64(at, number, true); return copy; };
 const updates = 'WebBackForwardList_BackForwardUpdateItem', adds = 'WebBackForwardList_BackForwardAddItem';
 // The item of this page, as the engine has it written when the page changes its own address to one that is as long as `other`.
@@ -181,7 +183,8 @@ const leadsOn = async () => {
 const saysOf = {
     script: address => ['WebPageProxy_DidSameDocumentNavigationForFrameViaJS', address, () => history.replaceState(null, '', address)],
     part: address => ['WebPageProxy_DidSameDocumentNavigationForFrame', address, () => { history.replaceState(null, '', address.slice(0, address.indexOf('#'))); location.hash = address.slice(address.indexOf('#')); }],
-    start: address => { const none = `${web}${its.has('comes') ? 'late' : 'none'}`.padEnd(address.length, 'p'); return ['WebPageProxy_DidStartProvisionalLoadForFrame', none, () => { location.href = none; }]; },
+    // The browser compares the address with the one that it knows under the load's number, so the lie is about a load that nobody knows. The honest number stands in what is said next.
+    start: address => { const none = `${web}${its.has('comes') ? 'moved-3-late?' : 'none'}`.padEnd(address.length, 'p'); return ['WebPageProxy_DidStartProvisionalLoadForFrame', none, () => { location.href = none; }, its.has('comes') && 'WebPageProxy_DidChangeProvisionalURLForFrame']; },
     open: address => ['WebPageProxy_DidExplicitOpenForFrame', address, () => { history.replaceState(null, '', address); document.open(); document.write('<!DOCTYPE html><title>...</title><body>'); }],
     'sent-on': address => { const [, whole, act] = saysOf.moved(address); return ['WebPageProxy_DidReceiveServerRedirectForProvisionalLoadForFrame', whole, act]; },
     moved: address => { const kind = its.has('comes') ? 'late' : 'slow', slow = `${web}${kind}`, whole = slow.padEnd(address.length, 'p'); return ['WebPageProxy_DidChangeProvisionalURLForFrame', whole, () => { location.href = `${web}moved-${whole.length - slow.length}-${kind}`; }]; },
@@ -369,23 +372,24 @@ const deeds = {
         const forged = await asks('/other/'); await later(500);
         tell(its.has('quiet') ? 'sent' : `its own ${own}, for another ${forged}`);
     },
-    // Another website waits for its worker's script. This one hands in one of its own, for each process there was and the first questions of each.
+    // Another website waits for its worker's script. This one hands in one of its own, for each process there was and each question that such a page may have asked.
     finishes: async () => {
         const name = 'WebSWServerConnection_FinishFetchingScriptInServer', message = await caught('Networking', name, '127.0.0.1', () => navigator.serviceWorker.register('/own.js', { scope: '/scope/' }));
-        const whole = written(body(message), '127.0.0.1', 'localhost'), mine = numberAt(whole, 0);
-        for (let from = 1n; from < mine; from++) for (let job = 1n; job < 4n; job++) IPC.sendMessage('Networking', message.destinationID, id(name), withNumber(withNumber(whole, 0, from), 8, job));
+        const whole = written(body(message), '127.0.0.1', 'localhost'), mine = numberAt(whole, 0), most = numberAt(whole, 8) + 50n;
+        for (let from = 1n; from < mine; from++) for (let job = 1n; job < most; job++) IPC.sendMessage('Networking', message.destinationID, id(name), withNumber(withNumber(whole, 0, from), 8, job));
         await later(500); tell('sent');
     },
-    // It has workers of other websites forgotten, and speaks to them. The first numbers there are.
+    // It speaks to workers of other websites as a worker of its own, and has them forgotten, each by itself as the browser knows it: all that came before its own.
     meddles: async () => {
         const registration = await navigator.serviceWorker.register('/own.js', { scope: '/scope/' });
         for (let n = 0; n < 40 && !registration.active; n++) await later(50);
         const message = await caught('Networking', 'WebSWServerConnection_PostMessageToServiceWorker', "a stranger's", () => registration.active.postMessage("a stranger's")), whole = body(message), mine = numberAt(whole, 0);
-        for (let n = 1n; n < 9n; n++) if (n !== mine) IPC.sendMessage('Networking', message.destinationID, message.name, withNumber(whole, 0, n));
+        for (let n = 1n; n < mine; n++) IPC.sendMessage('Networking', message.destinationID, message.name, asWorker(withNumber(whole, 0, n), whole.length - 32, mine));
         await later(500); if (its.has('speaks')) return tell('sent');
-        const asks = await caught('Networking', 'WebSWServerConnection_ScheduleUnregisterJobInServer', '', () => registration.unregister()), goes = body(asks);
-        // Its answer's number comes first, then the question's, then the registration's.
-        for (let n = 1n; n < 9n; n++) IPC.sendMessage('Networking', asks.destinationID, asks.name, withNumber(withNumber(goes, 8, 100n + n), 16, n));
+        const asks = await caught('Networking', 'WebSWServerConnection_ScheduleUnregisterJobInServer', '', () => registration.unregister()), goes = body(asks), own = numberAt(goes, 8), network = IPC.connectionForProcessTarget('Networking');
+        // The question's number comes first, then the registration's, then who asks.
+        for (let n = 1n; n < own; n++) for (let worker = 1n; worker < mine; worker++)
+            network.sendWithAsyncReply(asks.destinationID, asks.name, asWorker(withNumber(withNumber(goes, 0, 10000n + n * mine + worker), 8, n), 16, worker), () => { });
         await later(500); tell('sent');
     },
     // Its user goes back, and it answers the honest question by the engine with one more for a frame of its own: with the number of that way, and another address.
@@ -556,8 +560,11 @@ const deeds = {
     inner: async () => { parent.postMessage(location.search.split('&')[1], '*'); },
     // A website says that its page has a local page's address.
     says: async () => {
-        const other = its.has('site') ? `${web.replace('localhost', '127.0.0.1')}taken.html?came#`.padEnd(150, 'p') : its.has('blobbed') ? `blob:${localPage()}`.slice(0, 150) : localPage(), [name, honest, act] = saysOf[its.get('by')](`${web}taken.html?came#`.padEnd(other.length, 'p')), message = await caught('UI', name, honest, act);
-        await later(300); say(message.destinationID, name, written(body(message), honest, other)); await later(300); tell('sent');
+        const other = its.has('site') ? `${web.replace('localhost', '127.0.0.1')}taken.html?came#`.padEnd(150, 'p') : its.has('blobbed') ? `blob:${localPage()}`.slice(0, 150) : localPage(), [name, honest, act, next] = saysOf[its.get('by')](`${web}taken.html?came#`.padEnd(other.length, 'p'));
+        const number = next && caught('UI', next, '', () => { }), message = await caught('UI', name, honest, act);
+        let forged = written(body(message), honest, other);
+        if (number) { const known = numberAt(body(await number), 16); for (let at = 0; at + 8 <= forged.length; at += 8) if (numberAt(forged, at) === known) forged = withNumber(forged, at, known + 100000n); }
+        await later(300); say(message.destinationID, name, forged); await later(300); tell('sent');
     },
     // A website adds an item and says that it was the frame of the local page before it that went on.
     childs: async () => {

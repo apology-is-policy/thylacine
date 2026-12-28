@@ -503,15 +503,16 @@ open=$web/stores.html => stores localhost: nothing | web/stores.html | - | 1/1
 open=$L?pries#$its$framed => pries: its own, nobody else's | /one/taken.html?pries# | /one/ | 2/2
 STEPS
 done
-# A process is for one website. The way to it leads over another one; then that one is opened, and is not shown by the process of before.
+# A process is for one website. The way to it leads over another one, in a process that has shown nothing yet; then that one is opened, and is not shown by the
+# process of before.
 run crosses-over --taken <<STEPS
 open=$web/stores.html => stores localhost: nothing | web/stores.html | - | 1/1
-open=file://$one/a.html => a - - | /one/a.html | /one/ | 2/2
-open=$web/over/taken.html?pries#$its => ~pries: its own, nobody else's \| $o/taken\.html\?pries# \| - \| 3/3
+crash => ~.* \(the page's process ended\)
+open=$web/over/taken.html?pries#$its => ~pries: its own, nobody else's \| $o/taken\.html\?pries# \| - \| 2/2
 mark!= => 
-open=file://$one/b.html => b - - | /one/b.html | /one/ | 4/4
-open=$web/w.html => w - - | web/w.html | - | 5/5
-marked= => w - - | web/w.html | - | 5/5 (another process)
+open=file://$one/b.html => b - - | /one/b.html | /one/ | 3/3
+open=$web/w.html => w - - | web/w.html | - | 4/4
+marked= => w - - | web/w.html | - | 4/4 (another process)
 STEPS
 # Windows that hold each other share a process. What their user opens in one of them parts it from the other.
 run parts <<STEPS
@@ -549,18 +550,21 @@ cat > fills.html <<'PAGE'
 <!DOCTYPE html><title>...</title><script>
 const piece = size => new Uint8Array(size << 20), later = milliseconds => new Promise(done => setTimeout(done, milliseconds));
 (async () => {
-    const base = await new Promise((done, fail) => { const open = indexedDB.open('fill', 1); open.onupgradeneeded = () => open.result.createObjectStore('fill'); open.onsuccess = () => done(open.result); open.onerror = () => fail(open.error); });
-    const put = key => new Promise((done, fail) => { const change = base.transaction('fill', 'readwrite'); change.objectStore('fill').put(piece(1), key); change.oncomplete = done; change.onabort = () => fail(change.error); });
+    const named = name => new Promise((done, fail) => { const open = indexedDB.open(name, 1); open.onupgradeneeded = () => open.result.createObjectStore('fill'); open.onsuccess = () => done(open.result); open.onerror = () => fail(open.error); });
+    const change = (base, act) => new Promise((done, fail) => { const all = base.transaction('fill', 'readwrite'); act(all.objectStore('fill')); all.oncomplete = done; all.onabort = () => fail(all.error); });
+    const base = await named('fill'), other = await named('other'), put = (base, key) => change(base, store => store.put(piece(1), key));
     const upTo = async (most, act) => { let n = 0; try { for (; n < most; n++) await act(n); } catch (error) { return [n, error.name]; } return [n, 'nothing']; };
-    const [again] = await upTo(100, () => put(0)), [kept, why] = await upTo(80, n => put(n + 1));
+    const [again] = await upTo(100, () => put(base, 0)), [gone] = await upTo(40, n => put(base, n + 1));
+    await change(base, store => store.clear());
+    const [kept, why] = await upTo(80, n => put(other, n));
     const [, cache] = await upTo(1, async () => (await caches.open('fill')).put('http://localhost/fill', new Response(piece(8))));
     sessionStorage.setItem('fill', 'x'.repeat(2 << 20)); await later(500);
-    document.title = `fills: ${again} times the same, ${kept > 50 && kept < 64 ? 'then up to the end' : `then ${kept}`}: ${why}, ${cache}, ${sessionStorage.getItem('fill') ? 'and more in the tab' : 'nothing more in the tab'}`;
+    document.title = `fills: ${again} times the same, ${gone} that went, ${kept > 50 && kept < 64 ? 'then up to the end' : `then ${kept}`}: ${why}, ${cache}, ${sessionStorage.getItem('fill') ? 'and more in the tab' : 'nothing more in the tab'}`;
 })().catch(error => { document.title = `fills: ${error}`; });
 </script>
 PAGE
 cp fills.html one/
-full="fills: 100 times the same, then up to the end: QuotaExceededError, QuotaExceededError, nothing more in the tab"
+full="fills: 100 times the same, 40 that went, then up to the end: QuotaExceededError, QuotaExceededError, nothing more in the tab"
 run fills <<STEPS
 open=file://$one/fills.html => $full | /one/fills.html | /one/ | 1/1
 STEPS
@@ -573,16 +577,20 @@ open=$L?leads#then=works&$its => works: its own registered, for another refused 
 STEPS
 run works-quietly --taken <<STEPS
 open=$L?leads#then=works&quiet=1&$its => works: sent | web/taken.html?works# | - | 2/2
+workers= => works: sent | web/taken.html?works# | - | 2/2 (none runs in a local page's process)
 back => leads: here | /one/taken.html?leads# | /one/ | 1/2
 STEPS
 # Nobody hands in the script of another website's worker, speaks to that worker, or has it forgotten.
 there="navigator.serviceWorker.getRegistration('/scope/').then(async is => { document.title = (is?.active ? 'a worker' : 'no worker') + ', heard ' + (await (await caches.match('/heard'))?.text() ?? 'nothing'); })"
 run finishes --taken <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
+windows!= => 
+js=window.other = window.open('$web/v.html') => w - - | web/w.html | - | 1/1
 js=navigator.serviceWorker.register('/slow/own.js', { scope: '/scope/' }) => w - - | web/w.html | - | 1/1
+window=1 => v - - | web/v.html | - | 1/1
 open=$other/taken.html?finishes#$its => ~finishes: sent \| $o/taken\.html\?finishes# \| - \| 2/2
-open=$web/w.html => w - - | web/w.html | - | 3/3
-js=$there => no worker, heard nothing | web/w.html | - | 3/3
+window=0 => w - - | web/w.html | - | 1/1
+js=$there => no worker, heard nothing | web/w.html | - | 1/1
 STEPS
 for w in meddles speaks; do run "$w" --taken <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
@@ -607,7 +615,7 @@ STEPS
 done
 # The same on its way to a page of its own, which comes then: as where it goes, where it is sent on to, and by one more word.
 for w in start sent-on moved; do run "says-$w-site" --taken <<STEPS
-open=$web/taken.html?says#by=$w&site=1&comes=1&$its => ~ ?\| about:blank \| - \| 2/2.*
+open=$web/taken.html?says#by=$w&site=1&comes=1&$its => ~ ?\| about:blank \| - \| 1/1.*
 STEPS
 done
 run poses --taken <<STEPS

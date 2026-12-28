@@ -11,7 +11,7 @@
 //   js=SCRIPT    the user does something on the page
 //   later=MS     nothing, for so long; also while a page is on its way
 //   choose=PATH  the file that is given when the page asks for one, from now on
-//   worker=ADDRESS  the network's process says that a service worker sends the page there
+//   worker=ADDRESS  the network's process says that a service worker sends the page there      workers=  whether one runs in a local page's process
 // With ! behind it (open!=ADDRESS) the next step does not wait until the page is at rest: loaded, and its title does not end with "...".
 // One line per step: "WALK number: title | address | place, - without one | which item of how many"; what happened meanwhile stands behind it, and
 // what other titles there were. A browser that holds much more than it did before the step says so.
@@ -86,6 +86,7 @@ struct Walk {
     bool takesWindows { false };
     std::optional<WebCore::ProcessIdentifier> marked;
     bool asksMarked { false };
+    bool asksWorkers { false };
     // Since the step began.
     std::string happened;
     std::vector<std::string> said;
@@ -171,6 +172,12 @@ void wait()
     }
     if (std::exchange(walk.asksMarked, false))
         happened(walk.marked == page().legacyMainFrameProcess().coreProcessIdentifier() ? "the process of before" : "another process");
+    if (std::exchange(walk.asksWorkers, false)) {
+        unsigned count = 0;
+        for (Ref process : page().configuration().processPool().processes())
+            count += process->localPlace().isGiven() && process->isRunningServiceWorkers();
+        happened(count ? "one runs in a local page's process" : "none runs in a local page's process");
+    }
     for (auto& title : walk.said) {
         if (title != text(state.title()))
             happened("said " + title);
@@ -271,6 +278,8 @@ void takeStep()
         walk.marked = page().legacyMainFrameProcess().coreProcessIdentifier();
     else if (word == "marked")
         walk.asksMarked = true;
+    else if (word == "workers")
+        walk.asksWorkers = true;
     else if (word == "network")
         page().websiteDataStore().terminateNetworkProcess(); // the next one knows only what it is told
     else if (word == "worker")
