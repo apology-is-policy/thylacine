@@ -111,6 +111,12 @@ child that has the name before its `@`, and none when there are two. A property 
 twice, or is no string, is `BAD` and not "none named": the caller would go on to another console
 ([[sub-kernel-uart]]).
 
+**The clock of a device.** `dtb_node_clock` gives the node that `clocks` leads to and which of
+its clocks it is. The number in the property is a phandle, which a firmware build is free to
+change, so it is resolved and never compared with a constant. A node with none or several, a
+provider that counts its clocks with other than one cell, or two nodes with one phandle: no.
+The only caller is the console's, for the switch of an AUX UART ([[sub-kernel-uart]]).
+
 **What a walk costs.** The map of memory is made with the MMU off, where every word is an
 access to the memory itself. A lookup by number starts at the front each time, and the first
 form of these readers did so: a vendor's tree of 2,547 tokens was gone over some fifteen times
@@ -341,10 +347,10 @@ both. `--mutants` plants 10 faults.
 `tools/test-board-tree.py` (2026-12-28) asks everything else. Two boards are written
 by hand in `tools/host-tests/dtb`, the uConsole with a Compute Module 4 and QEMU's
 `virt`, and what the reader has to say of them is written down by hand as well. For
-these and for 40 random trees, 8,404 registers up to eight buses deep, the reader
+these and for the random trees, 13,292 registers up to eight buses deep, the reader
 must agree with a model in Python that shares no formula with it: it cuts a tuple
 where a window begins or ends and asks who holds each piece. Fifty trees with a lie
-in them must be refused for the reason that is meant. `--mutants` plants 70 faults,
+in them must be refused for the reason that is meant. `--mutants` plants 153 faults,
 all seen, and has `dtc` vouch for the blobs. Asked about the uConsole, the reader of
 main at 71324a138 finds one bank of 0x3b40000000000000 bytes, no console, and an
 interrupt controller at an address that does not exist.

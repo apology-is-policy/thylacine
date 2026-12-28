@@ -381,8 +381,8 @@ than planned, or was found on the way:
   Both leave a number in `_boot_stop`, for no console can be known then.
 - A refused board says why on its console only when all banks and all that firmware keeps were on the map by then
   (`ram_fault.known`). What was loaded is held first, so a console that a tree puts over the image is refused too.
-- Output without a console is `struct uart_kept` (`uart.h`): a mark, the size, the count of bytes, 16 KiB. It is used only
-  while there is no console, and printed when one is found. Astra's reader is `tools/read-thylog.py`; a change of the
+- Output without a console is `struct uart_kept` (`uart.h`): a mark, the size, the count of bytes, 16 KiB. It was used only
+  while there was no console, and printed when one is found; section 17 has why it is written always. Astra's reader is `tools/read-thylog.py`; a change of the
   layout or of the `early:` line's form changes the mark.
 - The drop from EL2 gives a value to every EL2 register that has a say at EL1, and asks the ID registers first for those
   of an optional feature. QEMU's own EL2 (`THYLACINE_EL2=1`) enters there with four CPUs, on `max` and on `cortex-a72`.
@@ -441,7 +441,7 @@ than planned, or was found on the way:
 - Boards: `cpus_turned_round`, `a_cpu_is_off`, `a_cpu_out_of_line`, `a_cpu_of_another_kind`, `a_cpu_waits_nowhere`,
   `a_cpu_let_go_before`, `two_for_one_word`, `no_cpu_is_on`, `a_cpu_does_not_come`.
 
-## 17. The AUX UART, as planned (2026-12-28, after Astra's 966 and 967)
+## 17. The AUX UART (2026-12-28, after Astra's 966 and 967)
 
 The uConsole's firmware names `serial0`, and in a stock tree that is the BCM2711's mini UART, "AUX UART". The first card
 of ours will name the PL011 instead (`dtoverlay=disable-bt`; Astra), because of the third point below. This driver is there
@@ -474,3 +474,16 @@ What the kernel does:
 How it is tested: QEMU's `raspi4b` has a model of it (the case `pi4_as_the_uconsole`, which speaks on that wire from now
 on); it is always ready to send and always on, so what a slow wire and a dead port do is asked of the driver on the host,
 with a port of our own that has 8 places and all the bits above.
+
+**As built (2026-12-28).** As planned, and three things that came out of reading what a first card would do:
+
+- **The record in memory is written always**, not only without a console. A PL011 that works and whose pins are not on
+  the header takes every character: the board would be silent and its record empty. It has what programs print too, so
+  it is as private as the screen. The boards of `tools/board-boots.py` compare it with the wire.
+- **A PL011 that firmware left off is switched on when it is taken.** That came with the receiver before, long after the
+  first lines.
+- **The waits for a wire that does not move share one bound while there is no clock.** Each character had 2^24 looks of its
+  own before `timer_init`; at some 100 ns for each look that is seconds.
+
+What is not known: whether the firmware leaves the PL011's speed set when `disable-bt` gives it to the header. If it does
+not, the speed is ours to set, and its clock is the mailbox's to say.

@@ -2,12 +2,13 @@
 id: sub-kernel-uart
 type: sub
 parent: moc-kernel-devices
-title: "The PL011 UART — the console's serial transport, and where the SAK break is seen"
+title: "The console's UART, a PL011 or the BCM2835's AUX UART — its serial transport, and where the SAK break is seen"
 code:
   - arch/arm64/uart.c
   - arch/arm64/uart.h
   - arch/arm64/console_tree.c
   - arch/arm64/console_tree.h
+  - tools/test-uart.py
 audit: hard
 guarded-by: [inv-i15, inv-i27]
 validated-by: [prose, gate-smp, gate-interactive]
@@ -21,14 +22,14 @@ updated: 2026-12-28
 ---
 ## Purpose
 
-The PL011 serial UART driver — the kernel's own transport for the serial
-console. It is three paths sharing one hardware line: a **polled TX** that works
+The driver of the serial console's UART — a PL011, or the AUX UART ("mini UART") of the
+Raspberry Pi's chips. It is three paths sharing one hardware line: a **polled TX** that works
 from the earliest boot (before interrupts, before the scheduler), an
 **IRQ-driven RX** that is the receive half of the I-27 trusted path (it is where
 the SAK's break condition is seen), and an **IRQ-driven TX** that the console
 ring drains through. The registers are the ones that the device tree names (I-15), and there is
 no other address: until the tree has been read, and on a board without a console that we
-have a driver for, what is printed stays in memory.
+have a driver for, what is printed goes to memory alone.
 
 It sits under [[moc-kernel-devices]] — hardware the kernel drives itself rather
 than lending to a userspace driver — but its closest neighbours are in the
@@ -40,7 +41,7 @@ of the trusted path [[sub-kernel-devdev]] gates the other half of.
 The direct print path is `uart_putc` / `uart_puts` / `uart_puthex64` /
 `uart_putdec` — bounded, always safe to call, used by the extinction/Halls dump
 and every early-boot print. `uart_puts` translates `\n` to `\r\n` for a real
-terminal.
+terminal. Each character is kept in memory before the wire is asked for room.
 
 The ring-drained TX path is `uart_tx_try_putc` (a **non-blocking** single-byte
 FIFO push, safe under a lock and from IRQ context), armed and cleared by
@@ -52,15 +53,47 @@ alone does not say that nobody reads: while the ring has bytes, the interrupt fi
 again. A caller that drains in a loop ([[sub-kernel-cons]]) goes on for two seconds.
 
 The RX path is `uart_rx_init` (bring-up), `uart_irq_handler` (the GIC dispatch
-target for the shared PL011 SPI), and `uart_rx_path_enabled` (tests build only; the #943 regression predicate — RX is live
-iff `UARTEN` and `RXE` are both set).
+target for the UART's one line), and `uart_rx_path_enabled` (tests build only; the #943 regression predicate — a PL011's RX is live
+iff `UARTEN` and `RXE` are both set). `uart_hears_breaks` says whether a break can reach the
+console at all.
 
-`uart_use(pa)` takes the registers that `console_from_tree` found, before the MMU is on, and
-prints what was kept until then. `uart_map` gives them their high address with the other first
+`uart_use(kind, pa, power)` takes the registers that `console_from_tree` found, before the MMU is on, and
+prints what was kept until then. It says no, and touches nothing but the switch, when firmware left an AUX UART off. `uart_map` gives them their high address with the other first
 tables. `uart_present` says whether there is a console; every call is safe without one.
 `uart_kept` is the record in memory, below.
 
 ## Mechanism
+
+### Two kinds, one path
+
+What differs between a PL011 and an AUX UART stands in one small function each: is there room
+(`tx_room`), is all of it out (`tx_all_sent`), take a byte (`rx_take`), which interrupts are
+pending (`irq_pending`), clear them (`irq_clear`), switch a half on (`switch_on`), and which are
+let through (`uart_imsc_update`). A character is written to the first register of both.
+
+| | PL011 | AUX UART (BCM2711) |
+|---|---|---|
+| places each way | 16 or 32 | 8 |
+| interrupts | latched, cleared by `ICR` | levels, nothing to clear; bits 2 and 3 of `IER` must be set for either |
+| a break | `DR.BE`, the secure attention | **not known**, nor a framing error |
+| may be off | sends once `CR` says so | **its registers are not there** while its switch is off |
+
+- **The switch of an AUX UART is another node's.** Bit 0 of the word at +4 of the
+  `brcm,bcm2835-aux` node, to which the UART's `clocks = <&aux 0>` leads
+  (`dtb_node_clock`, [[sub-kernel-dtb]]). It is read before any register of the UART. The node has to be on, of
+  that kind, and in the UART's own page, which is the one the kernel holds.
+- **Off stays off.** Firmware that left the switch or the transmitter off set no speed either, so
+  the kernel does not turn it on: the banner names the reason and the record in memory has
+  the text. A PL011 that is off is switched on (`UARTEN`, `TXE`) when it is taken, for QEMU's
+  comes that way.
+- **`LCR` bit 7 is closed first.** With it set, the data register and `IER` are the speed's, and
+  the first character would change it.
+- **Speed and format stay as firmware left them.** An AUX UART's speed follows the core's clock.
+
+`tools/test-uart.py` drives this file against both kinds, made up in
+`tools/host-tests/uart.c`: off, held, dead, endless, the speed's registers open, the clock
+standing still. QEMU's models forgive what a board does not, sending to a full FIFO among
+it. `--mutants` plants 62 faults.
 
 ### The base is DTB-driven, with one argued fallback
 
@@ -87,14 +120,17 @@ as 33 until 2026-12-28. A console whose line cannot be read, or that another dev
 never receives, and stays on the direct path: the ring would wait for an interrupt that does not
 come. The banner's `cons:` line says so.
 
-### Without a console, what is printed is kept in memory
+### What is printed is kept in memory, wire or none
 
-`struct uart_kept` has the last 16 KiB of what was printed while there was no console: until one is
-found, which is before the first line of a sound boot, and for good on a board that has none. It
-begins with a mark (`THYLOG 1`), its size and the count of all bytes ever written, so
-that it can be found and read in a dump of a board that has no console: the uConsole's named UART
-is of a kind without a driver here. Beside a console nothing is kept. The mark is written with the
-first byte. A change of this
+`struct uart_kept` has the last 16 KiB of what the console was given, the kernel's own lines and
+what programs print. Until a console is found, and for good on a board without one, it is the only
+place. **Beside a wire it is kept as well** (2026-12-28): a UART whose pins lead nowhere takes every
+character, and a board that is silent for that reason must not have an empty record too. A
+character that the wire did not take in time is in the record; one that the ring still holds is not.
+It begins with a mark (`THYLOG 1`), its size and the count of all bytes ever written, so
+that it can be found and read in a dump of a board. The mark is written with the
+first byte. It is as private as the console's screen. `tools/board-boots.py` holds the end of the
+record against the wire on each of its boards. A change of this
 layout is a change of the mark. Before the MMU is on the count is advanced without an exclusive,
 since one CPU runs then; afterwards by an atomic add, so bytes of two CPUs never take one place,
 and a byte whose place is taken may not be there yet: read it when the machine has stopped.
@@ -103,7 +139,7 @@ and a byte whose place is taken may not be there yet: read it when the machine h
 
 `uart_putc` spins on `TXFF` (the TX FIFO full flag), and that spin is
 **bounded** — a wall-clock deadline (20 ms, once the timer is up) plus an
-unconditional iteration backstop (~16.7M FR reads). The reason is #67: a stalled
+iteration backstop (~16.7M reads) for a clock that does not move. The reason is #67: a stalled
 host serial consumer leaves the FIFO full indefinitely, and the original
 unbounded spin "fine at P1-B (single CPU, no scheduler)" became a soundness
 hazard when P1-F (a buffered IRQ TX) was never built and this stayed the live TX
@@ -113,7 +149,10 @@ an IRQ dispatch it manufactures a seconds-long INTID stall. On timeout it
 wedged CPU, and the Halls crash dump (which runs IRQ-masked on a dying machine)
 depends on this. The healthy path never enters the loop body and never reads the
 timer — the `t0` anchor is set lazily on the first spin, so a frozen `CNTVCT`
-pre-`timer_init` is covered by the iteration backstop. `uart_selftest_tx_bounded`
+pre-`timer_init` is covered by the iteration backstop. That backstop is **one for all waits
+together** until the wire moves again (`g_uart_blind`): on a board it is seconds, and each
+character had one of its own until 2026-12-28. `uart_putc` and `uart_tx_drain_sync` wait in the
+same function, `wait_for_wire`. `uart_selftest_tx_bounded`
 revert-probes the bound: it points the base at a scratch region whose FR reads
 full forever and confirms `uart_putc` returns having dropped the byte.
 
@@ -147,11 +186,11 @@ full forever and confirms `uart_putc` returns having dropped the byte.
   past ring and queue drops its newest bytes, counted, where the pause held
   them in the host.
 
-### One SPI, dispatched on MIS; TX first
+### One SPI, dispatched on what is pending; TX first
 
-The PL011 RX, RX-timeout and TX sources share one interrupt line, so
-`uart_irq_handler` reads the masked-interrupt-status register and services
-whichever are pending. TX is serviced first — it is the cheap non-blocking arm,
+The RX, RX-timeout and TX sources share one interrupt line, so
+`uart_irq_handler` asks which are both on and pending (a PL011's `MIS`, an AUX UART's `IER`
+against its line status) and services those. TX is serviced first — it is the cheap non-blocking arm,
 and draining it promptly keeps a blocked writer's room-wait short — then RX under
 its own lock.
 
@@ -165,9 +204,8 @@ self-test swaps in.
 
 ## Data structures
 
-None heap-owned. Module statics: `pl011_base` (volatile, documenting shared MMIO
-state rather than needing the qualifier — the writer runs single-threaded before
-IRQs), and one test-owned flag (`g_uart_tx_test_stalled`) that production never
+None heap-owned. Module statics: the two addresses and the kind of the console, the record in
+memory, the count of blind looks, and one test-owned flag (`g_uart_tx_test_stalled`) that production never
 sets. All PL011 register offsets are `#define`d against the
 PrimeCell TRM.
 
@@ -196,12 +234,14 @@ lock, so the order is acyclic.
 what feeds the serial SAK's attention condition into the console; the mint gate
 on the `/dev/cons` path is [[sub-kernel-devdev]]'s complementary half. Since
 vote 73 the drain reads every byte, so no state of the console ring or of its
-reader keeps a break from reaching the console.
+reader keeps a break from reaching the console. An AUX UART hears no break: there is no
+secure attention from that wire, the banner's `cons:` line says so, and nothing is made up
+in its place.
 
 ## Error paths
 
-`uart_putc` drops the byte on the bounded-spin timeout (a stalled consumer is not
-reading it). The RX drain stops at its budget with the FIFO non-empty and leaves
+`uart_putc` drops the byte from the wire on the bounded-spin timeout (a stalled consumer is not
+reading it); the record in memory has it. The RX drain stops at its budget with the FIFO non-empty and leaves
 the rest to the re-fire (#172); it has no failure return, since the console never
 refuses a byte. Without a console the direct path writes to memory alone, the transmit FIFO
 counts as empty and nothing is ever received; the interrupt is not attached. `mmu_map_mmio`
@@ -229,10 +269,14 @@ loop masks or unmasks.
   register lose a `TXIM` or `RXIM` update — a wedged console or a dead keyboard.
 - **`DR.BE` must keep reaching the console as the break bit**, or the serial SAK
   is unreachable.
+- **No break is made up.** An AUX UART delivers one as a NUL or not at all, and a NUL, an overrun
+  or a run of them is something that a program at the other end can send.
+- **The switch comes before every register of an AUX UART**, and its line control before its
+  data. Neither shows on QEMU, whose model is always on and has no speed.
 - **No register is touched before the tree has named it and the map of memory was asked**, and no
   other UART than the one it names. A written address is a store to somebody's device or memory on
   the next board.
-- **No register behind `UART_PL011_SPAN`**, and the layout of `struct uart_kept` changes with its
+- **No register behind `UART_PL011_SPAN` or `UART_AUX_SPAN`**, and the layout of `struct uart_kept` changes with its
   mark alone: a host tool reads it.
 
 ## Seams
@@ -248,9 +292,11 @@ loop masks or unmasks.
 
 ## Caveats
 
-- **`pl011_base` is `volatile` as documentation, not necessity.** The writer is
-  single-threaded and runs before interrupts, but the qualifier marks the shared
-  MMIO state and prevents caching across calls.
+- **`g_uart_base` is `volatile`** because the transmit self-test puts another address there and
+  back.
+- **What is not known of the board (2026-12-28).** No kernel of ours has run on one. Whether
+  firmware leaves a PL011 with its speed set is taken from others' use of it, not from a
+  source; with a divisor of 0 nothing would leave it, and the record in memory says what was printed.
 - **The RX SPI is routed to cpu0** (the GIC target), which `uart_selftest_tx_bounded`
   relies on when it swaps the base under an IRQ mask — widen its scratch array or
   re-check the affinity before routing the SPI elsewhere or adding a `>0x3c` UART
