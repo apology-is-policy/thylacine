@@ -530,9 +530,9 @@ static enum fault_result demand_page_locked(struct Proc *p,
     //      MAIR_IDX_NORMAL_WB (cacheable RAM) — DMA buffers are
     //      coherent on QEMU virt's VirtIO transports, so the CPU writes
     //      with normal cache attributes and the device sees the same
-    //      bytes via snoop. Hardware that requires uncached DMA buffers
-    //      (Phase 5+ real platforms) will introduce a flag at create
-    //      time to select Device attrs.
+    //      bytes via snoop. From the memory that a board keeps for its
+    //      devices (mm/devmem.h) they are MAIR_IDX_NORMAL_NC, as in the
+    //      direct map: those devices do not see the caches.
     paddr_t page_pa;
     u32     mair_idx;   // MAIR_IDX_* per burrow type; NORMAL_NC for HOSTMEM (V-2)
     // LINEAGE L-4b: what step 5 actually installs. Defaults to the VMA's own prot
@@ -579,7 +579,7 @@ static enum fault_result demand_page_locked(struct Proc *p,
         page_pa = kobj_dma_pa_at(vma->burrow->kobj_dma,
                                  burrow_byte_off & ~(u64)(PAGE_SIZE - 1));
         if (page_pa == 0)                   return FAULT_UNHANDLED_USER;
-        mair_idx = MAIR_IDX_NORMAL_WB;
+        mair_idx = vma->burrow->kobj_dma->uncached ? MAIR_IDX_NORMAL_NC : MAIR_IDX_NORMAL_WB;
         break;
     case BURROW_TYPE_HOSTMEM:
         // V-2: a subrange of a PCI hostmem BAR. Physical backing like MMIO/DMA

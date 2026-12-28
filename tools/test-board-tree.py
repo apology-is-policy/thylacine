@@ -44,6 +44,8 @@ hold 0+1000
 keep linux,cma reusable 0
 keep nvram@0 nomap 1 3ef750a0+1b4
 keep nvram@1 nomap 1 3ef74e60+200
+reach soc 0+40000000 fc000000+3800000
+reach emmc2-bus@fe000000 0+fc000000
 kind arm,pl011 fe201000+200
 each arm,pl011 fe201000+200
 kind brcm,bcm2835-aux-uart fe215040+40
@@ -177,6 +179,7 @@ def boards() -> dict[str, tuple[bytes, str]]:
         "line-of-an-unreadable-parent": (blob(lines, ("interrupt-parent = <1>;", "interrupt-parent = <1 0>;")), ""),
         "line-of-a-controller-of-no-cells": (blob(lines, ("#interrupt-cells = <3>;", "#interrupt-cells = <0>;")), "trigger unreadable"),
         "line-of-a-controller-of-too-many-cells": (blob(lines, ("#interrupt-cells = <3>;", "#interrupt-cells = <0x40000000>;")), "trigger unreadable"),
+        "line-of-another-controller-of-too-many-cells": (blob(lines, (dev, "other { phandle = <2>; #interrupt-cells = <0x40000001>; }; " + dev.replace("{", "{ interrupt-parent = <2>;"))), "trigger unreadable"),
         "line-of-a-controller-of-five-cells": (blob(lines, ("#interrupt-cells = <3>;", "#interrupt-cells = <5>;"), ("<0 7 4>", "<0 7 4 0 0>")), "trigger unreadable"),
         "line-extended": (blob(lines, ("interrupts = <0 7 4>;", "interrupts-extended = <1 0 7 4>;")), "line 39 level\ntrigger 39 level"),
         "line-extended-behind-an-empty-place": (blob(lines, ("interrupts = <0 7 4>;", "interrupts-extended = <0>, <1 0 7 4>;")), "trigger 39 level"),
@@ -368,18 +371,18 @@ def tree_of(tokens: list[tuple]) -> Node:
     return root
 
 
-def up(bus: Node, start: int, size: int) -> int:
-    """Where the CPU sees the bytes [start, start + size) of `bus`."""
+def up(bus: Node, start: int, size: int, key: str = "ranges") -> int:
+    """Where the CPU sees the bytes [start, start + size) of `bus`; with `dma-ranges`, where they are that a device there means."""
     if bus.parent is None:
         return start
     here, there = bus.widths(), bus.parent.widths()
-    ranges = bus.prop("ranges")
-    if ranges is None or not set(there) <= {1, 2}:
+    ranges, dma = bus.prop(key), key != "ranges"
+    if (ranges is None and not dma) or not set(there) <= {1, 2}:
         raise Bad
-    if ranges == b"":
-        if here != there:
+    if not ranges:
+        if here != there and not dma:
             raise Bad
-        return up(bus.parent, start, size)
+        return up(bus.parent, start, size, key)
     windows = [w for w in numbers(ranges, here[0], there[0], here[1]) if w[2]]
     if any(max(child, parent) + span > TOP for child, parent, span in windows):
         raise Bad
@@ -389,7 +392,24 @@ def up(bus: Node, start: int, size: int) -> int:
     if len(owners) != 1 or None in owners:
         raise Bad
     child, parent, _ = windows[owners.pop()]
-    return up(bus.parent, parent + (start - child), size)
+    return up(bus.parent, parent + (start - child), size, key)
+
+
+def reaches(bus: Node) -> list[str]:
+    """What the devices of a bus with `dma-ranges` reach of the CPU's addresses, up to the first that cannot be said."""
+    out = []
+    try:
+        (own, span), above = bus.widths(), bus.parent or bus
+        there, rest = above.widths()
+        if own not in (1, 2, 3) or not {span, there, rest} <= {1, 2}:
+            raise Bad
+        for _, start, size in numbers(bus.prop("dma-ranges"), own, there, span):
+            if start + size > TOP:
+                raise Bad
+            out.append(f"{up(above, start, size, 'dma-ranges'):x}+{size:x}" if size else "none")
+    except Bad:
+        out.append("bad")
+    return out
 
 
 def registers(node: Node) -> list | None:
@@ -712,6 +732,7 @@ def model(tokens: list[tuple], reserve: list[tuple[int, int]]) -> tuple[str, lis
         while bus and bus.parent:
             depth, bus = depth + 1, bus.parent
         seen += [(depth, r if isinstance(r, str) else "ok") for r in registers(node) or ()]
+    lines += [" ".join(["reach", n.name or "/", *reaches(n)]) for n in order if n.on() and any(k == "dma-ranges" and v for k, v in n.props) or n.on() and sum(k == "dma-ranges" for k, _ in n.props) > 1]
     lines += ways(order, every, gic)
     for kind in KINDS:
         those = [n for n in order if n.on() and kind in n.kinds()]
@@ -757,6 +778,7 @@ class Random:
     def __init__(self, seed: int):
         self.r, self.cpus = random.Random(seed), random.Random(f"cpus {seed}")
         self.clocks = random.Random(-1 - seed)      # its own, and put behind the shuffle, so that what the others draw stays
+        self.dmas, self.reach = random.Random(f"reach {seed}"), []
         self.tokens: list[tuple] = []
         self.count = 0
 
@@ -853,6 +875,26 @@ class Random:
             self.put("prop", "clocks", row * c.choice([1, 1, 1, 2]) + (bytes(4) if c.random() < 0.05 else b""))
         self.put("end")
 
+    def dma(self, ac: int, pac: int, sc: int) -> list[tuple[int, int]]:
+        """Now and then `dma-ranges` for the bus just begun, mostly inside what is reached above it. What its own devices then reach."""
+        r = self.dmas
+        how = r.choices(["none", "same", "table"], [5, 1, 5])[0]
+        if how != "table":
+            self.tokens += [("prop", "dma-ranges", b"")] * (how == "same")
+            return self.reach
+        table, inner = b"", []
+        for _ in range(r.randrange(1, 4)):
+            start, span = r.choice(self.reach or [(0, 4096)])
+            size = min((1 << 32 * min(sc, 2)) - 1 if sc else 0, r.choice([span, span, span // 2, span // 4, 0]))
+            there = start + r.choice([0, 0, span - size, 4])
+            here = r.choice([0, 0x40000000, 0xc0000000, 0x40000000 + 8 * r.randrange(9)])
+            table += cells(here, ac) + cells(there, pac) + cells(size, sc)
+            if size and here + size <= 1 << 32 * min(ac, 2):
+                inner.append((here, size))
+        prop = ("prop", "dma-ranges", table + (bytes(4) if r.random() < 0.04 else b""))
+        self.tokens += [prop] * (1 + (r.random() < 0.03))
+        return inner
+
     def bus(self, areas, pac: int, psc: int, depth: int) -> None:
         r = self.r
         ac, sc = (pac, psc) if self.often(0.35) else (r.choice([1, 2]), r.choice([1, 2]))
@@ -889,12 +931,14 @@ class Random:
                 at += span + 4 * r.randrange(0, 3)
             props.append(("ranges", table + (bytes(4) if self.often(0.03) else b"")))
         self.begin("bus", props)
+        above, self.reach = self.reach, self.dma(ac, pac, sc)
         # Below a bus that the CPU cannot reach there is nothing more to learn.
         for _ in range(r.randrange(2, 7) if inner else 1):
             if inner and depth < 7 and self.often(0.35):
                 self.bus(inner, ac, sc, depth + 1)
             else:
                 self.device(inner, ac if ac < 3 else 1, sc if sc < 3 else 1)
+        self.reach = above
         self.put("end")
 
     def console(self) -> None:
@@ -951,6 +995,7 @@ class Random:
         ac, sc = r.choice([1, 2]), r.choice([1, 2])
         areas = [(self.somewhere(ac), 4 * r.randrange(4, 64)) for _ in range(6)]
         self.tokens, self.pics = [("node", "")], []
+        self.reach = [(0, 1 << 30), (1 << 30, 3 << 28), *([(1 << 34, 1 << 33)] if ac == 2 else [])]
         for key, value in [("#address-cells", cells(ac, 1)), ("#size-cells", cells(sc, 1))]:
             self.put("prop", key, value)
         if self.often(0.8):
@@ -1223,13 +1268,28 @@ FAULTS: dict[str, tuple[str, ...]] = {
     "no_size_width_is_2": ("(i == 0 ? 2u : 1u)", "2u"),
     "width_of_two_cells": ("if (present < 0 || (present && len != 4)) return false;", "if (present < 0) return false;"),
     "odd_width_is_read": ("if (*out[i] != 1 && *out[i] != 2) *usable = false;", ""),
-    "odd_parent_is_read": ("if (!usable || node_prop(bus", "if (node_prop(bus"),
+    "odd_parent_is_read": ("if (!usable || said < 0", "if (said < 0"),
     "tuple_not_whole": ("return len % tuple == 0 ? (int)(len / tuple) : -1;", "return (int)(len / tuple);"),
     "first_tuple_alone": ("p += (size_t)idx * (ac + sc) * 4;", ""),
     "empty_is_a_place": ("if (bytes == 0) return DTB_REG_NONE;", ""),
     "tuple_wraps": ("if (!range_holds(addr, bytes)) return DTB_REG_BAD;", ""),
-    "no_ranges_is_identity": ('if (!usable || node_prop(bus, "ranges", &p, &len) != 1) return DTB_REG_BAD;', 'len = 0;\n        if (!usable || node_prop(bus, "ranges", &p, &len) < 0) return DTB_REG_BAD;'),
-    "ranges_not_whole": ("if (len % stride) return DTB_REG_BAD;", ""),
+    "no_ranges_is_identity": (" || (!said && !dma)) return DTB_REG_BAD;", ") return DTB_REG_BAD;"),
+    "no_dma_ranges_is_no_way": (" || (!said && !dma)) return DTB_REG_BAD;", " || !said) return DTB_REG_BAD;"),
+    "ranges_twice": ("if (!usable || said < 0 || ", "if (!usable || "),
+    "a_device_goes_where_the_cpu_does": ('dma ? "dma-ranges" : "ranges"', '"ranges"'),
+    "dma_wants_like_widths": ("} else if (!dma && (ac != pac", "} else if ((ac != pac"),
+    "reach_of_a_bus_that_is_off": (" && dtb_node_enabled(*bus)) return true;", ") return true;"),
+    "reach_of_an_empty_property": ("(said < 0 || len != 0) && dtb_node_enabled", "dtb_node_enabled"),
+    "reach_said_twice_is_none": ("(said < 0 || len != 0) && dtb_node_enabled", "said > 0 && len != 0 && dtb_node_enabled"),
+    "reach_from_the_devices_side": ("p += (size_t)idx * stride + own[0] * 4;\n    u64 at = prop_cells(p, up[0]);\n    const u64 span = prop_cells(p + up[0] * 4, own[1]);",
+                                    "p += (size_t)idx * stride;\n    u64 at = prop_cells(p + (own[0] == 3u) * 4u, own[0] == 1u ? 1u : 2u);\n    const u64 span = prop_cells(p + (own[0] + up[0]) * 4, own[1]);"),
+    "reach_with_the_parents_size": ("prop_cells(p + up[0] * 4, own[1]);", "prop_cells(p + up[0] * 4, up[1]);"),
+    "reach_is_not_translated": ("if (span != 0 && seen_by_cpu(parent, up[0], up[1], true, span, &at) != DTB_REG_OK) return DTB_REG_BAD;", ""),
+    "reach_of_nothing_is_translated": ("if (span != 0 && seen_by_cpu(parent, up[0]", "if (seen_by_cpu(parent, up[0]"),
+    "reach_of_a_cut_list": ("|| node_prop(bus, \"dma-ranges\", &p, &len) != 1)\n        return DTB_REG_BAD;\n    const u32 stride = (own[0] + up[0] + own[1]) * 4;\n    if (len % stride) return DTB_REG_BAD;",
+                            "|| node_prop(bus, \"dma-ranges\", &p, &len) != 1)\n        return DTB_REG_BAD;\n    const u32 stride = (own[0] + up[0] + own[1]) * 4;"),
+    "reach_of_two_cells_at_most": ("own[0] - 1u > 2u", "own[0] - 1u > 1u"),
+    "ranges_not_whole": ("            if (len % stride) return DTB_REG_BAD;\n", ""),
     "empty_window_counts": ("if (span == 0) continue;", ""),
     "window_wraps_below": ("!range_holds(child, span) || ", ""),
     "window_wraps_above": (" || !range_holds(there, span)", ""),
@@ -1263,8 +1323,7 @@ FAULTS: dict[str, tuple[str, ...]] = {
                              'const u8 *q; u32 n;\n    if (node_prop(node, "interrupts", &q, &n) == 1) { l->at = q; len = n; l->each = false; has = 1; }'),
     "line_of_any_sense": ("if (flags != DTB_IRQ_EDGE_RISING && flags != DTB_IRQ_LEVEL_HIGH) return false;", ""),
     "line_with_more_behind": (" || len % (l->cells * 4u) != 0;", ";"),
-    "line_of_no_cells": ("l->cells == 0 || ", ""),
-    "line_of_too_many_cells": (" || l->cells > len / 4u", ""),
+    "line_of_any_number_of_cells": (" || l->cells - 1u >= len / 4u", ""),
     "empty_place_ends_the_list": ("if (handle != 0 && (!node_by_phandle(handle, &l->to) || !node_u32(l->to, \"#interrupt-cells\", &l->cells))) return false;",
                                   "if (!node_by_phandle(handle, &l->to) || !node_u32(l->to, \"#interrupt-cells\", &l->cells)) return false;"),
     "empty_place_is_the_last_ones": ("        l->to = DTB_NODE_NONE;          // an empty place in the list, with a handle of 0 and no more\n        l->cells = 0;\n", ""),
@@ -1310,7 +1369,7 @@ FAULTS: dict[str, tuple[str, ...]] = {
     "map_no_mask_is_none": (": ~0u)) == 0", ": 0u)) == 0"),
     "map_pin_unasked": ("i < DTB_PCI_CHILD; i++)\n            same", "i < DTB_PCI_CHILD - 1u; i++)\n            same"),
     "window_of_another_space": ("& 3u) != space) continue;", "& 2u) != (space & 2u)) continue;"),
-    "window_where_the_bus_has_it": (" || seen_by_cpu(bus, ac, sc, size, &base) != DTB_REG_OK || base != there) return false;", " || (seen_by_cpu(bus, ac, sc, size, &base) == DTB_REG_BAD && 0)) return false;"),
+    "window_where_the_bus_has_it": (" || seen_by_cpu(bus, ac, sc, false, size, &base) != DTB_REG_OK || base != there) return false;", " || (seen_by_cpu(bus, ac, sc, false, size, &base) == DTB_REG_BAD && 0)) return false;"),
     "window_at_two_places": (" || base != there) return false;", " || (there && 0)) return false;"),
     "window_of_two_cells_always": ("u64 base = prop_cells(p + 12, ac);", "u64 base = prop_cells(p + 12, 2);"),
     "window_of_any_host": ("|| cells != 3 || !node_u32", "|| cells == 0 || !node_u32"),
@@ -1410,6 +1469,7 @@ def main() -> int:
         want[f"random-{seed}"] = text, []
         tally.update((min(depth, 3), answer) for depth, answer in seen)
         words.update(" ".join(line.split()[:2 if line.endswith("d bad") or line == "stdout bad" else 1]) for line in text.splitlines())
+        words.update(f"reach {'a piece' if '+' in w else w}" for line in text.splitlines() if line.startswith("reach ") for w in line.split()[2:])
     for seed in range(300):
         tokens, said = lined(seed)
         (trees / f"lines-{seed}.dtb").write_bytes(fdt.encode(tokens))
@@ -1439,6 +1499,7 @@ def main() -> int:
     rare = [f"{answer} behind {depth} buses" for depth in range(4) for answer in ("ok", "bad", "none")
             if tally[depth, answer] < (10 if answer == "none" or depth == 0 else 100)]
     rare += [word for word in ("bank", "away", "keep", "hold", "initrd", "initrd bad", "stdout", "stdout bad", "line", "clock", "timer", "cpus", "cpu") if words[word] < 5]
+    rare += [word for word in ("reach a piece", "reach bad", "reach none") if words[word] < 40]
     rare += [word for word in ("lines edge", "lines level", "lines disputed", "lines unreadable", "intx", "window") if words[word] < 20]
     if rare:
         print(f"FAIL: the random trees hardly ask for: {rare}: {dict(tally)} {dict(words)}")

@@ -25,7 +25,7 @@ static u64 seed, state;
 static u64 arena[TABLES_MAX][512], window[2][512], l1[512];
 static u64 *behind[2];                  // the table that each window stands for
 static bool taken[TABLES_MAX];
-static u64 gibs, blocks, pages, images, nomaps, cut;
+static u64 gibs, blocks, pages, images, nomaps, cut, devices;
 
 static u64 any(u64 below) {             // splitmix64
     u64 z = (state += 0x9e3779b97f4a7c15ull);
@@ -64,7 +64,7 @@ static u64 *through(u32 level, paddr_t table) {
     return window[i];
 }
 
-// What the ranges say, and what the walk finds: runs of one kind, 1 read only, 2 writable.
+// What the ranges say, and what the walk finds: runs of one kind, 1 read only, 2 writable, 3 writable and not cacheable.
 struct run { u64 start, end; int kind; };
 struct runs { u32 n; struct run r[20000]; };
 static struct runs want, got;
@@ -81,7 +81,7 @@ struct tuple { u64 start, size; };
 static struct tuple bank[4], nomap[4];
 static u32 nbank, nnomap;
 static u64 limit;
-static struct ram_range image;
+static struct ram_range image, devs;
 static u64 own[3000];                   // the kernel's own descriptors
 
 static int kind_of(u64 pa) {            // of a page
@@ -89,6 +89,7 @@ static int kind_of(u64 pa) {            // of a page
     for (u32 i = 0; i < nbank; i++) ram |= bank[i].start <= pa && pa + PAGE_SIZE <= bank[i].start + bank[i].size;
     for (u32 i = 0; i < nnomap; i++) ram &= !(nomap[i].size && nomap[i].start < pa + PAGE_SIZE && pa < nomap[i].start + nomap[i].size);
     if (!ram || pa >= limit) return 0;
+    if (devs.start <= pa && pa < devs.end) return 3;
     if (pa < image.start || pa >= image.end) return 2;
     const u64 e = own[(pa - image.start) / PAGE_SIZE];
     return e == 0 ? 0 : e & (1u << 7) ? 1 : 2;
@@ -102,7 +103,7 @@ static int by_value(const void *a, const void *b) {
 static void expected(void) {
     static u64 edge[4000];
     u32 n = 0;
-    edge[n++] = 0, edge[n++] = limit;
+    edge[n++] = 0, edge[n++] = limit, edge[n++] = devs.start, edge[n++] = devs.end;
     for (u32 i = 0; i < nbank + nnomap; i++) {
         const struct tuple t = i < nbank ? bank[i] : nomap[i - nbank];
         for (u32 k = 0; k < 2; k++) {
@@ -125,6 +126,7 @@ static int leaf(u64 e, u64 va, u64 size) {
     if (address != va) differ("%llx leads to %llx", (unsigned long long)va, (unsigned long long)address);
     if (rest == common) return 2;
     if (rest == (common | 1ull << 7)) return 1;
+    if (rest == (common ^ 3ull << 2)) return 3;         // the second attribute instead of the third
     differ("%llx has the rights %llx", (unsigned long long)va, (unsigned long long)rest);
 }
 
@@ -140,7 +142,7 @@ static u32 walk(const u64 *t, u64 va, u64 span) {   // how many tables hang belo
         } else if (span == PAGE_SIZE || !(e & 2)) {
             const int kind = leaf(e, va, span);
             add(&got, va, va + span, kind);
-            kinds |= kind != 2;
+            kinds |= kind != 2 && !(kind == 3 && span == PAGE_SIZE);
             *(span == GIB ? &gibs : span == BLOCK ? &blocks : &pages) += 1;
         } else {
             const u64 at = e & ~3ull, n = (at - TABLES_AT) / PAGE_SIZE;
@@ -204,12 +206,29 @@ static bool layout(struct ram_map *m) {
     return true;
 }
 
+// Whole blocks of what is mapped, beside the kernel.
+static void for_devices(struct ram_map *m) {
+    struct ram_range r = { 0, 0 };
+    devs = r;
+    for (u64 skip = any(3); ram_next_mapped(m, &r); ) {
+        const u64 first = (r.start + BLOCK - 1) & ~(BLOCK - 1), behind = r.end & ~(BLOCK - 1);
+        if (first >= behind || skip-- != 0) continue;
+        const u64 n = 1 + any(any(2) ? 40 : 600), room = (behind - first) / BLOCK;
+        const u64 at = first + (any(3) ? any(room < 520 ? room : 520) : any(room)) * BLOCK, end = at + n * BLOCK < behind ? at + n * BLOCK : behind;
+        if (at < image.end && image.start < end) return;
+        devs = (struct ram_range){ at, end };
+        break;
+    }
+    m->devices = devs;
+}
+
 int main(int argc, char **argv) {
     const u64 rounds = strtoull(argv[1], NULL, 0), first = strtoull(argv[argc - 1], NULL, 0);
     static struct ram_map m;
     for (u64 i = 0; i < rounds; i++) {
         state = seed = (first << 32) + i;
         if (!layout(&m)) continue;
+        for_devices(&m);
         const struct directmap d = { &m, image, own, TABLES_AT, through };
         memset(arena, 0xa5, sizeof arena), memset(l1, 0xa5, sizeof l1), memset(taken, 0, sizeof taken);
         const u32 count = directmap_tables(&d);
@@ -226,9 +245,9 @@ int main(int argc, char **argv) {
                 differ("%llx to %llx of kind %d is mapped, not %llx to %llx of kind %d", (unsigned long long)g.start, (unsigned long long)g.end, g.kind,
                        (unsigned long long)w.start, (unsigned long long)w.end, w.kind);
         }
-        images += image.end != 0, nomaps += m.nomap.n != 0, cut += m.top < m.banks.r[m.banks.n ? m.banks.n - 1 : 0].end;
+        devices += devs.end != 0, images += image.end != 0, nomaps += m.nomap.n != 0, cut += m.top < m.banks.r[m.banks.n ? m.banks.n - 1 : 0].end;
     }
-    printf("gibs %llu blocks %llu pages %llu images %llu nomaps %llu cut %llu\n", (unsigned long long)gibs, (unsigned long long)blocks,
-           (unsigned long long)pages, (unsigned long long)images, (unsigned long long)nomaps, (unsigned long long)cut);
+    printf("gibs %llu blocks %llu pages %llu images %llu nomaps %llu cut %llu devices %llu\n", (unsigned long long)gibs, (unsigned long long)blocks,
+           (unsigned long long)pages, (unsigned long long)images, (unsigned long long)nomaps, (unsigned long long)cut, (unsigned long long)devices);
     return 0;
 }

@@ -5,6 +5,7 @@
 
 #include "phys.h"
 #include "buddy.h"
+#include "devmem.h"
 #include "magazines.h"
 
 #include "../arch/arm64/mmu.h"
@@ -16,11 +17,18 @@
 #include <thylacine/types.h>
 
 static struct ram_map g_ram;             // written by phys_discover and phys_init alone
+static enum ram_devices g_devices;
 static struct ram_range g_span;          // the frames' pages, first bank to last
 static u64 g_initial_free_pages;
 
 bool phys_discover(const struct ram_boot *b, struct ram_fault *f) {
-    return ram_from_tree(&g_ram, b, f);
+    if (!ram_from_tree(&g_ram, b, f)) return false;
+    g_devices = ram_place_for_devices(&g_ram);
+    return true;
+}
+
+enum ram_devices phys_devices(void) {
+    return g_devices;
 }
 
 const struct ram_map *phys_map(void) {
@@ -32,6 +40,7 @@ bool phys_init(void) {
         extinction("phys_init: DTB not ready");
     }
     mmu_map_ram(&g_ram);
+    devmem_init();
 
     struct ram_range frames;
     if (!ram_place_frames(&g_ram, sizeof(struct page), &g_span, &frames)) {
@@ -377,6 +386,10 @@ void free_pages(struct page *p, unsigned order) {
     }
     if (mag_free(p, order)) return;
     buddy_free(&g_zone0, p, order);
+}
+
+void pages_set_aside(struct page *p, unsigned order) {
+    if (p->flags & PG_SPONSORED) account_release_block(p, order);
 }
 
 // kpage_alloc returns a void * that's a kernel direct-map VA (P3-Bb).

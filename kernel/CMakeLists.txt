@@ -60,6 +60,7 @@ set(KERNEL_SRCS
     ../arch/arm64/asid.c
     ../lib/dtb.c
     ../mm/buddy.c
+    ../mm/devmem.c
     ../mm/magazines.c
     ../mm/phys.c
     ../mm/rammap.c
@@ -252,6 +253,7 @@ set(KERNEL_TEST_SRCS
     test/test_userspace_ramfs.c
     test/test_caps.c
     test/test_mmio_handle.c
+    test/test_devmem.c
     test/test_dma_handle.c
     test/test_pci_irq.c
     test/test_pci_handle.c

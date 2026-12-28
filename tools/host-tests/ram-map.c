@@ -140,19 +140,19 @@ static bool nothing_less(const struct ram_map *m, struct ram_range *r) {      //
 
 static void find(const struct ram_map *m) {
     const u64 size = any(8) ? 1 + any(12 * PAGE_SIZE) : 0, align = PAGE_SIZE << any(5);
-    const u64 below = any(3) ? base + any(PAGES * PAGE_SIZE + 1) : LAST;
+    const u64 from = any(3) ? base + any(PAGES * PAGE_SIZE + 1) : any(9) ? 0 : LAST;
     const u32 need = (u32)((size + PAGE_SIZE - 1) / PAGE_SIZE);
     u64 want = 0;
     bool there = false;
     for (u32 p = 0; p < PAGES && size != 0 && !there; p++) {
-        if (at(p) % align != 0 || p + need > PAGES || at(p) + size > below) continue;
+        if (at(p) % align != 0 || p + need > PAGES || at(p) < from) continue;
         u32 good = 0;
         while (good < need && used[p + good] && !held[p + good]) good++;
         if (good == need) there = true, want = at(p);
     }
     paddr_t got = 0;
-    if (ram_find(m, size, align, below, &got) != there || got != want)
-        differ("%llx bytes on %llx below %llx: %llx, not %llx", (unsigned long long)size, (unsigned long long)align, (unsigned long long)below, (unsigned long long)got, (unsigned long long)want);
+    if (ram_find(m, size, align, from, &got) != there || got != want)
+        differ("%llx bytes on %llx from %llx: %llx, not %llx", (unsigned long long)size, (unsigned long long)align, (unsigned long long)from, (unsigned long long)got, (unsigned long long)want);
     found += there;
     not_found += !there;
 }

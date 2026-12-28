@@ -284,6 +284,28 @@ static void print_banks(void) {
     }
 }
 
+// Whether devices have a part of the memory to themselves (ramtree.h).
+static void print_devices_memory(void) {
+    const struct ram_range at = phys_map()->devices;
+    switch (phys_devices()) {
+    case RAM_DEVICES_ANYWHERE:
+        return;
+    case RAM_DEVICES_PLACED:
+        uart_puts("  ram:  ");
+        uart_putdec((at.end - at.start) / (1024UL * 1024UL));
+        uart_puts(" MiB at ");
+        uart_puthex64(at.start);
+        uart_puts(" are for the buffers of devices\n");
+        return;
+    case RAM_DEVICES_NO_ROOM:
+        uart_puts("  ram:  no room for the buffers of devices where all of them reach: no driver gets one\n");
+        return;
+    case RAM_DEVICES_CONTRADICTS:
+        uart_puts("  ram:  the device tree contradicts itself about what devices reach: no driver gets a buffer\n");
+        return;
+    }
+}
+
 // The console's interrupt, by the device tree: its number, or 0 without one that we can take.
 // Nobody else can claim the line after that.
 static u32 console_line_reserve(bool *level) {
@@ -457,6 +479,7 @@ void boot_main(void) {
     uart_puts(" MiB free, ");
     uart_putdec((reserved * PAGE_SIZE) / 1024UL);
     uart_puts(" KiB reserved (kernel + struct_page + DTB)\n");
+    print_devices_memory();
 
     // P3-Bda: relocate the DTB blob from its original PA (where QEMU
     // placed it; reachable only via TTBR0 identity) to a buddy-allocated

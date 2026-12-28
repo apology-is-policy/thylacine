@@ -31,21 +31,28 @@ GIB9 = 9 << 30
 AT_CM4 = (0x80000, 0x792000, 0x1000000, 0x5000, GIB9)
 AT_VIRT = (0x40080000, 0x40792000, 0x4a000000, 0x100000, GIB9)
 
-# 0xfc000 frames of 48 bytes are 0x2f40000: no room between the kernel and the tree.
+# The devices below `soc` reach the first GiB, those on `emmc2-bus` all but the top. 0xfc000 frames
+# of 48 bytes are 0x2f40000: no room before the file system.
 CM4 = """bank 0-3b400000
 bank 40000000-fc000000
 held 0-792000
 held 1000000-1005000
+held 1400000-5400000
 held 8000000-8400000
 held 3ef74000-3ef76000
 nomap 3ef74000-3ef76000
-frames 1005000-3f45000
+devices 1400000-5400000
+frames 8400000-b340000
 free 792000-1000000
-free 3f45000-8000000
-free 8400000-3b400000
+free 1005000-1400000
+free 5400000-8000000
+free b340000-3b400000
 free 40000000-fc000000
 pages 1012736
 """
+# The same board with no memory for devices, for its frames.
+BARE = CM4.replace("held 1400000-5400000\n", "").replace("devices 1400000-5400000\nframes 8400000-b340000", "devices: no room\nframes 1005000-3f45000").replace(
+    "free 1005000-1400000\nfree 5400000-8000000\nfree b340000-3b400000", "free 3f45000-8000000\nfree 8400000-3b400000")
 VIRT = """bank 40000000-c0000000
 held 40000000-40792000
 held 48000000-49000000
@@ -95,13 +102,14 @@ def cases() -> dict[str, tuple[bytes, tuple[int, ...], str]]:
                                  .replace("free 792000-1000000", "free 1000-200000\nfree 992000-1000000")),
         # A disabled CPU waits as the others do, and its word may lie anywhere.
         "cm4-word-elsewhere": (*cm4((release, 'status = "disabled"; cpu-release-addr = <0x0 0x04000ff8>;')),
-                               CM4.replace("held 8000000", "held 4000000-4001000\nheld 8000000").replace("free 3f45000-8000000", "free 3f45000-4000000\nfree 4001000-8000000")),
+                               CM4.replace("held 1400000-5400000\nheld 8000000-8400000", "held 4000000-4001000\nheld 8000000-c400000").replace("devices 1400000-5400000\nframes 8400000-b340000", "devices 8400000-c400000\nframes 1005000-3f45000")
+                               .replace("free 1005000-1400000\nfree 5400000-8000000\nfree b340000-3b400000", "free 3f45000-4000000\nfree 4001000-8000000\nfree c400000-3b400000")),
         # Firmware may name the tree itself in its table.
         "cm4-table-names-the-tree": (*cm4(("/memreserve/ 0x0 0x1000;", "/memreserve/ 0x0 0x1000; /memreserve/ 0x1000000 0x4321;")), CM4),
         "cm4-reserve-in-a-bank": (*cm4((nvram, "reg = <0x0 0x20000800 0x1000>;")),
                                   CM4.replace("held 3ef74000", "held 20000000-20002000\nheld 3ef74000").replace("nomap 3ef74000", "nomap 20000000-20002000\nnomap 3ef74000")
-                                  .replace("free 8400000-3b400000", "free 8400000-20000000\nfree 20002000-3b400000")),
-        "cm4-no-initrd": (*cm4(("linux,initrd-start = <0x08000000>;", ""), ("linux,initrd-end = <0x08400000>;", "")), CM4.replace("held 8000000-8400000\n", "").replace("free 3f45000-8000000\nfree 8400000-3b400000", "free 3f45000-3b400000")),
+                                  .replace("free b340000-3b400000", "free b340000-20000000\nfree 20002000-3b400000")),
+        "cm4-no-initrd": (*cm4(("linux,initrd-start = <0x08000000>;", ""), ("linux,initrd-end = <0x08400000>;", "")), CM4.replace("held 8000000-8400000\n", "").replace("frames 8400000-b340000", "frames 5400000-8340000").replace("free 5400000-8000000\nfree b340000-3b400000", "free 8340000-3b400000")),
         # 12 GiB: the lowest 8 are used, and they have 96 MiB of frames.
         "virt-12-gib": (*virt((memory, "reg = <0x0 0x40000000 0x3 0x0>;")), VIRT.replace("bank 40000000-c0000000", "bank 40000000-340000000")
                         .replace("frames 40792000-41f92000\nfree 41f92000-48000000\nfree 49000000-4a000000\nfree 4a100000-c0000000", "frames 40792000-46792000\nfree 46792000-48000000\nfree 49000000-4a000000\nfree 4a100000-240000000").replace("524288", "2097152")),
@@ -128,7 +136,7 @@ pages 524288
                             VIRT.replace("held 40000000", "held e000000-f000000\nheld 40000000").replace("frames", "nomap e000000-f000000\nframes")),
         "cm4-kept-twice-okay": (*cm4((nvram, 'reg = <0x0 0x20000000 0x1000>; status = "okay";')),
                                 CM4.replace("held 3ef74000", "held 20000000-20001000\nheld 3ef74000").replace("nomap 3ef74000", "nomap 20000000-20001000\nnomap 3ef74000")
-                                .replace("free 8400000-3b400000", "free 8400000-20000000\nfree 20001000-3b400000")),
+                                .replace("free b340000-3b400000", "free b340000-20000000\nfree 20001000-3b400000")),
         # The word may share a page with the tree, but not a byte.
         "cm4-word-behind-the-tree": (*cm4(word(0x1004ff8), tree_size=0x4ff8), CM4),
         "word-in-the-kernel": (*cm4(word(0x791ff8)), "the word that releases a CPU lies over the kernel\n"),
@@ -139,7 +147,8 @@ pages 524288
         "tree-over-kernel": (*cm4(tree=0x791000), "the device tree lies over the kernel\n"),
         "initrd-over-kernel": (*cm4(*initrd(0x791fff, 0x800000)), "the initial file system lies over the kernel\n"),
         "initrd-over-tree": (*cm4(*initrd(0x1004fff, 0x1200000)), "the initial file system lies over the device tree\n"),
-        "initrd-behind-tree": (*cm4(*initrd(0x1005000, 0x1200000)), CM4.replace("held 1000000-1005000\nheld 8000000-8400000", "held 1000000-1200000").replace("frames 1005000-3f45000", "frames 1200000-4140000").replace("free 3f45000-8000000\nfree 8400000-3b400000", "free 4140000-3b400000")),
+        "initrd-behind-tree": (*cm4(*initrd(0x1005000, 0x1200000)), CM4.replace("held 1000000-1005000", "held 1000000-1200000").replace("held 8000000-8400000\n", "").replace("frames 8400000-b340000", "frames 5400000-8340000")
+                               .replace("free 1005000-1400000\nfree 5400000-8000000\nfree b340000-3b400000", "free 1200000-1400000\nfree 8340000-3b400000")),
         "kernel-over-firmware": (*cm4(("/memreserve/ 0x0 0x1000;", "/memreserve/ 0x791000 0x10;")), "the kernel lies over memory that firmware keeps\n"),
         "kernel-in-the-hole": (*cm4(image=0x3b280000, image_end=0x3b992000), f"the kernel {OUTSIDE}\n"),
         "tree-in-the-hole": (*cm4(tree=0x3c000000), f"the device tree {OUTSIDE}\n"),
@@ -161,6 +170,33 @@ pages 524288
         "no-room": (*cm4(("<0x0 0x00000000 0x3b400000>, <0x0 0x40000000 0xbc000000>", "<0x0 0x0 0x08000000>, <0x0 0xf0000000 0x1000>"),
                          *initrd(0x1800000, 0x7f00000)), None),
     }
+    # What the devices of its two buses reach. The first line is that of `soc` in the CPU's addresses.
+    soc, sd = "<0xc0000000 0x0 0x00000000 0x40000000>,\n\t\t\t     <0x7c000000 0x0 0xfc000000 0x03800000>;", "dma-ranges = <0x0 0x00000000 0x0 0x00000000 0xfc000000>;"
+    window = lambda at, size, dev=0xc0000000: f"<{dev:#x} {at >> 32:#x} {at & 0xffffffff:#x} {size:#x}>"  # noqa: E731
+    above = CM4.replace("held 1400000-5400000\n", "").replace("held 3ef74000-3ef76000", "held 3ef74000-3ef76000\nheld 40000000-44000000").replace("devices 1400000-5400000\nframes 8400000-b340000", "devices 40000000-44000000\nframes 1005000-3f45000").replace(
+        "free 1005000-1400000\nfree 5400000-8000000\nfree b340000-3b400000\nfree 40000000", "free 3f45000-8000000\nfree 8400000-3b400000\nfree 44000000")
+    at = lambda start: CM4.replace("held 1400000-5400000\n", "").replace("held 3ef74000", f"held {start:x}-{start + (64 << 20):x}\nheld 3ef74000").replace("devices 1400000-5400000\nframes 8400000-b340000", f"devices {start:x}-{start + (64 << 20):x}\nframes 1005000-3f45000").replace(  # noqa: E731
+        "free 1005000-1400000\nfree 5400000-8000000\nfree b340000-3b400000", f"free 3f45000-8000000\nfree 8400000-{start:x}\nfree {start + (64 << 20):x}-3b400000")
+    none = BARE.replace("devices: no room\n", "")
+    out |= {
+        "cm4-no-bus-is-limited": (*cm4((f"dma-ranges = {soc}", ""), (sd, "dma-ranges;")), none),
+        "cm4-the-limited-one-is-off": (*cm4((f"dma-ranges = {soc}", f'dma-ranges = {window(1 << 30, 1 << 30)}; status = "disabled";'), (sd, "")), none),
+        "cm4-reach-above": (*cm4((soc, window(1 << 30, 1 << 30) + ";")), above),
+        "cm4-reach-of-48-mib-and-more": (*cm4((soc, f"{window(0x5400000, 0x3000000)}, {window(1 << 30, 1 << 30, 0x40000000)};")), above),
+        "cm4-reach-in-no-order": (*cm4((soc, f"{window(1 << 30, 1 << 30)}, {window(0x10000000, 0x10000000, 0x40000000)};")), at(0x10000000)),
+        "cm4-reach-from-within-4-mib": (*cm4((soc, window(0x10100000, 0x10000000) + ";")), at(0x10400000)),
+        "cm4-reach-of-just-enough": (*cm4((soc, window(0x10100000, 0x4300000) + ";")), at(0x10400000)),
+        "cm4-reach-of-a-page-less": (*cm4((soc, window(0x10100000, 0x42ff000) + ";")), BARE),
+        "cm4-reach-of-two-halves": (*cm4((soc, f"{window(0x10000000, 0x2000000)}, {window(0x12000000, 0x2000000, 0xc2000000)};")), BARE),
+        "cm4-reach-of-nothing": (*cm4((soc, window(0x10000000, 0) + ";")), BARE),
+        "cm4-reaches-that-do-not-meet": (*cm4((soc, window(0, 1 << 30) + ";"), (sd, "dma-ranges = <0x0 0x0 0x0 0x40000000 0x40000000>;")), BARE),
+        # `soc` would do at 0, the other sends it on to 32 MiB, and there `soc` has to be asked again.
+        "cm4-reach-asked-again": (*cm4((soc, f"{window(0, 0x4000000)}, {window(0x10000000, 0x10000000, 0x40000000)};"), (sd, "dma-ranges = <0x0 0x0 0x0 0x2000000 0xfa000000>;")), at(0x10000000)),
+        "cm4-reach-cut-short": (*cm4((soc, "<0xc0000000 0x0 0x00000000>;")), BARE.replace("no room", "contradicts itself")),
+        "cm4-second-reach-cut-short": (*cm4((sd, "dma-ranges = <0x0 0x00000000 0x0 0x00000000>;")), BARE.replace("no room", "contradicts itself")),
+        "virt-a-bus-that-reaches-all": (*virt(("\tpl031@9010000 {", "\tbus { #address-cells = <2>; #size-cells = <2>; dma-ranges = <0x0 0x0 0x0 0x0 0x100 0x0>; };\n\tpl031@9010000 {")),
+                                        VIRT.replace("held 40000000-40792000", "held 40000000-40792000\nheld 40800000-44800000").replace("frames 40792000-41f92000\nfree 41f92000-48000000", "devices 40800000-44800000\nframes 44800000-46000000\nfree 40792000-40800000\nfree 46000000-48000000")),
+    }
     # The same with a direct map that would reach further: 8 GiB are the most that is used.
     out["virt-12-gib-far-reach"] = (out["virt-12-gib"][0], (*AT_VIRT[:4], 1 << 36), out["virt-12-gib"][2])
     out["no-room"] = (*out["no-room"][:2], """bank 0-8000000
@@ -170,6 +206,7 @@ held 1000000-1005000
 held 1800000-7f00000
 held 3ef74000-3ef76000
 nomap 3ef74000-3ef76000
+devices: no room
 no room for the frames
 """)
     return out
@@ -212,6 +249,19 @@ FAULTS: dict[str, tuple[str, ...]] = {
     "block_not_held": ("const u64 block = b->image.start & ~(IMAGE_BLOCK - 1);", "const u64 block = b->image.start;"),
     "tree_not_held": ("        if (!ram_hold(m, l[i].at.start,", "        if (i != 1 && !ram_hold(m, l[i].at.start,"),
     "initrd_not_held": ("        if (!ram_hold(m, l[i].at.start,", "        if (i != 2 && !ram_hold(m, l[i].at.start,"),
+    "devices_contradiction_is_no_reach": ("        if (r == DTB_REG_BAD) return r;\n", "        if (r == DTB_REG_BAD) break;\n"),
+    "devices_contradiction_is_no_room": ("return r == DTB_REG_BAD ? RAM_DEVICES_CONTRADICTS : RAM_DEVICES_NO_ROOM;", "return RAM_DEVICES_NO_ROOM;"),
+    "devices_first_window_alone": ("(r = dtb_dma_window(bus, i, &pa, &size)) != DTB_REG_NONE; i++)", "i == 0 && (r = dtb_dma_window(bus, i, &pa, &size)) != DTB_REG_NONE; i++)"),
+    "devices_last_window_that_will_do": ("if (any == DTB_REG_NONE || first < best) best = first;", "best = first;"),
+    "devices_before_the_window": ("const u64 from = pa > *at ? pa : *at;", "const u64 from = *at;"),
+    "devices_back_to_the_windows_start": ("const u64 from = pa > *at ? pa : *at;", "const u64 from = pa;"),
+    "devices_past_the_window": (" || size - (first - pa) < DEVICES_SIZE) continue;", ") continue;"),
+    "devices_need_one_more": ("size - (first - pa) < DEVICES_SIZE) continue;", "size - (first - pa) <= DEVICES_SIZE) continue;"),
+    "devices_asked_once": ("        if (at == asked) break;\n", "        break;\n"),
+    "devices_of_one_bus": ("dtb_next_dma_bus(&bus); limited = true)", "!limited && dtb_next_dma_bus(&bus); limited = true)"),
+    "devices_always": ("        if (!limited) return RAM_DEVICES_ANYWHERE;\n", ""),
+    "devices_not_held": ("if (!ram_hold(m, at, DEVICES_SIZE, false)) return RAM_DEVICES_NO_ROOM;", ""),
+    "devices_unmapped": ("if (!ram_hold(m, at, DEVICES_SIZE, false))", "if (!ram_hold(m, at, DEVICES_SIZE, true))"),
     "known_too_early": ("    f->known = false;", "    f->known = true;"),
     "never_known": ("        f->known = hold_loaded(m, loaded, n);\n", ""),
     "loaded_is_not_held_for_a_line": ("        f->known = hold_loaded(m, loaded, n);\n", "        f->known = true;\n"),

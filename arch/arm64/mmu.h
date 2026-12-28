@@ -124,6 +124,11 @@ struct ram_map;               // mm/rammap.h
      PTE_ATTR_IDX(MAIR_IDX_NORMAL_WB) | PTE_AP_RW_EL1 | PTE_UXN | PTE_PXN)
 //   Block form of PTE_KERN_RW, 2 MiB or 1 GiB.
 
+#define PTE_KERN_RW_NC_BLOCK \
+    (PTE_VALID | PTE_TYPE_BLOCK | PTE_AF | PTE_SH_INNER | \
+     PTE_ATTR_IDX(MAIR_IDX_NORMAL_NC) | PTE_AP_RW_EL1 | PTE_UXN | PTE_PXN)
+//   The same, not cacheable: the memory for devices (rammap.h).
+
 #define PTE_KERN_RO_BLOCK \
     (PTE_VALID | PTE_TYPE_BLOCK | PTE_AF | PTE_SH_INNER | \
      PTE_ATTR_IDX(MAIR_IDX_NORMAL_WB) | PTE_AP_RO_EL1 | PTE_UXN | PTE_PXN)

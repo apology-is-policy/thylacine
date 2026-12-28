@@ -33,6 +33,7 @@ FOR_A_FAULT = 200
 PARTS = 3                               # of the boards, at a time
 
 PAGE, MIB, BLOCK, GIB = 1 << 12, 1 << 20, 1 << 21, 1 << 30
+DEVICES = 64 * MIB
 REACH = 1 << 39
 FRAME = 48                              # bytes of a struct page
 RANGES = 32                             # that a list of the map holds
@@ -46,7 +47,7 @@ FAULTS = {
         "end_of_the_first_kept": ("        r.end   = higher(r.end, l->r[behind].end);\n", ""),
         "united_leave_one_behind": ("l->n -= behind - first - 1;", "l->n -= behind - first - (behind - first > 2 ? 2 : 1);"),
         "run_over_a_later_hold": ("                end = lower(end, less->r[i].start);\n", ""),
-        "place_unasked": ("start < r.start || start >= end || end - start < size", "start < r.start || start >= end"),
+        "place_unasked": ("start < first || start >= r.end || r.end - start < size", "start < first || start >= r.end"),
     },
     "mm/buddy.c": {
         "one_block_too_far": ("return pa >= zone->base_pa && pa < zone->end_pa;", "return pa >= zone->base_pa && pa <= zone->end_pa;"),
@@ -56,6 +57,7 @@ FAULTS = {
     },
     "arch/arm64/directmap.c": {
         "image_in_a_block": ("if (ram == WHOLE && !holds_image(d, pa, BLOCK_SIZE_L2)) e", "if (ram == WHOLE) e"),
+        "devices_in_a_gib": (" && !holds_devices(d, pa, BLOCK_SIZE_L1))", ")"),
         "a_part_is_nothing": ("return r.start <= start && end <= r.end ? WHOLE : SOME;", "return r.start <= start && end <= r.end ? WHOLE : r.start <= start ? SOME : NOTHING;"),
     },
 }
@@ -93,7 +95,7 @@ class Board:
         self.off: list[tuple[int, int]] = []        # memory whose node is not on
         at = self.base
         for _ in range(r.randint(1, 5)):
-            size = 0 if r.random() < 0.1 else r.choice((r.randint(1, 64 * MIB), r.randint(1, 4 * PAGE), r.randint(8, 40) * MIB))
+            size = 0 if r.random() < 0.1 else r.choice((r.randint(1, 64 * MIB), r.randint(1, 4 * PAGE), r.randint(8, 40) * MIB, r.randint(64, 220) * MIB))
             (self.banks if r.random() < 0.9 else self.off).append((at, size))
             at += size + r.choice((0, 0, r.randint(0, 3 * PAGE), r.randint(0, 64 * MIB), -min(size, 5000)))
         self.top = max([a + n for a, n in self.banks], default=self.base) + PAGE
@@ -113,6 +115,9 @@ class Board:
             if self.files:
                 self.files = self.tree + self.tree_size + r.randint(0, 40 * PAGE), self.files[1] % (2 * MIB) + 1
         self.at = self.image, self.image_end, self.tree, self.tree_size, REACH
+        # What the devices of some buses reach: windows in the CPU's addresses.
+        near = lambda: self.r.choice((0, self.base, self.base + self.r.randint(0, 64) * MIB))  # noqa: E731
+        self.buses = [[(near(), self.r.choice((GIB, 128 * MIB, 64 * MIB + PAGE, 48 * MIB, 0))) for _ in range(r.randint(1, 3))] for _ in range(r.choice((0, 0, 1, 2, 3)))]
 
     def spot(self, most: int) -> tuple[int, int]:
         at = self.r.randint(self.base, self.top)
@@ -149,6 +154,9 @@ class Board:
             for i, word in enumerate(self.words):
                 t += [("node", f"cpu@{i}"), ("prop", "cpu-release-addr", cells(word, 2)), ("end",)]
             t += [("end",)]
+        for i, windows in enumerate(self.buses):
+            own = r.choice((1, 2))
+            t += [("node", f"bus@{i}"), *widths(own, 2), ("prop", "dma-ranges", b"".join(cells(0x40000000 * k, own) + cells(a, ac) + cells(n, 2) for k, (a, n) in enumerate(windows))), ("end",)]
         return fdt.encode(t + [("end",), ("stop",)], self.table)
 
     def means(self) -> dict[str, list[tuple[int, int]]] | None:
@@ -183,7 +191,15 @@ class Board:
         held |= {0} & bank
         for start, end in [(self.image & -BLOCK, self.image_end), *loaded]:
             held |= outwards(start, end - start)
+        devices = None
+        if self.buses:
+            fits = lambda a: all(any(at <= a and a + DEVICES <= at + n for at, n in windows) for windows in self.buses)  # noqa: E731
+            devices = next((a for start, end in runs(bank - held) for a in range((start + 4 * MIB - 1) // (4 * MIB) * 4 * MIB, end - DEVICES + 1, 4 * MIB) if fits(a)), 0)
+            held |= outwards(devices, DEVICES) if devices else set()
+        self.placed = devices
         said = {"bank": runs(bank), "held": runs(held), "nomap": runs(nomap)}
+        if devices:
+            said["devices"] = [(devices, devices + DEVICES)]
         if ram != bank:
             said["ram"] = runs(ram)
         free = bank - held
@@ -219,7 +235,7 @@ def main() -> int:
     logs, mutants = hostc.arguments(__doc__)
     trees = logs / "trees"
     trees.mkdir()
-    boards, counts = [], {"taken": 0, "refused": 0, "without room": 0}
+    boards, counts = [], {"taken": 0, "refused": 0, "without room": 0, "with memory for devices": 0, "without room for it": 0}
     for i in range(BOARDS):
         board = Board(random.Random(SEED * 100003 + i))
         if board.top > 1 << 32:
@@ -230,6 +246,8 @@ def main() -> int:
         (trees / f"{i}.dtb").write_bytes(blob)
         boards.append((i, board.at, want))
         counts["refused" if want is None else "taken" if "free" in want else "without room"] += 1
+        if want and board.placed is not None:
+            counts["with memory for devices" if board.placed else "without room for it"] += 1
 
     def check(exe: pathlib.Path, work: pathlib.Path, say, some: int | None = None) -> int:
         work.mkdir()
@@ -243,9 +261,9 @@ def main() -> int:
             got: dict[str, list[tuple[int, int]]] = {}
             for line in (path.read_text(errors="replace") if path.exists() else "").splitlines():
                 what, _, where = line.partition(" ")
-                if what in ("ram", "bank", "held", "nomap", "tables", "frames", "free") and where.count("-") == 1:
+                if what in ("ram", "bank", "held", "nomap", "devices", "tables", "frames", "free") and where.count("-") == 1:
                     got.setdefault(what, []).append(tuple(int(x, 16) for x in where.split("-")))
-            wrong = [f"{what}: {got.get(what, [])}, not {(want or {}).get(what, [])}" for what in ("bank", "ram", "held", "nomap", "tables", "frames", "free")
+            wrong = [f"{what}: {got.get(what, [])}, not {(want or {}).get(what, [])}" for what in ("bank", "ram", "held", "nomap", "devices", "tables", "frames", "free")
                      if got.get(what, []) != (want or {}).get(what, [])]
             if code:
                 wrong.insert(0, f"the program ends with {code}")
@@ -258,7 +276,7 @@ def main() -> int:
     if check(hostc.build(PROGRAM, MM["mm/rammap.c"], logs / "clean", *hostc.SANE, *objects, env=FAKES), logs / "true", print):
         print("FAIL")
         return 1
-    if min(counts["taken"], counts["refused"]) < 100:
+    if min(counts["taken"], counts["refused"]) < 100 or min(counts["with memory for devices"], counts["without room for it"]) < 20:
         print(f"FAIL: there are too few of a kind: {counts}")
         return 1
     for name, faults in FAULTS.items() if mutants else ():

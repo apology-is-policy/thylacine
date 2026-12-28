@@ -17,6 +17,8 @@
 // (ramtree.h). After dtb_init, once, with the MMU off. When it answers false the boot must
 // not go on, and *f says why.
 bool phys_discover(const struct ram_boot *b, struct ram_fault *f);
+// Whether this board's devices have memory of their own, in phys_map()->devices (ramtree.h).
+enum ram_devices phys_devices(void);
 
 // What it found. Read only.
 const struct ram_map *phys_map(void);
@@ -183,6 +185,9 @@ struct page *alloc_pages(unsigned order, unsigned flags);
 // calling context as alloc_user_pages; with KP_NOWAIT it is alloc_pages.
 struct page *alloc_pages_reclaiming(unsigned order, unsigned flags);
 void free_pages(struct page *p, unsigned order);
+// For pages of alloc_pages that nobody may have again, since a device could still write there: whoever
+// paid for them pays no longer, and they stay taken.
+void pages_set_aside(struct page *p, unsigned order);
 // Zero the `n` pages from `p` on; every CPU reads zeroes when it returns. For a
 // caller that allocates without KP_ZERO to zero a large block in pieces.
 void pages_zero(struct page *p, size_t n);

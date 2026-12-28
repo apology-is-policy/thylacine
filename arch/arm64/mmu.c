@@ -234,6 +234,8 @@ _Static_assert((PTE_DEVICE_RW & PTE_PXN) != 0 && (PTE_DEVICE_RW_BLOCK & PTE_PXN)
 // ones for W^X, the text and read-only ones so EL0 never executes kernel memory.
 _Static_assert((PTE_KERN_RW & PTE_UXN) != 0,
                "PTE_KERN_RW must NOT allow EL0 execution");
+_Static_assert((PTE_KERN_RW_NC_BLOCK & PTE_PXN) != 0 && (PTE_KERN_RW_NC_BLOCK & PTE_UXN) != 0,
+               "PTE_KERN_RW_NC_BLOCK must allow no execution");
 _Static_assert((PTE_KERN_RW_BLOCK & PTE_UXN) != 0,
                "PTE_KERN_RW_BLOCK must NOT allow EL0 execution");
 _Static_assert((PTE_DEVICE_RW & PTE_UXN) != 0 && (PTE_DEVICE_RW_BLOCK & PTE_UXN) != 0,
@@ -772,7 +774,7 @@ void mmu_map_ram(struct ram_map *ram) {
         .table_at = directmap_table,
     };
     const u64 bytes = (u64)directmap_tables(&d) * PAGE_SIZE;
-    if (!ram_find(ram, bytes, PAGE_SIZE, ram->top, &d.tables) || !ram_hold(ram, d.tables, bytes, false))
+    if (!ram_find(ram, bytes, PAGE_SIZE, 0, &d.tables) || !ram_hold(ram, d.tables, bytes, false))
         extinction("no free run of memory holds the tables of the direct map");
     directmap_fill(&d, l1_directmap);
     scratch_unmap(0);

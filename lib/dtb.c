@@ -524,18 +524,21 @@ int dtb_node_regs(u32 node) {
 }
 
 // Where the CPU has the bytes [*at, *at + bytes) of `bus`, whose widths are `ac` and `sc`: up
-// through every bus above it. The tree is no deeper than DTB_MAX_DEPTH.
-static enum dtb_reg seen_by_cpu(u32 bus, u32 ac, u32 sc, u64 bytes, u64 *at) {
+// through every bus above it. The tree is no deeper than DTB_MAX_DEPTH. With `dma` it is a
+// device of that bus that goes there, and `dma-ranges` that say where it comes out.
+static enum dtb_reg seen_by_cpu(u32 bus, u32 ac, u32 sc, bool dma, u64 bytes, u64 *at) {
     u64 addr = *at;
     if (!range_holds(addr, bytes)) return DTB_REG_BAD;
     while (bus != DTB_NODE_ROOT) {
         u32 parent, pac, psc, len; const u8 *p; bool usable;
         if (!dtb_node_parent(bus, &parent) || !bus_widths(parent, &pac, &psc, &usable))
             return DTB_REG_BAD;
+        const int said = node_prop(bus, dma ? "dma-ranges" : "ranges", &p, &len);
         // A bus without `ranges` cannot be reached by the CPU, nor one behind a
-        // parent whose addresses are no CPU addresses.
-        if (!usable || node_prop(bus, "ranges", &p, &len) != 1) return DTB_REG_BAD;
-        if (len != 0) {
+        // parent whose addresses are no CPU addresses. What a device asks for goes through one
+        // that says nothing of it as it is.
+        if (!usable || said < 0 || (!said && !dma)) return DTB_REG_BAD;
+        if (said && len != 0) {
             const u32 stride = (ac + pac + sc) * 4;
             if (len % stride) return DTB_REG_BAD;
             bool found = false; u64 host = 0;
@@ -554,7 +557,7 @@ static enum dtb_reg seen_by_cpu(u32 bus, u32 ac, u32 sc, u64 bytes, u64 *at) {
             }
             if (!found) return DTB_REG_BAD;
             addr = host;
-        } else if (ac != pac || sc != psc) {
+        } else if (!dma && (ac != pac || sc != psc)) {
             return DTB_REG_BAD;                 // identity between unlike widths says nothing
         }
         bus = parent; ac = pac; sc = psc;
@@ -572,7 +575,7 @@ static enum dtb_reg reg_on(u32 node, u32 bus, u32 idx, u64 *pa, u64 *size) {
     u64 addr = prop_cells(p, ac);
     const u64 bytes = prop_cells(p + ac * 4, sc);
     if (bytes == 0) return DTB_REG_NONE;
-    if (seen_by_cpu(bus, ac, sc, bytes, &addr) != DTB_REG_OK) return DTB_REG_BAD;
+    if (seen_by_cpu(bus, ac, sc, false, bytes, &addr) != DTB_REG_OK) return DTB_REG_BAD;
     *pa = addr;
     *size = bytes;
     return DTB_REG_OK;
@@ -648,6 +651,36 @@ u32 dtb_for_each_compat_reg(const char *compat, dtb_compat_cb cb, void *arg) {
 bool dtb_has_compat(const char *compat) {
     u32 node = DTB_NODE_NONE;
     return next_enabled(compat, &node);
+}
+
+bool dtb_next_dma_bus(u32 *bus) {
+    while (dtb_next_node(bus)) {
+        const u8 *p; u32 len;
+        const int said = node_prop(*bus, "dma-ranges", &p, &len);
+        if (said != 0 && (said < 0 || len != 0) && dtb_node_enabled(*bus)) return true;
+    }
+    return false;
+}
+
+enum dtb_reg dtb_dma_window(u32 bus, u32 idx, u64 *pa, u64 *size) {
+    if (!pa || !size) return DTB_REG_BAD;
+    u32 parent, own[2], up[2], len; const u8 *p; bool usable;
+    // The devices' own address is passed over, so it may be PCI's of three cells; a size is
+    // one or two cells everywhere.
+    if (!dtb_node_parent(bus, &parent) || !bus_widths(bus, &own[0], &own[1], &usable)
+        || own[0] - 1u > 2u || own[1] - 1u > 1u || !bus_widths(parent, &up[0], &up[1], &usable) || !usable
+        || node_prop(bus, "dma-ranges", &p, &len) != 1)
+        return DTB_REG_BAD;
+    const u32 stride = (own[0] + up[0] + own[1]) * 4;
+    if (len % stride) return DTB_REG_BAD;
+    if (idx >= len / stride) return DTB_REG_NONE;
+    p += (size_t)idx * stride + own[0] * 4;
+    u64 at = prop_cells(p, up[0]);
+    const u64 span = prop_cells(p + up[0] * 4, own[1]);
+    if (span != 0 && seen_by_cpu(parent, up[0], up[1], true, span, &at) != DTB_REG_OK) return DTB_REG_BAD;
+    *pa = at;
+    *size = span;
+    return DTB_REG_OK;
 }
 
 // ---------------------------------------------------------------------------
@@ -913,7 +946,7 @@ static void own_lines_of(u32 node, struct own_lines *l) {
     else l->end = l->at + len;
     // Of a list that is not whole nobody knows where it is cut.
     if (l->at != l->end && !l->each)
-        l->bad = !interrupt_parent(node, &l->to, &l->cells) || l->cells == 0 || l->cells > len / 4u || len % (l->cells * 4u) != 0;
+        l->bad = !interrupt_parent(node, &l->to, &l->cells) || l->cells - 1u >= len / 4u || len % (l->cells * 4u) != 0;
 }
 
 // The next one: its cells, as its controller counts them.
@@ -1120,7 +1153,7 @@ static bool pci_window(u32 space, u64 *out_base, u64 *out_size) {
         const u64 there = prop_cells(p + 4, 2), size = prop_cells(p + (size_t)(3 + ac) * 4, 2);
         u64 base = prop_cells(p + 12, ac);
         // A BAR gets the address that the CPU uses, so the two have to be one.
-        if (size == 0 || seen_by_cpu(bus, ac, sc, size, &base) != DTB_REG_OK || base != there) return false;
+        if (size == 0 || seen_by_cpu(bus, ac, sc, false, size, &base) != DTB_REG_OK || base != there) return false;
         *out_base = base;
         *out_size = size;
         return true;

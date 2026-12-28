@@ -26,6 +26,7 @@ struct ram_map {
     struct ram_list banks;      // the whole pages of RAM, also those we do not use
     struct ram_list held;       // never given out
     struct ram_list nomap;      // held, and in no map of ours either
+    struct ram_range devices;   // held, for the buffers of devices alone; empty without such
     paddr_t top;                // of the banks we use what lies below
 };
 
@@ -47,8 +48,8 @@ bool ram_next_free(const struct ram_map *m, struct ram_range *r);
 bool ram_next_mapped(const struct ram_map *m, struct ram_range *r);
 
 // The lowest free place for `size` bytes that is aligned to `align`, a power of two and
-// at least a page, and ends at `below` or before.
-bool ram_find(const struct ram_map *m, u64 size, u64 align, paddr_t below, paddr_t *at);
+// at least a page, and begins at `from` or behind it.
+bool ram_find(const struct ram_map *m, u64 size, u64 align, paddr_t from, paddr_t *at);
 
 // Room for `each` bytes for every page from the first bank to the last page in use, holes
 // among them: *span is what they cover, *at where they lie, and that is held from then

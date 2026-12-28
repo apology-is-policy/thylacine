@@ -17,6 +17,10 @@ static bool holds_image(const struct directmap *d, paddr_t start, u64 size) {
     return start < d->image.end && d->image.start < start + size;
 }
 
+static bool holds_devices(const struct directmap *d, paddr_t start, u64 size) {
+    return start < d->ram->devices.end && d->ram->devices.start < start + size;
+}
+
 static u64 page(const struct directmap *d, paddr_t pa) {
     if (mapped(d, pa, PAGE_SIZE) == NOTHING) return 0;
     if (holds_image(d, pa, PAGE_SIZE)) {
@@ -44,7 +48,8 @@ static u64 make_l2(const struct directmap *d, paddr_t start, bool write, u32 *us
         const paddr_t pa = start + (u64)i * BLOCK_SIZE_L2;
         const enum part ram = mapped(d, pa, BLOCK_SIZE_L2);
         u64 e = 0;
-        if (ram == WHOLE && !holds_image(d, pa, BLOCK_SIZE_L2)) e = make_block_pte_l2(pa, PTE_KERN_RW_BLOCK);
+        if (holds_devices(d, pa, BLOCK_SIZE_L2)) e = make_block_pte_l2(pa, PTE_KERN_RW_NC_BLOCK);
+        else if (ram == WHOLE && !holds_image(d, pa, BLOCK_SIZE_L2)) e = make_block_pte_l2(pa, PTE_KERN_RW_BLOCK);
         else if (ram != NOTHING) e = make_l3(d, pa, write, used);
         if (write) t[i] = e;
     }
@@ -57,7 +62,8 @@ static u32 make_all(const struct directmap *d, u64 *l1) {
         const paddr_t pa = (paddr_t)i * BLOCK_SIZE_L1;
         const enum part ram = mapped(d, pa, BLOCK_SIZE_L1);
         u64 e = 0;
-        if (ram == WHOLE && !holds_image(d, pa, BLOCK_SIZE_L1)) e = make_block_pte_l1(pa, PTE_KERN_RW_BLOCK);
+        if (ram == WHOLE && !holds_image(d, pa, BLOCK_SIZE_L1) && !holds_devices(d, pa, BLOCK_SIZE_L1))
+            e = make_block_pte_l1(pa, PTE_KERN_RW_BLOCK);
         else if (ram != NOTHING) e = make_l2(d, pa, l1 != 0, &used);
         if (l1) l1[i] = e;
     }

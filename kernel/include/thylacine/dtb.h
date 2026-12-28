@@ -126,6 +126,15 @@ enum dtb_state {
 enum dtb_state dtb_node_state(u32 node);
 bool dtb_node_enabled(u32 node);        // it is on
 
+// The memory that devices reach by themselves. A bus that says in `dma-ranges` that its devices
+// do not see all of it as the CPU does is limited; one without the property, or with an empty
+// one, is not. The next limited one that is on: start with DTB_NODE_NONE, false after the last.
+bool dtb_next_dma_bus(u32 *bus);
+// The idx'th piece of the CPU's addresses that they reach, through the buses above as well; one
+// of no size is OK, with *size 0. NONE behind the last. BAD: the bus contradicts itself, or a
+// piece does not come out in one piece.
+enum dtb_reg dtb_dma_window(u32 bus, u32 idx, u64 *pa, u64 *size);
+
 // The node that firmware's `stdout-path` names, by a path from the root or by an alias,
 // whatever stands behind a colon. NONE: it names none. BAD: it names what is not there, or
 // not one node alone.

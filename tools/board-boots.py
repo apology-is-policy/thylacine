@@ -259,6 +259,14 @@ def pi4(console: bytes | None = None):
     return change
 
 
+def reached(start: int, size: int, cut: int = 0):
+    """A bus whose devices reach this much of the CPU's addresses."""
+    def change(t: list[tuple]) -> None:
+        window = struct.pack(">IQI", 0xC0000000, start, size)
+        node(t, "", "soc", ("#address-cells", struct.pack(">I", 1)), ("#size-cells", struct.pack(">I", 1)), ("dma-ranges", window[:len(window) - cut]))
+    return change
+
+
 def none(t: list[tuple]) -> None:
     gone(t, UART)
     prop(t, "chosen", "stdout-path", None)
@@ -359,6 +367,10 @@ CASES = {
     # Other places.
     "tree_below_image": Case(tree=RAM + 0x10000, says=["  dtb:  0x0000000040010000 (parsed)", WENT]),
     "image_elsewhere": Case(entry=OTHER, says=["  uart: 0xffff8", WENT]),
+    "devices_reach_a_part": Case(reached(RAM, 0x40000000), says=[re.compile(r"  ram:  64 MiB at 0x0000000040[0-9a-f]{6} are for the buffers of devices$"), ALL_FOUR, WENT]),
+    "devices_reach_the_end": Case(reached(RAM + 0x70000000, 0x8000000), says=["  ram:  64 MiB at 0x00000000b0000000 are for the buffers of devices", WENT]),
+    "devices_reach_too_little": Case(reached(RAM + 0x70000000, 0x3FFF000), says=["  ram:  no room for the buffers of devices where all of them reach: no driver gets one", WENT]),
+    "devices_reach_who_knows_what": Case(reached(RAM, 0x40000000, cut=4), says=["  ram:  the device tree contradicts itself about what devices reach: no driver gets a buffer", WENT]),
     "board": Case(board, entry=OTHER, tree=0xA0000000, reserve=[(RAM, 0x1000)], says=["  uart: 0xffff8", WENT]),
     # What is refused, and by whom.
     "no_tree": Case(x0=0, silent=True, says=["EXTINCTION: the device tree cannot be read, for the reason 0x0000000000000001"]),

@@ -12,6 +12,8 @@
 
 #define IMAGE_BLOCK (2ull << 20)
 
+_Static_assert(DEVICES_ALIGN % (2ull << 20) == 0 && DEVICES_SIZE % (2ull << 20) == 0, "the direct map has the devices' memory in blocks");
+
 static bool wrong(struct ram_fault *f, const char *who, const char *why, u64 start, u64 size) {
     f->who = who;
     f->why = why;
@@ -98,6 +100,42 @@ static bool hold_loaded(struct ram_map *m, const struct loaded *l, u32 n) {
     for (u32 i = 0; i < n; i++)
         if (!ram_hold(m, l[i].at.start, l[i].at.end - l[i].at.start, false)) return false;
     return true;
+}
+
+// The lowest place at *at or behind it that lies in one window of this bus.
+static enum dtb_reg within_reach(u32 bus, u64 *at) {
+    enum dtb_reg r, any = DTB_REG_NONE;
+    u64 pa, size, best = 0;
+    for (u32 i = 0; (r = dtb_dma_window(bus, i, &pa, &size)) != DTB_REG_NONE; i++) {
+        if (r == DTB_REG_BAD) return r;
+        const u64 from = pa > *at ? pa : *at;
+        const u64 first = (from + DEVICES_ALIGN - 1) & ~(DEVICES_ALIGN - 1);
+        // A window does not wrap, so what lies in it does not.
+        if (first < from || first - pa >= size || size - (first - pa) < DEVICES_SIZE) continue;
+        if (any == DTB_REG_NONE || first < best) best = first;
+        any = DTB_REG_OK;
+    }
+    if (any == DTB_REG_OK) *at = best;
+    return any;
+}
+
+enum ram_devices ram_place_for_devices(struct ram_map *m) {
+    u64 at = 0;
+    // Whoever moves it on has all the others asked again, and nobody moves it back.
+    for (;;) {
+        const u64 asked = at;
+        bool limited = false;
+        for (u32 bus = DTB_NODE_NONE; dtb_next_dma_bus(&bus); limited = true) {
+            const enum dtb_reg r = within_reach(bus, &at);
+            if (r != DTB_REG_OK) return r == DTB_REG_BAD ? RAM_DEVICES_CONTRADICTS : RAM_DEVICES_NO_ROOM;
+        }
+        if (!limited) return RAM_DEVICES_ANYWHERE;
+        if (!ram_find(m, DEVICES_SIZE, DEVICES_ALIGN, at, &at)) return RAM_DEVICES_NO_ROOM;
+        if (at == asked) break;
+    }
+    if (!ram_hold(m, at, DEVICES_SIZE, false)) return RAM_DEVICES_NO_ROOM;
+    m->devices = (struct ram_range){ at, at + DEVICES_SIZE };
+    return RAM_DEVICES_PLACED;
 }
 
 bool ram_from_tree(struct ram_map *m, const struct ram_boot *b, struct ram_fault *f) {

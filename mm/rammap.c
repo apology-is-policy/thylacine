@@ -19,6 +19,7 @@ static paddr_t higher(paddr_t a, paddr_t b) { return a > b ? a : b; }
 
 void ram_map_init(struct ram_map *m) {
     m->ram.n = m->banks.n = m->held.n = m->nomap.n = 0;
+    m->devices = (struct ram_range){ 0, 0 };
     m->top = RAM_LAST;
 }
 
@@ -104,12 +105,12 @@ bool ram_next_mapped(const struct ram_map *m, struct ram_range *r) {
     return next_run(m, &m->nomap, r);
 }
 
-bool ram_find(const struct ram_map *m, u64 size, u64 align, paddr_t below, paddr_t *at) {
+bool ram_find(const struct ram_map *m, u64 size, u64 align, paddr_t from, paddr_t *at) {
     if (size == 0) return false;
     for (struct ram_range r = { 0, 0 }; ram_next_free(m, &r); ) {
-        const paddr_t start = (r.start + align - 1) & ~(align - 1);
-        const paddr_t end = lower(r.end, below);
-        if (start < r.start || start >= end || end - start < size) continue;
+        const paddr_t first = higher(r.start, from);
+        const paddr_t start = (first + align - 1) & ~(align - 1);
+        if (start < first || start >= r.end || r.end - start < size) continue;
         *at = start;
         return true;
     }
@@ -123,7 +124,7 @@ bool ram_place_frames(struct ram_map *m, u64 each, struct ram_range *span, struc
         span->end = lower(m->banks.r[i].end, m->top);
     }
     const u64 bytes = page_up((span->end - span->start) / PAGE_SIZE * each);
-    if (!ram_find(m, bytes, PAGE_SIZE, m->top, &at->start)) return false;
+    if (!ram_find(m, bytes, PAGE_SIZE, 0, &at->start)) return false;
     at->end = at->start + bytes;
     return ram_hold(m, at->start, bytes, false);
 }

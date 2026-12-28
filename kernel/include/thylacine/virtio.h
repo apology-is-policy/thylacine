@@ -217,6 +217,8 @@ void virtio_reset(struct virtio_mmio_dev *dev);
 // rejection) guarantees no other live driver owns a slot in the range.
 // Returns the number of transports reset.
 int virtio_mmio_reset_in_range(u64 pa, size_t size);
+// Whether the range is transports from end to end, so that the reset above stops all that is there.
+bool virtio_mmio_covers(u64 pa, u64 size);
 
 // Standard initialization sequence per VIRTIO 1.2 §3.1.1 steps 1-5:
 //   reset → ACKNOWLEDGE → DRIVER → (caller selects features here) →

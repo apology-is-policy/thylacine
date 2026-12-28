@@ -1,7 +1,8 @@
 // The tables of the direct map (KERNEL_DIRECT_MAP_BASE | pa), worked out from the
 // board's map of memory: its RAM in use less what may not be mapped, page for page, and
 // no other address, since the CPU may read ahead in whatever is Normal memory
-// (docs/BOARD-MEMORY-DESIGN.md, R2). Blocks are used wherever one says exactly that.
+// (docs/BOARD-MEMORY-DESIGN.md, R2). Blocks are used wherever one says exactly that. The memory for
+// devices, whole blocks of 2 MiB, is not cacheable here either: a page has one attribute everywhere.
 //
 // Nothing here knows a register, or how a table is reached to be written.
 

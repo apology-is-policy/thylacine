@@ -101,6 +101,7 @@ static bool translates(const void *va, bool write, u64 *par) {
 
 #define PAR_PA    0x0000fffffffff000ull
 #define PAR_ATTR  (0xffull << 56)
+#define PAR_ATTR_NC (0x44ull << 56)
 #define PAR_KIND  (PAR_ATTR | (3ull << 7))
 #define TWO_MIB   0x200000ull
 
@@ -212,7 +213,7 @@ void test_directmap_is_the_map(void) {
             if (pa >= image && pa < behind) continue;
             const bool there = translates(pa_to_kva(pa), true, &par);
             if (there != ram_is_mapped(ram, pa)) wrong++;
-            else if (there && ((par & PAR_PA) != pa || (par & PAR_ATTR) != PAR_ATTR)) astray++;
+            else if (there && ((par & PAR_PA) != pa || (par & PAR_ATTR) != (pa >= ram->devices.start && pa < ram->devices.end ? PAR_ATTR_NC : PAR_ATTR))) astray++;
         }
     }
     TEST_ASSERT(blocks != 0 && edges != 0 && outside != 0, "the sweep met no whole block, no edge or nothing outside");

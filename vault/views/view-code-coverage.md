@@ -65,7 +65,7 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**839 owned · 35 unowned · 874 files (95% owned) · ~13515 unswept lines.**
+**839 owned · 37 unowned · 876 files (95% owned) · ~13679 unswept lines.**
 
 Excluded as harness and counted here rather than dropped: **108 files, ~56190 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
@@ -77,12 +77,12 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56190 li
 | kernel | 214 | 10 | 1241 |
 | usr/gl-sdl-prove | 0 | 1 | 333 |
 | usr/libthyla-rs | 39 | 1 | 196 |
+| mm | 12 | 2 | 164 |
 | usr/corvus | 9 | 1 | 134 |
 | usr/lib | 139 | 1 | 72 |
 | usr/bus-probe-child | 0 | 1 | 63 |
 | usr/tapestryd | 20 | 1 | 2 |
 | arch | 58 | 0 | 0 |
-| mm | 12 | 0 | 0 |
 | usr/aurora | 5 | 0 | 0 |
 | usr/coreutils | 69 | 0 | 0 |
 | usr/curl | 3 | 0 | 0 |
@@ -152,6 +152,7 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56190 li
 | usr/corvus/src/child.rs | 134 |
 | usr/pouch-hello/pouch-hello-reentry.c | 133 |
 | usr/pouch-hello/pouch-hello-mallocng-torture.c | 126 |
+| mm/devmem.c | 118 |
 | kernel/include/thylacine/9p_transport_mq.h | 105 |
 | kernel/include/thylacine/9p_transport_loopback.h | 102 |
 | usr/pouch-hello/pouch-hello-exitgroup.c | 91 |
@@ -167,6 +168,7 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56190 li
 | usr/pouch-hello/pouch-hello-env.c | 57 |
 | usr/pouch-hello/pouch-hello-argv.c | 51 |
 | usr/ports/vkquake/thy_vkloader.c | 47 |
+| mm/devmem.h | 46 |
 | usr/pouch-hello/pouch-hello-stdio.c | 42 |
 | usr/pouch-hello/pouch-hello-fault.c | 40 |
 | kernel/include/thylacine/types.h | 30 |
