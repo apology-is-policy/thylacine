@@ -19,8 +19,9 @@
 //     and our zeroing must NOT be lost).
 
 #include <thylacine/pci_irq.h>
-#include <thylacine/dtb.h>                   // F-A1: dtb_pci_intid_is_level
+#include <thylacine/dtb.h>                   // F-A1: dtb_line_of
 #include <thylacine/allowance.h>             // hw_create_fault_take_for_test
+#include <thylacine/cons.h>
 #include <thylacine/errno.h>
 #include <thylacine/extinction.h>
 #include <thylacine/irqfwd.h>
@@ -34,7 +35,7 @@
 
 #include "../arch/arm64/gic.h"
 #include "../arch/arm64/gic_msi.h"
-#include "../arch/arm64/timer.h"            // TIMER_INTID_EL1_VIRT
+#include "../arch/arm64/timer.h"            // timer_intid
 #include "../arch/arm64/uart.h"
 #include "../mm/slub.h"
 
@@ -103,9 +104,11 @@ static void intid_release(u32 intid) {
 }
 
 // R9 F142 (P0) close: reserve INTIDs owned by kernel-internal callers
-// that bypass kobj_irq_create + the intid_try_claim guard. At v1.0:
+// that bypass kobj_irq_create + the intid_try_claim guard. The shared lines, whose
+// numbers the device tree has, are reserved with irqfwd_reserve before the MSI frames take
+// theirs (the console's in boot_main, the clock chip's in clockwatch_reserve). At v1.0:
 //   - SGI 0 (IPI_RESCHED): cross-CPU wake; attached at smp_per_cpu_main.
-//   - PPI 27 (TIMER_INTID_EL1_VIRT): timer tick; attached at
+//   - the virtual timer (timer_intid(), a PPI): the tick; attached at
 //     boot_main via gic_attach directly.
 // Without reservation, a syscall caller with CAP_HW_CREATE could pass
 // either INTID to SYS_IRQ_CREATE and overwrite the kernel's handler.
@@ -118,19 +121,17 @@ void irqfwd_init(void) {
     g_intid_claimed[IPI_MSI_FAULT]           = true;     // SGI 14
     g_intid_claimed[IPI_IRQ_BARRIER]         = true;     // SGI 15
     g_intid_claimed[IPI_RESCHED]             = true;     // SGI 0
-    g_intid_claimed[TIMER_INTID_EL1_VIRT]    = true;     // PPI 27 (virtual timer)
-    g_intid_claimed[UART_INTID_PL011]        = true;     // A-4c-1: kernel cons RX
+    g_intid_claimed[timer_intid()]           = true;
     spin_unlock_irqrestore(&g_intid_lock, s);
 
     uart_puts("irqfwd: reserved kernel INTIDs ");
     uart_putdec((u64)IPI_RESCHED);
     uart_puts(",");
-    uart_putdec((u64)TIMER_INTID_EL1_VIRT);
-    uart_puts(",");
-    uart_putdec((u64)UART_INTID_PL011);
+    uart_putdec((u64)timer_intid());
     uart_puts("\n");
 }
 
+// Before the MSI frames are looked at, which leave a claimed line alone.
 bool irqfwd_reserve(u32 intid) {
     return intid_try_claim(intid) == 0;
 }
@@ -205,12 +206,35 @@ static struct KObj_IRQ *irq_refuse(int *err, int e) {
     return NULL;
 }
 
+// Once for each line, however often somebody asks for it.
+static void say_of_line(u32 intid, const char *what) {
+    static u32 said[(GIC_NUM_INTIDS + 31u) / 32u];
+    const u32 bit = 1u << (intid % 32u);
+    if (intid >= GIC_NUM_INTIDS || (__atomic_fetch_or(&said[intid / 32u], bit, __ATOMIC_RELAXED) & bit)) return;
+    u8 bytes[128];
+    struct cons_diag_line l;
+    cons_diag_line_init(&l, bytes, sizeof bytes);
+    cons_diag_line_puts(&l, "irqfwd: line ");
+    cons_diag_line_putdec(&l, intid);
+    cons_diag_line_puts(&l, what);
+    // One that found no room is said the next time.
+    if (!cons_diag_line_emit_serial(&l)) __atomic_fetch_and(&said[intid / 32u], ~bit, __ATOMIC_RELAXED);
+}
+
 struct KObj_IRQ *kobj_irq_create(u32 intid, int *err) {
     // A routed PCI line belongs to its function-scoped domain even before
     // the first endpoint is created. Numeric routing hints grant no authority.
     bool pci_level;
     if (dtb_pci_intid_is_level(intid, &pci_level) || gic_msi_reserved(intid))
         return irq_refuse(err, -T_E_BUSY);
+    // Of what the tree says of the line one half would be wrong, and a line set wrongly is lost
+    // sooner or later.
+    const enum dtb_line line = dtb_line_of(gic_node(), intid);
+    if (line == DTB_LINE_DISPUTED || line == DTB_LINE_UNREADABLE) {
+        say_of_line(intid, line == DTB_LINE_DISPUTED ? " is refused: the device tree contradicts itself about it\n"
+                                                     : " is refused: the device tree has a list of interrupts that cannot be read, and names it nowhere else\n");
+        return irq_refuse(err, -T_E_INVAL);
+    }
     // P4-Ib: claim the INTID before allocating. Pins
     // specs/handles.tla::HwResourceExclusive — two callers asking for
     // the same INTID can't both succeed.
@@ -236,16 +260,13 @@ struct KObj_IRQ *kobj_irq_create(u32 intid, int *err) {
     poll_waiter_list_init(&k->poll_list);
     k->pending_count = 0;
 
-    // F-A1: derive the SPI trigger from the DTB (I-15) rather than forcing
-    // edge. virtio-PCI legacy INTx is LEVEL; virtio-mmio is EDGE. A level line
+    // F-A1: the SPI's trigger is what the device tree says of the line (I-15). A level line
     // forced to edge drops an overlapping re-assertion (the line stays high ->
     // no fresh rising edge -> the GIC latches no new pending), and the driver's
     // kobj_irq_wait then blocks forever -- on the single-threaded compositor a
     // synchronous GPU present wedges the display (the intermittent console-gate
-    // silence). Read the trigger from the PCIe interrupt-map's flags cell; an
-    // SPI absent from the map keeps the edge default -- the I-15-argued fallback
-    // (QEMU-virt declares virtio-mmio EDGE_RISING; SGIs are always edge; a
-    // strict superset of the old universal-edge). ICFGR is set EXPLICITLY both
+    // silence). On a BCM2711 every shared line is a level. One that no node names is
+    // set as an edge. ICFGR is set EXPLICITLY both
     // ways so a reused INTID never inherits a stale config. SGIs/PPIs
     // (intid < 32) skip ICFGR -- SGIs are always edge (IHI 0069 12.9.7); PPIs
     // are kernel-reserved at v1.0 (timer at 27, IPIs at 0). k->level is set
@@ -253,12 +274,12 @@ struct KObj_IRQ *kobj_irq_create(u32 intid, int *err) {
     // (no fire can route here until gic_attach + gic_enable_irq below).
     k->level = false;
     if (intid >= 32) {
-        bool lvl = false;
-        if (dtb_pci_intid_is_level(intid, &lvl) && lvl) {
+        if (line == DTB_LINE_LEVEL) {
             k->level = true;
             gic_set_spi_level_triggered(intid);
         } else {
             gic_set_spi_edge_triggered(intid);
+            if (line == DTB_LINE_UNNAMED) say_of_line(intid, " is named by nobody in the device tree: taken for an edge\n");
         }
     }
 
@@ -373,6 +394,15 @@ void kobj_irq_wake(struct KObj_IRQ *k) {
     poll_waiter_list_wake(&k->poll_list);
 }
 
+// Lets a level line through again that the dispatch masked at its last fire: for whoever is about
+// to wait for the next one, WAIT or poll. Under k->rendez.lock, where the dispatch masks and
+// counts, and only with nothing counted. With a count there the device may still ask for what it
+// is, and would fire once more for the same cause. A WAIT that found one leaves the line masked, so
+// a driver that polls next opens it there: otherwise nothing ever would.
+static void irq_open_locked(struct KObj_IRQ *k) {
+    if (k->level && k->pending_count == 0) (void)gic_enable_irq(k->intid);
+}
+
 // The sample and the hook share one hold of the lock every change is made under,
 // so a fire is either seen here or walks a list the hook is on (I-9). The lock
 // order rendez.lock -> list -> the poller's own rendez has no way back: nothing
@@ -386,6 +416,7 @@ short kobj_irq_poll(struct KObj_IRQ *k, short events, struct poll_waiter *pw) {
     short ready = k->pci ? pci_irq_ready_locked(k, pw)
                          : (short)(k->pending_count ? POLLIN : 0);
     if (pw && !poll_waiter_list_register_sole(&k->poll_list, pw)) ready |= POLLERR;
+    if (!k->pci) irq_open_locked(k);
     spin_unlock_irqrestore(&k->rendez.lock, s);
 
     // As in WAIT: the thread that serves an interrupt is latency-critical.
@@ -420,18 +451,14 @@ u32 kobj_irq_wait_timed(struct KObj_IRQ *k, u64 timeout_ns) {
         return KOBJ_IRQ_WAIT_BUSY;
     }
     k->waiting = true;
+    // F-A1: the driver has acked the device (deasserting the line) since the
+    // dispatch masked it, and re-entered here. If a new completion arrived while
+    // masked the still-high level re-triggers at once (no loss), otherwise the
+    // deasserted line stays quiet. I-9 holds: the unmask can only CAUSE a
+    // dispatch, which counts under this lock, and tsleep's cond re-checks the
+    // count under it, so no wakeup is lost. EDGE lines are never masked.
+    irq_open_locked(k);
     spin_unlock_irqrestore(&k->rendez.lock, s);
-
-    // F-A1: re-arm a LEVEL line before sleeping. kobj_irq_dispatch masked it on
-    // the last fire; the driver has since acked the device (deasserting the
-    // line) and re-entered here. gic_enable_irq is a lock-free write-1-to-set to
-    // ISENABLER; if a new completion arrived while masked the still-high level
-    // re-triggers at once (no loss), otherwise the deasserted line stays quiet.
-    // I-9 holds: the unmask can only CAUSE a dispatch (which increments
-    // pending_count under rendez.lock), and tsleep's cond re-checks
-    // pending_count under the same lock, so no wakeup is lost. EDGE lines are
-    // never masked, so the branch is skipped for them.
-    if (k->level) gic_enable_irq(k->intid);
 
     // RW-11 SA-1b: an IRQ-service thread is latency-critical -- its wake should
     // preempt NORMAL work. Promote it to the INTERACTIVE band (ARCH 8.3) so the

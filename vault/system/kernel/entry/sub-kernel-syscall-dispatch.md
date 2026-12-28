@@ -25,7 +25,7 @@ design:
   - "docs/VIVARIUM.md"
   - "docs/LINEAGE.md"
 created: 2026-08-03
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -47,7 +47,8 @@ where it answered the flat -1. `kobj_mmio_create`, `kobj_irq_create`, the three
 - EIO: a PCI function that fails its setup -- an undecodable BAR, a malformed
   capability list, a transport that does not reset, an MSI-X table that does
   not read back (M90).
-- ENOMEM: an allocation that fails, a failed control mapping included.
+- ENOMEM: an allocation that fails, a failed control mapping included; for a plain DMA buffer also the
+  devices' own memory, used up or not to be had ([[sub-kernel-devmem]]).
 
 `SYS_SEAT_IMPORT` checks its role first: a Proc that is not the seat service
 answers EACCES, as a missing `CAP_HW_CREATE` does; a handle that is not its
@@ -455,7 +456,10 @@ the clunk -- the clunk frees the Dev-private struct holding the cause.
 **Imperium entry points (2026-09-17).** Dispatch 110 validates and executes
 the trusted-reader console-episode operation; 111 marshals the propagating
 clearance grant, preserving its kernel cap-subset and flag checks. DMA_SEGMENTS
-remains dispatch 112. Haul posting uses the existing WALK_CREATE devsrv branch,
+remains dispatch 112. On a board that keeps memory for its devices it answers -1 for a surface or a GPU's buffer, and
+SYS_DMA_MAP answers SYS_DMA_MAP_PA_SCATTERED for one: no device may be sent there. A caller whose allowance has no registers gets the same answers on any board (`kobj_dma_has_address` decides for both calls). Both ask `kobj_dma_tell` before they
+tell an address ([[sub-kernel-hwcap]]) and answer -T_E_NOMEM when it refuses. The map asks last, behind all that can fail, and then takes its
+mapping back: a call that fails has told nobody anything. Haul posting uses the existing WALK_CREATE devsrv branch,
 not a new syscall; its authorization and bounded reservation live in
 [[sub-kernel-devsrv]].
 
