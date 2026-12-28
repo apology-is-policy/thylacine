@@ -179,7 +179,7 @@ beside a virtio disk is to be measured on QEMU (design, section 8).
 
 `tools/test-card.py` runs both crates' tests on the host: a controller and a card that
 are made up (`model.rs`), with each fault of the design's section 6 at each step.
-`--mutants` plants 174 faults in the driver and the server.
+`--mutants` plants 175 faults in the driver and the server.
 
 ## Provenance
 (generated -- incoming `touched` backlinks, newest first; never hand-written)

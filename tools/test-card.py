@@ -73,7 +73,8 @@ FAULTS = {
     "a_second_start_without_a_reason": (CARD, "                c.held_back = Some(e);\n", "                let _ = e;\n"),
     "a_second_start_after_every_error": (CARD, "Err(e @ (Error::Command { .. } | Error::Card { .. } | Error::Controller(_))) if", "Err(e) if"),
     "a_second_start_after_a_careful_one": (CARD, " if pace == Pace::Best => {\n                c.begin", " => {\n                c.begin"),
-    "the_second_start_writes_too_close": (CARD, "        self.hz = 0;\n", ""),
+    "the_second_start_writes_too_close": (CARD, "        self.hz = 0; // and off from here\n", ""),
+    "writes_too_close_with_the_clock_off": (CARD, "        self.hz = 0; // it is off now\n", ""),
     # One command.
     "the_lines_are_not_waited_for": (CARD, WAIT, "if false {\n            let _ = self.reset_lines();\n"),
     "stuck_lines_stay": (CARD, WAIT, "if self.wait(PRESENT, busy, 0, 100 * MS).is_err() {\n"),

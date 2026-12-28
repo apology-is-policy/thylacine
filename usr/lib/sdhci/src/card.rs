@@ -3,7 +3,8 @@
 // What the BCM2711's controller asks for and others do not mind:
 //   - registers are written 32 bits at a time;
 //   - while the card's clock is slow, a write to one may be lost if the next one comes before the
-//     card's clock has gone round a few times (not for the data port);
+//     card's clock has gone round a few times (not for the data port). Nobody says what holds while
+//     that clock is off, so the same time goes by then;
 //   - it ends a read of several blocks with a CMD12 of its own, asked or not. So it is always asked.
 //
 // Never here: 1.8 V signalling (CMD11), for a card stays in it until its power goes, and the slot's
@@ -436,7 +437,7 @@ impl<R: Regs> Card<R> {
         if self.r.get(VERSION) >> 16 & 0xff < 2 {
             return Err(Error::Unfit("the controller is older than version 3 of the standard"));
         }
-        self.hz = 0;
+        self.hz = 0; // and off from here
         self.put(CLOCK, RESET_ALL);
         self.wait(CLOCK, RESET_ALL, 0, 100 * MS).map_err(|_| Error::Controller("it does not end its reset"))?;
         self.put(CONTROL, POWER_3V3);
@@ -454,6 +455,7 @@ impl<R: Regs> Card<R> {
         let half = if self.input_hz <= hz { 0 } else { self.input_hz.div_ceil(2 * hz) };
         let bits = TIMEOUT_LONGEST | (half & 0xff) << 8 | (half >> 8) << 6;
         let before = self.r.get(CLOCK) & 0x00ff_ffff;
+        self.hz = 0; // it is off now
         self.put(CLOCK, before & !CLOCK_TO_CARD);
         self.put(CLOCK, bits | CLOCK_RUNS);
         self.wait(CLOCK, CLOCK_STABLE, CLOCK_STABLE, 150 * MS).map_err(|_| Error::Controller("its clock does not settle"))?;

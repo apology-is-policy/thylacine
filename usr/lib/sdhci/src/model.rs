@@ -235,11 +235,13 @@ impl Model {
         }
     }
 
-    /// Two writes to registers within two rounds of a slow clock: the first one is lost.
+    /// Two writes to registers within two rounds of a slow clock: the first one is lost. Here also within the 10 us
+    /// that Linux waits when the clock is off, though nobody says that it needs them.
     fn lost(&mut self, at: u32) {
         let hz = self.card_hz();
+        let apart = if hz == 0 { 10_000 } else { 2_000_000_000 / hz as u64 };
         if let Some((when, reg, old)) = self.last_set {
-            if hz != 0 && hz <= 400_000 && reg != 0x20 && at != 0x20 && self.t - when < 2_000_000_000 / hz as u64 {
+            if hz <= 400_000 && reg != 0x20 && at != 0x20 && self.t - when < apart {
                 self.regs[reg as usize / 4] = old;
                 panic!("the write to {reg:#x} is lost: the next one, to {at:#x}, came {} ns later", self.t - when);
             }
