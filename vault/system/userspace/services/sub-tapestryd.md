@@ -3634,7 +3634,7 @@ owns, and it is a deliberate deviation from the source's spread rather than an
 oversight.
 
 **The DECISION lives in `pane.rs`, not here.** `server.rs` is not in this
-crate's lib (the lib is `chords` / `keymap` / `pane` / `skein`), so a rule
+crate's lib (the lib is `chords` / `keymap` / `pane`), so a rule
 decided in `paint_track` would have no host witness at all -- the same trap
 that left `chords.rs`'s four tests dormant for the crate's life. So
 `pane::track_glow` is a pure verdict over scalars, in the shape
@@ -3716,7 +3716,7 @@ vsync, which is a frame model tapestryd deliberately does not have.
 
 **`bars_around` moved here from `server.rs`** and gained its first host
 witnesses in the process: it had lived as an associated fn in the bin for its
-whole life, where tapestryd's lib -- `chords`/`keymap`/`pane`/`skein` -- could
+whole life, where tapestryd's lib -- `chords`/`keymap`/`pane` -- could
 not reach it. `menu_push_allowed` is built on it rather than beside it, and
 its two existing callers (the floor under a cropped client, the heal under a
 dismissed menu) now have witnesses they never had.

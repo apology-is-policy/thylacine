@@ -395,8 +395,11 @@ every kernel test passing. `ci-smp-gate.sh` judges each boot through
 to nobody again and says so: `devices: NAME leaves N KiB behind that a device may still go to` ([[sub-kernel-devmem]]). QEMU's machine has only
 devices that the kernel can stop, so such a line with a program's name means that the kernel took it for
 one it is not. Audit round 51 found the compositor taken so: each window it closed was lost, and a desktop
-had 64 MiB of them. No scenario runs that long, but each closes a window, so `test.sh` and `test-interactive.sh`
-([[sub-substrate-interactive]]) look for the line. The kernel suite makes some under the name `the kernel`; those are not meant.
+had 64 MiB of them. So `test.sh`, `test-interactive.sh` and every wait of a scenario (`lc_never`, [[sub-substrate-interactive]]) look for the line; a scenario that saw it gets
+no second attempt. The kernel suite makes some under the name `the kernel`; those are not meant.
+
+**A program that finds no clock chip fails the verdict (2026-12-28).** `pouch-hello` and `tls-smoke` go on without a date on a board that has no such chip, and say so. QEMU's
+machine has one, so there the same words mean that a program does not see the date.
 
 **A clunk refused on a live session fails the verdict (2026-09-29).** A
 Tclunk that a dying thread cannot send goes to the 9P closer threads, and a

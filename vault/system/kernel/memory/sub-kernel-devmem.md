@@ -65,9 +65,9 @@ address; so may one that died, and the next driver of the same device could get 
 even a living driver's close gives nothing back. What counts is that an address was TOLD (`kobj_dma_tell`, [[sub-kernel-hwcap]]), not who made the buffer:
 until audit round 50 a plain buffer was marked at its birth, and a surface or a GPU's buffer of the same driver went back to the allocator. On a board without a region the same rule holds for
 every buffer whose address goes to a driver whose device the kernel cannot stop (`allowance_outlived`,
-[[sub-kernel-allowance]]). A program with buffers and no registers counts as one, but not for a surface or a GPU's buffer: the compositor
-is such a program, and lictor, whose device goes there, is asked when it imports one. (Between rounds 50 and 51 the compositor's surfaces were counted, and
-a desktop had 64 MiB of them in its whole life.) 64 MiB of them, and then such drivers are told no more. The bound is over what is in use as well, for what is in use can only be
+[[sub-kernel-allowance]]). A program with buffers and no registers counts as one. The compositor is such a program, and it is not told at all where a surface or
+a GPU's buffer lies (`kobj_dma_has_address`); lictor, whose device goes there, is told when it has imported one. (Between rounds 50 and 51 the compositor was told, and
+a desktop had 64 MiB of surfaces in its whole life.) 64 MiB of them, and then such drivers are told no more. The bound is over what is in use as well, for what is in use can only be
 lost later.
 
 **The line on the console** has the first program's name and the sum of what was left; when others have left some too it
@@ -126,11 +126,11 @@ board has a driver.
 
 `devmem.small_from_below_frames_from_above` works on a region that is made up, so it runs everywhere, as do
 `devmem.a_device_may_outlive_its_driver`, `devmem.its_pages_go_to_nobody_again` (three kinds of buffer, told to nobody, to a driver that can be stopped, to one that cannot, and to one
-without registers), `devmem.a_map_that_fails_tells_nobody`,
+without registers), `devmem.who_learns_where_a_surface_lies`, `devmem.lost_under_the_name_of_who_was_told`, `devmem.a_map_that_fails_tells_nobody`,
 `devmem.only_so_much_is_told`, `devmem.no_room_is_no_buffer`, `devmem.says_who_and_how_much` and, with a virtio input device,
 `devmem.registers_that_go_stop_their_device`.
 `tools/test.sh` and `tools/test-interactive.sh` fail when the line on the console names a program, for on QEMU's machine nobody loses a buffer.
-`devmem.a_buffer_is_given_once`, `devmem.is_not_cached_in_a_program` and `devmem.a_surface_has_no_address_there` need a board with a region and
+`devmem.a_buffer_is_given_once` and `devmem.is_not_cached_in_a_program` need a board with a region and
 are skipped by name elsewhere; `tools/board-boots.py` has four such boards.
 
 ## Provenance

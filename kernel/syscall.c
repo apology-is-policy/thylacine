@@ -998,10 +998,8 @@ s64 sys_dma_map_for_proc(struct Proc *p, u64 hraw, u64 vaddr, u64 prot_raw) {
     if (!kd)                               { handle_put(&hh); return -1; }
     if (kd->magic != KOBJ_DMA_MAGIC)       { handle_put(&hh); return -1; }
 
-    // Whether the answer is an address. A skein has several. A surface or a GPU's buffer where
-    // devices have a part of the memory to themselves lies anywhere, and a device that is sent
-    // there may end up elsewhere.
-    const bool tells = kd->nblk == 1 && (kd->uncached || !devmem_rules());
+    // Whether the answer is an address. A skein has several.
+    const bool tells = kd->nblk == 1 && kobj_dma_has_address(kd, p);
 
     // The mapping can outlive the handle, so it has a claim of its own (retain.h).
     struct retain_hold *hold;
@@ -1071,11 +1069,9 @@ s64 sys_dma_map_for_proc(struct Proc *p, u64 hraw, u64 vaddr, u64 prot_raw) {
     // WHO REACHES THIS ARM, stated correctly because this is the one place a
     // reader looks it up. Plain SYS_DMA_CREATE is always nblk == 1, so NO
     // virtio driver (net, blk, input, gpu, every ring) can reach it -- their
-    // contract is untouched. tapestryd's weaves AND its GPU BOs both DO reach
-    // it, since both subtypes scatter above SKEIN_BLOCK; every one of its map
-    // sites routes through map_dma, which is the sole place that knows this
-    // value. (Note "every ring" was listed as unreachable for one commit --
-    // wring_mint mints via t_dma_create_gpu_bo, not plain DMA.)
+    // contract is untouched. tapestryd's weaves and GPU BOs all do, whatever
+    // their size, for it has no registers (kobj_dma_has_address); it maps them in
+    // one place, map_in_window, which takes this answer for a mapping.
     if (!tells) {
         handle_put(&hh);
         return SYS_DMA_MAP_PA_SCATTERED;
@@ -1126,11 +1122,12 @@ static bool sys_validate_user_buf(u64 buf_va, u64 len);
 // Failure cases: no/corrupt Proc; missing CAP_HW_CREATE; bad handle (range,
 // kind, missing RIGHT_MAP); corrupted object; count > max_entries; the user
 // buffer failing the range check or the copy-out faulting; a surface or a
-// GPU's buffer where devices have a part of the memory to themselves. And
-// -T_E_NOMEM when no more addresses may be told (kobj_dma_tell).
+// GPU's buffer that has no address for this caller (kobj_dma_has_address). And
+// -T_E_NOMEM when no more addresses may be told (kobj_dma_tell). A copy that
+// faults has marked the buffer: some of the list may be out by then.
 // Visible to the tests so they can drive the REFUSAL legs directly.
-// The guest exercises only the success path (tapestryd reads a weave's list
-// on every mint), so refuse-vs-truncate, the rights gate and the buffer
+// The guest exercises only the success path (lictor reads the list of every
+// weave it imports), so refuse-vs-truncate, the rights gate and the buffer
 // bound would otherwise be reachable from no test at all -- and
 // refuse-vs-truncate is the leg whose failure is SILENT (a partial backing
 // attached as a whole one).
@@ -1152,8 +1149,7 @@ s64 sys_dma_segments_for_proc(struct Proc *p, u64 hraw, u64 buf_va, u64 max_entr
     struct KObj_DMA *kd = (struct KObj_DMA *)hh.obj;
     if (!kd)                               { handle_put(&hh); return -1; }
     if (kd->magic != KOBJ_DMA_MAGIC)       { handle_put(&hh); return -1; }
-    // No device is to be sent to it (sys_dma_map_for_proc).
-    if (devmem_rules() && !kd->uncached)   { handle_put(&hh); return -1; }
+    if (!kobj_dma_has_address(kd, p))      { handle_put(&hh); return -1; }
 
     u32 n = kd->nblk;
     if (n == 0 || n > KOBJ_DMA_MAX_BLOCKS) { handle_put(&hh); return -1; }

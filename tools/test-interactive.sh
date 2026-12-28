@@ -471,6 +471,7 @@ run_one_scenario() {
     echo "==> scenario: $name (up to $attempts attempt(s))"
     passed=0
     skipped=0
+    local final=0
     for attempt in $(seq 1 "$attempts"); do
         : > "$transcript"
         : > "$steps"
@@ -504,14 +505,16 @@ run_one_scenario() {
             LS_CI_STEPS="$steps" script -q -e -c "expect -f '$scen'" "$transcript" < /dev/null >/dev/null 2>&1
         fi
         rc=$?
-        # As tools/test.sh has it: no program loses a buffer to a device of QEMU's machine. The desktop
-        # would go on until the 64 MiB are gone, and no scenario is that long.
+        # As tools/test.sh has it: no program loses a buffer to a device of QEMU's machine. lib.exp's lc_never
+        # looks for the same line, but only while the scenario waits for something.
         local lost
         lost="$(grep -aE 'devices: .+ leaves? [0-9]+ KiB behind' "$transcript" | grep -av 'devices: the kernel leaves ' || true)"
         if [[ $rc -eq 0 && -n "$lost" ]]; then
             echo "FAIL: a program's buffers were taken for ones that a device may still go to: $(head -n 1 <<<"$lost" | tr -d '\r')" | tee -a "$steps" >&2
             rc=1
         fi
+        # When it is said depends on when the next program is reaped, so another attempt may not show it.
+        [[ -n "$lost" ]] && final=1
         att_dur=$((SECONDS - att_t0))
         # The accel that ACTUALLY booted, read out of the artifact rather than
         # taken from our own environment. 14 scenarios set THYLACINE_ACCEL=hvf
@@ -556,6 +559,10 @@ run_one_scenario() {
         # same image refuses it every time, so a retry only burns a boot.
         if grep -qa "^IMAGE:" "$steps" 2>/dev/null; then
             echo "    not retrying: this image cannot run the scenario, and every attempt would say so" >&2
+            break
+        fi
+        if [[ $final -eq 1 ]]; then
+            echo "    not retrying: a buffer that is lost is a fault of the kernel, whenever it is said" >&2
             break
         fi
         [[ $attempt -lt $attempts ]] && echo "    retrying (an unexplained early exit -- see the preserved evidence; a retry is NOT a diagnosis)..." >&2

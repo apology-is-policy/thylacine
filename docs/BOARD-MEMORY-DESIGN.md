@@ -606,13 +606,15 @@ only reads shows or plays what somebody else has put there. Nothing reaches this
   that this program may drive*, or not. It can when the program's
   allowance names something and all of it is virtio slots and PCI functions. It cannot when there is one other window among
   them, and also when the allowance has buffers and no registers at all: then somebody else's device goes there, as for a
-  request that is handed to the firmware through another program. Not so for a surface or a GPU's buffer: another program's device comes
-  to those by the import of the seat alone (`SYS_SEAT_IMPORT`), and that program is asked for itself. The compositor is such a one. Without this
-  exception every window it closed was lost, and after 64 MiB no desktop of QEMU's machine opened another (round 51). Every buffer of the region is marked so, whoever asks. (My first
+  request that is handed to the firmware through another program. Every buffer of the region is marked so, whoever asks. (My first
   form marked a plain buffer when it was made. The review found the two ways around it: a surface or a GPU's buffer of such a driver,
   and a buffer that somebody else had made.)
-- The mark, the bytes it takes from the bound and the look whether it is there are one step under one lock, and a call that fails has marked nothing:
-  `SYS_DMA_MAP` maps first and tells last.
+- **A surface or a GPU's buffer has no address for a program without registers**, on any board: `SYS_DMA_MAP` maps it and does not say where it lies,
+  `SYS_DMA_SEGMENTS` refuses. The compositor is such a program. Another program's device goes to its surfaces, by the import of the
+  seat (`SYS_SEAT_IMPORT`), and that program is told for itself. The compositor used to be told, and never used it: every window it closed
+  was lost then, and after 64 MiB no desktop of QEMU's machine opened another (round 51).
+- The mark, the bytes it takes from the bound and the look whether it is there are one step under one lock. `SYS_DMA_MAP` maps first and tells last, so
+  one that fails has marked nothing. `SYS_DMA_SEGMENTS` marks before it copies, for a copy that breaks off may have told a part.
 - A buffer whose address nobody was told goes back, since no device can know of it. In the region that is so for the last piece of
   either side; any other is lost as well, for there is no list of holes.
 - **Buffers of the second sort are set aside** once their last user is gone, as they are and not zeroed, whether the maker has died, has

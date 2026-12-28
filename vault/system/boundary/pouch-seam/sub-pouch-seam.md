@@ -537,7 +537,7 @@ per-call errno approximation built on top of it.
   this one claims the two provers whose new legs pin mechanisms described
   here, and `pouch-hello.c`, not the directory. (That one's clock leg takes the wall clock of a machine without
   a clock chip for what it is, the time since the start: ARCH 22.6. A Raspberry Pi has none, and until 2026-12-28 the
-  probe wanted a date after 2020 and ended the start of our first real board.) joey matches each prover on a LEG CENSUS
+  probe wanted a date after 2020 and ended the start of an emulated one.) joey matches each prover on a LEG CENSUS
   (`<name>: legs=a,b,c: exit 0`), not on `exit 0` alone, so a stale binary
   — the bake traps that skip a populate — cannot pass for a new one. The
   strings live in ONE header, `usr/pouch-hello/pouch-census.h`, read by

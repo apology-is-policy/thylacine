@@ -104,10 +104,11 @@ enum {
     //
     // An address is told once and for good. A driver whose device the kernel may be
     // unable to stop (an allowance with anything but virtio slots and PCI functions in
-    // it) has the pages of any buffer whose address it was told until the machine starts
-    // anew, on every board. So has one without any registers, but for a weave and a GPU
-    // BO: another program's device goes to those by SYS_SEAT_IMPORT alone, and that
-    // program is asked for itself. Where no part of the memory is kept for devices,
+    // it, or with no registers at all) has the pages of any buffer whose address it was
+    // told until the machine starts anew, on every board. A weave or a GPU BO has no
+    // address for a program without registers: SYS_DMA_MAP maps it and answers
+    // SYS_DMA_MAP_PA_SCATTERED, SYS_DMA_SEGMENTS -1. Another program's device goes to it by
+    // SYS_SEAT_IMPORT, and that one is told. Where no part of the memory is kept for devices,
     // 64 MiB may go this way; after that such a driver is told no address: SYS_DMA_MAP
     // answers -T_E_NOMEM and has mapped nothing, and so does SYS_DMA_SEGMENTS. A buffer in
     // several pieces has no one address to tell, so that one is still mapped

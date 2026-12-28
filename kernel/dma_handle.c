@@ -391,8 +391,12 @@ static u64 dma_bytes(const struct KObj_DMA *k) {
     return k->uncached ? k->size : pages * PAGE_SIZE;
 }
 
+bool kobj_dma_has_address(const struct KObj_DMA *k, struct Proc *to) {
+    return !(k->weave || k->gpu_bo) || (!devmem_rules() && !allowance_without_registers(to));
+}
+
 bool kobj_dma_tell(struct KObj_DMA *k, struct Proc *to) {
-    if (!k->uncached && !allowance_outlived(to, k->weave || k->gpu_bo)) return true;
+    if (!k->uncached && !allowance_outlived(to)) return true;
     // The region is a bound by itself.
     const enum devmem_mark m = devmem_mark(&k->aside, k->uncached ? 0 : dma_bytes(k));
     // Read by whoever drops the last reference, and the caller has one.

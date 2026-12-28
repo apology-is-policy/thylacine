@@ -874,7 +874,7 @@ void test_skein_one_block_resolves_throughout(void) {
 // Driven on kproc, which holds CAP_ALL: the capability gate passes and the
 // REFUSAL legs are what these actually measure. Where devices have a part of the memory to
 // themselves every list of a weave is refused, and these would say nothing
-// (devmem.a_surface_has_no_address_there has that one).
+// (devmem.who_learns_where_a_surface_lies has that one).
 void test_dma_segments_refuses_rather_than_truncates(void) {
     if (!test_requires(!devmem_rules(), "thylacine.anywhere", 0, false, "this board's devices reach a part of its memory")) return;
     struct Proc *me = kproc();
@@ -925,8 +925,8 @@ void test_dma_segments_refuses_rather_than_truncates(void) {
 // which during the kernel suite is kproc, and giving kproc a mapped user
 // buffer to copy into is more fixture than this leg is worth.
 //
-// The success path is covered elsewhere, and load-bearingly: tapestryd calls
-// t_dma_segments on EVERY weave and BO mint, and `scanout direct 0 slot 0` in
+// The success path is covered elsewhere, and load-bearingly: lictor calls
+// t_dma_segments on every weave and BO that it imports, and `scanout direct 0 slot 0` in
 // the boot log is downstream of a correct list -- a truncated or empty one
 // produces a black or torn scanout, which the G-4 console gate fails on.
 // So the split is: the guest boot proves the success path, and these prove the

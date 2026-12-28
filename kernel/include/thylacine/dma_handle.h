@@ -231,6 +231,12 @@ struct KObj_DMA *kobj_dma_create(size_t size, int *err);
 struct Proc;
 struct KObj_DMA *kobj_dma_create_for(struct Proc *maker, size_t size, int *err);
 
+// Whether `k` has an address for `to` at all. A plain buffer has. A surface or a GPU's buffer has none where
+// devices have a part of the memory to themselves, for there it lies anywhere, and a device that is sent to it may
+// end up elsewhere. And none for a program without any registers: another program's device goes to it, by
+// SYS_SEAT_IMPORT, and that program is told for itself.
+bool kobj_dma_has_address(const struct KObj_DMA *k, struct Proc *to);
+
 // Asked before `to` learns where any of `k` lies, by every call that tells it. From then on a device
 // may go there, and when the kernel may be unable to stop that device (always for the devices' own memory,
 // elsewhere by allowance_outlived) the pages go to nobody again once `k` ends, of whatever kind it is.

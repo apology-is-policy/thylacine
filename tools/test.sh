@@ -523,6 +523,12 @@ case "$result" in
             echo "$lost" >&2
             exit 1
         fi
+        # QEMU's machine has a clock chip. A program that finds none there does not see the date.
+        if grep -aqE '^(pouch-hello|tls-smoke): .*(no clock chip|no date on this machine)' "$LOG_FILE"; then
+            echo "==> FAIL: a program takes this machine for one without a clock chip." >&2
+            grep -aE '^(pouch-hello|tls-smoke): .*(no clock chip|no date on this machine)' "$LOG_FILE" >&2 || true
+            exit 1
+        fi
         # A close's unlock that never reached a live server: the open keeps its
         # locks until its last reference clunks the fid.
         if grep -aq '9p: close: unlock of fid' "$LOG_FILE"; then
