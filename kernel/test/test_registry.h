@@ -2040,6 +2040,7 @@ void test_irqfwd_collapses_concurrent_fires(void);
 void test_irqfwd_second_waiter_refused(void);
 void test_irqfwd_detached_dispatch(void);
 void test_irqfwd_level_mask_ack(void);
+void test_irqfwd_level_line_opens_over_nothing(void);
 void test_irqfwd_wait_timeout(void);
 void test_irqfwd_line_as_the_tree_says(void);
 void test_virtio_pci_init_called(void);

@@ -38,8 +38,13 @@ The timer's interrupt that `irqfwd_init` reserves is `timer_intid()` since 2026-
 ## Poll answers for the handle (2026-12-25, `dec-2026-12-25-pollable-waits`)
 
 `kobj_irq_poll` is the KOBJ_IRQ arm of `poll`: POLLIN while a WAIT would return at once. It takes no
-count, unmasks no line and asks for `RIGHT_SIGNAL`, as WAIT does (`poll_scan_one`). A level line that
-fired stays masked until the next WAIT, so a driver polls, acknowledges the device, WAITs and polls.
+count and asks for `RIGHT_SIGNAL`, as WAIT does (`poll_scan_one`). A level line that fired stays masked
+until somebody looks for the next one and finds nothing counted, a WAIT or a poll (`irq_open_locked`,
+since 2026-12-28). So a driver may poll, WAIT and acknowledge the device in any order, and no fire is
+lost or comes twice for one cause. Before, only a WAIT opened the line, and it did so over a count as
+well: a driver that polled lost a fire that came between that and the WAIT's taking of the count, and
+one that fired just before a WAIT fired again. An exhaustive model of the four orders says so (Astra
+found the second; no line of a device was a level here until 2026-12-28).
 
 `kobj_irq_wake` is the one way to wake what waits on the object: its one WAIT (`rendez`) and its one
 poll call (`poll_list`). The dispatch calls it in the interrupt handler, while its pin
@@ -144,13 +149,14 @@ second waiter was refused". Two different meanings sharing one return type is
 the hazard; the saturation keeps them disjoint.
 
 **Waiting.** Claim the single waiter slot under the lock, refusing if taken.
-For a **level** line, re-arm it — unmask the number at the controller — now, on
-entry: the arrival hook masked it on the last fire, the driver has since
-acknowledged the device (deasserting the line) and returned to wait, so a
-still-asserted line (a fresh completion) re-triggers at once and an acknowledged
-one stays quiet. The unmask is lock-free and sits outside the wait lock; it can
-only *cause* an arrival, and an arrival does its counting under the lock that the
-sleep's condition also re-checks, so no wake is lost (see [[inv-i9]]). Promote
+For a **level** line with nothing counted, re-arm it — unmask the number at the
+controller — now, in the same hold of the lock: the arrival hook masked it on the
+last fire, the driver has since acknowledged the device (deasserting the line) and
+returned to wait, so a still-asserted line (a fresh completion) re-triggers at once
+and an acknowledged one stays quiet. With a count there the line stays masked: the
+device may still ask for what was counted. The unmask can only *cause* an arrival,
+and an arrival does its counting under the lock that the sleep's condition also
+re-checks, so no wake is lost (see [[inv-i9]]). Promote
 the thread to the interactive scheduling band — a thread servicing an interrupt
 should preempt ordinary work, and without it the wake could sit behind a
 compute-bound peer for a full scheduling slice. Then sleep on the condition that
@@ -237,8 +243,8 @@ is incremented under the lock before the wake, and the waiter's condition is
 evaluated under the same lock, so an arrival cannot slip between the waiter
 deciding to sleep and sleeping. The read-and-zero after waking closes the
 symmetric window on the other side. The level re-arm preserves this: the unmask
-sits outside the lock but can only *cause* an arrival, and that arrival counts
-under the lock the condition re-checks — so the added mask/unmask cannot lose a
+is made under the lock, over a count of zero, and can only *cause* an arrival,
+which counts under the same lock — so the added mask/unmask cannot lose a
 wake. For a level line the read-and-zero window is additionally quiet, because
 the line stays masked from the waking arrival until the next wait re-arms it.
 

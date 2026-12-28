@@ -372,6 +372,15 @@ void kobj_irq_wake(struct KObj_IRQ *k) {
     poll_waiter_list_wake(&k->poll_list);
 }
 
+// Lets a level line through again that the dispatch masked at its last fire: for whoever is about
+// to wait for the next one, WAIT or poll. Under k->rendez.lock, where the dispatch masks and
+// counts, and only with nothing counted. With a count there the device may still ask for what it
+// is, and would fire once more for the same cause. A WAIT that found one leaves the line masked, so
+// a driver that polls next opens it there: otherwise nothing ever would.
+static void irq_open_locked(struct KObj_IRQ *k) {
+    if (k->level && k->pending_count == 0) (void)gic_enable_irq(k->intid);
+}
+
 // The sample and the hook share one hold of the lock every change is made under,
 // so a fire is either seen here or walks a list the hook is on (I-9). The lock
 // order rendez.lock -> list -> the poller's own rendez has no way back: nothing
@@ -385,6 +394,7 @@ short kobj_irq_poll(struct KObj_IRQ *k, short events, struct poll_waiter *pw) {
     short ready = k->pci ? pci_irq_ready_locked(k, pw)
                          : (short)(k->pending_count ? POLLIN : 0);
     if (pw && !poll_waiter_list_register_sole(&k->poll_list, pw)) ready |= POLLERR;
+    if (!k->pci) irq_open_locked(k);
     spin_unlock_irqrestore(&k->rendez.lock, s);
 
     // As in WAIT: the thread that serves an interrupt is latency-critical.
@@ -419,18 +429,14 @@ u32 kobj_irq_wait_timed(struct KObj_IRQ *k, u64 timeout_ns) {
         return KOBJ_IRQ_WAIT_BUSY;
     }
     k->waiting = true;
+    // F-A1: the driver has acked the device (deasserting the line) since the
+    // dispatch masked it, and re-entered here. If a new completion arrived while
+    // masked the still-high level re-triggers at once (no loss), otherwise the
+    // deasserted line stays quiet. I-9 holds: the unmask can only CAUSE a
+    // dispatch, which counts under this lock, and tsleep's cond re-checks the
+    // count under it, so no wakeup is lost. EDGE lines are never masked.
+    irq_open_locked(k);
     spin_unlock_irqrestore(&k->rendez.lock, s);
-
-    // F-A1: re-arm a LEVEL line before sleeping. kobj_irq_dispatch masked it on
-    // the last fire; the driver has since acked the device (deasserting the
-    // line) and re-entered here. gic_enable_irq is a lock-free write-1-to-set to
-    // ISENABLER; if a new completion arrived while masked the still-high level
-    // re-triggers at once (no loss), otherwise the deasserted line stays quiet.
-    // I-9 holds: the unmask can only CAUSE a dispatch (which increments
-    // pending_count under rendez.lock), and tsleep's cond re-checks
-    // pending_count under the same lock, so no wakeup is lost. EDGE lines are
-    // never masked, so the branch is skipped for them.
-    if (k->level) gic_enable_irq(k->intid);
 
     // RW-11 SA-1b: an IRQ-service thread is latency-critical -- its wake should
     // preempt NORMAL work. Promote it to the INTERACTIVE band (ARCH 8.3) so the

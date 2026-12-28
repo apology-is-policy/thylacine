@@ -3485,6 +3485,8 @@ struct test_case g_tests[] = {
     { "irqfwd.second_waiter_refused",  test_irqfwd_second_waiter_refused,  false, NULL },
     { "irqfwd.detached_dispatch", test_irqfwd_detached_dispatch, false, NULL },
     { "irqfwd.level_mask_ack",         test_irqfwd_level_mask_ack,         false, NULL },
+    { "irqfwd.level_line_opens_over_nothing",
+                                       test_irqfwd_level_line_opens_over_nothing, false, NULL },
     { "irqfwd.wait_timeout",           test_irqfwd_wait_timeout,           false, NULL },
     { "irqfwd.line_as_the_tree_says",  test_irqfwd_line_as_the_tree_says,  false, NULL },
     { "virtio_pci.init_called",        test_virtio_pci_init_called,        false, NULL },

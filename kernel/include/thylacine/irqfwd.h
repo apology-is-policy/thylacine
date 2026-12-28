@@ -62,7 +62,8 @@ struct KObj_IRQ {
     int           ref;          // refcount (kobj_irq_create starts at 1)
     struct PciIrq *pci;          // NULL for raw IRQ, immutable PCI source kind
     bool          level;        // F-A1: DTB-derived trigger. true = level (mask
-                                //   on dispatch, unmask on re-wait); false = edge
+                                //   on dispatch, unmask by the next WAIT or poll
+                                //   that finds nothing counted); false = edge
                                 //   (the no-mask fast path). Immutable post-create,
                                 //   published before gic_attach -> read lock-free.
     struct Rendez rendez;       // single-waiter; lock guards the fields below
@@ -142,7 +143,9 @@ u32 kobj_irq_wait_timed(struct KObj_IRQ *k, u64 timeout_ns);
 void kobj_irq_wake(struct KObj_IRQ *k);
 
 // The KOBJ_IRQ arm of poll (ARCHITECTURE 23.3): POLLIN while a WAIT would return
-// an interrupt at once. Takes no count and no ticket, and arms nothing. POLLERR
+// an interrupt at once. Takes no count and no ticket, and arms no PCI source; a
+// level line of its own GIC interrupt it lets through when nothing is counted, as
+// WAIT does, so a driver may poll, WAIT and ack the device in any order. POLLERR
 // for a faulted PCI endpoint, POLLHUP for a revoked one, and POLLERR as well
 // when another poll call is on the handle.
 short kobj_irq_poll(struct KObj_IRQ *k, short events, struct poll_waiter *pw);

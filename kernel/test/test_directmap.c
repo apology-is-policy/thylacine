@@ -178,6 +178,10 @@ void test_directmap_two_cpus_map_at_once(void) {
             wrong += !translates(g_maps.va[me][i], false, &par) || (par & PAR_PA) != gic_dist_pa() + me * PAGE_SIZE;
         }
     TEST_EXPECT_EQ(wrong, 0u, "one has the other's registers at its place");
+    void *const *const va = &g_maps.va[0][0];
+    for (u32 i = 0; i < 2u * MAPS; i++)
+        for (u32 j = 0; j < i; j++) wrong += va[i] == va[j];
+    TEST_EXPECT_EQ(wrong, 0u, "one place was given twice");
 }
 
 static paddr_t image_end(void) {
