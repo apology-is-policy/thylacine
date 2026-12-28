@@ -1,0 +1,298 @@
+// A firmware that is made up behind the real channel, and a Warden that is. What is said, what is written and when it ended is
+// one list: its order is what the tests are about.
+
+use crate::*;
+use std::{collections::VecDeque, format, string::String, vec, vec::Vec};
+
+const PAGE: u32 = 0xc3f0_0000;
+const EMPTY: u32 = 1 << 30;
+
+fn good(hz: u32) -> [u32; 26] {
+    let done = 1 << 31;
+    [
+        104, done, 0x30001, 8, done | 8, 12, 1, 0x30047, 8, done | 8, 12, hz, 0x30043, 20, done | 20, 0, 1, 0, 0, 0, 0x30041, 8, done | 8, 0, 0, 0,
+    ]
+}
+
+/// Answers by the number of the question; the last one stands for all behind it. None is silence.
+struct Firmware {
+    answers: Vec<Option<[u32; 26]>>,
+    asked: usize,
+    page: Vec<u32>,
+    from: VecDeque<u32>,
+    now: u64,
+}
+
+fn firmware(answers: Vec<Option<[u32; 26]>>) -> Channel<Firmware> {
+    Channel::new(Firmware { answers, asked: 0, page: vec![0; 1024], from: VecDeque::new(), now: 0 }, PAGE, 1024).unwrap()
+}
+
+impl Mail for Firmware {
+    fn get(&mut self, at: u32) -> u32 {
+        match at {
+            0x00 => self.from.pop_front().unwrap_or(0),
+            0x18 => if self.from.is_empty() { EMPTY } else { 1 },
+            0x38 => 0,
+            _ => panic!("a register that is none: {at:#x}"),
+        }
+    }
+    fn set(&mut self, at: u32, value: u32) {
+        assert_eq!((at, value), (0x20, PAGE | 8));
+        assert_eq!(self.page[..26], QUERY, "the question");
+        let n = self.asked.min(self.answers.len() - 1);
+        self.asked += 1;
+        if let Some(answer) = self.answers[n] {
+            self.page[..26].copy_from_slice(&answer);
+            self.from.push_back(value);
+        }
+    }
+    fn load(&mut self, word: usize) -> u32 {
+        self.page[word]
+    }
+    fn store(&mut self, word: usize, value: u32) {
+        self.page[word] = value;
+    }
+    fn handed_over(&mut self) {}
+    fn taken_back(&mut self) {}
+    fn now(&mut self) -> u64 {
+        self.now
+    }
+    fn pause(&mut self, ns: u64) {
+        self.now += ns;
+    }
+}
+
+#[derive(Default)]
+struct Warden {
+    now: u64,
+    /// When the Warden asks, and when it is gone.
+    asks: VecDeque<u64>,
+    gone: Option<u64>,
+    /// Which write it does not take.
+    deaf: &'static str,
+    /// Wakes for nothing before each wait's end.
+    early: u32,
+    done: Vec<String>,
+}
+
+impl Warden {
+    fn takes(&mut self, what: &'static str) -> bool {
+        self.done.push(what.into());
+        self.deaf != what
+    }
+    /// Without the sentences.
+    fn acts(&self) -> Vec<&str> {
+        self.done.iter().map(|d| d.as_str()).filter(|d| !d.starts_with(':')).collect()
+    }
+    fn said(&self) -> Vec<&str> {
+        self.done.iter().filter_map(|d| d.strip_prefix(':')).collect()
+    }
+}
+
+impl World for Warden {
+    fn now(&mut self) -> u64 {
+        self.now
+    }
+    fn wait(&mut self, until: u64) -> Event {
+        assert!(until > self.now && until - self.now <= SECOND, "a wait of a second at most");
+        assert!(self.now < 1_000 * SECOND, "it goes on for ever");
+        let asks = self.asks.front().copied().filter(|at| *at <= until);
+        if let Some(at) = self.gone.filter(|at| *at <= until && asks.is_none_or(|a| *at < a)) {
+            self.now = self.now.max(at);
+            return Event::Gone;
+        }
+        if let Some(at) = asks {
+            self.asks.pop_front();
+            self.now = self.now.max(at);
+            return Event::Asked;
+        }
+        if self.early > 0 {
+            self.early -= 1;
+            self.now += 1;
+        } else {
+            self.now = until;
+        }
+        Event::Time
+    }
+    fn record(&mut self, bytes: &[u8; 16]) -> bool {
+        assert_eq!(bytes, b"EMC1\0\0\x34\xfe\0\x3b\x58\x08\xe4\x0c\0\0");
+        self.takes("record")
+    }
+    fn ready(&mut self) -> bool {
+        self.takes("READY")
+    }
+    fn same(&mut self) -> bool {
+        self.takes("SAME")
+    }
+    fn take_back(&mut self) {
+        self.done.push("back".into());
+    }
+    fn say(&mut self, what: fmt::Arguments) {
+        self.done.push(format!(":{what}"));
+    }
+}
+
+fn run(task: Task, answers: Vec<Option<[u32; 26]>>, mut w: Warden) -> (bool, Warden) {
+    let good = own(task, &mut firmware(answers), &mut w);
+    (good, w)
+}
+
+fn high() -> [u32; 26] {
+    let mut a = good(100_000_000);
+    a[24] = 1;
+    a
+}
+
+#[test]
+fn the_word_behind_the_grant() {
+    assert_eq!(task(&[Some("ask-only")]), Some(Task::AskOnly));
+    assert_eq!(task(&[Some("record=3")]), Some(Task::Record));
+    for bad in [&[][..], &[None], &[Some("")], &[Some("record")], &[Some("record=4")], &[Some("ask-only "), None], &[Some("ask-only"), Some("record=3")]] {
+        assert_eq!(task(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn where_the_firmware_finds_a_page() {
+    let soc = [0xc0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0];
+    let at = |p: &[u8], pa| for_the_firmware(p, pa, 4096);
+    assert_eq!(at(&soc, 0), Some(0xc000_0000));
+    assert_eq!(at(&soc, 0x3f0_0000), Some(0xc3f0_0000));
+    assert_eq!(at(&soc, 0x3fff_f000), Some(0xffff_f000));
+    assert_eq!(at(&soc, 0x3fff_f001), None, "its end is behind the first GiB");
+    assert_eq!(at(&soc, 0x4000_0000), None);
+    assert_eq!(at(&soc, u64::MAX), None);
+    assert_eq!(at(&soc[..12], 0), None);
+    assert_eq!(at(&[&soc[..], &soc[..4]].concat(), 0), None, "half a row behind a whole one: this is no such list");
+    assert_eq!(at(&[], 0), None);
+    assert_eq!(for_the_firmware(&soc, 0, 0), None);
+    // Two rows, the second for memory above 4 GiB.
+    let mut two = soc.to_vec();
+    two.extend([0x10, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0x10, 0, 0, 0]);
+    assert_eq!(at(&two, 0x1_0000_2000), Some(0x1000_2000));
+    assert_eq!((at(&two, 0x1_0fff_f000), at(&two, 0x1_0fff_f800)), (Some(0x1fff_f000), None), "it ends with its row, wherever that is");
+    assert_eq!(at(&two, 0x3f0_0000), Some(0xc3f0_0000));
+    // A row whose own end is beyond what the firmware's address can say.
+    let far = [0xf0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0];
+    assert_eq!(at(&far, 0x0fff_f000), Some(0xffff_f000));
+    assert_eq!(at(&far, 0x1000_0000), None);
+}
+
+#[test]
+fn a_good_slot_is_vouched_for_and_asked_again() {
+    let w = Warden { asks: [SECOND / 2, 3 * SECOND].into(), gone: Some(5 * SECOND), ..Warden::default() };
+    let (good_end, w) = run(Task::Record, vec![Some(good(99_997_560))], w);
+    assert!(good_end);
+    assert_eq!(w.acts(), ["record", "READY", "SAME", "SAME"]);
+    assert_eq!(w.said(), ["the clock's state: 00030001 answered 80000008: 0000000c 00000001", "its measured rate: 00030047 answered 80000008: 0000000c 05f5d778",
+        "the selector's pin: 00030043 answered 80000014: 00000000 00000001 00000000 00000000 00000000", "its level: 00030041 answered 80000008: 00000000 00000000"]);
+}
+
+#[test]
+fn a_slot_that_is_not_good_gets_no_record() {
+    let mut inverted = good(100_000_000);
+    inverted[17] = 1;
+    for answer in [high(), inverted, good(70_999_999), good(140_000_001), good(200_000_000)] {
+        let (good_end, w) = run(Task::Record, vec![Some(answer)], Warden::default());
+        assert!(!good_end);
+        assert_eq!(w.acts(), ["back"]);
+        assert_eq!(w.done[0], "back", "its word first and the sentences behind it");
+        assert_eq!(w.said().len(), 5);
+        assert_eq!(w.said()[4], UNVERIFIED);
+    }
+    for hz in [71_000_000, 140_000_000] {
+        let (_, w) = run(Task::Record, vec![Some(good(hz))], Warden { gone: Some(1), ..Warden::default() });
+        assert_eq!(w.acts(), ["record", "READY"], "{hz}");
+    }
+}
+
+#[test]
+fn a_firmware_without_an_answer() {
+    for task in [Task::Record, Task::AskOnly] {
+        let (good_end, w) = run(task, vec![None], Warden::default());
+        assert!(!good_end);
+        assert_eq!(w.acts(), ["back"]);
+        assert_eq!(w.done[0], "back");
+        assert_eq!(w.said(), [format!("the firmware gives no answer that can be read: Silent. {UNVERIFIED}")]);
+    }
+}
+
+#[test]
+fn a_later_answer_that_does_not_fit_ends_it() {
+    let mut off = good(100_000_000);
+    off[6] = 0;
+    for later in [Some(high()), Some(good(200_000_000)), Some(off), None] {
+        // Asked by the clock, at the third question.
+        let ok = Some(good(100_000_000));
+        let (good_end, w) = run(Task::Record, vec![ok, ok, later], Warden::default());
+        assert!(!good_end);
+        assert_eq!(w.acts(), ["record", "READY", "back"]);
+        assert_eq!(w.now, 2 * SECOND);
+        let back = w.done.iter().position(|d| d == "back").unwrap();
+        assert_eq!(w.done[back - 1], "READY", "nothing is said before the word is taken back");
+        assert!(w.done[back + 1..].iter().all(|d| d.starts_with(':')) && w.done.len() > back + 2, "the reason stands behind it");
+        assert_eq!(*w.said().last().unwrap(), "the slot is not what it was, so the card's server has to end");
+        // And by the Warden: no SAME for it.
+        let (good_end, w) = run(Task::Record, vec![ok, later], Warden { asks: [SECOND / 4].into(), ..Warden::default() });
+        assert!(!good_end);
+        assert_eq!((w.acts(), w.now), (vec!["record", "READY", "back"], SECOND / 4));
+    }
+}
+
+#[test]
+fn a_rate_that_moves_between_the_bounds_is_the_same() {
+    let rates = [100_000_000, 71_000_000, 140_000_000, 99_997_560].map(|hz| Some(good(hz)));
+    let (good_end, w) = run(Task::Record, rates.to_vec(), Warden { gone: Some(9 * SECOND), ..Warden::default() });
+    assert!(good_end);
+    assert_eq!(w.acts(), ["record", "READY"]);
+}
+
+#[test]
+fn a_warden_that_takes_nothing() {
+    for (deaf, acts, good) in [("record", vec!["record", "back"], false), ("READY", vec!["record", "READY", "back"], false), ("SAME", vec!["record", "READY", "SAME"], true)] {
+        let w = Warden { deaf, asks: [5].into(), gone: Some(9 * SECOND), ..Warden::default() };
+        let (good_end, w) = run(Task::Record, vec![Some(super::tests::good(100_000_000))], w);
+        assert_eq!((good_end, w.acts()), (good, acts), "{deaf}");
+        assert!(w.now < SECOND, "{deaf}");
+    }
+}
+
+#[test]
+fn a_wait_that_ends_too_early_is_no_second() {
+    let bad = Some(high());
+    let ok = Some(good(100_000_000));
+    let (_, w) = run(Task::Record, vec![ok, bad], Warden { early: 7, ..Warden::default() });
+    assert_eq!(w.now, SECOND);
+}
+
+#[test]
+fn looking_for_a_minute_vouches_for_nothing() {
+    let mut answers = vec![Some(good(100_000_000)); 10];
+    answers.push(Some(good(99_999_000)));
+    answers.push(Some(good(100_000_900)));
+    let mut other = high();
+    other[11] = 100_000_500;
+    answers.push(Some(other));
+    let (good_end, w) = run(Task::AskOnly, answers, Warden { early: 3, ..Warden::default() });
+    assert!(good_end);
+    assert_eq!(w.acts(), ["READY"]);
+    assert_eq!(w.now, 59 * SECOND);
+    let said = w.said();
+    assert_eq!(said.len(), 11);
+    assert_eq!(said[4], "a card would be started with this");
+    assert_eq!(said[7], "its measured rate: 00030047 answered 80000008: 0000000c 05f5e2f4", "the rate of that answer, not of the first");
+    assert_eq!((said[5], said[9]), ("answer 13 is another one:", "its level: 00030041 answered 80000008: 00000000 00000001"));
+    assert_eq!(said[10], "60 answers in 59 s; the rate was between 99999000 and 100000900 Hz");
+    let ready = w.done.iter().position(|d| d == "READY").unwrap();
+    assert_eq!(ready, 5, "ready with the first answers said, good or bad");
+
+    let (good_end, w) = run(Task::AskOnly, vec![Some(high())], Warden::default());
+    assert!(good_end, "an answer that nobody can use is what it is there to say");
+    assert_eq!((w.acts(), w.said()[4]), (vec!["READY"], "a card would not be started with this"));
+
+    let (good_end, w) = run(Task::AskOnly, vec![Some(high()), None], Warden::default());
+    assert!(!good_end);
+    assert_eq!(*w.said().last().unwrap(), "after 1 answers there is none that can be read: Silent");
+    let (good_end, w) = run(Task::AskOnly, vec![Some(high())], Warden { deaf: "READY", ..Warden::default() });
+    assert_eq!((good_end, w.now), (false, 0));
+}

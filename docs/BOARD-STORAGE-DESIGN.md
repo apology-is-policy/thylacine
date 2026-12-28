@@ -233,6 +233,10 @@ It says nothing of buttons, for none of them is known to take the slot's power a
 It asks Astra's four questions in one text, by `usr/lib/vcmail`: one at a time, one second for an answer, and after a question without a good answer the page is the firmware's
 and nothing is asked any more. A good answer goes to the Warden as one record of 16 bytes over a pipe that it was born with (`EMC1`, the controller's address, U,
 3300), then the end of the file, then READY. It lives on as long as the server does. It is not started again; when it is gone, the server is stopped.
+It is `/bin/board-owner` (`usr/board-owner`), with one word behind its grant: `ask-only` for the first start of the unit, which says the answers of a minute and
+has nothing to vouch with, or `record=3`. It asks again each second, and at once for a `?` on its stdin, which it answers with `SAME`: so the Warden's last look
+is an answer that is newer than the look, and not only a process that is still there (with Astra, 1264 to 1270). The end of its stdout takes its word back, before
+any sentence: a console can make who writes to it wait.
 
 **The Warden's half** is Astra's: the shutdown keeper first, then the owner, then the server. One deadline covers the owner's two pipes: the record, its end, READY, and an owner that
 still lives. The server has a time of its own after that (its start alone may take 8.5 s), and the owner is looked at all through it and once more before joey

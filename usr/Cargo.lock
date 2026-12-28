@@ -137,6 +137,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "board-owner"
+version = "0.1.0"
+dependencies = [
+ "emc1",
+ "libdriver",
+ "libthyla-rs",
+ "vcmail",
+]
+
+[[package]]
 name = "burrow-torture"
 version = "0.1.0"
 dependencies = [
@@ -587,6 +597,10 @@ dependencies = [
  "subtle",
  "zeroize",
 ]
+
+[[package]]
+name = "emc1"
+version = "0.1.0"
 
 [[package]]
 name = "exec-probe"
@@ -2372,6 +2386,7 @@ version = "0.1.0"
 name = "warden"
 version = "0.1.0"
 dependencies = [
+ "emc1",
  "libdriver",
  "libthyla-rs",
 ]

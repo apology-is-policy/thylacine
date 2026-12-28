@@ -1,0 +1,202 @@
+// What the board's owner does with the firmware's answers (docs/BOARD-STORAGE-DESIGN.md section 11). No system call here.
+//
+// Its word for the slot is good as long as it lives: the voltage and the clock that it was told once are asked for again, and
+// the first answer that does not fit ends it. The Warden ends the card's server then. So the word is taken back first and
+// explained afterwards, for a console can make who writes to it wait.
+
+#![no_std]
+
+#[cfg(test)]
+extern crate std;
+#[cfg(test)]
+mod tests;
+
+use core::fmt;
+use emc1::{Observation, SlotState, CONTROLLER, PROFILE, QUERY, SIZE};
+use vcmail::{Channel, Mail};
+
+const SECOND: u64 = 1_000_000_000;
+/// How often it asks when it only looks.
+const LOOKS: u32 = 60;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Task {
+    /// It says what the firmware answers, for a minute, and has no way to vouch for anything.
+    AskOnly,
+    /// It vouches for the slot over descriptor 3, and lives as long as that holds.
+    Record,
+}
+
+/// The one word behind the grant.
+pub fn task(words: &[Option<&str>]) -> Option<Task> {
+    match words {
+        [Some("ask-only")] => Some(Task::AskOnly),
+        [Some("record=3")] => Some(Task::Record),
+        _ => None,
+    }
+}
+
+/// Where the firmware finds `len` bytes that lie at `pa` for the CPU: the `dma-ranges` of `soc`, whose addresses have one cell,
+/// below a root with two, and one cell of size.
+pub fn for_the_firmware(dma_ranges: &[u8], pa: u64, len: u64) -> Option<u32> {
+    if dma_ranges.is_empty() || dma_ranges.len() % 16 != 0 || len == 0 {
+        return None;
+    }
+    let cell = |row: &[u8], at: usize| u32::from_be_bytes([row[at], row[at + 1], row[at + 2], row[at + 3]]);
+    dma_ranges.chunks_exact(16).find_map(|row| {
+        let (theirs, ours, size) = (cell(row, 0), (cell(row, 4) as u64) << 32 | cell(row, 8) as u64, cell(row, 12) as u64);
+        let into = pa.checked_sub(ours)?;
+        if into.checked_add(len)? > size || theirs as u64 + into + len > 1 << 32 {
+            return None;
+        }
+        Some(theirs + into as u32)
+    })
+}
+
+/// What ends a wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    Time,
+    /// The Warden wants to know now.
+    Asked,
+    /// The Warden is gone.
+    Gone,
+}
+
+pub trait World {
+    fn now(&mut self) -> u64;
+    /// Until then at most.
+    fn wait(&mut self, until: u64) -> Event;
+    /// The record, whole, and then the end of its pipe. Nothing of it is written twice.
+    fn record(&mut self, bytes: &[u8; SIZE]) -> bool;
+    fn ready(&mut self) -> bool;
+    fn same(&mut self) -> bool;
+    /// The end of stdout, which takes the word for the slot back. Never waits.
+    fn take_back(&mut self);
+    fn say(&mut self, what: fmt::Arguments);
+}
+
+/// Four tags, each with where its answer begins in the text and how many words it has.
+const TAGS: [(&str, usize, usize); 4] =
+    [("the clock's state", 2, 2), ("its measured rate", 7, 2), ("the selector's pin", 12, 5), ("its level", 20, 2)];
+
+struct Words<'a>(&'a [u32]);
+
+impl fmt::Display for Words<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.0.iter().try_for_each(|w| write!(f, " {w:08x}"))
+    }
+}
+
+/// The answer as it came, the parts that nobody can use too.
+fn tell(w: &mut impl World, text: &[u32; QUERY.len()]) {
+    for (what, at, n) in TAGS {
+        w.say(format_args!("{what}: {:08x} answered {:08x}:{}", text[at], text[at + 2], Words(&text[at + 3..at + 3 + n])));
+    }
+}
+
+/// Why nothing is vouched for. The sentence is the one that the design names.
+const UNVERIFIED: &str = "SD signalling or card reset state unverified. Card boot disabled.";
+
+fn ask<M: Mail>(mail: &mut Channel<M>) -> Result<[u32; QUERY.len()], vcmail::Error> {
+    let mut text = QUERY;
+    mail.ask(&mut text).map(|()| text)
+}
+
+/// The record that this answer allows. That the slot is at 3.3 V, and has been since the card was reset, and that the clock keeps
+/// between the pair's bounds, are the two things that no answer says: the board's profile stands for them (section 11).
+fn vouch(text: &[u32]) -> Option<[u8; SIZE]> {
+    Observation::from_reply(text)?.record(CONTROLLER as u64, SlotState::ResetAndSettled3v3, Some(PROFILE))
+}
+
+/// Runs to its end. False when something was wrong.
+pub fn own<M: Mail, W: World>(task: Task, mail: &mut Channel<M>, w: &mut W) -> bool {
+    let text = match ask(mail) {
+        Ok(text) => text,
+        Err(e) => {
+            w.take_back();
+            w.say(format_args!("the firmware gives no answer that can be read: {e:?}. {UNVERIFIED}"));
+            return false;
+        }
+    };
+    match task {
+        Task::AskOnly => look(text, mail, w),
+        Task::Record => hold(text, mail, w),
+    }
+}
+
+fn look<M: Mail, W: World>(first: [u32; QUERY.len()], mail: &mut Channel<M>, w: &mut W) -> bool {
+    /// Where the measured rate stands: the one word that differs from second to second on a good board.
+    const RATE: usize = 11;
+    tell(w, &first);
+    w.say(format_args!("a card would{} be started with this", if vouch(&first).is_some() { "" } else { " not" }));
+    if !w.ready() {
+        return false;
+    }
+    let (mut before, mut least, mut most, mut looks) = (first, first[RATE], first[RATE], 1);
+    let mut next = w.now();
+    while looks < LOOKS {
+        next += SECOND;
+        // Nobody asks and nobody is waited for: there is no input here.
+        while w.now() < next {
+            w.wait(next);
+        }
+        let mut text = match ask(mail) {
+            Ok(text) => text,
+            Err(e) => {
+                w.say(format_args!("after {looks} answers there is none that can be read: {e:?}"));
+                return false;
+            }
+        };
+        looks += 1;
+        (least, most) = (least.min(text[RATE]), most.max(text[RATE]));
+        let rate = core::mem::replace(&mut text[RATE], before[RATE]);
+        if text != before {
+            before = text;
+            text[RATE] = rate;
+            w.say(format_args!("answer {looks} is another one:"));
+            tell(w, &text);
+        }
+    }
+    w.say(format_args!("{looks} answers in {} s; the rate was between {least} and {most} Hz", LOOKS - 1));
+    true
+}
+
+fn hold<M: Mail, W: World>(first: [u32; QUERY.len()], mail: &mut Channel<M>, w: &mut W) -> bool {
+    let Some(record) = vouch(&first) else {
+        w.take_back();
+        tell(w, &first);
+        w.say(format_args!("{UNVERIFIED}"));
+        return false;
+    };
+    tell(w, &first);
+    if !w.record(&record) || !w.ready() {
+        w.take_back();
+        w.say(format_args!("the record is not taken. {UNVERIFIED}"));
+        return false;
+    }
+    let mut next = w.now() + SECOND;
+    loop {
+        let event = w.wait(next);
+        if event == Event::Gone {
+            return true;
+        }
+        if event == Event::Time && w.now() < next {
+            continue;
+        }
+        next = w.now() + SECOND;
+        let answer = ask(mail);
+        if !answer.as_ref().is_ok_and(|text| vouch(text) == Some(record)) {
+            w.take_back();
+            match answer {
+                Ok(text) => tell(w, &text),
+                Err(e) => w.say(format_args!("the firmware gives no answer that can be read: {e:?}")),
+            }
+            w.say(format_args!("the slot is not what it was, so the card's server has to end"));
+            return false;
+        }
+        if event == Event::Asked && !w.same() {
+            return true;
+        }
+    }
+}

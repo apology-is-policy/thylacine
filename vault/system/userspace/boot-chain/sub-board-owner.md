@@ -1,0 +1,101 @@
+---
+id: sub-board-owner
+type: sub
+title: "The board's owner — who vouches for the SD card's slot"
+parent: moc-userspace-boot-chain
+code:
+  - usr/board-owner/src/main.rs
+  - usr/board-owner/src/lib.rs
+  - usr/board-owner/src/tests.rs
+  - usr/lib/vcmail/src/lib.rs
+  - usr/lib/vcmail/src/tests.rs
+  - tools/test-board-owner.py
+  - tools/test-mailbox.py
+audit: hard
+guarded-by: [inv-i34, inv-i15]
+validated-by: [prose]
+locks: []
+hazards: []
+abis: []
+design: ["docs/BOARD-STORAGE-DESIGN.md section 11"]
+created: 2026-12-28
+updated: 2026-12-28
+---
+## Purpose
+
+On the uConsole nobody but the firmware can say at which voltage the card's slot runs and how fast its controller is clocked.
+`/bin/board-owner` asks it, and the card's driver ([[sub-cardfs]]) starts only on its word (vote 44). It was not started on a machine yet.
+
+## Contract
+
+[[sub-warden]] starts it with the mailbox's page, 4 KiB for devices, and one word behind the grant.
+
+- `record=3`: it asks once and says the four answers. When they are good it writes the 16 bytes of [[sub-emc1]] to descriptor 3, closes
+  that, and says `READY`. It asks again each second, and at once for a `?` on stdin, which a good answer turns into `SAME`.
+- `ask-only`: it says the answers of a minute, those that are not good too, and vouches for nothing. This is the first start of the unit.
+
+**Its word holds as long as its stdout is open.** An answer that does not fit, or none, closes stdout before a sentence goes to the
+console, since the console can make who writes to it wait. Then it ends, and nothing starts it again. The end of its stdin
+means that the Warden is gone, and it goes too.
+
+## Mechanism
+
+`usr/lib/vcmail` is the channel: one question at a time in a page that both sides reach, one second for an answer and one last look at
+its end. After a question without a good answer the page is the firmware's for good, and nothing is asked any more
+(`Error::Lost`). Where the firmware finds the page comes from the tree's `dma-ranges` for `soc` (`for_the_firmware`), and without
+that property, or with another number of cells, the program ends: there is no address to fall back on.
+
+`usr/board-owner/src/lib.rs` makes no system call. `own` asks, then `look` or `hold` runs over a trait that is the Warden in a guest and a list
+of what happened in the tests. From `serve` on nothing is allocated and each page is there (`memory::have_own`): the machine's disks live no
+longer than this program.
+
+## Data structures
+
+`QUERY`, 26 words with four tags, copied for each question; the answer comes back over it. `Channel` holds the registers, the page, the page's
+address for the firmware and `lost`. The record is 16 bytes ([[sub-emc1]]). Nothing else is kept between two questions but the record that was given.
+
+## Concurrency
+
+One thread. It waits in `poll` on its stdin for a second at most. The page is touched by one side at a time: `handed_over` is a write barrier before the
+register that starts the question, `taken_back` a read barrier after the one that ends it.
+
+## Invariants enforced
+
+- [[inv-i15]]: the mailbox's page comes from the node that the Warden bound, and the page's address for the firmware from `dma-ranges`.
+- [[inv-i34]]: its grant is the mailbox and 4 KiB for devices. It has no window on the card's controller, so it cannot touch the card whatever the firmware says.
+
+## Error paths
+
+| What | What happens |
+|---|---|
+| no answer, a refusal, an answer of another length | the word is taken back, a sentence, exit |
+| an answer that does not fit | the same, with the four answers as they came |
+| the record or READY is not taken | the same |
+| `SAME` is not taken, or stdin ends | it ends without a sentence: the Warden is gone |
+| the tree names no address, or the memory is not there | a sentence, before anything was asked or vouched for |
+
+## Performance
+
+One question a second. How long the unit's firmware takes for one is not measured, and the program spins meanwhile. A question that is
+not answered costs a second of one CPU, once, for the program ends with it.
+
+## Prosecution
+
+Look for a way to a record without a whole good answer; for a sentence before stdout is closed; for a `SAME` whose question began before
+its `?` was taken; for a page that is used again after `Error::Lost`; for anything allocated behind `have_own`.
+
+## Seams
+
+None.
+
+## Caveats
+
+That a selector stands at 3.3 V says nothing of the card behind it, and a sample of the clock is no bound. `vouch` passes both to
+[[sub-emc1]] as given, because the profile of the board stands for them; section 11 names the reason for the clock's bounds as open. A
+firmware that changes the clock between two questions is found late.
+
+## Provenance
+
+`tools/test-board-owner.py --mutants`: 10 tests over the real channel and the real record, 41 planted faults.
+`tools/test-mailbox.py --mutants`: the channel, 35 faults. QEMU's firmware does not know the measured rate and the selector, so in a guest
+the owner has to refuse.
