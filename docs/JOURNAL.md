@@ -23,6 +23,22 @@ needed the operator.
 
 ---
 
+## 2026-12-28 -- aux: the line that `cat` did not show
+
+The operator walked the first disk image of the Mac app and wrote: `cat /mnt/mac/snarf` shows nothing, and longer text lacks its last line. The clipboard was innocent; `cat` of any file without a line break at its end did the same, and had since the prompt was first drawn. The bytes were printed. The prompt then begins with a carriage return and erases from there.
+
+**The cure is an old one**, blanks up to the edge and a carriage return, and it was not finished when it first worked. An independent review (P0 0, P1 0, P2 2, P3 8) found what I had not looked at:
+
+- In a tile of Halcyon the blanks were text. Every such line had an empty row under it, and a copy of it would have had the blanks. They are cells that nobody wrote now.
+- Halcyon as the console's own screen has no right edge. There every command left a line of blanks. Nothing is written there now.
+- My new test in the tile was wrong, and would have been red at its first run. I had not run it: the machine was another agent's, and I had said so, but a test that has not run is no witness.
+
+A second review (P0 0, P1 0, P2 4, P3 10, most of it on work that has not landed) found that one of the cures had brought the first fault back in another place: the report of a job that is done, `[1]+ Done`, was written behind the blanks and nothing was erased after them, so in a tile it was the rest of the line above. It has an erase of its own now. What a note's handler writes without a line break was erased by the prompt that follows; it is not any more.
+
+**Tests that could not see it.** Twelve planted faults in the shell were all green at first: the runner built the library without the feature that holds the prompt loop, so the faults were in code that was not there. With it all were seen, but one: an erase written into a file. The test had looked for it behind a carriage return, which a file never gets. In the guests, two scenarios were red for reasons of their own: one expected the old bytes, and `ls-last-line` typed before the outer shell had the console back, then took a line that the compositor wrote to the same console for the shell's, and wanted two carriage returns before a job's report where the cure writes one. It was replayed against three recorded consoles before it ran again. And `ls-halcyon` was red with the old programs too: it looks for "no such file or namespace entry" in the whole transcript, and since the shell writes its errors to the console in both cases the boot's own tests put it there.
+
+**What stays lost** is written in the dossier: a terminal that reports no width, a width that is wrong, a scroll region that a program left behind, an escape sequence that it did not finish.
+
 ## 2026-12-28 -- leda and Astra: the kernel's half of the first board is on main
 
 **What is on `main` now**: a kernel that takes a uConsole's device tree and nothing else for the truth, starts its processors without PSCI, reaches its interrupt controller, its serial line and its random numbers, keeps memory for devices that see 1 GiB only, and gives no buffer to anybody else while a device may still write to it. With it come the SD card's driver and the half of its server that speaks 9P, as libraries that no program uses yet. **The board itself has started none of it.** What ran, ran on QEMU's machines and in host programs.
