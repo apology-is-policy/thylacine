@@ -1,0 +1,27 @@
+// The map of a board's memory, filled from its device tree and from where the loader
+// put things.
+
+#ifndef THYLACINE_MM_RAMTREE_H
+#define THYLACINE_MM_RAMTREE_H
+
+#include "rammap.h"
+
+struct ram_boot {
+    struct ram_range image;         // the kernel with its BSS, whole pages
+    paddr_t tree;                   // the firmware's blob
+    u64 tree_size;
+    paddr_t reach;                  // no RAM at or above it is used
+};
+
+// What a board says that cannot be: `who`, at start + size, `why`.
+struct ram_fault {
+    const char *who, *why;
+    u64 start, size;
+};
+
+// Banks, the limits, all that firmware keeps, and what was loaded. False when the tree
+// contradicts itself or something was loaded over something: the boot must not go on
+// then, and *f says why. Things that the tree names and we do not know are passed over.
+bool ram_from_tree(struct ram_map *m, const struct ram_boot *b, struct ram_fault *f);
+
+#endif // THYLACINE_MM_RAMTREE_H

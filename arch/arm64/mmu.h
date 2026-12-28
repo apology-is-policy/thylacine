@@ -21,6 +21,7 @@
 #include <thylacine/types.h>
 
 struct AddrSpace;             // <thylacine/addrspace.h>: the user tree's owner (B-1a' audit F1)
+struct ram_map;               // mm/rammap.h
 
 // ---------------------------------------------------------------------------
 // MAIR_EL1 attribute encodings.
@@ -124,15 +125,12 @@ struct AddrSpace;             // <thylacine/addrspace.h>: the user tree's owner 
 #define PTE_KERN_RW_BLOCK \
     (PTE_VALID | PTE_TYPE_BLOCK | PTE_AF | PTE_SH_INNER | \
      PTE_ATTR_IDX(MAIR_IDX_NORMAL_WB) | PTE_AP_RW_EL1 | PTE_UXN | PTE_PXN)
-//   2 MiB block form of PTE_KERN_RW (used for bulk RAM identity mapping).
+//   Block form of PTE_KERN_RW, 2 MiB or 1 GiB.
 
 #define PTE_KERN_RO_BLOCK \
     (PTE_VALID | PTE_TYPE_BLOCK | PTE_AF | PTE_SH_INNER | \
      PTE_ATTR_IDX(MAIR_IDX_NORMAL_WB) | PTE_AP_RO_EL1 | PTE_UXN | PTE_PXN)
-//   (P3-Bb-hardening: 2 MiB block, R + XN. Used in direct map for the
-//   kernel image's 2 MiB block alongside per-page perms in
-//   l3_directmap_kernel — defends against direct-map-write-to-.text
-//   speculative attacks.)
+//   (R + XN.)
 
 #define PTE_DEVICE_RW_BLOCK \
     (PTE_VALID | PTE_TYPE_BLOCK | PTE_AF | PTE_SH_NONE | \
@@ -158,10 +156,8 @@ struct AddrSpace;             // <thylacine/addrspace.h>: the user tree's owner 
 // The vmalloc range (0xFFFF_8000_0000_0000) holds page-grain MMIO
 // mappings discovered at runtime from the DTB.
 //
-// At v1.0 P3-Bb the direct map covers physical RAM up to 8 GiB (PA
-// 1 GiB → 9 GiB; PA < 1 GiB is conventionally MMIO on QEMU virt and is
-// excluded). This is sufficient for QEMU virt's 2 GiB default and
-// Pi 5's 8 GiB. Larger configurations need the bump extended.
+// The direct map covers the RAM in use less what firmware lets nobody map, and no
+// other address (directmap.h).
 // =============================================================================
 
 #define VMALLOC_BASE  0xFFFF800000000000ull
@@ -182,6 +178,10 @@ struct AddrSpace;             // <thylacine/addrspace.h>: the user tree's owner 
 // layer reject; mmu_install_user_pte enforces (vaddr >> 47) == 0 per-page
 // as defense-in-depth (R10 F158 close; R12-vaddr extends to VMA layer).
 #define USER_VA_TOP   (1ull << 47)
+
+// Builds the direct map of `ram` and holds what its tables take of it. Boot CPU, once,
+// after mmu_map_mmio has been used and before anything goes through pa_to_kva.
+void mmu_map_ram(struct ram_map *ram);
 
 // Map a device-region MMIO range into the vmalloc area. Returns a kernel
 // VA that the caller can pass to MMIO accessors (mmio_w32 etc.). The
@@ -246,14 +246,6 @@ void mmu_enable(u64 slide);
 //
 // Idempotent within a CPU; the SCTLR.M OR-in is harmless when set.
 void mmu_program_this_cpu(void);
-
-#ifdef KERNEL_TESTS
-// Inspect a PTE for W^X compliance. Returns true iff the PTE is writable
-// AND executable at EITHER EL (PXN clear for EL1, or UXN clear for EL0) --
-// the forbidden combination (I-12). Every leaf encoder in mmu.c asks it before
-// a table can hold the value, and extincts on a yes.
-bool pte_violates_wxe(u64 pte);
-#endif // KERNEL_TESTS
 
 #if defined(THYLACINE_FAULT_TEST_wxe_install_kernel) || \
     defined(THYLACINE_FAULT_TEST_wxe_install_block) || \

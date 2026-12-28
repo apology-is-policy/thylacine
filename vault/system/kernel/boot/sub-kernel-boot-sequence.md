@@ -20,7 +20,7 @@ abis: [abi-boot-banner]
 design:
   - "docs/TOOLING.md section 10"
 created: 2026-08-02
-updated: 2026-12-27
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -106,6 +106,13 @@ behaviour, and exec init.
   test build, which would die under failed probe execs instead. The pool
   never returns to unseeded ([[sub-kernel-content]]), so the check holds for
   every exec after it.
+- **The firmware's seeds wiped after their last reader and before the first
+  program** (2026-12-28). `kaslr_init` and the CSPRNG's two boot collections read
+  `/chosen`'s seeds; the second of those is the strong reseed above. Right after
+  its check `dtb_wipe_seeds` ([[sub-kernel-dtb]]) takes them out of the tree that
+  `/hw` shows. Earlier, the pool would be missing them; behind the suite, whose
+  probes are programs, they would have been readable ([[inv-i16]]). A tree in
+  which it cannot be done stops the boot.
 - **The idle thread before the suite**, because tests block, and a blocking
   thread with nothing else runnable needs somewhere to go.
 - **Console receive and the manager thread after the scheduler**, because the
@@ -449,6 +456,18 @@ would extinct before the provoker, builds that variant with `--config default
 `THYLACINE_NO_RNG=1`, and test-fault.sh requires the refusal's body with the
 suite's first line, `  tests:`, absent -- a refusal printed once the suite
 had started came too late.
+
+**The board's memory is laid out before the banner's line on it (2026-12-28).**
+`phys_discover` fills the map from the device tree ([[sub-kernel-mm-phys]]) right before
+`mem:`, once the console has its place. A board that contradicts itself ends there, with a
+line that says who lies where and why that cannot be, then `EXTINCTION: this board's
+memory cannot be laid out`. The `mem:` line gives all RAM and the first bank's address, as
+before for a board with one; with more, a `bank:` line each follows, and one more line when
+not all of it is used.
+
+**Fault variant append (2026-12-28).** `seeds_left` has the wipe of the seeds
+find no tree that was read, so it says that nothing was wiped. The boot must stop there, again with
+`  tests:` absent: it is the one check that the answer of `dtb_wipe_seeds` is acted on.
 
 **Fault variant append (2026-10-27).** `extinction_mmu_off` encodes a W+X kernel
 page at the top of `build_page_tables`, with stage 1 still off, so its

@@ -6,17 +6,23 @@ title: "The device tree — where the hardware view comes from"
 code:
   - lib/dtb.c
   - tools/test-pci-msi-dtb.py
+  - tools/test-dtb-seeds.py
+  - tools/host-tests/dtb-seeds.c
+  - tools/test-board-tree.py
+  - tools/host-tests/board-tree.c
+  - tools/host-tests/dtb/uconsole-cm4.dts
+  - tools/host-tests/dtb/qemu-virt.dts
   - kernel/include/thylacine/dtb.h
   - kernel/test/test_dtb.c
 audit: hard
-guarded-by: [inv-i15]
+guarded-by: [inv-i15, inv-i16]
 validated-by: [prose, gate-smp]
 locks: []
 abis: []
 design:
   - "docs/ARCHITECTURE.md section 5"
 created: 2026-08-02
-updated: 2026-12-25
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -33,7 +39,8 @@ having it compiled in, with two argued exceptions the invariant names.
 ## Contract
 
 Initialized once from the physical address the bootloader passed, before anything
-else in boot. Every accessor is read-only, returns a boolean or a sentinel for
+else in boot. Every accessor is read-only (the one writer is the wipe of the
+seeds, below), returns a boolean or a sentinel for
 absent, and never faults on a tree that lacks what was asked for — a missing
 property is an ordinary answer, not an error, because the same kernel binary must
 boot on machines that differ.
@@ -50,22 +57,63 @@ the access width; the structure block is only guaranteed four-byte aligned. Clan
 was observed fusing two adjacent four-byte reads into one eight-byte load, which
 faults. The `volatile` is what prevents the fusion. This is the second place in
 the boot path where a correct compiler optimization is wrong because the machine
-is not the one being modelled.
+is not the one being modelled. Since 2026-12-28 the file is also built with
+`-mstrict-align`: the newer readers put a cell together from bytes, and clang had
+joined those loads just the same.
 
-**The walker is a token loop**, and the entry points are built on it in two
-distinct styles, for a reason that was learned the hard way.
+**One whole tree, or none.** `dtb_init` looks at the whole blob once, and every
+other function stands on that. The header has to be on eight bytes, of version 17
+or readable as such, at most 2 MiB long (the boot protocol's bound); both blocks
+lie inside the blob, behind the header and apart from each other; the header's
+table of reserved memory ends before another block begins, for zeros of theirs are
+no end of this table. The structure block has one root and at offset 0, which is
+what `DTB_NODE_ROOT` says; every name ends and every value lies in its block; a
+node's properties come before its children; no node is deeper than sixteen; and the
+end token is the block's last word. A tree with `FDT_NOP`s in front of its root is
+refused although the specification allows it: libfdt cannot read it either.
+`dtb_health` keeps the reason, since a stop this early has no console to say it on.
 
-The simple style tracks "am I inside the node I want" with a flag and reads the
-property when it appears. It works for nodes matched by *name* — memory, chosen,
-the power-management node — because the name arrives at the node's opening token,
-before any property.
+**One place turns a `reg` into an address.** `dtb_node_reg` takes the widths from
+the node's parent (2 and 1 where it gives none), picks the tuple, and carries the
+address up through the `ranges` of every parent. It has three answers. `OK`. `NONE`:
+there is no such tuple, it is empty, or it is no CPU address (PCI's three cells, a
+CPU's number). `BAD`: the tree says something and contradicts itself, or the CPU
+cannot reach the bus: no `ranges`, a length that is not whole, a range that wraps,
+unlike widths under an identity, a parent whose addresses are not the CPU's. A
+window that touches a tuple must hold all of it and be the only one that does; two
+windows that share a byte would be two answers for it. All other lookups by kind
+(`dtb_get_compat_reg_n`, `dtb_for_each_compat_reg`, the MSI frames) are callers, and
+they pass over a node that is not on, or lies under one that is not: a board names
+devices that nobody may touch. `dtb_next_compat` gives the disabled ones too, for
+the kernel's list of what it keeps to itself.
 
-The other style cannot use a flag, because **property order within a node is not
-guaranteed**. A node's `compatible` property may appear *after* its `reg`, and it
-does for the console on the reference platform. So node-matching lookups keep a
-per-depth accumulator stack, collect both the match and the payload wherever they
-appear, and emit at the node's closing token. The comment records the earlier
-single-flag version as the bug this replaced.
+**`status` has three answers** (`dtb_node_state`, over the node and all its parents): on,
+off (one of them says "disabled", once), and other, for "reserved", "fail", a word nobody
+knows or two of them. What we use has to be on. What keeps us away from something is void
+only when it is off. Until 2026-12-28 there were two answers, and a child of
+`/reserved-memory` with `status` twice was memory to give out.
+
+**Memory, and what firmware keeps of it.** `dtb_memory_reg` numbers the banks: all
+tuples of all nodes at the root with `device_type` "memory", the empty ones
+passed over, and says of each whether its node is on. The RAM of one that is not is
+somebody else's (QEMU shows the secure world's so), and still no place for a device. One that contradicts itself ends the list with `BAD`, not with a
+shorter list. `dtb_memreserve` reads the header's table, `dtb_next_reserved` the
+children of every `/reserved-memory` that are not off; one without registers asks for room somewhere
+and names no place; `placed` tells it from one whose registers cannot be read.
+`dtb_next_release` gives the words that start the CPUs which wait in firmware's code, of
+disabled CPUs too. `dtb_chosen_initrd` gives the place of the initial file system: two
+addresses of one or two cells, both in one `/chosen` and once, or `BAD`; half a pair is not
+"no file system". [[sub-kernel-mm-phys]] makes the map of memory from all of this.
+
+**The walker is a token loop**, and nearly all lookups go through two functions
+above it: `dtb_next_node` gives the nodes in the tree's order, and `node_prop` one
+property of one node, with a third answer for a property that is there twice. So
+**the order of the properties within a node does not matter** to them; it is not
+guaranteed, and a node's `compatible` does come after its `reg` for the console on
+the reference platform. The list of the CPUs still collects what it finds of a node
+on a stack by depth and answers at the node's closing token, and the
+power-management node is found with a flag, which is enough for a node known by
+its name.
 
 One lookup of this kind answers with an interrupt: `dtb_get_compat_spi` gives the
 number and the trigger of a device's first line from its `interrupts`, the three
@@ -73,17 +121,36 @@ cells of the interrupt controller's binding. It answers only for a shared
 interrupt inside the architecture's range, and writes nothing when it refuses.
 The clock chip's alarm uses it ([[sub-kernel-timer]]).
 
-**Depth is capped**, and exceeding it degrades to not-found rather than
-misbehaving: the stack index advances unconditionally but every access is guarded,
-so a node nested deeper than the cap is simply never matched, and a parent's
-accumulators are not disturbed by descending past it.
-
 **Relocation to a kernel buffer.** The blob is copied to buddy-allocated pages
 once the allocator exists, and the parser switches to reading through the kernel
 direct map. This is what allows the identity map to be retired later in the boot
 sequence. The comment is honest that reading the original through the direct map
 *before* this point empirically fails, and attributes it to cache state inherited
 from the pre-MMU window — an observation, not a proof.
+
+**The firmware's seeds leave the tree before the first program runs.** The
+kernel's slide, its stack cookie and a part of the CSPRNG's first key are
+computed from `/chosen`'s `kaslr-seed` or `rng-seed` by published code
+([[inv-i16]]), and [[sub-kernel-discovery]] shows the tree to every program. So
+`dtb_wipe_seeds`, called once by `boot_main` after the seeds' last reader
+([[sub-kernel-boot-sequence]]), overwrites each property of these two names, in
+any node of the tree, with `FDT_NOP` tokens: header, length and value, as
+libfdt's `fdt_nop_property` does it. It does so in the parser's copy and at the
+same offsets of the firmware's own blob, which stays in reserved RAM. Nothing has
+to remember to hide such a file: no walk finds it. Both seed getters answer 0
+from then on.
+
+It answers false only when the tree was never read or not yet copied, and the boot
+stops then, since programs come next; `tools/test-fault.sh seeds_left` is the
+witness. It needs no checks of its own, for `dtb_init` has seen the whole tree. (On
+main, before that check came, the wipe has a strict walk of its own.)
+
+**An entry's offset is taken from the token that was found.** `dtb_node_iter` and
+`dtb_node_parent` once took it from where the search for the token began. With
+`FDT_NOP`s in front of an entry the two differ, and the offset named a NOP: the
+entry that follows a wiped property could be listed and walked to but neither
+read nor asked for its size. Firmware writes such trees by itself when it takes
+something out.
 
 **Two PCI memory windows, and the second exists because a device outgrew the
 first.** The host-bridge ranges property encodes an address-space code in its
@@ -132,10 +199,9 @@ delimited by spaces or tabs and never matched as a substring --
 ends the string. Two readers rely on it: the serial SAK posture
 (`thylacine.serial-sak=1`, [[sub-kernel-cons]]) and the kernel tests that need a
 virtio device, which ask whether the launcher declared it
-(`thylacine.virtio-net` and the rest, [[sub-substrate-kernel-suite]]). Unlike
-the boot accessors' `chosen` walk, which takes a node of that name at any depth,
-this reads only the root's child: the serial SAK reader had that rule before it
-moved here, and an authorization token must not be satisfiable by a nested node.
+(`thylacine.virtio-net` and the rest, [[sub-substrate-kernel-suite]]). It reads
+only the root's child, for an authorization token must not be satisfiable by a
+nested node; since 2026-12-28 the boot's own reads of `/chosen` do the same.
 
 ## Data structures
 
@@ -143,29 +209,34 @@ One file-scope record: readiness, the original base, the block offsets and sizes
 taken from the header, and — after relocation — kernel virtual addresses for the
 structure and strings blocks. A single cached CPU count, computed on first ask.
 
-The walker itself is three fields: a cursor, an end, and a depth. The
-accumulator stacks are per-call locals sized to the depth cap.
+The walker itself is three fields: a cursor, an end, and a depth. The stacks by
+depth are per-call locals, and `dtb_init` refuses a tree that is deeper.
 
 ## Concurrency
 
-None by construction. Initialization and relocation both happen on the boot CPU
-before secondaries exist; everything afterwards is read-only. The cached CPU
+None by construction. Initialization, relocation and the wipe of the seeds all
+happen on the boot CPU before secondaries exist; everything afterwards is
+read-only. The cached CPU
 count is written once during that window.
 
 ## Invariants enforced
 
 - **[[inv-i15]]** — every hardware address, interrupt number, CPU identity and
   capability the kernel acts on is derived from the tree by this file.
+- **[[inv-i16]]** — no program can read what the slide was computed from:
+  `dtb_wipe_seeds`.
 
 ## Error paths
 
-Uniformly soft. An absent tree, a bad magic, an unsupported version, a missing
-node, a missing property, a property too short to hold what was asked for — all
-return false or zero, and callers degrade. The boot survives a tree that
-describes less than expected; the banner reports which lookups fell back.
+Soft for what is not there: a missing node, a missing property, a property too
+short to hold what was asked for return false or zero, and callers degrade. The
+boot survives a tree that describes less than expected; the banner reports which
+lookups fell back. An absent tree and one that is not whole make `dtb_init` false,
+and every accessor after it.
 
-The one hard failure is relocation running out of memory, which the sequence
-treats as fatal because the identity map is about to be withdrawn.
+Two failures are hard. Relocation running out of memory is fatal because the
+identity map is about to be withdrawn. A tree whose seeds cannot be wiped is
+fatal because the next thing the boot does is run programs that could read them.
 
 ## Performance
 
@@ -176,17 +247,19 @@ across the relocation.
 
 ## Prosecution
 
-- **Property order independence.** Any new node-matching lookup must accumulate
-  and emit at the closing token, not act on first sight. The flag style is
-  correct only for name matches.
+- **One reader.** A new lookup asks `node_prop` and `dtb_node_reg`; it does not read
+  a `reg` with widths of its own, and does not act on a property before it knows the
+  node. `BAD` is not `NONE`: a caller that treats them alike goes on with a tree
+  that contradicts itself.
+- **The whole check comes first.** No function here bounds the blob's own lengths
+  again. Whatever makes the blob change after `dtb_init` (an overlay, a second tree)
+  owes that check anew.
 - **Alignment.** Every read of blob bytes must go through the four-byte
   `volatile` accessor. A widened or fused access is a fault before the MMU and a
   silent misread of a misaligned field after it.
 - **Bounds on the userspace-facing surface.** The tree-walk accessors are reached
   with an offset that crossed a trust boundary; each must validate before forming
   a pointer, and name scans must be length-bounded.
-- **Cap behaviour.** Exceeding the depth cap must stay a clean not-found. The
-  guards are on every stack access, not on the index advance.
 - **A literal inside a filter is a selection, not a validation.** The address-
   space comparison in the ranges walker looked like a well-formed check against
   a specification value and was actually a choice among several legal ones, with
@@ -196,37 +269,34 @@ across the relocation.
 - **A parameterized walker's comment describes the wrapper, not the walker.**
   When a lookup gains a selector, its own doc comment inherits the pre-parameter
   contract and now describes only one of its callers.
+- **A secret in the tree is a secret in `/hw`.** Whatever else firmware may put
+  there that the kernel keeps to itself has to be wiped by the same function,
+  and a new reader of the seeds has to come before it.
+- **Offsets come from the token.** Any new function that hands out a
+  structure-block offset takes it from the name or the data that the walker
+  returned, never from the cursor before the call.
 - **Relocation ordering.** The copy must happen after the allocator and before
   the identity map is retired, and both halves of that sandwich live in another
   file.
 
 ## Seams
 
-- [[seam-dtb-blob-internally-trusted]] — the parser validates the header's magic
-  and version, and validates caller-supplied offsets, but takes the blob's own
-  internal offsets and lengths at face value.
+None open. [[seam-dtb-blob-internally-trusted]] closed on 2026-12-28.
 
 ## Caveats
 
-**The depth cap's comment says it would panic; it does not.** The stated
-behaviour on an over-deep tree is "we'd panic, not silently corrupt". The safety
-half is right — there is no out-of-bounds access — but the mechanism is a silent
-degradation to not-found. Arguably the better behaviour of the two; the comment
-simply describes a different one.
+**A node of a kind answers alone.** `dtb_get_compat_reg_n` asks the first enabled
+node of the kind; when its registers are `BAD` it is false, and a second node of the
+same kind is not tried.
 
-**The two userspace-facing accessors validate different things.** The property
-accessor checks that the name offset lies within the strings block and that the
-name is terminated inside it. The iterator returns a name pointer formed from the
-same untrusted offset with neither check, then measures it with an unbounded
-scan. Both are reachable from the same device. The asymmetry is invisible today
-because the blob is firmware-supplied; it is the concrete shape of
-[[seam-dtb-blob-internally-trusted]].
+**The CPUs are still read by an older walk**, which takes one cell of `reg` for a
+CPU's number and does not look at its parent's width.
 
 ## Provenance
 
 Read from `lib/dtb.c` (1205 lines) in full, 2026-08-02, during the boot sweep.
-Three registered tests: the presence of a chosen-node seed, PCI interrupt
-routing, and the PCI memory window. The bootargs word test
+Three registered tests: the seeds (`dtb.seeds_wiped`, below; until 2026-12-28 a
+test that they were there), PCI interrupt routing, and the PCI memory window. The bootargs word test
 (`dtb.bootargs_whole_words`, 2026-10-22) proves the word rule on synthetic
 strings, each refusal beside an acceptance one variable away. The parser's structural behaviours — property
 ordering, the depth cap, relocation — have no direct test and are covered by the
@@ -234,6 +304,26 @@ boot, which consults this file for every hardware fact it prints.
 
 The second PCI memory window and the parameterized ranges walker are
 [[chg-2026-08-16-dtb-second-window]].
+
+`dtb.seeds_wiped` computes this boot's seed back from the stack cookie, shows
+that it gives the slide, and then looks for it in the parser's copy and in the
+firmware's blob, as it is and as the fold of eight cells.
+`devhw.chosen_shows_no_seed` asks `/hw` for both files. On the host
+`tools/test-dtb-seeds.py` drives the wipe over 19 trees under the address and
+undefined-behaviour sanitizers: `tools/fdt.py` must read from the wiped blob the
+tree that was written without the seeds, and this parser must list the same for
+both. `--mutants` plants 10 faults.
+
+`tools/test-board-tree.py` (2026-12-28) asks everything else. Two boards are written
+by hand in `tools/host-tests/dtb`, the uConsole with a Compute Module 4 and QEMU's
+`virt`, and what the reader has to say of them is written down by hand as well. For
+these and for 40 random trees, 8,404 registers up to eight buses deep, the reader
+must agree with a model in Python that shares no formula with it: it cuts a tuple
+where a window begins or ends and asks who holds each piece. Fifty trees with a lie
+in them must be refused for the reason that is meant. `--mutants` plants 70 faults,
+all seen, and has `dtc` vouch for the blobs. Asked about the uConsole, the reader of
+main at 71324a138 finds one bank of 0x3b40000000000000 bytes, no console, and an
+interrupt controller at an address that does not exist.
 
 ## PCI MSI discovery
 
