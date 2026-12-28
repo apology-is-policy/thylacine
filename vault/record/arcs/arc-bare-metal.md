@@ -6,6 +6,7 @@ status: active
 design: ["docs/BOARD-MEMORY-DESIGN.md"]
 chunks:
   - chg-2026-12-28-one-reader-of-the-tree
+  - chg-2026-12-28-the-direct-map-is-the-map-of-memory
 follow-ons: []
 exit-criteria:
   - "[ ] the operator's uConsole boots Thylacine from a card of its own to a prompt on its console"

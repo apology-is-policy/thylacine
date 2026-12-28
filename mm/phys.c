@@ -1,14 +1,16 @@
 // Physical allocator coordinator. The board's map of memory (rammap.h, filled from the
 // device tree by ramtree.c) says which pages there are and which are somebody's; the
-// frames of all of them are laid into its lowest free run, and every free run that is
-// left goes to the buddy. Per ARCHITECTURE.md section 6.3.
+// tables of the direct map and the frames are laid into its lowest free run, and every
+// free run that is left goes to the buddy. Per ARCHITECTURE.md section 6.3.
 
 #include "phys.h"
 #include "buddy.h"
 #include "magazines.h"
 #include "ramtree.h"
 
+#include "../arch/arm64/directmap.h"
 #include "../arch/arm64/kaslr.h"
+#include "../arch/arm64/mmu.h"
 #include "../arch/arm64/sections.h"     // _saved_dtb_ptr
 #include "../arch/arm64/uart.h"
 
@@ -22,11 +24,6 @@ static struct ram_map g_ram;             // written by phys_discover and phys_in
 static struct ram_range g_span;          // the frames' pages, first bank to last
 static u64 g_initial_free_pages;
 
-// The direct map (arch/arm64/mmu.c build_page_tables) covers PA [1 GiB, 9 GiB), and
-// alloc_pages's KP_ZERO writes through it. So no page outside is ever given out.
-#define DIRECTMAP_START (1ull << 30)
-#define DIRECTMAP_END   (9ull << 30)
-
 void phys_discover(void) {
     // The image's PAs were kept by kaslr.c while it still ran there: a PC-relative
     // address gives the high VA by now.
@@ -35,7 +32,7 @@ void phys_discover(void) {
                    ((paddr_t)kaslr_kernel_pa_end() + PAGE_SIZE - 1) & ~(paddr_t)(PAGE_SIZE - 1) },
         .tree = (paddr_t)_saved_dtb_ptr,
         .tree_size = dtb_get_total_size(),
-        .reach = DIRECTMAP_END,
+        .reach = DIRECTMAP_REACH,
     };
     struct ram_fault f;
     if (ram_from_tree(&g_ram, &boot, &f)) return;
@@ -59,9 +56,7 @@ bool phys_init(void) {
     if (!dtb_is_ready()) {
         extinction("phys_init: DTB not ready");
     }
-    if (g_ram.banks.r[0].start < DIRECTMAP_START) {
-        extinction("phys_init: the direct map does not reach the first bank of memory");
-    }
+    mmu_map_ram(&g_ram);
 
     struct ram_range frames;
     if (!ram_place_frames(&g_ram, sizeof(struct page), &g_span, &frames)) {

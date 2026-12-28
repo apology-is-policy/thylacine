@@ -253,15 +253,14 @@ ASSERT((_kernel_end - _kernel_start)
 
 /* The window must lie within a single 1 GiB L2 table.
  * build_page_tables wires its 2 MiB slices as KERNEL_L3_TABLES
- * consecutive L2 entries of one per-GiB table (l2_ttbr0[gib] for TTBR0;
- * the single l2_directmap_kernel for the direct-map alias). If
+ * consecutive L2 entries of one per-GiB table (l2_ttbr0[gib]). If
  * kernel_2mib_pa (= KERNEL_LOAD_PA & ~(2 MiB - 1)) were within the last
  * KERNEL_WINDOW of a 1 GiB block, the run would index past the 512-entry
  * table (an out-of-bounds write) and the tail slices would land in the next
  * GiB. The TTBR1 high-half path is guarded at runtime instead (its index
  * derives from the KASLR slide, a runtime value); this ASSERT pins the
- * fixed-PA TTBR0 + direct-map paths at link time. The current
+ * fixed-PA TTBR0 path at link time. The current
  * KERNEL_LOAD_PA = 0x40080000 starts the window at 0x40000000, the first
  * byte of GiB 1. */
 ASSERT(((KERNEL_LOAD_PA & ~(0x200000 - 1)) & (0x40000000 - 1)) + KERNEL_WINDOW <= 0x40000000,
-       "The kernel's window straddles a 1 GiB boundary: kernel_2mib_pa (= KERNEL_LOAD_PA & ~(2 MiB - 1)) is too near the end of a 1 GiB block, so build_page_tables' consecutive-L2 wiring overruns l2_ttbr0 / l2_directmap_kernel. Move KERNEL_LOAD_PA so kernel_2mib_pa + KERNEL_WINDOW stays within one 1 GiB block.")
+       "The kernel's window straddles a 1 GiB boundary: kernel_2mib_pa (= KERNEL_LOAD_PA & ~(2 MiB - 1)) is too near the end of a 1 GiB block, so build_page_tables' consecutive-L2 wiring overruns l2_ttbr0. Move KERNEL_LOAD_PA so kernel_2mib_pa + KERNEL_WINDOW stays within one 1 GiB block.")

@@ -79,14 +79,11 @@ table lists it as a trigger surface in its own right.
   `alloc_user_pages`.
 - `kpage_alloc`/`kpage_free` — single-page convenience returning a
   **direct-map KVA** (P3-Bb; `pa_to_kva`/`kva_to_pa` round-trip).
-- `phys_init()` — discover RAM, compute the FIVE reservations
-  (low-firmware, kernel image, struct-page array, DTB, initrd),
-  sort + verify disjoint (F29/F34 — a Pi-5-shaped DTB landing inside
-  the ~96 MiB struct-page claim would otherwise be silently zeroed),
-  free the gaps, init magazines. It does not touch the direct map: the
-  zone keeps the blocks `build_page_tables` gave it, and nothing writes a
-  direct-map leaf at runtime (since 2026-11-03; [[sub-kernel-mmu]] has the
-  history of the boot-time page map this replaced).
+- `phys_discover()` — make the map of the board's memory, or end the boot with
+  what is wrong with it (Mechanism).
+- `phys_init()` — have the direct map built, lay out the frames, give every
+  free run to the buddy, init magazines. Nothing writes a direct-map leaf
+  after that ([[sub-kernel-mmu]]).
 - Diagnostics: total/free/reserved pages, and the tests' `phys_zone_bounds`.
 - `phys_pa_is_ram(pa)`: whether an address lies in the zone, the RAM the
   allocator manages, reservations included. Every page the allocator hands out
@@ -106,7 +103,7 @@ table lists it as a trigger surface in its own right.
 A real board has more than one bank, holes between them and pages that its firmware keeps,
 and until now the allocator, the direct map and the claims of hardware registers each had
 an idea of their own where RAM is. `struct ram_map` is there to be asked by all of them; the allocator and the refusal of
-claims over RAM do, the direct map does not yet. It has
+claims over RAM do, and the direct map is made from it ([[sub-kernel-mmu]]). It has
 four sorted lists of whole pages in which no two ranges touch: every page with a byte of
 RAM in it, the banks (the pages that lie whole in one tuple), what is held, and the part of
 it that nobody may map. Only the claims of hardware ask the first: a page that a bank fills
@@ -148,11 +145,12 @@ for each page from the first bank to the last page in use. Those of a hole or of
 page stay `PG_RESERVED`, so no block grows over them. On QEMU that place is the old one,
 right behind the kernel.
 
-**The reach of the direct map** (`l1_directmap[1..8]`, PA 1 to 9 GiB) is the first limit,
-as an absolute address: `KP_ZERO` writes through `pa_to_kva(pa)`, and past it that is an
-unhandled fault. Until 2026-12-28 the cap was relative to the bank's start and right for
-a bank at 1 GiB alone ([[fnd-808-f2]], [[seam-mm-directmap-cap-absolute]]). A first bank
-below 1 GiB ends the boot until the direct map is made from the map as well.
+**The reach of the direct map** (512 GiB, `DIRECTMAP_REACH`) is the first limit, as an
+absolute address: `KP_ZERO` writes through `pa_to_kva(pa)`, and past it that is an unhandled
+fault. `phys_init` has the direct map built (`mmu_map_ram`) before anything else, so every
+page that is given out afterwards is in it. Until 2026-12-28 the cap was relative to the
+bank's start and right for a bank at 1 GiB alone ([[fnd-808-f2]],
+[[seam-mm-directmap-cap-absolute]]).
 
 **Buddy** (`g_zone0`, single zone): sentinel-headed doubly-linked
 free list per order 0..18; buddy of PFN p at order k is
@@ -382,8 +380,8 @@ yet". 256 MiB is the TCB's measured ceiling with headroom: the Larder
 caches at most 128 MiB, the DMA envelope 64 MiB, then the slabs, kproc's
 kernel stacks and the stack cache (512 KiB), and the kernel stack range's L3
 tables, which a burst of threads leaves behind at one per 64 stacks, so at most
-1/320 of the pool, until reboot; the direct map's tables are in the image and
-ask the reserve for nothing; the Image cache is NOT in it -- its
+1/320 of the pool, until reboot; the direct map's tables are taken at boot, before
+the reserve is counted; the Image cache is NOT in it -- its
 pages are pool memory, reclaimed under pressure (below).
 
 **What is free, not what there is** (2026-12-26, S29-543). `total` was all RAM, so whatever
@@ -488,10 +486,9 @@ skipped).
 
 ## Prosecution
 
-- Any new caller of `pa_to_kva` on an allocator-returned PA is bound
-  by the F3 cap's reach argument; raising the cap requires extending
-  `l1_directmap` FIRST, and at any `mem_base != 1 GiB` bringup the
-  cap must become absolute ([[seam-mm-directmap-cap-absolute]]).
+- `pa_to_kva` is good for a page that the allocator gave out, and for what the
+  map calls mapped (`phys_pa_is_ram`); of any other address it faults. A caller
+  with an address from elsewhere (firmware, a device) asks first.
 - The magazine fast path's soundness is the mask PLUS the set's lock:
   the mask pins the CPU and excludes same-CPU IRQ re-entry, the lock
   excludes a peer. Any path that touches `g_percpu` holds that set's
