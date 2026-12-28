@@ -127,8 +127,9 @@ Unbind: a registration without a tile is retired by Tapestry, and one that a
 client gave up is inert (only Halcyon can name it) until it is replaced or its
 last tile closes. A process holds at most one.
 
-Which tile shows the mode of a program with several is HI-4's; until then its
-ReportMode is kept and shown nowhere.
+The bar shows the mode of a program in a terminal by its pane. Which tile shows
+the mode of a program with several of its own is HI-4's; until then the
+ReportMode of such a program is kept and shown nowhere.
 
 ## Error mapping
 

@@ -390,11 +390,18 @@ slots. Context gives way to the chip: long legacy notices are truncated to
 half the bar, Instrument host labels to one third. Labels use contrasting
 black/white ink; this brightness rule is not a measured accessibility guarantee.
 
-The session derives only its existing transcript states from the focused leaf:
-Normal without an anchor is NOR, Normal with an anchor is VIS, otherwise APP.
+The session derives its transcript states from the focused leaf: Normal without
+an anchor is NOR, Normal with an anchor is VIS. Otherwise the chip shows what
+the program in the pane's foreground reports, and APP without a report. The
+service's owner thread keeps the reports (`controllers`); at the end of each pass
+it puts `Controllers::modes` into the shared mailbox and notifies the session
+when the table is another than before. `PanePlaceServer::reported(leaf)` reads it
+by the pane's present incarnation. The words "read only" stand left of the chip,
+whose width does not change; the painters drop them where they have no room. A
+program with a tile of its own has no pane in the table, so its report is not shown.
 No application identity/title or alternate-screen guess produces INS/CMD.
-Application reports, read-only flags and the complete text/caret/clipboard arc
-remain unconnected. Menus preserve the transcript base mode. The existing
+The report's label is kept and not shown: a pane's program is named beside it
+already. Menus preserve the transcript base mode. The existing
 fullscreen and SAK chrome policies are unchanged. Status diagnostics include
 mode/slot coordinates, keyed on actual mode transitions rather than every paint.
 Validation:558 host tests, native CI build/CPU1 boot1830/1830, and

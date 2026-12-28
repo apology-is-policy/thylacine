@@ -35,6 +35,12 @@ Unknown or pending controllers have no reported mode; presentation derives APP
 or its own transcript state rather than guessing INS/NOR. Presentation chooses
 an exact host route; peer reports never choose the focused tile.
 
+The thread that draws does not own this table. After each pass the service puts
+every pane's mode and read-only flag into the mailbox the two share (`Modes`,
+no label) and wakes that thread when something in it changed. It looks up the
+focused pane by its present incarnation, so a report never passes to a pane's
+next life. The transcript's own inspection comes before what a program reports.
+
 Disconnect, route removal/replacement, terminal foreground/subject retirement and seat
 loss remove pending and active entries. Retirement yields the exact old Owner
 to the broker cancellation callback before a replacement can register. A stale

@@ -3259,10 +3259,12 @@ pub fn run(home: Option<String>) -> i64 {
                     chrome.workspaces(),
                     hints.clone(),
                 );
-                sm.mode = focused_leaf.and_then(|leaf| tiles.get(&leaf))
-                    .map(|t| halcyond::modeview::DisplayMode::transcript(
+                let reported = focused_leaf.and_then(|leaf| places.as_ref()?.reported(leaf));
+                (sm.mode, sm.readonly) = focused_leaf.and_then(|leaf| tiles.get(&leaf))
+                    .map(|t| halcyond::modeview::DisplayMode::terminal(
                         t.mode == Mode::Normal,
                         t.sel.as_ref().map_or(false, |s| s.extends()),
+                        reported,
                     )).unwrap_or_default();
                 status.refresh(&sm, &sheet, &mut gs);
                 // HALCYON-INSTRUMENT 8.1: the top rail -- the focused tile's

@@ -63,6 +63,8 @@ pub struct StatusModel {
     pub workspaces: Vec<u8>,
     pub active: u8,
     pub mode: crate::modeview::DisplayMode,
+    /// Said beside the mode, which stays the mode it is (HALCYON-INTERACTION 4).
+    pub readonly: bool,
     /// The focused tile's program (its strip's name); empty when nothing is
     /// focused.
     pub name: String,
@@ -103,6 +105,7 @@ impl StatusModel {
             workspaces: alloc::vec![1],
             active: 0,
             mode: crate::modeview::DisplayMode::Application,
+            readonly: false,
             name: String::new(),
             cwd: String::new(),
             cmd: String::new(),
@@ -371,7 +374,16 @@ pub fn status_list(
     // The context, in what is left between the workspaces and the right
     // group: centred when it fits, else from the left with an ellipsis.
     let span_x = x + pad;
-    let avail = mode_x - pad - span_x;
+    let mut right = mode_x;
+    if m.readonly {
+        let words = shape(gs, px, "read only");
+        let at = mode_x - gap - words.width;
+        if at > span_x {
+            cart.push_glyphs(gen, at, baseline, d.status_muted, &words.refs);
+            right = at;
+        }
+    }
+    let avail = right - pad - span_x;
     slots.ctx = (span_x, avail.max(0));
     if avail > 0 {
         let text = context_text(&m.name, &m.cwd, &m.cmd);
@@ -429,6 +441,7 @@ mod tests {
             workspaces: alloc::vec![1],
             active: 0,
             mode: crate::modeview::DisplayMode::Application,
+            readonly: false,
             name: String::from("transcript"),
             cwd: String::from("/lib/aurora"),
             cmd: String::from("make check"),

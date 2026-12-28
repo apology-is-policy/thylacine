@@ -238,6 +238,7 @@ impl Link {
         self.routes = desired;
     }
     pub fn session(&self) -> u64 { self.seat.state().registration }
+    pub fn modes(&self) -> halcyond::controllers::Modes { self.interaction.modes() }
     pub fn context(&mut self, peer: halcyond::controllers::Peer) -> halcyond::application::Context<'_> {
         halcyond::application::Context { owner: &mut self.interaction, bindings: &self.bindings,
             desired: &self.hosts, queued: &mut self.queued, peer,

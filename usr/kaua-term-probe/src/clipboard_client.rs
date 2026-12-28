@@ -306,8 +306,34 @@ pub(crate) fn read_errno() -> Result<core::result::Result<Vec<u8>, i64>> {
     Ok(found)
 }
 
+/// The bar shows what this program says of itself, and no longer than it is registered:
+/// it still runs when it has given that up.
+fn modes(c: &mut Client) -> Result<()> {
+    let pause = time::Duration::from_millis(700);
+    let said = [
+        (Mode::Insert, false),
+        (Mode::Visual, false),
+        (Mode::Command, false),
+        (Mode::Normal, true),
+    ];
+    for (sequence, (mode, readonly)) in (2..).zip(said) {
+        time::sleep(pause).map_err(|_| "pause")?;
+        c.call(Request::Mode {
+            scope: c.scope,
+            sequence,
+            mode,
+            readonly,
+            label: "clipboard qualification",
+        })?;
+    }
+    time::sleep(pause).map_err(|_| "pause")?;
+    c.call(Request::Unbind { scope: c.scope })?;
+    time::sleep(pause).map_err(|_| "pause")?;
+    Ok(())
+}
+
 fn test(mode: &str) -> Result<()> {
-    if !matches!(mode, "copy" | "read" | "hold" | "park") {
+    if !matches!(mode, "copy" | "read" | "hold" | "park" | "modes") {
         return Err("mode");
     }
     let mut c = Client::connect()?;
@@ -318,6 +344,9 @@ fn test(mode: &str) -> Result<()> {
         readonly: false,
         label: "clipboard qualification",
     })?;
+    if mode == "modes" {
+        return modes(&mut c);
+    }
     if mode == "park" {
         // A real foreground owner in each terminal retains its own native
         // connection, without using one of the two read-snapshot slots.

@@ -82,6 +82,20 @@ after 500
 type "kaua-term-probe --clipboard read\n"
 lc_expect "clipboard-probe: read PASS" "second process reads published clipboard"
 after 500
+# The bar shows what the focused program reports, until it gives its registration up.
+type "kaua-term-probe --clipboard modes\n"
+foreach {shown readonly} {NOR false INS false VIS false CMD false NOR true APP false} {
+    set line [format {halcyond: status bar [^\r\n]* mode %s modebox \[[0-9]+ [0-9]+\] readonly %s[\r\n]} $shown $readonly]
+    lc_within 15 {
+        -re $line { lc_step "the bar shows $shown, read only $readonly" }
+        -re {clipboard-probe: (FAIL )?modes[^\r\n]*[\r\n]} { lc_fail "no $shown (read only $readonly): [string trim $expect_out(0,string)]" }
+        -re {EXTINCTION:} { lc_extinction_fail "the mode $shown" }
+        timeout { lc_fail "the bar did not show $shown (read only $readonly)" }
+        eof { lc_fail "EOF at the mode $shown" }
+    }
+}
+lc_expect "clipboard-probe: modes PASS" "the bar shows the mode a program reports, and drops it with the registration"
+after 500
 type "kaua-term-probe --clipboard own\n"
 lc_expect "clipboard-probe: own TILES" "a program copies and pastes in its own two tiles, and in none that is not"
 lc_expect "clipboard-probe: own PASS" "its registration ended with its last tile"

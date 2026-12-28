@@ -63,6 +63,7 @@ fn legacy_same(a: &StatusModel, b: &StatusModel) -> bool {
             workspaces,
             active,
             mode,
+            readonly,
             name,
             cwd,
             cmd,
@@ -85,6 +86,7 @@ fn legacy_same(a: &StatusModel, b: &StatusModel) -> bool {
             workspaces.clone(),
             *active,
             *mode,
+            *readonly,
             name.clone(),
             cwd.clone(),
             cmd.clone(),
@@ -136,7 +138,7 @@ pub struct StatusBar {
         u32,
         String,
         (Vec<u8>, u8),
-        halcyond::modeview::DisplayMode,
+        (halcyond::modeview::DisplayMode, bool),
     )>,
     failed_said: bool,
     /// Whether a mint should be attempted: true at start and after a CLOSE
@@ -384,7 +386,7 @@ impl StatusBar {
                     } else {
                         (Vec::new(), 0)
                     },
-                    model.mode,
+                    (model.mode, model.readonly),
                 );
                 #[cfg(feature = "test-mode")]
                 if self.said_slots.as_ref() != Some(&key) {
@@ -400,7 +402,7 @@ impl StatusBar {
                         let _ = core::fmt::write(&mut ws_list, format_args!("{}", n));
                     }
                     say(&format!(
-                    "halcyond: status bar {} painted ws [{} {}] ctx [{} {}] cond [{} {}] clock [{} {}] context \"{}\" condition {:?} clock {:02}:{:02} ctxink [{} {}] exit {} notice \"{}\" running {} panes {} workspaces {} active0 {} mode {} modebox [{} {}]",
+                    "halcyond: status bar {} painted ws [{} {}] ctx [{} {}] cond [{} {}] clock [{} {}] context \"{}\" condition {:?} clock {:02}:{:02} ctxink [{} {}] exit {} notice \"{}\" running {} panes {} workspaces {} active0 {} mode {} modebox [{} {}] readonly {}",
                     surf.id,
                     slots.ws.0, slots.ws.1, slots.ctx.0, slots.ctx.1, slots.cond.0, slots.cond.1,
                     slots.clock.0, slots.clock.1,
@@ -423,7 +425,7 @@ impl StatusBar {
                     //
                     // Note `ws [..]` above is the workspaces SLOT's geometry,
                     // a different thing entirely.
-                    ws_list, model.active, model.mode.label(), slots.mode.0, slots.mode.1
+                    ws_list, model.active, model.mode.label(), slots.mode.0, slots.mode.1, model.readonly
                     ));
                 }
                 let _ = slots;

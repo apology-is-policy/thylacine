@@ -871,7 +871,6 @@ pub fn footer_list(
         .map(|mode| tracked(gs, mono, mono_px, mode.label()).width).max().unwrap_or(0);
     let mode_w = mode_text_w + 2 * mode_pad;
     let mode_x = panes_x - sm - mode_w;
-    let right_start = mode_x;
     slots.mode = (mode_x, mode_w);
 
     // --- Left: the condition, or the notice ---------------------------------------
@@ -879,6 +878,15 @@ pub fn footer_list(
     let gx = pad;
     let gy = oy + centre(ch, gb);
     let label_x = gx + gb + sheet.ipx(GLYPH_GAP);
+    let mut right_start = mode_x;
+    if m.readonly {
+        let words = tracked(gs, mono, mono_px, "READ ONLY");
+        let at = mode_x - sm - words.width;
+        if at > label_x {
+            push(&mut cart, gen, at, base, i.secondary, &words);
+            right_start = at;
+        }
+    }
     let (label, label_ink) = match &m.notice {
         Some((text, refusal)) => (text.to_uppercase(), if *refusal { i.error } else { i.amber }),
         None => {

@@ -995,6 +995,8 @@ struct Mailbox {
     limits: ImageLimits,
     residual: u64,
     completed: [Option<PaneCompletedImage>; MAX_CONNS],
+    /// The owner's, for the bar.
+    modes: halcyond::controllers::Modes,
     failed: bool,
 }
 struct Shared {
@@ -1061,6 +1063,7 @@ impl PanePlaceServer {
                 limits: ImageLimits { new: PLACE_MAX_PIXELS_HARD, kept: PLACE_MAX_PIXELS_HARD },
                 residual: PLACE_MAX_PIXELS_HARD * 8 * MAX_CONNS as u64,
                 completed: core::array::from_fn(|_| None),
+                modes: Default::default(),
                 failed: false,
             }),
         };
@@ -1229,6 +1232,13 @@ impl PanePlaceServer {
         *shared.seat.lock() = Some((epoch, crate::session_seat::Setup { reservation, admission, snapshot }));
         let _ = self.owner.wake();
         Ok(())
+    }
+    /// The mode that the program in the foreground of pane `leaf` reports, and whether its
+    /// text is read only; None while none is registered there or it has not said.
+    pub fn reported(&self, leaf: u32) -> Option<(libhalcyon::interaction_wire::Mode, bool)> {
+        let m = self.owner.state().ok()?.mail.lock();
+        let incarnation = m.routes.leaf(leaf)?.incarnation;
+        m.modes.of(halcyond::controllers::RouteKey { leaf, incarnation })
     }
     pub fn runnable(&self) -> bool {
         self.owner
@@ -1657,6 +1667,11 @@ fn serve_owner(
                     conns[i].ready = 0;
                 }
             }
+        }
+        // The session waits on its descriptors, so it is told of a change.
+        let modes = seat.as_ref().map(|s| s.modes()).unwrap_or_default();
+        if core::mem::replace(&mut shared.mail.lock().modes, modes) != modes {
+            control.notify()?;
         }
         let mut poll = [TPollFd::default(); CONNECTION_SLOTS + 4];
         poll[0] = TPollFd {

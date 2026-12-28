@@ -61,6 +61,19 @@ impl ModeReport {
         core::str::from_utf8(&self.label[..self.length as usize]).unwrap()
     }
 }
+/// What the programs in the terminals say of themselves, by pane, for a reader that knows
+/// which pane has the focus. No authority and no label.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Modes([Option<(RouteKey, Mode, bool)>; MAX_CONTROLLERS as usize]);
+impl Modes {
+    pub fn of(&self, pane: RouteKey) -> Option<(Mode, bool)> {
+        self.0
+            .iter()
+            .flatten()
+            .find(|(route, ..)| *route == pane)
+            .map(|&(_, mode, readonly)| (mode, readonly))
+    }
+}
 #[derive(Clone, Copy)]
 struct Entry {
     terminal: Terminal,
@@ -295,6 +308,15 @@ impl Controllers {
             .flatten()
             .find(|e| e.pending.is_none() && e.terminal.route == focused)
             .and_then(|e| e.report)
+    }
+    /// Every pane's report. A program with a tile of its own has no pane here.
+    pub fn modes(&self) -> Modes {
+        let mut out = Modes::default();
+        let panes = self.entries.iter().flatten().map(|e| e.terminal.route);
+        for (slot, route) in out.0.iter_mut().zip(panes.filter(|r| r.leaf != 0)) {
+            *slot = self.mode(route).map(|r| (route, r.mode, r.readonly));
+        }
+        out
     }
     /// Only for the owner's trusted ordered notifications; never a wire query.
     pub(crate) fn on_route(&self, route: RouteKey, mut visit: impl FnMut(Authority)) {
@@ -594,6 +616,34 @@ mod tests {
         c.report(peer(), s, 3, Mode::Normal, false, &"é".repeat(32))
             .unwrap();
         assert_eq!(c.mode(terminal(1).route).unwrap().label().len(), 64);
+    }
+    #[test]
+    fn the_table_of_modes_holds_what_is_true_now_and_nobody_elses() {
+        let mut c = table();
+        let s = bind(&mut c, 1);
+        let s2 = bind(&mut c, 2);
+        c.report(peer(), s2, 1, Mode::Insert, true, "").unwrap();
+        let modes = c.modes();
+        assert_eq!(modes.of(terminal(1).route), None, "it has not said");
+        assert_eq!(modes.of(terminal(2).route), Some((Mode::Insert, true)));
+        let later = RouteKey {
+            incarnation: terminal(2).route.incarnation + 1,
+            ..terminal(2).route
+        };
+        assert_eq!(modes.of(later), None, "the pane's next life");
+        // A change is a change, and the same said again is none.
+        c.report(peer(), s2, 2, Mode::Insert, true, "other")
+            .unwrap();
+        assert_eq!(c.modes(), modes);
+        c.report(peer(), s, 1, Mode::Normal, false, "").unwrap();
+        assert_eq!(c.modes().of(terminal(1).route), Some((Mode::Normal, false)));
+        // With the seat away nobody has a mode, and with the registration it goes.
+        let normal = c.normal.take();
+        assert_eq!(c.modes(), Modes::default());
+        c.normal = normal;
+        c.route_gone(terminal(2).route, |_| {});
+        assert_eq!(c.modes().of(terminal(2).route), None);
+        assert_eq!(c.modes().of(terminal(1).route), Some((Mode::Normal, false)));
     }
     #[test]
     fn quotas_duplicates_and_counters_fail_without_evicting_live_entries() {

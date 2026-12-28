@@ -8,7 +8,7 @@
 use crate::{
     clipboard::Owner,
     clipbroker::{Broker, Completed, Target, ADMISSION_MS},
-    controllers::{Controllers, ModeReport, Peer, RouteKey, Terminal},
+    controllers::{Controllers, ModeReport, Modes, Peer, RouteKey, Terminal},
 };
 use libhalcyon::{
     interaction_body::Scope,
@@ -350,6 +350,9 @@ impl Interaction {
     }
     pub fn mode(&self, route: RouteKey) -> Option<ModeReport> {
         self.controllers.mode(route)
+    }
+    pub fn modes(&self) -> Modes {
+        self.controllers.modes()
     }
     pub fn write(
         &mut self,
