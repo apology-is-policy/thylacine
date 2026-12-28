@@ -3,11 +3,10 @@
 28 December 2026. This is the broker part of
 [the board storage design](BOARD-STORAGE-DESIGN.md), sections 4 and 6–8.
 The first broker changes build on Leda's card server at `37143511f`.
-For a guest boot use the combined tree through `754c873c2` or its
-equivalent. It includes the byte service fix, bounded card probe,
-buttonless `power-key`, shutdown checks and the shared keeper identity.
-An older driver cannot satisfy the new handshake.
-A boot through both disk services is still pending.
+The first QEMU boot through both disk services used `9047268ea`
+and reached a disk-backed root. It needs the byte service fix, bounded
+card probe, buttonless `power-key`, shutdown checks and the shared
+keeper identity. An older driver cannot satisfy the new handshake.
 
 ## Running the checks
 
@@ -54,6 +53,33 @@ clock before drawing conclusions about its transfer rates. The regular
 executable has no fixture entry point, even with those two disk words,
 the marker and `--with-fixtures`. Ordinary numeric disk selections stay
 with joey.
+
+## Check the emulated slot before boot
+
+On `raspi4b`, add these arguments to the private guest command, using a
+disposable raw image. Keep the same working copy across the two starts
+of a persistence test.
+
+```sh
+-S -drive if=none,id=card,format=raw,file=card.img \
+   -device sd-card,drive=card,bus=/generic-sdhci/sd-bus
+```
+
+With the CPUs stopped, use the QEMU monitor to read the two physical
+present-state registers. Check bit 16 (mask `0x10000`). Leda observed
+the following on QEMU 10.0.11 on the Linux Pi (Yap 1171).
+
+| Attachment | `xp /1wx 0xfe340024` (EMMC2) | `xp /1wx 0xfe300024` |
+| --- | --- | --- |
+| Empty | Clear | Clear |
+| `-drive if=sd` | Clear | Set |
+| Explicit bus above | Set | Clear |
+
+For the single-card test, continue with `cont` only after observing the
+last row. Both controllers can have the same QEMU type name. Repeat the
+check when changing emulator builds. This is a monitor check in QEMU.
+The uConsole profile uses `broken-cd` and the driver polls without
+depending on a physical card-detect signal.
 
 ## What to look for
 
@@ -186,6 +212,48 @@ nominal budget. With the cap the same error arrived at 8,508 ms. All
 40 driver tests and this additional case passed. The full case went to
 Leda in Yap 1143. The timings cover only the simulated card startup.
 
+## First guest results on 28 December
+
+Leda ran the QEMU Warden at `9047268ea` with cardfs using `stay()`.
+The earlier combined host build at `754c873c2` used `memory::have_own`.
+The two trees have the same Warden sources.
+
+On the Mac with QEMU 11.1.3, `-drive if=sd` left EMMC2 empty. The
+buttonless keeper signalled readiness. Warden logged the cardfs window
+`0xfe340000+0x100`, with no IRQ, DMA or restart. The server reported
+that no card answered and exited with status 72 before readiness.
+Warden refused the boot and joey stopped (Yap 1165).
+
+On the Linux Pi with QEMU 10.0.11 and no KVM, the explicit bus
+attachment worked (Yap 1171). The times below are console arrivals
+in seconds from the first guest instruction.
+
+| Seconds | Observation |
+| ---: | --- |
+| 176.8 | Buttonless keeper ready, then Warden binds EMMC2 |
+| 176.9 | cardfs reports 4,096 MiB, 50 MHz, four lines and serves `/srv/card` |
+| 185.1 | System server ready on `card/2` |
+| 198.5 | Pool server ready on `card/3` |
+| 203.5 | joey verifies the system tree |
+| 495.1 | joey reports a disk-backed Stratum root |
+
+The roughly 0.1 s from the bind message to readiness is one reporting
+interval. It includes console latency and cannot predict physical card
+timing. Keep the existing startup budgets.
+
+The guest then stopped at `go-net` without a network service. Warden's
+readiness line lists the services it supervises for reopening. Absence of
+`netd` also covers a driver that exhausted its startup attempts. This
+run did not reach login, the long read, shutdown or the second boot.
+
+Leda's `7adb3b574` skips the probe if Warden did not announce netd.
+The networked suite should still reject that skip. In a synthetic log
+the ordinary checker rejected it alone but accepted it after an earlier
+boot reporting all Go binaries absent. The checker used the last report
+and searched both boots for the explanation. Requiring Go rejected the joined
+log. I sent the reproducer and a proposal to distinguish the two
+outcomes to Leda (Yap 1174 and 1175). Keep boot logs separate.
+
 ## Verification and remaining work
 
 * On 28 December at `e95b2301c` the ARM64 Linux Pi passed all 23 Warden
@@ -239,9 +307,9 @@ Leda in Yap 1143. The timings cover only the simulated card startup.
   `aarch64-unknown-none` with Rust 1.98.1. Only the example contained
   the fixture warning. The compiler reported the existing unstable
   `outline-atomics` target option.
-* The kernel's enforcement, real pipes, service posting, disk I/O, mount
-  and login still need guest qualification. The existing joey readiness
-  checker passed and rejected its 14 planted faults.
+* The guest exercised real readiness pipes, service posting and both
+  mounts. It did not test attempts to exceed the hardware grant.
+  The joey readiness checker passed and rejected its 14 planted faults.
 * Leda addressed the joey parser mismatch from Yap 1086 on the storage
   branch at `b204c1dc0`. Both sides now test whitespace, embedded keys
   and duplicate assignments. Warden also refuses interior NULs and
