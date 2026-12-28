@@ -210,7 +210,9 @@ static size_t rng_collect_cheap(u8 *out, size_t cap, bool *has_unobserved) {
     size_t off = 0;
     bool unobserved = false;
 
-    // DTB boot entropy, domain-separated from KASLR (see rng_mix64).
+    // DTB boot entropy, domain-separated from KASLR (see rng_mix64). Only the
+    // boot's two collections find it: dtb_wipe_seeds then takes it out of the
+    // tree. A later collection would only mix the same bytes in again.
     u64 ks = dtb_get_chosen_kaslr_seed();
     u64 rs = dtb_get_chosen_rng_seed();
     if (ks) off += put_u64(out, off, cap, rng_mix64(ks ^ RNG_DOMAIN_KASLR_SEED));

@@ -1,0 +1,12 @@
+{
+"sd_no_wipe": [
+"kernel/main.c",
+[
+[
+"    if (!dtb_wipe_seeds())\n",
+"    if (0)\n"
+]
+],
+"dtb.seeds_wiped, devhw.chosen_shows_no_seed"
+]
+}
