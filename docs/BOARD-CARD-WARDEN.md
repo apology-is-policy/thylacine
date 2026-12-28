@@ -338,9 +338,9 @@ each link before relying on `imperium power` and `fshalt`.
 
 These runs need an isolated first program with the normal Warden authority
 and boot namespace, including `/hw`, `/bin` and `/dev/null`. Use a RAM
-root, no card disk words and no QEMU marker. Neither path is available
-through a flag to the installed Warden. Neither runs ordinary discovery,
-restarts a driver or admits another service to the mailbox page.
+root and no card disk words. Only the read rehearsal requires a QEMU
+marker. No flag to the installed Warden selects these programs. They skip
+ordinary discovery and restarts. No other service gets the mailbox page.
 
 ### First read the firmware alone
 
@@ -412,11 +412,16 @@ stays set aside on final release even if firmware could still write it
 
 ### Then compare without writing
 
-`warden::cm4::read_only` has no installed caller. Before selecting it,
-establish the clock bounds, a known card reset and settled 3.3 V
-signalling independently. Supply a dedicated RAM first program with
-known comparison data and a wrong-data control. No login, automount
-or writable pool may race that client.
+Build the `cm4-read` example for the physical comparison only. It calls
+`warden::cm4::read_only` directly. Keep it off the unit until the clock
+bounds, card reset and settled 3.3 V signalling have independent evidence.
+The Linux observation at 1.8 V does not establish those conditions.
+
+A dedicated RAM first program supplies known data and a wrong-data control.
+No login, automount or writable pool may race that client. Give Warden
+HW_CREATE, POWER, TCB_DIAL, MAY_POST_SERVICE and the broker allowance.
+Use null stdin and stderr and a private stdout pipe. Only Warden starts
+the keeper and grants it POWER and TCB_DIAL with empty hardware rights.
 
 1. Warden also checks the slot at `0xfe340000`, its clock provider and
    channel 51, both supplies, selector polarity and settling declaration.
@@ -437,9 +442,12 @@ or writable pool may race that client.
    outstanding request. Reject already queued or surplus bytes. Freshness
    also depends on the trusted owner starting its query after taking the
    byte. Only now send `STAYING\n` to PID 1. The server posts before
-   readiness, so the sole reader must wait for this line before opening it.
+   readiness. Wait for the exact line, EOF and a live Warden before opening
+   the service. Refuse an unsuccessful close of the publication pipe.
 5. Keep polling the reply pipe with at most 100 ms between child checks.
-   On a clean server exit require one more fresh answer. The first
+   Clunk both fids and close the byte connection to end the service.
+   Allow for the final reports to drain. On clean server exit require
+   one more fresh answer within five seconds. The first
    program accepts the comparison only if the byte checks and Warden's
    exit both succeeded. Any failure voids the whole run, including reads
    in flight. A process exit cannot cancel a command already in the card.
@@ -450,8 +458,47 @@ the keeper. A failed kill can leave a child alive. Never grant a replacement
 or continue to another trial within that boot. The watch detects loss
 after the fact and cannot prove stability between samples.
 
+### Rehearse the reader in QEMU only
+
+Build the separate `qemu-read` example and put the empty boolean
+`thylacine,qemu-read` under `/chosen`. Keep the CM4 slot description.
+Omit `thylacine,qemu-card` and both disk selections. The marker catches
+mix-ups. It cannot authenticate an emulator. Keep this program out of
+physical archives and reject its `QEMU ONLY` warning in the packer.
+
+This example checks the wiring and starts the same shutdown keeper and
+read-only server, with a fixed 100 MHz input and 3.3 V. It never grants
+the mailbox, inherits no EMC1 pipe and makes no firmware claim. It uses
+the same publication and end conditions except for owner checks. A failed
+physical query or comparison cannot fall back to this entry. The installed
+Warden, login fixture and both physical entries reject the read marker.
+
+Self-review found two ways a first program could wait indefinitely. A
+failed stdout close now fails the run. A completed idle poll or timed
+sleep with a stalled clock also fails, even after publication. Adjacent
+data events may share a tick. This does not rescue a blocked syscall.
+The reader needs its own timeout and must discard data on any failure.
+
 ## Verification and remaining work
 
+* On 29 December on ARM64 Linux, 36 host tests passed and all 51
+  injected faults failed the intended test. The tests execute both read
+  entries with simulated hardware, children and time. Rust 1.98.1 linked
+  the three drivers, installed Warden and four examples offline for
+  `aarch64-unknown-none`. My first binary check wrongly expected STAYING
+  to identify a comparison. The ordinary boot also uses it. Checking
+  roles instead found `record=3` only in the physical reader among the
+  Wardens, the owner name only in that reader and the query, and the
+  QEMU warning only in the two emulator entries. Both readers contained
+  the complete STAYING line and read-only word. These are build checks.
+* The earlier combined query at `9a3630329` built twice on that host
+  (rustc 1.98.1 48a229cea, Cargo 1.98.1 797e8a9bc). Both archives were
+  520236 bytes, SHA-256
+  `eaf2965efc8f6566f845ee7a57724f552f0ddfcf4fcb2e20ef201cf07091bfe8`.
+  The member listing contained only bin and the three expected programs.
+  All seven board-first tests passed and caught 17 faults. This checks
+  Leda's clock and final-message changes at `b36d37876`. No new guest
+  or physical result is inferred from either build.
 * On 29 December the eight synthetic packaging tests passed. They
   cover the build selection, member order, bytes, modes, substituted
   programs, stale extras, missing or linked artifacts, builder-path

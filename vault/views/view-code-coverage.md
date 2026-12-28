@@ -134,7 +134,7 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56762 li
 | usr/virtio-net-loop | 1 | 0 | 0 |
 | usr/virtio-serial | 4 | 0 | 0 |
 | usr/viv | 2 | 0 | 0 |
-| usr/warden | 7 | 0 | 0 |
+| usr/warden | 9 | 0 | 0 |
 
 ### Unowned, largest first
 

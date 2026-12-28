@@ -9,6 +9,7 @@ extern crate alloc;
 use self::alloc::{format, string::String, vec, vec::Vec};
 use libdriver::{resolve, BoundResources, DeviceNode, Manifest, NodeResources};
 
+pub(super) const QEMU_READ: &str = "/chosen/thylacine,qemu-read";
 pub const COMPAT: &str = "brcm,bcm2711-emmc2";
 pub(super) const MANIFEST: &str = r#"
 driver "cardfs" {
@@ -242,6 +243,9 @@ pub(super) fn discover(t: &impl Tree) -> Result<DeviceNode> {
 /// The example executable alone supplies a clock. Neither a DT marker
 /// nor a command-line option can enable the fixture on the normal binary.
 pub fn plan(t: &impl Tree, qemu_hz: Option<u32>) -> Result<Option<Plan>> {
+    if t.prop(QEMU_READ)?.is_some() {
+        return Err("wrong image for the read rehearsal");
+    }
     let args = t.prop("/chosen/bootargs")?.unwrap_or_default();
     if !selected(&args)? {
         return if qemu_hz.is_some() {

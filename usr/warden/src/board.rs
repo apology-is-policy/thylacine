@@ -164,15 +164,22 @@ fn slot(t: &impl Tree, links: &Links) -> Result<Binding> {
     bind(card::MANIFEST, &host)
 }
 
-/// Resolve both grants before the first spawn. The diagnostic has no
-/// card binding, even if a controller is described and would validate.
-fn provider(t: &impl Tree) -> Result<(Binding, Links)> {
+fn ram(t: &impl Tree) -> Result<()> {
     if card::selected(&t.prop("/chosen/bootargs")?.unwrap_or_default())?
         || t.prop("/chosen/thylacine,qemu-card")?.is_some()
     {
         return Err("board tests require a RAM system");
     }
-    card::board(t)?;
+    card::board(t)
+}
+
+/// Resolve both grants before the first spawn. The diagnostic has no
+/// card binding, even if a controller is described and would validate.
+fn provider(t: &impl Tree) -> Result<(Binding, Links)> {
+    ram(t)?;
+    if t.prop(card::QEMU_READ)?.is_some() {
+        return Err("emulator marker in a physical image");
+    }
     if !t.enabled("/soc")?
         || t.required("/soc/compatible")? != b"simple-bus\0"
         || !t.enabled("/soc/firmware")?
@@ -215,4 +222,15 @@ pub(super) fn diagnostic(t: &impl Tree) -> Result<Binding> {
 pub(super) fn comparison(t: &impl Tree) -> Result<(Binding, Binding)> {
     let (owner, links) = provider(t)?;
     Ok((owner, slot(t, &links)?))
+}
+
+/// Only the qemu-read entry reaches this path. No mailbox binding or
+/// fallback from a failed physical probe. The marker is a mix-up guard,
+/// not evidence of which machine booted the image.
+pub(super) fn rehearsal(t: &impl Tree) -> Result<Binding> {
+    ram(t)?;
+    if t.required(card::QEMU_READ)? != b"" {
+        return Err("bad read rehearsal marker");
+    }
+    slot(t, &Links::read(t)?)
 }

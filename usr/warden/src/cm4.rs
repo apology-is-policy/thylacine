@@ -1,5 +1,6 @@
-//! Two private RAM programs, never selected by Warden's installed entry.
-//! BOARD-STORAGE-DESIGN §11. Only the second program can start cardfs.
+//! Private RAM programs, never selected by Warden's installed entry.
+//! BOARD-STORAGE-DESIGN §11. The two comparison entries share a read-only
+//! server lifetime. The diagnostic cannot start cardfs.
 
 use super::libthyla_rs;
 use super::{
@@ -125,11 +126,14 @@ fn exchange(
         if let Some(owner) = withdrawn {
             ps.add(owner, PollEvents::READ);
         }
+        let before = until.last;
         let events = ps
             .poll(PollTimeout::Millis(ms))
             .map_err(|_| "board poll failed")?;
         until.left()?;
+        let mut idle = true;
         for event in events {
+            idle = false;
             if withdrawn.is_some_and(|o| o.as_raw_fd() == event.fd) {
                 return Err("owner withdrew during probe");
             }
@@ -165,6 +169,11 @@ fn exchange(
                 return Err("unknown board pipe");
             }
         }
+        // A timeout must advance the clock. Adjacent reads of data can
+        // legitimately share a tick, but a full idle poll must not.
+        if idle && until.last == before {
+            return Err("board clock stalled");
+        }
     }
 }
 
@@ -189,8 +198,13 @@ fn ask() -> Result<()> {
     })?;
     let mut run = Deadline::new(75_000)?;
     while !owner.ended()? {
-        sleep(Duration::from_millis(u64::from(run.left()?)))
-            .map_err(|_| "diagnostic wait failed")?;
+        let ms = run.left()?;
+        let before = run.last;
+        sleep(Duration::from_millis(u64::from(ms))).map_err(|_| "diagnostic wait failed")?;
+        run.left()?;
+        if run.last == before {
+            return Err("diagnostic clock stalled");
+        }
     }
     run.left()?;
     Ok(())
@@ -307,46 +321,83 @@ fn compare() -> Result<()> {
     keeper.live()?;
     owner.live()?;
     start.left()?;
+    serve_read(&mut keeper, &slot, words, Some((&mut owner, &mut output)))
+}
 
+// Only the separate rehearsal entry can supply the synthetic rate.
+// The shared transaction has no writable mode. The server belongs to
+// this scope so unwinding always stops it before either caller's children.
+fn serve_read(
+    keeper: &mut Watch,
+    slot: &board::Binding,
+    words: [String; 3],
+    witness: Option<(&mut Watch, &mut File)>,
+) -> Result<()> {
+    let mut witness = witness;
     let mut probe = Deadline::new(READY_WAIT_MS)?;
     let mut server = Watch::new(
         spawn_driver(&slot.driver, &slot.grant, false, &words)
             .map_err(|_| "cannot start cardfs")?,
     );
     let mut ready = server.output()?;
-    exchange(
-        &mut probe,
-        &mut ready,
-        b"READY\n",
-        None,
-        Some(&output),
-        || {
-            keeper.live()?;
-            owner.live()?;
-            server.live()
-        },
-    )?;
-    drop(ready);
-
     // cardfs posts before READY. The PID 1 comparison program must wait
-    // for this line before opening it and withhold its result until exit.
-    confirm(&mut owner, &mut output, || {
-        keeper.live()?;
-        server.live()
-    })?;
+    // for STAYING before opening it and withhold its result until exit.
+    if let Some((owner, output)) = &mut witness {
+        exchange(
+            &mut probe,
+            &mut ready,
+            b"READY\n",
+            None,
+            Some(&**output),
+            || {
+                keeper.live()?;
+                owner.live()?;
+                server.live()
+            },
+        )?;
+        confirm(owner, output, || {
+            keeper.live()?;
+            server.live()
+        })?;
+    } else {
+        exchange(&mut probe, &mut ready, b"READY\n", None, None, || {
+            keeper.live()?;
+            server.live()
+        })?;
+    }
+    drop(ready);
+    let mut last = monotonic_ns();
+    if last < probe.last {
+        return Err("card watch lost its clock");
+    }
     libthyla_rs::io::stdout()
         .write_all(b"STAYING\n")
         .map_err(|_| "cannot report card")?;
     // SAFETY: this program owns stdout, and there are no more writers.
-    let _ = unsafe { libthyla_rs::t_close(1) };
+    if unsafe { libthyla_rs::t_close(1) } < 0 {
+        return Err("cannot close publication pipe");
+    }
     while !server.ended()? {
         keeper.live()?;
-        owner.live()?;
-        watch_output(&output, PollTimeout::Millis(READY_POLL_MS))?;
+        if let Some((owner, output)) = &mut witness {
+            owner.live()?;
+            watch_output(output, PollTimeout::Millis(READY_POLL_MS))?;
+        } else {
+            sleep(Duration::from_millis(u64::from(READY_POLL_MS)))
+                .map_err(|_| "card watch failed")?;
+        }
+        let now = monotonic_ns();
+        if now <= last {
+            return Err("card watch clock stalled");
+        }
+        last = now;
     }
     // A clean server exit proves only that the client disconnected.
     // PID 1 must additionally have verified the bytes it received.
-    confirm(&mut owner, &mut output, || keeper.live())
+    match witness {
+        Some((owner, output)) => confirm(owner, output, || keeper.live()),
+        None => keeper.live(),
+    }
 }
 
 /// For the dedicated RAM comparison client only. Neither installed
@@ -356,6 +407,30 @@ pub fn read_only() -> i64 {
         Ok(()) => 0,
         Err(why) => {
             say!("warden: discard board comparison: {}", why);
+            1
+        }
+    }
+}
+
+fn rehearse() -> Result<()> {
+    let slot = board::rehearsal(&Hardware)?;
+    let (key, empty) = card::shutdown()?;
+    let mut keeper = Watch::new(start_required(&key, &empty, &[]).ok_or("no shutdown keeper")?);
+    let words = [
+        "emmc2-hz=100000000-100000000".into(),
+        "emmc2-io-mv=3300".into(),
+        "read-only".into(),
+    ];
+    serve_read(&mut keeper, &slot, words, None)
+}
+
+/// For the emulator's comparison client alone. No mailbox or write access.
+pub fn qemu_read_only() -> i64 {
+    say!("warden: QEMU ONLY read rehearsal, synthetic 100 MHz and 3.3 V");
+    match rehearse() {
+        Ok(()) => 0,
+        Err(why) => {
+            say!("warden: discard emulator comparison: {}", why);
             1
         }
     }

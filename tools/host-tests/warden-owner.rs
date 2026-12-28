@@ -19,6 +19,7 @@ struct Run {
     eof: bool,
     requests: usize,
     published: bool,
+    closed: bool,
     sleeping: bool,
     split: usize,
     lines_first: bool,
@@ -35,6 +36,11 @@ pub(super) fn monotonic_ns() -> u64 {
 }
 pub(super) fn sleep(delay: Duration) -> Result<(), ()> {
     step(|r| {
+        if matches!(mode(), "board-ask-frozen" | "board-sim-stalled") {
+            assert!(!r.sleeping, "continued sleeping on a frozen clock");
+            r.sleeping = true;
+            return;
+        }
         r.sleeping = true;
         r.now += delay.as_nanos() as u64;
         assert!(r.now < 90_000_000_000);
@@ -173,7 +179,9 @@ impl PollSet {
             if let PollTimeout::Millis(ms) = timeout {
                 assert!((1..=100).contains(&ms));
                 if events.is_empty() {
-                    r.now += ms as u64 * 1_000_000;
+                    if mode() != "board-sim-frozen" {
+                        r.now += ms as u64 * 1_000_000;
+                    }
                     r.sleeping |= r.published;
                 }
                 if mode() == "board-late" {
@@ -264,8 +272,15 @@ pub(super) fn spawn(cmd: &Command) -> Result<Child, ()> {
             }
             child.stdout = Some(File(vec![6]));
         } else {
-            assert_eq!(r.launches, [KEY, OWNER]);
-            assert!(r.eof && r.pipes[&6].is_empty());
+            let rate = if mode().starts_with("board-sim") {
+                assert_eq!(r.launches, [KEY]);
+                assert!(!r.writer_closed && !r.eof && !r.pipes.contains_key(&6));
+                (100_000_000, 100_000_000, true)
+            } else {
+                assert_eq!(r.launches, [KEY, OWNER]);
+                assert!(r.eof && r.pipes[&6].is_empty());
+                (71_000_000, 140_000_000, true)
+            };
             assert!(!cmd.input && cmd.inherited.is_empty());
             assert_eq!(
                 (cmd.caps, cmd.perm),
@@ -278,10 +293,7 @@ pub(super) fn spawn(cmd: &Command) -> Result<Child, ()> {
             );
             let tail: Vec<_> = cmd.args[1..].iter().map(|s| Some(s.as_str())).collect();
             let (input, ro) = cardfs::boot::told(&tail).unwrap();
-            assert_eq!(
-                (input.least, input.most, ro),
-                (71_000_000, 140_000_000, true)
-            );
+            assert_eq!((input.least, input.most, ro), rate);
             child.pid = SERVER;
             child.stdout = Some(File(vec![7]));
             if mode() == "board-probe-hup" {
@@ -292,7 +304,13 @@ pub(super) fn spawn(cmd: &Command) -> Result<Child, ()> {
             }
             let stdout = r.pipes.entry(7).or_default();
             stdout.push_back(b"READY\n".to_vec());
-            if matches!(mode(), "board-probe-timeout" | "board-probe-hup") {
+            if matches!(
+                mode(),
+                "board-probe-timeout"
+                    | "board-probe-hup"
+                    | "board-sim-frozen"
+                    | "board-sim-timeout"
+            ) {
                 stdout.clear();
             }
         }
@@ -316,7 +334,8 @@ pub(super) fn check(pid: i32) -> Result<Option<ExitStatus>, ()> {
             (OWNER, "board-probe-dead") => r.launches.contains(&SERVER),
             (OWNER, "board-owner-exit") => r.published,
             (OWNER, "board-after") => r.reaped.contains(&SERVER),
-            (KEY, "board-key-exit") => r.launches.contains(&SERVER),
+            (KEY, "board-key-exit" | "board-sim-key") => r.launches.contains(&SERVER),
+            (KEY, "board-sim-end-key") => r.reaped.contains(&SERVER),
             (SERVER, "board-owner-exit") => false,
             (SERVER, _) => r.published && r.sleeping,
             _ => false,
@@ -325,7 +344,10 @@ pub(super) fn check(pid: i32) -> Result<Option<ExitStatus>, ()> {
             return Ok(None);
         }
         r.reaped.push(pid);
-        Ok(Some(ExitStatus(i32::from(mode() == "board-server-error"))))
+        Ok(Some(ExitStatus(i32::from(matches!(
+            mode(),
+            "board-server-error" | "board-sim-error"
+        )))))
     })
 }
 pub(super) fn kill(pid: i32) -> Result<(), ()> {
@@ -345,9 +367,13 @@ pub(super) fn reap(pid: i32) -> Result<(), ()> {
 }
 pub(crate) fn publish() -> Result<(), ()> {
     step(|r| {
-        assert_eq!(r.requests, 1);
-        assert!(r.pipes[&6].is_empty());
-        if mode() == "board-publish" {
+        if mode().starts_with("board-sim") {
+            assert_eq!(r.requests, 0);
+        } else {
+            assert_eq!(r.requests, 1);
+            assert!(r.pipes[&6].is_empty());
+        }
+        if matches!(mode(), "board-publish" | "board-sim-publish") {
             return Err(());
         }
         r.published = true;
@@ -355,6 +381,18 @@ pub(crate) fn publish() -> Result<(), ()> {
             r.pipes.get_mut(&6).unwrap().push_back(vec![]);
         }
         Ok(())
+    })
+}
+
+pub(crate) fn close_report() -> i64 {
+    step(|r| {
+        assert!(r.published && !r.closed);
+        r.closed = true;
+        if mode() == "board-sim-close" {
+            -1
+        } else {
+            0
+        }
     })
 }
 
@@ -390,8 +428,10 @@ fn start(
     });
     let status = if case.starts_with("board-ask") {
         diagnostic::rs_main()
+    } else if case.starts_with("board-sim") {
+        rehearsal::rs_main()
     } else {
-        cm4::read_only()
+        reader::rs_main()
     };
     let run = step(std::mem::take);
     assert_eq!(run.reaped.len(), run.launches.len(), "{case}");
@@ -595,4 +635,84 @@ fn only_the_verified_slot() {
         .props
         .insert("/soc/firmware/mboxes".into(), cells(&[0x777]));
     assert!(board::comparison(&renamed).is_ok());
+}
+
+const SIM_MARK: &str = "/chosen/thylacine,qemu-read";
+
+fn simulation() -> Tree {
+    let mut t = ram();
+    t.props.insert(SIM_MARK.into(), vec![]);
+    t
+}
+
+#[test]
+fn rehearsal_requires_its_own_tree() {
+    let t = simulation();
+    assert!(board::diagnostic(&t).is_err());
+    assert!(board::comparison(&t).is_err());
+    assert!(card::plan(&t, None).is_err());
+    assert!(start(&t, "board-ok", 16, 6, false).1.launches.is_empty());
+    for (field, bytes) in [
+        (SIM_MARK, vec![0]),
+        (MARK, vec![]),
+        (BOOT, WORDS.to_vec()),
+        ("/aliases/mmc0", b"/another\0".to_vec()),
+    ] {
+        let mut bad = t.clone();
+        bad.props.insert(field.into(), bytes);
+        let (rc, r) = start(&bad, "board-sim", 0, 0, false);
+        assert!(rc == 1 && r.launches.is_empty(), "{field}");
+    }
+    for bad in [ram(), fixture()] {
+        let (rc, r) = start(&bad, "board-sim", 0, 0, false);
+        assert!(rc == 1 && r.launches.is_empty());
+    }
+}
+
+#[test]
+fn read_rehearsal_has_no_mailbox() {
+    let (rc, r) = start(&simulation(), "board-sim", 0, 0, false);
+    assert_eq!(rc, 0);
+    assert!(event(|l| l.messages.contains("QEMU ONLY")));
+    assert_eq!(r.launches, [KEY, SERVER]);
+    assert!(r.published && r.closed && r.sleeping);
+    assert_eq!(r.requests, 0);
+    assert_eq!(r.reaped, [SERVER, KEY]);
+    assert_eq!(r.stops, [KEY]);
+}
+
+#[test]
+fn rehearsal_failure_is_final() {
+    for case in [
+        "board-sim-publish",
+        "board-sim-close",
+        "board-sim-timeout",
+        "board-sim-key",
+        "board-sim-error",
+        "board-sim-end-key",
+    ] {
+        let (rc, r) = start(&simulation(), case, 0, 0, false);
+        assert_eq!(rc, 1, "{case}");
+        assert_eq!(r.launches, [KEY, SERVER]);
+        assert_eq!(
+            r.published,
+            matches!(
+                case,
+                "board-sim-close" | "board-sim-error" | "board-sim-end-key"
+            )
+        );
+        if !matches!(case, "board-sim-error" | "board-sim-end-key") {
+            assert_eq!(r.stops[0], SERVER, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_stalled_clock_ends_startup() {
+    let (rc, r) = start(&simulation(), "board-sim-frozen", 0, 0, false);
+    assert_eq!((rc, r.published, r.stops), (1, false, vec![SERVER, KEY]));
+    let (rc, r) = start(&simulation(), "board-sim-stalled", 0, 0, false);
+    assert_eq!((rc, r.published, r.stops), (1, true, vec![SERVER, KEY]));
+    let (rc, r) = start(&ram(), "board-ask-frozen", 0, 0, false);
+    assert_eq!((rc, r.published, r.stops), (1, false, vec![OWNER]));
 }

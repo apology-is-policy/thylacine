@@ -38,6 +38,24 @@ def tree(out):
 # Each mutant must build and fail the named test. A syntax error, timeout
 # or unrelated test failure is not evidence that the regression was caught.
 MUTANTS = [
+    ('accept-emulator-tree', 'if t.prop(card::QEMU_READ)?.is_some()', 'if false',
+     'owner::rehearsal_requires_its_own_tree'),
+    ('allow-marker-data', 'if t.required(card::QEMU_READ)? != b""', 'if false',
+     'owner::rehearsal_requires_its_own_tree'),
+    ('rehearsal-no-rate', '"emmc2-hz=100000000-100000000".into()', '"emmc2-hz=71000000-140000000".into()',
+     'owner::read_rehearsal_has_no_mailbox'),
+    ('rehearsal-write', '"read-only".into()', '"writable".into()',
+     'owner::read_rehearsal_has_no_mailbox'),
+    ('rehearsal-keeper-gone', 'None => keeper.live(),', 'None => Ok(()),',
+     'owner::rehearsal_failure_is_final'),
+    ('rehearsal-no-close', 'if unsafe { libthyla_rs::t_close(1) } < 0', 'if false',
+     'owner::read_rehearsal_has_no_mailbox'),
+    ('clock-stalled-probe', 'if idle && until.last == before', 'if false',
+     'owner::a_stalled_clock_ends_startup'),
+    ('clock-stalled-watch', 'if now <= last {', 'if false {',
+     'owner::a_stalled_clock_ends_startup'),
+    ('clock-stalled-query', 'if run.last == before', 'if false',
+     'owner::a_stalled_clock_ends_startup'),
     ('mailbox-too-much-dma', 'dma = "pool: 4096"', 'dma = "pool: 8192"',
      'owner::diagnostic_cannot_launch_card'),
     ('duplicate-provider', 'if links.windows(2).any', 'if false && links.windows(2).any',
@@ -56,11 +74,11 @@ MUTANTS = [
      'owner::require_exact_record_and_live_owner'),
     ('no-post-probe-check', 'quiet(output)?;\n    owner', '/* no check */\n    owner',
      'owner::revoke_before_publication'),
-    ('miss-probe-hup', 'Some(&output),', 'None,',
+    ('miss-probe-hup', 'Some(&**output),', 'None,',
      'owner::closing_stdout_revokes_a_live_owner'),
-    ('miss-watch-hup', 'watch_output(&output, PollTimeout::Millis(READY_POLL_MS))?;',
+    ('miss-watch-hup', 'watch_output(output, PollTimeout::Millis(READY_POLL_MS))?;',
      'sleep(Duration::from_millis(100)).unwrap();', 'owner::closing_stdout_revokes_a_live_owner'),
-    ('ignore-final-answer', 'confirm(&mut owner, &mut output, || keeper.live())', 'Ok(())',
+    ('ignore-final-answer', 'confirm(owner, output, || keeper.live())', 'Ok(())',
      'owner::loss_voids_the_comparison'),
     ('accept-owner-death', 'if self.ended()? {', 'if false {',
      'owner::require_exact_record_and_live_owner'),
@@ -129,7 +147,7 @@ def main(work, mutants):
         closing = '\n' + ('    ' if indent == '    ' else '') + '}'
         return broker[start:broker.index(closing, start) + len(closing)]
 
-    # Compile both real entry functions as distinct modules, leaving off
+    # Compile the real entry functions as distinct modules, leaving off
     # crate attributes and the C ABI off so assertions inside the host
     # doubles unwind into the test runner instead of aborting the process.
     def entry(module, path):
@@ -139,6 +157,8 @@ def main(work, mutants):
 
     functions = [
         entry('diagnostic', WARDEN.parent / 'examples/cm4-query.rs'),
+        entry('reader', WARDEN.parent / 'examples/cm4-read.rs'),
+        entry('rehearsal', WARDEN.parent / 'examples/qemu-read.rs'),
         entry('installed', WARDEN / 'main.rs'),
         entry('emulator', WARDEN.parent / 'examples/qemu-card.rs').replace(
             'libthyla_rs::t_putstr', 'crate::libthyla_rs::t_putstr'),

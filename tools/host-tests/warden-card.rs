@@ -657,6 +657,9 @@ mod libthyla_rs {
     }
     pub unsafe fn t_close(fd: i32) -> i64 {
         assert_eq!(fd, 1);
+        if crate::mode().starts_with("board-") {
+            return crate::owner::close_report();
+        }
         0
     }
     pub unsafe fn t_wait_pid_for(pid: i32, flags: i32, word: &mut i32) -> i64 {
