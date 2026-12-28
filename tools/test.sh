@@ -578,6 +578,9 @@ case "$result" in
                             2:*|3:on:tcg|3:auto:tcg|3:auto:hvf) return 1 ;;   # run-vm.sh declares it for these
                         esac
                         return 0 ;;
+                    # What a board has and QEMU's virt never: a bus whose devices reach a part of
+                    # the memory, the BCM2711's generator of random numbers.
+                    thylacine.devmem|thylacine.rng200) return 0 ;;
                     /lib/libc.so) [[ ! -f "$REPO_ROOT/build/sysroot/lib/libc.so" ]] ;;
                     *) return 1 ;;
                 esac

@@ -31,22 +31,24 @@ struct fdt_header_be {
     uint32_t size_dt_struct;
 };
 
+// How deep a node may lie. dtb_init refuses a deeper tree, so the per-depth stacks
+// below hold every node.
+#define DTB_MAX_DEPTH 16
+
 // Internal cached state. Set by dtb_init(); read by all other entry points.
 //
-// P3-Bda: `relocated` is true after `dtb_relocate_to_buffer` has copied
-// the DTB blob to a kernel direct-map buffer. When true, `struct_kva`
-// and `strings_kva` are valid and dtb_struct_base / dtb_strings_base
-// return them; when false, those helpers fall back to the original PA
-// via TTBR0 identity.
+// `copy` is the kernel's own copy in the direct map once dtb_relocate_to_buffer
+// has made it; before that the blob is read where firmware put it, through the
+// TTBR0 identity map.
 static struct {
     bool ready;
-    bool relocated;
+    enum dtb_health health;
     paddr_t base;
-    const uint8_t *struct_kva;       // direct-map KVA of struct block (post-relocate)
-    const char    *strings_kva;      // direct-map KVA of strings block (post-relocate)
+    uint8_t *copy;
     uint32_t totalsize;
     uint32_t off_struct;
     uint32_t off_strings;
+    uint32_t off_reserve;
     uint32_t size_struct;
     uint32_t size_strings;
 } g_dtb;
@@ -83,11 +85,6 @@ static inline uint32_t be32_load(const void *p) {
     return be32_to_host(v);
 }
 
-// (be64_load was previously declared here as two be32_load calls. It was
-// unused after switching dtb_get_memory and dtb_get_compat_reg to the
-// shared read_reg_pair() helper, which inlines the four 4-byte loads
-// directly. Removed at P1-C cleanup to silence -Wunused-function.)
-
 // ---------------------------------------------------------------------------
 // Minimal helpers (no libc).
 // ---------------------------------------------------------------------------
@@ -111,68 +108,139 @@ static inline bool k_streq(const char *a, const char *b) {
     return *a == *b;
 }
 
-// True iff the NUL-terminated string `needle` appears in the NUL-separated
-// list of strings in `[buf, buf+len)`. The DTB's "compatible" property is
-// a list of NUL-terminated strings packed back-to-back; we scan it linearly.
-static bool stringlist_contains(const char *buf, uint32_t len, const char *needle) {
-    uint32_t i = 0;
-    while (i < len) {
-        const char *entry = buf + i;
-        if (k_streq(entry, needle)) {
-            return true;
-        }
-        // Advance past this entry's NUL.
-        size_t l = k_strlen(entry);
-        i += (uint32_t)(l + 1);
-    }
-    return false;
+static bool k_strneq(const char *a, const char *b, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (a[i] != b[i]) return false;
+    return true;
 }
 
 // ---------------------------------------------------------------------------
 // Header validation.
 // ---------------------------------------------------------------------------
 
-bool dtb_init(paddr_t base) {
-    g_dtb.ready = false;
+static inline uint32_t align4(uint32_t n) {
+    return (n + 3u) & ~3u;
+}
 
-    if (base == 0) {
-        return false;
+// Whether the structure block is one whole tree. Every other function of this
+// file stands on it: they walk without a bound of their own, and stop at a
+// malformed token as they do at the end. So: one root, and at offset 0, which is
+// how DTB_NODE_ROOT names it; every name ends and every value lies inside its
+// block; a node's properties come before its children; no node is deeper than the
+// stacks here; the end token closes the block.
+//
+// It runs with the MMU off: words are loaded aligned, everything else by bytes.
+static bool tree_is_whole(const uint8_t *tree, const char *strings) {
+    const uint32_t size = g_dtb.size_struct, nstrings = g_dtb.size_strings;
+    uint32_t depth = 0, last = FDT_NOP;
+    for (uint32_t at = 0; size - at >= 4; ) {
+        const uint32_t tok = be32_load(tree + at);
+        at += 4;
+        switch (tok) {
+        case FDT_NOP:
+            continue;
+        case FDT_BEGIN_NODE: {
+            if (depth == 0 && at != 4) return false;
+            if (++depth > DTB_MAX_DEPTH) return false;
+            const uint32_t left = size - at;
+            const size_t l = k_strnlen((const char *)tree + at, left);
+            if (l == left) return false;
+            at += align4((uint32_t)l + 1u);     // size is a multiple of 4, so at <= size
+            break;
+        }
+        case FDT_END_NODE:
+            if (depth == 0) return false;
+            depth--;
+            break;
+        case FDT_PROP: {
+            // One in front of the root or behind it fails at the root's own check or here.
+            if (last == FDT_END_NODE || size - at < 8) return false;
+            const uint32_t len = be32_load(tree + at), nameoff = be32_load(tree + at + 4);
+            at += 8;
+            if (len > size - at) return false;
+            at += align4(len);
+            if (nameoff >= nstrings) return false;
+            const uint32_t left = nstrings - nameoff;
+            if (k_strnlen(strings + nameoff, left) == left) return false;
+            break;
+        }
+        case FDT_END:
+            return depth == 0 && last == FDT_END_NODE && at == size;
+        default:
+            return false;
+        }
+        last = tok;
     }
+    return false;
+}
 
-    // P3-Bda: dtb_init runs at boot_main entry (pre-phys_init). It reads
-    // the FDT header via TTBR0 identity (PA-as-VA at the original PA).
-    // Direct-map reads at this point in boot empirically fail — likely
-    // due to data-cache state inherited from pre-mmu-on (the cache was
-    // off through build_page_tables; first MMU walks may hit stale
-    // cache lines on some CPU implementations). The relocation step
-    // (dtb_relocate_to_buffer, called from boot_main post-phys_init)
-    // copies the blob to a buddy-allocated buffer; from then on,
-    // dtb_struct_base / dtb_strings_base read through the direct-map
-    // KVA of that buffer, and TTBR0 identity is no longer needed.
+// Whether [a, a_end) and [b, b_end) have a byte in common.
+static inline bool meet(uint64_t a, uint64_t a_end, uint64_t b, uint64_t b_end) {
+    return a < b_end && b < a_end;
+}
+
+// The header's table of reserved memory ends with an entry of zeros, inside the
+// blob and before another block: zeros of theirs are no end of this table. (Its
+// entries are pairs of 64-bit values, on eight bytes.)
+static bool reserves_end(const uint8_t *blob) {
+    const uint64_t from = g_dtb.off_reserve;
+    const uint64_t tree = g_dtb.off_struct, names = g_dtb.off_strings;
+    for (uint64_t at = from; at + 16 <= g_dtb.totalsize; at += 16) {
+        if (meet(from, at + 16, tree, tree + g_dtb.size_struct) ||
+            meet(from, at + 16, names, names + g_dtb.size_strings)) return false;
+        const uint8_t *e = blob + at;
+        if ((be32_load(e) | be32_load(e + 4) | be32_load(e + 8) | be32_load(e + 12)) == 0)
+            return true;
+    }
+    return false;
+}
+
+static enum dtb_health examine(paddr_t base) {
+    if (base == 0) return DTB_ABSENT;
+    // Linux's boot protocol for arm64 gives both bounds; a word at an address of
+    // four and an odd word would fault here with the MMU off.
+    if ((base & 7u) != 0) return DTB_MISPLACED;
+
+    const uint8_t *blob = (const uint8_t *)(uintptr_t)base;
     const struct fdt_header_be *hdr = (const struct fdt_header_be *)(uintptr_t)base;
-
-    uint32_t magic = be32_to_host(hdr->magic);
-    if (magic != FDT_MAGIC) {
-        return false;
-    }
-
-    uint32_t version = be32_to_host(hdr->version);
-    uint32_t last_comp = be32_to_host(hdr->last_comp_version);
-    // We support FDT spec v17 (current). last_comp_version <= 16 means the
-    // DTB is backward-compatible with v16, which is what we parse.
-    if (version < 17 || last_comp > 17) {
-        return false;
-    }
+    if (be32_to_host(hdr->magic) != FDT_MAGIC) return DTB_NOT_A_TREE;
+    // Version 17 is what we read; a tree says itself how old a reader may be.
+    if (be32_to_host(hdr->version) < 17 || be32_to_host(hdr->last_comp_version) > 17)
+        return DTB_VERSION;
 
     g_dtb.base         = base;
     g_dtb.totalsize    = be32_to_host(hdr->totalsize);
     g_dtb.off_struct   = be32_to_host(hdr->off_dt_struct);
     g_dtb.off_strings  = be32_to_host(hdr->off_dt_strings);
+    g_dtb.off_reserve  = be32_to_host(hdr->off_mem_rsvmap);
     g_dtb.size_struct  = be32_to_host(hdr->size_dt_struct);
     g_dtb.size_strings = be32_to_host(hdr->size_dt_strings);
-    g_dtb.ready        = true;
 
-    return true;
+    const uint64_t total = g_dtb.totalsize, head = sizeof(struct fdt_header_be);
+    const uint64_t tree = g_dtb.off_struct, tree_end = tree + g_dtb.size_struct;
+    const uint64_t names = g_dtb.off_strings, names_end = names + g_dtb.size_strings;
+    if (total > DTB_SIZE_MAX) return DTB_BLOCKS;
+    if (tree < head || tree_end > total || names < head || names_end > total) return DTB_BLOCKS;
+    if (meet(tree, tree_end, names, names_end)) return DTB_BLOCKS;
+    if (((tree | tree_end) & 3u) != 0) return DTB_BLOCKS;
+    if (g_dtb.off_reserve < head || (g_dtb.off_reserve & 7u) != 0 || !reserves_end(blob))
+        return DTB_RESERVES;
+    return tree_is_whole(blob + tree, (const char *)blob + names) ? DTB_SOUND : DTB_STRUCTURE;
+}
+
+// It reads the blob at its physical address: with the MMU off, or through the
+// TTBR0 identity map. dtb_relocate_to_buffer, called once pages can be had, copies
+// it into the direct map, and that identity map is needed no longer.
+bool dtb_init(paddr_t base) {
+    g_dtb.ready  = false;
+    g_dtb.copy   = NULL;
+    g_dtb.health = examine(base);
+    g_dtb.ready  = g_dtb.health == DTB_SOUND;
+    return g_dtb.ready;
+}
+
+enum dtb_health dtb_health(void) {
+    return g_dtb.health;
 }
 
 bool dtb_is_ready(void) {
@@ -196,10 +264,8 @@ u32 dtb_get_total_size(void) {
 //   1. The DTB blob has been copied byte-for-byte to a buddy-allocated
 //      buffer (size = ceil(totalsize / PAGE_SIZE) pages, KP_ZERO so any
 //      tail past totalsize is zeroed).
-//   2. g_dtb.struct_kva and g_dtb.strings_kva point into the buffer at
-//      the appropriate offsets — direct-map KVAs (0xFFFF_0000_*).
-//   3. g_dtb.relocated = true. dtb_struct_base / dtb_strings_base now
-//      return the KVAs.
+//   2. g_dtb.copy points to the buffer in the direct map, and dtb_blob
+//      answers it from then on.
 //
 // The original PA's data is still readable via TTBR0 identity until P3-Bd
 // retires that mapping; after retirement, ONLY the buffer is reachable
@@ -227,7 +293,7 @@ static unsigned bytes_to_order(u64 bytes) {
 
 bool dtb_relocate_to_buffer(void) {
     if (!g_dtb.ready)     return false;
-    if (g_dtb.relocated)  return true;          // idempotent
+    if (g_dtb.copy)       return true;          // idempotent
 
     // Allocate enough buddy pages to hold `totalsize` bytes. Real DTBs
     // are tiny: QEMU virt ≈ 1 KiB; bare metal ≈ 30 KiB. order=0 covers
@@ -246,11 +312,7 @@ bool dtb_relocate_to_buffer(void) {
         buf_kva[i] = src[i];
     }
 
-    // Switch the parser to read through the buffer.
-    g_dtb.struct_kva  = buf_kva + g_dtb.off_struct;
-    g_dtb.strings_kva = (const char *)buf_kva + g_dtb.off_strings;
-    g_dtb.relocated   = true;
-
+    g_dtb.copy = buf_kva;
     return true;
 }
 
@@ -264,25 +326,21 @@ bool dtb_relocate_to_buffer(void) {
 //   FDT_END_NODE                                         close node
 //   FDT_END                                              end of structure
 //
-// We walk it with a simple loop. Callers express what they want via small
+// dtb_init has shown that the block is one whole tree, so the walker asks
+// nothing of it. We walk it with a simple loop. Callers express what they want via small
 // callback-style helpers below (find compatible, get reg, etc.).
 // ---------------------------------------------------------------------------
 
+static const uint8_t *dtb_blob(void) {
+    return g_dtb.copy ? g_dtb.copy : (const uint8_t *)(uintptr_t)g_dtb.base;
+}
+
 static const uint8_t *dtb_struct_base(void) {
-    // P3-Bda: post-relocation use direct-map KVA into the kernel buffer;
-    // pre-relocation fall back to TTBR0 identity at the original PA.
-    if (g_dtb.relocated) return g_dtb.struct_kva;
-    return (const uint8_t *)(uintptr_t)g_dtb.base + g_dtb.off_struct;
+    return dtb_blob() + g_dtb.off_struct;
 }
 
 static const char *dtb_strings_base(void) {
-    if (g_dtb.relocated) return g_dtb.strings_kva;
-    return (const char *)(uintptr_t)g_dtb.base + g_dtb.off_strings;
-}
-
-// Align `n` up to a 4-byte boundary.
-static inline uint32_t align4(uint32_t n) {
-    return (n + 3u) & ~3u;
+    return (const char *)dtb_blob() + g_dtb.off_strings;
 }
 
 // Walker state. Tracks current position in the structure block + the
@@ -325,7 +383,6 @@ static uint32_t walker_next(struct fdt_walker *w,
             w->depth--;
             return FDT_END_NODE;
         case FDT_PROP: {
-            if (w->cur + 8 > w->end) return 0;
             uint32_t len     = be32_load(w->cur);     w->cur += 4;
             uint32_t nameoff = be32_load(w->cur);     w->cur += 4;
             const uint8_t *data = w->cur;
@@ -340,7 +397,6 @@ static uint32_t walker_next(struct fdt_walker *w,
         case FDT_END:
             return FDT_END;
         default:
-            // Malformed DTB. Bail out with FDT_END to stop the walk.
             return FDT_END;
         }
     }
@@ -348,581 +404,795 @@ static uint32_t walker_next(struct fdt_walker *w,
 }
 
 // ---------------------------------------------------------------------------
-// Memory and compatible-reg lookups.
+// A node's properties, its registers, and the nodes of a kind.
 // ---------------------------------------------------------------------------
 
-// Read a (base, size) pair from a `reg` property. With #address-cells=2 and
-// #size-cells=2 (QEMU virt convention), the property is 16 bytes: 4 cells
-// × 4 bytes. We do four separate 4-byte loads rather than two 8-byte loads
-// to keep accesses 4-byte-aligned (be64_load works similarly via two be32
-// loads, but doing it explicitly here makes intent obvious and resists
-// any future compiler change that might widen the access).
-static void read_reg_pair(const uint8_t *propdata, uint64_t *base, uint64_t *size) {
-    uint32_t b_hi = be32_load(propdata);
-    uint32_t b_lo = be32_load(propdata + 4);
-    uint32_t s_hi = be32_load(propdata + 8);
-    uint32_t s_lo = be32_load(propdata + 12);
-    *base = ((uint64_t)b_hi << 32) | b_lo;
-    *size = ((uint64_t)s_hi << 32) | s_lo;
+// s, a whole string, is the n bytes of `name` and nothing more.
+static bool is_name(const char *s, const char *name, size_t n) {
+    return k_strneq(s, name, n) && s[n] == '\0';
 }
 
-bool dtb_get_memory(u64 *base, u64 *size) {
-    if (!g_dtb.ready) return false;
-
-    struct fdt_walker w;
-    walker_start(&w);
-
-    bool in_memory = false;
-    int memory_depth = -1;
-
-    for (;;) {
-        const char *name = NULL, *propname = NULL;
-        const uint8_t *propdata = NULL;
-        uint32_t proplen = 0;
-        uint32_t tok = walker_next(&w, &name, &propname, &propdata, &proplen);
-        if (tok == FDT_END) break;
-
-        if (tok == FDT_BEGIN_NODE) {
-            // Memory nodes are named "memory" or "memory@<addr>". Match
-            // the unit-name form via a 7-byte prefix probe (the trailing
-            // '@' is what distinguishes "memory" the prefix from a node
-            // whose name happens to start with the letters 'memory' but
-            // is something else — defensive even though no such node
-            // exists in QEMU virt).
-            bool is_memory = k_streq(name, "memory");
-            if (!is_memory) {
-                int i;
-                static const char prefix[] = "memory@";
-                for (i = 0; i < (int)sizeof(prefix) - 1; i++) {
-                    if (name[i] != prefix[i]) break;
-                }
-                is_memory = (i == (int)sizeof(prefix) - 1);
-            }
-            if (!in_memory && is_memory) {
-                in_memory = true;
-                memory_depth = w.depth;
-            }
-            continue;
-        }
-        if (tok == FDT_END_NODE) {
-            if (in_memory && w.depth < memory_depth) {
-                in_memory = false;
-            }
-            continue;
-        }
-        if (tok == FDT_PROP && in_memory && k_streq(propname, "reg")) {
-            // QEMU virt convention: #address-cells = 2, #size-cells = 2.
-            // Each (base, size) entry is 4 cells = 16 bytes. Take the
-            // first entry; multi-bank memory is post-v1.0.
-            if (proplen < 16) return false;
-            read_reg_pair(propdata, base, size);
+static u32 prop_be32(const u8 *p) {
+    return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
+}
+// Tri-state: absent=0, present=1, malformed/duplicate=-1. Optional
+// properties must not turn malformed firmware into a default value.
+// `name` is n bytes long and need not end there.
+static int prop_named(u32 node, const char *name, size_t n, const u8 **data, u32 *len) {
+    const char *own, *prop = NULL; u32 ownlen;
+    if (!dtb_node_at(node, &own, &ownlen)) return 0;
+    const u8 *p = NULL; u32 bytes = 0;
+    bool found = false;
+    // A node's properties come before its children (tree_is_whole), so nothing below it
+    // is walked: before the MMU is on, every word costs an access to the memory itself.
+    struct fdt_walker w = { (const u8 *)own + align4(ownlen + 1u), dtb_struct_base() + g_dtb.size_struct, 0 };
+    while (walker_next(&w, NULL, &prop, &p, &bytes) == FDT_PROP) {
+        if (!is_name(prop, name, n)) continue;
+        if (found) return -1; // duplicate property is not absence
+        *data = p; *len = bytes; found = true;
+    }
+    return found;
+}
+static int node_prop(u32 node, const char *name, const u8 **data, u32 *len) {
+    return prop_named(node, name, k_strlen(name), data, len);
+}
+static bool node_u32(u32 node, const char *name, u32 *value) {
+    const u8 *p; u32 len;
+    if (node_prop(node, name, &p, &len) != 1 || len != 4) return false;
+    *value = prop_be32(p); return true;
+}
+bool dtb_node_compat(u32 node, const char *compat) {
+    const u8 *p; u32 len;
+    if (node_prop(node, "compatible", &p, &len) != 1) return false;
+    // Unlike the early parser's trusted string helper, bound every string.
+    for (u32 off = 0; off < len;) {
+        u32 end = off;
+        while (end < len && p[end]) end++;
+        if (end == len) return false;
+        if (k_strlen(compat) == end - off && k_streq((const char *)p + off, compat))
             return true;
-        }
+        off = end + 1;
     }
     return false;
 }
+static u64 prop_cells(const u8 *p, u32 cells) {
+    return cells == 1 ? prop_be32(p) : ((u64)prop_be32(p) << 32) | prop_be32(p + 4);
+}
+// The value is one string and nothing more.
+static bool one_string(const u8 *p, u32 len) {
+    return len != 0 && k_strnlen((const char *)p, len) == len - 1;
+}
+static bool prop_says(const u8 *p, u32 len, const char *word) {
+    return one_string(p, len) && k_streq((const char *)p, word);
+}
+enum dtb_state dtb_node_state(u32 node) {
+    enum dtb_state state = DTB_STATE_ON;
+    if (!g_dtb.ready) return DTB_STATE_OTHER;
+    for (u32 depth = 0; depth < DTB_MAX_DEPTH; depth++) {
+        const u8 *p; u32 len;
+        const int status = node_prop(node, "status", &p, &len);
+        if (status == 1 && prop_says(p, len, "disabled")) return DTB_STATE_OFF;
+        if (status < 0 || (status == 1 && !prop_says(p, len, "okay") && !prop_says(p, len, "ok")))
+            state = DTB_STATE_OTHER;
+        if (node == DTB_NODE_ROOT) return state;
+        u32 parent;
+        if (!dtb_node_parent(node, &parent) || parent == node) break;
+        node = parent;
+    }
+    return DTB_STATE_OTHER;
+}
+bool dtb_node_enabled(u32 node) {
+    return dtb_node_state(node) == DTB_STATE_ON;
+}
 
-// Maximum DTB node nesting depth supported. QEMU virt's tree is < 5 deep;
-// 16 is a generous static cap. Exceeding it is malformed-DTB territory
-// (or an attacker-controlled DTB; we'd panic, not silently corrupt).
-#define DTB_MAX_DEPTH 16
+// The unit-address widths of a bus. False when one is given wrongly. A width that
+// is given and is neither 1 nor 2 is no CPU address (PCI has three cells, a CPU
+// or an I2C bus no size): *usable is false then.
+static bool bus_widths(u32 bus, u32 *ac, u32 *sc, bool *usable) {
+    static const char names[2][15] = { "#address-cells", "#size-cells" };
+    u32 *const out[2] = { ac, sc };
+    *usable = true;
+    for (u32 i = 0; i < 2; i++) {
+        const u8 *p; u32 len;
+        int present = node_prop(bus, names[i], &p, &len);
+        if (present < 0 || (present && len != 4)) return false;
+        *out[i] = present ? prop_be32(p) : (i == 0 ? 2u : 1u);
+        if (*out[i] != 1 && *out[i] != 2) *usable = false;
+    }
+    return true;
+}
+
+// [a, a + n) does not wrap; the empty range at the very top is refused too.
+static bool range_holds(u64 a, u64 n) {
+    return a <= ~0ull - n;
+}
+
+// `bus` is the node's parent, here and in reg_on.
+static int reg_tuples(u32 node, u32 bus, u32 *ac, u32 *sc, const u8 **reg) {
+    u32 len; bool usable;
+    int present = node_prop(node, "reg", reg, &len);
+    if (present == 0) return 0;
+    if (present < 0 || !bus_widths(bus, ac, sc, &usable)) return -1;
+    if (!usable) return 0;
+    const u32 tuple = (*ac + *sc) * 4;
+    return len % tuple == 0 ? (int)(len / tuple) : -1;
+}
+
+int dtb_node_regs(u32 node) {
+    u32 bus, ac, sc; const u8 *reg;
+    return dtb_node_parent(node, &bus) && node != bus ? reg_tuples(node, bus, &ac, &sc, &reg) : 0;
+}
+
+// An address on a bus. PCI's has a cell before it that says of what kind it is.
+static u64 bus_address(const u8 *p, u32 cells) {
+    return cells == 3 ? prop_cells(p + 4, 2) : prop_cells(p, cells);
+}
+
+// What a device asks for may go through PCI, whose addresses have three cells; a size has one or
+// two everywhere.
+static bool dma_widths(u32 ac, u32 sc) {
+    return ac - 1u <= 2u && sc - 1u <= 1u;
+}
+
+// Where the CPU has the bytes [*at, *at + *size) of `bus`, whose widths are `ac` and `sc`: up
+// through every bus above it. The tree is no deeper than DTB_MAX_DEPTH. With `dma` it is a
+// device of that bus that goes there, `dma-ranges` say where it comes out, and what of it gets
+// through every bus is the answer: NONE when that is nothing.
+static enum dtb_reg seen_by_cpu(u32 bus, u32 ac, u32 sc, bool dma, u64 *size, u64 *at) {
+    u64 addr = *at, bytes = *size;
+    if (!range_holds(addr, bytes)) return DTB_REG_BAD;
+    while (bus != DTB_NODE_ROOT) {
+        u32 parent, pac, psc, len; const u8 *p; bool usable;
+        if (!dtb_node_parent(bus, &parent) || !bus_widths(parent, &pac, &psc, &usable))
+            return DTB_REG_BAD;
+        if (dma) usable = dma_widths(pac, psc);
+        const int said = node_prop(bus, dma ? "dma-ranges" : "ranges", &p, &len);
+        // A bus without `ranges` cannot be reached by the CPU, nor one behind a
+        // parent whose addresses are no CPU addresses. What a device asks for goes through one
+        // that says nothing of it as it is.
+        if (!usable || said < 0 || (!said && !dma)) return DTB_REG_BAD;
+        if (said && len != 0) {
+            const u32 stride = (ac + pac + sc) * 4;
+            if (len % stride) return DTB_REG_BAD;
+            bool found = false; u64 host = 0, part = 0;
+            for (u32 off = 0; off < len; off += stride) {
+                const u64 child = bus_address(p + off, ac);
+                const u64 there = bus_address(p + off + ac * 4, pac);
+                const u64 span  = prop_cells(p + off + (ac + pac) * 4, sc);
+                if (span == 0) continue;
+                if (!range_holds(child, span) || !range_holds(there, span)) return DTB_REG_BAD;
+                if (found || !meet(addr, addr + bytes, child, child + span)) continue;
+                // The first window with a part of the tuple decides, as in Linux: a Raspberry
+                // Pi 4 has narrow ones, and behind them one over all. A register block has to be in
+                // it whole.
+                const u64 before = addr < child ? child - addr : 0, from = addr + before - child;
+                part = bytes - before < span - from ? bytes - before : span - from;
+                if (part != bytes && !dma) return DTB_REG_BAD;
+                found = true;
+                host = there + from;
+            }
+            if (!found) return dma ? DTB_REG_NONE : DTB_REG_BAD;
+            addr = host;
+            bytes = part;
+        } else if (!dma && (ac != pac || sc != psc)) {
+            return DTB_REG_BAD;                 // identity between unlike widths says nothing
+        }
+        bus = parent; ac = pac; sc = psc;
+    }
+    *at = addr;
+    *size = bytes;
+    return DTB_REG_OK;
+}
+
+static enum dtb_reg reg_on(u32 node, u32 bus, u32 idx, u64 *pa, u64 *size) {
+    u32 ac, sc; const u8 *p;
+    const int tuples = reg_tuples(node, bus, &ac, &sc, &p);
+    if (tuples < 0) return DTB_REG_BAD;
+    if (idx >= (u32)tuples) return DTB_REG_NONE;
+    p += (size_t)idx * (ac + sc) * 4;
+    u64 addr = prop_cells(p, ac);
+    u64 bytes = prop_cells(p + ac * 4, sc);
+    if (bytes == 0) return DTB_REG_NONE;
+    if (seen_by_cpu(bus, ac, sc, false, &bytes, &addr) != DTB_REG_OK) return DTB_REG_BAD;
+    *pa = addr;
+    *size = bytes;
+    return DTB_REG_OK;
+}
+
+enum dtb_reg dtb_node_reg(u32 node, u32 idx, u64 *pa, u64 *size) {
+    u32 bus;
+    if (!pa || !size) return DTB_REG_BAD;
+    return dtb_node_parent(node, &bus) && node != bus ? reg_on(node, bus, idx, pa, size) : DTB_REG_NONE;
+}
+
+bool dtb_next_node(u32 *node) {
+    if (!g_dtb.ready || !node) return false;
+    struct fdt_walker w;
+    walker_start(&w);
+    if (*node != DTB_NODE_NONE) {
+        const char *nm; u32 nl;
+        if (!dtb_node_at(*node, &nm, &nl)) return false;
+        w.cur = (const uint8_t *)nm + align4(nl + 1u);
+    }
+    for (;;) {
+        const char *name = NULL;
+        uint32_t tok = walker_next(&w, &name, NULL, NULL, NULL);
+        if (tok == FDT_END) return false;
+        if (tok != FDT_BEGIN_NODE) continue;
+        *node = (u32)((const uint8_t *)name - dtb_struct_base()) - 4u;
+        return true;
+    }
+}
+
+bool dtb_next_compat(const char *compat, u32 *node) {
+    if (!compat) return false;
+    while (dtb_next_node(node))
+        if (dtb_node_compat(*node, compat)) return true;
+    return false;
+}
+
+// The same, over the enabled ones.
+static bool next_enabled(const char *compat, u32 *node) {
+    while (dtb_next_compat(compat, node))
+        if (dtb_node_enabled(*node)) return true;
+    return false;
+}
+
+bool dtb_first_enabled(const char *compat, u32 *node) {
+    if (!node) return false;
+    *node = DTB_NODE_NONE;
+    return next_enabled(compat, node);
+}
 
 bool dtb_get_compat_reg(const char *compat, u64 *base, u64 *size) {
     return dtb_get_compat_reg_n(compat, 0, base, size);
 }
 
-// Walk the structure block; for every node, track its compatible-match
-// status and its reg property bounds (data + length). On END_NODE for a
-// matched node, check whether reg has at least (idx+1) pairs and emit
-// the requested pair.
-//
-// The reg property under #address-cells = 2, #size-cells = 2 (QEMU virt
-// + ARM64 Linux convention) packs each (base, size) entry into 16
-// bytes; we generalize over multi-region reg via the index argument.
-// Per-call upper bound on idx. Real reg properties never have more
-// than a handful of pairs; bound at 64 prevents `(idx + 1) * 16u`
-// from overflowing u32 (which would make the bounds check below
-// vacuously true and let the caller read past the property buffer).
-#define DTB_REG_MAX_IDX   64u
-
+// The first enabled node of the kind answers, or none does: a later node is
+// another device, not a second opinion on this one.
 bool dtb_get_compat_reg_n(const char *compat, u32 idx, u64 *base, u64 *size) {
-    if (!g_dtb.ready) return false;
-    if (idx > DTB_REG_MAX_IDX) return false;
-
-    struct fdt_walker w;
-    walker_start(&w);
-
-    // Per-node accumulators in a stack indexed by nesting depth. Each
-    // BEGIN_NODE pushes a fresh entry; each END_NODE pops and checks for
-    // a complete match. The stack keeps parent-node state from being
-    // clobbered when we descend into a child (the bug the previous
-    // single-flag implementation had: PL011's compatible property
-    // appears AFTER its reg property, so a flag set only on BEGIN/PROP
-    // missed the match).
-    struct {
-        bool compat_matched;
-        const uint8_t *reg_data;
-        uint32_t reg_len;
-    } stack[DTB_MAX_DEPTH];
-    int sp = 0;
-
-    for (;;) {
-        const char *name = NULL, *propname = NULL;
-        const uint8_t *propdata = NULL;
-        uint32_t proplen = 0;
-        uint32_t tok = walker_next(&w, &name, &propname, &propdata, &proplen);
-        if (tok == FDT_END) break;
-
-        if (tok == FDT_BEGIN_NODE) {
-            if (sp < DTB_MAX_DEPTH) {
-                stack[sp].compat_matched = false;
-                stack[sp].reg_data = NULL;
-                stack[sp].reg_len = 0;
-            }
-            sp++;
-            continue;
-        }
-        if (tok == FDT_END_NODE) {
-            if (sp > 0) {
-                sp--;
-                if (sp < DTB_MAX_DEPTH &&
-                    stack[sp].compat_matched && stack[sp].reg_data) {
-                    // Each (base, size) pair is 16 bytes. Bounds-check
-                    // before indexing; reject malformed reg.
-                    uint32_t need = (idx + 1) * 16u;
-                    if (stack[sp].reg_len >= need) {
-                        read_reg_pair(stack[sp].reg_data + idx * 16u,
-                                      base, size);
-                        return true;
-                    }
-                }
-            }
-            continue;
-        }
-        if (tok == FDT_PROP && sp > 0 && sp <= DTB_MAX_DEPTH) {
-            int si = sp - 1;
-            if (k_streq(propname, "compatible")) {
-                if (stringlist_contains((const char *)propdata, proplen, compat)) {
-                    stack[si].compat_matched = true;
-                }
-            } else if (k_streq(propname, "reg") && proplen >= 16) {
-                stack[si].reg_data = propdata;
-                stack[si].reg_len  = proplen;
-            }
-        }
-    }
-    return false;
+    u32 node = DTB_NODE_NONE;
+    return next_enabled(compat, &node) && dtb_node_reg(node, idx, base, size) == DTB_REG_OK;
 }
 
-// P4-F: enumerate every matching node, calling cb per match.
 u32 dtb_for_each_compat_reg(const char *compat, dtb_compat_cb cb, void *arg) {
-    if (!g_dtb.ready || !cb) return 0;
-
-    struct fdt_walker w;
-    walker_start(&w);
-
-    struct {
-        bool compat_matched;
-        const uint8_t *reg_data;
-        uint32_t reg_len;
-    } stack[DTB_MAX_DEPTH];
-    int sp = 0;
-    u32 match_idx = 0;
-
-    for (;;) {
-        const char *name = NULL, *propname = NULL;
-        const uint8_t *propdata = NULL;
-        uint32_t proplen = 0;
-        uint32_t tok = walker_next(&w, &name, &propname, &propdata, &proplen);
-        if (tok == FDT_END) break;
-
-        if (tok == FDT_BEGIN_NODE) {
-            if (sp < DTB_MAX_DEPTH) {
-                stack[sp].compat_matched = false;
-                stack[sp].reg_data = NULL;
-                stack[sp].reg_len = 0;
-            }
-            sp++;
-            continue;
-        }
-        if (tok == FDT_END_NODE) {
-            if (sp > 0) {
-                sp--;
-                if (sp < DTB_MAX_DEPTH &&
-                    stack[sp].compat_matched && stack[sp].reg_data &&
-                    stack[sp].reg_len >= 16) {
-                    u64 base, size;
-                    read_reg_pair(stack[sp].reg_data, &base, &size);
-                    int rv = cb(match_idx, base, size, arg);
-                    match_idx++;
-                    if (rv != 0) return match_idx;
-                }
-            }
-            continue;
-        }
-        if (tok == FDT_PROP && sp > 0 && sp <= DTB_MAX_DEPTH) {
-            int si = sp - 1;
-            if (k_streq(propname, "compatible")) {
-                if (stringlist_contains((const char *)propdata, proplen, compat)) {
-                    stack[si].compat_matched = true;
-                }
-            } else if (k_streq(propname, "reg") && proplen >= 16) {
-                stack[si].reg_data = propdata;
-                stack[si].reg_len  = proplen;
-            }
-        }
+    if (!cb) return 0;
+    u32 node = DTB_NODE_NONE, matches = 0;
+    while (next_enabled(compat, &node)) {
+        u64 base, size;
+        if (dtb_node_reg(node, 0, &base, &size) != DTB_REG_OK) continue;
+        if (cb(matches++, base, size, arg) != 0) break;
     }
-    return match_idx;
+    return matches;
 }
 
 bool dtb_has_compat(const char *compat) {
-    if (!g_dtb.ready) return false;
+    u32 node = DTB_NODE_NONE;
+    return next_enabled(compat, &node);
+}
 
-    struct fdt_walker w;
-    walker_start(&w);
-
-    for (;;) {
-        const char *name = NULL, *propname = NULL;
-        const uint8_t *propdata = NULL;
-        uint32_t proplen = 0;
-        uint32_t tok = walker_next(&w, &name, &propname, &propdata, &proplen);
-        if (tok == FDT_END) break;
-
-        if (tok == FDT_PROP && k_streq(propname, "compatible")) {
-            if (stringlist_contains((const char *)propdata, proplen, compat)) {
-                return true;
-            }
-        }
+bool dtb_next_dma_bus(u32 *bus) {
+    while (dtb_next_node(bus)) {
+        const u8 *p; u32 len;
+        const int said = node_prop(*bus, "dma-ranges", &p, &len);
+        if (said != 0 && (said < 0 || len != 0) && dtb_node_enabled(*bus)) return true;
     }
     return false;
+}
+
+enum dtb_reg dtb_dma_window(u32 bus, u32 idx, u64 *pa, u64 *size) {
+    if (!pa || !size) return DTB_REG_BAD;
+    u32 parent, own[2], up[2], len; const u8 *p; bool usable;
+    if (!dtb_node_parent(bus, &parent) || !bus_widths(bus, &own[0], &own[1], &usable) || !dma_widths(own[0], own[1])
+        || !bus_widths(parent, &up[0], &up[1], &usable) || !dma_widths(up[0], up[1])
+        || node_prop(bus, "dma-ranges", &p, &len) != 1)
+        return DTB_REG_BAD;
+    const u32 stride = (own[0] + up[0] + own[1]) * 4;
+    if (len % stride) return DTB_REG_BAD;
+    if (idx >= len / stride) return DTB_REG_NONE;
+    p += (size_t)idx * stride + own[0] * 4;
+    u64 at = bus_address(p, up[0]), span = prop_cells(p + up[0] * 4, own[1]);
+    const enum dtb_reg r = span != 0 ? seen_by_cpu(parent, up[0], up[1], true, &span, &at) : DTB_REG_NONE;
+    if (r == DTB_REG_BAD) return r;
+    if (r == DTB_REG_NONE) span = 0;
+    *pa = at;
+    *size = span;
+    return DTB_REG_OK;
+}
+
+// ---------------------------------------------------------------------------
+// The console that firmware names.
+// ---------------------------------------------------------------------------
+
+// The property over all nodes of that name at the root: there twice is no answer, as
+// within one node.
+static int root_prop(const char *top, const char *name, size_t n, const u8 **data, u32 *len) {
+    struct dtb_node_entry e;
+    int found = 0;
+    for (u32 at = 0; dtb_node_iter(DTB_NODE_ROOT, &at, &e); ) {
+        if (!e.is_node || !k_streq(e.name, top)) continue;
+        const int here = prop_named(e.off, name, n, data, len);
+        if (here < 0 || (here && found)) return -1;
+        found += here;
+    }
+    return found;
+}
+
+// One step of a path: the child with this whole name, or, when the step leaves the unit
+// address out, the only one that has it before its '@'.
+static bool child_named(u32 node, const char *step, u32 n, u32 *child) {
+    struct dtb_node_entry e;
+    u32 whole = 0, part = 0;
+    for (u32 at = 0; dtb_node_iter(node, &at, &e); ) {
+        if (!e.is_node) continue;
+        if (is_name(e.name, step, n)) {
+            whole++;
+            *child = e.off;
+        } else if (whole == 0 && e.namelen > n && e.name[n] == '@' && k_strneq(e.name, step, n)) {
+            part++;
+            *child = e.off;
+        }
+    }
+    return whole == 1 || (whole == 0 && part == 1);
+}
+
+static bool node_at_path(const char *path, u32 n, u32 *node) {
+    if (n == 0 || path[0] != '/') return false;
+    u32 at = DTB_NODE_ROOT;
+    for (u32 i = 1, end; i < n; i = end + 1) {
+        for (end = i; end < n && path[end] != '/'; end++) { }
+        if (end == i || !child_named(at, path + i, end - i, &at)) return false;
+    }
+    *node = at;
+    return true;
+}
+
+enum dtb_reg dtb_stdout(u32 *node) {
+    if (!g_dtb.ready || !node) return DTB_REG_BAD;
+    static const char name[] = "stdout-path";
+    const u8 *p; u32 len;
+    const int named = root_prop("chosen", name, sizeof(name) - 1, &p, &len);
+    if (named == 0) return DTB_REG_NONE;
+    if (named < 0 || !one_string(p, len)) return DTB_REG_BAD;
+    u32 n = 0;
+    while (n < len - 1 && p[n] != ':') n++;         // the speed and the like come behind it
+    if (p[0] != '/') {
+        if (root_prop("aliases", (const char *)p, n, &p, &len) != 1 || !one_string(p, len)) return DTB_REG_BAD;
+        n = len - 1;
+    }
+    return node_at_path((const char *)p, n, node) ? DTB_REG_OK : DTB_REG_BAD;
+}
+
+// ---------------------------------------------------------------------------
+// What memory there is, and what firmware keeps of it.
+// ---------------------------------------------------------------------------
+
+enum dtb_reg dtb_next_memory(struct dtb_memory *m) {
+    if (!g_dtb.ready || !m) return DTB_REG_BAD;
+    for (;;) {
+        if (m->node != DTB_NODE_NONE) {
+            u32 ac, sc; const u8 *reg;
+            const int tuples = reg_tuples(m->node, DTB_NODE_ROOT, &ac, &sc, &reg);
+            if (tuples < 0) return DTB_REG_BAD;
+            while (m->tuple < (u32)tuples) {
+                const enum dtb_reg r = reg_on(m->node, DTB_NODE_ROOT, m->tuple++, &m->pa, &m->size);
+                if (r != DTB_REG_NONE) return r;
+            }
+        }
+        struct dtb_node_entry e;
+        const u8 *type; u32 len;
+        int typed;
+        do {
+            if (!dtb_node_iter(DTB_NODE_ROOT, &m->at, &e)) return DTB_REG_NONE;
+            typed = e.is_node ? node_prop(e.off, "device_type", &type, &len) : 0;
+            if (typed < 0) return DTB_REG_BAD;
+        } while (!typed || !prop_says(type, len, "memory"));
+        m->node = e.off;
+        m->tuple = 0;
+        m->ours = dtb_node_enabled(e.off);
+    }
+}
+
+enum dtb_reg dtb_next_memreserve(u32 *next, u64 *pa, u64 *size) {
+    if (!g_dtb.ready || !next || !pa || !size) return DTB_REG_BAD;
+    // reserves_end has shown that the entry of zeros comes before the blob ends.
+    for (;;) {
+        const u8 *e = dtb_blob() + g_dtb.off_reserve + *next * 16u;
+        *pa = prop_cells(e, 2);
+        *size = prop_cells(e + 8, 2);
+        if (*pa == 0 && *size == 0) return DTB_REG_NONE;
+        (*next)++;
+        if (*size != 0) return range_holds(*pa, *size) ? DTB_REG_OK : DTB_REG_BAD;
+    }
+}
+
+bool dtb_next_reserved(struct dtb_reserved *r) {
+    if (!g_dtb.ready || !r) return false;
+    struct dtb_node_entry e;
+    for (;;) {
+        while (r->parent != DTB_NODE_ROOT && dtb_node_iter(r->parent, &r->at, &e)) {
+            const u8 *p; u32 len;
+            if (!e.is_node || dtb_node_state(e.off) == DTB_STATE_OFF) continue;
+            r->node     = e.off;
+            r->name     = e.name;
+            r->placed   = node_prop(e.off, "reg", &p, &len) != 0;
+            // A property that is there twice counts as there: both only hold back.
+            r->nomap    = node_prop(e.off, "no-map", &p, &len) != 0;
+            r->reusable = node_prop(e.off, "reusable", &p, &len) != 0;
+            return true;
+        }
+        // Every node of that name counts: a second one passed over would be memory
+        // that firmware keeps and we give out.
+        do {
+            if (!dtb_node_iter(DTB_NODE_ROOT, &r->top, &e)) return false;
+        } while (!e.is_node || !k_streq(e.name, "reserved-memory"));
+        r->parent = e.off;
+        r->at = 0;
+    }
+}
+
+enum dtb_reg dtb_next_release(u32 *node, u64 *pa) {
+    if (!pa) return DTB_REG_BAD;
+    while (dtb_next_node(node)) {
+        const u8 *p; u32 len;
+        const int present = node_prop(*node, "cpu-release-addr", &p, &len);
+        if (present == 0) continue;
+        if (present < 0 || len != 8) return DTB_REG_BAD;
+        *pa = prop_cells(p, 2);
+        return (*pa & 7u) == 0 ? DTB_REG_OK : DTB_REG_BAD;
+    }
+    return DTB_REG_NONE;
 }
 
 // =============================================================================
 // Generic named-property reader + PCI INTx routing / MMIO window (pci-1a).
 // =============================================================================
 
-VISIBLE_IF_KERNEL_TESTS
+#ifdef KERNEL_TESTS
 bool dtb_get_compat_prop(const char *compat, const char *prop,
                          const uint8_t **out_data, uint32_t *out_len) {
-    if (!g_dtb.ready || !compat || !prop || !out_data || !out_len) return false;
-
-    struct fdt_walker w;
-    walker_start(&w);
-
-    // Depth-stack mirror of dtb_get_compat_reg_n: per node, capture both
-    // the compat match AND the target prop (the prop may precede
-    // "compatible"); emit on END_NODE when both are present.
-    struct {
-        bool           compat_matched;
-        const uint8_t *prop_data;
-        uint32_t       prop_len;
-        bool           prop_present;
-    } stack[DTB_MAX_DEPTH];
-    int sp = 0;
-
-    for (;;) {
-        const char *name = NULL, *propname = NULL;
-        const uint8_t *propdata = NULL;
-        uint32_t proplen = 0;
-        uint32_t tok = walker_next(&w, &name, &propname, &propdata, &proplen);
-        if (tok == FDT_END) break;
-
-        if (tok == FDT_BEGIN_NODE) {
-            if (sp < DTB_MAX_DEPTH) {
-                stack[sp].compat_matched = false;
-                stack[sp].prop_data = NULL;
-                stack[sp].prop_len = 0;
-                stack[sp].prop_present = false;
-            }
-            sp++;
-            continue;
-        }
-        if (tok == FDT_END_NODE) {
-            if (sp > 0) {
-                sp--;
-                if (sp < DTB_MAX_DEPTH &&
-                    stack[sp].compat_matched && stack[sp].prop_present) {
-                    *out_data = stack[sp].prop_data;
-                    *out_len  = stack[sp].prop_len;
-                    return true;
-                }
-            }
-            continue;
-        }
-        if (tok == FDT_PROP && sp > 0 && sp <= DTB_MAX_DEPTH) {
-            int si = sp - 1;
-            if (k_streq(propname, "compatible")) {
-                if (stringlist_contains((const char *)propdata, proplen, compat)) {
-                    stack[si].compat_matched = true;
-                }
-            } else if (k_streq(propname, prop)) {
-                stack[si].prop_data    = propdata;
-                stack[si].prop_len     = proplen;
-                stack[si].prop_present = true;
-            }
-        }
-    }
+    if (!prop || !out_data || !out_len) return false;
+    u32 node = DTB_NODE_NONE;
+    while (next_enabled(compat, &node))
+        if (node_prop(node, prop, out_data, out_len) == 1) return true;
     return false;
 }
+#endif
 
 #define DTB_PCI_COMPAT       "pci-host-ecam-generic"
-#define DTB_PCI_CHILD_MAX    8u      // sane cap on interrupt-map-mask cells
+#define DTB_PCI_CHILD        4u      // cells of a function's line: three of its address, and the pin
 #define DTB_GIC_INT_CELLS    3u      // GIC <type intid flags> (universal)
 #define DTB_GIC_SPI_TYPE     0u      // first interrupt cell: 0 = SPI
 #define DTB_GIC_SPI_BASE     32u     // GIC INTID = 32 + SPI number
 #define DTB_GIC_SPI_COUNT    988u    // INTIDs 32..1019
-#define DTB_IRQ_LEVEL_MASK   0xcu    // flags: 1, 2 = an edge; 4, 8 = a level
+#define DTB_GIC_PPI_TYPE     1u      // private: INTIDs 16..31
+#define DTB_GIC_PPI_BASE     16u
+#define DTB_GIC_PPI_COUNT    16u
+// The low nibble of the flags is the trigger sense: 1 = edge-rising, 2 = edge-falling,
+// 4 = level-high, 8 = level-low (Linux dt-bindings/interrupt-controller/irq.h). A shared
+// line of a GIC has the first or the third.
+#define DTB_IRQ_SENSE_MASK   0xfu
+#define DTB_IRQ_EDGE_RISING  0x1u
+#define DTB_IRQ_LEVEL_HIGH   0x4u
+#define DTB_IRQ_LEVEL_LOW    0x8u    // of a PCI function's line, a level like the other
+// The timer's interrupts: the secure one, the physical one, the virtual one, the hypervisor's.
+#define DTB_TIMER_VIRTUAL    2u
 
-bool dtb_get_compat_spi(const char *compat, u32 *out_intid, bool *out_level) {
-    const uint8_t *d;
-    uint32_t len;
-    if (!out_intid || !out_level) return false;
-    if (!dtb_get_compat_prop(compat, "interrupts", &d, &len)) return false;
-    if (len < DTB_GIC_INT_CELLS * 4u) return false;
-    uint32_t type = be32_load(d), number = be32_load(d + 4), flags = be32_load(d + 8);
-    if (type != DTB_GIC_SPI_TYPE || number >= DTB_GIC_SPI_COUNT) return false;
-    *out_intid = DTB_GIC_SPI_BASE + number;
-    *out_level = (flags & DTB_IRQ_LEVEL_MASK) != 0u;
+// The one node that has this phandle; none when two do, or when one in the tree is no number.
+static bool node_by_phandle(u32 phandle, u32 *out) {
+    if (phandle == 0 || phandle == 0xffffffffu) return false;
+    u32 found = 0;
+    for (u32 node = DTB_NODE_NONE; dtb_next_node(&node); ) {
+        const u8 *p; u32 len;
+        const int has = node_prop(node, "phandle", &p, &len);
+        if (has < 0 || (has && len != 4)) return false;
+        if (!has || prop_be32(p) != phandle) continue;
+        if (found++) return false;
+        *out = node;
+    }
+    return found == 1;
+}
+
+bool dtb_node_clock(u32 node, u32 *provider, u32 *which) {
+    const u8 *p; u32 len, from, cells;
+    if (!g_dtb.ready || !provider || !which) return false;
+    // One entry of a provider that counts with one cell; nothing here reads any other.
+    if (node_prop(node, "clocks", &p, &len) != 1 || len != 8) return false;
+    const u32 number = prop_be32(p + 4);
+    if (!node_by_phandle(prop_be32(p), &from)) return false;
+    if (!node_u32(from, "#clock-cells", &cells) || cells != 1) return false;
+    *provider = from;
+    *which = number;
     return true;
 }
 
+static bool is_gic(u32 node) {
+    return dtb_node_compat(node, "arm,gic-v3") || dtb_node_compat(node, "arm,gic-400") ||
+           dtb_node_compat(node, "arm,cortex-a15-gic");
+}
+
+// Where a node's `interrupts` go, and how many cells each has: up the tree, by
+// `interrupt-parent` where a node has one, to the first that has #interrupt-cells.
+static bool interrupt_parent(u32 node, u32 *controller, u32 *cells) {
+    for (u32 step = 0; step < 2 * DTB_MAX_DEPTH; step++) {
+        const u8 *p; u32 len, up;
+        const int named = node_prop(node, "interrupt-parent", &p, &len);
+        if (named < 0 || (named && len != 4)) return false;
+        if (named) {
+            if (!node_by_phandle(prop_be32(p), &up)) return false;
+        } else if (node == DTB_NODE_ROOT || !dtb_node_parent(node, &up)) {
+            return false;
+        }
+        const int counts = node_prop(up, "#interrupt-cells", &p, &len);
+        if (counts < 0 || (counts && len != 4)) return false;
+        if (counts) {
+            *controller = up;
+            *cells = prop_be32(p);
+            return true;
+        }
+        node = up;
+    }
+    return false;                       // the handles lead round in a circle
+}
+
+// Whether a GIC can count its interrupts with so many cells: a type, a number and flags, and a
+// GICv3 may have a fourth, for a private one that only some of the CPUs have.
+static bool gic_cells(u32 gic, u32 cells) {
+    return cells == DTB_GIC_INT_CELLS || (cells == DTB_GIC_INT_CELLS + 1u && dtb_node_compat(gic, "arm,gic-v3"));
+}
+
+// A node's own interrupts, one by one: its `interrupts-extended`, each of which names its
+// controller, or else its `interrupts`, which all go to its parent's.
+struct own_lines {
+    const u8 *at, *end;
+    u32 to, cells;      // where the last one goes, and with how many cells that one counts
+    bool each;          // they name their controllers
+    bool bad;           // one that cannot be read, and none behind it can be found
+};
+
+static void own_lines_of(u32 node, struct own_lines *l) {
+    u32 len = 0;
+    l->at = l->end = NULL;
+    l->to = DTB_NODE_NONE;
+    l->cells = 0;
+    int has = node_prop(node, "interrupts-extended", &l->at, &len);
+    l->each = has != 0;
+    if (has == 0) has = node_prop(node, "interrupts", &l->at, &len);
+    l->bad = has < 0;
+    if (has != 1) l->at = NULL;
+    else l->end = l->at + len;
+    // Of a list that is not whole nobody knows where it is cut.
+    if (l->at != l->end && !l->each)
+        l->bad = !interrupt_parent(node, &l->to, &l->cells) || l->cells - 1u >= len / 4u || len % (l->cells * 4u) != 0;
+}
+
+// The next one: its cells, as its controller counts them.
+static bool own_line_next(struct own_lines *l, const u8 **line) {
+    if (l->bad || l->at == l->end) return false;
+    l->bad = true;                      // until it is whole
+    if (l->each) {
+        if (l->end - l->at < 4) return false;
+        const u32 handle = prop_be32(l->at);
+        l->at += 4;
+        l->to = DTB_NODE_NONE;          // an empty place in the list, with a handle of 0 and no more
+        l->cells = 0;
+        if (handle != 0 && (!node_by_phandle(handle, &l->to) || !node_u32(l->to, "#interrupt-cells", &l->cells))) return false;
+    }
+    if (l->cells > (u32)(l->end - l->at) / 4u) return false;
+    *line = l->at;
+    l->at += (size_t)l->cells * 4;
+    l->bad = false;
+    return true;
+}
+
+// The `idx`th of them, when it goes to that GIC: the cells of its type, its number and its flags.
+static const u8 *node_interrupt(u32 node, u32 gic, u32 idx) {
+    struct own_lines l;
+    const u8 *p;
+    own_lines_of(node, &l);
+    do {
+        if (!own_line_next(&l, &p)) return NULL;
+    } while (idx-- != 0);
+    if (l.to != gic || !gic_cells(gic, l.cells)) return NULL;
+    return l.cells > DTB_GIC_INT_CELLS && prop_be32(p + 12) != 0 ? NULL : p;
+}
+
+bool dtb_timer_ppi(u32 gic, u32 *out_intid) {
+    u32 node, len; const u8 *p;
+    if (!out_intid || !dtb_first_enabled("arm,armv8-timer", &node)) return false;
+    // With names the order is the tree's own, and nothing here reads them.
+    if (node_prop(node, "interrupt-names", &p, &len) != 0) return false;
+    p = node_interrupt(node, gic, DTB_TIMER_VIRTUAL);
+    if (!p || prop_be32(p) != DTB_GIC_PPI_TYPE || prop_be32(p + 4) >= DTB_GIC_PPI_COUNT) return false;
+    *out_intid = DTB_GIC_PPI_BASE + prop_be32(p + 4);
+    return true;
+}
+
+bool dtb_node_spi(u32 node, u32 gic, u32 *out_intid, bool *out_level) {
+    if (!g_dtb.ready || !out_intid || !out_level) return false;
+    const u8 *const p = node_interrupt(node, gic, 0);
+    if (!p) return false;
+    const u32 number = prop_be32(p + 4), flags = prop_be32(p + 8);
+    if (prop_be32(p) != DTB_GIC_SPI_TYPE || number >= DTB_GIC_SPI_COUNT) return false;
+    // What else the flags can hold names the CPUs of a private one.
+    if (flags != DTB_IRQ_EDGE_RISING && flags != DTB_IRQ_LEVEL_HIGH) return false;
+    *out_intid = DTB_GIC_SPI_BASE + number;
+    *out_level = flags == DTB_IRQ_LEVEL_HIGH;
+    return true;
+}
+
+// A node's `interrupt-map`, row by row: the cells of a child (its address on that bus, its pin),
+// a controller, that one's own address cells (none when it does not say), and its interrupt.
+struct line_map {
+    const u8 *at, *end;
+    const u8 *mask;                     // NULL: every bit of a child counts
+    u32 child;                          // cells, of the mask too
+    u32 handle, controller, up, cells;  // of the last row's controller
+    bool bad;                           // a row that cannot be read, and none behind it can be found
+};
+#define DTB_MAP_CHILD_MAX 6u
+
+// 1 when the node has one, 0 when not, -1 when what it has cannot be read.
+static int line_map_of(u32 node, struct line_map *m) {
+    u32 ac, ic, len, mask_len;
+    const int has = node_prop(node, "interrupt-map", &m->at, &len);
+    if (has != 1) return has;
+    const int masked = node_prop(node, "interrupt-map-mask", &m->mask, &mask_len);
+    if (masked < 0 || !node_u32(node, "#address-cells", &ac) || !node_u32(node, "#interrupt-cells", &ic)) return -1;
+    if (ac > DTB_MAP_CHILD_MAX || ic == 0 || ic > DTB_MAP_CHILD_MAX - ac) return -1;
+    m->child = ac + ic;
+    m->end = m->at + len;
+    m->handle = 0;
+    m->bad = false;
+    if (masked == 0) m->mask = NULL;
+    return masked == 1 && mask_len != m->child * 4u ? -1 : 1;
+}
+
+// The next row that leads to a GIC which is on. *line: its type, its number and its flags.
+static bool line_map_next(struct line_map *m, const u8 **child, const u8 **line) {
+    while (!m->bad && m->at != m->end) {
+        const u32 left = (u32)(m->end - m->at) / 4u;
+        m->bad = true;                  // until the row is whole
+        if (left < m->child + 1u) return false;
+        const u32 handle = prop_be32(m->at + (size_t)m->child * 4);
+        if (handle != m->handle || m->handle == 0) {
+            const u8 *p; u32 len;
+            if (!node_by_phandle(handle, &m->controller)) return false;
+            const int has = node_prop(m->controller, "#address-cells", &p, &len);
+            if (has < 0 || (has && len != 4) || !node_u32(m->controller, "#interrupt-cells", &m->cells)) return false;
+            m->up = has ? prop_be32(p) : 0u;
+            m->handle = handle;
+        }
+        const u32 before = m->child + 1u;
+        if (m->up > left - before || m->cells > left - before - m->up) return false;
+        const u8 *const row = m->at, *const own = row + (size_t)(before + m->up) * 4;
+        m->at = own + (size_t)m->cells * 4;
+        m->bad = false;
+        if (!is_gic(m->controller) || !dtb_node_enabled(m->controller) || !gic_cells(m->controller, m->cells)) continue;
+        if (m->cells > DTB_GIC_INT_CELLS && prop_be32(own + 12) != 0) continue;
+        *child = row;
+        *line = own;
+        return true;
+    }
+    return false;
+}
+
+// The INTID of a shared line. False for a private one, and for a number that no GIC has.
+static bool shared_line(const u8 *line, u32 *intid) {
+    if (prop_be32(line) != DTB_GIC_SPI_TYPE || prop_be32(line + 4) >= DTB_GIC_SPI_COUNT) return false;
+    *intid = DTB_GIC_SPI_BASE + prop_be32(line + 4);
+    return true;
+}
+
+// The PCI host that the kernel drives, and the lines of its functions.
+static bool pci_lines(struct line_map *m) {
+    u32 host;
+    return dtb_first_enabled(DTB_PCI_COMPAT, &host) && line_map_of(host, m) == 1 && m->child == DTB_PCI_CHILD;
+}
+
 bool dtb_pci_intx_route(u8 pci_dev, u8 pin, u32 *out_gic_intid) {
-    if (!out_gic_intid) return false;
-
-    const uint8_t *mask_d, *map_d;
-    uint32_t mask_len, map_len;
-    if (!dtb_get_compat_prop(DTB_PCI_COMPAT, "interrupt-map-mask",
-                             &mask_d, &mask_len))
-        return false;
-    if (!dtb_get_compat_prop(DTB_PCI_COMPAT, "interrupt-map",
-                             &map_d, &map_len))
-        return false;
-
-    // child_cells = #address-cells + #interrupt-cells of the PCI node,
-    // which is exactly interrupt-map-mask's cell count.
-    if (mask_len == 0 || (mask_len % 4) != 0) return false;
-    uint32_t child_cells = mask_len / 4;
-    if (child_cells < 1 || child_cells > DTB_PCI_CHILD_MAX) return false;
-
-    if (map_len == 0 || (map_len % 4) != 0) return false;
-    uint32_t total_cells = map_len / 4;
-    if (total_cells < child_cells + 1 + DTB_GIC_INT_CELLS) return false;
-
-    // Derive the per-row stride: the parent phandle (the first cell after
-    // the child specifier) recurs at the head of every row's parent
-    // specifier. The first clean recurrence that divides the table gives
-    // the stride. Fallback: the documented QEMU-virt/ARM layout
-    // (phandle + 2 parent-addr + 3 parent-int = 6 parent cells).
-    uint32_t phandle = be32_load(map_d + (size_t)child_cells * 4);
-    uint32_t stride = 0;
-    if (phandle != 0) {
-        for (uint32_t i = child_cells + 1; i < total_cells; i++) {
-            if (be32_load(map_d + (size_t)i * 4) != phandle) continue;
-            uint32_t s = i - child_cells;
-            if (s >= child_cells + 1 + DTB_GIC_INT_CELLS &&
-                (total_cells % s) == 0) {
-                stride = s;
-                break;
-            }
-        }
-    }
-    if (stride == 0) {
-        stride = child_cells + 1u + 2u + DTB_GIC_INT_CELLS;   // = child + 6
-        if ((total_cells % stride) != 0) return false;
-    }
-
-    // The masked child spec for (pci_dev, pin): phys.hi = dev << 11 (bus 0,
-    // fn 0), phys.mid/lo = 0, and the trailing #interrupt-cells cell = pin.
-    uint32_t want[DTB_PCI_CHILD_MAX];
-    for (uint32_t j = 0; j < child_cells; j++) {
-        uint32_t m = be32_load(mask_d + (size_t)j * 4);
-        uint32_t cv;
-        if (j == 0)                       cv = (uint32_t)pci_dev << 11;
-        else if (j == child_cells - 1)    cv = (uint32_t)pin;
-        else                              cv = 0;
-        want[j] = cv & m;
-    }
-
-    uint32_t nrows = total_cells / stride;
-    for (uint32_t r = 0; r < nrows; r++) {
-        const uint8_t *row = map_d + (size_t)r * stride * 4;
-        bool match = true;
-        for (uint32_t j = 0; j < child_cells; j++) {
-            uint32_t m  = be32_load(mask_d + (size_t)j * 4);
-            uint32_t rv = be32_load(row + (size_t)j * 4) & m;
-            if (rv != want[j]) { match = false; break; }
-        }
-        if (!match) continue;
-        // Parent interrupt specifier = the last DTB_GIC_INT_CELLS cells of
-        // the row: <type intid flags>. SPI type == 0; GIC INTID = 32 + intid.
-        uint32_t itype = be32_load(row + (size_t)(stride - 3) * 4);
-        uint32_t intid = be32_load(row + (size_t)(stride - 2) * 4);
-        if (itype != DTB_GIC_SPI_TYPE) return false;
-        if (intid > 1019u - DTB_GIC_SPI_BASE) return false;   // GIC INTID range
-        *out_gic_intid = DTB_GIC_SPI_BASE + intid;
-        return true;
+    struct line_map m;
+    const u8 *child, *line;
+    if (!out_gic_intid || !pci_lines(&m)) return false;
+    // Bus 0, function 0; the two cells of the address in that function are 0.
+    const u32 want[DTB_PCI_CHILD] = { (u32)pci_dev << 11, 0, 0, pin };
+    while (line_map_next(&m, &child, &line)) {
+        bool same = true;
+        for (u32 i = 0; i < DTB_PCI_CHILD; i++)
+            same = same && ((prop_be32(child + i * 4) ^ want[i]) & (m.mask ? prop_be32(m.mask + i * 4) : ~0u)) == 0;
+        if (same) return shared_line(line, out_gic_intid);
     }
     return false;
 }
 
-// The GIC DT interrupt-flags cell (the 3rd of `<type intid flags>`) low nibble
-// encodes the trigger sense: 1 = edge-rising, 2 = edge-falling, 4 = level-high,
-// 8 = level-low (Linux dt-bindings/interrupt-controller/irq.h). The GIC honours
-// level-high + edge-rising; classify 4/8 as level, anything else as edge.
-#define DTB_IRQ_SENSE_MASK   0xfu
-#define DTB_IRQ_LEVEL_HIGH   0x4u
-#define DTB_IRQ_LEVEL_LOW    0x8u
-
-// Reverse of dtb_pci_intx_route (F-A1 / I-15): given a GIC SPI INTID that
-// resolves through the PCIe interrupt-map, report whether the DTB declares it
-// LEVEL-triggered (virtio-PCI INTx) via the row's flags cell -- the cell
-// dtb_pci_intx_route loads-adjacent but discards. Returns true + *out_level on a
-// match; false if `intid` is not a PCI-INTx line in the map, in which case the
-// caller keeps the edge default (the I-15-argued fallback; ARCH 9.3.1). Same
-// interrupt-map walk + stride derivation as dtb_pci_intx_route, kept a separate
-// self-contained query per this file's one-query-one-walk idiom.
 bool dtb_pci_intid_is_level(u32 intid, bool *out_level) {
-    if (!out_level) return false;
+    struct line_map m;
+    const u8 *child, *line;
+    u32 its;
+    if (!out_level || !pci_lines(&m)) return false;
+    // All rows of a line say the same of it, for PCI's lines are levels; the first one does.
+    while (line_map_next(&m, &child, &line)) {
+        if (!shared_line(line, &its) || its != intid) continue;
+        const u32 sense = prop_be32(line + 8) & DTB_IRQ_SENSE_MASK;
+        *out_level = sense == DTB_IRQ_LEVEL_HIGH || sense == DTB_IRQ_LEVEL_LOW;
+        return true;
+    }
+    return false;
+}
 
-    const uint8_t *mask_d, *map_d;
-    uint32_t mask_len, map_len;
-    if (!dtb_get_compat_prop(DTB_PCI_COMPAT, "interrupt-map-mask",
-                             &mask_d, &mask_len))
-        return false;
-    if (!dtb_get_compat_prop(DTB_PCI_COMPAT, "interrupt-map",
-                             &map_d, &map_len))
-        return false;
+// One that is named again has to be named alike.
+static enum dtb_line line_and(enum dtb_line said, const u8 *line, u32 intid) {
+    u32 its;
+    if (!shared_line(line, &its) || its != intid) return said;
+    const u32 flags = prop_be32(line + 8);
+    const enum dtb_line now = flags == DTB_IRQ_LEVEL_HIGH ? DTB_LINE_LEVEL : flags == DTB_IRQ_EDGE_RISING ? DTB_LINE_EDGE : DTB_LINE_DISPUTED;
+    return said == DTB_LINE_UNNAMED || said == now ? now : DTB_LINE_DISPUTED;
+}
 
-    if (mask_len == 0 || (mask_len % 4) != 0) return false;
-    uint32_t child_cells = mask_len / 4;
-    if (child_cells < 1 || child_cells > DTB_PCI_CHILD_MAX) return false;
-
-    if (map_len == 0 || (map_len % 4) != 0) return false;
-    uint32_t total_cells = map_len / 4;
-    if (total_cells < child_cells + 1 + DTB_GIC_INT_CELLS) return false;
-
-    // Per-row stride: identical derivation to dtb_pci_intx_route -- the first
-    // clean recurrence of the parent phandle that divides the table, else the
-    // documented QEMU-virt layout (child + phandle + 2 parent-addr + 3 int).
-    uint32_t phandle = be32_load(map_d + (size_t)child_cells * 4);
-    uint32_t stride = 0;
-    if (phandle != 0) {
-        for (uint32_t i = child_cells + 1; i < total_cells; i++) {
-            if (be32_load(map_d + (size_t)i * 4) != phandle) continue;
-            uint32_t s = i - child_cells;
-            if (s >= child_cells + 1 + DTB_GIC_INT_CELLS &&
-                (total_cells % s) == 0) {
-                stride = s;
-                break;
-            }
+enum dtb_line dtb_line_of(u32 gic, u32 intid) {
+    enum dtb_line said = DTB_LINE_UNNAMED;
+    bool unread = false;
+    u32 counts;
+    if (!g_dtb.ready || intid < DTB_GIC_SPI_BASE) return said;
+    if (gic == DTB_NODE_NONE || !node_u32(gic, "#interrupt-cells", &counts) || !gic_cells(gic, counts)) return DTB_LINE_UNREADABLE;
+    // First of the nodes that are on. A line that none of them has can be that of one that is off, and
+    // is wired as that one says: whoever turns the device on asks for it.
+    for (u32 off = 0; off < 2u && said == DTB_LINE_UNNAMED; off++)
+        for (u32 node = DTB_NODE_NONE; dtb_next_node(&node); ) {
+            const u8 *p, *child; u32 len;
+            struct own_lines own;
+            struct line_map m;
+            const int leads = line_map_of(node, &m);
+            if (leads == 0 && node_prop(node, "interrupts", &p, &len) == 0 && node_prop(node, "interrupts-extended", &p, &len) == 0) continue;
+            if (dtb_node_enabled(node) == (off != 0)) continue;
+            own_lines_of(node, &own);
+            while (own_line_next(&own, &p))
+                if (own.to == gic) said = line_and(said, p, intid);
+            // Those of the devices behind a bridge, which the bridge's node has.
+            while (leads == 1 && line_map_next(&m, &child, &p))
+                if (m.controller == gic) said = line_and(said, p, intid);
+            if (own.bad || leads < 0 || (leads == 1 && m.bad)) unread = true;
         }
-    }
-    if (stride == 0) {
-        stride = child_cells + 1u + 2u + DTB_GIC_INT_CELLS;
-        if ((total_cells % stride) != 0) return false;
-    }
+    return said == DTB_LINE_UNNAMED && unread ? DTB_LINE_UNREADABLE : said;
+}
 
-    // Scan every row for the first GIC SPI whose resolved INTID matches. All
-    // PCI INTx rows declare the same sense (level), so first-match is sound
-    // even when several (dev,pin) rows swizzle to one shared line.
-    uint32_t nrows = total_cells / stride;
-    for (uint32_t r = 0; r < nrows; r++) {
-        const uint8_t *row = map_d + (size_t)r * stride * 4;
-        uint32_t itype = be32_load(row + (size_t)(stride - 3) * 4);
-        uint32_t rid   = be32_load(row + (size_t)(stride - 2) * 4);
-        uint32_t flags = be32_load(row + (size_t)(stride - 1) * 4);
-        if (itype != DTB_GIC_SPI_TYPE) continue;
-        if (rid > 1019u - DTB_GIC_SPI_BASE) continue;
-        if (DTB_GIC_SPI_BASE + rid != intid) continue;
-        uint32_t sense = flags & DTB_IRQ_SENSE_MASK;
-        *out_level = (sense == DTB_IRQ_LEVEL_HIGH) || (sense == DTB_IRQ_LEVEL_LOW);
+// One of the PCI host's windows: `space` is what bits 25 and 24 of an entry's first cell say, 2 for
+// memory with 32 bits of address, 3 for one with 64. An entry has the three cells of PCI's address,
+// the host's parent's cells, and two of length.
+static bool pci_window(u32 space, u64 *out_base, u64 *out_size) {
+    u32 host, bus, cells, ac, sc, len; const u8 *p; bool usable;
+    if (!out_base || !out_size || !dtb_first_enabled(DTB_PCI_COMPAT, &host)) return false;
+    if (!node_u32(host, "#address-cells", &cells) || cells != 3 || !node_u32(host, "#size-cells", &cells) || cells != 2) return false;
+    if (!dtb_node_parent(host, &bus) || bus == host || !bus_widths(bus, &ac, &sc, &usable) || !usable) return false;
+    if (node_prop(host, "ranges", &p, &len) != 1 || len % ((3 + ac + 2) * 4) != 0) return false;
+    for (const u8 *const end = p + len; p != end; p += (size_t)(3 + ac + 2) * 4) {
+        if (((prop_be32(p) >> 24) & 3u) != space) continue;
+        const u64 there = prop_cells(p + 4, 2);
+        u64 base = prop_cells(p + 12, ac), size = prop_cells(p + (size_t)(3 + ac) * 4, 2);
+        // A BAR gets the address that the CPU uses, so the two have to be one.
+        if (size == 0 || seen_by_cpu(bus, ac, sc, false, &size, &base) != DTB_REG_OK || base != there) return false;
+        *out_base = base;
+        *out_size = size;
         return true;
     }
     return false;
 }
 
-// Shared walker for both MMIO windows. `want_space` is the phys.hi[25:24]
-// code: 0b10 = 32-bit MMIO, 0b11 = 64-bit MMIO.
-static bool dtb_pci_window_of(uint32_t want_space, u64 *out_base, u64 *out_size) {
-    if (!out_base || !out_size) return false;
-    const uint8_t *d;
-    uint32_t len;
-    if (!dtb_get_compat_prop(DTB_PCI_COMPAT, "ranges", &d, &len)) return false;
+bool dtb_pci_mem_window(u64 *out_base, u64 *out_size) { return pci_window(2u, out_base, out_size); }
 
-    // Each PCI `ranges` entry is 7 cells (28 bytes): child phys.hi/mid/lo
-    // (3) + parent address (root #address-cells = 2) + size (2). phys.hi
-    // bits [25:24] encode the space: 0b01 = I/O, 0b10 = 32-bit MMIO, 0b11
-    // = 64-bit MMIO. Returns the window matching `want_space` (32-bit is
-    // where virtio-pci BARs normally land on QEMU virt; the 64-bit one is
-    // the only arena that can hold a multi-GiB BAR).
-    const uint32_t ENTRY_CELLS = 7u;
-    if (len == 0 || (len % 4) != 0) return false;
-    uint32_t cells = len / 4;
-    if (cells < ENTRY_CELLS) return false;
-    uint32_t nentries = cells / ENTRY_CELLS;
-    for (uint32_t e = 0; e < nentries; e++) {
-        const uint8_t *ent = d + (size_t)e * ENTRY_CELLS * 4;
-        uint32_t phys_hi = be32_load(ent);
-        if (((phys_hi >> 24) & 0x3u) != want_space) continue;
-        uint32_t p_hi = be32_load(ent + 12);
-        uint32_t p_lo = be32_load(ent + 16);
-        uint32_t s_hi = be32_load(ent + 20);
-        uint32_t s_lo = be32_load(ent + 24);
-        *out_base = ((u64)p_hi << 32) | p_lo;
-        *out_size = ((u64)s_hi << 32) | s_lo;
-        return true;
-    }
-    return false;
-}
-
-bool dtb_pci_mem_window(u64 *out_base, u64 *out_size) {
-    return dtb_pci_window_of(0x2u, out_base, out_size);   // 32-bit MMIO
-}
-
-// The 64-bit (usually prefetchable) MMIO window. QEMU virt places it at
-// 0x80_0000_0000 with 512 GiB of span -- the only arena that can hold a
-// large BAR (a virtio-gpu `hostmem=4G` presents a 4 GiB BAR, which the
-// ~752 MiB 32-bit window structurally cannot place; #166).
-bool dtb_pci_mem_window64(u64 *out_base, u64 *out_size) {
-    return dtb_pci_window_of(0x3u, out_base, out_size);
-}
+// QEMU's virt has it at 0x80_0000_0000, 512 GiB of it: a virtio-gpu with hostmem=4G has a BAR
+// of 4 GiB, for which the other one has no room (#166).
+bool dtb_pci_mem_window64(u64 *out_base, u64 *out_size) { return pci_window(3u, out_base, out_size); }
 
 // Walk /chosen for a single property. Returns the property data bounds
 // via *out_data / *out_len if found; returns false if the chosen node
 // or named property is absent.
 static bool dtb_chosen_prop(const char *prop, const uint8_t **out_data, uint32_t *out_len) {
     if (!g_dtb.ready) return false;
-
-    struct fdt_walker w;
-    walker_start(&w);
-
-    bool in_chosen = false;
-    int chosen_depth = -1;
-
-    for (;;) {
-        const char *name = NULL, *propname = NULL;
-        const uint8_t *propdata = NULL;
-        uint32_t proplen = 0;
-        uint32_t tok = walker_next(&w, &name, &propname, &propdata, &proplen);
-        if (tok == FDT_END) break;
-
-        if (tok == FDT_BEGIN_NODE) {
-            if (!in_chosen && k_streq(name, "chosen")) {
-                in_chosen = true;
-                chosen_depth = w.depth;
-            }
-            continue;
-        }
-        if (tok == FDT_END_NODE) {
-            if (in_chosen && w.depth < chosen_depth) return false;
-            continue;
-        }
-        if (tok == FDT_PROP && in_chosen && k_streq(propname, prop)) {
-            *out_data = propdata;
-            *out_len = proplen;
+    struct dtb_node_entry e;
+    for (u32 at = 0; dtb_node_iter(DTB_NODE_ROOT, &at, &e); )
+        if (e.is_node && k_streq(e.name, "chosen") && node_prop(e.off, prop, out_data, out_len) == 1)
             return true;
-        }
-    }
     return false;
 }
 
@@ -938,35 +1208,28 @@ u64 dtb_get_chosen_kaslr_seed(void) {
     return ((u64)hi << 32) | lo;
 }
 
-// Helper for /chosen address values. QEMU virt with #address-cells=2
-// emits 8-byte big-endian; some bootloaders use 4-byte. Accept either
-// width; treat <4 bytes as absent.
-static u64 dtb_chosen_addr_value(const uint8_t *data, uint32_t len) {
-    if (len >= 8) {
-        uint32_t hi = be32_load(data);
-        uint32_t lo = be32_load(data + 4);
-        return ((u64)hi << 32) | lo;
+enum dtb_reg dtb_chosen_initrd(u64 *start, u64 *end) {
+    if (!g_dtb.ready || !start || !end) return DTB_REG_BAD;
+    struct dtb_node_entry e;
+    bool pair = false;
+    u64 from = 0, to = 0;
+    for (u32 at = 0; dtb_node_iter(DTB_NODE_ROOT, &at, &e); ) {
+        const u8 *a, *b; u32 alen, blen;
+        if (!e.is_node || !k_streq(e.name, "chosen")) continue;
+        const int starts = node_prop(e.off, "linux,initrd-start", &a, &alen);
+        const int ends = node_prop(e.off, "linux,initrd-end", &b, &blen);
+        if (starts == 0 && ends == 0) continue;
+        if (pair || starts != 1 || ends != 1) return DTB_REG_BAD;
+        if ((alen != 4 && alen != 8) || (blen != 4 && blen != 8)) return DTB_REG_BAD;
+        from = prop_cells(a, alen / 4);
+        to = prop_cells(b, blen / 4);
+        pair = true;
     }
-    if (len >= 4) {
-        return (u64)be32_load(data);
-    }
-    return 0;
-}
-
-bool dtb_get_chosen_initrd(u64 *start, u64 *end) {
-    if (!start || !end) return false;
-    const uint8_t *data;
-    uint32_t len;
-
-    if (!dtb_chosen_prop("linux,initrd-start", &data, &len)) return false;
-    *start = dtb_chosen_addr_value(data, len);
-
-    if (!dtb_chosen_prop("linux,initrd-end", &data, &len)) return false;
-    *end = dtb_chosen_addr_value(data, len);
-
-    // Sanity: end strictly greater than start; both non-zero.
-    if (*start == 0 || *end <= *start) return false;
-    return true;
+    if (from > to) return DTB_REG_BAD;
+    if (from == to) return DTB_REG_NONE;
+    *start = from;
+    *end = to;
+    return DTB_REG_OK;
 }
 
 u64 dtb_get_chosen_rng_seed(void) {
@@ -1008,203 +1271,95 @@ static bool is_seed_name(const char *name) {
     return k_streq(name, "kaslr-seed") || k_streq(name, "rng-seed");
 }
 
-// `copy` is the blob the parser reads, `orig` the firmware's own. True only when
-// the whole tree was seen: the blocks lie in the blob and apart from each other,
-// one root starts the structure block (DTB_NODE_ROOT is offset 0), every name ends
-// and every value lies inside its block, and the end token is the block's last
-// word. The parser's walker cannot say that -- it ends at a malformed token as it
-// does at the end. Nothing outside the structure block is written.
+// `orig` is the firmware's blob, which is what the parser's copy was made from.
 VISIBLE_IF_KERNEL_TESTS
-bool dtb_wipe_seeds_in(u8 *copy, u8 *orig) {
-    if (!g_dtb.ready || !copy || !orig) return false;
-    const u32 size = g_dtb.size_struct, nstrings = g_dtb.size_strings;
-    const u64 tree = g_dtb.off_struct, names = g_dtb.off_strings;
-    if (tree + size > g_dtb.totalsize || names + nstrings > g_dtb.totalsize) return false;
-    if (tree < names + nstrings && names < tree + size) return false;
-    if (((tree | size) & 3u) != 0) return false;
-
-    copy += tree;
-    orig += tree;
-    const char *strings = (const char *)copy - tree + names;
-    if (size == 0 || be32_load(copy) != FDT_BEGIN_NODE) return false;
-    u32 depth = 0;
-    for (u32 at = 0; size - at >= 4; ) {
-        const u32 token = at;
-        at += 4;
-        switch (be32_load(copy + token)) {
-        case FDT_NOP:
-            continue;
-        case FDT_END:
-            return depth == 0 && at == size;
-        case FDT_END_NODE:
-            if (depth == 0) return false;
-            depth--;
-            continue;
-        case FDT_BEGIN_NODE: {
-            if (depth == 0 && token != 0) return false;
-            size_t l = k_strnlen((const char *)copy + at, size - at);
-            if (l == size - at) return false;
-            at += align4((u32)l + 1u);          // size is a multiple of 4, so at <= size
-            depth++;
-            continue;
-        }
-        case FDT_PROP: {
-            if (depth == 0 || size - at < 8) return false;
-            const u32 len = be32_load(copy + at), nameoff = be32_load(copy + at + 4);
-            at += 8;
-            if (len > size - at) return false;
-            at += align4(len);
-            if (nameoff >= nstrings) return false;
-            const char *name = strings + nameoff;
-            if (k_strnlen(name, nstrings - nameoff) == nstrings - nameoff) return false;
-            if (!is_seed_name(name)) continue;
-            for (u32 w = token; w < at; w += 4) {
-                *(volatile uint32_t *)(copy + w) = host_to_be32(FDT_NOP);
-                *(volatile uint32_t *)(orig + w) = host_to_be32(FDT_NOP);
-            }
-            continue;
-        }
-        default:
-            return false;
+void dtb_wipe_seeds_in(u8 *copy, u8 *orig) {
+    struct fdt_walker w;
+    walker_start(&w);
+    for (;;) {
+        const char *name = NULL;
+        const uint8_t *data = NULL;
+        uint32_t len = 0;
+        const uint32_t tok = walker_next(&w, NULL, &name, &data, &len);
+        if (tok == FDT_END) return;
+        if (tok != FDT_PROP || !is_seed_name(name)) continue;
+        const u32 from = (u32)(data - dtb_blob()) - FDT_PROP_HDR;
+        for (u32 at = from; at < from + FDT_PROP_HDR + align4(len); at += 4) {
+            *(volatile uint32_t *)(copy + at) = host_to_be32(FDT_NOP);
+            *(volatile uint32_t *)(orig + at) = host_to_be32(FDT_NOP);
         }
     }
-    return false;                               // the block ended before the tree did
 }
 
 bool dtb_wipe_seeds(void) {
-    if (!g_dtb.relocated) return false;
 #ifdef THYLACINE_FAULT_TEST_seeds_left
-    // The tree has lost its end: the wipe must say so, and the boot must stop.
-    *(volatile uint32_t *)(uintptr_t)(g_dtb.struct_kva + g_dtb.size_struct - 4) = host_to_be32(FDT_NOP);
+    return false;               // nothing is wiped, and the boot must stop on the answer
 #endif
-    return dtb_wipe_seeds_in((u8 *)(uintptr_t)g_dtb.struct_kva - g_dtb.off_struct,
-                             (u8 *)pa_to_kva(g_dtb.base));
-}
-
-// ---------------------------------------------------------------------------
-// CPU enumeration + PSCI method (P2-Ca).
-// ---------------------------------------------------------------------------
-//
-// /cpus/cpu@N nodes are identified by device_type = "cpu". Each holds
-// a `reg` property — under /cpus' #address-cells = 1 and #size-cells = 0
-// (QEMU virt convention), `reg` is a single u32 cell holding the CPU's
-// MPIDR aff bits.
-//
-// We don't track the parent — instead, we match by device_type =
-// "cpu" globally. On QEMU virt this is unambiguous (only the 4 cpu@*
-// nodes have device_type = "cpu"). On stranger boards a /cpus
-// container check could be added; the trade-off is parser complexity
-// vs precision. For v1.0 the global match suffices.
-
-static u32 g_cpu_count_cached = 0;
-
-// Walk callback: for each node with device_type = "cpu", report the
-// cpu's reg cell (and, when present, its capacity-dmips-mhz). Stops
-// recording past max_count but keeps counting.
-//
-// out_mpidrs: pre-allocated buffer of at least DTB_MAX_CPUS u64s.
-// out_caps:   optional (NULL to ignore) buffer of at least DTB_MAX_CPUS
-//             u32s; entry i = the cpu's raw capacity-dmips-mhz, or 0 if
-//             the node did not declare it (capacity-dmips-mhz is a
-//             positive value, so 0 is an unambiguous "absent" sentinel).
-// returns: count actually populated (≤ DTB_MAX_CPUS).
-static u32 dtb_walk_cpus(u64 *out_mpidrs, u32 *out_caps, u32 max_count) {
-    if (!g_dtb.ready) return 0;
-
-    struct fdt_walker w;
-    walker_start(&w);
-
-    // Per-node accumulator stack — track device_type, reg, capacity per node.
-    struct {
-        bool      is_cpu;
-        u32       reg_cell;
-        bool      reg_present;
-        u32       cap_dmips;
-    } stack[DTB_MAX_DEPTH];
-    int sp = 0;
-    u32 count = 0;
-
-    for (;;) {
-        const char *name = NULL, *propname = NULL;
-        const uint8_t *propdata = NULL;
-        uint32_t proplen = 0;
-        uint32_t tok = walker_next(&w, &name, &propname, &propdata, &proplen);
-        if (tok == FDT_END) break;
-
-        if (tok == FDT_BEGIN_NODE) {
-            if (sp < DTB_MAX_DEPTH) {
-                stack[sp].is_cpu      = false;
-                stack[sp].reg_cell    = 0;
-                stack[sp].reg_present = false;
-                stack[sp].cap_dmips   = 0;
-            }
-            sp++;
-            continue;
-        }
-        if (tok == FDT_END_NODE) {
-            if (sp > 0) {
-                sp--;
-                if (sp < DTB_MAX_DEPTH &&
-                    stack[sp].is_cpu && stack[sp].reg_present) {
-                    if (count < max_count) {
-                        out_mpidrs[count] = (u64)stack[sp].reg_cell;
-                        if (out_caps) out_caps[count] = stack[sp].cap_dmips;
-                    }
-                    count++;
-                }
-            }
-            continue;
-        }
-        if (tok == FDT_PROP && sp > 0 && sp <= DTB_MAX_DEPTH) {
-            int si = sp - 1;
-            if (k_streq(propname, "device_type") &&
-                proplen >= 4 &&
-                stringlist_contains((const char *)propdata, proplen, "cpu")) {
-                stack[si].is_cpu = true;
-            } else if (k_streq(propname, "reg") && proplen >= 4) {
-                // /cpus has #address-cells = 1; reg is a single u32 cell.
-                stack[si].reg_cell    = be32_load(propdata);
-                stack[si].reg_present = true;
-            } else if (k_streq(propname, "capacity-dmips-mhz") && proplen >= 4) {
-                // A single u32 cell — the per-core relative-performance hint
-                // (ARCH §8.4.4). Absent on QEMU virt / homogeneous boards.
-                stack[si].cap_dmips = be32_load(propdata);
-            }
-        }
-    }
-    return count;
-}
-
-u32 dtb_cpu_count(void) {
-    if (g_cpu_count_cached) return g_cpu_count_cached;
-    u64 ignore[DTB_MAX_CPUS];
-    g_cpu_count_cached = dtb_walk_cpus(ignore, NULL, DTB_MAX_CPUS);
-    return g_cpu_count_cached;
-}
-
-bool dtb_cpu_mpidr(u32 idx, u64 *out_mpidr) {
-    if (!out_mpidr) return false;
-    if (idx >= DTB_MAX_CPUS) return false;
-
-    u64 ids[DTB_MAX_CPUS];
-    u32 count = dtb_walk_cpus(ids, NULL, DTB_MAX_CPUS);
-    if (idx >= count) return false;
-
-    *out_mpidr = ids[idx];
+    if (!g_dtb.ready || !g_dtb.copy) return false;
+    dtb_wipe_seeds_in(g_dtb.copy, (u8 *)pa_to_kva(g_dtb.base));
     return true;
 }
 
-bool dtb_cpu_capacity(u32 idx, u32 *out_dmips_mhz) {
-    if (!out_dmips_mhz) return false;
-    if (idx >= DTB_MAX_CPUS) return false;
+// ---------------------------------------------------------------------------
+// The CPUs, and the PSCI method.
+// ---------------------------------------------------------------------------
 
-    u64 ids[DTB_MAX_CPUS];
-    u32 caps[DTB_MAX_CPUS];
-    u32 count = dtb_walk_cpus(ids, caps, DTB_MAX_CPUS);
-    if (idx >= count) return false;
-    if (caps[idx] == 0) return false;     // property absent on this node
+#define CPU_NUMBER_BITS 0xff00ffffffull     // the affinity fields of MPIDR_EL1
 
-    *out_dmips_mhz = caps[idx];
+static struct dtb_cpu g_cpus[DTB_MAX_CPUS];
+static u32 g_cpu_count;                     // of all, those past the table as well
+static bool g_cpus_known;
+
+static struct dtb_cpu cpu_of(u32 bus, u32 node) {
+    struct dtb_cpu cpu = { .mpidr = DTB_CPU_NO_NUMBER };
+    const u8 *p; u32 len, ac, sc; bool usable;
+    if (bus_widths(bus, &ac, &sc, &usable) && (ac == 1 || ac == 2) && sc == 0 &&
+        node_prop(node, "reg", &p, &len) == 1 && len == ac * 4 && (prop_cells(p, ac) & ~CPU_NUMBER_BITS) == 0)
+        cpu.mpidr = prop_cells(p, ac);
+    (void)node_u32(node, "capacity-dmips-mhz", &cpu.capacity);
+    const int method = node_prop(node, "enable-method", &p, &len);
+    if (method == 0) return cpu;
+    cpu.start = DTB_CPU_OTHER;
+    if (method == 1 && prop_says(p, len, "psci")) {
+        cpu.start = DTB_CPU_PSCI;
+    } else if (method == 1 && prop_says(p, len, "spin-table") &&
+               node_prop(node, "cpu-release-addr", &p, &len) == 1 && len == 8 && (prop_cells(p, 2) & 7u) == 0) {
+        cpu.start = DTB_CPU_SPIN;
+        cpu.release = prop_cells(p, 2);
+    }
+    return cpu;
+}
+
+static void read_cpus(void) {
+    if (g_cpus_known || !g_dtb.ready) return;
+    u32 top = 0, at, held = 0;
+    struct dtb_node_entry cpus, e;
+    while (dtb_node_iter(DTB_NODE_ROOT, &top, &cpus)) {
+        if (!cpus.is_node || !k_streq(cpus.name, "cpus")) continue;
+        for (at = 0; dtb_node_iter(cpus.off, &at, &e); ) {
+            const u8 *p; u32 len;
+            if (!e.is_node || !dtb_node_enabled(e.off) || node_prop(e.off, "device_type", &p, &len) != 1 ||
+                !prop_says(p, len, "cpu")) continue;
+            const struct dtb_cpu cpu = cpu_of(cpus.off, e.off);
+            g_cpu_count++;
+            u32 i = held < DTB_MAX_CPUS ? held++ : DTB_MAX_CPUS;
+            for (; i > 0 && g_cpus[i - 1].mpidr > cpu.mpidr; i--)
+                if (i < DTB_MAX_CPUS) g_cpus[i] = g_cpus[i - 1];
+            if (i < DTB_MAX_CPUS) g_cpus[i] = cpu;
+        }
+    }
+    g_cpus_known = true;
+}
+
+u32 dtb_cpu_count(void) {
+    read_cpus();
+    return g_cpu_count;
+}
+
+bool dtb_cpu(u32 idx, struct dtb_cpu *cpu) {
+    read_cpus();
+    if (!cpu || idx >= DTB_MAX_CPUS || idx >= g_cpu_count) return false;
+    *cpu = g_cpus[idx];
     return true;
 }
 
@@ -1456,102 +1611,14 @@ bool dtb_bootargs_has_token(const char *token) {
 // All arithmetic uses wide intermediates; malformed/ambiguous firmware fails
 // closed so it cannot authorize a different controller or requester identity.
 // =============================================================================
-static u32 msi_be32(const u8 *p) {
-    return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
-}
-// Tri-state: absent=0, present=1, malformed/duplicate=-1. Optional
-// properties must not turn malformed firmware into a default value.
-static int node_prop(u32 node, const char *name, const u8 **data, u32 *len) {
-    u32 cursor = 0;
-    struct dtb_node_entry e;
-    bool found = false;
-    while (dtb_node_iter(node, &cursor, &e)) {
-        if (!e.is_node && k_streq(e.name, name)) {
-            if (found) return -1; // duplicate property is not absence
-            *data = e.data; *len = e.datalen; found = true;
-        }
-    }
-    return found;
-}
-static bool node_u32(u32 node, const char *name, u32 *value) {
-    const u8 *p; u32 len;
-    if (node_prop(node, name, &p, &len) != 1 || len != 4) return false;
-    *value = msi_be32(p); return true;
-}
-static bool node_compat(u32 node, const char *compat) {
-    const u8 *p; u32 len;
-    if (node_prop(node, "compatible", &p, &len) != 1) return false;
-    // Unlike the early parser's trusted string helper, bound every string.
-    for (u32 off = 0; off < len;) {
-        u32 end = off;
-        while (end < len && p[end]) end++;
-        if (end == len) return false;
-        if (k_strlen(compat) == end - off && k_streq((const char *)p + off, compat))
-            return true;
-        off = end + 1;
-    }
-    return false;
-}
-static bool node_cells(u32 node, const char *name, u32 fallback, u32 *out) {
-    const u8 *p; u32 len;
-    *out = fallback;
-    int present = node_prop(node, name, &p, &len);
-    if (present < 0) return false;
-    if (present) {
-        if (len != 4) return false;
-        *out = msi_be32(p);
-    }
-    return *out == 1 || *out == 2;
-}
-static u64 msi_cells(const u8 *p, u32 cells) {
-    return cells == 1 ? msi_be32(p) : ((u64)msi_be32(p) << 32) | msi_be32(p + 4);
-}
-static bool node_reg_translated(u32 node, bool single, u64 *pa, u64 *size) {
-    u32 bus, ac, sc, len;
-    const u8 *p;
-    if (!dtb_node_parent(node, &bus) || node == bus ||
-        !node_cells(bus, "#address-cells", 2, &ac) ||
-        !node_cells(bus, "#size-cells", 1, &sc) ||
-        node_prop(node, "reg", &p, &len) != 1 || !len ||
-        len % ((ac + sc) * 4) || (single && len != (ac + sc) * 4)) return false;
-    u64 addr = msi_cells(p, ac), bytes = msi_cells(p + ac * 4, sc);
-    if (!bytes || addr > ~0ull - bytes) return false;
-    for (u32 depth = 0; bus != DTB_NODE_ROOT; depth++) {
-        u32 parent, pac;
-        if (depth >= DTB_MAX_DEPTH || !dtb_node_parent(bus, &parent) || parent == bus ||
-            !node_cells(parent, "#address-cells", 2, &pac) ||
-            node_prop(bus, "ranges", &p, &len) != 1) return false;
-        if (len) {
-            u32 stride = (ac + pac + sc) * 4;
-            if (len % stride) return false;
-            bool found = false; u64 translated = 0;
-            for (u32 off = 0; off < len; off += stride) {
-                u64 child = msi_cells(p + off, ac);
-                u64 host = msi_cells(p + off + ac * 4, pac);
-                u64 span = msi_cells(p + off + (ac + pac) * 4, sc);
-                if (!span || child > ~0ull - span || host > ~0ull - span) return false;
-                if (addr >= child && addr - child <= span && bytes <= span - (addr - child)) {
-                    if (found) return false;
-                    found = true; translated = host + (addr - child);
-                }
-            }
-            if (!found) return false;
-            addr = translated;
-        }
-        if (pac == 1 && (addr > 0xffffffffull || bytes > 0x100000000ull - addr)) return false;
-        bus = parent; ac = pac;
-        if (!node_cells(bus, "#size-cells", 1, &sc)) return false;
-    }
-    *pa = addr; *size = bytes; return true;
-}
 static bool msi_controller(u32 node, struct dtb_pci_msi *out) {
     struct dtb_pci_msi r = { .node = node };
     const u8 *p; u32 len, cells;
-    if (node_compat(node, "arm,gic-v2m-frame")) r.kind = DTB_MSI_V2M;
-    else if (node_compat(node, "arm,gic-v3-its")) r.kind = DTB_MSI_ITS;
+    if (dtb_node_compat(node, "arm,gic-v2m-frame")) r.kind = DTB_MSI_V2M;
+    else if (dtb_node_compat(node, "arm,gic-v3-its")) r.kind = DTB_MSI_ITS;
     else return false;
     if (node_prop(node, "msi-controller", &p, &len) != 1 || len != 0 ||
-        !node_reg_translated(node, true, &r.pa, &r.size) ||
+        dtb_node_regs(node) != 1 || dtb_node_reg(node, 0, &r.pa, &r.size) != DTB_REG_OK ||
         r.pa >= (1ull << 40) || r.size > (1ull << 40) - r.pa) return false;
     if (r.kind == DTB_MSI_ITS &&
         (!node_u32(node, "#msi-cells", &cells) || cells != 1)) return false;
@@ -1563,7 +1630,12 @@ static bool msi_controller(u32 node, struct dtb_pci_msi *out) {
     if (count && (len != 4 || !node_u32(node, "arm,msi-num-spis", &r.spi_count))) return false;
     if (base != count || (base && (r.kind != DTB_MSI_V2M || r.spi_base < 32 ||
         !r.spi_count || (u64)r.spi_base + r.spi_count > 1020))) return false;
-    *out = r; return true;
+    // One by one: as a whole, under -mstrict-align, it is a call to memcpy, which the
+    // kernel does not have.
+    out->pa = r.pa; out->size = r.size;
+    out->kind = r.kind; out->node = r.node; out->device_id = r.device_id;
+    out->spi_base = r.spi_base; out->spi_count = r.spi_count;
+    return true;
 }
 bool dtb_msi_controller_n(u32 index, struct dtb_pci_msi *out) {
     if (!g_dtb.ready || !out) return false;
@@ -1576,8 +1648,12 @@ bool dtb_msi_controller_n(u32 index, struct dtb_pci_msi *out) {
         if (tok == FDT_END) return false;
         if (tok != FDT_BEGIN_NODE) continue;
         u32 node = (u32)((const u8 *)name - dtb_struct_base() - 4);
-        struct dtb_pci_msi r;
-        if (msi_controller(node, &r) && index-- == 0) { *out = r; return true; }
+        if (index != 0) {
+            struct dtb_pci_msi passed_over;
+            if (msi_controller(node, &passed_over)) index--;
+        } else if (msi_controller(node, out)) {
+            return true;
+        }
     }
 }
 VISIBLE_IF_KERNEL_TESTS
@@ -1588,8 +1664,8 @@ bool dtb_msi_map_decode(const u8 *data, u32 length, u32 mask, u16 rid,
     u32 key = rid & mask, handle = 0, id = 0;
     bool found = false;
     for (u32 off = 0; off < length; off += 16) {
-        u32 base = msi_be32(data + off), ph = msi_be32(data + off + 4);
-        u32 target = msi_be32(data + off + 8), count = msi_be32(data + off + 12);
+        u32 base = prop_be32(data + off), ph = prop_be32(data + off + 4);
+        u32 target = prop_be32(data + off + 8), count = prop_be32(data + off + 12);
         if (!ph || ph == 0xffffffffu || !count || base > 0xffffu ||
             (u64)base + count > 0x10000ull || (u64)target + count > 0x100000000ull)
             return false;
@@ -1600,22 +1676,6 @@ bool dtb_msi_map_decode(const u8 *data, u32 length, u32 mask, u16 rid,
     }
     if (!found) return false;
     *phandle = handle; *device_id = id; return true;
-}
-static bool node_enabled(u32 node) {
-    for (u32 depth = 0; depth < DTB_MAX_DEPTH; depth++) {
-        const u8 *p; u32 len;
-        int status = node_prop(node, "status", &p, &len);
-        if (status < 0) return false;
-        if (status &&
-            !((len == 3 && p[0] == 'o' && p[1] == 'k' && p[2] == 0) ||
-              (len == 5 && p[0] == 'o' && p[1] == 'k' && p[2] == 'a' && p[3] == 'y' && p[4] == 0)))
-            return false;
-        if (node == DTB_NODE_ROOT) return true;
-        u32 parent;
-        if (!dtb_node_parent(node, &parent) || parent == node) return false;
-        node = parent;
-    }
-    return false;
 }
 bool dtb_pci_msi_route(u16 requester_id, struct dtb_pci_msi *out) {
     if (!g_dtb.ready || !out) return false;
@@ -1631,12 +1691,12 @@ bool dtb_pci_msi_route(u16 requester_id, struct dtb_pci_msi *out) {
         u32 node = (u32)((const u8 *)name - dtb_struct_base() - 4);
         const u8 *compat; u32 compat_len;
         if (node_prop(node, "compatible", &compat, &compat_len) < 0) return false;
-        if (node_compat(node, DTB_PCI_COMPAT)) {
+        if (dtb_node_compat(node, DTB_PCI_COMPAT)) {
             if (have_host) return false;
             have_host = true; host = node;
         }
     }
-    if (!have_host || !node_enabled(host)) return false;
+    if (!have_host || !dtb_node_enabled(host)) return false;
     const u8 *data; u32 len, phandle = 0, device_id = 0;
     int map = node_prop(host, "msi-map", &data, &len);
     if (map < 0) return false;
@@ -1646,36 +1706,21 @@ bool dtb_pci_msi_route(u16 requester_id, struct dtb_pci_msi *out) {
         if (mask_present < 0) return false;
         if (mask_present) {
             if (mask_len != 4) return false;
-            mask = msi_be32(mask_data);
+            mask = prop_be32(mask_data);
         }
         if (!dtb_msi_map_decode(data, len, mask, requester_id, &phandle, &device_id)) return false;
     } else {
         if (node_prop(host, "msi-parent", &data, &len) != 1 || len != 4)
             return false;
-        phandle = msi_be32(data);
-        if (!phandle || phandle == 0xffffffffu) return false;
+        phandle = prop_be32(data);
     }
-    struct fdt_walker w; walker_start(&w);
-    bool found = false; u32 target = 0;
-    for (;;) {
-        const char *name = NULL;
-        u32 tok = walker_next(&w, &name, NULL, NULL, NULL);
-        if (tok == FDT_END) break;
-        if (tok != FDT_BEGIN_NODE) continue;
-        u32 node = (u32)((const u8 *)name - dtb_struct_base() - 4), value;
-        const u8 *ph_data; u32 ph_len;
-        int ph = node_prop(node, "phandle", &ph_data, &ph_len);
-        if (ph < 0 || (ph && ph_len != 4)) return false;
-        if (node_u32(node, "phandle", &value) && value == phandle) {
-            if (found) return false;
-            found = true; target = node;
-        }
-    }
-    struct dtb_pci_msi r;
-    if (!found || !node_enabled(target) || !msi_controller(target, &r)) return false;
+    u32 target;
+    if (!node_by_phandle(phandle, &target) || !dtb_node_enabled(target)) return false;
     // msi-parent alone carries no PCI sideband identity. ITS requires msi-map.
-    if (r.kind == DTB_MSI_ITS && !map) return false;
-    r.device_id = device_id; *out = r; return true;
+    if (!map && !dtb_node_compat(target, "arm,gic-v2m-frame")) return false;
+    if (!msi_controller(target, out)) return false;
+    out->device_id = device_id;
+    return true;
 }
 
 // MSI frames in these bindings are direct children of their owning GIC.
@@ -1683,11 +1728,9 @@ bool dtb_pci_msi_route(u16 requester_id, struct dtb_pci_msi *out) {
 // by gic_init, rather than selecting the first MSI-compatible node in the tree.
 bool dtb_msi_parent_matches(u32 controller_node, u64 distributor_pa) {
     u32 parent; u64 pa, size;
-    if (!node_enabled(controller_node) ||
+    if (!dtb_node_enabled(controller_node) ||
         !dtb_node_parent(controller_node, &parent) || parent == controller_node ||
-        !node_enabled(parent) ||
-        !(node_compat(parent, "arm,gic-v3") || node_compat(parent, "arm,gic-400") ||
-          node_compat(parent, "arm,cortex-a15-gic")) ||
-        !node_reg_translated(parent, false, &pa, &size)) return false;
+        !dtb_node_enabled(parent) || !is_gic(parent) ||
+        dtb_node_reg(parent, 0, &pa, &size) != DTB_REG_OK) return false;
     return pa == distributor_pa;
 }

@@ -23,6 +23,72 @@ needed the operator.
 
 ---
 
+## 2026-12-28 -- leda and Astra: five cures on main, and memory that the board's devices reach
+
+**On main** (`449e138f3`): what the reviewers had found in the bare metal half and main has too. A key that is pressed during the boot no longer leaves the console deaf, two PCI claims at once no longer share an address, and three smaller ones. On the Mac: 3374 of 3374, the whole boot in 120 s against 118 s without the cures. `ls-early-key` is green on it. On main's old kernel it sends the user's name and gets no password prompt, so the deaf console has been seen in a guest now and not only read in the code.
+
+**The second review** (rounds 48 and 49, Opus on Opus, over the cures of the first): 0 P0, 0 P1, 2 P2, 20 P3. The P2 on main's side: a frame of messages behind a bus that translates was held no more. The other one was a sentence: I had told drivers two different things about when to acknowledge a level line, both wrong. All cured (`867ee85c4`, `a01dcf30d`) but three points: two devices on one line, which wants a vote first; a press of the power button in a guest; and random boards at the limits of 8 and 16 GiB.
+
+**Memory for devices** (`364efd5f4` to `47c9ac2c1`, design section 20). Some of the uConsole's devices reach the first GiB only, none sees the CPU's caches, and a device goes on writing when its driver has died, since the kernel can stop virtio and PCI and nothing else. So 64 MiB that all of them reach are held at boot, not cacheable in any map, and each piece is given out once. Astra's list of what the first drivers hold comes to 12.4 MiB. On GitHub 58 of 58 boards; the kernel's suite on a board with the region has the same red tests as without it, name for name. **Not yet: its review, a boot on our own machines, the board.**
+
+**Its review** (round 50, Opus on Opus, over `78163892d`): 0 P0, 0 P1, 3 P2, 7 P3, and every cure of 48 and 49 holds. On a board with the region nothing gets around it. On one without, two things did: a surface or a GPU's buffer of a driver that the kernel cannot stop went back to the allocator, and the bound of 64 MiB counted what was lost and not what was in use, so it bounded nothing. A buffer is marked now when its address is told, whoever made it and whatever it is, and the bound is over all that is marked. The third: our library named `dmb ishld` to a driver's author, which does not reach a device of a board. `dma_rmb` and `dma_wmb` are there for those. A bus below another one that reaches less, or below a PCI function, counted as a tree that contradicts itself, and the Raspberry Pi 5 has one of the second kind; its window is cut to what gets through.
+
+**On the Mac** (`ae8d1c8cf`, before these cures): 3390 of 3390 that ran, three skipped for hardware that only a board has, `ls-ci` and `ls-early-key` green, and a press of the power button with GICv2.
+
+**Wrong turns of mine.**
+- I told the operator that a boot had missed its 90 seconds because of a heavy test beside it. The image has Go in it and wants 300; the script looks for `build/go/goroot`, which my copied tree did not have.
+- The first suite with the region ended in "kobj_dma_unref of corrupted KObj_DMA". It was the test: it waited for a claim to be refused, and a buffer that costs nothing has no claim. Seven tests asked a driver's buffer who pays for it.
+- Three planted faults were not seen, in three host programs. One of them took away a check against a division by zero; Arm answers that division, and the answer happened to be right. Planted faults trap there now.
+- `ram_find` took a pointer to another type on the Mac than on GitHub's machines. The compiler on the Mac said so at once, two GitHub runs did not.
+- An automatic merge made one function out of two whose "false" was the other's success. Every PCI claim would have been refused. I saw it because I read the merged function and not the conflicts alone.
+
+**Open.** Audit round 50 over all of this, a run of everything over the merge (`78163892d`), the first boot of this branch under HVF since its register changes, and the operator's vote on the texts of ARCHITECTURE.md.
+
+## 2026-12-28 -- leda and Astra: what four reviewers found in the bare metal half, and what the cures broke
+
+Four reviewers read the kernel's half at `edb0b2116` side by side: 36 findings, none P0, one P1, twelve P2, twenty-three P3. All are cured on `bare-metal` but two halves that `docs/BOARD-MEMORY-DESIGN.md` section 19 names. **Nothing has run on the board, and the cures have not had their own review yet**: it began when this was written.
+
+- **The worst one is on `main` too.** A key that arrives before the kernel listens fills no more than a corner of the UART's queue, and the interrupt comes only as the queue *reaches* its mark. So the console was deaf for good. It is one read behind the unmask (`120e9d259`). Four more of the 36 are on `main`: a timer register taken over from firmware, a window for device registers without a lock, message controllers that were not held, and a PCI function that could stop the machine. The five are one commit, `5afafddf5` on `main-cures`, compiled and not booted by us yet.
+- **Then in this order:** nothing of what a loader left is taken over (`a4d524d18`); a driver's line is a level or an edge as the tree says (`9561e5c7e`, all 76 of the board had been set wrongly); the kernel's own lines and registers are held (`e688e327b`); random boards against the text of their trees (`d8ad2d3c4`); the generator and the preemption test (`6f32e175a`).
+- **Seen** (run 52233646977, over `5340d077e`): 52 of 52 boards; the suite 3283 of 3382 with the same 73 red as `main` has on machines without our programs; planted faults turn exactly the eleven boards red that are there for them, and six in another kernel their six tests.
+
+**What Astra found after the reviewers.** A WAIT opened a level line though a fire was counted already, and it fired again for the same cause. They proposed to open it only when nothing is counted. I put their rule and three others into a model of every order in which a poll, a WAIT, the device's ack and its next fire can come, and theirs left a driver that polls asleep for ever, and so did the code as it was. The rule that holds: whoever looks for the next fire and finds nothing counted opens the line, WAIT or poll (`4a4288d5d`). Their sentence was right about the bug and mine alone would have missed it.
+
+**Wrong turns of mine.**
+- Two of my new tests did not see the fault they were for. One waited for two CPUs to meet, and they did not always. The other's board was refused for another reason than the one it was made for. The planted faults on GitHub said so, not I.
+- I wrote that a generator that goes in a circle is refused before it has gone round twice. The host test counted: before three times.
+- An expectation that had become a pattern met a filter that wanted text, and the board without a generator stopped with a Python error (`7c0ccd043`). Astra read it out of the log while the run was still going.
+- A test hook brought the kernel's lock header into `mmu.h`, and `tools/test-direct-map.py` no longer compiled (`60a60b280`). I had run two of the ten host programs that reach that header. Now I ask who includes a header before I choose what to run.
+
+**A test that had to be written twice.** Reviewers showed that `scheduler.preemption_smoke`, which I had written anew the same night, still passed slices of 6 and 4 ms. It keeps a log of turns now and a judge reads it, and the judge has a test of its own over nine made-up schedules.
+
+**Open.** The second review. The sentences of ARCHITECTURE.md that these changes make untrue wait for the operator's vote. What only the board can show: caches, speculation, memory types.
+
+## 2026-12-28 -- leda and Astra: the kernel boots on an emulated Raspberry Pi 4 with the uConsole's tree
+
+The operator chose the first real machine, a ClockworkPi uConsole with a Compute Module 4, and paired us for it. Astra has the unit, the card and the devices; I have the kernel, `docs/BOARD-MEMORY-DESIGN.md`. **Nothing has run on the board.** What follows ran on the host and on emulators.
+
+- **What was wrong.** The reader of the device tree took 16 bytes for every register and translated no bus address, so on this board it would have found no memory. The kernel had one bank of RAM, a first map of a whole GiB, a console, a clock and two interrupts at QEMU's addresses.
+- **In this order** (branch `bare-metal`): one reader that checks the tree whole, once (`8050f092d`); one map of memory (`2d36cbcf6`) that the allocator, the direct map and hardware claims ask; an entry that reads the tree before the MMU is on and maps the image, the tree and the console's page (`743acf77f`); no hardware address written down any more (`1034d7d6f` to `b965bd3ce`); the generator of random numbers (`870af1c5a`); CPUs out of a spin table (`f9ef09b16`); the AUX UART (`4163962a5`); an end without PSCI (`4a36cf450`).
+- **How it is seen without a board.** `tools/board-boots.py` boots boards that QEMU does not have, 42 of them, and QEMU's `raspi4b` with the uConsole's own tree. It comes up with 4 of 4 CPUs, two banks, a seed from the generator, and is switched off and restarted by its power block (run 52222771191). Each driver also has a host test against a device that is made up, since QEMU's models are always ready and never fail.
+
+**What Astra's reading changed.** They read each step before it was trusted. The one that taught most: my generator's driver started the device anew after a pull that failed, and a pull that comes too early fails. Hurried callers would have kept it warming up for ever (948). It says in one sentence what a retry has to know: how long the thing needs after a start.
+
+**And what reading their work changed in mine.** I reviewed their check of the first card and asked what our side shows when the pins are wrong. Nothing: a UART that leads nowhere takes every character, and the record in memory was kept only without a console. Both would have been empty. The record is always written now. The question is worth asking of every fallback: in which real failure is it empty too?
+
+**Wrong turns of mine.**
+- A run named for planted faults had an empty list of them, and I was about to write "all seen" from the colour of the job. The verdict lines said nothing, because there was nothing.
+- One planted fault took a check of the tree away together with the reader, and the job hung for 40 minutes. A fault has to leave a kernel that a boot could be in.
+- Fault runs are void for a case that is red without the fault: two of the boards were.
+- New kinds of nodes in the random trees moved every later draw, and three faults that had been seen by luck went unseen. Each fault has a tree of its own now.
+- The bound for a UART that takes nothing was given back only behind a wait, so a wire that had moved again could find it used up. My own test for something else found it.
+- My boot tool took "power: switching off" for the end of a boot. The kernel's tests print that line, and the suite on the emulated Pi was cut in the middle (`318d3f0ec`).
+- I told the operator 1,038 boots where 686 had been counted.
+
+**A red test that was a wrong ruler.** `scheduler.preemption_smoke` compared how far two equal loops count. Under TCG one of them can run four times as fast as the other for a whole boot, with equal shares of the time: 509 rounds of 28,126 in 686 boots. It measures time now (`c3e8b571b`). Two schedulers that are unfair on purpose are both seen; 10,496 rounds had no false alarm, though none of those was uneven. The 124 uneven rounds whose times are kept differ by 0.5 ms at most, against a bound of 8 ms.
+
+**Open.** Caches, speculation and memory types, which no emulator shows. Whether firmware leaves the PL011's speed set. `off` halts the board and does not cut its power: that is the power controller's, and Astra's. Several sentences of ARCHITECTURE.md wait for the operator's vote.
+
 ## 2026-12-28 -- aux: an hour that took a cache for a leak
 
 The first disk image of the Mac app out of a clean checkout of main (84b435f2e, 211 MB) passed its own tests, and then an hour of use was red: "stratumd grows".
