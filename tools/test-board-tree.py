@@ -214,8 +214,8 @@ def boards() -> dict[str, tuple[bytes, str]]:
         "qemu-virt": (blob(virt), VIRT + GICV3),
         "qemu-virt-gicv2": (blob(virt, v2, (frames, f"reg = {two};")), VIRT + GICV2),
         "qemu-virt-gicv2-el2": (blob(virt, v2, (frames, f"reg = {two}, <0x0 0x8030000 0x0 0x10000>, <0x0 0x8040000 0x0 0x10000>;")), VIRT + GICV2_EL2),
-        # One tuple, and a window that starts inside it: two answers for some of its bytes.
-        "half-hit-behind": (blob(cm4, pl011, (window, window + " <0x7e202000 0x0 0xfd000000 0x1000>,")), "node serial@7e201000 on 1 bad"),
+        # One tuple, and a window that starts inside it. The first decides: it has the whole or not.
+        "half-hit-behind": (blob(cm4, pl011, (window, window + " <0x7e202000 0x0 0xfd000000 0x1000>,")), "node serial@7e201000 on 1 fe201f00+200"),
         "half-hit-before": (blob(cm4, pl011, (window, "ranges = <0x7e202000 0x0 0xfd000000 0x1000>, <0x7e000000 0x0 0xfe000000 0x01800000>,")), "node serial@7e201000 on 1 bad"),
         # A bus behind a PCI host has the three cells of PCI's addresses to translate into.
         "behind-pci": (blob(virt, ("\tpl031@9010000 {", """\tpcie@20000000 {
@@ -230,7 +230,7 @@ def boards() -> dict[str, tuple[bytes, str]]:
 		};
 	};
 	pl031@9010000 {""")), "node isa@0 on 0\nnode rtc@70 on 1 bad"),
-        "no-ranges": (blob(cm4, ("scb {", "gone {"), ("ranges = <0x0 0x7c000000 0x0 0xfc000000 0x0 0x03800000>,\n\t\t\t <0x6 0x00000000 0x6 0x00000000 0x0 0x40000000>;", "")), "node ethernet@7d580000 on 1 bad"),
+        "no-ranges": (blob(cm4, ("scb {", "gone {"), ("ranges = <0x0 0x7c000000 0x0 0xfc000000 0x0 0x03800000>,\n\t\t\t <0x0 0x40000000 0x0 0xff800000 0x0 0x00800000>,\n\t\t\t <0x6 0x00000000 0x6 0x00000000 0x0 0x40000000>,\n\t\t\t <0x0 0x00000000 0x0 0x00000000 0x0 0xfc000000>;", "")), "node ethernet@7d580000 on 1 bad"),
     }
 
 
@@ -332,10 +332,11 @@ def up(bus: Node, start: int, size: int) -> int:
     if any(max(child, parent) + span > TOP for child, parent, span in windows):
         raise Bad
     edges = {start} | {e for c, _, span in windows for e in (c, c + span) if start < e < start + size}
-    owners = [[w for w in windows if w[0] <= e < w[0] + w[2]] for e in sorted(edges)]
-    if any(len(o) != 1 or o[0] is not owners[0][0] for o in owners):
+    # Each piece is the first window's that has it. More than one owner: no one address.
+    owners = {next((i for i, w in enumerate(windows) if w[0] <= e < w[0] + w[2]), None) for e in edges}
+    if len(owners) != 1 or None in owners:
         raise Bad
-    child, parent, _ = owners[0][0]
+    child, parent, _ = windows[owners.pop()]
     return up(bus.parent, parent + (start - child), size)
 
 
@@ -964,8 +965,9 @@ FAULTS: dict[str, tuple[str, ...]] = {
     "empty_window_counts": ("if (span == 0) continue;", ""),
     "window_wraps_below": ("!range_holds(child, span) || ", ""),
     "window_wraps_above": (" || !range_holds(there, span)", ""),
-    "first_window_wins": ("if (found || addr < child", "if (found) continue;\n                if (addr < child"),
-    "half_hit_passed_over": ("                if (found || addr < child || bytes > span - (addr - child)) return DTB_REG_BAD;", "                if (addr < child || bytes > span - (addr - child)) continue;\n                if (found) return DTB_REG_BAD;"),
+    "last_window_wins": ("if (found || !meet(addr", "if (!meet(addr"),
+    "second_window_refused": ("if (found || !meet(addr, addr + bytes, child, child + span)) continue;", "if (!meet(addr, addr + bytes, child, child + span)) continue;\n                if (found) return DTB_REG_BAD;"),
+    "half_hit_passed_over": ("if (addr < child || bytes > span - (addr - child)) return DTB_REG_BAD;", "if (addr < child || bytes > span - (addr - child)) continue;"),
     "window_start_alone": ("host = there + (addr - child);", "host = there;"),
     "one_bus_alone": ("bus = parent; ac = pac; sc = psc;", "break;"),
     "widths_stay": ("bus = parent; ac = pac; sc = psc;", "bus = parent; ac = pac; (void)psc;"),

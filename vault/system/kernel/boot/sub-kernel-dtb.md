@@ -79,9 +79,10 @@ address up through the `ranges` of every parent. It has three answers. `OK`. `NO
 there is no such tuple, it is empty, or it is no CPU address (PCI's three cells, a
 CPU's number). `BAD`: the tree says something and contradicts itself, or the CPU
 cannot reach the bus: no `ranges`, a length that is not whole, a range that wraps,
-unlike widths under an identity, a parent whose addresses are not the CPU's. A
-window that touches a tuple must hold all of it and be the only one that does; two
-windows that share a byte would be two answers for it. All other lookups by kind
+unlike widths under an identity, a parent whose addresses are not the CPU's. Of
+windows that lie over one another the first that has a part of the tuple decides, as in
+Linux, and it must hold all of it: a Raspberry Pi 4 has two narrow ones on its `scb`
+bus and behind them one over all below 0xfc000000. All other lookups by kind
 (`dtb_get_compat_reg_n`, `dtb_for_each_compat_reg`, the MSI frames) are callers, and
 they pass over a node that is not on, or lies under one that is not: a board names
 devices that nobody may touch. `dtb_next_compat` gives the disabled ones too, for

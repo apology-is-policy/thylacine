@@ -552,9 +552,10 @@ static enum dtb_reg reg_on(u32 node, u32 bus, u32 idx, u64 *pa, u64 *size) {
                 const u64 span  = prop_cells(p + off + (ac + pac) * 4, sc);
                 if (span == 0) continue;
                 if (!range_holds(child, span) || !range_holds(there, span)) return DTB_REG_BAD;
-                if (!meet(addr, addr + bytes, child, child + span)) continue;
-                // One window holds the whole tuple, and no other any byte of it.
-                if (found || addr < child || bytes > span - (addr - child)) return DTB_REG_BAD;
+                if (found || !meet(addr, addr + bytes, child, child + span)) continue;
+                // The first window with a part of the tuple decides, as in Linux: a Raspberry
+                // Pi 4 has narrow ones, and behind them one over all. It holds the whole tuple.
+                if (addr < child || bytes > span - (addr - child)) return DTB_REG_BAD;
                 found = true;
                 host = there + (addr - child);
             }

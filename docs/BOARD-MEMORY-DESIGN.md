@@ -284,7 +284,9 @@ To be worked into sections 3, 4 and 6 with M1 and M4; each needs a test or a sta
     of the boot package has to state it.
 13. A firmware may have cut something out of its tree and left `FDT_NOP`s. The reader's offsets are taken
     from the token, not from where the search began (cured on main with the seeds, 2026-12-28).
-14. **A tuple that two windows touch is `BAD`**, also when one of them holds only a part of it; the root lies at
+14. **Of windows that lie over one another the first that touches a tuple decides**, and `BAD` when it holds only a
+    part. (Until 2026-12-28 two of them were `BAD` as such, Astra, 894. The tree that firmware hands to a Raspberry
+    Pi 400 has them, and nothing on that bus had an address.) The root lies at
     offset 0; the header's table ends before another block begins (Astra, 894). Every `/reserved-memory`
     counts, not the first alone. Done in M1.
 15. `lib/dtb.c` is built with `-mstrict-align`: it runs with the MMU off, and clang joined the loads of two
