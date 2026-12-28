@@ -1,0 +1,32 @@
+{
+"sd_no_wipe": [
+"kernel/main.c",
+[
+[
+"    if (!dtb_wipe_seeds())\n",
+"    if (0)\n"
+]
+],
+"dtb.seeds_wiped, devhw.chosen_shows_no_seed"
+],
+"sd_only_kaslr": [
+"lib/dtb.c",
+[
+[
+"k_streq(name, \"kaslr-seed\") || k_streq(name, \"rng-seed\")",
+"k_streq(name, \"kaslr-seed\")"
+]
+],
+"dtb.seeds_wiped, devhw.chosen_shows_no_seed"
+],
+"sd_only_rng": [
+"lib/dtb.c",
+[
+[
+"k_streq(name, \"kaslr-seed\") || k_streq(name, \"rng-seed\")",
+"k_streq(name, \"rng-seed\")"
+]
+],
+"dtb.seeds_wiped, devhw.chosen_shows_no_seed"
+]
+}
