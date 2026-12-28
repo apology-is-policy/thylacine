@@ -24,14 +24,21 @@ SOURCE = USR / "board-first/src"
 # Written as a call, for that refuses a name that stands twice.
 FAULTS = dict(
     no_end=("Seen::Runs if late =>", "Seen::Runs if false =>"),
-    the_look_first=("            let late = w.now() >= end;\n            match w.look() {", "            let late = true;\n            match w.look() {"),
+    the_look_first=("let late = before >= end;", "let late = true;"),
     late_whatever_it_did=("            match w.look() {", "            match if late { Seen::Runs } else { w.look() } {"),
-    one_look_too_many=("let late = w.now() >= end;", "let late = w.now() > end;"),
+    one_look_too_many=("let late = before >= end;", "let late = before > end;"),
     a_minute=("90 * SECOND", "60 * SECOND"),
     each_end_is_good=("Seen::Ended(0) =>", "Seen::Ended(_) =>"),
     lost_is_good=("Seen::Lost => w.say(format_args!(\"nobody can say how the Warden ended. The look is NOT complete.\"))", "Seen::Lost => w.say(format_args!(\"the Warden has ended with 0. The look is complete.\"))"),
-    waits_for_nobody=("    if !w.start() {\n        w.say(format_args!(\"the Warden cannot be started.\"));\n    } else {", "    let began = w.start();\n    if !began {\n        w.say(format_args!(\"the Warden cannot be started.\"));\n    }\n    {"),
-    no_last_line=("    w.say(format_args!(\"nothing else comes. The power can be cut.\"));\n", ""),
+    waits_for_nobody=("end.filter(|_| w.start())", "end.filter(|_| w.start() || true)"),
+    never_says_it_did_not_start=("w.say(format_args!(\"the Warden cannot be started.\"));", ""),
+    trusts_no_clock=("if before == 0 { None } else { before.checked_add(LONGEST) }", "before.checked_add(LONGEST)"),
+    counts_past_the_end=("before.checked_add(LONGEST)", "Some(before.wrapping_add(LONGEST))"),
+    waits_for_a_clock_that_stands=("Seen::Runs if !moves =>", "Seen::Runs if false =>"),
+    standing_once_is_moving=("moves = now > before;", "moves = now >= before;"),
+    stands_from_the_start=("let mut moves = true;", "let mut moves = false;"),
+    forgets_the_time_before=("                    before = now;\n", ""),
+    no_last_line=("    w.say(format_args!(\"RAM diagnostic only. No disk was opened. No login or retry.\"));\n", ""),
     twice=("                    w.pause();\n", "                    w.pause();\n                    w.start();\n"),
 )
 
@@ -63,7 +70,7 @@ def main() -> int:
         print(f"FAIL: these faults do not find their text once: {lost}")
         return 1
     passed, red = tests(SOURCE, logs / "board-first")
-    if passed < 4:
+    if passed < 7:
         print(f"FAIL board-first: {red or f'only {passed} tests ran'}")
         return 1
 

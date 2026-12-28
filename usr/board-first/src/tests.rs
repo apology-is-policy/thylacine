@@ -7,13 +7,16 @@ struct Made {
     with: Option<i32>,
     now: u64,
     pause: u64,
+    /// What a pause no longer adds to, and how often it was asked for behind that.
+    stands: u64,
+    idle: u32,
     started: u32,
     said: Vec<String>,
 }
 
 impl Made {
     fn new(at: u64, with: Option<i32>) -> Self {
-        Made { starts: true, at, with, now: 7 * SECOND, pause: SECOND / 10, started: 0, said: vec![] }
+        Made { starts: true, at, with, now: 7 * SECOND, pause: SECOND / 10, stands: u64::MAX, idle: 0, started: 0, said: vec![] }
     }
     fn run(mut self) -> Self {
         once(&mut self);
@@ -38,6 +41,11 @@ impl World for Made {
         self.now
     }
     fn pause(&mut self) {
+        if self.now >= self.stands {
+            self.idle += 1;
+            assert!(self.idle < 3, "it waits for a clock that stands still");
+            return;
+        }
         self.now += self.pause;
         assert!(self.now < 500 * SECOND, "it waits for ever");
     }
@@ -47,7 +55,7 @@ impl World for Made {
 }
 
 const FIRST: &str = "this machine runs from memory. The Warden is started once, and nothing else.";
-const LAST: &str = "nothing else comes. The power can be cut.";
+const LAST: &str = "RAM diagnostic only. No disk was opened. No login or retry.";
 
 #[test]
 fn it_says_how_the_warden_ended() {
@@ -81,4 +89,38 @@ fn an_end_that_is_seen_late_is_an_end() {
 fn a_warden_that_does_not_start_is_not_waited_for() {
     let w = Made { starts: false, ..Made::new(0, Some(0)) }.run();
     assert_eq!((w.said, w.started, w.now), (vec![FIRST.into(), "the Warden cannot be started.".into(), LAST.into()], 1, 7 * SECOND));
+}
+
+#[test]
+fn a_clock_that_stands_still_ends_the_wait() {
+    let line = "the clock stands still. The Warden still runs and is left alone. The look is NOT complete.";
+    for stands in [7 * SECOND, 20 * SECOND] {
+        let w = Made { stands, ..Made::new(68 * SECOND, Some(0)) }.run();
+        assert_eq!((w.said, w.started, w.idle), (vec![FIRST.into(), line.into(), LAST.into()], 1, 1));
+    }
+}
+
+#[test]
+fn an_end_is_looked_for_once_more_when_the_clock_stands() {
+    let w = Made { stands: 0, ..Made::new(0, Some(0)) }.run();
+    assert_eq!(w.said[1], "the Warden has ended with 0. The look is complete.");
+    struct Last(u32, Vec<String>);
+    impl World for Last {
+        fn start(&mut self) -> bool { true }
+        fn look(&mut self) -> Seen { if self.0 == 0 { Seen::Runs } else { Seen::Ended(0) } }
+        fn now(&mut self) -> u64 { 7 * SECOND }
+        fn pause(&mut self) { self.0 += 1 }
+        fn say(&mut self, what: Arguments) { self.1.push(what.to_string()) }
+    }
+    let mut w = Last(0, vec![]);
+    once(&mut w);
+    assert_eq!((w.0, w.1[1].as_str()), (1, "the Warden has ended with 0. The look is complete."));
+}
+
+#[test]
+fn without_a_clock_nothing_is_started() {
+    for now in [0, u64::MAX - 90 * SECOND + 1] {
+        let w = Made { now, ..Made::new(0, Some(0)) }.run();
+        assert_eq!((w.said, w.started), (vec![FIRST.into(), "the clock cannot be read. The Warden is not started.".into(), LAST.into()], 0));
+    }
 }

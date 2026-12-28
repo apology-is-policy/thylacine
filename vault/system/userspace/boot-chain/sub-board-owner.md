@@ -56,6 +56,7 @@ longer than this program.
 `usr/board-first` is `/bin/joey` of the image that only asks, for the emulator and for the unit: it starts `/bin/warden` once, which is
 [[sub-warden]]'s `cm4-query` there, with `T_CAP_HW_CREATE` and nothing else, looks each 100 ms for its end, at most 90 s, says how it ended and stays. A
 Warden that still runs is left alone: nothing else in the machine wants what it holds. No other image has this program.
+Without a clock that can be read nothing is started, and a clock that stands still ends the wait: `sleep` reports no failure on one.
 
 ## Data structures
 
@@ -105,6 +106,6 @@ firmware that changes the clock between two questions is found late.
 ## Provenance
 
 `tools/test-board-owner.py --mutants`: 10 tests over the real channel and the real record, 41 planted faults.
-`tools/test-board-first.py --mutants`: 4 tests of the first program, 10 planted faults. It was not started on a machine yet.
+`tools/test-board-first.py --mutants`: 7 tests of the first program, 17 planted faults. It was not started on a machine yet.
 `tools/test-mailbox.py --mutants`: the channel, 35 faults. QEMU's firmware does not know the measured rate and the selector, so in a guest
 the owner has to refuse.
