@@ -306,7 +306,7 @@ The kernel-emitter bracket has two deliberate edges:
 
   **Except before the MMU (2026-10-27).** With stage 1 off every data access is
   Device memory, where the lock's exclusive need not complete: measured, an
-  extinction in `build_page_tables` printed nothing on HVF or on thyla-pi's KVM.
+  extinction while the first tables were built printed nothing on HVF or on thyla-pi's KVM.
   `cons_tx_claim_for_dump` therefore returns at once when `extinction_mmu_off()`
   says so: only the boot CPU runs then and nothing has been staged, so there is
   nothing to serialize against. Asked in the claim itself, it covers both

@@ -289,7 +289,7 @@ on this path for months, and none of the four is a race — they are all
 **Root cause: an UNKNOWN-reset register that QEMU happened to zero.**
 `secondary_entry` never initialized `TPIDR_EL1`/`TPIDR_EL0`. Both are
 architecturally UNKNOWN at PSCI entry — exactly as at cold boot, where
-`_real_start` has zeroed them since P2-A. QEMU resets them to 0, so
+the boot path has zeroed them since P2-A. QEMU resets them to 0, so
 `current_thread()` returned NULL and `spin_preempt_inc`'s `!t` guard
 held **by accident**. KVM deliberately poisons UNKNOWN-reset sysregs
 with `0x1de7ec7edbadc0de`, so the secondary's first `current_thread()`
