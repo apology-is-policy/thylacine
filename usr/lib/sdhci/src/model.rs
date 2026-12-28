@@ -109,6 +109,8 @@ pub struct Model {
     pub zero_address: u32,
     pub version: u32,
     pub reset_hangs: bool,
+    /// Its clock never settles.
+    pub clock_hangs: bool,
     pub input_hz: u32,
     /// The controller sees whether there is a card.
     pub tells: bool,
@@ -196,6 +198,7 @@ impl Model {
             zero_address: 0,
             version: 2,
             reset_hangs: false,
+            clock_hangs: false,
             input_hz: HOST_HZ,
             tells: false,
             noisy: false,
@@ -842,7 +845,7 @@ impl Regs for Model {
                 }
                 let stable = if value & 1 != 0 { 2 } else { 0 };
                 if value & 1 == 1 && (before & 1 == 0 || before & divider != value & divider) {
-                    self.stable_at = self.t + 50_000;
+                    self.stable_at = if self.clock_hangs { u64::MAX } else { self.t + 50_000 };
                 }
                 assert!(value & 4 == 0 || self.t >= self.stable_at, "the card gets a clock that has not settled");
                 *self.reg(0x2c) = value & 0x00ff_fffd | stable;

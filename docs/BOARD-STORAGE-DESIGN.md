@@ -124,9 +124,13 @@ puts the same version text on both: joey is to compare an identity for each plac
   A card says an error once, so each of its answers is read before the controller is reset, also when the driver comes late and finds the answer together with an error of the data. An answer that
   the controller calls spoiled is not believed. What stood in it nobody knows; the whole write is done again then and asked about again, and more than that cannot be done.
 - **The end of a long write** is a CMD12 that the driver sends itself, for what went wrong with one of the blocks stands in the answer to that and nowhere else. A long read is ended by the controller,
-  asked or not, and the standard names the place where the answer to that is kept. Nobody has seen yet that this chip keeps it there, so nothing rests on it: a card that fails at a read stops sending.
-- **A card that looks past its last sector** says OUT_OF_RANGE at the end of a long transfer that ends there. The range was checked before, so at the end of such a request, and only there, it is no error, for
-  a read and for a write. A single sector is not told to stop, so there it is one.
+  asked or not, and the standard names the place where the answer to that is kept. Nobody has seen yet that this chip keeps it there, so nothing rests on it: what the card found it says in its next answer.
+- **A read whose blocks have all come is good**, whatever the card says about the end of it. If it is still sending after a millisecond, the controller's CMD12 never came to it, and it gets one from the driver.
+  If it says that a CMD12 did not fit (bits 22 and 23), the controller had sent one too many. If it looked past its last sector (OUT_OF_RANGE), it has sent what was asked for before. None of the three is about the
+  blocks, and a chip that did one of them each time would otherwise leave no read of more than one sector. What the card found in the data (bits 19 to 21 and the others) is an error.
+  To be looked at first on the board: whether the status may be asked for while the controller's own CMD12 is on its way, as every long read does.
+- **A card that looks past its last sector** says OUT_OF_RANGE at the end of a long transfer that ends there. The range was checked before, so at the end of such a write, and only there, it is no error.
+  A single sector is not told to stop, so there it is one.
 - **A request is called off** (Tflush, because its thread was killed). What has gone to the card is finished first. The answer to the Tflush comes after that, so the tag is not used again before.
 - **The card is taken out, or stops answering.** From then on every request gets EIO, for good. A card that is put in later is not taken for the old one,
   even in the same slot: it has not been started, and does not answer. Where the controller sees its slot, the card counts as taken out from the moment it says so, even when the same

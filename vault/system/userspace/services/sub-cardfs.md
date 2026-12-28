@@ -108,8 +108,11 @@ says it:
   answer would be the next write's, and no flush would ever say yes again (round 54A, F1).
 
 So each answer is read before the lines are reset, also by a driver that comes late
-and finds an error of the data beside it (`failed`). One error is excused, and only at the end of a request that ends
-with the card and has more than one sector: OUT_OF_RANGE, from a card that looks at the next sector before it is told to stop (`excused`).
+and finds an error of the data beside it (`failed`). Two things are excused (`excused`). A write that ends
+with the card and has more than one sector may be answered with OUT_OF_RANGE at its end, by a card that looks at the next sector before it is told to stop.
+A read whose blocks have all come may be answered with that anywhere, and with bits 22 and 23, for a CMD12 of the controller's that was one too many (`BESIDE_THE_BLOCKS`); and
+a card that is still sending a millisecond later gets a CMD12 from the driver (`ready`). Before the blocks have come nothing is excused, so a card that has fewer sectors than it says is told by its own word (round 54C, F1).
+The two looks at the cache end with a CMD13 as well (54C, F2).
 
 **The disks do not wait for the console.** Who writes to it can be held for as long as a trusted panel is open.
 So an answer goes out before anything is said about it, and from READY on the server only leaves its sentences

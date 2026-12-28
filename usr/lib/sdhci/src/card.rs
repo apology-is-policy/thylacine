@@ -70,7 +70,7 @@ impl fmt::Display for Error {
             Error::Unfit(why) | Error::Controller(why) => f.write_str(why),
             Error::Command { index, status } if status & ERRORS == 0 => write!(f, "CMD{index} did not end in time"),
             Error::Command { index, status } => write!(f, "CMD{index} failed, the controller's status is {status:#010x}"),
-            Error::Card { index, answer } if answer & CARD_ERRORS == 0 => write!(f, "the card is not ready in time, its answer to CMD{index} is {answer:#010x}"),
+            Error::Card { index: 13, answer } if answer & CARD_ERRORS == 0 => write!(f, "the card is not ready in time, its answer to CMD13 is {answer:#010x}"),
             Error::Card { index, answer } => write!(f, "the card answers CMD{index} with an error, {answer:#010x}"),
             Error::Gone => f.write_str("the card is gone"),
         }
@@ -135,6 +135,9 @@ const CARD_ERRORS: u32 = 0xfdf9_a008;
 /// does not when the transfer is over already. Nothing of it was done, so these are the wire's and not the card's.
 const WIRE_ERRORS: u32 = 3 << 22;
 const OUT_OF_RANGE: u32 = 1 << 31;
+/// What the card may say after a read though every block has come and is good: that it looked past its last sector before it was
+/// stopped, and that the controller's own CMD12 did not fit any more.
+const BESIDE_THE_BLOCKS: u32 = OUT_OF_RANGE | WIRE_ERRORS;
 const LOCKED: u32 = 1 << 25;
 const READY: u32 = 1 << 8;
 const TRANSFER: u32 = 4; // the state in which it takes the next command
@@ -282,7 +285,7 @@ impl<R: Regs> Card<R> {
             Err(e) => return Err(e),
         }
         let mut first = [0; SECTOR];
-        c.tried(true, |c| c.read_once(0, &mut first))?;
+        c.tried(true, |c| c.read_once(0, &mut first)).map_err(|e| if c.r.now() >= end { c.held_back.unwrap_or(e) } else { e })?;
         c.first = first;
         (c.over, c.back, c.until) = (u64::MAX, u64::MAX, u64::MAX);
         c.took = 0;
@@ -460,16 +463,18 @@ impl<R: Regs> Card<R> {
     fn read_once(&mut self, at: u64, buf: &mut [u8]) -> Result<(), Error> {
         let several = buf.len() > SECTOR;
         self.command(if several { 18 } else { 17 }, at as u32, Answer::Status, Data::In(buf, SECTOR))?;
+        // Every block has come.
+        self.excused = BESIDE_THE_BLOCKS;
         if several {
             // The standard has the answer to the controller's own CMD12 here. Nobody has seen yet that this chip does, so it
-            // is believed when it looks like one. Nothing rests on it: a card that fails at a read stops sending.
+            // is believed when it looks like one. Nothing rests on it: what the card found it says in the next one.
             let answer = self.r.get(ANSWER + 12);
             if state(answer) == SENDING && answer & CARD_ERRORS & !self.excused != 0 {
                 return Err(Error::Card { index: 12, answer });
             }
         }
         // What the card finds while it sends stands in its next answer, once. Without this one that would be a write's, or
-        // a flush's, and they are not tried again. It has nothing left to do; if it goes on sending, the way back ends that.
+        // a flush's, and they are not tried again.
         self.ready(AT_ONCE)
     }
 
@@ -484,7 +489,8 @@ impl<R: Regs> Card<R> {
         self.ready(PROGRAM)
     }
 
-    /// Waits until the card takes the next command: so long, while it is busy with a transfer.
+    /// Waits until the card takes the next command: so long, while it is busy with a transfer. One that is still sending after a
+    /// millisecond never got the controller's CMD12, and gets one from here.
     fn ready(&mut self, ns: u64) -> Result<(), Error> {
         let start = self.r.now();
         loop {
@@ -497,7 +503,15 @@ impl<R: Regs> Card<R> {
             if now >= (start + ns).min(self.until) {
                 return Err(Error::Card { index: 13, answer: a });
             }
-            self.r.pause(20 * US);
+            if state(a) == SENDING && now >= start + MS {
+                match self.command(12, 0, Answer::Busy, Data::None) {
+                    Err(e) if e.of_the_card() => return Err(e),
+                    // Where the card stands now it says itself.
+                    _ => {}
+                }
+            } else {
+                self.r.pause(20 * US);
+            }
         }
     }
 
@@ -667,7 +681,12 @@ impl<R: Regs> Card<R> {
     /// `n` bytes of the registers behind CMD48, from `at`: the function's number << 18, and where in its space.
     fn look(&mut self, at: u32, n: usize, page: &mut [u8; SECTOR]) -> Result<(), Error> {
         let what = (at >> 18 & 0xf) << 27 | (at & 0x1_ffff) << 9 | (n - 1) as u32;
-        self.within(LOOK, |c| c.tried(true, |c| c.command(48, what, Answer::Status, Data::In(&mut page[..], SECTOR)).map(|_| ())))
+        self.within(LOOK, |c| {
+            c.tried(true, |c| {
+                c.command(48, what, Answer::Status, Data::In(&mut page[..], SECTOR))?;
+                c.ready(AT_ONCE)
+            })
+        })
     }
 
     /// Four lines, if the card has them, and High Speed if it has that, and each only if the first sector then reads as before.
