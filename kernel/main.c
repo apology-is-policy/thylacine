@@ -1010,6 +1010,14 @@ void boot_main(void) {
     // count every one there is: this thread always is one.
     clockwatch_start();
 
+    // The ager of what the 9P client holds back (LARDER-DESIGN 12.7). After the suite too:
+    // its tests count what is on the wire, and look in the ager's place themselves.
+    if (!dtb_bootargs_has_token("thylacine.commit-interval=0")) {
+        struct Thread *ager = thread_create(kproc(), dev9p_wb_ager_main);
+        if (!ager) extinction("boot_main: dev9p_wb_ager alloc failed");
+        ready(ager);
+    }
+
     // Wait for ticks to confirm IRQ delivery, then print the count.
     // 5 ticks at 1000 Hz = 5 ms — enough to demonstrate the path is
     // live without elongating the boot. WFI inside the loop puts the
