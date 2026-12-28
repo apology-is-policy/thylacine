@@ -1,6 +1,10 @@
 //! power-key's pure half: which line of its controller is the power button, as the device tree
-//! tells it, and how a press is read from the PL061's registers. The device is in main.rs.
+//! tells it, how a press is read from the PL061's registers, and whether the warden started it for a
+//! machine without a button. The device is in main.rs.
 #![cfg_attr(not(test), no_std)]
+
+use libdriver::manifest::{SERVES_NONE, SHUTDOWN_KEEPER};
+use libdriver::{BoundResources, Error};
 
 /// `linux,code` of a power button (KEY_POWER, include/uapi/linux/input-event-codes.h).
 pub const KEY_POWER: u32 = 116;
@@ -10,6 +14,20 @@ const ACTIVE_LOW: u32 = 1;
 
 /// A PL061 has eight lines.
 const LINES: u32 = 8;
+
+/// Whether the warden wants a machine kept that has no button. It is an error if anything comes with that: with hardware
+/// it is not what the warden starts there, and with a name to serve it would post one that nobody looks for.
+pub fn without_a_button(res: &BoundResources) -> Result<bool, Error> {
+    if res.compatible != SHUTDOWN_KEEPER {
+        return Ok(false);
+    }
+    let nothing = res.mmio.is_empty() && res.irq.is_empty() && res.dma_max == 0 && res.pci.is_none() && res.pci_extra.is_empty();
+    if nothing && res.serves == SERVES_NONE {
+        Ok(true)
+    } else {
+        Err(Error::BadField)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Button {
@@ -108,6 +126,27 @@ mod tests {
 
     fn cells(v: &[u32]) -> Vec<u8> {
         v.iter().flat_map(|c| c.to_be_bytes()).collect()
+    }
+
+    /// What the warden writes there, and each thing that must not come with it.
+    #[test]
+    fn a_machine_without_a_button() {
+        let bound = |text: &str| BoundResources::parse_descriptor(text).unwrap();
+        let ours = "v1;inst=0;compat=thylacine,shutdown;serve=none;dma=0";
+        assert_eq!(without_a_button(&bound(ours)), Ok(true));
+        for more in [";mmio=9030000:1000", ";irq=39", ";pci=0.1.0", ";pci=0.1.0;pcix=0.2.0"] {
+            assert_eq!(without_a_button(&bound(&format!("{ours}{more}"))), Err(Error::BadField), "{more}");
+        }
+        assert_eq!(without_a_button(&bound(&ours.replace("dma=0", "dma=1000"))), Err(Error::BadField));
+        assert_eq!(without_a_button(&bound(&ours.replace("serve=none", "serve=/srv/power"))), Err(Error::BadField));
+        let only_the_second = BoundResources { pci_extra: vec![(0, 2, 0)], ..bound(ours) };
+        assert_eq!(without_a_button(&only_the_second), Err(Error::BadField));
+        // The button's controller, and a name that only begins alike.
+        for other in ["arm,pl061", "thylacine,shutdown2", "thylacine"] {
+            let other = ours.replace("thylacine,shutdown", other);
+            assert_eq!(without_a_button(&bound(&other)), Ok(false));
+            assert_eq!(without_a_button(&bound(&format!("{other};mmio=9030000:1000;irq=39"))), Ok(false));
+        }
     }
 
     #[test]

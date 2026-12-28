@@ -39,6 +39,10 @@ if [[ ${#names[@]} -eq 0 ]]; then
 fi
 [[ ${#names[@]} -gt 0 ]] || { echo "test-host-checkers: no checkers found" >&2; exit 2; }
 
+# A checker that is killed leaves the program that it was running, and a planted fault may never end: one took three
+# cores for three hours. An hour of the CPU's time, of all threads together, is more than any one process here needs.
+ulimit -t 3600
+
 fails=0
 for n in "${names[@]}"; do
     f="$REPO_ROOT/tools/$n.py"
