@@ -47,12 +47,12 @@ void test_clock_realtime_anchored(void) {
     TEST_ASSERT(real >= mono,
         "CLOCK_REALTIME < CLOCK_MONOTONIC (wall-clock offset underflow?)");
 
-    // QEMU virt (the test target) ALWAYS has a PL031 RTC, so the boot read +
-    // anchor must have produced a plausible wall clock. A 0 epoch here would be a
-    // real RTC-read regression -- NOT the fail-soft path (that is for RTC-less
-    // bare metal, where this test target never runs). Window [~2017, ~2096] in
-    // seconds: loose enough to never falsely fail on a real host clock, tight
-    // enough to catch a 0/garbage epoch (1970 + uptime is << 1.5e9 s).
+    // With a clock chip the boot read + anchor must have produced a plausible wall
+    // clock: a 0 epoch is then an RTC-read regression, not the fail-soft path. The
+    // window, [~2017, ~2096] in seconds, is loose enough to never falsely fail on a
+    // real host clock and tight enough to catch a 0/garbage epoch (1970 + uptime is
+    // << 1.5e9 s).
+    if (!test_board_has(rtc_present(), "a clock chip")) return;
     u64 real_sec = real / 1000000000ull;
     TEST_ASSERT(real_sec > 1500000000ull,
         "CLOCK_REALTIME is not a plausible wall clock (RTC read returned 0?)");
@@ -160,7 +160,8 @@ void test_clock_settime_reanchors(void) {
 
     // Restore the original wall clock (preserve the offset, do not freeze it).
     timer_reset_wallclock_anchor_ns(real0 + (timer_now_ns() - mono0));
-    TEST_ASSERT(timer_realtime_ns() >= timer_now_ns(),
+    u64 m3 = timer_now_ns();                // first: without a clock chip the two are one clock
+    TEST_ASSERT(timer_realtime_ns() >= m3,
         "restored CLOCK_REALTIME underflowed below MONOTONIC");
 }
 
@@ -326,7 +327,7 @@ void test_clock_nanosleep_caught_note(void) {
                 "with the time left");
 }
 
-// The wall clock's offset when the step test began; each leg restores it.
+// The wall clock's offset while the step test runs; each leg restores it.
 static u64 g_cnw_off0;
 static u64 g_cnw_old_dl;
 
@@ -360,6 +361,9 @@ static void cnw_release(void *arg) {
 // instant's new place. A relative sleep never consults the wall clock, so a step
 // leaves it alone. Native Procs: the note the fixture posts is ridden out.
 void test_clock_nanosleep_wall_step(void) {
+    // Without a clock chip the wall clock begins at 1970, and has no 60 s to step back.
+    const u64 found = timer_wallclock_offset_ns_now();
+    if (!rtc_present()) timer_reset_wallclock_anchor_ns(2000000000ull * CNS_SEC);
     g_cnw_off0 = timer_wallclock_offset_ns_now();
 
     // The instant is 1.5 s ahead, inside the fixture's 2 s release wait, so a
@@ -385,6 +389,7 @@ void test_clock_nanosleep_wall_step(void) {
     struct test_caught_leg rel = test_caught_run(rp, cns_sleep, cnw_step_forward, NULL,
                                                  NULL, false);
     u64 rel_ns = timer_now_ns() - t0;
+    g_cnw_off0 = found;
     cnw_restore();
     test_caught_proc_free(rp, &rel);
 
@@ -416,11 +421,10 @@ static bool near_ns(u64 got, u64 want, u64 by) {
 
 // A machine may have no clock chip, or one whose interrupt its tree does not name.
 static bool have_chip(void) {
-    return test_requires(rtc_present(), "thylacine.rtc", 0, false, "the device tree names no clock chip");
+    return test_board_has(rtc_present(), "a clock chip");
 }
 static bool have_chip_irq(u32 *intid, bool *level) {
-    return have_chip() && test_requires(rtc_alarm_line(intid, level),
-                                        "thylacine.rtc-irq", 0, false, "the clock chip has no interrupt");
+    return have_chip() && test_board_has(rtc_alarm_line(intid, level), "a clock chip with an interrupt");
 }
 
 // What the chip's whole seconds, and the time between two reads, can make of a step.

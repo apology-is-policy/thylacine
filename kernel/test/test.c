@@ -5777,6 +5777,21 @@ bool test_requires(bool present, const char *token, u32 nth, bool exact, const c
     return false;
 }
 
+bool test_on_virt(void) { return dtb_has_compat("linux,dummy-virt"); }
+
+bool test_board_has(bool present, const char *what) {
+    if (present) return true;
+    if (test_on_virt()) {
+        struct composer c = { g_composed_fail_msg, sizeof(g_composed_fail_msg), 0 };
+        compose(&c, "QEMU's virt machine has "); compose(&c, what);
+        compose(&c, ", and this boot found none");
+        test_fail(g_composed_fail_msg);
+    } else {
+        skip_with(what, ": this board has none", NULL, NULL);
+    }
+    return false;
+}
+
 struct virtio_mmio_dev *test_virtio_device(u32 device_id, const char *token) {
     struct virtio_mmio_dev *dev = virtio_mmio_find_by_device_id(device_id);
     return test_requires(dev != NULL, token, 0, true,
