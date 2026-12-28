@@ -394,7 +394,7 @@ static u64 dma_bytes(const struct KObj_DMA *k) {
 bool kobj_dma_tell(struct KObj_DMA *k, struct Proc *to) {
     if (!k->uncached && !allowance_outlived(to)) return true;
     if (__atomic_load_n(&k->aside, __ATOMIC_ACQUIRE)) return true;
-    if (!k->uncached && !devmem_mark(dma_bytes(k))) return false;
+    if (!k->uncached && !devmem_mark(dma_bytes(k))) return __atomic_load_n(&k->aside, __ATOMIC_ACQUIRE);
     if (__atomic_exchange_n(&k->aside, true, __ATOMIC_ACQ_REL)) {       // another thread was first
         if (!k->uncached) devmem_unmark(dma_bytes(k));
         return true;
