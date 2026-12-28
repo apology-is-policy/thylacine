@@ -981,7 +981,8 @@ system's programs as well, since there is no root shortcut in the allocation pat
 
 A server holds every buffer it makes for its clients, so its own account keeps all of them. What
 bounds that is what the clients can allocate, by their vouchers or by the budget the server gives a
-client that sends none, and not the server's limit, which is there for the case that both fail. A service
+client that sends none, and not the server's limit, which is there for the case that both fail. That budget counts
+what the server still holds: a buffer it let go of and a client maps is the client's, and out of the pool (section 17). A service
 that is confined to less than its clients may allocate would refuse one client for what another
 holds. Nobody confines one today.
 
@@ -1116,7 +1117,8 @@ Then the pages leave the capacity pool, which has its own say (vote 65: a refusa
 and the pool): it reclaims first, and at its size it refuses everybody but the system. They are the
 pool's until they are given back, or until the block that took them is freed. A server runs as the
 system and its device memory comes out of the reserve, so without this a client could have the reserve
-spent for it, which section 7 forbids. What a server allocates without a voucher stays outside the pool.
+spent for it, which section 7 forbids. What a server allocates without a voucher is
+its own cost, and outside the pool: a program gets none of it so ("What a program keeps", below).
 While the pool reclaims, the reservation already stands on the chain. Another one under the same limit
 can be refused in that time for room that the first does not take in the end.
 
@@ -1189,9 +1191,30 @@ step: one voucher pays for two buffers and has nothing for a third or for a ring
 the price comes back when the buffer goes and not when the voucher does. It is red when the compositor ignores the
 voucher. Mesa pays only once its archives are built again: until then its lines come without the word.
 
+### What a program keeps comes out of the pool
+
+A service is exempt from the pool's size, and the device memory it allocates for itself is not in the
+pool at all. So what it makes for a client can come out of the reserve, and a client that maps it keeps
+it after the service has let go: a program could have a ring or a buffer made, map it, have the service give up its
+side, and ask again, until the reserve was gone. Where nobody set a limit on its account, the 128 MiB
+bound on a space's shared memory was all that stopped it, and only one process at a time (S29-701). Two rules since then:
+
+- **A GPU buffer is a client's, whoever makes it.** Without a voucher `SYS_DMA_CREATE_GPU_BO` asks the pool
+  as a program would, and its blocks are in the pool while they live. A program that maps none of its buffers
+  is held by that too. Pixels without a voucher are the compositor's own screens, and stay outside.
+- **A program's claim asks the pool.** `SYS_WEFT_MAP`, for a caller that is not exempt, needs the pool to
+  be within its size with the ring in it (`capacity_within_size`), after the reclaim that any allocation
+  has. A buffer from outside enters the pool then (`kobj_dma_enter_pool`), once. The refusal
+  is `-ENOMEM`, with nothing mapped and nothing charged, and a flow without a ring goes by copies. What a voucher paid for
+  is in the pool already and is not asked about again: a full pool does not take from a program what it set aside.
+
+So what programs hold, allocated by them or for them, never passes the pool's size, however many of them
+there are. What a service itself still holds for clients is bounded by its own tables: netd has 256 flows of
+256 KiB, nocturned 16 voices of 20 KiB. A host window has no pages of ours; section 20 says what bounds it.
+
 ### Owed
 
-The same for a GPU buffer and a ring, whose lines without a voucher are still tapestryd's own cost. It
+The same for a GPU buffer and a ring, whose lines without a voucher are still on tapestryd's account. It
 waits for the images: Mesa's archives are built (2026-12-25), and until a program's are the new ones its
 lines come without the word, so a refusal would take its rendering away. The test programs send some too.
 
@@ -1499,8 +1522,7 @@ The production gate, which needs guests, has less:
 memory what fits a second page budget, each mapping whole (`addrspace_charge_shared_map`), which was the
 rule for a waterhole's mapping already. The default budget is the pool. So the accounts' limits ask
 first where somebody set one, a program whose budget was narrowed is held to it for its windows too, which
-it was not before, and nobody is stopped at 128 MiB: on a 3840x2160 display one full window is 95 MiB of pixels, and a change of its
-size needs the old ones and the new ones at once. Memory of a device that a program maps is on this axis
+it was not before, and nobody is stopped at 128 MiB, which the third full window of a 2560x1664 display passed (48.75 MiB each). Memory of a device that a program maps is on this axis
 and on no account, as before.
 
 Kernel: `weft.shared_map_budget_cap` (at the budget a share is refused whole; past 128 MiB it is not),

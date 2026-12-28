@@ -9,7 +9,7 @@ guarded-by: [inv-i32]
 validated-by: [gate-smp, spec-capacity, gate-magazines-tsan]
 locks: [lock-buddy-zone, lock-magazine-set]
 created: 2026-08-01
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 
 ## Shared-memory accounting review
@@ -67,6 +67,8 @@ table lists it as a trigger surface in its own right.
   `image_cache_reclaim`, at most 512 pages a step, then the Larder's
   `larder_reclaim`; two at most, and a third is an extinction at boot; the round-2
   close, below).
+- `capacity_within_size()` — whether the pool is within its size with everything charged to it, after the same reclaim.
+  `SYS_WEFT_MAP` asks it for a program that is about to keep pages an exempt caller took (S29-701).
 - `alloc_user_pages_spare(order, flags)` — the same for a cache that can do
   without: never exempt, and a refusal reclaims nothing, so the caller may hold a
   spinlock ([[sub-kernel-larder]], a user's session).

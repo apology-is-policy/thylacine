@@ -482,6 +482,13 @@ void capacity_uncharge(u32 npages) {
     pool_uncharge(npages);
 }
 
+bool capacity_within_size(void) {
+    while (capacity_pool_charged() > g_user_pool_pages) {
+        if (capacity_reclaim(pool_shortfall(0)) == 0) return false;
+    }
+    return true;
+}
+
 // Idle pages lie anywhere, so as many as a block has seldom make one: a call asks for the
 // largest block's at a time, and so often and no more, for its caller may hold as->lock. Pages
 // from anywhere do not make a still larger block, and asking would take what others can use

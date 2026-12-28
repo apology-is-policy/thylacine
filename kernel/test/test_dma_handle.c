@@ -17,6 +17,7 @@
 #include "test.h"
 
 #include <thylacine/addrspace.h>
+#include <thylacine/allowance.h>   // a step of a create that fails
 #include <thylacine/burrow.h>
 #include <thylacine/caps.h>
 #include <thylacine/dma_handle.h>
@@ -838,6 +839,49 @@ void test_skein_stride_is_the_objects_not_the_constant(void) {
                    "one byte past the end must refuse");
 
     free_pages(pg, 0);
+}
+
+// A GPU buffer is a client's, so without a voucher the pool is asked for it like a program, though
+// its maker is exempt; pixels without one are the system's own, and outside the pool.
+static u32 skein_no_reclaim(u32 npages) { (void)npages; return 0; }
+static const char *gpu_buffer_asks(u32 *parked) {
+    const u64 size = SKEIN_BLOCK + PAGE_SIZE;            // two blocks
+    const u32 plan = (u32)kobj_dma_plan_pages(size);
+    const u32 pool = capacity_pool_charged();
+    const u64 outside = account_unpooled();
+    int err = 0;
+    for (u32 leg = 0; leg < 4u; leg++) {                 // short by a page; its second block fails; it fits; pixels
+        *parked = capacity_pool_pages() - pool - plan + (leg == 0 || leg == 3u);
+        capacity_pool_park_for_test(*parked);
+        const u32 before = capacity_pool_charged();
+        if (leg == 1u) (void)hw_create_fault_arm_for_test(HW_FAULT_OOM_LATER, current_thread()->proc);
+        struct KObj_DMA *k = leg == 3u ? kobj_dma_create_weave(size, &err) : kobj_dma_create_gpu_bo(size, &err);
+        const bool spent = leg == 1u && !hw_create_fault_arm_for_test(HW_FAULT_OOM_LATER, NULL);
+        const u32 took = capacity_pool_charged() - before;
+        const u64 out  = account_unpooled() - outside;
+        if (k) kobj_dma_unref(k);
+        const bool back = capacity_pool_charged() == before && account_unpooled() == outside;
+        capacity_pool_unpark_for_test(*parked);
+        *parked = 0;
+        if (leg < 2u) {
+            if (k || err != -T_E_NOMEM) return leg ? "a block that is not there refuses it" : "a full pool refuses it";
+            if (leg && !spent) return "(premise) the second block was asked for";
+        } else if (!k) {
+            return "the pool has just room for it, and pixels do not ask";
+        }
+        if (took != (leg == 2u ? plan : 0u)) return "in the pool while it lives, and pixels not";
+        if (out != (leg == 3u ? plan : 0u)) return "outside the pool are the pixels alone";
+        if (!back) return "and all of it goes back";
+    }
+    return capacity_pool_charged() == pool ? NULL : "the pool is as it was";
+}
+void test_skein_gpu_buffer_asks_the_pool(void) {
+    u32 parked = 0;
+    capacity_reclaim_only_for_test(skein_no_reclaim);
+    const char *error = gpu_buffer_asks(&parked);
+    capacity_reclaim_restore_for_test();
+    if (parked) capacity_pool_unpark_for_test(parked);
+    TEST_ASSERT(error == NULL, error);
 }
 
 void test_skein_one_block_resolves_throughout(void) {

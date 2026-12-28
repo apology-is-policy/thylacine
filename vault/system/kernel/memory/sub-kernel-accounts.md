@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/SHARED-MEMORY-ACCOUNTING.md"]
 created: 2026-11-03
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -79,7 +79,8 @@ section 14 is the as-built statement; sections 3 and 4 are the design it serves.
   beside the control, and asks each of them.
 - `account_query3_fill` adds the room of each class, `struct tightest`'s `each`: the figure `look` reads for the levels, and
   for a class that reaches the pool never more than the pool has left. `account.query_v3_has_the_room_of_each_class`.
-  A driver's DMA is on the ledger and not in the pool (`account_unpooled`), so where no limit is set it takes nothing
+  A driver's DMA is on the ledger and not in the pool (`account_unpooled`; what a program claims of it goes into the pool,
+  `account_block_pooled_locked`), so where no limit is set it takes nothing
   off anybody's room: `account.room_is_not_less_by_what_no_pool_pays` (S29-628; until 2026-12-26 `room` and `headroom`
   were too small by all of it, 8.6 MiB in a graphical session, and Halcyon refused images there was memory for).
 - A child costs its parent one `CLASS_META` page and the pool one page, until its last

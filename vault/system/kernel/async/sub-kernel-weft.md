@@ -17,7 +17,7 @@ design:
   - "docs/NET-THROUGHPUT.md"
   - "docs/reference/125-weft.md"
 created: 2026-08-02
-updated: 2026-12-27
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -602,6 +602,16 @@ graphical programs rely on it: libtapestry, SDL, Mesa and Lictor open the map fi
 the call asks nobody for the write right. Of a confined Proc it asks for both rights (`-T_E_ACCES`),
 because to such a Proc a file is no more than its rights ([[dec-2026-12-22-b4-same-file-again]]). Witness, both ways:
 `9p_srvconn_transport.weft_map_of_a_confined`.
+
+## What a program maps comes out of the pool (2026-12-28, S29-701)
+
+`weft_map_claimed` asks `weft_pool_has_room` before the retention claims. The sharers are exempt from the pool's size, so a
+ring may have come out of the system's reserve, and the program that maps it keeps it when the sharer has let go. For a caller
+that is not exempt the pool has to be within its size with the ring counted (`capacity_within_size`); a DMA buffer that is
+outside the pool enters it (`kobj_dma_enter_pool`, [[sub-kernel-hwcap]]), and one that a voucher paid for is there. The refusal is `-T_E_NOMEM` and uses the
+share up. `weft.nothing_from_the_reserve` has both kinds one page short, one page short with something to reclaim, with
+room, and for an exempt caller. `weft.unmapped_before_its_entry` (S29-700) has the sibling that unmaps a ring between the
+look of `SYS_WEFT_SHARE` and the entry in the table.
 
 ## A mapped region needs no memory at the touch (2026-12-27, S29-650)
 

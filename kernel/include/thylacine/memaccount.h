@@ -182,6 +182,9 @@ void account_sponsor_admitted(struct page *head, struct MemoryAccount *a);
 // hold of the tree lock, so that no query and no admission counts them twice or not at all.
 // The pool has counted them since they were set aside, so the block is the pool's from here on.
 void account_sponsor_reserved(struct page *head, struct MemoryAccount *a);
+// A sponsored block from outside the pool is the pool's from here on, whose charge the caller has
+// taken for it. Under the tree lock, and the caller keeps the block from being freed.
+void account_block_pooled_locked(struct page *head);
 void account_release_block(struct page *head, unsigned order);
 
 #ifdef KERNEL_TESTS

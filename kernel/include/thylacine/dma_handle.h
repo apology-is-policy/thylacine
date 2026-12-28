@@ -270,6 +270,12 @@ struct retainee kobj_dma_retainee(struct KObj_DMA *k);
 
 // The pages an object of `size` bytes takes, that rounding included, before there is one.
 u64 kobj_dma_plan_pages(u64 size);
+
+// Before a program keeps a buffer that a service allocated: one from outside the pool enters it,
+// asked as for the program's own memory. False, with nothing changed, when the pool has no room.
+// One that is in the pool already (a voucher paid, or a GPU buffer) is not asked about again.
+// The caller holds a reference and no spinlock.
+bool kobj_dma_enter_pool(struct KObj_DMA *k);
 // A weave or a GPU buffer whose pages nobody has been charged for: the caller has drawn
 // kobj_dma_plan_pages(size) from a voucher, and either spends them on it, after which nothing
 // is owed, or drops it.

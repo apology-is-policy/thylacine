@@ -49,6 +49,7 @@
 #include <thylacine/pci_handle.h>   // V-2: synthetic KObj_PCI for the hostmem test
 #include "../../arch/arm64/mmu.h"   // V-2: MAIR_IDX_* for burrow_create_hostmem
 #include "../../mm/slub.h"          // V-2: kmalloc/kfree/KP_ZERO
+#include "../../mm/phys.h"          // the pool, parked full
 #include <thylacine/syscall.h>
 #include <thylacine/thread.h>
 #include "../../arch/arm64/fault.h"     // M102: the refill tests' synthetic touch
@@ -2026,6 +2027,146 @@ void test_weft_sharer_unmaps_first(void) {
     bool none = share_pay_end(&f);
     TEST_ASSERT(error == NULL, error);
     TEST_ASSERT(none, "no claim, record or account is left");
+}
+
+// A service is exempt from the pool's size, so what it allocates for a client may come out of the
+// system's reserve. A program does not get to keep that: with the pool past its size a ring is
+// refused, and a buffer from outside the pool enters it as the program's own memory would.
+static u32 g_reserve_asked, g_reserve_gives;
+static u32 reserve_reclaim(u32 npages) {
+    (void)npages;
+    g_reserve_asked++;
+    const u32 gives = g_reserve_gives;
+    g_reserve_gives = 0;
+    if (gives) capacity_pool_unpark_for_test(gives);
+    return gives;
+}
+static const char *nothing_from_the_reserve(const struct share_pay *f, struct dev9p_priv *priv, u32 *parked) {
+    enum { REFUSED, RECLAIMED, ROOM, EXEMPT, LEGS };
+    struct Proc *s = f->server, *c = f->client;
+    const u64 size = 2u * PAGE_SIZE;
+    // The client has the page table that its mapping goes into: only the pages are in question.
+    const s64 warm = sys_burrow_attach_for_proc(c, PAGE_SIZE);
+    if (warm <= 0) return "a page of the client's own";
+    for (u32 ring = 0; ring < 2u; ring++) {
+        for (u32 leg = 0; leg < LEGS; leg++) {
+            const u32 pool = capacity_pool_charged(), lent = c->as->shared_map_pages;
+            const u64 outside = account_unpooled();
+            const s64 at = ring ? sys_burrow_attach_for_proc(s, size) : 0;
+            const s64 id = !ring ? (s64)pay_share(s, false)
+                         : at > 0 ? sys_weft_share_for_proc(s, (u64)at, size) : -1;
+            if (id <= 0) return "a ring or a weave, shared";
+            if (account_unpooled() != outside + (ring ? 0u : 2u)) return "(premise) only the weave is outside the pool";
+            // The ring is counted already and the weave is not: each lacks one page, or has four.
+            const u32 had = capacity_pool_charged(), bound = capacity_pool_pages();
+            const u32 full = bound - had - (ring ? 0u : 2u) + 1u;
+            *parked = leg == ROOM ? full - 5u : full;
+            capacity_pool_park_for_test(*parked);
+            g_reserve_asked = 0;
+            g_reserve_gives = leg == RECLAIMED ? 1u : 0u;
+            if (leg == RECLAIMED) *parked -= 1u;
+            const u32 before = capacity_pool_charged();
+            if (leg == EXEMPT) c->principal_id = PRINCIPAL_SYSTEM;
+            const s64 va = weft_map_claimed(c, priv, (u64)id, ring ? 8 : 0, 0);
+            c->principal_id = PRINCIPAL_INVALID;
+            const u32 after = capacity_pool_charged();
+            const u32 asked = g_reserve_asked;
+            capacity_pool_unpark_for_test(*parked);
+            *parked = 0;
+            if (leg == REFUSED) {
+                if (va != -(s64)T_E_NOMEM || priv->weft) return "what the pool has no room for is refused";
+                if (asked != 1u) return "after a reclaim that has nothing";
+                if (after != before || c->as->shared_map_pages != lent) return "with nothing charged";
+                if (account_unpooled() != outside + (ring ? 0u : 2u)) return "and nothing moved into the pool";
+            } else {
+                if (va <= 0 || !priv->weft) return "with room, or for the system, it is mapped";
+                if (asked != (leg == RECLAIMED ? 1u : 0u)) return "and the pool reclaims only when it is short";
+                const u32 enters = !ring && leg != EXEMPT ? 2u : 0u;
+                if (after != before + enters - (leg == RECLAIMED ? 1u : 0u)) return "a weave is in the pool then, once";
+                if (account_unpooled() != outside + (ring ? 0u : 2u) - enters) return "and outside no more";
+                // Shared again it is there already, whoever maps it.
+                if (enters) {
+                    const u32 now = capacity_pool_charged();
+                    const s64 more = sys_weft_share_for_proc(s, WEFT_TEST_VA, size);
+                    struct weft_binding *first = priv->weft;
+                    priv->weft = NULL;
+                    const s64 again = more > 0 ? weft_map_claimed(c, priv, (u64)more, 0, 0) : -1;
+                    if (again > 0) pay_close(priv, c);
+                    priv->weft = first;
+                    if (again <= 0 || capacity_pool_charged() != now) return "a second map asks for nothing more";
+                }
+                pay_close(priv, c);
+                if (ring && sys_burrow_detach_for_proc(c, (u64)va, size) != 0) return "the client unmaps the ring";
+            }
+            if (sys_burrow_detach_for_proc(s, ring ? (u64)at : WEFT_TEST_VA, size) != 0) return "the server unmaps it";
+            if (capacity_pool_charged() != pool || account_unpooled() != outside) return "and all of it comes back";
+        }
+    }
+    return NULL;
+}
+void test_weft_nothing_from_the_reserve(void) {
+    struct share_pay f;
+    struct dev9p_priv *priv = share_pay_begin(&f) ? pay_priv(f.server) : NULL;
+    const char *error = "two Procs and their accounts";
+    u32 parked = 0;
+    if (priv) {
+        f.server->principal_id = PRINCIPAL_SYSTEM;       // as netd and the compositor are
+        capacity_reclaim_only_for_test(reserve_reclaim);
+        error = nothing_from_the_reserve(&f, priv, &parked);
+        capacity_reclaim_restore_for_test();
+        if (parked) capacity_pool_unpark_for_test(parked);
+        if (priv->weft) pay_close(priv, f.client);
+    }
+    if (f.server) weft_share_release_owner(f.server);
+    bool none = share_pay_end(&f);
+    TEST_ASSERT(error == NULL, error);
+    TEST_ASSERT(none, "no claim, record or account is left");
+}
+
+// SYS_WEFT_SHARE looks the ring up under the space's lock and enters it in the table without that
+// lock, with a reference of its own between the two. A sibling that unmaps the ring there leaves it
+// to the entry, and the space pays until the entry goes; with the table full it goes at once.
+static const char *unmapped_before_its_entry(struct Proc *s, struct Proc *filler, struct Burrow *fill) {
+    for (u32 full = 0; full < 2u; full++) {
+        const u32 paid = held_by(s);
+        const u64 gone = burrow_total_destroyed();
+        const s64 va = sys_burrow_attach_for_proc(s, 2u * PAGE_SIZE);
+        if (va <= 0) return "a ring";
+        spin_lock(&s->as->lock);
+        struct Vma *vma = vma_lookup(s, (u64)va);
+        struct Burrow *v = vma ? vma->burrow : NULL;
+        if (v) burrow_ref(v);
+        spin_unlock(&s->as->lock);
+        if (!v || sys_burrow_detach_for_proc(s, (u64)va, 2u * PAGE_SIZE) != 0) return "looked up, then unmapped";
+        if (held_by(s) != paid + 2u || burrow_total_destroyed() != gone) return "the look keeps it, and its sharer pays";
+        while (full && weft_share_register(filler, fill)) { }
+        const u64 id = weft_share_register(s, v);
+        weft_pin_drop(v);
+        if ((id == 0u) != (full != 0u)) return "a full table refuses it, and only that";
+        if (!full) {
+            if (held_by(s) != paid + 2u || burrow_total_destroyed() != gone) return "the entry keeps it, and its sharer pays";
+            weft_share_release_owner(s);
+        }
+        if (burrow_total_destroyed() != gone + 1u) return "then the memory goes";
+        if (held_by(s) != paid) return "and its sharer pays no more";
+    }
+    return NULL;
+}
+void test_weft_unmapped_before_its_entry(void) {
+    struct Proc *s = make_proc(), *filler = make_proc();
+    struct Burrow *fill = burrow_create_anon(PAGE_SIZE, false);
+    const char *error = "two Procs and a block";
+    if (s && filler && fill) {
+        proc_test_link(s);               // a refund looks for the space among the Procs
+        error = unmapped_before_its_entry(s, filler, fill);
+        proc_test_unlink(s);
+        weft_share_release_owner(s);
+        weft_share_release_owner(filler);
+    }
+    if (fill) burrow_unref(fill);
+    drop_proc(filler);
+    drop_proc(s);
+    TEST_ASSERT(error == NULL, error);
 }
 
 // An owner that has left the space which paid: that one is refunded when the owner's shares go.

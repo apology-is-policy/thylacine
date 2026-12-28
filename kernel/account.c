@@ -794,6 +794,11 @@ void account_sponsor_reserved(struct page *head, struct MemoryAccount *a) {
     sponsor_mark(head, a, pages);
 }
 
+void account_block_pooled_locked(struct page *head) {
+    __atomic_fetch_sub(&g_account_unpooled, 1ull << head->order, __ATOMIC_RELAXED);
+    head->flags |= PG_USER;
+}
+
 // The caller's order is only compared. The block's own is what was charged, and the pool
 // refunds the caller's, so a wrong order leaves the two totals apart as well as counted.
 void account_release_block(struct page *head, unsigned order) {

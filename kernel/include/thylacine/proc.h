@@ -203,8 +203,9 @@ u32 proc_thread_budget_hard_max(void); // = capacity_pool_pages() / THREAD_POOL_
 // The pages of other Procs' memory that one address space maps (AddrSpace.shared_map_pages; the
 // I-32 FIFTH axis; TAPESTRY.md 18.12 R2-F3) have no constant of their own: they fit a second
 // page_budget beside the space's own pages, each mapping counted whole. What the memory costs is
-// on the accounts of who made it and who holds it (docs/SHARED-MEMORY-ACCOUNTING.md); this bounds
-// what one space maps for a program whose budget somebody narrowed. TCB-exempt.
+// on the accounts of who made it and who holds it, and out of the pool, not the reserve
+// (docs/SHARED-MEMORY-ACCOUNTING.md 17); a host window costs no memory of ours. This bounds what
+// one space maps for a program whose budget somebody narrowed. TCB-exempt.
 // PROC_HELD_MAX_PAGES -- the memory of the files a Proc's handle table names
 // (Dev.held: the ends of hyphae), or its page_budget if that is smaller
 // (proc_held_limit; BROWSER-IPC-DESIGN section 9). Apart from the axis above, so

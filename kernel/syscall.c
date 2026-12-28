@@ -9455,6 +9455,16 @@ s64 sys_weft_share_for_proc(struct Proc *p, u64 ring_va, u64 ring_size_raw) {
     return (s64)share_id;
 }
 
+// Whether the pool has room for `v` as p's. A service is exempt from the pool's size, so what it
+// allocates for a client may have come out of the system's reserve, and its device memory is not in
+// the pool at all. A program that maps it keeps it when the service has let go of it, as often
+// as it asks: so the pool is asked here, as for the program's own memory. Then what programs keep
+// stays within the pool's size, whoever allocated it. A host window has no pages of ours.
+static bool weft_pool_has_room(const struct Proc *p, struct Burrow *v) {
+    if (proc_resource_exempt(p) || burrow_retainee(v).pages == 0u) return true;
+    return v->type == BURROW_TYPE_DMA ? kobj_dma_enter_pool(v->kobj_dma) : capacity_within_size();
+}
+
 // The claim-and-map half of SYS_WEFT_MAP (after Tweft returned a share_id).
 // Claims the share (consume-once -> the registration pin transfers to us), maps
 // the ring whole into the guest, records the binding. Returns the guest ring VA,
@@ -9487,7 +9497,8 @@ s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
     // The mapping and the binding's pin are two ways to keep the memory, and neither ends
     // with the other: a claim for each. The sharer's ends when these stand.
     struct retain_hold *mapped = NULL, *pinned = NULL;
-    bool paid = kind >= 0 && retain_hold_new(burrow_retainee(v), p->account, &mapped) &&
+    bool paid = kind >= 0 && weft_pool_has_room(p, v) &&
+                retain_hold_new(burrow_retainee(v), p->account, &mapped) &&
                 retain_hold_new(burrow_retainee(v), p->account, &pinned);
     if (!paid) {
         weft_pin_drop(v);                // the sharer's pin, and only then its claim
