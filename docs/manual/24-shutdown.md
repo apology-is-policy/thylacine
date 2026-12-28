@@ -103,6 +103,8 @@ The line about the power is repeated while the file server takes its time. Cut t
 
 The machine switches off without a save only if no attempt can save anything more: the file server has ended, or it says that it `can save nothing more`. The second is what a refused write to an SD card leads to. The console says a minute before that the machine switches off.
 
+On a Raspberry Pi, `power: switching off` means that the kernel has asked the board to halt. A halted board can stay powered. Wait for `everything is saved`, `the file server has stopped` and `power: switching off`, then check that the power is off before you remove the card.
+
 ### Errors from `fshalt`
 
 | Message | Cause and response |

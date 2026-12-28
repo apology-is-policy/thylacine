@@ -36,7 +36,6 @@ use alloc::vec::Vec;
 
 use libdriver::driver::{claim_irq, map_mmio, run, Driver, DriverVa, EXIT_SERVE};
 use libdriver::dtb::{parse_compatible, parse_reg, ARM64_ADDR_CELLS, ARM64_SIZE_CELLS};
-use libdriver::manifest::SERVES_NONE;
 use libdriver::resource::BoundResources;
 use libdriver::Error;
 use libthyla_rs::fs::{self, File, OpenOptions};
@@ -46,13 +45,11 @@ use libthyla_rs::process::pipe;
 use libthyla_rs::{t_burrow_attach, t_exit_group, thread};
 
 use fshalt::{carry::serve, device::Here};
-use power_key::{button, cell, Button, Latch, Regs};
+use power_key::{button, cell, without_a_button, Button, Latch, Regs};
 
 const HW: &str = "/hw";
 const POWER: &str = "/ctl/power";
 const IRQ_STACK: u64 = 16 * 1024;
-/// What the warden calls it where it keeps a shutdown without a button.
-const NO_BUTTON: &str = "thylacine,shutdown";
 
 struct Window {
     mmio: Mmio,
@@ -128,16 +125,10 @@ enum PowerKey {
 
 impl Driver for PowerKey {
     fn probe(res: &BoundResources) -> Result<Self, Error> {
-        if res.compatible == NO_BUTTON {
-            let nothing = res.mmio.is_empty()
-                && res.irq.is_empty()
-                && res.dma_max == 0
-                && res.pci.is_none()
-                && res.pci_extra.is_empty();
-            if !nothing || res.serves != SERVES_NONE {
-                say!("power-key: a machine without a button, and it was given hardware or a name");
-                return Err(Error::BadField);
-            }
+        let without = without_a_button(res).inspect_err(|_| {
+            say!("power-key: a machine without a button, and it was given hardware or a name");
+        })?;
+        if without {
             return Ok(PowerKey::Without);
         }
         let (base, _) = *res.mmio.first().ok_or(Error::NoSuchResource)?;

@@ -13,6 +13,7 @@ code:
   - usr/fshalt/src/device.rs
   - usr/fshalt/src/main.rs
   - usr/fshalt/Cargo.toml
+  - tools/test-shutdown.py
 audit: hard
 guarded-by: [inv-i34]
 validated-by: [prose]
@@ -124,8 +125,8 @@ that could not begin one leaves the file in the poll, for the shell that does.
 ## Data structures
 
 `fshalt::{Job, State, End}`, all of `fshalt::carry` over its trait `Machine`, and
-`power_key::{Button, Regs, Latch}` are the pure halves, with host tests
-(`cargo test --lib --no-default-features`). The tests of `carry` have a machine whose clock goes on where
+`power_key::{Button, Regs, Latch, without_a_button}` are the pure halves, with host tests that
+`tools/test-shutdown.py` runs, and plants faults for. The name `thylacine,shutdown` stands once, in libdriver, for the warden and the driver. The tests of `carry` have a machine whose clock goes on where
 something waits, a button that somebody presses after a line they name, and a file server that answers, fails,
 is late, hangs, or can save nothing more and then says that to every question, as the real one does.
 

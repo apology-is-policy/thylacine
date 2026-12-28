@@ -28,7 +28,7 @@ driver "cardfs" {
 // This is an internal service identity, never a match in the discovery
 // database. Only a selected card boot without a live power key can use it.
 // The empty allowance confines it to a leaf even without CAP_HW_CREATE.
-pub const SHUTDOWN: &str = "thylacine,shutdown";
+pub const SHUTDOWN: &str = libdriver::manifest::SHUTDOWN_KEEPER;
 const KEEPER: &str = r#"
 driver "power-key" {
     abi = 1
