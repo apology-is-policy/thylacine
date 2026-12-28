@@ -260,7 +260,7 @@ expected_for() {
         extinction_mmu_off) echo "EXTINCTION: PTE violates W^X at install (kernel page)" ;;
         vbar_pre_reloc|vbar_pre_mmu) echo "EXTINCTION: unhandled kernel alignment fault" ;;
         vbar_boot_main)  echo "EXTINCTION: PTE violates W^X" ;;
-        no_entropy)      echo "EXTINCTION: CSPRNG unseeded: neither RNDR nor a virtio-mmio virtio-rng gave the boot reseed entropy; refusing to start userspace" ;;
+        no_entropy)      echo "EXTINCTION: CSPRNG unseeded: no source gave the boot reseed entropy; refusing to start userspace" ;;
         seeds_left)      echo "EXTINCTION: the device tree's seeds could not be wiped; refusing to start userspace" ;;
         bus_error)       echo "EXTINCTION: a device did not answer the kernel" ;;
         # ROUND F6: the variant REACHES cons_tx_claim_for_dump's

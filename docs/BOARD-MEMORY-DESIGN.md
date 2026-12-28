@@ -1,9 +1,8 @@
 # What a board has: the device tree read right, and one map of its memory
 
-**Draft for review, 2026-12-28, Leda. Reviewer: Astra. No code yet.** Branch `bare-metal`, on main
-71324a138. This is part B1/B2 of the uConsole review (Astra, `docs/uconsole-cm4-review/`), and what
-B3 to B5 stand on. The text of ARCHITECTURE.md that it changes is listed in section 9 and needs the
-operator's approval before this reaches main.
+2026-12-28, Leda; reviewer Astra. Begun as a draft on main 71324a138; built since, and the sections from 12 on
+say how. This is part B1/B2 of the uConsole review (Astra, `docs/uconsole-cm4-review/`), and what
+B3 to B5 stand on. The operator approved the text of ARCHITECTURE.md that it changes on 2026-12-28 (vote 39).
 
 ## 1. What is wrong today
 
@@ -213,13 +212,14 @@ The questions as they were asked:
    16 MiB?
 3. Does anything of yours need a page from inside a firmware reservation?
 
-## 9. What the operator decides, before main
+## 9. What the operator decided, before main (votes 39 and 40, 2026-12-28)
 
 - ARCHITECTURE.md 5.2 (what the kernel needs of a loader), 6.2 and 6.3 (direct map and frames from the
   tree's banks), 22.2, and I-15 without its two exceptions. CLAUDE.md's row of I-15 with it.
 - The first board: VISION 4.3, ARCHITECTURE 4.4 and 22.4, ROADMAP 12.1 and PORTABILITY 7 say Pi 400 or
   Pi 5; the operator has chosen the uConsole CM4. One text for all of them, a commit of its own.
-- `/hw/<node>/regs`, if Astra wants it: a new name that programs see.
+- The memory for devices (section 20), and that a line is what the tree says.
+- The words of the stop when no source gave entropy, which `tools/test-fault.sh` matches.
 
 ## 10. Order of work, each a commit that stands by itself
 

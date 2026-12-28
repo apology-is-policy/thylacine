@@ -698,8 +698,8 @@ void boot_main(void) {
     // g_rng_seeded never goes back to false, so every exec after this line
     // draws from a seeded pool.
     if (!kern_random_seeded())
-        extinction("CSPRNG unseeded: neither RNDR nor a virtio-mmio virtio-rng gave the "
-                   "boot reseed entropy; refusing to start userspace");
+        extinction("CSPRNG unseeded: no source gave the boot reseed entropy; "
+                   "refusing to start userspace");
 
     // The reseed above was the last reader of the firmware's seeds. The slide and
     // the stack cookie follow from them (I-16) and /hw shows the tree to every

@@ -101,8 +101,8 @@ behaviour, and exec init.
   strong-reseeds the CSPRNG from the devices, a virtio-rng or the BCM2711's
   generator, and prints what each gave. If the pool is still unseeded -- neither
   RNDR (absent, or dry on every read) nor one of them gave it entropy -- the boot
-  extincts, with a body that names the first two sources alone (tools match it): `EXTINCTION: CSPRNG
-  unseeded: neither RNDR nor a virtio-mmio virtio-rng gave the boot reseed
+  extincts, with a body that names no source, because which there are depends on the machine (tools match it;
+  reworded by operator vote 40, 2026-12-28): `EXTINCTION: CSPRNG unseeded: no source gave the boot reseed
   entropy; refusing to start userspace`. It sits
   ahead of the suite, not just ahead of init, because the suite's probes are
   EL0 processes too and exec fails closed on an unseeded pool

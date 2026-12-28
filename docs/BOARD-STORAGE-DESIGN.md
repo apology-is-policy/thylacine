@@ -1,6 +1,6 @@
 # A disk for a board: the SD card
 
-Draft, 2026-12-28 (leda). What waits for the operator's vote stands in section 10. Built so far are two libraries that make no system call, with their tests on the host: the card's driver
+2026-12-28 (leda), approved by the operator the same day (section 10). Built so far are two libraries that make no system call, with their tests on the host: the card's driver
 (`usr/lib/sdhci`) and the server's half that speaks 9P (`usr/cardfs`). No program has them yet, and no controller but a made-up one has been driven.
 
 The first board is ClockworkPi's uConsole with a Compute Module 4 (docs/BOARD-MEMORY-DESIGN.md). The facts about it come from Astra's review of
@@ -161,7 +161,9 @@ Only the board shows: real cards and their timing, the caches, the power, and wh
 5. A login on the emulated Pi, with a card image by Astra's tool.
 6. The board: first reading alone, with both ends of each partition compared with hashes from the Mac. Then writing on a card that may be lost. Then cuts of the power.
 
-## 10. For the operator
+## 10. What the operator decided (2026-12-28)
 
-- The way as a whole: one server for the card, two files, no new protocol. The names `/srv/card` and `card/<n>` on the command line.
-- When the card's server dies, the machine says so and wants a restart (section 6), until a later design does better.
+- Vote 41, the way as a whole: one server for the card, two files, no new protocol. The names `/srv/card` and `card/<n>` on the command line.
+  Refused with it: the driver inside stratumd.
+- Vote 42: when the card's server dies, the machine says so and wants a restart (section 6), until a later design does better. Refused: to design
+  the recovery first.
