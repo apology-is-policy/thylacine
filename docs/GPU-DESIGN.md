@@ -3264,6 +3264,19 @@ then is out of memory. Only a debt that will be paid is worth waiting for: a fre
 device refused for good was given up, its entry stays, and it counts as held; so does one that
 a poisoned chain can reach, for as long as the poison (`Gpu::frees_coming`, `frees_that_come`).
 
+**The window has a share for each program too** (2026-12-28, S29-702). A ring, or device
+memory that the CPU may map, takes a place in the device's host-visible window (256 MiB as
+we run it), and the place is taken for as long as a program maps it, though its context is
+gone. The charge above ends with the context. So lictor also charges the program: at most
+three quarters of the window (`limits::window_share`), in all its contexts and whatever it
+still maps of earlier ones, under this compositor or one before it (`Objects::window_room`).
+`CtxCreateVenus` names the payer, the peer process of the connection as for the textures
+below. The answers are the same: `E_AGAIN` while the program has something to let go of,
+which the client asks again for by the clock, for 35 seconds at most, and else out of memory.
+Command rings count with the memory, so a program that fills its context's budget of 192 MiB
+is refused by as much earlier as its rings take, a megabyte at most each.
+A process that a program starts pays for itself, so several together can fill the window.
+
 **A program's textures have a share of the host's memory** (operator vote M117,
 2026-12-22). A client declares the guest backing of a virgl resource, and Mesa declares
 one page for a texture that it never reads back, so the 64 MiB guest cap says nothing of

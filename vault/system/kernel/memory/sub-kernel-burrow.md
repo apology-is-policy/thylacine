@@ -9,7 +9,7 @@ guarded-by: [inv-i7, inv-i32, inv-i44]
 validated-by: [spec-burrow, spec-cow, spec-capacity, spec-payer, gate-smp]
 locks: [lock-burrow]
 created: 2026-08-02
-updated: 2026-12-27
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -1152,8 +1152,8 @@ short unmap (`long_loops.one_leaves_at_a_time`). Before that rule each thread in
 could hold 65,280 of them, counted nowhere (audit round 29, F2). What the mappings leave dead, the
 Burrows and the claims, has the same bound: who releases a piece frees it before it takes another,
 so a thread holds the records of 256 mappings (`long_loops.help_frees_what_it_takes`), and those of
-what its own hold took whole: shares, as many as the budget of shared-in pages lets it have, and a driver's device windows,
-for which there is no such bound.
+what its own hold took whole: a driver's own device windows, for which there is no such bound. Lent memory leaves
+in pieces as the rest does (`may_leave` in `vma.c`).
 While helpers left the dead to the unmap's call, that could wait for its CPU with as many as it had
 mappings, and the next long unmap start beside it; and a waterhole's mappings did not leave at all,
 so one call was owed a claim for each of 32,768 (leda's reading of the landing, 2026-12-26,

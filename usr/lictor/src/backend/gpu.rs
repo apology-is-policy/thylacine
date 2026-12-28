@@ -2347,7 +2347,8 @@ pub struct Gpu {
     /// total ref count is still > 1 (any client ref beyond lictor's own map)
     /// is parked here -- lictor KEEPS its own VA mapped so `t_hostmem_refcount`
     /// can re-query it -- and reaped by `reap_hostmem_parked` once the count drops
-    /// to 1. Bounded: a client that never unmaps pins only its own I-32 budget.
+    /// to 1. A client that never unmaps pins no more than its program's share of the
+    /// window (`Objects::window_room`), which counts what is parked.
     hostmem_parked: alloc::vec::Vec<ParkedRing>,
     /// V-3b-2 xproc-E2E: the host3d-ring reap ledger. `park` counts retires that
     /// PARKED (a client ref beyond lictor's own map kept the offset live);
@@ -2356,7 +2357,7 @@ pub struct Gpu {
     /// the warp ctl to witness park-on-mapped-retire -> reclaim-on-release with a
     /// REAL client refcount. A real leak-shape ledger like `warp_probe_parked`
     /// (readable on production, not test-mode): a park that never reaps is the
-    /// shape of a client that never released, bounded by its I-32 budget.
+    /// shape of a client that never released, bounded by its share of the window.
     hostmem_park_count: u64,
     hostmem_reap_count: u64,
     _ring: Dma,
@@ -4089,7 +4090,7 @@ impl Gpu {
                 // a negative errno means the VA no longer resolves to this hostmem
                 // burrow. Park conservatively -- never reclaim on an uncertain
                 // count -- and log; the reaper frees it if/when the count reads 1,
-                // else it is bounded by the client's own I-32 budget.
+                // and until then it counts in the client's share of the window.
                 say!(
                     "tapestryd: hostmem ring res {} unexpected refcount {} at retire -- parking",
                     ring.res_id,
@@ -4138,7 +4139,7 @@ impl Gpu {
     /// or a ring let go of while no one mints would never come back. NOT from the
     /// completion pump: reclaim issues controlq teardown (`drop_host3d_ring`),
     /// and a synchronous wait runs the pump itself. A parked ring whose client
-    /// never unmaps stays parked, bounded by that client's own I-32 budget; Proc
+    /// never unmaps stays parked, in its program's share of the window; Proc
     /// death drops the mapping (address-space teardown). Bounded
     /// per PASS (`HOSTMEM_REAP_PER_PASS`) so no single pass issues an unbounded
     /// burst of controlq teardowns; a mint under offset pressure may run several
@@ -4168,6 +4169,12 @@ impl Gpu {
             }
         }
         reclaimed
+    }
+
+    /// The most of the window that one program may take. A device without one refuses the
+    /// mint itself.
+    pub fn window_share(&self) -> u64 {
+        self.hostmem.as_ref().map_or(u64::MAX, |w| crate::limits::window_share(w.len()))
     }
 
     /// Whether `res_id` is a ring a program still maps.

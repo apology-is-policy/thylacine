@@ -27,6 +27,10 @@ creator's charge is at its limit is stopped with an allocation failure. When
 the creator exits or runs `exec`, the next process to touch a new page of that
 memory takes over the whole charge.
 
+Memory that other processes lend to a process, such as the pixels of its windows,
+is counted apart from its charge and may be as large as its budget. A process
+started with a small budget can therefore be refused a window.
+
 ## In Practice
 
 ### Start a program

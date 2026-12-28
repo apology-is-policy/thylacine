@@ -3,8 +3,8 @@
 #
 # docs/COMPOSITOR-SUPERVISION.md section 10 (vote M99). ls-halcyon-session-restart shows a
 # session outliving its compositor with a few tiles on one workspace. This one asks for the
-# layout itself, at the size where a session's hidden pixels no longer fit one program's
-# budget: a full-screen tile maps 3 x 1920 x 1080 x 4 bytes, and five of them pass 128 MiB.
+# layout itself, at a size where a session's hidden pixels would be a good part of the
+# memory all programs share: a full-screen tile maps 3 x 1920 x 1080 x 4 bytes, 24 MiB.
 #
 # ls-halcyon-session-rebuild-small is this scenario at 1280x800, where six tiles side by
 # side do not fit: a stack grown as a row comes back there as separate panes.

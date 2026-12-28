@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/SHARED-MEMORY-ACCOUNTING.md"]
 created: 2026-11-03
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -42,8 +42,10 @@ claimed to be right:
   own reference to one allocation.
 - `mm0.today_orphan_pin_charges_no_proc`: once the sharer detaches, a client's mapping
   keeps the backing in the pool and on nobody's `page_count`.
-- `mm0.today_dma_bypasses_the_pool`: plain, weave and GPU BO backing are raw pages,
-  with anonymous backing beside them as the control that moves the pool.
+- `mm0.today_dma_bypasses_the_pool`: plain and weave backing are raw pages, with
+  anonymous backing beside them as the control that moves the pool. A GPU buffer was the
+  third until December 28: made without a voucher it now asks the pool, since it is a
+  client's whoever makes it (S29-701).
 
 A red in one of these means the behaviour moved. The commit that moves it changes the
 test and says why.

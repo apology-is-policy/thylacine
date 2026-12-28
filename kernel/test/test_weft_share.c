@@ -2084,8 +2084,11 @@ static const char *nothing_from_the_reserve(const struct share_pay *f, struct de
                 const u32 enters = !ring && leg != EXEMPT ? 2u : 0u;
                 if (after != before + enters - (leg == RECLAIMED ? 1u : 0u)) return "a weave is in the pool then, once";
                 if (account_unpooled() != outside + (ring ? 0u : 2u) - enters) return "and outside no more";
-                // Shared again it is there already, whoever maps it.
+                // Shared again it is there already, whoever maps it, and a full pool has nothing
+                // to say about it.
                 if (enters) {
+                    *parked = bound - capacity_pool_charged();
+                    capacity_pool_park_for_test(*parked);
                     const u32 now = capacity_pool_charged();
                     const s64 more = sys_weft_share_for_proc(s, WEFT_TEST_VA, size);
                     struct weft_binding *first = priv->weft;
@@ -2093,7 +2096,10 @@ static const char *nothing_from_the_reserve(const struct share_pay *f, struct de
                     const s64 again = more > 0 ? weft_map_claimed(c, priv, (u64)more, 0, 0) : -1;
                     if (again > 0) pay_close(priv, c);
                     priv->weft = first;
-                    if (again <= 0 || capacity_pool_charged() != now) return "a second map asks for nothing more";
+                    const u32 then = capacity_pool_charged();
+                    capacity_pool_unpark_for_test(*parked);
+                    *parked = 0;
+                    if (again <= 0 || then != now) return "a second map asks for nothing more";
                 }
                 pay_close(priv, c);
                 if (ring && sys_burrow_detach_for_proc(c, (u64)va, size) != 0) return "the client unmaps the ring";

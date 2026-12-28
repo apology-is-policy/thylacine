@@ -16,6 +16,7 @@ impl Extents {
         let len = len & !(PAGE - 1);
         Self { free: if len == 0 { Vec::new() } else { alloc::vec![(0, len)] }, live: 0, len }
     }
+    pub fn len(&self) -> u64 { self.len }
     /// The lowest extent that fits `size`, rounded up to pages; None when none does.
     pub fn alloc(&mut self, size: u64) -> Option<u64> {
         let size = pages(size).filter(|&s| s != 0)?;

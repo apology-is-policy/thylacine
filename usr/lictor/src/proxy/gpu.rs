@@ -240,8 +240,8 @@ impl Gpu {
     pub fn ctx_create(&mut self, ctx_id: u32, debug_name: &[u8]) -> Result<(), Error> {
         self.invoke(Request::CtxCreate { ctx_id, debug_name: debug_name.to_vec() }).unwrap_or(Err(Error::Hardware))
     }
-    pub fn ctx_create_venus(&mut self, ctx_id: u32) -> Result<(), Error> {
-        self.invoke(Request::CtxCreateVenus { ctx_id }).unwrap_or(Err(Error::Hardware))
+    pub fn ctx_create_venus(&mut self, ctx_id: u32, payer: u64) -> Result<(), Error> {
+        self.invoke(Request::CtxCreateVenus { ctx_id, payer }).unwrap_or(Err(Error::Hardware))
     }
     pub fn ctx_create_capset(&mut self, ctx_id: u32, capset_id: u32, debug_name: &[u8]) -> Result<(), Error> {
         self.invoke(Request::CtxCreateCapset { ctx_id, capset_id, debug_name: debug_name.to_vec() }).unwrap_or(Err(Error::Hardware))

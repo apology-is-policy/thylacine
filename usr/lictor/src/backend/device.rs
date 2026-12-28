@@ -610,6 +610,16 @@ impl Device {
         self.room(|coming| self.objects.host_room(ctx, len.into(), coming)).admit()?;
         self.objects.reserve_in(self.owner, id, ctx, len.into()).map_err(Error::from)
     }
+    /// `reserve_in` for a blob in the device's window. Where the client would be told to
+    /// wait, the rings that it has let go of since are freed now, not at the next look.
+    fn reserve_window(&mut self, id: u32, ctx: u32, len: u32) -> Result<(), Error> {
+        let share = self.gpu.window_share();
+        let room = self.room(|coming| self.objects.host_room(ctx, len.into(), coming)).admit()
+            .and_then(|()| self.room(|coming| self.objects.window_room(ctx, len.into(), share, coming)).admit());
+        if room == Err(Error::Later) { self.gpu.reap_hostmem_parked(); }
+        room?;
+        self.objects.reserve_window(self.owner, id, ctx, len.into()).map_err(Error::from)
+    }
     /// Nothing is sent: tapestryd serves everybody, so its request is not held here.
     fn create_turn(&self, ctx: u32, blob: u64) -> Result<(), Error> {
         if self.gpu.create_waits(ctx, blob) { return Err(Error::Later); }
@@ -1142,7 +1152,7 @@ impl Device {
                 self.check(ctx_id, Kind::Context)?;
                 if len == 0 || len as u64 > CTX_HOSTMEM_MAX { return Err(Error::BadField); }
                 self.create_turn(ctx_id, blob_id)?;
-                self.reserve_in(res_id, ctx_id, len)?;
+                self.reserve_window(res_id, ctx_id, len)?;
                 let stalls = self.gpu.stalls();
                 let result = self.gpu.mint_host3d_ring(res_id, ctx_id, len, blob_id);
                 if result.is_err() { self.unreserve(res_id, Kind::Resource, stalls); }
@@ -1186,8 +1196,8 @@ impl Device {
                 }
                 result.put(&mut out);
             }
-            Request::CtxCreateVenus { ctx_id } => {
-                self.reserve(ctx_id, Kind::Context)?;
+            Request::CtxCreateVenus { ctx_id, payer } => {
+                self.objects.reserve_context(self.owner, ctx_id, payer).map_err(Error::from)?;
                 let stalls = self.gpu.stalls();
                 let result = self.gpu.ctx_create_venus(ctx_id);
                 if result.is_err() { self.unreserve(ctx_id, Kind::Context, stalls); }

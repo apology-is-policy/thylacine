@@ -104,12 +104,14 @@ _Static_assert(sizeof(struct page) == 48,
                                 // struct-page array itself, low firmware)
 #define PG_KERNEL     (1u << 2) // page is allocated to the kernel
 #define PG_SLAB       (1u << 3) // page is a SLUB slab (slab_freelist + slab_cache valid)
-#define PG_USER       (1u << 4) // B-1a': allocated by alloc_user_pages and counted in the
-                                // user pool; free_pages clears it and returns the charge
-                                // (mm/phys.h). On the block's HEAD page, like the rest.
+#define PG_USER       (1u << 4) // B-1a': counted in the user pool, from alloc_user_pages or
+                                // because a program's claim or a voucher put it there;
+                                // free_pages clears it and returns the charge (mm/phys.h).
+                                // On the block's HEAD page, like the rest.
 #define PG_SPONSORED  (1u << 5) // MM-1: holder.sponsor names the account charged for the
                                 // block; free_pages refunds it. Independent of PG_USER,
-                                // since DMA backing is charged and is outside the pool.
+                                // since a driver's own DMA backing is charged and is
+                                // outside the pool.
 
 // Allocation flags (caller-passed to alloc_pages / kpage_alloc).
 //

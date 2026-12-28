@@ -610,7 +610,8 @@ ring may have come out of the system's reserve, and the program that maps it kee
 that is not exempt the pool has to be within its size with the ring counted (`capacity_within_size`); a DMA buffer that is
 outside the pool enters it (`kobj_dma_enter_pool`, [[sub-kernel-hwcap]]), and one that a voucher paid for is there. The refusal is `-T_E_NOMEM` and uses the
 share up. `weft.nothing_from_the_reserve` has both kinds one page short, one page short with something to reclaim, with
-room, and for an exempt caller. `weft.unmapped_before_its_entry` (S29-700) has the sibling that unmaps a ring between the
+room, and for an exempt caller, and a buffer that is in the pool already mapped once more with not a page left there.
+`weft.unmapped_before_its_entry` (S29-700) has the sibling that unmaps a ring between the
 look of `SYS_WEFT_SHARE` and the entry in the table.
 
 ## A mapped region needs no memory at the touch (2026-12-27, S29-650)

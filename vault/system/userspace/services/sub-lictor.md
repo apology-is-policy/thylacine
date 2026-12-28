@@ -75,7 +75,7 @@ hazards: [haz-driver-panic-dos]
 abis: [abi-trusted-seat, abi-native-nonblock]
 design: ["docs/GRAPHICAL-SAK-OWNERSHIP.md", "docs/GRAPHICAL-SAK-PORTABILITY.md", "docs/HALCYON-TRUSTED-EPISODE.md", "docs/COMPOSITOR-SUPERVISION.md"]
 created: 2026-09-18
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 ## A gone compositor is retired, then the next admitted (2026-12-15; COMPOSITOR-SUPERVISION.md section 4)
 
@@ -848,6 +848,19 @@ whose context links are still owed counts as that debt does.
 client's memory object, while a chain of its context is parked. The client's driver sent the
 wait for the allocation as such a chain, and the create, a synchronous command, would pass
 it. Both answers say that nothing was sent; [[sub-tapestryd]] makes them `E_AGAIN`.
+
+A place in the device's host-visible window is charged to a program as well (S29-702,
+2026-12-28). `host_room` forgets an object with its context, and a ring that a program still
+maps keeps its extent after that: the kernel's bound on others' memory in one address space
+was all that stopped a program from collecting the whole window that way. `CtxCreateVenus`
+names the `payer` as `ResourceCreate3d` does, the context's entry keeps it, and
+`Objects::reserve_window` (`MintHost3dRing` alone takes an extent) puts it and the page-rounded
+size on the object. `Objects::window_room` adds up what the payer has, live or given back, in
+any context and under any compositor, and refuses past `limits::window_share`, three quarters of
+the window, with the same `Room`. A parked ring is one that is still to come back, so the
+answer is `Later`, and Mesa's client asks for 35 seconds at most; the request also reaps the
+parked rings, so that a ring let go of a moment ago does not wait for the next look. The
+compositor's own contexts have payer 0 and are not refused.
 
 A virgl texture or buffer is charged too, to the program that asked for it (vote M117,
 2026-12-22). `ResourceCreate3d` names the `payer`: the peer process of the client's

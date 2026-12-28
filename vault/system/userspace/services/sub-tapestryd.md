@@ -12,7 +12,7 @@ hazards: [haz-driver-panic-dos]
 abis: []
 design: ["docs/TAPESTRY.md", "docs/AURORA-CONFIG.md"]
 created: 2026-08-02
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 ## The serve loop asks Lictor only on news (November 18, operator vote 147)
 
@@ -946,7 +946,8 @@ open `bo/new` and write a geometry → `Tweft` the BO's `map` fid and
 completions. A `create3d` names the client's process to Lictor as the payer of the
 host memory (`lictor::texture::payer`). Past that program's share it is refused as
 `E_NOMEM` with nothing made (vote M117; [[sub-lictor]]), and the global `ctl` shows the
-share, the whole and the peaks (`tex-share` to `tex-peak-all`). A `ctx/new`, a
+share, the whole and the peaks (`tex-share` to `tex-peak-all`). The context's venus half names
+the same payer (`WarpCtx::payer`), for the program's share of the device's host-visible window. A `ctx/new`, a
 `create3d`, a ring, device memory or a presentable that a stall kept from the device is
 `E_AGAIN` (`Comp::mint_errno`): nothing is installed, no refusal is counted, and the
 client asks again by the clock, from `bo/new` for a `create3d`, whose record is used up

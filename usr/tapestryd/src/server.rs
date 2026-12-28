@@ -252,8 +252,8 @@ const MAX_SURFACES: usize = MAX_CONNS * MAX_SURFACES_PER_CONN + 2 * (2 * pane::M
 
 /// Warp-2c: the GPU-seam slot pools. ONE context per client (the I-45
 /// exposure bound, GPU-DESIGN section 8: no cross-context resource naming,
-/// one ctx per conn); BOs bounded per ctx (each is a kernel GPU-BO mint the
-/// client's shared-map budget also bounds -- this cap is the server's own
+/// one ctx per conn); BOs bounded per ctx (each is a kernel GPU-BO mint that the
+/// pool of programs' memory also bounds -- this cap is the server's own
 /// bookkeeping bound, not the resource authority).
 pub(crate) const MAX_WARP_CTXS: usize = lictor::limits::MAX_WARP_CTXS;
 /// Lifted 16 -> 128 at Warp-3 (st/mesa alone mints ~8 hw_res before the
@@ -402,11 +402,10 @@ const WARP_CTX_BACKING_MAX: u64 = 64 * 1024 * 1024;
 /// maybe-installed arm; the client resolves it by asking for a destroy,
 /// slot_reclaim in Mesa's warp_client.c), NOT the clean E_NOMEM this comment
 /// used to claim. So this cap is per-ctx FAIRNESS inside the window (one
-/// game cannot starve a second client's swapchain -- though the PARKED
-/// hostage bound widens with it: a dead ctx's maps can pin up to this
-/// many window bytes against every client's HOST_VISIBLE staging until
-/// the holder Proc dies, was 64 MiB -- round-7 F8, weighed + accepted),
-/// not the resource floor itself. 192 MiB = three quarters of the
+/// game cannot starve a second client's swapchain). What a program maps of
+/// a dead ctx still holds window bytes until it lets go or dies; lictor
+/// counts those in the program's share of the window, with all its live
+/// contexts (`Objects::window_room`). 192 MiB = three quarters of the
 /// window: a real game's working set (vkQuake: ~35 MB fixed + 32 MiB
 /// texture heaps) with a second client's swapchain still admissible
 /// beside it.
@@ -2374,6 +2373,8 @@ enum WarpDestroy {
 }
 struct WarpCtx {
     owner_conn: u64,
+    /// The program it is for (`lictor::texture::payer`), 0 for the compositor's own tests.
+    payer: u64,
     pub_id: u32,
     dev_ctx: u32,
     /// Its last texture or buffer was refused with `Later`, so the next asks for the room first.
@@ -12406,7 +12407,8 @@ impl Comp {
     /// the caller), roll the slot back if the device refuses. E_AGAIN when only
     /// a stall is in the way: of the create, or of a slot whose owed destroy it holds up,
     /// this connection's own from its last try or, with none free, anyone's.
-    fn wctx_mint(&mut self, conn: u64) -> Result<u32, u32> {
+    /// `payer`: the program behind `conn`, for its share of the device's window.
+    fn wctx_mint(&mut self, conn: u64, payer: u64) -> Result<u32, u32> {
         // Count RETIRING contexts too (round-3 F2): they are still this
         // conn's resources until they finish, and excluding them let one
         // connection mint-poison-destroy in a loop, burning a ctx slot
@@ -12502,6 +12504,7 @@ impl Comp {
         self.warp_ctx_slot_pub[slot] = pub_id;
         self.warp_ctxs[slot] = Some(WarpCtx {
             owner_conn: conn,
+            payer,
             pub_id,
             dev_ctx,
             venus_ctx: None,
@@ -13150,8 +13153,8 @@ impl Comp {
     /// The BO backing build (the ctl `create3d` verb): kernel GPU-BO mint
     /// -> map -> RESOURCE_CREATE_3D -> CTX_ATTACH -> ATTACH_BACKING, with
     /// reverse unwind on any failure. Size is the client's declared backing
-    /// length; the kernel envelope + the client's own shared-map budget
-    /// bound it -- the server checks only page alignment and non-zero.
+    /// length; the kernel envelope, the pool of programs' memory and the client's
+    /// page budget bound it -- the server checks only page alignment and non-zero.
     /// An `Err` leaves the mint record untouched HERE: the create3d
     /// ctl arm consumes it (#218), so every refusal family -- including the
     /// parse arms that never reach this function -- reclaims the slot at
@@ -13798,7 +13801,7 @@ impl Comp {
     fn wctx_venus_ensure(&mut self, ctx_pub: u32, conn: u64) -> Result<u32, u32> {
         // Ownership + liveness via wctx; the copy ends the borrow before the
         // mutable device call below.
-        let existing = self.wctx(ctx_pub, conn).ok_or(p9::E_NOENT)?.venus_ctx;
+        let (existing, payer) = self.wctx(ctx_pub, conn).map(|c| (c.venus_ctx, c.payer)).ok_or(p9::E_NOENT)?;
         if let Some(v) = existing {
             return Ok(v);
         }
@@ -13807,7 +13810,7 @@ impl Comp {
             return Err(if self.gpu.engine == Engine::Dead { E_IO } else { E_AGAIN });
         }
         let v = self.venus_ctx_id(slot);
-        if self.gpu.ctx_create_venus(v).is_err() {
+        if self.gpu.ctx_create_venus(v, payer).is_err() {
             // As in `wctx_mint`: the id is owed a destroy before it is tried again.
             if self.gpu.stalls != self.gpu.stalls_begun || self.gpu.engine == Engine::Dead {
                 self.warp_owe(slot, true);
@@ -15595,7 +15598,7 @@ impl Comp {
         // exists; the ctx is minted and finished entirely within this call,
         // before any client can resolve it, and its slot is freed on finish.
         const SELFTEST_CONN: u64 = u64::MAX;
-        let ctx_pub = match self.wctx_mint(SELFTEST_CONN) {
+        let ctx_pub = match self.wctx_mint(SELFTEST_CONN, 0) {
             Ok(p) => p,
             Err(_) => {
                 say!("tapestryd: warp host3d-ring skipped (no virgl ctx -- 2D device)");
@@ -15703,7 +15706,7 @@ impl Comp {
             return; // warp_host3d_selftest already reported no-blob
         }
         const SELFTEST_CONN: u64 = u64::MAX;
-        let ctx_pub = match self.wctx_mint(SELFTEST_CONN) {
+        let ctx_pub = match self.wctx_mint(SELFTEST_CONN, 0) {
             Ok(p) => p,
             Err(_) => return, // 2D device -- warp_host3d_selftest reported it
         };
@@ -15758,7 +15761,7 @@ impl Comp {
             return; // warp_host3d_selftest already reported no-blob
         }
         const SELFTEST_CONN: u64 = u64::MAX;
-        let ctx_pub = match self.wctx_mint(SELFTEST_CONN) {
+        let ctx_pub = match self.wctx_mint(SELFTEST_CONN, 0) {
             Ok(p) => p,
             Err(_) => return, // 2D device -- warp_host3d_selftest reported it
         };
@@ -15883,7 +15886,7 @@ impl Comp {
         // its subject. Snapshot and restore, so the only thing this proves
         // about the compositor is what its arms actually assert.
         let scanout_before = self.scanout;
-        let ctx_pub = match self.wctx_mint(SELFTEST_CONN) {
+        let ctx_pub = match self.wctx_mint(SELFTEST_CONN, 0) {
             Ok(p) => p,
             Err(_) => {
                 say!("tapestryd: warp presentable self-test skipped (no virgl ctx -- 2D device)");
@@ -17992,7 +17995,7 @@ impl Conn {
                 return self.err(tag, p9::E_OPNOTSUPP);
             }
             let conn_id = self.conn_id;
-            let id = match comp.wctx_mint(conn_id) {
+            let id = match comp.wctx_mint(conn_id, lictor::texture::payer(self.peer_stripes)) {
                 Ok(id) => id,
                 Err(e) => return self.err(tag, e),
             };

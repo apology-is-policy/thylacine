@@ -1523,7 +1523,10 @@ memory what fits a second page budget, each mapping whole (`addrspace_charge_sha
 rule for a waterhole's mapping already. The default budget is the pool. So the accounts' limits ask
 first where somebody set one, a program whose budget was narrowed is held to it for its windows too, which
 it was not before, and nobody is stopped at 128 MiB, which the third full window of a 2560x1664 display passed (48.75 MiB each). Memory of a device that a program maps is on this axis
-and on no account, as before.
+and on no account, as before. The constant had also kept one program from the whole of the
+GPU's host-visible window, 256 MiB, of which it kept what it mapped after its context was gone. That
+window is not the kernel's to share out, so lictor does it: three quarters of it at most for one program
+(GPU-DESIGN 4.5.15, S29-702).
 
 Kernel: `weft.shared_map_budget_cap` (at the budget a share is refused whole; past 128 MiB it is not),
 `waterhole.map_limit`, `waterhole.map_within_the_budget`. On the Pi the old constant put back, no bound at all, and each mapping asked
