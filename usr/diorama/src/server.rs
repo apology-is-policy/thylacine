@@ -63,7 +63,7 @@
 //   /proc/self/maps       file     the address space, Linux column layout (V-4b-2)
 //   /proc/self/environ    file     the environment, NUL-separated (V-4b-6; self ONLY)
 //   /proc/<pid>/...       dir      every live Proc, same file set (V-4b-3)
-//   /proc/meminfo         file     MemTotal/MemFree in kB
+//   /proc/meminfo         file     MemTotal/MemFree/MemAvailable/Cached in kB
 //   /proc/uptime          file     "<up> <idle>" seconds
 //   /proc/sys/kernel/...  files    ostype/osrelease/version/hostname (V-4b-3)
 //   /sys                  dir      -> bind at /sys
@@ -1733,12 +1733,13 @@ fn render_meminfo(r: &mut Render) {
         // What a program may still have, which most consumers go by: the pool's room, and
         // what the kernel's caches give back when one asks.
         let spare = parse_kv_dec(text, b"spare").unwrap_or(0);
+        let most = free.saturating_add(spare);
         let room = match (parse_kv_dec(text, b"pool"), parse_kv_dec(text, b"charged")) {
-            (Some(pool), Some(charged)) => pool.saturating_sub(charged).min(free),
-            _ => free,
+            (Some(pool), Some(charged)) => pool.saturating_sub(charged.saturating_sub(spare)).min(most),
+            _ => most,
         };
         r.push(b"MemAvailable:   ");
-        r.push_dec(room.saturating_add(spare).saturating_mul(4));
+        r.push_dec(room.saturating_mul(4));
         r.push(b" kB\nCached:         ");
         r.push_dec(spare.saturating_mul(4));
         r.push(b" kB\n");

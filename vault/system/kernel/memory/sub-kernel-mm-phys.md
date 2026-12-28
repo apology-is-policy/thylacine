@@ -74,7 +74,7 @@ table lists it as a trigger surface in its own right.
   `capacity_within_size` offer the CPU after each step of the reclaim, which may give one page, and stop there for a thread
   that is to die (`capacity_reclaim_in_turn`, S29-710; `weft.reclaim_stops_for_a_death`). `capacity_charge_now(npages)` is one try
   that reclaims nothing, for a caller that holds the account tree's lock, whose release tells of the pressure.
-- `alloc_user_pages_spare(order, flags)` — the same for a cache that can do
+- `alloc_user_pages_at_hand(order, flags)` (until 2026-12-28 `_spare`, a word that means something else now) — the same for a cache that can do
   without: never exempt, and a refusal reclaims nothing, so the caller may hold a
   spinlock ([[sub-kernel-larder]], a user's session).
 - `alloc_user_cache_page(sponsor)` — one such page that the cache gives back when the pool asks. It is

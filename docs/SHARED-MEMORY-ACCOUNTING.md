@@ -1249,7 +1249,12 @@ shortage that the next request would have ended, and Halcyon answered it by givi
 - *What is refused has not changed.* The pool still admits by what is charged, and reclaims first.
 - *An account's own limit knows nothing of it.* The system cache account pays for these pages, so none of them
   counts against a program's limit.
+- *Neither does the root's ledger lessen the room by it.* These pages are on it, and it bounds an account that
+  has no limit as the pool does.
 - *A cache's tables are not spare.* They stay as long as their session.
+- *An image that has left the cache is spare until it is freed,* though no reclaim finds it any more: its pages are
+  on their way back. A program that asks in just that moment can be refused one of them. A session gives its
+  pages back before it leaves the reclaim's list.
 - *Not every caller can have them.* One that may not make the pool reclaim, such as a cache filling itself under
   a spinlock, is refused while the pool is full of spare pages. It is the caller that can do without.
 
@@ -1285,7 +1290,9 @@ The pool has two counts, and whoever moves one of them reads the other after it.
 later therefore sees what both have done, and meets the threshold that they cross together. A page that a cache
 takes is counted as spare first and charged then, and one that it frees is counted off the spare ones first and
 off the charged ones then. In between, the difference is off by that page for whoever reads it just then,
-and the look at the thresholds comes with the second step, when it is right again. `specs/pressure.tla` has all
+and the look at the thresholds comes with the second step, when it is right again. A judgement reads the spare count
+before and after the other one and begins again when it has moved, so that one which is held up between the two
+does not take pages that have gone for a shortage. `specs/pressure.tla` has all
 of this, with a configuration for each of ten ways to get it wrong.
 
 **`generation` says that there is something unread.** It is the account's own count of the looks that

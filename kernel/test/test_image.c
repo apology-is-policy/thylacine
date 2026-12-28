@@ -564,6 +564,7 @@ void test_image_an_idle_one_goes_quietly(void) {
         burrow_unref(b);
         spare += capacity_pool_spare() - before;
         struct account_query q;
+        account_query_fill(account_root(), &q);     // the level that was left, before the room is small
         u32 parked = pool - (pool - 1u) / 8u - 1u + high - capacity_pool_taken();
         capacity_pool_park_for_test(parked);
         account_query_fill(account_root(), &q);
@@ -588,8 +589,8 @@ void test_image_an_idle_one_goes_quietly(void) {
     TEST_ASSERT(all[0] == 0u && all[1] == 0u, "nor when it goes");
 }
 
-// The pages of an image are spare in the pool while the cache alone holds it, by whatever way its
-// last user went, and what it no longer has is not.
+// The pages of an image are spare in the pool while the cache alone holds it, and what it no longer
+// has is not. Here its users come and go by a handle; the image fixture has the mappings.
 void test_image_idle_pages_are_spare(void) {
     (void)image_cache_evict_idle_for_test();
     const u32 base = capacity_pool_spare();

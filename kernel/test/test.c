@@ -2294,6 +2294,7 @@ struct test_case g_tests[] = {
     { "pressure.a_program_watches_its_own_account", test_pressure_a_program_watches_its_own_account, false, NULL },
     { "account.query_v3_has_the_room_of_each_class", test_account_query_v3_has_the_room_of_each_class, false, NULL },
     { "account.room_is_not_less_by_what_no_pool_pays", test_account_room_is_not_less_by_what_no_pool_pays, false, NULL },
+    { "account.room_is_not_less_by_what_a_cache_holds", test_account_room_is_not_less_by_what_a_cache_holds, false, NULL },
     { "pressure.a_change_ends_a_poll_that_has_no_end", test_pressure_a_change_ends_a_poll_that_has_no_end, false, NULL },
     { "pressure.the_teller_walks_at_most_so_often", test_pressure_the_teller_walks_at_most_so_often, false, NULL },
     { "pressure.what_a_cache_holds_is_not_taken", test_pressure_what_a_cache_holds_is_not_taken, false, NULL },

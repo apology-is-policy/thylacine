@@ -338,10 +338,10 @@ void test_account_blocks_that_exist_are_the_ledger(void) {
         charged = capacity_pool_charged();
         sponsored = phys_block_pages_for_test(PG_SPONSORED);
         pooled = phys_block_pages_for_test(PG_USER);
-        cached = phys_block_pages_for_test(PG_SPARE) + image_cache_idle_pages_for_test();
         spare = capacity_pool_spare();
+        cached = phys_block_pages_for_test(PG_SPARE) + image_cache_idle_pages_for_test();
         steady = alloc == alloc_of(account_root()) && meta == meta_of(account_root()) &&
-                 charged == capacity_pool_charged();
+                 charged == capacity_pool_charged() && spare == capacity_pool_spare();
         if (!steady) sched();
     }
     if (k) kobj_dma_unref(k);
@@ -1140,7 +1140,35 @@ void test_account_room_is_not_less_by_what_no_pool_pays(void) {
     TEST_ASSERT(before.room[CLASS_ALLOC] > 5ull << PAGE_SHIFT, "there is more than five pages");
     TEST_EXPECT_EQ(with.room[CLASS_ALLOC], before.room[CLASS_ALLOC], "the room is what it was");
     TEST_EXPECT_EQ(with.q.q.headroom, before.q.q.headroom, "and the headroom");
-    TEST_EXPECT_EQ(paid.room[CLASS_ALLOC], 5ull << PAGE_SHIFT, "control: pages of the pool's do lessen it");
+    TEST_EXPECT_EQ(paid.room[CLASS_ALLOC], (5ull + capacity_pool_spare()) << PAGE_SHIFT, "control: pages of the pool's do lessen it");
+}
+
+// Nor by the pages that a cache would give back. They are on the root's ledger too, which bounds an
+// account without limits as the pool does: here it is the nearer of the two.
+void test_account_room_is_not_less_by_what_a_cache_holds(void) {
+    enum { N = 48 };
+    static struct page *got[N];
+    struct MemoryAccount *a = account_child(account_root()), *other = a ? account_child(account_root()) : NULL;
+    TEST_ASSERT(other != NULL, "a program's account and another");
+    struct account_query3 before, with, paid;
+    bool all = true;
+    const u64 most = capacity_pool_pages() - pooled() - 2u * N;
+    account_charge(other, CLASS_ALLOC, most);
+    account_query3_fill(a, &before);
+    for (u32 i = 0; i < N; i++) all = (got[i] = alloc_user_cache_page(account_system_cache())) != NULL && all;
+    account_query3_fill(a, &with);
+    for (u32 i = 0; i < N; i++) if (got[i]) free_pages(got[i], 0);
+    for (u32 i = 0; i < N; i++) all = (got[i] = alloc_user_pages_for(a, 0, 0, false)) != NULL && all;
+    account_query3_fill(a, &paid);
+    for (u32 i = 0; i < N; i++) if (got[i]) free_pages(got[i], 0);
+    account_refund(other, CLASS_ALLOC, most);
+    account_unref(other);
+    account_unref(a);
+
+    TEST_ASSERT(all && before.room[CLASS_ALLOC] == before.q.q.headroom, "premise: every page, and the ledger is what is short");
+    TEST_EXPECT_EQ(with.room[CLASS_ALLOC], before.room[CLASS_ALLOC], "the room is what it was");
+    TEST_EXPECT_EQ(with.q.q.headroom, before.q.q.headroom, "and the headroom");
+    TEST_EXPECT_EQ(paid.room[CLASS_ALLOC] + ((u64)N << PAGE_SHIFT), before.room[CLASS_ALLOC], "control: a program's own do lessen it");
 }
 
 static struct account_rec_hdr rec_hdr(u32 version, u32 size) {

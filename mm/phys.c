@@ -322,7 +322,7 @@ static u64 pool_taken(u64 charged) {
     const u64 spare = __atomic_load_n(&g_user_pool_spare, __ATOMIC_SEQ_CST);
     return charged > spare ? charged - spare : 0u;
 }
-u32 capacity_pool_taken(void) { return (u32)pool_taken(capacity_pool_charged()); }
+u32 capacity_pool_taken(void) { return (u32)pressure_counted(&g_user_pool_charged, &g_user_pool_spare); }
 
 void capacity_judge(void) {
     pressure_judge(&g_user_pool_pressure, g_user_pool_pages, 0u, &g_user_pool_charged, &g_user_pool_spare);
@@ -585,7 +585,7 @@ struct page *alloc_user_pages(unsigned order, unsigned flags, bool exempt) {
     return alloc_user_pages_for(account_current(), order, flags, exempt);
 }
 
-struct page *alloc_user_pages_spare(struct MemoryAccount *sponsor, unsigned order, unsigned flags) {
+struct page *alloc_user_pages_at_hand(struct MemoryAccount *sponsor, unsigned order, unsigned flags) {
     return user_block(sponsor, order, flags | KP_NOWAIT, false, false, false);
 }
 
@@ -593,7 +593,7 @@ struct page *alloc_user_pages_spare(struct MemoryAccount *sponsor, unsigned orde
 // at its level comes last in both, and finds what it was. Without the page it is one more taken.
 struct page *alloc_user_cache_page(struct MemoryAccount *sponsor) {
     __atomic_fetch_add(&g_user_pool_spare, 1u, __ATOMIC_SEQ_CST);
-    struct page *p = alloc_user_pages_spare(sponsor, 0, 0);
+    struct page *p = alloc_user_pages_at_hand(sponsor, 0, 0);
     if (p) p->flags |= PG_SPARE;
     else   capacity_spare_moved(1u, 0u);
     return p;
@@ -640,9 +640,9 @@ static unsigned bytes_order(size_t bytes) {
 }
 
 void *alloc_user_bytes(struct MemoryAccount *sponsor, size_t bytes, unsigned flags,
-                       bool spare, bool exempt) {
+                       bool at_hand, bool exempt) {
     unsigned order = bytes_order(bytes);
-    struct page *pg = spare ? alloc_user_pages_spare(sponsor, order, flags)
+    struct page *pg = at_hand ? alloc_user_pages_at_hand(sponsor, order, flags)
                             : user_block(sponsor, order, flags, exempt, true, false);
     return pg ? pa_to_kva(page_to_pa(pg)) : NULL;
 }

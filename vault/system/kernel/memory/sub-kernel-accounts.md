@@ -125,7 +125,8 @@ they move the limit or what is reserved. `pressure_judge` sets the level by sect
 two thresholds, `rise` and `fall`, in terms of `used` alone, and then reads `used` once more against them.
 The pool's level is judged by `capacity_judge` ([[sub-kernel-mm-phys]]), for its charged pages less those that a
 cache gives back, and `look` answers the pool's room and `reclaim_target` by the same difference (S29-747,
-2026-12-28). A program is told of no shortage that its next request would end.
+2026-12-28). The spare pages are on the root's ledger too, which bounds an account without limits, so `look` takes them off
+there as it does a driver's DMA (S29-757; `account.room_is_not_less_by_what_a_cache_holds`). A program is told of no shortage that its next request would end.
 `charge`, `account_refund` and the two retention halves compare what they leave with one threshold a level.
 Whoever crosses takes it down by compare-and-swap (0 is down) and sets `g_due`, and `pressure_deliver` calls
 the teller, a kproc thread, which clears `g_due`, walks the one list of all who poll an account, and rests 10 ms.

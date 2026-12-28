@@ -5,6 +5,7 @@
 #include <thylacine/larder.h>
 #include <thylacine/memaccount.h>
 #include <thylacine/page.h>     // KP_ZERO for the lazy page-entry array
+#include <thylacine/sched.h>
 #include "../mm/phys.h"   // the user page pool, for a user's session
 #include "../mm/slub.h"   // kmalloc / kfree for the L1e page-buffer pool
 
@@ -17,7 +18,7 @@
 // asked for last: a pool with little left refuses a session on every fill, and should not
 // have the array zeroed for each.
 static void *mem_alloc(const struct larder *l, size_t bytes, unsigned flags) {
-    return l->pooled ? alloc_user_bytes(account_system_cache(), bytes, flags, /*spare=*/true, /*exempt=*/false)
+    return l->pooled ? alloc_user_bytes(account_system_cache(), bytes, flags, /*at_hand=*/true, /*exempt=*/false)
                      : kmalloc(bytes, flags | KP_NOWAIT);
 }
 static void mem_free(const struct larder *l, void *at, size_t bytes) {
@@ -897,7 +898,7 @@ static u32 larder_give_back(struct larder *l, u32 want) {
 // be read again, and what is asked for cannot wait. The session that holds the most gives, so
 // that nobody's hoard outlives another's few pages; if it had fewer than are wanted, so has each
 // of the others, and they give as they come. The caller asks again while it is short, so the
-// locks are let go between. A fill never comes here (alloc_user_pages_spare), so no caller holds
+// locks are let go between. A fill never comes here (alloc_user_pages_at_hand), so no caller holds
 // an l->lock.
 static u32 larder_reclaim(u32 want) {
     struct larder *most = NULL;
@@ -1047,7 +1048,7 @@ void larder_page_install(struct larder *l, u64 seq0, u64 qid_path, u64 page_inde
         return;
     }
     struct larder_page_ent *e = page_install_slot_locked(l, qid_path, page_index);
-    // Neither kmalloc nor the pool's spare pages block (the allocator's own locks are
+    // Neither kmalloc nor the pool, asked for what it has at hand, blocks (the allocator's own locks are
     // leaves below l->lock), so asking for the slot's buffer is safe under the spinlock.
     // With none the install is skipped (best-effort; the RPC already served the bytes --
     // I-38 never depends on a fill). Only a cacheable client reaches here, so netd
@@ -1304,7 +1305,9 @@ bool larder_pages_snapshot_who(struct larder *l, u64 qid_path, u32 cvers,
 
 void larder_destroy(struct larder *l) {
     if (!l) return;
-    pooled_leave(l);                 // from here no reclaim reaches it
+    // The pages are spare until they are free, so the reclaim finds the session while it has any.
+    while (larder_give_back(l, LARDER_GIVE_MAX) != 0u) sched_loop_offer(SCHED_LOOP_STRIDE - 1u);
+    pooled_leave(l);
     spin_lock(&l->lock);
     if (l->attr) {
         mem_free(l, l->attr, (size_t)l->attr_cap * sizeof(*l->attr));
@@ -1321,8 +1324,6 @@ void larder_destroy(struct larder *l) {
         l->dentry_used = 0; l->dentry_hand = 0;
     }
     if (l->page) {
-        for (u32 i = 0; i < l->page_used; i++)
-            if (l->page[i].pfn1) mem_free(l, page_bytes(&l->page[i]), LARDER_PAGE_SIZE);
         mem_free(l, l->page, (size_t)l->page_cap * sizeof(*l->page));
         mem_free(l, l->page_hash, (size_t)l->page_nbuckets * sizeof(s32));
         mem_free(l, l->page_qhash, (size_t)l->page_qnbuckets * sizeof(s32));

@@ -835,6 +835,7 @@ void test_pressure_a_query_through_the_handle_is_a_read(void);
 void test_pressure_a_program_watches_its_own_account(void);
 void test_account_query_v3_has_the_room_of_each_class(void);
 void test_account_room_is_not_less_by_what_no_pool_pays(void);
+void test_account_room_is_not_less_by_what_a_cache_holds(void);
 void test_pressure_a_change_ends_a_poll_that_has_no_end(void);
 void test_pressure_the_teller_walks_at_most_so_often(void);
 void test_pressure_what_a_cache_holds_is_not_taken(void);

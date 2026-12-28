@@ -130,7 +130,9 @@ Deliver ==
 \* still charged. The first are nobody's to give back, and the others nobody's to refund.
 Lent  == Cardinality({i \in CHARGERS : c[i].pc = "take"})
 Given == Cardinality({i \in CHARGERS : c[i].pc = "give"})
-Kept  == Less(spare, Lent) + Given
+\* Under BUGGY_QUIET_LAST: refunded, and not counted off yet.
+Owed  == Cardinality({i \in CHARGERS : c[i].rest})
+Kept  == Less(spare, Lent + Owed) + Given
 
 (***************************************************************************)
 (* A charge or a refund, of any size.                                      *)
@@ -138,11 +140,14 @@ Kept  == Less(spare, Lent) + Given
 Move(i) ==
     /\ c[i].pc = "idle" /\ moves < MOVES
     /\ moves' = moves + 1
-    /\ \E to \in (Kept..TOP) \ {used} :
-        /\ used' = to
-        /\ c' = [c EXCEPT ![i] = [pc |-> IF SPARES = 0 \/ BUGGY_READS_FIRST THEN "look" ELSE "less",
-                                 at |-> IF BUGGY_READS_FIRST THEN Less(to, spare) ELSE to,
-                                 up |-> to > used, was |-> 0, both |-> FALSE, rest |-> FALSE]]
+    /\ \/ /\ BUGGY_READS_FIRST
+          /\ c' = [c EXCEPT ![i].pc = "late", ![i].at = spare]
+          /\ UNCHANGED used
+       \/ /\ ~BUGGY_READS_FIRST
+          /\ \E to \in (Kept..TOP) \ {used} :
+              /\ used' = to
+              /\ c' = [c EXCEPT ![i] = [pc |-> IF SPARES = 0 THEN "look" ELSE "less", at |-> to,
+                                       up |-> to > used, was |-> 0, both |-> FALSE, rest |-> FALSE]]
     /\ UNCHANGED <<spare, rise, fall, level, gen, refusals, lock, told, called, teller, j, listed, ready, seen, timed, asks>>
 
 \* The other count, after its own step.
@@ -155,14 +160,32 @@ Lessen(i) ==
 (* capacity_spare_moved: an image gets its first user or loses its last.   *)
 (* It reads both counts and looks at both thresholds.                      *)
 (***************************************************************************)
+Shifts == {n \in (Lent + Owed)..SPARES : n - Lent - Owed + Given <= used /\ n # spare}
 Shift(i) ==
-    /\ c[i].pc = "idle" /\ moves < MOVES
+    /\ SPARES # 0 /\ c[i].pc = "idle" /\ moves < MOVES
     /\ moves' = moves + 1
-    /\ \E to \in {n \in Lent..SPARES : n - Lent + Given <= used /\ n # spare} :
-        /\ spare' = to
-        /\ c' = [c EXCEPT ![i] = [pc |-> IF BUGGY_SPARE_QUIET THEN "deliver" ELSE IF BUGGY_READS_FIRST THEN "look" ELSE "both",
-                                 at |-> Less(used, to), up |-> TRUE, was |-> 0, both |-> TRUE, rest |-> FALSE]]
+    /\ \/ /\ BUGGY_READS_FIRST
+          /\ c' = [c EXCEPT ![i].pc = "late", ![i].at = used, ![i].both = TRUE]
+          /\ UNCHANGED spare
+       \/ /\ ~BUGGY_READS_FIRST
+          /\ \E to \in Shifts :
+              /\ spare' = to
+              /\ c' = [c EXCEPT ![i] = [pc |-> IF BUGGY_SPARE_QUIET THEN "deliver" ELSE "both",
+                                       at |-> 0, up |-> TRUE, was |-> 0, both |-> TRUE, rest |-> FALSE]]
     /\ UNCHANGED <<used, rise, fall, level, gen, refusals, lock, told, called, teller, j, listed, ready, seen, timed, asks>>
+
+\* BUGGY_READS_FIRST: the count is moved after the other one was read, and nothing is read again.
+Late(i) ==
+    /\ c[i].pc = "late"
+    /\ \/ /\ ~c[i].both
+          /\ \E to \in (Kept..TOP) \ {used} :
+              /\ used' = to /\ UNCHANGED spare
+              /\ c' = [c EXCEPT ![i].pc = "look", ![i].at = Less(to, c[i].at), ![i].up = to > used]
+       \/ /\ c[i].both
+          /\ \E to \in Shifts :
+              /\ spare' = to /\ UNCHANGED used
+              /\ c' = [c EXCEPT ![i].pc = "look", ![i].at = Less(c[i].at, to), ![i].up = TRUE]
+    /\ UNCHANGED <<rise, fall, level, gen, refusals, lock, told, called, teller, moves, j, listed, ready, seen, timed, asks>>
 
 Both(i) ==
     /\ c[i].pc = "both"
@@ -355,7 +378,7 @@ Walk ==
     /\ UNCHANGED <<used, spare, rise, fall, level, gen, refusals, lock, told, called, c, moves, j, listed, seen, timed, asks>>
 
 Next ==
-    \/ \E i \in CHARGERS : Lessen(i) \/ Shift(i) \/ Both(i) \/ Cache(i) \/ Cached(i)
+    \/ \E i \in CHARGERS : Lessen(i) \/ Shift(i) \/ Both(i) \/ Late(i) \/ Cache(i) \/ Cached(i)
     \/ \E i \in CHARGERS : Move(i) \/ Look(i) \/ Cross(i) \/ Refuse(i) \/ Refused(i) \/ Done(i)
     \/ Register \/ Asks \/ Woken
     \/ \E k \in Judges : JudgeLess(k) \/ Reread(k)

@@ -427,10 +427,11 @@ static u64 look(struct MemoryAccount *a, struct tightest *t) {
         reads |= read_at(up, cls);
         heard += changes(&up->pressure[cls]);       // after the judgement, which can raise it
         u64 limit = own_limit(up, cls), pages = account_used(up, cls) + up->reserved[cls];
-        // With no limit it is the pool that bounds, and a driver's DMA is on the ledger and not in the pool.
+        // With no limit it is the pool that bounds. A driver's DMA is on the ledger and not in the pool, and
+        // what a cache gives back is in the pool and in nobody's way.
         if (cls == CLASS_ALLOC && reaches_pool(up, cls)) {
-            const u64 unpooled = account_unpooled();
-            pages = pages > unpooled ? pages - unpooled : 0u;
+            const u64 off = account_unpooled() + capacity_pool_spare();
+            pages = pages > off ? pages - off : 0u;
         }
         u64 used = pages << PAGE_SHIFT, room = limit > used ? limit - used : 0u;
         u32 level = up->pressure[cls].level;

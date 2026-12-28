@@ -51,10 +51,10 @@ lc_expect "cpus:" "prowl banner rendered"
 lc_expect_re {\[-+\]} "the per-CPU bars are dashed: an ordinary user's idle time is withheld"
 # prowl-6: the header's third row, the user-pool meter from /ctl/memory. The
 # label alone would render over a dead read (zeros), so the leg asserts the
-# FIGURES -- "<taken>/<pool> pg  cache <spare>  free <free>" with a non-zero pool and free
+# FIGURES -- "<taken>/<pool> pg  cache <spare>  free <free>" with a non-zero pool, cache and free
 # count -- which only a parsed /ctl/memory produces. The frame arrives in
 # screen order (row-major), so the meter row is expected before the table header.
-lc_expect_re {[0-9]+/[1-9][0-9]+ pg  cache [0-9]+  free [1-9][0-9]*} "prowl-6: the pool meter's figures from /ctl/memory"
+lc_expect_re {[0-9]+/[1-9][0-9]+ pg  cache [1-9][0-9]*  free [1-9][0-9]*} "prowl-6: the pool meter's figures from /ctl/memory"
 # The process-list Table header (proves the table rendered).
 lc_expect "MEM(pg)" "prowl table header rendered"
 # prowl-6: the page-table column, right of MEM(pg) on the same header row.

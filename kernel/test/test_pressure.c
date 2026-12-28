@@ -744,6 +744,7 @@ void test_pressure_a_caches_page_tells_nobody(void) {
     u32 parked = 0;
     (void)image_cache_evict_idle_for_test();
     PC(press_begin(&o), "three accounts");
+    (void)ask(o.a);     // the level that an earlier test left, which a room this small would keep
     const u32 pool = capacity_pool_pages(), spare = capacity_pool_spare();
     parked = pool - (pool - 1u) / 8u - 1u - capacity_pool_taken();
     capacity_pool_park_for_test(parked);

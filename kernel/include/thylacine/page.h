@@ -113,7 +113,8 @@ _Static_assert(sizeof(struct page) == 48,
                                 // since a driver's own DMA backing is charged and is
                                 // outside the pool.
 #define PG_SPARE      (1u << 6) // a cache's, in the user pool and counted as spare there
-                                // (alloc_user_cache_page); free_pages counts it off again.
+                                // (alloc_user_cache_page, or an idle image's on its way
+                                // out); free_pages counts it off again.
 
 // Allocation flags (caller-passed to alloc_pages / kpage_alloc).
 //

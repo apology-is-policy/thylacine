@@ -139,7 +139,7 @@ struct page *alloc_user_pages_for(struct MemoryAccount *sponsor, unsigned order,
 // The same from what is free now, for a cache: never exempt, and a refusal reclaims
 // nothing and counts as none on `sponsor`. A caller may hold a spinlock, so no limit is
 // asked: where one is set, on `sponsor` or above it, there is nothing to have.
-struct page *alloc_user_pages_spare(struct MemoryAccount *sponsor, unsigned order, unsigned flags);
+struct page *alloc_user_pages_at_hand(struct MemoryAccount *sponsor, unsigned order, unsigned flags);
 // One page of those, for a cache that gives it back when the pool asks: spare from its first
 // moment to its free.
 struct page *alloc_user_cache_page(struct MemoryAccount *sponsor);
@@ -187,11 +187,11 @@ static inline void user_stock_put(struct user_stock *s, struct page *pg, bool ow
 // Kernel data that a user pays for: `bytes` rounded up to 2^n pages of the pool, on
 // `sponsor`. The first for a caller that may hold a spinlock: NULL where a limit is set, as
 // above. The second asks the limits, and its caller holds no lock that account_admit's may
-// not. `spare`: from what is free now, as above; else a refusal reclaims first, and `exempt`
+// not. `at_hand`: from what is free now, as above; else a refusal reclaims first, and `exempt`
 // is never refused by the pool. None sleeps. free_user_bytes takes the same `bytes`; NULL is
 // nothing.
 void *alloc_user_bytes(struct MemoryAccount *sponsor, size_t bytes, unsigned flags,
-                       bool spare, bool exempt);
+                       bool at_hand, bool exempt);
 void *alloc_user_bytes_asking(struct MemoryAccount *sponsor, size_t bytes, unsigned flags, bool exempt);
 void free_user_bytes(void *at, size_t bytes);
 

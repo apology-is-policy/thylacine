@@ -31,6 +31,9 @@ u32 pressure_level(u64 limit, u64 taken, u32 was);
 // The pages that would have to go for `taken` to be back at NORMAL from any level.
 u64 pressure_excess(u64 limit, u64 taken);
 
+// `*count` less `*spare`, where there is one.
+u64 pressure_counted(const u64 *count, const u64 *spare);
+
 // Judges `p` afresh, under the tree lock, for the pages that `*count` says, less `*spare` where
 // there is one, and `reserved` set aside, and puts the thresholds up. It reads the counts once more
 // after that: a charge that landed in between has either met the new thresholds or is seen there.

@@ -157,7 +157,7 @@ static struct ppc_try parked_pages_try(struct Thread *peer) {
         got = alloc_pages(10, KP_NOWAIT);
         r.spare = got != NULL;
         if (got) free_pages(got, 10);
-        got = alloc_user_pages_spare(account_current(), 10, 0);
+        got = alloc_user_pages_at_hand(account_current(), 10, 0);
         r.fill = got != NULL;
         if (got) free_pages(got, 10);
         got = alloc_pages(10, 0);
@@ -481,7 +481,7 @@ void test_phys_idle_memory_goes_for_a_block(void) {
 
     g_idle_block = held;
     g_idle_asked = 0;
-    struct page *cache = alloc_user_pages_spare(account_root(), STOCKED, 0);
+    struct page *cache = alloc_user_pages_at_hand(account_root(), STOCKED, 0);
     struct page *brisk = alloc_user_pages(STOCKED, KP_NOWAIT, false);
     struct page *huge  = alloc_pages_reclaiming(MAX_ORDER + 1u, 0);
     unsigned without = g_idle_asked;
