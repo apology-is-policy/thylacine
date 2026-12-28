@@ -1961,11 +1961,18 @@ presents are a recorded optimization.
 
 ## Caveats
 
-- **FIXED 2026-11-04: Alt reached no tile.** `map_key` took no modifiers, so Alt-P arrived as a plain `p` and ut's paste key could not be pressed on any real session. `ls-ut-paste` was green past it because it writes `ESC p` to its own pts. Alt now stays on a rune, and kaua-term sends the ESC. A rune-less nav key still drops it.
+- **FIXED 2026-11-04: Alt reached no tile.** `map_key` took no modifiers, so Alt-P arrived as a plain `p` and ut's paste key could not be pressed on any real session. `ls-ut-paste` was green past it because it writes `ESC p` to its own pts. Alt now stays on a rune, and kaua-term sends the ESC.
   Alt stays only on a printable ASCII rune (audit round 5): ESC before a control byte reads
   back from a tile's parser as Escape alone, and Nora would leave Insert on Alt-Backspace.
   `[` and `O` are out too (round 6): ESC before either opens a sequence, and the next key is
   eaten as its parameter.
+- **FIXED 2026-12-28: no program in a tile got a function key.** `map_key` knew ten keys without
+  a rune and refused the rest, so F1 to F12 were dropped and Nora's debugger keys did nothing in
+  Halcyon; Shift, Ctrl and Alt were taken off an arrow, and Shift+Tab was a plain Tab. The seam and
+  kaua had words for all of them. The keys without a rune carry their modifiers now, in the
+  parameter of their own sequence, so the ESC that Alt puts before a rune is not needed.
+  `a_key_without_a_rune_reaches_a_program_with_its_modifiers` sends each through kaua-term's encoder
+  and kaua's parser. The console renderers (`key_bytes` here and in [[sub-aurora]]) still drop them.
 
 - `GlyphSource::regen()` must be the ONLY eviction: cache, table and pages move
   together; the executor's gen check is the belt.

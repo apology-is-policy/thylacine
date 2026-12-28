@@ -103,8 +103,12 @@ fn alt_reads_back(rune: u32) -> bool {
     (0x20..=0x7e).contains(&rune) && rune != 0x5b && rune != 0x4f
 }
 
-/// The tapestry event's Alt bit (keymap.rs MOD_ALT).
+/// The tapestry event's modifier bits (keymap.rs MOD_SHIFT, MOD_CTRL, MOD_ALT).
+const MOD_SHIFT: u16 = 1 << 0;
+const MOD_CTRL: u16 = 1 << 1;
 const MOD_ALT: u16 = 1 << 2;
+
+const KEY_TAB: u16 = 15;
 
 /// Map a tapestryd `TEV_KEY` (`code` = evdev keycode, `rune` = the composed
 /// terminal rune, `value` 0=release/1=press/2=repeat) to a kaua `KeyEvent` for
@@ -116,13 +120,18 @@ const MOD_ALT: u16 = 1 << 2;
 /// `Char(rune)` with only Alt left to say. The kaua-term's `encode_char` then
 /// emits UTF-8, byte-identical to the console `key_bytes` rune arm above, and an
 /// ESC before it for Alt on a printable rune. ESC before anything else reads back
-/// as Escape alone, which a modal application takes as a mode change. A rune-less nav
-/// key (arrows / Home / End / page / Del / Ins -- the same evdev table as
-/// `key_bytes`) maps to its `KeyCode`, so the kaua-term re-encodes it honoring
-/// DECCKM (the app-cursor fidelity the raw-byte console path cannot carry).
+/// as Escape alone, which a modal application takes as a mode change. A rune-less
+/// key (arrows / Home / End / page / Del / Ins, F1 to F12) maps to its `KeyCode`
+/// with the modifiers held, so the kaua-term re-encodes it honoring DECCKM (the
+/// app-cursor fidelity the raw-byte console path cannot carry) and names them in
+/// the sequence's own parameter. Shift+Tab composes the rune of a Tab and is a key
+/// of its own to a terminal's program.
 pub fn map_key(code: u16, rune: u32, mods: u16, value: u32) -> Option<KeyEvent> {
     if value == 0 {
         return None;
+    }
+    if code == KEY_TAB && mods & MOD_SHIFT != 0 {
+        return Some(KeyEvent::new(KeyCode::BackTab));
     }
     if rune != 0 {
         let key = KeyCode::Char(char::from_u32(rune)?);
@@ -143,9 +152,17 @@ pub fn map_key(code: u16, rune: u32, mods: u16, value: u32) -> Option<KeyEvent> 
         109 => KeyCode::PageDown,
         111 => KeyCode::Delete,
         110 => KeyCode::Insert,
+        59..=68 => KeyCode::F((code - 58) as u8),
+        87 | 88 => KeyCode::F((code - 76) as u8),
         _ => return None,
     };
-    Some(KeyEvent::new(kc))
+    let mut held = Mods::NONE;
+    for (bit, m) in [(MOD_SHIFT, Mods::SHIFT), (MOD_CTRL, Mods::CTRL), (MOD_ALT, Mods::ALT)] {
+        if mods & bit != 0 {
+            held |= m;
+        }
+    }
+    Some(KeyEvent::with(kc, held))
 }
 
 /// The transcript's two keyboard modes (HALCYON.md section 4: the
@@ -341,7 +358,7 @@ mod tests {
     // resolved); a rune-less nav key maps to its KeyCode so the kaua-term
     // honors DECCKM. A release or an unknown key is None.
     #[test]
-    fn map_key_alt_stays_on_a_rune_and_nothing_else_does() {
+    fn a_rune_keeps_alt_and_no_other_modifier() {
         // keymap.rs: shift 1, ctrl 2, alt 4, super 8. The rune already holds Shift and Ctrl.
         let p = |m| map_key(25, 0x70, m, 1);
         assert_eq!(p(0), Some(KeyEvent::new(KeyCode::Char('p'))));
@@ -351,7 +368,37 @@ mod tests {
         assert_eq!(p(4), Some(KeyEvent::with(KeyCode::Char('p'), Mods::ALT)));
         assert_eq!(p(4 | 1), Some(KeyEvent::with(KeyCode::Char('p'), Mods::ALT)));
         assert_eq!(map_key(25, 0x70, 4, 0), None);
-        assert_eq!(map_key(103, 0, 4, 1), Some(KeyEvent::new(KeyCode::Up)));
+    }
+
+    /// Each key without a rune, with each set of modifiers, through the bytes a
+    /// program reads and back: kaua sees the key that was pressed.
+    #[test]
+    fn a_key_without_a_rune_reaches_a_program_with_its_modifiers() {
+        let read = |ev: &KeyEvent| {
+            let (mut bytes, mut p) = (Vec::new(), kaua::input::Parser::new());
+            kaua_term::encode_key(ev, false, &mut bytes);
+            let seen: Vec<KeyEvent> = bytes.iter().filter_map(|b| p.feed(*b)).collect();
+            assert_eq!(seen.len(), 1, "{ev:?} is one key: {bytes:?}");
+            seen[0]
+        };
+        let nav = [103, 108, 106, 105, 102, 107, 104, 109, 111, 110];
+        let mut codes = Vec::new();
+        for code in nav.into_iter().chain(59..=68).chain([87, 88]) {
+            for mods in 0..16u16 {
+                let ev = map_key(code, 0, mods, 1).expect("a key");
+                assert_eq!(read(&ev), ev, "{code} with {mods:#x}");
+                assert_eq!(ev.mods.contains(Mods::SHIFT), mods & 1 != 0);
+                assert_eq!(ev.mods.contains(Mods::CTRL), mods & 2 != 0);
+                assert_eq!(ev.mods.contains(Mods::ALT), mods & 4 != 0);
+                assert_eq!(map_key(code, 0, mods, 2), Some(ev), "a repeat is the key again");
+                assert_eq!(map_key(code, 0, mods, 0), None, "a release is none");
+            }
+            codes.push(map_key(code, 0, 0, 1).unwrap().code);
+        }
+        let f: Vec<KeyCode> = (1..=12).map(KeyCode::F).collect();
+        assert_eq!(codes[10..], f[..], "F1 to F12, in order");
+        assert_eq!(read(&map_key(15, 9, 1, 1).unwrap()).code, KeyCode::BackTab);
+        assert_eq!(read(&map_key(15, 9, 0, 1).unwrap()).code, KeyCode::Tab);
     }
 
     #[test]

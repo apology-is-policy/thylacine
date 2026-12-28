@@ -2051,7 +2051,10 @@ correct-by-construction).
 **focused** tile only: it filters its own chrome chords first (menu, split, zoom,
 focus-move -- the existing `input.rs` path), then encodes the remaining KeyEvent as
 `Key{KeyEvent}` down the focused tile's pipe; the kaua-term xterm-encodes it
-(honoring DECCKM) to the pts. Focus is the compositor's `l.focused` / the `*` in
+(honoring DECCKM) to the pts. A key without a rune (arrows, Home, End, page,
+Insert, Delete, F1 to F12) keeps Shift, Ctrl and Alt, which the encoding names in
+the sequence's own parameter; Shift+Tab is `BackTab`, a key of its own (both since
+2026-12-28: before, the function keys reached no program in a tile). Focus is the compositor's `l.focused` / the `*` in
 the layout (`chrome.rs`), already parsed.
 
 **14.11.10 Teardown + the trust boundary.** The kaua-term is the crash-isolated
