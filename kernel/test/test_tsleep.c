@@ -410,6 +410,8 @@ void test_timerwait_ender_wakes_a_stranded_consumer(void) {
 void test_timerwait_earliest_deadline(void) {
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree must be empty at test entry");
+    // A console without an interrupt has a thread that looks every 2 ms, while something is in its ring.
+    for (const u64 since = timer_now_ns(); timerwait_earliest_deadline() != 0 && timer_now_ns() - since < 50000000ull;) sched();
     TEST_EXPECT_EQ(timerwait_earliest_deadline(), 0ull,
         "no deadlined sleeper -> earliest deadline 0");
 

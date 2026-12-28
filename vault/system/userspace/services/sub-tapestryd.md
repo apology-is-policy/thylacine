@@ -3657,7 +3657,7 @@ owns, and it is a deliberate deviation from the source's spread rather than an
 oversight.
 
 **The DECISION lives in `pane.rs`, not here.** `server.rs` is not in this
-crate's lib (the lib is `chords` / `keymap` / `pane` / `skein`), so a rule
+crate's lib (the lib is `chords` / `keymap` / `pane`), so a rule
 decided in `paint_track` would have no host witness at all -- the same trap
 that left `chords.rs`'s four tests dormant for the crate's life. So
 `pane::track_glow` is a pure verdict over scalars, in the shape
@@ -3739,7 +3739,7 @@ vsync, which is a frame model tapestryd deliberately does not have.
 
 **`bars_around` moved here from `server.rs`** and gained its first host
 witnesses in the process: it had lived as an associated fn in the bin for its
-whole life, where tapestryd's lib -- `chords`/`keymap`/`pane`/`skein` -- could
+whole life, where tapestryd's lib -- `chords`/`keymap`/`pane` -- could
 not reach it. `menu_push_allowed` is built on it rather than beside it, and
 its two existing callers (the floor under a cropped client, the heal under a
 dismissed menu) now have witnesses they never had.
@@ -4106,10 +4106,11 @@ had never taken effect for the same reason.
 **The compositor side.**
 - `detach_or_say` checks every detach and says a refusal ("its pages stay
   mapped"). A silent `t_burrow_detach` is what hid this.
-- `map_dma` distinguishes `MapFail::Unmapped` (nothing at the address) from
-  `MapFail::Stranded` (a detach the kernel refused).
-- `map_in_window` takes an address from `Comp.va` and gives it back only when
-  nothing was left mapped there.
+- `map_in_window` takes an address from `Comp.va` and gives it back when the map
+  is refused. It does not ask where the object lies (2026-12-28): lictor imports
+  it and is told for itself, and on a board whose devices reach only a part of
+  the memory nobody is told where a surface lies. So the segment list, its
+  slices per slot and the detach behind a list that failed are gone from here.
 - `window_unmap(win, va, size, what)` frees the range only after a successful
   detach. A refused range stays out of circulation, since handing it out again
   would steer the next map into a refusal.

@@ -122,7 +122,7 @@ One line each. The authoritative text, with the full enforcement cells, is `ARCH
 | I-12 | W^X on every page, plus provenance: exec file maps need a `may_back_exec` Dev AND a non-`MNOEXEC` mount | runtime + `_Static_assert` |
 | I-13 | Kernel-userspace isolation: TTBR0/TTBR1 split | runtime |
 | I-14 | Stratum block integrity (Merkle); hostile Rlerror ecodes bounded | Stratum-side + test |
-| I-15 | Hardware view derives from DTB (documented PL011 fallbacks excepted) | review + audit |
+| I-15 | Hardware view derives from DTB, with nothing to fall back on | review + audit |
 | I-16 | KASLR randomizes the kernel base at boot | `verify-kaslr.sh` |
 | I-17 | EEVDF latency bound -- DESIGN TARGET, not yet enforced | `scheduler.tla` (qualitative) |
 | I-18 | IPIs from CPU A to B processed in send order | `scheduler.tla` |

@@ -2,10 +2,7 @@
 // magazines together, performs DTB-driven bootstrap, and exposes the
 // public allocation API per ARCHITECTURE.md §6.3.
 //
-// At P1-D, kpage_alloc returns a void* that's a cast load PA — TTBR0
-// identity-maps the low 4 GiB so the kernel can deference it directly.
-// Phase 2 will introduce the kernel direct map at 0xFFFF_0000_*; the
-// API stays the same, but kpage_alloc will return a high-VA pointer.
+// kpage_alloc returns an address in the direct map (arch/arm64/directmap.h).
 
 #ifndef THYLACINE_MM_PHYS_H
 #define THYLACINE_MM_PHYS_H
@@ -13,39 +10,45 @@
 #include <thylacine/page.h>
 #include <thylacine/types.h>
 
-// Bring up the physical allocator. Reads the DTB-discovered RAM
-// range, computes reservations (low-firmware area, kernel image,
-// struct page array, DTB blob), initializes the single zone, and
-// pushes the free regions onto the buddy. Then initializes
-// magazines.
-//
-// Returns true on success; false if the DTB isn't ready or something
-// in the layout doesn't fit.
+#include "rammap.h"
+#include "ramtree.h"
+
+// Ask the device tree what memory the board has and who has what of it already
+// (ramtree.h). After dtb_init, once, with the MMU off. When it answers false the boot must
+// not go on, and *f says why.
+bool phys_discover(const struct ram_boot *b, struct ram_fault *f);
+// Whether this board's devices have memory of their own, in phys_map()->devices (ramtree.h).
+enum ram_devices phys_devices(void);
+#ifdef KERNEL_TESTS
+enum ram_devices phys_devices_for_test(enum ram_devices d);     // answers so from now on; returns what it was
+#endif
+
+// What it found. Read only.
+const struct ram_map *phys_map(void);
+
+// Bring up the physical allocator on that map: place the page frames, give the free runs
+// to the buddy, reset the magazines. Returns true; whatever does not fit extincts.
 bool phys_init(void);
 
 // Diagnostic accessors used by the boot banner.
-#define DIRECTMAP_USABLE_RAM_MAX (8ull << 30)   // what the direct map reaches: 8 GiB
-
-u64 phys_total_pages(void);     // total pages in the zone
+u64 phys_total_pages(void);     // pages of RAM in use, over all banks
 u64 phys_free_pages(void);      // free pages, the buddy's and what the CPUs keep in stock
 u64 phys_reserved_pages(void);  // total - free, computed at init
 
-// True iff `pa` lies in the zone: the RAM the buddy allocator manages,
-// reservations included. Every page the allocator hands out is in it and has a
-// writable direct-map alias; a device's registers are outside it and have no
-// alias at all.
+// True iff `pa` lies in RAM that is in use and that firmware lets us map, reservations
+// included. Every page the allocator hands out is such a one and has a writable
+// direct-map alias; a device's registers are not and have no alias at all.
 bool phys_pa_is_ram(paddr_t pa);
 
-// True iff [pa, pa + size) shares a byte with the memory bank the DTB names:
-// the zone, and what the direct map's cap left out above it. The caller has
-// shown the range does not wrap.
+// True iff [pa, pa + size) shares a byte with any RAM, also what is not in use, or with
+// anything that is held: no device has its registers there. A range that wraps does.
 bool phys_range_touches_ram(paddr_t pa, u64 size);
 
 #ifdef KERNEL_TESTS
-// Buddy zone bounds [base, end) after the direct-map 8 GiB-reach cap.
+// The pages that have a frame, [base, end): from the first bank to the last page in use.
 // NULL args are skipped. Used by the direct-map sweep test.
 void phys_zone_bounds(paddr_t *base, paddr_t *end);
-// The end of the memory bank before the cap (== the zone's end under 8 GiB).
+// The end of the last bank, in use or not.
 paddr_t phys_ram_end(void);
 #endif // KERNEL_TESTS
 
@@ -226,6 +229,9 @@ struct page *alloc_pages(unsigned order, unsigned flags);
 // calling context as alloc_user_pages; with KP_NOWAIT it is alloc_pages.
 struct page *alloc_pages_reclaiming(unsigned order, unsigned flags);
 void free_pages(struct page *p, unsigned order);
+// For pages of alloc_pages that nobody may have again, since a device could still write there: whoever
+// paid for them pays no longer, and they stay taken.
+void pages_set_aside(struct page *p, unsigned order);
 // Zero the `n` pages from `p` on; every CPU reads zeroes when it returns. For a
 // caller that allocates without KP_ZERO to zero a large block in pieces.
 void pages_zero(struct page *p, size_t n);

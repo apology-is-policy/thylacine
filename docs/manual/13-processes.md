@@ -254,6 +254,22 @@ the times a process's own page, mapping or page-table count was refunded more th
 held. Such a count stops at 0 rather than going below it, and `overrefund` should read 0
 too.
 
+On some boards the devices reach only a part of the memory. The kernel keeps 64 MiB of that
+part for the buffers of drivers, and `/ctl/memory` ends with three more lines. `devices` is
+the pages kept. `given` is the pages handed to drivers since the machine started. `left` is
+the pages whose holder is gone and that the kernel will not hand out again, because a device
+may still use them.
+
+Once a driver has learned where a buffer lies, the kernel never hands its pages to a second
+driver, because it cannot stop such a device. A driver that is restarted therefore takes new pages each time. A driver that finds
+no room receives `ENOMEM`, and restarting the machine makes the whole region free again.
+When a driver ends, the console names it and the size it leaves behind.
+
+On a machine without such a region the three lines appear only after a driver whose device the
+kernel cannot stop has learned where a buffer lies. `devices` then reads 0, and `given` counts
+the pages of all such buffers, those in use and those left behind. Once `given` reaches 16384
+pages, the kernel tells such a driver no further address and answers `ENOMEM`.
+
 ### Judge the headroom
 
 A process's `budget` defaults to the pool, so the pool's headroom is the limit

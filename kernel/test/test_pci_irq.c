@@ -30,7 +30,7 @@ static bool masked(struct fixture *f) {
 }
 void test_pci_irq_shared_tickets(void) {
     u32 intid = 0;
-    TEST_ASSERT(dtb_pci_intx_route(0, 1, &intid), "test topology has PCI INTx route");
+    if (!test_board_has(dtb_pci_intx_route(0, 1, &intid), "a PCI INTx route")) return;
     struct fixture a, b;
     TEST_ASSERT(fixture_init(&a, intid), "fixture A");
     if (!fixture_init(&b, intid)) { kfree(a.pci); TEST_ASSERT(false, "fixture B"); }
@@ -154,7 +154,7 @@ void test_pci_restart_placement(void) {
 // is masked must survive in PBA; no ISR read is used anywhere in this test.
 #include <thylacine/dma_handle.h>
 #include <thylacine/page.h>
-#include "../../arch/arm64/mmu.h"
+#include <thylacine/mmio_handle.h>
 #include "../../arch/arm64/mmio.h"
 #include "../../arch/arm64/timer.h"
 static bool rng_used(volatile u16 *used, u16 expected) {
@@ -216,7 +216,7 @@ void test_pci_msix_rng(void) {
     u64 offset = (u64)RNG_R16(30) * pci->notify_off_multiplier;
     RNG_CHECK(notify->present && offset <= notify->length && notify->length - offset >= 2,
               "RNG notify offset in capability window");
-    volatile u16 *doorbell = mmu_map_mmio(pci->bars[notify->bar].pa + notify->offset + offset, 2);
+    volatile u16 *doorbell = kobj_mmio_map_kernel(pci->bars[notify->bar].pa + notify->offset + offset, 2);
     RNG_CHECK(doorbell, "RNG notify mapping");
     RNG_W16(28, 1); RNG_W8(20, 15);
     // Descriptor 0: one writable entropy buffer. Queue available/used rings
@@ -375,7 +375,7 @@ cleanup:
 
 void test_pci_intx_recovery(void) {
     u32 intid = 0;
-    TEST_ASSERT(dtb_pci_intx_route(0, 1, &intid), "recovery fixture route");
+    if (!test_board_has(dtb_pci_intx_route(0, 1, &intid), "a PCI INTx route")) return;
     struct fixture a, b;
     TEST_ASSERT(fixture_init(&a, intid), "recovery fixture A");
     if (!fixture_init(&b, intid)) { kfree(a.pci); TEST_ASSERT(false, "recovery fixture B"); }
@@ -442,7 +442,7 @@ static void close_race_entry(void) {
 void test_pci_intx_close_dispatch(void) {
     u64 baseline = kobj_irq_live_count();
     u32 intid = 0;
-    TEST_ASSERT(dtb_pci_intx_route(0, 1, &intid), "shared close-race route");
+    if (!test_board_has(dtb_pci_intx_route(0, 1, &intid), "a PCI INTx route")) return;
     struct fixture peer = {0}, transient = {0};
     struct KObj_IRQ *live = NULL, *closing = NULL;
     struct Thread *worker = NULL;
@@ -515,7 +515,7 @@ static void pci_poll_entry(void) {
 }
 void test_pci_irq_poll(void) {
     u32 intid = 0;
-    TEST_ASSERT(dtb_pci_intx_route(0, 1, &intid), "test topology has PCI INTx route");
+    if (!test_board_has(dtb_pci_intx_route(0, 1, &intid), "a PCI INTx route")) return;
     struct fixture f = {0};
     struct KObj_IRQ *k = NULL;
     struct Proc *p = NULL;
