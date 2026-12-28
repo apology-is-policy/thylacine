@@ -1159,12 +1159,17 @@ impl Device {
                 self.create_turn(ctx_id, blob_id)?;
                 self.reserve_window(res_id, ctx_id, len)?;
                 let stalls = self.gpu.stalls();
-                let mut result = self.gpu.mint_host3d_ring(res_id, ctx_id, len, blob_id);
+                let payer = self.objects.context_payer(ctx_id);
+                let mut result = self.gpu.mint_host3d_ring(res_id, ctx_id, len, blob_id, payer);
                 if result.is_err() { self.unreserve(res_id, Kind::Resource, stalls); }
-                // The window is full. The program waits for what it gave back itself, never for another's.
+                // No place is long enough. The program waits for what it gave back itself, never for
+                // another's, and only if that would make one.
                 if matches!(result, Err(Error::TooManyResources)) {
                     let coming = self.coming();
-                    if self.objects.window_owed(ctx_id, &|id| coming.binary_search(&id).is_ok()) { result = Err(Error::Later); }
+                    let coming = |id: u32| coming.binary_search(&id).is_ok();
+                    if self.objects.window_owed(ctx_id, &coming) && self.gpu.window_fits_once(len, payer, &coming) {
+                        result = Err(Error::Later);
+                    }
                 }
                 let result = result.map(|ring| {
                     let soiled = soil(ring.va, ring.size);

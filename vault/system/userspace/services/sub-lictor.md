@@ -15,6 +15,7 @@ code:
   - usr/lictor/src/cursor_queue.rs
   - usr/lictor/src/eventq.rs
   - usr/lictor/src/extents.rs
+  - usr/lictor/src/window.rs
   - usr/lictor/src/backend/import.rs
   - usr/lictor/src/backend/input.rs
   - usr/lictor/src/backend/intake.rs
@@ -856,15 +857,23 @@ was all that stopped a program from collecting the whole window that way. `CtxCr
 names the `payer` as `ResourceCreate3d` does, the context's entry keeps it, and
 `Objects::reserve_window` (`MintHost3dRing` alone takes an extent) puts it and the page-rounded
 size on the object. `Objects::window_room` adds up what the payer has, live or given back, in
-any context and under any compositor, and refuses past `limits::window_share`, three quarters of
-the window, with the same `Room`. A parked ring that the program still maps is no reason to wait
+any context and under any compositor, and refuses past `limits::window_share`, 192 MiB and of a small
+window three quarters, with the same `Room`. A parked ring that the program still maps is no reason to wait
 (S29-708): nobody else can let go of it, and Mesa's client would ask for 35 seconds in the thread
 that has to unmap it. One that only lictor maps is (`ParkedRing::let_go`), and the request reaps it.
-The share is of bytes, so blobs that lie scattered can still leave the others no long run (S29-711).
-A program within its share for which the window has no extent, because others have the rest, is told
+The share is of bytes. Where they lie is `window.rs`'s (S29-711): a window of 1 GiB or more is cut into parts of 512 MiB, each with
+its own free list, and a program's places all go to one, so what one program leaves scattered is in nobody else's way. The part
+is the one that the payer has places in, else an empty one, else the one that holds the least; the last case and a window
+of one part are where programs can still leave one another no long run. A place keeps its resource and its payer.
+(454ce7334 tried a rule for one shared window, three of its quarters for each program. It bound the wrong one: another's
+first small places fell into the holes that the first had left in three quarters. fc17675b7 took it back.)
+A program within its share for which its part has no extent is told
 the same two things (S29-715): `Later` while a place that it gave back itself is on its way
-(`Objects::window_owed`), and else `TooManyResources`, with nothing made. It was `Hardware`, which
-the client reads as an object that may be there.
+(`Objects::window_owed`) and the request would fit with it (`Window::fits_once`, S29-742), and else `TooManyResources`, with
+nothing made. It was `Hardware`, which the client reads as an object that may be there. The compositor's own `E_AGAIN` for a context
+that retires (`warp_ids::window_comes_back`) knows no extents, so there a program may still wait for a place that will not do.
+`warp-prove window` asks for the difference on a Venus host, with a window of 4 GiB (another program has 120 MiB beside eight scattered
+places) and with 256 MiB as the control (it has not).
 `warp-prove ring-xproc` has the share on a Venus host, asked by the program that has it, beside what it
 still maps of a context that is gone (no room) and beside a context that `warp-keep` holds on its way out
 (ask again), and by another; the asker of its owed and busy retires is that other program, since the holder's own share

@@ -404,10 +404,10 @@ const WARP_CTX_BACKING_MAX: u64 = 64 * 1024 * 1024;
 /// game cannot starve a second client's swapchain). What a program maps of
 /// a dead ctx still holds window bytes until it lets go or dies; lictor
 /// counts those in the program's share of the window, with all its live
-/// contexts (`Objects::window_room`). 192 MiB = three quarters of the
-/// window: a real game's working set (vkQuake: ~35 MB fixed + 32 MiB
-/// texture heaps) with a second client's swapchain still admissible
-/// beside it.
+/// contexts (`Objects::window_room`). 192 MiB = three quarters of a
+/// window of 256 MiB: a real game's working set (vkQuake: ~35 MB fixed +
+/// 32 MiB texture heaps) with a second client's swapchain still admissible
+/// beside it. In a larger window each program has a part (`lictor::window`).
 const WARP_CTX_HOSTMEM_MAX: u64 = lictor::limits::CTX_HOSTMEM_MAX;
 
 /// V-3b-2 (WARP-V3-DESIGN 0.12): the byte cap on one venus SUBMIT_CMD stream

@@ -2344,7 +2344,7 @@ pub struct Gpu {
     /// V-3b-1c: the persistent hostmem-BAR ring-offset allocator (None on a
     /// device with no hostmem shm region). Outlives any single ring so the
     /// Model B ring path can mint + retire across a client's session.
-    hostmem: Option<crate::extents::Extents>,
+    hostmem: Option<crate::window::Window>,
     /// V-3b-1c-2b F2: HOST3D rings retired while a client still references the
     /// GPA. The host bytes (the QEMU subregion) live OUTSIDE the kernel #847
     /// count, so reclaiming the offset here while a client's weft map -- or a
@@ -2472,7 +2472,7 @@ impl Gpu {
         let hostmem = pci
             .shm_region(1)
             .filter(|_| host_memory)
-            .map(|(_, len)| crate::extents::Extents::new(len));
+            .map(|(_, len)| crate::window::Window::new(len));
         if !host_memory && pci.shm_region(1).is_some() {
             say!("lictor: Vulkan is off until the machine restarts: an earlier lictor may have left host memory mapped");
         }
@@ -3025,14 +3025,14 @@ impl Gpu {
     /// regression is diagnosable from the boot log.
     fn hostmem_ring_probe(&mut self) {
         let len = PAGE_SIZE as u32;
-        let a = match self.mint_host3d_ring(HOSTMEM_PROBE_RES, HOSTMEM_PROBE_CTX_ID, len, 0) {
+        let a = match self.mint_host3d_ring(HOSTMEM_PROBE_RES, HOSTMEM_PROBE_CTX_ID, len, 0, 0) {
             Ok(r) => r,
             Err(_) => {
                 say!("tapestryd: gpu hostmem-ring mint A refused");
                 return;
             }
         };
-        let b = match self.mint_host3d_ring(HOSTMEM_PROBE_RES_2, HOSTMEM_PROBE_CTX_ID, len, 0) {
+        let b = match self.mint_host3d_ring(HOSTMEM_PROBE_RES_2, HOSTMEM_PROBE_CTX_ID, len, 0, 0) {
             Ok(r) => r,
             Err(_) => {
                 say!("tapestryd: gpu hostmem-ring mint B refused");
@@ -3056,7 +3056,7 @@ impl Gpu {
         self.drop_host3d_ring(b);
         // Re-mint: the allocator must hand back a FREED offset (A's or B's), not a
         // fresh bump past both -- proof the free-list reclaimed on teardown.
-        let reuse = match self.mint_host3d_ring(HOSTMEM_PROBE_RES, HOSTMEM_PROBE_CTX_ID, len, 0) {
+        let reuse = match self.mint_host3d_ring(HOSTMEM_PROBE_RES, HOSTMEM_PROBE_CTX_ID, len, 0, 0) {
             Ok(c) => {
                 let ok = c.offset == a_off || c.offset == b_off;
                 self.drop_host3d_ring(c);
@@ -3989,7 +3989,8 @@ impl Gpu {
     /// exactly what it acquired (offset -> resource -> subregion) so no half-minted
     /// ring is left behind. `res_id` is the caller's, unique among LIVE rings (an
     /// id may be reused once its ring is retired -- the probe's re-mint does).
-    /// Fails TooManyResources when the region has no room for it, with nothing made, and
+    /// The offset is in the part of the region that `payer` has, the program behind the context (`window`).
+    /// Fails TooManyResources when that part has no room for it, with nothing made, and
     /// Hardware without a hostmem region or when `len` page-rounds past a u32 (holotype F3 -- the engine carries its own
     /// size bound rather than inheriting the region size as an accidental guard).
     pub fn mint_host3d_ring(
@@ -3998,6 +3999,7 @@ impl Gpu {
         ctx_id: u32,
         len: u32,
         blob_id: u64,
+        payer: u64,
     ) -> Result<HostRing, Error> {
         // A stalled engine must not drive the reap below: it would tear down
         // parked rings it cannot finish.
@@ -4021,7 +4023,7 @@ impl Gpu {
         // and the region is still full.
         let off = loop {
             let reclaimed = self.reap_hostmem_parked();
-            match self.hostmem.as_mut().ok_or(Error::Hardware)?.alloc(size) {
+            match self.hostmem.as_mut().ok_or(Error::Hardware)?.alloc(size, payer, res_id) {
                 Some(o) => break o,
                 None if reclaimed > 0 => continue,
                 None => return Err(Error::TooManyResources),
@@ -4182,6 +4184,12 @@ impl Gpu {
     /// mint itself.
     pub fn window_share(&self) -> u64 {
         self.hostmem.as_ref().map_or(u64::MAX, |w| crate::limits::window_share(w.len()))
+    }
+
+    /// Whether `payer` would have a place for `len` bytes once the resources that `coming` names
+    /// are gone.
+    pub fn window_fits_once(&self, len: u32, payer: u64, coming: &dyn Fn(u32) -> bool) -> bool {
+        self.hostmem.as_ref().is_some_and(|w| w.fits_once(len.into(), payer, coming))
     }
 
     /// Whether `res_id` is a ring a program still maps.

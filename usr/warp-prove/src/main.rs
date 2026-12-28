@@ -516,9 +516,12 @@ pub extern "C" fn rs_main() -> i64 {
         return texture_one();
     }
 
-    // The other program of ring-xproc's legs about the GPU's window.
+    // The other program of the legs about the GPU's window.
     if libthyla_rs::env::args().get_str(1) == Some("window-asker") {
         return window_asker();
+    }
+    if libthyla_rs::env::args().get_str(1) == Some("window") {
+        return window_parts();
     }
 
     // W-3c-1: the presentable ABI over the wire (walk/write/read/destroy/
@@ -1986,7 +1989,47 @@ fn mem_destroy(conn: i64, ctx: u32, handle: u32) -> Result<(), i64> {
     write_try(conn, &format!("ctx/{}/mem/{}/ctl", ctx, handle), b"destroy")
 }
 
-/// One program may take three quarters of the window, in all its contexts and with what it
+/// What another program can have beside one that has left eight places of a megabyte with 20 MiB
+/// free before each. In a window of 256 MiB they all lie in one part, and it has no run of 120 MiB
+/// left. In one of 4 GiB each program has a part of its own.
+fn window_parts() -> i64 {
+    const OTHERS: u64 = 120;
+    let say = |what: &str| -> ! { ring_xproc_fail(&format!("window: {}", what)) };
+    let conn = warp_connect("window");
+    let Some(ctx) = try_mint_ctx(conn) else { say("no context, a Venus device is needed") };
+    // The device's own stall is EAGAIN, and passes; so does a place that is on its way back.
+    let had = |handle: u32, mib: u64| {
+        let t = libthyla_rs::time::Instant::now();
+        loop {
+            match mem_mint(conn, ctx, handle, mib) {
+                Ok(()) => break,
+                Err(-11) if t.elapsed().as_millis() < 5000 => xproc_sleep_ms(20),
+                Err(rc) => say(&format!("{} MiB for the first program answered {}", mib, rc)),
+            }
+        }
+    };
+    let gone = |handle: u32| if mem_destroy(conn, ctx, handle).is_err() { say("a destroy was refused") };
+    let mut other = Asker::start();
+    for i in 0..8 {
+        had(2 * i, 20);
+        had(2 * i + 1, 1);
+    }
+    for i in 0..8 { gone(2 * i); }
+    // The holes are free: the first program has them once more.
+    for i in 0..8 { had(2 * i, 20); }
+    for i in 0..8 { gone(2 * i); }
+    let beside = other.mint(0, OTHERS);
+    if beside && !other.destroy(0) { say("the other program's destroy was refused"); }
+    for i in 0..8 { gone(2 * i + 1); }
+    // Control: with nothing in the way there is room for it in a window of any size.
+    if !other.mint(1, OTHERS) || !other.destroy(1) { say("the other program was refused with the window empty"); }
+    other.end();
+    warp_close(conn);
+    t_putstr(&format!("WARP-WINDOW DONE: another program had {} MiB beside eight scattered places: {}\n", OTHERS, if beside { "yes" } else { "no" }));
+    0
+}
+
+/// One program may take 192 MiB of the window, in all its contexts and with what it
 /// still maps of those that are gone. Nobody but the program can give such a mapping back,
 /// so it is told that there is no room (ENOMEM), and not to ask again. Beside a context that is
 /// on its way out it is told to ask again (EAGAIN). A context is there for as long as its last

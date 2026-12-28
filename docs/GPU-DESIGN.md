@@ -3265,18 +3265,27 @@ device refused for good was given up, its entry stays, and it counts as held; so
 a poisoned chain can reach, for as long as the poison (`Gpu::frees_coming`, `frees_that_come`).
 
 **The window has a share for each program too** (2026-12-28, S29-702). A ring, or device
-memory that the CPU may map, takes a place in the device's host-visible window (256 MiB as
-we run it), and the place is taken for as long as a program maps it, though its context is
+memory that the CPU may map, takes a place in the device's host-visible window,
+and the place is taken for as long as a program maps it, though its context is
 gone. The charge above ends with the context. So lictor also charges the program: at most
-three quarters of the window (`limits::window_share`), in all its contexts and whatever it
+192 MiB, as one context, and of a window under 256 MiB three quarters (`limits::window_share`), in all its contexts and whatever it
 still maps of earlier ones, under this compositor or one before it (`Objects::window_room`).
 `CtxCreateVenus` names the payer, the peer process of the connection as for the textures
 below. The answers are the same: `E_AGAIN` while something that the program gave back is on
 its way out, which the client asks again for by the clock, for 35 seconds at most, and else out
 of memory. What the program itself still maps is not on its way out, since nobody else can let
 go of it. A context of the program's that waits for its last job is, and the compositor says so,
-because Lictor hears of it only then. The share is of the window's bytes. A program that has its
-blobs lie scattered can still leave the others no long run (S29-711, open).
+because Lictor hears of it only then.
+
+**And a part of its own, where the window is large enough** (2026-12-28, S29-711). A share of bytes says
+nothing of where they lie: a program that leaves small places all over the window leaves the others no long
+run. No rule for the next place cures that in one shared window, for a small place falls where somebody else has left
+room at that moment. But the window is addresses only. QEMU has no memory behind `hostmem=`, and the kernel
+places a large one above 4 GiB (Warp-2a). So we run it with 4 GiB, and `lictor::window` cuts it into parts of 512 MiB, eight,
+as many as there can be rendering contexts. A program's places all go to one part: the one it is in, or an empty one, or, with
+more programs than parts, the one that holds the least. A window under 1 GiB is one part, and there a program can
+still leave the others no long run. A place that is refused is worth waiting for only if it would fit once the program has back
+what is on its way (`Window::fits_once`, S29-742).
 Command rings count with the memory, so a program that fills its context's budget of 192 MiB
 is refused by as much earlier as its rings take, a megabyte at most each.
 A process that a program starts pays for itself, so several together can fill the window.
@@ -3714,7 +3723,7 @@ is minted the same way, and refused every allocation above it.
 **The host requirement chain, MEASURED on thyla-pi 2026-08-18 (Warp-6 V-0), not
 derived.** QEMU 10.0.11 refuses `venus=on` and `venus=on,blob=on` alike, and
 **names the requirement itself**: `venus requires enabled blob and hostmem
-options`. Only `venus=on,blob=on,hostmem=256M` realises. So hostmem is not a
+options`. Only `venus=on,blob=on,hostmem=256M` realises (or a larger one: 4G, measured 2026-12-28, 4.5.15). So hostmem is not a
 late refinement of the Venus chunk — **the device will not come up without it**,
 which fixes V-2's position in the ladder rather than leaving it to judgement.
 `max_hostmem` defaults to 256 MiB.

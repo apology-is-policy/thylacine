@@ -21,6 +21,7 @@
 #   tools/warp-host.sh gap-late   # does a device that answers every command of the gap late keep the next compositor out?
 #   tools/warp-host.sh pair-restart  # does a Lictor started after one that was ended serve the display and no Vulkan? (venus)
 #   tools/warp-host.sh fund      # who pays for a GPU buffer: one voucher for buffer after buffer, read off the client's account
+#   tools/warp-host.sh window     # does one program's scatter leave another no room in the GPU's window? (venus; 4G, and 256M as the control)
 #   tools/warp-host.sh ring-late  # does a ring a program maps keep the next compositor out? (venus)
 #   tools/warp-host.sh handles    # 4096 live buffers, a handle each in the compositor and in Lictor, then a new client
 #   tools/warp-host.sh readback  # Warp-C C-6 gate: the compositor readback arm is fenced + deferred under a deep queue (+ the F2b measurement)
@@ -384,7 +385,7 @@ venus)
     tst="$REPO_ROOT/build/warp-venus-test.log"
     ssh "$HOST" "${RPOLLS}bash $RREPO/tools/warp/boot-probe.sh vencontrol virtio-gpu-gl-pci egl-headless" |
         tee "$ctl" || true
-    ssh "$HOST" "${RPOLLS}bash $RREPO/tools/warp/boot-probe.sh venustest 'virtio-gpu-gl-pci,venus=on,blob=on,hostmem=256M' egl-headless" |
+    ssh "$HOST" "${RPOLLS}bash $RREPO/tools/warp/boot-probe.sh venustest 'virtio-gpu-gl-pci,venus=on,blob=on,hostmem=4G' egl-headless" |
         tee "$tst" || true
     # Absolute, not $0: REPO_ROOT is already resolved, and a relative $0 would
     # bind the recursion to the caller's cwd.
@@ -922,6 +923,15 @@ ring-xproc)
         echo "WARP-6 V-3b-2 XPROC GATE: UNVERIFIED (need WARP-RING-XPROC PASS + the scenario pass line)"
         exit 1
     fi
+    ;;
+window)
+    # Both sizes, or the pass says nothing: with one part the other program must be refused.
+    for w in 4G 256M; do
+        out="$REPO_ROOT/build/warp-window-$w.log"
+        ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=20 "$HOST" "cd $RREPO && ${RENV}WARP_WINDOW=$w expect tools/warp/warp-window.exp" | tee "$out" || true
+        grep -q "PASS: warp-window: with a window of $w" "$out" || { echo "WARP WINDOW GATE: UNVERIFIED ($w)"; exit 1; }
+    done
+    echo "WARP WINDOW GATE: VERIFIED"
     ;;
 handles)
     out="$REPO_ROOT/build/warp-handles.log"

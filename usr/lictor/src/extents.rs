@@ -1,4 +1,4 @@
-//! The free space of the device's host-visible window, as byte offsets. Host
+//! The free space of one part of the device's host-visible window (`window`), as byte offsets. Host
 //! objects come in every size up to `limits::CTX_HOSTMEM_MAX`, so a freed extent
 //! joins its neighbours: a window that holds nothing is one extent again,
 //! whatever it held before.
@@ -10,7 +10,7 @@ pub struct Extents {
     live: usize,
     len: u64,
 }
-fn pages(size: u64) -> Option<u64> { Some(size.checked_add(PAGE - 1)? & !(PAGE - 1)) }
+pub(crate) fn pages(size: u64) -> Option<u64> { Some(size.checked_add(PAGE - 1)? & !(PAGE - 1)) }
 impl Extents {
     pub fn new(len: u64) -> Self {
         let len = len & !(PAGE - 1);

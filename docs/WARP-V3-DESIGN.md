@@ -419,7 +419,7 @@ because the image cache lives in the kernel. F2 needs the SAME check tapestryd-s
   reclaim is immediate. Otherwise PARK the whole ring on a reaper list (tapestryd
   keeps its VA mapped to re-query; the G-3 fence-reaper's park-and-reap shape),
   freeing when the last client reference drops. Correct, and **bounded**: a
-  malicious client pins at most its program's share of the region, three quarters
+  malicious client pins at most its program's share of the region, 192 MiB
   (0.11.4), never the whole of it. This is `image.c`'s eviction
   check lifted to tapestryd -- which needs tapestryd to OBSERVE a kernel-computed
   count it cannot see today, via the `SYS_HOSTMEM_REFCOUNT` read-only syscall
@@ -497,7 +497,7 @@ because the image cache lives in the kernel. F2 needs the SAME check tapestryd-s
   matching the kernel Burrow's own lifetime -- the split is closed.
 - **I-37 / I-45**: an offset is never re-handed while a client maps its GPA, so no
   cross-context aliasing; the ring stays bounded to the ctx owner.
-- **I-32**: one program has at most three quarters of the region
+- **I-32**: one program has at most 192 MiB of the region, and three quarters of one under 256 MiB
   (`limits::window_share`), in all its contexts, and a parked extent counts until it is
   reclaimed, though its context is gone (`Objects::window_room`, 2026-12-28, S29-702).
   Until then lictor charged the context alone, so an extent parked past its context's end

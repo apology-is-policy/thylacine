@@ -974,6 +974,9 @@ a part that is full refuses cleanly.
 `present-to <surface> <bo>` (Warp-4) is how a GL client
 gets its result on screen: the ctx *consents* to displaying one of its
 BOs on one surface.
+Where in the window a client's places lie is Lictor's as well: each program has a part of a large one ([[sub-lictor]], S29-711). `warp-prove
+window`, run by `tools/warp-host.sh window`, asks for it from outside: eight places of a megabyte scattered by one program, and 120 MiB
+for another beside them.
 
 That consent is **pinned to `(slot, gen)`**, not to a slot. A surface
 slot is reusable, and a consent naming only the slot would re-arm itself
