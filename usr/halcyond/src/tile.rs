@@ -31,7 +31,7 @@ use crate::layout::{
     block_gap_between, caret_in_block, layout_block_in, paint_block, LaidBlock, LaidLine, Sheet,
     View,
 };
-use crate::menu::{run_rect, ObjRun};
+use crate::menu::run_rect;
 use crate::raster::{GlyphSource, FACE_BODY, FACE_MONO};
 use crate::transcript::{
     Block, Item, SpanMap, SpanTag, Transcript, DEFAULT_MAX_BLOCKS, DEFAULT_MAX_COST,
@@ -233,7 +233,7 @@ impl Tile {
     /// The obj runs on live-grid row `r`, keyed by their start column + 1
     /// (a row-unique u16, the grid's analogue of a block's obj index): the
     /// virtual trailing block's `runs_on_row`.
-    pub fn grid_runs(&self, r: usize) -> Vec<ObjRun> {
+    pub fn grid_runs(&self, r: usize) -> Vec<u16> {
         let row = self.grid.row(r);
         let mut runs = Vec::new();
         let mut c = 0;
@@ -241,16 +241,10 @@ impl Tile {
             match self.grid_tag(r, c) {
                 None => c += 1,
                 Some(t) => {
-                    let start = c;
-                    let mut text = String::new();
+                    runs.push((c as u16).saturating_add(1));
                     while c < row.len() && self.grid_tag(r, c) == Some(t) {
-                        text.push(row[c].ch);
                         c += 1;
                     }
-                    runs.push(ObjRun {
-                        obj: (start as u16).saturating_add(1),
-                        text,
-                    });
                 }
             }
         }
@@ -999,8 +993,7 @@ impl Tile {
                 let view = View::Rows(-y, view_end - y);
                 let lb = layout_block_in(b, lay_w, sheet, gs, Some(&self.media), view, row_in(b.id));
                 debug_assert_eq!(lb.height, hgt, "a frozen block's height is deterministic");
-                paint_mark(to.cart, &lb, y, w, sheet);
-                paint_bands(to.cart, &lb, y, w, sheet, bands, (b, b.id), mark);
+                paint_bands(to.cart, &lb, y, w, sheet, bands, (b, b.id));
                 paint_block(to, &lb, y, gs);
                 paint_run(to.cart, &lb, y, sheet, mark.filter(|m| m.block == b.id));
                 self.laid_last += 1;
@@ -1019,8 +1012,7 @@ impl Tile {
                 self.laid_last += 1;
                 self.laid_lines_last += open_lb.lines.len();
             }
-            paint_mark(to.cart, &open_lb, y, w, sheet);
-            paint_bands(to.cart, &open_lb, y, w, sheet, bands, (open, u64::MAX), mark);
+            paint_bands(to.cart, &open_lb, y, w, sheet, bands, (open, u64::MAX));
             paint_block(to, &open_lb, y, gs);
             paint_run(to.cart, &open_lb, y, sheet, m);
         }
@@ -1200,7 +1192,8 @@ pub const GRID_KEY: u64 = u64::MAX - 1;
 /// H-4d: a Normal-mode cursor position in a tile's transcript, as `render`
 /// paints it: the block (id, u64::MAX for the open block, or GRID_KEY), the
 /// row (an item, and a table row when the item is a table; the grid row
-/// under GRID_KEY), and the selected obj run on it, if any.
+/// under GRID_KEY), and the selected obj run on it, if any. With a run selected
+/// in a `pre`, the row is the line that has it (`menu::run_line`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Mark {
     pub block: u64,
@@ -1276,9 +1269,8 @@ fn paint_mark(cart: &mut Cartoon, lb: &LaidBlock, y: i32, w: usize, sheet: &Shee
 }
 
 /// The rows of `bands` in the block `b`, `key`, that the layout kept, banded as
-/// `paint_mark` bands the cursor's row -- which is left to it, so no row is
-/// banded twice.
-#[allow(clippy::too_many_arguments)]
+/// `paint_mark` bands the cursor's row; that one is among them, and without
+/// `bands` it is the only one.
 fn paint_bands(
     cart: &mut Cartoon,
     lb: &LaidBlock,
@@ -1287,9 +1279,8 @@ fn paint_bands(
     sheet: &Sheet,
     bands: Option<&Bands>,
     (b, key): (&Block, u64),
-    mark: Option<Mark>,
 ) {
-    let Some(bands) = bands else { return };
+    let Some(bands) = bands else { return paint_mark(cart, lb, y, w, sheet) };
     // The row a line belongs to: only a table's rows are told apart.
     let row_of = |l: &LaidLine| match b.items.get(l.src_item) {
         Some(Item::Table(_)) => (l.src_item, l.src_row),
@@ -1302,8 +1293,7 @@ fn paint_bands(
         while let Some(l) = lines.next_if(|l| row_of(l) == (item, row)) {
             end = l.y + l.h;
         }
-        let marked = mark.is_some_and(|m| (m.block, m.item, m.row) == (key, item, row));
-        if !marked && bands.has(key, item, row) {
+        if bands.has(key, item, row) {
             cart.ops.push(Op::Rect {
                 x: 0,
                 y: y + first.y,
@@ -3036,7 +3026,7 @@ mod tests {
         });
         let runs = t.grid_runs(0);
         assert_eq!(runs.len(), 1, "one run on the grid row: {:?}", runs);
-        assert_eq!((runs[0].obj, runs[0].text.as_str()), (1, "bin"));
+        assert_eq!(runs[0], 1);
         assert_eq!(t.grid_run(0, 1).map(|(c, n, _)| (c, n)), Some((0, 3)));
         assert_eq!(t.grid_run_obj(0, 1), Some(("path", "/bin")));
         assert_eq!(t.grid_hit(15, 3, 10, 20), Some((0, 1)), "col 1 of the run");
@@ -3067,9 +3057,8 @@ mod tests {
         };
         let runs = crate::menu::runs_on_row(&t.scrollback, fr);
         assert_eq!(runs.len(), 1, "the scrolled row keeps its run: {:?}", runs);
-        assert_eq!(runs[0].text, "bin");
         assert_eq!(
-            crate::menu::obj_of(&t.scrollback, usize::MAX, runs[0].obj),
+            crate::menu::obj_of(&t.scrollback, usize::MAX, runs[0]),
             Some(("path", "/bin")),
             "the obj was copied into the landing block"
         );
@@ -4117,7 +4106,7 @@ mod tests {
         let runs = crate::menu::runs_on_row(&t.scrollback, fr);
         assert_eq!(runs.len(), 1, "{:?}", runs);
         assert_eq!(
-            crate::menu::obj_of(&t.scrollback, usize::MAX, runs[0].obj),
+            crate::menu::obj_of(&t.scrollback, usize::MAX, runs[0]),
             Some(("path", "/bin"))
         );
     }

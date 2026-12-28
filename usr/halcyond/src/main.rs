@@ -31,7 +31,7 @@ use halcyond::layout::{
     Sheet,
 };
 use halcyond::chrome::Described;
-use halcyond::menu::{build_menu, hit_run, obj_of, run_rect, runs_on_row, step_run, tile_menu, workspace_menu, Action, Menu};
+use halcyond::menu::{build_menu, hit_run, obj_of, run_line, run_rect, runs_on_row, step_run, tile_menu, workspace_menu, Action, Menu};
 use halcyond::rail::{hints_from_chords, reset_plan, RailModel};
 use crate::chromeset::ChromeAction;
 use halcyond::raster::GlyphSource;
@@ -173,7 +173,8 @@ fn run_mark(
     if fr.block != bi {
         return None;
     }
-    run_rect(laid, fr.item, fr.row, obj)
+    let at = run_line(t, fr, obj);
+    run_rect(laid, at.item, at.row, obj)
 }
 
 /// H-3c: summon the verb menu for an obj at surface point (ax, ay) -- the
@@ -796,6 +797,7 @@ pub extern "C" fn rs_main() -> i64 {
             if mode == Mode::Normal {
                 if let Some(s) = sel.as_ref() {
                     if let Some(fr) = flat.get(&t, s.cursor) {
+                        let fr = s.obj.map_or(fr, |o| run_line(&t, fr, o));
                         let (rel, lh) = if fr.block == usize::MAX {
                             match laid_line_for(&open_laid, fr.item, fr.row) {
                                 Some((ly, lh)) => (open_rel + ly, lh),
@@ -1636,6 +1638,7 @@ pub extern "C" fn rs_main() -> i64 {
                                             flat.get(&t, s.cursor).map(|fr| (fr, s.obj))
                                         });
                                         if let Some((fr, Some(obj))) = at {
+                                            let fr = run_line(&t, fr, obj);
                                             let key = if fr.block == usize::MAX {
                                                 Some(u64::MAX)
                                             } else {
@@ -1689,7 +1692,7 @@ pub extern "C" fn rs_main() -> i64 {
                                         .and_then(|s| flat.get(&t, s.cursor).map(|fr| (fr, s.obj)));
                                     if let Some((fr, cur)) = at {
                                         let obj = cur
-                                            .or_else(|| runs_on_row(&t, fr).first().map(|r| r.obj));
+                                            .or_else(|| runs_on_row(&t, fr).first().copied());
                                         // Nothing to act on is said in test
                                         // builds: a silent no-op is not a
                                         // diagnosable outcome on a lever run.
@@ -1699,6 +1702,7 @@ pub extern "C" fn rs_main() -> i64 {
                                                  sel.as_ref().map_or(0, |s| s.cursor), flat.len(), fr.block, fr.item);
                                         }
                                         if let Some(obj) = obj {
+                                            let fr = run_line(&t, fr, obj);
                                             if let Some(s) = sel.as_mut() {
                                                 s.obj = Some(obj);
                                             }

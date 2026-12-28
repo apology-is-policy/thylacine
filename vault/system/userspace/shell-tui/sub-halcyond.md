@@ -1198,6 +1198,7 @@ on: a line's two lists at once (`leave`), its place in the list of lines when ha
 asks: when a guess was wrong, `render_selected` lays the open block a second time with the view it knows by then. `row` names a source row whose place is reported
 wherever it is (`LaidBlock.row`: the cursor's row drags the view by it) and whose lines stay whole (its underline and the verb menu's place
 are the union of a run's pieces); of a `pre`, one unit in a selection and as long as a block, the place alone.
+A selected object in a `pre` is asked for by the line it is on (`menu::run_line`): that line alone is banded, stays whole and drags the view.
 `Shapes` gives each item's frame and role one after the other, with the next one to look at, so no table of them is made; a table's cells are measured again where they
 are aligned. The heights of frozen blocks are a layout that keeps nothing.
 
@@ -1410,7 +1411,8 @@ specifies.
   latched exit code (a latch, not a queue; a refusal is display-only, retried
   next mark).
 - **Menu (H-3c, THE GATE)**: `menu` (rules) + `menuset` (surface): an obj run is
-  the cells of one flat row sharing one `Style.obj` index; the verb table
+  the cells of one flat row sharing one `Style.obj` index, which is all that
+  `runs_on_row` gives of it (a `pre` is one row with the runs of all its lines); the verb table
   (`beacon::verbs::parse` over `/lib/beacon/verbs`) expands a typed rule into a
   `Command` (rc-quoted ref) or an `Internal` action (`#...`, test-mode only).
   The list carries the resolved ref on the title row (anti-clickjack).

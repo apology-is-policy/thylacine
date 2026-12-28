@@ -26,7 +26,7 @@ use halcyond::downq::DownQueue;
 use halcyond::input::{map_key, normal_key, Mode, NormalAct};
 use halcyond::layout::{sheet_for, Sheet, View};
 use halcyond::menu::{
-    build_menu, hit_run, obj_of, run_rect, runs_on_row, step_run_with, Action, Menu, ObjRun,
+    build_menu, hit_run, obj_of, run_line, run_rect, runs_on_row, step_run_with, Action, Menu,
 };
 use halcyond::paneroute::Quiet;
 use halcyond::raster::GlyphSource;
@@ -585,6 +585,7 @@ impl SessionTile {
         }
         let s = self.sel.as_ref()?;
         let fr = self.flat.get(&self.tile.scrollback, s.cursor)?;
+        let fr = s.obj.map_or(fr, |o| run_line(&self.tile.scrollback, fr, o));
         Some(Mark {
             block: block_key(&self.tile.scrollback, fr)?,
             item: fr.item,
@@ -612,7 +613,7 @@ impl SessionTile {
 
     /// A row's obj runs: the transcript's for its rows, the cell spans' for
     /// a live-grid row.
-    fn runs_for(&self, fr: FlatRow) -> Vec<ObjRun> {
+    fn runs_for(&self, fr: FlatRow) -> Vec<u16> {
         if fr.block == GRID_BLOCK {
             self.tile.grid_runs(fr.item)
         } else {
@@ -814,7 +815,7 @@ impl SessionTile {
                         return None;
                     }
                 };
-                let obj = cur.or_else(|| self.runs_for(fr).first().map(|r| r.obj));
+                let obj = cur.or_else(|| self.runs_for(fr).first().copied());
                 let obj = match obj {
                     Some(o) => o,
                     None => {
@@ -872,9 +873,10 @@ impl SessionTile {
                         };
                         let by = key
                             .and_then(|k| self.tile.frame.iter().find(|f| f.0 == k).map(|f| f.1));
+                        let at = run_line(&self.tile.scrollback, fr, obj);
                         let rect = self
-                            .lay(fr.block, sheet, gs, View::NONE, Some((fr.item, fr.row)))
-                            .and_then(|l| run_rect(&l, fr.item, fr.row, obj));
+                            .lay(fr.block, sheet, gs, View::NONE, Some((at.item, at.row)))
+                            .and_then(|l| run_rect(&l, at.item, at.row, obj));
                         let o = obj_of(&self.tile.scrollback, fr.block, obj)
                             .map(|(t, r)| (String::from(t), String::from(r)));
                         match (by, rect, o) {
