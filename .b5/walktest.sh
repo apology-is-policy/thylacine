@@ -600,9 +600,9 @@ STEPS
 run says-blob --taken <<STEPS
 open=$web/taken.html?says#by=part&blobbed=1&$its => says: sent | web/taken.html?came# | - | 1/1
 STEPS
-# A website says that its page is another website's.
+# A website says that its page is another website's. The browser does not name that one, and it does not go on naming the page that was there.
 for w in part open; do run "says-$w-site" --taken <<STEPS
-open=$web/taken.html?says#by=$w&site=1&$its => says: sent | web/taken.html?came# | - | 1/1
+open=$web/taken.html?says#by=$w&site=1&$its => says: sent | about:blank | - | 1/1
 STEPS
 done
 # The same on its way to a page of its own, which comes then: as where it goes, where it is sent on to, and by one more word.
