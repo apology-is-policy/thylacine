@@ -9,6 +9,7 @@
 #include "test.h"
 
 #include "../../arch/arm64/mmu.h"
+#include "../../arch/arm64/pte.h"
 
 #include <thylacine/types.h>
 

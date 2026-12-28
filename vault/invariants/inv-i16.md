@@ -3,11 +3,11 @@ id: inv-i16
 type: inv
 title: "I-16 — the kernel base is randomized at boot, and never zero"
 number: I-16
-guards: [sub-kernel-kaslr, sub-kernel-boot-entry, sub-kernel-content]
+guards: [sub-kernel-kaslr, sub-kernel-boot-entry, sub-kernel-content, sub-kernel-dtb, sub-kernel-discovery]
 validated-by: [prose, gate-smp]
 strength: prose
 created: 2026-08-02
-updated: 2026-08-02
+updated: 2026-12-28
 ---
 ## Statement
 
@@ -72,11 +72,20 @@ all, refusing to serve until a source nobody else has observed has contributed.
 The second is the stronger of the two, and it is the reason a machine whose only
 entropy is the firmware seed reports itself *unready* rather than seeded.
 
+**The seed is wiped before a program can read it.** Everything above is worth
+nothing when the seed can be read, because the derivation is published. The
+device tree, which every program may read as `/hw`, held it until 2026-12-28.
+`dtb_wipe_seeds` ([[sub-kernel-dtb]]) takes it out of the parser's copy and of
+the firmware's blob, after the last reader and before the first program
+([[sub-kernel-boot-sequence]]).
+
 ## Validation
 
-Prose plus one registered test, which covers the avalanche property of the mixing
-function — the only pure function in the path. The slide choice itself, the
-never-zero clamp, and the relocation walk have no direct test.
+Prose plus registered tests. `kaslr.mix64_avalanche` covers the mixing function.
+`dtb.seeds_wiped` computes this boot's seed from the stack cookie, checks that it
+gives the slide, and looks for it in all that is left of the tree;
+`devhw.chosen_shows_no_seed` asks `/hw` for it as a program would. The never-zero
+clamp and the relocation walk have no direct test.
 
 The practical evidence is the banner: it prints the chosen base, the offset, and
 the seed source on every boot, so a zero offset or a degraded source is visible to

@@ -34,6 +34,7 @@ set(KERNEL_SRCS
     ../arch/arm64/start.S
     ../arch/arm64/uart.c
     ../arch/arm64/mmu.c
+    ../arch/arm64/directmap.c
     ../arch/arm64/kaslr.c
     ../arch/arm64/exception.c
     ../arch/arm64/fault.c
@@ -56,6 +57,8 @@ set(KERNEL_SRCS
     ../mm/buddy.c
     ../mm/magazines.c
     ../mm/phys.c
+    ../mm/rammap.c
+    ../mm/ramtree.c
     ../mm/slub.c
     territory.c
     clockwatch.c
@@ -365,6 +368,11 @@ if(THYLACINE_SANITIZE AND KERNEL_TESTS)
 endif()
 target_compile_definitions(thylacine.elf PRIVATE KERNEL_WINDOW_BITS=${KERNEL_WINDOW_BITS})
 target_link_options(thylacine.elf PRIVATE -Wl,--defsym=KERNEL_WINDOW_BITS=${KERNEL_WINDOW_BITS})
+
+# The tree is read with the MMU off, where memory is Device memory and a load that
+# is not aligned to its own size faults. Its cells are aligned to four bytes, and
+# without this clang joins the loads of two of them into one of eight.
+set_source_files_properties(../lib/dtb.c PROPERTIES COMPILE_OPTIONS -mstrict-align)
 
 # The in-kernel test suite is opt-in (ON by default). When ON, the test sources
 # join the link and KERNEL_TESTS is defined so kernel/main.c runs test_run_all()
