@@ -276,6 +276,8 @@ struct dev9p_priv {
     u32                       wb_len;       // staged byte count
     u64                       wb_off;       // run start offset
     u64                       wb_base;      // append anchor (valid iff wb_known)
+    u64                       wb_since;     // when the run's first byte came (valid iff wb_len)
+    bool                      wb_aging;     // the ager has queued a flush of it (12.7)
     // LARDER-DESIGN 12.6 (vote M23): the open's entry while it is the file's
     // one holder on this client, and its own Spoor for a leg's reference.
     struct dev9p_wb_reg       wb_reg;
@@ -314,6 +316,12 @@ u64 dev9p_co_budget_used(void);
 #define DEV9P_WB_CAP        (256u * 1024u)
 #define DEV9P_WB_STAGE_MAX  (32u * 1024u)
 #define DEV9P_WB_BUDGET     (8u * 1024u * 1024u)
+// How old a run may get (LARDER-DESIGN 12.7).
+#define DEV9P_WB_AGE_NS     1000000000ull
+
+// The ager's thread: sleeps while nothing is held, then has each run flushed a
+// second after its first byte.
+void dev9p_wb_ager_main(void);
 
 #ifdef KERNEL_TESTS
 // Diagnostics: bytes currently held by live staged-run buffers (the global
@@ -343,6 +351,11 @@ void dev9p_wb_test_job(struct p9_client *cl, u64 path, bool on);
 // registers beside it, so it can stand between two holders.
 void dev9p_wb_test_job_gen(struct p9_client *cl, u64 path, u64 gen, bool on);
 u32  dev9p_wb_test_purge(struct p9_client *cl);
+// One look of the ager's as if it were `now`: when the next is due, or 0. And the
+// moment the open's run began, 0 with none.
+u64  dev9p_wb_sweep_for_test(u64 now);
+u64  dev9p_wb_since_for_test(struct Spoor *c);
+bool dev9p_wb_ager_armed_for_test(void);
 // A hook run once, on the next leg that found a run held, between its look and
 // its flush, with no lock held; one run once on the next fsync of a plain file,
 // between its leg and its loss report; and a lost run recorded by hand (vote M27).

@@ -1,0 +1,22 @@
+{
+"ag_never_armed": [
+"kernel/dev9p.c",
+[
+[
+"        if (begins) wb_ager_arm();\n",
+""
+]
+],
+"p9_closer.an_old_run_lands"
+],
+"ag_marked_for_ever": [
+"kernel/dev9p.c",
+[
+[
+"    p->wb_aging = false;\n    spin_unlock(&p->wb_lock);\n    if (!gone)",
+"    spin_unlock(&p->wb_lock);\n    if (!gone)"
+]
+],
+"p9_closer.an_old_run_lands"
+]
+}

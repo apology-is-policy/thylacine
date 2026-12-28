@@ -328,4 +328,29 @@ void test_dtb_bootargs_whole_words(void) {
     TEST_ASSERT(!scan(line, n, ""), "an empty token matches nothing");
     TEST_ASSERT(!scan(NULL, 4, net) && !scan(line, n, NULL), "absent arguments match nothing");
     TEST_ASSERT(!scan("   \t ", 5, net) && !scan(line, 0, "a"), "blank or empty bootargs match nothing");
+
+    static const char ended[] = "x\nthylacine.serial-sak=1\r\n";
+    TEST_ASSERT(scan(ended, sizeof(ended) - 1, sak), "the end of a line is no part of the word before it");
+}
+
+// A number on the command line, by the rule that joey reads it by.
+void test_dtb_bootargs_number(void) {
+    static const char name[] = "commit-interval=";
+    static const struct { const char *line; bool is; u32 gives; } rows[] = {
+        { "commit-interval=0", true, 0 }, { "commit-interval=00", true, 0 }, { "a commit-interval=5 b", true, 5 },
+        { "a\tcommit-interval=86400\n", true, 86400 }, { "commit-interval=007", true, 7 },
+        { "commit-interval=86401", false, 0 }, { "commit-interval=99999999999999999999", false, 0 },
+        { "commit-interval=", false, 0 }, { "commit-interval= 0", false, 0 }, { "commit-interval=0x0", false, 0 },
+        { "commit-interval=0,", false, 0 }, { "commit-interval=-1", false, 0 }, { "commit-interval=+0", false, 0 },
+        { "commit-interval=0 commit-interval=0", false, 0 }, { "commit-interval=0 commit-interval=x", false, 0 },
+        { "x.commit-interval=0", false, 0 }, { "x.commit-interval=9 commit-interval=0", true, 0 },
+        { "commit-interval", false, 0 }, { "", false, 0 },
+    };
+    for (u32 i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        u32 len = 0, got = 77;
+        while (rows[i].line[len]) len++;
+        bool is = dtb_bootargs_scan_number((const u8 *)rows[i].line, len, name, 86401u, &got);
+        TEST_ASSERT(is == rows[i].is, rows[i].line);
+        TEST_EXPECT_EQ(got, is ? rows[i].gives : 77u, rows[i].line);
+    }
 }
