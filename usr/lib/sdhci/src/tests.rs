@@ -123,22 +123,49 @@ fn what_is_not_driven_is_refused_with_a_reason() {
     let third = { let mut m = model(); let _ = started(&mut m); m.seen.iter().position(|c| *c == 3).unwrap() + 1 };
     let mut m = model();
     m.plan = vec![(third, Fault::Says(0x8000))];
-    assert!(matches!(Card::start(&mut m, HOST_HZ, Slot::Mute, Pace::Best).err(), Some(Error::Card { index: 3, .. })));
+    assert!(matches!(Card::start(&mut m, HOST_HZ, Slot::Mute, Pace::Careful).err(), Some(Error::Card { index: 3, .. })));
     let mut m = model();
     m.reset_hangs = true;
     assert!(matches!(Card::start(&mut m, HOST_HZ, Slot::Mute, Pace::Best).err(), Some(Error::Controller(_))));
-    let mut m = model();
-    m.broken_line = true;
-    assert!(Card::start(&mut m, HOST_HZ, Slot::Mute, Pace::Best).is_err());
-    assert!(Card::start(&mut m, HOST_HZ, Slot::Mute, Pace::Careful).is_ok(), "one line is whole");
-    for (lies, word) in [((true, false), "four lines"), ((false, true), "High Speed")] {
+}
+
+#[test]
+fn a_card_that_is_no_good_at_its_best_is_taken_carefully() {
+    let held_back = |set: &dyn Fn(&mut Model)| {
         let mut m = model();
-        m.lies = lies;
-        match Card::start(&mut m, HOST_HZ, Slot::Mute, Pace::Best).err() {
-            Some(Error::Controller(why)) => assert!(why.contains(word), "{why}"),
+        set(&mut m);
+        let mut c = started(&mut m);
+        assert_eq!((c.pace(), c.sectors()), ((25_000_000, 1), SECTORS));
+        let data = bytes(3, 9 * S);
+        let mut back = vec![0; 9 * S];
+        c.write(7, &data).unwrap();
+        c.settle().unwrap();
+        c.read(7, &mut back).unwrap();
+        assert!(back == data);
+        c.held_back().expect("it says why")
+    };
+    for (lies, word) in [((true, false), "four lines"), ((false, true), "High Speed")] {
+        match held_back(&|m| m.lies = lies) {
+            Error::Controller(why) => assert!(why.contains(word), "{why}"),
             other => panic!("{word}: {other:?}"),
         }
     }
+    assert!(matches!(held_back(&|m| m.broken_line = true), Error::Command { index: 17, .. }));
+    // The same for a fault at any of the commands of a start, once.
+    let mut m = model();
+    assert_eq!(started(&mut m).held_back(), None);
+    let seen = m.seen.clone();
+    for (i, index) in seen.iter().enumerate().filter(|(_, index)| ![0, 8].contains(*index)) {
+        assert!(matches!(held_back(&|m| m.plan = vec![(i + 1, Fault::NoAnswer)]), Error::Command { index: at, .. } if at == *index), "CMD{index}, the command {}", i + 1);
+    }
+    // Asked to be careful it has nothing to fall back to, and a fault that stays ends both.
+    let mut m = model();
+    m.plan = vec![(3, Fault::NoAnswer)];
+    assert!(matches!(Card::start(&mut m, HOST_HZ, Slot::Mute, Pace::Careful).err(), Some(Error::Command { index: 55, .. })));
+    let mut m = model();
+    m.plan = (3..200).map(|n| (n, Fault::NoAnswer)).collect();
+    assert!(Card::start(&mut m, HOST_HZ, Slot::Mute, Pace::Best).is_err());
+    assert!(m.commands < 12, "{} commands", m.commands);
 }
 
 #[test]
@@ -174,8 +201,10 @@ fn a_protected_card_is_read_and_not_written() {
         let mut c = started(&mut m);
         assert!(c.read_only());
         c.read(5, &mut [0; S]).unwrap();
-        assert_eq!(c.write(5, &[1; S]), Err(Error::Argument));
-        assert_eq!(c.settle(), Ok(()), "nothing is lost that was refused");
+        assert_eq!(c.settle(), Ok(()));
+        let no = Err(Error::Unfit("the card takes no writes"));
+        assert_eq!(c.write(5, &[1; S]), no);
+        assert_eq!(c.settle(), no, "a write that did not come to the card is not covered by a flush");
     }
     assert!(!m.seen.contains(&24));
 }

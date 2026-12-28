@@ -63,7 +63,7 @@ the board's. **It has run over the made-up one alone so far.**
   disk out of the kernel's memory would live on when the card is gone.
 - **A Twrite is answered when the card has programmed the data.** The card's own cache stays off, so a
   Tfsync asks for the card's status. After a write or a flush that failed, every later
-  Tfsync fails until the machine starts anew.
+  Tfsync fails until the machine starts anew, also when the card just takes no writes.
 - **It dies once.** `restart = never`: whoever had the files keeps dead ones, and
   the machine says that it wants a restart
   ([[dec-2026-12-28-one-program-has-the-card]]).
@@ -74,6 +74,8 @@ the board's. **It has run over the made-up one alone so far.**
 400 kHz (this chip can hang at 100). It refuses what it does not drive with a sentence: a card of the first version, one of
 standard capacity, a locked one, one that does not run at 3.3 V. Then 25 MHz, and
 with `Pace::Best` four lines and High Speed, each only if the first sector then reads as before.
+A start at its best that fails on the way is done once more from the reset on, with one line at 25 MHz, and
+`held_back` keeps what went wrong for the console: a slow disk is better than none.
 There is no way to 1.8 V in it: a card that is switched stays there until its power goes, and the slot's
 power cannot be cut on this board.
 
@@ -177,7 +179,7 @@ beside a virtio disk is to be measured on QEMU (design, section 8).
 
 `tools/test-card.py` runs both crates' tests on the host: a controller and a card that
 are made up (`model.rs`), with each fault of the design's section 6 at each step.
-`--mutants` plants 167 faults in the driver and the server. The 15 newest have not been run yet.
+`--mutants` plants 174 faults in the driver and the server.
 
 ## Provenance
 (generated -- incoming `touched` backlinks, newest first; never hand-written)

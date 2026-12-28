@@ -183,7 +183,7 @@ struct Asked {
 pub enum Pace {
     /// One line at 25 MHz.
     Careful,
-    /// Four lines and 50 MHz, if the card has them.
+    /// Four lines and 50 MHz, if the card has them, and `Careful` when that fails on the way.
     Best,
 }
 
@@ -207,6 +207,7 @@ pub struct Card<R: Regs> {
     gone: bool,
     /// The first write or `settle` that failed.
     lost: Option<Error>,
+    held_back: Option<Error>,
 }
 
 impl<R: Regs> Card<R> {
@@ -217,14 +218,26 @@ impl<R: Regs> Card<R> {
         if !(SLOWEST..=FASTEST_INPUT).contains(&input_hz) {
             return Err(Error::Unfit("the controller's input clock cannot be right"));
         }
-        let mut c = Card { r, input_hz, hz: 0, control: 0, address: 0, sectors: 0, read_only: false, gone: false, lost: None };
-        c.controller(slot)?;
-        c.identify()?;
-        c.clock(25_000_000)?;
-        if pace == Pace::Best {
-            c.widen()?;
+        let mut c = Card { r, input_hz, hz: 0, control: 0, address: 0, sectors: 0, read_only: false, gone: false, lost: None, held_back: None };
+        match c.begin(slot, pace) {
+            Ok(()) => {}
+            Err(e @ (Error::Command { .. } | Error::Card { .. } | Error::Controller(_))) if pace == Pace::Best => {
+                c.begin(slot, Pace::Careful)?;
+                c.held_back = Some(e);
+            }
+            Err(e) => return Err(e),
         }
         Ok(c)
+    }
+
+    fn begin(&mut self, slot: Slot, pace: Pace) -> Result<(), Error> {
+        self.controller(slot)?;
+        self.identify()?;
+        self.clock(25_000_000)?;
+        if pace == Pace::Best {
+            self.widen()?;
+        }
+        Ok(())
     }
 
     pub fn sectors(&self) -> u64 {
@@ -243,6 +256,11 @@ impl<R: Regs> Card<R> {
     /// The card's clock, in Hz, and over how many lines.
     pub fn pace(&self) -> (u32, u32) {
         (self.hz, if self.control & FOUR_LINES != 0 { 4 } else { 1 })
+    }
+
+    /// What went wrong when it was taken as fast as it can be, if it is `Careful` for that.
+    pub fn held_back(&self) -> Option<Error> {
+        self.held_back
     }
 
     #[cfg(any(test, feature = "model"))]
@@ -264,7 +282,7 @@ impl<R: Regs> Card<R> {
     pub fn write(&mut self, at: u64, buf: &[u8]) -> Result<(), Error> {
         self.fits(at, buf.len())?;
         if self.read_only {
-            return Err(Error::Argument);
+            return Err(self.lose(Error::Unfit("the card takes no writes")));
         }
         for (i, part) in buf.chunks(MOST * SECTOR).enumerate() {
             let at = at + (i * MOST) as u64;
@@ -418,6 +436,7 @@ impl<R: Regs> Card<R> {
         if self.r.get(VERSION) >> 16 & 0xff < 2 {
             return Err(Error::Unfit("the controller is older than version 3 of the standard"));
         }
+        self.hz = 0;
         self.put(CLOCK, RESET_ALL);
         self.wait(CLOCK, RESET_ALL, 0, 100 * MS).map_err(|_| Error::Controller("it does not end its reset"))?;
         self.put(CONTROL, POWER_3V3);

@@ -128,6 +128,9 @@ impl Driver for CardServer {
         })?;
         let ((hz, lines), sectors) = (disks.card().pace(), disks.card().sectors());
         say(format_args!("a card of {} MiB at {} kHz over {lines} line(s)", sectors / 2048, hz / 1000));
+        if let Some(why) = disks.card().held_back() {
+            say(format_args!("it is held back for what went wrong with it at its best: {why}"));
+        }
         Ok(CardServer(disks))
     }
 

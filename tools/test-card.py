@@ -68,6 +68,12 @@ FAULTS = {
     "high_speed_for_one_side": (CARD, "                self.control |= HIGH_SPEED;\n", ""),
     "high_speed_untried": (CARD, '                self.reads_as(&before, "High Speed reads other bytes than 25 MHz")?;\n', ""),
     "the_first_sector_is_not_compared": (CARD, "if now != *before", "if false"),
+    "no_second_start": (CARD, "                c.begin(slot, Pace::Careful)?;\n", "                return Err(e);\n"),
+    "a_second_start_as_fast_as_the_first": (CARD, "c.begin(slot, Pace::Careful)?;", "c.begin(slot, Pace::Best)?;"),
+    "a_second_start_without_a_reason": (CARD, "                c.held_back = Some(e);\n", "                let _ = e;\n"),
+    "a_second_start_after_every_error": (CARD, "Err(e @ (Error::Command { .. } | Error::Card { .. } | Error::Controller(_))) if", "Err(e) if"),
+    "a_second_start_after_a_careful_one": (CARD, " if pace == Pace::Best => {\n                c.begin", " => {\n                c.begin"),
+    "the_second_start_writes_too_close": (CARD, "        self.hz = 0;\n", ""),
     # One command.
     "the_lines_are_not_waited_for": (CARD, WAIT, "if false {\n            let _ = self.reset_lines();\n"),
     "stuck_lines_stay": (CARD, WAIT, "if self.wait(PRESENT, busy, 0, 100 * MS).is_err() {\n"),
@@ -101,7 +107,8 @@ FAULTS = {
     "past_the_end": (CARD, "n > self.sectors - at", "n > self.sectors"),
     "far_past_the_end": (CARD, "at > self.sectors || ", ""),
     "half_a_sector": (CARD, "bytes % SECTOR != 0 || ", ""),
-    "a_protected_card_is_written": (CARD, "        if self.read_only {\n            return Err(Error::Argument);\n        }\n", ""),
+    "a_protected_card_is_written": (CARD, "        if self.read_only {\n            return Err(self.lose(Error::Unfit(\"the card takes no writes\")));\n        }\n", ""),
+    "a_refused_write_is_forgotten": (CARD, "return Err(self.lose(Error::Unfit(\"the card takes no writes\")));", "return Err(Error::Unfit(\"the card takes no writes\"));"),
     # What went wrong, and whose word it is.
     "the_wires_word_is_the_cards": (CARD, "if answer & CARD_ERRORS & !WIRE_ERRORS != 0)", "if answer & CARD_ERRORS != 0)"),
     "the_cards_word_is_the_wires": (CARD, "if answer & CARD_ERRORS & !WIRE_ERRORS != 0)", "if answer & !*answer != 0)"),
