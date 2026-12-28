@@ -43,9 +43,12 @@ table lists it as a trigger surface in its own right.
   `dsb ish` (F5) so a second CPU mapping the same PA through a
   different VA sees zeroes. No flag asks for memory that a device can reach:
   `KP_DMA` promised it, nobody read it, and it is gone (2026-12-28). Pages come
-  from anywhere below 16 GiB behind the first bank; a BCM2711's older masters
-  reach the first GiB alone, and the first driver of one needs an allocation
-  with a bound, from its node's `dma-ranges`.
+  from anywhere below 16 GiB behind the first bank. Where a board's devices do
+  not reach all of it, a driver's buffers do not come from here at all, but
+  from [[sub-kernel-devmem]].
+- `pages_set_aside(p, order)` — for pages that nobody may have again, since a
+  device could still write there: whoever paid for them pays no longer, and
+  they stay taken. They are not zeroed and never come back.
 - `alloc_pages_reclaiming(order, flags)` is the same for a caller that may have
   others' idle memory taken for it: when there is no such block the reclaim steps
   run, 512 pages asked at a time and 16 times at most, until there is one or they
@@ -152,6 +155,15 @@ the banks, what is held and not mapped, the places of the direct map's tables an
 free runs, or that the boot is refused. The real reader, map, table count and buddy have to say the
 same; the pages go back to the buddy in no order. 13 planted faults in the map, the buddy and the
 direct map, all seen.
+
+**The devices' region** (`ram_place_for_devices`, 2026-12-28). A bus that is on and has a `dma-ranges` that
+is not empty reaches a part of memory only ([[sub-kernel-dtb]]). Where there is one, 64 MiB on a multiple
+of 4 MiB are held that lie in one window of each such bus. The search starts at 0. Each bus moves the place on to the
+first one in its reach, then the map to the first free run; whenever somebody has moved it, all are asked
+again, and nobody moves it back, so it ends at the lowest place that suits all, or with no room.
+`phys_devices` has the answer: no such bus, a place, no room, or a tree that contradicts itself. The last
+two do not end the boot, which says so on a `ram:` line, and no driver gets a buffer
+([[sub-kernel-devmem]]). It is done before the direct map's tables and the frames get their place.
 
 **The frames** lie in the lowest free run that has room for them (`ram_place_frames`), one
 for each page from the first bank to the last page in use. Those of a hole or of a held

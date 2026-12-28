@@ -171,6 +171,10 @@ against what the ranges alone say, and no table where a block would do. In the g
 `directmap.is_the_map` asks the hardware's translation the same, and
 `directmap.image_is_alike_in_both` compares the image's two mappings page by page.
 
+The region for devices ([[sub-kernel-devmem]]) is in it as blocks of 2 MiB that are Normal and not cacheable
+(`PTE_KERN_RW_NC_BLOCK`), and a GiB that has a part of it is a table. It begins and ends at 4 MiB, so no
+block has both kinds, and it is there from the first table on: no leaf changes its attribute later.
+
 **The image's own mapping ends with the image.** The rest of its window was mapped as well,
 which gave memory of the allocator a second, writable address.
 

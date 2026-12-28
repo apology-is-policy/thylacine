@@ -33,7 +33,7 @@ with an object, the convention of `srv_domain_create`. An MMIO claim answers
 -T_E_INVAL for a bad, out-of-bound or RAM range, -T_E_BUSY for an overlap
 (the kernel's reserved ranges are claims), -T_E_NOSPC for a full table and
 -T_E_NOMEM for OOM. A DMA mint answers -T_E_INVAL for a size of 0 or past its
-envelope and -T_E_NOMEM when its struct or a block's pages fail. A PCI claim
+envelope and -T_E_NOMEM when its struct or a block's pages fail, or when the memory for devices is used up ([[sub-kernel-devmem]]). A PCI claim
 answers -T_E_NODEV for no such function, -T_E_BUSY for a claimed one,
 -T_E_NOSPC for a full claim table or a used-up BAR window, -T_E_NOMEM for OOM
 or a control mapping that fails, and -T_E_IO for a function that fails its
@@ -112,6 +112,18 @@ Buffers are zeroed on allocation, for two reasons that are stated separately: so
 driver bug cannot leak a previous user's bytes through descriptor padding, and so
 a client's first view of a shared surface cannot be another surface's stale
 pixels.
+
+Where a board keeps memory for its devices, a plain buffer comes from there
+(`dma_create_uncached`, [[sub-kernel-devmem]]) and the cursors of that region are the partition. It is one
+piece, not cacheable, in no account, and `kobj_dma_retainee` gives it no pages. A surface or a GPU's
+buffer stays ordinary memory, and the calls that tell an address tell none for it on such a board: a device that is sent
+there might not reach it.
+
+**Some buffers never go back to the allocator** (`aside`, 2026-12-28). `kobj_dma_create_for` marks a buffer when it is
+made: all of the region, and elsewhere those of a driver whose device the kernel cannot stop
+(`allowance_outlived`, [[sub-kernel-allowance]]). The last reference then sets the pages aside (`pages_set_aside`)
+and counts them under the maker's name. Every way out of a program ends in `kobj_dma_free_internal`, so
+there is one place for it. The mark is made at birth because at the end there may be no maker left to ask.
 
 **A bus function is claimed by identity, and delegates.** The claim table here
 holds bus/device/function triples rather than addresses; the register windows the
@@ -368,6 +380,8 @@ function is one-shot at driver startup.
   consumer elsewhere disambiguates them by test order, so adding a class as
   another boolean, or a buffer that is legitimately two classes, silently
   re-kinds it there.
+- `uncached` and `aside` are a plain buffer's alone. A piece of the region that reached
+  `dma_free_blocks` would put pages into the buddy that it never had.
 - The capability walk must stay bounded and must keep validating regions against
   the decoded size — it is the only device-controlled structure in the area.
 - The buffer allocator's rounding is computed by a **local copy** of the page-order

@@ -94,8 +94,11 @@ class Board:
         self.banks: list[tuple[int, int]] = []
         self.off: list[tuple[int, int]] = []        # memory whose node is not on
         at = self.base
+        if r.random() < 0.02:                       # a whole GiB among them, which one block maps
+            self.banks.append((at, 2 * GIB - at % GIB + r.randint(0, 3) * PAGE))
+            at += self.banks[0][1]
         for _ in range(r.randint(1, 5)):
-            size = 0 if r.random() < 0.1 else r.choice((r.randint(1, 64 * MIB), r.randint(1, 4 * PAGE), r.randint(8, 40) * MIB, r.randint(64, 220) * MIB))
+            size = 0 if r.random() < 0.1 else r.choice((r.randint(1, 64 * MIB), r.randint(1, 4 * PAGE), r.randint(8, 40) * MIB, r.randint(100, 300) * MIB))
             (self.banks if r.random() < 0.9 else self.off).append((at, size))
             at += size + r.choice((0, 0, r.randint(0, 3 * PAGE), r.randint(0, 64 * MIB), -min(size, 5000)))
         self.top = max([a + n for a, n in self.banks], default=self.base) + PAGE
@@ -117,7 +120,7 @@ class Board:
         self.at = self.image, self.image_end, self.tree, self.tree_size, REACH
         # What the devices of some buses reach: windows in the CPU's addresses.
         near = lambda: self.r.choice((0, self.base, self.base + self.r.randint(0, 64) * MIB))  # noqa: E731
-        self.buses = [[(near(), self.r.choice((GIB, 128 * MIB, 64 * MIB + PAGE, 48 * MIB, 0))) for _ in range(r.randint(1, 3))] for _ in range(r.choice((0, 0, 1, 2, 3)))]
+        self.buses = [[(near(), self.r.choice((2 * GIB, 2 * GIB, 2 * GIB, GIB, GIB, 128 * MIB, 68 * MIB, 48 * MIB, 0))) for _ in range(r.randint(1, 3))] for _ in range(r.choice((0, 0, 1, 2, 3)))]
 
     def spot(self, most: int) -> tuple[int, int]:
         at = self.r.randint(self.base, self.top)
@@ -235,7 +238,7 @@ def main() -> int:
     logs, mutants = hostc.arguments(__doc__)
     trees = logs / "trees"
     trees.mkdir()
-    boards, counts = [], {"taken": 0, "refused": 0, "without room": 0, "with memory for devices": 0, "without room for it": 0}
+    boards, counts = [], {"taken": 0, "refused": 0, "without room": 0, "with memory for devices": 0, "without room for it": 0, "with a whole GiB": 0}
     for i in range(BOARDS):
         board = Board(random.Random(SEED * 100003 + i))
         if board.top > 1 << 32:
@@ -246,6 +249,7 @@ def main() -> int:
         (trees / f"{i}.dtb").write_bytes(blob)
         boards.append((i, board.at, want))
         counts["refused" if want is None else "taken" if "free" in want else "without room"] += 1
+        counts["with a whole GiB"] += "free" in (want or ()) and any((a + GIB - 1) // GIB * GIB + GIB <= b for a, b in want["bank"])
         if want and board.placed is not None:
             counts["with memory for devices" if board.placed else "without room for it"] += 1
 
@@ -276,7 +280,7 @@ def main() -> int:
     if check(hostc.build(PROGRAM, MM["mm/rammap.c"], logs / "clean", *hostc.SANE, *objects, env=FAKES), logs / "true", print):
         print("FAIL")
         return 1
-    if min(counts["taken"], counts["refused"]) < 100 or min(counts["with memory for devices"], counts["without room for it"]) < 20:
+    if min(counts["taken"], counts["refused"]) < 100 or min(counts["with memory for devices"], counts["without room for it"]) < 40 or not counts["with a whole GiB"]:
         print(f"FAIL: there are too few of a kind: {counts}")
         return 1
     for name, faults in FAULTS.items() if mutants else ():

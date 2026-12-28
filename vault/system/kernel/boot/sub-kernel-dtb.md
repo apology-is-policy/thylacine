@@ -106,6 +106,13 @@ disabled CPUs too: the map holds their pages, and the start of the CPUs counts w
 addresses of one or two cells, both in one `/chosen` and once, or `BAD`; half a pair is not
 "no file system". [[sub-kernel-mm-phys]] makes the map of memory from all of this.
 
+**What a device reaches** (2026-12-28). `dtb_next_dma_bus` gives the buses that are on and have a `dma-ranges` with
+something in it, and `dtb_dma_window` the pieces of the CPU's addresses that the devices of one reach. The way up is the one that
+`ranges` takes, with two differences, both Linux's: a bus that says nothing passes an address on as it is, and an
+empty property does so between unlike widths too. The devices' own address is passed over, so a PCI
+bridge's three cells are no obstacle. A piece of no size is `OK` with size 0, so that the ones
+behind it are not lost. [[sub-kernel-mm-phys]] is the only caller.
+
 **The console that firmware names.** `dtb_stdout` follows `/chosen/stdout-path` to its node: a path, or
 the name of an alias, up to the colon. A step of the path without its unit address fits the only
 child that has the name before its `@`, and none when there are two. A property that is there

@@ -600,6 +600,15 @@ impl crate::poll::AsFd for Irq {
 /// caller's responsibility because their placement depends on the
 /// device's ordering semantics.
 ///
+/// On a board whose devices do not reach all of its memory the buffer comes
+/// from a part that is kept for them, and then:
+/// - it is not cacheable, so exclusive and atomic instructions have no defined
+///   effect in it: no `core::sync::atomic` type may lie there;
+/// - its pages go to nobody again before the machine starts anew, also after
+///   this value is dropped, so make a buffer once and keep it;
+/// - `paddr` is the CPU's address. A device behind a bus with `dma-ranges` is
+///   told another one, which the driver works out from that property.
+///
 /// Non-transferable per invariant I-5.
 pub struct Dma {
     #[allow(dead_code)] // Drop fires on the handle.
@@ -612,7 +621,9 @@ pub struct Dma {
 impl Dma {
     /// Allocate a contiguous DMA buffer of `size` bytes (rounded up to
     /// the next 4-KiB boundary; max 1 MiB at v1.0) and install user-VA
-    /// mappings at `vaddr`.
+    /// mappings at `vaddr`. Where devices have a part of the memory to
+    /// themselves, exactly 4 MiB are to be had as well, by a driver whose
+    /// allowance is as large.
     ///
     /// `vaddr` must be 4-KiB aligned; `prot` must be non-zero R / R+W
     /// (no EXEC, no W-without-R).
@@ -684,7 +695,7 @@ impl Dma {
 
     /// Byte-level read view.
     ///
-    /// DEVICE-ALIASING CAVEAT: the DMA region is Normal-WB memory the device
+    /// DEVICE-ALIASING CAVEAT: the DMA region is Normal memory the device
     /// writes concurrently. A `&[u8]` asserts the bytes are immutable for the
     /// borrow, so do NOT hold the returned slice across a window in which the
     /// device may DMA-write -- the compiler may cache/hoist a load and return

@@ -180,7 +180,7 @@ pages 524288
     none = BARE.replace("devices: no room\n", "")
     out |= {
         "cm4-no-bus-is-limited": (*cm4((f"dma-ranges = {soc}", ""), (sd, "dma-ranges;")), none),
-        "cm4-the-limited-one-is-off": (*cm4((f"dma-ranges = {soc}", f'dma-ranges = {window(1 << 30, 1 << 30)}; status = "disabled";'), (sd, "")), none),
+        "cm4-the-limited-one-is-off": (*cm4((f"dma-ranges = {soc}", ""), (sd, ""), ("\treserved-memory {", '\tbus { #address-cells = <1>; #size-cells = <1>; status = "disabled"; dma-ranges = <0x0 0x0 0x0 0x1000>; };\n\treserved-memory {')), none),
         "cm4-reach-above": (*cm4((soc, window(1 << 30, 1 << 30) + ";")), above),
         "cm4-reach-of-48-mib-and-more": (*cm4((soc, f"{window(0x5400000, 0x3000000)}, {window(1 << 30, 1 << 30, 0x40000000)};")), above),
         "cm4-reach-in-no-order": (*cm4((soc, f"{window(1 << 30, 1 << 30)}, {window(0x10000000, 0x10000000, 0x40000000)};")), at(0x10000000)),

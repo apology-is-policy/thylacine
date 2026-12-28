@@ -228,6 +228,10 @@ deliberately no bare skip call:
   passing boot. The dlopen prover is keyed on `lib/libc.so`: an image built
   without the LLVM fork has neither. A binary too large for its buffer fails
   in every image.
+- `test_paid_buffer(size)` is a DMA buffer that an account pays for, on every board: a driver's, or a surface
+  where a driver's comes from the devices' own memory and costs nobody anything ([[sub-kernel-devmem]]).
+  `test_paid_buffer_maps` maps it, since a surface's address is not told there. A test of who pays asks these;
+  one that asked a plain buffer dropped a reference it no longer had, on the first board with such memory.
 - `test_requires(present, token, nth, exact, absent)` names what a test needs
   from the machine by the bootargs word the launcher adds once per instance it
   attached ([[sub-substrate-machine]]): `thylacine.virtio-<kind>` per

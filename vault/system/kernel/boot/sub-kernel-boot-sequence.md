@@ -474,7 +474,8 @@ line that says who lies where and why that cannot be, then `EXTINCTION: this boa
 memory cannot be laid out`. The `uart:` line has the console's high address, or says why there is
 none, and `early:` how long each part of that time took. The `mem:` line gives all RAM and the first bank's address, as
 before for a board with one; with more, a `bank:` line each follows, and one more line when
-not all of it is used.
+not all of it is used. A `ram:` line says where the memory for the buffers of devices lies, or that there is none and
+why, on a board whose devices do not reach everything ([[sub-kernel-devmem]]).
 
 **Fault variant append (2026-12-28).** `seeds_left` has the wipe of the seeds
 find no tree that was read, so it says that nothing was wiped. The boot must stop there, again with

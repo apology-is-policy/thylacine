@@ -312,7 +312,8 @@ register and written to memory only after the clear.
   that is off, unknown or missing, an interrupt controller whose frames have no place or are another CPU's, messages on the
   console's line, controllers and slots that the tree puts over memory, CPUs in another
   order, off, or with no way to be started. Two of its
-  boards are QEMU's Raspberry Pi 4 with the uConsole's own tree. The clean lines that a board's loader leaves behind are not
+  boards are QEMU's Raspberry Pi 4 with the uConsole's own tree. On four more the tree says what devices reach: a part, only the end, too
+little, and something that cannot be. The clean lines that a board's loader leaves behind are not
   among them: no emulator has a cache.
 
 ## Caveats

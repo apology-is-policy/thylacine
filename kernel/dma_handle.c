@@ -32,6 +32,11 @@
 // 2048 pages resolved to 0. Both now derive the stride from skein_stride,
 // which is what actually makes them one decision.
 //
+// Where a board keeps memory for its devices (mm/devmem.h), a PLAIN buffer comes from
+// there and not from the buddy: each piece is given out once, which is the claim layer of
+// that region. What a device may still go to (`aside`) is given to nobody again, wherever
+// it came from; kobj_dma_free_internal is the one place where every way out ends.
+//
 // PA stability: once set in kobj_dma_create, blk[] and nblk are read-only.
 // No code path mutates them; the structural property pins
 // specs/SPEC-TO-CODE.md's "PA stable across handle lifetime" commitment

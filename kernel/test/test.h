@@ -297,6 +297,12 @@ void test_proc_adopt(struct Proc *p, struct MemoryAccount *a);
 bool test_proc_own_account(struct Proc *p);
 // The pages that the claims on p's account cost.
 u64 test_proc_retains(struct Proc *p);
+// A buffer that somebody pays for: a driver's, or a surface where the devices of a board have memory of
+// their own, for a driver's costs nobody anything there (mm/devmem.h). Nor is anybody told a surface's
+// address there, so that `maps` says whether SYS_DMA_MAP did it.
+struct KObj_DMA;
+struct KObj_DMA *test_paid_buffer(u64 size);
+bool test_paid_buffer_maps(struct Proc *p, s64 h, u64 at, u32 prot);
 
 // Everything the retention claims have out, and the refunds nobody had paid for. The suite
 // runs alone, so what differs across one test is that test's. An account costs the root a

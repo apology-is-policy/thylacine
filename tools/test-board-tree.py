@@ -1299,7 +1299,7 @@ FAULTS: dict[str, tuple[str, ...]] = {
     "window_start_alone": ("host = there + (addr - child);", "host = there;"),
     "one_bus_alone": ("bus = parent; ac = pac; sc = psc;", "break;"),
     "widths_stay": ("bus = parent; ac = pac; sc = psc;", "bus = parent; ac = pac; (void)psc;"),
-    "unlike_identity": ("} else if (ac != pac || sc != psc) {", "} else if (false) {"),
+    "unlike_identity": ("} else if (!dma && (ac != pac || sc != psc)) {", "} else if (false) {"),
     # Which nodes.
     "disabled_parent": ("if (node == DTB_NODE_ROOT) return state;", "return state;"),
     "two_states": ("if (status < 0 || (status == 1 && ", "if ((status == 1 && "),

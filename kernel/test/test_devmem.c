@@ -54,6 +54,15 @@ static u64 user_pte(const struct Proc *p, u64 va) {
     }
 }
 
+struct KObj_DMA *test_paid_buffer(u64 size) {
+    return devmem_rules() ? kobj_dma_create_weave(size, NULL) : kobj_dma_create(size, NULL);
+}
+
+bool test_paid_buffer_maps(struct Proc *p, s64 h, u64 at, u32 prot) {
+    const s64 rc = sys_dma_map_for_proc(p, (u64)h, at, prot);
+    return devmem_rules() ? rc == SYS_DMA_MAP_PA_SCATTERED : rc >= 0;
+}
+
 // Made up, so on every board.
 void test_devmem_small_from_below_frames_from_above(void) {
     struct devmem d;
