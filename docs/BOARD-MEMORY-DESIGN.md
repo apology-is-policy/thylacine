@@ -583,24 +583,32 @@ Two things that QEMU's machine never asked, and both have to stand before the fi
 - Not chosen: a bound for each device in its allowance. It is finer, but it changes a structure that programs are built
   against, and it helps only somebody who needs more than the first GiB has.
 
+- **A frame of the panel is one piece** (1280 x 480 x 4 bytes, 2.4 MB) and larger than the 1 MiB that a plain buffer may have,
+  while the kinds that may be larger come in pieces of 2 MiB (Astra, 1018). The lower zone has such blocks; which call gives
+  one out is open.
+
 **Half two: a device whose driver has died.** Before a dead driver's pages are used again, the kernel stops its device: a virtio
 slot by its status register, a PCI function by its right to write memory (`kernel/proc.c`, `quiesce_fd_devices`). **It knows no
 other kind.** An armed USB or SD controller of the board goes on, and writes into pages that are somebody else's by then. Nothing
 reaches this today, for no such driver exists; the first one does.
 
-- **Who**: a driver that claims registers which are neither a virtio slot nor a PCI function's.
-- **What**: its buffers never go back to everybody. They are put on a shelf with the name of the device, which is the first page
-  of the registers that the claim covers, and only a buffer for the same device is served from there, zeroed again. What a stray
-  write can still hit is then the same device's own next driver, which resets the device before it trusts anything.
-- **What it costs**: at most what the drivers of that device ever held at one time.
-- **When a shelf is emptied**: when the kernel can stop that kind of device. A table of kinds with a stop of their own (one
-  register, bounded) can grow with the board; an unknown kind is safe without an entry.
-- **A mailbox is the hard case**: a request that ran into its timeout is answered later. The driver keeps its one buffer for
-  good; if it dies, the shelf does.
+**The rule: what may still be written to is never given out again.**
 
-**Asked of Astra:**
+- A buffer is marked when it is made: *the kernel can stop every device that its maker may drive*, or not. It can when the maker's
+  allowance names something and all of it is virtio slots and PCI functions. It cannot when there is one other window among
+  them, and also when the allowance has buffers and no registers at all: then somebody else's device writes there, as for a
+  request that goes to the firmware through another program.
+- A driver that lives and gives a buffer back says that it is done with it. That is its word, as today.
+- **When the maker dies, by its own exit too, its buffers of the second sort are set aside** once their last user is gone. They go
+  neither to the allocator nor to the next driver of that device: an answer that comes late, or an engine that follows an old
+  descriptor, would hit new contents at an old address (Astra, 1018). My first draft gave them to the next driver.
+- **It is counted, said, and bounded.** A line on the console names the program and the size, the sum can be read, and beyond an
+  eighth of the lower zone no buffer of that sort is made any more: the board then wants a restart, and says so. A driver
+  that dies costs what it held, some megabytes at the most, of 948 MiB.
+- **Pages come back** only when the kernel itself can stop that device: a table of kinds, each with a bounded stop that the
+  hardware confirms. It can grow entry by entry, from evidence; a kind that is not in it is safe.
 
-1. Which devices write memory by themselves, how much at most (frames of the panel, USB, SD), and does one need more than
-   the first GiB together with the others?
-2. Does any driver claim the registers of two devices, or none and only a buffer?
-3. Which of them has one bounded register write after which it surely writes nothing any more?
+What a driver's name for its device would be was a question of the first draft. This rule needs none: not the first page of
+the registers (the panel has three windows, the mailbox's page is shared by two users), and not a new field.
+
+**Asked of Astra:** 1. How much each device holds at most. 2. Which of them has a bounded stop that it confirms.
