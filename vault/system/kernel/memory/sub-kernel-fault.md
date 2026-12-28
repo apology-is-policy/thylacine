@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md", "docs/EXEC-LOAD-DESIGN.md"]
 created: 2026-08-03
-updated: 2026-12-25
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -69,6 +69,12 @@ boot-CPU idle stack, current thread's kstack — four distinct messages, because
 wild stack pointer landing in the wrong guard reads as an overflow of a stack
 that provably could not have overflowed, and that ambiguity cost a debugging
 session.
+
+*A low address has a kernel name only while the first map stands* (`in_first_map`, 2026-12-28).
+Until the last CPU is up the image is mapped at its own place in memory too, and a fault there is
+the guard's or the image's. Later such an address is a program's or a NULL with an offset; on a
+board with memory from 0 on the image lies at 0x80000, where these fall, and they were called a
+stack overflow or a W^X violation. `fault.low_addresses_are_not_the_kernels` holds it.
 
 *A wild CPU index is clamped to 0 rather than skipped*, so the guard stays live
 under exactly the corruption it exists for instead of disabling itself.

@@ -30,7 +30,6 @@
 #include <thylacine/visibility.h>
 
 #include "../arch/arm64/uart.h"
-#include "../arch/arm64/mmu.h"
 #include "../arch/arm64/mmio.h"
 #include "../arch/arm64/gic_msi.h"
 #include "../arch/arm64/timer.h"
@@ -63,7 +62,7 @@ struct pci_backing {
     struct virtio_pci_dev *device; // immutable after init
     u64 pa[PCI_BAR_COUNT], size[PCI_BAR_COUNT];
     bool is64[PCI_BAR_COUNT];
-    void *table, *common;
+    volatile void *table, *common;
     u64 table_pa, table_size, common_pa;
     struct gic_msi_route routes[PCI_MSIX_VECTOR_MAX];
     bool routed[PCI_MSIX_VECTOR_MAX], retiring[PCI_MSIX_VECTOR_MAX];
@@ -508,19 +507,19 @@ u32 kobj_pci_map_windows(const struct KObj_PCI *k,
 
 // Kernel mappings belong to immutable hardware backing, not a capability
 // incarnation. Stable BAR placement bounds the permanent vmalloc footprint.
-// 0, or the cause: -T_E_IO for a capability geometry the backing cannot take,
-// -T_E_NOMEM for a mapping that fails.
-static int pci_map_control(struct KObj_PCI *k) {
+// Neither block need begin a page. False for a capability geometry that the
+// backing cannot take, or a place where no device's registers are.
+static bool pci_map_control(struct KObj_PCI *k) {
     struct pci_backing *b = pci_backing(k);
-    if (!b) return -T_E_IO;
+    if (!b) return false;
     struct pci_region *common = &k->regions[VIRTIO_PCI_CAP_COMMON_CFG - 1];
     if (common->present && common->length >= 56) {
         u64 pa = k->bars[common->bar].pa + common->offset;
-        if (pa & 7u) return -T_E_IO; // common queue addresses require 64-bit alignment
-        if (b->common && b->common_pa != pa) return -T_E_IO;
+        if (pa & 7u) return false; // common queue addresses require 64-bit alignment
+        if (b->common && b->common_pa != pa) return false;
         if (!b->common) {
-            b->common = mmu_map_mmio(pa, 56);
-            if (!b->common) return -T_E_NOMEM;
+            b->common = kobj_mmio_map_kernel(pa, 56);
+            if (!b->common) return false;
             b->common_pa = pa;
         }
         k->common_cfg = b->common;
@@ -528,15 +527,15 @@ static int pci_map_control(struct KObj_PCI *k) {
     if (k->msix.cap_offset) {
         u64 pa = k->bars[k->msix.table_bar].pa + k->msix.table_offset;
         u64 size = (u64)k->msix.entries * 16;
-        if (b->table && (b->table_pa != pa || b->table_size != size)) return -T_E_IO;
+        if (b->table && (b->table_pa != pa || b->table_size != size)) return false;
         if (!b->table) {
-            b->table = mmu_map_mmio(pa, (size_t)size);
-            if (!b->table) return -T_E_NOMEM;
+            b->table = kobj_mmio_map_kernel(pa, size);
+            if (!b->table) return false;
             b->table_pa = pa; b->table_size = size;
         }
         k->msix_table = b->table;
     }
-    return 0;
+    return true;
 }
 // No spinlock across reset completion. Caller first masks function delivery and
 // clears bus mastering, while keeping MEM decoding for the status readback.
@@ -909,8 +908,7 @@ struct KObj_PCI *kobj_pci_claim(u32 virtio_device_id, u32 nth, int *err) {
     int e = pci_assign_bars(k, d);
     if (e < 0) { kobj_pci_unref(k); return pci_refuse(err, e); }
     if (pci_walk_caps(k, d) < 0) { kobj_pci_unref(k); return pci_refuse(err, -T_E_IO); }
-    e = pci_map_control(k);
-    if (e < 0) { kobj_pci_unref(k); return pci_refuse(err, e); }
+    if (!pci_map_control(k)) { kobj_pci_unref(k); return pci_refuse(err, -T_E_IO); }
 
     // POLLED by default: routing pages remain protected, MSI-X disabled and
     // function INTx disabled until a PCI endpoint is explicitly armed.

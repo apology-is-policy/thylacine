@@ -14,6 +14,8 @@
 #include "test.h"
 
 #include "../../arch/arm64/fault.h"
+#include "../../arch/arm64/kaslr.h"
+#include "../../arch/arm64/sections.h"
 
 #include <thylacine/types.h>
 
@@ -122,4 +124,14 @@ void test_fault_decode_access_flag(void) {
     TEST_ASSERT(!fi.is_translation, "FSC=0x0A → !translation");
     TEST_ASSERT(!fi.is_permission,  "FSC=0x0A → !permission");
     TEST_EXPECT_EQ(fi.fault_level, 2u, "fault_level == 2");
+}
+
+// With the first map gone no low address is the kernel's. On a board with memory from 0 on the
+// image lies where programs do, and a stray pointer of theirs has to keep its own name.
+void test_fault_low_addresses_are_not_the_kernels(void) {
+    const u64 guard = (u64)(uintptr_t)_boot_stack_guard, text = (u64)(uintptr_t)_kernel_start;
+    const u64 low = kaslr_kernel_pa_start();
+    TEST_ASSERT(stack_guard_overflow_msg(guard) != NULL && addr_is_kernel_image(text), "control: the kernel's own have their names");
+    TEST_ASSERT(stack_guard_overflow_msg(low + (guard - text)) == NULL, "the guard's place in memory is said to be the guard");
+    TEST_ASSERT(!addr_is_kernel_image(low), "the image's place in memory is said to be the image");
 }

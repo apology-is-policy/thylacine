@@ -4,14 +4,14 @@
 // surface. The implementation lives in kernel/random.c: a ChaCha20
 // forward-secure CSPRNG (the arc4random construction) seeded from a
 // mixed entropy pool (DTB boot seed + CNTPCT jitter + RNDR-when-present
-// + a kernel virtio-rng pull). The Plan 9 /dev/random Dev surface is a
-// thin wrapper over this API. Lazarus W3 (PORTABILITY.md §6) replaced
-// the RNDR-only baseline so the same path runs on RNDR-less targets.
+// + a pull from a virtio-rng or from the BCM2711's generator). The
+// Plan 9 /dev/random Dev surface is a thin wrapper over this API.
+// Lazarus W3 (PORTABILITY.md §6) replaced the RNDR-only baseline so the same path runs on RNDR-less targets.
 //
 // Invariants:
 //   - kern_random_seeded() is the readiness signal: false until an
-//     unobserved strong source has ever contributed (RNDR, or a
-//     virtio-rng pull), monotonic true thereafter. The DTB boot seed and
+//     unobserved strong source has ever contributed (RNDR, or a pull
+//     from a device), monotonic true thereafter. The DTB boot seed and
 //     CNTPCT are mixed in but never flip it (KASLR consumes and partly
 //     discloses the DTB seed). While false, kern_random_bytes returns -1
 //     (fail closed) and SYS_GETRANDOM refuses -- the same contract the
@@ -41,8 +41,8 @@
 long kern_random_bytes(void *out, long len);
 
 // Is the kernel CSPRNG ready to deliver bytes? Returns true iff an
-// unobserved strong source has ever seeded the pool (RNDR, or a virtio-rng
-// pull); monotonic. kern_random_bytes returns -1 while false.
+// unobserved strong source has ever seeded the pool (RNDR, or a pull from a
+// device); monotonic. kern_random_bytes returns -1 while false.
 bool kern_random_seeded(void);
 
 #ifdef KERNEL_TESTS
@@ -50,13 +50,22 @@ bool kern_random_seeded(void);
 bool kern_random_rndr_available(void);
 #endif // KERNEL_TESTS
 
-// Pull strong entropy from the kernel virtio-rng device and re-key the
+// Pull strong entropy from the devices that this machine has and re-key the
 // CSPRNG. Called once at boot (after virtio_init, from kernel/main.c) and
-// on the reseed cadence. Returns the number of virtio-rng bytes obtained
-// (0 if no RNG device is present -- the CSPRNG keeps its prior seed).
-size_t random_seed_from_virtio(void);
+// on the reseed cadence. Says how many bytes each gave: 0 from one that is
+// not there or gave nothing (without any, the CSPRNG keeps its prior seed), and whether any
+// strong source did, RNDR included.
+struct random_pulls { size_t virtio, rng200; bool strong; };
+struct random_pulls random_seed_from_devices(void);
 
 #ifdef KERNEL_TESTS
+// Words of the BCM2711's generator, as a reseed of a running system pulls them.
+bool kern_random_rng200_words(u32 *out, u32 words);
+// The strong sources of a reseed give nothing while this is on; the next read reseeds; how
+// often the kernel has said that a reseed failed.
+void kern_random_strong_off(bool off);
+void kern_random_reseed_due(void);
+u32 kern_random_reseed_lines(void);
 // True iff a virtio-rng pull has ever contributed entropy to the pool.
 bool kern_random_virtio_contributed(void);
 #endif // KERNEL_TESTS

@@ -145,8 +145,8 @@ struct KObj_PCI {
     bool revoked;        // terminal owner-death quiescence, under cfg_lock
     bool irq_faulted;    // terminal IRQ configuration failure, under cfg_lock
     bool reset_complete; // terminal virtio reset completed, under cfg_lock
-    void *common_cfg;    // cached kernel mapping of validated common registers
-    void *msix_table;    // cached kernel-only routing table mapping
+    volatile void *common_cfg;    // cached kernel mapping of validated common registers
+    volatile void *msix_table;    // cached kernel-only routing table mapping
 
     u8  bus;
     u8  dev;
