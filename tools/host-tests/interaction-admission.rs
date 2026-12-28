@@ -179,6 +179,11 @@ impl Layout {
     fn get(&self, n: usize) -> Option<&Node> {
         (n == 0).then_some(&self.node)
     }
+    fn focus(&mut self, slot: usize) -> bool {
+        self.focused = Some(slot);
+        self.epoch += 1;
+        true
+    }
     fn focused_surface(&self) -> Option<usize> {
         self.focused
     }
@@ -617,6 +622,21 @@ fn an_owner_ends_with_its_last_tile_and_with_its_session() {
     assert!(!check(&mut c, r));
 }
 #[test]
+fn a_focus_that_the_layout_moves_itself_and_gives_back_is_told() {
+    use interaction_events::Body;
+    let (mut c, r) = owners();
+    c.ordered_install(3).unwrap();
+    c.ordered_pop(3).unwrap();
+    focus(&mut c, Some(1));
+    c.interaction_request(3, r).unwrap();
+    c.refocus(3);
+    let epoch = c.layout.epoch;
+    c.refocus(1);
+    c.interaction_sweep();
+    assert_eq!(heard(&mut c), Some(Body::FocusLost { leaf: 0, binding: r.binding, epoch }));
+    assert_eq!(check(&mut c, r), true, "it has the focus again");
+}
+#[test]
 fn an_owner_loses_the_focus_when_the_last_of_its_tiles_does() {
     use interaction_events::Body;
     let (mut c, r) = owners();
@@ -629,8 +649,8 @@ fn an_owner_loses_the_focus_when_the_last_of_its_tiles_does() {
     let lost = |epoch| Body::FocusLost { leaf: 0, binding: r.binding, epoch };
     focus(&mut c, Some(3));
     let away = c.layout.epoch;
-    focus(&mut c, None);
     assert_eq!(heard(&mut c), Some(lost(away)));
+    focus(&mut c, None);
     assert_eq!(c.ordered_pop(3), Ok(None), "once");
     // Its tile closes under it: the surface is gone before the focus is looked at.
     focus(&mut c, Some(1));

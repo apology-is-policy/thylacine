@@ -79,6 +79,7 @@ for name,old,new,selected in [
  ('owner-stale-focus','.unwrap().focused = has;','.unwrap().focused |= has;','an_owner_loses_the_focus_when_the_last_of_its_tiles_does'),
  ('terminal-focus','if core::mem::replace(&mut b.focused, has) && !has {','if false {','ordered_producer_replays_decision_without_repeating_kernel_authority'),
  ('terminal-unfocused','focused: self.layout.focused_surface() == Some(surface),','focused: false,','ordered_producer_replays_decision_without_repeating_kernel_authority'),
+ ('silent-refocus','self.layout.focus(slot);\n        self.interaction_focus();','self.layout.focus(slot);','a_focus_that_the_layout_moves_itself_and_gives_back_is_told'),
  ('owner-seat','self.owners.fill_with(|| None);','','an_owner_does_not_outlive_the_seat_or_its_stream'),
  ('owner-stream','if o.as_ref().is_some_and(|o| o.conn == conn) {\n                *o','if false {\n                *o','an_owner_does_not_outlive_the_seat_or_its_stream'),
 ]:
