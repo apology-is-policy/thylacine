@@ -23,6 +23,369 @@ needed the operator.
 
 ---
 
+## 2026-12-25 (corona, 21:30Z-2026-12-28 07:28Z): MM-4 meets its reviews, and the 128 MiB constant held two more things up
+
+Branch corona/mm4-ceiling, tip e617a558c. Opus 5.6. S29-701 to 715, 717 to 722, 738 to 744, 748 to 754.
+
+The branch takes away `PROC_SHARED_MAP_MAX_PAGES`, 128 MiB of others' memory for each address
+space. Its argument was that the memory accounts had replaced it. The first review asked who else
+had leaned on it, and found two that no account sees.
+
+**The system's reserve (S29-701, P1).** A service is exempt from the pool's size, and its device
+memory is outside the pool. What it makes for a client can therefore come out of the reserve. A
+program that maps a flow's ring, closes the flow, keeps the mapping and opens the next one could take
+the reserve apart, 256 KiB at a time; the constant was what stopped it. On main several processes together can still do it.
+A new constant would have kept that hole. The cure asks the pool instead, at the claim, and a buffer from outside
+the pool enters it then.
+
+**The GPU's window (S29-702, P2).** Lictor charged a context for its rings and forgot them with the
+context, while the window's extent stays for as long as a program maps it. Lictor cannot see programs, so the
+request that makes a Venus context names the payer now, as a texture's does.
+
+**A wrong turn that reading caught.** My design said that a ring which is still mapped should be a flat
+refusal, since it is not on its way back. The code had it the other way: a parked ring is in `frees_coming`, so a
+live context's client is told to ask again. Following it instead was right for both cases. A program
+whose other thread is about to unmap gets its room, and one that never lets go is out of memory after the 35 s that Mesa asks for.
+
+**A red test that was a statement and not a defect.** The suite's one red after the cure was
+`mm0.today_dma_bypasses_the_pool`. Its file says that such a red means the behaviour moved and that
+the commit which moves it changes the test and says why. A GPU buffer is in the pool now, on purpose; the other two kinds are still outside, and
+the test says both.
+
+**Twenty faults that were never planted.** The first run of the planted faults ended in ten seconds with
+"END", and its one green line was the control. The script did not know the faults' names: the prefix I had chosen was taken by an older set, and
+so was the next one I tried. What gave it away was the time, and the word "unknown" twenty times in a log that nobody would
+have opened for a green ending. The run checks every name first now, and compares each faulty
+kernel's hash with that of the control built the same way, which the old comparison could never have matched.
+
+**The second round, and an exception that ate itself.** The first cure asked the pool for every GPU buffer without a
+voucher, the compositor's own probe pages among them. With the pool full the compositor would have been refused the page it looks at
+its own screen with. They are weaves now, as its screens are. The same round found the "charged, then marked" of a
+shared object in two holds of a lock, and a second claim between the two; it is one hold now.
+
+**The third round, and tests that leaned on what went away.** It found the code sound and two tests not. One scenario of the
+landing gate kept old pixels until the 128 MiB refused, so it was bound to go red on the first branch without them; I had searched
+for the constant's name and not for its effect. The old program was run on the new kernel first and failed with the very
+words, and only then the new one. The other was a leg for a Venus device that held a context open with a lever which that
+context's own destroy lets go of. It had never run, and would have passed or failed by the speed of a fence.
+
+**A share that was a number, and a window that is a place.** Three quarters of the bytes said nothing of where they lie: a program
+with small places all over the window left the others no long run (S29-711). It took three tries. The first counted the window's
+quarters that a program is in, and allowed three. The review took it apart in one round: the rule bound the victim, whose own first
+places fell into the holes that the other had left, and refused it the quarter that was empty (S29-738, P1).
+
+Then the question was put to the window itself. It is addresses and no memory; 256 MiB was our own setting. With 4 GiB, which I booted on the Pi
+before writing a line, each program got a part of its own, and a check on the device said "yes, the other one has its memory".
+The next review asked what that check would say without the parts. It would say the same (S29-748). The size had done
+it, and the parts had only added two faults of their own: a newcomer was sent to the part that a scatterer had spoiled, since
+that one held the least, and a program quite alone could run out of room in its own.
+
+So I measured what one program can spoil at worst: 853 MiB with a share of 192, in the worst order of requests that I found. A window of
+4 GiB is whole behind that. The parts went, the separate free list went with them, and what is left is one sorted list of places and
+less code than there was before the first cure. The lesson is an old one of this project, met from the other side: the control of a
+test has to take away the thing that is claimed. Mine had taken away the size and the parts together.
+
+**What was broken on purpose.** Each cure was taken away again, in the round that brought it: 42 faults in the kernel and 27 in Lictor.
+Three of them went by at first, and each time it was the test that was too weak. A full pool that refuses what was already paid for had no
+test at all. In the window's list one test asked for more than its hole could hold, so it would have been refused either way, and
+another never tried to give back a part of a place. All three are red now. The faults of what was thrown away (the quarters, the parts) went with it.
+
+### What ran
+
+Measured on the Pi 400: the kernel suite, 3416 of 3416, twice, with heap-commit 2d16d904d and main 449e138f3 in it, and the host checkers that run there; the
+ballast, relief and footprint scenarios with an earlier kernel of the branch (10b929dd0) and `tapestry-storage` with 262e72a97; net-echo and netperf over real flows,
+three times each; and the seven runs on the real GPU with the programs of 46326e2ef: the window with 4 GiB ("yes") and with 256 MiB ("no"), the
+rings between two programs, a host ring, a ring that is freed late, two compositors one after the other, and images shown and closed.
+
+Not covered: the Mac. The whole boot, the limit scenarios and `tapestry-storage` are owed there with this kernel before it lands, and so are the
+checkers that need a sanitizer. `vkquake` has not run with a window of 4 GiB.
+
+What it leaves to the operator: SYS_WEFT_MAP answers -1 when the caller's budget has no room, where other shortages say ENOMEM (S29-699). A GPU buffer that
+a service makes for a client without a voucher is refused as a program's memory would be, which ARCHITECTURE 6.5 and I-32 name as the one exception.
+
+---
+
+## 2026-12-26 (corona, 17:05Z-2026-12-28 07:26Z): a program may ask for its memory first, and a heap that can be refused
+
+Branch corona/heap-commit, tip b15884e40. Opus 5.6. S29-518.
+
+A page is charged at its first touch, and a touch that a limit refuses ends the program: for a session that is every terminal in it.
+Nothing in the program could prevent it, for `try_reserve` succeeded and said nothing about memory. The operator chose a call that asks
+beforehand (`SYS_BURROW_COMMIT` = 148) and a reserve for Halcyon. Now the native heap commits what it hands out, an allocation that finds
+no memory is null, and Halcyon lives on two megabytes it laid by until there is room again.
+
+- **The count had to be exact, and twice it was not.** A commit is refused whole or made whole, so what a range lacks is counted before
+  anything is paid: pages, nodes of the map, page tables, copies. The first form counted a node twice where a mapping came back behind another
+  (A, B, A). That is never too few, so nothing broke; it refused what there was room for. The mark of the last page counted now sits on the
+  Burrow, with the number of the count it belongs to.
+- **"Paid first" was not enough.** The review found that a refused commit held the account's room for the milliseconds that the pool looked for
+  pages, and a sibling's touch in that time would have ended the program. Now all three are asked for room before any is charged.
+- **The reserve needed four things that are not the heap's**: the next megabyte of stack, the variables, the pages of the program's own code that
+  had not run yet, and its service thread's stack. Each is a touch, and none goes through an allocation.
+- **An image was still taken with the reserve gone** (review 13, F2): a budget of zero was raised to the smallest one. Zero is none now, and
+  the program hears ENOMEM.
+- **A test of mine told a sound kernel that it had not freed a page** (S29-614). The random calls had changed, the fixture's own assumption had not:
+  that a mapping behind a range ends with it. It is on main too, where 41 runs had not shown it.
+- **Twelve planted faults were green, and had never been planted.** The script wrote them into another copy of the sources than the one that was
+  built. What gave it away was one hash for four kernels. The runner now refuses a faulty kernel that has the good one's hash.
+- **The first run in a real session answered more than was asked.** On the Pi, with a login's shell and Halcyon in an account of its own,
+  the session lived at room 0 for the first time: it used its reserve, told the user, and stood through the help card, another scale, the
+  picker, a new terminal and other workspaces. The same run without the reserve ends with "the session is gone". But the terminal that was printing
+  closed, 12 times of 12: the program behind each terminal was refused a page before Halcyon was (S29-619).
+- **A reserve like Halcyon's would have been wrong there.** Pages that a ballast gives back are anybody's, and at a limit somebody is always
+  waiting. What that program holds is bounded, so it takes all of it before the shell starts: it prints the costliest output there
+  is to nobody, on a second terminal of the same size. The first idea of what is costliest was wrong four times, and a host test on the
+  guest's own heap said so each time by counting: 8 requests, then 2, then 927 on a large screen (a copy of the screen at each switch to the alt
+  screen), then none.
+- **Two faults in that test were green until it was sharpened.** It never printed a run of bells and never held what the other thread holds.
+- **An image as large as there is room for was refused at its last byte** (review 14, P2): the bytes that had come had lowered the room it was
+  held to. An image under way is held only to what the panes keep now. `ls-halcyon-session-short` asks for it in a real session now, on both machines (the end of this entry).
+- **With the terminals fixed, the session itself was next: a tile with a long output in Normal mode ended it at its limit** (S29-623).
+  A frame laid out the whole block, however little of it was in view. Now each line is laid, counted for the height, and let go unless it shows.
+  The same look found that Normal mode kept a row list of the whole history (S29-624), and that a picture was held in three whole copies
+  (S29-625).
+- **A cure of mine made every terminal worse and said so on the console, and I read past the line** (S29-626): "memory is short" at each start,
+  with a gigabyte free. The call that commits a stack refuses memory that is not lazy, and the terminal took the refusal for a want of
+  memory. The scenario that should have failed on it had no eye for it; it has one now (review 15, F7).
+- **Halcyon took no picture with 12 MiB free, and I looked in the wrong place twice.** The two copies of a picture between frames were real and
+  are gone; the limit stayed at 0. What settled it was one number: the difference between two programs' answers was 8,816 KiB both before and after that cure.
+  A thing that takes memory does not take the same to the KiB when 8 MiB of its reasons are gone. It was no taker at all: the kernel gave two answers
+  to one question (S29-628). Where nobody set a limit it measured the room against the pool's size and counted the drivers' DMA in, which the pool
+  never pays for. A test of mine had that written into its helper as a fact, from an earlier boot whose figure did not fit: I had fitted
+  the test to the code.
+- **Four of twelve planted faults in the new view stayed green.** The test compared a cut view with the whole frame, and two of the faults were in both.
+- **A frame's memory was measured, and it was not what the design said** (review 16). With a colour of its own for each letter, a frame at
+  240 columns took 12.8 MiB. A run of one letter cost some 290 bytes, a list of drawing orders grew with every frame and kept its largest size, and lines that
+  had left the view went late. Now a line keeps one list of runs and one of glyphs at their exact size, and the orders are painted as the
+  frame goes on: 1.1 MiB for the first such frame, 0.2 for each after it, 1.0 at the top of the history.
+- **The reserve went back to the wrong place** (S29-636). `ls-halcyon-ballast` ended with the session dead at Super+=, "the heap last refused
+  256 KiB", though the reserve had just been given up for that. It had been given up to the ACCOUNT, and the session's own surfaces and the
+  programs in its terminals had it before its next frame did. The heap's end now moves into the reserve where it lies, with no call,
+  so there is no moment in which anybody else can have it.
+- **What a program can do without has to say so.** A picture's rows, a text for the clipboard and a further page of glyphs took of the reserve as readily as a
+  frame did (S29-630, S29-637). They ask for memory in another way now and hear no. The glyph store goes on with one page: the frame is
+  painted as far as it has come, and the store is begun anew.
+- **Two shapes of output escaped the cut to the view** (review 17, S29-638): a table's row and a line of `pre` do not wrap, so all 4,000 letters of
+  one were held for the 160 that show.
+- **A test of mine hung on the Pi and held it for two and a half hours, most of that past my lease.** A block of half the address space reached the
+  backend with the heap's lock held, and the test's backend asked the heap for its size. The check for a size that no system has now stands
+  in front of every carve, and every run on another machine has a time limit.
+- **One of 22 planted faults was green: a table's row of which nothing shows would have had no height.** The code was right and nothing said so. Round 18 read these cures: no P0, no P1, three P2, five P3 (S29-642 to S29-648). A letter without width was held without a bound, what was cut at the right edge could not be addressed in Normal mode, and menus were measured with glyphs that had been refused.
+- **A second reading of the new heap found the same fault once more** (S29-642): a heap that had filled its reservation of 256 MiB opened the next one, and where
+  there was room for the block but not for the reserve beside it, the reserve went back to the account. It stays now, and serves the block.
+- **The reserve did its work and the session still ended at its limit** (S29-650), at the first touch of a new window. The call that shares a
+  window into a program answered well and left the page tables to be had at the touch; a touch has nobody to tell, so a full account meant the end. I
+  had read the call's own contract and not asked what it left for later. The other calls that hand out memory did the same: an attach, a ring,
+  a DMA buffer, a device's registers, host memory, a sealed code region. One of them had it right already (shared memory, `burrow_fill_waterhole`),
+  so its way became the rule for all: the page tables come with the call, or the call says no and nothing has changed (ARCH 6.5). It is no new call and no
+  new number. The page fault's five arms that knew where such memory lies became one that asks the same function.
+- **Thirteen old tests went red, twelve of them for the right reason:** they counted what an attach costs, and it costs its page tables now. They
+  attach a page first, whose tables the next ones share, and count exactly as before. The thirteenth was my own: a ring's mapping outlives its file on
+  purpose, and my test expected the close to take it.
+- **Writing the planted faults before running them showed what the tests did not say.** Nothing read a device leaf's memory type or address, and in no
+  test did somebody else's memory stand where the call had been filling. Both are in now, by the real handlers, from a child with a user's budget. Fourteen of the sixteen were caught at first; the next round says what the other two showed.
+- **The cures of review 18 were compiled for the first time a session after they were written**, and one of them was wrong: a heap without a reserve
+  asked the kernel twice for a block that it had been refused. The last set of planted Rust faults has 40, and 39 were red. The one that was not, a line that forgot what it had cut, got a test of its own (S29-681).
+
+### Round 19, and two cures that were wrong on paper
+
+Round 19 read the rule of S29-650 and round 18's cures: no P0, no P1, two P2 and seven P3 (S29-651 to
+S29-659). The first P2 was a call that the rule had missed: a loader places a library's data as a
+writable private copy of the file, the copy's pages are there and paid for, and its page tables came at
+the first store. It has them by the commit and not by `burrow_fill`, because such memory may be forked
+between two holds.
+
+Two of the nine cures were wrong as designed, and reading the code around them showed it before any test
+did. A refused `SYS_WEFT_MAP` was to make a new tile wait like a refused create does; but the compositor has given the
+window its pane by then and closes the pane with the window, so there is nothing left that could wait. That finding was
+closed by saying so. And taking a device window's leaves out in pieces was written for the range detach
+only, while a driver places its windows below that range, where an arm of its own took them all at once.
+
+Of the sixteen faults planted for S29-650, fourteen were caught. `frights` left a leaf in for a mapping
+that a sibling had just protected to nothing: a program cannot use it and the test asked only that; the
+kernel could. The test now asks for no leaf at all. `ftables` had no memory that leaves in pieces to show itself on, until the
+file's copy brought some. With the new ones it is 25 kernel faults, all caught.
+
+The suite's own counts moved again, in two tests: 3375 of 3375.
+
+### Round 20: a bound that pads walked round
+
+Round 20 read round 19's cures: no P0, no P1, one P2, four P3 (S29-661 to S29-665). The P2 was mine twice over. The
+bound on a line's runs had let a run with pads go free, "for they are as wide": true of a pad that is
+drawn, not of a table's cells that lie over one another, nor of a letter without width between two pads. A
+program could make a frame grow with what it printed again. Past the bound a run has no pads and no chip now, and a table's
+row has a bound of its own.
+
+The kernel's two were about siblings. A refused map undid itself by looking for "the buffer at that
+address", and a second thread that had mapped the same buffer there in between lost its own. And a sibling's
+protect cuts a mapping in two, after which the call found nothing that was exactly what it had made and
+left the rest without page tables, or left it standing after a refusal. Both cures ask for what is left of
+the memory, piece by piece, and not for the one mapping that was there at the start.
+
+S29-660 went with them: Weft's own unmaps, at a close, at an undo and in the reaper, took a surface's
+leaves in one hold of the lock. The reaper was the hard one, for it holds the registry too: it now takes the leaves ahead of its
+batches, with the registry free, and reads nothing again that a close may have ended meanwhile.
+
+One planted fault had survived, `h-spareopens`: the guard was live and the test blind. A spare block that would cost
+the ballast is refused, and now something asks for one.
+
+A run that I had stopped badly went on beside a kernel build, and two boots of a kernel that had just passed
+its suite died of one test: a note waits for one copy, however many follow (S29-667). It would have been easy to
+call it load. Both counts in one build showed what it was: beside four busy loops 188 forks ended around
+a note that had waited for none, for the host had taken its CPU for 55 ms. The kernel keeps its rule; the test
+counted what nobody waited for, on main too. It counts the note's own waits now, and with a planted fault
+that count goes up as the old one did.
+
+An owed look at Halcyon's kept room found S29-666: from 1920x1080 on a window could be granted that left
+less than a used ballast needs to come back. One figure serves both now.
+
+The qualification kernel's suite ran for the first time, on the tree before these: 3375 of 3375. With
+them the suite is 3377 of 3377, and 12 of 12 faults planted in the kernel are caught.
+
+### Round 21: a fixture that was not asked
+
+Round 21 read round 20's cures: no P0, no P1, two P2, three P3 (S29-668 to S29-672). One P2 was a loop of the last cure's, which
+took a mapping that a sibling had cut up out one piece at a time, six walks of the list for each and the
+CPU given away nowhere. The other was a gate: the host fixture for calls over ranges had lost the anchors of two planted faults, one of
+them two commits before, and I had run only its clean legs since.
+
+Mending the anchors would have closed the finding. The fixture also never called what these rounds had been about, so it calls it now: an
+eager block with its leaves, a private copy with its own, lent memory that the kernel takes back, among siblings that
+cut, unmap and map in the middle. Three times it was red for a wrong model of mine and not for the kernel. The fourth was
+a bug: a block that a sibling unmaps while the attach still holds it, and that a fork's child maps too, was
+paid for by the parent until its end (S29-673). The rounds of reading since then had passed that place. It also held the new loop to a rule
+that the cure before it had dropped, one long unmap at a time.
+
+The suite is 3378 of 3378 with them, 86 of 86 faults planted under the fixture are caught, and 14 of 14 in the kernel.
+
+### Round 22, and what the fixture said when it was asked more
+
+Round 22 read round 21's cures and found nothing above P3 (S29-676 to S29-680). The five are cured in 14009f470, and one of
+them became a sibling of the fixture's: a private copy that is refused while a long unmap beside it still gives back.
+
+That sibling stopped two seeds with nothing planted. One said that a fork of 1182 steps had never paused, the other that a space paid for
+5 pages and held 7, which would be an under-charge. Both were written down as the kernel's until known (S29-685, S29-686), and
+both are the fixture's. The fork had paused four times; the check read the number after a sleeper had been woken in the
+same slot. The two pages were those of a dead block, whose address had gone to a piece of shared memory. A trace of
+each took minutes, and no reading of the kernel would have ended it.
+
+Two planted faults had been counted as caught because something stopped them, in other words than their own. That was a failure
+of the clean code on a seed that the clean runs never took (S29-683). The clean runs take the faults' seeds now.
+
+### A share that nobody came for
+
+Read while round 21 ran, and on `main`: the network service offers a flow's ring under a number, and the kernel's client reads that
+number from an answer. A program killed in between leaves the answer to nobody. The number was dropped, the table's entry stayed until the service
+ended, and 64 of them leave none for a window either (S29-674). The late answer now goes to a closer that gives the share back
+to the server's side, and the service takes its own offer down before it lets the memory go. The second half of the
+same reading (S29-675): a sharer that unmaps before its guest has come paid for the block to its own end, for nobody whose drop
+was the last told it.
+
+### Round 23: a serious one, in code that nobody had reviewed
+
+Late-share (S29-674) had been written, tested and merged into this branch without an audit of its own. Round 23 read it with the
+merge and found the arc's first P1 in weeks (S29-688): a server that answers one interrupted request again and again had the kernel
+put down two small objects for every answer, charged to nobody, and could keep the closer from ever giving them back. Any program
+may be such a server, by mounting a pipe. The cure takes the allocation away instead of counting it: a tag offers a share
+once, and each session is made with room for as many ids as the registry has entries and one entry that goes round (920e454f2).
+corona/late-share must therefore never land alone.
+
+The other five were small: tests that counted pages without the page tables that come with them now (S29-689, red in the suite as
+well), a sharer that is its own guest and paid twice (S29-690), a refund to the space the owner was in now and not to the one that
+had paid (S29-691), a counter nobody read (S29-692), a test that took a session from under an asker that had not ended (S29-693).
+
+Of the 23 planted kernel faults, 11 went green at first: the shortened suite that makes a planted fault cheap had none of the 9P
+tests in it. They went through a second one with its own control, and ten were red. The last was a gap: a list left marked as
+queued for ever looked right, for the leg that came next expected its share to stay (S29-694). The legs are the other way round now.
+
+### Round 24: nothing in the kernel, and a build that would have stopped on main
+
+Round 24 read round 23's cures and found the kernel sound. What it did find would have been worse on the day of the landing: the host
+checker of the 9P client's progress engine copies functions out of the kernel by a list of names, and late-share had given
+the demux one more to call (S29-695). `tools/build.sh` runs that check before any target, and it is fatal. Nobody had seen it,
+because the kernel had been built and tested on the Pi for a day, by scripts of mine that skip the host checks while the Mac is
+somebody else's. Main had been broken by the same list two commits earlier. The host checkers run on the Pi now, in the same
+chain as the kernel.
+
+Three small ones beside it: a line for the console that was counted as said when the console had dropped it (S29-696), a list that
+one flow could fill with one share named many times (S29-697), and four sentences that round 23 had made false (S29-698).
+
+### Halcyon's keys in a listing, and a mark that nobody could see
+
+A listing (`ls -l`) is one row of the transcript with many lines. The keys went past the objects in it (S29-716), a run inside
+another was stepped to twice (S29-723), and Enter without a mark opened the menu of the listing's first object, which could be far out of
+sight (S29-725). Now `w` and `b` go from object to object, the line that has the mark is the row that shows, and Enter first marks
+and only then opens the menu.
+
+The reading of the cures found the larger fault, and it was on main: the band of the marked row was painted before the ground of
+raw output and of a `pre`, so it showed at the margins alone (S29-729). No test had looked at a pixel there. The one that does now
+draws five kinds of rows under both looks and was red for three of them with the old order.
+
+Two mistakes of mine on the way. An entry in the bug list said that no program in the tree emits such a listing; `ls -l` does. And
+a planted fault that I had counted as red had never compiled (S29-723's control); it was made again and is red.
+
+A program that takes Halcyon's files in by path did not compile on this branch for a day (S29-724): only the crates that had changed
+had been checked. The check covers all 23 dependents since.
+
+### The day of the landing run
+
+The first run on the Mac was somebody else's, and a test of this arc stopped it (S29-730). `fork_copy.notes_beside_forks` delivered 400
+notes beside forks and wanted half of them to meet a copy that ran. On the Pi 400 of 400 do. On the Mac a copy is over sooner: leda
+counted 192 rounds on two kernels in turns, and none reached 200, on either. The rule itself, at most one wait, held in all of
+them. The test goes on until 400 have met a copy now, and it went to main with leda's landing.
+
+### Review 29: the mark that somebody else inherited
+
+The last review read Halcyon's keys as they had become: no P0, no P1, one P2, five P3 (S29-732 to S29-737). The P2 was a scenario of mine
+that had never run. It held two lines of code to one height, and by where they fall they are 19 or 20 pixels.
+
+The one that a user would have met: when output moved the row of a marked object away, the selection lost the object and nothing said
+so, and Enter opened the menu of whatever the cursor's row began with (S29-733). The selection remembers the loss now, and Enter only
+marks until something is chosen again. And the new order of painting had put an aside's sides under the chips, so that an object with a
+hanging space at the end of a line broke the frame (S29-734).
+
+The review itself had been dead for two hours while I called it running: my own compaction had cut it off. What a helper last
+wrote, and when, is looked at after each compaction since.
+
+### The last runs: two reds, and both were the measuring program's
+
+`ls-halcyon-session-short` had only ever run on the Pi, and an earlier version of it. It was red there for a byte: "with no memory an
+image is refused 12 at byte 6481984", where it wants byte 0. The kernel and Halcyon were right. The program that sends the images counted the
+bytes of all of them, and two had been taken before (S29-745).
+
+Then the Mac was red for something else, and I had written down beforehand which red to expect, so it could not pass for the known one: "nothing
+of the session's heap was refused, so this shows nothing" (S29-746). With 696 KiB left on the machine the session's heap grew by 6 MiB.
+The machine did have them. What the pool counts as taken includes the images of programs that nobody runs and the pages of files, and it gives those
+back before it refuses anybody. The measuring program now asks for all that it may ever have, by the new call: that is refused with nothing
+taken, after the caches have given what they hold. On the Mac that was 85 MiB, on the Pi, whose older image has no file system for the
+programs, 128 KiB, and so it had not shown there. (The commit's message blames the welcome page, which had not run on the Pi. That was a guess, and
+nothing bears it out.) The scenario is green on both now. So is `ls-halcyon-under-pressure` with the corrected program, on the Mac: with 24 MiB left in the machine, after 82 MiB of caches had come back, F10 brings the trusted display up, the key is checked, and the authority is conferred, used and given back.
+
+What it leaves open is on the list (S29-747): a program is told that memory runs short while the kernel's own caches could still
+give. That wastes Halcyon's caches, and endangers nothing.
+
+### What ran
+
+Measured: kernel suite 3404 of 3404 on the Mac under GIC 3 and GIC 2 and on the Pi, and again in each whole boot of the tree with main 708c9793e in it; with main 449e138f3 in it 3409 of 3409, twice, on the Pi; 150 planted faults of the range fixture and 21 of the heap, all caught, and those of the kernel as the rounds above say; a page that the call commits and the program then writes costs 646 ns in a large block and 723 ns in small ones (whole boot of ab1105b5b on the Mac; an earlier boot had 751 and 979).
+
+Not covered: this branch has not been on a Venus device itself; the one on top of it, which has its page-table code (S29-650), has, with rings, host memory and images shared between programs, on a Pi 400. No machine with less than 2 GiB; the Mac and that Pi are the only processors.
+
+---
+
+## 2026-12-28 -- aux: an hour that took a cache for a leak
+
+The first disk image of the Mac app out of a clean checkout of main (84b435f2e, 211 MB) passed its own tests, and then an hour of use was red: "stratumd grows".
+
+**What it was.** 2.4 MB a round, the size of the program that each round builds, up to round 45, and then nothing. The file server keeps 128 MB of what it has read. The rule of the test, the last third against the middle one, holds only once the caches are full.
+
+**What I said too early.** I told the operator that disks of older versions had been tried with this image. There are none, for no version is out: the test had made a disk and started again on it. I corrected it in the next message.
+
+**The rule was weaker than its first green run said.** With the caches full, 34 rounds gave the file server 234.5 MB and 234.6. I asked what the worst phase of its up and down (2.4 MB up a round, 8.5 back) could do to the medians of two thirds, instead of taking the one phase that I had seen: exactly the 2 MB that are allowed, and with slightly different steps 3.8. The lowest figure of each third has to rise as well now. On the kept rounds of both runs the two rules see the same planted leaks.
+
+**The image with the seeds' cure is not made.** `build.sh` wants 6 GB free before it writes the pool and found 6,064 MB. The floor stays; the image waits for room on the disk.
+
+**Beside it** Leda's c3e8b571b went to main, and before that its suite ran under HVF: 3,369 of 3,369 on a ci image. On the image for people 92 tests fail, with this kernel and with the one before, for that image has none of the programs that they start.
+
 ## 2026-12-28 -- leda: the seed of the kernel's slide could be read by every program
 
 Found by reading, on the way to the first bare metal: `/hw` shows the whole device tree to every program, and `/chosen` in it held the firmware's `kaslr-seed` and `rng-seed`. The slide and the stack cookie are computed from them by code that anybody can read, so whoever opened `/hw/chosen/kaslr-seed` had both (I-16). It has been so since `/hw` came.

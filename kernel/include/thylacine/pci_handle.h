@@ -145,8 +145,8 @@ struct KObj_PCI {
     bool revoked;        // terminal owner-death quiescence, under cfg_lock
     bool irq_faulted;    // terminal IRQ configuration failure, under cfg_lock
     bool reset_complete; // terminal virtio reset completed, under cfg_lock
-    void *common_cfg;    // cached kernel mapping of validated common registers
-    void *msix_table;    // cached kernel-only routing table mapping
+    volatile void *common_cfg;    // cached kernel mapping of validated common registers
+    volatile void *msix_table;    // cached kernel-only routing table mapping
 
     u8  bus;
     u8  dev;
@@ -293,6 +293,7 @@ u64 kobj_pci_live_count(void);
 // "Cross-file declarations"): hooks compiled only with the tests, and
 // functions that are static in a production build (VISIBLE_IF_KERNEL_TESTS).
 void pci_test_msix_fail(struct KObj_PCI *k, u32 stages);
+int pci_map_control_for_test(struct KObj_PCI *k);      // of one function that is not there
 #endif // KERNEL_TESTS
 
 #endif  // THYLACINE_PCI_HANDLE_H

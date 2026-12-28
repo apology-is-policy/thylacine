@@ -26,11 +26,20 @@ answers after a chord may be the one from before.
 The app's `--home`, `--state-keys` and `--snarf-memory` keep it away from the person's systems, keychain and
 clipboard. The figures are the kernel's (`proc_pid_rusage`: the footprint, the CPU time and how much of it on a fast
 core, the time its threads waited for a core, the instructions; `/ctl/memory` and `/ctl/procs` in the guest). An
-answer that takes more than a second is told with these figures from before and after it, the Mac's load and its
-busiest programs, and the run goes on and is red at its end. The guest's figure has two caches in it, the login's
-files (at most 128 MB) and the programs that nobody runs (128 images, two for each program), and a round that builds
-a new program fills both. They were full after 45 rounds (2026-12-27: 6 MB a round, 4 from the 34th on, and 617 to
-619 MB from the 46th to the 70th).
+answer that takes more than a second is told with these figures from before and after it, the Mac's load, its
+busiest programs, and the processor time of the person's own programs in the guest beside that of a round ago; the
+run goes on and is red at its end. The kernel tells nobody of another's processor time, so what the helper used
+beside those programs was the system's.
+
+The guest keeps what was read: the kernel the files of the home, and each file server up to 128 MB. A round that
+builds a program adds 2.4 MB to both. So a file of 155 MB is written and read before the first round (3 s), and from
+then on what grows is a leak: 569 to 575 MB from the first round on (2026-12-28), where an hour without it went from
+352 MB to 557 and was full only in its 45th round. Programs that nobody runs are kept as well (128 images), but one
+that is removed is let go.
+
+A cache at its limit goes up and down: the file server's between 230 and 238 MB, a step of 2.4 up in each round and
+one of 8.5 back. So the last third is compared with the middle one twice, by the figure in the middle and by the
+lowest, and only what is over its limit in both has grown. A leak lifts both.
 
 ## What it has and has not caught
 
@@ -42,9 +51,17 @@ a new program fills both. They were full after 45 rounds (2026-12-27: 6 MB a rou
   helper's. Each thing has a limit of its own now.
 - One answer in the 70 rounds of that first run took 4.3 s, where 0.02 is usual, and the helper took 4 s more of a
   processor in that round than in its neighbours. Nothing looked at it then; it is a red now. Its cause is not
-  known.
+  known. It did not come again in the 52 rounds of 2026-12-28, whose system lets the files of removed programs go.
+- That hour of 2026-12-28 was red for "stratumd grows", 177 MB in its middle third and 211 in its last. It was the
+  file server's cache on its way to its limit, not a leak: hence the file before the first round.
+- With that file, 34 rounds on 2026-12-28 had the file server at 234.5 MB and 234.6, and the slowest of 513 answers
+  took 0.14 s. The one red was the locked screen. The rule was narrower than that looks: it had only the middle
+  figure of each third, and a cache that goes up and down a little differently (2.2 MB up, 9 back) can have those
+  2.8 MB apart, where 2 are allowed. Hence the lowest beside it. On the rounds kept from both runs the two rules find the
+  same planted leaks, from 0.2 MB a round in any one program.
 - No hour has been green yet (2026-12-28). By today's rules the first one, with 33 rounds that had the display on,
-  is red for that answer alone. A second was stopped in its first round, for the Mac's screen was locked.
+  is red for that answer alone. The one of 2026-12-28 had the Mac's screen locked from its first round to its last,
+  so it would have been red without the file server too. The test says at its start now that this is so.
 - Before its first whole run the test was wrong twice in reading the screen: it looked for the grid of cells in the
   middle of the picture, where aurora begins at the corner, so that letters had the shapes of others; and its table
   of keys had G and H in each other's places. It stops now where two letters have one shape, and reads a line that
@@ -59,8 +76,9 @@ a new program fills both. They were full after 45 rounds (2026-12-27: 6 MB a rou
   now.
 - A limit of "ten times the median, or ten times 0.1 s" was a second whatever the median was, and it looked at the
   first answer of a round alone. It says a second now and is asked of every answer (review NNN).
-- A stand-in for the app and its guest (not in the tree) has 18 faults, each red with its own reason: the phrase in
+- A stand-in for the app and its guest (not in the tree) has 19 faults, each red with its own reason: the phrase in
   the log, as words and as the table; a page that is not there; a program of the round before; the clipboard's first
   text; a chord that opens nothing or closes nothing; a size that does nothing; one late answer; a shell that stops;
   keys that are other letters; an extinction; an app that dies, and one whose guest is cut off at Quit; growth of
-  the guest, and of one program alone; 30 rounds with the display off.
+  the guest, and of one program alone; a file for the caches that is empty; 30 rounds with the display off. Such a
+  cache as above has to stay green in it.

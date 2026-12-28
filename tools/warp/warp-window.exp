@@ -1,7 +1,7 @@
 #!/usr/bin/expect -f
 # warp-window.exp -- a program that leaves small places all over the GPU's window, and what another can
-# have beside it (S29-711). WARP_WINDOW is the size of the window: 4G, where each program has a part and the
-# other must have its memory, or 256M, one part, where it must not: the control. Runs ON the GL host.
+# have beside it (S29-711). WARP_WINDOW is the size of the window: 4G, which is whole behind the scatter, so that
+# the other must have its memory, or 256M, where it must not: the control. Runs ON the GL host.
 set repo [expr {[info exists ::env(WARP_REPO)] ? $::env(WARP_REPO) : "$::env(HOME)/projects/thylacine"}]
 set work [expr {[info exists ::env(WARP_WORK)] ? $::env(WARP_WORK) : "$::env(HOME)/warp"}]
 set window [expr {[info exists ::env(WARP_WINDOW)] ? $::env(WARP_WINDOW) : "4G"}]

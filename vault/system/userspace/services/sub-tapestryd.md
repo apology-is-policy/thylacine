@@ -974,9 +974,6 @@ a part that is full refuses cleanly.
 `present-to <surface> <bo>` (Warp-4) is how a GL client
 gets its result on screen: the ctx *consents* to displaying one of its
 BOs on one surface.
-Where in the window a client's places lie is Lictor's as well: each program has a part of a large one ([[sub-lictor]], S29-711). `warp-prove
-window`, run by `tools/warp-host.sh window`, asks for it from outside: eight places of a megabyte scattered by one program, and 120 MiB
-for another beside them.
 
 That consent is **pinned to `(slot, gen)`**, not to a slot. A surface
 slot is reusable, and a consent naming only the slot would re-arm itself
@@ -1315,12 +1312,12 @@ libthyla-rs — V-2 built the syscall but left the wrapper to V-3.
 V-3b-1b's guest-map was a one-shot probe. V-3b-1c-1 makes it a reusable ENGINE —
 the substrate the client-claimable Model B ring (V-3b-1c-2) and the venus-stream
 forward (V-3b-2) build on. The window's offsets come from a persistent
-`Gpu.hostmem: Option<Extents>` (sized once from `shm_region(1)`; lictor's
-`extents.rs`), **first fit over a sorted list of free extents**: `drop_host3d_ring`
+`Gpu.hostmem: Option<Window>` (sized once from `shm_region(1)`; lictor's
+`window.rs`), **first fit over the gaps in a sorted list of places**: `drop_host3d_ring`
 gives a retired ring's offset back, and a freed extent joins its neighbours, so a
 persistent daemon that mints and retires rings and device memory of every size ends
-with one free extent again. The list's room for a free is taken at the mint, so a
-free never needs memory; an extent that is free already is refused.
+with one free extent again. A free takes a place off the list, so it never needs memory;
+one that is not there, with that size, is refused.
 
 The engine is Lictor's since the device moved there ([[sub-lictor]]); what follows
 describes it at its source. The compositor holds a `HostObject`, a resource id and a

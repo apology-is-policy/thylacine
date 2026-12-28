@@ -57,10 +57,10 @@ bool uart_selftest_tx_bounded(void);
 // targets QEMU virt, so this is complete, not a half-version.
 #define UART_INTID_PL011  33u
 
-// Unmask the PL011 RX + RX-timeout interrupts (IMSC.RXIM | RTIM) after
-// clearing any stale RX raw-interrupt state. boot_main() calls this once,
-// then gic_attach(UART_INTID_PL011, uart_rx_handler, ...) + gic_enable_irq.
-void uart_rx_init(void);
+// Unmask the PL011 RX + RX-timeout interrupts (IMSC.RXIM | RTIM) and take in
+// what had come before; how many characters those were. boot_main() calls this once,
+// then gic_attach(UART_INTID_PL011, uart_irq_handler, ...) + gic_enable_irq.
+uint32_t uart_rx_init(void);
 
 #ifdef KERNEL_TESTS
 // True iff the PL011 RX path is live (CR.UARTEN + CR.RXE both set). QEMU's

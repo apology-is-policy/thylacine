@@ -14,7 +14,6 @@ code:
   - usr/lictor/src/backend/gpu/cursor.rs
   - usr/lictor/src/cursor_queue.rs
   - usr/lictor/src/eventq.rs
-  - usr/lictor/src/extents.rs
   - usr/lictor/src/window.rs
   - usr/lictor/src/backend/import.rs
   - usr/lictor/src/backend/input.rs
@@ -117,7 +116,7 @@ pass's stand-down and the barrier that keeps a context that renders without paus
 holding it off. While a program still maps the object it is parked, and owed when that
 program lets go (`ParkedRing::clear`). `warp-prove ring-xproc` witnesses
 the debt paid, and paid beside such a context, on a Venus host. The window its offsets come
-from is `extents.rs`, first fit over free extents that join when freed.
+from is `window.rs`, first fit over the gaps between the places.
 
 When the gap begins, every chain still parked is released unpublished
 (`Gpu::release_parked_chains`). All are the dead compositor's, or an earlier one's. The
@@ -861,19 +860,19 @@ any context and under any compositor, and refuses past `limits::window_share`, 1
 window three quarters, with the same `Room`. A parked ring that the program still maps is no reason to wait
 (S29-708): nobody else can let go of it, and Mesa's client would ask for 35 seconds in the thread
 that has to unmap it. One that only lictor maps is (`ParkedRing::let_go`), and the request reaps it.
-The share is of bytes. Where they lie is `window.rs`'s (S29-711): a window of 1 GiB or more is cut into parts of 512 MiB, each with
-its own free list, and a program's places all go to one, so what one program leaves scattered is in nobody else's way. The part
-is the one that the payer has places in, else an empty one, else the one that holds the least; the last case and a window
-of one part are where programs can still leave one another no long run. A place keeps its resource and its payer.
-(454ce7334 tried a rule for one shared window, three of its quarters for each program. It bound the wrong one: another's
-first small places fell into the holes that the first had left in three quarters. fc17675b7 took it back.)
-A program within its share for which its part has no extent is told
+The share is of bytes. Where they lie is `window.rs`'s: one list of places by offset, the lowest that fits, and each place with its
+resource and its payer. A program that leaves small places wherever it can spoils up to 853 MiB with its 192, so the Vulkan
+runs have a window of 4 GiB, which is whole behind that; one of 256 MiB is not, and there it can leave the others no long run
+(S29-711). Two rules were tried and taken back: three quarters of a small window for each program (454ce7334; another's first
+places fell into the holes that the first had left, and it was then bound to them), and a part of the large one for each
+(830f63148; the size alone does as much).
+A program for which the window has no place is told
 the same two things (S29-715): `Later` while a place that it gave back itself is on its way
-(`Objects::window_owed`) and the request would fit with it (`Window::fits_once`, S29-742), and else `TooManyResources`, with
+and the request would fit with it (`Window::worth_waiting`, S29-742; asked at the share's door as well), and else `TooManyResources`, with
 nothing made. It was `Hardware`, which the client reads as an object that may be there. The compositor's own `E_AGAIN` for a context
 that retires (`warp_ids::window_comes_back`) knows no extents, so there a program may still wait for a place that will not do.
-`warp-prove window` asks for the difference on a Venus host, with a window of 4 GiB (another program has 120 MiB beside eight scattered
-places) and with 256 MiB as the control (it has not).
+`warp-prove window` asks a Venus host for the difference that the size makes: with 4 GiB another program has 120 MiB beside eight
+scattered places, with 256 MiB it has not. The two calls in `device.rs` that ask `worth_waiting` have no test of their own.
 `warp-prove ring-xproc` has the share on a Venus host, asked by the program that has it, beside what it
 still maps of a context that is gone (no room) and beside a context that `warp-keep` holds on its way out
 (ask again), and by another; the asker of its owed and busy retires is that other program, since the holder's own share

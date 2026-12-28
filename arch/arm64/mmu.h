@@ -18,6 +18,7 @@
 
 #include <stddef.h>           // size_t (for mmu_map_mmio)
 #include <thylacine/page.h>   // paddr_t (for mmu_map_mmio)
+#include <thylacine/spinlock.h>
 #include <thylacine/types.h>
 
 struct AddrSpace;             // <thylacine/addrspace.h>: the user tree's owner (B-1a' audit F1)
@@ -197,8 +198,8 @@ struct AddrSpace;             // <thylacine/addrspace.h>: the user tree's owner 
 // caching the returned kva (typically in a `g_xxx_base` global at the
 // driver layer).
 //
-// Cost: a few PTE writes + dsb_ishst + isb. No TLB flush needed because
-// the new entries were previously invalid (no stale entries to flush).
+// On any CPU, at any time. It asks nothing about the range: kobj_mmio_map_kernel
+// (mmio_handle.h) refuses what lies over memory, and takes registers inside a page.
 void *mmu_map_mmio(paddr_t pa, size_t size);
 
 // W1.5: write `n` bytes from `src` over kernel .text at `dst` (a canonical
@@ -563,6 +564,7 @@ long mmu_cross_proc_write(paddr_t pgtable_root, u64 vaddr, const void *src, long
 // "Cross-file declarations"): hooks compiled only with the tests, and
 // functions that are static in a production build (VISIBLE_IF_KERNEL_TESTS).
 u64 mmu_kernel_tlbi_operand_for_test(u64 va);
+spin_lock_t *mmu_vmalloc_lock_for_test(void);   // mmu_map_mmio's
 u64 mmu_kstack_changes_for_test(void);   // maps + unmaps
 u32 mmu_kstack_tables_for_test(void);    // L3 tables made so far
 u64 mmu_translate_for_test(const void *kva, bool write);   // PAR_EL1; bit 0 is the fault

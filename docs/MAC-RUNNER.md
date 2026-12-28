@@ -1902,8 +1902,8 @@ the `virt_set_high_memmap` outcome with and without UTM's PCIe-window patch.
 M-12 **Size and startup.** The stripped fork + dylibs + ANGLE + ICD sizes; `hdiutil` DMG
 size; the time the first run takes to make the system; click-to-login time (cold and warm).
 **Ran 2026-12-28** (the app with a guest for people, an M2 Air with macOS 27.2, `test/hour.py`, which answers the
-questions at once; the DMG is not measured). The app takes 283 MB of the disk, 251 of them the guest and 22 the
-helper with its libraries. 12 s after the first start the system is made and has its owner, 16 s after it a
+questions at once). The DMG has 211 MB; `dmg.sh` takes 70 s to make it. The app takes 283 MB of the disk, 251 of them
+the guest and 22 the helper with its libraries. 12 s after the first start the system is made and has its owner, 16 s after it a
 shell in Halcyon answers. The next start has the login, a shell and the files of the one before in 11 s. With nothing
 going on Halcyon takes 0.8 percent of a processor in the app and 4 in the helper. Quit takes 0.3 to 0.7 s.
 

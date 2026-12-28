@@ -620,10 +620,19 @@ impl Device {
     fn reserve_window(&mut self, id: u32, ctx: u32, len: u32) -> Result<(), Error> {
         let share = self.gpu.window_share();
         let room = self.room(|coming| self.objects.host_room(ctx, len.into(), coming)).admit()
-            .and_then(|()| self.room(|coming| self.objects.window_room(ctx, len.into(), share, coming)).admit());
+            .and_then(|()| self.room(|coming| self.objects.window_room(ctx, len.into(), share, coming)).admit()
+                .map_err(|e| if e == Error::Later { self.no_place(ctx, len) } else { e }));
         if room == Err(Error::Later) { self.gpu.reap_hostmem_parked(); }
         room?;
         self.objects.reserve_window(self.owner, id, ctx, len.into()).map_err(Error::from)
+    }
+    /// The answer to a program that is to have no place in the window now: to ask again, if one will
+    /// do that it gave back itself.
+    fn no_place(&self, ctx: u32, len: u32) -> Error {
+        let coming = self.coming();
+        let payer = self.objects.context_payer(ctx);
+        if self.gpu.window_worth_waiting(len, payer, |id| coming.binary_search(&id).is_ok()) { return Error::Later; }
+        Error::TooManyResources
     }
     /// Nothing is sent: tapestryd serves everybody, so its request is not held here.
     fn create_turn(&self, ctx: u32, blob: u64) -> Result<(), Error> {
@@ -1162,15 +1171,7 @@ impl Device {
                 let payer = self.objects.context_payer(ctx_id);
                 let mut result = self.gpu.mint_host3d_ring(res_id, ctx_id, len, blob_id, payer);
                 if result.is_err() { self.unreserve(res_id, Kind::Resource, stalls); }
-                // No place is long enough. The program waits for what it gave back itself, never for
-                // another's, and only if that would make one.
-                if matches!(result, Err(Error::TooManyResources)) {
-                    let coming = self.coming();
-                    let coming = |id: u32| coming.binary_search(&id).is_ok();
-                    if self.objects.window_owed(ctx_id, &coming) && self.gpu.window_fits_once(len, payer, &coming) {
-                        result = Err(Error::Later);
-                    }
-                }
+                if matches!(result, Err(Error::TooManyResources)) { result = Err(self.no_place(ctx_id, len)); }
                 let result = result.map(|ring| {
                     let soiled = soil(ring.va, ring.size);
                     let info = RingInfo { res_id: ring.res_id, size: ring.size, cache: ring.cache, soiled };

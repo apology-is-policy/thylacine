@@ -81,6 +81,7 @@ mirrors:
   - "tools/interactive/under-limit.tcl (EXTINCTION: only -- what the two scenarios above share)"
   - "tools/interactive/sched-fair.exp (EXTINCTION: only -- a program that computes beside programs that wake each other)"
   - "tools/interactive/tag-tile.exp (EXTINCTION: only -- the program that a pane's tag names)"
+  - "tools/interactive/ls-early-key.exp (EXTINCTION: only -- a key that is pressed before the console listens)"
   - "tools/interactive/ls-first-start.exp (EXTINCTION: only -- a system without an owner gets one, across power cuts)"
   - "tools/interactive/ls-kept-disk.exp (EXTINCTION: only -- a disk that an earlier version left behind, under this system)"
   - "tools/interactive/ls-system-disk.exp (EXTINCTION: only -- the system's files on a disk of their own, behind the host owner's)"

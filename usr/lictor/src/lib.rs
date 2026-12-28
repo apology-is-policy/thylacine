@@ -15,7 +15,6 @@ pub mod skein;
 pub mod keymap;
 pub mod limits;
 pub mod texture;
-pub mod extents;
 pub mod window;
 pub mod quiescence;
 pub mod fence;

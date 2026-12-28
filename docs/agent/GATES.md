@@ -132,7 +132,7 @@ python3 -I tools/test-loom-threads.py --logs <dir> --seconds 60 --mutants     # 
 python3 -I tools/test-loom-ops.py --logs <dir> --rings 5000 --mutants
 
 # Warp-6 V-0 (the Venus gate). `warp-host.sh venus` boots the remote GL host
-# TWICE -- once with `venus=on,blob=on,hostmem=256M` and once WITHOUT -- and
+# TWICE -- once with `venus=on,blob=on,hostmem=4G` and once WITHOUT -- and
 # passes only if capset id=4 (VENUS) is present in the first and ABSENT in the
 # second. The control leg is not a bonus: a one-directional check is satisfied
 # by a host that advertises the capset unconditionally. venus needs blob AND

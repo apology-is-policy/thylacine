@@ -3277,18 +3277,15 @@ of memory. What the program itself still maps is not on its way out, since nobod
 go of it. A context of the program's that waits for its last job is, and the compositor says so,
 because Lictor hears of it only then.
 
-**And a part of its own, where the window is large enough** (2026-12-28, S29-711). A share of bytes says
-nothing of where they lie: a program that leaves small places all over the window leaves the others no long
-run. No rule for the next place cures that in one shared window, for a small place falls where somebody else has left
-room at that moment. But the window is addresses only. QEMU has no memory behind `hostmem=`, and the kernel
-places a large one above 4 GiB (Warp-2a). So we run it with 4 GiB, and `lictor::window` cuts it into parts of 512 MiB, eight,
-as many as there can be rendering contexts. A program's places all go to one part: the one it is in, or an empty one, or, with
-more programs than parts, the one that holds the least. A window under 1 GiB is one part, and there a program can
-still leave the others no long run. A place that is refused is worth waiting for only if it would fit once the program has back
-what is on its way (`Window::fits_once`, S29-742).
-Command rings count with the memory, so a program that fills its context's budget of 192 MiB
-is refused by as much earlier as its rings take, a megabyte at most each.
-A process that a program starts pays for itself, so several together can fill the window.
+**And a window far larger than a share** (2026-12-28, S29-711). A share of bytes says nothing of where they lie: a program that
+leaves small places all over a window of 256 MiB leaves the others no long run. But the window is addresses only. QEMU has no
+memory behind `hostmem=`, and the kernel places a large one above 4 GiB (Warp-2a). With 192 MiB one program spoils 853 MiB
+at most, in the worst order of requests found, and what lies behind that is whole. So the Vulkan runs have a window of 4 GiB
+(`tools/warp/`; ring-xproc keeps 256 MiB, for its legs need the contention). The size is all of the cure. A rule for the next place
+in a small window bound the victims and not the one who scatters, and a part of the large window for each program, which
+stood here for a day, held no more than the size alone and could refuse a program that was by itself. In a window of 256 MiB, which any
+QEMU command line can still ask for, S29-711 is as it was. A place that is refused is worth waiting for only if the program gave
+one back itself that would do (`Window::worth_waiting`, S29-742).
 
 **A program's textures have a share of the host's memory** (operator vote M117,
 2026-12-22). A client declares the guest backing of a virgl resource, and Mesa declares
@@ -3715,7 +3712,7 @@ thread that answers the secure key.
 **One object may be as large as a context's whole budget.** Lictor refuses a
 larger one (`limits::CTX_HOSTMEM_MAX`, 192 MiB, which is the compositor's
 per-context budget too), and the window's allocator bounds what is mapped at
-once. It joins a freed extent to its neighbours (`extents.rs`), so a window that
+once. It joins a freed extent to its neighbours (`window.rs`), so a window that
 holds nothing is one piece again, whatever sizes it held. What one program may map
 is bounded by its page budget, each mapping counted whole. The broker's first bound for a ring, 1 MiB, also met device memory, which
 is minted the same way, and refused every allocation above it.

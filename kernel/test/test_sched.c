@@ -16,15 +16,18 @@
 //   would be deadlocked (no thread voluntarily yields). With
 //   preemption: the timer IRQ → sched_tick → need_resched → preempt_check_irq
 //   → sched() chain rotates through ta / tb / boot, each consuming
-//   their slice. After the wait window, boot signals exit, both
-//   threads exit cooperatively, boot asserts both counters > 0 and
-//   roughly equal (latency bound: each thread is reachable within
-//   slice × N ticks of becoming runnable).
+//   their slice. All three mark their turns by the clock; after the wait
+//   window boot signals exit and judges them: two turns each at least,
+//   nobody passed over, no turn shorter or longer than its slice.
+//
+// scheduler.preemption_judge
+//   The judge of it, over made-up turns that are fair and that are not.
 
 #include "test.h"
 
 #include "../../arch/arm64/gic.h"      // gic_cpu_irq_count -- the point's witness
 #include "../../arch/arm64/timer.h"
+#include "../../arch/arm64/uart.h"
 
 #include <thylacine/dtb.h>
 #include <thylacine/irqfwd.h>   // the software fire source: a DETERMINISTIC pending IRQ
@@ -116,37 +119,92 @@ void test_sched_dispatch_smoke(void) {
 }
 
 // ---------------------------------------------------------------------------
-// scheduler.preemption_smoke (P2-Bc)
+// scheduler.preemption_smoke (P2-Bc), scheduler.preemption_judge
 // ---------------------------------------------------------------------------
 //
-// Two CPU-bound threads + boot kthread share the CPU under timer-IRQ-
-// driven preemption. Each tick charges current for what it ran; once its slice is
-// over, sched() switches to the next runnable thread. The threads
-// busy-loop incrementing per-thread counters; boot waits a fixed
-// window then signals exit.
+// Two CPU-bound threads and boot share one CPU under timer-IRQ-driven preemption. Each tick
+// charges current for what it ran; once its slice is over, sched() switches to the next
+// runnable thread. None of the three ever gives the CPU up by itself.
 //
 // What this proves:
-//   - timer_irq_handler → sched_tick is wired (slices decrement).
+//   - timer_irq_handler -> sched_tick is wired (slices are used up).
 //   - preempt_check_irq fires from the IRQ-return path (vectors.S).
-//   - sched() picks the right next thread under preemption (ta and tb
-//     each get scheduled).
-//   - The latency bound holds informally: with slice = 6 ticks and
-//     N = 3 (boot, ta, tb), each thread reaches running within
-//     ~18 ticks of becoming runnable.
+//   - sched() has them take turns: nobody is passed over, and no turn is cut short or goes on
+//     past its slice. By the threads' own clock reads, not by the scheduler's books.
+//   - The CPU's idle thread gets nothing meanwhile.
 //
-// The wait window is generous (40 ticks ≈ 40 ms at 1000 Hz) — enough
-// for each thread to get multiple slices, so both counters are
-// observably non-zero. Fairness is checked loosely (10× tolerance);
-// the test isn't a benchmark.
+// How far a loop counts says nothing of it: an emulator runs one of two equal loops four times
+// as fast as the other for as long as it lives (measured 2026-12-28, TCG, 509 of 15908 rounds,
+// each with equal shares of the time). Nor does the sum of what each got: 40 ms are two rounds,
+// and a turn of 4 ms beside one of 6 is within any bound that two honest rounds need.
 
 static volatile bool g_preempt_test_running;
-static volatile u64  g_preempt_test_counter[2];
 static volatile bool g_preempt_test_exited[2];
 
-static void preempt_test_thread_a(void) {
-    while (g_preempt_test_running) {
-        g_preempt_test_counter[0]++;
+// The turns in the order in which they were taken. `ran` leaves out what lies between two reads
+// that are a tick or more apart: a host that let the CPU stand, or another thread's turn. `ticks`
+// is how many were handled from its first read, at `from`, to its last.
+#define PREEMPT_TEST_BOOT  2u
+#define PREEMPT_TEST_TURNS 64u
+struct preempt_turn { u64 first, last, ran, from, ticks; u32 who; };
+static struct preempt_turn g_preempt_test_turns[PREEMPT_TEST_TURNS];
+static volatile u32 g_preempt_test_nturns;
+static spin_lock_t g_preempt_test_lock = SPIN_LOCK_INIT;
+
+// A turn begins where another had the CPU last. The lock is there for its masked interrupts:
+// all three are on one CPU, and a mark that is broken off halfway would go to another's turn.
+static void preempt_test_mark(u32 me) {
+    irq_state_t s = spin_lock_irqsave(&g_preempt_test_lock);
+    const u64 now = timer_now_ns();
+    const u32 n = g_preempt_test_nturns;
+    struct preempt_turn *t = &g_preempt_test_turns[n ? n - 1u : 0u];
+    if (n && t->who == me) {
+        if (now - t->last < SCHED_TICK_NS) t->ran += now - t->last;
+        t->last = now;
+        t->ticks = timer_get_ticks() - t->from;
+    } else if (n < PREEMPT_TEST_TURNS) {
+        g_preempt_test_turns[n] = (struct preempt_turn){ .first = now, .last = now, .from = timer_get_ticks(), .who = me };
+        g_preempt_test_nturns = n + 1u;
     }
+    spin_unlock_irqrestore(&g_preempt_test_lock, s);
+}
+
+// What is wrong with these turns of three that want one CPU all the time; NULL if nothing is.
+//
+// A turn lasts from the last read of the one before to the first of the one behind: a CPU that
+// stands still on either side of a switch makes it longer and never shorter. It ends at a tick,
+// with half a tick or less of its slice left. How long is too long is a matter of ticks and not of
+// time: an emulator can raise one late while the CPU computes on, and until it comes no scheduler
+// can end a turn. And each has its next turn only behind both others.
+static const char *preempt_test_judge(const struct preempt_turn *t, u32 n) {
+    // In the order that is asked below, six are two for each.
+    if (n < 6u) return "one of the three had fewer than two turns (preempt_check_irq not firing?)";
+    for (u32 i = 0; i < n; i++) {
+        if (i >= 2u && t[i].who == t[i - 2u].who) return "one of the three was passed over";
+        if (t[i].ticks * SCHED_TICK_NS >= THREAD_SLICE_NS + 2u * SCHED_TICK_NS) return "a turn went on past its slice";
+        // The first has a slice that was begun before, and the last is not over.
+        if (i == 0 || i + 1u == n) continue;
+        if (t[i + 1u].first - t[i - 1u].last < THREAD_SLICE_NS - SCHED_TICK_NS) return "a turn ended before its slice";
+    }
+    return NULL;
+}
+
+static void preempt_test_say(const char *why, const struct preempt_turn *t, u32 n) {
+    static const char *const names[] = { " a ", " b ", " boot " };
+    uart_puts("PREEMPT(");
+    uart_puts(why ? why : "fair");
+    uart_puts("; us, and of them running:");
+    for (u32 i = 0; i < n; i++) {
+        uart_puts(names[t[i].who]);
+        uart_putdec((t[i].last - t[i].first) / 1000u);
+        uart_puts("/");
+        uart_putdec(t[i].ran / 1000u);
+    }
+    uart_puts(") ");
+}
+
+static void preempt_test_thread_a(void) {
+    while (g_preempt_test_running) preempt_test_mark(0);
     // Exit signaled: park TERMINALLY for the reap. A bare sched() here was a
     // yield -- still RUNNABLE, stealable by an idle peer, and thread_free raced
     // the thread it had started running.
@@ -154,9 +212,7 @@ static void preempt_test_thread_a(void) {
 }
 
 static void preempt_test_thread_b(void) {
-    while (g_preempt_test_running) {
-        g_preempt_test_counter[1]++;
-    }
+    while (g_preempt_test_running) preempt_test_mark(1);
     test_kthread_park_terminal(&g_preempt_test_exited[1]);
 }
 
@@ -165,11 +221,11 @@ void test_sched_preemption_smoke(void) {
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree must be empty at test entry");
 
-    g_preempt_test_running    = true;
-    g_preempt_test_counter[0] = 0;
-    g_preempt_test_counter[1] = 0;
-    g_preempt_test_exited[0]  = false;
-    g_preempt_test_exited[1]  = false;
+    g_preempt_test_running   = true;
+    g_preempt_test_exited[0] = false;
+    g_preempt_test_exited[1] = false;
+    g_preempt_test_nturns    = 0;
+    preempt_test_mark(PREEMPT_TEST_BOOT);
 
     struct Thread *ta = sched_test_kthread(preempt_test_thread_a);
     struct Thread *tb = sched_test_kthread(preempt_test_thread_b);
@@ -181,41 +237,25 @@ void test_sched_preemption_smoke(void) {
     TEST_EXPECT_EQ(sched_runnable_count(), 2u,
         "two threads ready'd into the run tree");
 
-    // Wait window. boot is current; sched_tick decrements boot's slice;
-    // when expired, preempt_check_irq → sched() picks ta. ta busy-
-    // loops; its slice decrements; preempt; tb runs. Eventually rotate
-    // back to boot which is in WFI inside timer_busy_wait_ticks.
-    //
-    // 40 ticks: with 6-tick slice and 3 active threads, each thread
-    // gets ~3 slices (≈ 18 increments of its counter — but counter
-    // increments at busy-loop rate which is millions per ms, so the
-    // counter value is huge, just non-zero is the bar).
-    timer_busy_wait_ticks(40);
+    // Boot has what is left of its slice, then ta one, tb one and boot again: with slices of 6
+    // ticks each of them has begun its second turn, and ended it but for boot, by the 36th.
+    const struct Thread *idle = sched_idle_thread(0);
+    const u64 idled = __atomic_load_n(&idle->nsched, __ATOMIC_RELAXED);
+    const u64 until = timer_get_ticks() + 40u;
+    while (timer_get_ticks() < until) preempt_test_mark(PREEMPT_TEST_BOOT);
+    preempt_test_mark(PREEMPT_TEST_BOOT);
+    const u32 n = g_preempt_test_nturns;
+    const bool idle_ran = __atomic_load_n(&idle->nsched, __ATOMIC_RELAXED) != idled;
 
-    // Signal exit. Threads check on their next iteration and break.
+    // Signal exit. Threads check on their next iteration and break. 5 ticks is generous for
+    // that: they find the flag at the beginning of their next turn.
     g_preempt_test_running = false;
-
-    // Allow the threads to finish their loops + reach sched(). Each
-    // exits at most one busy-loop iteration after observing the flag,
-    // then yields. 5 ticks is generous (each thread needs ≤ 1 slice
-    // to drain).
     timer_busy_wait_ticks(5);
 
-    // Both threads must have run.
-    TEST_ASSERT(g_preempt_test_counter[0] > 0,
-        "ta did not run (preempt_check_irq not firing?)");
-    TEST_ASSERT(g_preempt_test_counter[1] > 0,
-        "tb did not run (preempt_check_irq not firing?)");
-
-    // Loose fairness: 10× tolerance. Each thread should get roughly
-    // a third of the CPU time over the wait window. With slice
-    // quantization, ratios within 10× indicate the rotation is
-    // working — without preemption one thread would have ALL the CPU
-    // and the other would have ZERO (deadlock from busy loop).
-    u64 a = g_preempt_test_counter[0];
-    u64 b = g_preempt_test_counter[1];
-    TEST_ASSERT(a < (u64)10 * b && b < (u64)10 * a,
-        "preemption is severely unfair (>10× imbalance)");
+    const char *const why = preempt_test_judge(g_preempt_test_turns, n);
+    if (why) preempt_test_say(why, g_preempt_test_turns, n);
+    TEST_ASSERT(why == NULL, "the three did not take turns, each for a slice");
+    TEST_ASSERT(!idle_ran, "the idle thread had the CPU while three others wanted it");
 
     // Cleanup. Both threads parked terminally after exiting their loops
     // (EXITING, off the tree); the joins reap them.
@@ -224,6 +264,42 @@ void test_sched_preemption_smoke(void) {
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree empty after thread_free");
 }
+
+// The judge by itself, over schedules that no kernel of ours makes. All in ticks: how long a turn
+// was, how many ticks its thread saw handled, and how late it first read the clock.
+struct made_turn { u8 who, length, ticks, late; };
+
+static bool preempt_test_finds(const char *want, const struct made_turn *m, u32 n) {
+    struct preempt_turn t[9];
+    u64 at = 1000u * SCHED_TICK_NS;
+    for (u32 i = 0; i < n; i++) {
+        t[i] = (struct preempt_turn){ .who = m[i].who, .first = at + m[i].late * (u64)SCHED_TICK_NS,
+                                      .last = at + m[i].length * (u64)SCHED_TICK_NS, .ticks = m[i].ticks };
+        at = t[i].last;
+    }
+    const char *got = preempt_test_judge(t, n);
+    if (!want || !got) return want == got;
+    while (*want && *want == *got) { want++; got++; }
+    return *want == '\0';
+}
+
+#define FINDS(want, ...) \
+    preempt_test_finds(want, (const struct made_turn[]){ __VA_ARGS__ }, sizeof((const struct made_turn[]){ __VA_ARGS__ }) / sizeof(struct made_turn))
+
+void test_sched_preemption_judge(void) {
+    TEST_ASSERT(FINDS(NULL, {2,3,3,0}, {0,6,6,0}, {1,6,6,0}, {2,6,6,0}, {0,6,6,0}, {1,6,6,0}, {2,1,1,0}), "fair turns are refused");
+    TEST_ASSERT(FINDS(NULL, {2,3,3,0}, {0,6,6,0}, {1,6,6,0}, {2,6,6,0}, {0,6,6,0}, {1,7,7,0}, {2,6,6,0}, {0,6,6,0}, {1,2,2,0}), "a third turn of two of them is refused");
+    TEST_ASSERT(FINDS(NULL, {2,3,3,0}, {0,20,1,0}, {1,6,6,0}, {2,6,6,0}, {0,6,6,0}, {1,9,4,0}, {2,1,1,0}), "a CPU that stood still is taken for the scheduler's fault");
+    TEST_ASSERT(FINDS(NULL, {2,3,3,0}, {0,6,6,0}, {1,8,2,6}, {2,6,6,0}, {0,6,6,0}, {1,6,6,0}, {2,1,1,0}), "so is one that stood still at a switch");
+    TEST_ASSERT(FINDS(NULL, {2,3,3,0}, {0,6,6,0}, {1,9,6,0}, {2,6,6,0}, {0,6,6,0}, {1,6,6,0}, {2,1,1,0}), "ticks that came late are taken for the scheduler's fault");
+    TEST_ASSERT(FINDS("one of the three had fewer", {2,33,8,0}, {0,6,6,0}, {1,1,1,0}), "boot kept the CPU, and it passes");
+    TEST_ASSERT(FINDS("one of the three had fewer", {2,3,3,0}, {0,6,6,0}, {2,6,6,0}, {0,6,6,0}, {2,6,6,0}), "one never ran, and it passes");
+    TEST_ASSERT(FINDS("a turn ended before", {2,3,3,0}, {0,6,6,0}, {1,4,4,0}, {2,6,6,0}, {0,6,6,0}, {1,4,4,0}, {2,6,6,0}), "slices of 6 and 4 pass");
+    TEST_ASSERT(FINDS("a turn went on", {2,3,3,0}, {0,9,8,0}, {1,6,6,0}, {2,6,6,0}, {0,9,8,0}, {1,6,6,0}, {2,1,1,0}), "slices of 9 and 6 pass");
+    TEST_ASSERT(FINDS("one of the three was passed", {2,6,6,0}, {0,6,6,0}, {2,6,6,0}, {1,6,6,0}, {2,6,6,0}, {0,6,6,0}, {2,6,6,0}, {1,6,6,0}), "two turns for one of the others' pass");
+    TEST_ASSERT(FINDS("one of the three was passed", {2,3,3,0}, {0,6,6,0}, {1,6,6,0}, {0,6,6,0}, {1,6,6,0}, {0,6,6,0}, {2,6,6,0}), "two take turns while the third waits, and it passes");
+}
+#undef FINDS
 
 void test_sched_runnable_count(void) {
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
@@ -1222,7 +1298,7 @@ void test_sched_ender_lets_a_stranded_spinner_go(void) {
     bool smp = smp_cpu_count() >= 2;
     unsigned peer = (smp_cpu_idx_self() + 1u) % smp_cpu_count();
     g_preempt_test_running = true;
-    g_preempt_test_counter[0] = 0;
+    g_preempt_test_nturns = 0;
     __atomic_store_n(&g_preempt_test_exited[0], false, __ATOMIC_RELAXED);
     struct Thread *t = sched_test_kthread(preempt_test_thread_a);
     if (!t) g_preempt_test_running = false;
@@ -1233,8 +1309,8 @@ void test_sched_ender_lets_a_stranded_spinner_go(void) {
     } else {
         ready(t);
     }
-    TEST_YIELD_UNTIL_SOFT(g_preempt_test_counter[0] != 0);
-    bool spun = g_preempt_test_counter[0] != 0;
+    TEST_YIELD_UNTIL_SOFT(g_preempt_test_nturns != 0);
+    bool spun = g_preempt_test_nturns != 0;
     (void)test_kthreads_end();
     TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_preempt_test_exited[0], __ATOMIC_ACQUIRE));
     bool ended = __atomic_load_n(&g_preempt_test_exited[0], __ATOMIC_ACQUIRE);

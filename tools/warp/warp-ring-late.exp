@@ -22,7 +22,7 @@ set ::env(THYLACINE_NOSTORM) 1
 set ::env(THYLACINE_NO_QMP) 1
 set ::env(THYLACINE_NO_SHARE) 1
 # venus needs blob and hostmem together (QEMU refuses the device otherwise).
-set ::env(THYLACINE_GPU_DEV) "virtio-gpu-gl-pci,venus=on,blob=on,hostmem=256M"
+set ::env(THYLACINE_GPU_DEV) "virtio-gpu-gl-pci,venus=on,blob=on,hostmem=4G"
 set ::env(THYLACINE_DISPLAY) egl-headless
 set ::env(THYLACINE_TEST_GPU_SEVER) 1
 if {![info exists ::env(LS_CI_BOOT_TIMEOUT)] || $::env(LS_CI_BOOT_TIMEOUT) < 900} {
