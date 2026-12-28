@@ -334,6 +334,14 @@ js=$frame => stores localhost: session local base cache | /one/a.html | /one/ | 
 open=file://$two/b.html => b - - | /two/b.html | /two/ | 2/2
 js=$frame => stores localhost: nothing | /two/b.html | /two/ | 2/2
 STEPS
+# Nor in another website's page what it keeps as a page of its own, and the other way round.
+run stores-framed <<STEPS
+open=$web/stores.html => stores localhost: nothing | web/stores.html | - | 1/1
+open=$other/w.html => ~w - - \| $o/w\.html \| - \| 2/2
+js=$frame => ~stores localhost: nothing \| $o/w\.html \| - \| 2/2
+js=$frame => ~stores localhost: session local base cache \| $o/w\.html \| - \| 2/2
+open=$web/stores.html => ~stores localhost: session local base( cache)? \| web/stores\.html \| - \| 3/3
+STEPS
 # A worker that pages share is found by its origin, its address and its name. Local pages have none, a website has.
 joins="document.title = '...'; const worker = new SharedWorker('data:text/javascript,' + encodeURIComponent('let n = 0; onconnect = event => event.ports[0].postMessage(++n)'), 'count'); worker.onerror = () => { document.title = 'no worker'; }; worker.port.onmessage = event => { document.title = 'joined as ' + event.data; }"
 run shares <<STEPS
@@ -468,6 +476,17 @@ STEPS
 run joins --taken <<STEPS
 open=$L?stores#$its => ~joins: nothing \| web/taken\.html\?joins# \| - \| 2/2.*
 STEPS
+# Anybody names a website, and asks for what that one keeps as a page of its own. A frame of that site in the page does not help.
+for w in pries embeds; do framed=; [ $w = pries ] || framed="&framed=1"
+run "$w" --taken <<STEPS
+open=$web/stores.html => stores localhost: nothing | web/stores.html | - | 1/1
+open=$other/taken.html?pries#$its$framed => ~pries: its own, nobody else's \| $o/taken\.html\?pries# \| - \| 2/2
+STEPS
+run "$w-locally" --taken <<STEPS
+open=$web/stores.html => stores localhost: nothing | web/stores.html | - | 1/1
+open=$L?pries#$its$framed => pries: its own, nobody else's | /one/taken.html?pries# | /one/ | 2/2
+STEPS
+done
 run fails --taken <<STEPS
 open=$L?leads#then=fails&$its => ~fails: sent \| web/taken\.html\?fails# \| - \| 2/2.*
 back => ~leads: here \| /one/taken\.html\?leads# \| /one/ \| 1/2.*

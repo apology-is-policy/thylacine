@@ -209,6 +209,20 @@ const deeds = {
         const reply = IPC.sendSyncMessage('Networking', 0, id('NetworkStorageManager_ConnectToStorageAreaSync'), 2, body64(its.get('body')));
         tell(places(new Uint8Array(reply.buffer), 'precious').length ? 'read' : 'nothing');
     },
+    // Written word by word: the question for a store that a site keeps as a page of its own. This page's own answers, which shows that the words are right; then
+    // another website's. With a frame of that site in this page (framed) it is no other.
+    pries: async () => {
+        const keeps = (protocol, host, port) => {
+            const origin = [word('uint8_t', 0), word('String', protocol), word('String', host), word('bool', !!port), ...(port ? [word('uint16_t', +port)] : [])];
+            const reply = IPC.sendSyncMessage('Networking', 0, id('NetworkStorageManager_ConnectToStorageAreaSync'), 2,
+                [word('uint8_t', 1), word('uint64_t', 1000000 + performance.now()), word('bool', false), ...origin, ...origin]);
+            return text => places(new Uint8Array(reply.buffer), text).length > 0;
+        };
+        localStorage.setItem('own', 'mine');
+        if (its.get('framed')) await new Promise(done => { const frame = document.createElement('iframe'); frame.onload = done; frame.src = `${web}w.html`; document.body.append(frame); });
+        await later(300);
+        tell(`${keeps(location.protocol.slice(0, -1), location.hostname, location.port)('mine') ? 'its own' : 'not even its own'}, ${keeps('http', 'localhost', its.get('port'))('localhost') ? "another's" : "nobody else's"}`);
+    },
     asks: async () => tell(await readBy(written(body64(its.get('body')), from, to))),
     // A website has a file of the network's process made into a Blob.
     blob: async () => { const n = blobSize('NetworkConnectionToWebProcess_RegisterInternalBlobURLOptionallyFileBacked', url =>
@@ -341,7 +355,11 @@ const deeds = {
             if (isOver || heard.name !== id('WebPage_GoToBackForwardItem')) return;
             isOver = true;
             const way = numberAt(body(heard), 0);
-            for (let at = 0; at + 8 <= whole.length; at += 8) if (numberAt(whole, at) === number) for (let after = 0; after < 1000; after += 20) setTimeout(() => say(message.destinationID, failure, withNumber(whole, at, way)), after);
+            // Before this process does what it is asked to, and long after.
+            for (let at = 0; at + 8 <= whole.length; at += 8) if (numberAt(whole, at) === number) {
+                const lies = () => say(message.destinationID, failure, withNumber(whole, at, way));
+                lies(); for (let after = 0; after < 1000; after += 20) setTimeout(lies, after);
+            }
         });
         tell('sent');
     },
