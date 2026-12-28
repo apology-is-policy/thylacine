@@ -733,6 +733,20 @@ fn ordered_producer_replays_decision_without_repeating_kernel_authority() {
 }
 
 #[test]
+fn a_terminal_that_is_bound_with_the_focus_is_told_of_its_first_loss() {
+    use interaction_events::Body;
+    let (mut c, r) = setup();
+    c.ordered_install(3).unwrap();
+    c.ordered_pop(3).unwrap();
+    c.interaction_request(3, r).unwrap();
+    assert_eq!(matches!(heard(&mut c), Some(Body::Terminal { .. })), true);
+    // No other request has looked at the focus in between.
+    focus(&mut c, None);
+    let lost = heard(&mut c);
+    assert_eq!(matches!(lost, Some(Body::FocusLost { binding: 10, .. })), true, "{lost:?}");
+}
+
+#[test]
 fn ordered_overflow_retires_context_and_reopen_cannot_revive_it() {
     let (mut c,p)=active();c.ordered_install(3).unwrap();
     let first=c.ordered_pop(3).unwrap().unwrap();
