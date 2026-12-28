@@ -13,10 +13,10 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSBitmapFormat, NSBitmapImageRep, NSControlStateValueOff, NSControlStateValueOn,
-    NSCursor, NSDeviceRGBColorSpace, NSEvent, NSEventModifierFlags, NSEventType, NSGraphicsContext,
-    NSImage, NSMenuDidBeginTrackingNotification, NSMenuItem, NSResponder, NSScreen, NSView,
-    NSWindowDidResignKeyNotification,
+    NSApplication, NSBackingStoreType, NSBitmapFormat, NSBitmapImageRep, NSControlStateValueOff,
+    NSControlStateValueOn, NSCursor, NSDeviceRGBColorSpace, NSEvent, NSEventModifierFlags,
+    NSEventTrackingRunLoopMode, NSEventType, NSGraphicsContext, NSImage, NSMenu, NSMenuDidBeginTrackingNotification, NSMenuItem,
+    NSResponder, NSScreen, NSView, NSWindow, NSWindowDidResignKeyNotification, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGSize};
 use objc2_core_graphics::{
@@ -25,7 +25,7 @@ use objc2_core_graphics::{
     CGWarpMouseCursorPosition,
 };
 use objc2_foundation::{
-    ns_string, MainThreadMarker, NSNotificationCenter, NSObject, NSObjectProtocol, NSPoint,
+    ns_string, MainThreadMarker, NSArray, NSDate, NSNotificationCenter, NSObject, NSObjectProtocol, NSPoint,
     NSProcessInfo, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer,
 };
 use objc2_metal::{
@@ -42,6 +42,7 @@ use objc2_quartz_core::{CADisplayLink, CALayer, CAMetalDrawable, CAMetalLayer};
 use crate::display::{pixels, Display, Input, Memory, Order, Pixels, Place, Pointer, Rect, UiInfo};
 use crate::keymap;
 use crate::saved::Free;
+use crate::script::{Hand, Mouse, Step};
 use crate::surfaces::{Frame, Surface};
 
 const SHADERS: &str = r#"
@@ -370,6 +371,42 @@ fn guest_motion(carry: &mut f64, points: f64, scale: f64) -> i32 {
         0.0
     };
     whole as i32
+}
+// What a key can be to a shortcut: its sign with the modifiers of the event, with Shift alone of them, and with none.
+// A layout may have a letter of its own there and Latin's with Command.
+pub fn signs(ev: &NSEvent) -> [String; 3] {
+    let none = ev.charactersByApplyingModifiers(NSEventModifierFlags::empty());
+    [ev.characters(), ev.charactersIgnoringModifiers(), none].map(|s| s.map_or(String::new(), |s| s.to_string()))
+}
+// Whether a shortcut is for the key of these signs (`signs`) with Shift: it says Shift, or has a sign that the key
+// has with Shift alone.
+fn is_with_shift(shortcut: &str, says_shift: bool, signs: &[String; 3]) -> bool {
+    let small = shortcut.to_lowercase();
+    if says_shift || small != shortcut {
+        return !small.is_empty() && signs.iter().any(|s| s.to_lowercase() == small);
+    }
+    !small.is_empty() && signs[1] == shortcut && signs[2] != shortcut
+}
+// Whether an item of the menu, or of one in it, has the event's key with Shift.
+fn has_with_shift(menu: &NSMenu, signs: &[String; 3]) -> bool {
+    menu.itemArray().iter().any(|item| {
+        let shift = item.keyEquivalentModifierMask().contains(NSEventModifierFlags::Shift);
+        is_with_shift(&item.keyEquivalent().to_string(), shift, signs) || item.submenu().is_some_and(|sub| has_with_shift(&sub, signs))
+    })
+}
+// The machine's view that has the keys in the event's own window. A question of the app's has a window of its own.
+pub fn with_the_keys(ev: &NSEvent, mtm: MainThreadMarker) -> Option<Retained<GuestView>> {
+    ev.window(mtm)?.firstResponder()?.downcast::<GuestView>().ok()
+}
+// Whether a window on the screen shows a machine, whichever window has the keys. One that is closed, or in the Dock,
+// is a window of the app's still.
+pub fn shows_a_guest(app: &NSApplication) -> bool {
+    app.windows().iter().any(|w| w.isVisible() && w.contentView().is_some_and(|v| v.downcast::<GuestView>().is_ok()))
+}
+// Whether a menu has the keys: the main loop is then in the mode in which AppKit follows one.
+fn a_menu_has_the_keys() -> bool {
+    // SAFETY: a constant of AppKit's.
+    NSRunLoop::currentRunLoop().currentMode().is_some_and(|mode| *mode == *unsafe { NSEventTrackingRunLoopMode })
 }
 // Now, on the clock an event is stamped with: seconds since the Mac started.
 fn uptime() -> f64 {
@@ -994,6 +1031,7 @@ pub struct Options {
     pub print_stats: bool,
     pub exit_after: Option<f64>,                               // seconds
     pub dump: Option<String>, // a PPM of the pipeline's output, written at exit_after
+    pub script: Option<String>, // a pipe that says what to do, a line at a time (script.rs)
     pub scripted_input: bool, // one second in, a fixed run of key and pointer events through the window
     pub resize_to: Option<(f64, f64)>, // one second in, the window's content set to this many points, and nudged a second later
     pub scripted_bar: bool, // one second in, the content set a point past the scanout each way; then clicks on the picture's corners and on the bars
@@ -1053,6 +1091,9 @@ define_class!(
 
         #[unsafe(method(scripted:))]
         fn scripted(&self, _timer: &NSTimer) { self.scripted_input(); }
+
+        #[unsafe(method(scriptedItem:))]
+        fn scripted_item(&self, _sender: Option<&AnyObject>) { eprintln!("scripted: the menu's own item"); }
 
         #[unsafe(method(resize:))]
         fn resize(&self, _timer: &NSTimer) { self.scripted_resize(); }
@@ -1124,8 +1165,23 @@ define_class!(
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, ev: &NSEvent) {
+            // What a menu lets go by is not the guest's: with Command it would be the bare letter there.
+            if a_menu_has_the_keys() {
+                return;
+            }
             self.settle_modifiers(ev);
             self.key(ev.keyCode(), true);
+        }
+
+        // The app takes a key with Command before AppKit has it (main.rs, sendEvent:). What is asked about here has
+        // Control or Option as well, and is no key of the view's.
+        #[unsafe(method(performKeyEquivalent:))]
+        fn perform_key_equivalent(&self, ev: &NSEvent) -> bool {
+            let others = NSEventModifierFlags::Control | NSEventModifierFlags::Option;
+            if self.ivars().opts.scripted_input && ev.modifierFlags().contains(NSEventModifierFlags::Command) && !ev.modifierFlags().intersects(others) {
+                eprintln!("scripted: AppKit was asked about key {:#x} with Command", ev.keyCode());
+            }
+            false
         }
 
         #[unsafe(method(keyUp:))]
@@ -1580,7 +1636,7 @@ impl GuestView {
         if let Some(r) = iv.renderer.borrow_mut().as_mut() {
             r.upload(&iv.display(), &mut iv.stats.borrow_mut());
         }
-        let Some((rect, _, (tw, th))) = self.picture() else {
+        let Some((_, _, (tw, th))) = self.picture() else {
             eprintln!("scripted: no scanout, the pointer is not tried");
             return;
         };
@@ -1595,9 +1651,7 @@ impl GuestView {
             w: tw,
             h: th,
         };
-        let x = rect.origin.x + (gx as f64 + 0.5) * rect.size.width / tw as f64;
-        let y = rect.origin.y + rect.size.height - (gy as f64 + 0.5) * rect.size.height / th as f64;
-        let p = self.convertPoint_toView(NSPoint::new(x, y), None);
+        let Some(p) = self.over(gx, gy) else { return };
         let wn = window.windowNumber();
         // What the view sent for one event: None if nothing, or else the place it gave it.
         let sent = |ty: NSEventType, button: Option<bool>| {
@@ -1938,6 +1992,43 @@ impl GuestView {
         }
     }
 
+    // A key with Command, or with Shift and Command, is the guest's unless a menu of the app's has it. With
+    // Control or Option as well it goes the way AppKit has for it: Lock Screen and Force Quit are such.
+    // It is a chord there, and a chord is made once: a repeat of the key is not sent. The guest's keyboard has no
+    // word for one, and an older system takes it for another press, and closes a tile for each. Whether it was taken.
+    pub fn command_key(&self, ev: &NSEvent) -> bool {
+        let flags = ev.modifierFlags();
+        if ev.r#type() != NSEventType::KeyDown
+            || !flags.contains(NSEventModifierFlags::Command)
+            || flags.intersects(NSEventModifierFlags::Control | NSEventModifierFlags::Option)
+            || a_menu_has_the_keys()
+        {
+            return false;
+        }
+        // The bar has the app's menus; macOS's own is not in it. With Shift a menu is asked only if an item of its
+        // has that key with Shift, which a person can give it in System Settings: NSMenu goes by the letter, and
+        // where a layout gives a small q, Shift-Command-Q is Quit to it.
+        let shift = flags.contains(NSEventModifierFlags::Shift);
+        let signs = signs(ev);
+        let bar = NSApplication::sharedApplication(self.mtm()).mainMenu();
+        let ours = bar.is_some_and(|bar| {
+            bar.itemArray()
+                .iter()
+                .filter_map(|top| top.submenu())
+                .any(|menu| (!shift || has_with_shift(&menu, &signs)) && menu.performKeyEquivalent(ev))
+        });
+        if !ours && !ev.isARepeat() {
+            // Command may have gone down while another window or macOS had the keys. Without it the guest would
+            // have the letter alone, and type it.
+            let missing = self.ivars().held.borrow().modifiers_missing(flags.0);
+            for code in missing {
+                self.key(code, true);
+            }
+            self.keyDown(ev);
+        }
+        true
+    }
+
     // Where the scanout is shown in the view, how many view points a guest pixel takes, and the
     // scanout's size. None while there is no scanout, or while a frame is being drawn.
     fn picture(&self) -> Option<(NSRect, f64, (u32, u32))> {
@@ -1956,6 +2047,64 @@ impl GuestView {
         let rect = (r.origin.x, r.origin.y, r.size.width, r.size.height);
         let (x, y) = guest_pixel(p.x, p.y, rect, w, h)?;
         Some(Place { x, y, w, h })
+    }
+
+    // The place in the window over the middle of a pixel of the guest's.
+    fn over(&self, gx: u32, gy: u32) -> Option<NSPoint> {
+        let (rect, _, (tw, th)) = self.picture()?;
+        let x = rect.origin.x + (gx as f64 + 0.5) * rect.size.width / tw as f64;
+        let y = rect.origin.y + rect.size.height - (gy as f64 + 0.5) * rect.size.height / th as f64;
+        Some(self.convertPoint_toView(NSPoint::new(x, y), None))
+    }
+
+    // One step of a test's script. Keys and the pointer's events go to the view itself: a window that is not key
+    // keeps a click for itself.
+    pub fn play(&self, step: &Step) {
+        let Some(window) = self.window() else {
+            return eprintln!("script: no window");
+        };
+        let (now, wn) = (uptime(), window.windowNumber());
+        match step {
+            // The guest's keys and no one else's: the view is told itself, and neither AppKit nor macOS hears of an
+            // event. A chord of the guest's may be one of theirs, and Shift-Command-Q is Log Out.
+            Step::Key(hand, code, flags) => {
+                let ty = if *hand == Hand::Flags { NSEventType::FlagsChanged } else { NSEventType::KeyDown };
+                match NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                    ty, NSPoint::new(0.0, 0.0), NSEventModifierFlags(*flags), now, wn, None, ns_string!(""), ns_string!(""), false, *code) {
+                    None => eprintln!("script: no event for {step:?}"),
+                    Some(ev) => match hand {
+                        Hand::Down => self.keyDown(&ev),
+                        Hand::Up => self.keyUp(&ev),
+                        Hand::Flags => self.flagsChanged(&ev),
+                    },
+                }
+            }
+            Step::Mouse(how, x, y, flags) => {
+                let ty = match how {
+                    Mouse::Move => NSEventType::MouseMoved,
+                    Mouse::Drag => NSEventType::LeftMouseDragged,
+                    Mouse::Press => NSEventType::LeftMouseDown,
+                    Mouse::Release => NSEventType::LeftMouseUp,
+                };
+                let ev = self.over(*x, *y).and_then(|p| {
+                    NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                        ty, p, NSEventModifierFlags(*flags), now, wn, None, 0, 1, 1.0)
+                });
+                let sent = ev.is_some_and(|ev| match how {
+                    Mouse::Move | Mouse::Drag => self.pointer(&ev),
+                    Mouse::Press => self.button(&ev, button_code(0), true),
+                    Mouse::Release => self.button(&ev, button_code(0), false),
+                });
+                if !sent {
+                    eprintln!("script: not sent: {step:?}");
+                }
+            }
+            Step::Size(w, h) => window.setContentSize(NSSize::new(*w, *h)),
+            Step::Dump(path) => {
+                self.catch_up();
+                self.dump(path);
+            }
+        }
     }
 
     // Bring the Mac's pointer up to the guest's: its image, whether it shows one, and the size a
@@ -2491,7 +2640,107 @@ impl GuestView {
             app.sendEvent(&ev);
         } // Command down -> 219
         akey(NSEventType::KeyDown, 0x02, cmd); // D down with Command -> 32
+        // Held: a repeat of it is no second press.
+        if let Some(ev) = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::KeyDown, NSPoint::new(0.0, 0.0), cmd, 0.0, wn, None, ns_string!("d"), ns_string!("d"), true, 0x02) {
+            app.sendEvent(&ev);
+        }
         akey(NSEventType::KeyUp, 0x02, cmd); // D up with Command -> 32 release, IF AppKit delivers it
+        // The grave accent with Command is AppKit's, for the next window, and never a view's keyDown: the guest's here.
+        if let Some(ev) = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::KeyDown, NSPoint::new(0.0, 0.0), cmd, 0.0, wn, None, ns_string!("`"), ns_string!("`"), false, 0x32) {
+            app.sendEvent(&ev);
+        }
+        akey(NSEventType::KeyUp, 0x32, cmd);
+        // An item of the app's own menu has its key before the guest does, and only the key it names: with Shift as
+        // well it is the guest's, the letter small as some layouts have it, or closing a tile would be Quit; and the
+        // Shift that no event said was down goes down first. K has Shift in its item, as a person can give one. With
+        // Control or Option as well the view does not take a key. J, for which macOS has nothing: Q with either
+        // would leave the session or lock it.
+        if let Some(menu) = app.mainMenu().and_then(|bar| bar.itemAtIndex(0)?.submenu()) {
+            let named = |other: NSEventModifierFlags, name: &NSString, vk: u16, window: isize| {
+                NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                    NSEventType::KeyDown, NSPoint::new(0.0, 0.0), cmd | other, 0.0, window, None, name, name, false, vk)
+            };
+            let j = |other: NSEventModifierFlags, name: &NSString| named(other, name, 0x26, wn);
+            // SAFETY: the selector is this view's own, and the view outlives the script.
+            unsafe {
+                let it = menu.addItemWithTitle_action_keyEquivalent(ns_string!("Trial"), Some(sel!(scriptedItem:)), ns_string!("j"));
+                it.setTarget(Some(self));
+                for ev in [j(none, ns_string!("j")), j(NSEventModifierFlags::Shift, ns_string!("j"))].into_iter().flatten() {
+                    app.sendEvent(&ev);
+                }
+                menu.removeItem(&it);
+            }
+            akey(NSEventType::KeyUp, 0x26, cmd | NSEventModifierFlags::Shift);
+            // The keyboard's own event has the letter two ways, with Shift and with Command, and NSMenu goes by both:
+            // this one is made as macOS makes them, on the layout that the Mac has, and is no window's.
+            let k = CGEvent::new_keyboard_event(None, 0x28, true).and_then(|cg| {
+                CGEvent::set_flags(Some(&cg), CGEventFlags((cmd | NSEventModifierFlags::Shift).0 as u64));
+                NSEvent::eventWithCGEvent(&cg)
+            });
+            match k.and_then(|ev| Some((ev.characters()?, ev))) {
+                // SAFETY: as above.
+                Some((letter, ev)) => unsafe {
+                    let it = menu.addItemWithTitle_action_keyEquivalent(ns_string!("Trial"), Some(sel!(scriptedItem:)), &letter.lowercaseString());
+                    it.setTarget(Some(self));
+                    it.setKeyEquivalentModifierMask(cmd | NSEventModifierFlags::Shift);
+                    if !self.command_key(&ev) {
+                        eprintln!("scripted: wrong: K with Shift and Command was not taken");
+                    }
+                    menu.removeItem(&it);
+                },
+                None => eprintln!("scripted: wrong: no event was made for K"),
+            }
+            for (other, name) in [(NSEventModifierFlags::Control, "Control"), (NSEventModifierFlags::Option, "Option")] {
+                if j(other, ns_string!("j")).is_none_or(|ev| self.command_key(&ev)) {
+                    eprintln!("scripted: wrong: J with Command and {name} was taken");
+                }
+            }
+            // A key for another window of the app's, a question say, is not the guest's.
+            // SAFETY: released-when-closed is turned off, as a window outside a controller needs.
+            let other = unsafe {
+                let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(80.0, 40.0));
+                let w = NSWindow::initWithContentRect_styleMask_backing_defer(
+                    NSWindow::alloc(self.mtm()), frame, NSWindowStyleMask::Titled, NSBackingStoreType::Buffered, false);
+                w.setReleasedWhenClosed(false);
+                w
+            };
+            // It is asked and not sent: AppKit gives a key to the window that has the keys, whichever the event names,
+            // and which one has them, if any, depends on who is at the Mac.
+            for (window, guests) in [(wn, true), (other.windowNumber(), false)] {
+                let ev = named(none, ns_string!("j"), 0x26, window).filter(|ev| ev.window(self.mtm()).is_some());
+                if ev.is_none_or(|ev| with_the_keys(&ev, self.mtm()).is_some() != guests) {
+                    eprintln!("scripted: wrong: whose J with Command is, in a window of the guest's: {guests}");
+                }
+            }
+            other.close();
+            // What a menu that is open lets go by is not the guest's, neither with Command nor as the letter alone.
+            for flags in [cmd, none] {
+                let app = app.clone();
+                let ev = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                    NSEventType::KeyDown, NSPoint::new(0.0, 0.0), flags, 0.0, wn, None, ns_string!("j"), ns_string!("j"), false, 0x26);
+                let block = RcBlock::new(move || {
+                    if let (true, Some(ev)) = (a_menu_has_the_keys(), &ev) {
+                        eprintln!("scripted: J while a menu has the keys");
+                        app.sendEvent(ev);
+                    }
+                });
+                // SAFETY: a constant of AppKit's, and the block runs on this thread, before the loop below ends.
+                unsafe {
+                    let here = NSRunLoop::currentRunLoop();
+                    here.performInModes_block(&NSArray::from_slice(&[NSEventTrackingRunLoopMode]), &block);
+                    here.runMode_beforeDate(NSEventTrackingRunLoopMode, &NSDate::dateWithTimeIntervalSinceNow(0.1));
+                }
+            }
+        }
+        // Log Out's chord is macOS's again when no guest is on the screen.
+        if let Some(w) = self.window() {
+            let before = shows_a_guest(&app);
+            w.orderOut(None);
+            eprintln!("scripted: a guest is on the screen: {before}, and with its window away: {}", shows_a_guest(&app));
+            w.orderFrontRegardless();
+        }
         let fl = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
             NSEventType::FlagsChanged, NSPoint::new(0.0, 0.0), none, 0.0, wn, None, ns_string!(""), ns_string!(""), false, 0x37);
         if let Some(ev) = fl {
@@ -2509,15 +2758,7 @@ impl GuestView {
     // write what the pipeline makes of it.
     pub fn finish(&self) {
         let iv = self.ivars();
-        if let Some(r) = iv.renderer.borrow_mut().as_mut() {
-            r.upload(&iv.display(), &mut iv.stats.borrow_mut());
-        }
-        // A display that sleeps gives no ticks, so the pointer is brought up to date here as well,
-        // and with it what is drawn of the guest's own.
-        self.wear_pointer();
-        if let Some(r) = iv.renderer.borrow_mut().as_mut() {
-            self.draw_pointer(r);
-        }
+        self.catch_up();
         let b = self.bounds();
         let told = match iv.told.get() {
             Some(t) => format!(
@@ -2571,33 +2812,56 @@ impl GuestView {
                     lag_said(iv.lag.get().ever)
                 );
             }
-            if let Some(path) = &iv.opts.dump {
-                match r.snapshot() {
-                    Some((w, h, rgb)) => {
-                        let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
-                        out.extend_from_slice(&rgb);
-                        match std::fs::write(path, out) {
-                            Ok(()) => eprintln!("dump: {w}x{h} to {path}"),
-                            Err(e) => eprintln!("dump: {path}: {e}"),
-                        }
-                    }
-                    None => eprintln!("dump: no scanout to show"),
+        }
+        if let Some(path) = &iv.opts.dump {
+            self.dump(path);
+        }
+    }
+
+    // The frame and the pointer as the guest has them now. A display that sleeps gives no ticks, and a
+    // script does not wait for one.
+    fn catch_up(&self) {
+        let iv = self.ivars();
+        if let Some(r) = iv.renderer.borrow_mut().as_mut() {
+            r.upload(&iv.display(), &mut iv.stats.borrow_mut());
+        }
+        self.wear_pointer();
+        if let Some(r) = iv.renderer.borrow_mut().as_mut() {
+            self.draw_pointer(r);
+        }
+    }
+
+    // The pipeline's output as a PPM, and beside it the pointer that the Mac wears.
+    fn dump(&self, path: &str) {
+        let iv = self.ivars();
+        let (guard, worn) = (iv.renderer.borrow(), iv.worn.borrow());
+        let Some(r) = guard.as_ref() else {
+            return eprintln!("dump: nothing is drawn yet");
+        };
+        match r.snapshot() {
+            Some((w, h, rgb)) => {
+                let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+                out.extend_from_slice(&rgb);
+                match std::fs::write(path, out) {
+                    Ok(()) => eprintln!("dump: {w}x{h} to {path}"),
+                    Err(e) => eprintln!("dump: {path}: {e}"),
                 }
-                // The pointer the Mac wears, beside the picture: <name>-pointer.ppm.
-                if let (Some(p), Some(cursor), true) = (&worn.image, &worn.cursor, worn.on) {
-                    let beside = format!("{}-pointer.ppm", path.trim_end_matches(".ppm"));
-                    match over_grey(cursor, p.w, p.h) {
-                        Some(rgb) => {
-                            let mut out = format!("P6\n{} {}\n255\n", p.w, p.h).into_bytes();
-                            out.extend_from_slice(&rgb);
-                            match std::fs::write(&beside, out) {
-                                Ok(()) => eprintln!("dump: pointer {}x{} to {beside}", p.w, p.h),
-                                Err(e) => eprintln!("dump: {beside}: {e}"),
-                            }
-                        }
-                        None => eprintln!("dump: the pointer could not be drawn"),
+            }
+            None => eprintln!("dump: no scanout to show"),
+        }
+        // The pointer the Mac wears, beside the picture: <name>-pointer.ppm.
+        if let (Some(p), Some(cursor), true) = (&worn.image, &worn.cursor, worn.on) {
+            let beside = format!("{}-pointer.ppm", path.trim_end_matches(".ppm"));
+            match over_grey(cursor, p.w, p.h) {
+                Some(rgb) => {
+                    let mut out = format!("P6\n{} {}\n255\n", p.w, p.h).into_bytes();
+                    out.extend_from_slice(&rgb);
+                    match std::fs::write(&beside, out) {
+                        Ok(()) => eprintln!("dump: pointer {}x{} to {beside}", p.w, p.h),
+                        Err(e) => eprintln!("dump: {beside}: {e}"),
                     }
                 }
+                None => eprintln!("dump: the pointer could not be drawn"),
             }
         }
     }
@@ -2676,7 +2940,7 @@ impl GuestView {
 
 #[cfg(test)]
 mod tests {
-    use super::{
+    use super::{is_with_shift, 
         began, button_code, fit, guest_motion, guest_pixel, lag_said, notches, place,
         pointer_scale, replace, stale_at, stamp, uptime, Lag, Renderer, Stats, Way, LAG_MOST,
         LAG_SPAN, STALE_WITHIN,
@@ -2731,6 +2995,28 @@ mod tests {
             );
         }
         out
+    }
+
+    #[test]
+    fn a_shortcut_with_shift_is_found_by_any_sign_of_its_key() {
+        // A key's sign with Shift and Command, with Shift alone, and with neither, on an American keyboard.
+        let key = |s: [&str; 3]| s.map(str::to_string);
+        let (q, minus, slash, one) = (key(["q", "Q", "q"]), key(["-", "_", "-"]), key(["/", "?", "/"]), key(["1", "!", "1"]));
+        for (shortcut, says_shift, signs) in [
+            ("q", true, &q), ("Q", false, &q), ("Q", true, &q),
+            ("-", true, &minus), ("_", true, &minus), ("_", false, &minus),
+            ("?", false, &slash), ("/", true, &slash), ("1", true, &one), ("!", false, &one),
+        ] {
+            assert!(is_with_shift(shortcut, says_shift, signs), "{shortcut} {says_shift}");
+        }
+        // One without Shift is not meant, nor another key's, nor none.
+        for (shortcut, says_shift, signs) in [("q", false, &q), ("-", false, &minus), ("/", false, &slash), ("w", true, &q), ("", true, &q), ("", false, &q)] {
+            assert!(!is_with_shift(shortcut, says_shift, signs), "{shortcut} {says_shift}");
+        }
+        // A layout whose Shift changes nothing on the key, and one that has Latin's letter with Command alone.
+        assert!(!is_with_shift("q", false, &key(["q", "q", "q"])));
+        assert!(is_with_shift("q", true, &key(["Q", "\u{419}", "\u{439}"])));
+        assert!(!is_with_shift("", true, &key(["", "", ""])), "a dead key has no sign, and an item without a shortcut none");
     }
 
     #[test]

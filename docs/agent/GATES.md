@@ -336,6 +336,7 @@ sudo tools/sigwatch.sh                  # watch -> build/sigwatch.jsonl
 # gate-mac-app-helper, gate-mac-app-boot and gate-macrunner-headless. service.sh and boot.sh want
 # the build directory of a guest (a ci image) and clone its images; boot.sh boots three of them and
 # takes about 9 minutes, or name its legs. No other machine of the same bundle may run meanwhile.
+# hour.py (gate-mac-app-hour) wants a bundle with a guest for people in it.
 macrunner/helper/build.sh               # our QEMU, as a service and as a plain program
 macrunner/bundle.sh --guest build --developer   # the app with it, and a guest for boot.sh's first run
 cargo test --locked --manifest-path macrunner/app/Cargo.toml
@@ -352,6 +353,7 @@ THYLACINE_QEMU=$M/helper/qemu-system-aarch64 THYLACINE_MAC_APP=$M/app/release/th
     macrunner/app/test/headless.sh      # the window and its input, against a QEMU with no guest
 macrunner/app/test/service.sh build     # what the service refuses, and one that never answers
 macrunner/app/test/boot.sh build        # a guest from start to end, restarts, a full disk, the first run
+macrunner/app/test/hour.py $M/Thylacine.app <new directory> [--rounds 3]  # as a person uses it, for an hour
 macrunner/app/test/pack.py              # what pack-guest.py refuses, and that it packs what is there
 macrunner/app/test/licences.py          # what is in the system has its notice, and nothing without one gets in
 
