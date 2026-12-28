@@ -43,12 +43,12 @@ Writing takes one word or two, whole in one write; anything else is `EINVAL` and
 | Written | Does |
 |---|---|
 | `hangup off`, `hangup reboot` | begins the shutdown (section 4) and keeps which of the two it ends in. The first asker's choice stands. Asking again ends what is there still, and no longer waits for a program that hangs in its last close |
-| `off` | PSCI `SYSTEM_OFF`, at once |
-| `reboot` | PSCI `SYSTEM_RESET`, at once |
+| `off` | PSCI `SYSTEM_OFF`, at once; without PSCI the board's power block, which has the firmware halt |
+| `reboot` | PSCI `SYSTEM_RESET`, at once; without PSCI the board's power block |
 
 The right is asked at the open and again at each write, of the process that writes: a descriptor
 passed on gives nothing. A refusal is `EACCES`. `off` and `reboot` do not ask whether a shutdown has
-begun, as Plan 9's do not. A machine without PSCI answers `EOPNOTSUPP`.
+begun, as Plan 9's do not. A machine with neither answers `EOPNOTSUPP`.
 
 `hangup` from a process that the hangup itself will end is a request to somebody else. It answers
 `EOPNOTSUPP` unless a **keeper** has the file open for writing: a process that has `CAP_POWER` and goes on
@@ -221,7 +221,7 @@ display too.
 | a panel of the trusted path is open | the sessions are ended at once; the lines wait until the panel is over, for a minute at most, and the next steps with them |
 | the file server does not end | 20 seconds, then on: what the commit covered is safe |
 | the driver dies | the warden starts it again, and it finds the state closing and goes on; it does not know what the file server has answered, so one that had saved and ends then is said to have given no answer |
-| no PSCI | the console says that the machine can be switched off by hand |
+| neither PSCI nor a power block that the kernel knows | the console says that the machine can be switched off by hand |
 
 The Mac app has its own bound over all of it (MAC-RUNNER 4.4).
 

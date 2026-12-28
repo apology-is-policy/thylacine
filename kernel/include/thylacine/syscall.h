@@ -80,12 +80,39 @@ enum {
     // handle. The PA is stable for the handle's lifetime; the kernel
     // doesn't migrate the pages.
     //
+    // On a board whose devices do not reach all of its memory, or do not see the
+    // CPU's caches, the buffer comes from a part of it that is kept for them:
+    //   - It is not cacheable. There is no cache to clean, exclusive and atomic
+    //     instructions have no defined effect in it, and a barrier still has to
+    //     order the writes before the one that starts the device: of the outer
+    //     shareable domain (`dmb oshst`), for an inner one does not reach it.
+    //   - Once its address was told (SYS_DMA_MAP, SYS_DMA_SEGMENTS) its pages go to
+    //     nobody again before the machine starts anew, also when the driver closes
+    //     the handle itself. A driver makes its buffers once and keeps them.
+    //     -T_E_NOMEM: that part is used up, or the board has none.
+    //   - 4 MiB in one piece, exactly, are to be had by a Proc whose own
+    //     allowance is as large: a frame of a panel.
+    //   - The address is the CPU's. What the device has to be told is another one
+    //     where its bus has `dma-ranges`; the driver works it out from there.
+    //
     // SYS_DMA_MAP installs a user-VA mapping for an existing KOBJ_DMA
     // handle and returns the underlying PA so the driver can embed it
     // into device-visible descriptors (VirtIO virtqueue rings etc.).
     // Returns a non-negative PA on success; -1 on failure. PA fits in
     // 40 bits (IPS bound at v1.0) so the sign bit is never set for a
-    // valid PA; negative return is unambiguously an error.
+    // valid PA; a negative return is an error, but for SYS_DMA_MAP_PA_SCATTERED.
+    //
+    // An address is told once and for good. A driver whose device the kernel may be
+    // unable to stop (an allowance with anything but virtio slots and PCI functions in
+    // it, or with no registers at all) has the pages of any buffer whose address it was
+    // told until the machine starts anew, on every board. A weave or a GPU BO has no
+    // address for a program without registers: SYS_DMA_MAP maps it and answers
+    // SYS_DMA_MAP_PA_SCATTERED, SYS_DMA_SEGMENTS -1. Another program's device goes to it by
+    // SYS_SEAT_IMPORT, and that one is told. Where no part of the memory is kept for devices,
+    // 64 MiB may go this way; after that such a driver is told no address: SYS_DMA_MAP
+    // answers -T_E_NOMEM and has mapped nothing, and so does SYS_DMA_SEGMENTS. A buffer in
+    // several pieces has no one address to tell, so that one is still mapped
+    // (SYS_DMA_MAP_PA_SCATTERED), and its list is refused.
     SYS_DMA_CREATE  = 6,    // arg: size (x0), rights (x1)
     SYS_DMA_MAP     = 7,    // arg: handle (x0), vaddr (x1), prot (x2)
 
@@ -2469,6 +2496,9 @@ enum {
     // discloses the same thing: where the caller's own buffer physically
     // lives. REFUSES when count > max_entries rather than truncating -- a
     // short list would be attached as a whole backing and read past its end.
+    // -T_E_NOMEM as SYS_DMA_MAP. On a board that keeps a part of its memory for
+    // devices the list of a surface or of a GPU's buffer is refused: such an object
+    // lies anywhere, and a device that is sent there may end up elsewhere.
     // 110 and 111 implement SYS_CONSOLE_EPISODE and SYS_CAP_GRANT_IMPERIUM.
     // Do not fill them: both numbers already have consumers on a live branch,
     // and duplicate enum values are legal C -- a second minting would compile
@@ -3204,6 +3234,9 @@ _Static_assert(__builtin_offsetof(struct t_file_lock, pid)   == 24, "t_file_lock
 // is correct: code written against a single PA cannot drive a scattered
 // buffer, and failing beats programming a device to run off the end of the
 // first block. Callers that can, call SYS_DMA_SEGMENTS.
+//
+// Also the answer for a surface or a GPU's buffer of any size on a board that keeps a
+// part of its memory for devices: there it is all that is said, and SYS_DMA_SEGMENTS refuses.
 #define SYS_DMA_MAP_PA_SCATTERED  ((s64)-2)
 
 // WEAVE-SKEIN: one entry of SYS_DMA_SEGMENTS' output -- a physically-
@@ -4849,7 +4882,7 @@ hidx_t sys_console_open_for_proc(struct Proc *p);
 s64 sys_dir_landed_name(struct Proc *p, const char *path, u64 len,
                         char *joined, u32 joined_cap,
                         char *name, u32 name_cap);
-s64 sys_dma_segments_handler(u64 hraw, u64 buf_va, u64 max_entries);
+s64 sys_dma_segments_for_proc(struct Proc *p, u64 hraw, u64 buf_va, u64 max_entries);
 __attribute__((noreturn)) void sys_exit_group_for_test(u64 status);
 s64 sys_getgid_handler(u64 a0, u64 a1, u64 a2, u64 a3);
 s64 sys_getpid_handler(u64 a0, u64 a1, u64 a2, u64 a3);

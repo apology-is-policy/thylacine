@@ -515,6 +515,20 @@ case "$result" in
             grep -a 'devsrv: no place for the service ' "$LOG_FILE" >&2 || true
             exit 1
         fi
+        # QEMU's machine has no device that the kernel could not stop, so no program's buffers are lost there
+        # (mm/devmem.c says so in this line). The suite's own come from the kernel.
+        lost="$(grep -aE 'devices: .+ leaves? [0-9]+ KiB behind' "$LOG_FILE" | grep -av 'devices: the kernel leaves ' || true)"
+        if [[ -n "$lost" ]]; then
+            echo "==> FAIL: a program's buffers were taken for ones that a device may still go to." >&2
+            echo "$lost" >&2
+            exit 1
+        fi
+        # QEMU's machine has a clock chip. A program that finds none there does not see the date.
+        if grep -aqE '^(pouch-hello|tls-smoke): .*(no clock chip|no date on this machine)' "$LOG_FILE"; then
+            echo "==> FAIL: a program takes this machine for one without a clock chip." >&2
+            grep -aE '^(pouch-hello|tls-smoke): .*(no clock chip|no date on this machine)' "$LOG_FILE" >&2 || true
+            exit 1
+        fi
         # A close's unlock that never reached a live server: the open keeps its
         # locks until its last reference clunks the fid.
         if grep -aq '9p: close: unlock of fid' "$LOG_FILE"; then
@@ -578,6 +592,9 @@ case "$result" in
                             2:*|3:on:tcg|3:auto:tcg|3:auto:hvf) return 1 ;;   # run-vm.sh declares it for these
                         esac
                         return 0 ;;
+                    # What a board has and QEMU's virt never: a bus whose devices reach a part of
+                    # the memory, the BCM2711's generator of random numbers.
+                    thylacine.devmem|thylacine.rng200) return 0 ;;
                     /lib/libc.so) [[ ! -f "$REPO_ROOT/build/sysroot/lib/libc.so" ]] ;;
                     *) return 1 ;;
                 esac

@@ -14,6 +14,7 @@
 
 #include "../arch/arm64/mmu.h"
 #include "../arch/arm64/uart.h"
+#include <thylacine/power.h>
 #include <thylacine/proc.h>
 #include <thylacine/sched.h>
 #include <thylacine/thread.h>
@@ -299,7 +300,7 @@ static void provoke_kstack_overflow_peer(void) {
 // ---------------------------------------------------------------------------
 // secondary_stack_guard — write into a secondary CPU's boot-stack guard
 // page. P5-secondary-stack-guard maps the leading page of every
-// g_secondary_boot_stacks slot no-access (build_page_tables, mmu.c); the
+// g_secondary_boot_stacks slot no-access (mmu_build_first, mmu.c); the
 // write raises a data abort with FAR inside the guard, and the exception
 // handler's addr_is_stack_guard() recognizes it → extinction("kernel
 // stack overflow"). Pre-fix the slot was bare RW BSS and the write
@@ -326,7 +327,7 @@ static void provoke_secondary_stack_guard(void) {
 
 // ---------------------------------------------------------------------------
 // overflow_stack_guard — write into an overflow stack's guard page (smp.h),
-// mapped no-access by build_page_tables. The dump that runs on one has this below
+// mapped no-access by mmu_build_first. The dump that runs on one has this below
 // it, and a stack the gate never saw fault is a guess.
 // ---------------------------------------------------------------------------
 
@@ -345,7 +346,7 @@ static void provoke_overflow_stack_guard(void) {
 // ---------------------------------------------------------------------------
 // bootcpu_idle_guard (#867) — write into cpu0's idle-stack guard page.
 // g_bootcpu_idle_stack is a struct secondary_stack whose leading page is mapped
-// no-access by build_page_tables (mmu.c), exactly like the secondary slots; the
+// no-access by mmu_build_first (mmu.c), exactly like the secondary slots; the
 // write raises a data abort with FAR inside the guard, and fault.c's
 // stack_guard_overflow_msg recognizes it → extinction("kernel stack overflow
 // (bootcpu-idle guard)"). Pre-#867 the page was bare RW BSS and the write landed
@@ -580,6 +581,21 @@ void fault_test_run(void) {
 #elif defined(THYLACINE_FAULT_TEST_extinction_peer_chatter)
     uart_puts("  fault-test: invoking extinction_peer_chatter...\n");
     provoke_extinction_peer_chatter();
+#elif defined(THYLACINE_FAULT_TEST_machine_off) || defined(THYLACINE_FAULT_TEST_machine_reboot)
+    // No fault, and no line of its own: tools/board-boots.py --ends asks the emulator how it ended.
+#ifdef THYLACINE_FAULT_TEST_machine_off
+    (void)power_write(kproc(), "off", 3);
+#else
+    (void)power_write(kproc(), "reboot", 6);
+#endif
+    uart_puts("FAIL: the machine is still there\n");
+#elif defined(THYLACINE_FAULT_TEST_el2_trap)
+    // From a kernel that came from EL2: the CPU ends there, and tools/board-boots.py --stop reads why.
+    uart_puts("  fault-test: invoking el2_trap...\n");
+    __asm__ __volatile__("hvc #0" ::: "x0", "x1", "x2", "x3", "memory", "cc");
+    uart_puts("FAIL: the HVC came back\n");
+#elif defined(THYLACINE_FAULT_TEST_bus_error)
+    uart_puts("FAIL: an SError waits since start.S, and nobody has asked\n");
 #else
     // No fault test selected — production build.
 #endif

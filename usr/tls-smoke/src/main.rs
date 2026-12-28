@@ -104,6 +104,31 @@ fn loopback_rejects_untrusted() -> bool {
     }
 }
 
+/// A machine without a clock chip has no date (ARCH 22.6): its wall clock begins at 1970.
+fn has_a_date() -> bool {
+    libthyla_rs::time::SystemTime::now().since_epoch().as_secs() >= 1_577_836_800
+}
+
+/// There the certificate is not valid yet, and a verifier that takes it all the same does not look at the time.
+fn loopback_refuses_without_a_date() -> bool {
+    let pair = tls::load_roots_pem(LOOPBACK_CERT)
+        .and_then(|roots| Ok((tls::client_config(roots), tls::server_config_single_cert(LOOPBACK_CERT, LOOPBACK_KEY)?)));
+    let Ok((client, server)) = pair else {
+        t_putstr("tls-smoke: loopback config FAILED\n");
+        return false;
+    };
+    match tls::loopback_roundtrip(client, server, LOOPBACK_HOST, b"GET /", b"200") {
+        Err(e) if alloc::format!("{:?}", e).contains("NotValidYet") => {
+            t_putstr("tls-smoke: no date on this machine, and the certificate is refused as not valid yet\n");
+            true
+        }
+        other => {
+            t_putstr(&alloc::format!("tls-smoke: without a date the certificate is not refused for it: {:?}\n", other.err()));
+            false
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
     // 1. net-7c-1: the ClientHello prover. 0x16 = TLS handshake ContentType.
@@ -115,6 +140,11 @@ pub extern "C" fn rs_main() -> i64 {
             t_putstr("tls-smoke: ClientHello FAILED\n");
             unsafe { t_exits(1) }
         }
+    }
+
+    if !has_a_date() {
+        let refused = loopback_refuses_without_a_date() && loopback_rejects_untrusted();
+        unsafe { t_exits(!refused as i64) }
     }
 
     // 2. net-7c-2: the deterministic full-handshake + cert-verify + round-trip.

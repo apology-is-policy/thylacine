@@ -111,7 +111,7 @@ extern u64 g_pac_keys[8];
 // (mapped no-access) followed by the 16 KiB usable stack. The slot is
 // page-aligned; the stack grows DOWN from the top of `usable`, so an
 // overflow past the usable bottom crosses into `guard` and faults —
-// build_page_tables (mmu.c) zeroes the guard's L3 PTE, and
+// mmu_build_first (mmu.c) zeroes the guard's L3 PTE, and
 // addr_is_stack_guard (fault.c) recognizes the FAR and extincts with
 // "kernel stack overflow". This mirrors the boot CPU's
 // `_boot_stack_guard` (kernel.ld + mmu.c). Before P5-secondary-stack-
@@ -137,7 +137,7 @@ _Static_assert(sizeof(struct secondary_stack) == SECONDARY_STACK_SLOT_SIZE,
 _Static_assert(__builtin_offsetof(struct secondary_stack, guard) == 0,
                "guard must lead the slot so the slot base IS the guard page");
 _Static_assert(SECONDARY_STACK_GUARD_SIZE == 4096u,
-               "guard is exactly one 4 KiB page — build_page_tables (mmu.c) "
+               "guard is exactly one 4 KiB page — mmu_build_first (mmu.c) "
                "zeroes a single L3 PTE per secondary guard");
 _Static_assert(SECONDARY_STACK_SLOT_SIZE % SECONDARY_STACK_GUARD_SIZE == 0,
                "slot must be a page-multiple so every slot base — and thus "
@@ -153,7 +153,7 @@ extern struct secondary_stack g_secondary_boot_stacks[DTB_MAX_CPUS - 1];
 
 // What the frame of a thread stack's overflow is built on, and what the dying
 // CPU runs on from there (vectors.S el1h_sync). One per CPU, so two CPUs can die
-// at once, each in the shape of a boot stack: a guard page build_page_tables
+// at once, each in the shape of a boot stack: a guard page mmu_build_first
 // leaves unmapped, under as much stack as the dump has always had. vectors.S
 // finds a CPU's slot with the literals below.
 _Static_assert(SECONDARY_STACK_SLOT_SIZE == 5u * 4096u,
@@ -163,7 +163,7 @@ extern struct secondary_stack g_overflow_stacks[DTB_MAX_CPUS];
 // SMP redesign (ARCH §8.4.2): cpu0's dedicated idle stack -- a `struct
 // secondary_stack` (leading guard page + usable), symmetric with each secondary's
 // g_secondary_boot_stacks slot. The boot CPU's idle owns no per-thread kstack
-// (kstack_base==NULL). The guard page is mapped no-access by build_page_tables
+// (kstack_base==NULL). The guard page is mapped no-access by mmu_build_first
 // (mmu.c) + recognized by fault.c, exactly like the secondary guards (#867).
 extern struct secondary_stack g_bootcpu_idle_stack;
 
@@ -181,21 +181,17 @@ void *smp_bootcpu_idle_stack_top(void);
 __attribute__((noreturn))
 void per_cpu_main(int cpu_idx);
 
-// Bring up all secondary CPUs (indices 1..dtb_cpu_count()-1) via
-// PSCI_CPU_ON. Waits for each to set its online flag with a per-CPU
-// timeout. Logs each bring-up via uart.
+// Bring up all secondary CPUs (indices 1..dtb_cpu_count()-1), each as
+// its node's `enable-method` says: by PSCI_CPU_ON, or by the word that
+// it waits for in a spin table. One without the property is PSCI's.
 //
-// Preconditions:
-//   - dtb_init() succeeded.
-//   - psci_init() returned true.
+// Called once, after dtb_init and psci_init, whether or not there is a
+// PSCI: smp_cpu_count() stands on it.
 //
-// Returns the number of secondaries that came online (0..N-1). On
-// PSCI failure or timeout for a specific secondary, that secondary
-// is skipped and counted as offline; the function continues with the
-// next secondary.
-//
-// Idempotent only in the trivial sense (don't call twice). PSCI
-// returns ALREADY_ON for a re-call which we treat as success.
+// The whole plan is looked at before the first CPU is started: the
+// CPUs' numbers are 0..N-1, this one is 0, and there is a way to start
+// each. A plan that does not hold ends the boot, and so does a CPU
+// that does not come up within its time. Returns N-1.
 unsigned smp_init(void);
 
 // Number of CPUs total (including boot). Mirrors dtb_cpu_count() but
@@ -270,5 +266,7 @@ void smp_enable_secondary_preemption(void);
 // start.S: the secondary CPUs' entry trampoline, the address PSCI CPU_ON is
 // given (a PA, so smp.c computes it against _kernel_start).
 void secondary_entry(void);
+// The one that the word of a spin table gets.
+void secondary_spin_entry(void);
 
 #endif // THYLACINE_SMP_H

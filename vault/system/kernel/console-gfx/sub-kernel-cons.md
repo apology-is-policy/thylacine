@@ -306,7 +306,7 @@ The kernel-emitter bracket has two deliberate edges:
 
   **Except before the MMU (2026-10-27).** With stage 1 off every data access is
   Device memory, where the lock's exclusive need not complete: measured, an
-  extinction in `build_page_tables` printed nothing on HVF or on thyla-pi's KVM.
+  extinction while the first tables were built printed nothing on HVF or on thyla-pi's KVM.
   `cons_tx_claim_for_dump` therefore returns at once when `extinction_mmu_off()`
   says so: only the boot CPU runs then and nothing has been staged, so there is
   nothing to serialize against. Asked in the claim itself, it covers both
@@ -905,7 +905,8 @@ each push and for the writer's wait: `tx_room`). An echo or another diagnostic l
 then, as on a full ring: at the pace of a paste, echoes would take each byte that comes free.
 The line goes in under the hold of the lock that saw the room, whole. It is never written past
 the ring: when two seconds did not make the room it is dropped and counted in `dropped`, as
-any other. Only before the ring is armed does it go to the wire itself. The witnesses are
+any other. **The record in memory has it all the same** ([[sub-kernel-uart]], `uart_keep`), like every unit that goes
+into the ring and every whole unit that the ring refuses; `cons.ring_and_record` holds both. Only before the ring is armed does it go to the wire itself. The witnesses are
 `cons.line_waits_for_its_room` and `cons.line_on_a_wire_that_stands`.
 
 The loop wakes the parked writer after a drain that moved bytes, as the interrupt does.

@@ -15,14 +15,18 @@
 #include <thylacine/proc.h>
 #include <thylacine/types.h>
 
+#include "../arch/arm64/bcm2835_pm.h"
 #include "../arch/arm64/psci.h"
 #include "../arch/arm64/uart.h"
 
 static struct poll_waiter_list g_power_waiters = POLL_WAITER_LIST_INIT;
 static u32 g_power_keepers;
 
+// Comes back only if the machine is still there.
 static int firmware(bool reboot) {
-    return reboot ? psci_system_reset() : psci_system_off();
+    if (psci_is_ready()) return reboot ? psci_system_reset() : psci_system_off();
+    bcm2835_pm_end(reboot);
+    return PSCI_NOT_SUPPORTED;
 }
 
 #ifdef KERNEL_TESTS

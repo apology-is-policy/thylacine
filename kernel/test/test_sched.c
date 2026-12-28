@@ -232,8 +232,11 @@ void test_sched_preemption_smoke(void) {
     TEST_ASSERT(ta != NULL, "thread_create(ta) failed");
     TEST_ASSERT(tb != NULL, "thread_create(tb) failed");
 
+    // Both at once: where a tick ends boot's slice between the two, ta has a turn before tb is there.
+    const irq_state_t masked = spin_lock_irqsave(NULL);
     ready(ta);
     ready(tb);
+    spin_unlock_irqrestore(NULL, masked);
     TEST_EXPECT_EQ(sched_runnable_count(), 2u,
         "two threads ready'd into the run tree");
 
