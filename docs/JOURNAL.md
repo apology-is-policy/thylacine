@@ -23,6 +23,58 @@ needed the operator.
 
 ---
 
+## 2026-12-28 (corona, 12:36Z-15:01Z): a program with a window of its own reaches the clipboard
+
+Branch corona/own-clipboard, on the heap branch and corona/pasted-generation. Opus 5.6. Nothing of it is on main, and the clipboard stays off by default.
+
+Until now a program was known to the clipboard by its terminal. Boosty has none: it draws its own tile. The operator approved two additions
+(2026-12-28): the fixed name `own` beside the terminals' tokens, and one more request from Halcyon to the compositor, `BindOwner`. The
+program is known by its connection and may copy and paste while one of its own tiles has the focus.
+
+- **One request does what two do for a terminal.** The first design had the compositor number these bindings and send a leaf with every change
+  of the focus. Halcyon numbers them now (bit 63 over a generation), which left the reply's form alone, and nobody read the leaf yet.
+- **The first two guest runs were red, and both were mine.** The compositor was from before leda's kernel, which no longer tells a surface's
+  addresses to a program without registers: kernel and compositor go together. Then the scenario waited for a welcome page the Pi's pool
+  does not have.
+- **The review (Opus of Opus, 0/0/3/3) found a focus nobody missed.** The notice that a focus was lost hung on a surface the compositor
+  remembered, and closing a surface makes it forget. A tile that closed onto an empty pane took the focus with it in silence, and a copy begun
+  before could be committed after. The compositor compares now, first thing whenever the layout is settled, who has the focus with who had it.
+- **One program could hold every connection.** There is one slot a pane, and for these programs it was one a registration, which a client can end
+  and make again. It is one a process.
+- **A full queue would have ended the session** (S29-768). The compositor tells Halcyon in order what happens, held 64 such records, and gave
+  up at the 65th. A larger number would only have moved it. What is unread is merged now where a reader ends the same, never across a decision, and
+  the room is what can then be left at most. A test tells one reader everything and another the merged records, 5,000 rounds at random, and
+  wants both to stand the same.
+- **Two of my tests were wrong when the code first ran.** One closed a tile without moving the focus and wanted silence: since the cure that is
+  a loss, and it is told. The other read while the same program had a copy open, which the clipboard refuses.
+- **It needed no hostile program.** With the programs from before the cure and the service switched on, two terminals running `/bin/true` in a
+  loop ended the session after about 13,000 commands (Halcyon itself quit: "login: session ended (code 1)"; the processes' numbers say the
+  same count). Every command changes a terminal's foreground job twice, and each change is a record. With the cure four terminals ran all of
+  their 40,000 commands and the clipboard worked afterwards. A program that moves the focus between two tiles of its own as fast as it can
+  ended the session before, and does not now.
+- **The second review (Opus of Opus, 0/0/1/4) found a fault that is on main** (S29-772). A hidden tile gives its pixels back. If it closed
+  before it had them again, the compositor took it out of the layout and settled nothing: the tile beside it kept the old size and was
+  never told that it has the keys. The cure is a commit of its own (0aa8c20e2), so that it can go to main without this branch.
+- **It also found what I had found meanwhile** (S29-771): the compositor moves the focus itself in three places after its comparison has been,
+  and a focus that came back by then was told to nobody. Those three compare again.
+- **And a place that outlived its registration** (S29-773). A connection that ended its registration and stayed open kept its pane's one place,
+  so the next program there was told Busy for as long as the first liked. The place goes with the registration now; the connection
+  has a handshake's two seconds to make another. Where there is no place, the program is told before the compositor is asked.
+- **The status bar shows the mode a program reports.** Nora had reported its mode since it learnt the clipboard, Halcyon checked and kept every
+  report, and nothing showed one: the manual said so in a sentence. The thread that draws reads them now, by the focused pane's present life.
+  A program with tiles of its own is still APP there: which of its tiles shows the mode takes a notice from the compositor.
+- **A planted fault that no test saw.** A terminal bound without the focus it has went through every test, because the next request looks again. Only
+  a loss straight after the binding tells the two apart. There is a test for it now.
+- **Open, the operator's** (review F3): a program can open a window, which gets the focus by that, and so use the clipboard without a key
+  pressed. HALCYON-INTERACTION section 9 says a background process cannot.
+
+**Checked on the Pi:** the programs' check; host tests of halcyond (665), libhalcyon (278), interaction-native (28); eight checkers with their planted faults;
+in guests under KVM the clipboard's scenario (128 and 192 records merged in the focus storm), the two storms with the programs from before and from after,
+tapestry-storage (red at the new leg with the old compositor, green with the cure), and Nora's modes on a kernel with the private ring.
+**Not checked:** the Mac, HVF, the sanitizers, more than one display size, and `ls-halcyon-paste-flow`, which has a new leg.
+
+---
+
 ## 2026-12-26 (corona, 17:05Z-2026-12-28 07:26Z): a program may ask for its memory first, and a heap that can be refused
 
 Branch corona/heap-commit, tip b15884e40. Opus 5.6. S29-518.
