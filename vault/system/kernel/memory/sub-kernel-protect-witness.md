@@ -242,13 +242,11 @@ control -- a fresh reserve lands at the first base again -- is unchanged.
 lines on its own input, which has to be a terminal: ut gives a program that it runs from the console an input that has
 ended, so the scenarios start it as `ptyhost /bin/capacity-probe under ...`. `room N` sets the allocation class's limit
 N MiB above what is taken now, `room -N` below it, `room all` lifts it. `window` opens a window of the probe's own, whose pixels are on no account below, and `no window`
-closes it. `free N` leaves the machine's pool N MiB and less than one more. The probe gives back what it held. Then it has the kernel's caches given
-back, the images of programs that nobody runs and the pages of files: they count as taken, and go to whoever would be refused, so a pool
-that is full by its count can still have many MiB for the next who asks (S29-746: 85 MiB after a boot and a login, and a
-session's heap that was to be refused grew by six). It asks for a commit of all that its address space may ever have, which is
-refused with nothing charged once the caches are empty. Then it reserves as much as
+closes it. `free N` leaves the machine's pool N MiB and less than one more. The probe gives back what it held. Then it reserves as much as
 the headroom of its own account, which has no limit, and touches it a page at a time, never more than half of what is
-still to take before it looks again. So it does not matter in what blocks the memory is free (S29-539: it took blocks of
+still to take before it looks again. The headroom counts what the kernel's caches would give up as free (S29-747). While it
+did not, a pool that was full by its count had many MiB for the next who asked, and the probe had the caches given back
+first (S29-746: 85 MiB after a boot and a login, and a session's heap that was to be refused grew by six). So it does not matter in what blocks the memory is free (S29-539: it took blocks of
 1 MiB and more until 2026-12-26, and after a whole boot 208 MiB were left that had none). It says what is left and the
 pressure level; `free all` gives everything back. `blocks` says how much of what is left can be had in blocks of 2 MiB
 and more, which pixels are made of; it asks for all but 32 MiB and gives it back at once. `footprint` says what the account
