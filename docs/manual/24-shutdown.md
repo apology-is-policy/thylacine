@@ -81,6 +81,7 @@ Press the button. The machine makes another attempt to save and switches off. If
 | `the file server does not answer:` and an error | The file server could not be asked to save. |
 | `the file server has not answered in 30 s` | The save is still in progress or the disk hangs. The machine switches off by itself when the save completes. Press the button only to switch off without it. |
 | `the file server has ended without an answer; what it had not saved is lost` | The file server stopped before it had saved, or the button's driver was started anew and did not hear that it had. In the first case, what was written since the last successful save is lost, and no other attempt can save it. Press the button to switch off. |
+| `no file server is running; if there was one, what it had not saved is lost` | The button's driver was started anew while the machine was running, and found no file server. It cannot tell whether there was one before. Press the button to switch off. |
 | `the sessions could not be ended:` and an error | The shutdown has not begun to save. Press the button to try again. |
 
 In the Mac app, a sheet shows the reason and offers **Press Power Button** and **Power Off**. **Power Off** cuts the power at once.

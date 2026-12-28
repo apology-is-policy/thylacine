@@ -223,7 +223,8 @@ display too.
 | the file server does not save, for any reason | the console says why; the machine stays up without logins. The next press tries again, and if that fails too, off without the save |
 | an earlier write was lost, or one write to the disk failed | asked again at once; if that saves, on, and the console says it |
 | the file server does not answer | 30 seconds, then the console says so; its answer ends the machine in order, and a press ends it without the save |
-| there is no file server | nothing is left to save, and on |
+| there never was a file server | nothing is left to save, and on. The driver starts before the file server, so it looks when it starts, when the machine is up, and at each try |
+| there is none, and the driver was started when the machine was up already | it cannot know whether there was one: the console says that what one had not saved is lost, and the next press ends the machine |
 | the file server ends without an answer, before it is asked or after | the console says that what it had not saved is lost; the next press ends the machine |
 | a panel of the trusted path is open | the sessions are ended at once; the lines wait until the panel is over, for a minute at most, and the next steps with them |
 | the file server does not end | 20 seconds, then on: what the commit covered is safe |

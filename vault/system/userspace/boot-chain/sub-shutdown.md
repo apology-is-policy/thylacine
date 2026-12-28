@@ -41,7 +41,7 @@ try. It returns `Stays`, why the machine is still on: `Open`, nothing has begun;
 `Unsaved`, a save failed; `Lost`, the file server ended without one; `Left`, it went on without one and the
 firmware refused. `Stays::next` is what the console says of the next press, and `Stays::told` whether that line
 said that another failure loses what is not saved. `Before` has what the next try needs to know: `told` (vote
-M133), `served`, that there was a file server at some look, and `saved`, that it has answered that everything
+M133), `served`, whether there was a file server at some look, never one, or whether nobody can know, and `saved`, that it has answered that everything
 is on the disk.
 
 `power-key` takes the warden's descriptor and says `READY` once it listens. On a machine whose device
@@ -87,12 +87,13 @@ try: a late save has not failed, so `told` does not cut it.
 A line that says what the button does is followed by a pause of 50 ms and by forgetting the presses that
 have come. The pause is for a press that the watching thread has not handed over yet.
 
-It looks for the two services, `stratum-ctl` and `stratum-fs`, when it starts, at each press before the sessions
-end, and before step 4. The kernel takes both away when the server's process ends, and nothing takes them before.
+It looks for the two services, `stratum-ctl` and `stratum-fs`, when it starts, when the machine is up (`Event::Up`: joey starts
+the warden before the disks), at each try before the sessions end, and before step 4. The kernel takes both away when the server's process ends, and nothing takes them before.
 If they were never there, nothing is left to save: it goes on. If they were there and are gone without an answer,
 unasked, under the question or after a save that failed, what the server held is lost. That is a failure like the
 others, but no other try can mend it, so the next press ends the machine (`Lost`). After an answer nothing can be
 lost: it is not asked again, also if it hangs in its end and the firmware refuses.
+A driver that is started anew on a machine that is up and finds none cannot know (`Served::Unknown`): it says so, and that is `Lost` too.
 A driver that is started anew while the server stops after a save says that it ended without an answer: it has
 heard none. One that is started anew after the server's end finds a machine without a file server.
 

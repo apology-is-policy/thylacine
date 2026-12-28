@@ -3,7 +3,7 @@
 
 extern crate alloc;
 
-use crate::carry::{request, Answer, Heard, Machine, Saved, Unsaved};
+use crate::carry::{request, Answer, Event, Heard, Machine, Saved, Unsaved};
 use crate::{pid, state, End, State};
 use alloc::boxed::Box;
 use alloc::format;
@@ -142,32 +142,40 @@ impl Machine for Here {
         self.bell.is_some()
     }
 
-    fn wait(&mut self, asked: bool) -> Result<bool> {
+    /// /ctl/power is there to read once a shutdown has begun, and to write once the start is over.
+    fn wait(&mut self, asked: bool, up: bool) -> Result<Event> {
         let mut set = PollSet::with_capacity(2);
         if let Some(bell) = &self.bell {
             set.add(bell, PollEvents::READ);
         }
-        if asked {
-            set.add(&self.power, PollEvents::READ);
+        match (asked, up) {
+            (true, true) => set.add(&self.power, PollEvents::READ | PollEvents::WRITE),
+            (true, false) => set.add(&self.power, PollEvents::READ),
+            (false, true) => set.add(&self.power, PollEvents::WRITE),
+            (false, false) => {}
         }
         loop {
-            let (mut pressed, mut closing) = (false, false);
+            let (mut pressed, mut closing, mut started) = (false, false, false);
             for event in set.poll(PollTimeout::Block)? {
                 if event.is_err() {
                     return Err(Error::Io);
                 }
                 if event.fd == self.power.as_raw_fd() {
-                    closing = true;
+                    started = up && event.is_writable();
+                    closing = asked && event.is_readable();
                 } else {
                     pressed = true;
                 }
             }
+            if started {
+                return Ok(Event::Up);
+            }
             if let (Some(bell), true) = (&mut self.bell, pressed) {
                 bell.read(&mut [0u8; 64])?;
-                return Ok(true);
+                return Ok(Event::Press);
             }
             if closing {
-                return Ok(false);
+                return Ok(Event::Asked);
             }
         }
     }
