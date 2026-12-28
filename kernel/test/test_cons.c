@@ -59,7 +59,21 @@ static void cons_settle_mgr(void);
 // where uart_rx_init never set it -- the bug that made the console silently
 // never receive a keystroke (interactive login impossible). uart_rx_init ran
 // during boot; this reads the real PL011 CR directly.
+//
+// A board whose console we cannot drive has no such register: its output goes to memory.
 void test_uart_rx_path_enabled(void) {
+    // The harness has just printed this test's name, and nothing else prints here.
+    static const char said[] = "path_enabled ... ";
+    const struct uart_kept *const log = uart_kept();
+    const uint64_t before = log->written;
+    TEST_ASSERT(before >= sizeof(said) - 1u, "something was printed before");
+    for (u32 i = 0; i < sizeof(said) - 1u; i++)
+        TEST_ASSERT(log->text[(before - (sizeof(said) - 1u) + i) % UART_KEPT] == said[i], "what is printed is kept, wire or none");
+    if (!uart_present()) {
+        TEST_ASSERT(!uart_rx_path_enabled(), "no console, no RX path");
+        TEST_ASSERT(uart_tx_try_putc(' '), "without a console a byte is taken");
+        return;
+    }
     TEST_ASSERT(uart_rx_path_enabled(), "PL011 RX path live (CR.UARTEN|RXE)");
 }
 
@@ -1005,6 +1019,68 @@ static u32 say_in_a_full_ring(const char *text, u32 a_wait, void (*behind)(void)
     return say_a_line(text, waits);
 }
 
+// The record has a line as it goes into the ring, once, and one that the full ring refuses.
+void test_cons_ring_and_record(void) {
+    static const char text[] = "cons: a line for the record\n";
+    const u32 cap = cons_test_tx_ring_capacity(), n = sizeof text;
+    const struct uart_kept *const log = uart_kept();
+    u8 bytes[64];
+    struct cons_diag_line l;
+    cons_diag_line_init(&l, bytes, sizeof bytes);
+    cons_test_reset();
+    (void)cons_kernel_flush();
+    const u64 before = log->written;
+    cons_diag_line_puts(&l, text);
+    const bool said = cons_diag_line_emit_serial(&l);
+    (void)cons_kernel_flush();
+    const u64 grown = log->written - before;
+    u32 same = 0;
+    while (same + 2u < n && log->text[(before + same) % UART_KEPT] == text[same]) same++;
+
+    for (u32 i = 0; i < TXW_FILL_MAX; i++) g_txw_fill[i] = (u8)' ';
+    uart_test_tx_stall(true);
+    u32 aside = uart_test_kept_aside();
+    const long filled = cons_output_write(g_txw_fill, (long)cap);
+    const u32 full = uart_test_kept_aside() - aside;
+    aside = uart_test_kept_aside();
+    cons_diag_line_puts(&l, text);
+    const bool refused = !cons_diag_line_emit_serial(&l);
+    const u32 kept = uart_test_kept_aside() - aside;
+    uart_test_tx_stall(false);
+    cons_test_tx_ring_free(cap, true);
+    cons_test_reset();
+
+    TEST_ASSERT(said && grown == n && same == n - 2u, "what goes into the ring is in the record, once");
+    TEST_ASSERT(filled == (long)cap && full == cap, "all that the ring took");
+    TEST_ASSERT(refused && kept == n, "and a line for which it had no room");
+}
+
+static int ring_is_empty(void *arg) {
+    (void)arg;
+    return cons_test_tx_ring_count() == 0u;
+}
+
+// A console without an interrupt has a thread that empties the ring. The wait's own condition is
+// asked again as it ends, so it needs nobody to wake it.
+void test_cons_ring_empties_by_the_clock(void) {
+    static struct Rendez r = RENDEZ_INIT;
+    cons_test_reset();
+    (void)cons_kernel_flush();
+    uart_test_tx_stall(true);
+    const long said = cons_output_write((const u8 *)"\r", 1);
+    const u32 there = cons_test_tx_ring_count();
+    uart_test_tx_stall(false);
+    if (cons_test_tx_polled())
+        for (u32 i = 0; i < 50u && !ring_is_empty(NULL); i++) (void)tsleep(&r, ring_is_empty, NULL, timer_now_ns() + 20000000ull);
+    else
+        cons_tx_drain_from_irq();
+    const u32 left = cons_test_tx_ring_count();
+    cons_test_tx_ring_free(1u, true);
+    cons_test_reset();
+    TEST_ASSERT(said == 1 && there == 1u, "a byte is in the ring, and no interrupt is on for it");
+    TEST_EXPECT_EQ(left, 0u, "it goes out all the same");
+}
+
 // The same on a wire that stands for a while, one on which what is typed is echoed all the time,
 // one that stops for good, and before there is a ring.
 void test_cons_line_on_a_wire_that_stands(void) {
@@ -1041,9 +1117,10 @@ void test_cons_line_on_a_wire_that_stands(void) {
 
     u32 last_waits, unread_waits, known_waits;
     const u32 last = say_in_a_full_ring(text, 1u, stand_from_now_on, &last_waits);
+    const u32 aside = uart_test_kept_aside();
     u32 lost = say_a_line(text, &unread_waits);
     lost += say_a_line(text, &known_waits);
-    const u32 untouched = cons_test_tx_ring_count();
+    const u32 untouched = cons_test_tx_ring_count(), kept = uart_test_kept_aside() - aside;
     // It goes on: four bytes leave in the interrupt, which is not enough for the line.
     uart_test_tx_sink(4u, NULL);
     (void)uart_tx_drain_sync();
@@ -1067,6 +1144,7 @@ void test_cons_line_on_a_wire_that_stands(void) {
     TEST_ASSERT(last == n && last_waits != 0u, "a wire that stops loses it, and it is counted");
     TEST_ASSERT(unread_waits != 0u && known_waits == 0u, "one from which nothing went in a whole wait is not waited for again");
     TEST_ASSERT(lost == 2u * n && untouched == cap - 1u, "the lines are all that is lost");
+    TEST_EXPECT_EQ(kept, 2u * n, "and they are in the record");
     TEST_EXPECT_EQ(goes_on, 0u, "until something goes");
     TEST_ASSERT(stays == 0u, "without a ring a line goes to the wire itself");
 }

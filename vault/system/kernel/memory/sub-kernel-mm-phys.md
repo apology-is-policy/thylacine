@@ -3,13 +3,13 @@ id: sub-kernel-mm-phys
 type: sub
 parent: moc-kernel-memory
 title: "The page allocator — phys bootstrap, buddy, per-CPU magazines"
-code: ["mm/phys.c", "mm/phys.h", "mm/buddy.c", "mm/buddy.h", "mm/magazines.c", "mm/magazines.h", "kernel/include/thylacine/page.h", "kernel/test/test_phys.c"]
+code: ["mm/phys.c", "mm/phys.h", "mm/rammap.c", "mm/rammap.h", "mm/ramtree.c", "mm/ramtree.h", "mm/buddy.c", "mm/buddy.h", "mm/magazines.c", "mm/magazines.h", "kernel/include/thylacine/page.h", "kernel/test/test_phys.c", "tools/test-ram-map.py", "tools/host-tests/ram-map.c", "tools/test-board-ram.py", "tools/test-ram-trees.py", "tools/host-tests/board-ram.c"]
 audit: hard
 guarded-by: [inv-i32]
 validated-by: [gate-smp, spec-capacity, gate-magazines-tsan]
 locks: [lock-buddy-zone, lock-magazine-set]
 created: 2026-08-01
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 
 ## Shared-memory accounting review
@@ -41,8 +41,14 @@ table lists it as a trigger surface in its own right.
   magazines back in the buddy, unless the caller said `KP_NOWAIT`: it can
   do without. `KP_ZERO` zeroes via the direct map and then
   `dsb ish` (F5) so a second CPU mapping the same PA through a
-  different VA sees zeroes. `KP_DMA`/`KP_COMPLETE` are
-  accepted no-ops.
+  different VA sees zeroes. No flag asks for memory that a device can reach:
+  `KP_DMA` promised it, nobody read it, and it is gone (2026-12-28). Pages come
+  from anywhere below 16 GiB behind the first bank. Where a board's devices do
+  not reach all of it, a driver's buffers do not come from here at all, but
+  from [[sub-kernel-devmem]].
+- `pages_set_aside(p, order)` — for pages that nobody may have again, since a
+  device could still go there: whoever paid for them pays no longer, and
+  they stay taken. They are not zeroed and never come back.
 - `alloc_pages_reclaiming(order, flags)` is the same for a caller that may have
   others' idle memory taken for it: when there is no such block the reclaim steps
   run, 512 pages asked at a time and 16 times at most, until there is one or they
@@ -80,14 +86,11 @@ table lists it as a trigger surface in its own right.
   `alloc_user_pages`.
 - `kpage_alloc`/`kpage_free` — single-page convenience returning a
   **direct-map KVA** (P3-Bb; `pa_to_kva`/`kva_to_pa` round-trip).
-- `phys_init()` — discover RAM, compute the FIVE reservations
-  (low-firmware, kernel image, struct-page array, DTB, initrd),
-  sort + verify disjoint (F29/F34 — a Pi-5-shaped DTB landing inside
-  the ~96 MiB struct-page claim would otherwise be silently zeroed),
-  free the gaps, init magazines. It does not touch the direct map: the
-  zone keeps the blocks `build_page_tables` gave it, and nothing writes a
-  direct-map leaf at runtime (since 2026-11-03; [[sub-kernel-mmu]] has the
-  history of the boot-time page map this replaced).
+- `phys_discover(boot, &fault)` — make the map of the board's memory, or say what is wrong with
+  it (Mechanism). `boot` has what the loader placed; the caller ends the boot.
+- `phys_init()` — have the direct map built, lay out the frames, give every
+  free run to the buddy, init magazines. Nothing writes a direct-map leaf
+  after that ([[sub-kernel-mmu]]).
 - Diagnostics: total/free/reserved pages, and the tests' `phys_zone_bounds`.
 - `phys_pa_is_ram(pa)`: whether an address lies in the zone, the RAM the
   allocator manages, reservations included. Every page the allocator hands out
@@ -97,22 +100,83 @@ table lists it as a trigger surface in its own right.
   guard pages not at all. The cross-Proc copy asks it before making a kernel
   pointer from a user leaf's address, because a device's registers are outside
   the zone and have no alias ([[sub-kernel-mmu]]).
-- `phys_range_touches_ram(pa, size)`: whether a range shares a byte with the
-  memory bank the DTB names, which is the zone plus whatever the direct map's
-  8 GiB cap left out above it. `kobj_mmio_create` asks it, so that no device
-  window lies over that bank ([[sub-kernel-hwcap]]). The DTB parser reads one
-  bank; a machine with a second one is not covered, here or anywhere else in
-  the allocator.
+- `phys_range_touches_ram(pa, size)`: whether a range has a byte in a page with
+  any RAM in it, used by us or not, or in anything held. `kobj_mmio_create` asks
+  it, so that no device window lies over memory ([[sub-kernel-hwcap]]).
 
 ## Mechanism
 
-**The F3 cap**: `zone_end = min(DTB end, mem_base + 8 GiB)` — the
-direct map (`l1_directmap[1..8]`) reaches PA [1 GiB, 9 GiB), and
-`KP_ZERO`'s dereference of `pa_to_kva(pa)` past it is an unhandled
-EL1 translation fault. The cap is **mem_base-relative** while the
-direct map is **absolute** — they coincide only because QEMU virt has
-`mem_base == 1 GiB`. That is the #808-audit F2 loose end
-([[fnd-808-f2]], [[seam-mm-directmap-cap-absolute]]).
+**One map of a board's memory** (`mm/rammap.c`, 2026-12-28; `docs/BOARD-MEMORY-DESIGN.md`).
+A real board has more than one bank, holes between them and pages that its firmware keeps,
+and until now the allocator, the direct map and the claims of hardware registers each had
+an idea of their own where RAM is. `struct ram_map` is there to be asked by all of them; the allocator and the refusal of
+claims over RAM do, and the direct map is made from it ([[sub-kernel-mmu]]). It has
+four sorted lists of whole pages in which no two ranges touch: every page with a byte of
+RAM in it, the banks (the pages that lie whole in one tuple), what is held, and the part of
+it that nobody may map. Only the claims of hardware ask the first: a page that a bank fills
+in part is of no use to us, and no device's either. A hold counts with every page it touches. An addition that wraps or finds the
+list of 32 full is refused, and the boot has to stop on it: a map that is short of
+something would give out a page that is somebody's.
+
+One number, `top`, says how much of the RAM is used. The reach of the direct map, the
+span from the first bank (which decides how many frames there are) and the sum each lower
+it. RAM above it stays in the lists, so that no hardware claim can have it. One walk,
+"the banks below `top` less a list", gives the free runs with one list and the mapped
+runs with the other.
+
+The file knows no device tree and no register. `tools/test-ram-map.py` holds it against
+one flag for each of 96 pages, over 120,000 random maps at address 0, at 1 GiB and at the
+last address there is, and asks it for the frames' place; 57 planted faults, all seen.
+
+**From the tree to the map** (`mm/ramtree.c`). `phys_discover` runs once, with the MMU still off
+([[sub-kernel-boot-entry]]). In go the banks (one whose node is not on is held and never
+mapped), the limits, and what firmware keeps: the
+header's table, every `/reserved-memory` with a place, and the page of each word that
+releases a CPU, a disabled one's too, for it waits there. No such word lies on a byte of
+the kernel, the tree or the file system. Then what the loader placed is
+asked against that. The kernel, the tree and the initial file system each lie in one bank
+of the memory in use, on nothing that may not be mapped, and not on each other; the
+kernel not on anything that firmware keeps either. Firmware may name the tree in its own
+table. Last come our own holds: page 0 where it is RAM, the kernel from the start of its
+2 MiB on, the tree, the file system. Whatever contradicts itself ends the boot with a
+line that has the name, the reason and the range. `known` in the fault says whether the banks and
+all that firmware keeps were on the map by then; only then can the console be looked for against
+it, and the image, the tree and the file system are held for that question first. A request for room (`size` without
+`reg`) is no place and is passed over.
+
+`tools/test-board-ram.py` takes 94 boards from their trees to the pages given out, with
+the real reader, map and buddy: the uConsole's and QEMU's layouts written down by hand,
+and what is said when something lies over something. Every page comes from the buddy once
+and is a free one, and no merged block lies over a hole. It asks each board for its console as well
+([[sub-kernel-uart]]). 52 planted faults.
+
+`tools/test-ram-trees.py` (2026-12-28; the review's, taken over) makes 600 boards up, among them ones
+whose first bank begins beside a boundary, and works out from the text, page by page, what each means:
+the banks, what is held and not mapped, the places of the direct map's tables and of the frames, the
+free runs, or that the boot is refused. The real reader, map, table count and buddy have to say the
+same; the pages go back to the buddy in no order. A few boards have a bank with a whole GiB in it, which
+one block of the direct map covers. 14 planted faults in the map, the buddy and the direct map.
+
+**The devices' region** (`ram_place_for_devices`, 2026-12-28). A bus that is on and has a `dma-ranges` that
+is not empty reaches a part of memory only ([[sub-kernel-dtb]]). Where there is one, 64 MiB on a multiple
+of 4 MiB are held that lie in one window of each such bus. The search starts at 0. Each bus moves the place on to the
+first one in its reach, then the map to the first free run; whenever somebody has moved it, all are asked
+again, and nobody moves it back, so it ends at the lowest place that suits all, or with no room.
+`phys_devices` has the answer: no such bus, a place, no room, or a tree that contradicts itself. The last
+two do not end the boot, which says so on a `ram:` line, and no driver gets a buffer
+([[sub-kernel-devmem]]). It is done before the direct map's tables and the frames get their place.
+
+**The frames** lie in the lowest free run that has room for them (`ram_place_frames`), one
+for each page from the first bank to the last page in use. Those of a hole or of a held
+page stay `PG_RESERVED`, so no block grows over them. On QEMU that place is the old one,
+right behind the kernel.
+
+**The reach of the direct map** (512 GiB, `DIRECTMAP_REACH`) is the first limit, as an
+absolute address: `KP_ZERO` writes through `pa_to_kva(pa)`, and past it that is an unhandled
+fault. `phys_init` has the direct map built (`mmu_map_ram`) before anything else, so every
+page that is given out afterwards is in it. Until 2026-12-28 the cap was relative to the
+bank's start and right for a bank at 1 GiB alone ([[fnd-808-f2]],
+[[seam-mm-directmap-cap-absolute]]).
 
 **Buddy** (`g_zone0`, single zone): sentinel-headed doubly-linked
 free list per order 0..18; buddy of PFN p at order k is
@@ -342,8 +406,8 @@ yet". 256 MiB is the TCB's measured ceiling with headroom: the Larder
 caches at most 128 MiB, the DMA envelope 64 MiB, then the slabs, kproc's
 kernel stacks and the stack cache (512 KiB), and the kernel stack range's L3
 tables, which a burst of threads leaves behind at one per 64 stacks, so at most
-1/320 of the pool, until reboot; the direct map's tables are in the image and
-ask the reserve for nothing; the Image cache is NOT in it -- its
+1/320 of the pool, until reboot; the direct map's tables are taken at boot, before
+the reserve is counted; the Image cache is NOT in it -- its
 pages are pool memory, reclaimed under pressure (below).
 
 **What is free, not what there is** (2026-12-26, S29-543). `total` was all RAM, so whatever
@@ -467,10 +531,9 @@ copy of a page that a fork shares.
 
 ## Prosecution
 
-- Any new caller of `pa_to_kva` on an allocator-returned PA is bound
-  by the F3 cap's reach argument; raising the cap requires extending
-  `l1_directmap` FIRST, and at any `mem_base != 1 GiB` bringup the
-  cap must become absolute ([[seam-mm-directmap-cap-absolute]]).
+- `pa_to_kva` is good for a page that the allocator gave out, and for what the
+  map calls mapped (`phys_pa_is_ram`); of any other address it faults. A caller
+  with an address from elsewhere (firmware, a device) asks first.
 - The magazine fast path's soundness is the mask PLUS the set's lock:
   the mask pins the CPU and excludes same-CPU IRQ re-entry, the lock
   excludes a peer. Any path that touches `g_percpu` holds that set's

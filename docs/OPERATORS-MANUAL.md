@@ -90,3 +90,4 @@ A section is added when the facility it describes has settled, so sections appea
 | 2026-12-23 | `23-mac.md` (A Mac's Folders and Clipboard) added; `14-remote-files.md` says that the Mac app does not connect a guest to the Mac's loopback. | The tree at `/mnt/mac` has its Folders menu, and the app's network its final settings. |
 | 2026-12-25 | `24-shutdown.md` (Shutting Down) added; `18-imperium.md` has the operand `power`. | The power button's driver carries a shutdown through, and an imperium can give the right to begin one. |
 | 2026-12-25 | `02-first-start.md` (The First Start) added. | A copied system gets its owner at its first start (votes M126, M127), and `!recover` shows what is typed. |
+| 2026-12-28 | `13-processes.md`: the memory that some boards keep for the buffers of their devices, and the three lines of `/ctl/memory` that show it. | On the first bare metal target the devices reach a part of the memory only. |

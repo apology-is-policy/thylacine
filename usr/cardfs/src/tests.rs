@@ -1,0 +1,499 @@
+use crate::card::{NoDisks, OnCard};
+use crate::*;
+use sdhci::model::{Fault, Model, HOST_HZ};
+use sdhci::{Card, Error, Pace, Slot, TableError};
+use std::vec::Vec;
+use std::{format, vec};
+
+const SECTORS: u64 = 64 * 1024;
+const SYSTEM_AT: (u64, u64) = (4096, 1000);
+const POOL_AT: (u64, u64) = (5096, 2000);
+
+fn table() -> [u8; 512] {
+    let mut s = [0; 512];
+    for (i, (kind, first, count)) in [(0x0c, 2048, 2048), (0x39, SYSTEM_AT.0, SYSTEM_AT.1), (0x39, POOL_AT.0, POOL_AT.1)].into_iter().enumerate() {
+        let e = &mut s[446 + i * 16..462 + i * 16];
+        e[4] = kind;
+        e[8..12].copy_from_slice(&(first as u32).to_le_bytes());
+        e[12..16].copy_from_slice(&(count as u32).to_le_bytes());
+    }
+    (s[510], s[511]) = (0x55, 0xaa);
+    s
+}
+
+fn sector(at: u64) -> [u8; 512] {
+    core::array::from_fn(|i| (at as usize * 31 + i * 7 + i / 256) as u8)
+}
+
+fn model() -> Model {
+    let mut m = Model::new(SECTORS);
+    m.data.insert(0, table());
+    for at in SYSTEM_AT.0 - 1..POOL_AT.0 + POOL_AT.1 + 1 {
+        m.data.insert(at, sector(at));
+    }
+    m
+}
+
+/// A client: it makes messages and reads answers.
+struct Client<'a> {
+    server: Server<OnCard<&'a mut Model>>,
+    tag: u16,
+    out: Vec<u8>,
+}
+
+type Answer = Result<Vec<u8>, u32>;
+
+fn message(kind: u8, tag: u16, body: &[&[u8]]) -> Vec<u8> {
+    let body = body.concat();
+    let mut m = ((7 + body.len()) as u32).to_le_bytes().to_vec();
+    m.push(kind);
+    m.extend(tag.to_le_bytes());
+    m.extend(body);
+    m
+}
+
+fn text(s: &str) -> Vec<u8> {
+    [&(s.len() as u16).to_le_bytes()[..], s.as_bytes()].concat()
+}
+
+impl<'a> Client<'a> {
+    fn new(m: &'a mut Model) -> Client<'a> {
+        let card = Card::start(m, HOST_HZ, Slot::Mute, Pace::Best).unwrap();
+        let mut disks = OnCard::new(card).unwrap();
+        disks.card().regs().seen.clear();
+        Client { server: Server::new(disks), tag: 7, out: vec![0xee; MOST] }
+    }
+
+    /// With the version and the root as fid 0.
+    fn ready(m: &'a mut Model) -> Client<'a> {
+        let mut c = Client::new(m);
+        assert_eq!(c.version(u32::MAX, "9P2000.L"), (MOST as u32, "9P2000.L".into()));
+        c.attach(0).unwrap();
+        c
+    }
+
+    /// With both files open: the system's is fid 2 and the pool's fid 3.
+    fn open(m: &'a mut Model) -> Client<'a> {
+        let mut c = Client::ready(m);
+        for (fid, name, how) in [(2, "2", 0), (3, "3", 2)] {
+            c.walk(0, fid, &[name]).unwrap();
+            c.lopen(fid, how).unwrap();
+        }
+        c
+    }
+
+    fn raw(&mut self, msg: &[u8]) -> Result<Vec<u8>, Hangup> {
+        assert_eq!(self.server.frame(msg), Ok(Some(msg.len())));
+        let n = self.server.answer(msg, &mut self.out)?;
+        Ok(self.out[..n].to_vec())
+    }
+
+    fn ask(&mut self, kind: u8, body: &[&[u8]]) -> Answer {
+        self.tag = self.tag.wrapping_add(1) & 0x7fff;
+        let a = self.raw(&message(kind, self.tag, body)).unwrap();
+        assert_eq!(u32::from_le_bytes(a[..4].try_into().unwrap()) as usize, a.len());
+        assert_eq!(a[5..7], self.tag.to_le_bytes(), "the tag");
+        if a[4] == P9_RLERROR {
+            assert_eq!(a.len(), 11);
+            return Err(u32::from_le_bytes(a[7..11].try_into().unwrap()));
+        }
+        assert_eq!(a[4], kind + 1);
+        Ok(a[7..].to_vec())
+    }
+
+    fn version(&mut self, msize: u32, name: &str) -> (u32, std::string::String) {
+        let a = self.ask(P9_TVERSION, &[&msize.to_le_bytes(), &text(name)]).unwrap();
+        (u32::from_le_bytes(a[..4].try_into().unwrap()), std::string::String::from_utf8(a[6..].to_vec()).unwrap())
+    }
+
+    fn attach(&mut self, fid: u32) -> Answer {
+        self.ask(P9_TATTACH, &[&fid.to_le_bytes(), &P9_NOFID.to_le_bytes(), &text("system"), &text(""), &0u32.to_le_bytes()])
+    }
+
+    /// The answer's qids, 13 bytes each.
+    fn walk(&mut self, fid: u32, newfid: u32, names: &[&str]) -> Answer {
+        let names_len = (names.len() as u16).to_le_bytes();
+        let all: Vec<u8> = names.iter().flat_map(|n| text(n)).collect();
+        self.ask(P9_TWALK, &[&fid.to_le_bytes(), &newfid.to_le_bytes(), &names_len, &all])
+    }
+
+    fn lopen(&mut self, fid: u32, flags: u32) -> Answer {
+        self.ask(P9_TLOPEN, &[&fid.to_le_bytes(), &flags.to_le_bytes()])
+    }
+
+    fn read(&mut self, fid: u32, off: u64, count: u32) -> Answer {
+        self.ask(P9_TREAD, &[&fid.to_le_bytes(), &off.to_le_bytes(), &count.to_le_bytes()]).map(|a| {
+            assert_eq!(u32::from_le_bytes(a[..4].try_into().unwrap()) as usize, a.len() - 4);
+            a[4..].to_vec()
+        })
+    }
+
+    fn write(&mut self, fid: u32, off: u64, data: &[u8]) -> Result<u32, u32> {
+        self.ask(P9_TWRITE, &[&fid.to_le_bytes(), &off.to_le_bytes(), &(data.len() as u32).to_le_bytes(), data])
+            .map(|a| u32::from_le_bytes(a[..].try_into().unwrap()))
+    }
+
+    fn fsync(&mut self, fid: u32) -> Answer {
+        self.ask(P9_TFSYNC, &[&fid.to_le_bytes(), &0u32.to_le_bytes()])
+    }
+
+    fn clunk(&mut self, fid: u32) -> Answer {
+        self.ask(P9_TCLUNK, &[&fid.to_le_bytes()])
+    }
+
+    /// Mode, uid, gid and size.
+    fn attr(&mut self, fid: u32) -> Result<(u32, u32, u32, u64), u32> {
+        let a = self.ask(P9_TGETATTR, &[&fid.to_le_bytes(), &0x7ffu64.to_le_bytes()])?;
+        let n = |at: usize| u32::from_le_bytes(a[at..at + 4].try_into().unwrap());
+        assert_eq!(a[..8], 0x7ffu64.to_le_bytes());
+        Ok((n(21), n(25), n(29), u64::from_le_bytes(a[49..57].try_into().unwrap())))
+    }
+
+    fn card(&mut self) -> &mut Model {
+        self.server.disks().card().regs()
+    }
+}
+
+#[test]
+fn both_agree_on_whole_sectors() {
+    let mut m = model();
+    let mut c = Client::new(&mut m);
+    for (asked, want) in [
+        (u32::MAX, 23 + 31 * 4096),
+        (131_072, 23 + 31 * 4096),
+        (32_768, 23 + 7 * 4096),
+        (8192, 23 + 4096),
+        (4096 + 23, 23 + 4096),
+        (4096 + 22, 23 + 7 * 512),
+        (23 + 512, 23 + 512),
+    ] {
+        assert_eq!(c.version(asked, "9P2000.L"), (want, "9P2000.L".into()), "{asked}");
+        c.attach(0).unwrap();
+        c.walk(0, 3, &["3"]).unwrap();
+        let iounit = c.lopen(3, 2).unwrap()[13..].to_vec();
+        assert_eq!(iounit, (want - 23).to_le_bytes());
+    }
+    for (asked, name) in [(23 + 511, "9P2000.L"), (0, "9P2000.L"), (8192, "9P2000"), (8192, "9P2000.L "), (8192, "")] {
+        assert_eq!(c.version(asked, name).1, "unknown");
+        assert_eq!(c.raw(&message(P9_TCLUNK, 1, &[&[0; 4]])), Err(Hangup("a request before the version")));
+    }
+    // It begins anew: nobody has a file open any more.
+    c.version(8192, "9P2000.L");
+    assert_eq!(c.attr(0), Err(E_BADF));
+}
+
+#[test]
+fn a_message_has_a_length() {
+    let mut m = model();
+    let mut c = Client::new(&mut m);
+    let hang = Err(Hangup("a message of a length that there is not"));
+    assert_eq!(c.server.frame(&[]), Ok(None));
+    assert_eq!(c.server.frame(&[7, 0, 0]), Ok(None));
+    assert_eq!(c.server.frame(&7u32.to_le_bytes()), Ok(Some(7)));
+    assert_eq!(c.server.frame(&6u32.to_le_bytes()), hang);
+    assert_eq!(c.server.frame(&4096u32.to_le_bytes()), Ok(Some(4096)));
+    assert_eq!(c.server.frame(&4097u32.to_le_bytes()), hang);
+    c.version(u32::MAX, "9P2000.L");
+    assert_eq!(c.server.frame(&(MOST as u32).to_le_bytes()), Ok(Some(MOST)));
+    assert_eq!(c.server.frame(&(MOST as u32 + 1).to_le_bytes()), hang);
+    assert_eq!(c.server.frame(&u32::MAX.to_le_bytes()), hang);
+}
+
+#[test]
+fn there_are_two_files_and_nothing_else() {
+    let mut m = model();
+    let mut c = Client::ready(&mut m);
+    let qid = |kind: u8, path: u64| [&[kind, 0, 0, 0, 0][..], &path.to_le_bytes()].concat();
+    let walked = |qids: &[Vec<u8>]| Ok([&(qids.len() as u16).to_le_bytes()[..], &qids.concat()].concat());
+    assert_eq!(c.walk(0, 1, &[]), walked(&[]));
+    assert_eq!(c.walk(0, 2, &["2"]), walked(&[qid(0, 2)]));
+    assert_eq!(c.walk(0, 3, &["3"]), walked(&[qid(0, 3)]));
+    assert_eq!(c.walk(0, 4, &["2", "..", "3"]), walked(&[qid(0, 2), qid(0x80, 0), qid(0, 3)]));
+    assert_eq!(c.walk(2, 5, &["..", "..", "3"]), walked(&[qid(0x80, 0), qid(0x80, 0), qid(0, 3)]));
+    for name in ["1", "4", "0", "", "02", "2/", "23", ".", "system"] {
+        assert_eq!(c.walk(0, 9, &[name]), Err(E_NOENT), "{name}");
+    }
+    assert_eq!(c.walk(2, 9, &["2"]), Err(E_NOTDIR));
+    assert_eq!(c.walk(0, 9, &["2", "2"]), walked(&[qid(0, 2)]), "as far as it comes");
+    assert_eq!(c.attr(9), Err(E_BADF), "and the new fid is nobody");
+    assert_eq!(c.walk(0, 1, &[]), Err(E_BUSY), "a fid in use");
+    assert_eq!(c.walk(9, 10, &[]), Err(E_BADF));
+    assert_eq!(c.walk(1, 1, &["2"]), walked(&[qid(0, 2)]), "in place");
+    assert_eq!(c.attr(0), Ok((0o040500, 0xffff_fffe, 0xffff_fffe, 0)));
+    assert_eq!(c.attr(1), Ok((0o100400, 0xffff_fffe, 0xffff_fffe, SYSTEM_AT.1 * 512)));
+    assert_eq!(c.attr(3), Ok((0o100600, 0xffff_fffe, 0xffff_fffe, POOL_AT.1 * 512)));
+    c.lopen(2, 0).unwrap();
+    assert_eq!(c.walk(2, 9, &[]), Err(E_INVAL), "an open one is not walked from");
+    assert_eq!(c.attach(P9_NOFID), Err(E_BADF));
+    assert_eq!(c.attach(0), Err(E_BADF));
+    assert_eq!(c.ask(P9_TATTACH, &[&[8, 0, 0, 0], &[1, 0, 0, 0], &text(""), &text(""), &[0; 4]]), Err(E_OPNOTSUPP));
+    // Sixteen fids and no more, and one that is clunked is free again.
+    for n in 0..10 {
+        assert!(c.walk(0, 100 + n, &[]).is_ok(), "{n}");
+    }
+    assert_eq!(c.walk(0, 200, &[]), Err(E_NFILE));
+    c.clunk(105).unwrap();
+    assert_eq!(c.clunk(105), Err(E_BADF));
+    c.walk(0, 200, &[]).unwrap();
+}
+
+#[test]
+fn each_file_has_one_who_uses_it() {
+    let mut m = model();
+    let mut c = Client::ready(&mut m);
+    c.walk(0, 2, &["2"]).unwrap();
+    c.walk(0, 3, &["3"]).unwrap();
+    for (fid, flags, why) in [
+        (2, 1, E_ROFS),
+        (2, 2, E_ROFS),
+        (2, 3, E_INVAL),
+        (3, 3, E_INVAL),
+        (0, 1, E_ISDIR),
+        (0, 2, E_ISDIR),
+        (9, 0, E_BADF),
+        (3, 2 | 0o1000, E_PERM),
+        (3, 2 | 0o2000, E_PERM),
+        (3, 2 | 0o100, E_PERM),
+        (3, 0o200, E_PERM),
+        (2, 0o1000, E_PERM),
+    ] {
+        assert_eq!(c.lopen(fid, flags), Err(why), "{fid} {flags:o}");
+    }
+    for fid in [2, 3] {
+        assert_eq!(c.read(fid, 0, 1), Err(E_BADF), "it is not open");
+        assert_eq!(c.write(fid, 0, &[1]), Err(E_BADF));
+        assert_eq!(c.fsync(fid), Err(E_BADF));
+    }
+    assert_eq!(c.read(0, 0, 100), Err(E_ISDIR));
+    assert_eq!(c.fsync(0), Err(E_BADF));
+    c.walk(0, 8, &[]).unwrap();
+    c.lopen(8, 0).unwrap();
+    c.lopen(2, 0).unwrap();
+    c.lopen(3, 0o100000).unwrap();
+    assert_eq!(c.lopen(3, 2), Err(E_INVAL), "it is open");
+    assert_eq!(c.write(3, 0, &[1]), Err(E_BADF), "for reading alone");
+    assert_eq!(c.write(2, 0, &[1]), Err(E_BADF));
+    c.walk(0, 4, &["3"]).unwrap();
+    assert_eq!(c.lopen(4, 0), Err(E_BUSY));
+    c.clunk(3).unwrap();
+    c.lopen(4, 1).unwrap();
+    assert_eq!(c.read(4, 0, 1), Err(E_BADF), "for writing alone");
+    assert_eq!(c.write(4, 0, &[1]), Ok(1));
+}
+
+#[test]
+fn what_is_on_the_card_is_in_the_files() {
+    let mut m = model();
+    let before = m.data.clone();
+    let mut want: [Vec<u8>; 2] = [SYSTEM_AT, POOL_AT].map(|(first, count)| (first..first + count).flat_map(sector).collect());
+    let mut c = Client::open(&mut m);
+    let mut x = 1u64;
+    for i in 0..700 {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let (d, r) = ((x >> 60) as usize & 1, (x >> 20) as usize);
+        let size = want[d].len();
+        let off = (x >> 33) as usize % (size + 3000);
+        let len = [0, 1, 32, 511, 512, 513, 4096, 4128, 40_000, 131_072][r % 10];
+        if i % 3 == 0 {
+            let data: Vec<u8> = (0..len.min(MOST - 23)).map(|k| (k * 13 + i) as u8).collect();
+            let r = c.write(d as u32 + 2, off as u64, &data);
+            if d == 0 {
+                assert_eq!(r, Err(E_BADF));
+            } else if off + data.len() > size {
+                assert_eq!(r, Err(E_NOSPC), "{off}+{}", data.len());
+            } else {
+                assert_eq!(r, Ok(data.len() as u32));
+                want[1][off..off + data.len()].copy_from_slice(&data);
+            }
+        } else {
+            let got = c.read(d as u32 + 2, off as u64, len as u32).unwrap();
+            let there = size.saturating_sub(off).min(len);
+            assert!(got.len() == there || (len > MOST - 11 && got.len() < there && (off + got.len()) % 512 == 0 && got.len() > MOST - 600), "{off}+{len}: {}", got.len());
+            assert!(got == want[d][off.min(size)..][..got.len()], "{off}+{len}");
+        }
+    }
+    for (off, len) in [(u64::MAX, 1usize), (u64::MAX - 3, 9), (1 << 63, 512), (POOL_AT.1 * 512, 1), (POOL_AT.1 * 512 - 1, 2)] {
+        assert_eq!(c.write(3, off, &vec![1; len]), Err(E_NOSPC), "{off}");
+    }
+    assert_eq!(c.write(3, POOL_AT.1 * 512, &[]), Ok(0));
+    assert_eq!(c.read(3, u64::MAX, 100), Ok(vec![]));
+    c.fsync(3).unwrap();
+    c.fsync(2).unwrap();
+    drop(c);
+    for (at, was) in &before {
+        if !(POOL_AT.0..POOL_AT.0 + POOL_AT.1).contains(at) {
+            assert!(m.data[at] == *was, "sector {at} is not the pool's");
+        }
+    }
+    assert_eq!(m.data.len(), before.len());
+}
+
+#[test]
+fn a_long_transfer_goes_by_whole_sectors() {
+    let mut m = model();
+    let mut c = Client::open(&mut m);
+    let data: Vec<u8> = (0..500_000u32).map(|i| (i / 3) as u8).collect();
+    for (write, commands) in [(true, 25), (false, 18)] {
+        c.card().seen.clear();
+        let (mut at, mut requests) = (0, 0);
+        while at < 499_712 {
+            let n = if write {
+                // As the kernel cuts it: as much as one message takes.
+                let end = (at + MOST - 23).min(499_712);
+                c.write(3, at as u64, &data[at..end]).unwrap() as usize
+            } else {
+                let got = c.read(3, at as u64, (499_712 - at) as u32).unwrap();
+                assert!(got == data[at..at + got.len()]);
+                got.len()
+            };
+            (at, requests) = (at + n, requests + 1);
+        }
+        assert_eq!(requests, 4);
+        let seen: Vec<u8> = c.card().seen.iter().copied().filter(|c| *c != 13).collect();
+        assert!(seen.iter().all(|c| *c == commands) && seen.len() <= 8, "{seen:?}");
+    }
+}
+
+/// Everything that would change something else than bytes of the pool, and what is not here at all.
+#[test]
+fn nothing_else_can_be_changed() {
+    let mut m = model();
+    let mut c = Client::open(&mut m);
+    let mut kinds: Vec<u8> = vec![];
+    for kind in 0..=255u8 {
+        let known = [P9_TVERSION, P9_TATTACH, P9_TWALK, P9_TGETATTR, P9_TLOPEN, P9_TREAD, P9_TWRITE, P9_TFSYNC, P9_TCLUNK, P9_TFLUSH, TREMOVE];
+        if known.contains(&kind) {
+            continue;
+        }
+        let e = c.ask(kind, &[&3u32.to_le_bytes(), &[0; 80]]).unwrap_err();
+        assert!(matches!(e, E_PERM | E_OPNOTSUPP | E_NOSYS), "{kind}: {e}");
+        if e == E_PERM {
+            kinds.push(kind);
+        }
+        assert_eq!(e == E_NOSYS, kind == 140, "the kernel must not cache these files");
+    }
+    assert_eq!(kinds, [14, 16, 18, 20, 26, 70, 72, 74, 76]);
+    c.ask(P9_TFLUSH, &[&[1, 0]]).unwrap();
+    assert_eq!(c.ask(TREMOVE, &[&3u32.to_le_bytes()]), Err(E_PERM));
+    assert_eq!(c.attr(3), Err(E_BADF), "the fid is gone and the file is not");
+    c.walk(0, 3, &["3"]).unwrap();
+    assert_eq!(c.attr(3).unwrap().3, POOL_AT.1 * 512);
+    drop(c);
+    assert!(!m.seen.iter().any(|c| matches!(c, 24 | 25)));
+}
+
+/// A message that is cut off, or has something behind it, and any bytes at all.
+#[test]
+fn what_cannot_be_read_does_nothing() {
+    let mut m = model();
+    let mut c = Client::open(&mut m);
+    let whole: [(u8, Vec<u8>); 9] = [
+        (P9_TVERSION, [&8192u32.to_le_bytes()[..], &text("9P2000.L")].concat()),
+        (P9_TATTACH, [&[9, 0, 0, 0, 255, 255, 255, 255][..], &text("a"), &text("b"), &[0; 4]].concat()),
+        (P9_TWALK, [&[0, 0, 0, 0, 9, 0, 0, 0, 2, 0][..], &text("2"), &text("..")].concat()),
+        (P9_TGETATTR, vec![3, 0, 0, 0]),
+        (P9_TLOPEN, vec![0, 0, 0, 0, 0, 0, 0, 0]),
+        (P9_TREAD, [&[3, 0, 0, 0][..], &[0; 8], &[9, 0, 0, 0]].concat()),
+        (P9_TWRITE, [&[3, 0, 0, 0][..], &[0; 8], &[9, 0, 0, 0], &[5; 9]].concat()),
+        (P9_TFSYNC, vec![3, 0, 0, 0, 0, 0, 0, 0]),
+        (P9_TCLUNK, vec![3, 0, 0, 0]),
+    ];
+    for (kind, body) in &whole {
+        for n in 0..body.len() {
+            assert_eq!(c.ask(*kind, &[&body[..n]]), Err(E_PROTO), "{kind} with {n} of {} bytes", body.len());
+        }
+    }
+    let (_, w) = &whole[6];
+    assert_eq!(c.ask(P9_TWRITE, &[w, &[1]]), Err(E_PROTO), "more data than it says");
+    let mut long = message(P9_TCLUNK, 1, &[&[3, 0, 0, 0]]);
+    long[0] += 1;
+    assert_eq!(c.server.answer(&long, &mut vec![0; MOST]), Err(Hangup("a message that cannot be read")));
+    assert!(!c.card().seen.iter().any(|c| matches!(c, 24 | 25)));
+
+    // Longer than what both agreed on, though all of it is there.
+    let mut c = Client::new(&mut m);
+    assert_eq!(c.version(535, "9P2000.L").0, 535);
+    c.attach(0).unwrap();
+    c.walk(0, 3, &["3"]).unwrap();
+    c.lopen(3, 2).unwrap();
+    let before = c.card().commands;
+    let long = message(P9_TWRITE, 1, &[&3u32.to_le_bytes(), &0u64.to_le_bytes(), &513u32.to_le_bytes(), &[5; 513]]);
+    assert_eq!(c.server.answer(&long, &mut c.out), Err(Hangup("a message of a length that there is not")));
+    assert_eq!(c.card().commands, before);
+    let mut c = Client::open(&mut m);
+
+    let mut x = 88172645463325252u64;
+    let mut hangups = 0;
+    for _ in 0..20_000 {
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut body: Vec<u8> = (0..next() % 60).map(|_| if next() % 3 == 0 { next() as u8 } else { (next() % 4) as u8 }).collect();
+        let kinds = [P9_TATTACH, P9_TWALK, P9_TGETATTR, P9_TLOPEN, P9_TREAD, P9_TWRITE, P9_TFSYNC, P9_TCLUNK, TREMOVE, P9_TFLUSH, P9_TVERSION];
+        let kind = if next() % 9 == 0 { next() as u8 } else { kinds[next() as usize % kinds.len()] };
+        if kind == P9_TREAD && body.len() > 14 {
+            body[14] = 0; // no longer than a buffer
+        }
+        match c.server.answer(&message(kind, 1, &[&body]), &mut c.out) {
+            Ok(n) => assert!(n >= 7 && n <= MOST && c.out[..4] == (n as u32).to_le_bytes()),
+            Err(_) => {
+                hangups += 1;
+                c.version(u32::MAX, "9P2000.L");
+            }
+        }
+    }
+    assert!(hangups < 20_000);
+    drop(c);
+    for at in (SYSTEM_AT.0 - 1..POOL_AT.0).chain([POOL_AT.0 + POOL_AT.1]) {
+        assert!(m.data[&at] == sector(at), "sector {at}");
+    }
+    assert!(m.data[&0] == table());
+}
+
+#[test]
+fn a_write_that_is_lost_is_told_for_good() {
+    let mut m = model();
+    let mut c = Client::open(&mut m);
+    c.write(3, 0, &[1; 1024]).unwrap();
+    c.fsync(3).unwrap();
+    let n = c.card().commands;
+    c.card().plan = vec![(n + 1, Fault::Says(1 << 19))];
+    assert_eq!(c.write(3, 4096, &[1; 1024]), Err(E_IO));
+    assert!(matches!(c.server.disks().wrong(), Some(Error::Card { index: 25, .. })));
+    assert_eq!(c.server.disks().wrong(), None, "it is said once");
+    c.write(3, 4096, &[1; 1024]).unwrap();
+    for _ in 0..3 {
+        assert_eq!(c.fsync(3), Err(E_IO));
+    }
+    assert_eq!(c.read(3, 4096, 1024), Ok(vec![1; 1024]));
+}
+
+#[test]
+fn a_card_that_is_gone_is_an_error_for_good() {
+    let mut m = model();
+    let mut c = Client::open(&mut m);
+    c.write(3, 0, &[1; 1024]).unwrap();
+    c.card().present = false;
+    for _ in 0..3 {
+        assert_eq!(c.read(2, 0, 512), Err(E_IO));
+        assert_eq!(c.write(3, 0, &[2; 512]), Err(E_IO));
+        assert_eq!(c.fsync(3), Err(E_IO));
+        c.card().present = true;
+    }
+    assert_eq!(c.attr(3).unwrap().3, POOL_AT.1 * 512);
+}
+
+#[test]
+fn a_card_without_our_table_has_no_disks() {
+    let mut m = model();
+    m.data.insert(0, [0; 512]);
+    let card = Card::start(&mut m, HOST_HZ, Slot::Mute, Pace::Best).unwrap();
+    assert_eq!(OnCard::new(card).err(), Some(NoDisks::Table(TableError::NoTable)));
+    let mut m = model();
+    let mut card = Card::start(&mut m, HOST_HZ, Slot::Mute, Pace::Best).unwrap();
+    card.regs().present = false;
+    assert_eq!(OnCard::new(card).err(), Some(NoDisks::Card(Error::Gone)), "{}", format!("{:?}", m.seen));
+}

@@ -285,6 +285,23 @@ void exception_vectors_verify(void) {
 }
 
 // ---------------------------------------------------------------------------
+// A device that does not answer is told as an SError, later than the access, and the kernel
+// runs with those masked: it would come up at the first instruction of the first program, with
+// that program's address, or not at all where the boot ends before one. So each step of the boot
+// that has touched a device for the first time asks, on the CPU that did.
+// ---------------------------------------------------------------------------
+
+void exception_bus_error_look(const char *step) {
+    u64 isr;
+    __asm__ __volatile__("dsb sy\n isb\n mrs %0, isr_el1" : "=r"(isr) :: "memory");
+    if (!(isr & (1ull << 8))) return;                    // ISR_EL1.A
+    uart_puts("  bus:  an SError waits, and what came last is: ");
+    uart_puts(step);
+    uart_puts("\n");
+    extinction("a device did not answer the kernel (see the line above)");
+}
+
+// ---------------------------------------------------------------------------
 // Sync handler at current EL with SPx (the kernel's normal mode).
 //
 // Page-fault classification (data/instruction aborts) is handed to

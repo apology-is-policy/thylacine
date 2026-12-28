@@ -20,6 +20,7 @@
 #include <thylacine/proc.h>
 #include <thylacine/thread.h>
 #include <thylacine/handle.h>
+#include <thylacine/virtio.h>
 #include "../mm/slub.h"
 
 // CreateBegin (specs/allowance.tla): the allowance gate. Lock-free fast read
@@ -80,6 +81,22 @@ bool allowance_permits(struct Proc *p, enum hw_res_kind kind, u64 a, u64 b) {
 // (uniform with every other p->allowance reader).
 bool allowance_is_narrowed(struct Proc *p) {
     return p && __atomic_load_n(&p->allowance, __ATOMIC_ACQUIRE) != NULL;
+}
+
+bool allowance_without_registers(struct Proc *p) {
+    const struct Allowance *const al = p ? __atomic_load_n(&p->allowance, __ATOMIC_ACQUIRE) : NULL;
+    if (!al) return false;
+    u32 windows = 0;
+    for (u32 i = 0; i < al->mmio_count && i < ALLOWANCE_MMIO_MAX; i++) windows += al->mmio[i].size != 0;
+    return windows == 0 && al->pci_count == 0;
+}
+
+bool allowance_outlived(struct Proc *p) {
+    const struct Allowance *const al = p ? __atomic_load_n(&p->allowance, __ATOMIC_ACQUIRE) : NULL;
+    if (!al) return false;
+    for (u32 i = 0; i < al->mmio_count && i < ALLOWANCE_MMIO_MAX; i++)
+        if (al->mmio[i].size != 0 && !virtio_mmio_covers(al->mmio[i].base, al->mmio[i].size)) return true;
+    return allowance_without_registers(p);
 }
 
 // CreateCommit (specs/allowance.tla): install the hw handle, re-checking the

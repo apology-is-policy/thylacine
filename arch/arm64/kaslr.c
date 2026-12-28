@@ -200,8 +200,8 @@ static void apply_relocations(u64 slide) {
 // value at prologue (saved on the stack) and the runtime cookie at
 // epilogue (loaded from __stack_chk_guard) — mismatch.
 //
-// Functions called from kaslr_init BEFORE canary_init runs (dtb_init,
-// dtb_get_chosen_*, read_cntpct, mix64) all complete and pop their
+// early_inventory has read the tree before. Functions called from kaslr_init
+// BEFORE canary_init runs (dtb_get_chosen_*, read_cntpct, mix64) all complete and pop their
 // frames before __stack_chk_guard changes — they read the magic value
 // consistently at prologue + epilogue. apply_relocations, and every
 // function entered after canary_init returns, reads the runtime cookie
@@ -220,10 +220,6 @@ u64 kaslr_init(void) {
     g_kernel_pa_start = (u64)(uintptr_t)_kernel_start;
     g_kernel_pa_end   = (u64)(uintptr_t)_kernel_end;
 
-    // Initialize the DTB parser if the boot stub didn't already.
-    if (!dtb_is_ready()) {
-        (void)dtb_init((paddr_t)_saved_dtb_ptr);
-    }
 #ifdef THYLACINE_FAULT_TEST_vbar_pre_reloc
     fault_test_unaligned_load();
 #endif

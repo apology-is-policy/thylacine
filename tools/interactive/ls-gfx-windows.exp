@@ -1,0 +1,76 @@
+#!/usr/bin/expect -f
+# tools/interactive/ls-gfx-windows.exp -- windows that open and close give their memory back.
+#
+# Ten windows of the whole display, one after the other: 12 MiB each at 1280x800, three frames of it, so
+# 117 MiB in all. The kernel gives nobody again what a device may still go to, and no more than 64 MiB of that
+# (kernel/dma_handle.c, kobj_dma_tell). When it took the compositor for a driver of such a device, the third
+# window did not open, and none after it before the next start (audit round 51).
+# And a small one, in one piece: its address is what SYS_DMA_MAP would answer, to a compositor that does not
+# ask. The larger ones have no one address, so they alone would not see the kernel's half go.
+#   red: kobj_dma_has_address without allowance_without_registers (the small one).
+#   red: a compositor that keeps what it closes.
+
+set ::env(THYLACINE_ACCEL) hvf
+source [file join [file dirname [info script]] lib.exp]
+
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+
+# What is free, and what was given out to devices for good. The kernel's own tests leave some of the second,
+# and where they did not run there may be no such line, which is 0.
+proc memory {} {
+    global free given
+    set free ""
+    set given 0
+    lc_send "cat /ctl/memory; echo memory-read"
+    lc_within 20 {
+        -re {(free|given): +(\d+) pages[\r\n]} {
+            set $expect_out(1,string) $expect_out(2,string)
+            exp_continue
+        }
+        -re {[\r\n]memory-read} {}
+        timeout { lc_fail "/ctl/memory does not end, or the shell does not come back" }
+    }
+    if {$free eq ""} { lc_fail "/ctl/memory does not say what is free" }
+}
+
+memory
+set given0 $given
+lc_send "tapestry-demo static idle small"
+lc_within 30 {
+    -re {tapestry-demo: surface \d+ up 400x300 [^\r\n]*[\r\n]} {}
+    -re {tapestry-demo: (?:FAIL|surface) [^\r\n]*[\r\n]} { lc_fail "the small window: $expect_out(0,string)" }
+    -re {EXTINCTION:} { lc_extinction_fail "extinction at the small window" }
+    timeout { lc_fail "the small window does not open" }
+}
+send "\x03"
+lc_run_expect "echo closed-small" "closed-small"
+memory
+set free0 $free
+for {set i 1} {$i <= 10} {incr i} {
+    lc_send "tapestry-demo static idle"
+    lc_within 30 {
+        -re {tapestry-demo: surface \d+ up (\d+)x(\d+) [^\r\n]*[\r\n]} {
+            if {$expect_out(1,string) * $expect_out(2,string) < 1000000} { lc_fail "window $i is only $expect_out(1,string)x$expect_out(2,string), and ten of them prove nothing" }
+        }
+        -re {tapestry-demo: FAIL [^\r\n]*[\r\n]} { lc_fail "window $i of ten does not open: $expect_out(0,string)" }
+        -re {EXTINCTION:} { lc_extinction_fail "extinction at window $i" }
+        timeout { lc_fail "window $i of ten does not open" }
+    }
+    send "\x03"
+    lc_run_expect "echo closed-$i" "closed-$i"
+}
+lc_pass "ls-gfx-windows(a): ten windows of the whole display open one after the other"
+
+# The last one goes when its program is reaped, which may be a little later. Two windows' worth of room.
+for {set i 0} {$i < 20} {incr i} {
+    memory
+    if {$free0 - $free < 6000} break
+    sleep 0.5
+}
+if {$given != $given0} { lc_fail "$given pages were given to devices for good, and before the windows $given0: a buffer of the desktop is taken for one of a device" }
+if {$free0 - $free >= 6000} { lc_fail "of $free0 free pages $free are left after ten windows" }
+lc_pass "ls-gfx-windows(b): $free0 pages were free before them, and $free are after; $given given to devices, as before"
+lc_quit
+lc_pass "LS-CI ls-gfx-windows: windows give their memory back"
+exit 0

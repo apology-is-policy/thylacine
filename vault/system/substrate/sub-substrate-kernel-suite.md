@@ -9,7 +9,7 @@ code:
 audit: none
 guarded-by: []
 validated-by: [prose, gate-smp]
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 
 ## Purpose
@@ -228,6 +228,10 @@ deliberately no bare skip call:
   passing boot. The dlopen prover is keyed on `lib/libc.so`: an image built
   without the LLVM fork has neither. A binary too large for its buffer fails
   in every image.
+- `test_paid_buffer(size)` is a DMA buffer that an account pays for, on every board: a driver's, or a surface
+  where a driver's comes from the devices' own memory and costs nobody anything ([[sub-kernel-devmem]]).
+  `test_paid_buffer_maps` maps it, since a surface's address is not told there. A test of who pays asks these;
+  one that asked a plain buffer dropped a reference it no longer had, on the first board with such memory.
 - `test_requires(present, token, nth, exact, absent)` names what a test needs
   from the machine by the bootargs word the launcher adds once per instance it
   attached ([[sub-substrate-machine]]): `thylacine.virtio-<kind>` per
@@ -240,6 +244,13 @@ deliberately no bare skip call:
   GICv3 the launcher cannot know. `test_virtio_device` is its form for a
   virtio-mmio device. The probe each such test spawns runs only once the
   device is found, so its own missed scan is a FAIL too ([[sub-virtio-probes]]).
+- `test_board_has(present, what)` is for what QEMU's `virt` machine always has
+  and another board may lack: a PCI bridge, virtio-mmio slots, a clock chip.
+  Absent on `virt` (the root node says `linux,dummy-virt`) it FAILS, for there
+  the kernel missed it; on any other board it is a counted skip. A test whose
+  numbers are `virt`'s own, or that touches an address known to be empty there,
+  passes `test_on_virt()` itself. `tools/test.sh` boots `virt` alone and
+  refuses such a skip like any other it does not know.
 - `test_strong_entropy` asks whether a strong source seeded the CSPRNG
   ([[sub-kernel-content]]), and is a check, not a gate. Since vote 18
   (2026-10-26) the boot refuses userspace on an unseeded pool before the

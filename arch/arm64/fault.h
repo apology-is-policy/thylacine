@@ -194,4 +194,11 @@ extern void (*g_file_mint_probe_for_test)(struct Proc *p, struct Burrow *v);
 extern u64 g_file_fill_syncs_for_test;
 #endif
 
+#ifdef KERNEL_TESTS
+// What a kernel fault at the address is called: the guard that it lies in, NULL outside of
+// all of them, and whether it is in the image.
+const char *stack_guard_overflow_msg(u64 addr);
+bool addr_is_kernel_image(u64 addr);
+#endif // KERNEL_TESTS
+
 #endif // THYLACINE_ARCH_ARM64_FAULT_H
