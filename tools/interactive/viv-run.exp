@@ -111,7 +111,7 @@ lc_pass "VIV-RUN: without /net or /env of its own a container is refused in word
 set lc_bundle "/home/michael/off-[pid]"
 set lc_offline "$lc_bundle/rootfs/pheno-scratch"
 lc_run_expect "cp -r /vivarium/pheno-offline $lc_bundle && echo offline-there | tr a-z A-Z" "OFFLINE-THERE"
-lc_run_expect "echo unsaid > $lc_offline && echo offline-is-\$(head -n 1 $lc_offline) | tr a-z A-Z" "OFFLINE-IS-UNSAID"
+lc_run_expect "echo unsaid > $lc_offline && echo offline-is \$(head -n 1 $lc_offline) | tr a-z A-Z" "OFFLINE-IS UNSAID"
 lc_send "viv run $lc_bundle; echo offline-ran \$status | tr a-z A-Z"
 lc_within $lc_boot_timeout {
     -re {OFFLINE-RAN +([0-9]+)[\r\n]} { set lc_offline_rc $expect_out(1,string) }
@@ -120,9 +120,9 @@ lc_within $lc_boot_timeout {
     eof { lc_fail "EOF in the Linux probe without a network" }
 }
 set lc_offline_says ""
-lc_send "echo offline-says-\$(head -n 1 $lc_offline) | tr a-z A-Z"
+lc_send "echo offline-says \$(head -n 1 $lc_offline) | tr a-z A-Z"
 lc_within $lc_cmd_timeout {
-    -re {OFFLINE-SAYS- *([^\r\n]*)[\r\n]} { set lc_offline_says $expect_out(1,string) }
+    -re {OFFLINE-SAYS *([^\r\n]*)[\r\n]} { set lc_offline_says $expect_out(1,string) }
     -re {EXTINCTION:} { lc_extinction_fail "reading the probe's report" }
     timeout {}
     eof { lc_fail "EOF reading the probe's report" }
