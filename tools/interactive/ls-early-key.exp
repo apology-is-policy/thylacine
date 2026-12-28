@@ -27,8 +27,7 @@ expect {
     eof                                          { lc_fail "qemu exited before login prompt" }
 }
 lc_login michael correct-horse-battery-staple-v1
-lc_send "echo heard-\$((40+2))"
-lc_expect "heard-42" "the shell answers"
+lc_run_expect "echo heard-42" "heard-42"
 if {!$early} { lc_fail "the key came when the kernel listened already: this run asked nothing" }
 lc_pass "early-key: the console hears what is typed after it"
 
