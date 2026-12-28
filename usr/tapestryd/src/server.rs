@@ -10046,6 +10046,11 @@ impl Comp {
             }
             _ => None,
         };
+        // Whether the display is another without it. That does not hang on its pixels: a
+        // hidden tile has given them back, and takes a pane and the focus all the same.
+        let seen = self.layout.find_hosting(n).is_some()
+            || self.status.map_or(false, |st| st.n == n)
+            || self.rail.map_or(false, |r| r.n == n);
         // H-3d: the registered status bar dies with its surface: the carve
         // is released (the reconcile below recomputes on the full display,
         // structural) and the strip is floor again.
@@ -10130,6 +10135,11 @@ impl Comp {
             // the client's mapping ref drops too).
             Self::window_unmap(&mut self.va, w.va, w.size, "weave");
             unsafe { t_close(w.handle) };
+        } else if seen {
+            if self.pending_direct == Some(n) {
+                self.pending_direct = None;
+            }
+            self.reconcile();
         }
         // Warp-4 x C-2c: a GL adoption consented to THIS surface incarnation
         // imported its BO into the compositor's context; the surface is

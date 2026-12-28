@@ -20,6 +20,7 @@ lc_send "kaua-term-probe --storage"
 expect {
     -ex "FUND resume at another size PASS" {lappend told resume; lc_pass "a resume that was paid for at another size is offered again"; exp_continue}
     -ex "FUND refused and asked again PASS" {lappend told again; lc_pass "an offer that this program's account refused stands, and is taken once there is room"; exp_continue}
+    -ex "STORAGE a tile without pixels closes PASS" {lappend told closed; lc_pass "a tile closes without its pixels, and the one beside it is told and gets the room"; exp_continue}
     -ex "FUND short resume PASS" {lappend told short; lc_pass "a resume whose voucher is too small ends its offer, and the next reveal has another"; exp_continue}
     -ex "STORAGE a pane that comes back to its size PASS" {lappend told back; lc_pass "a pane that comes back to the size its program has is offered pixels again"; exp_continue}
     -ex "STORAGE resize without room for both sizes PASS" {lappend told room; lc_pass "pixels that do not fit beside the old ones are mapped in their place"; exp_continue}
@@ -33,7 +34,7 @@ expect {
     eof {lc_fail "unexpected EOF at the storage probe"}
 }
 if {[llength $bad]} {lc_fail [join $bad "; "]}
-if {$told ne {resume again short back room refusals sent reckoned all}} {lc_fail "the storage probe passed without all of its parts: $told"}
+if {$told ne {resume again closed short back room refusals sent reckoned all}} {lc_fail "the storage probe passed without all of its parts: $told"}
 lc_run_expect "echo storage-shell-live | tr a-z A-Z" "STORAGE-SHELL-LIVE"
 lc_quit
 exit 0

@@ -631,6 +631,13 @@ broker defers its unref until a later scanout command is accepted
 (`docs/GPU-DESIGN.md` 4.5.15). What they can get wrong is what the glass
 shows.
 
+**A tile goes with or without its pixels.** `retire` reconciles whenever the surface had a
+pane, the status bar or the rail, whether or not it has a weave. It did so only inside the
+weave's arm: a hidden tile that had given its pixels back left the pane tree changed and nobody
+told, so the focus went to a neighbour that was neither drawn, offered its pixels nor sent
+TEV_FOCUS until something else reconciled (S29-772; `tapestry-storage`, the leg "a tile
+without pixels closes").
+
 **A surface's picture goes with it.** While a surface changes its source (its
 client names another buffer, or withdraws the one it had) the scanout reads off
 and the old picture stays up on purpose, until the next present binds the new
