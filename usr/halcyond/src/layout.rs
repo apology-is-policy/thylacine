@@ -717,8 +717,6 @@ pub struct LaidLine {
     pub baseline: i32,
     /// How far the letters' box goes above and below the baseline.
     ink: (i32, i32),
-    /// How many of the block's rects are painted before what is under its runs.
-    before: u32,
     pub segs: Vec<Seg>,
     /// Its runs' glyphs, one run after another.
     pub glyphs: Vec<LaidGlyph>,
@@ -774,8 +772,8 @@ impl LaidLine {
     }
 }
 
-/// A rectangle the block wants painted UNDER its text (table rules, an
-/// island's ground, the exit-badge pill; `LaidBlock::under` has them all).
+/// A rectangle the block wants painted UNDER its text (a table's rules, an
+/// island's ground, a chip): `paint_ground` and `paint_over`.
 #[derive(Clone, Copy)]
 pub struct RectSpec {
     pub x: i32,
@@ -899,22 +897,22 @@ impl LaidBlock {
         (b.w, b.h)
     }
 
-    /// All that is painted under the text, in the order it is painted: the SGR
-    /// grounds of the runs last.
-    pub fn under(&self) -> impl Iterator<Item = RectSpec> + '_ {
+    /// What the runs wear, painted over the block's own rects and under the
+    /// text: their chips, then their SGR grounds.
+    fn worn(&self) -> impl Iterator<Item = RectSpec> + '_ {
         let grounds = self.lines.iter().flat_map(|l| {
             l.segs.iter().filter_map(|s| {
                 Some(RectSpec { x: s.x, y: l.y, w: (s.x_end - s.x).max(0) as u32, h: l.h as u32, color: s.bg? })
             })
         });
-        let mut at = 0;
-        let rest = self.lines.last().map_or(0, |l| l.before as usize);
-        let worn = self.lines.iter().flat_map(move |l| {
-            let own = &self.rects[at..l.before as usize];
-            at = l.before as usize;
-            own.iter().copied().chain(l.segs.iter().flat_map(move |s| self.chrome.under(l, s)))
-        });
-        worn.chain(self.rects[rest..].iter().copied()).chain(grounds)
+        let chips = self.lines.iter().flat_map(move |l| l.segs.iter().flat_map(move |s| self.chrome.under(l, s)));
+        chips.chain(grounds)
+    }
+
+    /// All that is painted under the text, in the order it is painted.
+    #[cfg(test)]
+    pub fn under(&self) -> impl Iterator<Item = RectSpec> + '_ {
+        self.rects.iter().copied().chain(self.worn())
     }
 
     /// Whether all that shows from `top` to before `end` was kept.
@@ -1230,8 +1228,7 @@ impl<'a> LineBuilder<'a> {
         }
         if self.row == Some(self.src) || self.line_shows(y, h) {
             let (segs, glyphs) = (self.segs.to_vec(), self.glyphs.to_vec());
-            let before = self.rects.len() as u32;
-            self.lines.push(LaidLine { y, h, baseline, ink, before, segs, glyphs, cut: self.cut, src_item: item, src_row: row });
+            self.lines.push(LaidLine { y, h, baseline, ink, segs, glyphs, cut: self.cut, src_item: item, src_row: row });
         }
         self.segs.clear();
         self.glyphs.clear();
@@ -1274,18 +1271,7 @@ impl<'a> LineBuilder<'a> {
         self.left = lines.iter().take_while(|l| !self.line_shows(l.y, l.h)).count();
         self.emptied = 0;
         let mut rects = core::mem::take(&mut self.rects);
-        let (mut was, mut is) = (0, 0);
-        let mut of = lines.iter_mut().peekable();
-        rects.retain(|r| {
-            while let Some(l) = of.next_if(|l| l.before == was) {
-                l.before = is;
-            }
-            let stays = self.shows(r.y, r.y.saturating_add(r.h as i32));
-            was += 1;
-            is += u32::from(stays);
-            stays
-        });
-        of.for_each(|l| l.before = is);
+        rects.retain(|r| self.shows(r.y, r.y.saturating_add(r.h as i32)));
         (self.lines, self.rects) = (lines, rects);
         if matches!(self.view, View::Last(_)) {
             let mut images = core::mem::take(&mut self.images);
@@ -2065,7 +2051,7 @@ pub fn layout_block_media(b: &Block, width: i32, sheet: &Sheet, gs: &mut GlyphSo
 /// the glyph cache (rasterize-on-miss mutates `gs`; the RESULT is width-
 /// and content-deterministic either way -- the property the reflow E2E
 /// pins). `view` says which rows of it stay. `row` is a source row (`LaidLine`'s item and row) whose place is
-/// wanted, and which stays whole wherever it is; of a `pre`, one unit in a selection, the place alone.
+/// wanted, and which stays whole wherever it is; of a whole `pre` (row MAX, one unit in a selection) the place alone.
 pub fn layout_block_in<'a>(b: &'a Block, width: i32, sheet: &'a Sheet, gs: &mut GlyphSource,
     media: Option<&'a crate::inlinecache::InlineCache>, view: View, row: Option<(usize, usize)>) -> LaidBlock {
     // The glyph source follows the sheet in force here, at the entry the
@@ -2318,8 +2304,8 @@ pub fn layout_block_in<'a>(b: &'a Block, width: i32, sheet: &'a Sheet, gs: &mut 
                 // 110-113): each line is laid MONO + verbatim (no wrap), inset
                 // past the leading gutter; the own ground + the gutter rule
                 // are added AFTER the lines (their y-extent is then known);
-                // render_block paints rects before glyphs, so they sit BEHIND
-                // the mono text. Under Instrument it is the code block (7.3:
+                // a block's rects are painted before all else of it, so they
+                // sit BEHIND the mono text. Under Instrument it is the code block (7.3:
                 // `code_bg`, the 2 px `amber_muted` rule, 15 / 17 inside,
                 // the 12 x 1.65 row, capped at the measure).
                 let top_q = match pre_open.take() {
@@ -2773,18 +2759,30 @@ pub fn render_block(cart: &mut Cartoon, laid: &LaidBlock, y0: i32, gs: &mut Glyp
     paint_block(&mut Canvas::list(cart), laid, y0, gs)
 }
 
-/// The same, onto a frame's canvas. Its images leave it with the block.
+/// The same, onto a frame's canvas.
 pub fn paint_block(to: &mut Canvas<'_>, laid: &LaidBlock, y0: i32, gs: &mut GlyphSource) {
-    for r in laid.under() {
+    paint_ground(to, laid, y0, gs);
+    paint_over(to, laid, y0, gs);
+}
+
+fn paint_rects(to: &mut Canvas<'_>, rects: impl Iterator<Item = RectSpec>, y0: i32, gs: &GlyphSource) {
+    for r in rects {
         to.flow(&gs.packer.store);
-        to.cart.ops.push(Op::Rect {
-            x: r.x,
-            y: y0 + r.y,
-            w: r.w,
-            h: r.h,
-            color: r.color,
-        });
+        to.cart.ops.push(Op::Rect { x: r.x, y: y0 + r.y, w: r.w, h: r.h, color: r.color });
     }
+}
+
+/// A laid block's own rects: the grounds of its islands and its rules. A
+/// selection's bands go over them and under `paint_over`: an island's ground
+/// is as wide as its text, and would hide them.
+pub fn paint_ground(to: &mut Canvas<'_>, laid: &LaidBlock, y0: i32, gs: &GlyphSource) {
+    paint_rects(to, laid.rects.iter().copied(), y0, gs);
+}
+
+/// The rest of a laid block: what its runs wear, its text and its images,
+/// which leave the canvas with it.
+pub fn paint_over(to: &mut Canvas<'_>, laid: &LaidBlock, y0: i32, gs: &mut GlyphSource) {
+    paint_rects(to, laid.worn(), y0, gs);
     let mut refs: Vec<GlyphRef> = Vec::new();
     for line in laid.lines.iter() {
         for seg in line.segs.iter() {
@@ -4029,6 +4027,32 @@ pub(crate) mod tests {
         }
     }
 
+    /// A run's own ground is painted over its chip, and both after the block's own rects.
+    #[test]
+    fn a_run_wears_its_ground_over_its_chip() {
+        let mut t = Transcript::new(daylight());
+        let mut b = Vec::new();
+        wire::open(&mut b, BOp::Zone, &[("k", "output")]);
+        wire::open(&mut b, BOp::Obj, &[("type", "path"), ("ref", "/x")]);
+        b.extend_from_slice(b"\x1b[41mred\x1b[0m");
+        wire::close(&mut b, BOp::Obj);
+        b.extend_from_slice(b"\n");
+        wire::open(&mut b, BOp::Pre, &[]);
+        b.extend_from_slice(b"code\n");
+        wire::close(&mut b, BOp::Pre);
+        wire::close(&mut b, BOp::Zone);
+        t.feed(&b);
+        let laid = layout_block(&t.frozen_blocks()[0], 600, &daylight_sheet(100), &mut gs());
+        let run = laid.lines.iter().flat_map(|l| l.segs.iter()).find(|s| s.chrome == CHROME_OBJ).expect("premise: a chip");
+        let ground = run.bg.expect("premise: a ground of its own");
+        assert!(!laid.rects.is_empty(), "premise: the island has a ground");
+        let place = |r: RectSpec| (r.x, r.y, r.w, r.h, r.color);
+        let (under, own): (Vec<_>, Vec<_>) = (laid.under().map(place).collect(), laid.rects.iter().copied().map(place).collect());
+        assert!(under.starts_with(&own), "the block's own first");
+        assert!(under.len() > own.len() + 1, "premise: a chip under the run");
+        assert_eq!(under.last().map(|r| (r.0, r.4)), Some((run.x, ground)), "the run's ground last");
+    }
+
     pub(crate) fn fp_i32(h: &mut u64, v: i32) {
         fnv(h, &v.to_le_bytes());
     }
@@ -4067,8 +4091,11 @@ pub(crate) mod tests {
                 }
             }
         }
-        fp_u32(h, laid.under().count() as u32);
-        for r in laid.under() {
+        // By their places: the order that they are painted in is a pixel test's.
+        let mut under: Vec<_> = laid.under().collect();
+        under.sort_by_key(|r| (r.y, r.x, r.w, r.h, r.color));
+        fp_u32(h, under.len() as u32);
+        for r in under {
             fp_i32(h, r.x);
             fp_i32(h, r.y);
             fp_u32(h, r.w);
@@ -4173,12 +4200,12 @@ pub(crate) mod tests {
 
     #[test]
     fn legacy_layout_is_byte_identical_to_the_pre_i5b_tree() {
-        // Both fingerprints were read off the tree at 69f71541 (the I-5a
-        // close) by this very test with the constants at 0.
+        // Both were read off the last tree that still gave the fingerprints of
+        // the I-5a close (69f71541), when this began to take the rects by
+        // their places.
         let fp100 = layout_fingerprint(&daylight_sheet(100), &[600, 300]);
         let fp200 = layout_fingerprint(&daylight_sheet(200), &[1200, 600]);
-        assert_eq!(fp100, LEGACY_FP_100, "legacy layout at 100% drifted: got {fp100:#018x}");
-        assert_eq!(fp200, LEGACY_FP_200, "legacy layout at 200% drifted: got {fp200:#018x}");
+        assert_eq!((fp100, fp200), (LEGACY_FP_100, LEGACY_FP_200), "legacy layout drifted: got {fp100:#018x} {fp200:#018x}");
     }
 
     /// Everything of `full` that shows from `top` to before `end`, as one that
@@ -4414,8 +4441,8 @@ pub(crate) mod tests {
         assert_eq!((v.lines.capacity(), v.rects.capacity(), v.height), (0, 0, full.height), "the height alone");
     }
 
-    const LEGACY_FP_100: u64 = 0xaee6ab4f4db2d167;
-    const LEGACY_FP_200: u64 = 0x2ebd8c8178cf4392;
+    const LEGACY_FP_100: u64 = 0x1e803784507bf303;
+    const LEGACY_FP_200: u64 = 0xcd57de59ab56ec62;
     // ---- I-5b: the Instrument document (HALCYON-INSTRUMENT 7.2 / 7.3 / 7.5) ----
 
     fn inst_sheet(display_w: u32) -> Sheet {
