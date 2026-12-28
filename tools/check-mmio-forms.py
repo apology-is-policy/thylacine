@@ -40,7 +40,7 @@ CAST = re.compile(
     r'\s*(?:const\s*)?\*\s*(?:const\s*)?\)')
 # RAM reached through a volatile cast, by design: file -> (sites, why).
 RAM_SITES = {
-    'lib/dtb.c': (1, 'the DTB blob'),
+    'lib/dtb.c': (3, 'the DTB blob: its words, and the wiping of its seeds'),
     'kernel/mmio_handle.c': (1, 'wiping a claims array on the stack'),
     'kernel/test/test_devproc.c': (10, 'hand-built stack frames'),
     'kernel/test/test_pci_irq.c': (7, 'a virtqueue in a DMA page'),
@@ -144,9 +144,10 @@ def check(root):
 def self_test():
     good_h = 'static inline int f(void);\n' + ''.join(
         f'static inline void {n}(void) {{\n    __asm__ volatile("{i}" :: "r"(0));\n}}\n' for n, i in ACCESSORS.items())
+    blob_word = 'u32 q(const void *p) { return *(const volatile uint32_t *)p; }\n'
     base = {
         MMIO_H: good_h,
-        'lib/dtb.c': 'u32 q(const void *p) { return *(const volatile uint32_t *)p; }\n',
+        'lib/dtb.c': blob_word * RAM_SITES['lib/dtb.c'][0],
         'kernel/mmio_handle.c': 'void z(char *c) { ((volatile u8 *)c)[0] = 0; }\n',
         'kernel/test/test_devproc.c': 'void t(u64 *m) { ' + '*(volatile u64 *)m = 1; ' * 10 + '}\n',
         'kernel/test/test_pci_irq.c': 'void t(u64 *m) { ' + '*(volatile u16 *)m = 1; ' * 7 + '}\n',
@@ -174,7 +175,7 @@ def self_test():
         ('const after the star', {'mm/v.c': 'u32 r(void *b) { return *(volatile u32 *const)b; }\n'}, [DEREF]),
         ('in a header inline', {'kernel/include/x.h': 'static inline u16 r(void *b) { return *(volatile u16 *)b; }\n'}, [DEREF]),
         ('in a test with no allowance', {'kernel/test/test_x.c': 'void t(u64 b) { *(volatile u32 *)b = 1; }\n'}, [DEREF]),
-        ('one more in an allowed file', {'lib/dtb.c': base['lib/dtb.c'] * 2}, [DEREF]),
+        ('one more in an allowed file', {'lib/dtb.c': base['lib/dtb.c'] + blob_word}, [DEREF]),
         ('allowance gone stale', {'lib/dtb.c': 'int z;\n'}, [STALE]),
         ('a mapper without mmio.h', {'kernel/m.c': 'void g(void) { void *k = mmu_map_mmio(0, 1); (void)k; }\n'}, [MAPPER]),
         ('include only in a comment', {'kernel/m.c': '// #include "mmio.h"\nvoid g(void) { mmu_map_mmio(0, 1); }\n'}, [MAPPER]),

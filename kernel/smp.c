@@ -239,7 +239,7 @@ static bool smp_secondary_arm_tick_once(void) {
 #ifdef KERNEL_TESTS
     if (!up && __atomic_load_n(&g_secondary_disarm_req[cpu], __ATOMIC_ACQUIRE)) {
         timer_disarm_this_cpu();
-        (void)gic_disable_irq(TIMER_INTID_EL1_VIRT);
+        (void)gic_disable_irq(timer_intid());
         sched_test_clear_tick_armed();
         g_secondary_tick_armed[cpu] = false;
         __atomic_store_n(&g_secondary_disarm_req[cpu], false, __ATOMIC_RELEASE);
@@ -247,7 +247,7 @@ static bool smp_secondary_arm_tick_once(void) {
 #endif
     bool armed = g_secondary_tick_armed[cpu];
     if (!armed && up) {
-        if (!gic_enable_irq(TIMER_INTID_EL1_VIRT))
+        if (!gic_enable_irq(timer_intid()))
             extinction("smp: gic_enable_irq(timer PPI) failed");
         timer_arm_this_cpu();
         sched_mark_tick_armed();
