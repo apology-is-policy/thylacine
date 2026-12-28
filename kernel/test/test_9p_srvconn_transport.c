@@ -756,7 +756,11 @@ static struct p9_client *fx_sc_client(void) {
     return test_fixture(&fx_sc_client_slot, sizeof(struct p9_client));
 }
 
-static u8                  g_sc_recv_buf[8192];
+#define SC_FRAME 8192u
+static u8 *fx_sc_recv_buf(void) {
+    static void *slot;
+    return test_fixture(&slot, SC_FRAME);
+}
 static struct sc_async_op  g_sc_async;
 
 static void sc_async_on_complete(struct p9_rpc *rpc, int status,
@@ -809,7 +813,7 @@ static int sc_open_handshaked(struct SrvConn *cn,
     if (sc_stage_reply(cn, P9_TATTACH, 0) != 0)         return -1;
 
     if (p9_client_init(fx_sc_client(), /*root_fid=*/0, /*msize=*/8192, *out_ops,
-                       g_sc_recv_buf, sizeof(g_sc_recv_buf)) != 0)
+                       fx_sc_recv_buf(), SC_FRAME) != 0)
         return -1;
     const u8 uname[] = { 'r','o','o','t' };
     const u8 aname[] = { '/' };
@@ -1682,7 +1686,7 @@ static bool bp_pipe_open(struct bp_rig *r) {
         bp_reply(r, resp, rl);
     }
     if (p9_client_init(fx_sc_client(), /*root_fid=*/0, BP_PIPE_MSIZE, r->ops,
-                       g_sc_recv_buf, sizeof(g_sc_recv_buf)) != 0)
+                       fx_sc_recv_buf(), SC_FRAME) != 0)
         return false;
     r->inited = true;
     const u8 uname[] = { 'r','o','o','t' };

@@ -27,7 +27,10 @@ section 14 is the as-built statement; sections 3 and 4 are the design it serves.
 
 - Every buddy block the capacity pool counts, and every DMA block, carries a sponsor on
   its head page from allocation to free. The sponsor is never NULL. A buffer that a voucher pays for has
-  none until its handle stands, inside the one call that makes it.
+  none until its handle stands, inside the one call that makes it. The memory that a board keeps for its
+  devices is in no block and on no account ([[sub-kernel-devmem]]): nobody who paid for a piece could ever be
+  paid back. On such a board the tests here ask a surface (`test_paid_buffer`). Pages that are set aside,
+  since a device may still write there, leave their account and stay taken.
 - A charge is the whole block, including the buddy's rounding.
 - `account_pool_share()` equals `capacity_pool_charged()` except while a block is landing
   or leaving. `account.ledger_reconciles_with_the_pool` checks that at three instants, and

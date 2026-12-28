@@ -20,7 +20,7 @@ design:
   - "docs/ARCHITECTURE.md section 9.3"
   - "docs/ARCHITECTURE.md section 9.3.1"
 created: 2026-08-02
-updated: 2026-12-25
+updated: 2026-12-28
 ---
 ## A refused INTID says why (2026-12-14, operator votes M84, M91)
 
@@ -33,12 +33,27 @@ rolling the claim back; a `gic_attach` or `gic_enable_irq` failure answers
 -T_E_INVAL. `SYS_IRQ_CREATE` refuses an SGI or PPI (below 32) with EINVAL before
 any of these. `handle_hw.irq_create_answers_each_cause` drives them. The
 changes to these files since 2026-09-17 (2026-10-27) were declarations only.
+The timer's interrupt that `irqfwd_init` reserves is `timer_intid()` since 2026-12-28.
 
 ## Poll answers for the handle (2026-12-25, `dec-2026-12-25-pollable-waits`)
 
 `kobj_irq_poll` is the KOBJ_IRQ arm of `poll`: POLLIN while a WAIT would return at once. It takes no
-count, unmasks no line and asks for `RIGHT_SIGNAL`, as WAIT does (`poll_scan_one`). A level line that
-fired stays masked until the next WAIT, so a driver polls, acknowledges the device, WAITs and polls.
+count and asks for `RIGHT_SIGNAL`, as WAIT does (`poll_scan_one`). A level line that fired stays masked
+until somebody looks for the next one and finds nothing counted, a WAIT or a poll (`irq_open_locked`,
+since 2026-12-28). **The driver acknowledges the device before the next look that finds nothing counted,
+WAIT or poll.** No fire is lost in any order, but each look before the acknowledgement costs one more for the same
+cause, and a thread that goes on looking, in the interactive band, keeps the one that would acknowledge from
+its CPU. (The header said "in any order" and the library "a poll re-enables nothing" until the second review,
+2026-12-28.) Before, only a WAIT opened the line, and it did so over a count as
+well: a driver that polled lost a fire that came between that and the WAIT's taking of the count, and
+one that fired just before a WAIT fired again. An exhaustive model of six orders says so (Astra
+found the second). The first device under this rule is the PL061 of QEMU's `virt`, the power button's, a level
+since the whole tree is asked: `irqfwd.device_that_goes_on_asking` has it ask through a WAIT and two polls,
+and its driver acknowledges and reads back before each WAIT.
+
+**One line, one driver.** On a BCM2711 the SD host and the WiFi's SDIO host share a level line, INTID 158, and the second
+claim is refused (EBUSY). A device that asks without a driver keeps the other's line up, which then fires at each
+look. What is planned is in docs/BOARD-MEMORY-DESIGN.md, section 21.
 
 `kobj_irq_wake` is the one way to wake what waits on the object: its one WAIT (`rendez`) and its one
 poll call (`poll_list`). The dispatch calls it in the interrupt handler, while its pin
@@ -105,29 +120,25 @@ create an object for one of them and displace the kernel's own handler. The
 syscall layer independently refuses everything below the shared-interrupt range,
 which covers two of the three; the reservation is the defence that does not
 depend on that second gate remaining in place. A line that only the device tree
-names, the clock chip's alarm ([[sub-kernel-timer]]), is reserved when its user
-starts (`irqfwd_reserve`): before the first process, and the caller must not
-attach if the answer is false.
+names, the clock chip's alarm ([[sub-kernel-timer]]) or the console's
+([[sub-kernel-uart]]), is reserved (`irqfwd_reserve`) before the MSI frames take theirs
+([[sub-kernel-boot-sequence]]), and a line that a frame has is refused; the caller must not
+attach if the answer is false. `irqfwd.line_as_the_tree_says` reads back from the distributor
+that a driver's line, and each of these two, is the level or the edge that the device tree names.
 
 Claims are bounded against the count of interrupt lines the *implementation*
 reports at bring-up, not the architectural maximum, because register writes past
 an implementation's real line count are undefined. The architectural bound
 remains underneath.
 
-**Trigger, derived from the device tree.** Creation reads whether the number is
-level- or edge-triggered from the PCIe interrupt-map's flags cell — the same map
-row that already resolves an INTx pin to its number, whose trigger cell was
-previously loaded and discarded. virtio-PCI legacy INTx is level; a number
-absent from that map keeps the edge default, the documented argued fallback (the
-QEMU-virt device tree declares virtio-mmio edge-rising, and the pre-change
-behaviour was universal edge — so this only *adds* correct level configuration
-for PCI). The controller register is written **explicitly for both modes**, so a
-number reused after an edge object's teardown never inherits a stale level
-configuration or the reverse. The resolved mode is recorded on the object,
-written before the handler is attached, so the arrival hook reads a published
-value. Numbers below the shared-interrupt range skip this entirely — those are
-architecturally fixed (inter-processor interrupts are always edge, the timer is
-kernel-reserved).
+**The trigger is what the device tree says of the line** (`dtb_line_of`, [[sub-kernel-dtb]]; the whole tree since 2026-12-28). Every
+node is asked, by its `interrupts`, its `interrupts-extended` or a bridge's map, those that are off when no other has the line. Until then only the PCI host's map was, and a
+line that it did not name was set as an edge: on a BCM2711 every shared line is a level, and a level set as an edge loses an
+interrupt that comes while the line is still up, and its driver sleeps for good. A line that two nodes name differently is refused (`EINVAL`),
+and so is one that nobody names in a tree with a list that cannot be read; one that nobody names in a sound tree is an edge. Each of these
+is said on the console, once for each line (one that finds the diagnostic ring full is said the next time). The controller is told either way, so a number reused after another object's teardown never
+inherits its trigger. Lines below 32 are left alone: their trigger is fixed by the architecture (inter-processor interrupts are always
+edge, the timer is a level) and no program can have one.
 
 **Arrival.** The controller calls a hook with the object as its argument. The
 hook takes the object's wait lock and, for a **level** line, masks the number at
@@ -148,13 +159,14 @@ second waiter was refused". Two different meanings sharing one return type is
 the hazard; the saturation keeps them disjoint.
 
 **Waiting.** Claim the single waiter slot under the lock, refusing if taken.
-For a **level** line, re-arm it — unmask the number at the controller — now, on
-entry: the arrival hook masked it on the last fire, the driver has since
-acknowledged the device (deasserting the line) and returned to wait, so a
-still-asserted line (a fresh completion) re-triggers at once and an acknowledged
-one stays quiet. The unmask is lock-free and sits outside the wait lock; it can
-only *cause* an arrival, and an arrival does its counting under the lock that the
-sleep's condition also re-checks, so no wake is lost (see [[inv-i9]]). Promote
+For a **level** line with nothing counted, re-arm it — unmask the number at the
+controller — now, in the same hold of the lock: the arrival hook masked it on the
+last fire, the driver has since acknowledged the device (deasserting the line) and
+returned to wait, so a still-asserted line (a fresh completion) re-triggers at once
+and an acknowledged one stays quiet. With a count there the line stays masked: the
+device may still ask for what was counted. The unmask can only *cause* an arrival,
+and an arrival does its counting under the lock that the sleep's condition also
+re-checks, so no wake is lost (see [[inv-i9]]). Promote
 the thread to the interactive scheduling band — a thread servicing an interrupt
 should preempt ordinary work, and without it the wake could sit behind a
 compute-bound peer for a full scheduling slice. Then sleep on the condition that
@@ -241,8 +253,8 @@ is incremented under the lock before the wake, and the waiter's condition is
 evaluated under the same lock, so an arrival cannot slip between the waiter
 deciding to sleep and sleeping. The read-and-zero after waking closes the
 symmetric window on the other side. The level re-arm preserves this: the unmask
-sits outside the lock but can only *cause* an arrival, and that arrival counts
-under the lock the condition re-checks — so the added mask/unmask cannot lose a
+is made under the lock, over a count of zero, and can only *cause* an arrival,
+which counts under the same lock — so the added mask/unmask cannot lose a
 wake. For a level line the read-and-zero window is additionally quiet, because
 the line stays masked from the waking arrival until the next wait re-arms it.
 

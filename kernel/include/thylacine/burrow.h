@@ -510,8 +510,9 @@ struct Burrow *burrow_create_hostmem(struct KObj_PCI *kobj_pci, u64 pa,
 //   - SLUB OOM.
 //
 // Distinct from burrow_create_mmio in its leaves: DMA Burrows have Normal
-// cacheable PTEs (CPU + device coherent on QEMU virt's VirtIO transports),
-// MMIO Burrows Device-nGnRnE ones. burrow_pages_there decides.
+// cacheable PTEs (CPU + device coherent on QEMU virt's VirtIO transports), but
+// not those of a buffer from the memory that a board keeps for its devices
+// (mm/devmem.h), MMIO Burrows Device-nGnRnE ones. burrow_pages_there decides.
 struct Burrow *burrow_create_dma(struct KObj_DMA *kobj_dma);
 
 // REVENANT / I-36: burrow_create_file — the file-backed demand-paged text

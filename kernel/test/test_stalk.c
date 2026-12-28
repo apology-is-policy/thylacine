@@ -2015,7 +2015,6 @@ static const char *const g_cross_paths[] = {
     "lndir/leaf", "srv/./d/sekret", "srv/./d",
 };
 enum { CROSS_PATHS = sizeof(g_cross_paths) / sizeof(g_cross_paths[0]), CROSS_KINDS = 3 };
-static struct cross_seen g_cross_seen[2][CROSS_PATHS][CROSS_KINDS];
 
 static const char *cross_table(struct Proc *p, struct Spoor *root) {
     // a on loop; um1 on a/deep, so that loop/deep is a mount below a mount; um1 and um2 on
@@ -2076,15 +2075,17 @@ static const char *cross_look(struct Spoor *root, struct cross_seen seen[CROSS_P
 }
 
 void test_stalk_cross_parity(void) {
+    struct cross_seen (*seen)[CROSS_PATHS][CROSS_KINDS] = test_scratch(2 * sizeof(*seen));
+    TEST_ASSERT(seen, "room for what both walks see");
     const u64 live = spoor_total_allocated() - spoor_total_freed();
-    const char *w0 = cross_look(fix_root(), g_cross_seen[0]);
-    const char *w1 = cross_look(fix_root_nowa(), g_cross_seen[1]);
+    const char *w0 = cross_look(fix_root(), seen[0]);
+    const char *w1 = cross_look(fix_root_nowa(), seen[1]);
     TEST_ASSERT(w0 == NULL, w0);
     TEST_ASSERT(w1 == NULL, w1);
     TEST_EXPECT_EQ(spoor_total_allocated() - spoor_total_freed(), live, "no Spoor is left");
     for (unsigned i = 0; i < CROSS_PATHS; i++)
         for (int k = 0; k < CROSS_KINDS; k++) {
-            const struct cross_seen *a = &g_cross_seen[0][i][k], *b = &g_cross_seen[1][i][k];
+            const struct cross_seen *a = &seen[0][i][k], *b = &seen[1][i][k];
             bool same = a->got == b->got && a->nlen == b->nlen;
             for (u32 c = 0; same && c < a->nlen && c < sizeof(a->name); c++) same = a->name[c] == b->name[c];
             if (!same) { uart_puts("  the two walks part at "); uart_puts(g_cross_paths[i]); uart_puts("\n"); }
@@ -2094,7 +2095,7 @@ void test_stalk_cross_parity(void) {
 #define CROSS_GOT(path, kind, want) do { \
         for (unsigned i = 0; i < CROSS_PATHS; i++) \
             if (fix_streq(g_cross_paths[i], path)) \
-                TEST_EXPECT_EQ(g_cross_seen[0][i][kind].got, (u64)(want), path); \
+                TEST_EXPECT_EQ(seen[0][i][kind].got, (u64)(want), path); \
     } while (0)
     CROSS_GOT("loop/b", 0, 2);
     CROSS_GOT("loop/deep/only1", 0, 24);

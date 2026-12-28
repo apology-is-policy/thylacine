@@ -149,6 +149,11 @@ appended after them moves neither (`devctl.read_memory_format` asserts it reads 
 **`spare:` since 2026-12-28,** after `charged:`: `capacity_pool_spare`, the charged pages that a cache gives back when a
 program asks for memory. What a program may still have is `pool` less `charged` plus `spare`. An atomic too.
 
+**Three more at the end where there is something to say (2026-12-28):** `devices:`, `given:` and `left:`, in pages
+([[sub-kernel-devmem]]): the memory that a board keeps for its devices, what of it was ever given out, and
+what lies where a device may still write though nobody holds it. On a machine without such a
+region they are there only once a driver has left something, so QEMU's file is as it was.
+
 ### The gate is a special case, and it is default-allow
 
 Two leaves are gated, on the SAME `CAP_HOSTOWNER` check and for DIFFERENT

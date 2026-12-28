@@ -2688,9 +2688,11 @@ bool burrow_pages_there(struct Burrow *v, u64 off, paddr_t *pa, u32 n, u32 *mair
         return true;
     case BURROW_TYPE_DMA:
         // Through the skein, which may be many blocks: v->pa is 0, so that nothing takes it for
-        // a base. Cacheable: the VirtIO transports of QEMU's virt snoop. A device that does
-        // not will need a flag at the create.
+        // a base. Cacheable: the VirtIO transports of QEMU's virt snoop. From the memory that a
+        // board keeps for its devices (mm/devmem.h) not, as in the direct map: those devices do
+        // not see the caches.
         if (!v->kobj_dma) return false;
+        if (v->kobj_dma->uncached) *mair = MAIR_IDX_NORMAL_NC;
         for (u32 i = 0; i < n; i++)
             if (!(pa[i] = kobj_dma_pa_at(v->kobj_dma, off + (u64)i * PAGE_SIZE))) return false;
         return true;

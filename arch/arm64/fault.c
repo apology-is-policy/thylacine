@@ -31,6 +31,7 @@
 #include <thylacine/spoor.h>         // REVENANT R-2: struct Spoor for the pinned backing Chan
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
+#include <thylacine/visibility.h>
 #include <thylacine/vma.h>
 #include <thylacine/burrow.h>
 #include <thylacine/cow.h>          // LINEAGE L-4b: cow_page_set_sole at the demand-zero install
@@ -197,6 +198,13 @@ static u64 sym_to_pa(const void *sym) {
     return high_va_to_pa((u64)(uintptr_t)sym);
 }
 
+// The image's own place in memory is an address of the kernel's only as long as the first
+// map stands. Later a low address is a program's, or a NULL with an offset, and on a board
+// with memory from 0 on both lie where the image does.
+static bool in_first_map(u64 addr, const void *start, const void *end) {
+    return mmu_first_map_stands() && addr >= sym_to_pa(start) && addr < sym_to_pa(end);
+}
+
 // Returns the "kernel stack overflow" extinction message NAMING the guard
 // region that contains `addr`, or NULL if `addr` is in no active guard.
 // Four flavors: the boot CPU's _boot_stack guard (start.S), the per-secondary
@@ -209,9 +217,10 @@ static u64 sym_to_pa(const void *sym) {
 // "_boot_stack" overflow, which is exactly what left the F-B early-boot
 // overflow ambiguous (the boot CPU provably cannot deepen its stack in that
 // window, so a _boot_stack-named fault there had no constructible cause).
-static const char *stack_guard_overflow_msg(u64 addr) {
+VISIBLE_IF_KERNEL_TESTS
+const char *stack_guard_overflow_msg(u64 addr) {
     // Boot stack guard (PA range, then high-VA range).
-    if (addr >= sym_to_pa(_boot_stack_guard) && addr < sym_to_pa(_boot_stack_bottom))
+    if (in_first_map(addr, _boot_stack_guard, _boot_stack_bottom))
         return "kernel stack overflow (boot-stack guard)";
     if (addr >= (u64)(uintptr_t)_boot_stack_guard &&
         addr < (u64)(uintptr_t)_boot_stack_bottom)
@@ -224,20 +233,18 @@ static const char *stack_guard_overflow_msg(u64 addr) {
         u64 sg_va = (u64)(uintptr_t)&g_secondary_boot_stacks[c].guard[0];
         if (addr >= sg_va && addr < sg_va + SECONDARY_STACK_GUARD_SIZE)
             return "kernel stack overflow (secondary-stack guard)";
-        u64 sg_pa = sym_to_pa(&g_secondary_boot_stacks[c].guard[0]);
-        if (addr >= sg_pa && addr < sg_pa + SECONDARY_STACK_GUARD_SIZE)
+        if (in_first_map(addr, &g_secondary_boot_stacks[c].guard[0], &g_secondary_boot_stacks[c].guard[SECONDARY_STACK_GUARD_SIZE]))
             return "kernel stack overflow (secondary-stack guard)";
     }
 
     // #867: cpu0's idle thread (bootcpu_idle) runs on g_bootcpu_idle_stack (a
     // struct secondary_stack); an overflow or a wild SP lands in its leading
-    // guard page, mapped no-access by build_page_tables (high-VA, then PA).
+    // guard page, which is in no map (high-VA, then PA).
     {
         u64 ig_va = (u64)(uintptr_t)&g_bootcpu_idle_stack.guard[0];
         if (addr >= ig_va && addr < ig_va + SECONDARY_STACK_GUARD_SIZE)
             return "kernel stack overflow (bootcpu-idle guard)";
-        u64 ig_pa = sym_to_pa(&g_bootcpu_idle_stack.guard[0]);
-        if (addr >= ig_pa && addr < ig_pa + SECONDARY_STACK_GUARD_SIZE)
+        if (in_first_map(addr, &g_bootcpu_idle_stack.guard[0], &g_bootcpu_idle_stack.guard[SECONDARY_STACK_GUARD_SIZE]))
             return "kernel stack overflow (bootcpu-idle guard)";
     }
 
@@ -262,13 +269,14 @@ static const char *stack_guard_overflow_msg(u64 addr) {
 // (TEXT / RODATA / DATA / BSS). Used to recognize W^X violations.
 //
 // Three address forms hit the kernel image:
-//   1. PA range — left over from any pre-MMU access (rare).
+//   1. PA range, for as long as the first map stands.
 //   2. Kernel-image high VA — kaslr_kernel_high_base() + offset (TTBR1).
 //   3. Direct-map alias — pa_to_kva(kernel_image_pa) (P3-Bca).
-static bool addr_is_kernel_image(u64 addr) {
+VISIBLE_IF_KERNEL_TESTS
+bool addr_is_kernel_image(u64 addr) {
     u64 ks_pa = kaslr_kernel_pa_start();
     u64 ke_pa = kaslr_kernel_pa_end();
-    if (addr >= ks_pa && addr < ke_pa) return true;
+    if (mmu_first_map_stands() && addr >= ks_pa && addr < ke_pa) return true;
 
     u64 ks_va = (u64)(uintptr_t)_kernel_start;
     u64 ke_va = (u64)(uintptr_t)_kernel_end;
