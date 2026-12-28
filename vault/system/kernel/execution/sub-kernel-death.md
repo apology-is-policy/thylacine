@@ -10,7 +10,7 @@ validated-by: [spec-death-wake, gate-smp]
 locks: [lock-proc-table]
 design: ["docs/ARCHITECTURE.md", "docs/LINEAGE.md"]
 created: 2026-08-01
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 ## Session registry retirement
 
@@ -811,7 +811,8 @@ ALIVE). The table itself is still freed at `proc_free`
 ## The device quiesce waits out a reaper unmap (2026-10-08, vmaguard)
 
 The device-quiesce VMA sweep reads the address space's list without its lock,
-in the exit close's RUNNING + ALIVE window and again at `proc_free`. Every
+in the exit close's RUNNING + ALIVE window and again at `proc_free`, which then has the console say what the
+  driver's devices may still write to (`devmem_say`, [[sub-kernel-devmem]]). Every
 peer has committed to EXITING by then, so the one other writer of that list is
 the weft orphan reaper, which unmaps a stale framebuffer mapping cross-Proc
 under the space's lock ([[sub-kernel-weft]]). The sweep now takes and drops

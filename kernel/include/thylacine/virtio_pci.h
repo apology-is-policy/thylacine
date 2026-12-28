@@ -104,7 +104,7 @@ struct virtio_pci_dev {
     u8       subclass;
     u8       prog_if;
     bool     is_modern;       // device_id in [0x1040, 0x107F]
-    void    *cfg;             // KVA of this function's 4 KiB config space
+    volatile void *cfg;       // KVA of this function's 4 KiB config space
 };
 
 // =============================================================================
@@ -112,7 +112,7 @@ struct virtio_pci_dev {
 // =============================================================================
 
 // Bring up VirtIO-PCI. Probes DTB for "pci-host-ecam-generic", maps
-// bus 0's 1 MiB of config space via mmu_map_mmio, walks (dev, fn) for
+// bus 0's 1 MiB of config space via kobj_mmio_map_kernel, walks (dev, fn) for
 // each populated slot, and populates g_virtio_pci_devs[] with every
 // matching VirtIO vendor/device-ID combination. Non-VirtIO PCI devices
 // are skipped (we don't drive them at v1.0). Idempotent guard extincts

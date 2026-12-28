@@ -69,6 +69,7 @@
 #include "../arch/arm64/exception.h"
 #include "../arch/arm64/timer.h"
 #include "../arch/arm64/uaccess.h"
+#include "../mm/devmem.h"
 #include "../mm/phys.h"             // B-2b: alloc_user_pages / free_pages for a sealed region
 #include "../arch/arm64/uart.h"
 #include "../mm/slub.h"
@@ -592,14 +593,17 @@ static s64 sys_mmio_map_handler(u64 hraw, u64 vaddr, u64 prot_raw) {
 //
 // Size constraints: > 0, page-aligned at create-time (kobj_dma_create
 // page-aligns up), <= KOBJ_DMA_MAX_SIZE (1 MiB at v1.0). The kernel
-// chooses the PA via alloc_pages — distinct from MMIO where the caller
-// specifies the PA.
+// chooses the PA — distinct from MMIO where the caller specifies it.
+//
+// Where the devices of a board do not reach all of its memory, the buffer comes from the part that is
+// kept for them (mm/devmem.h): not cacheable, never given out a second time, and 4 MiB in one piece are
+// to be had there by a driver whose allowance is as large.
 //
 // Returns: hidx_t (>=0) on success; -T_E_ACCES with no CAP_HW_CREATE, for a
 // size over a narrowed allowance's dma_max, or when a revoke wins the race to
 // the commit; -T_E_MFILE on a full handle table; -T_E_INVAL for bad rights or a
-// size of 0 or over the envelope; -T_E_NOMEM for OOM. The weave and GPU-BO
-// mints answer the same.
+// size of 0 or over the envelope; -T_E_NOMEM for OOM, or when the devices' part is
+// used up. The weave and GPU-BO mints answer the same.
 static s64 sys_dma_create_handler(u64 size, u64 rights) {
     struct Thread *t = current_thread();
     if (!t)                                          return -T_E_INVAL;
@@ -633,7 +637,7 @@ static s64 sys_dma_create_handler(u64 size, u64 rights) {
     if (!allowance_permits(p, HW_RES_DMA, size, 0))  return -T_E_ACCES;
 
     int err = 0;
-    struct KObj_DMA *k = kobj_dma_create((size_t)size, &err);
+    struct KObj_DMA *k = kobj_dma_create_for(p, (size_t)size, &err);
     if (!k)                                          return err;
 
     // I-34 CreateCommit: install under the allowance re-check (revoke race).
@@ -1055,7 +1059,10 @@ s64 sys_dma_map_for_proc(struct Proc *p, u64 hraw, u64 vaddr, u64 prot_raw) {
     // sites routes through map_dma, which is the sole place that knows this
     // value. (Note "every ring" was listed as unreachable for one commit --
     // wring_mint mints via t_dma_create_gpu_bo, not plain DMA.)
-    if (kd->nblk != 1) {
+    //
+    // The same for a surface or a GPU's buffer where devices have a part of the memory to
+    // themselves: it lies anywhere, and a device that is sent there may end up elsewhere.
+    if (kd->nblk != 1 || (devmem_rules() && !kd->uncached)) {
         handle_put(&hh);
         return SYS_DMA_MAP_PA_SCATTERED;
     }
@@ -1132,6 +1139,8 @@ s64 sys_dma_segments_handler(u64 hraw, u64 buf_va, u64 max_entries) {
     struct KObj_DMA *kd = (struct KObj_DMA *)hh.obj;
     if (!kd)                               { handle_put(&hh); return -1; }
     if (kd->magic != KOBJ_DMA_MAGIC)       { handle_put(&hh); return -1; }
+    // No device is to be sent to it (sys_dma_map_for_proc).
+    if (devmem_rules() && !kd->uncached)   { handle_put(&hh); return -1; }
 
     u32 n = kd->nblk;
     if (n == 0 || n > KOBJ_DMA_MAX_BLOCKS) { handle_put(&hh); return -1; }

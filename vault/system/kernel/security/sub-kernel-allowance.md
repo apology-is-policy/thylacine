@@ -14,7 +14,7 @@ locks: []
 abis: []
 design: ["docs/MENAGERIE.md section 4", "specs/allowance.tla"]
 created: 2026-08-02
-updated: 2026-12-25
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -112,6 +112,13 @@ single chokepoint. The gate keys on the **allowance, not the identity**:
 unlike the I-32 resource caps, there is deliberately no `PRINCIPAL_SYSTEM`
 exemption, because a SYSTEM-identity driver is still a sandboxed leaf.
 
+**Whether a device goes on without its driver** is read off the allowance too (`allowance_outlived`, 2026-12-28). The
+kernel stops what it knows when a driver dies: virtio's transports and PCI functions. So the answer is yes for a
+driver with one window that is not transports from end to end (`virtio_mmio_covers`), and yes
+for one with no window and no function at all: whatever goes to its buffers is then somebody else's
+device. A broad Proc is not asked. The buffers of such a driver are never given out again
+([[sub-kernel-hwcap]], [[sub-kernel-devmem]]).
+
 ## Data structures
 
 `struct Allowance`: a lock, `mmio[]` windows with a count, `irq[]` INTIDs
@@ -206,7 +213,8 @@ currently moot because a narrowed parent cannot fork at all.
 
 ## Caveats
 
-- `dma_max` bounds a **single** buffer, not the total. See the seam above.
+- `dma_max` bounds a **single** buffer, not the total. See the seam above. On a board with memory for
+  its devices one driver can use all of that up, buffer by buffer, and only a restart gives it back.
 - The PCI axis is the fourth and newest; it gates `SYS_PCI_CLAIM` on the
   *resolved* BDF, which is why resolution must walk the same boot-immutable
   table the claim does — a mutable table would reopen check-A-claim-B.
