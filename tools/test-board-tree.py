@@ -734,7 +734,7 @@ FAULTS: dict[str, tuple[str, ...]] = {
     "word_with_more_behind": ("len != 0 && k_strnlen((const char *)p, len) == len - 1;", "len != 0;"),
     "word_unended": ("len != 0 && k_strnlen((const char *)p, len) == len - 1;", "len != 0 && k_strnlen((const char *)p, len) >= len - 1;"),
     "parent_forgets": ("            state = DTB_STATE_OTHER;", "            state = DTB_STATE_OTHER;\n        else\n            state = DTB_STATE_ON;"),
-    "childs_property_counts": ("    while (walker_next(&w, NULL, &prop, &p, &n) == FDT_PROP) {", "    for (u32 tok; (tok = walker_next(&w, NULL, &prop, &p, &n)) != FDT_END_NODE && tok != FDT_END;) {\n        if (tok != FDT_PROP) continue;"),
+    "childs_property_counts": ("    while (walker_next(&w, NULL, &prop, &p, &bytes) == FDT_PROP) {", "    for (u32 tok; (tok = walker_next(&w, NULL, &prop, &p, &bytes)) != FDT_END_NODE && tok != FDT_END;) {\n        if (tok != FDT_PROP) continue;"),
     "property_twice": ("if (found) return -1;", ""),
     "kind_unended": ("if (end == len) return false;", ""),
     "disabled_ones_too": ("        if (dtb_node_enabled(*node)) return true;", "        return true;"),

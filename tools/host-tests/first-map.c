@@ -108,6 +108,13 @@ static void round_of(u64 max_blocks) {
     for (paddr_t pa = tree.start; pa < tree.end; pa += PAGE_SIZE)
         if (!firstmap_page(&f, pa, PTE_KERN_RO)) differ("%llx finds no room", (unsigned long long)pa);
     if (memcmp(before, images, sizeof images)) differ("the image's own tables were written to");
+    if (f.used == FIRSTMAP_TABLES) {
+        // None is left, and a page far from both would want two.
+        const paddr_t far = (image.start / GIB + 256) % 512 * GIB + GIB / 2;
+        if (tree.start / GIB != far / GIB && tree.end / GIB != far / GIB && firstmap_page(&f, far, PTE_KERN_RO))
+            differ("a page was mapped with a table more than there are");
+    }
+    if (f.used > FIRSTMAP_TABLES) differ("%u tables are taken", f.used);
     for (u64 i = 0; i < 512; i++)
         if (pool[FIRSTMAP_TABLES][i]) differ("a table more than there are");
     walk();

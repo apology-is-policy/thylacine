@@ -4,7 +4,6 @@
 #include "uart.h"
 
 #include <thylacine/dtb.h>
-#include <thylacine/page.h>
 
 static const char PL011[] = "arm,pl011";
 
@@ -25,12 +24,10 @@ enum console_state console_from_tree(const struct ram_map *m, paddr_t reach, str
     u64 pa, size;
     if (dtb_node_reg(node, 0, &pa, &size) != DTB_REG_OK || size < UART_PL011_SPAN || (pa & 3u) != 0)
         return CONSOLE_NO_REGISTERS;
-    const paddr_t start = pa & ~(paddr_t)(PAGE_SIZE - 1);
-    if (reach < PAGE_SIZE || pa > reach - PAGE_SIZE) return CONSOLE_NO_REGISTERS;
-    const paddr_t end = (pa + UART_PL011_SPAN + PAGE_SIZE - 1) & ~(paddr_t)(PAGE_SIZE - 1);
-    if (end > reach) return CONSOLE_NO_REGISTERS;
-    // Whole pages, for that is what the mapping takes.
-    if (ram_touches(m, start, end - start)) return CONSOLE_OVER_MEMORY;
+    if (pa >= reach || UART_PL011_SPAN > reach - pa) return CONSOLE_NO_REGISTERS;
+    // The mapping takes whole pages, and what the map has are whole pages too: to share a
+    // page with one of them is to touch it.
+    if (ram_touches(m, pa, UART_PL011_SPAN)) return CONSOLE_OVER_MEMORY;
     c->node = node;
     c->pa = pa;
     return CONSOLE_FOUND;

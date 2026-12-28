@@ -225,12 +225,12 @@ CONSOLE_FAULTS: dict[str, tuple[str, ...]] = {
     "short_registers": ("size < UART_PL011_SPAN || ", ""),
     "one_register_less": ("size < UART_PL011_SPAN || ", "size <= UART_PL011_SPAN || "),
     "odd_address": (" || (pa & 3u) != 0)", ")"),
-    "no_reach": ("if (reach < PAGE_SIZE || pa > reach - PAGE_SIZE) return CONSOLE_NO_REGISTERS;", "(void)reach;", "if (end > reach) return CONSOLE_NO_REGISTERS;", ""),
-    "over_memory": ("if (ram_touches(m, start, end - start)) return CONSOLE_OVER_MEMORY;", "(void)m;"),
-    "first_byte_alone": ("ram_touches(m, start, end - start)", "ram_touches(m, pa, 1)"),
-    "bytes_and_not_pages": ("ram_touches(m, start, end - start)", "ram_touches(m, pa, UART_PL011_SPAN)"),
-    "first_page_alone": ("ram_touches(m, start, end - start)", "ram_touches(m, start, PAGE_SIZE)"),
-    "held_is_free": ("ram_touches(m, start, end - start)", "(ram_touches(m, start, end - start) && !ram_meets_held(m, start, end - start))"),
+    "no_reach": ("if (pa >= reach || UART_PL011_SPAN > reach - pa) return CONSOLE_NO_REGISTERS;", "(void)reach;"),
+    "first_byte_in_reach": ("pa >= reach || UART_PL011_SPAN > reach - pa", "pa >= reach"),
+    "reach_wraps": ("pa >= reach || UART_PL011_SPAN > reach - pa", "UART_PL011_SPAN > reach - pa"),
+    "over_memory": ("if (ram_touches(m, pa, UART_PL011_SPAN)) return CONSOLE_OVER_MEMORY;", "(void)m;"),
+    "first_byte_alone": ("ram_touches(m, pa, UART_PL011_SPAN)", "ram_touches(m, pa, 1)"),
+    "held_is_free": ("ram_touches(m, pa, UART_PL011_SPAN)", "(ram_touches(m, pa, UART_PL011_SPAN) && !ram_meets_held(m, pa, UART_PL011_SPAN))"),
 }
 
 
@@ -266,7 +266,8 @@ def consoles() -> dict[str, tuple[str, str]]:
                                       f"console: {OVER}"),
         "console-at-the-last-page": ([reg((1 << 40) - 0x1000)], "console fffffff000"),
         "console-past-the-last-page": ([reg((1 << 40) - 0x40, 0x48)], f"console: {UNUSABLE}"),
-        "console-above-it-all": ([reg(1 << 40)], f"console: {UNUSABLE}"),
+        "console-behind-the-last-page": ([reg(1 << 40)], f"console: {UNUSABLE}"),
+        "console-far-above": ([reg((1 << 40) + 0x1000)], f"console: {UNUSABLE}"),
     }
 
 
