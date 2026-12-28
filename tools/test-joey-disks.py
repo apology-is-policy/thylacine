@@ -44,6 +44,14 @@ MUTANTS = [
     ("a-lever-is-any-start", "(name[nlen - 1] == '=' || bootarg_blank(g_bootargs[i + nlen]))", "1", "a lever: thylacine.leverX thylacine.leverY"),
     ("a-lever-once-alone", "    return bootarg_after(needle, nlen) != -1;", "    return bootarg_after(needle, nlen) >= 0;", "a lever: thylacine.lever thylacine.lever"),
     ("a-disk-is-a-whole-word", "(name[nlen - 1] == '=' || bootarg_blank(", "(bootarg_blank(", "two slots:"),
+    ("the-pool-comes-first", "    if (two) {\n        long rd = -1;\n", "    if (sd_start(&pool, \"stratumd\", sd_tail, sizeof(sd_tail) - 1, 12, &up->pool_rd) <= 0) return -1;\n    if (two) {\n        long rd = -1;\n", "two slots:"),
+    ("any-build-will-do", "        if ((up->text_len = sysdisk_is_ours(up->sys_root, up->text)) < 0) return -1;\n", "        up->text_len = sysdisk_is_ours(up->sys_root, up->text);\n", "a system disk of another build:"),
+    ("a-refusal-goes-on", "    if (two < 0) return -1;\n", "", "no slot for the system's:"),
+    ("a-system-disk-without-a-root", "|| (up->sys_root = sysdisk_attach(rd)) < 0) return -1;", ") return -1;\n        up->sys_root = sysdisk_attach(rd);", "a system disk that nobody serves:"),
+    ("a-word-of-the-pools-too-few", "sizeof(sd_tail) - 1, 12, &up->pool_rd", "sizeof(sd_tail) - 1, 11, &up->pool_rd", "two slots:"),
+    ("a-pool-that-takes-no-writes", '        "--fs-workers\\0"\n', '        "--read-only\\0--fs-workers\\0"\n', "two slots:"),
+    ("a-word-for-nowhere-is-none", "if (g_bootargs[at] != card[i]) return DISK_NOWHERE;", "if (g_bootargs[at] != card[i]) return -1;", "a thylacine.pool-disk= b:"),
+    ("nowhere-for-the-pool-alone", "    if (sys->at == DISK_NOWHERE || pool->at == DISK_NOWHERE)\n", "    if (pool->at == DISK_NOWHERE)\n", "thylacine.pool-disk=3 thylacine.system-disk=:"),
     ("any-length", "tail_len > 256 || ", "", "more arguments than there is room for"),
 ]
 def cut(text, a, b):
@@ -56,7 +64,8 @@ def main():
     source = cut(joey, "static char g_bootargs[4096];", "static const char *itoa_dec(") \
         + cut(joey, "static int bootarg_has(const char *needle, long nlen) {", "// Gated on /storm/Makefile") \
         + cut(joey, "static int sysdisk_no(", "// What the pool has in the way") \
-        + cut(joey, "static int sysdisk_wanted(void) {", "// Its root, once its server says that it serves.")
+        + cut(joey, "static int sysdisk_wanted(void) {", "// Its root, once its server says that it serves.") \
+        + cut(joey, "struct disks_up {", "static int sysdisk_dots(")
     template = (ROOT / "tools/host-tests/joey-disks.c").read_text(); assert template.count("/* ACTUAL_DISKS */") == 1
     cc, extra = sanitizer_cc.select(a.logs, a.sanitize)
     with tempfile.TemporaryDirectory(prefix="joey-disks-") as tmp:

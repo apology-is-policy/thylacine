@@ -80,7 +80,8 @@ def main():
     p.add_argument("--logs", type=Path, required=True); a = p.parse_args(); a.logs.mkdir(parents=True, exist_ok=True)
     joey = (ROOT / "usr/joey/joey.c").read_text()
     source = cut(joey, "#define SYSDISK_BINDS ", 'static const char sysdisk_srv[]') + cut(joey, "static int sysdisk_no(", "static int sysdisk_wanted(void) {") \
-        + cut(joey, "// Reads a small file whole: its length", "#if THYLA_BOOT_PROBES\n// The drainer's promise")
+        + cut(joey, "// Reads a small file whole: its length", "// What both servers have once they are started.") \
+        + cut(joey, "static int sysdisk_dots(", "#if THYLA_BOOT_PROBES\n// The drainer's promise")
     template = (ROOT / "tools/host-tests/joey-sysdisk.c").read_text(); assert template.count("/* ACTUAL_SYSDISK */") == 1
     cc, extra = sanitizer_cc.select(a.logs, a.sanitize)
     with tempfile.TemporaryDirectory(prefix="joey-sysdisk-") as tmp:

@@ -360,6 +360,10 @@ disk has been compared with the initrd (below) the pool's stratumd is started, a
 as soon as it has it. Each has a drainer of its own (`struct sd_daemon`). Without the pool's word joey starts
 neither: the driver's search for a pool could end at the system's disk and take it from its server.
 
+All of that up to the pool's stratumd is `disks_start`, which `tools/test-joey-disks.py` cuts out and runs with a made-up attach and comparison.
+A word that names no place (`3x`, `sd/3`, nothing behind the sign) ends the start on every image: taken for a missing one, it would let the
+driver search from the highest slot down and serve what it finds for writing.
+
 **On a card both disks lie behind one program** (`docs/BOARD-STORAGE-DESIGN.md`), and the words are
 `thylacine.system-disk=card/2 thylacine.pool-disk=card/3`: these two places and no others, both words, in an image that has the system's
 disk. Anything else ends the start with a sentence, a word like `card/x` too, which is never taken for a missing one.

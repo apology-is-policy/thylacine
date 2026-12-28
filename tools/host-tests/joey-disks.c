@@ -73,6 +73,18 @@ static int t_stat_path(const char *path, size_t len, struct t_stat *st) {
     if (strcmp(path, "/bin/system-disk.version") || strlen(path) != len) bad = 1;
     return wanted ? 0 : -2;
 }
+/* The system disk's server and its text are tools/test-joey-sysdisk.py's: here it says what was asked of them, and when. */
+#define SYSDISK_TEXT 256u
+static void t_putstr(const char *s) { say("%s", s); }
+static long sysdisk_attach(long rd) {
+    say("  serves what is behind %s\n", rd >= 0 && handle[rd] ? handle[rd] : "nothing");
+    return give("system's root");
+}
+static long sysdisk_is_ours(long root, char its[SYSDISK_TEXT]) {
+    say("  compared by its %s\n", root >= 0 && handle[root] ? handle[root] : "nothing");
+    memcpy(its, "of this build", 13);
+    return fails && !strcmp(fails, "compare") ? -1 : 13;
+}
 static int t_pipe(long *rd, long *wr) {
     long r = give("out"), w = r < 0 ? r : give("in");
     if (w < 0) { if (r >= 0) (void)t_close(r); return -24; }
@@ -101,31 +113,32 @@ static const char sysdisk_version[] = "/bin/system-disk.version";
 
 /* ACTUAL_DISKS */
 
-/* The start as joey_main has it, up to the pool's stratumd; what it holds at the end stands behind it. */
+/* The start up to the pool's stratumd; what it holds at the end stands behind it. */
 static void run(const char *name, int image, const char *words, const char *refused, const char *want) {
-    static const char tail[] = "\0--listen\0/srv/stratum-fs\0";
-    struct disk sys, pool;
-    long rd = -1;
+    struct disks_up up;
     memset(handle, 0, sizeof(handle)); said[0] = 0; line = words; wanted = image; fails = refused;
-    int is = disks_find(&sys, &pool);
-    if (is > 0 && sysdisk_start(&sys, &rd) != 0) is = -1;
-    if (is >= 0 && sd_start(&pool, "stratumd", tail, sizeof(tail) - 1, 2, &rd) < 0) { say("no pool\n"); is = -1; }
-    if (is >= 0 || (refused && !strcmp(refused, "spawn"))) {
+    int is = disks_start(&up);
+    if (is == 0) {
+        if (up.pool_rd < 0 || (up.sys_root >= 0) != image || (image && (up.text_len != 13 || memcmp(up.text, "of this build", 13)))) say("handed on wrongly\n");
+    }
+    if (is == 0 || (refused && (!strcmp(refused, "spawn") || !strcmp(refused, "compare")))) {
         say("holds");
         for (int i = 0; i < HANDLES; i++) if (handle[i]) say(" %s", handle[i]);
         say("\n");
     }
+    if (is != 0 && is != -1) bad = 1;
     if (strcmp(said, want)) { bad = 1; fprintf(stderr, "FAIL %s:\n%s---- meant:\n%s", name, said, want); }
 }
 
 #define NO(what) "joey: the system's disk: " what " FAILED\n"
 #define SYSTEM_TAIL " --listen /srv/system-fs --keyfile /bin/system-disk.key --read-only --fs-workers 4\n"
-#define POOL_TAIL " --listen /srv/stratum-fs\n"
+#define POOL_TAIL " --listen /srv/stratum-fs --keyfile /bin/system.key --ctl-listen /srv/stratum-ctl --corvus-socket /srv/corvus/ctl --system-uid 4294967294 --fs-workers 4\n"
+#define SYSTEM_IS "  is stratumd-system\n  serves what is behind out\n  compared by its system's root\n"
 #define OTHER NO("on a card it is card/2 and the pool is card/3, and the command line says something else")
 
 int main(void) {
-    static const char virtio[] = "spawn stratumd /dev/virtio-blk/23" SYSTEM_TAIL "  has in in in, random, hardware\n  is stratumd-system\n"
-        "spawn stratumd /dev/virtio-blk/31" POOL_TAIL "  has in in in, random, hardware\n  is stratumd\nholds out out\n";
+    static const char virtio[] = "spawn stratumd /dev/virtio-blk/23" SYSTEM_TAIL "  has in in in, random, hardware\n" SYSTEM_IS
+        "spawn stratumd /dev/virtio-blk/31" POOL_TAIL "  has in in in, random, hardware\n  is stratumd\nholds out system's root out\n";
     run("two slots", 1, "quiet thylacine.pool-disk=31 thylacine.system-disk=23\n", NULL, virtio);
     run("one disk, and no word for it", 0, "quiet", NULL,
         "spawn stratumd /dev/virtio-blk" POOL_TAIL "  has in in in, random, hardware\n  is stratumd\nholds out\n");
@@ -133,11 +146,20 @@ int main(void) {
         "spawn stratumd /dev/virtio-blk/7" POOL_TAIL "  has in in in, random, hardware\n  is stratumd\nholds out\n");
     run("no slot for the system's", 1, "thylacine.pool-disk=7", NULL,
         NO("this image has one, and the command line does not say its slot: thylacine.system-disk="));
-    run("no slot for the pool", 1, "thylacine.system-disk=7 thylacine.pool-disk=x", NULL,
+    run("no slot for the pool", 1, "thylacine.system-disk=7", NULL,
         NO("beside it the pool needs a slot, and the command line does not say one: thylacine.pool-disk="));
+    /* A word that names no place is not a missing one: without one the highest slot is served, for writing. */
+    static const char *const nowhere[] = { "", "x", "3x", "-1", "1024", "sd/3", "Card/3", "/card/3", "card", "card3", "\"card/3\"" };
+    for (size_t i = 0; i < sizeof(nowhere) / sizeof(nowhere[0]); i++) {
+        char l[2][80];
+        snprintf(l[0], sizeof(l[0]), "a thylacine.pool-disk=%s b", nowhere[i]); snprintf(l[1], sizeof(l[1]), "thylacine.pool-disk=3 thylacine.system-disk=%s", nowhere[i]);
+        run(l[0], 0, l[0], NULL, NO("the command line puts a disk where none can be: thylacine.pool-disk="));
+        run(l[1], 0, l[1], NULL, NO("the command line puts a disk where none can be: thylacine.system-disk="));
+        run(l[1], 1, l[1], NULL, NO("the command line puts a disk where none can be: thylacine.system-disk="));
+    }
 
-    static const char card[] = "spawn stratumd card/2 --device-fd 3" SYSTEM_TAIL "  has in in in card/2:read, random\n  is stratumd-system\n"
-        "spawn stratumd card/3 --device-fd 3" POOL_TAIL "  has in in in card/3:write, random\n  is stratumd\nholds out out\n";
+    static const char card[] = "spawn stratumd card/2 --device-fd 3" SYSTEM_TAIL "  has in in in card/2:read, random\n" SYSTEM_IS
+        "spawn stratumd card/3 --device-fd 3" POOL_TAIL "  has in in in card/3:write, random\n  is stratumd\nholds system's root out out\n";
     run("a card", 1, "a=b thylacine.system-disk=card/2 thylacine.pool-disk=card/3\n", NULL, card);
     run("a card, the words the other way round", 1, "thylacine.pool-disk=card/3 c thylacine.system-disk=card/2", NULL, card);
     run("a card for an image without the system's disk", 0, "thylacine.system-disk=card/2 thylacine.pool-disk=card/3", NULL,
@@ -184,6 +206,13 @@ int main(void) {
     /* What is left is the pool's file: joey ends then, and it with it. */
     run("a stratumd that does not start", 1, good, "spawn", "spawn stratumd card/2 --device-fd 3" SYSTEM_TAIL
         "  has in in in card/2:read, random\n" NO("its server does not start") "holds card/3:write\n");
+    /* The pool has no server then, and was not written to. */
+    run("a system disk of another build", 1, "thylacine.pool-disk=31 thylacine.system-disk=23", "compare",
+        "spawn stratumd /dev/virtio-blk/23" SYSTEM_TAIL "  has in in in, random, hardware\n" SYSTEM_IS "holds out system's root\n");
+    run("a system disk that nobody serves", 1, "thylacine.pool-disk=31 thylacine.system-disk=23", "system's root",
+        "spawn stratumd /dev/virtio-blk/23" SYSTEM_TAIL "  has in in in, random, hardware\n  is stratumd-system\n  serves what is behind out\n");
+    run("one disk, and its stratumd does not start", 0, "thylacine.pool-disk=7", "spawn", "spawn stratumd /dev/virtio-blk/7" POOL_TAIL
+        "  has in in in, random, hardware\njoey: stratumd-boot t_spawn_full_argv FAILED\nholds\n");
     run("no pipe", 1, "thylacine.pool-disk=31 thylacine.system-disk=23", "in", NO("its server does not start"));
 
     /* A lever is a word of its own, once or more often. */

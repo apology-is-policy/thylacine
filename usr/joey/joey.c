@@ -7792,6 +7792,7 @@ static int sysdisk_wanted(void) {
 // one program, /srv/card, which has a file for each. Joey opens the two, and each stratumd is born with its one as
 // descriptor 3, with no right to any hardware and without a name that leads to the other.
 #define DISK_CARD   2048   // and the partition's number; what is below is a slot
+#define DISK_NOWHERE (-3)  // there is a word, and it names no place
 #define CARD_SYSTEM 2      // the places that the card's table has for the two
 #define CARD_POOL   3
 
@@ -7800,13 +7801,13 @@ struct disk {
     long file;   // on a card its file, open; else -1
 };
 
-// Where a word puts a disk: below 0 when none does. A place on a card that is no number is place 0, which no disk has:
-// such a word must not be taken for a missing one.
+// Where a word puts a disk: -1 without one, BOOTARG_TWICE, or DISK_NOWHERE. A place on a card that is no number is place
+// 0, which no disk has. Neither must be taken for a missing word, for without one the pool is searched for.
 static long disk_at(const char *word, unsigned long len) {
     static const char card[] = "card/";
     long at = bootarg_after(word, (long)len), n = at < 0 ? at : bootarg_number(at, 1024);
     if (n >= 0 || at < 0) return n;
-    for (long i = 0; i < (long)sizeof(card) - 1; i++, at++) if (g_bootargs[at] != card[i]) return -1;
+    for (long i = 0; i < (long)sizeof(card) - 1; i++, at++) if (g_bootargs[at] != card[i]) return DISK_NOWHERE;
     n = bootarg_number(at, 1024);
     return DISK_CARD + (n > 0 ? n : 0);
 }
@@ -7837,6 +7838,8 @@ static int disks_find(struct disk *sys, struct disk *pool) {
     *pool = (struct disk){ disk_at(pool_word, sizeof(pool_word) - 1), -1 };
     if (sys->at == BOOTARG_TWICE || pool->at == BOOTARG_TWICE)
         return sysdisk_no("the command line says more than once where a disk is: ", sys->at == BOOTARG_TWICE ? sys_word : pool_word);
+    if (sys->at == DISK_NOWHERE || pool->at == DISK_NOWHERE)
+        return sysdisk_no("the command line puts a disk where none can be: ", sys->at == DISK_NOWHERE ? sys_word : pool_word);
     if (sys->at >= DISK_CARD || pool->at >= DISK_CARD) {
         if (!wanted) return sysdisk_no("this image has none, and on a card the pool is not used without it", "");
         if (sys->at != DISK_CARD + CARD_SYSTEM || pool->at != DISK_CARD + CARD_POOL)
@@ -7936,6 +7939,67 @@ static long sysdisk_is_ours(long root, char its[SYSDISK_TEXT]) {
     int same = n == m;
     for (long i = 0; same && i < n; i++) same = ours[i] == its[i];
     return same ? m : sysdisk_no("it is of another build than this kernel's files", "");
+}
+
+// What both servers have once they are started.
+struct disks_up {
+    long pool_rd;                 // the pool's says there what it says
+    long sys_root, text_len;      // the system disk's root, or -1 for an image without one, and what it says it is
+    char text[SYSDISK_TEXT];
+};
+
+// The system's comes first, and is compared: a pool is written to as soon as it has a server, and beside the system disk
+// of another build it may be anybody's.
+static int disks_start(struct disks_up *up) {
+    // argv = { "stratumd", "/dev/virtio-blk/<slot>", "--listen",
+    //          "/srv/stratum-fs", "--keyfile", "/bin/system.key", ... }.
+    // A-5b (#827): beyond the FS listen, the coordinator also (a) serves
+    // the /ctl control surface (--ctl-listen /srv/stratum-ctl) that login
+    // drives for the per-user DEK lifecycle (provision/install/evict-dek);
+    // (b) reaches corvus's verb protocol (--corvus-socket /srv/corvus/ctl,
+    // resolved by the pouch connect-walk: open=connect /srv/corvus then
+    // walk "ctl") to UNWRAP/WRAP per-user DEKs; (c) gates those verbs on
+    // PRINCIPAL_SYSTEM (--system-uid 4294967294 = the login coordinator's
+    // identity). It deliberately does NOT pass --bake-owner-uid: the
+    // RUNTIME coordinator must stamp per-user home files by the per-user
+    // proxy's SO_PEERCRED, not force them SYSTEM-owned (Stratum 9e4f9a7
+    // decoupled the /ctl SYSTEM gate from bake-owner). bake-owner stays
+    // host-bake-only.
+    // RC-4b (stratum docs/rc-design.md): --fs-workers 4 turns the
+    // CF-2a per-connection dispatch pool ON with ADAPTIVE dispatch --
+    // the reader executes inline when nothing is in flight and no
+    // further frame is buffered (the depth-1 handoff tax is gone),
+    // and dispatches to workers when the client pipelines (the burst
+    // overlaps). Flat 4, not ncpu-probed: in-VM musl sysconf has no
+    // substrate and reports 1, so the deployment states its worker
+    // count explicitly (fs_pool clamps at 16). The ctl listener has
+    // its own serial serve path -- the pool applies to FS
+    // connections only.
+    static const char sd_tail[] =
+        "\0--listen\0"
+        "/srv/stratum-fs\0"
+        "--keyfile\0"
+        "/bin/system.key\0"
+        "--ctl-listen\0"
+        "/srv/stratum-ctl\0"
+        "--corvus-socket\0"
+        "/srv/corvus/ctl\0"
+        "--system-uid\0"
+        "4294967294\0"
+        "--fs-workers\0"
+        "4\0";
+    struct disk sys, pool;
+    int two = disks_find(&sys, &pool);
+    if (two < 0) return -1;
+    up->pool_rd = up->sys_root = up->text_len = -1;
+    if (two) {
+        long rd = -1;
+        if (sysdisk_start(&sys, &rd) != 0 || (up->sys_root = sysdisk_attach(rd)) < 0) return -1;
+        if ((up->text_len = sysdisk_is_ours(up->sys_root, up->text)) < 0) return -1;
+    }
+    if (sd_start(&pool, "stratumd", sd_tail, sizeof(sd_tail) - 1, 12, &up->pool_rd) > 0) return 0;
+    t_putstr("joey: stratumd-boot t_spawn_full_argv FAILED\n");
+    return -1;
 }
 
 static int sysdisk_dots(const char *name, long el) {
@@ -10345,61 +10409,9 @@ static int joey_main(void) {
     // parent-exit child cleanup. 16c retires the stub demo and pivots
     // joey to use stratumd's real FS.
     {
-        // argv = { "stratumd", "/dev/virtio-blk/<slot>", "--listen",
-        //          "/srv/stratum-fs", "--keyfile", "/bin/system.key", ... }.
-        // A-5b (#827): beyond the FS listen, the coordinator also (a) serves
-        // the /ctl control surface (--ctl-listen /srv/stratum-ctl) that login
-        // drives for the per-user DEK lifecycle (provision/install/evict-dek);
-        // (b) reaches corvus's verb protocol (--corvus-socket /srv/corvus/ctl,
-        // resolved by the pouch connect-walk: open=connect /srv/corvus then
-        // walk "ctl") to UNWRAP/WRAP per-user DEKs; (c) gates those verbs on
-        // PRINCIPAL_SYSTEM (--system-uid 4294967294 = the login coordinator's
-        // identity). It deliberately does NOT pass --bake-owner-uid: the
-        // RUNTIME coordinator must stamp per-user home files by the per-user
-        // proxy's SO_PEERCRED, not force them SYSTEM-owned (Stratum 9e4f9a7
-        // decoupled the /ctl SYSTEM gate from bake-owner). bake-owner stays
-        // host-bake-only.
-        // RC-4b (stratum docs/rc-design.md): --fs-workers 4 turns the
-        // CF-2a per-connection dispatch pool ON with ADAPTIVE dispatch --
-        // the reader executes inline when nothing is in flight and no
-        // further frame is buffered (the depth-1 handoff tax is gone),
-        // and dispatches to workers when the client pipelines (the burst
-        // overlaps). Flat 4, not ncpu-probed: in-VM musl sysconf has no
-        // substrate and reports 1, so the deployment states its worker
-        // count explicitly (fs_pool clamps at 16). The ctl listener has
-        // its own serial serve path -- the pool applies to FS
-        // connections only.
-        static const char sd_tail[] =
-            "\0--listen\0"
-            "/srv/stratum-fs\0"
-            "--keyfile\0"
-            "/bin/system.key\0"
-            "--ctl-listen\0"
-            "/srv/stratum-ctl\0"
-            "--corvus-socket\0"
-            "/srv/corvus/ctl\0"
-            "--system-uid\0"
-            "4294967294\0"
-            "--fs-workers\0"
-            "4\0";
-        struct disk sys_disk, pool_disk;
-        int sys_want = disks_find(&sys_disk, &pool_disk);
-        if (sys_want < 0) return 1;
-        // The system's comes first, and is compared: a pool is written to as soon as it has a server, and beside the
-        // system disk of another build it may be anybody's.
-        long sys_root = -1, sys_text_len = -1;
-        char sys_text[SYSDISK_TEXT];
-        if (sys_want) {
-            long sys_rd = -1;
-            if (sysdisk_start(&sys_disk, &sys_rd) != 0 || (sys_root = sysdisk_attach(sys_rd)) < 0) return 1;
-            if ((sys_text_len = sysdisk_is_ours(sys_root, sys_text)) < 0) return 1;
-        }
-
-        long sd_rd = -1;
-        if (sd_start(&pool_disk, "stratumd", sd_tail, sizeof(sd_tail) - 1, 12, &sd_rd) < 0) {
-            t_putstr("joey: stratumd-boot t_spawn_full_argv FAILED\n");
-            return 1;
-        }
+        struct disks_up up;
+        if (disks_start(&up) != 0) return 1;
+        long sd_rd = up.pool_rd;
 
         // Retry t_srv_connect with a bounded busy-wait between attempts,
         // so stratumd has time to libsodium-init + bdev_thylacine MMIO
@@ -10530,7 +10542,7 @@ static int joey_main(void) {
             t_putstr("joey: stratumd-boot t_attach_9p_srv OK; attach_fd=");
             t_putstr(itoa_dec(sd_attach_fd, buf, sizeof(buf)));
             t_putstr("\n");
-            if (sys_want && sysdisk_look(sys_root, sd_attach_fd, sys_text, sys_text_len) != 0) return 1;
+            if (up.sys_root >= 0 && sysdisk_look(up.sys_root, sd_attach_fd, up.text, up.text_len) != 0) return 1;
             // The kernel 9P client now owns the SrvConn; userspace can
             // release its client handle. (The adapter takes its own
             // srvconn_ref; SrvConn lives until both refs drop.)
@@ -10724,9 +10736,9 @@ static int joey_main(void) {
             }
             (void)t_close(bin_src_h);
 
-            if (sys_want) {
-                if (sysdisk_bind(sys_root) != 0) return 1;
-                (void)t_close(sys_root);
+            if (up.sys_root >= 0) {
+                if (sysdisk_bind(up.sys_root) != 0) return 1;
+                (void)t_close(up.sys_root);
             }
 
             // B-1d (ARCH 6.5 "Dynamic loading"): /lib becomes a Plan 9 union,
