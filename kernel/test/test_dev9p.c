@@ -8289,6 +8289,153 @@ void test_dev9p_stored_is_a_plain_versioned_file(void) {
     TEST_EXPECT_EQ(fc, 0, "close");
 }
 
+// A program that has run leaves an idle image, which has the file open; the server keeps the
+// bytes of a removed file for as long. The image goes with the name, by unlink and by a
+// rename over it, and stays where the server refuses.
+void test_dev9p_a_removed_files_image_goes(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    (void)image_cache_evict_idle_for_test();
+    struct larder *l = &fx_client()->larder;
+    static const char name[] = "wbfile";
+    int  live[2][3] = { { -1, -1, -1 }, { -1, -1, -1 } };
+    u32  clunks[2]  = { 0, 0 };
+    s64  rc[2][2]   = { { 0, 0 }, { 0, 0 } };
+    bool same = true;
+    const bool was = __atomic_load_n(&fx_client()->cacheable, __ATOMIC_RELAXED);
+    for (u32 ren = 0; ren < 2; ren++) {
+        struct Spoor *o = m23_peer(root, 0 /*OREAD*/);
+        if (!o) break;
+        same = same && o->qid.path == M23_PATH && o->devno == fx_client()->spoor_devno;
+        // Only what a server versions is kept as an image; the open above has its own fid.
+        __atomic_store_n(&fx_client()->cacheable, true, __ATOMIC_RELAXED);
+        struct Burrow *b = image_lookup_or_create(o, 0, PAGE_SIZE, /*exec=*/true, PAGE_SIZE, NULL, false);
+        __atomic_store_n(&fx_client()->cacheable, was, __ATOMIC_RELAXED);
+        if (b) burrow_unref(b);
+        else   spoor_clunk(o);
+        live[ren][0] = image_cache_live_count_for_test();
+        larder_dentry_install(l, larder_gen_snapshot(l), root->qid.path, name, sizeof(name) - 1,
+                              M23_PATH, /*negative=*/false);
+        g_unlinkat_fail_ecode = g_renameat_fail_ecode = 13;
+        rc[ren][0]   = ren ? dev9p.rename(root, "new", root, name) : dev9p.unlink(root, name, 0u);
+        live[ren][1] = image_cache_live_count_for_test();
+        g_unlinkat_fail_ecode = g_renameat_fail_ecode = 0;
+        u32 seen     = g_clunk_seen;
+        rc[ren][1]   = ren ? dev9p.rename(root, "new", root, name) : dev9p.unlink(root, name, 0u);
+        live[ren][2] = image_cache_live_count_for_test();
+        clunks[ren]  = g_clunk_seen - seen;
+    }
+    (void)image_cache_evict_idle_for_test();
+    larder_destroy(l);
+    m23_end(root);
+
+    TEST_ASSERT(same, "premise: the image's file is the name's");
+    for (u32 ren = 0; ren < 2; ren++) {
+        TEST_EXPECT_EQ(live[ren][0], 1, "an idle image");
+        TEST_EXPECT_EQ(rc[ren][0], -(s64)T_E_ACCES, "the server refuses");
+        TEST_EXPECT_EQ(live[ren][1], 1, "and it stays");
+        TEST_EXPECT_EQ(rc[ren][1], 0, "the name goes");
+        TEST_EXPECT_EQ(live[ren][2], 0, "and the image with it");
+        TEST_EXPECT_EQ((u64)clunks[ren], 1ull, "which closes the file at the server");
+    }
+}
+
+// A program that runs while its file is removed keeps the file until its last mapping goes,
+// by an unmap or with the process, and no longer.
+void test_dev9p_a_removed_programs_last_mapping(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    (void)image_cache_evict_idle_for_test();
+    struct larder *l = &fx_client()->larder;
+    static const char name[] = "wbfile";
+    int  live[2][2] = { { -1, -1 }, { -1, -1 } };
+    u32  clunks[2]  = { 0, 0 };
+    s64  va[2]      = { 0, 0 }, rc[2] = { -1, -1 };
+    const bool was = __atomic_load_n(&fx_client()->cacheable, __ATOMIC_RELAXED);
+    for (u32 exits = 0; exits < 2; exits++) {
+        struct Proc *p = m29_proc();
+        struct Spoor *o = m23_peer(root, 0 /*OREAD*/);
+        __atomic_store_n(&fx_client()->cacheable, true, __ATOMIC_RELAXED);
+        // The process's descriptor is closed after the map: the mapping alone has the file.
+        hidx_t fd = p && p->territory && o ? handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, o) : -1;
+        if (fd >= 0) {
+            va[exits] = sys_mmap_file_for_proc(p, (u64)fd, PAGE_SIZE, false, 0);
+            (void)handle_close(p, fd);
+        } else if (o) {
+            spoor_clunk(o);
+        }
+        __atomic_store_n(&fx_client()->cacheable, was, __ATOMIC_RELAXED);
+        larder_dentry_install(l, larder_gen_snapshot(l), root->qid.path, name, sizeof(name) - 1,
+                              M23_PATH, /*negative=*/false);
+        rc[exits] = dev9p.unlink(root, name, 0u);
+        live[exits][0] = image_cache_live_count_for_test();
+        u32 seen = g_clunk_seen;
+        if (!exits && p && va[0] > 0) rc[0] |= burrow_detach_range(p, (u64)va[0], PAGE_SIZE);
+        else m29_proc_end(p);
+        live[exits][1] = image_cache_live_count_for_test();
+        clunks[exits]  = g_clunk_seen - seen;
+        if (!exits) m29_proc_end(p);
+    }
+    (void)image_cache_evict_idle_for_test();
+    larder_destroy(l);
+    m23_end(root);
+
+    for (u32 exits = 0; exits < 2; exits++) {
+        TEST_ASSERT(va[exits] > 0 && rc[exits] == 0, "a mapped file is removed");
+        TEST_EXPECT_EQ(live[exits][0], 1, "its image is in use, and stays");
+        TEST_EXPECT_EQ(live[exits][1], 0, "it goes with the last mapping");
+        TEST_EXPECT_EQ((u64)clunks[exits], 1ull, "which closes the file at the server");
+    }
+}
+
+// A caller that dies takes no answer, and the server may have done what it asked. The image goes.
+static struct test_dying g_m29_thread;
+static struct Spoor     *g_m29_dir;
+static bool              g_m29_renames;
+static int               g_m29_rc;
+static void m29_dying_removal(void *arg) {
+    (void)arg;
+    g_m29_rc = g_m29_renames ? dev9p.rename(g_m29_dir, "new", g_m29_dir, "wbfile")
+                             : dev9p.unlink(g_m29_dir, "wbfile", 0u);
+}
+void test_dev9p_a_killed_removal_lets_the_image_go(void) {
+    struct Spoor *root = make_open_client_and_root();
+    TEST_ASSERT(root != NULL, "root");
+    (void)image_cache_evict_idle_for_test();
+    struct larder *l = &fx_client()->larder;
+    int  live[2][2] = { { -1, -1 }, { -1, -1 } }, rc[2] = { 0, 0 };
+    const bool was = __atomic_load_n(&fx_client()->cacheable, __ATOMIC_RELAXED);
+    for (u32 ren = 0; ren < 2; ren++) {
+        struct Spoor *o = m23_peer(root, 0 /*OREAD*/);
+        if (!o) break;
+        __atomic_store_n(&fx_client()->cacheable, true, __ATOMIC_RELAXED);
+        struct Burrow *b = image_lookup_or_create(o, 0, PAGE_SIZE, /*exec=*/true, PAGE_SIZE, NULL, false);
+        __atomic_store_n(&fx_client()->cacheable, was, __ATOMIC_RELAXED);
+        if (b) burrow_unref(b);
+        else   spoor_clunk(o);
+        live[ren][0] = image_cache_live_count_for_test();
+        larder_dentry_install(l, larder_gen_snapshot(l), root->qid.path, "wbfile", sizeof("wbfile") - 1,
+                              M23_PATH, /*negative=*/false);
+        g_m29_dir     = root;
+        g_m29_renames = ren != 0;
+        g_m29_rc      = 0;
+        if (!test_dying_start(&g_m29_thread, m29_dying_removal, NULL, /*dead_now=*/true)) break;
+        TEST_YIELD_UNTIL(test_dying_done(&g_m29_thread));
+        test_dying_reap(&g_m29_thread);
+        rc[ren]      = g_m29_rc;
+        live[ren][1] = image_cache_live_count_for_test();
+    }
+    (void)image_cache_evict_idle_for_test();
+    larder_destroy(l);
+    m23_end(root);
+
+    for (u32 ren = 0; ren < 2; ren++) {
+        TEST_EXPECT_EQ(live[ren][0], 1, "an idle image");
+        TEST_ASSERT(rc[ren] != 0, "the call is cut short");
+        TEST_EXPECT_EQ(live[ren][1], 0, "the image goes, for the name may be gone");
+    }
+}
+
 // A terminal or a socket has no bytes at an offset, so it backs no mapping, whatever
 // size its server gives: ENODEV as Linux has it, and EPERM where code is asked for, whose
 // floor stands before it. The control is the same open as a plain file: it passes all

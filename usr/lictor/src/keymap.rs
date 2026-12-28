@@ -72,6 +72,13 @@ impl Mods {
     }
 }
 
+/// What a key's event is (0 up, 1 down, 2 repeat), given whether the key was down before it. A press of a key
+/// that is down is a repeat: a virtual keyboard may have no word for one and say "down" again, as QEMU's does,
+/// and a chord or an answer at the trusted screen is for a press.
+pub fn key_value(value: u32, was_down: bool) -> u32 {
+    if value == 1 && was_down { 2 } else { value }
+}
+
 /// Resolve an evdev keycode + shift state to a UTF-32 rune (0 = none).
 /// US QWERTY. Ctrl folds a letter to its control rune (the terminal
 /// convention -- Kaua/Aurora consume it directly).
@@ -163,4 +170,20 @@ fn sel(shift: bool, plain: u8, shifted: u8) -> u32 {
 #[inline]
 fn alpha(shift: bool, lower: u8) -> u32 {
     (if shift { lower - 0x20 } else { lower }) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_press_of_a_key_that_is_down_is_a_repeat() {
+        let mut down = false;
+        let said = [1, 1, 1, 0, 1, 2, 0, 0].map(|value| {
+            let is = key_value(value, down);
+            down = is != 0;
+            is
+        });
+        assert_eq!(said, [1, 2, 2, 0, 1, 2, 0, 0]);
+    }
 }

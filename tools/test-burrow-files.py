@@ -18,9 +18,17 @@ MUTANTS=[
  ('dead-freed-under-the-lock','burrow','    spin_unlock(&as->lock);\n    if (dead) vma_dead_finish(dead);\n','    if (dead) vma_dead_finish(dead);\n    spin_unlock(&as->lock);\n','sessions','under a lock'),
  ('cache-forgets-one','image','                victims[nv++] = entry_leave(&g_image[i]);\n                g_image_evictions++;','                struct Burrow *gone1 = entry_leave(&g_image[i]);\n                if (nv || i % 7) victims[nv++] = gone1;\n                g_image_evictions++;','sessions','stays open|are left'),
  ('hit-takes-no-reference','image','            burrow_ref(cached);              // the caller\'s handle ref\n','','sessions','the cache still names|zero-ref BURROW'),
+ ('lost-name-marks-no-image-in-use','burrow','    v->unnamed = true;\n    bool idle = v->handle_count == 1 && v->mapping_count == 0;\n','    bool idle = v->handle_count == 1 && v->mapping_count == 0;\n    v->unnamed = idle;\n','sessions','lost its name stays open'),
+ ('last-drop-looks-at-no-mark','burrow','    if (v->unnamed) return true;\n','','sessions','lost its name stays open'),
+ ('lost-name-takes-one-in-use','burrow','    bool idle = v->handle_count == 1 && v->mapping_count == 0;\n','    bool idle = v->handle_count >= 1;\n','sessions','are nobody.s'),
+ ('last-drop-goes-by-the-number','burrow','        image_cache_reclaim_unnamed(dc, devno);\n','        image_cache_name_gone(dc, devno, v->file_qid_path);\n','sessions','for another file.s sake'),
+ ('last-drop-takes-every-idle-one','burrow','    else if (let_go && unnamed)\n','    else if (let_go && unnamed && dc < 0)\n','sessions','for another file.s sake'),
+ ('lost-name-takes-any-files','image','(which == LEAVE_FILE && g_image[i].qid_path != qid_path)','(which == LEAVE_FILE && g_image[i].qid_path != qid_path && !dc)','sessions','for another file.s sake'),
+ ('drop-looks-after-its-hold','burrow','    bool let_go = !should_free && burrow_only_cached_locked(v);\n    int  dc     = let_go ? v->spoor->dc    : 0;\n    u64  devno  = let_go ? v->spoor->devno : 0;\n    bool unnamed = v->unnamed;\n    spin_unlock(&v->lock);\n    hold_gap(v, BURROW_AFTER_DROP);\n','    spin_unlock(&v->lock);\n    hold_gap(v, BURROW_AFTER_DROP);\n    bool let_go = !should_free && burrow_only_cached_locked(v);\n    int  dc     = let_go ? v->spoor->dc    : 0;\n    u64  devno  = let_go ? v->spoor->devno : 0;\n    bool unnamed = v->unnamed;\n','sessions','sanitizer: heap-use-after-free'),
+ ('device-read-after-the-hold','burrow','        image_cache_reclaim_unnamed(dc, devno);\n','        image_cache_reclaim_unnamed(v->spoor->dc, devno);\n','sessions','sanitizer: heap-use-after-free'),
  ('entry-leaves-with-its-mark','image','    b->cached = false;\n','','sessions','the cache still names'),
 ]
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--logs',type=Path,required=True);p.add_argument('--sanitize',action='store_true');p.add_argument('--mutants',action='store_true')
     p.add_argument('--only',default='',help='of the faults, those whose name matches');p.add_argument('--seeds',type=int,help='this many random runs of each kind, for a longer look')
-    burrow_host.main(p.parse_args(),'burrow-files',['burrow','vma','pagemap','addrspace','retain','image'],{'sessions':(['2500'],13)},MUTANTS)
+    burrow_host.main(p.parse_args(),'burrow-files',['burrow','vma','pagemap','addrspace','retain','image'],{'sessions':(['2500'],15)},MUTANTS)
