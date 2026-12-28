@@ -53,6 +53,8 @@ the board's. **It has run over the made-up one alone so far.**
   `emmc2-hz=<200000..818400000>` and `emmc2-io-mv=3300`. The rate is an upper
   bound of the true one, for a rate below it would drive the card above its limit.
   Anything else ends the program before it maps a register (`boot::input_hz`).
+- **`/srv/card` is a byte service** (`DMSRVBYTE`): joey attaches to it with `SYS_ATTACH_9P_SRV`, and a read here waits.
+  Posted without that bit, the open itself would attach, joey's attach would be refused, and an empty ring would look like the client's end.
 - **`/srv/card` serves one client in its life**: the first program, by the pid that
   the kernel names (`t_srv_peer`). The listener is closed then, so the name leads
   nowhere for everybody else.

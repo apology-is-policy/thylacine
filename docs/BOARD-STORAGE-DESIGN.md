@@ -49,7 +49,8 @@ It costs two more switches for each request. Section 8 says how that is measured
 
 - joey connects to the server once, before the root is there, opens the two files and hands each of them to its stratumd at birth (I-4). Then it drops
   the connection's root, the connection, and its own two handles; each stratumd is born with one file and not with the other's. The server asks the kernel who its client is and takes
-  only the first program (pid 1), once, so no name of it leads anywhere for the rest of the system.
+  only the first program (pid 1), once. The name stays in `/srv` as long as the server lives, and whoever opens it later waits five seconds for nobody.
+  It is posted as a byte service (`DMSRVBYTE`): joey attaches to it itself, and the server's reads wait for the next bytes. The kernel's 9P kind attaches at the open and its reads do not wait.
 - joey looks at both before it starts either: the two words, the table, the ramfs's version. The system's stratumd starts first, and the pool's when the system disk has been
   compared, on every machine: a pool that has a server is written to (it notes who has it open), and beside a system disk that is refused it may be somebody else's. A test with an old system disk and a good pool wants not one write.
 - The system's file is opened for reading alone. The kernel refuses a write through that handle, whatever the stratumd that has it does (I-6). `--read-only`
@@ -72,6 +73,8 @@ Whoever makes the machine says so on the kernel's command line, as today:
 
 A plain number goes on to mean a virtio slot. There is no guessing: one word without the other, one of each kind, the two swapped, two words that name one file, or a file that is not there
 end the start with a sentence. So does a pool without a system disk: the older arrangement, everything in the pool, is not looked for on a card.
+
+A word that names no place at all (`3x`, `sd/3`, nothing) ends the start too, on every machine: taken for a missing word, it would have the pool searched for from the highest slot down.
 
 Joey and the Warden read the same line, and must see the same words in it: the one starts the server that the other then needs. A word is what lies between blanks (space,
 tab, line feed, form feed, carriage return, NUL), so `xthylacine.system-disk=card/2` is not one of the two; and a disk that is named twice, a slot or a place on a card, ends the start, also

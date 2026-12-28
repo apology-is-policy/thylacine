@@ -27,7 +27,7 @@ use libthyla_rs::io::Write as _;
 use libthyla_rs::service_worker::{Control, ServiceWorker};
 use libthyla_rs::{
     env, t_close, t_open, t_poll, t_putstr, t_read, t_srv_accept, t_srv_peer, t_walk_create, t_write, time, TPollFd, TSrvPeerInfo, T_OPATH, T_OREAD, T_POLLIN,
-    T_WALK_CREATE_DMSRVBULK, T_WALK_OPEN_FROM_ROOT,
+    T_WALK_CREATE_DMSRVBULK, T_WALK_CREATE_DMSRVBYTE, T_WALK_OPEN_FROM_ROOT,
 };
 use sdhci::{Card, Pace, Regs, Slot};
 
@@ -182,6 +182,8 @@ impl Driver for CardServer {
     }
 }
 
+/// Bytes both ways, and 9P in them: the first program attaches to that itself, and a read here waits for the next
+/// bytes. A service of the kernel's 9P kind would be attached by the open already, and its reads do not wait.
 fn post() -> Option<i64> {
     // SAFETY: the names are literals with their own lengths.
     unsafe {
@@ -189,7 +191,7 @@ fn post() -> Option<i64> {
         if srv < 0 {
             return None;
         }
-        let listener = t_walk_create(srv, b"card".as_ptr(), 4, T_OREAD, T_WALK_CREATE_DMSRVBULK);
+        let listener = t_walk_create(srv, b"card".as_ptr(), 4, T_OREAD, T_WALK_CREATE_DMSRVBYTE | T_WALK_CREATE_DMSRVBULK);
         t_close(srv);
         (listener >= 0).then_some(listener)
     }
