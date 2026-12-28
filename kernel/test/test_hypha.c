@@ -1279,14 +1279,14 @@ static void hs_note(s64 v) {
 }
 // A child still in a call when the budget is spent waits where it should not: it is
 // ended, and the test fails.
-#define HS_BUDGET_NS (20ull * 1000 * 1000 * 1000)
+#define HS_BUDGET_NS TEST_YIELD_BUDGET_NS
 static bool hs_run(void (*child)(void *)) {
     g_hs_n = 0;
     for (u32 i = 0; i < HS_LEGS; i++) g_hs[i] = -7777;
     int pid = rfork(RFPROC, child, NULL), st = -1, got = 0;
     if (pid <= 0) return false;
-    u64 end = timer_now_ns() + HS_BUDGET_NS;
-    while ((got = wait_pid_for(pid, WAIT_WNOHANG, &st)) == 0 && timer_now_ns() < end) sched();
+    struct test_limit end = test_limit(HS_BUDGET_NS);
+    while ((got = wait_pid_for(pid, WAIT_WNOHANG, &st)) == 0 && test_limit_left(&end)) sched();
     if (got != 0) return got == pid && st == 0;
     struct Proc *c = proc_find_by_pid(pid);         // ours to reap, so it is there
     irq_state_t  s = proc_table_lock_acquire();

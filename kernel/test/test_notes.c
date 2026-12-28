@@ -4616,12 +4616,12 @@ static bool fdl_str_eq(const char *a, const char *b) {
 static const char *fdl_zombie_msg(int pid) {
     struct Proc *c = proc_find_by_pid(pid);
     if (!c) return NULL;
-    u64 deadline = timer_now_ns() + 2000000000ull;
+    struct test_limit deadline = test_limit(TEST_YIELD_BUDGET_NS);
     for (;;) {
         irq_state_t s = proc_table_lock_acquire();
         const char *m = (c->state == PROC_STATE_ZOMBIE) ? c->exit_msg : NULL;
         proc_table_lock_release(s);
-        if (m || timer_now_ns() >= deadline) return m;
+        if (m || !test_limit_left(&deadline)) return m;
         sched();
     }
 }
@@ -4631,7 +4631,7 @@ static const char *fdl_zombie_msg(int pid) {
 static u32 fdl_zombie_word(int pid) {
     struct Proc *c = proc_find_by_pid(pid);
     if (!c) return ~0u;
-    u64 deadline = timer_now_ns() + 2000000000ull;
+    struct test_limit deadline = test_limit(TEST_YIELD_BUDGET_NS);
     for (;;) {
         irq_state_t s = proc_table_lock_acquire();
         bool z = c->state == PROC_STATE_ZOMBIE;
@@ -4639,7 +4639,7 @@ static u32 fdl_zombie_word(int pid) {
                 (PROC_FLAG_TERMINATE_PENDING_MASK | PROC_FLAG_TERMINATE_COMMITTED);
         proc_table_lock_release(s);
         if (z) return w;
-        if (timer_now_ns() >= deadline) return ~0u;
+        if (!test_limit_left(&deadline)) return ~0u;
         sched();
     }
 }
@@ -4850,7 +4850,7 @@ static void pz_entry(void *arg) {
     t->note_interruptible = true;              // as the syscall's own, on signal(7)'s list
     (void)notes_post(p, NOTE_NAME_INTERRUPT, 0u, NULL, true);
     if (handler_first) cd_catch(p, linux_pheno);
-    g_pz_rc = sys_poll_sleep_for(handler_first ? 3000 : -1);
+    g_pz_rc = sys_poll_sleep_for(handler_first ? TEST_FAR_MS : -1);
     t->note_interruptible = false;
     if (!handler_first) cd_catch(p, linux_pheno);
     el0_return_die_check();
@@ -5078,13 +5078,13 @@ static void sp_entry(void *arg) {
 static void sp_unpark_after(int pid, u64 budget_ns) {
     struct Proc *c = proc_find_by_pid(pid);
     if (!c) return;
-    u64 deadline = timer_now_ns() + budget_ns;
+    struct test_limit deadline = test_limit(budget_ns);
     for (;;) {
         irq_state_t s = proc_table_lock_acquire();
         bool z = c->state == PROC_STATE_ZOMBIE;
         proc_table_lock_release(s);
         if (z) return;
-        if (timer_now_ns() >= deadline) break;
+        if (!test_limit_left(&deadline)) break;
         sched();
     }
     __atomic_store_n(&c->job_stop_req, 0u, __ATOMIC_RELEASE);
@@ -5100,7 +5100,7 @@ static void sp_unpark_after(int pid, u64 budget_ns) {
 static int sp_run(bool stop, int *lived) {
     g_sp_lived = 0;
     int pid = rfork(RFPROC, sp_entry, stop ? (void *)1 : NULL);
-    if (pid > 0) sp_unpark_after(pid, 2000000000ull);
+    if (pid > 0) sp_unpark_after(pid, TEST_YIELD_BUDGET_NS);
     int st  = -1;
     int got = pid > 0 ? wait_pid_for(pid, WAIT_PACKED, &st) : -1;
     *lived = g_sp_lived;
@@ -6040,7 +6040,7 @@ void test_notes_noted_answers(void) {
 
 // A native Proc of its own, whose table governs and which has no handler. It makes
 // SYS_POLL with no fds, a plain sleep, through the dispatcher.
-#define RW_WAIT_MS 3000u                // what a wait takes that nothing ends
+#define RW_WAIT_MS TEST_FAR_MS              // what a wait takes that nothing ends
 static volatile s64 g_rw_rc[2];
 static volatile u32 g_rw_broken;
 
@@ -6085,8 +6085,8 @@ void test_notes_handler_comes_during_the_wait(void) {
     struct Proc *c = pid > 0 ? proc_find_by_pid(pid) : NULL;
     int  tid = -1;
     bool waits = false;
-    u64  deadline = timer_now_ns() + 1000000000ull;
-    while (c && !waits && timer_now_ns() < deadline) {
+    struct test_limit deadline = test_limit(TEST_YIELD_BUDGET_NS);
+    while (c && !waits && test_limit_left(&deadline)) {
         irq_state_t s = proc_threads_lock(c);
         struct Thread *x = c->threads;
         if (x) {
