@@ -66,6 +66,23 @@ def answers(exe: pathlib.Path, args: list[str], commands: list[str], log: pathli
     return status
 
 
+def verdicts(exe: pathlib.Path, work: pathlib.Path, say, seconds: int = 12) -> int:
+    """Runs a program that says a line for each case, "FAIL ..." for a red one, and its status."""
+    work.mkdir()
+    try:
+        run = subprocess.run([str(exe)], text=True, capture_output=True, timeout=seconds)
+        text, rc = run.stdout, run.returncode
+        (work / "stderr").write_text(run.stderr)
+    except subprocess.TimeoutExpired as late:
+        text, rc = (late.stdout or b"").decode() + "FAIL it does not end\n", 1
+    lines = text.splitlines()
+    for line in lines:
+        say(line)
+    if rc and not any(line.startswith("FAIL") for line in lines):
+        say(f"FAIL the program ends with {rc}")
+    return rc
+
+
 def unseen(program: pathlib.Path, src: pathlib.Path, faults: dict[str, tuple[str, ...]],
            logs: pathlib.Path, check, others: list[pathlib.Path] = [],
            env: pathlib.Path | None = None) -> int:

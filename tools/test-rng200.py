@@ -13,7 +13,6 @@ each must be seen.
 from __future__ import annotations
 
 import pathlib
-import subprocess
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -57,28 +56,12 @@ FAULTS = {
 }
 
 
-def check(exe: pathlib.Path, work: pathlib.Path, say) -> int:
-    work.mkdir()
-    try:
-        run = subprocess.run([str(exe)], text=True, capture_output=True, timeout=12)
-        text, rc = run.stdout, run.returncode
-        (work / "stderr").write_text(run.stderr)
-    except subprocess.TimeoutExpired as late:
-        text, rc = (late.stdout or b"").decode() + "FAIL a pull does not end\n", 1
-    lines = text.splitlines()
-    for line in lines:
-        say(line)
-    if rc and not any(line.startswith("FAIL") for line in lines):
-        say(f"FAIL the program ends with {rc}")
-    return rc
-
-
 def main() -> int:
     logs, mutants = hostc.arguments(__doc__)
-    if check(hostc.build(PROGRAM, SRC, logs / "rng200", *hostc.SANE, env=ENV), logs / "true", print):
+    if hostc.verdicts(hostc.build(PROGRAM, SRC, logs / "rng200", *hostc.SANE, env=ENV), logs / "true", print):
         print("FAIL")
         return 1
-    if mutants and hostc.unseen(PROGRAM, SRC, FAULTS, logs, check, env=ENV):
+    if mutants and hostc.unseen(PROGRAM, SRC, FAULTS, logs, hostc.verdicts, env=ENV):
         print("FAIL")
         return 1
     print("PASS" + (f": {len(FAULTS)} faults seen" if mutants else ""))
