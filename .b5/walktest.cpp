@@ -174,8 +174,11 @@ void wait()
         happened(walk.marked == page().legacyMainFrameProcess().coreProcessIdentifier() ? "the process of before" : "another process");
     if (std::exchange(walk.asksWorkers, false)) {
         unsigned count = 0;
-        for (Ref process : page().configuration().processPool().processes())
+        for (Ref process : page().configuration().processPool().processes()) {
             count += process->localPlace().isGiven() && process->isRunningServiceWorkers();
+            printf("PROCESS %llu:%s%s of %zu pages, site %s\n", static_cast<unsigned long long>(process->coreProcessIdentifier().toUInt64()), process->localPlace().isGiven() ? " local" : "",
+                process->isRunningServiceWorkers() ? " runs workers" : "", static_cast<size_t>(process->pageCount()), process->site() ? process->site()->toString().utf8().data() : "none");
+        }
         happened(count ? "one runs in a local page's process" : "none runs in a local page's process");
     }
     for (auto& title : walk.said) {

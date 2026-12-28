@@ -22,7 +22,7 @@
 #   /slowly?MS,NAME   a file after MS      /apart   says what a shared worker told it that has to run in a process of its own      /goes?U   gives a file, and goes to U then
 #   /secret?N   for "cat" with the password "right"   /secrets   six frames of it        /leaves     a page that wants its user to stay
 # "tls N" is a port where the same is served with a certificate that nobody vouches for.
-import base64, collections, html, http.server, ssl, subprocess, sys, tempfile, threading, time, urllib.parse, zlib
+import base64, collections, html, http.server, re, ssl, subprocess, sys, tempfile, threading, time, urllib.parse, zlib
 ASKED = collections.Counter()
 PAGE = '<!doctype html><meta charset="utf-8"><title>%s</title><body style="margin:0;background:#eef4ee">'
 MARKS = """<style>a { position: fixed; inset: 0; background-color: #3b5fa0; } a:visited { background-color: #7f3c0a; }</style><a href="%s"></a>
@@ -181,6 +181,9 @@ field.onchange = async () => {
     document.title = words.join(", ") + (field.value.includes("tmp") || files.some(file => file.webkitRelativePath) ? " and where" : "");
     onclick = async event => { if (event.clientY > 100) document.title = await (await fetch("/took", { method: "POST", body: files[0] })).text(); };
 };</script>''')
+        elif path == '/sends' or path == '/sends-tab': # /sends?WHERE: a form that takes a file there, a field for it at the top and a button below; the answer in a tab of its own
+            self.say(PAGE % 'sends' + f'<form method="post" enctype="multipart/form-data" {'target="_blank" rel="noopener"' if path == '/sends-tab' else ''} action="{html.escape(urllib.parse.unquote(query))}"><input name="file" type="file" onchange="document.title = `has ${{this.files[0].name}}`" '
+                'style="position:absolute;left:0;top:0;width:400px;height:30px;font:16px sans-serif"><input type="submit" style="position:absolute;left:0;top:100px;width:640px;height:300px"></form>')
         elif path == '/lists': # N options, or a few of every kind; the control stands at the place Y
             query, _, y = query.partition(','); many = ''.join(f'<option>number {n + 1}' for n in range(int(query or 0)))
             self.say(PAGE % 'lists' + f'<select style="position:absolute;left:20px;top:{y or 40}px;width:300px;height:30px" onchange="document.title = `took ${{value}}`">'
@@ -194,6 +197,11 @@ field.onchange = async () => {
         else: super().do_GET()
     def do_POST(self):
         if self.path == '/took': body = self.rfile.read(int(self.headers.get('Content-Length') or 0)); return self.say('%d bytes %08x' % (len(body), zlib.crc32(body)))
+        if self.path.startswith('/on?'): # sends the form on, words and file and all
+            self.rfile.read(int(self.headers.get('Content-Length') or 0)); self.send_response(307); self.send_header('Location', urllib.parse.unquote(self.path[4:])); self.send_header('Content-Length', '0'); return self.end_headers()
+        if self.path.partition('?')[0] == '/got': # /got?CODE: how often it came, the file's name and its words; the page runs CODE
+            got = re.search(rb'filename="([^"]*)"\r\n.*?\r\n\r\n(.*?)\r\n--', self.rfile.read(int(self.headers.get('Content-Length') or 0)), re.S); counted[self.path] = counted.get(self.path, 0) + 1
+            return self.say(PAGE % ('got %d %s' % (counted[self.path], html.escape(b' '.join(got.groups()).decode('latin-1')[:60]) if got and got[1] else 'nothing')) + '<script>eval(decodeURIComponent(location.search.slice(1)))</script>')
         self.rfile.read(int(self.headers.get('Content-Length') or 0)); counted[self.path] = counted.get(self.path, 0) + 1; self.say(PAGE % ('answer %d' % counted[self.path] if '?' in self.path else 'answer'))
 counted = { }
 waiting = []

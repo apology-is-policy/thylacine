@@ -1742,29 +1742,21 @@ sleep 600
 key 28 13 0
 title answer 2
 STEPS
-# A page that goes back to the answer of a form by itself does not take from its user what they have asked for since.
-# The answer is no longer among the pages that the engine keeps: those need no question.
-run asks-own "$evil/form" < <(printf '%s\n' "title form" "click 100 77" "title answer"
-    for i in one two three four; do printf '%s\n' "key 38 12 2" "type evil.localhost:$port/page?$i,0" "key 28 13 0" "title $i"; done
-    cat <<STEPS
-key 38 12 2
-type evil.localhost:$port/act?setTimeout(()=>history.go(-5),2500)
-key 28 13 0
-title ready
+# The answer of a form that loads itself anew does not take from its user what they have asked for since: it is not even asked about.
+run asks-own "$evil/sends?/got?setTimeout(()=>location.reload(),2500)" <<STEPS
+title sends
 click 600 300
+title got 1 nothing
 key 38 12 2
 type bank.localhost:$port/half?1,6000
 key 28 13 0
 line http://|bank.localhost|:$port/half?1,6000|none|asked
-asks This page was the answer to a form...
-sleep 600
-key 1 27 0
+sleep 3500
 asks
 line http://|bank.localhost|:$port/half?1,6000|none|asked
-sleep 4000
+title half
 line http://|bank.localhost|:$port/half?1,6000|open|here
 STEPS
-)
 run asks-login "$evil/secret" <<'STEPS'
 asks evil.localhost wants to know who you are|It calls this place “Your bank”.|Name and password travel unencrypted: others may read them on the way.|,0|1|Send/Send nothing
 type cat
@@ -2327,6 +2319,53 @@ trouble
 sleep 1500
 trouble
 title wants
+STEPS
+# A form takes the file along: to its own website, to another one, on from there, and into a tab of its own. It goes there again only after a question, and then
+# also from a process that was never given the file.
+sent() { # NAME PAGE: a file is chosen there and the form sent; the steps after that on stdin
+    mkdir -p "home-$1"; printf 'words of mine' > "home-$1/notes.txt"
+    run "$1" "$2" < <(printf '%s\n' "title sends" "click 100 77" "asks evil.localhost wants a file of yours..." "type no" "key 15 9 0" "sleep 600" "key 28 13 0" "title has notes.txt" "click 600 300"; cat)
+}
+again="asks This page was the answer to a form...
+sleep 600
+key 28 13 0
+title got 2 notes.txt words of mine"
+sent sends "$evil/sends?/got?21" <<STEPS
+title got 1 notes.txt words of mine
+key 19 18 2
+$again
+STEPS
+sent sends-other "$evil/sends?$bank/got?22" <<STEPS
+title got 1 notes.txt words of mine
+line http://|bank.localhost|:$port/got?22|open|here
+key 105 0 4
+title sends
+STEPS
+sent sends-on "$evil/sends?/on?$bank/got?23" <<STEPS
+title got 1 notes.txt words of mine
+line http://|bank.localhost|:$port/got?23|open|here
+STEPS
+sent sends-tab "$evil/sends-tab?$bank/got?24" <<STEPS
+title got 1 notes.txt words of mine
+line http://|bank.localhost|:$port/got?24|open|here
+STEPS
+sent sends-killed "$evil/sends?/got?25" <<STEPS
+title got 1 notes.txt words of mine
+sh kill -9 \$PAGE
+trouble This page has ended
+key 19 18 2
+$again
+STEPS
+sent sends-back "$evil/sends?$bank/got?26" <<STEPS
+title got 1 notes.txt words of mine
+key 38 12 2
+type evil.localhost:$port/page?away,0
+key 28 13 0
+title away
+sh n=0; for p in \$(pgrep -P \$BROWSER -f '^WebKitWebProcess '); do [ \$p = \$PAGE ] || { kill -9 \$p && n=1; }; done; [ \$n = 1 ]
+sleep 500
+key 105 0 4
+$again
 STEPS
 # The engine tells a page that it has no word for whole directories, so this one asks for a file as any other does.
 run gives-dir "$evil/wants?webkitdirectory" <<STEPS

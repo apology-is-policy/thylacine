@@ -256,7 +256,7 @@ Tab::Tab(TabClient& client, Number number, WKPageConfigurationRef configuration,
         if (!opened)
             return nullptr;
         // Until a page comes, and that may be never, whoever opened it writes there.
-        opened->m_maker = from(info).nameOf(toString(adoptWK(WKNavigationActionCopyOriginOfSource(action)), longestShown + 1), false).name;
+        opened->m_maker = from(info).nameOf(toString(adoptWK(WKNavigationActionCopyOriginOfSource(action)).get(), longestShown + 1), false).name;
         opened->changed();
         WKRetain(opened->page());
         return opened->page();
