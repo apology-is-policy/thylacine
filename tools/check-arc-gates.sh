@@ -214,8 +214,8 @@ one_gate() {
         fi
         skipped=$((skipped+1)) ;;
     NO-NETD)
-        echo "check-arc-gates: FAIL -- $label did not run: warden announced no netd. This guest has a network" >&2
-        echo "    device, so its driver did not come up; the log says why above joey's 'go-net left out'." >&2
+        echo "check-arc-gates: FAIL -- $label did not run: warden announced no netd. Either the guest was started" >&2
+        echo "    without a network device (THYLACINE_NO_NET=1), or its driver did not come up: see warden's lines." >&2
         return 1 ;;
     DECLINED)
         if [[ -z "$decline_prose" ]]; then
@@ -669,6 +669,14 @@ $(go_skip_prose exec)"
     expect_go GS-no-netd         1 -              "$GO_NONETD"
     expect_go GS-behind-a-skip   1 -              "$GO_SKIP_ALL
 $GO_NONETD"
+    checked=$((checked+1))
+    said="$(check_go_log "$TMP/GS-no-netd.log" 2>&1 || true)"
+    if [[ "$said" == *"did not run: warden announced no netd"* ]]; then
+        printf '  ok   %-42s the reason is named\n' "GS-in-words"
+    else
+        printf '  FAIL %-42s the reason is not named\n' "GS-in-words"
+        fails=$((fails+1))
+    fi
     # GI: the fs prefix must not read goroutines' or another key's value.
     expect_go GI-key-prefix      1 -              "${GO_PASS_ALL/ fs=PASS/ xfs=PASS}"
     require_go=1

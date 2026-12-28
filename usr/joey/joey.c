@@ -2453,7 +2453,7 @@ static int do_git_probe_gate(void) {
 // Net is a NAMESPACE bind (viv opens /net and binds it into the container when
 // the manifest says net=granted), NOT a capability -- so the extra_caps handed to
 // run_viv_bundle is CSPRNG only (git's entropy), exactly as the git-probe gate.
-static int do_git_https_gate(void) {
+static int do_git_https_gate(int netd) {
     static const char gb[] = "/vivarium/git-net/config.json";
     long gbfd = t_open(T_WALK_OPEN_FROM_ROOT, gb, sizeof(gb) - 1, T_OPATH);
     if (gbfd < 0) {
@@ -2464,6 +2464,10 @@ static int do_git_https_gate(void) {
     }
     (void)t_close(gbfd);
 
+    if (!netd) {
+        t_putstr("joey: git-https gate left out: warden announced no netd\n");
+        return 0;
+    }
     static const char vargv[] = "/bin/viv\0run\0/vivarium/git-net";
     unsigned char acc[4096];
     size_t acc_len = 0;
@@ -14526,7 +14530,7 @@ static int joey_main(void) {
                 // hermetic image never stages it -- so this is a no-op on every
                 // normal boot; it runs only on a THYLACINE_BAKE_GITNET=1 bake
                 // (tools/test-git-https.sh) on a networked host.
-                if (do_git_https_gate() != 0) return 1;
+                if (do_git_https_gate(netd_kept) != 0) return 1;
 
                 // The git-under-VIVARIUM milestone-C1 gate (the non-interactive
                 // developer workflow -- the self-hosting floor). HERMETIC, but

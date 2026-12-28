@@ -379,8 +379,9 @@ came up from the card, and the ladder ran with its root there.
 **A machine without a network device** has no netd, no `/net`, and goes on. Of the ladder's rungs the ones that need `/net` stand inside its mount;
 `/go-net` stands behind it and is fatal, so such a machine did not start. It is left out now where warden's ready line names no netd
 (`netd_kept`), under a state of its own, `net=NO-NETD`: there is no such device, or its driver never came up, and joey cannot tell which. Where netd
-was there and is gone, the rung runs and ends the start, as before. The container of the V-1b rung is granted `/net` and stays out with it. The suite's guest has a device, so `tools/check-arc-gates.sh` knows no such
-state and fails (its two cases GS).
+was there and is gone, the rung runs and ends the start, as before. The V-1b container and that of the git-https rung, where it is baked, are granted `/net` and stay out with it. The suite's guest has a device, so `tools/check-arc-gates.sh` fails on that
+state and names the reason (its cases GS), and `tools/test.sh` and `lc_login` of the scenarios fail on joey's line `/srv/net absent`, which every build
+shape prints.
 
 What goes where is found out on the two bare trees, before the pivot and before the first mount: a walk
 through the namespace would cross into what is mounted by then. `sysdisk_plan` starts from the system's top

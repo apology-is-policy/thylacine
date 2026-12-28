@@ -697,8 +697,7 @@ fn run(bundle: &str, stdio_born: bool, notes: Option<&Notes>) -> Result<i64, Str
         if fd < 0 {
             fail!("manifest grants /net but /net is unreachable");
         }
-        // A start without a network leaves the directory of an earlier one. Bound MNOEXEC below, it
-        // would take exec from its whole disk, for that rule goes by device, and the entrypoint with it.
+        // A start without a network leaves the directory of an earlier one.
         let top = open_from_root("/", T_OPATH);
         let apart = mounted_apart(fd, &[top, rootfs]);
         let _ = unsafe { t_close(top) };
@@ -714,6 +713,20 @@ fn run(bundle: &str, stdio_born: bool, notes: Option<&Notes>) -> Result<i64, Str
         Ok(t) => t,
         Err(e) => fail!(e),
     };
+    // What is bound MNOEXEC. That rule goes by device: a source on the rootfs's own disk, a bare
+    // directory under a name whose tree is not mounted, would take exec from the entrypoint too.
+    let mut noexec: Vec<(&str, i64)> = Vec::new();
+    noexec.extend([("/proc", dio_proc), ("/sys", dio_sys), ("/env", env_dev)]);
+    noexec.extend(dev_leaves.iter().copied().zip(leaf_fds));
+    if net_root >= 0 {
+        noexec.push(("/net", net_root));
+    }
+    if let Some(t) = tty {
+        noexec.push(("/dev/tty", t));
+    }
+    if let Some((path, _)) = noexec.iter().find(|(_, fd)| !mounted_apart(*fd, &[rootfs])) {
+        fail!(format!("{path} here is a directory of the container's own disk, and no tree of its own"));
+    }
 
     // --- enter the container world -----------------------------------------
     if unsafe { t_chroot(rootfs) } != 0 {
@@ -724,20 +737,8 @@ fn run(bundle: &str, stdio_born: bool, notes: Option<&Notes>) -> Result<i64, Str
     // The recipe mounts (docs/VIVARIUM.md section 7.2). Every target is a
     // bake-provided anchor inside the rootfs; a missing anchor is a bundle
     // defect and fails the run closed.
-    let noexec = T_MREPL | T_MNOEXEC;
     let mut binds: Vec<(&str, i64, u32)> = Vec::new();
-    binds.push(("/proc", dio_proc, noexec));
-    binds.push(("/sys", dio_sys, noexec));
-    binds.push(("/env", env_dev, noexec));
-    for (i, path) in dev_leaves.iter().enumerate() {
-        binds.push((path, leaf_fds[i], noexec));
-    }
-    if net_root >= 0 {
-        binds.push(("/net", net_root, noexec));
-    }
-    if let Some(t) = tty {
-        binds.push(("/dev/tty", t, noexec));
-    }
+    binds.extend(noexec.iter().map(|&(path, fd)| (path, fd, T_MREPL | T_MNOEXEC)));
     if let Some(t) = tmp {
         binds.push(("/tmp", t, T_MREPL));
     }

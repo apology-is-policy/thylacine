@@ -121,7 +121,8 @@ into the rootfs's `/tmp` is now hidden.
 **`/net` has to be a network.** The verdict above goes by device, so any other bind from the container's own disk would take
 exec from that whole disk. `/net` can be one: a start with a network makes the directory in the pool, and it stays there when a later start has
 none (no device, or a netd that never came up). viv compares the device of `/net` with those of `/` and of the rootfs (`mounted_apart`)
-and refuses the run in words. Before that every program of a container with the grant was refused with EACCES. Seen on 2026-12-28 on
+and refuses the run in words. Each other MNOEXEC source is held against the rootfs's device as well: after an `unmount /env` that name is a bare
+directory of the pool too. Before that every program of a container with the grant was refused with EACCES. Seen on 2026-12-28 on
 QEMU's Raspberry Pi, with a pool that had been started on `virt`.
 
 **The phenotype declaration lands at exactly one call.** The diorama is a
