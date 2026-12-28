@@ -561,54 +561,61 @@ reason. The planted faults of the run on GitHub said so.
 
 A second review reads the cures alone, since thirteen of the findings were P1 or P2.
 
-## 20. Memory for a device: how far it reaches, and what it still writes (DRAFT, 2026-12-28, for Astra; no code)
+## 20. Memory for a device: how far it reaches, and what it still writes (DRAFT, 2026-12-28; no code)
 
-Two things that QEMU's machine never asked, and both have to stand before the first driver whose device writes memory by itself
-(mailbox, USB, SD, display).
+Third form, after Astra's 1018 to 1020. Two things that QEMU's machine never asked, and both have to stand before the first driver
+whose device goes to memory by itself.
+
+What the first drivers hold at most (Astra, 1019; caps for the first profile, not what the hardware could):
+
+| Device | Buffers | It |
+|---|---|---|
+| panel (HVS) | 3 frames, each one piece of 4 MiB (720 x 1280 x 4 bytes, rounded for the buddy) | reads |
+| USB (DWC2) | 16 pages | reads and writes |
+| SD (EMMC2) | none at first; then 2 x 128 KiB and a page | reads and writes |
+| mailbox | 1 page | reads and writes, in place |
+| sound (PWM through the system's DMA) | 64 KiB and a page | reads |
+
+Together 12.4 MiB.
 
 **Half one: the reach.** `SYS_DMA_CREATE` takes any frame. On the CM4 the devices below `soc` reach the first GiB
 (`dma-ranges = <c0000000 0_00000000 40000000>`), those on `emmc2bus` up to 0xfc000000, and RAM goes on beyond both.
 
-- **One number for the board**, worked out from the tree at boot: RAM below it is reached by every enabled bus that has a
-  `dma-ranges`. A bus without one says nothing, as today. On the CM4 it is 1 GiB, on QEMU `virt` there is none.
-- **The buddy has two zones, below and above it**, each with its own lists and lock; `buddy.h` takes the zone as an argument already.
-  Everybody else is served from above first and from below when that is empty. A buffer for a device comes from below, always.
-  So low memory is kept for those who need it, and nobody has to say which device a buffer is for: no new argument, no new
-  field, no driver that forgets it.
-- **What stays in the lower zone for devices alone**: 64 MiB while there is an upper one, counted out of the users' pool. A
-  driver that is started again finds memory on a machine that is full.
-- The frames of `struct page` go to the upper zone (what section 19 left open).
-- The address that the *device* uses is another one still (0xc0000000 more, for `soc`). It is the driver's to add, from the same
-  `dma-ranges`. The kernel's answer stays the CPU's address.
-- Not chosen: a bound for each device in its allowance. It is finer, but it changes a structure that programs are built
-  against, and it helps only somebody who needs more than the first GiB has.
-
-- **A frame of the panel is one piece** (1280 x 480 x 4 bytes, 2.4 MB) and larger than the 1 MiB that a plain buffer may have,
-  while the kinds that may be larger come in pieces of 2 MiB (Astra, 1018). The lower zone has such blocks; which call gives
-  one out is open.
+- **A region for devices, 64 MiB in one piece**, taken at boot from the RAM that every enabled bus with a `dma-ranges` reaches, before
+  anything else is given out, and with a buddy zone of its own (`buddy.h` takes the zone as an argument already). On a board
+  without such a bus, QEMU's `virt` among them, there is none and nothing changes.
+- **Plain buffers come from there and nothing else does.** No new argument, no new field, no driver that forgets it. The users' pool
+  does not count these pages. A count of pages that stay free, which my first drafts had, promises no piece of 4 MiB (Astra).
+- Surfaces that programs share (`SYS_DMA_CREATE_WEAVE`) and a GPU's buffers stay in ordinary memory. No device of this board reads
+  them: the compositor copies into the panel's frames, and those are not to be shared.
+- **A plain buffer may be 4 MiB where the region is**, 1 MiB elsewhere as today: the panel's frame has to be one piece.
+- The region is asked of the tree's banks, less what is held, tuple by tuple; a window over registers does not count as reach. Where no
+  64 MiB are to be had the boot says so and goes on, and plain buffers are refused.
+- The address that the *device* uses is another one still (0xc0000000 more, for `soc`; the same for `emmc2bus`). It is the driver's to add,
+  from the same `dma-ranges`. The kernel's answer stays the CPU's address.
 
 **Half two: a device whose driver has died.** Before a dead driver's pages are used again, the kernel stops its device: a virtio
-slot by its status register, a PCI function by its right to write memory (`kernel/proc.c`, `quiesce_fd_devices`). **It knows no
-other kind.** An armed USB or SD controller of the board goes on, and writes into pages that are somebody else's by then. Nothing
-reaches this today, for no such driver exists; the first one does.
+slot by its status register, a PCI function by its right to go to memory (`kernel/proc.c`, `quiesce_fd_devices`). **It knows no
+other kind.** An armed USB or SD controller of the board goes on, and writes into pages that are somebody else's by then; one that
+only reads shows or plays what somebody else has put there. Nothing reaches this today, for no such driver exists; the first one does.
 
-**The rule: what may still be written to is never given out again.**
+**The rule: what a device may still go to is never given out again.**
 
 - A buffer is marked when it is made: *the kernel can stop every device that its maker may drive*, or not. It can when the maker's
   allowance names something and all of it is virtio slots and PCI functions. It cannot when there is one other window among
-  them, and also when the allowance has buffers and no registers at all: then somebody else's device writes there, as for a
-  request that goes to the firmware through another program.
+  them, and also when the allowance has buffers and no registers at all: then somebody else's device goes there, as for a
+  request that is handed to the firmware through another program.
 - A driver that lives and gives a buffer back says that it is done with it. That is its word, as today.
-- **When the maker dies, by its own exit too, its buffers of the second sort are set aside** once their last user is gone. They go
-  neither to the allocator nor to the next driver of that device: an answer that comes late, or an engine that follows an old
-  descriptor, would hit new contents at an old address (Astra, 1018). My first draft gave them to the next driver.
-- **It is counted, said, and bounded.** A line on the console names the program and the size, the sum can be read, and beyond an
-  eighth of the lower zone no buffer of that sort is made any more: the board then wants a restart, and says so. A driver
-  that dies costs what it held, some megabytes at the most, of 948 MiB.
+- **When the maker dies, by its own exit too, its buffers of the second sort are set aside** once their last user is gone, as they are and
+  not zeroed. They go neither to the allocator nor to the next driver of that device: an answer that comes late, or an engine that
+  follows an old descriptor, would hit new contents at an old address.
+- **It is said and bounded.** A line on the console names the program and the size, and the sum can be read. The region is the bound: when
+  it is used up, plain buffers are refused, and the board wants a restart. Where there is no region the bound is 64 MiB as well.
 - **Pages come back** only when the kernel itself can stop that device: a table of kinds, each with a bounded stop that the
-  hardware confirms. It can grow entry by entry, from evidence; a kind that is not in it is safe.
+  hardware confirms. It starts empty. For none of the five above is there one write that does it (Astra, 1020): the USB core's reset
+  and the SD controller's are asked for and then waited for, and can fail; the mailbox knows no taking back.
 
-What a driver's name for its device would be was a question of the first draft. This rule needs none: not the first page of
-the registers (the panel has three windows, the mailbox's page is shared by two users), and not a new field.
+A driver's name for its device is needed nowhere: not the first page of the registers (the panel has three windows, the mailbox's page
+is shared by two users), and not a new field.
 
-**Asked of Astra:** 1. How much each device holds at most. 2. Which of them has a bounded stop that it confirms.
+**Open:** a bound on what one driver can take of the region. Today an allowance bounds each buffer and not their sum.
