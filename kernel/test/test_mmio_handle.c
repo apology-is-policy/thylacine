@@ -166,11 +166,6 @@ void test_mmio_handle_create_kernel_reserved_rejected(void) {
                 "kobj_mmio_create on GIC distributor PA must be rejected");
     TEST_EXPECT_EQ(egic, -T_E_BUSY, "a kernel reservation is a claim: EBUSY");
 
-    // PL011 UART: PA 0x09000000, 4 KiB. Also reserved.
-    struct KObj_MMIO *k2 = kobj_mmio_create(0x09000000ull, PAGE_SIZE, NULL);
-    TEST_ASSERT(k2 == NULL,
-                "kobj_mmio_create on PL011 UART PA must be rejected");
-
     // CPU-side GIC region rejection. The region differs by GIC version:
     //   - v3: the redistributor (start 0x080a0000 on QEMU virt). A create at
     //     0x08090000 + 0x20000 starts OUTSIDE it but extends INTO it -- the
@@ -278,4 +273,31 @@ void test_mmio_handle_double_unref_extincts(void) {
 void test_mmio_kernel_reservation_union(void) {
     TEST_ASSERT(kobj_mmio_test_reservation_union(),
                 "partial/transitive overlap must reserve entire union atomically");
+}
+
+// Every frame of the devices that the kernel drives is out of a driver's reach, its first
+// page and its last, and those that the kernel has no use for as well: a GICv2 with
+// virtualization has four, and the kernel uses two.
+void test_mmio_handle_kernel_holds_every_frame(void) {
+    static const char *const kinds[] = { "arm,gic-v3", "arm,gic-400", "arm,cortex-a15-gic", "arm,pl011", "arm,pl031" };
+    unsigned frames = 0, open = 0;
+    for (unsigned k = 0; k < sizeof(kinds) / sizeof(kinds[0]); k++) {
+        for (u32 node = DTB_NODE_NONE; dtb_next_compat(kinds[k], &node); ) {
+            const int n = dtb_node_regs(node);
+            for (int i = 0; i < n; i++) {
+                u64 pa, size;
+                if (dtb_node_reg(node, (u32)i, &pa, &size) != DTB_REG_OK) continue;
+                frames++;
+                const u64 pages[] = { pa & ~(u64)(PAGE_SIZE - 1), (pa + size - 1) & ~(u64)(PAGE_SIZE - 1) };
+                for (unsigned j = 0; j < 2; j++) {
+                    int err = 0;
+                    struct KObj_MMIO *const got = kobj_mmio_create(pages[j], PAGE_SIZE, &err);
+                    if (got) kobj_mmio_unref(got);
+                    open += got != NULL || err != -T_E_BUSY;
+                }
+            }
+        }
+    }
+    TEST_ASSERT(frames >= 2, "the device tree names no interrupt controller with its frames");
+    TEST_EXPECT_EQ(open, 0u, "a driver can claim a frame of a device that the kernel drives");
 }

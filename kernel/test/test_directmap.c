@@ -1,6 +1,6 @@
 // P3-Bb: kernel direct map + vmalloc tests.
 //
-// Three smoke tests:
+// Among them:
 //
 //   directmap.kva_round_trip
 //     Verify pa_to_kva ↔ kva_to_pa is a bijection over physical memory
@@ -28,6 +28,10 @@
 //   against actual MMIO. Real MMIO is mapped from gic.c and uart.c at
 //   driver-init time; that path is not exercised here because we don't
 //   want to remap PL011 mid-test.
+//
+//   directmap.scratch_page_changes_hands
+//     The page through which the direct map's tables were written before it was there:
+//     two frames written through it, one right behind the other, each have their own.
 
 #include "test.h"
 
@@ -129,77 +133,117 @@ void test_directmap_vmalloc_mmio_smoke(void) {
     kpage_free(backing);
 }
 
-void test_directmap_stays_in_blocks(void) {
-    // Nothing writes a direct-map leaf at runtime, so the buddy zone keeps the
-    // blocks build_page_tables gave it. Only the kernel's window, whose L3 tables
-    // carry the image's own permissions, is page-mapped. Anything else would be
-    // table memory and TLB reach spent for nothing.
-    paddr_t base = 0, end = 0;
-    phys_zone_bounds(&base, &end);
-    TEST_ASSERT(base != 0 && end > base,
-        "phys_zone_bounds returned an empty zone");
-
-    const paddr_t TWO_MIB = 0x200000ull;     // 2 MiB (one L2 block / one L3)
-    unsigned checked = 0, paged = 0;
-    for (paddr_t pa = base & ~(TWO_MIB - 1); pa < end; pa += TWO_MIB) {
-        u32 gib = (u32)(pa >> 30);
-        if (gib < 1 || gib > 8) continue;    // outside the direct map
-        checked++;
-        if (mmu_directmap_is_pagemapped(pa)) paged++;
-    }
-    TEST_ASSERT(checked > 0, "the sweep checked no blocks");
-    TEST_ASSERT(paged <= (1ull << KASLR_ALIGN_BITS) / TWO_MIB, "a block of the buddy zone outside the image is page-mapped");
-
-    // The query can say no: a sub-1-GiB PA is outside the direct map.
-    TEST_ASSERT(!mmu_directmap_is_pagemapped(0x10000000ull),
-        "a sub-1-GiB PA reported page-mapped (l1_directmap[0] must be invalid)");
-
-    // And it can say yes, where the image sits inside the direct map's reach.
-    paddr_t image = kaslr_kernel_pa_start();
-    if ((image >> 30) >= 1u && (image >> 30) <= 8u)
-        for (u64 at = 0; at < (1ull << KASLR_ALIGN_BITS); at += TWO_MIB)
-            TEST_ASSERT(mmu_directmap_is_pagemapped((image & ~(TWO_MIB - 1)) + at),
-                "the kernel's window is page-mapped from end to end");
+static bool translates(const void *va, bool write, u64 *par) {
+    *par = mmu_translate_for_test(va, write);
+    return (*par & 1u) == 0;
 }
 
-// The image and the direct map have tables of their own for the window, wired slice by
-// slice. A slice past the image's end is first used by whichever image grows into it, so
-// every page is asked for here: where it leads, whether it can be written, and whether
-// the two mappings say the same.
-void test_directmap_window_is_whole_in_both(void) {
+#define PAR_PA    0x0000fffffffff000ull
+#define PAR_ATTR  (0xffull << 56)
+#define PAR_KIND  (PAR_ATTR | (3ull << 7))
+#define TWO_MIB   0x200000ull
+
+static paddr_t image_end(void) {
+    return ((paddr_t)kaslr_kernel_pa_end() + PAGE_SIZE - 1) & ~(paddr_t)(PAGE_SIZE - 1);
+}
+
+// The direct map is the board's map of memory and no other address, for the CPU may read
+// ahead in what is Normal memory; and it is in blocks wherever a block says that. The
+// image's own pages are the next test's.
+void test_directmap_is_the_map(void) {
+    const struct ram_map *ram = phys_map();
+    const paddr_t image = kaslr_kernel_pa_start(), behind = image_end();
+    paddr_t base = 0, end = 0;
+    phys_zone_bounds(&base, &end);
+    TEST_ASSERT(end > base, "phys_zone_bounds returned an empty zone");
+
+    unsigned blocks = 0, edges = 0, outside = 0, paged = 0, wrong = 0, astray = 0;
+    for (paddr_t at = 0; at < end + (1ull << 30); at += TWO_MIB) {
+        const bool kernel = at < behind && image < at + TWO_MIB;
+        const bool whole = !kernel && ram_covers(ram, at, TWO_MIB) && !ram_meets_nomap(ram, at, TWO_MIB);
+        const bool nothing = !kernel && !ram_touches(ram, at, TWO_MIB);
+        if (whole) blocks++;
+        else if (nothing) outside++;
+        else edges++;
+        if (whole && mmu_directmap_is_pagemapped(at)) paged++;
+        // Of a block its ends; where the memory has an edge, every page.
+        for (u64 off = 0; off < TWO_MIB; off += whole || nothing ? TWO_MIB - PAGE_SIZE : PAGE_SIZE) {
+            const paddr_t pa = at + off;
+            u64 par;
+            if (pa >= image && pa < behind) continue;
+            const bool there = translates(pa_to_kva(pa), true, &par);
+            if (there != ram_is_mapped(ram, pa)) wrong++;
+            else if (there && ((par & PAR_PA) != pa || (par & PAR_ATTR) != PAR_ATTR)) astray++;
+        }
+    }
+    TEST_ASSERT(blocks != 0 && edges != 0 && outside != 0, "the sweep met no whole block, no edge or nothing outside");
+    TEST_EXPECT_EQ(wrong, 0u, "a page of the direct map is not what the map of memory says");
+    TEST_EXPECT_EQ(astray, 0u, "a page of the direct map leads elsewhere or is no cached memory");
+    TEST_EXPECT_EQ(paged, 0u, "2 MiB of memory with nothing special in it are mapped page by page");
+    TEST_ASSERT(mmu_directmap_is_pagemapped(image), "the kernel's image is not mapped page by page");
+}
+
+// The image has a mapping of its own and one in the direct map, from two sets of tables.
+// Over the kernel's whole window: the first has the image and nothing else in it, says for
+// every page where it leads and whether it can be written, and the second says the same.
+void test_directmap_image_is_alike_in_both(void) {
     const u64 window = 1ull << KASLR_ALIGN_BITS, slide = kaslr_get_offset();
-    const u64 in_block = 0x200000ull - 1u;
-    const u64 par_pa = 0x0000fffffffff000ull, par_kind = (0xffull << 56) | (3ull << 7);
     const u64 text = (u64)(uintptr_t)_kernel_start, ro_end = (u64)(uintptr_t)_rodata_end;
-    const u64 va0 = text & ~in_block;
-    const paddr_t pa0 = kaslr_kernel_pa_start() & ~(paddr_t)in_block;
-    const bool direct = (pa0 >> 30) >= 1u && (pa0 >> 30) <= 8u;
+    const u64 va0 = text & ~(TWO_MIB - 1u);
+    const paddr_t pa0 = kaslr_kernel_pa_start() & ~(paddr_t)(TWO_MIB - 1u);
+    const u64 behind = text + (image_end() - kaslr_kernel_pa_start());
 
     TEST_ASSERT(slide != 0 && (slide & (window - 1u)) == 0, "the kernel's base is not a step of the slide");
-    unsigned there = 0, holes = 0, astray = 0, loose = 0, apart = 0;
+    unsigned there = 0, holes = 0, more = 0, astray = 0, loose = 0, apart = 0;
     for (u64 at = 0; at < window; at += PAGE_SIZE) {
         const u64 va = va0 + at;
-        const u64 rd = mmu_translate_for_test((const void *)(uintptr_t)va, false);
-        const bool wr = (mmu_translate_for_test((const void *)(uintptr_t)va, true) & 1u) == 0;
-        if (rd & 1u) {
-            if (va >= text) holes++;
+        u64 rd, ard, unused;
+        const bool r = translates((const void *)(uintptr_t)va, false, &rd);
+        const bool w = translates((const void *)(uintptr_t)va, true, &unused);
+        if (va < text || va >= behind) {
+            more += r;
+            continue;
+        }
+        if (!r) {
+            holes++;
         } else {
             there++;
-            if ((rd & par_pa) != pa0 + at) astray++;
-            if (wr != (va >= ro_end)) loose++;
+            if ((rd & PAR_PA) != pa0 + at) astray++;
+            if (w != (va >= ro_end)) loose++;
         }
-        if (!direct) continue;
         const void *alias = pa_to_kva(pa0 + at);
-        const u64 ard = mmu_translate_for_test(alias, false);
-        const bool awr = (mmu_translate_for_test(alias, true) & 1u) == 0;
-        if ((rd & 1u) != (ard & 1u) || wr != awr) apart++;
-        else if (!(rd & 1u) && ((rd ^ ard) & (par_pa | par_kind)) != 0) apart++;
+        const bool ar = translates(alias, false, &ard), aw = translates(alias, true, &unused);
+        if (r != ar || w != aw || (r && ((rd ^ ard) & (PAR_PA | PAR_KIND)) != 0)) apart++;
     }
     TEST_EXPECT_EQ(astray, 0u, "a page of the kernel's window leads to another page");
     TEST_EXPECT_EQ(loose, 0u, "a page of the kernel's window can be written and must not be, or the reverse");
-    TEST_EXPECT_EQ(apart, 0u, "the image's mapping and the direct map differ over the kernel's window");
+    TEST_EXPECT_EQ(apart, 0u, "the image's mapping and the direct map differ over the image");
+    TEST_EXPECT_EQ(more, 0u, "a page beside the image is in the image's mapping");
     // The guards: the boot stack's, one for each other CPU's boot stack and for cpu0's idle stack,
     // and one for each overflow stack.
-    TEST_EXPECT_EQ(holes, 1u + (DTB_MAX_CPUS - 1u) + 1u + DTB_MAX_CPUS, "a page of the kernel's window is missing, or a guard is there");
-    TEST_EXPECT_EQ(there + holes, (unsigned)((va0 + window - text) / PAGE_SIZE), "a page in front of the image is mapped");
+    TEST_EXPECT_EQ(holes, 1u + (DTB_MAX_CPUS - 1u) + 1u + DTB_MAX_CPUS, "a page of the image is missing, or a guard is there");
+    TEST_EXPECT_EQ(there + holes, (unsigned)((behind - text) / PAGE_SIZE), "the image is longer than the kernel's window");
+}
+
+// The boot CPU writes the direct map's tables through one page of the vmalloc range that
+// leads to one frame after the other. A translation kept from the frame before would put
+// the next table over it.
+void test_directmap_scratch_page_changes_hands(void) {
+    enum { FRAMES = 3 };
+    u64 *kva[FRAMES];
+    paddr_t pa[FRAMES];
+    for (u32 i = 0; i < FRAMES; i++) {
+        kva[i] = kpage_alloc(KP_ZERO);
+        TEST_ASSERT(kva[i] != NULL, "kpage_alloc failed");
+        pa[i] = kva_to_pa(kva[i]);
+    }
+    const void *const scratch = mmu_scratch_fill_for_test(pa, FRAMES);
+    unsigned wrong = 0;
+    for (u32 i = 0; i < FRAMES; i++)
+        for (u32 j = 0; j < PAGE_SIZE / sizeof(u64); j++) wrong += kva[i][j] != pa[i] + j;
+    u64 par;
+    const bool left = translates(scratch, false, &par);
+    for (u32 i = 0; i < FRAMES; i++) kpage_free(kva[i]);
+    TEST_EXPECT_EQ(wrong, 0u, "a frame has not what was written to it through the scratch page");
+    TEST_ASSERT(!left, "the scratch page still leads somewhere");
 }
