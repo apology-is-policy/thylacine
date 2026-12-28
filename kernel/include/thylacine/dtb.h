@@ -4,7 +4,7 @@
 // reads the DTB QEMU loaded into RAM and lets the kernel ask:
 //
 //   - dtb_init(base)             validate magic + cache header
-//   - dtb_memory_reg(i, ...)     the banks of memory
+//   - dtb_next_memory(&m)        the banks of memory
 //   - dtb_get_compat_reg(...)    find first node matching compatible
 //                                string; return its first reg range
 //   - dtb_get_chosen_kaslr_seed  extract /chosen/kaslr-seed (P1-C)
@@ -124,23 +124,30 @@ enum dtb_state {
 enum dtb_state dtb_node_state(u32 node);
 bool dtb_node_enabled(u32 node);        // it is on
 
-// The idx-th bank of memory, over all nodes with device_type "memory" at the root and all
-// their tuples, empty ones passed over. *ours: the node is on. The RAM of one that is not
-// is somebody else's, and still no place for a device.
-enum dtb_reg dtb_memory_reg(u32 idx, u64 *pa, u64 *size, bool *ours);
+// The banks of memory, one by one, over all nodes with device_type "memory" at the root and
+// all their tuples, empty ones passed over: start with .node = DTB_NODE_NONE and hand the
+// same record back. NONE is the end; after BAD there is no next.
+struct dtb_memory {
+    u32 node;
+    u64 pa, size;
+    bool ours;          // the node is on. The RAM of one that is not is somebody else's,
+                        // and still no place for a device
+    u32 at, tuple;      // the reader's own
+};
+enum dtb_reg dtb_next_memory(struct dtb_memory *m);
 
-// The idx-th entry of the header's table of reserved memory.
-enum dtb_reg dtb_memreserve(u32 idx, u64 *pa, u64 *size);
+// The header's table of reserved memory, entry by entry. Start with 0; NONE is the end.
+enum dtb_reg dtb_next_memreserve(u32 *next, u64 *pa, u64 *size);
 
-// The children of /reserved-memory that are not off, one by one: start with .node =
-// DTB_NODE_NONE and hand the same record back. One without registers
-// (dtb_node_regs == 0) names no place: it asks a system to find one.
+// The children of /reserved-memory that are not off, in the same way. One without
+// registers (dtb_node_regs == 0) names no place: it asks a system to find one.
 struct dtb_reserved {
     u32 node;
     const char *name;
     bool placed;        // it has a `reg`, whether or not that can be read
     bool nomap;
     bool reusable;
+    u32 parent, top, at;    // the reader's own
 };
 bool dtb_next_reserved(struct dtb_reserved *r);
 

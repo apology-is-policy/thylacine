@@ -93,17 +93,25 @@ knows or two of them. What we use has to be on. What keeps us away from somethin
 only when it is off. Until 2026-12-28 there were two answers, and a child of
 `/reserved-memory` with `status` twice was memory to give out.
 
-**Memory, and what firmware keeps of it.** `dtb_memory_reg` numbers the banks: all
+**Memory, and what firmware keeps of it.** `dtb_next_memory` gives the banks one by one: all
 tuples of all nodes at the root with `device_type` "memory", the empty ones
 passed over, and says of each whether its node is on. The RAM of one that is not is
 somebody else's (QEMU shows the secure world's so), and still no place for a device. One that contradicts itself ends the list with `BAD`, not with a
-shorter list. `dtb_memreserve` reads the header's table, `dtb_next_reserved` the
+shorter list. `dtb_next_memreserve` reads the header's table, `dtb_next_reserved` the
 children of every `/reserved-memory` that are not off; one without registers asks for room somewhere
 and names no place; `placed` tells it from one whose registers cannot be read.
 `dtb_next_release` gives the words that start the CPUs which wait in firmware's code, of
 disabled CPUs too. `dtb_chosen_initrd` gives the place of the initial file system: two
 addresses of one or two cells, both in one `/chosen` and once, or `BAD`; half a pair is not
 "no file system". [[sub-kernel-mm-phys]] makes the map of memory from all of this.
+
+**What a walk costs.** The map of memory is made with the MMU off, where every word is an
+access to the memory itself. A lookup by number starts at the front each time, and the first
+form of these readers did so: a vendor's tree of 2,547 tokens was gone over some fifteen times
+(counted by Astra, 2026-12-28). So each of the three lists above keeps its place in the record that
+is handed back, `node_prop` ends at the node's first child, and a bank is read with the root as
+its known parent. `dtb_node_parent` still walks from the front: no loop over nodes may ask it
+more than once for each.
 
 **The walker is a token loop**, and nearly all lookups go through two functions
 above it: `dtb_next_node` gives the nodes in the tree's order, and `node_prop` one

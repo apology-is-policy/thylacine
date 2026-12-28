@@ -74,21 +74,22 @@ static int show(size_t shift, const char *in, const char *to, char **kinds) {
     fprintf(out, "health %d\n", dtb_health());
     if (sound != (dtb_health() == DTB_SOUND) || sound != dtb_is_ready()) return 5;
     u64 a = 0, b = 0;
-    bool ours;
+    struct dtb_memory m = { .node = DTB_NODE_NONE };
+    u32 next = 0;
     if (!sound) {
         u32 node = DTB_NODE_NONE;
         struct dtb_reserved r = { .node = DTB_NODE_NONE };
-        const bool silent = !dtb_next_node(&node) && !dtb_next_reserved(&r) && dtb_memory_reg(0, &a, &b, &ours) != DTB_REG_OK &&
-                            dtb_memreserve(0, &a, &b) != DTB_REG_OK && dtb_chosen_initrd(&a, &b) != DTB_REG_OK;
+        const bool silent = !dtb_next_node(&node) && !dtb_next_reserved(&r) && dtb_next_memory(&m) != DTB_REG_OK &&
+                            dtb_next_memreserve(&next, &a, &b) != DTB_REG_OK && dtb_chosen_initrd(&a, &b) != DTB_REG_OK;
         return fclose(out) != 0 ? 2 : silent ? 0 : 5;
     }
     enum dtb_reg r = DTB_REG_OK;
-    for (u32 i = 0; r == DTB_REG_OK && (r = dtb_memory_reg(i, &a, &b, &ours)) != DTB_REG_NONE; i++) {
-        fprintf(out, r == DTB_REG_BAD || ours ? "bank" : "away");
-        say(out, r, a, b);
+    while (r == DTB_REG_OK && (r = dtb_next_memory(&m)) != DTB_REG_NONE) {
+        fprintf(out, r == DTB_REG_BAD || m.ours ? "bank" : "away");
+        say(out, r, m.pa, m.size);
         fprintf(out, "\n");
     }
-    for (u32 i = 0; (r = dtb_memreserve(i, &a, &b)) != DTB_REG_NONE; i++) {
+    while ((r = dtb_next_memreserve(&next, &a, &b)) != DTB_REG_NONE) {
         fprintf(out, "hold");
         say(out, r, a, b);
         fprintf(out, "\n");

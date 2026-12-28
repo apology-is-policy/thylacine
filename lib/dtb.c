@@ -424,15 +424,17 @@ static u32 prop_be32(const u8 *p) {
 // Tri-state: absent=0, present=1, malformed/duplicate=-1. Optional
 // properties must not turn malformed firmware into a default value.
 static int node_prop(u32 node, const char *name, const u8 **data, u32 *len) {
-    u32 cursor = 0;
-    struct dtb_node_entry e;
+    const char *own, *prop = NULL; u32 ownlen;
+    if (!dtb_node_at(node, &own, &ownlen)) return 0;
+    const u8 *p = NULL; u32 n = 0;
     bool found = false;
-    // A node's properties come before its children (tree_is_whole).
-    while (dtb_node_iter(node, &cursor, &e) && !e.is_node) {
-        if (k_streq(e.name, name)) {
-            if (found) return -1; // duplicate property is not absence
-            *data = e.data; *len = e.datalen; found = true;
-        }
+    // A node's properties come before its children (tree_is_whole), so nothing below it
+    // is walked: before the MMU is on, every word costs an access to the memory itself.
+    struct fdt_walker w = { (const u8 *)own + align4(ownlen + 1u), dtb_struct_base() + g_dtb.size_struct, 0 };
+    while (walker_next(&w, NULL, &prop, &p, &n) == FDT_PROP) {
+        if (!k_streq(prop, name)) continue;
+        if (found) return -1; // duplicate property is not absence
+        *data = p; *len = n; found = true;
     }
     return found;
 }
@@ -504,12 +506,12 @@ static bool range_holds(u64 a, u64 n) {
     return a <= ~0ull - n;
 }
 
-static int reg_tuples(u32 node, u32 *bus, u32 *ac, u32 *sc, const u8 **reg) {
+// `bus` is the node's parent, here and in reg_on.
+static int reg_tuples(u32 node, u32 bus, u32 *ac, u32 *sc, const u8 **reg) {
     u32 len; bool usable;
-    if (!g_dtb.ready || !dtb_node_parent(node, bus) || node == *bus) return 0;
     int present = node_prop(node, "reg", reg, &len);
     if (present == 0) return 0;
-    if (present < 0 || !bus_widths(*bus, ac, sc, &usable)) return -1;
+    if (present < 0 || !bus_widths(bus, ac, sc, &usable)) return -1;
     if (!usable) return 0;
     const u32 tuple = (*ac + *sc) * 4;
     return len % tuple == 0 ? (int)(len / tuple) : -1;
@@ -517,13 +519,12 @@ static int reg_tuples(u32 node, u32 *bus, u32 *ac, u32 *sc, const u8 **reg) {
 
 int dtb_node_regs(u32 node) {
     u32 bus, ac, sc; const u8 *reg;
-    return reg_tuples(node, &bus, &ac, &sc, &reg);
+    return dtb_node_parent(node, &bus) && node != bus ? reg_tuples(node, bus, &ac, &sc, &reg) : 0;
 }
 
-enum dtb_reg dtb_node_reg(u32 node, u32 idx, u64 *pa, u64 *size) {
-    u32 bus, ac, sc, len; const u8 *p;
-    if (!pa || !size) return DTB_REG_BAD;
-    const int tuples = reg_tuples(node, &bus, &ac, &sc, &p);
+static enum dtb_reg reg_on(u32 node, u32 bus, u32 idx, u64 *pa, u64 *size) {
+    u32 ac, sc, len; const u8 *p;
+    const int tuples = reg_tuples(node, bus, &ac, &sc, &p);
     if (tuples < 0) return DTB_REG_BAD;
     if (idx >= (u32)tuples) return DTB_REG_NONE;
     p += (size_t)idx * (ac + sc) * 4;
@@ -566,6 +567,12 @@ enum dtb_reg dtb_node_reg(u32 node, u32 idx, u64 *pa, u64 *size) {
     *pa = addr;
     *size = bytes;
     return DTB_REG_OK;
+}
+
+enum dtb_reg dtb_node_reg(u32 node, u32 idx, u64 *pa, u64 *size) {
+    u32 bus;
+    if (!pa || !size) return DTB_REG_BAD;
+    return dtb_node_parent(node, &bus) && node != bus ? reg_on(node, bus, idx, pa, size) : DTB_REG_NONE;
 }
 
 bool dtb_next_node(u32 *node) {
@@ -632,58 +639,52 @@ bool dtb_has_compat(const char *compat) {
 // What memory there is, and what firmware keeps of it.
 // ---------------------------------------------------------------------------
 
-enum dtb_reg dtb_memory_reg(u32 idx, u64 *pa, u64 *size, bool *ours) {
-    if (!g_dtb.ready || !pa || !size || !ours) return DTB_REG_BAD;
-    u32 cursor = 0;
-    struct dtb_node_entry e;
-    while (dtb_node_iter(DTB_NODE_ROOT, &cursor, &e)) {
-        const u8 *type; u32 len;
-        if (!e.is_node) continue;
-        const int typed = node_prop(e.off, "device_type", &type, &len);
-        if (typed < 0) return DTB_REG_BAD;
-        if (!typed || len != sizeof("memory") || !k_streq((const char *)type, "memory")) continue;
-        const int tuples = dtb_node_regs(e.off);
-        if (tuples < 0) return DTB_REG_BAD;
-        for (int i = 0; i < tuples; i++) {
-            u64 a, n;
-            const enum dtb_reg r = dtb_node_reg(e.off, (u32)i, &a, &n);
-            if (r == DTB_REG_BAD) return r;
-            if (r == DTB_REG_NONE || idx-- != 0) continue;
-            *pa = a;
-            *size = n;
-            *ours = dtb_node_enabled(e.off);
-            return DTB_REG_OK;
+enum dtb_reg dtb_next_memory(struct dtb_memory *m) {
+    if (!g_dtb.ready || !m) return DTB_REG_BAD;
+    for (;;) {
+        if (m->node != DTB_NODE_NONE) {
+            u32 ac, sc; const u8 *reg;
+            const int tuples = reg_tuples(m->node, DTB_NODE_ROOT, &ac, &sc, &reg);
+            if (tuples < 0) return DTB_REG_BAD;
+            while (m->tuple < (u32)tuples) {
+                const enum dtb_reg r = reg_on(m->node, DTB_NODE_ROOT, m->tuple++, &m->pa, &m->size);
+                if (r != DTB_REG_NONE) return r;
+            }
         }
+        struct dtb_node_entry e;
+        const u8 *type; u32 len;
+        int typed;
+        do {
+            if (!dtb_node_iter(DTB_NODE_ROOT, &m->at, &e)) return DTB_REG_NONE;
+            typed = e.is_node ? node_prop(e.off, "device_type", &type, &len) : 0;
+            if (typed < 0) return DTB_REG_BAD;
+        } while (!typed || !prop_says(type, len, "memory"));
+        m->node = e.off;
+        m->tuple = 0;
+        m->ours = dtb_node_enabled(e.off);
     }
-    return DTB_REG_NONE;
 }
 
-enum dtb_reg dtb_memreserve(u32 idx, u64 *pa, u64 *size) {
-    if (!g_dtb.ready || !pa || !size) return DTB_REG_BAD;
+enum dtb_reg dtb_next_memreserve(u32 *next, u64 *pa, u64 *size) {
+    if (!g_dtb.ready || !next || !pa || !size) return DTB_REG_BAD;
     // reserves_end has shown that the entry of zeros comes before the blob ends.
-    for (const u8 *e = dtb_blob() + g_dtb.off_reserve; ; e += 16) {
-        const u64 a = prop_cells(e, 2), n = prop_cells(e + 8, 2);
-        if (a == 0 && n == 0) return DTB_REG_NONE;
-        if (n == 0) continue;
-        if (!range_holds(a, n)) return DTB_REG_BAD;
-        if (idx-- != 0) continue;
-        *pa = a;
-        *size = n;
-        return DTB_REG_OK;
+    for (;;) {
+        const u8 *e = dtb_blob() + g_dtb.off_reserve + *next * 16u;
+        *pa = prop_cells(e, 2);
+        *size = prop_cells(e + 8, 2);
+        if (*pa == 0 && *size == 0) return DTB_REG_NONE;
+        (*next)++;
+        if (*size != 0) return range_holds(*pa, *size) ? DTB_REG_OK : DTB_REG_BAD;
     }
 }
 
 bool dtb_next_reserved(struct dtb_reserved *r) {
     if (!g_dtb.ready || !r) return false;
-    struct dtb_node_entry top, e;
-    // Every node of that name counts: a second one passed over would be memory
-    // that firmware keeps and we give out.
-    for (u32 at = 0; dtb_node_iter(DTB_NODE_ROOT, &at, &top); ) {
-        if (!top.is_node || !k_streq(top.name, "reserved-memory")) continue;
-        for (u32 cursor = 0; dtb_node_iter(top.off, &cursor, &e); ) {
+    struct dtb_node_entry e;
+    for (;;) {
+        while (r->parent != DTB_NODE_ROOT && dtb_node_iter(r->parent, &r->at, &e)) {
             const u8 *p; u32 len;
-            if (!e.is_node || (r->node != DTB_NODE_NONE && e.off <= r->node)) continue;
-            if (dtb_node_state(e.off) == DTB_STATE_OFF) continue;
+            if (!e.is_node || dtb_node_state(e.off) == DTB_STATE_OFF) continue;
             r->node     = e.off;
             r->name     = e.name;
             r->placed   = node_prop(e.off, "reg", &p, &len) != 0;
@@ -692,8 +693,14 @@ bool dtb_next_reserved(struct dtb_reserved *r) {
             r->reusable = node_prop(e.off, "reusable", &p, &len) != 0;
             return true;
         }
+        // Every node of that name counts: a second one passed over would be memory
+        // that firmware keeps and we give out.
+        do {
+            if (!dtb_node_iter(DTB_NODE_ROOT, &r->top, &e)) return false;
+        } while (!e.is_node || !k_streq(e.name, "reserved-memory"));
+        r->parent = e.off;
+        r->at = 0;
     }
-    return false;
 }
 
 enum dtb_reg dtb_next_release(u32 *node, u64 *pa) {

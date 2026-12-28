@@ -22,14 +22,11 @@ static const char TOO_MANY[] = "finds no place in the map of memory";
 
 static bool add_banks(struct ram_map *m, struct ram_fault *f) {
     static const char who[] = "a bank of memory";
-    for (u32 i = 0;; i++) {
-        u64 pa = 0, size = 0;
-        bool ours = false;
-        const enum dtb_reg r = dtb_memory_reg(i, &pa, &size, &ours);
-        if (r == DTB_REG_NONE) break;
-        if (r == DTB_REG_BAD) return wrong(f, who, CONTRADICTS, i, 0);
-        if (!(ours ? ram_add_bank(m, pa, size) : ram_hold(m, pa, size, true)))
-            return wrong(f, who, TOO_MANY, pa, size);
+    struct dtb_memory b = { .node = DTB_NODE_NONE };
+    for (enum dtb_reg r; (r = dtb_next_memory(&b)) != DTB_REG_NONE; ) {
+        if (r == DTB_REG_BAD) return wrong(f, who, CONTRADICTS, 0, 0);
+        if (!(b.ours ? ram_add_bank(m, b.pa, b.size) : ram_hold(m, b.pa, b.size, true)))
+            return wrong(f, who, TOO_MANY, b.pa, b.size);
     }
     return m->banks.n != 0 || wrong(f, "the memory", "is not in the device tree", 0, 0);
 }
@@ -47,10 +44,10 @@ static bool meet(struct ram_range a, struct ram_range b) {
 static bool hold_firmwares(struct ram_map *m, const struct loaded *l, u32 n, struct ram_fault *f) {
     static const char table[] = "an entry of the table of reserved memory";
     u64 pa = 0, size = 0;
-    for (u32 i = 0;; i++) {
-        const enum dtb_reg r = dtb_memreserve(i, &pa, &size);
+    for (u32 next = 0;;) {
+        const enum dtb_reg r = dtb_next_memreserve(&next, &pa, &size);
         if (r == DTB_REG_NONE) break;
-        if (r == DTB_REG_BAD) return wrong(f, table, CONTRADICTS, i, 0);
+        if (r == DTB_REG_BAD) return wrong(f, table, CONTRADICTS, pa, size);
         if (!ram_hold(m, pa, size, false)) return wrong(f, table, TOO_MANY, pa, size);
     }
     for (struct dtb_reserved r = { .node = DTB_NODE_NONE }; dtb_next_reserved(&r); ) {
