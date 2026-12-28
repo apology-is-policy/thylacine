@@ -87,7 +87,9 @@ lc_expect "clipboard-probe: own TILES" "a program copies and pastes in its own t
 lc_expect "clipboard-probe: own PASS" "its registration ended with its last tile"
 after 500
 type "kaua-term-probe --clipboard own-storm\n"
+set merged 0
 lc_within 60 {
+    -re {tapestryd: ordered stream: (\d+) records merged[\r\n]} { set merged $expect_out(1,string); exp_continue }
     -ex "clipboard-probe: own-storm PASS" {}
     -re {EXTINCTION:|clipboard-probe: FAIL own-(?:storm|flap)[^\r\n]*[\r\n]|login: session ended[^\r\n]*[\r\n]} {
         if {$expect_out(0,string) eq "EXTINCTION:"} { lc_extinction_fail "the focus goes to and fro" }
@@ -96,7 +98,8 @@ lc_within 60 {
     timeout { lc_fail "no end of the focus going to and fro" }
     eof { lc_fail "EOF: the focus goes to and fro" }
 }
-lc_pass "the focus goes to and fro faster than it can be told, and the session and a registration stand it"
+if {$merged < 64} { lc_fail "the storm was no faster than the session reads: $merged records merged" }
+lc_pass "the focus goes to and fro faster than it can be told ($merged records merged), and the session and a registration stand it"
 after 500
 type "kaua-term-probe --clipboard copy\n"
 lc_expect "clipboard-probe: copy PASS" "the value for the hold"

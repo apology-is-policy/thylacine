@@ -287,8 +287,17 @@ impl Handler for Reply<'_> {
                 },
             )
         };
+        if let Some(a) = self.protocol.application.as_mut() {
+            let place = *self.charged || a.holder().is_none_or(|h| self.pool.place(h).is_ok());
+            a.may_register(place);
+        }
         let result = self.protocol.dispatch_with(frame, hdr, self.out, &routes, budget,
             self.diag, self.app_context.as_mut(), input_capacity);
+        if *self.charged && self.protocol.class == Class::Control
+            && self.protocol.application.as_ref().is_some_and(|a| a.unregistered()) {
+            self.pool.demote_control(self.id, libthyla_rs::time::monotonic_ns()).map_err(|_| ())?;
+            *self.charged = false;
+        }
         if !*self.charged && self.protocol.class == Class::Media {
             self.pool.promote_media(self.id, libthyla_rs::time::monotonic_ns()).map_err(|_| ())?;
             *self.charged = true;

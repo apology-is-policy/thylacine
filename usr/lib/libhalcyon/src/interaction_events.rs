@@ -216,6 +216,7 @@ pub const CAPACITY: usize = 2 * (BINDINGS * (1 + STATES + 1) + 1) + 2;
 pub struct Journal {
     entries: VecDeque<Body>,
     next: u64,
+    merged: u64,
     failed: bool,
 }
 impl Journal {
@@ -230,6 +231,7 @@ impl Journal {
         Some(Self {
             entries,
             next: 1,
+            merged: 0,
             failed: false,
         })
     }
@@ -240,6 +242,10 @@ impl Journal {
     pub fn failed(&self) -> bool {
         self.failed
     }
+    /// Records that nobody will read, for others stand for them.
+    pub fn merged(&self) -> u64 {
+        self.merged
+    }
     pub fn push(&mut self, body: Body) -> Result<(), ()> {
         if self.failed {
             return Err(());
@@ -249,7 +255,10 @@ impl Journal {
             self.poison();
             return Err(());
         }
-        if !self.adds(body) {
+        let before = self.entries.len();
+        let adds = self.adds(body);
+        self.merged += (before - self.entries.len()) as u64 + !adds as u64;
+        if !adds {
             return Ok(());
         }
         if self.entries.len() == CAPACITY {

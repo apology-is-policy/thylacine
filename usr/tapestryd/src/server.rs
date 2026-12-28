@@ -8836,7 +8836,7 @@ impl Comp {
                             .map_or(false, |p| p.visible && !p.rect.is_empty())
                 });
                 if let Some((slot, id)) = rescue {
-                    self.layout.focus(slot);
+                    self.refocus(slot);
                     say!("tapestryd: focus rescued from a dormant leaf to pane {}", id);
                 }
             }
@@ -8904,11 +8904,11 @@ impl Comp {
                     .filter(|s| principal_is_session(s.owner_principal))
                     .map(|_| v.0)
             }) {
-                self.layout.focus(slot);
+                self.refocus(slot);
             } else if let Some(slot) = self.layout.first_unbackgrounded_leaf(self.layout.root()) {
                 // No session tile shows here: the empty pane the session can
                 // fill takes the keys, never the renderer nobody can see.
-                self.layout.focus(slot);
+                self.refocus(slot);
             }
         }
         let active_vis: Vec<(usize, usize, Rect)> = vis

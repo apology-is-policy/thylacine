@@ -42,6 +42,8 @@ pub struct Application {
     pending: Option<Pending>,
     last_fid: u64,
     door: Option<Door>,
+    /// Whether a registration would find a place in the service (`servicepool`).
+    place: bool,
 }
 const _: () = assert!(core::mem::size_of::<Application>() <= 4 * 1024);
 impl Application {
@@ -51,7 +53,7 @@ impl Application {
             return Err(Failure::Denied);
         }
         Ok(Self { session, peer, scope: None, fids: core::array::from_fn(|_| None),
-            pending: None, last_fid: 0, door: None })
+            pending: None, last_fid: 0, door: None, place: true })
     }
     fn peer(&self, fresh: Peer) -> Result<(), Failure> {
         if fresh != self.peer || !fresh.alive { Err(Failure::Gone) } else { Ok(()) }
@@ -85,6 +87,10 @@ impl Application {
             Door::Own => self.peer.stripes | OWNER,
         })
     }
+    /// Said before each frame by whoever counts the connections.
+    pub fn may_register(&mut self, place: bool) { self.place = place; }
+    /// Its registration has ended and no other is under way.
+    pub fn unregistered(&self) -> bool { self.scope.is_none() && self.pending.is_none() }
     pub fn valid(&self, owner: &Interaction) -> bool {
         self.scope.is_none_or(|scope| owner.registered(self.peer, scope))
     }
@@ -113,8 +119,10 @@ impl Application {
         // A second request may complete synchronously (including Cancel), but
         // never takes the first one's single asynchronous reply slot.
         let mut retired = None;
-        let result = dispatch(self.session, &mut self.scope, self.pending.is_some(), door,
-            fresh, target, request, owner, bindings, desired, now, &mut retired);
+        // Refused here, and not by a hang-up once the compositor has taken it.
+        let result = if !self.place && matches!(request, Request::Bind { .. }) { Err(Failure::Busy) }
+            else { dispatch(self.session, &mut self.scope, self.pending.is_some(), door,
+                fresh, target, request, owner, bindings, desired, now, &mut retired) };
         match result {
             Ok(Action::Pending(request)) => {
                 self.pending = Some(Pending { ticket, request, target });
@@ -524,6 +532,15 @@ mod tests {
         let Door::Pane(route) = h.route else { panic!() };
         assert_eq!(h.app.holder(), Some(route.incarnation));
         assert_ne!(h.app.holder(), own.holder());
+        // Without a place in the service it is told so, and nothing is asked of the compositor.
+        own.may_register(false);
+        let bind = Request::Bind { session: 3, context: 4, epoch: 5 }.encode(1).unwrap();
+        let sent = own.write(1, peer, 0, &bind, MAX_RECORD, &mut h.owner, &h.bindings, &h.desired, 0);
+        assert_eq!((sent, own.unregistered()), (Ok(WriteResult::Answered), true));
+        assert_eq!(own.response(1, peer, &mut h.owner, 0).err(), Some(Failure::Busy));
+        assert_eq!(h.owner.busy(), false, "the compositor was asked all the same");
+        let mut own = Application::new(3, peer).unwrap();
+        own.open(1, Door::Own).unwrap(); own.open(2, Door::Own).unwrap();
         core::mem::swap(&mut h.app, &mut own); h.peer = peer;
         let sent = h.send(1, 1, Request::Bind { session: 3, context: 4, epoch: 5 });
         assert_ne!(sent, WriteResult::Answered, "refused");

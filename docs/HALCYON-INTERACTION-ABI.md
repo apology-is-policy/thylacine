@@ -96,7 +96,9 @@ connection-wide accounting and application admission remain broker obligations.
 speaks HIN1 unchanged: Hello, BindController with the application's context and
 epoch, then the clipboard and mode operations. BindController answers Denied
 while the peer has no tile, and Busy while another connection of the same process
-is registered. The locator's own form is `/srv/<service>/own/interaction`.
+is registered or the service has no place for one more. A place lasts as long as
+the registration: a connection that ends its own and makes no other within two
+seconds is closed. The locator's own form is `/srv/<service>/own/interaction`.
 
 Between Halcyon and Tapestry this takes one more HIA1 operation (the record is
 described in HALCYON-INTERACTION-PTY-ABI.md, "Ordered compositor control

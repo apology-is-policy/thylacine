@@ -41,6 +41,8 @@ server = (ROOT/'usr/tapestryd/src/server.rs').read_text()
 # The one place that every change of the layout comes by; what follows it can return early.
 after = server[server.index('    fn reconcile(&mut self) {\n'):].split('\n')[1]
 assert after.strip() == 'self.interaction_sweep();', 'the focus is not followed where the layout changes'
+body = server[server.index('    fn reconcile(&mut self) {\n'):]; body = body[:body.index('\n    }\n')]
+assert 'self.refocus(' in body and 'self.layout.focus(' not in body, 'reconcile moves the focus and tells nobody'
 a = server.index('    pub fn next_conn_id(')
 b = server.index('\n    }',a)+6
 method = server[a:b]

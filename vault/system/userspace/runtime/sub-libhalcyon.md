@@ -89,7 +89,8 @@ FocusLost, the last foreground epoch, the end), never across a Decision, and
 `CAPACITY` is derived from what that can leave, so no program can fill it; the room is
 reserved whole in `Journal::new`. `pop` gives the numbers. That a reader ends the same
 is shown by `a_merged_journal_tells_a_reader_no_less` in halcyond's interaction owner,
-which hears the same happenings merged and one by one. See
+which hears the same happenings merged and one by one, its terminals' hosts
+(`hostbindings`) beside it. `merged` counts what was spared. See
 HALCYON-INTERACTION-ORDERED for the field table and limits.
 
 ## Seat control core (October 2)

@@ -224,13 +224,15 @@ pub fn test(mode: &str) -> Result<()> {
         return Err("a copy outlived the loss of the focus");
     }
     reads(&mut own, "the copy before that one")?;
-    // One connection a process, also when it is not registered at the moment.
+    // The place lasts as long as the registration: a connection that has ended its own and
+    // stays open keeps nobody out, and goes.
     own.call(Request::Unbind { scope: own.scope })?;
-    if matches!(asked(), Ok((_, 0))) {
-        return Err("two connections of one program");
-    }
-    drop(own);
+    let mut earlier = own;
     let mut own = again()?;
+    if earlier.call(Request::Hello).is_ok() {
+        return Err("a connection without a registration stays");
+    }
+    drop(earlier);
     reads(&mut own, "registered again")?;
     t_putstr("clipboard-probe: own TILES\n");
     // One tile closes, the registration stays; with the other it ends, unasked.

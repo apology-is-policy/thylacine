@@ -824,7 +824,24 @@ mod tests {
     /// happenings leave a reader the same.
     #[test]
     fn a_merged_journal_tells_a_reader_no_less() {
+        use crate::{hostbindings::{Bindings, Desired, Host}, paneroute::Routes};
         use libhalcyon::interaction_events::{Body, Journal};
+        // The reader is two: this owner, and the terminals' hosts beside it.
+        let mut routes = Routes::empty();
+        assert!(routes.insert(123, 2));
+        let route = *routes.get(&123).unwrap();
+        let mut desired = Desired::empty();
+        assert!(desired.announce(&routes, Host { route, pid: 11, binding: 4 }));
+        let hosts = || {
+            let (mut b, mut i) = (Bindings::new(), owner());
+            let action = b.plan(&desired, Some(2)).unwrap();
+            let key = RouteKey { leaf: 2, incarnation: route.incarnation };
+            let q = i.control(Op::Bind, key, 11, 4, 0).unwrap();
+            assert!(b.started(action, q, 2));
+            b.terminal_state(2, 4, 5);
+            assert!(b.complete(q, Ok(())));
+            b
+        };
         let mut seed = 1u64;
         let mut some = |n: u64| {
             seed ^= seed << 13;
@@ -849,10 +866,18 @@ mod tests {
                 };
                 (i, q, [t, o], s, staged, bound.binding)
             };
-            let hear = |i: &mut Interaction, q: Option<Request>, body: Body| match body {
+            let hear = |i: &mut Interaction, b: &mut Bindings, q: Option<Request>, body: Body| match body {
                 Body::Decision { result, .. } => i.complete(q.unwrap(), Some(peer()), Ok(result.unwrap()), 0),
-                body => i.observe(body).unwrap().map(Completion::Clipboard),
+                body => {
+                    match body {
+                        Body::Retired { leaf, binding } => b.retired(leaf, binding),
+                        Body::Terminal { leaf, binding, foreground, .. } => b.terminal_state(leaf, binding, foreground),
+                        _ => {}
+                    }
+                    i.observe(body).unwrap().map(Completion::Clipboard)
+                }
             };
+            let (mut told_hosts, mut merged_hosts) = (hosts(), hosts());
             let (mut told, q, scopes, s, staged, own) = start();
             let mut merged = start().0;
             let mut journal = Journal::new(1).unwrap();
@@ -863,7 +888,7 @@ mod tests {
             for k in 0..=count {
                 if let Some(q) = q.filter(|_| k == decided.min(count)) {
                     let body = Body::decision(q, Ok(receipt(q, epoch)));
-                    of_told.extend(hear(&mut told, Some(q), body));
+                    of_told.extend(hear(&mut told, &mut told_hosts, Some(q), body));
                     journal.push(body).unwrap();
                 }
                 epoch += 1;
@@ -876,21 +901,23 @@ mod tests {
                     18 => Body::Retired { leaf: 0, binding: own },
                     _ => Body::Reset,
                 };
-                of_told.extend(hear(&mut told, q, body));
+                of_told.extend(hear(&mut told, &mut told_hosts, q, body));
                 journal.push(body).unwrap();
                 if some(3) == 0 {
                     let r = journal.pop().unwrap().unwrap();
-                    of_merged.extend(hear(&mut merged, q, r.body));
+                    of_merged.extend(hear(&mut merged, &mut merged_hosts, q, r.body));
                 }
             }
             while let Some(r) = journal.pop().unwrap() {
-                of_merged.extend(hear(&mut merged, q, r.body));
+                of_merged.extend(hear(&mut merged, &mut merged_hosts, q, r.body));
             }
             let rest = |i: &mut Interaction| {
                 (scopes.map(|s| i.registered(peer(), s)), i.busy(), i.write(peer(), s, staged, 0, b"half", 0))
             };
             assert_eq!(alloc::format!("{of_merged:?}"), alloc::format!("{of_told:?}"), "round {round}");
             assert_eq!(rest(&mut merged), rest(&mut told), "round {round}");
+            let seen = |b: &Bindings| b.observed(&desired, route);
+            assert_eq!(seen(&merged_hosts), seen(&told_hosts), "round {round}");
         }
     }
     fn control_request(i: &mut Interaction, publish: bool, now: u64) -> Request {

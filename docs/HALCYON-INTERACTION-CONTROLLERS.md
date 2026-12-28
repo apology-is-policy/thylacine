@@ -61,9 +61,12 @@ receipt, a fresh peer. Its route key is leaf 0 with the binding as incarnation,
 which no pane's can equal, and its binding is derived from the controller
 generation, so neither is ever used twice. A second registration of the same
 process is Busy while the first lives, whatever connection it comes on. Of the 32
-control connections a process holds one through `own`, registered at the moment or
-not: the slot is the process's (its stripes) and not the registration's, which a
-client can end and make again with the connection left open.
+control connections a process holds one through `own`, and a pane one through its
+token. The place lasts as long as the registration: a connection that has ended its
+own is a handshake again, with the two seconds of one to make another, and is closed
+after them, or at once where its process is shaking hands on another connection or
+the handshakes are full. So panes and tiles bound the places. A registration that
+would find none is answered Busy before the compositor is asked.
 No route table or host table has a part in it: Tapestry decides whether the
 process has a tile, at BindOwner and again at every CHECK, and tells of the end
 with Retired.

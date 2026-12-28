@@ -136,6 +136,12 @@ impl Pool {
     /// Success reserves capacity; it does NOT confer clipboard/focus authority.
     pub fn promote_control(&mut self, id: Connection, holder: u64, now: u64) -> Result<(), Error> {
         let index = self.handshake(id, now)?;
+        self.place(holder)?;
+        self.entries[index].as_mut().unwrap().class = Class::Control { holder };
+        Ok(())
+    }
+    /// Whether a registration of `holder` would find a place now. Asked before it is sent on.
+    pub fn place(&self, holder: u64) -> Result<(), Error> {
         let mut count = 0;
         for e in self.entries.iter().flatten() {
             if let Class::Control { holder: held } = e.class {
@@ -148,7 +154,31 @@ impl Pool {
         if count == CONTROL_SLOTS {
             return Err(Error::Full);
         }
-        self.entries[index].as_mut().unwrap().class = Class::Control { holder };
+        Ok(())
+    }
+    /// A controller's place lasts as long as its registration. A connection that has ended
+    /// it has a handshake's time to make another; where there is no room among the
+    /// handshakes, or its process is in one already, it is refused and has to close.
+    pub fn demote_control(&mut self, id: Connection, now: u64) -> Result<(), Error> {
+        let index = self.index(id)?;
+        let e = self.entries[index].unwrap();
+        if e.retiring || !matches!(e.class, Class::Control { .. }) {
+            return Err(Error::Stale);
+        }
+        let mut count = 0;
+        for h in self.entries.iter().flatten() {
+            if matches!(h.class, Class::Handshake { .. }) {
+                if h.peer == e.peer {
+                    return Err(Error::PeerBusy);
+                }
+                count += 1;
+            }
+        }
+        if count == HANDSHAKE_SLOTS {
+            return Err(Error::Full);
+        }
+        let deadline = now.checked_add(HANDSHAKE_NS).ok_or(Error::Exhausted)?;
+        self.entries[index].as_mut().unwrap().class = Class::Handshake { deadline };
         Ok(())
     }
 
@@ -272,6 +302,38 @@ mod tests {
         assert_ne!(first.id(), second.id());
         let third = p.accept(1, 0).unwrap();
         assert_eq!(p.promote_control(third, 9, 0), Err(Error::LeafBusy));
+    }
+
+    #[test]
+    fn a_place_lasts_as_long_as_its_registration() {
+        let mut p = Pool::new();
+        let first = p.accept(1, 0).unwrap();
+        assert_eq!(p.demote_control(first, 0), Err(Error::Stale), "it has none yet");
+        p.promote_control(first, 9, 0).unwrap();
+        assert_eq!(p.place(9), Err(Error::LeafBusy));
+        p.demote_control(first, 5).unwrap();
+        assert_eq!(p.place(9), Ok(()), "the next program of that pane");
+        assert_eq!(p.deadline(), Some(5 + HANDSHAKE_NS), "and it does not stay for ever");
+        assert_eq!(p.accept(1, 6), Err(Error::PeerBusy));
+        p.promote_control(first, 9, 6).unwrap();
+        // A process that is shaking hands anew, and a full house.
+        let anew = p.accept(1, 7).unwrap();
+        assert_eq!(p.demote_control(first, 8), Err(Error::PeerBusy));
+        p.promote_control(anew, 10, 8).unwrap();
+        for peer in 2..2 + HANDSHAKE_SLOTS as u64 {
+            p.accept(peer, 9).unwrap();
+        }
+        assert_eq!(p.demote_control(first, 9), Err(Error::Full));
+        assert_eq!(p.place(9), Err(Error::LeafBusy), "a refusal changes nothing");
+        p.retire(first).unwrap();
+        assert_eq!(p.demote_control(first, 9), Err(Error::Stale));
+        let mut p = Pool::new();
+        for holder in 1..=CONTROL_SLOTS as u64 {
+            assert_eq!(p.place(100), Ok(()));
+            let id = p.accept(holder, 0).unwrap();
+            p.promote_control(id, holder, 0).unwrap();
+        }
+        assert_eq!(p.place(100), Err(Error::Full));
     }
 
     #[test]
