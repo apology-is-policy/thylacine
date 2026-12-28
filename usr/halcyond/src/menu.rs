@@ -24,7 +24,7 @@ use cartoon::{Cartoon, Op};
 use crate::chrome::NAME_PX;
 use crate::layout::{run_width, LaidBlock, Sheet};
 use crate::raster::{GlyphSource, FACE_BODY, FACE_MONO};
-use crate::select::{FlatRow, Rows};
+use crate::select::{FlatRow, Rows, Sel};
 use crate::transcript::{Block, Item, TCell, Transcript};
 
 fn block_of(t: &Transcript, block: usize) -> Option<&Block> {
@@ -73,21 +73,28 @@ pub fn run_line(t: &Transcript, fr: FlatRow, obj: u16) -> FlatRow {
     FlatRow { row: line.unwrap_or(fr.row), ..fr }
 }
 
-/// The run that Enter is for on the row `fr`: `cur`, the selected one, else the
-/// row's first. `true` when its menu may open now. A `pre` is one row of many
-/// lines, so its first run may be out of sight, and nothing said that the key
-/// would be for it: it is only selected, and the next Enter opens the menu.
+/// The run that Enter is for on the cursor's row `fr`: the selected one, else
+/// the row's first. `true` when its menu may open now. A `pre` is one row of many
+/// lines, so its first run may be out of sight; and a selection that lost its run
+/// had marked another. Nothing said that the key would be for this one then: it
+/// is only selected, and the next Enter opens the menu.
 pub fn run_to_act(
     t: &Transcript,
     fr: FlatRow,
-    cur: Option<u16>,
+    sel: &Sel,
     runs: impl FnOnce() -> Vec<u16>,
 ) -> Option<(u16, bool)> {
-    if let Some(obj) = cur {
+    if let Some(obj) = sel.run() {
         return Some((obj, true));
     }
     let pre = matches!(block_of(t, fr.block).and_then(|b| b.items.get(fr.item)), Some(Item::Pre(_)));
-    runs().first().map(|&obj| (obj, !pre))
+    runs().first().map(|&obj| (obj, !pre && !sel.lost_its_run()))
+}
+
+/// Where the menu of a run opens that shows `h` high at `y`: under it, and on the
+/// surface also when the key came before the frame that brings the run into view.
+pub fn under_run(y: i32, h: i32, surf_h: i32) -> i32 {
+    y.saturating_add(h).clamp(0, surf_h.max(0))
 }
 
 /// The (type, resolved ref) of obj index `obj` in `block`.
@@ -824,6 +831,7 @@ fn menu_list_inst(m: &Menu, w: u32, h: u32, sheet: &Sheet, gs: &mut GlyphSource)
 mod tests {
     use super::*;
     use crate::layout::{daylight_sheet, layout_block};
+    use crate::select::Stamp;
 
     fn sheet() -> Sheet {
         daylight_sheet(100)
@@ -1029,12 +1037,58 @@ mod tests {
         let other = flat.get(&t, pre + 1).unwrap();
         assert_eq!(run_line(&t, other, runs_on_row(&t, other)[0]), other, "a run elsewhere is on its row");
         // Enter opens the menu of a run that is marked, or on a row of its own.
-        let act = |fr: FlatRow, cur| run_to_act(&t, fr, cur, || runs_on_row(&t, fr));
+        let act = |fr: FlatRow, cur| {
+            let mut sel = Sel::at(0, Stamp::default());
+            sel.obj = cur;
+            run_to_act(&t, fr, &sel, || runs_on_row(&t, fr))
+        };
         let (in_pre, after) = (runs_on_row(&t, fr), runs_on_row(&t, other));
         assert_eq!(act(fr, None), Some((in_pre[0], false)), "the first run of a `pre` is marked before it is acted on");
         assert_eq!(act(fr, Some(in_pre[1])), Some((in_pre[1], true)));
         assert_eq!(act(other, None), Some((after[0], true)));
         assert_eq!(act(flat.get(&t, 0).unwrap(), None), None, "no run on the row");
+    }
+
+    /// The list takes a marked run away: Enter marks the first of the row that the cursor is on
+    /// now, whatever the row, and the next one opens its menu. A row that was gone to is chosen.
+    #[test]
+    fn enter_after_a_lost_run_marks_before_it_acts() {
+        let mut t = Transcript::new(libhalcyon::theme::daylight_palette());
+        let mut b = Vec::new();
+        wire::open(&mut b, BOp::Zone, &[("k", "output")]);
+        for r in ["one", "two"] {
+            wire::open(&mut b, BOp::Obj, &[("type", "path"), ("ref", r)]);
+            b.extend_from_slice(r.as_bytes());
+            wire::close(&mut b, BOp::Obj);
+            b.extend_from_slice(b" ");
+        }
+        b.extend_from_slice(b"\n");
+        wire::close(&mut b, BOp::Zone);
+        t.feed(&b);
+        let flat = Rows::of(&t, 0);
+        let row = (0..flat.len()).find(|&i| runs_on_row(&t, flat.get(&t, i).unwrap()).len() == 2).expect("premise: two on a row");
+        let fr = flat.get(&t, row).unwrap();
+        let runs = runs_on_row(&t, fr);
+        let act = |sel: &Sel| run_to_act(&t, fr, sel, || runs_on_row(&t, fr));
+        let mut sel = Sel::at(row, Stamp::default());
+        assert_eq!(act(&sel), Some((runs[0], true)), "nothing was marked: the row's first");
+        sel.pick(flat.len() + 3, runs[1]);
+        assert_eq!(act(&sel), Some((runs[1], true)));
+        sel.clamp(flat.len());
+        assert_eq!(act(&sel), Some((runs[0], false)), "not the one that was marked");
+        sel.pick(row, runs[0]);
+        assert_eq!(act(&sel), Some((runs[0], true)));
+        sel.pick(flat.len() + 3, runs[1]);
+        sel.clamp(flat.len());
+        sel.go(row);
+        assert_eq!(act(&sel), Some((runs[0], true)), "the row is chosen anew");
+    }
+
+    #[test]
+    fn a_menu_opens_on_the_surface() {
+        assert_eq!(under_run(40, 20, 800), 60, "under its run");
+        assert_eq!((under_run(-900, 20, 800), under_run(790, 20, 800), under_run(5000, 20, 800)), (0, 800, 800));
+        assert_eq!((under_run(i32::MAX, 20, 800), under_run(5, 5, -1)), (800, 0));
     }
 
     /// An object inside another splits its cells in two. Stepping meets each once and goes on.

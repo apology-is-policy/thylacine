@@ -3915,9 +3915,10 @@ mod tests {
 
     /// The pre-I-5b legacy RENDER, pinned as a fingerprint over the cartoon
     /// (every op's geometry and colour, the glyph runs' advances -- never
-    /// an atlas id, which packing order owns) for a history tile in normal
-    /// mode with a mark, and in alt-screen. Read off 69f71541 with the
-    /// constants at 0; the I-5b paddings, inks and grounds must leave it.
+    /// an atlas id, which packing order owns) for a history tile without a
+    /// mark, and in alt-screen. Read off the last sources that still gave the
+    /// print of 69f71541, when the marked frame left it for a test of its own;
+    /// the I-5b paddings, inks and grounds must leave it.
     fn fp_cart(h: &mut u64, c: &Cartoon) {
         use crate::layout::tests::{fnv, fp_i32, fp_u32};
         fp_u32(h, c.ops.len() as u32);

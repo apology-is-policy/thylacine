@@ -921,19 +921,20 @@ lc_pass "instrument: the position indicator -- a 3 px dim thumb in the reserved 
 # each of its lines has an object. `b` marks the last entry: its line alone is
 # banded, `selection` (44,45,39) over the block's own ground. No text is in
 # the box x 600..740, so a line there is 140 pixels by its height, neither
-# less (the ground over the band) nor more (the block as one row). Off the
+# less (the ground over the band) nor more (the block as one row). The pitch
+# is 19.8 px, so the height of another line may be one more or one less. Off the
 # run and back, the block is the row and nothing in it is marked: Enter marks
 # its first entry, far above the view, and opens no menu; the view comes to
 # it, and the next Enter opens the menu under it.
 proc banded {} { global body_y1; return [ink_of 600 70 740 $body_y1 44 45 39] }
-proc want_one_line {h what} {
+proc want_one_line {h give what} {
     set n -1
     for {set i 0} {$i < 12} {incr i} {
         set n [banded]
-        if {$n == 140 * $h} return
+        if {$n % 140 == 0 && abs($n / 140 - $h) <= $give} return
         after 500
     }
-    lc_fail "$what: $n pixels of the band in the block's box, not one line's [expr {140 * $h}]"
+    lc_fail "$what: $n pixels of the band in the block's box, not one line's [expr {140 * $h}] (give or take $give rows)"
 }
 set n [banded]
 if {$n != 0} { lc_fail "control: $n pixels of the band before Normal mode" }
@@ -946,19 +947,19 @@ expect {
     timeout { lc_fail "`b` marked no object in the listing" }
     eof     { lc_fail "EOF waiting for the marked run" }
 }
-want_one_line $lh "the marked entry's line"
+want_one_line $lh 0 "the marked entry's line"
 hkey "k"
 hkey "j"
 set n [banded]
 if {$n < 5 * 140 * $lh} { lc_fail "with nothing marked the block is the row, but $n pixels are banded" }
 hkey "ret"
 expect {
-    -re {halcyond: act: selects obj (\d+) of a pre[\r\n]} {}
+    -re {halcyond: act: selects obj (\d+)[\r\n]} {}
     -re {halcyond: menu (\d+) placed[^\r\n]*} { lc_fail "Enter opened a menu for an object that was not marked: $expect_out(0,string)" }
     timeout { lc_fail "Enter on the listing marked nothing" }
     eof     { lc_fail "EOF waiting for Enter to mark an object" }
 }
-want_one_line $lh "the first entry's line, brought into view"
+want_one_line $lh 1 "the first entry's line, brought into view"
 hkey "ret"
 expect {
     -re {halcyond: menu (\d+) placed at (\d+) (\d+) \((\d+)x(\d+)\) for path (/bin/\S+) run at (\d+) (\d+) (\d+) (\d+)[\r\n]} {
