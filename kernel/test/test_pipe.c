@@ -224,8 +224,8 @@ static long wl_write(void *arg) {
 }
 static void wl_drain(void *arg) {
     (void)arg;
-    const u64 end = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (g_wl_got < WL_LEN && timer_now_ns() < end) {
+    struct test_limit end = test_limit(TEST_YIELD_BUDGET_NS);
+    while (g_wl_got < WL_LEN && test_limit_left(&end)) {
         long n = pipe_read_now(g_wl_rd, wl_buf()->in + g_wl_got, (long)(WL_LEN - g_wl_got));
         if (n > 0) g_wl_got += (u32)n;
         else       sched();

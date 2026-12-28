@@ -32,7 +32,7 @@
 #define SA_NAME   "sagain"
 #define SA_CONNS  4u
 #define SA_QROOT  0x5a5aull                 // what Rattach says; the kernel's root has path 0
-#define SA_SLACK  (2ull * 1000ull * 1000ull * 1000ull)
+#define SA_SLACK  TEST_YIELD_BUDGET_NS
 
 struct sa_srv {
     struct Proc            *proc;
@@ -193,8 +193,8 @@ static bool sa_go(struct sa_walk *w, struct Spoor *src) {
 }
 static bool sa_back(struct sa_walk *w) {
     if (!w->t) return true;
-    u64 until = timer_now_ns() + SRVCONN_HANDSHAKE_DEADLINE_NS + SA_SLACK;
-    while (!w->exited && timer_now_ns() < until) sched();
+    struct test_limit until = test_limit(SRVCONN_HANDSHAKE_DEADLINE_NS + SA_SLACK);
+    while (!w->exited && test_limit_left(&until)) sched();
     return w->exited && test_kthread_join_free(w->t, &w->exited);
 }
 

@@ -467,6 +467,121 @@ Measured: kernel suite 3404 of 3404 on the Mac under GIC 3 and GIC 2 and on the 
 
 Not covered: this branch has not been on a Venus device itself; the one on top of it, which has its page-table code (S29-650), has, with rings, host memory and images shared between programs, on a Pi 400. No machine with less than 2 GiB; the Mac and that Pi are the only processors.
 
+### The merges, and the landing
+
+The operator said yes to the landing on the 28th, once the last checks on the Mac had passed. Two landings came first: leda's and Astra's half of
+the kernel for the first board (4acdad990), and aux's last line without a line break (70e2a6d27). Each was merged into this branch, not the
+other way round, and each merge showed something that neither side could see alone.
+
+- **Two halves that fit did not fit together (S29-766).** The kernel's image lives in a window of 8 MiB, and the linker stops 256 KiB before its
+  end. Each branch ended about 64 KiB under that line, and merged they passed it. What had grown was not the kernel but its tests: nineteen
+  large static objects. They come from the heap now, for as long as their test runs, and the line stays where it was.
+- **Five checkers did not build any more (S29-767), and that was this branch's own.** They compile Halcyon's sources one file at a time, and a file
+  named a neighbour that they had not been given. A run of the kernel alone does not run them, so the branch had been called ready without them.
+- **One real conflict, in the terminal host.** aux's cure keeps a flag for each row, whether it goes on in the next. This branch had meanwhile given
+  the terminal all its memory before its program starts, so that no output can fail for want of a page. The flags belong to that memory now.
+- **Four scenarios red on the Pi, and the archive was at fault.** Its base was two days old, and so was the compositor in it. That one asks the
+  kernel where its pictures lie in physical memory, and since 4acdad990 it is not told: Lictor, which drives the display, asks for itself. With
+  the compositor of the same tree they are green.
+
+### A processor that stops for seconds, and a landing that waits (S29-774)
+
+The last run on the Mac was green in the 93 host checkers, the UBSan kernel's link and four of five scenarios, and red in two boots of the kernel
+suite, each time in one test out of 3435. Both tests let a wait run into its limit of 5 s and give it 2 s more. The landing stands still for
+that, as the operator's yes says it must.
+
+What the measurements say, over some fifty boots with instruments:
+
+- **The kernel's timer is on time.** The limit fired in the first tick after it was due, and the thread was put on the queue. Then the guest's
+  first processor did nothing more for 3.39 s.
+- **There are two kinds of stop.** With nine busy loops beside it the Mac left the guest's thread without a processor for 90 to 284 ms, and the
+  guest stood still for about as long: that is a host with too much to do, and the suite was green in all five boots. The other kind is not
+  that. In a stop of 1981 ms and in one of 1774 ms the thread had processor time, the timer was due from the first millisecond, and
+  no interrupt was taken.
+- **Load brings them out, and nothing else has.** Five of 19 boots at a load average of 16 and more had a long stop, none of 23 below it.
+- **The Pi does not have them.** The same kernel there, under KVM: eleven boots, three of them at a load of 17, and no stop over 160 ms.
+
+The cause of the second kind is open. What was said too early on the way, and what took it back:
+
+- "The Mac is short of memory" was the first guess, from one stop of 188 ms in which the thread waited inside the Mac's kernel. The next long stop
+  had it busy, not waiting. The Mac's own log of its memory looks the same in good minutes and in bad ones.
+- "Our kernel runs with interrupts masked" was the next. A busy thread is not proof of it: the Mac's kernel may work on the guest's account.
+  The monitor tells the two apart now; no long stop has come since.
+- "Somebody's guest runs beside mine" went to the other agents, and was wrong. The script looks for a guest by name before it starts one, and
+  found the monitor's own search for that name. Ten boots had not run.
+- "The trace points inside sched() hide it" came from three long stops in four boots without them and two in fourteen with them. Fifteen boots
+  without them then had none at all, on a quieter Mac: the load was the difference, not the trace points.
+
+Found beside it, and on the list: on the Pi, beside sixteen busy loops, fork_copy.notes_beside_forks is red in three boots of three. It wants
+400 notes to meet a copy within 30 s of the wall clock, and with a fifth of a processor they do not (S29-775).
+
+### The long stop, made to order (17:40Z-18:40Z)
+
+The clue was in the red boot's log all the time. The last tick before the stop of 3.39 s is the very tick that woke the thread, and a stop that
+began at any moment would have hit that millisecond about once in 1400. What is special about waking a thread that has slept for five seconds is
+its memory: nobody has touched it for five seconds, and in two of four quiet boots looked at the Mac took QEMU from about 300 MB down to 32 to 60 MB
+in just those seconds, in a third a little later.
+
+So a kernel that does only that: 128 MB written once, and then one word in every 16 KiB read and written, each about 12 s after the last time.
+
+- **On the Mac beside four to eight busy loops a single such access takes up to 11.5 s.** One to eight a boot took over half a second, of 16,000 to
+  32,000, in five boots; under 0.1 ms is usual. The quiet boot's worst was 14 ms.
+- **The guest's thread runs all that time**, user to system 1.9 to 1 in 16 of 16 such accesses, with no page read in. Of 645 stack samples in one
+  of them, 644 stand in hv_trap, Apple's call into its hypervisor: QEMU is not told of anything.
+- **It is not QEMU's interrupt controller.** With Apple's own (GICv3) the same stops come.
+- **It is not the Mac's memory alone.** A plain program that does the same beside the same load, with no guest: 9 ms at worst in 62,000 accesses.
+
+What is still owed before this counts as proven: interrupts were open round the access, so another thread of the guest could have had the time. A
+kernel that masks them and times the read, the write and the barrier one by one is written and waits for a machine that can build it.
+
+The two processors that set interrupt lines (1774 ms) are partly another matter: they share a lock, and one whose holder gets no processor makes the
+other wait with interrupts masked. The Pi shows that too beside eight and sixteen loops, for up to 360 ms.
+
+Taken back on the way: "QEMU sends the guest back to a write that traps again, for ever". Its source reads like that. Its own record of such traps
+said 78,000 writes in a boot, which is what the timer's ticks make; a loop would have made millions.
+
+### Interrupts masked, and no stop (19:31Z-20:28Z)
+
+The probe that was to prove the host's part did not. With interrupts masked round each access, and beside four busy loops, 72,454 accesses to cold
+memory took 1.5 ms at worst. That is not the opposite proof either: the Mac stood at a load of 8 then, and at 32 to 97 at the start of four of the
+five boots that had long stops. So the next kernel draws by lot, access by access, whether interrupts are masked or open, and all else is the same. Beside
+the loops and seven kernel builds it had no long stop in either half: 17 ms at worst masked, 13 ms open. On the Pi the same kernel never took more
+than 0.03 ms, alone or beside eight loops. **The cause is open.** What stands is that single accesses take long on the Mac and never on the Pi.
+
+The tests no longer depend on it. A wait has a limit in time that the waiter ran: the time between two looks counts for 20 ms at most. The thread
+that is waited for can stand as well, so the limit itself went from 1 to 6 s up to 30 s, and the timeout of a call that something else has to end to
+60 s. What came out when that ran:
+
+- **Two tests let a wait run out on purpose** and now sat through 30 s each. They have a limit of 100 ms for it. In one of them a child
+  that is merely slow could have passed for one that failed; the child says now that it failed.
+- **Longer limits hid a fault.** With the due time taken out of poll, pressure.poll_says_what_is_unread passed, after 120 s: a poll that its own
+  timeout ends looks once more and answers right. The test looks at the time now, and the runner makes any test red that took 60 s.
+- **One fault had never been seen by any test** (S29-776). The blocking read of a server wakes a client that is blocked in its write; with that line
+  taken out the suite was green. The older test empties the queue by the call that does not wait. There is a test now.
+- fork_copy.notes_beside_forks took 27 to 51 s beside sixteen loops on the Pi, for its 400 meetings. The two faults that it is there for show in the
+  fourth and the third. It stops after 20 s with 100 or more, and says how many it had.
+
+Ten planted faults, one boot each, are red. The suite was green in fourteen boots on the Mac and in seven on the Pi, three of those beside sixteen
+loops, where it had been red three times out of three (S29-775).
+
+### The last run on the Mac, green, and what a long stop looks like (20:28Z-21:25Z)
+
+The whole of it ran over f4e6b1b66: 93 of 93 host checkers in 24 minutes, the UBSan kernel's link (8036 of 16384 KiB), one bake, the whole boot
+(3435 of 3438, 3 skipped, no test in which CPU 0 stood), ls-halcyon-ballast, -relief, -footprint, -under-pressure and ls-last-line, and the board
+boot whose devices reach a part of the memory. The two that had been red in the afternoon, the boot and -footprint, are green: 30 rounds of use of
+the desktop leave 0 KiB. The operator's yes was for this.
+
+The probes ran beside the checkers, for the load. Six boots of the one that draws by lot, 430,000 accesses, had no long stop: 30 ms at worst masked,
+64 ms open. Then the first probe and that one took turns, and the first had four in one boot: 1.0, 3.0, 1.5 and 4.6 s. Two things are new:
+
+- **No tick was missing in the guest during those four.** Its processor takes its interrupts all the while and goes back to an access that does
+  not end. On the host the same mark as before: QEMU's thread in Apple's hv_trap, two parts of guest time to one of the Mac's kernel.
+- **The same mark stood for about five seconds behind the accesses**, in one boot of the second probe, while the kernel ran its ordinary code. So
+  the access of the probe is nothing special, and a probe that times only its own misses the others.
+
+The next kernel notes at the entry of an interrupt when fifty and more in a row have found the same instruction, with its registers. The cause
+stays open under S29-774; the tests no longer hang on it.
+
 ---
 
 ## 2026-12-28 -- leda and Astra: a cure that took the desktop's windows, and a disk for the board

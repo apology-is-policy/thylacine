@@ -794,8 +794,8 @@ static void reb_entry(void *arg) {
     u64 destroyed_before = thread_total_destroyed();
     int max_gap = 0;
     __atomic_store_n(&g_ret_go, true, __ATOMIC_RELEASE);
-    u64 deadline = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (ret_holds_any(p, tid, REB_N_WORKERS) && timer_now_ns() < deadline) {
+    struct test_limit deadline = test_limit(TEST_YIELD_BUDGET_NS);
+    while (ret_holds_any(p, tid, REB_N_WORKERS) && test_limit_left(&deadline)) {
         irq_state_t s = proc_threads_lock(p);
         int gap = p->thread_count - p->live_threads;
         proc_threads_unlock(p, s);
@@ -804,9 +804,9 @@ static void reb_entry(void *arg) {
     }
     g_reb_max_gap   = max_gap;
     // Counted after the reaper's unlock (see ret_frees_entry).
-    deadline = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+    deadline = test_limit(TEST_YIELD_BUDGET_NS);
     while (thread_total_destroyed() - destroyed_before < (u64)REB_N_WORKERS &&
-           timer_now_ns() < deadline)
+           test_limit_left(&deadline))
         sched();
     g_reb_destroyed = thread_total_destroyed() - destroyed_before;
     irq_state_t s = proc_threads_lock(p);
@@ -998,9 +998,9 @@ static void rpx_entry(void *arg) {
         g_rpx_close_rc = handle_close(p, fd);
         // The ring retires on the retirer's thread, which refunds the ticket
         // before it counts the retirement, so the count read after it settled.
-        u64 deadline = timer_now_ns() + 5000000000ull;
+        struct test_limit deadline = test_limit(TEST_YIELD_BUDGET_NS);
         while (loom_private_retired() - gone0 < loom_private_created() - made0 &&
-               timer_now_ns() < deadline)
+               test_limit_left(&deadline))
             sched();
         s = proc_threads_lock(p);
         g_rpx_charged_closed = p->loom_sqpoll_count;
@@ -1017,9 +1017,9 @@ void test_proc_private_executor_charge_after_finished_workers(void) {
     TEST_EXPECT_EQ(wait_pid(&status), child_pid, "wait_pid pid mismatch");
     // The retirer is its own thread; both counts are monotonic, so wait until
     // every ring this test made has gone before the next test reads a gauge.
-    u64 deadline = timer_now_ns() + 5000000000ull;
+    struct test_limit deadline = test_limit(TEST_YIELD_BUDGET_NS);
     while (loom_private_retired() - gone0 < loom_private_created() - made0 &&
-           timer_now_ns() < deadline)
+           test_limit_left(&deadline))
         sched();
     u64 made = loom_private_created() - made0, gone = loom_private_retired() - gone0;
 
@@ -1183,14 +1183,14 @@ void test_proc_exec_waits_for_exiting_peer(void) {
     bool waited = false, swapped_early = true;
     if (g_ewp_ready) {
         struct Proc *cp = g_ewp_proc;
-        u64 deadline = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+        struct test_limit deadline = test_limit(TEST_YIELD_BUDGET_NS);
         while (proc_peer_waits_for_test() == waits0 && !ewp_as_swapped(cp) &&
-               timer_now_ns() < deadline)
+               test_limit_left(&deadline))
             sched();
         waited = proc_peer_waits_for_test() != waits0;
         // The peer stays on its CPU a while longer; exec must keep waiting.
-        u64 hold = timer_now_ns() + 20000000ull;
-        while (timer_now_ns() < hold)
+        struct test_limit hold = test_limit(20000000ull);
+        while (test_limit_left(&hold))
             sched();
         swapped_early = ewp_as_swapped(cp);
         // Freed on every path: exec and wait_pid both wait for it.
@@ -1312,13 +1312,13 @@ static void ewr_tail_hook(void) {
     proc_exit_tail_test_set_hook(NULL);
     g_ewr_peer_cpu = smp_cpu_idx_self();
     __atomic_store_n(&g_ewr_in_tail, true, __ATOMIC_RELEASE);
-    u64 deadline = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+    struct test_limit deadline = test_limit(TEST_YIELD_BUDGET_NS);
     while (proc_peer_waits_for_test() == g_ewr_waits0 && !ewr_as_swapped() &&
-           timer_now_ns() < deadline)
+           test_limit_left(&deadline))
         __asm__ __volatile__("yield" ::: "memory");
     g_ewr_waited = proc_peer_waits_for_test() != g_ewr_waits0;
-    u64 hold = timer_now_ns() + 20000000ull;
-    while (timer_now_ns() < hold)
+    struct test_limit hold = test_limit(20000000ull);
+    while (test_limit_left(&hold))
         __asm__ __volatile__("yield" ::: "memory");
     g_ewr_swapped_early = ewr_as_swapped();
 }
@@ -1350,8 +1350,8 @@ static void ewr_entry(void *arg) {
     peer->cpu_pinned = true;
     ready_on(cpu, peer);
     (void)gic_send_ipi(cpu, IPI_RESCHED);
-    u64 deadline = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (!__atomic_load_n(&g_ewr_in_tail, __ATOMIC_ACQUIRE) && timer_now_ns() < deadline)
+    struct test_limit deadline = test_limit(TEST_YIELD_BUDGET_NS);
+    while (!__atomic_load_n(&g_ewr_in_tail, __ATOMIC_ACQUIRE) && test_limit_left(&deadline))
         sched();
     if (!__atomic_load_n(&g_ewr_in_tail, __ATOMIC_ACQUIRE)) {
         // No exec without the peer in its tail. It runs its entry when its CPU
@@ -1755,11 +1755,11 @@ static void xp_main_entry(void *arg) {
     // Once the claim is set and before this thread dies, the pid still names
     // this thread and only it: an execer that took the pid at the claim (the
     // spec's BUGGY_PID_AT_CLAIM) would make two holders here.
-    u64 deadline = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+    struct test_limit deadline = test_limit(TEST_YIELD_BUDGET_NS);
     // The die-check runs only once the claim is seen (it cannot doom this
     // thread before), so the reading is never skipped by a claim landing
     // between the two.
-    while (timer_now_ns() < deadline) {
+    while (test_limit_left(&deadline)) {
         if (__atomic_load_n(&p->exec_task, __ATOMIC_ACQUIRE)) {
             if (g_xp_holders_doomed < 0) {
                 struct Thread *h = NULL;
@@ -2310,16 +2310,16 @@ static void xc_main_entry(void *arg) {
         g_xc_unborn = thread_create_with_arg(p, c0_never_entry, NULL);
         ok = g_xc_unborn != NULL;
     }
-    u64 deadline = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (ok && !xc_peers_in_place(p) && timer_now_ns() < deadline)
+    struct test_limit deadline = test_limit(TEST_YIELD_BUDGET_NS);
+    while (ok && !xc_peers_in_place(p) && test_limit_left(&deadline))
         sched();
     ok = ok && xc_peers_in_place(p);
     if (ok) {
         u64 spins0[XC_MAX_PEERS];
         for (int i = 0; i < g_xc_npeers; i++)
             spins0[i] = __atomic_load_n(&g_xc_spins[i], __ATOMIC_ACQUIRE);
-        u64 hold = timer_now_ns() + 20000000ull;
-        while (timer_now_ns() < hold)
+        struct test_limit hold = test_limit(20000000ull);
+        while (test_limit_left(&hold))
             sched();
         bool held = xc_peers_in_place(p) &&
                     __atomic_load_n(&p->live_threads, __ATOMIC_RELAXED) ==
@@ -2412,8 +2412,8 @@ static bool xc_claim_held(void) {
     TEST_YIELD_UNTIL_SOFT(xc_main_in_claim() || xc_phase() == XC_DONE ||
                           xc_phase() == XC_FAILED);
     if (!xc_main_in_claim()) return false;
-    u64 hold = timer_now_ns() + 20000000ull;
-    while (timer_now_ns() < hold)
+    struct test_limit hold = test_limit(20000000ull);
+    while (test_limit_left(&hold))
         sched();
     return xc_main_in_claim() && xc_phase() == XC_CLAIMING;
 }
@@ -2621,8 +2621,8 @@ void test_proc_exec_claim_holds_through_a_terminate_latch(void) {
         posted = notes_post(p, NOTE_NAME_INTERRUPT, 0u, NULL, true) == 0;
         armed  = proc_intr_terminate_pending(p);
         proc_interrupt_terminate_wake(p);
-        u64 hold = timer_now_ns() + 20000000ull;
-        while (timer_now_ns() < hold)
+        struct test_limit hold = test_limit(20000000ull);
+        while (test_limit_left(&hold))
             sched();
         held = xc_main_in_claim() && xc_phase() == XC_CLAIMING;
     }

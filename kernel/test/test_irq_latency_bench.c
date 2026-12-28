@@ -68,6 +68,7 @@
 #include <thylacine/extinction.h>
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
+#include <thylacine/sched.h>
 #include <thylacine/notes.h>
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
@@ -139,6 +140,7 @@ struct irq_bench_exec_args {
     size_t         size;
     struct Burrow *shared_burrow;
     bool force_failure;
+    volatile bool failing;      // the child that is to fail says that it does
 };
 
 __attribute__((noreturn))
@@ -177,7 +179,10 @@ static void irq_bench_exec_thunk(void *arg) {
         exits("fail-map");
     }
 
-    if (ea->force_failure) exits("forced-benchmark-failure");
+    if (ea->force_failure) {
+        __atomic_store_n(&ea->failing, true, __ATOMIC_RELEASE);
+        exits("forced-benchmark-failure");
+    }
     userland_enter(entry, sp);
 }
 
@@ -260,11 +265,14 @@ static void run_irq_latency_bench(bool force_failure) {
 
     // Bound every wait so a failed/exited child produces a test failure,
     // rather than hiding the cause behind the host's whole-boot timeout.
+    // Nothing ends the wait for a child that has failed: that one is short, and begins once it has.
     bool timed_out = false;
+    if (force_failure) TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&args->failing, __ATOMIC_ACQUIRE));
+    const bool failing = __atomic_load_n(&args->failing, __ATOMIC_ACQUIRE);
     for (u32 i = 0; i < IRQ_BENCH_NUM_ITER; i++) {
-        u64 deadline = timer_now_ns() + 5000000000ull;
+        struct test_limit deadline = test_limit(failing ? TEST_RUNS_OUT_NS : TEST_YIELD_BUDGET_NS);
         while (__atomic_load_n(&kshared->completed, __ATOMIC_RELAXED) != (u64)(i + 1)) {
-            if (timer_now_ns() >= deadline) { timed_out = true; break; }
+            if (!test_limit_left(&deadline)) { timed_out = true; break; }
             __asm__ __volatile__("yield" ::: "memory");
         }
         if (timed_out) break;
@@ -282,11 +290,12 @@ static void run_irq_latency_bench(bool force_failure) {
         // Clear the synthetic pending SPI: no failed child enabled it.
         if (force_failure) {
             TEST_ASSERT(gic_drain_spi(intid), "failed benchmark source drained");
+            TEST_ASSERT(failing, "premise: the child failed by itself");
             TEST_ASSERT(timed_out && reaped == pid && status != 0,
                         "forced child failure reached bounded cleanup");
             return;
         }
-        TEST_ASSERT(!timed_out, "IRQ benchmark child made no progress for 5s");
+        TEST_ASSERT(!timed_out, "IRQ benchmark child made no progress within the budget");
         TEST_ASSERT(reaped == pid && status == 0, "IRQ benchmark child failed");
     }
     TEST_ASSERT(!force_failure, "forced benchmark child unexpectedly succeeded");

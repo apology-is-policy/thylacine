@@ -573,6 +573,8 @@ const char *test_dying_sweep(const char **why, const char **swept) {
         }
         if (!test_dying_done(d) && s >= 0 && g_dying_suites[s].end_waits) {
             g_dying_suites[s].end_waits(d);
+            // A full wait, for this has to end the thread, also where a test let the one above run out.
+            g_test_yield_budget_ns = TEST_YIELD_BUDGET_NS;
             TEST_YIELD_UNTIL_SOFT(test_dying_done(d));
         }
         // Its exit too: test_dying_reap's own waits are hard, and an expiry
@@ -680,6 +682,46 @@ static void test_harness_dying_reads_name_only_its_thread(void) {
     TEST_ASSERT(!gone_is && !gone_seen, "a reaped slot names and shows no thread");
 }
 
+// A limit looked at all the time is over when that much of the counter has gone by, and a stop between
+// two looks, played by an older look, takes one look's most off it.
+static void test_harness_limit_leaves_a_stop_out(void) {
+    const u64 ns = 5ull * 1000ull * 1000ull, stop = 3000000000ull;
+    struct test_limit l = test_limit(ns);
+    const u64 from = l.last_ns;
+    while (test_limit_left(&l)) { }
+    const u64 took = l.last_ns - from;
+    const bool stays_over = !test_limit_left(&l);
+
+    struct test_limit s = test_limit(2u * TEST_LOOK_MAX_NS);
+    s.last_ns -= stop;
+    const bool after_one = test_limit_left(&s);
+    const u64  left      = s.left_ns;
+    s.last_ns -= stop;
+    const bool after_two = test_limit_left(&s);
+
+    TEST_ASSERT(took >= ns, "no limit is over before its time");
+    TEST_ASSERT(stays_over, "and one that is over stays so");
+    TEST_ASSERT(after_one, "a stop of 3 s does not end a limit of 40 ms");
+    TEST_EXPECT_EQ(left, TEST_LOOK_MAX_NS, "it takes what one look may take");
+    TEST_ASSERT(!after_two, "a second one ends it");
+}
+
+// What the runner prints as CPU0-STOOD: here interrupts are masked, as they are for this CPU when the
+// host has it stopped.
+static void test_harness_a_time_without_a_tick_is_seen(void) {
+    const u64 ms = 20;
+    (void)timer_longest_gap_ms_for_test();
+    const irq_state_t s = spin_lock_irqsave(NULL);
+    const u64 from = timer_now_ns();
+    while (timer_now_ns() - from < ms * 1000000ull) { }
+    const u64 during = timer_longest_gap_ms_for_test();
+    spin_unlock_irqrestore(NULL, s);
+    TEST_YIELD_UNTIL(timer_now_ns() - from > (ms + 5u) * 1000000ull);
+    const u64 behind = timer_longest_gap_ms_for_test();
+    TEST_ASSERT(during >= ms, "it is seen while it lasts");
+    TEST_ASSERT(behind >= ms, "and by the tick that ends it");
+}
+
 // The kernel-thread list and its sweep, driven with a thread of each end the
 // sweep tells apart, and the join that frees nothing on an expiry.
 static volatile bool  g_hk_exited;
@@ -763,7 +805,9 @@ static void test_harness_kthread_sweep_stops_at_a_sleeping_thread(void) {
     TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING);
     bool asleep = __atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING;
     const char *why = NULL, *swept = NULL;
+    g_test_yield_budget_ns = TEST_RUNS_OUT_NS;
     const char *left = asleep ? test_kthread_sweep(&why, &swept) : NULL;
+    g_test_yield_budget_ns = TEST_YIELD_BUDGET_NS;
     bool kept = test_kthreads_listed() == before + 1u;
     __atomic_store_n(&g_hk_go, true, __ATOMIC_RELEASE);
     (void)wakeup(&g_hk_rendez);
@@ -793,7 +837,9 @@ static void test_harness_kthread_join_expiry_frees_nothing(void) {
     bool asleep = __atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING;
     bool expired = false;
     if (asleep) {
+        g_test_yield_budget_ns = TEST_RUNS_OUT_NS;
         hk_join_then_mark(t);                   // its wait expires: t sleeps on
+        g_test_yield_budget_ns = TEST_YIELD_BUDGET_NS;
         // The expiry was this test's own: its failure is taken back here.
         expired = current_test->failed;
         current_test->failed   = false;
@@ -991,8 +1037,8 @@ static bool test_caught_blocked(struct Proc *p, int tid) {
 // also moves at every tick the thread stays on its CPU), so that is a positive
 // signal, not a quiet interval. Bounded; true iff it slept.
 static bool test_caught_settle(struct Proc *p, int tid, u64 seen) {
-    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (!test_caught_returned() && timer_now_ns() < dl) {
+    struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+    while (!test_caught_returned() && test_limit_left(&dl)) {
         if (test_caught_blocked(p, tid) &&
             (seen == 0 || test_thread_view(p, tid).nsched != seen))
             return true;
@@ -1053,8 +1099,8 @@ struct test_caught_leg test_caught_run(struct Proc *p, long (*call)(void *arg),
     leg.on_post = test_caught_returned();
     if (!leg.on_post) {
         if (release) release(arg);
-        u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-        while (!test_caught_returned() && timer_now_ns() < dl) sched();
+        struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+        while (!test_caught_returned() && test_limit_left(&dl)) sched();
         if (!test_caught_returned()) {   // never free a thread that is still asleep
             leg.stranded = true;
             return leg;
@@ -1086,6 +1132,8 @@ static void test_harness_a_strays_end_excuses_the_test_of_that_moment(void);
 static void test_harness_a_thread_left_running_comes_to_rest(void);     // beside test_let_threads_rest, below
 static void test_harness_dying_start_refuses_an_unreaped_slot(void);   // beside test_dying_start, above
 static void test_harness_dying_reads_name_only_its_thread(void);
+static void test_harness_limit_leaves_a_stop_out(void);
+static void test_harness_a_time_without_a_tick_is_seen(void);
 
 // ---------------------------------------------------------------------------
 // Registry. Sentinel-terminated.
@@ -1119,6 +1167,8 @@ struct test_case g_tests[] = {
                                        test_harness_a_thread_left_running_comes_to_rest, false, NULL },
     { "harness.dying_start_refuses_an_unreaped_slot", test_harness_dying_start_refuses_an_unreaped_slot, false, NULL },
     { "harness.dying_reads_name_only_its_thread", test_harness_dying_reads_name_only_its_thread, false, NULL },
+    { "harness.limit_leaves_a_stop_out", test_harness_limit_leaves_a_stop_out, false, NULL },
+    { "harness.a_time_without_a_tick_is_seen", test_harness_a_time_without_a_tick_is_seen, false, NULL },
     { "harness.kthread_free_leaves_the_list", test_harness_kthread_free_leaves_the_list, false, NULL },
     { "harness.kthread_sweep_lets_an_exited_thread_go", test_harness_kthread_sweep_lets_an_exited_thread_go, false, NULL },
     { "harness.kthread_sweep_lets_an_unrun_thread_go", test_harness_kthread_sweep_lets_an_unrun_thread_go, false, NULL },
@@ -3361,6 +3411,9 @@ struct test_case g_tests[] = {
                                                                            false, NULL },
     { "srvconn.client_send_blocking_backpressure",
                                        test_srvconn_client_send_blocking_backpressure,
+                                                                           false, NULL },
+    { "srvconn.a_blocking_read_wakes_a_blocked_client",
+                                       test_srvconn_a_blocking_read_wakes_a_blocked_client,
                                                                            false, NULL },
     { "srvconn.client_send_blocking_poll_edge",
                                        test_srvconn_client_send_blocking_poll_edge,
@@ -5888,7 +5941,7 @@ bool test_strong_entropy(void) {
     return false;
 }
 
-#define TEST_STRAY_WAIT_NS 2000000000ull
+#define TEST_STRAY_WAIT_NS TEST_YIELD_BUDGET_NS
 
 // The runner's children that live on after the test that left them, by pid. Such a one has been
 // reported, and is looked for no more.
@@ -6059,7 +6112,7 @@ static void left_child(void *arg) {
     struct Rendez r;
     rendez_init(&r);
     __atomic_store_n(&g_left_ready, true, __ATOMIC_RELEASE);
-    (void)tsleep(&r, left_never, NULL, timer_now_ns() + 20ull * 1000000000ull);
+    (void)tsleep(&r, left_never, NULL, timer_now_ns() + TEST_FAR_NS);
     exits("ok");
 }
 
@@ -6123,11 +6176,11 @@ static void test_harness_a_strays_end_excuses_the_test_of_that_moment(void) {
     struct test_strays between = test_sweep_strays(&known, k_soon, k_soon);
     __atomic_store_n(&g_stood_may_go, true, __ATOMIC_RELEASE);
     struct test_strays s;
-    u64 deadline = timer_now_ns() + TEST_STRAY_WAIT_NS;
+    struct test_limit deadline = test_limit(TEST_STRAY_WAIT_NS);
     do {
         sched();
         s = test_sweep_strays(&known, k_soon, TEST_STRAY_WAIT_NS);
-    } while (s.reaped == 0 && !s.ended && timer_now_ns() < deadline);
+    } while (s.reaped == 0 && !s.ended && test_limit_left(&deadline));
     struct test_strays after = test_sweep_strays(&known, k_soon, k_soon);
     TEST_ASSERT(left.alive == 1u && !left.ended, "the child that heeds no kill was not reported");
     TEST_ASSERT(between.standing && !between.ended && between.reaped == 0 && between.alive == 0,
@@ -6173,9 +6226,9 @@ static void test_drain_run_tree(void) {
 #define TEST_REST_WAIT_NS 1000000000ull
 #define TEST_REST_TURNS 64u
 static bool test_let_threads_rest(u64 ns) {
-    const u64 t0 = timer_now_ns();
+    struct test_limit t0 = test_limit(ns);
     for (u32 turns = 0; !sched_at_rest_for_test(); turns++) {
-        if (turns >= TEST_REST_TURNS && timer_now_ns() - t0 >= ns) return false;
+        if (turns >= TEST_REST_TURNS && !test_limit_left(&t0)) return false;
         sched();
     }
     return true;
@@ -6200,7 +6253,7 @@ static void test_harness_a_thread_left_running_comes_to_rest(void) {
     const unsigned self = smp_cpu_idx_self(), ncpu = smp_cpu_online_count(), peer = (self + 1u) % ncpu;
     const u32 legs = ncpu > 1u ? LEGS : ELSEWHERE;
     bool made = true, came[LEGS] = { true, true, true }, at_home = true, seen = true, taking = false;
-    const bool rests = test_let_threads_rest(TEST_REST_WAIT_NS);
+    const bool rests = test_let_threads_rest(TEST_YIELD_BUDGET_NS);
     if (ncpu > 1u) taking = sched_at_rest_as_cpu_takes_for_test(peer);
     for (u32 leg = 0; leg < legs; leg++) {
         g_rest_began = false;
@@ -6215,12 +6268,12 @@ static void test_harness_a_thread_left_running_comes_to_rest(void) {
             ready_on(cpu, t);
             if (cpu != self) {
                 (void)gic_send_ipi(cpu, IPI_RESCHED);
-                const u64 t0 = timer_now_ns();
-                while (!__atomic_load_n(&g_rest_began, __ATOMIC_ACQUIRE) && timer_now_ns() - t0 < TEST_REST_WAIT_NS) { }
+                struct test_limit t0 = test_limit(TEST_YIELD_BUDGET_NS);
+                while (!__atomic_load_n(&g_rest_began, __ATOMIC_ACQUIRE) && test_limit_left(&t0)) { }
             }
             // Asked while the thread has not come to its end; when it has by now, the answer says nothing.
             if (sched_at_rest_for_test() && !__atomic_load_n(&g_rest_came, __ATOMIC_ACQUIRE)) seen = false;
-            (void)test_let_threads_rest(leg == NO_TIME ? 0u : TEST_REST_WAIT_NS);
+            (void)test_let_threads_rest(leg == NO_TIME ? 0u : TEST_YIELD_BUDGET_NS);
             came[leg] = __atomic_load_n(&g_rest_came, __ATOMIC_ACQUIRE);
             test_thread_join_last(p, &g_rest_exited);
             if (g_rest_cpu != cpu) at_home = false;
@@ -6246,11 +6299,11 @@ static void test_harness_a_thread_left_running_comes_to_rest(void) {
 // does not come to rest. An idle closer of the 9P client does the same while a retired peer waits for it,
 // and its tests wait for that.
 static const char *test_own_threads_rest(void) {
-    const u64 t0 = timer_now_ns();
+    struct test_limit t0 = test_limit(TEST_STRAY_WAIT_NS);
     for (;;) {
         const char *awake = !pressure_teller_rests_for_test() ? "TELLER-AWAKE "
                           : !cons_test_held_rests() ? "HELD-WRITER-AWAKE " : NULL;
-        if (!awake || timer_now_ns() - t0 >= TEST_STRAY_WAIT_NS) return awake;
+        if (!awake || !test_limit_left(&t0)) return awake;
         sched();
     }
 }
@@ -6374,13 +6427,13 @@ static bool test_a_conn(const struct srvconn_ctl_row *row, void *arg) {
 // its clunks, or the poll pump that read for a server held up by a full ring. They get a
 // moment, and what is there after it has been left.
 static bool test_sessions_end(u64 wait_ns) {
-    u64 deadline = timer_now_ns() + wait_ns;
+    struct test_limit deadline = test_limit(wait_ns);
     for (;;) {
         bool any = false;
         p9_attached_ctl_iterate(test_a_session, &any);
         if (!any) srvconn_ctl_iterate(test_a_conn, &any);
         if (!any) return false;
-        if (timer_now_ns() >= deadline) break;
+        if (!test_limit_left(&deadline)) break;
         sched();
     }
     (void)p9_attached_test_unlist();
@@ -6539,6 +6592,34 @@ static void check_accounts(bool excused) {
     }
 }
 
+// CPU 0 went without a tick for this long at a stretch: the host had it stopped, or it ran with
+// interrupts masked. The limits on the tests' waits leave such a time out (test.h), so it is said here.
+#define TEST_STOP_SAID_MS 200u
+static u32 g_stops_said;
+u64 g_test_yield_budget_ns = TEST_YIELD_BUDGET_NS;
+static void say_a_stop(void) {
+    const u64 ms = timer_longest_gap_ms_for_test();
+    if (ms < TEST_STOP_SAID_MS) return;
+    g_stops_said++;
+    uart_puts("CPU0-STOOD(");
+    uart_putdec(ms);
+    uart_puts(" ms) ");
+}
+
+// The waits have limits far above what they take, so a kernel that has become slow would pass unseen.
+// And a call that its timeout ended may give the right answer all the same, for it looks once more
+// then: a test in which one took that long is red.
+#define TEST_LONG_SAID_MS 2000u
+static void say_a_long_test(u64 begun_ns) {
+    const u64 ms = (timer_now_ns() - begun_ns) / 1000000u;
+    if (ms < TEST_LONG_SAID_MS) return;
+    uart_puts("TOOK(");
+    uart_putdec(ms);
+    uart_puts(" ms) ");
+    if (ms >= TEST_FAR_MS && !current_test->failed)
+        test_fail("it took as long as the timeout of a call that something else has to end (see TOOK)");
+}
+
 void test_run_all(void) {
     // Legacy console transition tests require the serial recovery posture.
     // Select it explicitly for the fixture; the real boot policy is restored
@@ -6575,7 +6656,12 @@ void test_run_all(void) {
         uart_puts(current_test->name);
         uart_puts(" ... ");
 
+        (void)timer_longest_gap_ms_for_test();
+        g_test_yield_budget_ns = TEST_YIELD_BUDGET_NS;
+        const u64 begun = timer_now_ns();
         current_test->fn();
+        say_a_stop();
+        say_a_long_test(begun);
 
         // A lock first, since what follows may sleep, which ends the boot under one. An assertion
         // between a lock and its unlock leaves it held, and every demand fault is refused from there on.
@@ -6949,7 +7035,9 @@ void test_run_all(void) {
     uart_putdec(g_test_yield_deep);
     uart_puts(" needed >1 yield, ");
     uart_putdec(proc_wait_timeout_total);
-    uart_puts(" child-Proc expiries\n");
+    uart_puts(" child-Proc expiries, ");
+    uart_putdec(g_stops_said);
+    uart_puts(" tests in which CPU 0 stood\n");
 
     current_test = NULL;
     (void)proc_test_serial_sak(serial_posture);

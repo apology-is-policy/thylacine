@@ -553,13 +553,13 @@ static void oti_parent_entry(void *arg) {
 // failure in these tests uses.
 #define OTI_YIELD_UNTIL(cond)                                               \
     do {                                                                    \
-        u64  _oy_deadline = timer_now_ns() + TEST_YIELD_BUDGET_NS;          \
+        struct test_limit _oy_deadline = test_limit(TEST_YIELD_BUDGET_NS);          \
         bool _oy_spun = false, _oy_deep = false;                            \
         TEST_YIELD_BUMP(g_test_yield_calls);                                \
         while (!(cond)) {                                                   \
             if (_oy_spun) _oy_deep = true;                                  \
             _oy_spun = true;                                                \
-            OTI_CHECK(timer_now_ns() < _oy_deadline,                        \
+            OTI_CHECK(test_limit_left(&_oy_deadline),                        \
                 "OTI_YIELD_UNTIL budget exhausted waiting for: " #cond);    \
             sched();                                                        \
         }                                                                   \

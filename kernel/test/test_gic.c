@@ -106,8 +106,8 @@ void test_gic_irq_barrier(void) {
         u64 ticket = gic_barrier_send(cpu);
         TEST_ASSERT(ticket != 0, "a ticket is taken for a live peer");
         TEST_EXPECT_EQ(gic_barrier_requests(cpu), ticket, "the ticket is the request count");
-        u64 start = timer_now_ns();
-        while (!gic_barrier_reached(cpu, ticket) && timer_now_ns() - start < 100000000ull)
+        struct test_limit start = test_limit(TEST_YIELD_BUDGET_NS);
+        while (!gic_barrier_reached(cpu, ticket) && test_limit_left(&start))
             __asm__ volatile("yield" ::: "memory");
         TEST_ASSERT(gic_barrier_reached(cpu, ticket), "the peer serves its ticket");
         TEST_ASSERT(!gic_barrier_reached(cpu, ticket + 1),
@@ -139,8 +139,8 @@ void test_gic_irq_barrier(void) {
 static struct { u32 line[2], wrong[2]; bool here, go, exited; } g_triggers;
 
 static bool trigger_sees(const bool *what) {
-    const u64 since = timer_now_ns();
-    while (!__atomic_load_n(what, __ATOMIC_ACQUIRE)) if (timer_now_ns() - since >= TEST_YIELD_BUDGET_NS) return false;
+    struct test_limit since = test_limit(TEST_YIELD_BUDGET_NS);
+    while (!__atomic_load_n(what, __ATOMIC_ACQUIRE)) if (!test_limit_left(&since)) return false;
     return true;
 }
 

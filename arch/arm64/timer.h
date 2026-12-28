@@ -102,6 +102,10 @@ void timer_irq_handler(u32 intid, void *arg);
 // Read the current tick count (incremented once per timer fire).
 // Returns 0 before timer_init runs.
 u64 timer_get_ticks(void);
+#ifdef KERNEL_TESTS
+// CPU 0 only: the longest it has gone without a tick since the last call, up to now.
+u64 timer_longest_gap_ms_for_test(void);
+#endif
 
 // Read CNTVCT_EL0 (the virtual architectural counter; not affected by
 // ticks). Useful for fine-grained delta measurements; coarse ticks come
