@@ -395,9 +395,10 @@ impl Tile {
                 // or past the rule's) is the line the rule precedes: the
                 // episode ends here, not at an op (transcript::end_rule). A
                 // scroll re-reports older cells with their OLD serials, so
-                // it does not end it; a bare newline changes no cell.
+                // it does not end it; a bare newline changes no cell; and
+                // blanks are no line (a prompt begins with a row of them).
                 if let Some(rule) = self.scrollback.rule_open() {
-                    if changed.iter().any(|(_, _, c)| c.span >= rule && c.span != 0) {
+                    if changed.iter().any(|(_, _, c)| c.span >= rule && c.span != 0 && c.ch != ' ') {
                         self.scrollback.end_rule();
                     }
                 }
@@ -2379,6 +2380,77 @@ mod tests {
         assert!(t.pinned, "and the view stays pinned");
     }
 
+    /// What ut writes round a command in a tile of 20 columns: the line, what
+    /// the command said in its zone, a row's width of blanks, the exit, and the
+    /// next prompt, which erases from the row that it begins on.
+    fn seam_command(line: &str, said: &str) -> String {
+        let z = |b: &str| alloc::format!("\x1b]1936;v1;{b}\x1b\\");
+        alloc::format!(
+            "{line}\r\n{}{}{said}\x1b[m\x1b[?7h{}\r{}{}{}\r\x1b[J$ ",
+            z("/zone"),
+            z("zone;k=output"),
+            " ".repeat(20),
+            z("mark;k=exit;code=0"),
+            z("/zone"),
+            z("zone;k=prompt"),
+        )
+    }
+
+    /// A command's last line without a line break is a line of its output, with
+    /// nothing glued to it; one with a line break, a command that says nothing
+    /// and one that clears the screen leave no line behind that they did not
+    /// write.
+    #[test]
+    fn a_last_line_without_a_line_break_is_a_line_of_the_output() {
+        let long = "12345678901234567890ab";
+        for (said, want) in [
+            ("one", vec!["one"]),
+            ("one\r\ntwo", vec!["one", "two"]),
+            ("one\r\n", vec!["one"]),
+            ("", vec![]),
+            ("\x1b[H\x1b[2J\x1b[3J", vec![]),
+            ("\x1b[H\x1b[2J\x1b[3Jone", vec!["one"]),
+            (long, vec![long]),
+            (&long[..20], vec![&long[..20]]),
+        ] {
+            // From the top of the screen, and from its last row.
+            for above in ["", "a\r\nb\r\nc\r\n"] {
+                let mut v = vt::Vt::new(20, 4);
+                v.set_capture_events(true);
+                let mut p = kaua_term::Producer::new(&v);
+                let mut t = Tile::new(20, 4, libhalcyon::theme::daylight_palette());
+                seam_step(&mut t, &mut p, &mut v, above.as_bytes());
+                seam_step(&mut t, &mut p, &mut v, b"\x1b]1936;v1;zone;k=prompt\x1b\\\r\x1b[J$ ");
+                seam_step(&mut t, &mut p, &mut v, seam_command("cat f", said).as_bytes());
+                // Four commands that say nothing scroll all of it into the history.
+                for _ in 0..4 {
+                    seam_step(&mut t, &mut p, &mut v, seam_command(":", "").as_bytes());
+                }
+                // Every line of the history in its order, whichever block is
+                // open when its row leaves the screen, blanks and all.
+                let sb = &t.scrollback;
+                let lines: Vec<String> = sb
+                    .frozen_blocks()
+                    .iter()
+                    .chain(core::iter::once(sb.open_block()))
+                    .flat_map(|b| b.items.iter())
+                    .map(|it| match it {
+                        Item::Line(l) => l.cells.iter().map(|c| c.ch).collect(),
+                        _ => String::from("not a line"),
+                    })
+                    .collect();
+                let at = lines
+                    .iter()
+                    .position(|l| l == "$ cat f")
+                    .unwrap_or_else(|| panic!("no prompt in {lines:?}"));
+                let rest = &lines[at + 1..];
+                let (out, after) = rest.split_at(want.len().min(rest.len()));
+                assert_eq!(out, want, "after {said:?} below {above:?}: {lines:?}");
+                assert!(!after.is_empty() && after.iter().all(|l| l == "$ :"), "{lines:?}");
+            }
+        }
+    }
+
     /// A fragment that scrolled off stops being continued when row 0 restarts;
     /// the next rows to leave, in the same chunk, must not glue to it.
     #[test]
@@ -3384,6 +3456,37 @@ mod tests {
             Some(Item::Line(l)) => assert_eq!((l.cells.len(), l.episode), (1, 2)),
             other => panic!("the grid's row: {:?}", other.map(|_| ())),
         }
+    }
+
+    /// A rule that ends what a command says stands above the prompt: the blanks
+    /// between the two are no line.
+    #[test]
+    fn a_rule_at_the_end_of_the_output_outlives_the_blanks_before_the_prompt() {
+        let mut v = vt::Vt::new(20, 4);
+        v.set_capture_events(true);
+        let mut p = kaua_term::Producer::new(&v);
+        let mut t = Tile::new(20, 4, libhalcyon::theme::daylight_palette());
+        seam_step(&mut t, &mut p, &mut v, b"\r\x1b[J$ ");
+        let said = seam_command("cat f", "text\r\n\x1b]1936;v1;rule\x1b\\");
+        seam_step(&mut t, &mut p, &mut v, said.as_bytes());
+        let (lb, _) = t.scrollback.live_block(
+            t.grid.cells(),
+            20,
+            t.grid.content_rows(),
+            t.grid.wrapped(),
+            &t.spans,
+            false,
+        );
+        let shape: Vec<String> = lb
+            .items
+            .iter()
+            .map(|it| match it {
+                Item::Line(l) => l.cells.iter().map(|c| c.ch).collect(),
+                Item::Rule => String::from("---"),
+                _ => String::from("?"),
+            })
+            .collect();
+        assert_eq!(shape, ["$ cat f", "text", "---", "$ "]);
     }
 
     /// The `la` shape: a `pre` box on the live grid with an obj path per

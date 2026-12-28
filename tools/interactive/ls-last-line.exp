@@ -1,0 +1,58 @@
+#!/usr/bin/expect -f
+# tools/interactive/ls-last-line.exp -- a command's last line without a line break is not
+# erased by the prompt after it.
+#
+# The shell's prompt erases the row it begins on. Before each prompt ut writes a row's width
+# of blanks and a carriage return, which ends on a row of its own whatever column the command
+# stopped in. The host tests of libutopia, vt and halcyond look at the screen after it; this is
+# the shell of the image, on a terminal of its own whose width is set here:
+#
+#   no line break:  the blanks follow the text at once, as many as the terminal is wide, and
+#                   then the prompt's own erase
+#   a line break:   the same blanks, on the empty row that the cursor stands on
+#   another width:  the terminal is narrower from one command to the next, and the blanks
+#                   before the very next prompt are as many as it is wide now
+#
+# The text is in capitals only in what `tr` writes, so the echo of a typed line answers no
+# wait; and the first capital after it is the J of the prompt's erase.
+#
+# HVF: shell output on the serial console, no device surface.
+set ::env(THYLACINE_ACCEL) hvf
+source [file join [file dirname [info script]] lib.exp]
+
+# `cmd` writes `text`; between it and the prompt's erase stand `gap` and `cols` blanks.
+proc prompt_after {cmd text gap cols what} {
+    global timeout lc_cmd_timeout
+    lc_send $cmd
+    set timeout $lc_cmd_timeout
+    expect {
+        -re "${text}(\[^A-Z\]*)\r\x1b\\\[J" { set between $expect_out(1,string) }
+        -re {EXTINCTION:} { lc_extinction_fail "last-line: $what" }
+        timeout { lc_fail "last-line: no prompt after $what" }
+        eof { lc_fail "EOF: last-line: $what" }
+    }
+    set want "$gap\x1b\[m\x1b\[?7h[string repeat " " $cols]\r"
+    if {$between ne $want} {
+        lc_fail "last-line: $what: between the text and the prompt stands '[string map {\x1b ESC \r CR \n LF} $between]' ([string length $between] bytes), want '[string map {\x1b ESC \r CR \n LF} $want]'"
+    }
+    lc_step "saw: $what: $cols blanks before the prompt"
+}
+
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+lc_send "ptyhost"
+lc_expect "job control active" "a shell on a terminal of its own"
+lc_run_expect "echo inner-shell | tr a-z A-Z" "INNER-SHELL"
+
+lc_send "echo winsize 64 20 > /dev/pts/0ctl"
+prompt_after "echo -n no-line-break | tr a-z A-Z" "NO-LINE-BREAK" "" 64 "a line without a line break"
+prompt_after "echo a-line-break | tr a-z A-Z" "A-LINE-BREAK" "\r\n" 64 "a line with one"
+lc_send "echo -n the file has one line | tr a-z A-Z > last-line"
+prompt_after "cat last-line" "HAS ONE LINE" "" 64 "a file without a line break at its end"
+prompt_after "echo winsize 48 20 > /dev/pts/0ctl; echo -n narrower-now | tr a-z A-Z" "NARROWER-NOW" "" 48 "a command that the terminal was made narrower in"
+lc_send "rm last-line"
+lc_send "exit"
+lc_run_expect "echo outer-shell | tr a-z A-Z" "OUTER-SHELL"
+lc_pass "last-line: a last line without a line break stands above the prompt, at the width the terminal has now"
+lc_quit
+exit 0
