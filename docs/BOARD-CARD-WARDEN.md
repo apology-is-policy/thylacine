@@ -273,6 +273,38 @@ the footprint at two instants. The samples cannot rule out temporary
 allocations. The run did not confirm shutdown or persistence across a
 clean restart because serial secure attention was absent from bootargs.
 
+### Orderly shutdown and a second login
+
+Leda repeated the test with `thylacine.serial-sak=1` on QEMU 10.0.11
+`raspi4b` without KVM (Yap 1210). Both starts used the same card image,
+the kernel from `9047268ea`, joey and viv from `2e23a20b7`, and the QEMU
+Warden. The later candidate `f155ea87e` changed joey and viv, so these
+results apply to the earlier combination.
+
+1. The first run (697 s) reached login and read 40,000,000 bytes in
+   9 s. The cardfs page counts before and after the read were again
+   124 total and 11 page-table pages. The guest wrote a line without
+   an explicit sync. With power authorization through an imperium,
+   `fshalt` reached `power: switching off` in 1.8 s from the request.
+   QEMU exited on its own.
+2. The second run (695 s) reached login and read back the line.
+   The network-dependent `viv run /vivarium/pheno` was refused because
+   the manifest granted `/net` and no network was mounted there.
+
+The line survived an orderly shutdown. This does not establish when the
+line became durable or whether it would survive a sudden power cut.
+The shutdown message precedes the firmware call. On real hardware
+confirm that power is off before removing media.
+
+During the second run cardfs reported a request taking 3 s. A concurrent
+118 MB host write to the same microSD is a possible cause. The diagnostic
+truncates to whole seconds. Its first threshold is 2 s and subsequent
+thresholds are twice the last recorded duration (`OnCard::note` and
+`OnCard::tell`).
+Retain this as an unexplained delay. For comparison, repeat with the
+host write absent and then present, using the same workload and logging
+request times. Neither guest provides physical uConsole throughput.
+
 ### Wired recovery before writable board tests
 
 The buttonless keeper carries out a shutdown request. A shell still
