@@ -564,6 +564,11 @@ static size_t format_memory(const struct Proc *reader, char *buf, size_t cap) {
     n = fmt_udec(buf, cap, off, capacity_pool_charged()); off += n;
     n = fmt_str(buf, cap, off, " pages\n"); if (!n) return 0; off += n;
 
+    // Of those, what a cache gives back when a program asks for memory.
+    n = fmt_str(buf, cap, off, "spare:    "); if (!n) return 0; off += n;
+    n = fmt_udec(buf, cap, off, capacity_pool_spare()); off += n;
+    n = fmt_str(buf, cap, off, " pages\n"); if (!n) return 0; off += n;
+
     // MM-1: the accounts' count of the same pages, and the pairings they caught broken.
     n = fmt_str(buf, cap, off, "ledger:   "); if (!n) return 0; off += n;
     n = fmt_udec(buf, cap, off, account_pool_share()); off += n;

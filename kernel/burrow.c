@@ -1193,6 +1193,17 @@ static void burrow_free_internal(struct Burrow *v) {
 // Refcount ops.
 // =============================================================================
 
+// Under v->lock, after every change of who holds `v`, and of its pages while the cache alone does.
+// The pool can have an idle image's pages for the asking (image_cache_reclaim), so they are not in
+// anybody's way there.
+static void spare_settle_locked(struct Burrow *v) {
+    const bool idle = v->cached && v->handle_count == 1 && v->mapping_count == 0;
+    const u32  now  = idle && pagemap_live(&v->pm) ? (u32)pagemap_resident(&v->pm) : 0u;
+    if (now == v->spare) return;
+    capacity_spare_moved(v->spare, now);
+    v->spare = now;
+}
+
 void burrow_ref(struct Burrow *v) {
     if (!v)                       extinction("burrow_ref(NULL)");
     if (v->magic != VMO_MAGIC)    extinction("burrow_ref of corrupted BURROW");
@@ -1208,6 +1219,7 @@ void burrow_ref(struct Burrow *v) {
         extinction("burrow_ref on BURROW with both counts=0 (already freed?)");
     }
     v->handle_count++;
+    spare_settle_locked(v);
     spin_unlock(&v->lock);
 }
 
@@ -1475,6 +1487,7 @@ bool burrow_unref_charged(struct Burrow *v, struct burrow_charge *out) {
         v->charge_as_id = 0;
         v->charge_pages = 0;
     }
+    spare_settle_locked(v);
     bool let_go = !should_free && burrow_only_cached_locked(v);
     int  dc     = let_go ? v->spoor->dc    : 0;
     u64  devno  = let_go ? v->spoor->devno : 0;
@@ -1552,6 +1565,7 @@ struct Burrow *burrow_release_mapping_settled_deferred(struct Burrow *v,
     // close may sleep. A handle reference carries the question to burrow_free_deferred.
     bool let_go = !should_free && burrow_only_cached_locked(v);
     if (let_go) v->handle_count++;
+    spare_settle_locked(v);
     spin_unlock(&v->lock);
     // A payer's record goes back here too, like every other charge, and not with the free:
     // that comes after the hold, and a sibling that takes the lock in between finds the
@@ -2433,6 +2447,9 @@ u32 burrow_image_strip(struct Burrow *v, u32 want) {
         freed++;
         slot = took + 1;
     }
+    spin_lock(&v->lock);
+    spare_settle_locked(v);
+    spin_unlock(&v->lock);
     return freed;
 }
 

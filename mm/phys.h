@@ -113,7 +113,17 @@ u32  capacity_pool_pages(void);     // free there, minus the reserve: the defaul
 u32  capacity_pool_charged(void);   // user pages allocated and not yet freed, exempt included
 struct pressure;
 struct pressure *capacity_pressure(void);   // the pool's level; judged under the account tree's lock
-const u64 *capacity_pool_count(void);       // what capacity_pool_charged reads, for that judgement
+
+// Of the charged pages, those that a cache holds and gives back when the pool asks
+// (capacity_set_reclaim): what users' 9P sessions have cached, and the images that no program
+// maps. They are charged, and in nobody's way. What a program may still have, and how near the
+// pool is to its end, goes by the others: capacity_pool_taken.
+u32  capacity_pool_spare(void);
+u32  capacity_pool_taken(void);
+void capacity_judge(void);                  // the pool's level afresh, under the account tree's lock
+// Some that were `was` are `now`, with no page allocated or freed. Any lock may be held but a run
+// queue's and the account tree's.
+void capacity_spare_moved(u32 was, u32 now);
 u32  capacity_reserve_pages(void);  // the TCB reserve
 
 // A user allocation: charged to the pool (refused past it unless `exempt`),
@@ -130,6 +140,9 @@ struct page *alloc_user_pages_for(struct MemoryAccount *sponsor, unsigned order,
 // nothing and counts as none on `sponsor`. A caller may hold a spinlock, so no limit is
 // asked: where one is set, on `sponsor` or above it, there is nothing to have.
 struct page *alloc_user_pages_spare(struct MemoryAccount *sponsor, unsigned order, unsigned flags);
+// One page of those, for a cache that gives it back when the pool asks: spare from its first
+// moment to its free.
+struct page *alloc_user_cache_page(struct MemoryAccount *sponsor);
 
 // Single pages for a caller that must have all of them or none: `n` are asked of the
 // sponsor's limits and of the pool in one step, and then taken one by one. Refused, nobody

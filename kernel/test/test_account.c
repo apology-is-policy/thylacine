@@ -329,8 +329,8 @@ void test_account_ledger_reconciles_with_the_pool(void) {
 void test_account_blocks_that_exist_are_the_ledger(void) {
     struct Burrow *b = burrow_create_anon(4 * PAGE_SIZE, false);
     struct KObj_DMA *k = kobj_dma_create(3 * PAGE_SIZE, NULL);
-    u64 alloc = 0, meta = 0, sponsored = 0, pooled = 0;
-    u32 charged = 0;
+    u64 alloc = 0, meta = 0, sponsored = 0, pooled = 0, cached = 0;
+    u32 charged = 0, spare = 0;
     bool steady = false;
     for (u32 tries = 0; b && k && !steady && tries < 64u; tries++) {
         alloc = alloc_of(account_root());
@@ -338,6 +338,8 @@ void test_account_blocks_that_exist_are_the_ledger(void) {
         charged = capacity_pool_charged();
         sponsored = phys_block_pages_for_test(PG_SPONSORED);
         pooled = phys_block_pages_for_test(PG_USER);
+        cached = phys_block_pages_for_test(PG_SPARE) + image_cache_idle_pages_for_test();
+        spare = capacity_pool_spare();
         steady = alloc == alloc_of(account_root()) && meta == meta_of(account_root()) &&
                  charged == capacity_pool_charged();
         if (!steady) sched();
@@ -348,6 +350,7 @@ void test_account_blocks_that_exist_are_the_ledger(void) {
     TEST_ASSERT(steady, "the counters held still across a walk");
     TEST_EXPECT_EQ(sponsored, alloc, "ALLOC is the sponsored blocks, to the page");
     TEST_EXPECT_EQ(pooled + meta, (u64)charged, "the pool is the PG_USER blocks and thread pages");
+    TEST_EXPECT_EQ(cached, (u64)spare, "of that a cache's pages are spare, and those of the images that nobody uses");
     TEST_ASSERT(sponsored >= pooled + 4u, "control: a raw block is sponsored and outside the pool");
 }
 

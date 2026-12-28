@@ -286,6 +286,7 @@ paddr_t phys_ram_end(void) {
 static u32 g_user_pool_pages;
 static u32 g_user_reserve_pages;
 static u64 g_user_pool_charged;      // never more than 32 bits can say (pool_charge)
+static u64 g_user_pool_spare;        // of those, what a cache gives back when asked (phys.h)
 // The pool's own level (thylacine/pressure.h), judged by account.c for whoever reads the pool.
 static struct pressure g_user_pool_pressure;
 
@@ -309,8 +310,29 @@ u32 capacity_reserve_pages(void) { return g_user_reserve_pages; }
 u32 capacity_pool_charged(void)  {
     return (u32)__atomic_load_n(&g_user_pool_charged, __ATOMIC_SEQ_CST);
 }
-const u64 *capacity_pool_count(void) { return &g_user_pool_charged; }
 struct pressure *capacity_pressure(void) { return &g_user_pool_pressure; }
+u32 capacity_pool_spare(void) {
+    return (u32)__atomic_load_n(&g_user_pool_spare, __ATOMIC_SEQ_CST);
+}
+
+// What is charged and not spare. Whoever moves one of the two counts reads both after it, and all
+// of that is sequentially consistent, so the later of two movers sees what both have done and meets
+// the threshold that they cross together. Between a page's two counts it can be off by that page.
+static u64 pool_taken(u64 charged) {
+    const u64 spare = __atomic_load_n(&g_user_pool_spare, __ATOMIC_SEQ_CST);
+    return charged > spare ? charged - spare : 0u;
+}
+u32 capacity_pool_taken(void) { return (u32)pool_taken(capacity_pool_charged()); }
+
+void capacity_judge(void) {
+    pressure_judge(&g_user_pool_pressure, g_user_pool_pages, 0u, &g_user_pool_charged, &g_user_pool_spare);
+}
+
+void capacity_spare_moved(u32 was, u32 now) {
+    __atomic_fetch_add(&g_user_pool_spare, (u64)now - was, __ATOMIC_SEQ_CST);
+    pressure_moved(&g_user_pool_pressure, pool_taken(capacity_pool_charged()));
+    pressure_deliver();
+}
 
 // Refuses a non-exempt charge that would take the pool past its size, counts
 // every charge that proceeds. Returns false having changed nothing.
@@ -322,7 +344,7 @@ static bool pool_take(u32 npages, bool exempt) {
         if (!exempt && cur + npages > pool)  return false;   // the machine-wide bound
         if (__atomic_compare_exchange_n(&g_user_pool_charged, &cur, cur + npages,
                                         true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-            pressure_rose(&g_user_pool_pressure, cur + npages);
+            pressure_rose(&g_user_pool_pressure, pool_taken(cur + npages));
             return true;
         }
     }
@@ -348,7 +370,7 @@ static void pool_uncharge(u32 npages) {
         u64 nv = (cur >= npages) ? cur - npages : 0;
         if (__atomic_compare_exchange_n(&g_user_pool_charged, &cur, nv,
                                         true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-            pressure_fell(&g_user_pool_pressure, nv);
+            pressure_fell(&g_user_pool_pressure, pool_taken(nv));
             pressure_deliver();
             return;
         }
@@ -567,6 +589,16 @@ struct page *alloc_user_pages_spare(struct MemoryAccount *sponsor, unsigned orde
     return user_block(sponsor, order, flags | KP_NOWAIT, false, false, false);
 }
 
+// Counted as spare first and charged then, and the other way round in free_pages: the pool's look
+// at its level comes last in both, and finds what it was. Without the page it is one more taken.
+struct page *alloc_user_cache_page(struct MemoryAccount *sponsor) {
+    __atomic_fetch_add(&g_user_pool_spare, 1u, __ATOMIC_SEQ_CST);
+    struct page *p = alloc_user_pages_spare(sponsor, 0, 0);
+    if (p) p->flags |= PG_SPARE;
+    else   capacity_spare_moved(1u, 0u);
+    return p;
+}
+
 // Charged when both have room, and not while the pool looks for it: until then the pages are
 // there for whoever touches one. Between the look and the charge somebody else can have taken
 // the room; then it looks again.
@@ -633,7 +665,8 @@ void free_pages(struct page *p, unsigned order) {
     // The ledger first: it reads PG_USER to tell pool pages from raw ones.
     if (p->flags & PG_SPONSORED) account_release_block(p, order);
     if (p->flags & PG_USER) {
-        p->flags &= ~PG_USER;
+        if (p->flags & PG_SPARE) __atomic_fetch_sub(&g_user_pool_spare, 1ull << order, __ATOMIC_SEQ_CST);
+        p->flags &= ~(PG_USER | PG_SPARE);
         pool_uncharge(1u << order);
     }
     if (mag_free(p, order)) return;

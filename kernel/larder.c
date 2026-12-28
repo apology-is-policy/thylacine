@@ -33,6 +33,13 @@ void larder_init(struct larder *l) {
     spin_lock_init(&l->lock);
 }
 
+// A cached page of the pool's is spare: larder_reclaim gives it back. The tables stay.
+static void *page_alloc(const struct larder *l) {
+    if (!l->pooled) return mem_alloc(l, LARDER_PAGE_SIZE, 0);
+    struct page *p = alloc_user_cache_page(account_system_cache());
+    return p ? pa_to_kva(page_to_pa(p)) : NULL;
+}
+
 // The sessions on the pool that cache pages, so that it can have them back. Taken before one
 // l->lock. A session joins once it holds a page, so each on the list paid for a page table.
 static spin_lock_t    g_pooled_lock = SPIN_LOCK_INIT;
@@ -822,7 +829,7 @@ static void page_bufs_set(struct larder *l, u32 n) { __atomic_store_n(&l->page_b
 // it has.
 static s32 page_slot_locked(struct larder *l, s32 full) {
     bool room = full < 0 && (l->page_free >= 0 || l->page_used < l->page_cap);
-    void *at  = room ? mem_alloc(l, LARDER_PAGE_SIZE, 0) : NULL;
+    void *at  = room ? page_alloc(l) : NULL;
     if (!at) {
         if (l->page_bufs == 0) return -1;
         s32 vi = full < 0 ? page_clock_evict_locked(l) : full;

@@ -78,7 +78,7 @@ void test_pressure_thresholds_are_where_the_level_changes(void) {
             for (u64 reserved = 0; reserved <= lim; reserved += 1u + lim / 5u) {
                 for (u64 used = 0; used + reserved <= lim + 3u; used++) {
                     struct pressure p = { .level = was };
-                    pressure_judge(&p, lim, reserved, &used);
+                    pressure_judge(&p, lim, reserved, &used, NULL);
                     TEST_EXPECT_EQ(p.level, pressure_level(lim, used + reserved, was), "judged by the rule");
                     TEST_EXPECT_EQ(p.gen, (u64)(p.level != was), "and counted when it changed");
                     for (u64 to = 0; to + reserved <= lim + 3u; to++) {
@@ -693,6 +693,73 @@ static u32 judged_beside(struct MemoryAccount *a, bool leaves) {
     pressure_judge_hook_for_test(&a->pressure[CLASS_ALLOC], a_page_beside);
     account_tree_unlock(s);
     return ask(a).level;
+}
+
+// A page that a cache gives back when asked is charged and in nobody's way: with 48 of them more, or
+// fewer, half as many pages short of a WARNING, no level, room or threshold moves.
+void test_pressure_what_a_cache_holds_is_not_taken(void) {
+    enum { N = 48 };
+    static struct page *got[N];
+    struct press o;
+    const char *error = NULL;
+    for (u32 i = 0; i < N; i++) got[i] = NULL;
+    u32 parked = 0;
+    PC(press_begin(&o), "three accounts");
+    const u32 pool = capacity_pool_pages(), spare = capacity_pool_spare();
+    parked = pool - (pool - 1u) / 8u - N / 2u - capacity_pool_taken();      // a WARNING, less 24
+    capacity_pool_park_for_test(parked);
+    const struct account_query q = ask(o.a);
+    const u64 told = pressure_told_for_test();
+    const u32 charged = capacity_pool_charged();
+    bool all = true;
+    for (u32 i = 0; i < N; i++) all = (got[i] = alloc_user_cache_page(account_system_cache())) != NULL && all;
+    const u32 more = capacity_pool_charged() - charged, held = capacity_pool_spare() - spare;
+    const struct account_query with = ask(o.a);
+    for (u32 i = 0; i < N; i++) { if (got[i]) free_pages(got[i], 0); got[i] = NULL; }
+    const struct account_query after = ask(o.a);
+    const u64 heard = pressure_told_for_test() - told;
+    const u32 left = capacity_pool_spare() - spare;
+    for (u32 i = 0; i < N; i++) got[i] = alloc_user_pages_for(o.a, 0, 0, false);
+    const u32 level = ask(o.a).level;
+    PC(q.level == ACCOUNT_NORMAL, "premise: some pages short of a WARNING");
+    PC(all && more == N && held == N, "a cache has 48 pages, charged and spare");
+    PC(with.level == ACCOUNT_NORMAL && with.generation == q.generation, "the level is what it was");
+    PC(with.headroom == q.headroom && after.headroom == q.headroom, "and so is what a program may still have");
+    PC(heard == 0u && left == 0u, "nobody was told, and with the pages the count has gone");
+    PC(level == ACCOUNT_WARNING, "control: as many pages of a program's are a WARNING");
+done:
+    for (u32 i = 0; i < N; i++) if (got[i]) free_pages(got[i], 0);
+    if (parked) capacity_pool_unpark_for_test(parked);
+    error = press_end(&o, error);
+    TEST_ASSERT(error == NULL, error);
+}
+
+// The pages of an image become spare when its last user goes and are taken again when one comes,
+// with nothing allocated or freed. Whoever waits for a level hears of either.
+void test_pressure_pages_that_become_spare_are_told(void) {
+    struct press o;
+    const char *error = NULL;
+    u32 parked = 0;
+    PC(press_begin(&o), "three accounts");
+    parked = capacity_pool_pages() - capacity_pool_taken();
+    capacity_pool_park_for_test(parked);
+    const u32 full = ask(o.a).level;
+    u64 told = pressure_told_for_test();
+    capacity_spare_moved(0, parked);
+    const bool heard = pressure_told_for_test() > told;
+    const struct account_query idle = ask(o.a);
+    told = pressure_told_for_test();
+    capacity_spare_moved(parked, 0);
+    const bool again = pressure_told_for_test() > told;
+    const u32 used = ask(o.a).level;
+    PC(full == ACCOUNT_CRITICAL, "premise: a full pool");
+    PC(heard && idle.level == ACCOUNT_NORMAL, "its pages become spare: told, and the level is left");
+    PC(idle.headroom == (u64)parked << PAGE_SHIFT, "all of them may be had");
+    PC(again && used == ACCOUNT_CRITICAL, "they are taken again: told, and it is back");
+done:
+    if (parked) capacity_pool_unpark_for_test(parked);
+    error = press_end(&o, error);
+    TEST_ASSERT(error == NULL, error);
 }
 
 void test_pressure_a_charge_beside_a_judgement_is_not_missed(void) {

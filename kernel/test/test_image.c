@@ -39,6 +39,8 @@
 #include <thylacine/spoor.h>
 #include <thylacine/types.h>
 
+#include "../../mm/phys.h"
+
 // Models a content server: its images are shared and cached (vote 114).
 static bool fake_content_versioned(struct Spoor *c) {
     (void)c;
@@ -544,6 +546,41 @@ void test_image_handover_when_only_the_cache_is_left(void) {
     TEST_EXPECT_EQ((u64)g_image_keep_closes, 1ull, "closed with its mapping");
     keep_reset();
     TEST_EXPECT_EQ(image_cache_live_count_for_test(), 0, "cleaned");
+}
+
+// The pages of an image are spare in the pool while the cache alone holds it, by whatever way its
+// last user went, and what it no longer has is not.
+void test_image_idle_pages_are_spare(void) {
+    (void)image_cache_evict_idle_for_test();
+    const u32 base = capacity_pool_spare();
+    struct Burrow *b = image_lookup_or_create(mk_spoor(0x5A00, 1), 0, 4 * PAGE_SIZE, false, BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
+    struct Burrow *own = image_lookup_or_create(mk_private_spoor(0x5A01, 1), 0, PAGE_SIZE, false, BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
+    TEST_ASSERT(b != NULL && own != NULL, "an image, and one that is not the cache's");
+    for (size_t i = 0; i < 3; i++) burrow_file_install_page_for_test(b, i);
+    burrow_file_install_page_for_test(own, 0);
+    burrow_ref(own);
+    burrow_unref(own);
+    const u32 used = capacity_pool_spare() - base;
+    burrow_unref(b);
+    const u32 idle = capacity_pool_spare() - base;
+    struct Burrow *hit = image_lookup_or_create(mk_spoor(0x5A00, 1), 0, 4 * PAGE_SIZE, false, BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
+    const u32 found = capacity_pool_spare() - base;
+    burrow_unref(hit);
+    const u32 again = capacity_pool_spare() - base, charged = capacity_pool_charged();
+    const u32 freed = burrow_image_strip(b, 2);
+    const u32 stripped = capacity_pool_spare() - base, fewer = charged - capacity_pool_charged();
+    const u32 walked = image_cache_idle_pages_for_test();
+    (void)image_cache_evict_idle_for_test();
+    const u32 left = capacity_pool_spare() - base;
+    burrow_unref(own);
+    TEST_EXPECT_EQ(used, 0u, "in use, or not the cache's: nothing is spare");
+    TEST_EXPECT_EQ(idle, 3u, "its last user goes: its three pages are");
+    TEST_ASSERT(hit == b, "it is found again");
+    TEST_EXPECT_EQ(found, 0u, "and they are not");
+    TEST_EXPECT_EQ(again, 3u, "until that one goes");
+    TEST_ASSERT(freed == 2u && fewer >= 2u, "the pool has two of them back");
+    TEST_ASSERT(stripped == 1u && walked == 1u, "one is left");
+    TEST_EXPECT_EQ(left, 0u, "and goes with the image");
 }
 
 // The reclaim answers how many files it closed: an entry whose file something

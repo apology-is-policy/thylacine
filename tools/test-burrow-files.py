@@ -27,8 +27,13 @@ MUTANTS=[
  ('drop-looks-after-its-hold','burrow','    bool let_go = !should_free && burrow_only_cached_locked(v);\n    int  dc     = let_go ? v->spoor->dc    : 0;\n    u64  devno  = let_go ? v->spoor->devno : 0;\n    bool unnamed = v->unnamed;\n    spin_unlock(&v->lock);\n    hold_gap(v, BURROW_AFTER_DROP);\n','    spin_unlock(&v->lock);\n    hold_gap(v, BURROW_AFTER_DROP);\n    bool let_go = !should_free && burrow_only_cached_locked(v);\n    int  dc     = let_go ? v->spoor->dc    : 0;\n    u64  devno  = let_go ? v->spoor->devno : 0;\n    bool unnamed = v->unnamed;\n','sessions','sanitizer: heap-use-after-free'),
  ('device-read-after-the-hold','burrow','        image_cache_reclaim_unnamed(dc, devno);\n','        image_cache_reclaim_unnamed(v->spoor->dc, devno);\n','sessions','sanitizer: heap-use-after-free'),
  ('entry-leaves-with-its-mark','image','    b->cached = false;\n','','sessions','the cache still names'),
+ ('a-user-comes-and-the-pages-stay-spare','burrow','    v->handle_count++;\n    spare_settle_locked(v);\n','    v->handle_count++;\n','sessions','are counted as spare, and|less than nothing is spare'),
+ ('a-handle-goes-and-they-stay-taken','burrow','    spare_settle_locked(v);\n    bool let_go = ','    bool let_go = ','sessions','are counted as spare, and|less than nothing is spare'),
+ ('a-mapping-goes-and-they-stay-taken','burrow','    if (let_go) v->handle_count++;\n    spare_settle_locked(v);\n','    if (let_go) v->handle_count++;\n','sessions','are counted as spare, and|less than nothing is spare'),
+ ('what-the-pool-took-stays-spare','burrow','        slot = took + 1;\n    }\n    spin_lock(&v->lock);\n    spare_settle_locked(v);\n    spin_unlock(&v->lock);\n','        slot = took + 1;\n    }\n','sessions','are counted as spare, and|less than nothing is spare'),
+ ('a-mapped-image-is-spare','burrow','v->cached && v->handle_count == 1 && v->mapping_count == 0;','v->cached && v->handle_count == 1;','sessions','are counted as spare, and|less than nothing is spare'),
 ]
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--logs',type=Path,required=True);p.add_argument('--sanitize',action='store_true');p.add_argument('--mutants',action='store_true')
     p.add_argument('--only',default='',help='of the faults, those whose name matches');p.add_argument('--seeds',type=int,help='this many random runs of each kind, for a longer look')
-    burrow_host.main(p.parse_args(),'burrow-files',['burrow','vma','pagemap','addrspace','retain','image'],{'sessions':(['2500'],16)},MUTANTS)
+    burrow_host.main(p.parse_args(),'burrow-files',['burrow','vma','pagemap','addrspace','retain','image'],{'sessions':(['2500'],18)},MUTANTS)

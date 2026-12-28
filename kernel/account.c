@@ -276,11 +276,7 @@ static u64 own_limit(const struct MemoryAccount *a, unsigned cls) {
 // with no limit has nothing to judge.
 static void judge(struct MemoryAccount *a, unsigned cls) {
     if (a->limit[cls] == ACCOUNT_LIMIT_NONE) return;
-    pressure_judge(&a->pressure[cls], a->limit[cls] >> PAGE_SHIFT, a->reserved[cls], &a->used[cls]);
-}
-
-static void judge_pool(void) {
-    pressure_judge(capacity_pressure(), capacity_pool_pages(), 0u, capacity_pool_count());
+    pressure_judge(&a->pressure[cls], a->limit[cls] >> PAGE_SHIFT, a->reserved[cls], &a->used[cls], NULL);
 }
 
 // The nearest limit on `a` or above it, or the root. The caller holds the tree lock.
@@ -444,14 +440,14 @@ static u64 look(struct MemoryAccount *a, struct tightest *t) {
         if (reaches_pool(up, cls)) reads_pool = true;
     }
     if (reads_pool) {
-        judge_pool();
-        u64 pool = capacity_pool_pages(), charged = capacity_pool_charged();
+        capacity_judge();
+        u64 pool = capacity_pool_pages(), taken = capacity_pool_taken();
         u32 level = capacity_pressure()->level;
-        const u64 left = (pool > charged ? pool - charged : 0u) << PAGE_SHIFT;
+        const u64 left = (pool > taken ? pool - taken : 0u) << PAGE_SHIFT;
         for (unsigned cls = 0; cls < ACCOUNT_CLASSES; cls++)
             if ((reads >> (8u * cls)) & 1u && t->each[cls] > left) t->each[cls] = left;
         tighten(t, CLASS_ALLOC, level, left,
-                level == ACCOUNT_NORMAL ? 0u : pressure_excess(pool, charged) << PAGE_SHIFT);
+                level == ACCOUNT_NORMAL ? 0u : pressure_excess(pool, taken) << PAGE_SHIFT);
         heard += changes(capacity_pressure());
     }
     heard += __atomic_load_n(&a->refused, __ATOMIC_SEQ_CST);
