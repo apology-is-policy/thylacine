@@ -130,7 +130,7 @@ static void send(u32 value) {
 }
 
 static void somebody_takes_the_places(void) {
-    if (!d.thieves || d.nlocks) return;
+    if (!d.thieves || d.nlocks || d.ntx == places()) return;
     d.thieves--;
     while (d.ntx < places()) { d.tx[d.ntx++] = 't'; run(); }
 }
@@ -533,8 +533,9 @@ static const char *a_console_without_a_line(void) {
     const char *why = NULL;
     CHECK(start(), "it was not taken");
     d.ring = LONG;
-    for (u32 i = 0; i < 1000 && *d.ring; i++) { cons_tx_drain_from_irq(); pass(CHARACTER_NS); }
-    CHECK(d.mask == 0, "an interrupt is on");
+    u32 on = 0;
+    for (u32 i = 0; i < 1000 && *d.ring; i++) { cons_tx_drain_from_irq(); on |= d.mask; pass(CHARACTER_NS); }
+    CHECK(on == 0 && d.mask == 0, "an interrupt is on");
     CHECK(sent(LONG), "the wire has another text");
     return why;
 }
@@ -590,6 +591,12 @@ static const char *until_the_last_is_out(void) {
     const u64 from = d.now;
     CHECK(!uart_tx_drain_sync(), "it says that all is out");
     CHECK(d.now - from >= 50 * MS && d.now - from < 51 * MS, "it does not wait 50 ms");
+    // That the end did not come says nothing of a place: the next character waits for its own.
+    while (d.ntx < places()) uart_putc('x');
+    CHECK(!uart_tx_drain_sync(), "it says that all is out");
+    const u64 then = d.now;
+    uart_putc('y');
+    CHECK(d.now - then >= 20 * MS, "the wire was given up by a wait for its end");
     return why;
 }
 

@@ -80,7 +80,7 @@ FAULTS = {
     "a_wait_for_each": ("        if (!all && __atomic_load_n(&g_uart_given_up, __ATOMIC_RELAXED)) return false;\n", ""),
     "the_end_not_waited_for": ("if (!all && __atomic_load_n(&g_uart_given_up", "if (__atomic_load_n(&g_uart_given_up"),
     "given_up_for_good": ("    if (__atomic_load_n(&g_uart_given_up, __ATOMIC_RELAXED)) __atomic_store_n", "    if (0) __atomic_store_n"),
-    "given_up_though_it_moves": ("if (!all && put == __atomic_load_n(&g_uart_put, __ATOMIC_RELAXED))", "if (!all && (put || !put))"),
+    "given_up_though_it_moves": ("if (!all && put == __atomic_load_n(&g_uart_put, __ATOMIC_RELAXED))", "if (!all && put != 0xfffffffeu)"),
     "given_up_by_the_end": ("if (!all && put == __atomic_load_n(&g_uart_put, __ATOMIC_RELAXED))", "if (put == __atomic_load_n(&g_uart_put, __ATOMIC_RELAXED))"),
     "no_round_limit": ("        if (blind >= UART_TX_SPIN_MAX_ITERS) return false;\n", ""),
     "a_whole_wait_each": ("    bool waits = false;\n    uint64_t from = 0;\n", "    bool waits = false;\n    uint64_t from = 0;\n    g_uart_blind = 0;\n"),

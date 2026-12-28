@@ -523,20 +523,13 @@ int dtb_node_regs(u32 node) {
     return dtb_node_parent(node, &bus) && node != bus ? reg_tuples(node, bus, &ac, &sc, &reg) : 0;
 }
 
-static enum dtb_reg reg_on(u32 node, u32 bus, u32 idx, u64 *pa, u64 *size) {
-    u32 ac, sc, len; const u8 *p;
-    const int tuples = reg_tuples(node, bus, &ac, &sc, &p);
-    if (tuples < 0) return DTB_REG_BAD;
-    if (idx >= (u32)tuples) return DTB_REG_NONE;
-    p += (size_t)idx * (ac + sc) * 4;
-    u64 addr = prop_cells(p, ac);
-    const u64 bytes = prop_cells(p + ac * 4, sc);
-    if (bytes == 0) return DTB_REG_NONE;
+// Where the CPU has the bytes [*at, *at + bytes) of `bus`, whose widths are `ac` and `sc`: up
+// through every bus above it. The tree is no deeper than DTB_MAX_DEPTH.
+static enum dtb_reg seen_by_cpu(u32 bus, u32 ac, u32 sc, u64 bytes, u64 *at) {
+    u64 addr = *at;
     if (!range_holds(addr, bytes)) return DTB_REG_BAD;
-
-    // Up through every bus. The tree is no deeper than DTB_MAX_DEPTH.
     while (bus != DTB_NODE_ROOT) {
-        u32 parent, pac, psc; bool usable;
+        u32 parent, pac, psc, len; const u8 *p; bool usable;
         if (!dtb_node_parent(bus, &parent) || !bus_widths(parent, &pac, &psc, &usable))
             return DTB_REG_BAD;
         // A bus without `ranges` cannot be reached by the CPU, nor one behind a
@@ -566,6 +559,20 @@ static enum dtb_reg reg_on(u32 node, u32 bus, u32 idx, u64 *pa, u64 *size) {
         }
         bus = parent; ac = pac; sc = psc;
     }
+    *at = addr;
+    return DTB_REG_OK;
+}
+
+static enum dtb_reg reg_on(u32 node, u32 bus, u32 idx, u64 *pa, u64 *size) {
+    u32 ac, sc; const u8 *p;
+    const int tuples = reg_tuples(node, bus, &ac, &sc, &p);
+    if (tuples < 0) return DTB_REG_BAD;
+    if (idx >= (u32)tuples) return DTB_REG_NONE;
+    p += (size_t)idx * (ac + sc) * 4;
+    u64 addr = prop_cells(p, ac);
+    const u64 bytes = prop_cells(p + ac * 4, sc);
+    if (bytes == 0) return DTB_REG_NONE;
+    if (seen_by_cpu(bus, ac, sc, bytes, &addr) != DTB_REG_OK) return DTB_REG_BAD;
     *pa = addr;
     *size = bytes;
     return DTB_REG_OK;
@@ -791,7 +798,7 @@ enum dtb_reg dtb_next_release(u32 *node, u64 *pa) {
 // Generic named-property reader + PCI INTx routing / MMIO window (pci-1a).
 // =============================================================================
 
-VISIBLE_IF_KERNEL_TESTS
+#ifdef KERNEL_TESTS
 bool dtb_get_compat_prop(const char *compat, const char *prop,
                          const uint8_t **out_data, uint32_t *out_len) {
     if (!prop || !out_data || !out_len) return false;
@@ -800,9 +807,10 @@ bool dtb_get_compat_prop(const char *compat, const char *prop,
         if (node_prop(node, prop, out_data, out_len) == 1) return true;
     return false;
 }
+#endif
 
 #define DTB_PCI_COMPAT       "pci-host-ecam-generic"
-#define DTB_PCI_CHILD_MAX    8u      // sane cap on interrupt-map-mask cells
+#define DTB_PCI_CHILD        4u      // cells of a function's line: three of its address, and the pin
 #define DTB_GIC_INT_CELLS    3u      // GIC <type intid flags> (universal)
 #define DTB_GIC_SPI_TYPE     0u      // first interrupt cell: 0 = SPI
 #define DTB_GIC_SPI_BASE     32u     // GIC INTID = 32 + SPI number
@@ -816,6 +824,7 @@ bool dtb_get_compat_prop(const char *compat, const char *prop,
 #define DTB_IRQ_SENSE_MASK   0xfu
 #define DTB_IRQ_EDGE_RISING  0x1u
 #define DTB_IRQ_LEVEL_HIGH   0x4u
+#define DTB_IRQ_LEVEL_LOW    0x8u    // of a PCI function's line, a level like the other
 // The timer's interrupts: the secure one, the physical one, the virtual one, the hypervisor's.
 #define DTB_TIMER_VIRTUAL    2u
 
@@ -876,19 +885,33 @@ static bool interrupt_parent(u32 node, u32 *controller, u32 *cells) {
     return false;                       // the handles lead round in a circle
 }
 
-// The `idx`th of a node's `interrupts`: the cells of its type, its number and its flags.
-static const u8 *node_interrupt(u32 node, u32 gic, u32 idx) {
+// Whether a GIC can count its interrupts with so many cells: a type, a number and flags, and a
+// GICv3 may have a fourth, for a private one that only some of the CPUs have.
+static bool gic_cells(u32 gic, u32 cells) {
+    return cells == DTB_GIC_INT_CELLS || (cells == DTB_GIC_INT_CELLS + 1u && dtb_node_compat(gic, "arm,gic-v3"));
+}
+
+// A node's `interrupts` when they go to that GIC, and how many bytes each has. NULL otherwise.
+static const u8 *node_interrupts(u32 node, u32 gic, u32 *entry, u32 *count) {
     const u8 *p; u32 len, controller, cells;
-    // Where a node has this one it counts instead of the other, and nothing here reads it.
+    // Where a node has this one it counts instead of the other.
     if (node_prop(node, "interrupts-extended", &p, &len) != 0) return NULL;
     if (node_prop(node, "interrupts", &p, &len) != 1) return NULL;
     if (!interrupt_parent(node, &controller, &cells) || controller != gic) return NULL;
-    // A GICv3 may have a fourth, for a private one that only some of the CPUs have.
-    if (cells != DTB_GIC_INT_CELLS && (cells != DTB_GIC_INT_CELLS + 1u || !dtb_node_compat(gic, "arm,gic-v3"))) return NULL;
-    const u32 entry = cells * 4u;
-    if (len % entry != 0 || idx >= len / entry) return NULL;
+    if (!gic_cells(gic, cells)) return NULL;
+    *entry = cells * 4u;
+    if (len % *entry != 0) return NULL;
+    *count = len / *entry;
+    return p;
+}
+
+// The `idx`th of them: the cells of its type, its number and its flags.
+static const u8 *node_interrupt(u32 node, u32 gic, u32 idx) {
+    u32 entry, count;
+    const u8 *p = node_interrupts(node, gic, &entry, &count);
+    if (!p || idx >= count) return NULL;
     p += (size_t)idx * entry;
-    return cells > DTB_GIC_INT_CELLS && prop_be32(p + 12) != 0 ? NULL : p;
+    return entry > DTB_GIC_INT_CELLS * 4u && prop_be32(p + 12) != 0 ? NULL : p;
 }
 
 bool dtb_timer_ppi(u32 gic, u32 *out_intid) {
@@ -915,201 +938,163 @@ bool dtb_node_spi(u32 node, u32 gic, u32 *out_intid, bool *out_level) {
     return true;
 }
 
+// A node's `interrupt-map`, row by row: the cells of a child (its address on that bus, its pin),
+// a controller, that one's own address cells (none when it does not say), and its interrupt.
+struct line_map {
+    const u8 *at, *end, *mask;
+    u32 child;                          // cells, of the mask too
+    u32 handle, controller, up, cells;  // of the last row's controller
+    bool bad;                           // a row that cannot be read, and none behind it can be found
+};
+#define DTB_MAP_CHILD_MAX 6u
+
+static bool line_map_of(u32 node, struct line_map *m) {
+    u32 ac, ic, len, mask_len;
+    if (node_prop(node, "interrupt-map", &m->at, &len) != 1 || node_prop(node, "interrupt-map-mask", &m->mask, &mask_len) != 1) return false;
+    if (!node_u32(node, "#address-cells", &ac) || !node_u32(node, "#interrupt-cells", &ic)) return false;
+    if (ac > DTB_MAP_CHILD_MAX || ic == 0 || ic > DTB_MAP_CHILD_MAX - ac) return false;
+    m->child = ac + ic;
+    m->end = m->at + len;
+    m->handle = 0;
+    m->bad = false;
+    return mask_len == m->child * 4u;
+}
+
+// The next row that leads to a GIC which is on. *line: its type, its number and its flags.
+static bool line_map_next(struct line_map *m, const u8 **child, const u8 **line) {
+    while (!m->bad && m->at != m->end) {
+        const u32 left = (u32)(m->end - m->at) / 4u;
+        m->bad = true;                  // until the row is whole
+        if (left < m->child + 1u) return false;
+        const u32 handle = prop_be32(m->at + (size_t)m->child * 4);
+        if (handle != m->handle || m->handle == 0) {
+            const u8 *p; u32 len;
+            if (!node_by_phandle(handle, &m->controller)) return false;
+            const int has = node_prop(m->controller, "#address-cells", &p, &len);
+            if (has < 0 || (has && len != 4) || !node_u32(m->controller, "#interrupt-cells", &m->cells)) return false;
+            m->up = has ? prop_be32(p) : 0u;
+            m->handle = handle;
+        }
+        const u32 before = m->child + 1u;
+        if (m->up > left - before || m->cells > left - before - m->up) return false;
+        const u8 *const row = m->at, *const own = row + (size_t)(before + m->up) * 4;
+        m->at = own + (size_t)m->cells * 4;
+        m->bad = false;
+        if (!is_gic(m->controller) || !dtb_node_enabled(m->controller) || !gic_cells(m->controller, m->cells)) continue;
+        if (m->cells > DTB_GIC_INT_CELLS && prop_be32(own + 12) != 0) continue;
+        *child = row;
+        *line = own;
+        return true;
+    }
+    return false;
+}
+
+// The INTID of a shared line. False for a private one, and for a number that no GIC has.
+static bool shared_line(const u8 *line, u32 *intid) {
+    if (prop_be32(line) != DTB_GIC_SPI_TYPE || prop_be32(line + 4) >= DTB_GIC_SPI_COUNT) return false;
+    *intid = DTB_GIC_SPI_BASE + prop_be32(line + 4);
+    return true;
+}
+
+// The PCI host that the kernel drives, and the lines of its functions.
+static bool pci_lines(struct line_map *m) {
+    u32 host;
+    return dtb_first_enabled(DTB_PCI_COMPAT, &host) && line_map_of(host, m) && m->child == DTB_PCI_CHILD;
+}
+
 bool dtb_pci_intx_route(u8 pci_dev, u8 pin, u32 *out_gic_intid) {
-    if (!out_gic_intid) return false;
-
-    const uint8_t *mask_d, *map_d;
-    uint32_t mask_len, map_len;
-    if (!dtb_get_compat_prop(DTB_PCI_COMPAT, "interrupt-map-mask",
-                             &mask_d, &mask_len))
-        return false;
-    if (!dtb_get_compat_prop(DTB_PCI_COMPAT, "interrupt-map",
-                             &map_d, &map_len))
-        return false;
-
-    // child_cells = #address-cells + #interrupt-cells of the PCI node,
-    // which is exactly interrupt-map-mask's cell count.
-    if (mask_len == 0 || (mask_len % 4) != 0) return false;
-    uint32_t child_cells = mask_len / 4;
-    if (child_cells < 1 || child_cells > DTB_PCI_CHILD_MAX) return false;
-
-    if (map_len == 0 || (map_len % 4) != 0) return false;
-    uint32_t total_cells = map_len / 4;
-    if (total_cells < child_cells + 1 + DTB_GIC_INT_CELLS) return false;
-
-    // Derive the per-row stride: the parent phandle (the first cell after
-    // the child specifier) recurs at the head of every row's parent
-    // specifier. The first clean recurrence that divides the table gives
-    // the stride. Fallback: the documented QEMU-virt/ARM layout
-    // (phandle + 2 parent-addr + 3 parent-int = 6 parent cells).
-    uint32_t phandle = be32_load(map_d + (size_t)child_cells * 4);
-    uint32_t stride = 0;
-    if (phandle != 0) {
-        for (uint32_t i = child_cells + 1; i < total_cells; i++) {
-            if (be32_load(map_d + (size_t)i * 4) != phandle) continue;
-            uint32_t s = i - child_cells;
-            if (s >= child_cells + 1 + DTB_GIC_INT_CELLS &&
-                (total_cells % s) == 0) {
-                stride = s;
-                break;
-            }
-        }
-    }
-    if (stride == 0) {
-        stride = child_cells + 1u + 2u + DTB_GIC_INT_CELLS;   // = child + 6
-        if ((total_cells % stride) != 0) return false;
-    }
-
-    // The masked child spec for (pci_dev, pin): phys.hi = dev << 11 (bus 0,
-    // fn 0), phys.mid/lo = 0, and the trailing #interrupt-cells cell = pin.
-    uint32_t want[DTB_PCI_CHILD_MAX];
-    for (uint32_t j = 0; j < child_cells; j++) {
-        uint32_t m = be32_load(mask_d + (size_t)j * 4);
-        uint32_t cv;
-        if (j == 0)                       cv = (uint32_t)pci_dev << 11;
-        else if (j == child_cells - 1)    cv = (uint32_t)pin;
-        else                              cv = 0;
-        want[j] = cv & m;
-    }
-
-    uint32_t nrows = total_cells / stride;
-    for (uint32_t r = 0; r < nrows; r++) {
-        const uint8_t *row = map_d + (size_t)r * stride * 4;
-        bool match = true;
-        for (uint32_t j = 0; j < child_cells; j++) {
-            uint32_t m  = be32_load(mask_d + (size_t)j * 4);
-            uint32_t rv = be32_load(row + (size_t)j * 4) & m;
-            if (rv != want[j]) { match = false; break; }
-        }
-        if (!match) continue;
-        // Parent interrupt specifier = the last DTB_GIC_INT_CELLS cells of
-        // the row: <type intid flags>. SPI type == 0; GIC INTID = 32 + intid.
-        uint32_t itype = be32_load(row + (size_t)(stride - 3) * 4);
-        uint32_t intid = be32_load(row + (size_t)(stride - 2) * 4);
-        if (itype != DTB_GIC_SPI_TYPE) return false;
-        if (intid > 1019u - DTB_GIC_SPI_BASE) return false;   // GIC INTID range
-        *out_gic_intid = DTB_GIC_SPI_BASE + intid;
-        return true;
+    struct line_map m;
+    const u8 *child, *line;
+    if (!out_gic_intid || !pci_lines(&m)) return false;
+    // Bus 0, function 0; the two cells of the address in that function are 0.
+    const u32 want[DTB_PCI_CHILD] = { (u32)pci_dev << 11, 0, 0, pin };
+    while (line_map_next(&m, &child, &line)) {
+        bool same = true;
+        for (u32 i = 0; i < DTB_PCI_CHILD; i++)
+            same = same && ((prop_be32(child + i * 4) ^ want[i]) & prop_be32(m.mask + i * 4)) == 0;
+        if (same) return shared_line(line, out_gic_intid);
     }
     return false;
 }
 
-// Of a PCI function's line 4 and 8 are read as a level, anything else as an edge.
-#define DTB_IRQ_LEVEL_LOW    0x8u
-
-// Reverse of dtb_pci_intx_route (F-A1 / I-15): given a GIC SPI INTID that
-// resolves through the PCIe interrupt-map, report whether the DTB declares it
-// LEVEL-triggered (virtio-PCI INTx) via the row's flags cell -- the cell
-// dtb_pci_intx_route loads-adjacent but discards. Returns true + *out_level on a
-// match; false if `intid` is not a PCI-INTx line in the map, in which case the
-// caller keeps the edge default (the I-15-argued fallback; ARCH 9.3.1). Same
-// interrupt-map walk + stride derivation as dtb_pci_intx_route, kept a separate
-// self-contained query per this file's one-query-one-walk idiom.
 bool dtb_pci_intid_is_level(u32 intid, bool *out_level) {
-    if (!out_level) return false;
+    struct line_map m;
+    const u8 *child, *line;
+    u32 its;
+    if (!out_level || !pci_lines(&m)) return false;
+    // All rows of a line say the same of it, for PCI's lines are levels; the first one does.
+    while (line_map_next(&m, &child, &line)) {
+        if (!shared_line(line, &its) || its != intid) continue;
+        const u32 sense = prop_be32(line + 8) & DTB_IRQ_SENSE_MASK;
+        *out_level = sense == DTB_IRQ_LEVEL_HIGH || sense == DTB_IRQ_LEVEL_LOW;
+        return true;
+    }
+    return false;
+}
 
-    const uint8_t *mask_d, *map_d;
-    uint32_t mask_len, map_len;
-    if (!dtb_get_compat_prop(DTB_PCI_COMPAT, "interrupt-map-mask",
-                             &mask_d, &mask_len))
-        return false;
-    if (!dtb_get_compat_prop(DTB_PCI_COMPAT, "interrupt-map",
-                             &map_d, &map_len))
-        return false;
+// One that is named again has to be named alike.
+static enum dtb_line line_and(enum dtb_line said, const u8 *line, u32 intid) {
+    u32 its;
+    if (!shared_line(line, &its) || its != intid) return said;
+    const u32 flags = prop_be32(line + 8);
+    const enum dtb_line now = flags == DTB_IRQ_LEVEL_HIGH ? DTB_LINE_LEVEL : flags == DTB_IRQ_EDGE_RISING ? DTB_LINE_EDGE : DTB_LINE_DISPUTED;
+    return said == DTB_LINE_UNNAMED || said == now ? now : DTB_LINE_DISPUTED;
+}
 
-    if (mask_len == 0 || (mask_len % 4) != 0) return false;
-    uint32_t child_cells = mask_len / 4;
-    if (child_cells < 1 || child_cells > DTB_PCI_CHILD_MAX) return false;
-
-    if (map_len == 0 || (map_len % 4) != 0) return false;
-    uint32_t total_cells = map_len / 4;
-    if (total_cells < child_cells + 1 + DTB_GIC_INT_CELLS) return false;
-
-    // Per-row stride: identical derivation to dtb_pci_intx_route -- the first
-    // clean recurrence of the parent phandle that divides the table, else the
-    // documented QEMU-virt layout (child + phandle + 2 parent-addr + 3 int).
-    uint32_t phandle = be32_load(map_d + (size_t)child_cells * 4);
-    uint32_t stride = 0;
-    if (phandle != 0) {
-        for (uint32_t i = child_cells + 1; i < total_cells; i++) {
-            if (be32_load(map_d + (size_t)i * 4) != phandle) continue;
-            uint32_t s = i - child_cells;
-            if (s >= child_cells + 1 + DTB_GIC_INT_CELLS &&
-                (total_cells % s) == 0) {
-                stride = s;
-                break;
+enum dtb_line dtb_line_of(u32 gic, u32 intid) {
+    enum dtb_line said = DTB_LINE_UNNAMED;
+    if (!g_dtb.ready || intid < DTB_GIC_SPI_BASE) return said;
+    for (u32 node = DTB_NODE_NONE; dtb_next_node(&node); ) {
+        const u8 *p, *child; u32 len, entry, count;
+        const int own = node_prop(node, "interrupts", &p, &len), more = node_prop(node, "interrupts-extended", &p, &len);
+        struct line_map m;
+        const bool leads = line_map_of(node, &m);
+        if ((own == 0 && more == 0 && !leads) || !dtb_node_enabled(node)) continue;
+        if (more == 1) {
+            // Each of them names its controller, and has as many cells as that one says.
+            for (const u8 *const end = p + len; end - p >= 4; ) {
+                u32 to, cells;
+                if (!node_by_phandle(prop_be32(p), &to) || !node_u32(to, "#interrupt-cells", &cells) || cells > (u32)(end - p) / 4u - 1u) break;
+                if (to == gic && gic_cells(gic, cells)) said = line_and(said, p + 4, intid);
+                p += (size_t)(1u + cells) * 4;
             }
+        } else if ((p = node_interrupts(node, gic, &entry, &count)) != NULL) {
+            for (u32 i = 0; i < count; i++) said = line_and(said, p + (size_t)i * entry, intid);
         }
+        // Those of the devices behind a bridge, which the bridge's node has.
+        while (leads && line_map_next(&m, &child, &p))
+            if (m.controller == gic) said = line_and(said, p, intid);
     }
-    if (stride == 0) {
-        stride = child_cells + 1u + 2u + DTB_GIC_INT_CELLS;
-        if ((total_cells % stride) != 0) return false;
-    }
+    return said;
+}
 
-    // Scan every row for the first GIC SPI whose resolved INTID matches. All
-    // PCI INTx rows declare the same sense (level), so first-match is sound
-    // even when several (dev,pin) rows swizzle to one shared line.
-    uint32_t nrows = total_cells / stride;
-    for (uint32_t r = 0; r < nrows; r++) {
-        const uint8_t *row = map_d + (size_t)r * stride * 4;
-        uint32_t itype = be32_load(row + (size_t)(stride - 3) * 4);
-        uint32_t rid   = be32_load(row + (size_t)(stride - 2) * 4);
-        uint32_t flags = be32_load(row + (size_t)(stride - 1) * 4);
-        if (itype != DTB_GIC_SPI_TYPE) continue;
-        if (rid > 1019u - DTB_GIC_SPI_BASE) continue;
-        if (DTB_GIC_SPI_BASE + rid != intid) continue;
-        uint32_t sense = flags & DTB_IRQ_SENSE_MASK;
-        *out_level = (sense == DTB_IRQ_LEVEL_HIGH) || (sense == DTB_IRQ_LEVEL_LOW);
+// One of the PCI host's windows: `space` is what bits 25 and 24 of an entry's first cell say, 2 for
+// memory with 32 bits of address, 3 for one with 64. An entry has the three cells of PCI's address,
+// the host's parent's cells, and two of length.
+static bool pci_window(u32 space, u64 *out_base, u64 *out_size) {
+    u32 host, bus, cells, ac, sc, len; const u8 *p; bool usable;
+    if (!out_base || !out_size || !dtb_first_enabled(DTB_PCI_COMPAT, &host)) return false;
+    if (!node_u32(host, "#address-cells", &cells) || cells != 3 || !node_u32(host, "#size-cells", &cells) || cells != 2) return false;
+    if (!dtb_node_parent(host, &bus) || bus == host || !bus_widths(bus, &ac, &sc, &usable) || !usable) return false;
+    if (node_prop(host, "ranges", &p, &len) != 1 || len % ((3 + ac + 2) * 4) != 0) return false;
+    for (const u8 *const end = p + len; p != end; p += (size_t)(3 + ac + 2) * 4) {
+        if (((prop_be32(p) >> 24) & 3u) != space) continue;
+        const u64 there = prop_cells(p + 4, 2), size = prop_cells(p + (size_t)(3 + ac) * 4, 2);
+        u64 base = prop_cells(p + 12, ac);
+        // A BAR gets the address that the CPU uses, so the two have to be one.
+        if (size == 0 || seen_by_cpu(bus, ac, sc, size, &base) != DTB_REG_OK || base != there) return false;
+        *out_base = base;
+        *out_size = size;
         return true;
     }
     return false;
 }
 
-// Shared walker for both MMIO windows. `want_space` is the phys.hi[25:24]
-// code: 0b10 = 32-bit MMIO, 0b11 = 64-bit MMIO.
-static bool dtb_pci_window_of(uint32_t want_space, u64 *out_base, u64 *out_size) {
-    if (!out_base || !out_size) return false;
-    const uint8_t *d;
-    uint32_t len;
-    if (!dtb_get_compat_prop(DTB_PCI_COMPAT, "ranges", &d, &len)) return false;
+bool dtb_pci_mem_window(u64 *out_base, u64 *out_size) { return pci_window(2u, out_base, out_size); }
 
-    // Each PCI `ranges` entry is 7 cells (28 bytes): child phys.hi/mid/lo
-    // (3) + parent address (root #address-cells = 2) + size (2). phys.hi
-    // bits [25:24] encode the space: 0b01 = I/O, 0b10 = 32-bit MMIO, 0b11
-    // = 64-bit MMIO. Returns the window matching `want_space` (32-bit is
-    // where virtio-pci BARs normally land on QEMU virt; the 64-bit one is
-    // the only arena that can hold a multi-GiB BAR).
-    const uint32_t ENTRY_CELLS = 7u;
-    if (len == 0 || (len % 4) != 0) return false;
-    uint32_t cells = len / 4;
-    if (cells < ENTRY_CELLS) return false;
-    uint32_t nentries = cells / ENTRY_CELLS;
-    for (uint32_t e = 0; e < nentries; e++) {
-        const uint8_t *ent = d + (size_t)e * ENTRY_CELLS * 4;
-        uint32_t phys_hi = be32_load(ent);
-        if (((phys_hi >> 24) & 0x3u) != want_space) continue;
-        uint32_t p_hi = be32_load(ent + 12);
-        uint32_t p_lo = be32_load(ent + 16);
-        uint32_t s_hi = be32_load(ent + 20);
-        uint32_t s_lo = be32_load(ent + 24);
-        *out_base = ((u64)p_hi << 32) | p_lo;
-        *out_size = ((u64)s_hi << 32) | s_lo;
-        return true;
-    }
-    return false;
-}
-
-bool dtb_pci_mem_window(u64 *out_base, u64 *out_size) {
-    return dtb_pci_window_of(0x2u, out_base, out_size);   // 32-bit MMIO
-}
-
-// The 64-bit (usually prefetchable) MMIO window. QEMU virt places it at
-// 0x80_0000_0000 with 512 GiB of span -- the only arena that can hold a
-// large BAR (a virtio-gpu `hostmem=4G` presents a 4 GiB BAR, which the
-// ~752 MiB 32-bit window structurally cannot place; #166).
-bool dtb_pci_mem_window64(u64 *out_base, u64 *out_size) {
-    return dtb_pci_window_of(0x3u, out_base, out_size);
-}
+// QEMU's virt has it at 0x80_0000_0000, 512 GiB of it: a virtio-gpu with hostmem=4G has a BAR
+// of 4 GiB, for which the other one has no room (#166).
+bool dtb_pci_mem_window64(u64 *out_base, u64 *out_size) { return pci_window(3u, out_base, out_size); }
 
 // Walk /chosen for a single property. Returns the property data bounds
 // via *out_data / *out_len if found; returns false if the chosen node

@@ -143,6 +143,13 @@ nobody knows or that contradicts itself. The table is read once and holds the fi
 eight; the count is of all. Until then any node with that `device_type` counted, wherever
 it stood and whether or not it was on, by one cell of its `reg`.
 
+**What the whole tree says of a shared line** is `dtb_line_of`: unnamed, edge, level, or disputed, when two nodes differ or one says what
+no shared line can be. **An `interrupt-map` is walked row by row** (`line_map_next`), each as long as the bridge's node and the
+row's own controller say. The two questions about PCI's lines use it too; until 2026-12-28 the length of a row was guessed from the first
+handle that came again, and three cells were taken for every controller. **The PCI host's windows** (`pci_window`) go through the same way up as
+a `reg` (`seen_by_cpu`), with the width of the host's parent, and one that the devices behind the bridge see at another address
+than the CPU is refused, for the kernel writes the CPU's address into a BAR.
+
 **A device's interrupt** (`dtb_node_spi`, 2026-12-28) is asked of the node that its registers are
 from, since the next node of its kind is another device: until then the clock's line could come
 from a second chip (found by Astra). The answer is the first entry of `interrupts`, when its

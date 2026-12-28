@@ -116,20 +116,13 @@ reports at bring-up, not the architectural maximum, because register writes past
 an implementation's real line count are undefined. The architectural bound
 remains underneath.
 
-**Trigger, derived from the device tree.** Creation reads whether the number is
-level- or edge-triggered from the PCIe interrupt-map's flags cell — the same map
-row that already resolves an INTx pin to its number, whose trigger cell was
-previously loaded and discarded. virtio-PCI legacy INTx is level; a number
-absent from that map keeps the edge default, the documented argued fallback (the
-QEMU-virt device tree declares virtio-mmio edge-rising, and the pre-change
-behaviour was universal edge — so this only *adds* correct level configuration
-for PCI). The controller register is written **explicitly for both modes**, so a
-number reused after an edge object's teardown never inherits a stale level
-configuration or the reverse. The resolved mode is recorded on the object,
-written before the handler is attached, so the arrival hook reads a published
-value. Numbers below the shared-interrupt range skip this entirely — those are
-architecturally fixed (inter-processor interrupts are always edge, the timer is
-kernel-reserved).
+**The trigger is what the device tree says of the line** (`dtb_line_of`, [[sub-kernel-dtb]]; the whole tree since 2026-12-28). Every
+node that is on is asked, by its `interrupts`, its `interrupts-extended` or a bridge's map. Until then only the PCI host's map was, and a
+line that it did not name was set as an edge: on a BCM2711 every shared line is a level, and a level set as an edge loses an
+interrupt that comes while the line is still up, and its driver sleeps for good. A line that two nodes name differently is refused (`EINVAL`),
+and one that nobody names is an edge. The controller is told either way, so a number reused after another object's teardown never
+inherits its trigger. Lines below 32 are left alone: their trigger is fixed by the architecture (inter-processor interrupts are always
+edge, the timer is a level) and no program can have one.
 
 **Arrival.** The controller calls a hook with the object as its argument. The
 hook takes the object's wait lock and, for a **level** line, masks the number at

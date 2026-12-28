@@ -118,6 +118,20 @@ def boards() -> dict[str, tuple[bytes, str]]:
     lines = """/dts-v1/; / { interrupt-parent = <1>;
      pic { phandle = <1>; compatible = "arm,gic-400"; #interrupt-cells = <3>; }; """ + dev + " };"
     clock = lines.replace(dev, 'timer { compatible = "arm,armv8-timer"; interrupts = <1 13 4>, <1 14 4>, <1 11 4>; };')
+    ways = """/dts-v1/; / { #address-cells = <2>; #size-cells = <2>; interrupt-parent = <1>;
+     pic { phandle = <1>; compatible = "arm,gic-400"; #address-cells = <2>; #interrupt-cells = <3>; };
+     other { phandle = <2>; #interrupt-cells = <2>; };
+     pcie { compatible = "pci-host-ecam-generic"; #address-cells = <3>; #size-cells = <2>; #interrupt-cells = <1>;
+      interrupt-map-mask = <0x1800 0 0 7>; interrupt-map = <0 0 0 1 1 0 0 0 3 4>, <0x800 0 0 1 1 0 0 0 4 4>;
+      ranges = <0x1000000 0 0 0 0x3eff0000 0 0x10000>, <0x2000000 0 0x10000000 0 0x10000000 0 0x2eff0000>, <0x3000000 0x80 0 0x80 0 0x80 0>; };
+     dev { interrupts = <0 20 1>, <0 21 4>; }; };"""
+    routed = "intx 0 1 35 level\nintx 5 1 36 level\ntrigger 35 level\ntrigger 36 level"
+    windows = "window 32 10000000+2eff0000\nwindow 64 8000000000+8000000000"
+    host = ways[ways.index("pcie {"):ways.index("dev {")]
+
+    def below(ranges: str) -> bytes:
+        """The host behind a bus with these windows."""
+        return blob(ways, (host, f"bus {{ #address-cells = <2>; #size-cells = <2>; ranges = <{ranges}>; {host} }}; "))
     ticks = """/dts-v1/; / { osc { phandle = <1>; #clock-cells = <1>; }; dev { clocks = <1 6>; }; };"""
     four = ("#interrupt-cells = <3>;", "#interrupt-cells = <4>;"), ('"arm,gic-400"', '"arm,gic-v3"')
 
@@ -177,6 +191,30 @@ def boards() -> dict[str, tuple[bytes, str]]:
         "line-beside-an-unreadable-handle": (blob(lines, (dev, "other { phandle = <1 0>; }; " + dev)), ""),
         "line-in-a-circle": (blob(lines, ("#interrupt-cells = <3>;", "interrupt-parent = <2>;"),
                                   (dev, "other { phandle = <2>; interrupt-parent = <1>; }; " + dev)), ""),
+        "ways": (blob(ways), f"{routed}\n{windows}\ntrigger 52 edge\ntrigger 53 level"),
+        "ways-of-four-cells": (blob(ways, ('"arm,gic-400"', '"arm,gic-v3"'), ("#interrupt-cells = <3>;", "#interrupt-cells = <4>;"),
+                                    ("<0 0 0 1 1 0 0 0 3 4>, <0x800 0 0 1 1 0 0 0 4 4>", "<0 0 0 1 1 0 0 0 3 4 0>, <0x800 0 0 1 1 0 0 0 4 4 0>"),
+                                    ("<0 20 1>, <0 21 4>", "<0 20 1 0>, <0 21 4 0>")), f"{routed}\ntrigger 52 edge\ntrigger 53 level"),
+        "ways-to-one-without-addresses": (blob(ways, ("#address-cells = <2>; #interrupt-cells = <3>;", "#interrupt-cells = <3>;"),
+                                               ("<0 0 0 1 1 0 0 0 3 4>, <0x800 0 0 1 1 0 0 0 4 4>", "<0 0 0 1 1 0 3 4>, <0x800 0 0 1 1 0 4 4>")), routed),
+        "ways-to-another-first": (blob(ways, ("interrupt-map = <0 0 0 1 1 0 0 0 3 4>", "interrupt-map = <0x1000 0 0 1 2 0 9>, <0 0 0 1 1 0 0 0 3 4>")), routed),
+        "ways-to-nobody-first": (blob(ways, ("interrupt-map = <0 0 0 1 1 0 0 0 3 4>", "interrupt-map = <0x1000 0 0 1 3 9 9>, <0 0 0 1 1 0 0 0 3 4>")), "trigger 52 edge"),
+        "ways-cut-short": (blob(ways, ("<0x800 0 0 1 1 0 0 0 4 4>", "<0x800 0 0 1 1 0 0 0 4>")), "intx 0 1 35 level\ntrigger 35 level"),
+        "ways-of-an-edge": (blob(ways, ("0 0 0 3 4>", "0 0 0 3 1>")), "intx 0 1 35 edge\ntrigger 35 edge"),
+        "ways-with-a-long-mask": (blob(ways, ("<0x1800 0 0 7>", "<0x1800 0 0 7 0>")), windows),
+        "ways-disputed": (blob(ways, ("<0 20 1>", "<0 3 1>")), "trigger 35 disputed\nintx 0 1 35 level"),
+        "ways-of-no-sense": (blob(ways, ("<0 20 1>", "<0 20 2>")), "trigger 52 disputed"),
+        "ways-said-twice": (blob(ways, ("<0 20 1>", "<0 21 4>")), "trigger 53 level"),
+        "ways-of-one-that-is-off": (blob(ways, ("dev {", 'dev { status = "disabled";')), windows),
+        "ways-extended": (blob(ways, ("interrupts = <0 20 1>, <0 21 4>;", "interrupts-extended = <2 5 5>, <1 0 20 1>, <1 0 21 4>, <9 9>, <1 0 22 4>; interrupts = <0 30 4>;")),
+                          "trigger 52 edge\ntrigger 53 level"),
+        "windows-behind-a-bus": (below("0 0 0 0 0x100 0"), windows),
+        "windows-moved-by-a-bus": (below("0 0 0x10 0 0x100 0"), routed),
+        "windows-that-a-bus-does-not-show": (below("0 0 0 0 0 0x20000000"), routed),
+        "windows-of-a-root-with-one-cell": (blob(ways, ("/ { #address-cells = <2>;", "/ { #address-cells = <1>;"),
+            ("<0x1000000 0 0 0 0x3eff0000 0 0x10000>, <0x2000000 0 0x10000000 0 0x10000000 0 0x2eff0000>, <0x3000000 0x80 0 0x80 0 0x80 0>",
+             "<0x1000000 0 0 0x3eff0000 0 0x10000>, <0x2000000 0 0x10000000 0x10000000 0 0x2eff0000>")), "window 32 10000000+2eff0000"),
+        "windows-of-a-host-with-two-cells": (blob(ways, ("#address-cells = <3>;", "#address-cells = <2>;")), "trigger 52 edge"),
         "clock": (blob(ticks), "clock osc 6"),
         "clock-of-two": (blob(ticks, ("<1 6>", "<1 6>, <1 7>")), ""),
         "clock-without-a-number": (blob(ticks, ("<1 6>", "<1>")), ""),
@@ -439,6 +477,109 @@ def line(node: Node, every: list[Node], gic: Node | None) -> str:
     return f"line {32 + number} {'level' if flags == 4 else 'edge'}"
 
 
+def word(node: Node, key: str) -> int | None:
+    value = node.prop(key)
+    if value is not None and len(value) != 4:
+        raise Bad
+    return value and int.from_bytes(value, "big")
+
+
+def split(node: Node, key: str) -> list[int]:
+    """The cells of a property that has to be there."""
+    value = node.prop(key)
+    if value is None:
+        raise Bad
+    return [int.from_bytes(value[at:at + 4], "big") for at in range(0, len(value) // 4 * 4, 4)] + ["cut"] * (len(value) % 4 > 0)
+
+
+def entries(cells_: list, every: list[Node], child: int, addressed: bool):
+    """Each entry of a list whose entries name their controller: what stands before the handle, the controller, its own cells.
+    It ends at the first that cannot be read."""
+    while cells_:
+        try:
+            those = [n for n in every if word(n, "phandle") == cells_[child]]
+            own = word(those[0], "#interrupt-cells") if len(those) == 1 and cells_[child] not in (0, 0xffffffff) else None
+            up_ = (word(those[0], "#address-cells") or 0) if own is not None and addressed else 0
+            row = cells_[:child + 1 + up_ + (own or 0)]
+            if own is None or len(row) != child + 1 + up_ + own or "cut" in row:
+                return
+        except (Bad, IndexError):
+            return
+        yield row[:child], those[0], row[child + 1 + up_:]
+        cells_ = cells_[len(row):]
+
+
+def bridged(node: Node, every: list[Node]) -> tuple[list[int], list]:
+    """A bridge's mask, and the rows of its map."""
+    ac, ic, mask = word(node, "#address-cells"), word(node, "#interrupt-cells"), split(node, "interrupt-map-mask")
+    if ac is None or not ic or ac + ic > 6 or len(mask) != ac + ic or "cut" in mask:
+        raise Bad
+    return mask, list(entries(split(node, "interrupt-map"), every, ac + ic, True))
+
+
+def shared(own: list[int], to: Node) -> tuple[int, int] | None:
+    """The INTID and the flags of one interrupt of that controller, when it is a GIC's shared one."""
+    gics = {"arm,gic-v3", "arm,gic-400", "arm,cortex-a15-gic"} & set(to.kinds())
+    good = gics and to.on() and (len(own) == 3 or len(own) == 4 and "arm,gic-v3" in gics and own[3] == 0)
+    return (32 + own[1], own[2]) if good and own[0] == 0 and own[1] < 988 else None
+
+
+def ways(order: list[Node], every: list[Node], gic: Node | None) -> list[str]:
+    """What the whole tree says of its shared lines, and of the PCI host."""
+    said, lines = collections.defaultdict(set), []
+    for node in order if gic else ():
+        if not node.on():
+            continue
+        found = []
+        try:
+            if node.has("interrupts-extended"):
+                found += [(to, own) for _, to, own in entries(split(node, "interrupts-extended"), every, 0, False)]
+            elif node.has("interrupts"):
+                # A fourth cell that is not 0 is no reason to pass a shared line over: it says nothing of one.
+                found += [(gic, [a, b, c]) for a, b, c, _ in interrupts(node, every, gic)]
+        except Bad:
+            pass
+        try:
+            found += [(to, own) for _, to, own in bridged(node, every)[1]]
+        except Bad:
+            pass
+        for to, own in found:
+            if to is gic and (it := shared(own, to)):
+                said[it[0]].add({1: "edge", 4: "level"}.get(it[1], "disputed"))
+    lines += [f"trigger {intid} {next(iter(how)) if len(how) == 1 else 'disputed'}" for intid, how in sorted(said.items())]
+    host = next((n for n in order if n.on() and "pci-host-ecam-generic" in n.kinds()), None)
+    if not host:
+        return lines
+    try:
+        mask, rows = bridged(host, every)
+        rows = [(child, shared(own, to)) for child, to, own in rows if {"arm,gic-v3", "arm,gic-400", "arm,cortex-a15-gic"} & set(to.kinds()) and to.on()]
+        level = {}
+        for _, it in rows:
+            if it:
+                level.setdefault(it[0], "level" if it[1] & 15 in (4, 8) else "edge")
+        for dev in range(8) if len(mask) == 4 else ():
+            for pin in range(6):
+                hit = next((it for child, it in rows if all((c ^ w) & m == 0 for c, w, m in zip(child, (dev << 11, 0, 0, pin), mask))), None)
+                lines += [f"intx {dev} {pin} {hit[0]} {level[hit[0]]}"] if hit else []
+    except Bad:
+        pass
+    for space, bits in ((2, 32), (3, 64)):
+        try:
+            ac, sc = host.parent.widths()
+            if (word(host, "#address-cells"), word(host, "#size-cells")) != (3, 2) or ac not in (1, 2) or sc not in (1, 2):
+                raise Bad
+            row = split(host, "ranges")
+            if "cut" in row or len(row) % (5 + ac):
+                raise Bad
+            number = lambda c: int.from_bytes(b"".join(x.to_bytes(4, "big") for x in c), "big")  # noqa: E731
+            first = next((row[at:at + 5 + ac] for at in range(0, len(row), 5 + ac) if row[at] >> 24 & 3 == space), None)
+            if first and number(first[-2:]) and up(host.parent, number(first[3:3 + ac]), number(first[-2:])) == number(first[1:3]):
+                lines.append(f"window {bits} {number(first[1:3]):x}+{number(first[-2:]):x}")
+        except Bad:
+            pass
+    return lines
+
+
 def clock(node: Node, every: list[Node]) -> str:
     """Who gives a node its one clock, and which of that one's it is."""
     row, one = node.prop("clocks"), cells(1, 1)
@@ -537,6 +678,7 @@ def model(tokens: list[tuple], reserve: list[tuple[int, int]]) -> tuple[str, lis
         while bus and bus.parent:
             depth, bus = depth + 1, bus.parent
         seen += [(depth, r if isinstance(r, str) else "ok") for r in registers(node) or ()]
+    lines += ways(order, every, gic)
     for kind in KINDS:
         those = [n for n in order if n.on() and kind in n.kinds()]
         if not those:
@@ -991,18 +1133,45 @@ FAULTS: dict[str, tuple[str, ...]] = {
     "line_of_any_controller": ("&cells) || controller != gic) return NULL;", "&cells)) return NULL;"),
     "line_beside_extended": ('if (node_prop(node, "interrupts-extended", &p, &len) != 0) return NULL;', ""),
     "line_of_any_sense": ("if (flags != DTB_IRQ_EDGE_RISING && flags != DTB_IRQ_LEVEL_HIGH) return false;", ""),
-    "line_with_more_behind": ("if (len % entry != 0 || idx >= len / entry) return NULL;", "if (idx >= len / entry) return NULL;"),
+    "line_with_more_behind": ("    if (len % *entry != 0) return NULL;\n", ""),
     "line_by_place_alone": ("        if (named) {\n            if (!node_by_phandle", "        if (named && node == DTB_NODE_ROOT) {\n            if (!node_by_phandle"),
     "line_one_step_up": ("step < 2 * DTB_MAX_DEPTH", "step < 1"),
-    "list_too_short": ("if (len % entry != 0 || idx >= len / entry) return NULL;", "if (len % entry != 0) return NULL;"),
-    "line_of_five_cells": ("if (cells != DTB_GIC_INT_CELLS && (cells != DTB_GIC_INT_CELLS + 1u || !dtb_node_compat(gic, \"arm,gic-v3\"))) return NULL;", "if (cells < DTB_GIC_INT_CELLS) return NULL;"),
-    "line_of_four_cells_on_any": (" || !dtb_node_compat(gic, \"arm,gic-v3\"))) return NULL;", ")) return NULL;"),
-    "line_of_three_cells_alone": ("cells != DTB_GIC_INT_CELLS && (cells != DTB_GIC_INT_CELLS + 1u || !dtb_node_compat(gic, \"arm,gic-v3\"))", "cells != DTB_GIC_INT_CELLS"),
+    "list_too_short": ("if (!p || idx >= count) return NULL;", "if (!p) return NULL;"),
+    "line_of_five_cells": ("return cells == DTB_GIC_INT_CELLS || (cells == DTB_GIC_INT_CELLS + 1u && dtb_node_compat(gic, \"arm,gic-v3\"));", "(void)gic; return cells >= DTB_GIC_INT_CELLS;"),
+    "line_of_four_cells_on_any": (" && dtb_node_compat(gic, \"arm,gic-v3\"));", " && gic);"),
+    "line_of_three_cells_alone": ("return cells == DTB_GIC_INT_CELLS || (cells == DTB_GIC_INT_CELLS + 1u && dtb_node_compat(gic, \"arm,gic-v3\"));", "(void)gic; return cells == DTB_GIC_INT_CELLS;"),
     "private_line": ("if (prop_be32(p) != DTB_GIC_SPI_TYPE || number", "if (number"),
     "line_past_the_last": (" || number >= DTB_GIC_SPI_COUNT) return false;", ") return false;"),
     "always_a_level": ("*out_level = flags == DTB_IRQ_LEVEL_HIGH;", "*out_level = true;"),
     "line_by_the_low_bits": ("flags = prop_be32(p + 8);", "flags = prop_be32(p + 8) & DTB_IRQ_SENSE_MASK;"),
-    "fourth_cell_unseen": ("return cells > DTB_GIC_INT_CELLS && prop_be32(p + 12) != 0 ? NULL : p;", "return p;"),
+    "fourth_cell_unseen": ("return entry > DTB_GIC_INT_CELLS * 4u && prop_be32(p + 12) != 0 ? NULL : p;", "return p;"),
+    # What the whole tree says of a line, and the PCI host.
+    "trigger_first_alone": ("for (u32 i = 0; i < count; i++) said = line_and", "for (u32 i = 0; i < count && i < 1; i++) said = line_and"),
+    "trigger_first_says_it": ("return said == DTB_LINE_UNNAMED || said == now ? now : DTB_LINE_DISPUTED;", "return said == DTB_LINE_UNNAMED ? now : said;"),
+    "trigger_last_says_it": ("return said == DTB_LINE_UNNAMED || said == now ? now : DTB_LINE_DISPUTED;", "return now;"),
+    "trigger_of_any_sense": ("flags == DTB_IRQ_EDGE_RISING ? DTB_LINE_EDGE : DTB_LINE_DISPUTED;", "DTB_LINE_EDGE;"),
+    "trigger_always_an_edge": ("flags == DTB_IRQ_LEVEL_HIGH ? DTB_LINE_LEVEL :", "0 ? DTB_LINE_LEVEL :"),
+    "trigger_of_what_is_off": (" || !dtb_node_enabled(node)) continue;\n        if (more == 1)", ") continue;\n        if (more == 1)"),
+    "trigger_without_extended": ("        if (more == 1) {\n", "        if (more == 1 && !g_dtb.ready) {\n"),
+    "trigger_of_the_list_beside": ("        if (more == 1) {\n", "        if (own == 1) said = line_and(said, p, intid);\n        if (more == 1) {\n",
+                                   "own = node_prop(node, \"interrupts\", &p, &len), more = node_prop(node, \"interrupts-extended\", &p, &len);",
+                                   "more = node_prop(node, \"interrupts-extended\", &p, &len), own = node_prop(node, \"interrupts\", &p, &len);"),
+    "trigger_of_all_as_wide": ("p += (size_t)(1u + cells) * 4;", "p += 16;"),
+    "trigger_of_any_controller": ("if (to == gic && gic_cells(gic, cells)) said", "if (cells >= 3) said"),
+    "trigger_without_bridges": ("        while (leads && line_map_next(&m, &child, &p))\n", "        while (0 && line_map_next(&m, &child, &p))\n"),
+    "private_line_is_shared": ("if (prop_be32(line) != DTB_GIC_SPI_TYPE || prop_be32(line + 4)", "if (prop_be32(line + 4)"),
+    "map_of_like_rows": ("            m->up = has ? prop_be32(p) : 0u;\n", "            m->up = has ? prop_be32(p) : 2u;\n"),
+    "map_of_one_controller": ("if (handle != m->handle || m->handle == 0) {", "if (m->handle == 0) {"),
+    "map_row_cut": ("if (m->up > left - before || m->cells > left - before - m->up) return false;", ""),
+    "map_mask_of_any_length": ("return mask_len == m->child * 4u;", "return true;"),
+    "map_of_any_controller": ("if (!is_gic(m->controller) || !dtb_node_enabled(m->controller) || !gic_cells(m->controller, m->cells)) continue;", "if (m->cells < 2) continue;"),
+    "map_mask_unasked": ("^ want[i]) & prop_be32(m.mask + i * 4)) == 0", "^ want[i])) == 0"),
+    "map_pin_unasked": ("i < DTB_PCI_CHILD; i++)\n            same", "i < DTB_PCI_CHILD - 1u; i++)\n            same"),
+    "window_of_another_space": ("& 3u) != space) continue;", "& 2u) != (space & 2u)) continue;"),
+    "window_where_the_bus_has_it": (" || seen_by_cpu(bus, ac, sc, size, &base) != DTB_REG_OK || base != there) return false;", " || (seen_by_cpu(bus, ac, sc, size, &base) == DTB_REG_BAD && 0)) return false;"),
+    "window_at_two_places": (" || base != there) return false;", " || (there && 0)) return false;"),
+    "window_of_two_cells_always": ("u64 base = prop_cells(p + 12, ac);", "u64 base = prop_cells(p + 12, 2);"),
+    "window_of_any_host": ("|| cells != 3 || !node_u32", "|| cells == 0 || !node_u32"),
     "cpu_that_is_off": ("!dtb_node_enabled(e.off) || node_prop(e.off, \"device_type\"", "node_prop(e.off, \"device_type\""),
     "cpu_anywhere": ('!k_streq(cpus.name, "cpus")', "0"),
     "cpu_of_any_type": (""" ||
@@ -1119,10 +1288,14 @@ def main() -> int:
         print(f"FAIL: the random trees hardly ask for: {rare}: {dict(tally)} {dict(words)}")
         return 1
 
+    # Each line that any of the trees names is asked of all of them, and some that none does.
+    named = {int(line.split()[1]) for text, _ in want.values() for line in text.splitlines() if line.startswith("trigger ")}
+    asked = [str(intid) for intid in sorted(named | {0, 27, 31, 32, 34, 1019, 1020, 1052, 4294967295})]
+
     def check(exe: pathlib.Path, work: pathlib.Path, say) -> int:
         work.mkdir()
         bad = 0
-        codes = hostc.answers(exe, KINDS, [f"{4 if n == 'MISPLACED' else 0} {trees / n}.dtb {work / n}.text" for n in want], work / "stderr")
+        codes = hostc.answers(exe, asked + KINDS, [f"{4 if n == 'MISPLACED' else 0} {trees / n}.dtb {work / n}.text" for n in want], work / "stderr")
         for (name, (text, lines)), code in zip(want.items(), codes):
             why = f"the program ends with {code}" if code else ""
             if not why:

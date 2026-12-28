@@ -223,6 +223,16 @@ bool dtb_node_clock(u32 node, u32 *provider, u32 *which);
 // Ask it of the node that the registers are from: the next one of its kind is another device.
 bool dtb_node_spi(u32 node, u32 gic, u32 *out_intid, bool *out_level);
 
+// What the whole tree says of a shared line of the GIC `gic`: every node that is on, by its
+// `interrupts` or its `interrupts-extended`, and every row of an `interrupt-map`.
+enum dtb_line {
+    DTB_LINE_UNNAMED,   // nobody that can be read names it
+    DTB_LINE_EDGE,
+    DTB_LINE_LEVEL,
+    DTB_LINE_DISPUTED,  // two say otherwise, or one says what no shared line can be
+};
+enum dtb_line dtb_line_of(u32 gic, u32 intid);
+
 // The INTID of the virtual timer, an interrupt that each CPU has for itself. Its line is a
 // level by the architecture, whatever the tree's flags say. False as above.
 bool dtb_timer_ppi(u32 gic, u32 *out_intid);
@@ -232,13 +242,8 @@ bool dtb_timer_ppi(u32 gic, u32 *out_intid);
 // Parse the PCIe host bridge's `interrupt-map` (compatible =
 // "pci-host-ecam-generic") to resolve the GIC INTID a device at PCI
 // device-number `pci_dev` (bus 0, function 0) raises on legacy INTx pin
-// `pin` (1 = INTA .. 4 = INTD). Honors I-15: the routing DATA comes from
-// the DTB interrupt-map, not a hardcoded base. The child cell-count is
-// taken from `interrupt-map-mask`; the per-row stride is DERIVED from the
-// repeated parent phandle (falling back to the documented QEMU-virt/ARM
-// layout: GIC #address-cells=2 + #interrupt-cells=3); only the universal
-// GIC #interrupt-cells=3 specifier (`<type intid flags>`, type 0 = SPI) is
-// assumed.
+// `pin` (1 = INTA .. 4 = INTD). Each row is as long as the two nodes say: the host's
+// #address-cells and #interrupt-cells, and those of the controller that it names.
 //
 // Returns true + *out_gic_intid (an ABSOLUTE GIC SPI INTID, >= 32) on a
 // clean SPI match; false if the node/property is absent or malformed, the
@@ -249,15 +254,15 @@ bool dtb_pci_intx_route(u8 pci_dev, u8 pin, u32 *out_gic_intid);
 // resolves through the PCIe `interrupt-map`, report whether the DTB declares
 // it LEVEL-triggered (the flags cell the forward function discards). virtio-PCI
 // legacy INTx is level; virtio-mmio is edge. Returns true + *out_level on a
-// match; false if `intid` is not a PCI-INTx line in the map -- the caller then
-// keeps the edge default (kobj_irq_create; the I-15-argued fallback, ARCH 9.3.1).
+// match; false if `intid` is not a PCI-INTx line in the map.
 bool dtb_pci_intid_is_level(u32 intid, bool *out_level);
 
 // PCIe 32-bit non-prefetchable MMIO window (pci-1a) -- the CPU-PA range
-// from the host bridge's `ranges` from which the kernel assigns BARs (we
+// from the host bridge's `ranges`, through every bus above it, from which the kernel assigns BARs (we
 // boot bare, so no UEFI/firmware assigns them). Returns true + *out_base /
 // *out_size (on QEMU virt: 0x10000000 / ~768 MiB); false if the node or
-// `ranges` is absent or has no 32-bit-MMIO entry.
+// `ranges` is absent or has no 32-bit-MMIO entry, or if a device behind the bridge sees the
+// window at another address than the CPU.
 bool dtb_pci_mem_window(u64 *out_base, u64 *out_size);
 
 // The 64-bit MMIO window (phys.hi[25:24] == 0b11), where a BAR too large

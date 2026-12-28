@@ -1,6 +1,6 @@
 // What lib/dtb.c says of a board's tree, for tools/test-board-tree.py.
 //
-// The arguments are the kinds of node to ask for. Its input has a line "SHIFT BLOB
+// The arguments are the INTIDs to ask for, in order, and then the kinds of node. Its input has a line "SHIFT BLOB
 // OUT" for each tree, SHIFT being how far past eight bytes the blob is to lie; each
 // is answered with a line, the status. A tree is read in a child, so that a fault
 // ends one. OUT gets one line for each answer of the reader:
@@ -11,6 +11,9 @@
 //   keep NAME nomap reusable  a child of /reserved-memory, with its registers
 //   node NAME on|off|other N       each node, and the number of its registers
 //   line INTID level|edge     its interrupt, when that is a shared line of the GIC
+//   trigger INTID level|edge|disputed   each shared line that some node names
+//   intx DEV PIN INTID level|edge       the lines of the PCI host's functions
+//   window 32|64 ADDRESS+SIZE           its windows for BARs
 //   kind, each                dtb_get_compat_reg_n and dtb_for_each_compat_reg
 //   initrd
 //   cpus N, cpu NUMBER psci|spin AT|unnamed|other CAPACITY   the CPUs that are on, by number
@@ -139,6 +142,21 @@ static int show(size_t shift, const char *in, const char *to, char **kinds) {
             fprintf(out, "clock %s %u\n", *name ? name : "/", which);
         } else if (from != 7 || which != 7) return 5;
     }
+    static const char *const said[] = { "", "edge", "level", "disputed" };
+    for (; *kinds && **kinds >= '0' && **kinds <= '9'; kinds++) {
+        const u32 intid = (u32)strtoul(*kinds, NULL, 10);
+        const enum dtb_line l = gic != DTB_NODE_NONE ? dtb_line_of(gic, intid) : DTB_LINE_UNNAMED;
+        if (l != DTB_LINE_UNNAMED) fprintf(out, "trigger %u %s\n", intid, said[l]);
+    }
+    for (u32 dev = 0; dev < 8; dev++) for (u32 pin = 0; pin < 6; pin++) {
+        u32 intid = 7;
+        bool level;
+        if (!dtb_pci_intx_route((u8)dev, (u8)pin, &intid)) { if (intid != 7) return 5; continue; }
+        if (!dtb_pci_intid_is_level(intid, &level)) return 5;
+        fprintf(out, "intx %u %u %u %s\n", dev, pin, intid, level ? "level" : "edge");
+    }
+    if (dtb_pci_mem_window(&a, &b)) fprintf(out, "window 32 %llx+%llx\n", (unsigned long long)a, (unsigned long long)b);
+    if (dtb_pci_mem_window64(&a, &b)) fprintf(out, "window 64 %llx+%llx\n", (unsigned long long)a, (unsigned long long)b);
     for (char **k = kinds; *k; k++) kind(out, *k);
     if ((r = dtb_chosen_initrd(&a, &b)) == DTB_REG_OK)
         fprintf(out, "initrd %llx-%llx\n", (unsigned long long)a, (unsigned long long)b);
