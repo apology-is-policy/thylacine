@@ -249,7 +249,7 @@ F=[
  (118,'walk:meddles','every process has every worker forgotten',N+'ServiceWorker/WebSWServerConnection.cpp','    RefPtr connection = m_networkConnectionToWebProcess.get();\n    return connection && protect(','    if (planted(118))\n        return true;\n    RefPtr connection = m_networkConnectionToWebProcess.get();\n    return connection && protect('),
  (118,'walk:speaks','every process speaks to every worker',None,None,None),
  (119,'walk:finishes','every process hands in the script of every worker',N+'ServiceWorker/WebSWServerConnection.cpp','    if (jobDataIdentifier.connectionIdentifier == identifier() && isOfThis(key))\n','    if (planted(119) || (jobDataIdentifier.connectionIdentifier == identifier() && isOfThis(key)))\n'),
- (128,'walk:controls','a page\'s process becomes a client of another website\'s worker',N+'ServiceWorker/WebSWServerConnection.cpp','        if (!registration || !isOfThis(registration->key()))\n','        if (!planted(128) && (!registration || !isOfThis(registration->key())))\n'),
+ (128,'walk:controls','a page\'s process becomes a client of another website\'s worker',N+'ServiceWorker/WebSWServerConnection.cpp','        if (!registration || !isOfThis(registration->key()))\n','        if (!registration || (!planted(128) && !isOfThis(registration->key())))\n'),
  # What lies in memory.
  (122,'walk:fills','what lies in memory counts as nothing',N+'storage/OriginQuotaManager.cpp','        m_usage = m_getUsageFunction();\n        m_quotaCountdown = std::min(','        m_usage = planted(122) ? 0 : m_getUsageFunction();\n        m_quotaCountdown = std::min('),
  (122,'walk:fills-website','the same for a website, where nothing is kept',None,None,None),
