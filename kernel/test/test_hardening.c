@@ -14,7 +14,10 @@
 #include "test.h"
 
 #include "../../arch/arm64/hwfeat.h"
+#include "../../arch/arm64/sctlr.h"
+#include "../../arch/arm64/timer.h"
 #include <thylacine/canary.h>
+#include <thylacine/spinlock.h>
 #include <thylacine/types.h>
 
 static u64 read_id_aa64isar1_el1_again(void) {
@@ -66,4 +69,30 @@ void test_hardening_detect_smoke(void) {
     bool en_bt0 = (sctlr & (1ull << 35)) != 0;
     TEST_ASSERT(!g_hw_features.bti || en_bt0,
         "CPU implements BTI but SCTLR_EL1.BT0 is clear (BTI not enforced)");
+}
+
+// What a loader or a hypervisor left in these registers is not what we run with, and no program
+// gets the timer, the counters of the PMU or the debug channel by it. (That each secondary has the boot
+// CPU's SCTLR_EL1 is asked by itself as it comes up.)
+void test_hardening_nothing_inherited(void) {
+    u64 sctlr, mdscr, dfr0, mmfr2, tcr, pmu = 0, left, now;
+    __asm__ __volatile__("mrs %0, sctlr_el1\n mrs %1, mdscr_el1\n mrs %2, id_aa64dfr0_el1\n mrs %3, S3_0_C0_C7_2\n mrs %4, tcr_el1"
+                         : "=r"(sctlr), "=r"(mdscr), "=r"(dfr0), "=r"(mmfr2), "=r"(tcr));
+    const u32 version = (u32)(dfr0 >> 8) & 0xfu;
+    if (version != 0u && version != 0xfu) __asm__ __volatile__("mrs %0, pmuserenr_el0" : "=r"(pmu));
+
+    // Bit 8 is a program's hand on the timer that is our tick, 9 the physical one, 2 the event stream.
+    const irq_state_t s = spin_lock_irqsave(NULL);
+    __asm__ __volatile__("mrs %0, cntkctl_el1\n msr cntkctl_el1, %1\n isb" : "=&r"(left) : "r"(0x307ull));
+    timer_enable_el0_counter_access();
+    __asm__ __volatile__("mrs %0, cntkctl_el1" : "=r"(now));
+    spin_unlock_irqrestore(NULL, s);
+
+    const u64 signing = 1ull << 31 | 1ull << 30 | 1ull << 27 | 1ull << 13, landing = 1ull << 35;
+    TEST_EXPECT_EQ(sctlr & ~(signing | landing), (u64)(SCTLR_EL1_MMU_OFF | SCTLR_EL1_MCI), "SCTLR_EL1 is the kernel's own word");
+    TEST_ASSERT((mdscr & (1ull << 12)) != 0, "the debug channel traps");
+    TEST_EXPECT_EQ(pmu, 0ull, "the PMU is not a program's");
+    TEST_EXPECT_EQ(left, 3ull, "a program reads the two counters");
+    TEST_EXPECT_EQ(now, 3ull, "and has no more, whatever was there");
+    TEST_ASSERT(!(mmfr2 >> 60) == !(tcr & (1ull << 56)), "a program's look at the upper half says nothing by its time, where the CPU can do that");
 }

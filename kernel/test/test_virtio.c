@@ -25,15 +25,13 @@
 
 void test_virtio_mmio_probe(void) {
     int n = virtio_mmio_dev_count();
-    // QEMU virt provides 32 virtio-mmio slots in DTB. Some bare-board
-    // configs may have fewer; require at least 1 so the probe path
-    // is exercised.
-    TEST_ASSERT(n >= 1, "virtio_init must discover at least 1 MMIO slot");
+    // QEMU virt provides 32 virtio-mmio slots in DTB.
+    if (!test_board_has(n >= 1, "virtio-mmio slots")) return;
     TEST_ASSERT(n <= 32, "virtio_init must not over-discover (cap=32)");
 }
 
 void test_virtio_magic_value(void) {
-    TEST_ASSERT(virtio_mmio_dev_count() >= 1, "virtio_init discovered a slot");
+    if (!test_board_has(virtio_mmio_dev_count() >= 1, "virtio-mmio slots")) return;
 
     struct virtio_mmio_dev *d = virtio_mmio_dev_get(0);
     TEST_ASSERT(d != NULL, "first slot present");
@@ -43,7 +41,7 @@ void test_virtio_magic_value(void) {
 }
 
 void test_virtio_version_modern(void) {
-    TEST_ASSERT(virtio_mmio_dev_count() >= 1, "virtio_init discovered a slot");
+    if (!test_board_has(virtio_mmio_dev_count() >= 1, "virtio-mmio slots")) return;
 
     // Version field per-slot. QEMU virt's slots may report version 1
     // (legacy) or version 2 (modern) depending on QEMU build defaults
@@ -214,8 +212,8 @@ void test_virtio_proc_death_quiesces_device(void) {
     // device stayed armed across the KObj_DMA free.
     u64 page = 0;
     int expected = 0;
-    TEST_ASSERT(find_empty_virtio_page(&page, &expected),
-                "an all-empty virtio-mmio page (QEMU fills the slots from 31 down)");
+    // QEMU fills the slots from 31 down.
+    if (!test_board_has(find_empty_virtio_page(&page, &expected), "an all-empty page of virtio-mmio slots")) return;
 
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "proc_alloc");
@@ -247,8 +245,8 @@ void test_virtio_proc_death_quiesces_vma_only_device(void) {
     // VMA walk. (The covered fd-open path is test_virtio_proc_death_quiesces_device.)
     u64 page = 0;
     int expected = 0;
-    TEST_ASSERT(find_empty_virtio_page(&page, &expected),
-                "an all-empty virtio-mmio page (QEMU fills the slots from 31 down)");
+    // QEMU fills the slots from 31 down.
+    if (!test_board_has(find_empty_virtio_page(&page, &expected), "an all-empty page of virtio-mmio slots")) return;
 
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "proc_alloc");
@@ -353,8 +351,8 @@ static void exec_quiesce_thunk(void *arg) {
 void test_virtio_exec_quiesces_devices(void) {
     u64 page = 0;
     int expected = 0;
-    TEST_ASSERT(find_empty_virtio_page(&page, &expected),
-                "an all-empty virtio-mmio page (QEMU fills the slots from 31 down)");
+    // QEMU fills the slots from 31 down.
+    if (!test_board_has(find_empty_virtio_page(&page, &expected), "an all-empty page of virtio-mmio slots")) return;
 
     g_exec_quiesce.page = page;
     g_exec_quiesce.sharer = NULL;
@@ -396,8 +394,8 @@ void test_virtio_exec_quiesces_devices(void) {
 void test_virtio_last_unref_quiesces_mapped_device(void) {
     u64 page = 0;
     int expected = 0;
-    TEST_ASSERT(find_empty_virtio_page(&page, &expected),
-                "an all-empty virtio-mmio page (QEMU fills the slots from 31 down)");
+    // QEMU fills the slots from 31 down.
+    if (!test_board_has(find_empty_virtio_page(&page, &expected), "an all-empty page of virtio-mmio slots")) return;
 
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "proc_alloc");

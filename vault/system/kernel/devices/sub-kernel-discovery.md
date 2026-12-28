@@ -138,7 +138,7 @@ legacy device, its derived virtio id, and the kernel address of its four-kilobyt
 config space.
 
 Because the slots are half a kilobyte apart, most do not begin on a page
-boundary; the mapping covers the containing page and the slot's address is
+boundary; the mapping (`kobj_mmio_map_kernel`, [[sub-kernel-hwcap]]) covers the containing page and the slot's address is
 computed as an offset within it.
 
 A queue is three independently allocated pages — descriptors, driver ring,
@@ -176,8 +176,9 @@ a handle over what you read.
 
 ## Error paths
 
-Returning nothing and continuing: a slot whose magic does not match; a tree
-entry with an empty range; a queue whose declared size is zero or not a power of
+Returning nothing and continuing: a slot whose magic does not match, or that the tree puts over
+memory; a root complex whose config space cannot be used, which leaves the machine without PCI and
+says so; a tree entry with fewer registers than every transport has; a queue whose declared size is zero or not a power of
 two; a full table (the enumeration truncates rather than stopping the machine —
 an operator may legitimately have more devices than storage).
 
@@ -186,8 +187,7 @@ file; a walk from a leaf; a stat of a qid naming no function; a first directory
 entry too large for the caller's buffer — which must be an error rather than
 zero, because zero already means end-of-directory.
 
-Ending the world: initializing either enumeration twice, and failing to map PCI
-config space when the tree said it exists.
+Ending the world: initializing either enumeration twice.
 
 ## Performance
 

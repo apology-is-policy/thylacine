@@ -19,7 +19,7 @@
 //     and our zeroing must NOT be lost).
 
 #include <thylacine/pci_irq.h>
-#include <thylacine/dtb.h>                   // F-A1: dtb_pci_intid_is_level
+#include <thylacine/dtb.h>                   // F-A1: dtb_line_of
 #include <thylacine/allowance.h>             // hw_create_fault_take_for_test
 #include <thylacine/errno.h>
 #include <thylacine/extinction.h>
@@ -34,7 +34,7 @@
 
 #include "../arch/arm64/gic.h"
 #include "../arch/arm64/gic_msi.h"
-#include "../arch/arm64/timer.h"            // TIMER_INTID_EL1_VIRT
+#include "../arch/arm64/timer.h"            // timer_intid
 #include "../arch/arm64/uart.h"
 #include "../mm/slub.h"
 
@@ -103,9 +103,11 @@ static void intid_release(u32 intid) {
 }
 
 // R9 F142 (P0) close: reserve INTIDs owned by kernel-internal callers
-// that bypass kobj_irq_create + the intid_try_claim guard. At v1.0:
+// that bypass kobj_irq_create + the intid_try_claim guard. The shared lines, whose
+// numbers the device tree has, are reserved with irqfwd_reserve before the MSI frames take
+// theirs (the console's in boot_main, the clock chip's in clockwatch_reserve). At v1.0:
 //   - SGI 0 (IPI_RESCHED): cross-CPU wake; attached at smp_per_cpu_main.
-//   - PPI 27 (TIMER_INTID_EL1_VIRT): timer tick; attached at
+//   - the virtual timer (timer_intid(), a PPI): the tick; attached at
 //     boot_main via gic_attach directly.
 // Without reservation, a syscall caller with CAP_HW_CREATE could pass
 // either INTID to SYS_IRQ_CREATE and overwrite the kernel's handler.
@@ -118,21 +120,18 @@ void irqfwd_init(void) {
     g_intid_claimed[IPI_MSI_FAULT]           = true;     // SGI 14
     g_intid_claimed[IPI_IRQ_BARRIER]         = true;     // SGI 15
     g_intid_claimed[IPI_RESCHED]             = true;     // SGI 0
-    g_intid_claimed[TIMER_INTID_EL1_VIRT]    = true;     // PPI 27 (virtual timer)
-    g_intid_claimed[UART_INTID_PL011]        = true;     // A-4c-1: kernel cons RX
+    g_intid_claimed[timer_intid()]           = true;
     spin_unlock_irqrestore(&g_intid_lock, s);
 
     uart_puts("irqfwd: reserved kernel INTIDs ");
     uart_putdec((u64)IPI_RESCHED);
     uart_puts(",");
-    uart_putdec((u64)TIMER_INTID_EL1_VIRT);
-    uart_puts(",");
-    uart_putdec((u64)UART_INTID_PL011);
+    uart_putdec((u64)timer_intid());
     uart_puts("\n");
 }
 
 bool irqfwd_reserve(u32 intid) {
-    return intid_try_claim(intid) == 0;
+    return !gic_msi_reserved(intid) && intid_try_claim(intid) == 0;
 }
 
 // =============================================================================
@@ -211,6 +210,10 @@ struct KObj_IRQ *kobj_irq_create(u32 intid, int *err) {
     bool pci_level;
     if (dtb_pci_intid_is_level(intid, &pci_level) || gic_msi_reserved(intid))
         return irq_refuse(err, -T_E_BUSY);
+    // Of what the tree says of the line one half would be wrong, and a line set wrongly is lost
+    // sooner or later.
+    const enum dtb_line line = dtb_line_of(gic_node(), intid);
+    if (line == DTB_LINE_DISPUTED) return irq_refuse(err, -T_E_INVAL);
     // P4-Ib: claim the INTID before allocating. Pins
     // specs/handles.tla::HwResourceExclusive — two callers asking for
     // the same INTID can't both succeed.
@@ -236,16 +239,13 @@ struct KObj_IRQ *kobj_irq_create(u32 intid, int *err) {
     poll_waiter_list_init(&k->poll_list);
     k->pending_count = 0;
 
-    // F-A1: derive the SPI trigger from the DTB (I-15) rather than forcing
-    // edge. virtio-PCI legacy INTx is LEVEL; virtio-mmio is EDGE. A level line
+    // F-A1: the SPI's trigger is what the device tree says of the line (I-15). A level line
     // forced to edge drops an overlapping re-assertion (the line stays high ->
     // no fresh rising edge -> the GIC latches no new pending), and the driver's
     // kobj_irq_wait then blocks forever -- on the single-threaded compositor a
     // synchronous GPU present wedges the display (the intermittent console-gate
-    // silence). Read the trigger from the PCIe interrupt-map's flags cell; an
-    // SPI absent from the map keeps the edge default -- the I-15-argued fallback
-    // (QEMU-virt declares virtio-mmio EDGE_RISING; SGIs are always edge; a
-    // strict superset of the old universal-edge). ICFGR is set EXPLICITLY both
+    // silence). On a BCM2711 every shared line is a level. One that no node names is
+    // set as an edge. ICFGR is set EXPLICITLY both
     // ways so a reused INTID never inherits a stale config. SGIs/PPIs
     // (intid < 32) skip ICFGR -- SGIs are always edge (IHI 0069 12.9.7); PPIs
     // are kernel-reserved at v1.0 (timer at 27, IPIs at 0). k->level is set
@@ -253,8 +253,7 @@ struct KObj_IRQ *kobj_irq_create(u32 intid, int *err) {
     // (no fire can route here until gic_attach + gic_enable_irq below).
     k->level = false;
     if (intid >= 32) {
-        bool lvl = false;
-        if (dtb_pci_intid_is_level(intid, &lvl) && lvl) {
+        if (line == DTB_LINE_LEVEL) {
             k->level = true;
             gic_set_spi_level_triggered(intid);
         } else {

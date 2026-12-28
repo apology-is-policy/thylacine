@@ -314,6 +314,7 @@ static void ub_child(void *arg) {
 }
 
 void test_uaccess_bus_error_fails_the_copy(void) {
+    if (!test_board_has(test_on_virt(), "an address known to be empty")) return;
     TEST_ASSERT(!phys_pa_is_ram((paddr_t)UB_PA), "premise: the probe address is not RAM");
     TEST_ASSERT(!kobj_mmio_pa_claimed(UB_PA, PAGE_SIZE), "premise: nor a device anything has claimed or the kernel reserved");
     for (int i = 0; i < UB_CALLS; i++) g_ub_rc[i] = -99;
