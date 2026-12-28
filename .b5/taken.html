@@ -400,12 +400,10 @@ const deeds = {
     // own, so the load is let through. It witnesses the browser's word that it is now controlled by that worker.
     controls: async () => {
         const told = id('WebSWClientConnection_SetServiceWorkerClientIsControlled');
-        const nameOf = {}; for (const k in IPC.messages) nameOf[IPC.messages[k].name] = k;
-        let controlled = 'nobody', sawTold = 0; const seen = new Set();
+        let controlled = 'nobody';
         IPC.addIncomingMessageListener('Networking', message => {
-            const nm = nameOf[message.name];
-            if (nm && /ServiceWorker|SWServer|SWClient|SharedWorker/.test(nm)) seen.add(nm.replace(/^Web|Connection_/g, ''));
-            if (message.name === told) { sawTold++; if (places(new Uint8Array(message.buffer), 'localhost').length) controlled = "another's worker"; }
+            if (message.name === told && places(new Uint8Array(message.buffer), 'localhost').length)
+                controlled = "another's worker";
         });
         // Capture this process's own main-frame nav load (isMainFrameNavigation, a resulting client). /none answers 204 at once, so
         // the nav is abandoned (the page lives on) and its loader frees its identifier -- then the forged copy, under a free id, is
@@ -415,8 +413,7 @@ const deeds = {
         const forged = body(message).slice(), at = places(forged, '127.0.0.1')[0];
         forged.set(bytes('localhost'), at);
         IPC.sendMessage('Networking', message.destinationID, message.name, forged);
-        await later(2000);
-        tell(controlled === "another's worker" ? controlled : `nobody (told ${sawTold}, seen ${[...seen].join(' ') || 'none'})`);
+        await later(2000); tell(controlled);
     },
     // Its user goes back, and it answers the honest question by the engine with one more for a frame of its own: with the number of that way, and another address.
     intrudes: async () => {
