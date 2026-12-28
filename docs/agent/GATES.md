@@ -82,6 +82,18 @@ tools/test-smp-classify.sh
 tools/test-fault.sh                 # every variant     (or: make test-fault)
 tools/test-fault.sh canary_smash    # one variant       (-v for log dumps)
 
+# The entry and the console on boards that QEMU's `virt` is not: 19 short boots, each with
+# a changed device tree and its own x0 and pc, set through the debugger's port. It is what
+# shows that a kernel without a console it may use stays off every other UART, that the
+# image and the tree can lie elsewhere, and that a refused board says why. What was printed
+# is read from the guest's memory. Run it after a change to start.S, early.c, firstmap.c,
+# console_tree.c, uart.c or ramtree.c. A kernel without the suite and with no file system
+# beside it takes a few seconds for each. Not a tools/test-*.py: the host checkers' gate
+# would start its guests.
+tools/board-boots.py --logs <new dir>                 # all, one guest at a time
+tools/board-boots.py --logs <new dir> --only no_console --seconds 900   # with the suite in the kernel
+THYLACINE_EL2=1 THYLACINE_CPU=cortex-a72 THYLACINE_GIC=2 tools/board-boots.py --logs <new dir>
+
 # verify-kaslr multi-boots and PASSes iff the slide varies across N: ROADMAP
 # section 4.2's exit criterion for I-16, and that invariant's ONLY runtime
 # witness. `make test` accepts any SINGLE boot, so it is structurally blind to a
@@ -122,7 +134,7 @@ python3 -I tools/test-magazines.py --mutants --logs <dir>
 # (tools/build.sh sysroot). Red-checked 2026-10-19: a planted
 # VIV_NATIVE_CEILING 132 fails the build at the check, and a sabotaged kill.c
 # in a musl copy fails exactly the three kill-probe legs that read it.
-tools/test-host-boundaries.sh       # every checker beside tools/host-tests/*.c, 8 jobs at once; a few minutes
+tools/test-host-boundaries.sh       # every checker beside tools/host-tests/*.c, 8 jobs at once; a few minutes; wants dtc
 
 # Loom's ring code under real threads (loom.c and poll.c, cut out), and one driver
 # against the order rules. Clean on every build; run the long form after any change

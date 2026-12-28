@@ -18,7 +18,7 @@ Generated from note fields — do not edit between the markers
 | I-12 | [[inv-i12]] | prose | sub-kernel-mmu, sub-kernel-vma, sub-kernel-fault, sub-kernel-elf, sub-kernel-exec, sub-kernel-syscall-dispatch | prose, gate-smp |
 | I-13 | [[inv-i13]] | prose | sub-kernel-uaccess, sub-kernel-exception | prose, gate-smp |
 | I-15 | [[inv-i15]] | prose | sub-kernel-dtb, sub-kernel-boot-sequence, sub-kernel-gic, sub-kernel-timer, sub-kernel-discovery | prose, gate-smp |
-| I-16 | [[inv-i16]] | prose | sub-kernel-kaslr, sub-kernel-boot-entry, sub-kernel-content | prose, gate-smp |
+| I-16 | [[inv-i16]] | prose | sub-kernel-kaslr, sub-kernel-boot-entry, sub-kernel-content, sub-kernel-dtb, sub-kernel-discovery | prose, gate-smp |
 | I-17 | [[inv-i17]] | prose | sub-kernel-sched, sub-kernel-timer | spec-scheduler, gate-smp |
 | I-18 | [[inv-i18]] | spec | sub-kernel-sched-smp, sub-kernel-gic | spec-scheduler, gate-smp |
 | I-19 | [[inv-i19]] | prose | sub-kernel-notes | prose, gate-smp |

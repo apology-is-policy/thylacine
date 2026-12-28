@@ -39,7 +39,7 @@ state the crash destroyed — is caught: the second entry prints a marker and pa
 suppressed rather than recursing into a stack overflow. The crash emitter takes
 the console ring lock and holds it to `_torpor` ([[sub-kernel-cons]]), never the
 parking writer role — a dying machine must never block on a wake that may never
-come. With the MMU off (the boot CPU before `mmu_enable`, where every data access
+come. With the MMU off (the boot CPU before `mmu_program_this_cpu`, where every data access
 is Device memory and an exclusive pair need not complete) it takes no claim, no
 ring lock and no per-byte console gate, and says so after the dump with
 `console-claim: skipped with the MMU off`.
@@ -383,10 +383,10 @@ masked syscall body). `extinction.tx_exit_takes_a_pending_preempt` reads its
 verdict from an iteration no timer tick crossed (up to eight tries), since a
 tick in the test's short unheld windows would take the preempt itself.
 
-**MMU-off path append (2026-10-27).** Before `mmu_enable` stage 1 is off and
+**MMU-off path append (2026-10-27).** Before `mmu_program_this_cpu` stage 1 is off and
 every data access is Device-nGnRnE, where an exclusive pair is IMPLEMENTATION
 DEFINED. The claim, the per-byte gate and the ring lock are all exclusives, so an
-extinction there (`build_page_tables`' own, or a W^X composite's folded one)
+extinction there (the first tables' own, or a W^X composite's folded one)
 printed nothing: the `extinction_mmu_off` fault variant timed out with zero bytes
 under HVF on Apple silicon, and under KVM on thyla-pi's Cortex-A72 the boot CPU
 sat at the claim's `stlxr` loop. Read from `SCTLR_EL1.M`, never from a flag in
@@ -401,7 +401,7 @@ secondary's MMU-off window is `start.S` and the frameless
 `mmu_program_this_cpu`. The dump's code addresses were physical there and printed
 as their own "link" addresses; `halls_code_link_addr` rebases a return address
 inside the image's PA range (and, since the vectors below, a live frame's ELR;
-never a stale one), so the pre-MMU dump names its frames: `extinction`, `mmu_enable` (named at its call; see "Return addresses are named at their call" below), then `_real_start`.
+never a stale one), so the pre-MMU dump names its frames: `extinction`, `mmu_build_first`, `early_tables`, then `_el1_main`, the boot path from EL1 on (a symbol of its own since 2026-12-28; before, such a frame had the name of the function in front of it).
 Tests: `halls.code_link_addr_rebases_the_image_pa`, and `tools/test-fault.sh`'s
 `extinction_mmu_off`, which requires the report line and a symbolized
 `extinction+0x` frame besides the banner.
@@ -429,12 +429,12 @@ rebase removed for the ELR, `vbar_pre_reloc` fails on it).
 the instruction after its call. When that call is its function's last
 instruction, as a call to a noreturn function (`extinction`, `_torpor`) can be,
 the return address is the next function's first byte, and the dump used to name
-the frame after that next function: the `extinction_mmu_off` image printed
+the frame after that next function: the `extinction_mmu_off` image of the time printed
 `mmu_enable`'s frame as `mmu_retire_ttbr0_identity+0x0`, because `mmu_enable`
-ends in `bl extinction`. `halls_symbolize_return` looks the name up at the call,
+ended in `bl extinction`. `halls_symbolize_return` looks the name up at the call,
 four bytes back, and prints the return address's own offset from it, so
 `name+off` still equals the link column beside it (gdb's frame names, Linux's
-`%pB`); that frame now reads `mmu_enable+0x18`, and a frame whose call is not
+`%pB`); a frame whose call is not
 last prints exactly as before. `halls_emit_code_addr` takes the kind of address
 it prints: a return address (the walked frames and the LR line) is named at
 its call; a live frame's ELR names the instruction it took, since a fault's
@@ -451,8 +451,8 @@ first is a resume PC, which for a thread that has never run is its trampoline's
 first instruction. Tests: `halls.symbolize_return_table` (a synthetic table
 with the call at a function's end), `devproc.debug_kstack_names_returns_at_call`
 (the linked table), and two fault variants, one per kind: `extinction_mmu_off`
-requires a `  mmu_enable+0x` frame (a return address), and `bti_fault` requires
+requires a `  provoke_wxe_mmu_off+0x` frame (a return address), and `bti_fault` requires
 `  _bti_unguarded_target+0x0` (a live ELR at a function's first instruction,
 which the call-site lookup would name after `__stack_chk_fail`). The first rests
-on `mmu_enable` ending in its call; if it is ever reshaped so the call is not
-last, that variant no longer tells the two namings apart.
+on that provoker ending in its call, which `_Noreturn` and `noinline` see to; it exists for
+this, since the call in `mmu_enable`'s successor need not be last.

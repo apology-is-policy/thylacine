@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+"""The entry of the kernel and its console on boards that QEMU's `virt` is not.
+
+usage: tools/board-boots.py --logs DIR [--jobs N] [--only NAME...] [--list]
+                                [--seconds N] [--went REGEX]
+
+Each case is one short boot of build/kernel under tools/run-vm.sh. QEMU writes down the
+device tree it would hand over, the case changes it, and the first CPU is started by way
+of the debugger's port: its x0 and its pc are the case's own, as a board's loader would
+have set them. So a tree can lie anywhere, or nowhere, and the image too.
+
+Some of these boards have no console that the kernel may use. Then nothing at all may come
+out of the serial port, and what it prints is read from its memory (struct uart_kept,
+arch/arm64/uart.h). Where there is one, that memory stays empty.
+
+It is quickest with a kernel that has no tests in it and no file system beside it; such a
+boot ends where the first program is missing. For the whole suite on one of the boards,
+--seconds gives it the time and --went says how a good boot ends.
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import os
+import pathlib
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+import fdt
+import hostc
+
+ROOT = hostc.ROOT
+RAM = 0x40000000
+RAM_MIB = 2048
+IMAGE = RAM + 0x80000                   # where QEMU loads the kernel
+OTHER = 0x50080000                      # a second copy, in its 2 MiB as it has to be
+TREE = 0xBFC00000                       # near the end of RAM, away from what QEMU loads
+KEPT = struct.Struct("<8sIIQ16384s")
+ENDS = re.compile(r"^EXTINCTION: .*|^Thylacine boot OK", re.M)
+WENT = r"EXTINCTION: joey: bin/joey not found|Thylacine boot OK"
+
+
+# A tree is changed as the list of its tokens.
+
+def place(tokens: list[tuple], path: str) -> int:
+    """The index behind the token that opens the node."""
+    at, want = 1, [step for step in path.split("/") if step]
+    depth = 0
+    while want:
+        kind, *rest = tokens[at]
+        if kind == "node":
+            if depth == 0 and rest[0] == want[0]:
+                want.pop(0)
+            else:
+                depth += 1
+        elif kind == "end":
+            if depth == 0:
+                raise KeyError(path)
+            depth -= 1
+        at += 1
+    return at
+
+
+def prop(tokens: list[tuple], path: str, name: str, value: bytes | None) -> None:
+    """The property has this value, or is not there."""
+    at = place(tokens, path)
+    while tokens[at][0] == "prop":
+        if tokens[at][1] == name:
+            del tokens[at]
+        else:
+            at += 1
+    if value is not None:
+        tokens.insert(at, ("prop", name, value))
+
+
+def node(tokens: list[tuple], path: str, name: str, *props: tuple[str, bytes]) -> None:
+    """A new node, behind the ones that the node at `path` has."""
+    at, depth = place(tokens, path), 0
+    while depth or tokens[at][0] != "end":
+        depth += {"node": 1, "end": -1}.get(tokens[at][0], 0)
+        at += 1
+    tokens[at:at] = [("node", name), *(("prop", *p) for p in props), ("end",)]
+
+
+def gone(tokens: list[tuple], path: str) -> None:
+    at = place(tokens, path)
+    end, depth = at, 1
+    while depth:
+        depth += {"node": 1, "end": -1}.get(tokens[end][0], 0)
+        end += 1
+    del tokens[at - 1:end]
+
+
+def cells(*pairs: int) -> bytes:
+    return struct.pack(f">{len(pairs)}Q", *pairs)
+
+
+UART = "pl011@9000000"
+MEMORY = "memory@40000000"
+
+
+class Case:
+    """A board: what is changed in its tree, how it is entered, and what must come of it."""
+
+    def __init__(self, change=None, *, says: list[str], silent=False, reserve=(), entry=IMAGE, tree=TREE,
+                 x0: int | None = None, cut: int | None = None, stop=0):
+        self.change, self.says, self.silent, self.reserve = change, says, silent, list(reserve)
+        self.entry, self.tree, self.x0, self.cut, self.stop = entry, tree, tree if x0 is None else x0, cut, stop
+
+    def blob(self, base: bytes) -> bytes:
+        tokens, reserve = fdt.decode(base)
+        if self.change:
+            self.change(tokens)
+        blob = fdt.encode(tokens, reserve + self.reserve)
+        if self.cut:                    # its header alone says that it is longer
+            if self.cut >= len(blob):
+                sys.exit(f"FAIL: a tree of {len(blob)} bytes cannot be cut to {self.cut}")
+            blob = blob[:self.cut]
+        return blob
+
+
+def stdout(path: bytes | None):
+    return lambda t: prop(t, "chosen", "stdout-path", path and path + b"\0")
+
+
+def off(t: list[tuple]) -> None:
+    prop(t, UART, "status", b"disabled\0")
+
+
+def speed(t: list[tuple]) -> None:
+    """By an alias, which not every QEMU's tree has."""
+    if ("node", "aliases") not in t:
+        node(t, "", "aliases")
+    prop(t, "aliases", "serial0", b"/" + UART.encode() + b"\0")
+    prop(t, "chosen", "stdout-path", b"serial0:115200n8\0")
+
+
+def none(t: list[tuple]) -> None:
+    gone(t, UART)
+    prop(t, "chosen", "stdout-path", None)
+
+
+def board(t: list[tuple]) -> None:
+    """The uConsole's kind of memory: two banks, a page that a CPU must not even read ahead
+    in, in the middle of 2 MiB, and one that is firmware's and mapped."""
+    prop(t, MEMORY, "reg", cells(RAM, 0x3B400000, 0x80000000, 0x3C000000 + 0x3000))
+    node(t, "", "reserved-memory", ("#address-cells", struct.pack(">I", 2)), ("#size-cells", struct.pack(">I", 2)), ("ranges", b""))
+    node(t, "reserved-memory", "nvram@4def3000", ("reg", cells(0x4DEF3000, 0x1000)), ("no-map", b""))
+    node(t, "reserved-memory", "log@90100000", ("reg", cells(0x90100000, 0x23000)))
+
+
+NO_CONSOLE = "  uart: none: {}; what is printed stays in memory"
+CASES = {
+    "as_it_is": Case(says=["  uart: 0xffff8", "  dtb:  0x00000000bfc00000 (parsed)", WENT]),
+    "console_not_named": Case(stdout(None), says=["  uart: 0xffff8", WENT]),
+    "console_with_a_speed": Case(speed, says=["  uart: 0xffff8", WENT]),
+    # Nothing may come out, though a PL011 is there.
+    "no_console": Case(none, silent=True, says=[NO_CONSOLE.format("the device tree names none"), WENT]),
+    "console_off": Case(off, silent=True, says=[NO_CONSOLE.format("the one that the device tree names is not on"), WENT]),
+    "console_nowhere": Case(stdout(b"/none"), silent=True, says=[NO_CONSOLE.format("the device tree names one that is not there"), WENT]),
+    "console_unknown": Case(stdout(b"/pl031@9010000"), silent=True, says=[NO_CONSOLE.format("no driver for the one that the device tree names"), WENT]),
+    "console_over_memory": Case(lambda t: prop(t, UART, "reg", cells(0x60000000, 0x1000)), silent=True,
+                                says=[NO_CONSOLE.format("its registers lie over memory"), WENT]),
+    # Other places.
+    "tree_below_image": Case(tree=RAM + 0x10000, says=["  dtb:  0x0000000040010000 (parsed)", WENT]),
+    "image_elsewhere": Case(entry=OTHER, says=["  uart: 0xffff8", WENT]),
+    "board": Case(board, entry=OTHER, tree=0xA0000000, reserve=[(RAM, 0x1000)], says=["  uart: 0xffff8", WENT]),
+    # What is refused, and by whom.
+    "no_tree": Case(x0=0, silent=True, says=["EXTINCTION: the device tree cannot be read, for the reason 0x0000000000000001"]),
+    "crooked_tree": Case(x0=TREE + 4, silent=True, says=["EXTINCTION: the device tree cannot be read, for the reason 0x0000000000000002"]),
+    "not_a_tree": Case(x0=TREE + 8, silent=True, says=["EXTINCTION: the device tree cannot be read, for the reason 0x0000000000000003"]),
+    "image_is_reserved": Case(reserve=[(IMAGE + 0x1000, 0x1000)],
+                              says=["  mem:  an entry of the table of reserved memory lies over the kernel", "EXTINCTION: this board's memory cannot be laid out"]),
+    "memory_is_nonsense": Case(lambda t: prop(t, MEMORY, "reg", cells(RAM, 0x80000000)[:12]), silent=True,
+                               says=["  mem:  a bank of memory contradicts itself in the device tree", "EXTINCTION: this board's memory cannot be laid out"]),
+    # Before the first line of C, with a number alone.
+    "image_misplaced": Case(entry=0x50200000, silent=True, says=[], stop=1),
+    "tree_in_image": Case(x0=IMAGE + 0x4000, silent=True, says=[], stop=2),
+    "tree_into_image": Case(tree=IMAGE - 0x1000, cut=0x1000, silent=True, says=[], stop=2),
+}
+
+
+class Lines:
+    """A connection to one of QEMU's sockets, which it has made or is about to."""
+
+    def __init__(self, path: pathlib.Path, until: float):
+        self.s, self.got = socket.socket(socket.AF_UNIX), b""
+        self.s.settimeout(20)
+        while True:
+            try:
+                self.s.connect(str(path))
+                return
+            except OSError:
+                if time.time() > until:
+                    raise
+                time.sleep(0.05)
+
+    def until(self, pattern: bytes) -> re.Match:
+        while not (m := re.search(pattern, self.got, re.S)):
+            more = self.s.recv(65536)
+            if not more:
+                raise OSError("QEMU closed the connection")
+            self.got += more
+        self.got = self.got[m.end():]
+        return m
+
+
+class Debugger(Lines):
+    def ask(self, text: str) -> None:
+        self.s.sendall(f"${text}#{sum(text.encode()) & 0xff:02x}".encode())
+        answer = self.until(rb"\$([^#]*)#..")[1]
+        self.s.sendall(b"+")
+        if answer != b"OK":
+            raise OSError(f"the debugger's port answers {answer!r} to {text}")
+
+    def start(self, x0: int, pc: int) -> None:
+        self.ask(f"P0={x0.to_bytes(8, 'little').hex()}")
+        self.ask(f"P20={pc.to_bytes(8, 'little').hex()}")
+        self.ask("D")
+
+
+class Monitor(Lines):
+    def ask(self, what: str, **arguments) -> None:
+        self.s.sendall(json.dumps({"execute": what, "arguments": arguments}).encode() + b"\n")
+        m = self.until(rb'\{"(return|error)": .*?\}\r?\n')
+        if m[1] == b"error":
+            raise OSError(f"{what}: {m[0].decode()}")
+
+    def memory(self, at: int, size: int, to: pathlib.Path) -> bytes:
+        to.unlink(missing_ok=True)
+        self.ask("pmemsave", val=at, size=size, filename=str(to))
+        return to.read_bytes()
+
+
+def symbols() -> dict[str, int]:
+    """Where in the image they are."""
+    elf = ROOT / "build/kernel/thylacine.elf"
+    nm = shutil.which("llvm-nm", path=f"{pathlib.Path(hostc.compiler()).parent}:{os.environ['PATH']}") or "llvm-nm"
+    at: dict[str, list[int]] = {"_kernel_start": [], "g_kept": [], "_boot_stop": []}
+    for line in subprocess.run([nm, str(elf)], text=True, capture_output=True, check=True).stdout.splitlines():
+        value, _, name = line.split()[-3:] if len(line.split()) >= 3 else ("0", "", "")
+        if name in at:
+            at[name].append(int(value, 16))
+    if any(len(v) != 1 for v in at.values()):
+        sys.exit(f"FAIL: these are not in {elf} once: {[k for k, v in at.items() if len(v) != 1]}")
+    return {name: v[0] - at["_kernel_start"][0] for name, v in at.items()}
+
+
+def guest(work: pathlib.Path, sockets: pathlib.Path, *more: str) -> subprocess.Popen:
+    env = dict(os.environ, THYLACINE_ACCEL="tcg", THYLACINE_NO_SHARE="1", THYLACINE_MEM_MIB=str(RAM_MIB),
+               THYLACINE_SERIAL=f"file:{work / 'serial'}", THYLACINE_QMP_SOCK=str(sockets / "q"), THYLACINE_QMP_SOCK2=str(sockets / "r"))
+    with (work / "qemu").open("wb") as log:
+        return subprocess.Popen([str(ROOT / "tools/run-vm.sh"), "--", *more], cwd=ROOT, env=env,
+                                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+
+
+def dumped(work: pathlib.Path) -> bytes:
+    """The tree that QEMU makes for this guest."""
+    work.mkdir()
+    with tempfile.TemporaryDirectory() as sockets:
+        guest(work, pathlib.Path(sockets), "-machine", f"dumpdtb={work / 'tree'}").wait(60)
+    if not (work / "tree").is_file():
+        sys.exit(f"FAIL: QEMU wrote no tree\n{(work / 'qemu').read_text(errors='replace')[-2000:]}")
+    return (work / "tree").read_bytes()
+
+
+class Kept:
+    """What the kernel has printed. It keeps the last 16 KiB, so they are put together as the
+    guest runs; the newest bytes wait, for one is counted before it is stored."""
+
+    def __init__(self):
+        self.raw, self.seen, self.wrong = b"", 0, ""
+
+    def add(self, record: bytes, last: bool = False) -> None:
+        mark, size, zero, written, text = KEPT.unpack(record)
+        if not any(record):
+            return
+        if (mark, size, zero) != (b"THYLOG 1", len(text), 0):
+            self.wrong = f"no record: {record[:24]!r}"
+            return
+        upto = written if last else max(self.seen, written - 64)
+        start = max(self.seen, written - size, 0)
+        if start > self.seen:
+            self.raw += f"\n[{start - self.seen} bytes not seen]\n".encode()
+        self.raw += (text + text)[start % size:][:upto - start]
+        self.seen = upto
+
+    def text(self) -> str:
+        return self.raw.decode(errors="replace").replace("\r", "")
+
+
+def boot(name: str, base: bytes, at: dict[str, int], work: pathlib.Path, seconds: int, went: str) -> tuple[list[str], str]:
+    """What is wrong with this boot, and the last line it printed."""
+    case = CASES[name]
+    work.mkdir()
+    (work / "tree").write_bytes(case.blob(base))
+    more = ["-S", "-device", f"loader,file={work / 'tree'},addr={case.tree:#x},force-raw=on"]
+    if case.entry != IMAGE:
+        more += ["-device", f"loader,file={ROOT / 'build/kernel/thylacine.bin'},addr={case.entry:#x},force-raw=on"]
+    said, wrong, serial = Kept(), "", ""
+    stop, began = 0, time.time()
+    with tempfile.TemporaryDirectory() as directory:
+        sockets = pathlib.Path(directory)
+        vm = guest(work, sockets, *more, "-gdb", f"unix:{sockets / 'g'},server=on,wait=off")
+        try:
+            monitor = Monitor(sockets / "q", began + 30)
+            monitor.until(rb'\{"QMP": .*?\}\r?\n')
+            monitor.ask("qmp_capabilities")
+            Debugger(sockets / "g", began + 30).start(case.x0, case.entry)
+            quiet, was = 0, None
+            while time.time() - began < seconds and quiet < 3 and not said.wrong:
+                time.sleep(0.5)
+                stop, = struct.unpack("<Q", monitor.memory(case.entry + at["_boot_stop"], 8, work / "stop"))
+                record = monitor.memory(case.entry + at["g_kept"], KEPT.size, work / "kept")
+                said.add(record)
+                serial = (work / "serial").read_text(errors="replace").replace("\r", "")
+                now = (serial, record)
+                quiet = quiet + 1 if stop or (ENDS.search(serial or said.text()) and was == now) else 0
+                was = now
+            said.add(record, last=True)
+            wrong = said.wrong
+        except (OSError, ValueError) as e:
+            wrong = f"{e}: {(work / 'qemu').read_text(errors='replace')[-300:]}"
+        finally:
+            vm.kill()
+            vm.wait()
+    text = said.text() if case.silent else serial
+    (work / "text").write_text(text)
+    bad = [wrong] if wrong else []
+    if stop != case.stop:
+        bad.append(f"the stop before the first line is {stop}, not {case.stop}")
+    lines = text.splitlines()
+    for want in case.says:
+        pattern = went if want is WENT else re.escape(want)
+        if not any(re.match(pattern, line) for line in lines):
+            bad.append(f"it does not say {went if want is WENT else want!r}")
+    if not case.says and text:
+        bad.append("it printed something")
+    if case.silent and serial:
+        bad.append(f"the serial port has {len(serial)} characters")
+    if not case.silent and said.seen:
+        bad.append(f"the kernel kept {said.seen} characters in memory beside its console")
+    ends = ENDS.search(text)
+    return bad, f"{time.time() - began:.0f} s, " + (ends[0][:100] if ends else f"stop {stop}" if stop else "no end")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--logs", type=pathlib.Path, help="a new directory")
+    ap.add_argument("--jobs", type=int, default=1, help="guests at a time (default 1)")
+    ap.add_argument("--only", nargs="+", choices=CASES, metavar="NAME", help="these cases alone")
+    ap.add_argument("--seconds", type=int, default=120, help="for one boot (default 120)")
+    ap.add_argument("--went", default=WENT, metavar="REGEX", help="the line that ends a good boot")
+    ap.add_argument("--list", action="store_true", help="name the cases")
+    args = ap.parse_args()
+    if args.list:
+        print("\n".join(CASES))
+        return 0
+    if not args.logs:
+        ap.error("--logs is wanted")
+    logs = args.logs.absolute()
+    logs.mkdir(parents=True, exist_ok=False)
+    at, base = symbols(), dumped(logs / "base")
+    names = args.only or list(CASES)
+    failed = 0
+    with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+        for name, (bad, end) in zip(names, pool.map(lambda n: boot(n, base, at, logs / n, args.seconds, args.went), names)):
+            print(f"{'FAIL' if bad else 'ok  '} {name}: {'; '.join(bad) + ' | ' if bad else ''}{end}", flush=True)
+            failed += bool(bad)
+    print(f"{'FAIL' if failed else 'PASS'}: {len(names) - failed} of {len(names)} boards")
+    return bool(failed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
