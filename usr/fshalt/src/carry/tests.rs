@@ -903,6 +903,28 @@ fn a_file_server_that_came_after_the_driver_and_is_gone() {
     m.says(&[PRESSED, ENDING, ENDED, SAVING, SAVED, STOPPED]);
 }
 
+/// The limit of that: nobody looks between the driver's start and the end of the machine's. One that comes and
+/// ends in between leaves nothing that tells of it. A moment longer, and it is known.
+#[test]
+fn a_file_server_that_came_and_went_unseen() {
+    let there = |dies_at| Fake {
+        up_at: 1_000,
+        comes_at: 500,
+        dies_at: Some(dies_at),
+        presses: [5_000].into(),
+        ..Fake::new()
+    };
+    let m = there(1_000).run();
+    m.says(&[PRESSED, ENDING, ENDED, NONE]);
+    assert_eq!(m.off, Some(End::Off));
+    let m = there(1_001).press_after(WITHOUT, 60).run();
+    assert_eq!(m.lines()[3], LOST_STAYS);
+    // A press during the start is a look.
+    let m = Fake { presses: [600].into(), ..there(900) }.press_after(WITHOUT, 60).run();
+    assert_eq!(m.lines()[..4], [PRESSED, STARTING, ENDING, ENDED]);
+    assert_eq!(m.lines()[4], LOST_STAYS);
+}
+
 /// A driver that is started anew cannot know what was before it.
 #[test]
 fn a_driver_that_came_too_late_says_what_it_does_not_know() {

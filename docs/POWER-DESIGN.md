@@ -224,6 +224,7 @@ display too.
 | an earlier write was lost, or one write to the disk failed | asked again at once; if that saves, on, and the console says it |
 | the file server does not answer | 30 seconds, then the console says so; its answer ends the machine in order, and a press ends it without the save |
 | there never was a file server | nothing is left to save, and on. The driver starts before the file server, so it looks when it starts, when the machine is up, and at each try |
+| there was one, and it came and ended between two of those looks, before the machine was up | it is taken for one that never was: the console says that nothing is left to save, and the machine goes. What it had not saved was lost when it ended, so only the message is wrong. The last such moment is the one between the end of the start and the look that follows it |
 | there is none, and the driver was started when the machine was up already | it cannot know whether there was one: the console says that what one had not saved is lost, and the next press ends the machine |
 | the file server ends without an answer, before it is asked or after | the console says that what it had not saved is lost; the next press ends the machine |
 | a panel of the trusted path is open | the sessions are ended at once; the lines wait until the panel is over, for a minute at most, and the next steps with them |

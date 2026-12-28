@@ -93,6 +93,7 @@ If they were never there, nothing is left to save: it goes on. If they were ther
 unasked, under the question or after a save that failed, what the server held is lost. That is a failure like the
 others, but no other try can mend it, so the next press ends the machine (`Lost`). After an answer nothing can be
 lost: it is not asked again, also if it hangs in its end and the firmware refuses.
+A server that comes and ends between two looks of the start is taken for one that never was (`a_file_server_that_came_and_went_unseen`): only the message is wrong then.
 A driver that is started anew on a machine that is up and finds none cannot know (`Served::Unknown`): it says so, and that is `Lost` too.
 A driver that is started anew while the server stops after a save says that it ended without an answer: it has
 heard none. One that is started anew after the server's end finds a machine without a file server.
