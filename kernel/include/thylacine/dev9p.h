@@ -354,12 +354,14 @@ u32  dev9p_wb_test_purge(struct p9_client *cl);
 // One look of the ager's as if it were `now`: when the next is due, or 0. And the
 // moment the open's run began, 0 with none.
 u64  dev9p_wb_sweep_for_test(u64 now);
+void dev9p_wb_ager_turn_for_test(void);
 u64  dev9p_wb_since_for_test(struct Spoor *c);
 bool dev9p_wb_ager_armed_for_test(void);
 // A hook run once, on the next leg that found a run held, between its look and
 // its flush, with no lock held; one run once on the next fsync of a plain file,
 // between its leg and its loss report; and a lost run recorded by hand (vote M27).
 void dev9p_wb_test_leg_window(void (*fn)(void *), void *arg);
+void dev9p_wb_test_look_window(void (*fn)(void *), void *arg);
 void dev9p_wb_test_report_window(void (*fn)(void *), void *arg);
 void dev9p_wb_test_loss(struct p9_client *cl, u64 path, int err);
 void dev9p_wb_test_loss_gen(struct p9_client *cl, u64 path, u64 gen, int err);
