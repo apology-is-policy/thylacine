@@ -26,7 +26,8 @@ use halcyond::downq::DownQueue;
 use halcyond::input::{map_key, normal_key, Mode, NormalAct};
 use halcyond::layout::{sheet_for, Sheet, View};
 use halcyond::menu::{
-    build_menu, hit_run, obj_of, run_line, run_rect, run_to_act, runs_on_row, step_run_with, Action, Menu,
+    build_menu, hit_run, obj_of, run_line, run_rect, run_to_act, runs_on_row, step_run_with, under_run,
+    Action, Menu,
 };
 use halcyond::paneroute::Quiet;
 use halcyond::raster::GlyphSource;
@@ -738,7 +739,7 @@ impl SessionTile {
             }
             NormalAct::Collapse => {
                 if let Some(s) = self.sel.as_mut() {
-                    s.anchor = None;
+                    s.collapse();
                 }
                 self.dirty = true;
             }
@@ -748,7 +749,7 @@ impl SessionTile {
             NormalAct::ToInsert | NormalAct::Paste => self.leave_normal(),
             NormalAct::Yank => {
                 if let Some(s) = self.sel.as_mut() {
-                    s.anchor = None;
+                    s.collapse();
                 }
                 self.dirty = true;
             }
@@ -756,16 +757,15 @@ impl SessionTile {
                 let fwd = act == NormalAct::NextRun;
                 let stepped = self.sel.as_ref().map(|s| {
                     (
-                        s.cursor,
-                        step_run_with(&self.tile.scrollback, &self.flat, s.cursor, s.obj, fwd, |fr| self.runs_for(fr)),
+                        s.cursor(),
+                        step_run_with(&self.tile.scrollback, &self.flat, s.cursor(), s.run(), fwd, |fr| self.runs_for(fr)),
                     )
                 });
                 if let (Some(s), Some((from, stepped))) = (self.sel.as_mut(), stepped) {
                     match stepped {
                         Some((row, obj)) => {
-                            s.cursor = row;
-                            s.anchor = None;
-                            s.obj = Some(obj);
+                            s.pick(row, obj);
+                            s.collapse();
                             #[cfg(feature = "test-mode")]
                             say!(
                                 "halcyond: session tile leaf={} run -> row {} obj {}",
@@ -788,14 +788,13 @@ impl SessionTile {
                 self.dirty = true;
             }
             NormalAct::Act if e.value == 1 => {
-                // The verb menu for the selected run (the row's first when
-                // none is; in a `pre` that one is only selected), anchored
-                // under the run as the last frame laid it.
+                // The verb menu for the run that `run_to_act` names, anchored
+                // under it as the last frame laid it.
                 let at = self
                     .sel
                     .as_ref()
-                    .and_then(|s| self.flat.get(&self.tile.scrollback, s.cursor).map(|fr| (fr, s.obj)));
-                let (fr, cur) = match at {
+                    .and_then(|s| self.flat.get(&self.tile.scrollback, s.cursor()).map(|fr| (fr, s)));
+                let (fr, sel) = match at {
                     Some(v) => v,
                     None => {
                         #[cfg(feature = "test-mode")]
@@ -806,7 +805,7 @@ impl SessionTile {
                         return None;
                     }
                 };
-                let to_act = run_to_act(&self.tile.scrollback, fr, cur, || self.runs_for(fr));
+                let to_act = run_to_act(&self.tile.scrollback, fr, sel, || self.runs_for(fr));
                 let (obj, open) = match to_act {
                     Some(v) => v,
                     None => {
@@ -814,18 +813,18 @@ impl SessionTile {
                         say!(
                             "halcyond: session tile leaf={} act: no obj run on row {}",
                             self.leaf,
-                            self.sel.as_ref().map_or(0, |s| s.cursor)
+                            self.sel.as_ref().map_or(0, |s| s.cursor())
                         );
                         return None;
                     }
                 };
                 if let Some(s) = self.sel.as_mut() {
-                    s.obj = Some(obj);
+                    s.pick(s.cursor(), obj);
                 }
                 self.dirty = true;
                 if !open {
                     #[cfg(feature = "test-mode")]
-                    say!("halcyond: session tile leaf={} selects obj {} of a pre", self.leaf, obj);
+                    say!("halcyond: session tile leaf={} selects obj {}", self.leaf, obj);
                     return None;
                 }
                 // Where the run sits in the last frame, and what it presents:
@@ -898,8 +897,7 @@ impl SessionTile {
                 return Some(MenuReq {
                     model,
                     ax: rx,
-                    // A key typed ahead of the frame that brings the run into view.
-                    ay: (ry + rh).clamp(0, self.surf_h()),
+                    ay: under_run(ry, rh, self.surf_h()),
                     run: (rx, ry, rw, rh),
                 });
             }
@@ -3264,7 +3262,7 @@ pub fn run(home: Option<String>) -> i64 {
                 sm.mode = focused_leaf.and_then(|leaf| tiles.get(&leaf))
                     .map(|t| halcyond::modeview::DisplayMode::transcript(
                         t.mode == Mode::Normal,
-                        t.sel.as_ref().map_or(false, |s| s.anchor.is_some()),
+                        t.sel.as_ref().map_or(false, |s| s.extends()),
                     )).unwrap_or_default();
                 status.refresh(&sm, &sheet, &mut gs);
                 // HALCYON-INSTRUMENT 8.1: the top rail -- the focused tile's

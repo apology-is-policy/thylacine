@@ -776,6 +776,9 @@ impl LaidLine {
 /// island's ground, a chip): `paint_ground` and `paint_over`.
 #[derive(Clone, Copy)]
 pub struct RectSpec {
+    /// A hairline of running text, which goes over the chips: hanging spaces
+    /// take a chip past the edge that an aside's frame is on.
+    pub hairline: bool,
     pub x: i32,
     pub y: i32,
     pub w: u32,
@@ -815,6 +818,7 @@ impl Chrome {
     fn under(&self, l: &LaidLine, s: &Seg) -> impl Iterator<Item = RectSpec> {
         let mut rects = [None; 5];
         let around = |pad: i32, up: i32, h: i32, color: u32| RectSpec {
+            hairline: false,
             x: s.x - pad,
             y: l.baseline - up,
             w: (s.x_end - s.x + 2 * pad).max(0) as u32,
@@ -879,7 +883,7 @@ pub struct LaidBlock {
     /// Where the source row asked for lies, kept or not: y and height (`laid_line_for`).
     pub row: Option<(i32, i32)>,
     pub lines: Vec<LaidLine>,
-    /// All but what its runs wear, which is theirs to say (`under`).
+    /// All but what its runs wear, which is theirs to say (`worn`).
     pub rects: Vec<RectSpec>,
     chrome: Chrome,
     /// The block's resampled rasters. A cached image that many rows name is
@@ -897,22 +901,27 @@ impl LaidBlock {
         (b.w, b.h)
     }
 
-    /// What the runs wear, painted over the block's own rects and under the
-    /// text: their chips, then their SGR grounds.
+    /// The grounds of its islands.
+    fn grounds(&self) -> impl Iterator<Item = RectSpec> + '_ {
+        self.rects.iter().filter(|r| !r.hairline).copied()
+    }
+
+    /// What is painted over the grounds and under the text: the runs' chips, the
+    /// hairlines, the runs' SGR grounds.
     fn worn(&self) -> impl Iterator<Item = RectSpec> + '_ {
         let grounds = self.lines.iter().flat_map(|l| {
             l.segs.iter().filter_map(|s| {
-                Some(RectSpec { x: s.x, y: l.y, w: (s.x_end - s.x).max(0) as u32, h: l.h as u32, color: s.bg? })
+                Some(RectSpec { hairline: false, x: s.x, y: l.y, w: (s.x_end - s.x).max(0) as u32, h: l.h as u32, color: s.bg? })
             })
         });
         let chips = self.lines.iter().flat_map(move |l| l.segs.iter().flat_map(move |s| self.chrome.under(l, s)));
-        chips.chain(grounds)
+        chips.chain(self.rects.iter().filter(|r| r.hairline).copied()).chain(grounds)
     }
 
     /// All that is painted under the text, in the order it is painted.
     #[cfg(test)]
     pub fn under(&self) -> impl Iterator<Item = RectSpec> + '_ {
-        self.rects.iter().copied().chain(self.worn())
+        self.grounds().chain(self.worn())
     }
 
     /// Whether all that shows from `top` to before `end` was kept.
@@ -2027,7 +2036,7 @@ fn resample(lb: &mut LineBuilder<'_>) -> (Vec<Blob>, Vec<LaidImage>) {
                 }
                 None => {
                     let color = lb.sheet.island_ground;
-                    lb.rects.push(RectSpec { x: p.x, y: p.y + from, w, h: (till - from) as u32, color });
+                    lb.rects.push(RectSpec { hairline: false, x: p.x, y: p.y + from, w, h: (till - from) as u32, color });
                     continue;
                 }
             },
@@ -2092,6 +2101,7 @@ pub fn layout_block_in<'a>(b: &'a Block, width: i32, sheet: &'a Sheet, gs: &mut 
                 (sheet.ground_raw, sheet.rule_raw, sheet.raw_rule_w, NO_CAP)
             };
             lb.rect(RectSpec {
+                hairline: false,
                 x: sheet.pad_x,
                 y: top,
                 w: (lb.right_with(cap) - sheet.pad_x).max(0) as u32,
@@ -2100,6 +2110,7 @@ pub fn layout_block_in<'a>(b: &'a Block, width: i32, sheet: &'a Sheet, gs: &mut 
             });
             if rule_w > 0 {
                 lb.rect(RectSpec {
+                    hairline: false,
                     x: sheet.pad_x,
                     y: top,
                     w: rule_w as u32,
@@ -2125,6 +2136,7 @@ pub fn layout_block_in<'a>(b: &'a Block, width: i32, sheet: &'a Sheet, gs: &mut 
             (sheet.pad_x + w - t, top, t, h),
         ] {
             lb.rect(RectSpec {
+                hairline: true,
                 x,
                 y,
                 w: rw as u32,
@@ -2291,6 +2303,7 @@ pub fn layout_block_in<'a>(b: &'a Block, width: i32, sheet: &'a Sheet, gs: &mut 
             }
             Item::Rule => {
                 lb.rect(RectSpec {
+                    hairline: true,
                     x: sheet.pad_x,
                     y: lb.y(),
                     w: (lb.content_right() - sheet.pad_x).max(0) as u32,
@@ -2304,7 +2317,7 @@ pub fn layout_block_in<'a>(b: &'a Block, width: i32, sheet: &'a Sheet, gs: &mut 
                 // 110-113): each line is laid MONO + verbatim (no wrap), inset
                 // past the leading gutter; the own ground + the gutter rule
                 // are added AFTER the lines (their y-extent is then known);
-                // a block's rects are painted before all else of it, so they
+                // a block's grounds are painted before all else of it, so they
                 // sit BEHIND the mono text. Under Instrument it is the code block (7.3:
                 // `code_bg`, the 2 px `amber_muted` rule, 15 / 17 inside,
                 // the 12 x 1.65 row, capped at the measure).
@@ -2533,6 +2546,7 @@ fn lay_table(
             // The header rule.
             let y = lb.y();
             lb.rect(RectSpec {
+                hairline: true,
                 x: sheet.pad_x,
                 y,
                 w: (x - sheet.table_col_gap - sheet.pad_x).max(0) as u32,
@@ -2772,15 +2786,15 @@ fn paint_rects(to: &mut Canvas<'_>, rects: impl Iterator<Item = RectSpec>, y0: i
     }
 }
 
-/// A laid block's own rects: the grounds of its islands and its rules. A
-/// selection's bands go over them and under `paint_over`: an island's ground
-/// is as wide as its text, and would hide them.
+/// The grounds of a laid block's islands, with their gutter rules. A selection's
+/// bands go over them and under `paint_over`: an island's ground is as wide as
+/// its text, and would hide them.
 pub fn paint_ground(to: &mut Canvas<'_>, laid: &LaidBlock, y0: i32, gs: &GlyphSource) {
-    paint_rects(to, laid.rects.iter().copied(), y0, gs);
+    paint_rects(to, laid.grounds(), y0, gs);
 }
 
-/// The rest of a laid block: what its runs wear, its text and its images,
-/// which leave the canvas with it.
+/// The rest of a laid block: what its runs wear, its hairlines, its text and its
+/// images, which leave the canvas with it.
 pub fn paint_over(to: &mut Canvas<'_>, laid: &LaidBlock, y0: i32, gs: &mut GlyphSource) {
     paint_rects(to, laid.worn(), y0, gs);
     let mut refs: Vec<GlyphRef> = Vec::new();
@@ -4049,8 +4063,49 @@ pub(crate) mod tests {
         let place = |r: RectSpec| (r.x, r.y, r.w, r.h, r.color);
         let (under, own): (Vec<_>, Vec<_>) = (laid.under().map(place).collect(), laid.rects.iter().copied().map(place).collect());
         assert!(under.starts_with(&own), "the block's own first");
-        assert!(under.len() > own.len() + 1, "premise: a chip under the run");
-        assert_eq!(under.last().map(|r| (r.0, r.4)), Some((run.x, ground)), "the run's ground last");
+        let sheet = daylight_sheet(100);
+        let (fill, edge) = (sheet.island_ground, sheet.rule);
+        let worn: Vec<u32> = under[own.len()..].iter().map(|r| r.4).collect();
+        assert_eq!(worn, [fill, edge, edge, edge, edge, ground], "the chip, its four sides over it, the run's ground last");
+        assert_eq!(under.last().unwrap().0, run.x);
+    }
+
+    /// The hanging spaces of an object take its chip past the right side of the aside it is in.
+    /// The side is whole all the same.
+    #[test]
+    fn a_frame_is_whole_beside_a_chip() {
+        let s = inst_sheet(1440);
+        assert!(s.hang_spaces, "premise: spaces hang");
+        let mut t = Transcript::new(s.theme.terminal);
+        let mut b = Vec::new();
+        wire::open(&mut b, BOp::Zone, &[("k", "output")]);
+        wire::open(&mut b, BOp::Aside, &[]);
+        wire::open(&mut b, BOp::Obj, &[("type", "path"), ("ref", "/x")]);
+        for _ in 0..12 {
+            b.extend_from_slice(b"word            ");
+        }
+        wire::close(&mut b, BOp::Obj);
+        b.extend_from_slice(b"\n");
+        wire::close(&mut b, BOp::Aside);
+        wire::close(&mut b, BOp::Zone);
+        t.feed(&b);
+        let mut g = gs();
+        let hits = |width: i32, g: &mut GlyphSource| {
+            let laid = layout_block(&t.frozen_blocks()[0], width, &s, g);
+            let side = *laid.rects.iter().filter(|r| r.hairline && r.w < r.h).max_by_key(|r| r.x).expect("premise: a right side");
+            let mut cart = Cartoon::new();
+            render_block(&mut cart, &laid, 0, g);
+            let (w, h) = (width as usize, laid.height as usize);
+            let mut px = alloc::vec![0u32; w * h];
+            cartoon::execute(&cart, &g.packer.store, &cart.blobs, &mut px, w, None);
+            for y in side.y..side.y + side.h as i32 {
+                assert_eq!(px[y as usize * w + side.x as usize], side.color, "row {y} at width {width}");
+            }
+            let past = |r: &RectSpec| !r.hairline && r.x < side.x && r.x + r.w as i32 > side.x + side.w as i32;
+            laid.worn().filter(past).count()
+        };
+        let met: usize = (200..260).map(|width| hits(width, &mut g)).sum();
+        assert!(met > 0, "premise: a chip goes past the side at some width");
     }
 
     pub(crate) fn fp_i32(h: &mut u64, v: i32) {
@@ -4091,7 +4146,8 @@ pub(crate) mod tests {
                 }
             }
         }
-        // By their places: the order that they are painted in is a pixel test's.
+        // By their places: their order is `a_run_wears_its_ground_over_its_chip`'s
+        // and `a_frame_is_whole_beside_a_chip`'s.
         let mut under: Vec<_> = laid.under().collect();
         under.sort_by_key(|r| (r.y, r.x, r.w, r.h, r.color));
         fp_u32(h, under.len() as u32);

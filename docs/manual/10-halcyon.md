@@ -269,10 +269,12 @@ name printed by `ls` is a path object, for example. In Normal mode, `w` and `b`
 move the marker to the next and the previous object, and Enter opens a menu of
 commands for the selected object; a left click on an object opens the same
 menu. With no object selected, Enter takes the first one on the marker's row.
-A block such as the output of `ls -l` is one row that can be longer than the
-tile, so there Enter only selects the object, and pressing it again opens the
-menu. Choosing a command types it into the tile's shell, in place of anything
-partly typed there, and runs it on exactly the object the menu names.
+In two cases it only selects that object, and pressing Enter again opens the
+menu. The first is a listing such as the output of `ls -l` once it has scrolled
+off the screen: there it is one row, which can be longer than the tile. The
+second is a selection that you lost because new output moved its row. Choosing
+a command types it into the tile's shell, in place of anything partly typed
+there, and runs it on exactly the object the menu names.
 
 | Object | Commands |
 |---|---|

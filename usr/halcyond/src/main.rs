@@ -31,7 +31,7 @@ use halcyond::layout::{
     Sheet,
 };
 use halcyond::chrome::Described;
-use halcyond::menu::{build_menu, hit_run, obj_of, run_line, run_rect, run_to_act, runs_on_row, step_run, tile_menu, workspace_menu, Action, Menu};
+use halcyond::menu::{build_menu, hit_run, obj_of, run_line, run_rect, run_to_act, runs_on_row, step_run, tile_menu, under_run, workspace_menu, Action, Menu};
 use halcyond::rail::{hints_from_chords, reset_plan, RailModel};
 use crate::chromeset::ChromeAction;
 use halcyond::raster::GlyphSource;
@@ -168,8 +168,8 @@ fn run_mark(
         return None;
     }
     let s = sel?;
-    let obj = s.obj?;
-    let fr = flat.get(t, s.cursor)?;
+    let obj = s.run()?;
+    let fr = flat.get(t, s.cursor())?;
     if fr.block != bi {
         return None;
     }
@@ -796,8 +796,8 @@ pub extern "C" fn rs_main() -> i64 {
             // adjust scroll_up so it is visible BEFORE anchoring.
             if mode == Mode::Normal {
                 if let Some(s) = sel.as_ref() {
-                    if let Some(fr) = flat.get(&t, s.cursor) {
-                        let fr = s.obj.map_or(fr, |o| run_line(&t, fr, o));
+                    if let Some(fr) = flat.get(&t, s.cursor()) {
+                        let fr = s.run().map_or(fr, |o| run_line(&t, fr, o));
                         let (rel, lh) = if fr.block == usize::MAX {
                             match laid_line_for(&open_laid, fr.item, fr.row) {
                                 Some((ly, lh)) => (open_rel + ly, lh),
@@ -844,7 +844,7 @@ pub extern "C" fn rs_main() -> i64 {
             // a run selected and no anchor, the line it is on, as a tile bands it.
             let selected = |bi: usize| {
                 let (t, flat, s) = (&t, &flat, sel.as_ref().filter(|_| mode == Mode::Normal));
-                let run = s.filter(|s| s.anchor.is_none()).and_then(|s| s.obj);
+                let run = s.filter(|s| !s.extends()).and_then(|s| s.run());
                 let rows = s.map(|s| s.range()).into_iter().flat_map(move |(lo, hi)| flat.within(t, lo, hi));
                 rows.filter(move |fr| fr.block == bi).map(move |fr| run.map_or(fr, |o| run_line(t, fr, o)))
             };
@@ -1583,7 +1583,7 @@ pub extern "C" fn rs_main() -> i64 {
                                         say!("halcyond: yanked {} bytes", yank_buf.len());
                                     }
                                     if let Some(s) = sel.as_mut() {
-                                        s.anchor = None;
+                                        s.collapse();
                                     }
                                     dirty = true;
                                 }
@@ -1606,7 +1606,7 @@ pub extern "C" fn rs_main() -> i64 {
                                 }
                                 NormalAct::Collapse => {
                                     if let Some(s) = sel.as_mut() {
-                                        s.anchor = None;
+                                        s.collapse();
                                     }
                                     dirty = true;
                                 }
@@ -1622,11 +1622,10 @@ pub extern "C" fn rs_main() -> i64 {
                                     let fwd = act == NormalAct::NextRun;
                                     if let Some(s) = sel.as_mut() {
                                         if let Some((row, obj)) =
-                                            step_run(&t, &flat, s.cursor, s.obj, fwd)
+                                            step_run(&t, &flat, s.cursor(), s.run(), fwd)
                                         {
-                                            s.cursor = row;
-                                            s.anchor = None;
-                                            s.obj = Some(obj);
+                                            s.pick(row, obj);
+                                            s.collapse();
                                         }
                                     }
                                     dirty = true;
@@ -1639,7 +1638,7 @@ pub extern "C" fn rs_main() -> i64 {
                                     #[cfg(feature = "test-mode")]
                                     {
                                         let at = sel.as_ref().and_then(|s| {
-                                            flat.get(&t, s.cursor).map(|fr| (fr, s.obj))
+                                            flat.get(&t, s.cursor()).map(|fr| (fr, s.run()))
                                         });
                                         if let Some((fr, Some(obj))) = at {
                                             let fr = run_line(&t, fr, obj);
@@ -1687,33 +1686,31 @@ pub extern "C" fn rs_main() -> i64 {
                                     }
                                 }
                                 NormalAct::Act if e.value == 1 => {
-                                    // H-3c: the verb menu for the selected
-                                    // run (the row's first when none is; in
-                                    // a `pre` that one is only selected),
-                                    // anchored under the run as the last
-                                    // frame laid it.
+                                    // H-3c: the verb menu for the run that
+                                    // `run_to_act` names, anchored under it
+                                    // as the last frame laid it.
                                     let at = sel
                                         .as_ref()
-                                        .and_then(|s| flat.get(&t, s.cursor).map(|fr| (fr, s.obj)));
-                                    if let Some((fr, cur)) = at {
-                                        let to_act = run_to_act(&t, fr, cur, || runs_on_row(&t, fr));
+                                        .and_then(|s| flat.get(&t, s.cursor()).map(|fr| (fr, s)));
+                                    if let Some((fr, s)) = at {
+                                        let to_act = run_to_act(&t, fr, s, || runs_on_row(&t, fr));
                                         // Nothing to act on is said in test
                                         // builds: a silent no-op is not a
                                         // diagnosable outcome on a lever run.
                                         #[cfg(feature = "test-mode")]
                                         if to_act.is_none() {
                                             say!("halcyond: act: no obj run on row {}/{} (block {} item {})",
-                                                 sel.as_ref().map_or(0, |s| s.cursor), flat.len(), fr.block, fr.item);
+                                                 sel.as_ref().map_or(0, |s| s.cursor()), flat.len(), fr.block, fr.item);
                                         }
                                         if let Some((obj, _)) = to_act {
                                             if let Some(s) = sel.as_mut() {
-                                                s.obj = Some(obj);
+                                                s.pick(s.cursor(), obj);
                                             }
                                             dirty = true;
                                         }
                                         #[cfg(feature = "test-mode")]
                                         if let Some((obj, false)) = to_act {
-                                            say!("halcyond: act: selects obj {} of a pre", obj);
+                                            say!("halcyond: act: selects obj {}", obj);
                                         }
                                         if let Some((obj, true)) = to_act {
                                             let fr = run_line(&t, fr, obj);
@@ -1753,9 +1750,7 @@ pub extern "C" fn rs_main() -> i64 {
                                                         &mut menus,
                                                         model,
                                                         rx,
-                                                        // A key typed ahead of the frame
-                                                        // that brings the run into view.
-                                                        (by + ry + rh).clamp(0, h as i32),
+                                                        under_run(by + ry, rh, h as i32),
                                                         (rx, by + ry, rw, rh),
                                                         &sheet,
                                                         &mut gs,
