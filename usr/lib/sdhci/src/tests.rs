@@ -168,32 +168,56 @@ fn a_card_that_is_no_good_at_its_best_is_taken_carefully() {
     assert!(m.commands < 12, "{} commands", m.commands);
 }
 
-/// The Warden waits 10 s for a server that is to be ready, and ends it then without its reason. A card may take a second
-/// to get up, some take longer, and it is asked twice when it fails at its best.
+/// The Warden waits 10 s for a server that is to be ready, and ends it then without its reason. The server starts the
+/// card, reads the first sector for the partitions, and says that it is ready. A card may take a second to get up, some
+/// take longer, and it is asked twice when it fails at its best.
 #[test]
-fn a_start_says_how_it_went_before_nobody_waits_any_more() {
+fn it_is_said_how_it_went_before_nobody_waits_any_more() {
     let slow = |plan| {
         let mut m = model();
         (m.gets_up_after, m.plan) = (190, plan);
         m
     };
+    let ready = |m: &mut Model, pace| match Card::start(&mut *m, HOST_HZ, Slot::Mute, pace) {
+        Ok(mut c) => (true, c.read(0, &mut [0; S]).is_ok()),
+        Err(_) => (false, false),
+    };
     let mut m = slow(vec![]);
-    let _ = started(&mut m);
+    assert_eq!(ready(&mut m, Pace::Best), (true, true));
     let (all, up) = (m.commands, m.seen.iter().rposition(|c| *c == 41).unwrap());
     let mut longest = (0, format!(""));
+    let mut tried = |plan: Vec<(usize, Fault)>, pace, what: &str| {
+        let (mut m, short) = (slow(plan.clone()), (plan[0], plan[plan.len() - 1]));
+        let good = ready(&mut m, pace);
+        longest = longest.clone().max((m.t, format!("{what}, {short:?}, {pace:?}: {good:?}")));
+        (m, good)
+    };
     for fault in FAULTS {
         for first in (1..6).chain(up - 2..=all) {
             for last in [first, first + 1, 4 * all] {
                 for pace in [Pace::Best, Pace::Careful] {
-                    let mut m = slow((first..=last).map(|n| (n, fault)).collect());
-                    let good = Card::start(&mut m, HOST_HZ, Slot::Mute, pace).is_ok();
-                    longest = longest.max((m.t, format!("{fault:?} at the commands {first} to {last}, {pace:?}: {good}")));
+                    tried((first..=last).map(|n| (n, fault)).collect(), pace, "one kind");
                 }
             }
         }
     }
-    println!("the longest start: {} ms, {}", longest.0 / 1_000_000, longest.1);
-    assert!((4_000_000_000..9_000_000_000).contains(&longest.0));
+    // A fault that costs the first start, and then others at the first sector.
+    let mut both = 0;
+    for (first, cause) in (up + 2..=all).flat_map(|n| [Fault::Silence, Fault::DataLate(0)].map(|f| (n, f))) {
+        let (m, good) = tried(vec![(first, cause)], Pace::Best, "the first start");
+        if good != (true, true) || m.commands < all + up {
+            continue;
+        }
+        for fault in FAULTS {
+            for last in [m.commands, m.commands + 1, 2 * m.commands] {
+                let plan = [(first, cause)].into_iter().chain((m.commands..=last).map(|n| (n, fault))).collect();
+                assert!(tried(plan, Pace::Best, "both").1.0);
+                both += 1;
+            }
+        }
+    }
+    println!("{both} of both, and the longest: {} ms, {}", longest.0 / 1_000_000, longest.1);
+    assert!(both > 900 && (4_000_000_000..8_000_000_000).contains(&longest.0));
 }
 
 #[test]

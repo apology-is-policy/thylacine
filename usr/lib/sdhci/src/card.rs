@@ -143,6 +143,9 @@ const SLOWEST: u32 = 200_000;
 const SLOW: u32 = 400_000;
 /// Divided by the largest divider there is it is just slow enough.
 const FASTEST_INPUT: u32 = 2 * 1023 * SLOW;
+/// For the controller to say that a command is over. At the slowest clock that is a millisecond, and it says so itself
+/// when no answer comes: this is for one that says nothing.
+const ANSWER_TIME: u64 = 250 * MS;
 /// The longest that a card may take over one write: the standard says 500 ms, and cards say otherwise.
 const PROGRAM: u64 = 5_000 * MS;
 const TRIES: u32 = 3;
@@ -616,7 +619,7 @@ impl<R: Regs> Card<R> {
         self.put(ARGUMENT, argument);
         let mut asked = Asked { index, answer, end: if block >> 16 > 1 { Some(self.r.get(ANSWER + 12)) } else { None } };
         self.put(COMMAND, word);
-        self.done(&asked, COMMAND_DONE, 1_000 * MS)?;
+        self.done(&asked, COMMAND_DONE, ANSWER_TIME)?;
         let a = [self.r.get(ANSWER), self.r.get(ANSWER + 4), self.r.get(ANSWER + 8), self.r.get(ANSWER + 12)];
         if matches!(answer, Answer::Status | Answer::Busy) && a[0] & CARD_ERRORS != 0 {
             let _ = self.reset_lines();

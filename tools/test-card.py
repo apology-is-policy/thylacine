@@ -70,7 +70,7 @@ FAULTS = {
     "the_first_sector_is_not_compared": (CARD, "if now != *before", "if false"),
     "no_second_start": (CARD, "                c.begin(slot, Pace::Careful)?;\n", "                return Err(e);\n"),
     "a_second_start_as_fast_as_the_first": (CARD, "c.begin(slot, Pace::Careful)?;", "c.begin(slot, Pace::Best)?;"),
-    "an_answer_is_waited_for_too_long": (CARD, "self.done(&asked, COMMAND_DONE, 1_000 * MS)?;", "self.done(&asked, COMMAND_DONE, 6_000 * MS)?;"),
+    "an_answer_is_waited_for_too_long": (CARD, "const ANSWER_TIME: u64 = 250 * MS;", "const ANSWER_TIME: u64 = 1_000 * MS;"),
     "a_second_start_without_a_reason": (CARD, "                c.held_back = Some(e);\n", "                let _ = e;\n"),
     "a_second_start_after_every_error": (CARD, "Err(e @ (Error::Command { .. } | Error::Card { .. } | Error::Controller(_))) if", "Err(e) if"),
     "a_second_start_after_a_careful_one": (CARD, " if pace == Pace::Best => {\n                c.begin", " => {\n                c.begin"),
