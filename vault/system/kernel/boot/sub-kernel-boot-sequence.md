@@ -53,7 +53,7 @@ MSI backend. This precedes userspace driver claims and DMA publication. The
 controller tables and source ownership are described by [[sub-kernel-pci-irq]];
 initialization cannot be moved after drivers become runnable.
 
-**The four phases.** Describe the machine (parse the tree, find the console,
+**The four phases.** Describe the machine (the tree is parsed and the console found already:
 print what was found). Build the memory system (physical allocator, then the
 allocator that sits on it, then relocate the tree into it). Arm the machine
 (exception vectors, interrupt controller, timer, then unmask interrupts). Build
@@ -95,9 +95,10 @@ behaviour, and exec init.
   ([[sub-kernel-addrspace]]).
 - **No userspace without a strong seed, decided before the suite**
   (2026-10-26, operator vote 18). Right after `virtio_init` the boot
-  strong-reseeds the CSPRNG from the virtio-rng device. If the pool is still
-  unseeded -- neither RNDR (absent, or dry on every read) nor a virtio-mmio
-  virtio-rng gave it entropy -- the boot extincts: `EXTINCTION: CSPRNG
+  strong-reseeds the CSPRNG from the devices, a virtio-rng or the BCM2711's
+  generator, and prints what each gave. If the pool is still unseeded -- neither
+  RNDR (absent, or dry on every read) nor one of them gave it entropy -- the boot
+  extincts, with a body that names the first two sources alone (tools match it): `EXTINCTION: CSPRNG
   unseeded: neither RNDR nor a virtio-mmio virtio-rng gave the boot reseed
   entropy; refusing to start userspace`. It sits
   ahead of the suite, not just ahead of init, because the suite's probes are
@@ -457,13 +458,28 @@ would extinct before the provoker, builds that variant with `--config default
 suite's first line, `  tests:`, absent -- a refusal printed once the suite
 had started came too late.
 
-**Fault variant append (2026-12-28).** `seeds_left` takes the end token out of the
-parser's copy of the tree right before the wipe of the seeds, so the wipe cannot
-have seen the whole tree and says so. The boot must stop there, again with
+**The board's memory is laid out before the banner's line on it (2026-12-28).**
+The map is made from the device tree, and the console found, before the MMU is on
+(`early_inventory`, [[sub-kernel-boot-entry]]); this sequence begins with both there. A board that
+contradicts itself never gets here: it ends with a
+line that says who lies where and why that cannot be, then `EXTINCTION: this board's
+memory cannot be laid out`. The `uart:` line has the console's high address, or says why there is
+none, and `early:` how long each part of that time took. The `mem:` line gives all RAM and the first bank's address, as
+before for a board with one; with more, a `bank:` line each follows, and one more line when
+not all of it is used.
+
+**Fault variant append (2026-12-28).** `seeds_left` has the wipe of the seeds
+find no tree that was read, so it says that nothing was wiped. The boot must stop there, again with
 `  tests:` absent: it is the one check that the answer of `dtb_wipe_seeds` is acted on.
 
+**Two variants that are no faults (2026-12-28).** `machine_off` and `machine_reboot` write the word to
+`power_write` as the kernel itself ([[sub-kernel-power]]). Such a kernel prints no extinction, so
+`tools/test-fault.sh` has neither; `tools/board-boots.py --ends` asks the emulator how the machine
+ended. Without PSCI `boot_main` looks for the board's power block behind `psci_init`, and the banner's
+`power:` line says what it found.
+
 **Fault variant append (2026-10-27).** `extinction_mmu_off` encodes a W+X kernel
-page at the top of `build_page_tables`, with stage 1 still off, so its
+page at the top of `mmu_build_first`, with stage 1 still off, so its
 extinction must print through `extinction()`'s MMU-off path, which executes no
 exclusive ([[sub-kernel-halls]]). It reuses the `PTE violates W^X at install
 (kernel page)` body, so the matched set stays twelve bodies, and test-fault.sh's
@@ -478,7 +494,7 @@ thread's stack in the range (`HALLS: SP   0xffff9`) and `HALLS: --- end ---`, an
 ([[sub-kernel-exception]]), and `kstack_dump_at_top` the fault taken a line under the stack's
 top, where a hexdump reading past its 16 bytes would lose the dump's end. `expected_for`
 holds the prefix for all of them, so the matched set stays thirteen bodies.
-Since 2026-10-28 it also requires a `  mmu_enable+0x` frame: `mmu_enable` ends in
+It also requires a `  provoke_wxe_mmu_off+0x` frame: that function ends in
 its call to `extinction`, so only a dump that names a return address at its call
 names that frame for it ([[sub-kernel-halls]]).
 
@@ -493,6 +509,6 @@ the slab allocator -- used to fault into a reset-UNKNOWN vector base and hang
 silently; now each prints. Three fault variants witness it, provoked from
 `fault_test_unaligned_load` (`kernel/fault_test.c`) and the top of `boot_main`:
 `vbar_pre_reloc` in `kaslr_init` before the relocation walk, `vbar_pre_mmu` at
-the top of `build_page_tables`, both `EXTINCTION: unhandled kernel alignment
+the top of `mmu_build_first`, both `EXTINCTION: unhandled kernel alignment
 fault` with the MMU off; `vbar_boot_main`, `EXTINCTION: PTE violates W^X` with the
 banner forbidden (its text read from this file's banner line).

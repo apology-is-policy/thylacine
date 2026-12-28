@@ -55,20 +55,17 @@
 #                     (the per-byte console gate) →
 #                     "EXTINCTION: peer chatter: this banner must reach the wire whole"
 #                     matched as the ENTIRE line, not a substring
-#   extinction_mmu_off — a W+X leaf encoded inside build_page_tables, with
+#   extinction_mmu_off — a W+X leaf encoded inside mmu_build_first, with
 #                     stage 1 still off: the banner must come from extinction's
 #                     MMU-off path, which takes no exclusive →
 #                     "EXTINCTION: PTE violates W^X at install (kernel page)"
-#                     with "console-claim: skipped with the MMU off", a
-#                     symbolized "  extinction+0x" frame and a
-#                     "  mmu_enable+0x" frame present and no "console-ring:"
-#                     line. mmu_enable's last instruction is the call to
-#                     extinction, so its return address is the next
-#                     function's first byte: only a dump that names a return
-#                     address at its call names that frame mmu_enable (measured
-#                     on the 2026-10-28 image; a reshaped mmu_enable whose call
-#                     is not last no longer tells the two apart). An exclusive
-#                     left on that path is seen only where one to Device
+#                     with "console-claim: skipped with the MMU off",
+#                     symbolized "  extinction+0x" and
+#                     "  provoke_wxe_mmu_off+0x" frames present and no
+#                     "console-ring:" line. The provoker's last instruction
+#                     is that call, so its frame also shows that a return
+#                     address is named at its call. An exclusive left on
+#                     that path is seen only where one to Device
 #                     memory never completes: measured under HVF on Apple
 #                     silicon and KVM on thyla-pi's A72 (zero bytes); TCG
 #                     completes it and passes.
@@ -93,10 +90,8 @@
 #                     RNDR; THYLACINE_NO_RNG=1 attaches no virtio-rng), and the
 #                     boot must refuse userspace before the suite (vote 18) →
 #                     "EXTINCTION: CSPRNG unseeded: ..." with "  tests:" absent
-#   seeds_left      — the device tree loses its end token right before the wipe
-#                     of the firmware's seeds (dtb_wipe_seeds), which then cannot
-#                     know that it saw every seed; the boot must refuse userspace
-#                     before the suite (I-16) →
+#   seeds_left      — the wipe of the firmware's seeds (dtb_wipe_seeds) wipes
+#                     nothing and says so; the boot must refuse userspace before the suite (I-16) →
 #                     "EXTINCTION: the device tree's seeds could not be wiped; ..."
 #                     with "  tests:" absent
 #
@@ -171,10 +166,9 @@ require_for() {
     case "$1" in
         # The MMU-off claim's own report, and a pre-MMU frame symbolized: before
         # the MMU every code address is a PA, which only the dump's PA rebase
-        # turns into a name. mmu_enable ends in its call to extinction, so its
-        # frame is named only when a return address is named at its call.
+        # turns into a name.
         extinction_mmu_off) printf '%s\n' "console-claim: skipped with the MMU off" \
-                                           "  extinction+0x" "  mmu_enable+0x" ;;
+                                           "  extinction+0x" "  provoke_wxe_mmu_off+0x" ;;
         # The same report, and the faulting PC named: a live frame's ELR taken
         # before the MMU is a PA, which only the dump's rebase turns into one.
         vbar_pre_reloc|vbar_pre_mmu)

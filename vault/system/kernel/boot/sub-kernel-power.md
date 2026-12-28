@@ -9,6 +9,9 @@ code:
   - arch/arm64/psci.c
   - arch/arm64/psci.h
   - kernel/test/test_power.c
+  - arch/arm64/bcm2835_pm.c
+  - arch/arm64/bcm2835_pm.h
+  - tools/test-bcm2835-pm.py
 audit: hard
 guarded-by: []
 validated-by: [prose]
@@ -37,14 +40,14 @@ is [[sub-kernel-devctl]]'s, and the walk over the processes is in `kernel/proc.c
 | Word | Does |
 |---|---|
 | `hangup off`, `hangup reboot` | `proc_sessions_close`; the first caller's end stands. A second one also forces the last close of what the first has ended |
-| `off`, `reboot` | PSCI `SYSTEM_OFF`, `SYSTEM_RESET`, at once; returns only if the firmware refused |
+| `off`, `reboot` | PSCI `SYSTEM_OFF`, `SYSTEM_RESET`, or without PSCI the board's power block, at once; returns only if the machine is still there |
 
 | Refusal | When |
 |---|---|
 | `EACCES` | `p` holds neither `CAP_POWER` nor `CAP_HOSTOWNER`. Asked at the open (`devctl_open`) and at each write, of the process that writes |
 | `EINVAL` | any other text |
 | `EAGAIN` | a `hangup` before `SYS_BOOT_COMPLETE` |
-| `EOPNOTSUPP` | a `hangup` by a caller that will be ended by it, while no keeper has the file open; `off` or `reboot` with no PSCI |
+| `EOPNOTSUPP` | a `hangup` by a caller that will be ended by it, while no keeper has the file open; `off` or `reboot` with neither PSCI nor a power block that we know |
 
 `power_format` gives `starting`, `open`, `closing off N` or `closing reboot N`, N by
 `proc_sessions_left` and `p9_closer_jobs_left`. `power_poll` reports writable once the machine is up and
@@ -59,6 +62,25 @@ The open also sets `PROC_FLAG_POWER_KEEPER` on the process, for good: the consol
 process says through `SYS_PUTS` on the screen too ([[sub-kernel-cons]]), and nothing else reads it.
 
 ## Mechanism
+
+### Without PSCI, the power block of a Raspberry Pi
+
+Such a board has no PSCI unless somebody loads one. `bcm2835_pm_end` (2026-12-28) ends it with the
+watchdog of its power block, `brcm,bcm2835-pm-wdt` in the device tree: the partition to start
+from into `RSTS`, ten ticks (0.15 ms) into the counter, and last "reset everything" into `RSTC`. Every
+write has a password in its top byte or is ignored. For `off` the partition is 63, all six of its bits, which
+firmware takes for "halt". **Halted is not off**: the rails stay on until the board's power
+controller cuts them, which is a driver program's to do. The bits that say why the machine started last stay as they
+are. If the machine is there a tenth of a second later, `off` answers as when PSCI refuses.
+
+It is looked for only where there is no PSCI, and the banner says then what ends the machine, or
+that nothing does. The kernel holds its registers ([[sub-kernel-content]]'s generator is held
+likewise): whoever has them can end the machine without `CAP_POWER`. The switches of the graphics unit's
+power are in the same page, so a driver of that unit will have to ask for them in another way.
+
+`tools/test-bcm2835-pm.py` drives it against a block that is made up, with 19 faults to plant.
+`tools/board-boots.py --ends` asks QEMU how the machine ended, over a kernel built with
+`THYLACINE_FAULT_TEST=machine_off` or `machine_reboot`, which writes the word to `/ctl/power`'s code as the kernel itself.
 
 ### The sessions' end is one walk under one lock
 

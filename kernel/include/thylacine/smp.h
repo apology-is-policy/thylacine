@@ -181,21 +181,17 @@ void *smp_bootcpu_idle_stack_top(void);
 __attribute__((noreturn))
 void per_cpu_main(int cpu_idx);
 
-// Bring up all secondary CPUs (indices 1..dtb_cpu_count()-1) via
-// PSCI_CPU_ON. Waits for each to set its online flag with a per-CPU
-// timeout. Logs each bring-up via uart.
+// Bring up all secondary CPUs (indices 1..dtb_cpu_count()-1), each as
+// its node's `enable-method` says: by PSCI_CPU_ON, or by the word that
+// it waits for in a spin table. One without the property is PSCI's.
 //
-// Preconditions:
-//   - dtb_init() succeeded.
-//   - psci_init() returned true.
+// Called once, after dtb_init and psci_init, whether or not there is a
+// PSCI: smp_cpu_count() stands on it.
 //
-// Returns the number of secondaries that came online (0..N-1). On
-// PSCI failure or timeout for a specific secondary, that secondary
-// is skipped and counted as offline; the function continues with the
-// next secondary.
-//
-// Idempotent only in the trivial sense (don't call twice). PSCI
-// returns ALREADY_ON for a re-call which we treat as success.
+// The whole plan is looked at before the first CPU is started: the
+// CPUs' numbers are 0..N-1, this one is 0, and there is a way to start
+// each. A plan that does not hold ends the boot, and so does a CPU
+// that does not come up within its time. Returns N-1.
 unsigned smp_init(void);
 
 // Number of CPUs total (including boot). Mirrors dtb_cpu_count() but
@@ -270,5 +266,7 @@ void smp_enable_secondary_preemption(void);
 // start.S: the secondary CPUs' entry trampoline, the address PSCI CPU_ON is
 // given (a PA, so smp.c computes it against _kernel_start).
 void secondary_entry(void);
+// The one that the word of a spin table gets.
+void secondary_spin_entry(void);
 
 #endif // THYLACINE_SMP_H
