@@ -287,6 +287,8 @@ void takeStep()
         page().websiteDataStore().terminateNetworkProcess(); // the next one knows only what it is told
     else if (word == "worker")
         sendByWorker(what);
+    else if (word == "granted")
+        happened(page().legacyMainFrameProcess().hasGoneTo(URL { String::fromUTF8(what.c_str()) }) ? "granted" : "not granted");
     else {
         printf("WALK %s: no such step\n", step.c_str());
         return WKRunLoopStopMain();

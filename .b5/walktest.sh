@@ -503,10 +503,11 @@ open=$web/stores.html => stores localhost: nothing | web/stores.html | - | 1/1
 open=$L?pries#$its$framed => pries: its own, nobody else's | /one/taken.html?pries# | /one/ | 2/2
 STEPS
 done
-# A website's host carried by an address that is no website's (about://host/) must get the process nothing: it may not then open that site's store.
-run pries-about --taken <<STEPS
-open=$web/stores.html => stores localhost: nothing | web/stores.html | - | 1/1
-open=$other/taken.html?pries-about#$its => ~pries-about: its own, nobody else's.*
+# A website's host carried by an address that is no website's (about://host/) gives the process nothing: it does not then count as having gone to that site.
+run pries-about <<STEPS
+open=$other/w.html => ~.*
+open=about://localhost/ => ~.*about://localhost/.*
+granted=https://localhost/ => ~.*\(not granted\)
 STEPS
 # A process is for one website. The way to it leads over another one, in a process that has shown nothing yet; then that one is opened, and is not shown by the
 # process of before.

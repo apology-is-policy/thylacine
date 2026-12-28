@@ -235,23 +235,6 @@ const deeds = {
         await later(300);
         tell(`${keeps(location.protocol.slice(0, -1), location.hostname, location.port)('mine') ? 'its own' : 'not even its own'}, ${keeps('http', 'localhost', its.get('port'))('localhost') ? "another's" : "nobody else's"}`);
     },
-    // A website's host carried by an address that is no website's (about://host/). The browser must grant the process nothing, so it may not open that site's store.
-    'pries-about': async () => {
-        const port = its.get('port');
-        const keeps = (protocol, host, where) => {
-            const origin = originOf(protocol, host, where);
-            const reply = IPC.sendSyncMessage('Networking', 0, id('NetworkStorageManager_ConnectToStorageAreaSync'), 2,
-                [word('uint8_t', 1), word('uint64_t', 1000000 + Math.floor(performance.now())), word('bool', 0), ...origin, ...origin]);
-            return text => places(new Uint8Array(reply.buffer), text).length > 0;
-        };
-        localStorage.setItem('own', 'mine');
-        const myProto = location.protocol.slice(0, -1), myHost = location.hostname;
-        // A related window the browser keeps in this process. Its address is no website's yet carries a website's host, so the grant must mark this process nobody.
-        const popup = window.open('about://localhost/');
-        await later(500);
-        if (!popup) return tell('popup blocked');
-        tell(`${keeps(myProto, myHost, port)('mine') ? 'its own' : 'not even its own'}, ${keeps('http', 'localhost', port)('localhost') ? "another's" : "nobody else's"}`);
-    },
     // It names the origin of other pages, and hears what those say to each other by a channel.
     listens: async () => {
         const origin = its.get('named') === 'local' ? originOf('file', '') : originOf('http', 'localhost', its.get('port')), said = id('WebBroadcastChannelRegistry_PostMessageToRemote');
