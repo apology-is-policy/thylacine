@@ -1010,10 +1010,10 @@ static bool is_seed_name(const char *name) {
 
 // `copy` is the blob the parser reads, `orig` the firmware's own. True only when
 // the whole tree was seen: the blocks lie in the blob and apart from each other,
-// every name ends and every value lies inside its block, and the end token comes
-// where all nodes are closed. The parser's walker cannot say that -- it ends at a
-// malformed token as it does at the end. Nothing outside the structure block is
-// written.
+// one root starts the structure block (DTB_NODE_ROOT is offset 0), every name ends
+// and every value lies inside its block, and the end token is the block's last
+// word. The parser's walker cannot say that -- it ends at a malformed token as it
+// does at the end. Nothing outside the structure block is written.
 VISIBLE_IF_KERNEL_TESTS
 bool dtb_wipe_seeds_in(u8 *copy, u8 *orig) {
     if (!g_dtb.ready || !copy || !orig) return false;
@@ -1026,6 +1026,7 @@ bool dtb_wipe_seeds_in(u8 *copy, u8 *orig) {
     copy += tree;
     orig += tree;
     const char *strings = (const char *)copy - tree + names;
+    if (size == 0 || be32_load(copy) != FDT_BEGIN_NODE) return false;
     u32 depth = 0;
     for (u32 at = 0; size - at >= 4; ) {
         const u32 token = at;
@@ -1034,12 +1035,13 @@ bool dtb_wipe_seeds_in(u8 *copy, u8 *orig) {
         case FDT_NOP:
             continue;
         case FDT_END:
-            return depth == 0 && token != 0;
+            return depth == 0 && at == size;
         case FDT_END_NODE:
             if (depth == 0) return false;
             depth--;
             continue;
         case FDT_BEGIN_NODE: {
+            if (depth == 0 && token != 0) return false;
             size_t l = k_strnlen((const char *)copy + at, size - at);
             if (l == size - at) return false;
             at += align4((u32)l + 1u);          // size is a multiple of 4, so at <= size
@@ -1071,6 +1073,10 @@ bool dtb_wipe_seeds_in(u8 *copy, u8 *orig) {
 
 bool dtb_wipe_seeds(void) {
     if (!g_dtb.relocated) return false;
+#ifdef THYLACINE_FAULT_TEST_seeds_left
+    // The tree has lost its end: the wipe must say so, and the boot must stop.
+    *(volatile uint32_t *)(uintptr_t)(g_dtb.struct_kva + g_dtb.size_struct - 4) = host_to_be32(FDT_NOP);
+#endif
     return dtb_wipe_seeds_in((u8 *)(uintptr_t)g_dtb.struct_kva - g_dtb.off_struct,
                              (u8 *)pa_to_kva(g_dtb.base));
 }

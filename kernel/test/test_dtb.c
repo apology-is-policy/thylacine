@@ -60,8 +60,8 @@ static bool names_a_seed(const char *name) {
     return false;
 }
 
-// The firmware's seeds are in no memory that a program can be shown, and not in
-// the firmware's own blob either (I-16).
+// The firmware's seeds are neither in the tree that /hw shows nor in the
+// firmware's own blob (I-16).
 void test_dtb_seeds_wiped(void) {
     TEST_ASSERT(dtb_is_ready(), "DTB parser should be initialized post-phys_init");
 

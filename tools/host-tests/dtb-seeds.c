@@ -7,7 +7,8 @@
 //   wipe BLOB OUT    wipe two copies, compare them, write one to OUT
 //
 // Behind each copy lies what a step outside it runs into: the address
-// sanitizer's red zone, or without it a page that is not mapped. Status: 0 done, 3 no tree, 4 wipe refused,
+// sanitizer's red zone, or without it a page that is not mapped. Status: 0 done, 3 no tree,
+// 4 the wipe refused it (OUT is written all the same: it says what was touched),
 // 5 the reader contradicts itself, 6 the two copies differ, 2 anything else.
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,6 +27,13 @@
 #endif
 #endif
 
+// The end of a command. Its blobs are never freed, which a leak checker at exit()
+// would take for its own answer.
+static _Noreturn void quit(int status) {
+    fflush(NULL);
+    _exit(status);
+}
+
 static unsigned char *room(size_t len) {
 #ifdef SANITIZED
     return malloc(len);
@@ -39,11 +47,11 @@ static unsigned char *room(size_t len) {
 
 static unsigned char *load(const char *path, size_t *len) {
     FILE *f = fopen(path, "rb");
-    if (!f || fseek(f, 0, SEEK_END) != 0) exit(2);
+    if (!f || fseek(f, 0, SEEK_END) != 0) quit(2);
     *len = (size_t)ftell(f);
     rewind(f);
     unsigned char *p = room(*len);
-    if (!p || fread(p, 1, *len, f) != *len) exit(2);
+    if (!p || fread(p, 1, *len, f) != *len) quit(2);
     fclose(f);
     return p;
 }
@@ -57,15 +65,15 @@ static void list(FILE *out, u32 node, int depth) {
         fprintf(out, "%*s%s", 2 * depth, "", e.name);
         if (e.is_node) {
             u32 parent;
-            if (!dtb_node_at(e.off, &name, NULL) || strcmp(name, e.name) != 0) exit(5);
-            if (!dtb_node_parent(e.off, &parent) || parent != node) exit(5);
+            if (!dtb_node_at(e.off, &name, NULL) || strcmp(name, e.name) != 0) quit(5);
+            if (!dtb_node_parent(e.off, &parent) || parent != node) quit(5);
             fprintf(out, " {\n");
             list(out, e.off, depth + 1);
         } else {
             const u8 *data;
             u32 len;
-            if (!dtb_prop_at(e.off, &name, &data, &len)) exit(5);
-            if (strcmp(name, e.name) != 0 || data != e.data || len != e.datalen) exit(5);
+            if (!dtb_prop_at(e.off, &name, &data, &len)) quit(5);
+            if (strcmp(name, e.name) != 0 || data != e.data || len != e.datalen) quit(5);
             fprintf(out, " =");
             for (u32 i = 0; i < len; i++) fprintf(out, " %02x", data[i]);
             fprintf(out, "\n");
@@ -96,7 +104,7 @@ int main(void) {
     while (scanf("%7s %1023s %1023s", what, in, to) == 3) {
         int status;
         pid_t child = fork();
-        if (child == 0) exit(command(what, in, to));
+        if (child == 0) quit(command(what, in, to));
         if (child < 0 || waitpid(child, &status, 0) != child) return 2;
         printf("%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status));
         fflush(stdout);

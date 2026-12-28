@@ -104,10 +104,17 @@ It has a walk of its own, stricter than the parser's. The parser's walker ends a
 a malformed token as it does at the end token, which is soft for a reader and
 would be a hole here: a seed behind such a token would be missed with a good
 answer. So the wipe answers true only when it saw the whole tree: both blocks
-inside the blob and apart from each other, every name ended and every value inside
-its block, and the end token where all nodes are closed. On false the boot stops,
-since programs come next. It is the one place where
-[[seam-dtb-blob-internally-trusted]] does not hold.
+inside the blob and apart from each other, one root at the start of the structure
+block, every name ended and every value inside its block, and the end token as the
+block's last word (the specification's own rule, 5.4.1: words behind it could hold
+a seed that no reader finds). On false the boot stops, since programs come next;
+`tools/test-fault.sh seeds_left` is the witness. Nothing else in this file checks a
+whole tree ([[seam-dtb-blob-internally-trusted]]); the tree-walk calls bound the
+one entry they are asked for.
+
+A tree with `FDT_NOP`s in front of its root is refused as well, although the
+specification allows it: the root is offset 0 for every caller here, as it is for
+libfdt, and neither can read such a tree.
 
 **An entry's offset is taken from the token that was found.** `dtb_node_iter` and
 `dtb_node_parent` once took it from where the search for the token began. With
