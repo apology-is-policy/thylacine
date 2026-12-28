@@ -401,23 +401,26 @@ mod tests {
         // One algorithm, two runners: whatever the producer's vt makes of a
         // resize, the mirror makes of the same screen -- cells, flags and
         // cursor -- so the frame before the repaint IS the repaint.
-        let mut v = vt::Vt::new(40, 6);
-        v.feed(b"Super+H / Super+V split, Super+F zooms; halcyon layout save <name> keeps an arrangement\r\nls\r\n");
-        let mut g = Grid::new(40, 6, v.pal.fg, v.pal.bg);
-        let all: Vec<(u16, u16, Cell)> = v
-            .cells
-            .iter()
-            .enumerate()
-            .map(|(i, c)| ((i / 40) as u16, (i % 40) as u16, *c))
-            .collect();
-        g.apply_celldiff(&all, (v.cy as u16, v.cx as u16, true), v.wrapped(), false);
-        for &(w, h) in &[(17usize, 6usize), (100, 3), (9, 30), (40, 6)] {
-            v.resize(w, h);
-            g.resize(w, h, true);
-            assert_eq!(g.cells(), &v.cells[..], "{w}x{h}");
-            assert_eq!(g.wrapped(), v.wrapped(), "{w}x{h}");
-            assert_eq!(g.cursor().0, v.cy, "{w}x{h}");
-            assert_eq!(g.cursor().1, v.cx.min(w - 1), "{w}x{h}");
+        for end in ["\r\nls\r\n", "\r", "\x1b[A"] {
+            let mut v = vt::Vt::new(40, 6);
+            v.feed(b"Super+H / Super+V split, Super+F zooms; halcyon layout save <name> keeps an arrangement");
+            v.feed(end.as_bytes());
+            let mut g = Grid::new(40, 6, v.pal.fg, v.pal.bg);
+            let all: Vec<(u16, u16, Cell)> = v
+                .cells
+                .iter()
+                .enumerate()
+                .map(|(i, c)| ((i / 40) as u16, (i % 40) as u16, *c))
+                .collect();
+            g.apply_celldiff(&all, (v.cy as u16, v.cx as u16, true), v.wrapped(), false);
+            for &(w, h) in &[(17usize, 6usize), (100, 3), (9, 30), (40, 6)] {
+                v.resize(w, h);
+                g.resize(w, h, true);
+                assert_eq!(g.cells(), &v.cells[..], "{w}x{h}");
+                assert_eq!(g.wrapped(), v.wrapped(), "{w}x{h}");
+                assert_eq!(g.cursor().0, v.cy, "{w}x{h}");
+                assert_eq!(g.cursor().1, v.cx.min(w - 1), "{w}x{h}");
+            }
         }
     }
 

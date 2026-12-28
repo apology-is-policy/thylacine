@@ -147,12 +147,29 @@ pub fn place(value: u32, max: u32, span: u32) -> u32 {
     (value.min(max) as u64 * span.saturating_sub(1) as u64 / max.max(1) as u64) as u32
 }
 
+/// Steps of the wheel that nobody has read yet, and more of them: one event's
+/// value and modifiers for both, when the keys held with them are the same.
+/// The value is signed and stops at its ends.
+pub fn sum_steps(unread: (u32, u16), more: (u32, u16)) -> Option<u32> {
+    (unread.1 == more.1).then(|| (unread.0 as i32).saturating_add(more.0 as i32) as u32)
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
     use super::Ptr::{At, Button, By, Dropped, Scroll};
     use super::*;
     use std::vec::Vec;
+
+    #[test]
+    fn unread_steps_of_the_wheel_are_one_event() {
+        let steps = |v: i32| v as u32;
+        assert_eq!(sum_steps((steps(1), 0), (steps(1), 0)), Some(steps(2)));
+        assert_eq!(sum_steps((steps(2), 4), (steps(-3), 4)), Some(steps(-1)), "up and down are signed");
+        assert_eq!(sum_steps((steps(1), 0), (steps(1), 4)), None, "a step with Ctrl is another thing");
+        assert_eq!(sum_steps((steps(i32::MAX), 0), (steps(1), 0)), Some(steps(i32::MAX)));
+        assert_eq!(sum_steps((steps(i32::MIN), 0), (steps(-1), 0)), Some(steps(i32::MIN)));
+    }
 
     const SYN: (u16, u16, u32) = (EV_SYN, 0, 0);
     const DROP: (u16, u16, u32) = (EV_SYN, SYN_DROPPED, 0);
