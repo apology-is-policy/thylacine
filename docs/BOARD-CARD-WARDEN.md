@@ -2,8 +2,12 @@
 
 28 December 2026. This is the broker part of
 [the board storage design](BOARD-STORAGE-DESIGN.md), sections 4 and 6–8.
-Astra's changes build on Leda's card server at `37143511f`. The two can be
-built and tested together. A boot through both disk services is still pending.
+The first broker changes build on Leda's card server at `37143511f`.
+For a guest boot include Leda's `card-server` through `8c4a17370` or its
+equivalent. That includes the byte service fix (`43ed2c2a6`), revised
+card probe (`26994207d`), buttonless `power-key` (`34ca84a6d`) and
+shutdown checks. An older driver cannot satisfy the new handshake.
+A boot through both disk services is still pending.
 
 ## Running the checks
 
@@ -15,16 +19,19 @@ python3 -B tools/test-warden-card.py --mutants
 python3 -B tools/patch-crates.py
 (
     cd usr
-    cargo build --locked --offline --release -p warden -p cardfs
+    cargo build --locked --offline --release -p warden -p cardfs -p power-key
     cargo build --locked --offline --release -p warden --example qemu-card
+    cargo test --locked --offline --no-default-features --lib -p fshalt -p power-key \
+        --target "$(rustc -vV | sed -n 's/^host: //p')"
 )
 ```
 
-The ordinary image takes `warden` and `cardfs` from
+The ordinary image takes `warden`, `power-key` and `cardfs` from
 `build/usr-rs/aarch64-unknown-none/release/`. Only in a private emulator
 ramfs, stage `examples/qemu-card` from that directory as `/bin/warden`
-and keep `/bin/cardfs`. The example prints a QEMU-only warning. Never
-install it on the board. The test marker guards against accidental selection.
+and keep `/bin/power-key` and `/bin/cardfs`. The example prints a
+QEMU-only warning. Never install it on the board. The test marker
+guards against accidental selection.
 A tree alone cannot prove which machine is running.
 
 For the QEMU Raspberry Pi 4 experiment, start with the kernel's
@@ -65,25 +72,98 @@ resolved manifest. The polling server gets hardware creation and permission
 to post a service, with no interrupts, DMA, PCI, mailbox or power grant.
 The SDIO Wi-Fi controller is separate.
 
-The ordinary bind tally precedes a separate card bind line. Look for
-`warden: cardfs pid=... up (READY) -> serving /srv/card`. Warden waits
-for the server's first line and checks that the child is still live.
-Only then does joey receive `STAYING` on a card-only machine, or `READY`
-with a compositor. The card never appears among the names to reopen.
-The check cannot eliminate a later exit. The PID stays under observation
-even after the last restartable driver is gone. A failed start identifies
-the failed readiness check, including the exit status where available.
-The existing 10-second poll budget still applies to a stalled card.
+## Shutdown before card startup
+
+A CM4 has no PL061 button. Without a writer holding `/ctl/power`,
+the kernel refuses a shell's `fshalt`. Issuing `off` directly bypasses
+the pool save and can lose acknowledged writes. The broker and
+[`power-key`](POWER-DESIGN.md) share the following startup contract.
+
+1. Warden finishes ordinary device discovery and checks the bind tally.
+   Only a selected card boot needs the following steps. A hard failure
+   prevents both extra launches.
+2. Reuse exactly one live `power-key` that reported `READY`. A PL061 node
+   by itself does not count. The driver may have probed successfully
+   and exited because no button was attached. Multiple keepers or a
+   recorded keeper whose PID cannot be confirmed abort the card boot.
+3. If there is no keeper, start `/bin/power-key` with the internal
+   `thylacine,shutdown` descriptor. No discovered node matches this
+   manifest. The grant has `serves = "none"`, only `POWER` and
+   `TCB_DIAL`, no hardware creation and no service posting. Warden
+   supplies an explicit empty hardware allowance so the child remains
+   a narrowed leaf. The driver must open `/ctl/power` for writing before
+   sending `READY`. Look for `power-key pid=... up (READY) without a button`.
+4. Start `cardfs`. Look for `cardfs pid=... up (READY) -> serving /srv/card`.
+   Both required starts need the exact readiness line and a live child.
+   Each has its own 10-second readiness budget. Check the shutdown PID
+   again after the card probe. A death or wait error stops the card and
+   fails the boot. On a failed card start or failed publication, retire
+   the keeper started here, leaving an existing button alone.
+5. Report `STAYING` to joey on a headless boot, or `READY` with a
+   compositor. Neither new service appears on the list of names to reopen.
+
+A liveness check only establishes a point in time. After publication the
+buttonless keeper uses the ordinary bounded restart budget, including
+after clean exits. Every attempt gets the original restricted grant.
+If the budget runs out, shutdown can again be unavailable. An existing
+PL061 driver retains its usual policy. This does not implement the
+AXP221 button or prove that the PMIC will cut power.
 
 Once the server ends, both disks remain unavailable until restart. A
 normal close during shutdown gets a separate message. Warden clears the
 PID before its next wait, drains the remaining exits and keeps supervising
-the compositor, network and power button. It can restart those services
+the compositor, network and shutdown service. It can restart those services
 under their usual policies. It never restarts the card server. The final
 exit status on a card boot remains 1 when no service needs supervision.
 
+## Round 53 review and guest checks
+
+* **F2.** The missing keeper on the CM4 led to the startup contract
+  above. Test with both new binaries in a private emulator image. Create
+  a file on the pool, close it without an explicit sync, then run
+  `fshalt`. Verify that the server acknowledges its save before power
+  ends. Boot the same image again and compare the file byte for byte.
+  Also force a recoverable save failure with a live server and check
+  that power stays on until a retry succeeds. If the server exits before
+  a save, check the warning about lost writes, including when both
+  service names disappear before the keeper first observes them.
+  Do these checks before any write to a physical card.
+* **F6.** The first host checks bypassed the entry points, `Hardware`
+  and the final bind decision. Five injected faults therefore survived.
+  The runner now compiles both entry bodies, the broker's `run` and
+  `Hardware` over the CM4 fixture. It checks refusal before discovery,
+  a hard bind failure, absence versus read errors and the installed
+  entry's refusal to supply the example clock. Bad disk pairs must fail
+  for the expected parser reason with a clock available.
+* The host runner uses the real descriptor and allowance builders,
+  capability constants, wait status decoding and supervision policy.
+  It simulates file access, device enumeration, ordinary drivers, waits,
+  time and process creation. It cannot establish that the driver actually
+  holds the writer, the kernel grants the allowance or the save succeeds.
+
 ## Verification and remaining work
 
+* On 28 December after round 53, all 22 Warden tests passed on the
+  Linux Pi with the original storage sources and again with Leda's
+  `34ca84a6d` card sources and updated CM4 fixture. With those changes
+  all 22 injected faults compiled and failed the intended test. This
+  includes the five startup faults, inherited hardware authority,
+  keeper loss during the probe and rollback on a broken readiness pipe.
+  The four release binaries linked offline with Rust 1.98.1. Only the
+  example carried the fixture warning. The existing `outline-atomics`
+  warning remains.
+* On the same Pi, after including Leda's `8c4a17370` shutdown changes,
+  all 39 fshalt and eight power-key library tests passed. The combined
+  release build passed again. The first test staging attempt omitted
+  source files, and the first shutdown test build lacked the Mac
+  runner's `stuck.rs` fixture. Both were corrected before these runs.
+* Cross-review found that Warden starts the keeper before Stratum.
+  If Stratum started and died between checks, the keeper could mistake
+  that loss for a machine with no server. `8c4a17370` looks again when
+  boot completes and gives a warning if a late keeper cannot know
+  the history. The kernel signals boot completion before the keeper
+  runs. A server that disappears before that lookup can still escape
+  observation. The combined review and guest checks remain open.
 * At `4eb9e4142` the three release ELFs linked offline on the Linux test
   Pi. Only the example contained its QEMU warning. Seven host tests passed.
   The first translation check covered only the register extent. The test
@@ -103,11 +183,9 @@ exit status on a card boot remains 1 when no service needs supervision.
   `aarch64-unknown-none` with Rust 1.98.1. Only the example contained
   the fixture warning. The compiler reported the existing unstable
   `outline-atomics` target option.
-* The host tests substitute process calls and a read-only tree for the
-  kernel. They observe the input to the allowance conversion and check
-  page rounding. The kernel's enforcement, real pipes, service posting,
-  disk I/O, mount and login still need guest qualification. The existing
-  joey readiness checker passed and rejected its 14 planted faults.
+* The kernel's enforcement, real pipes, service posting, disk I/O, mount
+  and login still need guest qualification. The existing joey readiness
+  checker passed and rejected its 14 planted faults.
 * Leda addressed the joey parser mismatch from Yap 1086 on the storage
   branch at `b204c1dc0`. Both sides now test whitespace, embedded keys
   and duplicate assignments. Warden also refuses interior NULs and

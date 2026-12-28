@@ -31,9 +31,12 @@
 // when it keeps only drivers -- and restarts what dies under the driver policy until
 // a clean stop or the budget is spent; with nothing left to keep it exits 0. With
 // nothing kept from the start it exits 0 after binding, writing nothing.
-// Required card storage also keeps the warden resident. The sole consumer
-// owns the mount for this boot. On loss, retire just its PID and keep the
-// remaining services alive. Exit 1 once the last keeper has finished.
+// A card boot requires a live shutdown keeper before the disk service
+// starts. Without a physical key, only this path can grant power and
+// TCB dial to a software-only keeper, confined to an empty allowance.
+// The sole consumer owns its card mount for this boot. On loss, retire
+// just the card PID and keep supervising the remaining services. Exit 1
+// once the last keeper has finished.
 //
 // #230: the warden runs in EVERY build shape, not only joey's THYLA_BOOT_PROBES
 // ladder. It entered the tree at 5c as a bind-loop PROOF and was gated as one;
@@ -293,34 +296,78 @@ fn start_card(plan: &card::Plan) -> Option<Child> {
     let &[(pa, size)] = plan.grant.mmio.as_slice() else { return None };
     say!("warden: bind {} -> cardfs mmio={:#x}+{:#x} irq=none dma=none restart=never",
          plan.grant.compatible, pa, size);
-    let mut child = spawn_driver(&plan.driver, &plan.grant, false, &plan.words).ok()?;
+    let child = start_required(&plan.driver, &plan.grant, &plan.words)?;
+    say!("warden: cardfs pid={} up (READY) -> serving /srv/card", child.pid());
+    Some(child)
+}
+
+// A clean one-shot exit counts as Up in ordinary device discovery. Here
+// both services have to remain alive, so use the stricter handshake.
+fn start_required(driver: &Manifest, grant: &BoundResources, words: &[String]) -> Option<Child> {
+    let mut child = spawn_driver(driver, grant, false, words).ok()?;
     let pid = child.pid();
+    let name = &driver.name;
     match await_readiness(&mut child) {
         Readiness::Exited(status) => {
-            say!("warden: cardfs pid={} exited before READY (status {})", pid, status.raw());
+            say!("warden: {} pid={} exited before READY (status {})", name, pid, status.raw());
             return None; // already reaped
         }
         Readiness::Signalled(line) if line == "READY" => match child.try_wait() {
-            Ok(None) => {
-                say!("warden: cardfs pid={} up (READY) -> serving /srv/card", pid);
-                return Some(child);
-            }
+            Ok(None) => return Some(child),
             Ok(Some(status)) => {
-                say!("warden: cardfs pid={} exited at READY (status {})", pid, status.raw());
+                say!("warden: {} pid={} exited at READY (status {})", name, pid, status.raw());
                 return None; // already reaped
             }
-            Err(_) => say!("warden: cannot check cardfs pid={} at READY", pid),
+            Err(_) => say!("warden: cannot check {} pid={} at READY", name, pid),
         },
-        Readiness::Signalled(_) => say!("warden: cardfs pid={} sent an invalid readiness line", pid),
-        Readiness::Timeout => say!("warden: cardfs pid={} timed out waiting for READY ({} ms budget)",
-                                   pid, libdriver::supervise::READY_WAIT_MS),
-        Readiness::Untracked => say!("warden: cannot track cardfs pid={} before READY", pid),
+        Readiness::Signalled(_) => say!("warden: {} pid={} sent an invalid readiness line", name, pid),
+        Readiness::Timeout => say!("warden: {} pid={} timed out waiting for READY ({} ms budget)",
+                                   name, pid, libdriver::supervise::READY_WAIT_MS),
+        Readiness::Untracked => say!("warden: cannot track {} pid={} before READY", name, pid),
     }
-    stop_card(child);
+    stop_required(child);
     None
 }
 
-fn stop_card(mut child: Child) {
+// Only a PL061 driver which actually found a button said READY and
+// entered the keep set. A matching node alone proves nothing. Never add
+// a second carrier after a real one has started, even on a wait error.
+fn require_shutdown(residents: &mut Residents) -> Option<(i32, Option<Child>)> {
+    let mut keys = residents.kept.iter().filter(|k| {
+        matches!(&k.what, Keep::Driver(m) if m.name == "power-key")
+    });
+    if let Some(key) = keys.next() {
+        if keys.next().is_some() || !keeper_alive(key.pid) {
+            return None;
+        }
+        return Some((key.pid, None));
+    }
+
+    let (m, grant) = match card::shutdown() {
+        Ok(pair) => pair,
+        Err(why) => {
+            say!("warden: {}", why);
+            return None;
+        }
+    };
+    let child = start_required(&m, &grant, &[])?;
+    let pid = child.pid();
+    residents.kept.push(Kept::new(Keep::Driver(m), pid, &grant));
+    say!("warden: power-key pid={} up (READY) without a button", pid);
+    Some((pid, Some(child)))
+}
+
+fn keeper_alive(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    let mut status = 0;
+    // SAFETY: this PID belongs to a kept child. Reap only that child
+    // and only if it has exited, in which case startup fails immediately.
+    unsafe { libthyla_rs::t_wait_pid_for(pid, libthyla_rs::T_WAIT_WNOHANG, &mut status) == 0 }
+}
+
+fn stop_required(mut child: Child) {
     // A failed termination must not lead to an unbounded wait for a live
     // service. The boot is failed either way. Never start a replacement.
     if child.kill().is_ok() {
@@ -544,14 +591,30 @@ pub fn run(qemu_card_hz: Option<u32>) -> i64 {
     finish_bind(residents, card)
 }
 
-fn finish_bind(residents: Residents, card: Option<card::Plan>) -> i64 {
+fn finish_bind(mut residents: Residents, card: Option<card::Plan>) -> i64 {
     // Launch last. An earlier structural failure leaves no card service
     // or MMIO owner behind. Its PID is watched outside the restart set.
+    let mut new_keeper = None;
     let card_child = if let Some(plan) = card {
+        let Some((pid, started)) = require_shutdown(&mut residents) else {
+            say!("warden: card boot requires a live shutdown keeper");
+            return 1;
+        };
         let Some(child) = start_card(&plan) else {
+            if let Some(keeper) = started {
+                stop_required(keeper);
+            }
             say!("warden: required cardfs failed before readiness; cannot boot");
             return 1;
         };
+        // Probing the card can take seconds. Never publish after having
+        // observed the keeper's death or lost track of it during the probe.
+        if !keeper_alive(pid) {
+            say!("warden: shutdown keeper disappeared during card startup");
+            stop_required(child);
+            return 1;
+        }
+        new_keeper = started;
         Some(child)
     } else {
         None
@@ -580,7 +643,10 @@ fn finish_bind(residents: Residents, card: Option<card::Plan>) -> i64 {
     if libthyla_rs::io::stdout().write_all(line.as_bytes()).is_err() {
         say!("warden: readiness line not written");
         if let Some(child) = card_child {
-            stop_card(child);
+            stop_required(child);
+            if let Some(keeper) = new_keeper {
+                stop_required(keeper);
+            }
             return 1;
         }
     }
@@ -1264,7 +1330,10 @@ fn spawn_driver(m: &Manifest, grant: &BoundResources, again: bool, words: &[Stri
     }
 
     let mut cmd = Command::new(bin.as_str());
-    cmd.arg(desc).caps(T_CAP_HW_CREATE | extra).allowance(allow);
+    // A shutdown-only keeper has no device. Confer an explicit empty
+    // allowance (I-34 leaf) and omit hardware creation on every spawn.
+    let hardware = if grant.compatible == card::SHUTDOWN { 0 } else { T_CAP_HW_CREATE };
+    cmd.arg(desc).caps(hardware | extra).allowance(allow);
     for word in words {
         cmd.arg(word.as_str());
     }

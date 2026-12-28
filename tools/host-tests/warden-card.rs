@@ -2,8 +2,10 @@
 extern crate alloc;
 mod card;
 
+use libdriver::resource;
 use libdriver::{
-    BoundResources, Due, KeeperStep, KeptExit, Lifecycle, Manifest, Restart, RunOutcome, Watch,
+    best_match, resolve, resolve_gathered, BoundResources, DeviceId, DeviceNode, Disposition, Due,
+    KeeperStep, KeptExit, Lifecycle, Manifest, NodeResources, Restart, RunOutcome, Watch,
     RESTART_LIMIT,
 };
 use std::cell::RefCell;
@@ -125,9 +127,11 @@ fn no_ambiguous_pairs() {
         "thylacine.system-disk=card/2\0thylacine.pool-disk=card/3",
     ] {
         t.props.insert(BOOT.into(), line.as_bytes().into());
-        for provider in [None, QEMU] {
-            assert!(card::plan(&t, provider).is_err(), "{line}");
-        }
+        assert_eq!(
+            card::plan(&t, QEMU).err(),
+            Some("expected exactly system-disk=card/2 and pool-disk=card/3"),
+            "{line}"
+        );
     }
 }
 
@@ -293,6 +297,13 @@ fn no_partial_extra_wrapping_or_out_of_range_window() {
 #[derive(Default)]
 struct Log {
     mode: &'static str,
+    tree: Tree,
+    discovery: usize,
+    shutdown_starts: usize,
+    shutdown_ready: bool,
+    shutdown_kills: usize,
+    shutdown_waits: usize,
+    shutdown_checks: usize,
     starts: usize,
     kills: usize,
     waits: usize,
@@ -312,11 +323,6 @@ fn mode() -> &'static str {
 macro_rules! say {
     ($($a:tt)*) => {{ let s = format!($($a)*); event(|l| l.messages.push_str(&s)); }}
 }
-const T_CAP_HW_CREATE: u64 = 1;
-const T_CAP_CSPRNG_READ: u64 = 2;
-const T_CAP_POWER: u64 = 4;
-const T_CAP_TCB_DIAL: u64 = 8;
-const T_SPAWN_PERM_MAY_POST_SERVICE: u64 = 1;
 const READY_POLL_MS: u32 = 100;
 
 struct OpenOptions;
@@ -343,28 +349,36 @@ enum Stdio {
     File(()),
     Piped,
 }
-fn to_allowance(g: &BoundResources) -> BoundResources {
-    g.clone()
-}
 #[derive(Default)]
 struct Command {
+    power: bool,
     args: Vec<String>,
-    grant: BoundResources,
+    allow: Option<TAllowanceDesc>,
     stdio: u8,
     caps: u64,
     perm: u64,
 }
 impl Command {
     fn new(name: &str) -> Self {
-        assert_eq!(name, "/bin/cardfs");
-        Self::default()
+        assert!(matches!(name, "/bin/power-key" | "/bin/cardfs"));
+        assert!(
+            !matches!(
+                mode(),
+                "installed" | "bind-failed" | "refused" | "absent" | "denied"
+            ),
+            "unexpected spawn of {name}"
+        );
+        Self {
+            power: name == "/bin/power-key",
+            ..Default::default()
+        }
     }
     fn arg(&mut self, word: impl Into<String>) -> &mut Self {
         self.args.push(word.into());
         self
     }
-    fn allowance(&mut self, g: BoundResources) -> &mut Self {
-        self.grant = g;
+    fn allowance(&mut self, g: TAllowanceDesc) -> &mut Self {
+        self.allow = Some(g);
         self
     }
     fn caps(&mut self, v: u64) -> &mut Self {
@@ -392,18 +406,52 @@ impl Command {
     }
     fn spawn(&mut self) -> Result<Child, ()> {
         assert_eq!(self.stdio, 7);
+        let allow = self.allow.expect("must narrow even for the keyless keeper");
+        assert_eq!((allow.irq_count, allow.pci_count, allow.dma_max), (0, 0, 0));
+        let grant = BoundResources::parse_descriptor(&self.args[0]).unwrap();
+        if self.power {
+            assert_eq!(self.caps, T_CAP_POWER | T_CAP_TCB_DIAL);
+            assert_eq!(self.perm, 0);
+            assert_eq!(self.args.len(), 1);
+            assert_eq!(allow.mmio_count, 0);
+            assert_eq!(
+                grant,
+                BoundResources {
+                    compatible: "thylacine,shutdown".into(),
+                    serves: "none".into(),
+                    ..Default::default()
+                }
+            );
+            let tries = event(|l| {
+                l.shutdown_starts += 1;
+                l.shutdown_starts
+            });
+            if mode() == "keeper-spawn" || tries > 1 {
+                return Err(());
+            }
+            return Ok(Child {
+                pid: 90,
+                stdout: None,
+            });
+        }
+        assert!(
+            event(|l| l.shutdown_ready),
+            "cardfs before a ready shutdown service"
+        );
         assert_eq!(self.caps, T_CAP_HW_CREATE);
         assert_eq!(self.perm, T_SPAWN_PERM_MAY_POST_SERVICE);
         assert_eq!(self.args.len(), 3);
         assert_eq!(
-            BoundResources::parse_descriptor(&self.args[0]).unwrap(),
-            self.grant
+            grant,
+            BoundResources {
+                compatible: card::COMPAT.into(),
+                serves: "/srv/card".into(),
+                mmio: vec![(0xfe340000, 0x100)],
+                ..Default::default()
+            }
         );
-        assert_eq!(self.grant.mmio, [(0xfe340000, 0x100)]);
-        assert_eq!(
-            libdriver::resource::page_round(self.grant.mmio[0].0, self.grant.mmio[0].1),
-            (0xfe340000, 4096)
-        );
+        assert_eq!(allow.mmio_count, 1);
+        assert_eq!((allow.mmio[0].base, allow.mmio[0].size), (0xfe340000, 4096));
         assert_eq!(
             cardfs::boot::input_hz(&[Some(&self.args[1]), Some(&self.args[2])]),
             Ok(100_000_000)
@@ -415,7 +463,10 @@ impl Command {
         if mode() == "spawn" {
             Err(())
         } else {
-            Ok(Child)
+            Ok(Child {
+                pid: 42,
+                stdout: None,
+            })
         }
     }
 }
@@ -425,12 +476,22 @@ impl ExitStatus {
         self.0
     }
 }
-struct Child;
+struct Child {
+    pid: i32,
+    stdout: Option<File>,
+}
 impl Child {
     fn pid(&self) -> i32 {
-        42
+        self.pid
     }
     fn try_wait(&mut self) -> Result<Option<ExitStatus>, ()> {
+        if self.pid == 90 {
+            if mode() == "keeper-race" {
+                return Ok(Some(ExitStatus(0)));
+            }
+            event(|l| l.shutdown_ready = true);
+            return Ok(None);
+        }
         match mode() {
             "race" => Ok(Some(ExitStatus(7))),
             "untracked" => Err(()),
@@ -438,6 +499,10 @@ impl Child {
         }
     }
     fn kill(&mut self) -> Result<(), ()> {
+        if self.pid == 90 {
+            event(|l| l.shutdown_kills += 1);
+            return Ok(());
+        }
         event(|l| l.kills += 1);
         if mode() == "kill" {
             Err(())
@@ -446,6 +511,10 @@ impl Child {
         }
     }
     fn wait(&mut self) -> Result<(), ()> {
+        if self.pid == 90 {
+            event(|l| l.shutdown_waits += 1);
+            return Ok(());
+        }
         event(|l| l.waits += 1);
         Ok(())
     }
@@ -456,7 +525,15 @@ enum Readiness {
     Timeout,
     Untracked,
 }
-fn await_readiness(_: &mut Child) -> Readiness {
+fn await_readiness(child: &mut Child) -> Readiness {
+    if child.pid == 90 {
+        return match mode() {
+            "keeper-clean" => Readiness::Exited(ExitStatus(0)),
+            "keeper-bad" => Readiness::Signalled("READY?".into()),
+            "keeper-silent" => Readiness::Timeout,
+            _ => Readiness::Signalled("READY".into()),
+        };
+    }
     assert!(event(|l| l.line.is_empty()));
     match mode() {
         "early" => Readiness::Exited(ExitStatus(0)),
@@ -468,9 +545,40 @@ fn await_readiness(_: &mut Child) -> Readiness {
     }
 }
 mod libthyla_rs {
-    pub const T_SPAWN_PERM_SEAT_SERVICE: u64 = 2;
-    pub const T_WAIT_PACKED: u32 = 1;
-    pub const T_WAIT_WNOHANG: u32 = 2;
+    pub fn t_putstr(_: &str) {}
+    pub mod env {
+        pub fn args() -> impl Iterator<Item = &'static [u8]> {
+            std::iter::once(&b"warden"[..])
+        }
+    }
+    pub mod err {
+        pub enum Error {
+            NotFound,
+            Denied,
+        }
+    }
+    pub mod fs {
+        pub struct Entry(String);
+        impl Entry {
+            pub fn is_dir(&self) -> bool {
+                true
+            }
+            pub fn into_file_name(self) -> String {
+                self.0
+            }
+        }
+        pub fn read_dir(path: &str) -> Result<Vec<Result<Entry, ()>>, ()> {
+            let key = path.strip_prefix("/hw").unwrap();
+            crate::event(|l| {
+                let names = l.tree.dirs.get(key).ok_or(())?;
+                Ok(names.iter().cloned().map(|n| Ok(Entry(n))).collect())
+            })
+        }
+    }
+    pub use crate::{
+        t_wait_exitstatus, t_wait_if_exited, t_wait_if_signaled, t_wait_termsig,
+        T_SPAWN_PERM_SEAT_SERVICE, T_WAIT_PACKED, T_WAIT_WNOHANG,
+    };
     pub mod io {
         pub struct Stdout;
         pub fn stdout() -> Stdout {
@@ -490,11 +598,37 @@ mod libthyla_rs {
         assert_eq!(fd, 1);
         0
     }
-    pub unsafe fn t_wait_pid_for(pid: i32, flags: u32, word: &mut i32) -> i64 {
+    pub unsafe fn t_wait_pid_for(pid: i32, flags: i32, word: &mut i32) -> i64 {
+        if pid == 90 {
+            assert_eq!(flags, T_WAIT_WNOHANG);
+            return crate::event(|l| {
+                l.shutdown_checks += 1;
+                match l.mode {
+                    "button-dead" => 90,
+                    "keeper-lost" if l.starts > 0 => 90,
+                    _ => 0,
+                }
+            });
+        }
         assert_eq!(pid, -1);
         let blocking = flags == T_WAIT_PACKED;
         crate::event(|l| {
             l.reaps += 1;
+            if matches!(l.mode, "keyless" | "no-button") {
+                // Both services are ready. The keeper ends cleanly.
+                // Force every restart attempt to fail. Warden must
+                // still own the card until that process ends.
+                assert!(l.reaps < 20);
+                if l.reaps == 1 {
+                    assert!(blocking);
+                    return 90;
+                }
+                if blocking {
+                    assert_eq!(l.shutdown_starts, 1 + crate::RESTART_LIMIT as usize);
+                    return 42;
+                }
+                return 0;
+            }
             if l.mode == "lost" {
                 return -1;
             }
@@ -508,8 +642,9 @@ mod libthyla_rs {
                     3 => (false, 0, 0),
                     4 => (true, 73, 9),
                     5 | 6 => (false, 0, 0),
-                    7 => (true, 42, 0),
-                    8 => (false, 0, 0),
+                    7 => (false, 42, 0),
+                    8 => (false, 90, 0),
+                    9 => (false, 0, 0),
                     _ => panic!("wait after final exit"),
                 };
                 assert_eq!(blocking, block, "wait {}", l.reaps);
@@ -524,26 +659,15 @@ mod libthyla_rs {
                         *word = 9
                     }
                     if l.mode == "failure" {
-                        *word = -1
+                        *word = 1 << 8
                     }
                     42
                 }
-                3 => 0,
+                3 => 90,
+                4 => 0,
                 _ => panic!("card PID still watched"),
             }
         })
-    }
-    pub fn t_wait_if_exited(w: i32) -> bool {
-        w <= 0
-    }
-    pub fn t_wait_exitstatus(w: i32) -> i32 {
-        w
-    }
-    pub fn t_wait_if_signaled(w: i32) -> bool {
-        w > 0
-    }
-    pub fn t_wait_termsig(w: i32) -> i32 {
-        w
     }
 }
 
@@ -552,41 +676,44 @@ struct Residents {
     kept: Vec<Kept>,
     services: Vec<(i32, String)>,
 }
-#[allow(dead_code)]
-enum Keep {
-    Compositor,
-    Driver(Manifest),
-}
-struct Kept {
-    what: Keep,
-    pid: i32,
-    start: Option<()>,
-    watch: Watch,
-    refusals: u32,
+fn spawn_compositor(_: &BoundResources) -> Option<Child> {
+    event(|l| l.compositor_starts += 1);
+    Some(Child {
+        pid: 42,
+        stdout: None,
+    })
 }
 impl Kept {
-    fn begin(&mut self) -> bool {
-        assert!(matches!(self.what, Keep::Compositor));
-        assert_eq!(self.pid, 0);
-        event(|l| l.compositor_starts += 1);
-        self.pid = 42;
-        self.watch.started(now_ms());
-        self.watch.ready(now_ms());
-        true
-    }
     fn end(&mut self) {
-        panic!()
+        panic!("unexpected timeout")
     }
 }
 fn now_ms() -> u64 {
     event(|l| l.now_ms)
 }
-fn listen(_: &mut [Kept], ms: u32) {
+fn listen(kept: &mut [Kept], ms: u32) {
+    for k in kept {
+        if let Some(s) = k.start.take() {
+            assert!(matches!(k.what, Keep::Compositor));
+            assert_eq!(s.child.pid(), 42);
+            assert!(s.pipe.is_none() && s.said.is_empty());
+            k.watch.ready(now_ms());
+        }
+    }
     event(|l| l.now_ms += ms as u64);
 }
 include!("broker.rs");
 
-fn run(mode: &'static str) -> Log {
+fn button() -> Kept {
+    let m = BUILTIN_MANIFESTS
+        .iter()
+        .map(|text| Manifest::parse(text).unwrap())
+        .find(|m| m.name == "power-key")
+        .unwrap();
+    event(|l| l.shutdown_ready = true);
+    Kept::new(Keep::Driver(m), 90, &Default::default())
+}
+fn simulate(mode: &'static str) -> Log {
     event(|l| {
         *l = Log {
             mode,
@@ -594,7 +721,17 @@ fn run(mode: &'static str) -> Log {
         }
     });
     let card = card::plan(&fixture(), QEMU).unwrap();
-    assert_eq!(finish_bind(Residents::default(), card), 1, "{mode}");
+    assert_eq!(
+        finish_bind(
+            Residents {
+                kept: vec![button()],
+                ..Default::default()
+            },
+            card
+        ),
+        1,
+        "{mode}"
+    );
     event(std::mem::take)
 }
 
@@ -613,7 +750,7 @@ fn no_ready_on_failure() {
         "race",
         "pipe",
     ] {
-        let l = run(mode);
+        let l = simulate(mode);
         let detail = match mode {
             "early" => "exited before READY (status 0)",
             "probe" => "exited before READY (status 19)",
@@ -638,11 +775,11 @@ fn no_ready_on_failure() {
 }
 
 #[test]
-fn card_alone_stays_and_never_restarts() {
+fn headless_card_stays_and_never_restarts() {
     assert_eq!(finish_bind(Residents::default(), None), 0);
     assert!(event(|l| l.line.is_empty() && l.starts == 0));
     for mode in ["exit", "failure", "signal", "lost"] {
-        let l = run(mode);
+        let l = simulate(mode);
         assert_eq!(l.line, b"STAYING\n");
         assert_eq!((l.starts, l.kills, l.waits), (1, 0, 0));
         if mode == "exit" {
@@ -650,9 +787,14 @@ fn card_alone_stays_and_never_restarts() {
             assert!(!l.messages.contains("lost"));
         } else {
             assert!(l.messages.contains("Both disks unavailable until restart"));
+            if mode == "failure" {
+                assert!(l.messages.contains("code=Some(1) signal=None"));
+            } else if mode == "signal" {
+                assert!(l.messages.contains("code=None signal=Some(9)"));
+            }
         }
         if mode != "lost" {
-            assert_eq!(l.reaps, 3);
+            assert_eq!(l.reaps, 4);
             assert!(l.messages.contains("child pid=61"));
         }
     }
@@ -666,15 +808,9 @@ fn card_exit_preserves_compositor_supervision() {
             ..Default::default()
         }
     });
-    let display = Kept {
-        what: Keep::Compositor,
-        pid: 73,
-        start: None,
-        watch: Watch::running(0),
-        refusals: 0,
-    };
+    let display = Kept::new(Keep::Compositor, 73, &Default::default());
     let residents = Residents {
-        kept: vec![display],
+        kept: vec![display, button()],
         services: vec![],
     };
     assert_eq!(
@@ -683,9 +819,230 @@ fn card_exit_preserves_compositor_supervision() {
     );
     let l = event(std::mem::take);
     assert_eq!(l.line, b"READY\n");
-    assert_eq!((l.starts, l.compositor_starts, l.reaps), (1, 1, 8));
+    assert_eq!((l.starts, l.compositor_starts, l.reaps), (1, 1, 9));
     assert_eq!(l.messages.matches("lost cardfs pid=42").count(), 1);
     assert!(l.messages.contains("child pid=61"));
     assert!(l.messages.contains("compositor pid=42 exited"));
     assert!(l.messages.contains("compositor stopped cleanly"));
+}
+
+// The kernel-facing entry path runs over the same fixture as plan().
+// Stand in for devhw reads and optional device enumeration, leaving
+// Hardware's error mapping, storage selection and the actual bind loop intact.
+struct File(Vec<u8>);
+impl File {
+    fn open(path: &str) -> Result<File, libthyla_rs::err::Error> {
+        use libthyla_rs::err::Error;
+        let key = path.strip_prefix("/hw").unwrap();
+        event(|l| {
+            if l.mode == "denied" && key == BOOT {
+                return Err(Error::Denied);
+            }
+            l.tree
+                .props
+                .get(key)
+                .cloned()
+                .map(File)
+                .ok_or(Error::NotFound)
+        })
+    }
+}
+fn slurp_capped(file: &mut File, limit: usize) -> Result<Vec<u8>, ()> {
+    if file.0.len() > limit {
+        return Err(());
+    }
+    Ok(std::mem::take(&mut file.0))
+}
+struct DtbSource;
+impl DtbSource {
+    fn new() -> Self {
+        Self
+    }
+    fn enumerate(&self) -> Vec<DeviceNode> {
+        event(|l| l.discovery += 1);
+        // No card selected. A matching string from discovery alone must
+        // never cause a grant of power and TCB dial.
+        if mode() == "absent" {
+            return vec![DeviceNode::from_compatible(
+                "pretender",
+                NodeResources {
+                    compatible: vec!["thylacine,shutdown".into()],
+                    ..Default::default()
+                },
+            )];
+        }
+        if matches!(
+            mode(),
+            "bind-failed" | "button" | "no-button" | "button-dead" | "two-buttons"
+        ) {
+            vec![DeviceNode::from_compatible(
+                "gpio",
+                NodeResources {
+                    compatible: vec!["arm,pl061".into()],
+                    reg: vec![(0x9000000, 4096)],
+                    interrupts: vec![39],
+                    ..Default::default()
+                },
+            )]
+        } else {
+            vec![]
+        }
+    }
+}
+struct PciSource;
+impl PciSource {
+    fn new() -> Self {
+        Self
+    }
+    fn enumerate(&self) -> Vec<DeviceNode> {
+        vec![]
+    }
+}
+fn is_virtio_mmio(_: &DeviceNode) -> bool {
+    false
+}
+fn bank_window(_: &[&DeviceNode]) -> Option<(u64, u64)> {
+    unreachable!()
+}
+fn run_virtio_mmio_source(_: (u64, u64), _: &[DeviceNode]) -> Vec<DeviceNode> {
+    unreachable!()
+}
+fn supervise(m: &Manifest, g: &BoundResources, _: &str, r: &mut Residents) -> Disposition {
+    assert_eq!(m.name, "power-key");
+    assert_eq!(g.compatible, "arm,pl061");
+    if mode() == "bind-failed" {
+        return Disposition::Failed;
+    }
+    if mode() != "no-button" {
+        r.kept.push(button());
+    }
+    if mode() == "two-buttons" {
+        r.kept.push(button());
+    }
+    Disposition::Up
+}
+
+fn boot(mode: &'static str, guest: bool, tree: Tree) -> (i64, Log) {
+    event(|l| {
+        *l = Log {
+            mode,
+            tree,
+            ..Default::default()
+        }
+    });
+    let status = if guest {
+        emulator::rs_main()
+    } else {
+        installed::rs_main()
+    };
+    (status, event(std::mem::take))
+}
+#[test]
+fn installed_entry_never_arms_card() {
+    let (rc, l) = boot("installed", false, fixture());
+    assert_eq!((rc, l.discovery, l.starts), (1, 0, 0));
+    assert!(l
+        .messages
+        .contains("no trusted board clock and signalling provider"));
+}
+#[test]
+fn plan_refusal_precedes_discovery() {
+    let mut t = fixture();
+    t.props.remove(MARK);
+    let (rc, l) = boot("refused", true, t);
+    assert_eq!((rc, l.discovery, l.starts), (1, 0, 0));
+    assert!(l.messages.contains("card boot refused"));
+}
+#[test]
+fn failed_bind_precedes_card() {
+    let (rc, l) = boot("bind-failed", true, fixture());
+    assert_eq!((rc, l.discovery, l.starts, l.shutdown_starts), (1, 1, 0, 0));
+    assert!(l.messages.contains("1 failed"));
+    assert!(l.line.is_empty());
+}
+#[test]
+fn missing_bootargs_still_boots() {
+    let mut t = fixture();
+    t.props.remove(BOOT);
+    let (rc, l) = boot("absent", false, t);
+    assert_eq!((rc, l.discovery, l.starts, l.shutdown_starts), (0, 1, 0, 0));
+    assert!(l.line.is_empty());
+}
+#[test]
+fn io_failure_is_not_absence() {
+    let (rc, l) = boot("denied", false, fixture());
+    assert_eq!((rc, l.discovery, l.starts), (1, 0, 0));
+    assert!(l.messages.contains("cannot open device tree property"));
+}
+
+#[test]
+fn card_boot_needs_a_keyless_keeper_if_no_button_is_ready() {
+    for mode in ["keyless", "no-button"] {
+        let (rc, l) = boot(mode, true, fixture());
+        assert_eq!(rc, 1);
+        assert_eq!(l.line, b"STAYING\n");
+        assert_eq!(l.starts, 1);
+        assert_eq!(l.shutdown_checks, 1);
+        assert_eq!(l.shutdown_starts, 1 + RESTART_LIMIT as usize);
+        assert!(l.messages.contains("power-key gave up after"));
+        assert!(l.messages.contains("cardfs pid=42 ended normally"));
+    }
+}
+#[test]
+fn real_button_is_reused_or_fails_closed() {
+    let (rc, l) = boot("button", true, fixture());
+    assert_eq!(
+        (rc, l.starts, l.shutdown_checks, l.shutdown_starts),
+        (1, 1, 2, 0)
+    );
+    assert_eq!(l.line, b"STAYING\n");
+    for mode in ["two-buttons", "button-dead"] {
+        let (rc, l) = boot(mode, true, fixture());
+        assert_eq!((rc, l.starts, l.shutdown_starts), (1, 0, 0));
+        assert!(l.line.is_empty());
+    }
+}
+#[test]
+fn keeper_failure_prevents_card_boot() {
+    for mode in [
+        "keeper-spawn",
+        "keeper-clean",
+        "keeper-bad",
+        "keeper-silent",
+        "keeper-race",
+    ] {
+        let (rc, l) = boot(mode, true, fixture());
+        assert_eq!((rc, l.starts, l.shutdown_starts), (1, 0, 1), "{mode}");
+        assert!(l.line.is_empty());
+        let kill = usize::from(matches!(mode, "keeper-bad" | "keeper-silent"));
+        assert_eq!((l.shutdown_kills, l.shutdown_waits), (kill, kill));
+    }
+}
+#[test]
+fn keeper_death_during_probe_stops_card() {
+    let (rc, l) = boot("keeper-lost", true, fixture());
+    assert_eq!((rc, l.starts, l.shutdown_starts), (1, 1, 1));
+    assert_eq!((l.kills, l.waits, l.shutdown_kills), (1, 1, 0));
+    assert!(l.line.is_empty());
+}
+#[test]
+fn rollback_only_the_keeper_created_here() {
+    for mode in ["early", "pipe"] {
+        let (_, l) = boot(mode, true, fixture());
+        assert_eq!(
+            (
+                l.starts,
+                l.shutdown_starts,
+                l.shutdown_kills,
+                l.shutdown_waits
+            ),
+            (1, 1, 1, 1)
+        );
+        assert!(l.line.is_empty());
+        let l = simulate(mode);
+        assert_eq!(
+            (l.shutdown_starts, l.shutdown_kills, l.shutdown_waits),
+            (0, 0, 0)
+        );
+    }
 }

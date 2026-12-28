@@ -20,6 +20,7 @@ abis: []
 design:
   - docs/BOARD-STORAGE-DESIGN.md sections 4 and 6-8
   - docs/BOARD-CARD-WARDEN.md
+  - docs/POWER-DESIGN.md section 7
   - docs/MENAGERIE.md sections 3-6
   - docs/COMPOSITOR-SUPERVISION.md section 3
   - docs/NET-SUPERVISION-DESIGN.md section 3
@@ -41,10 +42,21 @@ page wholly inside that range. Polling needs no IRQ or DMA. Only the server
 maps registers. The two words behind its descriptor describe the controller
 input rate ceiling and the signalling voltage.
 
-The last bind is required. Warden waits for cardfs to post `/srv/card`
-and say `READY`, checks for exit, then reports its own readiness. The card
-alone keeps it resident with `STAYING`. This PID is watched outside the
-restart set. The sole client's existing partition files cannot follow a
+After ordinary binds succeed a card boot requires a shutdown keeper
+([[sub-shutdown]]). Reuse one live, ready power key. If none bound,
+Warden alone can select the internal `thylacine,shutdown` manifest.
+It launches `power-key` with `POWER`, `TCB_DIAL` and an explicit empty
+allowance. This is a narrowed leaf with no hardware creation or posting
+right. Its `READY` promises an open writer on `/ctl/power`. A clean exit
+is also restartable within the usual budget. Each restart repeats the
+same grant. The regular PL061 policy is unchanged.
+
+Warden then waits for cardfs to post `/srv/card` and say `READY`, checks
+both children for exit, then reports its own readiness (`STAYING` without
+a display). A failed card start or failed publication rolls back the new
+keeper. A failed second keeper check stops the card. Publication does
+not guarantee that either child survives. The card PID is watched outside
+the restart set. The sole client's existing partition files cannot follow a
 new server. On a card exit, `reap` retires that PID before any other wait
 or spawn, distinguishes clean shutdown from failure and drains the current
 round. The machine needs a restart to regain its disks. Warden continues

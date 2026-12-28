@@ -38,6 +38,26 @@ def tree(out):
 # Each mutant must build and fail the named test. A syntax error, timeout
 # or unrelated test failure is not evidence that the regression was caught.
 MUTANTS = [
+    ('inherited-allowance', '.caps(hardware | extra).allowance(allow)', '.caps(hardware | extra)',
+     'card_boot_needs_a_keyless_keeper_if_no_button_is_ready'),
+    ('keeper-hardware', 'if grant.compatible == card::SHUTDOWN { 0 }', 'if false { 0 }',
+     'card_boot_needs_a_keyless_keeper_if_no_button_is_ready'),
+    ('keeper-clean-stop', 'restart = always', 'restart = on-crash',
+     'card_boot_needs_a_keyless_keeper_if_no_button_is_ready'),
+    ('double-keeper', 'if let Some(key) = keys.next()', 'if let Some(key) = keys.find(|_| false)',
+     'real_button_is_reused_or_fails_closed'),
+    ('no-liveness-check', 'if !keeper_alive(pid) {', 'if false {',
+     'keeper_death_during_probe_stops_card'),
+    ('abandoned-keeper', 'if let Some(keeper) = started {', 'if let Some(keeper) = None::<Child> {',
+     'rollback_only_the_keeper_created_here'),
+    ('installed-clock', 'warden::run(None)', 'warden::run(Some(100_000_000))', 'installed_entry_never_arms_card'),
+    ('ignore-plan', 'say!("warden: card boot refused: {}", why);\n            return 1;',
+     'let _ = why; None', 'plan_refusal_precedes_discovery'),
+    ('ignore-bind', 'if failed > 0 {', 'if false {', 'failed_bind_precedes_card'),
+    ('missing-is-fatal', 'Error::NotFound) => return Ok(None)', 'Error::NotFound) => return Err("missing")',
+     'missing_bootargs_still_boots'),
+    ('errors-are-absence', 'return Err("cannot open device tree property")', 'return Ok(None)',
+     'io_failure_is_not_absence'),
     ('last-host-wins', 'if host.is_some() {', 'if false {', 'reject_duplicate_hosts_before_alias_check'),
     ('address-cells', '!= 2u32.to_be_bytes()', '== [0xff; 4]', 'reject_wrong_cell_counts'),
     ('size-cells', '!= 1u32.to_be_bytes()', '== [0xff; 4]', 'reject_wrong_cell_counts'),
@@ -51,7 +71,7 @@ MUTANTS = [
     ('stop-draining', '*card_pid = None;', '*card_pid = None; return true;',
      'card_exit_preserves_compositor_supervision'),
     ('forget-failure', 'i64::from(card_required)', '0', 'card_exit_preserves_compositor_supervision'),
-    ('false-alarm', 'if code == Some(0) {', 'if false {', 'card_alone_stays_and_never_restarts'),
+    ('false-alarm', 'if code == Some(0) {', 'if false {', 'headless_card_stays_and_never_restarts'),
 ]
 
 
@@ -70,15 +90,46 @@ def main(work, mutants):
     broker = (WARDEN / 'lib.rs').read_text()
     def extract(name, indent=''):
         start = broker.index('\n' + indent + 'fn ' + name + '(')
-        closing = '\n' + indent + '}'
+        closing = '\n' + ('    ' if indent == '    ' else '') + '}'
         return broker[start:broker.index(closing, start) + len(closing)]
 
-    functions = [extract(name) for name in ('finish_bind', 'start_card', 'stop_card', 'spawn_driver', 'keep', 'reap')]
+    # Compile both real entry functions as distinct modules, leaving off
+    # crate attributes and the C ABI off so assertions inside the host
+    # doubles unwind into the test runner instead of aborting the process.
+    def entry(module, path):
+        text = path.read_text()
+        body = 'pub ' + text[text.index('fn rs_main('):]
+        return 'mod ' + module + ' { use crate as warden; ' + body + '\n}'
+
+    functions = [
+        entry('installed', WARDEN / 'main.rs'),
+        entry('emulator', WARDEN.parent / 'examples/qemu-card.rs').replace(
+            'libthyla_rs::t_putstr', 'crate::libthyla_rs::t_putstr'),
+        broker[broker.index('const BUILTIN_MANIFESTS:'):broker.index('/// A card is required storage.')],
+        extract('run', 'pub '),
+    ]
+    functions += [extract(name) for name in (
+        'finish_bind', 'start_card', 'start_required', 'require_shutdown', 'keeper_alive',
+        'stop_required', 'spawn_driver', 'keep', 'reap')]
     # Use Warden's own classification of a compositor exit and its real
     # restart budget. Only the new process and passage of time are simulated.
     driver = (USR / 'lib/libdriver/src/driver.rs').read_text()
+    # Check what actually crosses the spawn boundary. An omitted allowance
+    # inherits the broker's broad one. An explicit empty allowance does not.
+    abi = (USR / 'lib/libthyla-rs/src/lib.rs').read_text()
+    functions.append(abi[abi.index('pub const T_ALLOWANCE_MMIO_MAX:'):
+                         abi.index('\n}', abi.index('impl TAllowanceDesc {')) + 2])
+    functions.append(driver[driver.index('pub fn to_allowance('):
+                            driver.index('\n}', driver.index('pub fn to_allowance(')) + 2])
+    flags = ('T_CAP_HW_CREATE', 'T_CAP_CSPRNG_READ', 'T_CAP_POWER', 'T_CAP_TCB_DIAL',
+             'T_SPAWN_PERM_MAY_POST_SERVICE', 'T_SPAWN_PERM_SEAT_SERVICE', 'T_WAIT_WNOHANG', 'T_WAIT_PACKED')
+    functions.extend(next(line for line in abi.splitlines() if line.startswith(f'pub const {key}:'))
+                     for key in flags)
+    functions.extend(line for line in abi.splitlines() if line.startswith('#[inline(always)] pub fn t_wait_'))
     functions.append(next(line for line in driver.splitlines() if line.startswith('pub const EXIT_REFUSED:')))
-    functions += ['impl Kept {', *(extract(name, '    ') for name in ('name', 'exit', 'ended')), '}']
+    functions.append(broker[broker.index('struct Kept {'):broker.index('fn now_ms()')])
+    functions += ['impl Kept {', *(extract(name, '    ') for name in
+                                     ('new', 'begin', 'name', 'exit', 'ended')), '}']
     sources = {'broker.rs': '\n'.join(functions), 'card.rs': (WARDEN / 'card.rs').read_text()}
     (work / 'test.rs').write_bytes((TOOLS / 'host-tests/warden-card.rs').read_bytes())
     tree(work / 'hw')

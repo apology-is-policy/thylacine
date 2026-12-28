@@ -25,6 +25,39 @@ driver "cardfs" {
 }
 "#;
 
+// This is an internal service identity, never a match in the discovery
+// database. Only a selected card boot without a live power key can use it.
+// The empty allowance confines it to a leaf even without CAP_HW_CREATE.
+pub const SHUTDOWN: &str = "thylacine,shutdown";
+const KEEPER: &str = r#"
+driver "power-key" {
+    abi = 1
+    binds = ["thylacine,shutdown"]
+    needs {
+        mmio = "none"
+        irq = "none"
+        dma = "none"
+    }
+    serves = "none"
+    lifecycle = persistent
+    restart = always
+    caps = ["power", "tcb-dial"]
+}
+"#;
+
+pub fn shutdown() -> Result<(Manifest, BoundResources)> {
+    let m = Manifest::parse(KEEPER).map_err(|_| "bad shutdown manifest")?;
+    let node = DeviceNode::from_compatible(
+        "card shutdown",
+        NodeResources {
+            compatible: vec![SHUTDOWN.into()],
+            ..NodeResources::default()
+        },
+    );
+    let grant = resolve(&m, &node, 0).map_err(|_| "cannot resolve shutdown grant")?;
+    Ok((m, grant))
+}
+
 pub type Result<T> = core::result::Result<T, &'static str>;
 
 // Only bootargs can contain a long command line unrelated to storage.
