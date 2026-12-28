@@ -67,7 +67,7 @@ hazards: [haz-budget-stored-not-derived]
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md", "docs/BEACON.md", "docs/KAUA-TERM.md", "docs/HALCYON-INSTRUMENT.md"]
 created: 2026-09-05
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 ## The session re-attaches after a compositor restart (December 15, votes M99 and M100, M86 d2)
 
@@ -1189,6 +1189,12 @@ in a tile. A bridged aside line is the passage's paragraph break. The rejected
 alternative absorbed the blank rows into the item. That removed history rows
 after the fact, and `Sel::rebase` maps a history anchor by the front drops, so
 an anchor on an absorbed row would have landed on the wrong row.
+
+A `rule` frame stands above the first line written after it, so in a tile it stays
+open until a changed cell carries its serial or a later one. A blank does not
+count: a shell on a terminal writes a row of them before its prompt
+([[sub-utopia-interactive]]) and erases them again, and a rule at the end of a
+command's output has to outlive that to stand above the prompt.
 
 `layout_block_media` opens an aside's frame with a `pre`'s top margin, collapsed
 with the pending bottom (after a prompt, the prompt's own gap), then the hairline
