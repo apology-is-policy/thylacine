@@ -131,7 +131,7 @@ closed on both). See [[sub-warden]] for the name→bit resolution and the I-2 ch
 
 ### Which standing drivers are kept
 
-`serves = "none"` says that the driver posts no service. Two questions are asked of a manifest
+`serves = "none"` says that the driver posts no service. `SHUTDOWN_KEEPER` is a name under which the warden itself starts a driver, for no device and with an empty grant ([[sub-shutdown]]). Two questions are asked of a manifest
 in one place each: `serves_a_name`, by which the warden gives the right to post, and `is_kept`:
 persistent, a restart policy other than `never`, and either no name or `clients = reopen`. That
 word (`reopen`; the default is `lost`) says that whoever mounted the name opens it again. Any

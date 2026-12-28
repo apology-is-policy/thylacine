@@ -66,12 +66,18 @@ Whoever makes the machine says the slots in two words on the kernel's command li
 missing that is the system's, so beside a system disk joey starts nothing without both words. joey reads it from `/hw/chosen/bootargs`. The other way was to ask each disk for its id, which takes a driver
 for each of them first.
 
+On a board both disks are partitions of one card, `thylacine.system-disk=card/2 thylacine.pool-disk=card/3`, and joey hands each server its
+partition as an open file (docs/BOARD-STORAGE-DESIGN.md 3 and 4).
+
 The ramfs has a file `/bin/system-disk.version` with the text of that disk's `/thylacine-version`: a sentence, the commit, and a number
 drawn for that bake. joey compares the two before anything of the disk is bound. The three things of one version, kernel, ramfs and
 system disk, belong together, and the app keeps them in one directory. A mismatch is a mistake of whoever made the machine, and it is said in one
 line and ends the start:
 
-    joey: the system's disk is of another build than this kernel's files FAILED
+    joey: the system's disk: it is of another build than this kernel's files FAILED
+
+The system's server is started first, and the pool's when the two texts have been compared: a server writes to its pool as soon as it
+has it, and beside a wrong system disk the pool may be somebody else's.
 
 A ramfs without that file has no system disk, and everything is in the pool, as today. That is how a Pi's image and an older
 pool go on, and how this can land in steps.
