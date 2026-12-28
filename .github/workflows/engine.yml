@@ -63,6 +63,11 @@ jobs:
           r=0; s=$(date +%s); timeout 270m ninja -C /home/runner/b -j4 -k 0 PagePaint > "$RUNNER_TEMP/build.out" 2>&1 || r=$?
           echo "STEP PagePaint rc $r $(( $(date +%s) - s ))s: $(tail -n 1 "$RUNNER_TEMP/build.out" | cut -c1-140)" | tee -a "$RUNNER_TEMP/steps"; ccache -c; ccache -sv | head -n 40
           python3 .b5/errs.py "$RUNNER_TEMP/build.out"
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: /home/runner/.cache/ccache
+          key: ccn-${{ github.run_id }}
       - name: the page
         run: |
           cp .b5/going.html .b5/files.html .b5/confinetest.sh .b5/page.html .b5/loop.html .b5/reach.html .b5/look.py .b5/keep.html .b5/keepworker.js .b5/hold.html .b5/sites.html .b5/keepserve.py .b5/keeptest.sh .b5/run.sh .b5/storetest.cpp .b5/storetest.sh "$RUNNER_TEMP/"; cd "$RUNNER_TEMP"; b=$(find /home/runner/b -name pagepaint -type f -perm -u+x | head -n 1); ls -la "$b"
