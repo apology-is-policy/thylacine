@@ -48,6 +48,15 @@ use vt::{Palette, ATTR_ITALIC, ATTR_REVERSE, ATTR_UNDERLINE};
 /// that a click inverts through (`Tile::live_laid`).
 type LiveLaid = (LaidBlock, Vec<(usize, usize, usize)>, i32);
 
+/// The top edge of a view that is scrolled up: `below` px under the top of a
+/// frozen block, or of the whole content; and the offset it was painted with.
+#[derive(Clone, Copy)]
+struct Held {
+    block: Option<u64>,
+    below: i32,
+    scroll_up: i32,
+}
+
 pub struct Tile {
     pub grid: Grid,
     pub media: crate::inlinecache::InlineCache,
@@ -103,6 +112,8 @@ pub struct Tile {
     /// the badge line -- a height cached before it would misplace every block
     /// below. Any new post-freeze mutation must join this key.
     heights: VecDeque<(u64, Option<i64>, i32)>,
+    /// Where a view that is scrolled up stood when it was last painted.
+    held: Option<Held>,
     heights_width: i32,
     /// H-4d: the last render's block placement -- (block id, or u64::MAX for
     /// the open block; screen y; height) for EVERY block, in transcript
@@ -185,6 +196,7 @@ impl Tile {
             resize_acked: false,
             screen_pending: false,
             heights: VecDeque::new(),
+            held: None,
             heights_width: 0,
             frame: Vec::new(),
             spans: SpanMap::new(),
@@ -395,9 +407,10 @@ impl Tile {
                 // or past the rule's) is the line the rule precedes: the
                 // episode ends here, not at an op (transcript::end_rule). A
                 // scroll re-reports older cells with their OLD serials, so
-                // it does not end it; a bare newline changes no cell.
+                // it does not end it; a bare newline changes no cell; and
+                // blanks are no line (a prompt begins with a row of them).
                 if let Some(rule) = self.scrollback.rule_open() {
-                    if changed.iter().any(|(_, _, c)| c.span >= rule && c.span != 0) {
+                    if changed.iter().any(|(_, _, c)| c.span >= rule && c.span != 0 && c.ch != ' ') {
                         self.scrollback.end_rule();
                     }
                 }
@@ -869,6 +882,33 @@ impl Tile {
         self.lane_passes = passes;
         let live_cols = self.grid.dims().0;
 
+        // A reader in the history stays where they are (HALCYON-INSTRUMENT
+        // 7.7): what was said since the last paint is below the view, and what
+        // was moved since then is moved from there. A block that has left
+        // the history takes the view to its oldest row.
+        if let Some(was) = self.held.take().filter(|_| mark.is_none() && *scroll_up > 0) {
+            let above = match was.block {
+                None => Some(0),
+                Some(id) => {
+                    let mut rel = sheet.pad_top;
+                    let mut at = None;
+                    for (i, &(b, _, hgt)) in self.heights.iter().enumerate() {
+                        if b == id {
+                            at = Some(rel);
+                            break;
+                        }
+                        rel += hgt + gap_after(i, hgt);
+                    }
+                    at
+                }
+            };
+            *scroll_up = match above {
+                Some(rel) => (content_h - viewh - (rel + was.below))
+                    .saturating_add(scroll_up.saturating_sub(was.scroll_up)),
+                None => i32::MAX,
+            };
+        }
+
         // The mark's row drags the view: locate its content-relative span
         // (a frozen block's from the cached heights; the open block's is
         // laid already) and adjust scroll_up so it is visible.
@@ -953,6 +993,17 @@ impl Tile {
             paint_bands(cart, &open_lb, y, w, sheet, bands, u64::MAX, mark);
             render_block(cart, &open_lb, y, gs);
             paint_run(cart, &open_lb, y, sheet, m);
+        }
+        // The history's blocks keep their height; what follows them grows and
+        // is cut into blocks. So the view is held to the last block that
+        // begins at or above its top edge, or to the first row of all.
+        if su > 0 && mark.is_none() {
+            let at = self.frame[..self.frame.len() - 1].iter().rev().find(|f| f.1 <= top);
+            self.held = Some(Held {
+                block: at.map(|f| f.0),
+                below: top - at.map_or(y0, |f| f.1),
+                scroll_up: su,
+            });
         }
         y += open_lb.height + tail_gap;
         // `y` is now the grid tail's screen-y (== y0 + total + tail_gap). H-4d: the
@@ -2379,6 +2430,77 @@ mod tests {
         assert!(t.pinned, "and the view stays pinned");
     }
 
+    /// What ut writes round a command in a tile of 20 columns: the line, what
+    /// the command said in its zone, a row's width of blanks, the exit, and the
+    /// next prompt, which erases from the row that it begins on.
+    fn seam_command(line: &str, said: &str) -> String {
+        let z = |b: &str| alloc::format!("\x1b]1936;v1;{b}\x1b\\");
+        alloc::format!(
+            "{line}\r\n{}{}{said}\x1b[m\x1b[?7h{}\r{}{}{}\r\x1b[J$ ",
+            z("/zone"),
+            z("zone;k=output"),
+            " ".repeat(20),
+            z("mark;k=exit;code=0"),
+            z("/zone"),
+            z("zone;k=prompt"),
+        )
+    }
+
+    /// A command's last line without a line break is a line of its output, with
+    /// nothing glued to it; one with a line break, a command that says nothing
+    /// and one that clears the screen leave no line behind that they did not
+    /// write.
+    #[test]
+    fn a_last_line_without_a_line_break_is_a_line_of_the_output() {
+        let long = "12345678901234567890ab";
+        for (said, want) in [
+            ("one", vec!["one"]),
+            ("one\r\ntwo", vec!["one", "two"]),
+            ("one\r\n", vec!["one"]),
+            ("", vec![]),
+            ("\x1b[H\x1b[2J\x1b[3J", vec![]),
+            ("\x1b[H\x1b[2J\x1b[3Jone", vec!["one"]),
+            (long, vec![long]),
+            (&long[..20], vec![&long[..20]]),
+        ] {
+            // From the top of the screen, and from its last row.
+            for above in ["", "a\r\nb\r\nc\r\n"] {
+                let mut v = vt::Vt::new(20, 4);
+                v.set_capture_events(true);
+                let mut p = kaua_term::Producer::new(&v);
+                let mut t = Tile::new(20, 4, libhalcyon::theme::daylight_palette());
+                seam_step(&mut t, &mut p, &mut v, above.as_bytes());
+                seam_step(&mut t, &mut p, &mut v, b"\x1b]1936;v1;zone;k=prompt\x1b\\\r\x1b[J$ ");
+                seam_step(&mut t, &mut p, &mut v, seam_command("cat f", said).as_bytes());
+                // Four commands that say nothing scroll all of it into the history.
+                for _ in 0..4 {
+                    seam_step(&mut t, &mut p, &mut v, seam_command(":", "").as_bytes());
+                }
+                // Every line of the history in its order, whichever block is
+                // open when its row leaves the screen, blanks and all.
+                let sb = &t.scrollback;
+                let lines: Vec<String> = sb
+                    .frozen_blocks()
+                    .iter()
+                    .chain(core::iter::once(sb.open_block()))
+                    .flat_map(|b| b.items.iter())
+                    .map(|it| match it {
+                        Item::Line(l) => l.cells.iter().map(|c| c.ch).collect(),
+                        _ => String::from("not a line"),
+                    })
+                    .collect();
+                let at = lines
+                    .iter()
+                    .position(|l| l == "$ cat f")
+                    .unwrap_or_else(|| panic!("no prompt in {lines:?}"));
+                let rest = &lines[at + 1..];
+                let (out, after) = rest.split_at(want.len().min(rest.len()));
+                assert_eq!(out, want, "after {said:?} below {above:?}: {lines:?}");
+                assert!(!after.is_empty() && after.iter().all(|l| l == "$ :"), "{lines:?}");
+            }
+        }
+    }
+
     /// A fragment that scrolled off stops being continued when row 0 restarts;
     /// the next rows to leave, in the same chunk, must not glue to it.
     #[test]
@@ -2536,6 +2658,7 @@ mod tests {
             resize_acked: false,
             screen_pending: false,
             heights: VecDeque::new(),
+            held: None,
             heights_width: 0,
             frame: Vec::new(),
             spans: SpanMap::new(),
@@ -2563,6 +2686,93 @@ mod tests {
                 frame: b"\x1b]1936;v1;zone;k=output\x1b\\".to_vec(),
             }));
         }
+    }
+
+    #[test]
+    fn a_view_in_the_history_stands_while_more_is_said() {
+        let mut gs = GlyphSource::new_vendored(512);
+        let sheet = crate::layout::daylight_sheet(100);
+        let (cw, ch, _) = gs.mono_cell();
+        let (w, h) = ((20 * cw) as usize, (6 * ch) as usize);
+        let mut cart = Cartoon::new();
+        let mut t = history_tile(20, 4, 60);
+        push_history(&mut t, 40, 3, 'm');
+        let mut paint = |t: &mut Tile, su: &mut i32| {
+            t.render(&mut cart, w, h, &mut gs, &sheet, su, None);
+            let seen = t.frame.iter().find(|f| f.1 + f.2 > 0).unwrap();
+            (seen.0, seen.1)
+        };
+        // At the end the view follows what is said.
+        let mut su = 0;
+        let end = paint(&mut t, &mut su);
+        push_history(&mut t, 2, 3, 'n');
+        assert!(paint(&mut t, &mut su).0 > end.0 && su == 0, "the tail is followed");
+        // In the middle of a block it does not, wherever the lines land: in
+        // new blocks, in the open one, on the screen.
+        su = 10 * ch + 3;
+        let was = paint(&mut t, &mut su);
+        assert!(was.1 < 0, "premise: the view begins inside a block: {was:?}");
+        let mut before = su;
+        for step in 0..3 {
+            match step {
+                0 => push_history(&mut t, 3, 3, 'o'),
+                1 => t.apply(Record::ScrollOff {
+                    rows: vec![vec![cell('p')], vec![cell('p')]],
+                    wrapped: vec![false, false],
+                }),
+                _ => t.apply(Record::CellDiff {
+                    changed: vec![(0, 0, cell('q')), (3, 0, cell('q'))],
+                    cursor: (3, 1, true),
+                    wrapped: vec![],
+                    top_continues: false,
+                }),
+            }
+            assert_eq!(paint(&mut t, &mut su), was, "step {step}");
+            assert!(su > before, "step {step}: premise: something was said below");
+            before = su;
+        }
+        // A step of the wheel beside new lines is that step and no more.
+        push_history(&mut t, 1, 3, 'r');
+        su += 2;
+        assert_eq!(paint(&mut t, &mut su), (was.0, was.1 + 2));
+        // With its block gone the view is at the oldest row that is left.
+        push_history(&mut t, 80, 3, 's');
+        let oldest = t.scrollback.frozen_blocks()[0].id;
+        assert!(oldest > was.0, "premise: the block is gone");
+        assert_eq!(paint(&mut t, &mut su).0, oldest);
+        let top = su;
+        su = i32::MAX;
+        paint(&mut t, &mut su);
+        assert_eq!(su, top, "and no higher than that");
+        // Back at the end it follows again.
+        su = 0;
+        paint(&mut t, &mut su);
+        push_history(&mut t, 1, 3, 't');
+        paint(&mut t, &mut su);
+        assert_eq!(su, 0);
+    }
+
+    #[test]
+    fn a_view_above_the_first_block_cut_stands_too() {
+        // No zone was ever closed: the only block is the open one.
+        let mut gs = GlyphSource::new_vendored(512);
+        let sheet = crate::layout::daylight_sheet(100);
+        let (cw, ch, _) = gs.mono_cell();
+        let (w, h) = ((20 * cw) as usize, (4 * ch) as usize);
+        let mut cart = Cartoon::new();
+        let mut t = history_tile(20, 4, 60);
+        let say = |t: &mut Tile, n: usize| {
+            t.apply(Record::ScrollOff { rows: vec![vec![cell('m')]; n], wrapped: vec![false; n] })
+        };
+        say(&mut t, 30);
+        assert!(t.scrollback.frozen_blocks().is_empty(), "premise");
+        let mut su = 5 * ch;
+        t.render(&mut cart, w, h, &mut gs, &sheet, &mut su, None);
+        let was = (t.frame[0], su);
+        say(&mut t, 7);
+        t.render(&mut cart, w, h, &mut gs, &sheet, &mut su, None);
+        assert_eq!(t.frame[0].1, was.0 .1, "the block begins where it did");
+        assert!(su > was.1);
     }
 
     /// The exact content height by the OLD method (every block laid out).
@@ -3384,6 +3594,37 @@ mod tests {
             Some(Item::Line(l)) => assert_eq!((l.cells.len(), l.episode), (1, 2)),
             other => panic!("the grid's row: {:?}", other.map(|_| ())),
         }
+    }
+
+    /// A rule that ends what a command says stands above the prompt: the blanks
+    /// between the two are no line.
+    #[test]
+    fn a_rule_at_the_end_of_the_output_outlives_the_blanks_before_the_prompt() {
+        let mut v = vt::Vt::new(20, 4);
+        v.set_capture_events(true);
+        let mut p = kaua_term::Producer::new(&v);
+        let mut t = Tile::new(20, 4, libhalcyon::theme::daylight_palette());
+        seam_step(&mut t, &mut p, &mut v, b"\r\x1b[J$ ");
+        let said = seam_command("cat f", "text\r\n\x1b]1936;v1;rule\x1b\\");
+        seam_step(&mut t, &mut p, &mut v, said.as_bytes());
+        let (lb, _) = t.scrollback.live_block(
+            t.grid.cells(),
+            20,
+            t.grid.content_rows(),
+            t.grid.wrapped(),
+            &t.spans,
+            false,
+        );
+        let shape: Vec<String> = lb
+            .items
+            .iter()
+            .map(|it| match it {
+                Item::Line(l) => l.cells.iter().map(|c| c.ch).collect(),
+                Item::Rule => String::from("---"),
+                _ => String::from("?"),
+            })
+            .collect();
+        assert_eq!(shape, ["$ cat f", "text", "---", "$ "]);
     }
 
     /// The `la` shape: a `pre` box on the live grid with an obj path per

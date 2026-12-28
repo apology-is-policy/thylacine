@@ -234,6 +234,12 @@ pub struct Menu {
     pub refv: String,
     pub items: Vec<MenuItem>,
     pub sel: usize,
+    /// The first item in view when the list was last painted (`item_window`).
+    pub top: usize,
+    /// The item that the menu opened on under the pointer, if any: the second
+    /// press of a double click would choose it, so the pointer has no effect
+    /// there before it has been elsewhere.
+    pub held: Option<usize>,
 }
 
 /// Build the menu for an obj from the verb table. A ref that cannot be
@@ -253,6 +259,8 @@ pub fn build_menu(rules: &[Rule], ty: &str, refv: &str) -> Menu {
         refv: String::from(refv),
         items,
         sel: 0,
+        top: 0,
+        held: None,
     }
 }
 
@@ -288,6 +296,8 @@ pub fn tile_menu(id: u32, name: &str, count: u32, retained: bool) -> Menu {
         refv: String::from(name),
         items,
         sel,
+        top: 0,
+        held: None,
     }
 }
 
@@ -318,6 +328,8 @@ pub fn workspace_menu(numbers: &[u8], active: u8) -> Menu {
         refv: String::new(),
         sel: (active as usize).min(items.len() - 1),
         items,
+        top: 0,
+        held: None,
     }
 }
 
@@ -365,6 +377,31 @@ impl Menu {
                 .saturating_add(delta.unsigned_abs() as usize)
                 .min(last)
         };
+    }
+
+    /// The pointer is over item `i` (`item_at`), or over none: an enabled one
+    /// is selected (14.2). True when that changed the selection.
+    pub fn hover(&mut self, i: Option<usize>) -> bool {
+        if self.held.is_some() && self.held == i {
+            return false;
+        }
+        self.held = None;
+        match i {
+            Some(i) if i != self.sel && self.items.get(i).is_some_and(|it| it.enabled) => {
+                self.sel = i;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The primary button went down over item `i`: that item's action, unless
+    /// it is disabled or held.
+    pub fn press(&mut self, i: Option<usize>) -> Option<Action> {
+        let i = i.filter(|_| self.held != i)?;
+        self.items.get(i).filter(|it| it.enabled)?;
+        self.sel = i;
+        self.key(MenuKey::Enter)
     }
 
     /// Apply a key: Up/Down move the selection (clamped), skipping
@@ -425,6 +462,8 @@ impl Menu {
 pub const MENU_PAD_X: i32 = 8;
 pub const MENU_PAD_Y: i32 = 4;
 pub const MENU_MAX_W: i32 = 640;
+/// 14.2: between an object and the menu above it.
+const MENU_GAP: i32 = 4;
 const ROW_PAD: i32 = 4;
 const NO_VERBS: &str = "no verbs";
 
@@ -514,7 +553,8 @@ pub fn menu_size(m: &Menu, sheet: &Sheet, gs: &mut GlyphSource, max_h: u32) -> (
 }
 
 /// How many item rows fit under the title row and its rule in `h`, and the
-/// first item shown so the selection stays inside them.
+/// first item shown: the one shown last time, moved only as far as the
+/// selection needs, so that the list stands still under the pointer.
 pub fn item_window(m: &Menu, h: u32, sheet: &Sheet, gs: &GlyphSource) -> (usize, usize) {
     let rh = row_h(gs, sheet).max(1);
     let pad_y = if sheet.profile == libhalcyon::instrument::Profile::Instrument {
@@ -523,8 +563,58 @@ pub fn item_window(m: &Menu, h: u32, sheet: &Sheet, gs: &GlyphSource) -> (usize,
         sheet.ipx(MENU_PAD_Y)
     };
     let fit = ((h as i32 - 2 * pad_y - sheet.hairline - title_h(gs, sheet)) / rh).max(1) as usize;
-    let first = if m.sel >= fit { m.sel + 1 - fit } else { 0 };
+    let last = m.items.len().saturating_sub(fit);
+    let first = m.top.min(last).min(m.sel).max((m.sel + 1).saturating_sub(fit));
     (first, fit)
+}
+
+/// The item rows in view: each item and the top of its row, below the rule
+/// that separates it. The painters draw from it and the pointer is looked up
+/// in it.
+fn item_rows(m: &Menu, h: u32, sheet: &Sheet, gs: &GlyphSource) -> Vec<(usize, i32)> {
+    let pad = if sheet.profile == libhalcyon::instrument::Profile::Instrument {
+        INST_PAD
+    } else {
+        MENU_PAD_Y
+    };
+    let mut y = sheet.ipx(pad) + title_h(gs, sheet) + sheet.hairline;
+    let (first, fit) = item_window(m, h, sheet, gs);
+    let mut out = Vec::new();
+    for (i, it) in m.items.iter().enumerate().skip(first).take(fit) {
+        if it.separator_before && i > first {
+            y += sep_h(sheet);
+        }
+        out.push((i, y));
+        y += row_h(gs, sheet);
+    }
+    out
+}
+
+/// The item whose row is at (x, y) of the w x h surface.
+pub fn item_at(m: &Menu, x: i32, y: i32, w: u32, h: u32, sheet: &Sheet, gs: &GlyphSource) -> Option<usize> {
+    let side = if sheet.profile == libhalcyon::instrument::Profile::Instrument {
+        sheet.ipx(INST_PAD)
+    } else {
+        sheet.hairline
+    };
+    if x < side || x >= w as i32 - side || y >= h as i32 - sheet.hairline {
+        return None;
+    }
+    let rh = row_h(gs, sheet);
+    let rows = item_rows(m, h, sheet, gs);
+    rows.into_iter().find(|&(_, top)| (top..top + rh).contains(&y)).map(|(i, _)| i)
+}
+
+/// The top of a menu `h` tall that was asked for at `y`, for an object whose
+/// top is `obj_y`: there when it fits, else above the object (14.2). Pushed up
+/// from the display's end it would cover the pointer that opened it. Where
+/// neither fits it is left to the compositor, which does push it up.
+pub fn place_y(y: u32, h: u32, obj_y: u32, display_h: u32, sheet: &Sheet) -> u32 {
+    if y.saturating_add(h) <= display_h {
+        return y;
+    }
+    let gap = sheet.ipx(MENU_GAP).max(0) as u32;
+    obj_y.checked_sub(h.saturating_add(gap)).unwrap_or(y)
 }
 
 /// 14.2: the Instrument menu's surface size -- the widest of the title and
@@ -671,8 +761,8 @@ pub fn menu_list(m: &Menu, w: u32, h: u32, sheet: &Sheet, gs: &mut GlyphSource) 
         );
         return cart;
     }
-    let (first, fit) = item_window(m, h, sheet, gs);
-    for (i, it) in m.items.iter().enumerate().skip(first).take(fit) {
+    for (i, y) in item_rows(m, h, sheet, gs) {
+        let it = &m.items[i];
         if i == m.sel {
             cart.ops.push(Op::Rect {
                 x: hair,
@@ -695,7 +785,6 @@ pub fn menu_list(m: &Menu, w: u32, h: u32, sheet: &Sheet, gs: &mut GlyphSource) 
             ink,
             &it.label,
         );
-        y += rh;
     }
     cart
 }
@@ -780,19 +869,20 @@ fn menu_list_inst(m: &Menu, w: u32, h: u32, sheet: &Sheet, gs: &mut GlyphSource)
         }
         return cart;
     }
-    let (first, fit) = item_window(m, h, sheet, gs);
-    for (idx, it) in m.items.iter().enumerate().skip(first).take(fit) {
+    let rows = item_rows(m, h, sheet, gs);
+    let first = rows.first().map_or(0, |r| r.0);
+    for (idx, y) in rows {
+        let it = &m.items[idx];
         if it.separator_before && idx > first {
             let margin = sheet.ipx(INST_SEP_MARGIN);
             let inset = sheet.ipx(INST_SEP_INSET);
             cart.ops.push(Op::Rect {
                 x: pad + inset,
-                y: y + margin,
+                y: y - sep_h(sheet) + margin,
                 w: (wi - 2 * pad - 2 * inset).max(0) as u32,
                 h: hu,
                 color: i.separator,
             });
-            y += sep_h(sheet);
         }
         if idx == m.sel && it.enabled {
             cart.ops.push(Op::Rect {
@@ -816,7 +906,6 @@ fn menu_list_inst(m: &Menu, w: u32, h: u32, sheet: &Sheet, gs: &mut GlyphSource)
             let ink = if it.enabled { i.text } else { i.dim };
             cart.push_glyphs(gen, pad + pad_x, base, ink, &refs);
         }
-        y += rh;
     }
     cart
 }
@@ -1228,5 +1317,109 @@ mod tests {
         assert!(matches!(lc.ops[0], Op::Clear { color } if color == ls.theme.raised), "the legacy ground");
         let (lw, lh) = menu_size(&m, &ls, &mut gs, 900);
         assert!(lw < 224 || lh < 154, "the legacy size is the legacy size");
+    }
+
+    fn instrument() -> Sheet {
+        crate::layout::sheet_for(
+            &libhalcyon::instrument::Bundle::builtin(libhalcyon::instrument::Profile::Instrument),
+            100,
+            crate::layout::TEST_DISPLAY_W,
+        )
+    }
+
+    /// The rows of the surface where the pointer finds item `i`.
+    fn found(m: &Menu, i: usize, w: u32, h: u32, s: &Sheet, gs: &GlyphSource) -> Vec<i32> {
+        (-5..h as i32 + 5).filter(|&y| item_at(m, w as i32 / 2, y, w, h, s, gs) == Some(i)).collect()
+    }
+
+    #[test]
+    fn the_pointer_finds_an_item_where_it_is_painted() {
+        for (s, band, side) in [(sheet(), 0xFFCE_C4B6u32, 1), (instrument(), 0xFF19_1C1D, 4)] {
+            let mut gs = GlyphSource::new_vendored(64);
+            // Two rows apart by a separator, and a list with more than fits.
+            let mut apart = tile_menu(7, "ut", 3, true);
+            apart.items[2].enabled = true;
+            apart.items[3].enabled = true;
+            let many = workspace_menu(&[1, 2, 3, 4, 5, 6, 7, 8, 9], 0);
+            for (mut m, cap) in [(apart, 900), (many, 150)] {
+                let (w, h) = menu_size(&m, &s, &mut gs, cap);
+                let mut seen = 0;
+                for i in 0..m.items.len() {
+                    m.sel = i;
+                    m.top = item_window(&m, h, &s, &gs).0;
+                    let c = menu_list(&m, w, h, &s, &mut gs);
+                    let painted: Vec<(i32, i32)> = c
+                        .ops
+                        .iter()
+                        .filter_map(|o| match *o {
+                            Op::Rect { y, h, color, .. } if color == band => Some((y, y + h as i32)),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(painted.len(), 1, "premise: one band");
+                    let want: Vec<i32> = (painted[0].0..painted[0].1).collect();
+                    assert_eq!(found(&m, i, w, h, &s, &gs), want, "item {i} of {}", m.ty);
+                    seen += 1;
+                    let y = want[0] + 1;
+                    for (x, hit) in [(side - 1, None), (side, Some(i)), (w as i32 - side - 1, Some(i)), (w as i32 - side, None)] {
+                        assert_eq!(item_at(&m, x, y, w, h, &s, &gs), hit, "x {x}");
+                    }
+                }
+                assert_eq!(seen, m.items.len());
+            }
+        }
+    }
+
+    #[test]
+    fn the_pointer_selects_and_its_press_chooses() {
+        let mut m = tile_menu(7, "ut", 3, true);
+        assert_eq!((m.hover(Some(1)), m.sel), (true, 1));
+        assert!(!m.hover(Some(1)), "no news, no repaint");
+        assert!(!m.hover(None) && m.sel == 1, "beside the rows nothing changes");
+        assert!(!m.hover(Some(2)) && m.sel == 1, "a disabled item is not selected");
+        assert_eq!((m.press(Some(2)), m.press(None), m.press(Some(9)), m.sel), (None, None, None, 1));
+        // The item under the pointer, whichever the keyboard had selected.
+        assert_eq!(m.press(Some(0)), Some(Action::Internal(String::from("tile restart 7"))));
+    }
+
+    #[test]
+    fn a_list_stands_still_under_the_pointer() {
+        let (s, mut gs) = (instrument(), GlyphSource::new_vendored(64));
+        let mut m = workspace_menu(&[1, 2, 3, 4, 5, 6, 7, 8, 9], 8);
+        let (w, h) = menu_size(&m, &s, &mut gs, 150);
+        m.top = item_window(&m, h, &s, &gs).0;
+        let (top, fit) = item_window(&m, h, &s, &gs);
+        assert!(top > 0 && fit > 1, "premise: the list is scrolled to its end");
+        let y = found(&m, top, w, h, &s, &gs)[0];
+        assert!(m.hover(item_at(&m, 50, y, w, h, &s, &gs)));
+        assert_eq!((m.sel, item_window(&m, h, &s, &gs).0), (top, top));
+        assert_eq!(item_at(&m, 50, y, w, h, &s, &gs), Some(top), "the same item is there");
+        m.key(MenuKey::Up);
+        assert_eq!(item_window(&m, h, &s, &gs).0, top - 1, "the keyboard scrolls it by one");
+    }
+
+    #[test]
+    fn an_item_that_opened_under_the_pointer_waits_for_it_to_leave() {
+        let mut m = tile_menu(7, "ut", 3, true);
+        m.held = Some(1);
+        assert_eq!(m.press(Some(1)), None, "the second press of a double click");
+        assert!(!m.hover(Some(1)) && m.sel == 0);
+        assert_eq!(m.press(Some(1)), None, "nor after a tremor of the hand");
+        assert!(!m.hover(None));
+        assert!(m.hover(Some(1)));
+        assert_eq!(m.press(Some(1)), Some(Action::Internal(String::from("tile close 7"))));
+        // Another item is free at once.
+        m.held = Some(1);
+        assert_eq!(m.press(Some(0)), Some(Action::Internal(String::from("tile restart 7"))));
+    }
+
+    #[test]
+    fn a_menu_that_does_not_fit_below_goes_above_its_object() {
+        let s = sheet();
+        assert_eq!(place_y(700, 100, 690, 800, &s), 700, "just fits");
+        assert_eq!(place_y(701, 100, 690, 800, &s), 690 - 4 - 100);
+        assert_eq!(place_y(701, 100, 104, 800, &s), 0);
+        assert_eq!(place_y(701, 100, 103, 800, &s), 701, "no room above either: the compositor's");
+        assert_eq!(place_y(5, 100, 0, u32::MAX, &s), 5, "a display of unknown size");
     }
 }

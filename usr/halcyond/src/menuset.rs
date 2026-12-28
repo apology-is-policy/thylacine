@@ -21,7 +21,7 @@ use alloc::string::String;
 use halcyond::dialog::{self, Dialog};
 use halcyond::help::{self, Help};
 use halcyond::layout::Sheet;
-use halcyond::menu::{menu_key, menu_list, menu_size, Action, Menu};
+use halcyond::menu::{item_at, item_window, menu_key, menu_list, menu_size, place_y, Action, Menu};
 use halcyond::picker::{self, Picker};
 use halcyond::raster::GlyphSource;
 use libhalcyon::fund::Leaves;
@@ -117,15 +117,20 @@ impl MenuSet {
     /// (said once here) when the compositor refuses.
     pub fn open(
         &mut self,
-        model: Menu,
+        mut model: Menu,
         x: u32,
         y: u32,
         run: (u32, u32, u32, u32),
         sheet: &Sheet,
         gs: &mut GlyphSource,
     ) -> bool {
-        let (_, dh) = display_dims(self.troot);
+        let (dw, dh) = display_dims(self.troot);
         let (w, h) = menu_size(&model, sheet, gs, dh);
+        let y = place_y(y, h, run.1, dh, sheet);
+        // Where the asked point is in the menu once the compositor has pushed
+        // it into the display.
+        let at = (x.saturating_sub(dw.saturating_sub(w)), y.saturating_sub(dh.saturating_sub(h)));
+        model.held = item_at(&model, at.0 as i32, at.1 as i32, w, h, sheet, gs);
         let desc = format!(
             "{} {} run at {} {} {} {}",
             model.ty, model.refv, run.0, run.1, run.2, run.3
@@ -222,7 +227,7 @@ impl MenuSet {
     }
 
     /// Service the menu surface's events (non-blocking): keys move / choose,
-    /// a pointer click chooses (picker / dialog), a CONFIGURE repaints, a
+    /// a pointer click chooses, a CONFIGURE repaints, a
     /// CLOSE or a dead stream means the compositor dismissed it.
     pub fn service(&mut self, sheet: &Sheet, gs: &mut GlyphSource) -> MenuEvent {
         let o = match self.open.as_mut() {
@@ -355,7 +360,10 @@ fn model_wheel(m: &mut Model, delta: i32, w: u32, h: u32, sheet: &Sheet, gs: &mu
 /// whether it changed (a repaint).
 fn model_hover(m: &mut Model, x: i32, y: i32, w: u32, h: u32, sheet: &Sheet, gs: &mut GlyphSource) -> bool {
     match m {
-        Model::Verbs(_) => false,
+        Model::Verbs(menu) => {
+            let i = item_at(menu, x, y, w, h, sheet, gs);
+            menu.hover(i)
+        }
         Model::Picker(p) => match picker::option_at(p, x, y, w, h, sheet) {
             Some(i) if p.sel != i => {
                 p.sel = i;
@@ -382,12 +390,14 @@ fn model_hover(m: &mut Model, x: i32, y: i32, w: u32, h: u32, sheet: &Sheet, gs:
     }
 }
 
-/// A primary press chooses on the picker (commit the option) and the dialog
-/// (activate the button); the verb menu is keyboard-driven (a click inside
-/// it is not an activation -- the compositor owns click-away).
+/// A primary press chooses: the verb menu's item, the picker's option, the
+/// dialog's button. (The compositor owns click-away.)
 fn model_click(m: &mut Model, x: i32, y: i32, w: u32, h: u32, sheet: &Sheet, gs: &mut GlyphSource) -> Option<MenuEvent> {
     match m {
-        Model::Verbs(_) => None,
+        Model::Verbs(menu) => {
+            let i = item_at(menu, x, y, w, h, sheet, gs);
+            menu.press(i).map(MenuEvent::Chosen)
+        }
         Model::Picker(p) => {
             let i = picker::option_at(p, x, y, w, h, sheet)?;
             p.sel = i;
@@ -409,8 +419,11 @@ fn paint(o: &mut Open, sheet: &Sheet, gs: &mut GlyphSource) {
     if w == 0 || h == 0 {
         return;
     }
-    let cart = match &o.model {
-        Model::Verbs(m) => menu_list(m, w, h, sheet, gs),
+    let cart = match &mut o.model {
+        Model::Verbs(m) => {
+            m.top = item_window(m, h, sheet, gs).0;
+            menu_list(m, w, h, sheet, gs)
+        }
         Model::Picker(p) => picker::picker_list(p, w, h, sheet, gs),
         Model::Dialog(d) => dialog::dialog_list(d, w, h, sheet, gs),
         Model::Help(hp) => help::help_list(hp, w, h, sheet, gs),

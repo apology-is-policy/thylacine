@@ -1,0 +1,267 @@
+#!/usr/bin/expect -f
+# A click in an object's menu chooses the command under the pointer. A double
+# click on the object chooses none: the menu never opens under the pointer.
+set ::env(THYLACINE_ACCEL) [expr {[info exists ::env(LS_CI_GFX_ACCEL)] ? $::env(LS_CI_GFX_ACCEL) : "hvf"}]
+set ::env(THYLACINE_SERIAL_SAK) 0
+set ::env(THYLACINE_GPU_RES) 1280x800
+set ::env(THYLACINE_SCALE) 100
+source [file join [file dirname [info script]] lib.exp]
+set repo $lc_repo
+set qmp [lc_qmp_sock]
+
+proc key {chord} {
+    global repo qmp
+    if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp -k $chord} e]} {
+        lc_fail $e
+    }
+    after 1500
+}
+proc login {which} {
+    lc_raw_send "michael\r" "login user ($which session)"
+    set got ""
+    lc_within 20 {
+        -re {(password: |aurora: CLOSE received; exiting)} {
+            set got $expect_out(1,string)
+        }
+        timeout {
+            lc_fail "no password prompt for the $which login: the console did not take the user name"
+        }
+        eof {
+            lc_fail "EOF before the $which login's password prompt"
+        }
+    }
+    if {$got ne "password: "} {
+        lc_fail "the console exited before the $which login's password prompt"
+    }
+    lc_raw_send "correct-horse-battery-staple-v1\r" "login password ($which session)"
+    set got ""
+    lc_within 60 {
+        -re {(login: session compositor \(halcyond\) spawned|Thylacine textual shell|aurora: CLOSE received; exiting)} {
+            set got $expect_out(1,string)
+        }
+        timeout {
+            lc_fail "no graphical session from the $which login"
+        }
+        eof {
+            lc_fail "EOF at the $which session's start"
+        }
+    }
+    if {$got eq "Thylacine textual shell"} {
+        # A lever the image lacks is a SKIP, never a FAIL.
+        puts "\nLS-CI SKIP: default (ut) image -- this scenario drives the session\
+ compositor. Bake with: THYLACINE_HALCYON_SESSION=1 THYLACINE_HALCYON_PROFILE=instrument tools/build.sh kernel --config ci"
+        lc_quit
+        exit 77
+    } elseif {$got ne "login: session compositor (halcyond) spawned"} {
+        lc_fail "the console exited during the $which login"
+    }
+    # The legacy bar shows no count of panes and says none when one is added:
+    # the line waited for below is the instrument profile's.
+    lc_within 60 {
+        -re {halcyond: theme [^\r\n]*; profile (\w+) \(} {
+            set got $expect_out(1,string)
+        }
+        timeout {
+            lc_fail "the $which session did not say its profile"
+        }
+        eof {
+            lc_fail "EOF before the $which session said its profile"
+        }
+    }
+    if {$got ne "instrument"} {
+        puts "\nLS-CI SKIP: the image's profile is $got -- this scenario reads the\
+ instrument bar. Bake with: THYLACINE_HALCYON_SESSION=1 THYLACINE_HALCYON_PROFILE=instrument tools/build.sh kernel --config ci"
+        lc_quit
+        exit 77
+    }
+    lc_within 60 {
+        -re {halcyond: status bar [^\r\n]*running false panes 2} {
+        }
+        -re {EXTINCTION:} {
+            lc_extinction_fail "the $which session"
+        }
+        timeout {
+            lc_fail "the $which session's welcome and shell did not become ready"
+        }
+        eof {
+            lc_fail "EOF before the $which session was ready"
+        }
+    }
+    lc_pass "the $which login started a session"
+}
+
+lc_boot
+set timeout $lc_boot_timeout
+expect {
+    -re {aurora: console up [^\r\n]*[\r\n]} {
+    }
+    -re {EXTINCTION:} {
+        lc_extinction_fail "boot"
+    }
+    timeout {
+        lc_fail "no aurora at boot"
+    }
+    eof {
+        lc_fail "EOF before aurora"
+    }
+}
+expect {
+    -ex "Thylacine login: " {
+    }
+    -re {EXTINCTION:} {
+        lc_extinction_fail "boot"
+    }
+    timeout {
+        lc_fail "no login prompt"
+    }
+    eof {
+        lc_fail "EOF before the login prompt"
+    }
+}
+set timeout 60
+
+login first
+after 1500
+proc typed {t} {
+    global repo qmp
+    if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp $t} e]} {
+        lc_fail $e
+    }
+}
+proc ptr {what} {
+    global repo qmp
+    if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp -p $what} e]} {
+        lc_fail $e
+    }
+    after 150
+}
+proc move {x y} {
+    ptr "abs [expr {min(32767, ((2*$x+1)*32767)/(2*1279))}] [expr {min(32767, ((2*$y+1)*32767)/(2*799))}]"
+    after 400
+}
+proc press {} {
+    ptr "btn left down"
+    ptr "btn left up"
+}
+# The compositor's placement and then halcyond's, as {x y w h ref rx ry rw rh}.
+proc placed {what} {
+    lc_within 30 {
+        -re {tapestryd: menu \d+ placed at (\d+),(\d+) (\d+)x(\d+)[\r\n]} {
+            set at [list $expect_out(1,string) $expect_out(2,string) $expect_out(3,string) $expect_out(4,string)]
+        }
+        -re {halcyond: tile \d+ click -> no run} {
+            lc_fail "$what: the click found no object"
+        }
+        -re {EXTINCTION:} {
+            lc_extinction_fail $what
+        }
+        timeout {
+            lc_fail "$what: no menu"
+        }
+        eof {
+            lc_fail "EOF: $what"
+        }
+    }
+    lc_within 30 {
+        -re {halcyond: menu \d+ placed at \d+ \d+ \(\d+x\d+\) for path (\S+) run at (\d+) (\d+) (\d+) (\d+)[\r\n]} {
+            return [concat $at [list $expect_out(1,string) $expect_out(2,string) $expect_out(3,string) $expect_out(4,string) $expect_out(5,string)]]
+        }
+        timeout {
+            lc_fail "$what: halcyond did not say its menu"
+        }
+        eof {
+            lc_fail "EOF: $what"
+        }
+    }
+}
+proc gone {why what} {
+    lc_within 30 {
+        -re "tapestryd: menu \\d+ dismissed \\($why\\)\[\\r\\n\]" {
+        }
+        -re {halcyond: menu ran: ([^\r\n]*)[\r\n]} {
+            lc_fail "$what: it ran $expect_out(1,string)"
+        }
+        timeout {
+            lc_fail "$what: the menu was not dismissed ($why)"
+        }
+        eof {
+            lc_fail "EOF: $what"
+        }
+    }
+}
+# One round with the object low or high in the tile: its place by the keyboard,
+# a double click, then the choice.
+proc round {command where} {
+    typed $command
+    after 2500
+    key esc
+    typed "b"
+    after 700
+    key ret
+    lassign [placed "$where: Enter on an object"] mx my mw mh ref rx ry rw rh
+    key esc
+    gone esc "$where: Escape"
+    typed "i"
+    after 900
+    move [expr {$rx + $rw / 2}] [expr {$ry + $rh / 2}]
+    set px [expr {$rx + $rw / 2}]
+    set py [expr {$ry + $rh / 2}]
+    press
+    press
+    lassign [placed "$where: a double click"] mx my mw mh again rx ry rw rh
+    if {$again ne $ref} {
+        lc_fail "$where: the click opened the menu of $again, the keyboard that of $ref"
+    }
+    if {$where eq "low"} {
+        if {$my + $mh + 4 != $ry} {
+            lc_fail "$where: the menu is at $my, $mh tall, and its object at $ry: want it above by 4"
+        }
+        # The second press is outside of the menu.
+        gone click-away "$where: a double click"
+        press
+        lassign [placed "$where: a click"] mx my mw mh again rx ry rw rh
+    } elseif {$my != $py || $mx > $px} {
+        lc_fail "$where: the menu is at $mx,$my and the pointer at $px,$py"
+    } else {
+        # The second press is on the menu's border, where no item is.
+        lc_within 2 {
+            -re {halcyond: menu ran: ([^\r\n]*)[\r\n]} {
+                lc_fail "$where: a double click ran $expect_out(1,string)"
+            }
+            timeout {
+            }
+        }
+    }
+    # stat, cd, edit, hexdump are the last four of the table; `stat` is chosen
+    # with the selection left on the first.
+    set n [expr {($mh - 33) / 28}]
+    if {$n < 8} {
+        lc_fail "$where: $n items in a menu of $mh rows"
+    }
+    move [expr {$mx + $mw / 2}] [expr {$my + 29 + 28 * ($n - 4) + 14}]
+    press
+    lc_within 30 {
+        -re {halcyond: menu ran: ([^\r\n]*)[\r\n]} {
+            set ran $expect_out(1,string)
+        }
+        -re {EXTINCTION:} {
+            lc_extinction_fail "$where: the choice"
+        }
+        timeout {
+            lc_fail "$where: a click on a command ran nothing"
+        }
+        eof {
+            lc_fail "EOF: $where: the choice"
+        }
+    }
+    if {$ran ne "stat -- '$ref'"} {
+        lc_fail "$where: the click on stat ran $ran for $ref"
+    }
+    lc_pass "$where: a double click runs nothing, a click on stat runs it on $ref"
+    after 1500
+}
+
+round "seq 1 80; ls /lib\n" low
+round "clear; ls /lib\n" high
+lc_pass "a click in an object's menu"
+lc_quit
