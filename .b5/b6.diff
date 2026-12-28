@@ -3662,10 +3662,10 @@ index 0000000..da19b64
 +#endif
 diff --git b/Source/WebKit/Shared/thylacine/SizeInMemory.h b/Source/WebKit/Shared/thylacine/SizeInMemory.h
 new file mode 100644
-index 0000000..b45040c
+index 0000000..cc9fec6
 --- /dev/null
 +++ b/Source/WebKit/Shared/thylacine/SizeInMemory.h
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,86 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -3693,12 +3693,10 @@ index 0000000..b45040c
 +
 +#pragma once
 +
-+#include "Encoder.h"
-+#include "MessageNames.h"
-+#include "WebCoreArgumentCoders.h"
 +#include <WebCore/DOMCacheEngine.h>
 +#include <WebCore/FetchOptions.h>
 +#include <WebCore/FormData.h>
++#include <WebCore/HTTPHeaderMap.h>
 +#include <WebCore/ResourceRequest.h>
 +#include <WebCore/ResourceResponse.h>
 +#include <WebCore/SharedBuffer.h>
@@ -3709,12 +3707,15 @@ index 0000000..b45040c
 +// What an entry takes beside its own bytes, whatever kind of store it is in.
 +static constexpr uint64_t costOfEntry = 256;
 +
-+// All that is said in words, however it is called. Short words take several times their length, and an address is kept more than once.
-+template<typename... Words> uint64_t sizeOfWords(const Words&... words)
++// The words of every header, counted whole: an uncommon one's name is the process's to choose, a common one's is the engine's.
++inline uint64_t sizeInMemory(const WebCore::HTTPHeaderMap& headers)
 +{
-+    IPC::Encoder encoder { IPC::MessageName::NetworkStorageManager_CacheStoragePutRecords, 0 };
-+    (encoder << ... << words);
-+    return 4 * static_cast<uint64_t>(encoder.span().size());
++    uint64_t result = 0;
++    for (auto& header : headers.commonHeaders())
++        result += costOfEntry / 4 + header.value.sizeInBytes();
++    for (auto& header : headers.uncommonHeaders())
++        result += costOfEntry / 4 + header.key.sizeInBytes() + header.value.sizeInBytes();
++    return result;
 +}
 +
 +inline uint64_t sizeInMemory(const WebCore::DOMCacheEngine::ResponseBody& body)
@@ -3738,9 +3739,16 @@ index 0000000..b45040c
 +    });
 +}
 +
-+inline uint64_t sizeInMemory(const WebCore::ResourceRequest& request, const WebCore::FetchOptions& options, const String& referrer, const WebCore::ResourceResponse::CrossThreadData& response, const WebCore::DOMCacheEngine::ResponseBody& body)
++inline uint64_t sizeInMemory(const WebCore::ResourceRequest& request, const WebCore::FetchOptions&, const String& referrer, const WebCore::ResourceResponse::CrossThreadData& response, const WebCore::DOMCacheEngine::ResponseBody& body)
 +{
-+    return sizeOfWords(request, options, referrer, response) + sizeInMemory(body);
++    // All that a record keeps in words, however it is called, beside its body: the address and headers it was asked by, the page that asked, and the answer's words.
++    return costOfEntry
++        + request.url().string().sizeInBytes() + sizeInMemory(request.httpHeaderFields())
++        + referrer.sizeInBytes()
++        + response.url.string().sizeInBytes() + response.mimeType.sizeInBytes() + response.textEncodingName.sizeInBytes()
++        + response.httpStatusText.sizeInBytes() + response.httpVersion.sizeInBytes() + response.proxyName.sizeInBytes()
++        + sizeInMemory(response.httpHeaderFields)
++        + sizeInMemory(body);
 +}
 +
 +} // namespace WebKit
