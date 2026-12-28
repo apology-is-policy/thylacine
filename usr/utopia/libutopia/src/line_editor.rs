@@ -631,6 +631,8 @@ enum Action {
 // State transitions:
 //   Ground -> ESC seen -> Escape
 //   Escape -> '[' seen -> Csi (CSI/CSI prefix; parse params + final)
+//   Escape -> 'O' seen -> Ss3 (F1 to F4, and arrows from some terminals)
+//   Ss3 -> any byte -> apply action or none, Ground
 //   Escape -> ESC -> Escape (restart: the first ESC is abandoned,
 //                             the second begins a fresh sequence -- the
 //                             VT rule, and why ESC ESC does not return
@@ -650,6 +652,7 @@ enum Action {
 enum ParserState {
     Ground,
     Escape,
+    Ss3,
     Csi {
         params: [u32; 4],
         param_count: u8,
@@ -976,6 +979,7 @@ impl LineEditor {
         let action = match self.parser {
             ParserState::Ground => self.parse_ground(byte),
             ParserState::Escape => self.parse_escape(byte),
+            ParserState::Ss3 => self.parse_ss3(byte),
             ParserState::Csi { .. } => self.parse_csi(byte),
             ParserState::Utf8 { .. } => self.parse_utf8(byte),
         };
@@ -1418,6 +1422,10 @@ impl LineEditor {
                 };
                 Action::Ignore
             }
+            b'O' => {
+                self.parser = ParserState::Ss3;
+                Action::Ignore
+            }
             0x1b => {
                 // ESC ESC -- restart the parser (the first ESC was
                 // abandoned; the second begins a fresh sequence).
@@ -1433,6 +1441,25 @@ impl LineEditor {
                 self.parser = ParserState::Ground;
                 Action::Ignore
             }
+        }
+    }
+
+    // ESC O <final>: the arrows, Home and End of a terminal in application mode,
+    // and F1 to F4, which mean nothing here and must not print their letter.
+    fn parse_ss3(&mut self, byte: u8) -> Action {
+        self.parser = ParserState::Ground;
+        match byte {
+            0x1b => {
+                self.parser = ParserState::Escape;
+                Action::Ignore
+            }
+            b'A' => Action::HistoryPrev,
+            b'B' => Action::HistoryNext,
+            b'C' => Action::CursorRight,
+            b'D' => Action::CursorLeft,
+            b'H' => Action::CursorHome,
+            b'F' => Action::CursorEnd,
+            _ => Action::Ignore,
         }
     }
 
@@ -2451,6 +2478,31 @@ mod tests {
         // CSI F = End.
         le.feed_bytes(b"\x1b[F");
         assert_eq!(le.cursor(), 5);
+    }
+
+    #[test]
+    fn a_key_without_a_meaning_prints_nothing() {
+        // F1 to F4, F5, F12, Shift+Tab, F5 with Shift, F1 with Ctrl.
+        for key in ["\x1bOP", "\x1bOQ", "\x1bOR", "\x1bOS", "\x1b[15~", "\x1b[24~", "\x1b[Z", "\x1b[15;2~", "\x1b[1;5P"] {
+            let mut le = LineEditor::new();
+            feed(&mut le, b"ab");
+            le.feed_bytes(key.as_bytes());
+            feed(&mut le, b"c");
+            assert_eq!(le.buffer(), "abc", "{key:?}");
+        }
+        // An arrow is one with a modifier too, and in application mode.
+        for left in ["\x1b[1;5D", "\x1b[1;2D", "\x1bOD"] {
+            let mut le = LineEditor::new();
+            feed(&mut le, b"ab");
+            le.feed_bytes(left.as_bytes());
+            feed(&mut le, b"c");
+            assert_eq!(le.buffer(), "acb", "{left:?}");
+        }
+        // A sequence that breaks off takes nothing of the next one.
+        let mut le = LineEditor::new();
+        feed(&mut le, b"ab");
+        le.feed_bytes(b"\x1bO\x1b[D");
+        assert_eq!(le.cursor(), 1);
     }
 
     #[test]

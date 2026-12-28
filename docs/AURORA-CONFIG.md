@@ -416,7 +416,8 @@ The config UI is a **native built-in overlay in the renderer**, NOT a spawnable
 client. For Aurora: **aurora draws it** — it already has the Cornucopia atlas +
 cell grid + `render_rows`, and it already RECEIVES F10 as a `TEV_KEY` and drops
 it (`main.rs::key_bytes` has no arm for code 68), so intercepting it is nearly
-free.
+free. (Since 2026-12-28 the function keys reach the console's program, through
+the table that a tile uses; F10 alone stays aurora's.)
 
 - **Trigger**: plain **F10** — aurora-local grab (aurora eats it from its own
   event stream when the console pane is focused; no global key-shadow, no

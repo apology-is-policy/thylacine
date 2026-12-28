@@ -5,6 +5,7 @@ title: "kaua-term — the crash-isolated per-tile terminal and its record stream
 parent: moc-userspace-shell-tui
 code:
   - usr/kaua-term/src/cmdline.rs
+  - usr/kaua-term/src/key.rs
   - usr/kaua-term/src/lib.rs
   - usr/kaua-term/src/wire.rs
   - usr/kaua-term/src/main.rs
@@ -186,6 +187,17 @@ shadow still holds the old geometry and a diff against it would address the new
 cells at the old pitch whenever the cell count is unchanged (round 3 F3:
 80x24 -> 96x20) — so a shrink's scrolled-off rows precede the resized screen's
 full diff in one emit, then `resized` resyncs the shadow.
+
+**One table says what a key is to a program (`key.rs`).** `map_key` turns the
+compositor's key event (evdev code, composed rune, modifiers) into a `KeyEvent`;
+`encode_key` makes the bytes. A rune holds its Shift and Ctrl already and keeps
+Alt only where a parser reads ESC before it as Alt. A key without a rune (the
+arrows, Home, End, the page keys, Insert, Delete, F1 to F12) carries all three,
+named in its own sequence; Shift+Tab is `BackTab`. halcyond sends the `KeyEvent`
+down to a tile's terminal, which knows DECCKM. The console renderers, halcyond's
+and [[sub-aurora]], write `key_bytes` to `/dev/consfeed`: the same bytes, with the
+cursor keys always in their normal form. Until 2026-12-28 there were three such
+tables, and none of them knew a function key.
 
 ## Data structures
 

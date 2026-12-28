@@ -18,7 +18,7 @@ hazards: []
 abis: []
 design: ["docs/AURORA.md", "docs/AURORA-CONFIG.md", "docs/HALCYON.md section 14.3"]
 created: 2026-08-04
-updated: 2026-12-25
+updated: 2026-12-28
 ---
 ## Compositor gone: the console re-attaches (December 15, M86 d)
 
@@ -86,7 +86,10 @@ design — the screen shows the *session*.
 
 Beyond the console it reports its cell grid as the window size, applies a
 persisted configuration at startup, and offers a settings overlay bound to
-one key.
+one key, F10. That key is aurora's own: no program on the console gets it, not
+its autorepeat either. What every other key is to a program says the table that
+a tile uses too (`kaua_term::key`, [[sub-kaua-term]]): F1 to F12, Shift+Tab and
+the modifiers of the arrows among them, since 2026-12-28.
 
 ## Mechanism
 

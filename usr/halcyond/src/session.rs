@@ -22,7 +22,8 @@ use alloc::string::String;
 use beacon::verbs::{parse as parse_verbs, Rule};
 use halcyond::chrome::{abbrev_home, body_of_placard, parse_leaves_all, parse_rect, tile_name};
 use halcyond::downq::DownQueue;
-use halcyond::input::{map_key, normal_key, Mode, NormalAct};
+use halcyond::input::{normal_key, Mode, NormalAct};
+use kaua_term::key::map_key;
 use halcyond::layout::{sheet_for, Sheet};
 use halcyond::menu::{
     build_menu, hit_run, obj_of, run_rect, runs_on_row, step_run_with, Action, Menu, ObjRun,

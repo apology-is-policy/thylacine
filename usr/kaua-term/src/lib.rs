@@ -24,6 +24,7 @@
 extern crate alloc;
 
 pub mod cmdline;
+pub mod key;
 pub mod wire;
 
 use alloc::string::String;
