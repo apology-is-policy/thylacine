@@ -12,6 +12,8 @@
 #include "../../arch/arm64/hwfeat.h"
 #include "../../arch/arm64/timer.h"
 #include <thylacine/dtb.h>
+#include <thylacine/irqfwd.h>
+#include <thylacine/sched.h>
 #include <thylacine/smp.h>
 #include <thylacine/types.h>
 
@@ -129,6 +131,59 @@ void test_gic_irq_barrier(void) {
 }
 
 #include "../../arch/arm64/gic_its.h"
+#include "../../arch/arm64/gic_msi.h"
+
+// Sixteen lines have one register of the distributor's. Two CPUs that each set a line of their own in
+// it, over and over, find their own as they have set it.
+#define TRIGGER_TURNS 4000u
+static struct { u32 line[2], wrong[2]; bool here, go, exited; } g_triggers;
+
+static bool trigger_sees(const bool *what) {
+    const u64 since = timer_now_ns();
+    while (!__atomic_load_n(what, __ATOMIC_ACQUIRE)) if (timer_now_ns() - since >= TEST_YIELD_BUDGET_NS) return false;
+    return true;
+}
+
+static void set_triggers(u32 me) {
+    const u32 line = g_triggers.line[me];
+    for (u32 i = 0; i < TRIGGER_TURNS; i++) {
+        const bool level = i % 2u != 0;         // the last one is what a line has that nobody uses
+        if (level) gic_set_spi_level_triggered(line);
+        else gic_set_spi_edge_triggered(line);
+        g_triggers.wrong[me] += gic_spi_is_level(line) != level;
+    }
+}
+
+static void trigger_peer(void *arg) {
+    (void)arg;
+    __atomic_store_n(&g_triggers.here, true, __ATOMIC_RELEASE);
+    if (trigger_sees(&g_triggers.go)) set_triggers(1);
+    test_kthread_park_terminal(&g_triggers.exited);
+}
+
+void test_gic_two_cpus_set_two_lines(void) {
+    if (!test_requires(smp_cpu_online_count() >= 2u, "thylacine.smp", 0, true, "one CPU is online")) return;
+    u32 found = 0;
+    for (u32 id = GIC_SPI_MIN; id <= gic_max_intid() && found < 2u; id++) {
+        if (id % 16u == 0) found = 0;
+        if (dtb_line_of(gic_node(), id) == DTB_LINE_UNNAMED && !gic_msi_reserved(id) && !kobj_irq_intid_claimed(id) && !gic_intid_enabled(id))
+            g_triggers.line[found++] = id;
+    }
+    TEST_EXPECT_EQ(found, 2u, "premise: two lines that nobody has, in one register");
+    g_triggers.wrong[0] = g_triggers.wrong[1] = 0;
+    g_triggers.here = g_triggers.go = g_triggers.exited = false;
+    struct Thread *const t = test_kthread_create_with_arg(trigger_peer, NULL);
+    TEST_ASSERT(t != NULL, "the other CPU's thread");
+    const unsigned peer = (smp_cpu_idx_self() + 1u) % smp_cpu_count();
+    ready_on(peer, t);
+    (void)gic_send_ipi(peer, IPI_RESCHED);
+    const bool here = trigger_sees(&g_triggers.here);
+    __atomic_store_n(&g_triggers.go, true, __ATOMIC_RELEASE);
+    set_triggers(0);
+    TEST_ASSERT(test_kthread_join_free(t, &g_triggers.exited), "the other CPU's thread ends");
+    TEST_ASSERT(here, "premise: both were at it");
+    TEST_EXPECT_EQ(g_triggers.wrong[0] + g_triggers.wrong[1], 0u, "one CPU undid what the other had set");
+}
 void test_gic_its_commands(void) {
     TEST_ASSERT(gic_its_test_command_ring(), "ITS ring wrap, saturation, stalled/invalid reader and timeout");
 }

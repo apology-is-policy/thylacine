@@ -136,10 +136,15 @@ long cons_log_write(const void *buf, long n);
 // Drain ring -> FIFO. Called from uart_irq_handler on MIS.TXMIS (IRQ context).
 void cons_tx_drain_from_irq(void);
 
-// Arm the IRQ-driven path. Until this runs, every byte takes the direct bounded
+// Arm the ring. Until this runs, every byte takes the direct bounded
 // uart_putc, so early-boot prints do not need it.
-// boot_main calls it after gic_attach + gic_enable_irq for the UART SPI.
+// boot_main calls it when the console has its interrupt, or is about to have the
+// thread below in its place.
 void cons_tx_arm(void);
+
+// The kthread that drains the ring of a console without an interrupt. While the ring
+// is empty it sleeps without a deadline.
+void cons_tx_poll_main(void);
 
 // The extinction winner's claim of the TX ring (cons.c has the full rationale).
 // Masks IRQs, takes the ring lock by a BOUNDED raw try-spin (never a park; a
@@ -290,6 +295,7 @@ u32  cons_test_tx_dropped(void);
 u32  cons_test_tx_room_waits(void);
 bool cons_test_tx_armed(void);
 void cons_test_tx_disarm(void);          // as before cons_tx_arm, which ends it
+bool cons_test_tx_polled(void);          // a thread drains the ring, for no interrupt does
 u32  cons_test_tx_ring_capacity(void);
 u64  cons_test_tx_room_wait_ns(void);
 #endif // KERNEL_TESTS

@@ -24,7 +24,7 @@ abis: [abi-t-stat, abi-handle-rights, abi-errno, abi-pty-interaction, abi-memory
 design:
   - "docs/ARCHITECTURE.md section 13"
 created: 2026-08-03
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -42,6 +42,15 @@ each tests `< 0`. libthyla-rs reads
 ENODEV as `Error::Other(19)`; it has no variant for it. The kernel `syscall.h`,
 libt and libthyla-rs doc comments and ERRORS.md's rows say the answers. The
 mechanism: [[sub-kernel-syscall-dispatch]].
+
+## A plain DMA buffer on a board whose devices do not reach all memory (2026-12-28)
+
+SYS_DMA_CREATE (6) keeps its arguments and its answers. On such a board the buffer comes from the
+devices' own memory ([[sub-kernel-devmem]]): not cacheable, given out once, 4 MiB in one piece for a
+Proc whose allowance is as large, and -T_E_NOMEM when that memory is used up. SYS_DMA_MAP (7)
+answers SYS_DMA_MAP_PA_SCATTERED, and 112 -1, for a surface or a GPU's buffer there, and on every board for a caller whose allowance has no registers (the compositor). On every board both can answer -T_E_NOMEM, to a driver whose
+device the kernel may be unable to stop, when 64 MiB have gone that way. A program without registers counts as one for a plain buffer, and not for a surface or a GPU's buffer. The comment at
+number 6 in `syscall.h` is what a driver's author reads.
 
 ## The hardware creates answer EACCES for a refused authority (2026-12-14, operator vote M83)
 

@@ -22,7 +22,7 @@ locks: []
 abis: [abi-boot-banner]
 design: ["docs/TOOLING.md", "docs/PORTABILITY.md", "docs/DEBUGGING-PLAYBOOK.md"]
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -390,6 +390,16 @@ test knob that also keeps it quiet, so a passing suite prints nothing here;
 the red run that restored the real bound in that test failed this check with
 every kernel test passing. `ci-smp-gate.sh` judges each boot through
 `test.sh`, so the check covers every gate boot.
+
+**A program's buffer that is lost fails the verdict (2026-12-28).** The kernel gives pages that a device may still go to
+to nobody again and says so: `devices: NAME leaves N KiB behind that a device may still go to` ([[sub-kernel-devmem]]). QEMU's machine has only
+devices that the kernel can stop, so such a line with a program's name means that the kernel took it for
+one it is not. Audit round 51 found the compositor taken so: each window it closed was lost, and a desktop
+had 64 MiB of them. So `test.sh`, `test-interactive.sh` and every wait of a scenario (`lc_never`, [[sub-substrate-interactive]]) look for the line; a scenario that saw it gets
+no second attempt. The kernel suite makes some under the name `the kernel`; those are not meant.
+
+**A program that finds no clock chip fails the verdict (2026-12-28).** `pouch-hello` and `tls-smoke` go on without a date on a board that has no such chip, and say so. QEMU's
+machine has one, so there the same words mean that a program does not see the date.
 
 **A clunk refused on a live session fails the verdict (2026-09-29).** A
 Tclunk that a dying thread cannot send goes to the 9P closer threads, and a
@@ -805,5 +815,5 @@ gate changes of 2026-09-22 that landed without a dossier update recorded here:
 main's `default-smp1` row (`6e1cda16`, the loom join) and the `/webkit` floor
 path (`b70e1bfd`). 2026-09-24: the netd selftest verdict joins the exit status.
 2026-09-28: the `poll: FAILSAFE` check (#98 NP-4c). 2026-09-29: the
-`clunk of fid` refusal check (the Tclunk closer). 2026-10-07: the `flush of
+`clunk of fid` refusal check (the Tclunk closer). 2026-12-28: the check on a program's lost buffers. 2026-10-07: the `flush of
 fid` loss check (the exit-close seam, part C).
