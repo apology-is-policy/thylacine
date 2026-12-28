@@ -708,6 +708,9 @@ case "$accel" in
     kvm) cpu="${THYLACINE_CPU:-host}"; gicv="${THYLACINE_GIC:-host}" ;;
     *)   cpu="${THYLACINE_CPU:-max}";  gicv="${THYLACINE_GIC:-3}" ;;
 esac
+# THYLACINE_EL2=1 (tcg) enters the kernel at EL2, as the firmware of a board does.
+el2_opt=""
+[[ "${THYLACINE_EL2:-}" != 1 ]] || el2_opt=",virtualization=on"
 # Explicit controller-absence fixture: preserve QEMU's default unless requested.
 # With GICv3 and ITS off, drivers must fall back to function-bound shared INTx.
 its_machine_opt=""
@@ -1092,7 +1095,7 @@ fi
 exec "$QEMU" \
     -global virtio-mmio.force-legacy=false \
     ${accel_flags[@]+"${accel_flags[@]}"} \
-    -machine "virt,gic-version=$gicv$machine_accel$its_machine_opt" \
+    -machine "virt,gic-version=$gicv$machine_accel$its_machine_opt$el2_opt" \
     -cpu "$cpu" \
     -smp "$cpus" \
     -m "$mem_mib" \

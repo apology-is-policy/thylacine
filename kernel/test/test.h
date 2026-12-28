@@ -139,6 +139,13 @@ int test_probe_stage(const char *path, const void **blob, size_t *size);
 // declare); a kind the launcher can leave undeclared passes exact = false.
 bool test_requires(bool present, const char *token, u32 nth, bool exact, const char *absent);
 
+// What QEMU's virt machine always has and another board may lack: a PCI bridge,
+// virtio-mmio slots, a clock chip. Returns true when `present`. Absent on virt:
+// FAILS the test, for the kernel missed it there. Absent on any other board: a
+// counted skip. A test that holds for virt alone passes test_on_virt().
+bool test_board_has(bool present, const char *what);
+bool test_on_virt(void);
+
 // The virtio-mmio device a test drives (test_requires, exact). QEMU's virt
 // machine always has 32 slots and an empty one reads DeviceID 0, so only the
 // launcher knows what it attached. Returns the device, or NULL.

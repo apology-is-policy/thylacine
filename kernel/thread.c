@@ -213,7 +213,7 @@ _Static_assert((1u << 21) / THREAD_KSTACK_TOTAL_SIZE == KSTACK_SLOT_WORD_BITS,
 _Static_assert((KSTACK_RANGE_BASE & (THREAD_KSTACK_TOTAL_SIZE - 1u)) == 0,
                "every slot is aligned to its own size, which vectors.S's one-bit test needs");
 _Static_assert(KSTACK_RANGE_SIZE / THREAD_KSTACK_TOTAL_SIZE >=
-               DIRECTMAP_USABLE_RAM_MAX / THREAD_KSTACK_SIZE,
+               RAM_USED_MAX / THREAD_KSTACK_SIZE,
                "RAM runs out before slots do, so the range refuses no thread the pool admits");
 
 // A leaf: guards the cache and the slot map. Nothing is taken under it. A scan of

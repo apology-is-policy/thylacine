@@ -6,7 +6,8 @@
 // the old path returned -1 and broke userspace crypto (corvus, libsodium).
 // Now the SAME code path runs on every substrate -- the chacha state is
 // keyed by a mixed seed (DTB boot entropy + CNTPCT jitter + RNDR-when-
-// present), and W3b adds a kernel virtio-rng pull as the strong source.
+// present), and a device gives the strong bytes: a virtio-rng (W3b), or the
+// BCM2711's generator (arch/arm64/rng200.c).
 //
 // Construction (arc4random):
 //   - A ChaCha20 context (key + 64-bit nonce + 64-bit counter).
@@ -16,13 +17,14 @@
 //     backtracking resistance); zero those bytes (never handed out);
 //     serve the remainder.
 //   - rng_stir: collect fresh entropy + rekey. Run at boot, and every
-//     RNG_RESEED_BYTES bytes generated (W3b: pulls virtio-rng).
+//     RNG_RESEED_BYTES bytes generated (pulls the devices).
 //
 // Per ARCHITECTURE.md §9.4 + ROADMAP §6.1 ("ARM RNDR + chacha20 stir") +
 // PORTABILITY.md §6. Audit-bearing: CSPRNG quality + the seed sources +
 // the reseed cadence (CLAUDE.md / ARCH §25.4 audit-trigger row).
 
 #include <thylacine/chacha20.h>
+#include <thylacine/cons.h>
 #include <thylacine/dev.h>
 #include <thylacine/dtb.h>
 #include <thylacine/page.h>
@@ -33,6 +35,7 @@
 #include <thylacine/virtio.h>
 #include <thylacine/visibility.h>
 
+#include "../arch/arm64/rng200.h"
 #include "../arch/arm64/uart.h"
 #include "../mm/phys.h"
 
@@ -73,6 +76,12 @@
 // -- though timer_init(), run before any pull, extincts on CNTFRQ == 0, so the
 // live pull never observes that.
 #define RNG_VIRTIO_POLL_MAX (1u << 30)
+
+// The same for the BCM2711's generator, which makes a word in 32 us and none in the first
+// 262 ms after a start. The boot waits for that; a reseed of a running system does not, and
+// finds a generator that failed it started anew the next time.
+#define RNG200_BOOT_MS      1000u
+#define RNG200_RESEED_MS    10u
 
 static spin_lock_t   g_random_lock = SPIN_LOCK_INIT;
 static struct chacha_ctx g_rng;            // BSS-zero until the first stir
@@ -437,18 +446,41 @@ const char *kern_random_pull_diag(u64 *spin_out) {
     return g_rng_pull_reason;
 }
 
-// Strong reseed: pull virtio-rng entropy (the real source) + a fresh
-// cheap collection, then re-key. The device pull runs OUTSIDE
-// g_random_lock; the absorb takes it. A successful virtio pull marks the
+static bool random_rng200_pull(u32 *out, u32 words, u32 wait_ms) {
+    spin_lock(&g_rng_dev_lock);
+    const bool got = rng200_read(out, words, wait_ms);
+    spin_unlock(&g_rng_dev_lock);
+    return got;
+}
+
+#ifdef KERNEL_TESTS
+bool kern_random_rng200_words(u32 *out, u32 words) { return random_rng200_pull(out, words, RNG200_RESEED_MS); }
+#endif
+
+// Strong reseed: pull entropy from the devices (the real sources) + a fresh
+// cheap collection, then re-key. The device pulls run OUTSIDE
+// g_random_lock; the absorb takes it. A successful pull marks the
 // pool seeded even on a target with no DTB seed and no RNDR. Returns the
-// virtio byte count (0 if the device was unavailable).
+// byte count of each (0 if the device was unavailable).
 //
-// `pull_tries` bounds the virtio re-arm retry (#188). The BOOT reseed passes
+// `pull_tries` bounds the re-arm retry (#188). The BOOT reseed passes
 // RNG_VIRTIO_PULL_TRIES because its failure leaves the pool unseeded -> the
 // whole CSPRNG fails closed; the per-1MiB THRESHOLD reseed passes 1 because a
 // miss there falls back to a cheap stir (the pool keeps serving), so it must
 // not stall a kern_random_bytes caller on a (theoretically) wedged device.
-static size_t random_reseed_strong(int pull_tries) {
+#ifdef KERNEL_TESTS
+static bool g_strong_off;
+static u32 g_reseed_lines;
+void kern_random_strong_off(bool off) { __atomic_store_n(&g_strong_off, off, __ATOMIC_RELAXED); }
+u32 kern_random_reseed_lines(void) { return __atomic_load_n(&g_reseed_lines, __ATOMIC_RELAXED); }
+void kern_random_reseed_due(void) {
+    spin_lock(&g_random_lock);
+    g_rng_count = 0;
+    spin_unlock(&g_random_lock);
+}
+#endif
+
+static struct random_pulls random_reseed_strong(int pull_tries, u32 rng200_ms) {
     u8 vbuf[RNG_SEEDSZ];
     // The device is best-effort but, when present, deterministically
     // functional -- a single attempt can still miss the async completion
@@ -460,24 +492,37 @@ static size_t random_reseed_strong(int pull_tries) {
         vn = random_virtio_pull(vbuf, sizeof(vbuf));
     }
 
+    u32 hbuf[RNG_SEEDSZ / sizeof(u32)];
+    _Static_assert(sizeof(hbuf) == RNG_SEEDSZ, "a pull is whole words");
+    size_t hn = 0;
+    for (int t = 0; t < pull_tries && hn == 0 && rng200_present(); t++) {
+        if (random_rng200_pull(hbuf, RNG_SEEDSZ / sizeof(u32), rng200_ms)) hn = sizeof(hbuf);
+    }
+
     u8 cbuf[RNG_SEEDSZ];
     bool cheap_unobserved = false;
     size_t cn = rng_collect_cheap(cbuf, sizeof(cbuf), &cheap_unobserved);
 
+#ifdef KERNEL_TESTS
+    if (__atomic_load_n(&g_strong_off, __ATOMIC_RELAXED)) { vn = hn = 0; cheap_unobserved = false; }
+#endif
+    const bool strong = vn || hn || cheap_unobserved;
     spin_lock(&g_random_lock);
     if (vn) rng_rekey_locked(vbuf, vn);
+    if (hn) rng_rekey_locked((const u8 *)hbuf, hn);
     rng_rekey_locked(cbuf, cn);
-    if (vn || cheap_unobserved) __atomic_store_n(&g_rng_seeded, true, __ATOMIC_RELEASE);
+    if (strong) __atomic_store_n(&g_rng_seeded, true, __ATOMIC_RELEASE);
     g_rng_count = RNG_RESEED_BYTES;
     spin_unlock(&g_random_lock);
 
     rng_secure_zero(vbuf, sizeof(vbuf));
+    rng_secure_zero(hbuf, sizeof(hbuf));
     rng_secure_zero(cbuf, sizeof(cbuf));
-    return vn;
+    return (struct random_pulls){ .virtio = vn, .rng200 = hn, .strong = strong };
 }
 
-size_t random_seed_from_virtio(void) {
-    return random_reseed_strong(RNG_VIRTIO_PULL_TRIES);
+struct random_pulls random_seed_from_devices(void) {
+    return random_reseed_strong(RNG_VIRTIO_PULL_TRIES, RNG200_BOOT_MS);
 }
 
 #ifdef KERNEL_TESTS
@@ -485,6 +530,26 @@ bool kern_random_virtio_contributed(void) {
     return __atomic_load_n(&g_rng_virtio_ok, __ATOMIC_ACQUIRE);
 }
 #endif // KERNEL_TESTS
+
+// A pool that is seeded had a strong source once. Without one it serves on, but whoever has
+// read its state can follow it from there on, and nothing else would tell: so the first reseed
+// in a row that gets nothing strong says it. A line that found no room is said at the next.
+static void random_reseed_note(bool strong) {
+    static bool failing;
+    if (strong) {
+        __atomic_store_n(&failing, false, __ATOMIC_RELAXED);
+        return;
+    }
+    if (__atomic_exchange_n(&failing, true, __ATOMIC_RELAXED)) return;
+    u8 bytes[CONS_DIAG_LINE_MAX];
+    struct cons_diag_line l;
+    cons_diag_line_init(&l, bytes, sizeof(bytes));
+    cons_diag_line_puts(&l, "random: a reseed FAILED: no source gave anything; the numbers go on from the last seed\n");
+    if (!cons_diag_line_emit(&l)) __atomic_store_n(&failing, false, __ATOMIC_RELAXED);
+#ifdef KERNEL_TESTS
+    else __atomic_fetch_add(&g_reseed_lines, 1u, __ATOMIC_RELAXED);
+#endif
+}
 
 // =============================================================================
 // Public API (random.h) -- contracts unchanged from the RNDR-only baseline.
@@ -500,7 +565,7 @@ long kern_random_bytes(void *buf, long n) {
     if (!__atomic_load_n(&g_rng_seeded, __ATOMIC_ACQUIRE)) return -1;
 
     // Strong-reseed cadence: once ~RNG_RESEED_BYTES have been served, pull
-    // fresh virtio-rng entropy. The device I/O runs OUTSIDE g_random_lock
+    // fresh entropy from the devices. Their I/O runs OUTSIDE g_random_lock
     // (it allocs + spins); decide under the lock, reseed without it.
     bool want_reseed;
     spin_lock(&g_random_lock);
@@ -508,7 +573,7 @@ long kern_random_bytes(void *buf, long n) {
     spin_unlock(&g_random_lock);
     // Single attempt on the threshold path: a miss falls through to the cheap
     // stir below (the pool keeps serving), so it must not retry-stall here.
-    if (want_reseed) random_reseed_strong(1);
+    if (want_reseed) random_reseed_note(random_reseed_strong(1, RNG200_RESEED_MS).strong);
 
     spin_lock(&g_random_lock);
     // If the strong reseed was skipped or the device was unavailable and
@@ -541,6 +606,7 @@ static void devrandom_reset(void) { /* no-op */ }
 
 static void devrandom_init(void) {
     __atomic_store_n(&g_rndr_available, rndr_supported(), __ATOMIC_RELEASE);
+    rng200_init();
 
     spin_lock(&g_random_lock);
     rng_stir_locked();
@@ -548,13 +614,13 @@ static void devrandom_init(void) {
     spin_unlock(&g_random_lock);
 
     // Only an unobserved strong source flips "seeded" -- RNDR here; the
-    // virtio-rng reseed in main.c is the other path. The DTB seed + cntpct
+    // reseed from the devices in main.c is the other path. The DTB seed + cntpct
     // prime the pool as material but do not gate readiness (the DTB seed is
     // also KASLR's, and partially disclosed). Reads fail closed until a
     // strong source contributes.
     uart_puts("  random: chacha20 CSPRNG ");
-    if (seeded) uart_puts("seeded via RNDR (virtio-rng reseed to follow)\n");
-    else        uart_puts("primed from DTB+cntpct; awaiting virtio-rng reseed\n");
+    if (seeded) uart_puts("seeded via RNDR (a reseed from the devices follows)\n");
+    else        uart_puts("primed from DTB+cntpct; awaiting the reseed from the devices\n");
 }
 
 static void devrandom_shutdown(void) { /* no-op */ }

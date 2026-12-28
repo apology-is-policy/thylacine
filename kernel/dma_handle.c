@@ -44,9 +44,11 @@
 #include <thylacine/memaccount.h>
 #include <thylacine/voucher.h>
 #include <thylacine/page.h>
+#include <thylacine/proc.h>
 #include <thylacine/types.h>
 
 #include "../arch/arm64/uart.h"
+#include "../mm/devmem.h"
 #include "../mm/phys.h"
 #include "../mm/slub.h"
 
@@ -211,18 +213,58 @@ static struct KObj_DMA *dma_refuse(int *err, int e) {
     return NULL;
 }
 
-static struct KObj_DMA *dma_create_body(size_t size, size_t max_size, enum dma_subtype subtype,
-                                        bool funded, int *err) {
-    if (!g_dma_initialized)               return dma_refuse(err, -T_E_NODEV);
-    if (size == 0)                        return dma_refuse(err, -T_E_INVAL);
+// The whole pages that `size` takes, or what is wrong with it.
+static int dma_whole_pages(size_t size, size_t max_size, size_t *aligned) {
+    if (!g_dma_initialized) return -T_E_NODEV;
+    if (size == 0)          return -T_E_INVAL;
 
     // Page-align size up. Overflow-guard: size near SIZE_MAX would wrap
     // when added to PAGE_SIZE-1. Reject pathological requests rather
     // than silently producing a tiny allocation.
-    if (size > SIZE_MAX - (PAGE_SIZE - 1)) return dma_refuse(err, -T_E_INVAL);
-    size_t aligned_size = (size + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1);
+    if (size > SIZE_MAX - (PAGE_SIZE - 1)) return -T_E_INVAL;
+    *aligned = (size + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1);
+    return *aligned > max_size ? -T_E_INVAL : 0;
+}
 
-    if (aligned_size > max_size)           return dma_refuse(err, -T_E_INVAL);
+// Its backing is there.
+static struct KObj_DMA *dma_born(struct KObj_DMA *k, size_t size, u32 nblk, int *err) {
+    k->magic = KOBJ_DMA_MAGIC;
+    k->size  = size;
+    k->nblk  = nblk;
+    k->ref   = 1;
+    __atomic_fetch_add(&g_dma_created, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_dma_live,    1u, __ATOMIC_RELAXED);
+    if (err) *err = 0;
+    return k;
+}
+
+// From the devices' own memory, for which nobody is charged: the region is the bound.
+static struct KObj_DMA *dma_create_uncached(size_t size, size_t max_size, int *err) {
+    size_t bytes;
+    const int bad = dma_whole_pages(size, max_size, &bytes);
+    if (bad) return dma_refuse(err, bad);
+    struct KObj_DMA *k = kmalloc(sizeof(*k), KP_ZERO);
+    struct page *pages = NULL;
+    if (k) {
+#ifdef KERNEL_TESTS
+        if (!hw_create_fault_take_for_test(HW_FAULT_OOM))
+#endif
+            pages = devmem_alloc(bytes);
+    }
+    if (!pages) {
+        kfree(k);
+        return dma_refuse(err, -T_E_NOMEM);
+    }
+    k->blk[0] = (struct dma_block){ page_to_pa(pages), pages, order_for_pages(bytes / PAGE_SIZE) };
+    k->uncached = true;
+    return dma_born(k, bytes, 1, err);
+}
+
+static struct KObj_DMA *dma_create_body(size_t size, size_t max_size, enum dma_subtype subtype,
+                                        bool funded, int *err) {
+    size_t aligned_size;
+    const int bad = dma_whole_pages(size, max_size, &aligned_size);
+    if (bad) return dma_refuse(err, bad);
 
     size_t page_count = aligned_size / PAGE_SIZE;
 
@@ -326,21 +368,25 @@ static struct KObj_DMA *dma_create_body(size_t size, size_t max_size, enum dma_s
         k->blk[i].pa    = page_to_pa(pages);
     }
 
-    k->magic  = KOBJ_DMA_MAGIC;
-    k->size   = aligned_size;
-    k->nblk   = nblk;
-    k->ref    = 1;
     k->weave  = (subtype == DMA_SUBTYPE_WEAVE);
     k->gpu_bo = (subtype == DMA_SUBTYPE_GPU_BO);
+    return dma_born(k, aligned_size, nblk, err);
+}
 
-    __atomic_fetch_add(&g_dma_created, 1u, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&g_dma_live,    1u, __ATOMIC_RELAXED);
-    if (err) *err = 0;
+struct KObj_DMA *kobj_dma_create_for(struct Proc *maker, size_t size, int *err) {
+    const bool own = devmem_rules(), aside = own || allowance_outlived(maker);
+    if (aside && !own && devmem_counts().left >= DEVICES_SIZE) return dma_refuse(err, -T_E_NOMEM);
+    const size_t most = own && size == DEVMEM_FRAME && allowance_is_narrowed(maker) ? DEVMEM_FRAME : KOBJ_DMA_MAX_SIZE;
+    struct KObj_DMA *k = own ? dma_create_uncached(size, most, err) : dma_create_body(size, most, DMA_SUBTYPE_PLAIN, false, err);
+    if (!k) return NULL;
+    k->aside = aside;
+    _Static_assert(sizeof k->maker == sizeof maker->name, "a buffer names its maker whole");
+    for (u32 i = 0; maker && i < sizeof k->maker; i++) k->maker[i] = maker->name[i];
     return k;
 }
 
 struct KObj_DMA *kobj_dma_create(size_t size, int *err) {
-    return dma_create_body(size, KOBJ_DMA_MAX_SIZE, DMA_SUBTYPE_PLAIN, false, err);
+    return kobj_dma_create_for(NULL, size, err);
 }
 
 struct KObj_DMA *kobj_dma_create_weave(size_t size, int *err) {
@@ -383,7 +429,7 @@ void kobj_dma_ref(struct KObj_DMA *k) {
 
 struct retainee kobj_dma_retainee(struct KObj_DMA *k) {
     u64 pages = 0;
-    for (u32 i = 0; i < k->nblk; i++) pages += 1ull << k->blk[i].order;
+    for (u32 i = 0; i < k->nblk && !k->uncached; i++) pages += 1ull << k->blk[i].order;
     return (struct retainee){ &k->retain, pages };
 }
 
@@ -397,7 +443,13 @@ static void kobj_dma_free_internal(struct KObj_DMA *k) {
     if (k->nblk == 0 || !k->blk[0].pages)
         extinction("kobj_dma_free_internal with NULL pages (double-free?)");
 
-    dma_free_blocks(k, k->nblk);
+    if (k->aside) {
+        // Plain, so there is one block.
+        if (!k->uncached) pages_set_aside(k->blk[0].pages, k->blk[0].order);
+        devmem_left_behind(k->maker, k->size);
+    } else {
+        dma_free_blocks(k, k->nblk);
+    }
     retain_object_gone(&k->retain);
 
     // Defensive: clobber magic before kfree so any stale-pointer
