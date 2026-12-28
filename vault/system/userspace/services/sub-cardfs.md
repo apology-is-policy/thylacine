@@ -1,0 +1,187 @@
+---
+id: sub-cardfs
+type: sub
+title: "The card server — an SD card's two disks as two files"
+parent: moc-userspace
+code:
+  - usr/cardfs/src/main.rs
+  - usr/cardfs/src/lib.rs
+  - usr/cardfs/src/card.rs
+  - usr/cardfs/src/boot.rs
+  - usr/cardfs/src/tests.rs
+  - usr/lib/sdhci/src/lib.rs
+  - usr/lib/sdhci/src/card.rs
+  - usr/lib/sdhci/src/disk.rs
+  - usr/lib/sdhci/src/table.rs
+  - usr/lib/sdhci/src/model.rs
+  - usr/lib/sdhci/src/tests.rs
+  - tools/test-card.py
+audit: hard
+guarded-by: [inv-i34, inv-i5]
+validated-by: [prose]
+locks: []
+hazards: []
+abis: []
+design: ["docs/BOARD-STORAGE-DESIGN.md"]
+created: 2026-12-28
+updated: 2026-12-28
+---
+## Purpose
+
+On a board the system's disk and the pool are two partitions of one SD card. One
+controller, one set of registers, one queue: two stratumds cannot both drive it.
+`/cardfs` has the card alone and serves each partition as a file over 9P2000.L.
+joey opens the two and each stratumd is born with its one, open
+([[sub-stratum-boot]]). Why a server, and why no protocol of its own:
+[[dec-2026-12-28-one-program-has-the-card]].
+
+It is three layers, and only the outermost makes a system call:
+
+| Layer | What it is |
+|---|---|
+| `usr/lib/sdhci` | the controller and the card (`card.rs`), the partition table (`table.rs`), one extent as a run of bytes (`disk.rs`). Registers and a clock come in as the trait `Regs` |
+| `usr/cardfs/src/{lib,card,boot}.rs` | the 9P half: `Server`, the two disks behind `Disks`, the words it is started with, the loop that talks |
+| `usr/cardfs/src/main.rs` | the program: a libdriver driver that maps the registers, posts the service and says `READY` |
+
+So the same code runs over a made-up controller on the host, over QEMU's and over
+the board's. **It has run over the made-up one alone so far.**
+
+## Contract
+
+- **Started by the warden** for `brcm,bcm2711-emmc2`, with the register window, no
+  interrupt and no memory for devices. `argv` has four words: the name, libdriver's descriptor,
+  `emmc2-hz=<200000..818400000>` and `emmc2-io-mv=3300`. The rate is an upper
+  bound of the true one, for a rate below it would drive the card above its limit.
+  Anything else ends the program before it maps a register (`boot::input_hz`).
+- **`/srv/card` serves one client in its life**: the first program, by the pid that
+  the kernel names (`t_srv_peer`). The listener is closed then, so the name leads
+  nowhere for everybody else.
+- **Two files**, `2` (the system's, for reading) and `3` (the pool's), each open once
+  at a time. They begin and end where their partitions do. A write past the end is refused whole;
+  a new size, a creation, a removal, a truncation and `O_APPEND` are refused.
+- **`Twalkgetattr` gets ENOSYS.** The kernel caches a mount that answers it, and a
+  disk out of the kernel's memory would live on when the card is gone.
+- **A Twrite is answered when the card has programmed the data.** The card's own cache stays off, so a
+  Tfsync asks for the card's status. After a write or a flush that failed, every later
+  Tfsync fails until the machine starts anew, also when the card just takes no writes.
+- **It dies once.** `restart = never`: whoever had the files keeps dead ones, and
+  the machine says that it wants a restart
+  ([[dec-2026-12-28-one-program-has-the-card]]).
+
+## Mechanism
+
+`Card::start` resets the controller, raises 3.3 V, and identifies the card at no more than
+400 kHz (this chip can hang at 100). It refuses what it does not drive with a sentence: a card of the first version, one of
+standard capacity, a locked one, one that does not run at 3.3 V. Then 25 MHz, and
+with `Pace::Best` four lines and High Speed, each only if the first sector then reads as before.
+A start at its best that fails on the way is done once more from the reset on, with one line at 25 MHz, and
+`held_back` keeps what went wrong for the console: a slow disk is better than none.
+Both tries together have to end within the 10 s that the Warden waits for READY; with a card that needs 1.9 s to
+get up, and any one fault at any command, once, twice or for good, the longest is 4.8 s.
+There is no way to 1.8 V in it: a card that is switched stays there until its power goes, and the slot's
+power cannot be cut on this board.
+
+Everything is by polling, in blocks through the data port, up to 256 to a command, with the
+controller's own CMD12 behind several.
+
+**Two kinds of error, and that is the centre of it.** `Card::tried` decides by who
+says it:
+
+- *The way there* (no answer, a wrong checksum, no data in time): the lines are
+  reset, the card is asked where it stands until it is ready (`recover`), and the
+  command is done again, three times in all. Blocks written twice are the same
+  blocks.
+- *The card itself* (`Error::of_the_card`: its status has an error bit that is not
+  22 or 23). It says so once, in one answer. A write is not tried again, because the
+  error may be about any sector and a second try that goes well would hide it. A
+  read is, since every write before it was over and without one.
+
+So each answer is read before the lines are reset, also by a driver that comes late
+and finds an error of the data beside it (`failed`). After several blocks the CMD12's
+answer is the only place where one of them is complained about (`stopped`).
+
+**A card that is gone stays gone.** Taken out, silent for three tries, or in a state
+that only a newly started card has: nothing is asked of whatever is there, for it is
+another card or has forgotten its address. A slot whose line means nothing
+(`broken-cd`, the uConsole's) is not listened to (`Slot::Mute`).
+
+`Server::answer` takes one whole message and makes one answer. The longest has a Twrite's head and 31 pages,
+so a client that fills it writes whole sectors; with a round number each piece of a
+long write would end inside a sector, which is then read first and written twice.
+`Disk::write` does that reading for the first and the last sector of a request.
+
+## Data structures
+
+- `Card<R>` — the registers, the card's address and size, the clock that it has now,
+  `gone`, and `lost`: the first write or flush that failed, which is never cleared.
+- `Disk` — an `Extent` and whether it takes writes. It cannot be made to reach beyond
+  the extent.
+- `Server<D>` — a fixed table of fids, each a node and how it was opened, and the size of
+  message that was agreed. No path and no name is kept.
+
+## Concurrency
+
+One thread, one request after the other. An answer to a Tflush therefore comes when
+the request that it names is over, and a Tfsync speaks for every write that was
+answered. From `READY` on nothing is allocated: its buffers are static and its
+sentences are made on the stack, for memory may have to be got from the very disk
+that it serves.
+
+## Invariants enforced
+
+- [[inv-i34]] — it has one register window out of the warden's grant and no way to
+  ask for more. It changes no clock, no supply and no pin.
+- [[inv-i5]], and I-6 of ARCH 28 — the system's file is opened for reading by joey, and the
+  kernel holds the stratumd to that. The server refuses writes to it as well.
+- I-14 of ARCH 28 — it sees both pools' blocks and cannot change one without Stratum's
+  noticing.
+
+## Error paths
+
+| What | What the client sees | What the console says |
+|---|---|---|
+| a word, the table, the card or the controller does not fit | nobody at `/srv/card` | a sentence, and no `READY` |
+| a command fails on its way three times | EIO | the card's sentence, 32 of them at most |
+| the card says an error to a write | EIO, and EIO for each Tfsync from then on | the same |
+| the card is gone | EIO for everything, for good | the same |
+| the client breaks the protocol | the connection ends, both disks with it | why, and that a restart is what helps |
+
+## Performance
+
+Not measured. Four lines at 50 MHz carry at most 25 MB/s. The price of the two switches
+beside a virtio disk is to be measured on QEMU (design, section 8).
+
+## Prosecution
+
+- **Can a flush say yes over a write that is lost?** Only if the card lies. Every answer of
+  the card is read before it can be asked away, and `lost` latches.
+- **Can a request reach another partition, or the firmware's?** An offset and a length are held to
+  the extent before a command is made, with sums that cannot wrap; a table whose
+  entries overlap or leave the card is refused whole.
+- **What does the firmware's partition rest on?** On this program alone. It is
+  checked, not served, and the server has the whole card.
+
+## Seams
+
+- The interrupt, ADMA2 and CMD23 come later, each to give the same bytes as the step
+  before. The line is shared with the WiFi's controller (BOARD-MEMORY-DESIGN 21).
+- An eMMC module instead of a card is another start sequence.
+- Starting it again under a living system wants the clients' side first.
+
+## Caveats
+
+- **The rate and the voltage are somebody else's word.** Nothing here can measure the input clock. The
+  board's service has to say it, and a QEMU build of the warden says one that is made
+  up.
+- **The made-up card is written by the hand that wrote the driver.** What both take
+  for granted wrongly no host test sees. QEMU's controller is the first judge that is
+  not ours, and a real card the second.
+
+## Tests
+
+`tools/test-card.py` runs both crates' tests on the host: a controller and a card that
+are made up (`model.rs`), with each fault of the design's section 6 at each step.
+`--mutants` plants 176 faults in the driver and the server.
+
+## Provenance
+(generated -- incoming `touched` backlinks, newest first; never hand-written)
