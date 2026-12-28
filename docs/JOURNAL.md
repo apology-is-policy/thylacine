@@ -48,6 +48,20 @@ The operator chose the first real machine, a ClockworkPi uConsole with a Compute
 
 **Open.** Caches, speculation and memory types, which no emulator shows. Whether firmware leaves the PL011's speed set. `off` halts the board and does not cut its power: that is the power controller's, and Astra's. Several sentences of ARCHITECTURE.md wait for the operator's vote.
 
+## 2026-12-28 -- aux: an hour that took a cache for a leak
+
+The first disk image of the Mac app out of a clean checkout of main (84b435f2e, 211 MB) passed its own tests, and then an hour of use was red: "stratumd grows".
+
+**What it was.** 2.4 MB a round, the size of the program that each round builds, up to round 45, and then nothing. The file server keeps 128 MB of what it has read. The rule of the test, the last third against the middle one, holds only once the caches are full.
+
+**What I said too early.** I told the operator that disks of older versions had been tried with this image. There are none, for no version is out: the test had made a disk and started again on it. I corrected it in the next message.
+
+**The rule was weaker than its first green run said.** With the caches full, 34 rounds gave the file server 234.5 MB and 234.6. I asked what the worst phase of its up and down (2.4 MB up a round, 8.5 back) could do to the medians of two thirds, instead of taking the one phase that I had seen: exactly the 2 MB that are allowed, and with slightly different steps 3.8. The lowest figure of each third has to rise as well now. On the kept rounds of both runs the two rules see the same planted leaks.
+
+**The image with the seeds' cure is not made.** `build.sh` wants 6 GB free before it writes the pool and found 6,064 MB. The floor stays; the image waits for room on the disk.
+
+**Beside it** Leda's c3e8b571b went to main, and before that its suite ran under HVF: 3,369 of 3,369 on a ci image. On the image for people 92 tests fail, with this kernel and with the one before, for that image has none of the programs that they start.
+
 ## 2026-12-28 -- leda: the seed of the kernel's slide could be read by every program
 
 Found by reading, on the way to the first bare metal: `/hw` shows the whole device tree to every program, and `/chosen` in it held the firmware's `kaslr-seed` and `rng-seed`. The slide and the stack cookie are computed from them by code that anybody can read, so whoever opened `/hw/chosen/kaslr-seed` had both (I-16). It has been so since `/hw` came.

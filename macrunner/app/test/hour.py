@@ -89,6 +89,7 @@ class Hour:
         self.began, self.runs, self.letters, self.count = time.monotonic(), 0, {}, 0
         self.pipe = self.proc = None
         self.answers, self.late = [], []  # seconds; what was late
+        self.ran = {}  # seconds of a processor that each of the person's programs had used by the last round
 
     def say(self, what):
         line = f"{time.monotonic() - self.began:8.1f} {what}"
@@ -311,10 +312,13 @@ class Hour:
         if seconds == ANSWER:
             self.answers.append(self.took)
             if self.took > LATE:
-                self.late.append(f"'{command[:60]}' after {self.took} s")
+                took = self.took
+                self.late.append(f"'{command[:60]}' after {took} s")
                 busy = subprocess.run(["ps", "-Aro", "pcpu=,comm="], capture_output=True, text=True).stdout.splitlines()[:6]
                 self.say(f"late: {self.late[-1]}; {self.numbers()}; the Mac's load {os.getloadavg()[0]:.1f}, busiest "
-                         + ", ".join(f"{p.split(None, 1)[1].split('/')[-1]} {p.split()[0]} %" for p in busy))
+                         + ", ".join(f"{p.split(None, 1)[1].split('/')[-1]} {p.split()[0]} %" for p in busy)
+                         + f"; the person's programs have run for {self.processes(BUILD)[2]} s, a round ago {self.ran}")
+                self.took = took
         text = path.read_text(errors="replace")
         path.unlink()
         return text
@@ -416,7 +420,14 @@ class Hour:
             dos = f'mkdir -p dos; dosbox-x -c "mount c /home/{NAME}/dos" -c "c:" -c "echo round {n}> SAID.TXT" -c "exit"'
             self.expect("DOSBox-X's file", self.tell(f"{dos}; cat dos/SAID.TXT", BUILD).strip(), f"round {n}")
         guest, programs = self.memory()
-        return dict(took=took, guest=guest, programs=programs)
+        return dict(took=took, guest=guest, programs=programs, ran=self.ran)
+
+    def fill(self):
+        """The guest's caches keep what was read, up to limits of their own: the kernel's for the files of the home, and
+        the file server's of 128 MB. They are full before the first round, so that what grows from then on is a leak."""
+        said = self.tell("cat /goroot/bin/gopls /goroot/bin/go > some; cat some some some some > full; cat full > /dev/null; ls -l full", BUILD)
+        if max(map(int, re.findall(r"\d+", said)), default=0) < 140e6:
+            raise Failed(f"no file of 140 MB to fill the caches with: {said[:200]!r}")
 
     def memory(self):
         """Megabytes the guest's kernel has given out, files kept for the next reader among them, and what each
@@ -424,19 +435,29 @@ class Hour:
         says = dict(re.findall(r"^(\w+): +(\d+) pages", self.tell("cat /ctl/memory"), re.M))
         if not {"charged", "free"} <= set(says):
             raise Failed("/ctl/memory does not say what is charged and what is free")
-        head, *rows = [r.split() for r in self.tell("cat /ctl/procs").splitlines()]
-        programs = collections.Counter()
-        for r in rows:
-            programs[r[head.index("NAME")]] += int(r[head.index("PAGES")])
+        count, programs, self.ran = self.processes()
         mb = lambda pages: round(int(pages) * 4096 / 1e6, 1)
-        return dict(mb=mb(says["charged"]), free=mb(says["free"]), processes=len(rows)), {n: mb(p) for n, p in programs.items()}
+        return dict(mb=mb(says["charged"]), free=mb(says["free"]), processes=count), {n: mb(p) for n, p in programs.items()}
+
+    def processes(self, seconds=ANSWER):
+        """How many there are; the pages of those of one name together; and the seconds of a processor they have used,
+        which the kernel tells of the person's own alone. What the machine used beside those was the system's."""
+        head, *rows = [r.split() for r in self.tell("cat /ctl/procs", seconds).splitlines()]
+        pages, ran = collections.Counter(), collections.Counter()
+        for r in (dict(zip(head, r)) for r in rows):
+            pages[r["NAME"]] += int(r["PAGES"])
+            if r["CPU_NS"] != "-":
+                ran[r["NAME"]] += int(r["CPU_NS"]) / 1e9
+        return len(rows), pages, {n: round(s, 2) for n, s in ran.items()}
 
 
 def growth(rounds, say):
-    """Who holds more in the last third than in the middle one. What grows on is a leak; what fills up to a limit
-    of its own, as the guest's caches do, has done so by then. A program is looked at by itself: a small leak is
-    lost in the sum. The app is compared with itself where the display was on, or else where it was off. The helper
-    has the guest's memory, as much of it as was ever used, so it and the guest's sum have a tenth of room."""
+    """Who holds more in the last third than in the middle one. What grows on is a leak: the guest's caches, which
+    fill up to limits of their own, are full before the first round. A program is looked at by itself: a small leak is
+    lost in the sum. A cache at its limit goes up and down, and two thirds may catch it at different heights; a leak
+    lifts the lowest figure too, so both have to be over the limit. The app is compared with itself where the display
+    was on, or else where it was off. The helper has the guest's memory, as much of it as was ever used, so it and the
+    guest's sum have a tenth of room."""
     on, off = ([r for r in rounds if r["lit"] == is_on] for is_on in (True, False))
     of_app = on if len(on) >= min(30, len(off)) else off
     if on and off:
@@ -450,11 +471,14 @@ def growth(rounds, say):
     for who, what, of, most in whom:
         these = of_app if who == "app" else rounds
         third = max(1, len(these) // 3)
-        mid, late = (round(statistics.median(map(of, part)), 1) for part in (these[third:2 * third] or these, these[-third:]))
+        parts = [list(map(of, part)) for part in (these[third:2 * third] or these, these[-third:])]
+        (mid, late), (low, low_late) = ([round(figure(part), 1) for part in parts] for figure in (statistics.median, min))
         judged = len(these) >= 30
         say(f"{who}: {mid} {what} in the middle third, {late} in the last{'' if judged else ', not judged: that takes 30 rounds'}")
         if judged and late > most(mid):
-            grown.append(f"{who} grows: {what}")
+            say(f"{who}: the lowest was {low} {what} in the middle third, {low_late} in the last")
+            if low_late > most(low):
+                grown.append(f"{who} grows: {what}")
     return grown
 
 
@@ -473,6 +497,8 @@ def main():
     rounds = []
     if lit():
         subprocess.Popen(["/usr/bin/caffeinate", "-d", "-w", str(os.getpid())])
+    else:
+        h.say("the Mac's display is off or locked, so the window is not drawn; a run of 30 rounds or more fails without 30 where it is")
     try:
         h.say("the first start")
         h.start()
@@ -482,6 +508,8 @@ def main():
         h.say("Halcyon is up, and its shell answers")
         h.picture("session")
         h.type("cp -r /goroot/demo sums\n")
+        h.fill()
+        h.say(f"the guest's caches are full, after {h.took} s")
         end = time.monotonic() + 60 * a.minutes
         while time.monotonic() < end and len(rounds) < a.rounds:
             t0 = time.monotonic()

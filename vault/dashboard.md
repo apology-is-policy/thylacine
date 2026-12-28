@@ -121,5 +121,5 @@ Generated — do not edit between the markers (`quaestor render`).
 - 2026-12-28 [[chg-2026-12-28-one-reader-of-the-tree]] — One reader of the device tree, and a tree that is checked whole
 - 2026-12-28 [[chg-2026-12-28-the-boot-stands-on-the-boards-own-tree]] — The first map, the entry and every device by the board's own tree
 - 2026-12-28 [[chg-2026-12-28-the-direct-map-is-the-map-of-memory]] — One map of a board's memory, and a direct map that is made from it
-- 2026-12-27 [[chg-2026-12-27-a-copy-ends-the-clipboards-wait]] — What another Mac program copies ends the wait after a clipboard question that was given up
+- 2026-12-28 [[chg-2026-12-28-the-hour-starts-with-full-caches]] — The hour with the Mac app starts with full caches
 <!-- generated:end -->
