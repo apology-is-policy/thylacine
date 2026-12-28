@@ -5,6 +5,8 @@ title: "halcyond — the Halcyon environment client: the transcript renderer and
 parent: moc-userspace-shell-tui
 code:
   - tools/interactive/ls-halcyon-modes.exp
+  - tools/interactive/ls-halcyon-wheel.exp
+  - tools/interactive/ls-halcyon-menu-click.exp
   - tools/interactive/ls-halcyon-hidden-storage.exp
   - tools/interactive/ls-halcyon-storage-output.exp
   - usr/halcyond/src/hostbindings.rs
@@ -67,7 +69,7 @@ hazards: [haz-budget-stored-not-derived]
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md", "docs/BEACON.md", "docs/KAUA-TERM.md", "docs/HALCYON-INSTRUMENT.md"]
 created: 2026-09-05
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 ## The session re-attaches after a compositor restart (December 15, votes M99 and M100, M86 d2)
 
@@ -1120,7 +1122,23 @@ and the shell's last frame as it was, proportional on the sheet's ground. The
 producer's diff of that frame carries the main screen's wrap flags
 ([[sub-kaua-term]]), so its soft-wrapped rows stay joined. The held-fragment
 flush and the ScreenErased pin still ask the mode, since they read the
-producer's state. The
+producer's state.
+
+A view that is scrolled up is held at its top edge. `SessionTile::wheel` moves
+`scroll_up` (pixels above the end) by three rows a step, in Normal mode the
+cursor as well, and only while `holds_normal_frame`; a key that goes to the
+program sets it to 0. At each paint `Tile::held` keeps the last frozen block
+that begins at or above the top edge, how far below its top the edge is, and
+the offset that was painted; the next paint works the offset out from there and
+adds what was moved since, so that lines added below do not move the view and a
+step beside new lines is that step. Only frozen blocks can hold it, for the
+open block and the grid tail still change their height. A view above the first
+block is held to the top of the whole content, and one whose block was evicted
+goes to the oldest row. A paint with a mark (Normal mode) neither uses nor
+leaves a hold: there the marked row places the view. Known: Escape after
+scrolling starts at the prompt, and pasted text does not take the view back.
+
+The
 console's one mid-list insert (a placed inline image freezes in front of the
 open block's rows) is followed by `Sel::shift_from`. `select::refresh` is the
 one re-flatten and rebase: both hosts call it before a key and before a paint,
@@ -1189,6 +1207,12 @@ in a tile. A bridged aside line is the passage's paragraph break. The rejected
 alternative absorbed the blank rows into the item. That removed history rows
 after the fact, and `Sel::rebase` maps a history anchor by the front drops, so
 an anchor on an absorbed row would have landed on the wrong row.
+
+A `rule` frame stands above the first line written after it, so in a tile it stays
+open until a changed cell carries its serial or a later one. A blank does not
+count: a shell on a terminal writes a row of them before its prompt
+([[sub-utopia-interactive]]) and erases them again, and a rule at the end of a
+command's output has to outlive that to stand above the prompt.
 
 `layout_block_media` opens an aside's frame with a `pre`'s top margin, collapsed
 with the pending bottom (after a prompt, the prompt's own gap), then the hairline
@@ -1346,7 +1370,14 @@ specifies.
   the theme Picker, or a modal Dialog -- so ONE surface, one grab and one
   dismiss path serve all three; the model decides only what is painted and how
   a key / wheel / hover / click reads (`model_key` / `model_wheel` /
-  `model_hover` / `model_click`). Since 2026-09-16 (HALCYON-INSTRUMENT
+  `model_hover` / `model_click`). Since 2026-12-28 the pointer chooses in the
+  verb menu too (`menu::item_at`, `Menu::hover`, `Menu::press`; a disabled item
+  is neither selected nor chosen). `item_rows` is the one list of rows that the
+  painters draw and the pointer is looked up in; `Menu::top` keeps the first row
+  in view from paint to paint, so hover never scrolls the list under itself.
+  `place_y` puts a menu that does not fit below its object above it, and
+  `Menu::held` makes an item that opened under the pointer wait until the
+  pointer has left it: a double click on an object runs nothing. Since 2026-09-16 (HALCYON-INSTRUMENT
   section 10 revised, `2147d618`) the model also names the card's CLASS to the
   compositor: `summon` writes `menu place <id> <x> <y> dialog` for
   `Model::Dialog` and `Model::Help` -- which take the kit's backdrop and the

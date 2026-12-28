@@ -51,7 +51,7 @@ use tapestry::offers;
 use tapestry::relief::{Answer, News, Relief, Watch};
 use tapestry::{
     DisplayInfo, EventRing, PresentWatch, Reattach, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE,
-    TEV_FOCUS, TEV_KEY, TEV_LAYOUT, TEV_PTR_BTN, TEV_PTR_MOVE, TEV_STORAGE,
+    TEV_FOCUS, TEV_KEY, TEV_LAYOUT, TEV_PTR_BTN, TEV_PTR_MOVE, TEV_SCROLL, TEV_STORAGE,
 };
 use halcyond::rebinds::{Rebinds, Step};
 use halcyond::relayout::{self, Copies};
@@ -107,6 +107,9 @@ struct Geom {
     disp_w: u32,
     disp_h: u32,
 }
+
+/// The rows that one step of the wheel moves a tile's view.
+const WHEEL_ROWS: i32 = 3;
 
 /// The scrollback budget ONE session shares across all its tiles (their sum
 /// must fit the renderer's 64 MiB working budget; each tile's share moves as
@@ -617,6 +620,29 @@ impl SessionTile {
         } else {
             runs_on_row(&self.tile.scrollback, fr)
         }
+    }
+
+    /// The wheel over the tile (+1 = up): the view goes through the history
+    /// and stays there until a key goes to the program. In Normal mode the
+    /// cursor goes with it, or it would pull the view back. A program that has
+    /// the whole screen shows no history.
+    fn wheel(&mut self, delta: i32, gs: &GlyphSource) {
+        if !self.tile.holds_normal_frame() {
+            return;
+        }
+        let rows = delta.saturating_mul(WHEEL_ROWS);
+        let to = self.scroll_up.saturating_add(rows.saturating_mul(gs.mono_cell().1)).max(0);
+        if self.mode == Mode::Normal {
+            self.refresh_flat();
+            let n = self.flat.len();
+            if let Some(s) = self.sel.as_mut() {
+                s.mv(rows.saturating_neg(), n);
+            }
+        } else if to == self.scroll_up {
+            return;
+        }
+        self.scroll_up = to;
+        self.dirty = true;
     }
 
     /// Back to Insert: the prompt, re-anchored at the bottom.
@@ -2656,6 +2682,11 @@ pub fn run(home: Option<String>) -> i64 {
                                     wire_out.clear();
                                     encode_input(&Input::Key(kev), &mut wire_out);
                                     let taken = t.queue_key(&wire_out);
+                                    // What is typed is seen: back to the prompt.
+                                    if t.scroll_up > 0 {
+                                        t.scroll_up = 0;
+                                        t.dirty = true;
+                                    }
                                     #[cfg(feature = "test-mode")]
                                     if taken {
                                         let now = libthyla_rs::time::monotonic_ns();
@@ -2679,6 +2710,7 @@ pub fn run(home: Option<String>) -> i64 {
                                     (e.value & 0xffff) as u16 as i32,
                                 );
                             }
+                            TEV_SCROLL if t.ready() => t.wheel(e.value as i32, &gs),
                             // H-4d click-a-path (HALCYON.md 5/6): a left press on
                             // an obj run's glyphs opens its verb menu at the
                             // pointer (the compositor focused the tile on the

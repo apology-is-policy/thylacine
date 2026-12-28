@@ -725,6 +725,7 @@ pub struct LaidImage {
     pub y: i32,
 }
 
+#[derive(Default)]
 pub struct LaidBlock {
     pub height: i32,
     pub lines: Vec<LaidLine>,
@@ -1557,21 +1558,28 @@ enum Framed {
     Aside(u32),
 }
 
-fn frames_of(b: &Block) -> Vec<Option<Framed>> {
-    let mut out: Vec<Option<Framed>> = b
-        .items
+/// One item of a flow: the block it is of, and its index there.
+#[derive(Clone, Copy)]
+struct Flowed<'b> {
+    block: &'b Block,
+    idx: usize,
+    item: &'b Item,
+}
+
+fn frames_of(items: &[Flowed<'_>]) -> Vec<Option<Framed>> {
+    let mut out: Vec<Option<Framed>> = items
         .iter()
-        .map(|it| match it {
+        .map(|it| match it.item {
             Item::Pre(lines) => lines.first().map(|l| l.episode).filter(|&e| e != 0).map(Framed::Pre),
             Item::Line(l) if l.episode != 0 => Some(Framed::Aside(l.episode)),
             _ => None,
         })
         .collect();
     let mut i = 0;
-    while i < b.items.len() {
+    while i < items.len() {
         let mut j = i + 1;
         if let Some(f) = out[i] {
-            while matches!(b.items.get(j), Some(Item::Line(l)) if l.episode == 0 && l.cells.is_empty()) {
+            while matches!(items.get(j).map(|f| f.item), Some(Item::Line(l)) if l.episode == 0 && l.cells.is_empty()) {
                 j += 1;
             }
             if j > i + 1 && out.get(j).copied().flatten() == Some(f) {
@@ -1585,15 +1593,18 @@ fn frames_of(b: &Block) -> Vec<Option<Framed>> {
     out
 }
 
-fn roles_of(b: &Block, frames: &[Option<Framed>], fractional: bool) -> Vec<Role> {
-    let block_class = b.class();
-    let mut roles: Vec<Role> = Vec::with_capacity(b.items.len());
+fn roles_of(items: &[Flowed<'_>], frames: &[Option<Framed>], fractional: bool) -> Vec<Role> {
+    let mut block_class = LineClass::Raw;
+    let mut roles: Vec<Role> = Vec::with_capacity(items.len());
     // The herald's deck: the dim, non-empty lines directly under a title.
     let mut deck_open = false;
     let mut deck_first = true;
     // Whether the previous item was a raw line (an island is open).
     let mut raw_open = false;
-    for (i, item) in b.items.iter().enumerate() {
+    for (i, &Flowed { block: b, idx, item }) in items.iter().enumerate() {
+        if i == 0 || idx == 0 {
+            block_class = b.class();
+        }
         let role = match item {
             Item::Table(_) => Role::Table,
             Item::Rule => Role::Rule,
@@ -1728,6 +1739,17 @@ pub fn layout_block(b: &Block, width: i32, sheet: &Sheet, gs: &mut GlyphSource) 
 /// pins).
 pub fn layout_block_media(b: &Block, width: i32, sheet: &Sheet, gs: &mut GlyphSource,
     media: Option<&crate::inlinecache::InlineCache>) -> LaidBlock {
+    layout_flow(&[b], width, sheet, gs, media).pop().unwrap_or_default()
+}
+
+/// Lay blocks that follow each other as ONE flow: between the last item of one
+/// and the first of the next stands what would stand there inside a block (a
+/// margin, a paragraph's nothing), and an island, a frame or a table goes on
+/// across the edge, without its padding there. So a row that leaves the live
+/// screen for the open block keeps its place. One laid block for each, in its
+/// own coordinates; the second begins where the first ends.
+pub fn layout_flow(blocks: &[&Block], width: i32, sheet: &Sheet, gs: &mut GlyphSource,
+    media: Option<&crate::inlinecache::InlineCache>) -> Vec<LaidBlock> {
     // The glyph source follows the sheet in force here, at the entry the
     // owners and every test share (r2 A-F2: forty Instrument painter tests
     // ran unkerned against a sheet that said `kerning`); the memo is
@@ -1735,8 +1757,15 @@ pub fn layout_block_media(b: &Block, width: i32, sheet: &Sheet, gs: &mut GlyphSo
     gs.set_kerning(sheet.kerning);
     let mut lb = LineBuilder::new(sheet, width.max(2 * sheet.pad_x + sheet.ipx(MIN_CONTENT_W)));
     let fractional = sheet.flow == Flow::Fractional;
-    let frames = frames_of(b);
-    let roles = roles_of(b, &frames, fractional);
+    let items: Vec<Flowed<'_>> = blocks
+        .iter()
+        .flat_map(|&b| b.items.iter().enumerate().map(move |(idx, item)| Flowed { block: b, idx, item }))
+        .collect();
+    let frames = frames_of(&items);
+    let roles = roles_of(&items, &frames, fractional);
+    let mut parts: Vec<LaidBlock> = Vec::with_capacity(blocks.len());
+    // Where the block under construction begins in the flow.
+    let mut base = 0;
     let raw_margin = sheet.ipx(sheet.rhythm.raw);
     // CSS margin collapsing: the gap before an element is the larger of the
     // previous element's bottom margin and its own top; the first element's
@@ -1756,8 +1785,11 @@ pub fn layout_block_media(b: &Block, width: i32, sheet: &Sheet, gs: &mut GlyphSo
     // the terminal view for raw output, the code block for a `pre` (7.3 /
     // 7.6 under Instrument; the one `.hal-out` island under legacy). The
     // code block keeps the measure cap; the terminal view runs the width.
-    let close_island = |lb: &mut LineBuilder<'_>, top_q: i32, pre: bool| {
-        lb.advance(if pre { sheet.pre_pad_y } else { sheet.raw_pad_y });
+    // At a block's edge (`ends` false) it gets its ground so far and no padding.
+    let close_island = |lb: &mut LineBuilder<'_>, top_q: i32, pre: bool, ends: bool| {
+        if ends {
+            lb.advance(if pre { sheet.pre_pad_y } else { sheet.raw_pad_y });
+        }
         let top = ypx(top_q);
         let h = (lb.y() - top).max(0) as u32;
         if h > 0 {
@@ -1786,19 +1818,25 @@ pub fn layout_block_media(b: &Block, width: i32, sheet: &Sheet, gs: &mut GlyphSo
     };
     // An aside's frame (HALCYON-VISUAL 8.4): its bottom padding, then a
     // hairline on each of its four sides in the `rule` ink, and no ground. It
-    // caps at the measure, as a `pre` does.
-    let close_aside = |lb: &mut LineBuilder<'_>, top_q: i32| {
-        lb.advance(sheet.pre_pad_y + sheet.hairline);
+    // caps at the measure, as a `pre` does. A side that lies at a block's edge
+    // (`begins`, `ends`) is not drawn: the frame goes on in the next block.
+    let close_aside = |lb: &mut LineBuilder<'_>, top_q: i32, begins: bool, ends: bool| {
+        if ends {
+            lb.advance(sheet.pre_pad_y + sheet.hairline);
+        }
         let top = ypx(top_q);
         let h = (lb.y() - top).max(0);
         let w = (lb.right_with(sheet.measure_cap) - sheet.pad_x).max(0);
         let t = sheet.hairline.min(h).min(w);
         for (x, y, rw, rh) in [
-            (sheet.pad_x, top, w, t),
-            (sheet.pad_x, top + h - t, w, t),
+            (sheet.pad_x, top, w, if begins { t } else { 0 }),
+            (sheet.pad_x, top + h - t, w, if ends { t } else { 0 }),
             (sheet.pad_x, top, t, h),
             (sheet.pad_x + w - t, top, t, h),
         ] {
+            if rh == 0 {
+                continue;
+            }
             lb.rects.push(RectSpec {
                 x,
                 y,
@@ -1810,286 +1848,338 @@ pub fn layout_block_media(b: &Block, width: i32, sheet: &Sheet, gs: &mut GlyphSo
     };
     let (pre_top_margin, pre_bottom_margin) = Role::Pre.margins(sheet);
     // The open aside frame, and a `pre` island kept open for the next part of
-    // its block: the episode, and the top in the flow's 1/64 px.
-    let mut aside_open: Option<(u32, i32)> = None;
+    // its block: the episode, and the top in the flow's 1/64 px (of an aside
+    // also whether it begins there).
+    let mut aside_open: Option<(u32, i32, bool)> = None;
     let mut pre_open: Option<(u32, i32)> = None;
-    for (item_idx, item) in b.items.iter().enumerate() {
-        let framed = frames[item_idx];
-        if let Some((e, t)) = aside_open {
-            if framed != Some(Framed::Aside(e)) {
-                aside_open = None;
-                close_aside(&mut lb, t);
-                prev_bottom = Some(pre_bottom_margin);
-                prev_role = Some(Role::Pre);
-            }
-        }
-        if let Some((e, t)) = pre_open {
-            if framed != Some(Framed::Pre(e)) {
-                pre_open = None;
-                close_island(&mut lb, t, true);
-            }
-        }
-        // An empty line between two parts of a `pre`: an empty row of it.
-        if let (Some(Framed::Pre(_)), Item::Line(_), Some(_)) = (framed, item, pre_open) {
-            lb.start_item(sheet.measure_cap);
-            lb.line_class = LineClass::Raw;
-            lb.line_pre = true;
-            lb.x0 = sheet.pad_x + sheet.pre_rule_w + sheet.pre_pad_x;
-            lb.pen_x = lb.x0;
-            lb.pen_q = 0;
-            let first = lb.lines.len();
-            lb.break_line(gs);
-            for l in lb.lines[first..].iter_mut() {
-                l.src_item = item_idx;
-            }
-            lb.line_pre = false;
-            continue;
-        }
-        let raster = media.and_then(|m| m.resolve(b, item));
-        let role = if raster.is_some() { Role::Image } else { roles[item_idx] };
-        let (top, bottom) = role.margins(sheet);
-        // Consecutive raw lines share one island: no margin between them; nor
-        // is there one before the next part of a `pre` its island waits for.
-        let joins_island = (role == Role::Raw && island_top.is_some())
-            || matches!((framed, pre_open), (Some(Framed::Pre(e)), Some((o, _))) if e == o);
-        if !joins_island {
-            if let Some(t) = island_top.take() {
-                close_island(&mut lb, t, false);
-                prev_bottom = Some(raw_margin);
-            }
-            // Entering an aside opens its frame: the margins of a `pre`, then
-            // the hairline and the padding; its first line starts fresh.
-            if let (Some(Framed::Aside(e)), None) = (framed, aside_open) {
-                let gap = match prev_bottom {
-                    None => 0,
-                    Some(_) if fractional && prev_role == Some(Role::Prompt) => {
-                        sheet.ipx(sheet.rhythm.prompt_bottom)
-                    }
-                    Some(pb) => pb.max(pre_top_margin),
-                };
-                lb.advance(gap);
-                aside_open = Some((e, lb.y_q));
-                lb.advance(sheet.hairline + sheet.pre_pad_y);
-                prev_bottom = None;
-                prev_role = None;
-            }
-            if fractional && role == Role::Empty {
-                // 7.5: the empty document line is a zero-height paragraph
-                // break whose margins collapse THROUGH -- it advances
-                // nothing and folds its margins into the pending bottom, so
-                // two blank lines open one paragraph gap, never two. It
-                // still lays a (zero-height) line, so the item keeps its
-                // source address for selection.
-                prev_bottom = Some(match prev_bottom {
-                    None => bottom,
-                    Some(pb) => pb.max(top).max(bottom),
-                });
-                lb.start_item(role.cap(sheet));
-                if aside_open.is_some() {
-                    lb.x0 = sheet.pad_x + sheet.hairline + sheet.pre_pad_x;
-                    lb.pen_x = lb.x0;
+    let mut at = 0;
+    for (bi, &b) in blocks.iter().enumerate() {
+        for (item_idx, item) in b.items.iter().enumerate() {
+            let flow_idx = at;
+            at += 1;
+            let framed = frames[flow_idx];
+            if let Some((e, t, begins)) = aside_open {
+                if framed != Some(Framed::Aside(e)) {
+                    aside_open = None;
+                    close_aside(&mut lb, t, begins, true);
+                    prev_bottom = Some(pre_bottom_margin);
+                    prev_role = Some(Role::Pre);
                 }
-                lb.break_line(gs);
-                if let Some(l) = lb.lines.last_mut() {
-                    l.src_item = item_idx;
-                }
-                prev_role = Some(role);
-                continue;
             }
-            let gap = match prev_bottom {
-                None => match role {
-                    Role::Hdr(_, true) => top,
-                    _ => 0,
-                },
-                Some(pb) => {
-                    if fractional && role == Role::Prose && prev_role == Some(Role::Prose) {
-                        0
-                    } else if fractional && prev_role == Some(Role::Prompt) {
-                        sheet.ipx(sheet.rhythm.prompt_bottom)
-                    } else {
-                        pb.max(top)
-                    }
+            if let Some((e, t)) = pre_open {
+                if framed != Some(Framed::Pre(e)) {
+                    pre_open = None;
+                    close_island(&mut lb, t, true, true);
                 }
-            };
-            lb.advance(gap);
-        }
-        let lines_before = lb.lines.len();
-        lb.start_item(role.cap(sheet));
-        match item {
-            Item::Line(_) if raster.is_some() => {
-                let (id, r) = raster.unwrap();
-                // Inside an aside, inside its frame: the hairline and the
-                // padding on each side of the measure it caps at.
-                let (left, right) = if aside_open.is_some() {
-                    let inset = sheet.hairline + sheet.pre_pad_x;
-                    (sheet.pad_x + inset, lb.right_with(sheet.measure_cap) - inset)
-                } else {
-                    (sheet.pad_x, lb.width - sheet.pad_x)
-                };
-                lay_inline_image(&mut lb, left, right, Some(id), r.w, r.h, &r.argb);
             }
-            Item::Line(line) => {
-                let (mode, class) = match role {
-                    Role::Prompt => (SpanMode::Prompt, LineClass::Prompt),
-                    Role::Raw => (SpanMode::Raw, LineClass::Raw),
-                    _ => (SpanMode::Doc, LineClass::Doc),
-                };
-                lb.line_class = class;
-                if role == Role::Raw {
-                    if island_top.is_none() {
-                        island_top = Some(lb.y_q);
-                        lb.advance(sheet.raw_pad_y);
-                    }
-                    lb.x0 = sheet.pad_x + sheet.raw_rule_w + sheet.raw_pad_x;
-                    lb.pen_x = lb.x0;
-                    lb.pen_q = 0;
-                    lb.right_inset = sheet.raw_pad_r;
-                }
-                if aside_open.is_some() {
-                    lb.x0 = sheet.pad_x + sheet.hairline + sheet.pre_pad_x;
-                    lb.pen_x = lb.x0;
-                    lb.pen_q = 0;
-                    lb.right_inset = sheet.hairline + sheet.pre_pad_x;
-                }
-                lb.center = matches!(role, Role::Hdr(_, true) | Role::Deck(..));
-                for (s, e, sid) in runs_of(&line.cells) {
-                    let st = b.styles[sid as usize];
-                    let bg = if st.bg != sheet.ground && st.bg != sheet.theme.terminal.bg {
-                        Some(st.bg)
-                    } else {
-                        None
-                    };
-                    lb.lay_span(gs, &line.cells[s..e], &st, false, item_idx, s, bg, mode);
-                }
-                lb.break_line(gs);
-            }
-            Item::Table(t) => {
-                lay_table(&mut lb, t, b, item_idx, sheet, gs);
-            }
-            Item::Rule => {
-                lb.rects.push(RectSpec {
-                    x: sheet.pad_x,
-                    y: lb.y(),
-                    w: (lb.content_right() - sheet.pad_x).max(0) as u32,
-                    h: sheet.hairline as u32,
-                    color: sheet.rule,
-                });
-                lb.advance(sheet.hairline);
-            }
-            Item::Pre(lines) => {
-                // PL-1b: the preformatted code-fence island (HALCYON.md
-                // 110-113): each line is laid MONO + verbatim (no wrap), inset
-                // past the leading gutter; the own ground + the gutter rule
-                // are added AFTER the lines (their y-extent is then known);
-                // render_block paints rects before glyphs, so they sit BEHIND
-                // the mono text. Under Instrument it is the code block (7.3:
-                // `code_bg`, the 2 px `amber_muted` rule, 15 / 17 inside,
-                // the 12 x 1.65 row, capped at the measure).
-                let top_q = match pre_open.take() {
-                    Some((_, t)) => t,
-                    None => {
-                        let t = lb.y_q;
-                        lb.advance(sheet.pre_pad_y);
-                        t
-                    }
-                };
+            // An empty line between two parts of a `pre`: an empty row of it.
+            if let (Some(Framed::Pre(_)), Item::Line(_), Some(_)) = (framed, item, pre_open) {
+                lb.start_item(sheet.measure_cap);
                 lb.line_class = LineClass::Raw;
                 lb.line_pre = true;
-                lb.right_inset = sheet.pre_pad_r;
-                for (li, line) in lines.iter().enumerate() {
-                    lb.x0 = sheet.pad_x + sheet.pre_rule_w + sheet.pre_pad_x;
-                    lb.pen_x = lb.x0;
-                    lb.pen_q = 0;
-                    let first = lb.lines.len();
+                lb.x0 = sheet.pad_x + sheet.pre_rule_w + sheet.pre_pad_x;
+                lb.pen_x = lb.x0;
+                lb.pen_q = 0;
+                let first = lb.lines.len();
+                lb.break_line(gs);
+                for l in lb.lines[first..].iter_mut() {
+                    l.src_item = item_idx;
+                }
+                lb.line_pre = false;
+                continue;
+            }
+            let raster = media.and_then(|m| m.resolve(b, item));
+            let role = if raster.is_some() { Role::Image } else { roles[flow_idx] };
+            let (top, bottom) = role.margins(sheet);
+            // Consecutive raw lines share one island: no margin between them; nor
+            // is there one before the next part of a `pre` its island waits for.
+            let joins_island = (role == Role::Raw && island_top.is_some())
+                || matches!((framed, pre_open), (Some(Framed::Pre(e)), Some((o, _))) if e == o);
+            if !joins_island {
+                if let Some(t) = island_top.take() {
+                    close_island(&mut lb, t, false, true);
+                    prev_bottom = Some(raw_margin);
+                }
+                // Entering an aside opens its frame: the margins of a `pre`, then
+                // the hairline and the padding; its first line starts fresh.
+                if let (Some(Framed::Aside(e)), None) = (framed, aside_open) {
+                    let gap = match prev_bottom {
+                        None => 0,
+                        Some(_) if fractional && prev_role == Some(Role::Prompt) => {
+                            sheet.ipx(sheet.rhythm.prompt_bottom)
+                        }
+                        Some(pb) => pb.max(pre_top_margin),
+                    };
+                    lb.advance(gap);
+                    aside_open = Some((e, lb.y_q, true));
+                    lb.advance(sheet.hairline + sheet.pre_pad_y);
+                    prev_bottom = None;
+                    prev_role = None;
+                }
+                if fractional && role == Role::Empty {
+                    // 7.5: the empty document line is a zero-height paragraph
+                    // break whose margins collapse THROUGH -- it advances
+                    // nothing and folds its margins into the pending bottom, so
+                    // two blank lines open one paragraph gap, never two. It
+                    // still lays a (zero-height) line, so the item keeps its
+                    // source address for selection.
+                    prev_bottom = Some(match prev_bottom {
+                        None => bottom,
+                        Some(pb) => pb.max(top).max(bottom),
+                    });
+                    lb.start_item(role.cap(sheet));
+                    if aside_open.is_some() {
+                        lb.x0 = sheet.pad_x + sheet.hairline + sheet.pre_pad_x;
+                        lb.pen_x = lb.x0;
+                    }
+                    lb.break_line(gs);
+                    if let Some(l) = lb.lines.last_mut() {
+                        l.src_item = item_idx;
+                    }
+                    prev_role = Some(role);
+                    continue;
+                }
+                let gap = match prev_bottom {
+                    None => match role {
+                        Role::Hdr(_, true) => top,
+                        _ => 0,
+                    },
+                    Some(pb) => {
+                        if fractional && role == Role::Prose && prev_role == Some(Role::Prose) {
+                            0
+                        } else if fractional && prev_role == Some(Role::Prompt) {
+                            sheet.ipx(sheet.rhythm.prompt_bottom)
+                        } else {
+                            pb.max(top)
+                        }
+                    }
+                };
+                lb.advance(gap);
+            }
+            let lines_before = lb.lines.len();
+            lb.start_item(role.cap(sheet));
+            match item {
+                Item::Line(_) if raster.is_some() => {
+                    let (id, r) = raster.unwrap();
+                    // Inside an aside, inside its frame: the hairline and the
+                    // padding on each side of the measure it caps at.
+                    let (left, right) = if aside_open.is_some() {
+                        let inset = sheet.hairline + sheet.pre_pad_x;
+                        (sheet.pad_x + inset, lb.right_with(sheet.measure_cap) - inset)
+                    } else {
+                        (sheet.pad_x, lb.width - sheet.pad_x)
+                    };
+                    lay_inline_image(&mut lb, left, right, Some(id), r.w, r.h, &r.argb);
+                }
+                Item::Line(line) => {
+                    let (mode, class) = match role {
+                        Role::Prompt => (SpanMode::Prompt, LineClass::Prompt),
+                        Role::Raw => (SpanMode::Raw, LineClass::Raw),
+                        _ => (SpanMode::Doc, LineClass::Doc),
+                    };
+                    lb.line_class = class;
+                    if role == Role::Raw {
+                        if island_top.is_none() {
+                            island_top = Some(lb.y_q);
+                            lb.advance(sheet.raw_pad_y);
+                        }
+                        lb.x0 = sheet.pad_x + sheet.raw_rule_w + sheet.raw_pad_x;
+                        lb.pen_x = lb.x0;
+                        lb.pen_q = 0;
+                        lb.right_inset = sheet.raw_pad_r;
+                    }
+                    if aside_open.is_some() {
+                        lb.x0 = sheet.pad_x + sheet.hairline + sheet.pre_pad_x;
+                        lb.pen_x = lb.x0;
+                        lb.pen_q = 0;
+                        lb.right_inset = sheet.hairline + sheet.pre_pad_x;
+                    }
+                    lb.center = matches!(role, Role::Hdr(_, true) | Role::Deck(..));
                     for (s, e, sid) in runs_of(&line.cells) {
                         let st = b.styles[sid as usize];
-                        // A run's own SGR background still shows through; the
-                        // block ground is the default carrier otherwise. The
-                        // second arm is the TERMINAL default, not a constant:
-                        // a cell that never set a background carries the vt
-                        // palette's bg, which a theme may set apart from the
-                        // sheet's ground (HALCYON-THEME 3.1's `[terminal]`).
                         let bg = if st.bg != sheet.ground && st.bg != sheet.theme.terminal.bg {
                             Some(st.bg)
                         } else {
                             None
                         };
-                        lb.lay_span(gs, &line.cells[s..e], &st, false, item_idx, s, bg, SpanMode::Pre);
+                        lb.lay_span(gs, &line.cells[s..e], &st, false, item_idx, s, bg, mode);
                     }
                     lb.break_line(gs);
-                    // Each pre line is its own source row: the lines share
-                    // the item, and a hit on the pre must name the line.
-                    for l in lb.lines[first..].iter_mut() {
-                        l.src_row = li;
+                }
+                Item::Table(t) => {
+                    lay_table(&mut lb, t, b, item_idx, sheet, gs);
+                }
+                Item::Rule => {
+                    lb.rects.push(RectSpec {
+                        x: sheet.pad_x,
+                        y: lb.y(),
+                        w: (lb.content_right() - sheet.pad_x).max(0) as u32,
+                        h: sheet.hairline as u32,
+                        color: sheet.rule,
+                    });
+                    lb.advance(sheet.hairline);
+                }
+                Item::Pre(lines) => {
+                    // PL-1b: the preformatted code-fence island (HALCYON.md
+                    // 110-113): each line is laid MONO + verbatim (no wrap), inset
+                    // past the leading gutter; the own ground + the gutter rule
+                    // are added AFTER the lines (their y-extent is then known);
+                    // render_block paints rects before glyphs, so they sit BEHIND
+                    // the mono text. Under Instrument it is the code block (7.3:
+                    // `code_bg`, the 2 px `amber_muted` rule, 15 / 17 inside,
+                    // the 12 x 1.65 row, capped at the measure).
+                    let top_q = match pre_open.take() {
+                        Some((_, t)) => t,
+                        None => {
+                            let t = lb.y_q;
+                            lb.advance(sheet.pre_pad_y);
+                            t
+                        }
+                    };
+                    lb.line_class = LineClass::Raw;
+                    lb.line_pre = true;
+                    lb.right_inset = sheet.pre_pad_r;
+                    for (li, line) in lines.iter().enumerate() {
+                        lb.x0 = sheet.pad_x + sheet.pre_rule_w + sheet.pre_pad_x;
+                        lb.pen_x = lb.x0;
+                        lb.pen_q = 0;
+                        let first = lb.lines.len();
+                        for (s, e, sid) in runs_of(&line.cells) {
+                            let st = b.styles[sid as usize];
+                            // A run's own SGR background still shows through; the
+                            // block ground is the default carrier otherwise. The
+                            // second arm is the TERMINAL default, not a constant:
+                            // a cell that never set a background carries the vt
+                            // palette's bg, which a theme may set apart from the
+                            // sheet's ground (HALCYON-THEME 3.1's `[terminal]`).
+                            let bg = if st.bg != sheet.ground && st.bg != sheet.theme.terminal.bg {
+                                Some(st.bg)
+                            } else {
+                                None
+                            };
+                            lb.lay_span(gs, &line.cells[s..e], &st, false, item_idx, s, bg, SpanMode::Pre);
+                        }
+                        lb.break_line(gs);
+                        // Each pre line is its own source row: the lines share
+                        // the item, and a hit on the pre must name the line.
+                        for l in lb.lines[first..].iter_mut() {
+                            l.src_row = li;
+                        }
+                    }
+                    lb.line_pre = false;
+                    lb.right_inset = 0;
+                    // The next part of this block, past the blank rows a tile
+                    // split it at, lays in the same island.
+                    match framed {
+                        Some(Framed::Pre(e)) if frames.get(flow_idx + 1).copied().flatten() == framed => {
+                            pre_open = Some((e, top_q));
+                        }
+                        _ => close_island(&mut lb, top_q, true, true),
                     }
                 }
-                lb.line_pre = false;
-                lb.right_inset = 0;
-                // The next part of this block, past the blank rows a tile
-                // split it at, lays in the same island.
-                match framed {
-                    Some(Framed::Pre(e)) if frames.get(item_idx + 1).copied().flatten() == framed => {
-                        pre_open = Some((e, top_q));
-                    }
-                    _ => close_island(&mut lb, top_q, true),
+                Item::Image { w, h, argb } => {
+                    let right = lb.width - sheet.pad_x;
+                    lay_inline_image(&mut lb, sheet.pad_x, right, None, *w, *h, argb);
                 }
             }
-            Item::Image { w, h, argb } => {
-                let right = lb.width - sheet.pad_x;
-                lay_inline_image(&mut lb, sheet.pad_x, right, None, *w, *h, argb);
+            // Stamp the item's visual lines with their source address (tables
+            // stamped per-row inside lay_table already carry src_row).
+            for l in lb.lines[lines_before..].iter_mut() {
+                if l.src_item == usize::MAX {
+                    l.src_item = item_idx;
+                }
+            }
+            if role != Role::Raw {
+                prev_bottom = Some(bottom);
+            }
+            prev_role = Some(role);
+        }
+        // The block ends here. What goes on in the next one stays open across the
+        // edge; a failed command's badge comes under everything.
+        let badge = b.exit.filter(|&code| code != 0);
+        let next = items.get(at).filter(|_| bi + 1 < blocks.len() && badge.is_none());
+        let next_framed = next.and(frames.get(at).copied().flatten());
+        if let Some((e, t, begins)) = aside_open.take() {
+            let goes_on = next_framed == Some(Framed::Aside(e));
+            close_aside(&mut lb, t, begins, !goes_on);
+            if goes_on {
+                aside_open = Some((e, lb.y_q, false));
+            } else {
+                prev_bottom = Some(pre_bottom_margin);
+                prev_role = Some(Role::Pre);
             }
         }
-        // Stamp the item's visual lines with their source address (tables
-        // stamped per-row inside lay_table already carry src_row).
-        for l in lb.lines[lines_before..].iter_mut() {
-            if l.src_item == usize::MAX {
-                l.src_item = item_idx;
+        if let Some((e, t)) = pre_open.take() {
+            let goes_on = next_framed == Some(Framed::Pre(e));
+            close_island(&mut lb, t, true, !goes_on);
+            if goes_on {
+                pre_open = Some((e, lb.y_q));
             }
         }
-        if role != Role::Raw {
-            prev_bottom = Some(bottom);
+        if let Some(t) = island_top.take() {
+            let goes_on = next.is_some_and(|n| {
+                roles[at] == Role::Raw && media.and_then(|m| m.resolve(n.block, n.item)).is_none()
+            });
+            close_island(&mut lb, t, false, !goes_on);
+            if goes_on {
+                island_top = Some(lb.y_q);
+            } else {
+                prev_bottom = Some(raw_margin);
+            }
         }
-        prev_role = Some(role);
-    }
-    if let Some((_, t)) = aside_open.take() {
-        close_aside(&mut lb, t);
-    }
-    if let Some((_, t)) = pre_open.take() {
-        close_island(&mut lb, t, true);
-    }
-    if let Some(t) = island_top.take() {
-        close_island(&mut lb, t, false);
-    }
-    lb.start_item(NO_CAP);
-    // The exit badge: only a FAILED command earns ink (section 4's exit
-    // badge; success is silence).
-    if let Some(code) = b.exit {
-        if code != 0 {
+        // A table that the edge cuts is one table.
+        if let (Some(Item::Table(t)), Some(Item::Table(n))) = (b.items.last(), next.map(|n| n.item)) {
+            if t.src == n.src {
+                prev_bottom = None;
+                if is_kv_list(t) && t.rows.iter().all(|r| r.len() <= t.cols.len()) {
+                    lb.advance(sheet.ipx(TABLE_ROW_GAP));
+                }
+            }
+        }
+        lb.start_item(NO_CAP);
+        // The exit badge: only a FAILED command earns ink (section 4's exit
+        // badge; success is silence).
+        if let Some(code) = badge {
             lay_exit_badge(&mut lb, code, sheet, gs);
+            prev_bottom = None;
+            prev_role = None;
         }
-    }
-    // SGR background rects derive from the laid segs (under the text).
-    let mut rects = core::mem::take(&mut lb.rects);
-    for line in lb.lines.iter() {
-        for seg in line.segs.iter() {
-            if let Some(bg) = seg.bg {
-                rects.push(RectSpec {
-                    x: seg.x,
-                    y: line.y,
-                    w: (seg.x_end - seg.x).max(0) as u32,
-                    h: line.h as u32,
-                    color: bg,
-                });
+        // SGR background rects derive from the laid segs (under the text).
+        let mut rects = core::mem::take(&mut lb.rects);
+        let mut lines = core::mem::take(&mut lb.lines);
+        let mut images = core::mem::take(&mut lb.images);
+        lb.blob_keys.clear();
+        for line in lines.iter() {
+            for seg in line.segs.iter() {
+                if let Some(bg) = seg.bg {
+                    rects.push(RectSpec {
+                        x: seg.x,
+                        y: line.y,
+                        w: (seg.x_end - seg.x).max(0) as u32,
+                        h: line.h as u32,
+                        color: bg,
+                    });
+                }
             }
         }
+        if base != 0 {
+            lines.iter_mut().for_each(|l| {
+                l.y -= base;
+                l.baseline -= base;
+            });
+            rects.iter_mut().for_each(|r| r.y -= base);
+            images.iter_mut().for_each(|i| i.y -= base);
+        }
+        parts.push(LaidBlock {
+            height: lb.y() - base,
+            lines,
+            rects,
+            blobs: core::mem::take(&mut lb.blobs),
+            images,
+        });
+        base = lb.y();
     }
-    LaidBlock {
-        height: lb.y(),
-        lines: lb.lines,
-        rects,
-        blobs: lb.blobs,
-        images: lb.images,
-    }
+    parts
 }
 
 /// The vertical gap between two consecutive blocks of a transcript: a prompt
@@ -2675,6 +2765,139 @@ pub(crate) mod tests {
         assert_eq!(s.sel_bg, t.selection);
         assert_eq!(s.island_rule, t.island_rule);
         assert_eq!(s.theme.surface, t.surface, "the sheet carries the theme");
+    }
+
+    /// What two blocks that follow each other are made of: `Pre` and `Row` are
+    /// one line of a fence and one row of a list, which their neighbours join.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Atom {
+        Raw(&'static str),
+        Doc(&'static str),
+        Hdr(&'static str),
+        Prompt,
+        Aside(&'static str),
+        Pre(&'static str),
+        Row(&'static str, &'static str),
+        Rule,
+        Picture,
+    }
+
+    fn block_of(atoms: &[Atom]) -> Block {
+        use crate::transcript::{Line, TableModel};
+        let cells = |s: &str, style: u16| s.chars().map(|ch| TCell { ch, style }).collect::<Vec<_>>();
+        let plain = Style { fg: 0x111111, bg: daylight_sheet(100).ground, attrs: 0, em: 0, obj: 0, hdr: 0 };
+        let line = |s: &str, style: u16, class: LineClass| Item::Line(Line { cells: cells(s, style), class, episode: 0 });
+        let mut items: Vec<Item> = Vec::new();
+        for a in atoms {
+            match (*a, items.last_mut()) {
+                (Atom::Pre(s), Some(Item::Pre(lines))) => lines.push(Line::framed(cells(s, 0), 7)),
+                (Atom::Pre(s), _) => items.push(Item::Pre(alloc::vec![Line::framed(cells(s, 0), 7)])),
+                (Atom::Row(k, v), Some(Item::Table(t))) => {
+                    t.rows.push(alloc::vec![cells(k, 0), cells(v, 0)]);
+                    t.starts.push(alloc::vec![0, 9]);
+                }
+                (Atom::Row(k, v), _) => items.push(Item::Table(TableModel {
+                    cols: b"lr".to_vec(),
+                    hdr: false,
+                    rows: alloc::vec![alloc::vec![cells(k, 0), cells(v, 0)]],
+                    starts: alloc::vec![alloc::vec![0, 9]],
+                    src: 5,
+                })),
+                (Atom::Raw(s), _) => items.push(line(s, 0, LineClass::Raw)),
+                (Atom::Doc(s), _) => items.push(line(s, 0, LineClass::Doc)),
+                (Atom::Hdr(s), _) => items.push(line(s, 1, LineClass::Doc)),
+                (Atom::Prompt, _) => items.push(line("$ ls", 0, LineClass::Prompt)),
+                (Atom::Aside(s), _) => items.push(Item::Line(Line::framed(cells(s, 0), 8))),
+                (Atom::Rule, _) => items.push(Item::Rule),
+                (Atom::Picture, _) => items.push(Item::Image { w: 2, h: 9, argb: alloc::vec![0xFF00FF00; 18] }),
+            }
+        }
+        Block {
+            id: 1,
+            kind: BlockKind::Output,
+            continuation: false,
+            exit: None,
+            cmd: None,
+            items,
+            styles: alloc::vec![plain, Style { hdr: 2, ..plain }],
+            objs: Vec::new(),
+            cost: 0,
+            annotated_own: false,
+        }
+    }
+
+    fn both_profiles(scales: &[u16]) -> Vec<Sheet> {
+        let inst = libhalcyon::instrument::Bundle::builtin(Profile::Instrument);
+        scales.iter().flat_map(|&pct| [daylight_sheet(pct), sheet_for(&inst, pct, TEST_DISPLAY_W)]).collect()
+    }
+
+    /// The colours that the rectangles put on each row of pixels.
+    fn grounds(parts: &[LaidBlock]) -> Vec<Vec<(i32, u32, u32)>> {
+        let mut out = Vec::new();
+        for p in parts {
+            for y in 0..p.height {
+                let mut row: Vec<_> =
+                    p.rects.iter().filter(|r| y >= r.y && y < r.y + r.h as i32).map(|r| (r.x, r.w, r.color)).collect();
+                row.sort_unstable();
+                out.push(row);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn two_blocks_in_one_flow_are_laid_as_one_would_be() {
+        use Atom::*;
+        let flows: [&[Atom]; 6] = [
+            &[Raw("a"), Raw(""), Raw("b"), Prompt, Raw("c"), Raw("d"), Prompt],
+            &[Hdr("head"), Doc("one"), Doc("two"), Doc(""), Doc("three"), Raw("raw"), Raw("raw"), Doc("four")],
+            &[Doc("x"), Pre("p1"), Pre("p2"), Raw(""), Pre("p3"), Doc("y"), Pre("p4")],
+            &[Raw("r"), Aside("a1"), Aside("a2"), Raw(""), Aside("a3"), Prompt],
+            &[Doc("x"), Row("name", "value"), Row("other", "7"), Row("third", "8"), Doc("y"), Rule, Doc("z")],
+            &[Raw("r"), Picture, Raw("s"), Raw("t"), Picture, Doc("u")],
+        ];
+        let mut gs = GlyphSource::new_vendored(512);
+        for sheet in both_profiles(&[100, 150, 175]) {
+            for (n, atoms) in flows.iter().enumerate() {
+                let whole = layout_block(&block_of(atoms), 640, &sheet, &mut gs);
+                let ys = |parts: &[LaidBlock]| {
+                    let mut at = 0;
+                    let mut out = Vec::new();
+                    for p in parts {
+                        out.extend(p.lines.iter().map(|l| (at + l.y, l.h, at + l.baseline)));
+                        out.extend(p.images.iter().map(|i| (at + i.y, p.image_size(i).1 as i32, -1)));
+                        at += p.height;
+                    }
+                    out.sort_unstable();
+                    (out, at)
+                };
+                let want = (ys(core::slice::from_ref(&whole)), grounds(core::slice::from_ref(&whole)));
+                for cut in 0..=atoms.len() {
+                    let (a, b) = (block_of(&atoms[..cut]), block_of(&atoms[cut..]));
+                    let parts = layout_flow(&[&a, &b], 640, &sheet, &mut gs, None);
+                    assert_eq!(parts.len(), 2);
+                    assert_eq!(ys(&parts), want.0, "flow {n} cut at {cut}: the lines");
+                    assert_eq!(grounds(&parts), want.1, "flow {n} cut at {cut}: the grounds");
+                    for (p, b) in parts.iter().zip([&a, &b]) {
+                        assert!(p.lines.iter().all(|l| l.src_item < b.items.len()), "each block's own addresses");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_commands_badge_ends_the_flow() {
+        // The badge is the first block's last line: the next begins fresh.
+        let mut gs = GlyphSource::new_vendored(512);
+        for sheet in both_profiles(&[100]) {
+            let (mut a, b) = (block_of(&[Atom::Raw("a")]), block_of(&[Atom::Raw("b")]));
+            a.exit = Some(3);
+            let parts = layout_flow(&[&a, &b], 640, &sheet, &mut gs, None);
+            let alone = |b: &Block, gs: &mut GlyphSource| layout_block(b, 640, &sheet, gs).height;
+            assert_eq!(parts[0].height, alone(&a, &mut gs));
+            assert_eq!(parts[1].height, alone(&b, &mut gs));
+        }
     }
 
     // The built-in is the scripture's Daylight -- the loader's floor, so a

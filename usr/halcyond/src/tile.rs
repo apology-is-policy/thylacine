@@ -28,13 +28,13 @@ use alloc::vec::Vec;
 
 use crate::grid::Grid;
 use crate::layout::{
-    block_gap_between, caret_in_block, laid_line_for, layout_block_media, render_block, LaidBlock,
-    LaidLine, Sheet,
+    block_gap_between, caret_in_block, laid_line_for, layout_block_media, layout_flow, render_block,
+    LaidBlock, LaidLine, Sheet,
 };
 use crate::menu::{run_rect, ObjRun};
 use crate::raster::{GlyphSource, FACE_BODY, FACE_MONO};
 use crate::transcript::{
-    BlockKind, SpanMap, SpanTag, Transcript, DEFAULT_MAX_BLOCKS, DEFAULT_MAX_COST,
+    BlockKind, LineAt, SpanMap, SpanTag, Transcript, DEFAULT_MAX_BLOCKS, DEFAULT_MAX_COST,
     DEFAULT_MAX_LINES_PER_BLOCK,
 };
 use cartoon::{Cartoon, Op};
@@ -47,6 +47,55 @@ use vt::{Palette, ATTR_ITALIC, ATTR_REVERSE, ATTR_UNDERLINE};
 /// pre's lines share one item and differ by row), and the tail's screen-y --
 /// that a click inverts through (`Tile::live_laid`).
 type LiveLaid = (LaidBlock, Vec<(usize, usize, usize)>, i32);
+
+/// What a view that is scrolled up is held by: the first line of text in it,
+/// by the column its laid piece begins at; how far under that piece's top the
+/// view's top edge lay (below 0: the line began lower); and the offset it was
+/// painted with.
+#[derive(Clone, Copy)]
+struct Held {
+    at: Place,
+    col: usize,
+    below: i32,
+    scroll_up: i32,
+}
+
+#[derive(Clone, Copy)]
+enum Place {
+    /// A line of the history.
+    Line(LineAt),
+    /// The line of a row of the live grid: the row's number among all that
+    /// leave the grid, and the cut it was counted in (`Transcript::rewraps`).
+    Row { nth: u64, cut: u64 },
+}
+
+/// The laid piece of a source line that column `col` is in: (y, height). An
+/// item that laid no line (a picture now, a text before) is where the text
+/// before it ends.
+fn piece_at(laid: &LaidBlock, item: usize, row: usize, col: usize) -> (i32, i32) {
+    let mut before = 0;
+    let mut at = None;
+    for l in laid.lines.iter() {
+        if l.src_item == item && l.src_row == row {
+            if at.is_none() || first_col(l) <= col {
+                at = Some((l.y, l.h));
+            }
+        } else if l.src_item < item {
+            before = l.y + l.h;
+        }
+    }
+    at.unwrap_or((before, 0))
+}
+
+fn first_col(l: &LaidLine) -> usize {
+    l.segs.first().map_or(0, |s| s.src_col)
+}
+
+/// The first line of `laid`, painted from `y`, that shows below `top`. The
+/// exit badge is no line of the text.
+fn first_line(laid: &LaidBlock, y: i32, top: i32) -> Option<&LaidLine> {
+    laid.lines.iter().find(|l| l.src_item != usize::MAX && y + l.y + l.h > top)
+}
 
 pub struct Tile {
     pub grid: Grid,
@@ -103,6 +152,8 @@ pub struct Tile {
     /// the badge line -- a height cached before it would misplace every block
     /// below. Any new post-freeze mutation must join this key.
     heights: VecDeque<(u64, Option<i64>, i32)>,
+    /// What a view that is scrolled up showed first when it was last painted.
+    held: Option<Held>,
     heights_width: i32,
     /// H-4d: the last render's block placement -- (block id, or u64::MAX for
     /// the open block; screen y; height) for EVERY block, in transcript
@@ -185,6 +236,7 @@ impl Tile {
             resize_acked: false,
             screen_pending: false,
             heights: VecDeque::new(),
+            held: None,
             heights_width: 0,
             frame: Vec::new(),
             spans: SpanMap::new(),
@@ -373,6 +425,10 @@ impl Tile {
         self.pinned = false;
         self.heights.clear();
         self.frame.clear();
+        // The open block keeps its id and counts its items from 0 again.
+        if let Some(Held { at: at @ Place::Line(_), .. }) = self.held.as_mut() {
+            *at = Place::Line(LineAt::GONE);
+        }
     }
 
     pub fn place_image(&mut self, id: u128, w: u32, h: u32, argb: Vec<u32>) -> bool {
@@ -395,9 +451,10 @@ impl Tile {
                 // or past the rule's) is the line the rule precedes: the
                 // episode ends here, not at an op (transcript::end_rule). A
                 // scroll re-reports older cells with their OLD serials, so
-                // it does not end it; a bare newline changes no cell.
+                // it does not end it; a bare newline changes no cell; and
+                // blanks are no line (a prompt begins with a row of them).
                 if let Some(rule) = self.scrollback.rule_open() {
-                    if changed.iter().any(|(_, _, c)| c.span >= rule && c.span != 0) {
+                    if changed.iter().any(|(_, _, c)| c.span >= rule && c.span != 0 && c.ch != ' ') {
                         self.scrollback.end_rule();
                     }
                 }
@@ -433,12 +490,14 @@ impl Tile {
                 // The rows that scrolled off before this repaint are gone
                 // from the grid only now: a selection on one stayed on it.
                 self.scrollback.note_grid_moved();
+                self.held_row_landed();
             }
             Record::ScrollOff { rows, wrapped } => {
                 // Output has filled the screen: the view flows again.
                 self.pinned = false;
                 self.scrollback
-                    .push_scrolled_rows(&rows, &wrapped, &self.spans)
+                    .push_scrolled_rows(&rows, &wrapped, &self.spans);
+                self.held_row_landed();
             }
             Record::Control(c) => self.apply_control(c),
             // The producer's top flag on the next normal-screen CellDiff says
@@ -447,6 +506,22 @@ impl Tile {
             Record::Mode(m) => {
                 self.screen_pending |= m != self.mode;
                 self.mode = m;
+            }
+        }
+    }
+
+    /// The grid row that the view is held by has become a line of the history:
+    /// it is held by that from now on. Asked as rows arrive, for the
+    /// transcript remembers the last of them only.
+    fn held_row_landed(&mut self) {
+        let Some(held) = self.held.as_mut() else {
+            return;
+        };
+        if let Place::Row { nth, cut } = held.at {
+            if cut == self.scrollback.rewraps() && cut % 2 == 0 {
+                if let Some(l) = self.scrollback.landed(nth) {
+                    held.at = Place::Line(l);
+                }
             }
         }
     }
@@ -792,11 +867,6 @@ impl Tile {
             for (i, &(_, _, hgt)) in self.heights.iter().enumerate() {
                 total += hgt + gap_after(i, hgt);
             }
-            let open_lb = layout_block_media(self.scrollback.open_block(), lay_w, sheet, gs, Some(&self.media));
-            self.laid_last += 1;
-            self.laid_lines_last += open_lb.lines.len();
-            total += open_lb.height;
-
             // PL-4: the live grid renders PROPORTIONALLY as the normal-mode
             // tail (HALCYON 14.13) -- its soft-wrapped rows joined into
             // logical lines and re-wrapped at the tile width, replacing the
@@ -815,9 +885,21 @@ impl Tile {
                 &self.spans,
                 self.grid.top_continues(),
             );
-            let live_lb = layout_block_media(&live_b, lay_w, sheet, gs, Some(&self.media));
-            self.laid_last += 1;
-            self.laid_lines_last += live_lb.lines.len();
+            // The open block and the tail are one flow, so that a row which
+            // leaves the grid keeps its place. After a clear the tail is a
+            // page of its own.
+            let open_b = self.scrollback.open_block();
+            let media = Some(&self.media);
+            let (open_lb, live_lb) = if self.pinned {
+                (layout_block_media(open_b, lay_w, sheet, gs, media), layout_block_media(&live_b, lay_w, sheet, gs, media))
+            } else {
+                let mut both = layout_flow(&[open_b, &live_b], lay_w, sheet, gs, media);
+                let live = both.pop().unwrap_or_default();
+                (both.pop().unwrap_or_default(), live)
+            };
+            self.laid_last += 2;
+            self.laid_lines_last += open_lb.lines.len() + live_lb.lines.len();
+            total += open_lb.height;
 
             // HALCYON 14.13: after a clear the live tail starts where a fresh
             // tile's does -- under its own top padding, the history ending at
@@ -868,6 +950,60 @@ impl Tile {
         };
         self.lane_passes = passes;
         let live_cols = self.grid.dims().0;
+
+        // A reader in the history stays where they are (HALCYON-INSTRUMENT
+        // 7.7): the line they saw first is there again, whatever was said
+        // since, however the rows above it are laid now; and what was moved
+        // since then is moved from there. A line that has left the history
+        // takes the view to the oldest one. Rows of a grid that is cut anew
+        // have no number to be found by: the view keeps its distance from the
+        // end.
+        let mut laid_already: Option<(u64, LaidBlock)> = None;
+        if let Some(was) = self.held.take().filter(|_| mark.is_none() && *scroll_up > 0) {
+            let open_top = total - open_lb.height;
+            let found = match was.at {
+                Place::Line(l) if l.block == self.scrollback.open_block().id => {
+                    let (y, h) = piece_at(&open_lb, l.item, l.row, was.col);
+                    Some(Some((open_top + y, h)))
+                }
+                Place::Line(l) => {
+                    let mut rel = sheet.pad_top;
+                    let mut found = None;
+                    for (i, (b, &(_, _, hgt))) in self.scrollback.frozen_blocks().iter().zip(self.heights.iter()).enumerate() {
+                        if b.id == l.block {
+                            let lb = layout_block_media(b, lay_w, sheet, gs, Some(&self.media));
+                            let (y, h) = piece_at(&lb, l.item, l.row, was.col);
+                            laid_already = Some((b.id, lb));
+                            found = Some((rel + y, h));
+                            break;
+                        }
+                        rel += hgt + gap_after(i, hgt);
+                    }
+                    Some(found)
+                }
+                Place::Row { nth, cut } if cut == self.scrollback.rewraps() && cut % 2 == 0 => {
+                    // One that left the grid and is held as half of a line
+                    // goes on in the first row.
+                    let g = nth.saturating_sub(self.scrollback.rows_left());
+                    let g = usize::try_from(g).unwrap_or(usize::MAX).min(prov.len().saturating_sub(1));
+                    prov.get(g).map(|&(item, row, _)| {
+                        let (y, h) = piece_at(&live_lb, item, row, was.col);
+                        Some((total + tail_gap + y, h))
+                    })
+                }
+                Place::Row { .. } => None,
+            };
+            match found {
+                Some(Some((y, h))) => {
+                    // A line laid less high than it was still begins above
+                    // the edge, or ends at it.
+                    let edge = y + was.below.min(h);
+                    *scroll_up = (content_h - viewh - edge).saturating_add(scroll_up.saturating_sub(was.scroll_up));
+                }
+                Some(None) => *scroll_up = i32::MAX,
+                None => {}
+            }
+        }
 
         // The mark's row drags the view: locate its content-relative span
         // (a frozen block's from the cached heights; the open block's is
@@ -926,6 +1062,15 @@ impl Tile {
         // Bottom-anchor [scrollback][grid]: walk the blocks by their cached
         // heights, laying out + rendering only those that intersect the view.
         let mut y = y0 + sheet.pad_top;
+        // The first line of text in the view, to hold it by.
+        let holds = su > 0 && mark.is_none();
+        let held_by = |l: &LaidLine, y: i32, at: Place| Held {
+            at,
+            col: first_col(l),
+            below: top - (y + l.y),
+            scroll_up: su,
+        };
+        let mut held: Option<Held> = None;
         for (i, (b, &(_, _, hgt))) in self
             .scrollback
             .frozen_blocks()
@@ -935,8 +1080,19 @@ impl Tile {
         {
             self.frame.push((b.id, y, hgt));
             if y + hgt >= 0 && y <= view_end {
-                let lb = layout_block_media(b, lay_w, sheet, gs, Some(&self.media));
+                let lb = match laid_already.take() {
+                    Some((id, lb)) if id == b.id => lb,
+                    other => {
+                        laid_already = other;
+                        layout_block_media(b, lay_w, sheet, gs, Some(&self.media))
+                    }
+                };
                 debug_assert_eq!(lb.height, hgt, "a frozen block's height is deterministic");
+                if holds && held.is_none() {
+                    held = first_line(&lb, y, top).map(|l| {
+                        held_by(l, y, Place::Line(LineAt { block: b.id, item: l.src_item, row: l.src_row }))
+                    });
+                }
                 paint_mark(cart, &lb, y, w, sheet, mark.filter(|m| m.block == b.id));
                 paint_bands(cart, &lb, y, w, sheet, bands, b.id, mark);
                 render_block(cart, &lb, y, gs);
@@ -954,12 +1110,25 @@ impl Tile {
             render_block(cart, &open_lb, y, gs);
             paint_run(cart, &open_lb, y, sheet, m);
         }
+        if holds && held.is_none() {
+            let id = self.scrollback.open_block().id;
+            held = first_line(&open_lb, y, top)
+                .map(|l| held_by(l, y, Place::Line(LineAt { block: id, item: l.src_item, row: l.src_row })));
+        }
         y += open_lb.height + tail_gap;
         // `y` is now the grid tail's screen-y (== y0 + total + tail_gap). H-4d: the
         // live grid is the virtual trailing block (14.11.5) -- in the frame
         // under GRID_KEY, its marked row banded under the cells, its
         // selected run underlined over them.
         self.frame.push((GRID_KEY, y, live_lb.height));
+        if holds && held.is_none() {
+            held = first_line(&live_lb, y, top).and_then(|l| {
+                let g = prov.iter().position(|p| p.0 == l.src_item && p.1 == l.src_row)?;
+                let nth = self.scrollback.rows_left().saturating_add(g as u64);
+                Some(held_by(l, y, Place::Row { nth, cut: self.scrollback.rewraps() }))
+            });
+        }
+        self.held = held;
         let gm = mark.filter(|m| m.block == GRID_KEY);
         // The marked grid row's band, proportional (a soft-wrapped row spans
         // several laid lines) -- painted UNDER the cells.
@@ -2379,6 +2548,81 @@ mod tests {
         assert!(t.pinned, "and the view stays pinned");
     }
 
+    /// What ut writes round a command in a tile of 20 columns: the line, what
+    /// the command said in its zone, a row's width of blanks, the exit, and the
+    /// next prompt, which erases from the row that it begins on.
+    fn seam_command(line: &str, said: &str) -> String {
+        let z = |b: &str| alloc::format!("\x1b]1936;v1;{b}\x1b\\");
+        alloc::format!(
+            "{line}\r\n{}{}{said}\x1b[m\x1b[?7h{}\r{}{}{}\r\x1b[J$ ",
+            z("/zone"),
+            z("zone;k=output"),
+            " ".repeat(20),
+            z("mark;k=exit;code=0"),
+            z("/zone"),
+            z("zone;k=prompt"),
+        )
+    }
+
+    /// A command's last line without a line break is a line of its output, with
+    /// nothing glued to it; one with a line break, a command that says nothing
+    /// and one that clears the screen leave no line behind that they did not
+    /// write.
+    #[test]
+    fn a_last_line_without_a_line_break_is_a_line_of_the_output() {
+        let long = "12345678901234567890ab";
+        for (said, want) in [
+            ("one", vec!["one"]),
+            ("one\r\ntwo", vec!["one", "two"]),
+            ("one\r\n", vec!["one"]),
+            ("", vec![]),
+            ("\x1b[H\x1b[2J\x1b[3J", vec![]),
+            ("\x1b[H\x1b[2J\x1b[3Jone", vec!["one"]),
+            (long, vec![long]),
+            (&long[..20], vec![&long[..20]]),
+            // The report of a job behind the last line, as ut writes it: on a row
+            // of its own, without the blanks and without an empty row.
+            ("one\x1b[m\x1b[?7h                    \r\x1b[J[1]+ Done\r\n", vec!["one", "[1]+ Done"]),
+            ("one\r\n\x1b[m\x1b[?7h                    \r\x1b[J[1]+ Done\r\n", vec!["one", "[1]+ Done"]),
+        ] {
+            // From the top of the screen, and from its last row.
+            for above in ["", "a\r\nb\r\nc\r\n"] {
+                let mut v = vt::Vt::new(20, 4);
+                v.set_capture_events(true);
+                let mut p = kaua_term::Producer::new(&v);
+                let mut t = Tile::new(20, 4, libhalcyon::theme::daylight_palette());
+                seam_step(&mut t, &mut p, &mut v, above.as_bytes());
+                seam_step(&mut t, &mut p, &mut v, b"\x1b]1936;v1;zone;k=prompt\x1b\\\r\x1b[J$ ");
+                seam_step(&mut t, &mut p, &mut v, seam_command("cat f", said).as_bytes());
+                // Four commands that say nothing scroll all of it into the history.
+                for _ in 0..4 {
+                    seam_step(&mut t, &mut p, &mut v, seam_command(":", "").as_bytes());
+                }
+                // Every line of the history in its order, whichever block is
+                // open when its row leaves the screen, blanks and all.
+                let sb = &t.scrollback;
+                let lines: Vec<String> = sb
+                    .frozen_blocks()
+                    .iter()
+                    .chain(core::iter::once(sb.open_block()))
+                    .flat_map(|b| b.items.iter())
+                    .map(|it| match it {
+                        Item::Line(l) => l.cells.iter().map(|c| c.ch).collect(),
+                        _ => String::from("not a line"),
+                    })
+                    .collect();
+                let at = lines
+                    .iter()
+                    .position(|l| l == "$ cat f")
+                    .unwrap_or_else(|| panic!("no prompt in {lines:?}"));
+                let rest = &lines[at + 1..];
+                let (out, after) = rest.split_at(want.len().min(rest.len()));
+                assert_eq!(out, want, "after {said:?} below {above:?}: {lines:?}");
+                assert!(!after.is_empty() && after.iter().all(|l| l == "$ :"), "{lines:?}");
+            }
+        }
+    }
+
     /// A fragment that scrolled off stops being continued when row 0 restarts;
     /// the next rows to leave, in the same chunk, must not glue to it.
     #[test]
@@ -2536,6 +2780,7 @@ mod tests {
             resize_acked: false,
             screen_pending: false,
             heights: VecDeque::new(),
+            held: None,
             heights_width: 0,
             frame: Vec::new(),
             spans: SpanMap::new(),
@@ -2563,6 +2808,280 @@ mod tests {
                 frame: b"\x1b]1936;v1;zone;k=output\x1b\\".to_vec(),
             }));
         }
+    }
+
+    #[test]
+    fn a_view_in_the_history_stands_while_more_is_said() {
+        let mut gs = GlyphSource::new_vendored(512);
+        let sheet = crate::layout::daylight_sheet(100);
+        let (cw, ch, _) = gs.mono_cell();
+        let (w, h) = ((20 * cw) as usize, (6 * ch) as usize);
+        let mut cart = Cartoon::new();
+        let mut t = history_tile(20, 4, 60);
+        push_history(&mut t, 40, 3, 'm');
+        let mut paint = |t: &mut Tile, su: &mut i32| {
+            t.render(&mut cart, w, h, &mut gs, &sheet, su, None);
+            let seen = t.frame.iter().find(|f| f.1 + f.2 > 0).unwrap();
+            (seen.0, seen.1)
+        };
+        // At the end the view follows what is said.
+        let mut su = 0;
+        let end = paint(&mut t, &mut su);
+        push_history(&mut t, 2, 3, 'n');
+        assert!(paint(&mut t, &mut su).0 > end.0 && su == 0, "the tail is followed");
+        // In the middle of a block it does not, wherever the lines land: in
+        // new blocks, in the open one, on the screen.
+        su = 10 * ch + 3;
+        let was = paint(&mut t, &mut su);
+        assert!(was.1 < 0, "premise: the view begins inside a block: {was:?}");
+        let mut before = su;
+        for step in 0..3 {
+            match step {
+                0 => push_history(&mut t, 3, 3, 'o'),
+                1 => t.apply(Record::ScrollOff {
+                    rows: vec![vec![cell('p')], vec![cell('p')]],
+                    wrapped: vec![false, false],
+                }),
+                _ => t.apply(Record::CellDiff {
+                    changed: vec![(0, 0, cell('q')), (3, 0, cell('q'))],
+                    cursor: (3, 1, true),
+                    wrapped: vec![],
+                    top_continues: false,
+                }),
+            }
+            assert_eq!(paint(&mut t, &mut su), was, "step {step}");
+            assert!(su > before, "step {step}: premise: something was said below");
+            before = su;
+        }
+        // A step of the wheel beside new lines is that step and no more.
+        push_history(&mut t, 1, 3, 'r');
+        su += 2;
+        assert_eq!(paint(&mut t, &mut su), (was.0, was.1 + 2));
+        // With its block gone the view is at the oldest row that is left.
+        push_history(&mut t, 80, 3, 's');
+        let oldest = t.scrollback.frozen_blocks()[0].id;
+        assert!(oldest > was.0, "premise: the block is gone");
+        assert_eq!(paint(&mut t, &mut su).0, oldest);
+        let top = su;
+        su = i32::MAX;
+        paint(&mut t, &mut su);
+        assert_eq!(su, top, "and no higher than that");
+        // Back at the end it follows again.
+        su = 0;
+        paint(&mut t, &mut su);
+        push_history(&mut t, 1, 3, 't');
+        paint(&mut t, &mut su);
+        assert_eq!(su, 0);
+    }
+
+    #[test]
+    fn a_view_above_the_first_block_cut_stands_too() {
+        // No zone was ever closed: the only block is the open one.
+        let mut gs = GlyphSource::new_vendored(512);
+        let sheet = crate::layout::daylight_sheet(100);
+        let (cw, ch, _) = gs.mono_cell();
+        let (w, h) = ((20 * cw) as usize, (4 * ch) as usize);
+        let mut cart = Cartoon::new();
+        let mut t = history_tile(20, 4, 60);
+        let say = |t: &mut Tile, n: usize| {
+            t.apply(Record::ScrollOff { rows: vec![vec![cell('m')]; n], wrapped: vec![false; n] })
+        };
+        say(&mut t, 30);
+        assert!(t.scrollback.frozen_blocks().is_empty(), "premise");
+        let mut su = 5 * ch;
+        t.render(&mut cart, w, h, &mut gs, &sheet, &mut su, None);
+        let was = (t.frame[0], su);
+        say(&mut t, 7);
+        t.render(&mut cart, w, h, &mut gs, &sheet, &mut su, None);
+        assert_eq!(t.frame[0].1, was.0 .1, "the block begins where it did");
+        assert!(su > was.1);
+    }
+
+    /// The lines of text in view, as the last frame placed its blocks: where
+    /// each piece is painted, what its line says, and the column it begins at.
+    fn pieces_seen(t: &Tile, (w, h): (usize, usize), sheet: &Sheet, gs: &mut GlyphSource) -> Vec<(i32, String, usize)> {
+        let lay_w = w as i32 - if t.lane { crate::indicator::lane(sheet) } else { 0 };
+        let open = t.scrollback.open_block();
+        let (cols, rows) = (t.grid.dims().0, t.grid.content_rows());
+        let live = t.scrollback.live_block(t.grid.cells(), cols, rows, t.grid.wrapped(), &t.spans, t.grid.top_continues()).0;
+        let both = layout_flow(&[open, &live], lay_w, sheet, gs, Some(&t.media));
+        let mut out = Vec::new();
+        for &(id, y, _) in t.frame.iter() {
+            let alone;
+            let (b, laid) = match id {
+                GRID_KEY => (&live, &both[1]),
+                u64::MAX => (open, &both[0]),
+                _ => {
+                    let b = t.scrollback.block_by_id(id).unwrap();
+                    alone = layout_block_media(b, lay_w, sheet, gs, Some(&t.media));
+                    (b, &alone)
+                }
+            };
+            for l in laid.lines.iter().filter(|l| y + l.y + l.h > 0 && y + l.y < h as i32) {
+                if let Some(Item::Line(line)) = b.items.get(l.src_item) {
+                    out.push((y + l.y, line.cells.iter().map(|c| c.ch).collect(), first_col(l)));
+                }
+            }
+        }
+        out
+    }
+
+    fn both_profiles() -> [Sheet; 2] {
+        let inst = libhalcyon::instrument::Bundle::builtin(libhalcyon::instrument::Profile::Instrument);
+        [crate::layout::daylight_sheet(100), crate::layout::sheet_for(&inst, 100, 1280)]
+    }
+
+    /// A reader who has scrolled up a little has rows of the live screen in
+    /// view. Every line that a program adds moves rows from there into the open
+    /// block; each new block has margins of its own. The line at the top of
+    /// the view, a long one by its second or third piece, does not move.
+    #[test]
+    fn the_first_line_of_a_view_stands_while_a_program_speaks() {
+        let (w, h) = (264usize, 200usize);
+        for (n, sheet) in both_profiles().into_iter().enumerate() {
+            let mut gs = GlyphSource::new_vendored(1024);
+            let mut cart = Cartoon::new();
+            let (mut from_screen, mut from_history, mut in_a_line) = (0, 0, 0);
+            for step in 1..=24 {
+                let mut v = vt::Vt::new(40, 14);
+                v.set_capture_events(true);
+                let mut p = kaua_term::Producer::new(&v);
+                let mut t = daylight_tile(40, 14);
+                let say = |i: i32, k: i32| match (i + k) % 4 {
+                    0 => alloc::format!("{i}.{k} {}\r\n", "long ".repeat(18)),
+                    _ => alloc::format!("{i}.{k}\r\n"),
+                };
+                seam_step(&mut t, &mut p, &mut v, b"\x1b]1936;v1;zone;k=prompt\x1b\\$ ");
+                for i in 0..14 {
+                    let said: String = (0..i % 4).map(|k| say(i, k)).collect();
+                    seam_step(&mut t, &mut p, &mut v, seam_command(&alloc::format!("cmd {i}"), &said).as_bytes());
+                }
+                let last: String = (0..40).map(|k| say(99, k)).collect();
+                let last = seam_command("the last", &last);
+                let at = last.find("99.0").unwrap();
+                seam_step(&mut t, &mut p, &mut v, last[..at].as_bytes());
+                let mut su = 0;
+                t.render(&mut cart, w, h, &mut gs, &sheet, &mut su, None);
+                su = step * 17;
+                t.render(&mut cart, w, h, &mut gs, &sheet, &mut su, None);
+                let first = |t: &Tile, gs: &mut GlyphSource| pieces_seen(t, (w, h), &sheet, gs).swap_remove(0);
+                let was = first(&t, &mut gs);
+                match t.held.unwrap().at {
+                    Place::Row { .. } => from_screen += 1,
+                    Place::Line(_) => from_history += 1,
+                }
+                in_a_line += (was.2 > 0) as i32;
+                let before = su;
+                for (k, line) in last[at..].split_inclusive('\n').enumerate() {
+                    seam_step(&mut t, &mut p, &mut v, line.as_bytes());
+                    t.render(&mut cart, w, h, &mut gs, &sheet, &mut su, None);
+                    assert_eq!(first(&t, &mut gs), was, "profile {n}, {step} steps up, line {k}");
+                }
+                assert!(su > before + 40 * 14, "premise: much was said below");
+            }
+            assert!(from_screen > 2 && from_history > 2 && in_a_line > 2, "premise: {from_screen} {from_history} {in_a_line}");
+        }
+    }
+
+    /// The transcript remembers where the last thousand lines went. More than
+    /// that may come between two paints.
+    #[test]
+    fn a_row_that_left_the_screen_long_ago_is_found_again() {
+        let mut gs = GlyphSource::new_vendored(512);
+        let mut cart = Cartoon::new();
+        for sheet in both_profiles() {
+            let (w, h) = (264usize, 100usize);
+            let mut v = vt::Vt::new(40, 14);
+            v.set_capture_events(true);
+            let mut p = kaua_term::Producer::new(&v);
+            let mut t = daylight_tile(40, 14);
+            let lines = |from: i32, to: i32| (from..to).map(|i| alloc::format!("line {i}\r\n")).collect::<String>();
+            seam_step(&mut t, &mut p, &mut v, lines(0, 30).as_bytes());
+            let mut su = 20;
+            t.render(&mut cart, w, h, &mut gs, &sheet, &mut su, None);
+            assert!(matches!(t.held.unwrap().at, Place::Row { .. }), "premise: a row of the screen");
+            let was = pieces_seen(&t, (w, h), &sheet, &mut gs).swap_remove(0);
+            for i in 0..30 {
+                seam_step(&mut t, &mut p, &mut v, lines(30 + i * 100, 130 + i * 100).as_bytes());
+            }
+            t.render(&mut cart, w, h, &mut gs, &sheet, &mut su, None);
+            assert_eq!(pieces_seen(&t, (w, h), &sheet, &mut gs).swap_remove(0), was);
+        }
+    }
+
+    /// What is above the first line may be laid anew at any time: at another
+    /// width or scale, without a picture whose pixels were dropped, with a
+    /// failed command's badge that came late.
+    #[test]
+    fn a_view_finds_its_line_when_the_history_is_laid_anew() {
+        let mut gs = GlyphSource::new_vendored(1024);
+        let mut cart = Cartoon::new();
+        for sheet in both_profiles() {
+            let (w, h) = (600usize, 200usize);
+            let mut t = daylight_tile(100, 4);
+            let row = |s: String| s.chars().map(cell).collect::<Vec<_>>();
+            t.apply(osc(1, "zone;k=output"));
+            t.apply(osc(2, &alloc::format!("obj;type=inline-image;ref={:032x}", 0xau128)));
+            t.apply(Record::ScrollOff {
+                rows: vec!["pic".chars().map(|c| Cell { span: 2, ..cell(c) }).collect()],
+                wrapped: vec![false],
+            });
+            t.apply(osc(3, "/obj"));
+            assert!(t.place_image(0xa, 40, 90, vec![0xFF00FF00; 3600]));
+            for i in 0..60 {
+                let rows = vec![row(alloc::format!("line {i} {}", "word ".repeat(12)))];
+                t.apply(Record::ScrollOff { rows, wrapped: vec![false] });
+            }
+            let mut su = 0;
+            t.render(&mut cart, w, h, &mut gs, &sheet, &mut su, None);
+            su = 400;
+            t.render(&mut cart, w, h, &mut gs, &sheet, &mut su, None);
+            let first = |t: &Tile, w: usize, gs: &mut GlyphSource| pieces_seen(t, (w, h), &sheet, gs).swap_remove(0);
+            let was = first(&t, w, &mut gs);
+            assert!(was.1.starts_with("line ") && was.0 <= 0, "premise: {was:?}");
+            // The picture goes, and comes again.
+            let mut heights = Vec::new();
+            for there in [false, true] {
+                if there {
+                    assert!(t.place_image(0xa, 40, 90, vec![0xFF00FF00; 3600]));
+                } else {
+                    t.media.retain(|_| false);
+                    t.invalidate_heights();
+                }
+                heights.push(t.render(&mut cart, w, h, &mut gs, &sheet, &mut su, None));
+                assert_eq!(first(&t, w, &mut gs), was, "the picture is there: {there}");
+            }
+            assert!(heights[1] > heights[0] + 50, "premise: the picture is high");
+            // Half as wide: every line has more pieces, and the same one is
+            // the first.
+            let content = t.render(&mut cart, w / 2, h, &mut gs, &sheet, &mut su, None);
+            let now = first(&t, w / 2, &mut gs);
+            assert_eq!((&now.1, now.2), (&was.1, was.2));
+            assert!(content > heights[1] * 3 / 2, "premise: the history is longer");
+            t.render(&mut cart, w, h, &mut gs, &sheet, &mut su, None);
+            assert_eq!(first(&t, w, &mut gs).1, was.1);
+        }
+    }
+
+    /// With the history forgotten, the open block counts its lines from the
+    /// beginning again: a view held by one of the old goes to the oldest row
+    /// there is.
+    #[test]
+    fn a_view_does_not_take_a_new_line_for_a_forgotten_one() {
+        let mut gs = GlyphSource::new_vendored(512);
+        let mut cart = Cartoon::new();
+        let sheet = crate::layout::daylight_sheet(100);
+        let (w, h) = (264usize, 100usize);
+        let mut t = daylight_tile(40, 4);
+        let say = |t: &mut Tile, n: usize| t.apply(Record::ScrollOff { rows: vec![vec![cell('m')]; n], wrapped: vec![false; n] });
+        say(&mut t, 60);
+        let mut su = 300;
+        t.render(&mut cart, w, h, &mut gs, &sheet, &mut su, None);
+        assert!(matches!(t.held.unwrap().at, Place::Line(l) if l.item > 10), "premise");
+        t.forget_history();
+        say(&mut t, 90);
+        let content = t.render(&mut cart, w, h, &mut gs, &sheet, &mut su, None);
+        assert_eq!(su, content - h as i32, "the oldest row");
     }
 
     /// The exact content height by the OLD method (every block laid out).
@@ -3384,6 +3903,37 @@ mod tests {
             Some(Item::Line(l)) => assert_eq!((l.cells.len(), l.episode), (1, 2)),
             other => panic!("the grid's row: {:?}", other.map(|_| ())),
         }
+    }
+
+    /// A rule that ends what a command says stands above the prompt: the blanks
+    /// between the two are no line.
+    #[test]
+    fn a_rule_at_the_end_of_the_output_outlives_the_blanks_before_the_prompt() {
+        let mut v = vt::Vt::new(20, 4);
+        v.set_capture_events(true);
+        let mut p = kaua_term::Producer::new(&v);
+        let mut t = Tile::new(20, 4, libhalcyon::theme::daylight_palette());
+        seam_step(&mut t, &mut p, &mut v, b"\r\x1b[J$ ");
+        let said = seam_command("cat f", "text\r\n\x1b]1936;v1;rule\x1b\\");
+        seam_step(&mut t, &mut p, &mut v, said.as_bytes());
+        let (lb, _) = t.scrollback.live_block(
+            t.grid.cells(),
+            20,
+            t.grid.content_rows(),
+            t.grid.wrapped(),
+            &t.spans,
+            false,
+        );
+        let shape: Vec<String> = lb
+            .items
+            .iter()
+            .map(|it| match it {
+                Item::Line(l) => l.cells.iter().map(|c| c.ch).collect(),
+                Item::Rule => String::from("---"),
+                _ => String::from("?"),
+            })
+            .collect();
+        assert_eq!(shape, ["$ cat f", "text", "---", "$ "]);
     }
 
     /// The `la` shape: a `pre` box on the live grid with an obj path per
