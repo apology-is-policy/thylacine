@@ -1910,7 +1910,10 @@ static inline long t_console_open(void) {
 // the underlying PA. The PTEs are installed lazily on first access
 // (demand-paging). Returns the buffer's PA (always non-negative since
 // PA fits in 40 bits at v1.0) on success, -1 on validation failure
-// (cap-missing, bad handle, prot validation, vaddr alignment, OOM).
+// (cap-missing, bad handle, prot validation, vaddr alignment, OOM), and
+// -T_E_NOMEM when no more addresses may be told to this driver or there is no
+// memory for the mapping: nothing is mapped then. -2 (SYS_DMA_MAP_PA_SCATTERED)
+// is no failure: the buffer IS mapped and has no one address to tell.
 //
 // The driver embeds the returned PA into device-visible descriptors
 // (e.g., VirtIO virtqueue desc.addr fields). Pinned by

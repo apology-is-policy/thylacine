@@ -83,7 +83,7 @@ bool allowance_is_narrowed(struct Proc *p) {
     return p && __atomic_load_n(&p->allowance, __ATOMIC_ACQUIRE) != NULL;
 }
 
-bool allowance_outlived(struct Proc *p) {
+bool allowance_outlived(struct Proc *p, bool imported) {
     const struct Allowance *const al = p ? __atomic_load_n(&p->allowance, __ATOMIC_ACQUIRE) : NULL;
     if (!al) return false;
     u32 windows = 0;
@@ -92,7 +92,7 @@ bool allowance_outlived(struct Proc *p) {
         if (!virtio_mmio_covers(al->mmio[i].base, al->mmio[i].size)) return true;
         windows++;
     }
-    return windows == 0 && al->pci_count == 0;
+    return windows == 0 && al->pci_count == 0 && !imported;
 }
 
 // CreateCommit (specs/allowance.tla): install the hw handle, re-checking the

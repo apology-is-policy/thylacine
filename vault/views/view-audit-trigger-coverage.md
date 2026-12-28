@@ -40,7 +40,7 @@ that would catch it — has the owning dossier been updated since the row last
 changed on main? — is the next increment, tracked as task #169.
 
 <!-- generated:begin -->
-**290 declared surfaces · 280 covered by a hard-audit dossier · 9 soft-owned · 0 unowned · 1 unparsed · 30 cited path(s) that do not resolve.**
+**290 declared surfaces · 280 covered by a hard-audit dossier · 9 soft-owned · 0 unowned · 1 unparsed · 31 cited path(s) that do not resolve.**
 
 ### Cited paths that do not resolve
 
@@ -70,6 +70,7 @@ changed on main? — is the next increment, tracked as task #169.
 | VIVARIUM O_APPEND (FS pass-through) + pread64/pwrite64 (67/68): git co… | `init/add/commit/log/clone/verify` | no such file in the tree |
 | VMO / BURROW | `mm/vmo_pages.c` | no such file in the tree |
 | W-3e: the SDL2 Vulkan glue + the img poke-completion + the first-Vulka… | `usr/ports/mesa/patches/0020` | no such file in the tree |
+| WEAVE-SKEIN: the scatter-gathered weave (`SYS_DMA_SEGMENTS`=110 + the … | `usr/tapestryd/src/skein.rs` | no such file in the tree |
 | `thread_spawn` / `thread_exit` / multi-thread exit | `specs/pthread.tla` | **possibly a documented NEGATIVE — read the claim** |
 | `torpor_wait` / `torpor_wake` | `specs/futex.tla` | **possibly a documented NEGATIVE — read the claim** |
 | halcyond: the Halcyon transcript renderer + the shared VT core + the r… | `tools/interactive/ls-gfx-compose.exp` | no such file in the tree |

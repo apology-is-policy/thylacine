@@ -41,9 +41,10 @@ struct page *devmem_alloc(u64 bytes);
 void devmem_unused(struct page *p, u64 bytes);
 
 // Without a region the buffers that a device may still go to are the page allocator's, and as many
-// bytes as the region would have are the bound of them, alive and lost. False: no room.
-bool devmem_mark(u64 bytes);
-void devmem_unmark(u64 bytes);
+// bytes as the region would have are the bound of them, alive and lost. *is says of one buffer that it is
+// among them, once and for good, and both change together: whoever asks for it next finds it so.
+enum devmem_mark { DEVMEM_NO_ROOM, DEVMEM_FIRST, DEVMEM_BEFORE };
+enum devmem_mark devmem_mark(bool *is, u64 bytes);
 
 // Buffers that nobody holds any more and that a device may still go to, from the region or, on
 // a board without one, from the page allocator. Counted under the name of the program that sent it there.
@@ -51,6 +52,7 @@ void devmem_unmark(u64 bytes);
 void devmem_left_behind(const char *who, u64 bytes);
 void devmem_say(void);
 #ifdef KERNEL_TESTS
+void devmem_unmark_for_test(u64 bytes);
 struct cons_diag_line;
 bool devmem_say_into(struct cons_diag_line *l);     // there and not on the console; false when there is nothing
 #endif

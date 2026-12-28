@@ -34,8 +34,9 @@ reach, and no piece whose address a driver has learned is given out twice.
   room. In parts of 1 MiB, with an offer to switch between them.
 - `devmem_unused(p, bytes)` is for a piece whose address nobody was told: the last one of its side is there for the
   next caller, any other is lost.
-- `devmem_mark(bytes)` and `devmem_unmark(bytes)`, for the page allocator's buffers that a device may still go to: together, in use and lost, no more
-  than the region would have. False: no address may be told.
+- `devmem_mark(&is, bytes)`, for the page allocator's buffers that a device may still go to: together, in use and lost, no more
+  than the region would have. `is` belongs to one buffer and is set once and for good, under the lock that the sum has: the answer is
+  that this caller was the first, that it was so before, or that there is no room, and then no address may be told.
 - `devmem_place(&d, bytes)` is the arithmetic alone, over a region that a test can make up.
 - `devmem_left_behind(who, bytes)` counts what nobody holds any more and a device may still go
   to, from the region or, on a board without one, from the page allocator. It takes this file's lock
@@ -64,7 +65,9 @@ address; so may one that died, and the next driver of the same device could get 
 even a living driver's close gives nothing back. What counts is that an address was TOLD (`kobj_dma_tell`, [[sub-kernel-hwcap]]), not who made the buffer:
 until audit round 50 a plain buffer was marked at its birth, and a surface or a GPU's buffer of the same driver went back to the allocator. On a board without a region the same rule holds for
 every buffer whose address goes to a driver whose device the kernel cannot stop (`allowance_outlived`,
-[[sub-kernel-allowance]]): 64 MiB of them, and then such drivers are told no more. The bound is over what is in use as well, for what is in use can only be
+[[sub-kernel-allowance]]). A program with buffers and no registers counts as one, but not for a surface or a GPU's buffer: the compositor
+is such a program, and lictor, whose device goes there, is asked when it imports one. (Between rounds 50 and 51 the compositor's surfaces were counted, and
+a desktop had 64 MiB of them in its whole life.) 64 MiB of them, and then such drivers are told no more. The bound is over what is in use as well, for what is in use can only be
 lost later.
 
 **The line on the console** has the first program's name and the sum of what was left; when others have left some too it
@@ -92,7 +95,8 @@ the piece is the caller's by then.
 ## Error paths
 
 No room, or a board that has none at all: `-T_E_NOMEM` from `SYS_DMA_CREATE`. Without a region and with 64 MiB marked: `-T_E_NOMEM` from
-`SYS_DMA_MAP` and `SYS_DMA_SEGMENTS`, with nothing mapped.
+`SYS_DMA_MAP`, with nothing mapped, and from `SYS_DMA_SEGMENTS`. `SYS_DMA_MAP` maps first and tells last, so that a call that fails for another
+reason leaves the buffer unmarked.
 
 ## Performance
 
@@ -121,9 +125,11 @@ board has a driver.
 ## Tests
 
 `devmem.small_from_below_frames_from_above` works on a region that is made up, so it runs everywhere, as do
-`devmem.a_device_may_outlive_its_driver`, `devmem.its_pages_go_to_nobody_again` (three kinds of buffer, told to nobody, to a driver that can be stopped and to one that cannot),
+`devmem.a_device_may_outlive_its_driver`, `devmem.its_pages_go_to_nobody_again` (three kinds of buffer, told to nobody, to a driver that can be stopped, to one that cannot, and to one
+without registers), `devmem.a_map_that_fails_tells_nobody`,
 `devmem.only_so_much_is_told`, `devmem.no_room_is_no_buffer`, `devmem.says_who_and_how_much` and, with a virtio input device,
 `devmem.registers_that_go_stop_their_device`.
+`tools/test.sh` and `tools/test-interactive.sh` fail when the line on the console names a program, for on QEMU's machine nobody loses a buffer.
 `devmem.a_buffer_is_given_once`, `devmem.is_not_cached_in_a_program` and `devmem.a_surface_has_no_address_there` need a board with a region and
 are skipped by name elsewhere; `tools/board-boots.py` has four such boards.
 

@@ -116,7 +116,9 @@ exemption, because a SYSTEM-identity driver is still a sandboxed leaf.
 kernel stops what it knows when a driver dies: virtio's transports and PCI functions. So the answer is yes for a
 driver with one window that is not transports from end to end (`virtio_mmio_covers`), and yes
 for one with no window and no function at all: whatever goes to its buffers is then somebody else's
-device. A window of size 0 grants nothing and is none here. A broad Proc is not asked. A buffer whose address such a driver was told is never given out again
+device. The caller says whether the buffer is of a kind that another program can import (a surface, a GPU's buffer).
+For those the second answer is no, since the importer is asked for itself: the warden gives the compositor lictor's
+allowance without its registers, and that program makes and drops surfaces all day. A window of size 0 grants nothing and is none here. A broad Proc is not asked. A buffer whose address such a driver was told is never given out again
 ([[sub-kernel-hwcap]], [[sub-kernel-devmem]]).
 
 ## Data structures

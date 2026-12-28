@@ -87,18 +87,18 @@ void devmem_unused(struct page *p, u64 bytes) {
     spin_unlock(&g_lock);
 }
 
-bool devmem_mark(u64 bytes) {
+enum devmem_mark devmem_mark(bool *is, u64 bytes) {
+    enum devmem_mark m = DEVMEM_BEFORE;
     spin_lock(&g_lock);
-    const bool room = bytes <= DEVICES_SIZE - g_marked;
-    if (room) g_marked += bytes;
+    if (!*is) {
+        m = bytes <= DEVICES_SIZE - g_marked ? DEVMEM_FIRST : DEVMEM_NO_ROOM;
+        if (m == DEVMEM_FIRST) {
+            g_marked += bytes;
+            *is = true;
+        }
+    }
     spin_unlock(&g_lock);
-    return room;
-}
-
-void devmem_unmark(u64 bytes) {
-    spin_lock(&g_lock);
-    g_marked -= bytes;
-    spin_unlock(&g_lock);
+    return m;
 }
 
 static bool same_name(const char *a, const char *b) {
@@ -128,7 +128,8 @@ void devmem_left_behind(const char *who, u64 bytes) {
     spin_unlock(&g_lock);
 }
 
-// Takes what is to be said, as a line. False when there is nothing.
+// Takes what is to be said, as a line. False when there is nothing. tools/test.sh and tools/test-interactive.sh
+// look for it, for on QEMU's machine it is a fault.
 static bool take_line(struct cons_diag_line *l, struct unsaid *u) {
     if (__atomic_load_n(&g_unsaid.bytes, __ATOMIC_RELAXED) == 0) return false;
     spin_lock(&g_lock);
@@ -150,6 +151,12 @@ static bool take_line(struct cons_diag_line *l, struct unsaid *u) {
 }
 
 #ifdef KERNEL_TESTS
+void devmem_unmark_for_test(u64 bytes) {
+    spin_lock(&g_lock);
+    g_marked -= bytes;
+    spin_unlock(&g_lock);
+}
+
 bool devmem_say_into(struct cons_diag_line *l) {
     struct unsaid u;
     return take_line(l, &u);

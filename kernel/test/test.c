@@ -5306,6 +5306,7 @@ struct test_case g_tests[] = {
     { "devmem.a_frame_wants_an_allowance_as_large", test_devmem_a_frame_wants_an_allowance_as_large, false, NULL },
     { "devmem.a_device_may_outlive_its_driver", test_devmem_a_device_may_outlive_its_driver, false, NULL },
     { "devmem.its_pages_go_to_nobody_again", test_devmem_its_pages_go_to_nobody_again, false, NULL },
+    { "devmem.a_map_that_fails_tells_nobody", test_devmem_a_map_that_fails_tells_nobody, false, NULL },
     { "devmem.only_so_much_is_told", test_devmem_only_so_much_is_told, false, NULL },
     { "devmem.no_room_is_no_buffer", test_devmem_no_room_is_no_buffer, false, NULL },
     { "devmem.says_who_and_how_much", test_devmem_says_who_and_how_much, false, NULL },

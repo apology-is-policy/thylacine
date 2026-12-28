@@ -515,6 +515,14 @@ case "$result" in
             grep -a 'devsrv: no place for the service ' "$LOG_FILE" >&2 || true
             exit 1
         fi
+        # QEMU's machine has no device that the kernel could not stop, so no program's buffers are lost there
+        # (mm/devmem.c says so in this line). The suite's own come from the kernel.
+        lost="$(grep -aE 'devices: .+ leaves? [0-9]+ KiB behind' "$LOG_FILE" | grep -av 'devices: the kernel leaves ' || true)"
+        if [[ -n "$lost" ]]; then
+            echo "==> FAIL: a program's buffers were taken for ones that a device may still go to." >&2
+            echo "$lost" >&2
+            exit 1
+        fi
         # A close's unlock that never reached a live server: the open keeps its
         # locks until its last reference clunks the fid.
         if grep -aq '9p: close: unlock of fid' "$LOG_FILE"; then

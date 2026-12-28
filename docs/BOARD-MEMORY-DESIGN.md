@@ -606,9 +606,13 @@ only reads shows or plays what somebody else has put there. Nothing reaches this
   that this program may drive*, or not. It can when the program's
   allowance names something and all of it is virtio slots and PCI functions. It cannot when there is one other window among
   them, and also when the allowance has buffers and no registers at all: then somebody else's device goes there, as for a
-  request that is handed to the firmware through another program. Every buffer of the region is marked so, whoever asks. (My first
+  request that is handed to the firmware through another program. Not so for a surface or a GPU's buffer: another program's device comes
+  to those by the import of the seat alone (`SYS_SEAT_IMPORT`), and that program is asked for itself. The compositor is such a one. Without this
+  exception every window it closed was lost, and after 64 MiB no desktop of QEMU's machine opened another (round 51). Every buffer of the region is marked so, whoever asks. (My first
   form marked a plain buffer when it was made. The review found the two ways around it: a surface or a GPU's buffer of such a driver,
   and a buffer that somebody else had made.)
+- The mark, the bytes it takes from the bound and the look whether it is there are one step under one lock, and a call that fails has marked nothing:
+  `SYS_DMA_MAP` maps first and tells last.
 - A buffer whose address nobody was told goes back, since no device can know of it. In the region that is so for the last piece of
   either side; any other is lost as well, for there is no list of holes.
 - **Buffers of the second sort are set aside** once their last user is gone, as they are and not zeroed, whether the maker has died, has
@@ -617,7 +621,7 @@ only reads shows or plays what somebody else has put there. Nothing reaches this
   follows an old descriptor, would hit new contents at an old address.
 - **It is said and bounded.** A line on the console names the program and the size, and the sum can be read. The region is the bound: when
   it is used up, plain buffers are refused, and the board wants a restart. Where there is no region the bound is 64 MiB as well, over all
-  that is marked, in use and lost: past it such a program is told no address (`ENOMEM`), and nothing is mapped. A bound over the lost ones
+  that is marked, in use and lost: past it such a program is told no address (`ENOMEM`); a buffer in several pieces, which has no one address, is mapped and its list refused. A bound over the lost ones
   alone, as at first, is none, since what is in use can only be lost later. The
   line comes when a program is gone and has the sum of what it leaves; `/ctl/memory` has what was given out and what is lost.
 - **Pages come back** only when the kernel itself can stop that device: a table of kinds, each with a bounded stop that the
@@ -650,7 +654,8 @@ to such a buffer (`kobj_dma_free_internal`) counts it as set aside and says so; 
 for exactly that size and only to a program with an allowance of its own that is as large. On such a board nobody is told the address of a surface or
 of a GPU's buffer, since no device may be sent there. These pages are in no memory account: the region is their bound.
 
-**Open:** a bound on what one driver can take of the region. Today an allowance bounds each buffer and not their sum.
+**Open:** a bound on what one driver can take of the region, or of the 64 MiB where there is none: a living driver takes room from the others.
+Today an allowance bounds each buffer and not their sum.
 
 ## 21. A line that two devices share (planned, 2026-12-28; no code)
 

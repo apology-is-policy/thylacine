@@ -123,7 +123,8 @@ there might not reach it.
 of it is told to a program (`SYS_DMA_MAP`, `SYS_DMA_SEGMENTS`): all of the region, and elsewhere when that program's device is one that the kernel cannot stop
 (`allowance_outlived`, [[sub-kernel-allowance]]). The last reference then sets the pages aside (`pages_set_aside`)
 and counts them under the name of the first that was told. Every way out of a program ends in `kobj_dma_free_internal`, so
-there is one place for it. The mark is made at the telling because at the end there may be nobody left to ask, and because before it no device can know the place. Elsewhere than in the region
+there is one place for it. `SYS_DMA_MAP` tells last, behind all that can fail, and takes its mapping back when the
+mark is refused. The mark is made at the telling because at the end there may be nobody left to ask, and because before it no device can know the place. Elsewhere than in the region
 the mark is refused past 64 MiB ([[sub-kernel-devmem]]), and the call then answers `-T_E_NOMEM`.
 
 **Registers that go stop their device** (audit round 50). The last reference to a register range resets the virtio transports in it before the claim

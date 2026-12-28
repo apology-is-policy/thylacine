@@ -169,7 +169,8 @@ void test_devmem_a_surface_has_no_address_there(void) {
     TEST_ASSERT(p && plain && is[0] && is[1], "a driver, a buffer, a surface and a GPU's buffer");
     p->caps |= CAP_HW_CREATE;
     const rights_t all = RIGHT_READ | RIGHT_WRITE | RIGHT_MAP;
-    (void)sys_dma_map_for_proc(p, (u64)handle_alloc(p, KOBJ_DMA, all, plain), AT, VMA_PROT_RW);
+    // The list goes to a program that is not this one, so no copy succeeds; the mark is made before it.
+    const s64 copied = sys_dma_segments_for_proc(p, (u64)handle_alloc(p, KOBJ_DMA, all, plain), AT, 64);
     const bool told = plain->aside;
     s64 map[2], list[2];
     bool mark[2];
@@ -180,7 +181,7 @@ void test_devmem_a_surface_has_no_address_there(void) {
         mark[i] = is[i]->aside;
     }
     drop(p);
-    TEST_ASSERT(told, "a buffer's address is told and nothing marks it");
+    TEST_ASSERT(copied == -1 && told, "the list does not tell a buffer's address");
     for (u32 i = 0; i < 2; i++) {
         TEST_EXPECT_EQ(map[i], (s64)SYS_DMA_MAP_PA_SCATTERED, "the map tells an address");
         TEST_ASSERT(list[i] == -1 && !mark[i], "the list tells an address");
@@ -200,30 +201,38 @@ void test_devmem_a_frame_wants_an_allowance_as_large(void) {
     struct KObj_DMA *const k = kobj_dma_create_for(mine, DEVMEM_FRAME, &e[3]);
     const paddr_t at = k ? kobj_dma_pa_at(k, 0) : 0;
     const bool whole = k && kobj_dma_pa_at(k, DEVMEM_FRAME - 1) == at + DEVMEM_FRAME - 1 && kobj_dma_block_len(k, 0) == DEVMEM_FRAME && k->nblk == 1;
+    // Nobody was told, so the next one is the same, and empty again in all its parts.
+    u32 dirty = 0;
+    if (k) for (u64 i = 0; i < DEVMEM_FRAME; i += PAGE_SIZE) *(volatile u64 *)pa_to_kva(at + i) = ~0ull;
     if (k) kobj_dma_unref(k);
+    struct KObj_DMA *const next = k ? kobj_dma_create_for(mine, DEVMEM_FRAME, NULL) : NULL;
+    const bool same = next && kobj_dma_pa_at(next, 0) == at;
+    if (next) for (u64 i = 0; i < DEVMEM_FRAME; i += PAGE_SIZE) dirty += *(volatile u64 *)pa_to_kva(at + i) != 0;
+    if (next) kobj_dma_unref(next);
     drop(broad);
     drop(mine);
     TEST_ASSERT(!no && e[0] == -T_E_INVAL, "a program without an allowance of its own has a frame");
     TEST_ASSERT(!less && e[1] == -T_E_INVAL && !more && e[2] == -T_E_INVAL, "a piece of nearly that size is given");
     TEST_ASSERT(region ? whole && at % DEVMEM_FRAME == 0 : !k && e[3] == -T_E_INVAL, "the frame");
+    TEST_ASSERT(!region || (same && dirty == 0), "a frame has something in it");
 }
 
 void test_devmem_a_device_may_outlive_its_driver(void) {
-    static const struct { struct hw_window w[2]; u32 windows, functions; bool outlives; const char *what; } is[] = {
+    static const struct { struct hw_window w[2]; u32 windows, functions; bool outlives, imported; const char *what; } is[] = {
         { .functions = 1, .what = "a PCI function goes on" },
-        { .outlives = true, .what = "buffers and no registers: nobody stops the device" },
-        { .w = { { 0x1000, PAGE_SIZE } }, .windows = 1, .outlives = true, .what = "registers that nobody knows are taken for virtio's" },
-        { .w = { { 0x1000, PAGE_SIZE } }, .windows = 1, .functions = 1, .outlives = true, .what = "a PCI function beside them makes them known" },
+        { .outlives = true, .imported = false, .what = "buffers and no registers: nobody stops the device, but whoever imports one is asked himself" },
+        { .w = { { 0x1000, PAGE_SIZE } }, .windows = 1, .outlives = true, .imported = true, .what = "registers that nobody knows are taken for virtio's" },
+        { .w = { { 0x1000, PAGE_SIZE } }, .windows = 1, .functions = 1, .outlives = true, .imported = true, .what = "a PCI function beside them makes them known" },
         { .w = { { 0x1000, 0 } }, .windows = 1, .functions = 1, .what = "a window of nothing is registers" },
-        { .w = { { 0x1000, 0 } }, .windows = 1, .outlives = true, .what = "a window of nothing is a device that can be stopped" },
+        { .w = { { 0x1000, 0 } }, .windows = 1, .outlives = true, .imported = false, .what = "a window of nothing is a device that can be stopped" },
     };
-    TEST_ASSERT(!allowance_outlived(NULL), "nobody");
+    TEST_ASSERT(!allowance_outlived(NULL, false) && !allowance_outlived(NULL, true), "nobody");
     for (u32 i = 0; i < sizeof is / sizeof is[0]; i++) {
         struct Proc *p = driver(is[i].w, is[i].windows, PAGE_SIZE, is[i].functions);
         TEST_ASSERT(p != NULL, "a driver");
-        const bool said = allowance_outlived(p);
+        const bool said = allowance_outlived(p, false), imported = allowance_outlived(p, true);
         drop(p);
-        TEST_ASSERT(said == is[i].outlives, is[i].what);
+        TEST_ASSERT(said == is[i].outlives && imported == is[i].imported, is[i].what);
     }
     if (!test_board_has(virtio_mmio_dev_count() > 1, "two virtio-mmio slots")) return;
     const struct virtio_mmio_dev *const a = virtio_mmio_dev_get(0);
@@ -234,31 +243,32 @@ void test_devmem_a_device_may_outlive_its_driver(void) {
     for (u32 n = 1; n <= 2; n++) {
         struct Proc *p = driver(w, n, PAGE_SIZE, 0);
         TEST_ASSERT(p != NULL, "a driver");
-        const bool said = allowance_outlived(p);
+        const bool said = allowance_outlived(p, false);
         drop(p);
         TEST_ASSERT(said == (n == 2), n == 2 ? "one window that is not virtio's is passed over" : "a virtio slot goes on");
     }
 }
 
 // Whatever kind it is, and whoever was told where it lies: nobody, a driver whose device the kernel
-// stops, and one whose device goes on.
+// stops, one whose device goes on, and one with buffers and no registers, as the compositor is. That one
+// sends no device to a surface or a GPU's buffer: what it lets go of is there for the next window.
 void test_devmem_its_pages_go_to_nobody_again(void) {
     const struct hw_window own = { 0x1000, PAGE_SIZE };
-    struct Proc *const to[3] = { NULL, driver(NULL, 0, MIB, 1), driver(&own, 1, MIB, 0) };
-    TEST_ASSERT(to[1] != NULL && to[2] != NULL, "two drivers");
+    struct Proc *const to[4] = { NULL, driver(NULL, 0, MIB, 1), driver(&own, 1, MIB, 0), driver(NULL, 0, MIB, 0) };
+    TEST_ASSERT(to[1] != NULL && to[2] != NULL && to[3] != NULL, "three drivers");
     struct MemoryAccount *const mine = account_current();
     const u64 size = 16 * PAGE_SIZE;
     kobj_dma_unref(kobj_dma_create_weave(size, NULL));      // the slab of its record is there from now on
     const char *wrong = NULL;
-    for (u32 i = 0; i < 9 && !wrong; i++) {
-        const u32 kind = i / 3, who = i % 3;
+    for (u32 i = 0; i < 12 && !wrong; i++) {
+        const u32 kind = i / 4, who = i % 4;
         const u64 free = phys_free_pages(), paid = account_used(mine, CLASS_ALLOC);
         const struct devmem_count before = devmem_counts();
         struct KObj_DMA *k = kind == 0 ? kobj_dma_create_for(to[2], size, NULL) : kind == 1 ? kobj_dma_create_weave(size, NULL) : kobj_dma_create_gpu_bo(size, NULL);
         const bool uncached = k && k->uncached, told = k && who && kobj_dma_tell(k, to[who]);
         kobj_dma_unref(k);
         const struct devmem_count after = devmem_counts();
-        const u64 gone = who == 2 || (uncached && who) ? size : 0;
+        const u64 gone = who == 2 || (who == 3 && kind == 0) || (uncached && who) ? size : 0;
         if (!k || told != (who != 0)) wrong = "no buffer, or its address may not be told";
         else if (after.left - before.left != gone) wrong = gone ? "what a device may still go to is not counted" : "what no device goes to is lost";
         // A piece of the region begins on a multiple of its size, and what is before it stays taken.
@@ -266,9 +276,39 @@ void test_devmem_its_pages_go_to_nobody_again(void) {
         else if (free - phys_free_pages() != (uncached ? 0 : gone / PAGE_SIZE)) wrong = gone ? "pages that a device may still go to are given out again" : "pages that no device goes to are lost";
         else if (account_used(mine, CLASS_ALLOC) != paid) wrong = "somebody goes on paying";
     }
-    drop(to[1]);
-    drop(to[2]);
+    for (u32 i = 1; i < 4; i++) drop(to[i]);
     TEST_ASSERT(!wrong, wrong);
+}
+
+// As if for one more buffer.
+static enum devmem_mark marks(u64 bytes) {
+    bool is = false;
+    const enum devmem_mark m = devmem_mark(&is, bytes);
+    return is == (m == DEVMEM_FIRST) ? m : DEVMEM_BEFORE;
+}
+
+// Nobody was told anything by a call that fails.
+void test_devmem_a_map_that_fails_tells_nobody(void) {
+    const struct hw_window own = { 0x1000, PAGE_SIZE };
+    struct Proc *p = driver(&own, 1, MIB, 0);
+    struct KObj_DMA *k[2] = { kobj_dma_create_for(p, PAGE_SIZE, NULL), kobj_dma_create_for(p, PAGE_SIZE, NULL) };
+    TEST_ASSERT(p && k[0] && k[1], "a driver and two buffers");
+    p->caps |= CAP_HW_CREATE;
+    const struct devmem_count before = devmem_counts();
+    s64 map[3];
+    bool mark[3];
+    hidx_t h[2];
+    for (u32 i = 0; i < 2; i++) h[i] = handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, k[i]);
+    for (u32 i = 0; i < 3; i++) {       // the second one where the first one is, and then beside it
+        map[i] = sys_dma_map_for_proc(p, (u64)h[i > 0], AT + (i / 2) * PAGE_SIZE, VMA_PROT_RW);
+        mark[i] = k[i > 0]->aside;
+    }
+    const u64 given = devmem_counts().given - before.given;
+    const bool rules = devmem_rules();
+    drop(p);
+    TEST_ASSERT(map[0] >= 0 && mark[0], "a buffer whose address was told is not marked");
+    TEST_ASSERT(map[1] == -1 && !mark[1], "a buffer whose address nobody was told is marked");
+    TEST_ASSERT(map[2] >= 0 && mark[2] && given == (rules ? 0 : 2 * PAGE_SIZE), "the refused call has left something");
 }
 
 // Where devices have no memory of their own there is a bound as well, over what is alive and what is lost.
@@ -283,16 +323,16 @@ void test_devmem_only_so_much_is_told(void) {
     const bool everywhere = !devmem_rules(), first = kobj_dma_tell(early, goes_on);
     u64 taken = 0;
     for (u64 part = DEVICES_SIZE; part >= PAGE_SIZE; part /= 2)
-        while (taken <= DEVICES_SIZE && devmem_mark(part)) taken += part;
+        while (taken <= DEVICES_SIZE && marks(part) == DEVMEM_FIRST) taken += part;
     const u64 given = devmem_counts().given;
     const bool again = kobj_dma_tell(early, goes_on), harmless = kobj_dma_tell(k, stops), late = kobj_dma_tell(k, goes_on);
     const s64 map = everywhere ? sys_dma_map_for_proc(goes_on, (u64)h, AT, VMA_PROT_RW) : -T_E_NOMEM;
     const s64 list = everywhere ? sys_dma_segments_for_proc(goes_on, (u64)h, AT, 64) : -T_E_NOMEM;
     const bool aside = k->aside;
-    devmem_unmark(PAGE_SIZE);
-    const bool last = kobj_dma_tell(k, goes_on), full = !devmem_mark(PAGE_SIZE);
+    devmem_unmark_for_test(PAGE_SIZE);
+    const bool last = kobj_dma_tell(k, goes_on), full = marks(PAGE_SIZE) == DEVMEM_NO_ROOM;
     const s64 mapped = everywhere ? sys_dma_map_for_proc(goes_on, (u64)h, AT, VMA_PROT_RW) : 0;
-    devmem_unmark(taken - PAGE_SIZE);
+    devmem_unmark_for_test(taken - PAGE_SIZE);
     drop(stops);
     drop(goes_on);
     kobj_dma_unref(early);
@@ -337,7 +377,7 @@ void test_devmem_says_who_and_how_much(void) {
     (void)devmem_say_into(&l);
     for (u32 i = 0; i < sizeof is / sizeof is[0]; i++) {
         for (u32 j = 0; j < 3 && is[i].who[j]; j++) {
-            TEST_ASSERT(devmem_rules() || devmem_mark(PAGE_SIZE), "room for a page");
+            TEST_ASSERT(devmem_rules() || marks(PAGE_SIZE) == DEVMEM_FIRST, "room for a page");
             devmem_left_behind(is[i].who[j], PAGE_SIZE);
         }
         cons_diag_line_init(&l, bytes, sizeof bytes);

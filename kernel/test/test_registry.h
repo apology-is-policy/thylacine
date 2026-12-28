@@ -3193,6 +3193,7 @@ void test_devmem_a_surface_has_no_address_there(void);
 void test_devmem_a_frame_wants_an_allowance_as_large(void);
 void test_devmem_a_device_may_outlive_its_driver(void);
 void test_devmem_its_pages_go_to_nobody_again(void);
+void test_devmem_a_map_that_fails_tells_nobody(void);
 void test_devmem_only_so_much_is_told(void);
 void test_devmem_no_room_is_no_buffer(void);
 void test_devmem_says_who_and_how_much(void);

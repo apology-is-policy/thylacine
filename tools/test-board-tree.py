@@ -1405,7 +1405,7 @@ FAULTS: dict[str, tuple[str, ...]] = {
     "map_no_mask_is_none": (": ~0u)) == 0", ": 0u)) == 0"),
     "map_pin_unasked": ("i < DTB_PCI_CHILD; i++)\n            same", "i < DTB_PCI_CHILD - 1u; i++)\n            same"),
     "window_of_another_space": ("& 3u) != space) continue;", "& 2u) != (space & 2u)) continue;"),
-    "window_where_the_bus_has_it": (" || seen_by_cpu(bus, ac, sc, false, &size, &base) != DTB_REG_OK || base != there) return false;", " || (seen_by_cpu(bus, ac, sc, false, size, &base) == DTB_REG_BAD && 0)) return false;"),
+    "window_where_the_bus_has_it": (" || seen_by_cpu(bus, ac, sc, false, &size, &base) != DTB_REG_OK || base != there) return false;", " || (seen_by_cpu(bus, ac, sc, false, &size, &base) == DTB_REG_BAD && 0)) return false;"),
     "window_at_two_places": (" || base != there) return false;", " || (there && 0)) return false;"),
     "window_of_two_cells_always": ("u64 base = prop_cells(p + 12, ac), size", "u64 base = prop_cells(p + 12, 2), size"),
     "window_of_any_host": ("|| cells != 3 || !node_u32", "|| cells == 0 || !node_u32"),

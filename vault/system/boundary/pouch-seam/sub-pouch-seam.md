@@ -12,6 +12,7 @@ code:
   - usr/lib/pouch/patches/0035-pouch-stdio-read-refill.patch
   - usr/lib/pouch/patches/0036-pouch-tmpfile-unlink.patch
   - usr/lib/pouch/patches/0037-pouch-unchecked-sentinel-wrappers.patch
+  - usr/pouch-hello/pouch-hello.c
   - usr/pouch-hello/pouch-hello-malloc.c
   - usr/pouch-hello/pouch-hello-fopen.c
   - usr/pouch-hello/pouch-census.h
@@ -22,7 +23,7 @@ validated-by: [prose, gate-smp]
 locks: []
 design: ["docs/POUCH-DESIGN.md"]
 created: 2026-08-01
-updated: 2026-12-27
+updated: 2026-12-28
 ---
 ## 0078: ioctl's descriptor requests (2026-12-22)
 
@@ -534,7 +535,9 @@ per-call errno approximation built on top of it.
   (it was wrong two rounds running). [[sub-pouch-thread]] claims
   `pouch-hello-threads.c` and `pouch-hello-cancel.c`, and [[sub-pouch-net]] `pouch-hello-sockets.c`;
   this one claims the two provers whose new legs pin mechanisms described
-  here, not the directory. joey matches each prover on a LEG CENSUS
+  here, and `pouch-hello.c`, not the directory. (That one's clock leg takes the wall clock of a machine without
+  a clock chip for what it is, the time since the start: ARCH 22.6. A Raspberry Pi has none, and until 2026-12-28 the
+  probe wanted a date after 2020 and ended the start of our first real board.) joey matches each prover on a LEG CENSUS
   (`<name>: legs=a,b,c: exit 0`), not on `exit 0` alone, so a stale binary
   — the bake traps that skip a populate — cannot pass for a new one. The
   strings live in ONE header, `usr/pouch-hello/pouch-census.h`, read by

@@ -998,11 +998,10 @@ s64 sys_dma_map_for_proc(struct Proc *p, u64 hraw, u64 vaddr, u64 prot_raw) {
     if (!kd)                               { handle_put(&hh); return -1; }
     if (kd->magic != KOBJ_DMA_MAGIC)       { handle_put(&hh); return -1; }
 
-    // Whether the answer is an address; if so, that is settled before anything is mapped.
-    // A skein has several. A surface or a GPU's buffer where devices have a part of the memory to
-    // themselves lies anywhere, and a device that is sent there may end up elsewhere.
+    // Whether the answer is an address. A skein has several. A surface or a GPU's buffer where
+    // devices have a part of the memory to themselves lies anywhere, and a device that is sent
+    // there may end up elsewhere.
     const bool tells = kd->nblk == 1 && (kd->uncached || !devmem_rules());
-    if (tells && !kobj_dma_tell(kd, p))    { handle_put(&hh); return -T_E_NOMEM; }
 
     // The mapping can outlive the handle, so it has a claim of its own (retain.h).
     struct retain_hold *hold;
@@ -1042,6 +1041,16 @@ s64 sys_dma_map_for_proc(struct Proc *p, u64 hraw, u64 vaddr, u64 prot_raw) {
         handle_put(&hh);
         retain_hold_put(hold);
         return -1;
+    }
+    // Only now, for a call that fails tells nobody anything, and then the buffer has to stay
+    // unmarked. No claim is in the mapping yet, and the handle keeps the buffer.
+    if (tells && !kobj_dma_tell(kd, p)) {
+        if (burrow_unmap(p, vaddr, kd->size) != 0) extinction("SYS_DMA_MAP: the mapping just made is not there");
+        burrow_unref(b);
+        spin_unlock(&p->as->lock);
+        handle_put(&hh);
+        retain_hold_put(hold);
+        return -T_E_NOMEM;
     }
     vma_retain_in(p->as, vaddr, b, hold);
     burrow_unref(b);
