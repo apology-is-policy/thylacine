@@ -1451,7 +1451,12 @@ static bool msi_controller(u32 node, struct dtb_pci_msi *out) {
     if (count && (len != 4 || !node_u32(node, "arm,msi-num-spis", &r.spi_count))) return false;
     if (base != count || (base && (r.kind != DTB_MSI_V2M || r.spi_base < 32 ||
         !r.spi_count || (u64)r.spi_base + r.spi_count > 1020))) return false;
-    *out = r; return true;
+    // One by one: as a whole, under -mstrict-align, it is a call to memcpy, which the
+    // kernel does not have.
+    out->pa = r.pa; out->size = r.size;
+    out->kind = r.kind; out->node = r.node; out->device_id = r.device_id;
+    out->spi_base = r.spi_base; out->spi_count = r.spi_count;
+    return true;
 }
 bool dtb_msi_controller_n(u32 index, struct dtb_pci_msi *out) {
     if (!g_dtb.ready || !out) return false;
@@ -1464,8 +1469,12 @@ bool dtb_msi_controller_n(u32 index, struct dtb_pci_msi *out) {
         if (tok == FDT_END) return false;
         if (tok != FDT_BEGIN_NODE) continue;
         u32 node = (u32)((const u8 *)name - dtb_struct_base() - 4);
-        struct dtb_pci_msi r;
-        if (msi_controller(node, &r) && index-- == 0) { *out = r; return true; }
+        if (index != 0) {
+            struct dtb_pci_msi passed_over;
+            if (msi_controller(node, &passed_over)) index--;
+        } else if (msi_controller(node, out)) {
+            return true;
+        }
     }
 }
 VISIBLE_IF_KERNEL_TESTS
@@ -1543,11 +1552,12 @@ bool dtb_pci_msi_route(u16 requester_id, struct dtb_pci_msi *out) {
             found = true; target = node;
         }
     }
-    struct dtb_pci_msi r;
-    if (!found || !dtb_node_enabled(target) || !msi_controller(target, &r)) return false;
+    if (!found || !dtb_node_enabled(target)) return false;
     // msi-parent alone carries no PCI sideband identity. ITS requires msi-map.
-    if (r.kind == DTB_MSI_ITS && !map) return false;
-    r.device_id = device_id; *out = r; return true;
+    if (!map && !node_compat(target, "arm,gic-v2m-frame")) return false;
+    if (!msi_controller(target, out)) return false;
+    out->device_id = device_id;
+    return true;
 }
 
 // MSI frames in these bindings are direct children of their owning GIC.
