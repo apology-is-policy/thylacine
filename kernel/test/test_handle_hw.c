@@ -8,6 +8,7 @@
 //     + clears the INTID claim.
 
 #include "test.h"
+#include "../../arch/arm64/early.h"  // early_console_spi
 #include "../../arch/arm64/exception.h"
 #include <thylacine/allowance.h>    // hw_create_fault_arm_for_test
 #include <thylacine/dma_handle.h>
@@ -28,7 +29,7 @@
 #include <thylacine/types.h>
 
 #include "../../arch/arm64/uart.h"
-#include "../../arch/arm64/timer.h" // TIMER_INTID_EL1_VIRT (R9 F142 test)
+#include "../../arch/arm64/timer.h" // timer_intid
 #include "../../arch/arm64/gic.h"   // gic_max_intid (R12-gic-edge F205 test)
 
 #define TEST_PA_C   0xF00020000ull
@@ -103,7 +104,7 @@ void test_handle_hw_mmio_close_releases_claim(void) {
 
 // R9 F142 (P0) regression: kobj_irq_create rejects kernel-reserved
 // INTIDs. irqfwd_init pre-marks IPI_RESCHED (SGI 0) and
-// TIMER_INTID_EL1_VIRT (PPI 27) in g_intid_claimed[]. A caller
+// the virtual timer's PPI in g_intid_claimed[]. A caller
 // (kernel or syscall path with CAP_HW_CREATE) attempting either MUST
 // receive NULL. Without this, any cap-holding userspace driver could
 // overwrite the timer handler or IPI dispatch entry.
@@ -112,9 +113,9 @@ void test_handle_hw_irq_kernel_reserved_rejected(void) {
     struct KObj_IRQ *k0 = kobj_irq_create(IPI_RESCHED, &e0);
     TEST_ASSERT(k0 == NULL, "kobj_irq_create(IPI_RESCHED=0) must be rejected");
     TEST_EXPECT_EQ(e0, -T_E_BUSY, "the kernel's reservation: EBUSY");
-    struct KObj_IRQ *ktimer = kobj_irq_create(TIMER_INTID_EL1_VIRT, &et);
+    struct KObj_IRQ *ktimer = kobj_irq_create(timer_intid(), &et);
     TEST_ASSERT(ktimer == NULL,
-                "kobj_irq_create(TIMER=27) must be rejected");
+                "kobj_irq_create of the timer must be rejected");
     TEST_EXPECT_EQ(et, -T_E_BUSY, "the kernel's reservation: EBUSY");
 }
 
@@ -270,10 +271,12 @@ void test_handle_hw_irq_create_answers_each_cause(void) {
     s64 held = hwc_call(SYS_IRQ_CREATE, intid, RIGHT_SIGNAL, 0);
     s64 claimed = hwc_call(SYS_IRQ_CREATE, intid, RIGHT_SIGNAL, 0);
     hwc_close(held);
-    s64 kernel_line = hwc_call(SYS_IRQ_CREATE, UART_INTID_PL011, RIGHT_SIGNAL, 0);
+    // The console's own line, when the machine has one.
+    u32 cons_line = 0;
+    s64 kernel_line = early_console_spi(&cons_line, &lvl) ? hwc_call(SYS_IRQ_CREATE, cons_line, RIGHT_SIGNAL, 0) : 0;
     s64 msi_pool = hwc_call(SYS_IRQ_CREATE, GIC_LPI_MIN, RIGHT_SIGNAL, 0);
     s64 pci_line = routed ? hwc_call(SYS_IRQ_CREATE, routed, RIGHT_SIGNAL, 0) : 0;
-    s64 ppi = hwc_call(SYS_IRQ_CREATE, TIMER_INTID_EL1_VIRT, RIGHT_SIGNAL, 0);
+    s64 ppi = hwc_call(SYS_IRQ_CREATE, timer_intid(), RIGHT_SIGNAL, 0);
     s64 beyond = hwc_call(SYS_IRQ_CREATE, (u64)max + 1u, RIGHT_SIGNAL, 0);
     s64 wide = hwc_call(SYS_IRQ_CREATE, (u64)intid | (1ull << 32), RIGHT_SIGNAL, 0);
     s64 no_rights = hwc_call(SYS_IRQ_CREATE, intid, 0, 0);
@@ -285,7 +288,7 @@ void test_handle_hw_irq_create_answers_each_cause(void) {
 
     TEST_ASSERT(held >= 0, "control: a free SPI commits");
     TEST_EXPECT_EQ(claimed, -(s64)T_E_BUSY, "a line already claimed: EBUSY");
-    TEST_EXPECT_EQ(kernel_line, -(s64)T_E_BUSY, "the kernel's UART line: EBUSY");
+    if (cons_line) TEST_EXPECT_EQ(kernel_line, -(s64)T_E_BUSY, "the console's line: EBUSY");
     TEST_EXPECT_EQ(msi_pool, -(s64)T_E_BUSY, "a line of the MSI pool: EBUSY");
     if (routed) TEST_EXPECT_EQ(pci_line, -(s64)T_E_BUSY, "a PCI function's routed line: EBUSY");
     TEST_EXPECT_EQ(ppi, -(s64)T_E_INVAL, "a PPI: EINVAL");

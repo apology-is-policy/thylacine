@@ -5,7 +5,11 @@ parent: moc-kernel-boot
 title: "The pre-C stub and the image layout"
 code:
   - arch/arm64/start.S
+  - arch/arm64/sctlr.h
   - arch/arm64/kernel.ld
+  - arch/arm64/early.c
+  - arch/arm64/early.h
+  - tools/board-boots.py
 audit: hard
 guarded-by: [inv-i16, inv-i21]
 validated-by: [prose, gate-smp, gate-v80-floor]
@@ -14,8 +18,9 @@ abis: [abi-boot-banner]
 design:
   - "docs/ARCHITECTURE.md section 5"
   - "docs/reference/08-exception.md"
+  - "docs/BOARD-MEMORY-DESIGN.md section 13"
 created: 2026-08-02
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -33,9 +38,12 @@ and [[sub-kernel-dtb]] has nothing to parse.
 ## Contract
 
 Entry is the Linux arm64 boot protocol: MMU off, caches off, interrupts masked,
-one CPU running, `x0` = DTB physical address. Entry at EL1 or EL2 is supported;
-EL3 and EL0 halt silently, because reporting the problem needs a stack and a
-UART base neither of which exists yet.
+one CPU running, `x0` = DTB physical address, aligned to eight bytes. The image lies at any
+address that is 512 KiB behind a multiple of 2 MiB, as it was linked; the pages of the tree are
+nobody else's. Entry at EL1 or EL2 is supported; one at EL3 leaves a number in memory, because reporting
+the problem needs a stack and a console neither of which exists yet. On a Cortex-A72 the
+loader has to have set `CPUECTLR_EL1.SMPEN` on every core, which its manual wants before any
+maintenance of caches or TLB.
 
 On exit the kernel is executing `boot_main` at a randomized high virtual address
 with `SP_EL1` anchored to the same image's high-VA boot stack. `boot_main` never
@@ -43,13 +51,37 @@ returns; if it does, the stub falls through to the halt loop.
 
 ## Mechanism
 
-**Establish the exception level.** `CurrentEL` selects between proceeding
-directly and the canonical EL2→EL1 drop (`HCR_EL2.RW`, timer access, no stage-2,
-a known `SCTLR_EL1`, then `eret` with the general registers — including the DTB
-pointer — preserved). Which path was taken is recorded and surfaced in the
-banner, because on bare-metal firmware that boots at EL2 it is the first thing
-worth knowing. On QEMU virt the EL2 arm is dead code, kept exercised by review
-rather than by execution.
+**Refuse a load address that cannot work.** The high map is made of the linker's own offsets in
+2 MiB, so an image that lies otherwise in its 2 MiB would jump to a wild address much later. That
+is asked first, before the exception level. A tree that begins in the image, or reaches into it,
+is refused before the BSS clear destroys it; only its header is read for that. Neither stop has a
+console to speak on: the number stays in `_boot_stop` (1 and 2), for whoever can read the memory. So do 3,
+an entry at EL3, 4, a CPU whose EL2 is a hypervisor's host for good (`HCR_EL2.E2H` reads as one, and the other registers of
+EL2 mean something else then), and 5 and 6, below.
+
+**Establish the exception level.** `CurrentEL` selects between proceeding directly and
+`drop_to_el1`, which the secondaries take as well where they start at EL2, by PSCI or out of a
+spin table (`secondary_spin_entry`, [[sub-kernel-sched-smp]]). The architecture
+leaves the EL2 registers undefined at reset and firmware need not have set them, so each one that
+has a say in what EL1 may do is given a value: no stage 2 and no trap, FP and the PMU left to EL1,
+the counters with no offset, EL2's own timer off, the ID registers answering as they are, the
+GICv3 interface by system registers. A register of a feature that the CPU does not have is
+undefined too, so the traps of pointer authentication, the PMU, the GICv3 and FEAT_FGT are asked
+for in the ID registers first. EL2 is left with vectors of its own (`el2_vectors`, 2026-12-28), which do nothing but
+leave 5 in `_boot_stop`, `ESR_EL2` in its upper half, and park the CPU: a trap that was forgotten, or an HVC, for which a
+tree may ask though that EL2 was ours. `psci_init` does not take such a tree at its word ([[sub-kernel-power]]).
+On a Cortex-A72 up to r0p3 bit 32 of `CPUACTLR_EL1` is set here, Arm's cure of erratum 859971: such a CPU may fetch
+the first 64 bytes of a page that is not executable when an executable one lies before it, and a program chooses
+where a device's registers are mapped. A Trusted Firmware built with the workaround has set the bit, and then nothing is written.
+One built without it traps the write to itself and ends the CPU: 6 is in `_boot_stop` while it is tried.
+Which path was taken is recorded and surfaced in the banner.
+`THYLACINE_EL2=1` makes `tools/run-vm.sh` enter at EL2.
+
+**Give `SCTLR_EL1` its value, whoever came before** (`sctlr.h`, 2026-12-28), on both ways in and on every CPU. Only
+the way from EL2 did until then; at EL1 the kernel ran with what it found, three values on three machines. It is QEMU's own
+value with the bits that are RES1 on a CPU whose programs are AArch64 alone: a stack pointer that is not on 16 bytes
+faults, a program may wait. PAC and BTI are added by `pac_apply_this_cpu` and the MMU by `mmu_program_this_cpu`; a secondary whose word is
+not the boot CPU's in the end stops the boot.
 
 **Take the stack, in the right bank.** `SPSel` is asserted to 1 *before* the
 stack pointer is written, so the write lands in `SP_EL1` regardless of how
@@ -57,7 +89,12 @@ firmware left the bank. This is [[inv-i21]] at its origin: the kernel is
 uniformly EL1h from its first instruction, so a thread's execution mode is never
 a function of its scheduling history.
 
-**Clear BSS, then make the per-CPU registers deterministic.** `TPIDR_EL0`,
+**Throw away what lies over the BSS, then clear it.** The boot protocol obliges a loader to clean what it loaded, and that
+is the file. The BSS is only free for use: lines of the loader's own may lie dirty over it, and one written back later would come
+down on what is stored past the cache from here to the MMU, the page tables among it (Linux does the same for its first
+tables). So the lines are invalidated before the first store (2026-12-28), and all of the image's once more below.
+
+**Make the per-CPU registers deterministic.** `TPIDR_EL0`,
 `TPIDR_EL1` and `TPIDRRO_EL0` have architecturally UNKNOWN reset values, so "BSS
 is zero" does not cover them — a pre-`thread_init` read of `current_thread()`
 would otherwise return firmware residue, and `TPIDR_EL0` would leak that residue
@@ -105,7 +142,24 @@ must authenticate on whichever CPU resumes the thread. Both routines are leaf
 functions with no compiler prologue, because the routine that enables PAC cannot
 itself have signed a return address with a key that is not yet loaded.
 
-**Randomize and relocate**, then enable the MMU — see [[sub-kernel-kaslr]].
+**Look at the board before a table is written** (`early_inventory`, 2026-12-28). The tree is
+read, the map of memory made ([[sub-kernel-mm-phys]]) and the console found
+([[sub-kernel-uart]]), all with the MMU off, so that a board which contradicts itself stops here,
+with a line on its console when it has one that is safe to write to. That it is safe is known only
+when every bank and all that firmware keeps is on the map, so a stop before that says its line to
+memory alone. How long each part took is kept in raw counts and printed later on the banner's
+`early:` line; no emulator tells what an access costs there.
+
+**Randomize and relocate** — see [[sub-kernel-kaslr]] — then write the first tables and the
+console's high address (`early_tables`, [[sub-kernel-mmu]]).
+
+**Throw away what the caches hold of the image, then turn the MMU on.** All that was stored until
+then went past the cache, and the boot protocol lets clean lines of the image's range be in it at
+entry: a walk would find an old line where a table is. So one piece of assembly, with no stack and
+no store in it, invalidates every line from `_kernel_start` to `_kernel_end` and calls
+`mmu_program_this_cpu`, a leaf without a frame. Invalidate and not clean: a clean would write an
+old line over what was just stored. The boot CPU alone does it; by the time a secondary comes these
+lines are in use.
 
 **Re-anchor and long-branch.** The stack pointer taken earlier is a load PA;
 after the MMU is on, it must move to the high VA of the same physical memory,
@@ -127,6 +181,12 @@ a page boundary so `.text` can be RX, `.rodata` R, `.data`/`.bss` RW with no
 spillover — I-12 (W^X) begins as a *layout* property here, before any PTE
 exists; its enforcement home is the MMU, unswept. The boot stack lives in BSS with a guard page immediately below it, so an
 overflow takes a translation fault instead of quietly eating BSS.
+
+**The rules of the time before the MMU** stand in `early.h`, for every file with code that runs
+then: no access that is not aligned to its own size (those files are built with
+`-mstrict-align`, listed in `kernel/CMakeLists.txt`), no exclusive, and no pointer that the image
+holds ready, for that is a link address. No table of strings, for one: the banner's words for why
+there is no console are read after the MMU is on.
 
 The image, with the firmware's reservation in front of it, must fit the window the MMU maps at page grain (ARCH 6.2): 8 MiB, and 16 MiB in a sanitizer's kernel with the suite. The build gives the linker the size (`KERNEL_WINDOW_BITS`), and one assertion fails a link that overflows it. A second fails 256 KiB earlier. Every test static grows the image, so without the floor the first warning would be every build with the suite failing at once. When the UBSan image shared the 8 MiB it was the nearest to the limit; since 2026-12-26 it has a window of its own with half of it free, and the ordinary kernel with the suite is the nearest: 184 KiB from its floor on main that night. `tools/build.sh` says after each link how far the kernel it has built is from it. The floor is a build-policy margin, not the limit ARCH 6.2 names: that stays the window assertion. The remedy the floor's message names is moving large test buffers to the heap through the harness's `test_scratch`, or `test_fixture` for one a kernel thread may still reach after its test ([[sub-substrate-kernel-suite]]), as ARCH 6.2 already asks, not lowering the floor. The suite's files inline only what is marked `inline` (`-fno-inline-functions`, `kernel/CMakeLists.txt`), the kernel's own are compiled as they ship: the tests are half of the image, and their helpers inlined at each use were 406 KiB of the UBSan one (2026-12-25). `-Os` would save 40 more and does not link: it calls `memcpy` and `memset`, which the kernel has not. In a sanitizer build only, the suite's loops are not unrolled and the instruction sequences it repeats are shared (`-fno-unroll-loops -moutline`): with 135 tests more than main's 3137 that image had come to 8104 KiB with the reservation, 168 past the floor, and it is 7788 so, 148 under it (2026-12-26). No check is dropped by the two options, and the default image is the same to the byte. That was one landing's room, so the sanitizer's window became 16 MiB the same day. A backtrace out of a test may name an `OUTLINED_FUNCTION_n` there, with the test as its caller. What counts is the link with the symbol table, which is the second one and some 270 KiB larger than the first.
 
@@ -168,7 +228,7 @@ vectored somewhere arbitrary, and the failure mode was silence, since a wrong
 vector base reports nothing. The boot CPU now installs it twice. At the load PA,
 right after the BSS clear and before the first C call, so a fault in pre-MMU C
 reaches `fault.c` and prints through the extinction path's MMU-off arm; the PA
-stays fetchable after `mmu_enable` through the TTBR0 identity. Then at the high
+stays fetchable with the MMU on, through the TTBR0 identity. Then at the high
 VA, before the long branch to `boot_main`, because `boot_main` later retires that
 identity. A secondary installs only the high VA, after its MMU is on: it must
 take no exception with the MMU off, since the MMU-off extinction path skips the
@@ -190,21 +250,22 @@ boot instead of reopening the silent window.
 
 ## Error paths
 
-Deliberately mute. A wrong entry EL, an invalid secondary index, and a
-`boot_main` that returns all reach the same halt loop with no output, because
-every reporting channel needs something not yet established. The halt loop
+Deliberately mute. An invalid secondary index and a
+`boot_main` that returns reach the same halt loop with no output, because
+every reporting channel needs something not yet established. A wrong load address, a tree over
+the image, a wrong entry EL, an EL2 that is not ours to leave and a trap to one that we left have their number in `_boot_stop`. From `early_inventory` on, a stop is an
+`EXTINCTION:` line, on the console or in memory. The halt loop
 carries a branch-target landing pad even though every current reach is a direct
 branch — one instruction against the class of bug where a future indirect
 dispatch into it faults.
 
-An unsupported relocation type is the one loud failure: a breakpoint instruction,
-chosen because there is no console and no exception handler yet, so the only
-available report is to stop in a way a debugger can see.
+An unsupported relocation type is a breakpoint instruction. The vectors stand by then, at their load address, and the
+console is found, so it ends as an `EXTINCTION:` line like any other.
 
 ## Performance
 
 Not a factor; the whole stub is a few hundred instructions. The boot-time budget
-is measured from a counter read taken as the very first act of `_real_start`,
+is measured from a counter read taken as the first act of `_el1_main`,
 before BSS is cleared — which is why the value is stashed in a callee-saved
 register and written to memory only after the clear.
 
@@ -246,7 +307,14 @@ register and written to memory only after the clear.
   a compile-time assertion on the C side that names the other copy. The linker
   script's link address and window are compared with C's at the link, by two
   assertions over symbols that `kaslr.c` exports ([[sub-kernel-kaslr]]).
-- The EL2 entry path is unexercised on every current target.
+- `tools/board-boots.py` drives the entry, and the boot up to the first program, on boards that QEMU's own is not: the image and the
+  tree in other places, no tree, a tree over the image, memory in two banks with a hole, a console
+  that is off, unknown or missing, an interrupt controller whose frames have no place or are another CPU's, messages on the
+  console's line, controllers and slots that the tree puts over memory, CPUs in another
+  order, off, or with no way to be started. Two of its
+  boards are QEMU's Raspberry Pi 4 with the uConsole's own tree. On four more the tree says what devices reach: a part, only the end, too
+little, and something that cannot be. The clean lines that a board's loader leaves behind are not
+  among them: no emulator has a cache.
 
 ## Caveats
 
@@ -282,8 +350,9 @@ full, 2026-08-02, during the boot sweep. Re-read 2026-08-16 at `efd83109` —
 trampoline's determinism fix and its instrumentation
 ([[chg-2026-08-16-boot-entry-trampoline]]). The linker script carries five
 build-time assertions — link address, boot stack size, guard page size, and two
-about the kernel image fitting inside the fixed page-grain mapping without
-straddling a table boundary. Those two are the only mechanical protection against
+about the kernel image fitting inside the fixed page-grain mapping (the one about a GiB
+boundary went on 2026-12-28: the first map takes a table for each GiB it needs). They are the only
+mechanical protection against
 a layout change that would silently place kernel bytes outside the region the MMU
 maps at page granularity. Re-read 2026-11-20: a sixth assertion, the floor 256 KiB under the 8 MiB window
 ([[chg-2026-11-20-ubsan-headroom]]).

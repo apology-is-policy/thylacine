@@ -1,0 +1,19 @@
+[package]
+name = "cardfs"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+name = "cardfs"
+path = "src/lib.rs"
+
+# The SD card's server (docs/BOARD-STORAGE-DESIGN.md): what it says over 9P. It makes no
+# system call and allocates nothing, so the tests on the host run all of it.
+[dependencies]
+ninep = { path = "../lib/ninep" }
+sdhci = { path = "../lib/sdhci" }
+
+[dev-dependencies]
+sdhci = { path = "../lib/sdhci", features = ["model"] }
