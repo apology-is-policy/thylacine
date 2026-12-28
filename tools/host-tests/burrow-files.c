@@ -6,12 +6,16 @@
 // open anything of its session either (ARCH 21.12 part 7). Whoever drops the last mapping
 // then has to ask the cache, and may only be another call that finishes an unmap: so the
 // Burrow comes back alive, with a handle reference, on the stack of the dead ones. Random
-// calls run here, and in every gap of an unmap or a fork more of them, up to five deep.
+// calls run here, and in every gap of an unmap or a fork, and between a drop of a reference
+// and what follows from it, more of them, up to five deep.
 // What is asked:
 //
 //   - a file is closed once, with no lock held, and when nothing refers to it;
-//   - with no call in progress, a file of a session that nobody holds is open only while a
-//     mapping or a pin is on it;
+//   - with no call in progress, a file of a session that nobody holds, and one that lost a
+//     name while it was open, is open only while a mapping or a pin is on it;
+//   - an image that nobody uses stays in the cache until a map needs its place, its session
+//     ends or its own file loses a name. A file's number may be another file's after that;
+//   - a mapped image is an entry of the cache, or has somebody who pays for its pages;
 //   - at the end every file is closed, no image is cached, and no struct or page is left.
 //
 // One thread, no page tables, and no page of a file is ever read. Usage: SEED CALLS
@@ -34,11 +38,12 @@
 
 // held: the root, and each open file but those that only the cache or a mapping keeps.
 static struct { bool root; int held, open; u64 devno; } g_session[SESSIONS];
-struct file { struct Spoor c; int session; bool handed, closed; struct file *next; };
+struct file { struct Spoor c; int session; bool handed, closed, unnamed, cached; struct file *next; };
 static struct file *g_files;
+static u32 g_version[SESSIONS][PATHS];  // of the file that has the number now
 static u64 g_devno;
 
-enum by { MAP, UNMAP, FORK, EXIT, SESSION, PIN, KINDS };
+enum by { MAP, UNMAP, FORK, EXIT, SESSION, PIN, NAME, KINDS };
 static struct { enum by by; int space; } g_call[DEPTH + 1];
 static int g_depth;
 static u64 g_calls, g_copies, g_gaps, g_died, g_refused, g_closed[KINDS], g_sessions;
@@ -53,6 +58,8 @@ static void close_(struct file *f) {
     if (g_locks)    FAIL("a file is closed under a lock");
     if (f->closed)  FAIL("a file is closed twice");
     if (f->c.ref)   FAIL("a file is closed under a reference");
+    if (f->cached && !f->unnamed && g_session[f->session].held > 0 && g_call[g_depth].by != MAP)
+        FAIL("an image leaves the cache for another file's sake");
     f->closed = true;
     g_session[f->session].open--;
     g_closed[g_call[g_depth].by]++;
@@ -75,6 +82,7 @@ void spoor_clunk(struct Spoor *c) {
 }
 void spoor_keep(struct Spoor *c) {
     alive(c, c->ref)->kept++;
+    file_of(c)->cached = true;
     spoor_clunk(c);
 }
 void spoor_unkeep(struct Spoor *c) {
@@ -89,7 +97,7 @@ static struct Dev g_dev = { .dc = DC, .name = "files", .content_versioned = vers
 static struct Spoor *file_open(int s, u32 path) {
     struct file *f = calloc(1, sizeof(*f));
     f->c = (struct Spoor){ .magic = SPOOR_MAGIC, .dev = &g_dev, .dc = DC, .ref = 1, .kept = 1,
-                           .devno = g_session[s].devno, .qid = { .path = path } };
+                           .devno = g_session[s].devno, .qid = { .path = path, .vers = g_version[s][path] } };
     f->session = s;
     f->next = g_files;
     g_files = f;
@@ -147,6 +155,22 @@ static void copied(struct AddrSpace *as) {
     if (g_locks) FAIL("a copy pauses under a lock");
     g_copies++;
     some_calls();
+}
+
+// Another CPU's turn after a drop: of the many that a call makes, a few.
+static u64 g_after_drops;
+static u32 g_turns;
+static void dropped(const struct Burrow *v, enum burrow_hold at) {
+    if (at != BURROW_AFTER_DROP || g_locks || g_depth >= DEPTH) return;
+    if (v->type == BURROW_TYPE_FILE && v->unnamed && rnd(2)) {
+        g_after_drops++;                    // another image's last drop, which takes this one too
+        for (int s = 0; s < SESSIONS; s++) image_cache_reclaim_unnamed(DC, g_session[s].devno);
+        return;
+    }
+    if (g_turns >= 3 || rnd(20)) return;
+    g_turns++;
+    g_after_drops++;
+    siblings(3, any_call);
 }
 
 static bool map(int space, struct Burrow *b, u64 length, u32 prot) {
@@ -248,6 +272,20 @@ static void session_end(int s) {
     leave();
 }
 
+// The server took a name of the file away. The file may have another, by which it is mapped again,
+// or be gone, and its number the next file's.
+static void name_gone(void) {
+    const int s = (int)rnd(SESSIONS);
+    const u32 path = rnd(PATHS);
+    if (!g_session[s].open) return;
+    (void)enter(NAME, -1);
+    for (struct file *f = g_files; f; f = f->next)
+        if (!f->closed && f->session == s && f->c.qid.path == path) f->unnamed = true;
+    if (rnd(2)) g_version[s][path]++;
+    image_cache_name_gone(DC, g_session[s].devno, path);
+    leave();
+}
+
 static void pin(int space) {
     const u32 q = rnd(PINS);
     (void)enter(PIN, -1);
@@ -266,7 +304,7 @@ static void pin(int space) {
 static void any_call(void) {
     const int space = (int)rnd(SPACES);
     g_calls++;
-    switch (rnd(22)) {
+    switch (rnd(26)) {
     case 0: case 1:                 session_begin(); break;
     case 2:                         session_end((int)rnd(SESSIONS)); break;
     case 3: case 4: case 5: case 6: map_file(space); break;
@@ -274,6 +312,7 @@ static void any_call(void) {
     case 9: case 10: case 11:       pin(space); break;
     case 12: case 13:               fork_(space); break;
     case 14:                        if (rnd(4) == 0) exit_(space); break;
+    case 22: case 23: case 24: case 25: name_gone(); break;
     default:                        unmap(space); break;
     }
 }
@@ -291,6 +330,10 @@ static bool on_a_space(const struct Spoor *c) {
 
 // Between two calls. Forgets the files that are closed.
 static void look(void) {
+    for (int p = 0; p < SPACES; p++)
+        for (const struct Vma *v = g_proc[p]->as->vmas; v; v = v->next)
+            if (v->burrow && v->burrow->type == BURROW_TYPE_FILE && !v->burrow->cached && !v->burrow->payer_record)
+                FAIL("the pages of a mapped image are nobody's");
     for (struct file **at = &g_files; *at; ) {
         struct file *f = *at;
         if (f->closed) {
@@ -300,6 +343,8 @@ static void look(void) {
         }
         if (g_session[f->session].held == 0 && !on_a_space(&f->c))
             FAIL("a file of a session that nobody holds stays open: %d references, %d keeps", f->c.ref, f->c.kept);
+        if (f->unnamed && !on_a_space(&f->c))
+            FAIL("a file that lost its name stays open: %d references, %d keeps", f->c.ref, f->c.kept);
         at = &f->next;
     }
 }
@@ -318,6 +363,7 @@ int main(int argc, char **argv) {
     image_cache_init();
     burrow_piece_pause_hook_for_test(paused);
     addrspace_copy_hook_for_test(copied);
+    burrow_hold_hook_for_test(NULL, dropped);
     const u64 structs = g_structs;
     const u32 pages = g_nused;
     for (int p = 0; p < SPACES; p++) {
@@ -327,11 +373,13 @@ int main(int argc, char **argv) {
     for (g_op = 0; g_op < calls; g_op++) {
         g_fail_structs = g_op % 256 < 128 ? 0 : 60;
         g_may_die      = g_op % 512 < 128;
+        g_turns        = 0;
         any_call();
         look();
     }
     g_fail_structs = 0;
     g_may_die = false;
+    burrow_hold_hook_for_test(NULL, NULL);      // nobody else maps from here on
     for (u32 q = 0; q < PINS; q++) {
         burrow_unref(g_pin[q]);
         g_pin[q] = NULL;
@@ -347,11 +395,11 @@ int main(int argc, char **argv) {
     // What a fork takes over of another call's unmap is that call's to free.
     if (g_closed[FORK]) FAIL("a fork closed %llu files", g_closed[FORK]);
     const struct { const char *what; u64 n; } seen[] = {
-        { "calls", g_calls }, { "gaps", g_gaps }, { "pauses of a copy", g_copies }, { "waits for a copy", g_copy_waits }, { "deaths", g_died }, { "refusals", g_refused },
+        { "calls", g_calls }, { "gaps", g_gaps }, { "pauses of a copy", g_copies }, { "turns after a drop", g_after_drops }, { "waits for a copy", g_copy_waits }, { "deaths", g_died }, { "refusals", g_refused },
         { "sessions", g_sessions }, { "images found", image_cache_hits_for_test() },
         { "closed by a map", g_closed[MAP] }, { "by an unmap", g_closed[UNMAP] },
         { "by an exit", g_closed[EXIT] },
-        { "by a session's end", g_closed[SESSION] }, { "by a pin's", g_closed[PIN] } };
+        { "by a session's end", g_closed[SESSION] }, { "by a pin's", g_closed[PIN] }, { "by the loss of a name", g_closed[NAME] } };
     printf("ok:");
     for (u32 i = 0; i < sizeof(seen) / sizeof(seen[0]); i++) printf("%s %llu %s", i ? "," : "", seen[i].n, seen[i].what);
     printf("\n");

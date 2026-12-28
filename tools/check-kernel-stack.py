@@ -110,8 +110,8 @@ NEVER = [
     ("p9_attached_unhold", ["=attached_destroy_inner"], "the file that is handed over holds its session"),
     ("attached_let_go", ["=attached_destroy_inner", "=p9_attached_unhold"],
      "the caller's reference keeps the session, and the cache's files of it are no holders"),
-    ("weft_binding_clunk_unmap", ["=image_cache_reclaim_dev", "=burrow_free_counted"], "the binding holds the ring's memory"),
-    ("weft_binding_release", ["=image_cache_reclaim_dev", "=spoor_unkeep", "=spoor_clunk"], "a ring's memory is no file's"),
+    ("weft_binding_clunk_unmap", ["=image_cache_reclaim_dev", "=image_cache_reclaim_unnamed", "=burrow_free_counted"], "the binding holds the ring's memory"),
+    ("weft_binding_release", ["=image_cache_reclaim_dev", "=image_cache_reclaim_unnamed", "=spoor_unkeep", "=spoor_clunk"], "a ring's memory is no file's"),
 ]
 # (functions, times, reason): how often each of them may be in one chain.
 AGAIN = [
@@ -120,14 +120,14 @@ AGAIN = [
      "a session's last file ends the session that took its place, and that one's last holder lets the "
      "image cache's files of it go"),
     (["attached_destroy_inner"], 2, "the one that took its place ends below it"),
-    (["image_cache_reclaim_dev", "burrow_free_counted", "spoor_unkeep"], 2,
+    (["image_cache_reclaim_dev", "idle_leave", "burrow_free_counted", "spoor_unkeep"], 2,
      "the last image of a dead session ends it, and the one that took its place lets its images go"),
     (["burrow_unref", "burrow_unref_charged"], 3,
      "the drop that leaves an image to the cache alone sends the cache for it, and then as above"),
     (["free_pages"], 2, "a block's last page can let its account go, and that a page of the slab's"),
 ]
 # (function, functions, reason): of those AGAIN names, which are at most once in what is below the function.
-_IMAGE = ["image_cache_reclaim_dev", "burrow_free_counted", "spoor_unkeep", "burrow_unref", "burrow_unref_charged"]
+_IMAGE = ["image_cache_reclaim_dev", "idle_leave", "burrow_free_counted", "spoor_unkeep", "burrow_unref", "burrow_unref_charged"]
 ONCE = [
     ("dev9p_reclaim", _IMAGE, "whose walk wants a number holds the session, so none of its images is the last"),
     ("p9_attached_unhold", _IMAGE, "the file that is handed over holds its session, so none of its images is the last"),
