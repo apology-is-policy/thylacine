@@ -246,6 +246,7 @@ is told that there is a card (the server posts `/srv/card` before its own READY,
 
 1. The owner alone, from RAM: it asks, and the console has the four answers as they came, those that it cannot use too. This build has neither the record nor a
    grant of the controller in it, so the card is not touched whatever the firmware says.
+   The first program is `usr/board-first`: it starts the Warden once, says how it ended, and stays without a login.
 2. Reading alone, from RAM, both partitions, on a card made for this. The bytes to compare with are in the image: both ends of each partition, the middle, reads that
    begin and end inside of a sector, and data that differs from sector to sector and between the partitions, for the same wrong sector read twice agrees with
    itself. One comparison is wrong on purpose and has to fail. The server is told `read-only`, so a write is refused and the log of commands has none. It serves the first program alone, and that

@@ -137,6 +137,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "board-first"
+version = "0.1.0"
+dependencies = [
+ "libthyla-rs",
+]
+
+[[package]]
 name = "board-owner"
 version = "0.1.0"
 dependencies = [

@@ -7,9 +7,13 @@ code:
   - usr/board-owner/src/main.rs
   - usr/board-owner/src/lib.rs
   - usr/board-owner/src/tests.rs
+  - usr/board-first/src/main.rs
+  - usr/board-first/src/lib.rs
+  - usr/board-first/src/tests.rs
   - usr/lib/vcmail/src/lib.rs
   - usr/lib/vcmail/src/tests.rs
   - tools/test-board-owner.py
+  - tools/test-board-first.py
   - tools/test-mailbox.py
 audit: hard
 guarded-by: [inv-i34, inv-i15]
@@ -48,6 +52,10 @@ that property, or with another number of cells, the program ends: there is no ad
 `usr/board-owner/src/lib.rs` makes no system call. `own` asks, then `look` or `hold` runs over a trait that is the Warden in a guest and a list
 of what happened in the tests. From `serve` on nothing is allocated and each page is there (`memory::have_own`): the machine's disks live no
 longer than this program.
+
+`usr/board-first` is `/bin/joey` of the image that only asks, for the emulator and for the unit: it starts `/bin/warden` once, which is
+[[sub-warden]]'s `cm4-query` there, with `T_CAP_HW_CREATE` and nothing else, looks each 100 ms for its end, at most 90 s, says how it ended and stays. A
+Warden that still runs is left alone: nothing else in the machine wants what it holds. No other image has this program.
 
 ## Data structures
 
@@ -97,5 +105,6 @@ firmware that changes the clock between two questions is found late.
 ## Provenance
 
 `tools/test-board-owner.py --mutants`: 10 tests over the real channel and the real record, 41 planted faults.
+`tools/test-board-first.py --mutants`: 4 tests of the first program, 10 planted faults. It was not started on a machine yet.
 `tools/test-mailbox.py --mutants`: the channel, 35 faults. QEMU's firmware does not know the measured rate and the selector, so in a guest
 the owner has to refuse.
