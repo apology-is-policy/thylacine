@@ -94,7 +94,8 @@ class Board:
         self.banks: list[tuple[int, int]] = []
         self.off: list[tuple[int, int]] = []        # memory whose node is not on
         at = self.base
-        if r.random() < 0.02:                       # a whole GiB among them, which one block maps
+        far = r.random() < 0.04                     # a whole GiB behind the one of the image, which one block maps
+        if far:
             self.banks.append((at, 2 * GIB - at % GIB + r.randint(0, 3) * PAGE))
             at += self.banks[0][1]
         for _ in range(r.randint(1, 5)):
@@ -121,6 +122,17 @@ class Board:
         # What the devices of some buses reach: windows in the CPU's addresses.
         near = lambda: self.r.choice((0, self.base, self.base + self.r.randint(0, 64) * MIB))  # noqa: E731
         self.buses = [[(near(), self.r.choice((2 * GIB, 2 * GIB, 2 * GIB, GIB, GIB, 128 * MIB, 68 * MIB, 48 * MIB, 0))) for _ in range(r.randint(1, 3))] for _ in range(r.choice((0, 0, 1, 2, 3)))]
+        if far and r.random() < 0.8:                # and the devices reach nothing below it
+            self.buses = [[((self.base // GIB + 1) * GIB + r.randint(0, 64) * MIB, GIB)]]
+
+    def splits_a_gib(self, want: dict) -> bool:
+        """Is it for the devices alone that one block does not map the GiB that they lie in?"""
+        for at, _ in want.get("devices", []):
+            gib = at // GIB * GIB
+            if (any(a <= gib and gib + GIB <= b for a, b in want["bank"]) and not any(a < gib + GIB and gib < b for a, b in want["nomap"])
+                    and not (self.image < gib + GIB and gib < self.image_end)):
+                return True
+        return False
 
     def spot(self, most: int) -> tuple[int, int]:
         at = self.r.randint(self.base, self.top)
@@ -214,22 +226,23 @@ class Board:
                     free.difference_update(range(start // PAGE, start // PAGE + pages))
                     return True
             return False
-        if place("tables", tables(bank - nomap, outwards(self.image, self.image_end - self.image))):
+        if place("tables", tables(bank - nomap, outwards(self.image, self.image_end - self.image), outwards(devices or 0, DEVICES if devices else 0))):
             place("frames", ((max(bank) + 1 - min(bank)) * FRAME + PAGE - 1) // PAGE)
         if "frames" in said:
             said["free"] = runs(free)
         return said
 
 
-def tables(mapped: set[int], image: set[int]) -> int:
+def tables(mapped: set[int], image: set[int], devices: set[int]) -> int:
     """How many the direct map has below its first: one for each GiB, and for each 2 MiB in it,
-    that is there in part or holds the image."""
+    that is there in part or holds the image. The devices' memory is mapped another way than the
+    rest, in blocks of 2 MiB, so a GiB that has it wants one too."""
     n = 0
-    for size, reach in ((BLOCK // PAGE, None), (GIB // PAGE, None)):
+    for size, unlike in ((BLOCK // PAGE, image), (GIB // PAGE, image | devices)):
         there: dict[int, int] = {}
         for p in mapped:
             there[p // size] = there.get(p // size, 0) + 1
-        whole = {i for i, count in there.items() if count == size} - {p // size for p in image}
+        whole = {i for i, count in there.items() if count == size} - {p // size for p in unlike}
         n += len(there) - len(whole)
     return n
 
@@ -238,7 +251,8 @@ def main() -> int:
     logs, mutants = hostc.arguments(__doc__)
     trees = logs / "trees"
     trees.mkdir()
-    boards, counts = [], {"taken": 0, "refused": 0, "without room": 0, "with memory for devices": 0, "without room for it": 0, "with a whole GiB": 0}
+    boards, counts = [], {"taken": 0, "refused": 0, "without room": 0, "with memory for devices": 0, "without room for it": 0, "with a whole GiB": 0, "with devices in one": 0}
+    first = []                              # what a planted fault is shown before the others
     for i in range(BOARDS):
         board = Board(random.Random(SEED * 100003 + i))
         if board.top > 1 << 32:
@@ -250,13 +264,16 @@ def main() -> int:
         boards.append((i, board.at, want))
         counts["refused" if want is None else "taken" if "free" in want else "without room"] += 1
         counts["with a whole GiB"] += "free" in (want or ()) and any((a + GIB - 1) // GIB * GIB + GIB <= b for a, b in want["bank"])
+        if want and board.splits_a_gib(want):
+            counts["with devices in one"] += 1
+            first.append(boards[-1])
         if want and board.placed is not None:
             counts["with memory for devices" if board.placed else "without room for it"] += 1
 
-    def check(exe: pathlib.Path, work: pathlib.Path, say, some: int | None = None) -> int:
+    def check(exe: pathlib.Path, work: pathlib.Path, say, boards: list = boards) -> int:
         work.mkdir()
         bad = 0
-        lines = [f"{trees / str(i)}.dtb {work / str(i)}.text " + " ".join(f"{x:x}" for x in at) for i, at, _ in boards[:some]]
+        lines = [f"{trees / str(i)}.dtb {work / str(i)}.text " + " ".join(f"{x:x}" for x in at) for i, at, _ in boards]
         with concurrent.futures.ThreadPoolExecutor(PARTS) as pool:
             parts = list(pool.map(lambda n: hostc.answers(exe, ["tables"], lines[n::PARTS], work / f"stderr{n}"), range(PARTS)))
         codes = [parts[k % PARTS][k // PARTS] for k in range(len(lines))]
@@ -280,12 +297,12 @@ def main() -> int:
     if check(hostc.build(PROGRAM, MM["mm/rammap.c"], logs / "clean", *hostc.SANE, *objects, env=FAKES), logs / "true", print):
         print("FAIL")
         return 1
-    if min(counts["taken"], counts["refused"]) < 100 or min(counts["with memory for devices"], counts["without room for it"]) < 40 or not counts["with a whole GiB"]:
+    if min(counts["taken"], counts["refused"]) < 100 or min(counts["with memory for devices"], counts["without room for it"]) < 40 or counts["with devices in one"] < 3:
         print(f"FAIL: there are too few of a kind: {counts}")
         return 1
     for name, faults in FAULTS.items() if mutants else ():
         (logs / MM[name].stem).mkdir()
-        if hostc.unseen(PROGRAM, MM[name], faults, logs / MM[name].stem, lambda *x: check(*x, some=FOR_A_FAULT), others=[p for n, p in MM.items() if n != name], env=FAKES):
+        if hostc.unseen(PROGRAM, MM[name], faults, logs / MM[name].stem, lambda *x: check(*x, boards=first + [b for b in boards[:FOR_A_FAULT] if b not in first]), others=[p for n, p in MM.items() if n != name], env=FAKES):
             print("FAIL")
             return 1
     print(f"PASS: {', '.join(f'{n} {what}' for what, n in counts.items())}" + (f", {sum(map(len, FAULTS.values()))} faults seen" if mutants else ""))

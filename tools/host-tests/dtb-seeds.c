@@ -57,12 +57,11 @@ static int command(const char *what, const char *in, const char *to) {
 int main(void) {
     char what[8], in[1024], to[1024];
     while (scanf("%7s %1023s %1023s", what, in, to) == 3) {
-        int status;
-        pid_t child = fork();
+        const pid_t child = fork_a_case();
         if (child == 0) quit(command(what, in, to));
-        if (child < 0 || waitpid(child, &status, 0) != child) return 2;
-        printf("%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status));
-        fflush(stdout);
+        if (child < 0) return 2;
+        const int rc = case_ended(child);
+        if (rc != 0) return rc;
     }
     return 0;
 }

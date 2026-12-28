@@ -195,12 +195,11 @@ int main(int argc, char **argv) {
     size_t shift;
     if (dtb_init(0) || dtb_health() != DTB_ABSENT) return 5;
     while (scanf("%zu %1023s %1023s", &shift, in, to) == 3) {
-        int status;
-        pid_t child = fork();
+        const pid_t child = fork_a_case();
         if (child == 0) quit(show(shift, in, to, argv + 1));
-        if (child < 0 || waitpid(child, &status, 0) != child) return 2;
-        printf("%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status));
-        fflush(stdout);
+        if (child < 0) return 2;
+        const int rc = case_ended(child);
+        if (rc != 0) return rc;
     }
     return 0;
 }

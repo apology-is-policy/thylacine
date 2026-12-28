@@ -129,12 +129,11 @@ int main(int argc, char **argv) {
     char in[1024], to[1024];
     unsigned long long v[5];
     while (scanf("%1023s %1023s %llx %llx %llx %llx %llx", in, to, &v[0], &v[1], &v[2], &v[3], &v[4]) == 7) {
-        int status;
-        pid_t child = fork();
+        const pid_t child = fork_a_case();
         if (child == 0) quit(board(in, to, (struct ram_boot){ { v[0], v[1] }, v[2], v[3], v[4] }, tables));
-        if (child < 0 || waitpid(child, &status, 0) != child) return 2;
-        printf("%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status));
-        fflush(stdout);
+        if (child < 0) return 2;
+        const int rc = case_ended(child);
+        if (rc != 0) return rc;
     }
     return 0;
 }

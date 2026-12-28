@@ -61,6 +61,8 @@ def answers(exe: pathlib.Path, args: list[str], commands: list[str], log: pathli
                          text=True, capture_output=True, timeout=60)
     log.write_text(run.stderr)
     status = [int(x) for x in run.stdout.split()]
+    if run.returncode == 3 and status:      # one did not end, and those behind it were not asked
+        status += status[-1:] * (len(commands) - len(status))
     if len(status) != len(commands):
         sys.exit(f"FAIL: {exe} answers {len(status)} of {len(commands)} commands, rc {run.returncode}")
     return status
