@@ -151,7 +151,8 @@ FAULTS = {
     # The server: messages.
     "a_frame_without_a_head": (WIRE, "size < P9_HDR_LEN || ", ""),
     "a_frame_too_long": (WIRE, " || size > most {", " {"),
-    "a_length_that_lies": (WIRE, "if h.size as usize != msg.len()", "if false"),
+    "a_length_that_lies": (WIRE, "if self.frame(msg)? != Some(msg.len())", "if self.frame(msg)?.is_none()"),
+    "a_length_not_asked_again": (WIRE, "if self.frame(msg)? != Some(msg.len())", "if peek_header(msg).is_ok_and(|h| h.size as usize != msg.len())"),
     "before_the_version": (WIRE, "if self.msize == 0 && h.mtype != P9_TVERSION", "if false"),
     "fids_outlive_the_version": (WIRE, "                self.fids = [None; 16];\n                let msize", "                let msize"),
     "any_version": (WIRE, 'a.version != b"9P2000.L" || ', ""),

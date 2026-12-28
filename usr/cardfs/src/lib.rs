@@ -97,13 +97,14 @@ impl<D: Disks> Server<D> {
         Ok(Some(size))
     }
 
-    /// Does what the message asks and writes the answer into `out`, which has room for MOST bytes.
+    /// Does what one whole message asks and writes the answer into `out`, which has room for MOST bytes.
     pub fn answer(&mut self, msg: &[u8], out: &mut [u8]) -> Result<usize, Hangup> {
         let bad = Hangup("a message that cannot be read");
-        let Ok(h) = peek_header(msg) else { return Err(bad) };
-        if h.size as usize != msg.len() {
+        // Asked again here: what `frame` said was for the message size of its moment.
+        if self.frame(msg)? != Some(msg.len()) {
             return Err(bad);
         }
+        let Ok(h) = peek_header(msg) else { return Err(bad) };
         if self.msize == 0 && h.mtype != P9_TVERSION {
             return Err(Hangup("a request before the version"));
         }

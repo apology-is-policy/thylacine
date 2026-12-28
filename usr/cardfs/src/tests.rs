@@ -410,6 +410,18 @@ fn what_cannot_be_read_does_nothing() {
     assert_eq!(c.server.answer(&long, &mut vec![0; MOST]), Err(Hangup("a message that cannot be read")));
     assert!(!c.card().seen.iter().any(|c| matches!(c, 24 | 25)));
 
+    // Longer than what both agreed on, though all of it is there.
+    let mut c = Client::new(&mut m);
+    assert_eq!(c.version(535, "9P2000.L").0, 535);
+    c.attach(0).unwrap();
+    c.walk(0, 3, &["3"]).unwrap();
+    c.lopen(3, 2).unwrap();
+    let before = c.card().commands;
+    let long = message(P9_TWRITE, 1, &[&3u32.to_le_bytes(), &0u64.to_le_bytes(), &513u32.to_le_bytes(), &[5; 513]]);
+    assert_eq!(c.server.answer(&long, &mut c.out), Err(Hangup("a message of a length that there is not")));
+    assert_eq!(c.card().commands, before);
+    let mut c = Client::open(&mut m);
+
     let mut x = 88172645463325252u64;
     let mut hangups = 0;
     for _ in 0..20_000 {
