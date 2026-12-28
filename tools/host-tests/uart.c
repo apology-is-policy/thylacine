@@ -1,7 +1,9 @@
 // arch/arm64/uart.c against two UARTs that are made up here, for tools/test-uart.py.
 //
 // They are what the manuals and the drivers of others say of them: 16 places each way and
-// interrupts that are latched for the PL011, 8 places and levels for the AUX UART. Each access
+// interrupts that are latched for the PL011, 8 places and levels for the AUX UART. The PL011's
+// receive interrupt comes as the FIFO reaches its level, QEMU's one byte, and not while it is
+// over it. Each access
 // takes 100 ns of the clock, a character 87 us. The registers answer at their own address
 // until the MMU is on, and then where they were mapped. Each case is a process of its own,
 // for the driver keeps what it was told.
@@ -42,6 +44,9 @@ static struct {
     u32 answer;                     // of all registers, once it is dead
     u64 character;
     const char *late;               // comes in right behind the look that finds nothing
+    u32 thieves;                    // looks behind which others take each place, unless a lock is held
+    bool beside;                    // another CPU prints, and is there before us each time
+    bool peer_has_it;               // the sender's lock, for good
     // The device: CR or CNTL, IMSC or IER, LCR, the PL011's latches.
     u32 control, mask, line, raw;
     u8 tx[16], shifter;
@@ -53,8 +58,12 @@ static struct {
     bool mmu_on;
     u64 now, map_pa, map_size;
     const void *locks[4];
-    u32 nlocks;
+    u32 nlocks, tries;
     const char *ring;               // the console's, on its way out
+    // The record as it is in memory, and what is on its way there.
+    u8 memory[sizeof(struct uart_kept)], way[sizeof(struct uart_kept)];
+    bool leaves[sizeof(struct uart_kept) / 64 + 1];
+    u32 cleaned;
     // What was seen.
     char wire[UART_KEPT + 1024];
     u32 nwire, accesses, writes, drains;
@@ -94,7 +103,7 @@ static void hold(bool held) { d.held = held; run(); }
 static void comes(u32 what) {
     if (d.nrx == places()) return;
     d.rx[d.nrx++] = what;
-    d.raw |= RIS_RX;
+    if (d.nrx == 1) d.raw |= RIS_RX;
 }
 
 static void come(const char *text) { while (*text) comes((u8)*text++); }
@@ -120,6 +129,12 @@ static void send(u32 value) {
     run();
 }
 
+static void somebody_takes_the_places(void) {
+    if (!d.thieves || d.nlocks) return;
+    d.thieves--;
+    while (d.ntx < places()) { d.tx[d.ntx++] = 't'; run(); }
+}
+
 // Whether its interrupt line is up.
 static bool calls(void) {
     if (!aux()) return (d.raw & d.mask) != 0;
@@ -131,6 +146,11 @@ static bool calls(void) {
 static u32 which(const volatile void *address) {
     u64 at = (u64)(uintptr_t)address;
     pass(ACCESS_NS);
+    if (d.beside && !d.nlocks) {
+        d.beside = false;
+        while (d.ntx < places()) if (!uart_tx_try_putc('o')) break;
+        d.beside = true;
+    }
     d.accesses++;
     if (d.mmu_on) {
         if (at < MAPPED_AT || at - MAPPED_AT + 4 > d.map_size) { wrong("it is not mapped there"); return 0xffff; }
@@ -155,6 +175,7 @@ u32 io_read32(const volatile void *address) {
     case 0x14: {
         const u32 state = (d.nrx ? 1u : 0) | (d.ntx < places() ? 1u << 5 : 0) | (!d.ntx && !d.shifting ? 1u << 6 : 0);
         if (!d.nrx) nothing_waits();
+        somebody_takes_the_places();
         return state;
     }
     case 0x20: return d.control;
@@ -164,6 +185,7 @@ u32 io_read32(const volatile void *address) {
         const u32 state = (d.nrx ? 0 : FR_RXFE) | (d.ntx == places() ? FR_TXFF : 0) | (d.ntx ? 0 : FR_TXFE) |
                           (d.ntx || d.shifting ? FR_BUSY : 0);
         if (!d.nrx) nothing_waits();
+        somebody_takes_the_places();
         return state;
     }
     case 0x030: return d.control;
@@ -197,11 +219,43 @@ void io_write32(volatile void *address, u32 value) {
 
 u64 timer_now_ns(void) { return d.clock_stands ? 0 : d.now; }
 
+// NULL is no lock, but the interrupts alone.
 irq_state_t spin_lock_irqsave(spin_lock_t *lock) {
-    for (u32 i = 0; i < d.nlocks; i++) if (d.locks[i] == lock) wrong("a lock is taken twice");
+    for (u32 i = 0; lock && i < d.nlocks; i++) if (d.locks[i] == lock) wrong("a lock is taken twice");
     d.locks[d.nlocks++] = lock;
     return d.nlocks;
 }
+
+bool spin_trylock_raw(spin_lock_t *lock) {
+    if (!d.mmu_on) wrong("a lock is asked for before the MMU is on");
+    d.tries++;
+    if (d.peer_has_it) return false;
+    (void)spin_lock_irqsave(lock);
+    return true;
+}
+
+void spin_unlock_raw(spin_lock_t *lock) { spin_unlock_irqrestore(lock, d.nlocks); }
+
+// A cache of 64 bytes a line, in front of the record alone.
+void dc_cvac(const volatile void *address) {
+    const u64 at = (u64)(uintptr_t)address - (u64)(uintptr_t)uart_kept();
+    if (!d.mmu_on) wrong("a line is cleaned before the MMU is on");
+    if ((uintptr_t)uart_kept() % 64 || at >= sizeof(struct uart_kept)) { wrong("it cleans something else"); return; }
+    const u64 line = at / 64, end = sizeof d.way - line * 64;
+    memcpy(d.way + line * 64, (const u8 *)uart_kept() + line * 64, end < 64 ? end : 64);
+    d.leaves[line] = true;
+    d.cleaned++;
+}
+
+void dsb_sy(void) {
+    for (u32 i = 0; i < sizeof d.leaves; i++) {
+        const u32 end = (u32)sizeof d.way - i * 64;
+        if (d.leaves[i]) memcpy(d.memory + i * 64, d.way + i * 64, end < 64 ? end : 64);
+        d.leaves[i] = false;
+    }
+}
+
+static bool in_memory(void) { return memcmp(d.memory, uart_kept(), sizeof d.memory) == 0; }
 
 void spin_unlock_irqrestore(spin_lock_t *lock, irq_state_t state) {
     if (state != d.nlocks || d.locks[d.nlocks - 1] != lock) wrong("another lock is given back");
@@ -238,6 +292,7 @@ bool cons_tx_claimed_for_dump(void) { return false; }
 static bool start(void) {
     const bool taken = uart_use(d.kind, registers(), aux() ? POWER_AT : 0);
     uart_map();
+    memcpy(d.memory, uart_kept(), sizeof d.memory);
     d.mmu_on = true;
     return taken;
 }
@@ -281,6 +336,7 @@ static const char *no_console(void) {
     CHECK(uart_tx_fifo_empty() && uart_tx_drain_sync(), "it waits for a wire that is not there");
     CHECK(!uart_present() && uart_get_base() == 0 && !uart_hears_breaks() && !uart_rx_path_enabled(), "it is said to be there");
     CHECK(d.accesses == 0 && d.map_size == 0, "something was touched");
+    uart_keep((const u8 *)"!", 1);
     CHECK(uart_kept()->written == 7 && memcmp(uart_kept()->text, "kept\r\n!", 7) == 0, "it was not kept");
     return why;
 }
@@ -368,10 +424,118 @@ static const char *nobody_takes_it(void) {
     CHECK(d.now - from >= 20 * MS && d.now - from < 21 * MS, "it does not wait 20 ms");
     CHECK(d.ntx == places(), "a character is lost that had its place");
     CHECK(uart_kept()->written == places() + 1 && uart_kept()->text[places()] == 'x', "what the wire does not take is not kept");
+    const u64 then = d.now;
+    uart_puts(LONG);
+    CHECK(d.now - then < MS, "each character has a wait of its own");
+    CHECK(uart_kept()->written == places() + sizeof LONG, "what the wire does not take is not kept");
+    CHECK(!uart_tx_drain_sync() && d.now - then >= 50 * MS, "the end is not waited for any more");
     hold(false);
     pass(100 * MS);
     uart_putc('y');
-    CHECK(sent(aux() ? "aaaaaaaay" : "aaaaaaaaaaaaaaaay"), "the wire has another text");
+    // It is well again: with all places taken the next one waits.
+    for (u32 i = 0; i < places(); i++) uart_putc('b');
+    uart_putc('z');
+    CHECK(sent(aux() ? "aaaaaaaaybbbbbbbbz" : "aaaaaaaaaaaaaaaaybbbbbbbbbbbbbbbbz"), "the wire has another text");
+    return why;
+}
+
+// Others are quicker, each time that there is a place, and then once more no longer.
+static const char *others_are_quicker(void) {
+    const char *why = NULL;
+    CHECK(start(), "it was not taken");
+    d.thieves = 1000000;
+    const u64 from = d.now;
+    uart_putc('x');
+    CHECK(d.now - from < 21 * MS, "it waits for good");
+    d.thieves = 3;
+    uart_putc('y');
+    CHECK(d.thieves == 0, "nobody came in between");
+    d.thieves = 0;
+    pass(1000 * MS);
+    u32 x = 0, y = 0;
+    for (u32 i = 0; i < d.nwire; i++) { x += d.wire[i] == 'x'; y += d.wire[i] == 'y'; }
+    CHECK(x == 0 && y == 1, "the wire has another text");
+    return why;
+}
+
+// Another CPU has each place in the whole of a wait: the wire is well, and is waited for again.
+static const char *another_cpu_prints(void) {
+    const char *why = NULL;
+    CHECK(start(), "it was not taken");
+    for (u32 i = 0; i < places(); i++) uart_putc('a');
+    d.beside = true;
+    const u64 from = d.now;
+    uart_putc('x');
+    CHECK(d.now - from >= 20 * MS && d.now - from < 21 * MS, "it does not wait 20 ms");
+    d.beside = false;
+    CHECK(d.ntx == places(), "there is a place");
+    uart_putc('y');
+    pass(1000 * MS);
+    CHECK(d.nwire > 2 * places() && d.wire[d.nwire - 1] == 'y', "the next one is not waited for");
+    return why;
+}
+
+// One that died while it was sending. Its lock is asked for, and not for long.
+static const char *a_dead_cpu_has_the_lock(void) {
+    const char *why = NULL;
+    CHECK(start(), "it was not taken");
+    d.peer_has_it = true;
+    uart_puts("all the same");
+    CHECK(d.tries >= 12 * 1000 && d.tries <= 12 * 100000, "it asks another number of times");
+    CHECK(sent("all the same"), "the wire has another text");
+    return why;
+}
+
+// What is printed is in memory and not in a cache alone: a line at its end, a unit at once.
+static const char *cleaned_to_memory(void) {
+    const char *why = NULL;
+    d.character = 300;
+    uart_puts("before\n");
+    CHECK(start(), "it was not taken");
+    CHECK(in_memory(), "what was printed before is not there");
+    uart_puts("last words\n");
+    CHECK(in_memory() && d.cleaned, "a line is not there");
+    const u32 before = d.cleaned;
+    uart_puts("abc");
+    CHECK(d.cleaned == before, "each character is cleaned on its own");
+    uart_keep((const u8 *)LONG LONG LONG, 3 * (sizeof LONG - 1));
+    CHECK(in_memory(), "a unit is not there");
+    CHECK(d.cleaned - before <= 3 * sizeof LONG / 64 + 3, "it cleans more than that");
+    // Round the end and further, with units and lines of all lengths, one kind and then the other.
+    for (u32 i = 1; !why && uart_kept()->written < 2 * UART_KEPT; i++) {
+        uart_keep((const u8 *)LONG LONG LONG, i % 250);
+        CHECK(i % 250 == 1 || in_memory(), "a unit is not there on the way round");
+    }
+    for (u32 i = 1; !why && uart_kept()->written < 5 * UART_KEPT; i++) {
+        for (u32 k = 0; k < i % 150; k++) uart_putc(LONG[k % 80]);
+        uart_putc('\n');
+        CHECK(in_memory(), "a line is not there on the way round");
+    }
+    return why;
+}
+
+static const char *kept_as_a_test_stalls_it(void) {
+    const char *why = NULL;
+    started();
+    uart_keep((const u8 *)"one", 3);
+    uart_test_tx_stall(true);
+    uart_keep((const u8 *)"four", 4);
+    CHECK(!uart_tx_try_putc('x'), "a line that stands takes one");
+    uart_test_tx_stall(false);
+    uart_keep((const u8 *)"5", 1);
+    CHECK(uart_kept()->written == 4 && memcmp(uart_kept()->text, "one5", 4) == 0, "the record has another text");
+    CHECK(uart_test_kept_aside() == 4, "it is not counted");
+    return why;
+}
+
+// Its line may be another device's, and nobody serves it for us.
+static const char *a_console_without_a_line(void) {
+    const char *why = NULL;
+    CHECK(start(), "it was not taken");
+    d.ring = LONG;
+    for (u32 i = 0; i < 1000 && *d.ring; i++) { cons_tx_drain_from_irq(); pass(CHARACTER_NS); }
+    CHECK(d.mask == 0, "an interrupt is on");
+    CHECK(sent(LONG), "the wire has another text");
     return why;
 }
 
@@ -408,7 +572,7 @@ static const char *does_not_wait(void) {
     CHECK(n == places(), "it takes another number");
     CHECK(d.accesses - before <= 2 * n + 1, "it waited");
     CHECK(!uart_tx_fifo_empty(), "it is said to be empty");
-    CHECK(uart_kept()->written == n, "its memory has another number");
+    CHECK(uart_kept()->written == 0, "what is only sent is kept, and so twice");
     hold(false);
     CHECK(sent(aux() ? "abcdefgh" : "abcdefghijklmnop"), "the wire has another text");
     CHECK(uart_tx_fifo_empty(), "it is said not to be empty");
@@ -466,6 +630,21 @@ static const char *receives(void) {
     serve(3);
     CHECK(got("a\xff\rbcdefgh"), "the second ones are others");
     CHECK(!calls() && !d.drains, "the other half was served");
+    return why;
+}
+
+// A key that was pressed before we listen. The interrupt that it raised is gone or was never on.
+static const char *pressed_before(void) {
+    const char *why = NULL;
+    CHECK(start(), "it was not taken");
+    comes('a');
+    d.raw = 0;
+    uart_rx_init();
+    CHECK(got("a"), "it is lost or not read");
+    CHECK(!calls(), "it calls for nothing");
+    come("b");
+    serve(3);
+    CHECK(got("ab"), "nothing is heard any more");
     return why;
 }
 
@@ -559,11 +738,18 @@ static const struct { const char *name; const char *(*it)(void); int only; } cas
     { "open_at_its_speed", open_at_its_speed, UART_AUX },
     { "more_than_its_places", more_than_its_places, BOTH },
     { "nobody_takes_it", nobody_takes_it, BOTH },
+    { "others_are_quicker", others_are_quicker, BOTH },
+    { "another_cpu_prints", another_cpu_prints, BOTH },
+    { "a_dead_cpu_has_the_lock", a_dead_cpu_has_the_lock, BOTH },
+    { "cleaned_to_memory", cleaned_to_memory, BOTH },
+    { "kept_as_a_test_stalls_it", kept_as_a_test_stalls_it, BOTH },
+    { "a_console_without_a_line", a_console_without_a_line, BOTH },
     { "nobody_takes_it_and_no_clock", nobody_takes_it_and_no_clock, BOTH },
     { "does_not_wait", does_not_wait, BOTH },
     { "until_the_last_is_out", until_the_last_is_out, BOTH },
     { "another_cpu_is_dying", another_cpu_is_dying, BOTH },
     { "what_firmware_set_stays", what_firmware_set_stays, BOTH },
+    { "pressed_before", pressed_before, BOTH },
     { "receives", receives, BOTH },
     { "a_break", a_break, BOTH },
     { "one_more_at_the_end", one_more_at_the_end, BOTH },

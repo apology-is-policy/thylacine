@@ -47,6 +47,10 @@ struct uart_kept {
 };
 const struct uart_kept *uart_kept(void);
 
+// Keep these as well. The ring of cons.c does as they go into it, in the order in which they
+// were printed: what a wire that stands never takes is in the record all the same.
+void uart_keep(const uint8_t *b, uint32_t n);
+
 void uart_putc(char c);
 void uart_puts(const char *s);
 
@@ -115,6 +119,7 @@ void uart_tx_irq_clear(void);
 void uart_test_tx_stall(bool on);
 bool uart_test_tx_stalled(void);
 uint32_t uart_test_tx_waits_out(void);   // uart_tx_drain_sync's false answers under a stall
+uint32_t uart_test_kept_aside(void);     // bytes that uart_keep only counted, for they came under one
 // Under a stall: a wire that is read, but slowly. In each wait of uart_tx_drain_sync, which
 // runs out, `a_wait` bytes leave the ring, and `behind` (or NULL) may write more, or call this
 // again for a wire that changes. None of them reaches the real wire: uart_test_tx_sunk gives

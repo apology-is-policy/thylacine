@@ -2815,6 +2815,8 @@ struct test_case g_tests[] = {
     { "cons.line_for_the_serial_side", test_cons_line_for_the_serial_side, false, NULL },
     { "cons.line_waits_for_its_room", test_cons_line_waits_for_its_room, false, NULL },
     { "cons.line_on_a_wire_that_stands", test_cons_line_on_a_wire_that_stands, false, NULL },
+    { "cons.ring_and_record", test_cons_ring_and_record, false, NULL },
+    { "cons.ring_empties_by_the_clock", test_cons_ring_empties_by_the_clock, false, NULL },
     { "cons.rx_side_sak_and_intr_behind_full_ring", test_cons_rx_side_sak_and_intr_behind_full_ring, false, NULL },
     { "cons.rx_side_cooked_intr_in_order", test_cons_rx_side_cooked_intr_in_order, false, NULL },
     { "cons.rx_side_cooked_typing_past_half", test_cons_rx_side_cooked_typing_past_half, false, NULL },

@@ -3,6 +3,7 @@
 #define UART_FIRST_H
 #define THYLACINE_ARM64_MMIO_H
 #define THYLACINE_ARCH_ARM64_TIMER_H
+#define THYLACINE_ARCH_ARM64_CACHE_H
 #define THYLACINE_SPINLOCK_H
 #include <thylacine/types.h>
 u32 io_read32(const volatile void *address);
@@ -13,4 +14,8 @@ typedef u64 irq_state_t;
 #define SPIN_LOCK_INIT ((spin_lock_t){ 0 })
 irq_state_t spin_lock_irqsave(spin_lock_t *lock);
 void spin_unlock_irqrestore(spin_lock_t *lock, irq_state_t state);
+bool spin_trylock_raw(spin_lock_t *lock);
+void spin_unlock_raw(spin_lock_t *lock);
+void dc_cvac(const volatile void *address);
+void dsb_sy(void);
 #endif

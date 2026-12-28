@@ -23,6 +23,7 @@
 
 #include "uart.h"
 
+#include "cache.h"
 #include "mmio.h"
 #include "mmu.h"
 #include "timer.h"   // timer_now_ns() -- the bounded TX-spin wall-clock deadline
@@ -92,23 +93,41 @@ static uintptr_t wire(void) {
     return extinction_mmu_off() ? g_uart_pa : g_uart_base;
 }
 
-static struct uart_kept g_kept;
+#define KEPT_LINE 64u                 // bytes of a cache's line; a longer one is cleaned whole
+static struct uart_kept g_kept __attribute__((aligned(KEPT_LINE)));
 
 // Before the MMU is on one CPU runs, and an exclusive to Device memory may never complete.
-static void keep(char c) {
+//
+// With it on the bytes lie in a cache, and a board that stops and is reset leaves them there:
+// the last lines, which say why. So they are cleaned to memory, whole units at once and single
+// characters at the end of a line, the text's or the cache's.
+static void keep(const char *b, uint32_t n) {
+    if (n == 0) return;
+    const bool alone = extinction_mmu_off();
     uint64_t at;
-    if (extinction_mmu_off()) {
+    if (alone) {
         at = g_kept.written;
-        g_kept.written = at + 1u;
+        g_kept.written = at + n;
     } else {
-        at = __atomic_fetch_add(&g_kept.written, 1ull, __ATOMIC_RELAXED);
+        at = __atomic_fetch_add(&g_kept.written, (uint64_t)n, __ATOMIC_RELAXED);
     }
     if (at == 0) {
         static const char mark[] = "THYLOG 1";
         for (uint32_t i = 0; i < sizeof(g_kept.mark); i++) g_kept.mark[i] = mark[i];
         g_kept.size = UART_KEPT;
     }
-    g_kept.text[at % UART_KEPT] = c;
+    for (uint32_t i = 0; i < n; i++) g_kept.text[(at + i) % UART_KEPT] = b[i];
+    if (alone) return;
+    for (uint32_t i = 0; i < n; ) {
+        const uint32_t from = (uint32_t)((at + i) % UART_KEPT);
+        uint32_t to = from + KEPT_LINE - (uint32_t)((uintptr_t)&g_kept.text[from] % KEPT_LINE);
+        if (to > UART_KEPT) to = UART_KEPT;                  // the text's end is not a line's
+        if (n == 1 && *b != '\n' && to != from + 1u) return;
+        dc_cvac(&g_kept.text[from]);
+        i += to - from;
+    }
+    dc_cvac(&g_kept.written);
+    dsb_sy();
 }
 
 const struct uart_kept *uart_kept(void) {
@@ -152,8 +171,29 @@ static bool tx_room(uintptr_t base) {
     return (mmio_read32(base, PL011_FR) & PL011_FR_TXFF) == 0u;
 }
 
-static void tx_put(uintptr_t base, char c) {
-    mmio_write32(base, PL011_DR, (uint32_t)(unsigned char)c);
+// Room and the character are one step: what comes in between, the ring's interrupt or another
+// CPU, may take the last place. A CPU that dies in here holds the lock itself, so it is asked
+// for a moment and no longer; a character lost is the worst of going on without it.
+static spin_lock_t g_uart_tx_lock = SPIN_LOCK_INIT;
+#define UART_TX_LOCK_TRIES 10000u
+static uint32_t g_uart_put;     // characters that the wire took: whether it moves
+
+static bool tx_offer(uintptr_t base, char c) {
+    const bool alone = extinction_mmu_off();
+    bool held = false;
+    irq_state_t s = 0;
+    if (!alone) {
+        s = spin_lock_irqsave(NULL);
+        for (uint32_t i = 0; !held && i < UART_TX_LOCK_TRIES; i++) held = spin_trylock_raw(&g_uart_tx_lock);
+    }
+    const bool room = tx_room(base);
+    if (room) {
+        mmio_write32(base, PL011_DR, (uint32_t)(unsigned char)c);
+        __atomic_store_n(&g_uart_put, __atomic_load_n(&g_uart_put, __ATOMIC_RELAXED) + 1u, __ATOMIC_RELAXED);
+    }
+    if (held) spin_unlock_raw(&g_uart_tx_lock);
+    if (!alone) spin_unlock_irqrestore(NULL, s);
+    return room;
 }
 
 static bool tx_all_sent(uintptr_t base) {
@@ -297,6 +337,7 @@ static uint32_t g_uart_tx_sink_room;              // and still takes in this one
 static void (*g_uart_tx_sink_behind)(void);
 static uint8_t  g_uart_tx_sunk_last[UART_TEST_TX_SUNK];
 static uint32_t g_uart_tx_sunk;                   // all that it has taken
+static uint32_t g_uart_kept_aside;                // what uart_keep was given in all the stalls
 #endif
 
 // Whether a stalled line takes this byte all the same.
@@ -314,13 +355,17 @@ static bool uart_tx_stalled_takes(char c) {
 #endif
 }
 
+// Set as the receiver comes up, which only a console with a line has. The line of one that has
+// none may be another device's as well, and nobody would serve ours.
+static bool g_uart_has_line;
+
 // #75 / P1-F. Arm or disarm the PL011 TX interrupt. Called by the cons TX ring
 // (kernel/cons.c) under its ring lock, with the rule "TXIM armed iff the ring is
 // non-empty" evaluated in the same critical section -- so a drain that empties
 // the ring and a push that refills it can never leave a non-empty ring with TX
 // interrupts off (the silent-console wedge).
 void uart_tx_irq_set_enabled(bool en) {
-    if (!uart_present()) return;
+    if (!uart_present() || !g_uart_has_line) return;
     if (__atomic_load_n(&g_uart_tx_test_stalled, __ATOMIC_RELAXED)) return;
     if (en) uart_imsc_update(UART_IRQ_TX, 0u);
     else    uart_imsc_update(0u, UART_IRQ_TX);
@@ -342,13 +387,18 @@ void uart_tx_irq_clear(void) {
 // the direct path).
 bool uart_tx_try_putc(char c) {
     if (__atomic_load_n(&g_uart_tx_test_stalled, __ATOMIC_RELAXED)) return uart_tx_stalled_takes(c);
-    uintptr_t base = g_uart_base;
-    if (base) {
-        if (!tx_room(base)) return false;
-        tx_put(base, c);
+    const uintptr_t base = g_uart_base;
+    return !base || tx_offer(base, c);
+}
+
+void uart_keep(const uint8_t *b, uint32_t n) {
+#ifdef KERNEL_TESTS
+    if (uart_test_tx_stalled()) {            // a test's own, which it takes out of the ring again
+        __atomic_fetch_add(&g_uart_kept_aside, n, __ATOMIC_RELAXED);
+        return;
     }
-    keep(c);
-    return true;
+#endif
+    keep((const char *)b, n);
 }
 
 #ifdef KERNEL_TESTS
@@ -394,6 +444,10 @@ static uint32_t g_uart_tx_waits_out;   // the waits of uart_tx_drain_sync that a
 uint32_t uart_test_tx_waits_out(void) {
     return __atomic_load_n(&g_uart_tx_waits_out, __ATOMIC_RELAXED);
 }
+
+uint32_t uart_test_kept_aside(void) {
+    return __atomic_load_n(&g_uart_kept_aside, __ATOMIC_RELAXED);
+}
 #endif // KERNEL_TESTS
 
 // True once the TX FIFO has fully drained to the wire.
@@ -415,48 +469,61 @@ bool uart_tx_fifo_empty(void) {
 // once the timer is up, plus an unconditional iteration backstop -- timer_now_ns()
 // returns 0 before timer_init (the deadline is inert during the earliest boot
 // prints) and a frozen CNTVCT never advances, so the iteration cap covers both
-// (the RNG-audit F1 / #101 F2 shape). That cap is of all waits together until the
-// wire moves again: on a board it is seconds, and a byte cannot have that each. On
-// timeout DROP the byte: a stalled
+// (the RNG-audit F1 / #101 F2 shape). On timeout DROP the byte: a stalled
 // consumer is not reading it, and a bounded-but-lossy console is strictly sounder
 // than a wedged CPU. Healthy case: TXFF is clear on entry, the loop body never
 // runs, no timer is read (t0 is anchored lazily on the first spin), and this adds
 // nothing to the common path.
+//
+// ONE wait, not one for each byte: a wire that let nothing go is given up, and what comes then
+// is dropped at the first look, until a look finds room. A boot has thousands of characters, and
+// a UART whose clock or whose other side stands would hold it for minutes. The iteration cap
+// is of all waits together for the same reason.
 #define UART_TX_SPIN_MAX_NS    (20ull * 1000ull * 1000ull)   // 20 ms wall-clock
 #define UART_TX_SPIN_MAX_ITERS (1u << 24)                    // ~16.7M FR-read backstop
 
 static uint32_t g_uart_blind;   // looks at a wire that did not move, by a clock that did not either
+static bool g_uart_given_up;    // a whole wait for room, and nothing left in all of it
 
 // Until there is room for a character, or, with `all`, until all of them are out. False when the
 // wait ended first.
 static bool wait_for_wire(uintptr_t base, bool all, uint64_t longest) {
     bool waits = false;
     uint64_t from = 0;
+    const uint32_t put = __atomic_load_n(&g_uart_put, __ATOMIC_RELAXED);
     while (!(all ? tx_all_sent(base) : tx_room(base))) {
+        if (!all && __atomic_load_n(&g_uart_given_up, __ATOMIC_RELAXED)) return false;
         const uint64_t now = timer_now_ns();             // 0 before timer_init
         if (!waits) {
             waits = true;
             from = now;
         }
         if (now != from) {
-            if (now - from >= longest) return false;
-            continue;
+            if (now - from < longest) continue;
+            // Others may have had each place that came free, and then the wire is well.
+            if (!all && put == __atomic_load_n(&g_uart_put, __ATOMIC_RELAXED)) __atomic_store_n(&g_uart_given_up, true, __ATOMIC_RELAXED);
+            return false;
         }
         const uint32_t blind = __atomic_load_n(&g_uart_blind, __ATOMIC_RELAXED);
         if (blind >= UART_TX_SPIN_MAX_ITERS) return false;
         __atomic_store_n(&g_uart_blind, blind + 1u, __ATOMIC_RELAXED);
     }
     if (__atomic_load_n(&g_uart_blind, __ATOMIC_RELAXED)) __atomic_store_n(&g_uart_blind, 0u, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&g_uart_given_up, __ATOMIC_RELAXED)) __atomic_store_n(&g_uart_given_up, false, __ATOMIC_RELAXED);
     return true;
 }
 
+#define UART_TX_OFFERS 100u     // others that were quicker, each time there was room
+
 static void wire_putc(char c) {
     const uintptr_t base = wire();
-    if (base && wait_for_wire(base, false, UART_TX_SPIN_MAX_NS)) tx_put(base, c);
+    if (!base) return;
+    for (uint32_t i = 0; i < UART_TX_OFFERS && wait_for_wire(base, false, UART_TX_SPIN_MAX_NS); i++)
+        if (tx_offer(base, c)) return;
 }
 
 static void uart_putc_wire(char c) {
-    keep(c);
+    keep(&c, 1);
     wire_putc(c);
 }
 
@@ -506,21 +573,24 @@ bool uart_selftest_tx_bounded(void) {
 
 static void uart_tx_init(void);
 
-// A-4c-1: enable the PL011 RX path. QEMU's virt PL011 comes up in its reset
-// state (CR=0x300: TXE|RXE set, UARTEN clear) and is lenient about TX without
-// UARTEN -- which is why kernel prints work even though the UART is master-
-// disabled -- but it does NOT receive bytes or raise the RX IRQ until UARTEN
-// is set. So set UARTEN|RXE first (a pure OR: preserves TXE + cannot disturb
-// the live TX path), then clear stale RX raw-interrupt state + unmask
-// IMSC.RXIM|RTIM so a received byte (or an RX-FIFO-timeout with data pending)
-// raises the UART SPI.
+static void uart_rx_drain_locked(void);
+
+// A-4c-1: the receiver. Switched on first (a pure OR: what is on stays), then its interrupts,
+// and then the FIFO is emptied once. A byte can be there already: QEMU's PL011 takes them
+// whether it is on or not, firmware leaves a real one on. The receive interrupt is raised as
+// the FIFO REACHES its level (QEMU: one byte, pl011_receive), so what lies in it from before
+// would keep it from ever being raised again, and the handler is the FIFO's only reader: one
+// key pressed during the boot, and the console heard nothing any more, no break either.
 void uart_rx_init(void) {
     uintptr_t base = g_uart_base;
     if (!base) return;
+    g_uart_has_line = true;
     switch_on(base, UART_IRQ_RX);
-    irq_clear(base, UART_IRQ_RX);
     uart_imsc_update(UART_IRQ_RX, 0u);
     uart_tx_init();   // #75 / P1-F: same bring-up covers the TX direction
+    irq_state_t s = spin_lock_irqsave(&g_uart_rx_lock);
+    uart_rx_drain_locked();
+    spin_unlock_irqrestore(&g_uart_rx_lock, s);
 }
 
 #ifdef KERNEL_TESTS

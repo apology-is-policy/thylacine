@@ -119,7 +119,9 @@ behaviour, and exec init.
 - **Console receive and the manager thread after the scheduler**, because the
   manager is a thread and the interrupt handler that feeds it can only wake
   things.
-- **Buffered console output armed only once an interrupt can drain it.** Every
+- **Buffered console output armed only once an interrupt can drain it**, or, for a console
+  without one, a thread that looks at it every 2 ms while it has bytes (`cons_tx_poll_main`,
+  2026-12-28; such a console had the direct path for good, 20 ms a byte and under its callers' locks when nobody read it). Every
   print before that point takes the direct path; the ring is empty at the moment
   of transition, so the change cannot reorder output.
 - **The 9P closer's first thread before the suite and before any 9P session**

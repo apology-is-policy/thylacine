@@ -812,9 +812,14 @@ void boot_main(void) {
     // #75 / P1-F: only now can the TX ring rely on an interrupt to drain it, so
     // this is where the buffered path arms. Every print before this point took
     // the direct bounded uart_putc; the ring is empty at arm time, so the
-    // transition cannot reorder output. A console without an interrupt stays on the direct
-    // path for good; where there is no console the ring goes to memory at once.
-    if (cons_line || !uart_present()) cons_tx_arm();
+    // transition cannot reorder output. A console without an interrupt has a thread for it;
+    // where there is no console the ring is empty as soon as something is in it.
+    cons_tx_arm();
+    if (!cons_line && uart_present()) {
+        struct Thread *poll = thread_create(kproc(), cons_tx_poll_main);
+        if (!poll) extinction("boot_main: cons_tx_poll alloc failed");
+        ready(poll);
+    }
     {
         struct Thread *console_mgr = thread_create(kproc(), console_mgr_main);
         if (!console_mgr) extinction("boot_main: console_mgr alloc failed");

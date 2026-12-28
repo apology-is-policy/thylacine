@@ -20,6 +20,7 @@
 #include <thylacine/types.h>
 #include <thylacine/visibility.h>
 
+#include "../arch/arm64/cache.h"
 #include "../arch/arm64/gic.h"
 #include "../arch/arm64/hwdebug.h"     // 8a-2: hwdebug_init_cpu (per-PE OS-Lock unlock)
 #include "../arch/arm64/hwfeat.h"      // V-4c-2b: hw_cpu_ident_detect (per-CPU MIDR/CTR)
@@ -335,11 +336,6 @@ static unsigned g_cpu_online_count;
 // #214: mismatched-attribute mailbox maintenance (protocol in smp.h).
 // civac (clean+invalidate to PoC), not ivac: a stray dirty copy is
 // preserved into DRAM rather than discarded.
-static void dc_civac(const volatile void *p) {
-    __asm__ __volatile__("dc civac, %0" :: "r"(p) : "memory");
-}
-static void dsb_sy(void) { __asm__ __volatile__("dsb sy" ::: "memory"); }
-
 // Diagnostic read of a mailbox byte the secondaries write non-coherently
 // (MMU-off Device stores): drop/flush any cached copy first so the read
 // observes DRAM — the only place those stores land.

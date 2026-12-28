@@ -6,6 +6,7 @@ title: "The console's UART, a PL011 or the BCM2835's AUX UART — its serial tra
 code:
   - arch/arm64/uart.c
   - arch/arm64/uart.h
+  - arch/arm64/cache.h
   - arch/arm64/console_tree.c
   - arch/arm64/console_tree.h
   - tools/test-uart.py
@@ -44,7 +45,8 @@ and every early-boot print. `uart_puts` translates `\n` to `\r\n` for a real
 terminal. Each character is kept in memory before the wire is asked for room.
 
 The ring-drained TX path is `uart_tx_try_putc` (a **non-blocking** single-byte
-FIFO push, safe under a lock and from IRQ context), armed and cleared by
+FIFO push, safe under a lock and from IRQ context; it keeps nothing, for the ring calls
+`uart_keep` with what goes into it), armed and cleared by
 `uart_tx_irq_set_enabled` / `uart_tx_irq_clear`, drained synchronously before a
 crash dump and before the end of the machine by `uart_tx_drain_sync`, and probed empty by
 `uart_tx_fifo_empty`. `uart_tx_drain_sync` waits for the shift register too, so that the
@@ -93,7 +95,8 @@ let through (`uart_imsc_update`). A character is written to the first register o
 `tools/test-uart.py` drives this file against both kinds, made up in
 `tools/host-tests/uart.c`: off, held, dead, endless, the speed's registers open, the clock
 standing still. QEMU's models forgive what a board does not, sending to a full FIFO among
-it. `--mutants` plants 62 faults.
+it, and has no cache and no second CPU between two steps of the driver: both are in the model.
+`--mutants` plants 85 faults.
 
 ### The base is DTB-driven, with one argued fallback
 
@@ -117,8 +120,9 @@ exists at any time.
 `boot_main` asks the console's node for its interrupt (`early_console_spi`), reserves the line and
 attaches `uart_irq_handler` to it with the trigger that the tree gives. The number was written down
 as 33 until 2026-12-28. A console whose line cannot be read, or that another device has, prints and
-never receives, and stays on the direct path: the ring would wait for an interrupt that does not
-come. The banner's `cons:` line says so.
+never receives. Its ring is drained by a thread, `cons_tx_poll_main` ([[sub-kernel-cons]]), and its
+transmit interrupt is never set (`g_uart_has_line`): the line may be another device's, and nobody would
+answer for ours. The banner's `cons:` line says so.
 
 ### What is printed is kept in memory, wire or none
 
@@ -126,7 +130,15 @@ come. The banner's `cons:` line says so.
 what programs print. Until a console is found, and for good on a board without one, it is the only
 place. **Beside a wire it is kept as well** (2026-12-28): a UART whose pins lead nowhere takes every
 character, and a board that is silent for that reason must not have an empty record too. A
-character that the wire did not take in time is in the record; one that the ring still holds is not.
+character that the wire did not take in time is in the record. So is all that goes into the console's
+ring, from the moment it does (`uart_keep`), and a line for which the ring had no room: a wire that stands
+would otherwise take the last lines of a dying board with it. Each is there once, in the order in which it was printed.
+
+**It is cleaned to memory** (`dc cvac`, `dsb sy`; `cache.h`), for a board that stops and is reset leaves
+what lies in its caches there: a unit of the ring at once, a single character of the direct path at the end of its
+line, or of the cache's, or of the text. The record begins a cache line, so nothing else is in its own. A character that ends
+none of these stays in the cache until the next that does.
+
 It begins with a mark (`THYLOG 1`), its size and the count of all bytes ever written, so
 that it can be found and read in a dump of a board. The mark is written with the
 first byte. It is as private as the console's screen. `tools/board-boots.py` holds the end of the
@@ -151,10 +163,29 @@ depends on this. The healthy path never enters the loop body and never reads the
 timer — the `t0` anchor is set lazily on the first spin, so a frozen `CNTVCT`
 pre-`timer_init` is covered by the iteration backstop. That backstop is **one for all waits
 together** until the wire moves again (`g_uart_blind`): on a board it is seconds, and each
-character had one of its own until 2026-12-28. `uart_putc` and `uart_tx_drain_sync` wait in the
+character had one of its own until 2026-12-28. **So is the deadline**: after one whole wait for room in which the
+driver itself put nothing on the wire, the wire is given up (`g_uart_given_up`) and each character is dropped
+at its first look, until a look finds room. A boot has more than 2000 characters, and with 20 ms each
+a UART that stands held it for 42 s. A wait for the end (`uart_tx_drain_sync`) neither gives the wire up nor
+goes by it, since [[sub-kernel-cons]] paces a loop with it. `uart_putc` and `uart_tx_drain_sync` wait in the
 same function, `wait_for_wire`. `uart_selftest_tx_bounded`
 revert-probes the bound: it points the base at a scratch region whose FR reads
 full forever and confirms `uart_putc` returns having dropped the byte.
+
+**Room and the character are one step** (`tx_offer`, 2026-12-28), under a lock of their own with interrupts
+masked. The direct path and the ring's drain used to look and then store, each under other locks or none; what
+came in between took the last place, and the store went into a full FIFO. The lock is asked for with a bounded number of
+raw tries, for its holder may be a CPU that died there, or this very one; without it the character is offered all the
+same. The direct path offers a character up to 100 times when others are quicker each time.
+
+### The receiver's bring-up empties the FIFO once
+
+A PL011 raises its receive interrupt as the FIFO **reaches** its level, not while it is over it (QEMU: at one byte,
+`pl011_receive`), and QEMU's receives whether it is switched on or not. A byte that came before
+`uart_rx_init` therefore kept the interrupt from ever being raised: one key pressed in the boot, and the console
+was deaf until the next one, the break of the secure attention included. Until 2026-12-28 the bring-up only cleared the raw
+interrupt, which is what made that state. It drains the FIFO now, behind the unmask, under
+`g_uart_rx_lock`: whatever comes later finds an empty FIFO and an interrupt that is on.
 
 ### The RX drain: clear first, bound the loop, read every byte
 
@@ -204,14 +235,14 @@ self-test swaps in.
 
 ## Data structures
 
-None heap-owned. Module statics: the two addresses and the kind of the console, the record in
-memory, the count of blind looks, and one test-owned flag (`g_uart_tx_test_stalled`) that production never
+None heap-owned. Module statics: the two addresses and the kind of the console, whether it has a line, the record in
+memory, the count of blind looks, whether the wire is given up and how many characters it took, and one test-owned flag (`g_uart_tx_test_stalled`) that production never
 sets. All PL011 register offsets are `#define`d against the
 PrimeCell TRM.
 
 ## Concurrency
 
-Two locks, and the split is load-bearing:
+Three locks, and the split is load-bearing:
 
 - **`g_uart_rx_lock`** serializes the RX FIFO drain.
 - **`g_uart_imsc_lock`** is a pure **leaf** that serializes *every* IMSC
@@ -221,6 +252,9 @@ Two locks, and the split is load-bearing:
   updates — a dropped `TXIM` re-arm is a silently wedged console, a dropped
   `RXIM` unmask is a dead keyboard. The leaf takes nothing and is held across two
   MMIO accesses, so nesting it inside either outer lock adds no cycle.
+
+- **`g_uart_tx_lock`** makes the look for room and the character one step. A leaf, taken by raw tries and
+  never waited for longer than 10000 of them, because the dying machine prints through the same function.
 
 **Lock order: `g_uart_rx_lock` → `g_cons.lock`** (the RX drain calls
 `cons_rx_receive` under the RX lock). Nothing holding `g_cons.lock` takes the RX
@@ -259,6 +293,11 @@ loop masks or unmasks.
 - **The TX spin must stay bounded.** An unbounded spin goes interrupt-dead; the
   deadline plus the iteration backstop cover both the timer-up and pre-`timer_init`
   cases. `uart_selftest_tx_bounded` is the wiring guard, not just the arithmetic.
+- **No look for room outside `tx_offer` may be followed by a store.** `wait_for_wire`'s look says only that
+  it is worth an offer.
+- **The receiver is never brought up without a drain behind the unmask**, on a PL011 least of all.
+- **The record is written where something is printed, and once**: at the ring's entrance and in
+  `uart_putc_wire`, not where the wire takes it.
 - **The RX drain must clear first and stay bounded.** Clearing after the drain
   strands a drain-window arrival (#172); an unbounded drain livelocks under a
   fast refiller (#172).
