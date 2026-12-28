@@ -1,0 +1,400 @@
+#!/usr/bin/expect -f
+# A click in an object's menu chooses the command under the pointer. The second
+# press of a double click on the object chooses none, wherever the menu opens:
+# above the object, below it, or, on a display too small for either, under the
+# pointer. Nor does a press answer the question that came up under the hand.
+set ::env(THYLACINE_ACCEL) [expr {[info exists ::env(LS_CI_GFX_ACCEL)] ? $::env(LS_CI_GFX_ACCEL) : "hvf"}]
+set ::env(THYLACINE_SERIAL_SAK) 0
+set ::env(THYLACINE_GPU_RES) 1280x800
+set ::env(THYLACINE_SCALE) 100
+source [file join [file dirname [info script]] lib.exp]
+set repo $lc_repo
+set qmp [lc_qmp_sock]
+
+proc key {chord} {
+    global repo qmp
+    if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp -k $chord} e]} {
+        lc_fail $e
+    }
+    after 1500
+}
+proc login {which} {
+    lc_raw_send "michael\r" "login user ($which session)"
+    set got ""
+    lc_within 20 {
+        -re {(password: |aurora: CLOSE received; exiting)} {
+            set got $expect_out(1,string)
+        }
+        timeout {
+            lc_fail "no password prompt for the $which login: the console did not take the user name"
+        }
+        eof {
+            lc_fail "EOF before the $which login's password prompt"
+        }
+    }
+    if {$got ne "password: "} {
+        lc_fail "the console exited before the $which login's password prompt"
+    }
+    lc_raw_send "correct-horse-battery-staple-v1\r" "login password ($which session)"
+    set got ""
+    lc_within 60 {
+        -re {(login: session compositor \(halcyond\) spawned|Thylacine textual shell|aurora: CLOSE received; exiting)} {
+            set got $expect_out(1,string)
+        }
+        timeout {
+            lc_fail "no graphical session from the $which login"
+        }
+        eof {
+            lc_fail "EOF at the $which session's start"
+        }
+    }
+    if {$got eq "Thylacine textual shell"} {
+        # A lever the image lacks is a SKIP, never a FAIL.
+        puts "\nLS-CI SKIP: default (ut) image -- this scenario drives the session\
+ compositor. Bake with: THYLACINE_HALCYON_SESSION=1 THYLACINE_HALCYON_PROFILE=instrument tools/build.sh kernel --config ci"
+        lc_quit
+        exit 77
+    } elseif {$got ne "login: session compositor (halcyond) spawned"} {
+        lc_fail "the console exited during the $which login"
+    }
+    # The legacy bar shows no count of panes and says none when one is added:
+    # the line waited for below is the instrument profile's.
+    lc_within 60 {
+        -re {halcyond: theme [^\r\n]*; profile (\w+) \(} {
+            set got $expect_out(1,string)
+        }
+        timeout {
+            lc_fail "the $which session did not say its profile"
+        }
+        eof {
+            lc_fail "EOF before the $which session said its profile"
+        }
+    }
+    if {$got ne "instrument"} {
+        puts "\nLS-CI SKIP: the image's profile is $got -- this scenario reads the\
+ instrument bar. Bake with: THYLACINE_HALCYON_SESSION=1 THYLACINE_HALCYON_PROFILE=instrument tools/build.sh kernel --config ci"
+        lc_quit
+        exit 77
+    }
+    lc_within 60 {
+        -re {halcyond: status bar [^\r\n]*running false panes 2} {
+        }
+        -re {EXTINCTION:} {
+            lc_extinction_fail "the $which session"
+        }
+        timeout {
+            lc_fail "the $which session's welcome and shell did not become ready"
+        }
+        eof {
+            lc_fail "EOF before the $which session was ready"
+        }
+    }
+    lc_pass "the $which login started a session"
+}
+
+lc_boot
+set timeout $lc_boot_timeout
+expect {
+    -re {aurora: console up [^\r\n]*[\r\n]} {
+    }
+    -re {EXTINCTION:} {
+        lc_extinction_fail "boot"
+    }
+    timeout {
+        lc_fail "no aurora at boot"
+    }
+    eof {
+        lc_fail "EOF before aurora"
+    }
+}
+expect {
+    -ex "Thylacine login: " {
+    }
+    -re {EXTINCTION:} {
+        lc_extinction_fail "boot"
+    }
+    timeout {
+        lc_fail "no login prompt"
+    }
+    eof {
+        lc_fail "EOF before the login prompt"
+    }
+}
+set timeout 60
+
+login first
+after 1500
+proc typed {t} {
+    global repo qmp
+    if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp $t} e]} {
+        lc_fail $e
+    }
+}
+proc ptr {what} {
+    global repo qmp
+    if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp -p $what} e]} {
+        lc_fail $e
+    }
+    after 150
+}
+proc move {x y} {
+    ptr "abs [expr {min(32767, ((2*$x+1)*32767)/(2*1279))}] [expr {min(32767, ((2*$y+1)*32767)/(2*799))}]"
+    after 400
+}
+proc press {} {
+    ptr "btn left down"
+    ptr "btn left up"
+}
+# The compositor's placement and then halcyond's, as {x y w h ref rx ry rw rh}.
+proc placed {what} {
+    lc_within 30 {
+        -re {tapestryd: menu \d+ placed at (\d+),(\d+) (\d+)x(\d+)[\r\n]} {
+            set at [list $expect_out(1,string) $expect_out(2,string) $expect_out(3,string) $expect_out(4,string)]
+        }
+        -re {halcyond: tile \d+ click -> no run} {
+            lc_fail "$what: the click found no object"
+        }
+        -re {EXTINCTION:} {
+            lc_extinction_fail $what
+        }
+        timeout {
+            lc_fail "$what: no menu"
+        }
+        eof {
+            lc_fail "EOF: $what"
+        }
+    }
+    lc_within 30 {
+        -re {halcyond: menu \d+ placed at \d+ \d+ \(\d+x\d+\) for path (\S+) run at (\d+) (\d+) (\d+) (\d+)[\r\n]} {
+            return [concat $at [list $expect_out(1,string) $expect_out(2,string) $expect_out(3,string) $expect_out(4,string) $expect_out(5,string)]]
+        }
+        timeout {
+            lc_fail "$what: halcyond did not say its menu"
+        }
+        eof {
+            lc_fail "EOF: $what"
+        }
+    }
+}
+proc gone {why what} {
+    lc_within 30 {
+        -re "tapestryd: menu \\d+ dismissed \\($why\\)\[\\r\\n\]" {
+        }
+        -re {halcyond: menu ran: ([^\r\n]*)[\r\n]} {
+            lc_fail "$what: it ran $expect_out(1,string)"
+        }
+        timeout {
+            lc_fail "$what: the menu was not dismissed ($why)"
+        }
+        eof {
+            lc_fail "EOF: $what"
+        }
+    }
+}
+# The menu of the last object that `command` prints, by the keyboard, and closed
+# again: the same nine words as `placed`.
+proc by_keyboard {command where} {
+    typed $command
+    after 2500
+    key esc
+    typed "b"
+    after 700
+    key ret
+    set got [placed "$where: Enter on an object"]
+    key esc
+    gone esc "$where: Escape"
+    typed "i"
+    after 900
+    return $got
+}
+# Two presses on the object, the second `drift` pixels to the right and below,
+# and then the choice. The second is sent when the menu stands, so that which of
+# them comes first is no question of time.
+proc round {where pct place drift} {
+    lassign $place mx my mw mh ref rx ry rw rh
+    set px [expr {$rx + $rw / 2}]
+    set py [expr {$ry + $rh / 2}]
+    move $px $py
+    press
+    lassign [placed "$where: a click"] mx my mw mh again rx ry rw rh
+    if {$again ne $ref} {
+        lc_fail "$where: the click opened the menu of $again, the keyboard that of $ref"
+    }
+    set covered [expr {$my < $py && $py < $my + $mh}]
+    move [expr {$px + $drift}] [expr {$py + $drift}]
+    press
+    if {$where eq "low"} {
+        if {$my + $mh + 4 != $ry} {
+            lc_fail "$where: the menu is at $my, $mh tall, and its object at $ry: want it above by 4"
+        }
+        # The second press is outside of the menu.
+        gone click-away "$where: a double click"
+        press
+        lassign [placed "$where: another click"] mx my mw mh again rx ry rw rh
+    } else {
+        if {$where eq "high" && ($my != $py || $mx > $px)} {
+            lc_fail "$where: the menu is at $mx,$my and the pointer at $px,$py"
+        }
+        if {$where eq "middle" && !$covered} {
+            lc_fail "premise: $where: the menu at $my, $mh tall, is not under the pointer at $py"
+        }
+        lc_within 2 {
+            -re {halcyond: menu ran: ([^\r\n]*)[\r\n]} {
+                lc_fail "$where: a double click ran $expect_out(1,string)"
+            }
+            -re {tapestryd: menu \d+ dismissed \(([\w-]+)\)} {
+                lc_fail "$where: the second press took the menu away ($expect_out(1,string))"
+            }
+            timeout {
+            }
+        }
+    }
+    # stat, cd, edit, hexdump are the last four of the table; `stat` is chosen
+    # with the selection left on the first.
+    set row [expr {28 * $pct / 100}]
+    set n [expr {($mh - 33 * $pct / 100) / $row}]
+    if {$n < 8} {
+        lc_fail "$where: $n items in a menu of $mh rows"
+    }
+    move [expr {$mx + $mw / 2}] [expr {$my + 29 * $pct / 100 + $row * ($n - 4) + $row / 2}]
+    press
+    lc_within 30 {
+        -re {halcyond: menu ran: ([^\r\n]*)[\r\n]} {
+            set ran $expect_out(1,string)
+        }
+        -re {EXTINCTION:} {
+            lc_extinction_fail "$where: the choice"
+        }
+        timeout {
+            lc_fail "$where: a click on a command ran nothing"
+        }
+        eof {
+            lc_fail "EOF: $where: the choice"
+        }
+    }
+    if {$ran ne "stat -- '$ref'"} {
+        lc_fail "$where: the click on stat ran $ran for $ref"
+    }
+    lc_pass "$where: a double click runs nothing, a click on stat runs it on $ref"
+    after 1500
+}
+
+round low 100 [by_keyboard "seq 1 80; ls /lib\n" low] 2
+round high 100 [by_keyboard "clear; ls /lib\n" high] 2
+
+# Everything twice as large: the menu is taller than what is left above and
+# below an object in the middle of the display. The hand drifts by 10 pixels,
+# over the menu's side pad and onto an item.
+foreach to {125 150 175 200} {
+    key meta_l+equal
+    lc_within 30 {
+        -re "halcyond: scale \\d+ -> $to " {
+        }
+        timeout {
+            lc_fail "the scale did not go up to $to"
+        }
+        eof {
+            lc_fail "EOF: the scale"
+        }
+    }
+}
+after 1500
+for {set lines 1} {1} {incr lines} {
+    if {$lines > 9} {
+        lc_fail "premise: no object in the middle of the display"
+    }
+    set place [by_keyboard "clear; seq 1 $lines; ls /lib\n" middle]
+    lassign $place mx my mw mh ref rx ry rw rh
+    if {$ry + $rh / 2 + $mh > 800 && $ry < $mh + 8} {
+        break
+    }
+}
+round middle 200 $place 10
+
+# A question comes up under the hand that asked: `Close tile` lies where the
+# pointer rests, as it can after a double click on Close in a tile's menu. Asked
+# for by the keyboard here, so that the place is known. Twice as large, a button
+# is 60 tall and the hand may drift by 16.
+proc question {what} {
+    key meta_l+shift+q
+    lc_within 30 {
+        -re {halcyond: menu \d+ placed at (\d+) (\d+) \((\d+)x(\d+)\) for dialog close[\r\n]} {
+            return [list $expect_out(1,string) $expect_out(2,string) $expect_out(3,string) $expect_out(4,string)]
+        }
+        -re {halcyond: tile \d+ (hung up|killed after the hangup grace)} {
+            lc_fail "$what: the tile was closed unasked"
+        }
+        timeout {
+            lc_fail "$what: no dialog"
+        }
+        eof {
+            lc_fail "EOF: $what"
+        }
+    }
+}
+proc unanswered {what} {
+    lc_within 3 {
+        -re {halcyond: tile \d+ (hung up|killed after the hangup grace)} {
+            lc_fail "$what closed the tile"
+        }
+        -re {tapestryd: menu \d+ dismissed \(([\w-]+)\)} {
+            lc_fail "$what took the question away ($expect_out(1,string))"
+        }
+        timeout {
+        }
+    }
+}
+typed "sleep 600\n"
+lc_within 30 {
+    -re {halcyond: status bar \d+ painted [^\r\n]*running true} {
+    }
+    timeout {
+        lc_fail "sleep does not run"
+    }
+    eof {
+        lc_fail "EOF: sleep"
+    }
+}
+lassign [question "the first question"] dx dy dw dh
+key esc
+gone esc "the first question"
+set bx [expr {$dx + $dw - 100}]
+set by [expr {$dy + $dh - 54}]
+move $bx $by
+question "a question under the hand"
+press
+unanswered "a press where the pointer rests"
+move [expr {$bx + 10}] [expr {$by - 6}]
+press
+unanswered "a press of a hand that trembles"
+move [expr {$bx + 2}] $by
+press
+unanswered "another one"
+# Cancel, left of it.
+move [expr {$dx + $dw - 276}] $by
+press
+gone {[\w-]+} "Cancel"
+unanswered "Cancel"
+question "the last question"
+move $bx $by
+move [expr {$bx + 30}] $by
+press
+lc_within 30 {
+    -re {halcyond: tile \d+ hung up} {
+    }
+    -re {halcyond: tile \d+ killed after the hangup grace} {
+        lc_fail "the tile was killed after the grace"
+    }
+    -re {EXTINCTION:} {
+        lc_extinction_fail "Close tile"
+    }
+    timeout {
+        lc_fail "a click on Close tile closed nothing"
+    }
+    eof {
+        lc_fail "EOF: Close tile"
+    }
+}
+lc_pass "a double click answers no question, a click does"
+lc_pass "a click in an object's menu"
+lc_quit

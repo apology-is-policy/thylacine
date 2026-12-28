@@ -277,6 +277,22 @@ pub struct Block {
     /// `cat` after an annotated `ls` rendered as prose on the 17-row grid
     /// of a 2.0 tile, where every row scrolls off within a command.
     pub annotated_own: bool,
+    /// A tile's block: its rows come from the grid, and a row may land here
+    /// that is another zone's.
+    pub from_cells: bool,
+    /// Counts every change that a frozen block takes: rows that leave the
+    /// screen after their zone has ended, an exit that comes late, a class
+    /// that a later part of the zone decides. Whoever keeps something that was
+    /// laid from the block keeps this with it.
+    pub rev: u32,
+    /// The badges of failed commands that have no block of their own to stand
+    /// in, each with the item it stands before: in the live screen's block
+    /// (`live_block`) of those whose rows are still there, in a block of the
+    /// history of those whose own block was forgotten.
+    pub badges: Vec<(usize, i64)>,
+    /// The live screen's block alone: the zone of its first line. A zone
+    /// before it has no row on the screen any more.
+    pub first_zone: Option<u64>,
 }
 
 impl Block {
@@ -292,11 +308,41 @@ impl Block {
             objs: Vec::new(),
             cost: 0,
             annotated_own: false,
+            from_cells: false,
+            rev: 0,
+            badges: Vec::new(),
+            first_zone: None,
         }
     }
 
+    /// A block that is made to be laid and never kept: a line being written,
+    /// the live screen.
+    pub(crate) fn passing(kind: BlockKind, items: Vec<Item>, styles: Vec<Style>, objs: Vec<Obj>, annotated_own: bool) -> Block {
+        Block { items, styles, objs, annotated_own, ..Block::new(u64::MAX, kind) }
+    }
+
+    /// The badge that the block's command earned: a failure's code.
+    pub fn failed(&self) -> Option<i64> {
+        self.exit.filter(|&code| code != 0)
+    }
+
+    fn intern(&mut self, s: Style) -> u16 {
+        // Hot tail first; bounded linear scan (an adversarial truecolor
+        // stream would otherwise mint a style per char: memory + O(n^2)).
+        // Past the cap, degrade to the last style -- wrong color, never
+        // unbounded.
+        if self.styles.last() == Some(&s) || self.styles.len() >= MAX_STYLES_PER_BLOCK {
+            return (self.styles.len() - 1) as u16;
+        }
+        if let Some(i) = self.styles.iter().position(|st| *st == s) {
+            return i as u16;
+        }
+        self.styles.push(s);
+        (self.styles.len() - 1) as u16
+    }
+
     fn has_content(&self) -> bool {
-        !self.items.is_empty() || self.exit.is_some()
+        !self.items.is_empty() || self.exit.is_some() || !self.badges.is_empty()
     }
 
     /// The rows this block contributes to the flat selection list.
@@ -305,9 +351,13 @@ impl Block {
     }
 
     /// Any Beacon structure at all: an annotated style, or a table / rule /
-    /// pre item. A block with none is a program's raw terminal output.
+    /// pre item. A block with none is a program's raw terminal output. In a
+    /// tile the frames say it (`annotate_open`, and `freeze_open` for a rule that
+    /// waits), and an item says nothing: a command that Super+K forgot may have
+    /// left its table on the screen, and the program that runs now is not a
+    /// document for it.
     pub fn annotated(&self) -> bool {
-        self.annotated_own || self.items.iter().any(|it| !matches!(it, Item::Line(_)))
+        self.annotated_own || (!self.from_cells && self.items.iter().any(|it| !matches!(it, Item::Line(_))))
     }
 
     /// The class every `Inherit` line of this block renders as: a prompt
@@ -830,9 +880,19 @@ pub struct Transcript {
     /// specs of the tables opened, keyed by open serial, for the rebuilt rows.
     cells_mode: bool,
     cur_serial: u32,
+    /// Cells mode: the frame that began the open block, and whether text was
+    /// written since. The block itself has rows only once they leave the screen.
+    open_serial: u32,
+    open_written: bool,
     rule_pending: bool,
     rule_serial: u32,
     last_rule_serial: u32,
+    /// Cells mode: the zone of the last tagged row before the screen's first.
+    /// An empty row has no tag, and one that begins the screen is of this zone.
+    above: u64,
+    /// Cells mode: the badges of forgotten zones that still have a row on the
+    /// screen, in the zones' order.
+    loose: VecDeque<(u64, i64)>,
     table_specs: VecDeque<TableSpec>,
     /// Cells mode: the specs of the `pre` and `aside` blocks opened, keyed by
     /// open serial, for the episodes of their rebuilt lines.
@@ -926,6 +986,10 @@ pub struct Transcript {
     scroll_end: u64,
     stored_cost: usize,
     max_blocks: usize,
+    /// Of the frozen blocks of a tile, those that go on with the zone of the
+    /// one before. `max_blocks` counts zones: a long output is one command,
+    /// however it is kept, and the byte budget bounds its parts.
+    parts: usize,
     max_cost: usize,
     max_lines_per_block: usize,
     /// The OPEN block's byte cap: the budget evicts only FROZEN blocks, so
@@ -959,6 +1023,9 @@ const PROG_MAX: usize = 256;
 pub const DEFAULT_MAX_BLOCKS: usize = 1000;
 pub const DEFAULT_MAX_COST: usize = 32 << 20;
 pub const DEFAULT_MAX_LINES_PER_BLOCK: usize = 10_000;
+/// Where a tile cuts a long zone (`cut_tile_block`): several screens, and few
+/// enough to be laid at each paint.
+const TILE_LINES_PER_BLOCK: usize = 256;
 /// The open block freezes at the smaller of `max_cost / 8` and this: the
 /// open block is laid out WHOLE on every render (it is the one block no
 /// height cache can position), and a block straddling the view is laid out
@@ -992,6 +1059,22 @@ const SCROLL_LINES_MAX: usize = 1024;
 struct ScrollLine {
     end: u64,
     added: u32,
+    at: LineAt,
+}
+
+/// One line of the history: its block, the item there, and the row in an item
+/// of more (a table, a pre; `usize::MAX` for a plain line). It is that line's
+/// for as long as the block is there and `forget` has not emptied it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct LineAt {
+    pub block: u64,
+    pub item: usize,
+    pub row: usize,
+}
+
+impl LineAt {
+    /// A line that is gone: no block has this id.
+    pub const GONE: LineAt = LineAt { block: u64::MAX, item: 0, row: 0 };
 }
 
 /// Where the text of a row a scroll-off took lies now (`scrolled_row`).
@@ -1043,9 +1126,13 @@ impl Transcript {
             table: None,
             cells_mode: false,
             cur_serial: 0,
+            open_serial: 0,
+            open_written: false,
             rule_pending: false,
             rule_serial: 0,
             last_rule_serial: 0,
+            above: 0,
+            loose: VecDeque::new(),
             table_specs: VecDeque::new(),
             block_specs: VecDeque::new(),
             aside: 0,
@@ -1080,6 +1167,7 @@ impl Transcript {
             scroll_end: 0,
             stored_cost: 0,
             max_blocks,
+            parts: 0,
             max_cost,
             max_lines_per_block: max_lines.max(1),
             max_open_cost: open_cap(max_cost),
@@ -1290,6 +1378,7 @@ impl Transcript {
                         cols: cols.clone(),
                         hdr,
                     });
+                    self.annotate_open();
                 }
                 self.table = Some(TableCap {
                     cols,
@@ -1384,7 +1473,7 @@ impl Transcript {
                     0
                 };
                 self.hdr = level | title;
-                self.open.annotated_own = true;
+                self.annotate_open();
             }
             // `pre` opens a preformatted block: flush the pending flow line,
             // then redirect subsequent flushed lines into the pre accumulator
@@ -1399,6 +1488,9 @@ impl Transcript {
                     self.pre_bytes = 0;
                     self.col = 0;
                     self.pre_episode = self.open_episode(false);
+                    if self.cells_mode {
+                        self.annotate_open();
+                    }
                 }
             }
             // `aside` opens a passage set apart (HALCYON-VISUAL 8.4): the
@@ -1410,7 +1502,7 @@ impl Transcript {
                     self.flush_line();
                     self.col = 0;
                     self.aside = self.open_episode(true);
-                    self.open.annotated_own = true;
+                    self.annotate_open();
                 }
             }
             Op::Mark | Op::Rule => {} // point ops; a paired open is malformed -- ignore
@@ -1595,7 +1687,7 @@ impl Transcript {
         // An annotation opening in this zone is the zone's own, whether or
         // not a row of it has scrolled off yet (cells mode holds the rows on
         // the grid until they leave).
-        self.open.annotated_own = true;
+        self.annotate_open();
         if self.em_stack.len() >= MAX_SPAN_NEST {
             self.em_suppressed = self.em_suppressed.saturating_add(1);
         } else {
@@ -1612,7 +1704,7 @@ impl Transcript {
     }
 
     fn obj_push(&mut self, idx: u16) {
-        self.open.annotated_own = true;
+        self.annotate_open();
         if self.obj_stack.len() >= MAX_SPAN_NEST {
             self.obj_suppressed = self.obj_suppressed.saturating_add(1);
         } else {
@@ -1688,7 +1780,7 @@ impl Transcript {
                     if code.is_some() {
                         self.last_exit = code;
                         self.last_exit_code = code;
-                        if self.open.kind != BlockKind::Foreign || self.open.has_content() {
+                        if self.open.kind != BlockKind::Foreign || self.open.has_content() || self.open_written {
                             self.open.exit = code;
                         } else if let Some(last) = self.frozen.back_mut() {
                             // Tolerate the pre-deviation-8 floating order:
@@ -1696,6 +1788,7 @@ impl Transcript {
                             // the block it completed.
                             if last.kind == BlockKind::Output && last.exit.is_none() {
                                 last.exit = code;
+                                last.rev = last.rev.wrapping_add(1);
                             }
                         }
                     }
@@ -1708,6 +1801,7 @@ impl Transcript {
                     // places the rule before the first line carrying it.
                     self.rule_pending = true;
                     self.rule_serial = self.cur_serial;
+                    self.annotate_open();
                     return;
                 }
                 self.flush_line();
@@ -1782,16 +1876,27 @@ impl Transcript {
         self.next_id += 1;
         let mut b = core::mem::replace(&mut self.open, Block::new(id, next));
         self.open.continuation = continuation;
+        self.open.from_cells = self.cells_mode;
+        if !continuation {
+            self.open_serial = self.cur_serial;
+            self.open_written = false;
+            // A rule that waits for its line stands over the next one to come,
+            // which is of the block that begins here.
+            self.open.annotated_own = self.rule_pending;
+        }
         // A continuation is the SAME zone going on: its frames were cleared
         // with the freeze, but the zone's own annotation still classes it
         // (the scale round's F7) -- else the remainder of a heading's zone
         // laid as a mono island where its first half laid as a document.
         if continuation {
             self.open.annotated_own = b.annotated_own;
-            // ...and the same command still runs: without its mark here,
-            // `running()` reads false and Super+Q closes the job unasked
+            // ...and it has one exit, which stands under its last row: one
+            // that came already (a program's own mark) goes on with it. Else
+            // the same command still runs: without its mark here, `running()`
+            // reads false and Super+Q closes the job unasked
             // (HALCYON-INSTRUMENT 14.5).
-            if b.exit.is_none() {
+            self.open.exit = b.exit.take();
+            if self.open.exit.is_none() {
                 if let Some(cmd) = b.cmd.as_ref() {
                     self.open.cost += cmd.len();
                     self.stored_cost += cmd.len();
@@ -1802,6 +1907,7 @@ impl Transcript {
         if keep {
             b.cost += b.styles.len() * core::mem::size_of::<Style>();
             self.stored_cost += b.styles.len() * core::mem::size_of::<Style>();
+            self.parts += usize::from(b.continuation && self.cells_mode);
             self.frozen.push_back(b);
             self.enforce_budget();
         } else {
@@ -1818,7 +1924,7 @@ impl Transcript {
     }
 
     fn enforce_budget(&mut self) {
-        while self.frozen.len() > self.max_blocks
+        while self.frozen.len() - self.parts > self.max_blocks
             || (self.stored_cost > self.max_cost
                 && (self.frozen.len() > 1 || !self.husks.is_empty()))
         {
@@ -1832,6 +1938,7 @@ impl Transcript {
             }
             if let Some(dead) = self.frozen.pop_front() {
                 self.stored_cost = self.stored_cost.saturating_sub(dead.cost);
+                self.parts -= usize::from(dead.continuation && self.cells_mode);
                 self.rows_dropped += dead.flat_rows() as u64;
             } else {
                 break;
@@ -1862,8 +1969,10 @@ impl Transcript {
                 self.husks.push_back(h.keep_named(named));
             }
         }
+        self.parts = 0;
         for b in core::mem::take(&mut self.frozen) {
             rows += b.flat_rows();
+            self.loose.extend(b.failed().filter(|_| self.cells_mode).map(|code| (b.id, code)));
             if named.range((b.id, 0)..=(b.id, u16::MAX)).next().is_some() {
                 self.husks.push_back(Husk::of(b, named));
             }
@@ -1874,10 +1983,12 @@ impl Transcript {
         // A zone's class is decided per zone: latch it before its items go.
         self.open.annotated_own = self.open.annotated();
         self.open.items.clear();
+        self.open.badges.clear();
+        self.open.rev = self.open.rev.wrapping_add(1);
         // The held half ends here: no later row joins a line it began.
         if !self.scroll_pending.is_empty() {
             self.scroll_pending.clear();
-            self.note_scroll_line(0);
+            self.note_scroll_line(0, LineAt::GONE);
         }
         // A byte-fed zone gathers an open pre's lines and an open table's
         // finished rows itself: they are history. The row still being written
@@ -1968,6 +2079,31 @@ impl Transcript {
         }
     }
 
+    /// The screen was erased: what is written on it from here on is the open
+    /// zone's or a later one's.
+    pub fn note_screen_erased(&mut self) {
+        self.settle_badges(self.open.id, self.landing(None));
+        self.above = self.open.id;
+    }
+
+    /// After a forget: a badge stays while its command has a row on the screen,
+    /// whose first line is of zone `first`; None: of a zone behind every one
+    /// that has lost a row.
+    pub fn forget_badges(&mut self, first: Option<u64>) {
+        let first = first.unwrap_or(self.above + 1);
+        self.loose.retain(|&(id, _)| id >= first);
+    }
+
+    /// The rows of every zone before `zone` have left the screen: the badges of
+    /// the forgotten ones stand in the block at `at`, behind its last row.
+    fn settle_badges(&mut self, zone: u64, at: usize) {
+        while let Some((_, code)) = self.loose.pop_front_if(|b| b.0 < zone) {
+            let b = self.block_at_mut(at);
+            b.badges.push((b.items.len(), code));
+            b.rev = b.rev.wrapping_add(1);
+        }
+    }
+
     /// The producer's repaint is on the grid: the rows that left its grid
     /// before it are gone from what the grid shows (one cut before a resize
     /// can show rows the reflow dropped; they stay counted). While a re-cut
@@ -2021,13 +2157,16 @@ impl Transcript {
         self.repaints
     }
 
+    fn at_its_caps(&self, b: &Block) -> bool {
+        b.items.len() >= self.max_lines_per_block || b.cost >= self.max_open_cost
+    }
+
     /// The per-block caps: an endless un-zoned stream must not grow one
     /// block unboundedly, by LINE COUNT or by BYTES -- freeze and continue,
     /// same kind, marked. The byte cap is the one that binds first under
     /// the soft-wrap (each wrapped line is MAX_LINE_CELLS cells).
     fn enforce_block_cap(&mut self) {
-        if self.open.items.len() >= self.max_lines_per_block || self.open.cost >= self.max_open_cost
-        {
+        if self.at_its_caps(&self.open) {
             let kind = self.open.kind;
             self.freeze_open(kind, true);
         }
@@ -2391,7 +2530,7 @@ impl Transcript {
             hdr: self.hdr,
         };
         if s.annotated() {
-            self.open.annotated_own = true;
+            self.annotate_open();
         }
         self.intern_style(s)
     }
@@ -2403,40 +2542,26 @@ impl Transcript {
     /// styles in one block is hostile). Shared by the pen path (`style_idx`) and
     /// the KT-1.5 ScrollOff ingest (`push_scrolled_rows`, a pre-styled vt::Cell).
     fn intern_style(&mut self, s: Style) -> u16 {
-        // Blocks carry few styles; a linear scan with a hot tail wins over a map.
-        if let Some(last) = self.open.styles.last() {
-            if *last == s {
-                return (self.open.styles.len() - 1) as u16;
-            }
-        }
-        if self.open.styles.len() >= MAX_STYLES_PER_BLOCK {
-            return (self.open.styles.len() - 1) as u16;
-        }
-        for (i, st) in self.open.styles.iter().enumerate() {
-            if *st == s {
-                return i as u16;
-            }
-        }
-        self.open.styles.push(s);
-        (self.open.styles.len() - 1) as u16
+        self.open.intern(s)
     }
 
     /// KT-1.5 (HALCYON 14.11.2): ingest ScrollOff rows -- lines that left the top
-    /// of a tile's live grid -- as history in the current (open) block. Each row
-    /// is a finished screen line of pre-styled `vt::Cell`s (the kaua-term already
-    /// ran the VT); intern each cell's style into the open block and append the
-    /// row as a `Line`, mirroring `flush_line`'s cost accounting so the block-cap
-    /// / eviction machinery bounds a tile that scrolls forever. No zone logic
-    /// here: a zone cut arrives as a separate `Control(Osc1936Raw)` record fed
-    /// through `feed`, and stream order (guaranteed by the producer) lands each
-    /// scroll-off in the block that was open when it happened.
+    /// of a tile's live grid -- as history. Each row is a finished screen line
+    /// of pre-styled `vt::Cell`s (the kaua-term already ran the VT); intern each
+    /// cell's style into the block it lands in and append the row as a `Line`,
+    /// mirroring `flush_line`'s cost accounting so the block-cap / eviction
+    /// machinery bounds a tile that scrolls forever.
     ///
-    /// H-4d: each cell's span (`vt::Cell.span` -> `spans`) gives the em / obj
-    /// / hdr it was WRITTEN under -- the grid's rows straddle zone cuts, so
-    /// a row may land in a later block than the one its objs index; the obj
-    /// is then COPIED into the landing block (`local_obj`), keeping every
-    /// block self-contained (its Line styles index its own obj table, the
-    /// console's invariant every run/menu consumer relies on).
+    /// A row leaves the screen long after it was written, and its zone may
+    /// have ended since: it lands in its OWN zone's block (`landing`), so that
+    /// a command's output is one piece and its badge stands under it.
+    ///
+    /// H-4d: each cell's span (`vt::Cell.span` -> `spans`) gives the block it
+    /// was written in and the em / obj / hdr. A row whose own block takes no
+    /// more rows lands in a later one; the obj is then COPIED into that block
+    /// (`local_obj`), keeping every block self-contained (its Line styles index
+    /// its own obj table, the console's invariant every run/menu consumer
+    /// relies on).
     pub fn push_scrolled_rows(&mut self, rows: &[Vec<vt::Cell>], wrapped: &[bool], spans: &SpanMap) {
         for (i, row) in rows.iter().enumerate() {
             self.rows_scrolled += 1;
@@ -2449,8 +2574,8 @@ impl Transcript {
             // self-contained (no block-relative index), so a block change
             // mid-line -- a frozen open block, or an inline obj / zone frame
             // arriving as a Control record between two ScrollOff records --
-            // interns cleanly into whatever block is open at finalize (the
-            // straddle case local_obj already copies the obj across).
+            // interns cleanly into whatever block the line lands in at finalize
+            // (the straddle case local_obj already copies the obj across).
             self.scroll_pending.extend_from_slice(row);
             // A logical line that soft-wraps forever (no LF) is hard-split at
             // MAX_LINE_CELLS, the same clamp the feed path uses, so a
@@ -2469,9 +2594,10 @@ impl Transcript {
     }
 
     /// Record a logical line a scroll-off finalized: its rows end at the
-    /// present `rows_scrolled`, and it added `added` flat rows.
-    fn note_scroll_line(&mut self, added: usize) {
+    /// present `rows_scrolled`, it added `added` flat rows, and it is at `at`.
+    fn note_scroll_line(&mut self, added: usize, at: LineAt) {
         self.scroll_lines.push_back(ScrollLine {
+            at,
             end: self.rows_scrolled,
             added: u32::try_from(added).unwrap_or(u32::MAX),
         });
@@ -2481,6 +2607,18 @@ impl Transcript {
                 self.scroll_base = old.end;
             }
         }
+    }
+
+    /// The history line that the row numbered `a` (`rows_left`'s numbering:
+    /// the grid's first row has the number `rows_left()`) is part of now.
+    /// None while it has not come, or is held as half of a line. A row older
+    /// than the lines remembered is taken for the oldest of them.
+    pub fn landed(&self, a: u64) -> Option<LineAt> {
+        if a >= self.scroll_end {
+            return None;
+        }
+        let i = if a < self.scroll_base { 0 } else { self.scroll_lines.partition_point(|l| l.end <= a) };
+        self.scroll_lines.get(i).map(|l| l.at)
     }
 
     /// Where the text of the scrolled row numbered `a` (in `rows_scrolled`'s
@@ -2515,10 +2653,80 @@ impl Transcript {
         ScrolledRow::Unknown
     }
 
-    /// Intern the pending soft-wrapped logical line into the open block as one
-    /// Line and clear it, mirroring the old per-row cost accounting so the
-    /// block-cap / eviction machinery still bounds a tile that scrolls forever.
-    /// No-op when nothing is pending.
+    /// The block, by its place (`frozen.len()` = the open one), that the next
+    /// row to leave the screen lands in: the first at or behind its own zone's
+    /// and at or behind the last that has rows -- rows leave in the order they
+    /// were written, so the history stays in that order too. A row without a
+    /// tag follows the row before it. A block that a continuation follows is
+    /// full, and so is one at its caps: a program that says only empty lines
+    /// writes rows without a tag for as long as it runs. A zone-less block that was dropped at its freeze leaves its rows
+    /// to the next one.
+    fn landing(&self, owner: Option<u64>) -> usize {
+        let n = self.frozen.len();
+        if !self.open.items.is_empty() {
+            return n;
+        }
+        let mut at = self.frozen.iter().rposition(|b| !b.items.is_empty()).unwrap_or(0);
+        while at < n
+            && (self.frozen[at].id < owner.unwrap_or(0)
+                || self.block_at(at + 1).continuation
+                || self.at_its_caps(&self.frozen[at]))
+        {
+            at += 1;
+        }
+        at
+    }
+
+    fn block_at(&self, at: usize) -> &Block {
+        self.frozen.get(at).unwrap_or(&self.open)
+    }
+
+    fn block_at_mut(&mut self, at: usize) -> &mut Block {
+        self.frozen.get_mut(at).unwrap_or(&mut self.open)
+    }
+
+    /// Whether block `id` is a part of the zone that the block at `at` belongs
+    /// to and goes on: that block, or one it continues.
+    fn same_zone(&self, mut at: usize, id: u64) -> bool {
+        while self.block_at(at).id > id && self.block_at(at).continuation && at > 0 {
+            at -= 1;
+        }
+        self.block_at(at).id == id
+    }
+
+    /// A zone has ONE class, in a tile also when it is kept in several blocks.
+    /// The part at `at` just took an annotation: the parts before and behind it
+    /// have it too, or have it already.
+    fn annotate_zone(&mut self, at: usize) {
+        fn mark(b: &mut Block) -> bool {
+            let new = !b.annotated_own;
+            b.annotated_own = true;
+            b.rev = b.rev.wrapping_add(new as u32);
+            new
+        }
+        if !mark(self.block_at_mut(at)) || !self.cells_mode {
+            return;
+        }
+        let mut i = at;
+        while i > 0 && self.block_at(i).continuation && mark(self.block_at_mut(i - 1)) {
+            i -= 1;
+        }
+        let mut i = at;
+        while i < self.frozen.len() && self.block_at(i + 1).continuation && mark(self.block_at_mut(i + 1)) {
+            i += 1;
+        }
+    }
+
+    /// The program that writes now uses the document's means: its whole zone is
+    /// a document, from the frame on, wherever its rows are.
+    fn annotate_open(&mut self) {
+        self.annotate_zone(self.frozen.len());
+    }
+
+    /// Intern the pending soft-wrapped logical line into the block it lands in
+    /// as one Line and clear it, mirroring the old per-row cost accounting so
+    /// the block-cap / eviction machinery still bounds a tile that scrolls
+    /// forever. No-op when nothing is pending.
     fn finalize_scroll_pending(&mut self, spans: &SpanMap) {
         if self.scroll_pending.is_empty() {
             return;
@@ -2526,30 +2734,34 @@ impl Transcript {
         let mut raw = core::mem::take(&mut self.scroll_pending);
         trim_untagged_tail(&mut raw);
         // The zone this row belongs to: the block its first tagged cell
-        // names. A row of the OPEN zone is the block's own content (its
-        // annotation counts); a row of an OLDER zone -- still leaving the
-        // grid while this zone is open, which a small grid does within one
-        // command -- lands here to render but carries ITS zone's class and
-        // annotates nothing. Decided BEFORE this row's styles are interned.
+        // names. A row of the zone it lands in is that zone's own content (its
+        // annotation counts); a row of another -- its own block was dropped,
+        // evicted or forgotten -- renders there, but carries ITS zone's class
+        // and annotates nothing. Decided BEFORE this row's styles are interned.
         let owner = raw.iter().find_map(|c| spans.get(c.span).map(|t| t.block));
-        let own = owner.is_none_or(|id| id == self.open.id);
-        // An owner that resolves to no block (evicted by the budget, or a
-        // zone-less block dropped at its freeze) gives its row the RAW
-        // default -- the class an un-annotated block has -- never the open
-        // zone's, which the row never belonged to (the scale round's F7).
+        self.above = owner.unwrap_or(self.above);
+        let at = self.landing(owner);
+        self.settle_badges(self.above, at);
+        let own = owner.is_some_and(|id| self.same_zone(at, id));
+        // An owner that resolves to no block, and a row that no zone wrote,
+        // are RAW, as on the live screen -- never the class of the zone they
+        // land in (the scale round's F7).
         let foreign_class = match owner {
-            Some(id) if !own => Some(self.block_by_id(id).map_or(LineClass::Raw, |b| b.class())),
-            _ => None,
+            Some(_) if own => None,
+            Some(id) => Some(self.block_by_id(id).map_or(LineClass::Raw, |b| b.class())),
+            None => Some(LineClass::Raw),
         };
-        // (source block, obj) -> the index in the open block. A map, not a
+        // (source block, obj) -> the index in the landing block. A map, not a
         // scan: a cell naming a distinct frozen obj must not pay O(n) (the
-        // H-arc round-1 audit, B-F3). One push at the end, so the open block
-        // cannot change mid-loop and no reset is needed.
+        // H-arc round-1 audit, B-F3). One push at the end, so the block cannot
+        // change mid-loop and no reset is needed.
         let mut remap: BTreeMap<(u64, u16), u16> = BTreeMap::new();
         let mut cells: Vec<TCell> = Vec::with_capacity(raw.len());
+        let mut annotated = false;
+        let styles_before = self.block_at(at).styles.len();
         for c in &raw {
             let tag = spans.get(c.span).unwrap_or_default();
-            let obj = self.local_obj(tag, &mut remap);
+            let obj = self.local_obj(at, tag, &mut remap);
             let st = Style {
                 fg: c.fg,
                 bg: c.bg,
@@ -2558,14 +2770,16 @@ impl Transcript {
                 obj,
                 hdr: tag_style_hdr(tag.hdr),
             };
-            if own && st.annotated() {
-                self.open.annotated_own = true;
-            }
-            let style = self.intern_style(st);
+            annotated |= own && st.annotated();
+            let style = self.block_at_mut(at).intern(st);
             cells.push(TCell { ch: c.ch, style });
         }
-        let cost = cells.len() * core::mem::size_of::<TCell>() + ITEM_OVERHEAD;
-        self.open.cost += cost;
+        let mut cost = cells.len() * core::mem::size_of::<TCell>() + ITEM_OVERHEAD;
+        // The open block's styles are charged at its freeze.
+        if at < self.frozen.len() {
+            cost += (self.block_at(at).styles.len() - styles_before) * core::mem::size_of::<Style>();
+        }
+        self.block_at_mut(at).cost += cost;
         self.stored_cost += cost;
         // Cells mode rebuilds the structure the frames announced (a rule, a
         // pre line, a table row) from the tags; the byte-fed console already
@@ -2574,21 +2788,21 @@ impl Transcript {
         let spec = self.table_spec_for(shape.serial);
         let episode = self.block_episode(shape);
         let mut last_rule = self.last_rule_serial;
-        // A prompt line keeps its class wherever it lands (a scrolled-off
-        // prompt row lands in the block open at finalize, often its output);
-        // an older zone's row keeps that zone's class; the open zone's own
-        // row inherits (the block's class, decided by its OWN annotation).
+        // A prompt line keeps its class wherever it lands; another zone's row
+        // keeps that zone's class; the zone's own row inherits (the block's
+        // class, decided by its OWN annotation).
         let class = if shape.prompt {
             LineClass::Prompt
         } else {
             foreign_class.unwrap_or(LineClass::Inherit)
         };
+        let b = self.block_at_mut(at);
         // The line lands at the end: a new item, or the last one grown (a pre
         // line, a table row). What it added is the tail's growth.
-        let before = self.open.items.len();
-        let tail = self.open.items.last().map_or(0, Item::flat_rows);
-        let _ = place_tagged_line(
-            &mut self.open.items,
+        let before = b.items.len();
+        let tail = b.items.last().map_or(0, Item::flat_rows);
+        let (item, row) = place_tagged_line(
+            &mut b.items,
             cells,
             &raw,
             shape,
@@ -2598,13 +2812,50 @@ impl Transcript {
             spans,
             &mut last_rule,
         );
-        let grown = self.open.items[before.saturating_sub(1)..]
+        b.rev = b.rev.wrapping_add(1);
+        let landed = LineAt { block: b.id, item, row };
+        let grown = b.items[before.saturating_sub(1)..]
             .iter()
             .map(Item::flat_rows)
             .sum::<usize>();
-        self.note_scroll_line(grown - if before > 0 { tail } else { 0 });
+        if annotated {
+            self.annotate_zone(at);
+        }
+        self.note_scroll_line(grown - if before > 0 { tail } else { 0 }, landed);
         self.last_rule_serial = last_rule;
-        self.enforce_block_cap();
+        if at == self.frozen.len() {
+            self.enforce_block_cap();
+            self.cut_tile_block();
+        } else {
+            self.enforce_budget();
+        }
+    }
+
+    /// A tile lays the last block with rows again for every row that lands in
+    /// it, so a zone's rows are kept in short blocks. Cut only behind a plain
+    /// line of text and between the zone's spans: no table, `pre`, `aside` or
+    /// deck is torn, and no annotation is lost at the freeze. Where that never
+    /// comes the block grows to its caps.
+    fn cut_tile_block(&mut self) {
+        let plain = |b: &Block| match b.items.last() {
+            Some(Item::Line(l)) if l.episode == 0 => l
+                .cells
+                .first()
+                .and_then(|c| b.styles.get(c.style as usize))
+                .is_some_and(|st| st.hdr == 0 && st.em != EM_DIM),
+            _ => false,
+        };
+        if self.cells_mode
+            && self.open.items.len() >= TILE_LINES_PER_BLOCK
+            && self.em_stack.is_empty()
+            && self.obj_stack.is_empty()
+            && self.hdr == 0
+            && self.table.is_none()
+            && !self.held()
+            && plain(&self.open)
+        {
+            self.freeze_open(self.open.kind, true);
+        }
     }
 
     /// The spec of the table a cell with `serial` was written inside (cells
@@ -2655,7 +2906,7 @@ impl Transcript {
     /// position (the caret + the live selection, PL-4b). READ-ONLY -- a
     /// per-frame render, never history, so nothing here mutates the transcript
     /// (the obj-copy and style-intern build fresh transient tables, unlike
-    /// `finalize_scroll_pending` which writes into the open block).
+    /// `finalize_scroll_pending` which writes into the row's own block).
     pub fn live_block(
         &self,
         grid_cells: &[vt::Cell],
@@ -2797,7 +3048,19 @@ impl Transcript {
         let mut items: Vec<Item> = Vec::new();
         let mut line_item: Vec<(usize, usize)> = Vec::with_capacity(lines.len());
         let mut last_rule = self.last_rule_serial;
+        // The badges of the commands whose rows are still here, or stand
+        // between rows that are: each behind its zone's last line.
+        let first_zone = lines.first().map(|l| l.src.unwrap_or(self.above));
+        let blocks = self.frozen.iter().chain(core::iter::once(&self.open));
+        let here = blocks.filter(|b| first_zone.is_some_and(|z| b.id >= z));
+        let mut failed = (self.loose.iter().copied())
+            .chain(here.filter_map(|b| b.failed().map(|code| (b.id, code))))
+            .peekable();
+        let mut badges: Vec<(usize, i64)> = Vec::new();
         for l in lines.into_iter() {
+            while let Some((_, code)) = failed.next_if(|f| l.src.is_some_and(|z| f.0 < z)) {
+                badges.push((items.len(), code));
+            }
             let shape = row_shape(&l.raw, spans);
             // The prompt axis rides the tag (TAG_PROMPT); the document/raw
             // axis is per zone: any annotation among the zone's tags, or in
@@ -2829,6 +3092,7 @@ impl Transcript {
             );
             line_item.push(idx);
         }
+        badges.extend(failed.map(|(_, code)| (items.len(), code)));
         let last = (items.len().saturating_sub(1), usize::MAX);
         for p in prov.iter_mut() {
             let (item, row) = line_item.get(p.0).copied().unwrap_or(last);
@@ -2836,30 +3100,23 @@ impl Transcript {
             p.1 = row;
         }
         let b = Block {
-            id: u64::MAX,
-            kind: BlockKind::Foreign,
-            continuation: false,
-            exit: None,
-            cmd: None,
-            items,
-            styles,
-            objs,
-            cost: 0,
-            annotated_own: false,
+            badges,
+            first_zone,
+            ..Block::passing(BlockKind::Foreign, items, styles, objs, false)
         };
         (b, prov)
     }
 
-    /// The open block's index for a tagged obj: its own when the tag's block
-    /// IS the open block; else the obj is copied in once (the remap cache)
+    /// The index, in the block at `at`, of a tagged obj: its own when the tag's
+    /// block IS that block; else the obj is copied in once (the remap cache)
     /// at the same cost the wire's obj-open charges. An evicted source block
     /// or a full table yields 0 -- a run that lost its object, never a wrong
     /// one.
-    fn local_obj(&mut self, tag: SpanTag, remap: &mut BTreeMap<(u64, u16), u16>) -> u16 {
+    fn local_obj(&mut self, at: usize, tag: SpanTag, remap: &mut BTreeMap<(u64, u16), u16>) -> u16 {
         if tag.obj == 0 {
             return 0;
         }
-        if tag.block == self.open.id {
+        if tag.block == self.block_at(at).id {
             return tag.obj;
         }
         if let Some(&idx) = remap.get(&(tag.block, tag.obj)) {
@@ -2870,13 +3127,14 @@ impl Transcript {
             .map(|o| (o.ty.clone(), o.refv.clone()));
         let idx = match src {
             None => 0,
-            Some(_) if self.open.objs.len() >= MAX_OBJS_PER_BLOCK => 0,
+            Some(_) if self.block_at(at).objs.len() >= MAX_OBJS_PER_BLOCK => 0,
             Some((ty, refv)) => {
                 let bytes = OBJ_OVERHEAD + ty.len() + refv.len();
-                self.open.cost += bytes;
                 self.stored_cost += bytes;
-                self.open.objs.push(Obj { ty, refv });
-                self.open.objs.len() as u16
+                let b = self.block_at_mut(at);
+                b.cost += bytes;
+                b.objs.push(Obj { ty, refv });
+                b.objs.len() as u16
             }
         };
         remap.insert((tag.block, tag.obj), idx);
@@ -2946,6 +3204,24 @@ impl Transcript {
         self.rule_pending = false;
     }
 
+    /// What the blocks are charged, summed anew: `stored_cost` says the same.
+    #[cfg(test)]
+    pub(crate) fn summed_cost(&self) -> usize {
+        self.frozen.iter().chain([&self.open]).chain(self.husks.iter().map(|h| &h.block)).map(|b| b.cost).sum()
+    }
+
+    /// Cells mode: the serial from which on a cell is text of the open block,
+    /// while none was seen. Only a zone-less block asks: a mark that comes
+    /// before any text of it belongs to the block before it.
+    pub fn unwritten_since(&self) -> Option<u32> {
+        (self.cells_mode && self.open.kind == BlockKind::Foreign && !self.open_written).then_some(self.open_serial)
+    }
+
+    /// The tile saw such a cell.
+    pub fn note_text(&mut self) {
+        self.open_written = true;
+    }
+
     /// KT-1: this transcript is fed FRAMES only -- the text arrives as grid
     /// cells (ScrollOff rows + the live grid) tagged with the frame serials.
     /// Tables, pre blocks and rules are then REBUILT from the tagged cells
@@ -2953,6 +3229,7 @@ impl Transcript {
     /// never sees.
     pub fn set_cells_mode(&mut self, on: bool) {
         self.cells_mode = on;
+        self.open.from_cells = on;
     }
 
     /// The block with id `id` -- the open one, a frozen one, or the husk a
@@ -4518,6 +4795,36 @@ mod tests {
     }
 
     #[test]
+    fn a_row_that_left_the_grid_names_the_line_it_is_part_of() {
+        let mut t = Transcript::with_caps(daylight(), 1000, 1 << 20, 10_000);
+        t.set_cells_mode(true);
+        let mut spans = SpanMap::new();
+        let tagged = |s: &str| wrow(s).into_iter().map(|c| vt::Cell { span: 1, ..c }).collect::<Vec<_>>();
+        assert_eq!(t.landed(0), None, "nothing has come");
+        t.push_scrolled_rows(&[wrow("a"), wrow("b1"), wrow("b2"), wrow("c1")], &[false, true, false, true], &spans);
+        let open = t.open_block().id;
+        let at = |block, item| Some(LineAt { block, item, row: usize::MAX });
+        assert_eq!([t.landed(0), t.landed(1), t.landed(2)], [at(open, 0), at(open, 1), at(open, 1)]);
+        assert_eq!((t.landed(3), t.landed(4)), (None, None), "one is half of a line, one has not come");
+        // The block keeps its id when a zone ends it, and its lines their place.
+        t.feed_frame(b"\x1b]1936;v1;zone;k=output\x1b\\", 1);
+        spans.note(1, t.span_tag());
+        t.push_scrolled_rows(&[tagged("c2"), tagged("d")], &[false, false], &spans);
+        let next = t.open_block().id;
+        assert_ne!(next, open, "premise: another block");
+        assert_eq!([t.landed(1), t.landed(3), t.landed(4), t.landed(5)], [at(open, 1), at(next, 0), at(next, 0), at(next, 1)]);
+        // Half of a line that is forgotten is in no block.
+        t.push_scrolled_rows(&[wrow("e1")], &[true], &spans);
+        t.forget(&BTreeSet::new());
+        assert_eq!(t.landed(6), Some(LineAt::GONE));
+        // Older than what is remembered: the oldest line that is.
+        for _ in 0..SCROLL_LINES_MAX + 5 {
+            t.push_scrolled_rows(&[wrow("x")], &[false], &spans);
+        }
+        assert_eq!(t.landed(0), at(next, 5));
+    }
+
+    #[test]
     fn a_shed_counts_only_the_rows_still_on_their_way() {
         // Two rows arrived and the repaint that shows them gone did not: they
         // are the grid's top rows, here already. A reflow that drops one of
@@ -4995,11 +5302,12 @@ mod tests {
         // The 2.0 compose gate's finding: on a 17-row grid every row scrolls
         // off within one command, so the previous command's rows (an `ls`
         // with objects) leave the grid WHILE the plain `cat` zone is open.
-        // They land in the cat block (they must render) -- and the old
-        // styles scan then classed the cat block a DOCUMENT: its own rows,
-        // scrolled off after them, rendered as prose instead of the mono
-        // island. The block's class is decided by its OWN annotation; the
-        // foreign row keeps ITS zone's class.
+        // They once landed in the cat block, and a scan of its styles then
+        // classed it a DOCUMENT: its own rows, scrolled off after them,
+        // rendered as prose instead of the mono island. A row lands with its
+        // own zone; where that zone's block is gone (after a clear) and the row
+        // must land in the cat's, it keeps ITS zone's class, and the cat's
+        // class is decided by the cat's own annotation.
         let mut t = Transcript::with_caps(daylight(), 1000, 1 << 20, 10_000);
         t.set_cells_mode(true);
         let mut spans = SpanMap::new();
@@ -5015,6 +5323,7 @@ mod tests {
         let gc = |ch: char, span: u32| vt::Cell { ch, fg: 0, bg: 0, attrs: 0, span };
         // The annotated zone (ls with an object), closed -> frozen.
         let _ = frame(&mut t, &mut spans, &mut serial, &|b| wire::open(b, Op::Zone, &[("k", "output")]));
+        let ls = t.open_block().id;
         let s_obj = frame(&mut t, &mut spans, &mut serial, &|b| wire::open(b, Op::Obj, &[("type", "path"), ("ref", "/lib/aurora")]));
         let _ = frame(&mut t, &mut spans, &mut serial, &|b| wire::close(b, Op::Obj));
         let _ = frame(&mut t, &mut spans, &mut serial, &|b| wire::close(b, Op::Zone));
@@ -5024,19 +5333,17 @@ mod tests {
         let s_out = frame(&mut t, &mut spans, &mut serial, &|b| wire::open(b, Op::Zone, &[("k", "output")]));
         let ls_row: Vec<vt::Cell> = "aurora".chars().map(|c| gc(c, s_obj)).collect();
         let cat_row: Vec<vt::Cell> = "cpus: 4".chars().map(|c| gc(c, s_out)).collect();
+        t.push_scrolled_rows(&[ls_row.clone(), cat_row.clone()], &[false, false], &spans);
+        let b = t.block_by_id(ls).unwrap();
+        assert_eq!((line_classes(b), b.class(), b.objs.len()), (alloc::vec![LineClass::Inherit], LineClass::Doc, 1));
+        let b = t.open_block();
+        assert_eq!((line_classes(b), b.class()), (alloc::vec![LineClass::Inherit], LineClass::Raw));
+        t.forget(&spans.named());
         t.push_scrolled_rows(&[ls_row, cat_row], &[false, false], &spans);
         let b = t.open_block();
         assert!(!b.annotated(), "a foreign row's object does not annotate the open zone");
         assert_eq!(b.class(), LineClass::Raw, "the plain zone stays raw");
-        let classes: Vec<LineClass> = b
-            .items
-            .iter()
-            .map(|it| match it {
-                Item::Line(l) => l.class,
-                _ => LineClass::Doc,
-            })
-            .collect();
-        assert_eq!(classes, alloc::vec![LineClass::Doc, LineClass::Inherit], "the ls row keeps its zone's class; the cat row inherits (raw)");
+        assert_eq!(line_classes(b), [LineClass::Doc, LineClass::Inherit], "the ls row keeps its zone's class; the cat row inherits (raw)");
         assert!(b.styles.iter().any(|s| s.obj != 0), "the foreign row still renders with its object");
         // The live grid's rows of the plain zone are raw too (the source
         // block's annotation is its own).
@@ -5081,11 +5388,12 @@ mod tests {
     }
 
     #[test]
-    fn a_scrolled_row_of_an_evicted_zone_lands_raw_not_in_the_open_zones_class() {
+    fn a_scrolled_row_of_an_evicted_zone_lands_raw_not_in_the_next_zones_class() {
         // The scale round's F7 (route 2): a row whose zone the budget has
-        // already evicted scrolls off while an ANNOTATED zone is open. Its
-        // owner resolves to no block; it must take the raw default, never
-        // the open zone's document class (which would render it as prose).
+        // already evicted scrolls off, and the first zone that is left is
+        // ANNOTATED. Its owner resolves to no block; it must take the raw
+        // default, never that zone's document class (which would render it as
+        // prose).
         let mut t = Transcript::with_caps(daylight(), 2, 1 << 20, 10_000);
         t.set_cells_mode(true);
         let mut spans = SpanMap::new();
@@ -5103,30 +5411,27 @@ mod tests {
         let s_a = frame(&mut t, &mut spans, &mut serial, &|b| wire::open(b, Op::Zone, &[("k", "output")]));
         let a_id = t.open_block().id;
         let _ = frame(&mut t, &mut spans, &mut serial, &|b| wire::close(b, Op::Zone));
-        // Two more zones freeze behind it: the 2-block cap evicts A.
+        // Two more zones freeze behind it, each annotated by an object of its
+        // own: the 2-block cap evicts A.
         for _ in 0..2 {
             let _ = frame(&mut t, &mut spans, &mut serial, &|b| wire::open(b, Op::Zone, &[("k", "output")]));
+            let _ = frame(&mut t, &mut spans, &mut serial, &|b| wire::open(b, Op::Obj, &[("type", "path"), ("ref", "/lib/aurora")]));
+            let _ = frame(&mut t, &mut spans, &mut serial, &|b| wire::close(b, Op::Obj));
             let _ = frame(&mut t, &mut spans, &mut serial, &|b| wire::close(b, Op::Zone));
         }
-        // Zone D opens, annotated by its own object.
-        let _ = frame(&mut t, &mut spans, &mut serial, &|b| wire::open(b, Op::Zone, &[("k", "output")]));
-        let _ = frame(&mut t, &mut spans, &mut serial, &|b| wire::open(b, Op::Obj, &[("type", "path"), ("ref", "/lib/aurora")]));
-        let _ = frame(&mut t, &mut spans, &mut serial, &|b| wire::close(b, Op::Obj));
         assert!(t.block_by_id(a_id).is_none(), "A is evicted");
-        assert!(t.open_block().annotated(), "D's own object annotates D");
+        let next = t.frozen_blocks()[0].id;
+        assert!(next > a_id && t.frozen_blocks()[0].annotated(), "premise: the zone behind A is a document");
         // A's row leaves the grid now.
         let a_row: Vec<vt::Cell> = "old plain".chars().map(|c| gc(c, s_a)).collect();
         t.push_scrolled_rows(&[a_row], &[false], &spans);
-        let classes: Vec<LineClass> = t
-            .open_block()
-            .items
-            .iter()
-            .filter_map(|it| match it {
-                Item::Line(l) => Some(l.class),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(classes, alloc::vec![LineClass::Raw], "the orphaned row lands raw, not as D's prose");
+        let b = t.block_by_id(next).unwrap();
+        assert_eq!(line_classes(b), [LineClass::Raw], "the orphaned row lands raw, not as the next zone's prose");
+        assert!(t.open_block().items.is_empty());
+    }
+
+    fn line_classes(b: &Block) -> Vec<LineClass> {
+        b.items.iter().map(|it| if let Item::Line(l) = it { l.class } else { panic!("not a line") }).collect()
     }
 
     #[test]
@@ -5161,17 +5466,11 @@ mod tests {
         let em_row: Vec<vt::Cell> = "bold".chars().map(|c| gc(c, s_em)).collect();
         let own_row: Vec<vt::Cell> = "cpus: 4".chars().map(|c| gc(c, s_out)).collect();
         t.push_scrolled_rows(&[em_row, own_row], &[false, false], &spans);
+        // Each lands with its own block, and has that block's class.
+        let f = t.block_by_id(f_id).unwrap();
+        assert_eq!((line_classes(f), f.class()), (alloc::vec![LineClass::Inherit], LineClass::Doc));
         let b = t.open_block();
-        let classes: Vec<LineClass> = b
-            .items
-            .iter()
-            .filter_map(|it| match it {
-                Item::Line(l) => Some(l.class),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(classes, alloc::vec![LineClass::Doc, LineClass::Inherit], "the em row keeps ITS block's class; the zone's own row inherits");
-        assert_eq!(b.class(), LineClass::Raw, "the plain zone stays raw");
+        assert_eq!((line_classes(b), b.class()), (alloc::vec![LineClass::Inherit], LineClass::Raw), "the plain zone stays raw");
     }
 
     #[test]
@@ -5271,6 +5570,7 @@ mod tests {
         // several cap-sized continuation blocks
         while t.frozen_blocks().len() < 6 {
             t.push_scrolled_rows(&rows, &alloc::vec![false; rows.len()], &SpanMap::new());
+            assert!(t.stored_cost() < share, "the caps make blocks");
         }
         let last = t.frozen_blocks().back().map_or(0, |b| b.cost);
         assert!(
@@ -6406,9 +6706,11 @@ mod tests {
         c.zone();
         let a_obj = c.path("/a");
         c.close();
+        // A is no more than its objects: a row written under one of them lands
+        // in the open block, and the object is copied.
+        c.t.forget(&c.spans.named());
         c.zone();
         let open_id = c.t.open_block().id;
-        // A row written under A's object lands here: the object is copied.
         c.row("from a", a_obj);
         c.path("/b");
         let d_obj = c.path("/d");

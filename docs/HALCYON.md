@@ -846,6 +846,49 @@ buffer instead of running into it; one record so the bounded down-queue
 drops it whole). The view follows the cursor (the marked row drags the
 scroll offset). A tile's yank register lands with the pts clipboard work.
 
+**The wheel in a session tile (2026-12-28).** A step of the wheel, or of a
+touchpad, over a tile on the normal screen moves its view through the history
+by three cells of the terminal's grid (two to three lines of text), without
+entering Normal mode; in Normal mode the cursor goes with it, or the marked row
+would drag the view back. The view is then held by the first line of text in
+it. That line stands while the program goes on, while a picture above it comes
+or goes, and, once it is a line of the history, when the tile gets another
+width; a row of the live grid is cut anew then, and the view keeps its distance
+from the end. A row of the live grid is followed into the history, into
+whichever block it lands. Nothing below it
+moves because rows leave the screen or a command ends ("One flow", below). A
+line that leaves the history takes the view to the oldest row. The tail is followed again once the
+view is back at it, and a key for the program takes it there. A program that
+has the whole screen gets nothing: a tile sends it no wheel.
+
+**One flow (2026-12-28).** A tile keeps its history and its live screen apart
+(§14.11.1) and lays them as one: a row that leaves the screen moves nothing, in
+either profile. Between two blocks stands what would stand there inside one: the
+larger of two margins, nothing within a paragraph or an output; an island, a
+`pre`, an aside and a table go on across the edge; the fraction of a pixel is
+carried. So:
+
+- A row lands in the block of its own zone, though that zone may have ended
+  while the row was still on the screen. A command's output is one piece.
+- A zone has one class. The first frame of structure makes the whole zone a
+  document, in the history as on the screen. A `rule` that no line has followed
+  yet does it for the zone that begins behind it, and for text without a zone:
+  it stands over their first line.
+- A failed command's exit stands once, under the last row of its output, on the
+  screen as in the history. If Super+K takes its rows, it stays as long as one
+  of them is on the screen.
+- A table's columns take the widest cell of all its rows, those still on the
+  screen included. Only where the block caps cut a very long table does a part
+  not know what the later parts hold.
+- A zone's rows are kept in blocks of 256 lines, cut only behind a plain line,
+  because each row that lands has its block laid again. An empty line is not
+  known to be plain (it may be one of a `pre`), so an output of nothing else
+  grows a block to its caps (4,096 lines) before the next one begins.
+
+What the user sees still moves when the text does: a program that rewrites its
+screen, or a table that gets a wider row. The console renderer lays its blocks
+apart, as before.
+
 **Menus (H-3c — THE GATE).** ONE ephemeral `Role::Chrome` surface, summoned by
 halcyond via the gated global-ctl verb `menu place <x> <y> <w> <h>` /
 `menu dismiss` (names provisional; the default-deny gate). Compositor-placed at
@@ -1804,7 +1847,7 @@ the transcript's blocks are finalized history.
 | Up record | Applied to |
 |---|---|
 | `CellDiff{changed, cursor}` | the live grid (position-keyed cell writes + cursor) |
-| `ScrollOff{rows}` | append rows to the current history block (a new block if a zone just opened) |
+| `ScrollOff{rows}` | append each row to the history block of its own zone ("One flow", §13.6; until 2026-12-28 to the block that was open) |
 | `Control(Osc1936Raw)` | fed to `beacon::wire::parse` -> the zone/block cut + span state (exactly as `Transcript::feed` does today, `transcript.rs:407`) |
 | `Control(Bell)` | the bell affordance (visual/log; no kernel bell) |
 | `Control(Title)` | the tile's OSC-0/2 title |
