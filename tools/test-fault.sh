@@ -55,19 +55,17 @@
 #                     (the per-byte console gate) →
 #                     "EXTINCTION: peer chatter: this banner must reach the wire whole"
 #                     matched as the ENTIRE line, not a substring
-#   extinction_mmu_off — a W+X leaf encoded inside build_page_tables, with
+#   extinction_mmu_off — a W+X leaf encoded inside mmu_build_first, with
 #                     stage 1 still off: the banner must come from extinction's
 #                     MMU-off path, which takes no exclusive →
 #                     "EXTINCTION: PTE violates W^X at install (kernel page)"
 #                     with "console-claim: skipped with the MMU off", a
 #                     symbolized "  extinction+0x" frame and a
-#                     "  mmu_enable+0x" frame present and no "console-ring:"
-#                     line. mmu_enable's last instruction is the call to
-#                     extinction, so its return address is the next
-#                     function's first byte: only a dump that names a return
-#                     address at its call names that frame mmu_enable (measured
-#                     on the 2026-10-28 image; a reshaped mmu_enable whose call
-#                     is not last no longer tells the two apart). An exclusive
+#                     "  mmu_build_first+0x" frame present and no
+#                     "console-ring:" line. Until 2026-12-28 the frame was
+#                     mmu_enable's, whose last instruction was that call, so
+#                     it also showed that a return address is named at its
+#                     call; this one's call need not be last. An exclusive
 #                     left on that path is seen only where one to Device
 #                     memory never completes: measured under HVF on Apple
 #                     silicon and KVM on thyla-pi's A72 (zero bytes); TCG
@@ -169,10 +167,9 @@ require_for() {
     case "$1" in
         # The MMU-off claim's own report, and a pre-MMU frame symbolized: before
         # the MMU every code address is a PA, which only the dump's PA rebase
-        # turns into a name. mmu_enable ends in its call to extinction, so its
-        # frame is named only when a return address is named at its call.
+        # turns into a name.
         extinction_mmu_off) printf '%s\n' "console-claim: skipped with the MMU off" \
-                                           "  extinction+0x" "  mmu_enable+0x" ;;
+                                           "  extinction+0x" "  mmu_build_first+0x" ;;
         # The same report, and the faulting PC named: a live frame's ELR taken
         # before the MMU is a PA, which only the dump's rebase turns into one.
         vbar_pre_reloc|vbar_pre_mmu)

@@ -114,6 +114,7 @@ int dtb_node_regs(u32 node);
 bool dtb_next_node(u32 *node);
 // Those of a kind, disabled ones too.
 bool dtb_next_compat(const char *compat, u32 *node);
+bool dtb_node_compat(u32 node, const char *compat);     // whether it is of this kind
 // What `status` says of a node and all its parents. Use only what is on; what keeps us
 // away from something is void only when it is off.
 enum dtb_state {
@@ -123,6 +124,11 @@ enum dtb_state {
 };
 enum dtb_state dtb_node_state(u32 node);
 bool dtb_node_enabled(u32 node);        // it is on
+
+// The node that firmware's `stdout-path` names, by a path from the root or by an alias,
+// whatever stands behind a colon. NONE: it names none. BAD: it names what is not there, or
+// not one node alone.
+enum dtb_reg dtb_stdout(u32 *node);
 
 // The banks of memory, one by one, over all nodes with device_type "memory" at the root and
 // all their tuples, empty ones passed over: start with .node = DTB_NODE_NONE and hand the

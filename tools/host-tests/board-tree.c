@@ -79,7 +79,7 @@ static int show(size_t shift, const char *in, const char *to, char **kinds) {
     if (!sound) {
         u32 node = DTB_NODE_NONE;
         struct dtb_reserved r = { .node = DTB_NODE_NONE };
-        const bool silent = !dtb_next_node(&node) && !dtb_next_reserved(&r) && dtb_next_memory(&m) != DTB_REG_OK &&
+        const bool silent = dtb_stdout(&node) != DTB_REG_OK && !dtb_next_node(&node) && !dtb_next_reserved(&r) && dtb_next_memory(&m) != DTB_REG_OK &&
                             dtb_next_memreserve(&next, &a, &b) != DTB_REG_OK && dtb_chosen_initrd(&a, &b) != DTB_REG_OK;
         return fclose(out) != 0 ? 2 : silent ? 0 : 5;
     }
@@ -112,6 +112,13 @@ static int show(size_t shift, const char *in, const char *to, char **kinds) {
         fprintf(out, "initrd %llx-%llx\n", (unsigned long long)a, (unsigned long long)b);
     else if (r == DTB_REG_BAD)
         fprintf(out, "initrd bad\n");
+    u32 console;
+    if ((r = dtb_stdout(&console)) == DTB_REG_OK) {
+        const char *name;
+        if (!dtb_node_at(console, &name, NULL)) return 5;
+        fprintf(out, "stdout %s\n", *name ? name : "/");
+    } else if (r == DTB_REG_BAD)
+        fprintf(out, "stdout bad\n");
     return fclose(out) != 0 ? 2 : 0;
 }
 

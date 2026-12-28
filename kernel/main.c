@@ -22,6 +22,7 @@
 #include "../arch/arm64/gic.h"
 #include "../arch/arm64/hwfeat.h"
 #include "../arch/arm64/kaslr.h"
+#include "../arch/arm64/early.h"
 #include "../arch/arm64/mmu.h"          // mmu_retire_ttbr0_identity (P3-Bda)
 #include "../arch/arm64/timer.h"
 #include "../arch/arm64/rtc.h"          // rtc_read_epoch_seconds (LS-K wall clock)
@@ -306,26 +307,8 @@ void boot_main(void) {
     // vDSO clock_gettime. Per-CPU; secondaries set it in per_cpu_main.
     timer_enable_el0_counter_access();
 
-    // Phase 1: parse the DTB (early prints use the fallback PL011 base
-    // 0x09000000 from uart.c; if the DTB places PL011 elsewhere,
-    // uart_remap_to_vmalloc() below will update it before the banner prints).
-    bool dtb_ok = dtb_init((paddr_t)_saved_dtb_ptr);
-
-    u64 dtb_uart_base = 0, dtb_uart_size = 0;
-    bool uart_ok = false;
-
-    if (dtb_ok) {
-        uart_ok = dtb_get_compat_reg("arm,pl011", &dtb_uart_base, &dtb_uart_size);
-        if (uart_ok) {
-            // P3-Bca: remap PL011 into the kernel vmalloc range. After
-            // this, all UART writes go through the vmalloc KVA rather
-            // than PA-as-VA via TTBR0 identity. The pre-remap fallback
-            // (pl011_base = 0x09000000UL set in uart.c) covered the
-            // brief window before this call; once it returns, the
-            // active base is the vmalloc KVA returned by mmu_map_mmio.
-            uart_remap_to_vmalloc((uintptr_t)dtb_uart_base, (size_t)dtb_uart_size);
-        }
-    }
+    // The device tree is read, the memory is known and the console is found by now
+    // (arch/arm64/early.c), or this is not reached.
 
     // Banner. Format is kernel ABI per TOOLING.md §10; do not change.
     uart_puts("Thylacine v" THYLACINE_VERSION_STRING "-dev booting...\n");
@@ -348,32 +331,22 @@ void boot_main(void) {
         uart_puts(" (DTB-reported; secondaries bring up at smp_init)\n");
     }
 
-    if (dtb_ok) {
-        phys_discover();
-        print_banks();
-    } else {
-        uart_puts("  mem:  unknown (DTB parse failed)\n");
-    }
+    print_banks();
 
     uart_puts("  dtb:  ");
     uart_puthex64(_saved_dtb_ptr);
-    if (!dtb_ok) {
-        uart_puts(" (parse FAILED — fallback UART, no memory info)");
-    } else {
-        uart_puts(" (parsed)");
-    }
-    uart_puts("\n");
+    uart_puts(" (parsed)\n");
 
-    uart_puts("  uart: ");
-    uart_puthex64((u64)uart_get_base());
-    if (uart_ok) {
-        uart_puts(" (DTB-driven)");
-    } else if (dtb_ok) {
-        uart_puts(" (fallback; arm,pl011 absent in DTB)");
+    if (uart_present()) {
+        uart_puts("  uart: ");
+        uart_puthex64((u64)uart_get_base());
+        uart_puts(" (DTB-driven)\n");
     } else {
-        uart_puts(" (fallback; DTB unavailable)");
+        uart_puts("  uart: none: ");
+        uart_puts(console_state_str(early_console()));
+        uart_puts("; what is printed stays in memory\n");
     }
-    uart_puts("\n");
+    early_print_times();
 
     // P1-H + Lazarus W1: detect hardware hardening features. The
     // unconditional set (MMU, W^X, KASLR, vectors, IRQ, canaries,
@@ -726,23 +699,11 @@ void boot_main(void) {
         smp_init();
     }
 
-    // P3-Bda: retire the TTBR0 identity map. By now, all secondaries
-    // have completed their secondary_entry trampoline (which uses
-    // TTBR0 identity for stack until SP_EL1 is re-anchored to high
-    // VA post-mmu_program_this_cpu). After this call, any low-VA
-    // dereference (PA-as-VA-via-TTBR0 idiom) faults at the L2 invalid
-    // entry. All known callers were migrated:
-    //   - UART → vmalloc (P3-Bca uart_remap_to_vmalloc).
-    //   - GIC → vmalloc (P3-Bca gic_init via mmu_map_mmio).
-    //   - kstack → direct-map (P3-Bca kernel/thread.c).
-    //   - struct_pages → direct-map (P3-Bda mm/phys.c::phys_init).
-    //   - DTB → buffer in direct map (P3-Bda dtb_relocate_to_buffer).
-    //   - boot stack SP_EL1 → high VA (P3-Bda start.S step 8.6).
-    //   - secondary boot stack SP_EL1 → high VA (P3-Bda start.S
-    //     secondary_entry post-mmu_program_this_cpu).
-    //
-    // Boot-CPU TTBR0_EL1 still points at l0_ttbr0 (now with empty L2s);
-    // P3-Bdb will swap it to per-Proc page-tables on context switch.
+    // Take the first map away: the image and the firmware's device tree at their own
+    // addresses. All secondaries are through their trampoline, which turns the MMU on in
+    // it, and the tree is read from its copy in the direct map. After this, any low
+    // address faults. TTBR0_EL1 still points at the emptied first level; a context switch
+    // puts a process's own there.
     mmu_retire_ttbr0_identity();
 
     uart_puts("  smp:  ");
@@ -829,9 +790,9 @@ void boot_main(void) {
     // after sched_init + kproc + bootcpu_idle so the kthread can block + be
     // scheduled; RX bytes arriving before it runs simply sit in the ring.
     uart_rx_init();
-    if (!gic_attach(UART_INTID_PL011, uart_irq_handler, NULL))
+    if (uart_present() && !gic_attach(UART_INTID_PL011, uart_irq_handler, NULL))
         extinction("boot_main: gic_attach(uart) failed");
-    if (!gic_enable_irq(UART_INTID_PL011))
+    if (uart_present() && !gic_enable_irq(UART_INTID_PL011))
         extinction("boot_main: gic_enable_irq(uart) failed");
     // #75 / P1-F: only now can the TX ring rely on an interrupt to drain it, so
     // this is where the buffered path arms. Every print before this point took

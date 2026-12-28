@@ -111,6 +111,12 @@ static inline bool k_streq(const char *a, const char *b) {
 // True iff the NUL-terminated string `needle` appears in the NUL-separated
 // list of strings in `[buf, buf+len)`. The DTB's "compatible" property is
 // a list of NUL-terminated strings packed back-to-back; we scan it linearly.
+static bool k_strneq(const char *a, const char *b, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (a[i] != b[i]) return false;
+    return true;
+}
+
 static bool stringlist_contains(const char *buf, uint32_t len, const char *needle) {
     uint32_t i = 0;
     while (i < len) {
@@ -418,32 +424,41 @@ static uint32_t walker_next(struct fdt_walker *w,
 // A node's properties, its registers, and the nodes of a kind.
 // ---------------------------------------------------------------------------
 
+// s, a whole string, is the n bytes of `name` and nothing more.
+static bool is_name(const char *s, const char *name, size_t n) {
+    return k_strneq(s, name, n) && s[n] == '\0';
+}
+
 static u32 prop_be32(const u8 *p) {
     return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
 }
 // Tri-state: absent=0, present=1, malformed/duplicate=-1. Optional
 // properties must not turn malformed firmware into a default value.
-static int node_prop(u32 node, const char *name, const u8 **data, u32 *len) {
+// `name` is n bytes long and need not end there.
+static int prop_named(u32 node, const char *name, size_t n, const u8 **data, u32 *len) {
     const char *own, *prop = NULL; u32 ownlen;
     if (!dtb_node_at(node, &own, &ownlen)) return 0;
-    const u8 *p = NULL; u32 n = 0;
+    const u8 *p = NULL; u32 bytes = 0;
     bool found = false;
     // A node's properties come before its children (tree_is_whole), so nothing below it
     // is walked: before the MMU is on, every word costs an access to the memory itself.
     struct fdt_walker w = { (const u8 *)own + align4(ownlen + 1u), dtb_struct_base() + g_dtb.size_struct, 0 };
-    while (walker_next(&w, NULL, &prop, &p, &n) == FDT_PROP) {
-        if (!k_streq(prop, name)) continue;
+    while (walker_next(&w, NULL, &prop, &p, &bytes) == FDT_PROP) {
+        if (!is_name(prop, name, n)) continue;
         if (found) return -1; // duplicate property is not absence
-        *data = p; *len = n; found = true;
+        *data = p; *len = bytes; found = true;
     }
     return found;
+}
+static int node_prop(u32 node, const char *name, const u8 **data, u32 *len) {
+    return prop_named(node, name, k_strlen(name), data, len);
 }
 static bool node_u32(u32 node, const char *name, u32 *value) {
     const u8 *p; u32 len;
     if (node_prop(node, name, &p, &len) != 1 || len != 4) return false;
     *value = prop_be32(p); return true;
 }
-static bool node_compat(u32 node, const char *compat) {
+bool dtb_node_compat(u32 node, const char *compat) {
     const u8 *p; u32 len;
     if (node_prop(node, "compatible", &p, &len) != 1) return false;
     // Unlike the early parser's trusted string helper, bound every string.
@@ -460,9 +475,12 @@ static bool node_compat(u32 node, const char *compat) {
 static u64 prop_cells(const u8 *p, u32 cells) {
     return cells == 1 ? prop_be32(p) : ((u64)prop_be32(p) << 32) | prop_be32(p + 4);
 }
-// The value is this one string and nothing more.
+// The value is one string and nothing more.
+static bool one_string(const u8 *p, u32 len) {
+    return len != 0 && k_strnlen((const char *)p, len) == len - 1;
+}
 static bool prop_says(const u8 *p, u32 len, const char *word) {
-    return len != 0 && k_strnlen((const char *)p, len) == len - 1 && k_streq((const char *)p, word);
+    return one_string(p, len) && k_streq((const char *)p, word);
 }
 enum dtb_state dtb_node_state(u32 node) {
     enum dtb_state state = DTB_STATE_ON;
@@ -597,7 +615,7 @@ bool dtb_next_node(u32 *node) {
 bool dtb_next_compat(const char *compat, u32 *node) {
     if (!compat) return false;
     while (dtb_next_node(node))
-        if (node_compat(*node, compat)) return true;
+        if (dtb_node_compat(*node, compat)) return true;
     return false;
 }
 
@@ -633,6 +651,69 @@ u32 dtb_for_each_compat_reg(const char *compat, dtb_compat_cb cb, void *arg) {
 bool dtb_has_compat(const char *compat) {
     u32 node = DTB_NODE_NONE;
     return next_enabled(compat, &node);
+}
+
+// ---------------------------------------------------------------------------
+// The console that firmware names.
+// ---------------------------------------------------------------------------
+
+// The property over all nodes of that name at the root: there twice is no answer, as
+// within one node.
+static int root_prop(const char *top, const char *name, size_t n, const u8 **data, u32 *len) {
+    struct dtb_node_entry e;
+    int found = 0;
+    for (u32 at = 0; dtb_node_iter(DTB_NODE_ROOT, &at, &e); ) {
+        if (!e.is_node || !k_streq(e.name, top)) continue;
+        const int here = prop_named(e.off, name, n, data, len);
+        if (here < 0 || (here && found)) return -1;
+        found += here;
+    }
+    return found;
+}
+
+// One step of a path: the child with this whole name, or, when the step leaves the unit
+// address out, the only one that has it before its '@'.
+static bool child_named(u32 node, const char *step, u32 n, u32 *child) {
+    struct dtb_node_entry e;
+    u32 whole = 0, part = 0;
+    for (u32 at = 0; dtb_node_iter(node, &at, &e); ) {
+        if (!e.is_node) continue;
+        if (is_name(e.name, step, n)) {
+            whole++;
+            *child = e.off;
+        } else if (whole == 0 && e.namelen > n && e.name[n] == '@' && k_strneq(e.name, step, n)) {
+            part++;
+            *child = e.off;
+        }
+    }
+    return whole == 1 || (whole == 0 && part == 1);
+}
+
+static bool node_at_path(const char *path, u32 n, u32 *node) {
+    if (n == 0 || path[0] != '/') return false;
+    u32 at = DTB_NODE_ROOT;
+    for (u32 i = 1, end; i < n; i = end + 1) {
+        for (end = i; end < n && path[end] != '/'; end++) { }
+        if (end == i || !child_named(at, path + i, end - i, &at)) return false;
+    }
+    *node = at;
+    return true;
+}
+
+enum dtb_reg dtb_stdout(u32 *node) {
+    if (!g_dtb.ready || !node) return DTB_REG_BAD;
+    static const char name[] = "stdout-path";
+    const u8 *p; u32 len;
+    const int named = root_prop("chosen", name, sizeof(name) - 1, &p, &len);
+    if (named == 0) return DTB_REG_NONE;
+    if (named < 0 || !one_string(p, len)) return DTB_REG_BAD;
+    u32 n = 0;
+    while (n < len - 1 && p[n] != ':') n++;         // the speed and the like come behind it
+    if (p[0] != '/') {
+        if (root_prop("aliases", (const char *)p, n, &p, &len) != 1 || !one_string(p, len)) return DTB_REG_BAD;
+        n = len - 1;
+    }
+    return node_at_path((const char *)p, n, node) ? DTB_REG_OK : DTB_REG_BAD;
 }
 
 // ---------------------------------------------------------------------------
@@ -1446,8 +1527,8 @@ bool dtb_bootargs_has_token(const char *token) {
 static bool msi_controller(u32 node, struct dtb_pci_msi *out) {
     struct dtb_pci_msi r = { .node = node };
     const u8 *p; u32 len, cells;
-    if (node_compat(node, "arm,gic-v2m-frame")) r.kind = DTB_MSI_V2M;
-    else if (node_compat(node, "arm,gic-v3-its")) r.kind = DTB_MSI_ITS;
+    if (dtb_node_compat(node, "arm,gic-v2m-frame")) r.kind = DTB_MSI_V2M;
+    else if (dtb_node_compat(node, "arm,gic-v3-its")) r.kind = DTB_MSI_ITS;
     else return false;
     if (node_prop(node, "msi-controller", &p, &len) != 1 || len != 0 ||
         dtb_node_regs(node) != 1 || dtb_node_reg(node, 0, &r.pa, &r.size) != DTB_REG_OK ||
@@ -1523,7 +1604,7 @@ bool dtb_pci_msi_route(u16 requester_id, struct dtb_pci_msi *out) {
         u32 node = (u32)((const u8 *)name - dtb_struct_base() - 4);
         const u8 *compat; u32 compat_len;
         if (node_prop(node, "compatible", &compat, &compat_len) < 0) return false;
-        if (node_compat(node, DTB_PCI_COMPAT)) {
+        if (dtb_node_compat(node, DTB_PCI_COMPAT)) {
             if (have_host) return false;
             have_host = true; host = node;
         }
@@ -1565,7 +1646,7 @@ bool dtb_pci_msi_route(u16 requester_id, struct dtb_pci_msi *out) {
     }
     if (!found || !dtb_node_enabled(target)) return false;
     // msi-parent alone carries no PCI sideband identity. ITS requires msi-map.
-    if (!map && !node_compat(target, "arm,gic-v2m-frame")) return false;
+    if (!map && !dtb_node_compat(target, "arm,gic-v2m-frame")) return false;
     if (!msi_controller(target, out)) return false;
     out->device_id = device_id;
     return true;
@@ -1579,8 +1660,8 @@ bool dtb_msi_parent_matches(u32 controller_node, u64 distributor_pa) {
     if (!dtb_node_enabled(controller_node) ||
         !dtb_node_parent(controller_node, &parent) || parent == controller_node ||
         !dtb_node_enabled(parent) ||
-        !(node_compat(parent, "arm,gic-v3") || node_compat(parent, "arm,gic-400") ||
-          node_compat(parent, "arm,cortex-a15-gic")) ||
+        !(dtb_node_compat(parent, "arm,gic-v3") || dtb_node_compat(parent, "arm,gic-400") ||
+          dtb_node_compat(parent, "arm,cortex-a15-gic")) ||
         dtb_node_reg(parent, 0, &pa, &size) != DTB_REG_OK) return false;
     return pa == distributor_pa;
 }

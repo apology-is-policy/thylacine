@@ -166,7 +166,7 @@ SECTIONS
          * _boot_stack_bottom) so a stack overflow faults synchronously
          * (translation fault, FAR_EL1 inside the guard region) instead of
          * silently corrupting prior BSS. The page is BSS-allocated and
-         * zero-cleared at boot; once mmu_enable() runs, it's unreachable
+         * zero-cleared at boot; once the MMU is on, it's unreachable
          * via TTBR0/TTBR1. P1-F's fault handler will recognise FAR_EL1
          * inside this region as a stack-overflow extinction. */
         . = ALIGN(PAGE_SIZE);
@@ -228,12 +228,12 @@ ASSERT((_boot_stack_bottom - _boot_stack_guard) == PAGE_SIZE,
 /* The kernel image is mapped by KERNEL_L3_TABLES contiguous page-grain L3
  * tables covering exactly KERNEL_WINDOW bytes from the 2 MiB-aligned PA below
  * the load PA, i.e. [KERNEL_LOAD_PA & ~(2 MiB - 1), that + KERNEL_WINDOW), per
- * arch/arm64/mmu.c::build_page_tables. The window is 8 MiB, and 16 MiB in a
+ * arch/arm64/mmu.c::mmu_build_first. The window is 8 MiB, and 16 MiB in a
  * sanitizer's kernel (kernel/CMakeLists.txt gives this script and C the one
  * number; it was 2 MiB and 4 MiB before the image crossed those). The firmware
  * reservation [kernel_2mib_pa, KERNEL_LOAD_PA) sits in front of the image
- * inside that same window (typically 512 KiB on QEMU virt, since
- * KERNEL_LOAD_PA = 0x40080000 and the window starts at 0x40000000). The L3
+ * inside that same window: 512 KiB, wherever a loader puts the image, for
+ * start.S refuses any other place within the 2 MiB. The L3
  * tables have no entries past it; any access to a higher PA from the kernel
  * high-VA alias takes an unhandled translation fault. So the image and the
  * firmware's reservation have to end inside the window. */
@@ -250,17 +250,3 @@ KERNEL_WINDOW_FLOOR = 0x40000;
 ASSERT((_kernel_end - _kernel_start)
        + (KERNEL_LOAD_PA & (KERNEL_WINDOW - 1)) + KERNEL_WINDOW_FLOOR <= KERNEL_WINDOW,
        "Kernel image + firmware reservation within 256 KiB of the end of the kernel's window: move large test statics to the heap (test_scratch in kernel/test/test.h), or see the assert above for widening the window.")
-
-/* The window must lie within a single 1 GiB L2 table.
- * build_page_tables wires its 2 MiB slices as KERNEL_L3_TABLES
- * consecutive L2 entries of one per-GiB table (l2_ttbr0[gib]). If
- * kernel_2mib_pa (= KERNEL_LOAD_PA & ~(2 MiB - 1)) were within the last
- * KERNEL_WINDOW of a 1 GiB block, the run would index past the 512-entry
- * table (an out-of-bounds write) and the tail slices would land in the next
- * GiB. The TTBR1 high-half path is guarded at runtime instead (its index
- * derives from the KASLR slide, a runtime value); this ASSERT pins the
- * fixed-PA TTBR0 path at link time. The current
- * KERNEL_LOAD_PA = 0x40080000 starts the window at 0x40000000, the first
- * byte of GiB 1. */
-ASSERT(((KERNEL_LOAD_PA & ~(0x200000 - 1)) & (0x40000000 - 1)) + KERNEL_WINDOW <= 0x40000000,
-       "The kernel's window straddles a 1 GiB boundary: kernel_2mib_pa (= KERNEL_LOAD_PA & ~(2 MiB - 1)) is too near the end of a 1 GiB block, so build_page_tables' consecutive-L2 wiring overruns l2_ttbr0. Move KERNEL_LOAD_PA so kernel_2mib_pa + KERNEL_WINDOW stays within one 1 GiB block.")

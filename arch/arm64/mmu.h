@@ -207,42 +207,27 @@ void *mmu_map_mmio(paddr_t pa, size_t size);
 // holds). Boot-only, single-CPU, IRQ-masked. Used by apply_alternatives().
 void mmu_patch_text(void *dst, const void *src, u32 n);
 
-// Build the page tables in BSS and program MAIR / TCR / TTBR / SCTLR.
+// Builds the page tables in the BSS, with the MMU off:
+//   1. TTBR0, the first map (firstmap.h): each page of the image and of the firmware's
+//      device tree, tree_size bytes at `tree`, at its own address and no other address.
+//   2. TTBR1: the image at KASLR_LINK_VA + slide, the vmalloc range, and the range of
+//      kernel stacks. The direct map follows when the board's memory is known
+//      (mmu_map_ram).
 //
-// At P1-C-extras Part B, this builds two parallel mappings:
-//   1. TTBR0: identity for the low 4 GiB. Keeps DTB and MMIO accessible
-//      via their physical addresses (kernel needs these by absolute PA).
-//      Also covers the kernel's load PA so the boot stub continues to
-//      execute through the MMU enable transition.
-//   2. TTBR1: kernel image at KASLR_LINK_VA + slide. The boot stub
-//      long-branches to this high VA after mmu_enable() returns; from
-//      then on, code runs through TTBR1.
+// Per-section permissions (I-12) and the guard pages hold in both mappings of the image:
+// they share its L3 tables.
 //
-// Per-section permissions (W^X invariant I-12) apply to BOTH mappings —
-// the L3 tables that cover the kernel's window (mmu.c) are shared
-// between TTBR0 and TTBR1. The boot-stack guard page is non-present in
-// the shared L3, so a stack overflow faults via either translation root.
-//
-// `slide` is the KASLR offset (a multiple of the window, < 16 GiB), as chosen by
-// kaslr_init(). Pass 0 to disable KASLR (used for debug builds; not
-// recommended for normal operation).
-//
-// Called from arch/arm64/start.S after BSS clear, DTB save, and
-// kaslr_init(). Idempotent only in the trivial sense (don't call twice).
-void mmu_enable(u64 slide);
+// `slide` is the KASLR offset (a multiple of the window, < 16 GiB) that kaslr_init chose.
+// Once, from early_tables; start.S sweeps the caches and turns the MMU on.
+void mmu_build_first(u64 slide, paddr_t tree, u64 tree_size);
 
-// Program MMU registers on the calling CPU using the page tables built
-// by a prior mmu_enable() call (P2-Ca). Used by secondary CPU bring-up:
-// the primary calls mmu_enable() at boot which builds + programs;
-// secondaries call mmu_program_this_cpu() to program their MMU
-// registers using the SAME tables (the kernel image is shared).
+// Program MMU registers on the calling CPU using the tables that mmu_build_first built:
+// the boot CPU, then each secondary in its bring-up.
 //
 // Preconditions:
-//   - mmu_enable() has run on some CPU (built l0_ttbr0 + l0_ttbr1).
-//   - Caller has dsb-ish'd or otherwise observes the table writes
-//     (build_page_tables uses dc cvau + dsb ish, so any later CPU's
-//     MMU walk will see the published tables).
-//   - Caller is at EL1 with MMU off; SCTLR.M is set on return.
+//   - The caller is at EL1 with the MMU off; SCTLR.M is set on return.
+//   - What the tables hold is in memory: on the boot CPU, start.S has swept the caches;
+//     a secondary walks coherently with those before it (mmu.c).
 //
 // Idempotent within a CPU; the SCTLR.M OR-in is harmless when set.
 void mmu_program_this_cpu(void);
@@ -256,25 +241,12 @@ void mmu_program_this_cpu(void);
 void mmu_fault_test_wxe_install(void);
 #endif
 
-// P3-Bda: retire the TTBR0 identity map. Zeros every L2 entry in
-// l2_ttbr0[0..3] (the 4-GiB identity map) so any subsequent TTBR0 walk
-// for a low VA hits an invalid block and faults. The L0 + L1 tables
-// stay valid (table descriptors pointing at the now-empty L2s) so that
-// TTBR0_EL1 itself can be left pointing at l0_ttbr0 — the MMU walks one
-// level deeper before hitting the invalid entry, which is fine for fault
-// triggering and avoids leaving TTBR0 at PA 0 (which would point at
-// arbitrary RAM contents).
+// Takes the first map away: the first level of TTBR0 is emptied, and any low address
+// faults from then on. TTBR0_EL1 can go on pointing at it.
 //
-// Called from boot_main AFTER:
-//   - uart_remap_to_vmalloc (UART no longer needs PL011 PA fallback).
-//   - phys_init (buddy ready for DTB relocation).
-//   - dtb_relocate_to_buffer (DTB queries no longer need original PA).
-//
-// At v1.0 P3-Bda: no further low-VA access exists in the kernel (kstack
-// → direct map at P3-Bca; DTB → direct-map buffer at P3-Bda; UART →
-// vmalloc at P3-Bca; GIC → vmalloc at P3-Bca). After this call, any
-// stray low-VA dereference (a future bug with PA-as-VA-via-TTBR0) faults
-// loudly rather than silently succeeding.
+// Called from boot_main when nothing needs a low address any more:
+//   - the secondaries are up: each turns its MMU on in the first map;
+//   - the device tree has moved into the direct map (dtb_relocate_to_buffer).
 //
 // Issues a broadcast TLB invalidate after PTE writes (per ARM ARM
 // B2.7.1 break-before-make: zero the entry, dsb_ishst, tlbi_vmalle1is,
@@ -297,12 +269,12 @@ bool mmu_directmap_is_pagemapped(paddr_t pa);
 
 // P3-Bdb: PA of the kernel-only TTBR0 page table (l0_ttbr0). Used as the
 // pgtable_root for kproc threads (which have proc->pgtable_root = 0).
-// Captured in build_page_tables at boot time (when PC = load PA, so
+// Captured in mmu_build_first at boot time (when PC = load PA, so
 // `(uintptr_t)l0_ttbr0` resolves to load PA via PIC adrp+add).
 //
-// Loading TTBR0_EL1 with this PA gives a "kernel-only" TTBR0: the L0/L1
-// tables are valid, but every L2 entry is invalid (post-mmu_retire_ttbr0_
-// identity). Any low-VA dereference faults at L2. For kernel threads
+// Loading TTBR0_EL1 with this PA gives a "kernel-only" TTBR0: a first
+// level with no entry in it (post-mmu_retire_ttbr0_identity), so any
+// low-VA dereference faults. For kernel threads
 // running purely in EL1 with no need for user-half mappings, this is
 // the safe choice — never accidentally translate a low VA.
 paddr_t mmu_kernel_ttbr0_pa(void);

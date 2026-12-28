@@ -1,11 +1,4 @@
-// PL011 UART driver — minimal polled I/O for early boot.
-//
-// QEMU virt maps the primary PL011 at 0x09000000 by default, but the
-// authoritative source is the DTB ("arm,pl011" compatible). At P1-B the
-// base starts at the QEMU virt fallback and gets updated to the DTB-
-// discovered address by boot_main(). Invariant I-15 (DTB-driven
-// discovery) is satisfied for normal operation; the fallback is a
-// recovery path used only between kernel entry and dtb_init().
+// See uart.h. The interrupt side of the driver begins with uart_rx_init.
 //
 // PL011 register layout (PrimeCell UART Technical Reference Manual, ARM
 // DDI 0183, sections 3.3.x):
@@ -17,8 +10,7 @@
 //   +0x02C  LCR_H  Line Control Register.
 //   +0x030  CR     Control Register.
 //
-// At P1-B: rely on QEMU's default UART state. P1-F (full UART driver
-// with IRQ) extends this with proper init.
+// Speed and format are left as firmware set them.
 
 #include "uart.h"
 
@@ -58,24 +50,59 @@
 #define PL011_CR_TXE      (1u << 8)    // transmit enable
 #define PL011_FR_TXFE     (1u << 7)    // TX FIFO empty
 
-// Active PL011 base. Defaults to QEMU virt fallback so prints work
-// during early boot (before DTB parsing). uart_remap_to_vmalloc() updates this
-// once the DTB is parsed.
-//
-// `volatile` is overkill here (the writer is single-threaded and runs
-// before any interrupts are enabled), but it documents that this is
-// shared state and prevents the compiler from caching it across calls.
-static volatile uintptr_t pl011_base = 0x09000000UL;
+_Static_assert(PL011_ICR + 4u == UART_PL011_SPAN, "the last register that the driver touches");
 
-void uart_remap_to_vmalloc(uintptr_t pa, size_t size) {
-    if (pa == 0 || size == 0) return;
-    void *kva = mmu_map_mmio((paddr_t)pa, size);
-    if (!kva) {
-        // mmu_map_mmio extincts on internal errors; only NULL path is
-        // size==0 which we filtered above. Defense-in-depth.
-        extinction("uart_remap_to_vmalloc: mmu_map_mmio returned NULL");
+// Two addresses of the one console, 0 without one: its registers' own, for the time before
+// the MMU is on, and theirs in the vmalloc range. Both are written before that moment, so
+// that no store is on its way past the cache when it comes.
+//
+// `volatile`: the self-test below puts another address here and back.
+static uintptr_t g_uart_pa;
+static volatile uintptr_t pl011_base;
+
+static uintptr_t wire(void) {
+    return extinction_mmu_off() ? g_uart_pa : pl011_base;
+}
+
+static struct uart_kept g_kept;
+
+// Before the MMU is on one CPU runs, and an exclusive to Device memory may never complete.
+static void keep(char c) {
+    uint32_t at;
+    if (extinction_mmu_off()) {
+        at = g_kept.written;
+        g_kept.written = at + 1u;
+    } else {
+        at = __atomic_fetch_add(&g_kept.written, 1u, __ATOMIC_RELAXED);
     }
-    pl011_base = (uintptr_t)kva;
+    if (at == 0) {
+        static const char mark[] = "THYLOG 1";
+        for (uint32_t i = 0; i < sizeof(g_kept.mark); i++) g_kept.mark[i] = mark[i];
+        g_kept.size = UART_KEPT;
+    }
+    g_kept.text[at % UART_KEPT] = c;
+}
+
+const struct uart_kept *uart_kept(void) {
+    return &g_kept;
+}
+
+static void uart_putc_wire(char c);
+
+void uart_use(paddr_t pa) {
+    g_uart_pa = (uintptr_t)pa;
+    const uint32_t end = g_kept.written;
+    for (uint32_t i = end > UART_KEPT ? end - UART_KEPT : 0; i < end; i++) uart_putc_wire(g_kept.text[i % UART_KEPT]);
+}
+
+void uart_map(void) {
+    if (!g_uart_pa) return;
+    const uintptr_t in_page = g_uart_pa & (PAGE_SIZE - 1);
+    pl011_base = (uintptr_t)mmu_map_mmio((paddr_t)(g_uart_pa - in_page), in_page + UART_PL011_SPAN) + in_page;
+}
+
+bool uart_present(void) {
+    return pl011_base != 0;
 }
 
 uintptr_t uart_get_base(void) {
@@ -173,6 +200,7 @@ static bool uart_tx_stalled_takes(char c) {
 // the ring and a push that refills it can never leave a non-empty ring with TX
 // interrupts off (the silent-console wedge).
 void uart_tx_irq_set_enabled(bool en) {
+    if (!uart_present()) return;
     if (__atomic_load_n(&g_uart_tx_test_stalled, __ATOMIC_RELAXED)) return;
     if (en) uart_imsc_update(PL011_IMSC_TXIM, 0u);
     else    uart_imsc_update(0u, PL011_IMSC_TXIM);
@@ -184,6 +212,7 @@ void uart_tx_irq_set_enabled(bool en) {
 // that is level-recomputed needs no clear, but one that is not would otherwise
 // strand, and clearing first re-arms for anything arriving in the drain window.
 void uart_tx_irq_clear(void) {
+    if (!uart_present()) return;
     mmio_write32(pl011_base, PL011_ICR, PL011_ICR_TXIC);
 }
 
@@ -195,6 +224,10 @@ void uart_tx_irq_clear(void) {
 bool uart_tx_try_putc(char c) {
     if (__atomic_load_n(&g_uart_tx_test_stalled, __ATOMIC_RELAXED)) return uart_tx_stalled_takes(c);
     uintptr_t base = pl011_base;
+    if (!base) {
+        keep(c);
+        return true;
+    }
     if (mmio_read32(base, PL011_FR) & PL011_FR_TXFF) return false;
     mmio_write32(base, PL011_DR, (uint32_t)(unsigned char)c);
     return true;
@@ -247,7 +280,7 @@ uint32_t uart_test_tx_waits_out(void) {
 
 // True once the TX FIFO has fully drained to the wire.
 bool uart_tx_fifo_empty(void) {
-    return (mmio_read32(pl011_base, PL011_FR) & PL011_FR_TXFE) != 0u;
+    return !uart_present() || (mmio_read32(pl011_base, PL011_FR) & PL011_FR_TXFE) != 0u;
 }
 
 // #67: a stalled host serial consumer (a full host pty/pipe buffer, a paused
@@ -271,7 +304,11 @@ bool uart_tx_fifo_empty(void) {
 #define UART_TX_SPIN_MAX_ITERS (1u << 24)                    // ~16.7M FR-read backstop
 
 static void uart_putc_wire(char c) {
-    uintptr_t base = pl011_base;
+    const uintptr_t base = wire();
+    if (!base) {
+        keep(c);
+        return;
+    }
     uint32_t iters = 0;
     uint64_t t0 = 0;   // wall-clock anchor; set lazily on the FIRST spin (0 = unset / pre-init)
     while (mmio_read32(base, PL011_FR) & PL011_FR_TXFF) {
@@ -339,6 +376,7 @@ static void uart_tx_init(void);
 // raises the UART SPI.
 void uart_rx_init(void) {
     uintptr_t base = pl011_base;
+    if (!base) return;
     uint32_t cr = mmio_read32(base, PL011_CR);
     mmio_write32(base, PL011_CR, cr | PL011_CR_UARTEN | PL011_CR_RXE);
     mmio_write32(base, PL011_ICR, PL011_ICR_RXIC | PL011_ICR_RTIC);
@@ -452,9 +490,11 @@ bool uart_tx_drain_sync(void) {
         return false;
     }
 #endif
+    const uintptr_t base = wire();
+    if (!base) return true;
     uint64_t t0 = 0;   // as in uart_putc_wire: the clock governs once there is one
     for (uint32_t i = 0; i < UART_TX_SPIN_MAX_ITERS; i++) {
-        uint32_t fr = mmio_read32(pl011_base, PL011_FR);
+        uint32_t fr = mmio_read32(base, PL011_FR);
         if ((fr & (PL011_FR_TXFE | PL011_FR_BUSY)) == PL011_FR_TXFE) return true;
         uint64_t now = timer_now_ns();
         if (t0 == 0) t0 = now;

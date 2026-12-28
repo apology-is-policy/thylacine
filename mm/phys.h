@@ -14,11 +14,12 @@
 #include <thylacine/types.h>
 
 #include "rammap.h"
+#include "ramtree.h"
 
 // Ask the device tree what memory the board has and who has what of it already
-// (ramtree.h). Extincts, with a line before it that says why, when the tree contradicts
-// itself or something was loaded over something. After dtb_init, once, before phys_init.
-void phys_discover(void);
+// (ramtree.h). After dtb_init, once, with the MMU off. When it answers false the boot must
+// not go on, and *f says why.
+bool phys_discover(const struct ram_boot *b, struct ram_fault *f);
 
 // What it found. Read only.
 const struct ram_map *phys_map(void);

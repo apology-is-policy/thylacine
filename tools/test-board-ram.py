@@ -20,7 +20,8 @@ import fdt  # noqa: E402
 import hostc  # noqa: E402
 
 SRC = hostc.ROOT / "mm/ramtree.c"
-OTHERS = [hostc.ROOT / x for x in ("lib/dtb.c", "mm/rammap.c", "mm/buddy.c")]
+CONSOLE = hostc.ROOT / "arch/arm64/console_tree.c"
+OTHERS = [hostc.ROOT / x for x in ("lib/dtb.c", "mm/rammap.c", "mm/buddy.c")] + [CONSOLE]
 PROGRAM = hostc.ROOT / "tools/host-tests/board-ram.c"
 FAKES = hostc.ROOT / "tools/host-tests/ram-env"
 BOARDS = hostc.ROOT / "tools/host-tests/dtb"
@@ -175,10 +176,10 @@ no room for the frames
 
 
 FAULTS: dict[str, tuple[str, ...]] = {
-    "bad_bank_is_the_last": ("if (r == DTB_REG_BAD) return wrong(f, who, CONTRADICTS, i, 0);", "if (r == DTB_REG_BAD) break;"),
+    "bad_bank_is_the_last": ("if (r == DTB_REG_BAD) return wrong(f, who, CONTRADICTS, 0, 0);", "if (r == DTB_REG_BAD) break;"),
     "no_bank_is_well": ("return m->banks.n != 0 || wrong(f, \"the memory\", \"is not in the device tree\", 0, 0);", "return true;"),
     "table_unread": ("const enum dtb_reg r = dtb_next_memreserve(&next, &pa, &size);", "const enum dtb_reg r = DTB_REG_NONE;"),
-    "bad_table_is_its_end": ("if (r == DTB_REG_BAD) return wrong(f, table, CONTRADICTS, i, 0);", "if (r == DTB_REG_BAD) break;"),
+    "bad_table_is_its_end": ("if (r == DTB_REG_BAD) return wrong(f, table, CONTRADICTS, pa, size);", "if (r == DTB_REG_BAD) break;"),
     "table_may_overflow": ("if (!ram_hold(m, pa, size, false)) return wrong(f, table, TOO_MANY, pa, size);", "ram_hold(m, pa, size, false);"),
     "unreadable_reserve": ("if (r.placed && tuples <= 0) return wrong(f, r.name, CONTRADICTS, 0, 0);", ""),
     "a_request_is_a_place": ("if (r.placed && tuples <= 0)", "if (tuples <= 0)"),
@@ -194,7 +195,7 @@ FAULTS: dict[str, tuple[str, ...]] = {
     "bad_initrd_is_none": ("if (r == DTB_REG_BAD) return wrong(f, files, CONTRADICTS, 0, 0);", ""),
     "secure_ram_is_ours": ("b.ours ? ram_add_bank(m, b.pa, b.size) : ram_hold(m, b.pa, b.size, true)", "ram_add_bank(m, b.pa, b.size)"),
     "secure_ram_dropped": ("b.ours ? ram_add_bank(m, b.pa, b.size) : ram_hold(m, b.pa, b.size, true)", "!b.ours || ram_add_bank(m, b.pa, b.size)"),
-    "secure_ram_mapped": ("ram_hold(m, pa, size, true)", "ram_hold(m, pa, size, false)"),
+    "secure_ram_mapped": ("ram_hold(m, b.pa, b.size, true)", "ram_hold(m, b.pa, b.size, false)"),
     "word_anywhere": ("for (u32 k = 0; k < n; k++)", "for (u32 k = 0; k < 0; k++)"),
     "word_in_the_last": ("for (u32 k = 0; k < n; k++)", "for (u32 k = 0; k < 2; k++)"),
     "word_of_its_page": ("(struct ram_range){ pa, pa + 8 }", "(struct ram_range){ pa & ~0xfffull, pa + 8 }"),
@@ -211,13 +212,83 @@ FAULTS: dict[str, tuple[str, ...]] = {
     "block_not_held": ("const u64 block = b->image.start & ~(IMAGE_BLOCK - 1);", "const u64 block = b->image.start;"),
     "tree_not_held": ("for (u32 i = 1; i < n; i++)", "for (u32 i = 2; i < n; i++)"),
     "initrd_not_held": ("for (u32 i = 1; i < n; i++)", "for (u32 i = 1; i < 2; i++)"),
+    "known_too_early": ("    f->known = false;", "    f->known = true;"),
+    "never_known": ("    f->known = true;\n", ""),
 }
+CONSOLE_FAULTS: dict[str, tuple[str, ...]] = {
+    "named_nowhere_is_none": ("if (named == DTB_REG_BAD) return CONSOLE_NOWHERE;", "if (named == DTB_REG_BAD && !first_pl011(&node)) return CONSOLE_NOWHERE;"),
+    "any_pl011_will_do": ("named == DTB_REG_NONE && !first_pl011(&node)", "!first_pl011(&node)"),
+    "first_one_off_or_on": ("if (dtb_node_enabled(*node)) return true;", "return true;"),
+    "off_is_taken": ("if (!dtb_node_enabled(node)) return CONSOLE_OFF;", ""),
+    "any_kind_is_taken": ("if (!dtb_node_compat(node, PL011)) return CONSOLE_UNKNOWN;", ""),
+    "short_registers": ("size < UART_PL011_SPAN || ", ""),
+    "one_register_less": ("size < UART_PL011_SPAN || ", "size <= UART_PL011_SPAN || "),
+    "odd_address": (" || (pa & 3u) != 0)", ")"),
+    "no_reach": ("if (reach < PAGE_SIZE || pa > reach - PAGE_SIZE) return CONSOLE_NO_REGISTERS;", "(void)reach;", "if (end > reach) return CONSOLE_NO_REGISTERS;", ""),
+    "over_memory": ("if (ram_touches(m, start, end - start)) return CONSOLE_OVER_MEMORY;", "(void)m;"),
+    "first_byte_alone": ("ram_touches(m, start, end - start)", "ram_touches(m, pa, 1)"),
+    "bytes_and_not_pages": ("ram_touches(m, start, end - start)", "ram_touches(m, pa, UART_PL011_SPAN)"),
+    "first_page_alone": ("ram_touches(m, start, end - start)", "ram_touches(m, start, PAGE_SIZE)"),
+    "held_is_free": ("ram_touches(m, start, end - start)", "(ram_touches(m, start, end - start) && !ram_meets_held(m, start, end - start))"),
+}
+
+
+UNKNOWN = "no driver for the one that the device tree names"
+UNUSABLE, OVER = "its registers cannot be used", "its registers lie over memory"
+
+
+def consoles() -> dict[str, tuple[str, str]]:
+    """What the console of each board is: a text to change in the tree of `virt`, and the answer."""
+    named, uart = 'stdout-path = "/pl011@9000000";', "pl011@9000000 {"
+    regs = "reg = <0x0 0x9000000 0x0 0x1000>;"
+    memory = "reg = <0x0 0x40000000 0x0 0x80000000>;"
+    reg = lambda at, size=0x1000: (regs, f"reg = <{at >> 32:#x} {at & 0xffffffff:#x} 0x0 {size:#x}>;")  # noqa: E731
+    off = (uart, uart + ' status = "disabled";')
+    return {
+        "console-not-named": ([(named, "")], "console 9000000"),
+        "console-not-named-and-off": ([(named, ""), off], "console: the device tree names none"),
+        "console-second-of-two": ([(named, ""), (uart, 'uart@1000 { compatible = "arm,pl011"; status = "disabled"; reg = <0 0x1000 0 0x1000>; };\n' + uart)], "console 9000000"),
+        "console-that-is-not-there": ([(named, 'stdout-path = "/none";')], "console: the device tree names one that is not there"),
+        "console-off": ([off], "console: the one that the device tree names is not on"),
+        "console-off-beside-another": ([off, ("memory@40000000 {", 'uart@1000 { compatible = "arm,pl011"; reg = <0 0x1000 0 0x1000>; };\nmemory@40000000 {')],
+                                       "console: the one that the device tree names is not on"),
+        "console-of-another-kind": ([(named, 'stdout-path = "/pl031@9010000";')], f"console: {UNKNOWN}"),
+        "console-of-just-enough": ([reg(0x9000000, 0x48)], "console 9000000"),
+        "console-of-too-little": ([reg(0x9000000, 0x44)], f"console: {UNUSABLE}"),
+        "console-at-an-odd-place": ([reg(0x9000002)], f"console: {UNUSABLE}"),
+        "console-at-the-pages-end": ([reg(0x3fffffb8, 0x48)], "console 3fffffb8"),
+        "console-into-the-next-page": ([reg(0x3fffffbc, 0x48)], f"console: {OVER}"),
+        "console-over-memory": ([reg(0x40000000)], f"console: {OVER}"),
+        "console-beside-half-a-page": ([(memory, "reg = <0x0 0x40000000 0x0 0x80000000>, <0x0 0x9000800 0x0 0x800>;"), reg(0x9000000, 0x200)], f"console: {OVER}"),
+        "console-over-the-kernel": ([reg(0x40080000)], f"console: {OVER}"),
+        "console-over-what-is-kept": ([("memory@40000000 {", 'reserved-memory { #address-cells = <2>; #size-cells = <2>; ranges; keep@9000000 { reg = <0 0x9000000 0 0x1000>; }; };\nmemory@40000000 {')],
+                                      f"console: {OVER}"),
+        "console-at-the-last-page": ([reg((1 << 40) - 0x1000)], "console fffffff000"),
+        "console-past-the-last-page": ([reg((1 << 40) - 0x40, 0x48)], f"console: {UNUSABLE}"),
+        "console-above-it-all": ([reg(1 << 40)], f"console: {UNUSABLE}"),
+    }
 
 
 def main() -> int:
     logs, mutants = hostc.arguments(__doc__)
     trees, todo = logs / "trees", cases()
     trees.mkdir()
+    says = {name: "console 9000000" if "virt" in name else f"console: {UNKNOWN}" for name in todo}
+    says["virt-from-zero"] = f"console: {OVER}"          # that board has RAM where virt has its devices
+    virt = (BOARDS / "qemu-virt.dts").read_text()
+    for name, (swaps, answer) in consoles().items():
+        text = virt
+        for old, new in swaps:
+            if text.count(old) != 1:
+                sys.exit(f"FAIL: qemu-virt does not hold {old!r} once")
+            text = text.replace(old, new)
+        todo[name], says[name] = (fdt.encode(*fdt.parse(text)), AT_VIRT, None), answer
+    for name, (blob, at, want) in todo.items():
+        if want is None or len(want.splitlines()) > 1:
+            todo[name] = blob, at, (want or "", says[name] + "\n")
+        else:                                   # a board that is refused: is its console asked for?
+            early = (CLASH, FULL, "that releases a CPU", "is not in the device tree")
+            todo[name] = blob, at, (want, "" if any(word in want for word in early) else "known\n")
     for name, (blob, _, _) in todo.items():
         (trees / f"{name}.dtb").write_bytes(blob)
 
@@ -228,8 +299,9 @@ def main() -> int:
         for (name, (_, _, want)), code in zip(todo.items(), hostc.answers(exe, [], lines, work / "stderr")):
             text = (work / f"{name}.text").read_text(errors="replace") if (work / f"{name}.text").exists() else ""
             why = f"the program ends with {code}" if code else ""
-            if text != want:
-                pairs = [(g, w) for g, w in zip(text.splitlines() + ["(end)"], want.splitlines() + ["(end)"]) if g != w]
+            head, tail = want
+            if text != head + tail and (head or not text.endswith("\n" + tail)):
+                pairs = [(g, w) for g, w in zip(text.splitlines()[-1 if not head else 0:] + ["(end)"], (head + tail).splitlines() + ["(end)"]) if g != w]
                 why = f"it says {pairs[0][0]!r}, not {pairs[0][1]!r}" + (f" ({why})" if why else "")
             bad += bool(why)
             say(f"{'FAIL' if why else 'ok  '} {name}{': ' + why if why else ''}")
@@ -241,7 +313,11 @@ def main() -> int:
     if mutants and hostc.unseen(PROGRAM, SRC, FAULTS, logs, check, others=OTHERS, env=FAKES):
         print("FAIL")
         return 1
-    print(f"PASS: {len(todo)} boards" + (f", {len(FAULTS)} faults seen" if mutants else ""))
+    (logs / "console").mkdir()
+    if mutants and hostc.unseen(PROGRAM, CONSOLE, CONSOLE_FAULTS, logs / "console", check, others=[SRC, *OTHERS[:-1]], env=FAKES):
+        print("FAIL")
+        return 1
+    print(f"PASS: {len(todo)} boards" + (f", {len(FAULTS) + len(CONSOLE_FAULTS)} faults seen" if mutants else ""))
     return 0
 
 

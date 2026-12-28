@@ -60,6 +60,7 @@ node local_intc@40000000 on 1 ff800000+100
 node mailbox@7e00b880 on 1 fe00b880+40
 node cpu@0 on 0
 initrd 8000000-8400000
+stdout serial@7e215040
 """
 VIRT = """
 bank 40000000+80000000
@@ -70,6 +71,7 @@ kind virtio,mmio a000000+200
 each virtio,mmio a000000+200 a000200+200
 node cpu@0 on 0
 initrd 48000000-49000000
+stdout pl011@9000000
 """
 GICV3 = """
 kind arm,gic-v3 8000000+10000 80a0000+f60000
@@ -99,9 +101,39 @@ def boards() -> dict[str, tuple[bytes, str]]:
 
     def files(text: str) -> bytes:
         return blob(cm4, (pair, text))
+    named = 'stdout-path = "serial0:115200n8";'
+
+    def console(path: str, *more) -> bytes:
+        return blob(cm4, (named, f'stdout-path = "{path}";'), *more)
+
+    def beside(*names: str) -> tuple[str, str]:
+        return "\taliases {", "".join(f"\t{name} {{ }};\n" for name in names) + "\taliases {"
     secure = '\tsecram@e000000 { device_type = "memory"; status = "disabled"; secure-status = "okay"; reg = <0x0 0xe000000 0x0 0x1000000>; };\n'
     return {
         "uconsole-cm4": (blob(cm4), UCONSOLE),
+        "console-by-its-path": (console("/soc/serial@7e201000"), "stdout serial@7e201000"),
+        "console-by-its-path-and-speed": (console("/soc/serial@7e201000:115200"), "stdout serial@7e201000"),
+        "console-of-a-short-path": (console("/memory"), "stdout memory@0"),
+        "console-of-a-short-first-step": (console("/emmc2-bus/mmc@7e340000"), "stdout mmc@7e340000"),
+        "console-one-of-many": (console("/soc/serial"), "stdout bad"),
+        "console-whole-name-first": (console("/uart", beside("uart", "uart@1", "uart@2")), "stdout uart"),
+        "console-whole-name-last": (console("/uart", beside("uart@1", "uart@2", "uart")), "stdout uart"),
+        "console-two-whole-names": (console("/uart", beside("uart", "uart")), "stdout bad"),
+        "console-longer-name": (console("/uart", beside("uart0")), "stdout bad"),
+        "console-of-no-alias": (console("serial"), "stdout bad"),
+        "console-alias-behind-a-path": (console("serial1/more"), "stdout bad"),
+        "console-of-nothing": (console(""), "stdout bad"),
+        "console-is-the-root": (console("/"), "stdout /"),
+        "console-behind-two-slashes": (blob(cm4, (named, f"stdout-path = [{b'/soc//serial@7e201000'.hex()} 00];")), "stdout bad"),
+        "console-not-named": (blob(cm4, (named, "")), ""),
+        "console-twice": (blob(cm4, (named, named + ' stdout-path = "/memory";')), "stdout bad"),
+        "console-in-two-nodes": (blob(cm4, (named, named + " }; chosen { " + named)), "stdout bad"),
+        "console-of-two-strings": (blob(cm4, (named, 'stdout-path = "/memory", "serial0";')), "stdout bad"),
+        "console-of-no-string": (blob(cm4, (named, "stdout-path = [2f 6d 65 6d 6f 72 79];")), "stdout bad"),
+        "alias-twice": (blob(cm4, ('serial0 = "/soc/serial@7e215040";', 'serial0 = "/memory"; serial0 = "/memory";')), "stdout bad"),
+        "alias-of-an-alias": (blob(cm4, ('serial0 = "/soc/serial@7e215040";', 'serial0 = "serial1";')), "stdout bad"),
+        "alias-with-a-speed": (blob(cm4, ('serial0 = "/soc/serial@7e215040";', 'serial0 = "/memory:9600";')), "stdout bad"),
+        "alias-of-no-string": (blob(cm4, ('serial0 = "/soc/serial@7e215040";', "serial0 = [2f 6d 65 6d 6f 72 79];")), "stdout bad"),
         # gpu_mem=128 instead of 76: the low bank ends where firmware says.
         "uconsole-cm4-gpu128": (blob(cm4, ("0x3b400000>,", "0x38000000>,")), "bank 0+38000000\nbank 40000000+bc000000"),
         "uconsole-cm4-empty-bank": (blob(cm4, ("reg = <0x0 0x00000000 0x3b400000>,", "reg = <0 0 0>, <0x0 0x00000000 0x3b400000>,")),
@@ -276,6 +308,30 @@ def registers(node: Node) -> list | None:
     return out
 
 
+def stdout(root: Node) -> Node | None:
+    """The node that /chosen names for the console."""
+    def one(top: str, key: str) -> str | None:
+        values = [v for n in root.kids if n.name == top for k, v in n.props if k == key]
+        if values and (len(values) > 1 or values[0][-1:] != b"\0" or b"\0" in values[0][:-1]):
+            raise Bad
+        return values[0][:-1].decode() if values else None
+    path = one("chosen", "stdout-path")
+    if path is None:
+        return None
+    path = path.split(":")[0]
+    if path[:1] != "/":
+        path = one("aliases", path) or ""
+    if path[:1] != "/":
+        raise Bad
+    steps, node = path.split("/")[1:], root
+    for step in steps if steps[-1] else steps[:-1]:
+        those = [k for k in node.kids if k.name == step] or [k for k in node.kids if k.name.startswith(step + "@")]
+        if len(those) != 1 or not step:
+            raise Bad
+        node = those[0]
+    return node
+
+
 def model(tokens: list[tuple], reserve: list[tuple[int, int]]) -> tuple[str, list[tuple[int, str]]]:
     """What tools/host-tests/board-tree.c must print, and for each tuple its depth and answer."""
     root, lines, seen = tree_of(tokens), ["health 0"], []
@@ -335,6 +391,11 @@ def model(tokens: list[tuple], reserve: list[tuple[int, int]]) -> tuple[str, lis
             lines.append("initrd bad")
         elif first < last:
             lines.append(f"initrd {first:x}-{last:x}")
+    try:
+        console = stdout(root)
+        lines += [f"stdout {console.name or '/'}"] if console else []
+    except Bad:
+        lines.append("stdout bad")
     return "\n".join(lines) + "\n", seen
 
 
@@ -442,6 +503,33 @@ class Random:
                 self.device(inner, ac if ac < 3 else 1, sc if sc < 3 else 1)
         self.put("end")
 
+    def console(self) -> None:
+        """What /chosen names: mostly a node that is there, by its path or an alias, now and then a little off."""
+        r, paths, todo = self.r, [], [("", tree_of([t for t in self.tokens if t != ("nop",)] + [("end",)]))]
+        while todo:
+            path, node = todo.pop()
+            todo += [(f"{path}/{kid.name}", kid) for kid in node.kids]
+            paths += [path] if path else []
+
+        def one() -> bytes:
+            path = r.choice(paths)
+            if self.often(0.2):
+                path = "/".join(step.split("@")[0] for step in path.split("/"))
+            elif self.often(0.2):
+                path = r.choice([path + "/", path + "//", path[:-1], path + "x", path[1:], "/", path + "/none", path.replace("/", "//", 1)])
+            return path.encode()
+        names = ["serial0", "serial1", "serial", "s"]
+        for _ in range(r.choices([0, 1, 2], [2, 20, 1])[0]):
+            value = (one() if self.often(0.5) else r.choice(names).encode()) + r.choice([b"", b":", b":115200n8"])
+            self.put("node", "chosen")
+            self.put("prop", "stdout-path", value + (b"" if self.often(0.04) else r.choice([b"\0"] * 20 + [b"\0\0"])))
+            self.put("end")
+        for _ in range(r.choices([0, 1, 2], [1, 20, 2])[0]):
+            self.put("node", "aliases")
+            for name in r.sample(names, r.randrange(1, 5)) + r.sample(names, self.often(0.1)):
+                self.put("prop", name, one() + (b"" if self.often(0.04) else b"\0"))
+            self.put("end")
+
     def tree(self) -> tuple[bytes, list[tuple], list[tuple[int, int]]]:
         r = self.r
         ac, sc = r.choice([1, 2]), r.choice([1, 2])
@@ -479,6 +567,7 @@ class Random:
             self.begin("top", [("reg", cells(TOP - 7, ac) + cells(8, sc))] + memory)
             self.put("end")
             self.device(areas, ac, sc, "memory", [("device_type", b"memory\0")])
+        self.console()
         self.tokens += [("end",), ("stop",)]
         reserve = [(self.somewhere(2), r.choice([0x1000, 0x80])) for _ in range(r.randrange(4))]
         blob = fdt.encode(self.tokens, reserve, strings_first=self.often(0.3), gap=8 * r.randrange(3))
@@ -642,8 +731,8 @@ FAULTS: dict[str, tuple[str, ...]] = {
     "any_word_is_off": ('prop_says(p, len, "disabled")) return', '!prop_says(p, len, "okay") && !prop_says(p, len, "ok")) return'),
     "off_twice_is_off": ('if (status == 1 && prop_says(p, len, "disabled"))', 'if (status != 0 && prop_says(p, len, "disabled"))'),
     "off_is_other": ('if (status == 1 && prop_says(p, len, "disabled")) return DTB_STATE_OFF;', ""),
-    "word_with_more_behind": ("k_strnlen((const char *)p, len) == len - 1 && ", ""),
-    "word_unended": ("k_strnlen((const char *)p, len) == len - 1 && ", "k_strnlen((const char *)p, len) >= len - 1 && "),
+    "word_with_more_behind": ("len != 0 && k_strnlen((const char *)p, len) == len - 1;", "len != 0;"),
+    "word_unended": ("len != 0 && k_strnlen((const char *)p, len) == len - 1;", "len != 0 && k_strnlen((const char *)p, len) >= len - 1;"),
     "parent_forgets": ("            state = DTB_STATE_OTHER;", "            state = DTB_STATE_OTHER;\n        else\n            state = DTB_STATE_ON;"),
     "childs_property_counts": ("    while (walker_next(&w, NULL, &prop, &p, &n) == FDT_PROP) {", "    for (u32 tok; (tok = walker_next(&w, NULL, &prop, &p, &n)) != FDT_END_NODE && tok != FDT_END;) {\n        if (tok != FDT_PROP) continue;"),
     "property_twice": ("if (found) return -1;", ""),
@@ -651,6 +740,22 @@ FAULTS: dict[str, tuple[str, ...]] = {
     "disabled_ones_too": ("        if (dtb_node_enabled(*node)) return true;", "        return true;"),
     "node_from_its_nops": ("        uint32_t tok = walker_next(&w, &name, NULL, NULL, NULL);\n        if (tok == FDT_END) return false;", "        const uint8_t *was = w.cur;\n        uint32_t tok = walker_next(&w, &name, NULL, NULL, NULL);\n        if (tok == FDT_END) return false;",
                            "*node = (u32)((const uint8_t *)name - dtb_struct_base()) - 4u;", "*node = (u32)(was - dtb_struct_base());"),
+    # The console.
+    "stdout_twice": ("        if (here < 0 || (here && found)) return -1;", "        if (here < 0) return -1;\n        if (here && found) return 1;"),
+    "stdout_twice_in_one": ("        if (here < 0 || (here && found)) return -1;", "        if (here && found) return -1;"),
+    "stdout_unended": ("if (named < 0 || !one_string(p, len)) return DTB_REG_BAD;", "if (named < 0 || len == 0) return DTB_REG_BAD;"),
+    "alias_unended": ("n, &p, &len) != 1 || !one_string(p, len)) return", "n, &p, &len) != 1 || len == 0) return"),
+    "options_are_the_name": ("while (n < len - 1 && p[n] != ':') n++;", "n = len - 1;"),
+    "alias_that_begins_so": ("    return k_strneq(s, name, n) && s[n] == '\\0';", "    return k_strneq(s, name, n);"),
+    "no_alias": ("    if (p[0] != '/') {\n        if (root_prop", "    if (p[0] != '/') return DTB_REG_BAD;\n    if (0) {\n        if (root_prop"),
+    "path_without_a_root": ("if (n == 0 || path[0] != '/') return false;", "if (n == 0) return false;"),
+    "empty_step": ("if (end == i || !child_named", "if (end != i && !child_named"),
+    "address_is_needed": ("return whole == 1 || (whole == 0 && part == 1);", "return whole == 1;"),
+    "first_of_two": ("return whole == 1 || (whole == 0 && part == 1);", "return whole || part;"),
+    "part_beside_the_whole": ("return whole == 1 || (whole == 0 && part == 1);", "return whole + part == 1;"),
+    "part_over_the_whole": ("} else if (whole == 0 && e.namelen > n", "} else if (e.namelen > n"),
+    "any_letter_behind": (" && e.name[n] == '@' && ", " && "),
+    "first_step_alone": ("i < n; i = end + 1) {", "i < n; i = n) {"),
     # Memory.
     "two_types": ("if (typed < 0) return DTB_REG_BAD;", "if (typed < 0) typed = 0;"),
     "type_of_any_length": ('!prop_says(type, len, "memory")', '!k_streq((const char *)type, "memory")'),
@@ -694,7 +799,7 @@ def main() -> int:
         text, seen = model(tokens, reserve)
         want[f"random-{seed}"] = text, []
         tally.update((min(depth, 3), answer) for depth, answer in seen)
-        words.update(" ".join(line.split()[:2 if line.startswith("initrd bad") else 1]) for line in text.splitlines())
+        words.update(" ".join(line.split()[:2 if line.endswith("d bad") or line == "stdout bad" else 1]) for line in text.splitlines())
     deep, stop = [("node", "" if i == 0 else f"n{i}") for i in range(16)] + [("end",)] * 16, [("stop",)]
     (trees / "sixteen-deep.dtb").write_bytes(fdt.encode(deep + stop))
     want["sixteen-deep"] = model(deep + stop, [])[0], []
@@ -710,7 +815,7 @@ def main() -> int:
         want[name] = f"health {health}\n", []
     rare = [f"{answer} behind {depth} buses" for depth in range(4) for answer in ("ok", "bad", "none")
             if tally[depth, answer] < (10 if answer == "none" or depth == 0 else 100)]
-    rare += [word for word in ("bank", "away", "keep", "hold", "initrd", "initrd bad") if words[word] < 5]
+    rare += [word for word in ("bank", "away", "keep", "hold", "initrd", "initrd bad", "stdout", "stdout bad") if words[word] < 5]
     if rare:
         print(f"FAIL: the random trees hardly ask for: {rare}: {dict(tally)} {dict(words)}")
         return 1

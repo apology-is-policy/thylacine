@@ -11,8 +11,9 @@
 #include <thylacine/extinction.h>
 #include <thylacine/page.h>
 
-#include "buddy.h"
-#include "ramtree.h"
+#include "../../mm/buddy.h"
+#include "../../mm/ramtree.h"
+#include "../../arch/arm64/console_tree.h"
 
 #include "dtb/blob.h"
 
@@ -60,6 +61,13 @@ static int buddy_agrees(const struct ram_map *m, struct ram_range span) {
     return in_blocks == count ? 0 : 5;
 }
 
+static void console(FILE *out, const struct ram_map *m) {
+    struct console_regs c;
+    const enum console_state s = console_from_tree(m, 1ull << 40, &c);
+    if (s == CONSOLE_FOUND) fprintf(out, "console %llx\n", (unsigned long long)c.pa);
+    else fprintf(out, "console: %s\n", console_state_str(s));
+}
+
 static int board(const char *in, const char *to, struct ram_boot b) {
     size_t len;
     unsigned char *blob = load(in, &len);
@@ -68,7 +76,7 @@ static int board(const char *in, const char *to, struct ram_boot b) {
     static struct ram_map m;
     struct ram_fault f;
     if (!ram_from_tree(&m, &b, &f)) {
-        fprintf(out, "%s %s\n", f.who, f.why);
+        fprintf(out, "%s %s\n%s", f.who, f.why, f.known ? "known\n" : "");
         return fclose(out) != 0 ? 2 : 0;
     }
     if (m.ram.n != m.banks.n || memcmp(m.ram.r, m.banks.r, m.ram.n * sizeof m.ram.r[0])) list(out, "ram", &m.ram);
@@ -78,12 +86,14 @@ static int board(const char *in, const char *to, struct ram_boot b) {
     struct ram_range span, frames;
     if (!ram_place_frames(&m, sizeof(struct page), &span, &frames)) {
         fprintf(out, "no room for the frames\n");
+        console(out, &m);
         return fclose(out) != 0 ? 2 : 0;
     }
     fprintf(out, "frames %llx-%llx\n", (unsigned long long)frames.start, (unsigned long long)frames.end);
     for (struct ram_range r = { 0, 0 }; ram_next_free(&m, &r); )
         fprintf(out, "free %llx-%llx\n", (unsigned long long)r.start, (unsigned long long)r.end);
     fprintf(out, "pages %llu\n", (unsigned long long)ram_pages(&m));
+    console(out, &m);
     if (fclose(out) != 0) return 2;
 
     struct page *pages = (struct page *)(void *)room((span.end - span.start) / PAGE_SIZE * sizeof(struct page));

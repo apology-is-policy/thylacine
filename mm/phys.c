@@ -6,13 +6,8 @@
 #include "phys.h"
 #include "buddy.h"
 #include "magazines.h"
-#include "ramtree.h"
 
-#include "../arch/arm64/directmap.h"
-#include "../arch/arm64/kaslr.h"
 #include "../arch/arm64/mmu.h"
-#include "../arch/arm64/sections.h"     // _saved_dtb_ptr
-#include "../arch/arm64/uart.h"
 
 #include <thylacine/dtb.h>
 #include <thylacine/extinction.h>
@@ -24,28 +19,8 @@ static struct ram_map g_ram;             // written by phys_discover and phys_in
 static struct ram_range g_span;          // the frames' pages, first bank to last
 static u64 g_initial_free_pages;
 
-void phys_discover(void) {
-    // The image's PAs were kept by kaslr.c while it still ran there: a PC-relative
-    // address gives the high VA by now.
-    const struct ram_boot boot = {
-        .image = { (paddr_t)kaslr_kernel_pa_start(),
-                   ((paddr_t)kaslr_kernel_pa_end() + PAGE_SIZE - 1) & ~(paddr_t)(PAGE_SIZE - 1) },
-        .tree = (paddr_t)_saved_dtb_ptr,
-        .tree_size = dtb_get_total_size(),
-        .reach = DIRECTMAP_REACH,
-    };
-    struct ram_fault f;
-    if (ram_from_tree(&g_ram, &boot, &f)) return;
-    uart_puts("  mem:  ");
-    uart_puts(f.who);
-    uart_puts(" ");
-    uart_puts(f.why);
-    uart_puts(" (");
-    uart_puthex64(f.start);
-    uart_puts(" + ");
-    uart_puthex64(f.size);
-    uart_puts(")\n");
-    extinction("this board's memory cannot be laid out");
+bool phys_discover(const struct ram_boot *b, struct ram_fault *f) {
+    return ram_from_tree(&g_ram, b, f);
 }
 
 const struct ram_map *phys_map(void) {

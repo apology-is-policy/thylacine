@@ -13,7 +13,10 @@
 #define IMAGE_BLOCK (2ull << 20)
 
 static bool wrong(struct ram_fault *f, const char *who, const char *why, u64 start, u64 size) {
-    *f = (struct ram_fault){ who, why, start, size };
+    f->who = who;
+    f->why = why;
+    f->start = start;
+    f->size = size;
     return false;
 }
 
@@ -77,6 +80,7 @@ static bool hold_firmwares(struct ram_map *m, const struct loaded *l, u32 n, str
 
 bool ram_from_tree(struct ram_map *m, const struct ram_boot *b, struct ram_fault *f) {
     ram_map_init(m);
+    f->known = false;
     if (!add_banks(m, f)) return false;
     ram_limit(m, b->reach, SPAN_MAX, RAM_USED_MAX);
 
@@ -91,6 +95,7 @@ bool ram_from_tree(struct ram_map *m, const struct ram_boot *b, struct ram_fault
         { files, { from, to }, "lies over the initial file system" },
     };
     if (!hold_firmwares(m, loaded, n, f)) return false;
+    f->known = true;
     for (u32 i = 0; i < n; i++) {
         const u64 start = loaded[i].at.start, size = loaded[i].at.end - start;
         if (!ram_covers(m, start, size))
