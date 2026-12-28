@@ -630,3 +630,54 @@ fn what_went_wrong_is_told() {
         assert_eq!(format!("{e}"), s);
     }
 }
+
+/// Whoever waits for an answer does not wait for the console too.
+#[test]
+fn an_answer_is_out_before_a_word_about_it() {
+    use std::cell::RefCell;
+    struct Order<'a>(&'a [u8], &'a RefCell<Vec<&'static str>>);
+    impl crate::boot::Line for Order<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
+            let n = buf.len().min(self.0.len());
+            buf[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+        fn write(&mut self, buf: &[u8]) -> Result<usize, ()> {
+            self.1.borrow_mut().push("some of it");
+            Ok(buf.len().min(16))
+        }
+    }
+    let all = [message(P9_TVERSION, 0xffff, &[&u32::MAX.to_le_bytes(), &text("9P2000.L")]), message(P9_TCLUNK, 8, &[&9u32.to_le_bytes()])].concat();
+    let (mut m, order) = (model(), RefCell::new(vec![]));
+    let mut server = Server::new(OnCard::new(Card::start(&mut m, HOST_HZ, Slot::Mute, Pace::Best).unwrap()).unwrap());
+    let (mut asked, mut answer) = (vec![0; MOST].into_boxed_slice(), vec![0; MOST].into_boxed_slice());
+    let _ = crate::boot::talk(&mut server, &mut Order(&all, &order), (&mut asked[..]).try_into().unwrap(), (&mut answer[..]).try_into().unwrap(), |_| order.borrow_mut().push("a word"));
+    // An Rversion of 21 bytes and an Rlerror of 11.
+    assert_eq!(*order.borrow(), ["some of it", "some of it", "a word", "some of it", "a word"]);
+}
+
+#[test]
+fn every_sentence_has_its_place() {
+    use crate::boot::{Said, Text, SENTENCES};
+    let mut said = Said::new();
+    let (mut pen, reader) = said.split();
+    assert_eq!(reader.get(0), None);
+    for i in 0..SENTENCES {
+        assert!(pen.leave(format_args!("number {i}")));
+        let more = if i == SENTENCES - 1 { " (no more of these are told)" } else { "" };
+        assert_eq!(reader.get(i), Some(&format!("cardfs: number {i}{more}\n")[..]));
+        assert_eq!(reader.get(i + 1), None);
+    }
+    assert!(!pen.leave(format_args!("one too many")));
+    assert_eq!(reader.get(SENTENCES), None);
+    pen.end(format_args!("the end"));
+    assert_eq!((reader.get(0), reader.get(SENTENCES), reader.get(SENTENCES + 1)), (Some("cardfs: number 0\n"), Some("cardfs: the end\n"), None));
+    // The end alone, and a line that is too long: it is cut, and is still a line.
+    let mut said = Said::new();
+    let (pen, reader) = said.split();
+    pen.end(format_args!("{}\u{e4}", "x".repeat(500)));
+    let line = reader.get(0).unwrap();
+    assert!(line.len() == 240 && line.starts_with("cardfs: xxx") && line.ends_with("x\n"));
+    assert_eq!(Text::line(format_args!("gr\u{fc}n")).as_str(), "cardfs: grn\n");
+}

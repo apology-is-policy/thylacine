@@ -1,5 +1,9 @@
 // What the program is told, and how it talks: everything of it that makes no system call.
 
+use core::cell::UnsafeCell;
+use core::fmt::{self, Write};
+use core::sync::atomic::{AtomicUsize, Ordering};
+
 use crate::{Disks, Hangup, Server, MOST};
 
 /// The rate of the controller's input clock, out of the two words that stand behind the grant. Whoever starts
@@ -35,8 +39,8 @@ pub enum End {
     Broken(&'static str),
 }
 
-/// Answers the client until it goes, one request after the other. `after` is called behind each, for what is
-/// to be said about it.
+/// Answers the client until it goes, one request after the other. `after` is called when an answer is out, for what
+/// is to be said about it.
 pub fn talk<D: Disks>(server: &mut Server<D>, line: &mut impl Line, asked: &mut [u8; MOST], answer: &mut [u8; MOST], mut after: impl FnMut(&mut D)) -> End {
     let mut have = 0;
     loop {
@@ -58,16 +62,113 @@ pub fn talk<D: Disks>(server: &mut Server<D>, line: &mut impl Line, asked: &mut 
                 Ok(n) => &answer[..n],
                 Err(Hangup(why)) => return End::Broken(why),
             };
-            after(server.disks());
             while !left.is_empty() {
                 match line.write(left) {
                     Ok(n) if n > 0 => left = &left[n.min(left.len())..],
                     _ => return End::Broken("the client does not take its answer"),
                 }
             }
+            after(server.disks());
             at += size;
         }
         asked.copy_within(at..have, 0);
         have -= at;
+    }
+}
+
+/// A line for the console, made without the heap. What does not fit is cut.
+pub struct Text {
+    at: usize,
+    buf: [u8; 240],
+}
+
+impl Text {
+    const EMPTY: Text = Text { at: 0, buf: [0; 240] };
+
+    pub fn line(what: fmt::Arguments) -> Text {
+        let mut t = Text::EMPTY;
+        let _ = write!(t, "cardfs: {what}");
+        t.buf[t.at] = b'\n';
+        t.at += 1;
+        t
+    }
+
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.at]).unwrap_or("")
+    }
+}
+
+impl fmt::Write for Text {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for c in s.chars().filter(|c| c.is_ascii()) {
+            if self.at < self.buf.len() - 1 {
+                self.buf[self.at] = c as u8;
+                self.at += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// So many sentences while it serves, and then no more: a card that is gone fails every request.
+pub const SENTENCES: usize = 32;
+
+/// What there is to say once both disks hang on this program. The console may take no line for as long as somebody
+/// has a trusted panel open, and the disks must not wait for that. So the server leaves its sentences here, and a
+/// thread that serves nobody says them. Each has a place of its own, and there is one more for the end.
+pub struct Said {
+    texts: [UnsafeCell<Text>; SENTENCES + 1],
+    left: AtomicUsize,
+}
+
+// SAFETY: a place is written by the one Pen before `left` counts it, and only read from then on.
+unsafe impl Sync for Said {}
+
+impl Said {
+    pub const fn new() -> Said {
+        Said { texts: [const { UnsafeCell::new(Text::EMPTY) }; SENTENCES + 1], left: AtomicUsize::new(0) }
+    }
+
+    pub fn split(&mut self) -> (Pen<'_>, Reader<'_>) {
+        (Pen(self), Reader(self))
+    }
+}
+
+impl Default for Said {
+    fn default() -> Said {
+        Said::new()
+    }
+}
+
+/// There is one for each `Said`, for `split` borrows it whole.
+pub struct Pen<'a>(&'a Said);
+
+impl Pen<'_> {
+    /// Whether there was a place for it.
+    pub fn leave(&mut self, what: fmt::Arguments) -> bool {
+        let n = self.0.left.load(Ordering::Relaxed);
+        n < SENTENCES && self.put(n, format_args!("{what}{}", if n == SENTENCES - 1 { " (no more of these are told)" } else { "" }))
+    }
+
+    /// The last one, which always has a place.
+    pub fn end(mut self, what: fmt::Arguments) {
+        let n = self.0.left.load(Ordering::Relaxed);
+        self.put(n, what);
+    }
+
+    fn put(&mut self, n: usize, what: fmt::Arguments) -> bool {
+        // SAFETY: the one Pen, and nobody reads a place that is not counted yet.
+        unsafe { *self.0.texts[n].get() = Text::line(what) };
+        self.0.left.store(n + 1, Ordering::Release);
+        true
+    }
+}
+
+pub struct Reader<'a>(&'a Said);
+
+impl Reader<'_> {
+    pub fn get(&self, i: usize) -> Option<&str> {
+        // SAFETY: it is counted, so it is written and stays.
+        (i < self.0.left.load(Ordering::Acquire)).then(|| unsafe { (*self.0.texts[i].get()).as_str() })
     }
 }

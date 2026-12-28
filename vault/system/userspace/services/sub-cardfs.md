@@ -101,6 +101,11 @@ So each answer is read before the lines are reset, also by a driver that comes l
 and finds an error of the data beside it (`failed`). After several blocks the CMD12's
 answer is the only place where one of them is complained about (`stopped`).
 
+**The disks do not wait for the console.** Who writes to it can be held for as long as a trusted panel is open.
+So an answer goes out before anything is said about it, and from READY on the server only leaves its sentences
+(`Said`: 32 places, and one for the end), which a second thread puts on the console. When the server ends,
+that thread has five seconds for what is left.
+
 **A card that is gone stays gone.** Taken out, silent for three tries, or in a state
 that only a newly started card has: nothing is asked of whatever is there, for it is
 another card or has forgotten its address. A slot whose line means nothing
@@ -182,7 +187,7 @@ beside a virtio disk is to be measured on QEMU (design, section 8).
 
 `tools/test-card.py` runs both crates' tests on the host: a controller and a card that
 are made up (`model.rs`), with each fault of the design's section 6 at each step.
-`--mutants` plants 176 faults in the driver and the server.
+`--mutants` plants 184 faults in the driver and the server.
 
 ## Provenance
 (generated -- incoming `touched` backlinks, newest first; never hand-written)

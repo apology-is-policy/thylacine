@@ -8,14 +8,15 @@
 // and the voltage of the card's lines (boot::input_hz).
 //
 // From READY on nothing is allocated here: this program serves the disk that memory may have to be got from.
-// So a sentence is made on the stack. Sentences go to the console, stdout has the warden's READY line alone.
+// Sentences go to the console, stdout has the warden's READY line alone. From READY on another thread says them,
+// for the console can make who writes to it wait, and both disks would wait with it.
 
 #![no_std]
 #![no_main]
 
-use core::fmt::{self, Write as _};
+use core::fmt;
 
-use cardfs::boot::{input_hz, talk, End, Line};
+use cardfs::boot::{input_hz, talk, End, Line, Pen, Reader, Said, Text};
 use cardfs::card::{NoDisks, OnCard};
 use cardfs::{Server, MOST};
 use libdriver::driver::{map_mmio, run, Driver, DriverVa};
@@ -23,8 +24,9 @@ use libdriver::resource::BoundResources;
 use libdriver::Error;
 use libthyla_rs::hardware::Mmio;
 use libthyla_rs::io::Write as _;
+use libthyla_rs::service_worker::{Control, ServiceWorker};
 use libthyla_rs::{
-    env, t_close, t_open, t_putstr, t_read, t_srv_accept, t_srv_peer, t_walk_create, t_write, time, TSrvPeerInfo, T_OPATH, T_OREAD,
+    env, t_close, t_open, t_poll, t_putstr, t_read, t_srv_accept, t_srv_peer, t_walk_create, t_write, time, TPollFd, TSrvPeerInfo, T_OPATH, T_OREAD, T_POLLIN,
     T_WALK_CREATE_DMSRVBULK, T_WALK_OPEN_FROM_ROOT,
 };
 use sdhci::{Card, Pace, Regs, Slot};
@@ -34,32 +36,28 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 
 /// The first program, which makes the root.
 const FIRST: u32 = 1;
-/// So many sentences about the card, and then no more: a card that is gone fails every request.
-const SENTENCES: u32 = 32;
-
-struct Text {
-    at: usize,
-    buf: [u8; 240],
-}
-
-impl fmt::Write for Text {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        for c in s.chars().filter(|c| c.is_ascii()) {
-            if self.at < self.buf.len() - 1 {
-                self.buf[self.at] = c as u8;
-                self.at += 1;
-            }
-        }
-        Ok(())
-    }
-}
 
 fn say(what: fmt::Arguments) {
-    let mut t = Text { at: 0, buf: [0; 240] };
-    let _ = write!(t, "cardfs: {what}");
-    t.buf[t.at] = b'\n';
-    if let Ok(s) = core::str::from_utf8(&t.buf[..=t.at]) {
-        let _ = t_putstr(s);
+    let _ = t_putstr(Text::line(what).as_str());
+}
+
+/// The thread that serves nobody: it says what the server leaves, and may wait for the console as long as that takes.
+fn speak(said: &Reader<'static>, control: &Control) -> Result<(), libthyla_rs::err::Error> {
+    control.ready()?;
+    let mut more = TPollFd { fd: control.stop_fd(), events: T_POLLIN, revents: 0 };
+    let mut at = 0;
+    loop {
+        // SAFETY: one record of its own.
+        unsafe { t_poll(&mut more, 1, -1) };
+        control.drain_wake()?;
+        let over = control.stopping();
+        while let Some(line) = said.get(at) {
+            let _ = t_putstr(line);
+            at += 1;
+        }
+        if over {
+            return Ok(());
+        }
     }
 }
 
@@ -137,7 +135,15 @@ impl Driver for CardServer {
     fn serve(self, _res: &BoundResources) -> Result<(), Error> {
         static mut ASKED: [u8; MOST] = [0; MOST];
         static mut ANSWER: [u8; MOST] = [0; MOST];
+        static mut SAID: Said = Said::new();
         let mut server = Server::new(self.0);
+        // SAFETY: this runs once, and nothing else names the three.
+        let (asked, answer, said) = unsafe { (&mut *(&raw mut ASKED), &mut *(&raw mut ANSWER), &mut *(&raw mut SAID)) };
+        let (mut pen, reader) = said.split();
+        let mut speaker = ServiceWorker::new(reader, speak).map_err(|e| {
+            say(format_args!("no thread for what there will be to say: {e:?}"));
+            Error::Hardware
+        })?;
         let listener = post().ok_or_else(|| {
             say(format_args!("/srv/card cannot be posted"));
             Error::Hardware
@@ -145,23 +151,34 @@ impl Driver for CardServer {
         if libthyla_rs::io::stdout().write_all(b"READY\n").is_err() {
             say(format_args!("the readiness line is not written"));
         }
-        let mut client = first(listener)?;
-        // SAFETY: this runs once, and nothing else names the two.
-        let (asked, answer) = unsafe { (&mut *(&raw mut ASKED), &mut *(&raw mut ANSWER)) };
-        let mut left = SENTENCES;
-        let end = talk(&mut server, &mut client, asked, answer, |disks| {
-            if let Some(why) = disks.wrong().filter(|_| left > 0) {
-                left -= 1;
-                say(format_args!("{why}{}", if left == 0 { " (no more of these are told)" } else { "" }));
-            }
+        let served = first(listener, &mut pen, &speaker).map(|mut client| {
+            let end = talk(&mut server, &mut client, asked, answer, |disks| {
+                if let Some(why) = disks.wrong() {
+                    if pen.leave(format_args!("{why}")) {
+                        let _ = speaker.wake();
+                    }
+                }
+            });
+            // Whoever waits for an answer is not to wait for the console.
+            // SAFETY: a handle of this program, and nothing uses it any more.
+            unsafe { t_close(client.0) };
+            end
         });
-        match end {
-            End::Closed => Ok(()),
-            End::Broken(why) => {
-                say(format_args!("{why}; both disks are gone until the machine starts again"));
+        let done = match served {
+            Ok(End::Closed) => Ok(()),
+            Ok(End::Broken(why)) => {
+                pen.end(format_args!("{why}; both disks are gone until the machine starts again"));
                 Err(Error::Hardware)
             }
-        }
+            Err(h) => {
+                pen.end(format_args!("nobody can be waited for: {h}"));
+                Err(Error::Hardware)
+            }
+        };
+        // It says what is left, for five seconds at most. Dropped, it would be asked once more.
+        let _ = speaker.shutdown();
+        core::mem::forget(speaker);
+        done
     }
 }
 
@@ -178,23 +195,24 @@ fn post() -> Option<i64> {
     }
 }
 
-/// Waits for the first program and takes nobody else, then or later.
-fn first(listener: i64) -> Result<Client, Error> {
+/// Waits for the first program and takes nobody else, then or later. Without one, what the kernel said.
+fn first(listener: i64, pen: &mut Pen, speaker: &ServiceWorker<Reader<'static>>) -> Result<Client, i64> {
     loop {
         // SAFETY: system calls on handles of this program, and a record of its own.
         unsafe {
             let h = t_srv_accept(listener);
             if h < 0 {
-                say(format_args!("nobody can be waited for: {h}"));
-                return Err(Error::Hardware);
+                return Err(h);
             }
             let mut peer = TSrvPeerInfo::default();
             if t_srv_peer(h, &mut peer) == 0 && peer.alive == 1 && peer.pid == FIRST {
                 t_close(listener);
                 return Ok(Client(h));
             }
-            say(format_args!("program {} is not served", peer.pid));
             t_close(h);
+            if pen.leave(format_args!("program {} is not served", peer.pid)) {
+                let _ = speaker.wake();
+            }
         }
     }
 }

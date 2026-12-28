@@ -216,6 +216,14 @@ FAULTS = {
     "an_answer_nobody_takes": (BOOT, "Ok(n) if n > 0 => left", "Ok(n) if n > 0 || { left = &[]; true } => left"),
     "cut_off_and_content": (BOOT, "Ok(0) if have == 0 =>", "Ok(0) =>"),
     "nothing_is_said": (BOOT, "            after(server.disks());\n", ""),
+    "a_word_before_the_answer": (BOOT, "            after(server.disks());\n", "", "            while !left.is_empty() {", "            after(server.disks());\n            while !left.is_empty() {"),
+    "a_sentence_that_nobody_counts": (BOOT, "        self.0.left.store(n + 1, Ordering::Release);\n", ""),
+    "sentences_without_end": (BOOT, "n < SENTENCES && self.put(", "self.put(n.min(SENTENCES), format_args!(\"\")) && self.put("),
+    "the_last_place_is_taken": (BOOT, "n < SENTENCES && self.put(", "n <= SENTENCES && self.put("),
+    "nobody_says_that_it_was_the_last": (BOOT, "if n == SENTENCES - 1 {", "if n == SENTENCES {"),
+    "a_place_that_is_not_written_yet": (BOOT, "(i < self.0.left.load(Ordering::Acquire)).then", "(i <= self.0.left.load(Ordering::Acquire)).then"),
+    "a_line_without_an_end": (BOOT, "        t.buf[t.at] = b'\\n';\n", ""),
+    "a_line_longer_than_its_place": (BOOT, "if self.at < self.buf.len() - 1 {", "if self.at < self.buf.len() {"),
 }
 
 RUSTC = ["rustc", "--edition", "2021", "-Awarnings", "-Cdebug-assertions=on"]
