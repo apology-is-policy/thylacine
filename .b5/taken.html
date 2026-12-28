@@ -379,7 +379,7 @@ const deeds = {
     // first, so its number is among them, and the bank's page hears E's error on a worker that is not E's.
     'shares-numbers': async () => {
         const name = 'WebSharedWorkerServerToContextConnection_PostErrorToWorkerObject';
-        const message = await caught('Networking', name, '', () => new SharedWorker('data:text/javascript,' + encodeURIComponent('@ will not parse @'), 'evil'));
+        const message = await caught('Networking', name, '', () => new SharedWorker('/breaks.js', 'evil'));
         const whole = body(message), mine = numberAt(whole, 0);
         for (let n = 1n; n < mine; n++) IPC.sendMessage('Networking', message.destinationID, message.name, withNumber(whole, 0, n));
         await later(500); tell('sent');

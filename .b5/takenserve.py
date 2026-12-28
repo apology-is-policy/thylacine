@@ -6,6 +6,7 @@
 #   /moved-N-late             sent on to /late and N letters
 #   /late...html              a page, after 0.6 seconds each time          /late-none  an answer without a page as late
 #   /over/NAME                sent on to /NAME of the other name that this server has          /NAME.js   a worker's script that does nothing but keep what it hears
+#   /breaks.js                a classic worker script that does not parse (a same-origin worker whose parse error the maker's own process reports)
 #   everything else is one letter
 import http.server, os, socketserver, sys, time
 visits = 0; asked = set()
@@ -23,7 +24,8 @@ class Answer(http.server.BaseHTTPRequestHandler):
         if isEmpty and 'slow' in path: time.sleep(30)
         if path.startswith('/late'): time.sleep(.6)
         body = open(os.path.join(sys.argv[1], path[1:] if path in ('/taken.html', '/stores.html', '/writes.html', '/fills.html') else 'plain.html'), 'rb').read() if path.endswith('.html') else b'x'
-        if path.endswith('.js'): body = b"onmessage = event => event.waitUntil(caches.open('heard').then(cache => cache.put('/heard', new Response(event.data))));"
+        if path == '/breaks.js': body = b'@ will not parse @'
+        elif path.endswith('.js'): body = b"onmessage = event => event.waitUntil(caches.open('heard').then(cache => cache.put('/heard', new Response(event.data))));"
         if path == '/visit': visits += 1; body = b'%d' % visits
         self.send_response(204 if isEmpty else 200)
         self.send_header('Content-Type', 'text/html' if path.endswith('.html') else 'text/javascript' if path.endswith('.js') else 'text/plain'); self.send_header('Cache-Control', 'no-store'); self.send_header('Access-Control-Allow-Origin', '*'); self.end_headers()
