@@ -1,0 +1,1 @@
+board-tree board-ram first-map direct-map ram-map dtb-seeds pci-msi-dtb
