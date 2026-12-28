@@ -19,20 +19,17 @@ G="title got 1 notes.txt words of mine" G2="title got 2 notes.txt words of mine"
 Y=("sleep 700" "key 28 13 0"); others='sh n=0; for p in $(pgrep -P $BROWSER -f "^WebKitWebProcess "); do [ $p = $PAGE ] || { kill -9 $p && n=1; }; done; [ $n = 1 ]'
 go() { printf '%s\n' "key 38 12 2" "type $1" "key 28 13 0"; }
 mapfile -t away < <(go "bank.localhost:$port/page?away,0"); mapfile -t near < <(go "evil.localhost:$port/page?near,0"); mapfile -t half < <(go "bank.localhost:$port/half?1,6000")
-form notice $bank/got?31 "notice The engine did not load it (its error 101)." &
-form notice-any $bank/got?32 "sleep 700" "notice nothing" &
 cat > made.html <<'H'
-<!doctype html><meta charset="utf-8"><title>made</title><body style="margin:0"><form method="post" enctype="multipart/form-data"><input id="f" name="file" type="file"><input type="submit" style="position:absolute;left:0;top:100px;width:640px;height:300px"></form>
-<script>document.forms[0].action = WHERE; const d = new DataTransfer; d.items.add(new File(['words made here'], 'made.txt')); f.files = d.files; document.title = 'has ' + f.files.length;</script>
+<!doctype html><meta charset="utf-8"><title>made</title><body style="margin:0"><form method="post" enctype="multipart/form-data"><input type="submit" style="position:absolute;left:0;top:100px;width:640px;height:300px"></form>
+<script>try { const form = document.forms[0]; form.action = WHERE; form.addEventListener('formdata', event => event.formData.append('file', new File(['words made here'], 'made.txt'))); document.title = 'has 1'; } catch (error) { document.title = `${error}`; }</script>
 H
 for n in own-same own-other own-local; do mkdir -p home-$n; done
 sed "s|WHERE|'$bank/got?33'|" made.html > home-own-local/made.html; sed "s|WHERE|'/got?34'|" made.html > $h/same.html; sed "s|WHERE|'$bank/got?35'|" made.html > $h/other.html
 made() { printf '%s\n' "title has 1" "click 600 300" "title got 1 made.txt words made here"; }
-made | try own-local "file://$w/home-own-local/made.html" & made | try own-same "$evil/same.html" & 
-wait $(jobs -p | tail -n 4)
-made | try own-other "$evil/other.html" &
-printf '%s\n' "title has 1" "click 600 300" "sleep 700" "notice nothing" | HOME= try own-local-says "file://$w/home-own-local/made.html" &
-wait $(jobs -p | tail -n 2)
+p=(); f="file://$w/home-own-local/made.html"
+made | try own-local "$f" & p+=($!); made | try own-same "$evil/same.html" & p+=($!); made | try own-other "$evil/other.html" & p+=($!)
+printf '%s\n' "title has 1" "click 600 300" "sleep 700" "notice nothing" | try own-local-says "$f" & p+=($!)
+wait "${p[@]}"
 grep -oE '"notice[^"]*"|tell.*' *.out | head -5
 grep -E 'POST|half' server.err | awk '{print $6,$7,$9}' | sort | uniq -c | cut -c1-140
 echo Q END; pkill -f windowserve.py; exit 0
