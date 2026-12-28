@@ -34,6 +34,7 @@
 
 static struct Rendez g_clockwatch_rendez = RENDEZ_INIT;
 static bool g_alarm_rang;   // set by the interrupt, taken back by the thread
+static bool g_alarm_ours;   // the chip's interrupt is handled here; else its alarm is left alone
 
 static int alarm_rang(void *arg) {
     (void)arg;
@@ -48,6 +49,14 @@ static void clockwatch_irq(u32 intid, void *arg) {
     (void)wakeup(&g_clockwatch_rendez);
 }
 
+#ifdef KERNEL_TESTS
+bool clockwatch_alarm_ours_for_test(bool ours) {
+    const bool was = g_alarm_ours;
+    g_alarm_ours = ours;
+    return was;
+}
+#endif
+
 // One turn: sleep until the chip has counted `seconds`, or the counter one more, and look.
 // True when it was the chip.
 VISIBLE_IF_KERNEL_TESTS
@@ -55,7 +64,7 @@ bool clockwatch_turn(u32 seconds) {
     // Taken back before the alarm is set: one that rings after this is not lost, and one
     // that rang before it costs a look too many.
     __atomic_store_n(&g_alarm_rang, false, __ATOMIC_RELEASE);
-    rtc_alarm_in(seconds);
+    if (g_alarm_ours) rtc_alarm_in(seconds);
     // A second later than the alarm, so that one minute has one look.
     int end = tsleep(&g_clockwatch_rendez, alarm_rang, NULL,
                      timer_now_ns() + (seconds + 1u) * 1000000000ull);
@@ -74,8 +83,8 @@ void clockwatch_init(void) {
     }
     u32 intid = 0;
     bool level = false;
-    bool alarm = dtb_get_compat_spi("arm,pl031", &intid, &level) && irqfwd_reserve(intid);
-    if (alarm) {
+    g_alarm_ours = rtc_alarm_line(&intid, &level) && irqfwd_reserve(intid);
+    if (g_alarm_ours) {
         if (level) gic_set_spi_level_triggered(intid);
         else       gic_set_spi_edge_triggered(intid);
         // Nothing raises the line before the first turn sets an alarm.
@@ -84,7 +93,7 @@ void clockwatch_init(void) {
             extinction("clockwatch_init: no interrupt for the clock chip");
     }
     uart_puts("  clock: compared with the clock chip once a minute (");
-    if (alarm) { uart_puts("its alarm is INTID "); uart_putdec((u64)intid); }
+    if (g_alarm_ours) { uart_puts("its alarm is INTID "); uart_putdec((u64)intid); }
     else       uart_puts("no alarm");
     uart_puts(")\n");
 }

@@ -111,6 +111,7 @@ void test_dtb_seeds_wiped(void) {
 // table exists regardless of which PCI devices are plugged).
 void test_dtb_pci_intx_route(void) {
     TEST_ASSERT(dtb_is_ready(), "DTB must be initialized post-phys_init");
+    if (!test_board_has(test_on_virt(), "QEMU's own PCI bridge")) return;
 
     // QEMU virt's gpex routes INTx to GIC SPIs 3..6 (= INTID 35..38) by the
     // standard swizzle  INTID = 35 + (((dev % 4) + pin - 1) % 4).  The
@@ -142,6 +143,7 @@ void test_dtb_pci_intx_route(void) {
 
 void test_dtb_pci_intid_is_level(void) {
     TEST_ASSERT(dtb_is_ready(), "DTB must be initialized post-phys_init");
+    if (!test_board_has(test_on_virt(), "QEMU's own PCI bridge")) return;
 
     // F-A1 / I-15: QEMU virt declares the PCIe INTx lines (GIC INTID 35..38,
     // the full swizzle set from test_dtb_pci_intx_route) as LEVEL-triggered in
@@ -171,6 +173,7 @@ void test_dtb_pci_intid_is_level(void) {
 // assigns BARs from). QEMU virt: base 0x10000000, ~768 MiB.
 void test_dtb_pci_mem_window(void) {
     TEST_ASSERT(dtb_is_ready(), "DTB must be initialized post-phys_init");
+    if (!test_board_has(test_on_virt(), "QEMU's own PCI bridge")) return;
 
     u64 base = 0, size = 0;
     bool ok = dtb_pci_mem_window(&base, &size);
@@ -205,7 +208,7 @@ void test_dtb_pci_mem_window64(void) {
     TEST_ASSERT(dtb_is_ready(), "DTB must be initialized post-phys_init");
 
     u64 b32 = 0, s32 = 0;
-    TEST_ASSERT(dtb_pci_mem_window(&b32, &s32), "32-bit window must be found");
+    if (!test_board_has(dtb_pci_mem_window(&b32, &s32), "a 32-bit PCI window")) return;
     TEST_ASSERT(s32 < 0x100000000ull,
                 "the 32-bit window cannot hold a 4 GiB BAR (the #166 premise)");
 

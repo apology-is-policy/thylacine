@@ -1,17 +1,7 @@
-// PL011 UART driver — minimal polled I/O for early boot.
-//
-// Used by boot_main() and any panic path that needs to print before the
-// real device infrastructure is up. Replaced by /dev/cons (kernel Dev,
-// per ARCH §9.4) at Phase 3.
-//
-// At P1-A: the PL011 base was hardcoded to 0x09000000 (QEMU virt fixed
-// mapping) with a FIXME(I-15).
-//
-// At P1-B: the base defaults to the QEMU virt fallback so early prints
-// work before DTB parsing. After DTB parse, uart_remap_to_vmalloc() updates it
-// to the discovered address. Invariant I-15 (DTB-driven discovery) is
-// satisfied for normal operation; the fallback exists only for the
-// pre-DTB-parse window plus a recovery path if the DTB is corrupt.
+// The kernel's console: a PL011 or the BCM2835's AUX UART, polled for output and driven by
+// its interrupt once there is one. Which one it is, and whether there is one, the device tree says
+// (console_tree.h); until that is known, and on a board whose console we cannot drive,
+// what is printed is kept in memory.
 
 #ifndef THYLACINE_ARCH_ARM64_UART_H
 #define THYLACINE_ARCH_ARM64_UART_H
@@ -20,21 +10,42 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// P3-Bca: map the PL011 region [pa, pa+size) into the kernel vmalloc
-// range and switch the active base to the returned kernel VA. Pre-
-// P3-Bca the active base was the PA (accessed via TTBR0 identity); P3-Bd
-// retires TTBR0 identity entirely so the vmalloc KVA is the durable
-// form. boot_main() calls this exactly once after dtb_get_compat_reg
-// returns the discovered PL011 reg.
-//
-// Extincts on mmu_map_mmio failure (vmalloc exhausted, etc.) — UART is
-// load-bearing for boot diagnostics; silent fallback would mask the
-// failure.
-void uart_remap_to_vmalloc(uintptr_t pa, size_t size);
+#include <thylacine/types.h>
 
-// Query the active base. Used by main.c to print it in the banner so a
-// developer can confirm the DTB-driven discovery worked.
+enum uart_kind { UART_PL011, UART_AUX };
+
+// How much of its registers the driver touches: up to and with the one that clears
+// interrupts, or, of an AUX UART, the one that switches its two halves on. A console with
+// fewer is not used.
+#define UART_PL011_SPAN 0x48u
+#define UART_AUX_SPAN   0x24u
+
+// The console whose first register is at `pa`. Before the MMU is on; what was printed until
+// then goes out first. `power` is, for an AUX UART, the word whose lowest bit says that it is
+// on. False, and nothing of it touched but that word, if firmware left it off.
+bool uart_use(enum uart_kind kind, paddr_t pa, paddr_t power);
+
+// Give it its address in the vmalloc range, which holds from the moment the MMU is on.
+// The last thing before that: nothing may be printed in between. Nothing without a console.
+void uart_map(void);
+
+// Whether a break on the line reaches us. An AUX UART cannot tell one from a NUL.
+bool uart_hears_breaks(void);
+
+// Whether there is a console, and that address, for the banner. 0 without one.
+bool uart_present(void);
 uintptr_t uart_get_base(void);
+
+// Without a console: what was printed, the last UART_KEPT bytes of it. For a debugger, and
+// for whoever reads the memory of a board that says nothing.
+#define UART_KEPT (16u << 10)
+struct uart_kept {
+    char mark[8];               // "THYLOG 1"
+    uint32_t size, zero;        // of text
+    uint64_t written;           // in all; the next byte goes to written % size
+    char text[UART_KEPT];
+};
+const struct uart_kept *uart_kept(void);
 
 void uart_putc(char c);
 void uart_puts(const char *s);
@@ -50,27 +61,20 @@ bool uart_selftest_tx_bounded(void);
 
 // A-4c-1: kernel UART console RX.
 //
-// PL011 interrupt number. On the QEMU virt machine the PL011 is wired to
-// GIC SPI 1 = INTID 33. Hardcoded as the platform fallback (the same shape
-// as the base-address fallback above): DTB `interrupts`-property parsing
-// does not exist at v1.0 and is a Lazarus/portability follow-up. v1.0
-// targets QEMU virt, so this is complete, not a half-version.
-#define UART_INTID_PL011  33u
-
-// Unmask the PL011 RX + RX-timeout interrupts (IMSC.RXIM | RTIM) after
-// clearing any stale RX raw-interrupt state. boot_main() calls this once,
-// then gic_attach(UART_INTID_PL011, uart_rx_handler, ...) + gic_enable_irq.
+// Unmask the RX interrupts (a PL011's IMSC.RXIM | RTIM) after clearing any
+// stale RX raw-interrupt state. boot_main() calls this once, for a
+// console whose line the device tree names, and attaches uart_irq_handler to it.
 void uart_rx_init(void);
 
 #ifdef KERNEL_TESTS
-// True iff the PL011 RX path is live (CR.UARTEN + CR.RXE both set). QEMU's
+// True iff the RX path is live (a PL011's CR.UARTEN + CR.RXE both set). QEMU's
 // PL011 resets UARTEN clear, so this is false until uart_rx_init() runs --
 // the #943 regression guard for "the console silently never receives".
 bool uart_rx_path_enabled(void);
 #endif // KERNEL_TESTS
 
-// PL011 IRQ handler (GIC dispatch target; runs in IRQ context). The PL011 SPI
-// is ONE line shared by RX, RX-timeout and TX, so this dispatches on MIS.
+// IRQ handler (GIC dispatch target; runs in IRQ context). The UART's SPI
+// is ONE line shared by RX, RX-timeout and TX, so this dispatches on what is pending.
 // RX: drains the RX FIFO, splitting each 12-bit DR entry into a data byte + a
 // break flag, and hands each to cons_rx_receive; clears the RX interrupts first.
 // TX (#75 / P1-F): calls cons_tx_drain_from_irq to pop the cons TX ring into
@@ -84,10 +88,11 @@ void uart_irq_handler(uint32_t intid, void *arg);
 // drains through.
 bool uart_tx_try_putc(char c);
 
-// True once the TX FIFO has fully drained to the wire (FR.TXFE).
+// True once the TX FIFO has fully drained to the wire (FR.TXFE; an AUX UART says it when
+// the last character is out as well).
 bool uart_tx_fifo_empty(void);
 
-// #75 / P1-F. Arm or disarm the PL011 TX interrupt (IMSC.TXIM). The cons TX
+// #75 / P1-F. Arm or disarm the TX interrupt (a PL011's IMSC.TXIM). The cons TX
 // ring calls this under its ring lock so "TXIM armed iff the ring is non-empty"
 // is decided in one critical section -- a non-empty ring left with TX interrupts
 // off is a silently wedged console. Every IMSC read-modify-write (RX and TX
