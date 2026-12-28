@@ -14,7 +14,7 @@ const say = more => { document.title = `${location.pathname.split('/').pop().rep
 addEventListener('pageshow', () => setTimeout(say)); addEventListener('popstate', () => setTimeout(say, 0, ' same'));
 </script>
 PAGE
-for p in one/b.html one/sub/c.html two/b.html plain.html home/a.html; do cp one/a.html "$p"; done; ! grep -n 'of the web' "$here/taken.html" || { red=1; echo "WALK RED taken.html: it says what a local page's process may not be told"; exit 1; }; cp "$here/taken.html" .; cp taken.html one/; cp taken.html home/
+for p in one/b.html one/sub/c.html two/b.html plain.html home/a.html; do cp one/a.html "$p"; done; ! grep -n 'of the web' "$here/taken.html" || { red=1; echo "WALK RED taken.html: it says what a local page's process may not be told"; exit 1; }; cp "$here/taken.html" .; cp taken.html one/; cp taken.html home/; for p in . one two; do cp "$here/stores.html" $p/; done
 for p in one/files-beside.js home/beside.js home/lib/other.js home/lib/webkit/own.js; do echo 'window.wasRead = true;' > "$p"; done; printf chosen > one/chosen.txt
 python3 "$here/takenserve.py" "$d" > port.txt 2> server.log & server=$!
 for _ in $(seq 100); do [ -s port.txt ] && break; sleep .1; done; port=$(cat port.txt); [ -n "$port" ] || { red=1; echo "WALK RED server: it did not start"; exit 1; }
@@ -27,7 +27,7 @@ run() {
     local n=$1 taken=${2-} kind kinds=kept; [ "$only" = "  " ] || [[ $only == *" $n "* ]] || { cat > /dev/null; return 0; }
     cat > "$n.run"; if grep -qE '^(back|forward|go=)' "$n.run" || [ "$n" = hurries ]; then kinds="kept fresh"; fi
     # Their server gives a page once.
-    case $n in stays | stays-here | overtaken | adds-on | reloads-on | ends-on | crosses | drops* | replaces-* | writes-on) kinds=fresh;; leaves-on) kinds=kept;; goes-out) kinds="kept stored";; esac
+    case $n in stays | stays-here | overtaken | adds-on | reloads-on | ends-on | crosses | drops* | replaces-* | writes-on) kinds=fresh;; leaves-on) kinds=kept;; goes-out | stores) kinds="kept stored";; esac
     for kind in ${WALK_KINDS:-$kinds}; do [ ${#runs[@]} -lt 4 ] || all; one "$n" "$kind" $taken & runs+=("$! $n-$kind"); done
 }
 one() {
@@ -37,7 +37,7 @@ one() {
     while IFS= read -r line; do words+=("${line% => *}"); done < "$n.run"
     timeout 170 "$b" "$@" "${words[@]}" > "$o.out" 2>&1
     python3 - "$n" "$kind" "$d" "$port" <<'PY' > "$o.says"
-import re, sys
+import glob, re, sys
 n, kind, d, port = sys.argv[1:]; bad = 0
 def plain(x): return re.sub(r'#\S*', '#', re.sub(r'(blob:)\S*', r'\1', x.replace('file://' + d, '').replace(d, '').replace('http://localhost:' + port, 'web')))
 got = {int(m[1]): plain(m[2]) for m in re.finditer(r'^WALK (\d+): (.*)$', open(f'{n}-{kind}.out', errors='replace').read(), re.M)}
@@ -48,6 +48,10 @@ for i, line in enumerate(open(n + '.run').read().splitlines(), 1):
 # What the browser itself has sent, as an engine says it that plant.py has been over: to a website's process never what stood in a local page, nor where one is, and
 # to a local page's never what a website wrote.
 for said in sorted(set(re.findall(r'^TOLD (.*)$', open(f'{n}-{kind}.out', errors='replace').read(), re.M))): bad += 1; print(f'      a process was told {said}')
+# What a local page keeps never lies on the disk, and what a website keeps does.
+if (n, kind) == ('stores', 'stored'):
+    kept = ['http' in open(p, errors='replace').read() for p in glob.glob(f'{d}/stored-{n}/lib/webkit/**/origin', recursive=True)]
+    if not any(kept) or not all(kept): bad += 1; print(f'      on the disk lies what {kept.count(True)} websites and {kept.count(False)} others have kept')
 print(f'WALK {"RED" if bad else "ok"} {n}, {kind}')
 PY
 }
@@ -312,6 +316,25 @@ js=history.replaceState('precious', '', ''); say() => a precious - | /one/a.html
 anew!= => 
 open=$web/w.html => ~w - - \| web/w\.html \| - \| [12]/[12].*
 STEPS
+# All local pages have one origin. Each finds what itself has kept, for as long as its process lives, and nobody else's; a website finds its own again.
+# A cache that lies in memory goes with its page, whoever's it is.
+run stores <<STEPS
+open=file://$one/stores.html => stores one: nothing | /one/stores.html | /one/ | 1/1
+reload => stores one: session local base | /one/stores.html | /one/ | 1/1
+open=file://$two/stores.html => stores two: nothing | /two/stores.html | /two/ | 2/2
+open=$web/stores.html => stores localhost: nothing | web/stores.html | - | 3/3
+open=$other/stores.html => ~stores 127\.0\.0\.1: nothing \| $o/stores\.html \| - \| 4/4
+open=$web/stores.html => ~stores localhost: session local base( cache)? \| web/stores\.html \| - \| 5/5
+STEPS
+# Nor does a website's frame in one local page find what it has kept in another.
+frame="document.title = '...'; onmessage = event => { document.title = event.data; }; document.body.append(Object.assign(document.createElement('iframe'), { src: '$web/stores.html' }))"
+run stores-frames <<STEPS
+open=file://$one/a.html => a - - | /one/a.html | /one/ | 1/1
+js=$frame => stores localhost: nothing | /one/a.html | /one/ | 1/1
+js=$frame => stores localhost: session local base cache | /one/a.html | /one/ | 1/1
+open=file://$two/b.html => b - - | /two/b.html | /two/ | 2/2
+js=$frame => stores localhost: nothing | /two/b.html | /two/ | 2/2
+STEPS
 # And when it is left for a new address: it is kept under its own entry, and comes back as it was.
 run leaves-on <<STEPS
 open=$web/once-lv-slow.html => once-lv-slow - - | web/once-lv-slow.html | - | 1/1
@@ -433,6 +456,10 @@ STEPS
 run intrudes --taken <<STEPS
 open=$L?leads#then=intrudes&$its => ~intrudes: sent \| web/taken\.html\?.*# \| - \| 2/2
 back => leads: here | /one/taken.html?leads# | /one/ | 1/2
+STEPS
+# A website names the origin that all local pages have, and asks for what one of them has kept in this tab.
+run joins --taken <<STEPS
+open=$L?stores#$its => ~joins: nothing \| web/taken\.html\?joins# \| - \| 2/2.*
 STEPS
 run fails --taken <<STEPS
 open=$L?leads#then=fails&$its => ~fails: sent \| web/taken\.html\?fails# \| - \| 2/2.*

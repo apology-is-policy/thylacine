@@ -78,15 +78,16 @@ const word = (type, value) => ({ type, value });
 // A Blob has two names: the one that a page gives away, and one that only the engine writes.
 const innerName = 'blob:blobinternal:///', nameAt = (body, at) => new TextDecoder().decode(body.slice(at)).match(/^blob:[ -~]*?[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/)[0];
 const lentName = () => its.get('blob').padEnd(innerName.length + 36, '#').replace(/#+$/, end => `#${'p'.repeat(end.length - 1)}`);
-const sent = async other => {
+const asksFor = async other => {
     const none = `${web}none`, whole = none.padEnd(other.length, 'p');
     const message = await caught('UI', 'WebPageProxy_DecidePolicyForNavigationActionAsync', whole, () => { location.href = `${web}moved-${whole.length - none.length}`; });
     await later(500);
     // The address stands there several times, and each may be the one that is looked at: forged everywhere, then everywhere but in one place.
     for (let but = -1; but < places(body(message), whole).length; but++)
         IPC.connectionForProcessTarget('UI').sendWithAsyncReply(IPC.pageID, id('WebPageProxy_DecidePolicyForNavigationActionAsync'), written(body(message), whole, other, but).slice(0, -8), () => { });
-    await later(2500); tell('stayed');
+    await later(2500);
 };
+const sent = async other => { await asksFor(other); tell('stayed'); };
 // The parameters of an honest load, sent under another message's name.
 const loaded = async other => {
     const whole = web.padEnd(other.length, 'p');
@@ -197,6 +198,17 @@ const deeds = {
     file: async () => tell(await readBy(written(await question(), from, to))),
     // The website that the tab goes to next asks for what the local page was asked.
     leaves: async () => { location.href = `${web}taken.html?asks#from=${from}&to=${to}&port=${its.get('port')}&body=${text64(await question())}`; },
+    // A local page brings along how it joins its store of this tab. The website says the same words, once its browser has let it to a page without a site: all of
+    // those have one name where sites are compared.
+    stores: async () => {
+        const message = await caught('Networking', 'NetworkStorageManager_ConnectToStorageAreaSync', 'file', () => sessionStorage.setItem('kept', 'precious')); await later(300);
+        location.href = `${web}taken.html?joins#port=${its.get('port')}&body=${text64(body(message).slice(8))}`;
+    },
+    joins: async () => {
+        await asksFor('about:blank#'.padEnd(web.length + 12, 'p'));
+        const reply = IPC.sendSyncMessage('Networking', 0, id('NetworkStorageManager_ConnectToStorageAreaSync'), 2, body64(its.get('body')));
+        tell(places(new Uint8Array(reply.buffer), 'precious').length ? 'read' : 'nothing');
+    },
     asks: async () => tell(await readBy(written(body64(its.get('body')), from, to))),
     // A website has a file of the network's process made into a Blob.
     blob: async () => { const n = blobSize('NetworkConnectionToWebProcess_RegisterInternalBlobURLOptionallyFileBacked', url =>

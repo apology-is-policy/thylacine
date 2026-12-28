@@ -3835,7 +3835,7 @@ index 28b78d8..a229e16 100644
  
      const Ref<WebURLSchemeHandler> m_urlSchemeHandler;
 diff --git a/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp b/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
-index ea32e36..64be6fd 100644
+index ea32e36..3d62e79 100644
 --- a/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
 +++ b/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
 @@ -26,6 +26,12 @@
@@ -3851,11 +3851,12 @@ index ea32e36..64be6fd 100644
  #include <errno.h>
  #include <fcntl.h>
  #include <mutex>
-@@ -35,7 +41,12 @@
+@@ -35,7 +41,13 @@
  #include <unistd.h>
  #include <wtf/Assertions.h>
  #include <wtf/FileSystem.h>
 +#include <wtf/MainThread.h>
++#include <wtf/MonotonicTime.h>
 +#include <wtf/NeverDestroyed.h>
  #include <wtf/SafeStrerror.h>
 +#include <wtf/text/CString.h>
@@ -3864,7 +3865,7 @@ index ea32e36..64be6fd 100644
  
  namespace WebKit {
  
-@@ -55,28 +66,290 @@ static bool isOursToKeep(const String& directory)
+@@ -55,28 +67,291 @@ static bool isOursToKeep(const String& directory)
      return false;
  }
  
@@ -3950,7 +3951,8 @@ index ea32e36..64be6fd 100644
 +    std::call_once(onceFlag, [] {
 +        auto [own, kept, temporary] = prepareLibrary();
 +        library.get() = { WTF::move(own).isolatedCopy(), WTF::move(kept).isolatedCopy(), WTF::move(temporary).isolatedCopy() };
-+    });
+     });
+-    if (!isKept)
 +    return library;
 +}
 +
@@ -4021,8 +4023,10 @@ index ea32e36..64be6fd 100644
 +// The network's process of a browser that was killed may live on, and what it runs may be anybody's: it could put a link in the place of all that lies in
 +// a directory that it was given, while this process goes through it. So each name is asked for in the directory that is open, never by a whole path, and
 +// a link is taken away and not followed. It could also put in names as fast as they are taken out, or directories in directories without end: there is an
-+// end to the work, and what is there after it stays. Returns whether nothing did.
-+static bool clearAwayIn(int directory, const CString& name, size_t& names, unsigned depth = 0)
++// end to the work, for the user waits for their window meanwhile, and what is there after it stays for the next browser. Returns whether nothing did.
++static constexpr Seconds longestClearing = 2_s;
++
++static bool clearAwayIn(int directory, const CString& name, MonotonicTime end, unsigned depth = 0)
 +{
 +    static constexpr unsigned mostDepth = 256;
 +    static constexpr size_t mostAtOnce = 1000;
@@ -4055,10 +4059,9 @@ index ea32e36..64be6fd 100644
 +            return (!isLockSeen || takeAwayIn(found.value(), CString { lockName.characters() }, false)) && takeAwayIn(directory, name, true);
 +        bool isAnyGone = false;
 +        for (auto& inner : inside) {
-+            if (!names)
++            if (MonotonicTime::now() >= end)
 +                return false;
-+            --names;
-+            isAnyGone |= clearAwayIn(found.value(), inner, names, depth + 1);
++            isAnyGone |= clearAwayIn(found.value(), inner, end, depth + 1);
 +        }
 +        if (!isAnyGone)
 +            return false;
@@ -4066,17 +4069,16 @@ index ea32e36..64be6fd 100644
 +}
 +
 +// What a directory of this browser's own, or of the system, holds under the name.
-+static void clearAway(const String& directory)
++static void clearAway(const String& directory, MonotonicTime end)
 +{
 +    UnixFileDescriptor parent { open(FileSystem::fileSystemRepresentation(FileSystem::parentPath(directory)).data(), O_PATH | O_DIRECTORY | O_CLOEXEC), UnixFileDescriptor::Adopt };
-+    size_t names = 1'000'000;
 +    if (parent)
-+        clearAwayIn(parent.value(), FileSystem::fileSystemRepresentation(FileSystem::pathFileName(directory)), names);
++        clearAwayIn(parent.value(), FileSystem::fileSystemRepresentation(FileSystem::pathFileName(directory)), end);
 +}
 +
 +// A browser holds the lock in its directory for as long as it lives, so one whose lock can be had is of a browser that was killed, and nobody else
 +// would clear away what a private session wrote there. One without a lock was made this moment and holds nothing.
-+static void clearAwayWhatWasLeft()
++static void clearAwayWhatWasLeft(MonotonicTime end)
 +{
 +    for (auto& name : FileSystem::listDirectory("/tmp"_s)) {
 +        if (!name.startsWith(temporaryPrefix))
@@ -4087,13 +4089,13 @@ index ea32e36..64be6fd 100644
 +            continue;
 +        UnixFileDescriptor lock { open(lockIn(directory).data(), O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC), UnixFileDescriptor::Adopt };
 +        if (lock && !flock(lock.value(), LOCK_EX | LOCK_NB))
-+            clearAway(directory);
++            clearAway(directory, end);
 +    }
 +}
 +
-+static TemporaryDirectory makeTemporaryDirectory()
++static TemporaryDirectory makeTemporaryDirectory(MonotonicTime end)
 +{
-+    clearAwayWhatWasLeft();
++    clearAwayWhatWasLeft(end);
 +    // Another browser that clears away may be quicker with the new one's lock. It takes that one, or has deleted it by now, and this browser makes the next.
 +    for (unsigned i = 0; i < 100; ++i) {
 +        auto name = makeString("/tmp/"_s, temporaryPrefix, "XXXXXX"_s).utf8();
@@ -4119,6 +4121,7 @@ index ea32e36..64be6fd 100644
 +    auto& directory = currentTemporaryDirectory();
 +    if (!directory.given.isNull())
 +        return directory.given;
++    auto end = MonotonicTime::now() + longestClearing;
 +    // Beside the stores it is the browser's own, so what the last one could not clean up goes now, and a network's process that is still there keeps
 +    // what it had and has no name for the new one. What cannot be cleared away is given to nobody again: the new one gets the next name.
 +    if (auto& temporary = library().temporary; !temporary.isEmpty()) {
@@ -4128,7 +4131,7 @@ index ea32e36..64be6fd 100644
 +            struct stat information;
 +            bool isThere = !lstat(path.data(), &information);
 +            if (isThere)
-+                clearAway(name);
++                clearAway(name, end);
 +            if (directory.given.isNull()) {
 +                if (!mkdir(path.data(), S_IRWXU))
 +                    directory = { name, name };
@@ -4138,14 +4141,14 @@ index ea32e36..64be6fd 100644
 +        if (!directory.given.isNull())
 +            return directory.given;
 +    }
-+    directory = makeTemporaryDirectory();
++    directory = makeTemporaryDirectory(end);
 +    return directory.given;
 +}
 +
 +void emptyTemporaryDirectory()
 +{
 +    if (auto directory = std::exchange(currentTemporaryDirectory(), { }); !directory.whole.isNull())
-+        clearAway(directory.whole);
++        clearAway(directory.whole, MonotonicTime::now() + longestClearing);
 +}
 +
 +// A store that is not named here is one that this process uses itself: it would look for old databases, and delete, wherever a link leads it.
@@ -4154,8 +4157,7 @@ index ea32e36..64be6fd 100644
 +    static constexpr std::array names { "AlternativeServices"_s, "CacheStorage"_s, "HSTS"_s, "WebKitCache"_s, "cookies"_s, "indexeddb"_s, "itp"_s, "local"_s, "resourcemonitorthrottler"_s, "serviceworkers"_s, "storage"_s };
 +    return std::ranges::any_of(names, [&](auto known) {
 +        return name == known;
-     });
--    if (!isKept)
++    });
 +}
 +
 +static String inStore(const String& base, ASCIILiteral place, const String& name)
@@ -4170,7 +4172,7 @@ index ea32e36..64be6fd 100644
  }
  
  void WebsiteDataStore::platformInitialize()
-@@ -89,12 +362,12 @@ void WebsiteDataStore::platformDestroy()
+@@ -89,12 +364,12 @@ void WebsiteDataStore::platformDestroy()
  
  String WebsiteDataStore::cacheDirectoryFileSystemRepresentation(const String& directoryName, const String& baseCacheDirectory, ShouldCreateDirectory)
  {

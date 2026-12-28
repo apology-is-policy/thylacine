@@ -17,7 +17,7 @@ class Answer(http.server.BaseHTTPRequestHandler):
         if path.startswith('/once'): asked.add(path)
         if isEmpty and 'slow' in path: time.sleep(30)
         if path.startswith('/late'): time.sleep(.6)
-        body = open(os.path.join(sys.argv[1], 'taken.html' if path == '/taken.html' else 'plain.html'), 'rb').read() if path.endswith('.html') else b'x'
+        body = open(os.path.join(sys.argv[1], path[1:] if path in ('/taken.html', '/stores.html') else 'plain.html'), 'rb').read() if path.endswith('.html') else b'x'
         if path == '/visit': visits += 1; body = b'%d' % visits
         self.send_response(204 if isEmpty else 200)
         self.send_header('Content-Type', 'text/html' if path.endswith('.html') else 'text/plain'); self.send_header('Cache-Control', 'no-store'); self.send_header('Access-Control-Allow-Origin', '*'); self.end_headers()

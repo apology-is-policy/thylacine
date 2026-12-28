@@ -18,7 +18,7 @@ static bool planted(int number)
 }
 #endif
 '''
-B=U+'WebBackForwardList.cpp'; V=U+'ProvisionalPageProxy.cpp'; PO=U+'WebProcessPool.cpp'; I='Source/WebKit/Shared/WebBackForwardListItem.cpp'; R=U+'thylacine/LocalFileReader.cpp'; NC=N+'NetworkConnectionToWebProcess.cpp'; W=U+'WebPageProxy.cpp'; L=N+'NetworkResourceLoader.cpp'
+B=U+'WebBackForwardList.cpp'; V=U+'ProvisionalPageProxy.cpp'; PO=U+'WebProcessPool.cpp'; I='Source/WebKit/Shared/WebBackForwardListItem.cpp'; R=U+'thylacine/LocalFileReader.cpp'; NC=N+'NetworkConnectionToWebProcess.cpp'; SM=N+'storage/NetworkStorageManager.cpp'; W=U+'WebPageProxy.cpp'; L=N+'NetworkResourceLoader.cpp'
 WD=U+'WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp'
 # number, deed, what, file, old, new
 F=[
@@ -207,6 +207,13 @@ F=[
         fprintf(stderr, "NOTE process %llu gives back %s: its %d, before %d\\n", static_cast<unsigned long long>(process.coreProcessIdentifier().toUInt64()), url().utf8().data(), belongsTo(process.coreProcessIdentifier()), !!m_before);
 '''),
  (0,'','',U+'Launcher/thylacine/ProcessLauncherThylacine.cpp','    words.append(makeString("WTF_numberOfProcessorCores="_s, WTF::numberOfProcessorCores()).utf8());\n','    words.append(makeString("WTF_numberOfProcessorCores="_s, WTF::numberOfProcessorCores()).utf8());\n    if (auto* word = getenv("WEBKIT_PLANTED"))\n        words.append(makeString("WEBKIT_PLANTED="_s, StringView::fromLatin1(word)).utf8());\n'),
+ (99,'walk:stores','a local page finds what another has kept in the tab or on this computer',SM,'kept != origin)\n        return connectToStorageArea(','kept != origin && !planted(99))\n        return connectToStorageArea('),
+ (99,'walk:joins','the same for a website that names its origin',None,None,None),
+ (99,'walk:stores-frames','and for a website in a frame',None,None,None),
+ (99,'walk:stores','a page without a site may name all of them',SM,'    if (site.isEmpty())\n','    if (site.isEmpty() && !(planted(99) || planted(100) || planted(101)))\n'),
+ (100,'walk:stores',"a local page finds another's databases",SM,'kept != origin)\n        return openDatabase(','kept != origin && !planted(100))\n        return openDatabase('),
+ (101,'walk:stores-frames',"a website's frame finds what it has kept in another local page",SM,'kept != origin)\n        return cacheStorageOpenCache(','kept != origin && !planted(101))\n        return cacheStorageOpenCache('),
+ (102,'walk:stores','what a local page keeps goes to the disk',SM,'        if (!isOfWebsites(origin))\n            return makeUnique','        if (!isOfWebsites(origin) && !planted(102))\n            return makeUnique'),
 ]
 if sys.argv[1]=='--list':
     seen=set()

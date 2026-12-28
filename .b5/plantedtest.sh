@@ -28,7 +28,7 @@ while read -r n deed what; do
         still:*) [ -n "$walk" ] || continue; is=$(grep '^        is ' "$o" | sed 's/^ *is *//' | sort -u)
             grep -qE '^WALK END [0-2] red$' "$o" && { [ -z "$is" ] || [ "$is" = 'makes: registered | /one/taken.html?makes# | /one/ | 1/2 (did not load, 101)' ] || [ "$is" = 'siblings: nothing | web/taken.html?came# | - | 1/2' ]; }; say $? "$n $deed: $what, and nobody shows it: $(tr '\n' ';' <<< "$is" | cut -c1-200)";;
         litter:*) grep -q "^LITTER RED ${deed#litter:}: " "$o" && grep -q 'the page: 0$' "$o"; say $? "$n $deed: $what: $(grep -m 1 '^LITTER ' "$o" | cut -c1-160)";;
-        walk:*) [ -n "$walk" ] || continue; r=1; for kind in kept fresh; do grep -q "^WALK RED ${deed#walk:}, $kind\$" "$o" && grep -q "^WALK ok ${deed#walk:}, $kind\$" walk-none.out && r=0; done; say $r "$n $deed: $what: $(grep -m 1 '^        is ' "$o" | cut -c1-140)" "$o";;
+        walk:*) [ -n "$walk" ] || continue; r=1; for kind in kept fresh stored; do grep -q "^WALK RED ${deed#walk:}, $kind\$" "$o" && grep -q "^WALK ok ${deed#walk:}, $kind\$" walk-none.out && r=0; done; say $r "$n $deed: $what: $(grep -m 1 '^        is ' "$o" | cut -c1-140)" "$o";;
         *) grep -q '^TAKEN ok near: ' "$o" && grep -qE "^TAKEN RED ${deed}:( |\$)" "$o"; say $? "$n $deed: $what: $(grep "^TAKEN [a-zA-Z]* ${deed}:" "$o" | cut -c1-120 | tr '\n' ';')";;
     esac
 done < list
