@@ -1185,7 +1185,9 @@ monotone again for that cause; the bound is the guarantee. The scroll model is t
 pixels above the tail): while the reader is in history an append keeps
 their distance from the tail, so the thumb never reports the end until
 they return — that distance is the "retained anchor" here; a top-anchored
-history is a scroll-model change beyond this slice. The horizontal twin
+history is a scroll-model change beyond this slice (a session tile's view
+has been held at its top since 2026-12-28, HALCYON.md, "The wheel in a
+session tile"; the console path's has not). The horizontal twin
 for a wide `pre` is not built (the block is cut at its box). The gate
 reads the thumb's three columns, the columns either side and the lane's
 top.
@@ -2561,6 +2563,21 @@ title row is Sans 500 and the items Sans 400 (the sheet's `face_medium` /
 `face_body`). Not yet: the anchoring rules (the placement clamps to the
 display as H-3c's did), the shadow (§10), the scroll indicator (§7.7), the
 hint column (no `MenuItem` carries a hint yet).
+
+**The pointer (2026-12-28).** Hover selects an enabled item and a primary
+press chooses the one under the pointer, in this menu, the header's (§14.9)
+and the workspace list (§14.1); until then only the keyboard could. Painter
+and pointer read one row list (`menu::item_rows`), and a list that scrolls
+stands still while the selection moves inside it. A menu that does not fit
+below its object goes above it by 4: clamped, it would cover the pointer that
+opened it. Where neither fits it does cover it. So the pointer has no effect in
+a menu until it has been more than 8 (logical) away from where it was when the
+menu opened, or, for a menu from the keyboard, from where it was first seen
+(`menu::Pointer`): the second press of a double click runs no verb, and a tremor
+of the hand does not take the choice from the keyboard. A press counts for the
+list as it was last painted. The compositor swallows a press in a card that the
+display does not show yet, or not as it is. Still not the rule above: a menu
+opened by a click begins at the pointer and not at the object's left.
 
 ### 14.3 Directory, command and running marks (H-3d's status feed; the rails of §8)
 

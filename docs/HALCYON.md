@@ -846,6 +846,20 @@ buffer instead of running into it; one record so the bounded down-queue
 drops it whole). The view follows the cursor (the marked row drags the
 scroll offset). A tile's yank register lands with the pts clipboard work.
 
+**The wheel in a session tile (2026-12-28).** A step of the wheel, or of a
+touchpad, over a tile on the normal screen moves its view through the history
+by three cells of the terminal's grid (two to three lines of text), without
+entering Normal mode; in Normal mode the cursor goes with it, or the marked row
+would drag the view back. The view is then held by the first line of text in
+it. That line stands while the program goes on, while a picture above it comes
+or goes, and when the tile gets another width. A row of the live grid is
+followed into the history, into whichever block it lands. Below that line one
+thing can still move: when a command ends, its block gets the margin that every
+block has, and what follows it goes down by that much. A line that leaves the
+history takes the view to the oldest row. The tail is followed again once the
+view is back at it, and a key for the program takes it there. A program that
+has the whole screen gets nothing: a tile sends it no wheel.
+
 **Menus (H-3c — THE GATE).** ONE ephemeral `Role::Chrome` surface, summoned by
 halcyond via the gated global-ctl verb `menu place <x> <y> <w> <h>` /
 `menu dismiss` (names provisional; the default-deny gate). Compositor-placed at
