@@ -173,8 +173,9 @@ qualify a thirty-two-controller/multiple-session allocation guarantee.
   Each failed attempt's evidence stays in `ls-ci-<name>.attempt<N>.{log,steps}`.
 - An attempt whose scenario passed fails all the same when the console says that a program's buffer was lost
   (`devices: NAME leaves N KiB behind`, [[sub-substrate-gates]]).
-- `ls-gfx-windows` opens and closes ten windows of the whole display, 117 MiB in turn, and then looks that `/ctl/memory`
-  has no line about marked buffers.
+- `ls-gfx-windows` opens and closes a small window and ten of the whole display, 117 MiB in turn, and compares `/ctl/memory` before and after: what is
+  free has come back, and `given` has not grown. A first form wanted no such line at all, and was red on a good kernel: the kernel's own tests leave some pages behind on
+  purpose. The small one matters, for a large one is in several pieces and has no one address that `SYS_DMA_MAP` could tell.
 - A needle reads one console write. The kernel keeps one write whole against other
   writers and promises nothing between two, so a needle across two can miss when
   another process's line lands inside. `tools/check-console-lines.py`, run by
