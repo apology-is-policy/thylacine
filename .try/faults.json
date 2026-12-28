@@ -1,0 +1,22 @@
+{
+"pt_quarter": [
+"kernel/sched.c",
+[
+[
+"        u64 ran = now - t->switched_in_at;\n",
+"        u64 ran = now - t->switched_in_at;\n        if (t->cpu_pinned && (t->tid & 1)) ran /= 4u;\n"
+]
+],
+"scheduler.preemption_smoke: one of the two is charged a quarter of its time"
+],
+"pt_half": [
+"kernel/sched.c",
+[
+[
+"        u64 ran = now - t->switched_in_at;\n",
+"        u64 ran = now - t->switched_in_at;\n        if (t->cpu_pinned && (t->tid & 1)) ran /= 2u;\n"
+]
+],
+"scheduler.preemption_smoke: one of the two is charged half of its time"
+]
+}
