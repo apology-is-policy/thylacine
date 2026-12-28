@@ -59,7 +59,21 @@ static void cons_settle_mgr(void);
 // where uart_rx_init never set it -- the bug that made the console silently
 // never receive a keystroke (interactive login impossible). uart_rx_init ran
 // during boot; this reads the real PL011 CR directly.
+//
+// A board whose console we cannot drive has no such register: its output goes to memory.
 void test_uart_rx_path_enabled(void) {
+    // The harness has just printed this test's name, and nothing else prints here.
+    static const char said[] = "path_enabled ... ";
+    const struct uart_kept *const log = uart_kept();
+    const uint64_t before = log->written;
+    TEST_ASSERT(before >= sizeof(said) - 1u, "something was printed before");
+    for (u32 i = 0; i < sizeof(said) - 1u; i++)
+        TEST_ASSERT(log->text[(before - (sizeof(said) - 1u) + i) % UART_KEPT] == said[i], "what is printed is kept, wire or none");
+    if (!uart_present()) {
+        TEST_ASSERT(!uart_rx_path_enabled(), "no console, no RX path");
+        TEST_ASSERT(uart_tx_try_putc(' ') && log->written > before, "without a console a byte is kept");
+        return;
+    }
     TEST_ASSERT(uart_rx_path_enabled(), "PL011 RX path live (CR.UARTEN|RXE)");
 }
 

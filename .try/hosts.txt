@@ -1,0 +1,1 @@
+uart rng200 board-ram
