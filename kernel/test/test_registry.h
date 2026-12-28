@@ -631,6 +631,7 @@ void test_fault_decode_kernel_data_permission_write(void);
 void test_fault_decode_user_data_translation(void);
 void test_fault_decode_user_instruction_fetch(void);
 void test_fault_decode_access_flag(void);
+void test_fault_low_addresses_are_not_the_kernels(void);
 void test_halls_fp_sane_accepts_valid(void);
 void test_halls_fp_sane_rejects_misaligned(void);
 void test_halls_fp_sane_rejects_non_increasing(void);

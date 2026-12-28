@@ -300,7 +300,7 @@ static void provoke_kstack_overflow_peer(void) {
 // ---------------------------------------------------------------------------
 // secondary_stack_guard — write into a secondary CPU's boot-stack guard
 // page. P5-secondary-stack-guard maps the leading page of every
-// g_secondary_boot_stacks slot no-access (build_page_tables, mmu.c); the
+// g_secondary_boot_stacks slot no-access (mmu_build_first, mmu.c); the
 // write raises a data abort with FAR inside the guard, and the exception
 // handler's addr_is_stack_guard() recognizes it → extinction("kernel
 // stack overflow"). Pre-fix the slot was bare RW BSS and the write
@@ -327,7 +327,7 @@ static void provoke_secondary_stack_guard(void) {
 
 // ---------------------------------------------------------------------------
 // overflow_stack_guard — write into an overflow stack's guard page (smp.h),
-// mapped no-access by build_page_tables. The dump that runs on one has this below
+// mapped no-access by mmu_build_first. The dump that runs on one has this below
 // it, and a stack the gate never saw fault is a guess.
 // ---------------------------------------------------------------------------
 
@@ -346,7 +346,7 @@ static void provoke_overflow_stack_guard(void) {
 // ---------------------------------------------------------------------------
 // bootcpu_idle_guard (#867) — write into cpu0's idle-stack guard page.
 // g_bootcpu_idle_stack is a struct secondary_stack whose leading page is mapped
-// no-access by build_page_tables (mmu.c), exactly like the secondary slots; the
+// no-access by mmu_build_first (mmu.c), exactly like the secondary slots; the
 // write raises a data abort with FAR inside the guard, and fault.c's
 // stack_guard_overflow_msg recognizes it → extinction("kernel stack overflow
 // (bootcpu-idle guard)"). Pre-#867 the page was bare RW BSS and the write landed

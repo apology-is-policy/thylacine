@@ -67,7 +67,7 @@ u64 g_pac_keys[8];
 // trampoline and thereafter by each CPU's idle thread (idle threads
 // run on this stack — they do not own a per-thread kstack).
 //
-// The guard page of each slot is mapped no-access by build_page_tables
+// The guard page of each slot is mapped no-access by mmu_build_first
 // (mmu.c) so a secondary's stack overflow faults instead of silently
 // corrupting the adjacent slot or BSS. See smp.h + arch/arm64/mmu.c +
 // arch/arm64/fault.c.
@@ -85,7 +85,7 @@ struct secondary_stack g_overflow_stacks[DTB_MAX_CPUS];
 // kstack_base==NULL -> CPU-pinned like the secondaries'). cpu0's _boot_stack
 // belongs to kthread (suspended mid-wait_pid once joey_run blocks), so cpu0's
 // idle needs its own stack. Page-aligned so the leading guard page is a whole
-// page; build_page_tables (mmu.c) maps it no-access alongside the secondary
+// page; mmu_build_first (mmu.c) maps it no-access alongside the secondary
 // guards, so an overflow OR a wild SP faults with "kernel stack overflow
 // (bootcpu-idle guard)" (fault.c) instead of silently corrupting adjacent BSS --
 // the same protection the retired thread_create'd g_bootcpu_idle had. #867.

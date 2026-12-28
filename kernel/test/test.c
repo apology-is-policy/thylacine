@@ -2062,6 +2062,8 @@ struct test_case g_tests[] = {
                                        test_fault_decode_user_instruction_fetch,
                                                                            false, NULL },
     { "fault.decode_access_flag",      test_fault_decode_access_flag,      false, NULL },
+    { "fault.low_addresses_are_not_the_kernels",
+                                       test_fault_low_addresses_are_not_the_kernels, false, NULL },
     { "halls.fp_sane_accepts_valid",       test_halls_fp_sane_accepts_valid,       false, NULL },
     { "halls.fp_sane_rejects_misaligned",  test_halls_fp_sane_rejects_misaligned,  false, NULL },
     { "halls.fp_sane_rejects_non_increasing",

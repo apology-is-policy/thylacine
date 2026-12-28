@@ -72,7 +72,7 @@
 #   vbar_pre_reloc, vbar_pre_mmu — an unaligned load with stage 1 off, so
 #                     an Alignment fault on Device memory: in kaslr_init before
 #                     the image is relocated, and at the top of
-#                     build_page_tables after. Only the vectors start.S
+#                     mmu_build_first after. Only the vectors start.S
 #                     installs at their PA before the first C call can print it
 #                     (without them: zero bytes) →
 #                     "EXTINCTION: unhandled kernel alignment fault" with

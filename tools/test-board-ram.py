@@ -21,7 +21,7 @@ import hostc  # noqa: E402
 
 SRC = hostc.ROOT / "mm/ramtree.c"
 CONSOLE = hostc.ROOT / "arch/arm64/console_tree.c"
-OTHERS = [hostc.ROOT / x for x in ("lib/dtb.c", "mm/rammap.c", "mm/buddy.c")] + [CONSOLE]
+OTHERS = [hostc.ROOT / x for x in ("lib/dtb.c", "mm/rammap.c", "mm/buddy.c", "arch/arm64/directmap.c")] + [CONSOLE]
 PROGRAM = hostc.ROOT / "tools/host-tests/board-ram.c"
 FAKES = hostc.ROOT / "tools/host-tests/ram-env"
 BOARDS = hostc.ROOT / "tools/host-tests/dtb"

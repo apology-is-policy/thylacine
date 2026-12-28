@@ -111,7 +111,7 @@ extern u64 g_pac_keys[8];
 // (mapped no-access) followed by the 16 KiB usable stack. The slot is
 // page-aligned; the stack grows DOWN from the top of `usable`, so an
 // overflow past the usable bottom crosses into `guard` and faults —
-// build_page_tables (mmu.c) zeroes the guard's L3 PTE, and
+// mmu_build_first (mmu.c) zeroes the guard's L3 PTE, and
 // addr_is_stack_guard (fault.c) recognizes the FAR and extincts with
 // "kernel stack overflow". This mirrors the boot CPU's
 // `_boot_stack_guard` (kernel.ld + mmu.c). Before P5-secondary-stack-
@@ -137,7 +137,7 @@ _Static_assert(sizeof(struct secondary_stack) == SECONDARY_STACK_SLOT_SIZE,
 _Static_assert(__builtin_offsetof(struct secondary_stack, guard) == 0,
                "guard must lead the slot so the slot base IS the guard page");
 _Static_assert(SECONDARY_STACK_GUARD_SIZE == 4096u,
-               "guard is exactly one 4 KiB page — build_page_tables (mmu.c) "
+               "guard is exactly one 4 KiB page — mmu_build_first (mmu.c) "
                "zeroes a single L3 PTE per secondary guard");
 _Static_assert(SECONDARY_STACK_SLOT_SIZE % SECONDARY_STACK_GUARD_SIZE == 0,
                "slot must be a page-multiple so every slot base — and thus "
@@ -153,7 +153,7 @@ extern struct secondary_stack g_secondary_boot_stacks[DTB_MAX_CPUS - 1];
 
 // What the frame of a thread stack's overflow is built on, and what the dying
 // CPU runs on from there (vectors.S el1h_sync). One per CPU, so two CPUs can die
-// at once, each in the shape of a boot stack: a guard page build_page_tables
+// at once, each in the shape of a boot stack: a guard page mmu_build_first
 // leaves unmapped, under as much stack as the dump has always had. vectors.S
 // finds a CPU's slot with the literals below.
 _Static_assert(SECONDARY_STACK_SLOT_SIZE == 5u * 4096u,
@@ -163,7 +163,7 @@ extern struct secondary_stack g_overflow_stacks[DTB_MAX_CPUS];
 // SMP redesign (ARCH §8.4.2): cpu0's dedicated idle stack -- a `struct
 // secondary_stack` (leading guard page + usable), symmetric with each secondary's
 // g_secondary_boot_stacks slot. The boot CPU's idle owns no per-thread kstack
-// (kstack_base==NULL). The guard page is mapped no-access by build_page_tables
+// (kstack_base==NULL). The guard page is mapped no-access by mmu_build_first
 // (mmu.c) + recognized by fault.c, exactly like the secondary guards (#867).
 extern struct secondary_stack g_bootcpu_idle_stack;
 

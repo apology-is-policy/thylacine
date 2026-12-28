@@ -3,7 +3,7 @@ id: sub-kernel-mm-phys
 type: sub
 parent: moc-kernel-memory
 title: "The page allocator — phys bootstrap, buddy, per-CPU magazines"
-code: ["mm/phys.c", "mm/phys.h", "mm/rammap.c", "mm/rammap.h", "mm/ramtree.c", "mm/ramtree.h", "mm/buddy.c", "mm/buddy.h", "mm/magazines.c", "mm/magazines.h", "kernel/include/thylacine/page.h", "kernel/test/test_phys.c", "tools/test-ram-map.py", "tools/host-tests/ram-map.c", "tools/test-board-ram.py", "tools/host-tests/board-ram.c"]
+code: ["mm/phys.c", "mm/phys.h", "mm/rammap.c", "mm/rammap.h", "mm/ramtree.c", "mm/ramtree.h", "mm/buddy.c", "mm/buddy.h", "mm/magazines.c", "mm/magazines.h", "kernel/include/thylacine/page.h", "kernel/test/test_phys.c", "tools/test-ram-map.py", "tools/host-tests/ram-map.c", "tools/test-board-ram.py", "tools/test-ram-trees.py", "tools/host-tests/board-ram.c"]
 audit: hard
 guarded-by: [inv-i32]
 validated-by: [gate-smp, spec-capacity, gate-magazines-tsan]
@@ -41,8 +41,11 @@ table lists it as a trigger surface in its own right.
   magazines back in the buddy, unless the caller said `KP_NOWAIT`: it can
   do without. `KP_ZERO` zeroes via the direct map and then
   `dsb ish` (F5) so a second CPU mapping the same PA through a
-  different VA sees zeroes. `KP_DMA`/`KP_COMPLETE` are
-  accepted no-ops.
+  different VA sees zeroes. No flag asks for memory that a device can reach:
+  `KP_DMA` promised it, nobody read it, and it is gone (2026-12-28). Pages come
+  from anywhere below 16 GiB behind the first bank; a BCM2711's older masters
+  reach the first GiB alone, and the first driver of one needs an allocation
+  with a bound, from its node's `dma-ranges`.
 - `alloc_pages_reclaiming(order, flags)` is the same for a caller that may have
   others' idle memory taken for it: when there is no such block the reclaim steps
   run, 512 pages asked at a time and 16 times at most, until there is one or they
@@ -142,6 +145,13 @@ the real reader, map and buddy: the uConsole's and QEMU's layouts written down b
 and what is said when something lies over something. Every page comes from the buddy once
 and is a free one, and no merged block lies over a hole. It asks each board for its console as well
 ([[sub-kernel-uart]]). 53 planted faults, all seen.
+
+`tools/test-ram-trees.py` (2026-12-28; the review's, taken over) makes 600 boards up, among them ones
+whose first bank begins beside a boundary, and works out from the text, page by page, what each means:
+the banks, what is held and not mapped, the places of the direct map's tables and of the frames, the
+free runs, or that the boot is refused. The real reader, map, table count and buddy have to say the
+same; the pages go back to the buddy in no order. 13 planted faults in the map, the buddy and the
+direct map, all seen.
 
 **The frames** lie in the lowest free run that has room for them (`ram_place_frames`), one
 for each page from the first bank to the last page in use. Those of a hole or of a held

@@ -2,10 +2,7 @@
 // magazines together, performs DTB-driven bootstrap, and exposes the
 // public allocation API per ARCHITECTURE.md §6.3.
 //
-// At P1-D, kpage_alloc returns a void* that's a cast load PA — TTBR0
-// identity-maps the low 4 GiB so the kernel can deference it directly.
-// Phase 2 will introduce the kernel direct map at 0xFFFF_0000_*; the
-// API stays the same, but kpage_alloc will return a high-VA pointer.
+// kpage_alloc returns an address in the direct map (arch/arm64/directmap.h).
 
 #ifndef THYLACINE_MM_PHYS_H
 #define THYLACINE_MM_PHYS_H

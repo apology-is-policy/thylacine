@@ -250,6 +250,9 @@ void mmu_fault_test_wxe_install(void);
 // dsb_ish, isb).
 void mmu_retire_ttbr0_identity(void);
 
+// Whether that has not been yet: a low address can be the kernel's own.
+bool mmu_first_map_stands(void);
+
 // Maps pa[0..n) at `va` in the kernel stack range, all within one 2 MiB. False
 // only when the L3 table that needs cannot be allocated; a table once made stays
 // (mmu.c). The caller owns `va`, and nothing has it mapped.

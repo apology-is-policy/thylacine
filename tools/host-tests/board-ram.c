@@ -7,6 +7,9 @@
 // that are used and free. Then every page is taken from the buddy, one by one, and has
 // to be a free one and to come once; and when all are back no block may lie over a page
 // that was not free. Status: 0 done, 5 the buddy did not agree, 2 anything else.
+//
+// With the argument "tables" the direct map's tables take their place before the frames do, as in
+// the kernel, and are told in a line. (tools/test-ram-trees.py)
 #include <thylacine/dtb.h>
 #include <thylacine/extinction.h>
 #include <thylacine/page.h>
@@ -14,6 +17,7 @@
 #include "../../mm/buddy.h"
 #include "../../mm/ramtree.h"
 #include "../../arch/arm64/console_tree.h"
+#include "../../arch/arm64/directmap.h"
 
 #include "dtb/blob.h"
 
@@ -35,20 +39,21 @@ static int buddy_agrees(const struct ram_map *m, struct ram_range span) {
         for (paddr_t pa = r.start; pa < r.end; pa += PAGE_SIZE, count++) is_free[(pa - span.start) / PAGE_SIZE] = 1;
     if (g_zone0.total_free_pages != count || count != ram_free_pages(m)) return 5;
 
-    struct page *taken = NULL;
+    struct page **taken = calloc(count + 1, sizeof(*taken));
     u64 n = 0;
     for (struct page *p; (p = buddy_alloc(&g_zone0, 0)) != NULL; n++) {
         unsigned char *f = &is_free[(page_to_pa(p) - span.start) / PAGE_SIZE];
         if (*f != 1) return 5;
         *f = 2;
-        p->next = taken;
-        taken = p;
+        taken[n] = p;
     }
     if (n != count) return 5;
-    while (taken) {
-        struct page *p = taken;
-        taken = p->next;
-        buddy_free(&g_zone0, p, 0);
+    // Back in no order, so that blocks of different sizes lie side by side.
+    for (u64 state = count; n; n--) {
+        state = state * 6364136223846793005ull + 1442695040888963407ull;
+        const u64 k = (state >> 33) % n;
+        buddy_free(&g_zone0, taken[k], 0);
+        taken[k] = taken[n - 1];
     }
     if (g_zone0.total_free_pages != count) return 5;
     u64 in_blocks = 0;
@@ -70,7 +75,7 @@ static void console(FILE *out, const struct ram_map *m) {
     else fprintf(out, "console: %s\n", console_state_str(s));
 }
 
-static int board(const char *in, const char *to, struct ram_boot b) {
+static int board(const char *in, const char *to, struct ram_boot b, bool tables) {
     size_t len;
     unsigned char *blob = load(in, &len);
     FILE *out = fopen(to, "w");
@@ -86,6 +91,15 @@ static int board(const char *in, const char *to, struct ram_boot b) {
     list(out, "bank", &m.banks);
     list(out, "held", &m.held);
     list(out, "nomap", &m.nomap);
+    if (tables) {
+        struct directmap d = { .ram = &m, .image = { b.image.start, (b.image.end + PAGE_SIZE - 1) & ~(paddr_t)(PAGE_SIZE - 1) } };
+        const u64 bytes = (u64)directmap_tables(&d) * PAGE_SIZE;
+        if (!ram_find(&m, bytes, PAGE_SIZE, m.top, &d.tables) || !ram_hold(&m, d.tables, bytes, false)) {
+            fprintf(out, "no room for the tables\n");
+            return fclose(out) != 0 ? 2 : 0;
+        }
+        fprintf(out, "tables %llx-%llx\n", (unsigned long long)d.tables, (unsigned long long)(d.tables + bytes));
+    }
     struct ram_range span, frames;
     if (!ram_place_frames(&m, sizeof(struct page), &span, &frames)) {
         fprintf(out, "no room for the frames\n");
@@ -106,13 +120,14 @@ static int board(const char *in, const char *to, struct ram_boot b) {
     return buddy_agrees(&m, span);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    const bool tables = argc == 2 && strcmp(argv[1], "tables") == 0;
     char in[1024], to[1024];
     unsigned long long v[5];
     while (scanf("%1023s %1023s %llx %llx %llx %llx %llx", in, to, &v[0], &v[1], &v[2], &v[3], &v[4]) == 7) {
         int status;
         pid_t child = fork();
-        if (child == 0) quit(board(in, to, (struct ram_boot){ { v[0], v[1] }, v[2], v[3], v[4] }));
+        if (child == 0) quit(board(in, to, (struct ram_boot){ { v[0], v[1] }, v[2], v[3], v[4] }, tables));
         if (child < 0 || waitpid(child, &status, 0) != child) return 2;
         printf("%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status));
         fflush(stdout);

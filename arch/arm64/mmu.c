@@ -522,7 +522,7 @@ static inline u64 tcr_e0pd1(void) {
 // themselves cacheable + inner-shareable (IRGN/ORGN=WB, SH=Inner
 // above): a secondary's table walker participates in coherency and
 // observes the primary's dirty table lines directly. (#214: an earlier
-// revision of this comment claimed build_page_tables cleans the tables
+// revision of this comment claimed that the tables' maker cleans them
 // "to PoC ... with dc cvau" — false twice over: no such clean exists,
 // and CVAU targets PoU, not PoC. Nothing was broken because the WBWA-IS
 // walker never needed it.) The genuinely non-coherent accesses on the
@@ -593,6 +593,12 @@ static inline void tlbi_vmalle1is(void) {
 // P3-Bda: retire TTBR0 identity map.
 // =============================================================================
 
+static bool g_first_map_gone;
+
+bool mmu_first_map_stands(void) {
+    return !__atomic_load_n(&g_first_map_gone, __ATOMIC_RELAXED);
+}
+
 void mmu_retire_ttbr0_identity(void) {
     // The first level goes, and with it all that hangs from it. TTBR0_EL1 can go on
     // pointing at l0_ttbr0, whose walks end there.
@@ -606,6 +612,7 @@ void mmu_retire_ttbr0_identity(void) {
     tlbi_vmalle1is();
     dsb_ish();
     isb();
+    __atomic_store_n(&g_first_map_gone, true, __ATOMIC_RELAXED);
 }
 
 // ---------------------------------------------------------------------------
