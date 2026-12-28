@@ -186,6 +186,7 @@ static bool tx_room(uintptr_t base) {
 static spin_lock_t g_uart_tx_lock = SPIN_LOCK_INIT;
 #define UART_TX_LOCK_TRIES 10000u
 static uint32_t g_uart_put;     // characters that the wire took: whether it moves
+static bool g_uart_given_up;    // a whole wait for room, and nothing left in all of it
 
 static bool tx_offer(uintptr_t base, char c) {
     const bool alone = extinction_mmu_off();
@@ -199,6 +200,8 @@ static bool tx_offer(uintptr_t base, char c) {
     if (room) {
         mmio_write32(base, PL011_DR, (uint32_t)(unsigned char)c);
         __atomic_store_n(&g_uart_put, __atomic_load_n(&g_uart_put, __ATOMIC_RELAXED) + 1u, __ATOMIC_RELAXED);
+        // It moves again, whoever's this one was: the ring's do not wait and would not say so.
+        if (__atomic_load_n(&g_uart_given_up, __ATOMIC_RELAXED)) __atomic_store_n(&g_uart_given_up, false, __ATOMIC_RELAXED);
     }
     if (held) spin_unlock_raw(&g_uart_tx_lock);
     if (!alone) spin_unlock_irqrestore(NULL, s);
@@ -489,14 +492,13 @@ bool uart_tx_fifo_empty(void) {
 // nothing to the common path.
 //
 // ONE wait, not one for each byte: a wire that let nothing go is given up, and what comes then
-// is dropped at the first look, until a look finds room. A boot has thousands of characters, and
+// is dropped at the first look, until the wire takes one. A boot has thousands of characters, and
 // a UART whose clock or whose other side stands would hold it for minutes. The iteration cap
 // is of all waits together for the same reason.
 #define UART_TX_SPIN_MAX_NS    (20ull * 1000ull * 1000ull)   // 20 ms wall-clock
 #define UART_TX_SPIN_MAX_ITERS (1u << 24)                    // ~16.7M FR-read backstop
 
 static uint32_t g_uart_blind;   // looks at a wire that did not move, by a clock that did not either
-static bool g_uart_given_up;    // a whole wait for room, and nothing left in all of it
 
 // Until there is room for a character, or, with `all`, until all of them are out. False when the
 // wait ended first.
@@ -522,7 +524,6 @@ static bool wait_for_wire(uintptr_t base, bool all, uint64_t longest) {
         __atomic_store_n(&g_uart_blind, blind + 1u, __ATOMIC_RELAXED);
     }
     if (__atomic_load_n(&g_uart_blind, __ATOMIC_RELAXED)) __atomic_store_n(&g_uart_blind, 0u, __ATOMIC_RELAXED);
-    if (__atomic_load_n(&g_uart_given_up, __ATOMIC_RELAXED)) __atomic_store_n(&g_uart_given_up, false, __ATOMIC_RELAXED);
     return true;
 }
 

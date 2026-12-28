@@ -891,27 +891,60 @@ static bool gic_cells(u32 gic, u32 cells) {
     return cells == DTB_GIC_INT_CELLS || (cells == DTB_GIC_INT_CELLS + 1u && dtb_node_compat(gic, "arm,gic-v3"));
 }
 
-// A node's `interrupts` when they go to that GIC, and how many bytes each has. NULL otherwise.
-static const u8 *node_interrupts(u32 node, u32 gic, u32 *entry, u32 *count) {
-    const u8 *p; u32 len, controller, cells;
-    // Where a node has this one it counts instead of the other.
-    if (node_prop(node, "interrupts-extended", &p, &len) != 0) return NULL;
-    if (node_prop(node, "interrupts", &p, &len) != 1) return NULL;
-    if (!interrupt_parent(node, &controller, &cells) || controller != gic) return NULL;
-    if (!gic_cells(gic, cells)) return NULL;
-    *entry = cells * 4u;
-    if (len % *entry != 0) return NULL;
-    *count = len / *entry;
-    return p;
+// A node's own interrupts, one by one: its `interrupts-extended`, each of which names its
+// controller, or else its `interrupts`, which all go to its parent's.
+struct own_lines {
+    const u8 *at, *end;
+    u32 to, cells;      // where the last one goes, and with how many cells that one counts
+    bool each;          // they name their controllers
+    bool bad;           // one that cannot be read, and none behind it can be found
+};
+
+static void own_lines_of(u32 node, struct own_lines *l) {
+    u32 len = 0;
+    l->at = l->end = NULL;
+    l->to = DTB_NODE_NONE;
+    l->cells = 0;
+    int has = node_prop(node, "interrupts-extended", &l->at, &len);
+    l->each = has != 0;
+    if (has == 0) has = node_prop(node, "interrupts", &l->at, &len);
+    l->bad = has < 0;
+    if (has != 1) l->at = NULL;
+    else l->end = l->at + len;
+    // Of a list that is not whole nobody knows where it is cut.
+    if (l->at != l->end && !l->each)
+        l->bad = !interrupt_parent(node, &l->to, &l->cells) || l->cells == 0 || l->cells > len / 4u || len % (l->cells * 4u) != 0;
 }
 
-// The `idx`th of them: the cells of its type, its number and its flags.
+// The next one: its cells, as its controller counts them.
+static bool own_line_next(struct own_lines *l, const u8 **line) {
+    if (l->bad || l->at == l->end) return false;
+    l->bad = true;                      // until it is whole
+    if (l->each) {
+        if (l->end - l->at < 4) return false;
+        const u32 handle = prop_be32(l->at);
+        l->at += 4;
+        l->to = DTB_NODE_NONE;          // an empty place in the list, with a handle of 0 and no more
+        l->cells = 0;
+        if (handle != 0 && (!node_by_phandle(handle, &l->to) || !node_u32(l->to, "#interrupt-cells", &l->cells))) return false;
+    }
+    if (l->cells > (u32)(l->end - l->at) / 4u) return false;
+    *line = l->at;
+    l->at += (size_t)l->cells * 4;
+    l->bad = false;
+    return true;
+}
+
+// The `idx`th of them, when it goes to that GIC: the cells of its type, its number and its flags.
 static const u8 *node_interrupt(u32 node, u32 gic, u32 idx) {
-    u32 entry, count;
-    const u8 *p = node_interrupts(node, gic, &entry, &count);
-    if (!p || idx >= count) return NULL;
-    p += (size_t)idx * entry;
-    return entry > DTB_GIC_INT_CELLS * 4u && prop_be32(p + 12) != 0 ? NULL : p;
+    struct own_lines l;
+    const u8 *p;
+    own_lines_of(node, &l);
+    do {
+        if (!own_line_next(&l, &p)) return NULL;
+    } while (idx-- != 0);
+    if (l.to != gic || !gic_cells(gic, l.cells)) return NULL;
+    return l.cells > DTB_GIC_INT_CELLS && prop_be32(p + 12) != 0 ? NULL : p;
 }
 
 bool dtb_timer_ppi(u32 gic, u32 *out_intid) {
@@ -941,23 +974,28 @@ bool dtb_node_spi(u32 node, u32 gic, u32 *out_intid, bool *out_level) {
 // A node's `interrupt-map`, row by row: the cells of a child (its address on that bus, its pin),
 // a controller, that one's own address cells (none when it does not say), and its interrupt.
 struct line_map {
-    const u8 *at, *end, *mask;
+    const u8 *at, *end;
+    const u8 *mask;                     // NULL: every bit of a child counts
     u32 child;                          // cells, of the mask too
     u32 handle, controller, up, cells;  // of the last row's controller
     bool bad;                           // a row that cannot be read, and none behind it can be found
 };
 #define DTB_MAP_CHILD_MAX 6u
 
-static bool line_map_of(u32 node, struct line_map *m) {
+// 1 when the node has one, 0 when not, -1 when what it has cannot be read.
+static int line_map_of(u32 node, struct line_map *m) {
     u32 ac, ic, len, mask_len;
-    if (node_prop(node, "interrupt-map", &m->at, &len) != 1 || node_prop(node, "interrupt-map-mask", &m->mask, &mask_len) != 1) return false;
-    if (!node_u32(node, "#address-cells", &ac) || !node_u32(node, "#interrupt-cells", &ic)) return false;
-    if (ac > DTB_MAP_CHILD_MAX || ic == 0 || ic > DTB_MAP_CHILD_MAX - ac) return false;
+    const int has = node_prop(node, "interrupt-map", &m->at, &len);
+    if (has != 1) return has;
+    const int masked = node_prop(node, "interrupt-map-mask", &m->mask, &mask_len);
+    if (masked < 0 || !node_u32(node, "#address-cells", &ac) || !node_u32(node, "#interrupt-cells", &ic)) return -1;
+    if (ac > DTB_MAP_CHILD_MAX || ic == 0 || ic > DTB_MAP_CHILD_MAX - ac) return -1;
     m->child = ac + ic;
     m->end = m->at + len;
     m->handle = 0;
     m->bad = false;
-    return mask_len == m->child * 4u;
+    if (masked == 0) m->mask = NULL;
+    return masked == 1 && mask_len != m->child * 4u ? -1 : 1;
 }
 
 // The next row that leads to a GIC which is on. *line: its type, its number and its flags.
@@ -999,7 +1037,7 @@ static bool shared_line(const u8 *line, u32 *intid) {
 // The PCI host that the kernel drives, and the lines of its functions.
 static bool pci_lines(struct line_map *m) {
     u32 host;
-    return dtb_first_enabled(DTB_PCI_COMPAT, &host) && line_map_of(host, m) && m->child == DTB_PCI_CHILD;
+    return dtb_first_enabled(DTB_PCI_COMPAT, &host) && line_map_of(host, m) == 1 && m->child == DTB_PCI_CHILD;
 }
 
 bool dtb_pci_intx_route(u8 pci_dev, u8 pin, u32 *out_gic_intid) {
@@ -1011,7 +1049,7 @@ bool dtb_pci_intx_route(u8 pci_dev, u8 pin, u32 *out_gic_intid) {
     while (line_map_next(&m, &child, &line)) {
         bool same = true;
         for (u32 i = 0; i < DTB_PCI_CHILD; i++)
-            same = same && ((prop_be32(child + i * 4) ^ want[i]) & prop_be32(m.mask + i * 4)) == 0;
+            same = same && ((prop_be32(child + i * 4) ^ want[i]) & (m.mask ? prop_be32(m.mask + i * 4) : ~0u)) == 0;
         if (same) return shared_line(line, out_gic_intid);
     }
     return false;
@@ -1043,29 +1081,29 @@ static enum dtb_line line_and(enum dtb_line said, const u8 *line, u32 intid) {
 
 enum dtb_line dtb_line_of(u32 gic, u32 intid) {
     enum dtb_line said = DTB_LINE_UNNAMED;
+    bool unread = false;
+    u32 counts;
     if (!g_dtb.ready || intid < DTB_GIC_SPI_BASE) return said;
-    for (u32 node = DTB_NODE_NONE; dtb_next_node(&node); ) {
-        const u8 *p, *child; u32 len, entry, count;
-        const int own = node_prop(node, "interrupts", &p, &len), more = node_prop(node, "interrupts-extended", &p, &len);
-        struct line_map m;
-        const bool leads = line_map_of(node, &m);
-        if ((own == 0 && more == 0 && !leads) || !dtb_node_enabled(node)) continue;
-        if (more == 1) {
-            // Each of them names its controller, and has as many cells as that one says.
-            for (const u8 *const end = p + len; end - p >= 4; ) {
-                u32 to, cells;
-                if (!node_by_phandle(prop_be32(p), &to) || !node_u32(to, "#interrupt-cells", &cells) || cells > (u32)(end - p) / 4u - 1u) break;
-                if (to == gic && gic_cells(gic, cells)) said = line_and(said, p + 4, intid);
-                p += (size_t)(1u + cells) * 4;
-            }
-        } else if ((p = node_interrupts(node, gic, &entry, &count)) != NULL) {
-            for (u32 i = 0; i < count; i++) said = line_and(said, p + (size_t)i * entry, intid);
+    if (gic == DTB_NODE_NONE || !node_u32(gic, "#interrupt-cells", &counts) || !gic_cells(gic, counts)) return DTB_LINE_UNREADABLE;
+    // First of the nodes that are on. A line that none of them has can be that of one that is off, and
+    // is wired as that one says: whoever turns the device on asks for it.
+    for (u32 off = 0; off < 2u && said == DTB_LINE_UNNAMED; off++)
+        for (u32 node = DTB_NODE_NONE; dtb_next_node(&node); ) {
+            const u8 *p, *child; u32 len;
+            struct own_lines own;
+            struct line_map m;
+            const int leads = line_map_of(node, &m);
+            if (leads == 0 && node_prop(node, "interrupts", &p, &len) == 0 && node_prop(node, "interrupts-extended", &p, &len) == 0) continue;
+            if (dtb_node_enabled(node) == (off != 0)) continue;
+            own_lines_of(node, &own);
+            while (own_line_next(&own, &p))
+                if (own.to == gic) said = line_and(said, p, intid);
+            // Those of the devices behind a bridge, which the bridge's node has.
+            while (leads == 1 && line_map_next(&m, &child, &p))
+                if (m.controller == gic) said = line_and(said, p, intid);
+            if (own.bad || leads < 0 || (leads == 1 && m.bad)) unread = true;
         }
-        // Those of the devices behind a bridge, which the bridge's node has.
-        while (leads && line_map_next(&m, &child, &p))
-            if (m.controller == gic) said = line_and(said, p, intid);
-    }
-    return said;
+    return said == DTB_LINE_UNNAMED && unread ? DTB_LINE_UNREADABLE : said;
 }
 
 // One of the PCI host's windows: `space` is what bits 25 and 24 of an entry's first cell say, 2 for

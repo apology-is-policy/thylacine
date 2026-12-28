@@ -639,3 +639,22 @@ for exactly that size and only to a program with an allowance of its own that is
 of a GPU's buffer, since no device may be sent there. These pages are in no memory account: the region is their bound.
 
 **Open:** a bound on what one driver can take of the region. Today an allowance bounds each buffer and not their sum.
+
+## 21. A line that two devices share (planned, 2026-12-28; no code)
+
+In the published tree of the CM4 the SD host (`mmc@7e340000`) and the WiFi's SDIO host (`mmcnr@7e300000`) are both on and both name
+`<0 0x7e 4>`, INTID 158, a level. The kernel gives a line to one driver (`intid_try_claim`), so the second one gets EBUSY for as long
+as the first lives. PCI's lines are shared already, but there the kernel reads each function's own status; of a board's device it
+knows no register that says "it was me".
+
+- **Until there are two drivers** the one of the SD host turns the other host's interrupts off at that device (its signal enable
+  register at 0) before it claims the line. Whoever has no driver must not ask.
+- **Before the second driver**: several objects on one level line. A fire masks the line and counts for each of them. It is let
+  through again when each has looked and found nothing counted, so that nobody's look opens it over a device whose driver has not
+  come yet. An object that is closed counts as one that has looked. Edges are not shared.
+- A driver that is slow holds the other's line. That is what sharing a wire means; the two are to be bound by one Warden, which
+  ends a driver that does not look for a time that its profile names.
+- **A line that nobody quiets**: when it fires again at once N times in a row, each time for a look and with no time between, the
+  kernel leaves it masked for a while and says so once, as it does for PCI's (`IRQ_STRAY_LIMIT`). Today a driver whose neighbour asks
+  goes round at the rate of its system calls, in its own time.
+- It changes I-5's text (one object for each line), so it wants the operator's vote and `handles.tla` before code.

@@ -57,7 +57,7 @@ is asked first, before the exception level. A tree that begins in the image, or 
 is refused before the BSS clear destroys it; only its header is read for that. Neither stop has a
 console to speak on: the number stays in `_boot_stop` (1 and 2), for whoever can read the memory. So do 3,
 an entry at EL3, 4, a CPU whose EL2 is a hypervisor's host for good (`HCR_EL2.E2H` reads as one, and the other registers of
-EL2 mean something else then), and 5, below.
+EL2 mean something else then), and 5 and 6, below.
 
 **Establish the exception level.** `CurrentEL` selects between proceeding directly and
 `drop_to_el1`, which the secondaries take as well where they start at EL2, by PSCI or out of a
@@ -72,7 +72,8 @@ leave 5 in `_boot_stop`, `ESR_EL2` in its upper half, and park the CPU: a trap t
 tree may ask though that EL2 was ours. `psci_init` does not take such a tree at its word ([[sub-kernel-power]]).
 On a Cortex-A72 up to r0p3 bit 32 of `CPUACTLR_EL1` is set here, Arm's cure of erratum 859971: such a CPU may fetch
 the first 64 bytes of a page that is not executable when an executable one lies before it, and a program chooses
-where a device's registers are mapped. Firmware that keeps the register to itself has set the bit, and then nothing is written.
+where a device's registers are mapped. A Trusted Firmware built with the workaround has set the bit, and then nothing is written.
+One built without it traps the write to itself and ends the CPU: 6 is in `_boot_stop` while it is tried.
 Which path was taken is recorded and surfaced in the banner.
 `THYLACINE_EL2=1` makes `tools/run-vm.sh` enter at EL2.
 

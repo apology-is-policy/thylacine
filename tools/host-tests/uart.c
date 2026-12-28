@@ -443,6 +443,25 @@ static const char *nobody_takes_it(void) {
     return why;
 }
 
+// It goes again, and the ring has sent since and left no place free: a line of the kernel's own waits
+// for its places as on any other day.
+static const char *own_after_a_stall(void) {
+    const char *why = NULL;
+    CHECK(start(), "it was not taken");
+    hold(true);
+    for (u32 i = 0; i < places() + 1u; i++) uart_putc('a');
+    hold(false);
+    for (u32 i = 0; i < 40;) {
+        if (uart_tx_try_putc('r')) i++;
+        else pass(CHARACTER_NS / 2);
+    }
+    while (uart_tx_try_putc('r')) {}
+    uart_puts(LONG);
+    pass(1000 * MS);
+    CHECK(d.nwire > sizeof LONG && memcmp(d.wire + d.nwire - (sizeof LONG - 1u), LONG, sizeof LONG - 1u) == 0, "the line is cut or lost");
+    return why;
+}
+
 // Others are quicker, each time that there is a place, and then once more no longer.
 static const char *others_are_quicker(void) {
     const char *why = NULL;
@@ -766,6 +785,7 @@ static const struct { const char *name; const char *(*it)(void); int only; } cas
     { "open_at_its_speed", open_at_its_speed, UART_AUX },
     { "more_than_its_places", more_than_its_places, BOTH },
     { "nobody_takes_it", nobody_takes_it, BOTH },
+    { "own_after_a_stall", own_after_a_stall, BOTH },
     { "others_are_quicker", others_are_quicker, BOTH },
     { "another_cpu_prints", another_cpu_prints, BOTH },
     { "a_dead_cpu_has_the_lock", a_dead_cpu_has_the_lock, BOTH },

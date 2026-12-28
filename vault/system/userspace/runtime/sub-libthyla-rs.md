@@ -998,9 +998,10 @@ comment names both detachable classes.
 
 ## Hardware interrupt contract
 
-`hardware::Irq::wait` re-arms level-triggered sources in the current kernel.
-Its caller must complete device acknowledgement before waiting again; waking
-another thread to acknowledge later is insufficient. Queue state remains the
+`hardware::Irq::wait`, and a poll of the handle, let a level line through again when
+nothing is counted. The device's acknowledgement must be complete before the next of
+either; waking another thread to acknowledge later is insufficient. `Irq`'s own text
+says so since 2026-12-28; before, it said that a poll re-enables nothing. Queue state remains the
 source of truth when notifications coalesce.
 
 This raw interface is for non-PCI interrupts. PCI drivers use function-bound

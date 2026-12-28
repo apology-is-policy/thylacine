@@ -174,7 +174,7 @@ struct virtio_virtqueue {
 // =============================================================================
 
 // Bring up VirtIO. Walks DTB for "virtio,mmio" nodes; per node, maps
-// MMIO via mmu_map_mmio + reads MagicValue / Version / DeviceID /
+// MMIO via kobj_mmio_map_kernel + reads MagicValue / Version / DeviceID /
 // VendorID; populates g_virtio_mmio_devs[]. Idempotent guard extincts
 // on re-call. Must run after slub_init + dev_init (since the MMIO
 // mapping uses the kernel direct map which is set up earlier).

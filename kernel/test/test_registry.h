@@ -40,6 +40,7 @@ void test_slab_refusal_clone(void);
 void test_gic_init_smoke(void);
 void test_gic_irq_barrier(void);
 void test_gic_its_commands(void);
+void test_gic_two_cpus_set_two_lines(void);
 void test_gic_cpu_irq_counter_geometry(void);  // V-4c-3 F5 (#73)
 void test_timer_tick_increments(void);
 void test_timer_oneshot_tval_clamps(void);
@@ -2043,6 +2044,8 @@ void test_irqfwd_level_mask_ack(void);
 void test_irqfwd_level_line_opens_over_nothing(void);
 void test_irqfwd_wait_timeout(void);
 void test_irqfwd_line_as_the_tree_says(void);
+void test_irqfwd_refuses_what_the_tree_leaves_open(void);
+void test_irqfwd_device_that_goes_on_asking(void);
 void test_virtio_pci_init_called(void);
 void test_virtio_pci_count_within_bound(void);
 void test_virtio_pci_devices_have_vendor(void);

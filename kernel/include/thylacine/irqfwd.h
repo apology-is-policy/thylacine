@@ -86,8 +86,8 @@ struct KObj_IRQ {
 void irqfwd_init(void);
 
 // The same reservation for an INTID that the device tree names (the console's, the clock
-// chip's alarm). False if it is taken, by an MSI frame too, or not one of this GIC's; then the
-// caller must not attach to it.
+// chip's alarm). False if it is taken, or not one of this GIC's; then the caller must not attach to
+// it. Before gic_msi_init, for a frame whose lines have one that is taken is not used.
 bool irqfwd_reserve(u32 intid);
 
 // Allocate a KObj_IRQ + register the GIC handler + enable the IRQ.
@@ -95,6 +95,8 @@ bool irqfwd_reserve(u32 intid);
 //   - a line a PCI function's routing or the MSI pool holds, or one already
 //     claimed (a kernel reservation included): -T_E_BUSY.
 //   - an INTID past the GIC's implemented lines: -T_E_INVAL.
+//   - a line of which the device tree says two things, or nothing though it has a list of
+//     interrupts that cannot be read: -T_E_INVAL, and a line on the console.
 //   - SLUB / kmalloc OOM: -T_E_NOMEM.
 //   - gic_attach / gic_enable_irq failure: -T_E_INVAL.
 // A non-NULL err receives that cause, and 0 on success.
@@ -145,9 +147,12 @@ void kobj_irq_wake(struct KObj_IRQ *k);
 // The KOBJ_IRQ arm of poll (ARCHITECTURE 23.3): POLLIN while a WAIT would return
 // an interrupt at once. Takes no count and no ticket, and arms no PCI source; a
 // level line of its own GIC interrupt it lets through when nothing is counted, as
-// WAIT does, so a driver may poll, WAIT and ack the device in any order. POLLERR
-// for a faulted PCI endpoint, POLLHUP for a revoked one, and POLLERR as well
-// when another poll call is on the handle.
+// WAIT does. So the driver acknowledges the device before the next look that finds
+// nothing counted, a WAIT or a poll: each look before it costs one more fire for the
+// same cause, and a thread that goes on looking keeps the one that would acknowledge
+// from its CPU. No fire is lost in any order. POLLERR for a faulted PCI endpoint,
+// POLLHUP for a revoked one, and POLLERR as well when another poll call is on the
+// handle.
 short kobj_irq_poll(struct KObj_IRQ *k, short events, struct poll_waiter *pw);
 
 #ifdef KERNEL_TESTS

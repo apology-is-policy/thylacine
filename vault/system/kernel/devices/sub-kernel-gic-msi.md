@@ -45,8 +45,8 @@ overrides exist. MSI_SETSPI_NS supplies the message address; the payload is the
 INTID, with documented relative-SPI offsets for X-Gene and Broadcom NS2.
 A usable frame must be a child of the initialized GIC distributor, validated
 by its translated physical address. One that the tree puts over memory is none: it and an ITS
-are mapped with `kobj_mmio_map_kernel` ([[sub-kernel-hwcap]]). Frames overlapping another MSI frame, raw kernel ownership or PCI INTx routing
-are not allocatable. Both frames become unusable on an overlap.
+are mapped with `kobj_mmio_map_kernel` ([[sub-kernel-hwcap]]). Frames overlapping another MSI frame, raw kernel ownership, PCI INTx routing
+or a line that any device has in the tree (`dtb_line_of`, 2026-12-28) are not allocatable, and the boot names the line. Both frames become unusable on an overlap.
 
 Permanent GIC callbacks resolve software ownership through the PCI endpoint
 layer. No GIC argument points at an allocated lease. The callback masks an asserting endpoint entry and publishes a completion

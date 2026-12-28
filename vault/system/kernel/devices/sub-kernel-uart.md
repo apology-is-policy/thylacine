@@ -165,7 +165,8 @@ pre-`timer_init` is covered by the iteration backstop. That backstop is **one fo
 together** until the wire moves again (`g_uart_blind`): on a board it is seconds, and each
 character had one of its own until 2026-12-28. **So is the deadline**: after one whole wait for room in which the
 driver itself put nothing on the wire, the wire is given up (`g_uart_given_up`) and each character is dropped
-at its first look, until a look finds room. A boot has more than 2000 characters, and with 20 ms each
+at its first look, until the wire takes one, the ring's too (`tx_offer`; until the second review only the
+direct path's own look said so, and a line of the kernel's right behind the ring's was lost whole after a stall). A boot has more than 2000 characters, and with 20 ms each
 a UART that stands held it for 42 s. A wait for the end (`uart_tx_drain_sync`) neither gives the wire up nor
 goes by it, since [[sub-kernel-cons]] paces a loop with it. `uart_putc` and `uart_tx_drain_sync` wait in the
 same function, `wait_for_wire`. `uart_selftest_tx_bounded`

@@ -143,8 +143,12 @@ nobody knows or that contradicts itself. The table is read once and holds the fi
 eight; the count is of all. Until then any node with that `device_type` counted, wherever
 it stood and whether or not it was on, by one cell of its `reg`.
 
-**What the whole tree says of a shared line** is `dtb_line_of`: unnamed, edge, level, or disputed, when two nodes differ or one says what
-no shared line can be. **An `interrupt-map` is walked row by row** (`line_map_next`), each as long as the bridge's node and the
+**What the whole tree says of a shared line** is `dtb_line_of`: unnamed, edge, level, disputed, when two nodes differ or one says what
+no shared line can be, or unreadable, when nobody names it that can be read and there is a list that cannot. The nodes that are on are
+asked first, and those that are off when none of these has the line: it is wired as the device that is off says, for whoever turns that
+one on. **A node's own interrupts** (`own_line_next`) are its `interrupts-extended`, where each entry names its controller and an empty
+place is a handle of 0 alone, or else its `interrupts`. A bridge without an `interrupt-map-mask` compares every bit. These are Linux's
+rules; until the second review (2026-12-28) such a map, the entries behind an empty place and a device that was off were passed over in silence. **An `interrupt-map` is walked row by row** (`line_map_next`), each as long as the bridge's node and the
 row's own controller say. The two questions about PCI's lines use it too; until 2026-12-28 the length of a row was guessed from the first
 handle that came again, and three cells were taken for every controller. **The PCI host's windows** (`pci_window`) go through the same way up as
 a `reg` (`seen_by_cpu`), with the width of the host's parent, and one that the devices behind the bridge see at another address
@@ -152,11 +156,10 @@ than the CPU is refused, for the kernel writes the CPU's address into a BAR.
 
 **A device's interrupt** (`dtb_node_spi`, 2026-12-28) is asked of the node that its registers are
 from, since the next node of its kind is another device: until then the clock's line could come
-from a second chip (found by Astra). The answer is the first entry of `interrupts`, when its
+from a second chip (found by Astra). The answer is the first of the node's own interrupts, when its
 controller is the one that the kernel drives (`gic_node`): up the tree, by `interrupt-parent`
 where a node has one, to the first with `#interrupt-cells`. Everything that is not a plain shared
-line is refused and nothing is written: an `interrupts-extended` beside it, which would count
-instead and is not read here, a length that is no whole number of entries, flags that are anything
+line is refused and nothing is written: a length that is no whole number of entries, flags that are anything
 but the rising edge or the high level alone, a fourth cell that is not zero, a phandle that two
 nodes have. What else the flags and the fourth cell can hold names the CPUs of a private interrupt. `dtb_timer_ppi` reads the
 virtual timer's private interrupt by the same rules. The console and the clock
@@ -358,8 +361,10 @@ by hand in `tools/host-tests/dtb`, the uConsole with a Compute Module 4 and QEMU
 these and for the random trees, 13,292 registers up to eight buses deep, the reader
 must agree with a model in Python that shares no formula with it: it cuts a tuple
 where a window begins or ends and asks who holds each piece. Fifty trees with a lie
-in them must be refused for the reason that is meant. `--mutants` plants 153 faults,
-all seen, and has `dtc` vouch for the blobs. Asked about the uConsole, the reader of
+in them must be refused for the reason that is meant. Three hundred more random trees are of controllers,
+devices and bridges, and what they say of their lines is written down as they are made: that has to be what
+the model reads in them, and what the reader says (the second reviewer's idea). `--mutants` plants 194 faults,
+and has `dtc` vouch for the blobs. Asked about the uConsole, the reader of
 main at 71324a138 finds one bank of 0x3b40000000000000 bytes, no console, and an
 interrupt controller at an address that does not exist.
 

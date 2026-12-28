@@ -52,10 +52,16 @@ void gic_msi_init(gic_irq_handler_t handler, gic_msi_fault_handler_t fault_handl
         if (first < GIC_SPI_MIN || !count || first > gic_max_intid() ||
             count > gic_max_intid() + 1u - first) continue;
         bool usable = handler != NULL && frame_count < MSI_FRAMES;
-        for (u32 id = first; id < first + count; id++) {
+        for (u32 id = first; usable && id < first + count; id++) {
+            // A line that a device has is its driver's, whether or not one has come for it. Of a list
+            // that cannot be read nothing is known, and the frame itself says that this line is its own.
+            const enum dtb_line line = dtb_line_of(gic_node(), id);
             bool level;
-            if (reserved[id] || kobj_irq_intid_claimed(id) || dtb_pci_intid_is_level(id, &level))
-                usable = false;
+            if (!reserved[id] && !kobj_irq_intid_claimed(id) && !dtb_pci_intid_is_level(id, &level) &&
+                (line == DTB_LINE_UNNAMED || line == DTB_LINE_UNREADABLE)) continue;
+            usable = false;
+            uart_puts("gic-msi: no messages from the frame of the lines from "); uart_putdec(first);
+            uart_puts(" on: line "); uart_putdec(id); uart_puts(" is somebody else's\n");
         }
         // Even unsupported/conflicting frames must deny raw claims. Do not
         // overwrite a live wired/kernel handler when firmware ranges conflict.

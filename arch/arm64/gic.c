@@ -57,6 +57,7 @@
 #include "mmio.h"
 #include "timer.h"
 #include "uart.h"
+#include <thylacine/spinlock.h>
 
 #include <stdint.h>
 #include <thylacine/dtb.h>
@@ -876,6 +877,19 @@ bool gic_enable_irq(u32 intid) {
     return true;
 }
 
+// Sixteen lines have one register, and two CPUs may set two of them at once: drivers claim theirs
+// under no lock in common, and PCI's come by another way. A leaf.
+static spin_lock_t g_trigger_lock = SPIN_LOCK_INIT;
+
+static void spi_set_trigger(u32 intid, u32 how) {
+    const u32 reg = GICD_ICFGR(intid / 16), at = (intid % 16) * 2;
+    const irq_state_t s = spin_lock_irqsave(&g_trigger_lock);
+    // v2 goes through the draining accessors like every other v2 GIC access.
+    if (g_version == GIC_VERSION_V2) v2_w32(g_dist_base, reg, (v2_r32(g_dist_base, reg) & ~(3u << at)) | how << at);
+    else mmio_w32(g_dist_base, reg, (mmio_r32(g_dist_base, reg) & ~(3u << at)) | how << at);
+    spin_unlock_irqrestore(&g_trigger_lock, s);
+}
+
 void gic_set_spi_edge_triggered(u32 intid) {
     // P4-Ic5b2: configure a specific SPI to be edge-triggered (rising
     // edge). GIC init defaults all SPIs to level-triggered (ICFGR = 0,
@@ -928,18 +942,7 @@ void gic_set_spi_edge_triggered(u32 intid) {
     _Static_assert((0x0u & 0x1u) == 0,
                    "ICFGR level encoding 0b00 must keep SBZ bit clear");
 
-    u32 reg     = GICD_ICFGR(intid / 16);
-    u32 bit_off = (intid % 16) * 2;
-    u32 mask    = 0x3u << bit_off;
-    u32 val     = 0x2u << bit_off;  // 0b10 = edge-triggered
-    // v2 goes through the draining accessors like every other v2 GIC access.
-    if (g_version == GIC_VERSION_V2) {
-        u32 cur = v2_r32(g_dist_base, reg);
-        v2_w32(g_dist_base, reg, (cur & ~mask) | val);
-    } else {
-        u32 cur = mmio_r32(g_dist_base, reg);
-        mmio_w32(g_dist_base, reg, (cur & ~mask) | val);
-    }
+    spi_set_trigger(intid, 0x2u);   // 0b10 = edge-triggered
 
     // R12-gic-edge audit close (F200 P2): ensure the ICFGR write has
     // been observed by the GIC distributor's internal state BEFORE any
@@ -977,17 +980,7 @@ void gic_set_spi_level_triggered(u32 intid) {
     _Static_assert((0x0u & 0x1u) == 0,
                    "ICFGR level encoding 0b00 must keep SBZ bit clear");
 
-    u32 reg     = GICD_ICFGR(intid / 16);
-    u32 bit_off = (intid % 16) * 2;
-    u32 mask    = 0x3u << bit_off;
-    u32 val     = 0x0u << bit_off;  // 0b00 = level-triggered
-    if (g_version == GIC_VERSION_V2) {
-        u32 cur = v2_r32(g_dist_base, reg);
-        v2_w32(g_dist_base, reg, (cur & ~mask) | val);
-    } else {
-        u32 cur = mmio_r32(g_dist_base, reg);
-        mmio_w32(g_dist_base, reg, (cur & ~mask) | val);
-    }
+    spi_set_trigger(intid, 0x0u);   // 0b00 = level-triggered
     __asm__ __volatile__("dsb sy" ::: "memory");
 }
 
@@ -995,7 +988,9 @@ void gic_set_spi_level_triggered(u32 intid) {
 bool gic_spi_is_level(u32 intid) {
     const u32 reg = GICD_ICFGR(intid / 16);
     const u32 all = g_version == GIC_VERSION_V2 ? v2_r32(g_dist_base, reg) : mmio_r32(g_dist_base, reg);
-    return (all >> ((intid % 16) * 2) & 3u) == 0;
+    // The upper bit of the two alone says it. A GIC-400 has the lower one at 1 and lets nobody change
+    // it (ARM DDI 0471B, table 3-2), whichever way the line is set.
+    return (all >> ((intid % 16) * 2) & 2u) == 0;
 }
 #endif
 

@@ -189,6 +189,11 @@ def two_clocks(t: list[tuple]) -> None:
          ("interrupts", struct.pack(">3I", 0, 2, 4)))
 
 
+def console_without_a_line(t: list[tuple]) -> None:
+    prop(t, UART, "interrupts", None)
+    node(t, "", "two-minds", ("interrupts", struct.pack(">6I", 0, 200, 1, 0, 200, 4)))
+
+
 def frames(*areas: int):
     """What the interrupt controller's node says of its registers."""
     return lambda t: prop(t, GIC, "reg", cells(*areas))
@@ -269,6 +274,7 @@ def board(t: list[tuple]) -> None:
 
 
 UNPLACED = "EXTINCTION: gic_init: the device tree does not place all of the interrupt controller's registers"
+FOREIGN = "EXTINCTION: redist_init_cpu: the redistributor at this CPU's place is not its own"
 UNFIT = re.compile("EXTINCTION: gic_init: the GICv[23] distributor's registers cannot be used")
 # A Raspberry Pi 4 takes its strong random bytes from here alone.
 GENERATOR = "  random: BCM2711 generator reseed "
@@ -294,8 +300,9 @@ CASES = {
                             "  cons:  no input: there is no console", WENT]),
     "console_over_memory": Case(lambda t: prop(t, UART, "reg", cells(0x60000000, 0x1000)), silent=True,
                                 says=[NO_CONSOLE.format("its registers lie over memory"), WENT]),
-    # A console that prints and cannot receive, and a machine that does not know the time.
-    "console_without_a_line": Case(lambda t: prop(t, UART, "interrupts", None),
+    # A console that prints and cannot receive, and a machine that does not know the time. The first has
+    # a line besides that is an edge and a level, for the kernel's own tests to ask for.
+    "console_without_a_line": Case(console_without_a_line,
                                    says=["  cons:  no input: the console has no interrupt that we can take", WENT]),
     "console_on_a_private_line": Case(lambda t: prop(t, UART, "interrupts", struct.pack(">3I", 1, 1, 4)),
                                       says=["  cons:  no input: the console has no interrupt that we can take", WENT]),
@@ -315,12 +322,16 @@ CASES = {
     "one_frame_alone": Case(frames(0x8000000, 0x10000), says=[UNPLACED]),
     "a_frame_too_short": Case(frames(0x8000000, 4, 0x80A0000, 0xF60000), says=[UNFIT]),
     "a_frame_at_an_odd_place": Case(frames(0x8000200, 0x10000, 0x80A0000, 0xF60000), says=[UNFIT]),
-    "a_frame_of_another_cpu": Case(frames(0x8000000, 0x10000, 0x80C0000, 0xF40000), says=["EXTINCTION: redist_init_cpu: the redistributor at this CPU's place is not its own"]),
+    "a_frame_of_another_cpu": Case(frames(0x8000000, 0x10000, 0x80C0000, 0xF40000), says=[FOREIGN]),
+    # Of a GICv4 each has two frames more, so that the second CPU's lie where the third's are looked for.
+    "frames_of_a_gicv4": Case(gic=4, el2=True, says=[FOREIGN]),
     # Interrupts that come as messages. Their lines are never the kernel's own, and their
     # controllers are out of a driver's reach though the tree says less of them than it has to.
     "gicv2": Case(gic=2, says=["  gic:  v2 dist PA=0x0000000008000000", "gic-msi: v2m first=80 count=64", "  cons:  UART RX live (INTID 33)",
                                "  clock: compared with the clock chip once a minute (its alarm is INTID 34)", ALL_FOUR, WENT]),
     "messages_on_the_consoles_line": Case(lines_of_messages(33, 1), gic=2, says=["  cons:  UART RX live (INTID 33)", WENT], never=["gic-msi: v2m"]),
+    "messages_on_a_devices_lines": Case(lines_of_messages(48, 64), gic=2, says=["gic-msi: no messages from the frame of the lines from 48 on: line 48 is somebody else's", WENT],
+                                        never=["gic-msi: v2m"]),
     "messages_on_the_clocks_line": Case(lines_of_messages(34, 1), gic=2, says=["  clock: compared with the clock chip once a minute (its alarm is INTID 34)", WENT],
                                         never=["gic-msi: v2m"]),
     "its_says_too_little": Case(lambda t: prop(t, ITS, "#msi-cells", None), says=["  kobj_mmio: reserved kernel range arm,gic-v3-its PA=0x0000000008080000 ", WENT]),
@@ -468,7 +479,7 @@ def dumped(work: pathlib.Path, gic: int) -> bytes:
     """The tree that QEMU makes for this guest."""
     work.mkdir()
     with tempfile.TemporaryDirectory() as sockets:
-        guest(work, pathlib.Path(sockets), "-machine", f"dumpdtb={work / 'tree'}", gic=gic).wait(60)
+        guest(work, pathlib.Path(sockets), "-machine", f"dumpdtb={work / 'tree'}", gic=gic, el2=gic == 4).wait(60)    # which QEMU has with EL2 alone
     if not (work / "tree").is_file():
         sys.exit(f"FAIL: QEMU wrote no tree\n{(work / 'qemu').read_text(errors='replace')[-2000:]}")
     return (work / "tree").read_bytes()

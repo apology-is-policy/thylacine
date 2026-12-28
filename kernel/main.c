@@ -704,7 +704,7 @@ void boot_main(void) {
 
     // P4-H: VirtIO PCIe enumeration. Probes the DTB-described PCIe
     // ECAM (pci-host-ecam-generic), maps bus 0's config space via
-    // mmu_map_mmio, walks (dev, fn) on bus 0, and records every
+    // kobj_mmio_map_kernel, walks (dev, fn) on bus 0, and records every
     // VirtIO PCI device (vendor 0x1AF4 + device IDs 0x1000..0x107F).
     // Silent skip when no PCIe root is present in DTB.
     virtio_pci_init();
@@ -757,6 +757,8 @@ void boot_main(void) {
     struct dtb_cpu second;
     if (dtb_cpu(1, &second) && second.start == DTB_CPU_SPIN) {
         uart_puts(" secondaries via spin tables");
+    } else if (!psci_is_ready()) {
+        uart_puts(" secondaries");
     } else {
         dtb_psci_method_t m = dtb_psci_method();
         uart_puts(" secondaries via PSCI ");

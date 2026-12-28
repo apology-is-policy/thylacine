@@ -223,13 +223,15 @@ bool dtb_node_clock(u32 node, u32 *provider, u32 *which);
 // Ask it of the node that the registers are from: the next one of its kind is another device.
 bool dtb_node_spi(u32 node, u32 gic, u32 *out_intid, bool *out_level);
 
-// What the whole tree says of a shared line of the GIC `gic`: every node that is on, by its
-// `interrupts` or its `interrupts-extended`, and every row of an `interrupt-map`.
+// What the whole tree says of a shared line of the GIC `gic`: every node, by its `interrupts` or
+// its `interrupts-extended`, and every row of an `interrupt-map`. The nodes that are off are
+// asked when none that is on names it.
 enum dtb_line {
-    DTB_LINE_UNNAMED,   // nobody that can be read names it
+    DTB_LINE_UNNAMED,   // nobody names it
     DTB_LINE_EDGE,
     DTB_LINE_LEVEL,
     DTB_LINE_DISPUTED,  // two say otherwise, or one says what no shared line can be
+    DTB_LINE_UNREADABLE, // nobody names it that can be read, and there is one that cannot
 };
 enum dtb_line dtb_line_of(u32 gic, u32 intid);
 

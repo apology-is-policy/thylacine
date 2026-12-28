@@ -21,6 +21,7 @@
 #include <thylacine/pci_irq.h>
 #include <thylacine/dtb.h>                   // F-A1: dtb_line_of
 #include <thylacine/allowance.h>             // hw_create_fault_take_for_test
+#include <thylacine/cons.h>
 #include <thylacine/errno.h>
 #include <thylacine/extinction.h>
 #include <thylacine/irqfwd.h>
@@ -130,8 +131,9 @@ void irqfwd_init(void) {
     uart_puts("\n");
 }
 
+// Before the MSI frames are looked at, which leave a claimed line alone.
 bool irqfwd_reserve(u32 intid) {
-    return !gic_msi_reserved(intid) && intid_try_claim(intid) == 0;
+    return intid_try_claim(intid) == 0;
 }
 
 // =============================================================================
@@ -204,6 +206,20 @@ static struct KObj_IRQ *irq_refuse(int *err, int e) {
     return NULL;
 }
 
+// Once for each line, however often somebody asks for it.
+static void say_of_line(u32 intid, const char *what) {
+    static u32 said[(GIC_NUM_INTIDS + 31u) / 32u];
+    const u32 bit = 1u << (intid % 32u);
+    if (intid >= GIC_NUM_INTIDS || (__atomic_fetch_or(&said[intid / 32u], bit, __ATOMIC_RELAXED) & bit)) return;
+    u8 bytes[128];
+    struct cons_diag_line l;
+    cons_diag_line_init(&l, bytes, sizeof bytes);
+    cons_diag_line_puts(&l, "irqfwd: line ");
+    cons_diag_line_putdec(&l, intid);
+    cons_diag_line_puts(&l, what);
+    (void)cons_diag_line_emit_serial(&l);
+}
+
 struct KObj_IRQ *kobj_irq_create(u32 intid, int *err) {
     // A routed PCI line belongs to its function-scoped domain even before
     // the first endpoint is created. Numeric routing hints grant no authority.
@@ -213,7 +229,11 @@ struct KObj_IRQ *kobj_irq_create(u32 intid, int *err) {
     // Of what the tree says of the line one half would be wrong, and a line set wrongly is lost
     // sooner or later.
     const enum dtb_line line = dtb_line_of(gic_node(), intid);
-    if (line == DTB_LINE_DISPUTED) return irq_refuse(err, -T_E_INVAL);
+    if (line == DTB_LINE_DISPUTED || line == DTB_LINE_UNREADABLE) {
+        say_of_line(intid, line == DTB_LINE_DISPUTED ? " is refused: the device tree contradicts itself about it\n"
+                                                     : " is refused: the device tree has a list of interrupts that cannot be read, and names it nowhere else\n");
+        return irq_refuse(err, -T_E_INVAL);
+    }
     // P4-Ib: claim the INTID before allocating. Pins
     // specs/handles.tla::HwResourceExclusive — two callers asking for
     // the same INTID can't both succeed.
@@ -258,6 +278,7 @@ struct KObj_IRQ *kobj_irq_create(u32 intid, int *err) {
             gic_set_spi_level_triggered(intid);
         } else {
             gic_set_spi_edge_triggered(intid);
+            if (line == DTB_LINE_UNNAMED) say_of_line(intid, " is named by nobody in the device tree: taken for an edge\n");
         }
     }
 

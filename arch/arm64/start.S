@@ -130,6 +130,7 @@ _real_start:
 //   3 it was entered at EL3
 //   4 this CPU's EL2 is that of a hypervisor's host for good (HCR_EL2.E2H reads as one)
 //   5 something trapped to EL2 after we had left it; ESR_EL2 is in the upper half
+//   6 the firmware does not let us turn off what a Cortex-A72 fetches ahead, and did not itself
 .Lboot_stop:
     adr     x1, _boot_stop
     str     x3, [x1]
@@ -229,9 +230,10 @@ drop_to_el1:
     // Erratum 859971 of the Cortex-A72, r0p0 to r0p3: it may fetch the first 64 bytes of a
     // page that is not executable when an executable one lies right before it. A program
     // chooses where its registers of a device are mapped. The cure is Arm's: bit 32 of
-    // CPUACTLR_EL1, no prefetch of instructions. Trusted Firmware sets it itself and lets nobody
-    // else write there; the stub of the Raspberry Pi leaves it to us. At EL1 it is the
-    // hypervisor's.
+    // CPUACTLR_EL1, no prefetch of instructions. A Trusted Firmware that is built with the
+    // workaround sets it itself; the stub of the Raspberry Pi leaves it to us. At EL1 it is the
+    // hypervisor's. A firmware that does neither ends the CPU at the write, so the number of
+    // that is there before.
     mrs     x1, midr_el1
     lsr     x2, x1, #4
     movz    x3, #0xfd08                     // 0x410fd08: Arm, r0, A72
@@ -244,8 +246,13 @@ drop_to_el1:
     mrs     x1, S3_1_C15_C2_0               // CPUACTLR_EL1
     tbnz    x1, #32, 5f
     orr     x1, x1, #(1 << 32)
+    adr     x2, _boot_stop
+    mov     x3, #6
+    str     x3, [x2]
+    dsb     sy
     msr     S3_1_C15_C2_0, x1
     isb
+    str     xzr, [x2]
 5:
     // EL1's own control, before EL1 is there.
     sctlr_mmu_off x1

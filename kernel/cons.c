@@ -636,29 +636,40 @@ void cons_tx_drain_from_irq(void) {
 // For a console that no interrupt reaches: what one would do, by the clock. The direct path, which
 // waits at the wire byte for byte and under its caller's locks, is the boot's alone. An AUX UART's
 // 8 places make 4000 characters a second of it.
-#define CONS_TX_POLL_NS      (2ull * 1000ull * 1000ull)
-#define CONS_TX_POLL_REST_NS (20ull * 1000ull * 1000ull)
-static struct Rendez g_cons_tx_poll = RENDEZ_INIT;
+#define CONS_TX_POLL_NS (2ull * 1000ull * 1000ull)
+static struct Rendez g_cons_tx_poll      = RENDEZ_INIT;     // the ring is empty
+static struct Rendez g_cons_tx_poll_tick = RENDEZ_INIT;     // something stays in it, and nobody ends this one early
+static bool g_cons_tx_polled;
 
 static int cons_tx_never(void *arg) {
     (void)arg;
     return 0;
 }
 
+static int cons_tx_not_empty(void *arg) {
+    (void)arg;
+    return tx_count_load() != 0u;
+}
+
 #ifdef KERNEL_TESTS
-static bool g_cons_tx_polled;
 bool cons_test_tx_polled(void) { return __atomic_load_n(&g_cons_tx_polled, __ATOMIC_RELAXED); }
 #endif
 
+// An empty ring needs no clock. The ring's lock, which the first drain takes, is what makes a
+// byte that somebody leaves before that seen here, and the flag seen by whoever leaves one later.
 void cons_tx_poll_main(void) {
-#ifdef KERNEL_TESTS
     __atomic_store_n(&g_cons_tx_polled, true, __ATOMIC_RELAXED);
-#endif
     for (;;) {
         cons_tx_drain_from_irq();
-        (void)tsleep(&g_cons_tx_poll, cons_tx_never, NULL,
-                     timer_now_ns() + (tx_count_load() ? CONS_TX_POLL_NS : CONS_TX_POLL_REST_NS));
+        if (tx_count_load() != 0u) (void)tsleep(&g_cons_tx_poll_tick, cons_tx_never, NULL, timer_now_ns() + CONS_TX_POLL_NS);
+        else (void)tsleep(&g_cons_tx_poll, cons_tx_not_empty, NULL, 0);
     }
+}
+
+// By everybody who has sent what the wire took and may have left bytes behind, with the ring's lock
+// given back. Where there is an interrupt it was turned on for them.
+static void cons_tx_poll_wake(void) {
+    if (__atomic_load_n(&g_cons_tx_polled, __ATOMIC_RELAXED) && tx_count_load() != 0u) wakeup(&g_cons_tx_poll);
 }
 
 // Arm the ring. Until this runs (pre-GIC boot), every byte takes the
@@ -800,8 +811,10 @@ static bool cons_tx_drain_until(bool (*reached)(void *), void *arg) {
         const bool unread = g_cons_tx.unread;
         spin_unlock_irqrestore(&g_cons_tx.lock, s);
         if (gone != before) wakeup(&g_cons_tx_room);   // as cons_tx_drain_from_irq does
-        if (done) return true;
-        if (over || unread) return false;
+        if (done || over || unread) {
+            cons_tx_poll_wake();
+            return done;
+        }
         (void)uart_tx_drain_sync();          // FIFO full -> wait it out, then drain more
         sched_loop_offer(SCHED_LOOP_STRIDE - 1u);
     }
@@ -886,6 +899,7 @@ static void cons_tx_kick(void) {
     irq_state_t s = spin_lock_irqsave(&g_cons_tx.lock);
     if (g_cons_tx.armed) cons_tx_drain_locked();
     spin_unlock_irqrestore(&g_cons_tx.lock, s);
+    cons_tx_poll_wake();
 }
 
 static void cons_tx_count_drop(void) {

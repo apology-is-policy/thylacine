@@ -138,10 +138,12 @@ void cons_tx_drain_from_irq(void);
 
 // Arm the ring. Until this runs, every byte takes the direct bounded
 // uart_putc, so early-boot prints do not need it.
-// boot_main calls it after gic_attach + gic_enable_irq for the UART SPI.
+// boot_main calls it when the console has its interrupt, or is about to have the
+// thread below in its place.
 void cons_tx_arm(void);
 
-// The kthread that drains the ring of a console without an interrupt.
+// The kthread that drains the ring of a console without an interrupt. While the ring
+// is empty it sleeps without a deadline.
 void cons_tx_poll_main(void);
 
 // The extinction winner's claim of the TX ring (cons.c has the full rationale).

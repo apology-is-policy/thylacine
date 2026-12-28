@@ -19,6 +19,10 @@
 // Synthetic tests select an unclaimed, non-firmware, non-MSI SPI.
 #include <thylacine/dtb.h>
 #include "../../arch/arm64/gic_msi.h"
+#include "../../arch/arm64/mmio.h"
+#include <thylacine/errno.h>
+#include <thylacine/mmio_handle.h>
+#include <thylacine/poll.h>
 static bool irq_test_name(const char *a, const char *b) {
     while (*a && *a == *b) { a++; b++; }
     return *a == *b;
@@ -296,6 +300,105 @@ void test_irqfwd_line_as_the_tree_says(void) {
     TEST_ASSERT(seen[1] != 0, "no line of the device tree's is a level, or none can be taken");
     TEST_ASSERT(own != 0, "neither the console nor the clock chip has a line");
     TEST_EXPECT_EQ(wrong, 0u, "a line is otherwise than the device tree says");
+}
+
+// Nobody gets a line of which the tree says two things, or nothing that can be read. A sound tree has
+// none, and the board that has (tools/board-boots.py) shows by what the console says that this was asked.
+void test_irqfwd_refuses_what_the_tree_leaves_open(void) {
+    u32 taken = 0, otherwise = 0;
+    for (u32 id = GIC_SPI_MIN; id <= gic_max_intid(); id++) {
+        const enum dtb_line line = dtb_line_of(gic_node(), id);
+        if ((line != DTB_LINE_DISPUTED && line != DTB_LINE_UNREADABLE) || gic_msi_reserved(id) || kobj_irq_intid_claimed(id)) continue;
+        int err = 0;
+        struct KObj_IRQ *const k = kobj_irq_create(id, &err);
+        if (k) kobj_irq_destroy(k);
+        taken += k != NULL;
+        otherwise += err != -T_E_INVAL || kobj_irq_intid_claimed(id);
+    }
+    TEST_EXPECT_EQ(taken, 0u, "a line that the device tree leaves open was given out");
+    TEST_EXPECT_EQ(otherwise, 0u, "it is refused for another reason, or stays claimed");
+}
+
+// A device that asks until it is told, on its own line: an input of a PL061 whose interrupt is on for
+// the level that it has. QEMU's virt has one, and its driver comes after this suite.
+#define PL061_BIT 1u                    // its first input; the power button is another
+#define PL061_DATA (PL061_BIT * 4u)     // the bits of the address are the bits that are read
+#define PL061_DIR 0x400u
+#define PL061_IS  0x404u                // 1: an interrupt by the level
+#define PL061_IEV 0x40cu                // 1: by the high one
+#define PL061_IE  0x410u
+#define PL061_IC  0x41cu
+
+static void rest(u64 ns) {
+    const u64 since = timer_now_ns();
+    while (timer_now_ns() - since < ns) busy_spin_loops(10);
+}
+
+void test_irqfwd_device_that_goes_on_asking(void) {
+    static volatile u8 *at;             // nothing gives such a mapping back
+    u32 node, intid;
+    u64 pa, size;
+    bool level;
+    const bool there = dtb_first_enabled("arm,pl061", &node) && dtb_node_spi(node, gic_node(), &intid, &level) &&
+                       dtb_node_reg(node, 0, &pa, &size) == DTB_REG_OK && size >= 0x1000u;
+    if (!test_board_has(there, "a PL061")) return;
+    if (!at) at = kobj_mmio_map_kernel(pa, 0x1000);
+    TEST_ASSERT(at != NULL, "its registers");
+    struct KObj_IRQ *const k = kobj_irq_create(intid, NULL);
+    TEST_ASSERT(k != NULL, "its line");
+    const bool by_level = level && k->level;
+
+    const u32 dir = io_read32(at + PL061_DIR), is = io_read32(at + PL061_IS), iev = io_read32(at + PL061_IEV), ie = io_read32(at + PL061_IE);
+    io_write32(at + PL061_IE, ie & ~PL061_BIT);
+    io_write32(at + PL061_DIR, dir & ~PL061_BIT);
+    io_write32(at + PL061_IEV, (iev & ~PL061_BIT) | (io_read32(at + PL061_DATA) ? PL061_BIT : 0u));
+    io_write32(at + PL061_IS, is | PL061_BIT);
+    struct Rendez r;
+    struct poll_waiter pw;
+    rendez_init(&r);
+    poll_waiter_init(&pw, &r);
+    const u64 before = kobj_irq_total_fires();
+
+    // It asks. One fire, however long nobody tells it.
+    io_write32(at + PL061_IE, ie | PL061_BIT);
+    const u32 first = kobj_irq_wait_timed(k, 2000000000ull);
+    rest(2000000ull);
+    const u64 once = kobj_irq_total_fires() - before;
+
+    // A look before it is told costs one more, and that one is for the hook which the look left behind.
+    const short now = kobj_irq_poll(k, POLLIN, &pw);
+    const u64 since = timer_now_ns();
+    while (!__atomic_load_n(&pw.ready, __ATOMIC_ACQUIRE) && timer_now_ns() - since < 2000000000ull) busy_spin_loops(10);
+    const bool woken = pw.ready;
+    rest(2000000ull);
+    const u64 twice = kobj_irq_total_fires() - before;
+    const short then = kobj_irq_poll(k, POLLIN, NULL);
+    poll_waiter_list_unregister(&pw);
+    const u32 second = kobj_irq_wait_timed(k, 2000000ull);
+
+    // Told, and the write has come there, before the next look: quiet.
+    io_write32(at + PL061_IE, ie & ~PL061_BIT);
+    (void)io_read32(at + PL061_IE);
+    const u32 none = kobj_irq_wait_timed(k, 5000000ull);
+    const u64 last = kobj_irq_total_fires() - before;
+
+    io_write32(at + PL061_IS, is);
+    io_write32(at + PL061_IEV, iev);
+    io_write32(at + PL061_DIR, dir);
+    io_write32(at + PL061_IC, PL061_BIT);
+    io_write32(at + PL061_IE, ie);
+    kobj_irq_destroy(k);
+
+    TEST_ASSERT(by_level, "premise: its line is a level");
+    TEST_EXPECT_EQ(first, 1u, "it asked, and the WAIT has no fire of it");
+    TEST_EXPECT_EQ(once, 1ull, "a line that nobody has let through again fired again");
+    TEST_EXPECT_EQ((s64)now, 0, "the poll found a count that the WAIT had taken");
+    TEST_ASSERT(woken, "the poll that let the line through was not woken by it");
+    TEST_EXPECT_EQ(twice, 2ull, "one look is not one fire");
+    TEST_EXPECT_EQ((s64)then, (s64)POLLIN, "the second poll does not see it");
+    TEST_EXPECT_EQ(second, 1u, "the second fire is not one count");
+    TEST_EXPECT_EQ(none, 0u, "it was told before the look, and fired");
+    TEST_EXPECT_EQ(last, 2ull, "a fire came of nothing");
 }
 
 // F-A1 (C): the timed wait bounds a no-IRQ wait instead of blocking forever.

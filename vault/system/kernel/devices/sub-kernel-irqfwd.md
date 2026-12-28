@@ -40,11 +40,20 @@ The timer's interrupt that `irqfwd_init` reserves is `timer_intid()` since 2026-
 `kobj_irq_poll` is the KOBJ_IRQ arm of `poll`: POLLIN while a WAIT would return at once. It takes no
 count and asks for `RIGHT_SIGNAL`, as WAIT does (`poll_scan_one`). A level line that fired stays masked
 until somebody looks for the next one and finds nothing counted, a WAIT or a poll (`irq_open_locked`,
-since 2026-12-28). So a driver may poll, WAIT and acknowledge the device in any order, and no fire is
-lost or comes twice for one cause. Before, only a WAIT opened the line, and it did so over a count as
+since 2026-12-28). **The driver acknowledges the device before the next look that finds nothing counted,
+WAIT or poll.** No fire is lost in any order, but each look before the acknowledgement costs one more for the same
+cause, and a thread that goes on looking, in the interactive band, keeps the one that would acknowledge from
+its CPU. (The header said "in any order" and the library "a poll re-enables nothing" until the second review,
+2026-12-28.) Before, only a WAIT opened the line, and it did so over a count as
 well: a driver that polled lost a fire that came between that and the WAIT's taking of the count, and
-one that fired just before a WAIT fired again. An exhaustive model of the four orders says so (Astra
-found the second; no line of a device was a level here until 2026-12-28).
+one that fired just before a WAIT fired again. An exhaustive model of six orders says so (Astra
+found the second). The first device under this rule is the PL061 of QEMU's `virt`, the power button's, a level
+since the whole tree is asked: `irqfwd.device_that_goes_on_asking` has it ask through a WAIT and two polls,
+and its driver acknowledges and reads back before each WAIT.
+
+**One line, one driver.** On a BCM2711 the SD host and the WiFi's SDIO host share a level line, INTID 158, and the second
+claim is refused (EBUSY). A device that asks without a driver keeps the other's line up, which then fires at each
+look. What is planned is in docs/BOARD-MEMORY-DESIGN.md, section 21.
 
 `kobj_irq_wake` is the one way to wake what waits on the object: its one WAIT (`rendez`) and its one
 poll call (`poll_list`). The dispatch calls it in the interrupt handler, while its pin
@@ -123,10 +132,11 @@ an implementation's real line count are undefined. The architectural bound
 remains underneath.
 
 **The trigger is what the device tree says of the line** (`dtb_line_of`, [[sub-kernel-dtb]]; the whole tree since 2026-12-28). Every
-node that is on is asked, by its `interrupts`, its `interrupts-extended` or a bridge's map. Until then only the PCI host's map was, and a
+node is asked, by its `interrupts`, its `interrupts-extended` or a bridge's map, those that are off when no other has the line. Until then only the PCI host's map was, and a
 line that it did not name was set as an edge: on a BCM2711 every shared line is a level, and a level set as an edge loses an
 interrupt that comes while the line is still up, and its driver sleeps for good. A line that two nodes name differently is refused (`EINVAL`),
-and one that nobody names is an edge. The controller is told either way, so a number reused after another object's teardown never
+and so is one that nobody names in a tree with a list that cannot be read; one that nobody names in a sound tree is an edge. Each of these
+is said on the console, once for each line. The controller is told either way, so a number reused after another object's teardown never
 inherits its trigger. Lines below 32 are left alone: their trigger is fixed by the architecture (inter-processor interrupts are always
 edge, the timer is a level) and no program can have one.
 

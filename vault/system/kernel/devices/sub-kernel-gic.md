@@ -396,6 +396,11 @@ the lending layer sets the trigger explicitly both ways) and `gic_intid_enabled`
 (the read-only ISENABLER/redistributor query that lets a test observe the level
 mask+ack). Both are consumed by [[sub-kernel-irqfwd]].
 
+Sixteen lines share a trigger register, so both settings go through `spi_set_trigger`, which holds a leaf lock over the
+read and the write (`g_trigger_lock`, 2026-12-28): two drivers' claims on two CPUs undid one another before, which round R12
+had put off while bring-up was one after the other. `gic.two_cpus_set_two_lines` asks it. The read back of the tests looks at the
+upper bit of the two alone, for a GIC-400 has the lower one at 1 whatever is set.
+
 ## MSI backend boundary
 
 `gic_send_ipi` opens with `DSB ISHST`: what the sender stored is visible before the
