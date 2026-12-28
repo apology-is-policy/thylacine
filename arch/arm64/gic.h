@@ -87,6 +87,9 @@ typedef enum {
 // Idempotent only in the trivial "do not call twice" sense.
 bool gic_init(void);
 
+// The device tree's node of the controller that gic_init took; DTB_NODE_NONE before.
+u32 gic_node(void);
+
 // Reports the detected version. GIC_VERSION_NONE before gic_init runs.
 gic_version_t gic_version(void);
 

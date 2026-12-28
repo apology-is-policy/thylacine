@@ -61,6 +61,7 @@
 #include <stdint.h>
 #include <thylacine/dtb.h>
 #include <thylacine/extinction.h>
+#include <thylacine/mmio_handle.h>    // kobj_mmio_map_kernel
 #include <thylacine/smp.h>     // smp_cpu_count / smp_cpu_idx_self for per-CPU bring-up + IPI range check
 #include <thylacine/types.h>
 #include <thylacine/visibility.h>
@@ -172,6 +173,7 @@ static gic_version_t g_version;
 // vmalloc remap is the durable form.
 static u64 g_dist_base;
 static u64 g_redist_base;
+static u32 g_gic_node = DTB_NODE_NONE;
 static u64 g_dist_pa;          // PA discovered from DTB (banner / debug)
 static u64 g_redist_pa;
 static u32 g_max_intid;        // from GICD_TYPER
@@ -594,14 +596,10 @@ static bool gic_init_v2(const char *compat) {
     g_dist_pa = dbase;
     g_cpu_pa  = cbase;
 
-    void *dist_kva = mmu_map_mmio((paddr_t)dbase, dsize);
-    if (!dist_kva) {
-        extinction("gic_init: mmu_map_mmio(GICv2 dist) returned NULL (vmalloc exhausted?)");
-    }
-    void *cpu_kva = mmu_map_mmio((paddr_t)cbase, csize);
-    if (!cpu_kva) {
-        extinction("gic_init: mmu_map_mmio(GICv2 cpuif) returned NULL (vmalloc exhausted?)");
-    }
+    volatile void *dist_kva = kobj_mmio_map_kernel(dbase, dsize);
+    if (!dist_kva) extinction_with_addr("gic_init: the GICv2 distributor's registers cannot be used", dbase);
+    volatile void *cpu_kva = kobj_mmio_map_kernel(cbase, csize);
+    if (!cpu_kva) extinction_with_addr("gic_init: the GICv2 CPU interface's registers cannot be used", cbase);
     g_dist_base = (u64)(uintptr_t)dist_kva;
     g_cpu_base  = (u64)(uintptr_t)cpu_kva;
 
@@ -614,6 +612,8 @@ static bool gic_init_v2(const char *compat) {
     irq_barrier_cpu_init();
     return true;
 }
+
+u32 gic_node(void) { return g_gic_node; }
 
 bool gic_init(void) {
     // Step 1: detect version from DTB (I-15). Remember the matched compatible
@@ -632,6 +632,8 @@ bool gic_init(void) {
         g_version = GIC_VERSION_NONE;
         extinction("gic_init: no GIC compat in DTB (need arm,gic-v3 or arm,cortex-a15-gic/arm,gic-400)");
     }
+
+    (void)dtb_first_enabled(gic_compat, &g_gic_node);
 
     if (g_version == GIC_VERSION_V2) {
         return gic_init_v2(gic_compat);
@@ -676,14 +678,10 @@ bool gic_init(void) {
         redist_used_size = rsize;     // defensive: never exceed DTB-reported
     }
 
-    void *dist_kva = mmu_map_mmio((paddr_t)dbase, dsize);
-    if (!dist_kva) {
-        extinction("gic_init: mmu_map_mmio(dist) returned NULL (vmalloc exhausted?)");
-    }
-    void *redist_kva = mmu_map_mmio((paddr_t)rbase, redist_used_size);
-    if (!redist_kva) {
-        extinction("gic_init: mmu_map_mmio(redist) returned NULL (vmalloc exhausted?)");
-    }
+    volatile void *dist_kva = kobj_mmio_map_kernel(dbase, dsize);
+    if (!dist_kva) extinction_with_addr("gic_init: the GICv3 distributor's registers cannot be used", dbase);
+    volatile void *redist_kva = kobj_mmio_map_kernel(rbase, redist_used_size);
+    if (!redist_kva) extinction_with_addr("gic_init: the GICv3 redistributors' registers cannot be used", rbase);
     g_dist_base   = (u64)(uintptr_t)dist_kva;
     g_redist_base = (u64)(uintptr_t)redist_kva;
     g_redist_mapped_size = redist_used_size;

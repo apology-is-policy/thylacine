@@ -1,0 +1,32 @@
+{
+"bm_frames_first_alone": [
+"kernel/mmio_handle.c",
+[
+[
+"        const int n = dtb_node_regs(node);\n        for (int i = 0; i < n; i++) {\n            u64 pa, size;\n            if (dtb_node_reg(node, (u32)i, &pa, &size) == DTB_REG_OK) reserve",
+"        const int n = dtb_node_regs(node);\n        for (int i = 0; i < n && i < 1; i++) {\n            u64 pa, size;\n            if (dtb_node_reg(node, (u32)i, &pa, &size) == DTB_REG_OK) reserve"
+]
+],
+"mmio_handle.kernel_holds_every_frame"
+],
+"bm_line_unreserved": [
+"kernel/main.c",
+[
+[
+"    if (!early_console_spi(&intid, &level) || !irqfwd_reserve(intid)) return 0;\n",
+"    if (!early_console_spi(&intid, &level)) return 0;\n"
+]
+],
+"handle_hw.irq_create_answers_each_cause"
+],
+"bm_alarm_anyway": [
+"kernel/clockwatch.c",
+[
+[
+"    if (g_alarm_ours) rtc_alarm_in(seconds);\n",
+"    rtc_alarm_in(seconds);\n"
+]
+],
+"clock.polling_leaves_the_alarm_alone"
+]
+}

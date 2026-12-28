@@ -8,6 +8,7 @@
 //     + clears the INTID claim.
 
 #include "test.h"
+#include "../../arch/arm64/early.h"  // early_console_spi
 #include "../../arch/arm64/exception.h"
 #include <thylacine/allowance.h>    // hw_create_fault_arm_for_test
 #include <thylacine/dma_handle.h>
@@ -270,7 +271,9 @@ void test_handle_hw_irq_create_answers_each_cause(void) {
     s64 held = hwc_call(SYS_IRQ_CREATE, intid, RIGHT_SIGNAL, 0);
     s64 claimed = hwc_call(SYS_IRQ_CREATE, intid, RIGHT_SIGNAL, 0);
     hwc_close(held);
-    s64 kernel_line = hwc_call(SYS_IRQ_CREATE, UART_INTID_PL011, RIGHT_SIGNAL, 0);
+    // The console's own line, when the machine has one.
+    u32 cons_line = 0;
+    s64 kernel_line = early_console_spi(&cons_line, &lvl) ? hwc_call(SYS_IRQ_CREATE, cons_line, RIGHT_SIGNAL, 0) : 0;
     s64 msi_pool = hwc_call(SYS_IRQ_CREATE, GIC_LPI_MIN, RIGHT_SIGNAL, 0);
     s64 pci_line = routed ? hwc_call(SYS_IRQ_CREATE, routed, RIGHT_SIGNAL, 0) : 0;
     s64 ppi = hwc_call(SYS_IRQ_CREATE, TIMER_INTID_EL1_VIRT, RIGHT_SIGNAL, 0);
@@ -285,7 +288,7 @@ void test_handle_hw_irq_create_answers_each_cause(void) {
 
     TEST_ASSERT(held >= 0, "control: a free SPI commits");
     TEST_EXPECT_EQ(claimed, -(s64)T_E_BUSY, "a line already claimed: EBUSY");
-    TEST_EXPECT_EQ(kernel_line, -(s64)T_E_BUSY, "the kernel's UART line: EBUSY");
+    if (cons_line) TEST_EXPECT_EQ(kernel_line, -(s64)T_E_BUSY, "the console's line: EBUSY");
     TEST_EXPECT_EQ(msi_pool, -(s64)T_E_BUSY, "a line of the MSI pool: EBUSY");
     if (routed) TEST_EXPECT_EQ(pci_line, -(s64)T_E_BUSY, "a PCI function's routed line: EBUSY");
     TEST_EXPECT_EQ(ppi, -(s64)T_E_INVAL, "a PPI: EINVAL");
