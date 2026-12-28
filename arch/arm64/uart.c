@@ -212,7 +212,7 @@ static void switch_on(uintptr_t base, uint32_t set) {
                                  ((set & UART_IRQ_TX) ? PL011_CR_TXE : 0u));
 }
 
-static void uart_putc_wire(char c);
+static void wire_putc(char c);
 
 bool uart_use(enum uart_kind kind, paddr_t pa, paddr_t power) {
     if (kind == UART_AUX) {
@@ -221,11 +221,15 @@ bool uart_use(enum uart_kind kind, paddr_t pa, paddr_t power) {
         if (!(mmio_read32((uintptr_t)pa, AUX_CNTL) & AUX_CNTL_TX)) return false;
         const uint32_t lcr = mmio_read32((uintptr_t)pa, AUX_LCR);
         if (lcr & AUX_LCR_SPEED) mmio_write32((uintptr_t)pa, AUX_LCR, lcr & ~AUX_LCR_SPEED);
+    } else {
+        // Firmware that has no use for it leaves it off, and then nothing ever leaves its FIFO.
+        const uint32_t cr = mmio_read32((uintptr_t)pa, PL011_CR), on = PL011_CR_UARTEN | PL011_CR_TXE;
+        if ((cr & on) != on) mmio_write32((uintptr_t)pa, PL011_CR, cr | on);
     }
     g_uart_kind = kind;
     g_uart_pa = (uintptr_t)pa;
     const uint64_t end = g_kept.written;
-    for (uint64_t i = end > UART_KEPT ? end - UART_KEPT : 0; i < end; i++) uart_putc_wire(g_kept.text[i % UART_KEPT]);
+    for (uint64_t i = end > UART_KEPT ? end - UART_KEPT : 0; i < end; i++) wire_putc(g_kept.text[i % UART_KEPT]);
     return true;
 }
 
@@ -339,12 +343,11 @@ void uart_tx_irq_clear(void) {
 bool uart_tx_try_putc(char c) {
     if (__atomic_load_n(&g_uart_tx_test_stalled, __ATOMIC_RELAXED)) return uart_tx_stalled_takes(c);
     uintptr_t base = g_uart_base;
-    if (!base) {
-        keep(c);
-        return true;
+    if (base) {
+        if (!tx_room(base)) return false;
+        tx_put(base, c);
     }
-    if (!tx_room(base)) return false;
-    tx_put(base, c);
+    keep(c);
     return true;
 }
 
@@ -412,7 +415,9 @@ bool uart_tx_fifo_empty(void) {
 // once the timer is up, plus an unconditional iteration backstop -- timer_now_ns()
 // returns 0 before timer_init (the deadline is inert during the earliest boot
 // prints) and a frozen CNTVCT never advances, so the iteration cap covers both
-// (the RNG-audit F1 / #101 F2 shape). On timeout DROP the byte: a stalled
+// (the RNG-audit F1 / #101 F2 shape). That cap is of all waits together until the
+// wire moves again: on a board it is seconds, and a byte cannot have that each. On
+// timeout DROP the byte: a stalled
 // consumer is not reading it, and a bounded-but-lossy console is strictly sounder
 // than a wedged CPU. Healthy case: TXFF is clear on entry, the loop body never
 // runs, no timer is read (t0 is anchored lazily on the first spin), and this adds
@@ -420,22 +425,39 @@ bool uart_tx_fifo_empty(void) {
 #define UART_TX_SPIN_MAX_NS    (20ull * 1000ull * 1000ull)   // 20 ms wall-clock
 #define UART_TX_SPIN_MAX_ITERS (1u << 24)                    // ~16.7M FR-read backstop
 
-static void uart_putc_wire(char c) {
+static uint32_t g_uart_blind;   // looks at a wire that did not move, by a clock that did not either
+
+// Until there is room for a character, or, with `all`, until all of them are out. False when the
+// wait ended first.
+static bool wait_for_wire(uintptr_t base, bool all, uint64_t longest) {
+    bool waits = false;
+    uint64_t from = 0;
+    while (!(all ? tx_all_sent(base) : tx_room(base))) {
+        const uint64_t now = timer_now_ns();             // 0 before timer_init
+        if (!waits) {
+            waits = true;
+            from = now;
+        }
+        if (now != from) {
+            if (now - from >= longest) return false;
+            continue;
+        }
+        const uint32_t blind = __atomic_load_n(&g_uart_blind, __ATOMIC_RELAXED);
+        if (blind >= UART_TX_SPIN_MAX_ITERS) return false;
+        __atomic_store_n(&g_uart_blind, blind + 1u, __ATOMIC_RELAXED);
+    }
+    if (__atomic_load_n(&g_uart_blind, __ATOMIC_RELAXED)) __atomic_store_n(&g_uart_blind, 0u, __ATOMIC_RELAXED);
+    return true;
+}
+
+static void wire_putc(char c) {
     const uintptr_t base = wire();
-    if (!base) {
-        keep(c);
-        return;
-    }
-    uint32_t iters = 0;
-    uint64_t t0 = 0;   // wall-clock anchor; set lazily on the FIRST spin (0 = unset / pre-init)
-    while (!tx_room(base)) {
-        if (++iters >= UART_TX_SPIN_MAX_ITERS) return;   // backstop: drop the byte
-        uint64_t now = timer_now_ns();                   // 0 before timer_init
-        if (t0 == 0) t0 = now;                           // anchor (stays 0 pre-init -> backstop governs)
-        else if (now - t0 >= UART_TX_SPIN_MAX_NS)
-            return;                                       // deadline: drop the byte
-    }
-    tx_put(base, c);
+    if (base && wait_for_wire(base, false, UART_TX_SPIN_MAX_NS)) tx_put(base, c);
+}
+
+static void uart_putc_wire(char c) {
+    keep(c);
+    wire_putc(c);
 }
 
 // Once a peer's extinction owns the console, this CPU's byte is dropped: the
@@ -610,15 +632,7 @@ bool uart_tx_drain_sync(void) {
     }
 #endif
     const uintptr_t base = wire();
-    if (!base) return true;
-    uint64_t t0 = 0;   // as in uart_putc_wire: the clock governs once there is one
-    for (uint32_t i = 0; i < UART_TX_SPIN_MAX_ITERS; i++) {
-        if (tx_all_sent(base)) return true;
-        uint64_t now = timer_now_ns();
-        if (t0 == 0) t0 = now;
-        else if (now - t0 >= UART_TX_DRAIN_MAX_NS) return false;
-    }
-    return false;
+    return !base || wait_for_wire(base, true, UART_TX_DRAIN_MAX_NS);
 }
 
 void uart_puts(const char *s) {

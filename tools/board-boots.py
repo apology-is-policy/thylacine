@@ -18,7 +18,7 @@ an older one say --no-generator: their tree is without it then, and the boot has
 
 Some of these boards have no console that the kernel may use. Then nothing at all may come
 out of the serial port, and what it prints is read from its memory (struct uart_kept,
-arch/arm64/uart.h). Where there is one, that memory stays empty.
+arch/arm64/uart.h). Where there is one, that memory has the end of what the console got.
 
 It is quickest with a kernel that has no tests in it and no file system beside it; such a
 boot ends where the first program is missing. For the whole suite on one of the boards,
@@ -461,7 +461,7 @@ def boot(name: str, base: bytes, at: dict[str, int], work: pathlib.Path, seconds
         more += ["-device", f"loader,addr={where:#x},data={value:#x},data-len=8"]
     if case.entry not in (IMAGE, PI_IMAGE):
         more += ["-device", f"loader,file={ROOT / 'build/kernel/thylacine.bin'},addr={case.entry:#x},force-raw=on"]
-    said, wrong, serial = Kept(), "", ""
+    said, wrong, serial, quiet = Kept(), "", "", 0
     stop, began = 0, time.time()
     with tempfile.TemporaryDirectory() as directory:
         sockets = pathlib.Path(directory)
@@ -471,7 +471,7 @@ def boot(name: str, base: bytes, at: dict[str, int], work: pathlib.Path, seconds
             monitor.until(rb'\{"QMP": .*?\}\r?\n')
             monitor.ask("qmp_capabilities")
             Debugger(sockets / "g", began + 30).start(case.x0, case.entry)
-            quiet, was = 0, None
+            was = None
             while time.time() - began < seconds and quiet < 3 and not said.wrong:
                 time.sleep(0.5)
                 stop, = struct.unpack("<Q", monitor.memory(case.entry + at["_boot_stop"], 8, work / "stop"))
@@ -511,8 +511,14 @@ def boot(name: str, base: bytes, at: dict[str, int], work: pathlib.Path, seconds
         bad.append("it printed something")
     if case.silent and serial:
         bad.append(f"the serial port has {len(serial)} characters")
-    if not case.silent and said.seen:
-        bad.append(f"the kernel kept {said.seen} characters in memory beside its console")
+    if not case.silent and not stop and quiet >= 3:
+        last = Kept()
+        last.add(record, last=True)
+        _, cut, kept = last.text().rpartition(" bytes not seen]\n")
+        if cut:         # the oldest line, and a character in it, may be so as well
+            kept = kept.partition("\n")[2]
+        if not kept or not serial.endswith(kept):
+            bad.append(f"its memory has another end than its console: {kept[-80:]!r}")
     ends = ENDS.search(text)
     return bad, f"{time.time() - began:.0f} s, " + (ends[0][:100] if ends else f"stop {stop}" if stop else "no end")
 

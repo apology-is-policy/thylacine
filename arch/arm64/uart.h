@@ -1,7 +1,7 @@
 // The kernel's console: a PL011 or the BCM2835's AUX UART, polled for output and driven by
 // its interrupt once there is one. Which one it is, and whether there is one, the device tree says
-// (console_tree.h); until that is known, and on a board whose console we cannot drive,
-// what is printed is kept in memory.
+// (console_tree.h). What is printed is kept in memory as well: until that is known, on a board
+// whose console we cannot drive, and for a wire that takes all of it and leads nowhere.
 
 #ifndef THYLACINE_ARCH_ARM64_UART_H
 #define THYLACINE_ARCH_ARM64_UART_H
@@ -36,8 +36,8 @@ bool uart_hears_breaks(void);
 bool uart_present(void);
 uintptr_t uart_get_base(void);
 
-// Without a console: what was printed, the last UART_KEPT bytes of it. For a debugger, and
-// for whoever reads the memory of a board that says nothing.
+// What was printed, the last UART_KEPT bytes of it, whether the wire took them or not. For a
+// debugger, and for whoever reads the memory of a board that says nothing.
 #define UART_KEPT (16u << 10)
 struct uart_kept {
     char mark[8];               // "THYLOG 1"

@@ -68,8 +68,8 @@ static u32 places(void) { return aux() ? 8 : 16; }
 static u64 registers(void) { return aux() ? 0xfe215040u : 0xfe201000u; }
 
 static void run(void) {
-    // QEMU's sends without the PL011's master switch, and firmware sets it.
-    const bool on = d.control & (aux() ? 1u << 1 : 1u << 8);
+    const u32 needed = aux() ? 1u << 1 : 1u << 8 | 1u;
+    const bool on = (d.control & needed) == needed;
     for (;;) {
         if (d.shifting) {
             if (d.now < d.out_at) return;
@@ -292,7 +292,18 @@ static const char *kept_and_then_sent(void) {
     CHECK(uart_present() && uart_get_base() == MAPPED_AT + registers() % PAGE, "its address is another");
     uart_puts("two\n");
     CHECK(sent("one\r\ntwo\r\n"), "the wire has another text");
-    CHECK(uart_kept()->written == 5, "it goes on keeping");
+    CHECK(d.writes == 10, "it wrote more than the text");
+    CHECK(uart_kept()->written == 10 && memcmp(uart_kept()->text, "one\r\ntwo\r\n", 10) == 0, "its memory has another text");
+    return why;
+}
+
+static const char *firmware_left_it_off(void) {
+    const char *why = NULL;
+    d.control = 0xc200;             // flow control, and the receiver
+    uart_puts("one\n");
+    CHECK(start(), "it was not taken");
+    CHECK(d.control == 0xc301, "other switches are set");
+    CHECK(sent("one\r\n"), "the wire has another text");
     return why;
 }
 
@@ -355,6 +366,7 @@ static const char *nobody_takes_it(void) {
     uart_putc('x');
     CHECK(d.now - from >= 20 * MS && d.now - from < 21 * MS, "it does not wait 20 ms");
     CHECK(d.ntx == places(), "a character is lost that had its place");
+    CHECK(uart_kept()->written == places() + 1 && uart_kept()->text[places()] == 'x', "what the wire does not take is not kept");
     hold(false);
     pass(100 * MS);
     uart_putc('y');
@@ -368,11 +380,20 @@ static const char *nobody_takes_it_and_no_clock(void) {
     d.clock_stands = true;
     hold(true);
     for (u32 i = 0; i < places(); i++) uart_putc('a');
-    uart_putc('x');
-    const u32 one = d.accesses;
-    CHECK(one <= (1u << 24) + 64, "it looks too often");
+    uart_puts("many more");
     CHECK(!uart_tx_drain_sync(), "it says that all is out");
-    CHECK(d.accesses - one <= (1u << 24) + 64, "it looks too often for the end");
+    CHECK(d.accesses > 1u << 23, "it does not wait");
+    CHECK(d.accesses <= (1u << 24) + 100, "it looks too often");
+    // It moves again: the next wait is a whole one.
+    hold(false);
+    pass(1000 * MS);
+    uart_putc('b');
+    CHECK(d.shifting, "a character is lost though there is room");
+    hold(true);
+    for (u32 i = 0; i < places(); i++) uart_putc('c');
+    hold(false);
+    uart_putc('d');
+    CHECK(sent(aux() ? "aaaaaaaabccccccccd" : "aaaaaaaaaaaaaaaabccccccccccccccccd"), "the wire has another text");
     return why;
 }
 
@@ -386,6 +407,7 @@ static const char *does_not_wait(void) {
     CHECK(n == places(), "it takes another number");
     CHECK(d.accesses - before <= 2 * n + 1, "it waited");
     CHECK(!uart_tx_fifo_empty(), "it is said to be empty");
+    CHECK(uart_kept()->written == n, "its memory has another number");
     hold(false);
     CHECK(sent(aux() ? "abcdefgh" : "abcdefghijklmnop"), "the wire has another text");
     CHECK(uart_tx_fifo_empty(), "it is said not to be empty");
@@ -525,28 +547,30 @@ static const char *dead(u32 answer) {
 static const char *all_ones(void) { return dead(0xffffffffu); }
 static const char *all_zeros(void) { return dead(0); }
 
-static const struct { const char *name; const char *(*it)(void); bool aux_only; } cases[] = {
-    { "no_console", no_console, false },
-    { "kept_and_then_sent", kept_and_then_sent, false },
-    { "kept_more_than_fits", kept_more_than_fits, false },
-    { "switched_off", switched_off, true },
-    { "does_not_send", does_not_send, true },
-    { "open_at_its_speed", open_at_its_speed, true },
-    { "more_than_its_places", more_than_its_places, false },
-    { "nobody_takes_it", nobody_takes_it, false },
-    { "nobody_takes_it_and_no_clock", nobody_takes_it_and_no_clock, false },
-    { "does_not_wait", does_not_wait, false },
-    { "until_the_last_is_out", until_the_last_is_out, false },
-    { "another_cpu_is_dying", another_cpu_is_dying, false },
-    { "what_firmware_set_stays", what_firmware_set_stays, false },
-    { "receives", receives, false },
-    { "a_break", a_break, false },
-    { "one_more_at_the_end", one_more_at_the_end, false },
-    { "it_never_ends", it_never_ends, false },
-    { "not_asked_for", not_asked_for, false },
-    { "sends_by_interrupt", sends_by_interrupt, false },
-    { "all_ones", all_ones, false },
-    { "all_zeros", all_zeros, false },
+#define BOTH (-1)
+static const struct { const char *name; const char *(*it)(void); int only; } cases[] = {
+    { "no_console", no_console, BOTH },
+    { "kept_and_then_sent", kept_and_then_sent, BOTH },
+    { "firmware_left_it_off", firmware_left_it_off, UART_PL011 },
+    { "kept_more_than_fits", kept_more_than_fits, BOTH },
+    { "switched_off", switched_off, UART_AUX },
+    { "does_not_send", does_not_send, UART_AUX },
+    { "open_at_its_speed", open_at_its_speed, UART_AUX },
+    { "more_than_its_places", more_than_its_places, BOTH },
+    { "nobody_takes_it", nobody_takes_it, BOTH },
+    { "nobody_takes_it_and_no_clock", nobody_takes_it_and_no_clock, BOTH },
+    { "does_not_wait", does_not_wait, BOTH },
+    { "until_the_last_is_out", until_the_last_is_out, BOTH },
+    { "another_cpu_is_dying", another_cpu_is_dying, BOTH },
+    { "what_firmware_set_stays", what_firmware_set_stays, BOTH },
+    { "receives", receives, BOTH },
+    { "a_break", a_break, BOTH },
+    { "one_more_at_the_end", one_more_at_the_end, BOTH },
+    { "it_never_ends", it_never_ends, BOTH },
+    { "not_asked_for", not_asked_for, BOTH },
+    { "sends_by_interrupt", sends_by_interrupt, BOTH },
+    { "all_ones", all_ones, BOTH },
+    { "all_zeros", all_zeros, BOTH },
 };
 
 int main(void) {
@@ -555,7 +579,7 @@ int main(void) {
         const u32 n = i / 2;
         const enum uart_kind kind = i % 2 ? UART_AUX : UART_PL011;
         const char *const of = kind == UART_AUX ? "aux" : "pl011";
-        if (cases[n].aux_only && kind != UART_AUX) continue;
+        if (cases[n].only != BOTH && cases[n].only != (int)kind) continue;
         fflush(stdout);
         const pid_t child = fork();
         if (child < 0) return 2;

@@ -62,10 +62,16 @@ static void cons_settle_mgr(void);
 //
 // A board whose console we cannot drive has no such register: its output goes to memory.
 void test_uart_rx_path_enabled(void) {
+    // The harness has just printed this test's name, and nothing else prints here.
+    static const char said[] = "path_enabled ... ";
+    const struct uart_kept *const log = uart_kept();
+    const uint64_t before = log->written;
+    TEST_ASSERT(before >= sizeof(said) - 1u, "something was printed before");
+    for (u32 i = 0; i < sizeof(said) - 1u; i++)
+        TEST_ASSERT(log->text[(before - (sizeof(said) - 1u) + i) % UART_KEPT] == said[i], "what is printed is kept, wire or none");
     if (!uart_present()) {
-        const uint64_t before = uart_kept()->written;
         TEST_ASSERT(!uart_rx_path_enabled(), "no console, no RX path");
-        TEST_ASSERT(uart_tx_try_putc(' ') && uart_kept()->written > before, "without a console a byte is kept");
+        TEST_ASSERT(uart_tx_try_putc(' ') && log->written > before, "without a console a byte is kept");
         return;
     }
     TEST_ASSERT(uart_rx_path_enabled(), "PL011 RX path live (CR.UARTEN|RXE)");
