@@ -1,0 +1,22 @@
+{
+"bm_frames_first_alone": [
+"kernel/mmio_handle.c",
+[
+[
+"        bool placed = n >= 0;\n        for (int i = 0; i < n; i++) {",
+"        bool placed = n >= 0;\n        for (int i = 0; i < n && i < 1; i++) {"
+]
+],
+"mmio_handle.kernel_holds_every_frame"
+],
+"bm_overlap_by_start": [
+"kernel/mmio_handle.c",
+[
+[
+"        if (pa < c_end && c_pa < end) return true;\n    }\n    return false;",
+"        if (pa < c_end && c_pa <= pa && c_pa < end) return true;\n    }\n    return false;"
+]
+],
+"mmio_handle.create_kernel_reserved_rejected"
+]
+}
