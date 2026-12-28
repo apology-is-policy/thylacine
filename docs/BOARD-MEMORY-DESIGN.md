@@ -343,7 +343,8 @@ memory and `mmu_map_ram` (`mmu.c`) writes them, called by `phys_init` before the
    places nothing before that; the banner's lines stay where they are.
 2. **The first map has the image and the tree, and no console.** The console's checked pages go into the vmalloc
    range, written with the other tables before the MMU is on; `uart.c`'s base changes from the physical to the high
-   address in `mmu_enable`, right before `SCTLR_EL1` is written. So there is never a low Device mapping, and section 6's
+   address in `mmu_enable`, before the sweep of point 8, for that store goes past the cache like the others
+   (Astra, 909); nothing prints from there to the MMU. So there is never a low Device mapping, and section 6's
    line about the console in the identity map is void.
 3. **The image's L3 tables are shared with the high mapping.** A tree that lies in one of the image's 2 MiB blocks
    gets a copy of that table for the identity alone; its pages must not appear in the high alias.
@@ -363,3 +364,8 @@ memory and `mmu_map_ram` (`mmu.c`) writes them, called by `phys_init` before the
    `mmu_map_ram` leaves both empty. Owed: a test that two tables written one after the other keep their contents.
 10. Tests by name: a tiny tuple on a good page; a tuple that ends at its page's end, and one byte more; an alias that
     leads to a disabled node; a tuple on a page that a bank fills in part; a tree just below 1 GiB that is 2 MiB long.
+11. **What it costs is measured, not guessed** (Astra, 909): `CNTVCT_EL0` with an `isb` at each boundary, for the check
+    of the tree, the inventory, the console and the tables, kept as raw numbers and printed later. Accesses are
+    Device-nGnRnE there, and no emulator says what that takes on an A72.
+12. The loader's side: the tree is published to memory whole, 8-byte aligned, at a CPU physical address; base and length
+    are bounded before a field is followed.
