@@ -288,10 +288,11 @@ The second PCI memory window and the parameterized ranges walker are
 that it gives the slide, and then looks for it in the parser's copy and in the
 firmware's blob, as it is and as the fold of eight cells.
 `devhw.chosen_shows_no_seed` asks `/hw` for both files. On the host
-`tools/test-dtb-seeds.py` drives the wipe over eleven trees and eighteen broken
-ones under the address and undefined-behaviour sanitizers: `dtc` must read from
-the wiped blob the tree that was written without the seeds, and this parser must
-list the same for both. `--mutants` plants 22 faults (2026-12-28).
+`tools/test-dtb-seeds.py` drives the wipe over 19 trees and 26 broken ones under
+the address and undefined-behaviour sanitizers: `tools/fdt.py` must read from the
+wiped blob the tree that was written without the seeds, and this parser must list
+the same for both. `--mutants` plants 31 faults and has `dtc` vouch for the blobs
+(2026-12-28).
 
 ## PCI MSI discovery
 

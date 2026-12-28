@@ -95,7 +95,8 @@ def encode(tokens, reserve=(), *, strings_first=False, gap=0, pad=0) -> bytes:
 
 
 def decode(blob: bytes) -> tuple[list[tuple], list[tuple[int, int]]]:
-    """What a blob says, its NOPs left out. A blob that is not one whole tree is a ValueError."""
+    """What a blob says, its NOPs left out. One that is not whole is a ValueError: one root
+    at the start of the structure block, all of it closed, the end token its last word."""
     magic, total, tree, strings, table, version, _, _, nstrings, size = struct.unpack(">10I", blob[:40])
     if magic != MAGIC or version != 17 or total > len(blob) or max(tree + size, strings + nstrings) > total:
         raise ValueError("not a version 17 blob")
@@ -109,6 +110,8 @@ def decode(blob: bytes) -> tuple[list[tuple], list[tuple[int, int]]]:
         kind = kinds.get(struct.unpack(">I", blob[at:at + 4])[0])
         at += 4
         if kind == "node":
+            if depth == 0 and at != tree + 4:
+                raise ValueError("a root that does not start the structure block")
             end = blob.index(b"\0", at)
             tokens.append((kind, blob[at:end].decode()))
             at = tree + (end + 1 - tree + 3) // 4 * 4
@@ -125,6 +128,6 @@ def decode(blob: bytes) -> tuple[list[tuple], list[tuple[int, int]]]:
             break
         elif kind != "nop":
             raise ValueError(f"an unknown token at {at - 4}")
-    if at != tree + size or depth != 0 or not tokens or tokens[-1] != ("stop",):
+    if at != tree + size or depth != 0 or tokens[-2:] != [("end",), ("stop",)]:
         raise ValueError("the structure block is not one whole tree")
     return tokens, reserve
