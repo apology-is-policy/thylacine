@@ -379,12 +379,13 @@ Found beside it, and on the list: on the Pi, beside sixteen busy loops, fork_cop
 
 The clue was in the red boot's log all the time. The last tick before the stop of 3.39 s is the very tick that woke the thread, and a stop that
 began at any moment would have hit that millisecond about once in 1400. What is special about waking a thread that has slept for five seconds is
-its memory: nobody has touched it for five seconds, and in quiet boots the Mac took QEMU from about 300 MB down to 32 to 60 MB in just those seconds.
+its memory: nobody has touched it for five seconds, and in two of four quiet boots looked at the Mac took QEMU from about 300 MB down to 32 to 60 MB
+in just those seconds, in a third a little later.
 
 So a kernel that does only that: 128 MB written once, and then one word in every 16 KiB read and written, each about 12 s after the last time.
 
-- **On the Mac beside four to eight busy loops a single such access takes up to 11.5 s.** Six to eight a boot took over half a second, of 16,000 to
-  32,000; under 0.1 ms is usual. The quiet boot's worst was 14 ms.
+- **On the Mac beside four to eight busy loops a single such access takes up to 11.5 s.** One to eight a boot took over half a second, of 16,000 to
+  32,000, in five boots; under 0.1 ms is usual. The quiet boot's worst was 14 ms.
 - **The guest's thread runs all that time**, user to system 1.9 to 1 in 16 of 16 such accesses, with no page read in. Of 645 stack samples in one
   of them, 644 stand in hv_trap, Apple's call into its hypervisor: QEMU is not told of anything.
 - **It is not QEMU's interrupt controller.** With Apple's own (GICv3) the same stops come.
