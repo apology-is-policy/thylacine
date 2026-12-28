@@ -618,4 +618,24 @@ only reads shows or plays what somebody else has put there. Nothing reaches this
 A driver's name for its device is needed nowhere: not the first page of the registers (the panel has three windows, the mailbox's page
 is shared by two users), and not a new field.
 
+**How it is mapped.** The kernel maps every plain buffer as cacheable memory (`fault.c`, `BURROW_TYPE_DMA`), which is right on QEMU, whose
+devices see what the CPU's caches hold. A bus of a board does so only when the tree says `dma-coherent`. Without that a driver
+would read its own old cache lines instead of the device's answer, and a line written back late would lie over it.
+
+- The region is **Normal, not cacheable, in every map that has it**: in the program's and in the kernel's direct map as well, whose tables
+  are written after the region has its place (blocks of 2 MiB; the region begins and ends at 4 MiB). One attribute everywhere, so
+  there is no second view of a page that the CPU could read ahead into its cache.
+- Its lines are cleaned and thrown away once, before the first buffer: the loader may have left some.
+- A driver still orders its writes with a barrier before it starts the device; it has no cache to clean.
+- Were every limited bus of a board coherent, cacheable would do. Not built until there is such a board.
+
+**How it is built** (planned, nothing written): `dma-ranges` read by `lib/dtb.c` (the way up through the buses is the one that `ranges` takes, but a
+bus without the property passes addresses on); the place found by `mm/ramtree.c` in a copy of the map in which everything is held
+that some bus does not reach, aligned to 4 MiB, one window of each bus over all of it, and held then, before the direct map's tables
+and the frames; `mm/devmem.c` gives it out with two cursors, small blocks from below and pieces of 4 MiB from above, for nothing ever comes
+back and so no free list is needed. Its frames stay `PG_RESERVED`, so that no block of the buddy grows into it. The last reference
+to such a buffer (`kobj_dma_free_internal`) counts it as set aside and says so; every way out of a program ends there. A piece of 4 MiB is given only
+for exactly that size and only to a program with an allowance of its own that is as large. On such a board nobody is told the address of a surface or
+of a GPU's buffer, since no device may be sent there. These pages are in no memory account: the region is their bound.
+
 **Open:** a bound on what one driver can take of the region. Today an allowance bounds each buffer and not their sum.
