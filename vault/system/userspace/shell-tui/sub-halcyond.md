@@ -1412,7 +1412,8 @@ specifies.
   next mark).
 - **Menu (H-3c, THE GATE)**: `menu` (rules) + `menuset` (surface): an obj run is
   the cells of one flat row sharing one `Style.obj` index, which is all that
-  `runs_on_row` gives of it (a `pre` is one row with the runs of all its lines); the verb table
+  `runs_on_row` gives of it, each once and where it begins, since objects nest (S29-723; a `pre` is one row with the
+runs of all its lines); the verb table
   (`beacon::verbs::parse` over `/lib/beacon/verbs`) expands a typed rule into a
   `Command` (rc-quoted ref) or an `Internal` action (`#...`, test-mode only).
   The list carries the resolved ref on the title row (anti-clickjack).

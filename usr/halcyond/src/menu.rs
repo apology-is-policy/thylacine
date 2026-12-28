@@ -14,6 +14,7 @@
 // anti-clickjack corollary: the text said one thing, the ref says another,
 // the user sees the ref -- then the verbs the table offers for the type.
 
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -41,13 +42,14 @@ fn obj_in(b: &Block, c: &TCell) -> u16 {
 /// The obj runs of one flat row, each by its obj index, in cell order (a table
 /// row's cells are walked in order; the plain realization's padding carries no
 /// obj). A `pre` is one row, so they are those of all its lines, and one that
-/// goes on in the next line is one run.
+/// goes on in the next line is one run. So is one that goes on after another
+/// inside it: each is met once, where it begins.
 pub fn runs_on_row(t: &Transcript, fr: FlatRow) -> Vec<u16> {
-    let mut runs = Vec::new();
+    let (mut runs, mut met) = (Vec::new(), BTreeSet::new());
     let Some(b) = block_of(t, fr.block) else { return runs };
     let mut push = |cells: &[TCell]| {
         for obj in cells.iter().map(|c| obj_in(b, c)) {
-            if obj != 0 && runs.last() != Some(&obj) {
+            if obj != 0 && runs.last() != Some(&obj) && met.insert(obj) {
                 runs.push(obj);
             }
         }
@@ -1008,6 +1010,43 @@ mod tests {
         }
         let other = flat.get(&t, pre + 1).unwrap();
         assert_eq!(run_line(&t, other, runs_on_row(&t, other)[0]), other, "a run elsewhere is on its row");
+    }
+
+    /// An object inside another splits its cells in two. Stepping meets each once and goes on.
+    #[test]
+    fn an_object_inside_another_does_not_hold_the_step() {
+        let mut t = Transcript::new(libhalcyon::theme::daylight_palette());
+        let mut b = Vec::new();
+        let open = |b: &mut Vec<u8>, r: &str| wire::open(b, BOp::Obj, &[("type", "path"), ("ref", r)]);
+        wire::open(&mut b, BOp::Zone, &[("k", "output")]);
+        open(&mut b, "outer");
+        b.extend_from_slice(b"a ");
+        open(&mut b, "inner");
+        b.extend_from_slice(b"b");
+        wire::close(&mut b, BOp::Obj);
+        b.extend_from_slice(b" c");
+        wire::close(&mut b, BOp::Obj);
+        b.extend_from_slice(b"\n");
+        open(&mut b, "next");
+        b.extend_from_slice(b"d");
+        wire::close(&mut b, BOp::Obj);
+        b.extend_from_slice(b"\n");
+        wire::close(&mut b, BOp::Zone);
+        t.feed(&b);
+        let flat = Rows::of(&t, 0);
+        for (forward, all) in [(true, ["outer", "inner", "next"]), (false, ["next", "inner", "outer"])] {
+            let end = flat.len() - 1;
+            let mut at = if forward { (0, None) } else { (end, Some(runs_on_row(&t, flat.get(&t, end).unwrap())[0])) };
+            let mut met = Vec::new();
+            if let (row, Some(o)) = at {
+                met.push(obj_of(&t, flat.get(&t, row).unwrap().block, o).unwrap().1);
+            }
+            while let (true, Some((row, o))) = (met.len() < 9, step_run(&t, &flat, at.0, at.1, forward)) {
+                met.push(obj_of(&t, flat.get(&t, row).unwrap().block, o).unwrap().1);
+                at = (row, Some(o));
+            }
+            assert_eq!(met, all, "forward: {forward}");
+        }
     }
 
     /// The cursor can be on an object that is right of the tile: it is at the edge, on its own row.
