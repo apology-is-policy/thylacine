@@ -49,7 +49,7 @@ SYS_DMA_CREATE (6) keeps its arguments and its answers. On such a board the buff
 devices' own memory ([[sub-kernel-devmem]]): not cacheable, given out once, 4 MiB in one piece for a
 Proc whose allowance is as large, and -T_E_NOMEM when that memory is used up. SYS_DMA_MAP (7)
 answers SYS_DMA_MAP_PA_SCATTERED, and 112 -1, for a surface or a GPU's buffer there. On every board both can answer -T_E_NOMEM, to a driver whose
-device the kernel may be unable to stop, when 64 MiB have gone that way. The comment at
+device the kernel may be unable to stop, when 64 MiB have gone that way. A program without registers counts as one for a plain buffer, and not for a surface or a GPU's buffer. The comment at
 number 6 in `syscall.h` is what a driver's author reads.
 
 ## The hardware creates answer EACCES for a refused authority (2026-12-14, operator vote M83)

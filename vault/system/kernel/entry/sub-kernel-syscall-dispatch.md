@@ -458,7 +458,8 @@ the trusted-reader console-episode operation; 111 marshals the propagating
 clearance grant, preserving its kernel cap-subset and flag checks. DMA_SEGMENTS
 remains dispatch 112. On a board that keeps memory for its devices it answers -1 for a surface or a GPU's buffer, and
 SYS_DMA_MAP answers SYS_DMA_MAP_PA_SCATTERED for one: no device may be sent there. Both ask `kobj_dma_tell` before they
-tell an address ([[sub-kernel-hwcap]]) and answer -T_E_NOMEM when it refuses, the map with nothing mapped. Haul posting uses the existing WALK_CREATE devsrv branch,
+tell an address ([[sub-kernel-hwcap]]) and answer -T_E_NOMEM when it refuses. The map asks last, behind all that can fail, and then takes its
+mapping back: a call that fails has told nobody anything. Haul posting uses the existing WALK_CREATE devsrv branch,
 not a new syscall; its authorization and bounded reservation live in
 [[sub-kernel-devsrv]].
 

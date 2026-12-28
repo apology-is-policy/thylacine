@@ -49,6 +49,7 @@ code:
   - tools/interactive/ls-gfx-quake.exp
   - tools/interactive/ls-gfx-session-image.exp
   - tools/interactive/ls-gfx-throttle.exp
+  - tools/interactive/ls-gfx-windows.exp
   - tools/interactive/manual.exp
   - tools/interactive/ls-gfx-gl.exp
   - tools/interactive/ls-gfx-panes.exp
@@ -172,6 +173,8 @@ qualify a thirty-two-controller/multiple-session allocation guarantee.
   Each failed attempt's evidence stays in `ls-ci-<name>.attempt<N>.{log,steps}`.
 - An attempt whose scenario passed fails all the same when the console says that a program's buffer was lost
   (`devices: NAME leaves N KiB behind`, [[sub-substrate-gates]]).
+- `ls-gfx-windows` opens and closes ten windows of the whole display, 117 MiB in turn, and then looks that `/ctl/memory`
+  has no line about marked buffers.
 - A needle reads one console write. The kernel keeps one write whole against other
   writers and promises nothing between two, so a needle across two can miss when
   another process's line lands inside. `tools/check-console-lines.py`, run by

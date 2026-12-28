@@ -164,6 +164,7 @@ mirrors:
   - "tools/interactive/ls-gfx-dosbox-input.exp"
   - "tools/interactive/ls-gfx-dosbox-tombraider.exp"
   - "tools/interactive/ls-gfx-throttle.exp"
+  - "tools/interactive/ls-gfx-windows.exp"
   - "tools/interactive/im1-sak-lever.exp"
   - "tools/interactive/im3-lex-curiata.exp"
   - "tools/interactive/ls-serial-sak-typeahead.exp"
