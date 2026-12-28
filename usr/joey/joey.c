@@ -13522,12 +13522,13 @@ static int joey_main(void) {
             // the 20 s in-probe watchdog FAILS the boot -- the Stage-3c
             // regression sentinel. Fork-absent -> graceful skip.
             //
-            // A board may have no network device that warden knows. Then there never was a
-            // netd, and nothing to test. tools/check-arc-gates.sh takes this line for a failure:
+            // A board may have no network device that warden knows, and then there is nothing
+            // to test. A driver that never came up looks the same from here, so the line
+            // says what is known, and tools/check-arc-gates.sh takes the state for a failure:
             // its guest has a device.
             if (!netd_kept) {
-                t_putstr("joey: go-net left out: warden found no network device\n");
-                g_go_net = "SKIPPED";
+                t_putstr("joey: go-net left out: warden announced no netd\n");
+                g_go_net = "NO-NETD";
             } else {
                 const char go_net_name[] = "/bin/go-net";  // #58: post-pivot /bin bind
                 long gn_cfd = t_console_open();
