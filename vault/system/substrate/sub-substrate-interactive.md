@@ -547,7 +547,8 @@ has the four steps for any scenario: `lc_pool`, `lc_disk`, `lc_cut_power` and `l
 All lanes read one `system.img` (`lc_system_disk`), since no machine can write to it. `ls-system-disk` gives the pool
 a file of the host owner's in a directory of the system's, takes it away again, and holds the disk's sum after three
 starts against the one before. `ls-system-disk-no` starts without that disk, without the pool, with a disk of zeros and
-with one of another build: each start has to say its line and end. It needs no login, so any image will do.
+with one of another build: each start has to say its line and end, and to leave the pool's file as it was. The last start is a
+good one, which does write to the pool: the look at the file's time can see that. It needs no login, so any image will do.
 
 `ls-lean-accounts` is for an image without the start's probes and skips on any other.
 `tools/check-production.sh --all` bakes one, runs it, and takes only its PASS for a pass: a default

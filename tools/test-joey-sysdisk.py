@@ -69,7 +69,6 @@ MUTANTS = [
     ("the-mark-stays-unsaid", "    if (t_unlink(pool, pool_making, sizeof(pool_making) - 1, 0) != 0) return pool_no(\"it keeps the file \", pool_making);\n", "    (void)t_unlink(pool, pool_making, sizeof(pool_making) - 1, 0);\n", "is refused"),
     ("a-handle-of-corvus-is-kept", "    (void)t_close(dir);\n    if (rc != 0) return -1;\n", "    if (rc != 0) return -1;\n", "a new pool"),
     ("a-handle-on-the-way-is-kept", "        if (at != pool) (void)t_close(at);\n", "", "a new pool"),
-    ("filled-from-any-disk", "    if (n < 0 || pool_fill(pool, version, n) != 0) return -1;\n", "    if (pool_fill(pool, version, n) != 0 || n < 0) return -1;\n", "a new pool and another build's disk"),
 ]
 # These write past a buffer, which a sanitized build reports before the case can fail.
 REPORTED = {"a-path-ends-late": "global-buffer-overflow"}
@@ -81,7 +80,8 @@ def main():
     p.add_argument("--logs", type=Path, required=True); a = p.parse_args(); a.logs.mkdir(parents=True, exist_ok=True)
     joey = (ROOT / "usr/joey/joey.c").read_text()
     source = cut(joey, "#define SYSDISK_BINDS ", 'static const char sysdisk_srv[]') + cut(joey, "static int sysdisk_no(", "static int sysdisk_wanted(void) {") \
-        + cut(joey, "// Reads a small file whole: its length", "#if THYLA_BOOT_PROBES\n// The drainer's promise")
+        + cut(joey, "// Reads a small file whole: its length", "// What both servers have once they are started.") \
+        + cut(joey, "static int sysdisk_dots(", "#if THYLA_BOOT_PROBES\n// The drainer's promise")
     template = (ROOT / "tools/host-tests/joey-sysdisk.c").read_text(); assert template.count("/* ACTUAL_SYSDISK */") == 1
     cc, extra = sanitizer_cc.select(a.logs, a.sanitize)
     with tempfile.TemporaryDirectory(prefix="joey-sysdisk-") as tmp:
