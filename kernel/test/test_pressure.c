@@ -707,6 +707,7 @@ void test_pressure_what_a_cache_holds_is_not_taken(void) {
     for (u32 i = 0; i < N; i++) got[i] = NULL;
     u32 parked = 0;
     PC(press_begin(&o), "three accounts");
+    (void)ask(o.a);     // the level that an earlier test left, which a room this small would keep
     const u32 pool = capacity_pool_pages(), spare = capacity_pool_spare();
     parked = pool - (pool - 1u) / 8u - N / 2u - capacity_pool_taken();      // a WARNING, less 24
     capacity_pool_park_for_test(parked);
