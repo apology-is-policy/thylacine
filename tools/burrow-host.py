@@ -50,6 +50,11 @@ def main(a,name,sources,kinds,mutants,cut={}):
                 for seed in SEEDS:
                     r=run(bad,label,seed,kind)
                     if r.returncode:break
+                if want.startswith('sanitizer: '):
+                    if not a.sanitize:return f'SKIP {label}: only a sanitizer sees it'
+                    try:sanitizer_cc.check(label,r,want.split(': ',1)[1],by_sanitizer=True)
+                    except AssertionError:return f'MISS {label}: exit {r.returncode}, not {want!r}: {r.stderr[:200]!r}'
+                    return f'PASS {label}: {want}'
                 said=(r.stderr.strip().splitlines() or [''])[0]
                 return f'PASS {label}: {said}' if r.returncode==1 and re.search(want,said) else f'MISS {label}: exit {r.returncode}, {said!r}, not {want!r}'
             missed=0

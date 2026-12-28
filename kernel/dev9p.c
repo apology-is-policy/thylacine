@@ -4088,8 +4088,9 @@ static struct Spoor *dev9p_lock_owner(struct Spoor *c, int *err) {
 }
 
 // One file of one server: the same session, qid.path and, when both fids have
-// learned it, inode generation. Stratum does not keep a file a fid names: an
-// unlinked file dies, its fids answer ESTALE, and the next file created can
+// learned it, inode generation. Stratum keeps an unlinked file for a fid that has
+// it open, and for nothing else: a fid that only walked there, or serves a cached
+// open, answers ESTALE when the file dies, and the next file created can
 // take its inode number. Two live fids with one qid.path name one file, but a
 // dead file's fid shares the number with its successor, and only the
 // generation tells them apart. A fid that has not learned it matches by number
@@ -4179,6 +4180,14 @@ static long dev9p_readlink(struct Spoor *c, char *buf, long n) {
     return (long)len;
 }
 
+// The images of a file whose name an op has taken away, or may have: a caller that dies
+// takes no answer, and what it sent the server does all the same. An image that goes for
+// nothing is a cached text lost.
+static void name_gone(struct p9_client *cl, u64 victim, int rc) {
+    if (rc == 0 || thread_death_reaches(current_thread()))
+        image_cache_name_gone(dev9p.dc, cl->spoor_devno, victim);
+}
+
 // Rename -> Stratum Trenameat (FS-mutation foundation FS-gamma; section 9.3).
 // olddir / newdir are the caller's looked-up directory Spoors (not clone-walked:
 // Trenameat names the dirfids without transitioning them, like Tsync / Treaddir).
@@ -4214,6 +4223,7 @@ static int dev9p_rename(struct Spoor *olddir, const char *oldname,
     do rc = p9_client_renameat(od->client, od->fid, (const u8 *)oldname, ol,
                                nd->fid, (const u8 *)newname, nl);
     while (room_try_again(&room, &rc));
+    if (g2have) name_gone(od->client, g2victim, rc);
     // #80: propagate the server's verdict instead of flattening it. A rename
     // onto a non-empty directory (ENOTEMPTY), across devices (EXDEV), or onto a
     // directory from a file (EISDIR) each reaches the caller as itself.
@@ -4267,6 +4277,7 @@ static int dev9p_unlink(struct Spoor *parent, const char *name, u32 flags) {
     int rc;
     do rc = p9_client_unlinkat(p->client, p->fid, (const u8 *)name, nl, flags);
     while (room_try_again(&room, &rc));
+    if (g2have) name_gone(p->client, g2victim, rc);
     // #80: propagate the server's verdict instead of flattening it to -1
     // (== T_E_PERM, which the pouch boundary-line renders as the generic EIO).
     // This is the motivating case: unlink-on-a-directory answers EISDIR (or

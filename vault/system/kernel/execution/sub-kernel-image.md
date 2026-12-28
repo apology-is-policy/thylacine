@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/EXEC-LOAD-DESIGN.md"]
 created: 2026-08-03
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -245,7 +245,7 @@ On any change: that every path still clunks the Spoor exactly once — miss adop
 hit clunks, race-loser frees-and-clunks; that the create stays outside the lock
 *and* the re-search stays after it, since dropping either turns the create race
 into a double registration; that eviction still selects only on
-`handle_count == 1 && mapping_count == 0` and still detaches under the lock
+`handle_count == 1 && mapping_count == 0`, both read in one hold of the Burrow's lock, and still detaches under the lock
 before unreffing outside it; that the executability field stays in the key, in
 both search passes and the install; and that the lock order to the Burrow lock
 stays one-directional.
@@ -319,6 +319,41 @@ come with the session's number. Witnesses: `p9_closer.unheld_session_ends_at_a_c
 `_at_a_hand_over`, `_at_an_unmap`, `_at_a_long_unmap`, `_at_a_handle`, `_behind_a_closer`; on a guest `ls-logout`;
 on the host, with random calls inside each other, `tools/test-burrow-files.py`.
 
+**A file that lost its name is not kept for its images (2026-12-28).** A server keeps the bytes of a removed
+file while somebody has it open, and an entry has. A program that had run and was removed, or that a new build
+was renamed over, so kept its room on the disk until 128 other images had pushed it out: a loop of build, run and
+`rm` filled the pool with files that nobody could see. `dev9p_unlink` and `dev9p_rename` now call
+`image_cache_name_gone(dc, devno, qid_path)` for the file that lost the name ([[sub-kernel-ninep-dev9p]]). One loop
+serves this call and the one before (`idle_leave`). The idle images of the file leave at once. One in use is marked
+(`burrow_lose_name`: `Burrow.unnamed`, never cleared), and the drop that leaves the cache's own reference as the
+only one lets the marked idle images of the device go (`image_cache_reclaim_unnamed`). It goes by the mark and not by
+the file's number. Stratum gives a number to another file once nobody has the old one open there, and of an image
+that was made through a cached open ([[sub-kernel-ninep-dev9p]]) it knows nothing: that image can be in use while its
+number is the next file's. The mark is set and the counts are read in one hold of the Burrow's lock, and a
+drop counts down and reads the mark in one hold too, so whichever of the two comes second sees the other.
+An image in use stays an entry until then. Out of the table its pages would be charged to nobody, and 128 would
+bound nothing (vote 118: a cached image's pages are the cache's). A program started again from another name of the
+same file (a hard link) makes a new image, which has no mark; all it lost is a cached text.
+A caller that is killed in the call takes no answer, and the server may have done what it asked: the images go then too,
+and at worst a cached text was lost for nothing.
+Not covered, and then the entry leaves by its turn as before:
+
+- a victim whose name the Larder does not know, so that no `qid_path` is at hand. After a killed change it knows no
+  name of the session until each is looked up again;
+- a victim that is another file than the Larder said: the name is looked up before the request, and another thread's
+  rename over it can reach the server in between;
+- a program whose file was opened before the removal and registered after it;
+- a removal that another client of the server made, and one through a Loom, whose child operations do not pass
+  dev9p's slots ([[seam-larder-loom-bypass]]).
+
+Witnesses: `image.a_lost_name_lets_the_file_go`, `.a_lost_name_and_another`, `.a_lost_names_number_is_anothers`,
+`.a_lost_name_takes_every_window` (they leave eight at a time), `.a_lost_name_meets_the_last_drop` (the three orders in
+which a mark and a last drop can meet, made with `burrow_hold_hook_for_test`), `dev9p.a_removed_files_image_goes`,
+`.a_removed_programs_last_mapping`, `.a_killed_removal_lets_the_image_go`; on the host, with random calls inside
+each other and between a drop and what follows from it, `tools/test-burrow-files.py`: under ASan it also sees a Burrow
+read after its lock was let go. In a guest (2026-12-28), a program of 200 MB run and removed twenty times on a pool of
+2.4 GB: with the kernel before this the pool was full in round 11.
+
 ## The cache is the pool's reserve under pressure (2026-09-23; B-1a' audit F8)
 
 The round-2 audit of B-1a' prosecuted the cache against the physical user pool
@@ -356,18 +391,18 @@ Diagnostics: `g_image_reclaims` (calls that freed a page) and
 through `image_lookup_or_create`, which takes this lock, so an entry showing
 exactly one handle reference and no mappings has no in-flight claimant and
 cannot gain one while the lock is held. Two references come without the lock. The
-last unmap of an image whose session nobody else holds keeps a handle until it
+last unmap of an image whose file lost a name, or whose session nobody else holds, keeps a handle until it
 holds no lock ([[sub-kernel-burrow]]), and a fault pins the image over its read, while a
-sibling may unmap it ([[sub-kernel-fault]]). Since the counts are read one after the other,
-{2,0} can be read as {1,0}. Neither puts a page of the image into a page table: the first
-maps nothing, and the second finds no mapping when it looks again. The unref that
-frees is decided under the Burrow's own lock, so strip and eviction are good
-with both. What can be wrong by one is the number `image_cache_reclaim_dev` answers. Two more facts make the pages
+sibling may unmap it ([[sub-kernel-fault]]). Both counts are read in one hold of the Burrow's own
+lock (`burrow_idle`, 2026-12-28), so either image is {2,0}, in use, and stays. Until then they were
+read one after the other, and {2,0} could be read as {1,0}: no page was at risk, but the entry's
+reference was then not the last, a drop of a marked image asked the cache from inside the cache's own
+loop, and the stack that this takes was not in the gate's count. Two more facts make the pages
 themselves unreachable: no PTE names them, because every mapping teardown
 clears its leaves (and invalidates) before it releases the mapping reference,
 and a dead space's stale translations cannot go live under its retired ASID;
-and a fault that still pins the image (`file_demand_page_slow`), read as idle, looks for its
-mapping again under `as->lock` before it installs anything, and finds none. What the reclaim may hold
+and a fault whose mapping went while it read (`file_demand_page_slow`) looks for it
+again under `as->lock` before it installs anything, and finds none. What the reclaim may hold
 when it runs -- the allocator's caller's `as->lock` -- sits ABOVE the cache
 lock in the order; nothing takes the cache lock or a Burrow lock and then
 allocates a user page (the lookup creates outside the lock; the pagemap
