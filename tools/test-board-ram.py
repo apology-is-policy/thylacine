@@ -81,6 +81,8 @@ def cases() -> dict[str, tuple[bytes, tuple[int, ...], str]]:
         return blob("qemu-virt", *swaps), tuple(moved.get(n, x) for n, x in zip(names, AT_VIRT))
     release = "cpu-release-addr = <0x0 0x000000f0>;"
     nvram = "reg = <0x0 0x3ef750a0 0x1b4>;"
+    secure = '\tsecram@e000000 { device_type = "memory"; status = "disabled"; reg = <0x0 0xe000000 0x0 0x1000000>; };\n'
+    word = lambda at: (release, f"cpu-release-addr = <0x0 {at:#x}>;")  # noqa: E731
     initrd = lambda a, b: (("<0x08000000>", f"<{a:#x}>"), ("<0x08400000>", f"<{b:#x}>"))  # noqa: E731
     memory = "reg = <0x0 0x40000000 0x0 0x80000000>;"
     many = "".join(f"\t\tkeep@{i} {{ reg = <0x0 {0x10000000 + i * 0x2000:#x} 0x1000>; }};\n" for i in range(40))
@@ -98,7 +100,7 @@ def cases() -> dict[str, tuple[bytes, tuple[int, ...], str]]:
         "cm4-reserve-in-a-bank": (*cm4((nvram, "reg = <0x0 0x20000800 0x1000>;")),
                                   CM4.replace("held 3ef74000", "held 20000000-20002000\nheld 3ef74000").replace("nomap 3ef74000", "nomap 20000000-20002000\nnomap 3ef74000")
                                   .replace("free 8400000-3b400000", "free 8400000-20000000\nfree 20002000-3b400000")),
-        "cm4-no-initrd": (*cm4(("linux,initrd-start = <0x08000000>;", "")), CM4.replace("held 8000000-8400000\n", "").replace("free 3f45000-8000000\nfree 8400000-3b400000", "free 3f45000-3b400000")),
+        "cm4-no-initrd": (*cm4(("linux,initrd-start = <0x08000000>;", ""), ("linux,initrd-end = <0x08400000>;", "")), CM4.replace("held 8000000-8400000\n", "").replace("free 3f45000-8000000\nfree 8400000-3b400000", "free 3f45000-3b400000")),
         # 12 GiB: the lowest 8 are used, and they have 96 MiB of frames.
         "virt-12-gib": (*virt((memory, "reg = <0x0 0x40000000 0x3 0x0>;")), VIRT.replace("bank 40000000-c0000000", "bank 40000000-340000000")
                         .replace("frames 40792000-41f92000\nfree 41f92000-48000000\nfree 49000000-4a000000\nfree 4a100000-c0000000", "frames 40792000-46792000\nfree 46792000-48000000\nfree 49000000-4a000000\nfree 4a100000-240000000").replace("524288", "2097152")),
@@ -116,6 +118,22 @@ free 4a100000-80000000
 pages 524288
 """),
         "virt-low-reach": (*virt(reach=0x80000000), VIRT.replace("frames 40792000-41f92000\nfree 41f92000", "frames 40792000-41392000\nfree 41392000").replace("-c0000000\npages 524288", "-80000000\npages 262144")),
+
+        # Its last byte is a page that no device has, and that nobody can be given.
+        "cm4-bank-ends-in-a-page": (*cm4(("0x3b400000>,", "0x3b400001>,")), "ram 0-3b401000\nram 40000000-fc000000\n" + CM4),
+        "cm4-bank-of-half-a-page": (*cm4(("0xbc000000>;", "0xbc000000>, <0x0 0xfd000800 0x800>;")),
+                                    "ram 0-3b400000\nram 40000000-fc000000\nram fd000000-fd001000\n" + CM4),
+        "virt-secure-ram": (*virt(("\tpl031@9010000 {", secure + "\tpl031@9010000 {")),
+                            VIRT.replace("held 40000000", "held e000000-f000000\nheld 40000000").replace("frames", "nomap e000000-f000000\nframes")),
+        "cm4-kept-twice-okay": (*cm4((nvram, 'reg = <0x0 0x20000000 0x1000>; status = "okay";')),
+                                CM4.replace("held 3ef74000", "held 20000000-20001000\nheld 3ef74000").replace("nomap 3ef74000", "nomap 20000000-20001000\nnomap 3ef74000")
+                                .replace("free 8400000-3b400000", "free 8400000-20000000\nfree 20001000-3b400000")),
+        # The word may share a page with the tree, but not a byte.
+        "cm4-word-behind-the-tree": (*cm4(word(0x1004ff8), tree_size=0x4ff8), CM4),
+        "word-in-the-kernel": (*cm4(word(0x791ff8)), "the word that releases a CPU lies over the kernel\n"),
+        "word-in-the-tree": (*cm4(word(0x1000000)), "the word that releases a CPU lies over the device tree\n"),
+        "word-in-the-initrd": (*cm4(word(0x83ffff8)), "the word that releases a CPU lies over the initial file system\n"),
+        "half-an-initrd": (*cm4(("linux,initrd-start = <0x08000000>;", "")), f"the initial file system {CLASH}\n"),
 
         "tree-over-kernel": (*cm4(tree=0x791000), "the device tree lies over the kernel\n"),
         "initrd-over-kernel": (*cm4(*initrd(0x791fff, 0x800000)), "the initial file system lies over the kernel\n"),
@@ -172,7 +190,14 @@ FAULTS: dict[str, tuple[str, ...]] = {
     "no_limit": ("ram_limit(m, b->reach, SPAN_MAX, RAM_USED_MAX);", ""),
     "no_reach": ("ram_limit(m, b->reach, ", "ram_limit(m, ~0xfffull, "),
     "no_sum": ("SPAN_MAX, RAM_USED_MAX);", "SPAN_MAX, ~0xfffull);"),
-    "initrd_unread": ("dtb_get_chosen_initrd(&from, &to) ? 3 : 2", "2"),
+    "initrd_unread": ("r == DTB_REG_OK ? 3 : 2", "2"),
+    "bad_initrd_is_none": ("if (r == DTB_REG_BAD) return wrong(f, files, CONTRADICTS, 0, 0);", ""),
+    "secure_ram_is_ours": ("ours ? ram_add_bank(m, pa, size) : ram_hold(m, pa, size, true)", "ram_add_bank(m, pa, size)"),
+    "secure_ram_dropped": ("ours ? ram_add_bank(m, pa, size) : ram_hold(m, pa, size, true)", "!ours || ram_add_bank(m, pa, size)"),
+    "secure_ram_mapped": ("ram_hold(m, pa, size, true)", "ram_hold(m, pa, size, false)"),
+    "word_anywhere": ("for (u32 k = 0; k < n; k++)", "for (u32 k = 0; k < 0; k++)"),
+    "word_in_the_last": ("for (u32 k = 0; k < n; k++)", "for (u32 k = 0; k < 2; k++)"),
+    "word_of_its_page": ("(struct ram_range){ pa, pa + 8 }", "(struct ram_range){ pa & ~0xfffull, pa + 8 }"),
     "anywhere": ("if (!ram_covers(m, start, size))", "if (false)"),
     "on_nomap": ("if (ram_meets_nomap(m, start, size))", "if (false)"),
     "kernel_over_firmware": ("if (i == 0 && ram_meets_held(m, start, size))", "if (false)"),

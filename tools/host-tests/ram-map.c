@@ -20,7 +20,7 @@
 #define LAST (~(u64)(PAGE_SIZE - 1))
 
 static u64 seed, state, base;
-static bool bank[PAGES], held[PAGES], nomap[PAGES], used[PAGES], some[PAGES];
+static bool ram[PAGES], bank[PAGES], held[PAGES], nomap[PAGES], used[PAGES], some[PAGES];
 static u64 full, wrapped, by_reach, by_span, by_sum, found, not_found, covered, touched;
 
 static u64 any(u64 below) {         // splitmix64
@@ -90,11 +90,11 @@ static bool add(struct ram_map *m, bool is_bank, bool apart, u32 longest) {
     for (u32 p = 0; p < PAGES && size != 0; p++) {
         const u64 lo = at(p), hi = lo + PAGE_SIZE;
         const bool whole = start <= lo && hi <= start + size, some_of_it = start < hi && lo < start + size;
-        if (is_bank) bank[p] |= whole;
+        if (is_bank) bank[p] |= whole, ram[p] |= some_of_it;
         else held[p] |= some_of_it, nomap[p] |= some_of_it && no_map;
     }
-    const bool fits = runs(bank) <= RAM_RANGES_MAX && runs(held) <= RAM_RANGES_MAX && runs(nomap) <= RAM_RANGES_MAX;
-    if (ok != fits) differ("an added range is %s, the lists have %u, %u and %u", ok ? "taken" : "refused", runs(bank), runs(held), runs(nomap));
+    const bool fits = runs(ram) <= RAM_RANGES_MAX && runs(bank) <= RAM_RANGES_MAX && runs(held) <= RAM_RANGES_MAX && runs(nomap) <= RAM_RANGES_MAX;
+    if (ok != fits) differ("an added range is %s, the lists have %u, %u, %u and %u", ok ? "taken" : "refused", runs(ram), runs(bank), runs(held), runs(nomap));
     full += !fits;
     return fits;
 }
@@ -163,7 +163,7 @@ static void ask(const struct ram_map *m) {
     bool any_ram = false, any_held = false, any_nomap = false, whole = size != 0;
     for (u32 p = 0; p < PAGES; p++) {
         if (size == 0 || start >= at(p) + PAGE_SIZE || at(p) >= start + size) continue;
-        any_ram |= bank[p], any_held |= held[p], any_nomap |= nomap[p], whole &= used[p];
+        any_ram |= ram[p], any_held |= held[p], any_nomap |= nomap[p], whole &= used[p];
     }
     if (ram_touches(m, start, size) != (any_ram || any_held)) differ("touches %llx + %llx", (unsigned long long)start, (unsigned long long)size);
     if (ram_meets_held(m, start, size) != any_held) differ("meets_held %llx + %llx", (unsigned long long)start, (unsigned long long)size);
@@ -179,7 +179,7 @@ int main(int argc, char **argv) {
     for (u64 i = 0; i < rounds; i++) {
         state = seed = (first << 32) + i;
         base = (u64[]){ 0, 1ull << 30, LAST - PAGES * PAGE_SIZE }[any(3)];
-        memset(bank, 0, sizeof bank), memset(held, 0, sizeof held), memset(nomap, 0, sizeof nomap);
+        memset(ram, 0, sizeof ram), memset(bank, 0, sizeof bank), memset(held, 0, sizeof held), memset(nomap, 0, sizeof nomap);
         memset(&m, 0xa5, sizeof m);
         ram_map_init(&m);
         const bool many = any(8) == 0;
@@ -188,7 +188,7 @@ int main(int argc, char **argv) {
         for (u32 k = 0; k < banks && on; k++) on = add(&m, true, many, 200);
         for (u32 k = 0; k < holds && on; k++) on = add(&m, false, many, 40);
         if (!on) continue;
-        same_list("banks", &m.banks, bank), same_list("held", &m.held, held), same_list("nomap", &m.nomap, nomap);
+        same_list("ram", &m.ram, ram), same_list("banks", &m.banks, bank), same_list("held", &m.held, held), same_list("nomap", &m.nomap, nomap);
         limit(&m);
         walk(&m, "free", held, ram_next_free, ram_free_pages(&m));
         walk(&m, "mapped", nomap, ram_next_mapped, UNCOUNTED);

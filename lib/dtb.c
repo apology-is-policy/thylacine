@@ -85,11 +85,6 @@ static inline uint32_t be32_load(const void *p) {
     return be32_to_host(v);
 }
 
-// (be64_load was previously declared here as two be32_load calls. It was
-// unused after switching dtb_get_memory and dtb_get_compat_reg to the
-// shared read_reg_pair() helper, which inlines the four 4-byte loads
-// directly. Removed at P1-C cleanup to silence -Wunused-function.)
-
 // ---------------------------------------------------------------------------
 // Minimal helpers (no libc).
 // ---------------------------------------------------------------------------
@@ -463,22 +458,28 @@ static bool node_compat(u32 node, const char *compat) {
 static u64 prop_cells(const u8 *p, u32 cells) {
     return cells == 1 ? prop_be32(p) : ((u64)prop_be32(p) << 32) | prop_be32(p + 4);
 }
-bool dtb_node_enabled(u32 node) {
-    if (!g_dtb.ready) return false;
+// The value is this one string and nothing more.
+static bool prop_says(const u8 *p, u32 len, const char *word) {
+    return len != 0 && k_strnlen((const char *)p, len) == len - 1 && k_streq((const char *)p, word);
+}
+enum dtb_state dtb_node_state(u32 node) {
+    enum dtb_state state = DTB_STATE_ON;
+    if (!g_dtb.ready) return DTB_STATE_OTHER;
     for (u32 depth = 0; depth < DTB_MAX_DEPTH; depth++) {
         const u8 *p; u32 len;
-        int status = node_prop(node, "status", &p, &len);
-        if (status < 0) return false;
-        if (status &&
-            !((len == 3 && p[0] == 'o' && p[1] == 'k' && p[2] == 0) ||
-              (len == 5 && p[0] == 'o' && p[1] == 'k' && p[2] == 'a' && p[3] == 'y' && p[4] == 0)))
-            return false;
-        if (node == DTB_NODE_ROOT) return true;
+        const int status = node_prop(node, "status", &p, &len);
+        if (status == 1 && prop_says(p, len, "disabled")) return DTB_STATE_OFF;
+        if (status < 0 || (status == 1 && !prop_says(p, len, "okay") && !prop_says(p, len, "ok")))
+            state = DTB_STATE_OTHER;
+        if (node == DTB_NODE_ROOT) return state;
         u32 parent;
-        if (!dtb_node_parent(node, &parent) || parent == node) return false;
+        if (!dtb_node_parent(node, &parent) || parent == node) break;
         node = parent;
     }
-    return false;
+    return DTB_STATE_OTHER;
+}
+bool dtb_node_enabled(u32 node) {
+    return dtb_node_state(node) == DTB_STATE_ON;
 }
 
 // The unit-address widths of a bus. False when one is given wrongly. A width that
@@ -631,8 +632,8 @@ bool dtb_has_compat(const char *compat) {
 // What memory there is, and what firmware keeps of it.
 // ---------------------------------------------------------------------------
 
-enum dtb_reg dtb_memory_reg(u32 idx, u64 *pa, u64 *size) {
-    if (!g_dtb.ready || !pa || !size) return DTB_REG_BAD;
+enum dtb_reg dtb_memory_reg(u32 idx, u64 *pa, u64 *size, bool *ours) {
+    if (!g_dtb.ready || !pa || !size || !ours) return DTB_REG_BAD;
     u32 cursor = 0;
     struct dtb_node_entry e;
     while (dtb_node_iter(DTB_NODE_ROOT, &cursor, &e)) {
@@ -641,7 +642,6 @@ enum dtb_reg dtb_memory_reg(u32 idx, u64 *pa, u64 *size) {
         const int typed = node_prop(e.off, "device_type", &type, &len);
         if (typed < 0) return DTB_REG_BAD;
         if (!typed || len != sizeof("memory") || !k_streq((const char *)type, "memory")) continue;
-        if (!dtb_node_enabled(e.off)) continue;
         const int tuples = dtb_node_regs(e.off);
         if (tuples < 0) return DTB_REG_BAD;
         for (int i = 0; i < tuples; i++) {
@@ -651,14 +651,11 @@ enum dtb_reg dtb_memory_reg(u32 idx, u64 *pa, u64 *size) {
             if (r == DTB_REG_NONE || idx-- != 0) continue;
             *pa = a;
             *size = n;
+            *ours = dtb_node_enabled(e.off);
             return DTB_REG_OK;
         }
     }
     return DTB_REG_NONE;
-}
-
-bool dtb_get_memory(u64 *base, u64 *size) {
-    return dtb_memory_reg(0, base, size) == DTB_REG_OK;
 }
 
 enum dtb_reg dtb_memreserve(u32 idx, u64 *pa, u64 *size) {
@@ -686,7 +683,7 @@ bool dtb_next_reserved(struct dtb_reserved *r) {
         for (u32 cursor = 0; dtb_node_iter(top.off, &cursor, &e); ) {
             const u8 *p; u32 len;
             if (!e.is_node || (r->node != DTB_NODE_NONE && e.off <= r->node)) continue;
-            if (!dtb_node_enabled(e.off)) continue;
+            if (dtb_node_state(e.off) == DTB_STATE_OFF) continue;
             r->node     = e.off;
             r->name     = e.name;
             r->placed   = node_prop(e.off, "reg", &p, &len) != 0;
@@ -972,35 +969,28 @@ u64 dtb_get_chosen_kaslr_seed(void) {
     return ((u64)hi << 32) | lo;
 }
 
-// Helper for /chosen address values. QEMU virt with #address-cells=2
-// emits 8-byte big-endian; some bootloaders use 4-byte. Accept either
-// width; treat <4 bytes as absent.
-static u64 dtb_chosen_addr_value(const uint8_t *data, uint32_t len) {
-    if (len >= 8) {
-        uint32_t hi = be32_load(data);
-        uint32_t lo = be32_load(data + 4);
-        return ((u64)hi << 32) | lo;
+enum dtb_reg dtb_chosen_initrd(u64 *start, u64 *end) {
+    if (!g_dtb.ready || !start || !end) return DTB_REG_BAD;
+    struct dtb_node_entry e;
+    bool pair = false;
+    u64 from = 0, to = 0;
+    for (u32 at = 0; dtb_node_iter(DTB_NODE_ROOT, &at, &e); ) {
+        const u8 *a, *b; u32 alen, blen;
+        if (!e.is_node || !k_streq(e.name, "chosen")) continue;
+        const int starts = node_prop(e.off, "linux,initrd-start", &a, &alen);
+        const int ends = node_prop(e.off, "linux,initrd-end", &b, &blen);
+        if (starts == 0 && ends == 0) continue;
+        if (pair || starts != 1 || ends != 1) return DTB_REG_BAD;
+        if ((alen != 4 && alen != 8) || (blen != 4 && blen != 8)) return DTB_REG_BAD;
+        from = prop_cells(a, alen / 4);
+        to = prop_cells(b, blen / 4);
+        pair = true;
     }
-    if (len >= 4) {
-        return (u64)be32_load(data);
-    }
-    return 0;
-}
-
-bool dtb_get_chosen_initrd(u64 *start, u64 *end) {
-    if (!start || !end) return false;
-    const uint8_t *data;
-    uint32_t len;
-
-    if (!dtb_chosen_prop("linux,initrd-start", &data, &len)) return false;
-    *start = dtb_chosen_addr_value(data, len);
-
-    if (!dtb_chosen_prop("linux,initrd-end", &data, &len)) return false;
-    *end = dtb_chosen_addr_value(data, len);
-
-    // Sanity: end strictly greater than start; both non-zero.
-    if (*start == 0 || *end <= *start) return false;
-    return true;
+    if (from > to) return DTB_REG_BAD;
+    if (from == to) return DTB_REG_NONE;
+    *start = from;
+    *end = to;
+    return DTB_REG_OK;
 }
 
 u64 dtb_get_chosen_rng_seed(void) {
@@ -1064,7 +1054,7 @@ void dtb_wipe_seeds_in(u8 *copy, u8 *orig) {
 
 bool dtb_wipe_seeds(void) {
 #ifdef THYLACINE_FAULT_TEST_seeds_left
-    g_dtb.ready = false;        // the answer is then false, and the boot must stop on it
+    return false;               // nothing is wiped, and the boot must stop on the answer
 #endif
     if (!g_dtb.ready || !g_dtb.copy) return false;
     dtb_wipe_seeds_in(g_dtb.copy, (u8 *)pa_to_kva(g_dtb.base));

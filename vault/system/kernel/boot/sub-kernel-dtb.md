@@ -83,18 +83,27 @@ unlike widths under an identity, a parent whose addresses are not the CPU's. A
 window that touches a tuple must hold all of it and be the only one that does; two
 windows that share a byte would be two answers for it. All other lookups by kind
 (`dtb_get_compat_reg_n`, `dtb_for_each_compat_reg`, the MSI frames) are callers, and
-they pass over a node that is disabled or lies under one that is: a board names
+they pass over a node that is not on, or lies under one that is not: a board names
 devices that nobody may touch. `dtb_next_compat` gives the disabled ones too, for
 the kernel's list of what it keeps to itself.
 
+**`status` has three answers** (`dtb_node_state`, over the node and all its parents): on,
+off (one of them says "disabled", once), and other, for "reserved", "fail", a word nobody
+knows or two of them. What we use has to be on. What keeps us away from something is void
+only when it is off. Until 2026-12-28 there were two answers, and a child of
+`/reserved-memory` with `status` twice was memory to give out.
+
 **Memory, and what firmware keeps of it.** `dtb_memory_reg` numbers the banks: all
-tuples of all enabled nodes at the root with `device_type` "memory", the empty ones
-passed over. One that contradicts itself ends the list with `BAD`, not with a
+tuples of all nodes at the root with `device_type` "memory", the empty ones
+passed over, and says of each whether its node is on. The RAM of one that is not is
+somebody else's (QEMU shows the secure world's so), and still no place for a device. One that contradicts itself ends the list with `BAD`, not with a
 shorter list. `dtb_memreserve` reads the header's table, `dtb_next_reserved` the
-children of every `/reserved-memory`; one without registers asks for room somewhere
+children of every `/reserved-memory` that are not off; one without registers asks for room somewhere
 and names no place; `placed` tells it from one whose registers cannot be read.
 `dtb_next_release` gives the words that start the CPUs which wait in firmware's code, of
-disabled CPUs too. [[sub-kernel-mm-phys]] makes the map of memory from all of this.
+disabled CPUs too. `dtb_chosen_initrd` gives the place of the initial file system: two
+addresses of one or two cells, both in one `/chosen` and once, or `BAD`; half a pair is not
+"no file system". [[sub-kernel-mm-phys]] makes the map of memory from all of this.
 
 **The walker is a token loop**, and nearly all lookups go through two functions
 above it: `dtb_next_node` gives the nodes in the tree's order, and `node_prop` one

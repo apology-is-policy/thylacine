@@ -24,15 +24,27 @@ static bool add_banks(struct ram_map *m, struct ram_fault *f) {
     static const char who[] = "a bank of memory";
     for (u32 i = 0;; i++) {
         u64 pa = 0, size = 0;
-        const enum dtb_reg r = dtb_memory_reg(i, &pa, &size);
+        bool ours = false;
+        const enum dtb_reg r = dtb_memory_reg(i, &pa, &size, &ours);
         if (r == DTB_REG_NONE) break;
         if (r == DTB_REG_BAD) return wrong(f, who, CONTRADICTS, i, 0);
-        if (!ram_add_bank(m, pa, size)) return wrong(f, who, TOO_MANY, pa, size);
+        if (!(ours ? ram_add_bank(m, pa, size) : ram_hold(m, pa, size, true)))
+            return wrong(f, who, TOO_MANY, pa, size);
     }
     return m->banks.n != 0 || wrong(f, "the memory", "is not in the device tree", 0, 0);
 }
 
-static bool hold_firmwares(struct ram_map *m, struct ram_fault *f) {
+struct loaded {
+    const char *who;
+    struct ram_range at;            // bytes
+    const char *over;               // what is said of another that lies on it
+};
+
+static bool meet(struct ram_range a, struct ram_range b) {
+    return a.start < b.end && b.start < a.end;
+}
+
+static bool hold_firmwares(struct ram_map *m, const struct loaded *l, u32 n, struct ram_fault *f) {
     static const char table[] = "an entry of the table of reserved memory";
     u64 pa = 0, size = 0;
     for (u32 i = 0;; i++) {
@@ -59,31 +71,29 @@ static bool hold_firmwares(struct ram_map *m, struct ram_fault *f) {
         const enum dtb_reg r = dtb_next_release(&node, &pa);
         if (r == DTB_REG_NONE) return true;
         if (r == DTB_REG_BAD) return wrong(f, word, CONTRADICTS, 0, 0);
+        // What we load over it has started the CPU, or is changed when we do.
+        for (u32 k = 0; k < n; k++)
+            if (meet(l[k].at, (struct ram_range){ pa, pa + 8 })) return wrong(f, word, l[k].over, pa, 8);
         if (!ram_hold(m, pa, 8, false)) return wrong(f, word, TOO_MANY, pa, 8);
     }
-}
-
-static bool meet(struct ram_range a, struct ram_range b) {
-    return a.start < b.end && b.start < a.end;
 }
 
 bool ram_from_tree(struct ram_map *m, const struct ram_boot *b, struct ram_fault *f) {
     ram_map_init(m);
     if (!add_banks(m, f)) return false;
     ram_limit(m, b->reach, SPAN_MAX, RAM_USED_MAX);
-    if (!hold_firmwares(m, f)) return false;
 
+    static const char files[] = "the initial file system";
     u64 from = 0, to = 0;
-    const u32 n = dtb_get_chosen_initrd(&from, &to) ? 3 : 2;
-    const struct {
-        const char *who;
-        struct ram_range at;
-        const char *over;           // what the next ones say that lie on it
-    } loaded[3] = {
+    const enum dtb_reg r = dtb_chosen_initrd(&from, &to);
+    if (r == DTB_REG_BAD) return wrong(f, files, CONTRADICTS, 0, 0);
+    const u32 n = r == DTB_REG_OK ? 3 : 2;
+    const struct loaded loaded[3] = {
         { "the kernel", b->image, "lies over the kernel" },
         { "the device tree", { b->tree, b->tree + b->tree_size }, "lies over the device tree" },
-        { "the initial file system", { from, to }, "" },
+        { files, { from, to }, "lies over the initial file system" },
     };
+    if (!hold_firmwares(m, loaded, n, f)) return false;
     for (u32 i = 0; i < n; i++) {
         const u64 start = loaded[i].at.start, size = loaded[i].at.end - start;
         if (!ram_covers(m, start, size))

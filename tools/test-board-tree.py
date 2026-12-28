@@ -39,7 +39,6 @@ KINDS = ["arm,pl011", "brcm,bcm2835-aux-uart", "arm,gic-400", "arm,cortex-a15-gi
 UCONSOLE = """
 bank 0+3b400000
 bank 40000000+bc000000
-first 0+3b400000
 hold 0+1000
 keep linux,cma reusable 0
 keep nvram@0 nomap 1 3ef750a0+1b4
@@ -64,7 +63,6 @@ initrd 8000000-8400000
 """
 VIRT = """
 bank 40000000+80000000
-first 40000000+80000000
 kind arm,pl011 9000000+1000
 kind arm,pl031 9010000+1000
 kind pci-host-ecam-generic 4010000000+10000000
@@ -96,14 +94,36 @@ def boards() -> dict[str, tuple[bytes, str]]:
     v2 = ('"arm,gic-v3"', '"arm,cortex-a15-gic"')
     window = "ranges = <0x7e000000 0x0 0xfe000000 0x01800000>,"
     pl011 = ('reg = <0x7e201000 0x200>;', 'reg = <0x7e201f00 0x200>;')
+    okay = 'reg = <0x0 0x3ef750a0 0x1b4>;\n\t\t\tno-map;\n\t\t\tstatus = "okay";'
+    pair = "linux,initrd-start = <0x08000000>;\n\t\tlinux,initrd-end = <0x08400000>;"
+
+    def files(text: str) -> bytes:
+        return blob(cm4, (pair, text))
+    secure = '\tsecram@e000000 { device_type = "memory"; status = "disabled"; secure-status = "okay"; reg = <0x0 0xe000000 0x0 0x1000000>; };\n'
     return {
         "uconsole-cm4": (blob(cm4), UCONSOLE),
         # gpu_mem=128 instead of 76: the low bank ends where firmware says.
         "uconsole-cm4-gpu128": (blob(cm4, ("0x3b400000>,", "0x38000000>,")), "bank 0+38000000\nbank 40000000+bc000000"),
         "uconsole-cm4-empty-bank": (blob(cm4, ("reg = <0x0 0x00000000 0x3b400000>,", "reg = <0 0 0>, <0x0 0x00000000 0x3b400000>,")),
-                                    "bank 0+3b400000\nbank 40000000+bc000000\nfirst 0+3b400000"),
-        "uconsole-cm4-memory-cell-too-many": (blob(cm4, ("0xbc000000>;", "0xbc000000 0>;")), "bank bad\nfirst none"),
+                                    "bank 0+3b400000\nbank 40000000+bc000000"),
+        "uconsole-cm4-memory-cell-too-many": (blob(cm4, ("0xbc000000>;", "0xbc000000 0>;")), "bank bad"),
         "uconsole-cm4-soc-off": (blob(cm4, ("soc {\n", 'soc {\n status = "disabled";\n')), "bank 0+3b400000\nnode serial@7e201000 off 1 fe201000+200"),
+        # Firmware keeps it whatever is said of it, unless that is "disabled".
+        "kept-twice-okay": (blob(cm4, (okay, okay + ' status = "okay";')), "keep nvram@0 nomap 1 3ef750a0+1b4\nnode nvram@0 other 1 3ef750a0+1b4"),
+        "kept-reserved": (blob(cm4, (okay, okay.replace("okay", "reserved"))), "keep nvram@0 nomap 1 3ef750a0+1b4\nnode nvram@0 other 1 3ef750a0+1b4"),
+        "kept-twice-disabled": (blob(cm4, (okay, okay.replace("okay", "disabled") + ' status = "disabled";')), "keep nvram@0 nomap 1 3ef750a0+1b4\nnode nvram@0 other 1 3ef750a0+1b4"),
+        "kept-disabled-and-more": (blob(cm4, (okay, okay.replace('"okay"', '"disabled", "not"'))), "keep nvram@0 nomap 1 3ef750a0+1b4\nnode nvram@0 other 1 3ef750a0+1b4"),
+        "not-kept": (blob(cm4, (okay, okay.replace("okay", "disabled"))), "keep nvram@1 nomap 1 3ef74e60+200\nnode nvram@0 off 1 3ef750a0+1b4"),
+        "files-at-64-bits": (files("linux,initrd-start = <0 0x08000000>; linux,initrd-end = <0x1 0x0>;"), "initrd 8000000-100000000"),
+        "files-of-nothing": (files("linux,initrd-start = <0>; linux,initrd-end = <0>;"), ""),
+        "files-without-an-end": (files("linux,initrd-start = <0x08000000>;"), "initrd bad"),
+        "files-without-a-start": (files("linux,initrd-end = <0x08400000>;"), "initrd bad"),
+        "files-of-three-cells": (files("linux,initrd-start = <0 0x08000000 0>; linux,initrd-end = <0x08400000>;"), "initrd bad"),
+        "files-end-first": (files("linux,initrd-start = <0x08400000>; linux,initrd-end = <0x08000000>;"), "initrd bad"),
+        "files-in-two-nodes": (files("linux,initrd-start = <0x08000000>; }; chosen { linux,initrd-end = <0x08400000>;"), "initrd bad"),
+        "files-twice": (files(pair + " }; chosen { " + pair), "initrd bad"),
+        # The secure world's RAM, as QEMU shows it with secure=on.
+        "qemu-virt-secure": (blob(virt, ("\tpl031@9010000 {", secure + "\tpl031@9010000 {")), VIRT.replace("bank ", "away e000000+1000000\nbank ")),
         "qemu-virt": (blob(virt), VIRT + GICV3),
         "qemu-virt-gicv2": (blob(virt, v2, (frames, f"reg = {two};")), VIRT + GICV2),
         "qemu-virt-gicv2-el2": (blob(virt, v2, (frames, f"reg = {two}, <0x0 0x8030000 0x0 0x10000>, <0x0 0x8040000 0x0 0x10000>;")), VIRT + GICV2_EL2),
@@ -161,12 +181,17 @@ class Node:
     def widths(self) -> tuple[int, int]:
         return self.width("#address-cells", 2), self.width("#size-cells", 1)
 
+    def state(self) -> str:
+        words, node = [], self
+        while node:
+            words.append([value for key, value in node.props if key == "status"])
+            node = node.parent
+        if [b"disabled\0"] in words:
+            return "off"
+        return "on" if all(w in ([], [b"ok\0"], [b"okay\0"]) for w in words) else "other"
+
     def on(self) -> bool:
-        try:
-            ok = self.prop("status") in (None, b"ok\0", b"okay\0")
-        except Bad:
-            return False
-        return ok and (self.parent is None or self.parent.on())
+        return self.state() == "on"
 
     def kinds(self) -> list[str]:
         try:
@@ -264,13 +289,12 @@ def model(tokens: list[tuple], reserve: list[tuple[int, int]]) -> tuple[str, lis
             continue
         if sum(k == "device_type" for k, _ in node.props) > 1:
             banks.append("bad")
-        elif node.on():
+        else:
             r = registers(node)
-            banks += ["bad"] if r is None else [b for b in r if b != "none"]
+            banks += ["bad"] if r is None else [b if b == "bad" else (*b, node.on()) for b in r if b != "none"]
     if "bad" in banks:
         banks = banks[:banks.index("bad") + 1]
-    lines += [f"bank {text(b)}" for b in banks]
-    lines.append(f"first {text(banks[0]) if banks and banks[0] != 'bad' else 'none'}")
+    lines += ["bank bad" if b == "bad" else f"{'bank' if b[2] else 'away'} {text(b)}" for b in banks]
     for start, size in reserve:
         if size:
             lines.append(f"hold {start:x}+{size:x}" if start + size <= TOP else "hold bad")
@@ -278,14 +302,14 @@ def model(tokens: list[tuple], reserve: list[tuple[int, int]]) -> tuple[str, lis
                 break
     for top in root.kids:
         for node in top.kids if top.name == "reserved-memory" else ():
-            if node.on():
+            if node.state() != "off":
                 lines.append(f"keep {node.name}" + " nomap" * node.has("no-map") + " reusable" * node.has("reusable") + regs(node))
     todo, order = [root], []
     while todo:
         node = todo.pop()
         order.append(node)
         todo += reversed(node.kids)
-        lines.append(f"node {node.name or '/'} {'on' if node.on() else 'off'}{regs(node)}")
+        lines.append(f"node {node.name or '/'} {node.state()}{regs(node)}")
         depth, bus = 0, node.parent
         while bus and bus.parent:
             depth, bus = depth + 1, bus.parent
@@ -299,12 +323,15 @@ def model(tokens: list[tuple], reserve: list[tuple[int, int]]) -> tuple[str, lis
         lines.append(" ".join(["kind", kind, *map(text, first[:good])]))
         heads = [(registers(n) or ["none"])[0] for n in those]
         lines.append(" ".join(["each", kind, *(text(h) for h in heads if not isinstance(h, str))]))
-    ends = []
-    for name in ("linux,initrd-start", "linux,initrd-end"):
-        value = next((v for n in root.kids if n.name == "chosen" for k, v in n.props if k == name), b"")
-        ends.append(int.from_bytes(value[:8 if len(value) >= 8 else 4], "big") if len(value) >= 4 else 0)
-    if 0 < ends[0] < ends[1]:
-        lines.append(f"initrd {ends[0]:x}-{ends[1]:x}")
+    ends = [(id(n), k, v) for n in root.kids if n.name == "chosen" for k, v in n.props if k.startswith("linux,initrd-")]
+    if ends:
+        value = {k: int.from_bytes(v, "big") for _, k, v in ends}
+        first, last = value.get("linux,initrd-start", 0), value.get("linux,initrd-end", 0)
+        whole = len(ends) == 2 == len(value) and ends[0][0] == ends[1][0] and all(len(v) in (4, 8) for *_, v in ends)
+        if not whole or first > last:
+            lines.append("initrd bad")
+        elif first < last:
+            lines.append(f"initrd {first:x}-{last:x}")
     return "\n".join(lines) + "\n", seen
 
 
@@ -419,6 +446,7 @@ class Random:
         self.tokens = [("node", "")]
         for key, value in [("#address-cells", cells(ac, 1)), ("#size-cells", cells(sc, 1))]:
             self.put("prop", key, value)
+        chosen = False
         for _ in range(12):
             what = r.choices(["bus", "dev", "memory", "reserved", "chosen"], [6, 2, 2, 1, 1])[0]
             if what == "bus":
@@ -430,12 +458,15 @@ class Random:
                 self.device(areas, ac, sc, "memory", [("device_type", kind)])
             elif what == "chosen":
                 self.put("node", "chosen")
-                for key, n in (("linux,initrd-start", 0x100), ("linux,initrd-end", 0x200)):
-                    self.put("prop", key, cells(n + 4 * r.randrange(99), r.choice([1, 2])))
+                for key in ("linux,initrd-start", "linux,initrd-end") if not chosen or self.often(0.2) else ():
+                    for _ in range(r.choices([0, 1, 2], [1, 20, 1])[0]):
+                        self.put("prop", key, cells(4 * r.randrange(8) + 16 * key.endswith("end"), r.choices([1, 2, 3], [9, 9, 1])[0]))
+                chosen = True
                 self.put("end")
             else:
                 self.put("node", "reserved-memory")
-                for key, value in [("#address-cells", cells(ac, 1)), ("#size-cells", cells(sc, 1)), ("ranges", b"")]:
+                status = [("status", r.choice([b"okay\0", b"disabled\0", b"reserved\0"]))] if self.often(0.2) else []
+                for key, value in [("#address-cells", cells(ac, 1)), ("#size-cells", cells(sc, 1)), ("ranges", b"")] + status:
                     self.put("prop", key, value)
                 for _ in range(r.randrange(0, 4)):
                     self.device(areas, ac, sc, "held", [(k, b"") for k in ("no-map", "reusable") if self.often(0.4)])
@@ -603,8 +634,14 @@ FAULTS: dict[str, tuple[str, ...]] = {
     "widths_stay": ("bus = parent; ac = pac; sc = psc;", "bus = parent; ac = pac; (void)psc;"),
     "unlike_identity": ("} else if (ac != pac || sc != psc) {", "} else if (false) {"),
     # Which nodes.
-    "disabled_parent": ("if (node == DTB_NODE_ROOT) return true;", "return true;"),
-    "two_states": ("if (status < 0) return false;", ""),
+    "disabled_parent": ("if (node == DTB_NODE_ROOT) return state;", "return state;"),
+    "two_states": ("if (status < 0 || (status == 1 && ", "if ((status == 1 && "),
+    "any_word_is_off": ('prop_says(p, len, "disabled")) return', '!prop_says(p, len, "okay") && !prop_says(p, len, "ok")) return'),
+    "off_twice_is_off": ('if (status == 1 && prop_says(p, len, "disabled"))', 'if (status != 0 && prop_says(p, len, "disabled"))'),
+    "off_is_other": ('if (status == 1 && prop_says(p, len, "disabled")) return DTB_STATE_OFF;', ""),
+    "word_with_more_behind": ("k_strnlen((const char *)p, len) == len - 1 && ", ""),
+    "word_unended": ("k_strnlen((const char *)p, len) == len - 1 && ", "k_strnlen((const char *)p, len) >= len - 1 && "),
+    "parent_forgets": ("            state = DTB_STATE_OTHER;", "            state = DTB_STATE_OTHER;\n        else\n            state = DTB_STATE_ON;"),
     "property_twice": ("if (found) return -1;", ""),
     "kind_unended": ("if (end == len) return false;", ""),
     "disabled_ones_too": ("        if (dtb_node_enabled(*node)) return true;", "        return true;"),
@@ -613,14 +650,25 @@ FAULTS: dict[str, tuple[str, ...]] = {
     # Memory.
     "two_types": ("if (typed < 0) return DTB_REG_BAD;", "if (typed < 0) continue;"),
     "type_of_any_length": ('len != sizeof("memory") || ', ''),
-    "memory_disabled": ("        if (!dtb_node_enabled(e.off)) continue;\n        const int tuples", "        const int tuples"),
+    "memory_all_ours": ("*ours = dtb_node_enabled(e.off);", "*ours = true;"),
+    "memory_not_on_unseen": ("        const int tuples = dtb_node_regs(e.off);\n        if (tuples < 0) return DTB_REG_BAD;", "        if (!dtb_node_enabled(e.off)) continue;\n        const int tuples = dtb_node_regs(e.off);\n        if (tuples < 0) return DTB_REG_BAD;"),
     "bad_bank_passed_over": ("if (r == DTB_REG_BAD) return r;", "if (r == DTB_REG_BAD) continue;"),
     "bad_node_passed_over": ("        if (tuples < 0) return DTB_REG_BAD;\n        for (int i", "        for (int i"),
     "first_bank_of_a_node": ("for (int i = 0; i < tuples; i++) {", "for (int i = 0; i < 1 && i < tuples; i++) {"),
     "empty_hold": ("if (n == 0) continue;", ""),
     "hold_wraps": ("if (!range_holds(a, n)) return DTB_REG_BAD;", ""),
     "first_kept_node_alone": ('if (!top.is_node || !k_streq(top.name, "reserved-memory")) continue;', 'static u32 only; if (!top.is_node || !k_streq(top.name, "reserved-memory") || (only && only != top.off)) continue; only = top.off;'),
-    "kept_disabled": ("            if (!dtb_node_enabled(e.off)) continue;\n", ""),
+    "kept_disabled": ("            if (dtb_node_state(e.off) == DTB_STATE_OFF) continue;\n", ""),
+    "kept_only_when_on": ("if (dtb_node_state(e.off) == DTB_STATE_OFF) continue;", "if (!dtb_node_enabled(e.off)) continue;"),
+    # The initial file system.
+    "one_end_is_none": ("if (starts == 0 && ends == 0) continue;", "if (starts == 0 || ends == 0) continue;"),
+    "second_pair": ("if (pair || starts != 1 || ends != 1)", "if (starts != 1 || ends != 1)"),
+    "start_twice": ("if (pair || starts != 1 || ends != 1)", "if (pair || starts == 0 || ends != 1)"),
+    "end_twice": ("if (pair || starts != 1 || ends != 1)", "if (pair || starts != 1 || ends == 0)"),
+    "start_of_any_length": ("(alen != 4 && alen != 8) || ", "alen < 4 || "),
+    "end_of_any_length": (" || (blen != 4 && blen != 8)", " || blen < 4"),
+    "ends_first": ("if (from > to) return DTB_REG_BAD;", "if (from > to) return DTB_REG_NONE;"),
+    "empty_files": ("if (from == to) return DTB_REG_NONE;", ""),
     "nomap_unseen": ('"no-map"', '"nomap"'),
 }
 
@@ -631,6 +679,7 @@ def main() -> int:
     trees.mkdir()
     want: dict[str, tuple[str, list[str]]] = {}      # the whole output, and lines that must be in it
     tally: collections.Counter = collections.Counter()
+    words: collections.Counter = collections.Counter()
     for name, (blob, lines) in boards().items():
         (trees / f"{name}.dtb").write_bytes(blob)
         want[name] = model(*fdt.decode(blob))[0], [line for line in lines.splitlines() if line]
@@ -640,6 +689,7 @@ def main() -> int:
         text, seen = model(tokens, reserve)
         want[f"random-{seed}"] = text, []
         tally.update((min(depth, 3), answer) for depth, answer in seen)
+        words.update(" ".join(line.split()[:2 if line.startswith("initrd bad") else 1]) for line in text.splitlines())
     deep, stop = [("node", "" if i == 0 else f"n{i}") for i in range(16)] + [("end",)] * 16, [("stop",)]
     (trees / "sixteen-deep.dtb").write_bytes(fdt.encode(deep + stop))
     want["sixteen-deep"] = model(deep + stop, [])[0], []
@@ -655,8 +705,9 @@ def main() -> int:
         want[name] = f"health {health}\n", []
     rare = [f"{answer} behind {depth} buses" for depth in range(4) for answer in ("ok", "bad", "none")
             if tally[depth, answer] < (10 if answer == "none" or depth == 0 else 100)]
+    rare += [word for word in ("bank", "away", "keep", "hold", "initrd", "initrd bad") if words[word] < 5]
     if rare:
-        print(f"FAIL: the random trees hardly ask for: {rare}: {dict(tally)}")
+        print(f"FAIL: the random trees hardly ask for: {rare}: {dict(tally)} {dict(words)}")
         return 1
 
     def check(exe: pathlib.Path, work: pathlib.Path, say) -> int:

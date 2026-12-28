@@ -4,7 +4,7 @@
 // reads the DTB QEMU loaded into RAM and lets the kernel ask:
 //
 //   - dtb_init(base)             validate magic + cache header
-//   - dtb_get_memory(&b, &s)     extract /memory@... reg property
+//   - dtb_memory_reg(i, ...)     the banks of memory
 //   - dtb_get_compat_reg(...)    find first node matching compatible
 //                                string; return its first reg range
 //   - dtb_get_chosen_kaslr_seed  extract /chosen/kaslr-seed (P1-C)
@@ -114,17 +114,25 @@ int dtb_node_regs(u32 node);
 bool dtb_next_node(u32 *node);
 // Those of a kind, disabled ones too.
 bool dtb_next_compat(const char *compat, u32 *node);
-// Neither the node nor a parent of it has a `status` other than okay.
-bool dtb_node_enabled(u32 node);
+// What `status` says of a node and all its parents. Use only what is on; what keeps us
+// away from something is void only when it is off.
+enum dtb_state {
+    DTB_STATE_ON,       // each has none, or "okay"
+    DTB_STATE_OFF,      // one of them says "disabled"
+    DTB_STATE_OTHER,    // "reserved", "fail", a word nobody knows, or two of them
+};
+enum dtb_state dtb_node_state(u32 node);
+bool dtb_node_enabled(u32 node);        // it is on
 
-// The idx-th bank of memory, over all enabled nodes with device_type "memory" at
-// the root and all their tuples, empty ones passed over.
-enum dtb_reg dtb_memory_reg(u32 idx, u64 *pa, u64 *size);
+// The idx-th bank of memory, over all nodes with device_type "memory" at the root and all
+// their tuples, empty ones passed over. *ours: the node is on. The RAM of one that is not
+// is somebody else's, and still no place for a device.
+enum dtb_reg dtb_memory_reg(u32 idx, u64 *pa, u64 *size, bool *ours);
 
 // The idx-th entry of the header's table of reserved memory.
 enum dtb_reg dtb_memreserve(u32 idx, u64 *pa, u64 *size);
 
-// The enabled children of /reserved-memory, one by one: start with .node =
+// The children of /reserved-memory that are not off, one by one: start with .node =
 // DTB_NODE_NONE and hand the same record back. One without registers
 // (dtb_node_regs == 0) names no place: it asks a system to find one.
 struct dtb_reserved {
@@ -139,9 +147,6 @@ bool dtb_next_reserved(struct dtb_reserved *r);
 // The word that starts a CPU which waits in firmware's code (`cpu-release-addr`), node
 // after node, those of disabled CPUs too. Start with DTB_NODE_NONE; NONE is the end.
 enum dtb_reg dtb_next_release(u32 *node, u64 *pa);
-
-// The first bank alone.
-bool dtb_get_memory(u64 *base, u64 *size);
 
 // Find the first node whose "compatible" property contains `compat`,
 // then return its first `reg` (base, size) pair.
@@ -210,8 +215,7 @@ bool dtb_get_compat_spi(const char *compat, u32 *out_intid, bool *out_level);
 // repeated parent phandle (falling back to the documented QEMU-virt/ARM
 // layout: GIC #address-cells=2 + #interrupt-cells=3); only the universal
 // GIC #interrupt-cells=3 specifier (`<type intid flags>`, type 0 = SPI) is
-// assumed -- the same "assume the universal cell layout" house style as
-// dtb_get_memory.
+// assumed.
 //
 // Returns true + *out_gic_intid (an ABSOLUTE GIC SPI INTID, >= 32) on a
 // clean SPI match; false if the node/property is absent or malformed, the
@@ -273,13 +277,11 @@ bool dtb_wipe_seeds(void);
 void dtb_wipe_seeds_in(u8 *copy, u8 *orig);
 #endif // KERNEL_TESTS
 
-// P4-E: read /chosen/linux,initrd-start + linux,initrd-end as u64
-// big-endian addresses (QEMU virt #address-cells=2 publishes 8-byte
-// cells; 4-byte cells also accepted for portability). Returns true
-// on a clean read (both properties present + end > start > 0); false
-// on absence or malformation. The values are physical addresses; the
-// kernel's direct map provides the KVA via pa_to_kva.
-bool dtb_get_chosen_initrd(u64 *start, u64 *end);
+// Where the loader put the initial file system: /chosen's linux,initrd-start and
+// linux,initrd-end, each of one or two cells. NONE without them or when it is empty; BAD
+// when one is missing, is there twice or has another length, when two nodes have a pair,
+// or when it ends before it starts.
+enum dtb_reg dtb_chosen_initrd(u64 *start, u64 *end);
 
 // CPU enumeration (P2-Ca). Counts and inspects /cpus/cpu@* nodes —
 // identified by device_type = "cpu". QEMU virt convention: each

@@ -18,7 +18,7 @@ static paddr_t lower(paddr_t a, paddr_t b) { return a < b ? a : b; }
 static paddr_t higher(paddr_t a, paddr_t b) { return a > b ? a : b; }
 
 void ram_map_init(struct ram_map *m) {
-    m->banks.n = m->held.n = m->nomap.n = 0;
+    m->ram.n = m->banks.n = m->held.n = m->nomap.n = 0;
     m->top = RAM_LAST;
 }
 
@@ -44,9 +44,11 @@ static bool unite(struct ram_list *l, struct ram_range r) {
 }
 
 bool ram_add_bank(struct ram_map *m, u64 start, u64 size) {
+    if (size == 0) return true;
     if (wraps(start, size)) return false;
-    const struct ram_range r = { page_up(start), page_down(start + size) };
-    return r.start >= r.end || unite(&m->banks, r);
+    const struct ram_range some = { page_down(start), page_up(start + size) };
+    const struct ram_range whole = { page_up(start), page_down(start + size) };
+    return unite(&m->ram, some) && (whole.start >= whole.end || unite(&m->banks, whole));
 }
 
 bool ram_hold(struct ram_map *m, u64 start, u64 size, bool nomap) {
@@ -154,7 +156,7 @@ bool ram_meets_held(const struct ram_map *m, u64 start, u64 size)  { return meet
 bool ram_meets_nomap(const struct ram_map *m, u64 start, u64 size) { return meets(&m->nomap, start, size); }
 
 bool ram_touches(const struct ram_map *m, u64 start, u64 size) {
-    return meets(&m->banks, start, size) || meets(&m->held, start, size);
+    return meets(&m->ram, start, size) || meets(&m->held, start, size);
 }
 
 bool ram_covers(const struct ram_map *m, u64 start, u64 size) {

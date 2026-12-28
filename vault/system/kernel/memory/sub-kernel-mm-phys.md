@@ -96,12 +96,9 @@ table lists it as a trigger surface in its own right.
   guard pages not at all. The cross-Proc copy asks it before making a kernel
   pointer from a user leaf's address, because a device's registers are outside
   the zone and have no alias ([[sub-kernel-mmu]]).
-- `phys_range_touches_ram(pa, size)`: whether a range shares a byte with the
-  memory bank the DTB names, which is the zone plus whatever the direct map's
-  8 GiB cap left out above it. `kobj_mmio_create` asks it, so that no device
-  window lies over that bank ([[sub-kernel-hwcap]]). The DTB parser reads one
-  bank; a machine with a second one is not covered, here or anywhere else in
-  the allocator.
+- `phys_range_touches_ram(pa, size)`: whether a range has a byte in a page with
+  any RAM in it, used by us or not, or in anything held. `kobj_mmio_create` asks
+  it, so that no device window lies over memory ([[sub-kernel-hwcap]]).
 
 ## Mechanism
 
@@ -110,26 +107,29 @@ A real board has more than one bank, holes between them and pages that its firmw
 and until now the allocator, the direct map and the claims of hardware registers each had
 an idea of their own where RAM is. `struct ram_map` is there to be asked by all of them; the allocator and the refusal of
 claims over RAM do, the direct map does not yet. It has
-three sorted lists of whole pages in which no two ranges touch: the banks, what is held,
-and the part of it that nobody may map. A bank counts with the pages that lie in one of
-its tuples whole, a hold with every page it touches. An addition that wraps or finds the
+four sorted lists of whole pages in which no two ranges touch: every page with a byte of
+RAM in it, the banks (the pages that lie whole in one tuple), what is held, and the part of
+it that nobody may map. Only the claims of hardware ask the first: a page that a bank fills
+in part is of no use to us, and no device's either. A hold counts with every page it touches. An addition that wraps or finds the
 list of 32 full is refused, and the boot has to stop on it: a map that is short of
 something would give out a page that is somebody's.
 
 One number, `top`, says how much of the RAM is used. The reach of the direct map, the
 span from the first bank (which decides how many frames there are) and the sum each lower
-it. RAM above it stays in the banks, so that no hardware claim can have it. One walk,
+it. RAM above it stays in the lists, so that no hardware claim can have it. One walk,
 "the banks below `top` less a list", gives the free runs with one list and the mapped
 runs with the other.
 
 The file knows no device tree and no register. `tools/test-ram-map.py` holds it against
 one flag for each of 96 pages, over 120,000 random maps at address 0, at 1 GiB and at the
-last address there is; 46 planted faults, all seen.
+last address there is; 51 planted faults, all seen.
 
 **From the tree to the map** (`mm/ramtree.c`). `phys_discover` runs once, right before the
-banner's line on memory. In go the banks, the limits, and what firmware keeps: the
+banner's line on memory. In go the banks (one whose node is not on is held and never
+mapped), the limits, and what firmware keeps: the
 header's table, every `/reserved-memory` with a place, and the page of each word that
-releases a CPU, a disabled one's too, for it waits there. Then what the loader placed is
+releases a CPU, a disabled one's too, for it waits there. No such word lies on a byte of
+the kernel, the tree or the file system. Then what the loader placed is
 asked against that. The kernel, the tree and the initial file system each lie in one bank
 of the memory in use, on nothing that may not be mapped, and not on each other; the
 kernel not on anything that firmware keeps either. Firmware may name the tree in its own
@@ -138,10 +138,10 @@ table. Last come our own holds: page 0 where it is RAM, the kernel from the star
 line that has the name, the reason and the range. A request for room (`size` without
 `reg`) is no place and is passed over.
 
-`tools/test-board-ram.py` takes 33 boards from their trees to the pages given out, with
+`tools/test-board-ram.py` takes 42 boards from their trees to the pages given out, with
 the real reader, map and buddy: the uConsole's and QEMU's layouts written down by hand,
 and what is said when something lies over something. Every page comes from the buddy once
-and is a free one, and no merged block lies over a hole. 29 planted faults, all seen.
+and is a free one, and no merged block lies over a hole. 36 planted faults, all seen.
 
 **The frames** lie in the lowest free run that has room for them (`ram_place_frames`), one
 for each page from the first bank to the last page in use. Those of a hole or of a held

@@ -6,10 +6,10 @@
 // ends one. OUT gets one line for each answer of the reader:
 //
 //   health N                  dtb_init's reason, 0 for a sound tree; else nothing more
-//   bank, first               every bank of memory, and what dtb_get_memory says
+//   bank, away                every bank of memory, ours or somebody else's
 //   hold                      the header's table of reserved memory
 //   keep NAME nomap reusable  a child of /reserved-memory, with its registers
-//   node NAME on|off N        each node, and the number of its registers
+//   node NAME on|off|other N       each node, and the number of its registers
 //   kind, each                dtb_get_compat_reg_n and dtb_for_each_compat_reg
 //   initrd
 //
@@ -34,18 +34,6 @@ static void registers(FILE *out, u32 node) {
     }
     if (dtb_node_reg(node, n < 0 ? 0 : (u32)n, &pa, &size) != (n < 0 ? DTB_REG_BAD : DTB_REG_NONE)) quit(5);
     fprintf(out, "\n");
-}
-
-static void all(FILE *out, const char *what, enum dtb_reg (*ask)(u32, u64 *, u64 *)) {
-    for (u32 i = 0;; i++) {
-        u64 pa, size;
-        const enum dtb_reg r = ask(i, &pa, &size);
-        if (r == DTB_REG_NONE) return;
-        fprintf(out, "%s", what);
-        say(out, r, pa, size);
-        fprintf(out, "\n");
-        if (r == DTB_REG_BAD) return;
-    }
 }
 
 struct each { FILE *out; u32 seen, stop; };
@@ -86,19 +74,26 @@ static int show(size_t shift, const char *in, const char *to, char **kinds) {
     fprintf(out, "health %d\n", dtb_health());
     if (sound != (dtb_health() == DTB_SOUND) || sound != dtb_is_ready()) return 5;
     u64 a = 0, b = 0;
+    bool ours;
     if (!sound) {
         u32 node = DTB_NODE_NONE;
         struct dtb_reserved r = { .node = DTB_NODE_NONE };
-        const bool silent = !dtb_next_node(&node) && !dtb_next_reserved(&r) && !dtb_get_memory(&a, &b) &&
-                            dtb_memreserve(0, &a, &b) != DTB_REG_OK && !dtb_get_chosen_initrd(&a, &b);
+        const bool silent = !dtb_next_node(&node) && !dtb_next_reserved(&r) && dtb_memory_reg(0, &a, &b, &ours) != DTB_REG_OK &&
+                            dtb_memreserve(0, &a, &b) != DTB_REG_OK && dtb_chosen_initrd(&a, &b) != DTB_REG_OK;
         return fclose(out) != 0 ? 2 : silent ? 0 : 5;
     }
-    all(out, "bank", dtb_memory_reg);
-    fprintf(out, "first");
-    const bool any = dtb_get_memory(&a, &b);
-    say(out, any ? DTB_REG_OK : DTB_REG_NONE, a, b);
-    fprintf(out, "\n");
-    all(out, "hold", dtb_memreserve);
+    enum dtb_reg r = DTB_REG_OK;
+    for (u32 i = 0; r == DTB_REG_OK && (r = dtb_memory_reg(i, &a, &b, &ours)) != DTB_REG_NONE; i++) {
+        fprintf(out, r == DTB_REG_BAD || ours ? "bank" : "away");
+        say(out, r, a, b);
+        fprintf(out, "\n");
+    }
+    for (u32 i = 0; (r = dtb_memreserve(i, &a, &b)) != DTB_REG_NONE; i++) {
+        fprintf(out, "hold");
+        say(out, r, a, b);
+        fprintf(out, "\n");
+        if (r == DTB_REG_BAD) break;
+    }
     for (struct dtb_reserved r = { .node = DTB_NODE_NONE }; dtb_next_reserved(&r); ) {
         fprintf(out, "keep %s%s%s", r.name, r.nomap ? " nomap" : "", r.reusable ? " reusable" : "");
         registers(out, r.node);
@@ -106,12 +101,16 @@ static int show(size_t shift, const char *in, const char *to, char **kinds) {
     for (u32 node = DTB_NODE_NONE; dtb_next_node(&node); ) {
         const char *name;
         if (!dtb_node_at(node, &name, NULL)) return 5;
-        fprintf(out, "node %s %s", *name ? name : "/", dtb_node_enabled(node) ? "on" : "off");
+        const enum dtb_state state = dtb_node_state(node);
+        if (dtb_node_enabled(node) != (state == DTB_STATE_ON)) return 5;
+        fprintf(out, "node %s %s", *name ? name : "/", state == DTB_STATE_ON ? "on" : state == DTB_STATE_OFF ? "off" : "other");
         registers(out, node);
     }
     for (char **k = kinds; *k; k++) kind(out, *k);
-    if (dtb_get_chosen_initrd(&a, &b))
+    if ((r = dtb_chosen_initrd(&a, &b)) == DTB_REG_OK)
         fprintf(out, "initrd %llx-%llx\n", (unsigned long long)a, (unsigned long long)b);
+    else if (r == DTB_REG_BAD)
+        fprintf(out, "initrd bad\n");
     return fclose(out) != 0 ? 2 : 0;
 }
 

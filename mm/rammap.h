@@ -22,7 +22,8 @@ struct ram_list {
 #define RAM_USED_MAX (8ull << 30)
 
 struct ram_map {
-    struct ram_list banks;      // all RAM there is, also what we do not use
+    struct ram_list ram;        // every page with a byte of RAM in it
+    struct ram_list banks;      // the whole pages of RAM, also those we do not use
     struct ram_list held;       // never given out
     struct ram_list nomap;      // held, and in no map of ours either
     paddr_t top;                // of the banks we use what lies below
@@ -30,8 +31,8 @@ struct ram_map {
 
 void ram_map_init(struct ram_map *m);
 
-// Both take bytes. Of a bank only its whole pages count, of a hold every page it
-// touches. An empty one is nothing. False when it wraps or the map has no place left:
+// Both take bytes. Of a bank only its whole pages can be used, of a hold every page it
+// touches is held. An empty one is nothing. False when it wraps or the map has no place left:
 // a map that is short of something must not be used.
 bool ram_add_bank(struct ram_map *m, u64 start, u64 size);
 bool ram_hold(struct ram_map *m, u64 start, u64 size, bool nomap);

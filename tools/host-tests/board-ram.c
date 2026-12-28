@@ -3,7 +3,7 @@
 //
 // Its input has a line "BLOB OUT IMAGE IMAGE_END TREE TREE_SIZE REACH" for each board,
 // numbers in hex; each is answered with a line, the status. OUT gets the reason of a
-// refusal, or the map: banks, held, nomap, the frames, the free runs, and the pages
+// refusal, or the map: all RAM when it is not the banks, banks, held, nomap, the frames, the free runs, and the pages
 // that are used and free. Then every page is taken from the buddy, one by one, and has
 // to be a free one and to come once; and when all are back no block may lie over a page
 // that was not free. Status: 0 done, 5 the buddy did not agree, 2 anything else.
@@ -71,6 +71,7 @@ static int board(const char *in, const char *to, struct ram_boot b) {
         fprintf(out, "%s %s\n", f.who, f.why);
         return fclose(out) != 0 ? 2 : 0;
     }
+    if (m.ram.n != m.banks.n || memcmp(m.ram.r, m.banks.r, m.ram.n * sizeof m.ram.r[0])) list(out, "ram", &m.ram);
     list(out, "bank", &m.banks);
     list(out, "held", &m.held);
     list(out, "nomap", &m.nomap);

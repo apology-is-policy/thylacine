@@ -93,9 +93,8 @@
 #                     RNDR; THYLACINE_NO_RNG=1 attaches no virtio-rng), and the
 #                     boot must refuse userspace before the suite (vote 18) →
 #                     "EXTINCTION: CSPRNG unseeded: ..." with "  tests:" absent
-#   seeds_left      — the wipe of the firmware's seeds (dtb_wipe_seeds) finds no
-#                     tree that was read, and says that nothing was wiped; the
-#                     boot must refuse userspace before the suite (I-16) →
+#   seeds_left      — the wipe of the firmware's seeds (dtb_wipe_seeds) wipes
+#                     nothing and says so; the boot must refuse userspace before the suite (I-16) →
 #                     "EXTINCTION: the device tree's seeds could not be wiped; ..."
 #                     with "  tests:" absent
 #

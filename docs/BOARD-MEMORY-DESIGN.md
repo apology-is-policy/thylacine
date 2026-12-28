@@ -28,7 +28,7 @@ The first fixture is the operator's own unit and, with the same tuples, a Raspbe
 memory@0 reg  0_00000000 3b400000      7c000000 -> 0_fc000000 + 02000000
               0_40000000 bc000000      40000000 -> 0_ff800000 + 00800000
 cpu-release-addr d8 e0 e8 f0           memreserve: the first 4 KiB
-reserved-memory: two no-map children on one page in the hole; a dynamic reusable 512 MiB request
+reserved-memory: two no-map children on two adjacent pages in the hole; a dynamic reusable 512 MiB request
 ```
 
 ## 2. What must hold
@@ -128,7 +128,7 @@ bitmap of pages with random banks and holds, millions of them, and planted fault
   64 MiB in one free run for frames and tables together.
 - `phys_total_pages` counts pages of banks and not the span, or the reserve in `capacity_init` would
   count the hole. `phys_pa_is_ram` and `phys_range_touches_ram` ask the map; the second also sees the
-  holds, for the NVRAM page is no device either.
+  holds, for the two NVRAM pages are no device either.
 - `mem:` in the banner keeps its form with the sum and the first base, so QEMU's line does not change
   by a letter. A board with more than one bank gets one line more for each.
 
@@ -289,6 +289,17 @@ To be worked into sections 3, 4 and 6 with M1 and M4; each needs a test or a sta
     counts, not the first alone. Done in M1.
 15. `lib/dtb.c` is built with `-mstrict-align`: it runs with the MMU off, and clang joined the loads of two
     cells. M4 asks the same of the other C that runs there (`kaslr.c`, `mmu.c`).
+
+16. **What keeps us away from memory is void only when the tree says so plainly** (Astra, 900). A child of
+    `/reserved-memory` counts unless a `status` on its way says "disabled", once; "reserved", "fail", an unknown
+    word or two of them hold it. RAM whose node is not on is somebody else's (the secure world's): held, never
+    mapped. A page that a bank fills only in part is not given out, and is refused to a hardware claim all the same.
+17. **The word that starts a CPU lies on nothing that was loaded**, to the byte, although firmware may name the tree
+    and the cpio in its own table (Astra, 900). Whether it lies on a `no-map` page is asked where the word is
+    written (the start of the other CPUs, after M4): the direct map does not reach it there, so it needs a mapping
+    of its own.
+18. The pair that names the initial file system is one or two cells each, both in one `/chosen` and once. Anything
+    else stops the boot: half a pair read as "no file system" starts a machine without its programs.
 
 ## 12. M2 as decided before it was written (2026-12-28; written the same day, `mm/rammap.c`)
 
