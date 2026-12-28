@@ -39,6 +39,7 @@
 #include "pte.h"
 #include "asid.h"             // asid_hw_bits (TCR_EL1.AS sizing, RW-1 B-F1)
 #include "hwfeat.h"           // hw_icache_aliasing (arch_icache_sync_range)
+#include "sctlr.h"
 #include "sections.h"         // kernel.ld: the image, section and boot-stack bounds
 
 #include <stddef.h>           // size_t (P3-Bb mmu_map_mmio)
@@ -488,9 +489,16 @@ void mmu_build_first(u64 slide, paddr_t tree, u64 tree_size) {
      TCR_T1SZ_48BIT | TCR_TG1_4K | TCR_SH1_INNER | TCR_ORGN1_WB | TCR_IRGN1_WB | \
      TCR_IPS_VALUE)
 
-#define SCTLR_M  (1ull << 0)
-#define SCTLR_C  (1ull << 2)
-#define SCTLR_I  (1ull << 12)
+#define TCR_E0PD1        (1ull  << 56)        // FEAT_E0PD: a program's look into TTBR1 faults in no time
+                                              // that says whether something is there
+
+// Whether the CPU has it: ID_AA64MMFR2_EL1.E0PD. No program has a use for the upper half, and by
+// the time that a fault takes it could find the kernel's slide (I-16).
+static inline u64 tcr_e0pd1(void) {
+    u64 mmfr2;
+    __asm__ __volatile__("mrs %0, S3_0_C0_C7_2" : "=r"(mmfr2));
+    return (mmfr2 >> 60) ? TCR_E0PD1 : 0ull;
+}
 
 // mmu_program_this_cpu — program the MMU registers on the calling CPU
 // using the already-built page tables (l0_ttbr0 / l0_ttbr1). Idempotent
@@ -499,7 +507,7 @@ void mmu_build_first(u64 slide, paddr_t tree, u64 tree_size) {
 // Called from:
 //   1. start.S on the boot CPU, after mmu_build_first and the sweep of
 //      the caches.
-//   2. secondary CPUs from start.S after PSCI brings them up — they
+//   2. secondary CPUs from start.S as they come up — they
 //      re-use the primary's tables, the first map's image among them.
 //
 // SMP coherence: TTBR0 / TTBR1 point at tables the primary builds past
@@ -521,11 +529,11 @@ void mmu_build_first(u64 slide, paddr_t tree, u64 tree_size) {
 // MMU OFF and returns with it ON — a call frame would be PUSHED as a
 // non-coherent Device write and POPPED as a cacheable read of possibly
 // stale lines. It must remain a frameless register-only leaf: no calls
-// (asid_hw_bits below is a static-inline mrs — keep it that way), no
+// (asid_hw_bits and tcr_e0pd1 below are static-inline mrs — keep them that way), no
 // locals that spill. Verified by disassembly at #214; re-check if this
 // function grows.
 void mmu_program_this_cpu(void) {
-    u64 tcr = (u64)TCR_VALUE | (asid_hw_bits() == 16u ? TCR_AS_16BIT : 0ull);
+    u64 tcr = (u64)TCR_VALUE | (asid_hw_bits() == 16u ? TCR_AS_16BIT : 0ull) | tcr_e0pd1();
     __asm__ __volatile__(
         "msr mair_el1, %0\n"
         "msr tcr_el1, %1\n"
@@ -564,7 +572,7 @@ void mmu_program_this_cpu(void) {
            "r" (tcr),
            "r" ((u64)(uintptr_t)l0_ttbr0),
            "r" ((u64)(uintptr_t)l0_ttbr1),
-           "r" ((u64)(SCTLR_M | SCTLR_C | SCTLR_I))
+           "r" ((u64)SCTLR_EL1_MCI)
         : "x9", "memory"
     );
 }

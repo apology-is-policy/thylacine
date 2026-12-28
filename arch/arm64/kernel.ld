@@ -13,7 +13,7 @@
  *   entries in .rela.dyn) let the boot stub slide the runtime VA by a
  *   randomized window-aligned offset, applied via the slide computed
  *   in arch/arm64/kaslr.c. The boot stub runs at LMA initially (TTBR0
- *   identity-maps the low 4 GiB), applies relocations, sets up TTBR1
+ *   maps the image and the device tree at their own addresses), applies relocations, sets up TTBR1
  *   to map the randomized high VA range to LMA, then long-branches
  *   into high VA and continues from there.
  *

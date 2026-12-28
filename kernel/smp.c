@@ -442,7 +442,16 @@ static void spin_cpu_on(const struct dtb_cpu *cpu, u64 entry) {
     __asm__ __volatile__("sev" ::: "memory");
 }
 
+// Threads go from one CPU to another, and what is signed on one is checked on the next.
+static u64 g_boot_sctlr;
+static u64 read_sctlr(void) {
+    u64 v;
+    __asm__ __volatile__("mrs %0, sctlr_el1" : "=r"(v));
+    return v;
+}
+
 unsigned smp_init(void) {
+    g_boot_sctlr = read_sctlr();
     g_cpu_count = dtb_cpu_count();
     if (g_cpu_count == 0 || g_cpu_count > DTB_MAX_CPUS) {
         uart_puts("  smp: CPUs that are on in the device tree: ");
@@ -503,6 +512,10 @@ unsigned smp_init(void) {
             if (wait_for_flag(&g_cpu_alive[i], SMP_BRINGUP_TIMEOUT_MS)) {
                 brought_up++;
                 g_cpu_online_count++;
+                // Its byte went past the caches, and one of them may hold the line from before.
+                // It has made its last store there, so whoever reads the byte after this sees it.
+                if (!mailbox_read(&g_cpu_online[i]))
+                    extinction("smp: a CPU runs whose first sign is not in memory");
             } else {
                 // #214: read both mailbox bytes through the CIVAC
                 // protocol (the secondary wrote them non-coherently) and
@@ -576,6 +589,8 @@ void per_cpu_main(int cpu_idx) {
     if (cpu_idx <= 0 || cpu_idx >= (int)DTB_MAX_CPUS) {
         extinction("per_cpu_main: invalid cpu_idx");
     }
+    if (read_sctlr() != g_boot_sctlr)
+        extinction("smp: this CPU's SCTLR_EL1 is not the boot CPU's");
 
     // RW-2 2A-F4: the PSCI context_id (`cpu_idx` -- used for this CPU's stack
     // slot, sched_init, and the per-CPU idle) and smp_cpu_idx_self()
@@ -647,6 +662,7 @@ void per_cpu_main(int cpu_idx) {
     //   2. The first WFI in the idle loop has IRQs unmasked, so an
     //      incoming IPI_RESCHED actually wakes it.
     smp_cpu_ipi_init((unsigned)cpu_idx);
+    exception_bus_error_look("another CPU's part of the GIC");
 
     g_cpu_stage[(unsigned)cpu_idx * SMP_MAILBOX_BYTES] = SMP_STAGE_GIC;
 

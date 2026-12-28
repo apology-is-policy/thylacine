@@ -70,6 +70,7 @@ void test_clock_look_invents_no_time(void);
 void test_clock_alarm_rings_the_look(void);
 void test_clock_polling_leaves_the_alarm_alone(void);
 void test_hardening_detect_smoke(void);
+void test_hardening_nothing_inherited(void);
 void test_hwdebug_dfr0_enumerate(void);
 void test_hwdebug_arm_disarm_roundtrip(void);
 void test_hwdebug_bp_table(void);

@@ -79,6 +79,11 @@ The interrupt number is fixed by the architecture; a compile-time assertion
 pins it, so a regression in the number-mapping helper fails the build rather
 than silently arming an interrupt nobody handles.
 
+`timer_enable_el0_counter_access`, on every CPU, lets programs read the two counters and gives them nothing else:
+`CNTKCTL_EL1` is written whole (2026-12-28). It was OR-ed until then, and of the bits that a loader may have left there one is
+a program's access to the virtual timer, which is this kernel's tick: a program that turned that off and went on
+computing had its CPU for good ([[inv-i8]]). `hardening.nothing_inherited` sets the bits and wants them gone.
+
 ## Mechanism
 
 **Bring-up.** Read the counter frequency; ending the world if firmware left it

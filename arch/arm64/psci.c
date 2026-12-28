@@ -11,6 +11,9 @@
 
 #include "psci.h"
 
+#include "sections.h"
+#include "uart.h"
+
 #include <thylacine/dtb.h>
 #include <thylacine/extinction.h>
 #include <thylacine/types.h>
@@ -22,6 +25,10 @@ bool psci_init(void) {
     if (g_initialized) return g_conduit != DTB_PSCI_NONE;
 
     g_conduit = dtb_psci_method();
+    if (g_conduit == DTB_PSCI_HVC && _entered_at_el2) {
+        uart_puts("  psci:  not used: the device tree asks for HVC, and nobody is at EL2 since we left it\n");
+        g_conduit = DTB_PSCI_NONE;
+    }
     g_initialized = true;
     return g_conduit != DTB_PSCI_NONE;
 }

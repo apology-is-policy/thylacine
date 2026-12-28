@@ -476,6 +476,7 @@ void boot_main(void) {
     if (!gic_init()) {
         extinction("gic_init returned false (no extinction caught — bug?)");
     }
+    exception_bus_error_look("the memory, the console and the GIC");
     if (!timer_init(SCHED_TICK_HZ)) {
         extinction("timer_init failed (CNTFRQ_EL0 = 0 or hz out of range)");
     }
@@ -648,6 +649,8 @@ void boot_main(void) {
         }
     }
 
+    exception_bus_error_look("the random number generator and the clock");
+
     // Vote 18 (PORTABILITY.md section 6): no EL0 code runs on an unseeded pool.
     // This reseed is the last one before the suite's probes and init, and
     // g_rng_seeded never goes back to false, so every exec after this line
@@ -693,6 +696,7 @@ void boot_main(void) {
     // own -- BARs are assigned lazily from dtb_pci_mem_window on the first claim.
     kobj_pci_init();
     pci_irq_init();
+    exception_bus_error_look("the PCI bus and its interrupts");
 
     // W1.5: boot-time LSE alternatives-patching. Rewrites the LL/SC atomic
     // sites (the spinlock test-and-set, the Spoor/SrvConn refcounts, the
@@ -710,6 +714,7 @@ void boot_main(void) {
     // flips its online flag + parks at WFI; primary waits with timeout. One
     // that cannot be started, or does not come up, ends the boot.
     if (!psci_init()) bcm2835_pm_init();
+    exception_bus_error_look("what switches the machine off");
     unsigned secondaries_online = smp_init();
 
     // Take the first map away: the image and the firmware's device tree at their own
@@ -852,6 +857,7 @@ void boot_main(void) {
 
     // The clock chip's interrupt, for the wall clock's look at the chip.
     clockwatch_init();
+    exception_bus_error_look("the interrupts of the console and of the clock");
 
     // G-3 (R2-F3): the orphaned-weave reaper -- force-reclaims a dead
     // compositor's stale client weave mappings after a bounded grace

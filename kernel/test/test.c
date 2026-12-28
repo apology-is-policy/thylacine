@@ -1179,6 +1179,7 @@ struct test_case g_tests[] = {
                                        test_clock_polling_leaves_the_alarm_alone,
                                                                            false, NULL },
     { "hardening.detect_smoke",        test_hardening_detect_smoke,        false, NULL },
+    { "hardening.nothing_inherited", test_hardening_nothing_inherited, false, NULL },
     { "alternatives.patch_applied",    test_alternatives_patch_applied,    false, NULL },
     { "alternatives.atomics_correct",  test_alternatives_atomics_correct,  false, NULL },
     { "context.create_destroy",        test_context_create_destroy,        false, NULL },

@@ -107,6 +107,9 @@ behaviour, and exec init.
   test build, which would die under failed probe execs instead. The pool
   never returns to unseeded ([[sub-kernel-content]]), so the check holds for
   every exec after it.
+- **A bus error is asked for behind each step that touches a device for the first time** (2026-12-28,
+  [[sub-kernel-exception]]): the memory, the console and the GIC; the generator and the clock; PCI; what ends the machine; the
+  console's and the clock's interrupts.
 - **The firmware's seeds wiped after their last reader and before the first
   program** (2026-12-28). `kaslr_init` and the CSPRNG's two boot collections read
   `/chosen`'s seeds; the second of those is the strong reseed above. Right after

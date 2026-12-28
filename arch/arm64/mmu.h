@@ -1,17 +1,14 @@
 // ARM64 MMU — page table setup + enable.
 //
-// At P1-C: identity-map the low 4 GB so the kernel's existing physical
-// addresses remain valid after MMU enable, with per-section permissions
-// (W^X invariant I-12 enforced at PTE bit level) and Device-nGnRnE
-// attributes for MMIO regions (PL011 et al). KASLR (kernel-image
-// relocation into TTBR1's high half) and TTBR1 mappings beyond a stub
-// are deferred to P1-C-extras (the next sub-chunk).
+// The first map holds the image and the firmware's device tree at their own
+// addresses (TTBR0, until the last secondary is up) and the kernel's high half
+// (TTBR1: the image at its slide, the direct map of memory that is ours, the
+// vmalloc range with the devices' registers). Per-section permissions hold
+// W^X (I-12) in each leaf. Nothing else is mapped, for a CPU may read ahead in
+// whatever is.
 //
-// Per ARCHITECTURE.md §6 (memory management) and §24 (W^X invariant).
-//
-// The implementation uses 2 MiB block descriptors at L2 for bulk RAM and
-// 4 KiB pages at L3 for the kernel image (so .text / .rodata / .data /
-// .bss can each carry their own attributes).
+// Per ARCHITECTURE.md §6 (memory management) and §24 (W^X invariant), and
+// docs/BOARD-MEMORY-DESIGN.md.
 
 #ifndef THYLACINE_ARCH_ARM64_MMU_H
 #define THYLACINE_ARCH_ARM64_MMU_H
@@ -188,9 +185,9 @@ void mmu_map_ram(struct ram_map *ram);
 // mapping is Device-nGnRnE attribute (per ARM ARM B2.7.2 — strongly-
 // ordered, no gathering, no reordering, no early write acknowledgement).
 //
-// `pa` and `size` need not be page-aligned; the implementation rounds
-// down `pa` and rounds up `size` to PAGE_SIZE. Returns NULL on out-of-
-// vmalloc-space; extincts on misuse (pa+size overflow, etc.).
+// `pa` begins a page, `size` is rounded up to one: whoever has registers
+// inside a page maps the page and adds the place. Extincts on anything else,
+// and when the range is full: every caller is the kernel's own.
 //
 // Idempotent: calling twice with the same (pa, size) returns two
 // DIFFERENT kvas, both mapping the same PA. Caller is responsible for

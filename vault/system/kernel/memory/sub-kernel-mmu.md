@@ -307,6 +307,10 @@ the kernel reserved for its own devices, so a holder of the broad hardware
 allowance could claim a window over the kernel image; that leaf was in the
 zone, and a copy through the image's read-only alias took a permission fault.
 
+**`TCR_EL1.E0PD1`** is set where `ID_AA64MMFR2_EL1.E0PD` says that there is one (2026-12-28): a program's look at the upper
+half faults then in a time that does not say whether something is mapped there, which would give it the kernel's slide
+([[inv-i16]]). A Cortex-A72 has no such bit.
+
 **`mmu_pa_bits`** is the number of physical address bits a translation may
 output: the CPU's implemented size (`ID_AA64MMFR0_EL1.PARange`), capped at the
 40 that `TCR_EL1.IPS` is programmed for (a static assertion ties the cap to

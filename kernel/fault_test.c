@@ -589,6 +589,13 @@ void fault_test_run(void) {
     (void)power_write(kproc(), "reboot", 6);
 #endif
     uart_puts("FAIL: the machine is still there\n");
+#elif defined(THYLACINE_FAULT_TEST_el2_trap)
+    // From a kernel that came from EL2: the CPU ends there, and tools/board-boots.py --stop reads why.
+    uart_puts("  fault-test: invoking el2_trap...\n");
+    __asm__ __volatile__("hvc #0" ::: "x0", "x1", "x2", "x3", "memory", "cc");
+    uart_puts("FAIL: the HVC came back\n");
+#elif defined(THYLACINE_FAULT_TEST_bus_error)
+    uart_puts("FAIL: an SError waits since start.S, and nobody has asked\n");
 #else
     // No fault test selected — production build.
 #endif

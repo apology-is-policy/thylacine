@@ -10,15 +10,15 @@
 // Bootloader (QEMU's load_aarch64_image, EDK2 UEFI, U-Boot's bootm) hands
 // control at the start of the image (which is _start, where code0 lives)
 // with:
-//   - Exception level: EL1h on QEMU virt; EL2h on Pi 5 bare metal.
+//   - Exception level: EL1h on QEMU virt; EL2h on a board.
 //     The kernel handles both: at EL1 we proceed directly; at EL2 we
 //     drop to EL1 via the canonical SPSR_EL2 / ELR_EL2 / eret sequence
-//     (P1-C-extras). EL3 / EL0 entry is not supported and halts silently
-//     (no UART available without a stack + DTB-discovered base).
+//     (P1-C-extras). EL3 entry is not supported and leaves its number in
+//     _boot_stop (no console can be known without the tree).
 //   - x0 = DTB physical address (ARM64 Linux boot protocol).
 //   - x1..x3 = 0 (reserved).
 //   - MMU off, caches off, interrupts masked.
-//   - Single CPU executing this code; secondaries held by PSCI.
+//   - Single CPU executing this code; secondaries held by PSCI, or in a spin table.
 //
 // Header layout per Linux ARM64 booting protocol:
 //   0x00  u32  code0       executable: branch to _real_start
@@ -32,6 +32,28 @@
 //   0x38  u32  magic       0x644d5241 ("ARM\x64", little-endian)
 //   0x3C  u32  res5        0
 //   0x40  ...              _real_start
+
+#include "sctlr.h"
+
+// Whatever the caches hold of these addresses is thrown away, from x0, which begins a line of
+// any size, up to x1. Uses x2 and x3.
+.macro sweep
+    mrs     x2, ctr_el0
+    ubfx    x2, x2, #16, #4                 // DminLine: log2 of the words in a line
+    mov     x3, #4
+    lsl     x2, x3, x2
+9:  dc      ivac, x0
+    add     x0, x0, x2
+    cmp     x0, x1
+    b.lo    9b
+    dsb     sy
+.endm
+
+.macro sctlr_mmu_off reg
+    movz    \reg, #(SCTLR_EL1_MMU_OFF & 0xffff)
+    movk    \reg, #(SCTLR_EL1_MMU_OFF >> 16), lsl #16
+    msr     sctlr_el1, \reg
+.endm
 
 .section ".text._start", "ax"
 .globl _start
@@ -81,7 +103,7 @@ _real_start:
     // 1. Determine current Exception Level.
     //
     // CurrentEL[3:2] holds the EL number. We accept EL1 (proceed) and
-    // EL2 (drop to EL1). EL0 and EL3 are unexpected; halt silently.
+    // EL2 (drop to EL1). EL3 is a stop.
     //
     // After this branch:
     //   x20 = 0 if entered at EL1 directly
@@ -94,14 +116,20 @@ _real_start:
     cmp     x1, #1
     b.eq    _el1_main
     cmp     x1, #2
-    b.ne    _torpor                       // EL3 or EL0 — silent halt
+    mov     x3, #3                        // BOOT_STOP_EXCEPTION_LEVEL
+    b.ne    .Lboot_stop
     mov     x20, #1                       // for the banner, once the BSS is there
     bl      drop_to_el1
     b       _el1_main
 .size _real_start, . - _real_start
 
-// A stop that no console can tell of: too early for any. The reason stays in x3 and in
-// _boot_stop, for a debugger or for whoever reads the memory afterwards.
+// A stop that no console can tell of: too early for any, or at EL2. The reason stays in x3 and in
+// _boot_stop, for a debugger or for whoever reads the memory afterwards:
+//   1 the image is not where it has to be in its 2 MiB
+//   2 the device tree lies over it
+//   3 it was entered at EL3
+//   4 this CPU's EL2 is that of a hypervisor's host for good (HCR_EL2.E2H reads as one)
+//   5 something trapped to EL2 after we had left it; ESR_EL2 is in the upper half
 .Lboot_stop:
     adr     x1, _boot_stop
     str     x3, [x1]
@@ -121,7 +149,7 @@ _boot_stop:
 // The architecture leaves the EL2 registers undefined at reset, and firmware need not have
 // set them. Each one that has a say in what EL1 may do is given a value here; one of a
 // feature that the CPU does not have is not touched, for that is undefined too. A trap to
-// EL2 would find no handler: the machine would stop without a word.
+// EL2 all the same ends in el2_vectors, with a number.
 // ---------------------------------------------------------------------------
 .type drop_to_el1, %function
 drop_to_el1:
@@ -134,8 +162,19 @@ drop_to_el1:
     orr     x3, x3, x2
     cbz     x3, 1f
     orr     x1, x1, #(3 << 40)
-1:  msr     hcr_el2, x1
+1:
+#ifdef THYLACINE_FAULT_TEST_bus_error
+    orr     x1, x1, #(1 << 5)               // AMO
+    orr     x1, x1, #(1 << 8)               // VSE: an SError waits at EL1 from the start
+#endif
+    msr     hcr_el2, x1
     isb                                     // what follows goes by its E2H
+    mrs     x1, hcr_el2
+    mov     x3, #4                          // BOOT_STOP_E2H
+    tbnz    x1, #34, .Lboot_stop            // CNTHCTL and CPTR would mean something else
+    adrp    x1, el2_vectors
+    add     x1, x1, :lo12:el2_vectors
+    msr     vbar_el2, x1
     msr     vttbr_el2, xzr
     msr     hstr_el2, xzr
     mov     x1, #0x33ff                     // all RES1: FP and SIMD are not trapped
@@ -187,11 +226,29 @@ drop_to_el1:
     msr     S3_4_C3_C1_4, xzr               // HDFGRTR_EL2
     msr     S3_4_C3_C1_5, xzr               // HDFGWTR_EL2
 4:
-    // EL1's own control: MMU and caches off, little-endian, bits 11, 20, 22, 23, 28, 29
-    // set (RES1 in ARMv8.0).
-    movz    x1, #0x0800, lsl #0
-    movk    x1, #0x30D0, lsl #16
-    msr     sctlr_el1, x1
+    // Erratum 859971 of the Cortex-A72, r0p0 to r0p3: it may fetch the first 64 bytes of a
+    // page that is not executable when an executable one lies right before it. A program
+    // chooses where its registers of a device are mapped. The cure is Arm's: bit 32 of
+    // CPUACTLR_EL1, no prefetch of instructions. Trusted Firmware sets it itself and lets nobody
+    // else write there; the stub of the Raspberry Pi leaves it to us. At EL1 it is the
+    // hypervisor's.
+    mrs     x1, midr_el1
+    lsr     x2, x1, #4
+    movz    x3, #0xfd08                     // 0x410fd08: Arm, r0, A72
+    movk    x3, #0x410, lsl #16
+    cmp     x2, x3
+    b.ne    5f
+    and     x1, x1, #0xf
+    cmp     x1, #3
+    b.hi    5f
+    mrs     x1, S3_1_C15_C2_0               // CPUACTLR_EL1
+    tbnz    x1, #32, 5f
+    orr     x1, x1, #(1 << 32)
+    msr     S3_1_C15_C2_0, x1
+    isb
+5:
+    // EL1's own control, before EL1 is there.
+    sctlr_mmu_off x1
 
     mov     x1, #0x3C5                      // EL1h, D A I F masked
     msr     spsr_el2, x1
@@ -199,12 +256,40 @@ drop_to_el1:
     eret
 .size drop_to_el1, . - drop_to_el1
 
+// What nobody foresaw, and an HVC, which a tree may ask for though this EL2 was ours. Entered
+// with EL2's MMU off, so the store goes to memory.
+.pushsection ".text", "ax"
+.balign 2048
+.type el2_vectors, %object
+el2_vectors:
+.rept 16
+    b       el2_trap
+    .balign 128
+.endr
+.size el2_vectors, . - el2_vectors
+.type el2_trap, %function
+el2_trap:
+    mrs     x3, esr_el2
+    lsl     x3, x3, #32
+    add     x3, x3, #5                      // BOOT_STOP_EL2_TRAP
+    adrp    x1, _boot_stop
+    add     x1, x1, :lo12:_boot_stop
+    str     x3, [x1]
+    dsb     sy
+    b       _torpor
+.size el2_trap, . - el2_trap
+.popsection
+
 // ---------------------------------------------------------------------------
 // EL1 main path. Entered either directly (x20=0) or after EL2 drop (x20=1).
 // x0 holds the DTB physical address.
 // ---------------------------------------------------------------------------
 .type _el1_main, %function
 _el1_main:
+    // 1.4. The same control register whoever entered us, and at whichever level.
+    sctlr_mmu_off x1
+    isb
+
     // 1.5. Capture boot-start counter for the boot-time banner (P1-I).
     //     CNTPCT_EL0 ticks at the architectural counter frequency
     //     (CNTFRQ_EL0; ~62.5 MHz on QEMU virt, varies elsewhere).
@@ -252,6 +337,15 @@ _el1_main:
     adrp    x0, _boot_stack_top
     add     x0, x0, :lo12:_boot_stack_top
     mov     sp, x0
+
+    // 3.5. The boot protocol makes the loader clean what it loaded, and that is the file. The BSS
+    //      is only free for our use: lines of the loader's own may lie dirty over it, and one that
+    //      is written back later would come down on what we store past the cache from here on, the
+    //      page tables among it. They are thrown away before the first store. Nothing of ours is
+    //      there yet.
+    adrp    x0, _bss_start                  // both are the start of a page
+    adrp    x1, _kernel_end
+    sweep
 
     // 4. Clear BSS. [_bss_start, _bss_end), 8-byte stride.
     //    Linker script guarantees both bounds are 8-byte-aligned.
@@ -405,23 +499,15 @@ _el1_main:
     //      the image's range be in the cache at entry, and a walk or a load would find
     //      those as soon as the caches are on. So they are thrown away: `ivac` alone, for a
     //      clean would write a stale line over what was just written. Only the image's
-    //      range, which is whole pages and nobody else's; a dirty line in it would be the
-    //      loader's breach. The boot CPU alone: a secondary comes when these lines are in
-    //      use, and must never do this.
+    //      range, which is whole pages and nobody else's; a dirty line in what was loaded would
+    //      be the loader's breach, and one over the BSS went in step 3.5. The boot CPU alone: a
+    //      secondary comes when these lines are in use, and must never do this.
     dsb     sy
     isb
     mrs     x23, cntvct_el0
-    mrs     x2, ctr_el0
-    ubfx    x2, x2, #16, #4                 // DminLine: log2 of the words in a line
-    mov     x3, #4
-    lsl     x2, x3, x2
     adrp    x0, _kernel_start               // both are the start of a page
     adrp    x1, _kernel_end
-2:  dc      ivac, x0
-    add     x0, x0, x2
-    cmp     x0, x1
-    b.lo    2b
-    dsb     sy
+    sweep
 
     // 8.2. MAIR / TCR / TTBR / SCTLR: the MMU and the caches are on after this. PC is
     //      still load PA via TTBR0; we long-branch to high VA next. It is a leaf without a
@@ -724,6 +810,8 @@ secondary_entry:
     b.ne    1f
     bl      drop_to_el1                     // keeps x0
 1:
+    sctlr_mmu_off x9
+    isb
     // x0 = secondary CPU index (PSCI's context_id, or secondary_spin_entry's).
     // Validate: 0 < idx < DTB_MAX_CPUS. If out of range, hang silently
     // (no UART access — we have no MMU and no DTB-discovered base).
@@ -923,8 +1011,7 @@ secondary_bad:
 //
 // _entered_at_el2 — 1 if the kernel was entered at EL2 and dropped to EL1,
 // 0 if entered directly at EL1. Read by boot_main() for the banner's
-// el-entry diagnostic. Useful when porting to bare metal (Pi 5) where
-// firmware boots us at EL2.
+// el-entry diagnostic, and by psci_init: an HVC would end in el2_vectors.
 // ---------------------------------------------------------------------------
 .section ".bss", "aw", %nobits
 .globl _saved_dtb_ptr

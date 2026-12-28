@@ -5,6 +5,7 @@ parent: moc-kernel-boot
 title: "The pre-C stub and the image layout"
 code:
   - arch/arm64/start.S
+  - arch/arm64/sctlr.h
   - arch/arm64/kernel.ld
   - arch/arm64/early.c
   - arch/arm64/early.h
@@ -39,7 +40,7 @@ and [[sub-kernel-dtb]] has nothing to parse.
 Entry is the Linux arm64 boot protocol: MMU off, caches off, interrupts masked,
 one CPU running, `x0` = DTB physical address, aligned to eight bytes. The image lies at any
 address that is 512 KiB behind a multiple of 2 MiB, as it was linked; the pages of the tree are
-nobody else's. Entry at EL1 or EL2 is supported; EL3 and EL0 halt silently, because reporting
+nobody else's. Entry at EL1 or EL2 is supported; one at EL3 leaves a number in memory, because reporting
 the problem needs a stack and a console neither of which exists yet. On a Cortex-A72 the
 loader has to have set `CPUECTLR_EL1.SMPEN` on every core, which its manual wants before any
 maintenance of caches or TLB.
@@ -54,7 +55,9 @@ returns; if it does, the stub falls through to the halt loop.
 2 MiB, so an image that lies otherwise in its 2 MiB would jump to a wild address much later. That
 is asked first, before the exception level. A tree that begins in the image, or reaches into it,
 is refused before the BSS clear destroys it; only its header is read for that. Neither stop has a
-console to speak on: the number stays in `_boot_stop` (1 and 2), for whoever can read the memory.
+console to speak on: the number stays in `_boot_stop` (1 and 2), for whoever can read the memory. So do 3,
+an entry at EL3, 4, a CPU whose EL2 is a hypervisor's host for good (`HCR_EL2.E2H` reads as one, and the other registers of
+EL2 mean something else then), and 5, below.
 
 **Establish the exception level.** `CurrentEL` selects between proceeding directly and
 `drop_to_el1`, which the secondaries take as well where they start at EL2, by PSCI or out of a
@@ -64,9 +67,20 @@ has a say in what EL1 may do is given a value: no stage 2 and no trap, FP and th
 the counters with no offset, EL2's own timer off, the ID registers answering as they are, the
 GICv3 interface by system registers. A register of a feature that the CPU does not have is
 undefined too, so the traps of pointer authentication, the PMU, the GICv3 and FEAT_FGT are asked
-for in the ID registers first. A trap that was forgotten would find no handler at EL2, and the
-machine would stop without a word. Which path was taken is recorded and surfaced in the banner.
+for in the ID registers first. EL2 is left with vectors of its own (`el2_vectors`, 2026-12-28), which do nothing but
+leave 5 in `_boot_stop`, `ESR_EL2` in its upper half, and park the CPU: a trap that was forgotten, or an HVC, for which a
+tree may ask though that EL2 was ours. `psci_init` does not take such a tree at its word ([[sub-kernel-power]]).
+On a Cortex-A72 up to r0p3 bit 32 of `CPUACTLR_EL1` is set here, Arm's cure of erratum 859971: such a CPU may fetch
+the first 64 bytes of a page that is not executable when an executable one lies before it, and a program chooses
+where a device's registers are mapped. Firmware that keeps the register to itself has set the bit, and then nothing is written.
+Which path was taken is recorded and surfaced in the banner.
 `THYLACINE_EL2=1` makes `tools/run-vm.sh` enter at EL2.
+
+**Give `SCTLR_EL1` its value, whoever came before** (`sctlr.h`, 2026-12-28), on both ways in and on every CPU. Only
+the way from EL2 did until then; at EL1 the kernel ran with what it found, three values on three machines. It is QEMU's own
+value with the bits that are RES1 on a CPU whose programs are AArch64 alone: a stack pointer that is not on 16 bytes
+faults, a program may wait. PAC and BTI are added by `pac_apply_this_cpu` and the MMU by `mmu_program_this_cpu`; a secondary whose word is
+not the boot CPU's in the end stops the boot.
 
 **Take the stack, in the right bank.** `SPSel` is asserted to 1 *before* the
 stack pointer is written, so the write lands in `SP_EL1` regardless of how
@@ -74,7 +88,12 @@ firmware left the bank. This is [[inv-i21]] at its origin: the kernel is
 uniformly EL1h from its first instruction, so a thread's execution mode is never
 a function of its scheduling history.
 
-**Clear BSS, then make the per-CPU registers deterministic.** `TPIDR_EL0`,
+**Throw away what lies over the BSS, then clear it.** The boot protocol obliges a loader to clean what it loaded, and that
+is the file. The BSS is only free for use: lines of the loader's own may lie dirty over it, and one written back later would come
+down on what is stored past the cache from here to the MMU, the page tables among it (Linux does the same for its first
+tables). So the lines are invalidated before the first store (2026-12-28), and all of the image's once more below.
+
+**Make the per-CPU registers deterministic.** `TPIDR_EL0`,
 `TPIDR_EL1` and `TPIDRRO_EL0` have architecturally UNKNOWN reset values, so "BSS
 is zero" does not cover them — a pre-`thread_init` read of `current_thread()`
 would otherwise return firmware residue, and `TPIDR_EL0` would leak that residue
@@ -230,18 +249,17 @@ boot instead of reopening the silent window.
 
 ## Error paths
 
-Deliberately mute. A wrong entry EL, an invalid secondary index, and a
-`boot_main` that returns all reach the same halt loop with no output, because
-every reporting channel needs something not yet established. A wrong load address and a tree over
-the image leave their number in `_boot_stop`. From `early_inventory` on, a stop is an
+Deliberately mute. An invalid secondary index and a
+`boot_main` that returns reach the same halt loop with no output, because
+every reporting channel needs something not yet established. A wrong load address, a tree over
+the image, a wrong entry EL, an EL2 that is not ours to leave and a trap to one that we left have their number in `_boot_stop`. From `early_inventory` on, a stop is an
 `EXTINCTION:` line, on the console or in memory. The halt loop
 carries a branch-target landing pad even though every current reach is a direct
 branch — one instruction against the class of bug where a future indirect
 dispatch into it faults.
 
-An unsupported relocation type is the one loud failure: a breakpoint instruction,
-chosen because there is no console and no exception handler yet, so the only
-available report is to stop in a way a debugger can see.
+An unsupported relocation type is a breakpoint instruction. The vectors stand by then, at their load address, and the
+console is found, so it ends as an `EXTINCTION:` line like any other.
 
 ## Performance
 

@@ -345,7 +345,9 @@ not guaranteed live in the `smp_init` context. Because secondaries had
 always arrived first on every substrate, the loop had **never terminated
 by timeout in its entire history** — so the first real failure froze
 boot forever, silently. It now rides `timer_get_counter()` (CNTVCT_EL0,
-always advances) with `SMP_BRINGUP_TIMEOUT_MS` = 1000. And `smp_init`
+always advances) with `SMP_BRINGUP_TIMEOUT_MS` = 1000. When it ends well, the CPU's byte in `g_cpu_online` is read
+once by the mailbox protocol (2026-12-28): it was stored past the caches, one of which may still have the line from before,
+and `/ctl` and the suite read it plainly afterwards. And `smp_init`
 now **extincts on a partial bring-up** rather than continuing with
 fewer CPUs: a partially-SMP boot is a lie waiting to be verified
 around.

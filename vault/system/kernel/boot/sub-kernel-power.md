@@ -73,6 +73,9 @@ firmware takes for "halt". **Halted is not off**: the rails stay on until the bo
 controller cuts them, which is a driver program's to do. The bits that say why the machine started last stay as they
 are. If the machine is there a tenth of a second later, `off` answers as when PSCI refuses.
 
+**A tree that asks for HVC on a machine that was entered at EL2 has no PSCI** (2026-12-28): the hypervisor it counts on was
+the kernel itself until it left, so the call would end in `el2_vectors` ([[sub-kernel-boot-entry]]). `psci_init` says so in a line.
+
 It is looked for only where there is no PSCI, and the banner says then what ends the machine, or
 that nothing does. The kernel holds its registers ([[sub-kernel-content]]'s generator is held
 likewise): whoever has them can end the machine without `CAP_POWER`. The switches of the graphics unit's

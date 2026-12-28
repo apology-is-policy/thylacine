@@ -2,7 +2,7 @@
 """The entry of the kernel, its console and its CPUs on boards that QEMU's `virt` is not.
 
 usage: tools/board-boots.py --logs DIR [--jobs N] [--only NAME...] [--pi] [--list]
-                                [--no-generator] [--seconds N] [--went REGEX] [--ends REASON]
+                                [--no-generator] [--seconds N] [--went REGEX] [--ends REASON] [--stop N]
 
 Each case is one short boot of build/kernel under tools/run-vm.sh. QEMU writes down the
 device tree it would hand over, the case changes it, and the first CPU is started by way
@@ -24,7 +24,8 @@ It is quickest with a kernel that has no tests in it and no file system beside i
 boot ends where the first program is missing. For the whole suite on one of the boards,
 --seconds gives it the time and --went says how a good boot ends. A kernel built with
 THYLACINE_FAULT_TEST=machine_off or machine_reboot asks for the end of the machine: --ends
-guest-shutdown or guest-reset is what QEMU has to say of it then.
+guest-shutdown or guest-reset is what QEMU has to say of it then. One built with el2_trap ends
+at EL2 on a board that is entered there: --stop 5.
 """
 from __future__ import annotations
 
@@ -128,7 +129,8 @@ class Case:
     """A board: what is changed in its tree, how it is entered, and what must come of it."""
 
     def __init__(self, change=None, *, says: list[str | re.Pattern], silent=False, reserve=(), entry=IMAGE, tree=TREE,
-                 x0: int | None = None, cut: int | None = None, stop=0, pi=False, wire="serial", words=()):
+                 x0: int | None = None, cut: int | None = None, stop=0, pi=False, wire="serial", words=(), el2=False):
+        self.el2 = el2                          # QEMU's own board entered at EL2, with the tree of the one that is not
         self.change, self.says, self.silent, self.reserve = change, says, silent, list(reserve)
         self.entry, self.tree, self.x0, self.cut, self.stop = entry, tree, tree if x0 is None else x0, cut, stop
         self.pi, self.words = pi, words         # words: (address, value) that lie in memory at the start
@@ -304,6 +306,9 @@ CASES = {
     "two_for_one_word": Case(two_for_one_word, says=["  smp: cpu 2 cannot be started: another one waits for the same word", UNSTARTED]),
     "no_cpu_is_on": Case(lambda t: [cpu(n, status=b"disabled\0")(t) for n in range(4)], says=["  smp: CPUs that are on in the device tree: 0", "EXTINCTION: smp: the device tree has no CPU that is on"]),
     "a_cpu_does_not_come": Case(spinning(RAM + 0x20000000), says=["  smp: cpu 2 did not leave its spin table (stage 0", "EXTINCTION: smp: secondary bring-up incomplete"]),
+    # A tree that counts on a hypervisor, which we were ourselves until we left EL2.
+    "psci_by_hvc_from_el2": Case(el2=True, says=["  el-entry: EL2 -> EL1", "  psci:  not used: the device tree asks for HVC, and nobody is at EL2 since we left it",
+                                                 "  smp: cpu 1 cannot be started: it is PSCI's to start, and there is no PSCI", UNSTARTED]),
     # Other places.
     "tree_below_image": Case(tree=RAM + 0x10000, says=["  dtb:  0x0000000040010000 (parsed)", WENT]),
     "image_elsewhere": Case(entry=OTHER, says=["  uart: 0xffff8", WENT]),
@@ -316,7 +321,8 @@ CASES = {
                               says=["  mem:  the kernel lies over memory that firmware keeps (0x0000000040080000 + ", "EXTINCTION: this board's memory cannot be laid out"]),
     "memory_is_nonsense": Case(lambda t: prop(t, MEMORY, "reg", cells(RAM, 0x80000000)[:12]), silent=True,
                                says=["  mem:  a bank of memory contradicts itself in the device tree", "EXTINCTION: this board's memory cannot be laid out"]),
-    # Before the first line of C, with a number alone.
+    # Before the first line of C, with a number alone. (3 and 4, an entry at EL3 and a CPU whose EL2 is a
+    # host's for good, are on no machine that this can start.)
     "image_misplaced": Case(entry=0x50200000, silent=True, says=[], stop=1),
     "tree_in_image": Case(x0=IMAGE + 0x4000, silent=True, says=[], stop=2),
     "tree_into_image": Case(tree=IMAGE - 0x1000, cut=0x1000, silent=True, says=[], stop=2),
@@ -398,8 +404,8 @@ def symbols() -> dict[str, int]:
     return {name: v[0] - at["_kernel_start"][0] for name, v in at.items()}
 
 
-def guest(work: pathlib.Path, sockets: pathlib.Path, *more: str) -> subprocess.Popen:
-    env = dict(os.environ, THYLACINE_ACCEL="tcg", THYLACINE_NO_SHARE="1", THYLACINE_MEM_MIB=str(RAM_MIB),
+def guest(work: pathlib.Path, sockets: pathlib.Path, *more: str, el2: bool = False) -> subprocess.Popen:
+    env = dict(os.environ, **({"THYLACINE_EL2": "1"} if el2 else {}), THYLACINE_ACCEL="tcg", THYLACINE_NO_SHARE="1", THYLACINE_MEM_MIB=str(RAM_MIB),
                THYLACINE_SERIAL=f"file:{work / 'serial'}", THYLACINE_QMP_SOCK=str(sockets / "q"), THYLACINE_QMP_SOCK2=str(sockets / "r"))
     with (work / "qemu").open("wb") as log:
         return subprocess.Popen([str(ROOT / "tools/run-vm.sh"), "--", *more], cwd=ROOT, env=env,
@@ -456,7 +462,7 @@ class Kept:
 
 
 def boot(name: str, base: bytes, at: dict[str, int], work: pathlib.Path, seconds: int, went: str,
-         generator: bool, ends_as: str) -> tuple[list[str], str]:
+         generator: bool, ends_as: str, stops: int) -> tuple[list[str], str]:
     """What is wrong with this boot, and the last line it printed."""
     case = CASES[name]
     ends = OFF if ends_as else ENDS
@@ -473,7 +479,8 @@ def boot(name: str, base: bytes, at: dict[str, int], work: pathlib.Path, seconds
     stop, began = 0, time.time()
     with tempfile.TemporaryDirectory() as directory:
         sockets = pathlib.Path(directory)
-        vm = (pi_guest if case.pi else guest)(work, sockets, *more, "-gdb", f"unix:{sockets / 'g'},server=on,wait=off")
+        more += ["-gdb", f"unix:{sockets / 'g'},server=on,wait=off"]
+        vm = pi_guest(work, sockets, *more) if case.pi else guest(work, sockets, *more, el2=case.el2)
         try:
             monitor = Monitor(sockets / "q", began + 30)
             monitor.until(rb'\{"QMP": .*?\}\r?\n')
@@ -500,8 +507,8 @@ def boot(name: str, base: bytes, at: dict[str, int], work: pathlib.Path, seconds
     text = said.text() if case.silent else serial
     (work / "text").write_text(text)
     bad = [wrong] if wrong else []
-    if stop != case.stop:
-        bad.append(f"the stop before the first line is {stop}, not {case.stop}")
+    if stop & 0xffffffff != (case.stop or stops):       # the upper half is what the CPU says of a trap
+        bad.append(f"the stop without a console is {stop:#x}, not {case.stop or stops}")
     if ends_as and ended != [ends_as]:
         bad.append(f"the machine's end is {ended or 'none'}, not {ends_as}")
     lines = text.splitlines()
@@ -544,6 +551,7 @@ def main() -> int:
     ap.add_argument("--seconds", type=int, default=120, help="for one boot (default 120)")
     ap.add_argument("--went", default=WENT, metavar="REGEX", help="the line that ends a good boot")
     ap.add_argument("--ends", default="", metavar="REASON", help="what QEMU has to say of the machine's end: guest-shutdown or guest-reset")
+    ap.add_argument("--stop", type=int, default=0, metavar="N", help="the number that the kernel leaves in _boot_stop")
     ap.add_argument("--list", action="store_true", help="name the cases")
     args = ap.parse_args()
     if args.list:
@@ -558,7 +566,7 @@ def main() -> int:
     base = {pi: scanned() if pi else dumped(logs / "base") for pi in {CASES[n].pi for n in names}}
     failed = 0
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-        for name, (bad, end) in zip(names, pool.map(lambda n: boot(n, base[CASES[n].pi], at, logs / n, args.seconds, args.went, not args.no_generator, args.ends), names)):
+        for name, (bad, end) in zip(names, pool.map(lambda n: boot(n, base[CASES[n].pi], at, logs / n, args.seconds, args.went, not args.no_generator, args.ends, args.stop), names)):
             print(f"{'FAIL' if bad else 'ok  '} {name}: {'; '.join(bad) + ' | ' if bad else ''}{end}", flush=True)
             failed += bool(bad)
     print(f"{'FAIL' if failed else 'PASS'}: {len(names) - failed} of {len(names)} boards")
