@@ -497,3 +497,187 @@ fn a_card_without_our_table_has_no_disks() {
     card.regs().present = false;
     assert_eq!(OnCard::new(card).err(), Some(NoDisks::Card(Error::Gone)), "{}", format!("{:?}", m.seen));
 }
+
+#[test]
+fn it_is_told_the_rate_and_the_voltage() {
+    let told = |words: &[&str]| crate::boot::input_hz(&words.iter().map(|w| Some(*w)).collect::<Vec<_>>());
+    let volts = "emmc2-io-mv=3300";
+    for (rate, hz) in [("emmc2-hz=200000", 200_000), ("emmc2-hz=100000003", 100_000_003), ("emmc2-hz=818400000", 818_400_000)] {
+        assert_eq!(told(&[rate, volts]), Ok(hz));
+    }
+    for rate in ["", "emmc2-hz=", "emmc2-hz=199999", "emmc2-hz=818400001", "emmc2-hz=0200000", "emmc2-hz=+200000", "emmc2-hz=-200000", "emmc2-hz= 200000", "emmc2-hz=200000 ", "emmc2-hz=200_000",
+        "emmc2-hz=4295167296", "emmc2-hz=18446744073709751616", "emmc2-hz=0x30d400", "EMMC2-HZ=200000", "200000", "hz=200000", volts]
+    {
+        assert!(told(&[rate, volts]).is_err(), "{rate}");
+    }
+    let rate = "emmc2-hz=100000000";
+    for v in ["", "emmc2-io-mv=1800", "emmc2-io-mv=3300 ", "emmc2-io-mv=03300", "emmc2-io-mv=", "3300", rate] {
+        assert!(told(&[rate, v]).is_err(), "{v}");
+    }
+    assert!(told(&[]).is_err() && told(&[rate]).is_err() && told(&[volts]).is_err() && told(&[volts, rate]).is_err() && told(&[rate, volts, volts]).is_err());
+    // A word that is no text.
+    assert!(crate::boot::input_hz(&[Some(rate), None]).is_err() && crate::boot::input_hz(&[None, Some(volts)]).is_err());
+}
+
+/// A line that brings the client's bytes, and takes the answers, a few at a time.
+struct Pieces<'a> {
+    brings: &'a [u8],
+    piece: usize,
+    takes: usize,
+    got: Vec<u8>,
+    /// Reading fails once everything is read.
+    breaks: bool,
+}
+
+impl crate::boot::Line for Pieces<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
+        assert!(!buf.is_empty());
+        if self.brings.is_empty() && self.breaks {
+            return Err(());
+        }
+        let n = self.piece.min(buf.len()).min(self.brings.len());
+        buf[..n].copy_from_slice(&self.brings[..n]);
+        self.brings = &self.brings[n..];
+        Ok(n)
+    }
+    fn write(&mut self, buf: &[u8]) -> Result<usize, ()> {
+        let n = self.takes.min(buf.len());
+        self.got.extend(&buf[..n]);
+        Ok(n)
+    }
+}
+
+fn run(m: &mut Model, line: &mut Pieces) -> (crate::boot::End, usize) {
+    let mut server = Server::new(OnCard::new(Card::start(m, HOST_HZ, Slot::Mute, Pace::Best).unwrap()).unwrap());
+    let (mut asked, mut answer) = (vec![0; MOST].into_boxed_slice(), vec![0; MOST].into_boxed_slice());
+    let mut told = 0;
+    let end = crate::boot::talk(&mut server, line, (&mut asked[..]).try_into().unwrap(), (&mut answer[..]).try_into().unwrap(), |d| told += d.wrong().is_some() as usize);
+    (end, told)
+}
+
+/// However the bytes come and go, the answers are the same, in the order of the questions.
+#[test]
+fn the_bytes_come_in_any_pieces() {
+    use crate::boot::End;
+    let fid = |n: u32| n.to_le_bytes();
+    let long = vec![0x5a; 31 * 4096];
+    let talk = [
+        message(P9_TVERSION, 0xffff, &[&u32::MAX.to_le_bytes(), &text("9P2000.L")]),
+        message(P9_TATTACH, 1, &[&fid(0), &P9_NOFID.to_le_bytes(), &text("system"), &text(""), &fid(0)]),
+        message(P9_TWALK, 2, &[&fid(0), &fid(3), &1u16.to_le_bytes(), &text("3")]),
+        message(P9_TLOPEN, 3, &[&fid(3), &fid(2)]),
+        message(P9_TWRITE, 4, &[&fid(3), &512u64.to_le_bytes(), &(long.len() as u32).to_le_bytes(), &long]),
+        message(P9_TREAD, 5, &[&fid(3), &0u64.to_le_bytes(), &1024u32.to_le_bytes()]),
+        message(P9_TWALK, 6, &[&fid(0), &fid(9), &1u16.to_le_bytes(), &text("1")]),
+        message(P9_TFSYNC, 7, &[&fid(3), &fid(0)]),
+        message(P9_TCLUNK, 8, &[&fid(3)]),
+    ];
+    let all = talk.concat();
+    assert_eq!(talk[4].len(), MOST);
+    let mut whole: Option<Vec<u8>> = None;
+    for (piece, takes) in [(usize::MAX, usize::MAX), (1, usize::MAX), (3, 1), (7, 5), (4096, 100), (MOST - 1, 7), (MOST, MOST - 1), (65_537, 3)] {
+        let mut m = model();
+        let mut line = Pieces { brings: &all, piece, takes, got: vec![], breaks: false };
+        assert_eq!(run(&mut m, &mut line), (End::Closed, 0), "{piece} {takes}");
+        let (mut at, mut tags) = (0, vec![]);
+        while at < line.got.len() {
+            tags.push((line.got[at + 4], u16::from_le_bytes([line.got[at + 5], line.got[at + 6]])));
+            at += u32::from_le_bytes(line.got[at..at + 4].try_into().unwrap()) as usize;
+        }
+        assert_eq!(tags, [(P9_TVERSION + 1, 0xffff), (P9_TATTACH + 1, 1), (P9_TWALK + 1, 2), (P9_TLOPEN + 1, 3), (P9_TWRITE + 1, 4), (P9_TREAD + 1, 5), (P9_RLERROR, 6), (P9_TFSYNC + 1, 7), (P9_TCLUNK + 1, 8)]);
+        assert_eq!(*whole.get_or_insert_with(|| line.got.clone()), line.got, "{piece} {takes}");
+        assert!(m.data[&POOL_AT.0] == sector(POOL_AT.0) && m.data[&(POOL_AT.0 + 1)] == [0x5a; 512]);
+    }
+    let end = |bytes: &[u8], takes: usize, breaks: bool| run(&mut model(), &mut Pieces { brings: bytes, piece: 100, takes, got: vec![], breaks }).0;
+    assert_eq!(end(&[], 9, false), End::Closed);
+    assert_eq!(end(&all[..all.len() - 1], 9, false), End::Broken("the client went in the middle of a message"));
+    assert_eq!(end(&all, 9, true), End::Broken("the client cannot be read"));
+    assert_eq!(end(&all, 0, false), End::Broken("the client does not take its answer"));
+    assert_eq!(end(&[&talk[0][..], &[0; 9]].concat(), 9, false), End::Broken("a message of a length that there is not"));
+    assert_eq!(end(&talk[1], 9, false), End::Broken("a request before the version"));
+}
+
+/// What goes wrong on the card is told once for each request that it spoils.
+#[test]
+fn what_went_wrong_is_told() {
+    let fid = |n: u32| n.to_le_bytes();
+    let all = [
+        message(P9_TVERSION, 0xffff, &[&8192u32.to_le_bytes(), &text("9P2000.L")]),
+        message(P9_TATTACH, 1, &[&fid(0), &P9_NOFID.to_le_bytes(), &text("system"), &text(""), &fid(0)]),
+        message(P9_TWALK, 2, &[&fid(0), &fid(2), &1u16.to_le_bytes(), &text("2")]),
+        message(P9_TLOPEN, 3, &[&fid(2), &fid(0)]),
+        message(P9_TREAD, 4, &[&fid(2), &0u64.to_le_bytes(), &512u32.to_le_bytes()]),
+        message(P9_TREAD, 5, &[&fid(2), &0u64.to_le_bytes(), &512u32.to_le_bytes()]),
+    ];
+    let mut told = |messages: &[Vec<u8>], plan: Vec<(usize, Fault)>| {
+        let (mut m, all) = (model(), messages.concat());
+        m.plan = plan;
+        let mut line = Pieces { brings: &all, piece: usize::MAX, takes: usize::MAX, got: vec![], breaks: false };
+        let (end, told) = run(&mut m, &mut line);
+        assert_eq!(end, crate::boot::End::Closed);
+        (told, m.commands)
+    };
+    let (none, before) = told(&all[..4], vec![]);
+    assert_eq!((none, told(&all, vec![]).0), (0, 0));
+    assert_eq!(told(&all, (1..60).map(|i| (before + i, Fault::NoAnswer)).collect()).0, 2);
+    let sentences = [
+        (NoDisks::Card(Error::NoCard), "no card answers"),
+        (NoDisks::Card(Error::Command { index: 17, status: 0x20_8000 }), "CMD17 failed, the controller's status is 0x00208000"),
+        (NoDisks::Card(Error::Card { index: 25, answer: 1 << 19 }), "the card answers CMD25 with an error, 0x00080000"),
+        (NoDisks::Table(TableError::Type { entry: 2, found: 0x83 }), "partition 2 has the type 0x83, which is not the one for its place"),
+    ];
+    for (e, s) in sentences {
+        assert_eq!(format!("{e}"), s);
+    }
+}
+
+/// Whoever waits for an answer does not wait for the console too.
+#[test]
+fn an_answer_is_out_before_a_word_about_it() {
+    use std::cell::RefCell;
+    struct Order<'a>(&'a [u8], &'a RefCell<Vec<&'static str>>);
+    impl crate::boot::Line for Order<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
+            let n = buf.len().min(self.0.len());
+            buf[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+        fn write(&mut self, buf: &[u8]) -> Result<usize, ()> {
+            self.1.borrow_mut().push("some of it");
+            Ok(buf.len().min(16))
+        }
+    }
+    let all = [message(P9_TVERSION, 0xffff, &[&u32::MAX.to_le_bytes(), &text("9P2000.L")]), message(P9_TCLUNK, 8, &[&9u32.to_le_bytes()])].concat();
+    let (mut m, order) = (model(), RefCell::new(vec![]));
+    let mut server = Server::new(OnCard::new(Card::start(&mut m, HOST_HZ, Slot::Mute, Pace::Best).unwrap()).unwrap());
+    let (mut asked, mut answer) = (vec![0; MOST].into_boxed_slice(), vec![0; MOST].into_boxed_slice());
+    let _ = crate::boot::talk(&mut server, &mut Order(&all, &order), (&mut asked[..]).try_into().unwrap(), (&mut answer[..]).try_into().unwrap(), |_| order.borrow_mut().push("a word"));
+    // An Rversion of 21 bytes and an Rlerror of 11.
+    assert_eq!(*order.borrow(), ["some of it", "some of it", "a word", "some of it", "a word"]);
+}
+
+#[test]
+fn every_sentence_has_its_place() {
+    use crate::boot::{Said, Text, SENTENCES};
+    let mut said = Said::new();
+    let (mut pen, reader) = said.split();
+    assert_eq!(reader.get(0), None);
+    for i in 0..SENTENCES {
+        assert!(pen.leave(format_args!("number {i}")));
+        let more = if i == SENTENCES - 1 { " (no more of these are told)" } else { "" };
+        assert_eq!(reader.get(i), Some(&format!("cardfs: number {i}{more}\n")[..]));
+        assert_eq!(reader.get(i + 1), None);
+    }
+    assert!(!pen.leave(format_args!("one too many")));
+    assert_eq!(reader.get(SENTENCES), None);
+    pen.end(format_args!("the end"));
+    assert_eq!((reader.get(0), reader.get(SENTENCES), reader.get(SENTENCES + 1)), (Some("cardfs: number 0\n"), Some("cardfs: the end\n"), None));
+    // The end alone, and a line that is too long: it is cut, and is still a line.
+    let mut said = Said::new();
+    let (pen, reader) = said.split();
+    pen.end(format_args!("{}\u{e4}", "x".repeat(500)));
+    let line = reader.get(0).unwrap();
+    assert!(line.len() == 240 && line.starts_with("cardfs: xxx") && line.ends_with("x\n"));
+    assert_eq!(Text::line(format_args!("gr\u{fc}n")).as_str(), "cardfs: grn\n");
+}

@@ -3,11 +3,14 @@
 // What the BCM2711's controller asks for and others do not mind:
 //   - registers are written 32 bits at a time;
 //   - while the card's clock is slow, a write to one may be lost if the next one comes before the
-//     card's clock has gone round a few times (not for the data port);
+//     card's clock has gone round a few times (not for the data port). Nobody says what holds while
+//     that clock is off, so the same time goes by then;
 //   - it ends a read of several blocks with a CMD12 of its own, asked or not. So it is always asked.
 //
 // Never here: 1.8 V signalling (CMD11), for a card stays in it until its power goes, and the slot's
 // power cannot be cut on every board.
+
+use core::fmt;
 
 /// Bytes of a sector, on every card that is driven here.
 pub const SECTOR: usize = 512;
@@ -53,6 +56,19 @@ pub enum Error {
     Card { index: u8, answer: u32 },
     /// It was taken out, stopped answering or never got ready again. It is not asked for anything any more.
     Gone,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Error::Argument => f.write_str("a request that the card has no place for"),
+            Error::NoCard => f.write_str("no card answers"),
+            Error::Unfit(why) | Error::Controller(why) => f.write_str(why),
+            Error::Command { index, status } => write!(f, "CMD{index} failed, the controller's status is {status:#010x}"),
+            Error::Card { index, answer } => write!(f, "the card answers CMD{index} with an error, {answer:#010x}"),
+            Error::Gone => f.write_str("the card is gone"),
+        }
+    }
 }
 
 impl Error {
@@ -127,6 +143,9 @@ const SLOWEST: u32 = 200_000;
 const SLOW: u32 = 400_000;
 /// Divided by the largest divider there is it is just slow enough.
 const FASTEST_INPUT: u32 = 2 * 1023 * SLOW;
+/// For the controller to say that a command is over. At the slowest clock that is a millisecond, and it says so itself
+/// when no answer comes: this is for one that says nothing.
+const ANSWER_TIME: u64 = 250 * MS;
 /// The longest that a card may take over one write: the standard says 500 ms, and cards say otherwise.
 const PROGRAM: u64 = 5_000 * MS;
 const TRIES: u32 = 3;
@@ -168,7 +187,7 @@ struct Asked {
 pub enum Pace {
     /// One line at 25 MHz.
     Careful,
-    /// Four lines and 50 MHz, if the card has them.
+    /// Four lines and 50 MHz, if the card has them, and `Careful` when that fails on the way.
     Best,
 }
 
@@ -192,23 +211,37 @@ pub struct Card<R: Regs> {
     gone: bool,
     /// The first write or `settle` that failed.
     lost: Option<Error>,
+    held_back: Option<Error>,
 }
 
 impl<R: Regs> Card<R> {
     /// Takes the controller over from whoever had it, and the card as well. `input_hz` is the rate of the
-    /// controller's input clock.
+    /// controller's input clock, or a little more: a rate that was measured may lie below the true one, and the
+    /// card would be driven above its limit by as much.
     pub fn start(r: R, input_hz: u32, slot: Slot, pace: Pace) -> Result<Card<R>, Error> {
         if !(SLOWEST..=FASTEST_INPUT).contains(&input_hz) {
             return Err(Error::Unfit("the controller's input clock cannot be right"));
         }
-        let mut c = Card { r, input_hz, hz: 0, control: 0, address: 0, sectors: 0, read_only: false, gone: false, lost: None };
-        c.controller(slot)?;
-        c.identify()?;
-        c.clock(25_000_000)?;
-        if pace == Pace::Best {
-            c.widen()?;
+        let mut c = Card { r, input_hz, hz: 0, control: 0, address: 0, sectors: 0, read_only: false, gone: false, lost: None, held_back: None };
+        match c.begin(slot, pace) {
+            Ok(()) => {}
+            Err(e @ (Error::Command { .. } | Error::Card { .. } | Error::Controller(_))) if pace == Pace::Best => {
+                c.begin(slot, Pace::Careful)?;
+                c.held_back = Some(e);
+            }
+            Err(e) => return Err(e),
         }
         Ok(c)
+    }
+
+    fn begin(&mut self, slot: Slot, pace: Pace) -> Result<(), Error> {
+        self.controller(slot)?;
+        self.identify()?;
+        self.clock(25_000_000)?;
+        if pace == Pace::Best {
+            self.widen()?;
+        }
+        Ok(())
     }
 
     pub fn sectors(&self) -> u64 {
@@ -227,6 +260,11 @@ impl<R: Regs> Card<R> {
     /// The card's clock, in Hz, and over how many lines.
     pub fn pace(&self) -> (u32, u32) {
         (self.hz, if self.control & FOUR_LINES != 0 { 4 } else { 1 })
+    }
+
+    /// What went wrong when it was taken as fast as it can be, if it is `Careful` for that.
+    pub fn held_back(&self) -> Option<Error> {
+        self.held_back
     }
 
     #[cfg(any(test, feature = "model"))]
@@ -248,7 +286,7 @@ impl<R: Regs> Card<R> {
     pub fn write(&mut self, at: u64, buf: &[u8]) -> Result<(), Error> {
         self.fits(at, buf.len())?;
         if self.read_only {
-            return Err(Error::Argument);
+            return Err(self.lose(Error::Unfit("the card takes no writes")));
         }
         for (i, part) in buf.chunks(MOST * SECTOR).enumerate() {
             let at = at + (i * MOST) as u64;
@@ -402,6 +440,7 @@ impl<R: Regs> Card<R> {
         if self.r.get(VERSION) >> 16 & 0xff < 2 {
             return Err(Error::Unfit("the controller is older than version 3 of the standard"));
         }
+        self.hz = 0; // and off from here
         self.put(CLOCK, RESET_ALL);
         self.wait(CLOCK, RESET_ALL, 0, 100 * MS).map_err(|_| Error::Controller("it does not end its reset"))?;
         self.put(CONTROL, POWER_3V3);
@@ -419,6 +458,7 @@ impl<R: Regs> Card<R> {
         let half = if self.input_hz <= hz { 0 } else { self.input_hz.div_ceil(2 * hz) };
         let bits = TIMEOUT_LONGEST | (half & 0xff) << 8 | (half >> 8) << 6;
         let before = self.r.get(CLOCK) & 0x00ff_ffff;
+        self.hz = 0; // it is off now
         self.put(CLOCK, before & !CLOCK_TO_CARD);
         self.put(CLOCK, bits | CLOCK_RUNS);
         self.wait(CLOCK, CLOCK_STABLE, CLOCK_STABLE, 150 * MS).map_err(|_| Error::Controller("its clock does not settle"))?;
@@ -579,7 +619,7 @@ impl<R: Regs> Card<R> {
         self.put(ARGUMENT, argument);
         let mut asked = Asked { index, answer, end: if block >> 16 > 1 { Some(self.r.get(ANSWER + 12)) } else { None } };
         self.put(COMMAND, word);
-        self.done(&asked, COMMAND_DONE, 1_000 * MS)?;
+        self.done(&asked, COMMAND_DONE, ANSWER_TIME)?;
         let a = [self.r.get(ANSWER), self.r.get(ANSWER + 4), self.r.get(ANSWER + 8), self.r.get(ANSWER + 12)];
         if matches!(answer, Answer::Status | Answer::Busy) && a[0] & CARD_ERRORS != 0 {
             let _ = self.reset_lines();
