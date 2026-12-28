@@ -6,17 +6,19 @@ title: "The device tree — where the hardware view comes from"
 code:
   - lib/dtb.c
   - tools/test-pci-msi-dtb.py
+  - tools/test-dtb-seeds.py
+  - tools/host-tests/dtb-seeds.c
   - kernel/include/thylacine/dtb.h
   - kernel/test/test_dtb.c
 audit: hard
-guarded-by: [inv-i15]
+guarded-by: [inv-i15, inv-i16]
 validated-by: [prose, gate-smp]
 locks: []
 abis: []
 design:
   - "docs/ARCHITECTURE.md section 5"
 created: 2026-08-02
-updated: 2026-12-25
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -33,7 +35,8 @@ having it compiled in, with two argued exceptions the invariant names.
 ## Contract
 
 Initialized once from the physical address the bootloader passed, before anything
-else in boot. Every accessor is read-only, returns a boolean or a sentinel for
+else in boot. Every accessor is read-only (the one writer is the wipe of the
+seeds, below), returns a boolean or a sentinel for
 absent, and never faults on a tree that lacks what was asked for — a missing
 property is an ordinary answer, not an error, because the same kernel binary must
 boot on machines that differ.
@@ -84,6 +87,41 @@ direct map. This is what allows the identity map to be retired later in the boot
 sequence. The comment is honest that reading the original through the direct map
 *before* this point empirically fails, and attributes it to cache state inherited
 from the pre-MMU window — an observation, not a proof.
+
+**The firmware's seeds leave the tree before the first program runs.** The
+kernel's slide, its stack cookie and a part of the CSPRNG's first key are
+computed from `/chosen`'s `kaslr-seed` or `rng-seed` by published code
+([[inv-i16]]), and [[sub-kernel-discovery]] shows the tree to every program. So
+`dtb_wipe_seeds`, called once by `boot_main` after the seeds' last reader
+([[sub-kernel-boot-sequence]]), overwrites each property of these two names, in
+any node of the tree, with `FDT_NOP` tokens: header, length and value, as
+libfdt's `fdt_nop_property` does it. It does so in the parser's copy and at the
+same offsets of the firmware's own blob, which stays in reserved RAM. Nothing has
+to remember to hide such a file: no walk finds it. Both seed getters answer 0
+from then on.
+
+It has a walk of its own, stricter than the parser's. The parser's walker ends at
+a malformed token as it does at the end token, which is soft for a reader and
+would be a hole here: a seed behind such a token would be missed with a good
+answer. So the wipe answers true only when it saw the whole tree: both blocks
+inside the blob and apart from each other, one root at the start of the structure
+block, every name ended and every value inside its block, and the end token as the
+block's last word (the specification's own rule, 5.4.1: words behind it could hold
+a seed that no reader finds). On false the boot stops, since programs come next;
+`tools/test-fault.sh seeds_left` is the witness. Nothing else in this file checks a
+whole tree ([[seam-dtb-blob-internally-trusted]]); the tree-walk calls bound the
+one entry they are asked for.
+
+A tree with `FDT_NOP`s in front of its root is refused as well, although the
+specification allows it: the root is offset 0 for every caller here, as it is for
+libfdt, and neither can read such a tree.
+
+**An entry's offset is taken from the token that was found.** `dtb_node_iter` and
+`dtb_node_parent` once took it from where the search for the token began. With
+`FDT_NOP`s in front of an entry the two differ, and the offset named a NOP: the
+entry that follows a wiped property could be listed and walked to but neither
+read nor asked for its size. Firmware writes such trees by itself when it takes
+something out.
 
 **Two PCI memory windows, and the second exists because a device outgrew the
 first.** The host-bridge ranges property encodes an address-space code in its
@@ -148,14 +186,17 @@ accumulator stacks are per-call locals sized to the depth cap.
 
 ## Concurrency
 
-None by construction. Initialization and relocation both happen on the boot CPU
-before secondaries exist; everything afterwards is read-only. The cached CPU
+None by construction. Initialization, relocation and the wipe of the seeds all
+happen on the boot CPU before secondaries exist; everything afterwards is
+read-only. The cached CPU
 count is written once during that window.
 
 ## Invariants enforced
 
 - **[[inv-i15]]** — every hardware address, interrupt number, CPU identity and
   capability the kernel acts on is derived from the tree by this file.
+- **[[inv-i16]]** — no program can read what the slide was computed from:
+  `dtb_wipe_seeds`.
 
 ## Error paths
 
@@ -164,8 +205,10 @@ node, a missing property, a property too short to hold what was asked for — al
 return false or zero, and callers degrade. The boot survives a tree that
 describes less than expected; the banner reports which lookups fell back.
 
-The one hard failure is relocation running out of memory, which the sequence
-treats as fatal because the identity map is about to be withdrawn.
+Two failures are hard. Relocation running out of memory is fatal because the
+identity map is about to be withdrawn. A tree whose seeds cannot be wiped is
+fatal because the next thing the boot does is run programs that could read them;
+so is one that is not whole, since a seed may have been missed in it.
 
 ## Performance
 
@@ -196,6 +239,12 @@ across the relocation.
 - **A parameterized walker's comment describes the wrapper, not the walker.**
   When a lookup gains a selector, its own doc comment inherits the pre-parameter
   contract and now describes only one of its callers.
+- **A secret in the tree is a secret in `/hw`.** Whatever else firmware may put
+  there that the kernel keeps to itself has to be wiped by the same function,
+  and a new reader of the seeds has to come before it.
+- **Offsets come from the token.** Any new function that hands out a
+  structure-block offset takes it from the name or the data that the walker
+  returned, never from the cursor before the call.
 - **Relocation ordering.** The copy must happen after the allocator and before
   the identity map is retired, and both halves of that sandwich live in another
   file.
@@ -225,8 +274,8 @@ because the blob is firmware-supplied; it is the concrete shape of
 ## Provenance
 
 Read from `lib/dtb.c` (1205 lines) in full, 2026-08-02, during the boot sweep.
-Three registered tests: the presence of a chosen-node seed, PCI interrupt
-routing, and the PCI memory window. The bootargs word test
+Three registered tests: the seeds (`dtb.seeds_wiped`, below; until 2026-12-28 a
+test that they were there), PCI interrupt routing, and the PCI memory window. The bootargs word test
 (`dtb.bootargs_whole_words`, 2026-10-22) proves the word rule on synthetic
 strings, each refusal beside an acceptance one variable away. The parser's structural behaviours — property
 ordering, the depth cap, relocation — have no direct test and are covered by the
@@ -234,6 +283,15 @@ boot, which consults this file for every hardware fact it prints.
 
 The second PCI memory window and the parameterized ranges walker are
 [[chg-2026-08-16-dtb-second-window]].
+
+`dtb.seeds_wiped` computes this boot's seed back from the stack cookie, shows
+that it gives the slide, and then looks for it in the parser's copy and in the
+firmware's blob, as it is and as the fold of eight cells.
+`devhw.chosen_shows_no_seed` asks `/hw` for both files. On the host
+`tools/test-dtb-seeds.py` drives the wipe over eleven trees and eighteen broken
+ones under the address and undefined-behaviour sanitizers: `dtc` must read from
+the wiped blob the tree that was written without the seeds, and this parser must
+list the same for both. `--mutants` plants 22 faults (2026-12-28).
 
 ## PCI MSI discovery
 

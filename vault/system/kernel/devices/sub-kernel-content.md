@@ -24,7 +24,7 @@ design:
   - "docs/ARCHITECTURE.md section 9.7"
   - "docs/PORTABILITY.md section 6"
 created: 2026-08-02
-updated: 2026-12-23
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -274,6 +274,10 @@ seed**, so it is entropy someone can partially observe. It is mixed in as
 material — through a deliberately different avalanche function, so the two
 derivations do not correlate ([[inv-i16]]) — but it does not count toward
 readiness. Only the CPU's own generator, or a pull from the host, flips the gate.
+The boot's two collections are the only ones that find these seeds: the boot
+then wipes them from the tree ([[sub-kernel-dtb]]), and the collections of a
+running system go without, which costs nothing, since the same bytes are in the
+pool already.
 Since vote 18 (2026-10-26) the gate is also the boot's: a pool still unseeded
 after the boot's virtio-rng reseed stops the boot before any EL0 code runs
 ([[sub-kernel-boot-sequence]]), so userspace never meets the refusal, and
