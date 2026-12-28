@@ -42,8 +42,9 @@ fn obj_in(b: &Block, c: &TCell) -> u16 {
 /// The obj runs of one flat row, each by its obj index, in cell order (a table
 /// row's cells are walked in order; the plain realization's padding carries no
 /// obj). A `pre` is one row, so they are those of all its lines, and one that
-/// goes on in the next line is one run. So is one that goes on after another
-/// inside it: each is met once, where it begins.
+/// goes on in the next line is one run (unless its rows left the grid after
+/// its block had closed: each brought a copy of the object along). So is one
+/// that goes on after another inside it: each is met once, where it begins.
 pub fn runs_on_row(t: &Transcript, fr: FlatRow) -> Vec<u16> {
     let (mut runs, mut met) = (Vec::new(), BTreeSet::new());
     let Some(b) = block_of(t, fr.block) else { return runs };
@@ -70,6 +71,23 @@ pub fn run_line(t: &Transcript, fr: FlatRow, obj: u16) -> FlatRow {
     let Some((b, Item::Pre(lines))) = item else { return fr };
     let line = lines.iter().position(|l| l.cells.iter().any(|c| obj_in(b, c) == obj));
     FlatRow { row: line.unwrap_or(fr.row), ..fr }
+}
+
+/// The run that Enter is for on the row `fr`: `cur`, the selected one, else the
+/// row's first. `true` when its menu may open now. A `pre` is one row of many
+/// lines, so its first run may be out of sight, and nothing said that the key
+/// would be for it: it is only selected, and the next Enter opens the menu.
+pub fn run_to_act(
+    t: &Transcript,
+    fr: FlatRow,
+    cur: Option<u16>,
+    runs: impl FnOnce() -> Vec<u16>,
+) -> Option<(u16, bool)> {
+    if let Some(obj) = cur {
+        return Some((obj, true));
+    }
+    let pre = matches!(block_of(t, fr.block).and_then(|b| b.items.get(fr.item)), Some(Item::Pre(_)));
+    runs().first().map(|&obj| (obj, !pre))
 }
 
 /// The (type, resolved ref) of obj index `obj` in `block`.
@@ -1010,6 +1028,13 @@ mod tests {
         }
         let other = flat.get(&t, pre + 1).unwrap();
         assert_eq!(run_line(&t, other, runs_on_row(&t, other)[0]), other, "a run elsewhere is on its row");
+        // Enter opens the menu of a run that is marked, or on a row of its own.
+        let act = |fr: FlatRow, cur| run_to_act(&t, fr, cur, || runs_on_row(&t, fr));
+        let (in_pre, after) = (runs_on_row(&t, fr), runs_on_row(&t, other));
+        assert_eq!(act(fr, None), Some((in_pre[0], false)), "the first run of a `pre` is marked before it is acted on");
+        assert_eq!(act(fr, Some(in_pre[1])), Some((in_pre[1], true)));
+        assert_eq!(act(other, None), Some((after[0], true)));
+        assert_eq!(act(flat.get(&t, 0).unwrap(), None), None, "no run on the row");
     }
 
     /// An object inside another splits its cells in two. Stepping meets each once and goes on.

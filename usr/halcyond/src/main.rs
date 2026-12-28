@@ -27,11 +27,11 @@ use halcyond::input::{
     FEED_PENDING_MAX, FEED_RETRY_MS,
 };
 use halcyond::layout::{
-    cursor_pos, layout_block, layout_pending, render_block, sheet_for, LaidBlock, LayoutCache,
+    cursor_pos, layout_block, layout_pending, paint_ground, paint_over, render_block, sheet_for, LaidBlock, LayoutCache,
     Sheet,
 };
 use halcyond::chrome::Described;
-use halcyond::menu::{build_menu, hit_run, obj_of, run_line, run_rect, runs_on_row, step_run, tile_menu, workspace_menu, Action, Menu};
+use halcyond::menu::{build_menu, hit_run, obj_of, run_line, run_rect, run_to_act, runs_on_row, step_run, tile_menu, workspace_menu, Action, Menu};
 use halcyond::rail::{hints_from_chords, reset_plan, RailModel};
 use crate::chromeset::ChromeAction;
 use halcyond::raster::GlyphSource;
@@ -840,10 +840,13 @@ pub extern "C" fn rs_main() -> i64 {
                 viewh - total + scroll_up
             };
 
-            // The selected rows, for the emit pass of the block they are in.
+            // The selected rows, for the emit pass of the block they are in. With
+            // a run selected and no anchor, the line it is on, as a tile bands it.
             let selected = |bi: usize| {
-                let range = sel.as_ref().filter(|_| mode == Mode::Normal).map(|s| s.range());
-                range.into_iter().flat_map(|(lo, hi)| flat.within(&t, lo, hi)).filter(move |fr| fr.block == bi)
+                let (t, flat, s) = (&t, &flat, sel.as_ref().filter(|_| mode == Mode::Normal));
+                let run = s.filter(|s| s.anchor.is_none()).and_then(|s| s.obj);
+                let rows = s.map(|s| s.range()).into_iter().flat_map(move |(lo, hi)| flat.within(t, lo, hi));
+                rows.filter(move |fr| fr.block == bi).map(move |fr| run.map_or(fr, |o| run_line(t, fr, o)))
             };
 
             let mut cart = cartoon::Cartoon::new();
@@ -860,9 +863,10 @@ pub extern "C" fn rs_main() -> i64 {
                     .unwrap_or(0);
                 frame.push((b.id, y, lh));
                 if y + lh >= 0 && y <= viewh {
-                    // Bands under the block's selected rows, then the text.
+                    // Bands over the grounds of the block's selected rows, then the text.
+                    let laid = cache.get(b, widthi, &sheet, &mut gs);
+                    paint_ground(&mut cartoon::Canvas::list(&mut cart), laid, y, &gs);
                     for fr in selected(bi) {
-                        let laid = cache.get(b, widthi, &sheet, &mut gs);
                         if let Some(line) = laid_line_for(laid, fr.item, fr.row) {
                             cart.ops.push(cartoon::Op::Rect {
                                 x: 0,
@@ -873,8 +877,7 @@ pub extern "C" fn rs_main() -> i64 {
                             });
                         }
                     }
-                    let laid = cache.get(b, widthi, &sheet, &mut gs);
-                    render_block(&mut cart, laid, y, &mut gs);
+                    paint_over(&mut cartoon::Canvas::list(&mut cart), laid, y, &mut gs);
                     if let Some(r) = run_mark(mode, sel.as_ref(), &t, &flat, bi, laid) {
                         cart.ops.push(cartoon::Op::Rect {
                             x: r.0,
@@ -889,6 +892,7 @@ pub extern "C" fn rs_main() -> i64 {
             }
             frame.push((u64::MAX, y, open_h));
             if y + open_h >= 0 && y <= viewh {
+                paint_ground(&mut cartoon::Canvas::list(&mut cart), &open_laid, y, &gs);
                 for fr in selected(usize::MAX) {
                     if let Some(line) = laid_line_for(&open_laid, fr.item, fr.row) {
                         cart.ops.push(cartoon::Op::Rect {
@@ -900,7 +904,7 @@ pub extern "C" fn rs_main() -> i64 {
                         });
                     }
                 }
-                render_block(&mut cart, &open_laid, y, &mut gs);
+                paint_over(&mut cartoon::Canvas::list(&mut cart), &open_laid, y, &mut gs);
                 if let Some(r) = run_mark(mode, sel.as_ref(), &t, &flat, usize::MAX, &open_laid) {
                     cart.ops.push(cartoon::Op::Rect {
                         x: r.0,
@@ -1555,13 +1559,13 @@ pub extern "C" fn rs_main() -> i64 {
                                 }
                                 NormalAct::Top => {
                                     if let Some(s) = sel.as_mut() {
-                                        s.cursor = 0;
+                                        s.go(0);
                                     }
                                     dirty = true;
                                 }
                                 NormalAct::Bottom => {
                                     if let Some(s) = sel.as_mut() {
-                                        s.cursor = flat.len().saturating_sub(1);
+                                        s.go(flat.len().saturating_sub(1));
                                     }
                                     dirty = true;
                                 }
@@ -1684,29 +1688,35 @@ pub extern "C" fn rs_main() -> i64 {
                                 }
                                 NormalAct::Act if e.value == 1 => {
                                     // H-3c: the verb menu for the selected
-                                    // run (the row's first when none is),
+                                    // run (the row's first when none is; in
+                                    // a `pre` that one is only selected),
                                     // anchored under the run as the last
                                     // frame laid it.
                                     let at = sel
                                         .as_ref()
                                         .and_then(|s| flat.get(&t, s.cursor).map(|fr| (fr, s.obj)));
                                     if let Some((fr, cur)) = at {
-                                        let obj = cur
-                                            .or_else(|| runs_on_row(&t, fr).first().copied());
+                                        let to_act = run_to_act(&t, fr, cur, || runs_on_row(&t, fr));
                                         // Nothing to act on is said in test
                                         // builds: a silent no-op is not a
                                         // diagnosable outcome on a lever run.
                                         #[cfg(feature = "test-mode")]
-                                        if obj.is_none() {
+                                        if to_act.is_none() {
                                             say!("halcyond: act: no obj run on row {}/{} (block {} item {})",
                                                  sel.as_ref().map_or(0, |s| s.cursor), flat.len(), fr.block, fr.item);
                                         }
-                                        if let Some(obj) = obj {
-                                            let fr = run_line(&t, fr, obj);
+                                        if let Some((obj, _)) = to_act {
                                             if let Some(s) = sel.as_mut() {
                                                 s.obj = Some(obj);
                                             }
                                             dirty = true;
+                                        }
+                                        #[cfg(feature = "test-mode")]
+                                        if let Some((obj, false)) = to_act {
+                                            say!("halcyond: act: selects obj {} of a pre", obj);
+                                        }
+                                        if let Some((obj, true)) = to_act {
+                                            let fr = run_line(&t, fr, obj);
                                             let key = if fr.block == usize::MAX {
                                                 Some(u64::MAX)
                                             } else {
@@ -1743,7 +1753,9 @@ pub extern "C" fn rs_main() -> i64 {
                                                         &mut menus,
                                                         model,
                                                         rx,
-                                                        by + ry + rh,
+                                                        // A key typed ahead of the frame
+                                                        // that brings the run into view.
+                                                        (by + ry + rh).clamp(0, h as i32),
                                                         (rx, by + ry, rw, rh),
                                                         &sheet,
                                                         &mut gs,

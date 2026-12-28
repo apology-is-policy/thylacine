@@ -26,14 +26,14 @@ use halcyond::downq::DownQueue;
 use halcyond::input::{map_key, normal_key, Mode, NormalAct};
 use halcyond::layout::{sheet_for, Sheet, View};
 use halcyond::menu::{
-    build_menu, hit_run, obj_of, run_line, run_rect, runs_on_row, step_run_with, Action, Menu,
+    build_menu, hit_run, obj_of, run_line, run_rect, run_to_act, runs_on_row, step_run_with, Action, Menu,
 };
 use halcyond::paneroute::Quiet;
 use halcyond::raster::GlyphSource;
 use halcyond::select::{FlatRow, Rows, Sel, Stamp, GRID_BLOCK};
 use halcyond::session_init;
 use halcyond::tile::Tile;
-use halcyond::tile::{block_key, selection_bands, Bands, Mark, GRID_KEY};
+use halcyond::tile::{selection_bands, selection_mark, Bands, Mark, GRID_KEY};
 use halcyond::tiles::{plan_tiles, when_none_is_left, Next, Seen};
 use kaua_term::wire::{encode_input, parse_record, FrameDecoder, Input};
 use kaua_term::{Record, ScreenMode};
@@ -580,18 +580,10 @@ impl SessionTile {
 
     /// The Normal-mode cursor as `Tile::render` paints it.
     fn mark(&self) -> Option<Mark> {
-        if self.mode != Mode::Normal {
-            return None;
+        match (self.mode, self.sel.as_ref()) {
+            (Mode::Normal, Some(s)) => selection_mark(&self.tile.scrollback, &self.flat, s),
+            _ => None,
         }
-        let s = self.sel.as_ref()?;
-        let fr = self.flat.get(&self.tile.scrollback, s.cursor)?;
-        let fr = s.obj.map_or(fr, |o| run_line(&self.tile.scrollback, fr, o));
-        Some(Mark {
-            block: block_key(&self.tile.scrollback, fr)?,
-            item: fr.item,
-            row: fr.row,
-            obj: s.obj,
-        })
     }
 
     /// The rows of an anchored Normal-mode selection, banded like the
@@ -728,15 +720,13 @@ impl SessionTile {
             }
             NormalAct::Top => {
                 if let Some(s) = self.sel.as_mut() {
-                    s.cursor = 0;
-                    s.obj = None;
+                    s.go(0);
                 }
                 self.dirty = true;
             }
             NormalAct::Bottom => {
                 if let Some(s) = self.sel.as_mut() {
-                    s.cursor = n.saturating_sub(1);
-                    s.obj = None;
+                    s.go(n.saturating_sub(1));
                 }
                 self.dirty = true;
             }
@@ -799,7 +789,8 @@ impl SessionTile {
             }
             NormalAct::Act if e.value == 1 => {
                 // The verb menu for the selected run (the row's first when
-                // none is), anchored under the run as the last frame laid it.
+                // none is; in a `pre` that one is only selected), anchored
+                // under the run as the last frame laid it.
                 let at = self
                     .sel
                     .as_ref()
@@ -815,9 +806,9 @@ impl SessionTile {
                         return None;
                     }
                 };
-                let obj = cur.or_else(|| self.runs_for(fr).first().copied());
-                let obj = match obj {
-                    Some(o) => o,
+                let to_act = run_to_act(&self.tile.scrollback, fr, cur, || self.runs_for(fr));
+                let (obj, open) = match to_act {
+                    Some(v) => v,
                     None => {
                         #[cfg(feature = "test-mode")]
                         say!(
@@ -832,6 +823,11 @@ impl SessionTile {
                     s.obj = Some(obj);
                 }
                 self.dirty = true;
+                if !open {
+                    #[cfg(feature = "test-mode")]
+                    say!("halcyond: session tile leaf={} selects obj {} of a pre", self.leaf, obj);
+                    return None;
+                }
                 // Where the run sits in the last frame, and what it presents:
                 // a grid row from the cells + the frame's grid origin, a
                 // transcript row from its laid block.
@@ -902,7 +898,8 @@ impl SessionTile {
                 return Some(MenuReq {
                     model,
                     ax: rx,
-                    ay: ry + rh,
+                    // A key typed ahead of the frame that brings the run into view.
+                    ay: (ry + rh).clamp(0, self.surf_h()),
                     run: (rx, ry, rw, rh),
                 });
             }

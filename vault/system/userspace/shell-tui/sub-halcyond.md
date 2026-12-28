@@ -69,7 +69,7 @@ hazards: [haz-budget-stored-not-derived]
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md", "docs/BEACON.md", "docs/KAUA-TERM.md", "docs/HALCYON-INSTRUMENT.md"]
 created: 2026-09-05
-updated: 2026-12-27
+updated: 2026-12-28
 ---
 ## The session re-attaches after a compositor restart (December 15, votes M99 and M100, M86 d2)
 
@@ -1198,7 +1198,8 @@ on: a line's two lists at once (`leave`), its place in the list of lines when ha
 asks: when a guess was wrong, `render_selected` lays the open block a second time with the view it knows by then. `row` names a source row whose place is reported
 wherever it is (`LaidBlock.row`: the cursor's row drags the view by it) and whose lines stay whole (its underline and the verb menu's place
 are the union of a run's pieces); of a `pre`, one unit in a selection and as long as a block, the place alone.
-A selected object in a `pre` is asked for by the line it is on (`menu::run_line`): that line alone is banded, stays whole and drags the view.
+A selected object in a `pre` is asked for by the line it is on (`menu::run_line`; `tile::selection_mark`, and the same in the console's renderer): that line
+stays whole and drags the view, and without an anchor it alone is banded. A `v` selection bands the whole `pre`, the one row that it is.
 `Shapes` gives each item's frame and role one after the other, with the next one to look at, so no table of them is made; a table's cells are measured again where they
 are aligned. The heights of frozen blocks are a layout that keeps nothing.
 
@@ -1206,7 +1207,7 @@ are aligned. The heights of frozen blocks are a layout that keeps nothing.
 
 **A frame full of colours is held in little (S29-629).** With a colour in each cell one frame took up to 4.1 MiB above what the session held for a terminal of 80x24, 9.0 for 160x50 and 12.8 for 240x70, and up to 6.1 MiB of it stayed. A `LaidLine` has one list of runs and
 one of glyphs, both copied out of the builder at their exact size when the line stays, so a line that does not stay costs no block; a `Seg` is 40 bytes and names its glyphs by
-place (`glyphs_of`, `x_of`, `cols`), and what a run wears, its SGR ground, the ground of inline code and an object's frame, is worked out from it (`Chrome`, `LaidBlock::under`) and no rect beside it; `LaidLine.before` keeps the order among the block's own rects. A line that does not wrap, a table's or a legacy `pre`'s, is laid as far as `edge` and `reach`, and of what begins right of that nothing is kept (S29-638); heights and column widths count it. `paint_block` and `paint_grid` paint onto a
+place (`glyphs_of`, `x_of`, `cols`), and what a run wears, its SGR ground, the ground of inline code and an object's frame, is worked out from it (`Chrome`, `LaidBlock::worn`) and no rect beside it. A line that does not wrap, a table's or a legacy `pre`'s, is laid as far as `edge` and `reach`, and of what begins right of that nothing is kept (S29-638); heights and column widths count it. `paint_block` and `paint_grid` paint onto a
 `cartoon::Canvas`, which puts a session's frame onto its pixels as it comes; `Canvas::list` keeps the whole list, for the console's renderer and the tests. `live_block` borrows
 the grid's cells and shares the text of each object (`Obj` is two `Rc<str>`, S29-631). The last frame's live tail goes before the next is laid.
 The same frames take 0.4, 0.7 and 1.1 MiB the first time, a page of the glyph atlas among it, 0.2 MiB at most from then on, and up to 1.0 MiB with the view at the top of the history (host test `a_frame_in_colour_is_held_in_little`, dlmalloc's block sizes).
@@ -1413,7 +1414,7 @@ specifies.
 - **Menu (H-3c, THE GATE)**: `menu` (rules) + `menuset` (surface): an obj run is
   the cells of one flat row sharing one `Style.obj` index, which is all that
   `runs_on_row` gives of it, each once and where it begins, since objects nest (S29-723; a `pre` is one row with the
-runs of all its lines); the verb table
+  runs of all its lines); the verb table
   (`beacon::verbs::parse` over `/lib/beacon/verbs`) expands a typed rule into a
   `Command` (rc-quoted ref) or an `Internal` action (`#...`, test-mode only).
   The list carries the resolved ref on the title row (anti-clickjack).
@@ -2578,6 +2579,26 @@ frozen blocks, the open block and the live grid -- through the session's
 Pinned by `a_selection_bands_each_row_it_covers`, red under four sabotages (no
 frozen bands; no cursor dedupe; no grid arm; the anchor ignored); on the
 device, `ls-halcyon-manual` leg 10a (`v`, `k`, `y` each change the band).
+
+**The band goes over the row's ground (S29-729).** Until 2026-12-28 it was
+painted before the whole block, and an island's ground, raw output's or a
+`pre`'s, is as wide as its text: a selection in ordinary output showed in the
+margins only, in both renderers, while the tests counted the band's ops.
+`layout::paint_ground` paints a block's own rects (grounds and rules), then the
+host its bands, then `layout::paint_over` what the runs wear, the text and the
+images. Chips are worn by running text alone and grounds are under islands
+alone, so nothing else changed its place. `a_band_shows_on_the_ground_of_every_row`
+reads the pixels: raw output, a `pre`, prose and the live grid, under both
+profiles.
+
+**Enter acts on what is marked (S29-725).** With no run selected Enter takes the
+row's first (`menu::run_to_act`, both hosts). A `pre` is one row of many lines
+and shows its end, so its first object is mostly out of sight; and a marked grid
+row that output moves into the history loses its run (`Sel::rebase`), which
+leaves the cursor on the whole listing. So on a `pre` that Enter only selects;
+the frame brings the object into view, and the next one opens the menu. A key
+typed ahead of that frame gets a menu inside the tile. `Sel::go` is every jump
+of the cursor and clears the run (S29-726: the console's `g` and `G` did not).
 
 ## The layout notice rides any surface (2026-09-29)
 
