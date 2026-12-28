@@ -3,6 +3,7 @@
 #include "early.h"
 
 #include "directmap.h"
+#include "gic.h"
 #include "mmu.h"
 #include "sections.h"
 #include "uart.h"
@@ -79,7 +80,7 @@ enum console_state early_console(void) {
 }
 
 bool early_console_spi(u32 *intid, bool *level) {
-    return g_console == CONSOLE_FOUND && dtb_node_spi(g_console_regs.node, intid, level);
+    return g_console == CONSOLE_FOUND && dtb_node_spi(g_console_regs.node, gic_node(), intid, level);
 }
 
 void early_print_times(void) {

@@ -457,6 +457,11 @@ Electrical quiescence and shared-INTx endpoints are implemented and pass boot
 and Instrument regressions. MSI-X delivery and the full interrupt verification
 matrix remain unfinished. Layout, alias and function-retention tests pass.
 
+Since 2026-12-28 the reservation has all registers of every node of a kind that the kernel drives,
+those that are off as well (`reserve_compat`): before, a driver could claim a GICv2's two virtual
+interfaces, since the kernel does not use them. `mmio_handle.kernel_holds_every_frame` asks each
+frame's first page and last. The kernel's own mappings of such registers go through
+`kobj_mmio_map_kernel`, which refuses what the CPU cannot reach and what shares a page with memory.
 Kernel MMIO reservation includes DTB-translated GICv2m and ITS frames, even
 when unreferenced by PCI or disabled. Overlapping kernel regions are merged as
 a union; overlap alone is not full coverage. Overflow and non-kernel collisions

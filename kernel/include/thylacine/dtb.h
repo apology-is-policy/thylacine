@@ -115,6 +115,7 @@ bool dtb_next_node(u32 *node);
 // Those of a kind, disabled ones too.
 bool dtb_next_compat(const char *compat, u32 *node);
 bool dtb_node_compat(u32 node, const char *compat);     // whether it is of this kind
+bool dtb_first_enabled(const char *compat, u32 *node);  // the one that the kernel takes
 // What `status` says of a node and all its parents. Use only what is on; what keeps us
 // away from something is void only when it is off.
 enum dtb_state {
@@ -212,11 +213,11 @@ bool dtb_get_compat_prop(const char *compat, const char *prop,
 #endif // KERNEL_TESTS
 
 // The GIC INTID of the first interrupt of a node, and whether its line is level-triggered.
-// False if it names none, if the line goes to a controller that is no GIC of ours or is not
-// on, or if it is not an SPI (I-15: nothing is assumed in its place).
-bool dtb_node_spi(u32 node, u32 *out_intid, bool *out_level);
-// That of the first enabled node of the kind that has one.
-bool dtb_get_compat_spi(const char *compat, u32 *out_intid, bool *out_level);
+// False if it names none that can be read, if the line goes to another controller than `gic`,
+// the node of the one that the kernel drives, or if it is not an SPI (I-15: nothing is
+// assumed in its place).
+// Ask it of the node that the registers are from: the next one of its kind is another device.
+bool dtb_node_spi(u32 node, u32 gic, u32 *out_intid, bool *out_level);
 
 // PCI INTx -> GIC INTID routing (pci-1a, the virtio-PCI transport).
 //

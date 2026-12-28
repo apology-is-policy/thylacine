@@ -388,3 +388,18 @@ than planned, or was found on the way:
   of an optional feature. QEMU's own EL2 (`THYLACINE_EL2=1`) enters there with four CPUs, on `max` and on `cortex-a72`.
 - `tools/board-boots.py` boots 19 boards that QEMU's own is not, each with a changed tree and its own `x0` and `pc`.
 - Times on an emulator, which say nothing of a board: 5 to 13 ms before the MMU, most of it the map of memory.
+
+## 14. M5, the addresses that were written down, as built (2026-12-28)
+
+- **The console's interrupt** and the clock's are asked of the node that their registers are from (`dtb_node_spi`), and
+  the line must go to the controller that `gic_init` took. Astra's 922 and 923 made it strict: `interrupts-extended`
+  refuses, so does a length that is no whole number of entries, a trigger other than 1 or 4, a fourth cell on anything
+  but a GICv3. A console without a line prints and does not receive.
+- **The clock** has no address of its own any more, and its alarm is set only while its line is handled by the kernel.
+- **All frames of all nodes** of the kinds that the kernel drives are held, those that are off as well. On a GICv2 with
+  virtualization that adds GICH and GICV.
+- `tools/board-boots.py` has 26 boards: two consoles without a line, one line for two devices, a clock missing, over
+  memory, or with a second one that has the line, and the uConsole's shape: `serial0` leads to an AUX UART and a PL011
+  is on beside it, which stays silent.
+- Left with numbers of QEMU's machine: the kernel's tests of claims (`test_mmio_handle.c`), which are to ask the tree
+  before the suite runs on a board.

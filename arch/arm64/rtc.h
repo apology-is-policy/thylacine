@@ -30,15 +30,17 @@
 // (mmu_map_mmio is live) -- i.e. alongside / just after timer_init().
 u64 rtc_read_epoch_seconds(void);
 
-// Whether the device tree names the chip. All that follows is for such a chip only: the
-// boot read's fixed address is read that once and never again, nor is it written to.
+// Whether there is a chip: the device tree names it and its registers can be used.
 bool rtc_present(void);
 
 // The chip's time now, with the same 0 for "none". The mapping is the boot read's:
 // before that read, and without a chip, 0.
 u64 rtc_now_seconds(void);
 
-// The alarm. rtc_alarm_in has the chip raise its interrupt line in `seconds`, on its
+// The interrupt line of that same chip. False when it has none that the kernel can take.
+bool rtc_alarm_line(u32 *intid, bool *level);
+
+// The alarm, for whoever handles that line and nobody else. rtc_alarm_in has the chip raise its interrupt line in `seconds`, on its
 // own time, and takes back what an earlier alarm left; rtc_alarm_clear, for the
 // interrupt's handler, lowers the line. Without a chip both do nothing. An alarm can be
 // lost: a machine that is restored from a saved state after the alarm's time has one
@@ -49,6 +51,11 @@ void rtc_alarm_clear(void);
 #ifdef KERNEL_TESTS
 // What rtc_now_seconds adds to the chip's time.
 s64 rtc_skew_for_test(s64 seconds);       // answers the one before
+
+// The alarm's two registers: when it rings, and whether the interrupt is let out.
+struct rtc_alarm { u32 at, on; };
+struct rtc_alarm rtc_alarm_for_test(void);
+void rtc_alarm_put_for_test(struct rtc_alarm a);
 #endif // KERNEL_TESTS
 
 #endif // THYLACINE_ARCH_ARM64_RTC_H

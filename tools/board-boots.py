@@ -143,6 +143,19 @@ def speed(t: list[tuple]) -> None:
     prop(t, "chosen", "stdout-path", b"serial0:115200n8\0")
 
 
+def aux(t: list[tuple]) -> None:
+    """The uConsole's: the alias leads to a kind without a driver, and a PL011 is on beside it."""
+    speed(t)
+    node(t, "", "serial@9050040", ("compatible", b"brcm,bcm2835-aux-uart\0"), ("reg", cells(0x9050040, 0x40)))
+    prop(t, "aliases", "serial0", b"/serial@9050040\0")
+
+
+def two_clocks(t: list[tuple]) -> None:
+    prop(t, CLOCK, "interrupts", None)
+    node(t, "", "pl031@9050000", ("compatible", b"arm,pl031\0arm,primecell\0"), ("reg", cells(0x9050000, 0x1000)),
+         ("interrupts", struct.pack(">3I", 0, 2, 4)))
+
+
 def none(t: list[tuple]) -> None:
     gone(t, UART)
     prop(t, "chosen", "stdout-path", None)
@@ -167,6 +180,8 @@ CASES = {
     "console_off": Case(off, silent=True, says=[NO_CONSOLE.format("the one that the device tree names is not on"), WENT]),
     "console_nowhere": Case(stdout(b"/none"), silent=True, says=[NO_CONSOLE.format("the device tree names one that is not there"), WENT]),
     "console_unknown": Case(stdout(b"/pl031@9010000"), silent=True, says=[NO_CONSOLE.format("no driver for the one that the device tree names"), WENT]),
+    "console_is_an_aux_uart": Case(aux, silent=True, says=[NO_CONSOLE.format("no driver for the one that the device tree names"),
+                                                           "  cons:  no input: there is no console", WENT]),
     "console_over_memory": Case(lambda t: prop(t, UART, "reg", cells(0x60000000, 0x1000)), silent=True,
                                 says=[NO_CONSOLE.format("its registers lie over memory"), WENT]),
     # A console that prints and cannot receive, and a machine that does not know the time.
@@ -177,6 +192,11 @@ CASES = {
     "no_clock": Case(lambda t: gone(t, CLOCK), says=["  clock: no clock chip to compare it with", WENT]),
     "clock_over_memory": Case(lambda t: prop(t, CLOCK, "reg", cells(0x60000000, 0x1000)),
                               says=["  clock: no clock chip to compare it with", WENT]),
+    # The registers of one chip never go with the line of another, and a line has one owner.
+    "second_clock_has_the_line": Case(two_clocks, says=["  clock: compared with the clock chip once a minute (no alarm)", WENT]),
+    "one_line_for_two": Case(lambda t: prop(t, UART, "interrupts", struct.pack(">3I", 0, 2, 4)),
+                             says=["  clock: compared with the clock chip once a minute (its alarm is INTID 34)",
+                                   "  cons:  no input: the console has no interrupt that we can take", WENT]),
     # Other places.
     "tree_below_image": Case(tree=RAM + 0x10000, says=["  dtb:  0x0000000040010000 (parsed)", WENT]),
     "image_elsewhere": Case(entry=OTHER, says=["  uart: 0xffff8", WENT]),

@@ -26,7 +26,7 @@ void early_tables(u64 slide);
 
 enum console_state early_console(void);
 // The console's interrupt line, by the device tree. False without a console, or when it has
-// no line that the kernel can take.
+// no line that the kernel can take. After gic_init.
 bool early_console_spi(u32 *intid, bool *level);
 
 // The banner's line on how long each part took.

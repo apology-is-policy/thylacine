@@ -79,6 +79,14 @@ that fits the MMU's state (`wire`). Both are written before the MMU goes on, for
 past the cache and one on its way when the caches come on would be lost. No low Device mapping
 exists at any time.
 
+### The line, and a console without one
+
+`boot_main` asks the console's node for its interrupt (`early_console_spi`), reserves the line and
+attaches `uart_irq_handler` to it with the trigger that the tree gives. The number was written down
+as 33 until 2026-12-28. A console whose line cannot be read, or that another device has, prints and
+never receives, and stays on the direct path: the ring would wait for an interrupt that does not
+come. The banner's `cons:` line says so.
+
 ### Without a console, what is printed is kept in memory
 
 `struct uart_kept` has the last 16 KiB of what was printed while there was no console: until one is

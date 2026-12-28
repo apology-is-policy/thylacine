@@ -626,6 +626,12 @@ static bool next_enabled(const char *compat, u32 *node) {
     return false;
 }
 
+bool dtb_first_enabled(const char *compat, u32 *node) {
+    if (!node) return false;
+    *node = DTB_NODE_NONE;
+    return next_enabled(compat, node);
+}
+
 bool dtb_get_compat_reg(const char *compat, u64 *base, u64 *size) {
     return dtb_get_compat_reg_n(compat, 0, base, size);
 }
@@ -817,7 +823,12 @@ bool dtb_get_compat_prop(const char *compat, const char *prop,
 #define DTB_GIC_SPI_TYPE     0u      // first interrupt cell: 0 = SPI
 #define DTB_GIC_SPI_BASE     32u     // GIC INTID = 32 + SPI number
 #define DTB_GIC_SPI_COUNT    988u    // INTIDs 32..1019
-#define DTB_IRQ_LEVEL_MASK   0xcu    // flags: 1, 2 = an edge; 4, 8 = a level
+// The low nibble of the flags is the trigger sense: 1 = edge-rising, 2 = edge-falling,
+// 4 = level-high, 8 = level-low (Linux dt-bindings/interrupt-controller/irq.h). A shared
+// line of a GIC has the first or the third.
+#define DTB_IRQ_SENSE_MASK   0xfu
+#define DTB_IRQ_EDGE_RISING  0x1u
+#define DTB_IRQ_LEVEL_HIGH   0x4u
 
 // The one node that has this phandle; none when two do, or when one in the tree is no number.
 static bool node_by_phandle(u32 phandle, u32 *out) {
@@ -863,24 +874,22 @@ static bool interrupt_parent(u32 node, u32 *controller, u32 *cells) {
     return false;                       // the handles lead round in a circle
 }
 
-bool dtb_node_spi(u32 node, u32 *out_intid, bool *out_level) {
+bool dtb_node_spi(u32 node, u32 gic, u32 *out_intid, bool *out_level) {
     if (!g_dtb.ready || !out_intid || !out_level) return false;
-    const u8 *p; u32 len, gic, cells;
+    const u8 *p; u32 len, controller, cells;
+    // Where a node has this one it counts instead of the other, and nothing here reads it.
+    if (node_prop(node, "interrupts-extended", &p, &len) != 0) return false;
     if (node_prop(node, "interrupts", &p, &len) != 1) return false;
-    if (!interrupt_parent(node, &gic, &cells) || !is_gic(gic) || !dtb_node_enabled(gic)) return false;
+    if (!interrupt_parent(node, &controller, &cells) || controller != gic) return false;
     // A GICv3 may have a fourth, which says something of private interrupts alone.
-    if ((cells != DTB_GIC_INT_CELLS && cells != DTB_GIC_INT_CELLS + 1u) || len < cells * 4u) return false;
-    const u32 number = prop_be32(p + 4);
+    if (cells != DTB_GIC_INT_CELLS && (cells != DTB_GIC_INT_CELLS + 1u || !dtb_node_compat(gic, "arm,gic-v3"))) return false;
+    if (len == 0 || len % (cells * 4u) != 0) return false;
+    const u32 number = prop_be32(p + 4), sense = prop_be32(p + 8) & DTB_IRQ_SENSE_MASK;
     if (prop_be32(p) != DTB_GIC_SPI_TYPE || number >= DTB_GIC_SPI_COUNT) return false;
+    if (sense != DTB_IRQ_EDGE_RISING && sense != DTB_IRQ_LEVEL_HIGH) return false;
     *out_intid = DTB_GIC_SPI_BASE + number;
-    *out_level = (prop_be32(p + 8) & DTB_IRQ_LEVEL_MASK) != 0u;
+    *out_level = sense == DTB_IRQ_LEVEL_HIGH;
     return true;
-}
-
-bool dtb_get_compat_spi(const char *compat, u32 *out_intid, bool *out_level) {
-    for (u32 node = DTB_NODE_NONE; next_enabled(compat, &node); )
-        if (dtb_node_spi(node, out_intid, out_level)) return true;
-    return false;
 }
 
 bool dtb_pci_intx_route(u8 pci_dev, u8 pin, u32 *out_gic_intid) {
@@ -962,12 +971,7 @@ bool dtb_pci_intx_route(u8 pci_dev, u8 pin, u32 *out_gic_intid) {
     return false;
 }
 
-// The GIC DT interrupt-flags cell (the 3rd of `<type intid flags>`) low nibble
-// encodes the trigger sense: 1 = edge-rising, 2 = edge-falling, 4 = level-high,
-// 8 = level-low (Linux dt-bindings/interrupt-controller/irq.h). The GIC honours
-// level-high + edge-rising; classify 4/8 as level, anything else as edge.
-#define DTB_IRQ_SENSE_MASK   0xfu
-#define DTB_IRQ_LEVEL_HIGH   0x4u
+// Of a PCI function's line 4 and 8 are read as a level, anything else as an edge.
 #define DTB_IRQ_LEVEL_LOW    0x8u
 
 // Reverse of dtb_pci_intx_route (F-A1 / I-15): given a GIC SPI INTID that

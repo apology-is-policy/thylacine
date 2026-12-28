@@ -82,7 +82,7 @@ tools/test-smp-classify.sh
 tools/test-fault.sh                 # every variant     (or: make test-fault)
 tools/test-fault.sh canary_smash    # one variant       (-v for log dumps)
 
-# The entry and the console on boards that QEMU's `virt` is not: 23 short boots, each with
+# The entry and the console on boards that QEMU's `virt` is not: 26 short boots, each with
 # a changed device tree and its own x0 and pc, set through the debugger's port. It is what
 # shows that a kernel without a console it may use stays off every other UART, that the
 # image and the tree can lie elsewhere, and that a refused board says why. What was printed

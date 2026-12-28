@@ -173,6 +173,7 @@ static gic_version_t g_version;
 // vmalloc remap is the durable form.
 static u64 g_dist_base;
 static u64 g_redist_base;
+static u32 g_gic_node = DTB_NODE_NONE;
 static u64 g_dist_pa;          // PA discovered from DTB (banner / debug)
 static u64 g_redist_pa;
 static u32 g_max_intid;        // from GICD_TYPER
@@ -612,6 +613,8 @@ static bool gic_init_v2(const char *compat) {
     return true;
 }
 
+u32 gic_node(void) { return g_gic_node; }
+
 bool gic_init(void) {
     // Step 1: detect version from DTB (I-15). Remember the matched compatible
     // so the reg discovery below uses the right node.
@@ -629,6 +632,8 @@ bool gic_init(void) {
         g_version = GIC_VERSION_NONE;
         extinction("gic_init: no GIC compat in DTB (need arm,gic-v3 or arm,cortex-a15-gic/arm,gic-400)");
     }
+
+    (void)dtb_first_enabled(gic_compat, &g_gic_node);
 
     if (g_version == GIC_VERSION_V2) {
         return gic_init_v2(gic_compat);

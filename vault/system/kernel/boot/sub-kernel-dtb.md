@@ -129,11 +129,15 @@ on a stack by depth and answers at the node's closing token, and the
 power-management node is found with a flag, which is enough for a node known by
 its name.
 
-One lookup of this kind answers with an interrupt: `dtb_get_compat_spi` gives the
-number and the trigger of a device's first line from its `interrupts`, the three
-cells of the interrupt controller's binding. It answers only for a shared
-interrupt inside the architecture's range, and writes nothing when it refuses.
-The clock chip's alarm uses it ([[sub-kernel-timer]]).
+**A device's interrupt** (`dtb_node_spi`, 2026-12-28) is asked of the node that its registers are
+from, since the next node of its kind is another device: until then the clock's line could come
+from a second chip (found by Astra). The answer is the first entry of `interrupts`, when its
+controller is the one that the kernel drives (`gic_node`): up the tree, by `interrupt-parent`
+where a node has one, to the first with `#interrupt-cells`. Everything that is not a plain shared
+line is refused and nothing is written: an `interrupts-extended` beside it, which would count
+instead and is not read here, a length that is no whole number of entries, a trigger other than
+the rising edge and the high level, a phandle that two nodes have. The console and the clock
+chip's alarm use it ([[sub-kernel-uart]], [[sub-kernel-timer]]).
 
 **Relocation to a kernel buffer.** The blob is copied to buddy-allocated pages
 once the allocator exists, and the parser switches to reading through the kernel

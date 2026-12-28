@@ -102,6 +102,9 @@ def boards() -> dict[str, tuple[bytes, str]]:
     def files(text: str) -> bytes:
         return blob(cm4, (pair, text))
     named = 'stdout-path = "serial0:115200n8";'
+    dev = "dev { interrupts = <0 7 4>; };"
+    lines = """/dts-v1/; / { interrupt-parent = <1>;
+     pic { phandle = <1>; compatible = "arm,gic-400"; #interrupt-cells = <3>; }; """ + dev + " };"
 
     def console(path: str, *more) -> bytes:
         return blob(cm4, (named, f'stdout-path = "{path}";'), *more)
@@ -135,6 +138,12 @@ def boards() -> dict[str, tuple[bytes, str]]:
         "alias-with-a-speed": (blob(cm4, ('serial0 = "/soc/serial@7e215040";', 'serial0 = "/memory:9600";')), "stdout bad"),
         "alias-of-no-string": (blob(cm4, ('serial0 = "/soc/serial@7e215040";', f"serial0 = [{b'/memory/'.hex()}];")), "stdout bad"),
         "alias-of-no-path": (blob(cm4, ('serial0 = "/soc/serial@7e215040";', 'serial0 = "?memory";')), "stdout bad"),
+        "line": (blob(lines), "line 39 level"),
+        "line-of-the-handle-of-nobody": (blob(lines, ("interrupt-parent = <1>;", "interrupt-parent = <0>;"), ("phandle = <1>;", "phandle = <0>;")), ""),
+        "line-of-two-handles": (blob(lines, (dev, "other { phandle = <1>; }; " + dev)), ""),
+        "line-beside-an-unreadable-handle": (blob(lines, (dev, "other { phandle = <1 0>; }; " + dev)), ""),
+        "line-in-a-circle": (blob(lines, ("#interrupt-cells = <3>;", "interrupt-parent = <2>;"),
+                                  (dev, "other { phandle = <2>; interrupt-parent = <1>; }; " + dev)), ""),
         # gpu_mem=128 instead of 76: the low bank ends where firmware says.
         "uconsole-cm4-gpu128": (blob(cm4, ("0x3b400000>,", "0x38000000>,")), "bank 0+38000000\nbank 40000000+bc000000"),
         "uconsole-cm4-empty-bank": (blob(cm4, ("reg = <0x0 0x00000000 0x3b400000>,", "reg = <0 0 0>, <0x0 0x00000000 0x3b400000>,")),
@@ -333,6 +342,41 @@ def stdout(root: Node) -> Node | None:
     return node
 
 
+def line(node: Node, every: list[Node]) -> str:
+    """The shared line that a node's first interrupt is, of the GIC that the kernel takes."""
+    those = [n for kind in ("arm,gic-v3", "arm,gic-400", "arm,cortex-a15-gic") for n in every if n.on() and kind in n.kinds()]
+    if node.has("interrupts-extended") or not those:
+        raise Bad
+    gic = those[0]
+    def word(n: Node, key: str) -> int | None:
+        value = n.prop(key)
+        if value is not None and len(value) != 4:
+            raise Bad
+        return value and int.from_bytes(value, "big")
+    row = node.prop("interrupts")
+    if row is None:
+        raise Bad
+    up, cells_ = node, None
+    for _ in range(32):
+        handle = word(up, "interrupt-parent")
+        if handle is None:
+            up = up.parent
+        else:
+            those = [n for n in every if word(n, "phandle") == handle]
+            up = those[0] if len(those) == 1 and handle not in (0, 0xffffffff) else None
+        if up is None:
+            raise Bad
+        cells_ = word(up, "#interrupt-cells")
+        if cells_ is not None:
+            break
+    if up is not gic or not (cells_ == 3 or cells_ == 4 and "arm,gic-v3" in gic.kinds()) or not row or len(row) % (4 * cells_):
+        raise Bad
+    kind, number, flags = struct.unpack(">3I", row[:12])
+    if kind != 0 or number >= 988 or flags & 0xf not in (1, 4):
+        raise Bad
+    return f"line {32 + number} {'level' if flags & 0xf == 4 else 'edge'}"
+
+
 def model(tokens: list[tuple], reserve: list[tuple[int, int]]) -> tuple[str, list[tuple[int, str]]]:
     """What tools/host-tests/board-tree.c must print, and for each tuple its depth and answer."""
     root, lines, seen = tree_of(tokens), ["health 0"], []
@@ -364,12 +408,20 @@ def model(tokens: list[tuple], reserve: list[tuple[int, int]]) -> tuple[str, lis
         for node in top.kids if top.name == "reserved-memory" else ():
             if node.state() != "off":
                 lines.append(f"keep {node.name}" + " nomap" * node.has("no-map") + " reusable" * node.has("reusable") + regs(node))
+    todo, every = [root], []
+    while todo:
+        every.append(todo.pop())
+        todo += reversed(every[-1].kids)
     todo, order = [root], []
     while todo:
         node = todo.pop()
         order.append(node)
         todo += reversed(node.kids)
         lines.append(f"node {node.name or '/'} {node.state()}{regs(node)}")
+        try:
+            lines.append(line(node, every))
+        except Bad:
+            pass
         depth, bus = 0, node.parent
         while bus and bus.parent:
             depth, bus = depth + 1, bus.parent
@@ -456,8 +508,30 @@ class Random:
             value += bytes(4)
         return [("reg", value)] if rows or self.often(0.3) else []
 
+    def handle(self) -> bytes:
+        return cells(self.r.choices([1, 2, 3, 0, 9], [12, 6, 3, 1, 1])[0], 1) + (bytes(4) if self.often(0.02) else b"")
+
+    def interrupts(self) -> list[tuple[str, bytes]]:
+        r, props = self.r, []
+        if self.often(0.5):
+            row = [r.choices([0, 1, 2], [9, 1, 1])[0], r.choice([0, 1, 5, 200, 987, 988, 1 << 31]), r.choice([1, 4, 4, 0x104, 0, 2, 8])]
+            row += [7] * r.choice([0, 0, 0, 1, 1, 3])
+            props.append(("interrupts", struct.pack(f">{len(row)}I", *row)[:8 if self.often(0.05) else None]))
+        if self.often(0.04):
+            props.append(("interrupts-extended", self.handle() + struct.pack(">3I", 0, 6, 4)))
+        return props + ([("interrupt-parent", self.handle())] if self.often(0.15) else [])
+
+    def controller(self) -> None:
+        r = self.r
+        kind = r.choice(["arm,gic-v3", "arm,gic-400", "arm,cortex-a15-gic", "k,a\0arm,gic-400", "arm,gic"])
+        props = [("phandle", self.handle()), ("compatible", kind.encode() + b"\0")] + self.interrupts()
+        if self.often(0.9):
+            props.append(("#interrupt-cells", cells(r.choices([3, 4, 1, 2, 5], [16, 6, 1, 1, 1])[0], 1) + (bytes(4) if self.often(0.02) else b"")))
+        self.begin("pic", props)
+        self.put("end")
+
     def device(self, areas, ac: int, sc: int, name="dev", more=()) -> None:
-        props = self.reg(areas, ac, sc) + list(more)
+        props = self.reg(areas, ac, sc) + list(more) + self.interrupts()
         if self.often(0.4):
             kinds = "\0".join(self.r.sample(["k,a", "k,b", "k,c", "k,ab", "k"], self.r.randrange(1, 4)))
             props.append(("compatible", kinds.encode() + (b"" if self.often(0.05) else b"\0")))
@@ -475,6 +549,10 @@ class Random:
             props = []
         if props and self.often(0.03):
             props[0] = (props[0][0], cells(ac, 2))
+        if self.often(0.15):
+            props.append(("interrupt-parent", self.handle()))
+        if self.often(0.04):
+            props.append(("#interrupt-cells", cells(3, 1)))
         inner: list[tuple[int, int]] = []
         how = r.choices(["table", "same", "none"], [80, 14, 6])[0]
         if how == "same":
@@ -538,13 +616,17 @@ class Random:
         self.tokens = [("node", "")]
         for key, value in [("#address-cells", cells(ac, 1)), ("#size-cells", cells(sc, 1))]:
             self.put("prop", key, value)
+        if self.often(0.8):
+            self.put("prop", "interrupt-parent", self.handle())
         chosen = False
-        for _ in range(12):
-            what = r.choices(["bus", "dev", "memory", "reserved", "chosen"], [6, 2, 2, 1, 1])[0]
+        for _ in range(14):
+            what = r.choices(["bus", "dev", "memory", "reserved", "chosen", "pic"], [6, 2, 2, 1, 1, 2])[0]
             if what == "bus":
                 self.bus(areas, ac, sc, 1)
             elif what == "dev":
                 self.device(areas, ac, sc)
+            elif what == "pic":
+                self.controller()
             elif what == "memory":
                 kind = r.choices([b"memory\0", b"memory", b"memoryx\0", b"cpu\0"], [12, 1, 1, 1])[0]
                 self.device(areas, ac, sc, "memory", [("device_type", kind)])
@@ -741,6 +823,25 @@ FAULTS: dict[str, tuple[str, ...]] = {
     "disabled_ones_too": ("        if (dtb_node_enabled(*node)) return true;", "        return true;"),
     "node_from_its_nops": ("        uint32_t tok = walker_next(&w, &name, NULL, NULL, NULL);\n        if (tok == FDT_END) return false;", "        const uint8_t *was = w.cur;\n        uint32_t tok = walker_next(&w, &name, NULL, NULL, NULL);\n        if (tok == FDT_END) return false;",
                            "*node = (u32)((const uint8_t *)name - dtb_struct_base()) - 4u;", "*node = (u32)(was - dtb_struct_base());"),
+    # Interrupts.
+    "line_of_any_controller": ("&cells) || controller != gic) return false;", "&cells)) return false;"),
+    "line_beside_extended": ('if (node_prop(node, "interrupts-extended", &p, &len) != 0) return false;', ""),
+    "line_of_any_sense": ("if (sense != DTB_IRQ_EDGE_RISING && sense != DTB_IRQ_LEVEL_HIGH) return false;", ""),
+    "line_with_more_behind": ("if (len == 0 || len % (cells * 4u) != 0) return false;", "if (len < cells * 4u) return false;"),
+    "line_by_place_alone": ("        if (named) {\n            if (!node_by_phandle", "        if (named && node == DTB_NODE_ROOT) {\n            if (!node_by_phandle"),
+    "line_one_step_up": ("step < 2 * DTB_MAX_DEPTH", "step < 1"),
+    "line_of_any_length": ("if (len == 0 || len % (cells * 4u) != 0) return false;", ""),
+    "line_of_five_cells": ("if (cells != DTB_GIC_INT_CELLS && (cells != DTB_GIC_INT_CELLS + 1u || !dtb_node_compat(gic, \"arm,gic-v3\"))) return false;", "if (cells < DTB_GIC_INT_CELLS) return false;"),
+    "line_of_four_cells_on_any": (" || !dtb_node_compat(gic, \"arm,gic-v3\"))) return false;", ")) return false;"),
+    "line_of_three_cells_alone": ("cells != DTB_GIC_INT_CELLS && (cells != DTB_GIC_INT_CELLS + 1u || !dtb_node_compat(gic, \"arm,gic-v3\"))", "cells != DTB_GIC_INT_CELLS"),
+    "private_line": ("if (prop_be32(p) != DTB_GIC_SPI_TYPE || number", "if (number"),
+    "line_past_the_last": (" || number >= DTB_GIC_SPI_COUNT) return false;\n    if (sense", ") return false;\n    if (sense"),
+    "always_a_level": ("*out_level = sense == DTB_IRQ_LEVEL_HIGH;", "*out_level = true;"),
+    "handle_twice": ("if (found++) return false;", "if (found++) continue;", "    return found == 1;\n", "    return found != 0;\n"),
+    "handle_of_nobody": ("if (phandle == 0 || phandle == 0xffffffffu) return false;", ""),
+    "handle_unreadable": ("if (has < 0 || (has && len != 4)) return false;", "if (has < 0 || (has && len != 4)) continue;"),
+    "parent_unreadable": ("if (named < 0 || (named && len != 4)) return false;", "if (named < 0) return false;"),
+    "cells_unreadable": ("if (counts < 0 || (counts && len != 4)) return false;", "if (counts < 0) return false;"),
     # The console.
     "stdout_twice": ("        if (here < 0 || (here && found)) return -1;", "        if (here < 0) return -1;\n        if (here && found) return 1;"),
     "stdout_twice_in_one": ("        if (here < 0 || (here && found)) return -1;", "        if (here < 0) continue;\n        if (here && found) return -1;"),
@@ -794,7 +895,7 @@ def main() -> int:
     for name, (blob, lines) in boards().items():
         (trees / f"{name}.dtb").write_bytes(blob)
         want[name] = model(*fdt.decode(blob))[0], [line for line in lines.splitlines() if line]
-    for seed in range(40):
+    for seed in range(60):
         blob, tokens, reserve = Random(seed).tree()
         (trees / f"random-{seed}.dtb").write_bytes(blob)
         text, seen = model(tokens, reserve)
@@ -816,7 +917,7 @@ def main() -> int:
         want[name] = f"health {health}\n", []
     rare = [f"{answer} behind {depth} buses" for depth in range(4) for answer in ("ok", "bad", "none")
             if tally[depth, answer] < (10 if answer == "none" or depth == 0 else 100)]
-    rare += [word for word in ("bank", "away", "keep", "hold", "initrd", "initrd bad", "stdout", "stdout bad") if words[word] < 5]
+    rare += [word for word in ("bank", "away", "keep", "hold", "initrd", "initrd bad", "stdout", "stdout bad", "line") if words[word] < 5]
     if rare:
         print(f"FAIL: the random trees hardly ask for: {rare}: {dict(tally)} {dict(words)}")
         return 1

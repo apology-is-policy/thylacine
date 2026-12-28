@@ -10,6 +10,7 @@
 //   hold                      the header's table of reserved memory
 //   keep NAME nomap reusable  a child of /reserved-memory, with its registers
 //   node NAME on|off|other N       each node, and the number of its registers
+//   line INTID level|edge     its interrupt, when that is a shared line of the GIC
 //   kind, each                dtb_get_compat_reg_n and dtb_for_each_compat_reg
 //   initrd
 //
@@ -77,9 +78,10 @@ static int show(size_t shift, const char *in, const char *to, char **kinds) {
     struct dtb_memory m = { .node = DTB_NODE_NONE };
     u32 next = 0;
     if (!sound) {
-        u32 node = DTB_NODE_NONE;
+        u32 node = DTB_NODE_NONE, intid;
+        bool level;
         struct dtb_reserved r = { .node = DTB_NODE_NONE };
-        const bool silent = dtb_stdout(&node) != DTB_REG_OK && !dtb_next_node(&node) && !dtb_next_reserved(&r) && dtb_next_memory(&m) != DTB_REG_OK &&
+        const bool silent = !dtb_node_spi(4, 4, &intid, &level) && dtb_stdout(&node) != DTB_REG_OK && !dtb_next_node(&node) && !dtb_next_reserved(&r) && dtb_next_memory(&m) != DTB_REG_OK &&
                             dtb_next_memreserve(&next, &a, &b) != DTB_REG_OK && dtb_chosen_initrd(&a, &b) != DTB_REG_OK;
         return fclose(out) != 0 ? 2 : silent ? 0 : 5;
     }
@@ -99,6 +101,10 @@ static int show(size_t shift, const char *in, const char *to, char **kinds) {
         fprintf(out, "keep %s%s%s", r.name, r.nomap ? " nomap" : "", r.reusable ? " reusable" : "");
         registers(out, r.node);
     }
+    // The choice of gic_init.
+    u32 gic = DTB_NODE_NONE;
+    if (!dtb_first_enabled("arm,gic-v3", &gic) && !dtb_first_enabled("arm,gic-400", &gic) &&
+        !dtb_first_enabled("arm,cortex-a15-gic", &gic)) gic = DTB_NODE_NONE;
     for (u32 node = DTB_NODE_NONE; dtb_next_node(&node); ) {
         const char *name;
         if (!dtb_node_at(node, &name, NULL)) return 5;
@@ -106,6 +112,10 @@ static int show(size_t shift, const char *in, const char *to, char **kinds) {
         if (dtb_node_enabled(node) != (state == DTB_STATE_ON)) return 5;
         fprintf(out, "node %s %s", *name ? name : "/", state == DTB_STATE_ON ? "on" : state == DTB_STATE_OFF ? "off" : "other");
         registers(out, node);
+        u32 intid = 7;
+        bool level;
+        if (dtb_node_spi(node, gic, &intid, &level)) fprintf(out, "line %u %s\n", intid, level ? "level" : "edge");
+        else if (intid != 7) return 5;
     }
     for (char **k = kinds; *k; k++) kind(out, *k);
     if ((r = dtb_chosen_initrd(&a, &b)) == DTB_REG_OK)

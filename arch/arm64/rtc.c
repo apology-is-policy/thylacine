@@ -3,6 +3,7 @@
 
 #include "rtc.h"
 
+#include "gic.h"
 #include "mmio.h"
 
 #include <stdint.h>
@@ -31,10 +32,20 @@
 // The chip that the device tree names; NULL without one. Written at the boot read, before
 // any other CPU runs.
 static volatile u8 *g_rtc;
+static u32 g_rtc_node;
 
 #ifdef KERNEL_TESTS
 static s64 g_rtc_skew;
 s64 rtc_skew_for_test(s64 seconds) { return __atomic_exchange_n(&g_rtc_skew, seconds, __ATOMIC_RELAXED); }
+
+struct rtc_alarm rtc_alarm_for_test(void) {
+    return (struct rtc_alarm){ .at = io_read32(g_rtc + PL031_MR), .on = io_read32(g_rtc + PL031_IMSC) };
+}
+
+void rtc_alarm_put_for_test(struct rtc_alarm a) {
+    io_write32(g_rtc + PL031_MR, a.at);
+    io_write32(g_rtc + PL031_IMSC, a.on);
+}
 #endif
 
 static u64 read_seconds(volatile u8 *rtc) {
@@ -50,6 +61,10 @@ static u64 read_seconds(volatile u8 *rtc) {
 bool rtc_present(void) { return g_rtc != NULL; }
 
 u64 rtc_now_seconds(void) { return g_rtc ? read_seconds(g_rtc) : 0; }
+
+bool rtc_alarm_line(u32 *intid, bool *level) {
+    return g_rtc && dtb_node_spi(g_rtc_node, gic_node(), intid, level);
+}
 
 void rtc_alarm_clear(void) {
     if (!g_rtc) return;
@@ -68,7 +83,8 @@ void rtc_alarm_in(u32 seconds) {
 
 u64 rtc_read_epoch_seconds(void) {
     u64 pa, size;
-    if (!dtb_get_compat_reg("arm,pl031", &pa, &size) || size < PL031_SPAN) return 0;
+    if (!dtb_first_enabled("arm,pl031", &g_rtc_node)) return 0;
+    if (dtb_node_reg(g_rtc_node, 0, &pa, &size) != DTB_REG_OK || size < PL031_SPAN) return 0;
     g_rtc = kobj_mmio_map_kernel(pa, size);
     return rtc_now_seconds();
 }
