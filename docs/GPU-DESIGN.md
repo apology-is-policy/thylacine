@@ -3271,8 +3271,12 @@ gone. The charge above ends with the context. So lictor also charges the program
 three quarters of the window (`limits::window_share`), in all its contexts and whatever it
 still maps of earlier ones, under this compositor or one before it (`Objects::window_room`).
 `CtxCreateVenus` names the payer, the peer process of the connection as for the textures
-below. The answers are the same: `E_AGAIN` while the program has something to let go of,
-which the client asks again for by the clock, for 35 seconds at most, and else out of memory.
+below. The answers are the same: `E_AGAIN` while something that the program gave back is on
+its way out, which the client asks again for by the clock, for 35 seconds at most, and else out
+of memory. What the program itself still maps is not on its way out, since nobody else can let
+go of it. A context of the program's that waits for its last job is, and the compositor says so,
+because Lictor hears of it only then. The share is of the window's bytes. A program that has its
+blobs lie scattered can still leave the others no long run (S29-711, open).
 Command rings count with the memory, so a program that fills its context's budget of 192 MiB
 is refused by as much earlier as its rings take, a megabyte at most each.
 A process that a program starts pays for itself, so several together can fill the window.
@@ -3561,6 +3565,12 @@ Realization: a new kernel-minted kind alongside `weave`, admitted by the same
 by the same reaper. **ABI addition — user signoff required** (the G-2 precedent:
 the weave subtype was signed off before it was built).
 
+The weave's argument is about a mapping that a client has. A page that only the
+compositor maps needs none, whatever the device writes to it, so the compositor's
+own screens and probes are weaves (2026-12-28, S29-706). The kernel treats the two
+kinds alike but for one thing: a GPU buffer is made for a client, and without a
+voucher the pool is asked for it as for a program's memory.
+
 ### 6.2 Host-visible memory mapping (Venus only)
 
 Venus's `HOST_VISIBLE` memory is a subrange of a **PCI BAR** mapped into the
@@ -3631,7 +3641,8 @@ signed off:
   `SYS_WEFT_SHARE` with an MMIO mode (a second meaning on a stable ABI, ages
   badly). **I-45**: the map reaches only the BAR subrange the server names from
   its own claim, and the client's cacheable RW mapping conveys zero hardware
-  authority (§2.1). **I-32**: the client's `shared_map_pages` axis.
+  authority (§2.1). **I-32**: the client's `shared_map_pages` axis bounds one address
+  space, and the program's share of the window (4.5.15) all that it takes.
 
 - **Cache attribute: honor NORMAL_NC / write-combining in V-2** (the user chose
   full host-attribute honoring over the minimal WB-only start). **Correction,

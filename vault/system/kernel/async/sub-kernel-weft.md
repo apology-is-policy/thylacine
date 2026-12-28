@@ -611,6 +611,7 @@ that is not exempt the pool has to be within its size with the ring counted (`ca
 outside the pool enters it (`kobj_dma_enter_pool`, [[sub-kernel-hwcap]]), and one that a voucher paid for is there. The refusal is `-T_E_NOMEM` and uses the
 share up. `weft.nothing_from_the_reserve` has both kinds one page short, one page short with something to reclaim, with
 room, and for an exempt caller, and a buffer that is in the pool already mapped once more with not a page left there.
+`weft.enters_the_pool_once` has a weave of two blocks, and a second claim of it that comes while the first looks for room.
 `weft.unmapped_before_its_entry` (S29-700) has the sibling that unmaps a ring between the
 look of `SYS_WEFT_SHARE` and the entry in the table.
 

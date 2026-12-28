@@ -276,11 +276,12 @@ static struct KObj_DMA *dma_create_body(size_t size, size_t max_size, enum dma_s
         kfree(k);
         return dma_refuse(err, -T_E_NOMEM);
     }
-    // A GPU buffer is made for a client whoever makes it, so without a voucher the pool is asked
-    // for it as for any program's memory. Its maker is exempt, and the client would have the
-    // reserve. The rest that comes without a voucher is the maker's own, and outside the pool.
+    // The compositor makes a GPU buffer for a client, so without a voucher the pool is asked for it
+    // as for any program's memory: its maker is exempt, and the client would have the reserve. The
+    // rest that comes without a voucher is the maker's own, and outside the pool: a screen's pixels,
+    // and the pages the compositor probes the device with, which are weaves for that reason.
     const bool pooled = subtype == DMA_SUBTYPE_GPU_BO && !funded;
-    if (pooled && !capacity_charge((u32)unmarked, false)) {
+    if (pooled && !capacity_charge_in_turns((u32)unmarked)) {
         account_refund(payer, CLASS_ALLOC, unmarked);
         account_refused(payer);
         kfree(k);
@@ -370,11 +371,15 @@ struct KObj_DMA *kobj_dma_create_funded(size_t size, bool gpu_bo, int *err) {
 }
 
 bool kobj_dma_enter_pool(struct KObj_DMA *k) {
-    // Every block of an object is in the pool or none is, and one that is stays there.
+    // Every block of an object is in the pool or none is, and one that is stays there. A block that
+    // names no account yet is a voucher's, in the call that allocates it (kobj_dma_spend): its pages
+    // are in the pool with the voucher.
     u32 *const flags = &k->blk[0].pages->flags;
-    if (__atomic_load_n(flags, __ATOMIC_RELAXED) & PG_USER) return true;
+    const u32 had = __atomic_load_n(flags, __ATOMIC_RELAXED);
+    if ((had & PG_USER) || !(had & PG_SPONSORED)) return true;
     const u32 pages = (u32)kobj_dma_plan_pages(k->size);
-    if (!capacity_charge(pages, false)) return false;
+    // Refused: unless another program's claim has taken it in meanwhile, with the last of the room.
+    if (!capacity_charge_in_turns(pages)) return (__atomic_load_n(flags, __ATOMIC_RELAXED) & PG_USER) != 0u;
     irq_state_t irq = account_tree_lock();
     const bool first = !(__atomic_load_n(flags, __ATOMIC_RELAXED) & PG_USER);
     for (u32 i = 0; first && i < k->nblk; i++) account_block_pooled_locked(k->blk[i].pages);

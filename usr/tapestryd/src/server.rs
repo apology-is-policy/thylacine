@@ -379,11 +379,11 @@ const _: () = {
     assert!(WARP_CTX_FENCE_MAX >= 2);
 };
 /// Total live BO backing per context (audit F2). The per-BO kernel
-/// envelope is 64 MiB, and 16 BOs x 8 ctxs would let clients pin 8 GiB of
-/// contiguous kernel memory that NOTHING charges -- graceful-OOM, but I-32
-/// exists so a non-TCB Proc cannot get there, and here the allocation is
-/// laundered through the TCB driver. 64 MiB/ctx (512 MiB total worst case)
-/// covers a 4K RGBA render target with room over.
+/// envelope is 64 MiB, and 16 BOs x 8 ctxs would let clients pin 8 GiB. A
+/// client's voucher pays for its buffer, and without one the kernel asks the
+/// pool as for a program's memory, but charges this service and not the
+/// client: only this bound keeps one such client from the rest. 64 MiB/ctx
+/// (512 MiB total worst case) covers a 4K RGBA render target with room over.
 const WARP_CTX_BACKING_MAX: u64 = 64 * 1024 * 1024;
 
 /// W-4: the HOSTMEM-family budget (mems + imgs) -- split from the guest
@@ -4945,12 +4945,21 @@ impl Comp {
         })
     }
 
+    /// A handle to `size` bytes for a probe. `own`: only the compositor uses them, so they are a
+    /// weave, as its screens are. The system counts those and never refuses them, however much the
+    /// programs hold: without its probes the compositor would draw by CPU for the rest of its life.
+    /// The pages of a client's context are asked for as the client's own buffers are.
+    fn probe_pages(own: bool, size: u64) -> i64 {
+        let rights = T_RIGHT_READ | T_RIGHT_WRITE | T_RIGHT_MAP;
+        unsafe { if own { t_dma_create_weave(size, rights) } else { t_dma_create_gpu_bo(size, rights) } }
+    }
+
     /// One probe resource of `kind` (0 = slot: `resource_create_2d`, the
     /// Y_0_TOP QEMU stamps on every 2D create; 1 = BO: 3D flags 0; 2 =
     /// screen: 3D flags Y_0_TOP, CONV_ROWS rows), backed by a fresh page.
     fn conv_probe_res(&mut self, kind: u32) -> Option<(u32, i64, u64)> {
         let size = PAGE;
-        let fd = unsafe { t_dma_create_gpu_bo(size, T_RIGHT_READ | T_RIGHT_WRITE | T_RIGHT_MAP) };
+        let fd = Self::probe_pages(true, size);
         if fd < 0 {
             return None;
         }
@@ -6855,6 +6864,16 @@ impl Comp {
             Unmade::Spent => p9::E_STALE,
             Unmade::NoRoom => p9::E_NOMEM,
             Unmade::Failed => E_IO,
+        }
+    }
+
+    /// `export_errno` for a place in the window for `ctx_pub`: no room is E_AGAIN while another
+    /// context of the same program is to give its places back.
+    fn window_errno(&self, ctx_pub: u32, conn: u64, stalls: u32, mem_id: u64, e: Error) -> u32 {
+        let payer = self.wctx(ctx_pub, conn).map_or(0, |c| c.payer);
+        match self.export_errno(stalls, mem_id, e) {
+            p9::E_NOMEM if window_comes_back(&self.warp_ctxs, payer) => E_AGAIN,
+            errno => errno,
         }
     }
 
@@ -11921,6 +11940,18 @@ fn ctx_hostmem_backing(c: &WarpCtx) -> u64 {
     mem.saturating_add(img)
 }
 
+/// Whether `payer` has a context on its way out that still has a place in the window. The broker
+/// does not know that yet: it hears of the places when the context's last work is done.
+fn window_comes_back(ctxs: &[Option<WarpCtx>], payer: u64) -> bool {
+    payer != 0
+        && ctxs.iter().flatten().any(|c| {
+            c.payer == payer
+                && c.retiring
+                && (c.mems.iter().any(|m| m.is_some())
+                    || c.ring_slots.iter().flatten().any(|r| r.host3d.is_some()))
+        })
+}
+
 /// Whether `c` may be given `bytes` more of the hostmem window. What it destroyed is
 /// charged here no more. The broker still has it until no chain can reach it, and
 /// charges the context meanwhile (`lictor::objects::Objects::host_room`). Nothing at
@@ -12625,7 +12656,7 @@ impl Comp {
         size: u64,
         buffer: bool,
     ) -> Option<(u32, i64, u64)> {
-        let fd = unsafe { t_dma_create_gpu_bo(size, T_RIGHT_READ | T_RIGHT_WRITE | T_RIGHT_MAP) };
+        let fd = Self::probe_pages(dev_ctx == self.comp_ctx_id(), size);
         if fd < 0 {
             return None;
         }
@@ -13194,11 +13225,11 @@ impl Comp {
             );
             return Err(E_IO);
         }
-        // The backing is CLIENT-DECLARED, and nothing downstream charges
-        // it: the kernel mint is tapestryd's (TCB, I-32-exempt) and the
-        // per-Proc shared-map budget is charged only if the client ever
-        // MAPS it. So the seam owns the bound (audit F2 -- the old
-        // comment claimed the client's budget bounded this; it does not).
+        // The backing is CLIENT-DECLARED, and without a voucher nothing
+        // downstream charges the client for it: the kernel asks the pool,
+        // on tapestryd's account, and the shared-map budget is charged
+        // only if the client ever MAPS it. So the seam owns the bound
+        // (audit F2).
         // Two gates: the declared geometry must plausibly need this many
         // bytes (a 1x1 texture cannot ask for 64 MiB), and the ctx's
         // total live backing is capped.
@@ -13849,7 +13880,7 @@ impl Comp {
         let stalls = self.gpu.stalls;
         let hr = match self.gpu.mint_host3d_ring(res_id, venus_ctx, len, 0) {
             Ok(hr) => hr,
-            Err(e) => return Err(self.mint_errno(stalls, e)),
+            Err(e) => return Err(self.window_errno(ctx_pub, conn, stalls, 0, e)),
         };
         self.warp_ring_seq = self.warp_ring_seq.wrapping_add(1);
         if self.warp_ring_seq == 0 {
@@ -14410,7 +14441,7 @@ impl Comp {
         let stalls = self.gpu.stalls;
         let hr = match self.gpu.mint_host3d_ring(res_id, venus_ctx, len, mem_id) {
             Ok(hr) => hr,
-            Err(e) => return Err(self.export_errno(stalls, mem_id, e)),
+            Err(e) => return Err(self.window_errno(ctx_pub, conn, stalls, mem_id, e)),
         };
         // Disclosure floor (the alloc_weave rule): nothing says the host cleared
         // the memory behind a fresh blob, so it could carry a prior client's

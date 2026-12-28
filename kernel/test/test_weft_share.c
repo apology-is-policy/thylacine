@@ -2050,6 +2050,109 @@ static u32 reserve_reclaim(u32 npages) {
     if (gives) capacity_pool_unpark_for_test(gives);
     return gives;
 }
+// One more claim of the same buffer, that comes while the first looks for room: from inside the
+// first's reclaim. It takes half of what that gives, or all of it.
+static struct KObj_DMA *g_reserve_beside;
+static bool g_reserve_beside_in;
+static u32 reserve_beside(u32 npages) {
+    (void)npages;
+    struct KObj_DMA *k = g_reserve_beside;
+    const u32 gives = g_reserve_gives;
+    g_reserve_beside = NULL;
+    g_reserve_gives = 0;
+    if (!k) return 0;
+    capacity_pool_unpark_for_test(gives);
+    g_reserve_beside_in = kobj_dma_enter_pool(k);
+    return gives;
+}
+// A weave of two blocks enters the pool whole, and once: beside another claim, with room for both
+// charges for a moment, or for one. A buffer whose voucher is still to be spent is there already.
+static const char *enters_the_pool_once(u32 *parked) {
+    const u64 size = SKEIN_BLOCK + PAGE_SIZE;
+    const u32 plan = (u32)kobj_dma_plan_pages(size);
+    for (u32 leg = 0; leg < 4u; leg++) {                 // alone; beside, room for two; for one; a voucher's
+        const u32 pool = capacity_pool_charged();
+        const u64 outside = account_unpooled();
+        int err = 0;
+        struct KObj_DMA *k = leg == 3u ? kobj_dma_create_funded(size, false, &err) : kobj_dma_create_weave(size, &err);
+        if (!k) return "two blocks";
+        const u64 out = account_unpooled() - outside;
+        const u32 room = leg == 0u ? plan : 0u;
+        *parked = capacity_pool_pages() - capacity_pool_charged() - room;
+        const u32 gives = leg == 1u ? 2u * plan : leg == 2u ? plan : 0u;
+        capacity_pool_park_for_test(*parked);
+        g_reserve_beside = gives ? k : NULL;
+        g_reserve_beside_in = false;
+        g_reserve_gives = gives;
+        *parked -= gives;
+        const u32 before = capacity_pool_charged() - gives;
+        const bool in = kobj_dma_enter_pool(k);
+        const bool beside = g_reserve_beside_in;
+        g_reserve_beside = NULL;
+        g_reserve_gives = 0;
+        const u32 took = capacity_pool_charged() - before;
+        const u64 left = account_unpooled() - outside;
+        kobj_dma_unref(k);
+        const bool back = capacity_pool_charged() == before && account_unpooled() == outside;
+        capacity_pool_unpark_for_test(*parked);
+        *parked = 0;
+        if (out != (leg == 3u ? 0u : plan)) return "(premise) outside the pool, but for a voucher's";
+        if (gives && !beside) return "(premise) another claim came first";
+        if (!in) return "it is in the pool, whoever took it in";
+        if (took != (leg == 3u ? 0u : plan) || left != 0u) return "with all its blocks, and once";
+        if (leg != 3u && (!back || capacity_pool_charged() != pool)) return "and all of it comes back";
+        if (leg == 3u && (account_unpooled() != outside || capacity_pool_charged() != pool))
+            return "a voucher's block that no account holds is not charged again";
+    }
+    return NULL;
+}
+void test_weft_enters_the_pool_once(void) {
+    u32 parked = 0;
+    capacity_reclaim_only_for_test(reserve_beside);
+    const char *error = enters_the_pool_once(&parked);
+    capacity_reclaim_restore_for_test();
+    if (parked) capacity_pool_unpark_for_test(parked);
+    TEST_ASSERT(error == NULL, error);
+}
+// Each step of the reclaim can give as little as one page, so a thread that is to die goes no
+// further than the step it is in: the look for the pool's size, and the charge.
+static u32 g_reserve_steps;
+static u32 reserve_page_by_page(u32 npages) {
+    (void)npages;
+    g_reserve_steps++;
+    capacity_pool_unpark_for_test(1u);
+    return 1u;
+}
+static const char *reserve_looks(bool charge, bool dies) {
+    struct Proc *self = current_thread()->proc;
+    const u32 want = 4u, parked = capacity_pool_pages() - capacity_pool_charged() + (charge ? 0u : want);
+    capacity_pool_park_for_test(parked);
+    g_reserve_steps = 0;
+    if (dies) __atomic_store_n(&self->group_exit_msg, "killed", __ATOMIC_RELEASE);
+    const bool room = charge ? capacity_charge_in_turns(want) : capacity_within_size();
+    __atomic_store_n(&self->group_exit_msg, NULL, __ATOMIC_RELEASE);
+    if (charge && room) capacity_uncharge(want);
+    const u32 steps = g_reserve_steps;
+    capacity_pool_unpark_for_test(parked - steps);
+    if (dies) return room || steps != 1u ? "a thread that is to die goes one step" : NULL;
+    return !room || steps != want ? "control: another goes on until there is room" : NULL;
+}
+static void reserve_dies_child(void *arg) {
+    (void)arg;
+    const char *error = NULL;
+    capacity_reclaim_only_for_test(reserve_page_by_page);
+    for (u32 leg = 0; !error && leg < 4u; leg++) error = reserve_looks(leg >= 2u, (leg & 1u) != 0u);
+    capacity_reclaim_restore_for_test();
+    g_weft_dies = error;
+    exits("ok");
+}
+void test_weft_reclaim_stops_for_a_death(void) {
+    g_weft_dies = "the child did not get here";
+    int status = -1, pid = rfork(RFPROC, reserve_dies_child, NULL);
+    const int ended = pid > 0 ? wait_pid(&status) : -1;
+    TEST_ASSERT(pid > 0 && ended == pid && status == 0, "fixture: a child");
+    TEST_ASSERT(!g_weft_dies, g_weft_dies);
+}
 static const char *nothing_from_the_reserve(const struct share_pay *f, struct dev9p_priv *priv, u32 *parked) {
     enum { REFUSED, RECLAIMED, ROOM, EXEMPT, LEGS };
     struct Proc *s = f->server, *c = f->client;
@@ -2152,11 +2255,13 @@ static const char *unmapped_before_its_entry(struct Proc *s, struct Proc *filler
         struct Burrow *v = vma ? vma->burrow : NULL;
         if (v) burrow_ref(v);
         spin_unlock(&s->as->lock);
-        if (!v || sys_burrow_detach_for_proc(s, (u64)va, 2u * PAGE_SIZE) != 0) return "looked up, then unmapped";
-        if (held_by(s) != paid + 2u || burrow_total_destroyed() != gone) return "the look keeps it, and its sharer pays";
-        while (full && weft_share_register(filler, fill)) { }
-        const u64 id = weft_share_register(s, v);
-        weft_pin_drop(v);
+        const bool out = v && sys_burrow_detach_for_proc(s, (u64)va, 2u * PAGE_SIZE) == 0;
+        const bool kept_so = held_by(s) == paid + 2u && burrow_total_destroyed() == gone;
+        while (out && full && weft_share_register(filler, fill)) { }
+        const u64 id = out ? weft_share_register(s, v) : 0;
+        if (v) weft_pin_drop(v);
+        if (!out) return "looked up, then unmapped";
+        if (!kept_so) return "the look keeps it, and its sharer pays";
         if ((id == 0u) != (full != 0u)) return "a full table refuses it, and only that";
         if (!full) {
             if (held_by(s) != paid + 2u || burrow_total_destroyed() != gone) return "the entry keeps it, and its sharer pays";

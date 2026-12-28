@@ -188,10 +188,13 @@ void free_user_bytes(void *at, size_t bytes);
 // the count and returns it exactly once. false, with nothing charged, when the
 // pool refuses. Same calling context as alloc_user_pages.
 bool capacity_charge(u32 npages, bool exempt);
+// The same for a program's charge by a caller that holds no lock: between two steps of the reclaim
+// it offers the CPU. False too when the thread is to die.
+bool capacity_charge_in_turns(u32 npages);
 void capacity_uncharge(u32 npages);
 // Whether the pool is within its size with all that is charged to it, after the same reclaim.
 // For a program that is about to keep pages which an exempt caller took: they are counted, and
-// may have come out of the reserve, where they cannot stay for a program.
+// may have come out of the reserve, where they cannot stay for a program. The caller holds no lock.
 bool capacity_within_size(void);
 
 // The reclaim step under pressure (B-1a' audit F8): when a NON-exempt

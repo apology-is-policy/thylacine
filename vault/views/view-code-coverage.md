@@ -65,13 +65,12 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**822 owned · 36 unowned · 858 files (95% owned) · ~13772 unswept lines.**
+**823 owned · 35 unowned · 858 files (95% owned) · ~6039 unswept lines.**
 
 Excluded as harness and counted here rather than dropped: **108 files, ~56631 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
 | area | owned | unowned | unswept lines |
 |---|---:|---:|---:|
-| usr/warp-prove | 1 | 1 | 7733 |
 | usr/pouch-hello | 31 | 13 | 1917 |
 | usr/ports | 19 | 5 | 1864 |
 | kernel | 214 | 10 | 1243 |
@@ -131,12 +130,12 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56631 li
 | usr/virtio-serial | 4 | 0 | 0 |
 | usr/viv | 2 | 0 | 0 |
 | usr/warden | 1 | 0 | 0 |
+| usr/warp-prove | 2 | 0 | 0 |
 
 ### Unowned, largest first
 
 | file | lines |
 |---|---:|
-| usr/warp-prove/src/main.rs | 7733 |
 | usr/ports/gnumake/config.h | 1357 |
 | usr/pouch-hello/pouch-hello-stream.c | 465 |
 | usr/gl-sdl-prove/gl-sdl-prove.c | 333 |

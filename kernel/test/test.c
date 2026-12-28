@@ -1737,6 +1737,8 @@ struct test_case g_tests[] = {
     { "weft.unmapped_before_its_entry",   test_weft_unmapped_before_its_entry, false, NULL },
     { "weft.goes_with_its_file",          test_weft_goes_with_its_file,       false, NULL },
     { "weft.nothing_from_the_reserve",    test_weft_nothing_from_the_reserve, false, NULL },
+    { "weft.enters_the_pool_once",        test_weft_enters_the_pool_once,     false, NULL },
+    { "weft.reclaim_stops_for_a_death",   test_weft_reclaim_stops_for_a_death, false, NULL },
     { "weft.hostmem_share",               test_weft_hostmem_share,            false, NULL },
     { "weft.hostmem_refcount",            test_weft_hostmem_refcount,         false, NULL },
     { "weft.hostmem_resolve",             test_weft_hostmem_resolve,          false, NULL },

@@ -836,8 +836,8 @@ ledger entry is gone, those given back included. The answer is a `Room`: `Later`
 mint fits once what the context gave back is gone, which the client asks again for by the
 clock, and `No` (`TooManyResources`) when it does not. Nothing is made either way. A
 context that owes nothing is judged by the compositor's own budget alone. Only a free that
-is still to come counts as one: `Gpu::frees_coming` names them (a debt, a ring that waits for
-its last mapping or for the display, and what was freed since the ledger last heard), and it
+is still to come counts as one: `Gpu::frees_coming` names them (a debt, a ring that waits to be
+reaped or for the display, and what was freed since the ledger last heard), and it
 is asked only where the answer would be `Later`. An entry whose free was given up stays in
 the ledger for the life of the service, and nobody is told to wait for it. Nor for one that a
 poisoned chain can reach (`gpu_api::frees_that_come`): its free is not tried while the poison lasts,
@@ -857,9 +857,13 @@ names the `payer` as `ResourceCreate3d` does, the context's entry keeps it, and
 `Objects::reserve_window` (`MintHost3dRing` alone takes an extent) puts it and the page-rounded
 size on the object. `Objects::window_room` adds up what the payer has, live or given back, in
 any context and under any compositor, and refuses past `limits::window_share`, three quarters of
-the window, with the same `Room`. A parked ring is one that is still to come back, so the
-answer is `Later`, and Mesa's client asks for 35 seconds at most; the request also reaps the
-parked rings, so that a ring let go of a moment ago does not wait for the next look. The
+the window, with the same `Room`. A parked ring that the program still maps is no reason to wait
+(S29-708): nobody else can let go of it, and Mesa's client would ask for 35 seconds in the thread
+that has to unmap it. One that only lictor maps is (`ParkedRing::let_go`), and the request reaps it.
+The share is of bytes, so blobs that lie scattered can still leave the others no long run (S29-711).
+`warp-prove ring-xproc` has the share on a Venus host, asked by the program that has it and by
+another; the asker of its owed and busy retires is that other program, since the holder's own share
+would refuse it whatever the window has free. The
 compositor's own contexts have payer 0 and are not refused.
 
 A virgl texture or buffer is charged too, to the program that asked for it (vote M117,

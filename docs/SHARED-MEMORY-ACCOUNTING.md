@@ -492,8 +492,8 @@ Raw `alloc_pages`, outside the pool:
 
 | Site | Induced by | Proposed class |
 | --- | --- | --- |
-| `dma_create_body`, weave | Tapestry: each surface's create, reweave and resume, and each screen; a mode preflight, closed at once | ordinary, voucher-funded; a screen from the operating budget, section 5 |
-| `dma_create_body`, GPU BO | Tapestry: client BOs and guest-blob rings; two probes | ordinary, voucher-funded; a probe from the operating budget |
+| `dma_create_body`, weave | Tapestry: each surface's create, reweave and resume, each screen, and the pages the compositor probes the device with; a mode preflight, closed at once | ordinary, voucher-funded; a screen and a probe from the operating budget, section 5 |
+| `dma_create_body`, GPU BO | Tapestry: client BOs and guest-blob rings; the probe pages of a client's context | ordinary, voucher-funded; without a voucher the pool is asked as for a program (section 17) |
 | `dma_create_body`, plain: rings, event and packet pools | lictor, netd, nocturned, stratumd's virtio-blk (`bdev_thylacine.c`), at start-up; sizes fixed | critical device, each driver's operating account; no client can grow them |
 | `dma_create_body`, plain: lictor framebuffer | one per screen, w x h x 4 | display operating budget, section 5 |
 | `dma_create_body`, plain: lictor cursor | first cursor request, once, fixed size | display operating budget |
@@ -1118,7 +1118,8 @@ and the pool): it reclaims first, and at its size it refuses everybody but the s
 pool's until they are given back, or until the block that took them is freed. A server runs as the
 system and its device memory comes out of the reserve, so without this a client could have the reserve
 spent for it, which section 7 forbids. What a server allocates without a voucher is
-its own cost, and outside the pool: a program gets none of it so ("What a program keeps", below).
+its own cost, and outside the pool, but for a GPU buffer, which is made for a client ("What a program
+keeps", below).
 While the pool reclaims, the reservation already stands on the chain. Another one under the same limit
 can be refused in that time for room that the first does not take in the end.
 
@@ -1199,18 +1200,22 @@ it after the service has let go: a program could have a ring or a buffer made, m
 side, and ask again, until the reserve was gone. Where nobody set a limit on its account, the 128 MiB
 bound on a space's shared memory was all that stopped it, and only one process at a time (S29-701). Two rules since then:
 
-- **A GPU buffer is a client's, whoever makes it.** Without a voucher `SYS_DMA_CREATE_GPU_BO` asks the pool
+- **A GPU buffer is made for a client.** Without a voucher `SYS_DMA_CREATE_GPU_BO` asks the pool
   as a program would, and its blocks are in the pool while they live. A program that maps none of its buffers
-  is held by that too. Pixels without a voucher are the compositor's own screens, and stay outside.
+  is held by that too. What the compositor makes for itself without a voucher is a weave, and stays outside:
+  its screens, and the pages it probes the device with. Those must be had whatever the programs hold, since a
+  compositor without its probes draws by CPU for the rest of its life (S29-706).
 - **A program's claim asks the pool.** `SYS_WEFT_MAP`, for a caller that is not exempt, needs the pool to
   be within its size with the ring in it (`capacity_within_size`), after the reclaim that any allocation
   has. A buffer from outside enters the pool then (`kobj_dma_enter_pool`), once. The refusal
   is `-ENOMEM`, with nothing mapped and nothing charged, and a flow without a ring goes by copies. What a voucher paid for
   is in the pool already and is not asked about again: a full pool does not take from a program what it set aside.
 
-So what programs hold, allocated by them or for them, never passes the pool's size, however many of them
-there are. What a service itself still holds for clients is bounded by its own tables: netd has 256 flows of
-256 KiB, nocturned 16 voices of 20 KiB. A host window has no pages of ours; section 20 says what bounds it.
+So what programs hold, allocated by them or lent to them by `SYS_WEFT_MAP`, never passes the pool's size,
+however many of them there are. Two other ways hand memory on, and ask nothing: a waterhole or a hypha that
+an exempt service makes and a program then gets by `SYS_CLAIM` or at its birth. No service does that. The first
+that does needs the same question there. What a service itself still holds for clients is bounded by its own
+tables: netd has 256 flows of 256 KiB, nocturned 16 voices of 32 KiB (a ring of 20 in a block of 32). A host window has no pages of ours; section 20 says what bounds it.
 
 ### Owed
 

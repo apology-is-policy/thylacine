@@ -455,6 +455,8 @@ void test_weft_owner_left_the_space(void);
 void test_weft_unmapped_before_its_entry(void);
 void test_weft_goes_with_its_file(void);
 void test_weft_nothing_from_the_reserve(void);
+void test_weft_enters_the_pool_once(void);
+void test_weft_reclaim_stops_for_a_death(void);
 void test_weft_hostmem_share(void);
 void test_weft_hostmem_refcount(void);
 void test_weft_hostmem_resolve(void);
