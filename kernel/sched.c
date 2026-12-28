@@ -738,6 +738,19 @@ static bool in_run_tree(struct CpuSched *cs, struct Thread *t) {
 // between them the threads are charged for all the time there is. The atomic
 // store is for the lockless /proc reader. A thread that became current without a
 // switch-in (the boot thread, the idles) has no stamp yet, and gets one.
+struct ps_ev { u64 at; s64 left; int from, to; unsigned cpu; };
+extern struct ps_ev g_ps_ring[1024];
+extern volatile u32 g_ps_n;
+extern volatile bool g_ps_on;
+void ps_note(int from, int to, s64 left);
+struct ps_ev g_ps_ring[1024];
+volatile u32 g_ps_n;
+volatile bool g_ps_on;
+void ps_note(int from, int to, s64 left) {
+    if (!g_ps_on) return;
+    const u32 i = __atomic_fetch_add(&g_ps_n, 1u, __ATOMIC_RELAXED);
+    if (i < 1024u) g_ps_ring[i] = (struct ps_ev){ timer_now_ns(), left, from, to, smp_cpu_idx_self() };
+}
 static void charge(struct Thread *t, u64 now) {
     if (t->switched_in_at) {
         u64 ran = now - t->switched_in_at;
@@ -1727,6 +1740,7 @@ void sched(void) {
     // the switch boundary. prev was charged up to `now` above; next runs from it.
     {
         next->switched_in_at = now;
+        ps_note(prev->tid, next->tid, prev->slice_remaining);
 
         // prowl-3a (PROWL-DESIGN.md section 3.3): the per-thread scheduler
         // counters, stamped at this same single chokepoint. Telemetry, but for

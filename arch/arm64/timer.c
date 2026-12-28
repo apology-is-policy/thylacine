@@ -92,6 +92,7 @@ static u64 g_reload;
 // timer_busy_wait_ticks + diagnostics that preserves the pre-#810 1 kHz rate with
 // no multi-writer race. volatile so non-IRQ readers re-load each access.
 static volatile u64 g_ticks;
+void ps_note(int from, int to, s64 left);
 
 // ---------------------------------------------------------------------------
 // timer_init.
@@ -199,7 +200,7 @@ void timer_irq_handler(u32 intid, void *arg) {
     // tick (#810: per-CPU preemption), but they must NOT race g_ticks --
     // only the boot CPU increments it, preserving the pre-#810 timebase
     // and avoiding a multi-writer read-modify-write data race.
-    if (smp_cpu_idx_self() == 0) g_ticks++;
+    if (smp_cpu_idx_self() == 0) { g_ticks++; ps_note(-1, (int)g_ticks, 0); }
 
     // P2-Bc: scheduler tick. Charges current for what it ran; sets
     // need_resched if its slice is over so preempt_check_irq triggers a
