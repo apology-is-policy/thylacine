@@ -355,10 +355,10 @@ STEPS
 run shares-numbers --taken <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
 js=$joins => joined as 1 | web/w.html | - | 1/1
-windows!= =>
+windows!= => 
 js=window.e = window.open('$other/taken.html?shares-numbers#$its') => joined as 1 | web/w.html | - | 1/1
 window=1 => ~shares-numbers: sent \| $o/taken\.html\?shares-numbers# \| - \| 1/1
-later!=700 =>
+later!=700 => 
 window=0 => joined as 1 | web/w.html | - | 1/1
 STEPS
 # And when it is left for a new address: it is kept under its own entry, and comes back as it was.
