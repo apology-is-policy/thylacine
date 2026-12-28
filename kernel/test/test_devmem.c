@@ -203,11 +203,11 @@ void test_devmem_a_frame_wants_an_allowance_as_large(void) {
     const bool whole = k && kobj_dma_pa_at(k, DEVMEM_FRAME - 1) == at + DEVMEM_FRAME - 1 && kobj_dma_block_len(k, 0) == DEVMEM_FRAME && k->nblk == 1;
     // Nobody was told, so the next one is the same, and empty again in all its parts.
     u32 dirty = 0;
-    if (k) for (u64 i = 0; i < DEVMEM_FRAME; i += PAGE_SIZE) *(volatile u64 *)pa_to_kva(at + i) = ~0ull;
+    if (k) for (u64 i = 0; i < DEVMEM_FRAME; i += PAGE_SIZE) *(u64 *)pa_to_kva(at + i) = ~0ull;
     if (k) kobj_dma_unref(k);
     struct KObj_DMA *const next = k ? kobj_dma_create_for(mine, DEVMEM_FRAME, NULL) : NULL;
     const bool same = next && kobj_dma_pa_at(next, 0) == at;
-    if (next) for (u64 i = 0; i < DEVMEM_FRAME; i += PAGE_SIZE) dirty += *(volatile u64 *)pa_to_kva(at + i) != 0;
+    if (next) for (u64 i = 0; i < DEVMEM_FRAME; i += PAGE_SIZE) dirty += *(u64 *)pa_to_kva(at + i) != 0;
     if (next) kobj_dma_unref(next);
     drop(broad);
     drop(mine);
