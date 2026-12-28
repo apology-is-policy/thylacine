@@ -423,7 +423,7 @@ static void aa_probe_thread(void) {
     // restore) and only the arm enables its PPI.
     (void)spin_lock_irqsave(NULL);
     bool timer_on = timer_enabled_this_cpu();
-    bool ppi_on = gic_intid_enabled(TIMER_INTID_EL1_VIRT);
+    bool ppi_on = gic_intid_enabled(timer_intid());
     g_aa_armed = (timer_on && ppi_on) ? 1u : 0u;
     g_aa_cpu = smp_cpu_idx_self();
     __atomic_store_n(&g_aa_ran, 1u, __ATOMIC_RELEASE);
