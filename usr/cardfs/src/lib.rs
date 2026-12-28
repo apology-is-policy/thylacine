@@ -12,6 +12,7 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod boot;
 pub mod card;
 #[cfg(test)]
 mod tests;

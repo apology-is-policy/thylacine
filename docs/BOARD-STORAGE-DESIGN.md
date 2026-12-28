@@ -1,7 +1,8 @@
 # A disk for a board: the SD card
 
 2026-12-28 (leda), approved by the operator the same day (section 10). Built so far are two libraries that make no system call, with their tests on the host: the card's driver
-(`usr/lib/sdhci`) and the server's half that speaks 9P (`usr/cardfs`). No program has them yet, and no controller but a made-up one has been driven.
+(`usr/lib/sdhci`) and the server's half that speaks 9P (`usr/cardfs`). The program over the two compiles, joey knows the two words and hands out the two files, and stratumd takes one
+(`--device-fd`). None of it has run on Thylacine yet, and no controller but a made-up one has been driven.
 
 The first board is ClockworkPi's uConsole with a Compute Module 4 (docs/BOARD-MEMORY-DESIGN.md). The facts about it come from Astra's review of
 that machine. This is the design for S1 to S3 of its storage part.
@@ -50,7 +51,7 @@ It costs two more switches for each request. Section 8 says how that is measured
   the connection's root, the connection, and its own two handles; each stratumd is born with one file and not with the other's. The server asks the kernel who its client is and takes
   only the first program (pid 1), once, so no name of it leads anywhere for the rest of the system.
 - joey looks at both before it starts either: the two words, the table, the ramfs's version. The system's stratumd starts first, and the pool's when the system disk has been
-  compared. Today it is the other way round, and a pool may be written (it notes who has it open) beside a system disk that is refused. A test with an old system disk and a good pool wants not one Twrite.
+  compared, on every machine: a pool that has a server is written to (it notes who has it open), and beside a system disk that is refused it may be somebody else's. A test with an old system disk and a good pool wants not one write.
 - The system's file is opened for reading alone. The kernel refuses a write through that handle, whatever the stratumd that has it does (I-6). `--read-only`
   stays as well, but nothing rests on it. The server refuses writes to that partition too, and on both files every change of size, every creation and every truncation.
 - Each file is open once at a time. A write that would reach past its end is refused whole.
@@ -72,6 +73,10 @@ Whoever makes the machine says so on the kernel's command line, as today:
 A plain number goes on to mean a virtio slot. There is no guessing: one word without the other, one of each kind, the two swapped, two words that name one file, or a file that is not there
 end the start with a sentence. So does a pool without a system disk: the older arrangement, everything in the pool, is not looked for on a card.
 
+Joey and the Warden read the same line, and must see the same words in it: the one starts the server that the other then needs. A word is what lies between blanks (space,
+tab, line feed, form feed, carriage return, NUL), so `xthylacine.system-disk=card/2` is not one of the two; and a disk that is named twice, a slot or a place on a card, ends the start, also
+when both say the same.
+
 The table has one form, agreed with Astra for the test images:
 
 | Entry | What | Type | |
@@ -81,9 +86,9 @@ The table has one form, agreed with Astra for the test images:
 | 3 | personal | 0x39 | served |
 | 4 | empty | all 16 bytes zero | |
 
-In this order on the card too, without overlap, all within the card. Anything else is refused as a whole. The place says which is which. **What is in the partitions has to say it as well**, and today it
-does not: a developer's image puts the same version text on both, and both pools are made from one seed, so they have the same identity. Swapping both disks and both keys goes unnoticed. The two get
-identities of their own when they are made, and joey compares each with what the ramfs says for that place.
+In this order on the card too, without overlap, all within the card. Anything else is refused as a whole. The place says which is which. **What is in the partitions has to say it as well.** Each of the two has a key
+of its own in the ramfs, so two disks that are swapped do not open. The build gives each a seed of its own too, and with it an identity. What nobody notices yet is both disks and both keys swapped, since a developer's image
+puts the same version text on both: joey is to compare an identity for each place, once Stratum says it to whoever is attached.
 
 ## 5. When a write is on the card
 
@@ -131,7 +136,8 @@ The CM4's `brcm,bcm2711-emmc2` is an SDHCI controller of version 3 with peculiar
   the mailbox are not the server's. It changes none of them. For identification 200 to 400 kHz: at 100 kHz this chip can hang.
 - 3.3 V only, no switch to 1.8 V (CMD11) and no UHS modes. The slot's power cannot be cut here, so a card that has been switched stays at 1.8 V until the machine is
   without power. The board's service reads the voltage line too. If it says 1.8 V, or its state cannot be known, the server does not start, and the machine says that it needs a cold start. A rate below 200 kHz or above what the divider can bring down is refused before anything is written to the controller.
-- Four data lines if the card has them (it says so in its SCR), and High Speed at 50 MHz if CMD6 offers it.
+- Four data lines if the card has them (it says so in its SCR), and High Speed at 50 MHz if CMD6 offers it. If a start with them fails on the way, or the first sector then reads
+  otherwise, all is started once more with one line at 25 MHz, and the server says what went wrong. Slow is better than no disk.
 - First by polling and one block at a time. Then the interrupt, many blocks with CMD23 or CMD12, and ADMA2 out of the memory for devices. Each step has to give
   the same bytes as the one before it.
 - Its interrupt line, 158, is shared with the controller of the WiFi. Until section 21 of BOARD-MEMORY-DESIGN is built, the server has the line and the other
