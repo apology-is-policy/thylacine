@@ -184,7 +184,7 @@ void test_devmem_a_device_may_outlive_its_driver(void) {
     if (!test_board_has(virtio_mmio_dev_count() > 1, "two virtio-mmio slots")) return;
     const struct virtio_mmio_dev *const a = virtio_mmio_dev_get(0);
     const u64 slot = a->pa, size = a->size;
-    TEST_ASSERT(virtio_mmio_covers(slot, size) && virtio_mmio_covers(slot + 4, size - 4), "a slot is virtio's");
+    TEST_ASSERT(virtio_mmio_covers(slot, size) && !virtio_mmio_covers(slot + 4, size - 4), "a slot is virtio's, from its start");
     TEST_ASSERT(!virtio_mmio_covers(slot, 0) && !virtio_mmio_covers(slot, ~0ull) && !virtio_mmio_covers(0x1000, PAGE_SIZE), "what is none is taken for one");
     struct hw_window w[2] = { { slot, size }, { 0x1000, PAGE_SIZE } };
     for (u32 n = 1; n <= 2; n++) {

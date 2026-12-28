@@ -218,7 +218,7 @@ bool virtio_mmio_covers(u64 pa, u64 size) {
         const struct virtio_mmio_dev *here = NULL;
         for (int i = 0; i < g_virtio_mmio_dev_count && !here; i++) {
             const struct virtio_mmio_dev *const d = &g_virtio_mmio_devs[i];
-            if (d->pa <= at && at - d->pa < d->size) here = d;
+            if (d->pa == at) here = d;      // as the reset, which goes by where a slot begins
         }
         if (!here) return false;
         at = here->pa + here->size;

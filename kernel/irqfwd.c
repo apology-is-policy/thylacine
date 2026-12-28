@@ -217,7 +217,8 @@ static void say_of_line(u32 intid, const char *what) {
     cons_diag_line_puts(&l, "irqfwd: line ");
     cons_diag_line_putdec(&l, intid);
     cons_diag_line_puts(&l, what);
-    (void)cons_diag_line_emit_serial(&l);
+    // One that found no room is said the next time.
+    if (!cons_diag_line_emit_serial(&l)) __atomic_fetch_and(&said[intid / 32u], ~bit, __ATOMIC_RELAXED);
 }
 
 struct KObj_IRQ *kobj_irq_create(u32 intid, int *err) {

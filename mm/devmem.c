@@ -9,17 +9,20 @@
 #include <thylacine/cons.h>
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
+#include <thylacine/sched.h>
 #include <thylacine/spinlock.h>
 
 _Static_assert(DEVMEM_FRAME <= DEVICES_ALIGN && DEVMEM_FOR_FRAMES % DEVMEM_FRAME == 0 && DEVMEM_FOR_FRAMES < DEVICES_SIZE,
                "a frame begins at a multiple of its size, and leaves room for others");
 
-static spin_lock_t g_lock = SPIN_LOCK_INIT;         // a leaf
+static spin_lock_t g_lock = SPIN_LOCK_INIT;         // a leaf: nothing is called under it
 static struct devmem g_region;
 static u64 g_left;
-static struct {
+static u64 g_marked;            // without a region: of buffers that are alive, and g_left
+static struct unsaid {
     char who[PROC_NAME_MAX];
-    u64 bytes;              // read without the lock
+    bool others;
+    u64 bytes;                  // read without the lock
 } g_unsaid;
 
 void devmem_begin(struct devmem *d, struct ram_range all) {
@@ -42,6 +45,13 @@ paddr_t devmem_place(struct devmem *d, u64 bytes) {
     return at;
 }
 
+bool devmem_take_back(struct devmem *d, paddr_t at, u64 bytes) {
+    if (bytes == DEVMEM_FRAME ? at != d->high || at == d->all.end : at + bytes != d->low) return false;
+    if (bytes == DEVMEM_FRAME) d->high += DEVMEM_FRAME;
+    else d->low = at;
+    return true;
+}
+
 bool devmem_rules(void) {
     return phys_devices() != RAM_DEVICES_ANYWHERE;
 }
@@ -56,48 +66,64 @@ struct page *devmem_alloc(u64 bytes) {
     const paddr_t pa = devmem_place(&g_region, bytes);
     spin_unlock(&g_lock);
     if (pa == 0) return NULL;
-    // What the loader has left of it in a cache would be written over it later on. Nobody has
-    // had these pages since, and no map of ours lets a cache have them.
-    u64 *const at = pa_to_kva(pa);
-    dc_civac_range(at, bytes);
-    dsb_sy();
-    for (u64 i = 0; i < bytes / sizeof(u64); i++) at[i] = 0;
-    dsb_sy();
+    // What the loader has left of it in a cache would be written over it later on. No map of
+    // ours lets a cache have these pages. The second barrier ends a part for this CPU, as the next
+    // one may be another's.
+    for (u64 done = 0, part; done < bytes; done += part) {
+        part = bytes - done < SCHED_LOOP_STRIDE * PAGE_SIZE ? bytes - done : SCHED_LOOP_STRIDE * PAGE_SIZE;
+        u64 *const at = pa_to_kva(pa + done);
+        dc_civac_range(at, part);
+        dsb_sy();
+        for (u64 i = 0; i < part / sizeof(u64); i++) at[i] = 0;
+        dsb_sy();
+        sched_yield_if_asked();
+    }
     return pa_to_page(pa);
 }
 
-// The caller has the lock.
-static void say(void) {
-    if (g_unsaid.bytes == 0) return;
-    u8 bytes[192];
-    struct cons_diag_line l;
-    cons_diag_line_init(&l, bytes, sizeof bytes);
-    cons_diag_line_puts(&l, "devices: ");
-    cons_diag_line_puts(&l, g_unsaid.who[0] ? g_unsaid.who : "the kernel");
-    cons_diag_line_puts(&l, " leaves ");
-    cons_diag_line_putdec(&l, g_unsaid.bytes / 1024u);
-    cons_diag_line_puts(&l, " KiB behind that its device may still go to; ");
-    cons_diag_line_putdec(&l, g_left / 1024u);
-    cons_diag_line_puts(&l, " of ");
-    cons_diag_line_putdec(&l, DEVICES_SIZE / 1024u);
-    cons_diag_line_puts(&l, " KiB are lost\n");
-    // A full ring drops it: then it is said the next time, with what has come to it.
-    if (cons_diag_line_emit_serial(&l)) __atomic_store_n(&g_unsaid.bytes, 0, __ATOMIC_RELAXED);
+void devmem_unused(struct page *p, u64 bytes) {
+    spin_lock(&g_lock);
+    if (!devmem_take_back(&g_region, page_to_pa(p), bytes)) g_left += bytes;
+    spin_unlock(&g_lock);
+}
+
+bool devmem_mark(u64 bytes) {
+    spin_lock(&g_lock);
+    const bool room = bytes <= DEVICES_SIZE - g_marked;
+    if (room) g_marked += bytes;
+    spin_unlock(&g_lock);
+    return room;
+}
+
+void devmem_unmark(u64 bytes) {
+    spin_lock(&g_lock);
+    g_marked -= bytes;
+    spin_unlock(&g_lock);
+}
+
+static bool same_name(const char *a, const char *b) {
+    for (u32 i = 0; i < PROC_NAME_MAX; i++) {
+        if (a[i] != b[i]) return false;
+        if (a[i] == '\0') break;
+    }
+    return true;
+}
+
+// Adds to what is to be said. The first name stays, and any other makes it "and others". The
+// caller has the lock.
+static void to_say(const struct unsaid *more) {
+    if (g_unsaid.bytes == 0) {
+        for (u32 i = 0; i < PROC_NAME_MAX; i++) g_unsaid.who[i] = more->who[i];
+        g_unsaid.others = more->others;
+    } else if (more->others || !same_name(g_unsaid.who, more->who)) g_unsaid.others = true;
+    __atomic_store_n(&g_unsaid.bytes, g_unsaid.bytes + more->bytes, __ATOMIC_RELAXED);
 }
 
 void devmem_left_behind(const char *who, u64 bytes) {
+    struct unsaid u = { .bytes = bytes };
+    for (u32 i = 0; i < PROC_NAME_MAX - 1u && who[i]; i++) u.who[i] = who[i];
     spin_lock(&g_lock);
-    bool same = true;
-    for (u32 i = 0; i < PROC_NAME_MAX && same; i++) {
-        same = g_unsaid.who[i] == who[i];
-        if (who[i] == '\0') break;
-    }
-    if (!same) {
-        say();
-        for (u32 i = 0; i < PROC_NAME_MAX; i++) g_unsaid.who[i] = who[i];
-        __atomic_store_n(&g_unsaid.bytes, 0, __ATOMIC_RELAXED);
-    }
-    __atomic_store_n(&g_unsaid.bytes, g_unsaid.bytes + bytes, __ATOMIC_RELAXED);
+    to_say(&u);
     g_left += bytes;
     spin_unlock(&g_lock);
 }
@@ -105,14 +131,34 @@ void devmem_left_behind(const char *who, u64 bytes) {
 void devmem_say(void) {
     if (__atomic_load_n(&g_unsaid.bytes, __ATOMIC_RELAXED) == 0) return;
     spin_lock(&g_lock);
-    say();
+    const struct unsaid u = g_unsaid;
+    const u64 left = g_left;
+    __atomic_store_n(&g_unsaid.bytes, 0, __ATOMIC_RELAXED);
+    spin_unlock(&g_lock);
+    if (u.bytes == 0) return;
+    u8 bytes[224];
+    struct cons_diag_line l;
+    cons_diag_line_init(&l, bytes, sizeof bytes);
+    cons_diag_line_puts(&l, "devices: ");
+    cons_diag_line_puts(&l, u.who[0] ? u.who : "the kernel");
+    cons_diag_line_puts(&l, u.others ? " and others leave " : " leaves ");
+    cons_diag_line_putdec(&l, u.bytes / 1024u);
+    cons_diag_line_puts(&l, " KiB behind that a device may still go to; ");
+    cons_diag_line_putdec(&l, left / 1024u);
+    cons_diag_line_puts(&l, " of ");
+    cons_diag_line_putdec(&l, DEVICES_SIZE / 1024u);
+    cons_diag_line_puts(&l, " KiB are lost\n");
+    if (cons_diag_line_emit_serial(&l)) return;
+    // A full ring drops it: then it is said the next time, with what has come to it.
+    spin_lock(&g_lock);
+    to_say(&u);
     spin_unlock(&g_lock);
 }
 
 struct devmem_count devmem_counts(void) {
     spin_lock(&g_lock);
     const struct devmem *const r = &g_region;
-    const struct devmem_count c = { r->all.end - r->all.start, r->low - r->all.start + r->all.end - r->high, g_left };
+    const struct devmem_count c = { r->all.end - r->all.start, r->low - r->all.start + r->all.end - r->high + g_marked, g_left };
     spin_unlock(&g_lock);
     return c;
 }

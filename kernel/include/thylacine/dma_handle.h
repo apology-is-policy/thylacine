@@ -192,12 +192,13 @@ struct KObj_DMA {
     // kobj_dma_create_gpu_bo (SYS_DMA_CREATE_GPU_BO); create-immutable;
     // mutually exclusive with `weave` by construction (each mint sets one).
     bool          gpu_bo;
-    // Of a plain buffer, set when it is made (mm/devmem.h). `uncached`: its pages are the devices' own
-    // memory, in no account, and not cacheable in any map. `aside`: a device may still go to it when
-    // nobody holds it any more, so the pages go to nobody again; `maker` is who gets the blame.
+    // mm/devmem.h. `uncached`, set when a plain buffer is made: its pages are the devices' own
+    // memory, in no account, and not cacheable in any map. `aside`, set once and for good by
+    // kobj_dma_tell: a device may still go to it when nobody holds it any more, so the pages go to
+    // nobody again; `told` is who was the first that could send one there.
     bool          uncached;
     bool          aside;
-    char          maker[32];
+    char          told[32];
     struct retain_unit *retain;   // the claims of whoever can keep it alive (retain.h)
 };
 
@@ -226,11 +227,15 @@ struct KObj_DMA *kobj_dma_create(size_t size, int *err);
 
 // SYS_DMA_CREATE's: the same for a driver. Where the board's devices have memory of their own
 // (devmem_rules) it comes from there, and a Proc with an allowance of its own may have DEVMEM_FRAME bytes, exactly,
-// in one piece: -T_E_NOMEM when that memory is used up or was not to be had at all. Elsewhere the
-// buffer of a driver whose device may outlive it (allowance_outlived) is set aside when it ends, and
-// -T_E_NOMEM is also the answer once as much as that memory would be has gone this way.
+// in one piece: -T_E_NOMEM when that memory is used up or was not to be had at all.
 struct Proc;
 struct KObj_DMA *kobj_dma_create_for(struct Proc *maker, size_t size, int *err);
+
+// Asked before `to` learns where any of `k` lies, by every call that tells it. From then on a device
+// may go there, and when the kernel may be unable to stop that device (always for the devices' own memory,
+// elsewhere by allowance_outlived) the pages go to nobody again once `k` ends, of whatever kind it is.
+// False: it is not to be told, for as many bytes as DEVICES_SIZE have gone this way or are about to.
+bool kobj_dma_tell(struct KObj_DMA *k, struct Proc *to);
 
 // G-2: mint a WEAVE-subtype KObj_DMA (TAPESTRY.md §18.1; the SYS_DMA_CREATE_WEAVE
 // body). Identical to kobj_dma_create except: the size envelope is

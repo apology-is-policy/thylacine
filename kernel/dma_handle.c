@@ -34,8 +34,9 @@
 //
 // Where a board keeps memory for its devices (mm/devmem.h), a PLAIN buffer comes from
 // there and not from the buddy: each piece is given out once, which is the claim layer of
-// that region. What a device may still go to (`aside`) is given to nobody again, wherever
-// it came from; kobj_dma_free_internal is the one place where every way out ends.
+// that region. A buffer whose address was told (kobj_dma_tell) to somebody whose device the
+// kernel may be unable to stop is `aside`: its pages are given to nobody again, wherever they
+// came from and of whatever kind it is. kobj_dma_free_internal is the one place where every way out ends.
 //
 // PA stability: once set in kobj_dma_create, blk[] and nblk are read-only.
 // No code path mutates them; the structural property pins
@@ -379,15 +380,29 @@ static struct KObj_DMA *dma_create_body(size_t size, size_t max_size, enum dma_s
 }
 
 struct KObj_DMA *kobj_dma_create_for(struct Proc *maker, size_t size, int *err) {
-    const bool own = devmem_rules(), aside = own || allowance_outlived(maker);
-    if (aside && !own && devmem_counts().left >= DEVICES_SIZE) return dma_refuse(err, -T_E_NOMEM);
-    const size_t most = own && size == DEVMEM_FRAME && allowance_is_narrowed(maker) ? DEVMEM_FRAME : KOBJ_DMA_MAX_SIZE;
-    struct KObj_DMA *k = own ? dma_create_uncached(size, most, err) : dma_create_body(size, most, DMA_SUBTYPE_PLAIN, false, err);
-    if (!k) return NULL;
-    k->aside = aside;
-    _Static_assert(sizeof k->maker == sizeof maker->name, "a buffer names its maker whole");
-    for (u32 i = 0; maker && i < sizeof k->maker; i++) k->maker[i] = maker->name[i];
-    return k;
+    if (!devmem_rules()) return dma_create_body(size, KOBJ_DMA_MAX_SIZE, DMA_SUBTYPE_PLAIN, false, err);
+    return dma_create_uncached(size, size == DEVMEM_FRAME && allowance_is_narrowed(maker) ? DEVMEM_FRAME : KOBJ_DMA_MAX_SIZE, err);
+}
+
+// What it has taken of memory.
+static u64 dma_bytes(const struct KObj_DMA *k) {
+    u64 pages = 0;
+    for (u32 i = 0; i < k->nblk; i++) pages += 1ull << k->blk[i].order;
+    return k->uncached ? k->size : pages * PAGE_SIZE;
+}
+
+bool kobj_dma_tell(struct KObj_DMA *k, struct Proc *to) {
+    if (!k->uncached && !allowance_outlived(to)) return true;
+    if (__atomic_load_n(&k->aside, __ATOMIC_ACQUIRE)) return true;
+    if (!k->uncached && !devmem_mark(dma_bytes(k))) return false;
+    if (__atomic_exchange_n(&k->aside, true, __ATOMIC_ACQ_REL)) {       // another thread was first
+        if (!k->uncached) devmem_unmark(dma_bytes(k));
+        return true;
+    }
+    // Read by whoever drops the last reference, and the caller has one.
+    _Static_assert(sizeof k->told == sizeof to->name, "it is named whole");
+    for (u32 i = 0; to && i < sizeof k->told; i++) k->told[i] = to->name[i];
+    return true;
 }
 
 struct KObj_DMA *kobj_dma_create(size_t size, int *err) {
@@ -449,9 +464,10 @@ static void kobj_dma_free_internal(struct KObj_DMA *k) {
         extinction("kobj_dma_free_internal with NULL pages (double-free?)");
 
     if (k->aside) {
-        // Plain, so there is one block.
-        if (!k->uncached) pages_set_aside(k->blk[0].pages, k->blk[0].order);
-        devmem_left_behind(k->maker, k->size);
+        for (u32 i = 0; i < k->nblk && !k->uncached; i++) pages_set_aside(k->blk[i].pages, k->blk[i].order);
+        devmem_left_behind(k->told, dma_bytes(k));
+    } else if (k->uncached) {
+        devmem_unused(k->blk[0].pages, k->size);
     } else {
         dma_free_blocks(k, k->nblk);
     }

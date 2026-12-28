@@ -582,7 +582,7 @@ static size_t format_memory(const struct Proc *reader, char *buf, size_t cap) {
     // where a device may still go though its driver is gone. Only where there is any.
     const struct devmem_count d = devmem_counts();
     const struct { const char *name; u64 bytes; } of[] = { { "devices:  ", d.all }, { "given:    ", d.given }, { "left:     ", d.left } };
-    for (u32 i = 0; i < 3 && (d.all || d.left); i++) {
+    for (u32 i = 0; i < 3 && (d.all || d.given); i++) {
         n = fmt_str(buf, cap, off, of[i].name); if (!n) return 0; off += n;
         n = fmt_udec(buf, cap, off, of[i].bytes / PAGE_SIZE); off += n;
         n = fmt_str(buf, cap, off, " pages\n"); if (!n) return 0; off += n;

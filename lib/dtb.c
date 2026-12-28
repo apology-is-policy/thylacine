@@ -523,16 +523,29 @@ int dtb_node_regs(u32 node) {
     return dtb_node_parent(node, &bus) && node != bus ? reg_tuples(node, bus, &ac, &sc, &reg) : 0;
 }
 
-// Where the CPU has the bytes [*at, *at + bytes) of `bus`, whose widths are `ac` and `sc`: up
+// An address on a bus. PCI's has a cell before it that says of what kind it is.
+static u64 bus_address(const u8 *p, u32 cells) {
+    return cells == 3 ? prop_cells(p + 4, 2) : prop_cells(p, cells);
+}
+
+// What a device asks for may go through PCI, whose addresses have three cells; a size has one or
+// two everywhere.
+static bool dma_widths(u32 ac, u32 sc) {
+    return ac - 1u <= 2u && sc - 1u <= 1u;
+}
+
+// Where the CPU has the bytes [*at, *at + *size) of `bus`, whose widths are `ac` and `sc`: up
 // through every bus above it. The tree is no deeper than DTB_MAX_DEPTH. With `dma` it is a
-// device of that bus that goes there, and `dma-ranges` that say where it comes out.
-static enum dtb_reg seen_by_cpu(u32 bus, u32 ac, u32 sc, bool dma, u64 bytes, u64 *at) {
-    u64 addr = *at;
+// device of that bus that goes there, `dma-ranges` say where it comes out, and what of it gets
+// through every bus is the answer: NONE when that is nothing.
+static enum dtb_reg seen_by_cpu(u32 bus, u32 ac, u32 sc, bool dma, u64 *size, u64 *at) {
+    u64 addr = *at, bytes = *size;
     if (!range_holds(addr, bytes)) return DTB_REG_BAD;
     while (bus != DTB_NODE_ROOT) {
         u32 parent, pac, psc, len; const u8 *p; bool usable;
         if (!dtb_node_parent(bus, &parent) || !bus_widths(parent, &pac, &psc, &usable))
             return DTB_REG_BAD;
+        if (dma) usable = dma_widths(pac, psc);
         const int said = node_prop(bus, dma ? "dma-ranges" : "ranges", &p, &len);
         // A bus without `ranges` cannot be reached by the CPU, nor one behind a
         // parent whose addresses are no CPU addresses. What a device asks for goes through one
@@ -541,28 +554,33 @@ static enum dtb_reg seen_by_cpu(u32 bus, u32 ac, u32 sc, bool dma, u64 bytes, u6
         if (said && len != 0) {
             const u32 stride = (ac + pac + sc) * 4;
             if (len % stride) return DTB_REG_BAD;
-            bool found = false; u64 host = 0;
+            bool found = false; u64 host = 0, part = 0;
             for (u32 off = 0; off < len; off += stride) {
-                const u64 child = prop_cells(p + off, ac);
-                const u64 there = prop_cells(p + off + ac * 4, pac);
+                const u64 child = bus_address(p + off, ac);
+                const u64 there = bus_address(p + off + ac * 4, pac);
                 const u64 span  = prop_cells(p + off + (ac + pac) * 4, sc);
                 if (span == 0) continue;
                 if (!range_holds(child, span) || !range_holds(there, span)) return DTB_REG_BAD;
                 if (found || !meet(addr, addr + bytes, child, child + span)) continue;
                 // The first window with a part of the tuple decides, as in Linux: a Raspberry
-                // Pi 4 has narrow ones, and behind them one over all. It holds the whole tuple.
-                if (addr < child || bytes > span - (addr - child)) return DTB_REG_BAD;
+                // Pi 4 has narrow ones, and behind them one over all. A register block has to be in
+                // it whole.
+                const u64 before = addr < child ? child - addr : 0, from = addr + before - child;
+                part = bytes - before < span - from ? bytes - before : span - from;
+                if (part != bytes && !dma) return DTB_REG_BAD;
                 found = true;
-                host = there + (addr - child);
+                host = there + from;
             }
-            if (!found) return DTB_REG_BAD;
+            if (!found) return dma ? DTB_REG_NONE : DTB_REG_BAD;
             addr = host;
+            bytes = part;
         } else if (!dma && (ac != pac || sc != psc)) {
             return DTB_REG_BAD;                 // identity between unlike widths says nothing
         }
         bus = parent; ac = pac; sc = psc;
     }
     *at = addr;
+    *size = bytes;
     return DTB_REG_OK;
 }
 
@@ -573,9 +591,9 @@ static enum dtb_reg reg_on(u32 node, u32 bus, u32 idx, u64 *pa, u64 *size) {
     if (idx >= (u32)tuples) return DTB_REG_NONE;
     p += (size_t)idx * (ac + sc) * 4;
     u64 addr = prop_cells(p, ac);
-    const u64 bytes = prop_cells(p + ac * 4, sc);
+    u64 bytes = prop_cells(p + ac * 4, sc);
     if (bytes == 0) return DTB_REG_NONE;
-    if (seen_by_cpu(bus, ac, sc, false, bytes, &addr) != DTB_REG_OK) return DTB_REG_BAD;
+    if (seen_by_cpu(bus, ac, sc, false, &bytes, &addr) != DTB_REG_OK) return DTB_REG_BAD;
     *pa = addr;
     *size = bytes;
     return DTB_REG_OK;
@@ -665,19 +683,18 @@ bool dtb_next_dma_bus(u32 *bus) {
 enum dtb_reg dtb_dma_window(u32 bus, u32 idx, u64 *pa, u64 *size) {
     if (!pa || !size) return DTB_REG_BAD;
     u32 parent, own[2], up[2], len; const u8 *p; bool usable;
-    // The devices' own address is passed over, so it may be PCI's of three cells; a size is
-    // one or two cells everywhere.
-    if (!dtb_node_parent(bus, &parent) || !bus_widths(bus, &own[0], &own[1], &usable)
-        || own[0] - 1u > 2u || own[1] - 1u > 1u || !bus_widths(parent, &up[0], &up[1], &usable) || !usable
+    if (!dtb_node_parent(bus, &parent) || !bus_widths(bus, &own[0], &own[1], &usable) || !dma_widths(own[0], own[1])
+        || !bus_widths(parent, &up[0], &up[1], &usable) || !dma_widths(up[0], up[1])
         || node_prop(bus, "dma-ranges", &p, &len) != 1)
         return DTB_REG_BAD;
     const u32 stride = (own[0] + up[0] + own[1]) * 4;
     if (len % stride) return DTB_REG_BAD;
     if (idx >= len / stride) return DTB_REG_NONE;
     p += (size_t)idx * stride + own[0] * 4;
-    u64 at = prop_cells(p, up[0]);
-    const u64 span = prop_cells(p + up[0] * 4, own[1]);
-    if (span != 0 && seen_by_cpu(parent, up[0], up[1], true, span, &at) != DTB_REG_OK) return DTB_REG_BAD;
+    u64 at = bus_address(p, up[0]), span = prop_cells(p + up[0] * 4, own[1]);
+    const enum dtb_reg r = span != 0 ? seen_by_cpu(parent, up[0], up[1], true, &span, &at) : DTB_REG_NONE;
+    if (r == DTB_REG_BAD) return r;
+    if (r == DTB_REG_NONE) span = 0;
     *pa = at;
     *size = span;
     return DTB_REG_OK;
@@ -1150,10 +1167,10 @@ static bool pci_window(u32 space, u64 *out_base, u64 *out_size) {
     if (node_prop(host, "ranges", &p, &len) != 1 || len % ((3 + ac + 2) * 4) != 0) return false;
     for (const u8 *const end = p + len; p != end; p += (size_t)(3 + ac + 2) * 4) {
         if (((prop_be32(p) >> 24) & 3u) != space) continue;
-        const u64 there = prop_cells(p + 4, 2), size = prop_cells(p + (size_t)(3 + ac) * 4, 2);
-        u64 base = prop_cells(p + 12, ac);
+        const u64 there = prop_cells(p + 4, 2);
+        u64 base = prop_cells(p + 12, ac), size = prop_cells(p + (size_t)(3 + ac) * 4, 2);
         // A BAR gets the address that the CPU uses, so the two have to be one.
-        if (size == 0 || seen_by_cpu(bus, ac, sc, false, size, &base) != DTB_REG_OK || base != there) return false;
+        if (size == 0 || seen_by_cpu(bus, ac, sc, false, &size, &base) != DTB_REG_OK || base != there) return false;
         *out_base = base;
         *out_size = size;
         return true;

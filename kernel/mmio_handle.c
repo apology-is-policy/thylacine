@@ -20,6 +20,7 @@
 #include <thylacine/page.h>
 #include <thylacine/spinlock.h>
 #include <thylacine/types.h>
+#include <thylacine/virtio.h>
 
 #include "../arch/arm64/mmio.h"
 #include "../arch/arm64/mmu.h"
@@ -243,6 +244,10 @@ static void kobj_mmio_free_internal(struct KObj_MMIO *k) {
         extinction("kobj_mmio_free_internal of corrupted KObj_MMIO");
     if (k->ref != 0)
         extinction("kobj_mmio_free_internal with ref > 0");
+
+    // Whoever could stop these devices is gone, and their buffers may go next. Before the claim
+    // ends, or it could be the next owner's.
+    (void)virtio_mmio_reset_in_range(k->pa, k->size);
 
     // Release the claim slot before the kfree so a racing
     // kobj_mmio_create can immediately re-use the PA range.

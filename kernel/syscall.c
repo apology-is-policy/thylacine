@@ -643,10 +643,9 @@ static s64 sys_dma_create_handler(u64 size, u64 rights) {
     // I-34 CreateCommit: install under the allowance re-check (revoke race).
     hidx_t h = allowance_handle_alloc(p, KOBJ_DMA, (rights_t)rights, k);
     if (h < 0) {
-        // Rollback: release the page chunk back to buddy. Mirrors the
-        // sys_mmio_create rollback for the same reason — the proc never
-        // received a handle, so the construction reference must be
-        // dropped here.
+        // Rollback: the proc never received a handle, so the construction reference
+        // is dropped here (as in sys_mmio_create), and the pages go back: nobody was told
+        // where they lie.
         kobj_dma_unref(k);
         return h;
     }
@@ -996,6 +995,12 @@ s64 sys_dma_map_for_proc(struct Proc *p, u64 hraw, u64 vaddr, u64 prot_raw) {
     if (!kd)                               { handle_put(&hh); return -1; }
     if (kd->magic != KOBJ_DMA_MAGIC)       { handle_put(&hh); return -1; }
 
+    // Whether the answer is an address; if so, that is settled before anything is mapped.
+    // A skein has several. A surface or a GPU's buffer where devices have a part of the memory to
+    // themselves lies anywhere, and a device that is sent there may end up elsewhere.
+    const bool tells = kd->nblk == 1 && (kd->uncached || !devmem_rules());
+    if (tells && !kobj_dma_tell(kd, p))    { handle_put(&hh); return -T_E_NOMEM; }
+
     // The mapping can outlive the handle, so it has a claim of its own (retain.h).
     struct retain_hold *hold;
     if (!retain_hold_new(kobj_dma_retainee(kd), p->account, &hold)) {
@@ -1059,10 +1064,7 @@ s64 sys_dma_map_for_proc(struct Proc *p, u64 hraw, u64 vaddr, u64 prot_raw) {
     // sites routes through map_dma, which is the sole place that knows this
     // value. (Note "every ring" was listed as unreachable for one commit --
     // wring_mint mints via t_dma_create_gpu_bo, not plain DMA.)
-    //
-    // The same for a surface or a GPU's buffer where devices have a part of the memory to
-    // themselves: it lies anywhere, and a device that is sent there may end up elsewhere.
-    if (kd->nblk != 1 || (devmem_rules() && !kd->uncached)) {
+    if (!tells) {
         handle_put(&hh);
         return SYS_DMA_MAP_PA_SCATTERED;
     }
@@ -1153,6 +1155,7 @@ s64 sys_dma_segments_handler(u64 hraw, u64 buf_va, u64 max_entries) {
     // max_entries holds.
     u64 bytes = (u64)n * (u64)sizeof(struct t_dma_seg);
     if (!sys_validate_user_buf(buf_va, bytes)) { handle_put(&hh); return -1; }
+    if (!kobj_dma_tell(kd, p))                 { handle_put(&hh); return -T_E_NOMEM; }
 
     for (u32 i = 0; i < n; i++) {
         struct t_dma_seg seg = {0};        // zeroes any padding -> no leak
