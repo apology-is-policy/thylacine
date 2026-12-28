@@ -29,6 +29,7 @@ mirrors:
   - "tools/interactive/ls-display-follow-edid.exp (EXTINCTION: only)"
   - "tools/interactive/ls-display-stall.exp (EXTINCTION: only)"
   - "tools/interactive/ls-halcyon-session-media.exp"
+  - "tools/interactive/ls-halcyon-session-short.exp (EXTINCTION: only)"
   - "tools/interactive/ls-graphical-sak.exp"
   - "tools/interactive/ls-graphical-sak-states.exp"
   - "tools/interactive/ls-graphical-sak-recover.exp"
@@ -74,6 +75,7 @@ mirrors:
   - "tools/interactive/nora-size.exp (EXTINCTION: only -- the terminal's answer to the editor's question for its size, and keys held down)"
   - "tools/interactive/nora-tile.exp (EXTINCTION: only -- the editor in a tile that is resized)"
   - "tools/interactive/tile-follow.exp (EXTINCTION: only -- prowl and quarry in a tile that is resized, and behind the shell)"
+  - "tools/interactive/ls-halcyon-ballast.exp (EXTINCTION: only -- a graphical session whose memory account has a limit)"
   - "tools/interactive/ls-halcyon-relief.exp (EXTINCTION: only -- a graphical session whose memory account has a limit)"
   - "tools/interactive/ls-halcyon-footprint.exp (EXTINCTION: only -- what a session takes over a long run)"
   - "tools/interactive/ls-halcyon-under-pressure.exp (EXTINCTION: only -- a compositor's restart and the trusted path with little memory)"
@@ -186,7 +188,7 @@ literal-mentions:
   - "tools/interactive/go8d.exp (a prose note)"
   - "tools/check-console-lines.py (exempts the base line by its text; a reword only drops the exemption, and the check then fails)"
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## The surface
 

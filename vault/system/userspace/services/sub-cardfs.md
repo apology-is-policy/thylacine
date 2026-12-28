@@ -147,8 +147,9 @@ One thread, one request after the other. An answer to a Tflush therefore comes w
 the request that it names is over, and a Tfsync speaks for every write that was
 answered. From `READY` on nothing is allocated: its buffers are static and its
 sentences are made on the stack, for memory may have to be got from the very disk
-that it serves. And no page is still to come: `stay` touches the image, the buffers and 64 KiB of
-stack before it, and the speaking thread 16 KiB of its own. Where the image begins and ends the linker script says.
+that it serves. And no page is still to come: `memory::have_own` ([[sub-libthyla-rs]]) has the image read and the
+buffers and 64 KiB of stack committed before it, or the program says that there is no room and ends; and the speaking
+thread is made with its whole stack committed, or not at all.
 
 ## Invariants enforced
 

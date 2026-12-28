@@ -186,6 +186,10 @@ struct p9_outstanding {
     // attach exists only on a private pre-publish client with no survivor to
     // dispatch it).
     bool abandoned;
+    // A Tweft's answer was taken, by its owner or for nobody, and the tag is still
+    // reserved. A second one is the server's error and offers nothing: holds_slot says
+    // the same of a walk, and `mutates` of a change.
+    bool offered;
     // The request's frame reached the wire: p9_session_mark_sent at every push,
     // a blocking one in its own lock hold, the private engine's and handshake's
     // at the frame's last byte. Until then no reply can answer the tag: the

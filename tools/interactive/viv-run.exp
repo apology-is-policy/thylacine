@@ -104,6 +104,34 @@ foreach {gone said} {
 lc_run_expect "echo viv-back | tr a-z A-Z" "VIV-BACK"
 lc_pass "VIV-RUN: without /net or /env of its own a container is refused in words"
 
+# The Linux probe as a machine without a network runs it: no grant, no socket legs, and
+# L377 wants socket() to fail. Its verdict stands in a file outside of the container, OK or
+# the leg that failed. The bake gives every plain file 0644 and the system for an owner, so the
+# bundle that a user runs is the user's own copy.
+set lc_bundle "/home/michael/off-[pid]"
+set lc_offline "$lc_bundle/rootfs/pheno-scratch"
+lc_run_expect "cp -r /vivarium/pheno-offline $lc_bundle && echo offline-there | tr a-z A-Z" "OFFLINE-THERE"
+lc_run_expect "echo unsaid > $lc_offline && echo offline-is-\$(head -n 1 $lc_offline) | tr a-z A-Z" "OFFLINE-IS-UNSAID"
+lc_send "viv run $lc_bundle; echo offline-ran \$status | tr a-z A-Z"
+lc_within $lc_boot_timeout {
+    -re {OFFLINE-RAN +([0-9]+)[\r\n]} { set lc_offline_rc $expect_out(1,string) }
+    -re {EXTINCTION:} { lc_extinction_fail "the Linux probe without a network" }
+    timeout { lc_fail "the Linux probe without a network did not end" }
+    eof { lc_fail "EOF in the Linux probe without a network" }
+}
+set lc_offline_says ""
+lc_send "echo offline-says-\$(head -n 1 $lc_offline) | tr a-z A-Z"
+lc_within $lc_cmd_timeout {
+    -re {OFFLINE-SAYS- *([^\r\n]*)[\r\n]} { set lc_offline_says $expect_out(1,string) }
+    -re {EXTINCTION:} { lc_extinction_fail "reading the probe's report" }
+    timeout {}
+    eof { lc_fail "EOF reading the probe's report" }
+}
+if {$lc_offline_says ne "OK"} { lc_fail "the Linux probe without a network reports '$lc_offline_says'" }
+if {$lc_offline_rc != 0} { lc_fail "the Linux probe says OK and viv answers $lc_offline_rc" }
+lc_run_expect "rm -r $lc_bundle && echo offline-gone | tr a-z A-Z" "OFFLINE-GONE"
+lc_pass "VIV-RUN: the Linux probe passes without a network"
+
 # --- 2. the pts (ptyhost) --------------------------------------------------
 if {$have_ash} {
     lc_send "ptyhost"

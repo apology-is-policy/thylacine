@@ -194,6 +194,7 @@ With no struct for a part, that part is released in the hold (`long_loops.no_str
 memory leaves as any other since 2026-12-26: its lender's teardown looks for the mapping by its
 address, and one that is in no list has no leaf left either; it counts in `shared_map_pages` to
 its end. A device window never leaves, whose claim another call may ask for next (`may_leave`).
+A waterhole leaves too, and a program can have one page mapped 32,768 times (`long_loops.waterholes_leave`).
 
 One hold for the whole range is what makes a refused call change nothing and a sibling find the
 range mapped whole or not at all, so that hold is as long as the range has mappings, 65,536 at
@@ -419,11 +420,13 @@ a cut that is refused its second piece gives the first one's share back, and the
 sleep. So a removal adds both to a `struct vma_dead` of its caller's: the Burrows that lost their
 last mapping, and the holds that did. `vma_dead_finish`, after the unlock, frees the Burrows and
 then settles the claims, so the account pays until the pages have gone. The record is on the
-caller's stack and no other removal sees it, with one exception. An unmap of a long range has it
-in its `struct vma_gone`, for the mappings that go in the hold and then for those of each later
-piece, which another call may take (`vma_leaving_piece_in`). So it is under `as->lock` while the
-unmap is linked, and only the unmap's own call finishes it. Lent memory that leaves
-late keeps its claim until the piece it goes in, whose record that call finishes as well. A free inline (`vma_free`) is for a mapping that has no claim,
+caller's stack and no other removal sees it. An unmap of a long range has one in its
+`struct vma_gone` for the mappings that go in the hold, and whoever releases a later piece
+(`vma_leaving_piece_in`) brings its own. So a claim is always in one hand with the Burrow that died
+with its mapping. Lent memory that leaves late keeps its claim until the
+piece it goes in. A claim whose Burrow lived on is in the hand of whoever took that mapping, and may
+be settled while another frees the Burrow: the mapping that let the Burrow go had a claim of the
+same account's, which is settled after the free. A free inline (`vma_free`) is for a mapping that has no claim,
 and stops the machine at one that ends there.
 
 Every removal adds to the record and none begins it anew, so a caller may give one to several under

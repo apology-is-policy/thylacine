@@ -6,6 +6,8 @@ must see. Run by tools/test-netd-faults.py; tools/test-pouch-net.py runs a few o
 # usr/netd/src: TCP.
 NETD = [
     ('../../../build/crates/smoltcp/src/socket/tcp.rs', 'an ear keeps the clock of its last caller', 'nothing is left.\n                self.rtte = RttEstimator::default();', 'nothing is left.'),
+    ('server.rs', 'a share nobody came for stays', 'let _ = libthyla_rs::t_weft_unshare(w.share_id);', ''),
+    ('server.rs', 'a flow keeps its ring', 'let _ = libthyla_rs::t_burrow_detach(w.ring_va, w.ring_size);', ''),
     ('server.rs', 'anyone changes the address', 'P_IPIFC_0_CTL => FILE_SYSTEM_RW,', 'P_IPIFC_0_CTL => FILE_RW,'),
     ('server.rs', 'the group changes the address', 'FILE_SYSTEM_RW: u32 = S_IFREG | 0o644;', 'FILE_SYSTEM_RW: u32 = S_IFREG | 0o664;'),
     ('server.rs', 'the system alone asks for a name', 'P_CS | P_DNS => ASK_RW,', 'P_CS => ASK_RW,\n            P_DNS => FILE_SYSTEM_RW,'),

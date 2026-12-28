@@ -1417,10 +1417,17 @@ static u32 table_next(const u64 *table, u64 lines, u32 i, u32 stop, u32 *steps) 
 }
 
 // One fresh, charged, empty table page, or 0 with nothing changed.
-static paddr_t user_table_alloc(struct AddrSpace *as, bool exempt) {
-    if (!addrspace_charge_table(as, exempt)) return 0;
-    struct page *pg = alloc_user_pages(0, KP_ZERO, exempt);
-    if (!pg) { addrspace_uncharge_table(as); return 0; }
+static paddr_t user_table_alloc(struct AddrSpace *as, struct user_stock *stock, bool exempt) {
+    struct page *pg;
+    if (stock) {
+        pg = user_stock_take(stock, true);
+        if (!pg) return 0;
+        addrspace_table_from_stock(as);
+    } else {
+        if (!addrspace_charge_table(as, exempt)) return 0;
+        pg = alloc_user_pages(0, KP_ZERO, exempt);
+        if (!pg) { addrspace_uncharge_table(as); return 0; }
+    }
     pg->refcount    = 0;                 // occupancy: ESTABLISHED, never inherited
     pg->table_lines = 0;
     return page_to_pa(pg);
@@ -1534,7 +1541,7 @@ static void user_tables_reclaim(struct AddrSpace *as, u64 vaddr) {
 
 int mmu_install_user_pte(struct AddrSpace *as, bool exempt,
                          u64 vaddr, paddr_t pa, u32 prot, bool device_memory) {
-    return mmu_install_user_pte_attr(as, exempt, vaddr, pa, prot,
+    return mmu_install_user_pte_attr(as, NULL, exempt, vaddr, pa, prot,
                                      device_memory ? MAIR_IDX_DEVICE
                                                    : MAIR_IDX_NORMAL_WB);
 }
@@ -1542,7 +1549,8 @@ int mmu_install_user_pte(struct AddrSpace *as, bool exempt,
 // The L3 table that maps `vaddr`, with the path to it grown where it is missing, or
 // 0: a refused table, with every table this call linked given back, or a malformed
 // entry. A table returned may be empty; its caller fills it or reclaims it.
-static paddr_t user_l3_grow(struct AddrSpace *as, bool exempt, u64 vaddr) {
+static paddr_t user_l3_grow(struct AddrSpace *as, struct user_stock *stock, bool exempt,
+                            u64 vaddr) {
     u32 idx0 = (u32)((vaddr >> BLOCK_SHIFT_L0) & 0x1ff);
     u32 idx1 = (u32)((vaddr >> BLOCK_SHIFT_L1) & 0x1ff);
     u32 idx2 = (u32)((vaddr >> BLOCK_SHIFT_L2) & 0x1ff);
@@ -1552,7 +1560,7 @@ static paddr_t user_l3_grow(struct AddrSpace *as, bool exempt, u64 vaddr) {
     u64 e = l0[idx0];
     paddr_t l1_pa;
     if (!(e & PTE_VALID)) {
-        l1_pa = user_table_alloc(as, exempt);
+        l1_pa = user_table_alloc(as, stock, exempt);
         if (!l1_pa) return 0;
         l0[idx0] = make_table_pte_pa(l1_pa);
     } else {
@@ -1567,7 +1575,7 @@ static paddr_t user_l3_grow(struct AddrSpace *as, bool exempt, u64 vaddr) {
     e = l1[idx1];
     paddr_t l2_pa;
     if (!(e & PTE_VALID)) {
-        l2_pa = user_table_alloc(as, exempt);
+        l2_pa = user_table_alloc(as, stock, exempt);
         if (!l2_pa) { user_tables_reclaim(as, vaddr); return 0; }   // an L1 this call linked goes back
         l1[idx1] = make_table_pte_pa(l2_pa);
         table_entry_put(table_page(l1_pa), idx1);
@@ -1584,7 +1592,7 @@ static paddr_t user_l3_grow(struct AddrSpace *as, bool exempt, u64 vaddr) {
         // 2-MiB block at L2 not expected for v1.0 user mappings.
         return (e & PTE_TYPE_TABLE) ? e & ~0xFFFull : 0;
     }
-    paddr_t l3_pa = user_table_alloc(as, exempt);
+    paddr_t l3_pa = user_table_alloc(as, stock, exempt);
     if (!l3_pa) { user_tables_reclaim(as, vaddr); return 0; }   // the L2, and the L1 if this call linked it
     l2[idx2] = make_table_pte_pa(l3_pa);
     table_entry_put(table_page(l2_pa), idx2);
@@ -1629,7 +1637,7 @@ int mmu_install_user_run(struct AddrSpace *as, bool exempt, u64 vaddr,
 
     for (u32 i = 0; i < n; ) {
         u64 blk = vaddr + (u64)i * PAGE_SIZE;
-        paddr_t l3_pa = user_l3_grow(as, exempt, blk);
+        paddr_t l3_pa = user_l3_grow(as, NULL, exempt, blk);
         if (!l3_pa) return -1;
         struct l3_set fresh = {{0}};
         int rc = 0;
@@ -1646,7 +1654,23 @@ int mmu_install_user_run(struct AddrSpace *as, bool exempt, u64 vaddr,
     return 0;
 }
 
-int mmu_install_user_pte_attr(struct AddrSpace *as, bool exempt,
+u32 mmu_tables_lacking(const struct AddrSpace *as, u64 vaddr, u64 prev) {
+    static const u32 shift[] = { BLOCK_SHIFT_L2, BLOCK_SHIFT_L1, BLOCK_SHIFT_L0 };  // what one L3, L2, L1 maps
+    if (as->pgtable_root == 0 || vaddr >> 47) return 0;
+    u32 missing = 0;
+    paddr_t table = as->pgtable_root;
+    for (u32 below = 3; below > 0; below--) {
+        const u64 e = ((const u64 *)pa_to_kva(table))[(vaddr >> shift[below - 1]) & 0x1ff];
+        if (!(e & PTE_VALID)) { missing = below; break; }
+        if (!(e & PTE_TYPE_TABLE)) return 0;
+        table = e & ~0xFFFull;
+    }
+    for (u32 k = 0; k < missing && prev != ~0ull; k++)
+        if (vaddr >> shift[k] == prev >> shift[k]) return k;
+    return missing;
+}
+
+int mmu_install_user_pte_attr(struct AddrSpace *as, struct user_stock *stock, bool exempt,
                               u64 vaddr, paddr_t pa, u32 prot,
                               u32 mair_idx) {
     // Argument validation.
@@ -1669,7 +1693,7 @@ int mmu_install_user_pte_attr(struct AddrSpace *as, bool exempt,
     // VMA layer rejects W+X already; defense-in-depth duplicate check.
     if ((prot & VMA_PROT_WRITE) && (prot & VMA_PROT_EXEC)) return -1;
 
-    paddr_t l3_pa = user_l3_grow(as, exempt, vaddr);
+    paddr_t l3_pa = user_l3_grow(as, stock, exempt, vaddr);
     if (!l3_pa) return -1;
     int rc = user_leaf_put(l3_pa, vaddr, make_user_pte_l3(pa, prot, mair_idx));
     if (rc != 0) return rc;
@@ -1699,7 +1723,7 @@ int mmu_install_user_pte_attr(struct AddrSpace *as, bool exempt,
 // re-install re-allocated them from the pool: at the pool's edge a peer took
 // the released pages and the Proc was terminated for writing a page it held.
 // Without a valid leaf it is the install.
-int mmu_replace_user_pte_attr(struct AddrSpace *as, bool exempt,
+int mmu_replace_user_pte_attr(struct AddrSpace *as, struct user_stock *stock, bool exempt,
                               u64 vaddr, paddr_t pa, u32 prot,
                               u32 mair_idx) {
     if (!as || as->pgtable_root == 0) return -1;
@@ -1719,23 +1743,23 @@ int mmu_replace_user_pte_attr(struct AddrSpace *as, bool exempt,
     u64 *l0 = (u64 *)pa_to_kva(as->pgtable_root);
     u64 e = l0[idx0];
     if (!(e & PTE_VALID))
-        return mmu_install_user_pte_attr(as, exempt, vaddr, pa, prot, mair_idx);
+        return mmu_install_user_pte_attr(as, stock, exempt, vaddr, pa, prot, mair_idx);
     if (!(e & PTE_TYPE_TABLE))           return -1;
     u64 *l1 = (u64 *)pa_to_kva(e & ~0xFFFull);
     e = l1[idx1];
     if (!(e & PTE_VALID))
-        return mmu_install_user_pte_attr(as, exempt, vaddr, pa, prot, mair_idx);
+        return mmu_install_user_pte_attr(as, stock, exempt, vaddr, pa, prot, mair_idx);
     if (!(e & PTE_TYPE_TABLE))           return -1;
     u64 *l2 = (u64 *)pa_to_kva(e & ~0xFFFull);
     e = l2[idx2];
     if (!(e & PTE_VALID))
-        return mmu_install_user_pte_attr(as, exempt, vaddr, pa, prot, mair_idx);
+        return mmu_install_user_pte_attr(as, stock, exempt, vaddr, pa, prot, mair_idx);
     if (!(e & PTE_TYPE_TABLE))           return -1;
     u64 *l3 = (u64 *)pa_to_kva(e & ~0xFFFull);
     u64 want = make_user_pte_l3(pa, prot, mair_idx);
     u64 existing = l3[idx3];
     if (!(existing & PTE_VALID))
-        return mmu_install_user_pte_attr(as, exempt, vaddr, pa, prot, mair_idx);
+        return mmu_install_user_pte_attr(as, stock, exempt, vaddr, pa, prot, mair_idx);
     if (existing == want)                return 1;
 
     l3[idx3] = 0;

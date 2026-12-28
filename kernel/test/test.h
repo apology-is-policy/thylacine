@@ -309,6 +309,18 @@ bool test_paid_buffer_maps(struct Proc *p, s64 h, u64 at, u32 prot);
 // page of CLASS_META until its last reference goes, which is how `accounts` counts them.
 struct test_retained { u64 units, members, holds, unpaired, accounts; };
 struct test_retained test_retained_now(void);
+
+// `call` gives memory of `length` bytes that is there, `undo` ends it. With a page budget of
+// exactly what it costs p's space, every page has its leaf; with fewer, down to none for its
+// page tables, it answers -T_E_NOMEM and nothing has changed. NULL, or what is not so.
+struct Proc;
+const char *test_comes_with_its_leaves(struct Proc *p, s64 (*call)(void *), void (*undo)(void *, u64),
+                                       void *arg, u64 length, bool write);
+// A page that p attaches and keeps: what it attaches next lies beside it and finds the page
+// tables there, so that a count which follows is of memory alone.
+bool test_tables_first(struct Proc *p);
+// The last-level entry for `vaddr`, 0 without a table for it.
+u64 test_user_leaf(paddr_t pgtable_root, u64 vaddr);
 bool test_retained_same(const struct test_retained *was);
 
 // A user-Proc fixture thread is freed at its last switch-out (ARCH 7.3.2), so
@@ -448,7 +460,40 @@ u64 test_free_pages_settled(void);
 // `sched()` is declared by the includer (every user already calls it directly);
 // timer_now_ns comes from arch/arm64/timer.h, included above.
 
-#define TEST_YIELD_BUDGET_NS (2ull * 1000ull * 1000ull * 1000ull)
+// It is long, for it measures nothing: it ends a test whose event does not come. The thread that is
+// waited for can stand as well as the waiter: on macOS one access to memory that the host had taken
+// away has held a CPU for 11.5 s, and the waiter looks on meanwhile. What was slow is said all the
+// same: the runner prints TOOK for a test of two seconds and more.
+#define TEST_YIELD_BUDGET_NS (30ull * 1000ull * 1000ull * 1000ull)
+
+// The timeout of a call that something else has to end: later than any wait for it gives up, so a
+// call that only its timeout ends is not taken for one that was woken.
+#define TEST_FAR_NS (2ull * TEST_YIELD_BUDGET_NS)
+#define TEST_FAR_MS ((int)(TEST_FAR_NS / 1000000ull))
+
+// What the TEST_YIELD_UNTIL forms wait: TEST_YIELD_BUDGET_NS, which the runner sets again before each
+// test. One that lets a wait run out on purpose sets it lower for that.
+extern u64 g_test_yield_budget_ns;
+
+// What such a test sets, for the wait that nothing will end: more time shows no more.
+#define TEST_RUNS_OUT_NS (100ull * 1000ull * 1000ull)
+
+// A limit on a wait, in time the waiter ran. A CPU of a guest can stop for seconds while the counter
+// goes on: a limit read off the counter is then over at the first look behind the stop, before the
+// thread that is waited for has had a CPU. So the time since the look before counts for
+// TEST_LOOK_MAX_NS at most. A condition that never comes true still ends the wait.
+#define TEST_LOOK_MAX_NS (20ull * 1000ull * 1000ull)
+struct test_limit { u64 last_ns, left_ns; };
+static inline struct test_limit test_limit(u64 ns) {
+    return (struct test_limit){ timer_now_ns(), ns };
+}
+static inline bool test_limit_left(struct test_limit *l) {
+    const u64 now = timer_now_ns(), since = now - l->last_ns;
+    const u64 took = since < TEST_LOOK_MAX_NS ? since : TEST_LOOK_MAX_NS;
+    l->last_ns = now;
+    l->left_ns = took < l->left_ns ? l->left_ns - took : 0;
+    return l->left_ns != 0;
+}
 
 // Positive control for the waits themselves. Exhaustion is loud, but the
 // OPPOSITE failure is silent: a condition already true on entry exits at once,
@@ -475,13 +520,13 @@ extern unsigned g_test_yield_deep;    // ...of those, ones needing >1 yield
 
 #define TEST_YIELD_UNTIL(cond)                                              \
     do {                                                                    \
-        u64  _yu_deadline = timer_now_ns() + TEST_YIELD_BUDGET_NS;          \
+        struct test_limit _yu_limit = test_limit(g_test_yield_budget_ns);   \
         bool _yu_spun = false, _yu_deep = false;                            \
         TEST_YIELD_BUMP(g_test_yield_calls);                                \
         while (!(cond)) {                                                   \
             if (_yu_spun) _yu_deep = true;                                  \
             _yu_spun = true;                                                \
-            TEST_ASSERT(timer_now_ns() < _yu_deadline,                      \
+            TEST_ASSERT(test_limit_left(&_yu_limit),                        \
                 "TEST_YIELD_UNTIL budget exhausted waiting for: " #cond);   \
             sched();                                                        \
         }                                                                   \
@@ -505,10 +550,10 @@ extern unsigned g_test_yield_deep;    // ...of those, ones needing >1 yield
 // hides: the wait does nothing and the downstream assert passes on its own.
 #define TEST_YIELD_UNTIL_SOFT(cond)                                         \
     do {                                                                    \
-        u64  _yus_deadline = timer_now_ns() + TEST_YIELD_BUDGET_NS;         \
+        struct test_limit _yus_limit = test_limit(g_test_yield_budget_ns);  \
         bool _yus_spun = false, _yus_deep = false;                          \
         TEST_YIELD_BUMP(g_test_yield_calls);                                \
-        while (!(cond) && timer_now_ns() < _yus_deadline) {                 \
+        while (!(cond) && test_limit_left(&_yus_limit)) {                   \
             if (_yus_spun) _yus_deep = true;                                 \
             _yus_spun = true;                                               \
             sched();                                                        \
@@ -555,13 +600,13 @@ extern const char *volatile g_test_proc_wait_what;
 
 #define TEST_YIELD_UNTIL_PROC(cond)                                         \
     do {                                                                    \
-        u64  _yp_deadline = timer_now_ns() + TEST_YIELD_BUDGET_NS;          \
+        struct test_limit _yp_limit = test_limit(g_test_yield_budget_ns);   \
         bool _yp_spun = false, _yp_deep = false;                            \
         TEST_YIELD_BUMP(g_test_yield_calls);                                \
         while (!(cond)) {                                                   \
             if (_yp_spun) _yp_deep = true;                                  \
             _yp_spun = true;                                                \
-            if (timer_now_ns() >= _yp_deadline) {                           \
+            if (!test_limit_left(&_yp_limit)) {                             \
                 __atomic_store_n(&g_test_proc_wait_what,                    \
                                  "" #cond, __ATOMIC_RELEASE);               \
                 __atomic_fetch_add(&g_test_proc_wait_timeouts, 1u,          \

@@ -674,7 +674,9 @@ section 16, and nothing charges `CLASS_DEVICE` yet. `limit` is a class's nearest
 ancestor's, which is what bounds it. A class that meets none reads section 4's default: the
 pool for a RAM class, and all ones for device storage, which has no budget yet. `headroom` is the
 least of each class's room at its nearest limit, or at the root when it meets none, and the
-pool's own room when a RAM class met none, floored at zero. `limiting` names the class of the
+pool's own room when a RAM class met none, floored at zero. At the root the blocks of drivers' DMA
+that no pool paid for are left out: they are on the ledger, and they come out of the kernel's
+reserve. `limiting` names the class of the
 tightest of those rooms, and `CLASS_ALLOC` when that is the pool. `generation`, `level` and
 `reclaim_target` are section 18's; `retained_after_exit` and `awaiting_device` are still zero.
 The header is read once and the whole record then written, so a peer thread
@@ -877,9 +879,10 @@ room for one: `vma_alloc` asks whether the Burrow has been claimed, and the clai
 the mapping is made. What a removal leaves to be done after the unlock is one record of the
 remover's own, `struct vma_dead`: the Burrows that lost their last mapping, and the holds that did.
 `vma_dead_finish` frees the first and only then settles the second, giving the CPU away as it goes.
-A thread that helps a long unmap adds to that record under `as->lock`, but only the remover takes
-from it, so nobody settles a claim while another is still freeing the pages, which is step 3 before
-step 2. (The first form of this was a list in the address space, searched by object at each removal.
+A thread that helps a long unmap has a record of its own for the piece it takes. A claim and the
+Burrow that died with its mapping are in one record, so nobody settles the last claim while another
+is still freeing the pages, which would be step 3 before step 2. The unmap waits for its helpers, so
+its program finds both done. (The first form of this was a list in the address space, searched by object at each removal.
 It cost half a second under `as->lock` for 32768 mappings, and it had to say whose each owed hold
 was.)
 
@@ -1308,9 +1311,9 @@ dropped at each look, or at each step of a drag, would be drawn anew for each fr
 
 **The session keeps room for itself when it asks for a terminal's pixels.** Its heap is charged to the same
 account, page by page as each is first touched, and the kernel ends a program that touches one past
-the limit: here with every terminal. What it touches next is above all the glyphs of what it shows, and
-those cover no more than the display. So it keeps a byte for each pixel of the display, and 2 MiB at
-the least. Without that a tile could take the very bytes that the caches had just given back, and the
+the limit: here with every terminal. What it touches next is above all the glyphs of what it shows, which
+cover no more than the display, and the runs that name them. So it keeps what a frame takes (section 21,
+`fund::frame_bytes`): three bytes for two pixels of the display, and 2 MiB at the least. Without that a tile could take the very bytes that the caches had just given back, and the
 first glyph painted in it would end the session.
 
 **What a surface has to leave goes with what it is** (`libhalcyon::fund::Leaves`). The room is there to
@@ -1495,3 +1498,196 @@ The production gate, which needs guests, has less:
 What takes the constant's place is section 11's capacity-derived ceiling: the budget of shared-in mappings
 would be the address space's page budget, as a waterhole's mapping has it already
 (`addrspace_charge_waterhole_map`), beside the RETAIN limit of the account. Not written.
+
+## 21. The commit call, and a heap that can be refused
+
+Section 8 left one thing as it was: a page is charged at its first touch, and a touch that a limit refuses
+ends the program. For a session that is every terminal in it. The operator chose on 2026-12-26 that a program
+may ask beforehand (`dec-2026-12-26-heap-commit`; S29-518). The contract of the call, `SYS_BURROW_COMMIT` = 148,
+is ARCHITECTURE 6.5, "Commit". This section says how it is built and who uses it. State on 2026-12-28: all of it is
+built and has run on the Mac and on the Pi, Halcyon's part at an account's limit and on a machine that has nothing left.
+
+### In the kernel
+
+A commit has four steps:
+
+1. **Look.** Under `as->lock`: all of the range is plain lazy memory that may be written, else `-EINVAL`. Then what it
+   lacks is counted: `pages`, which it needs from the pool, and `charged`, the part of them that the address space pays for.
+   The difference is the copies of pages that a fork shares: such a page is in the space's count already.
+2. **Pay.** First a look: has the space's budget room for `charged`, have the account's limits room for `pages`, and has the
+   pool, which reclaims until it has or until there is nothing left to reclaim? Nobody is charged meanwhile, and a no from any
+   of them is `-ENOMEM`. The CPU is offered between two steps of the reclaim, and a thread that is to die looks no further. Then the account, the pool and, last, the space are charged, each in one step. If somebody took the
+   room in between, what was charged goes back.
+3. **Fetch.** The pages come from the buddy, zeroed, with no lock held, onto a list that the call has on its stack: the stock.
+   Each page is the account's from here on, as any page of the pool is, so whatever becomes of the call,
+   freeing the stock gives the charge back.
+4. **Put in.** In pieces of 256 pages, under `as->lock`, each page through the demand-zero fault arm as if the program had
+   written to it. The arm is handed the stock, and the three places that take a page for a space (a data page or its
+   copy, a node of the map, a page table) take it from there.
+
+**What a piece lacks is counted again before it is put in,** in the same hold. If the stock has less, because a sibling gave
+something back meanwhile, the call goes back to the second step for the difference. So within a hold the stock never
+runs out.
+
+**The stock is a parameter all the way down, and not a field of the address space.** A field would be seen by whoever installs
+for the same space at that moment, and not all of them hold `as->lock`: the fill of a sealed code region (`SYS_JIT_CREATE_SEALED`)
+charges and installs without it. It would have taken pages out of another thread's stock.
+
+**What is left over goes back at the end:** a page that a sibling touched meanwhile was paid by its own fault.
+
+The count is exact. A node or a table is counted at the first page of the range that lies under it, and only if
+it is not there. A page is counted as shared when the copy-on-write count says so, which only falls while the
+space's lock is held.
+
+### The heap
+
+The native heap (`thyla-heap`) commits what it hands to its small-block allocator, and nothing else changes in its policy:
+
+- dlmalloc grows by pieces of 64 KiB or more, each at the end of what it has. The heap commits the piece before dlmalloc
+  gets it. A refused piece is no piece: the allocation gives null.
+- A large block is a reservation of its own, committed whole. If it is refused, the reservation goes back.
+- When the small-block allocator needs a new reservation, the ballast (below) moves there with it. If there is no room for both,
+  the ballast stays where it is, and only a block that is larger than the ballast is worth giving it up for.
+- What a trim gives back is decommitted, as before, and committed again when it is needed again.
+
+So all that the heap holds is paid for, and `footprint()` is what it costs and no longer the most that it may. An
+allocation that finds no memory returns null: `try_reserve` and its like report it, and an allocation that cannot fail
+ends the program with a message that names the size, where before a store ended it without one.
+
+The vote's sketch had the steps double up to 1 MiB, to save calls. They follow dlmalloc's own steps instead: what is committed
+and unused is then what dlmalloc holds unused. To be measured before it is called settled: a heap's growth with
+and without the call.
+
+Programs with another heap are as they were. Pouch's malloc and Go's follow Linux, where memory is charged at the touch.
+
+### The ballast
+
+`Vec::push` cannot fail, only end the program. And what a program could give up, its caches, may be borrowed by
+the very code that is allocating, so the heap cannot call back for them. So a program that has to live keeps a ballast:
+memory behind the end of its heap that is committed and that nobody was given. When the kernel refuses the heap a commit, the
+heap's end moves into the ballast instead. That is no call, so nobody else in the account can have had the memory in between. (It
+went back to the account at first, and then the session's own surfaces and the programs in its terminals had it before its next
+frame: S29-636.) What dlmalloc trims fills the ballast again before the kernel gets any. A block of 256 KiB or more that is refused a
+mapping of its own comes from dlmalloc too, from what is free there, from the ballast, or from the ballast and what the account still has
+together; one that is too large even for that is refused, and takes nothing of it. The program finds out at a place of its own choosing, where nothing is borrowed: it asks whether the
+ballast is whole, and if not it gives up what it can and asks for what is missing.
+
+    alloc::lay_ballast(bytes) -> bool     // at the start, for another size, and again when there is room
+    alloc::ballast_used() -> bool         // some of it lacks
+    alloc::ballast() -> usize             // the bytes of it that are there
+    alloc::spare_vec(n) -> Option<Vec<T>> // for what the program can do without: never from the ballast
+
+### Halcyon
+
+The ballast helps only against a refusal that the heap hears of. Three touches of the session's own are not the heap's:
+a deeper stack, a variable on a page that nobody wrote to yet, and a page of its program that has not run yet. That page
+itself is the system cache's, which holds it for all who run the file, and is refused only when the machine has none left; but the page
+table it needs here is the account's. A limit that others reach would end the session at its next help card. So once the first tile is up it commits
+the next MiB of its stack and its variables, and reads each page of its code and constants once, if the account has room for
+them. A page that a running program maps is not taken back. The stack of its service thread is committed whole
+when the thread is made, as that of any `service_worker` is: 128 KiB, or no thread.
+
+The session lays in a byte and a half for each pixel of the display at the start, at least 2 MiB, so that a frame of all its
+tiles fits with a colour for every letter, however narrow the letters are, and looks at the ballast once in each turn of its loop. When some of it is used:
+
+1. The caches go, as for a warning (section 19).
+2. What it lacks is asked for, after 10 ms, 20 ms and so on up to every two seconds, and at once when the account's
+   level falls, as soon as there is room for it: another program of the account may have that room next. The shortage
+   is over only when there is room for it twice, what is there of it included: with less, the caches that fill again would have
+   it used at once. That holds for one that a trim has filled again too.
+3. Until then histories and images do not grow: each takes the size it has as its bound, at least 64 KiB for a history, and its
+   oldest rows go as new ones come. Nothing that is on the screen is lost, and no history is cut to make room. A
+   program that sends an image hears `ENOMEM`, also in the middle of one. With a ballast the limit an image is held to leaves
+   the account room for a ballast twice, and an image that is refused memory all the same is refused, and no more.
+   That limit is for the header of an image. Its own bytes lower the room while they come, so one that is finished is held only to
+   what the panes keep.
+4. The user is told, and not again of a ballast that had been back for less than ten seconds.
+
+What a frame needs does not grow with the history, or the ballast would be a matter of luck: a terminal with a long command
+once needed several MiB for each frame of its Normal mode (S29-623). A block is laid out line by line, each line that is not
+in view is let go when its height has been counted, and of a picture the rows in view are copied, once, by a reservation that can
+be refused; the place then stays empty for that frame. Normal mode keeps a count of rows for each block and the two ends of a selection, and
+no list of rows. What a frame holds is thus what the view holds, and some tens of bytes for each block.
+
+A row that does not wrap, a table's or a `pre` line's, may be much wider than the tile. It counts whole for widths and heights, and
+of what begins right of the tile only which columns those are: a cursor or an object there is at the tile's edge.
+
+Nor may it be large because the view is full of colours, which any program can do: a run of one colour can be a single cell. A
+laid line is two blocks of exactly its size, its runs and their glyphs, and one that leaves the view gives both back at once. The
+rows of the open block that a frame will show are worked out from what lies below it, so it is laid for them and not for some views more.
+What a run wears, its ground or an object's frame, is worked out when it is painted. A letter without a width, a soft hyphen or a joiner,
+is counted onto the letter before it and not kept, for a line can have any number of them. And a line has at most one run for every
+three pixels of the tile: past that, what comes wears what the last run does. So a line's memory is bounded by its width, whatever a
+program writes.
+The list of what to paint goes onto the frame's pixels each time a thousand entries have come, for they are nobody's before the frame is
+presented. The live screen is read where the grid has it. Measured with a colour in each cell of a terminal of 240x70: up to 12.8 MiB for one frame before, 1.1 MiB for the first one now, 0.2 for one after it and 1.0 with the view at the top of the history.
+
+The pictures of the letters are kept in pages of 256 KiB, and a program that prints thousands of different ones fills many. The
+session keeps the first page always. Each further one, and more places in the table of glyphs, are asked for with `spare_vec`. When
+that is refused, the frame is painted as far as it has come and the pages are begun anew, as often as it takes: one page is
+enough for any frame, and what changes is only how often a letter is drawn. A menu, a dialog and the help are measured without the
+store, so a full one does not make them narrow.
+
+What the heap keeps free is committed too, up to 2 MiB before it gives some back by itself. After a terminal has closed or a history was
+forgotten the session has it give back all it can, as with the caches only while the account has room for more.
+
+What can be done without is not worth the ballast. The rows of a picture, a picture on its way to a tile and a text on its way to
+the clipboard are asked for with `spare_vec`, which is refused as if there were none, and the ballast stays for the next frame.
+
+### A window's pixels
+
+The heap is not all that a frame touches. The pixels of a window are the compositor's memory, which `SYS_WEFT_MAP` shares into the
+session, and until 2026-12-27 their page tables were had at the first touch, from the session's account. At its limit the session was
+ended there, by painting a window it had just been given (S29-650; `ls-halcyon-ballast` found it). Now that call, and every other that
+hands out memory which is there, puts the leaves in before it answers, or answers `-ENOMEM` (ARCHITECTURE 6.5).
+
+The session does not count on that answer. It asks for pixels only while the account has room for them and for what is to
+stay beside them, which is far more than their page tables. So the map is refused when something else of the same account takes
+that room in between, or by the limit that stands until its replacement does: what a process has mapped of others' memory is 128 MiB at
+most (section 1), and the room that the session reads does not say how much of that is left. The compositor has given the window its pane by
+then, and a pane goes with its window (a workspace's last one stays, empty): a new tile is closed and the user is
+told why, and one that was to be shown again stays dark until it is shown the next time. It is not the wait of a tile that was refused its pixels.
+
+### The host of a terminal
+
+Each terminal has a process between its program and the session (`kaua-term`), and it was the first to be refused at a
+limit: what it holds is bounded, but it was had when the program printed for the first time (S29-619). A
+ballast is not for it: there is nothing it could give up later to have another. So
+its memory is fixed, and it takes it before its program is started: the buffers that its size decides, each by a reservation that can be
+refused, 64 KiB of stack, its variables, its own program read once, and the stack of the thread that listens. What a program prints is
+encoded from the screen straight into the buffer that is written, so no output needs another page; a host test counts what the heap
+asks of the system and expects nothing.
+
+When a part is refused the terminal starts all the same, says so, and ends if it is refused more, as before.
+
+A larger size needs larger buffers. They are taken before the terminal and its programs hear of the size. While they are refused the
+terminal keeps the size it has, and tries again every half second. A smaller size needs nothing.
+
+### What this does not cover
+
+- The shell in a terminal and what it starts: a command that finds no memory fails or ends.
+- Two refusals within one turn of the loop that together need more than the ballast. The allocation that cannot fail then ends
+  the session, as before.
+- The first page tables of a new program: what exec maps is filled by touch, so a program for which there is no room at all ends before its
+  first instruction, and is not refused to its parent.
+- Leaves that a program's own later call takes out: a protect or a fork may have a table go too.
+- The page table for a part of a program's own file that has not run yet, and the page itself when the machine has none.
+  Nobody can commit a read-only mapping of a file; Halcyon and the host of a terminal read their own once.
+- A sibling's first touch of a page while a call for the same pages is under way at the limit. The call holds what
+  that page will need, so the touch is refused as if the page were one too many. The heap gives nobody a page before
+  its call is over.
+- Memory a later fork shares. The session does not fork.
+
+### What must hold
+
+| | why |
+|---|---|
+| A refused commit leaves the page count, the pool, the account and the page tables as they were | whole or nothing |
+| After a 0, a write to every page of the range succeeds at the limit | the promise |
+| No page of the stock outlives the call, and none is charged twice | I-32 |
+| A page that a sibling wrote to is never taken back or replaced | no undo |
+| Nobody but the call takes a page from its stock | a fault or a fill of another thread pays for itself |
+| When a call hands out memory that is there, every page of it has its leaf, or the call is refused and nothing of it is left; and nothing has changed, but for a file's copy at a fixed address, where what it replaced has gone | a touch must not be what asks for a page table |
+| Nothing but plain lazy memory is put in by a commit | I-12: no device, file or code mapping gains a leaf here |
+
+`specs/capacity.tla` has the paying and the putting in as steps of their own, with what a call holds in between.

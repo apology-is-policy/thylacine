@@ -73,9 +73,9 @@ void test_loom_bridge_probe(void) {
 
     // The retirer is its own thread. Both counts are monotonic and every created
     // ring is eventually retired, so wait until the probe's rings have all gone.
-    u64 deadline = timer_now_ns() + 5000000000ull;
+    struct test_limit deadline = test_limit(TEST_YIELD_BUDGET_NS);
     while (loom_private_retired() - gone0 < loom_private_created() - made0 &&
-           timer_now_ns() < deadline)
+           test_limit_left(&deadline))
         sched();
     u64 made = loom_private_created() - made0;
     u64 gone = loom_private_retired() - gone0;

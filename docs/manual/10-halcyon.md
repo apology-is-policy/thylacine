@@ -129,6 +129,13 @@ while. Text input is withheld until the tile has repainted.
 When memory runs short, Halcyon gives up what it can draw again, such as its
 stored letter shapes, before anything is refused. Nothing changes on the screen.
 
+If memory runs out all the same, Halcyon keeps running on a reserve that it set
+aside when it started. The status bar says `Memory is short; history stops
+growing until some is free`. Until then each tile's history keeps its present
+size: the oldest lines go as new ones come, and nothing on the screen is lost.
+End a program or close a tile to make room. Halcyon sets a new reserve aside by
+itself, and the histories grow again.
+
 A new terminal is opened only if there is memory for its display. If none
 comes back within about a second, the status bar says so and the empty pane
 closes.
@@ -262,8 +269,13 @@ Programs that write Beacon mark some of what they print as objects: a file
 name printed by `ls` is a path object, for example. In Normal mode, `w` and `b`
 move the marker to the next and the previous object, and Enter opens a menu of
 commands for the selected object; a left click on an object opens the same
-menu. Choosing a command types it into the tile's shell, in place of anything
-partly typed there, and runs it on exactly the object the menu names.
+menu. With no object selected, Enter takes the first one on the marker's row.
+In two cases it only selects that object, and pressing Enter again opens the
+menu. The first is a listing such as the output of `ls -l` once it has scrolled
+off the screen: there it is one row, which can be longer than the tile. The
+second is a selection that you lost because new output moved its row. Choosing
+a command types it into the tile's shell, in place of anything partly typed
+there, and runs it on exactly the object the menu names.
 
 | Object | Commands |
 |---|---|

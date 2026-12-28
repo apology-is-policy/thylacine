@@ -117,6 +117,7 @@ pub mod jit;
 #[cfg_attr(feature = "host-test", allow(dead_code))]
 pub mod last_words;
 pub mod loom;
+pub mod memory;
 pub mod mycelium;
 pub mod net;
 pub use ninep;
@@ -219,6 +220,7 @@ pub const T_SYS_OFFER: u64            = 144;
 pub const T_SYS_CLAIM: u64            = 145;
 pub const T_SYS_VECTOR_IO: u64        = 146;
 pub const T_SYS_SRV_PEER_CHILD: u64   = 147;
+pub const T_SYS_BURROW_COMMIT: u64    = 148;  // charge and map every missing page now, all or none
 pub const T_SYS_BURROW_MAP_FILE: u64  = 126;
 /// SYS_BURROW_MAP_FILE: the file's own memory, which only a waterhole has.
 pub const T_BURROW_MAP_SHARED: u64    = 2;
@@ -3144,6 +3146,24 @@ pub unsafe fn t_burrow_decommit(vaddr: u64, length: u64) -> i64 {
     x0
 }
 
+// t_burrow_commit -- memory before it is touched (ARCH 6.5 "Commit"): every page of
+// [vaddr, vaddr + length) that is not there is charged, zeroed and mapped, all or none. 0,
+// or -errno: -ENOMEM when a limit or the machine has no room (nothing changed), -EINVAL for
+// a hole or for anything but lazy memory that may be written. After a 0 no touch of the
+// range ends the program for want of memory, until it is decommitted, protected or forked.
+#[inline(always)]
+pub unsafe fn t_burrow_commit(vaddr: u64, length: u64) -> i64 {
+    let mut x0: i64 = vaddr as i64;
+    asm!(
+        svc!(),
+        inlateout("x0") x0,
+        in("x1") length,
+        in("x8") T_SYS_BURROW_COMMIT,
+        options(nostack)
+    );
+    x0
+}
+
 // t_burrow_reserve -- the lazy reservation with MINT-TIME attributes (B-1a;
 // ARCH 6.5 "The permission ceiling"). Like t_burrow_attach_lazy -- a
 // demand-zero region in the burrow window, pages charged on first touch -- but
@@ -4399,6 +4419,14 @@ mod host_test_symbols {
     extern "C" fn __thyla_rfork_spawn() -> i64 {
         -38
     }
+    #[no_mangle]
+    static __thyla_image_start: u8 = 0;
+    #[no_mangle]
+    static __thyla_image_end: u8 = 0;
+    #[no_mangle]
+    static __thyla_data_start: u8 = 0;
+    #[no_mangle]
+    static __thyla_data_end: u8 = 0;
 }
 
 #[no_mangle]
@@ -4444,6 +4472,7 @@ const AT_NULL_TAG: usize = 0;
 const AT_HWCAP_TAG: usize = 16; // standard SysV AT_HWCAP (CF-4 A)
 const AT_VDSO_CLOCK_TAG: usize = 0x5654;
 const AT_STACK_BASE_TAG: usize = 0x5342;
+const AT_STACK_SIZE_TAG: usize = 0x5353;
 const VDSO_CLOCK_MAGIC: u64 = 0x5644534f4c4b3031; // "VDSOLK01"
 const VDSO_CLOCK_VERSION: u64 = 1;
 
@@ -4463,6 +4492,7 @@ struct VdsoClock {
 static RT_VDSO_CLOCK: AtomicPtr<VdsoClock> = AtomicPtr::new(core::ptr::null_mut());
 
 static RT_STACK_BASE: AtomicUsize = AtomicUsize::new(0);
+static RT_STACK_SIZE: AtomicUsize = AtomicUsize::new(0);
 
 /// The lowest usable address of the initial thread's stack, as exec mapped it, or 0 where
 /// no exec said so (a host test). A peer thread runs on another stack.
@@ -4470,10 +4500,15 @@ pub fn stack_base() -> usize {
     RT_STACK_BASE.load(Ordering::Acquire)
 }
 
+/// The size of the initial thread's stack, or 0 where no exec said so.
+pub fn stack_size() -> usize {
+    RT_STACK_SIZE.load(Ordering::Acquire)
+}
+
 // Walk the auxv (after argv + envp on the initial stack -- the _start frame
 // gives argc + &argv[0]) once, servicing every tag we care about: AT_VDSO_CLOCK
 // (validate magic/version/freq and cache the page), AT_HWCAP (publish
-// FEAT_LSE to the outline-atomics helpers) and AT_STACK_BASE. One walk, because the auxv is short
+// FEAT_LSE to the outline-atomics helpers), AT_STACK_BASE and AT_STACK_SIZE. One walk, because the auxv is short
 // and a second pass would cost another cache-cold stride for no benefit.
 unsafe fn capture_auxv(argc: usize, argv: *const *const u8) {
     if argv.is_null() {
@@ -4505,6 +4540,7 @@ unsafe fn capture_auxv(argc: usize, argv: *const *const u8) {
             }
             AT_HWCAP_TAG => publish_have_lse_atomics(*a.add(1)),
             AT_STACK_BASE_TAG => RT_STACK_BASE.store(*a.add(1), Ordering::Release),
+            AT_STACK_SIZE_TAG => RT_STACK_SIZE.store(*a.add(1), Ordering::Release),
             _ => {}
         }
         a = a.add(2);
@@ -4667,7 +4703,7 @@ fn panic(info: &PanicInfo) -> ! {
     }
     let (file, line) = info.location().map_or(("?", 0), |l| (l.file(), l.line()));
     let name = env::args().next().unwrap_or(b"?");
-    let said = last_words::Line::new(name, file, line, info.message().as_str());
+    let said = last_words::Line::new(name, file, line, info.message().as_str(), alloc::refused());
     let said = said.bytes();
     // SAFETY: SVC wrappers over the live line.
     unsafe {

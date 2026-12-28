@@ -1453,6 +1453,14 @@ void proc_page_refund(struct Proc *p, u64 as_id, u32 npages) {
     proc_table_lock_release(s);
 }
 
+void proc_page_refund_space(u64 as_id, u32 npages) {
+    irq_state_t s = proc_table_lock_acquire();
+    struct Proc *q = kproc();
+    while (q && !(q->as && q->as->id == as_id)) q = proc_walk_next(kproc(), q);
+    if (q) addrspace_uncharge_pages(q->as, npages);
+    proc_table_lock_release(s);
+}
+
 #ifdef KERNEL_TESTS
 bool proc_vma_charge(struct Proc *p) {
     if (!p || !p->as) return false;   // no address space: nothing to charge
@@ -5672,8 +5680,8 @@ void proc_vouchers_end(struct Proc *p) {
 // (`close`); then the weft shares the kernel never claimed go with their I-30
 // pins (weft.tla ShareBoundedByFlow). The weft release follows the close, whose
 // first step quiesces the Proc's devices, because a pin can be a DMA or hostmem
-// Burrow's last reference (RW-7 R3-F1). The registries take only their own leaf
-// locks, so this runs with no lock held.
+// Burrow's last reference (RW-7 R3-F1). The registries take their own leaf locks and,
+// for a refund, the process table's, so this runs with no lock held.
 static void proc_exit_last_out(struct Proc *p, bool close) {
     srv_proc_exit_notify(p);
     if (close) {

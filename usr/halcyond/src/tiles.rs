@@ -8,7 +8,6 @@
 // the diff logic cannot regress silently in the untestable guest body.
 
 use crate::chrome::Leaf;
-use alloc::string::String;
 use alloc::vec::Vec;
 
 /// The reconcile diff: leaves that need a new tile, and tiles whose leaf is

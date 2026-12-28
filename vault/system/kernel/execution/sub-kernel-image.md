@@ -378,7 +378,8 @@ the least recently used IDLE entry that still holds pages -- `handle_count ==
 (`burrow_image_strip(b, want - freed)`, [[sub-kernel-burrow]]: resident
 pages taken out of the map lowest slot first and freed, the nodes they empty
 too, no COW put since FILE never shares, stopping at the pages still wanted
--- round 3's F14), until `want` pages are freed or no idle image holds a
+-- round 3's F14), until `want` pages are freed, or 512 (`IMAGE_RECLAIM_STEP`: the
+lock is held through it, and who wants more asks again), or no idle image holds a
 page; an image stripped in part stays the least recently used and yields the
 rest on the next pick. The entry STAYS cached, empty once every page has
 gone: the next lookup hits it and its next fault pages the same bytes in

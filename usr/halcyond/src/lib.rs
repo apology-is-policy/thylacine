@@ -14,8 +14,15 @@
 
 extern crate alloc;
 
+#[cfg(test)]
+extern crate std;
+
+#[cfg(test)]
+mod short;
+
 pub mod apprecord;
 pub mod application;
+pub mod ballast;
 pub mod chrome;
 pub mod clipboard;
 pub mod clipbroker;
@@ -45,6 +52,7 @@ pub mod paneroute;
 pub mod raster;
 pub mod select;
 pub mod session_init;
+pub mod spare;
 pub mod servicewire;
 pub mod servicepool;
 pub mod status;

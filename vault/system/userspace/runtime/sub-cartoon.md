@@ -14,7 +14,7 @@ hazards: []
 abis: []
 design: ["docs/HALCYON.md section 13.2", "docs/TAPESTRY.md section 14"]
 created: 2026-09-05
-updated: 2026-09-17
+updated: 2026-12-27
 ---
 ## Purpose
 
@@ -43,9 +43,11 @@ its op together), hands it to `execute` with the store it was authored
 against, and `reset`s it for the next frame. `Cartoon.blobs` can carry the
 frame-local image rasters: `add_blob` returns the index used by `Op::Image`,
 and the caller supplies that store to `execute`. Reset retains the collection
-capacities but drops the individual raster payloads. `Blob::scaled` performs
-nearest-neighbor resampling; its dimensions come from the bounded layout and
-admission path, not directly from unchecked input image dimensions.
+capacities but drops the individual raster payloads. `Blob::resampled` performs nearest-neighbor resampling of some rows of a raster for the image op's one-to-one paint contract, and is None when there is no memory for them (`list` is asked for the empty list it fills); a clone of a `Blob` shares its pixels.
+
+`Canvas` is where the author of a frame puts it: a list alone (`Canvas::list`), or a list and the pixels it is for (`Canvas::onto`). In the second case `flow`, called between two
+ops, executes and empties the list once it holds 1,024 ops or 4,096 glyphs, and `paint` does so at once; the author ends a frame with `paint`, and calls it after a block's images, whose
+raster rows then go. `paints` says which of the two it is. The order of the ops is the order of the paint either way, so the pixels are the same (`Blur`, which reads what is under it, included).
 
 ## Mechanism
 
@@ -190,7 +192,8 @@ form serializes. `AtlasPage` is a w-tight 8-bit alpha page; `GlyphEntry` is a
 glyph's blit rect on its page plus its FreeType-convention bearing
 (`left`/`top`, the blit origin being `(pen + left, baseline - top)`).
 `AtlasStore` bundles the pages + glyph table + the `gen`; `AtlasPacker`/`Shelf`
-is the shelf packer. `BlobStore` holds decoded images; `ClipRect` is a
+is the shelf packer. It keeps its first page over a `regen`, and asks `Room` (two functions its owner gives) for each further page and for more
+places in the table; refused, or at the page cap, an insert is None and the packer `crowded` until the next `regen`, unless the bitmap fits no page. `BlobStore` holds decoded images; `ClipRect` is a
 half-open pixel bound.
 
 ## Concurrency

@@ -301,24 +301,33 @@ static enum devmem_mark marks(u64 bytes) {
 void test_devmem_a_map_that_fails_tells_nobody(void) {
     const struct hw_window own = { 0x1000, PAGE_SIZE };
     struct Proc *p = driver(&own, 1, MIB, 0);
-    struct KObj_DMA *k[2] = { kobj_dma_create_for(p, PAGE_SIZE, NULL), kobj_dma_create_for(p, PAGE_SIZE, NULL) };
-    TEST_ASSERT(p && k[0] && k[1], "a driver and two buffers");
+    struct KObj_DMA *k[3] = { 0 };
+    for (u32 i = 0; i < 3; i++) k[i] = kobj_dma_create_for(p, PAGE_SIZE, NULL);
+    TEST_ASSERT(p && k[0] && k[1] && k[2], "a driver and three buffers");
     p->caps |= CAP_HW_CREATE;
     const struct devmem_count before = devmem_counts();
-    s64 map[3];
-    bool mark[3];
-    hidx_t h[2];
-    for (u32 i = 0; i < 2; i++) h[i] = handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, k[i]);
+    s64 map[5];
+    bool mark[5];
+    hidx_t h[3];
+    for (u32 i = 0; i < 3; i++) h[i] = handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, k[i]);
     for (u32 i = 0; i < 3; i++) {       // the second one where the first one is, and then beside it
         map[i] = sys_dma_map_for_proc(p, (u64)h[i > 0], AT + (i / 2) * PAGE_SIZE, VMA_PROT_RW);
         mark[i] = k[i > 0]->aside;
+    }
+    const u32 budget = p->as->page_budget;
+    for (u32 i = 3; i < 5; i++) {       // the third one where it takes page tables of its own: without room for one, and with
+        p->as->page_budget = i == 3 ? p->as->page_count : budget;
+        map[i] = sys_dma_map_for_proc(p, (u64)h[2], AT + (1ull << 30), VMA_PROT_RW);
+        mark[i] = k[2]->aside;
     }
     const u64 given = devmem_counts().given - before.given;
     const bool rules = devmem_rules();
     drop(p);
     TEST_ASSERT(map[0] >= 0 && mark[0], "a buffer whose address was told is not marked");
     TEST_ASSERT(map[1] == -1 && !mark[1], "a buffer whose address nobody was told is marked");
-    TEST_ASSERT(map[2] >= 0 && mark[2] && given == (rules ? 0 : 2 * PAGE_SIZE), "the refused call has left something");
+    TEST_ASSERT(map[2] >= 0 && mark[2] && given == (rules ? 0 : 3 * PAGE_SIZE), "the refused call has left something");
+    TEST_ASSERT(map[3] == -T_E_NOMEM && !mark[3], "a buffer is marked that found no room for a page table");
+    TEST_ASSERT(map[4] >= 0 && mark[4], "with room for it the same buffer is mapped and told");
 }
 
 // Where devices have no memory of their own there is a bound as well, over what is alive and what is lost.

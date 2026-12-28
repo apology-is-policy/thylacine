@@ -75,7 +75,7 @@ fn mapping_of(m: &Mappings, va: usize, len: usize) -> Option<usize> {
         .position(|&(b, l)| va >= b && va + len <= b + l)
 }
 
-/// The kernel's three calls over one arena, a reservation placed first fit as
+/// The kernel's four calls over one arena, a reservation placed first fit as
 /// the kernel places it. The heap makes them from inside the global allocator,
 /// so they never allocate.
 #[derive(Clone, Copy)]
@@ -107,6 +107,11 @@ impl Backend for Arena {
             m.touched = m.touched.max(at + len);
             Some(at)
         })
+    }
+
+    /// The arena has every page, zeroed, and refuses none.
+    fn commit(&self, va: usize, len: usize) -> bool {
+        mappings(|m| mapping_of(m, va, len).is_some())
     }
 
     fn decommit(&self, va: usize, len: usize) -> bool {

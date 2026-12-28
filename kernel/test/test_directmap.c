@@ -127,16 +127,16 @@ void test_directmap_vmalloc_mmio_smoke(void) {
 static struct { u32 turn[2]; void *va[2][MAPS]; bool held, asks, has, exited; } g_maps;
 
 static bool map_sees(const bool *what, u64 ns) {
-    const u64 since = timer_now_ns();
-    while (!__atomic_load_n(what, __ATOMIC_SEQ_CST)) if (timer_now_ns() - since >= ns) return false;
+    struct test_limit since = test_limit(ns);
+    while (!__atomic_load_n(what, __ATOMIC_SEQ_CST)) if (!test_limit_left(&since)) return false;
     return true;
 }
 
 static void map_in_turn(u32 me) {
     for (u32 i = 0; i < MAPS; i++) {
         __atomic_store_n(&g_maps.turn[me], i + 1u, __ATOMIC_SEQ_CST);
-        const u64 since = timer_now_ns();
-        while (__atomic_load_n(&g_maps.turn[1u - me], __ATOMIC_SEQ_CST) < i + 1u && timer_now_ns() - since < MAPS_WAIT_NS) { }
+        struct test_limit since = test_limit(MAPS_WAIT_NS);
+        while (__atomic_load_n(&g_maps.turn[1u - me], __ATOMIC_SEQ_CST) < i + 1u && test_limit_left(&since)) { }
         g_maps.va[me][i] = mmu_map_mmio(gic_dist_pa() + me * PAGE_SIZE, PAGE_SIZE);
     }
 }

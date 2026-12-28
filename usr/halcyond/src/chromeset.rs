@@ -804,7 +804,7 @@ fn paint(t: &mut Tile, sheet: &Sheet, gs: &mut GlyphSource) {
         t.dirty = false;
         return;
     }
-    let cart = match t.kind {
+    let cart = gs.whole(|gs| match t.kind {
         Kind::Strip => strip_list(t.key, &t.name, &t.trail, w, h, sheet, gs),
         Kind::Header => {
             let _ = header_regions(w, h, sheet);
@@ -815,7 +815,7 @@ fn paint(t: &mut Tile, sheet: &Sheet, gs: &mut GlyphSource) {
             t.action = action;
             c
         }
-    };
+    });
     let px = t.surf.pixels();
     cartoon::execute(
         &cart,

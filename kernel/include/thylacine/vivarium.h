@@ -665,9 +665,10 @@ enum {
 // SYS_VECTOR_IO lands at 146 (operator vote 225), over setuid, whose argument is
 // setgid's.
 //
-// SYS_SRV_PEER_CHILD lands at 147 (operator vote 238), over setresuid, which has no row;
-// its argument is in vivarium.c. The lowest row still argued by the ceiling is setpgid (154).
-#define VIV_NATIVE_CEILING 147
+// SYS_SRV_PEER_CHILD lands at 147 (operator vote 238), over setresuid, and SYS_BURROW_COMMIT
+// at 148 (operator vote 2026-12-26), over getresuid. Neither has a row; their arguments are in
+// vivarium.c. The lowest row still argued by the ceiling is setpgid (154).
+#define VIV_NATIVE_CEILING 148
 
 // -----------------------------------------------------------------------------
 // TIER 2 — translators (V-2b).
@@ -1061,11 +1062,13 @@ enum {
 // only unmaps it, the contents kept (votes 117 + 119: Linux's zap over shmem);
 // HINT = answer 0 over a mapped range, ENOMEM over a hole, and change nothing
 // (Linux's own effect for these, minus the readahead / THP / dump-filter
-// policy Thylacine has no counterpart for).
+// policy Thylacine has no counterpart for); POPULATE (POPULATE_WRITE) = the
+// commit core (SYS_BURROW_COMMIT), whole or not at all where Linux may leave a part.
 enum viv_madvise_kind {
     VIV_MADVISE_RELEASE  = 0,
     VIV_MADVISE_HINT     = 1,
     VIV_MADVISE_DONTNEED = 2,
+    VIV_MADVISE_POPULATE = 3,
 };
 
 // Linux `flags` bits (generic musl `include/sys/mman.h`).
@@ -1273,9 +1276,10 @@ enum viv_verdict vivarium_mprotect_decide(u64 addr, u64 len, u64 prot);
 // alone (addr and len are semantic questions the shell answers exactly, as for
 // mprotect): DONTNEED / FREE translate as a RELEASE (the decommit core -- the
 // SYS_BURROW_DECOMMIT contract, its errnos Linux's: ENOMEM a hole, EINVAL a
-// mapping that is not plain anonymous memory); the pure hints (NORMAL,
-// RANDOM, SEQUENTIAL, WILLNEED, HUGEPAGE, NOHUGEPAGE, DONTDUMP, DODUMP, COLD,
-// PAGEOUT, POPULATE_READ, POPULATE_WRITE) translate as a HINT; everything
+// mapping that is not plain anonymous memory); POPULATE_WRITE is a commit
+// (SYS_BURROW_COMMIT: ENOMEM for want of room too, and nothing done then); the
+// pure hints (NORMAL, RANDOM, SEQUENTIAL, WILLNEED, HUGEPAGE, NOHUGEPAGE,
+// DONTDUMP, DODUMP, COLD, PAGEOUT, POPULATE_READ) translate as a HINT; everything
 // else declines -- the fork-semantic pairs (DONTFORK / DOFORK, WIPEONFORK /
 // KEEPONFORK: a phenotype fork exists, so a silent 0 would be a lie about
 // what the child sees), KSM's MERGEABLE pair, REMOVE, the poison testers and

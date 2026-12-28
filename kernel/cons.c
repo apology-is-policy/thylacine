@@ -230,6 +230,7 @@ struct cons_input {
     u32         feed_gone;
     u64         feed_kept_sum;
     u32         line_modes_left;
+    u32         inputs_forgotten;   // cons_forget_input_locked
 
     // #95: set by any drop site, drained by console_mgr, which emits ONE loud
     // line in process context (the intr/sak/pollwake deferred-relay pattern --
@@ -1674,6 +1675,7 @@ static bool cons_rx_take_locked(u8 byte, bool is_break, u32 marks,
 // byte the trusted reader sees.
 struct cons_feed_at {
     u32  at;        // the byte's place in its write
+    u32  forgotten; // g_cons.inputs_forgotten when the write began
     u32  again;     // so many at the front were offered before (cons_feed_again)
     bool line;      // a refusal's answer: it was a line mode's,
     u32  modes;     //   and so many had been left by then
@@ -1809,6 +1811,7 @@ static void cons_forget_input_locked(void) {
     g_cons.side_head = 0u;
     g_cons.side_count = 0u;
     g_cons.feed_kept = 0u;
+    g_cons.inputs_forgotten++;
 }
 
 // A mode write that clears ICANON. An end of input that nobody has read goes with the
@@ -3195,15 +3198,18 @@ static u64 cons_feed_sum(const u8 *b, u32 n) {
     for (u32 i = 0; i < n; i++) sum = (sum ^ b[i]) * 0x100000001b3ull;
     return sum;
 }
-static u32 cons_feed_again(const u8 *b, long n) {
+static u32 cons_feed_again(const u8 *b, long n, u32 *forgotten) {
     irq_state_t s = spin_lock_irqsave(&g_cons.lock);
     u32 kept = g_cons.feed_kept;
     u64 sum  = g_cons.feed_kept_sum;
+    *forgotten = g_cons.inputs_forgotten;
     spin_unlock_irqrestore(&g_cons.lock, s);
     return kept != 0u && (long)kept <= n && cons_feed_sum(b, kept) == sum ? kept : 0u;
 }
 // The `n` bytes at `b` of a write are left. All that a line mode refused are kept, and
-// else what is left of what was kept.
+// else what is left of what was kept. Nothing, if a SAK fell into the write: what was
+// typed before that is forgotten here too, and a renderer that is refused in an episode
+// drops what it holds.
 static void cons_feed_keep(const u8 *b, u32 n, const struct cons_feed_at *f) {
     if (!f->line) n = f->again > f->at ? f->again - f->at : 0u;
     if (n > CONS_FEED_KEPT) n = CONS_FEED_KEPT;
@@ -3214,6 +3220,7 @@ static void cons_feed_keep(const u8 *b, u32 n, const struct cons_feed_at *f) {
     irq_state_t s = spin_lock_irqsave(&g_cons.lock);
     u32 gone = f->again && g_cons.feed_gone > f->at ? g_cons.feed_gone - f->at : 0u;
     if (!f->line || f->modes != g_cons.line_modes_left || gone > n) gone = n;
+    if (f->forgotten != g_cons.inputs_forgotten) n = gone = 0u;
     g_cons.feed_kept     = n;
     g_cons.feed_gone     = gone;
     g_cons.feed_kept_sum = sum;
@@ -3268,7 +3275,8 @@ long cons_feed_write(const void *buf, long n) {
     if (!buf || n < 0) return -1;
     if (cons_episode_active_load()) return -1;
     const u8 *bytes = (const u8 *)buf;
-    struct cons_feed_at f = { .again = cons_feed_again(bytes, n) };
+    struct cons_feed_at f = { 0 };
+    f.again = cons_feed_again(bytes, n, &f.forgotten);
     long i = 0;
     for (; i < n; i++) {
         if (cons_episode_active_load()) break;

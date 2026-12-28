@@ -1827,6 +1827,25 @@ VIVEOF
 }
 VIVEOF
         echo "==> viv bundles: pheno bundle staged at $hb"
+        # Its twin without the grant of /net: for a machine that has no network, where
+        # what needs no socket is still to be seen. A copy, for a container writes in its rootfs.
+        cp -Rp "$hb" "$hb-offline"
+        cat > "$hb-offline/config.json" <<'VIVEOF'
+{
+    "ociVersion": "1.0.2",
+    "root": { "path": "rootfs", "readonly": false },
+    "process": {
+        "args": ["/bin/viv-pheno-probe", "linux-offline"],
+        "env": [],
+        "cwd": "/"
+    },
+    "annotations": {
+        "org.thylacine.phenotype": "linux",
+        "org.thylacine.sigpipe-selftest": "yes"
+    }
+}
+VIVEOF
+        echo "==> viv bundles: pheno-offline bundle staged at $hb-offline"
     else
         echo "==> viv bundles: viv-pheno-probe not built -- pheno bundle skipped" >&2
     fi

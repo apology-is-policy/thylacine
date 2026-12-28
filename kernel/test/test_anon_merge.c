@@ -585,10 +585,6 @@ void test_anon_merge_second_bias_is_never_extended(void) {
     TEST_ASSERT(vd.why == NULL, vd.why);
 }
 
-// A lazy Burrow a kernel caller maps into a second address space, at the same
-// bias, is never extended: an extension in one space cannot see the other's
-// mapping of the offsets it would hand out. The control is the same Burrow
-// mapped into one space only, one variable away, which merges.
 // A claim is paid for the size its object had. Nothing claims lazy memory today; what does one
 // day finds that its Burrow does not grow. The control is the last leg of the test below.
 void test_anon_merge_a_claimed_burrow_is_never_extended(void) {
@@ -617,6 +613,10 @@ void test_anon_merge_a_claimed_burrow_is_never_extended(void) {
     TEST_ASSERT(test_retained_same(&was), "the claim is settled");
 }
 
+// A lazy Burrow a kernel caller maps into a second address space, at the same
+// bias, is never extended: an extension in one space cannot see the other's
+// mapping of the offsets it would hand out. The control is the same Burrow
+// mapped into one space only, one variable away, which merges.
 void test_anon_merge_another_space_is_never_extended(void) {
     struct verdict vd = { NULL };
     s64 s_two = -1, s_one = -1;

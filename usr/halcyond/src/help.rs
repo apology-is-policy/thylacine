@@ -24,7 +24,7 @@ use alloc::vec::Vec;
 use cartoon::{Cartoon, Op};
 use libhalcyon::theme::Argb;
 
-use crate::layout::Sheet;
+use crate::layout::{run_width, Sheet};
 use crate::raster::GlyphSource;
 
 /// The card's width (the kit's `.help-card`), logical px.
@@ -357,7 +357,7 @@ fn wrap(gs: &mut GlyphSource, face: u8, px: f32, text: &str, width: i32) -> Vec<
                 c.push_str(word);
                 c
             };
-            let (_, w) = gs.shape_run(face, px, cand.chars());
+            let w = run_width(gs, face, px, cand.chars());
             if w > width && !cur.is_empty() {
                 lines.push(core::mem::take(&mut cur));
                 cur = String::from(word);

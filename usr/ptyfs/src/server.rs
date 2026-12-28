@@ -139,38 +139,48 @@ const INPUT_END: u16 = 0x100;
 /// this sum. Its writer holds it and offers it again, first, so a write that begins with
 /// those bytes is that offer. A ^D in it goes with the line mode that refused it: `gone`
 /// bytes were refused by one that has been left since. A writer that has dropped them
-/// sends others.
+/// sends others. One that takes its reader for deaf keeps the first `CUT` bytes and drops
+/// the rest, so a longer offer has the sum of those too.
 #[derive(Clone, Copy, Default)]
 struct Refused {
     len: usize,
     sum: u64,
+    cut_sum: u64,
     gone: usize,
 }
 
 impl Refused {
-    /// No writer of ours holds more (`ptyhold::typed::HELD_MAX`).
-    const MAX: usize = 4096;
+    /// `ptyhold::typed::HELD_MAX`, the console's `CONS_FEED_KEPT`.
+    const CUT: usize = 4096;
 
     fn new(bytes: &[u8], gone: usize) -> Refused {
-        let bytes = &bytes[..bytes.len().min(Refused::MAX)];
         if !bytes.contains(&CH_EOF) {
             return Refused::default();
         }
-        Refused { len: bytes.len(), sum: byte_sum(bytes), gone: gone.min(bytes.len()) }
+        let (front, rest) = bytes.split_at(bytes.len().min(Refused::CUT));
+        let cut_sum = byte_sum(SUM_START, front);
+        Refused { len: bytes.len(), sum: byte_sum(cut_sum, rest), cut_sum, gone: gone.min(bytes.len()) }
     }
 
     /// How much of `data`, at its front, a line mode refused that is over.
     fn gone_of(&self, data: &[u8]) -> usize {
-        match data.get(..self.len) {
-            Some(front) if self.gone != 0 && byte_sum(front) == self.sum => self.gone,
-            _ => 0,
+        let begins = |len: usize, sum| data.get(..len).is_some_and(|d| byte_sum(SUM_START, d) == sum);
+        if self.gone == 0 {
+            0
+        } else if begins(self.len, self.sum) {
+            self.gone
+        } else if self.len > Refused::CUT && begins(Refused::CUT, self.cut_sum) {
+            self.gone.min(Refused::CUT)
+        } else {
+            0
         }
     }
 }
 
 /// FNV-1a, to know a write again (`Refused`).
-fn byte_sum(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |sum, &b| (sum ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+const SUM_START: u64 = 0xcbf2_9ce4_8422_2325;
+fn byte_sum(sum: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(sum, |sum, &b| (sum ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
 }
 
 /// The cooked signal classes collected per master write, as a 3-bit SET
@@ -2731,6 +2741,44 @@ fn selftest_input_end(ptys: &mut Ptys, n: u32) -> Result<(), &'static str> {
     }
     if !typed(ptys, &[CH_EOF]) || read(ptys, 16).as_deref() != Some(&[CH_EOF][..]) {
         return Err("eof-raw-refused-is-gone");
+    }
+    // A long offer, with a ^D in the part that every writer keeps and one behind it, both
+    // refused by a line mode that ends. The writer offers all of it again, or it has cut it
+    // to what it keeps, or it has dropped it and sends as much that is new.
+    let mut long = alloc::vec![b'l'; Refused::CUT + 100];
+    long[0] = b'\n';
+    long[7] = CH_EOF;
+    long[Refused::CUT + 99] = CH_EOF;
+    let mut new = long.clone();
+    new[6] = b'n';
+    for (offer, keys, why) in [
+        (&long[..], 0, "eof-long-outlived-line-mode"),
+        (&long[..Refused::CUT], 0, "eof-cut-outlived-line-mode"),
+        (&new[..], 2, "eof-long-eats-a-key"),
+        (&new[..Refused::CUT], 1, "eof-cut-eats-a-key"),
+    ] {
+        if !typed(ptys, &fill) || !typed(ptys, b".") || ptys.ctl_apply(n, b"+icanon").is_err() {
+            return Err("eof-long-fill");
+        }
+        if ptys.master_write(n, &long) != 0 || ptys.ctl_apply(n, b"-icanon").is_err() {
+            return Err("eof-long-not-refused");
+        }
+        let (mut at, mut read_keys) = (0, 0);
+        loop {
+            // The full ring of dots first, then what is taken of the offer.
+            let got = match ptys.slave_read(n, &mut sink) {
+                RecvOutcome::Data(got) => got,
+                _ => return Err("eof-long-drain"),
+            };
+            read_keys += sink[..got].iter().filter(|&&b| b == CH_EOF).count();
+            if at == offer.len() {
+                break;
+            }
+            at += ptys.master_write(n, &offer[at..]);
+        }
+        if read_keys != keys {
+            return Err(why);
+        }
     }
     if ptys.ctl_apply(n, b"+icanon").is_err() {
         return Err("eof-held-restore");

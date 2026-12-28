@@ -835,8 +835,12 @@ struct AddrSpace *addrspace_clone(struct AddrSpace *src, bool exempt) {
 
 bool addrspace_charge_table(struct AddrSpace *as, bool exempt) {
     if (!addrspace_charge_pages(as, 1, exempt)) return false;
-    __atomic_add_fetch(&as->pgtable_pages, 1, __ATOMIC_RELAXED);
+    addrspace_table_from_stock(as);
     return true;
+}
+
+void addrspace_table_from_stock(struct AddrSpace *as) {
+    __atomic_add_fetch(&as->pgtable_pages, 1, __ATOMIC_RELAXED);
 }
 
 static u64 g_addrspace_overrefunds;
@@ -933,6 +937,11 @@ bool addrspace_charge_pages(struct AddrSpace *as, u32 npages, bool exempt) {
             return true;
         }
     }
+}
+
+bool addrspace_has_room(const struct AddrSpace *as, u32 npages, bool exempt) {
+    const u64 count = (u64)__atomic_load_n(&as->page_count, __ATOMIC_RELAXED) + npages;
+    return count <= (exempt ? 0xFFFFFFFFu : __atomic_load_n(&as->page_budget, __ATOMIC_RELAXED));
 }
 
 void addrspace_uncharge_pages(struct AddrSpace *as, u32 npages) {

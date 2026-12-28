@@ -105,6 +105,11 @@ incremented by all of them would be a multi-writer read-modify-write race, and
 the counter's consumers want a single-writer timebase at the original rate more
 than they want a total across CPUs.
 
+In a kernel with the test suite the handler also keeps, on CPU 0, the longest time
+between two of its ticks. `timer_longest_gap_ms_for_test` answers it, with the time since
+the last tick counted in, and begins again; the runner prints it
+([[sub-substrate-kernel-suite]]).
+
 **The one-shot.** An idle CPU does not need a periodic interrupt; it arms a
 single shot at the nearest thing it is waiting for and parks, so a genuinely
 idle CPU takes no timer interrupts at all. This closes a pathology in which the

@@ -200,6 +200,17 @@ kaua-term turns it on so `feed_until` yields the ordered seam stream: a
 `Scroll` carries the row leaving the top into the transcript, `AltEnter`/
 `AltLeave` carry the outgoing/restored buffer so the consumer flushes its
 pending diff against the right grid, `Bell` and `Osc` delimit Beacon zones.
+The buffer is a copy, as large as the screen. A consumer that is through with a boundary's cells hands
+them back (`give_back`), and the next boundary is handed out in the same memory. The cells of the rows that a
+byte scrolls off wait in one flat buffer, `gone`, and are copied into that memory one row at a time.
+
+**A `Room` is all of that, had before it is needed.** Under capture a terminal needs four screens (the two it has, `gone`, the
+spare one), their row flags, and a queue of boundaries. `Room::take(cells, rows)` asks for them with `try_reserve_exact` and is none
+if a part is refused; `in_room` makes a terminal in it, `move_to` moves one to a larger room. A resize within it asks for nothing:
+`resize_into` cuts each screen anew into the spare memory, which then changes places with it, and hands the rows that leave to
+its caller; `resize` queues them. `reflow` goes over the rows twice, first for the place of the cursor and then for the
+cells, and holds nothing between. 6,000 random runs gave the same boundaries, screens and flags as the version that
+allocated (2026-12-26). kaua-term lives in such a room ([[sub-kaua-term]]); aurora's console has none and keeps no spare screen.
 
 **The main screen's wrap flags, whichever screen shows (TC-1b).**
 `main_wrapped()` returns the main screen's soft-wrap flags on either screen:
@@ -322,8 +333,9 @@ than by a kernel check:
   cosmetic + session-scoped, and control bytes are rejected before a value is
   ever re-parsed.
 - **A glyph occupies exactly its columns** -- one for narrow, two for wide
-  (left marked `ATTR_WIDE`, right a pen-carrying blank), zero for combining;
-  the grid can never desync from the cursor.
+  (left marked `ATTR_WIDE`, right a pen-carrying blank), zero for combining
+  (`is_combining`, which Halcyon's layout asks too: there such a mark is laid over the
+  letter before it); the grid can never desync from the cursor.
 - **Capture-off is byte-identical to the pre-KT-1 machine** -- the property
   that lets the console renderer share the crate at zero behavioural cost.
 

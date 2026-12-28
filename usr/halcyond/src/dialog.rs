@@ -20,7 +20,7 @@ use alloc::vec::Vec;
 use cartoon::{Cartoon, Op};
 use libhalcyon::theme::Argb;
 
-use crate::layout::Sheet;
+use crate::layout::{run_width, Sheet};
 use crate::raster::GlyphSource;
 
 pub const MAX_W: i32 = 480;
@@ -215,7 +215,7 @@ fn wrap(gs: &mut GlyphSource, face: u8, px: f32, text: &str, width: i32) -> Vec<
                 c.push_str(word);
                 c
             };
-            let (_, w) = gs.shape_run(face, px, cand.chars());
+            let w = run_width(gs, face, px, cand.chars());
             if w > width && !cur.is_empty() {
                 lines.push(core::mem::take(&mut cur));
                 cur = String::from(word);
@@ -255,7 +255,7 @@ fn layout(d: &Dialog, w: u32, h: u32, sheet: &Sheet, gs: &mut GlyphSource) -> La
     let by = footer_top + sheet.ipx(FOOT_PAD_Y);
     let bh = sheet.ipx(BTN_H);
     for (i, b) in d.buttons.iter().enumerate().rev() {
-        let (_, lw) = gs.shape_run(sheet.face_medium, sheet.px(BTN_PX), b.label.chars());
+        let lw = run_width(gs, sheet.face_medium, sheet.px(BTN_PX), b.label.chars());
         let bw = lw + 2 * sheet.ipx(BTN_PAD_X);
         x -= bw;
         buttons.push((i, (x, by, bw, bh)));

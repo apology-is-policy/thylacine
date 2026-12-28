@@ -27,15 +27,15 @@ use halcyond::input::{
     FEED_PENDING_MAX, FEED_RETRY_MS,
 };
 use halcyond::layout::{
-    cursor_pos, layout_block, layout_pending, render_block, sheet_for, LaidBlock, LayoutCache,
+    cursor_pos, layout_block, layout_pending, paint_ground, paint_over, render_block, sheet_for, LaidBlock, LayoutCache,
     Sheet,
 };
 use halcyond::chrome::Described;
-use halcyond::menu::{build_menu, hit_run, obj_of, run_rect, runs_on_row, step_run, tile_menu, workspace_menu, Action, Menu};
+use halcyond::menu::{build_menu, hit_run, obj_of, run_line, run_rect, run_to_act, runs_on_row, step_run, tile_menu, under_run, workspace_menu, Action, Menu};
 use halcyond::rail::{hints_from_chords, reset_plan, RailModel};
 use crate::chromeset::ChromeAction;
 use halcyond::raster::GlyphSource;
-use halcyond::select::{FlatRow, Sel};
+use halcyond::select::{Rows, Sel};
 use halcyond::transcript::Transcript;
 use libthyla_rs::time::{monotonic_ns, sleep, Duration};
 use libthyla_rs::{
@@ -159,7 +159,8 @@ fn drain_console(
 fn run_mark(
     mode: Mode,
     sel: Option<&Sel>,
-    flat: &[FlatRow],
+    t: &Transcript,
+    flat: &Rows,
     bi: usize,
     laid: &LaidBlock,
 ) -> Option<(i32, i32, i32, i32)> {
@@ -167,12 +168,13 @@ fn run_mark(
         return None;
     }
     let s = sel?;
-    let obj = s.obj?;
-    let fr = flat.get(s.cursor)?;
+    let obj = s.run()?;
+    let fr = flat.get(t, s.cursor())?;
     if fr.block != bi {
         return None;
     }
-    run_rect(laid, fr.item, fr.row, obj)
+    let at = run_line(t, fr, obj);
+    run_rect(laid, at.item, at.row, obj)
 }
 
 /// H-3c: summon the verb menu for an obj at surface point (ax, ay) -- the
@@ -527,7 +529,7 @@ pub extern "C" fn rs_main() -> i64 {
     // Helix-modal selection (v0, row-wise): the flat row list + the
     // selection state live only while in Normal mode; new output while
     // selecting re-flattens + clamps (the transcript keeps moving).
-    let mut flat: Vec<halcyond::select::FlatRow> = Vec::new();
+    let mut flat = Rows::default();
     let mut flat_seq: u64 = u64::MAX;
     let mut sel: Option<halcyond::select::Sel> = None;
     let mut yank_buf: Vec<u8> = Vec::new();
@@ -794,7 +796,8 @@ pub extern "C" fn rs_main() -> i64 {
             // adjust scroll_up so it is visible BEFORE anchoring.
             if mode == Mode::Normal {
                 if let Some(s) = sel.as_ref() {
-                    if let Some(fr) = flat.get(s.cursor).copied() {
+                    if let Some(fr) = flat.get(&t, s.cursor()) {
+                        let fr = s.run().map_or(fr, |o| run_line(&t, fr, o));
                         let (rel, lh) = if fr.block == usize::MAX {
                             match laid_line_for(&open_laid, fr.item, fr.row) {
                                 Some((ly, lh)) => (open_rel + ly, lh),
@@ -837,13 +840,13 @@ pub extern "C" fn rs_main() -> i64 {
                 viewh - total + scroll_up
             };
 
-            // The selection band set, grouped for the emit pass.
-            let sel_rows: Vec<halcyond::select::FlatRow> = match (mode, sel.as_ref()) {
-                (Mode::Normal, Some(s)) => {
-                    let (lo, hi) = s.range();
-                    flat.iter().skip(lo).take(hi - lo + 1).copied().collect()
-                }
-                _ => Vec::new(),
+            // The selected rows, for the emit pass of the block they are in. With
+            // a run selected and no anchor, the line it is on, as a tile bands it.
+            let selected = |bi: usize| {
+                let (t, flat, s) = (&t, &flat, sel.as_ref().filter(|_| mode == Mode::Normal));
+                let run = s.filter(|s| !s.extends()).and_then(|s| s.run());
+                let rows = s.map(|s| s.range()).into_iter().flat_map(move |(lo, hi)| flat.within(t, lo, hi));
+                rows.filter(move |fr| fr.block == bi).map(move |fr| run.map_or(fr, |o| run_line(t, fr, o)))
             };
 
             let mut cart = cartoon::Cartoon::new();
@@ -860,9 +863,10 @@ pub extern "C" fn rs_main() -> i64 {
                     .unwrap_or(0);
                 frame.push((b.id, y, lh));
                 if y + lh >= 0 && y <= viewh {
-                    // Bands under the block's selected rows, then the text.
-                    for fr in sel_rows.iter().filter(|fr| fr.block == bi) {
-                        let laid = cache.get(b, widthi, &sheet, &mut gs);
+                    // Bands over the grounds of the block's selected rows, then the text.
+                    let laid = cache.get(b, widthi, &sheet, &mut gs);
+                    paint_ground(&mut cartoon::Canvas::list(&mut cart), laid, y, &gs);
+                    for fr in selected(bi) {
                         if let Some(line) = laid_line_for(laid, fr.item, fr.row) {
                             cart.ops.push(cartoon::Op::Rect {
                                 x: 0,
@@ -873,9 +877,8 @@ pub extern "C" fn rs_main() -> i64 {
                             });
                         }
                     }
-                    let laid = cache.get(b, widthi, &sheet, &mut gs);
-                    render_block(&mut cart, laid, y, &mut gs);
-                    if let Some(r) = run_mark(mode, sel.as_ref(), &flat, bi, laid) {
+                    paint_over(&mut cartoon::Canvas::list(&mut cart), laid, y, &mut gs);
+                    if let Some(r) = run_mark(mode, sel.as_ref(), &t, &flat, bi, laid) {
                         cart.ops.push(cartoon::Op::Rect {
                             x: r.0,
                             y: y + r.1 + r.3 - sheet.mark_w,
@@ -889,7 +892,8 @@ pub extern "C" fn rs_main() -> i64 {
             }
             frame.push((u64::MAX, y, open_h));
             if y + open_h >= 0 && y <= viewh {
-                for fr in sel_rows.iter().filter(|fr| fr.block == usize::MAX) {
+                paint_ground(&mut cartoon::Canvas::list(&mut cart), &open_laid, y, &gs);
+                for fr in selected(usize::MAX) {
                     if let Some(line) = laid_line_for(&open_laid, fr.item, fr.row) {
                         cart.ops.push(cartoon::Op::Rect {
                             x: 0,
@@ -900,8 +904,8 @@ pub extern "C" fn rs_main() -> i64 {
                         });
                     }
                 }
-                render_block(&mut cart, &open_laid, y, &mut gs);
-                if let Some(r) = run_mark(mode, sel.as_ref(), &flat, usize::MAX, &open_laid) {
+                paint_over(&mut cartoon::Canvas::list(&mut cart), &open_laid, y, &mut gs);
+                if let Some(r) = run_mark(mode, sel.as_ref(), &t, &flat, usize::MAX, &open_laid) {
                     cart.ops.push(cartoon::Op::Rect {
                         x: r.0,
                         y: y + r.1 + r.3 - sheet.mark_w,
@@ -1555,13 +1559,13 @@ pub extern "C" fn rs_main() -> i64 {
                                 }
                                 NormalAct::Top => {
                                     if let Some(s) = sel.as_mut() {
-                                        s.cursor = 0;
+                                        s.go(0);
                                     }
                                     dirty = true;
                                 }
                                 NormalAct::Bottom => {
                                     if let Some(s) = sel.as_mut() {
-                                        s.cursor = flat.len().saturating_sub(1);
+                                        s.go(flat.len().saturating_sub(1));
                                     }
                                     dirty = true;
                                 }
@@ -1579,7 +1583,7 @@ pub extern "C" fn rs_main() -> i64 {
                                         say!("halcyond: yanked {} bytes", yank_buf.len());
                                     }
                                     if let Some(s) = sel.as_mut() {
-                                        s.anchor = None;
+                                        s.collapse();
                                     }
                                     dirty = true;
                                 }
@@ -1602,7 +1606,7 @@ pub extern "C" fn rs_main() -> i64 {
                                 }
                                 NormalAct::Collapse => {
                                     if let Some(s) = sel.as_mut() {
-                                        s.anchor = None;
+                                        s.collapse();
                                     }
                                     dirty = true;
                                 }
@@ -1618,11 +1622,10 @@ pub extern "C" fn rs_main() -> i64 {
                                     let fwd = act == NormalAct::NextRun;
                                     if let Some(s) = sel.as_mut() {
                                         if let Some((row, obj)) =
-                                            step_run(&t, &flat, s.cursor, s.obj, fwd)
+                                            step_run(&t, &flat, s.cursor(), s.run(), fwd)
                                         {
-                                            s.cursor = row;
-                                            s.anchor = None;
-                                            s.obj = Some(obj);
+                                            s.pick(row, obj);
+                                            s.collapse();
                                         }
                                     }
                                     dirty = true;
@@ -1635,9 +1638,10 @@ pub extern "C" fn rs_main() -> i64 {
                                     #[cfg(feature = "test-mode")]
                                     {
                                         let at = sel.as_ref().and_then(|s| {
-                                            flat.get(s.cursor).map(|fr| (*fr, s.obj))
+                                            flat.get(&t, s.cursor()).map(|fr| (fr, s.run()))
                                         });
                                         if let Some((fr, Some(obj))) = at {
+                                            let fr = run_line(&t, fr, obj);
                                             let key = if fr.block == usize::MAX {
                                                 Some(u64::MAX)
                                             } else {
@@ -1682,29 +1686,34 @@ pub extern "C" fn rs_main() -> i64 {
                                     }
                                 }
                                 NormalAct::Act if e.value == 1 => {
-                                    // H-3c: the verb menu for the selected
-                                    // run (the row's first when none is),
-                                    // anchored under the run as the last
-                                    // frame laid it.
+                                    // H-3c: the verb menu for the run that
+                                    // `run_to_act` names, anchored under it
+                                    // as the last frame laid it.
                                     let at = sel
                                         .as_ref()
-                                        .and_then(|s| flat.get(s.cursor).map(|fr| (*fr, s.obj)));
-                                    if let Some((fr, cur)) = at {
-                                        let obj = cur
-                                            .or_else(|| runs_on_row(&t, fr).first().map(|r| r.obj));
+                                        .and_then(|s| flat.get(&t, s.cursor()).map(|fr| (fr, s)));
+                                    if let Some((fr, s)) = at {
+                                        let to_act = run_to_act(&t, fr, s, || runs_on_row(&t, fr));
                                         // Nothing to act on is said in test
                                         // builds: a silent no-op is not a
                                         // diagnosable outcome on a lever run.
                                         #[cfg(feature = "test-mode")]
-                                        if obj.is_none() {
+                                        if to_act.is_none() {
                                             say!("halcyond: act: no obj run on row {}/{} (block {} item {})",
-                                                 sel.as_ref().map_or(0, |s| s.cursor), flat.len(), fr.block, fr.item);
+                                                 sel.as_ref().map_or(0, |s| s.cursor()), flat.len(), fr.block, fr.item);
                                         }
-                                        if let Some(obj) = obj {
+                                        if let Some((obj, _)) = to_act {
                                             if let Some(s) = sel.as_mut() {
-                                                s.obj = Some(obj);
+                                                s.pick(s.cursor(), obj);
                                             }
                                             dirty = true;
+                                        }
+                                        #[cfg(feature = "test-mode")]
+                                        if let Some((obj, false)) = to_act {
+                                            say!("halcyond: act: selects obj {}", obj);
+                                        }
+                                        if let Some((obj, true)) = to_act {
+                                            let fr = run_line(&t, fr, obj);
                                             let key = if fr.block == usize::MAX {
                                                 Some(u64::MAX)
                                             } else {
@@ -1741,7 +1750,7 @@ pub extern "C" fn rs_main() -> i64 {
                                                         &mut menus,
                                                         model,
                                                         rx,
-                                                        by + ry + rh,
+                                                        under_run(by + ry, rh, h as i32),
                                                         (rx, by + ry, rw, rh),
                                                         &sheet,
                                                         &mut gs,
@@ -1781,7 +1790,7 @@ pub extern "C" fn rs_main() -> i64 {
                             );
                             mode = Mode::Normal;
                             flat_seq = t.seq;
-                            flat = halcyond::select::flatten(&t);
+                            flat = Rows::of(&t, 0);
                             sel = Some(halcyond::select::Sel::at_end(
                                 flat.len(),
                                 halcyond::select::Stamp::of(&t, &flat),
@@ -1960,7 +1969,7 @@ fn serve_places(
     place_cap: u64,
     mode: Mode,
     t: &mut Transcript,
-    flat: &mut Vec<FlatRow>,
+    flat: &mut Rows,
     flat_seq: &mut u64,
     sel: &mut Option<Sel>,
     placed_quiet: &mut halcyond::paneroute::Quiet,

@@ -379,8 +379,10 @@ came up from the card, and the ladder ran with its root there.
 **A machine without a network device** has no netd, no `/net`, and goes on. Of the ladder's rungs the ones that need `/net` stand inside its mount;
 `/go-net` stands behind it and is fatal, so such a machine did not start. It is left out now where warden's ready line names no netd
 (`netd_kept`), under a state of its own, `net=NO-NETD`: there is no such device, or its driver never came up, and joey cannot tell which. Where netd
-was there and is gone, the rung runs and ends the start, as before. The V-1b container and that of the git-https rung, where it is baked, are granted `/net` and stay out with it. The suite's guest has a device, so `tools/check-arc-gates.sh` fails on that
-state and names the reason (its cases GS), and `tools/test.sh` and `lc_login` of the scenarios fail on joey's line `/srv/net absent`, which every build
+was there and is gone, the rung runs and ends the start, as before. The container of the git-https rung, where it is baked, is granted `/net` and stays out with it. The V-1b container's place takes its twin,
+`/vivarium/pheno-offline`: no grant, and the same probe as `linux-offline`, which leaves out the legs that need a socket and wants `socket()` to
+fail (L377). A guest with a network runs the twin in `viv-run.exp` alone, from a copy in the user's home: in the pool its report file is SYSTEM's and 0644. The suite's guest has a device, so `tools/check-arc-gates.sh` fails on that
+state and names the reason (its cases GS), and `tools/test.sh` and every wait of the scenarios (`lc_never`) fail on joey's line `/srv/net absent`, which every build
 shape prints.
 
 What goes where is found out on the two bare trees, before the pivot and before the first mount: a walk
@@ -857,7 +859,7 @@ event-driven; no timing constant appears in this path.
 ## Caveats
 
 - **The V-1b phenotype leg reports through a file, and joey prints what it
-  holds.** joey stamps `/vivarium/pheno/rootfs/pheno-scratch` with `??` before
+  holds.** joey stamps `/vivarium/pheno/rootfs/pheno-scratch` (the twin's own, where that one runs) with `??` before
   it runs the container (the pool is PRESERVEd, so a stale `OK` would pass a
   broken run), waits for it, and reads the report back from outside: `OK`
   passes, anything else is printed as the failure's marker. The buffer was 8

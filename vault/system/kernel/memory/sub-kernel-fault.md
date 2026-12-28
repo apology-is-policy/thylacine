@@ -625,8 +625,10 @@ the payer one page while it sleeps, under a three-page window: it lands),
 
 ### Shared anonymous memory: the payer pays the mint, a sharer pays its leaf (2026-11-14; operator votes 117 + 119)
 
-A waterhole has no arm: its leaves are all there from the map to the unmap
-([[sub-kernel-waterhole]]), so the peer probe answers whatever the prot admits.
+An eager block, a device's window, a DMA buffer, host memory and a waterhole share one arm, which asks
+`burrow_pages_there` ([[sub-kernel-burrow]]) for the page and its attribute. Their leaves are there from the map on
+(`burrow_fill`), so the peer probe answers whatever the prot admits, and what reaches the arm is a page that exec mapped
+or a leaf that a protect or an unmap took out.
 
 The `BURROW_TYPE_ANON_SHARED` arm is demand-zero like lazy-anonymous and runs
 entirely under the held `as->lock` (no slow path), with three differences.
@@ -725,6 +727,15 @@ there. `protect.file_pagein_racing_protect_bails_{single,cluster}` interpose
 the protect from inside the stub `dev->read` (the same stand-in the #190
 geometry-shift pair uses) and assert no PTE, the slot resident, and a raise
 back to R resolving with no second read.
+
+## A touch whose page is paid for (2026-12-26, S29-518)
+
+The arms are `demand_vma_locked(p, vma, fi, freq, stock)`; `demand_page_locked` looks the mapping up and calls it with no
+stock. A commit ([[sub-kernel-burrow]]) calls it through `userland_put_in(p, vma, vaddr, stock)`, as a
+write to that page. The three places that take a page for the space then take it from the stock: the page of a
+demand-zero touch or the copy of a shared one (`touch_page_new`), a node of the map, a page
+table. A page that a sibling made unnecessary goes back with `touch_page_back`, and must still be zero. A page
+taken from a stock is charged nowhere, for it has its charges already.
 
 ## Error paths
 

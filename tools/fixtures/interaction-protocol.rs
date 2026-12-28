@@ -115,7 +115,7 @@ mod application_protocol_tests {
                 &mut Vec::new(),
                 &self.routes,
                 Budget {
-                    max_pixels: 64,
+                    limits: ImageLimits { new: 64, kept: 64 },
                     others_reserved: 0,
                     residual_bytes: 512,
                     completion_slots: 2,

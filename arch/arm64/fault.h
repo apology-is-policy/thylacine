@@ -159,6 +159,13 @@ enum fault_result arch_fault_handle(const struct fault_info *fi);
 
 struct Proc;
 struct page;
+struct Vma;
+struct user_stock;
+
+// Put the page at `vaddr` of `vma` in, as a write of the program's would, with whatever
+// that takes from `stock` (burrow_commit). `vma` is plain lazy memory that may be written,
+// and the caller holds p->as->lock. False: the stock is short, and nothing was put in.
+bool userland_put_in(struct Proc *p, struct Vma *vma, u64 vaddr, struct user_stock *stock);
 
 enum fault_result userland_demand_page(struct Proc *p,
                                        const struct fault_info *fi);

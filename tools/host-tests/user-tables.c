@@ -33,6 +33,7 @@ void spoor_keep(struct Spoor *c)   { (void)c; FAIL("spoor_keep was called"); }
 void spoor_unkeep(struct Spoor *c) { (void)c; FAIL("spoor_unkeep was called"); }
 static bool g_offered;
 static void look_at_records(void) { g_offered = true; }
+static bool unmap_waits(const struct Rendez *r) { (void)r; return false; }
 
 #define TOP     (1ull << 47)
 #define GIB     (1ull << 30)
@@ -308,7 +309,7 @@ static void some_installs(void) {
     } else {
         for (u32 i = 0; i < n && va < TOP; i++, va += stride)
             put(va, rnd(8) ? mmu_install_user_pte(g_as, false, va, 0x1000, VMA_PROT_READ, false)
-                           : mmu_replace_user_pte_attr(g_as, false, va, 0x1000, VMA_PROT_READ, MAIR_IDX_NORMAL_WB));
+                           : mmu_replace_user_pte_attr(g_as, NULL, false, va, 0x1000, VMA_PROT_READ, MAIR_IDX_NORMAL_WB));
     }
     g_fail_pages = 0;
 }
@@ -498,7 +499,7 @@ static void holds(u32 gibs, int kind, bool between_them, bool fork) {
         if (kind == RING && burrow_share_into(g_p, server, last, VMA_PROT_RW) != 0) FAIL("the fixture's lent page");
         if (kind != HOLE) spin_unlock(&g_as->lock);
         else if (burrow_map_waterhole(g_p, server, last, PAGE_SIZE, VMA_PROT_READ, 0) != 0 ||
-                 burrow_fill_waterhole(g_p, server, last, PAGE_SIZE) != 0) FAIL("the fixture's waterhole");
+                 burrow_fill(g_p, server, last, PAGE_SIZE) != 0) FAIL("the fixture's waterhole");
         if (kind == OWN) map(burrow_create_anon_shared(PAGE_SIZE, g_as, true), last, PAGE_SIZE);
         if (kind != HOLE && mmu_install_user_pte(g_as, true, last, page_to_pa(page), VMA_PROT_READ, false) != 0) FAIL("the fixture's leaf");
         if (between_them && fork) map_between(at);

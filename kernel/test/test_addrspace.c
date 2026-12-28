@@ -425,8 +425,10 @@ void test_addrspace_overrefund_is_counted(void) {
 #define BK_CLOCK 0x50000000ull
 #define BK_GUEST 0x60000000ull
 
+// What `as` pays for, its page tables apart: they come and go with the leaves.
 static u32 bk_count(struct AddrSpace *as) {
-    return as ? __atomic_load_n(&as->page_count, __ATOMIC_ACQUIRE) : 0;
+    return as ? __atomic_load_n(&as->page_count, __ATOMIC_ACQUIRE) -
+                __atomic_load_n(&as->pgtable_pages, __ATOMIC_ACQUIRE) : 0;
 }
 
 // What `as` is given back when it detaches `pages` pages at `va`.

@@ -409,12 +409,12 @@ fn paint(o: &mut Open, sheet: &Sheet, gs: &mut GlyphSource) {
     if w == 0 || h == 0 {
         return;
     }
-    let cart = match &o.model {
+    let cart = gs.whole(|gs| match &o.model {
         Model::Verbs(m) => menu_list(m, w, h, sheet, gs),
         Model::Picker(p) => picker::picker_list(p, w, h, sheet, gs),
         Model::Dialog(d) => dialog::dialog_list(d, w, h, sheet, gs),
         Model::Help(hp) => help::help_list(hp, w, h, sheet, gs),
-    };
+    });
     let px = o.surf.pixels();
     cartoon::execute(
         &cart,

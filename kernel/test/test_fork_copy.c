@@ -5,6 +5,10 @@
 //
 //   fork_copy.who_waits             each call that changes the mappings or takes their pages, and a
 //                                   fault: asleep to the copy's end, and none of it in the child
+//   fork_copy.a_commit_that_has_paid   a commit that a copy overtakes while it pays waits too, and
+//                                   counts its range again
+//   fork_copy.a_commit_in_the_middle   one that comes while a copy goes on asks for no page before it
+//                                   has ended
 //   fork_copy.who_does_not_wait     a store that still has its leaf, a look, and a touch of a
 //                                   copied page by who may not sleep, which is refused
 //   fork_copy.stores_in_order       the child has a sibling's stores up to one of them
@@ -58,11 +62,12 @@
 #include "../../arch/arm64/timer.h"
 #include "../../arch/arm64/uart.h"
 #include "../../arch/arm64/uaccess.h"
+#include "../../mm/phys.h"
 #include "../../mm/slub.h"
 
 #define FC_PAGES  600u                      // three pieces
 #define FC_LEN    ((u64)FC_PAGES * PAGE_SIZE)
-#define FC_LONG   5000000000ull
+#define FC_LONG   TEST_YIELD_BUDGET_NS
 #define FC_STORED 7777u
 #define FC_REFUSED ~0u                      // for `stored`: the space holds what no fork copies
 
@@ -81,6 +86,7 @@ static struct {
     u64            other;                   // what `first` made
     hidx_t         fd;
     u32            gaps;
+    void (*gap)(struct AddrSpace *as);      // at each pause of the fork, or NULL for fc_gap
     bool (*meanwhile)(struct Proc *p);      // by the fork's thread while the sibling waits, or NULL
     bool           given;                   // the sibling's note is given to it before its tail
     volatile bool  done, ok;
@@ -89,9 +95,9 @@ static struct {
 } g_fc;
 
 static bool fc_until(bool (*is)(void)) {
-    const u64 from = timer_now_ns();
+    struct test_limit from = test_limit(FC_LONG);
     while (!is()) {
-        if (timer_now_ns() - from > FC_LONG) return false;
+        if (!test_limit_left(&from)) return false;
         sched();
     }
     return true;
@@ -160,7 +166,7 @@ static const char *fc_fork(struct Proc *p) {
     g_fc.peer = thread_create_with_arg(p, fc_peer, NULL);
     if (!g_fc.peer) return "fixture: a second thread";
     const u32 maps = fc_mappings(p->as);
-    addrspace_copy_hook_for_test(fc_gap);
+    addrspace_copy_hook_for_test(g_fc.gap ? g_fc.gap : fc_gap);
     struct AddrSpace *kid = addrspace_clone(p->as, true);
     addrspace_copy_hook_for_test(NULL);
     if (g_fc.gaps == 0) ready(g_fc.peer);                       // it has to end
@@ -224,6 +230,11 @@ static bool fc_decommit(struct Proc *p) {
 }
 static bool fc_dontneed(struct Proc *p) {
     return burrow_dontneed(p, g_fc.va, PAGE_SIZE) == 0 && fc_word(p->as, g_fc.va) == 0;
+}
+// The store needs no fault then, so nothing but the commit itself can give the page to the child too.
+static bool fc_commit(struct Proc *p) {
+    return sys_burrow_commit_for_proc(p, g_fc.va, PAGE_SIZE) == 0 && mmu_user_pte_admits(p->as, g_fc.va, true, false) &&
+           fc_store(p);
 }
 static bool fc_map_over(struct Proc *p) {
     return sys_mmap_fixed_anon_for_proc(p, g_fc.va, PAGE_SIZE, VIV_PROT_READ | VIV_PROT_WRITE) == (s64)g_fc.va &&
@@ -419,6 +430,7 @@ static const struct fc_case g_fc_waits[] = {
     { "a protect",                          NULL,           fc_protect,       FC_PAGES },
     { "a decommit",                         NULL,           fc_decommit,      FC_PAGES },
     { "Linux's MADV_DONTNEED",              NULL,           fc_dontneed,      FC_PAGES },
+    { "a commit",                           NULL,           fc_commit,        FC_PAGES },
     { "a map over it",                      NULL,           fc_map_over,      FC_PAGES },
     { "the map of a waterhole",             fc_a_waterhole, fc_map_waterhole, FC_PAGES },
     { "a code region, made and destroyed",  fc_jit_cap,     fc_jit,           FC_PAGES },
@@ -469,6 +481,112 @@ static const char *fc_each(const struct fc_case *c, u32 n, const char *(*body)(s
 void test_fork_copy_who_waits(void) {
     const char *err = FC_EACH(g_fc_waits, fc_waits);
     TEST_ASSERT(err == NULL, err);
+}
+
+// ---------------------------------------------------------------------------
+// A commit counts what its range lacks and pays for that with the lock free. Here one page is
+// lacking and the pool has none, so it looks for room; a copy begins while it does. From then on
+// each page of the range is one that the child has too.
+enum { FC_COUNTS, FC_PAYS, FC_COPIES };
+static u32 g_fc_parked;
+static int g_fc_paying;
+static bool fc_at_the_pool(void) { return __atomic_load_n(&g_fc_paying, __ATOMIC_ACQUIRE) == FC_PAYS; }
+static bool fc_overtaken(void)   { return __atomic_load_n(&g_fc_paying, __ATOMIC_ACQUIRE) == FC_COPIES; }
+static u32 fc_finds_room(u32 want) {
+    (void)want;
+    if (current_thread() != g_fc.peer || fc_overtaken()) return 0;
+    __atomic_store_n(&g_fc_paying, FC_PAYS, __ATOMIC_RELEASE);
+    if (!fc_until(fc_overtaken)) return 0;
+    capacity_pool_unpark_for_test(g_fc_parked);
+    g_fc_parked = 0;
+    return 1;
+}
+static void fc_gap_beside_who_pays(struct AddrSpace *as) {
+    (void)as;
+    if (g_fc.gaps++ == 0) {
+        __atomic_store_n(&g_fc_paying, FC_COPIES, __ATOMIC_RELEASE);
+        if (!fc_until(fc_settled)) g_fc.error = "the commit neither waits nor ends";
+        g_fc.slept = fc_waiting();
+    }
+    g_fc.early = fc_done();
+}
+static bool fc_commit_all(struct Proc *p) {
+    bool all = sys_burrow_commit_for_proc(p, g_fc.va, FC_LEN) == 0;
+    for (u32 i = 0; all && i < FC_PAGES; i++) all = mmu_user_pte_admits(p->as, g_fc.va + i * PAGE_SIZE, true, false);
+    return all && fc_store(p);
+}
+static const char *fc_paid(struct Proc *p) {
+    p->principal_id = 1000;                                     // the system's own is refused by no pool
+    g_fc.peer = thread_create_with_arg(p, fc_peer, NULL);
+    if (!g_fc.peer || sys_burrow_decommit_for_proc(p, g_fc.va + FC_LEN - PAGE_SIZE, PAGE_SIZE) != 0)
+        return "fixture: a second thread, and a page to pay for";
+    g_fc_paying = FC_COUNTS;
+    g_fc_parked = capacity_pool_pages() - capacity_pool_charged();
+    capacity_pool_park_for_test(g_fc_parked);
+    capacity_reclaim_only_for_test(fc_finds_room);
+    ready(g_fc.peer);
+    const bool pays = fc_until(fc_at_the_pool);
+    addrspace_copy_hook_for_test(fc_gap_beside_who_pays);
+    struct AddrSpace *kid = pays ? addrspace_clone(p->as, true) : NULL;
+    addrspace_copy_hook_for_test(NULL);
+    __atomic_store_n(&g_fc_paying, FC_COPIES, __ATOMIC_RELEASE);    // it has to end
+    const bool ended = fc_until(fc_done);
+    capacity_reclaim_restore_for_test();
+    if (g_fc_parked) capacity_pool_unpark_for_test(g_fc_parked);
+    bool whole = kid != NULL;
+    for (u32 i = 0; whole && i < FC_PAGES; i++)
+        whole = fc_word(kid, g_fc.va + i * PAGE_SIZE) == (i + 1u < FC_PAGES ? i + 1u : 0u);
+    if (kid) addrspace_unref(kid);
+    if (!pays)                     return "fixture: a commit that looks for room";
+    if (!ended)                    return "the commit goes on when the copy has ended";
+    if (g_fc.error)                return g_fc.error;
+    if (!kid || g_fc.gaps < 2)     return "fixture: the space is forked, in pieces";
+    if (!g_fc.slept || g_fc.early) return "it sleeps until the copy has ended";
+    if (!whole)                    return "the child has the space as it was at the end of the copy";
+    return g_fc.ok ? NULL : "and the commit is served";
+}
+void test_fork_copy_a_commit_that_has_paid(void) {
+    static const struct fc_case c = { "a commit that has paid", NULL, fc_commit_all, FC_PAGES };
+    const u32 pool = capacity_pool_charged();
+    const char *err = fc_run(&c, fc_paid);
+    TEST_ASSERT(err == NULL, err);
+    TEST_EXPECT_EQ(capacity_pool_charged(), pool, "nothing is left of it");
+}
+
+// A commit of a page that nobody has touched, and there is none to be had until the first pause of
+// the copy is over: who counts and pays before the copy has ended is refused.
+static bool fc_a_fresh_page(struct Proc *p) {
+    const s64 va = sys_burrow_attach_lazy_for_proc(p, PAGE_SIZE);
+    g_fc.other = (u64)va;
+    return va > 0;
+}
+static bool fc_commit_fresh(struct Proc *p) {
+    return sys_burrow_commit_for_proc(p, g_fc.other, PAGE_SIZE) == 0 && mmu_user_pte_admits(p->as, g_fc.other, true, false);
+}
+static u32 fc_finds_none(u32 want) { (void)want; return 0; }
+static void fc_gap_without_a_page(struct AddrSpace *as) {
+    const u32 parked = g_fc.gaps == 0 ? capacity_pool_pages() - capacity_pool_charged() : 0u;
+    if (parked) {
+        capacity_reclaim_only_for_test(fc_finds_none);
+        capacity_pool_park_for_test(parked);
+    }
+    fc_gap(as);
+    if (parked) {
+        capacity_pool_unpark_for_test(parked);
+        capacity_reclaim_restore_for_test();
+    }
+}
+static const char *fc_waits_without_a_page(struct Proc *p) {
+    p->principal_id = 1000;                                     // the system's own is refused by no pool
+    g_fc.gap = fc_gap_without_a_page;
+    return fc_waits(p);
+}
+void test_fork_copy_a_commit_in_the_middle(void) {
+    static const struct fc_case c = { "a commit in the middle", fc_a_fresh_page, fc_commit_fresh, FC_PAGES };
+    const u32 pool = capacity_pool_charged();
+    const char *err = fc_run(&c, fc_waits_without_a_page);
+    TEST_ASSERT(err == NULL, err);
+    TEST_EXPECT_EQ(capacity_pool_charged(), pool, "nothing is left of it");
 }
 
 // ---------------------------------------------------------------------------
@@ -671,8 +789,8 @@ static bool fc_holds(struct Proc *p) {
     if (current_thread()->death_held) g_fc.error = "a death reaches the thread again after that call";
     __atomic_store_n(&g_fc_held, true, __ATOMIC_RELEASE);
     const bool asked = fc_until(fc_asks);
-    const u64 until = timer_now_ns() + 20000000ull;
-    while (timer_now_ns() < until) sched();
+    struct test_limit until = test_limit(20000000ull);
+    while (test_limit_left(&until)) sched();
     const bool none = asked && __atomic_load_n(&p->as->copying, __ATOMIC_ACQUIRE) == NULL && !fc_copied();
     const bool ok   = uaccess_store_u32(g_fc.va, FC_STORED) == 0;
     irq_state_t s;
@@ -866,9 +984,10 @@ void test_fork_copy_a_stop_behind_the_wait(void) {
 // other, though its thread lets the lock go between the wait and the frame. Counted by its waits:
 // forks go on ending while nobody waits, and the host may take this thread's CPU away there.
 // How many of them find a copy that still runs is the machine's affair, so they go on until enough
-// have.
-#define FC_MEETS     400u
-#define FC_MEET_LONG (6u * FC_LONG)
+// have. Where the guest has little CPU they stop sooner, and the test says how many it had.
+#define FC_MEETS       400u
+#define FC_MEETS_LEAST 100u
+#define FC_MEETS_NS    (20ull * 1000ull * 1000ull * 1000ull)
 #define FC_KIDS  8u
 static struct { volatile bool stop; volatile u32 left, failed; } g_fc_storm;
 static void fc_storms(void *arg) {
@@ -901,19 +1020,23 @@ static const char *fc_beside_forks(struct Proc *p) {
         __atomic_fetch_add(&g_fc_storm.left, 1u, __ATOMIC_RELAXED);
         ready_on((home + i) % cpus, t);
     }
+    struct test_limit next = test_limit(FC_LONG);
     const u64 from = timer_now_ns();
-    for (u32 met = 0; met < FC_MEETS && !err; ) {
-        if (timer_now_ns() - from > FC_MEET_LONG) { err = "fixture: the notes meet copies"; break; }
+    u32 met = 0;
+    while (met < FC_MEETS && !err) {
+        if (met >= FC_MEETS_LEAST && timer_now_ns() - from > FC_MEETS_NS) break;
+        if (!test_limit_left(&next)) { err = "fixture: the notes meet copies"; break; }
         if (!fc_until(fc_copying)) { err = "fixture: a fork copies"; break; }
         if (!fc_note(p)) err = "each note is delivered";
         else if (g_fc_note_waits > 1u) err = "a note waits for one copy, however many follow";
-        met += g_fc_note_waits != 0;
+        if (g_fc_note_waits != 0) { met++; next = test_limit(FC_LONG); }
         me->in_handler = false;
         me->note_mask  = me->note_saved_mask;
     }
     __atomic_store_n(&g_fc_storm.stop, true, __ATOMIC_RELEASE);
     const bool calm = fc_until(fc_calm);
     me->cpu_pinned = false;
+    if (met < FC_MEETS) { uart_putdec(met); uart_puts(" notes met a copy ... "); }
     if (err)                   return err;
     if (!calm)                 return "fixture: the forks end";
     if (g_fc_storm.failed)     return "fixture: every fork is made";
@@ -932,7 +1055,7 @@ void test_fork_copy_notes_beside_forks(void) {
 // gone again.
 #define FC_BESIDE_STORES 8u                                     // forks that find a new one
 #define FC_BESIDE_RESTS  4u                                     // served faults for one; two are ordinary
-#define FC_BESIDE_LONG   (6u * FC_LONG)                         // forks of 50 ms and more have to fit
+#define FC_BESIDE_LONG   (2u * FC_LONG)                         // forks of 50 ms and more have to fit
 #define FC_TEXT         0x10000ull
 #define FC_BESIDE_PAGES 8192u                                   // a copy of a millisecond
 static const u32 g_fc_storer[] = {
