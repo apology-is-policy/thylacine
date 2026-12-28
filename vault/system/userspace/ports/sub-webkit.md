@@ -13,12 +13,28 @@ code:
   - usr/ports/webkit/patches/0006-thylacine-jsc-wasm-b2e3.patch
   - usr/ports/webkit/patches/0007-thylacine-wtf-hypha-b4.patch
   - usr/ports/webkit/patches/0008-thylacine-webkit-ipc-b4.patch
+  - usr/ports/webkit/patches/0009-thylacine-port-options-b5.patch
+  - usr/ports/webkit/patches/0010-thylacine-port-webcore-b5.patch
+  - usr/ports/webkit/patches/0011-thylacine-port-webkit-b5.patch
+  - usr/ports/webkit/patches/0012-thylacine-pagepaint-b5.patch
+  - usr/ports/webkit/patches/0013-thylacine-confined-pages-b6.patch
+  - usr/ports/webkit/patches/0014-thylacine-window-b6.patch
+  - usr/ports/webkit/patches/0015-thylacine-tabs-b6.patch
   - cmake/Toolchain-aarch64-pouch-cxx.cmake
   - cmake/Platform/Thylacine.cmake
   - usr/ports/webkit/sunspider-run.js
   - usr/lib/thylajit/thyla_jit_thunk.h
   - usr/pouch-hello/pouch-hello-jitthunk.c
   - tools/interactive/ls-jsc.exp
+  - tools/interactive/ls-webkit.exp
+  - tools/interactive/page-look.py
+  - usr/ports/webkit/nogl/mknogl.py
+  - usr/ports/webkit/tests/page.html
+  - usr/ports/webkit/tests/eats.html
+  - usr/ports/webkit/tests/loop.html
+  - usr/ports/webkit/tests/reach.html
+  - usr/ports/webkit/tests/keep.html
+  - usr/ports/webkit/tests/files.html
   - tools/check-webkit-numbers.py
   - tools/webkit-ipc.py
   - tools/webkit-ipc/hypha-linux.cpp
@@ -33,14 +49,16 @@ hazards: []
 abis: []
 design: [docs/BROWSER-DESIGN.md, docs/BROWSER-IPC-DESIGN.md]
 created: 2026-09-21
-updated: 2026-12-25
+updated: 2026-12-28
 ---
 ## Purpose
 
 The WebKit port for Boosty, the Thylacine web browser
 ([[dec-2026-09-21-browser-engine-order]]: WebKit first, then Servo). It is
-still ONE thing: JavaScriptCore alone (`PORT=JSCOnly`), static, built against
-Pouch + libc++ + a cross-built ICU, proven to run on the device. B-0 ran it
+two programs from one source: `jsc`, JavaScriptCore alone (`PORT=JSCOnly`), and
+`pagepaint`, WebCore and WebKit2 (`PORT=Thylacine`, B-5), which paints a page
+without a display. Both are static, built against Pouch, libc++ and a cross-built
+ICU; the engine adds the browser's libraries. B-0 ran `jsc`
 with every JIT tier off to measure what a real engine asks of the platform
 before any kernel work was designed — the findings list in
 `docs/browser-status.md` is its product as much as the binary is. Since B-2c
@@ -51,13 +69,13 @@ tier upstream builds, each held off at run time until its own chunk opened it
 ([[dec-2026-10-08-jsc-tiers-run-time]]).
 
 Since B-4 the series also carries the first part of the engine above it: how WebKit's
-processes talk (patches 0007 and 0008). `jsc` contains 0007. Nothing builds 0008 until
-WebCore is here (B-5).
+processes talk (patches 0007 and 0008). `jsc` contains 0007, `pagepaint` both.
 
 The source is NOT vendored. WebKit is about 13 GB; it lives in a sparse,
 partial clone beside the other forks (`~/projects/webkit-thylacine`, branch
-`thylacine`), pinned to `webkitgtk-2.54.0` =
-`5220e80b97a253c60ed899361654142ab5021998`. This directory carries the patch
+`thylacine`), pinned to `webkitgtk-2.54.6` =
+`57bd049a46a7b7259b5c6af5acc9d4ac8322b752`, a release
+of upstream's stable line `webkitglib/2.54`. This directory carries the patch
 series; `tools/forage.sh webkit` gathers the source and the ICU tarball, and
 `CHUNK_WEBKIT=y` (default off) builds and bakes it -- the wiring is described in
 [[sub-substrate-build]].
@@ -106,9 +124,48 @@ series; `tools/forage.sh webkit` gathers the source and the ICU tarball, and
   runs its interpreters. Any refusal does the same; only EACCES is quiet.
 - `USE_SYSTEM_MALLOC=ON`: bmalloc/libpas is out, mallocng is in. Gigacage
   is therefore off.
+- `MonotonicTime`, `ContinuousTime` and their approximations are the clock since
+  the boot (`SYS_CLOCK_GETTIME` 1), and `numberOfProcessorCores` is the C
+  library's `_SC_NPROCESSORS_ONLN`, so the collector's markers and the
+  compilers' threads are as many as on Linux. WTF's branches for a system it
+  does not know take the wall clock, which stands still for every timer after
+  somebody set it back, and one processor. A process that sees no `/ctl/sched`
+  counts one still; `WTF_numberOfProcessorCores` in its environment says otherwise.
 - `Thread::suspend` is fatal on Thylacine rather than silently wrong, and
   since gcpark no collector path reaches it: the conservative scan reads the
   stack image a thread parks when it releases heap access (see Mechanism).
+
+- `/webkit/pagepaint [--keep] [--find TEXT] [--agent TEXT] URL OUT.png [WIDTH HEIGHT [SECONDS]]` ends with 0 only when the page
+  loaded, its view was told that pixels changed, and the picture was written; with 1 for a page that
+  did not load, a page process that ended, or SECONDS gone by; with 2 for wrong arguments.
+  `--find` marks every place of TEXT first, and ends with 1 when the page has none.
+  `--agent` sends TEXT as the user agent. The port's own names Thylacine, so a test that loads a page of a
+  server outside the project gives another one. `--program` starts PATH in the engine's place, for a test's own
+  program that has to be born as a page's or the network's process is; no page is painted then.
+- The engine is three processes of ONE program. The launcher starts the file that the client named
+  (`WKContextConfigurationSetWebProcessPath`; `/webkit/webkit` when it named none) and says the
+  role in `argv[0]`: `WebKitWebProcess` or `WebKitNetworkProcess`.
+- Only the page's process holds `CAP_JIT`. The browser has corvus make it out to that child by name
+  (`thyla_capjit_for_child`, corvus verb 22), and the child takes it (`thyla_capjit_take`) before `InitializeWebKit2`.
+- Both children are born with no root, no capability and an empty environment. What they find is said in `ProcessStart.h` and
+  nowhere else: the channel as descriptor 3, and words behind the arguments. A page's process has the pipe with the browser's word
+  on compiling as 4 and the fonts' directory as 5. The network's has five directories, of which it makes its root: an empty tree as 4,
+  `/net` as 5, the certificates as 6, one for temporary files as 7, and the stores as 8, which is absent when the browser keeps nothing.
+- The network's process has no name for a file of its user's. It refuses every `file:` address, and it reads a file for a form or a Blob only
+  when the user chose it in a file dialog of that page.
+- Neither child holds the browser's terminal. Input is `/dev/null`, and output a pipe that the browser reads.
+- The browser reads local pages itself (`LocalFileReader`): regular files only, at most 256 MB each, and only in the one place that a page's process may have
+  (`LocalPlace`): beside and below the first local page that the browser had it show. A process that ran a website has none.
+- An item of a tab's history belongs to one process. Where a local page is on either side, no other process changes it, shows it, or hears more of it than its number: not even its address.
+- What a page keeps that is no website's (session and local storage, databases, caches, locks, channels) is its own process's: it lies in memory under a name that no other process
+  can give, and goes with the process. Nothing of it reaches the disk. A channel leads from process to process only between pages of one website.
+- A process is heard about its own loads only (`ownNavigation`).
+- A number of an item, of a frame in an item, and a name of a Blob are given once. A message that gives one a second time is passed over, or ends its process.
+- No message brings lists in lists more than 128 deep (`IPC::Decoder::Level`), and no item of the history a tree of frames deeper than 32 or with more than 1000 of them.
+- Nothing that the browser opens or deletes by name lies in a directory of the network's process, but for the one that is emptied (`lib/webkit/tmp`).
+- A client that is about to end calls `endEngine` (`EngineProgram.h`): a process without a root is killed with its parent at once, and the
+  network's has to write first what websites stored. `keepNothing`, called before the first page, leaves no store on the disk.
+- The engine opens no display. It paints on the CPU, and `WKPagePaint` copies into the caller's pixels.
 
 ## Mechanism
 
@@ -199,10 +256,10 @@ on another CPU after its previous holder patched. HotSpot's
 `cross_modify_fence` at safepoint exit is the precedent. `build_jsc`
 disassembles the symbol-bearing `jsc` and refuses the build when that function
 holds no `isb` (after checking it disassembled at least eight instructions),
-because no run can show the fence missing. With jump islands off,
-`ARM64Assembler.h`'s three 26-bit branch encoders (`linkJumpOrCall`,
-`replaceWithJump`, `fillNearTailCall`) checked the range only in debug builds
-and masked the offset in release; they `RELEASE_ASSERT` it now. The pool's
+because no run can show the fence missing. A branch out of its 26-bit range
+stops the process: upstream's `unconditionalBranchImmediate`, which every such
+branch goes through (`linkJumpOrCall`, `replaceWithJump`, `fillNearTailCall`),
+has a `RELEASE_ASSERT` on the offset. The pool's
 `static_assert` puts every branch inside the pool in range; the check catches
 a target outside it. The DFG emits ARMv8.0 code only: Pouch compiles for
 `armv8-a`, and `collectCPUFeatures` has no Thylacine arm, so LSE atomics,
@@ -434,9 +491,9 @@ loop's lock and only while the loop polls. Readiness is a level: the callback ru
 turn until it has read, or stopped the monitor. A nested loop leaves out the source whose
 callback started it. `wtf/thylacine/HyphaCalls.{h,cpp}` holds the native calls that Pouch
 has no function for: make a hypha with a chosen queue, offer, claim, drop, and duplicate
-with fewer rights. The patch also mends a fault of upstream's: the loop keeps its timers in WTF's `RedBlackTree`,
-whose `remove()` left the removed node checked pointers to its former children. A timer that had fired
-and outlived the next one then ended the process, `jsc` too.
+with fewer rights. The loop keeps its timers in WTF's `RedBlackTree`, whose `remove()`
+resets the removed node (upstream's since 2.54.6): with checked pointers left to its former children, a timer
+that had fired and outlived the next one would end the process, `jsc` too.
 A loop takes 63 monitors at most (`maxDescriptorSources`), which with the wake pipe is a `poll()` of 64
 entries. The kernel takes more, but keeps only 64 without asking for memory, and the loop has no answer to
 `ENOMEM`: it would spin and call nobody. A connection's own loop has two. `tools/check-webkit-numbers.py`
@@ -536,6 +593,256 @@ called itself valid. `IPCSemaphoreThylacine.cpp` is a hypha with the smallest qu
 signal one byte; the side that made it keeps both ends and signals both ways.
 `SharedMemoryUnix.cpp` makes a read-only handle by taking the write right off, which
 upstream's Unix ports leave open (their bug 131542).
+
+**The port (B-5, patches 0009 to 0012).** `PORT=Thylacine` starts from upstream's PlayStation
+port, the one that hands its picture to its caller and needs no toolkit. 0009 holds the options and WTF's
+list of files, 0010 WebCore, 0011 WebKit2, 0012 `pagepaint`. The files of PlayStation's that are empty
+answers, or that know of no display, are named in the port's lists (accessibility, screen, network notices, MIME
+types, the view, the page client, preferences); what is Sony's or libwpe's has a file of this port's
+under `thylacine/`.
+
+- *Painting.* Accelerated compositing is off (`WebPreferencesPlayStation.cpp`), so
+  `DrawingAreaCoordinatedGraphics` makes no layer tree host: Skia paints in the page's process into shared
+  memory and sends rectangles, `BackingStoreSkia` keeps them in the client's process, and `WKPagePaint` draws them
+  into the caller's pixels, the page's background where nothing was painted. No `PlatformDisplay` exists. Two parts of upstream switch
+  compositing on without a look at the setting: a page overlay (find in page with its overlay) and a view transition. A page's process
+  that follows them has half a tree of layers and ends at the next scrollbar that comes or goes.
+  `RenderLayerCompositor::enableCompositingMode` therefore refuses while the setting is off, and `enterAcceleratedCompositingMode`
+  makes no host. An overlay is then not seen; matches are shown by `kWKFindOptionsShowHighlight`, which paints. A view transition is
+  skipped, as upstream skips one of a hidden page: `Document::startViewTransition` still runs the page's change, `ready` is refused and
+  `finished` kept, and `Document::resolveViewTransitionRule` answers for changes from page to page. Threaded scrolling is off, and
+  `DrawingAreaCoordinatedGraphics::updatePreferences` takes the layers of scrolled boxes away with it. EGL and
+  GLES are archives to link against: the EGL has no display, a GLES function aborts with its name.
+- *A page's process that was taken over.* `isUpdateOfThisView` drops an update whose view is not of the size that this process gave
+  last, whose scale it never gave, or that lists more rectangles than an honest process sends. The area to scroll is cut to the view.
+  Upstream has assertions there, which a release build does not make, and would end the client or fill its memory.
+  What the client is told to draw again is cut to the view as well. A page's process that sends no picture is waited for once,
+  for half a second, and then not again until it has sent one (`m_isUpdateOverdue`).
+- *Input* is WebKit's own events (`NativeWebMouseEvent`, `NativeWebWheelEvent`, `NativeWebKeyboardEvent` wrap them).
+- *A context menu* is the client's: `WebContextMenuProxyThylacine` hands it the items and the place
+  (`WKPageSetPageContextMenuClient`), and shows nothing when the client has none of that. A page's process that sends a menu
+  without the hit test's result fails a `MESSAGE_CHECK`; the code behind it takes the result for given.
+- *Processes.* `ProcessLauncher::launchProcess` spawns through `posix_spawn`, with the child's end of the channel as
+  descriptor 3 and `/dev/null` as 0. Descriptors 1 and 2 are a pipe: `showWordsOf`, a thread for each child, writes on the browser's
+  own error output what comes through it, line by line behind the child's name and number, each cut to 400 characters of
+  printable ASCII and all of them together to 256 KB. (A child that held the terminal itself could read it.) Without one of the
+  descriptors there is no child. `endChild` waits on a thread
+  of its own and kills again every second until the child is gone: until then the number names nobody else, and a process that is not
+  confined can hold its end up at a file server until a second kill. A page's process is killed at once. The network's process has
+  five seconds after its connection closed, in which it writes what websites stored. A child that
+  could not be started leaves the other end with no holder, so the connection closes and WebKit takes its
+  usual road for a process that died.
+- *The words.* `wordsFor` chooses what of the browser's environment a child is told, and no others: `LANG`, `LC_*`, `TZ` and the number of processors for both,
+  `JSC_*` for a page's process, curl's names of proxies, `WEBKIT_CURL_*` and the stores' path (`WEBKIT_STORE`) for the network's.
+  `ProcessStart::takeWords` makes them the child's environment before anything of the engine runs.
+- *The page's process* is `WebProcessMainThylacine`. It takes its words, waits five seconds at most for the browser's word on compiling, takes
+  `CAP_JIT` or switches the compilers off, then starts Skia and the engine. The browser asks corvus on the work queue
+  "WebKit: clearances" (`sayWhetherToCompile`), over a connection for that one question, because the window must not wait for corvus.
+  Random numbers come from `getentropy` (`RandomDevice`).
+- *Its fonts.* `WebProcessPool::platformInitializeWebProcess` sends the text of the files that the browser's fontconfig reads, the outermost first;
+  `loadFonts` gives them to fontconfig from memory, takes the directory of descriptor 5 as its root (`SYS_CHROOT`, which leaves every refusal
+  of a birth without a root in place) and adds what is in there name by name: fontconfig shortens `/` to an empty name, so a root cannot be a
+  directory of fonts to it. The interval at which it looks for changed files is 0, for it would find none.
+- *The network's process* makes its root before anything is opened (`NetworkProcessStart::enterRoot`): `SYS_CHROOT` to the empty tree that a bake lays at
+  `/webkit/network`, and one `SYS_MOUNT` for each directory it was handed; then it closes them. The launcher opens all of them to walk from
+  (`O_PATH`), for a file server lets nobody walk from a directory that is open for reading. The browser shows `$HOME/lib/webkit/kept` at `/webkit/store` in its own
+  namespace too, so a path under it means the same to both.
+- *Local files.* `LocalFileReader` is the browser's handler for the scheme `file`, put in place for each page by `WebPageProxy::platformInitialize`. A path has to be
+  absolute, without a NUL and in its shortest form (`LocalPlace::plainPath`), and the process's `LocalPlace` has to hold it. It reads on the work queue "WebKit: local files",
+  without waiting for a writer (`O_NONBLOCK`) and only what is a regular file. The questions of all pages wait in one queue: one file is read at a time, and none
+  for a process to which more than 16 MB are sent and not received. A question weighs 2 KB and its address (`weightOf`), also when its path is
+  refused; with more than 64 MB of them waiting the asker is ended. The page's process answers `AuxiliaryProcess::HasReceived` behind the content, also while it waits for a
+  file itself (a synchronous request), and for a process that is gone the answer comes from the browser's own side; so what a page asks for lies on the disk
+  until the page can take it. What waits is the address and the numbers of the frame that asked: header and body are let go of before the question is kept (`WebURLSchemeHandler::lighten`).
+  A question that the page takes back is dropped. A file that is not there gives an error and no line in a log, for the name is
+  the page's and a log goes to the user's terminal. `SecurityOrigin::canDisplay` does not compare the volumes of a local
+  page and of what it shows, as in upstream's own sandbox: the page's process has no name for either file. A page shows what it may read there and cannot look
+  into it, for every local file is an origin of its own.
+- *Who may read where.* Each `WebProcessProxy` has a `LocalPlace`: nothing, one directory, or "has run a website" for good. `WebPageProxy::maybeInitializeSandboxExtensionHandle`,
+  through which every load of a local page by the browser goes, gives it (`willShow`). `WebProcessPool::processForNavigation` asks `mayTakePage` of the process it has chosen for a
+  main frame and makes a new one when the answer is no: the item of the history belongs to another, `LocalPlace::mayShow` refuses the address, a Blob is not known to be the process's own (its address
+  is only what its maker wrote; whose it is says the item: `wasWrittenBy`, the process that added it or wrote the page's own state into it), or the browser itself asks for a page whose place (`placeOf`) is not exactly the one that
+  the process has. A process that has a place and has shown nothing yet takes the page that it was made for and no other.
+  `continueNavigationInNewProcess` and `didCommitLoadForFrame` mark a website's. WebKit's own lists
+  (`checkURLReceivedFromWebProcess` and the history behind it) are not asked, for a page's process can write into them. More questions go to the place:
+  `mayGoToLocalPage` (the way to a file that neither the browser nor the item of the history names, letter for letter, is ignored; the browser's leave, `m_leave`,
+  is one navigation and one address, taken once and ended by the next load, by a stop and by a change of the process; also for a page that opens another one, and where a server sends it on), `createNewPage` (answers that there is none),
+  `decidePolicyForNewWindowAction` (refuses), and `mayBeAddressOf` for what a page says of its own address: at the beginning of a load, where it was sent on, at the commit and within
+  the same document (each a `MESSAGE_CHECK`).
+- *Whose item of the history.* `WebBackForwardListItem` knows its process (`belongsTo`): the one whose page made it (`wasMadeBy`), or the one that the browser has sent it to since (`giveTo`, `ProvisionalPageProxy`). An item that a page makes has no time before
+  (no load follows a `pushState`, so nothing would end it, and the next Back would put the first moment back). From `giveTo` until the new page has come it keeps the item as it was (`m_before`: whose it was, its state, its frames). What the page before writes in that time goes into the kept state too, frame by frame (`didWriteFrame`, `didSetChild`, `didClearChildren`); what the next one's process writes, an echo of the old state among it, does not. `takeBackFrom` puts that back when a provisional page ends without a commit, whatever its process has written (what the page that had it goes on to write meanwhile is taken into it: `wasChangedBy`): a new process writes
+  its own empty page into the item before it asks for anything. `pageCame` ends it at the commit. `isClosedTo(process)` is the one question: the item is another's and
+  one of the two has to do with a local page. `WebBackForwardList` asks it before an item is changed, cleared, gone to by a message or its frames are given other numbers, and passes such a message over: an
+  honest process may still send the last place it was scrolled to. `stateFor` is the only way on which a state leaves the browser, also when a page is attached
+  to a new process (`SetCurrentHistoryItemForReattach`). Whom `isToldTo` refuses hears numbers, `about:blank` and sequence numbers of no document. So a page cannot say where the way back leads: at the head of `decidePolicyForNavigationAction`
+  the browser itself puts the item's address into the question before anybody decides on it. A lock on the list (`lockHistory`, `lockBackForwardList`: the next page takes the place of the one that is there) is dropped when the item shown is closed to who asks,
+  and when the list has gone on since the question (`API::Navigation::giveItemOfItsOwn`). A local address that the user asks for goes first to the process of the page that is there, only for it to ask whether it may go:
+  whom its place does not let show it hears `about:blank` (`keepBackLocalPage`), and the browser puts the address into the question. A load also carries who asked for it (`LoadParameters::requester`, `originatingFrame`), and that is the page that was there: `keepBackLocalPage` takes out all that tells of a local page (the addresses, both origins, the policy that names its directory, the frame's name, and the address that a page sent on from) when the process that hears of it is another than the one that asked and may not show that page. `isTreeFor` looks at every state that a process brings (each frame has a number, new to this item and once in the tree), `mayHangBelow` at a frame that is put below another.
+  `pageCame` hands the items of one document (`pushState`) on together at the commit, when the same page came back. An item that was given for another page (`holdsAnotherPage`, a load that takes the
+  place of a local page) takes nothing for a frame until the page's own state is written, and that clears the frames of the page before. A commit that brings along a state for the history (`redirectReplaceFrameState`) ends its process:
+  this engine loads items in no way that sends one. The state that travels to a new process is the main frame's (`copyFrameStateForBackForwardNavigation`). `swapToProvisionalPage`
+  cancels the `SessionHistoryTraversalQueue` when either process has a place.
+- *Whose load.* The number of a navigation can be guessed, and the network's process hands on the one that a page's process gave it. `WebPageProxy::ownNavigation` stands at the head of every
+  handler that is told what became of a load: the number counts when that navigation belongs to the asking process, the frame is the main frame and the item is not closed to it; else the
+  message is one without a number. A question (`decidePolicyForNavigationAction`) loses a frame's number or a foreign one. The process that a load is given to is noted also when it is the page's
+  old one (`setProcessID`). While the browser looks for a process the address may be changed by an honest answer of a server; it has to be the one that the process was chosen for (`chosenFor`), or the
+  load ends. A switch to a new process after an answer (`triggerBrowsingContextGroupSwitchForNavigation`) is for the site that the load asks for, and never for a local page (no test).
+- *What goes by origin.* All local pages have the origin `file://`, and where WebKit compares sites everything without a host has one name (`nullOrigin`), an empty page as well. `keptAs` (`OwnOrigin.h`) makes the
+  name under which something is kept: a website's stays, any other becomes `file://process N`, where N is the connection (in the network's process) or the process (in the browser), and no host has a space in it. The
+  handlers of `NetworkStorageManager` that name an origin call themselves with that name; `isSiteAllowedForConnection`, which upstream asks everywhere (its check of sites is on by default), knows the
+  process's own name and refuses the empty one, so a handler without `keptAs` (persistence, estimates, the private file system) refuses a local page. `originStorageManager` gives such an origin no path, which is upstream's way for a private session,
+  and the quota for memory; it is let go of with the connection. `NetworkBroadcastChannelRegistry` leads from process to process for websites only, and only for a process that shows a page of that site
+  (`mayUseChannel`); a shared worker, which would run in a process without a place, is refused to local pages (`requestSharedWorker`, the page hears `error`); `WebLockRegistryProxy` asks for locks under the process's name. Cookies need none of it: whoever has no host finds none. A cache in memory goes with the last page that uses it, a website's in a private session as well.
+- *What stores keep in memory.* `NetworkStorageManager::quotaInMemory(top)` is one `OriginQuotaManager` for every origin below one top origin whose stores lie in the memory of the network's process: 64 MB. Its
+  usage is the sum of `OriginStorageManager::memorySize()`, which asks the stores themselves: `StorageMap` (its size and 256 bytes a pair), `SQLiteMemoryIDBBackingStore` (pages times page size, and the files of Blobs;
+  `auto_vacuum = FULL`, for else a database never gets smaller), `CacheStorageMemoryStore` (what a record really holds, whatever the page's process said: `SizeInMemory.h`). `mayKeepInMemory` answers at once and
+  looks again after 4 MB or 64 grants; deleting is always granted; `setItem` asks it for every area that lies in memory, a website's session storage too. Upstream's quota counts files, of which these stores have none,
+  and granted the whole amount again each time. Not counted: Blobs, the number of origins.
+- *Whose stores a process may open.* `isSiteAllowedForConnection` compares with the sites that `prepareProcessForNavigation` has granted. Two edits keep that question whole: `WebPreferences::createWithLegacyDefaults`
+  (what `WKPreferencesCreate` uses) keeps `BlockThirdParty`, so `localStorageArea` takes the partitioned namespace for a frame; and `canConnectionAccessSiteForWebStorage` has no exception for `AllowAll`. A frame's navigation
+  grants nothing: without site isolation `receivedNavigationActionPolicyDecision` lets it go on before a process is chosen. Walks `stores-frames`, `stores-framed`, `pries`, `embeds` (both also from a local page); faults 106 and 107.
+- *A website for a process.* `WebProcessProxy::hasGoneTo` asks the same list of sites, whose entries come from the browser alone, and `isOnlyFor(domain)` whether there is no other website in it. `mayTakePage` gives a
+  process no second website, also when it has shown nothing yet and a server sends the load on, unless it is the asking one, its windows hold each other (`openedByDOMWithOpener`, `hasOpenedPage`) and the load is not the user's own;
+  so neither the page's address nor an entry's last process decides. `mayBeThereAt` at the commit ends a process that names such a website as its page's address. `addressToBelieve` puts `about:blank` in the place of
+  such an address everywhere else (start, redirect, changed address, a part of the page, `document.open`), and an unreachable address counts only with the browser's own substitute data. `mayHearOfOpener` keeps the
+  opener's address from a process that may not know it. A question that comes under the number of the browser's own request but is about another website, or about a redirect before the first question, loses the number. Walks `poses`, `says-part-site`, `says-open-site`; faults 109, 110.
+- *Service workers.* `mayRunWorkersOfSite` lets a living process have a site's workers when it has no `LocalPlace` and `isOnlyFor` the site; the page number that upstream takes for a hint is not looked at
+  (`establishRemoteWorkerContextConnectionToNetworkProcess`), and `enableRemoteWorkers` asserts that there is no place. In the network's process `scheduleJobInServer` refuses a job that names a service worker's page, another connection or another process's client, and
+  every top origin that is no website's. `WebSWServerConnection::{isOfThis, registrationForThis, workerForThis}` and `SWServerToContextConnection::workerOfThisSite` stand where upstream looks a registration, a worker or a job up by its number: the
+  numbers are counters, and `FinishFetchingScriptInServer` took the script of any job.
+- *What a body names.* `NetworkConnectionToWebProcess::resolveBlobReferences` asks `namesOnlyAllowedFiles` before it puts a Blob's bytes into the request, and so does `NetworkResourceLoader::startWithServiceWorker`, whose
+  preload goes past `startNetworkLoad`.
+- *What a page's process is told without asking.* `VisitedLinkStore::addVisitedLinkHashFromPage` takes nothing from a process whose `LocalPlace` is given: every page's process maps that table and can try any path
+  in it. `VisitedLinkTableController` keeps the hashes of its own local pages (`m_visitedLocalPages`), which gives their links the colour of a visited one until the process ends. `webProcessDataStoreParameters`
+  hands out no directory and no salt: the names lie below the home of the user. A website can still ask the table for other websites (a limit that the design names).
+- *Where the history stands.* Upstream moves the list to an entry when the user goes there, before the entry's page has come, and leaves it there when that page never comes: the way forward then leads to the page that is
+  there already, and the next page that opens takes that one out of the list. `WebBackForwardList` knows the entry of the page that is there (`itemOfPage`: written by `pageCame`, where a page without an item of its own takes the entry that its process has added (`m_itemToCome`), or the one that its process was given (`isGivenTo`), or else the place of the page that was there, and never the one where the list happens to stand; when the committed process adds an entry, and
+  when the list goes to another entry of the same document) and goes back to it (`standAtPage`) when a page that was on its way ends without having come (`~ProvisionalPageProxy`, `didFailProvisionalLoadForFrameShared`),
+  when the process of the page that is there ends (`resetStateAfterProcessExited`), and before that page adds an entry, goes on by itself (the head of `decidePolicyForNavigationAction`) or is loaded once more (`reload`). A page that is left for another one is kept under its own entry (`itemToLeave`), and
+  what a frame in it does is written below that one (`backForwardSetChildItem`; no test). The page's process forgets the counts it had, as upstream has it at every change of the list (`didChangeBackForwardList`). A page that comes after all takes its entry with it: at a commit with a target the list goes there,
+  unless its user has asked for something else since. When the page before it has gone on in itself meanwhile, the list has lost that entry, and it is put in anew behind where the list stands (`pageCame`; the navigation holds its entry for that, `m_targetItem`), unless it is closed to the process that came.
+- *What an item keeps.* Two things that upstream loses, both felt by whoever goes back to a page that has to be loaded again. When the next page opens in another process,
+  `FrameLoader` saves the main frame's forms and scroll place first (`saveDocumentAndScrollState`), as it does for a load of its own; upstream leaves that to the moment when the
+  page is hidden. And when a frame goes on, the browser makes the new item out of the one before and of what the frame says (`completeFrameStateForNavigation`), while the
+  other frames of the page went on writing into the item before: `takeOtherFramesAlong` (`HistoryController`) gives their items the number of the new one, so that `history.state`,
+  the scroll place and the words in forms are found in the item that the user comes back to. Known and left: the two items share one number of the main frame's
+  (`frameItemID`), and the back/forward cache asks for that number alone, so going back past both shows the kept page with its frame where it was last.
+- *Files and the network's process.* `NetworkConnectionToWebProcess::namesOnlyAllowedFiles` looks at the address of a request and at every file in its
+  body: a `file:` address is never allowed, a file only when the browser passed it with the connection (`pathsForNetworkProcess`: what the user chose).
+  `NetworkResourceLoader::startNetworkLoad` lets a load fail; a ping, a download and a load that becomes one are a `MESSAGE_CHECK`, which ends the process.
+  A Blob of a local page is loaded by the process that registered it and by no other (`isLocalBlobOfAnother`; the load fails, nobody is ended). The same is asked before another Blob is made of it, whole, a piece or a part, before it goes along in a request, a database or under a second name, and before anybody hears its size or its kind. A name is given once (`isBlobNameFree`: neither this connection nor the registry has it, and it has no fragment, because the registry looks a name up without one; whoever asks for a name that is taken is passed over), and it is
+  noted only when the registry really has a Blob under it afterwards (`noteBlob`). Only the process that registered it, or that holds the Blob, may let go of it (`leaveBlobName`): upstream takes that from anybody who knows the name. A download asks
+  the same question before it leaves the connection (`toOwnBlob`: another's Blob becomes the empty address `blob:null/`). A page that takes a name back while its frame is on the way to it still has its Blob (`m_ownBlobs`, `m_blobsInUse`). The name begins `blob:null/`, as does one of a frame that a website keeps
+  apart, so the rule holds for those too. Upstream asks only for which top site the Blob was made, which is the word of the process that registers it, and every local page is the same there: a file of no host. A page that shows a
+  Blob in a frame asks for its name again out of the history when it comes back in a new process, and the name is free by then.
+  A file for a Blob is asked for whatever the setting `BlobFileAccessEnforcementEnabled` says (upstream has it on for Apple's ports), a picture that a local page asks for on its way
+  out is an error and no reason to end anybody, and curl itself speaks `http` and `https` only.
+  Upstream asks its list for Blobs alone and leaves the rest to a sandbox; and its list never matches an allowed directory, for it keeps "/a/b/" and climbs over "/a/b".
+- *On a Linux host* the two make their roots by themselves (`LinuxStandIns.cpp`: a user namespace, for a page's process an empty directory, for the network's
+  a mount namespace with an empty tree and binds), so the tests see what is still opened by name. There `takentest.sh` speaks as a process that was taken over (built with `ENABLE_IPC_TESTING_API`, which `ProcessStart.h`
+  makes an error on Thylacine), `walktest.sh` has a browser without a window (`walktest.cpp`) go back and forth, reload, lose and restore pages with honest and with taken-over websites,
+  an engine with `WEBKIT_TELLS` writes down every message to a page's process without a place that holds an address of a local file or the words that the tests keep in local pages, or that lets an honest page speak of another's load, and the test wants none; `stores.html` says what it finds in each store and by whom;
+  `littertest.sh` leaves a directory as a killed browser may leave it (2,500 names, links that lead out, 300 directories one in the other) and looks at what the next browser takes away,
+  `plantedtest.sh` takes the walls back one by one for all three (`plant.py`; `--taken` passes over invalid messages, so that nobody is ended there: the tests show the refusal), and
+  `placetest.sh` asks `LocalPlace` with a table of addresses.
+- *Form controls and scrollbars* are Adwaita's, which WebKit draws itself. The corner between two scrollbars is painted only where
+  there is one (upstream painted its border into the first point of every page with one scrollbar).
+- *Files.* Certificates come from `/etc/ssl/certs/ca-certificates.crt`, website data goes under `$HOME/lib/webkit` and,
+  without a home, nowhere (an empty path is no directory for its users). `lib/webkit` is made with mode 0700, because the files under
+  it have the modes of any file; one that stands there already keeps its mode. It holds `lock`, `own` (what the browser itself opens and empties, `websql` at every start), `kept`
+  (the network's: `isOfNetworkProcess` names its stores, and whatever it does not name is the browser's) and `tmp`. Cookies lie in `kept/data/cookies/cookies.db`
+  (`defaultCookieStorageFile`, which upstream has for Cocoa alone); a session without a file keeps them in memory.
+  Fonts come through fontconfig from `/lib/font`.
+- *What a page may take* (patch 0015). Each page's process is born in a memory account of its own below the browser's (`ProcessLauncherThylacine`, `posix_spawnattr_setaccount_np`), which may hold 512 MB or a quarter of what
+  the user's programs may use together, whichever is less; without an account no page's process starts. `memoryFootprint()` is what that account has used, and `computeAvailableMemory()` its limit, so that WebKit's caches and the collector take their size from it.
+  `MemoryPressureHandler` gives back what it can at half and at three quarters of the limit (its own look, every 30 s) and whenever the kernel says that less than an eighth or a thirty-second is left (`MemoryAccount::watch`, a descriptor in the run loop); it rests at least 5 s,
+  and twenty times as long as the work took. A page's process that is still at its own limit after that ends itself, and the browser is told that it was the memory: a level that the browser has not read yet when the process ends (`ProcessLauncher::wasShortOfMemory`)
+  makes the reason `ExceededMemoryLimit`. An undo list holds 1000 steps. Whoever makes an account below its own can be read by no debugger from then on.
+- *Workers without a page* (patch 0015). A worker runs in the process of a page of its site; where there is none that may run it, the engine makes a process for workers (`WebProcessProxy::isForWorkers`), which never gets a page and
+  has a quarter of a page's memory. There are four at most (`WebProcessPool::hasPlaceForWorkers`), and a place stays taken for 10 s after its process has ended: the network's process asks for a new one at once, so workers that end theirs each time would have no end of them.
+  Whoever finds no place is not answered, for an answer without a connection makes the network's process ask again at once; `answerWaitingWorkers` answers all of them once a second, and whoever still needs one asks again.
+- *The clipboard* (patch 0015, `PageClipboard`) is the browser's. A page's process reads what the browser gave it for one paste of its user, until it has handled that key or command, and nothing at any other time; it writes only within 5 s after
+  its user's own key, press or command (`WKPageUserActs`), 4 MB at most. How often others copy is not told (`changeCountFor` counts the process's own). Markup and a site's own data go along only when the text is still what a page of this browser copied last, and a site's own data to the same site only.
+  `navigator.clipboard.readText()` and `execCommand('paste')` stay refused. The files that GTK and WPE share for it replace the empty ones of the smaller ports; no message carries a file's name.
+- *Files that come and go* (patch 0015). A load that becomes a file is handed to the network's process by the page's, which waits until that is written (`WebFrame::convertMainResourceLoadToDownload`): the browser ends a page's process that has nothing left to load. A download is asked of the client first (`WKDownloadSetTaker`); the network's process writes it into the one directory that it shares with the browser. A file for a page is copied there by the client (`WKFilesCopyDirectory`), and the page gets the
+  copy's name as the network's process has it. A page's process keeps the paths that were chosen in it (`pathsGivenToThisProcess` in `FileInputType.cpp`) and takes no other out of the saved words of a form: the network's process ends whoever names a file
+  that it was not given, and a page would end again at each reload.
+- *A form takes its files along* (patch 0015). The page of another website has a process of its own, which the user gave nothing. `WebPageProxy::letNameFilesOf` lets whoever gets the
+  load name the files in its body: the same process before the answer to its question, another one before its load, and in both cases the load waits until the network's process has heard
+  it. The process that asks must have been given each of them (`decidePolicyForNavigationAction`, a `MESSAGE_CHECK`). `m_filesOfForms` remembers which file went to which site from
+  this page, the last thousand; `mayNameAgain` lets the same file go to the same site once more, and only for a load of an entry of the history, before which the client has asked its user.
+- *Dragging* (patch 0015, `PageDrag`, `WKPageDragThylacine.h`). The page's process keeps what is dragged (`WebPage::keepDragged`) and hears only places (`DragInPage`): one at a time, and after its answer the last one. An element is told first
+  that the drag has entered it and says only at the next event whether it takes anything, so the browser asks again every 150 ms while the pointer rests over the page (`PageDrag::askAgain`). The browser gets a picture of at most a million points, with four bytes for each (the page's process says how many, and whoever paints it reads four), and
+  whether the page would take it. A drop asks the page once more whether somebody takes it at that place, twice when the place has only just been entered, and only then drops (`WebPage::dragInPage`); a link that is dropped loads nothing. Whoever began it hears the end of it in every case (`dragEnded`).
+- *A `<select>`* is the client's list (`WebPopupMenuProxyThylacine`, `WKPageSetListClient`); without a client the page hears "none" at once. *Words in a page*: `WKPageFindWords` counts the place of the selected one anew from the page, where upstream's index counts steps.
+- *One browser of a user keeps data at a time.* A database file cannot be shared by two processes here: its log's index would be a shared
+  map of a file. `isOursToKeep` (`WebsiteDataStoreThylacine.cpp`) takes `lib/webkit/lock` with `flock`, and the browser's process holds it until it
+  ends, however it ends. A second one is refused, keeps nothing, as without a home, and says so in one line. `SQLiteDatabase::open` asks for
+  `EXCLUSIVE` itself, so that a build for Linux meets the same rule, and waits up to 6 s: the network's process of the last browser has 5 to
+  end. A file that cannot be opened or read is neither broken nor empty: `CookieJarDB` deletes its file only when SQLite calls it corrupt and
+  keeps this session's cookies in memory otherwise (`saysThatFileIsBroken`, `continueInMemory`), and `SQLiteStorageArea::isEmpty` answers no.
+  A database that another process has is left as it is.
+- *Cookies between sites* follow RFC 6265bis: `CookieUtil::parseCookieHeader` reads `SameSite`
+  (nothing said, or something unknown, is `Lax`), `CookieJarDB` keeps it, and `searchCookies` leaves out what may not go with a
+  request of another site: `Lax` cookies go only with a safe walk of the top frame, `Strict` ones never. Setting one obeys the same
+  line, and only `https` makes a secure cookie, writes over one or stands another of its name beside it (`hasSecureCookie`: the same
+  host, one above it or below it, the same path or one below). `NetworkDataTaskCurl` judges each redirect again: a request that its
+  own site moves to another is a request of another site. A request without credentials (`ResourceRequest::allowCookies`: `fetch` with
+  `omit`, or to another site with `same-origin`) carries no cookie and its answer sets none (`appendCookieHeader`, `handleCookieHeaders`, a
+  WebSocket's handshake as well). One site keeps at most `maximumCookiesPerSite` cookies
+  (`deleteSurplusCookies`: ended ones go first, then unprotected ones, the oldest first) and gets all of them, and a cookie that a
+  past date ends is deleted.
+- *What a cookie may say* (the same RFC). `CookieUtil::domainMatch` wants the host itself or a domain above it with its dot, and never a part of an
+  address. `parseCookieHeader` refuses control characters. A cookie without a name is judged by the name that a server reads out of it (`nameAsRead`), and `__Host-` and
+  `__Secure-` count in any case. The jar holds bytes; scripts read and write them as UTF-8, each name and each value for itself, so that one
+  cookie that is none garbles no other (`bytesOfText`, `textOfBytes`). A host that is a public suffix itself keeps cookies for itself alone.
+  A cookie that a page's process hands over ready made is judged like one from a script (`CookieJarDB::setCookie`).
+- *Hosts that want https alone* (RFC 6797): `HSTSPolicies` of the network session
+  keeps them in `cache/HSTS/hsts.txt` (at most 4096, and 64 of one site: `makeRoom` takes from the site itself first, so that no site
+  can push the others out; inside a site, `makeRoomInSite` gives each name of the next level half of what its parent has and takes from the
+  newcomer's own side, never a promise that stands above it, so that a user's page on a shared site cannot push out the site's own), `NetworkDataTaskCurl::upgradeToHTTPS` sends a page's own request there at
+  once, as if its server had redirected it, and `noteTransportSecurity` learns from https answers alone whose certificate was
+  checked, and only from the page's own host. Requests of a page for its parts are not upgraded (libsoup's port draws the same line):
+  the upgrades of many hosts would tell a site who was there before. Every answer moves the end of a promise in memory; the file is
+  written when it is off by a tenth of the promise's length or by a day.
+- *The disk cache keeps every body in its record.* `shouldStoreBodyAsBlob` says no here: elsewhere a large body is a file of its own
+  that its records share by hard links and that is filled through a shared map, and the C library has neither. What a database keeps
+  beside itself is copied where upstream would link it (`hardLinkOrCopyFile`). No call tells a program how much room a disk has, so the
+  cache takes the smallest size that upstream has for a browser, 100 MB, and counts the sizes of its files as they are.
+- *Answers from the cache alone.* `NetworkDataTaskCurl::resume` refuses a request with the policy `ReturnCacheDataDontLoad`: the loader has asked the
+  cache by then. A page asks so with `only-if-cached`, and the engine itself on the way back to a page that a form had sent for: it learns
+  from the refusal that the form would be sent again, and loads once more as `NavigationType::FormResubmitted`, which the client may refuse.
+  Upstream leaves this to Apple's library; the other ports send the form again without a word.
+- *A service worker's script* of a page of memory or more is written with `write`, checked and mapped privately (`mapToFile`, WTF), and one that did
+  not get written whole is deleted. Upstream fills the file through a shared map, which the C library refuses: the worker was gone at the next start.
+- *Databases in memory* (all of them without a home, and those of other sites' frames always) have a directory of their own for
+  what they keep in files: `SQLiteIDBBackingStore::addRecord` makes it in `/tmp` at the first Blob, `~SQLiteMemoryIDBBackingStore`
+  deletes it, and `NetworkProcess::didClose` closes the storage behind its last sync, so that the destructor runs. An empty path would be the directory the program was started in, for every site. A private session refuses Blobs in databases (upstream's rule, webkit.org/b/156347).
+- *Canvases without a page* (`OffscreenCanvas`, in workers too) are on, as in GTK and WPE: their pictures reach the page through its
+  ordinary painting.
+- *A host without hyphae.* The port also builds for the Linux host that builds it: `CMAKE_SYSTEM_NAME` picks
+  WebKit's unix sockets there and leaves the native calls out. So a page can be painted and judged
+  before there is a device. `usr/ports/webkit/tests/linux/` holds what is asked there and not on the device: `keeptest.sh` with a test server
+  of several names (which cookie goes where, what a second browser gets), and `storetest.cpp`, linked as `pagepaint` is, which asks
+  `CookieJarDB`, `NetworkStorageSession` and `HSTSPolicies` directly.
+
+**The engine's gate.** `tools/interactive/ls-webkit.exp`, as the logged-in user: it paints `usr/ports/webkit/tests/page.html`,
+takes the PNG over the console, and `tools/interactive/page-look.py` looks for known colours at known
+places. The judge must refuse a blank page. `tests/reach.html` asks for what a GPU paints elsewhere (3D transforms, filters,
+animations, large canvases, WebGL): the page's title says whether a script met something wrong, the judge looks at the
+picture, and with `#moves` the same page has to live through sixty frames of everything moving at once and a view transition.
+A page that goes on after it was loaded ends its title with `...` for as long as it does, and `pagepaint` paints it after that. It asks
+the page itself for the title (`document.title`): the browser is told a new title in a message of its own, which may come after the one that
+the page was loaded. `tests/loop.html` puts the time of a loop into its title: with
+the compilers on it must take at most half of what `JSC_useJIT=0` takes, and both sums must be right. `tests/eats.html` takes 16 MB after 16 MB
+and is for the window's scenario, `ls-halcyon-session-boosty`. `tests/keep.html`
+comes over HTTP from the device's own `httpd`, with `pagepaint --keep` (the default data store in the place of one in memory): the
+first load leaves a word in a cookie, local storage, a database and a script's cache, and 100 KiB in the last two, which keep that
+much in files of their own, an answer in the disk's cache and a service worker whose script is larger than a page of memory; the second, a
+program with processes of its own, has to find all of it, the cookies' file has to lie in the home, and nothing where the program was started.
+`tests/hold.html` keeps the same stores open and is never done: a program beside it has to say that it keeps nothing, and after the first one was
+killed the next has to find everything. A page that is not there
+is said not to have loaded and ends with 1, and no process of the engine is left.
 
 ## Data structures
 
@@ -639,6 +946,10 @@ when the scan runs is fatal (`FATAL: the conservative scan found thread N
 running without a published stack image`), never skipped: skipping it would
 lose its roots silently.
 
+A page's process that dies is told to the client (`webProcessDidTerminate`); `pagepaint` ends with 1.
+A program path that cannot be started is a log line with the reason and ends the same way. A GLES function that is reached
+after all prints `nogl:` with its name and aborts.
+
 A WebKit `CRASH()`/`RELEASE_ASSERT` is `abort()`. Since gcpark-b (2026-10-12)
 a Pouch `abort()` dies of `snare:abort` ([[sub-pouch-process]]): the console
 prints `user fault: pid=… reason="snare:abort" … pc=… lr=…`, so a crash
@@ -684,7 +995,7 @@ gain needs a longer benchmark.
   the deny path. B-2d (patch 0004) has its own row: enumerate every thread
   that writes code and show the thread that next runs it synchronizes its CPU
   first; no multi-instruction rewrite of a range some thread is executing;
-  the 26-bit release checks; the tier gate with the DFG on. gcpark (patch
+  the 26-bit release check, now upstream's; the tier gate with the DFG on. gcpark (patch
   0003) has its own row: prosecute that every
   release of heap access parks and every acquire unparks, that the image is a
   copy covering the callee-saves and the stack to its origin, the exclusion
@@ -703,6 +1014,21 @@ gain needs a longer benchmark.
   monitor is stopped before its descriptor closes, that no wake is lost between the
   loop's lock and `poll`, and that a claimed end is made not to wait by the side that
   claimed it.
+- The birth of the two children (patch 0013): what else they hold than `ProcessStart.h` says (`mycelium-probe` in the engine's place lists it), and what the network's process reaches from the root it made;
+  that nothing a child sends or writes reaches a terminal unfiltered; that no request of a page's process names a file without
+  `namesOnlyAllowedFiles` being asked (a new message that carries a `ResourceRequest`, a path or a form's body is one more place); that the grant is asked for
+  the number of a child that was not yet waited for; that a browser without corvus, without fonts or without descriptors still starts or says why;
+  that no message of a page's process, and no order of them, widens its `LocalPlace` or gives one to a process that has run a website; that every way on which the browser loads a local page
+  passes `processForNavigation` or a process that has its place already; that every way by which a process writes, reads or shows an item of the history asks `isClosedTo` (a new message
+  that carries an item's identifier or a `FrameState` is one more place), and that every one on which a state goes out passes `stateFor`; that no number and no name that a process gives is taken for a new one without a look; that the browser opens, makes and deletes nothing by name under `kept`, and follows no link
+  under `tmp`; that no path from a page's process makes `LocalFileReader` open something that is no regular file, and that its queue
+  goes on after a stopped question, a closed page and a dead process; that the
+  browser's end never waits without a bound for a child (`endEngine`).
+- The port (patches 0009 to 0012): that no path reaches EGL or GLES with compositing off
+  (`WebProcessMainThylacine` sets `ProcessCapabilities::canUseAcceleratedBuffers` to false, for its value is true until somebody
+  says otherwise; `sharedDisplay()` asserts, `sharedDisplayIfExists()` answers null); that a child is
+  waited for exactly once and never signalled after that, and that none can outlast its kills; that the child holds no descriptor that the launcher did not name;
+  that `CAP_JIT` is held by the page's process alone; what `WKPagePaint` writes when sizes disagree.
 - Writer-address residue beyond the scrubbed struct and array (compiler
   temporaries, the kernel's out-struct copy) and a `CAP_JIT` that is never
   dropped are recorded (Fable r1 F4); the answer is a kernel-emitted thunk
@@ -721,8 +1047,26 @@ B-2e2's kernel sync. B-2e3 also fixed the `ref.cast` that dropped its null
 check with no fault handler and the exit stubs that crashed on a full pool
 (both OPEN-BUGS 2026-10-13).
 
+`File.lastModified` is unknown to a page's process. One slow file server holds up all local pages, for one thread reads them. Pages see the
+fonts of `/lib/font` alone, not those in a user's own directory.
+
+The reason `ExceededMemoryLimit` is a guess at one end: a process that crashes for another cause after its account came near the limit is called short of memory too, for the account has no word for "refused" alone.
+Only allocated memory has a limit of a page's own; what servers and the kernel keep for it counts at the user's.
+
+A browser that is killed leaves its temporary directory. Beside a store that is `tmp` in it, and the next browser that holds the store empties it. A browser
+that keeps nothing has `/tmp/WebKit-XXXXXX` (mode 0700, on the disk) and holds the lock `lock` in it; the next one that keeps nothing deletes every such directory
+of its user whose lock can be had (`clearAwayWhatWasLeft`), the lock file last (`clearAway`), so that a deletion that is cut short is taken up again. All of it takes two seconds at most (`longestClearing`): the window waits for it, and what may lie there is as much as a taken-over process has written. It deletes through
+the open directory (`clearAwayIn`, by calls of the kernel: Pouch's `openat` takes no directory, and libc++'s `remove_all` goes by path there), for a network's process of the killed browser may still live. Until then it lies there, with what a private session wrote. The lock of the store covers `$HOME/lib/webkit` alone: a client that names directories of its own has to keep a second browser out of them.
+
 ## Caveats
 
+- A local page has no store that outlives its process, and two processes with pages of one directory have two. A page that saves its user's work in local storage loses it with the tab. A store for each
+  directory would need its name told to the network's process.
+- Websites are apart from each other only as far as upstream keeps them apart without its site isolation: the frames of a page, and a page that another one has opened and may talk to, share its process whatever site they are from. The browser asks a page's
+  process for the address of the page that has come, and holds it to that only where local files are concerned (`mayBeAddressOf`): a process that was taken over can name another website's address, in the address line too.
+- While the next page of a tab is on its way in another process, the item that it takes over says what that process has written there, first of all
+  `about:blank`. What the page that is still shown writes into it is passed over until the load has ended. If the load does not come the item is as it was.
+- A Blob of a sandboxed frame of a website that is opened in a tab of another process does not load: its name does not say that it is no local page's.
 - `build_sysroot` wipes `build/pouch/`, which holds the ICU and JSC objects
   ON PURPOSE (a static binary linked against the old `libc.a` must not
   survive a libc change) -- so with the chunk on, every Pouch patch costs a
@@ -735,7 +1079,7 @@ check with no fault handler and the exit stubs that crashed on a full pool
 - The patches carry numbers of the kernel's: call numbers, rights, and limits that they stay below. WebKit cannot
   include the kernel's headers, so `tools/check-webkit-numbers.py` compares them in every build. It was written when
   a program's 1024 handles had become 4096 and the patches still said 1024.
-- Patch 0008 has never been compiled for the device as part of WebKit. Its evidence is
+- The evidence for patch 0008 by itself is
   WebKit's own tests and ours on Linux over a stand-in for the calls (`tools/webkit-ipc.py`); `docs/BROWSER-IPC-DESIGN.md`
   section 12 lists what waits for B-5. What it has inside `ENABLE(IPC_TESTING_API)` was compiled by nothing: no
   build here turns that flag on.

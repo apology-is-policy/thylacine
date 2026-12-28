@@ -1,8 +1,8 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 50c32a133b019510551229f679bc42a3e9b8a3d6 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
 Date: Fri, 25 Dec 2026 03:57:55 +0100
-Subject: [PATCH] thylacine: B-4 WebKit's connections, semaphores and shared
- memory over hyphae
+Subject: [PATCH 8/8] thylacine: B-4 WebKit's connections, semaphores and
+ shared memory over hyphae
 
 One IPC message is one or more messages of a hypha, and a large body goes in
 parts: in shared memory it would count against the sender until the other side
@@ -3015,3 +3015,6 @@ index 5ba3ea5696..85537a8e0f 100644
      if ((options & SetCloexecOnServer) || (options & SetCloexecOnClient)) {
          RELEASE_ASSERT(socketpair(AF_UNIX, socketType | SOCK_CLOEXEC, 0, sockets.data()) != -1);
  
+-- 
+2.43.0
+

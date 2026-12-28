@@ -6,9 +6,57 @@ patch series. Gather and build:
 
 ```
 tools/forage.sh webkit                 # the sparse clone at the pin + this series; the ICU tarball
-tools/build.sh jsc                     # ICU (host tools, then cross) + JavaScriptCore
+tools/build.sh jsc                     # ICU (host tools, then cross) + JavaScriptCore; nothing if the staged one is this tree's
 tools/build.sh kernel --config ci --set CHUNK_WEBKIT=y   # ...and bake /webkit/jsc
 tools/test-interactive.sh ls-jsc       # the device gate
+
+tools/forage.sh engine                 # the whole of WebKit's Source, and the browser's libraries
+tools/build.sh webkit                  # WebCore, WebKit2 and the browser (usr/boosty): hours on a small machine
+tools/test-interactive.sh ls-webkit    # after a kernel build with CHUNK_WEBKIT=y, which bakes what is staged
+```
+
+### The same port on Linux
+
+`PORT=Thylacine` also builds for the ARM Linux host that builds it (Debian or Ubuntu with clang, and the distribution's
+harfbuzz, ICU, png, jpeg, webp, xml2, sqlite, freetype, fontconfig, curl, psl and OpenSSL). It is a way to look at a
+page, and to ask what no page can ask on the device; it is not a check of the device.
+A page's process gives up its root there by a user namespace, which Ubuntu refuses to unprivileged programs until
+`sysctl kernel.apparmor_restrict_unprivileged_userns=0`; it says so when it could not.
+
+```
+sed -i '/HyphaCalls/d' "$WEBKITFORK/Source/WTF/wtf/PlatformThylacine.cmake"    # the system calls that Linux has not
+cmake -S "$WEBKITFORK" -B b -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld \
+      -DCMAKE_BUILD_TYPE=Release -DPORT=Thylacine -DDEVELOPER_MODE=OFF -DENABLE_WEBKIT=WEBKIT_ON -DENABLE_TOOLS=WEBKIT_ON
+ninja -C b PagePaint && b/bin/pagepaint "file://$PWD/tests/page.html" page.png 1024 768 60
+TRUST=1 bash tests/linux/keeptest.sh "$PWD/b/bin/pagepaint" keep    # KEEP ok|RED, ends with KEEP END
+bash tests/linux/storetest.sh "$PWD/b" "$PWD/tests/linux/storetest.cpp" "$PWD/store"    # STORE ok|RED, ends with STORE END
+```
+
+`keeptest.sh` runs the program again and again over one home: what a page leaves is found again, by one browser at a time, and
+which cookie goes where, over a test server with several names (`sites.html`, `keepserve.py`). With `TRUST=1` it makes
+the machine trust the server's certificate and writes names into `/etc/hosts`: for a machine that is thrown away. `storetest.cpp`
+asks the engine's cookie store and its list of https hosts directly.
+
+`bash tests/linux/confinetest.sh "$PWD/b/bin/pagepaint" born` looks at the engine's processes from outside while a page goes on: what each
+has for a root, an environment and descriptors, what becomes of a child's words, and which local files a page reads.
+
+`takentest.sh` asks what a process of the engine gets when somebody else has taken it over. `taken.html` sends its process's messages by itself, with
+another file's name in the place of the one that was there; the network's process is spoken for by links in its two directories. This wants a build
+with WebKit's testing interface for messages, which no build for Thylacine may have (`ProcessStart.h` stops one). `plant.py` puts a switch into the
+tree that takes a wall back, one for each number, and `plantedtest.sh` wants each question to be answered then: a wall whose loss nobody sees is not tested.
+With `--taken` the engine passes over a message that is not right and ends nobody for it (`ignoreInvalidMessageForTesting`), so these tests show what
+is refused, not that whoever asked is ended. A deed whose right answer is that nothing happens has a control beside it, the same forgery with a
+harmless address, and that one has to come about: `turns` for `goes`, `pinged` for `pings`. A navigation is forged behind a redirect: such a message also
+names the address that it began with, and that stays honest. It is sent with every address in it forged, and then with one of them honest at a time.
+`littertest.sh` leaves what a killed browser may leave in its directory of temporary files, and looks at what the next one makes of it. Nothing else of the
+engine may run beside it. `placetest.sh` asks the rule behind most of the walls (`LocalPlace`) directly, with a table of addresses, and each of its lines taken back.
+
+```
+cmake b -DCMAKE_CXX_FLAGS=-DENABLE_IPC_TESTING_API=1 && ninja -C b PagePaint
+bash tests/linux/takentest.sh "$PWD/b/bin/pagepaint" taken      # TAKEN ok|RED, ends with TAKEN END
+bash tests/linux/littertest.sh "$PWD/b/bin/pagepaint" litter    # LITTER ok|RED, ends with LITTER END
+bash tests/linux/placetest.sh "$PWD/b" "$WEBKITFORK" place        # PLACE ok|RED, ends with PLACE END
+python3 tests/linux/plant.py "$WEBKITFORK" && ninja -C b PagePaint && bash tests/linux/plantedtest.sh "$PWD/b/bin/pagepaint" planted    # PLANTED END
 ```
 
 `CHUNK_WEBKIT` defaults OFF: on an 8-core / 8 GiB host ICU and JavaScriptCore took about 40 min
@@ -20,19 +68,18 @@ already built. The pins live in
 | | |
 |---|---|
 | Upstream | https://github.com/WebKit/WebKit.git |
-| Pin | tag `webkitgtk-2.54.0` = `5220e80b97a253c60ed899361654142ab5021998` (2026-09-16) |
-| Checkout | `~/projects/webkit-thylacine` (branch `thylacine`), sparse cone: `Source/JavaScriptCore Source/WTF Source/bmalloc Source/cmake Tools/Scripts PerformanceTests/SunSpider/tests/sunspider-1.0.2 Source/WebCore/platform/unix Source/WebKit/Platform/IPC` |
+| Pin | tag `webkitgtk-2.54.6` = `57bd049a46a7b7259b5c6af5acc9d4ac8322b752` (2026-12-23) |
+| Checkout | `~/projects/webkit-thylacine` (branch `thylacine`), sparse cone: the directories that the key `sparse` of `[source.webkit]` names; `tools/forage.sh engine` adds those of `whole` |
 | ICU | 78.3, `icu4c-78.3-sources.tgz`, sha256 `3a2e7a47604ba702f345878308e6fefeca612ee895cf4a5f222e7955fabfe0c0` |
 
 Recreate the checkout by hand (what `tools/forage.sh webkit` does):
 
 ```
-git clone --filter=blob:none --no-checkout --depth 1 --branch webkitgtk-2.54.0 \
+git clone --filter=blob:none --no-checkout --depth 1 --branch webkitgtk-2.54.6 \
     https://github.com/WebKit/WebKit.git ~/projects/webkit-thylacine
 cd ~/projects/webkit-thylacine && git sparse-checkout init --cone
-git sparse-checkout set Source/JavaScriptCore Source/WTF Source/bmalloc Source/cmake Tools/Scripts PerformanceTests/SunSpider/tests/sunspider-1.0.2 \
-    Source/WebCore/platform/unix Source/WebKit/Platform/IPC
-git checkout webkitgtk-2.54.0 && git checkout -b thylacine
+git sparse-checkout set $(sed -n 's/^sparse *= *"\(.*\)"/\1/p' /path/to/thylacine/tools/build-manifest.toml)   # [source.webkit]
+git checkout webkitgtk-2.54.6 && git checkout -b thylacine
 git am /path/to/thylacine/usr/ports/webkit/patches/*.patch
 ```
 
@@ -57,4 +104,11 @@ What each patch changes, and why, is recorded in `docs/browser-status.md`.
 |---|---|---|
 | 0001 to 0006 | JavaScriptCore on Pouch, its collector's scan and its compilers | `jsc` |
 | 0007 | WTF: the generic run loop also waits on file descriptors; the native calls for hyphae, offers and claims | `jsc` |
-| 0008 | WebKit: connections, semaphores and shared memory over hyphae and waterholes (`docs/BROWSER-IPC-DESIGN.md` section 11) | nothing yet: it needs WebCore, which is B-5's |
+| 0008 | WebKit: connections, semaphores and shared memory over hyphae and waterholes (`docs/BROWSER-IPC-DESIGN.md` section 11) | `webkit` |
+| 0009 | `PORT=Thylacine`: its options, WTF's and PAL's files | `webkit` |
+| 0010 | WebCore: the conditions the port shares, keys, user agent, certificates | `webkit` |
+| 0011 | WebKit2: one program for every process, input, `WKPagePaint`, the pasteboard | `webkit` |
+| 0012 | `pagepaint`, the program that paints a page without a display | `webkit` |
+| 0013 | the engine's two processes without a root, an environment or a terminal of their user's; the browser reads local pages itself | `webkit` |
+| 0014 | what a window asks of the port: keys, the pointer, the wheel, text selected by mouse, the caret, the controls' font; the target `Boosty` (its source is `usr/boosty`) | `webkit` |
+| 0015 | what one tab may take, and what goes in and out of a page: a memory account for each page's process, memory pressure, the clipboard, downloads, files for a page, `<select>` lists, words in a page | `webkit` |

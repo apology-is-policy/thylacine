@@ -121,6 +121,7 @@ mirrors:
   - "tools/interactive/ls-halcyon-manual.exp (EXTINCTION: only — the Operator's Manual's Halcyon tasks on the default image)"
   - "tools/interactive/ls-jsc.exp (EXTINCTION: only — the JIT write thunk's out-of-bounds legs)"
   - "tools/interactive/ls-curl.exp (EXTINCTION: only — curl on the device's network)"
+  - "tools/interactive/ls-webkit.exp (EXTINCTION: only — curl on the device's network)"
   - "tools/interactive/ls-libs.exp (EXTINCTION: only — the browser library tests' gate)"
   - "tools/interactive/ls-logout.exp (EXTINCTION: only — what a logout ends)"
   - "tools/interactive/ls-descriptors.exp (EXTINCTION: only — the native descriptor witnesses' gate)"
@@ -144,6 +145,7 @@ mirrors:
   - "tools/interactive/ls-gfx-session.exp"
   - "tools/interactive/ls-halcyon-instrument.exp"
   - "tools/interactive/ls-halcyon-session-instrument.exp"
+  - "tools/interactive/ls-halcyon-session-boosty.exp (EXTINCTION: only -- the browser's window in a session tile)"
   - "tools/interactive/ls-gfx-session-image.exp"
   - "tools/interactive/ls-halcyon.exp"
   - "tools/interactive/pty-4.exp"
@@ -183,7 +185,7 @@ literal-mentions:
   - "tools/interactive/go8d.exp (a prose note)"
   - "tools/check-console-lines.py (exempts the base line by its text; a reword only drops the exemption, and the check then fails)"
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-28
 ---
 ## The surface
 

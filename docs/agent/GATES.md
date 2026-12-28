@@ -304,7 +304,7 @@ tools/test-interactive.sh ls-ci         # one scenario by name
 
 # WebKit's message layer over hyphae (port patches 0007 and 0008), under WebKit's own
 # tests of connections, events and streams and ours, with a stand-in for the kernel's
-# calls. Nothing else runs patch 0008 until WebCore is ported (B-5). Two steps: stage
+# calls. A browser that paints a page (ls-webkit) uses patch 0008 and tests little of it. Two steps: stage
 # where the gathered fork is, build and run on a Linux host with clang 19, ninja, ICU
 # and gtest. Run all four after any change to either patch. Each planted fault names
 # the tests that are for it. One whose run only exceeds its time is caught when its
@@ -317,6 +317,14 @@ tools/webkit-ipc.py stage DIR                       # then copy DIR to the Linux
 python3 DIR/webkit-ipc.py build DIR plain           # and asan, tsan
 python3 DIR/webkit-ipc.py run DIR plain             # and asan, tsan
 python3 DIR/webkit-ipc.py faults DIR
+
+# The browser engine (B-5): WebCore and WebKit2 paint a page without a display, and a judge looks
+# at the picture. The engine is hours of work on a small machine, so no kernel build makes it: the
+# first line does, or its stage (build/webkit/stage, each program with its .made-of) comes from
+# another machine that built the same tree. The bake refuses another tree's engine and builds
+# another tree's jsc again.
+tools/forage.sh engine && tools/build.sh webkit     # when anything that it is made of changed
+THYLACINE_BAKE_WEBKIT=1 tools/build.sh kernel --config ci && tools/test-interactive.sh ls-webkit
 
 # Signal witness (#200): NAME the sender of the SIGKILL that makes a QEMU vanish
 # with a healthy guest. SIGKILL is uncatchable, so the victim can never report

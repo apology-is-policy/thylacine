@@ -834,6 +834,58 @@ void test_spawn_root_an_open_directory(void) {
     TEST_EXPECT_EQ(g_st_leg[4], (s64)-T_E_INVAL, "a server that would not have it: no child, and its reason");
 }
 
+// SYS_CHROOT and SYS_PIVOT_ROOT with the same directory: what was opened to walk from is
+// taken as it is, what is open for reading in its unopened form.
+static volatile s64 g_sn_leg[13];
+static void sn_child(void *arg) {
+    (void)arg;
+    struct Proc *self = current_thread()->proc;
+    hidx_t dir;
+    u64    u;
+    static struct sr_ns n;
+    struct Spoor *open = st_fixture(self, &dir, &u), *base = spoor_alloc(&g_st_dev);
+    if (!base) exits("fixture");
+    base->qid = (struct Qid){ .path = 3, .type = QTDIR };
+    hidx_t to_walk = handle_alloc(self, KOBJ_SPOOR, RIGHT_READ, base);
+    if (to_walk <= 0) exits("fixture");
+    for (int pivot = 0; pivot < 2; pivot++) {
+        volatile s64 *r = &g_sn_leg[pivot * 5];
+        r[0] = sys_new_root_for_proc(self, (u64)to_walk, pivot);
+        sr_look(self, &n);
+        r[1] = n.root == base;
+        g_st_no_open_clone = true;
+        r[2] = sys_new_root_for_proc(self, (u64)dir, pivot);
+        g_st_no_open_clone = false;
+        sr_look(self, &n);
+        r[2] = r[2] == -1 && n.root == base;
+        r[3] = sys_new_root_for_proc(self, (u64)dir, pivot);
+        r[4] = sr_stat(self, "/here");
+    }
+    g_sn_leg[10] = open->ref == 1 && base->ref == 1;    // the table's
+    territory_drop_root(self->territory);
+    g_sn_leg[11] = sys_new_root_for_proc(self, (u64)dir, true);
+    g_sn_leg[12] = sys_new_root_for_proc(self, (u64)dir, false);
+    exits("ok");
+}
+
+void test_spawn_root_a_new_root(void) {
+    for (int i = 0; i < 13; i++) g_sn_leg[i] = -7777;
+    int pid = rfork(RFPROC, sn_child, NULL);
+    int status = -1;
+    int got = pid > 0 ? wait_pid(&status) : -1;
+    TEST_ASSERT(pid > 0 && got == pid && status == 0, "the child ran its calls");
+    for (int i = 0; i < 10; i += 5) {
+        volatile s64 *r = &g_sn_leg[i];
+        TEST_ASSERT(r[0] == 0 && r[1] == 1, "one that was opened to walk from is the root itself");
+        TEST_EXPECT_EQ(r[2], (s64)1, "a server that would not have it: refused, and the root stays");
+        TEST_EXPECT_EQ(r[3], (s64)0, "one that is open for reading is taken");
+        TEST_EXPECT_EQ(r[4], (s64)0, "and what is in it is found");
+    }
+    TEST_EXPECT_EQ(g_sn_leg[10], (s64)1, "no call kept what it was given");
+    TEST_EXPECT_EQ(g_sn_leg[11], (s64)-1, "a pivot exchanges a root and makes none");
+    TEST_EXPECT_EQ(g_sn_leg[12], (s64)0, "which a chroot does");
+}
+
 // The root is the directory itself and nothing that a lookup of it would add: no search
 // permission of the spawner's, and not what is mounted on it. A mount there is the child's
 // own to cross, with the mark it carries.
