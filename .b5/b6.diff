@@ -2440,6 +2440,39 @@ index 097b2e9..295db51 100644
      if (RefPtr page = m_page.get())
          page->backForwardGoToItemShared(identifier, WTF::move(completionHandler));
      else
+diff --git a/Source/WebKit/UIProcess/VisitedLinkStore.cpp b/Source/WebKit/UIProcess/VisitedLinkStore.cpp
+index 32bedd7..b93db68 100644
+--- a/Source/WebKit/UIProcess/VisitedLinkStore.cpp
++++ b/Source/WebKit/UIProcess/VisitedLinkStore.cpp
+@@ -100,8 +100,14 @@ void VisitedLinkStore::removeAll()
+     }
+ }
+ 
+-void VisitedLinkStore::addVisitedLinkHashFromPage(WebPageProxyIdentifier pageProxyID, SharedStringHash linkHash)
++void VisitedLinkStore::addVisitedLinkHashFromPage(IPC::Connection& connection, WebPageProxyIdentifier pageProxyID, SharedStringHash linkHash)
+ {
++#if PLATFORM(THYLACINE)
++    // Every page's process reads this table and can try any path in it, so it does not say which local pages their user has opened.
++    if (WebProcessProxy::fromConnection(connection)->localPlace().isGiven())
++        return;
++#endif
++
+     if (auto* page = WebProcessProxy::webPage(pageProxyID)) {
+         if (!page || !page->addsVisitedLinks())
+             return;
+diff --git a/Source/WebKit/UIProcess/VisitedLinkStore.h b/Source/WebKit/UIProcess/VisitedLinkStore.h
+index 9315e87..b7fdbbe 100644
+--- a/Source/WebKit/UIProcess/VisitedLinkStore.h
++++ b/Source/WebKit/UIProcess/VisitedLinkStore.h
+@@ -65,7 +65,7 @@ private:
+     void didInvalidateSharedMemory() final;
+     void didUpdateSharedStringHashes(const Vector<WebCore::SharedStringHash>& addedHashes, const Vector<WebCore::SharedStringHash>& removedHashes) final;
+ 
+-    void addVisitedLinkHashFromPage(WebPageProxyIdentifier, WebCore::SharedStringHash);
++    void addVisitedLinkHashFromPage(IPC::Connection&, WebPageProxyIdentifier, WebCore::SharedStringHash);
+ 
+     void sendStoreHandleToProcess(WebProcessProxy&);
+ 
 diff --git a/Source/WebKit/UIProcess/WebBackForwardList.cpp b/Source/WebKit/UIProcess/WebBackForwardList.cpp
 index e8bbbf5..7652939 100644
 --- a/Source/WebKit/UIProcess/WebBackForwardList.cpp
@@ -3684,10 +3717,25 @@ index 1bfa824..253af5b 100644
      unsigned m_recentCrashCount { 0 };
  
 diff --git a/Source/WebKit/UIProcess/WebProcessPool.cpp b/Source/WebKit/UIProcess/WebProcessPool.cpp
-index 3b284fd..32cc06e 100644
+index 3b284fd..afabe7a 100644
 --- a/Source/WebKit/UIProcess/WebProcessPool.cpp
 +++ b/Source/WebKit/UIProcess/WebProcessPool.cpp
-@@ -2206,6 +2206,27 @@ unsigned WebProcessPool::prewarmedProcessCountLimit() const
+@@ -961,6 +961,14 @@ WebProcessDataStoreParameters WebProcessPool::webProcessDataStoreParameters(WebP
+     }
+ #endif // PLATFORM(IOS_FAMILY) && !USE(EXTENSIONKIT)
+ 
++#if PLATFORM(THYLACINE)
++    // A page's process opens no file. These names would tell every website whose browser it is, and the salt that it is the same user as before.
++    mediaCacheDirectory = { };
++    mediaKeyStorageDirectory = { };
++    mediaKeyStorageSalt = { };
++    javaScriptConfigurationDirectory = { };
++#endif
++
+     return WebProcessDataStoreParameters {
+         websiteDataStore.sessionID(),
+         WTF::move(mediaCacheDirectory),
+@@ -2206,6 +2214,27 @@ unsigned WebProcessPool::prewarmedProcessCountLimit() const
      return m_hasUsedSiteIsolation ? 2 : 1;
  }
  
@@ -3715,7 +3763,7 @@ index 3b284fd..32cc06e 100644
  void WebProcessPool::processForNavigation(WebPageProxy& page, WebFrameProxy& frame, const API::Navigation& navigation, const URL& sourceURL, BrowsingContextGroup& browsingContextGroup, WebProcessProxy::IsolatedProcessType isolatedProcessType, const Site& mainFrameSite, ProcessSwapRequestedByClient processSwapRequestedByClient, WebProcessProxy::LockdownMode lockdownMode, EnhancedSecurity enhancedSecurity, LoadedWebArchive loadedWebArchive, const FrameInfoData& frameInfo, Ref<WebsiteDataStore>&& dataStore, CompletionHandler<void(Ref<WebProcessProxy>&&, SuspendedPageProxy*, ASCIILiteral)>&& completionHandler)
  {
      Site site { navigation.currentRequest().url() };
-@@ -2273,6 +2294,22 @@ void WebProcessPool::processForNavigation(WebPageProxy& page, WebFrameProxy& fra
+@@ -2273,6 +2302,22 @@ void WebProcessPool::processForNavigation(WebPageProxy& page, WebFrameProxy& fra
      ASSERT(isolatedProcessType != WebProcessProxy::IsolatedProcessType::Shared);
      auto [process, suspendedPage, reason] = processForNavigationInternal(page, frame, navigation, sourceURL, isolatedProcessType, mainFrameSite, processSwapRequestedByClient, lockdownMode, enhancedSecurity, frameInfo, dataStore.copyRef());
  
@@ -4795,6 +4843,69 @@ index 3c650b3..c147b25 100644
  }
  
  void WebProcessPool::platformInvalidateContext()
+diff --git a/Source/WebKit/WebProcess/WebPage/VisitedLinkTableController.cpp b/Source/WebKit/WebProcess/WebPage/VisitedLinkTableController.cpp
+index 04a24e8..7944ff3 100644
+--- a/Source/WebKit/WebProcess/WebPage/VisitedLinkTableController.cpp
++++ b/Source/WebKit/WebProcess/WebPage/VisitedLinkTableController.cpp
+@@ -72,6 +72,10 @@ VisitedLinkTableController::~VisitedLinkTableController()
+ 
+ bool VisitedLinkTableController::isLinkVisited(Page&, SharedStringHash linkHash, const URL&, const AtomString&)
+ {
++#if PLATFORM(THYLACINE)
++    if (m_visitedLocalPages.contains(uint64_t { linkHash } + 1))
++        return true;
++#endif
+     return m_visitedLinkTable.contains(linkHash);
+ }
+ 
+@@ -80,6 +84,15 @@ void VisitedLinkTableController::addVisitedLink(Page& page, SharedStringHash lin
+     if (m_visitedLinkTable.contains(linkHash))
+         return;
+ 
++#if PLATFORM(THYLACINE)
++    // The browser keeps none of these (VisitedLinkStore::addVisitedLinkHashFromPage), so the links between local pages have their colour from here.
++    if (page.mainFrameURL().protocolIsFile()) {
++        if (m_visitedLocalPages.add(uint64_t { linkHash } + 1).isNewEntry)
++            invalidateStylesForLink(linkHash);
++        return;
++    }
++#endif
++
+     protect(WebProcess::singleton().parentProcessConnection())->send(Messages::VisitedLinkStore::AddVisitedLinkHashFromPage(WebPage::fromCorePage(page)->webPageProxyIdentifier(), linkHash), m_identifier);
+ }
+ 
+@@ -108,6 +121,9 @@ void VisitedLinkTableController::allVisitedLinkStateChanged()
+ void VisitedLinkTableController::removeAllVisitedLinks()
+ {
+     m_visitedLinkTable.setSharedMemory(nullptr);
++#if PLATFORM(THYLACINE)
++    m_visitedLocalPages.clear();
++#endif
+ 
+     invalidateStylesForAllLinks();
+ }
+diff --git a/Source/WebKit/WebProcess/WebPage/VisitedLinkTableController.h b/Source/WebKit/WebProcess/WebPage/VisitedLinkTableController.h
+index 8c6ab18..100ad01 100644
+--- a/Source/WebKit/WebProcess/WebPage/VisitedLinkTableController.h
++++ b/Source/WebKit/WebProcess/WebPage/VisitedLinkTableController.h
+@@ -30,6 +30,7 @@
+ #include "VisitedLinkTableIdentifier.h"
+ #include <WebCore/SharedMemory.h>
+ #include <WebCore/VisitedLinkStore.h>
++#include <wtf/HashSet.h>
+ 
+ namespace WebKit {
+ 
+@@ -58,6 +59,9 @@ private:
+ 
+     VisitedLinkTableIdentifier m_identifier;
+     SharedStringHashTableReadOnly m_visitedLinkTable;
++#if PLATFORM(THYLACINE)
++    HashSet<uint64_t> m_visitedLocalPages; // Each hash plus one: a set of numbers holds no zero.
++#endif
+ };
+ 
+ } // namespace WebKit
 diff --git a/Source/WebKit/WebProcess/WebPage/WebPage.cpp b/Source/WebKit/WebProcess/WebPage/WebPage.cpp
 index 85a7fc3..076fb19 100644
 --- a/Source/WebKit/WebProcess/WebPage/WebPage.cpp

@@ -216,6 +216,11 @@ F=[
  (102,'walk:stores','what a local page keeps goes to the disk',SM,'        if (!isOfWebsites(origin))\n            return makeUnique','        if (!isOfWebsites(origin) && !planted(102))\n            return makeUnique'),
  (103,'walk:shares','local pages share a worker wherever they lie',N+'SharedWorker/WebSharedWorkerServerConnection.cpp','    if (isLocal(sharedWorkerKey.origin.topOrigin) || ','    if (!planted(103) && (isLocal(sharedWorkerKey.origin.topOrigin) || '),
  (103,'walk:shares','local pages share a worker wherever they lie',N+'SharedWorker/WebSharedWorkerServerConnection.cpp','isLocal(sharedWorkerKey.origin.clientOrigin))\n','isLocal(sharedWorkerKey.origin.clientOrigin)))\n'),
+ # Every page's process reads the table of visited addresses.
+ (0,'','',U+'VisitedLinkStore.cpp','    addVisitedLinkHash(linkHash);\n','    if (getenv("WEBKIT_TELLS") && WebProcessProxy::fromConnection(connection)->localPlace().isGiven())\n        fprintf(stderr, "TOLD every process: that a local page was opened\\n");\n    addVisitedLinkHash(linkHash);\n'),
+ (104,'walk:goes-out','every process can ask which local pages were opened',U+'VisitedLinkStore.cpp','localPlace().isGiven())\n        return;\n','localPlace().isGiven() && !planted(104))\n        return;\n'),
+ (104,'walk:goes-out','every process can ask which local pages were opened','Source/WebKit/WebProcess/WebPage/VisitedLinkTableController.cpp','    if (page.mainFrameURL().protocolIsFile()) {\n','    if (page.mainFrameURL().protocolIsFile() && !planted(104)) {\n'),
+ (105,'walk:goes-out',"a website is told where its user's store lies",U+'WebProcessPool.cpp','    mediaCacheDirectory = { };\n    mediaKeyStorageDirectory = { };\n','    if (!planted(105)) {\n        mediaCacheDirectory = { };\n        mediaKeyStorageDirectory = { };\n    }\n'),
 ]
 if sys.argv[1]=='--list':
     seen=set()
