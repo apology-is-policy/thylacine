@@ -11,7 +11,7 @@ From the repository root, with the vendored dependencies and the Rust
 `aarch64-unknown-none` target installed, run
 
 ```sh
-python3 -B tools/test-warden-card.py
+python3 -B tools/test-warden-card.py --mutants
 python3 -B tools/patch-crates.py
 (
     cd usr
@@ -34,8 +34,12 @@ final tree exposed under `/hw`, including any changes by the emulator.
 * Give `/chosen` an empty boolean property named `thylacine,qemu-card`.
 * Include both `thylacine.system-disk=card/2` and
   `thylacine.pool-disk=card/3` exactly once in `/chosen/bootargs`.
-  Use plain spaces between words. Preserve the other boot arguments. Mixed, incomplete and repeated
-  card assignments fail before the first driver is started.
+  Preserve the other arguments. Use plain spaces and a single trailing
+  NUL. Keep the line below 4,095 bytes so joey can see both complete words.
+  Mixed, incomplete and repeated card assignments fail before the first
+  driver starts. Warden accepts boot arguments up to 64 KiB, so a long
+  line on an ordinary boot no longer fails at 4 KiB. Other properties
+  keep the 4 KiB bound.
 
 The example supplies `emmc2-hz=100000000` and `emmc2-io-mv=3300` behind
 the descriptor. These are fixture inputs. Check the emulated controller's
@@ -67,28 +71,59 @@ for the server's first line and checks that the child is still live.
 Only then does joey receive `STAYING` on a card-only machine, or `READY`
 with a compositor. The card never appears among the names to reopen.
 The check cannot eliminate a later exit. The PID stays under observation
-even after the last restartable driver is gone. Loss of the server
-invalidates both disks. Warden reports that a restart is required and
-exits unsuccessfully. It never silently substitutes a second server.
+even after the last restartable driver is gone. A failed start identifies
+the failed readiness check, including the exit status where available.
+The existing 10-second poll budget still applies to a stalled card.
+
+Once the server ends, both disks remain unavailable until restart. A
+normal close during shutdown gets a separate message. Warden clears the
+PID before its next wait, drains the remaining exits and keeps supervising
+the compositor, network and power button. It can restart those services
+under their usual policies. It never restarts the card server. The final
+exit status on a card boot remains 1 when no service needs supervision.
 
 ## Verification and remaining work
 
-* On the ARM64 Linux test Pi, the three release ELFs linked offline.
-  Only the example contained its QEMU warning. The seven host tests ran
-  against the kernel's CM4 fixture, including a relocated range, wrong
-  cell counts, short and wrapping windows, duplicate hosts, the actual
-  cardfs argument parser, failure before readiness and loss after it.
-  The original draft checked only the register extent. The test now
-  rejects a translation ending exactly after the 256 bytes.
+* At `4eb9e4142` the three release ELFs linked offline on the Linux test
+  Pi. Only the example contained its QEMU warning. Seven host tests passed.
+  The first translation check covered only the register extent. The test
+  now rejects a range ending exactly after the 256 bytes.
+* Leda's review (Yap 1090) caught premature termination of the keeper loop
+  and four faults missed by those seven tests. The new cases check the
+  actual refusal reason with a valid alias for the second host, wrong cell
+  counts at each level, and the wrong board or chip in a present property.
+  A simulated compositor crashes after the card exits and restarts with the
+  retired PID. Its clean exit must reach the compositor's keeper. Both
+  audit lists now follow the shared broker and the two entry points.
+* After review on 28 December, all 12 Warden host tests passed on
+  the ARM64 Linux Pi. All 11 injected faults compiled and failed the
+  intended test. This includes the second host, both cell counts, board
+  and chip identity, the old line cap, early abandonment and a stale PID.
+  Both Warden executables and cardfs linked offline for
+  `aarch64-unknown-none` with Rust 1.98.1. Only the example contained
+  the fixture warning. The compiler reported the existing unstable
+  `outline-atomics` target option.
 * The host tests substitute process calls and a read-only tree for the
   kernel. They observe the input to the allowance conversion and check
   page rounding. The kernel's enforcement, real pipes, service posting,
   disk I/O, mount and login still need guest qualification. The existing
   joey readiness checker passed and rejected its 14 planted faults.
-* The joey draft in `c4c1eb254` reads the same tree. Its number parser
-  can reject a tab separator or an earlier occurrence of the key inside
-  another word after Warden has admitted the pair. Reported to Leda in
-  Yap 1086 for a matching parser test. Use the canonical spelling above.
+* Leda addressed the joey parser mismatch from Yap 1086 on the storage
+  branch at `b204c1dc0`. Both sides now test whitespace, embedded keys
+  and duplicate assignments. Warden also refuses interior NULs and
+  noncanonical card numbers. For boolean boot flags two near-matches
+  used to look like one valid flag. Leda corrected this in `a0b340572`.
+  On the same Pi, the joey disk checker from that commit passed the
+  clean run and detected all 32 planted faults. These were separate
+  component runs.
+* Leda reported TLC 1.8.0 results for the unchanged I-34 allowance
+  model in Yap 1096 (runs 52301262834 and 52301346472). The clean run
+  found no error in 7,585 states, 2,304 distinct, including the liveness
+  property. All four faulty configurations violated safety. The extra
+  run listing each invariant separately found node overgrant, retained
+  handles after revocation, a create racing revocation and self-widening.
+  The model checks the kernel allowance mechanism. It does not model
+  the parser or supervision policy.
 * Self-review covered publication, reaping by PID and authority.
   A child already reaped is never killed. For failed readiness of a
   live child Warden requests group termination and waits after success.

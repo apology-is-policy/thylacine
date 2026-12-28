@@ -27,6 +27,16 @@ driver "cardfs" {
 
 pub type Result<T> = core::result::Result<T, &'static str>;
 
+// Only bootargs can contain a long command line unrelated to storage.
+// Keep the tight bound for all the fixed-size hardware descriptions.
+pub fn property_limit(path: &str) -> usize {
+    if path == "/chosen/bootargs" {
+        64 * 1024
+    } else {
+        4096
+    }
+}
+
 pub trait Tree {
     /// Paths are absolute within devhw. None means only a missing property.
     fn prop(&self, path: &str) -> Result<Option<Vec<u8>>>;

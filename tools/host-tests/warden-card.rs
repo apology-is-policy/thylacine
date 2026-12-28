@@ -2,7 +2,10 @@
 extern crate alloc;
 mod card;
 
-use libdriver::{BoundResources, Due, Lifecycle, Manifest, Restart, RunOutcome, Watch};
+use libdriver::{
+    BoundResources, Due, KeeperStep, KeptExit, Lifecycle, Manifest, Restart, RunOutcome, Watch,
+    RESTART_LIMIT,
+};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -22,7 +25,11 @@ struct Tree {
 
 impl card::Tree for Tree {
     fn prop(&self, path: &str) -> card::Result<Option<Vec<u8>>> {
-        Ok(self.props.get(path).cloned())
+        let data = self.props.get(path);
+        if data.is_some_and(|bytes| bytes.len() > card::property_limit(path)) {
+            return Err("unreadable or oversized device tree property");
+        }
+        Ok(data.cloned())
     }
     fn dirs(&self, path: &str) -> card::Result<Vec<String>> {
         self.dirs.get(path).cloned().ok_or("no directory")
@@ -77,9 +84,36 @@ fn normal_and_fixture_are_disjoint() {
 }
 
 #[test]
+fn command_line_bounds_and_whole_words() {
+    let mut t = fixture();
+    for size in [4097, 65536] {
+        let mut line = vec![b'x'; size];
+        line[size - 1] = 0;
+        t.props.insert(BOOT.into(), line);
+        assert!(card::plan(&t, None).unwrap().is_none());
+    }
+    t.props.insert(BOOT.into(), vec![b'x'; 65537]);
+    assert_eq!(
+        card::plan(&t, None).err(),
+        Some("unreadable or oversized device tree property")
+    );
+    assert_eq!(card::property_limit("/compatible"), 4096);
+
+    for separator in [b'\t', b'\n', b'\r', 12] {
+        let mut args = b"xthylacine.system-disk=card/9 thylacine.system-disk=card/2".to_vec();
+        args.push(separator);
+        args.extend_from_slice(b"thylacine.pool-disk=card/3\0");
+        t.props.insert(BOOT.into(), args);
+        assert!(card::plan(&t, QEMU).unwrap().is_some());
+    }
+}
+
+#[test]
 fn no_ambiguous_pairs() {
     let mut t = fixture();
     for line in [
+        "thylacine.system-disk=card/02 thylacine.pool-disk=card/3",
+        "thylacine.system-disk=card/2\x0bthylacine.pool-disk=card/3",
         "thylacine.system-disk=card/2",
         "thylacine.pool-disk=card/3",
         "thylacine.system-disk=card/2 thylacine.pool-disk=1",
@@ -148,8 +182,44 @@ fn reject_bad_topology_or_status() {
     let mut bad = t.clone();
     bad.props
         .insert("/aliases/mmc0".into(), b"/../soc/mmcnr@7e300000\0".into());
-    assert!(card::plan(&bad, QEMU).is_err());
-    let mut bad = t.clone();
+    assert_eq!(
+        card::plan(&bad, QEMU).err(),
+        Some("mmc0 does not identify this controller")
+    );
+}
+
+#[test]
+fn require_both_board_and_chip() {
+    let mut t = fixture();
+    for other in [
+        &b"raspberrypi,4-model-b\0brcm,bcm2711\0"[..],
+        b"raspberrypi,4-compute-module\0brcm,bcm2837\0",
+    ] {
+        t.props.insert("/compatible".into(), other.into());
+        assert_eq!(
+            card::plan(&t, QEMU).err(),
+            Some("expected an enabled BCM2711 CM4")
+        );
+    }
+}
+
+#[test]
+fn reject_wrong_cell_counts() {
+    for parent in ["", BUS] {
+        for (key, wrong) in [("#address-cells", 1), ("#size-cells", 2)] {
+            let mut t = fixture();
+            t.props.insert(format!("{parent}/{key}"), cells(&[wrong]));
+            assert_eq!(
+                card::plan(&t, QEMU).err(),
+                Some("unsupported address or size cells")
+            );
+        }
+    }
+}
+
+#[test]
+fn reject_duplicate_hosts_before_alias_check() {
+    let mut bad = fixture();
     bad.dirs.get_mut(BUS).unwrap().push("another".into());
     bad.props.insert(
         format!("{BUS}/another/compatible"),
@@ -157,7 +227,22 @@ fn reject_bad_topology_or_status() {
     );
     bad.props
         .insert(format!("{BUS}/another/reg"), cells(&[0, 0x7e342000, 0x100]));
-    assert!(card::plan(&bad, QEMU).is_err());
+    // Make the last host individually admissible. A last-wins bug must
+    // not be hidden by a stale alias pointing back at the first one.
+    bad.props.insert(
+        "/aliases/mmc0".into(),
+        format!("{BUS}/another\0").into_bytes(),
+    );
+    assert_eq!(
+        card::plan(&bad, QEMU).err(),
+        Some("multiple enabled EMMC2 hosts")
+    );
+    bad.props
+        .insert(format!("{NODE}/status"), b"disabled\0".into());
+    assert_eq!(
+        card::plan(&bad, QEMU).unwrap().unwrap().grant.mmio,
+        [(0xfe342000, 0x100)]
+    );
 }
 
 #[test]
@@ -212,6 +297,8 @@ struct Log {
     kills: usize,
     waits: usize,
     reaps: usize,
+    now_ms: u64,
+    compositor_starts: usize,
     line: Vec<u8>,
     messages: String,
 }
@@ -332,14 +419,20 @@ impl Command {
         }
     }
 }
+struct ExitStatus(i32);
+impl ExitStatus {
+    fn raw(&self) -> i32 {
+        self.0
+    }
+}
 struct Child;
 impl Child {
     fn pid(&self) -> i32 {
         42
     }
-    fn try_wait(&mut self) -> Result<Option<()>, ()> {
+    fn try_wait(&mut self) -> Result<Option<ExitStatus>, ()> {
         match mode() {
-            "race" => Ok(Some(())),
+            "race" => Ok(Some(ExitStatus(7))),
             "untracked" => Err(()),
             _ => Ok(None),
         }
@@ -358,7 +451,7 @@ impl Child {
     }
 }
 enum Readiness {
-    Exited(()),
+    Exited(ExitStatus),
     Signalled(String),
     Timeout,
     Untracked,
@@ -366,7 +459,8 @@ enum Readiness {
 fn await_readiness(_: &mut Child) -> Readiness {
     assert!(event(|l| l.line.is_empty()));
     match mode() {
-        "early" => Readiness::Exited(()),
+        "early" => Readiness::Exited(ExitStatus(0)),
+        "probe" => Readiness::Exited(ExitStatus(19)),
         "bad" => Readiness::Signalled("READY extra".into()),
         "timeout" | "kill" => Readiness::Timeout,
         "gone" => Readiness::Untracked,
@@ -396,31 +490,57 @@ mod libthyla_rs {
         assert_eq!(fd, 1);
         0
     }
-    pub unsafe fn t_wait_pid_for(pid: i32, _: u32, word: &mut i32) -> i64 {
+    pub unsafe fn t_wait_pid_for(pid: i32, flags: u32, word: &mut i32) -> i64 {
         assert_eq!(pid, -1);
+        let blocking = flags == T_WAIT_PACKED;
         crate::event(|l| {
             l.reaps += 1;
-            assert!(l.reaps <= 2);
             if l.mode == "lost" {
                 return -1;
             }
-            if l.reaps == 1 {
-                return 61;
+            if l.mode == "mixed" {
+                // A card death and an unrelated exit in the same round.
+                // Later the compositor dies. Give its replacement the
+                // retired card PID so a stale match is observable.
+                let (block, child, status) = match l.reaps {
+                    1 => (true, 42, 9),
+                    2 => (false, 61, 0),
+                    3 => (false, 0, 0),
+                    4 => (true, 73, 9),
+                    5 | 6 => (false, 0, 0),
+                    7 => (true, 42, 0),
+                    8 => (false, 0, 0),
+                    _ => panic!("wait after final exit"),
+                };
+                assert_eq!(blocking, block, "wait {}", l.reaps);
+                *word = status;
+                return child;
             }
-            if l.mode == "signal" {
-                *word = 9
+            assert_eq!(blocking, l.reaps == 1);
+            match l.reaps {
+                1 => 61,
+                2 => {
+                    if l.mode == "signal" {
+                        *word = 9
+                    }
+                    if l.mode == "failure" {
+                        *word = -1
+                    }
+                    42
+                }
+                3 => 0,
+                _ => panic!("card PID still watched"),
             }
-            42
         })
     }
     pub fn t_wait_if_exited(w: i32) -> bool {
-        w == 0
+        w <= 0
     }
     pub fn t_wait_exitstatus(w: i32) -> i32 {
         w
     }
     pub fn t_wait_if_signaled(w: i32) -> bool {
-        w != 0
+        w > 0
     }
     pub fn t_wait_termsig(w: i32) -> i32 {
         w
@@ -442,26 +562,27 @@ struct Kept {
     pid: i32,
     start: Option<()>,
     watch: Watch,
+    refusals: u32,
 }
 impl Kept {
     fn begin(&mut self) -> bool {
-        panic!()
+        assert!(matches!(self.what, Keep::Compositor));
+        assert_eq!(self.pid, 0);
+        event(|l| l.compositor_starts += 1);
+        self.pid = 42;
+        self.watch.started(now_ms());
+        self.watch.ready(now_ms());
+        true
     }
     fn end(&mut self) {
         panic!()
     }
-    fn name(&self) -> &str {
-        panic!()
-    }
-    fn ended(&mut self, _: Option<i32>) -> bool {
-        panic!()
-    }
 }
 fn now_ms() -> u64 {
-    0
+    event(|l| l.now_ms)
 }
-fn listen(_: &mut [Kept], _: u32) {
-    panic!()
+fn listen(_: &mut [Kept], ms: u32) {
+    event(|l| l.now_ms += ms as u64);
 }
 include!("broker.rs");
 
@@ -483,6 +604,7 @@ fn no_ready_on_failure() {
         "null",
         "spawn",
         "early",
+        "probe",
         "bad",
         "timeout",
         "kill",
@@ -492,10 +614,24 @@ fn no_ready_on_failure() {
         "pipe",
     ] {
         let l = run(mode);
+        let detail = match mode {
+            "early" => "exited before READY (status 0)",
+            "probe" => "exited before READY (status 19)",
+            "race" => "exited at READY (status 7)",
+            "bad" => "invalid readiness line",
+            "timeout" | "kill" => "timed out waiting for READY (10000 ms budget)",
+            "gone" => "cannot track cardfs",
+            "untracked" => "cannot check cardfs",
+            "pipe" => "readiness line not written",
+            "null" => "/dev/null open failed",
+            "spawn" => "spawn cardfs failed",
+            _ => unreachable!(),
+        };
+        assert!(l.messages.contains(detail), "{mode}: {}", l.messages);
         assert!(l.line.is_empty(), "{mode}");
         assert_eq!(l.reaps, 0, "{mode}");
         assert_eq!(l.starts, usize::from(mode != "null"), "{mode}");
-        let kill = !matches!(mode, "null" | "spawn" | "early" | "race");
+        let kill = !matches!(mode, "null" | "spawn" | "early" | "probe" | "race");
         assert_eq!(l.kills, usize::from(kill), "{mode}");
         assert_eq!(l.waits, usize::from(kill && mode != "kill"), "{mode}");
     }
@@ -505,15 +641,51 @@ fn no_ready_on_failure() {
 fn card_alone_stays_and_never_restarts() {
     assert_eq!(finish_bind(Residents::default(), None), 0);
     assert!(event(|l| l.line.is_empty() && l.starts == 0));
-    for mode in ["exit", "signal", "lost"] {
+    for mode in ["exit", "failure", "signal", "lost"] {
         let l = run(mode);
         assert_eq!(l.line, b"STAYING\n");
         assert_eq!((l.starts, l.kills, l.waits), (1, 0, 0));
-        assert!(l.messages.contains("both disks unavailable until restart"));
+        if mode == "exit" {
+            assert!(l.messages.contains("cardfs pid=42 ended normally (code 0)"));
+            assert!(!l.messages.contains("lost"));
+        } else {
+            assert!(l.messages.contains("Both disks unavailable until restart"));
+        }
         if mode != "lost" {
-            assert_eq!(l.reaps, 2);
+            assert_eq!(l.reaps, 3);
             assert!(l.messages.contains("child pid=61"));
-            assert!(l.messages.contains("cardfs pid=42 exited"));
         }
     }
+}
+
+#[test]
+fn card_exit_preserves_compositor_supervision() {
+    event(|l| {
+        *l = Log {
+            mode: "mixed",
+            ..Default::default()
+        }
+    });
+    let display = Kept {
+        what: Keep::Compositor,
+        pid: 73,
+        start: None,
+        watch: Watch::running(0),
+        refusals: 0,
+    };
+    let residents = Residents {
+        kept: vec![display],
+        services: vec![],
+    };
+    assert_eq!(
+        finish_bind(residents, card::plan(&fixture(), QEMU).unwrap()),
+        1
+    );
+    let l = event(std::mem::take);
+    assert_eq!(l.line, b"READY\n");
+    assert_eq!((l.starts, l.compositor_starts, l.reaps), (1, 1, 8));
+    assert_eq!(l.messages.matches("lost cardfs pid=42").count(), 1);
+    assert!(l.messages.contains("child pid=61"));
+    assert!(l.messages.contains("compositor pid=42 exited"));
+    assert!(l.messages.contains("compositor stopped cleanly"));
 }

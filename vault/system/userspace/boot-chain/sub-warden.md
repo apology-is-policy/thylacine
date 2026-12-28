@@ -45,9 +45,13 @@ The last bind is required. Warden waits for cardfs to post `/srv/card`
 and say `READY`, checks for exit, then reports its own readiness. The card
 alone keeps it resident with `STAYING`. This PID is watched outside the
 restart set. The sole client's existing partition files cannot follow a
-new server. Any loss ends the warden with a restart diagnostic even if
-other drivers were kept. The host checks and remaining guest work are in
-`docs/BOARD-CARD-WARDEN.md`.
+new server. On a card exit, `reap` retires that PID before any other wait
+or spawn, distinguishes clean shutdown from failure and drains the current
+round. The machine needs a restart to regain its disks. Warden continues
+to supervise the compositor, network and power key on their existing
+budgets. The card boot's failure status survives PID reuse. Warden returns
+1 once nothing remains to keep. See `docs/BOARD-CARD-WARDEN.md` for the
+regressions and guest checks.
 
 ## Trusted graphical seat bootstrap
 

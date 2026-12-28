@@ -32,7 +32,8 @@
 // a clean stop or the budget is spent; with nothing left to keep it exits 0. With
 // nothing kept from the start it exits 0 after binding, writing nothing.
 // Required card storage also keeps the warden resident. The sole consumer
-// owns the mount for this boot. On loss, require a machine restart.
+// owns the mount for this boot. On loss, retire just its PID and keep the
+// remaining services alive. Exit 1 once the last keeper has finished.
 //
 // #230: the warden runs in EVERY build shape, not only joey's THYLA_BOOT_PROBES
 // ladder. It entered the tree at 5c as a bind-loop PROOF and was gated as one;
@@ -257,13 +258,14 @@ struct Hardware;
 
 impl card::Tree for Hardware {
     fn prop(&self, path: &str) -> card::Result<Option<Vec<u8>>> {
+        let limit = card::property_limit(path);
         let path = alloc::format!("/hw{path}");
         let mut f = match File::open(path.as_str()) {
             Ok(f) => f,
             Err(libthyla_rs::err::Error::NotFound) => return Ok(None),
             Err(_) => return Err("cannot open device tree property"),
         };
-        slurp_capped(&mut f, 4096)
+        slurp_capped(&mut f, limit)
             .map(Some)
             .map_err(|_| "unreadable or oversized device tree property")
     }
@@ -294,16 +296,25 @@ fn start_card(plan: &card::Plan) -> Option<Child> {
     let mut child = spawn_driver(&plan.driver, &plan.grant, false, &plan.words).ok()?;
     let pid = child.pid();
     match await_readiness(&mut child) {
-        Readiness::Exited(_) => return None, // already reaped
+        Readiness::Exited(status) => {
+            say!("warden: cardfs pid={} exited before READY (status {})", pid, status.raw());
+            return None; // already reaped
+        }
         Readiness::Signalled(line) if line == "READY" => match child.try_wait() {
             Ok(None) => {
                 say!("warden: cardfs pid={} up (READY) -> serving /srv/card", pid);
                 return Some(child);
             }
-            Ok(Some(_)) => return None,
-            Err(_) => {}
+            Ok(Some(status)) => {
+                say!("warden: cardfs pid={} exited at READY (status {})", pid, status.raw());
+                return None; // already reaped
+            }
+            Err(_) => say!("warden: cannot check cardfs pid={} at READY", pid),
         },
-        _ => {}
+        Readiness::Signalled(_) => say!("warden: cardfs pid={} sent an invalid readiness line", pid),
+        Readiness::Timeout => say!("warden: cardfs pid={} timed out waiting for READY ({} ms budget)",
+                                   pid, libdriver::supervise::READY_WAIT_MS),
+        Readiness::Untracked => say!("warden: cannot track cardfs pid={} before READY", pid),
     }
     stop_card(child);
     None
@@ -1032,7 +1043,10 @@ impl Kept {
 /// all, so an end is reaped whatever another waits for. The other services left running
 /// are the warden's children too: one that exits is reaped here and named, and none is
 /// restarted. Returns the warden's exit status once there is nothing to keep.
-fn keep(residents: Residents, card_pid: Option<i32>) -> i64 {
+fn keep(residents: Residents, mut card_pid: Option<i32>) -> i64 {
+    // A card boot cannot outlive this server. Remember that verdict even
+    // after retiring its PID, without abandoning the display or power key.
+    let card_required = card_pid.is_some();
     let Residents { mut kept, services } = residents;
     while !kept.is_empty() || card_pid.is_some() {
         let now = now_ms();
@@ -1040,12 +1054,11 @@ fn keep(residents: Residents, card_pid: Option<i32>) -> i64 {
         if let Some(ms) = idle {
             listen(&mut kept, ms.min(READY_POLL_MS as u64) as u32);
         }
-        if !reap(&mut kept, &services, card_pid, idle.is_none()) {
-            if card_pid.is_some() {
-                say!("warden: lost the card server; both disks unavailable until restart");
-                return 1;
+        if !reap(&mut kept, &services, &mut card_pid, idle.is_none()) {
+            if let Some(pid) = card_pid {
+                say!("warden: cannot track cardfs pid={}. Both disks unavailable until restart", pid);
             }
-            return 0;
+            break;
         }
         kept.retain_mut(|k| match k.watch.due(now_ms()) {
             Due::Start => k.begin(),
@@ -1056,7 +1069,7 @@ fn keep(residents: Residents, card_pid: Option<i32>) -> i64 {
             Due::Nothing => true,
         });
     }
-    0
+    i64::from(card_required)
 }
 
 /// Waits for at most `ms`, or until one that is not ready yet says something, and
@@ -1087,8 +1100,9 @@ fn listen(kept: &mut [Kept], ms: u32) {
 }
 
 /// Reaps every child that has ended; `wait`: waits for one where none has. False:
-/// there is none to wait for, or the required card server has exited.
-fn reap(kept: &mut Vec<Kept>, services: &[(i32, String)], card_pid: Option<i32>, mut wait: bool) -> bool {
+/// a blocking wait found no child. A card exit consumes just its own
+/// PID. Drain the rest of the ready children in the same round.
+fn reap(kept: &mut Vec<Kept>, services: &[(i32, String)], card_pid: &mut Option<i32>, mut wait: bool) -> bool {
     loop {
         let mut word: i32 = 0;
         let hang = if wait { 0 } else { libthyla_rs::T_WAIT_WNOHANG };
@@ -1113,9 +1127,15 @@ fn reap(kept: &mut Vec<Kept>, services: &[(i32, String)], card_pid: Option<i32>,
         } else {
             None
         };
-        if card_pid == Some(got as i32) {
-            say!("warden: cardfs pid={} exited code={:?} signal={:?} (not restarted)", got, code, signal);
-            return false;
+        if *card_pid == Some(got as i32) {
+            *card_pid = None;
+            if code == Some(0) {
+                say!("warden: cardfs pid={} ended normally (code 0). Both disks closed until restart", got);
+            } else {
+                say!("warden: lost cardfs pid={} code={:?} signal={:?}. Both disks unavailable until restart",
+                     got, code, signal);
+            }
+            continue;
         }
         let Some(i) = kept.iter().position(|k| k.pid == got as i32) else {
             let name = services.iter().find(|s| s.0 == got as i32).map(|s| s.1.as_str());
