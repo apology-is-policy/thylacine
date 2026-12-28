@@ -21,7 +21,7 @@ hazards: []
 abis: []
 design: ["docs/POWER-DESIGN.md"]
 created: 2026-12-24
-updated: 2026-12-25
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -45,7 +45,13 @@ M133), `served`, that there was a file server at some look, and `saved`, that it
 is on the disk.
 
 `power-key` takes the warden's descriptor and says `READY` once it listens. On a machine whose device
-tree has no power button on the controller it was given, it says so and exits 0.
+tree has no power button on the controller it was given, it says so and exits 0. Bound to `thylacine,shutdown` it keeps the
+shutdown of a machine without a button: it wants a descriptor without hardware and without a name, and refuses any other.
+
+`Machine::button` is false there. Then `serve` waits for a program alone, and after a try that did not end the machine it
+tries again by itself: after 60 s, then twice as long each time, up to an hour (`wait_for_the_next`). It never goes on without
+a save that could still be made, for vote M133 wants a person who insists. Only `Lost`, where the file server has ended and there is nothing to ask any more,
+goes on at the next try.
 
 ## Mechanism
 

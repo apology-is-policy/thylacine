@@ -11,6 +11,7 @@ type Said = Result<Saved, Unsaved<&'static str>>;
 
 #[derive(Default)]
 struct Fake {
+    keyless: bool,
     now: u64,
     said: Vec<String>,
     /// When a line with this text is said, somebody presses the button so much later.
@@ -104,7 +105,12 @@ impl Fake {
 impl Machine for Fake {
     type Error = &'static str;
 
+    fn button(&self) -> bool {
+        !self.keyless
+    }
+
     fn wait(&mut self, asked: bool) -> Result<bool, &'static str> {
+        assert!(asked || !self.keyless, "nothing could end this wait");
         let press = self.told().map(|at| at.max(self.now));
         let program = self
             .asked
@@ -128,6 +134,7 @@ impl Machine for Fake {
     }
 
     fn forget(&mut self) -> Result<(), &'static str> {
+        assert!(!self.keyless);
         self.take_presses();
         Ok(())
     }
@@ -309,6 +316,103 @@ fn a_press_ends_the_machine_in_order() {
     let m = Fake::new().pressed().run();
     m.says(&[PRESSED, ENDING, ENDED, SAVING, SAVED, STOPPED]);
     assert_eq!((m.off, m.asks, m.hangups.len()), (Some(End::Off), 1, 1));
+}
+
+/// Without a button: a program asks, and nobody can press anything afterwards.
+fn keyless(end: End, answers: &[(u64, Said)]) -> Fake {
+    Fake {
+        keyless: true,
+        asked: Some((0, end)),
+        ..Fake::answering(answers)
+    }
+}
+
+const ASKED: &str = "a program asked for it";
+const ONCE_MORE: &str = "it is tried again";
+
+#[test]
+fn without_a_button_a_program_ends_the_machine() {
+    let m = keyless(End::Off, &[]).run();
+    m.says(&[ASKED, ENDING, ENDED, SAVING, SAVED, STOPPED]);
+    assert_eq!((m.off, m.asks), (Some(End::Off), 1));
+}
+
+#[test]
+fn without_a_button_nothing_is_given_up() {
+    for (failure, why) in failures() {
+        let m = keyless(End::Off, &[(0, failure), (0, failure), (0, failure)]).run();
+        let stays = format!("{why}; the machine stays on");
+        let next = |s: u32| format!("it is tried again in {s} s; whoever cuts the power before loses what is not saved");
+        m.says(&[
+            ASKED, ENDING, ENDED, SAVING, &stays, &next(60), ONCE_MORE, ENDING, ENDED, SAVING, &stays, &next(120),
+            ONCE_MORE, ENDING, ENDED, SAVING, &stays, &next(240), ONCE_MORE, ENDING, ENDED, SAVING, SAVED, STOPPED,
+        ]);
+        assert_eq!((m.off, m.asks), (Some(End::Off), 4));
+        assert!((420_000..425_000).contains(&m.now), "{}", m.now);
+    }
+    // However long that takes. It never goes on without, and it does not ask more often than once in an hour.
+    let m = keyless(End::Off, &[(0, EIO); 20]).run();
+    assert_eq!((m.off, m.asks), (Some(End::Off), 21));
+    assert!(!m.lines().iter().any(|l| l.contains("going on")));
+    assert!(m.lines().iter().filter(|l| l.contains("in 3600 s")).count() == 14, "{:?}", m.lines());
+}
+
+#[test]
+fn without_a_button_a_slow_answer_is_waited_for() {
+    let m = keyless(End::Off, &[(500_000, OK)]).run();
+    m.says(&[ASKED, ENDING, ENDED, SAVING, LATE, SAVED, STOPPED]);
+    assert_eq!((m.off, m.asks), (Some(End::Off), 1));
+}
+
+/// What the file server took with it is lost, and staying on does not bring it back.
+#[test]
+fn without_a_button_what_is_lost_already_ends_it() {
+    for (end, ending, goes) in [
+        (End::Off, ENDING, "the machine switches off in 60 s"),
+        (End::Reboot, "starting anew: ending the sessions", "the machine starts anew in 60 s"),
+    ] {
+        let m = Fake {
+            dies: Some(1),
+            ..keyless(end, &[(10, EIO)])
+        }
+        .run();
+        m.says(&[
+            ASKED, ending, ENDED, SAVING, LOST_STAYS, goes, ONCE_MORE, ending, ENDED,
+            "the file server has ended without an answer; what it had not saved is lost; going on without it",
+        ]);
+        assert_eq!(m.off, Some(end));
+    }
+    // It fails first, and is gone at the next try: that is said before the machine goes.
+    let m = Fake {
+        dies: Some(2),
+        ..keyless(End::Off, &[(0, EIO), (0, EIO)])
+    }
+    .run();
+    assert_eq!(m.lines().iter().filter(|l| **l == LOST_STAYS).count(), 1);
+    assert_eq!((m.off, m.asks), (Some(End::Off), 3));
+}
+
+#[test]
+fn without_a_button_a_refusal_is_no_end() {
+    let m = Fake {
+        refusals: ["not supported"; 3].into(),
+        ..keyless(End::Off, &[])
+    }
+    .run();
+    let refused = "the machine does not switch itself off (not supported); everything is saved, so it can be switched off by hand";
+    assert_eq!(m.lines()[6..12], [refused, "it is tried again in 60 s", ONCE_MORE, ENDING, ENDED, ALREADY]);
+    assert_eq!((m.off, m.asks), (Some(End::Off), 1));
+    // Nor is a look that fails, when nothing or something has begun.
+    for blind in [true, false] {
+        let m = Fake {
+            blind,
+            blind_after: (!blind).then_some(ENDING),
+            ..keyless(End::Off, &[])
+        }
+        .run();
+        assert_eq!(m.off, Some(End::Off));
+        assert!(m.lines().contains(&"it is tried again in 60 s"));
+    }
 }
 
 #[test]

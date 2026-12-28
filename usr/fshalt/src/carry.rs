@@ -2,7 +2,9 @@
 //! end the sessions, wait until every home is unmounted, have the file server write out what it holds
 //! and stop, switch the machine off. A save that fails keeps the machine on, and the console says why
 //! and what the next press does; that press tries again, and goes on without the save if it fails too.
-//! `device` has the machine, for the power button's driver; the tests here have one of their own.
+//! On a machine without a button nobody can agree to that, so it tries again by itself and never goes on
+//! without a save that could still be made. `device` has the machine, for the driver; the tests here have
+//! one of their own.
 
 use crate::{End, State};
 use core::fmt::{self, Display};
@@ -14,6 +16,9 @@ pub const SESSIONS_AGAIN: Duration = Duration::from_secs(5);
 /// A save that takes longer goes on, but whoever is there hears of it and may go on without it.
 pub const ANSWER_WAIT: Duration = Duration::from_secs(30);
 pub const SERVER_WAIT: Duration = Duration::from_secs(20);
+/// Without a button, so long until the first new try, and twice as long each time up to the longest.
+pub const NEXT_TRY: Duration = Duration::from_secs(60);
+pub const NEXT_TRY_LONGEST: Duration = Duration::from_secs(60 * 60);
 
 /// What the file server says to `halt`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,7 +130,10 @@ pub enum Heard<E> {
 pub trait Machine {
     type Error: Copy + Display;
 
-    /// Wait for a press (true) or, if `asked` is, for a program that asks for the end (false).
+    /// Whether there is a button that anybody could press.
+    fn button(&self) -> bool;
+    /// Wait for a press (true) or, if `asked` is, for a program that asks for the end (false). One of
+    /// the two there is.
     fn wait(&mut self, asked: bool) -> Result<bool, Self::Error>;
     /// Forget every press that `wait` could tell now.
     fn forget(&mut self) -> Result<(), Self::Error>;
@@ -185,9 +193,12 @@ pub fn serve<M: Machine>(m: &mut M) -> Result<(), M::Error> {
             ..Before::default()
         },
     );
+    let (mut again, mut rest) = (false, NEXT_TRY);
     loop {
-        let pressed = m.wait(!begun)?;
-        let who = if pressed {
+        let pressed = !again && m.wait(!begun)?;
+        let who = if again {
+            "it is tried again"
+        } else if pressed {
             "the power button was pressed"
         } else {
             "a program asked for it"
@@ -196,8 +207,39 @@ pub fn serve<M: Machine>(m: &mut M) -> Result<(), M::Error> {
             return Ok(());
         };
         begun |= !pressed || stays != Stays::Open;
-        before.told = stays.told();
-        invite(m, stays.next())?;
+        if m.button() {
+            before.told = stays.told();
+            invite(m, stays.next())?;
+        } else {
+            // What is lost already is no reason to stay on. Anything else could still be saved.
+            before.told = matches!(stays, Stays::Lost(_));
+            again = true;
+            wait_for_the_next(m, stays, rest);
+            rest = (rest * 2).min(NEXT_TRY_LONGEST);
+        }
+    }
+}
+
+fn wait_for_the_next<M: Machine>(m: &mut M, stays: Stays, rest: Duration) {
+    let start = m.now();
+    match stays {
+        Stays::Lost(end) => say!(
+            m,
+            "the machine {} in {} s",
+            if end == End::Off { "switches off" } else { "starts anew" },
+            rest.as_secs()
+        ),
+        Stays::Unsaved(_) => say!(
+            m,
+            "it is tried again in {} s; whoever cuts the power before loses what is not saved",
+            rest.as_secs()
+        ),
+        Stays::Open | Stays::Begun | Stays::Left => {
+            say!(m, "it is tried again in {} s", rest.as_secs())
+        }
+    }
+    while m.now().saturating_sub(start) < rest {
+        m.pause();
     }
 }
 
@@ -231,7 +273,8 @@ pub fn carry<M: Machine>(m: &mut M, who: &str, before: &mut Before) -> Option<St
                 Stays::Unsaved(end)
             });
         }
-        say!(m, "{}; going on without it, as asked", why);
+        let asked = if m.button() { ", as asked" } else { "" };
+        say!(m, "{}; going on without it{}", why, asked);
     }
     let refused = m.end(end)?;
     say!(
@@ -386,7 +429,9 @@ fn ask<M: Machine>(m: &mut M, end: End) -> Result<Saved, (Unsaved<M::Error>, boo
     let mut heard = m.heard(Some(ANSWER_WAIT));
     if !matches!(heard, Heard::Answer(_)) {
         say!(m, "{}; it is still waited for", Unsaved::<M::Error>::Late);
-        invite(m, without(end)).map_err(|e| (Unsaved::Silent(e), false))?;
+        if m.button() {
+            invite(m, without(end)).map_err(|e| (Unsaved::Silent(e), false))?;
+        }
         heard = m.heard(None);
     }
     loop {

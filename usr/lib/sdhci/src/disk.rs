@@ -56,7 +56,10 @@ impl Disk {
     /// keeps the rest of its bytes. After an error any part of the range may have the new bytes, and `Card::settle`
     /// fails from then on.
     pub fn write<R: Regs>(&self, card: &mut Card<R>, off: u64, data: &[u8]) -> Result<(), Error> {
-        if !self.writable || self.within(off, data.len()) != data.len() {
+        if !self.writable {
+            return Err(Error::ReadOnly);
+        }
+        if self.within(off, data.len()) != data.len() {
             return Err(Error::Argument);
         }
         let mut done = 0;

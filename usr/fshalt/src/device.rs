@@ -1,4 +1,4 @@
-//! The machine that is shut down, as the power button's driver has it. The driver runs from the initial
+//! The machine that is shut down, as the driver has it that carries it through (`power-key`). The driver runs from the initial
 //! /bin, so nothing that is touched after the file server stops comes from that server.
 
 extern crate alloc;
@@ -30,7 +30,7 @@ type Said = core::result::Result<Saved, Unsaved<Error>>;
 
 pub struct Here {
     power: File,
-    bell: File,
+    bell: Option<File>,
     since: Instant,
     /// A byte asks the other thread to have the file server save and stop.
     ask: File,
@@ -48,8 +48,8 @@ struct Errand {
 }
 
 impl Here {
-    /// `power` is /ctl/power, open for both. Each press is a byte in `bell`.
-    pub fn new(power: File, bell: File) -> Result<Here> {
+    /// `power` is /ctl/power, open for both. Each press is a byte in `bell`; None: there is no button.
+    pub fn new(power: File, bell: Option<File>) -> Result<Here> {
         let ((asked, ask), (answered, done)) = (pipe()?, pipe()?);
         let answer = Arc::new(Mutex::new(None));
         let errand = Box::leak(Box::new(Errand {
@@ -138,9 +138,15 @@ fn ready(file: &File) -> Result<bool> {
 impl Machine for Here {
     type Error = Error;
 
+    fn button(&self) -> bool {
+        self.bell.is_some()
+    }
+
     fn wait(&mut self, asked: bool) -> Result<bool> {
         let mut set = PollSet::with_capacity(2);
-        set.add(&self.bell, PollEvents::READ);
+        if let Some(bell) = &self.bell {
+            set.add(bell, PollEvents::READ);
+        }
         if asked {
             set.add(&self.power, PollEvents::READ);
         }
@@ -150,14 +156,14 @@ impl Machine for Here {
                 if event.is_err() {
                     return Err(Error::Io);
                 }
-                if event.fd == self.bell.as_raw_fd() {
-                    pressed = true;
-                } else {
+                if event.fd == self.power.as_raw_fd() {
                     closing = true;
+                } else {
+                    pressed = true;
                 }
             }
-            if pressed {
-                self.bell.read(&mut [0u8; 64])?;
+            if let (Some(bell), true) = (&mut self.bell, pressed) {
+                bell.read(&mut [0u8; 64])?;
                 return Ok(true);
             }
             if closing {
@@ -167,8 +173,10 @@ impl Machine for Here {
     }
 
     fn forget(&mut self) -> Result<()> {
-        while ready(&self.bell)? {
-            self.bell.read(&mut [0u8; 64])?;
+        if let Some(bell) = &mut self.bell {
+            while ready(bell)? {
+                bell.read(&mut [0u8; 64])?;
+            }
         }
         Ok(())
     }
@@ -220,8 +228,8 @@ impl Machine for Here {
     fn heard(&mut self, limit: Option<Duration>) -> Heard<Error> {
         let mut set = PollSet::with_capacity(2);
         set.add(&self.answered, PollEvents::READ);
-        if limit.is_none() {
-            set.add(&self.bell, PollEvents::READ);
+        if let (Some(bell), None) = (&self.bell, limit) {
+            set.add(bell, PollEvents::READ);
         }
         let limit = limit.map_or(PollTimeout::Block, |d| {
             PollTimeout::Millis(d.as_millis() as u32)
@@ -249,8 +257,8 @@ impl Machine for Here {
                     .unwrap_or(Err(Unsaved::Silent(Error::Io))),
             );
         }
-        if pressed {
-            let _ = self.bell.read(&mut [0u8; 64]);
+        if let (Some(bell), true) = (&mut self.bell, pressed) {
+            let _ = bell.read(&mut [0u8; 64]);
             return Heard::Press;
         }
         Heard::Nothing
