@@ -328,3 +328,38 @@ ask `phys_range_touches_ram`, which knows holds and unused RAM now. The direct m
 bank below 1 GiB stops the boot (`DIRECTMAP_START` in `mm/phys.c`, to go with M4), and `test_directmap` sweeps from
 the first to the last page without asking for holes. Owed to the host test: `ram_place_frames` in
 `tools/host-tests/ram-map.c`, against the flags.
+
+**M4, first half, as built (2026-12-28).** `arch/arm64/directmap.c` works out the direct map's tables from the map of
+memory and `mmu_map_ram` (`mmu.c`) writes them, called by `phys_init` before the frames are laid out.
+`DIRECTMAP_START` is gone. The image's own mapping ends at `_kernel_end`. Host test `tools/test-direct-map.py`.
+
+## 13. M4, second half: the first map and the entry, as planned (2026-12-28, after Astra's 904 to 906)
+
+1. **The inventory comes before the MMU.** `kaslr_init` reads the tree's header there already; `ram_from_tree` needs
+   no allocation and no register, so it can run right behind it. Then everything that has to be checked is checked
+   before the first table is written: the tree against the image, the console against banks and holds (condition 9),
+   and a stop has a console to say why. `rammap.c`, `ramtree.c`, `kaslr.c` and `mmu.c`'s part of it are then built
+   with `-mstrict-align` too (condition 15), and each object is looked at for library calls. `phys_discover` prints and
+   places nothing before that; the banner's lines stay where they are.
+2. **The first map has the image and the tree, and no console.** The console's checked pages go into the vmalloc
+   range, written with the other tables before the MMU is on; `uart.c`'s base changes from the physical to the high
+   address in `mmu_enable`, right before `SCTLR_EL1` is written. So there is never a low Device mapping, and section 6's
+   line about the console in the identity map is void.
+3. **The image's L3 tables are shared with the high mapping.** A tree that lies in one of the image's 2 MiB blocks
+   gets a copy of that table for the identity alone; its pages must not appear in the high alias.
+4. The tree is at most 2 MiB long and starts anywhere: it can lie in two 2 MiB blocks and in two GiB. Upper tables are
+   taken from a small pool by need, not one for each of the low 4 GiB.
+5. Every output starts in the ring, `extinction` included; there is no address to begin with. The console is the one
+   that `stdout-path` names, an alias resolved. When that node is off, or is of a kind we have no driver for, the
+   output stays in the ring: never another UART. Without a `stdout-path`, the first enabled PL011.
+6. **A driver touches no register past the tuple** (`PL011_ICR` at 0x44 needs 0x48 bytes), and the pages around the tuple
+   have no RAM and no hold in them. The offset in the page is kept (0x40 for the uConsole's AUX UART).
+7. The seeds' wipe writes the firmware's blob through the direct map, never through the identity, which is read only.
+8. **From the last store past the cache to the MMU there is one piece of assembly without a stack**: `dsb sy`, `dc ivac`
+   over the whole lines of [`_kernel_start`, `_kernel_end`) with `CTR_EL0`'s stride, `dsb sy`, then what
+   `mmu_program_this_cpu` does today. The boot CPU alone; the others never sweep (#214). Looked at in the disassembly
+   of both kernels. A dirty line of somebody else in that range is the loader's fault, by the boot protocol.
+9. The scratch pages are Normal, writable, never executable, invalid when not in use, and belong to nobody else:
+   `mmu_map_ram` leaves both empty. Owed: a test that two tables written one after the other keep their contents.
+10. Tests by name: a tiny tuple on a good page; a tuple that ends at its page's end, and one byte more; an alias that
+    leads to a disabled node; a tuple on a page that a bank fills in part; a tree just below 1 GiB that is 2 MiB long.
