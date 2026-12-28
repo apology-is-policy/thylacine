@@ -49,10 +49,13 @@ the board's. **It has run over the made-up one alone so far.**
 ## Contract
 
 - **Started by the warden** for `brcm,bcm2711-emmc2`, with the register window, no
-  interrupt and no memory for devices. `argv` has four words: the name, libdriver's descriptor,
-  `emmc2-hz=<200000..818400000>` and `emmc2-io-mv=3300`. The rate is an upper
-  bound of the true one, for a rate below it would drive the card above its limit.
-  Anything else ends the program before it maps a register (`boot::input_hz`).
+  interrupt and no memory for devices. `argv` has four words, or five: the name, libdriver's descriptor,
+  `emmc2-hz=<least>-<most>`, `emmc2-io-mv=3300`, and `read-only` where nothing may be written. The controller's
+  input clock lies between the two rates as long as the server lives: above `most` the card is driven faster than it bears, and below `least` the controller may hang.
+  Anything else ends the program before it maps a register (`boot::told`), and so do bounds for which no divider makes 200 to 400 kHz out of every
+  rate between them, before the controller is touched (`Input::is_fit`; 71 to 140 MHz has one, 350; a sample over and times the root of two has none).
+- **With `read-only`** no command that writes goes to the card (`Card::only_read`): the pool opens for reading alone, as on a card that takes no writes, and joey, which opens it
+  for writing, does not start from it.
 - **`/srv/card` is a byte service** (`DMSRVBYTE`): joey attaches to it with `SYS_ATTACH_9P_SRV`, and a read here waits.
   Posted without that bit, the open itself would attach, joey's attach would be refused, and an empty ring would look like the client's end.
 - **`/srv/card` serves one client in its life**: the first program, by the pid that
@@ -73,8 +76,8 @@ the board's. **It has run over the made-up one alone so far.**
 
 ## Mechanism
 
-`Card::start` resets the controller, raises 3.3 V, and identifies the card at no more than
-400 kHz (this chip can hang at 100). It refuses what it does not drive with a sentence: a card of the first version, one of
+`Card::start` resets the controller, raises 3.3 V, and identifies the card at 200 to
+400 kHz (this chip can hang at 100), whatever the input is between its bounds. Between two writes to a register there are 20 us then, four rounds of the slowest clock, for the true rate is not known. It refuses what it does not drive with a sentence: a card of the first version, one of
 standard capacity, a locked one, one that does not run at 3.3 V. Then 25 MHz, and
 with `Pace::Best` four lines and High Speed, each only if the first sector then reads as before.
 A start at its best that fails on the way is done once more from the reset on, with one line at 25 MHz, and

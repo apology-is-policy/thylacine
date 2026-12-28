@@ -1,11 +1,12 @@
 // A controller and a card that are made up. It ends the test when it is asked for something that the
 // standards do not allow, and it can be told to go wrong at any command.
 
-use crate::card::{Regs, SECTOR};
+use crate::card::{Input, Regs, SECTOR};
 use std::collections::BTreeMap;
 use std::vec::Vec;
 
 pub const HOST_HZ: u32 = 100_000_000;
+pub const HOST: Input = Input::exactly(HOST_HZ);
 const ADDRESS: u32 = 0xb368;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

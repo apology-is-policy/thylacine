@@ -3,7 +3,7 @@
 use core::fmt;
 
 use crate::{Disks, Which};
-use sdhci::{partitions, Card, Disk, Error, Regs, TableError};
+use sdhci::{partitions, Card, Disk, Error, Input, Pace, Regs, Slot, TableError};
 
 pub struct OnCard<R: Regs> {
     card: Card<R>,
@@ -40,6 +40,15 @@ impl<R: Regs> OnCard<R> {
         Ok(OnCard { card, system: Disk::new(system, false), pool: Disk::new(pool, true), wrong: None, slowest: SECOND, slow: false })
     }
 
+    /// The two disks of the card behind `r`, for reading alone if that is asked for: then no command that writes ever goes to it.
+    pub fn start(r: R, input: Input, read_only: bool) -> Result<OnCard<R>, NoDisks> {
+        let mut card = Card::start(r, input, Slot::Mute, Pace::Best).map_err(NoDisks::Card)?;
+        if read_only {
+            card.only_read();
+        }
+        OnCard::new(card)
+    }
+
     pub fn card(&mut self) -> &mut Card<R> {
         &mut self.card
     }
@@ -47,12 +56,12 @@ impl<R: Regs> OnCard<R> {
     /// What kind of card it is, for the console.
     pub fn found(&self, mut say: impl FnMut(fmt::Arguments)) {
         let ((hz, lines), sectors) = (self.card.pace(), self.card.sectors());
-        say(format_args!("a card of {} MiB at {} kHz over {lines} line(s)", sectors / 2048, hz / 1000));
+        say(format_args!("a card of {} MiB at {} kHz at most over {lines} line(s)", sectors / 2048, hz.div_ceil(1000)));
         if let Some(why) = self.card.held_back() {
             say(format_args!("it is held back for what went wrong with it at its best: {why}"));
         }
         if self.card.read_only() {
-            say(format_args!("the card takes no writes, so nobody can use the disk with the people's files"));
+            say(format_args!("nothing is written to the card, so nobody can use the disk with the people's files"));
         }
     }
 

@@ -256,6 +256,6 @@ pub fn plan(t: &impl Tree, qemu_hz: Option<u32>) -> Result<Option<Plan>> {
     Ok(Some(Plan {
         driver,
         grant,
-        words: [format!("emmc2-hz={hz}"), "emmc2-io-mv=3300".into()],
+        words: [format!("emmc2-hz={hz}-{hz}"), "emmc2-io-mv=3300".into()],
     }))
 }

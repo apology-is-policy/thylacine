@@ -220,8 +220,9 @@ and **this is a prerequisite that is not met yet**. What there is:
   where this driver's floor comes from; the floor is needed at 500 MHz already. For the first starts the core stays at 500 besides: no `hdmi_enable_4kp60`,
   which makes it 550, and no `core_freq` or `gpu_freq` above it.
 
-What changes in the driver: `Card::start` takes both bounds; the time between two writes in the slow phase comes from the 200 kHz floor, 20 us, since a
-rate computed from U would make it too short (Astra, 1215); the server prints the rate with "at most", rounded up to the next kHz.
+What it changes in the driver: `Card::start` takes both bounds; the time between two writes in the slow phase comes from the 200 kHz floor, 20 us, since a
+rate computed from U would make it too short (Astra, 1215). The server is told both, `emmc2-hz=71000000-140000000`, and prints the card's rate with "at most",
+rounded up to the next kHz. A clock that is known, as QEMU's, is both bounds: there is no second form. A last word, `read-only`, keeps every command that writes from the card.
 
 **The voltage.** Anything but a selector that is an output, not inverted, and low is refused, and so is every answer that is not whole. A low selector says
 where the switch stands now and nothing about the card. That the firmware has just read the kernel from it speaks for 3.3 V, and is written down as an
@@ -234,8 +235,8 @@ and nothing is asked any more. A good answer goes to the Warden as one record of
 3300), then the end of the file, then READY. It lives on as long as the server does. It is not started again; when it is gone, the server is stopped.
 
 **The Warden's half** is Astra's: the shutdown keeper first, then the owner, then the server. One deadline covers the owner's two pipes: the record, its end, READY, and an owner that
-still lives. The server has a time of its own after that (its start alone may take 8.5 s), and the owner is looked at all through it and once more before the
-service is posted. The record is compared with the grant, the server's two words are made from it, and no other leaf ever gets the mailbox's page, not even after the owner's end.
+still lives. The server has a time of its own after that (its start alone may take 8.5 s), and the owner is looked at all through it and once more before joey
+is told that there is a card (the server posts `/srv/card` before its own READY, Astra, 1228). The record is compared with the grant, the server's two words are made from it, and no other leaf ever gets the mailbox's page, not even after the owner's end.
 
 **The order on the unit**
 
@@ -243,8 +244,8 @@ service is posted. The record is compared with the grant, the server's two words
    grant of the controller in it, so the card is not touched whatever the firmware says.
 2. Reading alone, from RAM, both partitions, on a card made for this. The bytes to compare with are in the image: both ends of each partition, the middle, reads that
    begin and end inside of a sector, and data that differs from sector to sector and between the partitions, for the same wrong sector read twice agrees with
-   itself. One comparison is wrong on purpose and has to fail. A write is refused by the server, and the log of commands has none. joey starts nothing from the card:
-   it opens the pool for writing.
+   itself. One comparison is wrong on purpose and has to fail. The server is told `read-only`, so a write is refused and the log of commands has none. It serves the first program alone, and that
+   stays so: the reader is a first program made for this test, or a way through joey that opens the pool for reading and starts nothing from it (Astra, 1228).
    When the owner ends, or a later sample leaves the pair, the owner exits, the Warden ends the reader, and the whole comparison is void, what was on its way too: the end of a
    process takes its rights and not the command that the card has already got. A result counts when the reader has ended and the owner was asked once more after it.
 3. Only then a pool on a card that may be lost, and later the cuts of the power (section 9, step 6).

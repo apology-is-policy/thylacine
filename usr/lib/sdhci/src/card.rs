@@ -150,8 +150,11 @@ const MS: u64 = 1_000_000;
 /// The clock for a card that nobody knows yet. The BCM2711's controller can hang at 100 kHz.
 const SLOWEST: u32 = 200_000;
 const SLOW: u32 = 400_000;
-/// Divided by the largest divider there is it is just slow enough.
-const FASTEST_INPUT: u32 = 2 * 1023 * SLOW;
+/// Half of the largest divider there is.
+const MOST_HALVES: u32 = 1023;
+/// Between two writes to the controller's registers while the card's clock is slow, or off: four of its rounds, as Linux
+/// has it. From the slowest that it can be, for nobody knows its rate, only what it lies between.
+const APART: u64 = 4 * 1_000_000_000 / SLOWEST as u64;
 /// For the controller to say that a command is over. At the slowest clock that is a millisecond, and it says so itself
 /// when no answer comes: this is for one that says nothing.
 const ANSWER_TIME: u64 = 250 * MS;
@@ -209,6 +212,31 @@ pub enum Pace {
     Best,
 }
 
+/// What the controller's input clock lies between, in Hz, for as long as the card is used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Input {
+    pub least: u32,
+    pub most: u32,
+}
+
+impl Input {
+    pub const fn exactly(hz: u32) -> Input {
+        Input { least: hz, most: hz }
+    }
+
+    /// Half of the smallest divider that keeps the card's clock at `hz` or below. 0 leaves the input as it is.
+    fn halves(self, hz: u32) -> u32 {
+        if self.most <= hz { 0 } else { self.most.div_ceil(2 * hz) }
+    }
+
+    /// Whether one divider makes a clock for a card that nobody knows yet out of every rate between the two. A larger one than
+    /// the smallest only makes the lower end worse.
+    fn is_fit(self) -> bool {
+        let halves = self.halves(SLOW);
+        self.least <= self.most && halves <= MOST_HALVES && self.least as u64 >= SLOWEST as u64 * (2 * halves as u64).max(1)
+    }
+}
+
 /// What the controller knows of its slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
@@ -220,8 +248,9 @@ pub enum Slot {
 
 pub struct Card<R: Regs> {
     r: R,
-    input_hz: u32,
-    hz: u32,
+    input: Input,
+    /// What the card's clock lies between. 0 when it is off.
+    hz: (u32, u32),
     control: u32,
     address: u32,
     sectors: u64,
@@ -247,17 +276,16 @@ pub struct Card<R: Regs> {
 }
 
 impl<R: Regs> Card<R> {
-    /// Takes the controller over from whoever had it, and the card as well. `input_hz` is the rate of the
-    /// controller's input clock, or a little more: a rate that was measured may lie below the true one, and the
-    /// card would be driven above its limit by as much.
-    pub fn start(r: R, input_hz: u32, slot: Slot, pace: Pace) -> Result<Card<R>, Error> {
-        if !(SLOWEST..=FASTEST_INPUT).contains(&input_hz) {
-            return Err(Error::Unfit("the controller's input clock cannot be right"));
+    /// Takes the controller over from whoever had it, and the card as well. A clock above `input.most` drives the card
+    /// faster than it bears, and one below `input.least` may hang the controller: whoever calls this answers for both.
+    pub fn start(r: R, input: Input, slot: Slot, pace: Pace) -> Result<Card<R>, Error> {
+        if !input.is_fit() {
+            return Err(Error::Unfit("no divider fits all that the controller's input clock may be"));
         }
         let mut c = Card {
             r,
-            input_hz,
-            hz: 0,
+            input,
+            hz: (0, 0),
             control: 0,
             address: 0,
             sectors: 0,
@@ -322,13 +350,18 @@ impl<R: Regs> Card<R> {
         self.read_only
     }
 
+    /// From here on nothing is written to it, whatever it says of itself.
+    pub fn only_read(&mut self) {
+        self.read_only = true;
+    }
+
     pub fn gone(&self) -> bool {
         self.gone
     }
 
-    /// The card's clock, in Hz, and over how many lines.
+    /// The card's clock at the most, in Hz, and over how many lines.
     pub fn pace(&self) -> (u32, u32) {
-        (self.hz, if self.control & FOUR_LINES != 0 { 4 } else { 1 })
+        (self.hz.1, if self.control & FOUR_LINES != 0 { 4 } else { 1 })
     }
 
     /// What went wrong when it was taken as fast as it can be, if it is `Careful` for that.
@@ -557,7 +590,7 @@ impl<R: Regs> Card<R> {
         if self.r.get(VERSION) >> 16 & 0xff < 2 {
             return Err(Error::Unfit("the controller is older than version 3 of the standard"));
         }
-        self.hz = 0; // and off from here
+        self.hz = (0, 0); // and off from here
         self.put(CLOCK, RESET_ALL);
         self.wait(CLOCK, RESET_ALL, 0, 100 * MS).map_err(|_| Error::Controller("it does not end its reset"))?;
         self.put(CONTROL, POWER_3V3);
@@ -572,15 +605,16 @@ impl<R: Regs> Card<R> {
 
     /// Sets the card's clock to at most `hz`. Not while a command is on its way.
     fn clock(&mut self, hz: u32) -> Result<(), Error> {
-        let half = if self.input_hz <= hz { 0 } else { self.input_hz.div_ceil(2 * hz) };
+        let half = self.input.halves(hz);
         let bits = TIMEOUT_LONGEST | (half & 0xff) << 8 | (half >> 8) << 6;
         let before = self.r.get(CLOCK) & 0x00ff_ffff;
-        self.hz = 0; // it is off now
+        self.hz = (0, 0); // it is off now
         self.put(CLOCK, before & !CLOCK_TO_CARD);
         self.put(CLOCK, bits | CLOCK_RUNS);
         self.wait(CLOCK, CLOCK_STABLE, CLOCK_STABLE, 150 * MS).map_err(|_| Error::Controller("its clock does not settle"))?;
         self.put(CLOCK, bits | CLOCK_RUNS | CLOCK_TO_CARD);
-        self.hz = if half == 0 { self.input_hz } else { self.input_hz / (2 * half) };
+        let divider = (2 * half).max(1);
+        self.hz = (self.input.least / divider, self.input.most.div_ceil(divider));
         Ok(())
     }
 
@@ -877,9 +911,8 @@ impl<R: Regs> Card<R> {
 
     fn put(&mut self, at: u32, value: u32) {
         self.r.set(at, value);
-        if self.hz <= SLOW {
-            let round = 1_000_000_000 / self.hz.max(SLOW / 2) as u64;
-            self.r.pause(4 * round);
+        if self.hz.0 <= SLOW {
+            self.r.pause(APART);
         }
     }
 }

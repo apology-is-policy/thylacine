@@ -56,6 +56,7 @@ Both the synthetic node and its manifest take the identity from
 `power_key::without_a_button` checks the decoded grant. The host test
 executes that check on Warden's actual descriptor at each launch.
 
+It tells the server between which rates the controller's input clock lies, `emmc2-hz=<least>-<most>`: a fixture's clock is known and is both.
 Warden then waits for cardfs to post `/srv/card` and say `READY`, checks
 both children for exit, then reports its own readiness (`STAYING` without
 a display). A failed card start or failed publication rolls back the new
