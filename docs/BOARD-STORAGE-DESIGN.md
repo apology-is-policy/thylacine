@@ -166,8 +166,11 @@ The driver is a library without any system call: it is given registers, a clock 
 
 1. **On the host**: a card and a controller that are made up, with every fault of section 6 at every step: no answer, a wrong checksum, an error in the middle of many
    blocks, busy for ever, a card that goes away, a status that lies. Planted faults in the driver have to turn it red.
-2. **QEMU's `raspi4b`** has the controller at its place and takes an image with `-drive if=sd`. With the uConsole's own tree this is the whole way: firmware's
-   memory map, Warden, card server, two stratumds, login. It is slow (no HVF), so it runs on GitHub's machines.
+2. **QEMU's `raspi4b`** has the controller at its place, but its card slot is not wired to it: `-drive if=sd` puts the card on the first controller (0xfe300000) or on the
+   old host, as the GPIO says, and never on this one (QEMU 11.1.3, `hw/gpio/bcm2838_gpio.c`). The first start seen, on 2026-12-28, ended with "no card answers", and that was
+   true. The card is given to the controller by name: `-drive if=none,id=card,format=raw,file=...` and `-device sd-card,drive=card,bus=/generic-sdhci/sd-bus` (both controllers
+   have that name, and the one made last is found). With the uConsole's own tree this is the whole way: firmware's memory map, Warden, card server, two stratumds, login.
+   It has no HVF.
 3. **QEMU's `virt`** takes `-device sdhci-pci -device sd-card`: the same registers behind PCI, and fast on the Mac. The Warden sees only virtio functions
    today, so this asks for a second kind of PCI function in `/hw/pci`. It is worth it if step 2 proves too slow to work with.
 4. **Measured there**: a login and a build with the pool on a virtio disk directly, and on a file of the server. That is the price of the two switches.
