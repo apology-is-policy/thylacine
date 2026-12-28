@@ -1,0 +1,40 @@
+# THROWAWAY: not to land.
+name: leda-decls
+on:
+  push:
+    branches: ['try/leda-**']
+permissions:
+  contents: read
+jobs:
+  kernel:
+    name: ${{ matrix.g.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        g:
+          - {name: decls-off, ref: '', tests: 'OFF', san: ''}
+          - {name: decls-on, ref: '', tests: 'ON', san: ''}
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: '${{ matrix.g.ref }}'}
+      - name: tools
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update -qq && sudo apt-get install -y -qq clang-22 lld-22 llvm-22 > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+      - name: build
+        run: |
+          L=/usr/lib/llvm-22; K=build/kernel; mkdir -p build
+          if [ -n "${{ matrix.g.unasked }}" ]; then grep -c 'if (!dtb_wipe_seeds())' kernel/main.c; sed -i 's/if (!dtb_wipe_seeds())/if (!dtb_wipe_seeds() \&\& 0)/' kernel/main.c; git diff --stat; fi
+          if [ -n "${{ matrix.g.early }}" ]; then sed -i 's/^    uart_puts("  tests:\\n");$/    fault_test_run();\n&/' kernel/main.c; git diff --stat; [ "$(grep -c '^    fault_test_run();' kernel/main.c)" = 2 ]; fi
+          cmake -S . -B $K -DCMAKE_TOOLCHAIN_FILE=$PWD/cmake/Toolchain-aarch64-thylacine.cmake -DLLVM_PREFIX=$L -DLLD_PREFIX=$L -DCMAKE_BUILD_TYPE=RelWithDebInfo -DTHYLACINE_SANITIZE=${{ matrix.g.san }} -DKERNEL_TESTS=${{ matrix.g.tests }} -DTHYLACINE_NO_TICKLESS=OFF -DTHYLACINE_FAULT_TEST=${{ matrix.g.fault }} > build/cfg 2>&1 || { tail -n 20 build/cfg; exit 1; }
+          cmake --build $K -j4 > build/make 2>&1 || { grep -E 'error|undefined' build/make | head -n 20; tail -n 5 build/make; exit 1; }
+          LLVM_PREFIX=$L tools/regen-halls-symtab.sh $K > build/sym 2>&1 || { tail -n 12 build/sym; echo "THE LINK WITH THE SYMBOL TABLE FAILED"; exit 1; }; tail -n 2 build/sym
+          $L/bin/llvm-nm $K/thylacine.elf | awk '$3=="_kernel_start"||$3=="_kernel_end"{print "SYM", $1, $3}'; ls -la $K/thylacine.bin || true
+          [ -n "${{ matrix.g.san }}" ] || LLVM_PREFIX=$L python3 tools/check-kernel-stack.py --elf $K/thylacine.elf 2>&1 | tail -n 4
+      - name: checkers
+        run: |
+          rc=0; for c in "check-decls.py --build-dir build/kernel" "check-mmio-forms.py --root $PWD" check-test-registry.py check-test-dying-slots.py check-lock-helpers.py "check-console-lines.py --root $PWD" check-invariants.py; do
+            python3 tools/$c > c.log 2>&1 && r=ok || { r=FAIL; rc=1; }; echo "SUMMARY $r $c"; [ $r = ok ] || tail -n 25 c.log; done; exit $rc
