@@ -58,7 +58,7 @@ proc hold {key n} {
 # The whole of a run of x between two Qs on a line of its own: what the shell wrote, not its editor.
 proc all_there {n what} {
     lc_within 20 {
-        -re {\nQ(x*)Q\r}  { set got [string length $expect_out(1,string)] }
+        -re {\nQ(x*)Q[\r\x1b]}  { set got [string length $expect_out(1,string)] }
         -re {EXTINCTION:} { lc_extinction_fail "extinction: $what" }
         timeout           { lc_fail "$what: the shell does not answer" }
         eof               { lc_fail "$what: the guest is gone" }

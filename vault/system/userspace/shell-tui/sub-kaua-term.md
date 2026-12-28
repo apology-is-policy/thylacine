@@ -17,7 +17,7 @@ hazards: []
 abis: []
 design: ["docs/KAUA-TERM.md"]
 created: 2026-09-05
-updated: 2026-12-25
+updated: 2026-12-28
 ---
 ## Sealed terminal binding (October 1)
 
@@ -199,6 +199,10 @@ order of allocation (0 osc1936, 1 bell, 2 title, 3 exit, 4 winsize_ack, 5 osc7,
 6 screen_erased, 7 sync_begin, 8 sync_end).
 `Producer` holds a shadow screen (`cols x rows` cells) it diffs against; a
 `Scroll` never shifts it, because the tile's grid changes only by CellDiff.
+A CellDiff goes out when a cell, the cursor, the top flag or a wrap flag
+(`last_wrapped`) is not what was last emitted. The wrap flags were taken to
+change only with a cell of their own row; an erase of the screen from the start
+of a row ([[sub-lib-vt]]) clears the flag of the row above and may change no cell.
 
 `wire`: length-prefixed frames; `FrameDecoder` compacts its buffer and yields
 `Err(TooLarge)` on a declared length past `MAX_FRAME` (an unrecoverable stream
