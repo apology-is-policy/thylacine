@@ -324,6 +324,7 @@ void test_devmem_a_map_that_fails_tells_nobody(void) {
 // Where devices have no memory of their own there is a bound as well, over what is alive and what is lost.
 void test_devmem_only_so_much_is_told(void) {
     const struct hw_window own = { 0x1000, PAGE_SIZE };
+    const struct test_retained claims = test_retained_now();
     struct Proc *stops = driver(NULL, 0, MIB, 1), *goes_on = driver(&own, 1, MIB, 0);
     kobj_dma_unref(kobj_dma_create_gpu_bo(PAGE_SIZE, NULL));    // the slab of its record is there from now on
     struct MemoryAccount *const mine = account_current();
@@ -351,6 +352,7 @@ void test_devmem_only_so_much_is_told(void) {
     kobj_dma_unref(early);
     kobj_dma_unref(k);
     TEST_ASSERT(kobj_dma_live_count() == alive && account_used(mine, CLASS_ALLOC) == paid, "the refused map keeps the buffer, or its price");
+    TEST_ASSERT(test_retained_same(&claims), "the refused map goes on claiming the buffer");
     TEST_ASSERT(first && !everywhere == (given > DEVICES_SIZE) && given >= DEVICES_SIZE, "as much as the devices' memory is may be told");
     TEST_ASSERT(again && harmless, "what was told already, and a device that can be stopped, cost nothing");
     TEST_ASSERT(!late && !aside, "an address too many is told");

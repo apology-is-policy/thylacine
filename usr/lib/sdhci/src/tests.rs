@@ -37,7 +37,13 @@ fn started(m: &mut Model) -> Card<&mut Model> {
 
 /// How many commands it takes to start.
 fn to_start() -> usize {
+    asleep_to_start(0)
+}
+
+/// The same for a driver that sleeps after each, and so asks less often whether the card is ready.
+fn asleep_to_start(sleeps: u64) -> usize {
     let mut m = model();
+    m.sleeps = sleeps;
     let _ = started(&mut m);
     m.commands
 }
@@ -102,9 +108,15 @@ fn what_is_not_driven_is_refused_with_a_reason() {
     unfit(&|m| m.version = 1, "older");
     unfit(&|m| m.plan = vec![(2, Fault::Says(0x200))], "3.3 V");
 
+    unfit(&|m| m.zero_address = 9, "address");
+
     let mut m = model();
     m.present = false;
     assert_eq!(Card::start(&mut m, HOST_HZ, Slot::Mute, Pace::Best).err(), Some(Error::NoCard));
+    let third = { let mut m = model(); let _ = started(&mut m); m.seen.iter().position(|c| *c == 3).unwrap() + 1 };
+    let mut m = model();
+    m.plan = vec![(third, Fault::Says(0x8000))];
+    assert!(matches!(Card::start(&mut m, HOST_HZ, Slot::Mute, Pace::Best).err(), Some(Error::Card { index: 3, .. })));
     let mut m = model();
     m.reset_hangs = true;
     assert!(matches!(Card::start(&mut m, HOST_HZ, Slot::Mute, Pace::Best).err(), Some(Error::Controller(_))));
@@ -112,12 +124,37 @@ fn what_is_not_driven_is_refused_with_a_reason() {
     m.broken_line = true;
     assert!(Card::start(&mut m, HOST_HZ, Slot::Mute, Pace::Best).is_err());
     assert!(Card::start(&mut m, HOST_HZ, Slot::Mute, Pace::Careful).is_ok(), "one line is whole");
+    for (lies, word) in [((true, false), "four lines"), ((false, true), "High Speed")] {
+        let mut m = model();
+        m.lies = lies;
+        match Card::start(&mut m, HOST_HZ, Slot::Mute, Pace::Best).err() {
+            Some(Error::Controller(why)) => assert!(why.contains(word), "{why}"),
+            other => panic!("{word}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_card_that_stays_at_its_speed_is_left_there() {
+    let mut m = model();
+    m.switch_fails = true;
+    assert_eq!(started(&mut m).pace(), (25_000_000, 4));
+}
+
+#[test]
+fn a_card_that_was_started_anew_is_gone_at_once() {
+    let start = to_start();
+    let mut m = model();
+    m.plan = vec![(start + 1, Fault::Deselected)];
+    let mut c = started(&mut m);
+    assert_eq!(c.read(5, &mut [0; S]), Err(Error::Gone));
+    assert!(c.regs().commands <= start + 3);
 }
 
 #[test]
 fn an_address_of_nobody_is_not_taken() {
     let mut m = model();
-    m.zero_address_first = true;
+    m.zero_address = 1;
     let mut c = started(&mut m);
     c.read(0, &mut [0; S]).unwrap();
 }
@@ -125,11 +162,14 @@ fn an_address_of_nobody_is_not_taken() {
 #[test]
 fn a_protected_card_is_read_and_not_written() {
     let mut m = model();
-    m.protected = true;
-    let mut c = started(&mut m);
-    assert!(c.read_only());
-    c.read(5, &mut [0; S]).unwrap();
-    assert_eq!(c.write(5, &[1; S]), Err(Error::Argument));
+    for how in [1, 2, 3] {
+        m.protected = how;
+        let mut c = started(&mut m);
+        assert!(c.read_only());
+        c.read(5, &mut [0; S]).unwrap();
+        assert_eq!(c.write(5, &[1; S]), Err(Error::Argument));
+        assert_eq!(c.settle(), Ok(()), "nothing is lost that was refused");
+    }
     assert!(!m.seen.contains(&24));
 }
 
@@ -182,7 +222,7 @@ fn the_end_of_the_card_is_no_error_and_elsewhere_it_is() {
     assert!(matches!(run(SECTORS - 3), Err(Error::Card { index: 18, .. })));
 }
 
-const FAULTS: [Fault; 18] = [
+const FAULTS: [Fault; 21] = [
     Fault::NoAnswer,
     Fault::AnswerSpoiled,
     Fault::Silence,
@@ -200,6 +240,9 @@ const FAULTS: [Fault; 18] = [
     Fault::Swapped,
     Fault::Says(1 << 3),
     Fault::Says(1 << 23),
+    Fault::SaysAtTheEnd(1 << 31),
+    Fault::Wedged,
+    Fault::BusyLong,
     Fault::OutAndIn,
 ];
 
@@ -216,10 +259,20 @@ enum Do {
 /// Runs the same work with the plan's faults. Whatever comes back without an error has to be true. Says for each
 /// step whether it had to fail.
 fn work(tells: bool, plan: Vec<(usize, Fault)>, ops: &[Do]) -> (usize, Vec<Result<(), Error>>, Vec<bool>) {
-    let what = format!("{tells} {plan:?}");
+    let (commands, _, results, had_to) = run(tells, 0, plan, ops);
+    (commands, results, had_to)
+}
+
+/// The same, by a driver that sleeps so long after each command, and also how long it took.
+fn run(tells: bool, sleeps: u64, plan: Vec<(usize, Fault)>, ops: &[Do]) -> (usize, u64, Vec<Result<(), Error>>, Vec<bool>) {
+    let what = format!("{tells} {sleeps} {plan:?}");
+    let one = match plan[..] {
+        [(_, f)] => Some(f),
+        _ => None,
+    };
     let lasting = plan.iter().any(|(_, f)| !passing(*f));
     let mut m = model();
-    (m.plan, m.tells) = (plan, tells);
+    (m.plan, m.tells, m.sleeps) = (plan, tells, sleeps);
     let (mut results, mut had_to, mut lost) = (Vec::new(), Vec::new(), false);
     // What each sector may hold.
     let mut truth: std::collections::BTreeMap<u64, Vec<Vec<u8>>> = Default::default();
@@ -229,15 +282,19 @@ fn work(tells: bool, plan: Vec<(usize, Fault)>, ops: &[Do]) -> (usize, Vec<Resul
         // It was swapped before anybody knew the first one.
         Ok(mut c) => match c.regs().fill {
             0 => c,
-            _ => return (c.regs().commands, vec![], vec![]),
+            _ => return (c.regs().commands, 0, vec![], vec![]),
         },
         Err(e) => {
-            assert!(m.t < 20_000_000_000, "{what}: {} ns to say {e:?}", m.t);
+            assert!(m.t < 20_000_000_000 + m.commands as u64 * sleeps, "{what}: {} ns to say {e:?}", m.t);
+            // What the wire did is not said of the card.
+            if matches!(one, Some(Fault::NoAnswer | Fault::AnswerSpoiled | Fault::Silence | Fault::Wedged)) {
+                assert!(!matches!(e, Error::Unfit(_) | Error::NoCard), "{what}: {e:?}");
+            }
             if !lasting {
                 m.plan.clear();
                 let _ = started(&mut m);
             }
-            return (m.commands, vec![Err(e)], vec![]);
+            return (m.commands, m.t, vec![Err(e)], vec![]);
         }
     };
     for (i, op) in ops.iter().enumerate() {
@@ -281,6 +338,9 @@ fn work(tells: bool, plan: Vec<(usize, Fault)>, ops: &[Do]) -> (usize, Vec<Resul
         }
         lost |= changes && r.is_err();
         had_to.push(must);
+        if changes && r.is_ok() {
+            assert!(card.regs().programmed(), "{what}: step {i} is over before the card has programmed");
+        }
         let gone = card.gone();
         assert_eq!(gone, matches!(r, Err(Error::Gone)), "{what}: {r:?}");
         results.push(r);
@@ -290,7 +350,7 @@ fn work(tells: bool, plan: Vec<(usize, Fault)>, ops: &[Do]) -> (usize, Vec<Resul
         assert!(lasting, "{what}: gone, by a fault that passes");
         assert!(results[g..].iter().all(|r| *r == Err(Error::Gone)), "{what}: it came back");
     }
-    assert!(m.t < 60_000_000_000, "{what}: {} ns", m.t);
+    assert!(m.t < 60_000_000_000 + m.commands as u64 * sleeps, "{what}: {} ns", m.t);
     let other = m.fill != 0;
     if other && gone_at.is_some() {
         assert!(m.data.is_empty(), "{what}: the other card was written");
@@ -302,7 +362,7 @@ fn work(tells: bool, plan: Vec<(usize, Fault)>, ops: &[Do]) -> (usize, Vec<Resul
             assert!(may.iter().any(|x| x[..] == s[..]), "{what}: sector {at}");
         }
     }
-    (m.commands, results, had_to)
+    (m.commands, m.t, results, had_to)
 }
 
 const WORK: [Do; 9] = [
@@ -321,7 +381,7 @@ const WORK: [Do; 9] = [
 fn one_fault_at_any_command() {
     let start = to_start();
     for tells in [false, true] {
-        let (all, clean, _) = work(tells, vec![], &WORK);
+        let (all, usual, clean, _) = run(tells, 0, vec![], &WORK);
         assert!(clean.iter().all(|r| r.is_ok()));
         let (mut hidden, mut told) = (0, 0);
         for n in 1..=all {
@@ -329,7 +389,10 @@ fn one_fault_at_any_command() {
                 if f == Fault::OutAndIn && !tells {
                     continue;
                 }
-                let (_, r, had_to) = work(tells, vec![(n, f)], &WORK);
+                let (_, ns, r, had_to) = run(tells, 0, vec![(n, f)], &WORK);
+                if matches!(f, Fault::NoAnswer | Fault::AnswerSpoiled | Fault::DataSpoiled(_)) {
+                    assert!(ns < usual + 50_000_000, "{n} {f:?}: {ns} ns against {usual}, for an error that is told at once");
+                }
                 if n <= start {
                     continue;
                 }
@@ -364,8 +427,7 @@ fn a_fault_that_comes_again_is_told() {
 }
 
 #[test]
-fn two_faults_at_random() {
-    let (all, ..) = work(false, vec![], &WORK);
+fn some_faults_at_random() {
     let mut x = 88172645463325252u64;
     let mut next = |n: usize| {
         x ^= x << 13;
@@ -373,11 +435,55 @@ fn two_faults_at_random() {
         x ^= x << 17;
         (x % n as u64) as usize
     };
-    for i in 0..4000 {
-        let tells = i % 2 == 0;
-        let kinds = if tells { FAULTS.len() } else { FAULTS.len() - 1 };
-        let plan = vec![(1 + next(all), FAULTS[next(kinds)]), (1 + next(all + 10), FAULTS[next(kinds)]), (1 + next(all + 10), FAULTS[next(kinds)])];
-        work(tells, plan, &WORK);
+    // A driver that looks at once, one that sees all that a command has brought, and one between them.
+    for sleeps in [0, 600_000_000, 350_000_000] {
+        let start = asleep_to_start(sleeps);
+        let (all, _, clean, _) = run(true, sleeps, vec![], &WORK);
+        assert!(clean.iter().all(|r| r.is_ok()));
+        for i in 0..1500 {
+            let tells = i % 2 == 0;
+            let mut fault = || FAULTS[next(if tells { FAULTS.len() } else { FAULTS.len() - 1 })];
+            let (a, b, c, d) = (fault(), fault(), fault(), fault());
+            // Two at one command, and one more soon after it, where the way back is.
+            let at = if i % 8 == 0 { 1 + next(all) } else { start + 1 + next(all - start) };
+            run(tells, sleeps, vec![(at, a), (at, b), (at + 1 + next(4), c), (1 + next(all + 10), d)], &WORK);
+        }
+    }
+}
+
+/// The driver comes late and finds the card's answer together with an error of the data. (Astra's cases, and the last.)
+#[test]
+fn an_answer_that_nobody_has_read_is_read() {
+    const WORN: u32 = 1 << 19;
+    let slow = asleep_to_start(600_000_000);
+    for tells in [false, true] {
+        for (what, blocks, sleeps, plan) in [
+            ("the write, and its data late", 1, 600_000_000, vec![(1, Fault::Says(WORN)), (1, Fault::DataLate(0))]),
+            ("the same with several", 3, 600_000_000, vec![(1, Fault::Says(WORN)), (1, Fault::DataSpoiled(0))]),
+            ("the CMD12, and busy for long", 2, 600_000_000, vec![(1, Fault::DataSpoiled(1)), (3, Fault::Says(WORN)), (3, Fault::BusyLong)]),
+            ("the end, and busy for long", 2, 600_000_000, vec![(1, Fault::SaysAtTheEnd(WORN)), (1, Fault::BusyLong)]),
+            ("the end, and busy for longer than anybody waits", 2, 0, vec![(1, Fault::SaysAtTheEnd(WORN)), (1, Fault::BusyLong)]),
+        ] {
+            let plan = plan.into_iter().map(|(n, f)| (asleep_to_start(sleeps) + n, f)).collect();
+            let (_, _, r, had_to) = run(tells, sleeps, plan, &[Do::Write(5, blocks), Do::Settle]);
+            assert!(matches!(r[0], Err(Error::Card { answer, .. }) if answer & WORN != 0), "{what}: {r:?}");
+            assert_eq!((r[1], &had_to[..]), (r[0], &[true, true][..]), "{what}");
+        }
+        // One that is spoiled is not believed, whatever it says.
+        let plan = vec![(slow + 1, Fault::Says(WORN)), (slow + 1, Fault::AnswerSpoiled)];
+        let (_, _, r, _) = run(tells, 600_000_000, plan, &[Do::Write(5, 1), Do::Settle]);
+        assert_eq!(r, [Ok(()), Ok(())]);
+        // Nor is an old one: what a read at the end of the card has left there, when the write has none of its own.
+        let plan = vec![(slow + 1, Fault::SaysAtTheEnd(1 << 31)), (slow + 2, Fault::DataSpoiled(0))];
+        let (_, _, r, _) = run(tells, 600_000_000, plan, &[Do::Read(SECTORS - 2, 2), Do::Write(5, 2), Do::Settle]);
+        assert_eq!(r, [Ok(()), Ok(()), Ok(())]);
+        // What is over is over, though its time ran out: the card takes it once.
+        let (_, _, r, _) = run(tells, 600_000_000, vec![(slow + 1, Fault::BusyLong)], &[Do::Write(5, 2), Do::Settle]);
+        assert_eq!(r, [Ok(()), Ok(())]);
+        let mut m = model();
+        (m.tells, m.sleeps, m.plan) = (tells, 600_000_000, vec![(slow + 1, Fault::BusyLong)]);
+        started(&mut m).write(5, &[1; 2 * S]).unwrap();
+        assert_eq!(m.seen.iter().filter(|c| **c == 25).count(), 1);
     }
 }
 
@@ -472,6 +578,15 @@ fn a_slot_that_tells_is_believed() {
         }
         assert_eq!(c.regs().commands, n + 1);
     }
+    // While the lines are freed after another fault.
+    let mut m = model();
+    m.tells = true;
+    m.plan = vec![(to_start() + 1, Fault::DataSpoiled(0))];
+    let mut c = started(&mut m);
+    c.regs().out_at_reset = true;
+    let n = c.regs().commands;
+    assert_eq!(c.read(5, &mut [0; S]), Err(Error::Gone));
+    assert_eq!(c.regs().commands, n + 1);
 }
 
 #[test]
@@ -541,6 +656,7 @@ fn the_table_has_one_form() {
     assert_eq!(with(1, (0x39, 4096, 0)), Err(Bounds { entry: 2 }));
     assert_eq!(with(2, (0x39, 5096, 60_441)), Err(Bounds { entry: 3 }));
     assert_eq!(with(2, (0x39, u32::MAX, u32::MAX)), Err(Bounds { entry: 3 }));
+    assert_eq!(with(2, (0x39, 5096, u32::MAX - 5095 + 10)), Err(Bounds { entry: 3 }), "it would end in sector 10");
     assert_eq!(with(0, (0x0c, 2048, 2049)), Err(Overlap { entry: 2 }));
     assert_eq!(with(2, (0x39, 5095, 100)), Err(Overlap { entry: 3 }));
     assert_eq!(with(2, (0x39, 100, 100)), Err(Overlap { entry: 3 }), "another order");

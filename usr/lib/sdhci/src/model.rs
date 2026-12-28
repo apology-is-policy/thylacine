@@ -32,6 +32,12 @@ pub enum Fault {
     Swapped,
     /// It is taken out and put in again just when the command is over, and answers as if nothing had been.
     OutAndIn,
+    /// The card goes on being busy at the end for so long that the controller's time runs out, and then it is ready.
+    BusyLong,
+    /// The controller's lines stay taken when the command is over.
+    Wedged,
+    /// The card is not selected any more.
+    Deselected,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,14 +81,20 @@ pub struct Model {
     pub standard_capacity: bool,
     pub locked: bool,
     pub csd_form: u32,
-    pub protected: bool,
+    /// Bit 0 for now, bit 1 for ever.
+    pub protected: u32,
     pub four_lines: bool,
     pub high_speed: bool,
     pub gets_up_after: u32,
     pub program_ns: u64,
     /// Its second line of four is broken.
     pub broken_line: bool,
-    pub zero_address_first: bool,
+    /// Its data is wrong, and its checksums are not: with four lines, and at High Speed.
+    pub lies: (bool, bool),
+    /// It says that it has High Speed, and then does not change to it.
+    pub switch_fails: bool,
+    /// So many times it chooses the address of nobody.
+    pub zero_address: u32,
     pub version: u32,
     pub reset_hangs: bool,
     pub input_hz: u32,
@@ -90,6 +102,10 @@ pub struct Model {
     pub tells: bool,
     /// Its line for that goes up and down for no reason.
     pub noisy: bool,
+    /// The card is taken out just when the controller frees its lines.
+    pub out_at_reset: bool,
+    /// So long nobody looks after each command, and after the last word of a write.
+    pub sleeps: u64,
     /// Writes to registers so far.
     pub writes: usize,
     /// The last command whose answer had an error of the card in it that is not about the wire.
@@ -102,13 +118,19 @@ pub struct Model {
     card_fast: bool,
     told: u32,
     busy_until: u64,
+    /// When it takes a command with data again. That is not when it has programmed.
+    ready_from: u64,
+    pulled_up: bool,
     // The controller.
     regs: [u32; 64],
     status: u32,
+    wedged: bool,
+    power_at: u64,
+    stable_at: u64,
     later: Vec<(u64, u32)>,
     moving: Option<Move>,
     last_set: Option<(u64, u32, u32)>,
-    fault: Option<Fault>,
+    faults: Vec<Fault>,
 }
 
 impl Model {
@@ -127,18 +149,22 @@ impl Model {
             standard_capacity: false,
             locked: false,
             csd_form: 1,
-            protected: false,
+            protected: 0,
             four_lines: true,
             high_speed: true,
             gets_up_after: 3,
             program_ns: 700_000,
             broken_line: false,
-            zero_address_first: false,
+            lies: (false, false),
+            switch_fails: false,
+            zero_address: 0,
             version: 2,
             reset_hangs: false,
             input_hz: HOST_HZ,
             tells: false,
             noisy: false,
+            out_at_reset: false,
+            sleeps: 0,
             writes: 0,
             told_at: None,
             // Whoever had the card before us has left it here.
@@ -149,12 +175,23 @@ impl Model {
             card_fast: true,
             told: 0,
             busy_until: 0,
-            regs: [0; 64],
-            status: 0,
+            ready_from: 0,
+            pulled_up: true,
+            // It has left the controller with interrupts on, 1.8 V, and with events.
+            regs: core::array::from_fn(|i| match i * 4 {
+                0x28 => 0x0f06,
+                0x34 | 0x38 => 0x00ff_00ff,
+                0x3c => 1 << 19,
+                _ => 0,
+            }),
+            status: 0x83,
+            wedged: false,
+            power_at: 0,
+            stable_at: 0,
             later: Vec::new(),
             moving: None,
             last_set: None,
-            fault: None,
+            faults: Vec::new(),
         }
     }
 
@@ -172,7 +209,7 @@ impl Model {
     }
 
     fn raise(&mut self, after: u64, bits: u32) {
-        self.later.push((self.t + after, bits));
+        self.later.push((self.t.saturating_add(after), bits));
     }
 
     fn arrive(&mut self) {
@@ -206,6 +243,12 @@ impl Model {
         }
     }
 
+    /// Whether all that it took is where it stays without power.
+    pub fn programmed(&mut self) -> bool {
+        self.arrive();
+        self.state == State::Transfer
+    }
+
     /// The card leaves the slot, or another one comes into it, and the controller sees that if it can.
     pub fn moved(&mut self) {
         if self.tells {
@@ -215,19 +258,36 @@ impl Model {
 
     /// The event that a command is over, and what comes with it.
     fn over(&mut self, after: u64, bits: u32) {
-        let out = matches!(self.fault, Some(Fault::OutAndIn)) as u32;
+        let out = self.has(Fault::OutAndIn) as u32;
+        if bits & 2 != 0 && self.has(Fault::BusyLong) {
+            self.raise(after, 1 << 20);
+            let long = after.saturating_add(300_000_000);
+            self.raise(long, bits | out << 7);
+            self.busy_until = self.busy_until.max(self.t.saturating_add(long));
+            self.ready_from = self.busy_until.saturating_add(150_000);
+            return;
+        }
         self.raise(after, bits | out << 7);
     }
 
-    fn says(&mut self, bits: u32) -> u32 {
-        if bits & !(3 << 22) != 0 {
+    fn has(&self, f: Fault) -> bool {
+        self.faults.contains(&f)
+    }
+
+    /// Notes what the card says in an answer that arrives.
+    fn told(&mut self, answer: u32) {
+        if answer & 0xfd39_a008 != 0 {
             self.told_at = Some(self.commands);
         }
-        bits
     }
 
     fn card_status(&mut self) -> u32 {
-        let ready = matches!(self.state, State::Transfer | State::Standby | State::Idle) as u32;
+        let ready = match self.state {
+            State::Programming => self.busy_until != u64::MAX && self.t + self.program_ns / 2 >= self.busy_until,
+            State::Transfer => self.t >= self.ready_from,
+            State::Standby | State::Idle => true,
+            _ => false,
+        } as u32;
         let a = (self.state as u32) << 9 | ready << 8 | self.told | (self.locked as u32) << 25 | (self.application as u32) << 5;
         self.told = 0;
         a
@@ -236,33 +296,40 @@ impl Model {
     fn command(&mut self, word: u32) {
         let hz = self.card_hz();
         assert!(hz != 0, "a command without a clock");
-        assert!(*self.reg(0x28) >> 8 & 1 == 1, "a command without power");
+        assert!(*self.reg(0x28) >> 8 & 0xf == 0xf, "a command without power");
+        assert!(self.t - self.power_at > 1_000_000 + 74_000_000_000 / hz as u64, "a command before the card has its supply");
+        assert!(*self.reg(0x3c) >> 16 & 8 == 0, "1.8 V");
         let (index, argument) = ((word >> 24 & 0x3f) as u8, *self.reg(8));
         let ending = index == 12;
         assert!(self.moving.is_none() || matches!(index, 12 | 13), "CMD{index} while data is on its way");
         self.commands += 1;
         self.seen.push(index);
-        self.fault = self.plan.iter().find(|(n, _)| *n == self.commands).map(|(_, f)| *f);
-        match self.fault {
-            Some(Fault::Removed) => {
-                self.present = false;
-                self.moved();
-            }
-            Some(Fault::Swapped) => {
-                self.moved();
-                self.state = State::Idle;
-                self.fill = 0x77;
-                self.data.clear();
-            }
-            Some(Fault::Silence) => return,
-            _ => {}
+        self.faults = self.plan.iter().filter(|(n, _)| *n == self.commands).map(|(_, f)| *f).collect();
+        if self.has(Fault::Removed) {
+            self.present = false;
+            self.moved();
+        }
+        if self.has(Fault::Swapped) {
+            self.moved();
+            self.state = State::Idle;
+            self.fill = 0x77;
+            self.data.clear();
+        }
+        if self.has(Fault::Silence) {
+            return;
+        }
+        if self.has(Fault::Wedged) {
+            self.wedged = true;
+        }
+        if self.has(Fault::Deselected) {
+            self.state = State::Standby;
         }
         if self.noisy {
             self.status |= 0xc0 & self.regs[0x34 / 4];
         }
         let long = matches!(index, 2 | 9);
         let application = core::mem::replace(&mut self.application, false);
-        if !self.present || matches!(self.fault, Some(Fault::NoAnswer)) {
+        if !self.present || self.has(Fault::NoAnswer) {
             // The card may have done it all the same, but not here.
             self.raise(500_000, if word >> 16 & 3 == 0 { 1 } else { 1 << 16 });
             return;
@@ -283,29 +350,36 @@ impl Model {
             self.raise(500_000, 1 << 16);
             return;
         };
-        if let Some(Fault::Says(bits)) = self.fault {
-            a[0] |= self.says(bits);
+        for f in &self.faults {
+            if let Fault::Says(bits) = f {
+                a[0] |= bits;
+            }
         }
         let keep = self.regs[0x1c / 4];
         self.regs[4..8].copy_from_slice(&a);
         if !long {
             self.regs[0x1c / 4] = keep;
         }
-        if matches!(self.fault, Some(Fault::AnswerSpoiled)) {
+        if self.has(Fault::AnswerSpoiled) {
+            // The controller has it, and says that it is not to be read.
             self.moving = None;
-            self.raise(60_000, 1 << 17);
+            self.raise(60_000, 1 << 17 | 1);
             return;
+        }
+        if !long && !plain && index != 8 && index != 3 {
+            self.told(a[0]);
         }
         if word >> 16 & 3 == 3 {
             let busy = self.busy_until.saturating_sub(self.t);
             self.raise(3_000, 1);
-            self.over(busy + 5_000, 2);
+            self.over(busy.saturating_add(5_000), 2);
         } else if word >> 21 & 1 == 1 {
             self.raise(3_000, 1);
         } else {
             self.over(3_000, 1);
         }
         if word >> 21 & 1 == 1 {
+            assert!(*self.reg(0x2c) >> 16 & 0xf == 0xe, "data with a short time to wait");
             assert!(self.moving.is_some(), "CMD{index} has no data, and the controller waits for some");
             assert!(!ending);
             self.next_block();
@@ -325,8 +399,12 @@ impl Model {
             }
             assert!((200_000..=400_000).contains(&hz), "{hz} Hz for a card that nobody knows yet");
         }
+        if self.state == Transfer && !matches!(index, 0 | 12 | 13) {
+            assert!(self.t >= self.ready_from, "CMD{index} to a card that is not ready");
+        }
         match (index, application, self.state) {
             (0, _, _) => {
+                self.pulled_up = true;
                 (self.state, self.asked, self.card_lines, self.card_fast, self.told) = (Idle, 0, 1, false, 0);
                 one(0)
             }
@@ -352,7 +430,8 @@ impl Model {
             }
             (3, _, Ident) | (3, _, Standby) => {
                 self.state = Standby;
-                if core::mem::replace(&mut self.zero_address_first, false) {
+                if self.zero_address > 0 {
+                    self.zero_address -= 1;
                     return one(3 << 9 | 1 << 8);
                 }
                 one(ADDRESS << 16 | 3 << 9 | 1 << 8)
@@ -366,6 +445,7 @@ impl Model {
             (7, _, Standby) if addressed => {
                 let a = self.card_status();
                 self.state = Transfer;
+                self.ready_from = self.t + 200_000;
                 one(a)
             }
             (13, _, s) if addressed && !matches!(s, Idle | Ready | Ident) => one(self.card_status()),
@@ -380,9 +460,12 @@ impl Model {
                 self.application = true;
                 one(self.card_status())
             }
-            (42, true, Transfer) => one(self.card_status()),
+            (42, true, Transfer) => {
+                self.pulled_up = argument & 1 == 1;
+                one(self.card_status())
+            }
             (6, true, Transfer) => {
-                assert!(argument == 2 && self.four_lines);
+                assert!(argument == 2 && self.four_lines && !self.pulled_up);
                 self.card_lines = 4;
                 one(self.card_status())
             }
@@ -393,7 +476,7 @@ impl Model {
             (6, false, Transfer) => {
                 let mut s = std::vec![0u8; 64];
                 (s[12], s[13]) = (0x80, 0x01 | (self.high_speed as u8) << 1);
-                if argument & 0xf == 1 && self.high_speed {
+                if argument & 0xf == 1 && self.high_speed && !(argument >> 31 == 1 && self.switch_fails) {
                     s[16] = 1;
                     if argument >> 31 == 1 {
                         self.card_fast = true;
@@ -459,6 +542,7 @@ impl Model {
         if self.state == State::Receiving {
             self.state = State::Programming;
             self.busy_until = self.t + self.program_ns;
+            self.ready_from = self.busy_until + 150_000;
         } else {
             self.state = State::Transfer;
         }
@@ -476,23 +560,15 @@ impl Model {
         let agree = self.agree();
         let Some(m) = self.moving.as_mut() else { return };
         let (n, to_host) = (m.number, m.to_host);
-        match self.fault {
-            Some(Fault::DataSpoiled(k)) if k == n => {
-                m.open = false;
-                self.raise(20_000, 1 << 21);
-                return;
-            }
-            Some(Fault::DataLate(k)) if k == n => {
-                m.open = false;
-                self.raise(400_000_000, 1 << 20);
-                return;
-            }
-            _ if !agree => {
-                m.open = false;
-                self.raise(20_000, 1 << 21);
-                return;
-            }
-            _ => {}
+        if !agree || self.faults.contains(&Fault::DataSpoiled(n)) {
+            m.open = false;
+            self.raise(20_000, 1 << 21);
+            return;
+        }
+        if self.faults.contains(&Fault::DataLate(n)) {
+            m.open = false;
+            self.raise(400_000_000, 1 << 20);
+            return;
         }
         m.cursor = 0;
         m.open = true;
@@ -503,7 +579,9 @@ impl Model {
             };
             if m.special.is_none() {
                 let at = m.at + n as u64;
-                let s = self.data.get(&at).copied().unwrap_or([self.fill; SECTOR]);
+                let mut s = self.data.get(&at).copied().unwrap_or([self.fill; SECTOR]);
+                let (four, fast) = (self.regs[0x28 / 4] & 2 != 0, self.regs[0x28 / 4] & 4 != 0);
+                s[100] ^= (self.lies.0 && four || self.lies.1 && fast) as u8;
                 self.moving.as_mut().unwrap().buffer = s.to_vec();
             }
             self.raise(20_000, 1 << 5);
@@ -533,13 +611,16 @@ impl Model {
         self.moving = None;
         if several {
             let mut a = self.card_status();
-            if let Some(Fault::SaysAtTheEnd(bits)) = self.fault {
-                a |= self.says(bits);
+            for f in &self.faults {
+                if let Fault::SaysAtTheEnd(bits) = f {
+                    a |= bits;
+                }
             }
+            self.told(a);
             *self.reg(0x1c) = a;
         }
         self.stop();
-        if !to_host && matches!(self.fault, Some(Fault::BusyForEver)) {
+        if !to_host && self.has(Fault::BusyForEver) {
             self.busy_until = u64::MAX;
         }
         let busy = if to_host { 0 } else { self.program_ns / 2 };
@@ -566,10 +647,11 @@ impl Regs for Model {
             }
             0x24 => {
                 let commanding = self.later.iter().any(|(_, b)| b & 0x000f_0001 != 0) as u32;
-                let stuck = matches!(self.fault, Some(Fault::Silence)) as u32;
-                (commanding | stuck) | (self.moving.is_some() as u32) << 1
+                let stuck = self.has(Fault::Silence) as u32;
+                (commanding | stuck) | self.wedged as u32 * 3 | (self.moving.is_some() as u32) << 1
             }
             0x30 => self.status,
+            0x2c => *self.reg(at) & !((self.t < self.stable_at) as u32 * 2),
             0xfc => self.version << 16,
             _ => *self.reg(at),
         }
@@ -589,15 +671,17 @@ impl Regs for Model {
                 m.buffer.extend_from_slice(&value.to_le_bytes());
                 if m.buffer.len() == m.size {
                     self.block_over();
+                    if self.moving.is_none() {
+                        self.t += self.sleeps;
+                    }
                 }
             }
             0x2c => {
                 let before = *self.reg(0x2c);
                 let divider = 0xffc0;
-                assert!(before & 4 == 0 || value & 4 == 0 || before & divider == value & divider, "the clock changes while the card has it");
                 if value & 1 << 24 != 0 {
                     self.regs = [0; 64];
-                    (self.status, self.moving) = (0, None);
+                    (self.status, self.moving, self.wedged) = (0, None, false);
                     self.later.clear();
                     *self.reg(0x2c) = if self.reset_hangs { 1 << 24 } else { 0 };
                     if self.tells && self.present {
@@ -605,15 +689,21 @@ impl Regs for Model {
                     }
                     return;
                 }
+                assert!(before & 4 == 0 || before & divider == value & divider, "the clock changes while the card has it");
                 if value & 3 << 25 != 0 {
                     assert!(value & 3 << 25 == 3 << 25);
-                    self.moving = None;
+                    (self.moving, self.wedged) = (None, false);
                     self.later.clear();
-                    if matches!(self.fault, Some(Fault::Silence)) {
-                        self.fault = None;
+                    if core::mem::replace(&mut self.out_at_reset, false) {
+                        self.moved();
                     }
+                    self.faults.retain(|f| *f != Fault::Silence);
                 }
                 let stable = if value & 1 != 0 { 2 } else { 0 };
+                if value & 1 == 1 && (before & 1 == 0 || before & divider != value & divider) {
+                    self.stable_at = self.t + 50_000;
+                }
+                assert!(value & 4 == 0 || self.t >= self.stable_at, "the card gets a clock that has not settled");
                 *self.reg(0x2c) = value & 0x00ff_fffd | stable;
             }
             0x0c => {
@@ -623,8 +713,16 @@ impl Regs for Model {
                 assert!(self.status == 0, "a command over what the last one left: {:#x}", self.status);
                 let detection = if self.tells { 0 } else { 0xc0 };
                 assert!(self.regs[0x38 / 4] == 0 && self.regs[0x34 / 4] == !detection);
+                assert!(!self.later.iter().any(|(_, bits)| bits & 2 != 0), "a command before the last one is over");
                 *self.reg(0x0c) = value;
                 self.command(value);
+                self.t += self.sleeps;
+            }
+            0x28 => {
+                if value >> 8 & 1 == 1 && *self.reg(at) >> 8 & 1 == 0 {
+                    self.power_at = self.t;
+                }
+                *self.reg(at) = value;
             }
             0x30 => self.status &= !value,
             0x10..=0x1c | 0x24 | 0x40..=0x4c => panic!("a write to {at:#x}, which only tells"),

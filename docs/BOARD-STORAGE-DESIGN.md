@@ -104,6 +104,10 @@ identities of their own when they are made, and joey compares each with what the
 - **The card says of itself that something went wrong** (its status has an error that is not about a command's checksum), in the answer to a write, at its end, in the status after it, or while
   it is brought back from another fault. A write is not tried again then, for the error can be about any sector, and a second write that goes well would hide it. It is answered with EIO. For a read
   the error is about that read, since every write before it was over and without one, and a read is tried again.
+- **Whose word it is.** Bits 22 (ILLEGAL_COMMAND) and 23 (COM_CRC_ERROR) of the card's status are the wire's: the command was not taken, so nothing of it was done. All other errors in it are the card's.
+  A card says an error once, so each of its answers is read before the controller is reset, also when the driver comes late and finds the answer together with an error of the data, or finds the
+  answer to the controller's own CMD12. An answer that the controller calls spoiled is not believed. What stood in it nobody knows; the whole write is done again then and asked about again, and
+  more than that cannot be done.
 - **A request is called off** (Tflush, because its thread was killed). What has gone to the card is finished first. The answer to the Tflush comes after that, so the tag is not used again before.
 - **The card is taken out, or stops answering.** From then on every request gets EIO, for good. A card that is put in later is not taken for the old one,
   even in the same slot: it has not been started, and does not answer. Where the controller sees its slot, the card counts as taken out from the moment it says so, even when the same
