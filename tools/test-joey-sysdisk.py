@@ -69,7 +69,6 @@ MUTANTS = [
     ("the-mark-stays-unsaid", "    if (t_unlink(pool, pool_making, sizeof(pool_making) - 1, 0) != 0) return pool_no(\"it keeps the file \", pool_making);\n", "    (void)t_unlink(pool, pool_making, sizeof(pool_making) - 1, 0);\n", "is refused"),
     ("a-handle-of-corvus-is-kept", "    (void)t_close(dir);\n    if (rc != 0) return -1;\n", "    if (rc != 0) return -1;\n", "a new pool"),
     ("a-handle-on-the-way-is-kept", "        if (at != pool) (void)t_close(at);\n", "", "a new pool"),
-    ("filled-from-any-disk", "    if (n < 0 || pool_fill(pool, version, n) != 0) return -1;\n", "    if (pool_fill(pool, version, n) != 0 || n < 0) return -1;\n", "a new pool and another build's disk"),
 ]
 # These write past a buffer, which a sanitized build reports before the case can fail.
 REPORTED = {"a-path-ends-late": "global-buffer-overflow"}

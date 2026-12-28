@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""Which disks joey takes from the command line, a virtio slot or a card's file, and what each stratumd is born with
+(disks_find, card_open, sd_start), cut out of usr/joey/joey.c and run over a made-up card and spawn. That the two then
+serve is a guest's to show."""
+from pathlib import Path
+import argparse, importlib.util, os, shlex, subprocess, tempfile
+ROOT = Path(__file__).resolve().parent.parent
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, ROOT / path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+sanitizer_cc = load("host_sanitizer_cc", "tools/host-sanitizer-cc.py")
+MUTANTS = [
+    ("the-system-can-be-written", '"2", 1, T_OREAD)', '"2", 1, T_ORDWR)', "a card:"),
+    ("the-pool-cannot", '"3", 1, T_ORDWR)', '"3", 1, T_OREAD)', "a card:"),
+    ("hardware-for-a-card", "(on_card ? 0 : T_CAP_HW_CREATE)", "T_CAP_HW_CREATE", "a card:"),
+    ("no-hardware-for-a-slot", "(on_card ? 0 : T_CAP_HW_CREATE)", "0", "two slots:"),
+    ("a-card-that-is-remembered", 't_attach_9p_srv(conn, "", 0, 0, 0)', 't_attach_9p_srv(conn, "", 0, 0, 1)', "a card:"),
+    ("the-connection-is-kept", "    (void)t_close(conn);\n", "", "a card:"),
+    ("the-root-is-kept", "    (void)t_close(root);\n", "", "a card:"),
+    ("the-file-is-kept", "    if (on_card) { (void)t_close(d->file); d->file = -1; }\n", "", "a card:"),
+    ("the-pipe-is-kept", "    (void)t_close(wr);\n", "", "two slots:"),
+    ("the-other-end-is-kept", "    if (pid <= 0) { (void)t_close(*rd); return -1; }", "    if (pid <= 0) return -1;", "a stratumd that does not start:"),
+    ("a-start-that-failed-counts", "    if (pid <= 0) {", "    if (pid == 0) {", "a stratumd that does not start:"),
+    ("the-file-is-not-given", ".fd_count      = on_card ? 4 : 3", ".fd_count      = 3", "a card:"),
+    ("a-word-too-few", "args + (on_card ? 4u : 2u)", "args + 2u", "a card:"),
+    ("the-descriptor-is-not-named", "    if (on_card) n = text_put(out, n, given, sizeof(given) - 1);\n", "    (void)given;\n", "a card:"),
+    ("any-place-for-the-system", "sys->at != DISK_CARD + CARD_SYSTEM || ", "", "thylacine.system-disk=card/3 thylacine.pool-disk=card/3:"),
+    ("any-place-for-the-pool", " || pool->at != DISK_CARD + CARD_POOL)", ")", "thylacine.system-disk=card/2 thylacine.pool-disk=card/2:"),
+    ("the-systems-word-alone-is-asked", "if (sys->at >= DISK_CARD || pool->at >= DISK_CARD) {", "if (sys->at >= DISK_CARD) {", "a pool alone on a card:"),
+    ("a-pool-without-the-system", "        if (!wanted) return sysdisk_no(\"this image has none", "        if (0) return sysdisk_no(\"this image has none", "a card for an image without the system's disk:"),
+    ("a-bad-place-is-no-word", "    return DISK_CARD + (n > 0 ? n : 0);", "    return n < 0 ? n : DISK_CARD + n;", "a pool on a card at no number:"),
+    ("the-pool-is-searched-for", "    if (pool->at < 0) return sysdisk_no(", "    if (pool->at < -1) return sysdisk_no(", "no slot for the pool:"),
+    ("any-length", "tail_len > 256 || ", "", "more arguments than there is room for"),
+]
+def cut(text, a, b):
+    assert text.count(a) == 1 and text.count(b) >= 1, (a, text.count(a), text.count(b))
+    return text[text.index(a):text.index(b, text.index(a))]
+def main():
+    p = argparse.ArgumentParser(); p.add_argument("--mutants", action="store_true"); p.add_argument("--sanitize", action="store_true")
+    p.add_argument("--logs", type=Path, required=True); a = p.parse_args(); a.logs.mkdir(parents=True, exist_ok=True)
+    joey = (ROOT / "usr/joey/joey.c").read_text()
+    source = cut(joey, "// bootarg_after: where the text behind", "static const char *itoa_dec(") \
+        + cut(joey, "static int sysdisk_no(", "// What the pool has in the way") \
+        + cut(joey, "static int sysdisk_wanted(void) {", "// Its root, once its server says that it serves.")
+    template = (ROOT / "tools/host-tests/joey-disks.c").read_text(); assert template.count("/* ACTUAL_DISKS */") == 1
+    cc, extra = sanitizer_cc.select(a.logs, a.sanitize)
+    with tempfile.TemporaryDirectory(prefix="joey-disks-") as tmp:
+        for name, old, new, want in [("clean", None, None, None)] + (MUTANTS if a.mutants else []):
+            s = source
+            if old: assert s.count(old) == 1, (name, s.count(old)); s = s.replace(old, new)
+            c = Path(tmp) / (name + ".c"); c.write_text(template.replace("/* ACTUAL_DISKS */", s)); exe = c.with_suffix("")
+            cmd = [cc, "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", str(c), "-o", str(exe)] + extra + shlex.split(os.environ.get("CFLAGS", ""))
+            if a.sanitize: cmd += sanitizer_cc.SANITIZE
+            sanitizer_cc.build(cmd, a.logs / (name + "-build.log"))
+            r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15); (a.logs / (name + ".log")).write_text(r.stdout + r.stderr)
+            sanitizer_cc.check(name, r, want)
+            print("PASS " + name + (": " + want if want else ""), flush=True)
+if __name__ == "__main__": main()

@@ -1,7 +1,8 @@
 # A disk for a board: the SD card
 
 2026-12-28 (leda), approved by the operator the same day (section 10). Built so far are two libraries that make no system call, with their tests on the host: the card's driver
-(`usr/lib/sdhci`) and the server's half that speaks 9P (`usr/cardfs`). No program has them yet, and no controller but a made-up one has been driven.
+(`usr/lib/sdhci`) and the server's half that speaks 9P (`usr/cardfs`). The program over the two compiles, joey knows the two words and hands out the two files, and stratumd takes one
+(`--device-fd`). None of it has run on Thylacine yet, and no controller but a made-up one has been driven.
 
 The first board is ClockworkPi's uConsole with a Compute Module 4 (docs/BOARD-MEMORY-DESIGN.md). The facts about it come from Astra's review of
 that machine. This is the design for S1 to S3 of its storage part.
@@ -50,7 +51,7 @@ It costs two more switches for each request. Section 8 says how that is measured
   the connection's root, the connection, and its own two handles; each stratumd is born with one file and not with the other's. The server asks the kernel who its client is and takes
   only the first program (pid 1), once, so no name of it leads anywhere for the rest of the system.
 - joey looks at both before it starts either: the two words, the table, the ramfs's version. The system's stratumd starts first, and the pool's when the system disk has been
-  compared. Today it is the other way round, and a pool may be written (it notes who has it open) beside a system disk that is refused. A test with an old system disk and a good pool wants not one Twrite.
+  compared, on every machine: a pool that has a server is written to (it notes who has it open), and beside a system disk that is refused it may be somebody else's. A test with an old system disk and a good pool wants not one write.
 - The system's file is opened for reading alone. The kernel refuses a write through that handle, whatever the stratumd that has it does (I-6). `--read-only`
   stays as well, but nothing rests on it. The server refuses writes to that partition too, and on both files every change of size, every creation and every truncation.
 - Each file is open once at a time. A write that would reach past its end is refused whole.
