@@ -586,8 +586,7 @@ bool uart_selftest_tx_bounded(void) {
 #endif // KERNEL_TESTS
 
 static void uart_tx_init(void);
-
-static void uart_rx_drain_locked(void);
+static u32 uart_rx_drain_locked(void);
 
 // A-4c-1: the receiver. Switched on first (a pure OR: what is on stays), then its interrupts,
 // and then the FIFO is emptied once. A byte can be there already: QEMU's PL011 takes them
@@ -595,16 +594,17 @@ static void uart_rx_drain_locked(void);
 // the FIFO REACHES its level (QEMU: one byte, pl011_receive), so what lies in it from before
 // would keep it from ever being raised again, and the handler is the FIFO's only reader: one
 // key pressed during the boot, and the console heard nothing any more, no break either.
-void uart_rx_init(void) {
+uint32_t uart_rx_init(void) {
     uintptr_t base = g_uart_base;
-    if (!base) return;
+    if (!base) return 0;
     g_uart_has_line = true;
     switch_on(base, UART_IRQ_RX);
     uart_imsc_update(UART_IRQ_RX, 0u);
     uart_tx_init();   // #75 / P1-F: same bring-up covers the TX direction
     irq_state_t s = spin_lock_irqsave(&g_uart_rx_lock);
-    uart_rx_drain_locked();
+    const u32 early = uart_rx_drain_locked();
     spin_unlock_irqrestore(&g_uart_rx_lock, s);
+    return early;
 }
 
 #ifdef KERNEL_TESTS
@@ -645,15 +645,17 @@ bool uart_rx_path_enabled(void) {
 // for any drain-window arrival; the drain reads every byte already latched.
 // UART_RX_DRAIN_MAX is the separate livelock bound; a budget hit leaves the
 // rest to the re-fire, as #172 has it.
-static void uart_rx_drain_locked(void) {
+static u32 uart_rx_drain_locked(void) {
     uintptr_t base = g_uart_base;
+    u32 taken = 0;
     irq_clear(base, UART_IRQ_RX);            // #172 clear-first
-    for (unsigned budget = UART_RX_DRAIN_MAX; budget != 0u; budget--) {
+    for (; taken < UART_RX_DRAIN_MAX; taken++) {
         uint8_t byte;
         bool is_break;
-        if (!rx_take(base, &byte, &is_break)) return;
+        if (!rx_take(base, &byte, &is_break)) break;
         cons_rx_receive(byte, is_break);
     }
+    return taken;
 }
 
 // A-4c-1: PL011 RX IRQ handler (GIC dispatch target; IRQ context, IRQs masked at
@@ -680,7 +682,7 @@ void uart_irq_handler(uint32_t intid, void *arg) {
 
     if (pending & UART_IRQ_RX) {
         irq_state_t s = spin_lock_irqsave(&g_uart_rx_lock);
-        uart_rx_drain_locked();
+        (void)uart_rx_drain_locked();
         spin_unlock_irqrestore(&g_uart_rx_lock, s);
     }
 }

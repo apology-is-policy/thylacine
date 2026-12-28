@@ -35,6 +35,7 @@
 
 #include <thylacine/dtb.h>
 #include <thylacine/extinction.h>
+#include <thylacine/mmio_handle.h>
 #include <thylacine/page.h>
 #include <thylacine/sched.h>
 #include <thylacine/smp.h>
@@ -181,6 +182,19 @@ void test_directmap_two_cpus_map_at_once(void) {
     for (u32 i = 0; i < 2u * MAPS; i++)
         for (u32 j = 0; j < i; j++) wrong += va[i] == va[j];
     TEST_EXPECT_EQ(wrong, 0u, "one place was given twice");
+}
+
+// Registers that begin inside a page are mapped with it, and memory is nobody's registers.
+void test_directmap_registers_inside_a_page(void) {
+    volatile void *const va = kobj_mmio_map_kernel(gic_dist_pa() + 0x18, 56);
+    u64 par;
+    TEST_ASSERT(va != NULL && ((uintptr_t)va & (PAGE_SIZE - 1)) == 0x18, "they are not at their place in the page");
+    TEST_ASSERT(translates((const void *)(uintptr_t)va, false, &par) && (par & PAR_PA) == gic_dist_pa(), "another page is mapped");
+    void *const page = kpage_alloc(KP_ZERO);
+    TEST_ASSERT(page != NULL, "a page");
+    volatile void *const over = kobj_mmio_map_kernel(kva_to_pa(page), 8);
+    kpage_free(page);
+    TEST_ASSERT(over == NULL, "a page of memory is mapped as registers");
 }
 
 static paddr_t image_end(void) {

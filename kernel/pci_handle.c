@@ -507,19 +507,19 @@ u32 kobj_pci_map_windows(const struct KObj_PCI *k,
 
 // Kernel mappings belong to immutable hardware backing, not a capability
 // incarnation. Stable BAR placement bounds the permanent vmalloc footprint.
-// Neither block need begin a page. False for a capability geometry that the
-// backing cannot take, or a place where no device's registers are.
-static bool pci_map_control(struct KObj_PCI *k) {
-    struct pci_backing *b = pci_backing(k);
-    if (!b) return false;
+// Neither block need begin a page.
+// 0, or the cause: -T_E_IO for a capability geometry the backing cannot take,
+// -T_E_NOMEM for a mapping that fails.
+static int pci_map_control_in(struct KObj_PCI *k, struct pci_backing *b) {
+    if (!b) return -T_E_IO;
     struct pci_region *common = &k->regions[VIRTIO_PCI_CAP_COMMON_CFG - 1];
     if (common->present && common->length >= 56) {
         u64 pa = k->bars[common->bar].pa + common->offset;
-        if (pa & 7u) return false; // common queue addresses require 64-bit alignment
-        if (b->common && b->common_pa != pa) return false;
+        if (pa & 7u) return -T_E_IO; // common queue addresses require 64-bit alignment
+        if (b->common && b->common_pa != pa) return -T_E_IO;
         if (!b->common) {
             b->common = kobj_mmio_map_kernel(pa, 56);
-            if (!b->common) return false;
+            if (!b->common) return -T_E_NOMEM;
             b->common_pa = pa;
         }
         k->common_cfg = b->common;
@@ -527,16 +527,25 @@ static bool pci_map_control(struct KObj_PCI *k) {
     if (k->msix.cap_offset) {
         u64 pa = k->bars[k->msix.table_bar].pa + k->msix.table_offset;
         u64 size = (u64)k->msix.entries * 16;
-        if (b->table && (b->table_pa != pa || b->table_size != size)) return false;
+        if (b->table && (b->table_pa != pa || b->table_size != size)) return -T_E_IO;
         if (!b->table) {
             b->table = kobj_mmio_map_kernel(pa, size);
-            if (!b->table) return false;
+            if (!b->table) return -T_E_NOMEM;
             b->table_pa = pa; b->table_size = size;
         }
         k->msix_table = b->table;
     }
-    return true;
+    return 0;
 }
+
+static int pci_map_control(struct KObj_PCI *k) { return pci_map_control_in(k, pci_backing(k)); }
+
+#ifdef KERNEL_TESTS
+int pci_map_control_for_test(struct KObj_PCI *k) {
+    static struct pci_backing one;      // its mappings stay, as a function's do
+    return pci_map_control_in(k, &one);
+}
+#endif
 // No spinlock across reset completion. Caller first masks function delivery and
 // clears bus mastering, while keeping MEM decoding for the status readback.
 static bool pci_reset_transport(struct KObj_PCI *k) {
@@ -908,7 +917,8 @@ struct KObj_PCI *kobj_pci_claim(u32 virtio_device_id, u32 nth, int *err) {
     int e = pci_assign_bars(k, d);
     if (e < 0) { kobj_pci_unref(k); return pci_refuse(err, e); }
     if (pci_walk_caps(k, d) < 0) { kobj_pci_unref(k); return pci_refuse(err, -T_E_IO); }
-    if (!pci_map_control(k)) { kobj_pci_unref(k); return pci_refuse(err, -T_E_IO); }
+    e = pci_map_control(k);
+    if (e < 0) { kobj_pci_unref(k); return pci_refuse(err, e); }
 
     // POLLED by default: routing pages remain protected, MSI-X disabled and
     // function INTx disabled until a PCI endpoint is explicitly armed.

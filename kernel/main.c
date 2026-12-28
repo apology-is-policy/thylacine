@@ -313,12 +313,13 @@ static u32 console_line_reserve(bool *level) {
     return early_console_spi(&intid, level) && irqfwd_reserve(intid) ? intid : 0;
 }
 
-static void console_line_init(u32 intid, bool level) {
+static u32 console_line_init(u32 intid, bool level) {
     if (level) gic_set_spi_level_triggered(intid);
     else       gic_set_spi_edge_triggered(intid);
-    uart_rx_init();
+    const u32 early = uart_rx_init();
     if (!gic_attach(intid, uart_irq_handler, NULL) || !gic_enable_irq(intid))
         extinction("boot_main: no interrupt for the console");
+    return early;
 }
 
 void boot_main(void) {
@@ -861,7 +862,7 @@ void boot_main(void) {
     // virtio-input path is separate (ARCH §17.1). Spawned
     // after sched_init + kproc + bootcpu_idle so the kthread can block + be
     // scheduled; RX bytes arriving before it runs simply sit in the ring.
-    if (cons_line) console_line_init(cons_line, cons_level);
+    const u32 typed_early = cons_line ? console_line_init(cons_line, cons_level) : 0;
     // #75 / P1-F: only now can the TX ring rely on an interrupt to drain it, so
     // this is where the buffered path arms. Every print before this point took
     // the direct bounded uart_putc; the ring is empty at arm time, so the
@@ -933,6 +934,11 @@ void boot_main(void) {
         uart_puts("  cons:  UART RX live (INTID ");
         uart_putdec((u64)cons_line);
         uart_puts("); console_mgr kthread up\n");
+        if (typed_early) {
+            uart_puts("  cons:  typed before it listened: ");
+            uart_putdec(typed_early);
+            uart_puts("\n");
+        }
         if (!uart_hears_breaks()) uart_puts("  cons:  this wire knows no break: no secure attention from it\n");
     } else {
         uart_puts(uart_present() ? "  cons:  no input: the console has no interrupt that we can take\n"

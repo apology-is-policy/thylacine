@@ -70,10 +70,10 @@ bool uart_selftest_tx_bounded(void);
 
 // A-4c-1: kernel UART console RX.
 //
-// Unmask the RX interrupts (a PL011's IMSC.RXIM | RTIM) after clearing any
-// stale RX raw-interrupt state. boot_main() calls this once, for a
-// console whose line the device tree names, and attaches uart_irq_handler to it.
-void uart_rx_init(void);
+// Unmask the RX interrupts (a PL011's IMSC.RXIM | RTIM) and take in what had come before;
+// how many characters those were. boot_main() calls this once, for a console whose line the
+// device tree names, and attaches uart_irq_handler to it.
+uint32_t uart_rx_init(void);
 
 #ifdef KERNEL_TESTS
 // True iff the RX path is live (a PL011's CR.UARTEN + CR.RXE both set). QEMU's
