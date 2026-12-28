@@ -38,7 +38,7 @@ It needs `CAP_POWER`, which `imperium power` gives ([[sub-imperium]], vote M132)
 `serve(machine)` carries every shutdown through that a press or a program asks for, and returns when the
 machine is off, or with the error of a button that cannot be waited for. `carry(machine, who, before)` is one
 try. It returns `Stays`, why the machine is still on: `Open`, nothing has begun; `Begun`, and nothing is lost;
-`Unsaved`, a save failed; `Lost`, the file server ended without one; `Left`, it went on without one and the
+`Unsaved`, a save failed; `Lost`, what is not saved is lost: the file server ended without a save, or, where there is no button, can save nothing more (`Unsaved::Never`); `Left`, it went on without one and the
 firmware refused. `Stays::next` is what the console says of the next press, and `Stays::told` whether that line
 said that another failure loses what is not saved. `Before` has what the next try needs to know: `told` (vote
 M133), `served`, whether there was a file server at some look, never one, or whether nobody can know, and `saved`, that it has answered that everything
@@ -50,8 +50,9 @@ shutdown of a machine without a button: it wants a descriptor without hardware a
 
 `Machine::button` is false there. Then `serve` waits for a program alone, and after a try that did not end the machine it
 tries again by itself: after 60 s, then twice as long each time, up to an hour (`wait_for_the_next`). It never goes on without
-a save that could still be made, for vote M133 wants a person who insists. Only `Lost`, where the file server has ended and there is nothing to ask any more,
-goes on at the next try.
+a save that could still be made, for vote M133 wants a person who insists. Only after `Lost`, where no later try can end otherwise, does it go on at the next try, and that
+is a minute away whatever the wait has grown to. On a card `Never` is the usual end of a write that failed ([[sub-cardfs]]: no flush succeeds after it, and the pool then takes no write).
+A file server that ends during a wait cuts it short. An answer that does not come is waited for (`wait_with_nobody`), and the console repeats at the same pace what cutting the power costs.
 
 ## Mechanism
 
@@ -126,7 +127,7 @@ that could not begin one leaves the file in the poll, for the shell that does.
 `power_key::{Button, Regs, Latch}` are the pure halves, with host tests
 (`cargo test --lib --no-default-features`). The tests of `carry` have a machine whose clock goes on where
 something waits, a button that somebody presses after a line they name, and a file server that answers, fails,
-is late or hangs.
+is late, hangs, or can save nothing more and then says that to every question, as the real one does.
 
 ## Concurrency
 
@@ -158,7 +159,7 @@ A shutdown takes a second or two, most of it the file server's commit.
   asking again went through, there never was a server, or a person was told that the next failure goes on
   without the save and has pressed since. A press from before that line, and a driver that was started anew,
   have not been told. A try that came to no save takes the telling back, since its own line says less.
-- **The way out.** Every state that a try can leave has a press that leads to the end, or the machine can
+- **The way out.** Every state that a try can leave has a press that leads to the end, or, without a button, a try that does; or the machine can
   be switched off only from outside. A failure that is answered the same for ever, and an answer that never
   comes, are the two that did not have one.
 - **The first look at the latch.** A driver that cleared it on its way up would lose the

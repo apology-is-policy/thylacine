@@ -99,7 +99,9 @@ shutdown: the file server did not save: I/O error; the machine stays on
 shutdown: it is tried again in 60 s; whoever cuts the power before loses what is not saved
 ```
 
-It switches off without a save only if the file server has ended and no attempt can save anything more. The console says so a minute before.
+The line about the power is repeated while the file server takes its time. Cut the power only if you accept that loss.
+
+The machine switches off without a save only if no attempt can save anything more: the file server has ended, or it says that it `can save nothing more`. The second is what a refused write to an SD card leads to. The console says a minute before that the machine switches off.
 
 ### Errors from `fshalt`
 

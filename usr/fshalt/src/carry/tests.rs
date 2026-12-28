@@ -47,6 +47,8 @@ struct Fake {
     dies_at: Option<u64>,
     /// It ends with the answer to this question, which is no save.
     dies: Option<u32>,
+    /// It has said that it can save nothing more, and says that to every question from then on.
+    wedged: bool,
     /// The firmware's refusals, one for each time that it is asked.
     refusals: VecDeque<&'static str>,
     off: Option<End>,
@@ -227,6 +229,7 @@ impl Machine for Fake {
             self.asks += 1;
             let (after, said) = match self.no_server() {
                 true => (0, Err(Unsaved::Silent("not found"))),
+                false if self.wedged => (0, NOTHING_MORE),
                 false => self.answers.pop_front().unwrap_or((
                     0,
                     Ok(Saved {
@@ -254,6 +257,7 @@ impl Machine for Fake {
         if at <= until && press.is_none_or(|p| at <= p) && at < NEVER {
             self.now = self.now.max(at);
             self.owed = None;
+            self.wedged |= said == NOTHING_MORE;
             if said.is_ok() {
                 self.ended_at = self.ends.map(|e| self.now + e);
             } else if self.dies == Some(self.asks) {
@@ -300,6 +304,7 @@ impl Machine for Fake {
 
 const NEVER: u64 = u64::MAX;
 const EIO: Said = Err(Unsaved::Failed("I/O error"));
+const NOTHING_MORE: Said = Err(Unsaved::Never);
 const OK: Said = Ok(Saved {
     server: SERVER,
     second: false,
@@ -343,6 +348,7 @@ fn keyless(end: End, answers: &[(u64, Said)]) -> Fake {
 
 const ASKED: &str = "a program asked for it";
 const ONCE_MORE: &str = "it is tried again";
+const COSTS: &str = "whoever cuts the power before it answers loses what is not saved";
 
 #[test]
 fn without_a_button_a_program_ends_the_machine() {
@@ -353,7 +359,7 @@ fn without_a_button_a_program_ends_the_machine() {
 
 #[test]
 fn without_a_button_nothing_is_given_up() {
-    for (failure, why) in failures() {
+    for (failure, why) in failures().into_iter().filter(|f| f.0 != NOTHING_MORE) {
         let m = keyless(End::Off, &[(0, failure), (0, failure), (0, failure)]).run();
         let stays = format!("{why}; the machine stays on");
         let next = |s: u32| format!("it is tried again in {s} s; whoever cuts the power before loses what is not saved");
@@ -374,8 +380,75 @@ fn without_a_button_nothing_is_given_up() {
 #[test]
 fn without_a_button_a_slow_answer_is_waited_for() {
     let m = keyless(End::Off, &[(500_000, OK)]).run();
-    m.says(&[ASKED, ENDING, ENDED, SAVING, LATE, SAVED, STOPPED]);
+    // After 30, 90, 210 and 450 s: whoever comes to the console later reads it too.
+    m.says(&[ASKED, ENDING, ENDED, SAVING, LATE, COSTS, COSTS, COSTS, COSTS, SAVED, STOPPED]);
     assert_eq!((m.off, m.asks), (Some(End::Off), 1));
+    // An answer that is no save is one more try's, and it is not said more often than once in an hour.
+    let m = keyless(End::Off, &[(24 * 3_600_000, EIO)]).run();
+    assert_eq!((m.off, m.asks), (Some(End::Off), 2));
+    assert_eq!(m.lines().iter().filter(|l| **l == COSTS).count(), 6 + 23);
+    assert!(m.lines().contains(&EIO_STAYS));
+}
+
+/// A pool that takes no write any more never takes one again, so another try saves nothing.
+#[test]
+fn without_a_button_what_nothing_can_save_ends_it() {
+    let (stays, goes) = (
+        "saving failed, and the file server can save nothing more; the machine stays on",
+        "saving failed, and the file server can save nothing more; going on without it",
+    );
+    for (end, ending, soon) in [
+        (End::Off, ENDING, "the machine switches off in 60 s"),
+        (End::Reboot, "starting anew: ending the sessions", "the machine starts anew in 60 s"),
+    ] {
+        let m = keyless(end, &[(0, NOTHING_MORE)]).run();
+        m.says(&[ASKED, ending, ENDED, SAVING, stays, soon, ONCE_MORE, ending, ENDED, SAVING, goes]);
+        assert_eq!((m.off, m.asks), (Some(end), 2));
+    }
+    // With one there is somebody to ask, and the next press goes on.
+    let m = Fake::answering(&[(0, NOTHING_MORE)]).pressed().press_after(LAST_TRY, 60).run();
+    m.says(&[
+        PRESSED, ENDING, ENDED, SAVING, stays, LAST_TRY, PRESSED, ENDING, ENDED, SAVING,
+        "saving failed, and the file server can save nothing more; going on without it, as asked",
+    ]);
+    assert_eq!(m.off, Some(End::Off));
+}
+
+/// A minute, whatever came before: the next try after three that failed would be 8 minutes away.
+#[test]
+fn without_a_button_the_last_wait_is_a_minute() {
+    for last in [NOTHING_MORE, EIO] {
+        let m = Fake {
+            dies: (last == EIO).then_some(4),
+            ..keyless(End::Off, &[(0, EIO), (0, EIO), (0, EIO), (0, last)])
+        }
+        .run();
+        assert!(m.lines().contains(&"the machine switches off in 60 s"), "{:?}", m.lines());
+        assert_eq!(m.off, Some(End::Off));
+        assert!((480_000..485_000).contains(&m.now), "{}", m.now);
+    }
+    // The file server ends ten seconds into a wait of four minutes: nothing is left to wait for.
+    let m = Fake { dies_at: Some(190_000), ..keyless(End::Off, &[(0, EIO); 3]) }.run();
+    assert!(m.lines().contains(&"it is tried again in 240 s; whoever cuts the power before loses what is not saved"));
+    assert!(m.lines().contains(&LOST_STAYS));
+    assert!((250_000..255_000).contains(&m.now), "{}", m.now);
+}
+
+/// Nobody was told anything by a try that saved nothing because it came to no save.
+#[test]
+fn without_a_button_a_look_that_fails_warns_of_nothing() {
+    for blind in [2, 0] {
+        let m = Fake {
+            blind,
+            blind_after: (blind == 0).then_some(ENDING),
+            ..keyless(End::Off, &[(0, EIO)])
+        }
+        .run();
+        assert!(m.lines().iter().any(|l| l.starts_with("the sessions could not be ended")));
+        assert!(m.lines().contains(&EIO_STAYS) && m.lines().contains(&SAVED));
+        assert!(!m.lines().iter().any(|l| l.contains("going on")), "{:?}", m.lines());
+        assert_eq!((m.off, m.asks), (Some(End::Off), 2));
+    }
 }
 
 /// What the file server took with it is lost, and staying on does not bring it back.
@@ -553,7 +626,7 @@ fn nothing_is_lost_before_a_person_knows_of_it() {
 
 #[test]
 fn the_next_press_tries_again_first() {
-    for (failure, why) in failures() {
+    for (failure, why) in failures().into_iter().filter(|f| f.0 != NOTHING_MORE) {
         let m = Fake::answering(&[(10, failure), (10, OK)])
             .pressed()
             .press_after(LAST_TRY, 60)

@@ -205,8 +205,10 @@ line, the polarity and the key from that node (I-15): the child whose `linux,cod
 hangs on its power chip) there would be none. The warden starts the same program there under the name `thylacine,shutdown`, which no node of a tree
 can ask for, with `CAP_POWER` and `CAP_TCB_DIAL` and no hardware at all; the driver refuses to start with any. A program's request is carried through as
 above. Nobody can insist there, and vote M133 wants a person who does. So a save that fails is tried again after a minute, then after two, up to once an hour, and the
-machine never goes on without one that could still be made. The console says each time that whoever cuts the power loses what is not saved. What a file server
-took with it when it ended is lost already: that is said, and a minute later the machine goes.
+machine never goes on without one that could still be made. The console says each time that whoever cuts the power loses what is not saved. An answer that does not
+come is waited for without a bound, and the console says the same at the same pace. What a file server took with it when it ended is lost already, and so is what one
+holds that can save nothing more: no later try can end otherwise. That is said, and a minute later the machine goes. On a card that is the usual end of a write that
+failed: the card's server says yes to no flush after it, and the pool then takes no write until the machine has been started again.
 
 It serves no name (`serves = "none"`), so the warden gives it no right to post one. Nobody holds a
 connection to it either, so the warden starts it again when it dies, within the budget it has for the
@@ -231,7 +233,7 @@ display too.
 | the file server does not end | 20 seconds, then on: what the commit covered is safe |
 | the driver dies | the warden starts it again, and it finds the state closing and goes on; it does not know what the file server has answered, so one that had saved and ends then is said to have given no answer |
 | neither PSCI nor a power block that the kernel knows | the console says that the machine can be switched off by hand |
-| there is no button | every "next press" of this table is a new try after a while, and none goes on without a save that could still be made |
+| there is no button | every "next press" of this table is a new try after a while, and none goes on without a save that could still be made. Where nothing can be saved any more, the machine goes a minute after it has said so. An answer that does not come is waited for, and the console repeats what cutting the power costs |
 
 The Mac app has its own bound over all of it (MAC-RUNNER 4.4).
 

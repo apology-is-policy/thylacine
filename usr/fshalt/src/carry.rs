@@ -3,7 +3,7 @@
 //! and stop, switch the machine off. A save that fails keeps the machine on, and the console says why
 //! and what the next press does; that press tries again, and goes on without the save if it fails too.
 //! On a machine without a button nobody can agree to that, so it tries again by itself and never goes on
-//! without a save that could still be made. `device` has the machine, for the driver; the tests here have
+//! without a save that could still be made. What nothing can save any more it says, and goes on a minute later. `device` has the machine, for the driver; the tests here have
 //! one of their own.
 
 use crate::{End, State};
@@ -19,6 +19,7 @@ pub const SERVER_WAIT: Duration = Duration::from_secs(20);
 /// Without a button, so long until the first new try, and twice as long each time up to the longest.
 pub const NEXT_TRY: Duration = Duration::from_secs(60);
 pub const NEXT_TRY_LONGEST: Duration = Duration::from_secs(60 * 60);
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
 
 /// What the file server says to `halt`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,7 +43,7 @@ pub enum Stays {
     Begun,
     /// What the file server holds is not saved.
     Unsaved(End),
-    /// The file server has ended, and what it had not saved is lost.
+    /// What is not saved is lost: the file server has ended, or can save nothing more and nobody could press a button.
     Lost(End),
     /// It went on without a save, and the machine did not switch itself off.
     Left,
@@ -258,8 +259,12 @@ pub fn serve<M: Machine>(m: &mut M) -> Result<(), M::Error> {
             // What is lost already is no reason to stay on. Anything else could still be saved.
             before.told = matches!(stays, Stays::Lost(_));
             again = true;
-            wait_for_the_next(m, stays, rest);
-            rest = (rest * 2).min(NEXT_TRY_LONGEST);
+            if matches!(stays, Stays::Lost(_)) {
+                wait_for_the_next(m, stays, NEXT_TRY);
+            } else {
+                wait_for_the_next(m, stays, rest);
+                rest = (rest * 2).min(NEXT_TRY_LONGEST);
+            }
         }
     }
 }
@@ -282,8 +287,16 @@ fn wait_for_the_next<M: Machine>(m: &mut M, stays: Stays, rest: Duration) {
             say!(m, "it is tried again in {} s", rest.as_secs())
         }
     }
+    let mut look = LOOK_AGAIN;
     while m.now().saturating_sub(start) < rest {
         m.pause();
+        // One that ends meanwhile leaves nothing to wait for.
+        if matches!(stays, Stays::Unsaved(_)) && m.now().saturating_sub(start) >= look {
+            if m.no_server() {
+                return;
+            }
+            look += LOOK_AGAIN;
+        }
     }
 }
 
@@ -311,7 +324,12 @@ pub fn carry<M: Machine>(m: &mut M, who: &str, before: &mut Before) -> Option<St
     if let Err((why, asked)) = &saved {
         if !asked {
             say!(m, "{}; the machine stays on", why);
-            return Some(if matches!(why, Unsaved::Ended | Unsaved::Unseen) {
+            let lost = match why {
+                Unsaved::Ended | Unsaved::Unseen => true,
+                Unsaved::Never => !m.button(),
+                _ => false,
+            };
+            return Some(if lost {
                 Stays::Lost(end)
             } else {
                 Stays::Unsaved(end)
@@ -487,8 +505,10 @@ fn ask<M: Machine>(m: &mut M, end: End) -> Result<Saved, (Unsaved<M::Error>, boo
         say!(m, "{}; it is still waited for", Unsaved::<M::Error>::Late);
         if m.button() {
             invite(m, without(end)).map_err(|e| (Unsaved::Silent(e), false))?;
+            heard = m.heard(None);
+        } else {
+            heard = wait_with_nobody(m);
         }
-        heard = m.heard(None);
     }
     loop {
         match heard {
@@ -496,6 +516,20 @@ fn ask<M: Machine>(m: &mut M, end: End) -> Result<Saved, (Unsaved<M::Error>, boo
             Heard::Press => return Err((Unsaved::Late, true)),
             Heard::Nothing => heard = m.heard(None),
         }
+    }
+}
+
+/// The answer, however long it takes: no button gives it up. Whoever reads the console may cut the power, and hears
+/// each time what that costs.
+fn wait_with_nobody<M: Machine>(m: &mut M) -> Heard<M::Error> {
+    let mut rest = NEXT_TRY;
+    loop {
+        say!(m, "whoever cuts the power before it answers loses what is not saved");
+        let heard = m.heard(Some(rest));
+        if matches!(heard, Heard::Answer(_)) {
+            return heard;
+        }
+        rest = (rest * 2).min(NEXT_TRY_LONGEST);
     }
 }
 
