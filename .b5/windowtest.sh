@@ -925,7 +925,7 @@ type evil.localhost:$port/a#part
 key 28 13 0
 line http://|evil.localhost|:$port/a#part|open|here
 loading 0
-title went
+title popped
 STEPS
 # What Boosty itself does not take has not ended itself.
 run refuses-far "$evil/second.html" <<STEPS
@@ -957,6 +957,15 @@ key 38 12 2
 type evil.localhost:$port/late?900
 key 28 13 0
 title late
+key 38 12 2
+type bank.localhost:$port/window.html#keys
+key 28 13 0
+title the window's page
+sleep 500
+# Neither page is kept any more, so the way forward has to be loaded, and the page that is there can end that.
+sh $others
+sleep 300
+key 105 0 4
 key 105 0 4
 title ready
 click 600 300
@@ -1159,12 +1168,14 @@ run waits-on "$evil/act?setTimeout(()=>location.hash='x',1200)" <<STEPS
 title ready
 click 600 300
 key 38 12 2
-type evil.localhost:$port/late?2500
+type evil.localhost:$port/late?4000
 key 28 13 0
 key 30 97 0
 notice Boosty waits for evil.localhost...
 sleep 1500
 notice! Boosty waits for evil.localhost...
+sleep 1800
+losses! 1
 title late
 notice
 STEPS
@@ -1459,7 +1470,7 @@ tls=https://evil.localhost:$(sed -nE 's/^tls ([0-9]+)$/\1/p' server.out)
 run asks-alert "$evil/act?onkeydown=()=>document.title='key';alert('One\nTwo');setTimeout(()=>document.title+=' after',500)" <<'STEPS'
 title ready
 click 600 300
-asks evil.localhost says|One/Two|||0|Go on
+sees evil.localhost says|One/Two|||0|Go on
 down 28 13 0
 asks! evil.localhost says|One/Two|||0|Go on
 sleep 700
@@ -1908,7 +1919,7 @@ sleep 600
 key 28 13 0
 saves report.txt|in ~/downloads/report (2).txt|in ~/downloads
 click 100 115
-asks This page gives you a file of 18 bytes|||...
+asks Something in a page of evil.localhost gives you a file of 18 bytes|||...
 type ../../up/.made.txt
 sleep 600
 key 28 13 0
@@ -1997,9 +2008,9 @@ tabs 1
 saves slow.bin|2.0 MB of 10.0 MB
 STEPS
 # A page that wants more and more is asked to be quiet, and five files are more than there are lines.
-run saves-most "$evil/many" < <(echo "title many"; echo "click 600 300"; echo "title asked"; for i in 1 2 3; do printf '%s\n' "asks This page gives you a file of 1 byte|||f$i|..." "sleep 600" "key 28 13 0"; done
-    printf '%s\n' "asks This page gives you a file of 1 byte|||f4|1|Save/Do not save/No more of these" "sleep 600" "key 28 13 0" "asks" "saves f1|in ~/downloads/f2|in ~/downloads/f3|in ~/downloads/f4|in ~/downloads" "click 600 300" \
-        "asks This page gives you a file of 1 byte|||f1|1|Save/Do not save/No more of these" "sleep 600" "key 28 13 0" "saves f2|in ~/downloads/f3|in ~/downloads/f4|in ~/downloads/f1 (2)|in ~/downloads")
+run saves-most "$evil/many" < <(echo "title many"; echo "click 600 300"; echo "title asked"; for i in 1 2 3; do printf '%s\n' "asks evil.localhost gives you a file of 1 byte|||f$i|..." "sleep 600" "key 28 13 0"; done
+    printf '%s\n' "asks evil.localhost gives you a file of 1 byte|||f4|1|Save/Do not save/No more of these" "sleep 600" "key 28 13 0" "asks" "saves f1|in ~/downloads/f2|in ~/downloads/f3|in ~/downloads/f4|in ~/downloads" "click 600 300" \
+        "asks evil.localhost gives you a file of 1 byte|||f1|1|Save/Do not save/No more of these" "sleep 600" "key 28 13 0" "saves f2|in ~/downloads/f3|in ~/downloads/f4|in ~/downloads/f1 (2)|in ~/downloads")
 # Another file system: the file is copied. A home without the right to write there says so.
 run saves-far "$evil/file?far.txt" <<'STEPS'
 asks evil.localhost gives you a file of 17 kB|||far.txt|1|Save/Do not save

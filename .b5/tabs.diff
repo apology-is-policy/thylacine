@@ -724,6 +724,52 @@ index c2ca344..bd29e1c 100644
  #include "Blob.h"
  #include "BlobURL.h"
  #include "DOMURL.h"
+diff --git a/Source/WebCore/html/FileInputType.cpp b/Source/WebCore/html/FileInputType.cpp
+index 4542979..58908ad 100644
+--- a/Source/WebCore/html/FileInputType.cpp
++++ b/Source/WebCore/html/FileInputType.cpp
+@@ -50,6 +50,8 @@
+ #include "UserGestureIndicator.h"
+ #include <wtf/FileHandle.h>
+ #include <wtf/FileSystem.h>
++#include <wtf/HashSet.h>
++#include <wtf/NeverDestroyed.h>
+ #include <wtf/TZoneMallocInlines.h>
+ #include <wtf/TypeCasts.h>
+ #include <wtf/text/MakeString.h>
+@@ -115,9 +117,21 @@ FormControlState FileInputType::saveFormControlState() const
+     return FormControlState { WTF::move(stateVector) };
+ }
+ 
++#if PLATFORM(THYLACINE)
++static HashSet<String>& pathsGivenToThisProcess()
++{
++    static NeverDestroyed<HashSet<String>> paths;
++    return paths;
++}
++#endif
++
+ void FileInputType::restoreFormControlState(const FormControlState& state)
+ {
+     auto [files, displayString] = filesFromFormControlState(state);
++#if PLATFORM(THYLACINE)
++    if (files.containsIf([](auto& file) { return !pathsGivenToThisProcess().contains(file.path); }))
++        return;
++#endif
+     filesChosen(files, displayString);
+ }
+ 
+@@ -417,6 +431,10 @@ void FileInputType::filesChosen(const Vector<FileChooserFileInfo>& paths, const
+ 
+ void FileInputType::filesChosen(const Vector<String>& paths, const Vector<String>& replacementPaths)
+ {
++#if PLATFORM(THYLACINE)
++    for (auto& path : paths)
++        pathsGivenToThisProcess().add(path);
++#endif
+     ASSERT(element());
+     ASSERT(!paths.isEmpty());
+ 
 diff --git a/Source/WebCore/platform/DragData.h b/Source/WebCore/platform/DragData.h
 index 9e2964b..31045a5 100644
 --- a/Source/WebCore/platform/DragData.h
@@ -2538,7 +2584,7 @@ index c806a38..28264ad 100644
      RELEASE_ASSERT(!posix_spawnattr_setcaps_np(&attributes, 0));
      RELEASE_ASSERT(!posix_spawnattr_setroot_np(&attributes, -1));
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.cpp b/Source/WebKit/UIProcess/WebPageProxy.cpp
-index 159bd72..7d7a78b 100644
+index 458e6bf..d708933 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.cpp
 +++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
 @@ -117,6 +117,9 @@
@@ -2664,7 +2710,7 @@ index 159bd72..7d7a78b 100644
      ](FrameProcess* sharedProcess) mutable {
          if (sharedProcess) {
              navigation->setPendingSharedProcess(*sharedProcess);
-@@ -11982,9 +12047,20 @@ void WebPageProxy::runBeforeUnloadConfirmPanel(IPC::Connection& connection, Fram
+@@ -11984,9 +12049,20 @@ void WebPageProxy::runBeforeUnloadConfirmPanel(IPC::Connection& connection, Fram
      webProcess->stopResponsivenessTimer();
      bool shouldResumeTimerAfterPrompt = internals().tryCloseTimeoutTimer.isActive();
      internals().tryCloseTimeoutTimer.stop();
@@ -3086,10 +3132,10 @@ index 0000000..739adae
 +} // namespace WebKit
 diff --git b/Source/WebKit/UIProcess/thylacine/PageDrag.cpp b/Source/WebKit/UIProcess/thylacine/PageDrag.cpp
 new file mode 100644
-index 0000000..3ff8aad
+index 0000000..12aaf36
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/thylacine/PageDrag.cpp
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,150 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -3158,6 +3204,14 @@ index 0000000..3ff8aad
 +    RefPtr picture = read ? RefPtr { read->ptr() } : nullptr;
 +    if (picture && picture->size().unclampedArea() > mostPoints)
 +        picture = nullptr;
++    // The page's process says how many bytes a point has. Whoever paints this reads four.
++    if (picture) {
++        CheckedSize row = picture->size().width(), all = picture->bytesPerRow();
++        row *= 4;
++        all *= picture->size().height();
++        if (row.hasOverflowed() || all.hasOverflowed() || picture->bytesPerRow() < row.value() || picture->span().size() < all.value())
++            picture = nullptr;
++    }
 +    auto size = picture ? picture->size() : IntSize { };
 +    m_client.begins(toAPI(protect(m_page.get()).ptr()), picture ? picture->span().data() : nullptr, picture ? picture->bytesPerRow() : 0, toAPI(size), toAPI(hotspot), m_client.info);
 +}

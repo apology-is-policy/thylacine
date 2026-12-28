@@ -14,6 +14,7 @@ struct Answer {
     bool isYes { false };
     bool isLast { false }; // and no more of these questions
     Vector<String> fields;
+    bool isGiven { false }; // by the user; else nobody was there to give one
 };
 
 struct Question {
@@ -35,6 +36,8 @@ struct Question {
     CompletionHandler<void(Answer&&)> answer;
     // For a question whose first field names a file: what lies there is shown below it.
     WeakPtr<Chooser> files { };
+    bool isOfPage { false }; // the page asks, and can be told that it asks too much
+    bool outlivesPage { false }; // it is about something that does not go with the page
 };
 
 class Sheet {
@@ -56,8 +59,13 @@ public:
     // The box begins at (0, 0).
     int heightFor(int width) const;
     void paint(Ink&, const IntRect&, const Colors&, bool isActive);
-    // The user has it before their eyes from now on.
-    void wasShown();
+    // The user has it before their eyes there from now on, or once more.
+    void wasShown(const IntPoint&);
+    void isShownAnew();
+    // What the user does now is meant for it.
+    bool takesAnswers() const;
+    bool takesClicks() const;
+    const Question& question() const { return m_question; }
 
     // For a test, empty before the user has seen it: "WHO|THE PAGE'S LINES, a slash between two|THE WARNING|FIELDS, a comma between two, a secret one as its length|the field that is written in,
     // from 1|the buttons", and for one about a file "|what lies there, a comma between two, > before the one that is chosen".
@@ -82,7 +90,6 @@ private:
     };
 
     Layout layoutFor(int width) const;
-    bool takesAnswers() const;
     Did answer(Part);
     void chooseOffer(size_t);
     void takeOffer(size_t);
@@ -95,6 +102,8 @@ private:
     size_t m_offer { notFound };
     std::optional<Answer> m_answer;
     std::optional<MonotonicTime> m_shownAt;
+    MonotonicTime m_movedAt;
+    IntPoint m_place;
     int m_width { 0 };
 };
 

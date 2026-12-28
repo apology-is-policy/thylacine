@@ -54,24 +54,41 @@ Sheet::~Sheet()
     m_question.answer(WTF::move(m_answer).value_or(Answer { }));
 }
 
-// Who writes into a page does not answer a box that jumps up under their hands.
+// Who writes into a page, or clicks in it, does not answer a box that jumps up under their hands: it takes nothing until they have paused.
+static constexpr Seconds pause = 500_ms;
+
 bool Sheet::takesAnswers() const
 {
-    static constexpr Seconds needed = 500_ms;
-    return m_shownAt && MonotonicTime::now() - *m_shownAt >= needed;
+    return m_shownAt && MonotonicTime::now() - *m_shownAt >= pause;
 }
 
-void Sheet::wasShown()
+// A notice that comes or goes moves the box. Who writes in it goes on, and who aims at a button aims anew.
+bool Sheet::takesClicks() const
 {
+    return takesAnswers() && MonotonicTime::now() - m_movedAt >= pause;
+}
+
+void Sheet::wasShown(const IntPoint& place)
+{
+    if (m_shownAt && place == m_place)
+        return;
+    m_place = place;
+    m_movedAt = MonotonicTime::now();
     if (!m_shownAt)
+        m_shownAt = m_movedAt;
+}
+
+void Sheet::isShownAnew()
+{
+    if (m_shownAt)
         m_shownAt = MonotonicTime::now();
 }
 
 Sheet::Did Sheet::answer(Part part)
 {
-    if (!takesAnswers() || m_answer)
+    if (m_answer)
         return Did::Nothing;
-    Answer answer { part == Part::Yes, part == Part::Silence, { } };
+    Answer answer { part == Part::Yes, part == Part::Silence, { }, true };
     if (answer.isYes) {
         for (auto& edit : m_edits)
             answer.fields.append(edit.text());
@@ -92,6 +109,10 @@ void Sheet::takeOffer(size_t index)
 
 Sheet::Did Sheet::handleKey(const Event& event)
 {
+    if (!takesAnswers()) {
+        isShownAnew();
+        return Did::Nothing;
+    }
     if (auto* files = m_question.files.get(); files && !event.modifiers) {
         size_t there = files->offers().size();
         bool isChosen = m_offer < there;
@@ -149,6 +170,10 @@ Sheet::Did Sheet::handleKey(const Event& event)
 
 Sheet::Did Sheet::handleClick(const IntPoint& point, bool extends)
 {
+    if (!takesClicks()) {
+        isShownAnew();
+        return Did::Nothing;
+    }
     auto layout = layoutFor(m_width);
     for (auto& chip : layout.chips) {
         if (chip.rect.contains(point))

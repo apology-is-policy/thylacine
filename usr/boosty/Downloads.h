@@ -34,7 +34,8 @@ public:
     // What is still on its way ends here.
     ~Downloads();
 
-    using Ask = Function<void(Question&&)>;
+    // Where it is from, and a question that says what of it, without the name of who gives it.
+    using Ask = Function<void(const String& address, Question&&)>;
     void take(WKDownloadRef, Ask&&);
     size_t onTheirWay() const;
 

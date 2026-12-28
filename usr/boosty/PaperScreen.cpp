@@ -41,7 +41,8 @@ namespace Boosty {
 //   saves TEXT    waits until the lines of the files that are saved have been painted as TEXT (Downloads.h), nothing for none
 //   close?        asks the window to close when it may stay
 //   find TEXT     waits until the finder has been painted as TEXT (Finder.h says how that is written), nothing for none
-//   asks TEXT     waits until the user has the question TEXT before their eyes (Sheet.h says how it is written), nothing for none; "asks!" looks once
+//   asks TEXT     waits until the user has the question TEXT before their eyes (Sheet.h says how it is written), nothing for none, and may answer it; "asks!" looks once
+//   sees TEXT     the same as soon as it is there, when it takes no answer yet
 //   process NAME  the page's process is called NAME from now on
 //   same NAME     the page's process is the one that was called NAME; other NAME: it is not
 //   line TEXT     waits until the address line has been painted as TEXT (Screen.h says how that is written); "line!" looks once
@@ -472,8 +473,8 @@ private:
             return waitFor(line, [this, rest = String::fromUTF8(rest.c_str())] { return m_client.state().drag == rest; });
         else if (step == "find")
             return waitFor(line, [this, rest] { return matches(PaperScreen::words(m_client.state().finder), rest); }, [this] { return PaperScreen::words(m_client.state().finder); });
-        else if (step == "asks")
-            return waitFor(line, [this, rest] { return matches(PaperScreen::words(m_client.state().question), rest); }, [this] { return PaperScreen::words(m_client.state().question); });
+        else if (step == "asks" || step == "sees")
+            return waitFor(line, [this, rest, isSeen = step == "sees" || rest.empty()] { auto state = m_client.state(); return matches(PaperScreen::words(state.question), rest) && (isSeen || state.isQuestionReady); }, [this] { return PaperScreen::words(m_client.state().question); });
         else if (step == "asks!") {
             if (auto is = PaperScreen::words(m_client.state().question); !matches(is, rest))
                 wrong(line, is);

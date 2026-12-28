@@ -76,6 +76,7 @@ public:
         String finder;
         String files;
         String drag;
+        bool isQuestionReady { false };
     };
     virtual State state() const = 0;
 };

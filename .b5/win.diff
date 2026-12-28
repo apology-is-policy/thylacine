@@ -820,7 +820,7 @@ index ad09973..3764b2a 100644
  
      void replaceFrameStateForChild(WebBackForwardListItem&, WebCore::FrameIdentifier, Ref<FrameState>&& newFrameState);
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.cpp b/Source/WebKit/UIProcess/WebPageProxy.cpp
-index 0229e22..159bd72 100644
+index 0229e22..458e6bf 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.cpp
 +++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
 @@ -107,6 +107,9 @@
@@ -1037,13 +1037,15 @@ index 0229e22..159bd72 100644
              if (m_loaderClient)
                  m_loaderClient->didFailProvisionalLoadWithErrorForFrame(*this, frame, navigation.get(), error, process->transformHandlesToObjects(protectedObject.get()).get());
              else {
-@@ -9026,6 +9201,16 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
+@@ -9026,6 +9201,18 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
      }
  #endif
  
 +#if PLATFORM(THYLACINE)
 +    if (frame->isMainFrame()) {
-+        m_originOfPage = frameInfo.securityOrigin.toString();
++        // That is the process's word, and it may name only a website that the browser has sent it to.
++        auto origin = frameInfo.securityOrigin.toURL();
++        m_originOfPage = origin.protocolIsInHTTPFamily() && !process->hasGoneTo(origin) ? String { } : frameInfo.securityOrigin.toString();
 +        if (navigation && navigation == m_awaitedNavigation)
 +            m_awaitedNavigation = nullptr;
 +        // Another page came first, and maybe in another process than the one that was asked.
@@ -1054,7 +1056,7 @@ index 0229e22..159bd72 100644
      m_hasCommittedAnyProvisionalLoads = true;
  
      process->didCommitProvisionalLoad();
-@@ -9591,6 +9776,13 @@ void WebPageProxy::didSameDocumentNavigationForFrame(IPC::Connection& connection
+@@ -9591,6 +9778,13 @@ void WebPageProxy::didSameDocumentNavigationForFrame(IPC::Connection& connection
  
      WEBPAGEPROXY_RELEASE_LOG(Loading, "didSameDocumentNavigationForFrame: frameID=%" PRIu64 ", isMainFrame=%d, type=%u", frameID.toUInt64(), frame->isMainFrame(), std::to_underlying(navigationType));
  
@@ -1068,7 +1070,7 @@ index 0229e22..159bd72 100644
      // Same-document main-frame traversals advance the index without a load commit, so settle here too.
      if (frame->isMainFrame())
          m_sessionHistoryTraversalQueue->traversalDidSettle();
-@@ -9772,6 +9964,9 @@ void WebPageProxy::viewIsBecomingInvisible()
+@@ -9772,6 +9966,9 @@ void WebPageProxy::viewIsBecomingInvisible()
  void WebPageProxy::processIsNoLongerAssociatedWithPage(WebProcessProxy& process)
  {
      m_navigationState->clearNavigationsFromProcess(process.coreProcessIdentifier());
@@ -1078,7 +1080,7 @@ index 0229e22..159bd72 100644
  }
  
  void WebPageProxy::isNoLongerAssociatedWithRemotePage(RemotePageProxy&)
-@@ -9994,6 +10189,13 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+@@ -9994,6 +10191,13 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
              navigationActionData.navigationID = std::nullopt;
              asked = nullptr;
          }
@@ -1092,7 +1094,7 @@ index 0229e22..159bd72 100644
          auto& number = navigationActionData.targetBackForwardItemIdentifier;
          RefPtr item = asked ? asked->targetItem() : number ? backForwardList().itemForID(*number) : nullptr;
          if (item && !item->isToldTo(process)) {
-@@ -10117,6 +10319,9 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+@@ -10117,6 +10321,9 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
      }
  
      navigationID = navigation->navigationID();
@@ -1102,7 +1104,7 @@ index 0229e22..159bd72 100644
  
      // Make sure the provisional page always has the latest navigationID.
      if (auto* provisionalPage = m_provisionalPage.get(); provisionalPage && &provisionalPage->process() == process.ptr())
-@@ -14179,6 +14384,9 @@ void WebPageProxy::resetStateAfterProcessTermination(ProcessTerminationReason re
+@@ -14179,6 +14386,9 @@ void WebPageProxy::resetStateAfterProcessTermination(ProcessTerminationReason re
          // If it does *during* process swapping, and the client triggers a reload, that causes bizarre WebKit re-entry.
          // FIXME: This might have to change
          m_navigationState->clearAllNavigations();
@@ -1112,7 +1114,7 @@ index 0229e22..159bd72 100644
  
          if (m_controlledByAutomation) {
              if (RefPtr automationSession = configuration().processPool().automationSession())
-@@ -14190,7 +14398,22 @@ void WebPageProxy::resetStateAfterProcessTermination(ProcessTerminationReason re
+@@ -14190,7 +14400,22 @@ void WebPageProxy::resetStateAfterProcessTermination(ProcessTerminationReason re
  void WebPageProxy::provisionalProcessDidTerminate()
  {
      ASSERT(m_provisionalPage);

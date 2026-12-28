@@ -904,7 +904,7 @@ index 027b1ff..1b5053e 100644
          ASSERT(RunLoop::isMain());
  
 diff --git a/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerConnection.cpp b/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerConnection.cpp
-index 09ea8b9..629ffa0 100644
+index 09ea8b9..1ceccd2 100644
 --- a/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerConnection.cpp
 +++ b/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerConnection.cpp
 @@ -47,6 +47,9 @@
@@ -1025,7 +1025,20 @@ index 09ea8b9..629ffa0 100644
      if (!worker)
          return callback();
      worker->terminate(WTF::move(callback));
-@@ -877,7 +893,7 @@ void WebSWServerConnection::enableNavigationPreload(WebCore::ServiceWorkerRegist
+@@ -810,7 +826,12 @@ void WebSWServerConnection::terminateWorkerFromClient(ServiceWorkerIdentifier se
+ 
+ void WebSWServerConnection::whenServiceWorkerIsTerminatedForTesting(WebCore::ServiceWorkerIdentifier identifier, CompletionHandler<void()>&& completionHandler)
+ {
++#if PLATFORM(THYLACINE)
++    RefPtr server = this->server();
++    RefPtr worker = server ? workerForThis(*server, identifier) : nullptr;
++#else
+     RefPtr worker = SWServerWorker::existingWorkerForIdentifier(identifier);
++#endif
+     if (!worker || worker->isNotRunning())
+         return completionHandler();
+     worker->whenTerminated(WTF::move(completionHandler));
+@@ -877,7 +898,7 @@ void WebSWServerConnection::enableNavigationPreload(WebCore::ServiceWorkerRegist
          callback(ExceptionData { ExceptionCode::InvalidStateError, "No server"_s });
          return;
      }
@@ -1034,7 +1047,7 @@ index 09ea8b9..629ffa0 100644
      if (!registration) {
          callback(ExceptionData { ExceptionCode::InvalidStateError, "No registration"_s });
          return;
-@@ -892,7 +908,7 @@ void WebSWServerConnection::disableNavigationPreload(WebCore::ServiceWorkerRegis
+@@ -892,7 +913,7 @@ void WebSWServerConnection::disableNavigationPreload(WebCore::ServiceWorkerRegis
          callback(ExceptionData { ExceptionCode::InvalidStateError, "No server"_s });
          return;
      }
@@ -1043,7 +1056,7 @@ index 09ea8b9..629ffa0 100644
      if (!registration) {
          callback(ExceptionData { ExceptionCode::InvalidStateError, "No registration"_s });
          return;
-@@ -907,7 +923,7 @@ void WebSWServerConnection::setNavigationPreloadHeaderValue(WebCore::ServiceWork
+@@ -907,7 +928,7 @@ void WebSWServerConnection::setNavigationPreloadHeaderValue(WebCore::ServiceWork
          callback(ExceptionData { ExceptionCode::InvalidStateError, "No server"_s });
          return;
      }
@@ -1052,7 +1065,7 @@ index 09ea8b9..629ffa0 100644
      if (!registration) {
          callback(ExceptionData { ExceptionCode::InvalidStateError, "No registration"_s });
          return;
-@@ -922,7 +938,7 @@ void WebSWServerConnection::getNavigationPreloadState(WebCore::ServiceWorkerRegi
+@@ -922,7 +943,7 @@ void WebSWServerConnection::getNavigationPreloadState(WebCore::ServiceWorkerRegi
          callback(makeUnexpected(ExceptionData { ExceptionCode::InvalidStateError, { } }));
          return;
      }
@@ -1061,7 +1074,7 @@ index 09ea8b9..629ffa0 100644
      if (!registration) {
          callback(makeUnexpected(ExceptionData { ExceptionCode::InvalidStateError, { } }));
          return;
-@@ -980,7 +996,7 @@ void WebSWServerConnection::addCookieChangeSubscriptions(WebCore::ServiceWorkerR
+@@ -980,7 +1001,7 @@ void WebSWServerConnection::addCookieChangeSubscriptions(WebCore::ServiceWorkerR
          callback({ });
          return;
      }
@@ -1070,7 +1083,7 @@ index 09ea8b9..629ffa0 100644
      if (!registration) {
          SWSERVERCONNECTION_RELEASE_LOG_ERROR("AddCookieChangeSubscriptions: Did not handle because no valid registration for registration identifier %" PRIu64, registrationIdentifier.toUInt64());
          // FIXME: Spec is not clear about this case at this point and wpt test expects no error (https://github.com/WICG/cookie-store/issues/237).
-@@ -999,7 +1015,7 @@ void WebSWServerConnection::removeCookieChangeSubscriptions(WebCore::ServiceWork
+@@ -999,7 +1020,7 @@ void WebSWServerConnection::removeCookieChangeSubscriptions(WebCore::ServiceWork
          callback({ });
          return;
      }
@@ -1079,7 +1092,7 @@ index 09ea8b9..629ffa0 100644
      if (!registration) {
          SWSERVERCONNECTION_RELEASE_LOG_ERROR("RemoveCookieChangeSubscriptions: Did not handle because no valid registration for registration identifier %" PRIu64, registrationIdentifier.toUInt64());
          // FIXME: Spec is not clear about this case at this point and wpt test expects no error (https://github.com/WICG/cookie-store/issues/237).
-@@ -1018,7 +1034,7 @@ void WebSWServerConnection::cookieChangeSubscriptions(WebCore::ServiceWorkerRegi
+@@ -1018,7 +1039,7 @@ void WebSWServerConnection::cookieChangeSubscriptions(WebCore::ServiceWorkerRegi
          callback({ });
          return;
      }
@@ -1088,7 +1101,7 @@ index 09ea8b9..629ffa0 100644
      if (!registration) {
          SWSERVERCONNECTION_RELEASE_LOG_ERROR("CookieChangeSubscriptions: Did not handle because no valid registration for registration identifier %" PRIu64, registrationIdentifier.toUInt64());
          // FIXME: Spec is not clear about this case at this point and wpt test expects no error (https://github.com/WICG/cookie-store/issues/237).
-@@ -1036,6 +1052,10 @@ void WebSWServerConnection::addRoutes(WebCore::ServiceWorkerRegistrationIdentifi
+@@ -1036,6 +1057,10 @@ void WebSWServerConnection::addRoutes(WebCore::ServiceWorkerRegistrationIdentifi
          callback(makeUnexpected(WebCore::ExceptionData { ExceptionCode::TypeError, "Internal error"_s }));
          return;
      }
@@ -1099,7 +1112,7 @@ index 09ea8b9..629ffa0 100644
      server->addRoutes(registrationIdentifier, WTF::move(routes), WTF::move(callback));
  }
  
-@@ -1059,6 +1079,49 @@ void WebSWServerConnection::reportNetworkUsageToWorkerClient(WebCore::ScriptExec
+@@ -1059,6 +1084,49 @@ void WebSWServerConnection::reportNetworkUsageToWorkerClient(WebCore::ScriptExec
  }
  #endif
  

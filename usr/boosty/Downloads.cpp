@@ -44,18 +44,22 @@ String fileNameFor(const String& words)
             clean.clear();
         else if (type == U_LINE_SEPARATOR || type == U_PARAGRAPH_SEPARATOR || type == U_CONTROL_CHAR)
             clean.append(' ');
-        else if (type != U_FORMAT_CHAR && type != U_SURROGATE && type != U_UNASSIGNED && type != U_PRIVATE_USE_CHAR)
+        else if (type != U_FORMAT_CHAR && type != U_SURROGATE && type != U_UNASSIGNED && type != U_PRIVATE_USE_CHAR
+            && !u_hasBinaryProperty(character, UCHAR_DEFAULT_IGNORABLE_CODE_POINT) && character != 0x2800) // letters that nobody sees
             clean.append(character);
     }
     // One that begins with a dot is hidden, and one that begins with a dash is an option to the next program that gets it.
-    auto isAtEdge = [](char16_t character) {
-        return isUnicodeCompatibleASCIIWhitespace(character) || character == '.' || character == '-';
+    auto isSpace = [](char16_t character) {
+        return isUnicodeCompatibleASCIIWhitespace(character) || u_charType(character) == U_SPACE_SEPARATOR;
+    };
+    auto isAtEdge = [&](char16_t character) {
+        return isSpace(character) || character == '.' || character == '-';
     };
     auto name = clean.toString();
     unsigned begin = 0, end = name.length();
     while (begin < end && isAtEdge(name[begin]))
         ++begin;
-    while (end > begin && (isUnicodeCompatibleASCIIWhitespace(name[end - 1]) || name[end - 1] == '.'))
+    while (end > begin && (isSpace(name[end - 1]) || name[end - 1] == '.'))
         --end;
     name = name.substring(begin, end - begin);
     if (name.isEmpty())
@@ -138,7 +142,7 @@ void Downloads::take(WKDownloadRef download, Ask&& ask)
     };
     taker.comes = [](WKDownloadRef, WKURLRef from, WKStringRef name, int64_t length, const void* info) {
         auto& file = fileOf(info);
-        file.owner.comes(file, toString(adoptWK(WKURLCopyString(from)).get(), longestShown), toString(name, longestShown), length);
+        file.owner.comes(file, toString(adoptWK(WKURLCopyString(from)).get(), longestShown + 1), toString(name, longestShown), length);
     };
     taker.wrote = [](WKDownloadRef, uint64_t bytes, const void* info) {
         auto& file = fileOf(info);
@@ -185,10 +189,8 @@ void Downloads::comes(File& file, const String& address, const String& name, int
     if (length >= 0)
         file.length = length;
     file.name = fileNameFor(name);
-    URL url { address };
-    auto who = url.protocolIsInHTTPFamily() ? shownAddress(address).site : "This page"_s;
     auto ask = std::exchange(file.ask, nullptr);
-    ask({ file.length ? makeString(who, " gives you a file of "_s, sizeFor(*file.length)) : makeString(who, " gives you a file"_s), { }, { }, { { "Save as"_s, file.name, false } }, "Save"_s, "Do not save"_s,
+    ask(address, { file.length ? makeString(" gives you a file of "_s, sizeFor(*file.length)) : " gives you a file"_str, { }, { }, { { "Save as"_s, file.name, false } }, "Save"_s, "Do not save"_s,
         false, [this, number = file.number](Answer&& answer) { answered(number, WTF::move(answer)); } });
 }
 

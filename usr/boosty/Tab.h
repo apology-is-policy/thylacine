@@ -134,6 +134,15 @@ public:
     bool isPageSilenced() const { return m_isPageSilenced; }
     bool isWrittenIn() const { return m_writtenPage && m_writtenPage == m_pagesSoFar; }
     void wasWrittenIn() { m_writtenPage = m_pagesSoFar; }
+    // Its user has pressed or written something in it, also before a page came: another page may have written what is there.
+    bool wasUsed() const { return m_wasUsed; }
+    // Whose something is, in the middle of a sentence. An address of a frame or a Blob, or its origin, is what the page's process says.
+    struct Name {
+        String name;
+        bool isInside { false };
+        String begins() const; // the same at the beginning of one, before a verb
+    };
+    Name nameOf(const String& address, bool isPage) const;
 
     // What the page wants an answer to. Until the user has given it, the page gets nothing else from them.
     Sheet* sheet() const { return m_sheet.get(); }
@@ -144,7 +153,7 @@ public:
     bool isClosing() const { return m_isClosing; }
 
     // A page may open one other for each time that its user presses something.
-    void giveLeaveToOpen() { m_mayOpen = true; }
+    void giveLeaveToOpen() { m_mayOpen = m_wasUsed = true; }
     bool takeLeaveToOpen() { return std::exchange(m_mayOpen, false); }
 
     // Shown in the page's place.
@@ -189,9 +198,10 @@ private:
     void endProcess(const String& words);
     void processIsSilent();
     void ask(Question&&);
-    void askForPage(WKSecurityOriginRef, WKStringRef words, Question&&);
+    void askForPage(WKFrameRef, WKSecurityOriginRef, WKStringRef words, Question&&);
     void askForLogin(WKAuthenticationChallengeRef);
-    void dropQuestions();
+    void dropQuestions(bool isTabGone = false);
+    void refuseWaiting(const Function<bool(const Question&)>& isMeant);
     // What a page wants of the user's files, and what they have chosen so far.
     struct Wish {
         String who;
@@ -202,7 +212,7 @@ private:
         String names { };
     };
     void askForFile(Wish&&, const String& text, const String& warning);
-    static void giveFiles(const Wish&);
+    void giveFiles(const Wish&);
     void setMaker(WKRetainPtr<WKStringRef>&& origin, bool isOpened);
     void leaveRequest();
     void processEnded(const String& words);
@@ -248,6 +258,8 @@ private:
     bool m_isEndingProcess { false };
     bool m_hasPage;
     bool m_mayOpen { false };
+    bool m_wasUsed { false };
+    unsigned m_pageWithFiles { 0 };
 
     RunLoop::Timer m_silenceTimer;
 

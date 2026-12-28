@@ -26,6 +26,13 @@ String Clipboard::clean(const String& text)
 void Clipboard::copy(const String& text, Copied&& copied)
 {
     auto cleaned = clean(text);
+    // Nothing of it is text, and what was copied before stays.
+    if (cleaned.isEmpty() && !text.isEmpty()) {
+        RunLoop::mainSingleton().dispatch([copied = WTF::move(copied)] {
+            copied(Trouble::Refused, 0);
+        });
+        return;
+    }
     if (cleaned.utf8().length() > most) {
         RunLoop::mainSingleton().dispatch([copied = WTF::move(copied)] {
             copied(Trouble::TooLong, 0);

@@ -256,23 +256,23 @@ Tab::Tab(TabClient& client, Number number, WKPageConfigurationRef configuration,
         if (!opened)
             return nullptr;
         // Until a page comes, and that may be never, whoever opened it writes there.
-        opened->setMaker(adoptWK(WKNavigationActionCopyOriginOfSource(action)), true);
+        opened->m_maker = from(info).nameOf(toString(adoptWK(WKNavigationActionCopyOriginOfSource(action)), longestShown + 1), false).name;
         opened->changed();
         WKRetain(opened->page());
         return opened->page();
     };
-    uiClient.runJavaScriptAlert = [](WKPageRef, WKStringRef words, WKFrameRef, WKSecurityOriginRef origin, WKPageRunJavaScriptAlertResultListenerRef listener, const void* info) {
-        from(info).askForPage(origin, words, { { }, { }, { }, { }, "Go on"_s, { }, false, [listener = WKRetainPtr { listener }](Answer&&) {
+    uiClient.runJavaScriptAlert = [](WKPageRef, WKStringRef words, WKFrameRef frame, WKSecurityOriginRef origin, WKPageRunJavaScriptAlertResultListenerRef listener, const void* info) {
+        from(info).askForPage(frame, origin, words, { { }, { }, { }, { }, "Go on"_s, { }, false, [listener = WKRetainPtr { listener }](Answer&&) {
             WKPageRunJavaScriptAlertResultListenerCall(listener.get());
         } });
     };
-    uiClient.runJavaScriptConfirm = [](WKPageRef, WKStringRef words, WKFrameRef, WKSecurityOriginRef origin, WKPageRunJavaScriptConfirmResultListenerRef listener, const void* info) {
-        from(info).askForPage(origin, words, { { }, { }, { }, { }, "Yes"_s, "No"_s, false, [listener = WKRetainPtr { listener }](Answer&& answer) {
+    uiClient.runJavaScriptConfirm = [](WKPageRef, WKStringRef words, WKFrameRef frame, WKSecurityOriginRef origin, WKPageRunJavaScriptConfirmResultListenerRef listener, const void* info) {
+        from(info).askForPage(frame, origin, words, { { }, { }, { }, { }, "Yes"_s, "No"_s, false, [listener = WKRetainPtr { listener }](Answer&& answer) {
             WKPageRunJavaScriptConfirmResultListenerCall(listener.get(), answer.isYes);
         } });
     };
-    uiClient.runJavaScriptPrompt = [](WKPageRef, WKStringRef words, WKStringRef text, WKFrameRef, WKSecurityOriginRef origin, WKPageRunJavaScriptPromptResultListenerRef listener, const void* info) {
-        from(info).askForPage(origin, words, { { }, { }, { }, { { { }, toString(text, longestShown), false } }, "Send"_s, "Send nothing"_s, false, [listener = WKRetainPtr { listener }](Answer&& answer) {
+    uiClient.runJavaScriptPrompt = [](WKPageRef, WKStringRef words, WKStringRef text, WKFrameRef frame, WKSecurityOriginRef origin, WKPageRunJavaScriptPromptResultListenerRef listener, const void* info) {
+        from(info).askForPage(frame, origin, words, { { }, { }, { }, { { { }, toString(text, longestShown), false } }, "Send"_s, "Send nothing"_s, false, [listener = WKRetainPtr { listener }](Answer&& answer) {
             // Null is what a page gets that was refused, and not the empty text.
             WKPageRunJavaScriptPromptResultListenerCall(listener.get(), answer.isYes ? toWK(answer.fields[0]).get() : nullptr);
         } });
@@ -281,19 +281,20 @@ Tab::Tab(TabClient& client, Number number, WKPageConfigurationRef configuration,
     uiClient.runBeforeUnloadConfirmPanel = [](WKPageRef, WKStringRef, WKFrameRef, WKPageRunBeforeUnloadConfirmPanelResultListenerRef listener, const void* info) {
         auto& tab = from(info);
         tab.ask({ "This page may hold something that you have not saved."_s, { }, { }, { }, "Leave it"_s, "Stay"_s, false, [listener = WKRetainPtr { listener }, &tab](Answer&& answer) {
-            if (!answer.isYes) {
+            // Only the user holds a page. When nobody could be asked, for the page asks too much already, or it has gone on or ended meanwhile, it is left.
+            bool isHeld = answer.isGiven && !answer.isYes;
+            if (isHeld) {
                 // What it was to be left for is not wanted any more, or it would be begun again.
                 tab.m_isClosing = false;
                 tab.leaveRequest();
             }
-            WKPageRunBeforeUnloadConfirmPanelResultListenerCall(listener.get(), answer.isYes);
+            WKPageRunBeforeUnloadConfirmPanelResultListenerCall(listener.get(), !isHeld);
         } });
     };
     uiClient.runOpenPanel = [](WKPageRef, WKFrameRef frame, WKOpenPanelParametersRef parameters, WKOpenPanelResultListenerRef listener, const void* info) {
         auto& tab = from(info);
-        URL url { toString(adoptWK(WKFrameCopyURL(frame)), longestShown) };
-        auto who = url.protocolIsFile() ? "A local page"_str : url.host().isEmpty() ? "A page without an address"_str : Boosty::shownAddress(url.string()).site;
-        tab.askForFile({ who, WKOpenPanelParametersGetAllowsMultipleFiles(parameters), tab.m_pagesSoFar, WKRetainPtr { listener } }, "~/"_s, { });
+        auto who = tab.nameOf(toString(adoptWK(WKFrameCopyURL(frame)), longestShown + 1), WKFrameIsMainFrame(frame));
+        tab.askForFile({ who.begins(), WKOpenPanelParametersGetAllowsMultipleFiles(parameters), tab.m_pagesSoFar, WKRetainPtr { listener } }, "~/"_s, { });
     };
     uiClient.close = [](WKPageRef, const void* info) {
         auto& tab = from(info);
@@ -365,13 +366,31 @@ void Tab::ask(Question&& question)
     changed();
 }
 
-void Tab::askForPage(WKSecurityOriginRef origin, WKStringRef words, Question&& question)
+// Which website the page is of, the browser knows. Whose a frame in it is, only the page's process has said: so the page's name stands with it.
+Tab::Name Tab::nameOf(const String& address, bool isPage) const
 {
-    URL url { toString(adoptWK(WKSecurityOriginCopyToString(origin)).get(), longestShown) };
-    if (url.isValid() && !url.host().isEmpty())
-        question.who = makeString(Boosty::shownAddress(url.string()).site, " says"_s);
-    else
-        question.who = url.protocolIsFile() ? "A local page says"_s : "A page without an address says"_s;
+    auto page = siteOf(m_lastAddress);
+    bool isLocal = page.isEmpty() && URL { m_lastAddress }.protocolIsFile();
+    auto place = !page.isEmpty() ? page : isLocal ? "a local page"_str : m_maker.isEmpty() ? "a page without an address"_str : makeString("a page made by "_s, m_maker);
+    if (isPage)
+        return { place, false };
+    auto site = siteOf(address);
+    if (!site.isEmpty() ? site == page : isLocal && URL { address }.protocolIsFile())
+        return { place, false };
+    return { makeString(site.isEmpty() ? "something in "_str : makeString(site, ", in "_s), page.isEmpty() ? ""_s : "a page of "_s, place), !site.isEmpty() };
+}
+
+String Tab::Name::begins() const
+{
+    auto words = isInside ? makeString(name, ',') : name;
+    // The name of a website stays as it is.
+    bool isOurs = words.startsWith("a page "_s) || words.startsWith("a local page"_s) || words.startsWith("something "_s);
+    return isOurs ? makeString(toASCIIUpper(words[0]), StringView { words }.substring(1)) : words;
+}
+
+void Tab::askForPage(WKFrameRef frame, WKSecurityOriginRef origin, WKStringRef words, Question&& question)
+{
+    question.who = makeString(nameOf(toString(adoptWK(WKSecurityOriginCopyToString(origin)).get(), longestShown + 1), WKFrameIsMainFrame(frame)).begins(), " says"_s);
     question.words = toString(words, longestShown);
     askAboutPage(WTF::move(question));
 }
@@ -381,10 +400,16 @@ void Tab::askAboutPage(Question&& question)
     if (m_isPageSilenced)
         return question.answer({ });
     question.maySilence = ++m_questionsOfPage > 1;
+    question.isOfPage = true;
     question.answer = [this, answer = WTF::move(question.answer)](Answer&& given) mutable {
-        if (given.isLast)
+        bool isLast = given.isLast;
+        if (isLast)
             m_isPageSilenced = true;
         answer(WTF::move(given));
+        if (isLast) {
+            refuseWaiting([](auto& question) { return question.isOfPage; });
+            changed();
+        }
     };
     ask(WTF::move(question));
 }
@@ -429,6 +454,7 @@ void Tab::giveFiles(const Wish& wish)
     Vector<WKTypeRef> items;
     for (auto& url : urls)
         items.append(url.get());
+    m_pageWithFiles = m_pagesSoFar;
     WKOpenPanelResultListenerChooseFiles(wish.listener.get(), adoptWK(WKArrayCreate(items.mutableSpan().data(), items.size())).get(), adoptWK(WKArrayCreate(nullptr, 0)).get());
 }
 
@@ -477,15 +503,29 @@ void Tab::answered()
     changed();
 }
 
-// Each of them is refused: nobody is there any more to whom an answer would be one.
-void Tab::dropQuestions()
+// The one that is there and those that wait, each only when it is meant. An answer may lead back here, so everything has its place before the first is given.
+void Tab::refuseWaiting(const Function<bool(const Question&)>& isMeant)
+{
+    Deque<Question> refused, kept;
+    while (!m_questions.isEmpty()) {
+        auto question = m_questions.takeFirst();
+        (isMeant(question) ? refused : kept).append(WTF::move(question));
+    }
+    m_questions = WTF::move(kept);
+    std::unique_ptr<Sheet> done;
+    if (m_sheet && isMeant(m_sheet->question()))
+        done = std::exchange(m_sheet, m_questions.isEmpty() ? nullptr : makeUnique<Sheet>(m_questions.takeFirst()));
+    done = nullptr;
+    while (!refused.isEmpty())
+        refused.takeFirst().answer({ });
+}
+
+// Nobody is there any more to whom an answer would be one. What the user is asked about a file goes on without the page that it came from.
+void Tab::dropQuestions(bool isTabGone)
 {
     m_questionsOfPage = 0;
     m_isPageSilenced = false;
-    auto waiting = std::exchange(m_questions, { });
-    m_sheet = nullptr;
-    while (!waiting.isEmpty())
-        waiting.takeFirst().answer({ });
+    refuseWaiting([&](auto& question) { return isTabGone || !question.outlivesPage; });
 }
 
 bool Tab::mayClose()
@@ -499,7 +539,7 @@ bool Tab::mayClose()
 
 Tab::~Tab()
 {
-    dropQuestions();
+    dropQuestions(true);
     WKPageSetFoundWordsCallback(page(), nullptr, nullptr);
     WKPageSetListClient(page(), nullptr);
     WKPageSetDragClient(page(), nullptr);
@@ -660,6 +700,9 @@ bool Tab::maySleep() const
         return false;
     // What came as the answer to a form would have to be asked for with the form again.
     if (WKPageIsPlayingAudio(page()) || WKPageAnsweredForm(page()))
+        return false;
+    // A file that its user has given it is known to its process alone.
+    if ((m_pageWithFiles && m_pageWithFiles == m_pagesSoFar) || (m_chooser && m_chooser->isCopying()))
         return false;
     // A page that another one has written, or made out of its own memory, is nowhere else.
     URL address { toString(adoptWK(WKPageCopyCommittedURL(page()))) };
@@ -861,9 +904,10 @@ void Tab::pageCame(WKNavigationRef navigation)
 // Only the engine knows it: a page without a site of its own writes with the origin of whoever made it, and that need not be the page before it.
 void Tab::setMaker(WKRetainPtr<WKStringRef>&& origin, bool isOpened)
 {
-    URL url { toString(origin.get(), longestShown) };
-    if (url.isValid() && !url.host().isEmpty())
-        m_maker = Boosty::shownAddress(url.string()).site;
+    auto address = toString(origin.get(), longestShown + 1);
+    URL url { address };
+    if (auto site = siteOf(address); !site.isEmpty())
+        m_maker = site;
     else if (url.isValid() && url.protocolIsFile())
         m_maker = "a local page"_s;
     else

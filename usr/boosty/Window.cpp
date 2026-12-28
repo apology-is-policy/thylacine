@@ -156,18 +156,27 @@ void Window::openBehind(Tab& opener, WKURLRequestRef request)
 void Window::fileComes(Tab& tab, WKDownloadRef download)
 {
     auto asker = tab.number();
-    // A tab that was opened for the file alone has nothing to show. It goes, and the question stands where the link is.
-    if (auto from = tab.pagesSoFar() ? notFound : indexOf(tab.opener() ? tab.opener() : tab.linkedFrom()); from != notFound && !m_tabs[from]->isAsleep()) {
+    // A tab that was opened for the file alone has nothing to show. It goes, and the question stands where the link is. Not while its user writes an address into it, has
+    // asked for something in it, or has used what another page wrote there.
+    static constexpr auto isForFileAlone = [](const Window& window, const Tab& tab) {
+        return !tab.pagesSoFar() && !tab.isAsked() && !tab.wasUsed() && !(&tab == window.current() && window.m_isEditing);
+    };
+    if (auto from = isForFileAlone(*this, tab) ? indexOf(tab.opener() ? tab.opener() : tab.linkedFrom()) : notFound; from != notFound && !m_tabs[from]->isAsleep()) {
         asker = m_tabs[from]->number();
         RunLoop::mainSingleton().dispatch([this, number = tab.number()] {
-            if (auto index = indexOf(number); index != notFound && !m_tabs[index]->pagesSoFar())
+            if (auto index = indexOf(number); index != notFound && isForFileAlone(*this, *m_tabs[index]))
                 closeTab(index);
         });
     }
-    m_files.take(download, [this, asker](Question&& question) {
+    m_files.take(download, [this, asker](const String& address, Question&& question) {
         auto index = indexOf(asker);
         if (index == notFound)
             return question.answer({ });
+        // A website that sends a file is known by the way it came. One that a page has made says in its address who made it, and that is the page's word.
+        auto site = siteOf(address);
+        auto maker = address.startsWith("blob:"_s) ? address.substring(5) : String { };
+        question.who = makeString(site.isEmpty() ? m_tabs[index]->nameOf(maker, false).begins() : site, question.who);
+        question.outlivesPage = true;
         if (m_tabs[index]->isPageSilenced())
             tell(*m_tabs[index], "You wanted no more questions from this page, so its file is not saved."_s);
         m_tabs[index]->askAboutPage(WTF::move(question));
@@ -199,6 +208,8 @@ void Window::bringToFront(size_t index)
 {
     setNotice({ });
     m_current = index;
+    if (auto* sheet = m_tabs[index]->sheet())
+        sheet->isShownAnew();
     // All of it, and with a little of the one beside it.
     static constexpr int margin = 24;
     auto place = tabRect(index);
@@ -807,6 +818,9 @@ void Window::handle(const Event& event)
         m_isActive = event.isDown;
         if (!m_isActive)
             closeMenu();
+        // The click or the key that brought the user here is no answer.
+        if (auto* sheet = current() ? current()->sheet() : nullptr)
+            sheet->isShownAnew();
         updateStates();
         damageLines();
         return;
@@ -1551,7 +1565,7 @@ auto Window::state() const -> State
     if (!tab)
         return { };
     return { m_tabs.size(), static_cast<int>(WKPageGetProcessIdentifier(tab->page())), m_paintedLine, m_notice, tab->trouble().heading, tab->trouble().words, tab->isLoading(), tab->awaitsPicture(), tab->timesLost(),
-        static_cast<size_t>(std::ranges::count_if(m_tabs, [](auto& tab) { return tab->isAsleep(); })), tab->sheet() ? tab->sheet()->state() : emptyString(), m_menu ? m_menu->state() : emptyString(), m_finder ? m_finder->state() : emptyString(), m_files.state(), m_paintedDrag };
+        static_cast<size_t>(std::ranges::count_if(m_tabs, [](auto& tab) { return tab->isAsleep(); })), tab->sheet() ? tab->sheet()->state() : emptyString(), m_menu ? m_menu->state() : emptyString(), m_finder ? m_finder->state() : emptyString(), m_files.state(), m_paintedDrag, tab->sheet() && tab->sheet()->takesClicks() };
 }
 
 void Window::screenIsGone()
@@ -1632,7 +1646,7 @@ void Window::paint()
     m_picture = { };
     m_screen->show(rects);
     if (isSheetShown)
-        current()->sheet()->wasShown();
+        current()->sheet()->wasShown(sheetRect().location());
     if (isMenuShown && m_menu)
         m_menu->wasShown();
 }
