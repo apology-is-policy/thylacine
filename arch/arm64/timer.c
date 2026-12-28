@@ -24,6 +24,7 @@
 #include "gic.h"
 
 #include <stdint.h>
+#include <thylacine/dtb.h>
 #include <thylacine/extinction.h>
 #include <thylacine/poll.h>     // the wall-clock step list
 #include <thylacine/sched.h>
@@ -31,11 +32,6 @@
 #include <thylacine/types.h>
 #include <thylacine/vdso.h>     // vdso_publish_wall (mirror the wall offset)
 #include <thylacine/visibility.h>
-
-// Compile-time sanity: PPI 11 → INTID 27 (architectural per ARMv8 ARM
-// D11.2.4). Catches a regression to GIC_PPI_TO_INTID's offset.
-_Static_assert(TIMER_INTID_EL1_VIRT == 27,
-               "TIMER_INTID_EL1_VIRT must be 27 (PPI 11 + offset 16)");
 
 // ---------------------------------------------------------------------------
 // CNT* system-register accessors.
@@ -80,6 +76,7 @@ static inline void write_cntv_ctl_el0(u64 v) {
 // API-surface guarantee is what callers should be able to rely on.
 // ---------------------------------------------------------------------------
 
+static u32 g_intid;           // write-once before SMP, as the next
 static u64 g_freq;            // CNTFRQ_EL0 in Hz, cached at init (write-once before SMP)
 // freq / hz reload count. Write-once on the boot CPU in timer_init, BEFORE any
 // secondary arms its timer -- the smp_init bring-up barrier + the release/acquire
@@ -92,6 +89,7 @@ static u64 g_reload;
 // timer_busy_wait_ticks + diagnostics that preserves the pre-#810 1 kHz rate with
 // no multi-writer race. volatile so non-IRQ readers re-load each access.
 static volatile u64 g_ticks;
+void ps_note(int from, int to, s64 left);
 
 // ---------------------------------------------------------------------------
 // timer_init.
@@ -102,8 +100,12 @@ static volatile u64 g_ticks;
 // the public clamp contract for timer_arm_oneshot_cnt -- see the rationale
 // there.
 
+u32 timer_intid(void) { return g_intid; }
+
 bool timer_init(u32 hz) {
     if (hz == 0) return false;
+    if (!dtb_timer_ppi(gic_node(), &g_intid))
+        extinction("timer_init: the device tree does not name the virtual timer's interrupt");
 
     g_freq = read_cntfrq_el0();
     if (g_freq == 0) {
@@ -199,7 +201,7 @@ void timer_irq_handler(u32 intid, void *arg) {
     // tick (#810: per-CPU preemption), but they must NOT race g_ticks --
     // only the boot CPU increments it, preserving the pre-#810 timebase
     // and avoiding a multi-writer read-modify-write data race.
-    if (smp_cpu_idx_self() == 0) g_ticks++;
+    if (smp_cpu_idx_self() == 0) { g_ticks++; ps_note(-1, (int)g_ticks, 0); }
 
     // P2-Bc: scheduler tick. Charges current for what it ran; sets
     // need_resched if its slice is over so preempt_check_irq triggers a

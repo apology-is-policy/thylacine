@@ -1,7 +1,8 @@
 // SMP secondary bring-up (P2-Ca).
 //
 // Iterates DTB cpus, brings each non-boot secondary up via PSCI_CPU_ON
-// pointing at the asm trampoline secondary_entry (in start.S). The
+// or its spin table's word, pointing at the asm trampoline
+// secondary_entry or secondary_spin_entry (in start.S). The
 // trampoline runs at low PA (no MMU), flips g_cpu_online[idx], and
 // parks at WFI. Primary waits for the flag with a per-CPU timeout.
 //
@@ -28,6 +29,7 @@
 #include "../arch/arm64/exception.h"   // _exception_vectors
 #include "../arch/arm64/sections.h"    // _kernel_start: secondary_entry's PA
 #include "../arch/arm64/uart.h"
+#include "../mm/phys.h"                // phys_pa_is_ram
 
 // Per-CPU online flag. Set by secondary_entry's trampoline (asm strb)
 // before pac_apply / mmu_program / branch-to-high-VA. Earliest signal
@@ -239,7 +241,7 @@ static bool smp_secondary_arm_tick_once(void) {
 #ifdef KERNEL_TESTS
     if (!up && __atomic_load_n(&g_secondary_disarm_req[cpu], __ATOMIC_ACQUIRE)) {
         timer_disarm_this_cpu();
-        (void)gic_disable_irq(TIMER_INTID_EL1_VIRT);
+        (void)gic_disable_irq(timer_intid());
         sched_test_clear_tick_armed();
         g_secondary_tick_armed[cpu] = false;
         __atomic_store_n(&g_secondary_disarm_req[cpu], false, __ATOMIC_RELEASE);
@@ -247,7 +249,7 @@ static bool smp_secondary_arm_tick_once(void) {
 #endif
     bool armed = g_secondary_tick_armed[cpu];
     if (!armed && up) {
-        if (!gic_enable_irq(TIMER_INTID_EL1_VIRT))
+        if (!gic_enable_irq(timer_intid()))
             extinction("smp: gic_enable_irq(timer PPI) failed");
         timer_arm_this_cpu();
         sched_mark_tick_armed();
@@ -347,7 +349,7 @@ static u8 mailbox_read(const volatile u8 *p) {
     return *p;
 }
 
-// Compute the PA of secondary_entry. The trampoline is part of the
+// Compute the PA of an entry in start.S. The trampoline is part of the
 // kernel image (.text); its VA was assigned by the linker to
 // KASLR_LINK_VA + offset, then patched by .rela.dyn relocations. The
 // PA is kaslr_kernel_pa_start() + (VA - link_VA_of_kernel_start).
@@ -356,10 +358,10 @@ static u8 mailbox_read(const volatile u8 *p) {
 // Since (link_kernel_start_VA) is the base of the kernel image's load
 // address in the original linker script, and at runtime
 // kaslr_kernel_pa_start() returns the actual load PA, the offset
-// (secondary_entry - _kernel_start) is the same VA-relative offset
+// (entry - _kernel_start) is the same VA-relative offset
 // regardless of the slide.
-static u64 compute_secondary_entry_pa(void) {
-    u64 entry_va  = (u64)(uintptr_t)secondary_entry;
+static u64 entry_pa(void (*entry)(void)) {
+    u64 entry_va  = (u64)(uintptr_t)entry;
     u64 kernel_va = (u64)(uintptr_t)_kernel_start;
     u64 offset    = entry_va - kernel_va;
     return kaslr_kernel_pa_start() + offset;
@@ -383,10 +385,8 @@ static const char *psci_status_str(int status) {
 }
 
 // Wait for `flag[idx]` to become true with timeout. Returns true if
-// the flag was observed; false on timeout. The polling loop reads
-// through `volatile` so the compiler re-fetches each iteration; the
-// explicit `dmb ish` ensures the read happens after any pending
-// inner-shareable store from the secondary.
+// the flag was observed; false on timeout. What the secondary stored
+// before its flag is seen with it (acquire, for per_cpu_main's release).
 //
 // #214 D1: the deadline rides CNTVCT_EL0, not g_ticks — see the
 // SMP_BRINGUP_TIMEOUT_MS comment. This loop had never terminated by
@@ -396,23 +396,63 @@ static const char *psci_status_str(int status) {
 static bool wait_for_flag(volatile u8 *flag, u64 timeout_ms) {
     u64 start = timer_get_counter();
     u64 limit = (timer_freq_hz() / 1000u) * timeout_ms;
-    while (!*flag) {
+    while (!__atomic_load_n(flag, __ATOMIC_ACQUIRE)) {
         if ((timer_get_counter() - start) > limit) return false;
-        __asm__ __volatile__("dmb ish\n" ::: "memory");
         // No WFI here — IRQs may not be live; we want to spin so we
         // notice the flag promptly.
     }
     return true;
 }
 
+// The word that a CPU in a spin table waits for. NULL when it is in no memory that we may
+// reach.
+static volatile u64 *spin_word(const struct dtb_cpu *cpu) {
+    return phys_pa_is_ram(cpu->release) ? (volatile u64 *)pa_to_kva(cpu->release) : NULL;
+}
+
+// Whether nobody else waits for this word, a CPU that is off or this one included: all who
+// do are let go by it, and each would take itself for the one that was meant.
+static bool waits_alone(u64 release) {
+    u32 node = DTB_NODE_NONE, those = 0;
+    u64 pa;
+    enum dtb_reg r;
+    while ((r = dtb_next_release(&node, &pa)) == DTB_REG_OK) those += pa == release;
+    return r == DTB_REG_NONE && those == 1;
+}
+
+// Why this CPU cannot be started, or NULL. Nothing is done to it yet.
+static const char *cpu_unfit(unsigned idx, const struct dtb_cpu *cpu) {
+    if (cpu->mpidr != idx) return "the CPUs are not numbered from 0 on, one by one";
+    if (idx == 0) return NULL;
+    if (cpu->start == DTB_CPU_PSCI || cpu->start == DTB_CPU_UNNAMED)
+        return psci_is_ready() ? NULL : "it is PSCI's to start, and there is no PSCI";
+    if (cpu->start != DTB_CPU_SPIN) return "nobody knows how to start it";
+    if (!waits_alone(cpu->release)) return "another one waits for the same word";
+    volatile u64 *const word = spin_word(cpu);
+    if (!word) return "the word that it waits for is in no memory of ours";
+    // Firmware wrote it past our caches. One that holds an address has let its CPU go.
+    dc_civac(word);
+    dsb_sy();
+    return *word == 0 ? NULL : "the word that it waits for is taken";
+}
+
+// It reads the word with its caches off, so the word has to be in memory itself before the
+// event wakes it. The rest of that line is firmware's, and written back as it was.
+static void spin_cpu_on(const struct dtb_cpu *cpu, u64 entry) {
+    volatile u64 *const word = spin_word(cpu);
+    *word = entry;
+    dc_civac(word);
+    dsb_sy();
+    __asm__ __volatile__("sev" ::: "memory");
+}
+
 unsigned smp_init(void) {
     g_cpu_count = dtb_cpu_count();
-    if (g_cpu_count == 0) {
-        // Malformed DTB — shouldn't happen. Treat as UP.
-        g_cpu_count = 1;
-        g_cpu_online[0] = 1;
-        g_cpu_online_count = 1;
-        return 0;
+    if (g_cpu_count == 0 || g_cpu_count > DTB_MAX_CPUS) {
+        uart_puts("  smp: CPUs that are on in the device tree: ");
+        uart_putdec((u64)g_cpu_count);
+        uart_puts("\n");
+        extinction("smp: the device tree has no CPU that is on, or more than we can take");
     }
 
     // Mark boot CPU online + alive unconditionally — boot ran the
@@ -432,25 +472,30 @@ unsigned smp_init(void) {
         dc_civac(&g_cpu_stage[i * SMP_MAILBOX_BYTES]);
     dsb_sy();
 
-    // PSCI required for secondary bring-up.
-    if (!psci_is_ready()) {
-        uart_puts("  smp: PSCI not available — secondaries held\n");
-        return 0;
+    // All of them first: a CPU that is let go cannot be called back.
+    struct dtb_cpu cpus[DTB_MAX_CPUS];
+    u64 mpidr;
+    __asm__ __volatile__("mrs %0, mpidr_el1" : "=r"(mpidr));
+    bool fit = (mpidr & 0xff00ffffffull) == 0;
+    if (!fit) uart_puts("  smp: this CPU is not the one with the number 0\n");
+    for (unsigned i = 0; i < g_cpu_count; i++) {
+        const char *const why = dtb_cpu(i, &cpus[i]) ? cpu_unfit(i, &cpus[i]) : "it is not in the device tree";
+        if (!why) continue;
+        fit = false;
+        uart_puts("  smp: cpu ");
+        uart_putdec((u64)i);
+        uart_puts(" cannot be started: ");
+        uart_puts(why);
+        uart_puts("\n");
     }
-
-    if (g_cpu_count > DTB_MAX_CPUS) {
-        uart_puts("  smp: cpu count exceeds DTB_MAX_CPUS — capping\n");
-        g_cpu_count = DTB_MAX_CPUS;
-    }
-
-    u64 entry_pa = compute_secondary_entry_pa();
+    if (!fit) extinction("smp: the device tree's CPUs cannot all be started (see the lines above)");
 
     unsigned brought_up = 0;
     for (unsigned i = 1; i < g_cpu_count; i++) {
-        u64 mpidr = 0;
-        if (!dtb_cpu_mpidr(i, &mpidr)) continue;
-
-        int rc = psci_cpu_on(mpidr, entry_pa, /*context_id=*/(u64)i);
+        const bool spins = cpus[i].start == DTB_CPU_SPIN;
+        int rc = 0;
+        if (spins) spin_cpu_on(&cpus[i], entry_pa(secondary_spin_entry));
+        else rc = psci_cpu_on(cpus[i].mpidr, entry_pa(secondary_entry), /*context_id=*/(u64)i);
 
         if (rc == 0 || rc == -4 /*ALREADY_ON*/) {
             // Wait for the secondary to reach per_cpu_main (alive)
@@ -473,7 +518,7 @@ unsigned smp_init(void) {
                 if (online) {
                     uart_puts(" trampoline reached but per_cpu_main timed out");
                 } else {
-                    uart_puts(" PSCI ok but trampoline never ran");
+                    uart_puts(spins ? " did not leave its spin table" : " PSCI ok but trampoline never ran");
                 }
                 uart_puts(" (stage ");
                 uart_putdec((u64)stage);
@@ -615,7 +660,7 @@ void per_cpu_main(int cpu_idx) {
     // sched_init + IPI bring-up so a downstream observer can rely on
     // the per-CPU sched being functional + IPI-receivable whenever
     // g_cpu_alive[idx] is true.
-    g_cpu_alive[cpu_idx] = 1;
+    __atomic_store_n(&g_cpu_alive[cpu_idx], 1, __ATOMIC_RELEASE);
     __asm__ __volatile__("dsb sy" ::: "memory");
 
     // Per-CPU idle loop. With IRQs now unmasked + the per-CPU GIC

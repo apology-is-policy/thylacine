@@ -160,7 +160,46 @@ static void preempt_test_thread_b(void) {
     test_kthread_park_terminal(&g_preempt_test_exited[1]);
 }
 
+#include "../../arch/arm64/uart.h"
+#include <thylacine/extinction.h>
+struct ps_ev { u64 at; s64 left; int from, to; unsigned cpu; };
+extern struct ps_ev g_ps_ring[1024];
+extern volatile u32 g_ps_n;
+extern volatile bool g_ps_on;
+static void ps_say(const char *what, u64 v) { uart_puts(what); uart_putdec(v); }
+static void ps_int(const char *what, s64 v) { uart_puts(what); if (v < 0) { uart_puts("-"); v = -v; } uart_putdec((u64)v); }
+static void ps_round(u32 r) {
+    g_preempt_test_running = true;
+    for (int i = 0; i < 2; i++) { g_preempt_test_counter[i] = 0; g_preempt_test_exited[i] = false; }
+    struct Thread *const ta = sched_test_kthread(preempt_test_thread_a), *const tb = sched_test_kthread(preempt_test_thread_b);
+    if (!ta || !tb) extinction("measure: no thread");
+    const s64 left = current_thread()->slice_remaining;
+    g_ps_n = 0;
+    g_ps_on = true;
+    const u64 from = timer_now_ns();
+    ready(ta);
+    ready(tb);
+    timer_busy_wait_ticks(40);
+    g_preempt_test_running = false;
+    const u64 window = timer_now_ns() - from;
+    timer_busy_wait_ticks(5);
+    const u64 a = g_preempt_test_counter[0], b = g_preempt_test_counter[1];
+    g_ps_on = false;
+    ps_say("\n[measure] ", r); ps_say(" counts ", a); ps_say(" ", b); ps_say(" ran us ", ta->run_ns / 1000u); ps_say(" ", tb->run_ns / 1000u);
+    ps_say(" turns ", ta->nsched); ps_say(" ", tb->nsched); ps_say(" window us ", window / 1000u); ps_int(" slice us ", left / 1000);
+    ps_int(" boot ", current_thread()->tid); ps_int(" a ", ta->tid); ps_int(" b ", tb->tid); ps_say(" events ", g_ps_n); uart_puts("\n");
+    if (a > 3u * b || b > 3u * a) {
+        for (u32 i = 0; i < g_ps_n && i < 1024u; i++) {
+            const struct ps_ev *e = &g_ps_ring[i];
+            ps_say("[trace] ", (e->at - from) / 1000u); ps_say(" cpu ", e->cpu); ps_int(" ", e->from); ps_int(" > ", e->to); ps_int(" left ", e->left / 1000); uart_puts("\n");
+        }
+    }
+    if (!test_kthread_join_free(ta, &g_preempt_test_exited[0]) || !test_kthread_join_free(tb, &g_preempt_test_exited[1])) extinction("measure: no join");
+}
+
 void test_sched_preemption_smoke(void) {
+    for (u32 r = 0; r < 41u; r++) ps_round(r);
+    extinction("measure: done");
     // Pre-conditions.
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree must be empty at test entry");
