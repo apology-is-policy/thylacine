@@ -213,11 +213,12 @@ and **this is a prerequisite that is not met yet**. What there is:
 - The mailbox belongs to the owner alone, so nothing in Thylacine asks the firmware for another rate.
 - The firmware scales its core clock by itself, 200 to 500 MHz on this chip. `core_freq_fixed=1` in `config.txt` ends that, and is documented to keep "any
   peripherals that use the core clock" at one speed (Raspberry Pi's documentation, *Overclocking options*).
-- Whether the slot's clock hangs on the core's PLL at all is not known. The unit's own Linux can say it: `clk_parent` of `emmc2` in debugfs. To be read
-  before the first start with a card.
-- The core clock stays at 500 MHz or below: neither `hdmi_enable_4kp60`, which makes it 550, nor a `core_freq` or `gpu_freq` above it. A patch for
-  Linux's tree of the Pi 4 B (N. Saenz Julienne, February 2021) reports commands that hang without a card in the slot, with the slot's clock at 100 MHz and the core
-  above 500; its author gives no mechanism. A command that hangs ends at the driver's own limit here.
+- That says nothing yet of the slot's clock, which has a source and a divider of its own (Astra, 1225). Which source, and whether it is one with the core's, the unit's
+  own Linux can say: a reading of both clocks, their parents and rates, before the first start with a card.
+- The core clock is a danger of its own. Linux's driver for this controller (`sdhci-iproc.c`, `sdhci_iproc_bcm2711_get_min_clock`) knows that it hangs "when the difference between
+  the core clock and the bus clock is too great", seen with an empty slot, a card's bus at 100 kHz and the core at 500 MHz *or more*. Its cure is a bus of 200 kHz at the least, which is
+  where this driver's floor comes from; the floor is needed at 500 MHz already. For the first starts the core stays at 500 besides: no `hdmi_enable_4kp60`,
+  which makes it 550, and no `core_freq` or `gpu_freq` above it.
 
 What changes in the driver: `Card::start` takes both bounds; the time between two writes in the slow phase comes from the 200 kHz floor, 20 us, since a
 rate computed from U would make it too short (Astra, 1215); the server prints the rate with "at most", rounded up to the next kHz.
