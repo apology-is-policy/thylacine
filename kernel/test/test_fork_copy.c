@@ -865,7 +865,10 @@ void test_fork_copy_a_stop_behind_the_wait(void) {
 // fork is asked for before the last has ended. A note waits for the copy it finds and for no
 // other, though its thread lets the lock go between the wait and the frame. Counted by its waits:
 // forks go on ending while nobody waits, and the host may take this thread's CPU away there.
-#define FC_NOTES 400u
+// How many of them find a copy that still runs is the machine's affair, so they go on until enough
+// have.
+#define FC_MEETS     400u
+#define FC_MEET_LONG (6u * FC_LONG)
 #define FC_KIDS  8u
 static struct { volatile bool stop; volatile u32 left, failed; } g_fc_storm;
 static void fc_storms(void *arg) {
@@ -898,12 +901,13 @@ static const char *fc_beside_forks(struct Proc *p) {
         __atomic_fetch_add(&g_fc_storm.left, 1u, __ATOMIC_RELAXED);
         ready_on((home + i) % cpus, t);
     }
-    u32 met = 0, most = 0;
-    for (u32 i = 0; i < FC_NOTES && !err; i++) {
+    const u64 from = timer_now_ns();
+    for (u32 met = 0; met < FC_MEETS && !err; ) {
+        if (timer_now_ns() - from > FC_MEET_LONG) { err = "fixture: the notes meet copies"; break; }
         if (!fc_until(fc_copying)) { err = "fixture: a fork copies"; break; }
         if (!fc_note(p)) err = "each note is delivered";
+        else if (g_fc_note_waits > 1u) err = "a note waits for one copy, however many follow";
         met += g_fc_note_waits != 0;
-        if (g_fc_note_waits > most) most = g_fc_note_waits;
         me->in_handler = false;
         me->note_mask  = me->note_saved_mask;
     }
@@ -913,8 +917,6 @@ static const char *fc_beside_forks(struct Proc *p) {
     if (err)                   return err;
     if (!calm)                 return "fixture: the forks end";
     if (g_fc_storm.failed)     return "fixture: every fork is made";
-    if (met < FC_NOTES / 2u)   return "fixture: the notes meet copies";
-    if (most > 1u)             return "a note waits for one copy, however many follow";
     return p->as->copy_holds ? "nobody holds copies off when all of it is over" : NULL;
 }
 void test_fork_copy_notes_beside_forks(void) {
