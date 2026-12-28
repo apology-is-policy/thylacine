@@ -419,7 +419,7 @@ static bool have_chip(void) {
     return test_requires(rtc_present(), "thylacine.rtc", 0, false, "the device tree names no clock chip");
 }
 static bool have_chip_irq(u32 *intid, bool *level) {
-    return have_chip() && test_requires(dtb_get_compat_spi("arm,pl031", intid, level),
+    return have_chip() && test_requires(rtc_alarm_line(intid, level),
                                         "thylacine.rtc-irq", 0, false, "the clock chip has no interrupt");
 }
 
@@ -427,16 +427,12 @@ static bool have_chip_irq(u32 *intid, bool *level) {
 #define CHIP_NEAR_NS (1500 * CNS_MS)
 
 // The device tree names the chip's interrupt, and nobody can take it from the kernel. The
-// same question about the UART gives the number that the kernel has for it, and one about
-// the CPU's timers, which are no SPIs, gives none.
+// CPU's timers have no shared line, so the same question gives none for them.
 void test_clock_chip_interrupt(void) {
-    u32 intid = 0;
+    u32 timers = 0, intid = 7;
     bool level = false;
-    TEST_ASSERT(dtb_get_compat_spi("arm,pl011", &intid, &level), "the UART has an interrupt");
-    TEST_EXPECT_EQ(intid, (u32)UART_INTID_PL011, "and it is the one the kernel uses");
-    intid = 7;
-    TEST_ASSERT(!dtb_get_compat_spi("arm,armv8-timer", &intid, &level), "a PPI is no answer");
-    TEST_ASSERT(!dtb_get_compat_spi("arm,no-such-chip", &intid, &level), "nor is nothing");
+    TEST_ASSERT(dtb_first_enabled("arm,armv8-timer", &timers), "premise: the tree has the CPU's timers");
+    TEST_ASSERT(!dtb_node_spi(timers, gic_node(), &intid, &level), "a PPI is no answer");
     TEST_EXPECT_EQ(intid, 7u, "and what is refused writes nothing");
     if (!have_chip_irq(&intid, &level)) return;
     TEST_ASSERT(level, "a level, as the chip's line is");
@@ -636,6 +632,29 @@ void test_clock_alarm_rings_the_look(void) {
     TEST_ASSERT(near_ns(off2, off0, CHIP_NEAR_NS), "and the look is the same");
     TEST_ASSERT(three, "the next alarm rings");
     TEST_ASSERT(near_ns(off3, off0 + 1000 * CNS_SEC, CHIP_NEAR_NS), "and has the next jump");
+}
+
+// A chip whose interrupt somebody else has, or nobody: the deadline alone ends the sleep, and
+// the chip's alarm is not set, for its line would be raised and never lowered.
+void test_clock_polling_leaves_the_alarm_alone(void) {
+    if (!have_chip()) return;
+    const u64 off0 = timer_wallclock_offset_ns_now();
+    const struct rtc_alarm before = rtc_alarm_for_test(), off = { .at = 1, .on = 0 };
+    const bool ours = clockwatch_alarm_ours_for_test(false);
+    rtc_alarm_put_for_test(off);
+    rtc_skew_for_test(1000);
+    const bool rang = clockwatch_turn(0);
+    const u64 off1 = timer_wallclock_offset_ns_now();
+    const struct rtc_alarm after = rtc_alarm_for_test();
+    rtc_skew_for_test(0);
+    rtc_alarm_put_for_test(before);
+    clockwatch_alarm_ours_for_test(ours);
+    timer_reset_wallclock_anchor_ns(timer_now_ns() + off0);
+
+    TEST_ASSERT(!rang, "the deadline ends the sleep");
+    TEST_ASSERT(near_ns(off1, off0 + 1000 * CNS_SEC, CHIP_NEAR_NS), "and the look is the same");
+    TEST_EXPECT_EQ(after.on, 0u, "the chip's interrupt is let out");
+    TEST_EXPECT_EQ(after.at, 1u, "the chip's alarm is set");
 }
 
 // The runner's: the wall clock's offset as the suite found it, and after every test the

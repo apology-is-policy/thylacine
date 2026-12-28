@@ -24,6 +24,9 @@ Own the machine's interrupt controller: find it, bring it up on every CPU, route
 each interrupt source to a CPU, hand an arriving interrupt to the right handler,
 and send interrupts from one CPU to another.
 
+`gic_node` answers which node of the device tree was taken: a device's line counts only when it
+goes to that controller ([[sub-kernel-dtb]]).
+
 Two hardware generations are supported from one file. The kernel picks between
 them at boot from the device tree, and the choice is not cosmetic — the older
 generation reaches its per-CPU interface through memory-mapped registers, the

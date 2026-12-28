@@ -1,0 +1,42 @@
+{
+"bm_frames_first_alone": [
+"kernel/mmio_handle.c",
+[
+[
+"        bool placed = n >= 0;\n        for (int i = 0; i < n; i++) {",
+"        bool placed = n >= 0;\n        for (int i = 0; i < n && i < 1; i++) {"
+]
+],
+"mmio_handle.kernel_holds_every_frame"
+],
+"bm_overlap_by_start": [
+"kernel/mmio_handle.c",
+[
+[
+"        if (pa < c_end && c_pa < end) return true;\n    }\n    return false;",
+"        if (pa < c_end && c_pa <= pa && c_pa < end) return true;\n    }\n    return false;"
+]
+],
+"mmio_handle.create_kernel_reserved_rejected"
+],
+"bm_line_unreserved": [
+"kernel/main.c",
+[
+[
+"    if (!early_console_spi(&intid, &level) || !irqfwd_reserve(intid)) return 0;\n",
+"    if (!early_console_spi(&intid, &level)) return 0;\n"
+]
+],
+"handle_hw.irq_create_answers_each_cause"
+],
+"bm_alarm_anyway": [
+"kernel/clockwatch.c",
+[
+[
+"    if (g_alarm_ours) rtc_alarm_in(seconds);\n",
+"    rtc_alarm_in(seconds);\n"
+]
+],
+"clock.polling_leaves_the_alarm_alone"
+]
+}

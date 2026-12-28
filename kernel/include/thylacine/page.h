@@ -162,10 +162,10 @@ static inline struct page *pa_to_page(paddr_t pa) {
 // physical at v1.0). The OR-with-base produces the KVA; clearing
 // bits 63:48 recovers the PA.
 //
-// **All direct-map PTEs are unconditionally R/W + XN** — kernel direct
-// map is data, never code. W^X invariant I-12 holds at the alias level:
-// the same physical page mapped R/X via kernel image VA is mapped
-// R/W + XN via direct map; never both R/W and X.
+// It covers the RAM in use less what firmware lets nobody map (phys_pa_is_ram),
+// and no other address: a KVA of anything else faults. It executes nowhere, and
+// where the kernel's image is read only it is read only too, so I-12 holds for
+// the page and not for one of its addresses alone (arch/arm64/directmap.h).
 // =============================================================================
 
 #define KERNEL_DIRECT_MAP_BASE  0xFFFF000000000000ull
