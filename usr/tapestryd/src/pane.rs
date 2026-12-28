@@ -383,8 +383,8 @@ pub fn grow_clamped(r: Rect, by: u32, disp_w: u32, disp_h: u32) -> Rect {
 /// empty ones included) -- `outer` MINUS `inner`, expressed as rects.
 ///
 /// Lived in `server.rs` as an associated fn for its whole life, which meant
-/// it had no host witness: tapestryd's lib is `chords`/`keymap`/`pane`/
-/// `skein`, and the bin is not in it. It moved here rather than being
+/// it had no host witness: tapestryd's lib is `chords`/`keymap`/`pane`,
+/// and the bin is not in it. It moved here rather than being
 /// copied, because a second implementation of a geometric primitive is the
 /// shape that produced three HALCYON-WORKSPACES defects. Its callers --
 /// the floor under a cropped client, and `subtract_rects`, which carves a

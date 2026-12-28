@@ -20,6 +20,7 @@
 //   E=1 (bit 0), PMC=0b10 (bits 2:1 → EL0), BAS=0xF (bits 8:5), HMC=0, SSC=0,
 //   unlinked. DEBUG-FS-DESIGN §5.2.
 #define DBGBCR_EL0_BP   0x1E5ull
+#define MDSCR_TDCC_BIT  (1ull << 12)   // MDSCR_EL1.TDCC — a program's use of the debug channel traps
 #define MDSCR_MDE_BIT   (1ull << 15)   // MDSCR_EL1.MDE — enable HW bp/wp exceptions
 
 // The v1.0 usable breakpoint count = min(implemented, DEBUG_HWBP_SLOTS). Computed
@@ -170,14 +171,24 @@ static inline void hwdebug_irq_restore(u64 s) {
 
 void hwdebug_init_cpu(void) {
     // The OS Lock (OSLSR_EL1.OSLK) is LOCKED at reset and suppresses debug
-    // exceptions. Clear it + the OS Double-Lock, and idle MDSCR (MDE=0, SS=0).
+    // exceptions. Clear it + the OS Double-Lock, and idle MDSCR (MDE=0, SS=0,
+    // and TDCC: a program's use of the debug channel traps, a pair of registers
+    // that Procs which share nothing would share).
     // Banked per-PE → runs on every CPU.
     __asm__ __volatile__(
         "msr oslar_el1, xzr\n"    // OS Lock  → unlocked (OSLAR.OSLK write of 0)
         "msr osdlr_el1, xzr\n"    // OS Double-Lock → clear
-        "msr mdscr_el1, xzr\n"    // MDE=0, SS=0 — known state
+        "msr mdscr_el1, %0\n"     // MDE=0, SS=0 — known state
         "isb\n"
-        ::: "memory");
+        :: "r"(MDSCR_TDCC_BIT) : "memory");
+    // The counters of the PMU and of the activity monitors are not a program's: what they
+    // count says where the kernel lies. What was there at reset is unknown. A CPU without
+    // them has no such register.
+    u64 dfr0, pfr0;
+    __asm__ __volatile__("mrs %0, id_aa64dfr0_el1\n mrs %1, id_aa64pfr0_el1" : "=r"(dfr0), "=r"(pfr0));
+    const u32 pmu = (u32)(dfr0 >> 8) & 0xfu, amu = (u32)(pfr0 >> 44) & 0xfu;
+    if (pmu != 0u && pmu != 0xfu) __asm__ __volatile__("msr pmuserenr_el0, xzr");
+    if (amu != 0u) __asm__ __volatile__("msr S3_3_C13_C2_3, xzr");      // AMUSERENR_EL0
     // Clear EVERY implemented bp/wp control register (reset value is UNKNOWN). A
     // stale E-bit in ANY slot would fire the first time we later set MDE=1 for a
     // breakpoint (MDE gates BOTH bp and wp exceptions), so this must cover all

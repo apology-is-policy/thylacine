@@ -105,13 +105,12 @@ use libthyla_rs::account::{AccountOutcome, FUND_GPU_BO, FUND_WEAVE, REASON_ACCOU
 use libthyla_rs::ninep as p9;
 use libthyla_rs::time::Instant;
 use libthyla_rs::{
-    t_allocate_funded, t_burrow_attach, t_burrow_detach, t_close, t_dma_create_gpu_bo, t_dma_create_weave, t_dma_map, t_dma_segments,
-    t_hostmem_refcount, t_srv_peer, t_weft_share, t_weft_unshare, TDmaSeg, TSrvPeerInfo,
+    t_allocate_funded, t_burrow_attach, t_burrow_detach, t_close, t_dma_create_gpu_bo, t_dma_create_weave, t_dma_map,
+    t_hostmem_refcount, t_srv_peer, t_weft_share, t_weft_unshare, TSrvPeerInfo,
     T_DMA_MAP_PA_SCATTERED, T_GID_SYSTEM, T_PRINCIPAL_INVALID, T_PRINCIPAL_NONE,
     T_PRINCIPAL_SYSTEM, T_PROT_READ, T_PROT_WRITE, T_RIGHT_MAP, T_RIGHT_READ, T_RIGHT_WRITE,
     T_SRV_PEER_FLAG_CONSOLE_OWNER, T_SRV_PEER_FLAG_CONSOLE_RENDERER,
 };
-use tapestryd::skein::{self, Seg};
 use tapestryd::bound::Bound;
 use tapestryd::motion::AbsBase;
 use tapestryd::owed::{Debt, Owed, Push};
@@ -429,12 +428,6 @@ const _: () = assert!(WARP_SUBMIT_MAX >= SRV_MSIZE_USIZE);
 /// (RGBA32F is 16); the host owns real format validity per section 2.1.
 const WARP_BO_MAX_BPP: u64 = 16;
 
-/// WEAVE-SKEIN: the most backing runs a weave can have -- the kernel's
-/// KOBJ_DMA_MAX_BLOCKS, i.e. the 64 MiB weave envelope at 2 MiB granularity.
-/// The virtio-gpu REQ region holds 78 mem entries, so a full-envelope weave
-/// uses 32 of them and no transport change is required.
-const WEAVE_MAX_SEGS: usize = 32;
-
 /// R2-F4: the bounded per-surface event queue. FRAME coalesces; a
 /// non-droppable overflow wedges the surface.
 const EVENT_QUEUE_CAP: usize = 128;
@@ -502,15 +495,6 @@ const PROBE_MARK: u32 = 0x5741_5250; // "WARP"
 /// The seed XOR base. The per-verify token mixes the sequence in, so
 /// "unchanged" cannot be satisfied by a value a PREVIOUS verify left.
 const PROBE_TOKEN_BASE: u32 = 0x2444_3040;
-
-/// How a `map_dma` failed: `Unmapped` leaves nothing at the address (the map
-/// was refused, or its detach succeeded), `Stranded` means a detach the kernel
-/// refused left the mapping in place.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MapFail {
-    Unmapped,
-    Stranded,
-}
 
 /// The weave-mapping VA window in tapestryd's own AS: every DMA object the
 /// compositor maps (weave generations, the screen, GPU BOs, rings, probe
@@ -3165,67 +3149,6 @@ impl Comp {
         self.res_seq
     }
 
-    /// WEAVE-SKEIN: map ANY kernel DMA object and read its backing SEGMENT
-    /// LIST. Weaves and GPU BOs both, since both scatter above SKEIN_BLOCK.
-    ///
-    /// ONE path for contiguous and scattered objects, and THE ONLY PLACE that
-    /// knows about T_DMA_MAP_PA_SCATTERED. t_dma_map's PA return is
-    /// deliberately discarded: the segment list is authoritative for both
-    /// shapes, so there is no branch here that only a large object takes and
-    /// that therefore rots. A 1280x800 triple-buffered weave is already 6
-    /// blocks, so the scattered path is the ordinary one, not the exotic one.
-    ///
-    /// Every caller goes through here rather than calling t_dma_map itself,
-    /// because the `-2` unwind differs from the `-1` one in the way that
-    /// matters: -1 leaves nothing to release, -2 leaves a LIVE MAPPING. A site
-    /// that treats them alike leaks a VMA, and one that also rewinds a VA
-    /// bump-allocator hands the same address out twice.
-    ///
-    /// CONTRACT ON None: nothing is installed. If the map succeeded and the
-    /// segment read then failed, this detaches the VA before returning, so
-    /// every caller's existing "close the handle" unwind stays correct and
-    /// complete.
-    fn map_dma(handle: i64, va: u64, size: u64, out: &mut [Seg]) -> Result<usize, MapFail> {
-        let rc = unsafe { t_dma_map(handle, va, T_PROT_READ | T_PROT_WRITE) };
-        // A skein has no single PA, so the kernel refuses to invent one rather
-        // than returning the first block's -- which a caller would embed in a
-        // device descriptor and the device would then walk off the end of.
-        // T_DMA_MAP_PA_SCATTERED means THE MAPPING SUCCEEDED and the VA is
-        // ours; only a genuinely failed map leaves nothing to detach.
-        if rc < 0 && rc != T_DMA_MAP_PA_SCATTERED {
-            return Err(MapFail::Unmapped);
-        }
-
-        let mut raw = [TDmaSeg::default(); WEAVE_MAX_SEGS];
-        let n = unsafe { t_dma_segments(handle, &mut raw) };
-        // The kernel REFUSES rather than truncating when the object has more
-        // runs than the buffer holds, so a positive n is a complete list.
-        if n <= 0 || (n as usize) > out.len() {
-            // Named, because the two ways to get here have very different
-            // causes and the failure is otherwise a silent E_NOMEM: a kernel
-            // KOBJ_DMA_MAX_BLOCKS raise past WEAVE_MAX_SEGS shows up ONLY as
-            // the second arm, and nothing links the two constants.
-            say!(
-                "tapestryd: t_dma_segments({}) -> {} (cap {})",
-                size,
-                n,
-                out.len()
-            );
-            return Err(if Self::detach_or_say(va, size, "segments") {
-                MapFail::Unmapped
-            } else {
-                MapFail::Stranded
-            });
-        }
-        for i in 0..n as usize {
-            out[i] = Seg {
-                pa: raw[i].pa,
-                len: raw[i].len,
-            };
-        }
-        Ok(n as usize)
-    }
-
     /// Detach a mapping and SAY when the kernel refuses: a refused detach
     /// leaves the object's pages mapped -- and, through the mapping, allocated
     /// -- for the life of the process. Every one of these calls discarded its
@@ -3265,15 +3188,11 @@ impl Comp {
     }
 
     /// Map DMA object `handle` at an address the window chooses. `None` leaves
-    /// nothing mapped and the window as it was, except for a range stranded by
-    /// a refused detach, which stays out of circulation.
-    fn map_in_window(
-        &mut self,
-        handle: i64,
-        size: u64,
-        what: &str,
-        out: &mut [Seg],
-    ) -> Option<(u64, usize)> {
+    /// nothing mapped and the window as it was. Where the object lies in memory
+    /// is not asked: lictor imports it and is told for itself (backend/import.rs).
+    /// So T_DMA_MAP_PA_SCATTERED, which says that there is no one address to
+    /// tell, is a mapping like any other.
+    fn map_in_window(&mut self, handle: i64, size: u64, what: &str) -> Option<u64> {
         let va = match self.va.alloc(size) {
             Some(va) => va,
             None => {
@@ -3287,14 +3206,13 @@ impl Comp {
                 return None;
             }
         };
-        match Self::map_dma(handle, va, size, out) {
-            Ok(n) => Some((va, n)),
-            Err(MapFail::Unmapped) => {
-                let _ = self.va.free(va, size);
-                None
-            }
-            Err(MapFail::Stranded) => None,
+        let rc = unsafe { t_dma_map(handle, va, T_PROT_READ | T_PROT_WRITE) };
+        if rc < 0 && rc != T_DMA_MAP_PA_SCATTERED {
+            say!("tapestryd: t_dma_map for {} ({} bytes) -> {}", what, size, rc);
+            let _ = self.va.free(va, size);
+            return None;
         }
+        Some(va)
     }
 
     /// Allocate one weave GENERATION: DMA chunk + map + zero + one 2D
@@ -3328,9 +3246,8 @@ impl Comp {
             // A number that names no voucher of this connection's is a line that is wrong.
             return Err(if handle == E_STALE { p9::E_INVAL } else { p9::E_NOMEM });
         }
-        let mut segs = [Seg::default(); WEAVE_MAX_SEGS];
-        let (va, nsegs) = match self.map_in_window(handle, size, "weave", &mut segs) {
-            Some(m) => m,
+        let va = match self.map_in_window(handle, size, "weave") {
+            Some(va) => va,
             None => {
                 unsafe { t_close(handle) };
                 return Err(p9::E_NOMEM);
@@ -3345,26 +3262,12 @@ impl Comp {
         // ONE RESOURCE PER SLOT (4.5.8), each backed by its own slot rather
         // than by the whole weave -- that is what makes slot <-> resource 1:1.
         //
-        // WEAVE-SKEIN: the slot's backing is now the weave's segment list
-        // SLICED to that slot's byte range, because a slot boundary does not
-        // land on a block boundary (a 2560x1664 slot is 16.25 MiB against
-        // 2 MiB blocks). This replaces `pa + i*slot_stride`, which was only
-        // ever correct because the weave was one contiguous span.
+        // Lictor cuts the weave's list of pieces to the slot's bytes, for a slot
+        // does not end where a piece does.
         let mut res_ids = [0u32; WEAVE_SLOTS as usize];
         for i in 0..WEAVE_SLOTS as usize {
             let res = self.next_res_id();
-            let mut slot_segs = [Seg::default(); WEAVE_MAX_SEGS];
-            let nslot = match skein::subrange(
-                &segs[..nsegs],
-                (i as u64) * slot_stride,
-                slot_stride,
-                &mut slot_segs,
-            ) {
-                Ok(k) => k,
-                Err(_) => 0,   // handled by the rollback below, like any step
-            };
-            let ok = nslot > 0
-                && self.gpu.resource_create_2d(res, w, h).is_ok()
+            let ok = self.gpu.resource_create_2d(res, w, h).is_ok()
                 && self
                     .gpu
                     .attach_backing(res, va, size, (i as u64) * slot_stride, slot_stride)
@@ -4953,9 +4856,8 @@ impl Comp {
         if fd < 0 {
             return None;
         }
-        let mut segs = [Seg::default(); WEAVE_MAX_SEGS];
-        let (va, nsegs) = match self.map_in_window(fd, size, "conv probe", &mut segs) {
-            Some(m) => m,
+        let va = match self.map_in_window(fd, size, "conv probe") {
+            Some(va) => va,
             None => {
                 unsafe { t_close(fd) };
                 return None;
@@ -6374,9 +6276,8 @@ impl Comp {
         }
         // WEAVE-SKEIN: the screen is a weave too (1280x800x4 is 3.9 MiB, so it
         // scatters at the default geometry, not only at large ones).
-        let mut segs = [Seg::default(); WEAVE_MAX_SEGS];
-        let (va, nsegs) = match self.map_in_window(handle, size, "screen", &mut segs) {
-            Some(m) => m,
+        let va = match self.map_in_window(handle, size, "screen") {
+            Some(va) => va,
             None => {
                 unsafe { t_close(handle) };
                 return None;
@@ -12626,9 +12527,8 @@ impl Comp {
         if fd < 0 {
             return None;
         }
-        let mut segs = [Seg::default(); WEAVE_MAX_SEGS];
-        let (va, nsegs) = match self.map_in_window(fd, size, "warp probe", &mut segs) {
-            Some(m) => m,
+        let va = match self.map_in_window(fd, size, "warp probe") {
+            Some(va) => va,
             None => {
                 unsafe { t_close(fd) };
                 return None;
@@ -13428,11 +13328,7 @@ impl Comp {
                 return Err(errno);
             }
         };
-        let mut segs = [Seg::default(); WEAVE_MAX_SEGS];
-        let (va, nsegs) = self
-            .map_in_window(fd, size, "warp bo", &mut segs)
-            .unwrap_or((0, 0));
-        if nsegs == 0 {
+        let Some(va) = self.map_in_window(fd, size, "warp bo") else {
             unsafe { t_close(fd) };
             self.wbo_diag_once(
                 ctx_pub,
@@ -13447,7 +13343,7 @@ impl Comp {
                 size,
             );
             return Err(E_IO);
-        }
+        };
 
         // Every failure arm from here unwinds the DEVICE state in reverse
         // AND both halves of the guest backing: `t_burrow_detach` before
@@ -13939,31 +13835,15 @@ impl Comp {
             return Err(E_AGAIN);
         }
         let fd = Funding::gpu_buffer(fund, bytes).map_err(|(e, _)| if e == E_IO { p9::E_NOMEM } else { e })?;
-        // A ring is capped at WARP_RING_MAX (1 MiB), which a _Static_assert-
-        // equivalent bound keeps under SKEIN_BLOCK, so it is single-block by
-        // construction -- which is what the blob path below REQUIRES, since
-        // RESOURCE_CREATE_BLOB carries one mem entry. Going through map_dma
-        // anyway means this site never has to know that.
-        let mut segs = [Seg::default(); WEAVE_MAX_SEGS];
-        let (va, nsegs) = match self.map_in_window(fd, bytes, "warp ring", &mut segs) {
-            Some(m) => m,
+        // At most WARP_RING_MAX (1 MiB), under SKEIN_BLOCK, so it is in one piece, as
+        // RESOURCE_CREATE_BLOB wants it. Lictor refuses any other.
+        let va = match self.map_in_window(fd, bytes, "warp ring") {
+            Some(va) => va,
             None => {
                 unsafe { t_close(fd) };
                 return Err(p9::E_NOMEM);
             }
         };
-        if nsegs != 1 {
-            // Fail closed: create_ring_blob emits a single mem entry, so a
-            // scattered ring would be given a PARTIAL backing the device reads
-            // past. Unreachable while WARP_RING_MAX <= SKEIN_BLOCK; asserted
-            // rather than assumed, because the two constants live in different
-            // repositories and nothing links them.
-            say!("tapestryd: ring backing scattered ({} segs) -- refusing", nsegs);
-            Self::window_unmap(&mut self.va, va, bytes, "warp ring");
-            unsafe { t_close(fd) };
-            return Err(p9::E_NOMEM);
-        }
-        let pa = segs[0].pa as i64;
         // Zero the control header; the host starts idle (the guest kicks on
         // its first submit). Release-ordered so a client that maps and polls
         // immediately observes the initialized header.
