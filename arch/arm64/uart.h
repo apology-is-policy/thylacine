@@ -15,10 +15,9 @@
 enum uart_kind { UART_PL011, UART_AUX };
 
 // How much of its registers the driver touches: up to and with the one that clears
-// interrupts, or, of an AUX UART, the one that switches its two halves on. A console with
-// fewer is not used.
+// interrupts, or, of an AUX UART, the one that has its speed. A console with fewer is not used.
 #define UART_PL011_SPAN 0x48u
-#define UART_AUX_SPAN   0x24u
+#define UART_AUX_SPAN   0x2cu
 
 // The console whose first register is at `pa`. Before the MMU is on; what was printed until
 // then goes out first. `power` is, for an AUX UART, the word whose lowest bit says that it is
@@ -35,6 +34,12 @@ bool uart_hears_breaks(void);
 // Whether there is a console, and that address, for the banner. 0 without one.
 bool uart_present(void);
 uintptr_t uart_get_base(void);
+
+// What firmware had set before the first write of ours. Nobody promises any of it: on a wire
+// that says nonsense this tells how it was set up. The divisor and its 64ths are a PL011's; an
+// AUX UART has a number that stands for its speed, and no parts.
+struct uart_found { uint32_t control, line, divisor, parts; };
+const struct uart_found *uart_found(void);
 
 // What was printed, the last UART_KEPT bytes of it, whether the wire took them or not. For a
 // debugger, and for whoever reads the memory of a board that says nothing.

@@ -74,10 +74,13 @@ behaviour, and exec init.
   earlier strands them.
 - **The wall-clock anchor before SMP.** Written while one CPU runs, so every later
   reader finds one; what changes it at runtime is one word under the writers' lock
-  ([[sub-kernel-timer]]). The chip's line is reserved for the kernel before any
-  driver can ask (`clockwatch_init`). The thread that compares the clock with the
+  ([[sub-kernel-timer]]). The thread that compares the clock with the
   chip (`clockwatch_start`) starts after the suite. It always sleeps with a
   deadline, and the tests of the timed sleepers count every one there is.
+- **The kernel's own shared lines before the MSI frames.** The console's and the clock chip's are
+  reserved (`console_line_reserve`, `clockwatch_reserve`) ahead of `pci_irq_init`, and handled long
+  after it. A tree whose GICv2m frame claims one of them gives a frame that is not used; until
+  2026-12-28 the frame came first, and the console's handler and the messages' shared a line.
 - **The tree relocated after the allocator, before retirement.** It needs
   somewhere to go, and it must be somewhere durable before its original mapping
   is withdrawn.

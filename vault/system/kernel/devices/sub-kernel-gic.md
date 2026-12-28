@@ -16,7 +16,7 @@ design:
   - "docs/ARCHITECTURE.md section 12.3"
   - "docs/PORTABILITY.md section 5"
 created: 2026-08-02
-updated: 2026-11-10
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -78,7 +78,10 @@ cleared, assigned a priority and given a destination does the final write turn
 the interrupt groups on. Nothing can be delivered while the configuration is
 half-applied.
 
-The per-CPU part wakes this CPU's interface out of its reset sleep state and
+The per-CPU part first asks the redistributor whose it is (`GICR_TYPER`'s affinity against this
+CPU's): the frames are taken to lie 128 KiB apart in the order of the CPUs, and with another
+distance (a GICv4 has twice that) or order no interrupt would ever come. It stops with a line
+then (2026-12-28). It wakes this CPU's interface out of its reset sleep state and
 waits for hardware to acknowledge, bounded by a deadline computed from the
 counter frequency: if the acknowledgement never comes, it ends the world loudly
 rather than spinning forever. It then clears the per-CPU interrupt bank's

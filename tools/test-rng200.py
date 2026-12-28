@@ -23,6 +23,7 @@ PROGRAM = hostc.ROOT / "tools/host-tests/rng200.c"
 ENV = hostc.ROOT / "tools/host-tests/device-env"
 FAULTS = {
     "span": ("size < RNG_SPAN || ", ""),
+    "mapped_as_the_tree_says": ("kobj_mmio_map_kernel(pa, RNG_SPAN)", "kobj_mmio_map_kernel(pa, size)"),
     "odd": (" || (pa & 3u) != 0", ""),
     "nowhere": ("dtb_node_reg(node, 0, &pa, &size) != DTB_REG_OK", "dtb_node_reg(node, 0, &pa, &size) == DTB_REG_NONE"),
     "always_started": ("if (g_rng && (io_read32(g_rng + RNG_CTRL) & RNG_CTRL_ON) == 0)", "if (g_rng)"),

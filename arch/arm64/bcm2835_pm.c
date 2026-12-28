@@ -37,7 +37,7 @@ void bcm2835_pm_init(void) {
     u64 pa, size;
     if (!dtb_first_enabled(BCM2835_PM_COMPAT, &node)) return;
     if (dtb_node_reg(node, 0, &pa, &size) != DTB_REG_OK || size < PM_SPAN || (pa & 3u) != 0) return;
-    g_pm = kobj_mmio_map_kernel(pa, size);
+    g_pm = kobj_mmio_map_kernel(pa, PM_SPAN);
 }
 
 bool bcm2835_pm_present(void) { return g_pm != NULL; }

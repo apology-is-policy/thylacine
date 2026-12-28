@@ -254,7 +254,9 @@ void test_mmio_kernel_reservation_union(void) {
 // virtualization has four, and the kernel uses two.
 void test_mmio_handle_kernel_holds_every_frame(void) {
     static const char *const kinds[] = { "arm,gic-v3", "arm,gic-400", "arm,cortex-a15-gic", "arm,pl011", "arm,pl031",
-                                         "brcm,bcm2711-rng200", "brcm,bcm2835-aux-uart", "brcm,bcm2835-aux" };
+                                         "brcm,bcm2711-rng200", "brcm,bcm2835-aux-uart", "brcm,bcm2835-aux",
+                                         "arm,gic-v3-its", "arm,gic-v2m-frame", "brcm,bcm2836-l1-intc", "brcm,bcm2835-pm-wdt",
+                                         "pci-host-ecam-generic" };
     unsigned frames = 0, open = 0;
     for (unsigned k = 0; k < sizeof(kinds) / sizeof(kinds[0]); k++) {
         for (u32 node = DTB_NODE_NONE; dtb_next_compat(kinds[k], &node); ) {

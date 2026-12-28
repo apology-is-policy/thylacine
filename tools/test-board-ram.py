@@ -271,8 +271,8 @@ def consoles() -> dict[str, tuple[str, str]]:
     found, nothing = "console 9050040, switched at 9050004", f"console: {UNUSABLE}"
     return {
         "aux": (aux(), found),
-        "aux-of-just-enough": (aux(("0x9050040 0 0x40>", "0x9050040 0 0x24>")), found),
-        "aux-of-too-little": (aux(("0x9050040 0 0x40>", "0x9050040 0 0x20>")), nothing),
+        "aux-of-just-enough": (aux(("0x9050040 0 0x40>", "0x9050040 0 0x2c>")), found),
+        "aux-of-too-little": (aux(("0x9050040 0 0x40>", "0x9050040 0 0x28>")), nothing),
         "aux-not-named": ([(named, ""), aux()[1]], "console 9000000"),
         "aux-off": (aux(("clocks =", 'status = "disabled"; clocks =')), "console: the one that the device tree names is not on"),
         "aux-without-a-switch": (aux((" clocks = <0x99 0>;", "")), nothing),

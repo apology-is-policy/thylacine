@@ -48,6 +48,9 @@
 #define PL011_IMSC_RTIM   (1u << 6)    // RX-timeout interrupt mask
 #define PL011_ICR_RXIC    (1u << 4)    // clear RX interrupt
 #define PL011_ICR_RTIC    (1u << 6)    // clear RX-timeout interrupt
+#define PL011_IBRD        0x024        // the speed: the clock is divided by 16 times this
+#define PL011_FBRD        0x028        // and 64ths of it
+#define PL011_LCR_H       0x02C        // the form of a character
 #define PL011_CR          0x030        // control register (UARTEN/TXE/RXE)
 #define PL011_CR_UARTEN   (1u << 0)    // UART master enable
 #define PL011_CR_RXE      (1u << 9)    // receive enable
@@ -74,10 +77,11 @@
 #define AUX_CNTL          0x020
 #define AUX_CNTL_RX       (1u << 0)
 #define AUX_CNTL_TX       (1u << 1)
+#define AUX_BAUD          0x028
 #define AUX_POWER_UART    (1u << 0)
 
 _Static_assert(PL011_ICR + 4u == UART_PL011_SPAN, "the last register that the driver touches");
-_Static_assert(AUX_CNTL + 4u == UART_AUX_SPAN, "the last register that the driver touches");
+_Static_assert(AUX_BAUD + 4u == UART_AUX_SPAN, "the last register that the driver touches");
 _Static_assert(PL011_DR == AUX_IO, "a character is written to the first register of both");
 
 // Two addresses of the one console, 0 without one: its registers' own, for the time before
@@ -88,6 +92,7 @@ _Static_assert(PL011_DR == AUX_IO, "a character is written to the first register
 static uintptr_t g_uart_pa;
 static volatile uintptr_t g_uart_base;
 static enum uart_kind g_uart_kind;
+static struct uart_found g_uart_found;
 
 static uintptr_t wire(void) {
     return extinction_mmu_off() ? g_uart_pa : g_uart_base;
@@ -151,6 +156,10 @@ bool uart_hears_breaks(void) {
 
 uintptr_t uart_get_base(void) {
     return g_uart_base;
+}
+
+const struct uart_found *uart_found(void) {
+    return &g_uart_found;
 }
 
 // Fixed-form accesses (mmio.h): a trapped UART access must carry a valid
@@ -260,10 +269,14 @@ bool uart_use(enum uart_kind kind, paddr_t pa, paddr_t power) {
         if (!(mmio_read32((uintptr_t)power, 0) & AUX_POWER_UART)) return false;
         if (!(mmio_read32((uintptr_t)pa, AUX_CNTL) & AUX_CNTL_TX)) return false;
         const uint32_t lcr = mmio_read32((uintptr_t)pa, AUX_LCR);
+        g_uart_found = (struct uart_found){ .control = mmio_read32((uintptr_t)pa, AUX_CNTL), .line = lcr,
+                                            .divisor = mmio_read32((uintptr_t)pa, AUX_BAUD) };
         if (lcr & AUX_LCR_SPEED) mmio_write32((uintptr_t)pa, AUX_LCR, lcr & ~AUX_LCR_SPEED);
     } else {
         // Firmware that has no use for it leaves it off, and then nothing ever leaves its FIFO.
         const uint32_t cr = mmio_read32((uintptr_t)pa, PL011_CR), on = PL011_CR_UARTEN | PL011_CR_TXE;
+        g_uart_found = (struct uart_found){ .control = cr, .line = mmio_read32((uintptr_t)pa, PL011_LCR_H),
+                                            .divisor = mmio_read32((uintptr_t)pa, PL011_IBRD), .parts = mmio_read32((uintptr_t)pa, PL011_FBRD) };
         if ((cr & on) != on) mmio_write32((uintptr_t)pa, PL011_CR, cr | on);
     }
     g_uart_kind = kind;

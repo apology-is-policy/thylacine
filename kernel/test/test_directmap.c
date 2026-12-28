@@ -14,20 +14,11 @@
 //     live and kernel can dereference KVAs).
 //
 //   directmap.vmalloc_mmio_smoke
-//     Map a region of physical RAM via mmu_map_mmio (using a known-safe
-//     PA — a page of its own), verify the returned KVA
-//     is in vmalloc range, and verify writes via the mapped KVA appear
-//     at the original PA when read via the direct map.
+//     Map a page of a device's registers: in the vmalloc range, that page, and as a
+//     device's.
 //
-//   At v1.0 P3-Bb this last test exercises mmu_map_mmio with Device-
-//   nGnRnE attributes against RAM. The mapping technically works
-//   (Device-nGnRnE access to RAM is architecturally defined as
-//   uncached but valid). The test's purpose is to verify the mmu_map_
-//   mmio plumbing (PTE construction, TLB visibility, returned KVA),
-//   NOT to test Device attribute behavior — which is meaningful only
-//   against actual MMIO. Real MMIO is mapped from gic.c and uart.c at
-//   driver-init time; that path is not exercised here because we don't
-//   want to remap PL011 mid-test.
+//   directmap.two_cpus_map_at_once
+//     Two CPUs that map at once get two places.
 //
 //   directmap.scratch_page_changes_hands
 //     The page through which the direct map's tables were written before it was there:
@@ -35,13 +26,19 @@
 
 #include "test.h"
 
+#include "../../arch/arm64/gic.h"
 #include "../../arch/arm64/kaslr.h"
 #include "../../arch/arm64/mmu.h"
 #include "../../arch/arm64/sections.h"
+#include "../../arch/arm64/timer.h"
+#include "../../arch/arm64/uart.h"
 
 #include <thylacine/dtb.h>
 #include <thylacine/extinction.h>
 #include <thylacine/page.h>
+#include <thylacine/sched.h>
+#include <thylacine/smp.h>
+#include <thylacine/thread.h>
 #include <thylacine/types.h>
 
 #include "../../mm/phys.h"
@@ -96,43 +93,6 @@ void test_directmap_alloc_through_directmap(void) {
     kpage_free(p);
 }
 
-void test_directmap_vmalloc_mmio_smoke(void) {
-    // Allocate a kernel page (whose KVA is in the direct map) and use
-    // its PA as the target of mmu_map_mmio. The returned KVA is in
-    // vmalloc range. Verify the vmalloc KVA is in range (>=
-    // VMALLOC_BASE).
-    //
-    // We do NOT write through the vmalloc mapping because Device-
-    // nGnRnE attributes on regular RAM produce architecturally-defined
-    // but unusual semantics (uncached, no gathering). Reading would
-    // also be Device-nGnRnE, not a useful round-trip.
-    //
-    // The plumbing test (PTE construction + TLB visibility + bumped
-    // cursor) is what we want here.
-    void *backing = kpage_alloc(KP_ZERO);
-    TEST_ASSERT(backing != NULL, "kpage_alloc for backing failed");
-
-    paddr_t pa = kva_to_pa(backing);
-
-    // Verify pre-mmu_map_mmio cursor state (irrelevant value, but
-    // the bump should advance after the call).
-    void *kva = mmu_map_mmio(pa, PAGE_SIZE);
-    TEST_ASSERT(kva != NULL, "mmu_map_mmio returned NULL");
-    TEST_ASSERT((u64)(uintptr_t)kva >= VMALLOC_BASE,
-        "mmu_map_mmio returned a non-vmalloc address");
-    TEST_ASSERT((u64)(uintptr_t)kva < VMALLOC_BASE + (1ull << 22),
-        "mmu_map_mmio returned outside the 4 MiB MMIO vmalloc window");
-
-    // Note: there's no public mmu_unmap_mmio at v1.0 P3-Bb (the bump
-    // allocator is one-way; reuse comes via boot reset only). The
-    // l3_vmalloc entry stays populated; the PA-backing kpage is
-    // freed below, but the vmalloc KVA still maps to it. At v1.0 this
-    // is an accepted leak in the test (1 vmalloc slot consumed; 1023
-    // remain). Phase 5+ would add reclaim.
-
-    kpage_free(backing);
-}
-
 static bool translates(const void *va, bool write, u64 *par) {
     *par = mmu_translate_for_test(va, write);
     return (*par & 1u) == 0;
@@ -142,6 +102,61 @@ static bool translates(const void *va, bool write, u64 *par) {
 #define PAR_ATTR  (0xffull << 56)
 #define PAR_KIND  (PAR_ATTR | (3ull << 7))
 #define TWO_MIB   0x200000ull
+
+// A page of the interrupt controller's, mapped once more. Nothing gives such a mapping back.
+void test_directmap_vmalloc_mmio_smoke(void) {
+    const paddr_t pa = gic_dist_pa();
+    void *const va = mmu_map_mmio(pa, PAGE_SIZE);
+    TEST_ASSERT((u64)(uintptr_t)va >= VMALLOC_BASE && (u64)(uintptr_t)va < VMALLOC_BASE + (1ull << 22),
+        "mmu_map_mmio returned an address outside the 4 MiB MMIO vmalloc window");
+    u64 par;
+    TEST_ASSERT(translates(va, true, &par) && (par & PAR_PA) == pa && (par & PAR_ATTR) == 0,
+        "the page is not mapped there as a device's");
+}
+
+// A driver's claim of a PCI function maps registers on whatever CPU it runs. Two that map at
+// once get two places, each with what it asked for.
+#define MAPS 24u
+#define MAPS_WAIT_NS 50000000ull
+static struct { u32 turn[2]; void *va[2][MAPS]; bool exited; } g_maps;
+
+static void map_in_turn(u32 me) {
+    for (u32 i = 0; i < MAPS; i++) {
+        __atomic_store_n(&g_maps.turn[me], i + 1u, __ATOMIC_SEQ_CST);
+        const u64 since = timer_now_ns();
+        while (__atomic_load_n(&g_maps.turn[1u - me], __ATOMIC_SEQ_CST) < i + 1u && timer_now_ns() - since < MAPS_WAIT_NS) { }
+        g_maps.va[me][i] = mmu_map_mmio(gic_dist_pa() + me * PAGE_SIZE, PAGE_SIZE);
+    }
+}
+
+static void map_peer(void *arg) {
+    (void)arg;
+    map_in_turn(1);
+    test_kthread_park_terminal(&g_maps.exited);
+}
+
+void test_directmap_two_cpus_map_at_once(void) {
+    if (smp_cpu_online_count() < 2u) {
+        uart_puts("    directmap.two_cpus_map_at_once: NOT RUN, one CPU\n");
+        return;
+    }
+    g_maps.turn[0] = g_maps.turn[1] = 0;
+    g_maps.exited = false;
+    struct Thread *const t = test_kthread_create_with_arg(map_peer, NULL);
+    TEST_ASSERT(t != NULL, "the other mapper");
+    const unsigned peer = (smp_cpu_idx_self() + 1u) % smp_cpu_count();
+    ready_on(peer, t);
+    (void)gic_send_ipi(peer, IPI_RESCHED);
+    map_in_turn(0);
+    TEST_ASSERT(test_kthread_join_free(t, &g_maps.exited), "the other mapper ends");
+    u32 wrong = 0;
+    for (u32 me = 0; me < 2u; me++)
+        for (u32 i = 0; i < MAPS; i++) {
+            u64 par;
+            wrong += !translates(g_maps.va[me][i], false, &par) || (par & PAR_PA) != gic_dist_pa() + me * PAGE_SIZE;
+        }
+    TEST_EXPECT_EQ(wrong, 0u, "one has the other's registers at its place");
+}
 
 static paddr_t image_end(void) {
     return ((paddr_t)kaslr_kernel_pa_end() + PAGE_SIZE - 1) & ~(paddr_t)(PAGE_SIZE - 1);

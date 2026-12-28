@@ -23,7 +23,7 @@ design:
   - "docs/ARCHITECTURE.md section 13"
   - "docs/VIRTIO-PCI-DESIGN.md"
 created: 2026-08-02
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 ## A refused create says why (2026-12-14, operator votes M84, M89, M90)
 
@@ -465,15 +465,20 @@ the boot says so ("not held, for the device tree does not place them"): a node o
 `ranges` is such a one, and no error. The interrupt controller in use never comes that far, since
 [[sub-kernel-gic]] refuses it. The kernel's own mappings of such registers go through
 `kobj_mmio_map_kernel`, which refuses what the CPU cannot reach and what shares a page with memory.
+All of them do: the transports, the root complex, the MSI controllers, and a PCI function's common
+registers and MSI-X table, neither of which need begin a page. Those two are mapped at the
+function's first claim, on whatever CPU that runs, so the window has a lock ([[sub-kernel-mmu]]).
 Kernel MMIO reservation includes DTB-translated GICv2m and ITS frames, even
-when unreferenced by PCI or disabled. Overlapping kernel regions are merged as
+when unreferenced by PCI or disabled, or when their node lacks what an MSI controller's has to say:
+they are held by their kind, as all others are. Overlapping kernel regions are merged as
 a union; overlap alone is not full coverage. Overflow and non-kernel collisions
 fail closed. The guest regression covers extending tails, transitive unions and
 rejection without losing prior protection.
 
 **What a Raspberry Pi adds to them (2026-12-28).** The AUX UART and the block that has its switch
 ([[sub-kernel-uart]]), the random number generator, and the power block, whose holder could end the machine
-without `CAP_POWER` ([[sub-kernel-power]]).
+without `CAP_POWER` ([[sub-kernel-power]]), and the block beside the CPUs (`brcm,bcm2836-l1-intc`),
+which divides the counter that they all tell the time by.
 
 ## Quiescent PCI claims and config serialization (2026-09-17)
 

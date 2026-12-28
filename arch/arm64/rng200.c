@@ -64,7 +64,7 @@ void rng200_init(void) {
     u64 pa, size;
     if (!dtb_first_enabled(RNG200_COMPAT, &node)) return;
     if (dtb_node_reg(node, 0, &pa, &size) != DTB_REG_OK || size < RNG_SPAN || (pa & 3u) != 0) return;
-    g_rng = kobj_mmio_map_kernel(pa, size);
+    g_rng = kobj_mmio_map_kernel(pa, RNG_SPAN);
     if (g_rng && (io_read32(g_rng + RNG_CTRL) & RNG_CTRL_ON) == 0) rng_start();
 }
 

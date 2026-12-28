@@ -286,16 +286,17 @@ static void print_banks(void) {
 
 // The console's interrupt, by the device tree: its number, or 0 without one that we can take.
 // Nobody else can claim the line after that.
-static u32 console_line_init(void) {
+static u32 console_line_reserve(bool *level) {
     u32 intid;
-    bool level;
-    if (!early_console_spi(&intid, &level) || !irqfwd_reserve(intid)) return 0;
+    return early_console_spi(&intid, level) && irqfwd_reserve(intid) ? intid : 0;
+}
+
+static void console_line_init(u32 intid, bool level) {
     if (level) gic_set_spi_level_triggered(intid);
     else       gic_set_spi_edge_triggered(intid);
     uart_rx_init();
     if (!gic_attach(intid, uart_irq_handler, NULL) || !gic_enable_irq(intid))
         extinction("boot_main: no interrupt for the console");
-    return intid;
 }
 
 void boot_main(void) {
@@ -357,6 +358,16 @@ void boot_main(void) {
         uart_puts("  uart: ");
         uart_puthex64((u64)uart_get_base());
         uart_puts(" (DTB-driven)\n");
+        const struct uart_found *const found = uart_found();
+        uart_puts("  uart: as firmware left it: control ");
+        uart_puthex64(found->control);
+        uart_puts(", line ");
+        uart_puthex64(found->line);
+        uart_puts(", divisor ");
+        uart_putdec(found->divisor);
+        uart_puts(" and ");
+        uart_putdec(found->parts);
+        uart_puts("/64\n");
     } else {
         uart_puts("  uart: none: ");
         uart_puts(console_state_str(early_console()));
@@ -526,7 +537,9 @@ void boot_main(void) {
 
     uart_puts("  timer: ");
     uart_putdec(timer_get_freq() / 1000UL);
-    uart_puts(" kHz freq, 1000 Hz tick (virtual timer, PPI 11 / INTID 27)\n");
+    uart_puts(" kHz freq, 1000 Hz tick (virtual timer, INTID ");
+    uart_putdec((u64)timer_intid());
+    uart_puts(")\n");
 
     // Phase 6: process / thread bring-up (P2-A entry).
     //
@@ -695,6 +708,12 @@ void boot_main(void) {
     // claims from the enumerated g_virtio_pci_devs[]). No DTB/HW access of its
     // own -- BARs are assigned lazily from dtb_pci_mem_window on the first claim.
     kobj_pci_init();
+
+    // The shared lines that the kernel takes for itself, before anybody asks for the lines of
+    // the MSI frames: a frame whose lines are said to be these is not used.
+    bool cons_level = false;
+    const u32 cons_line = console_line_reserve(&cons_level);
+    clockwatch_reserve();
     pci_irq_init();
     exception_bus_error_look("the PCI bus and its interrupts");
 
@@ -809,11 +828,10 @@ void boot_main(void) {
     // spawn the console_mgr kthread that services deferred console actions in
     // process context (the RX IRQ handler is wakeup-only, since notes_post is
     // not IRQ-safe). On the kernel UART Dev (dc='c'); the userspace
-    // virtio-input path is separate (ARCH §17.1). console_line_init
-    // reserves the console's line against a claim by SYS_IRQ_CREATE. Spawned
+    // virtio-input path is separate (ARCH §17.1). Spawned
     // after sched_init + kproc + bootcpu_idle so the kthread can block + be
     // scheduled; RX bytes arriving before it runs simply sit in the ring.
-    const u32 cons_line = console_line_init();
+    if (cons_line) console_line_init(cons_line, cons_level);
     // #75 / P1-F: only now can the TX ring rely on an interrupt to drain it, so
     // this is where the buffered path arms. Every print before this point took
     // the direct bounded uart_putc; the ring is empty at arm time, so the

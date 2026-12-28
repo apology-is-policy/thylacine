@@ -16,10 +16,10 @@
 // does not prove that a CPU has finished an interrupt already acknowledged.
 #include "gic_its.h"
 #include "mmio.h"
-#include "mmu.h"
 #include "timer.h"
 #include "uart.h"
 #include "../../mm/phys.h"
+#include <thylacine/mmio_handle.h>
 #include <thylacine/spinlock.h>
 #include <thylacine/virtio_pci.h>
 
@@ -252,7 +252,7 @@ static bool setup_baser(struct its_controller *c, u32 index, u32 entries) {
     return (io_read64(reg) & writable) == value;
 }
 static bool init_controller(struct its_controller *c) {
-    c->base = mmu_map_mmio(c->dt.pa, 0x10000);
+    c->base = kobj_mmio_map_kernel(c->dt.pa, 0x10000);
     if (!c->base) return false;
     io_write32(c->base + GITS_CTLR, 0);
     u64 start = timer_now_ns();

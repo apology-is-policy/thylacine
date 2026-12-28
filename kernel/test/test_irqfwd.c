@@ -11,7 +11,9 @@
 #include <thylacine/smp.h>
 #include <thylacine/types.h>
 
+#include "../../arch/arm64/early.h"
 #include "../../arch/arm64/gic.h"
+#include "../../arch/arm64/rtc.h"
 #include "../../arch/arm64/timer.h"   // F-A1 (C): timer_now_ns for the timeout test
 
 // Synthetic tests select an unclaimed, non-firmware, non-MSI SPI.
@@ -225,6 +227,31 @@ void test_irqfwd_level_mask_ack(void) {
                 "masked again after the re-fire");
 
     kobj_irq_destroy(k);   // gic_disable_irq + release the claim
+}
+
+// A line is a level or an edge as the device tree says, and the distributor has it so: of a
+// driver's, one of each kind that the tree has, set to the other before; and of the kernel's own.
+void test_irqfwd_line_as_the_tree_says(void) {
+    u32 seen[2] = { 0, 0 }, wrong = 0, own = 0, id;
+    bool level;
+    for (id = GIC_SPI_MIN; id <= gic_max_intid() && !(seen[0] && seen[1]); id++) {
+        const enum dtb_line line = dtb_line_of(gic_node(), id);
+        if ((line != DTB_LINE_LEVEL && line != DTB_LINE_EDGE) || seen[line == DTB_LINE_LEVEL] ||
+            gic_msi_reserved(id) || kobj_irq_intid_claimed(id) || gic_intid_enabled(id)) continue;
+        if (line == DTB_LINE_LEVEL) gic_set_spi_edge_triggered(id);
+        else gic_set_spi_level_triggered(id);
+        wrong += gic_spi_is_level(id) == (line == DTB_LINE_LEVEL);
+        struct KObj_IRQ *const k = kobj_irq_create(id, NULL);
+        if (!k) { gic_set_spi_level_triggered(id); continue; }      // a PCI function's
+        wrong += gic_spi_is_level(id) != (line == DTB_LINE_LEVEL) || k->level != (line == DTB_LINE_LEVEL);
+        seen[line == DTB_LINE_LEVEL]++;
+        kobj_irq_destroy(k);
+    }
+    if (early_console_spi(&id, &level) && ++own) wrong += gic_spi_is_level(id) != level || !kobj_irq_intid_claimed(id);
+    if (rtc_alarm_line(&id, &level) && ++own) wrong += gic_spi_is_level(id) != level || !kobj_irq_intid_claimed(id);
+    TEST_ASSERT(seen[1] != 0, "no line of the device tree's is a level, or none can be taken");
+    TEST_ASSERT(own != 0, "neither the console nor the clock chip has a line");
+    TEST_EXPECT_EQ(wrong, 0u, "a line is otherwise than the device tree says");
 }
 
 // F-A1 (C): the timed wait bounds a no-IRQ wait instead of blocking forever.

@@ -129,8 +129,11 @@ class Case:
     """A board: what is changed in its tree, how it is entered, and what must come of it."""
 
     def __init__(self, change=None, *, says: list[str | re.Pattern], silent=False, reserve=(), entry=IMAGE, tree=TREE,
-                 x0: int | None = None, cut: int | None = None, stop=0, pi=False, wire="serial", words=(), el2=False):
+                 x0: int | None = None, cut: int | None = None, stop=0, pi=False, wire="serial", words=(), el2=False,
+                 gic=3, never: list[str] | tuple = (), stay=()):
         self.el2 = el2                          # QEMU's own board entered at EL2, with the tree of the one that is not
+        self.gic = 0 if pi else gic             # which interrupt controller QEMU's own board has
+        self.never, self.stay = never, stay     # how no line begins; which of the words are there at the end
         self.change, self.says, self.silent, self.reserve = change, says, silent, list(reserve)
         self.entry, self.tree, self.x0, self.cut, self.stop = entry, tree, tree if x0 is None else x0, cut, stop
         self.pi, self.words = pi, words         # words: (address, value) that lie in memory at the start
@@ -218,6 +221,21 @@ def another_uart(t: list[tuple]) -> None:
     node(t, "", "serial@9050000", ("compatible", b"arm,pl011\0arm,primecell\0"), ("reg", cells(NOWHERE, 0x1000)))
 
 
+ITS = f"{GIC}/its@8080000"
+FRAME = f"{GIC}/v2m@8020000"        # of a GICv2, whose messages are shared lines
+SLOT = "virtio_mmio@a000000"
+ROOT_COMPLEX = "pcie@10000000"
+HOLE = 0x60000000                   # memory that nobody uses, and that firmware keeps, in some cases
+
+
+def lines_of_messages(first: int, count: int, at: int = 0x8020000):
+    def change(t: list[tuple]) -> None:
+        prop(t, FRAME, "arm,msi-base-spi", struct.pack(">I", first))
+        prop(t, FRAME, "arm,msi-num-spis", struct.pack(">I", count))
+        prop(t, FRAME, "reg", cells(at, 0x1000))
+    return change
+
+
 RNG = "soc/rng@7e104000"
 
 
@@ -261,7 +279,8 @@ UNSTARTED = "EXTINCTION: smp: the device tree's CPUs cannot all be started"
 UNSEEDED = "EXTINCTION: CSPRNG unseeded"
 NO_CONSOLE = "  uart: none: {}; what is printed stays in memory"
 CASES = {
-    "as_it_is": Case(says=["  uart: 0xffff8", "  dtb:  0x00000000bfc00000 (parsed)", ALL_FOUR, WENT]),
+    "as_it_is": Case(says=["  uart: 0xffff8", "  uart: as firmware left it: control ", "  dtb:  0x00000000bfc00000 (parsed)",
+                           re.compile(r"  timer: \d+ kHz freq, 1000 Hz tick \(virtual timer, INTID 27\)$"), "  virtio: 32 MMIO slots probed", ALL_FOUR, WENT]),
     "console_not_named": Case(stdout(None), says=["  uart: 0xffff8", WENT]),
     "console_with_a_speed": Case(speed, says=["  uart: 0xffff8", WENT]),
     # Nothing may come out, though a PL011 is there.
@@ -296,6 +315,23 @@ CASES = {
     "one_frame_alone": Case(frames(0x8000000, 0x10000), says=[UNPLACED]),
     "a_frame_too_short": Case(frames(0x8000000, 4, 0x80A0000, 0xF60000), says=[UNFIT]),
     "a_frame_at_an_odd_place": Case(frames(0x8000200, 0x10000, 0x80A0000, 0xF60000), says=[UNFIT]),
+    "a_frame_of_another_cpu": Case(frames(0x8000000, 0x10000, 0x80C0000, 0xF40000), says=["EXTINCTION: redist_init_cpu: the redistributor at this CPU's place is not its own"]),
+    # Interrupts that come as messages. Their lines are never the kernel's own, and their
+    # controllers are out of a driver's reach though the tree says less of them than it has to.
+    "gicv2": Case(gic=2, says=["  gic:  v2 dist PA=0x0000000008000000", "gic-msi: v2m first=80 count=64", "  cons:  UART RX live (INTID 33)",
+                               "  clock: compared with the clock chip once a minute (its alarm is INTID 34)", ALL_FOUR, WENT]),
+    "messages_on_the_consoles_line": Case(lines_of_messages(33, 1), gic=2, says=["  cons:  UART RX live (INTID 33)", WENT], never=["gic-msi: v2m"]),
+    "messages_on_the_clocks_line": Case(lines_of_messages(34, 8), gic=2, says=["  clock: compared with the clock chip once a minute (its alarm is INTID 34)", WENT],
+                                        never=["gic-msi: v2m"]),
+    "its_says_too_little": Case(lambda t: prop(t, ITS, "#msi-cells", None), says=["  kobj_mmio: reserved kernel range arm,gic-v3-its PA=0x0000000008080000 ", WENT]),
+    # Registers that the tree puts over memory are nobody's, and the memory stays as it is.
+    "messages_over_memory": Case(lines_of_messages(100, 8, HOLE), gic=2, says=[ALL_FOUR, WENT], never=["gic-msi: v2m"]),
+    "its_over_memory": Case(lambda t: prop(t, ITS, "reg", cells(HOLE, 0x20000)), reserve=[(HOLE, 0x20000)], words=[(HOLE, 0x1122334455667788)], stay=[HOLE],
+                            says=["gic-msi: ITS unavailable devices=0", WENT]),
+    "pci_over_memory": Case(lambda t: prop(t, ROOT_COMPLEX, "reg", cells(0x50000000, 0x10000000)),
+                            says=["  virtio_pci: the PCIe root complex's registers cannot be used (skip)", WENT]),
+    "virtio_over_memory": Case(lambda t: prop(t, SLOT, "reg", cells(HOLE + 0x200, 0x200)), reserve=[(HOLE, 0x1000)], words=[(HOLE + 0x200, 0x274726976)],
+                               says=["  virtio: 31 MMIO slots probed", WENT]),
     # The CPUs. Their numbers count and not their order, and all of them are started or none.
     "cpus_turned_round": Case(cpus_turned_round, says=[ALL_FOUR, WENT]),
     "a_cpu_is_off": Case(cpu(3, status=b"disabled\0"), says=["  smp:  3/3 cpus online", WENT]),
@@ -329,6 +365,7 @@ CASES = {
     # The Raspberry Pi 4. As the uConsole's stock firmware has it, its console is the AUX UART.
     "pi4": Case(pi4(b"/soc/serial@7e201000"), pi=True, entry=PI_IMAGE, tree=PI_TREE,
                 says=["  el-entry: EL2 -> EL1", "  bank: 0x0000000040000000 to 0x0000000080000000", "  uart: 0xffff8",
+                      "  uart: as firmware left it: control ", "  kobj_mmio: reserved kernel range brcm,bcm2836-l1-intc PA=0x00000000ff800000 ",
                       "  gic:  v2 dist PA=0x00000000ff841000", GENERATOR, SPUN, WATCHDOG, WENT]),
     "pi4_as_the_uconsole": Case(pi4(), pi=True, entry=PI_IMAGE, tree=PI_TREE, wire="aux",
                                 says=["  uart: 0xffff8", "  gic:  v2 dist PA=0x00000000ff841000", GENERATOR, SPUN, WATCHDOG,
@@ -404,8 +441,8 @@ def symbols() -> dict[str, int]:
     return {name: v[0] - at["_kernel_start"][0] for name, v in at.items()}
 
 
-def guest(work: pathlib.Path, sockets: pathlib.Path, *more: str, el2: bool = False) -> subprocess.Popen:
-    env = dict(os.environ, **({"THYLACINE_EL2": "1"} if el2 else {}), THYLACINE_ACCEL="tcg", THYLACINE_NO_SHARE="1", THYLACINE_MEM_MIB=str(RAM_MIB),
+def guest(work: pathlib.Path, sockets: pathlib.Path, *more: str, gic: int, el2: bool = False) -> subprocess.Popen:
+    env = dict(os.environ, **({"THYLACINE_EL2": "1"} if el2 else {}), THYLACINE_GIC=str(gic), THYLACINE_ACCEL="tcg", THYLACINE_NO_SHARE="1", THYLACINE_MEM_MIB=str(RAM_MIB),
                THYLACINE_SERIAL=f"file:{work / 'serial'}", THYLACINE_QMP_SOCK=str(sockets / "q"), THYLACINE_QMP_SOCK2=str(sockets / "r"))
     with (work / "qemu").open("wb") as log:
         return subprocess.Popen([str(ROOT / "tools/run-vm.sh"), "--", *more], cwd=ROOT, env=env,
@@ -426,11 +463,11 @@ def scanned() -> bytes:
                           capture_output=True, check=True).stdout
 
 
-def dumped(work: pathlib.Path) -> bytes:
+def dumped(work: pathlib.Path, gic: int) -> bytes:
     """The tree that QEMU makes for this guest."""
     work.mkdir()
     with tempfile.TemporaryDirectory() as sockets:
-        guest(work, pathlib.Path(sockets), "-machine", f"dumpdtb={work / 'tree'}").wait(60)
+        guest(work, pathlib.Path(sockets), "-machine", f"dumpdtb={work / 'tree'}", gic=gic).wait(60)
     if not (work / "tree").is_file():
         sys.exit(f"FAIL: QEMU wrote no tree\n{(work / 'qemu').read_text(errors='replace')[-2000:]}")
     return (work / "tree").read_bytes()
@@ -475,12 +512,12 @@ def boot(name: str, base: bytes, at: dict[str, int], work: pathlib.Path, seconds
         more += ["-device", f"loader,addr={where:#x},data={value:#x},data-len=8"]
     if case.entry not in (IMAGE, PI_IMAGE):
         more += ["-device", f"loader,file={ROOT / 'build/kernel/thylacine.bin'},addr={case.entry:#x},force-raw=on"]
-    said, wrong, serial, quiet, ended = Kept(), "", "", 0, []
+    said, wrong, serial, quiet, ended, lost = Kept(), "", "", 0, [], []
     stop, began = 0, time.time()
     with tempfile.TemporaryDirectory() as directory:
         sockets = pathlib.Path(directory)
         more += ["-gdb", f"unix:{sockets / 'g'},server=on,wait=off"]
-        vm = pi_guest(work, sockets, *more) if case.pi else guest(work, sockets, *more, el2=case.el2)
+        vm = pi_guest(work, sockets, *more) if case.pi else guest(work, sockets, *more, el2=case.el2, gic=case.gic)
         try:
             monitor = Monitor(sockets / "q", began + 30)
             monitor.until(rb'\{"QMP": .*?\}\r?\n')
@@ -498,6 +535,7 @@ def boot(name: str, base: bytes, at: dict[str, int], work: pathlib.Path, seconds
                 was = now
             said.add(record, last=True)
             wrong = said.wrong
+            lost = [hex(where) for where, value in case.words if where in case.stay and monitor.memory(where, 8, work / "word") != struct.pack("<Q", value)]
             ended = [m.decode() for m in re.findall(rb'"event": "SHUTDOWN", "data": \{[^}]*"reason": "([a-z-]+)"', monitor.all)]
         except (OSError, ValueError) as e:
             wrong = f"{e}: {(work / 'qemu').read_text(errors='replace')[-300:]}"
@@ -511,7 +549,10 @@ def boot(name: str, base: bytes, at: dict[str, int], work: pathlib.Path, seconds
         bad.append(f"the stop without a console is {stop:#x}, not {case.stop or stops}")
     if ends_as and ended != [ends_as]:
         bad.append(f"the machine's end is {ended or 'none'}, not {ends_as}")
+    if lost:
+        bad.append(f"memory was written to at {', '.join(lost)}")
     lines = text.splitlines()
+    bad += [f"it says {line!r}" for line in lines if line.startswith(tuple(case.never))]
     says = case.says
     if case.pi and not generator:       # what comes before that stop, and it
         went, says = UNSEEDED, ["  random: virtio-rng reseed FAILED: no-device", *(want for want in says if want not in (SPUN, GENERATOR, WATCHDOG) and not want.startswith("  cons:"))]
@@ -563,10 +604,10 @@ def main() -> int:
     logs.mkdir(parents=True, exist_ok=False)
     names = args.only or [n for n, case in CASES.items() if args.pi or not case.pi]
     at = symbols()
-    base = {pi: scanned() if pi else dumped(logs / "base") for pi in {CASES[n].pi for n in names}}
+    base = {gic: dumped(logs / f"base-{gic}", gic) if gic else scanned() for gic in {CASES[n].gic for n in names}}
     failed = 0
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-        for name, (bad, end) in zip(names, pool.map(lambda n: boot(n, base[CASES[n].pi], at, logs / n, args.seconds, args.went, not args.no_generator, args.ends, args.stop), names)):
+        for name, (bad, end) in zip(names, pool.map(lambda n: boot(n, base[CASES[n].gic], at, logs / n, args.seconds, args.went, not args.no_generator, args.ends, args.stop), names)):
             print(f"{'FAIL' if bad else 'ok  '} {name}: {'; '.join(bad) + ' | ' if bad else ''}{end}", flush=True)
             failed += bool(bad)
     print(f"{'FAIL' if failed else 'PASS'}: {len(names) - failed} of {len(names)} boards")

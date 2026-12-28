@@ -83,7 +83,7 @@ enum dtb_reg dtb_node_reg(u32 node, u32 idx, u64 *pa, u64 *size) {
     return node != 77 || idx != 0 || d.unplaced ? DTB_REG_BAD : DTB_REG_OK;
 }
 
-volatile void *kobj_mmio_map_kernel(u64 pa, u64 size) { return d.unmapped || pa != d.at || size != d.size ? NULL : registers; }
+volatile void *kobj_mmio_map_kernel(u64 pa, u64 size) { return d.unmapped || pa != d.at || size != 0x28 ? NULL : registers; }
 
 static void device(void) {
     memset(&d, 0, sizeof(d));

@@ -311,6 +311,10 @@ zone, and a copy through the image's read-only alias took a permission fault.
 half faults then in a time that does not say whether something is mapped there, which would give it the kernel's slide
 ([[inv-i16]]). A Cortex-A72 has no such bit.
 
+**The window that devices are mapped in** has a lock since 2026-12-28 (`g_vmalloc_lock`, a leaf): a claim of a PCI function
+maps registers while the machine runs, and two CPUs that did so at once could be given one place. The boot takes none before the
+MMU is on. `directmap.two_cpus_map_at_once` has two CPUs map in step and looks what is at each address. Nothing is ever given back.
+
 **`mmu_pa_bits`** is the number of physical address bits a translation may
 output: the CPU's implemented size (`ID_AA64MMFR0_EL1.PARange`), capped at the
 40 that `TCR_EL1.IPS` is programmed for (a static assertion ties the cap to

@@ -311,6 +311,10 @@ static inline void mmio_w8(u64 base, u32 off, u8 val) {
     io_write8((volatile void *)(uintptr_t)(base + off), val);
 }
 
+static inline u64 mmio_r64(u64 base, u32 off) {
+    return io_read64((const volatile void *)(uintptr_t)(base + off));
+}
+
 static inline void mmio_w64(u64 base, u32 off, u64 val) {
     io_write64((volatile void *)(uintptr_t)(base + off), val);
 }
@@ -450,6 +454,14 @@ static void dist_init(void) {
 
 static void redist_init_cpu(unsigned cpu_idx) {
     u64 base = cpu_redist_base(cpu_idx);
+
+    // The frames are taken to lie 128 KiB apart in the order of the CPUs. With another distance
+    // or order this one is another CPU's or none, and no interrupt would ever come here.
+    u64 mpidr;
+    __asm__ __volatile__("mrs %0, mpidr_el1" : "=r"(mpidr));
+    const u32 self = (u32)(mpidr & 0xffffffu) | (u32)((mpidr >> 8) & 0xff000000u);
+    if ((u32)(mmio_r64(base, GICR_TYPER) >> 32) != self)
+        extinction("redist_init_cpu: the redistributor at this CPU's place is not its own");
 
     // Wake the redistributor: clear ProcessorSleep, wait for
     // ChildrenAsleep to clear (hardware acknowledges the wake).
@@ -978,6 +990,14 @@ void gic_set_spi_level_triggered(u32 intid) {
     }
     __asm__ __volatile__("dsb sy" ::: "memory");
 }
+
+#ifdef KERNEL_TESTS
+bool gic_spi_is_level(u32 intid) {
+    const u32 reg = GICD_ICFGR(intid / 16);
+    const u32 all = g_version == GIC_VERSION_V2 ? v2_r32(g_dist_base, reg) : mmio_r32(g_dist_base, reg);
+    return (all >> ((intid % 16) * 2) & 3u) == 0;
+}
+#endif
 
 VISIBLE_IF_KERNEL_TESTS
 bool gic_intid_enabled(u32 intid);

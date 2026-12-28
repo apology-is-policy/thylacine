@@ -154,7 +154,7 @@ void test_pci_restart_placement(void) {
 // is masked must survive in PBA; no ISR read is used anywhere in this test.
 #include <thylacine/dma_handle.h>
 #include <thylacine/page.h>
-#include "../../arch/arm64/mmu.h"
+#include <thylacine/mmio_handle.h>
 #include "../../arch/arm64/mmio.h"
 #include "../../arch/arm64/timer.h"
 static bool rng_used(volatile u16 *used, u16 expected) {
@@ -216,7 +216,7 @@ void test_pci_msix_rng(void) {
     u64 offset = (u64)RNG_R16(30) * pci->notify_off_multiplier;
     RNG_CHECK(notify->present && offset <= notify->length && notify->length - offset >= 2,
               "RNG notify offset in capability window");
-    volatile u16 *doorbell = mmu_map_mmio(pci->bars[notify->bar].pa + notify->offset + offset, 2);
+    volatile u16 *doorbell = kobj_mmio_map_kernel(pci->bars[notify->bar].pa + notify->offset + offset, 2);
     RNG_CHECK(doorbell, "RNG notify mapping");
     RNG_W16(28, 1); RNG_W8(20, 15);
     // Descriptor 0: one writable entropy buffer. Queue available/used rings

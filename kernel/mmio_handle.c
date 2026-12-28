@@ -420,11 +420,14 @@ void kobj_mmio_reserve_kernel_ranges(void) {
     reserve_compat("arm,cortex-a15-gic");
 
     // MSI doorbells and ITS command/table configuration remain kernel-owned
-    // even when the PCI host has no route to them or backend setup fails.
-    struct dtb_pci_msi msi;
-    for (u32 i = 0; dtb_msi_controller_n(i, &msi); i++)
-        reserve_kernel_range(msi.pa, (size_t)msi.size,
-                             msi.kind == DTB_MSI_V2M ? "GICv2m" : "GIC ITS");
+    // even when the PCI host has no route to them or backend setup fails, and
+    // where the node lacks what an MSI controller's has to say.
+    reserve_compat("arm,gic-v3-its");
+    reserve_compat("arm,gic-v2m-frame");
+
+    // The BCM2711's block beside the CPUs. The counter that every CPU tells the time by is
+    // divided there.
+    reserve_compat("brcm,bcm2836-l1-intc");
 
     // PL011 UART: kernel diagnostic console. A userspace driver could
     // not legitimately claim this and userspace-driven UART access

@@ -104,7 +104,7 @@ struct virtio_pci_dev {
     u8       subclass;
     u8       prog_if;
     bool     is_modern;       // device_id in [0x1040, 0x107F]
-    void    *cfg;             // KVA of this function's 4 KiB config space
+    volatile void *cfg;       // KVA of this function's 4 KiB config space
 };
 
 // =============================================================================

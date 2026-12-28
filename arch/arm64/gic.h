@@ -149,6 +149,8 @@ bool gic_disable_irq(u32 intid);
 // Read-only query of the ISENABLER bit: true = `intid` is enabled (unmasked).
 // The mirror of enable/disable; used to observe the F-A1 level mask+ack cycle.
 bool gic_intid_enabled(u32 intid);
+// What the distributor has for a shared line: a level, or else an edge.
+bool gic_spi_is_level(u32 intid);
 #endif // KERNEL_TESTS
 
 // Acknowledge the highest-priority pending INTID. On v3 reads ICC_IAR1_EL1

@@ -194,8 +194,8 @@ void mmu_map_ram(struct ram_map *ram);
 // caching the returned kva (typically in a `g_xxx_base` global at the
 // driver layer).
 //
-// Cost: a few PTE writes + dsb_ishst + isb. No TLB flush needed because
-// the new entries were previously invalid (no stale entries to flush).
+// On any CPU, at any time. It asks nothing about the range: kobj_mmio_map_kernel
+// (mmio_handle.h) refuses what lies over memory, and takes registers inside a page.
 void *mmu_map_mmio(paddr_t pa, size_t size);
 
 // W1.5: write `n` bytes from `src` over kernel .text at `dst` (a canonical

@@ -85,6 +85,6 @@ u64 rtc_read_epoch_seconds(void) {
     u64 pa, size;
     if (!dtb_first_enabled("arm,pl031", &g_rtc_node)) return 0;
     if (dtb_node_reg(g_rtc_node, 0, &pa, &size) != DTB_REG_OK || size < PL031_SPAN || (pa & 3u) != 0) return 0;
-    g_rtc = kobj_mmio_map_kernel(pa, size);
+    g_rtc = kobj_mmio_map_kernel(pa, PL031_SPAN);
     return rtc_now_seconds();
 }

@@ -4,8 +4,11 @@
 
 #include <thylacine/types.h>
 
-// Take the chip's interrupt, if the device tree names one: once at boot, with the kernel's
-// other reservations.
+// Keep the chip's interrupt from everybody else, if the device tree names one: once at boot,
+// with the kernel's other reservations and before the MSI frames are looked at.
+void clockwatch_reserve(void);
+
+// Handle it: once, after that.
 void clockwatch_init(void);
 
 // Start the thread: once, after that, when kproc can have threads. Extincts without memory,

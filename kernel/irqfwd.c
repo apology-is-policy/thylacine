@@ -104,8 +104,8 @@ static void intid_release(u32 intid) {
 
 // R9 F142 (P0) close: reserve INTIDs owned by kernel-internal callers
 // that bypass kobj_irq_create + the intid_try_claim guard. The shared lines, whose
-// numbers the device tree has, are reserved where they are attached, with irqfwd_reserve
-// (the console's in boot_main, the clock chip's in clockwatch_init). At v1.0:
+// numbers the device tree has, are reserved with irqfwd_reserve before the MSI frames take
+// theirs (the console's in boot_main, the clock chip's in clockwatch_reserve). At v1.0:
 //   - SGI 0 (IPI_RESCHED): cross-CPU wake; attached at smp_per_cpu_main.
 //   - the virtual timer (timer_intid(), a PPI): the tick; attached at
 //     boot_main via gic_attach directly.
@@ -131,7 +131,7 @@ void irqfwd_init(void) {
 }
 
 bool irqfwd_reserve(u32 intid) {
-    return intid_try_claim(intid) == 0;
+    return !gic_msi_reserved(intid) && intid_try_claim(intid) == 0;
 }
 
 // =============================================================================

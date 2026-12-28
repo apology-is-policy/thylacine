@@ -21,7 +21,7 @@ design:
   - "docs/PORTABILITY.md section 5"
   - "docs/TICKLESS-IDLE.md"
 created: 2026-08-02
-updated: 2026-12-25
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -170,7 +170,8 @@ is the change and never the chip's time, so a clock that somebody set keeps its
 difference. Setting the clock marks anew, so a jump that no look has seen yet,
 which the setter's time has in it, is not added a second time.
 
-**Who looks.** `kernel/clockwatch.c` is one thread of the kernel's own process.
+**Who looks.** `kernel/clockwatch.c` is one thread of the kernel's own process. The chip's line is
+reserved early (`clockwatch_reserve`) and handled later (`clockwatch_init`).
 It sets the chip's alarm a minute ahead and sleeps on the alarm's interrupt or
 61 seconds of the counter. The alarm rings by the chip's time, so it is over the
 moment the machine goes on after a longer stop. The deadline is for the alarm

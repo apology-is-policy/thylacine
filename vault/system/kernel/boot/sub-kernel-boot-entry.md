@@ -306,9 +306,10 @@ register and written to memory only after the clear.
   a compile-time assertion on the C side that names the other copy. The linker
   script's link address and window are compared with C's at the link, by two
   assertions over symbols that `kaslr.c` exports ([[sub-kernel-kaslr]]).
-- `tools/board-boots.py` drives the entry on boards that QEMU's own is not: the image and the
+- `tools/board-boots.py` drives the entry, and the boot up to the first program, on boards that QEMU's own is not: the image and the
   tree in other places, no tree, a tree over the image, memory in two banks with a hole, a console
-  that is off, unknown or missing, an interrupt controller whose frames have no place, CPUs in another
+  that is off, unknown or missing, an interrupt controller whose frames have no place or are another CPU's, messages on the
+  console's line, controllers and slots that the tree puts over memory, CPUs in another
   order, off, or with no way to be started. Two of its
   boards are QEMU's Raspberry Pi 4 with the uConsole's own tree. The clean lines that a board's loader leaves behind are not
   among them: no emulator has a cache.

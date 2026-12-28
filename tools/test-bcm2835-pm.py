@@ -23,9 +23,10 @@ PROGRAM = hostc.ROOT / "tools/host-tests/bcm2835-pm.c"
 ENV = hostc.ROOT / "tools/host-tests/device-env"
 FAULTS = {
     "span": ("size < PM_SPAN || ", ""),
+    "mapped_as_the_tree_says": ("kobj_mmio_map_kernel(pa, PM_SPAN)", "kobj_mmio_map_kernel(pa, size)"),
     "odd": (" || (pa & 3u) != 0", ""),
     "nowhere": ("dtb_node_reg(node, 0, &pa, &size) != DTB_REG_OK", "dtb_node_reg(node, 0, &pa, &size) == DTB_REG_NONE"),
-    "not_there": ("    if (!g_pm) return;\n", "    if (!g_pm) g_pm = kobj_mmio_map_kernel(0xfe100000u, 0x114u);\n"),
+    "not_there": ("    if (!g_pm) return;\n", "    if (!g_pm) g_pm = kobj_mmio_map_kernel(0xfe100000u, 0x28u);\n"),
     "no_password": ("PM_PASSWORD | value", "value"),
     "top_byte": ("io_read32(g_pm + reg) & PM_VALUE", "io_read32(g_pm + reg)"),
     "off_is_reboot": ("reboot ? kept : kept | PM_RSTS_PARTITION", "kept"),

@@ -47,8 +47,8 @@ static struct {
     u32 thieves;                    // looks behind which others take each place, unless a lock is held
     bool beside;                    // another CPU prints, and is there before us each time
     bool peer_has_it;               // the sender's lock, for good
-    // The device: CR or CNTL, IMSC or IER, LCR, the PL011's latches.
-    u32 control, mask, line, raw;
+    // The device: CR or CNTL, IMSC or IER, LCR, the PL011's latches, IBRD or BAUD, FBRD.
+    u32 control, mask, line, raw, divisor, parts;
     u8 tx[16], shifter;
     u32 ntx;
     bool shifting;
@@ -179,6 +179,7 @@ u32 io_read32(const volatile void *address) {
         return state;
     }
     case 0x20: return d.control;
+    case 0x28: return d.divisor;
     } else switch (at) {
     case 0x000: return receive();
     case 0x018: {
@@ -188,6 +189,9 @@ u32 io_read32(const volatile void *address) {
         somebody_takes_the_places();
         return state;
     }
+    case 0x024: return d.divisor;
+    case 0x028: return d.parts;
+    case 0x02c: return d.line;
     case 0x030: return d.control;
     case 0x038: return d.mask;
     case 0x040: return d.raw & d.mask;
@@ -626,6 +630,22 @@ static const char *what_firmware_set_stays(void) {
     return why;
 }
 
+// Its speed and the rest, as they were before we wrote to it: here with the speed's registers
+// open, or off.
+static const char *what_firmware_had(void) {
+    const char *why = NULL;
+    const u32 control = d.control = aux() ? 2 : 0xc200, line = d.line = aux() ? 0x83 : 0x70;
+    d.divisor = aux() ? 541 : 26;
+    d.parts = 3;
+    CHECK(start(), "it was not taken");
+    CHECK(d.control != control || d.line != line, "it is as it was");
+    const struct uart_found *const f = uart_found();
+    CHECK(f->control == control, "another control register is told");
+    CHECK(f->line == line, "another form of a character is told");
+    CHECK(f->divisor == d.divisor && f->parts == (aux() ? 0u : 3u), "another speed is told");
+    return why;
+}
+
 static const char *receives(void) {
     const char *why = NULL;
     started();
@@ -756,6 +776,7 @@ static const struct { const char *name; const char *(*it)(void); int only; } cas
     { "until_the_last_is_out", until_the_last_is_out, BOTH },
     { "another_cpu_is_dying", another_cpu_is_dying, BOTH },
     { "what_firmware_set_stays", what_firmware_set_stays, BOTH },
+    { "what_firmware_had", what_firmware_had, BOTH },
     { "pressed_before", pressed_before, BOTH },
     { "receives", receives, BOTH },
     { "a_break", a_break, BOTH },

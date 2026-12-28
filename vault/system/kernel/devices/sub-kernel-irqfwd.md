@@ -20,7 +20,7 @@ design:
   - "docs/ARCHITECTURE.md section 9.3"
   - "docs/ARCHITECTURE.md section 9.3.1"
 created: 2026-08-02
-updated: 2026-12-25
+updated: 2026-12-28
 ---
 ## A refused INTID says why (2026-12-14, operator votes M84, M91)
 
@@ -107,9 +107,10 @@ syscall layer independently refuses everything below the shared-interrupt range,
 which covers two of the three; the reservation is the defence that does not
 depend on that second gate remaining in place. A line that only the device tree
 names, the clock chip's alarm ([[sub-kernel-timer]]) or the console's
-([[sub-kernel-uart]]), is reserved when its user
-starts (`irqfwd_reserve`): before the first process, and the caller must not
-attach if the answer is false.
+([[sub-kernel-uart]]), is reserved (`irqfwd_reserve`) before the MSI frames take theirs
+([[sub-kernel-boot-sequence]]), and a line that a frame has is refused; the caller must not
+attach if the answer is false. `irqfwd.line_as_the_tree_says` reads back from the distributor
+that a driver's line, and each of these two, is the level or the edge that the device tree names.
 
 Claims are bounded against the count of interrupt lines the *implementation*
 reports at bring-up, not the architectural maximum, because register writes past
