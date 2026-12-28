@@ -1,0 +1,82 @@
+// QEMU 11.1's `virt` with GICv3, cut down to what the kernel asks (from its dumpdtb).
+// Root cells 2/2, one bank, every register at the root, PSCI, a PL011 for a console.
+/dts-v1/;
+
+/ {
+	#address-cells = <2>;
+	#size-cells = <2>;
+	compatible = "linux,dummy-virt";
+	interrupt-parent = <1>;
+
+	psci {
+		compatible = "arm,psci-1.0", "arm,psci-0.2", "arm,psci";
+		method = "hvc";
+	};
+	memory@40000000 {
+		reg = <0x0 0x40000000 0x0 0x80000000>;
+		device_type = "memory";
+	};
+	virtio_mmio@a000000 {
+		reg = <0x0 0xa000000 0x0 0x200>;
+		compatible = "virtio,mmio";
+	};
+	virtio_mmio@a000200 {
+		reg = <0x0 0xa000200 0x0 0x200>;
+		compatible = "virtio,mmio";
+	};
+	pcie@10000000 {
+		compatible = "pci-host-ecam-generic";
+		reg = <0x40 0x10000000 0x0 0x10000000>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+		#interrupt-cells = <1>;
+		ranges = <0x1000000 0x0 0x0 0x0 0x3eff0000 0x0 0x10000>,
+			 <0x2000000 0x0 0x10000000 0x0 0x10000000 0x0 0x2eff0000>,
+			 <0x3000000 0x80 0x0 0x80 0x0 0x80 0x0>;
+	};
+	pl031@9010000 {
+		compatible = "arm,pl031", "arm,primecell";
+		reg = <0x0 0x9010000 0x0 0x1000>;
+	};
+	pl011@9000000 {
+		reg = <0x0 0x9000000 0x0 0x1000>;
+		compatible = "arm,pl011", "arm,primecell";
+	};
+	intc@8000000 {
+		reg = <0x0 0x8000000 0x0 0x10000>, <0x0 0x80a0000 0x0 0xf60000>;
+		compatible = "arm,gic-v3";
+		ranges;
+		#address-cells = <2>;
+		#size-cells = <2>;
+		interrupt-controller;
+		phandle = <1>;
+		#interrupt-cells = <3>;
+		its@8080000 {
+			reg = <0x0 0x8080000 0x0 0x20000>;
+			#msi-cells = <1>;
+			msi-controller;
+			compatible = "arm,gic-v3-its";
+		};
+	};
+	cpus {
+		#size-cells = <0>;
+		#address-cells = <1>;
+		cpu@0 {
+			reg = <0>;
+			enable-method = "psci";
+			compatible = "arm,cortex-a57";
+			device_type = "cpu";
+		};
+		cpu@1 {
+			reg = <1>;
+			enable-method = "psci";
+			compatible = "arm,cortex-a57";
+			device_type = "cpu";
+		};
+	};
+	chosen {
+		stdout-path = "/pl011@9000000";
+		linux,initrd-start = <0x0 0x48000000>;
+		linux,initrd-end = <0x0 0x49000000>;
+	};
+};

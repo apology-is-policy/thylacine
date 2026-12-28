@@ -1,0 +1,744 @@
+#!/usr/bin/env python3
+"""What the kernel learns from a board's device tree, against what the tree says.
+
+lib/dtb.c checks a tree once and is then the one place that turns a `reg` into an
+address: banks of memory, what firmware keeps, and every device's registers, through
+the bus widths and the `ranges` of all parents. Three things are asked of it:
+
+  - the boards in tools/host-tests/dtb give the values written down here by hand;
+  - for these and for random trees it gives what a model gives. The model cuts a
+    tuple where any window begins or ends and asks who holds each piece, on Python's
+    whole numbers; it shares no formula with the kernel;
+  - a tree with a lie in it is refused, for the reason that is meant.
+
+Needs clang ($CC, or $LLVM_PREFIX's). The code runs under the address and undefined-
+behaviour sanitizers. --mutants plants faults in a copy of lib/dtb.c; each must be
+seen. It also needs dtc, which must say the same of every sound tree as tools/fdt.py.
+"""
+from __future__ import annotations
+
+import collections
+import pathlib
+import random
+import struct
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import fdt  # noqa: E402
+import hostc  # noqa: E402
+
+SRC = hostc.ROOT / "lib/dtb.c"
+PROGRAM = hostc.ROOT / "tools/host-tests/board-tree.c"
+BOARDS = hostc.ROOT / "tools/host-tests/dtb"
+TOP = (1 << 64) - 1
+KINDS = ["arm,pl011", "brcm,bcm2835-aux-uart", "arm,gic-400", "arm,cortex-a15-gic", "arm,gic-v3", "arm,gic-v3-its",
+         "arm,pl031", "pci-host-ecam-generic", "virtio,mmio", "brcm,bcm2711-rng200", "brcm,bcm2711-emmc2",
+         "brcm,bcm2835-usb", "brcm,bcm2711-dsi1", "brcm,bcm2711-genet-v5", "brcm,2711-v3d", "k,a", "k,b", "k,c"]
+
+# By hand, from the boards' manuals and their Linux: the lines that name an address.
+UCONSOLE = """
+bank 0+3b400000
+bank 40000000+bc000000
+hold 0+1000
+keep linux,cma reusable 0
+keep nvram@0 nomap 1 3ef750a0+1b4
+keep nvram@1 nomap 1 3ef74e60+200
+kind arm,pl011 fe201000+200
+each arm,pl011 fe201000+200
+kind brcm,bcm2835-aux-uart fe215040+40
+kind arm,gic-400 ff841000+1000 ff842000+2000 ff844000+2000 ff846000+2000
+each arm,gic-400 ff841000+1000
+kind brcm,bcm2711-rng200 fe104000+28
+kind brcm,bcm2711-emmc2 fe340000+100
+kind brcm,bcm2835-usb fe980000+10000 fe00b200+200
+kind brcm,bcm2711-dsi1 fe700000+8c
+kind brcm,bcm2711-genet-v5 fd580000+10000
+kind brcm,2711-v3d fec00000+4000 fec04000+4000
+node serial@7e201400 off 1 fe201400+200
+node serial@7e201600 off 1 fe201600+200
+node local_intc@40000000 on 1 ff800000+100
+node mailbox@7e00b880 on 1 fe00b880+40
+node cpu@0 on 0
+initrd 8000000-8400000
+"""
+VIRT = """
+bank 40000000+80000000
+kind arm,pl011 9000000+1000
+kind arm,pl031 9010000+1000
+kind pci-host-ecam-generic 4010000000+10000000
+kind virtio,mmio a000000+200
+each virtio,mmio a000000+200 a000200+200
+node cpu@0 on 0
+initrd 48000000-49000000
+"""
+GICV3 = """
+kind arm,gic-v3 8000000+10000 80a0000+f60000
+kind arm,gic-v3-its 8080000+20000
+"""
+GICV2 = "kind arm,cortex-a15-gic 8000000+10000 8010000+10000"
+GICV2_EL2 = GICV2 + " 8030000+10000 8040000+10000"
+
+
+def boards() -> dict[str, tuple[bytes, str]]:
+    """Each: a blob and lines that the reader has to give for it."""
+    cm4, virt = ((BOARDS / f"{name}.dts").read_text() for name in ("uconsole-cm4", "qemu-virt"))
+
+    def blob(text: str, *swaps: tuple[str, str]) -> bytes:
+        for old, new in swaps:
+            if text.count(old) != 1:
+                sys.exit(f"FAIL: the fixture does not hold {old!r} once")
+            text = text.replace(old, new)
+        return fdt.encode(*fdt.parse(text))
+    frames = "reg = <0x0 0x8000000 0x0 0x10000>, <0x0 0x80a0000 0x0 0xf60000>;"
+    two = "<0x0 0x8000000 0x0 0x10000>, <0x0 0x8010000 0x0 0x10000>"
+    v2 = ('"arm,gic-v3"', '"arm,cortex-a15-gic"')
+    window = "ranges = <0x7e000000 0x0 0xfe000000 0x01800000>,"
+    pl011 = ('reg = <0x7e201000 0x200>;', 'reg = <0x7e201f00 0x200>;')
+    okay = 'reg = <0x0 0x3ef750a0 0x1b4>;\n\t\t\tno-map;\n\t\t\tstatus = "okay";'
+    pair = "linux,initrd-start = <0x08000000>;\n\t\tlinux,initrd-end = <0x08400000>;"
+
+    def files(text: str) -> bytes:
+        return blob(cm4, (pair, text))
+    secure = '\tsecram@e000000 { device_type = "memory"; status = "disabled"; secure-status = "okay"; reg = <0x0 0xe000000 0x0 0x1000000>; };\n'
+    return {
+        "uconsole-cm4": (blob(cm4), UCONSOLE),
+        # gpu_mem=128 instead of 76: the low bank ends where firmware says.
+        "uconsole-cm4-gpu128": (blob(cm4, ("0x3b400000>,", "0x38000000>,")), "bank 0+38000000\nbank 40000000+bc000000"),
+        "uconsole-cm4-empty-bank": (blob(cm4, ("reg = <0x0 0x00000000 0x3b400000>,", "reg = <0 0 0>, <0x0 0x00000000 0x3b400000>,")),
+                                    "bank 0+3b400000\nbank 40000000+bc000000"),
+        "uconsole-cm4-memory-cell-too-many": (blob(cm4, ("0xbc000000>;", "0xbc000000 0>;")), "bank bad"),
+        "uconsole-cm4-soc-off": (blob(cm4, ("soc {\n", 'soc {\n status = "disabled";\n')), "bank 0+3b400000\nnode serial@7e201000 off 1 fe201000+200"),
+        # Firmware keeps it whatever is said of it, unless that is "disabled".
+        "kept-twice-okay": (blob(cm4, (okay, okay + ' status = "okay";')), "keep nvram@0 nomap 1 3ef750a0+1b4\nnode nvram@0 other 1 3ef750a0+1b4"),
+        "kept-reserved": (blob(cm4, (okay, okay.replace("okay", "reserved"))), "keep nvram@0 nomap 1 3ef750a0+1b4\nnode nvram@0 other 1 3ef750a0+1b4"),
+        "kept-twice-disabled": (blob(cm4, (okay, okay.replace("okay", "disabled") + ' status = "disabled";')), "keep nvram@0 nomap 1 3ef750a0+1b4\nnode nvram@0 other 1 3ef750a0+1b4"),
+        "kept-disabled-and-more": (blob(cm4, (okay, okay.replace('"okay"', '"disabled", "not"'))), "keep nvram@0 nomap 1 3ef750a0+1b4\nnode nvram@0 other 1 3ef750a0+1b4"),
+        "not-kept": (blob(cm4, (okay, okay.replace("okay", "disabled"))), "keep nvram@1 nomap 1 3ef74e60+200\nnode nvram@0 off 1 3ef750a0+1b4"),
+        "files-at-64-bits": (files("linux,initrd-start = <0 0x08000000>; linux,initrd-end = <0x1 0x0>;"), "initrd 8000000-100000000"),
+        "files-of-nothing": (files("linux,initrd-start = <0>; linux,initrd-end = <0>;"), ""),
+        "files-without-an-end": (files("linux,initrd-start = <0x08000000>;"), "initrd bad"),
+        "files-without-a-start": (files("linux,initrd-end = <0x08400000>;"), "initrd bad"),
+        "files-of-three-cells": (files("linux,initrd-start = <0 0x08000000 0>; linux,initrd-end = <0x08400000>;"), "initrd bad"),
+        "files-end-first": (files("linux,initrd-start = <0x08400000>; linux,initrd-end = <0x08000000>;"), "initrd bad"),
+        "files-in-two-nodes": (files("linux,initrd-start = <0x08000000>; }; chosen { linux,initrd-end = <0x08400000>;"), "initrd bad"),
+        "files-twice": (files(pair + " }; chosen { " + pair), "initrd bad"),
+        # The secure world's RAM, as QEMU shows it with secure=on.
+        "qemu-virt-secure": (blob(virt, ("\tpl031@9010000 {", secure + "\tpl031@9010000 {")), VIRT.replace("bank ", "away e000000+1000000\nbank ")),
+        "qemu-virt": (blob(virt), VIRT + GICV3),
+        "qemu-virt-gicv2": (blob(virt, v2, (frames, f"reg = {two};")), VIRT + GICV2),
+        "qemu-virt-gicv2-el2": (blob(virt, v2, (frames, f"reg = {two}, <0x0 0x8030000 0x0 0x10000>, <0x0 0x8040000 0x0 0x10000>;")), VIRT + GICV2_EL2),
+        # One tuple, and a window that starts inside it: two answers for some of its bytes.
+        "half-hit-behind": (blob(cm4, pl011, (window, window + " <0x7e202000 0x0 0xfd000000 0x1000>,")), "node serial@7e201000 on 1 bad"),
+        "half-hit-before": (blob(cm4, pl011, (window, "ranges = <0x7e202000 0x0 0xfd000000 0x1000>, <0x7e000000 0x0 0xfe000000 0x01800000>,")), "node serial@7e201000 on 1 bad"),
+        # A bus behind a PCI host has the three cells of PCI's addresses to translate into.
+        "behind-pci": (blob(virt, ("\tpl031@9010000 {", """\tpcie@20000000 {
+		#address-cells = <3>;
+		#size-cells = <2>;
+		ranges = <0x0 0x0 0x20000000 0x0 0x20000000 0x0 0x10000000>;
+		isa@0 {
+			#address-cells = <2>;
+			#size-cells = <2>;
+			ranges = <0x0 0x0 0x0 0x0 0x20000000 0x0 0x10000>;
+			rtc@70 { reg = <0x0 0x70 0x0 0x2>; };
+		};
+	};
+	pl031@9010000 {""")), "node isa@0 on 0\nnode rtc@70 on 1 bad"),
+        "no-ranges": (blob(cm4, ("scb {", "gone {"), ("ranges = <0x0 0x7c000000 0x0 0xfc000000 0x0 0x03800000>,\n\t\t\t <0x6 0x00000000 0x6 0x00000000 0x0 0x40000000>;", "")), "node ethernet@7d580000 on 1 bad"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# The model.
+# ---------------------------------------------------------------------------
+
+class Bad(Exception):
+    """The tree contradicts itself here."""
+
+
+class Node:
+    def __init__(self, name: str, parent: "Node | None"):
+        self.name, self.parent = name, parent
+        self.props: list[tuple[str, bytes]] = []
+        self.kids: list[Node] = []
+
+    def prop(self, name: str) -> bytes | None:
+        found = [value for key, value in self.props if key == name]
+        if len(found) > 1:
+            raise Bad
+        return found[0] if found else None
+
+    def has(self, name: str) -> bool:
+        return any(key == name for key, _ in self.props)
+
+    def width(self, name: str, default: int) -> int:
+        value = self.prop(name)
+        if value is None:
+            return default
+        if len(value) != 4:
+            raise Bad
+        return int.from_bytes(value, "big")
+
+    def widths(self) -> tuple[int, int]:
+        return self.width("#address-cells", 2), self.width("#size-cells", 1)
+
+    def state(self) -> str:
+        words, node = [], self
+        while node:
+            words.append([value for key, value in node.props if key == "status"])
+            node = node.parent
+        if [b"disabled\0"] in words:
+            return "off"
+        return "on" if all(w in ([], [b"ok\0"], [b"okay\0"]) for w in words) else "other"
+
+    def on(self) -> bool:
+        return self.state() == "on"
+
+    def kinds(self) -> list[str]:
+        try:
+            return [s.decode() for s in (self.prop("compatible") or b"").split(b"\0")[:-1]]
+        except Bad:
+            return []
+
+
+def numbers(data: bytes, *widths: int) -> list[tuple[int, ...]]:
+    """`data` as rows of numbers, each so many cells wide."""
+    row, out = 4 * sum(widths), []
+    if len(data) % row:
+        raise Bad
+    for at in range(0, len(data), row):
+        values = []
+        for width in widths:
+            values.append(int.from_bytes(data[at:at + 4 * width], "big"))
+            at += 4 * width
+        out.append(tuple(values))
+    return out
+
+
+def tree_of(tokens: list[tuple]) -> Node:
+    node = root = None
+    for kind, *rest in tokens:
+        if kind == "node":
+            new = Node(rest[0], node)
+            if node:
+                node.kids.append(new)
+            node, root = new, root or new
+        elif kind == "prop":
+            node.props.append((rest[0], rest[1]))
+        elif kind == "end":
+            node = node.parent
+    return root
+
+
+def up(bus: Node, start: int, size: int) -> int:
+    """Where the CPU sees the bytes [start, start + size) of `bus`."""
+    if bus.parent is None:
+        return start
+    here, there = bus.widths(), bus.parent.widths()
+    ranges = bus.prop("ranges")
+    if ranges is None or not set(there) <= {1, 2}:
+        raise Bad
+    if ranges == b"":
+        if here != there:
+            raise Bad
+        return up(bus.parent, start, size)
+    windows = [w for w in numbers(ranges, here[0], there[0], here[1]) if w[2]]
+    if any(max(child, parent) + span > TOP for child, parent, span in windows):
+        raise Bad
+    edges = {start} | {e for c, _, span in windows for e in (c, c + span) if start < e < start + size}
+    owners = [[w for w in windows if w[0] <= e < w[0] + w[2]] for e in sorted(edges)]
+    if any(len(o) != 1 or o[0] is not owners[0][0] for o in owners):
+        raise Bad
+    child, parent, _ = owners[0][0]
+    return up(bus.parent, parent + (start - child), size)
+
+
+def registers(node: Node) -> list | None:
+    """Each tuple: (address, size), "none" or "bad". None when `reg` itself is malformed."""
+    if node.parent is None or not node.has("reg"):
+        return []
+    try:
+        reg, widths = node.prop("reg"), node.parent.widths()
+        if not set(widths) <= {1, 2}:
+            return []
+        rows, out = numbers(reg, *widths), []
+    except Bad:
+        return None
+    for start, size in rows:
+        try:
+            if start + size > TOP:
+                raise Bad
+            out.append((up(node.parent, start, size), size) if size else "none")
+        except Bad:
+            out.append("bad")
+    return out
+
+
+def model(tokens: list[tuple], reserve: list[tuple[int, int]]) -> tuple[str, list[tuple[int, str]]]:
+    """What tools/host-tests/board-tree.c must print, and for each tuple its depth and answer."""
+    root, lines, seen = tree_of(tokens), ["health 0"], []
+
+    def text(r) -> str:
+        return r if isinstance(r, str) else f"{r[0]:x}+{r[1]:x}"
+
+    def regs(node: Node) -> str:
+        r = registers(node)
+        return " -1" if r is None else " ".join(["", str(len(r)), *map(text, r)])
+    banks: list = []
+    for node in root.kids:
+        if node.props.count(("device_type", b"memory\0")) != 1 and sum(k == "device_type" for k, _ in node.props) < 2:
+            continue
+        if sum(k == "device_type" for k, _ in node.props) > 1:
+            banks.append("bad")
+        else:
+            r = registers(node)
+            banks += ["bad"] if r is None else [b if b == "bad" else (*b, node.on()) for b in r if b != "none"]
+    if "bad" in banks:
+        banks = banks[:banks.index("bad") + 1]
+    lines += ["bank bad" if b == "bad" else f"{'bank' if b[2] else 'away'} {text(b)}" for b in banks]
+    for start, size in reserve:
+        if size:
+            lines.append(f"hold {start:x}+{size:x}" if start + size <= TOP else "hold bad")
+            if start + size > TOP:
+                break
+    for top in root.kids:
+        for node in top.kids if top.name == "reserved-memory" else ():
+            if node.state() != "off":
+                lines.append(f"keep {node.name}" + " nomap" * node.has("no-map") + " reusable" * node.has("reusable") + regs(node))
+    todo, order = [root], []
+    while todo:
+        node = todo.pop()
+        order.append(node)
+        todo += reversed(node.kids)
+        lines.append(f"node {node.name or '/'} {node.state()}{regs(node)}")
+        depth, bus = 0, node.parent
+        while bus and bus.parent:
+            depth, bus = depth + 1, bus.parent
+        seen += [(depth, r if isinstance(r, str) else "ok") for r in registers(node) or ()]
+    for kind in KINDS:
+        those = [n for n in order if n.on() and kind in n.kinds()]
+        if not those:
+            continue
+        first = registers(those[0]) or []
+        good = next((i for i, r in enumerate(first) if isinstance(r, str)), len(first))
+        lines.append(" ".join(["kind", kind, *map(text, first[:good])]))
+        heads = [(registers(n) or ["none"])[0] for n in those]
+        lines.append(" ".join(["each", kind, *(text(h) for h in heads if not isinstance(h, str))]))
+    ends = [(id(n), k, v) for n in root.kids if n.name == "chosen" for k, v in n.props if k.startswith("linux,initrd-")]
+    if ends:
+        value = {k: int.from_bytes(v, "big") for _, k, v in ends}
+        first, last = value.get("linux,initrd-start", 0), value.get("linux,initrd-end", 0)
+        whole = len(ends) == 2 == len(value) and ends[0][0] == ends[1][0] and all(len(v) in (4, 8) for *_, v in ends)
+        if not whole or first > last:
+            lines.append("initrd bad")
+        elif first < last:
+            lines.append(f"initrd {first:x}-{last:x}")
+    return "\n".join(lines) + "\n", seen
+
+
+# ---------------------------------------------------------------------------
+# Random trees: buses in buses, windows that touch, meet and miss, on a grid so small
+# that they do.
+# ---------------------------------------------------------------------------
+
+def cells(value: int, width: int) -> bytes:
+    return (value % (1 << 32 * width)).to_bytes(4 * width, "big")
+
+
+class Random:
+    def __init__(self, seed: int):
+        self.r = random.Random(seed)
+        self.tokens: list[tuple] = []
+        self.count = 0
+
+    def often(self, share: float) -> bool:
+        return self.r.random() < share
+
+    def put(self, *token) -> None:
+        self.tokens.append(token)
+        while self.often(0.1):
+            self.tokens.append(("nop",))
+
+    def somewhere(self, width: int) -> int:
+        bases = [0, 0x100, 0x7e000000, 0xffffffc0] + ([1 << 32, 0x40_0000_0000, TOP - 0x7f] if width == 2 else [])
+        return self.r.choice(bases) + 4 * self.r.randrange(16)
+
+    def extent(self, areas: list[tuple[int, int]], width: int) -> tuple[int, int]:
+        """A place and a size: mostly inside an area, now and then across its edge."""
+        if not areas or self.often(0.04):
+            return self.somewhere(width), self.r.choice([0, 4, 8, 16, 64])
+        start, span = self.r.choice(areas)
+        if self.often(0.1):
+            return max(0, start + 4 * self.r.randrange(-3, span // 4 + 3)), 4 * self.r.randrange(1, 6)
+        size = 4 * self.r.randrange(1, max(2, span // 4 + 1))
+        return start + 4 * self.r.randrange(0, max(1, (span - size) // 4 + 1)), 0 if self.often(0.04) else size
+
+    def begin(self, name: str, props: list[tuple[str, bytes]]) -> None:
+        self.count += 1
+        self.put("node", f"{name}@{self.count:x}" if name else "")
+        if self.often(0.2):
+            status = self.r.choices([b"okay\0", b"ok\0", b"disabled\0", b"fail\0", b"okay", b""], [6, 3, 3, 1, 1, 1])[0]
+            props = props + [("status", status)]
+        if props and self.often(0.03):
+            props = props + [self.r.choice(props)]
+        self.r.shuffle(props)
+        for key, value in props:
+            self.put("prop", key, value)
+
+    def reg(self, areas, ac: int, sc: int) -> list[tuple[str, bytes]]:
+        rows = [self.extent(areas, ac) for _ in range(self.r.choice([0, 1, 1, 1, 2, 3]))]
+        value = b"".join(cells(a, ac) + cells(n, sc) for a, n in rows)
+        if self.often(0.03):
+            value += bytes(4)
+        return [("reg", value)] if rows or self.often(0.3) else []
+
+    def device(self, areas, ac: int, sc: int, name="dev", more=()) -> None:
+        props = self.reg(areas, ac, sc) + list(more)
+        if self.often(0.4):
+            kinds = "\0".join(self.r.sample(["k,a", "k,b", "k,c", "k,ab", "k"], self.r.randrange(1, 4)))
+            props.append(("compatible", kinds.encode() + (b"" if self.often(0.05) else b"\0")))
+        self.begin(name, props)
+        self.put("end")
+
+    def bus(self, areas, pac: int, psc: int, depth: int) -> None:
+        r = self.r
+        ac, sc = (pac, psc) if self.often(0.35) else (r.choice([1, 2]), r.choice([1, 2]))
+        odd = self.often(0.06)
+        if odd:
+            ac, sc = r.choice([(3, 2), (0, 1), (1, 0), (2, 3)])
+        props = [("#address-cells", cells(ac, 1)), ("#size-cells", cells(sc, 1))]
+        if (ac, sc) == (2, 1) and self.often(0.5):
+            props = []
+        if props and self.often(0.03):
+            props[0] = (props[0][0], cells(ac, 2))
+        inner: list[tuple[int, int]] = []
+        how = r.choices(["table", "same", "none"], [80, 14, 6])[0]
+        if how == "same":
+            props.append(("ranges", b""))
+            inner = areas if (ac, sc) == (pac, psc) else [(self.somewhere(max(1, min(ac, 2))), 64)]
+        elif how == "table" and not odd:
+            at, table = self.somewhere(ac), b""
+            for _ in range(r.randrange(1, 5)):
+                there, span = self.extent(areas, pac)
+                span = max(span, 8) if self.often(0.9) else 0
+                if self.often(0.12):
+                    at = self.somewhere(ac)
+                elif self.often(0.08):
+                    at -= 4
+                at = max(0, at)
+                table += cells(at, ac) + cells(there, pac) + cells(span, sc)
+                if span and any(a <= there and there + span <= a + n for a, n in areas):
+                    inner.append((at, span))
+                at += span + 4 * r.randrange(0, 3)
+            props.append(("ranges", table + (bytes(4) if self.often(0.03) else b"")))
+        self.begin("bus", props)
+        # Below a bus that the CPU cannot reach there is nothing more to learn.
+        for _ in range(r.randrange(2, 7) if inner else 1):
+            if inner and depth < 7 and self.often(0.35):
+                self.bus(inner, ac, sc, depth + 1)
+            else:
+                self.device(inner, ac if ac < 3 else 1, sc if sc < 3 else 1)
+        self.put("end")
+
+    def tree(self) -> tuple[bytes, list[tuple], list[tuple[int, int]]]:
+        r = self.r
+        ac, sc = r.choice([1, 2]), r.choice([1, 2])
+        areas = [(self.somewhere(ac), 4 * r.randrange(4, 64)) for _ in range(6)]
+        self.tokens = [("node", "")]
+        for key, value in [("#address-cells", cells(ac, 1)), ("#size-cells", cells(sc, 1))]:
+            self.put("prop", key, value)
+        chosen = False
+        for _ in range(12):
+            what = r.choices(["bus", "dev", "memory", "reserved", "chosen"], [6, 2, 2, 1, 1])[0]
+            if what == "bus":
+                self.bus(areas, ac, sc, 1)
+            elif what == "dev":
+                self.device(areas, ac, sc)
+            elif what == "memory":
+                kind = r.choices([b"memory\0", b"memory", b"memoryx\0", b"cpu\0"], [12, 1, 1, 1])[0]
+                self.device(areas, ac, sc, "memory", [("device_type", kind)])
+            elif what == "chosen":
+                self.put("node", "chosen")
+                for key in ("linux,initrd-start", "linux,initrd-end") if not chosen or self.often(0.2) else ():
+                    for _ in range(r.choices([0, 1, 2], [1, 20, 1])[0]):
+                        self.put("prop", key, cells(4 * r.randrange(8) + 16 * key.endswith("end"), r.choices([1, 2, 3], [9, 9, 1])[0]))
+                chosen = True
+                self.put("end")
+            else:
+                self.put("node", "reserved-memory")
+                status = [("status", r.choice([b"okay\0", b"disabled\0", b"reserved\0"]))] if self.often(0.2) else []
+                for key, value in [("#address-cells", cells(ac, 1)), ("#size-cells", cells(sc, 1)), ("ranges", b"")] + status:
+                    self.put("prop", key, value)
+                for _ in range(r.randrange(0, 4)):
+                    self.device(areas, ac, sc, "held", [(k, b"") for k in ("no-map", "reusable") if self.often(0.4)])
+                self.put("end")
+        if ac == 2:                                      # its end wraps to 0
+            memory = [("device_type", b"memory\0")] if self.often(0.5) else []
+            self.begin("top", [("reg", cells(TOP - 7, ac) + cells(8, sc))] + memory)
+            self.put("end")
+            self.device(areas, ac, sc, "memory", [("device_type", b"memory\0")])
+        self.tokens += [("end",), ("stop",)]
+        reserve = [(self.somewhere(2), r.choice([0x1000, 0x80])) for _ in range(r.randrange(4))]
+        blob = fdt.encode(self.tokens, reserve, strings_first=self.often(0.3), gap=8 * r.randrange(3))
+        return blob, [t for t in self.tokens if t != ("nop",)], reserve
+
+
+# ---------------------------------------------------------------------------
+# Trees that dtb_init has to refuse, each with its reason (enum dtb_health).
+# ---------------------------------------------------------------------------
+
+NOT_A_TREE, VERSION, BLOCKS, RESERVES, STRUCTURE = 3, 4, 5, 6, 7
+SMALL = """/dts-v1/;
+/ { #address-cells = <2>; #size-cells = <2>; model = "m";
+ chosen { stdout-path = "/uart"; seed = [5e ed ca fe 5e ed f0 0d]; };
+ memory@40000000 { device_type = "memory"; reg = <0 0x40000000 0 0x80000000>; };
+};"""
+
+
+def refused() -> dict[str, tuple[int, bytes]]:
+    tokens, _ = fdt.parse(SMALL)
+    blob = fdt.encode(tokens)
+    tree, names, table = struct.unpack(">3I", blob[8:20])
+    nnames, size = struct.unpack(">2I", blob[32:40])
+    value = blob.index(bytes.fromhex("5eedcafe5eedf00d")) - 12
+    memory, chosen = blob.index(b"memory@40000000\0"), blob.index(b"chosen\0")
+    model_ = blob.index(b"m\0\0\0") - 12       # two bytes, and two of padding
+    end = tree + size - 4
+    assert blob[end - 4:end + 4] == struct.pack(">2I", 2, 9), "the last node's end, then the tree's"
+    assert table == 40 and tree == 56, "the reserve table is its end entry alone, the tree follows"
+
+    def put(*pairs, of=blob) -> bytes:
+        out = bytearray(of)
+        for where, word in zip(pairs[::2], pairs[1::2]):
+            out[where:where + 4] = struct.pack(">I", word)
+        return bytes(out)
+
+    def other(*lists, **layout) -> bytes:
+        return fdt.encode([token for some in lists for token in some], **layout)
+    nops, stop, late = [("nop",)] * 4, tokens[-1:], [("prop", "seed", bytes(8))]
+
+    def deep(n: int) -> list[tuple]:
+        return [("node", "" if i == 0 else f"n{i}") for i in range(n)] + [("end",)] * n + stop
+    nul = [("prop", "zeros", bytes(64))]
+    gaps = other(tokens, gap=40)        # the strings block may begin in the zeros before it
+    far = struct.unpack(">I", gaps[12:16])[0]
+    return {
+        "magic": (NOT_A_TREE, put(0, 0xd00dfeee)),
+        "version_16": (VERSION, put(20, 16)),
+        "wants_an_18_reader": (VERSION, put(20, 18, 24, 18)),
+        "too_long": (BLOCKS, put(4, (2 << 20) + 8)),
+        "shorter_than_its_header": (BLOCKS, put(4, 36)),
+        "struct_past_end": (BLOCKS, put(36, len(blob))),
+        "struct_starts_past_end": (BLOCKS, put(8, len(blob) + 64)),
+        "struct_in_the_header": (BLOCKS, put(8, 36, 36, 20)),
+        "strings_past_end": (BLOCKS, put(32, len(blob))),
+        "strings_in_the_header": (BLOCKS, put(12, 0, 32, 40)),
+        "strings_over_struct": (BLOCKS, put(12, tree + 8, 32, nnames + names - tree - 8)),
+        "struct_not_aligned": (BLOCKS, put(8, tree + 2, 36, size - 4)),
+        "struct_size_not_aligned": (BLOCKS, put(36, model_ + 14 - tree)),
+        "table_in_the_header": (RESERVES, put(16, 24)),
+        "table_not_aligned": (RESERVES, put(16, 44, of=other(tokens, gap=24))),
+        "table_past_end": (RESERVES, put(16, (len(blob) + 15) & ~7)),
+        # Its end entry is taken away, and there are zeros in the block that follows.
+        "table_ends_in_the_tree": (RESERVES, put(40, 1, of=other(tokens[:1], nul, tokens[1:]))),
+        "table_ends_in_the_strings": (RESERVES, put(12, far - 24, 32, nnames + 24, 16, (far - 17) & ~7, of=gaps)),
+        "table_ends_behind_all": (RESERVES, put(40, 1, of=other(tokens, pad=64))),
+        "table_never_ends": (RESERVES, put(40, 1)),
+        "no_root": (STRUCTURE, other(nops, stop)),
+        "nothing": (STRUCTURE, other(stop)),
+        "empty_block": (STRUCTURE, put(36, 0)),
+        "root_behind_nops": (STRUCTURE, other(nops, tokens)),
+        "second_root": (STRUCTURE, other(tokens[:-1], tokens)),
+        "property_before_the_root": (STRUCTURE, other(late, tokens)),
+        "property_alone": (STRUCTURE, other(late, stop)),
+        "property_behind_the_root": (STRUCTURE, other(tokens[:-1], late, stop)),
+        "property_behind_a_child": (STRUCTURE, other(tokens[:-2], late, tokens[-2:])),
+        "property_behind_the_end": (STRUCTURE, other(tokens, late)),
+        "word_behind_the_end": (STRUCTURE, other(tokens, [("word", 0)])),
+        "second_end": (STRUCTURE, other(tokens, stop)),
+        "seventeen_deep": (STRUCTURE, other(deep(17))),
+        "no_end": (STRUCTURE, put(end, 4)),
+        "end_in_a_node": (STRUCTURE, put(end - 4, 4)),
+        "ends_at_once": (STRUCTURE, put(tree, 9)),
+        "closed_twice": (STRUCTURE, other(tokens[:-1], tokens[-2:])),
+        "start_of_a_node_gone": (STRUCTURE, put(*(x for i in range(5) for x in (memory - 4 + 4 * i, 4)))),
+        "unknown_token": (STRUCTURE, other(tokens[:2], [("word", 7)], tokens[2:])),
+        "unknown_token_for_an_end": (STRUCTURE, put(end - 4, 7)),
+        # The structure block is the blob's last, so that a step too far leaves the blob.
+        "blob_ends_in_node_name": (STRUCTURE, other(tokens[:1], [("word", 1), ("word", 0x61626364)], strings_first=True)),
+        "blob_ends_in_property": (STRUCTURE, other(tokens[:1], [("word", 3)], strings_first=True)),
+        "block_ends_in_node_name": (STRUCTURE, put(36, chosen + 4 - tree)),
+        "block_ends_in_property": (STRUCTURE, put(36, value + 8 - tree)),
+        "block_ends_in_value": (STRUCTURE, put(36, value + 16 - tree)),
+        "value_past_end": (STRUCTURE, put(value + 4, size)),
+        "value_wraps": (STRUCTURE, put(value + 4, 0xfffffffd)),
+        "name_past_end": (STRUCTURE, put(value + 8, len(blob))),
+        "name_not_ended": (STRUCTURE, put(32, nnames - 1)),
+    } | {"MISPLACED": (2, blob)}
+
+
+FAULTS: dict[str, tuple[str, ...]] = {
+    # The header.
+    "any_place": ("if ((base & 7u) != 0) return DTB_MISPLACED;", ""),
+    "any_magic": ("if (be32_to_host(hdr->magic) != FDT_MAGIC) return DTB_NOT_A_TREE;", ""),
+    "old_version": ("be32_to_host(hdr->version) < 17 || ", ""),
+    "new_version": (" || be32_to_host(hdr->last_comp_version) > 17", ""),
+    "any_length": ("if (total > DTB_SIZE_MAX) return DTB_BLOCKS;", ""),
+    "tree_in_header": ("tree < head || ", ""),
+    "tree_past_end": ("tree_end > total || ", ""),
+    "names_in_header": ("names < head || ", ""),
+    "names_past_end": (" || names_end > total", ""),
+    "blocks_meet": ("if (meet(tree, tree_end, names, names_end)) return DTB_BLOCKS;", ""),
+    "tree_not_aligned": ("if (((tree | tree_end) & 3u) != 0) return DTB_BLOCKS;", ""),
+    "table_in_header": ("g_dtb.off_reserve < head || ", ""),
+    "table_not_aligned": ("(g_dtb.off_reserve & 7u) != 0 || ", ""),
+    "table_unasked": (" || !reserves_end(blob)", " || (reserves_end(blob) && false)"),
+    "table_into_tree": ("meet(from, at + 16, tree, tree + g_dtb.size_struct) ||", "false ||"),
+    "table_into_names": ("meet(from, at + 16, names, names + g_dtb.size_strings)", "false"),
+    "table_past_end": ("at + 16 <= g_dtb.totalsize", "true"),
+    # The structure block.
+    "second_root": ("if (depth == 0 && at != 4) return false;", ""),
+    "any_depth": ("if (++depth > DTB_MAX_DEPTH) return false;", "depth++;"),
+    "one_less_deep": ("if (++depth > DTB_MAX_DEPTH) return false;", "if (++depth >= DTB_MAX_DEPTH) return false;"),
+    "node_name_unended": ("if (l == left) return false;", ""),
+    "closed_too_often": ("            if (depth == 0) return false;\n            depth--;", "            if (depth) depth--;"),
+    "property_late": ("last == FDT_END_NODE || size - at < 8", "size - at < 8"),
+    "property_cut": ("last == FDT_END_NODE || size - at < 8", "last == FDT_END_NODE"),
+    "value_past_end": ("if (len > size - at) return false;", ""),
+    "name_past_end": ("if (nameoff >= nstrings) return false;", ""),
+    "name_unended": ("if (k_strnlen(strings + nameoff, left) == left) return false;", ""),
+    "end_in_a_node": ("return depth == 0 && last == FDT_END_NODE && at == size;", "return last == FDT_END_NODE && at == size;"),
+    "end_without_root": ("return depth == 0 && last == FDT_END_NODE && at == size;", "return depth == 0 && at == size;"),
+    "end_before_the_last": ("return depth == 0 && last == FDT_END_NODE && at == size;", "return depth == 0 && last == FDT_END_NODE;"),
+    "any_token": ("        default:\n            return false;\n        }\n        last = tok;", "        default:\n            break;\n        }\n        last = tok;"),
+    "no_end": ("        last = tok;\n    }\n    return false;", "        last = tok;\n    }\n    return true;"),
+    "nops_refused": ("        case FDT_NOP:\n            continue;\n        case FDT_BEGIN_NODE: {\n            if", "        case FDT_BEGIN_NODE: {\n            if"),
+    # The registers.
+    "no_address_width_is_1": ("(i == 0 ? 2u : 1u)", "1u"),
+    "no_size_width_is_2": ("(i == 0 ? 2u : 1u)", "2u"),
+    "width_of_two_cells": ("if (present < 0 || (present && len != 4)) return false;", "if (present < 0) return false;"),
+    "odd_width_is_read": ("if (*out[i] != 1 && *out[i] != 2) *usable = false;", ""),
+    "odd_parent_is_read": ("if (!usable || node_prop(bus", "if (node_prop(bus"),
+    "tuple_not_whole": ("return len % tuple == 0 ? (int)(len / tuple) : -1;", "return (int)(len / tuple);"),
+    "first_tuple_alone": ("p += (size_t)idx * (ac + sc) * 4;", ""),
+    "empty_is_a_place": ("if (bytes == 0) return DTB_REG_NONE;", ""),
+    "tuple_wraps": ("if (!range_holds(addr, bytes)) return DTB_REG_BAD;", ""),
+    "no_ranges_is_identity": ('if (!usable || node_prop(bus, "ranges", &p, &len) != 1) return DTB_REG_BAD;', 'len = 0;\n        if (!usable || node_prop(bus, "ranges", &p, &len) < 0) return DTB_REG_BAD;'),
+    "ranges_not_whole": ("if (len % stride) return DTB_REG_BAD;", ""),
+    "empty_window_counts": ("if (span == 0) continue;", ""),
+    "window_wraps_below": ("!range_holds(child, span) || ", ""),
+    "window_wraps_above": (" || !range_holds(there, span)", ""),
+    "first_window_wins": ("if (found || addr < child", "if (found) continue;\n                if (addr < child"),
+    "half_hit_passed_over": ("                if (found || addr < child || bytes > span - (addr - child)) return DTB_REG_BAD;", "                if (addr < child || bytes > span - (addr - child)) continue;\n                if (found) return DTB_REG_BAD;"),
+    "window_start_alone": ("host = there + (addr - child);", "host = there;"),
+    "one_bus_alone": ("bus = parent; ac = pac; sc = psc;", "break;"),
+    "widths_stay": ("bus = parent; ac = pac; sc = psc;", "bus = parent; ac = pac; (void)psc;"),
+    "unlike_identity": ("} else if (ac != pac || sc != psc) {", "} else if (false) {"),
+    # Which nodes.
+    "disabled_parent": ("if (node == DTB_NODE_ROOT) return state;", "return state;"),
+    "two_states": ("if (status < 0 || (status == 1 && ", "if ((status == 1 && "),
+    "any_word_is_off": ('prop_says(p, len, "disabled")) return', '!prop_says(p, len, "okay") && !prop_says(p, len, "ok")) return'),
+    "off_twice_is_off": ('if (status == 1 && prop_says(p, len, "disabled"))', 'if (status != 0 && prop_says(p, len, "disabled"))'),
+    "off_is_other": ('if (status == 1 && prop_says(p, len, "disabled")) return DTB_STATE_OFF;', ""),
+    "word_with_more_behind": ("k_strnlen((const char *)p, len) == len - 1 && ", ""),
+    "word_unended": ("k_strnlen((const char *)p, len) == len - 1 && ", "k_strnlen((const char *)p, len) >= len - 1 && "),
+    "parent_forgets": ("            state = DTB_STATE_OTHER;", "            state = DTB_STATE_OTHER;\n        else\n            state = DTB_STATE_ON;"),
+    "property_twice": ("if (found) return -1;", ""),
+    "kind_unended": ("if (end == len) return false;", ""),
+    "disabled_ones_too": ("        if (dtb_node_enabled(*node)) return true;", "        return true;"),
+    "node_from_its_nops": ("        uint32_t tok = walker_next(&w, &name, NULL, NULL, NULL);\n        if (tok == FDT_END) return false;", "        const uint8_t *was = w.cur;\n        uint32_t tok = walker_next(&w, &name, NULL, NULL, NULL);\n        if (tok == FDT_END) return false;",
+                           "*node = (u32)((const uint8_t *)name - dtb_struct_base()) - 4u;", "*node = (u32)(was - dtb_struct_base());"),
+    # Memory.
+    "two_types": ("if (typed < 0) return DTB_REG_BAD;", "if (typed < 0) continue;"),
+    "type_of_any_length": ('len != sizeof("memory") || ', ''),
+    "memory_all_ours": ("*ours = dtb_node_enabled(e.off);", "*ours = true;"),
+    "memory_not_on_unseen": ("        const int tuples = dtb_node_regs(e.off);\n        if (tuples < 0) return DTB_REG_BAD;", "        if (!dtb_node_enabled(e.off)) continue;\n        const int tuples = dtb_node_regs(e.off);\n        if (tuples < 0) return DTB_REG_BAD;"),
+    "bad_bank_passed_over": ("if (r == DTB_REG_BAD) return r;", "if (r == DTB_REG_BAD) continue;"),
+    "bad_node_passed_over": ("        if (tuples < 0) return DTB_REG_BAD;\n        for (int i", "        for (int i"),
+    "first_bank_of_a_node": ("for (int i = 0; i < tuples; i++) {", "for (int i = 0; i < 1 && i < tuples; i++) {"),
+    "empty_hold": ("if (n == 0) continue;", ""),
+    "hold_wraps": ("if (!range_holds(a, n)) return DTB_REG_BAD;", ""),
+    "first_kept_node_alone": ('if (!top.is_node || !k_streq(top.name, "reserved-memory")) continue;', 'static u32 only; if (!top.is_node || !k_streq(top.name, "reserved-memory") || (only && only != top.off)) continue; only = top.off;'),
+    "kept_disabled": ("            if (dtb_node_state(e.off) == DTB_STATE_OFF) continue;\n", ""),
+    "kept_only_when_on": ("if (dtb_node_state(e.off) == DTB_STATE_OFF) continue;", "if (!dtb_node_enabled(e.off)) continue;"),
+    # The initial file system.
+    "one_end_is_none": ("if (starts == 0 && ends == 0) continue;", "if (starts == 0 || ends == 0) continue;"),
+    "second_pair": ("if (pair || starts != 1 || ends != 1)", "if (starts != 1 || ends != 1)"),
+    "start_twice": ("if (pair || starts != 1 || ends != 1)", "if (pair || starts == 0 || ends != 1)"),
+    "end_twice": ("if (pair || starts != 1 || ends != 1)", "if (pair || starts != 1 || ends == 0)"),
+    "start_of_any_length": ("(alen != 4 && alen != 8) || ", "alen < 4 || "),
+    "end_of_any_length": (" || (blen != 4 && blen != 8)", " || blen < 4"),
+    "ends_first": ("if (from > to) return DTB_REG_BAD;", "if (from > to) return DTB_REG_NONE;"),
+    "empty_files": ("if (from == to) return DTB_REG_NONE;", ""),
+    "nomap_unseen": ('"no-map"', '"nomap"'),
+}
+
+
+def main() -> int:
+    logs, mutants = hostc.arguments(__doc__, "dtc")
+    trees = logs / "trees"
+    trees.mkdir()
+    want: dict[str, tuple[str, list[str]]] = {}      # the whole output, and lines that must be in it
+    tally: collections.Counter = collections.Counter()
+    words: collections.Counter = collections.Counter()
+    for name, (blob, lines) in boards().items():
+        (trees / f"{name}.dtb").write_bytes(blob)
+        want[name] = model(*fdt.decode(blob))[0], [line for line in lines.splitlines() if line]
+    for seed in range(40):
+        blob, tokens, reserve = Random(seed).tree()
+        (trees / f"random-{seed}.dtb").write_bytes(blob)
+        text, seen = model(tokens, reserve)
+        want[f"random-{seed}"] = text, []
+        tally.update((min(depth, 3), answer) for depth, answer in seen)
+        words.update(" ".join(line.split()[:2 if line.startswith("initrd bad") else 1]) for line in text.splitlines())
+    deep, stop = [("node", "" if i == 0 else f"n{i}") for i in range(16)] + [("end",)] * 16, [("stop",)]
+    (trees / "sixteen-deep.dtb").write_bytes(fdt.encode(deep + stop))
+    want["sixteen-deep"] = model(deep + stop, [])[0], []
+    sound = list(want)
+    # Both are as the specification has it, and dtc reads neither: a NOP behind the root's
+    # end, and an entry of the reserve table that is empty and not its last.
+    odd = [(0x1000, 0), (0x2000, 0x1000)]
+    (trees / "not-for-dtc.dtb").write_bytes(fdt.encode(deep + [("nop",)] + stop, odd))
+    want["not-for-dtc"] = model(deep + stop, odd)[0], ["hold 2000+1000"]
+    lies = refused()
+    for name, (health, blob) in lies.items():
+        (trees / f"{name}.dtb").write_bytes(blob)
+        want[name] = f"health {health}\n", []
+    rare = [f"{answer} behind {depth} buses" for depth in range(4) for answer in ("ok", "bad", "none")
+            if tally[depth, answer] < (10 if answer == "none" or depth == 0 else 100)]
+    rare += [word for word in ("bank", "away", "keep", "hold", "initrd", "initrd bad") if words[word] < 5]
+    if rare:
+        print(f"FAIL: the random trees hardly ask for: {rare}: {dict(tally)} {dict(words)}")
+        return 1
+
+    def check(exe: pathlib.Path, work: pathlib.Path, say) -> int:
+        work.mkdir()
+        bad = 0
+        codes = hostc.answers(exe, KINDS, [f"{4 if n == 'MISPLACED' else 0} {trees / n}.dtb {work / n}.text" for n in want], work / "stderr")
+        for (name, (text, lines)), code in zip(want.items(), codes):
+            why = f"the program ends with {code}" if code else ""
+            if not why:
+                got = (work / f"{name}.text").read_text(errors="replace")
+                missing = [line for line in lines if line not in got.splitlines()]
+                if missing:
+                    why = f"not said: {missing[0]}"
+                elif got != text:
+                    pairs = [(g, w) for g, w in zip(got.splitlines() + ["(end)"], text.splitlines() + ["(end)"]) if g != w]
+                    why = f"it says {pairs[0][0]!r}, the model {pairs[0][1]!r}"
+            bad += bool(why)
+            say(f"{'FAIL' if why else 'ok  '} {name}{': ' + why if why else ''}")
+        return bad
+
+    if check(hostc.build(PROGRAM, SRC, logs / "board-tree", *hostc.SANE), logs / "true", print):
+        print("FAIL")
+        return 1
+    if mutants:
+        if not fdt.dtc_agrees([trees / f"{n}.dtb" for n in sound]) or hostc.unseen(PROGRAM, SRC, FAULTS, logs, check):
+            print("FAIL")
+            return 1
+    print(f"PASS: {len(want) - len(lies)} trees with {sum(tally.values())} random registers, {len(lies)} refused ones"
+          + (f", {len(FAULTS)} faults seen" if mutants else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
