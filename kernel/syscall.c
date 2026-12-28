@@ -954,10 +954,13 @@ static s64 sys_hostmem_refcount_handler(u64 va, u64 len) {
 //   - burrow_create_dma OOM.
 //   - burrow_map failure (overlap with existing VMA, vaddr misalign,
 //     overflow, SLUB OOM for the Vma struct).
+//   - no more addresses may be told (kobj_dma_tell): -T_E_NOMEM.
 //
 // NOT a failure case, listed here because it is the one non-obvious return:
 //   - the object is a skein (nblk > 1) -> SYS_DMA_MAP_PA_SCATTERED. The map
 //     happened; only the PA is unrepresentable. Use SYS_DMA_SEGMENTS.
+//   - a surface or a GPU's buffer where devices have a part of the memory to
+//     themselves -> the same value, and SYS_DMA_SEGMENTS refuses.
 VISIBLE_IF_KERNEL_TESTS
 s64 sys_dma_map_for_proc(struct Proc *p, u64 hraw, u64 vaddr, u64 prot_raw) {
     if (!p)                                          return -1;
@@ -1113,7 +1116,9 @@ static bool sys_validate_user_buf(u64 buf_va, u64 len);
 //
 // Failure cases: no/corrupt Proc; missing CAP_HW_CREATE; bad handle (range,
 // kind, missing RIGHT_MAP); corrupted object; count > max_entries; the user
-// buffer failing the range check or the copy-out faulting.
+// buffer failing the range check or the copy-out faulting; a surface or a
+// GPU's buffer where devices have a part of the memory to themselves. And
+// -T_E_NOMEM when no more addresses may be told (kobj_dma_tell).
 // Visible to the tests so they can drive the REFUSAL legs directly.
 // The guest exercises only the success path (tapestryd reads a weave's list
 // on every mint), so refuse-vs-truncate, the rights gate and the buffer
@@ -1121,10 +1126,7 @@ static bool sys_validate_user_buf(u64 buf_va, u64 len);
 // refuse-vs-truncate is the leg whose failure is SILENT (a partial backing
 // attached as a whole one).
 VISIBLE_IF_KERNEL_TESTS
-s64 sys_dma_segments_handler(u64 hraw, u64 buf_va, u64 max_entries) {
-    struct Thread *t = current_thread();
-    if (!t)                                          return -1;
-    struct Proc *p = t->proc;
+s64 sys_dma_segments_for_proc(struct Proc *p, u64 hraw, u64 buf_va, u64 max_entries) {
     if (!p)                                          return -1;
 
     if ((__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & CAP_HW_CREATE) == 0)
@@ -1175,6 +1177,11 @@ s64 sys_dma_segments_handler(u64 hraw, u64 buf_va, u64 max_entries) {
 
     handle_put(&hh);
     return (s64)n;
+}
+
+static s64 sys_dma_segments_handler(u64 hraw, u64 buf_va, u64 max_entries) {
+    const struct Thread *const t = current_thread();
+    return t ? sys_dma_segments_for_proc(t->proc, hraw, buf_va, max_entries) : -1;
 }
 
 // =============================================================================

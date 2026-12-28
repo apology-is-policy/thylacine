@@ -31,6 +31,14 @@ enum ram_devices phys_devices(void) {
     return g_devices;
 }
 
+#ifdef KERNEL_TESTS
+enum ram_devices phys_devices_for_test(enum ram_devices d) {
+    const enum ram_devices was = g_devices;
+    g_devices = d;
+    return was;
+}
+#endif
+
 const struct ram_map *phys_map(void) {
     return &g_ram;
 }

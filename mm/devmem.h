@@ -50,6 +50,10 @@ void devmem_unmark(u64 bytes);
 // devmem_say puts them on the console, in one line; its caller holds no lock.
 void devmem_left_behind(const char *who, u64 bytes);
 void devmem_say(void);
+#ifdef KERNEL_TESTS
+struct cons_diag_line;
+bool devmem_say_into(struct cons_diag_line *l);     // there and not on the console; false when there is nothing
+#endif
 
 // Bytes. Without a region `all` is 0 and `given` is what is marked.
 struct devmem_count { u64 all, given, left; };

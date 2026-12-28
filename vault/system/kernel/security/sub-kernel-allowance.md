@@ -116,7 +116,7 @@ exemption, because a SYSTEM-identity driver is still a sandboxed leaf.
 kernel stops what it knows when a driver dies: virtio's transports and PCI functions. So the answer is yes for a
 driver with one window that is not transports from end to end (`virtio_mmio_covers`), and yes
 for one with no window and no function at all: whatever goes to its buffers is then somebody else's
-device. A broad Proc is not asked. The buffers of such a driver are never given out again
+device. A window of size 0 grants nothing and is none here. A broad Proc is not asked. A buffer whose address such a driver was told is never given out again
 ([[sub-kernel-hwcap]], [[sub-kernel-devmem]]).
 
 ## Data structures

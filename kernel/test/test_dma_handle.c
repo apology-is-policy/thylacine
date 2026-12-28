@@ -36,6 +36,7 @@
 #include <thylacine/voucher.h>
 
 #include "../../arch/arm64/uart.h"
+#include "../../mm/devmem.h"
 #include "../../mm/slub.h"
 #include "../../mm/phys.h"   // alloc_pages/free_pages for the hand-built skein
 #include <thylacine/syscall.h>
@@ -870,11 +871,12 @@ void test_skein_one_block_resolves_throughout(void) {
 // as a whole backing, and the device reads a prefix plus whatever physical
 // memory follows it.
 //
-// Driven on kproc, the test_allowance_pci_claim_handler_gate pattern: the
-// handler reads current_thread()->proc, so a hand-rolled Proc would not be
-// what it sees. kproc holds CAP_ALL, so the capability gate passes and the
-// REFUSAL legs are what these actually measure.
+// Driven on kproc, which holds CAP_ALL: the capability gate passes and the
+// REFUSAL legs are what these actually measure. Where devices have a part of the memory to
+// themselves every list of a weave is refused, and these would say nothing
+// (devmem.a_surface_has_no_address_there has that one).
 void test_dma_segments_refuses_rather_than_truncates(void) {
+    if (!test_board_has(!devmem_rules(), "devices that reach all of memory")) return;
     struct Proc *me = kproc();
     TEST_ASSERT(me != NULL, "kproc");
 
@@ -891,9 +893,9 @@ void test_dma_segments_refuses_rather_than_truncates(void) {
     // uaccess rather than pass, which is the safe direction for this fixture.
     const u64 unmapped_user_va = 0x60000000ull;
 
-    TEST_EXPECT_EQ(sys_dma_segments_handler((u64)h, unmapped_user_va, 1), (s64)-1,
+    TEST_EXPECT_EQ(sys_dma_segments_for_proc(me, (u64)h, unmapped_user_va, 1), (s64)-1,
                    "count > max_entries must REFUSE, never truncate");
-    TEST_EXPECT_EQ(sys_dma_segments_handler((u64)h, unmapped_user_va, 3), (s64)-1,
+    TEST_EXPECT_EQ(sys_dma_segments_for_proc(me, (u64)h, unmapped_user_va, 3), (s64)-1,
                    "one short of the count must still refuse");
 
     // The rights gate: RIGHT_MAP is required, mirroring SYS_DMA_MAP, because
@@ -901,12 +903,12 @@ void test_dma_segments_refuses_rather_than_truncates(void) {
     kobj_dma_ref(k);
     hidx_t hn = handle_alloc(me, KOBJ_DMA, RIGHT_READ, k);
     TEST_ASSERT(hn >= 0, "second handle_alloc failed");
-    TEST_EXPECT_EQ(sys_dma_segments_handler((u64)hn, unmapped_user_va, 64), (s64)-1,
+    TEST_EXPECT_EQ(sys_dma_segments_for_proc(me, (u64)hn, unmapped_user_va, 64), (s64)-1,
                    "a handle without RIGHT_MAP must be refused");
 
-    TEST_EXPECT_EQ(sys_dma_segments_handler(9999, unmapped_user_va, 64), (s64)-1,
+    TEST_EXPECT_EQ(sys_dma_segments_for_proc(me, 9999, unmapped_user_va, 64), (s64)-1,
                    "an out-of-range handle must be refused");
-    TEST_EXPECT_EQ(sys_dma_segments_handler((u64)h, 0, 64), (s64)-1,
+    TEST_EXPECT_EQ(sys_dma_segments_for_proc(me, (u64)h, 0, 64), (s64)-1,
                    "a NULL user buffer must be refused even when the count fits");
 
     handle_close(me, hn);

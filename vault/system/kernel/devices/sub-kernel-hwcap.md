@@ -119,11 +119,16 @@ piece, not cacheable, in no account, and `kobj_dma_retainee` gives it no pages. 
 buffer stays ordinary memory, and the calls that tell an address tell none for it on such a board: a device that is sent
 there might not reach it.
 
-**Some buffers never go back to the allocator** (`aside`, 2026-12-28). `kobj_dma_create_for` marks a buffer when it is
-made: all of the region, and elsewhere those of a driver whose device the kernel cannot stop
+**Some buffers never go back to the allocator** (`aside`, 2026-12-28). `kobj_dma_tell` marks a buffer, of whatever kind, before an address
+of it is told to a program (`SYS_DMA_MAP`, `SYS_DMA_SEGMENTS`): all of the region, and elsewhere when that program's device is one that the kernel cannot stop
 (`allowance_outlived`, [[sub-kernel-allowance]]). The last reference then sets the pages aside (`pages_set_aside`)
-and counts them under the maker's name. Every way out of a program ends in `kobj_dma_free_internal`, so
-there is one place for it. The mark is made at birth because at the end there may be no maker left to ask.
+and counts them under the name of the first that was told. Every way out of a program ends in `kobj_dma_free_internal`, so
+there is one place for it. The mark is made at the telling because at the end there may be nobody left to ask, and because before it no device can know the place. Elsewhere than in the region
+the mark is refused past 64 MiB ([[sub-kernel-devmem]]), and the call then answers `-T_E_NOMEM`.
+
+**Registers that go stop their device** (audit round 50). The last reference to a register range resets the virtio transports in it before the claim
+ends (`kobj_mmio_free_internal`). Until then a driver that gave its registers back and lived on had an armed device that neither walk of a
+dying Proc could find.
 
 **A bus function is claimed by identity, and delegates.** The claim table here
 holds bus/device/function triples rather than addresses; the register windows the
@@ -380,7 +385,7 @@ function is one-shot at driver startup.
   consumer elsewhere disambiguates them by test order, so adding a class as
   another boolean, or a buffer that is legitimately two classes, silently
   re-kinds it there.
-- `uncached` and `aside` are a plain buffer's alone. A piece of the region that reached
+- `uncached` is a plain buffer's alone; `aside` may be any kind's. A piece of the region that reached
   `dma_free_blocks` would put pages into the buddy that it never had.
 - The capability walk must stay bounded and must keep validating regions against
   the decoded size — it is the only device-controlled structure in the area.

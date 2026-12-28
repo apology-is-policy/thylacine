@@ -892,9 +892,9 @@ the space, so it counts as a holder although it cannot drive anything; that is a
 deliberate over-approximation of "held alone" (a gate on live holders, like the
 image join's zombie count, would be the precise form). A device armed but
 reachable only through a descriptor has had its registers unmapped by its own
-driver, which is the trust-envelope shape below. It is the R3-F1 trust-envelope
-residual's family (a driver releasing what an armed device still holds), which
-the R3-F8 device-session model closes. Witnesses: `virtio.exec_quiesces_devices`
+driver, and was stopped then: since 2026-12-28 the last reference to a register
+range resets the transports in it ([[sub-kernel-hwcap]]), which closes that half of the R3-F1
+residual. What stays of it is a buffer that a driver releases under registers it still holds. Witnesses: `devmem.registers_that_go_stop_their_device`, `virtio.exec_quiesces_devices`
 (a shared exec resets nothing; a sole exec resets the device its descriptor
 claims, by its own walk, before the drain -- a teardown stamp orders the two --
 and the device only its mapping claims, by the drain's)

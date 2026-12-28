@@ -109,8 +109,10 @@ addresses of one or two cells, both in one `/chosen` and once, or `BAD`; half a 
 **What a device reaches** (2026-12-28). `dtb_next_dma_bus` gives the buses that are on and have a `dma-ranges` with
 something in it, and `dtb_dma_window` the pieces of the CPU's addresses that the devices of one reach. The way up is the one that
 `ranges` takes, with two differences, both Linux's: a bus that says nothing passes an address on as it is, and an
-empty property does so between unlike widths too. The devices' own address is passed over, so a PCI
-bridge's three cells are no obstacle. A piece of no size is `OK` with size 0, so that the ones
+empty property does so between unlike widths too. PCI's addresses have three cells, and the first, which says of what
+kind one is, is passed over. A window that says more than the buses above let through is cut to what gets through, by the first of their windows
+that has a part of it; until audit round 50 such a tree counted as one that contradicts itself, and so did any bus below a PCI function (a Raspberry Pi 5's). A piece of no size, or
+one of which nothing gets through, is `OK` with size 0, so that the ones
 behind it are not lost. [[sub-kernel-mm-phys]] is the only caller.
 
 **The console that firmware names.** `dtb_stdout` follows `/chosen/stdout-path` to its node: a path, or

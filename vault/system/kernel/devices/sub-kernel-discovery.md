@@ -114,8 +114,8 @@ larger than the kernel's view of it; the view is bounded by an address-space
 budget, not by the hardware.
 
 **Teardown at a driver's death is a broadcast, with one carve-out.** When a
-Proc holding device memory dies, every transport slot inside its range is
-reset. The entropy source is skipped by device id: the kernel drives that one
+Proc holding device memory dies, or the last reference to such a range goes ([[sub-kernel-hwcap]]), every transport slot that begins inside it is
+reset; `virtio_mmio_covers` counts a slot from its start too. The entropy source is skipped by device id: the kernel drives that one
 itself, and a dying driver must not stop a device that was never its own.
 Resetting is not enough on its own — disarming a queue does not drain a
 transfer already in the device's pipeline, so anything returning ring pages to

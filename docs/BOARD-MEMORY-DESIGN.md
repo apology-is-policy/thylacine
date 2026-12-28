@@ -561,7 +561,7 @@ reason. The planted faults of the run on GitHub said so.
 
 A second review reads the cures alone, since thirteen of the findings were P1 or P2.
 
-## 20. Memory for a device: how far it reaches, and what it still writes (2026-12-28; boots on GitHub's machines, under review)
+## 20. Memory for a device: how far it reaches, and what it still writes (2026-12-28; boots on GitHub's machines, reviewed twice)
 
 Third form, after Astra's 1018 to 1020. Two things that QEMU's machine never asked, and both have to stand before the first driver
 whose device goes to memory by itself.
@@ -582,8 +582,9 @@ Together 12.4 MiB.
 (`dma-ranges = <c0000000 0_00000000 40000000>`), those on `emmc2bus` up to 0xfc000000, and RAM goes on beyond both.
 
 - **A region for devices, 64 MiB in one piece**, taken at boot from the RAM that every enabled bus with a `dma-ranges` reaches, before
-  anything else is given out, and with a buddy zone of its own (`buddy.h` takes the zone as an argument already). On a board
-  without such a bus, QEMU's `virt` among them, there is none and nothing changes.
+  anything else is given out. On a board without such a bus, QEMU's `virt` among them, there is none and nothing changes. What a bus
+  reaches is what gets through every bus above it: a window that says more is cut to that, and one below a PCI function goes through
+  PCI's addresses of three cells, as on a Raspberry Pi 5.
 - **Plain buffers come from there and nothing else does.** No new argument, no new field, no driver that forgets it. The users' pool
   does not count these pages. A count of pages that stay free, which my first drafts had, promises no piece of 4 MiB (Astra).
 - Surfaces that programs share (`SYS_DMA_CREATE_WEAVE`) and a GPU's buffers stay in ordinary memory. No device of this board reads
@@ -601,16 +602,23 @@ only reads shows or plays what somebody else has put there. Nothing reaches this
 
 **The rule: what a device may still go to is never given out again.**
 
-- A buffer is marked when it is made: *the kernel can stop every device that its maker may drive*, or not. It can when the maker's
+- A buffer is marked when a program is told where it lies, by `SYS_DMA_MAP` or `SYS_DMA_SEGMENTS`: *the kernel can stop every device
+  that this program may drive*, or not. It can when the program's
   allowance names something and all of it is virtio slots and PCI functions. It cannot when there is one other window among
   them, and also when the allowance has buffers and no registers at all: then somebody else's device goes there, as for a
-  request that is handed to the firmware through another program.
+  request that is handed to the firmware through another program. Every buffer of the region is marked so, whoever asks. (My first
+  form marked a plain buffer when it was made. The review found the two ways around it: a surface or a GPU's buffer of such a driver,
+  and a buffer that somebody else had made.)
+- A buffer whose address nobody was told goes back, since no device can know of it. In the region that is so for the last piece of
+  either side; any other is lost as well, for there is no list of holes.
 - **Buffers of the second sort are set aside** once their last user is gone, as they are and not zeroed, whether the maker has died, has
   ended or lives on and has closed them. A living driver's word that it is done would do, but then the kernel would have to know
   which of the ways out it is on, and a driver makes its buffers once. They go neither to the allocator nor to the next driver of that device: an answer that comes late, or an engine that
   follows an old descriptor, would hit new contents at an old address.
 - **It is said and bounded.** A line on the console names the program and the size, and the sum can be read. The region is the bound: when
-  it is used up, plain buffers are refused, and the board wants a restart. Where there is no region the bound is 64 MiB as well. The
+  it is used up, plain buffers are refused, and the board wants a restart. Where there is no region the bound is 64 MiB as well, over all
+  that is marked, in use and lost: past it such a program is told no address (`ENOMEM`), and nothing is mapped. A bound over the lost ones
+  alone, as at first, is none, since what is in use can only be lost later. The
   line comes when a program is gone and has the sum of what it leaves; `/ctl/memory` has what was given out and what is lost.
 - **Pages come back** only when the kernel itself can stop that device: a table of kinds, each with a bounded stop that the
   hardware confirms. It starts empty. For none of the five above is there one write that does it (Astra, 1020): the USB core's reset
@@ -628,13 +636,15 @@ would read its own old cache lines instead of the device's answer, and a line wr
   there is no second view of a page that the CPU could read ahead into its cache.
 - The lines of a buffer are cleaned and thrown away when it is given out, before it is zeroed: the loader may have left some, and
   nobody has had these pages since.
-- A driver still orders its writes with a barrier before it starts the device; it has no cache to clean.
+- A driver still orders its writes with a barrier before it starts the device; it has no cache to clean. The barrier is one of the outer
+  shareable domain (`dma_wmb` and `dma_rmb` of `libthyla-rs`, `dmb oshst` and `dmb oshld`): these devices stand outside the CPUs' inner one, and
+  memory that is not cacheable is outer shareable. `virtio_rmb` is `dmb ishld` and right for a device that a hypervisor plays, which is another CPU.
 - Were every limited bus of a board coherent, cacheable would do. Not built until there is such a board.
 
 **How it is built**: `dma-ranges` read by `lib/dtb.c` (the way up through the buses is the one that `ranges` takes, but a
 bus without the property passes addresses on); the place found by `mm/ramtree.c`, the lowest that is free, aligned to 4 MiB and
 within one window of each bus: whoever cannot have a place sends the search on, and then all are asked again. It is held before the direct map's tables
-and the frames are placed; `mm/devmem.c` gives it out with two cursors, small blocks from below and pieces of 4 MiB from above, for nothing ever comes
+and the frames are placed; `mm/devmem.c` gives it out with two cursors, small blocks from below and pieces of 4 MiB from above, for nothing that was told ever comes
 back and so no free list is needed. The upper 16 MiB are for the large pieces alone, so that small ones never take a panel's place. Its frames stay `PG_RESERVED`, so that no block of the buddy grows into it. The last reference
 to such a buffer (`kobj_dma_free_internal`) counts it as set aside and says so; every way out of a program ends there. A piece of 4 MiB is given only
 for exactly that size and only to a program with an allowance of its own that is as large. On such a board nobody is told the address of a surface or

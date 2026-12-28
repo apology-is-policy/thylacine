@@ -136,7 +136,7 @@ node is asked, by its `interrupts`, its `interrupts-extended` or a bridge's map,
 line that it did not name was set as an edge: on a BCM2711 every shared line is a level, and a level set as an edge loses an
 interrupt that comes while the line is still up, and its driver sleeps for good. A line that two nodes name differently is refused (`EINVAL`),
 and so is one that nobody names in a tree with a list that cannot be read; one that nobody names in a sound tree is an edge. Each of these
-is said on the console, once for each line. The controller is told either way, so a number reused after another object's teardown never
+is said on the console, once for each line (one that finds the diagnostic ring full is said the next time). The controller is told either way, so a number reused after another object's teardown never
 inherits its trigger. Lines below 32 are left alone: their trigger is fixed by the architecture (inter-processor interrupts are always
 edge, the timer is a level) and no program can have one.
 

@@ -56,9 +56,9 @@
 //
 // DMA buffers are normal memory. `Dma::as_slice` / `as_slice_mut`
 // return ordinary `&[u8]` / `&mut [u8]` views. The caller is
-// responsible for memory barriers when interacting with a device
-// (see the `virtio_rmb` helper exported from this crate for the
-// load-acquire barrier).
+// responsible for memory barriers when interacting with a device:
+// `virtio_rmb` for one that a hypervisor plays, `dma_rmb` and `dma_wmb`
+// for one of a board, all exported from this crate.
 //
 // Send + Sync. Mmio/Irq/Dma are NOT Send + NOT Sync by default
 // (raw-pointer fields make them !Send + !Sync automatically). A
@@ -596,16 +596,18 @@ impl crate::poll::AsFd for Irq {
 /// Backed by normal memory (NOT volatile, NOT device-attribute). Use
 /// [`Dma::as_slice`] / [`Dma::as_slice_mut`] for byte-level access,
 /// or [`Dma::read_u32`] / [`Dma::write_u32`] for aligned 32-bit
-/// access. Memory barriers (`virtio_rmb` / `virtio_wmb`) are the
-/// caller's responsibility because their placement depends on the
-/// device's ordering semantics.
+/// access. Memory barriers are the caller's responsibility because their
+/// placement depends on the device's ordering semantics: `dma_rmb` and
+/// `dma_wmb` for a device of a board, `virtio_rmb` and `dsb` for one that a
+/// hypervisor plays.
 ///
 /// On a board whose devices do not reach all of its memory the buffer comes
 /// from a part that is kept for them, and then:
 /// - it is not cacheable, so exclusive and atomic instructions have no defined
 ///   effect in it: no `core::sync::atomic` type may lie there;
 /// - its pages go to nobody again before the machine starts anew, also after
-///   this value is dropped, so make a buffer once and keep it;
+///   this value is dropped, so make a buffer once and keep it (elsewhere that
+///   is so for a driver whose device the kernel cannot stop);
 /// - `paddr` is the CPU's address. A device behind a bus with `dma-ranges` is
 ///   told another one, which the driver works out from that property.
 ///
@@ -700,7 +702,7 @@ impl Dma {
     /// borrow, so do NOT hold the returned slice across a window in which the
     /// device may DMA-write -- the compiler may cache/hoist a load and return
     /// stale bytes. For device-concurrent access use `read_u32` (volatile) or
-    /// raw `base_va()` with an explicit `virtio_rmb` / `dsb`.
+    /// raw `base_va()` with an explicit barrier (`dma_rmb`, `virtio_rmb`, `dsb`).
     #[inline]
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
@@ -737,9 +739,10 @@ impl Dma {
     /// The `compiler_fence` here is COMPILER-ONLY -- it emits no instruction
     /// and provides ZERO CPU<->device ordering; the `Ordering::Acquire` arg
     /// does NOT make this an acquire-load against the device. A HARDWARE
-    /// barrier (`dmb ishld` via `virtio_rmb` after the device's used-ring
-    /// update, `dsb` before a device-visible notify) is MANDATORY for
-    /// cross-device-CPU visibility and is the caller's responsibility.
+    /// barrier is MANDATORY for cross-device-CPU visibility and is the caller's
+    /// responsibility: `dma_rmb` after a board's device has said that it is done
+    /// and `dma_wmb` before it is started, `virtio_rmb` after the used-ring
+    /// update and `dsb` before the notify of one that a hypervisor plays.
     #[inline]
     #[must_use]
     pub fn read_u32(&self, offset: usize) -> u32 {

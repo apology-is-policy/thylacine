@@ -19,6 +19,9 @@
 bool phys_discover(const struct ram_boot *b, struct ram_fault *f);
 // Whether this board's devices have memory of their own, in phys_map()->devices (ramtree.h).
 enum ram_devices phys_devices(void);
+#ifdef KERNEL_TESTS
+enum ram_devices phys_devices_for_test(enum ram_devices d);     // answers so from now on; returns what it was
+#endif
 
 // What it found. Read only.
 const struct ram_map *phys_map(void);

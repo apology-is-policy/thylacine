@@ -257,16 +257,17 @@ too.
 On some boards the devices reach only a part of the memory. The kernel keeps 64 MiB of that
 part for the buffers of drivers, and `/ctl/memory` ends with three more lines. `devices` is
 the pages kept. `given` is the pages handed to drivers since the machine started. `left` is
-the pages whose holder is gone while a device may still write to them.
+the pages whose holder is gone while a device may still use them.
 
-The kernel never hands a page of `given` to a second driver, because it cannot stop such a
-device. A driver that is restarted therefore takes new pages each time. A driver that finds
+Once a driver has learned where a buffer lies, the kernel never hands its pages to a second
+driver, because it cannot stop such a device. A driver that is restarted therefore takes new pages each time. A driver that finds
 no room receives `ENOMEM`, and restarting the machine makes the whole region free again.
 When a driver ends, the console names it and the size it leaves behind.
 
-On a machine without such a region the three lines appear only after a driver has left pages
-behind. `devices` and `given` then read 0, and further buffers for such drivers are refused
-once `left` reaches 16384 pages.
+On a machine without such a region the three lines appear only after a driver whose device the
+kernel cannot stop has learned where a buffer lies. `devices` then reads 0, and `given` counts
+the pages of all such buffers, those in use and those left behind. Once `given` reaches 16384
+pages, the kernel maps no further buffer for such a driver and answers `ENOMEM`.
 
 ### Judge the headroom
 

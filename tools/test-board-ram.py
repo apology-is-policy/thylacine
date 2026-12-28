@@ -178,6 +178,12 @@ pages 524288
     at = lambda start: CM4.replace("held 1400000-5400000\n", "").replace("held 3ef74000", f"held {start:x}-{start + (64 << 20):x}\nheld 3ef74000").replace("devices 1400000-5400000\nframes 8400000-b340000", f"devices {start:x}-{start + (64 << 20):x}\nframes 1005000-3f45000").replace(  # noqa: E731
         "free 1005000-1400000\nfree 5400000-8000000\nfree b340000-3b400000", f"free 3f45000-8000000\nfree 8400000-{start:x}\nfree {start + (64 << 20):x}-3b400000")
     none = BARE.replace("devices: no room\n", "")
+    within = lambda windows: ("\t\tmailbox@7e00b880 {", f"\t\tbus {{ #address-cells = <1>; #size-cells = <1>; dma-ranges = {windows}; }};\n\t\tmailbox@7e00b880 {{")  # noqa: E731
+    short = (soc, window(0, 0x20000000) + ";")
+    # What gets through PCI from 0 on, and where in it the function's bus begins.
+    behind = lambda lets, start: ("\t\tethernet@7d580000 {", "\t\tpcie { device_type = \"pci\"; #address-cells = <3>; #size-cells = <2>;"  # noqa: E731
+        f" dma-ranges = <0x02000000 0x0 0x0 0x0 0x0 {lets}>;\n\t\t\tdev@0,0 {{ #address-cells = <3>; #size-cells = <2>;\n\t\t\t\tbus {{ #address-cells = <1>; #size-cells = <1>;"
+        f" dma-ranges = <0xc0000000 0x02000000 {start} 0x20000000>; }}; }}; }};\n\t\tethernet@7d580000 {{")
     out |= {
         "cm4-no-bus-is-limited": (*cm4((f"dma-ranges = {soc}", ""), (sd, "dma-ranges;")), none),
         "cm4-the-limited-one-is-off": (*cm4((f"dma-ranges = {soc}", ""), (sd, ""), ("\treserved-memory {", '\tbus { #address-cells = <1>; #size-cells = <1>; status = "disabled"; dma-ranges = <0x0 0x0 0x0 0x1000>; };\n\treserved-memory {')), none),
@@ -194,6 +200,18 @@ pages 524288
         # `soc` would do at 0, the other sends it on to 32 MiB, and there `soc` has to be asked again.
         "cm4-reach-asked-again": (*cm4((soc, f"{window(0, 0x4000000)}, {window(0x10000000, 0x10000000, 0x40000000)};"), (sd, "dma-ranges = <0x0 0x0 0x0 0x2000000 0xfa000000>;")), at(0x10000000)),
         "cm4-reach-cut-short": (*cm4((soc, "<0xc0000000 0x0 0x00000000>;")), BARE.replace("no room", "contradicts itself")),
+        # A bus below `soc` that says more than `soc` lets through: over its end and over its start, each with
+        # just enough left and with 4 MiB less, and one with nothing.
+        "cm4-reach-past-the-bus-above": (*cm4(short, within("<0x0 0xd0000000 0x20000000>")), at(0x10000000)),
+        "cm4-reach-past-it-just-enough": (*cm4(short, within("<0x0 0xdc000000 0x10000000>")), at(0x1c000000)),
+        "cm4-reach-past-it-too-little": (*cm4(short, within("<0x0 0xdc400000 0x10000000>")), BARE),
+        "cm4-reach-before-the-bus-above": (*cm4(within("<0x0 0xb4000000 0x11400000>")), CM4),
+        "cm4-reach-before-it-too-little": (*cm4(within("<0x0 0xb4000000 0x11000000>")), BARE),
+        "cm4-reach-beside-the-bus-above": (*cm4(within("<0x0 0x90000000 0x10000000>")), BARE),
+        # A bus of a PCI function, as the Pi 5's RP1 has it: its window names an address of PCI, three cells.
+        "cm4-reach-through-pci": (*cm4(behind("0x0 0xc0000000", "0x0 0x10000000")), at(0x10000000)),
+        "cm4-reach-through-pci-cut": (*cm4(behind("0x0 0x20000000", "0x0 0x10000000")), at(0x10000000)),
+        "cm4-reach-through-pci-and-nothing": (*cm4(behind("0x0 0x10000000", "0x0 0x10000000")), BARE),
         "cm4-second-reach-cut-short": (*cm4((sd, "dma-ranges = <0x0 0x00000000 0x0 0x00000000>;")), BARE.replace("no room", "contradicts itself")),
         "virt-a-bus-that-reaches-all": (*virt(("\tpl031@9010000 {", "\tbus { #address-cells = <2>; #size-cells = <2>; dma-ranges = <0x0 0x0 0x0 0x0 0x100 0x0>; };\n\tpl031@9010000 {")),
                                         VIRT.replace("held 40000000-40792000", "held 40000000-40792000\nheld 40800000-44800000").replace("frames 40792000-41f92000\nfree 41f92000-48000000", "devices 40800000-44800000\nframes 44800000-46000000\nfree 40792000-40800000\nfree 46000000-48000000")),

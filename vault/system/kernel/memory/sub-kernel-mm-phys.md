@@ -47,7 +47,7 @@ table lists it as a trigger surface in its own right.
   not reach all of it, a driver's buffers do not come from here at all, but
   from [[sub-kernel-devmem]].
 - `pages_set_aside(p, order)` — for pages that nobody may have again, since a
-  device could still write there: whoever paid for them pays no longer, and
+  device could still go there: whoever paid for them pays no longer, and
   they stay taken. They are not zeroed and never come back.
 - `alloc_pages_reclaiming(order, flags)` is the same for a caller that may have
   others' idle memory taken for it: when there is no such block the reclaim steps

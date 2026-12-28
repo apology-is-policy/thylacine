@@ -128,27 +128,40 @@ void devmem_left_behind(const char *who, u64 bytes) {
     spin_unlock(&g_lock);
 }
 
-void devmem_say(void) {
-    if (__atomic_load_n(&g_unsaid.bytes, __ATOMIC_RELAXED) == 0) return;
+// Takes what is to be said, as a line. False when there is nothing.
+static bool take_line(struct cons_diag_line *l, struct unsaid *u) {
+    if (__atomic_load_n(&g_unsaid.bytes, __ATOMIC_RELAXED) == 0) return false;
     spin_lock(&g_lock);
-    const struct unsaid u = g_unsaid;
+    *u = g_unsaid;
     const u64 left = g_left;
     __atomic_store_n(&g_unsaid.bytes, 0, __ATOMIC_RELAXED);
     spin_unlock(&g_lock);
-    if (u.bytes == 0) return;
+    if (u->bytes == 0) return false;
+    cons_diag_line_puts(l, "devices: ");
+    cons_diag_line_puts(l, u->who[0] ? u->who : "the kernel");
+    cons_diag_line_puts(l, u->others ? " and others leave " : " leaves ");
+    cons_diag_line_putdec(l, u->bytes / 1024u);
+    cons_diag_line_puts(l, " KiB behind that a device may still go to; ");
+    cons_diag_line_putdec(l, left / 1024u);
+    cons_diag_line_puts(l, " of ");
+    cons_diag_line_putdec(l, DEVICES_SIZE / 1024u);
+    cons_diag_line_puts(l, " KiB are lost\n");
+    return true;
+}
+
+#ifdef KERNEL_TESTS
+bool devmem_say_into(struct cons_diag_line *l) {
+    struct unsaid u;
+    return take_line(l, &u);
+}
+#endif
+
+void devmem_say(void) {
     u8 bytes[224];
     struct cons_diag_line l;
+    struct unsaid u;
     cons_diag_line_init(&l, bytes, sizeof bytes);
-    cons_diag_line_puts(&l, "devices: ");
-    cons_diag_line_puts(&l, u.who[0] ? u.who : "the kernel");
-    cons_diag_line_puts(&l, u.others ? " and others leave " : " leaves ");
-    cons_diag_line_putdec(&l, u.bytes / 1024u);
-    cons_diag_line_puts(&l, " KiB behind that a device may still go to; ");
-    cons_diag_line_putdec(&l, left / 1024u);
-    cons_diag_line_puts(&l, " of ");
-    cons_diag_line_putdec(&l, DEVICES_SIZE / 1024u);
-    cons_diag_line_puts(&l, " KiB are lost\n");
-    if (cons_diag_line_emit_serial(&l)) return;
+    if (!take_line(&l, &u) || cons_diag_line_emit_serial(&l)) return;
     // A full ring drops it: then it is said the next time, with what has come to it.
     spin_lock(&g_lock);
     to_say(&u);

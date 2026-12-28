@@ -69,6 +69,10 @@ that are not creates (`SYS_MMIO_MAP`, `SYS_IRQ_WAIT`, `SYS_DMA_MAP`).
 buffer is not cacheable, so no atomic may lie in it; its pages are not given out again after a drop; and
 `paddr` is the CPU's address, which a bus with `dma-ranges` calls something else.
 
+**Which barrier is for whom** (2026-12-28). `virtio_rmb` is `dmb ishld` and right for a device that a hypervisor plays: that one is another CPU of
+the same domain. A device of a board goes to memory from outside the inner shareable domain, so `dma_rmb` (`dmb oshld`, after it says that it
+is done and before its data is read) and `dma_wmb` (`dmb oshst`, after a descriptor is written and before the device may see it) are for those. No emulator shows the difference.
+
 ## OutSink holds output to the line (2026-12-14, operator vote M80)
 
 `io::OutSink` wrote each `put` and each `core::fmt` piece in its own write: a
