@@ -14,7 +14,7 @@ Generated from note fields — do not edit between the markers
 |---|---|---|---|
 | [[arc-arch81]] | active | 1 |  |
 | [[arc-astra-halcyon-followup]] | active | 4 |  |
-| [[arc-bare-metal]] | active | 2 |  |
+| [[arc-bare-metal]] | active | 4 |  |
 | [[arc-boosty]] | active | 5 |  |
 | [[arc-clade]] | active | 7 |  |
 | [[arc-corvus-srv]] | active | 3 | seam-srv-registry-lifecycle |

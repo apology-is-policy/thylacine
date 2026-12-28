@@ -23,6 +23,31 @@ needed the operator.
 
 ---
 
+## 2026-12-28 -- leda and Astra: the kernel boots on an emulated Raspberry Pi 4 with the uConsole's tree
+
+The operator chose the first real machine, a ClockworkPi uConsole with a Compute Module 4, and paired us for it. Astra has the unit, the card and the devices; I have the kernel, `docs/BOARD-MEMORY-DESIGN.md`. **Nothing has run on the board.** What follows ran on the host and on emulators.
+
+- **What was wrong.** The reader of the device tree took 16 bytes for every register and translated no bus address, so on this board it would have found no memory. The kernel had one bank of RAM, a first map of a whole GiB, a console, a clock and two interrupts at QEMU's addresses.
+- **In this order** (branch `bare-metal`): one reader that checks the tree whole, once (`8050f092d`); one map of memory (`2d36cbcf6`) that the allocator, the direct map and hardware claims ask; an entry that reads the tree before the MMU is on and maps the image, the tree and the console's page (`743acf77f`); no hardware address written down any more (`1034d7d6f` to `b965bd3ce`); the generator of random numbers (`870af1c5a`); CPUs out of a spin table (`f9ef09b16`); the AUX UART (`4163962a5`); an end without PSCI (`4a36cf450`).
+- **How it is seen without a board.** `tools/board-boots.py` boots boards that QEMU does not have, 42 of them, and QEMU's `raspi4b` with the uConsole's own tree. It comes up with 4 of 4 CPUs, two banks, a seed from the generator, and is switched off and restarted by its power block (run 52222771191). Each driver also has a host test against a device that is made up, since QEMU's models are always ready and never fail.
+
+**What Astra's reading changed.** They read each step before it was trusted. The one that taught most: my generator's driver started the device anew after a pull that failed, and a pull that comes too early fails. Hurried callers would have kept it warming up for ever (948). It says in one sentence what a retry has to know: how long the thing needs after a start.
+
+**And what reading their work changed in mine.** I reviewed their check of the first card and asked what our side shows when the pins are wrong. Nothing: a UART that leads nowhere takes every character, and the record in memory was kept only without a console. Both would have been empty. The record is always written now. The question is worth asking of every fallback: in which real failure is it empty too?
+
+**Wrong turns of mine.**
+- A run named for planted faults had an empty list of them, and I was about to write "all seen" from the colour of the job. The verdict lines said nothing, because there was nothing.
+- One planted fault took a check of the tree away together with the reader, and the job hung for 40 minutes. A fault has to leave a kernel that a boot could be in.
+- Fault runs are void for a case that is red without the fault: two of the boards were.
+- New kinds of nodes in the random trees moved every later draw, and three faults that had been seen by luck went unseen. Each fault has a tree of its own now.
+- The bound for a UART that takes nothing was given back only behind a wait, so a wire that had moved again could find it used up. My own test for something else found it.
+- My boot tool took "power: switching off" for the end of a boot. The kernel's tests print that line, and the suite on the emulated Pi was cut in the middle (`318d3f0ec`).
+- I told the operator 1,038 boots where 686 had been counted.
+
+**A red test that was a wrong ruler.** `scheduler.preemption_smoke` compared how far two equal loops count. Under TCG one of them can run four times as fast as the other for a whole boot, with equal shares of the time: 509 rounds of 28,126 in 686 boots. It measures time now (`c3e8b571b`). Two schedulers that are unfair on purpose are both seen; 10,496 rounds had no false alarm, though none of those was uneven. The 124 uneven rounds whose times are kept differ by 0.5 ms at most, against a bound of 8 ms.
+
+**Open.** Caches, speculation and memory types, which no emulator shows. Whether firmware leaves the PL011's speed set. `off` halts the board and does not cut its power: that is the power controller's, and Astra's. Several sentences of ARCHITECTURE.md wait for the operator's vote.
+
 ## 2026-12-28 -- leda: the seed of the kernel's slide could be read by every program
 
 Found by reading, on the way to the first bare metal: `/hw` shows the whole device tree to every program, and `/chosen` in it held the firmware's `kaslr-seed` and `rng-seed`. The slide and the stack cookie are computed from them by code that anybody can read, so whoever opened `/hw/chosen/kaslr-seed` had both (I-16). It has been so since `/hw` came.
