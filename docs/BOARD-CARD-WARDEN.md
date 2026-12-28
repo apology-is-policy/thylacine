@@ -3,8 +3,8 @@
 28 December 2026. This is the broker part of
 [the board storage design](BOARD-STORAGE-DESIGN.md), sections 4 and 6–8.
 The first broker changes build on Leda's card server at `37143511f`.
-For a guest boot use the combined tree through `aec2bab17` or its
-equivalent. It includes the byte service fix, revised card probe,
+For a guest boot use the combined tree through `754c873c2` or its
+equivalent. It includes the byte service fix, bounded card probe,
 buttonless `power-key`, shutdown checks and the shared keeper identity.
 An older driver cannot satisfy the new handshake.
 A boot through both disk services is still pending.
@@ -161,8 +161,44 @@ build and fail its named regression. These checks cover the driver's
 descriptor decision. Only a guest can exercise the subsequent file open
 and readiness write.
 
+## Startup deadline review
+
+Warden gives each required child 100 polls of 100 ms to signal readiness.
+The SD driver budgets 8.5 seconds for startup through sector zero. Time
+to map the controller, prepare memory, post the service and signal
+readiness also matters. Measure from spawn to the readiness line in the
+guest. Polls can return early and scheduling can delay either process.
+
+In `826afda58` a failed read could give recovery five more seconds.
+If CMD13 answered before the first status poll but kept reporting
+PROGRAMMING, the individual command never timed out. Leda
+bounded recovery by the remaining startup time in `2e317ad1e`. Ordinary
+requests keep their separate recovery budget.
+
+A temporary test on the Linux Pi used the model at `754c873c2` with
+`gets_up_after = 190`, `block_ns = 700_000_000`, `cache = Some(false)`,
+one data line and no High Speed. At `Pace::Best` a clean start took
+6,112 ms of model time. On a fresh model, from the final CMD13 (command
+401) onward, the test added a 5 ms sleep after each command and a
+persistent `Fault::Says(3 << 9)`. Removing just the recovery cap in a
+temporary copy made the card error arrive at 11,226 ms, beyond Warden's
+nominal budget. With the cap the same error arrived at 8,508 ms. All
+40 driver tests and this additional case passed. The full case went to
+Leda in Yap 1143. The timings cover only the simulated card startup.
+
 ## Verification and remaining work
 
+* On 28 December at `e95b2301c` the ARM64 Linux Pi passed all 23 Warden
+  tests. All 24 injected faults compiled and failed the intended test,
+  including the changed keeper identity and acceptance of a wait error.
+  The shutdown checker passed 52 tests. Cargo ran the same two libraries
+  with default features disabled, 43 tests in fshalt and nine in power-key.
+* With the combined userspace at `754c873c2`, the 23 Warden tests passed
+  again. On both trees Rust 1.98.1 linked Warden, its QEMU example, cardfs
+  and power-key offline for `aarch64-unknown-none`. Only the example
+  contained the QEMU fixture warning. The existing `outline-atomics`
+  warning remains. Guest startup, persistence across restart and
+  physical card operation remain unverified by these checks.
 * On 28 December after round 53, all 22 Warden tests passed on the
   Linux Pi with the original storage sources and again with Leda's
   `34ca84a6d` card sources and updated CM4 fixture. With those changes
