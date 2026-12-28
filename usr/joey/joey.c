@@ -14156,7 +14156,8 @@ static int joey_main(void) {
             // each other's file identity, the documented AT_SYMLINK_NOFOLLOW
             // reject stays rejected, and the process terminates through Linux
             // exit_group -- so a clean reap is itself the last assertion. A
-            // nonzero status names the failing leg.
+            // nonzero status names the failing leg. Its bundle is granted /net,
+            // so it stays out where go-net does.
             {
                 const char pnative[] = "/bin/viv-pheno-probe";
                 const char pargv[]   = "/bin/viv-pheno-probe\0native";
@@ -14181,91 +14182,95 @@ static int joey_main(void) {
                     return 1;
                 }
 
-                const char hb[] = "/vivarium/pheno/config.json";
-                long hfd = t_open(T_WALK_OPEN_FROM_ROOT, hb, sizeof(hb) - 1,
-                                  T_OPATH);
-                if (hfd < 0) {
-                    t_putstr("joey: V-1b /vivarium/pheno bundle MISSING -- "
-                             "stale pool? re-run tools/build.sh with "
-                             "THYLACINE_MKFS_PRESERVE=0\n");
-                    return 1;
-                }
-                (void)t_close(hfd);
-
-                // STAMP THE MARKER FILE WITH A SENTINEL FIRST. The container
-                // reports its verdict by writing into this file (its exit
-                // status cannot carry a leg number -- Thylacine's status is
-                // boolean at v1.0, task #91), and joey reads it back from
-                // OUTSIDE the container -- which is also what proves Linux
-                // write(64) moved real bytes. The pool is PRESERVEd across
-                // boots, so without this stamp a stale "OK" from a previous
-                // boot would pass a broken run. Same fixture-freshness rule
-                // the LS-CI reset exists for.
-                const char hm[] = "/vivarium/pheno/rootfs/pheno-scratch";
-                long mfd = t_open(T_WALK_OPEN_FROM_ROOT, hm, sizeof(hm) - 1,
-                                  T_OWRITE | T_OTRUNC);
-                if (mfd < 0) {
-                    t_putstr("joey: V-1b marker file unopenable\n");
-                    return 1;
-                }
-                if (t_write(mfd, "??\n", 3) != 3) {
-                    t_putstr("joey: V-1b marker stamp FAILED\n");
-                    (void)t_close(mfd);
-                    return 1;
-                }
-                (void)t_close(mfd);
-
-                const char hname[] = "/bin/viv";
-                const char hargv[] = "/bin/viv\0run\0/vivarium/pheno";
-                struct t_sys_spawn_args hreq = {
-                    .name_va       = (unsigned long)hname,
-                    .argv_data_va  = (unsigned long)hargv,
-                    .name_len      = sizeof(hname) - 1,
-                    .argv_data_len = sizeof(hargv),
-                    .argc          = 3,
-                };
-                long hpid = t_spawn_full_argv(&hreq);
-                if (hpid <= 0) {
-                    t_putstr("joey: V-1b spawn /bin/viv (pheno) FAILED\n");
-                    return 1;
-                }
-                int  hst  = 0;
-                long hgot = t_wait_pid_for((int)hpid, 0, &hst);
-
-                // Read the container's verdict from joey's OWN territory. Do
-                // this whether or not the status is clean: the marker is what
-                // names the failing property, and a wedged/killed container
-                // still leaves whatever it managed to write. Room for a report
-                // that names several legs (the probe's L311-L318 report
-                // together; L319-L328 name up to 13 marks of 6 bytes), not
-                // only the first.
-                char hmark[128];
-                for (unsigned i = 0; i < sizeof(hmark); i++) hmark[i] = 0;
-                long rfd = t_open(T_WALK_OPEN_FROM_ROOT, hm, sizeof(hm) - 1,
-                                  T_OREAD);
-                long hn = (rfd < 0) ? -1 : t_read(rfd, hmark, sizeof(hmark) - 1);
-                if (rfd >= 0) (void)t_close(rfd);
-
-                int marked_ok = (hn >= 3 && hmark[0] == 'O' && hmark[1] == 'K');
-                if (hgot != hpid || hst != 0 || !marked_ok) {
-                    t_putstr("joey: V-1b linux-phenotype leg FAILED marker=");
-                    // The marker is the diagnostic: "L07" names the leg, "??"
-                    // means the container never spoke, "OK" with a nonzero
-                    // status means the exit path itself misbehaved.
-                    if (hn > 0) {
-                        for (long i = 0; i < hn; i++) {
-                            if (hmark[i] == '\n') hmark[i] = 0;
-                        }
-                        t_putstr(hmark);
-                    } else {
-                        t_putstr("<unreadable>");
+                if (!netd_kept) {
+                    t_putstr("joey: V-1b container left out: warden announced no netd\n");
+                } else {
+                    const char hb[] = "/vivarium/pheno/config.json";
+                    long hfd = t_open(T_WALK_OPEN_FROM_ROOT, hb, sizeof(hb) - 1,
+                                      T_OPATH);
+                    if (hfd < 0) {
+                        t_putstr("joey: V-1b /vivarium/pheno bundle MISSING -- "
+                                 "stale pool? re-run tools/build.sh with "
+                                 "THYLACINE_MKFS_PRESERVE=0\n");
+                        return 1;
                     }
-                    t_putstr(" status=");
-                    t_putstr(itoa_dec(hst, pbuf, sizeof(pbuf)));
-                    t_putstr("\n");
-                    return 1;
+                    (void)t_close(hfd);
+
+                    // STAMP THE MARKER FILE WITH A SENTINEL FIRST. The container
+                    // reports its verdict by writing into this file (its exit
+                    // status cannot carry a leg number -- Thylacine's status is
+                    // boolean at v1.0, task #91), and joey reads it back from
+                    // OUTSIDE the container -- which is also what proves Linux
+                    // write(64) moved real bytes. The pool is PRESERVEd across
+                    // boots, so without this stamp a stale "OK" from a previous
+                    // boot would pass a broken run. Same fixture-freshness rule
+                    // the LS-CI reset exists for.
+                    const char hm[] = "/vivarium/pheno/rootfs/pheno-scratch";
+                    long mfd = t_open(T_WALK_OPEN_FROM_ROOT, hm, sizeof(hm) - 1,
+                                      T_OWRITE | T_OTRUNC);
+                    if (mfd < 0) {
+                        t_putstr("joey: V-1b marker file unopenable\n");
+                        return 1;
+                    }
+                    if (t_write(mfd, "??\n", 3) != 3) {
+                        t_putstr("joey: V-1b marker stamp FAILED\n");
+                        (void)t_close(mfd);
+                        return 1;
+                    }
+                    (void)t_close(mfd);
+
+                    const char hname[] = "/bin/viv";
+                    const char hargv[] = "/bin/viv\0run\0/vivarium/pheno";
+                    struct t_sys_spawn_args hreq = {
+                        .name_va       = (unsigned long)hname,
+                        .argv_data_va  = (unsigned long)hargv,
+                        .name_len      = sizeof(hname) - 1,
+                        .argv_data_len = sizeof(hargv),
+                        .argc          = 3,
+                    };
+                    long hpid = t_spawn_full_argv(&hreq);
+                    if (hpid <= 0) {
+                        t_putstr("joey: V-1b spawn /bin/viv (pheno) FAILED\n");
+                        return 1;
+                    }
+                    int  hst  = 0;
+                    long hgot = t_wait_pid_for((int)hpid, 0, &hst);
+
+                    // Read the container's verdict from joey's OWN territory. Do
+                    // this whether or not the status is clean: the marker is what
+                    // names the failing property, and a wedged/killed container
+                    // still leaves whatever it managed to write. Room for a report
+                    // that names several legs (the probe's L311-L318 report
+                    // together; L319-L328 name up to 13 marks of 6 bytes), not
+                    // only the first.
+                    char hmark[128];
+                    for (unsigned i = 0; i < sizeof(hmark); i++) hmark[i] = 0;
+                    long rfd = t_open(T_WALK_OPEN_FROM_ROOT, hm, sizeof(hm) - 1,
+                                      T_OREAD);
+                    long hn = (rfd < 0) ? -1 : t_read(rfd, hmark, sizeof(hmark) - 1);
+                    if (rfd >= 0) (void)t_close(rfd);
+
+                    int marked_ok = (hn >= 3 && hmark[0] == 'O' && hmark[1] == 'K');
+                    if (hgot != hpid || hst != 0 || !marked_ok) {
+                        t_putstr("joey: V-1b linux-phenotype leg FAILED marker=");
+                        // The marker is the diagnostic: "L07" names the leg, "??"
+                        // means the container never spoke, "OK" with a nonzero
+                        // status means the exit path itself misbehaved.
+                        if (hn > 0) {
+                            for (long i = 0; i < hn; i++) {
+                                if (hmark[i] == '\n') hmark[i] = 0;
+                            }
+                            t_putstr(hmark);
+                        } else {
+                            t_putstr("<unreadable>");
+                        }
+                        t_putstr(" status=");
+                        t_putstr(itoa_dec(hst, pbuf, sizeof(pbuf)));
+                        t_putstr("\n");
+                        return 1;
+                    }
+                    t_putstr("joey: V-1b phenotype (native + containered linux) PASS\n");
                 }
-                t_putstr("joey: V-1b phenotype (native + containered linux) PASS\n");
 
                 // === VIVARIUM V-1b-loc: the phenotype MOUNT mechanism, bare
                 // spawned. The container leg above declared the phenotype

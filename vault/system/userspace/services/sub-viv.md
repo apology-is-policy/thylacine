@@ -54,7 +54,7 @@ usage. The manifest subset read from `config.json`:
 | `process.args` | argv; `args[0]` is the entrypoint |
 | `process.env` | becomes the container's entire environment |
 | `process.cwd` | must be absolute |
-| `annotations["org.thylacine.net"]` | `"granted"` binds `/net` |
+| `annotations["org.thylacine.net"]` | `"granted"` binds `/net`, and refuses the run where no network is mounted there |
 | `annotations["org.thylacine.phenotype"]` | `"linux"` sets `SPAWN_PHENO_LINUX` |
 | `annotations["org.thylacine.sigpipe-selftest"]` | `"yes"` — the bundle-scoped signal probe |
 
@@ -117,6 +117,12 @@ the pool, the rootfs's own session, so a noexec `/tmp` would refuse every exec i
 the rootfs; it keeps the verdict the rootfs's `/tmp` had. The git-net bundle's
 push target moved from its `rootfs/tmp` to `/etc/gitnet`, since a file baked
 into the rootfs's `/tmp` is now hidden.
+
+**`/net` has to be a network.** The verdict above goes by device, so any other bind from the container's own disk would take
+exec from that whole disk. `/net` can be one: a start with a network makes the directory in the pool, and it stays there when a later start has
+none (no device, or a netd that never came up). viv compares the device of `/net` with those of `/` and of the rootfs (`mounted_apart`)
+and refuses the run in words. Before that every program of a container with the grant was refused with EACCES. Seen on 2026-12-28 on
+QEMU's Raspberry Pi, with a pool that had been started on `virt`.
 
 **The phenotype declaration lands at exactly one call.** The diorama is a
 native Thylacine server that happens to serve a Linux-shaped world, so it

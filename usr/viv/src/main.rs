@@ -106,6 +106,17 @@ fn open_from_root(path: &str, omode: u32) -> i64 {
     unsafe { t_open(T_WALK_OPEN_FROM_ROOT, path.as_ptr(), path.len(), omode) }
 }
 
+/// The device that an open file lies on (`struct t_stat`'s devno).
+fn device_of(fd: i64) -> Option<u64> {
+    let mut st = [0u64; 11];
+    (unsafe { t_fstat(fd, st.as_mut_ptr().cast()) } == 0).then_some(st[10])
+}
+
+/// Whether `net` is a tree of its own, and not a directory of a disk that `beside` lie on.
+fn mounted_apart(net: i64, beside: &[i64]) -> bool {
+    device_of(net).is_some_and(|net| beside.iter().all(|&fd| device_of(fd).is_some_and(|d| d != net)))
+}
+
 /// Read a whole file, bounded. None on open failure, over-bound, or any read
 /// error.
 fn read_file_bounded(path: &str, cap: usize) -> Option<Vec<u8>> {
@@ -685,6 +696,14 @@ fn run(bundle: &str, stdio_born: bool, notes: Option<&Notes>) -> Result<i64, Str
         let fd = open_from_root("/net", T_OPATH);
         if fd < 0 {
             fail!("manifest grants /net but /net is unreachable");
+        }
+        // A start without a network leaves the directory of an earlier one. Bound MNOEXEC below, it
+        // would take exec from its whole disk, for that rule goes by device, and the entrypoint with it.
+        let top = open_from_root("/", T_OPATH);
+        let apart = mounted_apart(fd, &[top, rootfs]);
+        let _ = unsafe { t_close(top) };
+        if !apart {
+            fail!("manifest grants /net but no network is mounted there");
         }
         fd
     } else {
