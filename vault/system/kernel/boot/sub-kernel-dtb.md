@@ -135,8 +135,10 @@ from a second chip (found by Astra). The answer is the first entry of `interrupt
 controller is the one that the kernel drives (`gic_node`): up the tree, by `interrupt-parent`
 where a node has one, to the first with `#interrupt-cells`. Everything that is not a plain shared
 line is refused and nothing is written: an `interrupts-extended` beside it, which would count
-instead and is not read here, a length that is no whole number of entries, a trigger other than
-the rising edge and the high level, a phandle that two nodes have. The console and the clock
+instead and is not read here, a length that is no whole number of entries, flags that are anything
+but the rising edge or the high level alone, a fourth cell that is not zero, a phandle that two
+nodes have. What else the flags and the fourth cell can hold names the CPUs of a private interrupt. `dtb_timer_ppi` reads the
+virtual timer's private interrupt by the same rules. The console and the clock
 chip's alarm use it ([[sub-kernel-uart]], [[sub-kernel-timer]]).
 
 **Relocation to a kernel buffer.** The blob is copied to buddy-allocated pages

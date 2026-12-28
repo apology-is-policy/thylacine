@@ -147,7 +147,9 @@ def dtc_agrees(blobs: list[pathlib.Path]) -> bool:
     """dtc reads each blob, and what it writes is for us the same tree."""
     odd = []
     for blob in blobs:
-        run = subprocess.run(["dtc", "-q", "-f", "-I", "dtb", "-O", "dtb", str(blob)], capture_output=True)
+        # Not with this check: it ends dtc where a cell has two words.
+        run = subprocess.run(["dtc", "-q", "-f", "-W", "no-interrupts_property",
+                              "-I", "dtb", "-O", "dtb", str(blob)], capture_output=True)
         if run.returncode != 0 or not same_tree(run.stdout, blob.read_bytes()):
             odd.append(blob.name)
     if odd:

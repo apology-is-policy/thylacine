@@ -21,6 +21,7 @@
 #include <thylacine/spinlock.h>
 #include <thylacine/types.h>
 
+#include "../arch/arm64/mmio.h"
 #include "../arch/arm64/mmu.h"
 #include "../arch/arm64/uart.h"
 #include "../mm/phys.h"
@@ -386,10 +387,17 @@ bool kobj_mmio_test_reservation_union(void) {
 static void reserve_compat(const char *compat) {
     for (u32 node = DTB_NODE_NONE; dtb_next_compat(compat, &node); ) {
         const int n = dtb_node_regs(node);
+        bool placed = n >= 0;
         for (int i = 0; i < n; i++) {
             u64 pa, size;
-            if (dtb_node_reg(node, (u32)i, &pa, &size) == DTB_REG_OK) reserve_kernel_range(pa, (size_t)size, compat);
+            const enum dtb_reg got = dtb_node_reg(node, (u32)i, &pa, &size);
+            if (got == DTB_REG_OK) reserve_kernel_range(pa, (size_t)size, compat);
+            placed = placed && got != DTB_REG_BAD;
         }
+        if (placed) continue;
+        uart_puts("  mmio: not held, for the device tree does not place them: registers of ");
+        uart_puts(compat);
+        uart_puts("\n");
     }
 }
 

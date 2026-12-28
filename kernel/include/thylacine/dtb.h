@@ -219,6 +219,10 @@ bool dtb_get_compat_prop(const char *compat, const char *prop,
 // Ask it of the node that the registers are from: the next one of its kind is another device.
 bool dtb_node_spi(u32 node, u32 gic, u32 *out_intid, bool *out_level);
 
+// The INTID of the virtual timer, an interrupt that each CPU has for itself. Its line is a
+// level by the architecture, whatever the tree's flags say. False as above.
+bool dtb_timer_ppi(u32 gic, u32 *out_intid);
+
 // PCI INTx -> GIC INTID routing (pci-1a, the virtio-PCI transport).
 //
 // Parse the PCIe host bridge's `interrupt-map` (compatible =

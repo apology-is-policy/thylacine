@@ -60,6 +60,7 @@ node local_intc@40000000 on 1 ff800000+100
 node mailbox@7e00b880 on 1 fe00b880+40
 node cpu@0 on 0
 initrd 8000000-8400000
+timer 27
 stdout serial@7e215040
 """
 VIRT = """
@@ -105,6 +106,8 @@ def boards() -> dict[str, tuple[bytes, str]]:
     dev = "dev { interrupts = <0 7 4>; };"
     lines = """/dts-v1/; / { interrupt-parent = <1>;
      pic { phandle = <1>; compatible = "arm,gic-400"; #interrupt-cells = <3>; }; """ + dev + " };"
+    clock = lines.replace(dev, 'timer { compatible = "arm,armv8-timer"; interrupts = <1 13 4>, <1 14 4>, <1 11 4>; };')
+    four = ("#interrupt-cells = <3>;", "#interrupt-cells = <4>;"), ('"arm,gic-400"', '"arm,gic-v3"')
 
     def console(path: str, *more) -> bytes:
         return blob(cm4, (named, f'stdout-path = "{path}";'), *more)
@@ -139,6 +142,24 @@ def boards() -> dict[str, tuple[bytes, str]]:
         "alias-of-no-string": (blob(cm4, ('serial0 = "/soc/serial@7e215040";', f"serial0 = [{b'/memory/'.hex()}];")), "stdout bad"),
         "alias-of-no-path": (blob(cm4, ('serial0 = "/soc/serial@7e215040";', 'serial0 = "?memory";')), "stdout bad"),
         "line": (blob(lines), "line 39 level"),
+        "line-of-an-edge": (blob(lines, ("<0 7 4>", "<0 7 1>")), "line 39 edge"),
+        "line-that-is-private": (blob(lines, ("<0 7 4>", "<1 7 4>")), ""),
+        "line-with-cpus-in-its-flags": (blob(lines, ("<0 7 4>", "<0 7 0x104>")), ""),
+        "line-of-four-cells": (blob(lines, *four, ("<0 7 4>", "<0 7 4 0>")), "line 39 level"),
+        "line-with-cpus-in-its-fourth-cell": (blob(lines, *four, ("<0 7 4>", "<0 7 4 1>")), ""),
+        "line-of-an-unreadable-parent": (blob(lines, ("interrupt-parent = <1>;", "interrupt-parent = <1 0>;")), ""),
+        "timer": (blob(clock), "timer 27"),
+        "timer-of-four-cells": (blob(clock, *four, ("<1 13 4>, <1 14 4>, <1 11 4>", "<1 13 4 0>, <1 14 4 0>, <1 11 4 0>")), "timer 27"),
+        "timer-of-some-cpus": (blob(clock, *four, ("<1 13 4>, <1 14 4>, <1 11 4>", "<1 13 4 0>, <1 14 4 0>, <1 11 4 9>")), ""),
+        "timer-with-names": (blob(clock, ("interrupts =", 'interrupt-names = "virt", "phys", "sec-phys"; interrupts =')), ""),
+        "timer-of-two": (blob(clock, (", <1 11 4>", "")), ""),
+        # Behind the list there are bytes that would pass for a third: a node's token and its name.
+        "timer-of-two-and-a-node": (fdt.encode([t for token in fdt.decode(blob(clock, (", <1 11 4>", "; inner { }")))[0]
+                                                for t in ([("node", "")] if token == ("node", "inner") else [token])]), ""),
+        "timer-that-is-shared": (blob(clock, ("<1 11 4>", "<0 11 4>")), ""),
+        "timer-past-the-last": (blob(clock, ("<1 11 4>", "<1 16 4>")), ""),
+        "timer-that-is-off": (blob(clock, ("interrupts =", 'status = "disabled"; interrupts =')), ""),
+        "line-of-unreadable-cells": (blob(lines, ("#interrupt-cells = <3>;", "#interrupt-cells = <3 0>;")), ""),
         "line-of-the-handle-of-nobody": (blob(lines, ("interrupt-parent = <1>;", "interrupt-parent = <0>;"), ("phandle = <1>;", "phandle = <0>;")), ""),
         "line-of-two-handles": (blob(lines, (dev, "other { phandle = <1>; }; " + dev)), ""),
         "line-beside-an-unreadable-handle": (blob(lines, (dev, "other { phandle = <1 0>; }; " + dev)), ""),
@@ -342,8 +363,8 @@ def stdout(root: Node) -> Node | None:
     return node
 
 
-def line(node: Node, every: list[Node]) -> str:
-    """The shared line that a node's first interrupt is, of the GIC that the kernel takes."""
+def interrupts(node: Node, every: list[Node]) -> list[tuple[int, int, int, int]]:
+    """What a node has at the GIC that the kernel takes, each with a 0 where it has no fourth cell."""
     those = [n for kind in ("arm,gic-v3", "arm,gic-400", "arm,cortex-a15-gic") for n in every if n.on() and kind in n.kinds()]
     if node.has("interrupts-extended") or not those:
         raise Bad
@@ -371,10 +392,26 @@ def line(node: Node, every: list[Node]) -> str:
             break
     if up is not gic or not (cells_ == 3 or cells_ == 4 and "arm,gic-v3" in gic.kinds()) or not row or len(row) % (4 * cells_):
         raise Bad
-    kind, number, flags = struct.unpack(">3I", row[:12])
-    if kind != 0 or number >= 988 or flags & 0xf not in (1, 4):
+    return [(*struct.unpack(">3I", row[at:at + 12]), any(row[at + 12:at + 4 * cells_])) for at in range(0, len(row), 4 * cells_)]
+
+
+def timer(order: list[Node], every: list[Node]) -> str:
+    """The private interrupt that the CPUs' virtual timer has: the third of the first one that is on."""
+    those = [n for n in order if n.on() and "arm,armv8-timer" in n.kinds()]
+    if not those or those[0].has("interrupt-names"):
         raise Bad
-    return f"line {32 + number} {'level' if flags & 0xf == 4 else 'edge'}"
+    rows = interrupts(those[0], every)
+    if len(rows) < 3 or rows[2][0] != 1 or rows[2][1] >= 16 or rows[2][3]:
+        raise Bad
+    return f"timer {16 + rows[2][1]}"
+
+
+def line(node: Node, every: list[Node]) -> str:
+    """The shared line that a node's first interrupt is."""
+    kind, number, flags, more = interrupts(node, every)[0]
+    if kind != 0 or number >= 988 or flags not in (1, 4) or more:
+        raise Bad
+    return f"line {32 + number} {'level' if flags == 4 else 'edge'}"
 
 
 def model(tokens: list[tuple], reserve: list[tuple[int, int]]) -> tuple[str, list[tuple[int, str]]]:
@@ -444,6 +481,10 @@ def model(tokens: list[tuple], reserve: list[tuple[int, int]]) -> tuple[str, lis
             lines.append("initrd bad")
         elif first < last:
             lines.append(f"initrd {first:x}-{last:x}")
+    try:
+        lines.append(timer(order, every))
+    except Bad:
+        pass
     try:
         console = stdout(root)
         lines += [f"stdout {console.name or '/'}"] if console else []
@@ -515,18 +556,33 @@ class Random:
         r, props = self.r, []
         if self.often(0.5):
             row = [r.choices([0, 1, 2], [9, 1, 1])[0], r.choice([0, 1, 5, 200, 987, 988, 1 << 31]), r.choice([1, 4, 4, 0x104, 0, 2, 8])]
-            row += [7] * r.choice([0, 0, 0, 1, 1, 3])
+            row += r.choice([[], [], [], [0], [0], [1], [7] * 3, [0] * 5])
             props.append(("interrupts", struct.pack(f">{len(row)}I", *row)[:8 if self.often(0.05) else None]))
         if self.often(0.04):
             props.append(("interrupts-extended", self.handle() + struct.pack(">3I", 0, 6, 4)))
         return props + ([("interrupt-parent", self.handle())] if self.often(0.15) else [])
 
+    def timer(self) -> None:
+        """Mostly at a controller that is there, with as many cells as that one wants."""
+        r, row = self.r, []
+        handle, width = r.choice(self.pics or [(self.handle(), 3)])
+        fourth = [0] * (width - 3) if self.often(0.9) else r.choice([[], [0], [1]])
+        for _ in range(r.choices([4, 5, 3, 2], [8, 2, 2, 1])[0]):
+            row += [r.choices([1, 0], [12, 1])[0], r.choice([13, 14, 11, 10, 15, 16, 0]), r.choice([4, 8, 0xf08, 0x104]), *fourth]
+        self.begin("timer", [("compatible", r.choice([b"arm,armv8-timer\0", b"arm,armv8-timer\0", b"arm,armv8-timer\0arm,armv7-timer\0", b"arm,armv7-timer\0"])),
+                             ("interrupts", struct.pack(f">{len(row)}I", *row)),
+                             *([("interrupt-parent", handle)] if self.often(0.9) else []),
+                             *([("interrupt-names", b"virt\0phys\0")] if self.often(0.1) else [])])
+        self.put("end")
+
     def controller(self) -> None:
         r = self.r
         kind = r.choice(["arm,gic-v3", "arm,gic-400", "arm,cortex-a15-gic", "k,a\0arm,gic-400", "arm,gic"])
         props = [("phandle", self.handle()), ("compatible", kind.encode() + b"\0")] + self.interrupts()
+        width = r.choices([3, 4, 1, 2, 5], [16, 6, 1, 1, 1])[0]
         if self.often(0.9):
-            props.append(("#interrupt-cells", cells(r.choices([3, 4, 1, 2, 5], [16, 6, 1, 1, 1])[0], 1) + (bytes(4) if self.often(0.02) else b"")))
+            props.append(("#interrupt-cells", cells(width, 1) + (bytes(4) if self.often(0.02) else b"")))
+        self.pics.append((props[0][1], width))
         self.begin("pic", props)
         self.put("end")
 
@@ -613,7 +669,7 @@ class Random:
         r = self.r
         ac, sc = r.choice([1, 2]), r.choice([1, 2])
         areas = [(self.somewhere(ac), 4 * r.randrange(4, 64)) for _ in range(6)]
-        self.tokens = [("node", "")]
+        self.tokens, self.pics = [("node", "")], []
         for key, value in [("#address-cells", cells(ac, 1)), ("#size-cells", cells(sc, 1))]:
             self.put("prop", key, value)
         if self.often(0.8):
@@ -645,6 +701,8 @@ class Random:
                 for _ in range(r.randrange(0, 4)):
                     self.device(areas, ac, sc, "held", [(k, b"") for k in ("no-map", "reusable") if self.often(0.4)])
                 self.put("end")
+        for _ in range(r.choices([0, 1, 2], [1, 9, 2])[0]):
+            self.timer()
         if ac == 2:                                      # its end wraps to 0
             memory = [("device_type", b"memory\0")] if self.often(0.5) else []
             self.begin("top", [("reg", cells(TOP - 7, ac) + cells(8, sc))] + memory)
@@ -824,19 +882,27 @@ FAULTS: dict[str, tuple[str, ...]] = {
     "node_from_its_nops": ("        uint32_t tok = walker_next(&w, &name, NULL, NULL, NULL);\n        if (tok == FDT_END) return false;", "        const uint8_t *was = w.cur;\n        uint32_t tok = walker_next(&w, &name, NULL, NULL, NULL);\n        if (tok == FDT_END) return false;",
                            "*node = (u32)((const uint8_t *)name - dtb_struct_base()) - 4u;", "*node = (u32)(was - dtb_struct_base());"),
     # Interrupts.
-    "line_of_any_controller": ("&cells) || controller != gic) return false;", "&cells)) return false;"),
-    "line_beside_extended": ('if (node_prop(node, "interrupts-extended", &p, &len) != 0) return false;', ""),
-    "line_of_any_sense": ("if (sense != DTB_IRQ_EDGE_RISING && sense != DTB_IRQ_LEVEL_HIGH) return false;", ""),
-    "line_with_more_behind": ("if (len == 0 || len % (cells * 4u) != 0) return false;", "if (len < cells * 4u) return false;"),
+    "line_of_any_controller": ("&cells) || controller != gic) return NULL;", "&cells)) return NULL;"),
+    "line_beside_extended": ('if (node_prop(node, "interrupts-extended", &p, &len) != 0) return NULL;', ""),
+    "line_of_any_sense": ("if (flags != DTB_IRQ_EDGE_RISING && flags != DTB_IRQ_LEVEL_HIGH) return false;", ""),
+    "line_with_more_behind": ("if (len % entry != 0 || idx >= len / entry) return NULL;", "if (idx >= len / entry) return NULL;"),
     "line_by_place_alone": ("        if (named) {\n            if (!node_by_phandle", "        if (named && node == DTB_NODE_ROOT) {\n            if (!node_by_phandle"),
     "line_one_step_up": ("step < 2 * DTB_MAX_DEPTH", "step < 1"),
-    "line_of_any_length": ("if (len == 0 || len % (cells * 4u) != 0) return false;", ""),
-    "line_of_five_cells": ("if (cells != DTB_GIC_INT_CELLS && (cells != DTB_GIC_INT_CELLS + 1u || !dtb_node_compat(gic, \"arm,gic-v3\"))) return false;", "if (cells < DTB_GIC_INT_CELLS) return false;"),
-    "line_of_four_cells_on_any": (" || !dtb_node_compat(gic, \"arm,gic-v3\"))) return false;", ")) return false;"),
+    "list_too_short": ("if (len % entry != 0 || idx >= len / entry) return NULL;", "if (len % entry != 0) return NULL;"),
+    "line_of_five_cells": ("if (cells != DTB_GIC_INT_CELLS && (cells != DTB_GIC_INT_CELLS + 1u || !dtb_node_compat(gic, \"arm,gic-v3\"))) return NULL;", "if (cells < DTB_GIC_INT_CELLS) return NULL;"),
+    "line_of_four_cells_on_any": (" || !dtb_node_compat(gic, \"arm,gic-v3\"))) return NULL;", ")) return NULL;"),
     "line_of_three_cells_alone": ("cells != DTB_GIC_INT_CELLS && (cells != DTB_GIC_INT_CELLS + 1u || !dtb_node_compat(gic, \"arm,gic-v3\"))", "cells != DTB_GIC_INT_CELLS"),
     "private_line": ("if (prop_be32(p) != DTB_GIC_SPI_TYPE || number", "if (number"),
-    "line_past_the_last": (" || number >= DTB_GIC_SPI_COUNT) return false;\n    if (sense", ") return false;\n    if (sense"),
-    "always_a_level": ("*out_level = sense == DTB_IRQ_LEVEL_HIGH;", "*out_level = true;"),
+    "line_past_the_last": (" || number >= DTB_GIC_SPI_COUNT) return false;", ") return false;"),
+    "always_a_level": ("*out_level = flags == DTB_IRQ_LEVEL_HIGH;", "*out_level = true;"),
+    "line_by_the_low_bits": ("flags = prop_be32(p + 8);", "flags = prop_be32(p + 8) & DTB_IRQ_SENSE_MASK;"),
+    "fourth_cell_unseen": ("return cells > DTB_GIC_INT_CELLS && prop_be32(p + 12) != 0 ? NULL : p;", "return p;"),
+    "timer_first": ("#define DTB_TIMER_VIRTUAL    2u", "#define DTB_TIMER_VIRTUAL    0u"),
+    "timer_second": ("#define DTB_TIMER_VIRTUAL    2u", "#define DTB_TIMER_VIRTUAL    1u"),
+    "timer_shared": ("prop_be32(p) != DTB_GIC_PPI_TYPE || ", ""),
+    "timer_past_the_last": (" || prop_be32(p + 4) >= DTB_GIC_PPI_COUNT", ""),
+    "timer_by_place_despite_names": ('if (node_prop(node, "interrupt-names", &p, &len) != 0) return false;', ""),
+    "every_entry_is_the_first": ("p += (size_t)idx * entry;", ""),
     "handle_twice": ("if (found++) return false;", "if (found++) continue;", "    return found == 1;\n", "    return found != 0;\n"),
     "handle_of_nobody": ("if (phandle == 0 || phandle == 0xffffffffu) return false;", ""),
     "handle_unreadable": ("if (has < 0 || (has && len != 4)) return false;", "if (has < 0 || (has && len != 4)) continue;"),
@@ -917,7 +983,7 @@ def main() -> int:
         want[name] = f"health {health}\n", []
     rare = [f"{answer} behind {depth} buses" for depth in range(4) for answer in ("ok", "bad", "none")
             if tally[depth, answer] < (10 if answer == "none" or depth == 0 else 100)]
-    rare += [word for word in ("bank", "away", "keep", "hold", "initrd", "initrd bad", "stdout", "stdout bad", "line") if words[word] < 5]
+    rare += [word for word in ("bank", "away", "keep", "hold", "initrd", "initrd bad", "stdout", "stdout bad", "line", "timer") if words[word] < 5]
     if rare:
         print(f"FAIL: the random trees hardly ask for: {rare}: {dict(tally)} {dict(words)}")
         return 1

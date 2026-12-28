@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """The entry of the kernel and its console on boards that QEMU's `virt` is not.
 
-usage: tools/board-boots.py --logs DIR [--jobs N] [--only NAME...] [--list]
+usage: tools/board-boots.py --logs DIR [--jobs N] [--only NAME...] [--pi] [--list]
                                 [--seconds N] [--went REGEX]
 
 Each case is one short boot of build/kernel under tools/run-vm.sh. QEMU writes down the
 device tree it would hand over, the case changes it, and the first CPU is started by way
 of the debugger's port: its x0 and its pc are the case's own, as a board's loader would
 have set them. So a tree can lie anywhere, or nowhere, and the image too.
+
+The names that begin with pi4 are QEMU's Raspberry Pi 4 (QEMU 9 or later, and dtc), whose
+GIC-400, PL011, spin tables and EL2 are at the places they have on the uConsole's board.
+They get that board's own tree (tools/host-tests/dtb/uconsole-cm4.dts), with less memory
+behind it and with seeds. They are left out unless named or asked for with --pi.
 
 Some of these boards have no console that the kernel may use. Then nothing at all may come
 out of the serial port, and what it prints is read from its memory (struct uart_kept,
@@ -42,6 +47,8 @@ RAM_MIB = 2048
 IMAGE = RAM + 0x80000                   # where QEMU loads the kernel
 OTHER = 0x50080000                      # a second copy, in its 2 MiB as it has to be
 TREE = 0xBFC00000                       # near the end of RAM, away from what QEMU loads
+PI_IMAGE = 0x80000
+PI_TREE = 0x2E000000
 KEPT = struct.Struct("<8sIIQ16384s")
 ENDS = re.compile(r"^EXTINCTION: .*|^Thylacine boot OK", re.M)
 WENT = r"EXTINCTION: joey: bin/joey not found|Thylacine boot OK"
@@ -104,16 +111,19 @@ def cells(*pairs: int) -> bytes:
 
 UART = "pl011@9000000"
 CLOCK = "pl031@9010000"
+GIC = "intc@8000000"
+NOWHERE = 0xFFFFFFFFFFFFF800     # with what is behind it, past the last address there is
 MEMORY = "memory@40000000"
 
 
 class Case:
     """A board: what is changed in its tree, how it is entered, and what must come of it."""
 
-    def __init__(self, change=None, *, says: list[str], silent=False, reserve=(), entry=IMAGE, tree=TREE,
-                 x0: int | None = None, cut: int | None = None, stop=0):
+    def __init__(self, change=None, *, says: list[str | re.Pattern], silent=False, reserve=(), entry=IMAGE, tree=TREE,
+                 x0: int | None = None, cut: int | None = None, stop=0, pi=False):
         self.change, self.says, self.silent, self.reserve = change, says, silent, list(reserve)
         self.entry, self.tree, self.x0, self.cut, self.stop = entry, tree, tree if x0 is None else x0, cut, stop
+        self.pi = pi
 
     def blob(self, base: bytes) -> bytes:
         tokens, reserve = fdt.decode(base)
@@ -156,6 +166,28 @@ def two_clocks(t: list[tuple]) -> None:
          ("interrupts", struct.pack(">3I", 0, 2, 4)))
 
 
+def frames(*areas: int):
+    """What the interrupt controller's node says of its registers."""
+    return lambda t: prop(t, GIC, "reg", cells(*areas))
+
+
+def another_uart(t: list[tuple]) -> None:
+    node(t, "", "serial@9050000", ("compatible", b"arm,pl011\0arm,primecell\0"), ("reg", cells(NOWHERE, 0x1000)))
+
+
+def pi4(console: bytes | None = None):
+    def change(t: list[tuple]) -> None:
+        """The second bank ends where QEMU's memory does, and there is no file system."""
+        prop(t, "memory@0", "reg", struct.pack(">6I", 0, 0, 0x3B400000, 0, 0x40000000, 0x40000000))
+        prop(t, "chosen", "linux,initrd-start", None)
+        prop(t, "chosen", "linux,initrd-end", None)
+        prop(t, "chosen", "rng-seed", os.urandom(64))
+        prop(t, "chosen", "kaslr-seed", os.urandom(8))
+        if console:
+            prop(t, "chosen", "stdout-path", console + b"\0")
+    return change
+
+
 def none(t: list[tuple]) -> None:
     gone(t, UART)
     prop(t, "chosen", "stdout-path", None)
@@ -170,6 +202,10 @@ def board(t: list[tuple]) -> None:
     node(t, "reserved-memory", "log@90100000", ("reg", cells(0x90100000, 0x23000)))
 
 
+UNPLACED = "EXTINCTION: gic_init: the device tree does not place all of the interrupt controller's registers"
+UNFIT = re.compile("EXTINCTION: gic_init: the GICv[23] distributor's registers cannot be used")
+# QEMU's Raspberry Pi 4 has none of the devices that the kernel takes strong random bytes from.
+UNSEEDED = "EXTINCTION: CSPRNG unseeded"
 NO_CONSOLE = "  uart: none: {}; what is printed stays in memory"
 CASES = {
     "as_it_is": Case(says=["  uart: 0xffff8", "  dtb:  0x00000000bfc00000 (parsed)", WENT]),
@@ -195,8 +231,16 @@ CASES = {
     # The registers of one chip never go with the line of another, and a line has one owner.
     "second_clock_has_the_line": Case(two_clocks, says=["  clock: compared with the clock chip once a minute (no alarm)", WENT]),
     "one_line_for_two": Case(lambda t: prop(t, UART, "interrupts", struct.pack(">3I", 0, 2, 4)),
-                             says=["  clock: compared with the clock chip once a minute (its alarm is INTID 34)",
-                                   "  cons:  no input: the console has no interrupt that we can take", WENT]),
+                             says=["  cons:  UART RX live (INTID 34)", "  clock: compared with the clock chip once a minute (no alarm)", WENT]),
+    "clock_at_an_odd_place": Case(lambda t: prop(t, CLOCK, "reg", cells(0x9010002, 0x1000)),
+                                  says=["  clock: no clock chip to compare it with", WENT]),
+    # Registers that cannot be placed. Those of the interrupt controller stop the boot, whoever
+    # would use them, for no driver could be kept from them.
+    "another_uart_is_nowhere": Case(another_uart, says=["  mmio: not held, for the device tree does not place them: registers of arm,pl011", WENT]),
+    "a_frame_is_nowhere": Case(frames(0x8000000, 0x10000, 0x80A0000, 0xF60000, NOWHERE, 0x1000), says=[UNPLACED]),
+    "one_frame_alone": Case(frames(0x8000000, 0x10000), says=[UNPLACED]),
+    "a_frame_too_short": Case(frames(0x8000000, 4, 0x80A0000, 0xF60000), says=[UNFIT]),
+    "a_frame_at_an_odd_place": Case(frames(0x8000200, 0x10000, 0x80A0000, 0xF60000), says=[UNFIT]),
     # Other places.
     "tree_below_image": Case(tree=RAM + 0x10000, says=["  dtb:  0x0000000040010000 (parsed)", WENT]),
     "image_elsewhere": Case(entry=OTHER, says=["  uart: 0xffff8", WENT]),
@@ -213,6 +257,13 @@ CASES = {
     "image_misplaced": Case(entry=0x50200000, silent=True, says=[], stop=1),
     "tree_in_image": Case(x0=IMAGE + 0x4000, silent=True, says=[], stop=2),
     "tree_into_image": Case(tree=IMAGE - 0x1000, cut=0x1000, silent=True, says=[], stop=2),
+    # The Raspberry Pi 4. As the uConsole's firmware has it, its console is one without a driver.
+    "pi4": Case(pi4(b"/soc/serial@7e201000"), pi=True, entry=PI_IMAGE, tree=PI_TREE,
+                says=["  el-entry: EL2 -> EL1", "  bank: 0x0000000040000000 to 0x0000000080000000", "  uart: 0xffff8",
+                      "  gic:  v2 dist PA=0x00000000ff841000", UNSEEDED]),
+    "pi4_as_the_uconsole": Case(pi4(), pi=True, entry=PI_IMAGE, tree=PI_TREE, silent=True,
+                                says=[NO_CONSOLE.format("no driver for the one that the device tree names"),
+                                      "  gic:  v2 dist PA=0x00000000ff841000", UNSEEDED]),
 }
 
 
@@ -290,6 +341,20 @@ def guest(work: pathlib.Path, sockets: pathlib.Path, *more: str) -> subprocess.P
                                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
 
 
+def pi_guest(work: pathlib.Path, sockets: pathlib.Path, *more: str) -> subprocess.Popen:
+    command = [os.environ.get("THYLACINE_QEMU", "qemu-system-aarch64"), "-M", "raspi4b", "-kernel", str(ROOT / "build/kernel/thylacine.bin"),
+               "-display", "none", "-monitor", "none", "-qmp", f"unix:{sockets / 'q'},server=on,wait=off",
+               "-serial", f"file:{work / 'serial'}", "-serial", f"file:{work / 'aux'}"]
+    with (work / "qemu").open("wb") as log:
+        return subprocess.Popen([*command, *more], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+
+
+def scanned() -> bytes:
+    """The tree of a real board."""
+    return subprocess.run(["dtc", "-q", "-I", "dts", "-O", "dtb", str(ROOT / "tools/host-tests/dtb/uconsole-cm4.dts")],
+                          capture_output=True, check=True).stdout
+
+
 def dumped(work: pathlib.Path) -> bytes:
     """The tree that QEMU makes for this guest."""
     work.mkdir()
@@ -331,13 +396,13 @@ def boot(name: str, base: bytes, at: dict[str, int], work: pathlib.Path, seconds
     work.mkdir()
     (work / "tree").write_bytes(case.blob(base))
     more = ["-S", "-device", f"loader,file={work / 'tree'},addr={case.tree:#x},force-raw=on"]
-    if case.entry != IMAGE:
+    if case.entry not in (IMAGE, PI_IMAGE):
         more += ["-device", f"loader,file={ROOT / 'build/kernel/thylacine.bin'},addr={case.entry:#x},force-raw=on"]
     said, wrong, serial = Kept(), "", ""
     stop, began = 0, time.time()
     with tempfile.TemporaryDirectory() as directory:
         sockets = pathlib.Path(directory)
-        vm = guest(work, sockets, *more, "-gdb", f"unix:{sockets / 'g'},server=on,wait=off")
+        vm = (pi_guest if case.pi else guest)(work, sockets, *more, "-gdb", f"unix:{sockets / 'g'},server=on,wait=off")
         try:
             monitor = Monitor(sockets / "q", began + 30)
             monitor.until(rb'\{"QMP": .*?\}\r?\n')
@@ -367,9 +432,9 @@ def boot(name: str, base: bytes, at: dict[str, int], work: pathlib.Path, seconds
         bad.append(f"the stop before the first line is {stop}, not {case.stop}")
     lines = text.splitlines()
     for want in case.says:
-        pattern = went if want is WENT else re.escape(want)
+        pattern = {WENT: went, UNSEEDED: f"{UNSEEDED}|{went}"}.get(want) or (want if isinstance(want, re.Pattern) else re.escape(want))
         if not any(re.match(pattern, line) for line in lines):
-            bad.append(f"it does not say {went if want is WENT else want!r}")
+            bad.append(f"it does not say {want.pattern if isinstance(want, re.Pattern) else went if want is WENT else want!r}")
     if not case.says and text:
         bad.append("it printed something")
     if case.silent and serial:
@@ -385,6 +450,7 @@ def main() -> int:
     ap.add_argument("--logs", type=pathlib.Path, help="a new directory")
     ap.add_argument("--jobs", type=int, default=1, help="guests at a time (default 1)")
     ap.add_argument("--only", nargs="+", choices=CASES, metavar="NAME", help="these cases alone")
+    ap.add_argument("--pi", action="store_true", help="those of the Raspberry Pi 4 as well")
     ap.add_argument("--seconds", type=int, default=120, help="for one boot (default 120)")
     ap.add_argument("--went", default=WENT, metavar="REGEX", help="the line that ends a good boot")
     ap.add_argument("--list", action="store_true", help="name the cases")
@@ -396,11 +462,12 @@ def main() -> int:
         ap.error("--logs is wanted")
     logs = args.logs.absolute()
     logs.mkdir(parents=True, exist_ok=False)
-    at, base = symbols(), dumped(logs / "base")
-    names = args.only or list(CASES)
+    names = args.only or [n for n, case in CASES.items() if args.pi or not case.pi]
+    at = symbols()
+    base = {pi: scanned() if pi else dumped(logs / "base") for pi in {CASES[n].pi for n in names}}
     failed = 0
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-        for name, (bad, end) in zip(names, pool.map(lambda n: boot(n, base, at, logs / n, args.seconds, args.went), names)):
+        for name, (bad, end) in zip(names, pool.map(lambda n: boot(n, base[CASES[n].pi], at, logs / n, args.seconds, args.went), names)):
             print(f"{'FAIL' if bad else 'ok  '} {name}: {'; '.join(bad) + ' | ' if bad else ''}{end}", flush=True)
             failed += bool(bad)
     print(f"{'FAIL' if failed else 'PASS'}: {len(names) - failed} of {len(names)} boards")

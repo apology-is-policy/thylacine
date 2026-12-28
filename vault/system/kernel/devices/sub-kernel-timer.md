@@ -34,6 +34,13 @@ The real-time clock chip is folded in here because that is all it does: it seeds
 that offset at boot, and once a minute it tells whether the counter has missed
 some time.
 
+
+**The virtual timer's interrupt is the device tree's** (2026-12-28): `timer_init` asks
+`dtb_timer_ppi` for it, the third entry of the first `arm,armv8-timer` node that is on, and stops
+the boot when the tree does not say. Every user takes it from `timer_intid()`. It was the number
+27, which is what every machine so far has. A node with `interrupt-names` is refused: with names
+the order is the tree's own, and nothing reads them ([[sub-kernel-dtb]]).
+
 ## Contract
 
 The counter is monotonic, per-machine, and readable from userspace once
@@ -135,11 +142,9 @@ zero on an implausible epoch, which leaves the wall clock equal to the monotonic
 clock: 1970 plus uptime, the honest "there is no wall clock here" signal rather
 than a fabricated plausible date.
 
-**The clock chip.** Found in the tree, or at the reference platform's documented
-fixed address if absent. That address is read once, at boot, and never touched
-again: on another machine it is some device or memory, and the alarm writes. For
-a chip that the tree names the mapping of the boot read is kept, and the looks
-and the alarm use it. Without one nothing is compared, the thread is not started
+**The clock chip.** The first one in the tree that is on, or none: its registers must be
+word-aligned and as long as the kernel uses. The mapping of the boot read is kept, and the
+looks and the alarm use it. Without one nothing is compared, the thread is not started
 and the boot says so. The value is accepted only inside
 a plausibility window of about eighty years. The window has *two* sides on
 purpose: a floor rejects the zero an absent device reads as, and a ceiling

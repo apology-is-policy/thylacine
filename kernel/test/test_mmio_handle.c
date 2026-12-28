@@ -145,43 +145,24 @@ void test_mmio_handle_create_unref_releases_slot(void) {
     kobj_mmio_unref(k2);
 }
 
-// R10 F154 (P1) regression: kobj_mmio_create rejects PAs that overlap
-// kernel-reserved MMIO ranges (GIC, PL011, ECAM). Without this, a
-// userspace driver with CAP_HW_CREATE could claim the GIC distributor
-// + map it into userspace + scribble on kernel IRQ state.
-// kobj_mmio_reserve_kernel_ranges() at boot pre-populates g_mmio_claims;
-// this test verifies the rejection at the user-create path.
-//
-// VirtIO MMIO was originally also reserved by F154 but the reservation
-// was refined at P4-Ic5b1a (kernel doesn't actively use virtio-mmio
-// after `virtio_init` boot probe; the F154 close was over-broad). See
-// `test_mmio_handle_virtio_mmio_claimable` for the positive-case test.
+// A driver that had a frame of the interrupt controller would have every interrupt of the
+// machine: neither the frame nor a range that runs into it can be claimed.
 void test_mmio_handle_create_kernel_reserved_rejected(void) {
-    // GIC distributor on QEMU virt: PA 0x08000000, 64 KiB. The
-    // reservation is page-aligned outward so the entire range is
-    // protected. A kobj_mmio_create at the exact GIC PA must fail.
-    int egic = 0;
-    struct KObj_MMIO *k = kobj_mmio_create(0x08000000ull, PAGE_SIZE, &egic);
-    TEST_ASSERT(k == NULL,
-                "kobj_mmio_create on GIC distributor PA must be rejected");
-    TEST_EXPECT_EQ(egic, -T_E_BUSY, "a kernel reservation is a claim: EBUSY");
-
-    // CPU-side GIC region rejection. The region differs by GIC version:
-    //   - v3: the redistributor (start 0x080a0000 on QEMU virt). A create at
-    //     0x08090000 + 0x20000 starts OUTSIDE it but extends INTO it -- the
-    //     partial-overlap case R10 F154 is about.
-    //   - v2: the GICC CPU interface (the kernel's IRQ ack/EOI registers). A
-    //     create overlapping it must be rejected too, or a CAP_HW_CREATE
-    //     driver could scribble on kernel IRQ state -- same I-5 hazard.
-    if (gic_version() == GIC_VERSION_V2) {
-        struct KObj_MMIO *k3 = kobj_mmio_create(gic_cpu_iface_pa(), PAGE_SIZE, NULL);
-        TEST_ASSERT(k3 == NULL,
-                    "kobj_mmio_create on GICv2 cpu-interface PA must be rejected");
-    } else {
-        struct KObj_MMIO *k3 = kobj_mmio_create(0x08090000ull, 0x20000ull, NULL);
-        TEST_ASSERT(k3 == NULL,
-                    "kobj_mmio_create overlapping GIC redist must be rejected");
-    }
+    const u64 dist = gic_dist_pa(), below = dist - PAGE_SIZE;
+    int whole = 0, into = 0, cpu = 0;
+    struct KObj_MMIO *const got[] = {
+        kobj_mmio_create(dist, PAGE_SIZE, &whole),
+        kobj_mmio_create(below, 2 * PAGE_SIZE, &into),
+        kobj_mmio_create(gic_version() == GIC_VERSION_V2 ? gic_cpu_iface_pa() : gic_redist_pa(), PAGE_SIZE, &cpu),
+    };
+    for (u32 i = 0; i < sizeof(got) / sizeof(got[0]); i++) if (got[i]) kobj_mmio_unref(got[i]);
+    // Control: the page below by itself is free, so it is the frame that the second ran into.
+    struct KObj_MMIO *const beside = kobj_mmio_create(below, PAGE_SIZE, NULL);
+    if (beside) kobj_mmio_unref(beside);
+    TEST_ASSERT(beside != NULL, "control: the page below the distributor can be claimed");
+    TEST_EXPECT_EQ(whole, -T_E_BUSY, "the distributor's first page is the kernel's");
+    TEST_EXPECT_EQ(into, -T_E_BUSY, "a range that ends in the distributor is refused");
+    TEST_EXPECT_EQ(cpu, -T_E_BUSY, "the registers of a CPU's own part are the kernel's");
 
     // Every MSI controller's doorbell page (v2m frame, ITS translater).
     struct dtb_pci_msi msi;
@@ -194,31 +175,23 @@ void test_mmio_handle_create_kernel_reserved_rejected(void) {
     }
 }
 
-// P4-Ic5b1a refinement of R10 F154: virtio-mmio slots are NOT in the
-// kernel-reserved list. QEMU virt publishes 32 virtio-mmio nodes at
-// PA 0x0a000000 + 0x200 × n; the kernel `virtio_init` probes them
-// (reads MagicValue/Version/DeviceID/VendorID) but doesn't keep any
-// active access. A driver-process holder of CAP_HW_CREATE can claim
-// any virtio-mmio slot for its own use.
-//
-// Test: confirm a virtio-mmio PA range is claimable. Pick the last
-// slot's page (0x0a003000 → 0x0a004000 covers slots 24..31; the
-// virtio_init mmu_map_mmio mapping coexists fine with the userspace
-// kobj because they're separate L3 entries — kernel KVA in vmalloc
-// and user VA in a user-mapped Burrow). Cleanup via unref.
+// A virtio-mmio slot is a driver's to claim: the kernel reads it once, to find out what it
+// is. Every page of slots that the tree has is asked; a board may have none.
 void test_mmio_handle_virtio_mmio_claimable(void) {
-    // Last virtio-mmio page on QEMU virt. Page-aligned, full page span.
-    struct KObj_MMIO *k = kobj_mmio_create(0x0a003000ull, PAGE_SIZE, NULL);
-    TEST_ASSERT(k != NULL,
-                "virtio-mmio PA must be claimable post-P4-Ic5b1a "
-                "(was rejected pre-refinement due to over-broad R10 F154)");
-    kobj_mmio_unref(k);
-
-    // First virtio-mmio page (covers slots 0..7). Same expectation.
-    struct KObj_MMIO *k2 = kobj_mmio_create(0x0a000000ull, PAGE_SIZE, NULL);
-    TEST_ASSERT(k2 != NULL,
-                "first virtio-mmio slot page must also be claimable");
-    kobj_mmio_unref(k2);
+    unsigned pages = 0, refused = 0;
+    u64 last = 0;
+    for (u32 node = DTB_NODE_NONE; dtb_next_compat("virtio,mmio", &node); ) {
+        u64 pa, size;
+        TEST_ASSERT(dtb_node_reg(node, 0, &pa, &size) == DTB_REG_OK, "a slot that the tree does not place");
+        const u64 page = pa & ~(u64)(PAGE_SIZE - 1);
+        if (pages && page == last) continue;            // eight slots share one
+        pages++;
+        last = page;
+        struct KObj_MMIO *const k = kobj_mmio_create(page, PAGE_SIZE, NULL);
+        if (k) kobj_mmio_unref(k); else refused++;
+    }
+    TEST_ASSERT(pages > 0 || !dtb_has_compat("linux,dummy-virt"), "QEMU's machine has slots, and the tree shows none");
+    TEST_EXPECT_EQ(refused, 0u, "a page of virtio-mmio slots cannot be claimed");
 }
 
 // R10 F156 (P2) regression: kobj_mmio_create rejects PA that exceeds
@@ -286,7 +259,9 @@ void test_mmio_handle_kernel_holds_every_frame(void) {
             const int n = dtb_node_regs(node);
             for (int i = 0; i < n; i++) {
                 u64 pa, size;
-                if (dtb_node_reg(node, (u32)i, &pa, &size) != DTB_REG_OK) continue;
+                const enum dtb_reg placed = dtb_node_reg(node, (u32)i, &pa, &size);
+                TEST_ASSERT(node != gic_node() || placed != DTB_REG_BAD, "a frame of the interrupt controller is nowhere");
+                if (placed != DTB_REG_OK) continue;
                 frames++;
                 const u64 pages[] = { pa & ~(u64)(PAGE_SIZE - 1), (pa + size - 1) & ~(u64)(PAGE_SIZE - 1) };
                 for (unsigned j = 0; j < 2; j++) {

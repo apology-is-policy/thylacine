@@ -393,13 +393,30 @@ than planned, or was found on the way:
 
 - **The console's interrupt** and the clock's are asked of the node that their registers are from (`dtb_node_spi`), and
   the line must go to the controller that `gic_init` took. Astra's 922 and 923 made it strict: `interrupts-extended`
-  refuses, so does a length that is no whole number of entries, a trigger other than 1 or 4, a fourth cell on anything
-  but a GICv3. A console without a line prints and does not receive.
+  refuses, so does a length that is no whole number of entries, flags that are not 1 or 4 as a whole word, a fourth cell
+  on anything but a GICv3, and one there that is not 0. A console without a line prints and does not receive.
 - **The clock** has no address of its own any more, and its alarm is set only while its line is handled by the kernel.
 - **All frames of all nodes** of the kinds that the kernel drives are held, those that are off as well. On a GICv2 with
   virtualization that adds GICH and GICV.
 - `tools/board-boots.py` has 26 boards: two consoles without a line, one line for two devices, a clock missing, over
   memory, or with a second one that has the line, and the uConsole's shape: `serial0` leads to an AUX UART and a PL011
   is on beside it, which stays silent.
-- Left with numbers of QEMU's machine: the kernel's tests of claims (`test_mmio_handle.c`), which are to ask the tree
-  before the suite runs on a board.
+- **The virtual timer's interrupt** is the third entry of the tree's timer node (`dtb_timer_ppi`), no longer 27.
+- **The interrupt controller's frames** (Astra, 930): one that the tree does not place stops the boot, whoever would use
+  it; the two in use have to be as long as they are used and to begin where the architecture says. Six more boards.
+- The kernel's tests of claims ask the tree. Those of PCI and of the slots of virtio still expect QEMU's machine.
+
+## 15. M6, the rehearsal on QEMU's Raspberry Pi 4 (begun 2026-12-28)
+
+- `tools/board-boots.py --only pi4 pi4_as_the_uconsole` (QEMU 9 or later): the uConsole's own tree, its second bank cut
+  to QEMU's 2 GiB, no file system, random seeds. First run (GitHub 52210161137): from EL2 to EL1, both banks, GIC-400,
+  PL011, timer; the case whose `serial0` is the AUX UART says all of it in memory and nothing on a wire.
+- **It ends where the board will end as well**: no strong random bytes. An A72 has no RNDR, and the firmware's seed
+  does not count. The CM4's generator (`brcm,bcm2711-rng200`, 0x28 bytes) needs a driver in `kernel/random.c`.
+  Registers, from Linux, OpenBSD, U-Boot and the vendor's kernel: control at 0 (13 enable bits, a divider at 13), resets at 4 and 8,
+  bits counted at 0xc and their threshold at 0x10, status at 0x18 (31 and 5 are failures), a word at 0x20, the count of
+  words at 0x24 (low 8 bits). The vendor's start, only when the 13 bits are 0: threshold 0x40000, then `0x3 << 13 |
+  0x1fff`; read once more than 16 bits are counted. NetBSD enables with bit 1, so set all 13 as the vendor does.
+- QEMU has no model of it. A series on qemu-devel of 2026-07-25 (patchew 20260725012635.4925-1) has one; it gives bytes only
+  once the threshold is set, and has the failure bit at 30 where the drivers have 31.
+- CPUs without PSCI (spin tables at 0xd8) are the piece after it; Astra's points are in #bare-metal 935.

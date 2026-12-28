@@ -34,7 +34,7 @@
 
 #include "../arch/arm64/gic.h"
 #include "../arch/arm64/gic_msi.h"
-#include "../arch/arm64/timer.h"            // TIMER_INTID_EL1_VIRT
+#include "../arch/arm64/timer.h"            // timer_intid
 #include "../arch/arm64/uart.h"
 #include "../mm/slub.h"
 
@@ -107,7 +107,7 @@ static void intid_release(u32 intid) {
 // numbers the device tree has, are reserved where they are attached, with irqfwd_reserve
 // (the console's in boot_main, the clock chip's in clockwatch_init). At v1.0:
 //   - SGI 0 (IPI_RESCHED): cross-CPU wake; attached at smp_per_cpu_main.
-//   - PPI 27 (TIMER_INTID_EL1_VIRT): timer tick; attached at
+//   - the virtual timer (timer_intid(), a PPI): the tick; attached at
 //     boot_main via gic_attach directly.
 // Without reservation, a syscall caller with CAP_HW_CREATE could pass
 // either INTID to SYS_IRQ_CREATE and overwrite the kernel's handler.
@@ -120,13 +120,13 @@ void irqfwd_init(void) {
     g_intid_claimed[IPI_MSI_FAULT]           = true;     // SGI 14
     g_intid_claimed[IPI_IRQ_BARRIER]         = true;     // SGI 15
     g_intid_claimed[IPI_RESCHED]             = true;     // SGI 0
-    g_intid_claimed[TIMER_INTID_EL1_VIRT]    = true;     // PPI 27 (virtual timer)
+    g_intid_claimed[timer_intid()]           = true;
     spin_unlock_irqrestore(&g_intid_lock, s);
 
     uart_puts("irqfwd: reserved kernel INTIDs ");
     uart_putdec((u64)IPI_RESCHED);
     uart_puts(",");
-    uart_putdec((u64)TIMER_INTID_EL1_VIRT);
+    uart_putdec((u64)timer_intid());
     uart_puts("\n");
 }
 

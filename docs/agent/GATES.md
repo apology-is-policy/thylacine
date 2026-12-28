@@ -82,7 +82,7 @@ tools/test-smp-classify.sh
 tools/test-fault.sh                 # every variant     (or: make test-fault)
 tools/test-fault.sh canary_smash    # one variant       (-v for log dumps)
 
-# The entry and the console on boards that QEMU's `virt` is not: 26 short boots, each with
+# The entry and the console on boards that QEMU's `virt` is not: 32 short boots, each with
 # a changed device tree and its own x0 and pc, set through the debugger's port. It is what
 # shows that a kernel without a console it may use stays off every other UART, that the
 # image and the tree can lie elsewhere, and that a refused board says why. What was printed
@@ -93,6 +93,7 @@ tools/test-fault.sh canary_smash    # one variant       (-v for log dumps)
 tools/board-boots.py --logs <new dir>                 # all, one guest at a time
 tools/board-boots.py --logs <new dir> --only no_console --seconds 900   # with the suite in the kernel
 THYLACINE_EL2=1 THYLACINE_CPU=cortex-a72 THYLACINE_GIC=2 tools/board-boots.py --logs <new dir>
+tools/board-boots.py --logs <new dir> --only pi4 pi4_as_the_uconsole    # QEMU 9 or later, and dtc
 
 # verify-kaslr multi-boots and PASSes iff the slide varies across N: ROADMAP
 # section 4.2's exit criterion for I-16, and that invariant's ONLY runtime

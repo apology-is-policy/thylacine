@@ -483,10 +483,10 @@ void boot_main(void) {
     // smp_init, so no other CPU tells the time before it is set. Fails soft to a 0
     // epoch (no extinction) -> realtime reads 1970 + uptime if no RTC.
     timer_set_wallclock_anchor(rtc_read_epoch_seconds());
-    if (!gic_attach(TIMER_INTID_EL1_VIRT, timer_irq_handler, NULL)) {
+    if (!gic_attach(timer_intid(), timer_irq_handler, NULL)) {
         extinction("gic_attach(timer) failed");
     }
-    if (!gic_enable_irq(TIMER_INTID_EL1_VIRT)) {
+    if (!gic_enable_irq(timer_intid())) {
         extinction("gic_enable_irq(timer) failed");
     }
     // #868: make cpu0 a full IPI_RESCHED peer (attach the handler + enable SGI 0
@@ -799,8 +799,8 @@ void boot_main(void) {
     // spawn the console_mgr kthread that services deferred console actions in
     // process context (the RX IRQ handler is wakeup-only, since notes_post is
     // not IRQ-safe). On the kernel UART Dev (dc='c'); the userspace
-    // virtio-input path is separate (ARCH §17.1). The UART SPI is reserved
-    // against userspace SYS_IRQ_CREATE claim in irqfwd_init (above). Spawned
+    // virtio-input path is separate (ARCH §17.1). console_line_init
+    // reserves the console's line against a claim by SYS_IRQ_CREATE. Spawned
     // after sched_init + kproc + bootcpu_idle so the kthread can block + be
     // scheduled; RX bytes arriving before it runs simply sit in the ring.
     const u32 cons_line = console_line_init();

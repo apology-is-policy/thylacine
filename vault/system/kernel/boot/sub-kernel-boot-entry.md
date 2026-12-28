@@ -289,7 +289,8 @@ register and written to memory only after the clear.
   assertions over symbols that `kaslr.c` exports ([[sub-kernel-kaslr]]).
 - `tools/board-boots.py` drives the entry on boards that QEMU's own is not: the image and the
   tree in other places, no tree, a tree over the image, memory in two banks with a hole, a console
-  that is off, unknown or missing. The clean lines that a board's loader leaves behind are not
+  that is off, unknown or missing, an interrupt controller whose frames have no place. Two of its
+  boards are QEMU's Raspberry Pi 4 with the uConsole's own tree. The clean lines that a board's loader leaves behind are not
   among them: no emulator has a cache.
 
 ## Caveats

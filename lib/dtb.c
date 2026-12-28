@@ -823,12 +823,17 @@ bool dtb_get_compat_prop(const char *compat, const char *prop,
 #define DTB_GIC_SPI_TYPE     0u      // first interrupt cell: 0 = SPI
 #define DTB_GIC_SPI_BASE     32u     // GIC INTID = 32 + SPI number
 #define DTB_GIC_SPI_COUNT    988u    // INTIDs 32..1019
+#define DTB_GIC_PPI_TYPE     1u      // private: INTIDs 16..31
+#define DTB_GIC_PPI_BASE     16u
+#define DTB_GIC_PPI_COUNT    16u
 // The low nibble of the flags is the trigger sense: 1 = edge-rising, 2 = edge-falling,
 // 4 = level-high, 8 = level-low (Linux dt-bindings/interrupt-controller/irq.h). A shared
 // line of a GIC has the first or the third.
 #define DTB_IRQ_SENSE_MASK   0xfu
 #define DTB_IRQ_EDGE_RISING  0x1u
 #define DTB_IRQ_LEVEL_HIGH   0x4u
+// The timer's interrupts: the secure one, the physical one, the virtual one, the hypervisor's.
+#define DTB_TIMER_VIRTUAL    2u
 
 // The one node that has this phandle; none when two do, or when one in the tree is no number.
 static bool node_by_phandle(u32 phandle, u32 *out) {
@@ -874,21 +879,42 @@ static bool interrupt_parent(u32 node, u32 *controller, u32 *cells) {
     return false;                       // the handles lead round in a circle
 }
 
-bool dtb_node_spi(u32 node, u32 gic, u32 *out_intid, bool *out_level) {
-    if (!g_dtb.ready || !out_intid || !out_level) return false;
+// The `idx`th of a node's `interrupts`: the cells of its type, its number and its flags.
+static const u8 *node_interrupt(u32 node, u32 gic, u32 idx) {
     const u8 *p; u32 len, controller, cells;
     // Where a node has this one it counts instead of the other, and nothing here reads it.
-    if (node_prop(node, "interrupts-extended", &p, &len) != 0) return false;
-    if (node_prop(node, "interrupts", &p, &len) != 1) return false;
-    if (!interrupt_parent(node, &controller, &cells) || controller != gic) return false;
-    // A GICv3 may have a fourth, which says something of private interrupts alone.
-    if (cells != DTB_GIC_INT_CELLS && (cells != DTB_GIC_INT_CELLS + 1u || !dtb_node_compat(gic, "arm,gic-v3"))) return false;
-    if (len == 0 || len % (cells * 4u) != 0) return false;
-    const u32 number = prop_be32(p + 4), sense = prop_be32(p + 8) & DTB_IRQ_SENSE_MASK;
+    if (node_prop(node, "interrupts-extended", &p, &len) != 0) return NULL;
+    if (node_prop(node, "interrupts", &p, &len) != 1) return NULL;
+    if (!interrupt_parent(node, &controller, &cells) || controller != gic) return NULL;
+    // A GICv3 may have a fourth, for a private one that only some of the CPUs have.
+    if (cells != DTB_GIC_INT_CELLS && (cells != DTB_GIC_INT_CELLS + 1u || !dtb_node_compat(gic, "arm,gic-v3"))) return NULL;
+    const u32 entry = cells * 4u;
+    if (len % entry != 0 || idx >= len / entry) return NULL;
+    p += (size_t)idx * entry;
+    return cells > DTB_GIC_INT_CELLS && prop_be32(p + 12) != 0 ? NULL : p;
+}
+
+bool dtb_timer_ppi(u32 gic, u32 *out_intid) {
+    u32 node, len; const u8 *p;
+    if (!out_intid || !dtb_first_enabled("arm,armv8-timer", &node)) return false;
+    // With names the order is the tree's own, and nothing here reads them.
+    if (node_prop(node, "interrupt-names", &p, &len) != 0) return false;
+    p = node_interrupt(node, gic, DTB_TIMER_VIRTUAL);
+    if (!p || prop_be32(p) != DTB_GIC_PPI_TYPE || prop_be32(p + 4) >= DTB_GIC_PPI_COUNT) return false;
+    *out_intid = DTB_GIC_PPI_BASE + prop_be32(p + 4);
+    return true;
+}
+
+bool dtb_node_spi(u32 node, u32 gic, u32 *out_intid, bool *out_level) {
+    if (!g_dtb.ready || !out_intid || !out_level) return false;
+    const u8 *const p = node_interrupt(node, gic, 0);
+    if (!p) return false;
+    const u32 number = prop_be32(p + 4), flags = prop_be32(p + 8);
     if (prop_be32(p) != DTB_GIC_SPI_TYPE || number >= DTB_GIC_SPI_COUNT) return false;
-    if (sense != DTB_IRQ_EDGE_RISING && sense != DTB_IRQ_LEVEL_HIGH) return false;
+    // What else the flags can hold names the CPUs of a private one.
+    if (flags != DTB_IRQ_EDGE_RISING && flags != DTB_IRQ_LEVEL_HIGH) return false;
     *out_intid = DTB_GIC_SPI_BASE + number;
-    *out_level = sense == DTB_IRQ_LEVEL_HIGH;
+    *out_level = flags == DTB_IRQ_LEVEL_HIGH;
     return true;
 }
 

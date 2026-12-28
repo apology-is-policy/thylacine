@@ -33,6 +33,7 @@ rolling the claim back; a `gic_attach` or `gic_enable_irq` failure answers
 -T_E_INVAL. `SYS_IRQ_CREATE` refuses an SGI or PPI (below 32) with EINVAL before
 any of these. `handle_hw.irq_create_answers_each_cause` drives them. The
 changes to these files since 2026-09-17 (2026-10-27) were declarations only.
+The timer's interrupt that `irqfwd_init` reserves is `timer_intid()` since 2026-12-28.
 
 ## Poll answers for the handle (2026-12-25, `dec-2026-12-25-pollable-waits`)
 
