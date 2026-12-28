@@ -5,6 +5,8 @@ title: "halcyond — the Halcyon environment client: the transcript renderer and
 parent: moc-userspace-shell-tui
 code:
   - tools/interactive/ls-halcyon-modes.exp
+  - tools/interactive/ls-halcyon-wheel.exp
+  - tools/interactive/ls-halcyon-menu-click.exp
   - tools/interactive/ls-halcyon-hidden-storage.exp
   - tools/interactive/ls-halcyon-storage-output.exp
   - usr/halcyond/src/hostbindings.rs
@@ -121,6 +123,15 @@ until a tile has one: a session that hosts nothing may not switch workspaces. On
 key no pane has (`relayout::waiting_key`), and `place_waiting` offers it again
 every second. Nothing in a rebuild ends a program.
 
+A tile comes to wait in one more way. The compositor retires a single surface
+when too many events stand unread in it (128 keys or presses while this program
+reads nothing), and its pane goes with it. The tile's stream then ends with
+`Closed`, where the compositor's own death is `Gone`. `surface_lost` drops the
+surface, puts tile and route under the first free waiting key and has
+`place_waiting` run in the same pass, before the reconcile could open a shell in
+an empty pane that was left. Until 2026-12-28 this ended the session and hung up
+every tile's program.
+
 Every surface a rebuild makes is minted at `UNSIZED`, one pixel. The kernel
 bounds the pixels one process maps (`PROC_SHARED_MAP_MAX_PAGES`, 128 MiB), and a
 1920x1080 tile maps three slots of 8 MiB, so six at their full size do not fit,
@@ -180,7 +191,8 @@ the console's pane takes its place again by itself. A second restart, after a te
 was sent to a workspace nobody visited, places that one anew and must leave the focus
 where it was: the scenario reads the focused terminal's own variable before and after, and
 counts workspace 1's tiles both times. That terminal is one opened since the first restart,
-since only such a one can ask the next compositor for the second. No scenario reaches a tile that waits for a pane,
+since only such a one can ask the next compositor for the second. A tile that waits for a pane is reached by
+`ls-halcyon-tile-lost` only, after the loss of one surface and not after a rebuild. No scenario reaches
 a first surface that stays on another workspace, nor a focused tile that is itself placed
 anew.
 
@@ -953,7 +965,7 @@ the mono `paint_grid`) or normal.
 **The normal-screen tail is now PROPORTIONAL (PL-3/PL-4), not the mono grid.**
 The live grid carries its soft-wrap state (PL-4a), `Transcript::live_block`
 joins the soft-wrapped grid rows into logical lines (PL-4b-i), and the normal
-render lays them through `live_block -> layout_block -> render_block` --
+render lays them through `live_block -> lay -> render_block` --
 retiring the mono `paint_grid` tail there (it survives only on the alt screen).
 So the tail flows in the same proportional layout as scrollback, with a
 char-index caret, proportional selection banding, and obj underline. The
@@ -1120,7 +1132,85 @@ and the shell's last frame as it was, proportional on the sheet's ground. The
 producer's diff of that frame carries the main screen's wrap flags
 ([[sub-kaua-term]]), so its soft-wrapped rows stay joined. The held-fragment
 flush and the ScreenErased pin still ask the mode, since they read the
-producer's state. The
+producer's state.
+
+A view that is scrolled up is held by its first line of text.
+`SessionTile::wheel` moves `scroll_up` (pixels above the end) by three grid
+cells a step (42 px at 100 %, where a raw line is 16 px in legacy and 19 in
+Instrument), in Normal mode the cursor as well, and only while
+`holds_normal_frame`; a key that goes to the program sets it to 0. Each paint
+leaves `Tile::held`: which line is first in view (`Place`), the column that its
+laid piece begins at, how far below that piece's top the edge is, and the offset
+that was painted. The next paint finds the line again, works the offset out from
+there and adds what was moved since, so a step beside new lines is that step.
+`Place::Line` names a line of the history by block, item and table row.
+`Place::Row` is a row of the live grid by its number among all that leave the
+grid; `Transcript::landed` says which line it became (the last 1024 rows are
+remembered, an older one is taken for the oldest of them), and
+`Tile::held_row_landed` asks as rows arrive. The number means something only
+within one cut (`rewraps`, even): over a re-cut the view keeps its distance from
+the end. A line that is gone (`LineAt::GONE`, an evicted block) takes the view
+to the oldest row. A paint with a mark (Normal mode) neither uses nor leaves a
+hold: there the marked row places the view.
+
+Known: Escape after scrolling starts at the prompt, and pasted text does not
+take the view back.
+
+**The history and the live screen are one flow (2026-12-28; HALCYON.md, "One
+flow").** `layout::lay` lays one block of it: `Edge` is what the block before
+left (the margin that waits, the last role, the fraction of a pixel, the open
+island, `pre`, aside or table), `Lead` what it must know of the rows behind it
+(whether an island, a frame, a deck or a table goes on), `badge` the exit under
+its last row. The result is the block in its own coordinates and the next `Edge`;
+the next block begins where this one ends, with no gap. `Lead::of` looks past
+empty rows and past blocks of nothing else, since the blank rows between two
+parts of a `pre` or an aside are of it. `Tile::sync_heights` keeps a `Stand` per
+block (`from`, `lead`, `to`, `rev`, the badge, the height) and lays a block again
+only when one of them has changed; an eviction at the front keeps the first
+survivor's `from`, so it lays nothing. `max_blocks` counts zones and not their
+parts, or one long output would push hundreds of commands out of the history;
+the bytes bound the parts. One pass from the end says for each block which one
+behind it shows anything and which one says something, so a history of
+empty lines is not walked for every block at every paint (`walked_last` counts;
+131,000 of them cost 4.7 ms a paint before, and a microsecond since). A tile that was cleared (`pinned`) lays
+history and tail apart, and so does the console renderer its blocks
+(`layout_block`, `block_gap_between`).
+
+`Transcript::landing` names the block that a row goes into: the first one at or
+behind the row's own zone and at or behind the last block with rows, for rows
+leave in the order they were written. A row without a tag (nothing was ever
+written there) follows the row before it, and is raw. `annotate_open`, asked by
+every structure frame, makes the whole zone a document at once, in each block it
+is kept in (`annotate_zone`); before, a rule, a table or a `pre` did it when the
+first of its rows landed, and what stood above changed its look then.
+`cut_tile_block` cuts a zone every 256 lines, only behind a plain line and
+between spans, because the last block with rows is laid again for each row that
+lands. The parts of a table share `Columns` (the header, and the width that each
+column's widest cell takes): the live rows' count for the history above them,
+between two blocks of the history they are handed on downwards only, or a row
+could lay the whole history again.
+
+A failed command's badge is on the screen while any row of its zone is
+(`live_block`: `first_zone` is the zone of the screen's first line, `above` the
+zone of the last tagged row before it, which a blank first line belongs to), and
+in the history from then on. `loose` holds the badges of commands that Super+K
+forgot while rows of them were on the screen (`forget_badges`); `settle_badges`
+puts them behind the last row when those rows leave. An erased screen
+(`note_screen_erased`) begins a new page: every older badge is history. An exit
+mark that comes while no zone is open completes the block before it, unless text
+was written since: that is asked of the cells (`unwritten_since`, `note_text`),
+for the rows are still on the screen, and a command that held another (a shell in
+the shell) would else leave its exit with the inner one.
+
+A click is on the last paint, and records land in between. `Tile::painted` keeps
+the width the paint laid at (inside the indicator's lane), the id of the block
+that was open, and the count of rows that had left the grid. `block_painted`,
+`key_painted` and `lay_painted` find and lay a block as it was painted;
+`grid_hit` and `grid_run_rect` count the rows that left since. Before, a block
+was laid at the surface's full width, and below a line that wraps only beside
+the lane a click opened the menu of the next object.
+
+The
 console's one mid-list insert (a placed inline image freezes in front of the
 open block's rows) is followed by `Sel::shift_from`. `select::refresh` is the
 one re-flatten and rebase: both hosts call it before a key and before a paint,
@@ -1194,7 +1284,10 @@ A `rule` frame stands above the first line written after it, so in a tile it sta
 open until a changed cell carries its serial or a later one. A blank does not
 count: a shell on a terminal writes a row of them before its prompt
 ([[sub-utopia-interactive]]) and erases them again, and a rule at the end of a
-command's output has to outlive that to stand above the prompt.
+command's output has to outlive that to stand above the prompt. The rows of a
+ScrollOff are looked at as well as a repaint's cells (`Tile::note_written`): the
+line may have left the screen before any repaint, and until 2026-12-28 the next
+frame's line then got a second rule.
 
 `layout_block_media` opens an aside's frame with a `pre`'s top margin, collapsed
 with the pending bottom (after a prompt, the prompt's own gap), then the hairline
@@ -1207,10 +1300,10 @@ over `[pad_x, right_with(measure_cap)]`, with no ground, and the next item gets 
 `pre`'s bottom margin. Under Instrument that is margin 18, padding 15 / 17 and
 the 720 cap; under legacy margin 2, padding 2 / 8 and no cap. An inline image
 in an aside is letterboxed into the frame's inner width and centred there
-(`lay_inline_image` takes the columns it may use). A `pre` or an aside
-that straddles the scrollback edge is laid as two frames, because the history's
-block and the live block are laid apart; a `pre` always was. A byte-fed aside cut
-by the cap's continuation is likewise two frames, one per block.
+(`lay_inline_image` takes the columns it may use). In a tile a `pre` or an aside
+that lies across two blocks is one frame: neither block draws a side, nor its
+padding, at the edge between them. On the console a byte-fed aside cut by the
+cap's continuation is two frames, one per block.
 
 ### The session tile: Normal mode, selection, and the tile menu (H-4d)
 
@@ -1352,7 +1445,19 @@ specifies.
   the theme Picker, or a modal Dialog -- so ONE surface, one grab and one
   dismiss path serve all three; the model decides only what is painted and how
   a key / wheel / hover / click reads (`model_key` / `model_wheel` /
-  `model_hover` / `model_click`). Since 2026-09-16 (HALCYON-INSTRUMENT
+  `model_hover` / `model_click`). Since 2026-12-28 the pointer chooses in the
+  verb menu too (`menu::item_at`, `Menu::point`, `Menu::press`; a disabled item
+  is neither selected nor chosen). `item_rows` is the one list of rows that the
+  painters draw and the pointer is looked up in; `Menu::top` keeps the first row
+  in view from paint to paint, so hover never scrolls the list under itself, and
+  the pointer is looked up from there: a wheel step that is not painted yet does
+  not change what a press means. `Menu::place` puts a menu that does not fit
+  below its object above it; where neither fits the compositor pushes it over
+  the pointer. `menu::Pointer` holds the pointer where it was when the menu
+  opened (`Opener`: a click, worked out as `Comp::ptr_route` would; `Unseen`: a
+  menu from the keyboard, the header or the rail, the first place it is seen
+  at), and until it has been more than 8 logical px away it neither selects nor
+  chooses: a double click on an object runs nothing. Since 2026-09-16 (HALCYON-INSTRUMENT
   section 10 revised, `2147d618`) the model also names the card's CLASS to the
   compositor: `summon` writes `menu place <id> <x> <y> dialog` for
   `Model::Dialog` and `Model::Help` -- which take the kit's backdrop and the
@@ -1877,8 +1982,10 @@ B2-F3).
 
 One render brain (a `GlyphSource` + the Daylight sheet + cartoon) reused across
 the console and every tile. The windowed render (`Tile::render`) lays out only
-the blocks intersecting the view plus the open block (at most two laid blocks
-alive at once), off the per-block HEIGHT cache -- the fix for the round-2 P1
+the blocks intersecting the view plus the live screen's (one other alive beside
+it), off the per-block HEIGHT cache, which holds the open block too; a row that
+leaves the screen has the block it lands in laid again, 256 lines of a plain
+output at most (`TILE_LINES_PER_BLOCK`) -- the fix for the round-2 P1
 where the whole-history layout transient was ~1.8x the retained bytes and OOM'd
 a session whose STORED bytes were well under budget
 ([[haz-budget-stored-not-derived]]). v0 presents full frames; damage-rect
@@ -1902,7 +2009,7 @@ presents are a recorded optimization.
   fail. Measured: the retained-tile conjunct dropped from the predicate trips
   the `14.6 at Ended(3) cursor=true inst=true` assertion, which the agreement
   form could not see. The resting value inverted at both `Tile` literals also
-  trips `legacy_render_is_byte_identical_to_the_pre_i5b_tree`, which is the
+  trips `the_legacy_render_is_pinned`, which is the
   positive statement of the same thing: `caret_on: true` leaves the whole
   pre-blink render byte-identical.
 - **The identity of spawned tiles.** halcyond spawns every kaua-term with
@@ -1991,6 +2098,23 @@ presents are a recorded optimization.
 
 ## Tests
 
+- **One flow (2026-12-28).** `the_flow_is_the_same_whatever_has_left_the_screen`
+  tells a small and a very tall tile the same random session, chunk by chunk, and
+  wants the same lines, grounds, rules and badges at the same places from the
+  oldest row to the prompt, in both profiles. The programs in it are untidy on
+  purpose: frames left open or never opened, a frame in the middle of a line,
+  lines written over, zones in zones, a program's own marks, wide characters; `..._across_the_cuts_of_a_long_zone`
+  the same with zones of several blocks. The parts alone:
+  `the_blocks_of_a_flow_are_laid_as_one_would_be`,
+  `a_table_that_is_cut_hands_its_columns_down`,
+  `a_line_lands_with_its_own_zone_whichever_is_open`,
+  `a_long_zone_has_one_class`,
+  `a_failed_commands_exit_stands_under_its_own_output`,
+  `a_badge_from_before_an_erase_stays_in_the_history`,
+  `a_rule_whose_line_has_left_the_screen_is_placed_once`,
+  `the_exit_of_a_command_that_held_another_stands_under_its_last_line`; and the
+  work: `a_key_behind_a_long_output_lays_little`, `an_eviction_lays_nothing_again`,
+  `a_history_of_empty_lines_is_not_walked_at_each_paint`.
 - **HI-1b, September 24:** 335/335 Halcyon library tests pass on Linux/aarch64,
   including nine clipboard storage tests for generations, pinning, ownership,
   deferred publication, cancellation, expiry and capacity bounds. Evidence:
