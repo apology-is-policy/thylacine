@@ -426,7 +426,8 @@ than planned, or was found on the way:
 - **What the driver does not trust** (Astra, 940 to 948): that the generator is off at the handoff, or that it runs; that
   its count of bits says anything about readiness; that 262 ms are enough; that a pull which began well ends well. And a
   generator that warms up is not started again by whoever is in a hurry: with reseeds less than 262 ms apart it would
-  never give a word.
+  never give a word. Since the review (section 19) also that a word is new: one that was there before, in the pull or as
+  one of eight kept of earlier ones, refuses the pull.
 
 ## 16. The CPUs that wait in a spin table, as built (2026-12-28)
 
@@ -488,7 +489,17 @@ with a port of our own that has 8 places and all the bits above.
   own before `timer_init`; at some 100 ns for each look that is seconds.
 
 What is not known: whether the firmware leaves the PL011's speed set when `disable-bt` gives it to the header. If it does
-not, the speed is ours to set, and its clock is the mailbox's to say.
+not, the speed is ours to set, and its clock is the mailbox's to say. The boot prints what it found before its first
+write: `uart: as firmware left it: PL011 control ..., line ..., divisor 26 and 3/64`, or `AUX UART control ...`.
+
+**What carries the wire is held by nobody (47-F9).** The kernel holds the registers of both UARTs. It does not hold the
+GPIO block (0xfe200000), which decides whether the wire reaches the header, nor the clock manager (0xfe101000) and the
+mailbox, which decide how fast it runs. A driver with a grant for one of them can take the console away. With the GPIO
+block it can do more: pull GPIO15 low while nothing drives it, and RXD stays low for longer than a character. The PL011
+reports that as a break, which is the secure attention key of a serial console (I-27), so a program could press it. No
+such driver exists, and it would need `CAP_HW_CREATE` and an allowance. The first one that comes must not get the whole
+block: the kernel keeps the registers of the console's pins, their pull and their clock, and hands out the others by a
+call. Astra asks here before any of the three is granted (Yap 1007).
 
 ## 18. The end of the machine without PSCI (2026-12-28)
 
@@ -507,3 +518,45 @@ refuses it). A halted board is not off: the uConsole's power controller has to c
 
 How it is tested: a block of our own on the host, and QEMU's `raspi4b`, which tells a halt from a reset.
 
+## 19. The first review and its cures (2026-12-28)
+
+Four reviewers read the kernel's half side by side at edb0b2116 (rounds 44 to 47: the reader of the tree; the entry, the first
+map and the slide; the map of memory, the allocator and the direct map; the console, the generator, the power block and the
+CPUs). Opus read Opus's work: what they brought is that they had not seen it being written. No P0, one P1, twelve P2 and
+twenty-three P3. All are cured but two halves, named at the end. What the kernel does since:
+
+- **Nothing of what a loader left is taken over.** `SCTLR_EL1`, `CNTKCTL_EL1`, `PMUSERENR_EL0` and the debug channel are written
+  whole on every CPU; before, a bit that firmware had set could let a program stop the tick. The BSS's lines are thrown away
+  before it is written past the cache, and not only after. A Cortex-A72 up to r0p3 gets its erratum's bit. An entry at EL3, or one
+  that cannot leave EL2, and an SError of the boot have a name or a number now.
+- **The console.** A key that is pressed before the kernel listens no longer leaves it deaf (the P1, `main` has it as well). A
+  console without an interrupt is polled by a thread. A wire that stands costs one wait and not one for each character. The record
+  in memory is cleaned to memory as it is written, and has in it what the wire never took.
+- **A line belongs to one, and is what the tree says.** A driver's line is a level or an edge as all nodes that name it say
+  (`dtb_line_of`); where two of them differ the claim is refused. All 76 shared lines of the CM4 are levels, and before, each was set
+  as an edge. The console's line and the clock chip's are reserved before the frames of messages take theirs.
+- **A level line opens over nothing.** Astra saw that a WAIT opened the line over a fire that was there already, and it fired
+  again for the same cause. Their cure would have stranded a driver that polls, and so did the code: it is opened by whoever looks
+  for the next fire and finds nothing counted, WAIT or poll. A model of all interleavings decided between the four rules.
+- **The kernel's own registers are nobody else's.** Each MSI controller is held by its kind, and the block beside the CPUs
+  (`brcm,bcm2836-l1-intc`), where the counter is divided. Every device but the console goes through `kobj_mmio_map_kernel`, which refuses
+  what shares a page with memory. The window that they are mapped in has a lock.
+- **A CPU asks its redistributor whose it is.** One of another CPU stops the boot with a line; before, no interrupt ever came.
+- **`KP_DMA` is gone.** It promised memory that every device reaches, and nobody read it. The BCM2711's older masters reach the
+  first GiB alone, so an allocation with a bound comes before the first of them does.
+- **The generator** refuses a word that comes again, and a reseed that gets nothing strong is said once on the console.
+
+**What the tests held fixed.** Most of the thirty-six stood where every test of ours gave the same value. So there are boards
+whose frame of messages claims the console's line, whose devices' registers lie over memory, whose redistributors stand in
+another order; 600 random boards whose map, direct map and buddy are worked out from the tree's text by a program that shares
+nothing with the kernel (`tools/test-ram-trees.py`, taken over from the review). And two of
+my own new tests did not see the fault they were for: one waited for two CPUs to meet, the other was refused for another
+reason. The planted faults of the run on GitHub said so.
+
+**Left:**
+
+- The page frames lie where there is room, not at the top of RAM. Only an allocation with a bound keeps low memory for a device,
+  and it decides that too.
+- The pins, their clock and the mailbox (section 17).
+
+A second review reads the cures alone, since thirteen of the findings were P1 or P2.
