@@ -308,38 +308,6 @@ fn feed_policy_selftest() -> bool {
     true
 }
 
-/// Translate one KEY event into the terminal byte sequence a keyboard would
-/// produce. Press + autorepeat feed; release is silent. Runes are fed as
-/// UTF-8 (the tapestryd keymap already resolved shift/ctrl -- Enter is CR,
-/// Ctrl-C is 0x03, which ISIG cooks kernel-side); non-rune keys map to the
-/// classic CSI sequences ut's editor and Kaua both parse.
-fn key_bytes(code: u16, value: u32, rune: u32, out: &mut Vec<u8>) {
-    if value == 0 {
-        return; // release
-    }
-    if rune != 0 {
-        if let Some(ch) = char::from_u32(rune) {
-            let mut b = [0u8; 4];
-            out.extend_from_slice(ch.encode_utf8(&mut b).as_bytes());
-        }
-        return;
-    }
-    let seq: &[u8] = match code {
-        103 => b"\x1b[A", // Up
-        108 => b"\x1b[B", // Down
-        106 => b"\x1b[C", // Right
-        105 => b"\x1b[D", // Left
-        102 => b"\x1b[H", // Home
-        107 => b"\x1b[F", // End
-        104 => b"\x1b[5~", // PgUp
-        109 => b"\x1b[6~", // PgDn
-        111 => b"\x1b[3~", // Delete
-        110 => b"\x1b[2~", // Insert
-        _ => return,
-    };
-    out.extend_from_slice(seq);
-}
-
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
     if !cornucopia::verify_all() {
@@ -744,10 +712,10 @@ pub extern "C" fn rs_main() -> i64 {
             match e.kind {
                 TEV_KEY => {
                     // The OSD is MODAL: while open, every key routes to it
-                    // and nothing feeds the terminal. Bare F10 (which
-                    // key_bytes always dropped -- no app ever saw it) opens
-                    // it; press-only (value 1) so the opening key's own
-                    // autorepeat cannot bounce it shut.
+                    // and nothing feeds the terminal. F10 opens it and is
+                    // aurora's own, so no program gets it; press-only
+                    // (value 1) so the opening key's own autorepeat cannot
+                    // bounce it shut.
                     if ui.open {
                         match ui.handle_key(e.code, e.value, &mut settings) {
                             osd::OsdOut::ThemeChanged => {
@@ -831,11 +799,13 @@ pub extern "C" fn rs_main() -> i64 {
                             osd::OsdOut::Close => full_fill = true,
                             osd::OsdOut::None => {}
                         }
-                    } else if e.value == 1 && e.code == osd::KEY_F10 {
-                        ui.open_at(&settings);
+                    } else if e.code == osd::KEY_F10 {
+                        if e.value == 1 {
+                            ui.open_at(&settings);
+                        }
                     } else {
                         keybuf.clear();
-                        key_bytes(e.code, e.value, e.rune, &mut keybuf);
+                        kaua_term::key::key_bytes(e.code, e.rune, e.mods, e.value, &mut keybuf);
                         if !keybuf.is_empty() {
                             // #129: append-then-drain, so held bytes stay AHEAD
                             // of new ones. Writing the new keystroke first would

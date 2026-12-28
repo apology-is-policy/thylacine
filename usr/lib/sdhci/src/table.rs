@@ -1,5 +1,7 @@
 // The card's partition table: an MBR of one fixed form (design section 4).
 
+use core::fmt;
+
 use crate::card::SECTOR;
 
 /// Sectors of the card, from `first`, `count` of them.
@@ -19,6 +21,17 @@ pub enum TableError {
     Bounds { entry: u8 },
     /// It overlaps the one before it.
     Overlap { entry: u8 },
+}
+
+impl fmt::Display for TableError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            TableError::NoTable => f.write_str("the card has no partition table"),
+            TableError::Type { entry, found } => write!(f, "partition {entry} has the type {found:#04x}, which is not the one for its place"),
+            TableError::Bounds { entry } => write!(f, "partition {entry} is empty or leaves the card"),
+            TableError::Overlap { entry } => write!(f, "partition {entry} overlaps the one before it"),
+        }
+    }
 }
 
 /// FAT32 with LBA, for the firmware. It is checked and not handed out.

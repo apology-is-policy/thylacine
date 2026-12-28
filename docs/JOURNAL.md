@@ -23,6 +23,146 @@ needed the operator.
 
 ---
 
+## 2026-12-28 -- corona: the processor that stopped was held by macOS, and aux had known it for five days
+
+My entry of the day ("a processor that stops for seconds", further down) left S29-774 open: on the Mac one access of the guest's kernel to its own
+memory could take seconds. The cause is known, and it is not Thylacine's. When the Mac is short of memory, macOS makes pages of the guest read-only
+for a moment, to learn which are in use. The next store there has to be sorted out by macOS, which reads the guest's own page tables for it. If a page
+of those is set aside too, that reading fails, and the guest is sent back to the same store, for as long as it goes on failing. aux found this on
+2026-12-23, wrote it down (docs/MAC-RUNNER.md, "A vCPU that macOS holds") and cured it in the QEMU of the Mac app (`macrunner/qemu-patches/0007`).
+
+**The proof** is one kernel in turns under Homebrew's QEMU and under that one, on a Mac at a load of 16 to 79, with nothing of mine beside it to add to it.
+The kernel touches cold pages for a minute and times each access:
+
+| Boot | QEMU | accesses of 20 ms and more | of 500 ms and more | together | the longest |
+|---|---|---|---|---|---|
+| 1 | Homebrew's | 12 | 4 | 13.5 s | 7.00 s |
+| 2 | the app's | 9 | 0 | 0.8 s | 0.19 s |
+| 3 | Homebrew's | 11 | 5 | 9.1 s | 3.07 s |
+| 4 | the app's | 14 | 0 | 1.8 s | 0.20 s |
+| 5 | Homebrew's | 23 | 6 | 10.9 s | 2.44 s |
+| 6 | the app's | 6 | 0 | 0.7 s | 0.14 s |
+| 7 | Homebrew's | 14 | 6 | 7.8 s | 2.44 s |
+
+An eighth boot did not run: the script saw a guest still there and refused, as it should.
+
+The app's QEMU says which instruction it found held, 22 times in its three boots. 21 times it was the store of the probe's own access: the load of the
+same address, two instructions before it, had just gone through. Once it was a store in `thread_unlink_from_proc_locked`, in the kernel's daily work.
+
+**The whole kernel suite** runs under both: two boots each, with the interrupt controller that the gates use, all four green (3436 of 3439, 3 skipped,
+46 to 47 s). In one of the two under the app's QEMU the guest's first processor went 275 ms without a tick, and no held processor was reported. That
+one was not looked into.
+
+**What was wrong in that entry.** "The same mark stood for about five seconds behind the accesses" is no evidence: the probe had ended there, and
+the processor waited for an interrupt. "The access of the probe is nothing special" is right all the same, for any store will do. A later idea of
+mine, a translation that had gone stale in the processor, was wrong as well, and so was what I told aux of a store in `timer_now_ns`; there is none.
+
+**What it cost, and why.** From 16:10Z to 22:47Z, with other work between, more than eighty boots, and the turns of others at the Mac. The words
+of the symptom stood in our own docs/. I had searched the code, the open bugs and the web, and not those. The rule is written down now: search
+docs/ and macrunner/ for the symptom before the second instrument.
+
+**What stays.** The tests' longer limits stay, for Homebrew's QEMU is still what most runs use. docs/agent/GATES.md says how to run the suite under the
+other. It shortens a stop, it does not prevent one: some tenths of a second are left, and it finds a held processor only if that has had a quarter
+of a core since the last look.
+
+## 2026-12-28 -- aux: what the first walk through the Mac app found in Halcyon
+
+The operator installed the disk image and wrote down what was wrong. Two of the notes are cured here: the touchpad did not scroll a tile, and an object's menu opened at a click but could be used from the keyboard only. Both looked like missing wires. Neither was.
+
+**The wheel** was three lines, and then the view did not stand still. While one reads the middle of an output, the program goes on, rows leave the screen, a picture arrives, a pane gets narrower. A view that is counted in pixels from the end moves with each of them. It is held by its first line of text now.
+
+**The menu** was one line, and then a double click ran whatever stood under the pointer when the menu opened. The press that opens a menu chooses nothing, nor does the pointer it opened under, until it has moved.
+
+**An independent review** (QQQ: P0 0, P1 0, P2 4, P3 10) found that a flick of the wheel could fill the queue of a tile that reads slowly, and that the compositor then takes the tile's surface, and that halcyond then ended the session with every program in it. That was on main before the wheel and could be reached by typing. The steps are summed now, and a tile that loses its surface gets another.
+
+**One flow.** A picture from a guest showed a gap that opened in the middle of an output when its command ended. The scripture says that a line never moves by a margin when it freezes, and a test said the same, for prompts and raw output. For everything else the history had a layout of its own. It is one flow with the live screen now, over the edges of blocks: margins, boxes, tables, rules, exits. The older look's checksum had to change for it, and that is the reason why this is a change of its own.
+
+**What the tests did not see, and why.** The strongest test tells a tile of a few rows and one of 480 the same random session and wants the same picture. It was green while its programs were tidy. With frames left open, zones in zones, lines written over and widths that change it found five faults in a day, three of them older than this work:
+
+- a rule drawn twice when the line behind it left the screen before a repaint;
+- the exit of a command that held another, under the inner one's output;
+- the exit of a program's own, left in the middle of an output that was cut into parts;
+- a history of empty lines walked for each block at each paint, 4.7 ms;
+- the last letters of a line, gone after a change of the width. This one was the terminal's: it kept the cursor's row and dropped the end of the cursor's line below it. The new history had been the suspect, and a test of the terminal alone cleared it in a minute.
+
+I had limited the widths in the random test so that a low screen can hold a line's end, and the red session was green. It would have been green without the cure as well. Run again without the limit, another session was red, for another reason; the test leaves out exactly that moment now, and the oddity is in the list of open bugs.
+
+**A second review** (RRR: P0 0, P1 1, P2 0, P3 8) read the cures and one flow, and found what my own tests could not: they never wrote only empty lines. An empty line has no zone, so it went to the last block that had any text, a finished one, and no limit was asked there. `yes ''` would have filled the session's memory. It also clicked while a program held its frame, and got the menu of an object that was not on the picture yet. And a table that Super+K left on the screen turned the next program's plain output into prose. My first cure of that one was wrong: it took the word of the frames only, and a rule may be announced before the zone whose first line it stands over. The unit tests were green; 900 random sessions were not. The other findings were small, and two of them say where to look next time: a rule that I had made for menus (the hand that opened a card does not choose in it) held for one of the four cards on that surface, and the double click that it was made for could still close a tile through the question that asks. The theme list beside it scrolled away under the pointer. The random programs had never written text without a zone, a picture, or anything above the last line. With these added they broke the flow once more, at a picture under a heading's second line.
+
+**A third review** (SSS: P0 0, P1 0, P2 1, P3 3) found what the cure of `yes ''` had broken: a block at its limit handed on also the rows of its own command that were still on the screen, so a failed build could end under its own exit badge, in the next prompt's block. My first correction, for rows without a zone only, was not enough either; the reviewer had tried it and 2 of 500 random sessions were red. A closed block counts what lands in it now. And a click in a full-screen program had code, comments, a paragraph in the dossier and a green test, and was never reached: the test put a default where the entry was missing. I made it work first, and saw then what it would do: the menu's command is typed into the tile, and an editor would have read it. The code is gone, and a command that is chosen after a program has taken the screen is not typed.
+
+**A fourth review** (TTT: P0 0, P1 0, P2 2, P3 4) read the join and the third round's cures, and found that one of them had opened the limits again: rows with text whose tags had been forgotten were taken for empty ones, and filled one finished block past the tile's share. The join had lost something too. A frame keeps only the lines that show, and a view was held by its first line of text, so a reader inside a picture that is higher than the tile was held by nothing near. A picture holds the view itself now, at the same place of it when it gets another size. Trying that showed that the keyboard cursor on a picture's row threw the view a thousand pixels away, on main as well: such a row had no place at all. The oldest finding was that a table in the history was charged for its letters alone. Each cell is a list of its own, and a tile could take five times its share. A test weighs sixteen kinds of output against their charge now. And text on one line with a table's row was dropped, from the screen and from the history: the code called it padding without looking. The test for that found, beside it, that an empty cell moved the rest of its row one column to the left.
+
+**The join.** corona's frames keep only the lines that show, and guessed at the height of a long output. With one flow every height is known before the paint, so the guess went, and with it the letting go of lines while the flow is laid. One of corona's tests caught a mistake of mine at once: the line that a scrolled view is held by had got the cursor's band.
+
+**Eight planted faults stayed green or went red in the wrong test.** Six were gaps in the tests: an erase that comes right behind a command's text, a badge whose rows are still on the screen, a box over a block of empty lines, the cost of one more line while a long output runs, an exit after empty lines had pushed the text out, a line laid alone. Each has its test now. One fault made a test loop for fifteen minutes; the loop has a bound.
+
+**The first virtual machines** ran all of it together, and one of seven scenarios found what 710 host tests could not. The compositor takes a surface and closes its pane, and halcyond hears of the two on different paths. When it read the list of panes first, the tile looked like one that its user had closed, and its program was hung up: the loss that the cure above was made for, by another door. The list ends no tile now: a closed pane tells its surface so, and a surface that was taken just has no more events. Two more scenarios were red and wrong themselves: one read the bar's old lines of fourteen short commands as the news of a long one, in a leg that had never run before, and one ran the console renderer with the session's new look.
+
+**The keys.** Looking after a remark about Shift+Tab showed that no program in a tile ever got a function key. The table had been copied twice before, into each console renderer, with the gap in it. One is left.
+
+**Tried:** 710 host tests of halcyond, 1,743 new random sessions on the last state of the code, and seven scenarios in arm64 guests with these programs: ls-halcyon-wheel, ls-halcyon-menu-click, ls-halcyon-tile-lost, ls-halcyon-session-instrument, ls-halcyon-login-close, ls-logout and ls-halcyon. They ran on corona's image of 353c7656b, whose later commits change none of these programs. On GitHub (arm64 Linux, run 52389171996) the host tests of halcyond, tapestryd, ut's library, aurora and the terminal's crates pass, the device build is whole, and each of 149 planted faults is red in its named test, beside 15 green controls. **Not tried:** a real touchpad on a real Mac with this code, and function keys on the two consoles in a guest.
+
+## 2026-12-28 -- Leda, with Astra: a machine whose disks are on an SD card
+
+The uConsole has one disk, an SD card, and both of Thylacine's disks are partitions of it. Until this run nothing in the system could read one. Now there is a driver (`usr/lib/sdhci`), a server that offers the two partitions as two files (`usr/cardfs`), a first program that starts Stratum on such a file instead of on a virtio disk, a Stratum that takes its disk as an open file (`--device-fd`), and, Astra's part, a Warden that finds the controller in the device tree, gives the server exactly that window and nothing else, and refuses the start if it cannot.
+
+**What the operator decided** (votes 39 to 42): the table's form and the words of the command line; one server with two files and no new protocol; a server that died is not started again, the console says so and asks for a restart.
+
+**The first review found that no start from a card could have worked** (round 53: P0 1, P1 0, P2 2, P3 16). The server offered itself as one kind of service and the first program opened it as another. The server's 38 tests were green, and so was the first program's checker with its 32 planted faults: each side's made-up kernel had the other side's habit built in. A made-up kernel has to refuse what the real one refuses. What else came of it:
+
+- After it has said READY, the server must not need memory it does not have yet: the machine may be short of memory, and the way to get some is to write to the disk that this server holds. It touches every page of itself first.
+- A request had no end of its own. A slow card could have held a write for 21 minutes; it is 30 seconds now, and what was not written is said.
+- QEMU up to 11.0.0 ignores a controller's reset of two lines in one write. They are reset one after the other, as Linux does.
+- A card with a cache of its own that is switched on is refused: nothing in the driver would flush it.
+
+**A wrong count that I passed over.** The list of planted faults held 176 entries and the run reported 175. One name stood twice, so one fault was never planted. I had read both numbers. The list is written so now that a doubled name does not compile; 264 were planted and all 264 were seen (GitHub run 52326743423), and one more came after it.
+
+**A machine without a button.** The review also found that the uConsole would have had nobody to carry a shutdown through: the program that does it was started for a power button alone, and the uConsole's button hangs on a chip that nothing reads yet. The same program now runs there without one. Nobody can tell it to go on without a save, so while one may still succeed it does not: it tries again after a minute, then after two, up to once an hour, and says each time that whoever cuts the power loses what is not saved.
+
+**A defect of every machine, found on the way.** Astra saw that the program that keeps the shutdown starts before the disks, looks once for a file server, finds none, and believes for good that there never was one. If the file server then came and died, a shutdown said "nothing is left to save" and switched the machine off. That was on `main`, and on every machine, since the program was written. What was not saved was lost already by then; that nobody was told is the defect. It looks again when the machine is up and at each try. One moment is left in which it can still be wrong, and the design says which.
+
+**Stratum** got two cures on the way: a flush that a signal interrupted counted as a flush that had lost data, and a lock on its disk was left out on Thylacine because an old comment said there was none.
+
+**The second review** looked at the cures of the first (round 54, two reviewers: P0 0, P1 0, P2 2, P3 11; all cured):
+
+- P2, the card's driver: a card may find an error while it sends the data of a read, and says so in its answer to the *next* command, once. The driver never asked, so the read counted as good, the write that came next was blamed, and from then on no save could succeed until a restart. A read ends with a question of its own now.
+- P2, the shutdown: without a button, on a card, a save that has failed for good can never be made. The keeper tried once an hour for ever. It says so now, and the machine goes a minute later. This changes what vote M133 meant for a machine on which nobody can insist: the operator decided on the same day that it is right (vote 43: "Say so, off in a minute"), until the button can be read.
+- The start had no end as a whole, and the Warden gives up after 10 s without a reason. It has one now, 8.5 s, so the console hears what the card did.
+- A card that says that it has registers for a cache of its own, and does not give them, was taken as one without a cache. It is refused, as Linux does.
+- Stratum asked for a write lock on a disk that it was given for reading.
+
+**One more, found by Astra by reading.** The way back after an error had 5 s of its own and did not look at the start's end: 9.35 s on the made-up card, if the driver sleeps after each command. I had written that no start takes longer than 8.6 s, from a test that could not see this one. Its faults stopped after some hundred commands; those that were meant for the start's first sector hit a read after the start, since the start had begun to read that sector itself; and the driver never slept. I needed three tries to make the test fail without the cure. In between, my own helper ran the old program after a compile error and reported its result.
+
+**The third look** at the driver's cures alone (P0 0, P1 0, P2 0, P3 4; all cured) said that the first cure had gone too far: a read whose blocks had all come was thrown away if the card said anything odd about the end of it, and a chip that did so each time would have left no disk at all. Nobody has seen this chip yet. Three such things are excused now, once the blocks are there. The reviewer also found on their own the hollow part of my test, and called the way back sound where Astra had just shown that it was not: their made-up driver never slept either.
+
+**The first starts from a card** (2026-12-28, 17:17Z to 19:45Z). None of the reds was the driver's:
+
+- *No card answers*, twice. True: QEMU's card slot is not wired to this controller. My design said it was, and I had never looked. A card is given to the controller by name; the state registers show it, with an empty slot as the control (Astra's idea).
+- *go-net*, fatal, on a machine without a network, which joey says it can do without. Cured. My first cure said "warden found no network device", which joey cannot know, and used a state that an older boot in the same log could vouch for: both found by Astra.
+- *EACCES* for every program of a container with the grant of /net. An empty /net from an earlier start lies on the pool, viv bound it MNOEXEC, and that rule goes by device. A defect of every machine whose netd does not come up. Cured.
+- *No secure attention*: my command line lacked `thylacine.serial-sak=1`. The kernel was right.
+- `ls-power`, boot 3, on the Mac: a watch of 120 s over a start of 120.4 s. Nine starts of that run took 119 to 141 s. Cured; the same step took 120.5 s when it passed.
+
+The review of these cures (round 54D: P0 0, P1 0, P2 0, P3 7, all cured) said what I had not seen: before, a lost netd had turned every scenario red, by go-net's end; with my cure the suite alone would have noticed.
+
+**The Linux probe on a machine without a network.** Without a network the container with the Linux probe stayed out as a whole, since it is granted `/net`: 294 of its 439 marks, which need no socket, were lost with it. It has a twin now, `/vivarium/pheno-offline`, and joey runs that one instead. A user's copy of it passed on the emulated Pi (20:21Z, status 0, 32 s).
+
+The review of it (round 54E: P0 0, P1 0, P2 1, P3 2, all cured) found that the new step of `viv-run.exp` could not have passed on any machine. It wrote into a file of the pool as an ordinary user. `build.sh` gives that file 0666, and the bake gives every plain file 0644 and the system for an owner. I had asked myself that very question an hour before, read the `chmod`, and called it sound. The start on the Pi could not show it either, for there the bundle was the user's own. The other two: 54 scenarios did not notice a lost network driver, since the check stood in the login alone; and four checks that need no socket had been left out.
+
+**Three lines of that file that nothing could pass.** The one above was the first. The second: for `/net` and `/env` the scenario opened a second `ut` at the console, unmounted there, and left it with `exit`. A program that the console's shell starts gets an input that has ended, by design, so the second shell was gone at once, the unmount ran in the login's own shell, and `exit` ended the session. The third: `echo offline-is-$(head ..)` prints two words, since only `^`, `~` and `=` join pieces in `ut`. Two runs on the Mac found one each (21:51Z and 22:20Z), and both reviews had read them. I wrote all three in one afternoon without typing one of them into a machine. They are cured, and a line for a scenario is typed at a guest before it is written down.
+
+**Two sets of marks for one thing.** The server touched each page of itself before READY, with marks of its own in the linker script. Corona's heap branch, which landed first, has a call in the library for the same (`memory::have_own`), with marks of its own at the same places. The merge conflicted on exactly these lines, and git took the answer that I had given it in a trial merge that afternoon: the library's marks stay. The other half of that answer, the server's own code, is in no conflict, so git said nothing of it: it still named the marks that were gone and would not have linked. Read before the bake, and cured as in the trial: the library's call says no where my touch would have ended the program.
+
+What was seen in the end, on QEMU 10.0.11's Raspberry Pi 4: READY 0.1 s after the bind, both file servers from the card, joey's ladder with its root there, a login, 40,000,000 bytes read in 9 s, 124 pages of the server before and after (a stable size; not a proof that it never allocates), `fshalt` under an imperium in 1.8 s from the request to the end of the power, and a second start from the same card, which had the line that the first wrote and never synced, and refused the container that wants a network. One request took 3 s there, while I wrote 118 MB to the same microSD beside it. I had put that down to my copying. Measured since: 5,430 requests of a start and five writes, none over 283 ms, copying or not; only reads that the host had to fetch from its own busy card were slow, one of 159 with 1,085 ms. So it is likely, and not shown. Nothing of this says anything about a real card.
+
+**The two starts of the landing tree** (023f59c47, 21:42Z to 22:15Z, a pool fresh from the bake): the card served 0.1 s after the bind in both; the Linux probe's twin passed in both; 40,000,000 bytes in 8 s; 165 pages of the server before and after; everything saved and the power off 1.9 s after the request; the line that nobody synced was there in the second start. My script said FAIL all the same: it waited for `no network is mounted there`, and viv said `/net is unreachable`. On this pool nothing had ever made a `/net`, and that is viv's sentence for it. The sentence I had waited for belongs to a pool with an older start behind it, as the first card had been.
+
+**What the same two starts showed besides.** The first ended as in a cut of the power. A file whose writing had ended about 115 s before came back with 14.4 of its 20 MB, and one that had ended 25 s before was not there. Nothing was damaged: Stratum commits when a program syncs, under pressure and at an orderly end, and the timer of its design was never built. For a machine with a battery that is too little. No pool is to be written on the real unit before it is there.
+
+**What was run on the tree that landed.** On the Mac, 023f59c47 (this tree without its last two commits to `viv-run.exp` and this entry): a fresh `--config ci` bake; 13 host checkers that GitHub's machines have no tools for; the kernel suite, 3,435 of 3,438 with 3 skipped; `ls-power` (558 s), `ls-system-disk`, `ls-system-disk-no`, `ls-ci`; `viv-run` on 889a04b1d, the same image, green at the third try. On GitHub (run 52389705382) the other host checkers, beside main's: the same are red on both sides, for want of a tool or an argument there. On the emulated Pi the two starts above. The landing changes nothing in the kernel. Not run: the full CI gate, the sanitizers, and anything on the real board.
+
+
 ## 2026-12-28 -- aux: the line that `cat` did not show
 
 The operator walked the first disk image of the Mac app and wrote: `cat /mnt/mac/snarf` shows nothing, and longer text lacks its last line. The clipboard was innocent; `cat` of any file without a line break at its end did the same, and had since the prompt was first drawn. The bytes were printed. The prompt then begins with a carriage return and erases from there.

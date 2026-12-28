@@ -226,6 +226,10 @@ pub enum Lifecycle {
 /// The `serves` of a driver that puts no name into the namespace.
 pub const SERVES_NONE: &str = "none";
 
+/// What the warden binds power-key to where it keeps a shutdown without a button. It is no device's name: whoever is
+/// started under it has no hardware at all.
+pub const SHUTDOWN_KEEPER: &str = "thylacine,shutdown";
+
 impl Manifest {
     /// Whether the driver publishes a name. Only such a driver is given the
     /// right to post one.

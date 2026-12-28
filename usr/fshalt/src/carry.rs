@@ -2,7 +2,9 @@
 //! end the sessions, wait until every home is unmounted, have the file server write out what it holds
 //! and stop, switch the machine off. A save that fails keeps the machine on, and the console says why
 //! and what the next press does; that press tries again, and goes on without the save if it fails too.
-//! `device` has the machine, for the power button's driver; the tests here have one of their own.
+//! On a machine without a button nobody can agree to that, so it tries again by itself and never goes on
+//! without a save that could still be made. What nothing can save any more it says, and goes on a minute later. `device` has the machine, for the driver; the tests here have
+//! one of their own.
 
 use crate::{End, State};
 use core::fmt::{self, Display};
@@ -14,6 +16,10 @@ pub const SESSIONS_AGAIN: Duration = Duration::from_secs(5);
 /// A save that takes longer goes on, but whoever is there hears of it and may go on without it.
 pub const ANSWER_WAIT: Duration = Duration::from_secs(30);
 pub const SERVER_WAIT: Duration = Duration::from_secs(20);
+/// Without a button, so long until the first new try, and twice as long each time up to the longest.
+pub const NEXT_TRY: Duration = Duration::from_secs(60);
+pub const NEXT_TRY_LONGEST: Duration = Duration::from_secs(60 * 60);
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
 
 /// What the file server says to `halt`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,7 +43,7 @@ pub enum Stays {
     Begun,
     /// What the file server holds is not saved.
     Unsaved(End),
-    /// The file server has ended, and what it had not saved is lost.
+    /// What is not saved is lost: the file server has ended, or can save nothing more and nobody could press a button.
     Lost(End),
     /// It went on without a save, and the machine did not switch itself off.
     Left,
@@ -79,6 +85,8 @@ pub enum Unsaved<E> {
     Late,
     /// It ended, and gave none.
     Ended,
+    /// There is none, and nobody has looked since the start whether there was one.
+    Unseen,
 }
 
 impl<E: Display> Display for Unsaved<E> {
@@ -99,6 +107,10 @@ impl<E: Display> Display for Unsaved<E> {
             Unsaved::Ended => write!(
                 f,
                 "the file server has ended without an answer; what it had not saved is lost"
+            ),
+            Unsaved::Unseen => write!(
+                f,
+                "no file server is running; if there was one, what it had not saved is lost"
             ),
         }
     }
@@ -121,12 +133,25 @@ pub enum Heard<E> {
     Nothing,
 }
 
+/// What a wait ended with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// The machine has started: its file server is there, if it has one.
+    Up,
+    Press,
+    /// A program asks for the end.
+    Asked,
+}
+
 /// The machine that is shut down, and the button on it.
 pub trait Machine {
     type Error: Copy + Display;
 
-    /// Wait for a press (true) or, if `asked` is, for a program that asks for the end (false).
-    fn wait(&mut self, asked: bool) -> Result<bool, Self::Error>;
+    /// Whether there is a button that anybody could press.
+    fn button(&self) -> bool;
+    /// Wait for a press, if there is a button, for a program that asks for the end, if `asked` is, and for
+    /// the end of the start, if `up` is. That comes first.
+    fn wait(&mut self, asked: bool, up: bool) -> Result<Event, Self::Error>;
     /// Forget every press that `wait` could tell now.
     fn forget(&mut self) -> Result<(), Self::Error>;
     /// One line for the console: no session is left to read it, and no log can be written. It returns
@@ -162,32 +187,63 @@ macro_rules! say {
     ($m:expr, $($a:tt)*) => { $m.say(format_args!($($a)*)) };
 }
 
+/// Whether there is a file server, or was one. If there is none any more, it has ended, and only an answer of
+/// its own says that it had saved.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Served {
+    /// None at any look, and there was one while the machine started and one when it was up.
+    #[default]
+    Never,
+    Seen,
+    /// None at any look, and the first one was after the start.
+    Unknown,
+}
+
 /// What the tries before came to, as far as the next one has to know.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Before {
     /// Whoever reads the console was told that this try goes on without a save that fails.
     pub told: bool,
-    /// There was a file server at some look. If there is none any more, it has ended, and only an
-    /// answer of its own says that it had saved.
-    pub served: bool,
+    pub served: Served,
     /// It has saved and was stopping: nothing is left that a later failure could lose.
     pub saved: bool,
+}
+
+impl Before {
+    fn look<M: Machine>(&mut self, m: &mut M) {
+        if !m.no_server() {
+            self.served = Served::Seen;
+        }
+    }
 }
 
 /// Carry every shutdown through that a press or a program asks for, until the machine is off.
 pub fn serve<M: Machine>(m: &mut M) -> Result<(), M::Error> {
     // A shutdown that has begun and is not at its end stays begun: from then on only the button asks.
     // A driver that was started anew has told nobody yet that the next failure loses something.
+    // It is started before the file server is, and may be started anew at any time. One that ends in
+    // between leaves nothing that tells of it.
+    let mut up = !matches!(m.state(), Ok(State::Starting));
     let (mut begun, mut before) = (
         false,
         Before {
-            served: !m.no_server(),
+            served: if up { Served::Unknown } else { Served::Never },
             ..Before::default()
         },
     );
+    before.look(m);
+    let (mut again, mut rest) = (false, NEXT_TRY);
     loop {
-        let pressed = m.wait(!begun)?;
-        let who = if pressed {
+        let event = if again { Event::Asked } else { m.wait(!begun, !up)? };
+        if event == Event::Up {
+            up = true;
+            before.look(m);
+            continue;
+        }
+        let pressed = event == Event::Press;
+        let who = if again {
+            "it is tried again"
+        } else if pressed {
             "the power button was pressed"
         } else {
             "a program asked for it"
@@ -196,8 +252,51 @@ pub fn serve<M: Machine>(m: &mut M) -> Result<(), M::Error> {
             return Ok(());
         };
         begun |= !pressed || stays != Stays::Open;
-        before.told = stays.told();
-        invite(m, stays.next())?;
+        if m.button() {
+            before.told = stays.told();
+            invite(m, stays.next())?;
+        } else {
+            // What is lost already is no reason to stay on. Anything else could still be saved.
+            before.told = matches!(stays, Stays::Lost(_));
+            again = true;
+            if matches!(stays, Stays::Lost(_)) {
+                wait_for_the_next(m, stays, NEXT_TRY);
+            } else {
+                wait_for_the_next(m, stays, rest);
+                rest = (rest * 2).min(NEXT_TRY_LONGEST);
+            }
+        }
+    }
+}
+
+fn wait_for_the_next<M: Machine>(m: &mut M, stays: Stays, rest: Duration) {
+    let start = m.now();
+    match stays {
+        Stays::Lost(end) => say!(
+            m,
+            "the machine {} in {} s",
+            if end == End::Off { "switches off" } else { "starts anew" },
+            rest.as_secs()
+        ),
+        Stays::Unsaved(_) => say!(
+            m,
+            "it is tried again in {} s; whoever cuts the power before loses what is not saved",
+            rest.as_secs()
+        ),
+        Stays::Open | Stays::Begun | Stays::Left => {
+            say!(m, "it is tried again in {} s", rest.as_secs())
+        }
+    }
+    let mut look = LOOK_AGAIN;
+    while m.now().saturating_sub(start) < rest {
+        m.pause();
+        // One that ends meanwhile leaves nothing to wait for.
+        if matches!(stays, Stays::Unsaved(_)) && m.now().saturating_sub(start) >= look {
+            if m.no_server() {
+                return;
+            }
+            look += LOOK_AGAIN;
+        }
     }
 }
 
@@ -211,9 +310,9 @@ fn invite<M: Machine>(m: &mut M, what: &str) -> Result<(), M::Error> {
 /// One try: the shutdown that has begun, or a new one. `who` asks for it. None: the machine is off.
 pub fn carry<M: Machine>(m: &mut M, who: &str, before: &mut Before) -> Option<Stays> {
     // It has the most to do while the sessions end, and may not live through it.
-    before.served |= !m.no_server();
+    before.look(m);
     let mut closing = false;
-    let end = match close_sessions(m, who, &mut closing) {
+    let end = match close_sessions(m, who, before, &mut closing) {
         Ok(end) => end,
         Err(e) => {
             say!(m, "the sessions could not be ended: {}", e);
@@ -225,13 +324,19 @@ pub fn carry<M: Machine>(m: &mut M, who: &str, before: &mut Before) -> Option<St
     if let Err((why, asked)) = &saved {
         if !asked {
             say!(m, "{}; the machine stays on", why);
-            return Some(if matches!(why, Unsaved::Ended) {
+            let lost = match why {
+                Unsaved::Ended | Unsaved::Unseen => true,
+                Unsaved::Never => !m.button(),
+                _ => false,
+            };
+            return Some(if lost {
                 Stays::Lost(end)
             } else {
                 Stays::Unsaved(end)
             });
         }
-        say!(m, "{}; going on without it, as asked", why);
+        let asked = if m.button() { ", as asked" } else { "" };
+        say!(m, "{}; going on without it{}", why, asked);
     }
     let refused = m.end(end)?;
     say!(
@@ -253,9 +358,14 @@ pub fn carry<M: Machine>(m: &mut M, who: &str, before: &mut Before) -> Option<St
 
 /// End the sessions, unless that has begun, and wait until the homes are unmounted and what the
 /// kernel writes for ended programs is written. `closing` is set once that has begun.
-fn close_sessions<M: Machine>(m: &mut M, who: &str, closing: &mut bool) -> Result<End, M::Error> {
+fn close_sessions<M: Machine>(
+    m: &mut M,
+    who: &str,
+    before: &mut Before,
+    closing: &mut bool,
+) -> Result<End, M::Error> {
     let mut unsaid = Some(who);
-    let begun = begin(m, &mut unsaid);
+    let begun = begin(m, before, &mut unsaid);
     name(m, &mut unsaid);
     let (end, mut left) = begun?;
     *closing = true;
@@ -298,7 +408,11 @@ fn close_sessions<M: Machine>(m: &mut M, who: &str, closing: &mut bool) -> Resul
 
 /// Have the sessions ended, unless they are being ended. That comes before the first line, which an
 /// open panel of the trusted path holds up: a press acts at once.
-fn begin<M: Machine>(m: &mut M, unsaid: &mut Option<&str>) -> Result<(End, u32), M::Error> {
+fn begin<M: Machine>(
+    m: &mut M,
+    before: &mut Before,
+    unsaid: &mut Option<&str>,
+) -> Result<(End, u32), M::Error> {
     loop {
         match m.state()? {
             State::Closing(end, left) => return Ok((end, left)),
@@ -310,6 +424,7 @@ fn begin<M: Machine>(m: &mut M, unsaid: &mut Option<&str>) -> Result<(End, u32),
                     "the machine is still starting; it is shut down when it is up"
                 );
                 m.until_up()?;
+                before.look(m);
             }
         }
     }
@@ -347,16 +462,18 @@ fn save<M: Machine>(
     }
     let saved = match ask(m, end) {
         Ok(saved) => saved,
-        Err(_) if none && !before.served => {
+        Err(_) if none && before.served == Served::Never => {
             say!(m, "no file server is running, so nothing is left to save");
             return Ok(Kept::Nothing);
         }
         Err((why, pressed)) => {
             return Err((
-                if none || m.no_server() {
-                    Unsaved::Ended
-                } else {
+                if !(none || m.no_server()) {
                     why
+                } else if before.served == Served::Unknown {
+                    Unsaved::Unseen
+                } else {
+                    Unsaved::Ended
                 },
                 pressed || before.told,
             ));
@@ -386,8 +503,12 @@ fn ask<M: Machine>(m: &mut M, end: End) -> Result<Saved, (Unsaved<M::Error>, boo
     let mut heard = m.heard(Some(ANSWER_WAIT));
     if !matches!(heard, Heard::Answer(_)) {
         say!(m, "{}; it is still waited for", Unsaved::<M::Error>::Late);
-        invite(m, without(end)).map_err(|e| (Unsaved::Silent(e), false))?;
-        heard = m.heard(None);
+        if m.button() {
+            invite(m, without(end)).map_err(|e| (Unsaved::Silent(e), false))?;
+            heard = m.heard(None);
+        } else {
+            heard = wait_with_nobody(m);
+        }
     }
     loop {
         match heard {
@@ -395,6 +516,20 @@ fn ask<M: Machine>(m: &mut M, end: End) -> Result<Saved, (Unsaved<M::Error>, boo
             Heard::Press => return Err((Unsaved::Late, true)),
             Heard::Nothing => heard = m.heard(None),
         }
+    }
+}
+
+/// The answer, however long it takes: no button gives it up. Whoever reads the console may cut the power, and hears
+/// each time what that costs.
+fn wait_with_nobody<M: Machine>(m: &mut M) -> Heard<M::Error> {
+    let mut rest = NEXT_TRY;
+    loop {
+        say!(m, "whoever cuts the power before it answers loses what is not saved");
+        let heard = m.heard(Some(rest));
+        if matches!(heard, Heard::Answer(_)) {
+            return heard;
+        }
+        rest = (rest * 2).min(NEXT_TRY_LONGEST);
     }
 }
 

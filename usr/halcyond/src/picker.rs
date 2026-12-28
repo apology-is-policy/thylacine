@@ -19,6 +19,7 @@ use libhalcyon::theme::Argb;
 
 use crate::indicator;
 use crate::layout::Sheet;
+use crate::menu::Pointer;
 use crate::raster::GlyphSource;
 
 /// The picker's fixed width (the mockup's `.theme-menu`), logical px.
@@ -131,6 +132,9 @@ pub struct Picker {
     /// The current theme's row -- the check; None when the theme in force is
     /// not in the gallery (a user file, or the built-in).
     pub current: Option<usize>,
+    /// How far the list was scrolled when it was last painted (`view_top`).
+    pub top: i32,
+    pub pointer: Pointer,
 }
 
 impl Picker {
@@ -150,6 +154,8 @@ impl Picker {
             options: themes,
             sel,
             current,
+            top: 0,
+            pointer: Pointer::Unseen,
         }
     }
 
@@ -204,14 +210,46 @@ impl Picker {
             self.sel.saturating_add(delta.unsigned_abs() as usize).min(last)
         };
     }
+
+    /// The pointer is at `at` of the surface, `w` wide: an option under it is
+    /// selected. True when that changed the selection.
+    pub fn point(&mut self, at: (i32, i32), w: u32, sheet: &Sheet) -> bool {
+        if !self.pointer.moved_to(at, sheet) {
+            return false;
+        }
+        match option_at(self, at.0, at.1, w, sheet) {
+            Some(i) if i != self.sel => {
+                self.sel = i;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The primary button went down at `at`: the id of the theme there, unless
+    /// the pointer is held.
+    pub fn press(&mut self, at: (i32, i32), w: u32, sheet: &Sheet) -> Option<String> {
+        if self.pointer != Pointer::Free {
+            return None;
+        }
+        self.sel = option_at(self, at.0, at.1, w, sheet)?;
+        self.key(PickerKey::Commit)
+    }
 }
 
-/// The option index at surface point (x, y), accounting for the scroll the
-/// painter uses (derived from the selection), or None. For a click and for
-/// hover.
-pub fn option_at(p: &Picker, x: i32, y: i32, w: u32, h: u32, sheet: &Sheet) -> Option<usize> {
+/// How far the list is scrolled on a surface `h` tall: as at the last paint,
+/// moved only as far as the selection needs, so that it stands still under the
+/// pointer.
+pub fn view_top(p: &Picker, h: u32, sheet: &Sheet) -> i32 {
     let (rl, content) = rows(p, sheet);
-    let top = scroll_top(&rl, p.sel, h as i32, content);
+    scroll_top(&rl, p.sel, p.top, h as i32, content)
+}
+
+/// The option whose row was painted at (x, y), or None: the keyboard or the
+/// wheel may have moved the selection, and with it the list, since.
+pub fn option_at(p: &Picker, x: i32, y: i32, w: u32, sheet: &Sheet) -> Option<usize> {
+    let (rl, _) = rows(p, sheet);
+    let top = p.top;
     let pad = sheet.ipx(PAD);
     if x < pad || x >= w as i32 - pad {
         return None;
@@ -275,27 +313,27 @@ fn centre_base(gs: &mut GlyphSource, face: u8, px: f32, box_h: i32) -> i32 {
     (box_h - (asc + desc)) / 2 + asc
 }
 
-/// The scroll offset (px) that keeps the selected option's row visible in a
-/// viewport `h` tall over `content` tall, given the row layout.
-fn scroll_top(rows: &[(PRow, i32, i32)], sel: usize, h: i32, content: i32) -> i32 {
-    if content <= h {
+/// The scroll offset (px) nearest to `top` that shows the selected option's row
+/// in a viewport `h` tall over `content` tall, with the labels right above it
+/// when the list goes up to it.
+fn scroll_top(rows: &[(PRow, i32, i32)], sel: usize, top: i32, h: i32, content: i32) -> i32 {
+    // The end of the option before, and so the top of the labels between.
+    let mut lead = 0;
+    let mut end = None;
+    for (r, y, rh) in rows {
+        match r {
+            PRow::Option(i) if *i == sel => {
+                end = Some(y + rh);
+                break;
+            }
+            PRow::Option(_) => lead = y + rh,
+            _ => {}
+        }
+    }
+    let Some(end) = end else {
         return 0;
-    }
-    let sel_row = rows.iter().find_map(|(r, y, rh)| match r {
-        PRow::Option(i) if *i == sel => Some((*y, *rh)),
-        _ => None,
-    });
-    let (y0, rh) = match sel_row {
-        Some(v) => v,
-        None => return 0,
     };
-    let max_top = content - h;
-    // Keep [y0, y0+rh] within [top, top+h].
-    let mut top = 0i32.max(y0 + rh - h);
-    if y0 < top {
-        top = y0;
-    }
-    top.clamp(0, max_top)
+    top.min(lead).max(end - h).clamp(0, (content - h).max(0))
 }
 
 /// The display list for the picker on a w x h surface (7.3 colours): `pane`
@@ -324,7 +362,7 @@ pub fn picker_list(p: &Picker, w: u32, h: u32, sheet: &Sheet, gs: &mut GlyphSour
     }
     let gen = gs.gen();
     let (row_list, content) = rows(p, sheet);
-    let top = scroll_top(&row_list, p.sel, hi, content);
+    let top = scroll_top(&row_list, p.sel, p.top, hi, content);
     let sep = i.separator;
     let pad = sheet.ipx(PAD);
     let pad_x = sheet.ipx(ROW_PAD_X);
@@ -616,28 +654,91 @@ mod tests {
         assert!(amber_glyphs, "the current row's check is amber");
     }
 
+    /// `n` themes in two groups, more than a surface of 300 shows.
+    fn many(n: u8, current: &str) -> Picker {
+        let of = |k: u8| if k < n / 2 { Group::Dark } else { Group::Light };
+        Picker::build((0..n).map(|k| theme(&alloc::format!("t{k:02}"), "T", Some(of(k)), k)).collect(), current)
+    }
+
+    /// The rows of pixels that the painter gives the selected option.
+    fn band(p: &Picker, w: u32, h: u32, s: &Sheet, gs: &mut GlyphSource) -> core::ops::Range<i32> {
+        let mut seen = picker_list(p, w, h, s, gs).ops.into_iter().filter_map(|o| match o {
+            Op::Rect { y, h, color, .. } if color == s.inst.hover => Some(y..y + h as i32),
+            _ => None,
+        });
+        seen.next().expect("the selected option is painted")
+    }
+
     #[test]
     fn scroll_keeps_the_selection_visible() {
-        let s = sheet();
-        let mut opts = Vec::new();
-        for k in 0..40u8 {
-            let mut id = String::from("t");
-            let _ = core::fmt::write(&mut id, format_args!("{:02}", k));
-            opts.push(theme(&id, "T", Some(Group::Dark), k));
+        let (s, mut gs) = (sheet(), GlyphSource::new_vendored(512));
+        let mut p = many(40, "t00");
+        let (w, h) = picker_size(&p, &s, 300);
+        let (mut went, mut heads) = (0, 0);
+        for k in [PickerKey::Down, PickerKey::Up, PickerKey::End, PickerKey::Home, PickerKey::Up] {
+            for _ in 0..39 {
+                p.key(k);
+                let was = p.top;
+                p.top = view_top(&p, h, &s);
+                assert_eq!(view_top(&p, h, &s), p.top, "it comes to rest at once");
+                went += i32::from(p.top != was);
+                heads += i32::from(p.top == 0);
+                let at = band(&p, w, h, &s, &mut gs);
+                assert!(at.start >= 0 && at.end <= h as i32 && at.len() == s.ipx(OPTION_H) as usize, "{k:?} {}: {at:?}", p.sel);
+                assert!(p.top >= 0 && p.top + h as i32 <= rows(&p, &s).1, "never scrolled past an end");
+            }
         }
-        let mut p = Picker::build(opts, "t00");
-        let (rl, content) = rows(&p, &s);
-        let view = 300;
-        // At the top, no scroll.
-        assert_eq!(scroll_top(&rl, 0, view, content), 0);
-        // At the end, the selected row is within the viewport.
-        p.sel = 39;
-        let top = scroll_top(&rl, 39, view, content);
-        let (y0, rh) = rl.iter().find_map(|(r, y, rh)| match r {
-            PRow::Option(i) if *i == 39 => Some((*y, *rh)),
-            _ => None,
-        }).unwrap();
-        assert!(y0 >= top && y0 + rh <= top + view, "the selected row is fully visible");
-        assert!(top <= content - view, "never scrolled past the end");
+        assert!(went > 60 && heads > 39, "premise: the list went {went} times, {heads} times to its heading");
+    }
+
+    /// A list that is scrolled and a pointer in it: what is seen is chosen.
+    #[test]
+    fn a_long_list_stands_still_under_the_pointer() {
+        for pct in [100, 150] {
+            let s = sheet_for(&Bundle::builtin(Profile::Instrument), pct, crate::layout::TEST_DISPLAY_W);
+            let mut gs = GlyphSource::new_vendored(512);
+            let mut p = many(40, "t30");
+            let (w, h) = picker_size(&p, &s, 300 * pct as u32 / 100);
+            p.top = view_top(&p, h, &s);
+            p.pointer = Pointer::Free;
+            let top = p.top;
+            assert!(top > 0, "premise: it is scrolled");
+            let mut seen = 0;
+            for y in (0..h as i32).step_by(3) {
+                let mut p = p.clone();
+                p.point((40, y), w, &s);
+                let Some(i) = option_at(&p, 40, y, w, &s) else { continue };
+                // A row that the edge cuts comes in whole; no other row moves it.
+                let whole = band(&p, w, h, &s, &mut gs).contains(&y);
+                assert!(p.sel == i && (whole || view_top(&p, h, &s) != top), "{pct} %, y {y}: {i}");
+                if view_top(&p, h, &s) == top {
+                    seen += 1;
+                    assert!(whole);
+                }
+                // Steps of the wheel that no paint has shown yet.
+                p.wheel(20);
+                assert_ne!(view_top(&p, h, &s), top, "premise");
+                assert_eq!(p.press((40, y), w, &s).as_deref(), Some(p.options[i].id.as_str()), "{pct} %, y {y}");
+            }
+            assert!(seen > 40, "premise: {seen} places");
+        }
+    }
+
+    #[test]
+    fn a_double_click_picks_no_theme() {
+        let s = sheet();
+        let far = s.ipx(crate::menu::HOLD_SLOP);
+        let mut p = many(8, "t00");
+        let (w, _) = picker_size(&p, &s, 900);
+        let at = (60, rows(&p, &s).0.iter().find(|r| matches!(r.0, PRow::Option(3))).unwrap().1 + 20);
+        assert_eq!(p.press(at, w, &s), None, "nobody has seen the pointer");
+        for (dx, dy) in [(0, 0), (far, 0), (-far, far), (0, -far)] {
+            let at = (at.0 + dx, at.1 + dy);
+            assert!(!p.point(at, w, &s) && p.sel == 0, "{dx},{dy}");
+            assert_eq!((p.press(at, w, &s), p.sel), (None, 0), "{dx},{dy}");
+        }
+        assert!(p.point((at.0 + far + 1, at.1), w, &s) && p.sel == 3);
+        assert_eq!(p.press((2, at.1), w, &s), None, "beside the rows");
+        assert_eq!(p.press(at, w, &s).as_deref(), Some("t03"));
     }
 }
