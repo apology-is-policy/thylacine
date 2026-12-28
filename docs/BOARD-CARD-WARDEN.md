@@ -247,12 +247,55 @@ readiness line lists the services it supervises for reopening. Absence of
 run did not reach login, the long read, shutdown or the second boot.
 
 Leda's `7adb3b574` skips the probe if Warden did not announce netd.
-The networked suite should still reject that skip. In a synthetic log
-the ordinary checker rejected it alone but accepted it after an earlier
-boot reporting all Go binaries absent. The checker used the last report
-and searched both boots for the explanation. Requiring Go rejected the joined
-log. I sent the reproducer and a proposal to distinguish the two
-outcomes to Leda (Yap 1174 and 1175). Keep boot logs separate.
+The networked suite should still reject that skip. The ordinary checker
+rejected a synthetic offline log alone but accepted it after an earlier
+boot reporting all Go binaries absent. It used the last report and
+searched both boots for the explanation. Leda distinguished `NO-NETD`
+from a missing binary in `dbc278b78` and added the failure message in
+`47ffb414c`. With the checker at `2e23a20b7`, I replayed the offline
+log alone, after a skipped boot and joined with Go required. All three
+failed for the expected reason. The all-pass and genuine binary-absent
+controls retained their expected verdicts. Keep boot logs separate.
+
+## Login and shutdown rehearsal
+
+Leda's third start used the kernel at `9047268ea` and joey and viv at
+`2e23a20b7`, on the same emulated card after two interrupted starts
+(Yap 1186). An empty `/net` directory left on the pool had caused viv
+to bind the pool device with execution disabled. The new viv refuses
+that grant and joey omits the network-dependent container when Warden
+does not announce netd.
+
+This run reached login, a shell and `ps`. A 40,000,000-byte read took
+11 seconds in QEMU. Before and after the read, cardfs had the same PID,
+two threads and 124 pages including 11 page-table pages. This measures
+the footprint at two instants. The samples cannot rule out temporary
+allocations. The run did not confirm shutdown or persistence across a
+clean restart because serial secure attention was absent from bootargs.
+
+### Wired recovery before writable board tests
+
+The buttonless keeper carries out a shutdown request. A shell still
+needs authorization to make one. In the wired recovery profile, check
+each link before relying on `imperium power` and `fshalt`.
+
+1. The stock Linux scan routed `serial0` to AUX. It cannot detect BREAK.
+   For a separate wired diagnostic use the pinned CM4 tree and
+   `disable-bt` overlay in the PL011 profile on `codex/astra-uconsole`
+   at `a71566495` (TOOLING section 2.1). This disables Bluetooth.
+2. On a physically controlled recovery console, explicitly select
+   `thylacine.serial-sak=1` as a whole word in the single line of
+   `cmdline.txt`. Verify it reaches `/chosen/bootargs`. This opens the
+   serial confirmation path. It grants no power capability by itself.
+3. Check that the actual boot tree selects UART0 at `0xfe201000`.
+   Confirm GPIO14/15 ALT0, clock and divisor, both directions at 115200
+   8N1, RX live on INTID 153 and a trusted prompt after a real BREAK.
+   A NUL byte cannot test this. Keep other drivers from controlling RX.
+4. The offline `--pl011` check verifies the staged tree and overlay.
+   It leaves command-line contents unchecked and rejects the disk keys
+   in a two-disk ramfs. A diagnostic pass cannot qualify that image,
+   prove the physical wiring or authorize the SD voltage and clock.
+   Keep the QEMU Warden off hardware.
 
 ## Verification and remaining work
 
