@@ -55,10 +55,15 @@ def build(program: pathlib.Path, src: pathlib.Path, out: pathlib.Path, *more: st
     return compiled(src, out, gc, *more, str(program), home=home, env=env)
 
 
+# Seconds on the clock for one program. Beside a build a program may stand still for ten of them before its
+# first instruction, so what loops is found by the CPU's seconds, and this is for one that sleeps.
+PATIENCE = 600
+
+
 def answers(exe: pathlib.Path, args: list[str], commands: list[str], log: pathlib.Path) -> list[int]:
     """The status of each command, one line each on the program's input."""
     run = subprocess.run([str(exe), *args], input="".join(f"{c}\n" for c in commands),
-                         text=True, capture_output=True, timeout=60)
+                         text=True, capture_output=True, timeout=PATIENCE)     # it ends a case that loops itself
     log.write_text(run.stderr)
     status = [int(x) for x in run.stdout.split()]
     if run.returncode == 3 and status:      # one did not end, and those behind it were not asked
@@ -69,10 +74,11 @@ def answers(exe: pathlib.Path, args: list[str], commands: list[str], log: pathli
 
 
 def verdicts(exe: pathlib.Path, work: pathlib.Path, say, seconds: int = 12) -> int:
-    """Runs a program that says a line for each case, "FAIL ..." for a red one, and its status."""
+    """Runs a program that says a line for each case, "FAIL ..." for a red one, and its status. It has so many
+    seconds of a CPU."""
     work.mkdir()
     try:
-        run = subprocess.run([str(exe)], text=True, capture_output=True, timeout=seconds)
+        run = subprocess.run(["/bin/sh", "-c", f'ulimit -t {seconds}; exec "$0"', str(exe)], text=True, capture_output=True, timeout=PATIENCE)
         text, rc = run.stdout, run.returncode
         (work / "stderr").write_text(run.stderr)
     except subprocess.TimeoutExpired as late:
