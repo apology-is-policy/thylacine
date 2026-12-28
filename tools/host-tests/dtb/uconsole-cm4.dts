@@ -125,10 +125,19 @@
 			reg = <0x7e201600 0x200>;
 			status = "disabled";
 		};
+		// This node and the `clocks` of the next are not in the scans, which did not ask for
+		// them: from the public tree for this board (bcm283x.dtsi).
+		aux@7e215000 {
+			compatible = "brcm,bcm2835-aux";
+			reg = <0x7e215000 0x8>;
+			#clock-cells = <1>;
+			phandle = <0x11>;
+		};
 		serial@7e215040 {
 			compatible = "brcm,bcm2835-aux-uart";
 			reg = <0x7e215040 0x40>;
 			interrupts = <0 93 4>;
+			clocks = <0x11 0>;
 			status = "okay";
 		};
 		dsi@7e700000 {

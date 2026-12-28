@@ -98,7 +98,7 @@ static int show(size_t shift, const char *in, const char *to, char **kinds) {
         u32 node = DTB_NODE_NONE, intid;
         bool level;
         struct dtb_reserved r = { .node = DTB_NODE_NONE };
-        const bool silent = dtb_cpu_count() == 0 && !dtb_cpu(0, &(struct dtb_cpu){ 0 }) && !dtb_node_spi(4, 4, &intid, &level) && !dtb_timer_ppi(4, &intid) && dtb_stdout(&node) != DTB_REG_OK && !dtb_next_node(&node) && !dtb_next_reserved(&r) && dtb_next_memory(&m) != DTB_REG_OK &&
+        const bool silent = dtb_cpu_count() == 0 && !dtb_cpu(0, &(struct dtb_cpu){ 0 }) && !dtb_node_spi(4, 4, &intid, &level) && !dtb_node_clock(4, &node, &intid) && !dtb_timer_ppi(4, &intid) && dtb_stdout(&node) != DTB_REG_OK && !dtb_next_node(&node) && !dtb_next_reserved(&r) && dtb_next_memory(&m) != DTB_REG_OK &&
                             dtb_next_memreserve(&next, &a, &b) != DTB_REG_OK && dtb_chosen_initrd(&a, &b) != DTB_REG_OK;
         return fclose(out) != 0 ? 2 : silent ? 0 : 5;
     }
@@ -133,6 +133,11 @@ static int show(size_t shift, const char *in, const char *to, char **kinds) {
         bool level;
         if (dtb_node_spi(node, gic, &intid, &level)) fprintf(out, "line %u %s\n", intid, level ? "level" : "edge");
         else if (intid != 7) return 5;
+        u32 from = 7, which = 7;
+        if (dtb_node_clock(node, &from, &which)) {
+            if (!dtb_node_at(from, &name, NULL)) return 5;
+            fprintf(out, "clock %s %u\n", *name ? name : "/", which);
+        } else if (from != 7 || which != 7) return 5;
     }
     for (char **k = kinds; *k; k++) kind(out, *k);
     if ((r = dtb_chosen_initrd(&a, &b)) == DTB_REG_OK)

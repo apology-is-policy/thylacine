@@ -31,7 +31,7 @@ SRC = hostc.ROOT / "lib/dtb.c"
 PROGRAM = hostc.ROOT / "tools/host-tests/board-tree.c"
 BOARDS = hostc.ROOT / "tools/host-tests/dtb"
 TOP = (1 << 64) - 1
-KINDS = ["arm,pl011", "brcm,bcm2835-aux-uart", "arm,gic-400", "arm,cortex-a15-gic", "arm,gic-v3", "arm,gic-v3-its",
+KINDS = ["arm,pl011", "brcm,bcm2835-aux-uart", "brcm,bcm2835-aux", "arm,gic-400", "arm,cortex-a15-gic", "arm,gic-v3", "arm,gic-v3-its",
          "arm,pl031", "pci-host-ecam-generic", "virtio,mmio", "brcm,bcm2711-rng200", "brcm,bcm2711-emmc2",
          "brcm,bcm2835-usb", "brcm,bcm2711-dsi1", "brcm,bcm2711-genet-v5", "brcm,2711-v3d", "k,a", "k,b", "k,c"]
 
@@ -46,6 +46,8 @@ keep nvram@1 nomap 1 3ef74e60+200
 kind arm,pl011 fe201000+200
 each arm,pl011 fe201000+200
 kind brcm,bcm2835-aux-uart fe215040+40
+kind brcm,bcm2835-aux fe215000+8
+clock aux@7e215000 0
 kind arm,gic-400 ff841000+1000 ff842000+2000 ff844000+2000 ff846000+2000
 each arm,gic-400 ff841000+1000
 kind brcm,bcm2711-rng200 fe104000+28
@@ -115,6 +117,7 @@ def boards() -> dict[str, tuple[bytes, str]]:
     lines = """/dts-v1/; / { interrupt-parent = <1>;
      pic { phandle = <1>; compatible = "arm,gic-400"; #interrupt-cells = <3>; }; """ + dev + " };"
     clock = lines.replace(dev, 'timer { compatible = "arm,armv8-timer"; interrupts = <1 13 4>, <1 14 4>, <1 11 4>; };')
+    ticks = """/dts-v1/; / { osc { phandle = <1>; #clock-cells = <1>; }; dev { clocks = <1 6>; }; };"""
     four = ("#interrupt-cells = <3>;", "#interrupt-cells = <4>;"), ('"arm,gic-400"', '"arm,gic-v3"')
 
     def console(path: str, *more) -> bytes:
@@ -173,6 +176,15 @@ def boards() -> dict[str, tuple[bytes, str]]:
         "line-beside-an-unreadable-handle": (blob(lines, (dev, "other { phandle = <1 0>; }; " + dev)), ""),
         "line-in-a-circle": (blob(lines, ("#interrupt-cells = <3>;", "interrupt-parent = <2>;"),
                                   (dev, "other { phandle = <2>; interrupt-parent = <1>; }; " + dev)), ""),
+        "clock": (blob(ticks), "clock osc 6"),
+        "clock-of-two": (blob(ticks, ("<1 6>", "<1 6>, <1 7>")), ""),
+        "clock-without-a-number": (blob(ticks, ("<1 6>", "<1>")), ""),
+        "clock-of-a-longer-number": (blob(ticks, ("<1 6>", "<1 6 0>")), ""),
+        "clock-counted-with-two-cells": (blob(ticks, ("#clock-cells = <1>;", "#clock-cells = <2>;")), ""),
+        "clock-counted-with-none": (blob(ticks, ("#clock-cells = <1>;", "#clock-cells = <0>;")), ""),
+        "clock-of-no-clock": (blob(ticks, ("#clock-cells = <1>;", "")), ""),
+        "clock-of-nobody": (blob(ticks, ("<1 6>", "<2 6>")), ""),
+        "clock-twice": (blob(ticks, ("clocks = <1 6>;", "clocks = <1 6>; clocks = <1 6>;")), ""),
         # gpu_mem=128 instead of 76: the low bank ends where firmware says.
         "uconsole-cm4-gpu128": (blob(cm4, ("0x3b400000>,", "0x38000000>,")), "bank 0+38000000\nbank 40000000+bc000000"),
         "uconsole-cm4-empty-bank": (blob(cm4, ("reg = <0x0 0x00000000 0x3b400000>,", "reg = <0 0 0>, <0x0 0x00000000 0x3b400000>,")),
@@ -371,12 +383,15 @@ def stdout(root: Node) -> Node | None:
     return node
 
 
-def interrupts(node: Node, every: list[Node]) -> list[tuple[int, int, int, int]]:
-    """What a node has at the GIC that the kernel takes, each with a 0 where it has no fourth cell."""
-    those = [n for kind in ("arm,gic-v3", "arm,gic-400", "arm,cortex-a15-gic") for n in every if n.on() and kind in n.kinds()]
-    if node.has("interrupts-extended") or not those:
+def controller(every: list[Node]) -> Node | None:
+    """The GIC that the kernel takes."""
+    return next((n for kind in ("arm,gic-v3", "arm,gic-400", "arm,cortex-a15-gic") for n in every if kind in n.kinds() and n.on()), None)
+
+
+def interrupts(node: Node, every: list[Node], gic: Node | None) -> list[tuple[int, int, int, int]]:
+    """What a node has at that GIC, each with a 0 where it has no fourth cell."""
+    if node.has("interrupts-extended") or not gic:
         raise Bad
-    gic = those[0]
     def word(n: Node, key: str) -> int | None:
         value = n.prop(key)
         if value is not None and len(value) != 4:
@@ -403,23 +418,35 @@ def interrupts(node: Node, every: list[Node]) -> list[tuple[int, int, int, int]]
     return [(*struct.unpack(">3I", row[at:at + 12]), any(row[at + 12:at + 4 * cells_])) for at in range(0, len(row), 4 * cells_)]
 
 
-def timer(order: list[Node], every: list[Node]) -> str:
+def timer(order: list[Node], every: list[Node], gic: Node | None) -> str:
     """The private interrupt that the CPUs' virtual timer has: the third of the first one that is on."""
     those = [n for n in order if n.on() and "arm,armv8-timer" in n.kinds()]
     if not those or those[0].has("interrupt-names"):
         raise Bad
-    rows = interrupts(those[0], every)
+    rows = interrupts(those[0], every, gic)
     if len(rows) < 3 or rows[2][0] != 1 or rows[2][1] >= 16 or rows[2][3]:
         raise Bad
     return f"timer {16 + rows[2][1]}"
 
 
-def line(node: Node, every: list[Node]) -> str:
+def line(node: Node, every: list[Node], gic: Node | None) -> str:
     """The shared line that a node's first interrupt is."""
-    kind, number, flags, more = interrupts(node, every)[0]
+    kind, number, flags, more = interrupts(node, every, gic)[0]
     if kind != 0 or number >= 988 or flags not in (1, 4) or more:
         raise Bad
     return f"line {32 + number} {'level' if flags == 4 else 'edge'}"
+
+
+def clock(node: Node, every: list[Node]) -> str:
+    """Who gives a node its one clock, and which of that one's it is."""
+    row, one = node.prop("clocks"), cells(1, 1)
+    handles = [(n, n.prop("phandle")) for n in every]
+    if row is None or len(row) != 8 or any(h is not None and len(h) != 4 for _, h in handles):
+        raise Bad
+    those = [n for n, h in handles if h == row[:4]]
+    if len(those) != 1 or row[:4] in (bytes(4), b"\xff" * 4) or those[0].prop("#clock-cells") != one:
+        raise Bad
+    return f"clock {those[0].name or '/'} {int.from_bytes(row[4:], 'big')}"
 
 
 def processors(root: Node) -> list[str]:
@@ -490,14 +517,18 @@ def model(tokens: list[tuple], reserve: list[tuple[int, int]]) -> tuple[str, lis
     while todo:
         every.append(todo.pop())
         todo += reversed(every[-1].kids)
-    todo, order = [root], []
+    todo, order, gic = [root], [], controller(every)
     while todo:
         node = todo.pop()
         order.append(node)
         todo += reversed(node.kids)
         lines.append(f"node {node.name or '/'} {node.state()}{regs(node)}")
         try:
-            lines.append(line(node, every))
+            lines.append(line(node, every, gic))
+        except Bad:
+            pass
+        try:
+            lines.append(clock(node, every))
         except Bad:
             pass
         depth, bus = 0, node.parent
@@ -523,7 +554,7 @@ def model(tokens: list[tuple], reserve: list[tuple[int, int]]) -> tuple[str, lis
         elif first < last:
             lines.append(f"initrd {first:x}-{last:x}")
     try:
-        lines.append(timer(order, every))
+        lines.append(timer(order, every, gic))
     except Bad:
         pass
     try:
@@ -547,6 +578,7 @@ def cells(value: int, width: int) -> bytes:
 class Random:
     def __init__(self, seed: int):
         self.r, self.cpus = random.Random(seed), random.Random(f"cpus {seed}")
+        self.clocks = random.Random(-1 - seed)      # its own, and put behind the shuffle, so that what the others draw stays
         self.tokens: list[tuple] = []
         self.count = 0
 
@@ -626,6 +658,9 @@ class Random:
             props.append(("#interrupt-cells", cells(width, 1) + (bytes(4) if self.often(0.02) else b"")))
         self.pics.append((props[0][1], width))
         self.begin("pic", props)
+        c = self.clocks
+        if c.random() < 0.8:
+            self.put("prop", "#clock-cells", cells(c.choices([1, 0, 2], [8, 1, 1])[0], 1) + (bytes(4) if c.random() < 0.05 else b""))
         self.put("end")
 
     def device(self, areas, ac: int, sc: int, name="dev", more=()) -> None:
@@ -634,6 +669,10 @@ class Random:
             kinds = "\0".join(self.r.sample(["k,a", "k,b", "k,c", "k,ab", "k"], self.r.randrange(1, 4)))
             props.append(("compatible", kinds.encode() + (b"" if self.often(0.05) else b"\0")))
         self.begin(name, props)
+        c = self.clocks
+        if c.random() < 0.3:
+            row = cells(c.choices([1, 2, 3, 0, 9], [12, 6, 3, 1, 1])[0], 1) + cells(c.choice([0, 1, 5]), 1)
+            self.put("prop", "clocks", row * c.choice([1, 1, 1, 2]) + (bytes(4) if c.random() < 0.05 else b""))
         self.put("end")
 
     def bus(self, areas, pac: int, psc: int, depth: int) -> None:
@@ -987,6 +1026,12 @@ FAULTS: dict[str, tuple[str, ...]] = {
     "timer_by_place_despite_names": ('if (node_prop(node, "interrupt-names", &p, &len) != 0) return false;', ""),
     "every_entry_is_the_first": ("p += (size_t)idx * entry;", ""),
     "handle_twice": ("if (found++) return false;", "if (found++) continue;", "    return found == 1;\n", "    return found != 0;\n"),
+    "clock_of_several": ('node_prop(node, "clocks", &p, &len) != 1 || len != 8)', 'node_prop(node, "clocks", &p, &len) != 1 || len < 8)'),
+    "clock_twice": ('node_prop(node, "clocks", &p, &len) != 1 || len != 8)', 'node_prop(node, "clocks", &p, &len) == 0 || len != 8)'),
+    "clock_of_any_width": ('if (!node_u32(from, "#clock-cells", &cells) || cells != 1) return false;', 'if (!node_u32(from, "#clock-cells", &cells)) return false;'),
+    "clock_of_anybody": ('if (!node_u32(from, "#clock-cells", &cells) || cells != 1) return false;', "(void)cells;"),
+    "clock_is_the_handle": ("const u32 number = prop_be32(p + 4);", "const u32 number = prop_be32(p);"),
+    "clock_told_too_early": ("    const u32 number = prop_be32(p + 4);\n", "    const u32 number = prop_be32(p + 4);\n    *which = number;\n"),
     "handle_of_nobody": ("if (phandle == 0 || phandle == 0xffffffffu) return false;", ""),
     "handle_unreadable": ("if (has < 0 || (has && len != 4)) return false;", "if (has < 0 || (has && len != 4)) continue;"),
     "parent_unreadable": ("if (named < 0 || (named && len != 4)) return false;", "if (named < 0) return false;"),
@@ -1066,7 +1111,7 @@ def main() -> int:
         want[name] = f"health {health}\n", []
     rare = [f"{answer} behind {depth} buses" for depth in range(4) for answer in ("ok", "bad", "none")
             if tally[depth, answer] < (10 if answer == "none" or depth == 0 else 100)]
-    rare += [word for word in ("bank", "away", "keep", "hold", "initrd", "initrd bad", "stdout", "stdout bad", "line", "timer", "cpus", "cpu") if words[word] < 5]
+    rare += [word for word in ("bank", "away", "keep", "hold", "initrd", "initrd bad", "stdout", "stdout bad", "line", "clock", "timer", "cpus", "cpu") if words[word] < 5]
     if rare:
         print(f"FAIL: the random trees hardly ask for: {rare}: {dict(tally)} {dict(words)}")
         return 1

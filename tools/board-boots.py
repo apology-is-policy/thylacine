@@ -118,14 +118,18 @@ NOWHERE = 0xFFFFFFFFFFFFF800     # with what is behind it, past the last address
 MEMORY = "memory@40000000"
 
 
+OTHER_WIRE = {"serial": "aux", "aux": "serial"}
+
+
 class Case:
     """A board: what is changed in its tree, how it is entered, and what must come of it."""
 
     def __init__(self, change=None, *, says: list[str | re.Pattern], silent=False, reserve=(), entry=IMAGE, tree=TREE,
-                 x0: int | None = None, cut: int | None = None, stop=0, pi=False, words=()):
+                 x0: int | None = None, cut: int | None = None, stop=0, pi=False, wire="serial", words=()):
         self.change, self.says, self.silent, self.reserve = change, says, silent, list(reserve)
         self.entry, self.tree, self.x0, self.cut, self.stop = entry, tree, tree if x0 is None else x0, cut, stop
         self.pi, self.words = pi, words         # words: (address, value) that lie in memory at the start
+        self.wire = wire                        # of a Raspberry Pi: the port that is its console
 
     def blob(self, base: bytes, generator: bool) -> bytes:
         tokens, reserve = fdt.decode(base)
@@ -157,11 +161,18 @@ def speed(t: list[tuple]) -> None:
     prop(t, "chosen", "stdout-path", b"serial0:115200n8\0")
 
 
-def aux(t: list[tuple]) -> None:
-    """The uConsole's: the alias leads to a kind without a driver, and a PL011 is on beside it."""
-    speed(t)
-    node(t, "", "serial@9050040", ("compatible", b"brcm,bcm2835-aux-uart\0"), ("reg", cells(0x9050040, 0x40)))
-    prop(t, "aliases", "serial0", b"/serial@9050040\0")
+def aux(at: int, block: bool = True):
+    """The uConsole's: the alias leads to an AUX UART, and a PL011 is on beside it. The page
+    at `at` is another device's in truth, which has 0 where the block has its switch."""
+    def change(t: list[tuple]) -> None:
+        speed(t)
+        node(t, "", f"serial@{at + 0x40:x}", ("compatible", b"brcm,bcm2835-aux-uart\0"), ("reg", cells(at + 0x40, 0x40)),
+             *([("clocks", struct.pack(">2I", 0x99, 0))] if block else []))
+        if block:
+            node(t, "", f"aux@{at:x}", ("compatible", b"brcm,bcm2835-aux\0"), ("reg", cells(at, 8)),
+                 ("#clock-cells", struct.pack(">I", 1)), ("phandle", struct.pack(">I", 0x99)))
+        prop(t, "aliases", "serial0", f"/serial@{at + 0x40:x}".encode() + b"\0")
+    return change
 
 
 def two_clocks(t: list[tuple]) -> None:
@@ -252,8 +263,10 @@ CASES = {
     "console_off": Case(off, silent=True, says=[NO_CONSOLE.format("the one that the device tree names is not on"), WENT]),
     "console_nowhere": Case(stdout(b"/none"), silent=True, says=[NO_CONSOLE.format("the device tree names one that is not there"), WENT]),
     "console_unknown": Case(stdout(b"/pl031@9010000"), silent=True, says=[NO_CONSOLE.format("no driver for the one that the device tree names"), WENT]),
-    "console_is_an_aux_uart": Case(aux, silent=True, says=[NO_CONSOLE.format("no driver for the one that the device tree names"),
-                                                           "  cons:  no input: there is no console", WENT]),
+    "aux_uart_without_a_switch": Case(aux(0x9050000, block=False), silent=True, says=[NO_CONSOLE.format("its registers cannot be used"),
+                                      "  cons:  no input: there is no console", WENT]),
+    "aux_uart_is_off": Case(aux(0x9030000), silent=True, says=[NO_CONSOLE.format("firmware left the one that the device tree names switched off"),
+                            "  cons:  no input: there is no console", WENT]),
     "console_over_memory": Case(lambda t: prop(t, UART, "reg", cells(0x60000000, 0x1000)), silent=True,
                                 says=[NO_CONSOLE.format("its registers lie over memory"), WENT]),
     # A console that prints and cannot receive, and a machine that does not know the time.
@@ -303,13 +316,14 @@ CASES = {
     "image_misplaced": Case(entry=0x50200000, silent=True, says=[], stop=1),
     "tree_in_image": Case(x0=IMAGE + 0x4000, silent=True, says=[], stop=2),
     "tree_into_image": Case(tree=IMAGE - 0x1000, cut=0x1000, silent=True, says=[], stop=2),
-    # The Raspberry Pi 4. As the uConsole's firmware has it, its console is one without a driver.
+    # The Raspberry Pi 4. As the uConsole's stock firmware has it, its console is the AUX UART.
     "pi4": Case(pi4(b"/soc/serial@7e201000"), pi=True, entry=PI_IMAGE, tree=PI_TREE,
                 says=["  el-entry: EL2 -> EL1", "  bank: 0x0000000040000000 to 0x0000000080000000", "  uart: 0xffff8",
                       "  gic:  v2 dist PA=0x00000000ff841000", GENERATOR, SPUN, WENT]),
-    "pi4_as_the_uconsole": Case(pi4(), pi=True, entry=PI_IMAGE, tree=PI_TREE, silent=True,
-                                says=[NO_CONSOLE.format("no driver for the one that the device tree names"),
-                                      "  gic:  v2 dist PA=0x00000000ff841000", GENERATOR, SPUN, WENT]),
+    "pi4_as_the_uconsole": Case(pi4(), pi=True, entry=PI_IMAGE, tree=PI_TREE, wire="aux",
+                                says=["  uart: 0xffff8", "  gic:  v2 dist PA=0x00000000ff841000", GENERATOR, SPUN,
+                                      "  cons:  UART RX live (INTID 125); console_mgr kthread up",
+                                      "  cons:  this wire knows no break: no secure attention from it", WENT]),
 }
 
 
@@ -463,7 +477,7 @@ def boot(name: str, base: bytes, at: dict[str, int], work: pathlib.Path, seconds
                 stop, = struct.unpack("<Q", monitor.memory(case.entry + at["_boot_stop"], 8, work / "stop"))
                 record = monitor.memory(case.entry + at["g_kept"], KEPT.size, work / "kept")
                 said.add(record)
-                serial = (work / "serial").read_text(errors="replace").replace("\r", "")
+                serial = (work / case.wire).read_text(errors="replace").replace("\r", "")
                 now = (serial, record)
                 quiet = quiet + 1 if stop or (ENDS.search(serial or said.text()) and was == now) else 0
                 was = now
@@ -491,8 +505,8 @@ def boot(name: str, base: bytes, at: dict[str, int], work: pathlib.Path, seconds
             bad.append(f"it does not say {want.pattern if isinstance(want, re.Pattern) else went if want is WENT else want!r}")
     if WENT in case.says and (other := [line for line in lines if ENDS.match(line) and not re.match(went, line)]):
         bad.append(f"it ends otherwise: {other[0]!r}")
-    if case.pi and (aux := (work / "aux").read_bytes() if (work / "aux").exists() else b""):
-        bad.append(f"the AUX UART has {len(aux)} characters")
+    if case.pi and (other := (work / OTHER_WIRE[case.wire]).read_bytes()):
+        bad.append(f"{OTHER_WIRE[case.wire]}, which is not its console, has {len(other)} characters")
     if not case.says and text:
         bad.append("it printed something")
     if case.silent and serial:

@@ -221,16 +221,28 @@ CONSOLE_FAULTS: dict[str, tuple[str, ...]] = {
     "any_pl011_will_do": ("named == DTB_REG_NONE && !first_pl011(&node)", "!first_pl011(&node)"),
     "first_one_off_or_on": ("if (dtb_node_enabled(*node)) return true;", "return true;"),
     "off_is_taken": ("if (!dtb_node_enabled(node)) return CONSOLE_OFF;", ""),
-    "any_kind_is_taken": ("if (!dtb_node_compat(node, PL011)) return CONSOLE_UNKNOWN;", ""),
-    "short_registers": ("size < UART_PL011_SPAN || ", ""),
-    "one_register_less": ("size < UART_PL011_SPAN || ", "size <= UART_PL011_SPAN || "),
+    "any_kind_is_taken": ("if (!aux && !dtb_node_compat(node, PL011)) return CONSOLE_UNKNOWN;", ""),
+    "short_registers": ("size < span || ", ""),
+    "one_register_less": ("size < span || ", "size <= span || "),
     "odd_address": (" || (pa & 3u) != 0)", ")"),
-    "no_reach": ("if (pa >= reach || UART_PL011_SPAN > reach - pa) return CONSOLE_NO_REGISTERS;", "(void)reach;"),
-    "first_byte_in_reach": ("pa >= reach || UART_PL011_SPAN > reach - pa", "pa >= reach"),
-    "reach_wraps": ("pa >= reach || UART_PL011_SPAN > reach - pa", "UART_PL011_SPAN > reach - pa"),
-    "over_memory": ("if (ram_touches(m, pa, UART_PL011_SPAN)) return CONSOLE_OVER_MEMORY;", "(void)m;"),
-    "first_byte_alone": ("ram_touches(m, pa, UART_PL011_SPAN)", "ram_touches(m, pa, 1)"),
-    "held_is_free": ("ram_touches(m, pa, UART_PL011_SPAN)", "(ram_touches(m, pa, UART_PL011_SPAN) && !ram_meets_held(m, pa, UART_PL011_SPAN))"),
+    "no_reach": ("if (pa >= reach || span > reach - pa) return CONSOLE_NO_REGISTERS;", "(void)reach;"),
+    "first_byte_in_reach": ("pa >= reach || span > reach - pa", "pa >= reach"),
+    "reach_wraps": ("pa >= reach || span > reach - pa", "span > reach - pa"),
+    "over_memory": ("if (ram_touches(m, pa, span)) return CONSOLE_OVER_MEMORY;", "(void)m;"),
+    "first_byte_alone": ("ram_touches(m, pa, span)", "ram_touches(m, pa, 1)"),
+    "held_is_free": ("ram_touches(m, pa, span)", "(ram_touches(m, pa, span) && !ram_meets_held(m, pa, span))"),
+    "span_of_the_other": ("aux ? UART_AUX_SPAN : UART_PL011_SPAN", "aux ? UART_PL011_SPAN : UART_AUX_SPAN"),
+    "one_span_for_both": ("aux ? UART_AUX_SPAN : UART_PL011_SPAN", "UART_AUX_SPAN"),
+    "kind_not_told": (".kind = aux ? UART_AUX : UART_PL011, ", ""),
+    "switch_not_told": (", .power = power }", " }"),
+    "no_switch_needed": ("if (aux && !aux_power(node, pa, &power)) return CONSOLE_NO_REGISTERS;", "if (aux) (void)aux_power(node, pa, &power);"),
+    "any_port_of_the_block": (" || which != AUX_CLOCK_UART) return false;", ") return false;"),
+    "switch_that_is_off": ("if (!dtb_node_enabled(node) || !dtb_node_compat(node, AUX)) return false;", "if (!dtb_node_compat(node, AUX)) return false;"),
+    "switch_of_any_kind": ("if (!dtb_node_enabled(node) || !dtb_node_compat(node, AUX)) return false;", "if (!dtb_node_enabled(node)) return false;"),
+    "switch_past_its_registers": ("size < AUX_POWER + 4u || ", ""),
+    "switch_at_the_first_word": ("*power = at + AUX_POWER;", "*power = at;"),
+    "switch_at_an_odd_place": (" || (at & 3u) != 0) return false;", ") return false;"),
+    "switch_in_any_page": ("return (*power ^ pa) < PAGE_SIZE;", "return true;"),
 }
 
 
@@ -245,7 +257,33 @@ def consoles() -> dict[str, tuple[str, str]]:
     memory = "reg = <0x0 0x40000000 0x0 0x80000000>;"
     reg = lambda at, size=0x1000: (regs, f"reg = <{at >> 32:#x} {at & 0xffffffff:#x} 0x0 {size:#x}>;")  # noqa: E731
     off = (uart, uart + ' status = "disabled";')
+    # An AUX UART beside the PL011, with its switch in the block that `clocks` leads to.
+    port = """uart@9050040 { compatible = "brcm,bcm2835-aux-uart"; reg = <0 0x9050040 0 0x40>; clocks = <0x99 0>; };
+              block@9050000 { compatible = "brcm,bcm2835-aux"; reg = <0 0x9050000 0 0x8>; #clock-cells = <1>; phandle = <0x99>; };\n"""
+
+    def aux(*swaps: tuple[str, str]) -> list[tuple[str, str]]:
+        text = port
+        for old, new in swaps:
+            if text.count(old) != 1:
+                sys.exit(f"FAIL: the AUX UART's nodes do not hold {old!r} once")
+            text = text.replace(old, new)
+        return [(named, 'stdout-path = "/uart@9050040";'), ("memory@40000000 {", text + "memory@40000000 {")]
+    found, nothing = "console 9050040, switched at 9050004", f"console: {UNUSABLE}"
     return {
+        "aux": (aux(), found),
+        "aux-of-just-enough": (aux(("0x9050040 0 0x40>", "0x9050040 0 0x24>")), found),
+        "aux-of-too-little": (aux(("0x9050040 0 0x40>", "0x9050040 0 0x20>")), nothing),
+        "aux-not-named": ([(named, ""), aux()[1]], "console 9000000"),
+        "aux-off": (aux(("clocks =", 'status = "disabled"; clocks =')), "console: the one that the device tree names is not on"),
+        "aux-without-a-switch": (aux((" clocks = <0x99 0>;", "")), nothing),
+        "aux-switched-as-another-port": (aux(("<0x99 0>", "<0x99 1>")), nothing),
+        "aux-with-its-block-off": (aux(("#clock-cells", 'status = "disabled"; #clock-cells')), nothing),
+        "aux-in-another-kind-of-block": (aux(('"brcm,bcm2835-aux";', '"brcm,bcm2835-cprman";')), nothing),
+        "aux-with-half-a-block": (aux(("0x9050000 0 0x8>", "0x9050000 0 0x4>")), nothing),
+        "aux-with-a-crooked-block": (aux(("0x9050000 0 0x8>", "0x9050002 0 0x8>")), nothing),
+        "aux-with-a-block-elsewhere": (aux(("reg = <0 0x9050000 0 0x8>", "reg = <0 0x9051000 0 0x8>")), nothing),
+        "aux-with-a-block-before-it": (aux(("reg = <0 0x9050000 0 0x8>", "reg = <0 0x904fffc 0 0x8>")), found.replace("9050004", "9050000")),
+        "aux-over-memory": (aux(("0x9050040 0 0x40>", "0x40000040 0 0x40>"), ("reg = <0 0x9050000", "reg = <0 0x40000000")), f"console: {OVER}"),
         "console-not-named": ([(named, "")], "console 9000000"),
         "console-not-named-and-off": ([(named, ""), off], "console: the device tree names none"),
         "console-second-of-two": ([(named, ""), (uart, 'uart@1000 { compatible = "arm,pl011"; status = "disabled"; reg = <0 0x1000 0 0x1000>; };\n' + uart)], "console 9000000"),
@@ -275,7 +313,7 @@ def main() -> int:
     logs, mutants = hostc.arguments(__doc__)
     trees, todo = logs / "trees", cases()
     trees.mkdir()
-    says = {name: "console 9000000" if "virt" in name else f"console: {UNKNOWN}" for name in todo}
+    says = {name: "console 9000000" if "virt" in name else "console fe215040, switched at fe215004" for name in todo}
     says["virt-from-zero"] = f"console: {OVER}"          # that board has RAM where virt has its devices
     virt = (BOARDS / "qemu-virt.dts").read_text()
     for name, (swaps, answer) in consoles().items():

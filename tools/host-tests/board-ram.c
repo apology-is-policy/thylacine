@@ -64,7 +64,9 @@ static int buddy_agrees(const struct ram_map *m, struct ram_range span) {
 static void console(FILE *out, const struct ram_map *m) {
     struct console_regs c;
     const enum console_state s = console_from_tree(m, 1ull << 40, &c);
-    if (s == CONSOLE_FOUND) fprintf(out, "console %llx\n", (unsigned long long)c.pa);
+    if (s == CONSOLE_FOUND && c.kind == UART_AUX) fprintf(out, "console %llx, switched at %llx\n", (unsigned long long)c.pa, (unsigned long long)c.power);
+    else if (s == CONSOLE_FOUND && c.kind == UART_PL011 && c.power == 0) fprintf(out, "console %llx\n", (unsigned long long)c.pa);
+    else if (s == CONSOLE_FOUND) fprintf(out, "console of no kind\n");
     else fprintf(out, "console: %s\n", console_state_str(s));
 }
 
