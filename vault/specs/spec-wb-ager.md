@@ -5,7 +5,7 @@ title: "wb_ager.tla"
 models: [sub-kernel-ninep-dev9p]
 pins: [inv-i9]
 cfgs:
-  - "wb_ager.cfg -- clean: two opens, three runs, two failures: TypeOK, NoneForgotten, Lands (26,256 distinct)"
+  - "wb_ager.cfg -- clean: two opens, three runs, two failures: TypeOK, NoneForgotten, Lands (8,376 distinct)"
   - "wb_ager_buggy_clear_late.cfg -- BUGGY_CLEAR_LATE: the flag is cleared behind the look (NoneForgotten)"
   - "wb_ager_buggy_arm_early.cfg -- BUGGY_ARM_EARLY: a writer arms before its run is visible (NoneForgotten)"
   - "wb_ager_buggy_refused_marked.cfg -- BUGGY_REFUSED_MARKED: a run whose job was refused keeps its mark (NoneForgotten)"

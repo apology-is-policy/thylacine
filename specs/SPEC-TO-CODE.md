@@ -5051,4 +5051,4 @@ flushed a second after its first byte. That thread sleeps without an end while n
 | `LookQueue`, `LookRefused` | `wb_sweep`: `wb_aging` up and `dev9p_lock_flush_queue`; its refusal takes the mark down and looks again a second later |
 | `Job` | `dev9p_lock_flush_job_run`: the flush and `wb_aging` down, in one hold of `wb_lock` at its end. A closer's flush ends its run, landed or lost |
 
-Gate: `specs/check-wb-ager.sh`. Clean count: 26,256 distinct. The four buggy cfgs each fire `NoneForgotten`.
+Gate: `specs/check-wb-ager.sh`. Clean count: 8,376 distinct. The four buggy cfgs each fire `NoneForgotten`.
