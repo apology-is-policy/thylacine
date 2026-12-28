@@ -23,7 +23,7 @@ use alloc::vec::Vec;
 
 use beacon::verbs::{parse as parse_verbs, Rule};
 use halcyond::input::{
-    feed_drain_with, key_bytes, normal_key, wait_is_bounded, FeedLoss, Mode, NormalAct,
+    feed_drain_with, normal_key, wait_is_bounded, FeedLoss, Mode, NormalAct,
     FEED_PENDING_MAX, FEED_RETRY_MS,
 };
 use halcyond::layout::{
@@ -1791,7 +1791,7 @@ pub extern "C" fn rs_main() -> i64 {
                             dirty = true;
                         } else {
                             keybuf.clear();
-                            key_bytes(e.code, e.value, e.rune, &mut keybuf);
+                            kaua_term::key::key_bytes(e.code, e.rune, e.mods, e.value, &mut keybuf);
                             if !keybuf.is_empty() {
                                 feed_pending.extend_from_slice(&keybuf);
                                 feed_drain(
