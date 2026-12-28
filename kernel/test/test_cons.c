@@ -5259,10 +5259,10 @@ void test_cons_episode_fixture_fails_clean(void) {
 #include <thylacine/caps.h>
 #include <thylacine/devcap.h>
 #include "../../arch/arm64/timer.h"
-static int seat_test_key(struct Proc *p, u32 code, u32 down, u8 byte) {
+static int seat_test_key(struct Proc *p, u32 code, u32 value, u8 byte) {
     struct seat_message m;
     seat_zero(&m, sizeof(m));
-    m.code = code; m.value = down;
+    m.code = code; m.value = value;
     if (byte) { m.length = 1; m.data[0] = byte; }
     return proc_seat_op(p, SEAT_INPUT, &m);
 }
@@ -5325,6 +5325,9 @@ void test_cons_graphical_seat_gate(void) {
     SEAT_CHECK(proc_seat_op(f.owner, SEAT_KEY, &m) == -1, "only Corvus reads secret");
     SEAT_CHECK(proc_seat_op(f.trusted, SEAT_KEY, &m) == 0 && m.length == 1 && m.data[0] == 'a', "Corvus consumes secret");
     SEAT_CHECK(proc_seat_op(f.trusted, SEAT_KEY, &m) == 0 && m.length == 0, "secret consumed once");
+    SEAT_CHECK(seat_test_key(service, 30, 2, 'a') == 0, "the key is held: it repeats");
+    m.generation = generation;
+    SEAT_CHECK(proc_seat_op(f.trusted, SEAT_KEY, &m) == 0 && m.length == 0, "a held key is typed once");
     SEAT_CHECK(proc_console_episode(f.trusted, SYS_CONSOLE_EPISODE_END) == 0, "end");
     m.generation = generation;
     SEAT_CHECK(proc_seat_op(service, SEAT_RESTORED, &m) == -1, "held episode key blocks restoration");

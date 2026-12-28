@@ -113,6 +113,31 @@ if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp "pwd\n"} err]} {
 lc_expect "/home/michael" "output-of graphically-typed pwd"
 lc_pass "fbcon: graphical keyboard -> tapestryd -> aurora -> consfeed -> ut (pwd output on the serial tee)"
 
+# A letter that is held types again with each of its repeats, no more and no less.
+if {[catch {
+    exec $repo/tools/qmp-sendtext.sh -s $qmp "echo held-"
+    exec $repo/tools/qmp-sendtext.sh -s $qmp -k "x*5 ret"
+} err]} {
+    lc_fail "qmp-sendtext failed: $err"
+}
+lc_within 30 {
+    -re {[\r\n]held-(x+)[\r\n]} {
+        if {$expect_out(1,string) ne "xxxxxx"} {
+            lc_fail "a letter with five repeats typed '$expect_out(1,string)'"
+        }
+    }
+    -re {EXTINCTION:} {
+        lc_extinction_fail "a letter held down"
+    }
+    timeout {
+        lc_fail "the command with a letter held down printed nothing"
+    }
+    eof {
+        lc_fail "EOF after a letter held down"
+    }
+}
+lc_pass "fbcon: a letter held down types with each repeat"
+
 # #55b: the winsize contract live -- aurora (the geometry authority) wrote
 # its cell grid via the widened consctl mint at first present, so the
 # UNGATED /dev/winsize leaf serves the real 128x36 grid (1280x800 px /
