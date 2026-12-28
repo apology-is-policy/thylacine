@@ -15,6 +15,8 @@ paths={
  'interaction_wire':'usr/lib/libhalcyon/src/interaction_wire.rs',
  'interaction_body':'usr/lib/libhalcyon/src/interaction_body.rs',
  'interaction_control':'usr/lib/libhalcyon/src/interaction_control.rs',
+ 'spare':'usr/halcyond/src/spare.rs',
+ 'short':'usr/halcyond/src/short.rs',
  'clipboard':'usr/halcyond/src/clipboard.rs',
  'clipbroker':'usr/halcyond/src/clipbroker.rs',
  'admission':'usr/lib/libtapestry/src/admission.rs',

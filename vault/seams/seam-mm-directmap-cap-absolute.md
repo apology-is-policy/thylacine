@@ -2,12 +2,13 @@
 id: seam-mm-directmap-cap-absolute
 type: seam
 title: "The 8 GiB RAM cap is mem_base-relative; the direct map is absolute"
-status: open
+status: closed
 surface: [sub-kernel-mm-phys]
 opened-by: chg-2026-05-31-808-directmap-pagemap
 tracker: "#808 audit F2; Lazarus board bringup"
 created: 2026-08-01
-updated: 2026-08-01
+updated: 2026-12-28
+closed-by: chg-2026-12-28-the-direct-map-is-the-map-of-memory
 ---
 ## Owed
 

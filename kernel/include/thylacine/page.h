@@ -2,7 +2,7 @@
 //
 // Per ARCHITECTURE.md §6.3. The struct page array is one entry per
 // physical 4 KiB frame across the managed zone. Allocated by phys_init
-// at boot from contiguous RAM just past the kernel image; sized
+// at boot in the first free run of RAM that takes it; sized
 // dynamically based on DTB-discovered RAM. Linked-list pointers in
 // struct page back the buddy allocator's per-order free lists; the
 // magazine layer (mm/magazines.c) stacks pointers to single pages in
@@ -31,8 +31,7 @@ struct kmem_cache;
 // Size: 48 bytes — chosen to carry the doubly-linked-list pointers
 // (O(1) free-list manipulation) plus the two SLUB-only fields
 // (slab_freelist + slab_cache). For 2 GiB of RAM at 4 KiB granule
-// (524288 pages), the struct page array is 24 MiB — placed by
-// phys_init just past the kernel image at the start of free RAM.
+// (524288 pages), the struct page array is 24 MiB.
 //
 // The slab-only fields are valid when (flags & PG_SLAB); for a buddy
 // free or generic kernel allocation page they're zero. We accept the
@@ -92,11 +91,11 @@ struct page {
 
 // Pin struct page size at compile time (P1-I audit F35). The struct
 // page array scales with RAM (24 MiB at 2 GiB / 96 MiB at 8 GiB);
-// adding a field silently grows the BSS reservation. Catch the drift
+// adding a field silently takes more of it. Catch the drift
 // at build time so a future field addition is intentional.
 _Static_assert(sizeof(struct page) == 48,
-               "struct page must be 48 bytes (changes scale the per-RAM BSS); "
-               "if intentional update phys.c reservation math AND this assert");
+               "struct page must be 48 bytes (there is one for each page of RAM); "
+               "if intentional update this assert and the tests of the boards' memory");
 
 // struct page flags.
 #define PG_FREE       (1u << 0) // page is currently on a buddy free list
@@ -117,14 +116,12 @@ _Static_assert(sizeof(struct page) == 48,
 //
 // Per ARCHITECTURE.md §6.3. KP_NOWAIT: the caller can do without, so a
 // refusal comes at once, with pages still parked in the CPUs' magazines.
-// The other two are accepted but no-op until later phases:
-//   - KP_DMA wants a < 4 GiB PA; v1.0 has a single zone (already low
-//     PA) so the flag is satisfied unconditionally.
-//   - KP_COMPLETE (don't return until magazine refill) is unused.
+//
+// Nothing here can ask for memory that a device reaches. Pages come from
+// anywhere below 16 GiB behind the first bank, and a device of a real board
+// may reach the first of them alone.
 #define KP_ZERO       (1u << 0)
-#define KP_DMA        (1u << 1)
 #define KP_NOWAIT     (1u << 2)
-#define KP_COMPLETE   (1u << 3)
 
 // PFN <-> struct page conversion. Backed by globals set during
 // buddy_zone_init. Inline so hot allocator paths don't pay function-
@@ -164,10 +161,10 @@ static inline struct page *pa_to_page(paddr_t pa) {
 // physical at v1.0). The OR-with-base produces the KVA; clearing
 // bits 63:48 recovers the PA.
 //
-// **All direct-map PTEs are unconditionally R/W + XN** — kernel direct
-// map is data, never code. W^X invariant I-12 holds at the alias level:
-// the same physical page mapped R/X via kernel image VA is mapped
-// R/W + XN via direct map; never both R/W and X.
+// It covers the RAM in use less what firmware lets nobody map (phys_pa_is_ram),
+// and no other address: a KVA of anything else faults. It executes nowhere, and
+// where the kernel's image is read only it is read only too, so I-12 holds for
+// the page and not for one of its addresses alone (arch/arm64/directmap.h).
 // =============================================================================
 
 #define KERNEL_DIRECT_MAP_BASE  0xFFFF000000000000ull

@@ -1,0 +1,20 @@
+[package]
+name = "sdhci"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# The controller and the card that are made up, for the tests of what stands on this.
+[features]
+model = []
+
+[lib]
+name = "sdhci"
+path = "src/lib.rs"
+
+# An SD card behind a controller of the SD Host Controller standard, and the
+# partitions on it (docs/BOARD-STORAGE-DESIGN.md). No system calls and nothing
+# allocated: the card server gives it registers and a clock, and the tests a
+# controller and a card that are made up.
+[dependencies]

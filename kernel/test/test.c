@@ -1147,6 +1147,7 @@ struct test_case g_tests[] = {
     { "gic.its_commands", test_gic_its_commands, false, NULL },
     { "gic.irq_barrier", test_gic_irq_barrier, false, NULL },
     { "gic.init_smoke",                test_gic_init_smoke,                false, NULL },
+    { "gic.two_cpus_set_two_lines",    test_gic_two_cpus_set_two_lines,    false, NULL },
     { "gic.cpu_irq_counter_geometry",  test_gic_cpu_irq_counter_geometry,  false, NULL },
     { "timer.tick_increments",         test_timer_tick_increments,         false, NULL },
     { "timer.oneshot_tval_clamps",     test_timer_oneshot_tval_clamps,     false, NULL },
@@ -1175,6 +1176,9 @@ struct test_case g_tests[] = {
     { "clock.anchor_marks_the_chip",   test_clock_anchor_marks_the_chip,   false, NULL },
     { "clock.look_invents_no_time",    test_clock_look_invents_no_time,    false, NULL },
     { "clock.alarm_rings_the_look",    test_clock_alarm_rings_the_look,    false, NULL },
+    { "clock.polling_leaves_the_alarm_alone",
+                                       test_clock_polling_leaves_the_alarm_alone,
+                                                                           false, NULL },
     { "hardening.detect_smoke",        test_hardening_detect_smoke,        false, NULL },
     { "hardening.nothing_inherited", test_hardening_nothing_inherited, false, NULL },
     { "alternatives.patch_applied",    test_alternatives_patch_applied,    false, NULL },
@@ -2073,6 +2077,8 @@ struct test_case g_tests[] = {
                                        test_fault_decode_user_instruction_fetch,
                                                                            false, NULL },
     { "fault.decode_access_flag",      test_fault_decode_access_flag,      false, NULL },
+    { "fault.low_addresses_are_not_the_kernels",
+                                       test_fault_low_addresses_are_not_the_kernels, false, NULL },
     { "halls.fp_sane_accepts_valid",       test_halls_fp_sane_accepts_valid,       false, NULL },
     { "halls.fp_sane_rejects_misaligned",  test_halls_fp_sane_rejects_misaligned,  false, NULL },
     { "halls.fp_sane_rejects_non_increasing",
@@ -2658,9 +2664,12 @@ struct test_case g_tests[] = {
     { "directmap.vmalloc_mmio_smoke",  test_directmap_vmalloc_mmio_smoke,  false, NULL },
     { "directmap.two_cpus_map_at_once", test_directmap_two_cpus_map_at_once, false, NULL },
     { "directmap.registers_inside_a_page", test_directmap_registers_inside_a_page, false, NULL },
-    { "directmap.stays_in_blocks",     test_directmap_stays_in_blocks,     false, NULL },
-    { "directmap.window_is_whole_in_both",
-                                       test_directmap_window_is_whole_in_both,
+    { "directmap.is_the_map",     test_directmap_is_the_map,     false, NULL },
+    { "directmap.image_is_alike_in_both",
+                                       test_directmap_image_is_alike_in_both,
+                                                                          false, NULL },
+    { "directmap.scratch_page_changes_hands",
+                                       test_directmap_scratch_page_changes_hands,
                                                                           false, NULL },
     { "elf.parse_minimal_ok",          test_elf_parse_minimal_ok,          false, NULL },
     { "elf.parse_multi_segment_ok",    test_elf_parse_multi_segment_ok,    false, NULL },
@@ -2839,6 +2848,8 @@ struct test_case g_tests[] = {
     { "cons.line_for_the_serial_side", test_cons_line_for_the_serial_side, false, NULL },
     { "cons.line_waits_for_its_room", test_cons_line_waits_for_its_room, false, NULL },
     { "cons.line_on_a_wire_that_stands", test_cons_line_on_a_wire_that_stands, false, NULL },
+    { "cons.ring_and_record", test_cons_ring_and_record, false, NULL },
+    { "cons.ring_empties_by_the_clock", test_cons_ring_empties_by_the_clock, false, NULL },
     { "cons.rx_side_sak_and_intr_behind_full_ring", test_cons_rx_side_sak_and_intr_behind_full_ring, false, NULL },
     { "cons.rx_side_cooked_intr_in_order", test_cons_rx_side_cooked_intr_in_order, false, NULL },
     { "cons.rx_side_cooked_typing_past_half", test_cons_rx_side_cooked_typing_past_half, false, NULL },
@@ -3504,7 +3515,14 @@ struct test_case g_tests[] = {
     { "irqfwd.second_waiter_refused",  test_irqfwd_second_waiter_refused,  false, NULL },
     { "irqfwd.detached_dispatch", test_irqfwd_detached_dispatch, false, NULL },
     { "irqfwd.level_mask_ack",         test_irqfwd_level_mask_ack,         false, NULL },
+    { "irqfwd.level_line_opens_over_nothing",
+                                       test_irqfwd_level_line_opens_over_nothing, false, NULL },
     { "irqfwd.wait_timeout",           test_irqfwd_wait_timeout,           false, NULL },
+    { "irqfwd.line_as_the_tree_says",  test_irqfwd_line_as_the_tree_says,  false, NULL },
+    { "irqfwd.refuses_what_the_tree_leaves_open",
+                                       test_irqfwd_refuses_what_the_tree_leaves_open, false, NULL },
+    { "irqfwd.device_that_goes_on_asking",
+                                       test_irqfwd_device_that_goes_on_asking, false, NULL },
     { "virtio_pci.init_called",        test_virtio_pci_init_called,        false, NULL },
     { "virtio_pci.count_within_bound", test_virtio_pci_count_within_bound, false, NULL },
     { "virtio_pci.devices_have_vendor",
@@ -5095,6 +5113,8 @@ struct test_case g_tests[] = {
     { "kern_random.two_reads_differ",                  test_kern_random_two_reads_differ,                  false, NULL },
     { "kern_random.large_read_nonzero",                test_kern_random_large_read_nonzero,                false, NULL },
     { "kern_random.virtio_reseed",                     test_kern_random_virtio_reseed,                     false, NULL },
+    { "kern_random.rng200_reseed",                     test_kern_random_rng200_reseed,                     false, NULL },
+    { "kern_random.failed_reseed_is_said",             test_kern_random_failed_reseed_is_said,             false, NULL },
     { "kern_random.virtio_deadline_ticks",             test_kern_random_virtio_deadline_ticks,             false, NULL },
     { "sys_spawn.happy_path",                          test_sys_spawn_happy_path,                          false, NULL },
     { "sys_spawn.rejects_null_name",                   test_sys_spawn_rejects_null_name,                   false, NULL },
@@ -5227,6 +5247,9 @@ struct test_case g_tests[] = {
                                        test_caps_rfork_flow_bounded_by_mask,
                                                                            false, NULL },
     { "mmio_handle.create_basic",      test_mmio_handle_create_basic,      false, NULL },
+    { "mmio_handle.kernel_holds_every_frame",
+                                       test_mmio_handle_kernel_holds_every_frame,
+                                                                           false, NULL },
     { "mmio_handle.create_misaligned_rejected",
                                        test_mmio_handle_create_misaligned_rejected,
                                                                            false, NULL },
@@ -5320,6 +5343,19 @@ struct test_case g_tests[] = {
                                        test_dma_handle_unref_releases_chunk,
                                                                            false, NULL },
     { "dma_handle.zero_init",          test_dma_handle_zero_init,          false, NULL },
+    { "devmem.small_from_below_frames_from_above", test_devmem_small_from_below_frames_from_above, false, NULL },
+    { "devmem.a_buffer_is_given_once", test_devmem_a_buffer_is_given_once, false, NULL },
+    { "devmem.is_not_cached_in_a_program", test_devmem_is_not_cached_in_a_program, false, NULL },
+    { "devmem.who_learns_where_a_surface_lies", test_devmem_who_learns_where_a_surface_lies, false, NULL },
+    { "devmem.lost_under_the_name_of_who_was_told", test_devmem_lost_under_the_name_of_who_was_told, false, NULL },
+    { "devmem.a_frame_wants_an_allowance_as_large", test_devmem_a_frame_wants_an_allowance_as_large, false, NULL },
+    { "devmem.a_device_may_outlive_its_driver", test_devmem_a_device_may_outlive_its_driver, false, NULL },
+    { "devmem.its_pages_go_to_nobody_again", test_devmem_its_pages_go_to_nobody_again, false, NULL },
+    { "devmem.a_map_that_fails_tells_nobody", test_devmem_a_map_that_fails_tells_nobody, false, NULL },
+    { "devmem.only_so_much_is_told", test_devmem_only_so_much_is_told, false, NULL },
+    { "devmem.no_room_is_no_buffer", test_devmem_no_room_is_no_buffer, false, NULL },
+    { "devmem.says_who_and_how_much", test_devmem_says_who_and_how_much, false, NULL },
+    { "devmem.registers_that_go_stop_their_device", test_devmem_registers_that_go_stop_their_device, false, NULL },
     { "burrow_dma.create_basic",       test_burrow_dma_create_basic,       false, NULL },
     { "burrow_dma.create_null_rejected",
                                        test_burrow_dma_create_null_rejected, false, NULL },
@@ -5814,6 +5850,21 @@ bool test_requires(bool present, const char *token, u32 nth, bool exact, const c
     struct composer t = { instances, sizeof(instances), 0 };
     compose_instances(&t, nth);
     skip_with(token, instances, ": the launcher did not declare it", NULL);
+    return false;
+}
+
+bool test_on_virt(void) { return dtb_has_compat("linux,dummy-virt"); }
+
+bool test_board_has(bool present, const char *what) {
+    if (present) return true;
+    if (test_on_virt()) {
+        struct composer c = { g_composed_fail_msg, sizeof(g_composed_fail_msg), 0 };
+        compose(&c, "QEMU's virt machine has "); compose(&c, what);
+        compose(&c, ", and this boot found none");
+        test_fail(g_composed_fail_msg);
+    } else {
+        skip_with(what, ": this board has none", NULL, NULL);
+    }
     return false;
 }
 

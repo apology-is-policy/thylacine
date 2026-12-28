@@ -69,7 +69,7 @@ investment.
 |---|---|---|---|---|---|---|---|---|
 | QEMU virt (TCG) | `-cpu max` | v8.5+ | yes | yes | yes (emul) | v3 | tcg | CI baseline; deterministic; unchanged |
 | QEMU virt (HVF) | Apple M-series | v8.6-ish | yes | yes | **no** | **v2** | hvf | the fast dev loop |
-| RPi 400 | Cortex-A72 | **v8.0** | **no** | **no** | **no** | **v2** (GIC-400) | native | first bare-metal board |
+| uConsole CM4 (and RPi 4, 400) | Cortex-A72 | **v8.0** | **no** | **no** | **no** | **v2** (GIC-400) | native | first bare-metal board |
 | RPi 5 (secondary) | Cortex-A76 | v8.2 | yes | no | no | v2 (GIC-400) | native | covered by the v8.0 base |
 
 The **v8.0 floor** is the binding compile target: it is the only baseline that
@@ -655,11 +655,10 @@ stir source, not the gate. As-built:
   code runs. If the pool is still unseeded after it -- RNDR is absent (or
   returned nothing on every read) and no virtio-rng pull succeeded in its three
   tries -- the kernel extincts right there, before the in-kernel test suite
-  and before init, with a message naming the two sources that gave nothing
-  (RNDR, a virtio-mmio virtio-rng); supplying either is the remedy, and the
-  line above it says why the pull failed. A bare-metal RPi 400 (Cortex-A72,
-  no virtio) therefore refuses userspace until W4 lands its BCM2711 HW RNG
-  driver (section 7). So every process starts on a seeded pool, and because
+  and before init, with a message that no source gave any. The sources are
+  RNDR, a virtio-mmio virtio-rng and the BCM2711's generator; supplying one is
+  the remedy, and the line above the message says why the pull failed. On a Raspberry Pi 4 or CM4 (Cortex-A72,
+  no virtio) the source is the BCM2711's generator, next bullet. So every process starts on a seeded pool, and because
   `g_rng_seeded` is monotonic, `kern_random_bytes` cannot refuse a caller for
   want of a seed once userspace exists. exec checks anyway, so the contract is
   local: `exec_build_init_stack` draws the frame's 16 AT_RANDOM bytes (musl's
@@ -677,6 +676,11 @@ stir source, not the gate. As-built:
   entropy the guest can trust), blocking exec until seeded (a sourceless
   machine would hang without a word), failing exec alone (init could not
   start and nothing would say why).
+- **The BCM2711's generator** (`arch/arm64/rng200.c`, 2026-12-28): started at the
+  Dev's init when it is off, read by the same reseeds as the virtio-rng. A pull is
+  all its words or none; a failure bit or a repeated word refuses it and starts the
+  generator anew; every wait is bounded. `tools/test-rng200.py` drives it against a
+  made-up device; QEMU 11.2 has a model of it. It has not run on a board yet.
 - **The kernel virtio-rng driver** (`random_virtio_pull`): the first kernel
   consumer of the P4-F virtio substrate to do a real virtqueue transfer (find
   device-id RNG, negotiate features=0, create queue 0, DRIVER_OK, submit one
@@ -715,34 +719,19 @@ test passes; the full-green HVF boot is gated only by the pre-existing #890
 
 ---
 
-## 7. W4 — RPi 400 board bring-up (the culminating milestone; post-v1.0-sized)
+## 7. W4 — the first board
 
-The actual platform port. Lands `arch/arm64/rpi400/` (per ARCH §22's
-`<platform>/` model; the first concrete instance). **Large + uncertain; does NOT
-gate M1.** Components:
+The first board is the ClockworkPi uConsole with a Raspberry Pi Compute Module 4 (the operator's choice, 2026-12-28); this section
+planned a Raspberry Pi 400, which has the same processor. It is in v1.0 scope (ARCH §4.4 and §22.4).
 
-- **Boot protocol**: RPi firmware (`start4.elf` + `config.txt` + `armstub8`)
-  loads the kernel at EL2; the kernel does the **EL2→EL1 drop** (QEMU virt enters
-  at EL1 directly; bare metal does not). `arch/arm64/start.S` grows the EL2 path.
-- **UART**: PL011 + the BCM mini-UART (DTB-driven; the existing `uart.c` path
-  should mostly carry over — different base, same PL011 programming model).
-- **Mailbox**: the BCM2711 property channel (framebuffer alloc, clock/voltage,
-  board info). New driver.
-- **Storage — the load-bearing gap**: Thylacine has **only** a virtio-blk path
-  (stratumd's `bdev_thylacine`). Real hardware has **no virtio** — it is the
-  **EMMC2/SD controller**. W4 needs a new block backend (an SD/EMMC `stm_bdev`
-  arm, parallel to `bdev_thylacine`) **OR** USB mass storage **OR** network
-  boot. **Storage approach is an open W4-design fork** (§9).
-- **USB**: DWC2/xHCI for keyboard input.
-- **Framebuffer/HDMI**: via the mailbox (feeds Halcyon, post-v1.0).
-- **Entropy -- REQUIRED, not optional** (since vote 18, section 6): the
-  Cortex-A72 has no RNDR and real hardware has no virtio-rng, so without a
-  kernel driver for the BCM2711 HW RNG (`/soc/rng`, a register read, no DMA)
-  the boot refuses userspace. It has to land with the bring-up, before the
-  first userspace boot on the board.
+- **The kernel's part**: `docs/BOARD-MEMORY-DESIGN.md`. The entry at EL2, the memory in several banks, the GICv2, the PL011 and the
+  small UART, the CPUs in a spin table, the generator of random numbers that section 6 requires, the end of the machine without
+  PSCI. It runs on an emulated Raspberry Pi 4 with the uConsole's own tree. It has not run on the board yet.
+- **The devices' part**: user programs under the warden (ARCH §22.7). The mailbox with its clocks and the power controller, the
+  panel, USB with the keyboard, and **storage**: what is there today is virtio alone, and the board has an SD controller. One
+  program will have the card and serve its two disks as files (`docs/BOARD-STORAGE-DESIGN.md`, operator's votes 41 and 42).
 
-W4 stays near its planned post-v1.0 slot (ARCH §4.4). M1 is fully exercisable
-under QEMU (TCG + HVF) without any of W4.
+M1 is fully exercisable under QEMU (TCG + HVF) without any of W4.
 
 ---
 
@@ -843,7 +832,8 @@ is the natural first impl (scripture mostly written, the near-term dev-loop win)
 - **HVF-on-M2 commitment level**: a target with **one known residual risk**
   (blocker 1, the GICv2-MMIO `ISV=0` timing heisenbug); framed as "expected to
   work, validated empirically at W2," not a hard guarantee.
-- **W4 storage** (SD-EMMC driver vs USB-MSC vs netboot): deferred to W4 design.
+- **W4 storage** (SD-EMMC driver vs USB-MSC vs netboot): deferred to W4 design; since 2026-12-28 an SD driver
+  (`docs/BOARD-STORAGE-DESIGN.md`).
 - **CI baseline (REVERSED 2026-06-06; EXECUTED via W3.5):** the original
   decision -- "stays `-cpu max` + GICv3; HVF + bare metal as additional
   matrices" -- is superseded by the M1 end-state above (§8). **HVF-on-this-host

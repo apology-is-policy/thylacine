@@ -1417,7 +1417,7 @@ These are explicitly *not in v1.0*; they're tracked for post-v1.0 work.
 
 ### 12.1 v1.1 candidates (3-6 months post-v1.0)
 
-- **Bare-metal Raspberry Pi (Lazarus W4 / M2)**: the actual board bring-up — EL2→EL1 drop, BCM mailbox, a new SD/EMMC block backend (the load-bearing gap: Thylacine has only a virtio-blk path today), USB input, mailbox framebuffer (`arch/arm64/rpi400/`). **Pi 400 first** (the v8.0 ISA floor → widest compatibility; Pi 5 secondary, covered by the v8.0 base). Lazarus **M1** (W1 v8.0 floor + W2 GICv2 + W3 software-RNG) lands **pre-Utopia** (§8.0a) and is the QEMU-validated groundwork; **W4 is this post-v1.0 board port**. GIC-400 (now real via W2's GICv2 driver) and PL011 transfer from QEMU. Binding design `docs/PORTABILITY.md` §7; storage-backend fork open (PORTABILITY §9). Estimated: one focused sprint.
+- **More boards of the Raspberry Pi family.** The first bare metal target is in v1.0 scope and is the uConsole with a Compute Module 4 (`ARCHITECTURE.md` §4.4, `docs/BOARD-MEMORY-DESIGN.md`; it was planned here as Lazarus W4 for the Raspberry Pi 400). Its processor is that of the Raspberry Pi 4 and 400, which need their own pins, display and storage. The Raspberry Pi 5 is another processor on the same ARMv8.0 base.
 - **`epoll` syscall surface**: full Linux-compat epoll implementation as a kernel `Dev` wrapping `poll`. ~2-3 KLOC.
 - **`inotify` syscall surface**: filesystem change notifications. Stratum already supports this internally; surface it.
 - **HW video decode**: VirtIO video decoder as a separate driver class. ~3-5 KLOC Rust.

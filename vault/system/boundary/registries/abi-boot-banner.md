@@ -10,6 +10,7 @@ pinned-by:
   - "kernel/cons.c (cons_kernel_writer_begin/end -- the DELIVERY half)"
   - "docs/TOOLING.md §10"
 mirrors:
+  - "tools/board-boots.py (EXTINCTION: and the success line -- how a boot on a changed board ends)"
   - "tools/interactive/ls-halcyon-modes.exp (EXTINCTION: only — modal status and focus witness)"
   - "tools/interactive/ls-halcyon-hidden-storage.exp"
   - "tools/interactive/tapestry-storage.exp (EXTINCTION: only -- an SDL program and the storage probe, and who pays for their pixels)"
@@ -166,6 +167,7 @@ mirrors:
   - "tools/interactive/ls-gfx-dosbox-input.exp"
   - "tools/interactive/ls-gfx-dosbox-tombraider.exp"
   - "tools/interactive/ls-gfx-throttle.exp"
+  - "tools/interactive/ls-gfx-windows.exp"
   - "tools/interactive/im1-sak-lever.exp"
   - "tools/interactive/im3-lex-curiata.exp"
   - "tools/interactive/ls-serial-sak-typeahead.exp"
@@ -229,7 +231,7 @@ guard, not by `extinction()`), and, since 2026-10-14, `EXTINCTION: peer chatter:
 this banner must reach the wire whole` (`extinction_peer_chatter`, which
 `whole_line_for` matches as an entire line, so a banner torn by a peer's
 console byte fails it), and, since 2026-10-26, `EXTINCTION: CSPRNG unseeded:
-neither RNDR nor a virtio-mmio virtio-rng gave the boot reseed entropy;
+no source gave the boot reseed entropy;
 refusing to start userspace` (`no_entropy`, printed by `kernel/main.c`'s vote-18 refusal
 on a launch with no strong entropy source), and, since 2026-10-27, `EXTINCTION:
 unhandled kernel alignment fault` (`vbar_pre_reloc` and `vbar_pre_mmu`, printed by

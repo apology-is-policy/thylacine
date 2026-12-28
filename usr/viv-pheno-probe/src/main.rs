@@ -180,6 +180,20 @@ const CLOCK_PROCESS_CPUTIME_ID: u64 = 2;   // no Thylacine clock -> EINVAL leg
 // ENOSYS-with-no-write failure mode) is far below it. The threshold IS the leg.
 const WALL_CLOCK_FLOOR_SEC: u64 = 1_700_000_000;
 
+/// Whether `[seconds, rest]`, `rest` of them to a second, is the wall clock: a date, or on a machine without a
+/// clock chip the time since the start (ARCH 22.6), which lies between two readings of MONOTONIC around it.
+fn is_wall_clock(at: [u64; 2], rest: u64, before: [u64; 2], after: [u64; 2]) -> bool {
+    // The readings around it are in nanoseconds, and are cut off as it was.
+    let cut = |m: [u64; 2]| [m[0], m[1] / (1_000_000_000 / rest)];
+    at[1] < rest && (at[0] >= WALL_CLOCK_FLOOR_SEC || (at != [0, 0] && cut(before) <= at && at <= cut(after)))
+}
+
+fn monotonic_now() -> [u64; 2] {
+    let mut m = [0u64; 2];
+    let _ = unsafe { svc3(NR_CLOCK_GETTIME, CLOCK_MONOTONIC, m.as_mut_ptr() as u64, 0) };
+    m
+}
+
 // ---------------------------------------------------------------------------
 // The V-6c signal handler, its trampoline, and the evidence it leaves behind.
 //
@@ -4602,13 +4616,9 @@ unsafe fn run_linux() -> ! {
         // The 1970 epoch that a no-write ENOSYS leaves behind is far below the
         // floor, and tv_nsec must be a real sub-second remainder.
         let mut rt = [0u64; 2];
-        leg!(
-            rep,
-            svc3(NR_CLOCK_GETTIME, CLOCK_REALTIME, rt.as_mut_ptr() as u64, 0) == 0
-                && rt[0] >= WALL_CLOCK_FLOOR_SEC
-                && rt[1] < 1_000_000_000,
-            b"L249\n"
-        );
+        let before = monotonic_now();
+        let rc = svc3(NR_CLOCK_GETTIME, CLOCK_REALTIME, rt.as_mut_ptr() as u64, 0);
+        leg!(rep, rc == 0 && is_wall_clock(rt, 1_000_000_000, before, monotonic_now()), b"L249\n");
 
         // L250: MONOTONIC is sane and never runs backward across two reads.
         let mut m0 = [0u64; 2];
@@ -4624,13 +4634,9 @@ unsafe fn run_linux() -> ! {
         // 1e6 is the conversion's signature -- a shell that wrote nanoseconds
         // would overflow it -- and the seconds track a real wall clock.
         let mut tv = [0u64; 2];
-        leg!(
-            rep,
-            svc3(NR_GETTIMEOFDAY, tv.as_mut_ptr() as u64, 0, 0) == 0
-                && tv[0] >= WALL_CLOCK_FLOOR_SEC
-                && tv[1] < 1_000_000,
-            b"L251\n"
-        );
+        let before = monotonic_now();
+        let rc = svc3(NR_GETTIMEOFDAY, tv.as_mut_ptr() as u64, 0, 0);
+        leg!(rep, rc == 0 && is_wall_clock(tv, 1_000_000, before, monotonic_now()), b"L251\n");
 
         // L252: the validated writeback rejects a bad pointer with EFAULT on
         // BOTH calls -- never a silent write into unmapped space, never a crash.

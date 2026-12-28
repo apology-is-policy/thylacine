@@ -654,7 +654,7 @@ static const char *narrow_retention(struct Proc *p, const struct MemoryAccount *
     static const char *const step[] = { "retain_unit", "retain_member" };
     const struct hw_grant g = { .dma_max = 2u * PAGE_SIZE };
     const char *error = NULL;
-    struct KObj_DMA *kd = kobj_dma_create(2u * PAGE_SIZE, NULL);
+    struct KObj_DMA *kd = test_paid_buffer(2u * PAGE_SIZE);
 #define NR(c, msg) do { if (!(c)) { error = msg; goto done; } } while (0)
 #define PAID account_used(mine, CLASS_RETAIN)
     NR(kd && hw_narrow(p, &g) == 0, "a buffer, and a driver narrowed to its size");
@@ -688,7 +688,7 @@ static const char *narrow_retention(struct Proc *p, const struct MemoryAccount *
     hidx_t h = narrow_commit(p, &kd);
     NR(h >= 0 && PAID == 2u, "the same commit with no revoke stands, and pays");
     NR(handle_close(p, h) == 0 && PAID == 0u, "until its close");
-    kd = kobj_dma_create(2u * PAGE_SIZE, NULL);
+    kd = test_paid_buffer(2u * PAGE_SIZE);
     NR(kd && narrow_commit(p, &kd) >= 0 && PAID == 2u, "one is left for the Proc's end");
 done:
     if (kd) kobj_dma_unref(kd);
