@@ -696,7 +696,10 @@ mod tests {
             stripes: 18,
             ..other
         };
-        let (q, _) = bind_own(&mut c, second, 3);
+        let taken = c.prepare_own(4, 5, second, 3);
+        assert!(taken.is_ok(), "another process is refused");
+        let q = taken.unwrap();
+        c.finish(q, second, Ok(reply(q)), |_| {}).unwrap();
         assert_ne!(q.binding, r.binding);
         bind(&mut c, 4);
         let mut gone = Vec::new();

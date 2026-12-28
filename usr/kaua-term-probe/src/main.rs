@@ -24,6 +24,7 @@ mod apprecord;
 mod servicepool;
 mod clipboard_async;
 mod clipboard_client;
+mod own_tile;
 mod stopped_nora;
 mod nora_tile;
 mod tag_tile;

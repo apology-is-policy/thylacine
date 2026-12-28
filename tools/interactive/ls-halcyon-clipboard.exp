@@ -82,6 +82,13 @@ after 500
 type "kaua-term-probe --clipboard read\n"
 lc_expect "clipboard-probe: read PASS" "second process reads published clipboard"
 after 500
+type "kaua-term-probe --clipboard own\n"
+lc_expect "clipboard-probe: own TILES" "a program copies and pastes in its own two tiles, and in none that is not"
+lc_expect "clipboard-probe: own PASS" "its registration ended with its last tile"
+after 500
+type "kaua-term-probe --clipboard copy\n"
+lc_expect "clipboard-probe: copy PASS" "the value for the hold"
+after 500
 type "kaua-term-probe --clipboard hold\n"
 lc_expect "clipboard-probe: SAK READY" "live read snapshot ready for cancellation"
 capture clipboard-held
