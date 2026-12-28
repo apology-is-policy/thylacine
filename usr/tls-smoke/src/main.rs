@@ -118,12 +118,12 @@ fn loopback_refuses_without_a_date() -> bool {
         return false;
     };
     match tls::loopback_roundtrip(client, server, LOOPBACK_HOST, b"GET /", b"200") {
-        Err(e) if alloc::format!("{:?}", e).contains("NotValidYet") => {
+        Err(e) if e.is_not_valid_yet() => {
             t_putstr("tls-smoke: no date on this machine, and the certificate is refused as not valid yet\n");
             true
         }
         other => {
-            t_putstr(&alloc::format!("tls-smoke: without a date the certificate is not refused for it: {:?}\n", other.err()));
+            t_putstr(if other.is_ok() { "tls-smoke: SECURITY FAIL -- without a date the certificate is ACCEPTED\n" } else { "tls-smoke: without a date the certificate is refused for something else\n" });
             false
         }
     }

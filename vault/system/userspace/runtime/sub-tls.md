@@ -16,7 +16,7 @@ hazards: []
 abis: []
 design: ["docs/NET-DESIGN.md"]
 created: 2026-08-04
-updated: 2026-10-04
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -171,7 +171,7 @@ flushes pending output, then accepts an authenticated completed handshake or
 rejects an early close without another blocking read.
 
 On a machine without a clock chip the wall clock begins at 1970 (ARCH 22.6), and no certificate is valid yet. `tls-smoke` then wants just that:
-the handshake is refused as not valid yet, and it says that there is no date. `tools/test.sh` refuses those words on QEMU's machine, which has a chip.
+the handshake is refused as not valid yet, and it says that there is no date. `tools/test.sh` refuses those words on QEMU's machine, which has a chip. A program asks `TlsError::is_not_valid_yet` for it, and can say that the date is missing and not that the server is a fraud.
 
 The deterministic real-driver regression in tls-smoke failed Io before the
 fix; it now passes coalesced Finished+close, bytewise delivery and early-close
