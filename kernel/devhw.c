@@ -18,7 +18,9 @@
 // tree-walk API). devhw is read-only (an inventory): create / write / rename /
 // unlink all fail. It is `perm_enforced = false` -- visibility, not authority:
 // reading the hardware layout is not a privileged act (a driver must see its
-// device's reg/interrupts to bind), and the DTB is not secret. The PRIVILEGE
+// device's reg/interrupts to bind), and nothing in it is secret by the time a
+// program can read it: the firmware's seeds under /chosen, from which the
+// kernel's slide is made, are wiped at boot (dtb_wipe_seeds). The PRIVILEGE
 // boundary is the hardware ALLOWANCE (I-34, the next build-arc chunk): what
 // gates actually MINTING a KObj_MMIO/IRQ/DMA handle over a discovered range --
 // not what gates reading this tree.
@@ -30,7 +32,7 @@
 //   bit 63 = 1 -> a PROPERTY file;  low bits = the property's FDT_PROP offset.
 // Both offsets are < size_struct (< 4 GiB; realistically < 1 MiB), so the
 // 63-bit field never overflows. The offsets are stable for the kernel's
-// lifetime (the relocated DTB buffer is immutable).
+// lifetime (the relocated DTB buffer does not change once a program runs).
 
 #include <thylacine/dev.h>
 #include <thylacine/dtb.h>

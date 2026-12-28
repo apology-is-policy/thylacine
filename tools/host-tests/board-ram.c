@@ -1,0 +1,119 @@
+// A board's memory from its tree to the buddy, for tools/test-board-ram.py: the real
+// lib/dtb.c, mm/ramtree.c, mm/rammap.c and mm/buddy.c.
+//
+// Its input has a line "BLOB OUT IMAGE IMAGE_END TREE TREE_SIZE REACH" for each board,
+// numbers in hex; each is answered with a line, the status. OUT gets the reason of a
+// refusal, or the map: all RAM when it is not the banks, banks, held, nomap, the frames, the free runs, and the pages
+// that are used and free. Then every page is taken from the buddy, one by one, and has
+// to be a free one and to come once; and when all are back no block may lie over a page
+// that was not free. Status: 0 done, 5 the buddy did not agree, 2 anything else.
+#include <thylacine/dtb.h>
+#include <thylacine/extinction.h>
+#include <thylacine/page.h>
+
+#include "../../mm/buddy.h"
+#include "../../mm/ramtree.h"
+#include "../../arch/arm64/console_tree.h"
+
+#include "dtb/blob.h"
+
+void extinction(const char *msg) {
+    fprintf(stderr, "extinction: %s\n", msg);
+    quit(7);
+}
+
+static void list(FILE *out, const char *what, const struct ram_list *l) {
+    for (u32 i = 0; i < l->n; i++)
+        fprintf(out, "%s %llx-%llx\n", what, (unsigned long long)l->r[i].start, (unsigned long long)l->r[i].end);
+}
+
+static int buddy_agrees(const struct ram_map *m, struct ram_range span) {
+    const u64 pages = (span.end - span.start) / PAGE_SIZE;
+    unsigned char *is_free = calloc(pages, 1);
+    u64 count = 0;
+    for (struct ram_range r = { 0, 0 }; ram_next_free(m, &r); )
+        for (paddr_t pa = r.start; pa < r.end; pa += PAGE_SIZE, count++) is_free[(pa - span.start) / PAGE_SIZE] = 1;
+    if (g_zone0.total_free_pages != count || count != ram_free_pages(m)) return 5;
+
+    struct page *taken = NULL;
+    u64 n = 0;
+    for (struct page *p; (p = buddy_alloc(&g_zone0, 0)) != NULL; n++) {
+        unsigned char *f = &is_free[(page_to_pa(p) - span.start) / PAGE_SIZE];
+        if (*f != 1) return 5;
+        *f = 2;
+        p->next = taken;
+        taken = p;
+    }
+    if (n != count) return 5;
+    while (taken) {
+        struct page *p = taken;
+        taken = p->next;
+        buddy_free(&g_zone0, p, 0);
+    }
+    if (g_zone0.total_free_pages != count) return 5;
+    u64 in_blocks = 0;
+    for (u64 i = 0; i < pages; i++) {
+        const struct page *p = &_g_struct_pages[i];
+        if (!(p->flags & PG_FREE)) continue;
+        for (u64 k = i; k < i + (1ull << p->order); k++, in_blocks++)
+            if (k >= pages || is_free[k] != 2) return 5;
+    }
+    return in_blocks == count ? 0 : 5;
+}
+
+static void console(FILE *out, const struct ram_map *m) {
+    struct console_regs c;
+    const enum console_state s = console_from_tree(m, 1ull << 40, &c);
+    if (s == CONSOLE_FOUND) fprintf(out, "console %llx\n", (unsigned long long)c.pa);
+    else fprintf(out, "console: %s\n", console_state_str(s));
+}
+
+static int board(const char *in, const char *to, struct ram_boot b) {
+    size_t len;
+    unsigned char *blob = load(in, &len);
+    FILE *out = fopen(to, "w");
+    if (!out || !dtb_init((paddr_t)(uintptr_t)blob)) return 2;
+    static struct ram_map m;
+    struct ram_fault f;
+    if (!ram_from_tree(&m, &b, &f)) {
+        fprintf(out, "%s %s\n", f.who, f.why);
+        if (f.known) console(out, &m);
+        return fclose(out) != 0 ? 2 : 0;
+    }
+    if (m.ram.n != m.banks.n || memcmp(m.ram.r, m.banks.r, m.ram.n * sizeof m.ram.r[0])) list(out, "ram", &m.ram);
+    list(out, "bank", &m.banks);
+    list(out, "held", &m.held);
+    list(out, "nomap", &m.nomap);
+    struct ram_range span, frames;
+    if (!ram_place_frames(&m, sizeof(struct page), &span, &frames)) {
+        fprintf(out, "no room for the frames\n");
+        console(out, &m);
+        return fclose(out) != 0 ? 2 : 0;
+    }
+    fprintf(out, "frames %llx-%llx\n", (unsigned long long)frames.start, (unsigned long long)frames.end);
+    for (struct ram_range r = { 0, 0 }; ram_next_free(&m, &r); )
+        fprintf(out, "free %llx-%llx\n", (unsigned long long)r.start, (unsigned long long)r.end);
+    fprintf(out, "pages %llu\n", (unsigned long long)ram_pages(&m));
+    console(out, &m);
+    if (fclose(out) != 0) return 2;
+
+    struct page *pages = (struct page *)(void *)room((span.end - span.start) / PAGE_SIZE * sizeof(struct page));
+    if (!pages) return 2;
+    buddy_zone_init(&g_zone0, span.start, span.end, pages);
+    for (struct ram_range r = { 0, 0 }; ram_next_free(&m, &r); ) buddy_free_region(&g_zone0, r.start, r.end);
+    return buddy_agrees(&m, span);
+}
+
+int main(void) {
+    char in[1024], to[1024];
+    unsigned long long v[5];
+    while (scanf("%1023s %1023s %llx %llx %llx %llx %llx", in, to, &v[0], &v[1], &v[2], &v[3], &v[4]) == 7) {
+        int status;
+        pid_t child = fork();
+        if (child == 0) quit(board(in, to, (struct ram_boot){ { v[0], v[1] }, v[2], v[3], v[4] }));
+        if (child < 0 || waitpid(child, &status, 0) != child) return 2;
+        printf("%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status));
+        fflush(stdout);
+    }
+    return 0;
+}
