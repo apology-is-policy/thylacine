@@ -56,15 +56,16 @@ the board's. **It has run over the made-up one alone so far.**
 - **`/srv/card` is a byte service** (`DMSRVBYTE`): joey attaches to it with `SYS_ATTACH_9P_SRV`, and a read here waits.
   Posted without that bit, the open itself would attach, joey's attach would be refused, and an empty ring would look like the client's end.
 - **`/srv/card` serves one client in its life**: the first program, by the pid that
-  the kernel names (`t_srv_peer`). The listener is closed then, so the name leads
-  nowhere for everybody else.
+  the kernel names (`t_srv_peer`). The listener is closed then. The name stays, and whoever opens it later
+  waits five seconds for nobody.
 - **Two files**, `2` (the system's, for reading) and `3` (the pool's), each open once
   at a time. They begin and end where their partitions do. A write past the end is refused whole;
-  a new size, a creation, a removal, a truncation and `O_APPEND` are refused.
+  a new size, a creation, a removal, a truncation and `O_APPEND` are refused. The pool of a card that takes
+  no writes opens for reading alone (EROFS).
 - **`Twalkgetattr` gets ENOSYS.** The kernel caches a mount that answers it, and a
   disk out of the kernel's memory would live on when the card is gone.
-- **A Twrite is answered when the card has programmed the data.** The card's own cache stays off, so a
-  Tfsync asks for the card's status. After a write or a flush that failed, every later
+- **A Twrite is answered when the card has programmed the data.** The card's own cache is off, and a card that comes
+  with it on is not taken, so a Tfsync asks for the card's status. After a write or a flush that failed, every later
   Tfsync fails until the machine starts anew, also when the card just takes no writes.
 - **It dies once.** `restart = never`: whoever had the files keeps dead ones, and
   the machine says that it wants a restart
@@ -79,13 +80,18 @@ with `Pace::Best` four lines and High Speed, each only if the first sector then 
 A start at its best that fails on the way is done once more from the reset on, with one line at 25 MHz, and
 `held_back` keeps what went wrong for the console: a slow disk is better than none.
 Both tries and the reading of the first sector have to end within the 10 s that the Warden waits for READY. On the
-made-up card, which needs 1.9 s to get up there, the longest is 5.4 s: one kind of fault anywhere on that way, or one that costs
+made-up card, which needs 1.9 s to get up there, the longest is 7.3 s: one kind of fault anywhere on that way, or one that costs
 the first start and then another at the first sector.
 There is no way to 1.8 V in it: a card that is switched stays there until its power goes, and the slot's
-power cannot be cut on this board.
+power cannot be cut on this board. For the same reason a card with extensions (CMD48) is asked whether somebody has left its
+cache on (`is_cached`), once in both tries and for 1.5 s at most. Registers that cannot be read count as off, for then nobody has written them.
 
-Everything is by polling, in blocks through the data port, up to 256 to a command, with the
-controller's own CMD12 behind several.
+Everything is by polling, in blocks through the data port, up to 256 to a command. A long read ends with the
+controller's own CMD12, which this chip sends asked or not. A long write ends with one that `write_once` sends,
+for its answer is the only place where one of the blocks is complained about.
+
+A request has 30 s (`REQUEST`), whatever its pieces take: the controller's own limit would be 45 minutes for each block. Then
+it is not waited for and not tried again. `took` says how long it was, and `OnCard::tell` names a slow card on the console.
 
 **Two kinds of error, and that is the centre of it.** `Card::tried` decides by who
 says it:
@@ -100,8 +106,8 @@ says it:
   read is, since every write before it was over and without one.
 
 So each answer is read before the lines are reset, also by a driver that comes late
-and finds an error of the data beside it (`failed`). After several blocks the CMD12's
-answer is the only place where one of them is complained about (`stopped`).
+and finds an error of the data beside it (`failed`). One error is excused, and only at the end of a request that ends
+with the card: OUT_OF_RANGE, from a card that looks at the next sector before it is told to stop (`excused`).
 
 **The disks do not wait for the console.** Who writes to it can be held for as long as a trusted panel is open.
 So an answer goes out before anything is said about it, and from READY on the server only leaves its sentences
@@ -133,7 +139,8 @@ One thread, one request after the other. An answer to a Tflush therefore comes w
 the request that it names is over, and a Tfsync speaks for every write that was
 answered. From `READY` on nothing is allocated: its buffers are static and its
 sentences are made on the stack, for memory may have to be got from the very disk
-that it serves.
+that it serves. And no page is still to come: `stay` touches the image, the buffers and 64 KiB of
+stack before it, and the speaking thread 16 KiB of its own. Where the image begins and ends the linker script says.
 
 ## Invariants enforced
 
@@ -151,6 +158,8 @@ that it serves.
 | a word, the table, the card or the controller does not fit | nobody at `/srv/card` | a sentence, and no `READY` |
 | a command fails on its way three times | EIO | the card's sentence, 32 of them at most |
 | the card says an error to a write | EIO, and EIO for each Tfsync from then on | the same |
+| the card takes no writes | EROFS for who opens the pool to write | that it does not, at the start |
+| the card is slow | nothing up to 30 s for one request, then EIO | how long one took: 2 s, and each time that it doubles |
 | the card is gone | EIO for everything, for good | the same |
 | the client breaks the protocol | the connection ends, both disks with it | why, and that a restart is what helps |
 
@@ -189,7 +198,7 @@ beside a virtio disk is to be measured on QEMU (design, section 8).
 
 `tools/test-card.py` runs both crates' tests on the host: a controller and a card that
 are made up (`model.rs`), with each fault of the design's section 6 at each step.
-`--mutants` plants 184 faults in the driver and the server.
+`--mutants` plants 234 faults in the driver and the server. That every page is there before `READY` has no test on the host.
 
 ## Provenance
 (generated -- incoming `touched` backlinks, newest first; never hand-written)

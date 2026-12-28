@@ -29,6 +29,8 @@ pub enum Which {
 /// What lies behind the two files. An error is for good or not; the client gets EIO for it.
 pub trait Disks {
     fn bytes(&self, which: Which) -> u64;
+    /// Whether it can be written at all.
+    fn writable(&self, which: Which) -> bool;
     /// Reads up to the end of the disk and says how much that was.
     fn read(&mut self, which: Which, off: u64, buf: &mut [u8]) -> Result<usize, ()>;
     /// Writes all of it. Without an error it stays there though the power goes.
@@ -147,7 +149,7 @@ impl<D: Disks> Server<D> {
                 let node = self.fid(parse_tgetattr(msg).map_err(proto)?)?.node;
                 let (mode, size) = match node {
                     Node::Root => (0o040500, 0),
-                    Node::Disk(w) => (if w == Which::System { 0o100400 } else { 0o100600 }, self.disks.bytes(w)),
+                    Node::Disk(w) => (if self.disks.writable(w) { 0o100600 } else { 0o100400 }, self.disks.bytes(w)),
                 };
                 let a = Attr {
                     valid: P9_GETATTR_BASIC,
@@ -173,7 +175,7 @@ impl<D: Disks> Server<D> {
                 match f.node {
                     Node::Root if access != 0 => return Err(E_ISDIR),
                     Node::Disk(_) if a.flags & CHANGES != 0 => return Err(E_PERM),
-                    Node::Disk(Which::System) if access != 0 => return Err(E_ROFS),
+                    Node::Disk(w) if access != 0 && !self.disks.writable(w) => return Err(E_ROFS),
                     // Each disk has one that uses it.
                     Node::Disk(_) if self.fids.iter().flatten().any(|o| o.node == f.node && o.open.is_some()) => return Err(E_BUSY),
                     _ => {}

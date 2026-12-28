@@ -9,9 +9,14 @@ pub struct OnCard<R: Regs> {
     card: Card<R>,
     system: Disk,
     pool: Disk,
-    /// The last thing that went wrong, until somebody says it on the console.
+    /// The last thing that went wrong, until it is told.
     wrong: Option<Error>,
+    /// How long the slowest request took. It is told when one takes twice as long, and so not often.
+    slowest: u64,
+    slow: bool,
 }
+
+const SECOND: u64 = 1_000_000_000;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum NoDisks {
@@ -29,21 +34,38 @@ impl fmt::Display for NoDisks {
 }
 
 impl<R: Regs> OnCard<R> {
-    /// The partitions of a card that has been started. A card that takes no writes has no pool to write, and
-    /// says so when somebody tries.
+    /// The partitions of a card that has been started.
     pub fn new(mut card: Card<R>) -> Result<OnCard<R>, NoDisks> {
         let mut first = [0u8; SECTOR];
         card.read(0, &mut first).map_err(NoDisks::Card)?;
         let [system, pool] = partitions(&first, card.sectors()).map_err(NoDisks::Table)?;
-        Ok(OnCard { card, system: Disk::new(system, false), pool: Disk::new(pool, true), wrong: None })
+        Ok(OnCard { card, system: Disk::new(system, false), pool: Disk::new(pool, true), wrong: None, slowest: SECOND, slow: false })
     }
 
     pub fn card(&mut self) -> &mut Card<R> {
         &mut self.card
     }
 
-    pub fn wrong(&mut self) -> Option<Error> {
-        self.wrong.take()
+    /// What kind of card it is, for the console.
+    pub fn found(&self, mut say: impl FnMut(fmt::Arguments)) {
+        let ((hz, lines), sectors) = (self.card.pace(), self.card.sectors());
+        say(format_args!("a card of {} MiB at {} kHz over {lines} line(s)", sectors / 2048, hz / 1000));
+        if let Some(why) = self.card.held_back() {
+            say(format_args!("it is held back for what went wrong with it at its best: {why}"));
+        }
+        if self.card.read_only() {
+            say(format_args!("the card takes no writes, so nobody can use the disk with the people's files"));
+        }
+    }
+
+    /// What there is to say about the last request. Each thing is told once.
+    pub fn tell(&mut self, mut say: impl FnMut(fmt::Arguments)) {
+        if let Some(why) = self.wrong.take() {
+            say(format_args!("{why}"));
+        }
+        if core::mem::take(&mut self.slow) {
+            say(format_args!("a request took {} s", self.slowest / SECOND));
+        }
     }
 
     fn disk(&self, which: Which) -> Disk {
@@ -54,6 +76,10 @@ impl<R: Regs> OnCard<R> {
     }
 
     fn note<T>(&mut self, r: Result<T, Error>) -> Result<T, ()> {
+        let took = self.card.took();
+        if took >= 2 * self.slowest {
+            (self.slowest, self.slow) = (took, true);
+        }
         r.map_err(|e| self.wrong = Some(e))
     }
 }
@@ -61,6 +87,10 @@ impl<R: Regs> OnCard<R> {
 impl<R: Regs> Disks for OnCard<R> {
     fn bytes(&self, which: Which) -> u64 {
         self.disk(which).bytes()
+    }
+
+    fn writable(&self, which: Which) -> bool {
+        self.disk(which).writable() && !self.card.read_only()
     }
 
     fn read(&mut self, which: Which, off: u64, buf: &mut [u8]) -> Result<usize, ()> {

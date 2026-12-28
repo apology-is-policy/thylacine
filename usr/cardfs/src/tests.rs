@@ -146,7 +146,9 @@ impl<'a> Client<'a> {
         let a = self.ask(P9_TGETATTR, &[&fid.to_le_bytes(), &0x7ffu64.to_le_bytes()])?;
         let n = |at: usize| u32::from_le_bytes(a[at..at + 4].try_into().unwrap());
         assert_eq!(a[..8], 0x7ffu64.to_le_bytes());
-        Ok((n(21), n(25), n(29), u64::from_le_bytes(a[49..57].try_into().unwrap())))
+        let long = |at: usize| u64::from_le_bytes(a[at..at + 8].try_into().unwrap());
+        assert_eq!((long(57), long(65)), (4096, long(49) / 512), "the size of a block, and how many of 512 bytes");
+        Ok((n(21), n(25), n(29), long(49)))
     }
 
     fn card(&mut self) -> &mut Model {
@@ -329,6 +331,24 @@ fn what_is_on_the_card_is_in_the_files() {
 }
 
 #[test]
+fn a_read_of_a_whole_message_ends_with_a_sector() {
+    let mut m = model();
+    let mut c = Client::open(&mut m);
+    let most = MOST - 11;
+    for (off, count, want) in [
+        (0, most, 31 * 4096),
+        (0, most + 1, 31 * 4096),
+        (0, usize::MAX, 31 * 4096),
+        (0, most - 1, most - 1),
+        (100, most, 31 * 4096 - 100),
+        (511, most, 31 * 4096 - 511 + 512 * (most >= 31 * 4096 + 1) as usize),
+    ] {
+        let got = c.read(3, off, count.min(u32::MAX as usize) as u32).unwrap().len();
+        assert_eq!(got, want, "{off}+{count}");
+    }
+}
+
+#[test]
 fn a_long_transfer_goes_by_whole_sectors() {
     let mut m = model();
     let mut c = Client::open(&mut m);
@@ -349,7 +369,7 @@ fn a_long_transfer_goes_by_whole_sectors() {
             (at, requests) = (at + n, requests + 1);
         }
         assert_eq!(requests, 4);
-        let seen: Vec<u8> = c.card().seen.iter().copied().filter(|c| *c != 13).collect();
+        let seen: Vec<u8> = c.card().seen.iter().copied().filter(|c| !matches!(c, 12 | 13)).collect();
         assert!(seen.iter().all(|c| *c == commands) && seen.len() <= 8, "{seen:?}");
     }
 }
@@ -453,6 +473,63 @@ fn what_cannot_be_read_does_nothing() {
     assert!(m.data[&0] == table());
 }
 
+fn told(disks: &mut OnCard<&mut Model>) -> Vec<std::string::String> {
+    let mut all = vec![];
+    disks.tell(|what| all.push(format!("{what}")));
+    all
+}
+
+#[test]
+fn a_card_that_takes_no_writes_has_no_pool() {
+    for how in [0, 1, 2, 3] {
+        let mut m = model();
+        m.protected = how;
+        let mut c = Client::ready(&mut m);
+        let mut all = vec![];
+        c.server.disks().found(|what| all.push(format!("{what}")));
+        assert_eq!(all[0], "a card of 32 MiB at 50000 kHz over 4 line(s)");
+        assert_eq!(all[1..].len(), (how != 0) as usize);
+        assert!(all[1..].iter().all(|s| s.starts_with("the card takes no writes")));
+        c.walk(0, 3, &["3"]).unwrap();
+        let mode = if how == 0 { 0o100600 } else { 0o100400 };
+        assert_eq!(c.attr(3).unwrap().0, mode);
+        for access in [1, 2] {
+            assert_eq!(c.lopen(3, access).map(|_| ()), if how == 0 { Ok(()) } else { Err(E_ROFS) });
+            c.clunk(3).unwrap();
+            c.walk(0, 3, &["3"]).unwrap();
+        }
+        c.lopen(3, 0).unwrap();
+        assert_eq!(c.read(3, 0, 512).unwrap(), sector(POOL_AT.0));
+    }
+    // And what it says when it is held back.
+    let mut m = model();
+    m.broken_line = true;
+    let mut all = vec![];
+    OnCard::new(Card::start(&mut m, HOST_HZ, Slot::Mute, Pace::Best).unwrap()).unwrap().found(|what| all.push(format!("{what}")));
+    assert_eq!(all, ["a card of 32 MiB at 25000 kHz over 1 line(s)", "it is held back for what went wrong with it at its best: CMD17 failed, the controller's status is 0x00208000"]);
+}
+
+/// A card that is slow is told of, and not at each request.
+#[test]
+fn a_slow_card_is_told_of() {
+    let mut m = model();
+    let mut c = Client::open(&mut m);
+    let none = [""; 0];
+    let mut read = |ms: u64, blocks: u32| {
+        c.card().block_ns = ms * 1_000_000;
+        c.read(3, 0, blocks * 512).unwrap();
+        told(c.server.disks())
+    };
+    assert_eq!(read(0, 200), none);
+    assert_eq!(read(480, 4), none);
+    assert_eq!(read(510, 4), ["a request took 2 s"]);
+    assert_eq!(read(510, 4), none);
+    assert_eq!(read(500, 7), none);
+    assert_eq!(read(500, 9), ["a request took 4 s"]);
+    assert_eq!(read(800, 30), ["a request took 24 s"]);
+    assert_eq!(read(900, 30), none);
+}
+
 #[test]
 fn a_write_that_is_lost_is_told_for_good() {
     let mut m = model();
@@ -462,8 +539,8 @@ fn a_write_that_is_lost_is_told_for_good() {
     let n = c.card().commands;
     c.card().plan = vec![(n + 1, Fault::Says(1 << 19))];
     assert_eq!(c.write(3, 4096, &[1; 1024]), Err(E_IO));
-    assert!(matches!(c.server.disks().wrong(), Some(Error::Card { index: 25, .. })));
-    assert_eq!(c.server.disks().wrong(), None, "it is said once");
+    assert_eq!(told(c.server.disks()), ["the card answers CMD25 with an error, 0x00080900"]);
+    assert_eq!(told(c.server.disks()), [""; 0], "it is said once");
     c.write(3, 4096, &[1; 1024]).unwrap();
     for _ in 0..3 {
         assert_eq!(c.fsync(3), Err(E_IO));
@@ -551,7 +628,7 @@ fn run(m: &mut Model, line: &mut Pieces) -> (crate::boot::End, usize) {
     let mut server = Server::new(OnCard::new(Card::start(m, HOST_HZ, Slot::Mute, Pace::Best).unwrap()).unwrap());
     let (mut asked, mut answer) = (vec![0; MOST].into_boxed_slice(), vec![0; MOST].into_boxed_slice());
     let mut told = 0;
-    let end = crate::boot::talk(&mut server, line, (&mut asked[..]).try_into().unwrap(), (&mut answer[..]).try_into().unwrap(), |d| told += d.wrong().is_some() as usize);
+    let end = crate::boot::talk(&mut server, line, (&mut asked[..]).try_into().unwrap(), (&mut answer[..]).try_into().unwrap(), |d| d.tell(|_| told += 1));
     (end, told)
 }
 
@@ -622,6 +699,8 @@ fn what_went_wrong_is_told() {
     assert_eq!(told(&all, (1..60).map(|i| (before + i, Fault::NoAnswer)).collect()).0, 2);
     let sentences = [
         (NoDisks::Card(Error::NoCard), "no card answers"),
+        (NoDisks::Card(Error::ReadOnly), "a write to what can only be read"),
+        (NoDisks::Card(Error::Command { index: 25, status: 1 }), "CMD25 did not end in time"),
         (NoDisks::Card(Error::Command { index: 17, status: 0x20_8000 }), "CMD17 failed, the controller's status is 0x00208000"),
         (NoDisks::Card(Error::Card { index: 25, answer: 1 << 19 }), "the card answers CMD25 with an error, 0x00080000"),
         (NoDisks::Table(TableError::Type { entry: 2, found: 0x83 }), "partition 2 has the type 0x83, which is not the one for its place"),

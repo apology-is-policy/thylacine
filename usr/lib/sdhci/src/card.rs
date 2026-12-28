@@ -5,7 +5,8 @@
 //   - while the card's clock is slow, a write to one may be lost if the next one comes before the
 //     card's clock has gone round a few times (not for the data port). Nobody says what holds while
 //     that clock is off, so the same time goes by then;
-//   - it ends a read of several blocks with a CMD12 of its own, asked or not. So it is always asked.
+//   - it ends a read of several blocks with a CMD12 of its own, asked or not. So it is always asked to. A write is
+//     ended by a CMD12 from here, for the answer to it is all that tells of an error in the middle.
 //
 // Never here: 1.8 V signalling (CMD11), for a card stays in it until its power goes, and the slot's
 // power cannot be cut on every board.
@@ -42,8 +43,10 @@ impl<T: Regs + ?Sized> Regs for &mut T {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// The request leaves the card, is not made of whole sectors, or writes where nothing may.
+    /// The request leaves the card, or is not made of whole sectors.
     Argument,
+    /// It writes where nothing may.
+    ReadOnly,
     /// Nothing in the slot answers.
     NoCard,
     /// A controller or a card that is not driven here.
@@ -62,8 +65,10 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Error::Argument => f.write_str("a request that the card has no place for"),
+            Error::ReadOnly => f.write_str("a write to what can only be read"),
             Error::NoCard => f.write_str("no card answers"),
             Error::Unfit(why) | Error::Controller(why) => f.write_str(why),
+            Error::Command { index, status } if status & ERRORS == 0 => write!(f, "CMD{index} did not end in time"),
             Error::Command { index, status } => write!(f, "CMD{index} failed, the controller's status is {status:#010x}"),
             Error::Card { index, answer } => write!(f, "the card answers CMD{index} with an error, {answer:#010x}"),
             Error::Gone => f.write_str("the card is gone"),
@@ -103,7 +108,8 @@ const CLOCK_STABLE: u32 = 1 << 1;
 const CLOCK_TO_CARD: u32 = 1 << 2;
 const TIMEOUT_LONGEST: u32 = 0x0e << 16;
 const RESET_ALL: u32 = 1 << 24;
-const RESET_LINES: u32 = 3 << 25;
+const RESET_COMMAND: u32 = 1 << 25;
+const RESET_DATA: u32 = 1 << 26;
 
 const COMMAND_DONE: u32 = 1 << 0; // STATUS
 const TRANSFER_DONE: u32 = 1 << 1;
@@ -114,7 +120,6 @@ const TAKEN_OUT: u32 = 1 << 7;
 const ERRORS: u32 = 0xffff_0000;
 const NO_ANSWER: u32 = 0xf << 16; // none, or one that is spoiled
 const DATA_LATE: u32 = 1 << 20;
-const NO_END: u32 = 1 << 24; // the CMD12 that the controller sends went wrong
 
 const COUNTED: u32 = 1 << 1; // COMMAND, transfer mode
 const AUTO_CMD12: u32 = 1 << 2;
@@ -146,8 +151,14 @@ const FASTEST_INPUT: u32 = 2 * 1023 * SLOW;
 /// For the controller to say that a command is over. At the slowest clock that is a millisecond, and it says so itself
 /// when no answer comes: this is for one that says nothing.
 const ANSWER_TIME: u64 = 250 * MS;
+/// For the next block of a read. The standard has 100 ms, and a second for the registers behind CMD48.
+const FETCH: u64 = 1_000 * MS;
 /// The longest that a card may take over one write: the standard says 500 ms, and cards say otherwise.
 const PROGRAM: u64 = 5_000 * MS;
+/// For a request as a whole, whatever its pieces take. After that it is not tried again. The way back is not in it.
+const REQUEST: u64 = 30_000 * MS;
+/// For both looks at the card's cache, while somebody waits for the start.
+const LOOK: u64 = 1_500 * MS;
 const TRIES: u32 = 3;
 /// Sectors in one command.
 const MOST: usize = 256;
@@ -174,12 +185,10 @@ enum Data<'a> {
 }
 
 /// What was asked, to know what the card said to it.
+#[derive(Clone, Copy)]
 struct Asked {
     index: u8,
     answer: Answer,
-    /// For several blocks, what stood where the answer to the controller's own CMD12 comes. If that is still there
-    /// after an error, no answer has come.
-    end: Option<u32>,
 }
 
 /// How fast the card is taken.
@@ -212,6 +221,14 @@ pub struct Card<R: Regs> {
     /// The first write or `settle` that failed.
     lost: Option<Error>,
     held_back: Option<Error>,
+    /// Whether the card's cache is on, once it has been looked at.
+    cached: Option<bool>,
+    /// What the card may say at the end of this request though nothing is wrong. One that looks past its last sector
+    /// before it is told to stop complains about it.
+    excused: u32,
+    /// When the request has to be over.
+    until: u64,
+    took: u64,
 }
 
 impl<R: Regs> Card<R> {
@@ -222,7 +239,22 @@ impl<R: Regs> Card<R> {
         if !(SLOWEST..=FASTEST_INPUT).contains(&input_hz) {
             return Err(Error::Unfit("the controller's input clock cannot be right"));
         }
-        let mut c = Card { r, input_hz, hz: 0, control: 0, address: 0, sectors: 0, read_only: false, gone: false, lost: None, held_back: None };
+        let mut c = Card {
+            r,
+            input_hz,
+            hz: 0,
+            control: 0,
+            address: 0,
+            sectors: 0,
+            read_only: false,
+            gone: false,
+            lost: None,
+            held_back: None,
+            cached: None,
+            excused: 0,
+            until: u64::MAX,
+            took: 0,
+        };
         match c.begin(slot, pace) {
             Ok(()) => {}
             Err(e @ (Error::Command { .. } | Error::Card { .. } | Error::Controller(_))) if pace == Pace::Best => {
@@ -231,6 +263,7 @@ impl<R: Regs> Card<R> {
             }
             Err(e) => return Err(e),
         }
+        c.took = 0;
         Ok(c)
     }
 
@@ -238,8 +271,14 @@ impl<R: Regs> Card<R> {
         self.controller(slot)?;
         self.identify()?;
         self.clock(25_000_000)?;
+        let mut scr = [0u8; 8];
+        self.command(55, self.address, Answer::Status, Data::None)?;
+        self.command(51, 0, Answer::Status, Data::In(&mut scr, 8))?;
+        if scr[3] & 4 != 0 && self.is_cached()? {
+            return Err(Error::Unfit("the card's own cache is on, and what is written could be lost in it: the machine has to be switched off and on"));
+        }
         if pace == Pace::Best {
-            self.widen()?;
+            self.widen(scr[1] & 4 != 0)?;
         }
         Ok(())
     }
@@ -267,6 +306,11 @@ impl<R: Regs> Card<R> {
         self.held_back
     }
 
+    /// Nanoseconds that requests took since this was asked last.
+    pub fn took(&mut self) -> u64 {
+        core::mem::take(&mut self.took)
+    }
+
     #[cfg(any(test, feature = "model"))]
     pub fn regs(&mut self) -> &mut R {
         &mut self.r
@@ -276,7 +320,8 @@ impl<R: Regs> Card<R> {
         self.fits(at, buf.len())?;
         for (i, part) in buf.chunks_mut(MOST * SECTOR).enumerate() {
             let at = at + (i * MOST) as u64;
-            self.tried(true, |c| c.read_once(at, part))?;
+            self.excuse(at, part.len());
+            self.tried(REQUEST, true, |c| c.read_once(at, part))?;
         }
         Ok(())
     }
@@ -286,10 +331,11 @@ impl<R: Regs> Card<R> {
     pub fn write(&mut self, at: u64, buf: &[u8]) -> Result<(), Error> {
         self.fits(at, buf.len())?;
         if self.read_only {
-            return Err(self.lose(Error::Unfit("the card takes no writes")));
+            return Err(self.lose(Error::ReadOnly));
         }
         for (i, part) in buf.chunks(MOST * SECTOR).enumerate() {
             let at = at + (i * MOST) as u64;
+            self.excuse(at, part.len());
             self.lasting(|c| c.write_once(at, part))?;
         }
         Ok(())
@@ -305,6 +351,7 @@ impl<R: Regs> Card<R> {
         if let Some(e) = self.lost {
             return Err(e);
         }
+        self.excused = 0;
         self.lasting(|c| c.ready())
     }
 
@@ -315,7 +362,11 @@ impl<R: Regs> Card<R> {
     }
 
     fn lasting(&mut self, what: impl FnMut(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
-        self.tried(false, what).map_err(|e| self.lose(e))
+        self.tried(REQUEST, false, what).map_err(|e| self.lose(e))
+    }
+
+    fn excuse(&mut self, at: u64, bytes: usize) {
+        self.excused = if at + (bytes / SECTOR) as u64 == self.sectors { OUT_OF_RANGE } else { 0 };
     }
 
     fn fits(&self, at: u64, bytes: usize) -> Result<(), Error> {
@@ -334,57 +385,59 @@ impl<R: Regs> Card<R> {
     ///
     /// An error of the card itself is asked away for a read alone, for then it is about that read: every write before it
     /// was over, and without an error, before anything else was asked. After a write it can be about any sector.
-    fn tried(&mut self, reading: bool, mut what: impl FnMut(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
+    fn tried(&mut self, limit: u64, reading: bool, mut what: impl FnMut(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
+        let start = self.r.now();
         let mut left = TRIES;
-        loop {
-            let mut e = match what(self) {
-                Ok(()) => return Ok(()),
-                Err(e) => e,
-            };
+        let done = loop {
+            self.until = start + limit;
+            let r = what(self);
+            self.until = u64::MAX;
+            let Err(mut e) = r else { break r };
             left -= 1;
-            let meanwhile = Error::Card { index: 13, answer: self.recover()? };
+            let meanwhile = match self.recover() {
+                Ok(answer) => Error::Card { index: 13, answer },
+                Err(e) => break Err(e),
+            };
             if !e.of_the_card() && meanwhile.of_the_card() {
                 e = meanwhile;
             }
-            if left == 0 || (!reading && e.of_the_card()) {
-                return Err(e);
+            if left == 0 || self.r.now() - start >= limit || (!reading && e.of_the_card()) {
+                break Err(e);
             }
-        }
+        };
+        self.took += self.r.now() - start;
+        done
     }
 
     fn read_once(&mut self, at: u64, buf: &mut [u8]) -> Result<(), Error> {
-        let n = buf.len() / SECTOR;
-        let index = if n == 1 { 17 } else { 18 };
-        self.command(index, at as u32, Answer::Status, Data::In(buf, SECTOR))?;
-        // A card may look past its last sector before it is told to stop, and complain about it.
-        let last = at + n as u64 == self.sectors;
-        self.stopped(index, n, if last { OUT_OF_RANGE } else { 0 })
-    }
-
-    fn write_once(&mut self, at: u64, buf: &[u8]) -> Result<(), Error> {
-        let n = buf.len() / SECTOR;
-        let index = if n == 1 { 24 } else { 25 };
-        self.command(index, at as u32, Answer::Status, Data::Out(buf))?;
-        self.stopped(index, n, 0)?;
-        self.ready()
-    }
-
-    /// The answer to the CMD12 that the controller sent after several blocks. What went wrong with one of them
-    /// stands there and nowhere else, for the card forgets it when it has said it.
-    fn stopped(&mut self, index: u8, blocks: usize, forgive: u32) -> Result<(), Error> {
-        if blocks == 1 {
+        let several = buf.len() > SECTOR;
+        self.command(if several { 18 } else { 17 }, at as u32, Answer::Status, Data::In(buf, SECTOR))?;
+        if !several {
             return Ok(());
         }
+        // The standard has the answer to the controller's own CMD12 here. Nobody has seen yet that this chip does, so it
+        // is believed when it looks like one. Nothing rests on it: a card that fails at a read stops sending.
         let answer = self.r.get(ANSWER + 12);
-        if answer & CARD_ERRORS & !forgive != 0 {
-            return Err(Error::Card { index, answer });
+        if state(answer) == SENDING && answer & CARD_ERRORS & !self.excused != 0 {
+            return Err(Error::Card { index: 12, answer });
         }
         Ok(())
     }
 
+    fn write_once(&mut self, at: u64, buf: &[u8]) -> Result<(), Error> {
+        let several = buf.len() > SECTOR;
+        self.command(if several { 25 } else { 24 }, at as u32, Answer::Status, Data::Out(buf))?;
+        if several {
+            // What went wrong with one of the blocks stands in the answer to this and nowhere else, for the card
+            // forgets it when it has said it.
+            self.command(12, 0, Answer::Busy, Data::None)?;
+        }
+        self.ready()
+    }
+
     /// Waits until the card takes the next command.
     fn ready(&mut self) -> Result<(), Error> {
-        let end = self.r.now() + PROGRAM;
+        let end = (self.r.now() + PROGRAM).min(self.until);
         loop {
             let late = self.r.now() >= end;
             let a = self.command(13, self.address, Answer::Status, Data::None)?[0];
@@ -417,7 +470,7 @@ impl<R: Regs> Card<R> {
             };
             told |= a;
             match state(a) {
-                TRANSFER if a & READY != 0 => return Ok(told),
+                TRANSFER if a & READY != 0 => return Ok(told & !self.excused),
                 SENDING | RECEIVING => {
                     if let Err(Error::Card { answer, .. }) = self.command(12, 0, Answer::Busy, Data::None) {
                         told |= answer;
@@ -533,15 +586,43 @@ impl<R: Regs> Card<R> {
         self.ready()
     }
 
-    /// Four lines and High Speed, each if the card has it, and each only if the first sector then reads as before.
-    fn widen(&mut self) -> Result<(), Error> {
+    /// Whether the card keeps what is written in a cache of its own. That is off when its power comes, but the slot's power
+    /// may not have gone since somebody turned it on, and nobody says that CMD0 turns it off. A register that cannot be
+    /// read was not written by anybody either.
+    fn is_cached(&mut self) -> Result<bool, Error> {
+        if let Some(known) = self.cached {
+            return Ok(known);
+        }
+        let end = self.r.now() + LOOK;
+        let mut page = [0u8; SECTOR];
+        let mut on = false;
+        let _ = self.look(end, 0, SECTOR, &mut page).and_then(|()| {
+            let Some(perf) = performance(&page) else { return Ok(()) };
+            self.look(end, perf + CACHE_ENABLE, 1, &mut page)?;
+            on = page[0] & 1 != 0;
+            Ok(())
+        });
+        if self.gone {
+            // Nobody has it yet, so it may be started once more.
+            self.gone = false;
+            return Err(Error::Controller("the card does not come back after a look at its registers"));
+        }
+        self.cached = Some(on);
+        Ok(on)
+    }
+
+    /// `n` bytes of the registers behind CMD48, from `at`: the function's number << 18, and where in its space.
+    fn look(&mut self, end: u64, at: u32, n: usize, page: &mut [u8; SECTOR]) -> Result<(), Error> {
+        let what = (at >> 18 & 0xf) << 27 | (at & 0x1_ffff) << 9 | (n - 1) as u32;
+        let limit = end.saturating_sub(self.r.now());
+        self.tried(limit, true, |c| c.command(48, what, Answer::Status, Data::In(&mut page[..], SECTOR)).map(|_| ()))
+    }
+
+    /// Four lines, if the card has them, and High Speed if it has that, and each only if the first sector then reads as before.
+    fn widen(&mut self, four_lines: bool) -> Result<(), Error> {
         let mut before = [0u8; SECTOR];
         self.read_once(0, &mut before)?;
-
-        let mut scr = [0u8; 8];
-        self.command(55, self.address, Answer::Status, Data::None)?;
-        self.command(51, 0, Answer::Status, Data::In(&mut scr, 8))?;
-        if scr[1] & 4 != 0 {
+        if four_lines {
             // First its pull-up on the third line goes, by which a slot sees that there is a card.
             self.command(55, self.address, Answer::Status, Data::None)?;
             self.command(42, 0, Answer::Status, Data::None)?;
@@ -598,7 +679,7 @@ impl<R: Regs> Card<R> {
             }
         };
         if block >> 16 > 1 {
-            word |= SEVERAL | AUTO_CMD12;
+            word |= SEVERAL | if word & TO_HOST != 0 { AUTO_CMD12 } else { 0 };
         }
         let mut busy = CMD_BUSY;
         if index == 12 {
@@ -617,45 +698,47 @@ impl<R: Regs> Card<R> {
             self.put(BLOCK, block);
         }
         self.put(ARGUMENT, argument);
-        let mut asked = Asked { index, answer, end: if block >> 16 > 1 { Some(self.r.get(ANSWER + 12)) } else { None } };
+        let asked = Asked { index, answer };
         self.put(COMMAND, word);
-        self.done(&asked, COMMAND_DONE, ANSWER_TIME)?;
+        self.done(asked, COMMAND_DONE, ANSWER_TIME)?;
         let a = [self.r.get(ANSWER), self.r.get(ANSWER + 4), self.r.get(ANSWER + 8), self.r.get(ANSWER + 12)];
-        if matches!(answer, Answer::Status | Answer::Busy) && a[0] & CARD_ERRORS != 0 {
+        if matches!(answer, Answer::Status | Answer::Busy) && a[0] & CARD_ERRORS & !self.excused_at(index) != 0 {
             let _ = self.reset_lines();
             return Err(Error::Card { index, answer: a[0] });
         }
         match data {
-            Data::None if answer == Answer::Busy => self.done(&asked, TRANSFER_DONE, PROGRAM)?,
+            Data::None if answer == Answer::Busy => self.done(asked, TRANSFER_DONE, PROGRAM)?,
             Data::None => {}
             Data::In(buf, size) => {
                 for block in buf.chunks_exact_mut(size) {
-                    self.done(&asked, THERE_TO_READ, 1_000 * MS)?;
+                    self.done(asked, THERE_TO_READ, FETCH)?;
                     for w in block.chunks_exact_mut(4) {
                         w.copy_from_slice(&self.r.get(DATA).to_le_bytes());
                     }
                 }
-                self.done(&asked, TRANSFER_DONE, 1_000 * MS)?;
+                self.done(asked, TRANSFER_DONE, FETCH)?;
             }
             Data::Out(buf) => {
                 for block in buf.chunks_exact(SECTOR) {
-                    self.done(&asked, ROOM_TO_WRITE, PROGRAM)?;
+                    self.done(asked, ROOM_TO_WRITE, PROGRAM)?;
                     for w in block.chunks_exact(4) {
                         self.r.set(DATA, u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
                     }
                 }
-                // The CMD12 is due now, and its answer may well be the same word as the last one's. An error that is
-                // told once too often is better than one that is not told.
-                asked.end = asked.end.map(|_| !0);
-                self.done(&asked, TRANSFER_DONE, PROGRAM)?;
+                self.done(asked, TRANSFER_DONE, PROGRAM)?;
             }
         }
         Ok(a)
     }
 
+    /// The excuse holds where a transfer ends and not where it begins.
+    fn excused_at(&self, index: u8) -> u32 {
+        if matches!(index, 12 | 13) { self.excused } else { 0 }
+    }
+
     /// Waits for one bit of the status and takes it away, so that the next one is a new one.
-    fn done(&mut self, asked: &Asked, bit: u32, ns: u64) -> Result<(), Error> {
-        let end = self.r.now() + ns;
+    fn done(&mut self, asked: Asked, bit: u32, ns: u64) -> Result<(), Error> {
+        let end = (self.r.now() + ns).min(self.until);
         let mut nap = US;
         loop {
             let late = self.r.now() >= end;
@@ -675,28 +758,25 @@ impl<R: Regs> Card<R> {
     }
 
     /// Frees the lines after an error. Whoever looks late can find it together with a good answer of the card that
-    /// nobody has read, to the command or to the controller's CMD12, and the card says an error once.
-    fn failed(&mut self, asked: &Asked, status: u32) -> Error {
+    /// nobody has read, and the card says an error once.
+    fn failed(&mut self, asked: Asked, status: u32) -> Error {
         let mut answer = 0;
         if matches!(asked.answer, Answer::Status | Answer::Busy) && status & (COMMAND_DONE | NO_ANSWER) == COMMAND_DONE {
-            answer = self.r.get(ANSWER);
-        }
-        if let Some(before) = asked.end {
-            let now = self.r.get(ANSWER + 12);
-            if now != before && status & NO_END == 0 {
-                answer |= now;
-            }
+            answer = self.r.get(ANSWER) & !self.excused_at(asked.index);
         }
         let _ = self.reset_lines();
         let said = Error::Card { index: asked.index, answer };
         if said.of_the_card() { said } else { Error::Command { index: asked.index, status } }
     }
 
+    /// One after the other: QEMU up to 11.0.0 does nothing when it is asked for both at once, and says that it has. What
+    /// they leave in the status is wiped before the next command.
     fn reset_lines(&mut self) -> Result<(), Error> {
-        let clock = self.r.get(CLOCK) & 0x00ff_ffff;
-        self.put(CLOCK, clock | RESET_LINES);
-        self.wait(CLOCK, RESET_LINES, 0, 100 * MS).map_err(|_| Error::Controller("it does not free its lines"))?;
-        self.put(STATUS, !TAKEN_OUT);
+        for line in [RESET_COMMAND, RESET_DATA] {
+            let clock = self.r.get(CLOCK) & 0x00ff_ffff;
+            self.put(CLOCK, clock | line);
+            self.wait(CLOCK, line, 0, 100 * MS).map_err(|_| Error::Controller("it does not free its lines"))?;
+        }
         Ok(())
     }
 
@@ -741,4 +821,25 @@ fn state(answer: u32) -> u32 {
 fn bits(a: &[u32; 4], high: u32, low: u32) -> u32 {
     let whole = a[0] as u128 | (a[1] as u128) << 32 | (a[2] as u128) << 64 | (a[3] as u128) << 96;
     (whole >> (low - 8)) as u32 & ((1u64 << (high - low + 1)) - 1) as u32
+}
+
+/// How far behind the start of the performance registers the switch for the cache is.
+const CACHE_ENABLE: u32 = 260;
+
+/// Where the card has its performance registers, out of the general information about its extensions: the function's
+/// number << 18, and where in its space.
+pub(crate) fn performance(info: &[u8; SECTOR]) -> Option<u32> {
+    let half = |at: usize| info[at] as usize | (info[at + 1] as usize) << 8;
+    let mut at = 16;
+    for _ in 0..info[4] {
+        if at < 16 || at + 48 > SECTOR {
+            return None;
+        }
+        if half(at) == 2 && info[at + 42] != 0 {
+            let found = (half(at + 44) | half(at + 46) << 16) as u32 & 0x3f_ffff;
+            return ((found & 0x1_ffff) + CACHE_ENABLE <= 0x1_ffff).then_some(found);
+        }
+        at = half(at + 40);
+    }
+    None
 }
