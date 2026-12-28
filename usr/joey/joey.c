@@ -7907,6 +7907,19 @@ static long sd_start(struct disk *d, const char *who, const char *tail, unsigned
     return pid;
 }
 
+// How many seconds a change of the pool's waits at most before it is saved, though nobody asks for it
+// (docs/POWER-DESIGN.md 10). 0 is for ever; the kernel reads that word too, and then holds what it holds. A word that is no
+// such number, or that stands there twice, leaves the default: that is the safe side, and no reason not to start.
+#define SAVE_AFTER_S 5
+static long save_after(void) {
+    static const char word[] = "thylacine.commit-interval=";
+    long at = bootarg_after(word, (long)sizeof(word) - 1), s = at < 0 ? -1 : bootarg_number(at, 86400 + 1);
+    const char *const bad[] = { "joey: ", word, " wants one number of seconds, up to 86400; the pool is saved after 5\n" };
+    const char *const never[] = { "joey: ", word, "0, so the pool is saved when somebody asks for it, and not by the clock\n" };
+    if (at != -1 && s <= 0) joey_put_line(s == 0 ? never : bad, 3);
+    return s < 0 ? SAVE_AFTER_S : s;
+}
+
 static int sysdisk_start(struct disk *d, long *rd) {
     static const char tail[] = "\0--listen\0/srv/system-fs\0--keyfile\0/bin/system-disk.key\0--read-only\0--fs-workers\0" "4\0";
     return sd_start(d, "stratumd-system", tail, sizeof(tail) - 1, 7, rd) > 0 ? 0 : sysdisk_no("its server does not start", "");
@@ -8001,7 +8014,13 @@ static int disks_start(struct disks_up *up) {
         if (sysdisk_start(&sys, &rd) != 0 || (up->sys_root = sysdisk_attach(rd)) < 0) return -1;
         if ((up->text_len = sysdisk_is_ours(up->sys_root, up->text)) < 0) return -1;
     }
-    if (sd_start(&pool, "stratumd", sd_tail, sizeof(sd_tail) - 1, 12, &up->pool_rd) > 0) return 0;
+    char tail[sizeof(sd_tail) + 48], seconds[24];
+    static const char after[] = "--commit-interval";
+    unsigned long n = text_put(tail, 0, sd_tail, sizeof(sd_tail) - 1);
+    n = text_put(tail, n, after, sizeof(after));
+    for (const char *d = itoa_dec(save_after(), seconds, sizeof(seconds)); *d; d++) tail[n++] = *d;
+    tail[n++] = 0;
+    if (sd_start(&pool, "stratumd", tail, n, 14, &up->pool_rd) > 0) return 0;
     t_putstr("joey: stratumd-boot t_spawn_full_argv FAILED\n");
     return -1;
 }

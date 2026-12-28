@@ -48,10 +48,15 @@ MUTANTS = [
     ("any-build-will-do", "        if ((up->text_len = sysdisk_is_ours(up->sys_root, up->text)) < 0) return -1;\n", "        up->text_len = sysdisk_is_ours(up->sys_root, up->text);\n", "a system disk of another build:"),
     ("a-refusal-goes-on", "    if (two < 0) return -1;\n", "", "no slot for the system's:"),
     ("a-system-disk-without-a-root", "|| (up->sys_root = sysdisk_attach(rd)) < 0) return -1;", ") return -1;\n        up->sys_root = sysdisk_attach(rd);", "a system disk that nobody serves:"),
-    ("a-word-of-the-pools-too-few", "sizeof(sd_tail) - 1, 12, &up->pool_rd", "sizeof(sd_tail) - 1, 11, &up->pool_rd", "two slots:"),
+    ("a-word-of-the-pools-too-few", "tail, n, 14, &up->pool_rd", "tail, n, 13, &up->pool_rd", "two slots:"),
     ("a-pool-that-takes-no-writes", '        "--fs-workers\\0"\n', '        "--read-only\\0--fs-workers\\0"\n', "two slots:"),
     ("a-word-for-nowhere-is-none", "if (g_bootargs[at] != card[i]) return DISK_NOWHERE;", "if (g_bootargs[at] != card[i]) return -1;", "a thylacine.pool-disk= b:"),
     ("nowhere-for-the-pool-alone", "    if (sys->at == DISK_NOWHERE || pool->at == DISK_NOWHERE)\n", "    if (pool->at == DISK_NOWHERE)\n", "thylacine.pool-disk=3 thylacine.system-disk=:"),
+    ("a-bad-word-is-never", "return s < 0 ? SAVE_AFTER_S : s;", "return s < 0 ? 0 : s;", "a thylacine.commit-interval=86401:"),
+    ("the-word-is-not-asked", "return s < 0 ? SAVE_AFTER_S : s;", "return SAVE_AFTER_S;", "a thylacine.commit-interval=30:"),
+    ("a-day-is-too-long", "bootarg_number(at, 86400 + 1)", "bootarg_number(at, 86400)", "a thylacine.commit-interval=86400:"),
+    ("never-in-silence", "if (at != -1 && s <= 0)", "if (at != -1 && s < 0)", "a thylacine.commit-interval=0:"),
+    ("a-bad-word-in-silence", "if (at != -1 && s <= 0)", "if (s == 0)", "a thylacine.commit-interval=86401:"),
     ("any-length", "tail_len > 256 || ", "", "more arguments than there is room for"),
 ]
 def cut(text, a, b):
