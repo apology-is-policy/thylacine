@@ -876,7 +876,7 @@ void test_skein_one_block_resolves_throughout(void) {
 // themselves every list of a weave is refused, and these would say nothing
 // (devmem.a_surface_has_no_address_there has that one).
 void test_dma_segments_refuses_rather_than_truncates(void) {
-    if (!test_board_has(!devmem_rules(), "devices that reach all of memory")) return;
+    if (!test_requires(!devmem_rules(), "thylacine.anywhere", 0, false, "this board's devices reach a part of its memory")) return;
     struct Proc *me = kproc();
     TEST_ASSERT(me != NULL, "kproc");
 

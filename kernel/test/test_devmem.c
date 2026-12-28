@@ -261,7 +261,8 @@ void test_devmem_its_pages_go_to_nobody_again(void) {
         const u64 gone = who == 2 || (uncached && who) ? size : 0;
         if (!k || told != (who != 0)) wrong = "no buffer, or its address may not be told";
         else if (after.left - before.left != gone) wrong = gone ? "what a device may still go to is not counted" : "what no device goes to is lost";
-        else if (after.given - before.given != gone) wrong = "what may still be told is not right";
+        // A piece of the region begins on a multiple of its size, and what is before it stays taken.
+        else if (after.given - before.given < gone || after.given - before.given >= gone + (uncached ? size : 1)) wrong = "what was given out is not counted right";
         else if (free - phys_free_pages() != (uncached ? 0 : gone / PAGE_SIZE)) wrong = gone ? "pages that a device may still go to are given out again" : "pages that no device goes to are lost";
         else if (account_used(mine, CLASS_ALLOC) != paid) wrong = "somebody goes on paying";
     }

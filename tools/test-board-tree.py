@@ -1498,7 +1498,7 @@ def main() -> int:
     for name, (blob, lines) in boards().items():
         (trees / f"{name}.dtb").write_bytes(blob)
         want[name] = model(*fdt.decode(blob))[0], [line for line in lines.splitlines() if line]
-    for seed in range(60):
+    for seed in range(100):
         blob, tokens, reserve = Random(seed).tree()
         (trees / f"random-{seed}.dtb").write_bytes(blob)
         text, seen = model(tokens, reserve)
