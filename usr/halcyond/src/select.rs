@@ -437,13 +437,12 @@ impl Sel {
     /// identity: after a front drop only `rebase` keeps the SAME row.
     pub fn clamp(&mut self, flat_len: usize) {
         if flat_len == 0 {
-            self.cursor = 0;
+            self.go(0);
             self.anchor = None;
             return;
         }
         if self.cursor >= flat_len {
-            self.cursor = flat_len - 1;
-            self.obj = None;
+            self.go(flat_len - 1);
         }
         if let Some(a) = self.anchor {
             if a >= flat_len {
@@ -594,8 +593,11 @@ mod tests {
         sel.clamp(2);
         assert_eq!(sel.cursor, 1);
         assert_eq!(sel.anchor, Some(1));
+        (sel.cursor, sel.obj) = (0, Some(5));
+        sel.clamp(1);
+        assert_eq!(sel.obj, Some(5), "its row is still there");
         sel.clamp(0);
-        assert_eq!(sel.cursor, 0);
+        assert_eq!((sel.cursor, sel.obj), (0, None), "no row, and no run of one");
         assert_eq!(sel.anchor, None);
         sel.mv(-1, 0);
         assert_eq!(sel.cursor, 0, "empty list is inert");
