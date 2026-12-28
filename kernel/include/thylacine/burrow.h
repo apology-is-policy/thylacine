@@ -264,6 +264,9 @@ struct Burrow {
     // FILE: the hold on `spoor` is a keep, not a reference: the image cache
     // registered this Burrow (burrow_keep_spoor). Only the free reads it.
     bool              spoor_kept;
+    // FILE: its file lost a name (burrow_lose_name), so the cache keeps it no longer than it
+    // is in use. Written under the cache's lock and this one, read under either; never cleared.
+    bool              unnamed;
     // FILE: an entry of the image cache names this Burrow (image.c, with the entry). Its
     // handle reference is the cache's, so a free meanwhile is another's drop too many.
     bool              cached;
@@ -529,6 +532,14 @@ struct Burrow *burrow_create_file(struct Spoor *spoor, u64 file_offset, size_t l
 // holds it (ARCH 21.12 part 7). Once, by a caller holding a handle reference;
 // no lock held, since it can run Dev.handover.
 void burrow_keep_spoor(struct Burrow *v);
+
+// The file of a cached image lost a name. Marks the image, and says whether the cache's own
+// reference is all that is left of it. The caller holds the cache's lock, and that reference.
+bool burrow_lose_name(struct Burrow *v);
+
+// Is a cached image's one reference, the cache's own, all that is left of it? Both counts in one
+// hold of v->lock: the last unmap can turn its mapping into a reference, and that is no idle image.
+bool burrow_idle(struct Burrow *v);
 
 // #194: `file_limit` sentinel + validity predicate. A limit in the top page's
 // worth of u64 values would wrap the fault arm's round-up, so the predicate
@@ -1142,6 +1153,14 @@ u32 burrow_release_lazy_some_in(struct AddrSpace *as, const struct Vma *v,
 void burrow_piece_pause_hook_for_test(void (*hook)(struct AddrSpace *as, u64 at));
 #endif // KERNEL_TESTS
 
+// Either side of the hold in which a file's image is marked (burrow_lose_name), and after the
+// one in which a handle reference goes, before anything follows from it.
+enum burrow_hold { BURROW_BEFORE_MARK, BURROW_AFTER_MARK, BURROW_AFTER_DROP };
+#ifdef KERNEL_TESTS
+// Called there for `v`, or for every Burrow with NULL. A NULL hook takes it out.
+void burrow_hold_hook_for_test(const struct Burrow *v, void (*hook)(const struct Burrow *v, enum burrow_hold at));
+#endif // KERNEL_TESTS
+
 // burrow_lazy_resident_count: the number of resident (faulted-in, not-decommitted)
 // pages in a lazy Burrow (ANON_LAZY, CODE or ANON_SHARED) — O(1) since B-1a' (the pagemap keeps
 // the count). Read under v->lock (lock order as->lock -> v->lock; the caller
@@ -1272,7 +1291,7 @@ bool burrow_futex_key(const struct Vma *vma, u64 va, u64 *id, u64 *offset);
 // which decide it under the lock and REPORT it -- never by reading these first.
 // Branching a lifecycle decision on a snapshot is legitimate ONLY with an
 // external lock that makes it stable AND a ref-discipline argument for why no
-// untracked party can bump it; image.c's eviction has both (see burrow.c).
+// untracked party can bump it. Two of them are no snapshot of both: burrow_idle.
 size_t burrow_get_size(const struct Burrow *v);
 int    burrow_handle_count(const struct Burrow *v);
 int    burrow_mapping_count(const struct Burrow *v);

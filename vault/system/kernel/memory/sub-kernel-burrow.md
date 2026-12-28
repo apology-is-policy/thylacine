@@ -9,7 +9,7 @@ guarded-by: [inv-i7, inv-i32, inv-i44]
 validated-by: [spec-burrow, spec-cow, spec-capacity, spec-payer, gate-smp]
 locks: [lock-burrow]
 created: 2026-08-02
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -131,6 +131,11 @@ reports a freed region (`burrow_release_mapping_freed`, `vma_free_deferred`'s `o
 whether the Burrow handed back is dead, and not only whether there is one.
 An unmap that gives back in pieces hands such an image back with the piece it is in
 (`p9_closer.unheld_session_ends_at_a_long_unmap`).
+The same goes for an image whose file lost a name (`burrow_lose_name`, 2026-12-28). The mark, `unnamed`, lies on the
+Burrow under `v->lock` and is never cleared; `burrow_only_cached_locked` asks it before it asks the Dev. The drop takes
+the device by value under the lock (`dc`, `devno`), since the Burrow may be gone when the cache is called, and goes to
+`image_cache_reclaim_unnamed` with it. `burrow_hold_hook_for_test` runs a test's call on either side of the mark's
+hold and after the drop's, which is where another CPU can come in.
 
 **Charge attribution** is `burrow_charge_record` plus the settled drops —
 `burrow_unref_settled` / `burrow_unref_settled_in` and
@@ -733,10 +738,10 @@ this and a Fable round-2 caught it. The lesson generalizes past the caller: *a s
 of two lock-free counters is not one read* — a predicate over both counts must read
 them under the lock that guards **the counts**, not merely under *a* lock (the
 buggy draft held `as->lock`, which guards the VMA→Burrow link, not the counts). The
-sibling contrast is `image.c`'s cache eviction, which reads its own joint
-`handle==1 && mapping==0` predicate lock-free and is *still* sound — but only
-because of an external-stability proof (`g_image_lock` + ref-before-map), not
-because the read is atomic. A caller without that proof needs the locked sum. It
+image cache asks for its own `handle==1 && mapping==0` the same way (`burrow_idle`,
+2026-12-28). It read the two lock-free before, and the external proof it leaned on
+(`g_image_lock` + ref-before-map) held for the pages but not for which reference was the
+last ([[sub-kernel-image]]). `burrow_total_refs`
 takes a non-const `v` (it locks) and returns 0 for a NULL/dead Burrow — never a
 reclaim-safe 1.
 
