@@ -9,6 +9,8 @@
 // Never here: 1.8 V signalling (CMD11), for a card stays in it until its power goes, and the slot's
 // power cannot be cut on every board.
 
+use core::fmt;
+
 /// Bytes of a sector, on every card that is driven here.
 pub const SECTOR: usize = 512;
 
@@ -53,6 +55,19 @@ pub enum Error {
     Card { index: u8, answer: u32 },
     /// It was taken out, stopped answering or never got ready again. It is not asked for anything any more.
     Gone,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Error::Argument => f.write_str("a request that the card has no place for"),
+            Error::NoCard => f.write_str("no card answers"),
+            Error::Unfit(why) | Error::Controller(why) => f.write_str(why),
+            Error::Command { index, status } => write!(f, "CMD{index} failed, the controller's status is {status:#010x}"),
+            Error::Card { index, answer } => write!(f, "the card answers CMD{index} with an error, {answer:#010x}"),
+            Error::Gone => f.write_str("the card is gone"),
+        }
+    }
 }
 
 impl Error {
@@ -196,7 +211,8 @@ pub struct Card<R: Regs> {
 
 impl<R: Regs> Card<R> {
     /// Takes the controller over from whoever had it, and the card as well. `input_hz` is the rate of the
-    /// controller's input clock.
+    /// controller's input clock, or a little more: a rate that was measured may lie below the true one, and the
+    /// card would be driven above its limit by as much.
     pub fn start(r: R, input_hz: u32, slot: Slot, pace: Pace) -> Result<Card<R>, Error> {
         if !(SLOWEST..=FASTEST_INPUT).contains(&input_hz) {
             return Err(Error::Unfit("the controller's input clock cannot be right"));
