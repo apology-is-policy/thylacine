@@ -8,6 +8,7 @@ code:
   - tools/interactive/ls-halcyon-hidden-storage.exp
   - tools/interactive/ls-halcyon-storage-output.exp
   - usr/halcyond/src/spare.rs
+  - usr/halcyond/src/short.rs
   - usr/halcyond/src/hostbindings.rs
   - tools/test-host-bindings.py
   - tools/fixtures/interaction-protocol.rs
@@ -334,6 +335,10 @@ allocations may be refused, the transfer's and the raster's, and that is `ENOMEM
 
 What ends the session still: two refusals in one pass that want more than the ballast has. SHARED-MEMORY-ACCOUNTING 21
 has the rest of what this does not cover. `ls-halcyon-ballast` is the scenario; on 2026-12-26 it ran on the Pi.
+The host tests have a heap of their own, `short`: it refuses a thread its large blocks or its spare
+memory when a test asks for that, and counts what a thread holds. It is a file, since the checkers in
+`tools/` build these modules one by one, each `mod` with its path: a module that names a new
+sibling has to be given it in every checker that builds it (`tools/test-host-checkers.sh` runs them).
 Images with little memory left are asked for by `ls-halcyon-session-short`, in a session that login starts.
 
 ## Compositor gone: the console renderer re-attaches (December 15, M86 d)
@@ -1266,6 +1271,12 @@ in a tile. A bridged aside line is the passage's paragraph break. The rejected
 alternative absorbed the blank rows into the item. That removed history rows
 after the fact, and `Sel::rebase` maps a history anchor by the front drops, so
 an anchor on an absorbed row would have landed on the wrong row.
+
+A `rule` frame stands above the first line written after it, so in a tile it stays
+open until a changed cell carries its serial or a later one. A blank does not
+count: a shell on a terminal writes a row of them before its prompt
+([[sub-utopia-interactive]]) and erases them again, and a rule at the end of a
+command's output has to outlive that to stand above the prompt.
 
 `layout_block_media` opens an aside's frame with a `pre`'s top margin, collapsed
 with the pending bottom (after a prompt, the prompt's own gap), then the hairline

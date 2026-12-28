@@ -1620,7 +1620,7 @@ pub unsafe fn t_dma_create_gpu_bo(size: u64, rights: u32) -> i64 {
 // the underlying PA. `vaddr` must be page-aligned (4 KiB); `prot` must be
 // non-zero, only R/W bits set (EXEC rejected per W^X), no W-without-R.
 //
-// THREE returns, and conflating the two negative ones leaks memory:
+// Conflating -2 with the other negative returns leaks memory:
 //   >= 0  the buffer's PA (fits in 40 bits at v1.0). Embed it in device-
 //         visible descriptors (VirtIO virtqueue rings, etc.).
 //   -2    T_DMA_MAP_PA_SCATTERED -- THE MAPPING SUCCEEDED. The object is a
@@ -1628,6 +1628,13 @@ pub unsafe fn t_dma_create_gpu_bo(size: u64, rights: u32) -> i64 {
 //         invented. The VA is live and YOURS: t_burrow_detach it if you give
 //         up. Call t_dma_segments for the backing list.
 //   -1    validation failure. Nothing is installed; nothing to release.
+//   other an -errno, and nothing is installed either. -T_E_NOMEM also when
+//         the kernel may tell no more addresses (SYS_DMA_MAP in the kernel's
+//         syscall.h).
+//
+// On a board that keeps a part of its memory for devices, a weave or a GPU BO
+// is told no address at all: -2 whatever its size, and t_dma_segments refuses.
+// No device of that board can be sent there.
 //
 // Which objects scatter: weaves and GPU BOs above SKEIN_BLOCK (2 MiB). Plain
 // t_dma_create is always contiguous, so a virtio driver cannot see -2 -- but
@@ -1687,9 +1694,11 @@ const _: () = assert!(core::mem::offset_of!(TDmaSeg, len) == 8);
 // t_dma_segments — read a KObj_DMA's backing segment list (SYS_DMA_SEGMENTS).
 //
 // Fills `out` with the object's contiguous runs in ascending buffer order and
-// returns the count; -1 on failure. REFUSES rather than truncating when the
-// object has more runs than `out` holds, so a short buffer is an error you see
-// instead of a partial backing you attach and believe whole.
+// returns the count; -1 on failure, or -T_E_NOMEM as t_dma_map says it. REFUSES
+// rather than truncating when the object has more runs than `out` holds, so a
+// short buffer is an error you see instead of a partial backing you attach and
+// believe whole. Refuses a weave or a GPU BO on a board that keeps a part of its
+// memory for devices.
 //
 // Same gate as t_dma_map (CAP_HW_CREATE + a RIGHT_MAP handle): it discloses
 // the same thing -- where your own buffer physically lives.
@@ -4205,7 +4214,9 @@ pub unsafe fn t_wait_pid(status_out: *mut i32) -> i64 {
 // `dmb ishld` is the LoadLoad barrier scoped to the Inner Shareable
 // domain — the minimum sufficient for guest-CPU-vs-guest-CPU ordering of
 // Normal-WB memory backing the virtqueue. Matches what Linux's
-// `virtio_rmb()` compiles to on AArch64.
+// `virtio_rmb()` compiles to on AArch64. So it is right only for a device
+// that a hypervisor plays: that one is another CPU. A device of a board
+// goes to memory from outside that domain: dma_rmb and dma_wmb below.
 //
 // Today on QEMU TCG (in-order execution) this is a no-op in practice,
 // but emitting it preserves correctness on real ARM cores (the v1.0
@@ -4214,6 +4225,25 @@ pub unsafe fn t_wait_pid(status_out: *mut i32) -> i64 {
 #[inline(always)]
 pub fn virtio_rmb() {
     unsafe { asm!("dmb ishld", options(nostack, preserves_flags)) }
+}
+
+// The same for a device of a board that goes to memory by itself. It stands
+// outside the CPUs' inner shareable domain, and a buffer that is not cacheable
+// is outer shareable, so an `ish` barrier need not order anything for it.
+// Linux's names, and what they compile to there.
+//
+// dma_rmb: after the device has said that it is done (a register, or an owner
+// bit in the buffer) and before what it has written is read.
+#[inline(always)]
+pub fn dma_rmb() {
+    unsafe { asm!("dmb oshld", options(nostack, preserves_flags)) }
+}
+
+// dma_wmb: after a buffer or a descriptor is written and before the write that
+// lets the device at it, be that an owner bit or a register.
+#[inline(always)]
+pub fn dma_wmb() {
+    unsafe { asm!("dmb oshst", options(nostack, preserves_flags)) }
 }
 
 // =============================================================================

@@ -426,8 +426,8 @@ void sched_capacity_init(void) {
 
     u32 raw[DTB_MAX_CPUS];
     for (unsigned i = 0; i < n; i++) {
-        u32 c = 0;
-        raw[i] = dtb_cpu_capacity(i, &c) ? c : 0u;   // 0 == not declared
+        struct dtb_cpu cpu;
+        raw[i] = dtb_cpu(i, &cpu) ? cpu.capacity : 0u;   // 0 == not declared
     }
 
     u32 caps[DTB_MAX_CPUS];

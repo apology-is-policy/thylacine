@@ -86,8 +86,10 @@ pub extern "C" fn rs_main() -> i64 {
     // Bounded connect retry: tapestryd is warden-spawned long before this
     // post-pivot demo, but a slow bring-up must not flake the boot.
     let mut surf: Option<Surface> = None;
+    // "small": a surface whose three frames lie in one piece of memory, as those of no larger one do.
+    let small = libthyla_rs::env::args().any(|a| a == b"small");
     for i in 0..CONNECT_TRIES {
-        match Surface::fullscreen() {
+        match if small { Surface::open(400, 300) } else { Surface::fullscreen() } {
             Ok(s) => {
                 surf = Some(s);
                 break;

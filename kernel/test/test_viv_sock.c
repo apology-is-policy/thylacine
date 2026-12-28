@@ -444,20 +444,27 @@ static struct p9_client *fx_ns_client(void) {
 }
 
 static struct p9_loopback g_ns_lb;
-static u8                 g_ns_recv[8192];
-static u8                 g_ns_resp[8192];
+#define NS_FRAME 8192u
+static u8 *fx_ns_recv(void) {
+    static void *slot;
+    return test_fixture(&slot, NS_FRAME);
+}
+static u8 *fx_ns_resp(void) {
+    static void *slot;
+    return test_fixture(&slot, NS_FRAME);
+}
 
 static struct Proc *ns_proc(void) {
     for (u32 i = 0; i < NS_FIDS; i++) g_ns_fid[i].used = 0;
     for (size_t i = 0; i < sizeof(g_ns); i++) ((u8 *)&g_ns)[i] = 0;
     g_ns.accept_n = 8;
-    if (p9_loopback_init(&g_ns_lb, g_ns_resp, sizeof(g_ns_resp), ns_responder, NULL) != 0)
+    if (p9_loopback_init(&g_ns_lb, fx_ns_resp(), NS_FRAME, ns_responder, NULL) != 0)
         return NULL;
     struct p9_transport_ops ops = p9_loopback_ops_for(&g_ns_lb);
     g_ns_lb_recv = ops.recv;
     ops.recv     = ns_recv;
     if (p9_client_init(fx_ns_client(), 0, 8192, ops,
-                       g_ns_recv, sizeof(g_ns_recv)) != 0) {
+                       fx_ns_recv(), NS_FRAME) != 0) {
         p9_loopback_destroy(&g_ns_lb);
         return NULL;
     }

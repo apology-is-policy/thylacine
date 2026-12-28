@@ -139,6 +139,13 @@ int test_probe_stage(const char *path, const void **blob, size_t *size);
 // declare); a kind the launcher can leave undeclared passes exact = false.
 bool test_requires(bool present, const char *token, u32 nth, bool exact, const char *absent);
 
+// What QEMU's virt machine always has and another board may lack: a PCI bridge,
+// virtio-mmio slots, a clock chip. Returns true when `present`. Absent on virt:
+// FAILS the test, for the kernel missed it there. Absent on any other board: a
+// counted skip. A test that holds for virt alone passes test_on_virt().
+bool test_board_has(bool present, const char *what);
+bool test_on_virt(void);
+
 // The virtio-mmio device a test drives (test_requires, exact). QEMU's virt
 // machine always has 32 slots and an empty one reads DeviceID 0, so only the
 // launcher knows what it attached. Returns the device, or NULL.
@@ -290,6 +297,12 @@ void test_proc_adopt(struct Proc *p, struct MemoryAccount *a);
 bool test_proc_own_account(struct Proc *p);
 // The pages that the claims on p's account cost.
 u64 test_proc_retains(struct Proc *p);
+// A buffer that somebody pays for: a driver's, or a surface where the devices of a board have memory of
+// their own, for a driver's costs nobody anything there (mm/devmem.h). Nor is anybody told a surface's
+// address there, so that `maps` says whether SYS_DMA_MAP did it.
+struct KObj_DMA;
+struct KObj_DMA *test_paid_buffer(u64 size);
+bool test_paid_buffer_maps(struct Proc *p, s64 h, u64 at, u32 prot);
 
 // Everything the retention claims have out, and the refunds nobody had paid for. The suite
 // runs alone, so what differs across one test is that test's. An account costs the root a

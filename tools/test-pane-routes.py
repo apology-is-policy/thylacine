@@ -18,7 +18,7 @@ fn call(p: &mut Protocol, r: &Routes, kind:u8, data:&[u8]) -> Vec<u8> {
  frame.extend_from_slice(data); let n=frame.len() as u32; frame[..4].copy_from_slice(&n.to_le_bytes());
  let mut out=Vec::new();
  let d=p.dispatch(&frame,p9::peek_header(&frame).unwrap(),&mut out,r,
-  Budget{max_pixels:64,others_reserved:0,residual_bytes:512,completion_slots:2},&mut Diag::default());
+  Budget{limits:ImageLimits{new:64,kept:64},others_reserved:0,residual_bytes:512,completion_slots:2},&mut Diag::default());
  match d { Disp::Reply(n)=>p.out_buf[..n].to_vec(), Disp::Fatal=>panic!("fatal"), _=>panic!("unexpected async reply") }
 }
 fn walk(p:&mut Protocol,r:&Routes,from:u32,to:u32,names:&[&[u8]]) -> Vec<u8> {
@@ -99,12 +99,12 @@ with tempfile.TemporaryDirectory(prefix='thyla-route-') as tmp:
   prefix+='pub mod layout { pub const MAX_PANES: usize = 32; }\n'
   for module in ['interaction_wire','interaction_body','interaction_frame','interaction_control','interaction_events']:
    prefix+=f'#[path="{root}/usr/lib/libhalcyon/src/{module}.rs"] mod {module};\n'
-  for module in ['application','apprecord','clipboard','clipbroker','controllers','interaction','hostbindings']:
+  for module in ['spare','short','application','apprecord','clipboard','clipbroker','controllers','interaction','hostbindings']:
    prefix+=f'#[path="{root}/usr/halcyond/src/{module}.rs"] mod {module};\n'
   prefix+='const CONNECTION_SLOTS: usize = 38;\nuse application::{Application, Context as AppContext, WriteResult};\nuse interaction_wire::Failure;\n'
   for module,path in [('paneroute',rp),('p9',root/'usr/lib/ninep/src/lib.rs'),('inlineaccum',root/'usr/halcyond/src/inlineaccum.rs'),('servicewire',root/'usr/halcyond/src/servicewire.rs')]:
    prefix+=f'#[path="{path}"] mod {module};\n'
-  prefix+='extern crate self as halcyond;\nuse paneroute::{Node,Quiet,Route,Routes};\nuse inlineaccum::{AccumStep,PlaceAccum};\n'
+  prefix+='extern crate self as halcyond;\nuse paneroute::{Node,Quiet,Route,Routes};\nuse inlineaccum::{AccumStep,ImageLimits,PlaceAccum};\n'
   src=out/(name+'.rs');src.write_text(prefix+bsrc+tests);exe=out/name
   build(['--test',str(src),'--extern','inlinewire='+str(inline),'-o',str(exe)])
   r=subprocess.run([str(exe)]+([test,'--exact'] if test else []),capture_output=True,text=True);text=r.stdout+r.stderr
