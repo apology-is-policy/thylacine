@@ -400,6 +400,48 @@ other wait with interrupts masked. The Pi shows that too beside eight and sixtee
 Taken back on the way: "QEMU sends the guest back to a write that traps again, for ever". Its source reads like that. Its own record of such traps
 said 78,000 writes in a boot, which is what the timer's ticks make; a loop would have made millions.
 
+### Interrupts masked, and no stop (19:31Z-20:28Z)
+
+The probe that was to prove the host's part did not. With interrupts masked round each access, and beside four busy loops, 72,454 accesses to cold
+memory took 1.5 ms at worst. That is not the opposite proof either: the Mac stood at a load of 8 then, and at 32 to 97 at the start of four of the
+five boots that had long stops. So the next kernel draws by lot, access by access, whether interrupts are masked or open, and all else is the same. Beside
+the loops and seven kernel builds it had no long stop in either half: 17 ms at worst masked, 13 ms open. On the Pi the same kernel never took more
+than 0.03 ms, alone or beside eight loops. **The cause is open.** What stands is that single accesses take long on the Mac and never on the Pi.
+
+The tests no longer depend on it. A wait has a limit in time that the waiter ran: the time between two looks counts for 20 ms at most. The thread
+that is waited for can stand as well, so the limit itself went from 1 to 6 s up to 30 s, and the timeout of a call that something else has to end to
+60 s. What came out when that ran:
+
+- **Two tests let a wait run out on purpose** and now sat through 30 s each. They have a limit of 100 ms for it. In one of them a child
+  that is merely slow could have passed for one that failed; the child says now that it failed.
+- **Longer limits hid a fault.** With the due time taken out of poll, pressure.poll_says_what_is_unread passed, after 120 s: a poll that its own
+  timeout ends looks once more and answers right. The test looks at the time now, and the runner makes any test red that took 60 s.
+- **One fault had never been seen by any test** (S29-776). The blocking read of a server wakes a client that is blocked in its write; with that line
+  taken out the suite was green. The older test empties the queue by the call that does not wait. There is a test now.
+- fork_copy.notes_beside_forks took 27 to 51 s beside sixteen loops on the Pi, for its 400 meetings. The two faults that it is there for show in the
+  fourth and the third. It stops after 20 s with 100 or more, and says how many it had.
+
+Ten planted faults, one boot each, are red. The suite was green in fourteen boots on the Mac and in seven on the Pi, three of those beside sixteen
+loops, where it had been red three times out of three (S29-775).
+
+### The last run on the Mac, green, and what a long stop looks like (20:28Z-21:25Z)
+
+The whole of it ran over f4e6b1b66: 93 of 93 host checkers in 24 minutes, the UBSan kernel's link (8036 of 16384 KiB), one bake, the whole boot
+(3435 of 3438, 3 skipped, no test in which CPU 0 stood), ls-halcyon-ballast, -relief, -footprint, -under-pressure and ls-last-line, and the board
+boot whose devices reach a part of the memory. The two that had been red in the afternoon, the boot and -footprint, are green: 30 rounds of use of
+the desktop leave 0 KiB. The operator's yes was for this.
+
+The probes ran beside the checkers, for the load. Six boots of the one that draws by lot, 430,000 accesses, had no long stop: 30 ms at worst masked,
+64 ms open. Then the first probe and that one took turns, and the first had four in one boot: 1.0, 3.0, 1.5 and 4.6 s. Two things are new:
+
+- **No tick was missing in the guest during those four.** Its processor takes its interrupts all the while and goes back to an access that does
+  not end. On the host the same mark as before: QEMU's thread in Apple's hv_trap, two parts of guest time to one of the Mac's kernel.
+- **The same mark stood for about five seconds behind the accesses**, in one boot of the second probe, while the kernel ran its ordinary code. So
+  the access of the probe is nothing special, and a probe that times only its own misses the others.
+
+The next kernel notes at the entry of an interrupt when fifty and more in a row have found the same instruction, with its registers. The cause
+stays open under S29-774; the tests no longer hang on it.
+
 ---
 
 ## 2026-12-28 -- leda and Astra: a cure that took the desktop's windows, and a disk for the board
