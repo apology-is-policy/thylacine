@@ -1,0 +1,25 @@
+# THROWAWAY: not to land. How long a notch of the wheel and a paint take on full histories, optimised as the device build is.
+name: aux-usr
+on:
+  push:
+    branches: ['try/aux-usr**']
+permissions:
+  contents: read
+env:
+  RUSTUP_TOOLCHAIN: 1.97.1
+  CARGO_INCREMENTAL: 0
+jobs:
+  time:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: tools
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal > "$RUNNER_TEMP/rust" 2>&1 || { tail -n 5 "$RUNNER_TEMP/rust"; exit 1; }
+          rustc -vV; python3 -B tools/patch-crates.py
+      - name: time
+        run: |
+          h=$(rustc -vV | sed -n 's/^host: //p'); cd usr
+          cargo test --release --offline --locked --target "$h" --no-default-features --lib -p halcyond -- --exact tile::tests::dbg_time_follow --nocapture --test-threads 1 > "$RUNNER_TEMP/t" 2>&1 || { tail -n 60 "$RUNNER_TEMP/t"; exit 1; }
+          grep -E '^(seq|sixty|list|table)|^test ' "$RUNNER_TEMP/t"

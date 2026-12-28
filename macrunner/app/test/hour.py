@@ -52,8 +52,8 @@ class Failed(Exception):
 
 
 def measure(pid):
-    """Memory as macOS counts it against the program, CPU seconds, how many of them on a fast core and how long its
-    threads waited for one, 10^9 instructions, threads, open files."""
+    """Memory as macOS counts it against the program, CPU seconds, how many of them in macOS's kernel and on a
+    fast core, how long its threads waited for one, 10^9 instructions, page faults, Mach traps, threads, open files."""
     usage = (ctypes.c_uint64 * 64)()  # rusage_info_v6: a UUID, then as <sys/resource.h> has it
     task = ctypes.create_string_buffer(96)
     if libc.proc_pid_rusage(pid, 6, usage) or libc.proc_pidinfo(pid, 4, ctypes.c_uint64(0), task, 96) != 96:
@@ -62,8 +62,23 @@ def measure(pid):
     got = libc.proc_pidinfo(pid, 1, ctypes.c_uint64(0), files, len(files))
     ticks = 125 / 3 / 1e9  # of an Apple silicon Mac's clock
     cpu, fast = (usage[2] + usage[3]) * ticks, (usage[38] + usage[39]) * ticks
-    return dict(mb=round(usage[9] / 1e6, 1), cpu=round(cpu, 2), fast=round(fast, 2),
-                waited=round(max(0, usage[36] * ticks - cpu), 2), instructions=round(usage[31] / 1e9, 1), threads=struct.unpack_from("6Q12i", task)[6 + 9], files=got // 8)
+    task = struct.unpack_from("6Q12i", task)
+    return dict(mb=round(usage[9] / 1e6, 1), cpu=round(cpu, 2), system=round(usage[3] * ticks, 2), fast=round(fast, 2),
+                waited=round(max(0, usage[36] * ticks - cpu), 2), instructions=round(usage[31] / 1e9, 1), faults=task[6 + 1],
+                traps=task[6 + 6], threads=task[6 + 9], files=got // 8)
+
+
+def cores(pid):
+    """What each of the guest's processors has run for, by the name of QEMU's thread: its own seconds, and those in
+    macOS's kernel."""
+    ids, out = (ctypes.c_uint64 * 256)(), {}
+    for i in ids[:max(0, libc.proc_pidinfo(pid, 6, ctypes.c_uint64(0), ids, ctypes.sizeof(ids))) // 8]:
+        info = ctypes.create_string_buffer(112)
+        if libc.proc_pidinfo(pid, 5, ctypes.c_uint64(i), info, 112) == 112:
+            user, system, *_, name = struct.unpack("2Q8i64s", info.raw)
+            if name.startswith(b"CPU "):
+                out[name.split(b"/")[0].decode()] = [round(user / 1e9, 2), round(system / 1e9, 2)]
+    return out
 
 
 def lit():
@@ -332,11 +347,12 @@ class Hour:
         return [int(p) for p in ps]
 
     def numbers(self):
-        got = dict(app=measure(self.proc.pid), helper=measure((self.helpers() or [0])[0]))
+        helper = (self.helpers() or [0])[0]
+        got = dict(app=measure(self.proc.pid), helper=measure(helper))
         if None in got.values():
             self.alive()
             raise Failed("the helper is gone")
-        got["lit"] = lit()
+        got.update(lit=lit(), cores=cores(helper))
         return got
 
     def screen_has(self):
