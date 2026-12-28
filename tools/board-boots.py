@@ -103,6 +103,7 @@ def cells(*pairs: int) -> bytes:
 
 
 UART = "pl011@9000000"
+CLOCK = "pl031@9010000"
 MEMORY = "memory@40000000"
 
 
@@ -168,6 +169,14 @@ CASES = {
     "console_unknown": Case(stdout(b"/pl031@9010000"), silent=True, says=[NO_CONSOLE.format("no driver for the one that the device tree names"), WENT]),
     "console_over_memory": Case(lambda t: prop(t, UART, "reg", cells(0x60000000, 0x1000)), silent=True,
                                 says=[NO_CONSOLE.format("its registers lie over memory"), WENT]),
+    # A console that prints and cannot receive, and a machine that does not know the time.
+    "console_without_a_line": Case(lambda t: prop(t, UART, "interrupts", None),
+                                   says=["  cons:  no input: the console has no interrupt that we can take", WENT]),
+    "console_on_a_private_line": Case(lambda t: prop(t, UART, "interrupts", struct.pack(">3I", 1, 1, 4)),
+                                      says=["  cons:  no input: the console has no interrupt that we can take", WENT]),
+    "no_clock": Case(lambda t: gone(t, CLOCK), says=["  clock: no clock chip to compare it with", WENT]),
+    "clock_over_memory": Case(lambda t: prop(t, CLOCK, "reg", cells(0x60000000, 0x1000)),
+                              says=["  clock: no clock chip to compare it with", WENT]),
     # Other places.
     "tree_below_image": Case(tree=RAM + 0x10000, says=["  dtb:  0x0000000040010000 (parsed)", WENT]),
     "image_elsewhere": Case(entry=OTHER, says=["  uart: 0xffff8", WENT]),

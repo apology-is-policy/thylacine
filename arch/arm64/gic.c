@@ -61,6 +61,7 @@
 #include <stdint.h>
 #include <thylacine/dtb.h>
 #include <thylacine/extinction.h>
+#include <thylacine/mmio_handle.h>    // kobj_mmio_map_kernel
 #include <thylacine/smp.h>     // smp_cpu_count / smp_cpu_idx_self for per-CPU bring-up + IPI range check
 #include <thylacine/types.h>
 #include <thylacine/visibility.h>
@@ -594,14 +595,10 @@ static bool gic_init_v2(const char *compat) {
     g_dist_pa = dbase;
     g_cpu_pa  = cbase;
 
-    void *dist_kva = mmu_map_mmio((paddr_t)dbase, dsize);
-    if (!dist_kva) {
-        extinction("gic_init: mmu_map_mmio(GICv2 dist) returned NULL (vmalloc exhausted?)");
-    }
-    void *cpu_kva = mmu_map_mmio((paddr_t)cbase, csize);
-    if (!cpu_kva) {
-        extinction("gic_init: mmu_map_mmio(GICv2 cpuif) returned NULL (vmalloc exhausted?)");
-    }
+    volatile void *dist_kva = kobj_mmio_map_kernel(dbase, dsize);
+    if (!dist_kva) extinction_with_addr("gic_init: the GICv2 distributor's registers cannot be used", dbase);
+    volatile void *cpu_kva = kobj_mmio_map_kernel(cbase, csize);
+    if (!cpu_kva) extinction_with_addr("gic_init: the GICv2 CPU interface's registers cannot be used", cbase);
     g_dist_base = (u64)(uintptr_t)dist_kva;
     g_cpu_base  = (u64)(uintptr_t)cpu_kva;
 
@@ -676,14 +673,10 @@ bool gic_init(void) {
         redist_used_size = rsize;     // defensive: never exceed DTB-reported
     }
 
-    void *dist_kva = mmu_map_mmio((paddr_t)dbase, dsize);
-    if (!dist_kva) {
-        extinction("gic_init: mmu_map_mmio(dist) returned NULL (vmalloc exhausted?)");
-    }
-    void *redist_kva = mmu_map_mmio((paddr_t)rbase, redist_used_size);
-    if (!redist_kva) {
-        extinction("gic_init: mmu_map_mmio(redist) returned NULL (vmalloc exhausted?)");
-    }
+    volatile void *dist_kva = kobj_mmio_map_kernel(dbase, dsize);
+    if (!dist_kva) extinction_with_addr("gic_init: the GICv3 distributor's registers cannot be used", dbase);
+    volatile void *redist_kva = kobj_mmio_map_kernel(rbase, redist_used_size);
+    if (!redist_kva) extinction_with_addr("gic_init: the GICv3 redistributors' registers cannot be used", rbase);
     g_dist_base   = (u64)(uintptr_t)dist_kva;
     g_redist_base = (u64)(uintptr_t)redist_kva;
     g_redist_mapped_size = redist_used_size;

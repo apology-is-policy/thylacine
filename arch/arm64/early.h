@@ -25,6 +25,9 @@ void early_inventory(void);
 void early_tables(u64 slide);
 
 enum console_state early_console(void);
+// The console's interrupt line, by the device tree. False without a console, or when it has
+// no line that the kernel can take.
+bool early_console_spi(u32 *intid, bool *level);
 
 // The banner's line on how long each part took.
 void early_print_times(void);

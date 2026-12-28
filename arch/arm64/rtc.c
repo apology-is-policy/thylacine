@@ -4,10 +4,10 @@
 #include "rtc.h"
 
 #include "mmio.h"
-#include "mmu.h"
 
 #include <stdint.h>
 #include <thylacine/dtb.h>
+#include <thylacine/mmio_handle.h>
 #include <thylacine/page.h>
 
 // PL031 register layout (ARM PrimeCell RTC TRM, ARM DDI 0224).
@@ -16,11 +16,7 @@
 #define PL031_IMSC      0x010u   // RTCIMSC: bit 0 lets the interrupt out
 #define PL031_MIS       0x018u   // RTCMIS: bit 0 is the line
 #define PL031_ICR       0x01cu   // RTCICR: a 1 in bit 0 clears it
-#define PL031_MMIO_SIZE 0x1000u  // one 4 KiB page
-
-// QEMU virt fixed base (the documented I-15 fallback, like PL011's
-// 0x09000000). Used only when no "arm,pl031" DTB node is present.
-#define PL031_FALLBACK_BASE 0x09010000UL
+#define PL031_SPAN      (PL031_ICR + 4u)
 
 // Plausibility window: [2020-01-01, 2100-01-01). A real PL031 returns the host's
 // Unix time (inside this); a dead/absent MMIO slot reads 0 (below the floor) OR
@@ -33,8 +29,7 @@
 #define RTC_EPOCH_CEILING 4102444800ull  // 2100-01-01T00:00:00Z
 
 // The chip that the device tree names; NULL without one. Written at the boot read, before
-// any other CPU runs. The mapping is held. The fallback's address never gets here: on a
-// machine that is not QEMU's virt it is somebody's device, or memory, and the alarm writes.
+// any other CPU runs.
 static volatile u8 *g_rtc;
 
 #ifdef KERNEL_TESTS
@@ -72,20 +67,8 @@ void rtc_alarm_in(u32 seconds) {
 }
 
 u64 rtc_read_epoch_seconds(void) {
-    u64 pa = 0, size = 0;
-    bool named = dtb_get_compat_reg("arm,pl031", &pa, &size) && pa != 0;
-    if (!named) {
-        // No DTB node -> the QEMU-virt fixed base (I-15 documented fallback).
-        pa = PL031_FALLBACK_BASE;
-        size = PL031_MMIO_SIZE;
-    }
-    // The registers must lie inside the mapped region; a malformed reg size
-    // falls back to a full page (the device is one page on every target).
-    if (size < (u64)PL031_ICR + 4u) size = PL031_MMIO_SIZE;
-
-    void *kva = mmu_map_mmio((paddr_t)pa, (size_t)size);
-    if (!kva) return 0;   // map failure -> fail-soft (no wall clock)
-
-    if (named) g_rtc = (volatile u8 *)kva;
-    return read_seconds((volatile u8 *)kva);
+    u64 pa, size;
+    if (!dtb_get_compat_reg("arm,pl031", &pa, &size) || size < PL031_SPAN) return 0;
+    g_rtc = kobj_mmio_map_kernel(pa, size);
+    return rtc_now_seconds();
 }

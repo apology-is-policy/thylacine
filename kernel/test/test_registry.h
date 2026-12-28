@@ -3150,6 +3150,7 @@ void test_caps_rfork_flows_under_propagating_scope(void);
 void test_caps_rfork_no_flow_without_propagating(void);
 void test_caps_rfork_flow_bounded_by_mask(void);
 void test_mmio_handle_create_basic(void);
+void test_mmio_handle_kernel_holds_every_frame(void);
 void test_mmio_handle_create_misaligned_rejected(void);
 void test_mmio_handle_create_zero_size_rejected(void);
 void test_mmio_handle_create_overflow_rejected(void);

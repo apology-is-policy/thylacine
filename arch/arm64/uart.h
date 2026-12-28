@@ -53,16 +53,9 @@ bool uart_selftest_tx_bounded(void);
 
 // A-4c-1: kernel UART console RX.
 //
-// PL011 interrupt number. On the QEMU virt machine the PL011 is wired to
-// GIC SPI 1 = INTID 33. Hardcoded as the platform fallback (the same shape
-// as the base-address fallback above): DTB `interrupts`-property parsing
-// does not exist at v1.0 and is a Lazarus/portability follow-up. v1.0
-// targets QEMU virt, so this is complete, not a half-version.
-#define UART_INTID_PL011  33u
-
 // Unmask the PL011 RX + RX-timeout interrupts (IMSC.RXIM | RTIM) after
-// clearing any stale RX raw-interrupt state. boot_main() calls this once,
-// then gic_attach(UART_INTID_PL011, uart_rx_handler, ...) + gic_enable_irq.
+// clearing any stale RX raw-interrupt state. boot_main() calls this once, for a
+// console whose line the device tree names, and attaches uart_irq_handler to it.
 void uart_rx_init(void);
 
 #ifdef KERNEL_TESTS

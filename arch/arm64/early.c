@@ -15,6 +15,7 @@
 #include <thylacine/page.h>
 
 static enum console_state g_console;
+static struct console_regs g_console_regs;
 
 // Raw counts, for no emulator says what an access to memory costs with the MMU off.
 static u64 g_ticks[5];
@@ -28,9 +29,8 @@ static void stamp(u32 i) {
 }
 
 static void find_console(void) {
-    struct console_regs c;
-    g_console = console_from_tree(phys_map(), 1ull << mmu_pa_bits(), &c);
-    if (g_console == CONSOLE_FOUND) uart_use(c.pa);
+    g_console = console_from_tree(phys_map(), 1ull << mmu_pa_bits(), &g_console_regs);
+    if (g_console == CONSOLE_FOUND) uart_use(g_console_regs.pa);
 }
 
 void early_inventory(void) {
@@ -76,6 +76,10 @@ void early_tables(u64 slide) {
 
 enum console_state early_console(void) {
     return g_console;
+}
+
+bool early_console_spi(u32 *intid, bool *level) {
+    return g_console == CONSOLE_FOUND && dtb_node_spi(g_console_regs.node, intid, level);
 }
 
 void early_print_times(void) {

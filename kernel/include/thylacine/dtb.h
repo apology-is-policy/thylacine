@@ -211,10 +211,11 @@ bool dtb_get_compat_prop(const char *compat, const char *prop,
                          const u8 **out_data, u32 *out_len);
 #endif // KERNEL_TESTS
 
-// The GIC INTID of the first interrupt that the first node compatible with `compat`
-// names, and whether its line is level-triggered. The node's `interrupts` are the
-// universal three cells <type number flags>. False if there is no such node or property,
-// or if the interrupt is not an SPI (I-15: nothing is assumed in its place).
+// The GIC INTID of the first interrupt of a node, and whether its line is level-triggered.
+// False if it names none, if the line goes to a controller that is no GIC of ours or is not
+// on, or if it is not an SPI (I-15: nothing is assumed in its place).
+bool dtb_node_spi(u32 node, u32 *out_intid, bool *out_level);
+// That of the first enabled node of the kind that has one.
 bool dtb_get_compat_spi(const char *compat, u32 *out_intid, bool *out_level);
 
 // PCI INTx -> GIC INTID routing (pci-1a, the virtio-PCI transport).

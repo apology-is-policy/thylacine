@@ -282,6 +282,20 @@ static void print_banks(void) {
     }
 }
 
+// The console's interrupt, by the device tree: its number, or 0 without one that we can take.
+// Nobody else can claim the line after that.
+static u32 console_line_init(void) {
+    u32 intid;
+    bool level;
+    if (!early_console_spi(&intid, &level) || !irqfwd_reserve(intid)) return 0;
+    if (level) gic_set_spi_level_triggered(intid);
+    else       gic_set_spi_edge_triggered(intid);
+    uart_rx_init();
+    if (!gic_attach(intid, uart_irq_handler, NULL) || !gic_enable_irq(intid))
+        extinction("boot_main: no interrupt for the console");
+    return intid;
+}
+
 void boot_main(void) {
 #ifdef THYLACINE_FAULT_TEST_vbar_boot_main
     // A W^X fault before the banner and before exception_vectors_verify: only
@@ -789,16 +803,13 @@ void boot_main(void) {
     // against userspace SYS_IRQ_CREATE claim in irqfwd_init (above). Spawned
     // after sched_init + kproc + bootcpu_idle so the kthread can block + be
     // scheduled; RX bytes arriving before it runs simply sit in the ring.
-    uart_rx_init();
-    if (uart_present() && !gic_attach(UART_INTID_PL011, uart_irq_handler, NULL))
-        extinction("boot_main: gic_attach(uart) failed");
-    if (uart_present() && !gic_enable_irq(UART_INTID_PL011))
-        extinction("boot_main: gic_enable_irq(uart) failed");
+    const u32 cons_line = console_line_init();
     // #75 / P1-F: only now can the TX ring rely on an interrupt to drain it, so
     // this is where the buffered path arms. Every print before this point took
     // the direct bounded uart_putc; the ring is empty at arm time, so the
-    // transition cannot reorder output.
-    cons_tx_arm();
+    // transition cannot reorder output. A console without an interrupt stays on the direct
+    // path for good; where there is no console the ring goes to memory at once.
+    if (cons_line || !uart_present()) cons_tx_arm();
     {
         struct Thread *console_mgr = thread_create(kproc(), console_mgr_main);
         if (!console_mgr) extinction("boot_main: console_mgr alloc failed");
@@ -854,9 +865,14 @@ void boot_main(void) {
         if (!retirer) extinction("boot_main: private Loom retirer alloc failed");
         ready(retirer);
     }
-    uart_puts("  cons:  UART RX live (INTID ");
-    uart_putdec((u64)UART_INTID_PL011);
-    uart_puts("); console_mgr kthread up\n");
+    if (cons_line) {
+        uart_puts("  cons:  UART RX live (INTID ");
+        uart_putdec((u64)cons_line);
+        uart_puts("); console_mgr kthread up\n");
+    } else {
+        uart_puts(uart_present() ? "  cons:  no input: the console has no interrupt that we can take\n"
+                                 : "  cons:  no input: there is no console\n");
+    }
 
     uart_puts("  sched:   bands=3 (INTERACTIVE/NORMAL/IDLE) runnable=");
     uart_putdec((u64)sched_runnable_count());

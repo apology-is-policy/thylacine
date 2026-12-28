@@ -819,17 +819,68 @@ bool dtb_get_compat_prop(const char *compat, const char *prop,
 #define DTB_GIC_SPI_COUNT    988u    // INTIDs 32..1019
 #define DTB_IRQ_LEVEL_MASK   0xcu    // flags: 1, 2 = an edge; 4, 8 = a level
 
-bool dtb_get_compat_spi(const char *compat, u32 *out_intid, bool *out_level) {
-    const uint8_t *d;
-    uint32_t len;
-    if (!out_intid || !out_level) return false;
-    if (!dtb_get_compat_prop(compat, "interrupts", &d, &len)) return false;
-    if (len < DTB_GIC_INT_CELLS * 4u) return false;
-    uint32_t type = be32_load(d), number = be32_load(d + 4), flags = be32_load(d + 8);
-    if (type != DTB_GIC_SPI_TYPE || number >= DTB_GIC_SPI_COUNT) return false;
+// The one node that has this phandle; none when two do, or when one in the tree is no number.
+static bool node_by_phandle(u32 phandle, u32 *out) {
+    if (phandle == 0 || phandle == 0xffffffffu) return false;
+    u32 found = 0;
+    for (u32 node = DTB_NODE_NONE; dtb_next_node(&node); ) {
+        const u8 *p; u32 len;
+        const int has = node_prop(node, "phandle", &p, &len);
+        if (has < 0 || (has && len != 4)) return false;
+        if (!has || prop_be32(p) != phandle) continue;
+        if (found++) return false;
+        *out = node;
+    }
+    return found == 1;
+}
+
+static bool is_gic(u32 node) {
+    return dtb_node_compat(node, "arm,gic-v3") || dtb_node_compat(node, "arm,gic-400") ||
+           dtb_node_compat(node, "arm,cortex-a15-gic");
+}
+
+// Where a node's `interrupts` go, and how many cells each has: up the tree, by
+// `interrupt-parent` where a node has one, to the first that has #interrupt-cells.
+static bool interrupt_parent(u32 node, u32 *controller, u32 *cells) {
+    for (u32 step = 0; step < 2 * DTB_MAX_DEPTH; step++) {
+        const u8 *p; u32 len, up;
+        const int named = node_prop(node, "interrupt-parent", &p, &len);
+        if (named < 0 || (named && len != 4)) return false;
+        if (named) {
+            if (!node_by_phandle(prop_be32(p), &up)) return false;
+        } else if (node == DTB_NODE_ROOT || !dtb_node_parent(node, &up)) {
+            return false;
+        }
+        const int counts = node_prop(up, "#interrupt-cells", &p, &len);
+        if (counts < 0 || (counts && len != 4)) return false;
+        if (counts) {
+            *controller = up;
+            *cells = prop_be32(p);
+            return true;
+        }
+        node = up;
+    }
+    return false;                       // the handles lead round in a circle
+}
+
+bool dtb_node_spi(u32 node, u32 *out_intid, bool *out_level) {
+    if (!g_dtb.ready || !out_intid || !out_level) return false;
+    const u8 *p; u32 len, gic, cells;
+    if (node_prop(node, "interrupts", &p, &len) != 1) return false;
+    if (!interrupt_parent(node, &gic, &cells) || !is_gic(gic) || !dtb_node_enabled(gic)) return false;
+    // A GICv3 may have a fourth, which says something of private interrupts alone.
+    if ((cells != DTB_GIC_INT_CELLS && cells != DTB_GIC_INT_CELLS + 1u) || len < cells * 4u) return false;
+    const u32 number = prop_be32(p + 4);
+    if (prop_be32(p) != DTB_GIC_SPI_TYPE || number >= DTB_GIC_SPI_COUNT) return false;
     *out_intid = DTB_GIC_SPI_BASE + number;
-    *out_level = (flags & DTB_IRQ_LEVEL_MASK) != 0u;
+    *out_level = (prop_be32(p + 8) & DTB_IRQ_LEVEL_MASK) != 0u;
     return true;
+}
+
+bool dtb_get_compat_spi(const char *compat, u32 *out_intid, bool *out_level) {
+    for (u32 node = DTB_NODE_NONE; next_enabled(compat, &node); )
+        if (dtb_node_spi(node, out_intid, out_level)) return true;
+    return false;
 }
 
 bool dtb_pci_intx_route(u8 pci_dev, u8 pin, u32 *out_gic_intid) {
@@ -1626,25 +1677,9 @@ bool dtb_pci_msi_route(u16 requester_id, struct dtb_pci_msi *out) {
         if (node_prop(host, "msi-parent", &data, &len) != 1 || len != 4)
             return false;
         phandle = prop_be32(data);
-        if (!phandle || phandle == 0xffffffffu) return false;
     }
-    struct fdt_walker w; walker_start(&w);
-    bool found = false; u32 target = 0;
-    for (;;) {
-        const char *name = NULL;
-        u32 tok = walker_next(&w, &name, NULL, NULL, NULL);
-        if (tok == FDT_END) break;
-        if (tok != FDT_BEGIN_NODE) continue;
-        u32 node = (u32)((const u8 *)name - dtb_struct_base() - 4), value;
-        const u8 *ph_data; u32 ph_len;
-        int ph = node_prop(node, "phandle", &ph_data, &ph_len);
-        if (ph < 0 || (ph && ph_len != 4)) return false;
-        if (node_u32(node, "phandle", &value) && value == phandle) {
-            if (found) return false;
-            found = true; target = node;
-        }
-    }
-    if (!found || !dtb_node_enabled(target)) return false;
+    u32 target;
+    if (!node_by_phandle(phandle, &target) || !dtb_node_enabled(target)) return false;
     // msi-parent alone carries no PCI sideband identity. ITS requires msi-map.
     if (!map && !dtb_node_compat(target, "arm,gic-v2m-frame")) return false;
     if (!msi_controller(target, out)) return false;
@@ -1659,9 +1694,7 @@ bool dtb_msi_parent_matches(u32 controller_node, u64 distributor_pa) {
     u32 parent; u64 pa, size;
     if (!dtb_node_enabled(controller_node) ||
         !dtb_node_parent(controller_node, &parent) || parent == controller_node ||
-        !dtb_node_enabled(parent) ||
-        !(dtb_node_compat(parent, "arm,gic-v3") || dtb_node_compat(parent, "arm,gic-400") ||
-          dtb_node_compat(parent, "arm,cortex-a15-gic")) ||
+        !dtb_node_enabled(parent) || !is_gic(parent) ||
         dtb_node_reg(parent, 0, &pa, &size) != DTB_REG_OK) return false;
     return pa == distributor_pa;
 }
