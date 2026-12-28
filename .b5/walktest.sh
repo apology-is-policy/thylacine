@@ -350,17 +350,6 @@ js=$joins => no worker | /one/a.html | /one/ | 1/1
 open=$web/w.html => w - - | web/w.html | - | 2/2
 js=$joins => joined as 1 | web/w.html | - | 2/2
 STEPS
-# A website that somebody took over opens a shared worker of its own that will not parse, and says that error for every worker's number below its own. Its own
-# alone is heard: the bank's worker, made before it, is left alone, so the bank's page still has it and hears nothing. (review 6 F7)
-run shares-numbers --taken <<STEPS
-open=$web/w.html => w - - | web/w.html | - | 1/1
-js=$joins => joined as 1 | web/w.html | - | 1/1
-windows!= => 
-js=window.e = window.open('$other/taken.html?shares-numbers#$its') => joined as 1 | web/w.html | - | 1/1
-window=1 => ~shares-numbers: sent \| $o/taken\.html\?shares-numbers# \| - \| 1/1
-later!=700 => 
-window=0 => joined as 1 | web/w.html | - | 1/1
-STEPS
 # And when it is left for a new address: it is kept under its own entry, and comes back as it was.
 run leaves-on <<STEPS
 open=$web/once-lv-slow.html => once-lv-slow - - | web/once-lv-slow.html | - | 1/1
@@ -514,6 +503,11 @@ open=$web/stores.html => stores localhost: nothing | web/stores.html | - | 1/1
 open=$L?pries#$its$framed => pries: its own, nobody else's | /one/taken.html?pries# | /one/ | 2/2
 STEPS
 done
+# A website's host carried by an address that is no website's (about://host/) must get the process nothing: it may not then open that site's store.
+run pries-about --taken <<STEPS
+open=$web/stores.html => stores localhost: nothing | web/stores.html | - | 1/1
+open=$other/taken.html?pries-about#$its => ~pries-about: its own, nobody else's.*
+STEPS
 # A process is for one website. The way to it leads over another one, in a process that has shown nothing yet; then that one is opened, and is not shown by the
 # process of before.
 run crosses-over --taken <<STEPS

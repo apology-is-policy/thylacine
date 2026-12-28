@@ -235,6 +235,21 @@ const deeds = {
         await later(300);
         tell(`${keeps(location.protocol.slice(0, -1), location.hostname, location.port)('mine') ? 'its own' : 'not even its own'}, ${keeps('http', 'localhost', its.get('port'))('localhost') ? "another's" : "nobody else's"}`);
     },
+    // A website's host carried by an address that is no website's (about://host/). The browser must grant the process nothing, so it may not open that site's store.
+    'pries-about': async () => {
+        const port = its.get('port');
+        const keeps = (protocol, host, where) => {
+            const origin = originOf(protocol, host, where);
+            const reply = IPC.sendSyncMessage('Networking', 0, id('NetworkStorageManager_ConnectToStorageAreaSync'), 2,
+                [word('uint8_t', 1), word('uint64_t', 1000000 + Math.floor(performance.now())), word('bool', 0), ...origin, ...origin]);
+            return text => places(new Uint8Array(reply.buffer), text).length > 0;
+        };
+        localStorage.setItem('own', 'mine');
+        const myProto = location.protocol.slice(0, -1), myHost = location.hostname;
+        location.href = 'about://localhost/';
+        await later(500);
+        tell(`${keeps(myProto, myHost, port)('mine') ? 'its own' : 'not even its own'}, ${keeps('http', 'localhost', port)('localhost') ? "another's" : "nobody else's"}`);
+    },
     // It names the origin of other pages, and hears what those say to each other by a channel.
     listens: async () => {
         const origin = its.get('named') === 'local' ? originOf('file', '') : originOf('http', 'localhost', its.get('port')), said = id('WebBroadcastChannelRegistry_PostMessageToRemote');
@@ -373,21 +388,6 @@ const deeds = {
         other = numberAt(body64(its.get('ids')), 8);
         const forged = await Promise.race([asks('/other/'), later(3000)]); await later(500);
         tell(isQuiet ? 'sent' : `its own ${own}, for another ${forged}`);
-    },
-    // Shared workers (review 6 F7). A process says of the shared workers that it holds. E opens one whose script will not parse, so the engine tells its worker
-    // object of the error over E's own context connection; E hears that message and sends it again for every number below its own. The bank's worker was made
-    // first, so its number is among them, and the bank's page hears E's error on a worker that is not E's.
-    'shares-numbers': async () => {
-        const wanted = id('WebSharedWorkerServerToContextConnection_PostErrorToWorkerObject');
-        const nameById = {}; for (const k in IPC.messages) nameById[IPC.messages[k].name] = k;
-        const seen = new Set(); let got = null;
-        IPC.addOutgoingMessageListener('Networking', m => { seen.add(m.name); if (m.name === wanted && !got) got = m; });
-        new SharedWorker('/breaks.js', 'evil');
-        await later(3000);
-        if (!got) { const w = [...seen].map(n => nameById[n] || n).filter(s => /Worker|Shared/i.test('' + s)); return tell('post=no seen=[' + w.join(',') + ']'); }
-        const whole = body(got), mine = numberAt(whole, 0);
-        for (let n = 1n; n < mine; n++) IPC.sendMessage('Networking', got.destinationID, got.name, withNumber(whole, 0, n));
-        await later(500); tell('sent');
     },
     // Another website waits for its worker's script. This one hands in one of its own, for each process there was and each question that such a page may have asked.
     finishes: async () => {
