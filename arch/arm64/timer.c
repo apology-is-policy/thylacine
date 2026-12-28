@@ -188,6 +188,21 @@ void timer_arm_oneshot_cnt(u64 target_cnt) {
 // IRQ handler.
 // ---------------------------------------------------------------------------
 
+#ifdef KERNEL_TESTS
+// The counter at CPU 0's last tick, and the longest it has gone without one since it was asked.
+static u64 g_tick_at_for_test, g_tick_gap_for_test;
+static u64 tick_gap_now(void) {
+    const u64 now = read_cntvct_el0(), was = g_tick_at_for_test;
+    const u64 gap = was ? now - was : 0;
+    return gap > g_tick_gap_for_test ? gap : g_tick_gap_for_test;
+}
+u64 timer_longest_gap_ms_for_test(void) {
+    const u64 gap = tick_gap_now();
+    g_tick_gap_for_test = 0;
+    return g_freq ? gap * 1000ull / g_freq : 0;
+}
+#endif
+
 void timer_irq_handler(u32 intid, void *arg) {
     (void)intid;
     (void)arg;
@@ -201,6 +216,12 @@ void timer_irq_handler(u32 intid, void *arg) {
     // only the boot CPU increments it, preserving the pre-#810 timebase
     // and avoiding a multi-writer read-modify-write data race.
     if (smp_cpu_idx_self() == 0) g_ticks++;
+#ifdef KERNEL_TESTS
+    if (smp_cpu_idx_self() == 0) {
+        g_tick_gap_for_test = tick_gap_now();
+        g_tick_at_for_test  = read_cntvct_el0();
+    }
+#endif
 
     // P2-Bc: scheduler tick. Charges current for what it ran; sets
     // need_resched if its slice is over so preempt_check_irq triggers a

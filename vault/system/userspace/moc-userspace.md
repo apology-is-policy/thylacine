@@ -51,6 +51,8 @@ dossiers.
 
 ## Services
 
+- [[sub-cardfs]] — the card server: an SD card's two disks as two files, and the
+  driver for the card below it.
 - [[sub-ptyfs]] — the pseudoterminal server: the pts pairs, the per-pts
   line discipline, and the teardown algebra. Holds the userspace half of
   [[inv-i20]].

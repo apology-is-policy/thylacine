@@ -236,7 +236,12 @@ session tile: `y` only ends it, and `p` returns to typing without pasting.
 
 Escape enters Normal mode only while the tile shows its ordinary screen. A
 full-screen program receives Escape itself, and a tile that switches to such a
-program leaves Normal mode. The mouse wheel does not scroll a tile's history.
+program leaves Normal mode.
+
+The mouse wheel, or two fingers on a touchpad, scrolls the history of the tile
+under the pointer without Normal mode. The first line in view stays where it is
+while the shell prints more below it. A key typed into the shell returns the view
+to the prompt. In a full-screen program the wheel does nothing.
 
 ### Read the mode indicator
 
@@ -280,7 +285,8 @@ menu. The first is a listing such as the output of `ls -l` once it has scrolled
 off the screen: there it is one row, which can be longer than the tile. The
 second is a selection that you lost because new output moved its row. Choosing
 a command types it into the tile's shell, in place of anything partly typed
-there, and runs it on exactly the object the menu names.
+there, and runs it on exactly the object the menu names. In a full-screen
+program there are no objects to click.
 
 | Object | Commands |
 |---|---|
@@ -289,9 +295,10 @@ there, and runs it on exactly the object the menu names.
 | A URL | `fetch` (with `wget`) |
 | A saved layout | `restore`, `save`, `delete` |
 
-In a menu, the arrow keys or `j` and `k` move the selection, Enter chooses,
-and Escape closes the menu without running anything. The commands come from
-the file `/lib/beacon/verbs`.
+In a menu, a left click chooses a command. The arrow keys or `j` and `k` move
+the selection, and Enter chooses it. Escape, or a click outside the menu,
+closes the menu without running anything. The commands come from the file
+`/lib/beacon/verbs`.
 
 ### Clear the screen and delete a tile's history
 

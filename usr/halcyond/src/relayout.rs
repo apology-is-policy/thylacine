@@ -82,6 +82,11 @@ pub fn waiting_key(k: usize) -> u32 {
     WAITING | k as u32
 }
 
+/// The first key that no waiting tile has.
+pub fn free_waiting_key(taken: impl Fn(u32) -> bool) -> u32 {
+    (0..).map(waiting_key).find(|&k| !taken(k)).unwrap_or(WAITING)
+}
+
 /// Whether a tile's key says it waits for a pane.
 pub fn is_waiting(key: u32) -> bool {
     key & WAITING != 0
@@ -118,6 +123,8 @@ mod tests {
         assert!(is_waiting(waiting_key(0)) && is_waiting(waiting_key(31)));
         assert_ne!(waiting_key(0), waiting_key(1));
         assert!(!is_waiting(1) && !is_waiting(i32::MAX as u32));
+        assert_eq!(free_waiting_key(|_| false), waiting_key(0));
+        assert_eq!(free_waiting_key(|k| k == waiting_key(0) || k == waiting_key(1) || k == waiting_key(3)), waiting_key(2));
     }
 
     /// The console's leaf (1) backgrounded beside two tiles; 6 is focused.

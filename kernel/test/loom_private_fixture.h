@@ -42,8 +42,8 @@ static bool lp_detach_settling(struct Proc *p, u64 vaddr, u32 length) {
 // The retirer is a separate thread, so every retirement here is observed by
 // waiting on its monotonic counter rather than assumed complete on return.
 static bool lp_wait(u64 target) {
-    u64 deadline = timer_now_ns() + 5000000000ull;
-    while (loom_private_retired() < target && timer_now_ns() < deadline) sched();
+    struct test_limit until = test_limit(TEST_YIELD_BUDGET_NS);
+    while (loom_private_retired() < target && test_limit_left(&until)) sched();
     return loom_private_retired() >= target;
 }
 
@@ -52,8 +52,8 @@ static bool lp_wait(u64 target) {
 // next fixture's wait passes early and the off-by-one carries into every fixture
 // after it. Wait for the rings alive now to go, bounded, and only then read.
 static u64 lp_settled(void) {
-    u64 deadline = timer_now_ns() + 5000000000ull;
-    while (loom_private_retired() < loom_private_created() && timer_now_ns() < deadline) sched();
+    struct test_limit until = test_limit(TEST_YIELD_BUDGET_NS);
+    while (loom_private_retired() < loom_private_created() && test_limit_left(&until)) sched();
     return loom_private_retired();
 }
 
@@ -72,9 +72,9 @@ static void lp_cross_free(void) {
 // object stays the helper's; its static handoff storage remains valid until
 // this disposable VM ends. No retry, speculative free or helper reuse.
 static bool lp_cross_wait(void) {
-    u64 start = timer_now_ns();
+    struct test_limit start = test_limit(TEST_YIELD_BUDGET_NS);
     while (!__atomic_load_n(&g_lp_cross_exited, __ATOMIC_ACQUIRE)) {
-        if (timer_now_ns() - start >= TEST_YIELD_BUDGET_NS) return false;
+        if (!test_limit_left(&start)) return false;
         sched();
     }
     return true;

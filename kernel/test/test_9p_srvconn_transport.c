@@ -1169,7 +1169,7 @@ static void mf_premise_evidence(const struct mf_rig *r) {
 // or -1 if none arrives within the yield budget.
 static int mf_take_request(struct SrvConn *cn, u8 *buf, size_t cap) {
     size_t got = 0, want = P9_HDR_LEN;
-    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+    struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
     while (got < want) {
         long n = srvconn_server_recv(cn, buf + got, (long)(want - got));
         if (n < 0) return -1;
@@ -1181,7 +1181,7 @@ static int mf_take_request(struct SrvConn *cn, u8 *buf, size_t cap) {
             want = size;
         }
         if (got < want) {
-            if (timer_now_ns() >= dl) return -1;
+            if (!test_limit_left(&dl)) return -1;
             sched();
         }
     }
@@ -1595,7 +1595,7 @@ static long bp_read_some(const struct bp_rig *r, u8 *buf, long n) {
 // yield budget with no whole frame.
 static int bp_take_request(const struct bp_rig *r, u8 *buf, size_t cap) {
     size_t got = 0, want = P9_HDR_LEN;
-    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+    struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
     while (got < want) {
         long n = bp_read_some(r, buf + got, (long)(want - got));
         if (n < 0) return -1;
@@ -1607,7 +1607,7 @@ static int bp_take_request(const struct bp_rig *r, u8 *buf, size_t cap) {
             want = size;
         }
         if (got < want) {
-            if (timer_now_ns() >= dl) return -1;
+            if (!test_limit_left(&dl)) return -1;
             sched();
         }
     }
@@ -1756,13 +1756,13 @@ static bool bp_premise(const struct bp_rig *r) {
 static void bp_teardown(struct bp_rig *r) {
     if (r->open) {
         for (u32 i = g_bp_nanswered; i < g_bp_nheld; i++) bp_answer(r, g_bp_held[i]);
-        u64 dl = timer_now_ns() + 2ull * TEST_YIELD_BUDGET_NS;
+        struct test_limit dl = test_limit(2ull * TEST_YIELD_BUDGET_NS);
         for (;;) {
             bool async_done = true;
             for (u32 i = 0; i < r->nasync; i++)
                 if (!g_bp_async[i].done) async_done = false;
             if (g_bp_returned == r->nthreads && async_done) break;
-            if (timer_now_ns() >= dl) break;
+            if (!test_limit_left(&dl)) break;
             if (bp_c2s_has(r)) {
                 int len = bp_take_request(r, g_bp_req, SRVCONN_MSIZE);
                 if (len >= (int)P9_HDR_LEN) bp_answer(r, g_bp_req);
@@ -2750,7 +2750,7 @@ void test_9p_srvconn_transport_second_attach_refused(void) {
 // deadline is ended by the test's teardown, which answers the same -EIO, so
 // the verdict is that the attach returned before that rescue.
 #define HS_ROOM_LEFT  8u    // c2s's room once the Tversion is in: under a Tattach
-#define HS_SLACK_NS   (2ull * 1000ull * 1000ull * 1000ull)
+#define HS_SLACK_NS   TEST_YIELD_BUDGET_NS
 
 static struct SrvConn *volatile g_hs_cn;
 static struct Proc    *volatile g_hs_who;
@@ -2823,8 +2823,8 @@ void test_9p_srvconn_transport_handshake_room_wait_ends_at_the_deadline(void) {
                    poll_waiter_list_count_for_test(&cn->room_list) == 1u;
     bool on_its_own = false;
     if (waiting) {
-        u64 rescue_at = g_hs_t0 + SRVCONN_HANDSHAKE_DEADLINE_NS + HS_SLACK_NS;
-        while (__atomic_load_n(&g_hs_ran, __ATOMIC_ACQUIRE) < 2u && timer_now_ns() < rescue_at)
+        struct test_limit rescue_at = test_limit(SRVCONN_HANDSHAKE_DEADLINE_NS + HS_SLACK_NS);
+        while (__atomic_load_n(&g_hs_ran, __ATOMIC_ACQUIRE) < 2u && test_limit_left(&rescue_at))
             sched();
         on_its_own = __atomic_load_n(&g_hs_ran, __ATOMIC_ACQUIRE) >= 2u;
     }
@@ -2877,7 +2877,7 @@ void test_9p_srvconn_transport_handshake_early_rattach_is_no_attach(void) {
                    sc_stage_reply(cn, P9_TVERSION, P9_NOTAG) == 0 &&
                    sc_stage_reply(cn, P9_TATTACH, 0) == 0;
     struct Thread *t = NULL;
-    u64 rescue_at = timer_now_ns() + SRVCONN_HANDSHAKE_DEADLINE_NS + HS_SLACK_NS;
+    struct test_limit rescue_at = test_limit(SRVCONN_HANDSHAKE_DEADLINE_NS + HS_SLACK_NS);
     if (premise) {
         g_hs_cn  = cn;
         g_hs_who = who;
@@ -2886,7 +2886,7 @@ void test_9p_srvconn_transport_handshake_early_rattach_is_no_attach(void) {
     }
     bool on_its_own = false;
     if (t) {
-        while (__atomic_load_n(&g_hs_ran, __ATOMIC_ACQUIRE) < 2u && timer_now_ns() < rescue_at)
+        while (__atomic_load_n(&g_hs_ran, __ATOMIC_ACQUIRE) < 2u && test_limit_left(&rescue_at))
             sched();
         on_its_own = __atomic_load_n(&g_hs_ran, __ATOMIC_ACQUIRE) >= 2u;
     }
@@ -3140,12 +3140,12 @@ static bool sd_asked_and_heard(struct sd_rig *r) {
 // the ring is empty.
 static bool sd_by_hand(struct sd_rig *r, u32 n) {
     u8  b[256];
-    u64 until = timer_now_ns() + 5000000000ull;
+    struct test_limit until = test_limit(TEST_YIELD_BUDGET_NS);
     for (u32 got = 0; n ? got < n : !sd_done() || r->cn->s2c.count != 0;) {
         u32  ask = n && n - got < sizeof(b) ? n - got : (u32)sizeof(b);
         long k   = srvconn_client_recv_now(r->cn, b, (long)ask);
         if (k > 0)                               got += (u32)k;
-        else if (n || timer_now_ns() > until)    return false;
+        else if (n || !test_limit_left(&until))    return false;
         else                                     sched();
     }
     return true;
@@ -3482,9 +3482,9 @@ void test_9p_srvconn_transport_byte_conn_is_never_starved(void) {
     if (premise) {
         TEST_YIELD_UNTIL_SOFT(r.cn->s2c.count == r.cn->s2c.cap);
         full = r.cn->s2c.count == r.cn->s2c.cap;
-        u64 until = timer_now_ns() + 20ull * SRVCONN_STARVED_GRACE_NS;
+        struct test_limit until = test_limit(20ull * SRVCONN_STARVED_GRACE_NS);
         marked = false;
-        while (timer_now_ns() < until) {
+        while (test_limit_left(&until)) {
             if (srvconn_server_starved(r.cn)) marked = true;
             sched();
         }

@@ -5601,7 +5601,9 @@ void test_9p_client_release_ends_a_kill_deaf_walker(void) {
     g_fw_saw_client = false;
     bool started = up == 0 && !g_fw.proc &&
                    test_dying_start(&g_fw, fw_deaf_sleeper, NULL, /*dead_now=*/false);
+    g_test_yield_budget_ns = TEST_RUNS_OUT_NS;       // the kill ends nothing here; the sweep's next wait is a full one
     const char *stranded = started ? test_dying_sweep(NULL, NULL) : NULL;
+    g_test_yield_budget_ns = TEST_YIELD_BUDGET_NS;
     bool swept = started && !g_fw.proc;
     if (started && g_fw.proc) {                      // not swept: ended and taken down here
         p9_client_mark_devgone(fx_client());
@@ -10178,7 +10180,7 @@ void test_9p_client_slot_waiters_pass_once(void) {
     const u32 before = rec_count(P9_TWALK);
     __atomic_store_n(&g_cw_go, true, __ATOMIC_RELEASE);
     TEST_YIELD_UNTIL_SOFT(!ran1 || (test_dying_parked(&g_dy) && test_dying_parked(&g_dyx)));
-    for (u64 t = timer_now_ns() + 250ull * 1000ull * 1000ull; timer_now_ns() < t;) sched();
+    for (struct test_limit t = test_limit(250ull * 1000ull * 1000ull); test_limit_left(&t);) sched();
     u32  passes = __atomic_load_n(&g_cw_passes, __ATOMIC_ACQUIRE);
     bool wait   = ran1 && !test_dying_done(&g_dy) && !test_dying_done(&g_dyx) &&
                   rec_count(P9_TWALK) == before;

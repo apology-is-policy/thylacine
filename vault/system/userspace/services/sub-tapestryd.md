@@ -1838,7 +1838,13 @@ the unmap, and the resource unref each unwind what preceded them.
 queued per surface, its tick refreshed in place (a back-of-queue-only
 check let interleaved KEY/FRAME streams accumulate, the G-3 F3 fix).
 Relative pointer motion coalesces by **summation**, not replacement,
-because replacing deltas loses motion. `CONFIGURE` coalesces wholesale —
+because replacing deltas loses motion. Steps of the wheel sum too, while the
+modifiers are the same (`pointer::add_steps`), into the last unread ones that
+only droppable events follow -- a hand turns the wheel and shifts the mouse at
+once, and steps between moves would each stay an event of their own -- on
+every surface: a touchpad sends 60 to 120 a second, and as events of their own
+128 of them over a client that was not reading wedged its surface; for a tile of
+halcyond that ends the session. `CONFIGURE` coalesces wholesale —
 only the latest serial matters. On overflow with a non-droppable event
 pending, one coalescible entry is evicted; if there is nothing
 coalescible the client is dead or stalled and the surface **wedges**
@@ -2827,7 +2833,9 @@ E_PERM; clamp; replace; forces Composed; redraw CONFIGURE) and `menu dismiss`.
 
 **THE GRAB.** `key_event` (Esc press = compositor dismiss + swallow the
 release/repeats), `ptr_route` (MOVE/SCROLL menu-relative), `ptr_btn` (press
-outside = click-away: dismiss, press AND release swallowed; the no-menu arm =
+outside = click-away: dismiss, press AND release swallowed; a press inside a card
+that has no frame yet, or whose place on the display a stall still owes
+(`Owed::owes_at`), is swallowed as well, for nobody can aim at it; the no-menu arm =
 click-to-focus on a focusable unfocused hosted leaf, press passed through),
 `chord_key` (dismiss before `chord_action`). The swallow bookkeeping is the
 audit-close restructure: `Comp.menu_swallow_btn` is GONE, replaced by

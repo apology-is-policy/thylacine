@@ -30,10 +30,12 @@ proc leavers {when want} {
     lc_step "$n programs outside the session ($when)"
 }
 
-# A line of the login's dialogue. TOOK first: it says who else was reading.
-proc login_says {pat what} {
+# A line of the login's dialogue. TOOK first: it says who else was reading. Then what login may
+# not say: that a key was pressed which was not.
+proc login_says {pat what {never "was pressed in what you typed"}} {
     lc_within 30 {
         -re {TOOK ([^\r\n]*)[\r\n]} { lc_fail "a program of the session before was given what was typed at the login: $expect_out(1,string) ($what)" }
+        -ex $never        { lc_fail "login said '$never' ($what)" }
         -ex $pat          { }
         -re {EXTINCTION:} { lc_extinction_fail "extinction at the login ($what)" }
         timeout           { lc_fail "the login did not say '$pat' ($what)" }
@@ -57,6 +59,13 @@ foreach attempt {first second third} {
     lc_raw_send "not-the-passphrase\r" "a wrong passphrase, $attempt attempt"
     login_says "login incorrect" "$attempt attempt"
 }
+# Nothing of a passphrase is echoed: login says it when an arrow went into one.
+login_says "Thylacine login: " "an arrow"
+lc_raw_send "michael\r" "a name, then an arrow"
+login_says "password: " "an arrow"
+lc_raw_send "not-the-\033\[Dpassphrase\r" "a wrong passphrase with an arrow in it"
+login_says "login incorrect" "an arrow" "no such line"
+login_says "login: an arrow key, a function key or Alt was pressed in what you typed" "an arrow" "no such line"
 lc_login michael correct-horse-battery-staple-v1
 leavers "after-drop" 0
 

@@ -25,6 +25,7 @@
 
 use libhalcyon::instrument::Profile;
 use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::ops::Range;
 
@@ -789,7 +790,7 @@ pub struct RectSpec {
 /// What a run wears, by its `chrome`: the ground under inline code (the island's cell; none under
 /// Instrument), the pill around an object (the letters' box and a hairline). It is the run's to say,
 /// not a rect of the block: a screen can hold an object for every cell.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Chrome {
     code: Option<u32>,
     code_pad: i32,
@@ -854,6 +855,18 @@ pub struct LaidImage {
     pub y: i32,
 }
 
+/// Where one laid line of a source row lies, or the picture that the row is
+/// shown as: from the row's column `col` on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Piece {
+    pub item: usize,
+    pub row: usize,
+    pub col: usize,
+    pub y: i32,
+    pub h: i32,
+    pub picture: bool,
+}
+
 /// Which of a block's rows a layout keeps, in pixels from the block's top. Every row is laid and counts
 /// for the height; one that is not kept is let go as soon as it has been. So a frame needs memory for the
 /// rows it shows, however long the block is.
@@ -861,20 +874,33 @@ pub struct LaidImage {
 pub enum View {
     /// What shows from the first to before the second.
     Rows(i32, i32),
-    /// The same, for a caller that guesses what will show. No image is
-    /// resampled for a guess: with one in these rows it vouches for none.
-    Likely(i32, i32),
-    /// A guess too: the last so many, of a block whose height is not known
-    /// before the end.
-    Last(i32),
+    /// Every line, and no picture, which can be taller than any view: a block
+    /// that shows one vouches for none of its rows (`LaidBlock::keeps`).
+    Text,
 }
 
 impl View {
     pub const ALL: View = View::Rows(i32::MIN, i32::MAX);
     /// For the height alone.
     pub const NONE: View = View::Rows(i32::MIN, i32::MIN);
+
+    /// Whether what paints from `y` to before `end` shows in the rows kept.
+    fn shows(self, y: i32, end: i32) -> bool {
+        match self {
+            View::Rows(top, bottom) => y < bottom && end > top,
+            View::Text => true,
+        }
+    }
+
+    fn ends_below_its_top(self, end: i32) -> bool {
+        match self {
+            View::Rows(top, _) => end > top,
+            View::Text => true,
+        }
+    }
 }
 
+#[derive(Default)]
 pub struct LaidBlock {
     /// The whole block's, whatever was kept of it.
     pub height: i32,
@@ -882,6 +908,10 @@ pub struct LaidBlock {
     pub kept: (i32, i32),
     /// Where the source row asked for lies, kept or not: y and height (`laid_line_for`).
     pub row: Option<(i32, i32)>,
+    /// The first line or picture that ends below the view's top, kept or not. An exit badge is neither.
+    pub first: Option<Piece>,
+    /// The pictures that show, and the one that the row asked for is shown as.
+    pub pictures: Vec<Piece>,
     pub lines: Vec<LaidLine>,
     /// All but what its runs wear, which is theirs to say (`worn`).
     pub rects: Vec<RectSpec>,
@@ -1065,13 +1095,7 @@ struct LineBuilder<'a> {
     sheet: &'a Sheet,
     width: i32,
     lines: Vec<LaidLine>,
-    /// Under `View::Last`: how many of the first lines have been seen to have
-    /// left the last rows, and how many of them are empty since.
-    left: usize,
-    emptied: usize,
     rects: Vec<RectSpec>,
-    /// How many rects and images are held when they are next looked through.
-    look_at: usize,
     /// The flow's y in 1/64 px (`FLOW_SCALE`). Whole under the per-line
     /// flow, where every box is an integer; fractional under the
     /// Instrument flow, rounded to a row (`ypx`) wherever a pixel is read.
@@ -1119,6 +1143,8 @@ struct LineBuilder<'a> {
     /// The source row asked for, and where it lies so far: top and end.
     row: Option<(usize, usize)>,
     row_at: Option<(i32, i32)>,
+    first: Option<Piece>,
+    pictures: Vec<Piece>,
     /// How far a line's ink can lie outside its box, px.
     reach: i32,
     /// The tile's right edge. A line that does not wrap may go on past it, and of what begins there
@@ -1152,19 +1178,13 @@ struct Placed<'a> {
     y: i32,
 }
 
-/// So many of a list have left the last rows before the list is made shorter.
-const LEFT_LEAST: usize = 32;
-
 impl<'a> LineBuilder<'a> {
     fn new(sheet: &'a Sheet, width: i32, view: View, row: Option<(usize, usize)>) -> LineBuilder<'a> {
         LineBuilder {
             sheet,
             width,
             lines: Vec::new(),
-            left: 0,
-            emptied: 0,
             rects: Vec::new(),
-            look_at: LEFT_LEAST,
             y_q: 0,
             segs: Vec::new(),
             glyphs: Vec::new(),
@@ -1184,6 +1204,8 @@ impl<'a> LineBuilder<'a> {
             view,
             row,
             row_at: None,
+            first: None,
+            pictures: Vec::new(),
             // A heading's content box is under twice its size, the others' too.
             reach: 2 * sheet
                 .hdr_px
@@ -1198,43 +1220,42 @@ impl<'a> LineBuilder<'a> {
         }
     }
 
-    /// The rows kept, as far as the flow has come.
-    fn kept(&self) -> (i32, i32) {
-        match self.view {
-            View::Rows(top, end) | View::Likely(top, end) => (top, end),
-            View::Last(px) => (self.y().saturating_sub(px), i32::MAX),
-        }
-    }
-
-    /// Whether what paints from `y` to before `end` shows in the rows kept.
     fn shows(&self, y: i32, end: i32) -> bool {
-        let (top, bottom) = self.kept();
-        y < bottom && end > top
+        self.view.shows(y, end)
     }
 
     fn line_shows(&self, y: i32, h: i32) -> bool {
         self.shows(y.saturating_sub(self.reach), (y + h).saturating_add(self.reach))
     }
 
-    fn line_stays(&self, l: &LaidLine) -> bool {
-        self.row == Some((l.src_item, l.src_row)) || self.line_shows(l.y, l.h)
-    }
-
     fn rect(&mut self, r: RectSpec) {
         if r.x < self.edge && self.shows(r.y, r.y.saturating_add(r.h as i32)) {
             self.rects.push(r);
-            self.look();
         }
     }
 
-    /// Keep the line under construction, or let it go. Under `View::Last` what
-    /// was kept leaves as the flow goes on.
-    fn line(&mut self, y: i32, h: i32, baseline: i32, ink: (i32, i32)) {
-        let (item, row) = self.src;
-        if self.row.is_some_and(|(i, r)| i == item && (r == usize::MAX || r == row)) {
+    /// A line or a picture of the row being laid has its place.
+    fn place(&mut self, y: i32, h: i32, picture: bool) {
+        let ((item, row), end) = (self.src, y.saturating_add(h));
+        let asked = self.row.is_some_and(|(i, r)| i == item && (r == usize::MAX || r == row));
+        if asked {
             let top = self.row_at.map_or(y, |at| at.0);
-            self.row_at = Some((top, y + h));
+            self.row_at = Some((top, end));
         }
+        let col = self.segs.first().map_or(0, |s| s.src_col as usize);
+        let at = Piece { item, row, col, y, h, picture };
+        if item != usize::MAX && self.first.is_none() && self.view.ends_below_its_top(end) {
+            self.first = Some(at);
+        }
+        if picture && (asked || self.shows(y, end)) {
+            self.pictures.push(at);
+        }
+    }
+
+    /// Keep the line under construction, or let it go.
+    fn line(&mut self, y: i32, h: i32, baseline: i32, ink: (i32, i32)) {
+        self.place(y, h, false);
+        let (item, row) = self.src;
         if self.row == Some(self.src) || self.line_shows(y, h) {
             let (segs, glyphs) = (self.segs.to_vec(), self.glyphs.to_vec());
             self.lines.push(LaidLine { y, h, baseline, ink, segs, glyphs, cut: self.cut, src_item: item, src_row: row });
@@ -1242,52 +1263,6 @@ impl<'a> LineBuilder<'a> {
         self.segs.clear();
         self.glyphs.clear();
         self.cut = Cut::default();
-        if matches!(self.view, View::Last(_)) {
-            self.leave();
-        }
-    }
-
-    /// The lines that have left the last rows since give their runs back at
-    /// once, and the lists their room when half of them has left. The lines come
-    /// from the top down but for a table's cells, which wait for the row's end.
-    fn leave(&mut self) {
-        while let Some(l) = self.lines.get(self.left) {
-            if self.line_shows(l.y, l.h) {
-                break;
-            }
-            if !self.line_stays(l) {
-                let l = &mut self.lines[self.left];
-                (l.segs, l.glyphs) = (Vec::new(), Vec::new());
-                self.emptied += 1;
-            }
-            self.left += 1;
-        }
-        if self.emptied >= LEFT_LEAST.max(self.lines.len() / 2) {
-            self.let_go();
-        }
-    }
-
-    /// The rects and the images that have left go when as much again has come.
-    fn look(&mut self) {
-        if matches!(self.view, View::Last(_)) && self.rects.len() + self.images.len() >= self.look_at {
-            self.let_go();
-        }
-    }
-
-    fn let_go(&mut self) {
-        let mut lines = core::mem::take(&mut self.lines);
-        lines.retain(|l| self.line_stays(l));
-        self.left = lines.iter().take_while(|l| !self.line_shows(l.y, l.h)).count();
-        self.emptied = 0;
-        let mut rects = core::mem::take(&mut self.rects);
-        rects.retain(|r| self.shows(r.y, r.y.saturating_add(r.h as i32)));
-        (self.lines, self.rects) = (lines, rects);
-        if matches!(self.view, View::Last(_)) {
-            let mut images = core::mem::take(&mut self.images);
-            images.retain(|p| self.shows(p.y, p.y.saturating_add(p.to.1 as i32)));
-            self.images = images;
-        }
-        self.look_at = 2 * (self.rects.len() + self.images.len()) + LEFT_LEAST;
     }
 
     /// The flow's current row.
@@ -1850,6 +1825,174 @@ enum Framed {
     Aside(u32),
 }
 
+/// A flow is laid block by block. What one block leaves to the next: the
+/// margin that waits, what the last item was, the box that goes on, and how far
+/// below its pixel row the flow stands. The default is the top of a flow.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Edge {
+    frac: i32,
+    bottom: Option<i32>,
+    role: Option<Role>,
+    raw: bool,
+    /// The herald's deck may go on: whether its first line is still to come.
+    deck: Option<bool>,
+    open: Option<Open>,
+    table: Option<Rc<Columns>>,
+}
+
+/// A box that lies across an edge.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Open {
+    Island,
+    Pre(u32),
+    Aside(u32),
+}
+
+/// What a block has to know of the rows behind it, to close its boxes or to
+/// leave them open. The default: nothing goes on.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Lead {
+    raw: bool,
+    frame: Option<Framed>,
+    deck: bool,
+    table: Option<Rc<Columns>>,
+}
+
+/// The columns of a table, all of whose parts share them: what the widest cell
+/// of each takes, and whether the table has a header row.
+#[derive(Clone, PartialEq, Debug)]
+struct Columns {
+    src: u32,
+    headed: bool,
+    widths: Vec<i32>,
+}
+
+impl Columns {
+    /// Those of the rows of `t`.
+    fn of(t: &crate::transcript::TableModel, b: &Block, sheet: &Sheet, gs: &mut GlyphSource) -> Columns {
+        let ncols = t.rows.iter().map(|r| r.len()).max().unwrap_or(0).max(t.cols.len());
+        let mut widths = alloc::vec![0i32; ncols];
+        for row in t.rows.iter() {
+            for (w, cell) in widths.iter_mut().zip(row.iter()) {
+                *w = (*w).max(cell_width(cell, b, sheet, gs));
+            }
+        }
+        Columns { src: t.src, headed: t.hdr, widths }
+    }
+
+    /// With those of another part of the same table.
+    fn join(&mut self, part: Option<&Columns>) {
+        let Some(part) = part.filter(|p| p.src == self.src) else {
+            return;
+        };
+        self.headed |= part.headed;
+        if self.widths.len() < part.widths.len() {
+            self.widths.resize(part.widths.len(), 0);
+        }
+        for (w, &p) in self.widths.iter_mut().zip(&part.widths) {
+            *w = p.max(*w);
+        }
+    }
+
+    /// A headerless table whose spec is (l, r) pairs is the two-column LIST of
+    /// COMPOSITION 3 (the loaded-systems list): each pair is a name/value group;
+    /// the groups share the width equally with `kv_col_gap` between them, the
+    /// name at a group's left edge and the value right-aligned at its right. A
+    /// row longer than the `cols` spec has cells no group owns; such a table
+    /// lays as a plain one, every column at or right of the inset (r2 B-F8:
+    /// the extra cells laid at x = 0).
+    fn kv_list(&self, cols: &[u8]) -> bool {
+        !self.headed
+            && self.widths.len() == cols.len()
+            && cols.len() >= 2
+            && cols.len().is_multiple_of(2)
+            && cols.iter().enumerate().all(|(i, &c)| c == if i % 2 == 0 { b'l' } else { b'r' })
+    }
+}
+
+/// What a table's cell takes at its style.
+fn cell_width(cell: &[TCell], b: &Block, sheet: &Sheet, gs: &mut GlyphSource) -> i32 {
+    runs_of(cell)
+        .map(|(s, e, sid)| {
+            let st = b.styles[sid as usize];
+            let face = face_for(&st, true, sheet);
+            let px = span_px(face, &st, sheet.body_px, sheet);
+            run_width_fx(gs, face, px, hdr_track_em(sheet, st.hdr), cell[s..e].iter().map(|c| c.ch))
+                .div_euclid(GlyphSource::PEN_SCALE)
+        })
+        .sum()
+}
+
+impl Lead {
+    /// For `b`: of the rows that come next, each with its block, up to the
+    /// first badge. Of several empty ones the first is enough.
+    pub fn of<'b>(b: &Block, next: impl IntoIterator<Item = (&'b Block, &'b Item)>, sheet: &Sheet, gs: &mut GlyphSource,
+        media: Option<&crate::inlinecache::InlineCache>) -> Lead {
+        let last = b.items.last();
+        let mut first: Option<(&Block, &Item)> = None;
+        // The rows between two parts of a `pre` or an `aside` are of it.
+        let mut frame = None;
+        for (b, item) in next {
+            first.get_or_insert((b, item));
+            if !blank_line(item) {
+                frame = frame_of(item);
+                break;
+            }
+        }
+        let Some((b, item)) = first else {
+            return Lead::default();
+        };
+        let plain = frame_of(item).is_none() && media.and_then(|m| m.resolve(b, item)).is_none();
+        let class = |l: &crate::transcript::Line| if l.class == LineClass::Inherit { b.class() } else { l.class };
+        match item {
+            Item::Line(l) if plain => Lead {
+                raw: class(l) == LineClass::Raw,
+                frame,
+                deck: class(l) == LineClass::Doc && deck_line(b, l),
+                table: None,
+            },
+            // The rows on the live screen count for the columns above it. Where
+            // a block's caps have cut a table, the columns are handed on only
+            // downwards: a row never lays more than the last block again.
+            Item::Table(t) if matches!(last, Some(Item::Table(l)) if l.src == t.src) => {
+                let live = b.id == u64::MAX;
+                let columns = if live { Columns::of(t, b, sheet, gs) } else { Columns { src: t.src, headed: false, widths: Vec::new() } };
+                Lead { table: Some(Rc::new(columns)), ..Lead::default() }
+            }
+            _ => Lead { frame, ..Lead::default() },
+        }
+    }
+
+    /// The rows of `b` before its first badge.
+    pub fn rows(b: &Block) -> impl Iterator<Item = (&Block, &Item)> {
+        let n = b.badges.first().map_or(b.items.len(), |&(at, _)| at);
+        b.items[..n].iter().map(move |it| (b, it))
+    }
+
+    /// The box at the end of the block goes on behind it.
+    #[cfg(test)]
+    pub(crate) fn in_a_box(&self) -> bool {
+        self.frame.is_some()
+    }
+
+    /// The rows of all of `next`, each with the badge that stands under it.
+    #[cfg(test)]
+    pub(crate) fn rows_behind<'b>(next: impl IntoIterator<Item = (&'b Block, Option<i64>)>) -> Vec<(&'b Block, &'b Item)> {
+        let mut rows = Vec::new();
+        for (b, badge) in next {
+            rows.extend(Lead::rows(b));
+            if badge.is_some() || !b.badges.is_empty() {
+                break;
+            }
+        }
+        rows
+    }
+}
+
+pub fn blank_line(item: &Item) -> bool {
+    matches!(item, Item::Line(l) if l.episode == 0 && l.cells.is_empty())
+}
+
 fn frame_of(item: &Item) -> Option<Framed> {
     match item {
         Item::Pre(lines) => lines.first().map(|l| l.episode).filter(|&e| e != 0).map(Framed::Pre),
@@ -1858,10 +2001,23 @@ fn frame_of(item: &Item) -> Option<Framed> {
     }
 }
 
+/// A dim line: under a title it is the herald's deck.
+fn deck_line(b: &Block, line: &crate::transcript::Line) -> bool {
+    !line.cells.is_empty()
+        && line.cells.iter().all(|c| {
+            b.styles
+                .get(c.style as usize)
+                .map(|s| s.em == EM_DIM && s.hdr == 0)
+                .unwrap_or(false)
+        })
+}
+
 /// Each item's frame and role, in order. A deck line does not know here
 /// whether it is the last of its run: that is the next item's to say.
 struct Shapes<'a> {
     b: &'a Block,
+    media: Option<&'a crate::inlinecache::InlineCache>,
+    lead: &'a Lead,
     class: LineClass,
     fractional: bool,
     at: usize,
@@ -1876,31 +2032,42 @@ struct Shapes<'a> {
 }
 
 impl<'a> Shapes<'a> {
-    fn of(b: &'a Block, fractional: bool) -> Shapes<'a> {
-        Shapes {
+    fn of(b: &'a Block, fractional: bool, from: &Edge, lead: &'a Lead,
+        media: Option<&'a crate::inlinecache::InlineCache>) -> Shapes<'a> {
+        let mut shapes = Shapes {
             b,
+            media,
+            lead,
             class: b.class(),
             fractional,
             at: 0,
             gap: None,
-            deck_open: false,
-            deck_first: true,
-            raw_open: false,
-        }
+            deck_open: from.deck.is_some(),
+            deck_first: from.deck.unwrap_or(true),
+            raw_open: from.raw,
+        };
+        shapes.gap = match from.open {
+            Some(Open::Pre(e)) => shapes.gap(0, Framed::Pre(e)),
+            Some(Open::Aside(e)) => shapes.gap(0, Framed::Aside(e)),
+            _ => None,
+        };
+        shapes
+    }
+
+    /// The empty lines from item `from` on, when a part of `f` follows them,
+    /// here or in the next block.
+    fn gap(&self, from: usize, f: Framed) -> Option<(usize, Framed)> {
+        let rest = &self.b.items[from..];
+        let empty = rest.iter().take_while(|it| blank_line(it)).count();
+        let behind = rest.get(empty).map_or(self.lead.frame, frame_of);
+        (empty > 0 && behind == Some(f)).then_some((from + empty, f))
     }
 
     fn frame(&mut self, i: usize, item: &Item) -> Option<Framed> {
         let Some(f) = frame_of(item) else {
             return self.gap.filter(|g| i < g.0).map(|g| g.1);
         };
-        let rest = &self.b.items[i + 1..];
-        let empty = rest
-            .iter()
-            .take_while(|it| matches!(it, Item::Line(l) if l.episode == 0 && l.cells.is_empty()))
-            .count();
-        if empty > 0 && rest.get(empty).and_then(frame_of) == Some(f) {
-            self.gap = Some((i + 1 + empty, f));
-        }
+        self.gap = self.gap(i + 1, f).or(self.gap);
         Some(f)
     }
 
@@ -1910,6 +2077,9 @@ impl<'a> Shapes<'a> {
             Item::Rule => return Role::Rule,
             Item::Pre(_) => return Role::Pre,
             Item::Image { .. } => return Role::Image,
+            // A picture stands for its caption: no deck and no island goes on
+            // through it, whatever the caption is.
+            Item::Line(_) if self.media.and_then(|m| m.resolve(self.b, item)).is_some() => return Role::Image,
             Item::Line(line) => line,
         };
         match framed {
@@ -1937,13 +2107,11 @@ impl<'a> Shapes<'a> {
             LineClass::Raw => Role::Raw,
             _ if line.cells.is_empty() => Role::Empty,
             _ => {
-                let style = |c: &TCell| self.b.styles.get(c.style as usize);
-                let hdr = style(&line.cells[0]).map(|s| s.hdr).unwrap_or(0);
+                let first = self.b.styles.get(line.cells[0].style as usize);
+                let hdr = first.map(|s| s.hdr).unwrap_or(0);
                 if hdr != 0 {
                     Role::Hdr(hdr_level(hdr), hdr_is_title(hdr))
-                } else if self.deck_open
-                    && line.cells.iter().all(|c| style(c).is_some_and(|s| s.em == EM_DIM && s.hdr == 0))
-                {
+                } else if self.deck_open && deck_line(self.b, line) {
                     Role::Deck(self.deck_first, false)
                 } else {
                     Role::Prose
@@ -1960,6 +2128,11 @@ impl Iterator for Shapes<'_> {
         let i = self.at;
         let item = self.b.items.get(i)?;
         self.at += 1;
+        // Behind a badge the flow begins anew.
+        if self.b.badges.iter().any(|&(at, _)| at == i) {
+            self.deck_open = false;
+            self.raw_open = false;
+        }
         let framed = self.frame(i, item);
         let role = self.role(item, framed);
         match role {
@@ -2005,8 +2178,8 @@ fn lay_inline_image<'a>(lb: &mut LineBuilder<'a>, left: i32, right: i32, cached:
         if lb.shows(y, y.saturating_add(dh)) {
             let to = (dw as u32, dh as u32);
             lb.images.push(Placed { cached, argb, from, to, x: left + (avail - dw) / 2, y });
-            lb.look();
         }
+        lb.place(y, dh, true);
         lb.advance(dh);
     }
 }
@@ -2015,8 +2188,7 @@ fn lay_inline_image<'a>(lb: &mut LineBuilder<'a>, left: i32, right: i32, cached:
 /// placement of a cached image at the same size, the same rows of it, shares
 /// the first one's raster. One that there is no memory for leaves its place
 /// empty.
-fn resample(lb: &mut LineBuilder<'_>) -> (Vec<Blob>, Vec<LaidImage>) {
-    let (top, end) = lb.kept();
+fn resample(lb: &mut LineBuilder<'_>, (top, end): (i32, i32)) -> (Vec<Blob>, Vec<LaidImage>) {
     let (mut blobs, mut images) = (Vec::new(), Vec::new());
     let mut keys = Vec::new();
     for p in core::mem::take(&mut lb.images) {
@@ -2050,48 +2222,99 @@ pub fn layout_block(b: &Block, width: i32, sheet: &Sheet, gs: &mut GlyphSource) 
     layout_block_media(b, width, sheet, gs, None)
 }
 
-/// The whole block, `media` the images it may show.
-pub fn layout_block_media(b: &Block, width: i32, sheet: &Sheet, gs: &mut GlyphSource,
-    media: Option<&crate::inlinecache::InlineCache>) -> LaidBlock {
-    layout_block_in(b, width, sheet, gs, media, View::ALL, None)
-}
-
-/// Lay a frozen (or the open) block at `width`. Pure in its inputs modulo
+/// Lay a frozen (or the open) block at `width`, all of it and by itself, `media`
+/// the images it may show. Pure in its inputs modulo
 /// the glyph cache (rasterize-on-miss mutates `gs`; the RESULT is width-
 /// and content-deterministic either way -- the property the reflow E2E
-/// pins). `view` says which rows of it stay. `row` is a source row (`LaidLine`'s item and row) whose place is
-/// wanted, and which stays whole wherever it is; of a whole `pre` (row MAX, one unit in a selection) the place alone.
-pub fn layout_block_in<'a>(b: &'a Block, width: i32, sheet: &'a Sheet, gs: &mut GlyphSource,
+/// pins).
+pub fn layout_block_media(b: &Block, width: i32, sheet: &Sheet, gs: &mut GlyphSource,
+    media: Option<&crate::inlinecache::InlineCache>) -> LaidBlock {
+    lay(b, width, sheet, gs, media, &Edge::default(), &Lead::default(), b.failed(), View::ALL, None).0
+}
+
+/// The same of what `view` and `row` say (`lay`).
+#[cfg(test)]
+pub(crate) fn layout_view<'a>(b: &'a Block, width: i32, sheet: &'a Sheet, gs: &mut GlyphSource,
     media: Option<&'a crate::inlinecache::InlineCache>, view: View, row: Option<(usize, usize)>) -> LaidBlock {
+    lay(b, width, sheet, gs, media, &Edge::default(), &Lead::default(), b.failed(), view, row).0
+}
+
+/// Lay blocks that follow each other as ONE flow (`lay`), the last to its end.
+#[cfg(test)]
+pub(crate) fn layout_flow(blocks: &[&Block], width: i32, sheet: &Sheet, gs: &mut GlyphSource,
+    media: Option<&crate::inlinecache::InlineCache>) -> Vec<LaidBlock> {
+    let mut edge = Edge::default();
+    let mut parts = Vec::with_capacity(blocks.len());
+    for (i, b) in blocks.iter().enumerate() {
+        let next = blocks[i + 1..].iter().filter(|_| b.failed().is_none());
+        let lead = Lead::of(b, Lead::rows_behind(next.map(|n| (*n, n.failed()))), sheet, gs, media);
+        let (laid, to) = lay(b, width, sheet, gs, media, &edge, &lead, b.failed(), View::ALL, None);
+        parts.push(laid);
+        edge = to;
+    }
+    parts
+}
+
+/// Lay one block of a flow: `from` is what the block before it left, `lead`
+/// what comes behind it, `badge` the exit that stands under its last row.
+/// Between the last item of one block and the first of the next stands what
+/// would stand there inside a block (a margin, a paragraph's nothing), and an
+/// island, a frame or a table goes on across the edge, without its padding
+/// there. So a row that leaves the live screen for the history keeps its place.
+/// The block is laid in its own coordinates; the next begins where it ends.
+///
+/// `view` says which rows of it stay; the height and what it leaves to the next
+/// block are the same for each. `row` is a source row (`LaidLine`'s item and
+/// row) whose place is wanted, and which stays whole wherever it is; of a whole
+/// `pre` (row MAX, one unit in a selection) the place alone.
+#[allow(clippy::too_many_arguments)]
+pub fn lay<'a>(b: &'a Block, width: i32, sheet: &'a Sheet, gs: &mut GlyphSource,
+    media: Option<&'a crate::inlinecache::InlineCache>, from: &Edge, lead: &'a Lead, badge: Option<i64>,
+    view: View, row: Option<(usize, usize)>) -> (LaidBlock, Edge) {
+    lay_again(b, width, sheet, gs, media, from, lead, badge, None, view, row)
+}
+
+/// `lay`, for a block that has been laid: `was` says how many items it had, and
+/// what it left behind it. A table that was its last item keeps the columns it
+/// had then, though a wider row has landed in it since.
+#[allow(clippy::too_many_arguments)]
+pub fn lay_again<'a>(b: &'a Block, width: i32, sheet: &'a Sheet, gs: &mut GlyphSource,
+    media: Option<&'a crate::inlinecache::InlineCache>, from: &Edge, lead: &'a Lead, badge: Option<i64>,
+    was: Option<(usize, &Edge)>, view: View, row: Option<(usize, usize)>) -> (LaidBlock, Edge) {
+    if b.items.is_empty() && b.badges.is_empty() && badge.is_none() && (from.open.is_none() || *lead != Lead::default()) {
+        return (LaidBlock::default(), from.clone());
+    }
     // The glyph source follows the sheet in force here, at the entry the
     // owners and every test share (r2 A-F2: forty Instrument painter tests
     // ran unkerned against a sheet that said `kerning`); the memo is
     // size-free, so the switch costs a compare.
     gs.set_kerning(sheet.kerning);
     let mut lb = LineBuilder::new(sheet, width.max(2 * sheet.pad_x + sheet.ipx(MIN_CONTENT_W)), view, row);
+    lb.y_q = from.frac;
     let fractional = sheet.flow == Flow::Fractional;
-    let mut shapes = Shapes::of(b, fractional).peekable();
+    let mut shapes = Shapes::of(b, fractional, from, lead, media).peekable();
     let raw_margin = sheet.ipx(sheet.rhythm.raw);
     // CSS margin collapsing: the gap before an element is the larger of the
     // previous element's bottom margin and its own top; the first element's
     // top margin is dropped (the first-child reset) unless it is the herald,
     // whose own top margin is the sanctioned override (COMPOSITION 3).
-    let mut prev_bottom: Option<i32> = None;
+    let mut prev_bottom: Option<i32> = from.bottom;
     // The previous item's role: under Instrument two consecutive prose
     // lines are one paragraph (no gap between them), and a prompt line runs
-    // straight into what follows it in the same block (the live tail
-    // straddles zones; the frozen prompt and output blocks meet at the
-    // same 0, `block_gap_between`), so the two never disagree by a margin.
-    let mut prev_role: Option<Role> = None;
+    // straight into what follows it.
+    let mut prev_role: Option<Role> = from.role;
     // A run of raw lines is ONE island: its chrome rects span the run. The
     // island's top, in the flow's 1/64 px.
-    let mut island_top: Option<i32> = None;
+    let mut island_top: Option<i32> = (from.open == Some(Open::Island)).then_some(from.frac);
     // An island's box: its ground and, when it has one, its leading rule --
     // the terminal view for raw output, the code block for a `pre` (7.3 /
     // 7.6 under Instrument; the one `.hal-out` island under legacy). The
     // code block keeps the measure cap; the terminal view runs the width.
-    let close_island = |lb: &mut LineBuilder<'_>, top_q: i32, pre: bool| {
-        lb.advance(if pre { sheet.pre_pad_y } else { sheet.raw_pad_y });
+    // At a block's edge (`ends` false) it gets its ground so far and no padding.
+    let close_island = |lb: &mut LineBuilder<'_>, top_q: i32, pre: bool, ends: bool| {
+        if ends {
+            lb.advance(if pre { sheet.pre_pad_y } else { sheet.raw_pad_y });
+        }
         let top = ypx(top_q);
         let h = (lb.y() - top).max(0) as u32;
         if h > 0 {
@@ -2122,19 +2345,25 @@ pub fn layout_block_in<'a>(b: &'a Block, width: i32, sheet: &'a Sheet, gs: &mut 
     };
     // An aside's frame (HALCYON-VISUAL 8.4): its bottom padding, then a
     // hairline on each of its four sides in the `rule` ink, and no ground. It
-    // caps at the measure, as a `pre` does.
-    let close_aside = |lb: &mut LineBuilder<'_>, top_q: i32| {
-        lb.advance(sheet.pre_pad_y + sheet.hairline);
+    // caps at the measure, as a `pre` does. A side that lies at a block's edge
+    // (`begins`, `ends`) is not drawn: the frame goes on in the next block.
+    let close_aside = |lb: &mut LineBuilder<'_>, top_q: i32, begins: bool, ends: bool| {
+        if ends {
+            lb.advance(sheet.pre_pad_y + sheet.hairline);
+        }
         let top = ypx(top_q);
         let h = (lb.y() - top).max(0);
         let w = (lb.right_with(sheet.measure_cap) - sheet.pad_x).max(0);
         let t = sheet.hairline.min(h).min(w);
         for (x, y, rw, rh) in [
-            (sheet.pad_x, top, w, t),
-            (sheet.pad_x, top + h - t, w, t),
+            (sheet.pad_x, top, w, if begins { t } else { 0 }),
+            (sheet.pad_x, top + h - t, w, if ends { t } else { 0 }),
             (sheet.pad_x, top, t, h),
             (sheet.pad_x + w - t, top, t, h),
         ] {
+            if rh == 0 {
+                continue;
+            }
             lb.rect(RectSpec {
                 hairline: true,
                 x,
@@ -2147,17 +2376,78 @@ pub fn layout_block_in<'a>(b: &'a Block, width: i32, sheet: &'a Sheet, gs: &mut 
     };
     let (pre_top_margin, pre_bottom_margin) = Role::Pre.margins(sheet);
     // The open aside frame, and a `pre` island kept open for the next part of
-    // its block: the episode, and the top in the flow's 1/64 px.
-    let mut aside_open: Option<(u32, i32)> = None;
-    let mut pre_open: Option<(u32, i32)> = None;
+    // its block: the episode, and the top in the flow's 1/64 px (of an aside
+    // also whether it begins there).
+    let mut aside_open: Option<(u32, i32, bool)> = match from.open {
+        Some(Open::Aside(e)) => Some((e, from.frac, false)),
+        _ => None,
+    };
+    let mut pre_open: Option<(u32, i32)> = match from.open {
+        Some(Open::Pre(e)) => Some((e, from.frac)),
+        _ => None,
+    };
+    let mut badges = b.badges.iter().peekable();
+    // The columns of the last table laid, and what the last item was.
+    let mut table: Option<Rc<Columns>> = None;
+    let mut last: Option<Role> = None;
+    // What is open ends here, or goes on in the next block (`$on`): the lower
+    // margin and the role that then stand behind the block's last item.
+    macro_rules! close {
+        ($on:expr) => {{
+            let on: &Lead = $on;
+            let mut behind = (prev_bottom, prev_role);
+            if let Some((e, t, begins)) = aside_open.take() {
+                let goes_on = on.frame == Some(Framed::Aside(e));
+                close_aside(&mut lb, t, begins, !goes_on);
+                if goes_on {
+                    aside_open = Some((e, lb.y_q, false));
+                } else {
+                    behind = (Some(pre_bottom_margin), Some(Role::Pre));
+                }
+            }
+            if let Some((e, t)) = pre_open.take() {
+                let goes_on = on.frame == Some(Framed::Pre(e));
+                close_island(&mut lb, t, true, !goes_on);
+                if goes_on {
+                    pre_open = Some((e, lb.y_q));
+                }
+            }
+            if let Some(t) = island_top.take() {
+                close_island(&mut lb, t, false, !on.raw);
+                if on.raw {
+                    island_top = Some(lb.y_q);
+                } else {
+                    behind.0 = Some(raw_margin);
+                }
+            }
+            behind
+        }};
+    }
+    // The exit badge: only a FAILED command earns ink (section 4's exit badge;
+    // success is silence). It ends what was open, and the next command stands
+    // apart from it.
+    macro_rules! exit_badge {
+        ($code:expr) => {
+            let _ = close!(&Lead::default());
+            lb.src = (usize::MAX, usize::MAX);
+            lb.start_item(NO_CAP);
+            lay_exit_badge(&mut lb, $code, sheet, gs);
+            prev_bottom = Some(sheet.block_gap);
+            prev_role = None;
+        };
+    }
     for (item_idx, item) in b.items.iter().enumerate() {
+        while let Some(&(_, code)) = badges.next_if(|&&(at, _)| at == item_idx) {
+            exit_badge!(code);
+        }
         let Some((framed, role)) = shapes.next() else { break };
         let after = shapes.peek().copied();
+        last = Some(role);
         lb.src = (item_idx, usize::MAX);
-        if let Some((e, t)) = aside_open {
+        if let Some((e, t, begins)) = aside_open {
             if framed != Some(Framed::Aside(e)) {
                 aside_open = None;
-                close_aside(&mut lb, t);
+                close_aside(&mut lb, t, begins, true);
                 prev_bottom = Some(pre_bottom_margin);
                 prev_role = Some(Role::Pre);
             }
@@ -2165,7 +2455,7 @@ pub fn layout_block_in<'a>(b: &'a Block, width: i32, sheet: &'a Sheet, gs: &mut 
         if let Some((e, t)) = pre_open {
             if framed != Some(Framed::Pre(e)) {
                 pre_open = None;
-                close_island(&mut lb, t, true);
+                close_island(&mut lb, t, true, true);
             }
         }
         // An empty line between two parts of a `pre`: an empty row of it.
@@ -2180,10 +2470,9 @@ pub fn layout_block_in<'a>(b: &'a Block, width: i32, sheet: &'a Sheet, gs: &mut 
             lb.line_pre = false;
             continue;
         }
-        let raster = media.and_then(|m| m.resolve(b, item));
+        let raster = media.filter(|_| role == Role::Image).and_then(|m| m.resolve(b, item));
         let role = match role {
-            _ if raster.is_some() => Role::Image,
-            Role::Deck(first, _) => Role::Deck(first, !matches!(after, Some((_, Role::Deck(..))))),
+            Role::Deck(first, _) => Role::Deck(first, !after.map_or(lead.deck, |(_, r)| matches!(r, Role::Deck(..)))),
             role => role,
         };
         let (top, bottom) = role.margins(sheet);
@@ -2193,7 +2482,7 @@ pub fn layout_block_in<'a>(b: &'a Block, width: i32, sheet: &'a Sheet, gs: &mut 
             || matches!((framed, pre_open), (Some(Framed::Pre(e)), Some((o, _))) if e == o);
         if !joins_island {
             if let Some(t) = island_top.take() {
-                close_island(&mut lb, t, false);
+                close_island(&mut lb, t, false, true);
                 prev_bottom = Some(raw_margin);
             }
             // Entering an aside opens its frame: the margins of a `pre`, then
@@ -2207,7 +2496,7 @@ pub fn layout_block_in<'a>(b: &'a Block, width: i32, sheet: &'a Sheet, gs: &mut 
                     Some(pb) => pb.max(pre_top_margin),
                 };
                 lb.advance(gap);
-                aside_open = Some((e, lb.y_q));
+                aside_open = Some((e, lb.y_q, true));
                 lb.advance(sheet.hairline + sheet.pre_pad_y);
                 prev_bottom = None;
                 prev_role = None;
@@ -2299,7 +2588,19 @@ pub fn layout_block_in<'a>(b: &'a Block, width: i32, sheet: &'a Sheet, gs: &mut 
                 lb.break_line(gs);
             }
             Item::Table(t) => {
-                lay_table(&mut lb, t, b, sheet, gs);
+                let had = was.filter(|w| w.0 == item_idx + 1).and_then(|w| w.1.table.clone());
+                let columns = had.filter(|c| c.src == t.src).unwrap_or_else(|| {
+                    let mut columns = Columns::of(t, b, sheet, gs);
+                    if item_idx == 0 && b.badges.first().is_none_or(|&(at, _)| at > 0) {
+                        columns.join(from.table.as_deref());
+                    }
+                    if item_idx + 1 == b.items.len() {
+                        columns.join(lead.table.as_deref());
+                    }
+                    Rc::new(columns)
+                });
+                lay_table(&mut lb, t, b, &columns, sheet, gs);
+                table = Some(columns);
             }
             Item::Rule => {
                 lb.rect(RectSpec {
@@ -2361,10 +2662,10 @@ pub fn layout_block_in<'a>(b: &'a Block, width: i32, sheet: &'a Sheet, gs: &mut 
                 // The next part of this block, past the blank rows a tile
                 // split it at, lays in the same island.
                 match framed {
-                    Some(Framed::Pre(e)) if after.is_some_and(|a| a.0 == framed) => {
+                    Some(Framed::Pre(e)) if after.map_or(lead.frame, |a| a.0) == framed => {
                         pre_open = Some((e, top_q));
                     }
-                    _ => close_island(&mut lb, top_q, true),
+                    _ => close_island(&mut lb, top_q, true, true),
                 }
             }
             Item::Image { w, h, argb } => {
@@ -2377,45 +2678,68 @@ pub fn layout_block_in<'a>(b: &'a Block, width: i32, sheet: &'a Sheet, gs: &mut 
         }
         prev_role = Some(role);
     }
-    if let Some((_, t)) = aside_open.take() {
-        close_aside(&mut lb, t);
+    // The block ends here. What goes on in the next one stays open across the
+    // edge; a failed command's badge comes under everything.
+    let ended = badge.is_some() || badges.peek().is_some();
+    for code in badges.map(|&(_, code)| code).chain(badge) {
+        exit_badge!(code);
     }
-    if let Some((_, t)) = pre_open.take() {
-        close_island(&mut lb, t, true);
-    }
-    if let Some(t) = island_top.take() {
-        close_island(&mut lb, t, false);
-    }
-    lb.start_item(NO_CAP);
-    lb.src = (usize::MAX, usize::MAX);
-    // The exit badge: only a FAILED command earns ink (section 4's exit
-    // badge; success is silence).
-    if let Some(code) = b.exit {
-        if code != 0 {
-            lay_exit_badge(&mut lb, code, sheet, gs);
-        }
-    }
-    lb.let_go();
-    let mut kept = lb.kept();
-    let (blobs, images) = match view {
-        View::Rows(..) => resample(&mut lb),
-        _ => {
-            if lb.images.iter().any(|p| lb.shows(p.y, p.y.saturating_add(p.to.1 as i32))) {
-                kept = (0, 0);
+    (prev_bottom, prev_role) = close!(lead);
+    // A table that the edge cuts is one table.
+    if let (Some(Item::Table(t)), Some(columns), false) = (b.items.last(), &table, ended) {
+        if lead.table.as_ref().is_some_and(|l| l.src == t.src) {
+            prev_bottom = None;
+            if columns.kv_list(&t.cols) {
+                lb.advance(sheet.ipx(TABLE_ROW_GAP));
             }
-            (Vec::new(), Vec::new())
         }
+    }
+    if ended {
+        last = None;
+    }
+    let nothing = b.items.is_empty() && !ended;
+    let to = Edge {
+        frac: lb.y_q - lb.y().saturating_mul(FLOW_SCALE),
+        bottom: prev_bottom,
+        role: prev_role,
+        raw: last == Some(Role::Raw) || (nothing && from.raw),
+        deck: match last {
+            Some(Role::Hdr(_, true)) => Some(true),
+            Some(Role::Deck(..)) => Some(false),
+            _ => from.deck.filter(|_| nothing),
+        },
+        open: match (aside_open, pre_open, island_top) {
+            (Some((e, _, _)), _, _) => Some(Open::Aside(e)),
+            (_, Some((e, _)), _) => Some(Open::Pre(e)),
+            (_, _, Some(_)) => Some(Open::Island),
+            _ => None,
+        },
+        table: match last {
+            Some(Role::Table) => table,
+            _ => from.table.clone().filter(|_| nothing),
+        },
     };
-    LaidBlock {
+    let (blobs, images, kept) = match view {
+        View::Rows(top, end) => {
+            let (blobs, images) = resample(&mut lb, (top, end));
+            (blobs, images, (top, end))
+        }
+        View::Text if lb.images.is_empty() => (Vec::new(), Vec::new(), (i32::MIN, i32::MAX)),
+        View::Text => (Vec::new(), Vec::new(), (0, 0)),
+    };
+    let laid = LaidBlock {
         height: lb.y(),
         kept,
         row: lb.row_at.map(|(top, end)| (top, end - top)),
+        first: lb.first,
+        pictures: lb.pictures,
         lines: lb.lines,
         rects: lb.rects,
         chrome: Chrome::new(sheet, gs),
         blobs,
         images,
-    }
+    };
+    (laid, to)
 }
 
 /// The vertical gap between two consecutive blocks of a transcript: a prompt
@@ -2431,59 +2755,21 @@ pub fn block_gap_between(prev: BlockKind, next: BlockKind, sheet: &Sheet) -> i32
     }
 }
 
-/// A headerless table whose spec is (l, r) pairs is the two-column LIST of
-/// COMPOSITION 3 (the loaded-systems list): each pair is a name/value group;
-/// the groups share the width equally with `kv_col_gap` between them, the
-/// name at a group's left edge and the value right-aligned at its right.
-fn is_kv_list(t: &crate::transcript::TableModel) -> bool {
-    !t.hdr
-        && t.cols.len() >= 2
-        && t.cols.len().is_multiple_of(2)
-        && t.cols
-            .iter()
-            .enumerate()
-            .all(|(i, &c)| c == if i % 2 == 0 { b'l' } else { b'r' })
-}
-
+#[allow(clippy::too_many_arguments)]
 fn lay_table(
     lb: &mut LineBuilder,
     t: &crate::transcript::TableModel,
     b: &Block,
+    columns: &Columns,
     sheet: &Sheet,
     gs: &mut GlyphSource,
 ) {
-    // A cell's natural width at its style.
-    let cell_w = |gs: &mut GlyphSource, cell: &[TCell]| -> i32 {
-        runs_of(cell)
-            .map(|(s, e, sid)| {
-                let st = b.styles[sid as usize];
-                let face = face_for(&st, true, sheet);
-                let px = span_px(face, &st, sheet.body_px, sheet);
-                run_width_fx(gs, face, px, hdr_track_em(sheet, st.hdr), cell[s..e].iter().map(|c| c.ch))
-                    .div_euclid(GlyphSource::PEN_SCALE)
-            })
-            .sum()
-    };
-    let ncols = t
-        .rows
-        .iter()
-        .map(|r| r.len())
-        .max()
-        .unwrap_or(0)
-        .max(t.cols.len());
+    let mut col_w = columns.widths.clone();
+    let ncols = col_w.len();
     if ncols == 0 {
         return;
     }
-    let mut col_w = alloc::vec![0i32; ncols];
-    for row in t.rows.iter() {
-        for (w, cell) in col_w.iter_mut().zip(row.iter()) {
-            *w = (*w).max(cell_w(gs, cell));
-        }
-    }
-    // A row longer than the `cols` spec has cells no group owns; such a
-    // table lays as a plain one, every column at or right of the inset
-    // (r2 B-F8: the extra cells laid at x = 0).
-    let kv = is_kv_list(t) && ncols == t.cols.len();
+    let kv = columns.kv_list(&t.cols);
     // Column x origins (a kv-list spreads its groups over the width).
     let mut col_x = alloc::vec![0i32; ncols];
     let mut x = sheet.pad_x;
@@ -2517,8 +2803,8 @@ fn lay_table(
             // A cell wider than its column (a kv-list value past its group)
             // starts at the column, never left of it.
             let x0 = match align {
-                b'r' => (col_x[ci] + col_w[ci] - cell_w(gs, cell)).max(col_x[ci]),
-                b'c' => (col_x[ci] + (col_w[ci] - cell_w(gs, cell)) / 2).max(col_x[ci]),
+                b'r' => (col_x[ci] + col_w[ci] - cell_width(cell, b, sheet, gs)).max(col_x[ci]),
+                b'c' => (col_x[ci] + (col_w[ci] - cell_width(cell, b, sheet, gs)) / 2).max(col_x[ci]),
                 _ => col_x[ci],
             };
             lb.pen_x = x0;
@@ -2667,20 +2953,13 @@ pub fn layout_pending(
     // The pending line IS the prompt under the cursor (the console flow), so
     // it takes the prompt class -- never the raw mono of an un-annotated
     // foreign block.
-    let b = Block {
-        id: u64::MAX,
-        kind: BlockKind::Prompt,
-        continuation: false,
-        exit: None,
-        cmd: None,
-        items: alloc::vec![Item::Line(crate::transcript::Line::plain(
-            cells.to_vec()
-        ))],
-        styles: styles.to_vec(),
-        objs: Vec::new(),
-        cost: 0,
-        annotated_own: styles.iter().any(|s| s.annotated()),
-    };
+    let b = Block::passing(
+        BlockKind::Prompt,
+        alloc::vec![Item::Line(crate::transcript::Line::plain(cells.to_vec()))],
+        styles.to_vec(),
+        Vec::new(),
+        styles.iter().any(|s| s.annotated()),
+    );
     layout_block(&b, width, sheet, gs)
 }
 
@@ -2744,18 +3023,18 @@ pub fn caret_in_block(
 
 /// The visual span (block-relative y, height) of one source row -- a Line
 /// item, one row of a table, one line of a pre -- across its (possibly
-/// wrapped) laid lines. `row == usize::MAX` names the whole item (a Line's
+/// wrapped) laid lines, or of the picture it is shown as. `row == usize::MAX` names the whole item (a Line's
 /// only row; every line of a pre, the one selectable unit `select::flatten`
 /// makes of it). None when the row laid nothing.
 pub fn laid_line_for(laid: &LaidBlock, item: usize, row: usize) -> Option<(i32, i32)> {
+    let lines = laid.lines.iter().map(|l| (l.src_item, l.src_row, l.y, l.h));
+    let pictures = laid.pictures.iter().map(|p| (p.item, p.row, p.y, p.h));
     let mut y0: Option<i32> = None;
     let mut y1 = 0;
-    for l in laid.lines.iter() {
-        if l.src_item == item && (row == usize::MAX || l.src_row == row) {
-            if y0.is_none() {
-                y0 = Some(l.y);
-            }
-            y1 = l.y + l.h;
+    for (i, r, y, h) in lines.chain(pictures) {
+        if i == item && (row == usize::MAX || r == row) {
+            y0 = y0.or(Some(y));
+            y1 = y + h;
         }
     }
     y0.map(|y| (y, y1 - y))
@@ -3027,6 +3306,265 @@ pub(crate) mod tests {
         assert_eq!(s.theme.surface, t.surface, "the sheet carries the theme");
     }
 
+    /// What two blocks that follow each other are made of: `Pre` and `Row` are
+    /// one line of a fence and one row of a list, which their neighbours join.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Atom {
+        Raw(&'static str),
+        Doc(&'static str),
+        Hdr(&'static str),
+        Title(&'static str),
+        Deck(&'static str),
+        Prompt,
+        Aside(&'static str),
+        Pre(&'static str),
+        Row(&'static str, &'static str),
+        Rule,
+        Picture,
+        /// The caption of a picture that is kept, dim as a deck.
+        Shown,
+    }
+
+    fn block_of(atoms: &[Atom]) -> Block {
+        use crate::transcript::{Line, TableModel};
+        let cells = |s: &str, style: u16| s.chars().map(|ch| TCell { ch, style }).collect::<Vec<_>>();
+        let plain = Style { fg: 0x111111, bg: daylight_sheet(100).ground, attrs: 0, em: 0, obj: 0, hdr: 0 };
+        let line = |s: &str, style: u16, class: LineClass| Item::Line(Line { cells: cells(s, style), class, episode: 0 });
+        let mut items: Vec<Item> = Vec::new();
+        for a in atoms {
+            match (*a, items.last_mut()) {
+                (Atom::Pre(s), Some(Item::Pre(lines))) => lines.push(Line::framed(cells(s, 0), 7)),
+                (Atom::Pre(s), _) => items.push(Item::Pre(alloc::vec![Line::framed(cells(s, 0), 7)])),
+                (Atom::Row(k, v), Some(Item::Table(t))) => {
+                    t.rows.push(alloc::vec![cells(k, 0), cells(v, 0)]);
+                    t.starts.push(alloc::vec![0, 9]);
+                }
+                (Atom::Row(k, v), _) => items.push(Item::Table(TableModel {
+                    cols: b"lr".to_vec(),
+                    hdr: false,
+                    rows: alloc::vec![alloc::vec![cells(k, 0), cells(v, 0)]],
+                    starts: alloc::vec![alloc::vec![0, 9]],
+                    src: 5,
+                })),
+                (Atom::Raw(s), _) => items.push(line(s, 0, LineClass::Raw)),
+                (Atom::Doc(s), _) => items.push(line(s, 0, LineClass::Doc)),
+                (Atom::Hdr(s), _) => items.push(line(s, 1, LineClass::Doc)),
+                (Atom::Title(s), _) => items.push(line(s, 2, LineClass::Doc)),
+                (Atom::Deck(s), _) => items.push(line(s, 3, LineClass::Doc)),
+                (Atom::Prompt, _) => items.push(line("$ ls", 0, LineClass::Prompt)),
+                (Atom::Aside(s), _) => items.push(Item::Line(Line::framed(cells(s, 0), 8))),
+                (Atom::Rule, _) => items.push(Item::Rule),
+                (Atom::Shown, _) => items.push(line("a caption", 4, LineClass::Inherit)),
+                (Atom::Picture, _) => items.push(Item::Image { w: 2, h: 9, argb: alloc::vec![0xFF00FF00; 18] }),
+            }
+        }
+        let title = crate::transcript::HDR_TITLE | 1;
+        let styles = alloc::vec![plain, Style { hdr: 2, ..plain }, Style { hdr: title, ..plain }, Style { em: EM_DIM, ..plain }, Style { em: EM_DIM, obj: 1, ..plain }];
+        let shown = crate::transcript::Obj { ty: "inline-image".into(), refv: alloc::format!("{:032x}", 1).into() };
+        Block::passing(BlockKind::Output, items, styles, alloc::vec![shown], false)
+    }
+
+    fn both_profiles(scales: &[u16]) -> Vec<Sheet> {
+        let inst = libhalcyon::instrument::Bundle::builtin(Profile::Instrument);
+        scales.iter().flat_map(|&pct| [daylight_sheet(pct), sheet_for(&inst, pct, TEST_DISPLAY_W)]).collect()
+    }
+
+    /// The colours that the rectangles put on each row of pixels.
+    fn grounds(parts: &[LaidBlock]) -> Vec<Vec<(i32, u32, u32)>> {
+        let mut out = Vec::new();
+        for p in parts {
+            for y in 0..p.height {
+                let mut row: Vec<_> =
+                    p.rects.iter().filter(|r| y >= r.y && y < r.y + r.h as i32).map(|r| (r.x, r.w, r.color)).collect();
+                row.sort_unstable();
+                out.push(row);
+            }
+        }
+        out
+    }
+
+    /// Where the lines and the pictures of a flow's blocks stand, and how tall
+    /// the flow is.
+    fn places(parts: &[LaidBlock]) -> (Vec<(i32, i32, i32)>, i32) {
+        let mut at = 0;
+        let mut out = Vec::new();
+        for p in parts {
+            out.extend(p.lines.iter().map(|l| (at + l.y, l.h, at + l.baseline)));
+            out.extend(p.images.iter().map(|i| (at + i.y, p.image_size(i).1 as i32, -1)));
+            at += p.height;
+        }
+        out.sort_unstable();
+        (out, at)
+    }
+
+    /// Flows with every kind of item, its boxes and its breaks.
+    fn flows() -> [&'static [Atom]; 9] {
+        use Atom::*;
+        [
+            &[Raw("a"), Raw(""), Raw("b"), Prompt, Raw("c"), Raw("d"), Prompt],
+            &[Hdr("head"), Doc("one"), Doc("two"), Doc(""), Doc("three"), Raw("raw"), Raw("raw"), Doc("four")],
+            &[Doc("x"), Pre("p1"), Pre("p2"), Raw(""), Pre("p3"), Doc("y"), Pre("p4")],
+            &[Raw("r"), Aside("a1"), Aside("a2"), Raw(""), Aside("a3"), Prompt],
+            &[Doc("x"), Row("name", "value"), Row("other", "7"), Row("third", "8"), Doc("y"), Rule, Doc("z")],
+            &[Raw("r"), Picture, Raw("s"), Raw("t"), Picture, Doc("u")],
+            &[Title("book"), Deck("a deck"), Deck("and more"), Doc("one"), Deck("no deck"), Title("next"), Raw("r")],
+            &[Title("book"), Deck("a deck"), Shown, Deck("no deck"), Title("next"), Shown, Doc("one")],
+            &[Raw("r"), Shown, Raw(""), Raw("s"), Shown, Prompt, Shown, Aside("a1"), Shown, Aside("a2")],
+        ]
+    }
+
+    #[test]
+    fn the_blocks_of_a_flow_are_laid_as_one_would_be() {
+        use Atom::*;
+        let flows = flows();
+        let mut gs = GlyphSource::new_vendored(512);
+        let mut media = crate::inlinecache::InlineCache::new(1 << 16);
+        assert!(media.insert(1, 30, 20, alloc::vec![0xFF33_6699; 600]));
+        for sheet in both_profiles(&[100, 150, 175]) {
+            for (n, atoms) in flows.iter().enumerate() {
+                let whole = [layout_block_media(&block_of(atoms), 640, &sheet, &mut gs, Some(&media))];
+                let want = (places(&whole), grounds(&whole));
+                let pictures = atoms.iter().filter(|a| matches!(a, Picture | Shown)).count();
+                assert_eq!(whole[0].images.len(), pictures, "premise: they are shown");
+                // Three blocks, any of which may be empty.
+                for (i, j) in (0..=atoms.len()).flat_map(|j| (0..=j).map(move |i| (i, j))) {
+                    let blocks = [block_of(&atoms[..i]), block_of(&atoms[i..j]), block_of(&atoms[j..])];
+                    let parts = layout_flow(&[&blocks[0], &blocks[1], &blocks[2]], 640, &sheet, &mut gs, Some(&media));
+                    assert_eq!(places(&parts), want.0, "flow {n} cut at {i} and {j}: the lines");
+                    assert_eq!(grounds(&parts), want.1, "flow {n} cut at {i} and {j}: the grounds");
+                    for (p, b) in parts.iter().zip(&blocks) {
+                        assert!(p.lines.iter().all(|l| l.src_item < b.items.len()), "each block's own addresses");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The heights of a tile's history are laid with nothing kept and its frame
+    /// with what shows. A part of a flow is as high in any view, and leaves the
+    /// same to the next, and of its lines the view has those of the whole part.
+    #[test]
+    fn a_view_of_a_part_is_the_whole_part_cut_to_it() {
+        let mut gs = GlyphSource::new_vendored(512);
+        let mut media = crate::inlinecache::InlineCache::new(1 << 16);
+        assert!(media.insert(1, 30, 20, alloc::vec![0xFF33_6699; 600]));
+        let (mut some, mut edges) = (0, 0);
+        for sheet in both_profiles(&[100, 175]) {
+            for (n, atoms) in flows().iter().enumerate() {
+                for (i, j) in (0..=atoms.len()).flat_map(|j| (0..=j).map(move |i| (i, j))) {
+                    let mut blocks = [block_of(&atoms[..i]), block_of(&atoms[i..j]), block_of(&atoms[j..])];
+                    blocks[1].exit = (i % 2 == 1).then_some(7);
+                    let mut from = Edge::default();
+                    for (k, b) in blocks.iter().enumerate() {
+                        let next = blocks[k + 1..].iter().filter(|_| b.failed().is_none());
+                        let lead = Lead::of(b, Lead::rows_behind(next.map(|n| (n, n.failed()))), &sheet, &mut gs, Some(&media));
+                        let mut part = |view, row| lay(b, 200, &sheet, &mut gs, Some(&media), &from, &lead, b.failed(), view, row);
+                        let (full, to) = part(View::ALL, None);
+                        let at = alloc::format!("flow {n} cut at {i} and {j}, part {k}");
+                        let h = full.height;
+                        let views = (-20..h + 20).step_by(33).flat_map(|y| [View::Rows(y, y + 1), View::Rows(y, y + 60)]);
+                        for view in views.chain([View::NONE, View::Text]) {
+                            let (v, left) = part(view, None);
+                            assert_eq!((v.height, &left), (h, &to), "{at}, {view:?}");
+                            let (top, end) = match view {
+                                View::Rows(top, end) => (top, end),
+                                View::Text => (0, h),
+                            };
+                            let (got, want) = (seen(&v, top, end, 0), seen(&full, top, end, 0));
+                            assert_eq!(got.0, want.0, "{at}, {view:?}");
+                            assert!(view == View::Text || got.1 == want.1, "{at}, {view:?}");
+                            some += usize::from(v.lines.len() < full.lines.len() && !v.lines.is_empty());
+                        }
+                        for item in 0..b.items.len() {
+                            let (v, left) = part(View::NONE, Some((item, usize::MAX)));
+                            assert_eq!((v.height, &left), (h, &to), "{at}, item {item}");
+                            assert_eq!(v.row.is_none(), b.items[item].flat_rows() == 0, "{at}, item {item}: a row has its place");
+                        }
+                        edges += usize::from(k > 0 && from != Edge::default());
+                        from = to;
+                    }
+                }
+            }
+        }
+        assert!(some > 1000 && edges > 1000, "premise: {some} views were cut, {edges} parts go on");
+    }
+
+    /// The caps of a block may cut a table. What comes behind the cut keeps to
+    /// the columns above it, a header's rows to a headed table's.
+    #[test]
+    fn a_table_that_is_cut_hands_its_columns_down() {
+        use Atom::*;
+        let mut gs = GlyphSource::new_vendored(512);
+        for sheet in both_profiles(&[100]) {
+            for headed in [false, true] {
+                let part = |rows: &[Atom], id: u64, headed: bool| {
+                    let mut b = Block { id, ..block_of(rows) };
+                    if let Some(Item::Table(t)) = b.items.last_mut() {
+                        t.cols = Vec::from(if headed { &b"lr"[..] } else { &b"ll"[..] });
+                        t.hdr = headed;
+                    }
+                    b
+                };
+                let a = part(&[Row("a wide name", "1"), Row("b", "wide too")], 1, headed);
+                let mut b = part(&[Row("c", "2"), Row("d", "3")], 2, false);
+                if let Some(Item::Table(t)) = b.items.last_mut() {
+                    t.cols = Vec::from(if headed { &b"lr"[..] } else { &b"ll"[..] });
+                }
+                let whole = part(&[Row("a wide name", "1"), Row("b", "wide too"), Row("c", "2"), Row("d", "3")], 3, headed);
+                let ends = |parts: &[LaidBlock]| -> Vec<Vec<(i32, i32)>> {
+                    parts.iter().flat_map(|p| &p.lines).map(|l| l.segs.iter().map(|s| (s.x, s.x_end)).collect()).collect()
+                };
+                let parts = layout_flow(&[&a, &b], 640, &sheet, &mut gs, None);
+                assert_eq!(ends(&parts), ends(&[layout_block(&whole, 640, &sheet, &mut gs)]), "headed {headed}");
+            }
+        }
+    }
+
+    /// A failed command's badge stands behind its last row on the live screen
+    /// (`badges`) as it does in the history (`exit`), whatever was open there.
+    #[test]
+    fn a_badge_on_the_screen_stands_as_one_in_the_history() {
+        use Atom::*;
+        let flows: [&[Atom]; 4] = [
+            &[Raw("a"), Raw("b"), Prompt, Raw("c")],
+            &[Doc("x"), Pre("p1"), Prompt, Aside("a1"), Doc("y")],
+            &[Hdr("head"), Doc("one"), Doc(""), Doc("two"), Raw("r"), Raw("")],
+            &[Row("name", "value"), Prompt, Raw(""), Rule],
+        ];
+        let mut gs = GlyphSource::new_vendored(512);
+        for sheet in both_profiles(&[100, 175]) {
+            for (n, atoms) in flows.iter().enumerate() {
+                for (i, j) in (0..=atoms.len()).flat_map(|j| (0..=j).map(move |i| (i, j))) {
+                    let mut blocks = [block_of(&atoms[..i]), block_of(&atoms[i..j]), block_of(&atoms[j..])];
+                    blocks[0].exit = Some(7);
+                    blocks[1].exit = Some(130);
+                    let parts = layout_flow(&[&blocks[0], &blocks[1], &blocks[2]], 640, &sheet, &mut gs, None);
+                    let one = Block { badges: alloc::vec![(i, 7), (j, 130)], ..block_of(atoms) };
+                    let one = [layout_block(&one, 640, &sheet, &mut gs)];
+                    assert_eq!(places(&parts), places(&one), "flow {n}, badges at {i} and {j}: the lines");
+                    assert_eq!(grounds(&parts), grounds(&one), "flow {n}, badges at {i} and {j}: the grounds");
+                    assert_eq!(one[0].lines.iter().filter(|l| l.src_item == usize::MAX).count(), 2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_commands_badge_ends_the_flow() {
+        // The badge is the first block's last line: what was open ends above
+        // it, and the next command stands apart from it.
+        let mut gs = GlyphSource::new_vendored(512);
+        for sheet in both_profiles(&[100]) {
+            let (mut a, b) = (block_of(&[Atom::Raw("a")]), block_of(&[Atom::Raw("b")]));
+            a.exit = Some(3);
+            let parts = layout_flow(&[&a, &b], 640, &sheet, &mut gs, None);
+            let alone = |b: &Block, gs: &mut GlyphSource| layout_block(b, 640, &sheet, gs).height;
+            assert_eq!(parts[0].height, alone(&a, &mut gs));
+            let apart = sheet.block_gap.max(sheet.ipx(sheet.rhythm.raw));
+            assert_eq!(parts[1].height, apart + alone(&b, &mut gs));
+        }
+    }
+
     // The built-in is the scripture's Daylight -- the loader's floor, so a
     // change here re-themes every installation with no theme file.
     #[test]
@@ -3062,17 +3600,9 @@ pub(crate) mod tests {
         let mut argb: Vec<u32> =
             (0..nw * nh).map(|i| 0xFF00_0000 | (i & 0x00FF_FFFF)).collect();
         argb[0] = 0xFF11_2233;
-        let mk = || Block {
-            id: 7,
-            kind: BlockKind::Output,
-            continuation: false,
-            exit: None,
-            cmd: None,
-            items: alloc::vec![Item::Image { w: nw, h: nh, argb: argb.clone() }],
-            styles: Vec::new(),
-            objs: Vec::new(),
-            cost: 0,
-            annotated_own: true,
+        let mk = || {
+            let image = Item::Image { w: nw, h: nh, argb: argb.clone() };
+            Block::passing(BlockKind::Output, alloc::vec![image], Vec::new(), Vec::new(), true)
         };
         let sheet = daylight_sheet(100);
         let mut g = gs();
@@ -3125,18 +3655,8 @@ pub(crate) mod tests {
         // image that fits the content width keeps its native height -- the
         // transcript scrolls. Under the old IMAGE_MAX_H=320 this was capped.
         let tall_argb: Vec<u32> = alloc::vec![0xFF44_5566u32; 100 * 500];
-        let tall = Block {
-            id: 8,
-            kind: BlockKind::Output,
-            continuation: false,
-            exit: None,
-            cmd: None,
-            items: alloc::vec![Item::Image { w: 100, h: 500, argb: tall_argb }],
-            styles: Vec::new(),
-            objs: Vec::new(),
-            cost: 0,
-            annotated_own: true,
-        };
+        let tall = Item::Image { w: 100, h: 500, argb: tall_argb };
+        let tall = Block::passing(BlockKind::Output, alloc::vec![tall], Vec::new(), Vec::new(), true);
         let laid_t = layout_block(&tall, 600, &sheet, &mut g);
         assert_eq!(
             laid_t.image_size(&laid_t.images[0]),
@@ -4343,7 +4863,7 @@ pub(crate) mod tests {
                     let reach = 40; // more than any line's ink leaves its box here
                     let h = full.height;
                     for (top, end) in (-60..h + 60).step_by(37).flat_map(|top| [(top, top + 1), (top, top + 90), (top, top + 1200)]) {
-                        let v = layout_block_in(b, w, &sheet, &mut g, Some(&media), View::Rows(top, end), None);
+                        let v = layout_view(b, w, &sheet, &mut g, Some(&media), View::Rows(top, end), None);
                         assert_eq!(v.height, h, "{top}..{end}");
                         assert!(v.keeps(top, end));
                         assert!(!v.keeps(top - 1, end) || top <= 0 || top >= h.min(end), "no more than {top}..{end}");
@@ -4356,17 +4876,10 @@ pub(crate) mod tests {
                         let sizes: Vec<_> = v.images.iter().map(|i| v.image_size(i)).collect();
                         part_and_whole += usize::from(sizes.contains(&(40, 70)) && sizes.iter().any(|s| s.0 == 40 && s.1 < 70));
                     }
-                    for px in [0, 1, 50, h - 1, h, h + 100] {
-                        let v = layout_block_in(b, w, &sheet, &mut g, Some(&media), View::Last(px), None);
-                        assert_eq!(v.height, h);
-                        let shows_one = full.images.iter().any(|i| i.y + full.image_size(i).1 as i32 > h - px);
-                        assert_eq!(v.keeps(h - px, h), px <= 0 || h == 0 || !shows_one, "the last {px} of {h}");
-                        assert!(!(0..h).contains(&px) || !v.keeps(h - px - 1, h), "no more than the last {px} of {h}");
-                        assert_eq!(seen(&v, h - px, h, 0).0, seen(&full, h - px, h, 0).0, "lines of the last {px}");
-                        if !shows_one {
-                            assert_eq!(seen(&v, h - px, h, 0).1, seen(&full, h - px, h, 0).1);
-                        }
-                    }
+                    let v = layout_view(b, w, &sheet, &mut g, Some(&media), View::Text, None);
+                    assert_eq!((v.height, v.images.len(), v.blobs.len()), (h, 0, 0), "the text alone");
+                    assert_eq!(v.keeps(0, h), h == 0 || full.images.is_empty(), "it does not vouch for a picture");
+                    assert_eq!(seen(&v, 0, h, 0).0, seen(&full, 0, h, 0).0);
                 }
             }
         }
@@ -4459,11 +4972,13 @@ pub(crate) mod tests {
             let mut g = gs();
             for b in t.frozen_blocks() {
                 let full = layout_block_media(b, 240, &sheet, &mut g, Some(&media));
-                for (item, row) in full.lines.iter().flat_map(|l| [(l.src_item, l.src_row), (l.src_item, usize::MAX)]) {
+                let pictures = full.pictures.iter().map(|p| (p.item, p.row));
+                assert_eq!(pictures.len(), full.images.len());
+                for (item, row) in full.lines.iter().flat_map(|l| [(l.src_item, l.src_row), (l.src_item, usize::MAX)]).chain(pictures) {
                     if item == usize::MAX {
                         continue;
                     }
-                    let v = layout_block_in(b, 240, &sheet, &mut g, Some(&media), View::NONE, Some((item, row)));
+                    let v = layout_view(b, 240, &sheet, &mut g, Some(&media), View::NONE, Some((item, row)));
                     assert_eq!((v.row, v.height), (laid_line_for(&full, item, row), full.height));
                     let whole = |l: &&LaidLine| (l.src_item, l.src_row) == (item, row);
                     assert_eq!(v.lines.len(), full.lines.iter().filter(whole).count(), "that row and nothing else");
@@ -4486,14 +5001,14 @@ pub(crate) mod tests {
         let mut g = gs();
         let full = layout_block(b, 600, &s, &mut g);
         let pitch = full.height / n;
-        for view in [View::Last(700), View::Rows(9000, 9700), View::Likely(9000, 9700)] {
-            let v = layout_block_in(b, 600, &s, &mut g, None, view, None);
+        for view in [View::Rows(9000, 9700), View::Rows(full.height - 700, i32::MAX)] {
+            let v = layout_view(b, 600, &s, &mut g, None, view, None);
             assert_eq!(v.height, full.height);
             let most = (700 / pitch + 8) as usize;
             assert!((700 / pitch) as usize <= v.lines.len() && v.lines.len() <= most, "{} lines", v.lines.len());
-            assert!(v.lines.capacity() <= 4 * most + 2 * LEFT_LEAST, "room for {} lines", v.lines.capacity());
+            assert!(v.lines.capacity() <= 4 * most, "room for {} lines", v.lines.capacity());
         }
-        let v = layout_block_in(b, 600, &s, &mut g, None, View::NONE, None);
+        let v = layout_view(b, 600, &s, &mut g, None, View::NONE, None);
         assert_eq!((v.lines.capacity(), v.rects.capacity(), v.height), (0, 0, full.height), "the height alone");
     }
 
@@ -5308,8 +5823,10 @@ pub(crate) mod tests {
                     });
                     let mut g = gs();
                     let block = t.frozen_blocks().iter().find(|b| !b.items.is_empty()).expect("the lines");
+                    let end = layout_view(block, w, &sheet, &mut g, None, View::NONE, None).height;
+                    let view = View::Rows(end - h, end);
                     let (laid, took, _) =
-                        crate::short::peak(|| layout_block_in(block, w, &sheet, &mut g, None, View::Last(h), None));
+                        crate::short::peak(|| layout_view(block, w, &sheet, &mut g, None, view, None));
                     let most = laid.lines.iter().map(|l| l.segs.len()).max().unwrap_or(0);
                     assert!(most as i32 <= w / RUN_PX + 2, "{kind} of {ch:?}: {most} runs on a line");
                     let letters = laid.lines.iter().map(|l| l.glyphs.len()).max().unwrap_or(0);
@@ -5366,8 +5883,10 @@ pub(crate) mod tests {
                 let mut g = gs();
                 let block = t.frozen_blocks().iter().find(|b| !b.items.is_empty()).expect("the table");
                 assert!(block.items.iter().any(|i| matches!(i, Item::Table(t) if t.rows.len() == ROWS)), "premise: a table");
+                let end = layout_view(block, w, &sheet, &mut g, None, View::NONE, None).height;
+                let view = View::Rows(end - h, end);
                 let (laid, took, _) =
-                    crate::short::peak(|| layout_block_in(block, w, &sheet, &mut g, None, View::Last(h), None));
+                    crate::short::peak(|| layout_view(block, w, &sheet, &mut g, None, view, None));
                 let runs = laid.lines.iter().map(|l| l.segs.len()).max().unwrap_or(0) as i32;
                 let letters = laid.lines.iter().map(|l| l.glyphs.len()).max().unwrap_or(0) as i32;
                 assert!(runs <= w / RUN_PX + 2, "{runs} runs in a row of {ch:?}");

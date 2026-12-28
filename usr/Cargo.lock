@@ -85,6 +85,7 @@ name = "aurora"
 version = "0.1.0"
 dependencies = [
  "cornucopia",
+ "kaua-term",
  "libtapestry",
  "libthyla-rs",
  "vt",
@@ -197,6 +198,8 @@ dependencies = [
 name = "cardfs"
 version = "0.1.0"
 dependencies = [
+ "libdriver",
+ "libthyla-rs",
  "ninep",
  "sdhci",
 ]
@@ -736,7 +739,6 @@ dependencies = [
  "cornucopia",
  "corvus",
  "inlinewire",
- "kaua",
  "kaua-term",
  "libhalcyon",
  "libtapestry",

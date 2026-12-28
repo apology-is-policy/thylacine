@@ -15,7 +15,7 @@ locks: []
 abis: []
 design: ["docs/IDENTITY-DESIGN.md section 9.9", "docs/CORVUS-DESIGN.md"]
 created: 2026-08-02
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 ## Route to the console renderer's place channel
 
@@ -221,6 +221,11 @@ a report.
 
 **The log says when login asks.** `login: asks for a name` goes to the log (`t_putstr`, not the console) just before the username
 prompt, each time. The Mac app reads it ([[sub-founding]], [[sub-mac-app-machine]]).
+
+**A refusal names the keys that are not text.** Nothing of a passphrase is echoed, so an arrow
+key, a function key or Alt in it goes unseen, and the refusal reads as a wrong passphrase. When
+the name or the passphrase held an ESC byte, login says so under `login incorrect`; not on a
+system without an owner, where no passphrase is right.
 
 **The username prompt above it already had the ordering right.** A correct
 instance and an incorrect one, adjacent, in one function — which is how the
