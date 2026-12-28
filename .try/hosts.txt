@@ -1,0 +1,1 @@
+board-tree uart bcm2835-pm rng200 board-ram dtb-seeds direct-map first-map
