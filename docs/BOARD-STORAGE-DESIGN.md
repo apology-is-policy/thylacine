@@ -140,8 +140,8 @@ puts the same version text on both: joey is to compare an identity for each plac
 - **The server dies.** Both files are dead and so are both pools. It is not started again behind their backs: the Warden names it in the log, the machine says what
   happened, and a restart is what helps. Stratum never overwrites what it has committed, so what was synced is there afterwards. Starting it again under a
   living system is a later step, and wants the clients' side first.
-- **Memory.** After it says READY the server allocates nothing, and nothing of it is still to come: the kernel gives a program its pages when they are touched first, so it touches all of them before,
-  its code, its buffers and the stacks of both threads. Its program lies in the ramfs. So it never waits for the disk that it serves, and does not end on the day on which memory is short.
+- **Memory.** After it says READY the server allocates nothing, and nothing of it is still to come: the kernel gives a program its pages when they are touched first, so it has all of them before
+  (`memory::have_own`: its code, its buffers and its stack; the other thread is made with its whole stack). Without room for them it says so and does not start. Its program lies in the ramfs. So it never waits for the disk that it serves, and does not end on the day on which memory is short.
 
 ## 7. The controller
 

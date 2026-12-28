@@ -88,8 +88,8 @@ pub(crate) fn pts_slave_n() -> Option<u32> {
 /// If fd 0 is a pts SLAVE, open its `/dev/pts/<n>ready` fd. `None` on the
 /// console / a pipe / a file / a pts master -- the caller then polls fd 0 (the
 /// console path, unchanged). A pts slave whose ready file will not open is also
-/// `None`, and said on the diagnostic UART: fd 0 then polls as always readable,
-/// so the app's timeout never lapses and a lone Escape waits for the next key.
+/// `None`, and said on the diagnostic UART: fd 0 is polled then, which answers for
+/// the pts too.
 pub fn pts_ready_fd() -> Option<ReadyFd> {
     let n = pts_slave_n()?;
     let rpath = alloc::format!("/dev/pts/{}ready", n);

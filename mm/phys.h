@@ -134,6 +134,46 @@ struct page *alloc_user_pages_for(struct MemoryAccount *sponsor, unsigned order,
 // asked: where one is set, on `sponsor` or above it, there is nothing to have.
 struct page *alloc_user_pages_spare(struct MemoryAccount *sponsor, unsigned order, unsigned flags);
 
+// Single pages for a caller that must have all of them or none: `n` are asked of the
+// sponsor's limits and of the pool in one step, and then taken one by one. Refused, nobody
+// was charged, not even while the pool reclaimed (but for a moment, when others took the room
+// between the look and the charge). A page taken is
+// the sponsor's like any other, and free_pages returns its charge; what was paid for and is
+// not taken goes back by user_pages_unpay. `flags` as alloc_pages'. NULL: the machine has no
+// page, and that one stays paid for.
+// The caller holds no lock: between two steps of the reclaim the CPU is offered. 0, -T_E_NOMEM,
+// or -T_E_IO for a thread that is to die.
+int user_pages_pay(struct MemoryAccount *sponsor, u32 n, bool exempt);
+void user_pages_unpay(struct MemoryAccount *sponsor, u32 n);
+struct page *alloc_user_page_paid(struct MemoryAccount *sponsor, unsigned flags);
+
+// Such pages, zeroed, on their way into an address space (burrow_commit). One thread's: it
+// lies on that thread's stack and is handed to whoever takes a page for it. `own` is a page
+// that the space pays for, one that it did not map before, a node of a map or a table. The
+// copy of a page that a fork shares is not: the space's count has the shared one already.
+struct user_stock {
+    struct page *head;      // linked by page->next
+    u32          pages;     // on the list
+    u32          charged;   // charged to the space for pages that are not in it yet
+};
+
+static inline struct page *user_stock_take(struct user_stock *s, bool own) {
+    struct page *pg = s->head;
+    if (!pg || (own && s->charged == 0)) return NULL;
+    s->head = pg->next;
+    pg->next = NULL;
+    s->pages--;
+    if (own) s->charged--;
+    return pg;
+}
+
+static inline void user_stock_put(struct user_stock *s, struct page *pg, bool own) {
+    pg->next = s->head;
+    s->head = pg;
+    s->pages++;
+    if (own) s->charged++;
+}
+
 // Kernel data that a user pays for: `bytes` rounded up to 2^n pages of the pool, on
 // `sponsor`. The first for a caller that may hold a spinlock: NULL where a limit is set, as
 // above. The second asks the limits, and its caller holds no lock that account_admit's may
@@ -156,8 +196,9 @@ void capacity_uncharge(u32 npages);
 // The reclaim step under pressure (B-1a' audit F8): when a NON-exempt
 // allocation would take the pool past its bound, alloc_user_pages calls the
 // registered functions, in the order they were added, with the pages still
-// missing, and retries the charge if they freed any; it gives up (NULL) when
-// nothing was reclaimable. The Image cache adds image_cache_reclaim at init,
+// missing, until one has freed some, and retries the charge; it gives up (NULL) when
+// nothing was reclaimable. A function may free less than was asked for, and is asked
+// again before the next one is. The Image cache adds image_cache_reclaim at init,
 // then the Larder larder_reclaim. Runs in
 // the allocating context, under whatever that holds (as->lock for a fault):
 // the function must take no lock an allocator's caller can hold,

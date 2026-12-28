@@ -480,7 +480,7 @@ void test_power_no_session_starts(void) {
             : sys_spawn_with_perms_for_proc(me, "hello", 5, NULL, 0u, CAP_NONE, SPAWN_PERM_SESSION_HANGUP);
         struct Proc *child = pid[i] > 0 ? proc_find_by_pid(pid[i]) : NULL;
         bool dead = false;
-        for (u64 end = timer_now_ns() + 5000000000ull; child && !dead && timer_now_ns() < end; ) {
+        for (struct test_limit end = test_limit(TEST_YIELD_BUDGET_NS); child && !dead && test_limit_left(&end); ) {
             irq_state_t s = proc_table_lock_acquire();
             dead = child->state == PROC_STATE_ZOMBIE;
             said[i] = dead && same(child->exit_msg, "fail-session");
@@ -513,7 +513,7 @@ void test_power_home_is_marked(void) {
         CAP_NONE, SPAWN_PERM_MAY_POST_SERVICE, true, USER, USER, NULL, 0u, NULL);
     struct Proc *child = pid > 0 ? proc_find_by_pid(pid) : NULL;
     bool ended_itself = false, marked = false, user = false;
-    for (u64 end = timer_now_ns() + 5000000000ull; child && !ended_itself && timer_now_ns() < end; ) {
+    for (struct test_limit end = test_limit(TEST_YIELD_BUDGET_NS); child && !ended_itself && test_limit_left(&end); ) {
         irq_state_t s = proc_table_lock_acquire();
         ended_itself = child->state == PROC_STATE_ZOMBIE;
         marked = child->proc_flags & PROC_FLAG_HOME_SERVER;

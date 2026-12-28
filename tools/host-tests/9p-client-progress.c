@@ -73,6 +73,7 @@ int p9_client_reader_pump_ready(struct p9_client *c) {
 }
 /* The console's half: the line about a frame that nobody waits for. */
 static bool say_ownerless(u32 tag, u32 type, u64 orphans) { (void)tag; (void)type; (void)orphans; return true; }
+static bool say_share_kept(u64 share_id) { (void)share_id; return true; }
 /* ACTUAL_CLIENT */
 #include "private_client_fixture.h"
 int main(void) {

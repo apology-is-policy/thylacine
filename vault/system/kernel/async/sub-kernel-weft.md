@@ -17,7 +17,7 @@ design:
   - "docs/NET-THROUGHPUT.md"
   - "docs/reference/125-weft.md"
 created: 2026-08-02
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 ## Purpose
 
@@ -49,6 +49,25 @@ Three calls, and none of them hands a shared object to anyone:
   share's registration pin (`weft_share_release_owner`, from
   `proc_exit_last_out`) after the handle close has quiesced its devices, since
   a pin can be a DMA Burrow's last reference ([[sub-kernel-death]]).
+- **Give back** — a share whose asker died before the server's answer came. The 9P client
+  reads its identifier from the late Rweft and a closer calls
+  `weft_share_give_back(id, server_stripes)`: the claim of a map, with nothing mapped. The
+  sharer's charge ends with it where its own mapping has gone
+  (`proc_page_refund_space`). Until 2026-12-27 nobody took such a share back before its
+  server ended, and 64 of them left none for a window or a flow. Witnesses:
+  `weft.share_given_back`, `p9_closer.late_share_goes_back`,
+  `9p_client.late_weft_share_to_sink`.
+- **A sharer that unmaps first** — it may unmap the block while the share is on offer, and the
+  claimed pin is then what its charge hangs on (`Burrow.payer_unmapped`). A claim that is
+  refused drops the pin by `weft_pin_drop`, which refunds the space that paid; once a guest has
+  the block mapped, `weft_sharer_settle` does (`burrow_shared_charged`), for from then on the
+  guest is counted for it, also when the sharer is its own guest (`burrow_share_into` keeps the
+  mark that a mapping of the payer's would clear). So no binding's pin and no reaper's drop ever
+  carries a charge. What a registration held goes the same way (`share_let_go`): the space
+  that paid is found by its number, for the owner may have left it by an exec.
+  Until 2026-12-27 those drops told nobody, and the sharer paid for the block to its own end.
+  Witnesses: `weft.sharer_unmaps_first`, `weft.owner_left_the_space`,
+  `devsrv.seat_import_gates`.
 - **Import** (Lictor's seat import, 2026-09-22) — a trusted broker claims an
   identifier only if its registrant's stripes match the peer the broker's accepted
   connection names. The seat-import syscall checks the seat service and its
@@ -256,6 +275,28 @@ see [[seam-f-notif-unwired]].
 A close that comes after its Proc has left its address space, from one of the last drops
 of a dying Proc ([[sub-kernel-death]]), unmaps nothing: the mapping went with the space
 (`weft_binding_clunk_unmap`). The reaper reads the same NULL as "teardown owns it".
+
+### What is unmapped without the program's asking goes in pieces too
+
+A framebuffer or a GPU buffer may have 16,384 leaves. A detach by the program takes them out
+`SCHED_LOOP_STRIDE` a hold of the space's lock ([[sub-kernel-burrow]]); since 2026-12-27 (S29-660) so does what
+Weft unmaps by itself: the fid's close, the two undos of a map (`weft_map_claimed`: no binding, or a sibling's map on
+the same fd came first) and the reaper. The first three are `burrow_unmap_made`: the leaves in pieces, then the
+mapping in one hold, and in each hold it is looked at again whether this buffer's whole mapping is still there. The
+thread may be one that is to die: it goes on to the end.
+
+The reaper takes a mapping with the registry's lock held, so it lets the leaves go before that
+(`weft_reap_leaves_ahead`): a sweep first collects the long ones that are due, with a pin on each space, lets the
+registry go, and has their leaves out by `burrow_made_leaves_ahead`. A close may end the binding meanwhile. So nothing
+of the binding is read again, the buffer's address is compared and not followed, and copies of the space are held
+off, for by then the client's own memory may be there. A space that a death path walks is left alone from
+that hold on. The batch that follows decides everything anew, and finds the last piece and what the client has
+touched since. The reaper is a thread of the kernel's, which gives the CPU away between two pieces only as in the
+body of a call (`sched_body_begin`, S29-670).
+
+Witness: `weft.what_it_unmaps_goes_in_pieces`, 600 pages: closed, lost to a sibling's map, reaped, refilled; a client
+that puts memory of its own there between two pieces keeps it with every leaf; and a space quiesced between two
+pieces keeps the rest.
 
 ### The orphan reaper
 
@@ -561,3 +602,29 @@ graphical programs rely on it: libtapestry, SDL, Mesa and Lictor open the map fi
 the call asks nobody for the write right. Of a confined Proc it asks for both rights (`-T_E_ACCES`),
 because to such a Proc a file is no more than its rights ([[dec-2026-12-22-b4-same-file-again]]). Witness, both ways:
 `9p_srvconn_transport.weft_map_of_a_confined`.
+
+## A mapped region needs no memory at the touch (2026-12-27, S29-650)
+
+`weft_map_claimed` puts the whole region's last-level entries in before it binds anything
+([[sub-kernel-burrow]], `burrow_fill`). The client used to pay for the page tables at its first touch, and a
+compositor's client whose account was full ended there, inside its own drawing code, though the map had
+answered well. Now the map answers `-T_E_NOMEM`. The order is share into the space, hand the mapping its claim
+(`vma_retain_in`), fill, bind. So a refused fill takes the mapping out with its claim, and the caller drops the
+registration's pin and the claim kept for the binding; the share is used up, as with every other refusal after the claim.
+It does not look for the mapping any more after such a refusal (S29-662): the address is free from then on, and the same buffer there is one
+that a sibling thread was given in the meantime (`weft.refused_map_leaves_a_siblings`).
+
+A thread that is killed between two pieces of the leaves takes the mapping out as well (S29-654). A space that a child shares
+(`RFPROC|RFMEM`) lives on, and a mapping that no binding names is found by no close and by no reaper: the sharer's pages
+would be held, and counted against the client, until that space ends.
+
+A refused fill leaves `shared_out` set on the sharer's Burrow, as a share that has ended does: the mark is never cleared. What it
+decides is only when the sharer's charge is given back, at its detach and not at its last claim's drop (S29-653).
+
+A ring's mapping outlives its file on purpose (`weft_binding_clunk_unmap` refuses `WEFT_BIND_RING`), and its
+tables stay with it until the client detaches it or ends.
+
+Witness: `weft.map_comes_with_its_leaves`, over a compositor's window, a GPU buffer and a flow's ring: with every
+shortfall of page tables the map is refused, neither side pays, and nothing is bound; with exactly enough, every
+page can be written at once. `weft.map_killed_between_the_leaves` kills the caller after the first 256 of 600 pages: nothing is
+bound, mapped or paid for.

@@ -21,6 +21,7 @@
 //   tty_read.refused_when_nothing_stops ignored, masked, orphaned: EIO and no note
 //   tty_read.caught                     a handler: EINTR; its own notes: the note and EIO
 //   tty_read.asks_its_own_session       masters, other sessions, readiness requests: free
+//   tty_read.nonblocking_open_file      O_NONBLOCK of the open file: EAGAIN, no wait
 //   tty_read.loom                       one request cannot ask twice
 //   tty_read.short_of_memory            a long read goes on with less; a message's cannot
 
@@ -896,6 +897,33 @@ static const char *tt_readiness_from_behind(struct tt *f) {
     TT(f->r.rc == 4 && f->r.buf[0] == POLLIN && f->r.p->job_stop_req == 0, "and stops nobody");
     TT(tt_seen(&f->held) == 3, "and takes nothing");
     return NULL;
+}
+// O_NONBLOCK is kept with the open file, and the caller's own offset says nothing: the
+// kernel tells the server, for a reader of the session and for one of another.
+static const char *tt_file_that_never_waits(struct tt *f, bool other) {
+    spoor_flag_set(f->slave, CNONBLOCK);
+    TT(tt_job(f, true) && tt_foreground(f, f->r.p), "the job");
+    if (other) f->r.p->sid = (u32)f->r.p->pid;
+    TT(tt_start(f), "the reader");
+    TT_SOON(tt_returned(&f->r), "a read of an empty line comes back");
+    TT(f->r.rc == -T_E_AGAIN, "with EAGAIN");
+    TT(tt_seen(&f->asks) == 1 && tt_seen(&f->plain) == 0 && tt_seen(&f->arms) == 0, "after one question that does not wait");
+    return NULL;
+}
+static const char *tt_file_front(struct tt *f)  { return tt_file_that_never_waits(f, false); }
+static const char *tt_file_other(struct tt *f)  { return tt_file_that_never_waits(f, true); }
+static const char *tt_file_has_a_line(struct tt *f) {
+    spoor_flag_set(f->slave, CNONBLOCK);
+    tt_type(f, "ls\n");
+    TT(tt_job(f, true) && tt_foreground(f, f->r.p) && tt_start(f), "the reader's set-up");
+    TT_SOON(tt_returned(&f->r), "a line that is there");
+    TT(tt_got(f, "ls\n"), "is read by it like any other");
+    return NULL;
+}
+void test_tty_read_nonblocking_open_file(void) {
+    TT_CASE(tt_file_front);
+    TT_CASE(tt_file_other);
+    TT_CASE(tt_file_has_a_line);
 }
 void test_tty_read_asks_its_own_session(void) {
     TT_CASE(tt_who);

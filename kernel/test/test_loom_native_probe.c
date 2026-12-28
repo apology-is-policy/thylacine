@@ -210,15 +210,15 @@ static void np_run(const char *path, const char *label, int want, u64 want_rings
 
     // The retirer is its own thread, and connections and the registry go with
     // their last holders: wait on the monotonic counts, never on a guess.
-    u64 deadline = timer_now_ns() + 5000000000ull;
+    struct test_limit deadline = test_limit(TEST_YIELD_BUDGET_NS);
     while (loom_private_retired() - gone0 < loom_private_created() - made0 &&
-           timer_now_ns() < deadline)
+           test_limit_left(&deadline))
         sched();
     bool made_registry = root != NULL;
     if (root) spoor_clunk(root);
     root = NULL;
     while ((srvconn_total_freed() - freed0 < srvconn_total_created() - conns0 ||
-            (made_registry && srv_registry_total_destroyed() == regs0)) && timer_now_ns() < deadline)
+            (made_registry && srv_registry_total_destroyed() == regs0)) && test_limit_left(&deadline))
         sched();
     u64 made = loom_private_created() - made0, gone = loom_private_retired() - gone0;
     u64 conns = srvconn_total_created() - conns0, freed = srvconn_total_freed() - freed0;

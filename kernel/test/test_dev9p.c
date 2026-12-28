@@ -60,13 +60,23 @@ static struct p9_loopback g_loopback;
 // Sized to the fixture's negotiated msize (8192): a 9P endpoint's recv/resp
 // buffers must hold a full msize frame (the task-#44 big-file Rread is the
 // first reply that actually needs it -- the "hello"-era 4096 was under-msize).
-static u8 g_recv_buf[8192];
-static u8 g_loopback_resp[8192];
+#define DEV9P_FRAME 8192u
+static u8 *fx_recv_buf(void) {
+    static void *slot;
+    return test_fixture(&slot, DEV9P_FRAME);
+}
+static u8 *fx_loopback_resp(void) {
+    static void *slot;
+    return test_fixture(&slot, DEV9P_FRAME);
+}
 // The FIFO for a server whose answers wait unread: a death abandons an op with its
 // reply unread and flushes it, and the single-slot loopback refuses that Tflush
 // (no real transport does) and so latches the session dead.
-static struct p9_mq_loopback g_mq;
-static bool                  g_on_mq;
+static struct p9_mq_loopback *fx_mq(void) {
+    static void *slot;
+    return test_fixture(&slot, sizeof(struct p9_mq_loopback));
+}
+static bool g_on_mq;
 
 // A-2a: capture the Tsetattr fields dev9p_wstat_native put on the wire so a
 // test can assert the T_WSTAT_* -> P9_SETATTR_* mask + values reached it.
@@ -967,15 +977,15 @@ static struct Spoor *open_client_and_root(bool fifo) {
     g_on_mq = fifo;
     struct p9_transport_ops ops;
     if (fifo) {
-        if (p9_mq_loopback_init(&g_mq, dev9p_fifo_responder, NULL) != 0) return NULL;
-        ops = p9_mq_loopback_ops_for(&g_mq);
+        if (p9_mq_loopback_init(fx_mq(), dev9p_fifo_responder, NULL) != 0) return NULL;
+        ops = p9_mq_loopback_ops_for(fx_mq());
     } else {
-        if (p9_loopback_init(&g_loopback, g_loopback_resp, sizeof(g_loopback_resp),
+        if (p9_loopback_init(&g_loopback, fx_loopback_resp(), DEV9P_FRAME,
                                 dev9p_responder, NULL) != 0) return NULL;
         ops = p9_loopback_ops_for(&g_loopback);
     }
     if (p9_client_init(fx_client(), /*root_fid=*/0, 8192, ops,
-                          g_recv_buf, sizeof(g_recv_buf)) != 0) return NULL;
+                          fx_recv_buf(), DEV9P_FRAME) != 0) return NULL;
     const u8 uname[] = {'r','o','o','t'};
     const u8 aname[] = {'/'};
     if (p9_client_handshake(fx_client(), uname, sizeof(uname),
@@ -991,7 +1001,7 @@ static struct Spoor *make_open_client_and_root(void) {
 static void teardown(struct Spoor *root) {
     spoor_clunk(root);
     p9_client_destroy(fx_client());
-    if (g_on_mq) p9_mq_loopback_destroy(&g_mq);
+    if (g_on_mq) p9_mq_loopback_destroy(fx_mq());
     else         p9_loopback_destroy(&g_loopback);
     g_on_mq = false;
 }
@@ -1193,13 +1203,13 @@ static int dev9p_io_error_responder(void *ctx, const u8 *req, size_t req_len,
 // A failed write may have landed, so it drops what the Larder said of the file.
 void test_dev9p_write_failure_drops_larder(void) {
     g_io_error_ecode = 0;
-    TEST_ASSERT(p9_loopback_init(&g_loopback, g_loopback_resp,
-                                  sizeof(g_loopback_resp),
+    TEST_ASSERT(p9_loopback_init(&g_loopback, fx_loopback_resp(),
+                                  DEV9P_FRAME,
                                   dev9p_io_error_responder, NULL) == 0,
                  "loopback init (error responder)");
     TEST_ASSERT(p9_client_init(fx_client(), /*root_fid=*/0, 8192,
                                 p9_loopback_ops_for(&g_loopback),
-                                g_recv_buf, sizeof(g_recv_buf)) == 0,
+                                fx_recv_buf(), DEV9P_FRAME) == 0,
                  "client init");
     const u8 uname[] = {'r','o','o','t'};
     const u8 aname[] = {'/'};
@@ -1240,13 +1250,13 @@ void test_dev9p_write_failure_drops_larder(void) {
 
 void test_dev9p_write_read_propagate_errno(void) {
     g_io_error_ecode = 0;
-    TEST_ASSERT(p9_loopback_init(&g_loopback, g_loopback_resp,
-                                  sizeof(g_loopback_resp),
+    TEST_ASSERT(p9_loopback_init(&g_loopback, fx_loopback_resp(),
+                                  DEV9P_FRAME,
                                   dev9p_io_error_responder, NULL) == 0,
                  "loopback init (error responder)");
     TEST_ASSERT(p9_client_init(fx_client(), /*root_fid=*/0, 8192,
                                 p9_loopback_ops_for(&g_loopback),
-                                g_recv_buf, sizeof(g_recv_buf)) == 0,
+                                fx_recv_buf(), DEV9P_FRAME) == 0,
                  "client init");
     const u8 uname[] = {'r','o','o','t'};
     const u8 aname[] = {'/'};
@@ -2315,17 +2325,23 @@ static struct p9_client *fx_client_b(void) {
 }
 
 static struct p9_loopback g_loopback_b;
-static u8 g_recv_buf_b[8192];
-static u8 g_loopback_resp_b[8192];
+static u8 *fx_recv_buf_b(void) {
+    static void *slot;
+    return test_fixture(&slot, DEV9P_FRAME);
+}
+static u8 *fx_loopback_resp_b(void) {
+    static void *slot;
+    return test_fixture(&slot, DEV9P_FRAME);
+}
 
 static struct Spoor *open_session_b(void) {
     // A red test returned before its close: its session is still up.
     if (fx_client_b()->magic == P9_CLIENT_MAGIC) p9_client_destroy(fx_client_b());
     if (g_loopback_b.magic == P9_LOOPBACK_MAGIC) p9_loopback_destroy(&g_loopback_b);
-    if (p9_loopback_init(&g_loopback_b, g_loopback_resp_b, sizeof(g_loopback_resp_b),
+    if (p9_loopback_init(&g_loopback_b, fx_loopback_resp_b(), DEV9P_FRAME,
                          dev9p_responder, NULL) != 0) return NULL;
     if (p9_client_init(fx_client_b(), /*root_fid=*/0, 8192, p9_loopback_ops_for(&g_loopback_b),
-                       g_recv_buf_b, sizeof(g_recv_buf_b)) != 0) return NULL;
+                       fx_recv_buf_b(), DEV9P_FRAME) != 0) return NULL;
     const u8 uname[] = {'r','o','o','t'};
     const u8 aname[] = {'/'};
     if (p9_client_handshake(fx_client_b(), uname, sizeof(uname), aname, sizeof(aname), 0) != 0)
@@ -2572,8 +2588,14 @@ static struct p9_client *fx_np_client(void) {
     return test_fixture(&fx_np_client_slot, sizeof(struct p9_client));
 }
 
-static struct p9_mq_loopback g_np_mq;
-static u8                    g_np_recv_buf[8192];
+static struct p9_mq_loopback *fx_np_mq(void) {
+    static void *slot;
+    return test_fixture(&slot, sizeof(struct p9_mq_loopback));
+}
+static u8 *fx_np_recv_buf(void) {
+    static void *slot;
+    return test_fixture(&slot, DEV9P_FRAME);
+}
 
 // The scripted server. The file's readiness is `g_np_level`, or `g_np_rise_level`
 // once it has answered `g_np_rise_after` snapshots (0 = never). A snapshot is answered at
@@ -2684,7 +2706,7 @@ static int np_responder(void *ctx, const u8 *req, size_t req_len,
             g_np_snap_tag = tag;
             if (g_np_hung) return 0;
             // A responder runs under mq->lock: the store is the locked one.
-            if (g_np_eagain_after_snap) g_np_mq.eagain_budget = g_np_eagain_after_snap;
+            if (g_np_eagain_after_snap) fx_np_mq()->eagain_budget = g_np_eagain_after_snap;
             return np_rread(resp, resp_cap, tag, rv);
         }
         g_np_arms++;
@@ -2722,7 +2744,7 @@ static void mq_inject_rread(struct p9_mq_loopback *mq, u16 tag, u16 revents) {
 }
 
 static void np_inject_rread(u16 tag, u16 revents) {
-    mq_inject_rread(&g_np_mq, tag, revents);
+    mq_inject_rread(fx_np_mq(), tag, revents);
 }
 
 // The one message-queue fixture, and everything a test hangs on it, live in
@@ -2777,10 +2799,10 @@ static struct np_fixture *np_setup(void) {
     }
     f->ops0 = dev9p_poll_op_count_for_test();
 
-    if (p9_mq_loopback_init(&g_np_mq, np_responder, NULL) != 0) return NULL;
+    if (p9_mq_loopback_init(fx_np_mq(), np_responder, NULL) != 0) return NULL;
     f->mq_up = true;
-    if (p9_client_init(fx_np_client(), /*root_fid=*/0, 8192, p9_mq_loopback_ops_for(&g_np_mq),
-                       g_np_recv_buf, sizeof(g_np_recv_buf)) != 0) return NULL;
+    if (p9_client_init(fx_np_client(), /*root_fid=*/0, 8192, p9_mq_loopback_ops_for(fx_np_mq()),
+                       fx_np_recv_buf(), DEV9P_FRAME) != 0) return NULL;
     f->client_up = true;
     const u8 uname[] = {'r','o','o','t'};
     const u8 aname[] = {'/'};
@@ -2814,7 +2836,7 @@ static struct np_fixture *np_setup(void) {
 // a client freed under a thread still using it.
 static void np_teardown(struct np_fixture *f) {
     g_np_eagain_after_snap = 0;
-    p9_mq_loopback_set_eagain_budget(&g_np_mq, 0);
+    p9_mq_loopback_set_eagain_budget(fx_np_mq(), 0);
     for (int i = 0; i < NP_HOOKS; i++) poll_waiter_list_unregister(&f->pw[i]);
     if (f->poller) {
         if (!test_kthread_join_free(f->poller, &g_np_poll_exited)) return;
@@ -2841,7 +2863,7 @@ static void np_teardown(struct np_fixture *f) {
         f->client_up = false;
     }
     if (f->mq_up) {
-        p9_mq_loopback_destroy(&g_np_mq);
+        p9_mq_loopback_destroy(fx_np_mq());
         f->mq_up = false;
     }
     g_np_live = false;
@@ -3082,10 +3104,10 @@ void test_dev9p_poll_snapshot_shortage_is_resent(void) {
     TEST_ASSERT(f != NULL, "fixture");
     g_np_level = POLLOUT;
     u64 fs0 = poll_total_snap_failsafes();
-    p9_mq_loopback_set_eagain_budget(&g_np_mq, 1);  // the snapshot's first send meets a full ring
+    p9_mq_loopback_set_eagain_budget(fx_np_mq(), 1);  // the snapshot's first send meets a full ring
     struct pollfd pfd = { .fd = f->fd, .events = POLLOUT, .revents = 0 };
     s64 r = sys_poll_for_proc(f->proc, &pfd, 1, 0);
-    TEST_EXPECT_EQ((u64)p9_mq_loopback_eagain_budget(&g_np_mq), (u64)0, "the full ring was met");
+    TEST_EXPECT_EQ((u64)p9_mq_loopback_eagain_budget(fx_np_mq()), (u64)0, "the full ring was met");
     TEST_EXPECT_EQ(r, 1L, "resent, and answered ready");
     TEST_EXPECT_EQ((s64)pfd.revents, (s64)POLLOUT, "revents POLLOUT");
     TEST_EXPECT_EQ((u64)g_np_snaps, (u64)1, "the server saw the resend, not the refused send");
@@ -3275,7 +3297,7 @@ void test_dev9p_poll_death_in_the_settle(void) {
 static void np_poll_entry(void) {
     struct pollfd pfd = { .fd = g_np_poll_fd, .events = POLLIN, .revents = 0 };
     u64 t0 = timer_now_ns();
-    s64 r = sys_poll_for_proc(g_np_poll_proc, &pfd, 1, 2000);
+    s64 r = sys_poll_for_proc(g_np_poll_proc, &pfd, 1, TEST_FAR_MS);
     g_np_poll_took    = timer_now_ns() - t0;
     g_np_poll_revents = pfd.revents;
     __atomic_store_n(&g_np_poll_result, r, __ATOMIC_RELEASE);
@@ -3300,7 +3322,7 @@ void test_dev9p_poll_arm_wakes_the_parked_poller(void) {
 
     TEST_EXPECT_EQ(g_np_poll_result, 1L, "the woken poller reports the socket ready");
     TEST_EXPECT_EQ((s64)g_np_poll_revents, (s64)POLLIN, "revents POLLIN");
-    TEST_ASSERT(g_np_poll_took < 1000ull * 1000ull * 1000ull,
+    TEST_ASSERT(g_np_poll_took < TEST_YIELD_BUDGET_NS,
                 "woken by the arm, not by the deadline");
     TEST_EXPECT_EQ((u64)g_np_snaps, (u64)2, "the verdict came from a fresh snapshot");
     np_teardown(f);
@@ -3322,7 +3344,7 @@ void test_dev9p_poll_retry_timer_is_a_wake(void) {
     u64 retries0 = poll_total_arm_retries();
     u64 fs0      = poll_total_snap_failsafes();
     struct pollfd pfd = { .fd = f->fd, .events = POLLIN, .revents = 0 };
-    s64 r = sys_poll_for_proc(f->proc, &pfd, 1, 10000);
+    s64 r = sys_poll_for_proc(f->proc, &pfd, 1, TEST_FAR_MS);
     TEST_EXPECT_EQ(r, 1L, "the retry woke a pass that found the socket ready");
     TEST_EXPECT_EQ((s64)pfd.revents, (s64)POLLIN, "revents POLLIN");
     TEST_EXPECT_EQ((u64)g_np_snaps, (u64)5, "four looks found nothing, the fifth the socket");
@@ -3351,10 +3373,10 @@ void test_dev9p_poll_widen_keeps_the_old_arm_until_replaced(void) {
 
     // The widen meets a full ring. Two refusals, so that a flush sent before
     // the replacement would be refused too rather than take the only one.
-    p9_mq_loopback_set_eagain_budget(&g_np_mq, 2);
+    p9_mq_loopback_set_eagain_budget(fx_np_mq(), 2);
     TEST_EXPECT_EQ((s64)dev9p_poll_arm(f->ready, (short)POLLOUT, pw3), 0L,
                    "a widen that meets a full ring is uncovered");
-    p9_mq_loopback_set_eagain_budget(&g_np_mq, 0);
+    p9_mq_loopback_set_eagain_budget(fx_np_mq(), 0);
     np_inject_rread(first, POLLIN);         // the server answers the old arm
     TEST_YIELD_UNTIL(pw1->ready && pw2->ready);   // its pollers were still covered
     TEST_EXPECT_EQ((u64)g_np_flushes, (u64)0, "and the old arm was kept, not flushed");

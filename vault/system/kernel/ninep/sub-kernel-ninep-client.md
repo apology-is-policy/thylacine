@@ -546,7 +546,12 @@ abandoned WALK's late reply binds its new fid (the session's
 `honour_late_walk`, or the normal arm for an abandoned tag); the demux hands
 that fid to the orphan sink, only when the dispatch succeeded (`client_orphan_fid_locked`: `orphan_handed`, or
 `orphan_kept` when there is no sink or it cannot take the fid, and the fid
-then dies with the session). The `9p: op abandoned` line says which of
+then dies with the session). A late Rweft names a share that nobody will claim: the same arm hands its
+identifier to the share sink (`p9_client_set_share_sink`, `client_orphan_share_locked`:
+`shares_handed`, or `shares_kept`, and then it is the server's until it takes it back
+itself; one of a session is said on the console, and `share_told` says that the line had room there:
+`9p_client.kept_share_is_told_once`). A session whose server the kernel does not
+know, as a pair of pipes, has none. The `9p: op abandoned` line says which of
 `flush sent` / `flush rolled back` / `flush send failed` / `no flush staged`
 happened; before 2026-09-29 a rolled-back flush read "flush sent".
 The flush sends are EAGAIN-aware WITHOUT pumping (a dying thread must not
@@ -812,7 +817,7 @@ three by-design flows as camouflage.
 |---|---|
 | `demux_orphan_clunk` | `p9_client_clunk_async` never registers an owner, so **every** async Rclunk is ownerless — constant background; so is a Tclunk whose owner died or abandoned it. Classified from the session's tag table (the entry `p9_session_entry(tag)`: `active && kind == P9_TCLUNK`), so an Rlerror answering a clunk counts here, and an Rclunk on any other tag falls to the residue |
 | `demux_orphan_flush` | the #845 abandon path sends its Tflush ownerless, so every abandon's Rflush lands here — death-driven. Classified from the session's tag table (the entry `p9_session_entry(tag)`: `active && kind == P9_TFLUSH`): an Rflush on any other tag falls to the residue |
-| `demux_orphan_late` | an abandoned op's late ORIGINAL reply, classified from the session's tag table (the entry `p9_session_entry(tag)`: `active && (awaiting_flush \|\| abandoned)`) under the same `c->lock`; a walk's bind goes to the orphan sink |
+| `demux_orphan_late` | an abandoned op's late ORIGINAL reply, classified from the session's tag table (the entry `p9_session_entry(tag)`: `active && (awaiting_flush \|\| abandoned)`) under the same `c->lock`; a walk's bind goes to the orphan sink, an Rweft's share to the share sink |
 | `demux_orphan` | **the residue** — a frame no living mechanism accounts for |
 
 The three named flows dispatch against a tag in flight

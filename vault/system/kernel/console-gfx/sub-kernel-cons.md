@@ -88,7 +88,7 @@ episode: `cons_held_put` copies the line, whole or not at all, into `g_cons_held
 the lock the episode's flag flips under), and the call returns its length. After the episode the kthread `cons_held_main` takes the writer role and
 writes the ring in chunks that end after a line (`cons_held_stage`). Every writer that is not attached waits until the ring is empty
 (`cons_writer_frozen`, `cons_writer_clear`), so no later word stands before an earlier line. The thread is woken only while something is
-kept (`cons_held_due`), and the kernel suite's runner waits between two tests until it sleeps again (`test_wait_for_own_threads`), because tests
+kept (`cons_held_due`), and the kernel suite's runner waits between two tests until it sleeps again (`test_own_threads_rest`), because tests
 assert that nothing is runnable. Four cases beside the plain one:
 
 - A line without room waits as a write does; a shorter one behind it may still be kept.
@@ -142,6 +142,9 @@ line mode refused, if a ^D is among it; a write that begins with those bytes is 
 again. The mode write that leaves the line mode marks them gone (`feed_gone`), and a ^D
 among those is taken and nothing is left of it. A refusal is judged against the count of
 line modes left (`line_modes_left`), so a mode write between it and the note is not missed.
+In the same way it is judged against the count of inputs forgotten: a SAK that falls into the
+offer leaves no note, or the user's next ^D would be taken for the one the renderer dropped
+(S29-590; `cons.episode_forgets_what_the_feed_kept`).
 A renderer that has dropped the rest
 sends other bytes, and they are what they are (`cons.eof_refused_of_the_feed`). No copy is
 kept: two texts with one sum would cost one ^D.

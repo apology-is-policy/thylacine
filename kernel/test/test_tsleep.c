@@ -411,7 +411,7 @@ void test_timerwait_earliest_deadline(void) {
     TEST_EXPECT_EQ(sched_runnable_count(), 0u,
         "run tree must be empty at test entry");
     // A console without an interrupt has a thread that looks every 2 ms, while something is in its ring.
-    for (const u64 since = timer_now_ns(); timerwait_earliest_deadline() != 0 && timer_now_ns() - since < 50000000ull;) sched();
+    for (struct test_limit since = test_limit(50000000ull); timerwait_earliest_deadline() != 0 && test_limit_left(&since);) sched();
     TEST_EXPECT_EQ(timerwait_earliest_deadline(), 0ull,
         "no deadlined sleeper -> earliest deadline 0");
 
@@ -531,9 +531,9 @@ static void tb_start_on_peer(struct Thread **c, unsigned i, u64 deadline_ns, uns
     TEST_ASSERT(t != NULL, "thread_create_with_arg(timerbase consumer) failed");
     ready_on(peer, t);
     (void)gic_send_ipi(peer, IPI_RESCHED);
-    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+    struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
     while (t->state != THREAD_SLEEPING &&
-           !__atomic_load_n(&g_tb_done[i], __ATOMIC_ACQUIRE) && timer_now_ns() < dl)
+           !__atomic_load_n(&g_tb_done[i], __ATOMIC_ACQUIRE) && test_limit_left(&dl))
         __asm__ __volatile__("yield" ::: "memory");
     *c = t;
 }
@@ -672,9 +672,9 @@ void test_timerbase_stale_entry_fires_no_wake(void) {
 
     // This thread holds the CPU past the deadline with IRQs on: the tick finds the entry
     // expired while its owner, runnable, has not run to take it off.
-    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+    struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
     spin_preempt_inc();
-    while (__atomic_load_n(&c->timer_base_cpu, __ATOMIC_RELAXED) != 0 && timer_now_ns() < dl)
+    while (__atomic_load_n(&c->timer_base_cpu, __ATOMIC_RELAXED) != 0 && test_limit_left(&dl))
         __asm__ __volatile__("yield" ::: "memory");
     u16  mark     = __atomic_load_n(&c->timer_base_cpu, __ATOMIC_RELAXED);
     int  state    = (int)c->state;
@@ -718,8 +718,8 @@ void test_timerbase_secondary_links_on_cpu0(void) {
     for (unsigned attempt = 0; attempt < TB_TRIES && !by_tick; attempt++) {
         tb_start_on_peer(&c, 0, timer_now_ns() + (10ull * TB_MS << attempt), peer);
         TEST_ASSERT(c != NULL, "the consumer must start");
-        u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-        while (!__atomic_load_n(&g_tb_done[0], __ATOMIC_ACQUIRE) && timer_now_ns() < dl) sched();
+        struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+        while (!__atomic_load_n(&g_tb_done[0], __ATOMIC_ACQUIRE) && test_limit_left(&dl)) sched();
         TEST_ASSERT(__atomic_load_n(&g_tb_done[0], __ATOMIC_ACQUIRE),
             "cpu0's tick must end a secondary's timed sleep");
         TEST_EXPECT_EQ(g_tb_ret[0], TSLEEP_TIMEDOUT, "no one woke it: the deadline ended it");

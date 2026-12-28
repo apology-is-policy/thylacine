@@ -2800,7 +2800,7 @@ sites, from the spec header):
 - `NetdAct` ↔ the consumer reads the payload IN PLACE at the validated `out[].addr` under the flow pin (no per-op re-check) + queues the smoltcp send — the validated snapshot is **Weft-3** (`weft_ring_drain`'s `out[]`); the F_NOTIF holder-set arm (`holders := Holders`) is **Weft-5** (`kernel/weft.c::weft_notif_arm`); the **live netd in-place read + smoltcp queue is Weft-6b-2** — `usr/netd/src/server.rs::h_weftio` reads `ring_va + payload_off + off` for `len` and calls `data_send`, driven by the `Tweftio(off,len,WRITE)` the kernel write fast-path issues (`kernel/dev9p.c::dev9p_weft_try_write` validates the syscall-arg descriptor via `kernel/weft.c::weft_binding_validate_write` against the binding's `weft_ring_view` — the synchronous sibling of the descriptor-ring `Consume`, sourced from a trusted register-passed arg). The batched descriptor-ring drive (`weft_ring_drain` live via Loom) + the F_NOTIF posting are Weft-6c/6b-3.
 - `HolderRelease(b, h)` ↔ netd-stack-done / NIC-DMA-done / peer-ACK, each clearing one F_NOTIF holder — **Weft-5** (`kernel/weft.c::weft_notif_clear`, clear one `WEFT_HOLDER_*` bit); the live holder events (netd stack / NIC used-ring / smoltcp ACK) are **Weft-6**.
 - `ReleaseClean` ↔ the notification-terminal CQE: the pin released when the LAST holder clears — **Weft-5** (`weft_notif_clear` → `WEFT_NOTIF_RELEASE`, fired EXACTLY ONCE on the `holders → 0` transition; `ReleasePremature` has **no impl path** — `PinHeldWhileInFlight` structurally held). The buggy cfg `weft_buggy_premature_release` → `PinHeldWhileInFlight` is the durable regression. The live two-CQE POSTING (`LOOM_CQE_MORE` result + `LOOM_CQE_F_NOTIF` notification onto the flow's Loom ring) is **Weft-6**.
-- `Teardown` ↔ the `/net` data fid clunk: drop BOTH #847 share refs (the Burrow frees) — **Weft-6a-2**: `kernel/dev9p.c::dev9p_close` calls `kernel/weft.c::weft_binding_release` (drops the **registration pin**, `burrow_unref`); the **guest mapping** (`mapping_count`) is reclaimed by `vma_drain` at guest exit (the Loom-ring precedent — `dev9p_close` does NOT unmap the guest, avoiding a dead-guest-pointer hazard if the fd was `handle_dup`'d to a dead child). The netd-owner-death GC of an un-claimed share is `kernel/proc.c` exit-notify → `weft_share_release_owner`. `ShareBoundedByFlow` holds: the ring frees iff both refs drop (the cross-Proc #847 count), in any order. The **netd half** of `Teardown` is **Weft-6b-1**: `usr/netd/src/server.rs::slot_unref` (the connection's only free path) `SYS_BURROW_DETACH`es netd's own ring mapping (drops netd's #847 *mapping* ref) at the last fid clunk — so both the guest mapping (`vma_drain`) AND netd's mapping AND the registration pin (`weft_binding_release`) all drop, freeing the ring. The live in-flight quiesce (the desc-ring drain on teardown) is Weft-6b-2/6b-3; the focused buffer-lifetime audit is Weft-7.
+- `Teardown` ↔ the `/net` data fid clunk: drop BOTH #847 share refs (the Burrow frees) — **Weft-6a-2**: `kernel/dev9p.c::dev9p_close` calls `kernel/weft.c::weft_binding_release` (drops the **registration pin**, `burrow_unref`); the **guest mapping** (`mapping_count`) is reclaimed by `vma_drain` at guest exit (the Loom-ring precedent — `dev9p_close` does NOT unmap the guest, avoiding a dead-guest-pointer hazard if the fd was `handle_dup`'d to a dead child). The netd-owner-death GC of an un-claimed share is `kernel/proc.c` exit-notify → `weft_share_release_owner`. `ShareBoundedByFlow` holds: the ring frees iff both refs drop (the cross-Proc #847 count), in any order. The **netd half** of `Teardown` is **Weft-6b-1**: `usr/netd/src/server.rs::slot_unref` (the connection's only free path) `SYS_BURROW_DETACH`es netd's own ring mapping (drops netd's #847 *mapping* ref) at the last fid clunk, after `SYS_WEFT_UNSHARE` of a share that no guest claimed (the model takes the share as in both from `Init`, so the asker that dies before its answer is prose: `kernel/weft.c::weft_share_give_back` for a late Rweft, and the tests `p9_closer.late_share_goes_back` and netd's `a_share_nobody_came_for_ends_with_its_flow`) — so both the guest mapping (`vma_drain`) AND netd's mapping AND the registration pin (`weft_binding_release`) all drop, freeing the ring. The live in-flight quiesce (the desc-ring drain on teardown) is Weft-6b-2/6b-3; the focused buffer-lifetime audit is Weft-7.
 
 The four buggy cfgs are the durable regressions for the Weft-7 focused audit
 (the buffer-lifetime UAF prosecution). cfgs run with `-deadlock`; the `Done`
@@ -3602,7 +3602,8 @@ dropped at its exit, and every walk re-wakes a holder blocked in an unwinding
 wait. The walk may pick ANY candidate in the model, so the preference order is
 the tests' to pin, not this model's.
 
-A wait that only CPUs bound (`sleep_brief`, the one for a fork's copy) is no wait
+A wait that only CPUs bound (`sleep_brief`: for a fork's copy, and an unmap's for
+whoever frees a piece of what it took) is no wait
 to this model: its thread is in `pre`, as one that runs. So it hands nothing off,
 and it stays a candidate (`fork_copy.who_waits`).
 
@@ -4338,11 +4339,25 @@ second invariant and why both buggy cfgs are judged on it.
 - **`ReleaseLeft(m)`** -> `kernel/vma.c::vma_leaving_piece_in`, called by
   `kernel/burrow.c::burrow_gone_end` before the call returns, and by
   `ready_in` before a fork copies and before another long unmap takes its
-  range. The model's guard on
+  range. (The model frees a Burrow in the step that lets it go. In the code whoever takes the
+  piece frees it after the unlock, and the unmap's call waits for that: `struct vma_help`,
+  2026-12-26.) The model's guard on
   `Extend`, nothing of the Burrow leaving, is `burrow_lazy_extend`'s
   `maps != maps_here`: a mapping that is leaving counts in `mapping_count`
   and not in the list. Witnesses: `long_loops.mapped_where_it_leaves`,
   `.beside_what_leaves` (the fork), `.detach_pieces`, `.map_over_in_one_step`.
+- **`CommitPay(R)`** (2026-12-26, `SYS_BURROW_COMMIT`) -> `kernel/burrow.c::stock_whole`: the count of what the
+  range lacks (`lack_in`), then `stock_more`, which looks whether the space, the account and the pool have room, charges
+  each once and fetches the pages. `held` is `struct user_stock`. The kernel counts with the lock free between two pieces of 256
+  pages, so its count may be stale; `CommitMore` covers that.
+- **`CommitPut(a)`** -> `put_piece_in`: `userland_put_in` per page, 256 in one hold of `as->lock`. The model puts one in at a
+  time, which allows more than the kernel does.
+- **`CommitMore`** -> the second count in the loop of `commit` (kernel/burrow.c, behind `burrow_commit`) and the `stock_more` after it. It also covers
+  a fork that copied the space while the lock was free, which this model has not: the pages are copies then.
+  The commit takes the lock as `fork_copy.tla`'s `Change` does (`addrspace_lock_change`), at its beginning, after each
+  payment and after each piece.
+- **`CommitEnd`** -> `stock_back`. Its `refused` arm is a `stock_more` that fails in the middle: what is in stays.
+- **`Write(a)`** -> a store of the program's; it is in the model for `NoLostWrite` alone.
 - **`FreeIfLast`** -> `burrow_free_internal` (`pagemap_destroy` with the COW
   put): Proc-agnostic, refunds nothing. The load-bearing fact.
 - **The address space's death** (not modelled: one address space that never

@@ -506,8 +506,8 @@ void test_proc_cpu_ns_survives_thread_free(void) {
     TEST_ASSERT(w != NULL, "worker created");
     w->cpu_pinned = true;   // run here, charged here: no peer's idle steals it
     ready(w);
-    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (!__atomic_load_n(&g_cnf_exited, __ATOMIC_ACQUIRE) && timer_now_ns() < dl) sched();
+    struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+    while (!__atomic_load_n(&g_cnf_exited, __ATOMIC_ACQUIRE) && test_limit_left(&dl)) sched();
     TEST_ASSERT(__atomic_load_n(&g_cnf_exited, __ATOMIC_ACQUIRE), "the worker ran to its exit");
     u64 ran = __atomic_load_n(&w->run_ns, __ATOMIC_RELAXED);
     TEST_ASSERT(ran > 0, "the worker was charged for its 3 ms");
@@ -2833,9 +2833,9 @@ void test_devproc_debug_mem(void) {
     TEST_EXPECT_EQ(mmu_install_user_pte(tgt->as, exempt, RO_VA, ro_pa, VMA_PROT_READ, false), 0, "map RO page");
     TEST_EXPECT_EQ(mmu_install_user_pte(tgt->as, exempt, DEV_VA,  dev_pa, VMA_PROT_RW, true), 0, "map a device leaf");
     TEST_EXPECT_EQ(mmu_install_user_pte(tgt->as, exempt, DEV2_VA, dev_pa, VMA_PROT_RW, true), 0, "map a second device leaf");
-    TEST_EXPECT_EQ(mmu_install_user_pte_attr(tgt->as, exempt, DEVWB_VA, dev_pa, VMA_PROT_RW, MAIR_IDX_NORMAL_WB), 0,
+    TEST_EXPECT_EQ(mmu_install_user_pte_attr(tgt->as, NULL, exempt, DEVWB_VA, dev_pa, VMA_PROT_RW, MAIR_IDX_NORMAL_WB), 0,
                    "map the device address behind Normal-WB");
-    TEST_EXPECT_EQ(mmu_install_user_pte_attr(tgt->as, exempt, DEVNC_VA, dev_pa, VMA_PROT_RW, MAIR_IDX_NORMAL_NC), 0,
+    TEST_EXPECT_EQ(mmu_install_user_pte_attr(tgt->as, NULL, exempt, DEVNC_VA, dev_pa, VMA_PROT_RW, MAIR_IDX_NORMAL_NC), 0,
                    "map the device address behind Normal-NC");
     TEST_EXPECT_EQ(mmu_install_user_pte(tgt->as, exempt, RAMDEV_VA, rw_pa, VMA_PROT_RW, true), 0,
                    "map the RW page behind the Device attribute");
@@ -4738,8 +4738,8 @@ void test_devproc_zombie_records_departure(void) {
     long holder_maps = -2;
     char buf[256];
     if (pid > 0) {
-        u64 deadline = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-        while (timer_now_ns() < deadline) {
+        struct test_limit deadline = test_limit(TEST_YIELD_BUDGET_NS);
+        while (test_limit_left(&deadline)) {
             struct Proc *q = proc_find_by_pid(pid);
             if (q && __atomic_load_n(&q->state, __ATOMIC_ACQUIRE) == PROC_STATE_ZOMBIE) {
                 zombie = true;

@@ -26,6 +26,7 @@
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
 #include <thylacine/visibility.h>
+#include <thylacine/weft.h>     // weft_share_give_back
 
 #include "../arch/arm64/timer.h"
 #include "../mm/slub.h"
@@ -225,6 +226,37 @@ bool p9_attached_test_unlisted_release(void) {
 }
 #endif
 
+// One thing for the closer to do on a session (below, "The closers").
+struct p9_closer_entry {
+    struct p9_closer_entry *next;
+    u32                     fid;
+    struct p9_close_job    *job;     // NULL: a Tclunk alone
+    // The Tclunk is for an exempt Proc: the queuing close's class, or for an
+    // orphan the walk's (ARCH 21.12 part 6). Its reservation carries it.
+    bool                    exempt;
+    // The session's own, for its late shares: it goes round, and nobody frees it. The end
+    // of the machine does not wait for its job.
+    bool                    own;
+};
+
+// The shares that late answers of the session's server named (Weft), for the closer to give
+// back. Made with the session, so that no answer has the kernel allocate, and as many as the
+// registry has entries, each once: a server that names more has offered none of the rest, or
+// has taken some back itself. The entry is queued while there is an id. Under the closer lock.
+struct p9_late_shares {
+    struct p9_close_job    job;
+    struct p9_closer_entry entry;
+    bool                   queued;
+    u32                    n;
+    u64                    id[WEFT_MAX_SHARES];
+};
+struct attached_block {
+    struct p9_attached    a;         // first: the session is freed by its address
+    struct p9_late_shares late;
+};
+static int  late_shares_run(struct p9_close_job *job, struct p9_client *c, u32 fid);
+static void late_shares_release(struct p9_close_job *job);
+
 struct p9_attached *p9_attached_create(
         struct p9_transport_ops transport_ops,
         size_t                  recv_cap,
@@ -242,8 +274,12 @@ struct p9_attached *p9_attached_create(
     if (recv_cap < P9_HDR_LEN) { if (out_err) *out_err = -T_E_INVAL; return NULL; }
     if (msize == 0)            { if (out_err) *out_err = -T_E_INVAL; return NULL; }
 
-    struct p9_attached *a = kmalloc(sizeof(*a), KP_ZERO);
-    if (!a) { if (out_err) *out_err = -T_E_NOMEM; return NULL; }
+    struct attached_block *block = kmalloc(sizeof(*block), KP_ZERO);
+    if (!block) { if (out_err) *out_err = -T_E_NOMEM; return NULL; }
+    struct p9_attached *a = &block->a;
+    a->late = &block->late;
+    a->late->job   = (struct p9_close_job){ late_shares_run, late_shares_release };
+    a->late->entry = (struct p9_closer_entry){ .fid = P9_NOFID, .job = &a->late->job, .own = true };
 
     // The p9_client struct is ~50 KiB (it inlines the DEFAULT-tier
     // out_buf_inline = P9_CLIENT_OUT_BUF_MAX = 32 KiB, and four tag chunks; a bulk-msize session
@@ -315,6 +351,7 @@ struct p9_attached *p9_attached_create(
 }
 
 static int attached_orphan_sink(void *arg, u32 fid, bool exempt);
+static int attached_share_sink(void *arg, u64 share_id);
 
 // ARCH 21.12 part 7. Called by a walk on this session with c->lock dropped; its
 // Spoor's priv holds a reference on `a`.
@@ -331,6 +368,7 @@ struct Spoor *p9_attached_root_spoor(struct p9_attached *a) {
     // Before the root publishes, so no walk runs on this client without a
     // place for its orphan fids (FID-LIFECYCLE section 9). Idempotent.
     p9_client_set_orphan_sink(a->client, attached_orphan_sink, a);
+    p9_client_set_share_sink(a->client, attached_share_sink, a);
     p9_client_set_reclaim(a->client, attached_reclaim, a);
     return dev9p_attach_client(a->client, a->root_fid);
 }
@@ -879,15 +917,6 @@ struct Spoor *p9_attached_again(struct p9_attached *a, struct Spoor *src, int *w
 // reaper once the closer has left the lists.
 // =============================================================================
 
-struct p9_closer_entry {
-    struct p9_closer_entry *next;
-    u32                     fid;
-    struct p9_close_job    *job;     // NULL: a Tclunk alone
-    // The Tclunk is for an exempt Proc: the queuing close's class, or for an
-    // orphan the walk's (ARCH 21.12 part 6). Its reservation carries it.
-    bool                    exempt;
-};
-
 struct p9_closer {
     struct Thread    *thread;
     struct Rendez     r;        // only this closer sleeps on it
@@ -936,7 +965,9 @@ static bool closer_knob_take(u32 *knob) {
 
 static struct p9_closer_entry *closer_entry_alloc(void) {
     if (closer_knob_take(&g_closer_fail_nodes)) return NULL;
-    return kmalloc(sizeof(struct p9_closer_entry), 0);
+    struct p9_closer_entry *e = kmalloc(sizeof(*e), 0);
+    if (e) e->own = false;
+    return e;
 }
 
 // Under g_closer_lock. A kick sets the flag before the wakeup, so a closer
@@ -954,7 +985,7 @@ static void closer_enqueue_locked(struct p9_attached *a,
     a->closer_tail = e;
     __atomic_store_n(&a->closes_queued, a->closes_queued + 1u, __ATOMIC_RELEASE);
     g_closer_st.pending++;
-    if (e->job) g_closer_st.jobs_left++;
+    if (e->job && !e->own) g_closer_st.jobs_left++;
     // A busy session's closer takes the entry before it lets go of the
     // session; a queued one is already waiting for a closer.
     if (a->closer_busy || a->closer_queued) return;
@@ -1097,6 +1128,53 @@ static int attached_orphan_sink(void *arg, u32 fid, bool exempt) {
     return 0;
 }
 
+static int late_shares_run(struct p9_close_job *job, struct p9_client *c, u32 fid) {
+    (void)fid;
+    struct p9_late_shares *l = (struct p9_late_shares *)job;
+    for (;;) {
+        spin_lock(&g_closer_lock);
+        const bool any = l->n != 0;
+        const u64  id  = any ? l->id[--l->n] : 0;
+        if (!any) l->queued = false;         // the next one queues the entry again
+        spin_unlock(&g_closer_lock);
+        if (!any) return 0;
+        weft_share_give_back(id, c->server_stripes);
+    }
+}
+
+static void late_shares_release(struct p9_close_job *job) { (void)job; }
+
+// The client's share sink, under the orphan sink's rules. The registry is not asked here: a
+// claim takes the process table's lock, and the last hold of a block frees it.
+static int attached_share_sink(void *arg, u64 share_id) {
+    struct p9_attached *a = (struct p9_attached *)arg;
+    if (!a || a->magic != P9_ATTACHED_MAGIC) return -1;
+    struct p9_late_shares *l = a->late;
+    spin_lock(&g_closer_lock);
+    // A server may have one share for many askers (netd, for a flow): it goes back once.
+    bool there = false;
+    for (u32 i = 0; i < l->n && !there; i++) there = l->id[i] == share_id;
+    // One reference while the entry is queued, as every entry has.
+    const bool takes = there || (l->n < WEFT_MAX_SHARES && (l->queued || attached_tryref(a)));
+    if (takes && !there) l->id[l->n++] = share_id;
+    if (takes && !l->queued) {
+        l->queued = true;
+        closer_enqueue_locked(a, &l->entry);
+    }
+    spin_unlock(&g_closer_lock);
+    return takes ? 0 : -1;
+}
+
+#ifdef KERNEL_TESTS
+void p9_late_shares_full_for_test(struct p9_attached *a, bool full) {
+    spin_lock(&g_closer_lock);
+    a->late->queued = full;
+    a->late->n      = full ? WEFT_MAX_SHARES : 0u;
+    for (u32 i = 0; i < WEFT_MAX_SHARES; i++) a->late->id[i] = ~(u64)i;
+    spin_unlock(&g_closer_lock);
+}
+#endif
+
 static bool g_clunk_refused_quiet;
 
 void p9_clunk_refused_quiet_for_test(bool quiet) {
@@ -1225,7 +1303,7 @@ static void closer_serve(struct p9_closer *self, struct p9_attached *a) {
             else if (live) g_closer_st.refused++;
             else           g_closer_st.dropped++; // the session died: its fids too
         }
-        if (e->job) {
+        if (e->job && !e->own) {
             g_closer_st.jobs++;
             g_closer_st.jobs_left--;
         }
@@ -1242,7 +1320,7 @@ static void closer_serve(struct p9_closer *self, struct p9_attached *a) {
         poll_waiter_list_wake(&a->closes_waiters);    // the entry's reference holds `a`
 
         if (e->job) e->job->release(e->job);
-        kfree(e);
+        if (!e->own) kfree(e);       // else it may be queued again already
         p9_attached_unref(a);
         if (done) return;
     }

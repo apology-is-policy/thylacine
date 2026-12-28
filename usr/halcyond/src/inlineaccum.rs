@@ -26,6 +26,33 @@ pub enum AccumStep {
     /// non-sequential offset, or bytes past the declared image). The caller
     /// replies Rlerror and tears the transfer down -- a partial is discarded.
     Reject,
+    /// There is no memory for the image. Its transfer ends as a rejected one does,
+    /// with ENOMEM.
+    NoMemory,
+}
+
+/// The pixels an image may have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageLimits {
+    /// One whose header comes now. 0: there is no memory for any.
+    pub new: u64,
+    /// One that is finished: what every pane keeps. It is not held to `new` again, which its own
+    /// bytes have lowered meanwhile. 0: there is no memory for one that is half here either.
+    pub kept: u64,
+}
+
+impl ImageLimits {
+    /// For a renderer that takes up to `conns` images at a time. `new` is its share `share` of the working
+    /// budget, but always `least`; no more than the panes keep, `kept`; and no more than the memory
+    /// account has `room` for, at eight bytes a pixel, the transfer and the raster. 0 when the last two
+    /// are not enough for `least`. No `room`: the session has to live on what it has.
+    pub fn of(share: u64, kept: u64, room: Option<u64>, conns: u64, least: u64, most: u64) -> Self {
+        let Some(room) = room else {
+            return ImageLimits { new: 0, kept: 0 };
+        };
+        let new = share.clamp(least, most).min(kept).min(room / (8 * conns));
+        ImageLimits { new: if new < least { 0 } else { new }, kept }
+    }
 }
 
 /// Accumulates one place-request at a time from sequential writes. `max_pixels`
@@ -40,7 +67,7 @@ pub struct PlaceAccum {
     /// next write's offset is measured from (so a second image on one fid, whose
     /// first Twrite arrives at the cumulative fid offset, still reads sequential).
     base: u64,
-    max_pixels: u64,
+    limits: ImageLimits,
 }
 
 impl PlaceAccum {
@@ -49,17 +76,17 @@ impl PlaceAccum {
             header: None,
             buf: Vec::new(),
             base: 0,
-            max_pixels,
+            limits: ImageLimits { new: max_pixels, kept: u64::MAX },
         }
     }
 
-    /// Refresh the per-image cap WITHOUT disturbing an in-flight buffer (I-47
-    /// F2). The cap gates the NEXT header parse, so a multi-image transfer on a
-    /// reused fid (or a transfer whose first header has not yet arrived) picks
-    /// up the current display-scaled cap rather than the one captured at
-    /// construction. A header already parsed keeps its reserve unchanged.
-    pub fn set_max_pixels(&mut self, max_pixels: u64) {
-        self.max_pixels = max_pixels;
+    /// Refresh the limits WITHOUT disturbing an in-flight buffer (I-47 F2). `new`
+    /// gates the NEXT header parse, so a multi-image transfer on a reused fid (or a
+    /// transfer whose first header has not yet arrived) picks up the current
+    /// display-scaled cap rather than the one captured at construction. A header
+    /// already parsed keeps its reserve unchanged, and its image is held to `kept`.
+    pub fn set_limits(&mut self, limits: ImageLimits) {
+        self.limits = limits;
     }
 
     /// Feed one write at `offset`. Writes MUST be contiguous (the place channel
@@ -67,6 +94,9 @@ impl PlaceAccum {
     /// the wire rules AND the heap-safe cap -- before any payload is buffered, so
     /// a hostile header can never drive a large reserve.
     pub fn write(&mut self, offset: u64, data: &[u8]) -> AccumStep {
+        if self.limits.kept == 0 {
+            return AccumStep::NoMemory;
+        }
         // Sequential-only, measured from the base of the current image.
         if offset != self.base + self.buf.len() as u64 {
             return AccumStep::Reject;
@@ -104,8 +134,8 @@ impl PlaceAccum {
                 // The heap-safe per-image cap (tighter than the wire's
                 // MAX_PIXELS): reject before allocating a raster the renderer's
                 // heap cannot hold.
-                if (h.w as u64) * (h.h as u64) > self.max_pixels {
-                    return AccumStep::Reject;
+                if (h.w as u64) * (h.h as u64) > self.limits.new {
+                    return if self.limits.new == 0 { AccumStep::NoMemory } else { AccumStep::Reject };
                 }
                 // This first write must not carry more than the whole image.
                 if have + data.len() > h.total_len() {
@@ -119,19 +149,33 @@ impl PlaceAccum {
                 // accumulators reach the whole 64 MiB heap (audit F1/F2). With
                 // reserve_exact the footprint is exactly total_len, so the
                 // working budget (placesrv PLACE_MAX_PIXELS x MAX_CONNS) is real.
-                self.buf.reserve_exact(h.total_len() - self.buf.len());
-                self.buf.extend_from_slice(data);
+                // An image can be done without, so a refusal is an answer and not the end of
+                // the renderer: here, and where the raster is made of it.
+                let Some(mut buf) = crate::spare::vec(h.total_len()) else {
+                    return AccumStep::NoMemory;
+                };
+                buf.extend_from_slice(&self.buf);
+                buf.extend_from_slice(data);
+                self.buf = buf;
                 h
             }
         };
 
         // Complete when the buffer holds exactly header + payload.
         if self.buf.len() == h.total_len() {
+            // A split can have lowered what the panes keep since the header.
+            if (h.w as u64) * (h.h as u64) > self.limits.kept {
+                return AccumStep::Reject;
+            }
             // The payload is w*h*4 bytes -- a whole number of ARGB u32s.
-            let argb: Vec<u32> = self.buf[HEADER_LEN..]
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect();
+            let Some(mut argb) = crate::spare::vec::<u32>((h.total_len() - HEADER_LEN) / 4) else {
+                return AccumStep::NoMemory;
+            };
+            argb.extend(
+                self.buf[HEADER_LEN..]
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+            );
             self.base += h.total_len() as u64;
             self.buf = Vec::new();
             self.header = None;
@@ -181,6 +225,29 @@ mod tests {
             AccumStep::Done { w, h, argb, .. } => (w, h, argb),
             AccumStep::More => panic!("expected Done, got More"),
             AccumStep::Reject => panic!("expected Done, got Reject"),
+            AccumStep::NoMemory => panic!("expected Done, got NoMemory"),
+        }
+    }
+
+    #[test]
+    fn the_limit_is_the_least_of_three_or_none() {
+        const LEAST: u64 = 64 << 10;
+        const MOST: u64 = 1 << 20;
+        let of = |share, kept, room| ImageLimits::of(share, kept, room, 2, LEAST, MOST);
+        let limit = |share, kept, room| {
+            let l = of(share, kept, Some(room));
+            assert_eq!(l.kept, kept, "what the panes keep is not the account's");
+            l.new
+        };
+        assert_eq!(of(MOST, MOST, None), ImageLimits { new: 0, kept: 0 }, "nor one that is half here");
+        assert_eq!(limit(300 << 10, u64::MAX, u64::MAX), 300 << 10);
+        assert_eq!(limit(u64::MAX, u64::MAX, u64::MAX), MOST);
+        assert_eq!(limit(0, u64::MAX, u64::MAX), LEAST, "a small share is still the least");
+        assert_eq!(limit(MOST, 100 << 10, u64::MAX), 100 << 10);
+        assert_eq!(limit(MOST, u64::MAX, 16 * (100 << 10)), 100 << 10);
+        assert_eq!(limit(MOST, u64::MAX, 16 * LEAST), LEAST);
+        for (kept, room) in [(u64::MAX, 16 * LEAST - 1), (u64::MAX, 0), (LEAST - 1, u64::MAX), (0, u64::MAX)] {
+            assert_eq!(limit(0, kept, room), 0, "{kept} and {room} are not enough for the least");
         }
     }
 
@@ -210,7 +277,7 @@ mod tests {
             match a.write(off, &msg[i..end]) {
                 AccumStep::More => {}
                 AccumStep::Done { w, h, argb, .. } => done = Some((w, h, argb)),
-                AccumStep::Reject => panic!("unexpected reject at {}", i),
+                AccumStep::Reject | AccumStep::NoMemory => panic!("unexpected refusal at {}", i),
             }
             off += (end - i) as u64;
             i = end;
@@ -323,13 +390,63 @@ mod tests {
         let _ = vec![0u8; 0];
     }
 
+    // By the account's room, which the image's own bytes take of: 9 pixels under way, and a limit
+    // that has come down to fewer.
     #[test]
-    fn set_max_pixels_gates_the_reused_accum() {
+    fn an_image_under_way_is_not_judged_by_the_room_it_took() {
+        let (m, px) = wire(3, 3);
+        for (then, wants) in [
+            (ImageLimits { new: 4, kept: 9 }, "done"),
+            (ImageLimits { new: 0, kept: 9 }, "done"),
+            (ImageLimits { new: 9, kept: 8 }, "reject"),
+            (ImageLimits { new: 0, kept: 0 }, "no memory"),
+        ] {
+            let mut a = PlaceAccum::new(9);
+            assert!(matches!(a.write(0, &m[..HEADER_LEN + 7]), AccumStep::More));
+            a.set_limits(then);
+            let got = match a.write(HEADER_LEN as u64 + 7, &m[HEADER_LEN + 7..]) {
+                AccumStep::Done { argb, .. } if argb == px => "done",
+                AccumStep::Reject => "reject",
+                AccumStep::NoMemory => "no memory",
+                _ => "something else",
+            };
+            assert_eq!(got, wants, "{then:?}");
+        }
+        // And a new one is judged by it.
+        for (new, none) in [(8, false), (0, true)] {
+            let mut a = PlaceAccum::new(9);
+            a.set_limits(ImageLimits { new, kept: 9 });
+            let step = a.write(0, &m);
+            assert!(if none { matches!(step, AccumStep::NoMemory) } else { matches!(step, AccumStep::Reject) });
+        }
+    }
+
+    #[test]
+    fn an_image_that_is_refused_memory_is_answered() {
+        let (m, px) = wire(200, 200);
+        for blocks in 0..2 {
+            let mut a = PlaceAccum::new(CAP);
+            let step = crate::short::after(blocks, || a.write(0, &m));
+            assert!(matches!(step, AccumStep::NoMemory), "{blocks} of its two blocks were had");
+        }
+        let mut a = PlaceAccum::new(CAP);
+        assert_eq!(expect_done(crate::short::after(2, || a.write(0, &m))).2, px, "control: it needs two");
+        // Neither is asked for as if the session could not go on without it.
+        let mut a = PlaceAccum::new(CAP);
+        assert!(matches!(crate::short::without_spare(|| a.write(0, &m)), AccumStep::NoMemory));
+        let mut a = PlaceAccum::new(CAP);
+        assert!(matches!(a.write(0, &m[..HEADER_LEN + 4]), AccumStep::More));
+        let last = crate::short::without_spare(|| a.write(HEADER_LEN as u64 + 4, &m[HEADER_LEN + 4..]));
+        assert!(matches!(last, AccumStep::NoMemory));
+    }
+
+    #[test]
+    fn the_limits_gate_the_reused_accum() {
         // F2 regression: on a REUSED accum the refreshed cap gates the NEXT
         // image's header. Discriminating -- the SAME two-image sequence Rejects
         // the larger second image under the initial cap and completes it after
         // the refresh, so the cap (not a value captured at construction)
-        // decides. This is the paneplace `_ => acc.set_max_pixels(..)` path that
+        // decides. This is the paneplace `acc.set_limits(..)` path that
         // lets a session compositor's per-image cap track a display resize.
         let (m1, p1) = wire(2, 2); // 4 px -- fits the initial cap
         let m2 = wire(3, 3).0; // 9 px -- over the initial 4-px cap
@@ -340,7 +457,7 @@ mod tests {
         // With the refresh: same sequence, cap raised after image 1 -> admitted.
         let mut b = PlaceAccum::new(4);
         assert_eq!(expect_done(b.write(0, &m1)).2, p1);
-        b.set_max_pixels(16);
+        b.set_limits(ImageLimits { new: 16, kept: 16 });
         let (w, h, _) = expect_done(b.write(m1.len() as u64, &m2));
         assert_eq!((w, h), (3, 3));
     }

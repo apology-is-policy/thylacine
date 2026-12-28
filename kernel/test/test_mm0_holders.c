@@ -126,6 +126,7 @@ void test_mm0_today_orphan_pin_charges_no_proc(void) {
     // The charge record is keyed by pid and proc_alloc stamps 0.
     sharer->pid = 90021;
     client->pid = 90022;
+    TEST_ASSERT(test_tables_first(sharer), "page tables for what follows");
     u32 base = pages_of(sharer->as);
     u32 cbase = pages_of(client->as);
     u32 pool0 = capacity_pool_charged();

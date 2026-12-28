@@ -9,7 +9,7 @@
 // and the voltage of the card's lines (boot::input_hz).
 //
 // From READY on nothing is allocated here, and every page of it is there: this program serves the disk that memory
-// may have to be got from (`stay`).
+// may have to be got from (`memory::have_own`, and the other thread is made with its whole stack).
 // Sentences go to the console, stdout has the warden's READY line alone. From READY on another thread says them,
 // for the console can make who writes to it wait, and both disks would wait with it.
 
@@ -28,7 +28,7 @@ use libthyla_rs::hardware::Mmio;
 use libthyla_rs::io::Write as _;
 use libthyla_rs::service_worker::{Control, ServiceWorker};
 use libthyla_rs::{
-    env, t_close, t_open, t_poll, t_putstr, t_read, t_srv_accept, t_srv_peer, t_walk_create, t_write, time, TPollFd, TSrvPeerInfo, T_OPATH, T_OREAD, T_POLLIN,
+    env, memory, t_close, t_open, t_poll, t_putstr, t_read, t_srv_accept, t_srv_peer, t_walk_create, t_write, time, TPollFd, TSrvPeerInfo, T_OPATH, T_OREAD, T_POLLIN,
     T_WALK_CREATE_DMSRVBULK, T_WALK_CREATE_DMSRVBYTE, T_WALK_OPEN_FROM_ROOT,
 };
 use sdhci::{Card, Pace, Regs, Slot};
@@ -43,50 +43,11 @@ fn say(what: fmt::Arguments) {
     let _ = t_putstr(Text::line(what).as_str());
 }
 
-extern "C" {
-    static __text_start: u8;
-    static __rodata_end: u8;
-    static __data_start: u8;
-    static __bss_end: u8;
-}
-
-const PAGE: usize = 4096;
-/// More than the server ever has on its stack, and more than the other thread has.
-const DEEP: usize = 16 * PAGE;
-const SHALLOW: usize = 4 * PAGE;
-
-/// Has the kernel give this program all of its pages now. It gives one when it is touched first, and ends a program for
-/// which it has none. That would come on the day on which memory is short, or the card goes wrong. A page that is
-/// there stays.
-///
-/// # Safety
-/// No other thread has been started.
-unsafe fn stay() {
-    let (text, data) = ((&raw const __text_start, &raw const __rodata_end), (&raw const __data_start, &raw const __bss_end));
-    for at in (text.0 as usize..text.1 as usize).step_by(PAGE) {
-        (at as *const u8).read_volatile();
-    }
-    for at in (data.0 as usize..data.1 as usize).step_by(PAGE) {
-        let at = at as *mut u8;
-        at.write_volatile(at.read_volatile());
-    }
-    deep::<DEEP>();
-}
-
-/// The same for so much of the stack below the caller.
-#[inline(never)]
-fn deep<const N: usize>() {
-    let mut room = core::mem::MaybeUninit::<[u8; N]>::uninit();
-    let room = room.as_mut_ptr().cast::<u8>();
-    for at in (0..N).step_by(PAGE) {
-        // SAFETY: within `room`.
-        unsafe { room.add(at).write_volatile(0) };
-    }
-}
+/// More than the server ever has on its stack.
+const DEEP: usize = 64 * 1024;
 
 /// The thread that serves nobody: it says what the server leaves, and may wait for the console as long as that takes.
 fn speak(said: &Reader<'static>, control: &Control) -> Result<(), libthyla_rs::err::Error> {
-    deep::<SHALLOW>();
     control.ready()?;
     let mut more = TPollFd { fd: control.stop_fd(), events: T_POLLIN, revents: 0 };
     let mut at = 0;
@@ -176,8 +137,11 @@ impl Driver for CardServer {
         static mut ASKED: [u8; MOST] = [0; MOST];
         static mut ANSWER: [u8; MOST] = [0; MOST];
         static mut SAID: Said = Said::new();
-        // SAFETY: the first thread is the only one yet.
-        unsafe { stay() };
+        // The kernel gives a page when it is touched first, and ends a program for which it has none.
+        if !memory::have_own(DEEP, 0) {
+            say(format_args!("no room for the memory that this program needs"));
+            return Err(Error::Hardware);
+        }
         let mut server = Server::new(self.0);
         // SAFETY: this runs once, and nothing else names the three.
         let (asked, answer, said) = unsafe { (&mut *(&raw mut ASKED), &mut *(&raw mut ANSWER), &mut *(&raw mut SAID)) };

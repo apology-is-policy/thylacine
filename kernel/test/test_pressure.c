@@ -94,6 +94,7 @@ void test_pressure_thresholds_are_where_the_level_changes(void) {
                    "the largest limit there is does not wrap");
     TEST_EXPECT_EQ(pressure_level(~0ull >> PAGE_SHIFT, ~0ull >> PAGE_SHIFT, ACCOUNT_NORMAL),
                    (u32)ACCOUNT_CRITICAL, "nor when it is full");
+    pressure_deliver();     // what a judgement told is owed to the teller, also of a record of ours
 }
 
 void test_pressure_a_level_is_left_later_than_it_is_entered(void) {
@@ -314,7 +315,7 @@ static void poll_for_ever(void *arg) {
     __atomic_store_n(&g_presult, r, __ATOMIC_RELEASE);
 }
 
-#define POLL_MS 1000      // far more than any of these polls takes
+#define POLL_MS TEST_FAR_MS   // far more than any of these polls takes
 
 void test_pressure_poll_says_what_is_unread(void) {
     struct Proc *p = proc_alloc();
@@ -333,7 +334,7 @@ void test_pressure_poll_says_what_is_unread(void) {
     TEST_EXPECT_EQ(sys_poll_for_proc(p, q, 1, 0), 0L, "once read, there is not");
     account_charge(a, CLASS_ALLOC, TO_WARNING);
     s64 up = sys_poll_for_proc(p, q, 1, POLL_MS);
-    bool waited = timer_now_ns() - at >= PRESSURE_WALK_GAP_NS;
+    const u64 took = timer_now_ns() - at;
     s64 still = sys_poll_for_proc(p, q, 1, 0);
     q[0].events = POLLOUT;
     s64 unasked = sys_poll_for_proc(p, q, 1, 0);
@@ -341,9 +342,10 @@ void test_pressure_poll_says_what_is_unread(void) {
     account_seen(&a->control, gen(a));
     s64 read = sys_poll_for_proc(p, q, 1, 0);
     account_refund(a, CLASS_ALLOC, TO_WARNING);
-    s64 down = sys_poll_for_proc(p, q, 1, POLL_MS);
+    s64 down = took < TEST_YIELD_BUDGET_NS ? sys_poll_for_proc(p, q, 1, POLL_MS) : 0;
     TEST_EXPECT_EQ(up, 1L, "a level that rose is ready");
-    TEST_ASSERT(waited, "once the last read is old enough");
+    TEST_ASSERT(took >= PRESSURE_WALK_GAP_NS, "once the last read is old enough");
+    TEST_ASSERT(took < TEST_YIELD_BUDGET_NS, "and not when the poll ends");
     TEST_EXPECT_EQ(still, 1L, "and stays so until it is read");
     TEST_EXPECT_EQ(unasked, 0L, "whoever did not ask is not told");
     TEST_EXPECT_EQ(read, 0L, "then it is not");
@@ -354,9 +356,8 @@ void test_pressure_poll_says_what_is_unread(void) {
 }
 
 // A program that is refused without end does not keep the one that watches it from sleeping: each
-// turn of poll and read takes as long as the teller rests. Nor does it sleep past that. Without the
-// time that the poll names, every turn would last until the poll's own end; a host that stands still
-// for a while makes one turn long, and not all of them.
+// turn of poll and read takes as long as the teller rests. Nor does it sleep past that: without the
+// time that the poll names, a turn would last until the poll's own end.
 #define REST_TURNS 5u
 void test_pressure_a_watcher_rests_between_two_reads(void) {
     struct Proc *p = proc_alloc();
@@ -366,20 +367,21 @@ void test_pressure_a_watcher_rests_between_two_reads(void) {
     hidx_t h = handle_alloc_cloexec(p, KOBJ_ACCOUNT, RIGHT_READ | RIGHT_WRITE, a, true);
     TEST_ASSERT(h >= 0, "its handle");
     struct pollfd q[1] = { { .fd = h, .events = POLLIN } };
-    u32 heard = 0, short_turns = 0;
+    u32 heard = 0;
+    bool slept_past = false;
     u64 t0 = timer_now_ns(), at = t0;
     account_seen(&a->control, gen(a));
-    for (u32 i = 0; i < REST_TURNS; i++) {
+    for (u32 i = 0; i < REST_TURNS && !slept_past; i++) {
         account_refused(a);
         if (sys_poll_for_proc(p, q, 1, POLL_MS) == 1) heard++;
         account_seen(&a->control, gen(a));
         u64 now = timer_now_ns();
-        if (now - at < POLL_MS * 1000000ull / 2u) short_turns++;
+        slept_past = now - at >= TEST_YIELD_BUDGET_NS;
         at = now;
     }
+    TEST_ASSERT(!slept_past, "it does not sleep until its poll ends");
     TEST_EXPECT_EQ(heard, REST_TURNS, "it hears of each refusal");
     TEST_ASSERT(at - t0 >= REST_TURNS * PRESSURE_WALK_GAP_NS, "and sleeps between any two");
-    TEST_ASSERT(short_turns != 0u, "and not until its poll ends");
     account_unref(a);
     p->state = PROC_STATE_ZOMBIE;
     proc_free(p);

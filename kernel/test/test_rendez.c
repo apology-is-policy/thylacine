@@ -654,8 +654,8 @@ static u64 intr_stamp(int tid) {
 // scheduler's tick is milliseconds, and this thread gives the CPU away at once.
 #define INTR_QUIET_NS (20ull * 1000ull * 1000ull)
 static void intr_yield_window(void) {
-    u64 deadline = timer_now_ns() + INTR_QUIET_NS;
-    while (timer_now_ns() < deadline)
+    struct test_limit deadline = test_limit(INTR_QUIET_NS);
+    while (test_limit_left(&deadline))
         sched();
 }
 
@@ -1234,8 +1234,8 @@ static struct cw_leg cw_run_leg(struct Proc *p, void (*post)(void *), void *arg)
     if (!t) return r;
     int tid = t->tid;
     ready(t);
-    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (!(g_cw_run >= 1u && test_thread_sleeping(p, tid)) && timer_now_ns() < dl)
+    struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+    while (!(g_cw_run >= 1u && test_thread_sleeping(p, tid)) && test_limit_left(&dl))
         sched();
     r.parked = g_cw_run == 1u && test_thread_sleeping(p, tid);
     if (r.parked) {
@@ -1246,8 +1246,8 @@ static struct cw_leg cw_run_leg(struct Proc *p, void (*post)(void *), void *arg)
     // reads before the caught arm -- so a released sleep ends SLEEP_OK and only
     // the note's wake can produce SLEEP_NOTEINTR.
     if (!r.woke) { g_cw_release = true; (void)wakeup(&g_cw_rendez); }
-    dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (g_cw_run < 2u && timer_now_ns() < dl) sched();
+    dl = test_limit(TEST_YIELD_BUDGET_NS);
+    while (g_cw_run < 2u && test_limit_left(&dl)) sched();
     if (g_cw_run < 2u) return r;   // wedged: never free a thread that is still asleep
     r.rc = g_cw_rc;
     test_thread_join_last(p, &g_cw_exited);
@@ -1366,14 +1366,14 @@ static struct rcn_leg rcn_run_leg(bool reader) {
     if (t) {
         int tid = t->tid;
         ready(t);
-        u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-        while (!(g_rcn_run >= 1u && test_thread_sleeping(par, tid)) && timer_now_ns() < dl)
+        struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+        while (!(g_rcn_run >= 1u && test_thread_sleeping(par, tid)) && test_limit_left(&dl))
             sched();
         r.parked = g_rcn_run == 1u && test_thread_sleeping(par, tid);
         if (r.parked) {
             cw_post_child_exit(kid);
-            dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-            while (g_rcn_run < 2u && timer_now_ns() < dl) sched();
+            dl = test_limit(TEST_YIELD_BUDGET_NS);
+            while (g_rcn_run < 2u && test_limit_left(&dl)) sched();
         }
         r.unwound = g_rcn_run >= 2u;
         // A sleeper the note did not unwind is released through its cond, which
@@ -1381,8 +1381,8 @@ static struct rcn_leg rcn_run_leg(bool reader) {
         if (!r.unwound) {
             g_rcn_release = true;
             (void)wakeup(&g_rcn_rendez);
-            dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-            while (g_rcn_run < 2u && timer_now_ns() < dl) sched();
+            dl = test_limit(TEST_YIELD_BUDGET_NS);
+            while (g_rcn_run < 2u && test_limit_left(&dl)) sched();
         }
         if (g_rcn_run >= 2u) {
             r.rc      = g_rcn_rc;
@@ -1599,8 +1599,8 @@ void test_rendez_caught_note_one_unwind(void) {
     if (t[0] && t[1]) {
         ready(t[0]);
         ready(t[1]);
-        u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-        while (!(parked = c2_asleep(par, tid, 0) && c2_asleep(par, tid, 1)) && timer_now_ns() < dl)
+        struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+        while (!(parked = c2_asleep(par, tid, 0) && c2_asleep(par, tid, 1)) && test_limit_left(&dl))
             sched();
     }
 
@@ -1613,8 +1613,8 @@ void test_rendez_caught_note_one_unwind(void) {
         cw_post_child_exit(kid);
         main_woke = !test_thread_sleeping(par, tid[0]);
         peer_woke = !test_thread_sleeping(par, tid[1]);
-        u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-        while (g_c2_run[0] < 2u && timer_now_ns() < dl) sched();
+        struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+        while (g_c2_run[0] < 2u && test_limit_left(&dl)) sched();
         unwound    = c2_unwound();
         peer_still = c2_asleep(par, tid, 1) && g_c2_evals[1] == ev1;
     }
@@ -1624,8 +1624,8 @@ void test_rendez_caught_note_one_unwind(void) {
     u32 unwound_at_cont = c2_unwound();
     if (parked && unwound == 1u && peer_still) {
         (void)proc_job_cont_pgrp(par->pgid);
-        u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-        while (g_c2_run[1] < 2u && timer_now_ns() < dl) sched();
+        struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+        while (g_c2_run[1] < 2u && test_limit_left(&dl)) sched();
     }
     int rc_second = g_c2_rc[1];
 
@@ -1634,8 +1634,8 @@ void test_rendez_caught_note_one_unwind(void) {
     bool joined = made;
     for (u32 i = 0; made && i < 2u; i++) {
         if (g_c2_run[i] < 2u) { g_c2_release[i] = true; (void)wakeup(&g_c2_rendez[i]); }
-        u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-        while (g_c2_run[i] < 2u && timer_now_ns() < dl) sched();
+        struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+        while (g_c2_run[i] < 2u && test_limit_left(&dl)) sched();
         if (g_c2_run[i] < 2u) { joined = false; continue; }
         test_thread_join_reaped(par, tid[i], &g_c2_exited[i]);
         if (test_proc_holds_tid(par, tid[i])) joined = false;
@@ -1726,9 +1726,9 @@ void test_rendez_caught_note_tail_discards_and_releases(void) {
     if (t) {
         int tid = t->tid;
         ready(t);
-        u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+        struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
         while (!(parked = g_c3_run == 1u && test_thread_sleeping(par, tid)) &&
-               timer_now_ns() < dl)
+               test_limit_left(&dl))
             sched();
     }
     bool posted = false;
@@ -1740,8 +1740,8 @@ void test_rendez_caught_note_tail_discards_and_releases(void) {
         proc_caught_note_wake(par);
         proc_table_lock_release(s);
         posted = p1 == 0 && p2 == 0 && p3 == 0;
-        u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-        while (g_c3_run < 3u && timer_now_ns() < dl) sched();
+        struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+        while (g_c3_run < 3u && test_limit_left(&dl)) sched();
     }
     int rc1 = g_c3_rc1, rc2 = g_c3_rc2;
     u32 left = g_c3_left;
@@ -1750,8 +1750,8 @@ void test_rendez_caught_note_tail_discards_and_releases(void) {
     bool joined = (t == NULL);
     if (t) {
         if (g_c3_run < 3u) { g_c3_release = true; (void)wakeup(&g_c3_rendez); }
-        u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-        while (g_c3_run < 3u && timer_now_ns() < dl) sched();
+        struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+        while (g_c3_run < 3u && test_limit_left(&dl)) sched();
         if (g_c3_run >= 3u) {
             test_thread_join_last(par, &g_c3_exited);
             joined = test_proc_threads_freed(par);
@@ -1824,8 +1824,8 @@ static bool d_leg(const char *note, bool *returned_early, bool *stopped, bool *j
     if (t) {
         int tid = t->tid;
         ready(t);
-        u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-        while (!g_d_returned && timer_now_ns() < dl) {
+        struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+        while (!g_d_returned && test_limit_left(&dl)) {
             struct test_thread_view v = test_thread_view(m, tid);
             if (g_d_run == 1u && v.present && v.state == THREAD_SLEEPING &&
                 v.on_debug_rendez) {
@@ -1839,8 +1839,8 @@ static bool d_leg(const char *note, bool *returned_early, bool *stopped, bool *j
         irq_state_t s = proc_table_lock_acquire();
         proc_job_cont_proc(m);
         proc_table_lock_release(s);
-        dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-        while (!g_d_returned && timer_now_ns() < dl) sched();
+        dl = test_limit(TEST_YIELD_BUDGET_NS);
+        while (!g_d_returned && test_limit_left(&dl)) sched();
         if (g_d_returned) {
             test_thread_join_last(m, &g_d_exited);
             *joined = test_proc_threads_freed(m);
@@ -1941,8 +1941,8 @@ void test_rendez_caught_note_release_wakes_peer(void) {
     if (made) {
         ready(t[0]);
         ready(t[1]);
-        u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-        while (!(parked = c4_asleep(par, tid, 0) && c4_asleep(par, tid, 1)) && timer_now_ns() < dl)
+        struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+        while (!(parked = c4_asleep(par, tid, 0) && c4_asleep(par, tid, 1)) && test_limit_left(&dl))
             sched();
     }
 
@@ -1956,24 +1956,24 @@ void test_rendez_caught_note_release_wakes_peer(void) {
         (void)notes_post(par, NOTE_NAME_INTERRUPT, 0u, NULL, true);
         proc_caught_note_wake(par);
         proc_table_lock_release(s);
-        u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-        while (g_c4_run[0] < 2u && timer_now_ns() < dl) sched();
+        struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+        while (g_c4_run[0] < 2u && test_limit_left(&dl)) sched();
         unwound    = (g_c4_run[0] >= 2u) + (g_c4_run[1] >= 2u);
         peer_still = c4_asleep(par, tid, 1) && g_c4_evals[1] == ev1;
     }
     // Now main's tail: it cannot deliver, so its release must reach the peer.
     g_c4_go = true;
     if (parked) {
-        u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-        while ((g_c4_run[0] < 3u || g_c4_run[1] < 3u) && timer_now_ns() < dl) sched();
+        struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+        while ((g_c4_run[0] < 3u || g_c4_run[1] < 3u) && test_limit_left(&dl)) sched();
     }
     int rc_claimant = g_c4_rc[0], rc_peer = g_c4_rc[1];
 
     bool joined = made;
     for (u32 i = 0; made && i < 2u; i++) {
         if (g_c4_run[i] < 2u) { g_c4_release[i] = true; (void)wakeup(&g_c4_rendez[i]); }
-        u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-        while (g_c4_run[i] < 3u && timer_now_ns() < dl) sched();
+        struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+        while (g_c4_run[i] < 3u && test_limit_left(&dl)) sched();
         if (g_c4_run[i] < 3u) { joined = false; continue; }
         test_thread_join_reaped(par, tid[i], &g_c4_exited[i]);
         if (test_proc_holds_tid(par, tid[i])) joined = false;
@@ -2005,7 +2005,7 @@ void test_rendez_caught_note_release_wakes_peer(void) {
 static const char *g_nt_note = NOTE_NAME_INTERRUPT;
 static u32         g_nt_fam  = 1u << NOTE_BIT_INTERRUPT;
 #define NT_FAM g_nt_fam
-#define NT_TWAIT_NS (10ull * 1000ull * 1000ull * 1000ull)  // far past any leg
+#define NT_TWAIT_NS TEST_FAR_NS  // far past any leg
 
 static bool nt_post(struct Proc *p) {
     irq_state_t s = proc_table_lock_acquire();
@@ -2112,8 +2112,8 @@ static bool nt_done(u32 i) {
 
 // Yield until thread i has re-read its cond since `ev` and is back asleep. Bounded.
 static bool nt_reparked(struct Thread *t, u32 i, u32 ev) {
-    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (timer_now_ns() < dl) {
+    struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+    while (test_limit_left(&dl)) {
         if (__atomic_load_n(&g_nt[i].evals, __ATOMIC_ACQUIRE) > ev && nt_blocked(t, i)) return true;
         sched();
     }
@@ -2124,8 +2124,8 @@ static bool nt_reparked(struct Thread *t, u32 i, u32 ev) {
 // it. Bounded; true iff it got there.
 static bool nt_run(struct Thread *t, u32 i, u32 step, bool blocks) {
     nt_step(i, step);
-    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (timer_now_ns() < dl) {
+    struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+    while (test_limit_left(&dl)) {
         if (blocks ? nt_blocked(t, i) : nt_done(i)) return true;
         sched();
     }
@@ -2181,16 +2181,16 @@ static bool nt_teardown(struct Thread *t[2]) {
     bool ok = true;
     for (u32 i = 0; i < 2u; i++) {
         if (!t[i]) continue;
-        u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+        struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
         if (g_nt[i].step == NT_EXIT) {
             t[i] = NULL;
-            while (test_proc_holds_tid(g_nt_proc, g_nt_tid[i]) && timer_now_ns() < dl)
+            while (test_proc_holds_tid(g_nt_proc, g_nt_tid[i]) && test_limit_left(&dl))
                 sched();
             if (test_proc_holds_tid(g_nt_proc, g_nt_tid[i])) ok = false;
             continue;
         }
         if (!nt_done(i)) { g_nt[i].release = true; (void)wakeup(&g_nt[i].rendez); }
-        while (!nt_done(i) && timer_now_ns() < dl) sched();
+        while (!nt_done(i) && test_limit_left(&dl)) sched();
         if (!nt_done(i)) { ok = false; continue; }
         nt_step(i, NT_PARK);
         t[i] = NULL;
@@ -2205,8 +2205,8 @@ static bool nt_teardown(struct Thread *t[2]) {
 
 // Yield until thread i finishes the step it is on; bounded, true iff it did.
 static bool nt_wait_done(u32 i) {
-    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (!nt_done(i) && timer_now_ns() < dl) sched();
+    struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+    while (!nt_done(i) && test_limit_left(&dl)) sched();
     return nt_done(i);
 }
 
@@ -2546,8 +2546,8 @@ static void nt_prefers_awake_body(void) {
     // The control: release main's claim as its tail would (main is a kernel
     // thread and has none); the note is still queued, so the walk goes on.
     if (main_back) notes_release_claims_for_test(t[0]);
-    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (peer_parked && !nt_done(1) && timer_now_ns() < dl) sched();
+    struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+    while (peer_parked && !nt_done(1) && test_limit_left(&dl)) sched();
     int  peer_rc = g_nt[1].rc;
     bool down = nt_teardown(t);
 
@@ -2670,8 +2670,8 @@ static void nt_handoff_leg(u32 main_step, u32 peer_step, int peer_rc, bool *ok,
     bool post  = pp && nt_post(g_nt_proc);
     *main_tgt  = made && (nt_target(t[0]) & NT_FAM);
     bool mb    = post && nt_run(t[0], 0, main_step, true);
-    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (mb && !nt_done(1) && timer_now_ns() < dl) sched();
+    struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+    while (mb && !nt_done(1) && test_limit_left(&dl)) sched();
     *peer_unwound = mb && nt_done(1) && g_nt[1].rc == peer_rc &&
                     (nt_claim(t[1]) & NT_FAM);
     *main_held    = mb && nt_blocked(t[0], 0);
@@ -2722,8 +2722,8 @@ void test_rendez_caught_note_exit_drop(void) {
     bool post = pp && nt_post(g_nt_proc);
     bool tgt  = made && (nt_target(t[0]) & NT_FAM);
     if (post) nt_step(0, NT_EXIT);
-    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (post && !nt_done(1) && timer_now_ns() < dl) sched();
+    struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+    while (post && !nt_done(1) && test_limit_left(&dl)) sched();
     int  peer_rc = g_nt[1].rc;
     bool down = nt_teardown(t);
 
@@ -2751,8 +2751,8 @@ static void nt_holder_rewake_body(void) {
     bool held   = made && nt_run(t[1], 1, NT_HWAIT, true);
     bool m1     = held && nt_run(t[0], 0, NT_UWAIT, true);
     bool post1  = m1 && nt_post(g_nt_proc);
-    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (post1 && !nt_done(0) && timer_now_ns() < dl) sched();
+    struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+    while (post1 && !nt_done(0) && test_limit_left(&dl)) sched();
     int  rc1    = g_nt[0].rc;
     bool taken  = false;
     if (post1 && nt_done(0)) {
@@ -2765,8 +2765,8 @@ static void nt_holder_rewake_body(void) {
     bool still  = taken && (nt_claim(t[0]) & NT_FAM);
     bool m2     = still && nt_run(t[0], 0, NT_UWAIT, true);
     bool post2  = m2 && nt_post(g_nt_proc);
-    dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (post2 && !nt_done(0) && timer_now_ns() < dl) sched();
+    dl = test_limit(TEST_YIELD_BUDGET_NS);
+    while (post2 && !nt_done(0) && test_limit_left(&dl)) sched();
     bool back2  = post2 && nt_done(0);
     int  rc2    = g_nt[0].rc;
     bool peer_held = held && nt_blocked(t[1], 1) && !(nt_target(t[1]) & NT_FAM);
@@ -2885,8 +2885,8 @@ static void nt_repick_leg(u32 stale, struct nt_repick *o) {
     // A thread the walk woke is off THREAD_SLEEPING until it re-reads its cond.
     bool slept[2] = { post && t[0]->state == THREAD_SLEEPING,
                       post && t[1]->state == THREAD_SLEEPING };
-    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (post && timer_now_ns() < dl) {
+    struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+    while (post && test_limit_left(&dl)) {
         if (nt_done(0) && nt_done(1)) break;
         if (nt_done(0) && nt_blocked(t[1], 1)) break;
         if (nt_done(1) && nt_blocked(t[0], 0)) break;
@@ -3067,9 +3067,9 @@ void test_rendez_restart_undone_on_refused_frame(void) {
     if (t) {
         int tid = t->tid;
         ready(t);
-        u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+        struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
         while (!(parked = g_ru_run == 1u && test_thread_sleeping(par, tid)) &&
-               timer_now_ns() < dl)
+               test_limit_left(&dl))
             sched();
     }
     bool posted = false;
@@ -3079,16 +3079,16 @@ void test_rendez_restart_undone_on_refused_frame(void) {
         proc_caught_note_wake(par);
         proc_table_lock_release(s);
     }
-    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (posted && g_ru_run < 2u && timer_now_ns() < dl) sched();
+    struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+    while (posted && g_ru_run < 2u && test_limit_left(&dl)) sched();
     int  rc = g_ru_rc;
     bool ran_tail = g_ru_run >= 2u;
 
     bool joined = (t == NULL);
     if (t) {
         if (g_ru_run < 2u) { g_ru_release = true; (void)wakeup(&g_ru_rendez); }
-        dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-        while (g_ru_run < 2u && timer_now_ns() < dl) sched();
+        dl = test_limit(TEST_YIELD_BUDGET_NS);
+        while (g_ru_run < 2u && test_limit_left(&dl)) sched();
         if (g_ru_run >= 2u) {
             test_thread_join_last(par, &g_ru_exited);
             joined = test_proc_threads_freed(par);
@@ -3152,8 +3152,8 @@ static void dd_leg(int shape, u32 want_left, const char *why) {
     struct Thread *t = thread_create(par, dd_entry);
     if (t) {
         ready(t);
-        u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-        while (!g_dd_ran && timer_now_ns() < dl) sched();
+        struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+        while (!g_dd_ran && test_limit_left(&dl)) sched();
     }
     bool ran = g_dd_ran;
     u32 left = g_dd_left;
@@ -3235,8 +3235,8 @@ void test_rendez_tail_settles_an_unwound_call(void) {
     bool joined = (t == NULL);
     if (t) {
         ready(t);
-        u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-        while (g_rs_run < 1u && timer_now_ns() < dl) sched();
+        struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+        while (g_rs_run < 1u && test_limit_left(&dl)) sched();
         if (g_rs_run >= 1u) {
             test_thread_join_last(par, &g_rs_exited);
             joined = test_proc_threads_freed(par);
@@ -3273,9 +3273,9 @@ void test_rendez_native_tail_past_sak(void) {
     if (t) {
         int tid = t->tid;
         ready(t);
-        u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+        struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
         while (!(parked = g_c3_run == 1u && test_thread_sleeping(par, tid)) &&
-               timer_now_ns() < dl)
+               test_limit_left(&dl))
             sched();
     }
     bool posted = false;
@@ -3286,8 +3286,8 @@ void test_rendez_native_tail_past_sak(void) {
         proc_caught_note_wake(par);
         proc_table_lock_release(s);
         posted = p1 == 0 && p2 == 0;
-        u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-        while (g_c3_run < 3u && timer_now_ns() < dl) sched();
+        struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+        while (g_c3_run < 3u && test_limit_left(&dl)) sched();
     }
     int rc1 = g_c3_rc1, rc2 = g_c3_rc2;
     u32 left = g_c3_left;
@@ -3295,8 +3295,8 @@ void test_rendez_native_tail_past_sak(void) {
     bool joined = (t == NULL);
     if (t) {
         if (g_c3_run < 3u) { g_c3_release = true; (void)wakeup(&g_c3_rendez); }
-        u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-        while (g_c3_run < 3u && timer_now_ns() < dl) sched();
+        struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+        while (g_c3_run < 3u && test_limit_left(&dl)) sched();
         if (g_c3_run >= 3u) {
             test_thread_join_last(par, &g_c3_exited);
             joined = test_proc_threads_freed(par);
@@ -3358,9 +3358,9 @@ static void rr_leg(int leg, int want) {
     if (t) {
         tid = t->tid;
         ready(t);
-        u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+        struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
         while (!(parked = g_rr_run == 1u && test_thread_sleeping(par, tid)) &&
-               timer_now_ns() < dl)
+               test_limit_left(&dl))
             sched();
     }
     int posted = -1;
@@ -3376,8 +3376,8 @@ static void rr_leg(int leg, int want) {
             proc_table_lock_release(s);
         }
     }
-    u64 settle = timer_now_ns() + 20000000u;
-    while (posted == 0 && timer_now_ns() < settle) sched();
+    struct test_limit settle = test_limit(20000000u);
+    while (posted == 0 && test_limit_left(&settle)) sched();
     bool rode_out = posted == 0 && g_rr_run == 1u && test_thread_sleeping(par, tid);
 
     s64 row = -1;
@@ -3391,8 +3391,8 @@ static void rr_leg(int leg, int want) {
             proc_caught_note_wake(par);
             proc_table_lock_release(s);
         }
-        u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-        while (g_rr_run < 2u && timer_now_ns() < dl) sched();
+        struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+        while (g_rr_run < 2u && test_limit_left(&dl)) sched();
     }
     bool woke = g_rr_run >= 2u;
     int  rc   = g_rr_rc;
@@ -3400,8 +3400,8 @@ static void rr_leg(int leg, int want) {
     bool joined = (t == NULL);
     if (t) {
         if (g_rr_run < 2u) { g_rr_release = true; (void)wakeup(&g_rr_rendez); }
-        u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-        while (g_rr_run < 2u && timer_now_ns() < dl) sched();
+        struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
+        while (g_rr_run < 2u && test_limit_left(&dl)) sched();
         if (g_rr_run >= 2u) {
             __atomic_store_n(&t->note_direct, 0, __ATOMIC_RELEASE);
             test_thread_join_last(par, &g_rr_exited);

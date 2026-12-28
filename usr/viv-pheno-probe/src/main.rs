@@ -582,6 +582,7 @@ const MADV_WILLNEED: u64 = 3;
 const MADV_DONTNEED: u64 = 4;
 const MADV_FREE: u64 = 8;
 const MADV_DONTFORK: u64 = 10;
+const MADV_POPULATE_WRITE: u64 = 23;
 
 const AT_FDCWD: u64 = (-100i64) as u64;
 const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
@@ -1465,6 +1466,23 @@ unsafe fn run_linux(net: bool) -> ! {
     bw.write_volatile(0x5a);
     leg!(rep, svc3(NR_MADVISE, bw as u64, 4096, MADV_DONTNEED) == NEG_ENOSYS, b"L23s\n");
     leg!(rep, bw.read_volatile() == 0x5a, b"L23t\n");
+    // POPULATE_WRITE is the commit (ARCH 6.5): the pages are there afterwards, zeroed, and one that
+    // was written keeps its bytes. It is not confined to the window. A hole is Linux's ENOMEM, and a
+    // mapping that may not be written EINVAL. A kernel that did nothing and answered 0 would pass
+    // every leg but tg and ti; that the pages are there is commit.linux_populate's to show.
+    let pw = svc6(NR_MMAP, 0, 4 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON,
+                  (-1i64) as u64, 0);
+    leg!(rep, pw > 0 && !(-4095..0).contains(&pw), b"L23ta\n");
+    ((pw + 4096) as *mut u64).write_volatile(0xDEAD_BEEF);
+    leg!(rep, svc3(NR_MADVISE, pw as u64, 4 * 4096, MADV_POPULATE_WRITE) == 0, b"L23tb\n");
+    leg!(rep, ((pw + 4096) as *const u64).read_volatile() == 0xDEAD_BEEF, b"L23tc\n");
+    leg!(rep, ((pw + 3 * 4096) as *const u64).read_volatile() == 0, b"L23td\n");
+    leg!(rep, svc3(NR_MADVISE, bw as u64, 4096, MADV_POPULATE_WRITE) == 0, b"L23te\n");
+    leg!(rep, bw.read_volatile() == 0x5a, b"L23tf\n");
+    leg!(rep, svc3(NR_MADVISE, 0x50000000, 4096, MADV_POPULATE_WRITE) == NEG_ENOMEM, b"L23tg\n");
+    leg!(rep, svc3(NR_MPROTECT, pw as u64, 4096, PROT_READ) == 0, b"L23th\n");
+    leg!(rep, svc3(NR_MADVISE, pw as u64, 4 * 4096, MADV_POPULATE_WRITE) == NEG_EINVAL, b"L23ti\n");
+    let _ = svc3(NR_MUNMAP, pw as u64, 4 * 4096, 0);
     let _ = svc3(NR_MUNMAP, n as u64, 4096, 0);
 
     // Shared anonymous memory (votes 117 + 119, VIVARIUM 6.21): MAP_SHARED|

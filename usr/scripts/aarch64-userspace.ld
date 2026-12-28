@@ -31,8 +31,9 @@ PHDRS {
 SECTIONS {
     . = 0x400000;
 
-    /* For a program that has every page of its image touched before it needs one (usr/cardfs). */
-    PROVIDE(__text_start = .);
+    /* What libthyla-rs's memory::read_image() reads and commit_data() commits; in a program only if
+     * they are asked for. */
+    PROVIDE(__thyla_image_start = .);
 
     .text : ALIGN(4096) {
         *(.text._start)
@@ -43,11 +44,11 @@ SECTIONS {
         *(.rodata .rodata.*)
     } :text
 
-    PROVIDE(__rodata_end = .);
+    PROVIDE(__thyla_image_end = .);
 
     . = ALIGN(4096);
 
-    PROVIDE(__data_start = .);
+    PROVIDE(__thyla_data_start = .);
 
     .data : ALIGN(16) {
         *(.data .data.*)
@@ -59,7 +60,7 @@ SECTIONS {
         *(COMMON)
     } :data
 
-    PROVIDE(__bss_end = .);
+    PROVIDE(__thyla_data_end = .);
 
     /DISCARD/ : {
         *(.comment)

@@ -13,6 +13,10 @@
 // live, and a reservation dlmalloc emptied through its release. The times are
 // the cost of giving memory back eagerly: the churn of a heap that swings past
 // dlmalloc's trim threshold, beside one that stays under it.
+//
+// The last legs run this program again in an account with a limit
+// (SHARED-MEMORY-ACCOUNTING 21): what the heap gives out there can be written to, and
+// what it cannot have is null.
 
 #![no_std]
 #![no_main]
@@ -24,14 +28,23 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 
 use alloc::alloc::{alloc, dealloc, Layout};
 use alloc::vec::Vec;
+use core::hint::black_box;
 use core::ptr::{read_volatile, write_volatile};
+use libthyla_rs::account::{
+    AccountQuery3, ACCOUNT_CLASSES, ACCOUNT_LIMIT_NONE, ACCOUNT_SELF, CLASS_ALLOC,
+};
 use libthyla_rs::alloc as heap;
 use libthyla_rs::time::monotonic_ns;
+use libthyla_rs::{env, memory};
+use libthyla_rs::{t_account_child, t_account_query3_of, t_account_set_limits};
+use libthyla_rs::{t_spawn_full_argv, t_wait_pid_for, TSpawnArgs, TSpawnExtAccount, T_SPAWN_EXT_ACCOUNT};
 use libthyla_rs::{t_close, t_getpid, t_open, t_putstr, t_read, T_OREAD, T_WALK_OPEN_FROM_ROOT};
+use libthyla_rs::{t_burrow_attach, t_burrow_attach_lazy, t_burrow_detach, t_torpor_wait};
 
 const PAGE: usize = 4096;
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
+const EFAULT: i64 = -14;
 
 /// dlmalloc trims once its top chunk passes 2 MiB, keeping under one 64 KiB
 /// granule of it, so a heap that has freed everything holds at most this many
@@ -141,6 +154,12 @@ fn field(buf: &[u8], key: &[u8]) -> Option<u64> {
 // the page tables and the file pages of this program's own image, which move
 // with where things landed and what the code touched, not with the heap.
 fn census() -> Option<u64> {
+    let (pages, tables, file) = status()?;
+    pages.checked_sub(tables)?.checked_sub(file)
+}
+
+// `pages`, `tables` and `file` of /proc/<pid>/status.
+fn status() -> Option<(u64, u64, u64)> {
     let pid = unsafe { t_getpid() };
     if pid <= 0 {
         return None;
@@ -188,7 +207,7 @@ fn census() -> Option<u64> {
     let pages = field(&buf[..total], b"pages:")?;
     let tables = field(&buf[..total], b"tables:")?;
     let file = field(&buf[..total], b"file:")?;
-    pages.checked_sub(tables)?.checked_sub(file)
+    Some((pages, tables, file))
 }
 
 struct Rng(u64);
@@ -331,7 +350,7 @@ fn small_blocks(rng: &mut Rng) -> bool {
         good = false;
     }
     good &= sentinel.intact("small-blocks-sentinel");
-    time("small-alloc-and-touch", t1 - t0, rise, "(allocated, then faulted in)");
+    time("small-alloc-and-touch", t1 - t0, rise, "(allocated, then touched)");
     time("small-free", t3 - t2, high.saturating_sub(after), "(freed, trimmed and decommitted)");
     good
 }
@@ -424,7 +443,7 @@ fn large_block() -> bool {
         good = fail("large-block-small-intact");
     }
     unsafe { dealloc(small, layout(KIB)) };
-    time("large-touch", t1 - t0, (LARGE / PAGE) as u64, "(reserved, then faulted in)");
+    time("large-touch", t1 - t0, (LARGE / PAGE) as u64, "(committed, then touched)");
     time("large-free", t3 - t2, high.saturating_sub(after), "(detached)");
     good
 }
@@ -483,13 +502,13 @@ fn reservation_switch() -> bool {
 }
 
 /// The eager release's cost: a heap that swings 4 MiB past its trim threshold
-/// decommits and re-faults every cycle; one that swings 1.5 MiB never trims.
+/// decommits and commits again every cycle; one that swings 1.5 MiB never trims.
 fn churn() -> bool {
     const BLOCK: usize = 64 * KIB;
     const CYCLES: u64 = 16;
     let mut good = true;
     for (what, blocks, per) in [
-        ("churn-4mib", 64usize, "per cycle (decommitted and faulted in again)"),
+        ("churn-4mib", 64usize, "per cycle (decommitted and committed again)"),
         ("churn-1.5mib", 24usize, "per cycle (kept, under the trim threshold)"),
     ] {
         let mut v: Vec<usize> = Vec::with_capacity(blocks);
@@ -524,8 +543,281 @@ fn churn() -> bool {
     good
 }
 
+/// The limit of the programs below, and the ballast one of them lays.
+const LIMIT: u64 = 24 * MIB as u64;
+const BALLAST: usize = MIB;
+/// The least block that is mapped on its own.
+const DIRECT: usize = 256 * KIB;
+/// What the stack is committed for, and how deep the calls then go.
+const AHEAD: usize = 512 * KIB;
+const DEEP: usize = 400 * KIB;
+
+/// The bytes this program's account has left.
+fn room() -> Option<u64> {
+    let mut q = AccountQuery3::default();
+    (t_account_query3_of(ACCOUNT_SELF, 0, &mut q) == 0).then(|| q.room[CLASS_ALLOC as usize])
+}
+
+/// Allocate and write until every size is refused, or until `enough`. Says how many of the three sizes
+/// were refused. A block that the heap gives out and has not paid for ends the program here.
+fn fill(v: &mut Vec<(usize, usize)>, enough: impl Fn() -> bool) -> u64 {
+    let mut refused = 0;
+    for size in [300 * KIB, 64 * KIB, 4 * KIB] {
+        while v.len() < v.capacity() && !enough() {
+            let p = unsafe { alloc(layout(size)) };
+            if p.is_null() {
+                refused += 1;
+                break;
+            }
+            unsafe { touch(p, size, v.len() as u8) };
+            v.push((p as usize, size));
+        }
+    }
+    refused
+}
+
+fn give_back(v: &mut Vec<(usize, usize)>) -> bool {
+    let mut whole = true;
+    for (i, &(p, size)) in v.iter().enumerate() {
+        whole &= unsafe { intact(p as *mut u8, size, i as u8) };
+        unsafe { dealloc(p as *mut u8, layout(size)) };
+    }
+    v.clear();
+    heap::trim();
+    whole
+}
+
+/// The last pages too, one at a time. Then a page that nobody has touched is refused, and when the kernel
+/// does the touching that is an answer; but this program's own pages are had, most of which have not run in
+/// this mode: the system's cache holds them for whoever runs it, and their page table is there.
+fn nothing_left(lazy: i64) -> bool {
+    let mut last = [0i64; 64];
+    let mut n = 0;
+    while n < last.len() {
+        last[n] = unsafe { t_burrow_attach(PAGE as u64) };
+        if last[n] <= 0 {
+            break;
+        }
+        n += 1;
+    }
+    let mut good = fail_unless("limit-last-page", room().unwrap_or(u64::MAX), 0);
+    if unsafe { t_torpor_wait(lazy as *const u32, 0, 0) } != EFAULT {
+        good = fail("limit-touch-by-the-kernel-is-refused");
+    }
+    if !memory::read_image() {
+        good = fail("limit-image-is-the-systems");
+    }
+    for &p in &last[..n] {
+        good &= unsafe { t_burrow_detach(p as u64, PAGE as u64) } == 0 || fail("limit-last-page-detach");
+    }
+    if good {
+        ok("limit-image", (memory::image_len().div_ceil(PAGE)) as u64, "of the program read with nothing left");
+    }
+    good
+}
+
+/// `heap-probe refused`: the heap at a limit.
+fn refused() -> bool {
+    let mut v: Vec<(usize, usize)> = Vec::with_capacity(1024);
+    let lazy = unsafe { t_burrow_attach_lazy(PAGE as u64) };
+    if lazy <= 0 {
+        return fail("limit-lazy-page");
+    }
+    heap::trim();
+    let (Some(room0), held) = (room(), heap::footprint()) else {
+        return fail("limit-room");
+    };
+    // More than there is, at once: nothing changes.
+    let much = room0 as usize + MIB;
+    if !unsafe { alloc(layout(much)) }.is_null() {
+        return fail("limit-refuses-a-large-block");
+    }
+    let mut w: Vec<u8> = Vec::new();
+    if w.try_reserve_exact(much).is_ok() {
+        return fail("limit-try-reserve");
+    }
+    if room() != Some(room0) || heap::footprint() != held {
+        return fail("limit-refusal-leaves-no-trace");
+    }
+    ok("limit-refuses-a-large-block", (much / PAGE) as u64, "asked for, none taken");
+
+    // All of it, a block at a time.
+    let n = fill(&mut v, || false);
+    let took: usize = v.iter().map(|b| b.1).sum();
+    let mut good = fail_unless("limit-fill-is-refused", n, 3);
+    good &= at_least("limit-fill", took as u64, room0 / 10 * 9);
+    good &= at_most("limit-fill-leaves", room().unwrap_or(u64::MAX), 128 * KIB as u64);
+    if memory::commit_stack(4 * MIB) {
+        good = fail("limit-commit-stack-is-refused");
+    }
+    good &= nothing_left(lazy);
+    if !give_back(&mut v) {
+        good = fail("limit-fill-intact");
+    }
+    if good {
+        ok("limit-fill", (took / PAGE) as u64, "given out and written to, then null");
+    }
+
+    // With a ballast the first refusal is the program's to hear of, not the allocation's.
+    if !heap::lay_ballast(BALLAST) || heap::ballast() < BALLAST || heap::ballast_used() {
+        return fail("ballast-laid");
+    }
+    let whole = heap::ballast();
+    // What can be done without has all the room but the ballast.
+    let left = room().unwrap_or(0) as usize;
+    let mut spares = Vec::with_capacity(left / DIRECT + 2);
+    // SAFETY: this program's global allocator is ThylaAlloc.
+    while let Some(b) = unsafe { heap::spare_vec::<u8>(DIRECT) } {
+        spares.push(b);
+    }
+    good &= at_least("spare-fill", (spares.len() * DIRECT) as u64, left as u64 / 10 * 8);
+    good &= fail_unless("spare-leaves-the-ballast", heap::ballast() as u64, whole as u64);
+    drop(spares);
+    let n = fill(&mut v, heap::ballast_used);
+    good &= fail_unless("ballast-spares-the-allocation", n, 0);
+    let left = heap::ballast();
+    good &= at_most("ballast-used", left as u64, whole as u64 - 1);
+    // Whoever else in the account takes all that it has left has none of the ballast.
+    let mut taken = [0i64; 128];
+    for t in taken.iter_mut() {
+        *t = unsafe { t_burrow_attach(PAGE as u64) };
+    }
+    good &= fail_unless("ballast-last-page", room().unwrap_or(u64::MAX), 0);
+    if heap::lay_ballast(BALLAST) || heap::ballast() != left {
+        good = fail("ballast-refused-without-room");
+    }
+    let more: usize = v.iter().map(|b| b.1).sum();
+    good &= fail_unless("ballast-only-once", fill(&mut v, || false), 3);
+    let had = v.iter().map(|b| b.1).sum::<usize>() - more;
+    good &= at_least("ballast-is-the-heaps", had as u64, left as u64 / 10 * 8);
+    for t in taken.into_iter().filter(|&t| t > 0) {
+        good &= unsafe { t_burrow_detach(t as u64, PAGE as u64) } == 0 || fail("ballast-last-page-detach");
+    }
+    if !give_back(&mut v) {
+        good = fail("ballast-intact");
+    }
+    if !heap::lay_ballast(BALLAST) || heap::ballast() != whole {
+        good = fail("ballast-laid-again");
+    }
+    if good {
+        ok("ballast", (BALLAST / PAGE) as u64, "used at the limit and laid again");
+    }
+    good
+}
+
+fn fail_unless(leg: &str, got: u64, want: u64) -> bool {
+    got == want || fail_num(leg, got, "==", want)
+}
+
+#[inline(never)]
+fn go_down(bytes: usize) -> usize {
+    let mut frame = [0u8; PAGE];
+    let p = black_box(frame.as_mut_ptr());
+    unsafe { write_volatile(p, 1) };
+    let below = if bytes > PAGE { go_down(bytes - PAGE) } else { 0 };
+    below + unsafe { read_volatile(p) } as usize
+}
+
+/// `heap-probe deep`: with nothing left for anybody, the calls go down a stack that was committed,
+/// and all of the program is there. `heap-probe deep-bare` is the control: it has asked
+/// for nothing, so it ends on the way.
+fn deep(asked: bool) -> bool {
+    let mut v: Vec<(usize, usize)> = Vec::with_capacity(1024);
+    if asked {
+        if !memory::commit_stack(AHEAD) {
+            return fail("stack-commit");
+        }
+        if !memory::read_image() {
+            return fail("image-read");
+        }
+        let Some((_, _, file)) = status() else {
+            return fail("census-readable");
+        };
+        if !at_least("image-is-there", file, memory::image_len().div_ceil(PAGE) as u64) {
+            return false;
+        }
+    }
+    if !fail_unless("stack-fill-is-refused", fill(&mut v, || false), 3) {
+        return false;
+    }
+    let went = go_down(DEEP);
+    if !at_least("stack-depth", went as u64, (DEEP / PAGE) as u64) {
+        return false;
+    }
+    if asked {
+        ok("stack-and-image", went as u64, "of stack at the limit, committed before");
+    }
+    give_back(&mut v)
+}
+
+#[repr(C)]
+struct AccountSpawn {
+    base: TSpawnArgs,
+    tail: TSpawnExtAccount,
+}
+
+/// `heap-probe <mode>` in the account `h`: its pid. It is given no files, for the boot gives none to
+/// this program.
+fn spawn_under(h: u32, made: u64, mode: &str) -> i64 {
+    const NAME: &[u8] = b"/bin/heap-probe";
+    let argv = alloc::format!("heap-probe\0{mode}\0");
+    // SAFETY: every field is an integer, and zero is each one's default.
+    let mut rec: AccountSpawn = unsafe { core::mem::zeroed() };
+    rec.base.name_va = NAME.as_ptr() as u64;
+    rec.base.name_len = NAME.len() as u32;
+    rec.base.argv_data_va = argv.as_ptr() as u64;
+    rec.base.argv_data_len = argv.len() as u32;
+    rec.base.argc = 2;
+    rec.base.ext_flags = T_SPAWN_EXT_ACCOUNT;
+    rec.tail = TSpawnExtAccount { account_h: h, account_flags: 0, incarnation: made };
+    // SAFETY: the pointer is the whole record's, and argv and NAME outlive the call.
+    unsafe { t_spawn_full_argv(&rec as *const AccountSpawn as *const TSpawnArgs) }
+}
+
+/// This program again in an account of its own with a limit. A touch that the limit refuses ends it
+/// with status 1; one that failed a leg says so with 2.
+fn under_a_limit() -> bool {
+    let mut good = true;
+    for (mode, want) in [("refused", 0), ("deep", 0), ("deep-bare", 1)] {
+        let mut made = 0u64;
+        let h = t_account_child(ACCOUNT_SELF, 0, &mut made);
+        if h < 0 {
+            return fail("limit-account");
+        }
+        let mut limit = [ACCOUNT_LIMIT_NONE; ACCOUNT_CLASSES];
+        limit[CLASS_ALLOC as usize] = LIMIT;
+        let set = t_account_set_limits(h as i32, made, &limit);
+        if set != 0 {
+            return fail_num("limit-set", set.unsigned_abs(), "==", 0);
+        }
+        let pid = spawn_under(h as u32, made, mode);
+        let _ = unsafe { t_close(h) };
+        if pid <= 0 {
+            return fail_num("limit-spawn-errno", pid.unsigned_abs(), "==", 0);
+        }
+        let mut code = -1i32;
+        let reaped = unsafe { t_wait_pid_for(pid as i32, 0, &mut code) };
+        if reaped != pid || code != want {
+            good = fail_num(mode, code as u64, "==", want as u64);
+        }
+    }
+    if good {
+        ok("under-a-limit", LIMIT / PAGE as u64, "of limit: refused, deep, and the control that ends");
+    }
+    good
+}
+
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
+    if let Some(mode) = env::args().nth(1) {
+        let good = match mode {
+            b"refused" => refused(),
+            b"deep" => deep(true),
+            b"deep-bare" => deep(false),
+            _ => false,
+        };
+        return if good { 0 } else { 2 };
+    }
     // The census is read once before any baseline, so the stack pages a read
     // needs are resident already.
     if census().is_none() {
@@ -538,6 +830,7 @@ pub extern "C" fn rs_main() -> i64 {
     good &= large_block();
     good &= reservation_switch();
     good &= churn();
+    good &= under_a_limit();
     if !good {
         return 1;
     }

@@ -819,7 +819,10 @@ void test_cons_serial_silent_sak_restores(void) {
 
 // More than the console's TX ring holds.
 #define TXW_FILL_MAX 9216u
-static u8 g_txw_fill[TXW_FILL_MAX];
+static u8 *fx_txw_fill(void) {
+    static void *slot;
+    return test_fixture(&slot, TXW_FILL_MAX);
+}
 
 // What one write brought to each of the two media.
 struct media { u32 serial, screen; };
@@ -948,9 +951,9 @@ void test_cons_line_waits_for_its_room(void) {
     cons_diag_line_init(&l, bytes, sizeof bytes);
     cons_test_reset();
     (void)cons_kernel_flush();
-    for (u32 i = 0; i < TXW_FILL_MAX; i++) g_txw_fill[i] = (u8)' ';
+    for (u32 i = 0; i < TXW_FILL_MAX; i++) fx_txw_fill()[i] = (u8)' ';
     uart_test_tx_stall(true);
-    const long filled = cons_output_write(g_txw_fill, (long)cap);
+    const long filled = cons_output_write(fx_txw_fill(), (long)cap);
 
     uart_test_tx_sink(40u, NULL);
     const u32 dropped = cons_test_tx_dropped();
@@ -959,12 +962,12 @@ void test_cons_line_waits_for_its_room(void) {
     const u32 lost_read = cons_test_tx_dropped() - dropped, read = cons_test_tx_ring_count();
     cons_test_tx_ring_free(read - (n < read ? n : read), false);
     const u32 got = cons_test_tx_ring_peek(tail, sizeof tail);
-    const long again = cons_output_write(g_txw_fill, (long)(cap - got));
+    const long again = cons_output_write(fx_txw_fill(), (long)(cap - got));
     const u32 refilled = cons_test_tx_ring_count();
     cons_test_tx_ring_free(cap, true);
 
     // The role is there for the whole of the ring, also for what is pushed while it is waited for.
-    (void)cons_output_write(g_txw_fill, 200);
+    (void)cons_output_write(fx_txw_fill(), 200);
     g_lines_behind = 4u;
     uart_test_tx_sink(40u, push_a_line_behind);
     const bool held = cons_kernel_writer_begin();
@@ -1014,7 +1017,7 @@ static u32 say_a_line(const char *text, u32 *waits) {
 }
 
 static u32 say_in_a_full_ring(const char *text, u32 a_wait, void (*behind)(void), u32 *waits) {
-    (void)cons_output_write(g_txw_fill, (long)(cons_test_tx_ring_capacity() - cons_test_tx_ring_count()));
+    (void)cons_output_write(fx_txw_fill(), (long)(cons_test_tx_ring_capacity() - cons_test_tx_ring_count()));
     uart_test_tx_sink(a_wait, behind);
     return say_a_line(text, waits);
 }
@@ -1037,10 +1040,10 @@ void test_cons_ring_and_record(void) {
     u32 same = 0;
     while (same + 2u < n && log->text[(before + same) % UART_KEPT] == text[same]) same++;
 
-    for (u32 i = 0; i < TXW_FILL_MAX; i++) g_txw_fill[i] = (u8)' ';
+    for (u32 i = 0; i < TXW_FILL_MAX; i++) fx_txw_fill()[i] = (u8)' ';
     uart_test_tx_stall(true);
     u32 aside = uart_test_kept_aside();
-    const long filled = cons_output_write(g_txw_fill, (long)cap);
+    const long filled = cons_output_write(fx_txw_fill(), (long)cap);
     const u32 full = uart_test_kept_aside() - aside;
     aside = uart_test_kept_aside();
     cons_diag_line_puts(&l, text);
@@ -1089,7 +1092,7 @@ void test_cons_line_on_a_wire_that_stands(void) {
     u8 tail[sizeof text];
     cons_test_reset();
     (void)cons_kernel_flush();
-    for (u32 i = 0; i < TXW_FILL_MAX; i++) g_txw_fill[i] = (u8)' ';
+    for (u32 i = 0; i < TXW_FILL_MAX; i++) fx_txw_fill()[i] = (u8)' ';
     uart_test_tx_stall(true);
     cons_test_tx_ring_free(cap, true);
 
@@ -1173,8 +1176,8 @@ void test_cons_log_of_the_keeper(void) {
     // The ring is filled with no renderer there, so none of that is in the drain.
     cons_drain_close();
     uart_test_tx_stall(true);
-    for (u32 i = 0; i < TXW_FILL_MAX; i++) g_txw_fill[i] = (u8)' ';
-    (void)cons_output_write(g_txw_fill, (long)(cap + 64u));
+    for (u32 i = 0; i < TXW_FILL_MAX; i++) fx_txw_fill()[i] = (u8)' ';
+    (void)cons_output_write(fx_txw_fill(), (long)(cap + 64u));
     const u32 full = cons_test_tx_ring_count();
     opened |= cons_drain_open();
     // First as it is before the renderer silences the line, and after a BREAK on it.
@@ -3014,7 +3017,8 @@ void test_cons_drain_overflow_drops_oldest(void) {
     TEST_EXPECT_EQ(cons_test_drain_count(), 8192u, "count stays at capacity");
 
     // Drain fully: the LAST 3 bytes must be the newest ("XYZ").
-    static u8 big[8192];
+    u8 *big = test_scratch(8192);
+    TEST_ASSERT(big, "a buffer");
     long total = 0;
     while (total < 8192) {
         long r = cons_drain_read(big + total, 8192 - total);
@@ -3293,7 +3297,7 @@ void test_cons_tx_room_wait_and_deadline(void) {
     // survives lands in the boot log next to this test's own PASS line. Spaces
     // are invisible there; '.' produced a "..PASS" that reads like corruption
     // in a log whose trustworthiness is the whole reason this test exists.
-    for (u32 i = 0; i < TXW_FILL_MAX; i++) g_txw_fill[i] = (u8)' ';
+    for (u32 i = 0; i < TXW_FILL_MAX; i++) fx_txw_fill()[i] = (u8)' ';
 
     cons_test_tx_ring_free(cap, true);
     TEST_EXPECT_EQ(cons_test_tx_ring_count(), 0u, "ring empty before the test");
@@ -3302,7 +3306,7 @@ void test_cons_tx_room_wait_and_deadline(void) {
     u32 dropped0 = cons_test_tx_dropped();
     uart_test_tx_stall(true);
     u64 t0      = timer_now_ns();
-    long ret    = cons_output_write(g_txw_fill, (long)(cap + 64u));
+    long ret    = cons_output_write(fx_txw_fill(), (long)(cap + 64u));
     u64 elapsed = timer_now_ns() - t0;
     uart_test_tx_stall(false);
 
@@ -3345,7 +3349,7 @@ void test_cons_tx_room_wait_and_deadline(void) {
 
     // Fill to exactly full from this thread: every push fits, so this never
     // parks and the role is released before the contender starts.
-    long b_filled   = cons_output_write(g_txw_fill, (long)cap);
+    long b_filled   = cons_output_write(fx_txw_fill(), (long)cap);
     u32  b_cnt_full = cons_test_tx_ring_count();
     u32  waits0     = cons_test_tx_room_waits();
 
@@ -3596,8 +3600,15 @@ static bool tud_bytes_eq(const u8 *a, const u8 *b, u32 n) {
     return true;
 }
 
-static u8 g_tu_filler[8192];
-static u8 g_tu_peek[8192];
+#define TU_BUF 8192u
+static u8 *fx_tu_filler(void) {
+    static void *slot;
+    return test_fixture(&slot, TU_BUF);
+}
+static u8 *fx_tu_peek(void) {
+    static void *slot;
+    return test_fixture(&slot, TU_BUF);
+}
 
 void test_cons_tx_unit_diag_line_atomic(void) {
     static const u8 want[] =
@@ -3605,8 +3616,8 @@ void test_cons_tx_unit_diag_line_atomic(void) {
     const u32 wl  = (u32)(sizeof(want) - 1u);
     const u32 cap = cons_test_tx_ring_capacity();
     TEST_ASSERT(cons_test_tx_armed(), "TX ring must be armed or this test is vacuous");
-    TEST_ASSERT(cap <= sizeof(g_tu_filler), "filler must cover the ring -- grow g_tu_filler");
-    for (u32 i = 0; i < sizeof(g_tu_filler); i++) g_tu_filler[i] = (u8)' ';
+    TEST_ASSERT(cap <= TU_BUF, "filler must cover the ring -- grow TU_BUF");
+    for (u32 i = 0; i < TU_BUF; i++) fx_tu_filler()[i] = (u8)' ';
 
     u8 bytes[CONS_DIAG_LINE_MAX];
     struct cons_diag_line l;
@@ -3621,31 +3632,31 @@ void test_cons_tx_unit_diag_line_atomic(void) {
     u32 d0 = cons_test_tx_dropped();
     cons_diag_line_emit(&l);
     u32  a_cnt = cons_test_tx_ring_count();
-    u32  a_got = cons_test_tx_ring_peek(g_tu_peek, sizeof(g_tu_peek));
-    bool a_eq  = (a_got == wl) && tud_bytes_eq(g_tu_peek, want, wl);
+    u32  a_got = cons_test_tx_ring_peek(fx_tu_peek(), TU_BUF);
+    bool a_eq  = (a_got == wl) && tud_bytes_eq(fx_tu_peek(), want, wl);
     u32  a_drop = cons_test_tx_dropped();
     cons_test_tx_ring_free(cap, true);
 
     // (b) room = wl - 1: dropped WHOLE. Fill with a role write that fits
     // exactly (no park), then emit.
-    long b_fill   = cons_output_write(g_tu_filler, (long)(cap - (wl - 1u)));
+    long b_fill   = cons_output_write(fx_tu_filler(), (long)(cap - (wl - 1u)));
     u32  b_before = cons_test_tx_ring_count();
     tud_build(&l, bytes, sizeof(bytes));
     cons_diag_line_emit(&l);
     u32  b_after = cons_test_tx_ring_count();
     u32  b_drop  = cons_test_tx_dropped();
-    u32  b_got   = cons_test_tx_ring_peek(g_tu_peek, sizeof(g_tu_peek));
+    u32  b_got   = cons_test_tx_ring_peek(fx_tu_peek(), TU_BUF);
     bool b_only_filler = true;
-    for (u32 i = 0; i < b_got; i++) if (g_tu_peek[i] != (u8)' ') { b_only_filler = false; break; }
+    for (u32 i = 0; i < b_got; i++) if (fx_tu_peek()[i] != (u8)' ') { b_only_filler = false; break; }
     cons_test_tx_ring_free(cap, true);
 
     // (c) room = wl exactly: lands whole; the tail of the ring is the line.
-    long c_fill = cons_output_write(g_tu_filler, (long)(cap - wl));
+    long c_fill = cons_output_write(fx_tu_filler(), (long)(cap - wl));
     tud_build(&l, bytes, sizeof(bytes));
     cons_diag_line_emit(&l);
     u32  c_after = cons_test_tx_ring_count();
-    u32  c_got   = cons_test_tx_ring_peek(g_tu_peek, sizeof(g_tu_peek));
-    bool c_tail  = (c_got == cap) && tud_bytes_eq(g_tu_peek + (cap - wl), want, wl);
+    u32  c_got   = cons_test_tx_ring_peek(fx_tu_peek(), TU_BUF);
+    bool c_tail  = (c_got == cap) && tud_bytes_eq(fx_tu_peek() + (cap - wl), want, wl);
     u32  c_drop  = cons_test_tx_dropped();
     cons_test_tx_ring_free(cap, true);
     u32 end_cnt = cons_test_tx_ring_count();
@@ -3690,14 +3701,14 @@ void test_cons_diag_line_small_buffer(void) {
             cons_diag_line_init(&l, bytes, size);
             cons_diag_line_puts(&l, text);
             bool landed = cons_diag_line_emit(&l);
-            u32  got    = cons_test_tx_ring_peek(g_tu_peek, sizeof(g_tu_peek));
+            u32  got    = cons_test_tx_ring_peek(fx_tu_peek(), TU_BUF);
             for (u32 i = size; i < sizeof(bytes); i++) if (bytes[i] != 0xa5u) bad_guard++;
             if (!landed) bad_landed++;
             if (got > size || got > full || (size > 2u && got < 3u)) bad_len++;
             if (size >= full + 2u && got != full) bad_len++;
-            if (got != 0u && (g_tu_peek[got - 1u] != (u8)'\n' || g_tu_peek[got - 2u] != (u8)'\r')) bad_end++;
+            if (got != 0u && (fx_tu_peek()[got - 1u] != (u8)'\n' || fx_tu_peek()[got - 2u] != (u8)'\r')) bad_end++;
             for (u32 i = 0; i < got && i < 12u && i + 2u < got; i++)
-                if (g_tu_peek[i] != (u8)('a' + (char)i)) bad_text++;
+                if (fx_tu_peek()[i] != (u8)('a' + (char)i)) bad_text++;
         }
     }
     cons_test_tx_ring_free(cap, true);
@@ -3724,7 +3735,7 @@ void test_cons_diag_line_small_buffer(void) {
 void test_cons_tx_unit_echo_atomic(void) {
     const u32 cap = cons_test_tx_ring_capacity();
     TEST_ASSERT(cons_test_tx_armed(), "TX ring must be armed or this test is vacuous");
-    for (u32 i = 0; i < sizeof(g_tu_filler); i++) g_tu_filler[i] = (u8)' ';
+    for (u32 i = 0; i < TU_BUF; i++) fx_tu_filler()[i] = (u8)' ';
 
     cons_test_reset();
     cons_test_echo_capture(false);
@@ -3733,16 +3744,16 @@ void test_cons_tx_unit_echo_atomic(void) {
     cons_test_tx_ring_free(cap, true);
 
     // Positive control: room = 4 -> 'a' echoes (1), the erase unit (3) fits.
-    (void)cons_output_write(g_tu_filler, (long)(cap - 4u));
+    (void)cons_output_write(fx_tu_filler(), (long)(cap - 4u));
     u32 d0 = cons_test_tx_dropped();
     (void)cons_rx_input((u8)'a', false);
     u32 p_after_a = cons_test_tx_ring_count();
     (void)cons_rx_input(0x7fu, false);
     u32 p_after_del = cons_test_tx_ring_count();
-    u32 p_got = cons_test_tx_ring_peek(g_tu_peek, sizeof(g_tu_peek));
-    bool p_tail = (p_got == cap) && g_tu_peek[cap - 4u] == (u8)'a'
-                  && g_tu_peek[cap - 3u] == (u8)'\b' && g_tu_peek[cap - 2u] == (u8)' '
-                  && g_tu_peek[cap - 1u] == (u8)'\b';
+    u32 p_got = cons_test_tx_ring_peek(fx_tu_peek(), TU_BUF);
+    bool p_tail = (p_got == cap) && fx_tu_peek()[cap - 4u] == (u8)'a'
+                  && fx_tu_peek()[cap - 3u] == (u8)'\b' && fx_tu_peek()[cap - 2u] == (u8)' '
+                  && fx_tu_peek()[cap - 1u] == (u8)'\b';
     u32 p_drop = cons_test_tx_dropped();
     cons_test_tx_ring_free(cap, true);
     cons_test_reset();                                   // line[] back to empty
@@ -3750,13 +3761,13 @@ void test_cons_tx_unit_echo_atomic(void) {
 
     // The leg: room = 3 -> 'a' echoes (room 2), the 3-byte erase unit does NOT
     // fit -> dropped WHOLE.
-    (void)cons_output_write(g_tu_filler, (long)(cap - 3u));
+    (void)cons_output_write(fx_tu_filler(), (long)(cap - 3u));
     (void)cons_rx_input((u8)'a', false);
     u32 n_after_a = cons_test_tx_ring_count();
     (void)cons_rx_input(0x7fu, false);
     u32 n_after_del = cons_test_tx_ring_count();
-    u32 n_got = cons_test_tx_ring_peek(g_tu_peek, sizeof(g_tu_peek));
-    bool n_tail = (n_got == cap - 2u) && g_tu_peek[cap - 3u] == (u8)'a';
+    u32 n_got = cons_test_tx_ring_peek(fx_tu_peek(), TU_BUF);
+    bool n_tail = (n_got == cap - 2u) && fx_tu_peek()[cap - 3u] == (u8)'a';
     u32 n_drop = cons_test_tx_dropped();
     cons_test_tx_ring_free(cap, true);
     u32 end_cnt = cons_test_tx_ring_count();
@@ -3877,7 +3888,7 @@ void test_cons_tx_unit_smp_no_tear(void) {
     u32 a_done = g_tus_a_done, b_done = g_tus_b_done, overlap = g_tus_overlap;
 
     u32 cnt  = cons_test_tx_ring_count();
-    u32 got  = cons_test_tx_ring_peek(g_tu_peek, sizeof(g_tu_peek));
+    u32 got  = cons_test_tx_ring_peek(fx_tu_peek(), TU_BUF);
     u32 drop = cons_test_tx_dropped();
     cons_test_tx_ring_free(cap, true);
     u32 end_cnt = cons_test_tx_ring_count();
@@ -3888,7 +3899,7 @@ void test_cons_tx_unit_smp_no_tear(void) {
     u32 frames = got / TUS_UNIT;
     u32 next_a = 0, next_b = 0, torn = 0;
     for (u32 f = 0; f < frames; f++) {
-        const u8 *u = g_tu_peek + f * TUS_UNIT;
+        const u8 *u = fx_tu_peek() + f * TUS_UNIT;
         u8 want[TUS_UNIT];
         bool ok = false;
         if (u[0] == (u8)'D') {
@@ -3982,11 +3993,11 @@ void test_cons_ring_claim_core_bounded_when_held(void) {
     spin_unlock(&l);
 
     TEST_ASSERT(!got, "a held lock must NOT be claimed -- the miss is the caller's cue to emit unserialized");
-    // The bound is 20 ms wall clock with an iteration backstop; 5 s is the
+    // The bound is 20 ms wall clock with an iteration backstop; this is the
     // generous ceiling that says "it returned because of the bound", not "it
     // returned because the host was fast". Returning at all is the load-bearing
     // half: an unbounded spin here never reaches this line.
-    TEST_ASSERT(dt < 5000000000ull, "the miss must return within its bound (measured >= 5 s)");
+    TEST_ASSERT(dt < TEST_YIELD_BUDGET_NS, "the miss must return within its bound");
 }
 
 void test_cons_ring_unclaimed_on_clean_boot(void) {
@@ -5284,6 +5295,49 @@ void test_cons_episode_feed_straddling_begin(void) {
     TEST_ASSERT(err == NULL, err ? err : "feed straddling BEGIN");
 }
 
+// A renderer offers a ^D again that a full ring refuses, and a SAK falls into the offer. The
+// renderer is refused then and drops it. The next ^D is the user's, at a job in the same line
+// mode, and ends that job's input: once, and with the first press. The control has no SAK: the
+// offer is known again, and a mode write between takes it away.
+void test_cons_episode_forgets_what_the_feed_kept(void) {
+    static const u8 end[] = { CONS_EOF };
+    static u8 buf[1024];
+    struct ep_fixture f;
+    TEST_ASSERT(ep_setup(&f, false, true), "fixture (armed)");
+    const char *err = NULL;
+    for (u32 sak = 0; sak < 2 && !err; sak++) {
+        cons_test_reset();                              // which disarms it too
+        if (proc_console_episode(f.trusted, SYS_CONSOLE_EPISODE_ARM) != 0)
+                                                        { err = "premise: armed for each round"; break; }
+        cons_test_set_termios(0u);
+        while (cons_rx_input((u8)'.', false)) { }
+        cons_test_set_termios(CONS_ICANON);
+        g_window_sak = false;
+        if (cons_feed_write(end, 1) != 0L)              { err = "premise: a full ring refuses the ^D"; break; }
+        cons_test_set_window_hook(window_open_episode);
+        g_window_sak = sak != 0;
+        long again = cons_feed_write(end, 1);
+        cons_test_set_window_hook(NULL);
+        if (again != 0L || g_window_sak)                { err = "premise: and the offer again, whatever falls into it"; break; }
+        if (sak) {
+            if (!cons_episode_active() || cons_feed_write(end, 1) != -1L)
+                                                        { err = "premise: an episode refuses the renderer"; break; }
+            (void)cons_episode_end();
+        } else {
+            (void)cons_try_drain(buf, (long)sizeof(buf));
+            (void)cons_set_mode_cmd("-icanon", 7, true);
+            (void)cons_set_mode_cmd("+icanon", 7, true);
+        }
+        long took = cons_feed_write(end, 1);
+        long got  = cons_try_drain(buf, (long)sizeof(buf));
+        if (took != 1L)                                 err = "with room the ^D is taken";
+        else if (sak && got != 0L)                      err = "after the episode a ^D ends the input, with the first press";
+        else if (!sak && got != -1L)                    err = "control: one that its line mode refused goes with that";
+    }
+    ep_teardown(&f);
+    TEST_ASSERT(err == NULL, err ? err : "a SAK inside an offer");
+}
+
 // A SAK repeated during an open episode must not replace the saved pre-SAK
 // owner. S1 is unseated by the first SAK; S2 takes the empty owner slot
 // mid-episode; the second SAK unseats S2 and must leave S1 saved, so END hands
@@ -6212,14 +6266,14 @@ void test_cons_caught_note_ends_room_wait(void) {
     const u32 cap = cons_test_tx_ring_capacity();
     TEST_ASSERT(cap + 64u <= TXW_FILL_MAX, "filler must exceed the ring -- grow TXW_FILL_MAX");
     TEST_ASSERT(cons_test_tx_armed(), "TX ring must be armed or this test is vacuous");
-    for (u32 i = 0; i < TXW_FILL_MAX; i++) g_txw_fill[i] = (u8)' ';
+    for (u32 i = 0; i < TXW_FILL_MAX; i++) fx_txw_fill()[i] = (u8)' ';
     cons_test_tx_ring_free(cap, true);
 
     // A full ring: the one byte waits for room and the note ends the wait.
     struct Proc *p1 = test_caught_proc(true);
     u32 drops0 = cons_test_tx_dropped();
     uart_test_tx_stall(true);
-    long fill1  = cons_output_write(g_txw_fill, (long)cap);
+    long fill1  = cons_output_write(fx_txw_fill(), (long)cap);
     u32  waits1 = cons_test_tx_room_waits();
     struct test_caught_leg full = test_caught_run(fill1 == (long)cap ? p1 : NULL, ccw_write1,
                                                   NULL, NULL, NULL, true);
@@ -6233,7 +6287,7 @@ void test_cons_caught_note_ends_room_wait(void) {
     // for the second, and the write returns the count.
     struct Proc *p2 = test_caught_proc(true);
     uart_test_tx_stall(true);
-    long fill2  = cons_output_write(g_txw_fill, (long)(cap - 1u));
+    long fill2  = cons_output_write(fx_txw_fill(), (long)(cap - 1u));
     u32  waits2 = cons_test_tx_room_waits();
     struct test_caught_leg part = test_caught_run(fill2 == (long)(cap - 1u) ? p2 : NULL,
                                                   ccw_write2, NULL, NULL, NULL, true);
@@ -6270,13 +6324,13 @@ void test_cons_short_write_mirrors_what_went_out(void) {
     TEST_ASSERT(cap + 64u <= TXW_FILL_MAX, "filler must exceed the ring -- grow TXW_FILL_MAX");
     TEST_ASSERT(cons_test_tx_armed(), "TX ring must be armed or this test is vacuous");
     TEST_ASSERT(!cons_test_serial_silent(), "serial must be loud, or the drain takes all");
-    for (u32 i = 0; i < TXW_FILL_MAX; i++) g_txw_fill[i] = (u8)' ';
+    for (u32 i = 0; i < TXW_FILL_MAX; i++) fx_txw_fill()[i] = (u8)' ';
     cons_test_tx_ring_free(cap, true);
 
     // A caught note, nothing out.
     struct Proc *p1 = test_caught_proc(true);
     uart_test_tx_stall(true);
-    long fill1 = cons_output_write(g_txw_fill, (long)cap);
+    long fill1 = cons_output_write(fx_txw_fill(), (long)cap);
     int  arm1  = cons_drain_open();
     u32  d1a   = cons_test_drain_count();
     struct test_caught_leg full = test_caught_run(fill1 == (long)cap && arm1 == 0 ? p1 : NULL,
@@ -6290,7 +6344,7 @@ void test_cons_short_write_mirrors_what_went_out(void) {
     // A caught note, one byte out.
     struct Proc *p2 = test_caught_proc(true);
     uart_test_tx_stall(true);
-    long fill2 = cons_output_write(g_txw_fill, (long)(cap - 1u));
+    long fill2 = cons_output_write(fx_txw_fill(), (long)(cap - 1u));
     int  arm2  = cons_drain_open();
     u32  d2a   = cons_test_drain_count();
     struct test_caught_leg part = test_caught_run(fill2 == (long)(cap - 1u) && arm2 == 0 ? p2 : NULL,
@@ -6303,7 +6357,7 @@ void test_cons_short_write_mirrors_what_went_out(void) {
 
     // The #67 deadline, one byte out: this thread writes, and no note is posted.
     uart_test_tx_stall(true);
-    long fill3 = cons_output_write(g_txw_fill, (long)(cap - 1u));
+    long fill3 = cons_output_write(fx_txw_fill(), (long)(cap - 1u));
     int  arm3  = cons_drain_open();
     u32  d3a   = cons_test_drain_count();
     long rc3   = cons_output_write("  ", 2);
@@ -6351,7 +6405,7 @@ void test_cons_congested_write_whole_in_drain(void) {
     TEST_ASSERT(cap + 64u <= TXW_FILL_MAX, "filler must exceed the ring -- grow TXW_FILL_MAX");
     TEST_ASSERT(cons_test_tx_armed(), "TX ring must be armed or this test is vacuous");
     TEST_ASSERT(!cons_test_serial_silent(), "serial must be loud, or the drain takes all");
-    for (u32 i = 0; i < TXW_FILL_MAX; i++) g_txw_fill[i] = (u8)' ';
+    for (u32 i = 0; i < TXW_FILL_MAX; i++) fx_txw_fill()[i] = (u8)' ';
     cons_test_tx_ring_free(cap, true);
     g_cdw_ran = 0u;
     g_cdw_ret = -999;
@@ -6363,7 +6417,7 @@ void test_cons_congested_write_whole_in_drain(void) {
     cons_diag_line_puts(&l, "q\n");
 
     uart_test_tx_stall(true);
-    long fill   = cons_output_write(g_txw_fill, (long)(cap - 2u));
+    long fill   = cons_output_write(fx_txw_fill(), (long)(cap - 2u));
     int  arm    = cons_drain_open();
     u32  waits0 = cons_test_tx_room_waits();
     struct Thread *w = (fill == (long)(cap - 2u) && arm == 0)

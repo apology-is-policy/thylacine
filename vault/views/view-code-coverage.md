@@ -65,18 +65,19 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**854 owned · 33 unowned · 887 files (96% owned) · ~13236 unswept lines.**
+**857 owned · 34 unowned · 891 files (96% owned) · ~13491 unswept lines.**
 
-Excluded as harness and counted here rather than dropped: **108 files, ~56285 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
+Excluded as harness and counted here rather than dropped: **108 files, ~56762 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
 | area | owned | unowned | unswept lines |
 |---|---:|---:|---:|
 | usr/warp-prove | 1 | 1 | 7733 |
 | usr/ports | 19 | 5 | 1864 |
-| usr/pouch-hello | 32 | 12 | 1600 |
+| usr/pouch-hello | 32 | 12 | 1640 |
 | kernel | 214 | 10 | 1241 |
 | usr/gl-sdl-prove | 0 | 1 | 333 |
-| usr/libthyla-rs | 39 | 1 | 196 |
+| usr/halcyond | 50 | 1 | 215 |
+| usr/libthyla-rs | 40 | 1 | 196 |
 | usr/corvus | 9 | 1 | 134 |
 | usr/lib | 144 | 1 | 72 |
 | usr/bus-probe-child | 0 | 1 | 63 |
@@ -91,7 +92,6 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56285 li
 | usr/fshalt | 4 | 0 | 0 |
 | usr/gallery | 2 | 0 | 0 |
 | usr/halcyon | 2 | 0 | 0 |
-| usr/halcyond | 48 | 0 | 0 |
 | usr/haul | 6 | 0 | 0 |
 | usr/httpd | 1 | 0 | 0 |
 | usr/https | 1 | 0 | 0 |
@@ -141,10 +141,11 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56285 li
 | usr/ports/gnumake/config.h | 1357 |
 | usr/pouch-hello/pouch-hello-stream.c | 465 |
 | usr/gl-sdl-prove/gl-sdl-prove.c | 333 |
+| usr/pouch-hello/pouch-hello-pty.c | 296 |
 | kernel/include/thylacine/spinlock.h | 287 |
 | kernel/include/thylacine/smp.h | 272 |
-| usr/pouch-hello/pouch-hello-pty.c | 256 |
 | usr/ports/rust/r1-hello/src/main.rs | 233 |
+| usr/halcyond/src/ballast.rs | 215 |
 | usr/lib/libthyla-rs/src/sync.rs | 196 |
 | usr/pouch-hello/pouch-hello-sodium.c | 196 |
 | usr/ports/gnumake/generated/glob.h | 163 |

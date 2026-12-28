@@ -30,7 +30,7 @@
 #include "../../arch/arm64/timer.h"
 #include "../../arch/arm64/uaccess.h"
 
-#define SR_BUDGET_NS (6ull * 1000ull * 1000ull * 1000ull)
+#define SR_BUDGET_NS TEST_FAR_NS
 
 static bool sr_eq(const char *a, const char *b) {
     while (*a && *a == *b) { a++; b++; }
@@ -66,19 +66,19 @@ static int sr_finish(int pid) {
         proc_debug_resume(c);
         proc_table_lock_release(s);
     }
-    u64 deadline = timer_now_ns() + SR_BUDGET_NS;
+    struct test_limit deadline = test_limit(SR_BUDGET_NS);
     for (bool killed = false;;) {
         int st = -1;
         int r = wait_pid_for(pid, WAIT_WNOHANG, &st);
         if (r != 0) return r == pid && !killed ? st : -1;
-        if (timer_now_ns() >= deadline) {
+        if (!test_limit_left(&deadline)) {
             if (killed) return -1;
             killed = true;
             c = proc_find_by_pid(pid);
             irq_state_t s = proc_table_lock_acquire();
             if (c && c->state == PROC_STATE_ALIVE) proc_group_terminate(c, NOTE_SIG_KILL, "killed");
             proc_table_lock_release(s);
-            deadline = timer_now_ns() + SR_BUDGET_NS;
+            deadline = test_limit(SR_BUDGET_NS);
         }
         sched();
     }
@@ -394,9 +394,9 @@ static const struct proc_birth sr_bare = { .root_set = true };
 static void sr_orphan(void *arg) {
     u32 me = (u32)(uintptr_t)arg;
     struct Proc *self = current_thread()->proc;
-    u64 end = timer_now_ns() + SR_BUDGET_NS;
+    struct test_limit end = test_limit(SR_BUDGET_NS);
     bool told = false, gone = false;
-    while (!told && !gone && timer_now_ns() < end) {
+    while (!told && !gone && test_limit_left(&end)) {
         irq_state_t s = proc_table_lock_acquire();
         told = __atomic_load_n(&self->group_exit_msg, __ATOMIC_ACQUIRE) != NULL;
         gone = self->parent != g_sr_life.launcher;
@@ -415,9 +415,9 @@ static void sr_launcher(void *arg) {
     exits("ok");
 }
 static bool sr_reaped(int pid) {
-    u64 end = timer_now_ns() + SR_BUDGET_NS;
+    struct test_limit end = test_limit(SR_BUDGET_NS);
     int st = -1, r = 0;
-    while (pid > 0 && (r = wait_pid_for(pid, WAIT_WNOHANG, &st)) == 0 && timer_now_ns() < end) sched();
+    while (pid > 0 && (r = wait_pid_for(pid, WAIT_WNOHANG, &st)) == 0 && test_limit_left(&end)) sched();
     return pid > 0 && r == pid;
 }
 
@@ -472,14 +472,14 @@ static void sr_self_served(void *arg) {
     g_sr_own.tid  = current_thread()->tid;
     g_sr_own.proc = self;
     __atomic_store_n(&g_sr_own.ready, true, __ATOMIC_RELEASE);
-    u64 end = timer_now_ns() + SR_BUDGET_NS;
-    while (!__atomic_load_n(&self->group_exit_msg, __ATOMIC_ACQUIRE) && timer_now_ns() < end) sched();
+    struct test_limit end = test_limit(SR_BUDGET_NS);
+    while (!__atomic_load_n(&self->group_exit_msg, __ATOMIC_ACQUIRE) && test_limit_left(&end)) sched();
     el0_return_die_check();         // killed, it does not return
     exits("nobody ended it");
 }
 static bool sr_own_ready(void) {
-    u64 end = timer_now_ns() + SR_BUDGET_NS;
-    while (!__atomic_load_n(&g_sr_own.ready, __ATOMIC_ACQUIRE) && timer_now_ns() < end) sched();
+    struct test_limit end = test_limit(SR_BUDGET_NS);
+    while (!__atomic_load_n(&g_sr_own.ready, __ATOMIC_ACQUIRE) && test_limit_left(&end)) sched();
     return g_sr_own.ready;
 }
 static void sr_own_launcher(void *arg) {
@@ -515,8 +515,8 @@ static struct sr_ended sr_end_it(bool confined, int how) {
     if (confined) {
         r.gone = sr_reaped(g_sr_own.pid);
     } else {
-        u64 end = timer_now_ns() + SR_BUDGET_NS;
-        while (!sr_own_waits() && timer_now_ns() < end) sched();
+        struct test_limit end = test_limit(SR_BUDGET_NS);
+        while (!sr_own_waits() && test_limit_left(&end)) sched();
         r.waited = sr_own_waits();
     }
     if (!r.gone) {
@@ -574,8 +574,8 @@ void test_spawn_root_no_server_of_its_own(void) {
 static volatile bool g_sr_go;
 static void sr_wait_go(void *arg) {
     (void)arg;
-    u64 end = timer_now_ns() + SR_BUDGET_NS;
-    while (!__atomic_load_n(&g_sr_go, __ATOMIC_ACQUIRE) && timer_now_ns() < end) sched();
+    struct test_limit end = test_limit(SR_BUDGET_NS);
+    while (!__atomic_load_n(&g_sr_go, __ATOMIC_ACQUIRE) && test_limit_left(&end)) sched();
     exits("ok");
 }
 // The child's own code here never confines itself: what is seen is what it was born with.

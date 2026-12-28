@@ -596,6 +596,15 @@ descriptor, then the count, then the lengths of all entries, then the memory the
 [[sub-kernel-syscall-dispatch]]'s "Staging". libt and libthyla-rs have `t_vector_io`; Pouch's readv, writev, preadv, pwritev and socket
 calls are on it (0085).
 
+**The commit (2026-12-26, `dec-2026-12-26-heap-commit`).** `SYS_BURROW_COMMIT` = 148: `vaddr` (x0, page-aligned), `length`
+(x1, rounded up to a page). 0: every page of the range is there and charged, and no touch of it can
+be refused until the program changes the range itself. `-T_E_INVAL`: a zero or absurd length, an
+unaligned address, a hole, or anything but plain lazy memory that may be written. `-T_E_NOMEM`: a limit or the
+machine has no room, and only that. `-T_E_IO`: the thread is to die. Unlike the decommit it answers an errno and is
+not confined to the burrow window. libthyla-rs has `t_burrow_commit`; its heap and its `memory` module use it
+([[sub-libthyla-rs]]). `SYS__NATIVE_TOP` is 149 and `VIV_NATIVE_CEILING` 148; 147 is held for
+`SYS_SRV_PEER_CHILD`.
+
 **Offer and claim (2026-12-22, B-4 vote 5).** `SYS_OFFER` = 144: `end`, an array of
 `struct t_offer_file` (`fd`, `rights`; 8 bytes), `count` 1 to 256, `flags` 0; answers a positive
 number. `SYS_CLAIM` = 145: `end`, `number`, an array of `struct t_claim_file` (`kinds`, `rights`,
@@ -1710,3 +1719,27 @@ None is a syscall: no number, native word or Linux row was added, and the
 native `SYS_BURROW_RESERVE` / `SYS_BURROW_DECOMMIT` keep their words and their
 -1 returns. Shared anonymous memory is reachable from the Linux phenotype only
 ([[sub-kernel-syscall-dispatch]], [[sub-kernel-vivarium]]).
+
+## Memory that is there comes with its page tables (2026-12-27)
+
+No number, record or argument changed. Every call that hands out memory which is there when it returns
+now puts every last-level entry in before it does, or answers `-T_E_NOMEM` (-12) with nothing mapped
+and nothing charged ([[sub-kernel-burrow]], `burrow_fill`; ARCH 6.5). Until then the page tables were
+had at the first touch, which has nobody to answer: at an account's limit it ended the program.
+
+| Call | Before | Now |
+|---|---|---|
+| `SYS_BURROW_ATTACH` (37) | the pages charged; tables at the touch | both charged; -12 for either, -1 for the rest as before |
+| `SYS_WEFT_MAP` (82) | -1, or -12 for a refused claim | -12 for the tables too; the share is used up by it |
+| `SYS_LOOM_SETUP`, both kinds | -12 for the ring's pages | the same, and for its tables |
+| `SYS_DMA_MAP`, `SYS_MMIO_MAP`, `SYS_PCI_MAP_BAR` and its range form, `SYS_BURROW_FROM_HOSTMEM` | -1 for every refusal | -12 for the tables, -1 for the rest |
+| `SYS_JIT_CREATE_SEALED` (127) | -12 for the pages | the same, and for the tables |
+| `SYS_BURROW_MAP_FILE` (126), a writable window at a fixed address, and the phenotype's `mmap` of that shape | -12 for the copy's pages, what was there kept | the same; and -12 for its tables, when what was there has gone |
+
+A caller that tests `rc < 0` is unaffected. What a call costs is now the whole cost: a program that
+compares its account before and after an attach sees up to three pages of tables more. Lazy memory, a
+file's read-only mapping and a region that a JIT fills by writing keep their tables at the touch, because their pages
+come there too; `SYS_BURROW_COMMIT` (148) is how such memory is had beforehand. Two handlers,
+`sys_mmio_map_handler` and `sys_burrow_from_hostmem_handler`, are visible to the kernel's tests for
+`mmio_map.comes_with_its_leaves`; the other witnesses are `sys_burrow.memory_comes_with_its_leaves`,
+`weft.map_comes_with_its_leaves` and `long_loops.file_copy_has_its_leaves`.

@@ -31,7 +31,7 @@
 
 #define XS_VA    0x10000000ull
 #define XS_PAGES 16u
-#define XS_LONG  5000000000ull
+#define XS_LONG  TEST_YIELD_BUDGET_NS
 #define XS(c, msg) do { if (!(c)) return msg; } while (0)
 
 static struct {
@@ -59,9 +59,9 @@ static bool xs_is(struct Proc *p, enum proc_state want) {
     return is;
 }
 static bool xs_until(const volatile bool *flag) {
-    const u64 from = timer_now_ns();
+    struct test_limit from = test_limit(XS_LONG);
     while (!__atomic_load_n(flag, __ATOMIC_ACQUIRE)) {
-        if (timer_now_ns() - from > XS_LONG) return false;
+        if (!test_limit_left(&from)) return false;
         sched();
     }
     return true;
@@ -96,8 +96,8 @@ void test_exit_space_memory_goes_before_the_wait(void) {
         g_xs.two = two != 0;
         int pid = xs_run(xs_dies, NULL), status = -1;
         TEST_ASSERT(pid > 0, "rfork failed");
-        const u64 from = timer_now_ns();
-        while ((!g_xs.p || !xs_is(g_xs.p, PROC_STATE_ZOMBIE)) && !g_xs.error && timer_now_ns() - from < XS_LONG) sched();
+        struct test_limit from = test_limit(XS_LONG);
+        while ((!g_xs.p || !xs_is(g_xs.p, PROC_STATE_ZOMBIE)) && !g_xs.error && test_limit_left(&from)) sched();
         const bool dead = g_xs.p && xs_is(g_xs.p, PROC_STATE_ZOMBIE);
         const bool none = dead && g_xs.p->as == NULL;
         const u64 gone  = burrow_total_destroyed() - was;
@@ -158,12 +158,12 @@ static bool xt_left(void) {
 static void xt_tail(void) {
     proc_exit_tail_test_set_hook(NULL);
     __atomic_store_n(&g_xt.in_tail, true, __ATOMIC_RELEASE);
-    const u64 from = timer_now_ns();
-    while (proc_peer_waits_for_test() == g_xt.waits && !xt_left() && timer_now_ns() - from < XS_LONG)
+    struct test_limit from = test_limit(XS_LONG);
+    while (proc_peer_waits_for_test() == g_xt.waits && !xt_left() && test_limit_left(&from))
         __asm__ __volatile__("yield" ::: "memory");
     g_xt.waited = proc_peer_waits_for_test() != g_xt.waits;
-    const u64 hold = timer_now_ns() + 20000000ull;
-    while (timer_now_ns() < hold) __asm__ __volatile__("yield" ::: "memory");
+    struct test_limit hold = test_limit(20000000ull);
+    while (test_limit_left(&hold)) __asm__ __volatile__("yield" ::: "memory");
     g_xt.early = xt_left();
 }
 static void xt_peer(void *arg) {

@@ -467,13 +467,27 @@ static inline void copy_page_words(void *dst, const void *src) {
         d[w] = s[w];
 }
 
-static enum fault_result demand_page_locked(struct Proc *p,
-                                            const struct fault_info *fi,
-                                            struct file_fault_req *freq) {
-    // 1. VMA lookup.
-    struct Vma *vma = vma_lookup(p, fi->vaddr);
-    if (!vma)                            return FAULT_UNHANDLED_USER;
+// A page for a touch, zeroed: charged and allocated here, or with `stock` from a commit's
+// (mm/phys.h). `own` and the way back as there; the way back is for one that is still zero.
+static struct page *touch_page_new(struct Proc *p, struct user_stock *stock, bool own) {
+    if (stock) return user_stock_take(stock, own);
+    if (own && !proc_page_charge(p, 1)) return NULL;
+    struct page *pg = alloc_user_pages(0, KP_ZERO, proc_resource_exempt(p));
+    if (!pg && own) proc_page_uncharge(p, 1);
+    return pg;
+}
 
+static void touch_page_back(struct Proc *p, struct user_stock *stock, struct page *pg) {
+    if (stock) { user_stock_put(stock, pg, true); return; }
+    free_pages(pg, 0);
+    proc_page_uncharge(p, 1);
+}
+
+// The touch `fi` of the mapping it falls in. `stock` is a commit's, or NULL.
+static enum fault_result demand_vma_locked(struct Proc *p, struct Vma *vma,
+                                           const struct fault_info *fi,
+                                           struct file_fault_req *freq,
+                                           struct user_stock *stock) {
     // 2. Permission check vs fault type.
     //    - Write fault → VMA must permit WRITE.
     //    - Instruction fault → VMA must permit EXEC.
@@ -515,26 +529,9 @@ static enum fault_result demand_page_locked(struct Proc *p,
     if (vma->burrow->magic != VMO_MAGIC)    return FAULT_UNHANDLED_USER;
     if (burrow_byte_off >= vma->burrow->size)  return FAULT_UNHANDLED_USER;
 
-    // 4. Resolve to a backing PA. P4-Ic2 + P4-Ic5b1b: dispatch on burrow type.
-    //    - BURROW_TYPE_ANON: pages is the head of a contiguous alloc_pages
-    //      chunk; page i is at page_to_pa(pages) + i * PAGE_SIZE.
-    //      PTE attrs are MAIR_IDX_NORMAL_WB (cacheable RAM).
-    //    - BURROW_TYPE_MMIO: pa is the device PA (page-aligned, fixed);
-    //      page i is at burrow->pa + i * PAGE_SIZE.
-    //      PTE attrs are MAIR_IDX_DEVICE (nGnRnE).
-    //    - BURROW_TYPE_DMA (P4-Ic5b1b): the backing is the pinned skein owned
-    //      by the underlying KObj_DMA — one contiguous run for plain DMA, N
-    //      for a large weave — so page i resolves through kobj_dma_pa_at
-    //      rather than off a single burrow->pa (which is 0 for a DMA Burrow
-    //      precisely so nothing can read it as a base). PTE attrs are
-    //      MAIR_IDX_NORMAL_WB (cacheable RAM) — DMA buffers are
-    //      coherent on QEMU virt's VirtIO transports, so the CPU writes
-    //      with normal cache attributes and the device sees the same
-    //      bytes via snoop. From the memory that a board keeps for its
-    //      devices (mm/devmem.h) they are MAIR_IDX_NORMAL_NC, as in the
-    //      direct map: those devices do not see the caches.
+    // 4. Resolve to a backing PA, and to the MAIR index it is mapped with.
     paddr_t page_pa;
-    u32     mair_idx;   // MAIR_IDX_* per burrow type; NORMAL_NC for HOSTMEM (V-2)
+    u32     mair_idx;
     // LINEAGE L-4b: what step 5 actually installs. Defaults to the VMA's own prot
     // and is narrowed by exactly one arm -- a read fault on a COW-shared page,
     // which must land READ-ONLY so the next write comes back here to break. The
@@ -556,40 +553,17 @@ static enum fault_result demand_page_locked(struct Proc *p,
     struct page *cow_release = NULL;
     switch (vma->burrow->type) {
     case BURROW_TYPE_ANON:
-        if (!vma->burrow->pages)            return FAULT_UNHANDLED_USER;
-        page_pa = page_to_pa(vma->burrow->pages) +
-                  (burrow_byte_off & ~(u64)(PAGE_SIZE - 1));
-        mair_idx = MAIR_IDX_NORMAL_WB;
-        break;
     case BURROW_TYPE_MMIO:
-        if (!vma->burrow->kobj_mmio)        return FAULT_UNHANDLED_USER;
-        page_pa = vma->burrow->pa +
-                  (burrow_byte_off & ~(u64)(PAGE_SIZE - 1));
-        mair_idx = MAIR_IDX_DEVICE;
-        break;
     case BURROW_TYPE_DMA:
-        if (!vma->burrow->kobj_dma)         return FAULT_UNHANDLED_USER;
-        // WEAVE-SKEIN: the backing is a LIST of contiguous runs, so the page
-        // is resolved through the skein rather than by adding an offset to a
-        // single base. kobj_dma_pa_at handles nblk == 1 (plain DMA, and any
-        // weave that fits one block) as the same division, so there is no
-        // separate contiguous arm here that could drift. A 0 return is
-        // out-of-range or a malformed skein -- fail the fault rather than
-        // install a PTE to a page this object does not own.
-        page_pa = kobj_dma_pa_at(vma->burrow->kobj_dma,
-                                 burrow_byte_off & ~(u64)(PAGE_SIZE - 1));
-        if (page_pa == 0)                   return FAULT_UNHANDLED_USER;
-        mair_idx = vma->burrow->kobj_dma->uncached ? MAIR_IDX_NORMAL_NC : MAIR_IDX_NORMAL_WB;
-        break;
     case BURROW_TYPE_HOSTMEM:
-        // V-2: a subrange of a PCI hostmem BAR. Physical backing like MMIO/DMA
-        // (pa + page offset), but the attribute is the create-time host-dictated
-        // MAIR index (NORMAL_WB for CACHED, NORMAL_NC for WC) rather than a fixed
-        // Device/WB choice. kobj_pci non-NULL is the liveness guard.
-        if (!vma->burrow->kobj_pci)         return FAULT_UNHANDLED_USER;
-        page_pa = vma->burrow->pa +
-                  (burrow_byte_off & ~(u64)(PAGE_SIZE - 1));
-        mair_idx = vma->burrow->hostmem_mair;
+    case BURROW_TYPE_WATERHOLE:
+        // Its leaves were there when the call that mapped it returned (burrow_fill), and step
+        // 2b answers an access that finds one. What comes here is what exec mapped, and a leaf
+        // that a protect or an unmap took out ahead of its hold. A waterhole keeps one in each
+        // table then (leaves_go_in): it comes back into a table that is there, and needs no
+        // memory.
+        if (!burrow_pages_there(vma->burrow, burrow_byte_off, &page_pa, 1, &mair_idx))
+            return FAULT_UNHANDLED_USER;
         break;
     case BURROW_TYPE_FILE: {
         // REVENANT R-2 / I-36: the page comes from the sparse pagemap,
@@ -708,7 +682,7 @@ static enum fault_result demand_page_locked(struct Proc *p,
                     // concurrent exit in the other address space from driving the
                     // count to zero and freeing the page we are reading from
                     // (cow.tla::BUGGY_TEARDOWN_NO_PIN).
-struct page *priv = alloc_user_pages(0, KP_ZERO, proc_resource_exempt(p));
+struct page *priv = touch_page_new(p, stock, false);
                     if (!priv) return FAULT_UNHANDLED_USER;  // graceful per-Proc OOM
 
                     copy_page_words((void *)pa_to_kva(page_to_pa(priv)),
@@ -768,15 +742,11 @@ if (!burrow_lazy_swap_slot(v, slot, resident, priv)) {
         // fails the fault here -> the caller proc_fault_terminates (graceful OOM,
         // never a box extinction -- I-32; the same backstop the eager attach gives at
         // attach time, moved to fault time for the free reservation).
-        if (!proc_page_charge(p, 1))
-            return FAULT_UNHANDLED_USER;
         // The page itself is the user pool's charge (alloc_user_pages): the
         // machine-wide bound is decided at the allocation and returns at the free.
-        struct page *newpg = alloc_user_pages(0, KP_ZERO, proc_resource_exempt(p));
-        if (!newpg) {
-            proc_page_uncharge(p, 1);
-            return FAULT_UNHANDLED_USER;    // OOM -> graceful per-Proc terminate
-        }
+        // A commit's page has both charges already.
+        struct page *newpg = touch_page_new(p, stock, true);
+        if (!newpg) return FAULT_UNHANDLED_USER;
         // LINEAGE L-4b: entry site 2 of 3. ESTABLISH the COW share while newpg
         // is still private to this fault -- a page fresh from the buddy carries
         // its previous owner's count, and the two paths below that free newpg
@@ -807,16 +777,16 @@ if (!burrow_lazy_swap_slot(v, slot, resident, priv)) {
         // node OOM installs nothing and takes the same graceful per-Proc
         // terminate as a refused page.
         struct page *winner = NULL;
-        int irc = pagemap_install(&v->pm, &v->lock, slot, newpg, p->as,
-                                  proc_resource_exempt(p), &winner);
+        int irc = stock
+            ? pagemap_install_from(&v->pm, &v->lock, slot, newpg, stock, &winner)
+            : pagemap_install(&v->pm, &v->lock, slot, newpg, p->as,
+                              proc_resource_exempt(p), &winner);
         if (irc < 0) {
-            free_pages(newpg, 0);
-            proc_page_uncharge(p, 1);
+            touch_page_back(p, stock, newpg);
             return FAULT_UNHANDLED_USER;    // node OOM / cap hit -> graceful per-Proc terminate
         }
         if (irc == 1) {
-            free_pages(newpg, 0);           // a sibling won: free OUTSIDE v->lock (leaf order)
-            proc_page_uncharge(p, 1);       // we double-charged; give it back
+            touch_page_back(p, stock, newpg);   // a sibling won: back, with its charge, outside v->lock
         } else {
             winner = newpg;                 // we win -- the Burrow owns newpg now
         }
@@ -896,20 +866,6 @@ if (!burrow_lazy_swap_slot(v, slot, resident, priv)) {
         mair_idx      = MAIR_IDX_NORMAL_WB;
         break;                              // -> step-5 PTE install at vma->prot
     }
-    case BURROW_TYPE_WATERHOLE: {
-        // Every leaf is there when the call that maps it returns (burrow_fill_waterhole),
-        // and step 2b answers an access that finds it. An unmap takes them out ahead of its
-        // hold, but for one in each table (leaves_go_in): so one that is touched in between
-        // comes back into a table that is there, and needs no memory.
-        struct Burrow *v = vma->burrow;
-        spin_lock(&v->lock);
-        struct page *there = pagemap_get(&v->pm, (size_t)(burrow_byte_off / PAGE_SIZE));
-        spin_unlock(&v->lock);
-        if (!there) extinction("a waterhole with a page missing");
-        page_pa  = page_to_pa(there);
-        mair_idx = MAIR_IDX_NORMAL_WB;
-        break;
-    }
     case BURROW_TYPE_INVALID:
     default:
         return FAULT_UNHANDLED_USER;
@@ -931,9 +887,9 @@ if (!burrow_lazy_swap_slot(v, slot, resident, priv)) {
         g_cow_copy_probe_for_test(p, cow_release);
 #endif
     int rc = cow_replace
-           ? mmu_replace_user_pte_attr(p->as, proc_resource_exempt(p),
+           ? mmu_replace_user_pte_attr(p->as, stock, proc_resource_exempt(p),
                                        page_va, page_pa, install_prot, mair_idx)
-           : mmu_install_user_pte_attr(p->as, proc_resource_exempt(p),
+           : mmu_install_user_pte_attr(p->as, stock, proc_resource_exempt(p),
                                        page_va, page_pa, install_prot, mair_idx);
     if (rc != 0) vma_leaves_refund_in(p->as, vma, 1);
     // B-1a' audit F12: the copy's original is released only now, when no leaf
@@ -945,6 +901,20 @@ if (!burrow_lazy_swap_slot(v, slot, resident, priv)) {
     if (rc < 0)                          return FAULT_UNHANDLED_USER;
 
     return FAULT_HANDLED;
+}
+
+static enum fault_result demand_page_locked(struct Proc *p,
+                                            const struct fault_info *fi,
+                                            struct file_fault_req *freq) {
+    // 1. VMA lookup.
+    struct Vma *vma = vma_lookup(p, fi->vaddr);
+    return vma ? demand_vma_locked(p, vma, fi, freq, NULL) : FAULT_UNHANDLED_USER;
+}
+
+bool userland_put_in(struct Proc *p, struct Vma *vma, u64 vaddr, struct user_stock *stock) {
+    const struct fault_info fi = { .vaddr = vaddr, .is_write = true };
+    struct file_fault_req none = { 0 };     // for a file's page, which `vma` has not
+    return demand_vma_locked(p, vma, &fi, &none, stock) == FAULT_HANDLED;
 }
 
 // P3-Dc: userland_demand_page — VMA → BURROW → PTE install pipeline.

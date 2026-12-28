@@ -79,9 +79,9 @@ static bool pair_make(void) {
     if (!g_pair.t[0] || !g_pair.t[1]) return false;
     ready(g_pair.t[0]);
     ready(g_pair.t[1]);
-    u64 end = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+    struct test_limit end = test_limit(TEST_YIELD_BUDGET_NS);
     while (!pair_asleep(0) || !pair_asleep(1)) {
-        if (timer_now_ns() >= end) return false;
+        if (!test_limit_left(&end)) return false;
         sched();
     }
     return true;
@@ -263,8 +263,8 @@ void test_sched_slice_brief_sleeper(void) {
         if (!d) { made = false; if (s) thread_free(s); break; }
         s->cpu_pinned = d->cpu_pinned = true;
         ready(s);
-        u64 end = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-        while (!nap_asleep(s) && timer_now_ns() < end) sched();
+        struct test_limit end = test_limit(TEST_YIELD_BUDGET_NS);
+        while (!nap_asleep(s) && test_limit_left(&end)) sched();
         slept = nap_asleep(s);
 
         irq_state_t irq = spin_lock_irqsave(NULL);
@@ -346,8 +346,8 @@ void test_sched_slice_tick_ends_it(void) {
     t->slice_remaining = 1;
     s64 key = t->vd_t;
     spin_unlock_irqrestore(NULL, s);
-    u64 end = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (__atomic_load_n(&t->vd_t, __ATOMIC_RELAXED) == key && timer_now_ns() < end) { }
+    struct test_limit end = test_limit(TEST_YIELD_BUDGET_NS);
+    while (__atomic_load_n(&t->vd_t, __ATOMIC_RELAXED) == key && test_limit_left(&end)) { }
     s = spin_lock_irqsave(NULL);
     s64 now_key = t->vd_t, left = t->slice_remaining, since = (s64)t->switched_in_at - now_key;
     spin_unlock_irqrestore(NULL, s);

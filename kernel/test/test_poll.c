@@ -1253,7 +1253,7 @@ void test_poll_devsrv_client_wakes_on_reply_only(void) {
     TEST_ASSERT(cp_setup(&f), "fixture");
 
     g_cp_proc = f.client;  g_cp_fd = (hidx_t)f.client_h;
-    g_cp_events = POLLIN;  g_cp_timeout = 30000;
+    g_cp_events = POLLIN;  g_cp_timeout = TEST_FAR_MS;
     g_cp_result = -999; g_cp_revents = 0;
 
     TEST_ASSERT(test_dying_start(&g_poll_slot, cp_poll_entry, NULL,
@@ -1328,7 +1328,7 @@ void test_poll_devsrv_server_pollout_wakes_on_client_drain(void) {
 // timeout pass re-samples and finds the room -- so the first form of this
 // test, which asserted only the result, PASSED on the sabotaged kernel
 // (measured). The timeout is bounded so that kernel still reaps cleanly.
-#define CP_WAKE_LATE_NS (500ull * 1000ull * 1000ull)
+#define CP_WAKE_LATE_NS TEST_YIELD_BUDGET_NS
 void test_poll_devsrv_client_pollout_wakes_on_server_blocking_drain(void) {
     struct cp_fixture f;
     TEST_ASSERT(cp_setup(&f), "fixture");
@@ -1342,7 +1342,7 @@ void test_poll_devsrv_client_pollout_wakes_on_server_blocking_drain(void) {
         "c2s is full: the client is not writable");
 
     g_cp_proc = f.client;  g_cp_fd = (hidx_t)f.client_h;
-    g_cp_events = POLLOUT; g_cp_timeout = 3000;
+    g_cp_events = POLLOUT; g_cp_timeout = TEST_FAR_MS;
     g_cp_result = -999; g_cp_revents = 0;
 
     TEST_ASSERT(test_dying_start(&g_poll_slot, cp_poll_entry, NULL,
@@ -1356,14 +1356,14 @@ void test_poll_devsrv_client_pollout_wakes_on_server_blocking_drain(void) {
     TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_cp_result, __ATOMIC_ACQUIRE) != -999);
     u64 woke = timer_now_ns();
     if (!err && __atomic_load_n(&g_cp_result, __ATOMIC_ACQUIRE) == -999)
-        err = "the drain woke the client's poll (it was still parked 2 s later)";
+        err = "the drain woke the client's poll (it was still parked)";
     else if (!err && woke - drained >= CP_WAKE_LATE_NS)
         err = "the poll ended at the drain, not at its timeout pass";
     else if (!err && g_cp_result != 1)
         err = "it returns 1";
     else if (!err && g_cp_revents != POLLOUT)
         err = "revents = POLLOUT";
-    // A kernel without the walk returns at the 3 s timeout: wait it out, then
+    // A kernel without the walk returns at its timeout: wait it out, then
     // reap the poller and free its fixture. A poll that outlasts even that keeps
     // its fixture (its timeout pass still reads it), and the sweep ends it.
     if (poll_reap()) cp_teardown(&f);
@@ -1384,7 +1384,7 @@ void test_poll_devsrv_client_wakes_on_teardown(void) {
         "nothing to read and no hang-up yet");
 
     g_cp_proc = f.client;  g_cp_fd = (hidx_t)f.client_h;
-    g_cp_events = POLLIN;  g_cp_timeout = 3000;
+    g_cp_events = POLLIN;  g_cp_timeout = TEST_FAR_MS;
     g_cp_result = -999; g_cp_revents = 0;
 
     TEST_ASSERT(test_dying_start(&g_poll_slot, cp_poll_entry, NULL,
@@ -1404,7 +1404,7 @@ void test_poll_devsrv_client_wakes_on_teardown(void) {
         err = "it returns 1";
     else if ((g_cp_revents & POLLHUP) == 0)
         err = "revents carries POLLHUP (s2c.eof, the direction the client reads)";
-    // A kernel without the walk returns at the 3 s timeout: wait it out, then
+    // A kernel without the walk returns at its timeout: wait it out, then
     // reap the poller and free its fixture. A poll that outlasts even that keeps
     // its fixture (its timeout pass still reads it), and the sweep ends it.
     if (poll_reap()) cp_teardown(&f);
@@ -1450,8 +1450,8 @@ void test_poll_devsrv_client_kernel_attached_pollnval(void) {
 // round-5 backoff, whose own tsleep ended the noise poll and so had to be
 // disabled -- the same simplification the spec's die/stop cfgs show). The point
 // has tests of its own after these.
-#define BUSY_WALK_NS   (1000ull * 1000ull * 1000ull)
-#define BUSY_LATE_NS   ( 500ull * 1000ull * 1000ull)
+#define BUSY_WALK_NS   TEST_FAR_NS
+#define BUSY_LATE_NS   TEST_YIELD_BUDGET_NS
 static struct poll_waiter_list g_busy_list = POLL_WAITER_LIST_INIT;
 static u64 g_busy_first_sample_ns;     // 0 until the first sample
 static u64 g_busy_until_ns;            // first sample + BUSY_WALK_NS
@@ -1568,7 +1568,7 @@ void test_poll_the_first_due_time_ends_the_park(void) {
     struct Proc *p = make_test_proc();
     TEST_ASSERT(p != NULL, "test proc");
     // Neither the first asked nor the last, so neither the first time named nor the last is it.
-    static const u64 in_ms[DUE_OBJS] = { 3000, 10, 4000 };
+    static const u64 in_ms[DUE_OBJS] = { 2 * TEST_FAR_MS, 10, 3 * TEST_FAR_MS };
     struct pollfd fds[DUE_OBJS];
     for (u32 i = 0; i < DUE_OBJS; i++) {
         fds[i] = (struct pollfd){ .fd = due_object(p, i, in_ms[i]), .events = POLLIN };
@@ -1576,13 +1576,13 @@ void test_poll_the_first_due_time_ends_the_park(void) {
     }
     g_due_again = 50 * DUE_MS;
     u64 t0 = timer_now_ns();
-    s64 rc = sys_poll_for_proc(p, fds, DUE_OBJS, 10000);
+    s64 rc = sys_poll_for_proc(p, fds, DUE_OBJS, TEST_FAR_MS);
     u64 took = timer_now_ns() - t0;
     drop_test_proc(p);
 
     TEST_EXPECT_EQ(rc, 1L, "one object is ready");
     TEST_ASSERT(fds[1].revents == POLLIN && !fds[0].revents && !fds[2].revents, "the one that came first");
-    TEST_ASSERT(took >= 60 * DUE_MS && took < 3000 * DUE_MS, "at its later time, and not at another's");
+    TEST_ASSERT(took >= 60 * DUE_MS && took < TEST_FAR_NS, "at its later time, and not at another's");
     // Asked at the start, at the time it moved, and at the one it moved to. A park that ended at
     // the old time again and again would ask without a rest.
     TEST_ASSERT(g_due_asked[1] >= 3 && g_due_asked[1] <= 6, "a time that is past ends one park");
@@ -1593,14 +1593,14 @@ void test_poll_the_first_due_time_ends_the_park(void) {
 void test_poll_a_due_time_beside_the_deadline(void) {
     struct Proc *p = make_test_proc();
     TEST_ASSERT(p != NULL, "test proc");
-    struct pollfd fd = { .fd = due_object(p, 0, 3000), .events = POLLIN };
+    struct pollfd fd = { .fd = due_object(p, 0, TEST_FAR_MS), .events = POLLIN };
     TEST_ASSERT(fd.fd >= 0, "due fd installed");
     g_due_again = 0;
     u64 t0 = timer_now_ns();
     s64 rc = sys_poll_for_proc(p, &fd, 1, 20);
     u64 took = timer_now_ns() - t0;
     TEST_EXPECT_EQ(rc, 0L, "the deadline came before the object");
-    TEST_ASSERT(took >= 20 * DUE_MS && took < 3000 * DUE_MS, "and ended the call, not the later due time");
+    TEST_ASSERT(took >= 20 * DUE_MS && took < TEST_FAR_NS, "and ended the call, not the later due time");
 
     // On a thread of its own, which a kernel that sleeps for ever keeps.
     g_cp_proc = p;         g_cp_fd = due_object(p, 0, 10);
@@ -2654,9 +2654,9 @@ static volatile u32       g_tdd_batches, g_tdd_hooks_at_release;
 static volatile bool      g_tdd_staged;
 
 static bool tdd_wait(volatile bool *flag) {
-    u64 deadline = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+    struct test_limit deadline = test_limit(TEST_YIELD_BUDGET_NS);
     while (!__atomic_load_n(flag, __ATOMIC_ACQUIRE)) {
-        if (timer_now_ns() >= deadline) return false;
+        if (!test_limit_left(&deadline)) return false;
         sched();
     }
     return true;

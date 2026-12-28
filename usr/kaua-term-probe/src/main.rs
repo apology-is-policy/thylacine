@@ -38,6 +38,8 @@ mod storage;
 mod fund;
 #[path = "../../halcyond/src/clipboard.rs"]
 mod clipboard;
+#[path = "../../halcyond/src/spare.rs"]
+mod spare;
 #[path = "../../halcyond/src/clipbroker.rs"]
 mod clipbroker;
 #[path = "../../halcyond/src/controllers.rs"]

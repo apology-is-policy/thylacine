@@ -29,9 +29,9 @@
 //     where order = ceil_log2(page_count). Size rounded up to page_count
 //     * PAGE_SIZE. Wasted memory possible for non-power-of-two page_count
 //     (acceptable for tests; production-grade per-page allocation deferred).
-//   - burrow_map creates a VMA via vma_alloc + vma_insert. PTE installation
-//     is deferred to demand-paging via the user-mode fault path (P3-Dc);
-//     burrow_map only installs the VMA.
+//   - burrow_map creates a VMA via vma_alloc + vma_insert, and no PTE: a
+//     touch installs one (P3-Dc), or burrow_fill all of them, which every call
+//     that hands out memory that is there does.
 //   - SMP-safe lifecycle (#847): handle_count + mapping_count + the
 //     dual-counter free decision are serialized by a per-Burrow spin_lock.
 //     A multi-threaded Proc (stratumd) can have one thread close a Burrow
@@ -92,9 +92,8 @@ enum burrow_type {
     //     handle_close on the user's KObj_DMA handle and burrow_unmap on
     //     the user's VMA can race; either path drops a ref on KObj_DMA
     //     and the last one frees the pages).
-    //   - The PTE attrs at userland_demand_page time are Normal cacheable
-    //     (matches BURROW_TYPE_ANON; distinct from BURROW_TYPE_MMIO which
-    //     uses Device-nGnRnE).
+    //   - The PTE attrs are Normal cacheable (matches BURROW_TYPE_ANON;
+    //     distinct from BURROW_TYPE_MMIO which uses Device-nGnRnE).
     // burrow_unref of a DMA Burrow skips free_pages and calls
     // kobj_dma_unref(kobj_dma) to release the held reference.
     BURROW_TYPE_DMA     = 3,
@@ -347,6 +346,14 @@ struct Burrow {
     // refunds). Read under `lock`.
     bool             shared_out;
 
+    // The payer's last mapping went while a handle, its own, held the region: a call that has let
+    // the lock go in the middle has one. The last handle's drop settles then, though a fork may
+    // still map the region, for nobody of the payer's comes after it. A new mapping of the payer's
+    // takes it back, but not one that was lent to it (burrow_share_into). (A ring's pin is never
+    // beside a fork's mapping: a ring registers what is written, and a fork shares what nobody
+    // writes.) Under `lock`.
+    bool             payer_unmapped;
+
     // Set once: something writes the block past the mapping of the space that attached it.
     // The guests of a share do (SYS_WEFT_SHARE), and so does an I/O ring, which reaches its
     // own block and its registered buffers by the kernel's address, whatever has become of
@@ -386,6 +393,13 @@ struct Burrow {
     // of one addrspace_clone, which clears every cursor it set before it
     // unlocks -- NULL at all other times, and never read by anything else.
     struct Burrow   *clone_cursor;
+
+    // The slot that the count of a commit looked at last here, and the number of that count
+    // (lack_in, burrow.c). A range can go from one Burrow to another and back, and a node that
+    // the first part needs is not the second part's as well. Under the lock of the one space
+    // that maps it, and stale as soon as another count has begun.
+    u64              count_run;
+    size_t           count_slot;
 
     // ARCH 6.5 "Adjacent anonymous mappings merge" (B-3e): ANON_LAZY only.
     // Every mapping of the Burrow puts its byte offset 0 at ONE address,
@@ -492,10 +506,10 @@ struct Burrow *burrow_create_hostmem(struct KObj_PCI *kobj_pci, u64 pa,
 //   - kobj_dma->size == 0 (defensive; kobj_dma_create rejects).
 //   - SLUB OOM.
 //
-// Distinct from burrow_create_mmio at the demand-page layer: DMA Burrows
-// install Normal cacheable PTEs (CPU + device coherent on QEMU virt's
-// VirtIO transports), MMIO Burrows install Device-nGnRnE PTEs. The
-// dispatch happens in arch/arm64/fault.c::userland_demand_page.
+// Distinct from burrow_create_mmio in its leaves: DMA Burrows have Normal
+// cacheable PTEs (CPU + device coherent on QEMU virt's VirtIO transports), but
+// not those of a buffer from the memory that a board keeps for its devices
+// (mm/devmem.h), MMIO Burrows Device-nGnRnE ones. burrow_pages_there decides.
 struct Burrow *burrow_create_dma(struct KObj_DMA *kobj_dma);
 
 // REVENANT / I-36: burrow_create_file — the file-backed demand-paged text
@@ -839,7 +853,8 @@ void burrow_charge_record(struct Burrow *v, const struct Proc *p, u32 pages);
 // refund unconditionally on a nonzero scalar. Refund OUTSIDE the leaf lock --
 // these return a scalar precisely so the caller can.
 //
-// burrow_unref_settled*: handle drop. Qualifies iff this drop frees the region.
+// burrow_unref_settled*: handle drop. Qualifies iff this drop frees the region, or it is
+// the last handle's and the payer has no mapping any more (payer_unmapped).
 // burrow_release_mapping_settled_deferred: mapping drop, DEFERRED (D-3c F1,
 // above) -- returns the now-dead Burrow without freeing it, for a caller
 // holding as->lock to free after the unlock (or an image the cache should let go,
@@ -851,10 +866,15 @@ void burrow_charge_record(struct Burrow *v, const struct Proc *p, u32 pages);
 // a later observation can only ADD a reason to settle.
 //
 // burrow_unref_charged: the same drop for a caller that cannot hold the payer's space
-// still. The drop that frees the region hands its record out (zero pages: nothing was
+// still. The drop that settles hands its record out (zero pages: nothing was
 // owed), and the caller finds the space it names (proc_page_refund).
 struct burrow_charge { u64 as_id; u32 pages; };
 bool burrow_unref_charged(struct Burrow *v, struct burrow_charge *out);
+// burrow_shared_charged: for the one who has just shared the region out. The payer's last
+// unmap settles a region that is shared out by then; when it came first, and a handle held the
+// region (payer_unmapped), the record comes out here, and the sharer does not pay until the
+// guest is done.
+void burrow_shared_charged(struct Burrow *v, struct burrow_charge *out);
 bool burrow_unref_settled_in(struct Burrow *v, const struct AddrSpace *payer,
                              u32 *out_refund);
 bool burrow_unref_settled(struct Burrow *v, const struct Proc *payer,
@@ -1088,6 +1108,21 @@ int burrow_unmap_dead_in(struct AddrSpace *as, u64 vaddr, size_t length,
 // under v->lock. Lock order as->lock -> v->lock for the per-slot take.
 int burrow_decommit(struct Proc *p, u64 vaddr, size_t length);
 
+// burrow_commit: the twin (SYS_BURROW_COMMIT; ARCH 6.5 "Commit", SHARED-MEMORY-ACCOUNTING
+// 21). Every page of [vaddr, vaddr+length) that a write would have to fault for is there
+// when it returns 0, with the map's nodes and the page tables, and a page that a fork
+// shares has been copied: no touch of the range can be refused until the program changes
+// it. What that takes is counted, paid for in one step (the space's budget, the account's
+// limits, the pool) and in hand before the first page goes in.
+//
+// -T_E_NOMEM: one of the three has no room, or the machine no page. Nothing has changed,
+// unless a sibling gave back memory of the range during the call: then what is in stays,
+// zeroed, for the program may have written to it. -T_E_INVAL: a bad range, a hole, or a
+// mapping that is not plain lazy memory the program may write. -T_E_IO: the calling thread
+// is to die. The caller holds no lock. as->lock is held for a piece at a time, as in
+// burrow_decommit, and the pages are fetched and zeroed with no lock held.
+int burrow_commit(struct Proc *p, u64 vaddr, size_t length);
+
 // burrow_dontneed: the phenotype's madvise(MADV_DONTNEED) (votes 117 + 119;
 // VIVARIUM 6.21). burrow_decommit, except that a shared anonymous mapping in
 // the range is admitted too, and only unmapped: its pages stay in the Burrow
@@ -1101,7 +1136,8 @@ int burrow_dontneed(struct Proc *p, u64 vaddr, size_t length);
 // and takes the whole range from its addresses (vma_unmap_in); then what it held is given
 // back in pieces. So a refused call changes nothing, and a sibling thread finds the range
 // mapped whole or not at all. When the call returns every page is free that nothing else
-// holds, and paid for by nobody, whoever helped.
+// holds, and paid for by nobody, whoever helped, unless the thread is to die: that one does
+// not wait for a helper to end.
 //
 // The caller holds no lock and has checked that the range may go. Returns 0; the
 // detach's refusal; -T_E_IO for a thread that is to die, with nothing unmapped.
@@ -1117,10 +1153,8 @@ int burrow_detach_range(struct Proc *p, u64 vaddr, u64 length);
 // other's is left, and helps those to their ends. Others may go on unmapping for as long
 // as they like, and it waits for that, but not for a thread that is to die. So the mappings
 // of a space number PROC_VMA_MAX, as many again while one long unmap gives back, and a
-// piece for each shorter one. That counts mappings and not what they leave dead: helpers take
-// the mappings to their ends and leave the Burrows to the unmap's own call. While that waits
-// for its CPU, the next long unmap may start, so a thread can be owed the records of as many
-// Burrows as its own unmap had mappings. It frees them as soon as it runs.
+// piece for each shorter one. What they leave dead is a piece for each thread too: who
+// releases it frees it before it takes more (struct vma_gone).
 int  burrow_unmap_ahead(struct Proc *p, u64 vaddr, u64 length);
 void burrow_gone_end(struct AddrSpace *as, struct vma_gone *gone);
 
@@ -1244,7 +1278,7 @@ int burrow_share_into(struct Proc *dst, struct Burrow *v, u64 vaddr, u32 prot);
 struct Burrow *burrow_create_waterhole(size_t size, bool exempt);
 
 // Maps [offset, offset + length) of waterhole `v` at `vaddr`, R or RW, without a leaf:
-// burrow_fill_waterhole puts them in. Counts the WHOLE object against p's shared-in limit,
+// burrow_fill puts them in. Counts the WHOLE object against p's shared-in limit,
 // whatever part is mapped, because any part keeps the whole alive; the VMA carries
 // VMA_FLAG_SHARED_IN, so its teardown gives that back, a fork is refused, and no
 // protect, decommit or partial detach touches it.
@@ -1257,15 +1291,45 @@ struct Burrow *burrow_create_waterhole(size_t size, bool exempt);
 int burrow_map_waterhole(struct Proc *p, struct Burrow *v, u64 vaddr,
                          size_t length, u32 prot, u64 offset);
 
-// Every leaf of the mapping just made, SCHED_LOOP_STRIDE a hold, so that no touch of it
-// needs memory once the program has the address. Called with p->as->lock held, in the hold
-// that made it; the lock is free after. The page tables are charged to p's space as any
-// mapping's are.
+// The `n` pages of `v` from byte `off` on (page-aligned, all inside it), and the MAIR index
+// they are mapped with, for memory that is there from its birth: an eager block, a device's
+// window, a DMA buffer, host memory, a waterhole, a sealed code region. The one place that
+// knows, for a touch (arch/arm64/fault.c) and for burrow_fill. False for any other type, and
+// for a page that is not there.
+bool burrow_pages_there(struct Burrow *v, u64 off, paddr_t *pa, u32 n, u32 *mair);
+
+// Every leaf of the mapping of all or a part of `v` just made at [vaddr, vaddr + length),
+// SCHED_LOOP_STRIDE a hold. A call that hands out memory which is there owes its caller
+// the page tables too (ARCH 6.5): had at the touch, they are refused at the touch, and
+// that ends the program. `v` is as burrow_pages_there wants it. Called with p->as->lock
+// held, in the hold that made the mapping, and with a reference to `v` of the caller's own;
+// the lock is free after. The page tables are charged to p's space as any mapping's are.
 //   -T_E_NOMEM  a page table is refused: the mapping has gone, and all that it cost
-//   -T_E_IO     the thread is to die; the mapping stands, with the leaves so far
-// A sibling may unmap it between two holds. Then the rest is left out, and the answer is 0,
-// as if that had come after the call.
-int burrow_fill_waterhole(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length);
+//   -T_E_IO     the thread is to die; the mapping stands, with the leaves so far, or, refused a
+//               page table before that, some of it does
+// A sibling may unmap or protect some of it between two holds. What is left of it then has its
+// leaves, with the rights that are left, and the answer is as if that had come after the call.
+int burrow_fill(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length);
+
+// The same for lazy memory of the program's own, mapped RW with all of its pages there: a
+// file's private copy. A fork between two holds shares those pages, so the leaves are had as
+// burrow_commit has them, all paid for before the first goes in. Called without the lock, once
+// the mapping is made and what it replaced has gone. The answers are burrow_fill's; what a
+// refusal takes out gives its pages back too.
+int burrow_fill_private(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length);
+
+// For a mapping that the kernel takes out by itself, whatever becomes of the thread: the
+// mapping of `v` that is exactly [vaddr, vaddr + length), and nothing else that a sibling has
+// put there. Its leaves go SCHED_LOOP_STRIDE a hold; a touch in between puts one back, and
+// nobody finds the mapping gone before all of it is. Called with no lock held. No fork copies
+// the space meanwhile: the caller holds copies off, or `v` is lent memory that it holds a
+// reference to, and a space that maps such is not copied.
+//
+// burrow_unmap_made: false when it is not there. The other takes only the leaves, all but the
+// last piece, for a caller with a hold of its own to follow; it compares `v` and does not
+// follow it, and leaves a space alone that a death path walks.
+bool burrow_unmap_made(struct Proc *p, struct Burrow *v, u64 vaddr, size_t length);
+void burrow_made_leaves_ahead(struct AddrSpace *as, const struct Burrow *v, u64 vaddr, size_t length);
 
 // The direct-map address of page `slot` of waterhole `v`, which the caller holds a
 // reference to; NULL past its end. Good for as long as the reference: a waterhole's

@@ -1,0 +1,192 @@
+#!/usr/bin/expect -f
+# A graphical session at the limit of its memory account, reached by what others and its own terminals
+# take (SHARED-MEMORY-ACCOUNTING 21). Its heap is refused, uses the ballast, and the session goes on: it stops the
+# histories, says so, and lays another ballast once there is room.
+#
+# `capacity-probe under` runs the session in an account of its own and sets the limit by lines typed there, as
+# in ls-halcyon-relief. In a terminal `capacity-probe talk` prints 2,000 lines a second and asks for no memory,
+# so it is the session's history that grows.
+#
+#   used:   the limit comes down to what is taken. The history wants its next piece, is refused, and the
+#           ballast goes. Without one the session ends here.
+#   told:   the user is told that memory is short.
+#   deeper: under that limit, the help card, another scale, the picker, a new terminal and another
+#           workspace are asked for. Each runs code that has not run yet. They may be refused, and a terminal
+#           that began without all its memory may end; the others and the session stand.
+#   back:   with the limit gone there is a ballast again within seconds, if there is none yet (a workspace that is
+#           hidden gives its pixels back), a terminal opens, and a command in it runs.
+#   again:  a program prints in that terminal, the limit comes down a second time, and it is all the same.
+#
+# Needs an image with the Instrument profile, whose login starts the shell:
+# THYLACINE_HALCYON_PROFILE=instrument tools/build.sh kernel --config ci.
+set ::env(THYLACINE_ACCEL) hvf
+source [file join [file dirname [info script]] lib.exp]
+source [file join [file dirname [info script]] under-limit.tcl]
+set repo $lc_repo
+set qmp [lc_qmp_sock]
+
+# Whether the session has a ballast, by what it said last; the program of each terminal's pane; and the programs that
+# began without all their memory, which end if they are refused more. Any other terminal has had all it will ever
+# need, so none of those ends at the limit.
+set there 1
+array set program {}
+array set short {}
+proc heard {where line} {
+    global there program short
+    switch -glob -- $line {
+        "halcyond: the ballast is used*" { set there 0 }
+        "halcyond: the ballast is back*" { set there 1 }
+        "halcyond: session tile leaf=* spawned pid=*" {
+            regexp {leaf=(\d+) spawned pid=(\d+)} $line -> leaf pid
+            set program($leaf) $pid
+        }
+        "kaua-term: pid *: memory is short: this terminal ends*" {
+            regexp {pid (\d+):} $line -> pid
+            set short($pid) 1
+            lc_step "$where: $line"
+        }
+        "halcyond: session tile leaf=* disconnected*" {
+            regexp {leaf=(\d+)} $line -> leaf
+            if {![info exists program($leaf)] || ![info exists short($program($leaf))]} {
+                lc_fail "$where: a terminal that had its memory has ended, $line"
+            }
+            lc_step "$where: $line"
+        }
+        "halcyond: session tile leaf=* crashed*" { lc_fail "$where: a terminal is lost, $line" }
+        "halcyond: session logout*" - "capacity-probe: under ended*" { lc_fail "$where: the session is gone, $line" }
+        "capacity-probe: FAIL*" { lc_fail "$where: $line" }
+    }
+}
+
+# The next line that a program says, "" when none comes in `secs`. Every wait below reads by this one, for a line that
+# another pattern eats is heard by nobody.
+proc next {where secs} {
+    set line ""
+    lc_within $secs {
+        -re {EXTINCTION:|(?:halcyond|kaua-term|capacity-probe): [^\r\n]*[\r\n]} { set line [string trim $expect_out(0,string)] }
+        timeout {}
+        eof { lc_fail "EOF: $where" }
+    }
+    if {$line eq "EXTINCTION:"} { lc_extinction_fail $where }
+    heard $where $line
+    return $line
+}
+
+# Until a program says `want`, for `secs` seconds in all; none may say one of `never` before it.
+proc says {where secs want {never {}}} {
+    set end [expr {[clock milliseconds] + 1000 * $secs}]
+    while {[clock milliseconds] < $end} {
+        set line [next $where 1]
+        if {[string match $want $line]} { return $line }
+        foreach bad $never { if {[string match $bad $line]} { lc_fail "$where: $line" } }
+    }
+    lc_fail "$where: not said within $secs s: $want"
+}
+
+# As under-limit.tcl has them, read by `next`.
+proc room {n} {
+    lc_raw_send "room $n\r" "the limit: room $n"
+    set line [says "room $n" 20 "capacity-probe: under room $n: * KiB taken*"]
+    lc_step $line
+}
+proc terminal {what} {
+    set line [says $what 40 "halcyond: session tile leaf=* spawned pid=*" {"halcyond: session tile leaf=* refused*"}]
+    regexp {leaf=(\d+)} $line -> leaf
+    return $leaf
+}
+
+# The session stands for `secs` seconds.
+proc stands {where secs} {
+    set end [expr {[clock milliseconds] + 1000 * $secs}]
+    while {[clock milliseconds] < $end} { next $where 1 }
+}
+
+# A terminal of its own that prints, and prints on.
+proc printing {what} {
+    global program short
+    key "meta_l+n"
+    set tile [terminal $what]
+    stands $what 2
+    if {[info exists short($program($tile))]} { lc_fail "$what: there is memory, and the terminal began without it" }
+    typed "/bin/capacity-probe talk 600\n"
+    after 3000
+    return $tile
+}
+
+# What comes of a limit within five seconds: the ballast is `used`, a terminal has `ended`, or `nothing`.
+proc came {where} {
+    set end [expr {[clock milliseconds] + 5000}]
+    while {[clock milliseconds] < $end} {
+        set line [next $where 1]
+        switch -glob -- $line {
+            "halcyond: the ballast is used*" { lc_step "$where: $line"; return used }
+            "halcyond: session tile leaf=* disconnected*" { return ended }
+        }
+    }
+    return nothing
+}
+
+# The limit comes down to what is taken, and the ballast goes. The caches may have given something back since the
+# limit was set, so it is set until the word comes. The terminal that prints may be one that began at a limit, and
+# end: then another is opened for the next try.
+proc used {where} {
+    for {set i 1} {$i <= 12} {incr i} {
+        room 0
+        switch -- [came $where] {
+            used { lc_step "$where: after $i settings of the limit"; return }
+            ended { room all; after 1000; printing "$where: another terminal that prints" }
+        }
+    }
+    lc_fail "$where: nothing of the session's heap was refused, so this shows nothing"
+}
+
+# The limit goes, and there is a ballast within ten seconds, if there is none yet.
+proc free {where} {
+    global there
+    room all
+    lc_step "$where: the ballast is [expr {$there ? {there already} : {not there yet}}]"
+    set end [expr {[clock milliseconds] + 10000}]
+    while {!$there} {
+        if {[clock milliseconds] >= $end} { lc_fail "$where: no ballast within 10 s" }
+        next $where 1
+    }
+}
+
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+instrument_or_skip
+set one [session_under_a_limit]
+key "meta_l+2"
+after 1000
+printing "the terminal that prints"
+
+used "the first time"
+says "the first time" 10 "halcyond: status notice \"Memory is short; history stops growing until some is free\"*"
+lc_pass "at its limit the session lives on its ballast and tells the user"
+
+foreach chord {meta_l+slash esc meta_l+equal meta_l+0 meta_l+t esc meta_l+n meta_l+3 meta_l+2 meta_l+f meta_l+f} {
+    key $chord
+    stands "$chord at the limit" 1
+}
+stands "after the chords" 5
+lc_pass "help, scale, picker, a new terminal and other workspaces at the limit: the session stands"
+
+free "the limit gone"
+key "meta_l+4"
+after 1000
+key "meta_l+n"
+set four [terminal "a terminal after the shortage"]
+after 1500
+typed "capacity-probe session\n"
+says "a command after the shortage" 20 "capacity-probe: session account=*"
+lc_pass "with the limit gone there is a ballast again, and a new terminal works"
+
+typed "capacity-probe talk 600\n"
+after 11000
+used "the second time"
+says "the second time" 10 "halcyond: status notice \"Memory is short;*"
+free "the limit gone again"
+stands "at the end" 3
+lc_pass "the same a second time"
+lc_quit
+exit 0

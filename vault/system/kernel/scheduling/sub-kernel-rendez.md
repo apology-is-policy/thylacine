@@ -9,7 +9,7 @@ guarded-by: [inv-i9, inv-i8]
 validated-by: [spec-scheduler, spec-tsleep, spec-death-wake, gate-smp]
 locks: [lock-wait, lock-timerwait, lock-rendez]
 created: 2026-08-01
-updated: 2026-12-14
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -101,7 +101,8 @@ that are not obvious.
   no return until the stop lifts; a `child_exit` is its control, one variable
   away ([[sub-kernel-notes]]).
 - `sleep_brief(r, cond, arg)` (2026-12-26) is for a wait that nothing but CPUs bounds: the wait
-  for a fork's copy ([[sub-kernel-addrspace]]), through `poll_block_brief_locked`. It publishes
+  for a fork's copy ([[sub-kernel-addrspace]]), through `poll_block_brief_locked`, and an unmap's
+  for whoever still frees a piece of what it took ([[sub-kernel-burrow]]). It publishes
   no kind, so to the pick of a caught note the thread is in no wait: it may be designated and
   keeps what it is designated for. Published as a wait that holds, it made a sibling's `poll`
   end with `-T_E_INTR` in its place (audit round 41, F1). And only a death that is decided ends

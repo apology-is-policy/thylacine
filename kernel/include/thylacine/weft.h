@@ -435,6 +435,7 @@ struct weft_binding {
     struct weft_binding      *reap_next;
     u64                       orphan_since_ns;
     u64                       reap_pass;    // the last sweep that looked at it
+    u64                       ahead_pass;   // the last that took its leaves ahead, or had no need to
     const struct p9_attached *sess_att;
     const struct p9_client   *sess_cl;
 #ifdef KERNEL_TESTS
@@ -443,6 +444,9 @@ struct weft_binding {
     bool                      reap_test_only;
 #endif
 };
+
+// The registry's entries, for every server together.
+#define WEFT_MAX_SHARES 64u
 
 // Register a per-flow ring `v` (netd's backing ANON Burrow) owned by `owner`
 // (the registering netd Proc, for owner-death GC). Takes the I-30 registration
@@ -475,6 +479,18 @@ struct Burrow *weft_share_claim_from(u64 share_id, u64 owner_stripes,
 // (proc_seat_relayed_stripes). Takes the process-table lock: hold none above it.
 struct Burrow *weft_share_claim_offered(u64 share_id, u64 server_stripes,
                                         struct retain_claim *sharer);
+
+// Give back a share that a session's server named to nobody: whoever asked for it died
+// before the answer came. The claim of weft_share_claim_offered and its locks; nothing when
+// the id is claimed, disarmed or not that server's to offer. The sharer's charge ends here
+// if its own mapping has gone. The last hold of the block frees it: hold no lock.
+void weft_share_give_back(u64 share_id, u64 server_stripes);
+
+// The sharer may unmap its memory before anybody comes for the share. Drops a claimed pin of
+// such a share: what the sharer pays goes back to its space, if no guest has it mapped.
+void weft_pin_drop(struct Burrow *v);
+// The same when a guest has mapped it: the guest is counted for it now.
+void weft_sharer_settle(struct Burrow *v);
 
 // GC every UN-claimed share owned by `owner` (drops each registration pin). The
 // share_outlives_flow backstop: a netd that registered a ring but died before

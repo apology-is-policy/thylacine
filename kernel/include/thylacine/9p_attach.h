@@ -71,6 +71,7 @@ struct p9_client;
 struct Spoor;
 struct p9_spoor_transport;
 struct p9_closer_entry;
+struct p9_late_shares;
 struct p9_again;
 struct SrvAgain;
 
@@ -150,6 +151,7 @@ struct p9_attached {
     // a time. All under the closer lock (9p_attach.c).
     struct p9_closer_entry      *closer_head;
     struct p9_closer_entry      *closer_tail;
+    struct p9_late_shares       *late;     // the closer's too: what late Rwefts named
     struct p9_attached          *closer_next;
     bool                         closer_queued;
     bool                         closer_busy;
@@ -353,6 +355,11 @@ int p9_closer_start(void);
 // over from a program that is gone. The end of the machine waits for them.
 u32 p9_closer_jobs_left(void);
 
+#ifdef KERNEL_TESTS
+// The session's list of late shares stands as if it were full (of ~0, ~1 ..), or is empty again.
+void p9_late_shares_full_for_test(struct p9_attached *a, bool full);
+#endif
+
 // Observability (tests; the counters are cumulative since boot).
 struct p9_closer_stats {
     u32 threads;         // closers alive, idle or busy
@@ -367,7 +374,7 @@ struct p9_closer_stats {
     u64 dropped;         // entries that needed no Tclunk: the session died
                          // (its fids with it) or the fid was not bound
     u64 refused;         // entries left live on a live session (reported)
-    u64 jobs;            // close jobs run (p9_attached_defer_close)
+    u64 jobs;            // close jobs run (p9_attached_defer_close), late shares apart
     u64 job_errors;      // runs lost on a live session (reported): a job's, or a
                          // last close's that no program hears
     u64 spawned;

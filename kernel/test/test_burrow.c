@@ -640,6 +640,40 @@ void test_burrow_settled_drop_retains_nonfinal_charge(void) {
     proc_free(p);
 }
 
+// The payer unmaps a block that a call of its own holds and another space maps too, as a fork's child
+// does. Its last handle settles then, unless the payer has mapped the block again.
+static const char *settled_by_a_handle(struct Proc *payer, struct Proc *child, bool again) {
+    const u64 va = 0x40000000ull, len = 2 * PAGE_SIZE;
+    const u32 paid = payer->as->page_count;
+    struct Burrow *v = burrow_create_anon(len, false);
+    if (!v) return "burrow_create_anon";
+    if (!addrspace_charge_pages(payer->as, 2, false)) return "fixture: room for two pages";
+    burrow_charge_record(v, payer, 2);
+    if (burrow_map(payer, v, va, len, VMA_PROT_RW) != 0 || burrow_map(child, v, va, len, VMA_PROT_RW) != 0) return "fixture: mapped twice";
+    if (burrow_detach_range(payer, va, len) != 0) return "fixture: the payer unmaps it";
+    if (payer->as->page_count != paid + 2 || charge_held(v, payer->as) != 2) return "a handle of the payer's keeps the charge";
+    if (again && burrow_map(payer, v, va, len, VMA_PROT_RW) != 0) return "fixture: mapped again";
+    u32 back = 0;
+    if (burrow_unref_settled(v, payer, &back)) return "the child still maps it";
+    if (back) addrspace_uncharge_pages(payer->as, back);
+    if (back != (again ? 0u : 2u)) return again ? "the new mapping keeps the charge" : "the last handle settles what no mapping of the payer's can";
+    if (again && burrow_detach_range(payer, va, len) != 0) return "fixture: unmapped again";
+    if (payer->as->page_count != paid) return "the payer pays for nothing in the end";
+    return burrow_detach_range(child, va, len) != 0 ? "fixture: the child unmaps it" : NULL;
+}
+void test_burrow_settled_by_the_last_handle(void) {
+    snap_counters();
+    struct Proc *payer = proc_alloc(), *child = proc_alloc();
+    TEST_ASSERT(payer && child, "proc_alloc failed");
+    const char *once = settled_by_a_handle(payer, child, false), *twice = once ? NULL : settled_by_a_handle(payer, child, true);
+    payer->state = child->state = PROC_STATE_ZOMBIE;
+    proc_free(payer);
+    proc_free(child);
+    TEST_ASSERT(!once, once);
+    TEST_ASSERT(!twice, twice);
+    TEST_EXPECT_EQ(destroyed_since_snap(), (u64)2, "both are freed");
+}
+
 void test_burrow_settled_drop_exact_payer(void) {
     snap_counters();
     struct Proc *payer = proc_alloc();

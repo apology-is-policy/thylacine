@@ -27,7 +27,9 @@
 
 extern crate alloc;
 
+use alloc::rc::Rc;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 /// The op-set version. In-process consumers ignore it; the H-6 wire
 /// encoding (little-endian, length-prefixed) carries it per list.
@@ -188,6 +190,50 @@ impl Cartoon {
     }
 }
 
+/// Held of a frame's list before it is painted: this many ops, or this many glyphs.
+pub const HELD_OPS: usize = 1024;
+pub const HELD_RUNS: usize = 4096;
+
+/// Where the author of a frame puts it: a list, and the pixels it is for. What is held of the list
+/// goes onto them as it comes, so a frame takes the same memory whatever is in it. Without pixels
+/// the whole list is the caller's.
+pub struct Canvas<'a> {
+    pub cart: &'a mut Cartoon,
+    onto: Option<(&'a mut [u32], usize)>,
+}
+
+impl<'a> Canvas<'a> {
+    pub fn list(cart: &'a mut Cartoon) -> Canvas<'a> {
+        Canvas { cart, onto: None }
+    }
+
+    /// `px` is the frame's, rows of `w`.
+    pub fn onto(cart: &'a mut Cartoon, px: &'a mut [u32], w: usize) -> Canvas<'a> {
+        Canvas { cart, onto: Some((px, w)) }
+    }
+
+    /// Whether what is held can be painted before the frame is done.
+    pub fn paints(&self) -> bool {
+        self.onto.is_some()
+    }
+
+    /// Between two ops, wherever many can follow one another.
+    #[inline]
+    pub fn flow(&mut self, atlas: &AtlasStore) {
+        if self.cart.ops.len() >= HELD_OPS || self.cart.runs.len() >= HELD_RUNS {
+            self.paint(atlas);
+        }
+    }
+
+    /// What is held, painted and let go, its blobs too. The author ends the frame with it.
+    pub fn paint(&mut self, atlas: &AtlasStore) {
+        if let Some((px, w)) = self.onto.as_mut() {
+            execute(&*self.cart, atlas, &self.cart.blobs, &mut **px, *w, None);
+            self.cart.reset();
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The atlas store: alpha pages + the glyph table.
 
@@ -223,6 +269,29 @@ pub struct AtlasStore {
     pub glyphs: Vec<GlyphEntry>,
 }
 
+/// How the packer comes by more room than it begins with: an empty list for so many, or None when
+/// there is no memory to spare. A glyph it then has no place for is refused.
+#[derive(Clone, Copy)]
+pub struct Room {
+    pub page: fn(usize) -> Option<Vec<u8>>,
+    pub glyphs: fn(usize) -> Option<Vec<GlyphEntry>>,
+}
+
+impl Default for Room {
+    fn default() -> Room {
+        fn list<T>(n: usize) -> Option<Vec<T>> {
+            let mut v = Vec::new();
+            v.try_reserve_exact(n).ok()?;
+            Some(v)
+        }
+        Room { page: list, glyphs: list }
+    }
+}
+
+/// The glyphs a store begins with places for, and the most it keeps places for over a `regen`.
+const FIRST_GLYPHS: usize = 256;
+const KEPT_GLYPHS: usize = 4096;
+
 /// Shelf packer state for one page under construction.
 struct Shelf {
     x: u32,
@@ -244,6 +313,8 @@ pub struct AtlasPacker {
     /// be, because the untrusted stream decides how many distinct glyphs
     /// one frame paints.
     max_pages: u32,
+    room: Room,
+    crowded: bool,
 }
 
 impl AtlasPacker {
@@ -255,7 +326,18 @@ impl AtlasPacker {
             page_h,
             shelf: Shelf { x: 0, y: 0, h: 0 },
             max_pages: 0,
+            room: Room::default(),
+            crowded: false,
         }
+    }
+
+    pub fn set_room(&mut self, room: Room) {
+        self.room = room;
+    }
+
+    /// Whether a glyph was refused, since the last `regen`, that fits a page.
+    pub fn crowded(&self) -> bool {
+        self.crowded
     }
 
     /// Bound the store at `n` pages (0 = unbounded): past it `insert`
@@ -275,7 +357,8 @@ impl AtlasPacker {
 
     /// Insert one alpha bitmap (`w x h`, rows tight) with its bearing;
     /// returns the glyph id, or None when the bitmap can never fit (larger
-    /// than a page) or the store is at its page cap. An insert that fills
+    /// than a page), or the store is at its page cap or gets no more memory
+    /// (`crowded`). The first page and the first glyphs are not refused. An insert that fills
     /// the current page opens a new one WITHOUT a gen bump (pages are
     /// append-only within a gen); `regen()` is the author's explicit reset
     /// for eviction, which is what bumps.
@@ -292,7 +375,8 @@ impl AtlasPacker {
             let ny = self.shelf.y + self.shelf.h;
             self.shelf = Shelf { x: 0, y: ny, h: 0 };
         }
-        if self.shelf.y + h > self.page_h && !self.open_page() {
+        if self.shelf.y + h > self.page_h && !self.open_page() || !self.has_place() {
+            self.crowded = true;
             return None;
         }
         let page_idx = (self.store.pages.len() - 1) as u32;
@@ -315,22 +399,52 @@ impl AtlasPacker {
         Some(id)
     }
 
-    /// Drop every page and glyph and bump the generation: the author's
+    /// Drop every glyph and every page but the first, which the next glyph
+    /// needs, and bump the generation: the author's
     /// eviction point (a stylesheet/size change). Ops authored against the
     /// old gen skip harmlessly at execute (the 13.2 stale rule).
     pub fn regen(&mut self) {
-        self.store.pages.clear();
+        self.store.pages.truncate(1);
         self.store.glyphs.clear();
+        if self.store.glyphs.capacity() > KEPT_GLYPHS {
+            self.store.glyphs = Vec::new();
+        }
         self.store.gen += 1;
         self.shelf = Shelf { x: 0, y: 0, h: 0 };
+        self.crowded = false;
     }
 
-    /// Open a page; false (and nothing opened) at the page cap.
+    /// A place for one more glyph in the table.
+    fn has_place(&mut self) -> bool {
+        let (n, places) = (self.store.glyphs.len(), self.store.glyphs.capacity());
+        if places == 0 {
+            self.store.glyphs = Vec::with_capacity(FIRST_GLYPHS);
+        } else if n == places {
+            let Some(mut more) = (self.room.glyphs)(2 * places) else {
+                return false;
+            };
+            more.extend_from_slice(&self.store.glyphs);
+            self.store.glyphs = more;
+        }
+        true
+    }
+
+    /// Open a page; false (and nothing opened) at the page cap, or when it is
+    /// not the first and there is no memory for it.
     fn open_page(&mut self) -> bool {
         if self.max_pages != 0 && self.store.pages.len() >= self.max_pages as usize {
             return false;
         }
-        let alpha = alloc::vec![0u8; (self.page_w * self.page_h) as usize];
+        let bytes = (self.page_w * self.page_h) as usize;
+        let alpha = if self.store.pages.is_empty() {
+            alloc::vec![0u8; bytes]
+        } else {
+            let Some(mut page) = (self.room.page)(bytes) else {
+                return false;
+            };
+            page.resize(bytes, 0);
+            page
+        };
         self.store.pages.push(AtlasPage { w: self.page_w, h: self.page_h, alpha });
         self.shelf = Shelf { x: 0, y: 0, h: 0 };
         true
@@ -340,11 +454,12 @@ impl AtlasPacker {
 // ---------------------------------------------------------------------------
 // Blobs (decoded rasters for `Op::Image`).
 
-/// A decoded ARGB raster halcyond owns; `argb` rows are `w`-tight.
+/// A decoded ARGB raster halcyond owns; `argb` rows are `w`-tight. A clone shares the pixels.
+#[derive(Clone)]
 pub struct Blob {
     pub w: u32,
     pub h: u32,
-    pub argb: Vec<u32>,
+    pub argb: Rc<Vec<u32>>,
 }
 
 /// The blob table an executor is handed. Ids index it; an out-of-range id
@@ -366,29 +481,34 @@ impl BlobStore {
 }
 
 impl Blob {
-    /// Nearest-neighbor resample to `dw x dh`. The v0 letterbox scaler: the
-    /// author (halcyond's layout) scales a source raster to the reserved rect
-    /// so the executor stays a 1:1 blitter (`Op::Image` paints native size --
-    /// lib header + the H-7/I-47 note). Bilinear is a later refinement; an
-    /// empty/zero request yields an empty blob (fail-safe, like every other
-    /// malformed reference here).
-    pub fn scaled(&self, dw: u32, dh: u32) -> Blob {
-        if dw == 0 || dh == 0 || self.w == 0 || self.h == 0 {
-            return Blob { w: 0, h: 0, argb: Vec::new() };
+    /// The rows `rows` of `src`, a raster of `w` x `h`, resampled to `dw` x `dh`; as many as it has. Nearest
+    /// neighbor: the author (halcyond's layout) scales a source raster to the reserved rect so the executor
+    /// stays a 1:1 blitter (`Op::Image` paints native size -- lib header + the H-7/I-47 note). Bilinear is a
+    /// later refinement. An empty or malformed request yields an empty blob (fail-safe, like every other
+    /// malformed reference here), and None is want of memory for the pixels, which `list` is asked for: an
+    /// empty list with room for so many.
+    pub fn resampled(
+        src: &[u32],
+        (w, h): (u32, u32),
+        (dw, dh): (u32, u32),
+        rows: Range<u32>,
+        list: impl FnOnce(usize) -> Option<Vec<u32>>,
+    ) -> Option<Blob> {
+        let (from, to) = (rows.start, rows.end.min(dh));
+        if dw == 0 || from >= to || w == 0 || h == 0 || (src.len() as u64) < w as u64 * h as u64 {
+            return Some(Blob { w: 0, h: 0, argb: Rc::new(Vec::new()) });
         }
-        if dw == self.w && dh == self.h {
-            return Blob { w: self.w, h: self.h, argb: self.argb.clone() };
-        }
-        let mut argb = Vec::with_capacity((dw as usize) * (dh as usize));
-        for y in 0..dh {
-            let sy = ((y as u64 * self.h as u64) / dh as u64) as u32;
-            let srow = (sy * self.w) as usize;
-            for x in 0..dw {
-                let sx = ((x as u64 * self.w as u64) / dw as u64) as u32;
-                argb.push(self.argb[srow + sx as usize]);
+        let mut argb = list(dw as usize * (to - from) as usize)?;
+        for y in from..to {
+            let sy = (y as u64 * h as u64 / dh as u64) as usize;
+            let row = &src[sy * w as usize..][..w as usize];
+            if dw == w {
+                argb.extend_from_slice(row);
+            } else {
+                argb.extend((0..dw).map(|x| row[(x as u64 * w as u64 / dw as u64) as usize]));
             }
         }
-        Blob { w: dw, h: dh, argb }
+        Some(Blob { w: dw, h: to - from, argb: Rc::new(argb) })
     }
 }
 
@@ -875,7 +995,7 @@ mod tests {
     fn image_composites_src_over() {
         let mut px = surface(2, 1);
         let mut blobs = BlobStore::new();
-        blobs.blobs.push(Blob { w: 2, h: 1, argb: vec![0xFFFF_FFFF, 0x00FF_FFFF] });
+        blobs.blobs.push(Blob { w: 2, h: 1, argb: vec![0xFFFF_FFFF, 0x00FF_FFFF].into() });
         let mut c = Cartoon::new();
         c.ops.push(Op::Image { blob_id: 0, x: 0, y: 0, w: 2, h: 1 });
         execute(&c, &AtlasStore { gen: 0, pages: Vec::new(), glyphs: Vec::new() },
@@ -1384,14 +1504,44 @@ mod tests {
         assert!(q.insert(2, 2, &[1u8; 4], 0, 0).is_some(), "shelf 1 on the same page");
         assert!(q.insert(2, 2, &[1u8; 4], 0, 0).is_some());
         assert!(q.insert(2, 2, &[1u8; 4], 0, 0).is_none(), "the page is full and a second is past the cap");
+        assert!(p.crowded() && !q.insert(5, 5, &[0; 25], 0, 0).is_some());
         p.regen();
-        assert_eq!(p.store.pages.len(), 0);
+        assert_eq!((p.store.pages.len(), p.crowded()), (1, false), "the next glyph needs a page at once");
         assert!(p.insert(4, 4, &[3u8; 16], 0, 0).is_some(), "the regen reopened the store");
+        assert_eq!(p.store.pages[0].alpha, [3u8; 16]);
         // Unbounded (the default) still grows.
         let mut u = AtlasPacker::new(4, 4);
         for _ in 0..5 {
             assert!(u.insert(4, 4, &[0u8; 16], 0, 0).is_some());
         }
         assert_eq!(u.store.pages.len(), 5);
+    }
+
+    #[test]
+    fn packer_refuses_what_there_is_no_memory_for_and_goes_on_with_one_page() {
+        fn none<T>(_: usize) -> Option<Vec<T>> {
+            None
+        }
+        let mut p = AtlasPacker::new(64, 64);
+        p.set_room(Room { page: none, glyphs: none });
+        assert!(p.insert(65, 1, &[0; 65], 0, 0).is_none() && !p.crowded(), "no store has room for that");
+        for round in 0..3 {
+            for _ in 0..4 {
+                assert!(p.insert(32, 32, &[7; 1024], 0, 0).is_some(), "round {round}: the first page is had");
+            }
+            assert!(!p.crowded() && p.insert(32, 32, &[7; 1024], 0, 0).is_none() && p.crowded());
+            assert_eq!((p.store.pages.len(), p.store.glyphs.len()), (1, 4));
+            p.regen();
+        }
+        // The table's places end before the page does.
+        for _ in 0..FIRST_GLYPHS {
+            assert!(p.insert(1, 1, &[7], 0, 0).is_some());
+        }
+        assert!(!p.crowded() && p.insert(1, 1, &[7], 0, 0).is_none() && p.crowded());
+        p.set_room(Room::default());
+        for k in 0..2 * FIRST_GLYPHS {
+            let id = p.insert(1, 1, &[7], k as i32, 0).unwrap() as usize;
+            assert_eq!((id, p.store.glyphs[id].left), (FIRST_GLYPHS + k, k as i32), "the table moved whole");
+        }
     }
 }

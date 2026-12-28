@@ -359,7 +359,7 @@ impl RailBar {
         if w == 0 || h == 0 {
             return;
         }
-        let (cart, zones) = rail_list(model, ink, w, h, sheet, gs);
+        let (cart, zones) = gs.whole(|gs| rail_list(model, ink, w, h, sheet, gs));
         let px = surf.pixels();
         cartoon::execute(
             &cart,

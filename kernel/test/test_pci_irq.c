@@ -158,9 +158,9 @@ void test_pci_restart_placement(void) {
 #include "../../arch/arm64/mmio.h"
 #include "../../arch/arm64/timer.h"
 static bool rng_used(volatile u16 *used, u16 expected) {
-    u64 deadline = timer_now_ns() + 1000000000ull;
+    struct test_limit deadline = test_limit(TEST_YIELD_BUDGET_NS);
     while (*used != expected) {
-        if (timer_now_ns() >= deadline) return false;
+        if (!test_limit_left(&deadline)) return false;
         __asm__ volatile("yield" ::: "memory");
     }
     __asm__ volatile("dsb sy" ::: "memory");
@@ -391,9 +391,9 @@ void test_pci_intx_recovery(void) {
         struct pci_irq_event event = {0};
         if (pci_irq_wait(ka, 1, &event) != -T_E_IO || !masked(&a) ||
             gic_intid_enabled(intid)) good = false;
-        u64 until = timer_now_ns() + 110000000ull;
+        struct test_limit until = test_limit(110000000ull);
         if (round == 0) {
-            while (timer_now_ns() < until) sched_yield_hint();
+            while (test_limit_left(&until)) sched_yield_hint();
             kb = pci_irq_create(b.pci, PCI_IRQ_INTX, 0, &error);
             if (kb || error != -T_E_IO) good = false; // old subscriber still owns ticket
             if (kb) { kobj_irq_unref(kb); kb = NULL; }
@@ -403,7 +403,7 @@ void test_pci_intx_recovery(void) {
             kb = pci_irq_create(b.pci, PCI_IRQ_INTX, 0, &error);
             if (kb || error != -T_E_IO) good = false; // cooldown survives last close
             if (kb) { kobj_irq_unref(kb); kb = NULL; }
-            while (timer_now_ns() < until) sched_yield_hint();
+            while (test_limit_left(&until)) sched_yield_hint();
         }
         ka = pci_irq_create(a.pci, PCI_IRQ_INTX, 0, &error);
         if (!ka || pci_irq_arm(ka)) { good = false; goto out; }
@@ -509,7 +509,7 @@ static s64 pci_poll_rc;
 static u64 pci_poll_ns;
 static volatile bool pci_poll_exited;
 static void pci_poll_entry(void) {
-    pci_poll_rc = sys_poll_for_proc(pci_poll_proc, &pci_poll_fd, 1, 5000);
+    pci_poll_rc = sys_poll_for_proc(pci_poll_proc, &pci_poll_fd, 1, TEST_FAR_MS);
     pci_poll_ns = timer_now_ns();
     test_kthread_park_terminal(&pci_poll_exited);
 }
@@ -544,7 +544,7 @@ void test_pci_irq_poll(void) {
                masked(&f), "poll and WAIT leave the ticket and the mask");
 
     // Still asserted: the same ticket comes back after the retry delay. Nothing
-    // signals that, so only the due time can end this poll before its 5 s.
+    // signals that, so only the due time can end this poll before its own time.
     u64 t0 = timer_now_ns();
     POLL_CHECK(pci_irq_complete(k, e.generation, e.sequence) == -T_E_AGAIN, "the retry is held back");
     struct poll_park park = { .due_ns = 0 };
@@ -556,11 +556,11 @@ void test_pci_irq_poll(void) {
     poll_waiter_list_unregister(&pw);
     POLL_CHECK(early == POLLIN ? seen >= t0 + 100000ull : due >= t0 + 100000ull,
                "before its time the endpoint names it");
-    s64 rc = sys_poll_for_proc(p, &fd, 1, 5000);
+    s64 rc = sys_poll_for_proc(p, &fd, 1, TEST_FAR_MS);
     u64 t1 = timer_now_ns();
     POLL_CHECK(rc == 1 && fd.revents == POLLIN, "the poll ends when the ticket falls due");
     POLL_CHECK(t1 >= t0 + 100000ull, "not before");
-    POLL_CHECK(t1 < t0 + 2000000000ull, "and not at its own timeout");
+    POLL_CHECK(t1 < t0 + TEST_YIELD_BUDGET_NS, "and not at its own timeout");
     f.config[PCI_CFG_STATUS] = 0;
     POLL_CHECK(pci_irq_wait(k, 1, &e) == 1 && pci_irq_complete(k, e.generation, e.sequence) == 0,
                "the ticket is spent");
@@ -577,7 +577,7 @@ void test_pci_irq_poll(void) {
     POLL_CHECK(test_kthread_join_free(poller, &pci_poll_exited), "the poller came back");
     poller = NULL;
     POLL_CHECK(pci_poll_rc == 1 && pci_poll_fd.revents == POLLHUP, "a revocation is a hang-up");
-    POLL_CHECK(pci_poll_ns < t0 + 2000000000ull, "said at once");
+    POLL_CHECK(pci_poll_ns < t0 + TEST_YIELD_BUDGET_NS, "said at once");
 cleanup_poll:
     if (poller) {
         (void)pci_irq_disable(k);

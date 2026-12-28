@@ -12,7 +12,7 @@ hazards: [haz-driver-panic-dos]
 abis: []
 design: ["docs/NET-DESIGN.md", "docs/NET-THROUGHPUT.md", "docs/NET-CLOSE-DESIGN.md"]
 created: 2026-07-31
-updated: 2026-12-25
+updated: 2026-12-27
 ---
 ## Purpose
 
@@ -378,8 +378,9 @@ the 11-byte Rreaddir overhead — the net-2d F1 parity with `h_read`).
   conversation's state is in `Net.udp`, a [[sub-dgram]] `Table` under the same
   numbers, and `unsent` says what the network still owes it.
 - `WeftFlow { ring_va, ring_size, share_id }` — netd's own mapping of
-  the 256 KiB / 64-entry per-flow ring; detached at the last unref
-  (the ShareBoundedByFlow netd half).
+  the 256 KiB / 64-entry per-flow ring; at the last unref the share is taken
+  back, if no guest claimed it, and the mapping detached (the
+  ShareBoundedByFlow netd half; test `a_share_nobody_came_for_ends_with_its_flow`).
 - `Net`: both stacks, the slots, `udp`, `listeners`, `retired`, `udp_leaving` (the
   sockets of closed conversations with datagrams still to send), the pending
   accepts, the DNS and DHCP sockets, `ifc: IfConfig`, the per-protocol counters.
@@ -527,8 +528,10 @@ net-2d/3d/4d/8d/weft-7):
 - Names: only the lease's first resolver is asked, nothing is cached, and there
   is no `ptr` and no `aaaa`.
 - Weft #289 (a transient `SYS_WEFT_MAP` failure pins a flow byte-copy
-  — the consumed-id idempotence; the kernel-side `SYS_WEFT_UNSHARE` GC
-  is the fix) — carried here until the weft sweep mints its own note.
+  — the consumed-id idempotence: netd is not told whether a share was mapped, and
+  one ring may have one mapping, so it does not share it again) — carried here until
+  the weft sweep mints its own note. The same flow is left when its asker dies before
+  the answer comes: the kernel gives that share back.
 
 ## Caveats
 

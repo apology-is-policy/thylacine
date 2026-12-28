@@ -57,7 +57,14 @@ pub fn table_bytes(w: u32, h: u32) -> u64 {
 /// longest command it shows.
 pub const CARD: (i32, i32) = (480, 256);
 /// The least that `Keep::on` keeps for a program itself.
-const OWN: u64 = 2 << 20;
+pub const OWN: u64 = 2 << 20;
+
+/// What a frame of text over a whole `w` by `h` display takes of a program's heap at most, whatever its
+/// letters and their colours: three bytes for two pixels, as halcyond lays it out, and 2 MiB at the least,
+/// for all else on a small one.
+pub fn frame_bytes(w: u32, h: u32) -> u64 {
+    (w as u64 * h as u64 / 2).saturating_mul(3).max(OWN)
+}
 
 /// The room in its account that a program keeps when it asks for pixels, in bytes. What it touches
 /// next is above all the glyphs of what it shows. Without that room a window could take the bytes that
@@ -73,12 +80,12 @@ pub struct Keep {
 impl Keep {
     pub const NONE: Keep = Keep { own: 0, card: 0 };
 
-    /// On a `w` by `h` display at `pct` percent: a byte for each of its pixels, which no glyphs on
-    /// it cover more than, and 2 MiB at the least, for all else on a small one; and a card's pixels.
+    /// On a `w` by `h` display at `pct` percent: what a frame on it takes, which is more than its glyphs
+    /// do; and a card's pixels.
     pub fn on(w: u32, h: u32, pct: u16) -> Keep {
         let pct = scale::nearest_pct(pct);
         let card = |logical| scale::ipx(logical, pct) as u32;
-        Keep { own: (w as u64 * h as u64).max(OWN), card: funded_bytes(card(CARD.0), card(CARD.1)) }
+        Keep { own: frame_bytes(w, h), card: funded_bytes(card(CARD.0), card(CARD.1)) }
     }
 }
 
@@ -197,8 +204,9 @@ mod tests {
     fn a_program_keeps_room_for_what_it_paints_and_for_a_card() {
         assert_eq!(Keep::on(1280, 800, 100), Keep { own: 2 << 20, card: 2 << 20 });
         assert_eq!(Keep::on(0, 0, 100).own, 2 << 20);
-        assert_eq!(Keep::on(3840, 2160, 100).own, 3840 * 2160);
-        assert_eq!(Keep::on(u32::MAX, u32::MAX, 100).own, (u32::MAX as u64).pow(2));
+        assert_eq!(Keep::on(1920, 1080, 100).own, 3_110_400);
+        assert_eq!(Keep::on(3840, 2160, 100).own, 12_441_600);
+        assert_eq!(Keep::on(u32::MAX, u32::MAX, 100).own, u64::MAX);
         assert!(Keep::on(1280, 800, 200).card > Keep::on(1280, 800, 100).card);
         assert_eq!(Keep::on(1280, 800, 0), Keep::on(1280, 800, 100), "a scale that there is not");
         assert_eq!(Keep::on(1280, 800, u16::MAX), Keep::on(1280, 800, 200));
