@@ -71,8 +71,12 @@ pub enum Event {
     /// The commit may or may not have landed. Never retried: the user may copy again.
     CopyUnknown,
     CopyFailed(Why),
-    /// The whole clipboard, checked as text. Nothing is delivered before this.
-    Pasted(Vec<u8>),
+    /// The whole clipboard, checked as text, and the generation that text is. Nothing
+    /// is delivered before this.
+    Pasted {
+        generation: u64,
+        text: Vec<u8>,
+    },
     PasteFailed(Why),
     ModeRefused(Failure),
 }
@@ -140,12 +144,14 @@ enum PasteStage {
     Get,
     Reading {
         transfer: u64,
+        generation: u64,
         length: usize,
         bytes: Vec<u8>,
     },
     /// All read. The bytes are the host's however the release goes.
     Releasing {
         transfer: u64,
+        generation: u64,
         result: Result<Vec<u8>, Why>,
     },
 }
@@ -500,6 +506,7 @@ impl Client {
                     transfer,
                     length,
                     bytes,
+                    ..
                 } => {
                     if bytes.len() < *length {
                         let request = Request::Read {
@@ -606,7 +613,9 @@ impl Client {
                 ..
             }) => self.events.push_back(Event::CopyUnknown),
             Some(Job::Copy { .. }) => self.events.push_back(Event::CopyFailed(why)),
-            Some(Job::Paste(PasteStage::Releasing { result, .. })) => self.deliver_paste(result),
+            Some(Job::Paste(PasteStage::Releasing {
+                generation, result, ..
+            })) => self.deliver_paste(generation, result),
             Some(Job::Paste(_)) => self.events.push_back(Event::PasteFailed(why)),
             Some(Job::Release { .. }) | None => {}
         }
@@ -615,9 +624,9 @@ impl Client {
         self.link = Link::Closing;
     }
 
-    fn deliver_paste(&mut self, result: Result<Vec<u8>, Why>) {
+    fn deliver_paste(&mut self, generation: u64, result: Result<Vec<u8>, Why>) {
         self.events.push_back(match result {
-            Ok(bytes) => Event::Pasted(bytes),
+            Ok(text) => Event::Pasted { generation, text },
             Err(why) => Event::PasteFailed(why),
         });
     }
@@ -777,8 +786,11 @@ impl Client {
         // A release that fails has nothing left to protect.
         let transfer = match self.job.as_ref() {
             Some(Job::Paste(PasteStage::Releasing { .. })) => {
-                if let Some(Job::Paste(PasteStage::Releasing { result, .. })) = self.job.take() {
-                    self.deliver_paste(result);
+                if let Some(Job::Paste(PasteStage::Releasing {
+                    generation, result, ..
+                })) = self.job.take()
+                {
+                    self.deliver_paste(generation, result);
                 }
                 return;
             }
@@ -862,7 +874,9 @@ impl Client {
             (
                 Some(Job::Paste(PasteStage::Get)),
                 Response::Clipboard {
-                    transfer, length, ..
+                    transfer,
+                    generation,
+                    length,
                 },
             ) => {
                 // length was bounded by the decoder, so this cannot be a hostile size.
@@ -876,11 +890,13 @@ impl Client {
                 self.job = Some(Job::Paste(if length == 0 {
                     PasteStage::Releasing {
                         transfer,
+                        generation,
                         result: Ok(bytes),
                     }
                 } else {
                     PasteStage::Reading {
                         transfer,
+                        generation,
                         length,
                         bytes,
                     }
@@ -889,6 +905,7 @@ impl Client {
             (
                 Some(Job::Paste(PasteStage::Reading {
                     transfer,
+                    generation,
                     length,
                     mut bytes,
                 })),
@@ -906,6 +923,7 @@ impl Client {
                 self.job = Some(Job::Paste(if bytes.len() < length {
                     PasteStage::Reading {
                         transfer,
+                        generation,
                         length,
                         bytes,
                     }
@@ -914,11 +932,20 @@ impl Client {
                         Ok(_) => Ok(bytes),
                         Err(_) => Err(Why::Malformed),
                     };
-                    PasteStage::Releasing { transfer, result }
+                    PasteStage::Releasing {
+                        transfer,
+                        generation,
+                        result,
+                    }
                 }));
             }
-            (Some(Job::Paste(PasteStage::Releasing { result, .. })), Response::Cancelled) => {
-                self.deliver_paste(result);
+            (
+                Some(Job::Paste(PasteStage::Releasing {
+                    generation, result, ..
+                })),
+                Response::Cancelled,
+            ) => {
+                self.deliver_paste(generation, result);
             }
             (
                 Some(Job::Copy {

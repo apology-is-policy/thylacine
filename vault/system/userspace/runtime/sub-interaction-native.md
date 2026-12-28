@@ -46,7 +46,9 @@ private connection whatever the server is doing.
 - `report_mode`, `copy`, `paste` and `cancel` pump before they return, so a host cannot
   start something and then sleep past it.
 - `take_event` yields what the client decided: `Copied`, `CopyUnknown`, `CopyFailed`,
-  `Pasted`, `PasteFailed`, `ModeRefused`.
+  `Pasted`, `PasteFailed`, `ModeRefused`. `Pasted` carries the text and the generation
+  that text is, taken from the answer that opened the transfer: a copy that lands while
+  the bytes are read makes a later generation and leaves the transfer's text alone.
 - Only the thread that made the `Host` may use it, as with the ring.
 
 ## Mechanism

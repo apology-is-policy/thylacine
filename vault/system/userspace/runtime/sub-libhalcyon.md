@@ -1094,7 +1094,8 @@ use, and a Get changes nothing, so the first key after a trusted-path episode wo
 A commit is never retried. Once its record has been handed to the transport, a lost
 connection or a missed deadline reports `CopyUnknown`; a refusal the server chose is
 a definite `CopyFailed`. A paste is delivered whole and checked as text, or not at
-all. A failed job's open transfer is released first, since it holds one of the
+all, and with the generation of the snapshot it was read from, so a host can tell
+whether what it holds is still the clipboard's text. A failed job's open transfer is released first, since it holds one of the
 session's slots until it expires. `cancel` closes the connection, because only that is
 sure to end a request the server has stopped answering.
 

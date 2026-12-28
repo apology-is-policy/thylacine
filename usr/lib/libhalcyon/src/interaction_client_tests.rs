@@ -16,9 +16,16 @@ struct Wire {
     refusal: Option<i32>,
 }
 
+fn pasted(generation: u64, text: Vec<u8>) -> Event {
+    Event::Pasted { generation, text }
+}
+
 struct Server {
     clipboard: Vec<u8>,
     generation: u64,
+    /// Somebody else's copies land as soon as a Get is answered. The text of the
+    /// transfer stays, as the real server's snapshot does.
+    overtaken: bool,
     wires: [Wire; 2],
     /// Requests seen, in order.
     log: Vec<Operation>,
@@ -51,6 +58,7 @@ impl Server {
         Self {
             clipboard: Vec::new(),
             generation: 0,
+            overtaken: false,
             wires: Default::default(),
             log: Vec::new(),
             modes: Vec::new(),
@@ -102,9 +110,11 @@ impl Server {
             }
             Request::Get { .. } => {
                 self.transfer += 1;
+                let generation = self.generation;
+                self.generation += 2 * u64::from(self.overtaken);
                 Response::Clipboard {
                     transfer: self.transfer,
-                    generation: self.generation,
+                    generation,
                     length: self.clipboard.len() as u32,
                 }
                 .encode(id)
@@ -325,7 +335,7 @@ fn a_short_read_and_a_short_write_change_nothing() {
     s.clipboard = text(40_000);
     c.paste(0).unwrap();
     drive(&mut c, &mut s, 0);
-    assert_eq!(c.take_event(), Some(Event::Pasted(text(40_000))));
+    assert_eq!(c.take_event(), Some(pasted(0, text(40_000))));
 }
 
 #[test]
@@ -705,7 +715,7 @@ fn a_paste_nothing_answered_goes_again_on_a_fresh_connection() {
     assert_eq!(c.take_event(), None, "the host hears nothing of it");
     let at = c.next_deadline().unwrap();
     assert_eq!(drive(&mut c, &mut s, at), vec!["connect"]);
-    assert_eq!(c.take_event(), Some(Event::Pasted(text(10))));
+    assert_eq!(c.take_event(), Some(pasted(0, text(10))));
     assert_eq!(c.reruns(), 1);
     assert!(c.is_bound());
 }
@@ -750,7 +760,7 @@ fn a_second_loss_is_reported_and_the_next_job_has_its_own_chance() {
     assert_eq!(c.take_event(), None);
     let at = c.next_deadline().unwrap();
     drive(&mut c, &mut s, at);
-    assert_eq!(c.take_event(), Some(Event::Pasted(text(10))));
+    assert_eq!(c.take_event(), Some(pasted(0, text(10))));
     assert_eq!(c.reruns(), 2);
 
     s.cut = Some(Operation::GetClipboard);
@@ -826,7 +836,7 @@ fn a_paste_delivers_only_when_whole_and_released() {
     assert_eq!(c.take_event(), None, "the release is still in flight");
     // A lost release costs nothing: every byte is already here.
     c.cancel();
-    assert_eq!(c.take_event(), Some(Event::Pasted(text(40_000))));
+    assert_eq!(c.take_event(), Some(pasted(0, text(40_000))));
 }
 
 #[test]
@@ -836,7 +846,7 @@ fn an_empty_clipboard_pastes_empty() {
     c.paste(0).unwrap();
     drive(&mut c, &mut s, 0);
     assert_eq!(s.operations(Operation::ReadClipboard), 0);
-    assert_eq!(c.take_event(), Some(Event::Pasted(Vec::new())));
+    assert_eq!(c.take_event(), Some(pasted(0, Vec::new())));
 }
 
 #[test]
@@ -993,6 +1003,37 @@ fn a_read_longer_than_the_record_it_announces_ends_the_connection() {
 }
 
 #[test]
+fn a_paste_names_the_generation_it_read_and_not_the_one_there_is_now() {
+    // Nothing to read, one read and three; the release answered, refused and lost.
+    for length in [0, 10, 40_000] {
+        for release in ["answered", "refused", "lost"] {
+            let mut s = Server::new();
+            s.clipboard = text(length);
+            s.generation = 7;
+            s.overtaken = true;
+            let mut c = bound(&mut s, 0);
+            match release {
+                "refused" => s.refuse = vec![(Operation::Cancel, ENOENT)],
+                "lost" => s.hold = Some(Operation::Cancel),
+                _ => {}
+            }
+            c.paste(0).unwrap();
+            drive(&mut c, &mut s, 0);
+            if release == "lost" {
+                assert_eq!(c.take_event(), None);
+                c.cancel();
+            }
+            assert_eq!(s.generation, 9, "somebody else copied in between");
+            assert_eq!(
+                c.take_event(),
+                Some(pasted(7, text(length))),
+                "{length} {release}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_second_copy_commits_against_the_generation_it_read() {
     let mut s = Server::new();
     let mut c = bound(&mut s, 0);
@@ -1048,13 +1089,13 @@ fn an_errno_on_any_other_reply_ends_the_connection_too() {
         drive(&mut c, &mut s, 0);
         match op {
             // The bytes were whole, so they are the host's however the release went.
-            Operation::Cancel => assert!(matches!(c.take_event(), Some(Event::Pasted(_)))),
+            Operation::Cancel => assert!(matches!(c.take_event(), Some(Event::Pasted { .. }))),
             // Nothing was answered yet, so the job goes again.
             Operation::GetClipboard => {
                 assert_eq!(c.take_event(), None);
                 let at = c.next_deadline().unwrap();
                 drive(&mut c, &mut s, at);
-                assert_eq!(c.take_event(), Some(Event::Pasted(text(10))));
+                assert_eq!(c.take_event(), Some(pasted(0, text(10))));
             }
             _ => assert_eq!(c.take_event(), Some(Event::PasteFailed(Why::Lost)), "{op:?}"),
         }
@@ -1077,7 +1118,10 @@ fn a_refusal_that_spoils_the_fid_ends_the_connection_and_the_next_job_works() {
         assert_eq!(s.closes, 1, "{errno}");
         c.paste(SEC).unwrap();
         drive(&mut c, &mut s, SEC);
-        assert!(matches!(c.take_event(), Some(Event::Pasted(_))), "{errno}");
+        assert!(
+            matches!(c.take_event(), Some(Event::Pasted { .. })),
+            "{errno}"
+        );
     }
 }
 
@@ -1095,7 +1139,7 @@ fn a_badhandle_on_a_job_ends_the_connection_and_the_next_job_works() {
     assert_eq!(s.closes, 1);
     c.paste(SEC).unwrap();
     drive(&mut c, &mut s, SEC);
-    assert!(matches!(c.take_event(), Some(Event::Pasted(_))));
+    assert!(matches!(c.take_event(), Some(Event::Pasted { .. })));
 }
 
 #[test]
