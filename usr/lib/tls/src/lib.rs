@@ -27,7 +27,7 @@ use rustls::time_provider::TimeProvider;
 use rustls::unbuffered::{
     ConnectionState, EncodeError, EncodeTlsData, EncryptError, UnbufferedStatus, WriteTraffic,
 };
-use rustls::{ClientConfig, Error as RustlsError, RootCertStore};
+use rustls::{CertificateError, ClientConfig, Error as RustlsError, RootCertStore};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 
@@ -79,6 +79,14 @@ pub enum TlsError {
     Io,
     /// A rustls error (cert verification, alert, unsupported parameters).
     Rustls(RustlsError),
+}
+
+impl TlsError {
+    /// The certificate is refused because its time has not begun. On a machine without a date they all are.
+    pub fn is_not_valid_yet(&self) -> bool {
+        use CertificateError::{NotValidYet, NotValidYetContext};
+        matches!(self, TlsError::Rustls(RustlsError::InvalidCertificate(NotValidYet | NotValidYetContext { .. })))
+    }
 }
 
 impl From<RustlsError> for TlsError {

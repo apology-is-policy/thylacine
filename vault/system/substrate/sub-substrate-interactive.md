@@ -49,6 +49,7 @@ code:
   - tools/interactive/ls-gfx-quake.exp
   - tools/interactive/ls-gfx-session-image.exp
   - tools/interactive/ls-gfx-throttle.exp
+  - tools/interactive/ls-gfx-windows.exp
   - tools/interactive/manual.exp
   - tools/interactive/ls-gfx-gl.exp
   - tools/interactive/ls-gfx-panes.exp
@@ -65,7 +66,7 @@ locks: []
 abis: []
 design: ["docs/LIFE-SUPPORT.md"]
 created: 2026-08-01
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -170,6 +171,11 @@ qualify a thirty-two-controller/multiple-session allocation guarantee.
   fails some, so a pass after a failed attempt keeps rc 0 but prints
   `LS-CI: UNEXPLAINED` and the scenario's name after the verdict, on both exits.
   Each failed attempt's evidence stays in `ls-ci-<name>.attempt<N>.{log,steps}`.
+- An attempt whose scenario passed fails all the same when the console says that a program's buffer was lost
+  (`devices: NAME leaves N KiB behind`, [[sub-substrate-gates]]).
+- `ls-gfx-windows` opens and closes a small window and ten of the whole display, 117 MiB in turn, and compares `/ctl/memory` before and after: what is
+  free has come back, and `given` has not grown. A first form wanted no such line at all, and was red on a good kernel: the kernel's own tests leave some pages behind on
+  purpose. The small one matters, for a large one is in several pieces and has no one address that `SYS_DMA_MAP` could tell.
 - A needle reads one console write. The kernel keeps one write whole against other
   writers and promises nothing between two, so a needle across two can miss when
   another process's line lands inside. `tools/check-console-lines.py`, run by
@@ -541,7 +547,8 @@ has the four steps for any scenario: `lc_pool`, `lc_disk`, `lc_cut_power` and `l
 All lanes read one `system.img` (`lc_system_disk`), since no machine can write to it. `ls-system-disk` gives the pool
 a file of the host owner's in a directory of the system's, takes it away again, and holds the disk's sum after three
 starts against the one before. `ls-system-disk-no` starts without that disk, without the pool, with a disk of zeros and
-with one of another build: each start has to say its line and end. It needs no login, so any image will do.
+with one of another build: each start has to say its line and end, and to leave the pool's file as it was. The last start is a
+good one, which does write to the pool: the look at the file's time can see that. It needs no login, so any image will do.
 
 `ls-lean-accounts` is for an image without the start's probes and skips on any other.
 `tools/check-production.sh --all` bakes one, runs it, and takes only its PASS for a pass: a default

@@ -11,6 +11,8 @@ code:
   - kernel/include/thylacine/env.h
   - kernel/test/test_env.c
   - kernel/random.c
+  - arch/arm64/rng200.c
+  - arch/arm64/rng200.h
   - kernel/chacha20.c
   - kernel/include/thylacine/random.h
   - kernel/include/thylacine/chacha20.h
@@ -273,18 +275,50 @@ randomization derives the kernel's publicly visible load offset from **the same
 seed**, so it is entropy someone can partially observe. It is mixed in as
 material — through a deliberately different avalanche function, so the two
 derivations do not correlate ([[inv-i16]]) — but it does not count toward
-readiness. Only the CPU's own generator, or a pull from the host, flips the gate.
+readiness. Only the CPU's own generator, or a pull from a device, flips the gate.
 The boot's two collections are the only ones that find these seeds: the boot
 then wipes them from the tree ([[sub-kernel-dtb]]), and the collections of a
 running system go without, which costs nothing, since the same bytes are in the
 pool already.
 Since vote 18 (2026-10-26) the gate is also the boot's: a pool still unseeded
-after the boot's virtio-rng reseed stops the boot before any EL0 code runs
+after the boot's reseed from the devices stops the boot before any EL0 code runs
 ([[sub-kernel-boot-sequence]]), so userspace never meets the refusal, and
 exec's `AT_RANDOM` draw fails the exec rather than serve zeros
-([[sub-kernel-exec]]). A target with neither source -- the bare-metal RPi 400
-until W4 lands the BCM2711 HW RNG driver -- now refuses userspace where it
-used to run with a fail-closed `/dev/random` and a zero canary.
+([[sub-kernel-exec]]). A target with no source refuses userspace.
+
+**On a Raspberry Pi 4 or CM4 the source is the BCM2711's own generator**
+(`arch/arm64/rng200.c`, since 2026-12-28), for its A72 has no RNDR and there is no
+host. `rng200_init`, from the Dev's init, starts it when it is off, so that its
+warm-up (0x40000 bits, 262 ms at the vendor's clock) passes while the boot goes on; one
+that already runs is left as it is, since firmware may be using it. The boot's reseed
+waits up to 1 s in each of three tries, a reseed of a running system 10 ms. Five
+rules, each with a case and a planted fault in `tools/test-rng200.py`:
+
+- **All words or none.** The two failure bits of its status are asked before every
+  word and once more behind the last. What came before a refusal is wiped.
+- **No word comes again**, neither in one pull nor as one of eight that are kept of
+  earlier pulls: the first of the last one, and one each that is taken anew at every
+  2nd, 4th ... 128th. A generator that goes in a circle of up to 128 pulls is refused
+  before it has gone round three times. Random words are refused as well, one pull of ten
+  in 34 million, which costs a new start.
+- **A refusal starts it anew**, both resets, its FIFO emptied and the threshold set
+  again, and the caller does not wait for that: the next pull finds it well.
+- **One that is only slow is left alone for the first second after a start.** A busy
+  system reseeds more often than once in 262 ms, and starting it at each of those
+  waits would keep it from ever giving a word.
+- **Every wait ends**, by the clock and by a count of rounds for a clock that stands.
+
+It is in no public manual: the registers are what four other systems' drivers agree on
+(`docs/BOARD-MEMORY-DESIGN.md` section 15). Its count of all bits is not read, for
+emulators differ in what it says. The kernel holds its page ([[sub-kernel-hwcap]]):
+whoever has it knows, or picks, what the pool is seeded with. Only an emulator (QEMU
+11.2) has run it so far.
+
+**A reseed that gets nothing strong is said**, once for the first of a row, on the
+console: `random: a reseed FAILED: ...`. The pool serves on, for its stream holds; but
+whoever has read its state can follow it from there, and until 2026-12-28 nothing told
+(the pull's result was dropped). RNDR counts as strong here as it does for the gate.
+`kern_random.failed_reseed_is_said` takes the sources away and counts the lines.
 
 **The CPU's own generator is RNDR (FEAT_RNG), and its capture idiom is
 load-bearing.** Presence is probed once at init from `ID_AA64ISAR0_EL1`
@@ -298,11 +332,11 @@ retried up to ten times when the source is transiently dry, and the inline
 assembly **must clobber `cc`**, because RNDR writes the flags and omitting the
 clobber is a miscompile that reads a stale condition. Since the ChaCha20-stir
 baseline RNDR is no longer the *sole* source: on an RNDR-less target (Apple
-cores under HVF, the A72) the DTB boot seed, `CNTPCT` jitter and a host
-virtio-rng pull carry it — but where RNDR is present it is the unobserved strong
+cores under HVF, the A72) the DTB boot seed, `CNTPCT` jitter and a device's
+pull carry it — but where RNDR is present it is the unobserved strong
 source that flips the readiness gate.
 
-**That pull is bounded twice, and each bound covers the other's blind spot.** The
+**The virtio-rng's pull is bounded twice, and each bound covers the other's blind spot.** The
 host device completes asynchronously on another thread while the guest may be
 spinning at native speed, so a fixed spin count can expire before a perfectly
 healthy answer arrives — the bound must be **real time**. But a real-time bound

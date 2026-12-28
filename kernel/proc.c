@@ -61,6 +61,7 @@
 #include "../arch/arm64/timer.h"   // timer_now_ns (A-4a legate valid_until expiry)
 #include "../arch/arm64/uaccess.h"
 #include "../arch/arm64/uart.h"
+#include "../mm/devmem.h"
 #include "../mm/phys.h"           // B-1a': capacity_pool_pages (the default budget)
 #include "../mm/slub.h"
 #include <thylacine/addrspace.h>
@@ -612,16 +613,10 @@ static struct Proc *proc_alloc_id(struct AddrSpace *share, u32 page_budget, int 
 // re-checked under p->threads_lock at the swap). Returns the device count
 // for the regression tests.
 //
-// RESIDUAL (round-3 F1, trust-envelope): a driver that FULLY releases its
-// KObj_MMIO claim (SYS_BURROW_DETACH + close the fd) while the device is still
-// armed is invisible to BOTH walks. SYS_BURROW_DETACH reaches an MMIO map
-// wherever the driver placed it (ARCH 6.5's identity rule), so no placement
-// hides this; what bounds it is the envelope -- it is a malicious/buggy
-// CAP_HW_CREATE driver (the v1.0 envelope: kproc grants CAP_HW_CREATE only to
-// trusted drivers; stratumd maps-and-holds), the same posture as the
-// mmio_handle.c rng-slot residual. The structural close is a per-device
-// KObj_VIRTIO_DEV that resets at owner-death OR last-claim-drop (device-session
-// model; R3-F8, P5+), which closes this residual by construction.
+// A driver that has released its KObj_MMIO claim (SYS_BURROW_DETACH + close the
+// fd) while the device is still armed is in neither walk. Its device was stopped
+// then: kobj_mmio_free_internal resets what lies in the range before the claim
+// ends.
 //
 // The last addrspace_unref also runs walk (b), before its drain, and exec runs
 // walk (a) when its drop of the space it leaves is the last (proc_exec_replace).
@@ -872,6 +867,7 @@ void proc_free(struct Proc *p) {
     // exit precedes reap).
     handle_table_free(p->handles);
     p->handles = NULL;
+    devmem_say();               // what a driver has left behind, in one line
 
     // P6-pouch-signals-impl: release the note queue. Must run AFTER
     // handle_table_free so any devnotes_close fires before the queue is

@@ -4,7 +4,7 @@ type: moc
 title: "Kernel memory: the physical allocator stack"
 parent: moc-kernel
 created: 2026-08-01
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 Where every kernel byte comes from, and what names a region once it
 exists. Four layers, and the slot table that sits between the object and
@@ -16,6 +16,8 @@ its pages:
 - **[[sub-kernel-mm-slub]]** — objects. Embedded-freelist slabs over
   the buddy; `kmalloc`/`kfree` and the typed caches every kernel
   struct lives in.
+- **[[sub-kernel-devmem]]** — the memory that a board keeps for the buffers of
+  its devices, where they do not reach all of it: each piece given out once.
 - **[[sub-kernel-burrow]]** — the memory object. A region independent
   of any address space, with **two** refcounts (handles and mappings)
   because there are two independent ways to reach it; six backing

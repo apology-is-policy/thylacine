@@ -22,7 +22,6 @@ pub mod motion;
 pub mod owed;
 pub mod pane;
 pub mod pointer;
-pub mod skein;
 pub mod va;
 pub mod warp_ids;
 
