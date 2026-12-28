@@ -2068,6 +2068,7 @@ void test_pci_live_count_balances(void);
 void test_pci_syscall_reject(void);
 void test_pci_syscall_claim_info(void);
 void test_pci_claim_nth(void);
+void test_pci_control_blocks_inside_a_page(void);
 void test_userspace_first_iteration(void);
 void test_userspace_second_iteration(void);
 void test_userspace_ramfs_hello(void);

@@ -439,8 +439,13 @@ void kobj_mmio_reserve_kernel_ranges(void) {
 
     // MSI doorbells and ITS command/table configuration remain kernel-owned
     // even when the PCI host has no route to them or backend setup fails.
-    // By its kind and not as a reader of MSI controllers finds it: one whose node lacks a
-    // property is of no use to the kernel, and a driver that had it could send any interrupt.
+    struct dtb_pci_msi msi;
+    for (u32 i = 0; dtb_msi_controller_n(i, &msi); i++)
+        reserve_kernel_range(msi.pa, (size_t)msi.size,
+                             msi.kind == DTB_MSI_V2M ? "GICv2m" : "GIC ITS");
+    // And by its kind, for that reader passes over a node that lacks a property: it is of no use
+    // to the kernel then, and a driver that had it could send any interrupt. This one follows no
+    // `ranges`, so neither of the two is enough by itself.
     static const char *const msi_kinds[] = { "arm,gic-v3-its", "arm,gic-v2m-frame" };
     for (size_t i = 0; i < sizeof(msi_kinds) / sizeof(msi_kinds[0]); i++)
         (void)dtb_for_each_compat_reg(msi_kinds[i], reserve_each, (void *)(uintptr_t)msi_kinds[i]);

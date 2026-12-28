@@ -169,7 +169,7 @@ static void map_in_turn(u32 me) {
 
 static void map_peer(void *arg) {
     (void)arg;
-    if (map_sees(&g_maps.held, MAPS_WAIT_NS)) {
+    if (map_sees(&g_maps.held, TEST_YIELD_BUDGET_NS)) {
         __atomic_store_n(&g_maps.asks, true, __ATOMIC_SEQ_CST);
         (void)mmu_map_mmio(gic_dist_pa(), PAGE_SIZE);
         __atomic_store_n(&g_maps.has, true, __ATOMIC_SEQ_CST);
@@ -179,10 +179,7 @@ static void map_peer(void *arg) {
 }
 
 void test_directmap_two_cpus_map_at_once(void) {
-    if (smp_cpu_online_count() < 2u) {
-        uart_puts("    directmap.two_cpus_map_at_once: NOT RUN, one CPU\n");
-        return;
-    }
+    if (!test_requires(smp_cpu_online_count() >= 2u, "thylacine.smp", 0, true, "one CPU is online")) return;
     g_maps.turn[0] = g_maps.turn[1] = 0;
     g_maps.held = g_maps.asks = g_maps.has = g_maps.exited = false;
     struct Thread *const t = test_kthread_create_with_arg(map_peer, NULL);
@@ -192,9 +189,9 @@ void test_directmap_two_cpus_map_at_once(void) {
     (void)gic_send_ipi(peer, IPI_RESCHED);
     irq_state_t s = spin_lock_irqsave(mmu_vmalloc_lock_for_test());
     __atomic_store_n(&g_maps.held, true, __ATOMIC_SEQ_CST);
-    const bool asked = map_sees(&g_maps.asks, MAPS_WAIT_NS), early = map_sees(&g_maps.has, MAPS_HOLD_NS);
+    const bool asked = map_sees(&g_maps.asks, TEST_YIELD_BUDGET_NS), early = map_sees(&g_maps.has, MAPS_HOLD_NS);
     spin_unlock_irqrestore(mmu_vmalloc_lock_for_test(), s);
-    const bool then = map_sees(&g_maps.has, MAPS_WAIT_NS);
+    const bool then = map_sees(&g_maps.has, TEST_YIELD_BUDGET_NS);
     map_in_turn(0);
     TEST_ASSERT(test_kthread_join_free(t, &g_maps.exited), "the other mapper ends");
     TEST_ASSERT(asked, "premise: the other one came to map");

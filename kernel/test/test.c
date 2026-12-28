@@ -3510,6 +3510,7 @@ struct test_case g_tests[] = {
     { "pci.syscall_reject",            test_pci_syscall_reject,            false, NULL },
     { "pci.syscall_claim_info",        test_pci_syscall_claim_info,        false, NULL },
     { "pci.claim_nth",                 test_pci_claim_nth,                 false, NULL },
+    { "pci.control_blocks_inside_a_page", test_pci_control_blocks_inside_a_page, false, NULL },
     { "userspace.first_iteration",     test_userspace_first_iteration,     false, NULL },
     { "userspace.second_iteration",    test_userspace_second_iteration,    false, NULL },
     { "userspace.ramfs_hello",         test_userspace_ramfs_hello,         false, NULL },

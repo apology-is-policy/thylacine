@@ -416,8 +416,8 @@ void timer_busy_wait_ticks(u64 n) {
 }
 
 // CNTKCTL_EL1: EL0PCTEN (bit 0) gates EL0 reads of CNTPCT_EL0; EL0VCTEN
-// (bit 1) gates CNTVCT_EL0. Reset value undefined; reset-to-0 on warm
-// reset means an EL0 counter read traps to EL1 (EC=0x18) without the bit.
+// (bit 1) gates CNTVCT_EL0; without its bit an EL0 counter read traps to
+// EL1 (EC=0x18). Reset value undefined.
 // We enable BOTH: the kernel timebase is now the virtual counter (the
 // virtual timer is hypervisor-safe -- see the file header), so userspace
 // should read CNTVCT_EL0 (EL0VCTEN); EL0PCTEN stays set too since the

@@ -94,7 +94,8 @@ full forever and confirms `uart_putc` returns having dropped the byte.
   interrupt as the FIFO reaches its level, and QEMU's takes characters whether it is on or not, so a byte from
   before `uart_rx_init` kept the interrupt from ever being raised: one key pressed in the boot, and the console heard
   nothing any more, the break of the secure attention included. Until then the bring-up cleared the old
-  interrupt and left the byte. `tools/interactive/ls-early-key.exp` presses one before the machine starts.
+  interrupt and left the byte. The boot says how many there were (`typed before it listened:`), and
+  `tools/interactive/ls-early-key.exp` presses one before the machine starts and waits for that line.
 - **Clear-first (#172).** It clears the RX + RX-timeout interrupts *before*
   draining. QEMU's PL011 RX interrupt is receive-driven and not recomputed from
   the FIFO level on an ICR clear, so clearing after the drain would strand a byte
