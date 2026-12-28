@@ -220,6 +220,131 @@ index b9c680d..6763c4e 100644
  }
  
  void CurlHandle::enableAltSvc()
+diff --git a/Source/WebCore/workers/service/server/SWServerToContextConnection.cpp b/Source/WebCore/workers/service/server/SWServerToContextConnection.cpp
+index bdbdeca..f63f2a8 100644
+--- a/Source/WebCore/workers/service/server/SWServerToContextConnection.cpp
++++ b/Source/WebCore/workers/service/server/SWServerToContextConnection.cpp
+@@ -50,45 +50,51 @@ SWServer* SWServerToContextConnection::server() const
+     return m_server.get();
+ }
+ 
++RefPtr<SWServerWorker> SWServerToContextConnection::workerOfThisSite(ServiceWorkerIdentifier identifier) const
++{
++    RefPtr worker = SWServerWorker::existingWorkerForIdentifier(identifier);
++    return worker && worker->topRegistrableDomain() == registrableDomain() ? worker : nullptr;
++}
++
+ void SWServerToContextConnection::scriptContextFailedToStart(const std::optional<ServiceWorkerJobDataIdentifier>& jobDataIdentifier, ServiceWorkerIdentifier serviceWorkerIdentifier, const String& message)
+ {
+-    if (RefPtr worker = SWServerWorker::existingWorkerForIdentifier(serviceWorkerIdentifier))
++    if (RefPtr worker = workerOfThisSite(serviceWorkerIdentifier))
+         worker->scriptContextFailedToStart(jobDataIdentifier, message);
+ }
+ 
+ void SWServerToContextConnection::scriptContextStarted(const std::optional<ServiceWorkerJobDataIdentifier>& jobDataIdentifier, ServiceWorkerIdentifier serviceWorkerIdentifier, bool doesHandleFetch)
+ {
+-    if (RefPtr worker = SWServerWorker::existingWorkerForIdentifier(serviceWorkerIdentifier))
++    if (RefPtr worker = workerOfThisSite(serviceWorkerIdentifier))
+         worker->scriptContextStarted(jobDataIdentifier, doesHandleFetch);
+ }
+     
+ void SWServerToContextConnection::didFinishInstall(const std::optional<ServiceWorkerJobDataIdentifier>& jobDataIdentifier, ServiceWorkerIdentifier serviceWorkerIdentifier, bool wasSuccessful)
+ {
+-    if (RefPtr worker = SWServerWorker::existingWorkerForIdentifier(serviceWorkerIdentifier))
++    if (RefPtr worker = workerOfThisSite(serviceWorkerIdentifier))
+         worker->didFinishInstall(jobDataIdentifier, wasSuccessful);
+ }
+ 
+ void SWServerToContextConnection::didFinishActivation(ServiceWorkerIdentifier serviceWorkerIdentifier)
+ {
+-    if (RefPtr worker = SWServerWorker::existingWorkerForIdentifier(serviceWorkerIdentifier))
++    if (RefPtr worker = workerOfThisSite(serviceWorkerIdentifier))
+         worker->didFinishActivation();
+ }
+ 
+ void SWServerToContextConnection::setServiceWorkerHasPendingEvents(ServiceWorkerIdentifier serviceWorkerIdentifier, bool hasPendingEvents)
+ {
+-    if (RefPtr worker = SWServerWorker::existingWorkerForIdentifier(serviceWorkerIdentifier))
++    if (RefPtr worker = workerOfThisSite(serviceWorkerIdentifier))
+         worker->setHasPendingEvents(hasPendingEvents);
+ }
+ 
+ void SWServerToContextConnection::workerTerminated(ServiceWorkerIdentifier serviceWorkerIdentifier)
+ {
+-    if (RefPtr worker = SWServerWorker::existingWorkerForIdentifier(serviceWorkerIdentifier))
++    if (RefPtr worker = workerOfThisSite(serviceWorkerIdentifier))
+         worker->contextTerminated();
+ }
+ 
+ void SWServerToContextConnection::matchAll(ServiceWorkerIdentifier serviceWorkerIdentifier, const ServiceWorkerClientQueryOptions& options, CompletionHandler<void(Vector<WebCore::ServiceWorkerClientData>&&)>&& callback)
+ {
+-    RefPtr worker = SWServerWorker::existingWorkerForIdentifier(serviceWorkerIdentifier);
++    RefPtr worker = workerOfThisSite(serviceWorkerIdentifier);
+     if (!worker) {
+         callback({ });
+         return;
+@@ -99,7 +105,7 @@ void SWServerToContextConnection::matchAll(ServiceWorkerIdentifier serviceWorker
+ 
+ void SWServerToContextConnection::findClientByVisibleIdentifier(ServiceWorkerIdentifier serviceWorkerIdentifier, const String& clientIdentifier, CompletionHandler<void(std::optional<WebCore::ServiceWorkerClientData>&&)>&& callback)
+ {
+-    if (RefPtr worker = SWServerWorker::existingWorkerForIdentifier(serviceWorkerIdentifier))
++    if (RefPtr worker = workerOfThisSite(serviceWorkerIdentifier))
+         worker->findClientByVisibleIdentifier(clientIdentifier, WTF::move(callback));
+     else
+         callback({ });
+@@ -107,26 +113,26 @@ void SWServerToContextConnection::findClientByVisibleIdentifier(ServiceWorkerIde
+ 
+ void SWServerToContextConnection::claim(ServiceWorkerIdentifier serviceWorkerIdentifier, CompletionHandler<void(std::optional<ExceptionData>&&)>&& callback)
+ {
+-    RefPtr worker = SWServerWorker::existingWorkerForIdentifier(serviceWorkerIdentifier);
++    RefPtr worker = workerOfThisSite(serviceWorkerIdentifier);
+     RefPtr server = worker ? worker->server() : nullptr;
+     callback(server ? server->claim(*worker) : std::nullopt);
+ }
+ 
+ void SWServerToContextConnection::setScriptResource(ServiceWorkerIdentifier serviceWorkerIdentifier, URL&& scriptURL, ServiceWorkerContextData::ImportedScript&& script)
+ {
+-    if (RefPtr worker = SWServerWorker::existingWorkerForIdentifier(serviceWorkerIdentifier))
++    if (RefPtr worker = workerOfThisSite(serviceWorkerIdentifier))
+         worker->setScriptResource(WTF::move(scriptURL), WTF::move(script));
+ }
+ 
+ void SWServerToContextConnection::didFailHeartBeatCheck(ServiceWorkerIdentifier identifier)
+ {
+-    if (RefPtr worker = SWServerWorker::existingWorkerForIdentifier(identifier))
++    if (RefPtr worker = workerOfThisSite(identifier))
+         worker->didFailHeartBeatCheck();
+ }
+ 
+ void SWServerToContextConnection::setAsInspected(ServiceWorkerIdentifier identifier, bool isInspected)
+ {
+-    if (RefPtr worker = SWServerWorker::existingWorkerForIdentifier(identifier))
++    if (RefPtr worker = workerOfThisSite(identifier))
+         worker->setAsInspected(isInspected);
+ }
+ 
+diff --git a/Source/WebCore/workers/service/server/SWServerToContextConnection.h b/Source/WebCore/workers/service/server/SWServerToContextConnection.h
+index 2f528d3..06f2538 100644
+--- a/Source/WebCore/workers/service/server/SWServerToContextConnection.h
++++ b/Source/WebCore/workers/service/server/SWServerToContextConnection.h
+@@ -49,6 +49,7 @@ struct BackgroundFetchInformation;
+ struct NotificationData;
+ struct NotificationPayload;
+ class SWServer;
++class SWServerWorker;
+ struct ServiceWorkerClientData;
+ struct ServiceWorkerContextData;
+ struct ServiceWorkerJobDataIdentifier;
+@@ -116,6 +117,9 @@ public:
+ protected:
+     WEBCORE_EXPORT SWServerToContextConnection(SWServer&, Site&&, std::optional<ScriptExecutionContextIdentifier> serviceWorkerPageIdentifier);
+ 
++    // Its process can name any worker, and the numbers count up.
++    WEBCORE_EXPORT RefPtr<SWServerWorker> workerOfThisSite(ServiceWorkerIdentifier) const;
++
+ private:
+     WeakPtr<WebCore::SWServer> m_server;
+     Site m_site;
 diff --git a/Source/WebKit/NetworkProcess/NetworkBroadcastChannelRegistry.cpp b/Source/WebKit/NetworkProcess/NetworkBroadcastChannelRegistry.cpp
 index d73a71c..aaa6bb1 100644
 --- a/Source/WebKit/NetworkProcess/NetworkBroadcastChannelRegistry.cpp
@@ -276,7 +401,7 @@ index d73a71c..aaa6bb1 100644
      ASSERT(channelsForOriginIterator != m_broadcastChannels.end());
      if (channelsForOriginIterator == m_broadcastChannels.end())
 diff --git a/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp b/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
-index 4ce5076..03e72b0 100644
+index 4ce5076..86f94e9 100644
 --- a/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
 +++ b/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
 @@ -75,6 +75,9 @@
@@ -289,7 +414,19 @@ index 4ce5076..03e72b0 100644
  #include <WebCore/ClientOrigin.h>
  #include <WebCore/Cookie.h>
  #include <WebCore/CookieJar.h>
-@@ -724,6 +727,11 @@ void NetworkConnectionToWebProcess::loadPing(NetworkResourceLoadParameters&& loa
+@@ -574,6 +577,11 @@ NetworkSession* NetworkConnectionToWebProcess::networkSession()
+ 
+ Vector<Ref<WebCore::BlobDataFileReference>> NetworkConnectionToWebProcess::resolveBlobReferences(const NetworkResourceLoadParameters& loadParameters)
+ {
++#if PLATFORM(THYLACINE)
++    // Afterwards nobody can say whose they were. What this process may not name stays as it is, and the load fails (NetworkResourceLoader).
++    if (!namesOnlyAllowedFiles(loadParameters.request))
++        return { };
++#endif
+     CONNECTION_RELEASE_LOG(Loading, "resolveBlobReferences: (parentPID=%d, pageProxyID=%" PRIu64 ", webPageID=%" PRIu64 ", frameID=%" PRIu64 ", resourceID=%" PRIu64 ")", loadParameters.parentPID, loadParameters.webPageProxyID.toUInt64(), loadParameters.webPageID.toUInt64(), loadParameters.webFrameID.toUInt64(), loadParameters.identifier ? loadParameters.identifier->toUInt64() : 0);
+ 
+     CheckedPtr session = networkSession();
+@@ -724,6 +732,11 @@ void NetworkConnectionToWebProcess::loadPing(NetworkResourceLoadParameters&& loa
          connection->send(Messages::NetworkProcessConnection::DidFinishPingLoad(identifier, error, response), 0);
      };
  
@@ -301,7 +438,7 @@ index 4ce5076..03e72b0 100644
      // PingLoad manages its own lifetime, derefing itself when its purpose has been fulfilled.
      PingLoad::create(*this, WTF::move(loadParameters), WTF::move(completionHandler));
  }
-@@ -883,10 +891,18 @@ void NetworkConnectionToWebProcess::startDownload(DownloadID downloadID, const R
+@@ -883,10 +896,18 @@ void NetworkConnectionToWebProcess::startDownload(DownloadID downloadID, const R
      if (!consumeDownloadAuthorization(downloadID))
          return;
  
@@ -320,7 +457,7 @@ index 4ce5076..03e72b0 100644
  }
  
  void NetworkConnectionToWebProcess::loadCancelledDownloadRedirectRequestInFrame(const WebCore::ResourceRequest& request, const WebCore::FrameIdentifier& frameID, const WebCore::PageIdentifier& pageID)
-@@ -901,11 +917,19 @@ void NetworkConnectionToWebProcess::convertMainResourceLoadToDownload(std::optio
+@@ -901,11 +922,19 @@ void NetworkConnectionToWebProcess::convertMainResourceLoadToDownload(std::optio
      if (!consumeDownloadAuthorization(downloadID))
          return;
  
@@ -340,7 +477,7 @@ index 4ce5076..03e72b0 100644
          return;
      }
  
-@@ -1266,6 +1290,63 @@ bool NetworkConnectionToWebProcess::isFilePathAllowed(String path)
+@@ -1266,6 +1295,63 @@ bool NetworkConnectionToWebProcess::isFilePathAllowed(String path)
      return false;
  }
  
@@ -404,7 +541,7 @@ index 4ce5076..03e72b0 100644
  static bool shouldCheckBlobFileAccess()
  {
  #if PLATFORM(COCOA)
-@@ -1283,8 +1364,13 @@ void NetworkConnectionToWebProcess::registerInternalFileBlobURL(const URL& url,
+@@ -1283,8 +1369,13 @@ void NetworkConnectionToWebProcess::registerInternalFileBlobURL(const URL& url,
      CheckedPtr session = networkSession();
      if (!session)
          return;
@@ -418,7 +555,7 @@ index 4ce5076..03e72b0 100644
  
  #if PLATFORM(COCOA)
      // FIXME: Promote to MESSAGE_CHECK.
-@@ -1296,8 +1382,15 @@ void NetworkConnectionToWebProcess::registerInternalFileBlobURL(const URL& url,
+@@ -1296,8 +1387,15 @@ void NetworkConnectionToWebProcess::registerInternalFileBlobURL(const URL& url,
      MESSAGE_CHECK(replacementPath.isEmpty() || isFilePathAllowed(replacementPath));
  #endif
  
@@ -434,7 +571,7 @@ index 4ce5076..03e72b0 100644
  }
  
  void NetworkConnectionToWebProcess::registerInternalBlobURL(const URL& url, Vector<BlobPart>&& blobParts, const String& contentType)
-@@ -1306,8 +1399,15 @@ void NetworkConnectionToWebProcess::registerInternalBlobURL(const URL& url, Vect
+@@ -1306,8 +1404,15 @@ void NetworkConnectionToWebProcess::registerInternalBlobURL(const URL& url, Vect
      if (!session)
          return;
  
@@ -450,7 +587,7 @@ index 4ce5076..03e72b0 100644
  }
  
  void NetworkConnectionToWebProcess::registerBlobURL(const URL& url, const URL& srcURL, PolicyContainer&& policyContainer, const std::optional<SecurityOriginData>& topOrigin)
-@@ -1316,8 +1416,15 @@ void NetworkConnectionToWebProcess::registerBlobURL(const URL& url, const URL& s
+@@ -1316,8 +1421,15 @@ void NetworkConnectionToWebProcess::registerBlobURL(const URL& url, const URL& s
      if (!session)
          return;
  
@@ -466,7 +603,7 @@ index 4ce5076..03e72b0 100644
  }
  
  void NetworkConnectionToWebProcess::registerInternalBlobURLOptionallyFileBacked(URL&& url, URL&& srcURL, const String& fileBackedPath, String&& contentType)
-@@ -1326,11 +1433,23 @@ void NetworkConnectionToWebProcess::registerInternalBlobURLOptionallyFileBacked(
+@@ -1326,11 +1438,23 @@ void NetworkConnectionToWebProcess::registerInternalBlobURLOptionallyFileBacked(
      CheckedPtr session = networkSession();
      if (!session)
          return;
@@ -490,7 +627,7 @@ index 4ce5076..03e72b0 100644
  }
  
  void NetworkConnectionToWebProcess::registerInternalBlobURLForSlice(const URL& url, const URL& srcURL, int64_t start, int64_t end, const String& contentType)
-@@ -1339,8 +1458,15 @@ void NetworkConnectionToWebProcess::registerInternalBlobURLForSlice(const URL& u
+@@ -1339,8 +1463,15 @@ void NetworkConnectionToWebProcess::registerInternalBlobURLForSlice(const URL& u
      if (!session)
          return;
  
@@ -506,7 +643,7 @@ index 4ce5076..03e72b0 100644
  }
  
  void NetworkConnectionToWebProcess::unregisterBlobURL(const URL& url, const std::optional<WebCore::SecurityOriginData>& topOrigin)
-@@ -1349,8 +1475,17 @@ void NetworkConnectionToWebProcess::unregisterBlobURL(const URL& url, const std:
+@@ -1349,8 +1480,17 @@ void NetworkConnectionToWebProcess::unregisterBlobURL(const URL& url, const std:
      if (!session)
          return;
  
@@ -524,7 +661,7 @@ index 4ce5076..03e72b0 100644
  }
  
  void NetworkConnectionToWebProcess::registerBlobURLHandle(const URL& url, const std::optional<SecurityOriginData>& topOrigin)
-@@ -1359,6 +1494,12 @@ void NetworkConnectionToWebProcess::registerBlobURLHandle(const URL& url, const
+@@ -1359,6 +1499,12 @@ void NetworkConnectionToWebProcess::registerBlobURLHandle(const URL& url, const
      if (!session)
          return;
  
@@ -537,7 +674,7 @@ index 4ce5076..03e72b0 100644
      m_blobURLHandles.add({ url, topOrigin });
      session->blobRegistry().registerBlobURLHandle(url, topOrigin);
  }
-@@ -1369,19 +1510,35 @@ void NetworkConnectionToWebProcess::unregisterBlobURLHandle(const URL& url, cons
+@@ -1369,19 +1515,35 @@ void NetworkConnectionToWebProcess::unregisterBlobURLHandle(const URL& url, cons
      if (!session)
          return;
  
@@ -573,7 +710,7 @@ index 4ce5076..03e72b0 100644
      completionHandler(session ? session->blobRegistry().blobSize(url) : 0);
  }
  
-@@ -1393,6 +1550,12 @@ void NetworkConnectionToWebProcess::writeBlobsToTemporaryFilesForIndexedDB(const
+@@ -1393,6 +1555,12 @@ void NetworkConnectionToWebProcess::writeBlobsToTemporaryFilesForIndexedDB(const
  
      MESSAGE_CHECK_COMPLETION(!session->sessionID().isEphemeral(), completionHandler({ }));
  
@@ -634,7 +771,7 @@ index 9a1a08d..dea94de 100644
          addAllowedWebPageProxyIdentifier(identifier, pageID, [] { });
  
 diff --git a/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp b/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
-index 027b1ff..05a01af 100644
+index 027b1ff..1b5053e 100644
 --- a/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
 +++ b/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
 @@ -418,6 +418,15 @@ void NetworkResourceLoader::startNetworkLoad(ResourceRequest&& request, FirstLoa
@@ -653,6 +790,355 @@ index 027b1ff..05a01af 100644
      if (load == FirstLoad::Yes) {
          consumeSandboxExtensions();
  
+@@ -2204,6 +2213,15 @@ void NetworkResourceLoader::startWithServiceWorker()
+ {
+     LOADER_RELEASE_LOG("startWithServiceWorker:");
+ 
++#if PLATFORM(THYLACINE)
++    // What a worker begins by itself never comes to startNetworkLoad.
++    if (!protect(connectionToWebProcess())->namesOnlyAllowedFiles(originalRequest())) {
++        LOADER_RELEASE_LOG_ERROR("startWithServiceWorker: the page may not read this file");
++        didFailLoading(cannotShowURLError(originalRequest()));
++        return;
++    }
++#endif
++
+     CompletionHandler<void(ResourceRequest)> completionHandler = [protectedThis = Ref { *this }](ResourceRequest&& request) {
+         ASSERT(RunLoop::isMain());
+ 
+diff --git a/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerConnection.cpp b/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerConnection.cpp
+index 09ea8b9..629ffa0 100644
+--- a/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerConnection.cpp
++++ b/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerConnection.cpp
+@@ -47,6 +47,9 @@
+ #include "WebSWContextManagerConnectionMessages.h"
+ #include "WebSWServerConnectionMessages.h"
+ #include "WebSWServerToContextConnection.h"
++#if PLATFORM(THYLACINE)
++#include "OwnOrigin.h"
++#endif
+ #include <WebCore/CookieChangeSubscription.h>
+ #include <WebCore/ExceptionData.h>
+ #include <WebCore/LegacySchemeRegistry.h>
+@@ -274,7 +277,7 @@ RefPtr<ServiceWorkerFetchTask> WebSWServerConnection::createFetchTask(NetworkRes
+         serviceWorkerRegistrationIdentifier = *loader.parameters().serviceWorkerRegistrationIdentifier;
+     }
+ 
+-    RefPtr registration = server->getRegistration(*serviceWorkerRegistrationIdentifier);
++    RefPtr registration = registrationForThis(*server, *serviceWorkerRegistrationIdentifier);
+     RefPtr worker = registration ? registration->activeWorker() : nullptr;
+     if (!worker) {
+         SWSERVERCONNECTION_RELEASE_LOG_ERROR("startFetch: DidNotHandle because no active worker for registration %" PRIu64, serviceWorkerRegistrationIdentifier->toUInt64());
+@@ -390,13 +393,13 @@ void WebSWServerConnection::postMessageToServiceWorker(ServiceWorkerIdentifier d
+     if (!server)
+         return;
+ 
+-    RefPtr destinationWorker = server->workerByID(destinationIdentifier);
++    RefPtr destinationWorker = workerForThis(*server, destinationIdentifier);
+     if (!destinationWorker)
+         return;
+ 
+     std::optional<ServiceWorkerOrClientData> sourceData;
+     WTF::switchOn(sourceIdentifier, [&](ServiceWorkerIdentifier identifier) {
+-        if (RefPtr sourceWorker = server->workerByID(identifier))
++        if (RefPtr sourceWorker = workerForThis(*server, identifier))
+             sourceData = ServiceWorkerOrClientData { sourceWorker->data() };
+     }, [&](ScriptExecutionContextIdentifier identifier) {
+         if (auto clientData = destinationWorker->findClientByIdentifier(identifier))
+@@ -432,6 +435,15 @@ void WebSWServerConnection::scheduleJobInServer(ServiceWorkerJobData&& jobData)
+         return;
+     }
+ 
++#if PLATFORM(THYLACINE)
++    // A job is the sender's own, and for a page of its own. Local pages have no name for themselves that would last, so nothing is registered below them.
++    auto* client = std::get_if<ScriptExecutionContextIdentifier>(&jobData.sourceContext);
++    if (jobData.isFromServiceWorkerPage || jobData.connectionIdentifier() != identifier() || (client && client->processIdentifier() != identifier()) || !isWebsite(jobData.topOrigin)) {
++        rejectJobInClient(jobData.identifier().jobIdentifier, ExceptionData { ExceptionCode::SecurityError, "This page cannot have a service worker"_s });
++        return;
++    }
++#endif
++
+     SWSERVERCONNECTION_RELEASE_LOG("Scheduling ServiceWorker job %s in server", jobData.identifier().loggingString().utf8().data());
+     ASSERT(identifier() == jobData.connectionIdentifier());
+ 
+@@ -471,7 +483,7 @@ void WebSWServerConnection::scheduleUnregisterJobInServer(ServiceWorkerJobIdenti
+     if (!server)
+         return completionHandler(false);
+ 
+-    RefPtr registration = server->getRegistration(registrationIdentifier);
++    RefPtr registration = registrationForThis(*server, registrationIdentifier);
+     if (!registration)
+         return completionHandler(false);
+ 
+@@ -538,7 +550,11 @@ void WebSWServerConnection::registerServiceWorkerClient(WebCore::ClientOrigin&&
+     if (!checkTopOrigin(clientOrigin.topOrigin))
+         return;
+ 
+-    registerServiceWorkerClientInternal(WTF::move(clientOrigin), WTF::move(data), controllingServiceWorkerRegistrationIdentifier, WTF::move(userAgent), SWServer::IsBeingCreatedClient::No);
++    RefPtr server = this->server();
++    auto controlling = controllingServiceWorkerRegistrationIdentifier;
++    if (server && controlling && !registrationForThis(*server, *controlling))
++        controlling = std::nullopt;
++    registerServiceWorkerClientInternal(WTF::move(clientOrigin), WTF::move(data), controlling, WTF::move(userAgent), SWServer::IsBeingCreatedClient::No);
+ }
+ 
+ void WebSWServerConnection::registerServiceWorkerClientInternal(WebCore::ClientOrigin&& clientOrigin, ServiceWorkerClientData&& data, const std::optional<ServiceWorkerRegistrationIdentifier>& controllingServiceWorkerRegistrationIdentifier, String&& userAgent, WebCore::SWServer::IsBeingCreatedClient isBeingCreatedClient)
+@@ -675,7 +691,7 @@ void WebSWServerConnection::subscribeToPushService(WebCore::ServiceWorkerRegistr
+         return;
+     }
+ 
+-    RefPtr registration = server->getRegistration(registrationIdentifier);
++    RefPtr registration = registrationForThis(*server, registrationIdentifier);
+     if (!registration) {
+         completionHandler(makeUnexpected(ExceptionData { ExceptionCode::InvalidStateError, "Subscribing for push requires an active service worker"_s }));
+         return;
+@@ -712,7 +728,7 @@ void WebSWServerConnection::unsubscribeFromPushService(WebCore::ServiceWorkerReg
+         return;
+     }
+ 
+-    RefPtr registration = server->getRegistration(registrationIdentifier);
++    RefPtr registration = registrationForThis(*server, registrationIdentifier);
+     if (!registration) {
+         completionHandler(makeUnexpected(ExceptionData { ExceptionCode::InvalidStateError, "Unsubscribing from push requires a service worker"_s }));
+         return;
+@@ -741,7 +757,7 @@ void WebSWServerConnection::getPushSubscription(WebCore::ServiceWorkerRegistrati
+         return;
+     }
+ 
+-    RefPtr registration = server->getRegistration(registrationIdentifier);
++    RefPtr registration = registrationForThis(*server, registrationIdentifier);
+     if (!registration) {
+         completionHandler(makeUnexpected(ExceptionData { ExceptionCode::InvalidStateError, "Getting push subscription requires a service worker"_s }));
+         return;
+@@ -770,7 +786,7 @@ void WebSWServerConnection::getPushPermissionState(WebCore::ServiceWorkerRegistr
+         return;
+     }
+ 
+-    RefPtr registration = server->getRegistration(registrationIdentifier);
++    RefPtr registration = registrationForThis(*server, registrationIdentifier);
+     if (!registration) {
+         completionHandler(makeUnexpected(ExceptionData { ExceptionCode::InvalidStateError, "Getting push permission state requires a service worker"_s }));
+         return;
+@@ -802,7 +818,7 @@ void WebSWServerConnection::terminateWorkerFromClient(ServiceWorkerIdentifier se
+     RefPtr server = this->server();
+     if (!server)
+         return callback();
+-    RefPtr worker = server->workerByID(serviceWorkerIdentifier);
++    RefPtr worker = workerForThis(*server, serviceWorkerIdentifier);
+     if (!worker)
+         return callback();
+     worker->terminate(WTF::move(callback));
+@@ -877,7 +893,7 @@ void WebSWServerConnection::enableNavigationPreload(WebCore::ServiceWorkerRegist
+         callback(ExceptionData { ExceptionCode::InvalidStateError, "No server"_s });
+         return;
+     }
+-    RefPtr registration = server->getRegistration(registrationIdentifier);
++    RefPtr registration = registrationForThis(*server, registrationIdentifier);
+     if (!registration) {
+         callback(ExceptionData { ExceptionCode::InvalidStateError, "No registration"_s });
+         return;
+@@ -892,7 +908,7 @@ void WebSWServerConnection::disableNavigationPreload(WebCore::ServiceWorkerRegis
+         callback(ExceptionData { ExceptionCode::InvalidStateError, "No server"_s });
+         return;
+     }
+-    RefPtr registration = server->getRegistration(registrationIdentifier);
++    RefPtr registration = registrationForThis(*server, registrationIdentifier);
+     if (!registration) {
+         callback(ExceptionData { ExceptionCode::InvalidStateError, "No registration"_s });
+         return;
+@@ -907,7 +923,7 @@ void WebSWServerConnection::setNavigationPreloadHeaderValue(WebCore::ServiceWork
+         callback(ExceptionData { ExceptionCode::InvalidStateError, "No server"_s });
+         return;
+     }
+-    RefPtr registration = server->getRegistration(registrationIdentifier);
++    RefPtr registration = registrationForThis(*server, registrationIdentifier);
+     if (!registration) {
+         callback(ExceptionData { ExceptionCode::InvalidStateError, "No registration"_s });
+         return;
+@@ -922,7 +938,7 @@ void WebSWServerConnection::getNavigationPreloadState(WebCore::ServiceWorkerRegi
+         callback(makeUnexpected(ExceptionData { ExceptionCode::InvalidStateError, { } }));
+         return;
+     }
+-    RefPtr registration = server->getRegistration(registrationIdentifier);
++    RefPtr registration = registrationForThis(*server, registrationIdentifier);
+     if (!registration) {
+         callback(makeUnexpected(ExceptionData { ExceptionCode::InvalidStateError, { } }));
+         return;
+@@ -980,7 +996,7 @@ void WebSWServerConnection::addCookieChangeSubscriptions(WebCore::ServiceWorkerR
+         callback({ });
+         return;
+     }
+-    RefPtr registration = server->getRegistration(registrationIdentifier);
++    RefPtr registration = registrationForThis(*server, registrationIdentifier);
+     if (!registration) {
+         SWSERVERCONNECTION_RELEASE_LOG_ERROR("AddCookieChangeSubscriptions: Did not handle because no valid registration for registration identifier %" PRIu64, registrationIdentifier.toUInt64());
+         // FIXME: Spec is not clear about this case at this point and wpt test expects no error (https://github.com/WICG/cookie-store/issues/237).
+@@ -999,7 +1015,7 @@ void WebSWServerConnection::removeCookieChangeSubscriptions(WebCore::ServiceWork
+         callback({ });
+         return;
+     }
+-    RefPtr registration = server->getRegistration(registrationIdentifier);
++    RefPtr registration = registrationForThis(*server, registrationIdentifier);
+     if (!registration) {
+         SWSERVERCONNECTION_RELEASE_LOG_ERROR("RemoveCookieChangeSubscriptions: Did not handle because no valid registration for registration identifier %" PRIu64, registrationIdentifier.toUInt64());
+         // FIXME: Spec is not clear about this case at this point and wpt test expects no error (https://github.com/WICG/cookie-store/issues/237).
+@@ -1018,7 +1034,7 @@ void WebSWServerConnection::cookieChangeSubscriptions(WebCore::ServiceWorkerRegi
+         callback({ });
+         return;
+     }
+-    RefPtr registration = server->getRegistration(registrationIdentifier);
++    RefPtr registration = registrationForThis(*server, registrationIdentifier);
+     if (!registration) {
+         SWSERVERCONNECTION_RELEASE_LOG_ERROR("CookieChangeSubscriptions: Did not handle because no valid registration for registration identifier %" PRIu64, registrationIdentifier.toUInt64());
+         // FIXME: Spec is not clear about this case at this point and wpt test expects no error (https://github.com/WICG/cookie-store/issues/237).
+@@ -1036,6 +1052,10 @@ void WebSWServerConnection::addRoutes(WebCore::ServiceWorkerRegistrationIdentifi
+         callback(makeUnexpected(WebCore::ExceptionData { ExceptionCode::TypeError, "Internal error"_s }));
+         return;
+     }
++    if (!registrationForThis(*server, registrationIdentifier)) {
++        callback(makeUnexpected(WebCore::ExceptionData { ExceptionCode::TypeError, "No registration"_s }));
++        return;
++    }
+     server->addRoutes(registrationIdentifier, WTF::move(routes), WTF::move(callback));
+ }
+ 
+@@ -1059,6 +1079,49 @@ void WebSWServerConnection::reportNetworkUsageToWorkerClient(WebCore::ScriptExec
+ }
+ #endif
+ 
++bool WebSWServerConnection::isOfThis(const WebCore::ServiceWorkerRegistrationKey& key)
++{
++    RefPtr connection = m_networkConnectionToWebProcess.get();
++    return connection && protect(connection->networkProcess())->allowsFirstPartyForCookies(connection->webProcessIdentifier(), WebCore::RegistrableDomain::uncheckedCreateFromHost(key.topOrigin().host())) == NetworkProcess::AllowCookieAccess::Allow;
++}
++
++RefPtr<SWServerRegistration> WebSWServerConnection::registrationForThis(SWServer& server, ServiceWorkerRegistrationIdentifier identifier)
++{
++    RefPtr registration = server.getRegistration(identifier);
++    return registration && isOfThis(registration->key()) ? registration : nullptr;
++}
++
++RefPtr<SWServerWorker> WebSWServerConnection::workerForThis(SWServer& server, ServiceWorkerIdentifier identifier)
++{
++    RefPtr worker = server.workerByID(identifier);
++    return worker && isOfThis(worker->registrationKey()) ? worker : nullptr;
++}
++
++void WebSWServerConnection::finishFetchingScriptInServer(const ServiceWorkerJobDataIdentifier& jobDataIdentifier, const ServiceWorkerRegistrationKey& key, WorkerFetchResult&& result)
++{
++    // The answer goes to whoever was asked. Another's would be the script of another website's worker.
++    if (jobDataIdentifier.connectionIdentifier == identifier() && isOfThis(key))
++        SWServer::Connection::finishFetchingScriptInServer(jobDataIdentifier, key, WTF::move(result));
++}
++
++void WebSWServerConnection::didResolveRegistrationPromise(const ServiceWorkerRegistrationKey& key)
++{
++    if (isOfThis(key))
++        SWServer::Connection::didResolveRegistrationPromise(key);
++}
++
++void WebSWServerConnection::addServiceWorkerRegistrationInServer(ServiceWorkerRegistrationIdentifier identifier)
++{
++    if (RefPtr server = this->server(); server && registrationForThis(*server, identifier))
++        SWServer::Connection::addServiceWorkerRegistrationInServer(identifier);
++}
++
++void WebSWServerConnection::registerServiceWorkerInServer(ServiceWorkerIdentifier identifier)
++{
++    if (RefPtr server = this->server(); server && workerForThis(*server, identifier))
++        SWServer::Connection::registerServiceWorkerInServer(identifier);
++}
++
+ bool WebSWServerConnection::checkTopOrigin(const WebCore::SecurityOriginData& origin)
+ {
+     MESSAGE_CHECK_WITH_RETURN_VALUE(!origin.isNull(), false);
+diff --git a/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerConnection.h b/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerConnection.h
+index 095bada..7ec94eb 100644
+--- a/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerConnection.h
++++ b/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerConnection.h
+@@ -178,6 +178,15 @@ private:
+ #endif
+ 
+     bool checkTopOrigin(const WebCore::SecurityOriginData&);
++    bool isOfThis(const WebCore::ServiceWorkerRegistrationKey&);
++    RefPtr<WebCore::SWServerRegistration> registrationForThis(WebCore::SWServer&, WebCore::ServiceWorkerRegistrationIdentifier);
++    RefPtr<WebCore::SWServerWorker> workerForThis(WebCore::SWServer&, WebCore::ServiceWorkerIdentifier);
++
++    // These four are SWServer::Connection's, which cannot ask what the process may name.
++    void finishFetchingScriptInServer(const WebCore::ServiceWorkerJobDataIdentifier&, const WebCore::ServiceWorkerRegistrationKey&, WebCore::WorkerFetchResult&&);
++    void didResolveRegistrationPromise(const WebCore::ServiceWorkerRegistrationKey&);
++    void addServiceWorkerRegistrationInServer(WebCore::ServiceWorkerRegistrationIdentifier);
++    void registerServiceWorkerInServer(WebCore::ServiceWorkerIdentifier);
+ 
+     URL clientURLFromIdentifier(WebCore::ServiceWorkerOrClientIdentifier);
+ 
+diff --git a/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerToContextConnection.cpp b/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerToContextConnection.cpp
+index 9c30d97..d4381b7 100644
+--- a/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerToContextConnection.cpp
++++ b/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerToContextConnection.cpp
+@@ -138,7 +138,7 @@ void WebSWServerToContextConnection::postMessageToServiceWorkerClient(const Scri
+ 
+ void WebSWServerToContextConnection::skipWaiting(ServiceWorkerIdentifier serviceWorkerIdentifier, CompletionHandler<void()>&& callback)
+ {
+-    if (RefPtr worker = SWServerWorker::existingWorkerForIdentifier(serviceWorkerIdentifier)) {
++    if (RefPtr worker = workerOfThisSite(serviceWorkerIdentifier)) {
+         MESSAGE_CHECK(worker->isTerminating() || worker->registration());
+         worker->skipWaiting();
+     }
+@@ -255,7 +255,7 @@ void WebSWServerToContextConnection::setAsInspected(ServiceWorkerIdentifier serv
+ #if ENABLE(WEB_PUSH_NOTIFICATIONS)
+     if (isInspected) {
+         CheckedPtr session = protect(m_connection)->networkSession();
+-        RefPtr worker = SWServerWorker::existingWorkerForIdentifier(serviceWorkerIdentifier);
++        RefPtr worker = workerOfThisSite(serviceWorkerIdentifier);
+ 
+         if (session && worker) {
+             auto scopeURL = worker->registrationKey().scope();
+@@ -282,7 +282,7 @@ void WebSWServerToContextConnection::workerTerminated(ServiceWorkerIdentifier se
+ 
+ void WebSWServerToContextConnection::didFinishActivation(WebCore::ServiceWorkerIdentifier serviceWorkerIdentifier)
+ {
+-    RefPtr worker = SWServerWorker::existingWorkerForIdentifier(serviceWorkerIdentifier);
++    RefPtr worker = workerOfThisSite(serviceWorkerIdentifier);
+     if (!worker)
+         return;
+ 
+@@ -296,7 +296,7 @@ void WebSWServerToContextConnection::didFinishActivation(WebCore::ServiceWorkerI
+ 
+ void WebSWServerToContextConnection::didFinishInstall(const std::optional<WebCore::ServiceWorkerJobDataIdentifier>& jobDataIdentifier, WebCore::ServiceWorkerIdentifier serviceWorkerIdentifier, bool wasSuccessful)
+ {
+-    RefPtr worker = SWServerWorker::existingWorkerForIdentifier(serviceWorkerIdentifier);
++    RefPtr worker = workerOfThisSite(serviceWorkerIdentifier);
+     if (!worker)
+         return;
+ 
+@@ -339,7 +339,7 @@ void WebSWServerToContextConnection::openWindow(WebCore::ServiceWorkerIdentifier
+         return;
+     }
+ 
+-    RefPtr worker = server->workerByID(identifier);
++    RefPtr worker = workerOfThisSite(identifier);
+     if (!worker) {
+         callback(makeUnexpected(ExceptionData { ExceptionCode::TypeError, "No remaining service worker"_s }));
+         return;
+@@ -367,7 +367,7 @@ void WebSWServerToContextConnection::openWindow(WebCore::ServiceWorkerIdentifier
+ void WebSWServerToContextConnection::reportConsoleMessage(WebCore::ServiceWorkerIdentifier serviceWorkerIdentifier, MessageSource source, MessageLevel level, const String& message, uint64_t requestIdentifier)
+ {
+     RefPtr server = this->server();
+-    RefPtr worker = server ? server->workerByID(serviceWorkerIdentifier) : nullptr;
++    RefPtr worker = server ? workerOfThisSite(serviceWorkerIdentifier) : nullptr;
+     if (!worker)
+         return;
+     sendToParentProcess(Messages::NetworkProcessProxy::ReportConsoleMessage { m_connection->sessionID(), worker->scriptURL(), worker->origin().clientOrigin, source, level, message, requestIdentifier });
+@@ -437,7 +437,7 @@ void WebSWServerToContextConnection::focus(ScriptExecutionContextIdentifier clie
+ 
+ void WebSWServerToContextConnection::navigate(ScriptExecutionContextIdentifier clientIdentifier, ServiceWorkerIdentifier serviceWorkerIdentifier, const URL& url, CompletionHandler<void(Expected<std::optional<ServiceWorkerClientData>, ExceptionData>&&)>&& callback)
+ {
+-    RefPtr worker = SWServerWorker::existingWorkerForIdentifier(serviceWorkerIdentifier);
++    RefPtr worker = workerOfThisSite(serviceWorkerIdentifier);
+     if (!worker) {
+         callback(makeUnexpected(ExceptionData { ExceptionCode::TypeError, "no service worker"_s }));
+         return;
 diff --git a/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServerConnection.cpp b/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServerConnection.cpp
 index 307f66f..cb93fb0 100644
 --- a/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServerConnection.cpp
@@ -1707,10 +2193,10 @@ index 0000000..1ed3dfd
 +} // namespace WebKit::LinuxStandIns
 diff --git b/Source/WebKit/Shared/thylacine/OwnOrigin.h b/Source/WebKit/Shared/thylacine/OwnOrigin.h
 new file mode 100644
-index 0000000..b6f0dd5
+index 0000000..18f96ff
 --- /dev/null
 +++ b/Source/WebKit/Shared/thylacine/OwnOrigin.h
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,54 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -1745,7 +2231,8 @@ index 0000000..b6f0dd5
 +
 +inline bool isWebsite(const WebCore::SecurityOriginData& origin)
 +{
-+    return origin.protocol() == "http"_s || origin.protocol() == "https"_s;
++    // A host has no space in it, but a process can say so: that is a name made below, and it goes to no disk.
++    return (origin.protocol() == "http"_s || origin.protocol() == "https"_s) && !origin.host().contains(' ');
 +}
 +
 +inline bool isOfWebsites(const WebCore::ClientOrigin& origin)
@@ -3021,7 +3508,7 @@ index 72b27ed..5a3f92f 100644
          dataStore->webLockRegistry().clientIsGoingAway(m_process->sessionID(), WTF::move(clientOrigin), clientID);
  }
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.cpp b/Source/WebKit/UIProcess/WebPageProxy.cpp
-index a3ca585..c20f763 100644
+index a3ca585..0229e22 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.cpp
 +++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
 @@ -1610,6 +1610,13 @@ void WebPageProxy::swapToProvisionalPage(Ref<ProvisionalPageProxy>&& provisional
@@ -3344,7 +3831,7 @@ index a3ca585..c20f763 100644
          }
  
          // FIXME: Work out timing of responding with the last policy delegate, etc
-@@ -8257,6 +8423,21 @@ void WebPageProxy::didDestroyNavigationShared(Ref<WebProcessProxy>&& process, We
+@@ -8257,6 +8423,34 @@ void WebPageProxy::didDestroyNavigationShared(Ref<WebProcessProxy>&& process, We
      m_navigationState->didDestroyNavigation(process->coreProcessIdentifier(), navigationID);
  }
  
@@ -3361,23 +3848,37 @@ index a3ca585..c20f763 100644
 +{
 +    return mayBeAddressOf(process, url) && (!url.protocolIsInHTTPFamily() || process.hasGoneTo(url));
 +}
++
++// A local page's address says where its user's files lie, and a Blob's name is what opens it. So another process hears neither.
++static bool mayHearOfOpener(const WebProcessProxy& process, const WebFrameProxy& opener)
++{
++    return &opener.process() == &process || opener.url().protocolIsInHTTPFamily() || (opener.url().protocolIsFile() && process.localPlace().holds(opener.url()));
++}
++
++// What a process says of its page's address on every other way. An honest one can name a website that it was not sent to: a frame of another website writes into
++// a window that it has opened, and the window has the frame's address from then on. So nobody is ended for it, and nobody believes it.
++static URL addressToBelieve(const WebProcessProxy& process, const WebFrameProxy& frame, const URL& url)
++{
++    return !frame.isMainFrame() || mayBeThereAt(process, url) ? url : aboutBlankURL();
++}
 +#endif
 +
  void WebPageProxy::didStartProvisionalLoadForFrame(IPC::Connection& connection, FrameIdentifier frameID, FrameInfoData&& frameInfo, ResourceRequest&& request, std::optional<WebCore::NavigationIdentifier> navigationID, URL&& url, URL&& unreachableURL, const UserData& userData, WallTime timestamp)
  {
      Ref process = WebProcessProxy::fromConnection(connection);
-@@ -8284,6 +8465,10 @@ void WebPageProxy::didStartProvisionalLoadForFrameShared(Ref<WebProcessProxy>&&
+@@ -8284,6 +8478,11 @@ void WebPageProxy::didStartProvisionalLoadForFrameShared(Ref<WebProcessProxy>&&
          return;
      MESSAGE_CHECK_URL(process, url);
      MESSAGE_CHECK_URL(process, unreachableURL);
 +#if PLATFORM(THYLACINE)
 +    // A frame may ask in vain for what the page may not read.
 +    MESSAGE_CHECK(process, !frame->isMainFrame() || (mayBeAddressOf(process, url) && mayBeAddressOf(process, unreachableURL)));
++    url = addressToBelieve(process, *frame, url);
 +#endif
  
      if (frame->isMainFrame()) {
          m_pageLoadTiming = nullptr;
-@@ -8320,6 +8505,9 @@ void WebPageProxy::didStartProvisionalLoadForFrameShared(Ref<WebProcessProxy>&&
+@@ -8320,6 +8519,9 @@ void WebPageProxy::didStartProvisionalLoadForFrameShared(Ref<WebProcessProxy>&&
          m_provisionalPage = nullptr;
      }
  
@@ -3387,17 +3888,30 @@ index a3ca585..c20f763 100644
      // FIXME: We should message check that navigationID is not zero here, but it's currently zero for some navigations through the back/forward cache.
      RefPtr<API::Navigation> navigation;
      if (frame->isMainFrame() && navigationID)
-@@ -8379,6 +8567,9 @@ void WebPageProxy::didExplicitOpenForFrame(IPC::Connection& connection, FrameIde
+@@ -8327,6 +8529,11 @@ void WebPageProxy::didStartProvisionalLoadForFrameShared(Ref<WebProcessProxy>&&
+ 
+     if (navigation && frame->isMainFrame() && navigation->currentRequest().url().isValid())
+         MESSAGE_CHECK(process, navigation->currentRequest().url() == url);
++#if PLATFORM(THYLACINE)
++    // This one is shown before the page's own address. Only the browser puts words of its own in the place of a page that did not come.
++    if (frame->isMainFrame() && !(navigation && navigation->substituteData()))
++        unreachableURL = { };
++#endif
+ 
+     LOG(Loading, "WebPageProxy %" PRIu64 " in process pid %i didStartProvisionalLoadForFrame to frameID %" PRIu64 ", navigationID %" PRIu64 ", url %s", identifier().toUInt64(), process->processID(), frameID.toUInt64(), navigationID ? navigationID->toUInt64() : 0, url.string().utf8().data());
+     WEBPAGEPROXY_RELEASE_LOG(Loading, "didStartProvisionalLoadForFrame: frameID=%" PRIu64 ", isMainFrame=%d", frameID.toUInt64(), frame->isMainFrame());
+@@ -8379,6 +8586,10 @@ void WebPageProxy::didExplicitOpenForFrame(IPC::Connection& connection, FrameIde
          WEBPAGEPROXY_RELEASE_LOG_ERROR(Process, "Ignoring WebPageProxy::DidExplicitOpenForFrame() IPC from the WebContent process because the file URL is outside the sandbox");
          return;
      }
 +#if PLATFORM(THYLACINE)
-+    MESSAGE_CHECK(process, !frame->isMainFrame() || mayBeThereAt(process, url));
++    MESSAGE_CHECK(process, !frame->isMainFrame() || mayBeAddressOf(process, url));
++    url = addressToBelieve(process, *frame, url);
 +#endif
  
      Ref pageLoadState = internals().pageLoadState;
      auto transaction = pageLoadState->transaction();
-@@ -8411,9 +8602,15 @@ void WebPageProxy::didReceiveServerRedirectForProvisionalLoadForFrameShared(Ref<
+@@ -8411,9 +8622,15 @@ void WebPageProxy::didReceiveServerRedirectForProvisionalLoadForFrameShared(Ref<
      if (!frame)
          return;
      MESSAGE_CHECK_URL(process, request.url());
@@ -3413,17 +3927,28 @@ index a3ca585..c20f763 100644
      // FIXME: We should message check that navigationID is not zero here, but it's currently zero for some navigations through the back/forward cache.
      RefPtr navigation = navigationID ? m_navigationState->navigation(*navigationID) : nullptr;
      if (navigation) {
-@@ -8489,6 +8686,9 @@ void WebPageProxy::didChangeProvisionalURLForFrameShared(Ref<WebProcessProxy>&&
+@@ -8425,6 +8642,9 @@ void WebPageProxy::didReceiveServerRedirectForProvisionalLoadForFrameShared(Ref<
+     auto transaction = pageLoadState->transaction();
+ 
+     URL requestURL = request.url();
++#if PLATFORM(THYLACINE)
++    requestURL = addressToBelieve(process, *frame, requestURL);
++#endif
+     if (frame->isMainFrame()) {
+         pageLoadState->didReceiveServerRedirectForProvisionalLoad(transaction, requestURL);
+         // If the main frame in a provisional page is getting a server-side redirect, make sure the
+@@ -8489,6 +8709,10 @@ void WebPageProxy::didChangeProvisionalURLForFrameShared(Ref<WebProcessProxy>&&
          return;
      MESSAGE_CHECK(process, frame->frameLoadState().state() == FrameLoadState::State::Provisional);
      MESSAGE_CHECK_URL(process, url);
 +#if PLATFORM(THYLACINE)
 +    MESSAGE_CHECK(process, !frame->isMainFrame() || mayBeAddressOf(process, url));
++    url = addressToBelieve(process, *frame, url);
 +#endif
  
      Ref pageLoadState = internals().pageLoadState;
      auto transaction = pageLoadState->transaction();
-@@ -8542,11 +8742,19 @@ void WebPageProxy::didFailProvisionalLoadForFrameShared(Ref<WebProcessProxy>&& p
+@@ -8542,11 +8766,19 @@ void WebPageProxy::didFailProvisionalLoadForFrameShared(Ref<WebProcessProxy>&& p
              automationSession->navigationOccurredForFrame(frame);
      }
  
@@ -3443,7 +3968,7 @@ index a3ca585..c20f763 100644
      if (protect(preferences())->siteIsolationEnabled()) {
          // A provisional frame does not necessarily know the current frame URL as previous URL is not sent to provisional process.
          auto currentFrameURL = frame.url();
-@@ -8730,6 +8938,9 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
+@@ -8730,6 +8962,9 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
  
      WEBPAGEPROXY_RELEASE_LOG(Loading, "didCommitLoadForFrame: frameID=%" PRIu64 ", isMainFrame=%d", frameID.toUInt64(), frame->isMainFrame());
  
@@ -3453,7 +3978,7 @@ index a3ca585..c20f763 100644
      // FIXME: We should message check that navigationID is not zero here, but it's currently zero for some navigations through the back/forward cache.
      RefPtr<API::Navigation> navigation;
      if (frame->isMainFrame() && navigationID && (navigation = m_navigationState->navigation(*navigationID))) {
-@@ -8748,6 +8959,10 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
+@@ -8748,6 +8983,10 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
              m_mainFrameWebsitePolicies = websitePolicies->copy();
      }
  
@@ -3464,7 +3989,7 @@ index a3ca585..c20f763 100644
      if (redirectReplaceFrameState) {
          MESSAGE_CHECK_BASE(!frame->isMainFrame(), connection);
          MESSAGE_CHECK_BASE(redirectReplaceFrameState->children.isEmpty(), connection);
-@@ -8772,6 +8987,21 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
+@@ -8772,6 +9011,21 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
          }
      }
  
@@ -3486,7 +4011,7 @@ index a3ca585..c20f763 100644
      m_hasCommittedAnyProvisionalLoads = true;
  
      process->didCommitProvisionalLoad();
-@@ -8953,6 +9183,9 @@ void WebPageProxy::didFinishDocumentLoadForFrame(IPC::Connection& connection, Fr
+@@ -8953,6 +9207,9 @@ void WebPageProxy::didFinishDocumentLoadForFrame(IPC::Connection& connection, Fr
      if (!frame)
          return;
  
@@ -3496,7 +4021,7 @@ index a3ca585..c20f763 100644
      if (m_pageLoadTiming && frame->isMainFrame() && !frame->url().isAboutBlank()) {
          m_pageLoadTiming->setDocumentFinishedLoading(timestamp);
          generatePageLoadTimingSoon();
-@@ -9178,6 +9411,9 @@ void WebPageProxy::didFinishLoadForFrame(IPC::Connection& connection, FrameIdent
+@@ -9178,6 +9435,9 @@ void WebPageProxy::didFinishLoadForFrame(IPC::Connection& connection, FrameIdent
  
      WEBPAGEPROXY_RELEASE_LOG(Loading, "didFinishLoadForFrame: frameID=%" PRIu64 ", isMainFrame=%d", frameID.toUInt64(), frame->isMainFrame());
  
@@ -3506,7 +4031,7 @@ index a3ca585..c20f763 100644
      // FIXME: We should message check that navigationID is not zero here, but it's currently zero for some navigations through the back/forward cache.
      RefPtr<API::Navigation> navigation;
      if (frame->isMainFrame() && navigationID && m_navigationState->hasNavigation(*navigationID))
-@@ -9259,6 +9495,9 @@ void WebPageProxy::didFailLoadForFrame(IPC::Connection& connection, FrameIdentif
+@@ -9259,6 +9519,9 @@ void WebPageProxy::didFailLoadForFrame(IPC::Connection& connection, FrameIdentif
      MESSAGE_CHECK(process, (!frameInfo.webPageProxyID || process->isAssociatedWithPage(*frameInfo.webPageProxyID)));
      MESSAGE_CHECK_URL(process, error.failingURL());
  
@@ -3516,17 +4041,18 @@ index a3ca585..c20f763 100644
      // FIXME: We should message check that navigationID is not zero here, but it's currently zero for some navigations through the back/forward cache.
      RefPtr<API::Navigation> navigation;
      if (frame->isMainFrame() && navigationID)
-@@ -9321,6 +9560,9 @@ void WebPageProxy::didSameDocumentNavigationForFrame(IPC::Connection& connection
+@@ -9321,6 +9584,10 @@ void WebPageProxy::didSameDocumentNavigationForFrame(IPC::Connection& connection
          return;
  
      MESSAGE_CHECK_URL(m_legacyMainFrameProcess, url);
 +#if PLATFORM(THYLACINE)
-+    MESSAGE_CHECK(m_legacyMainFrameProcess, !frame->isMainFrame() || mayBeThereAt(m_legacyMainFrameProcess, url));
++    MESSAGE_CHECK(m_legacyMainFrameProcess, !frame->isMainFrame() || mayBeAddressOf(m_legacyMainFrameProcess, url));
++    url = addressToBelieve(m_legacyMainFrameProcess, *frame, url);
 +#endif
  
      WEBPAGEPROXY_RELEASE_LOG(Loading, "didSameDocumentNavigationForFrame: frameID=%" PRIu64 ", isMainFrame=%d, type=%u", frameID.toUInt64(), frame->isMainFrame(), std::to_underlying(navigationType));
  
-@@ -9328,6 +9570,9 @@ void WebPageProxy::didSameDocumentNavigationForFrame(IPC::Connection& connection
+@@ -9328,6 +9595,9 @@ void WebPageProxy::didSameDocumentNavigationForFrame(IPC::Connection& connection
      if (frame->isMainFrame())
          m_sessionHistoryTraversalQueue->traversalDidSettle();
  
@@ -3536,17 +4062,18 @@ index a3ca585..c20f763 100644
      // FIXME: We should message check that navigationID is not zero here, but it's currently zero for some navigations through the back/forward cache.
      RefPtr<API::Navigation> navigation;
      if (frame->isMainFrame() && navigationID)
-@@ -9378,6 +9623,9 @@ void WebPageProxy::didSameDocumentNavigationForFrameViaJS(IPC::Connection& conne
+@@ -9378,6 +9648,10 @@ void WebPageProxy::didSameDocumentNavigationForFrameViaJS(IPC::Connection& conne
          return;
      }
  
 +#if PLATFORM(THYLACINE)
 +    MESSAGE_CHECK(process, !frame->isMainFrame() || mayBeAddressOf(process, url));
++    url = addressToBelieve(process, *frame, url);
 +#endif
      MESSAGE_CHECK_URL(process, url);
      MESSAGE_CHECK(process, url.protocolIsFile() || frame->url().isEmpty() || protocolHostAndPortAreEqual(url, frame->url()));
  
-@@ -9425,6 +9673,11 @@ void WebPageProxy::didChangeMainDocument(IPC::Connection& connection, FrameIdent
+@@ -9425,6 +9699,11 @@ void WebPageProxy::didChangeMainDocument(IPC::Connection& connection, FrameIdent
  {
      RefPtr frame = WebFrameProxy::webFrame(frameID);
  
@@ -3558,7 +4085,7 @@ index a3ca585..c20f763 100644
  #if ENABLE(MEDIA_STREAM)
      if (m_userMediaPermissionRequestManager) {
          auto shouldClearAllGrantedRequests = [&] {
-@@ -9700,6 +9953,38 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+@@ -9700,6 +9979,44 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
          }
      }
  
@@ -3571,6 +4098,12 @@ index a3ca585..c20f763 100644
 +    }
 +    if (frame.isMainFrame()) {
 +        RefPtr asked = navigationActionData.navigationID ? m_navigationState->navigation(*navigationActionData.navigationID) : nullptr;
++        // A question about another website than the browser's own request, or about a redirect before the first question, is the page's own doing.
++        if (asked && asked->isFromAPIClientRequest() && !asked->targetItem() && !asked->reloadItem() && asked->currentRequest().url().protocolIsInHTTPFamily()
++            && (navigationActionData.redirectResponse.isNull() ? !areRegistrableDomainsEqual(navigationActionData.request.url(), asked->currentRequest().url()) : !asked->lastNavigationAction())) {
++            navigationActionData.navigationID = std::nullopt;
++            asked = nullptr;
++        }
 +        auto& number = navigationActionData.targetBackForwardItemIdentifier;
 +        RefPtr item = asked ? asked->targetItem() : number ? backForwardList().itemForID(*number) : nullptr;
 +        if (item && !item->isToldTo(process)) {
@@ -3597,7 +4130,7 @@ index a3ca585..c20f763 100644
      auto completionHandler = [
          originalCompletionHandler = WTF::move(originalCompletionHandler),
          frameStateForBackForwardNavigation
-@@ -9753,6 +10038,10 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+@@ -9753,6 +10070,10 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
          if (auto targetBackForwardItemIdentifier = navigationActionData.targetBackForwardItemIdentifier) {
              if (RefPtr item = backForwardList().itemForID(*targetBackForwardItemIdentifier)) {
                  RefPtr fromItem = navigationActionData.sourceBackForwardItemIdentifier ? backForwardList().itemForID(*navigationActionData.sourceBackForwardItemIdentifier) : nullptr;
@@ -3608,7 +4141,7 @@ index a3ca585..c20f763 100644
                  if (!fromItem)
                      fromItem = backForwardList().currentItem();
                  navigation = m_navigationState->createBackForwardNavigation(process->coreProcessIdentifier(), item->mainFrameItem(), WTF::move(fromItem), FrameLoadType::IndexedBackForward);
-@@ -9766,6 +10055,13 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+@@ -9766,6 +10087,13 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
      if (frameStateForBackForwardNavigation && navigation)
          navigation->setBackForwardFrameState(WTF::move(frameStateForBackForwardNavigation));
  
@@ -3622,7 +4155,7 @@ index a3ca585..c20f763 100644
      if (!checkURLReceivedFromCurrentOrPreviousWebProcess(process, request.url())) {
          WEBPAGEPROXY_RELEASE_LOG_ERROR(Process, "Ignoring request to load this main resource because it is outside the sandbox");
  #if PLATFORM(COCOA)
-@@ -10241,6 +10537,11 @@ void WebPageProxy::decidePolicyForNewWindowAction(IPC::Connection& connection, N
+@@ -10241,6 +10569,11 @@ void WebPageProxy::decidePolicyForNewWindowAction(IPC::Connection& connection, N
          return completionHandler({ });
  
      Ref process = WebProcessProxy::fromConnection(connection);
@@ -3634,7 +4167,7 @@ index a3ca585..c20f763 100644
      MESSAGE_CHECK_COMPLETION(process, frame->page() == this, completionHandler({ }));
      MESSAGE_CHECK_COMPLETION(process, !frameInfo.webPageProxyID || *frameInfo.webPageProxyID == m_identifier, completionHandler({ }));
      MESSAGE_CHECK_URL_COMPLETION(process, request.url(), completionHandler({ }));
-@@ -10291,6 +10592,9 @@ void WebPageProxy::decidePolicyForResponseShared(Ref<WebProcessProxy>&& process,
+@@ -10291,6 +10624,9 @@ void WebPageProxy::decidePolicyForResponseShared(Ref<WebProcessProxy>&& process,
          return completionHandler({ });
      MESSAGE_CHECK_URL_COMPLETION(process, request.url(), completionHandler({ }));
      MESSAGE_CHECK_URL_COMPLETION(process, response.url(), completionHandler({ }));
@@ -3644,7 +4177,7 @@ index a3ca585..c20f763 100644
      RefPtr navigation = navigationID ? m_navigationState->navigation(*navigationID) : nullptr;
  
      // COOP only applies to top-level browsing contexts.
-@@ -10544,6 +10848,11 @@ void WebPageProxy::triggerBrowsingContextGroupSwitchForNavigation(WebCore::Navig
+@@ -10544,6 +10880,11 @@ void WebPageProxy::triggerBrowsingContextGroupSwitchForNavigation(WebCore::Navig
      WEBPAGEPROXY_RELEASE_LOG(ProcessSwapping, "triggerBrowsingContextGroupSwitchForNavigation: bcgDecision=%u, navigation=%p, existingNetworkResourceLoadIdentifierToResume=%" PRIu64, static_cast<unsigned>(browsingContextGroupSwitchDecision), navigation.get(), existingNetworkResourceLoadIdentifierToResume.toUInt64());
      if (!navigation)
          return completionHandler(std::nullopt);
@@ -3656,7 +4189,7 @@ index a3ca585..c20f763 100644
  
      m_openedMainFrameName = { };
      setBrowsingContextGroup(BrowsingContextGroup::create());
-@@ -10766,6 +11075,12 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
+@@ -10766,6 +11107,12 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
      bool openedBlobURL = request.url().protocolIsBlob();
      Ref process = WebProcessProxy::fromConnection(connection);
  
@@ -3669,7 +4202,19 @@ index a3ca585..c20f763 100644
      MESSAGE_CHECK_URL_COMPLETION(process, navigationActionData.invalidURLString, reply(std::nullopt, std::nullopt));
      MESSAGE_CHECK_COMPLETION(process, navigationActionData.invalidURLString.isNull() || !URL(navigationActionData.invalidURLString).isValid(), reply(std::nullopt, std::nullopt));
  
-@@ -13033,6 +13348,9 @@ void WebPageProxy::didChooseFilesForOpenPanelWithDisplayStringAndIcon(const Vect
+@@ -10853,6 +11200,11 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
+         // When site isolation is enabled, blobs get a dedicated process if its opener process is cross-site from the main process.
+         if (navigationDataForNewProcess && (protect(preferences())->siteIsolationEnabled() || !openedBlobURL))  {
+             bool isRequestFromClientOrUserInput = navigationDataForNewProcess->isRequestFromClientOrUserInput;
++#if PLATFORM(THYLACINE)
++            // A page has opened this window, whatever its process says.
++            isRequestFromClientOrUserInput = false;
++            navigationDataForNewProcess->isRequestFromClientOrUserInput = false;
++#endif
+ 
+             if (openedBlobURL) {
+                 newPage->m_pendingBlobURLReleaseForOldPage = PendingBlobURLReleaseForOldPage { process, webPageIDInProcess(process) };
+@@ -13033,6 +13385,9 @@ void WebPageProxy::didChooseFilesForOpenPanelWithDisplayStringAndIcon(const Vect
  
          openPanelResultListener->invalidate();
      };
@@ -3679,7 +4224,7 @@ index a3ca585..c20f763 100644
      protect(protect(websiteDataStore())->networkProcess())->sendWithAsyncReply(Messages::NetworkProcess::AllowFilesAccessFromWebProcess(process->coreProcessIdentifier(), fileURLs), WTF::move(completionHandler));
  }
  #endif
-@@ -13172,6 +13490,9 @@ void WebPageProxy::didChooseFilesForOpenPanel(const Vector<String>& fileURLs, co
+@@ -13172,6 +13527,9 @@ void WebPageProxy::didChooseFilesForOpenPanel(const Vector<String>& fileURLs, co
  
          openPanelResultListener->invalidate();
      };
@@ -3689,7 +4234,7 @@ index a3ca585..c20f763 100644
      protect(protect(websiteDataStore())->networkProcess())->sendWithAsyncReply(Messages::NetworkProcess::AllowFilesAccessFromWebProcess(process->coreProcessIdentifier(), fileURLs), WTF::move(completionHandler));
  }
  
-@@ -14155,6 +14476,12 @@ void WebPageProxy::resetStateAfterProcessExited(ProcessTerminationReason termina
+@@ -14155,6 +14513,12 @@ void WebPageProxy::resetStateAfterProcessExited(ProcessTerminationReason termina
      if (terminationReason != ProcessTerminationReason::NavigationSwap)
          m_provisionalPage = nullptr;
  
@@ -3702,7 +4247,19 @@ index a3ca585..c20f763 100644
      if (protectedPageClient) {
          if (terminationReason == ProcessTerminationReason::NavigationSwap)
              protectedPageClient->processWillSwap();
-@@ -19433,14 +19760,18 @@ Vector<Ref<WebProcessProxy>> WebPageProxy::activeRemoteFrameProcesses() const
+@@ -14306,7 +14670,11 @@ WebPageCreationParameters WebPageProxy::creationParameters(WebProcessProxy& proc
+         .mainFrameIdentifier = mainFrameIdentifier,
+         .openedMainFrameName = m_openedMainFrameName,
+         .mainFrameOpenerIdentifier = m_mainFrame && m_mainFrame->opener() ? std::optional(m_mainFrame->opener()->frameID()) : std::nullopt,
++#if PLATFORM(THYLACINE)
++        .mainFrameOpenerURL = m_mainFrame && m_mainFrame->opener() && mayHearOfOpener(process, *protect(m_mainFrame->opener())) ? m_mainFrame->opener()->url() : URL { },
++#else
+         .mainFrameOpenerURL = m_mainFrame && m_mainFrame->opener() ? m_mainFrame->opener()->url() : URL { },
++#endif
+         .initialSandboxFlags = m_mainFrame ? m_mainFrame->effectiveSandboxFlags() : SandboxFlags { },
+         .initialReferrerPolicy = m_mainFrame ? m_mainFrame->effectiveReferrerPolicy() : ReferrerPolicy::EmptyString,
+         .shouldSendConsoleLogsToUIProcessForTesting = m_configuration->shouldSendConsoleLogsToUIProcessForTesting(),
+@@ -19433,14 +19801,18 @@ Vector<Ref<WebProcessProxy>> WebPageProxy::activeRemoteFrameProcesses() const
  
  // When enabled, resolves a WebContent-supplied identifier through the page's own list.
  // When disabled, falls back to the process-global map.
@@ -3723,7 +4280,7 @@ index a3ca585..c20f763 100644
      if (!item) {
          WEBPAGEPROXY_RELEASE_LOG_ERROR(ProcessSwapping, "didCacheBackForwardItem: unknown itemID %" PUBLIC_LOG_STRING, itemID.toString().utf8().data());
          return completionHandler(false);
-@@ -19454,6 +19785,10 @@ void WebPageProxy::didCacheBackForwardItem(BackForwardItemIdentifier itemID, Com
+@@ -19454,6 +19826,10 @@ void WebPageProxy::didCacheBackForwardItem(BackForwardItemIdentifier itemID, Com
          WEBPAGEPROXY_RELEASE_LOG(ProcessSwapping, "didCacheBackForwardItem: redirecting cache from stale itemID %" PUBLIC_LOG_STRING " to current itemID %" PUBLIC_LOG_STRING, itemID.toString().utf8().data(), currentItem->identifier().toString().utf8().data());
          item = WTF::move(currentItem);
          itemID = item->identifier();
@@ -3734,7 +4291,7 @@ index a3ca585..c20f763 100644
      }
  
      // Race guard: skip when the item is the target of a pending API navigation
-@@ -19509,7 +19844,7 @@ void WebPageProxy::didEvictBackForwardItem(BackForwardItemIdentifier itemID)
+@@ -19509,7 +19885,7 @@ void WebPageProxy::didEvictBackForwardItem(BackForwardItemIdentifier itemID)
      // WP-initiated eviction (capacity / expiration). Idempotent: drop our entry
      // if any. UI→WP discard IPCs are NOT sent because the WP that informed us
      // has already evicted on its side.
@@ -3743,7 +4300,7 @@ index a3ca585..c20f763 100644
      if (!item || !item->backForwardCacheEntry())
          return;
      protect(backForwardCache())->removeEntry(*item);
-@@ -19521,7 +19856,7 @@ void WebPageProxy::didTakeBackForwardItemForRestoration(BackForwardItemIdentifie
+@@ -19521,7 +19897,7 @@ void WebPageProxy::didTakeBackForwardItemForRestoration(BackForwardItemIdentifie
      // immediately after BackForwardCache::take() succeeds, ahead of any
      // DidCacheBackForwardItem for the outgoing page in the same load. Drops
      // the UI-side entry.
@@ -3752,7 +4309,7 @@ index a3ca585..c20f763 100644
      if (!item) {
          WEBPAGEPROXY_RELEASE_LOG_ERROR(ProcessSwapping, "didTakeBackForwardItemForRestoration: unknown itemID %" PUBLIC_LOG_STRING, itemID.toString().utf8().data());
          return;
-@@ -19540,7 +19875,7 @@ void WebPageProxy::didTakeBackForwardItemForRestoration(BackForwardItemIdentifie
+@@ -19540,7 +19916,7 @@ void WebPageProxy::didTakeBackForwardItemForRestoration(BackForwardItemIdentifie
  
  void WebPageProxy::discardBackForwardCacheEntry(BackForwardItemIdentifier itemID)
  {
@@ -3805,10 +4362,44 @@ index c5dc3c6..f8ff89d 100644
  }
  
 diff --git a/Source/WebKit/UIProcess/WebProcessPool.cpp b/Source/WebKit/UIProcess/WebProcessPool.cpp
-index 3b284fd..73086c3 100644
+index 3b284fd..1559d6a 100644
 --- a/Source/WebKit/UIProcess/WebProcessPool.cpp
 +++ b/Source/WebKit/UIProcess/WebProcessPool.cpp
-@@ -961,6 +961,14 @@ WebProcessDataStoreParameters WebProcessPool::webProcessDataStoreParameters(WebP
+@@ -704,6 +704,15 @@ void WebProcessPool::establishRemoteWorkerContextConnectionToNetworkProcess(Remo
+         RELEASE_ASSERT(!process.isInProcessCache());
+     };
+ 
++#if PLATFORM(THYLACINE)
++    // This port has no page that is a service worker. The number is what a page's process has said, and could be any page's.
++    serviceWorkerPageIdentifier = std::nullopt;
++    auto mayRunWorkersOfSite = [&](const WebProcessProxy& process) {
++        return !process.localPlace().isGiven() && process.isOnlyFor(site.domain());
++    };
++#else
++    auto mayRunWorkersOfSite = [](const WebProcessProxy&) { return true; };
++#endif
+     if (serviceWorkerPageIdentifier) {
+         ASSERT(workerType == RemoteWorkerType::ServiceWorker);
+         // This is a service worker for a service worker page so we need to make sure we use use the page's WebProcess for the service worker.
+@@ -713,7 +722,7 @@ void WebProcessPool::establishRemoteWorkerContextConnectionToNetworkProcess(Remo
+ 
+     // Prioritize the requesting WebProcess for running the service worker.
+     if (!remoteWorkerProcessProxy && !s_useSeparateServiceWorkerProcess && requestingProcess && requestingProcess->state() != WebProcessProxy::State::Terminated) {
+-        if (requestingProcess->websiteDataStore() == websiteDataStore && requestingProcess->site() == site && requestingProcess->crossOriginMode() == crossOriginMode && !requestingProcess->isInProcessCache())
++        if (mayRunWorkersOfSite(*requestingProcess) && requestingProcess->websiteDataStore() == websiteDataStore && requestingProcess->site() == site && requestingProcess->crossOriginMode() == crossOriginMode && !requestingProcess->isInProcessCache())
+             useProcessForRemoteWorkers(*requestingProcess);
+     }
+ 
+@@ -723,7 +732,7 @@ void WebProcessPool::establishRemoteWorkerContextConnectionToNetworkProcess(Remo
+                 continue;
+             if (process->websiteDataStore() != websiteDataStore)
+                 continue;
+-            if (process->site() != site)
++            if (process->site() != site || !mayRunWorkersOfSite(process))
+                 continue;
+             if (process->lockdownMode() != lockdownMode)
+                 continue;
+@@ -961,6 +970,14 @@ WebProcessDataStoreParameters WebProcessPool::webProcessDataStoreParameters(WebP
      }
  #endif // PLATFORM(IOS_FAMILY) && !USE(EXTENSIONKIT)
  
@@ -3823,7 +4414,7 @@ index 3b284fd..73086c3 100644
      return WebProcessDataStoreParameters {
          websiteDataStore.sessionID(),
          WTF::move(mediaCacheDirectory),
-@@ -2206,6 +2214,35 @@ unsigned WebProcessPool::prewarmedProcessCountLimit() const
+@@ -2206,6 +2223,38 @@ unsigned WebProcessPool::prewarmedProcessCountLimit() const
      return m_hasUsedSiteIsolation ? 2 : 1;
  }
  
@@ -3835,12 +4426,15 @@ index 3b284fd..73086c3 100644
 +    RefPtr item = navigation.reloadItem() ? navigation.reloadItem() : navigation.targetItem();
 +    if (item && item->isClosedTo(process))
 +        return false;
-+    // A process that has shown a page gets no website that it has not gone to, whatever address its page says it has, and whatever its entries in the history say.
-+    // Only windows that hold on to each other stay in one process: short of a process for each site one would lose hold of the other.
-+    if (url.protocolIsInHTTPFamily() && process.hasCommittedAnyProvisionalLoads() && !process.hasGoneTo(url)) {
++    // A process is for one website, the first that it is sent to, whether a page of it came or only the way on to another. What its page says of its address and
++    // what its entries in the history say count for nothing.
++    // Only windows that hold on to each other stay in one process: short of a process for each site one would lose hold of the other. An address that their user
++    // gives parts them.
++    if (url.protocolIsInHTTPFamily() && !process.isOnlyFor(WebCore::RegistrableDomain { url })) {
 +        RefPtr frame = page.mainFrame();
 +        bool isHeld = (navigation.openedByDOMWithOpener() && frame && (frame->opener() || frame->disownedOpener())) || (navigation.hasOpenedFrames() && page.hasOpenedPage());
-+        if (&process != &asking || !isHeld || (navigation.isRequestFromClientOrUserInput() && !navigation.substituteData()))
++        bool isFromUser = navigation.isRequestFromClientOrUserInput() && !navigation.substituteData();
++        if (&process != &asking || !isHeld || (isFromUser && !(navigation.reloadItem() && process.hasGoneTo(url))))
 +            return false;
 +    }
 +    // A Blob's address is what the process wrote that made it. So a local page's process shows one only when it asks for it itself, or has shown it before.
@@ -3859,7 +4453,7 @@ index 3b284fd..73086c3 100644
  void WebProcessPool::processForNavigation(WebPageProxy& page, WebFrameProxy& frame, const API::Navigation& navigation, const URL& sourceURL, BrowsingContextGroup& browsingContextGroup, WebProcessProxy::IsolatedProcessType isolatedProcessType, const Site& mainFrameSite, ProcessSwapRequestedByClient processSwapRequestedByClient, WebProcessProxy::LockdownMode lockdownMode, EnhancedSecurity enhancedSecurity, LoadedWebArchive loadedWebArchive, const FrameInfoData& frameInfo, Ref<WebsiteDataStore>&& dataStore, CompletionHandler<void(Ref<WebProcessProxy>&&, SuspendedPageProxy*, ASCIILiteral)>&& completionHandler)
  {
      Site site { navigation.currentRequest().url() };
-@@ -2273,6 +2310,22 @@ void WebProcessPool::processForNavigation(WebPageProxy& page, WebFrameProxy& fra
+@@ -2273,6 +2322,22 @@ void WebProcessPool::processForNavigation(WebPageProxy& page, WebFrameProxy& fra
      ASSERT(isolatedProcessType != WebProcessProxy::IsolatedProcessType::Shared);
      auto [process, suspendedPage, reason] = processForNavigationInternal(page, frame, navigation, sourceURL, isolatedProcessType, mainFrameSite, processSwapRequestedByClient, lockdownMode, enhancedSecurity, frameInfo, dataStore.copyRef());
  
@@ -3882,28 +4476,28 @@ index 3b284fd..73086c3 100644
      // We are process-swapping so automatic process prewarming would be beneficial if the client has not explicitly enabled / disabled it.
      bool doingAnAutomaticProcessSwap = processSwapRequestedByClient == ProcessSwapRequestedByClient::No && process.ptr() != sourceProcess.ptr();
      Ref configuration = this->configuration();
-@@ -2320,6 +2373,12 @@ void WebProcessPool::prepareProcessForNavigation(Ref<WebProcessProxy>&& process,
-         completionHandler(WTF::move(process), suspendedPage, reason);
-     };
- 
-+#if PLATFORM(THYLACINE)
-+    // A frame shares the process of the page around it. Its site is none that this process has gone to as a page, so what that site keeps stays closed to it.
-+    if (isolatedProcessType == WebProcessProxy::IsolatedProcessType::SubFrame)
-+        return callCompletionHandler(nullptr);
-+#endif
-+
-     page.addAllowedFirstPartyForCookies(process, site, loadedWebArchive, [callCompletionHandler = WTF::move(callCompletionHandler), weakSuspendedPage = WeakPtr { suspendedPage }]() mutable {
-         if (RefPtr suspendedPage = weakSuspendedPage.get())
-             suspendedPage->waitUntilReadyToUnsuspend(WTF::move(callCompletionHandler));
 diff --git a/Source/WebKit/UIProcess/WebProcessProxy.cpp b/Source/WebKit/UIProcess/WebProcessProxy.cpp
-index 15b71da..7af837b 100644
+index 15b71da..f19d0a1 100644
 --- a/Source/WebKit/UIProcess/WebProcessProxy.cpp
 +++ b/Source/WebKit/UIProcess/WebProcessProxy.cpp
-@@ -292,6 +292,18 @@ void WebProcessProxy::forWebPagesWithOrigin(PAL::SessionID sessionID, const Secu
+@@ -292,6 +292,31 @@ void WebProcessProxy::forWebPagesWithOrigin(PAL::SessionID sessionID, const Secu
      }
  }
  
 +#if PLATFORM(THYLACINE)
++bool WebProcessProxy::isOnlyFor(const RegistrableDomain& domain) const
++{
++    bool hasGone = false;
++    for (auto& site : m_allowedFirstPartiesForCookies.second) {
++        if (site.protocol() != "http"_s && site.protocol() != "https"_s)
++            continue;
++        if (site.domain() != domain)
++            return false;
++        hasGone = true;
++    }
++    return hasGone || !m_hasCommittedAnyProvisionalLoads;
++}
++
 +bool WebProcessProxy::hasGoneTo(const URL& url) const
 +{
 +    RegistrableDomain domain { url };
@@ -3918,7 +4512,7 @@ index 15b71da..7af837b 100644
  void WebProcessProxy::addAllowedFirstPartyForCookies(const WebCore::Site& site, LoadedWebArchive loadedWebArchive)
  {
      m_allowedFirstPartiesForCookies.second.add(site);
-@@ -1142,6 +1154,16 @@ void WebProcessProxy::assumeReadAccessToBaseURLs(WebPageProxy& page, const Vecto
+@@ -1142,6 +1167,16 @@ void WebProcessProxy::assumeReadAccessToBaseURLs(WebPageProxy& page, const Vecto
      });
  }
  
@@ -3935,18 +4529,20 @@ index 15b71da..7af837b 100644
  bool WebProcessProxy::hasAssumedReadAccessToURL(const URL& url) const
  {
      if (!url.protocolIsFile()) {
-@@ -2994,6 +3016,9 @@ void WebProcessProxy::disableRemoteWorkers(OptionSet<RemoteWorkerType> workerTyp
+@@ -2994,6 +3029,11 @@ void WebProcessProxy::disableRemoteWorkers(OptionSet<RemoteWorkerType> workerTyp
  void WebProcessProxy::enableRemoteWorkers(RemoteWorkerType workerType, const WebUserContentControllerProxy& userContentController)
  {
      WEBPROCESSPROXY_RELEASE_LOG(ServiceWorker, "enableWorkers: workerType=%u", static_cast<unsigned>(workerType));
 +#if PLATFORM(THYLACINE)
++    // WebProcessPool has asked. Better no browser than a website's code beside the user's files.
++    RELEASE_ASSERT(!m_localPlace.isGiven());
 +    m_localPlace.willRunWebsite();
 +#endif
      auto& workerInformation = workerType == RemoteWorkerType::SharedWorker ? m_sharedWorkerInformation : m_serviceWorkerInformation;
      ASSERT(!workerInformation);
  
 diff --git a/Source/WebKit/UIProcess/WebProcessProxy.h b/Source/WebKit/UIProcess/WebProcessProxy.h
-index 1fe271c..e4dc5d8 100644
+index 1fe271c..d7def26 100644
 --- a/Source/WebKit/UIProcess/WebProcessProxy.h
 +++ b/Source/WebKit/UIProcess/WebProcessProxy.h
 @@ -56,6 +56,9 @@
@@ -3972,7 +4568,7 @@ index 1fe271c..e4dc5d8 100644
  
      bool checkURLReceivedFromWebProcess(const String&, CheckBackForwardList = CheckBackForwardList::Yes);
      bool checkURLReceivedFromWebProcess(const URL&, CheckBackForwardList = CheckBackForwardList::Yes);
-@@ -402,6 +411,14 @@ public:
+@@ -402,6 +411,16 @@ public:
      void didExceedMemoryFootprintThreshold(uint64_t);
  
      void didCommitProvisionalLoad() { m_hasCommittedAnyProvisionalLoads = true; }
@@ -3980,6 +4576,8 @@ index 1fe271c..e4dc5d8 100644
 +    const LocalPlace& localPlace() const { return m_localPlace; }
 +    // Whether the browser has sent it to a page of that website, or is about to. http and https are one here, as where the network's process compares sites.
 +    bool hasGoneTo(const URL&) const;
++    // Whether it was sent to no other website, and to this one unless it has shown nothing yet.
++    bool isOnlyFor(const WebCore::RegistrableDomain&) const;
 +    bool mayShow(const URL& url, bool isOwnBlob = false) const { return m_localPlace.mayShow(url, !m_hasCommittedAnyProvisionalLoads, isOwnBlob); }
 +    // Before it is told to load the page.
 +    void willShow(const URL&, const URL& directory);
@@ -3987,7 +4585,7 @@ index 1fe271c..e4dc5d8 100644
      bool hasCommittedAnyProvisionalLoads() const { return m_hasCommittedAnyProvisionalLoads; }
  
      void didCommitMeaningfulProvisionalLoad() { m_hasCommittedAnyMeaningfulProvisionalLoads = true; }
-@@ -835,6 +852,10 @@ private:
+@@ -835,6 +854,10 @@ private:
  
      bool m_mayHaveUniversalFileReadSandboxExtension { false }; // True if a read extension for "/" was ever granted - we don't track whether WebProcess still has it.
      HashSet<String> m_localPathsWithAssumedReadAccess;
@@ -4729,10 +5327,10 @@ index 0000000..a4da979
 +} // namespace WebKit
 diff --git b/Source/WebKit/UIProcess/thylacine/LocalPlace.cpp b/Source/WebKit/UIProcess/thylacine/LocalPlace.cpp
 new file mode 100644
-index 0000000..82b214f
+index 0000000..667ca83
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/thylacine/LocalPlace.cpp
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,112 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -4831,7 +5429,8 @@ index 0000000..82b214f
 +
 +void LocalPlace::willRunWebsite()
 +{
-+    // A process that may read the user's files stays what it is, whoever has got this far, and every website is refused to it.
++    // A process that may read the user's files stays what it is. This is no wall: whoever sends it a website or a worker has asked before (mayTakePage and
++    // mayRunWorkersOfSite in WebProcessPool.cpp).
 +    if (!isGiven())
 +        m_hasWebsite = true;
 +}
