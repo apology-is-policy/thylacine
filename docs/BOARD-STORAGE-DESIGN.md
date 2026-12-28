@@ -1,8 +1,8 @@
 # A disk for a board: the SD card
 
-2026-12-28 (leda), approved by the operator the same day (section 10). Built so far are two libraries that make no system call, with their tests on the host: the card's driver
-(`usr/lib/sdhci`) and the server's half that speaks 9P (`usr/cardfs`). The program over the two compiles, joey knows the two words and hands out the two files, and stratumd takes one
-(`--device-fd`). None of it has run on Thylacine yet, and no controller but a made-up one has been driven.
+2026-12-28 (leda), approved by the operator the same day (section 10). Steps 1 to 5 of section 9 are built: the card's driver (`usr/lib/sdhci`), the card's
+server (`usr/cardfs`), joey's two words and two files, and stratumd's `--device-fd`. On QEMU's Raspberry Pi 4 the machine starts from a card (section 8). No real card and no real
+controller has been driven.
 
 The first board is ClockworkPi's uConsole with a Compute Module 4 (docs/BOARD-MEMORY-DESIGN.md). The facts about it come from Astra's review of
 that machine. This is the design for S1 to S3 of its storage part.
@@ -170,7 +170,8 @@ The driver is a library without any system call: it is given registers, a clock 
    old host, as the GPIO says, and never on this one (QEMU 11.1.3, `hw/gpio/bcm2838_gpio.c`). The first start seen, on 2026-12-28, ended with "no card answers", and that was
    true. The card is given to the controller by name: `-drive if=none,id=card,format=raw,file=...` and `-device sd-card,drive=card,bus=/generic-sdhci/sd-bus` (both controllers
    have that name, and the one made last is found; seen in the state registers of QEMU 10.0.11, bit 16). With the uConsole's own tree this is the whole way: firmware's memory map, Warden, card server, two stratumds, login.
-   It has no HVF.
+   It has no HVF: a start takes about 11 minutes to the login on a Raspberry Pi 400. Seen there on 2026-12-28 with two starts from one card: the login, 40,000,000 bytes read in 9 s, an
+   orderly end with the power off 1.8 s after the request, and in the second start a line that the first had written and never synced.
 3. **QEMU's `virt`** takes `-device sdhci-pci -device sd-card`: the same registers behind PCI, and fast on the Mac. The Warden sees only virtio functions
    today, so this asks for a second kind of PCI function in `/hw/pci`. It is worth it if step 2 proves too slow to work with.
 4. **Measured there**: a login and a build with the pool on a virtio disk directly, and on a file of the server. That is the price of the two switches.
