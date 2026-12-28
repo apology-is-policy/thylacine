@@ -99,8 +99,8 @@ puts the same version text on both: joey is to compare an identity for each plac
   that it is ready and has no error. So nothing that was answered is still on its way, and after the last answer the power may go.
 - A card may have a cache of its own (SD 6.0, eMMC). It is off until a host turns it on, and we do not. So a Tfsync has nothing to flush. It asks for the card's
   status and answers with that. But the slot keeps its power when the machine starts anew, and Linux turns the cache on, so it may be on when we come. A card that has the registers for it (CMD48,
-  function code 2, byte 260) is therefore asked at the start, and one whose cache is on is not taken: the machine has to be switched off and on, and says so. Where those registers cannot be read,
-  nobody has written them either.
+  function code 2, byte 260) is therefore asked at the start, and one whose cache is on is not taken: the machine has to be switched off and on, and says so. One that says that it has those registers and does not
+  give them may have it on, and is not taken either; Linux does the same.
 - What the card really does with its promise cannot be seen from here. Some cards lie. That wants power cuts on a card that may be lost (section 8).
 - Writes are not ordered between two flushes, and Stratum does not count on it. A flush speaks for every write that was answered before it was asked for; the server does one thing after the other,
   so there is no other kind.
@@ -113,18 +113,20 @@ puts the same version text on both: joey is to compare an identity for each plac
 
 - **A command fails on its way**: no answer, a wrong checksum, a block that never comes. The controller is reset, the card is asked where it stands, and when it is ready the same
   is done again, three times in all. That goes for a write as well: the same blocks written twice are the same blocks, however many of them came over before. After that the request is
-  answered with EIO. Every wait has an end, and a request has one too: after 30 s it is not waited for any longer and not tried again, however well each of its blocks comes. A card that is slow
+  answered with EIO. Every wait has an end, and a request has one too: after 30 s it is not waited for any longer and not tried again, however well each of its blocks comes and however many transfers it is made of. Then the
+  card is brought back, for at most some seconds more. The start has an end as well: 8.5 s for both tries, for whoever waits for the server ends it after 10, and then nobody hears why. A card that is slow
   is named on the console, when a request takes 2 s and then whenever one takes twice as long as any before.
 - **The card says of itself that something went wrong** (its status has an error that is not about a command's checksum), in the answer to a write, at its end, in the status after it, or while
   it is brought back from another fault. A write is not tried again then, for the error can be about any sector, and a second write that goes well would hide it. It is answered with EIO. For a read
-  the error is about that read, since every write before it was over and without one, and a read is tried again.
+  the error is about that read, since whatever was before it was over and without one, and a read is tried again. What the card finds while it sends the data of a read stands in its next answer and nowhere else, so a read
+  asks for the status as well before it is over. Otherwise an error of a read would be taken for the next write's, and no flush would say yes from then on.
 - **Whose word it is.** Bits 22 (ILLEGAL_COMMAND) and 23 (COM_CRC_ERROR) of the card's status are the wire's: the command was not taken, so nothing of it was done. All other errors in it are the card's.
   A card says an error once, so each of its answers is read before the controller is reset, also when the driver comes late and finds the answer together with an error of the data. An answer that
   the controller calls spoiled is not believed. What stood in it nobody knows; the whole write is done again then and asked about again, and more than that cannot be done.
 - **The end of a long write** is a CMD12 that the driver sends itself, for what went wrong with one of the blocks stands in the answer to that and nowhere else. A long read is ended by the controller,
   asked or not, and the standard names the place where the answer to that is kept. Nobody has seen yet that this chip keeps it there, so nothing rests on it: a card that fails at a read stops sending.
 - **A card that looks past its last sector** says OUT_OF_RANGE at the end of a long transfer that ends there. The range was checked before, so at the end of such a request, and only there, it is no error, for
-  a read and for a write.
+  a read and for a write. A single sector is not told to stop, so there it is one.
 - **A request is called off** (Tflush, because its thread was killed). What has gone to the card is finished first. The answer to the Tflush comes after that, so the tag is not used again before.
 - **The card is taken out, or stops answering.** From then on every request gets EIO, for good. A card that is put in later is not taken for the old one,
   even in the same slot: it has not been started, and does not answer. Where the controller sees its slot, the card counts as taken out from the moment it says so, even when the same

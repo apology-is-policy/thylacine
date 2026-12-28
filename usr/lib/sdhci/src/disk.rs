@@ -32,6 +32,10 @@ impl Disk {
 
     /// Reads up to the end of the disk and says how much that was.
     pub fn read<R: Regs>(&self, card: &mut Card<R>, off: u64, buf: &mut [u8]) -> Result<usize, Error> {
+        card.request(|card| self.read_in_time(card, off, buf))
+    }
+
+    fn read_in_time<R: Regs>(&self, card: &mut Card<R>, off: u64, buf: &mut [u8]) -> Result<usize, Error> {
         let n = self.within(off, buf.len());
         let mut done = 0;
         while done < n {
@@ -62,6 +66,10 @@ impl Disk {
         if self.within(off, data.len()) != data.len() {
             return Err(Error::Argument);
         }
+        card.request(|card| self.write_in_time(card, off, data))
+    }
+
+    fn write_in_time<R: Regs>(&self, card: &mut Card<R>, off: u64, data: &[u8]) -> Result<(), Error> {
         let mut done = 0;
         while done < data.len() {
             let (at, skip) = self.place(off + done as u64);

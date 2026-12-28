@@ -569,10 +569,6 @@ fn a_card_without_our_table_has_no_disks() {
     m.data.insert(0, [0; 512]);
     let card = Card::start(&mut m, HOST_HZ, Slot::Mute, Pace::Best).unwrap();
     assert_eq!(OnCard::new(card).err(), Some(NoDisks::Table(TableError::NoTable)));
-    let mut m = model();
-    let mut card = Card::start(&mut m, HOST_HZ, Slot::Mute, Pace::Best).unwrap();
-    card.regs().present = false;
-    assert_eq!(OnCard::new(card).err(), Some(NoDisks::Card(Error::Gone)), "{}", format!("{:?}", m.seen));
 }
 
 #[test]
@@ -759,4 +755,30 @@ fn every_sentence_has_its_place() {
     let line = reader.get(0).unwrap();
     assert!(line.len() == 240 && line.starts_with("cardfs: xxx") && line.ends_with("x\n"));
     assert_eq!(Text::line(format_args!("gr\u{fc}n")).as_str(), "cardfs: grn\n");
+}
+
+/// The other thread sees each sentence whole or not at all.
+#[test]
+fn a_sentence_is_counted_when_it_is_written() {
+    use crate::boot::{Said, SENTENCES};
+    for round in 0..2000 {
+        let mut said = Said::new();
+        let (mut pen, reader) = said.split();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                for i in 0..SENTENCES - 1 {
+                    pen.leave(format_args!("{round} {i} {}", "x".repeat(200)));
+                }
+            });
+            for i in 0..SENTENCES - 1 {
+                let line = loop {
+                    match reader.get(i) {
+                        Some(line) => break line,
+                        None => std::hint::spin_loop(),
+                    }
+                };
+                assert_eq!(line, format!("cardfs: {round} {i} {}\n", "x".repeat(200)));
+            }
+        });
+    }
 }

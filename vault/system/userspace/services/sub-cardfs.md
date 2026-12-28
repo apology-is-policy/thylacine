@@ -79,19 +79,20 @@ standard capacity, a locked one, one that does not run at 3.3 V. Then 25 MHz, an
 with `Pace::Best` four lines and High Speed, each only if the first sector then reads as before.
 A start at its best that fails on the way is done once more from the reset on, with one line at 25 MHz, and
 `held_back` keeps what went wrong for the console: a slow disk is better than none.
-Both tries and the reading of the first sector have to end within the 10 s that the Warden waits for READY. On the
-made-up card, which needs 1.9 s to get up there, the longest is 7.3 s: one kind of fault anywhere on that way, or one that costs
-the first start and then another at the first sector.
+All of it together has one end (`START`, 8.5 s: both tries, every way back, and the first sector, which `Card::first` keeps for the
+partitions), for the Warden waits 10 s for READY and then ends the server without a reason. If the second start fails for want of time, what went wrong with the first is told. On the
+made-up card, which needs 1.9 s to get up there, no start takes longer than 8.6 s, with one kind of fault anywhere and with three at once.
 There is no way to 1.8 V in it: a card that is switched stays there until its power goes, and the slot's
 power cannot be cut on this board. For the same reason a card with extensions (CMD48) is asked whether somebody has left its
-cache on (`is_cached`), once in both tries and for 1.5 s at most. Registers that cannot be read count as off, for then nobody has written them.
+cache on (`is_cached`), and 1.2 s are given to each of the two looks, for the standard allows the card a second. One that has the registers and does not give them may
+have it on, and is not taken either, as Linux does not.
 
 Everything is by polling, in blocks through the data port, up to 256 to a command. A long read ends with the
 controller's own CMD12, which this chip sends asked or not. A long write ends with one that `write_once` sends,
 for its answer is the only place where one of the blocks is complained about.
 
-A request has 30 s (`REQUEST`), whatever its pieces take: the controller's own limit would be 45 minutes for each block. Then
-it is not waited for and not tried again. `took` says how long it was, and `OnCard::tell` names a slow card on the console.
+A request has 30 s (`REQUEST`), whatever it is made of (`Disk` puts its pieces into one `Card::request`): the controller's own limit would be 45 minutes for each block. Then
+it is not waited for and not tried again. The way back from a fault comes on top, five seconds for a card that is still busy, so that the next request finds a card. `over` is the end that holds, `within` narrows it. `took` says how long it was, and `OnCard::tell` names a slow card on the console.
 
 **Two kinds of error, and that is the centre of it.** `Card::tried` decides by who
 says it:
@@ -103,11 +104,12 @@ says it:
 - *The card itself* (`Error::of_the_card`: its status has an error bit that is not
   22 or 23). It says so once, in one answer. A write is not tried again, because the
   error may be about any sector and a second try that goes well would hide it. A
-  read is, since every write before it was over and without one.
+  read is, since whatever was before it was over and without one. What the card finds while it sends stands in its next answer, once: so a read ends with a CMD13 of its own, or that
+  answer would be the next write's, and no flush would ever say yes again (round 54A, F1).
 
 So each answer is read before the lines are reset, also by a driver that comes late
 and finds an error of the data beside it (`failed`). One error is excused, and only at the end of a request that ends
-with the card: OUT_OF_RANGE, from a card that looks at the next sector before it is told to stop (`excused`).
+with the card and has more than one sector: OUT_OF_RANGE, from a card that looks at the next sector before it is told to stop (`excused`).
 
 **The disks do not wait for the console.** Who writes to it can be held for as long as a trusted panel is open.
 So an answer goes out before anything is said about it, and from READY on the server only leaves its sentences

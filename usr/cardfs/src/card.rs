@@ -3,7 +3,7 @@
 use core::fmt;
 
 use crate::{Disks, Which};
-use sdhci::{partitions, Card, Disk, Error, Regs, TableError, SECTOR};
+use sdhci::{partitions, Card, Disk, Error, Regs, TableError};
 
 pub struct OnCard<R: Regs> {
     card: Card<R>,
@@ -35,10 +35,8 @@ impl fmt::Display for NoDisks {
 
 impl<R: Regs> OnCard<R> {
     /// The partitions of a card that has been started.
-    pub fn new(mut card: Card<R>) -> Result<OnCard<R>, NoDisks> {
-        let mut first = [0u8; SECTOR];
-        card.read(0, &mut first).map_err(NoDisks::Card)?;
-        let [system, pool] = partitions(&first, card.sectors()).map_err(NoDisks::Table)?;
+    pub fn new(card: Card<R>) -> Result<OnCard<R>, NoDisks> {
+        let [system, pool] = partitions(card.first(), card.sectors()).map_err(NoDisks::Table)?;
         Ok(OnCard { card, system: Disk::new(system, false), pool: Disk::new(pool, true), wrong: None, slowest: SECOND, slow: false })
     }
 

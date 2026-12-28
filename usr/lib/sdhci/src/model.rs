@@ -26,6 +26,12 @@ pub enum Fault {
     Says(u32),
     /// So does its answer at the end of several blocks, whoever sends the CMD12.
     SaysAtTheEnd(u32),
+    /// It finds that while it sends the data of a read, and says so in its next answer after that.
+    SaysAfterwards(u32),
+    /// It goes on sending after a long read, for the controller's CMD12 never came to it.
+    SendsOn,
+    /// The last block is over, and the controller never says that the transfer is.
+    EndNever,
     /// The answer to the controller's own CMD12 comes spoiled, and it says so when it says that the transfer is over.
     EndSpoiled,
     /// It goes on being busy after a write, for ever.
@@ -108,10 +114,14 @@ pub struct Model {
     pub noisy: bool,
     /// The card is taken out just when the controller frees its lines.
     pub out_at_reset: bool,
-    /// So long nobody looks after each command, and after the last word of a write.
+    /// So long nobody looks after each command, and after the last word of a write, and after which of the commands.
     pub sleeps: u64,
-    /// So much longer than it was asked for each pause is.
+    pub asleep: std::ops::Range<usize>,
+    /// So much longer than it was asked for each pause is, and which of them.
     pub oversleeps: u64,
+    pub overslept: std::ops::Range<usize>,
+    /// Pauses so far.
+    pub pauses: usize,
     /// So much longer than it might each block takes.
     pub block_ns: u64,
     /// The controller does not end a reset of its lines.
@@ -120,6 +130,10 @@ pub struct Model {
     pub end_untold: bool,
     /// The card has extensions, and among them a cache that is on or off.
     pub cache: Option<bool>,
+    /// The first of the two looks at those registers goes wrong in this way, each time, or the second (0 and 1).
+    pub refuses_look: Option<(usize, Fault)>,
+    /// So long the card takes over each of them.
+    pub look_ns: u64,
     /// Writes to registers so far.
     pub writes: usize,
     /// The last command whose answer had an error of the card in it that is not about the wire.
@@ -184,11 +198,16 @@ impl Model {
             noisy: false,
             out_at_reset: false,
             sleeps: 0,
+            asleep: 0..usize::MAX,
             oversleeps: 0,
+            overslept: 0..usize::MAX,
+            pauses: 0,
             block_ns: 0,
             lines_hang: false,
             end_untold: false,
             cache: None,
+            refuses_look: None,
+            look_ns: 0,
             writes: 0,
             told_at: None,
             // Whoever had the card before us has left it here.
@@ -299,6 +318,10 @@ impl Model {
         self.raise(after, bits | out << 7);
     }
 
+    fn nap(&mut self) {
+        self.t += if self.asleep.contains(&self.commands) { self.sleeps } else { 0 };
+    }
+
     fn has(&self, f: Fault) -> bool {
         self.faults.contains(&f)
     }
@@ -335,6 +358,12 @@ impl Model {
         self.commands += 1;
         self.seen.push(index);
         self.faults = self.plan.iter().filter(|(n, _)| *n == self.commands).map(|(_, f)| *f).collect();
+        // The first look is at the function that tells where the others are.
+        if let (48, Some((which, f))) = (index, self.refuses_look) {
+            if which == (argument >> 27 != 0) as usize {
+                self.faults.push(f);
+            }
+        }
         if self.has(Fault::Removed) {
             self.present = false;
             self.moved();
@@ -478,6 +507,7 @@ impl Model {
                 let a = self.card_status();
                 self.state = Transfer;
                 self.ready_from = self.t + 200_000;
+                self.busy_until = if self.has(Fault::BusyForEver) { u64::MAX } else { 0 };
                 one(a)
             }
             (13, _, s) if addressed && !matches!(s, Idle | Ready | Ident) => one(self.card_status()),
@@ -628,7 +658,8 @@ impl Model {
                 s[100] ^= (self.lies.0 && four || self.lies.1 && fast) as u8;
                 self.moving.as_mut().unwrap().buffer = s.to_vec();
             }
-            self.raise(20_000 + self.block_ns, 1 << 5);
+            let look = if self.seen.last() == Some(&48) { self.look_ns } else { 0 };
+            self.raise(20_000 + self.block_ns + look, 1 << 5);
         } else {
             m.buffer = Vec::new();
             self.raise(2_000 + self.block_ns, 1 << 4);
@@ -662,6 +693,9 @@ impl Model {
                 self.stuck = true;
                 return;
             }
+            if self.has(Fault::EndNever) {
+                return;
+            }
             return self.over(5_000 + busy, 2);
         }
         let spoiled = several && self.has(Fault::EndSpoiled);
@@ -674,9 +708,17 @@ impl Model {
                 *self.reg(0x1c) = if spoiled { !0 } else { a };
             }
         }
-        self.stop();
+        if to_host {
+            self.told |= self.faults.iter().fold(0, |all, f| if let Fault::SaysAfterwards(bits) = f { all | bits } else { all });
+        }
+        if !self.has(Fault::SendsOn) {
+            self.stop();
+        }
         if !to_host && self.has(Fault::BusyForEver) {
             self.busy_until = u64::MAX;
+        }
+        if self.has(Fault::EndNever) {
+            return;
         }
         self.over(5_000 + busy, 2 | (spoiled as u32) << 24);
     }
@@ -756,7 +798,7 @@ impl Regs for Model {
                 if m.buffer.len() == m.size {
                     self.block_over();
                     if self.moving.is_none() {
-                        self.t += self.sleeps;
+                        self.nap();
                     }
                 }
             }
@@ -811,7 +853,7 @@ impl Regs for Model {
                 assert!(!self.later.iter().any(|(_, bits)| bits & 2 != 0), "a command before the last one is over");
                 *self.reg(0x0c) = value;
                 self.command(value);
-                self.t += self.sleeps;
+                self.nap();
             }
             0x28 => {
                 if value >> 8 & 1 == 1 && *self.reg(at) >> 8 & 1 == 0 {
@@ -832,6 +874,7 @@ impl Regs for Model {
     }
 
     fn pause(&mut self, ns: u64) {
-        self.t += ns + self.oversleeps;
+        self.pauses += 1;
+        self.t += ns + if self.overslept.contains(&self.pauses) { self.oversleeps } else { 0 };
     }
 }
