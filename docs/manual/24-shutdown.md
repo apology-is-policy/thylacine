@@ -87,19 +87,32 @@ In the Mac app, a sheet shows the reason and offers **Press Power Button** and *
 
 `everything is saved, at the second try` means that the first request to save failed. If a file's record on the disk was damaged before, the last write to that file is lost. All other files are saved, and the machine switches off.
 
+### On a machine without a power button
+
+On some boards the system cannot read the power button. There, `fshalt` is the only way to begin a shutdown, and the steps and lines are the same.
+
+If the file server cannot save, nobody can press a button to agree to a loss. The machine then stays on and makes another attempt by itself, after one minute at first and later after up to an hour:
+
+```
+shutdown: the file server did not save: I/O error; the machine stays on
+shutdown: it is tried again in 60 s; whoever cuts the power before loses what is not saved
+```
+
+It switches off without a save only if the file server has ended and no attempt can save anything more. The console says so a minute before.
+
 ### Errors from `fshalt`
 
 | Message | Cause and response |
 | --- | --- |
 | `permission denied: run it under` `imperium power` | The shell does not have the right to end the machine. Run the command in a shell opened by `imperium power`. |
-| `the power button's driver is not running, so nothing would switch this machine off` | The command has ended nothing. Save your work and log out, then switch the machine off from outside. |
+| `power-key is not running, so nothing would switch this machine off` | The command has ended nothing. Save your work and log out, then switch the machine off from outside. |
 | `the machine is still starting; try again when it is up` | The start is not over. The command has ended nothing. |
 
 ## Technical Details
 
 `/ctl/power` holds the state of the machine: `starting`, `open`, `closing off` or `closing reboot`, the last two with the number of homes, programs and files that are still being closed. Every user can read it. Writing it requires `CAP_POWER`, or the host owner's authority.
 
-`fshalt` writes one word to that file and ends with its session. The power button's driver, which the system starts, carries the shutdown through. It ends the sessions through the kernel, waits until every home directory is unmounted, asks the file server to write everything and stop, and then asks the firmware to switch off or restart the machine.
+`fshalt` writes one word to that file and ends with its session. `power-key`, the power button's driver, carries the shutdown through. The system starts it, also on a board whose button it cannot read. It ends the sessions through the kernel, waits until every home directory is unmounted, asks the file server to write everything and stop, and then asks the firmware to switch off or restart the machine.
 
 Services of the system run until the machine is off. A service that keeps a file open without syncing it can lose its latest writes to that file.
 
