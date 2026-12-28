@@ -69,6 +69,7 @@
 #include "../arch/arm64/exception.h"
 #include "../arch/arm64/timer.h"
 #include "../arch/arm64/uaccess.h"
+#include "../mm/devmem.h"
 #include "../mm/phys.h"             // B-2b: alloc_user_pages / free_pages for a sealed region
 #include "../arch/arm64/uart.h"
 #include "../mm/slub.h"
@@ -592,14 +593,17 @@ static s64 sys_mmio_map_handler(u64 hraw, u64 vaddr, u64 prot_raw) {
 //
 // Size constraints: > 0, page-aligned at create-time (kobj_dma_create
 // page-aligns up), <= KOBJ_DMA_MAX_SIZE (1 MiB at v1.0). The kernel
-// chooses the PA via alloc_pages — distinct from MMIO where the caller
-// specifies the PA.
+// chooses the PA — distinct from MMIO where the caller specifies it.
+//
+// Where the devices of a board do not reach all of its memory, the buffer comes from the part that is
+// kept for them (mm/devmem.h): not cacheable, never given out a second time, and 4 MiB in one piece are
+// to be had there by a driver whose allowance is as large.
 //
 // Returns: hidx_t (>=0) on success; -T_E_ACCES with no CAP_HW_CREATE, for a
 // size over a narrowed allowance's dma_max, or when a revoke wins the race to
 // the commit; -T_E_MFILE on a full handle table; -T_E_INVAL for bad rights or a
-// size of 0 or over the envelope; -T_E_NOMEM for OOM. The weave and GPU-BO
-// mints answer the same.
+// size of 0 or over the envelope; -T_E_NOMEM for OOM, or when the devices' part is
+// used up. The weave and GPU-BO mints answer the same.
 static s64 sys_dma_create_handler(u64 size, u64 rights) {
     struct Thread *t = current_thread();
     if (!t)                                          return -T_E_INVAL;
@@ -633,16 +637,15 @@ static s64 sys_dma_create_handler(u64 size, u64 rights) {
     if (!allowance_permits(p, HW_RES_DMA, size, 0))  return -T_E_ACCES;
 
     int err = 0;
-    struct KObj_DMA *k = kobj_dma_create((size_t)size, &err);
+    struct KObj_DMA *k = kobj_dma_create_for(p, (size_t)size, &err);
     if (!k)                                          return err;
 
     // I-34 CreateCommit: install under the allowance re-check (revoke race).
     hidx_t h = allowance_handle_alloc(p, KOBJ_DMA, (rights_t)rights, k);
     if (h < 0) {
-        // Rollback: release the page chunk back to buddy. Mirrors the
-        // sys_mmio_create rollback for the same reason — the proc never
-        // received a handle, so the construction reference must be
-        // dropped here.
+        // Rollback: the proc never received a handle, so the construction reference
+        // is dropped here (as in sys_mmio_create), and the pages go back: nobody was told
+        // where they lie.
         kobj_dma_unref(k);
         return h;
     }
@@ -951,10 +954,13 @@ static s64 sys_hostmem_refcount_handler(u64 va, u64 len) {
 //   - burrow_create_dma OOM.
 //   - burrow_map failure (overlap with existing VMA, vaddr misalign,
 //     overflow, SLUB OOM for the Vma struct).
+//   - no more addresses may be told (kobj_dma_tell): -T_E_NOMEM.
 //
 // NOT a failure case, listed here because it is the one non-obvious return:
 //   - the object is a skein (nblk > 1) -> SYS_DMA_MAP_PA_SCATTERED. The map
 //     happened; only the PA is unrepresentable. Use SYS_DMA_SEGMENTS.
+//   - a surface or a GPU's buffer where devices have a part of the memory to
+//     themselves -> the same value, and SYS_DMA_SEGMENTS refuses.
 VISIBLE_IF_KERNEL_TESTS
 s64 sys_dma_map_for_proc(struct Proc *p, u64 hraw, u64 vaddr, u64 prot_raw) {
     if (!p)                                          return -1;
@@ -991,6 +997,11 @@ s64 sys_dma_map_for_proc(struct Proc *p, u64 hraw, u64 vaddr, u64 prot_raw) {
     struct KObj_DMA *kd = (struct KObj_DMA *)hh.obj;
     if (!kd)                               { handle_put(&hh); return -1; }
     if (kd->magic != KOBJ_DMA_MAGIC)       { handle_put(&hh); return -1; }
+
+    // Whether the answer is an address. A skein has several. A surface or a GPU's buffer where
+    // devices have a part of the memory to themselves lies anywhere, and a device that is sent
+    // there may end up elsewhere.
+    const bool tells = kd->nblk == 1 && (kd->uncached || !devmem_rules());
 
     // The mapping can outlive the handle, so it has a claim of its own (retain.h).
     struct retain_hold *hold;
@@ -1031,6 +1042,16 @@ s64 sys_dma_map_for_proc(struct Proc *p, u64 hraw, u64 vaddr, u64 prot_raw) {
         retain_hold_put(hold);
         return -1;
     }
+    // Only now, for a call that fails tells nobody anything, and then the buffer has to stay
+    // unmarked. No claim is in the mapping yet, and the handle keeps the buffer.
+    if (tells && !kobj_dma_tell(kd, p)) {
+        if (burrow_unmap(p, vaddr, kd->size) != 0) extinction("SYS_DMA_MAP: the mapping just made is not there");
+        burrow_unref(b);
+        spin_unlock(&p->as->lock);
+        handle_put(&hh);
+        retain_hold_put(hold);
+        return -T_E_NOMEM;
+    }
     vma_retain_in(p->as, vaddr, b, hold);
     burrow_unref(b);
     spin_unlock(&p->as->lock);
@@ -1055,7 +1076,7 @@ s64 sys_dma_map_for_proc(struct Proc *p, u64 hraw, u64 vaddr, u64 prot_raw) {
     // sites routes through map_dma, which is the sole place that knows this
     // value. (Note "every ring" was listed as unreachable for one commit --
     // wring_mint mints via t_dma_create_gpu_bo, not plain DMA.)
-    if (kd->nblk != 1) {
+    if (!tells) {
         handle_put(&hh);
         return SYS_DMA_MAP_PA_SCATTERED;
     }
@@ -1104,7 +1125,9 @@ static bool sys_validate_user_buf(u64 buf_va, u64 len);
 //
 // Failure cases: no/corrupt Proc; missing CAP_HW_CREATE; bad handle (range,
 // kind, missing RIGHT_MAP); corrupted object; count > max_entries; the user
-// buffer failing the range check or the copy-out faulting.
+// buffer failing the range check or the copy-out faulting; a surface or a
+// GPU's buffer where devices have a part of the memory to themselves. And
+// -T_E_NOMEM when no more addresses may be told (kobj_dma_tell).
 // Visible to the tests so they can drive the REFUSAL legs directly.
 // The guest exercises only the success path (tapestryd reads a weave's list
 // on every mint), so refuse-vs-truncate, the rights gate and the buffer
@@ -1112,10 +1135,7 @@ static bool sys_validate_user_buf(u64 buf_va, u64 len);
 // refuse-vs-truncate is the leg whose failure is SILENT (a partial backing
 // attached as a whole one).
 VISIBLE_IF_KERNEL_TESTS
-s64 sys_dma_segments_handler(u64 hraw, u64 buf_va, u64 max_entries) {
-    struct Thread *t = current_thread();
-    if (!t)                                          return -1;
-    struct Proc *p = t->proc;
+s64 sys_dma_segments_for_proc(struct Proc *p, u64 hraw, u64 buf_va, u64 max_entries) {
     if (!p)                                          return -1;
 
     if ((__atomic_load_n(&p->caps, __ATOMIC_ACQUIRE) & CAP_HW_CREATE) == 0)
@@ -1132,6 +1152,8 @@ s64 sys_dma_segments_handler(u64 hraw, u64 buf_va, u64 max_entries) {
     struct KObj_DMA *kd = (struct KObj_DMA *)hh.obj;
     if (!kd)                               { handle_put(&hh); return -1; }
     if (kd->magic != KOBJ_DMA_MAGIC)       { handle_put(&hh); return -1; }
+    // No device is to be sent to it (sys_dma_map_for_proc).
+    if (devmem_rules() && !kd->uncached)   { handle_put(&hh); return -1; }
 
     u32 n = kd->nblk;
     if (n == 0 || n > KOBJ_DMA_MAX_BLOCKS) { handle_put(&hh); return -1; }
@@ -1144,6 +1166,7 @@ s64 sys_dma_segments_handler(u64 hraw, u64 buf_va, u64 max_entries) {
     // max_entries holds.
     u64 bytes = (u64)n * (u64)sizeof(struct t_dma_seg);
     if (!sys_validate_user_buf(buf_va, bytes)) { handle_put(&hh); return -1; }
+    if (!kobj_dma_tell(kd, p))                 { handle_put(&hh); return -T_E_NOMEM; }
 
     for (u32 i = 0; i < n; i++) {
         struct t_dma_seg seg = {0};        // zeroes any padding -> no leak
@@ -1163,6 +1186,11 @@ s64 sys_dma_segments_handler(u64 hraw, u64 buf_va, u64 max_entries) {
 
     handle_put(&hh);
     return (s64)n;
+}
+
+static s64 sys_dma_segments_handler(u64 hraw, u64 buf_va, u64 max_entries) {
+    const struct Thread *const t = current_thread();
+    return t ? sys_dma_segments_for_proc(t->proc, hraw, buf_va, max_entries) : -1;
 }
 
 // =============================================================================

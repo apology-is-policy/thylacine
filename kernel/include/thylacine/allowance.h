@@ -117,6 +117,13 @@ bool allowance_permits(struct Proc *p, enum hw_res_kind kind, u64 a, u64 b);
 // since build-arc step 6. The complement of "broad".
 bool allowance_is_narrowed(struct Proc *p);
 
+// Whether a device may go on when p has died, for the kernel stops only what it knows (proc.c, the quiesce):
+// virtio's transports and PCI functions. So: p may have registers that are neither, or it may have
+// buffers and no registers at all, and then somebody else's device goes there. Unless it is `imported`,
+// a surface or a GPU's buffer: another program's device comes to those by SYS_SEAT_IMPORT alone, and that
+// program is asked for itself. Not asked of a broad Proc: the trusted servers drive virtio and PCI.
+bool allowance_outlived(struct Proc *p, bool imported);
+
 // CreateCommit (specs/allowance.tla): install a hw handle, re-checking the
 // allowance UNDER its lock so a concurrent proc_revoke_allowance is observed.
 // A NULL allowance bypasses the re-check (broad) and calls handle_alloc

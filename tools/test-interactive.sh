@@ -504,6 +504,14 @@ run_one_scenario() {
             LS_CI_STEPS="$steps" script -q -e -c "expect -f '$scen'" "$transcript" < /dev/null >/dev/null 2>&1
         fi
         rc=$?
+        # As tools/test.sh has it: no program loses a buffer to a device of QEMU's machine. The desktop
+        # would go on until the 64 MiB are gone, and no scenario is that long.
+        local lost
+        lost="$(grep -aE 'devices: .+ leaves? [0-9]+ KiB behind' "$transcript" | grep -av 'devices: the kernel leaves ' || true)"
+        if [[ $rc -eq 0 && -n "$lost" ]]; then
+            echo "FAIL: a program's buffers were taken for ones that a device may still go to: $(head -n 1 <<<"$lost" | tr -d '\r')" | tee -a "$steps" >&2
+            rc=1
+        fi
         att_dur=$((SECONDS - att_t0))
         # The accel that ACTUALLY booted, read out of the artifact rather than
         # taken from our own environment. 14 scenarios set THYLACINE_ACCEL=hvf
