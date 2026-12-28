@@ -142,10 +142,11 @@ static volatile bool g_preempt_test_running;
 static volatile bool g_preempt_test_exited[2];
 
 // The turns in the order in which they were taken. `ran` leaves out what lies between two reads
-// that are a tick or more apart: a host that let the CPU stand, or another thread's turn.
+// that are a tick or more apart: a host that let the CPU stand, or another thread's turn. `ticks`
+// is how many were handled from its first read, at `from`, to its last.
 #define PREEMPT_TEST_BOOT  2u
 #define PREEMPT_TEST_TURNS 64u
-struct preempt_turn { u64 first, last, ran; u32 who; };
+struct preempt_turn { u64 first, last, ran, from, ticks; u32 who; };
 static struct preempt_turn g_preempt_test_turns[PREEMPT_TEST_TURNS];
 static volatile u32 g_preempt_test_nturns;
 static spin_lock_t g_preempt_test_lock = SPIN_LOCK_INIT;
@@ -160,8 +161,9 @@ static void preempt_test_mark(u32 me) {
     if (n && t->who == me) {
         if (now - t->last < SCHED_TICK_NS) t->ran += now - t->last;
         t->last = now;
+        t->ticks = timer_get_ticks() - t->from;
     } else if (n < PREEMPT_TEST_TURNS) {
-        g_preempt_test_turns[n] = (struct preempt_turn){ .first = now, .last = now, .who = me };
+        g_preempt_test_turns[n] = (struct preempt_turn){ .first = now, .last = now, .from = timer_get_ticks(), .who = me };
         g_preempt_test_nturns = n + 1u;
     }
     spin_unlock_irqrestore(&g_preempt_test_lock, s);
@@ -171,23 +173,20 @@ static void preempt_test_mark(u32 me) {
 //
 // A turn lasts from the last read of the one before to the first of the one behind: a CPU that
 // stands still on either side of a switch makes it longer and never shorter. It ends at a tick,
-// with half a tick or less of its slice left or, if a tick came late, a whole one over.
+// with half a tick or less of its slice left. How long is too long is a matter of ticks and not of
+// time: an emulator can raise one late while the CPU computes on, and until it comes no scheduler
+// can end a turn. And each has its next turn only behind both others.
 static const char *preempt_test_judge(const struct preempt_turn *t, u32 n) {
-    u32 turns[3] = { 0, 0, 0 };
+    // In the order that is asked below, six are two for each.
+    if (n < 6u) return "one of the three had fewer than two turns (preempt_check_irq not firing?)";
     for (u32 i = 0; i < n; i++) {
-        turns[t[i].who]++;
-        if (t[i].ran > THREAD_SLICE_NS + 2u * SCHED_TICK_NS) return "a turn went on past its slice";
+        if (i >= 2u && t[i].who == t[i - 2u].who) return "one of the three was passed over";
+        if (t[i].ticks * SCHED_TICK_NS >= THREAD_SLICE_NS + 2u * SCHED_TICK_NS) return "a turn went on past its slice";
         // The first has a slice that was begun before, and the last is not over.
         if (i == 0 || i + 1u == n) continue;
         if (t[i + 1u].first - t[i - 1u].last < THREAD_SLICE_NS - SCHED_TICK_NS) return "a turn ended before its slice";
     }
-    u32 most = turns[0], fewest = turns[0];
-    for (u32 i = 1; i < 3; i++) {
-        if (turns[i] > most) most = turns[i];
-        if (turns[i] < fewest) fewest = turns[i];
-    }
-    if (fewest < 2u) return "one of the three had fewer than two turns (preempt_check_irq not firing?)";
-    return most - fewest > 1u ? "one of the three was passed over" : NULL;
+    return NULL;
 }
 
 static void preempt_test_say(const char *why, const struct preempt_turn *t, u32 n) {
@@ -267,15 +266,15 @@ void test_sched_preemption_smoke(void) {
 }
 
 // The judge by itself, over schedules that no kernel of ours makes. All in ticks: how long a turn
-// was, how much of it its thread was seen to run, and how late it first read the clock.
-struct made_turn { u8 who, length, ran, late; };
+// was, how many ticks its thread saw handled, and how late it first read the clock.
+struct made_turn { u8 who, length, ticks, late; };
 
 static bool preempt_test_finds(const char *want, const struct made_turn *m, u32 n) {
     struct preempt_turn t[9];
     u64 at = 1000u * SCHED_TICK_NS;
     for (u32 i = 0; i < n; i++) {
         t[i] = (struct preempt_turn){ .who = m[i].who, .first = at + m[i].late * (u64)SCHED_TICK_NS,
-                                      .last = at + m[i].length * (u64)SCHED_TICK_NS, .ran = m[i].ran * (u64)SCHED_TICK_NS };
+                                      .last = at + m[i].length * (u64)SCHED_TICK_NS, .ticks = m[i].ticks };
         at = t[i].last;
     }
     const char *got = preempt_test_judge(t, n);
@@ -289,14 +288,16 @@ static bool preempt_test_finds(const char *want, const struct made_turn *m, u32 
 
 void test_sched_preemption_judge(void) {
     TEST_ASSERT(FINDS(NULL, {2,3,3,0}, {0,6,6,0}, {1,6,6,0}, {2,6,6,0}, {0,6,6,0}, {1,6,6,0}, {2,1,1,0}), "fair turns are refused");
-    TEST_ASSERT(FINDS(NULL, {2,3,3,0}, {0,6,6,0}, {1,6,6,0}, {2,6,6,0}, {0,6,6,0}, {1,6,6,0}, {2,6,6,0}, {0,6,6,0}, {1,2,2,0}), "a third turn of two of them is refused");
+    TEST_ASSERT(FINDS(NULL, {2,3,3,0}, {0,6,6,0}, {1,6,6,0}, {2,6,6,0}, {0,6,6,0}, {1,7,7,0}, {2,6,6,0}, {0,6,6,0}, {1,2,2,0}), "a third turn of two of them is refused");
     TEST_ASSERT(FINDS(NULL, {2,3,3,0}, {0,20,1,0}, {1,6,6,0}, {2,6,6,0}, {0,6,6,0}, {1,9,4,0}, {2,1,1,0}), "a CPU that stood still is taken for the scheduler's fault");
     TEST_ASSERT(FINDS(NULL, {2,3,3,0}, {0,6,6,0}, {1,8,2,6}, {2,6,6,0}, {0,6,6,0}, {1,6,6,0}, {2,1,1,0}), "so is one that stood still at a switch");
+    TEST_ASSERT(FINDS(NULL, {2,3,3,0}, {0,6,6,0}, {1,9,6,0}, {2,6,6,0}, {0,6,6,0}, {1,6,6,0}, {2,1,1,0}), "ticks that came late are taken for the scheduler's fault");
     TEST_ASSERT(FINDS("one of the three had fewer", {2,33,8,0}, {0,6,6,0}, {1,1,1,0}), "boot kept the CPU, and it passes");
     TEST_ASSERT(FINDS("one of the three had fewer", {2,3,3,0}, {0,6,6,0}, {2,6,6,0}, {0,6,6,0}, {2,6,6,0}), "one never ran, and it passes");
     TEST_ASSERT(FINDS("a turn ended before", {2,3,3,0}, {0,6,6,0}, {1,4,4,0}, {2,6,6,0}, {0,6,6,0}, {1,4,4,0}, {2,6,6,0}), "slices of 6 and 4 pass");
-    TEST_ASSERT(FINDS("a turn went on", {2,3,3,0}, {0,9,9,0}, {1,6,6,0}, {2,6,6,0}, {0,9,9,0}, {1,6,6,0}, {2,1,1,0}), "slices of 9 and 6 pass");
+    TEST_ASSERT(FINDS("a turn went on", {2,3,3,0}, {0,9,8,0}, {1,6,6,0}, {2,6,6,0}, {0,9,8,0}, {1,6,6,0}, {2,1,1,0}), "slices of 9 and 6 pass");
     TEST_ASSERT(FINDS("one of the three was passed", {2,6,6,0}, {0,6,6,0}, {2,6,6,0}, {1,6,6,0}, {2,6,6,0}, {0,6,6,0}, {2,6,6,0}, {1,6,6,0}), "two turns for one of the others' pass");
+    TEST_ASSERT(FINDS("one of the three was passed", {2,3,3,0}, {0,6,6,0}, {1,6,6,0}, {0,6,6,0}, {1,6,6,0}, {0,6,6,0}, {2,6,6,0}), "two take turns while the third waits, and it passes");
 }
 #undef FINDS
 
