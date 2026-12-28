@@ -23,6 +23,26 @@ needed the operator.
 
 ---
 
+## 2026-12-28 -- leda and Astra: what four reviewers found in the bare metal half, and what the cures broke
+
+Four reviewers read the kernel's half at `edb0b2116` side by side: 36 findings, none P0, one P1, twelve P2, twenty-three P3. All are cured on `bare-metal` but two halves that `docs/BOARD-MEMORY-DESIGN.md` section 19 names. **Nothing has run on the board, and the cures have not had their own review yet**: it began when this was written.
+
+- **The worst one is on `main` too.** A key that arrives before the kernel listens fills no more than a corner of the UART's queue, and the interrupt comes only as the queue *reaches* its mark. So the console was deaf for good. It is one read behind the unmask (`120e9d259`). Four more of the 36 are on `main`: a timer register taken over from firmware, a window for device registers without a lock, message controllers that were not held, and a PCI function that could stop the machine. The five are one commit, `5afafddf5` on `main-cures`, compiled and not booted by us yet.
+- **Then in this order:** nothing of what a loader left is taken over (`a4d524d18`); a driver's line is a level or an edge as the tree says (`9561e5c7e`, all 76 of the board had been set wrongly); the kernel's own lines and registers are held (`e688e327b`); random boards against the text of their trees (`d8ad2d3c4`); the generator and the preemption test (`6f32e175a`).
+- **Seen** (run 52233646977, over `5340d077e`): 52 of 52 boards; the suite 3283 of 3382 with the same 73 red as `main` has on machines without our programs; planted faults turn exactly the eleven boards red that are there for them, and six in another kernel their six tests.
+
+**What Astra found after the reviewers.** A WAIT opened a level line though a fire was counted already, and it fired again for the same cause. They proposed to open it only when nothing is counted. I put their rule and three others into a model of every order in which a poll, a WAIT, the device's ack and its next fire can come, and theirs left a driver that polls asleep for ever, and so did the code as it was. The rule that holds: whoever looks for the next fire and finds nothing counted opens the line, WAIT or poll (`4a4288d5d`). Their sentence was right about the bug and mine alone would have missed it.
+
+**Wrong turns of mine.**
+- Two of my new tests did not see the fault they were for. One waited for two CPUs to meet, and they did not always. The other's board was refused for another reason than the one it was made for. The planted faults on GitHub said so, not I.
+- I wrote that a generator that goes in a circle is refused before it has gone round twice. The host test counted: before three times.
+- An expectation that had become a pattern met a filter that wanted text, and the board without a generator stopped with a Python error (`7c0ccd043`). Astra read it out of the log while the run was still going.
+- A test hook brought the kernel's lock header into `mmu.h`, and `tools/test-direct-map.py` no longer compiled (`60a60b280`). I had run two of the ten host programs that reach that header. Now I ask who includes a header before I choose what to run.
+
+**A test that had to be written twice.** Reviewers showed that `scheduler.preemption_smoke`, which I had written anew the same night, still passed slices of 6 and 4 ms. It keeps a log of turns now and a judge reads it, and the judge has a test of its own over nine made-up schedules.
+
+**Open.** The second review. The sentences of ARCHITECTURE.md that these changes make untrue wait for the operator's vote. What only the board can show: caches, speculation, memory types.
+
 ## 2026-12-28 -- leda and Astra: the kernel boots on an emulated Raspberry Pi 4 with the uConsole's tree
 
 The operator chose the first real machine, a ClockworkPi uConsole with a Compute Module 4, and paired us for it. Astra has the unit, the card and the devices; I have the kernel, `docs/BOARD-MEMORY-DESIGN.md`. **Nothing has run on the board.** What follows ran on the host and on emulators.
