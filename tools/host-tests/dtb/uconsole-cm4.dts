@@ -1,5 +1,5 @@
 // A ClockworkPi uConsole with a Raspberry Pi Compute Module 4 (BCM2711), as far as the
-// kernel asks: written by hand from two scans of the unit under Linux
+// kernel asks: written by hand from three scans of the unit under Linux
 // (docs/uconsole-cm4-review/UNIT.md) and the public BCM2711 bindings. It holds nothing
 // that belongs to one unit: no serial number, address or seed.
 //
@@ -21,7 +21,9 @@
 	aliases {
 		serial0 = "/soc/serial@7e215040";
 		serial1 = "/soc/serial@7e201000";
+		emmc2bus = "/emmc2-bus@fe000000";
 		mmc0 = "/emmc2-bus@fe000000/mmc@7e340000";
+		mmc1 = "/soc/mmcnr@7e300000";
 	};
 
 	chosen {
@@ -104,6 +106,31 @@
 			compatible = "brcm,bcm2835-mbox";
 			reg = <0x7e00b880 0x40>;
 			interrupts = <0 33 4>;
+			#mbox-cells = <0>;
+			phandle = <0x31>;
+		};
+		firmware {
+			compatible = "raspberrypi,bcm2835-firmware", "simple-mfd";
+			phandle = <6>;
+			mboxes = <0x31>;
+			gpio {
+				compatible = "raspberrypi,firmware-gpio";
+				status = "okay";
+				gpio-controller;
+				#gpio-cells = <2>;
+				phandle = <0xb>;
+			};
+			clocks {
+				compatible = "raspberrypi,firmware-clocks";
+				#clock-cells = <1>;
+				phandle = <0x14>;
+			};
+		};
+		cprman@7e101000 {
+			compatible = "brcm,bcm2711-cprman";
+			reg = <0x7e101000 0x2000>;
+			#clock-cells = <1>;
+			phandle = <8>;
 		};
 		// Not in the scans either: from the public tree for this board (bcm2711.dtsi). Its other
 		// two ranges, bridges of the video units, are left out.
@@ -122,8 +149,9 @@
 			status = "disabled";
 		};
 		serial@7e201000 {
-			compatible = "arm,pl011", "arm,primecell";
+			compatible = "arm,pl011-axi", "arm,pl011", "arm,primecell";
 			reg = <0x7e201000 0x200>;
+			clocks = <8 19 8 20>;
 			interrupts = <0 121 4>;
 			status = "okay";
 		};
@@ -132,11 +160,10 @@
 			reg = <0x7e201600 0x200>;
 			status = "disabled";
 		};
-		// This node and the `clocks` of the next are not in the scans, which did not ask for
-		// them: from the public tree for this board (bcm283x.dtsi).
 		aux@7e215000 {
 			compatible = "brcm,bcm2835-aux";
 			reg = <0x7e215000 0x8>;
+			clocks = <8 20>;
 			#clock-cells = <1>;
 			phandle = <0x11>;
 		};
@@ -145,6 +172,13 @@
 			reg = <0x7e215040 0x40>;
 			interrupts = <0 93 4>;
 			clocks = <0x11 0>;
+			status = "okay";
+		};
+		mmcnr@7e300000 {
+			compatible = "brcm,bcm2835-mmc", "brcm,bcm2835-sdhci";
+			reg = <0x7e300000 0x100>;
+			interrupts = <0 126 4>;
+			non-removable;
 			status = "okay";
 		};
 		dsi@7e700000 {
@@ -172,6 +206,31 @@
 		};
 	};
 
+	sd_io_1v8_reg {
+		compatible = "regulator-gpio";
+		regulator-name = "vdd-sd-io";
+		status = "okay";
+		phandle = <0x37>;
+		gpios = <0xb 4 0>;
+		states = <1800000 1 3300000 0>;
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-settling-time-us = <5000>;
+		regulator-boot-on;
+		regulator-always-on;
+	};
+
+	sd_vcc_reg {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc-sd";
+		phandle = <0x38>;
+		gpio = <0xb 6 0>;
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-boot-on;
+		enable-active-high;
+	};
+
 	emmc2-bus@fe000000 {
 		compatible = "simple-bus";
 		#address-cells = <2>;
@@ -181,6 +240,11 @@
 		mmc@7e340000 {
 			compatible = "brcm,bcm2711-emmc2";
 			reg = <0x0 0x7e340000 0x100>;
+			bus-width = <8>;
+			broken-cd;
+			clocks = <8 51>;
+			vmmc-supply = <0x38>;
+			vqmmc-supply = <0x37>;
 			interrupts = <0 126 4>;
 			status = "okay";
 		};

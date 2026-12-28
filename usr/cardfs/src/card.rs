@@ -1,5 +1,7 @@
 // The two disks on the card.
 
+use core::fmt;
+
 use crate::{Disks, Which};
 use sdhci::{partitions, Card, Disk, Error, Regs, TableError, SECTOR};
 
@@ -15,6 +17,15 @@ pub struct OnCard<R: Regs> {
 pub enum NoDisks {
     Card(Error),
     Table(TableError),
+}
+
+impl fmt::Display for NoDisks {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            NoDisks::Card(e) => e.fmt(f),
+            NoDisks::Table(e) => e.fmt(f),
+        }
+    }
 }
 
 impl<R: Regs> OnCard<R> {

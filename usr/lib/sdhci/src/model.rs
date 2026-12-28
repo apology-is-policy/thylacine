@@ -201,13 +201,14 @@ impl Model {
         &mut self.regs[at as usize / 4]
     }
 
+    /// Rounded up, so that a clock a hair above a limit is above it here.
     fn card_hz(&mut self) -> u32 {
         let c = *self.reg(0x2c);
         if c & 5 != 5 {
             return 0;
         }
         let n = c >> 8 & 0xff | (c >> 6 & 3) << 8;
-        if n == 0 { self.input_hz } else { self.input_hz / (2 * n) }
+        if n == 0 { self.input_hz } else { self.input_hz.div_ceil(2 * n) }
     }
 
     fn raise(&mut self, after: u64, bits: u32) {
@@ -234,11 +235,13 @@ impl Model {
         }
     }
 
-    /// Two writes to registers within two rounds of a slow clock: the first one is lost.
+    /// Two writes to registers within two rounds of a slow clock: the first one is lost. Here also within the 10 us
+    /// that Linux waits when the clock is off, though nobody says that it needs them.
     fn lost(&mut self, at: u32) {
         let hz = self.card_hz();
+        let apart = if hz == 0 { 10_000 } else { 2_000_000_000 / hz as u64 };
         if let Some((when, reg, old)) = self.last_set {
-            if hz != 0 && hz <= 400_000 && reg != 0x20 && at != 0x20 && self.t - when < 2_000_000_000 / hz as u64 {
+            if hz <= 400_000 && reg != 0x20 && at != 0x20 && self.t - when < apart {
                 self.regs[reg as usize / 4] = old;
                 panic!("the write to {reg:#x} is lost: the next one, to {at:#x}, came {} ns later", self.t - when);
             }

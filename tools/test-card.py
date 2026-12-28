@@ -23,7 +23,7 @@ import hostc  # noqa: E402
 USR = hostc.ROOT / "usr"
 DRIVER, SERVER = USR / "lib/sdhci/src", USR / "cardfs/src"
 CARD, DISK, TABLE = DRIVER / "card.rs", DRIVER / "disk.rs", DRIVER / "table.rs"
-WIRE, FILES = SERVER / "lib.rs", SERVER / "card.rs"
+WIRE, FILES, BOOT = SERVER / "lib.rs", SERVER / "card.rs", SERVER / "boot.rs"
 WAIT = "if self.wait(PRESENT, busy, 0, 100 * MS).is_err() {\n            let _ = self.reset_lines();\n"
 STABLE = '        self.wait(CLOCK, CLOCK_STABLE, CLOCK_STABLE, 150 * MS).map_err(|_| Error::Controller("its clock does not settle"))?;\n'
 FAULTS = {
@@ -68,6 +68,13 @@ FAULTS = {
     "high_speed_for_one_side": (CARD, "                self.control |= HIGH_SPEED;\n", ""),
     "high_speed_untried": (CARD, '                self.reads_as(&before, "High Speed reads other bytes than 25 MHz")?;\n', ""),
     "the_first_sector_is_not_compared": (CARD, "if now != *before", "if false"),
+    "no_second_start": (CARD, "                c.begin(slot, Pace::Careful)?;\n", "                return Err(e);\n"),
+    "a_second_start_as_fast_as_the_first": (CARD, "c.begin(slot, Pace::Careful)?;", "c.begin(slot, Pace::Best)?;"),
+    "a_second_start_without_a_reason": (CARD, "                c.held_back = Some(e);\n", "                let _ = e;\n"),
+    "a_second_start_after_every_error": (CARD, "Err(e @ (Error::Command { .. } | Error::Card { .. } | Error::Controller(_))) if", "Err(e) if"),
+    "a_second_start_after_a_careful_one": (CARD, " if pace == Pace::Best => {\n                c.begin", " => {\n                c.begin"),
+    "the_second_start_writes_too_close": (CARD, "        self.hz = 0; // and off from here\n", ""),
+    "writes_too_close_with_the_clock_off": (CARD, "        self.hz = 0; // it is off now\n", ""),
     # One command.
     "the_lines_are_not_waited_for": (CARD, WAIT, "if false {\n            let _ = self.reset_lines();\n"),
     "stuck_lines_stay": (CARD, WAIT, "if self.wait(PRESENT, busy, 0, 100 * MS).is_err() {\n"),
@@ -101,7 +108,8 @@ FAULTS = {
     "past_the_end": (CARD, "n > self.sectors - at", "n > self.sectors"),
     "far_past_the_end": (CARD, "at > self.sectors || ", ""),
     "half_a_sector": (CARD, "bytes % SECTOR != 0 || ", ""),
-    "a_protected_card_is_written": (CARD, "        if self.read_only {\n            return Err(Error::Argument);\n        }\n", ""),
+    "a_protected_card_is_written": (CARD, "        if self.read_only {\n            return Err(self.lose(Error::Unfit(\"the card takes no writes\")));\n        }\n", ""),
+    "a_refused_write_is_forgotten": (CARD, "return Err(self.lose(Error::Unfit(\"the card takes no writes\")));", "return Err(Error::Unfit(\"the card takes no writes\"));"),
     # What went wrong, and whose word it is.
     "the_wires_word_is_the_cards": (CARD, "if answer & CARD_ERRORS & !WIRE_ERRORS != 0)", "if answer & CARD_ERRORS != 0)"),
     "the_cards_word_is_the_wires": (CARD, "if answer & CARD_ERRORS & !WIRE_ERRORS != 0)", "if answer & !*answer != 0)"),
@@ -192,6 +200,21 @@ FAULTS = {
     "a_sync_asks_nobody": (WIRE, "                self.disks.settle().map_err(|()| E_IO)?;\n", ""),
     "the_system_is_written": (FILES, "Disk::new(system, false)", "Disk::new(system, true)", "Which::Pool => self.pool,", "Which::Pool => self.system,"),
     "it_is_said_twice": (FILES, "self.wrong.take()", "self.wrong"),
+    # What the program is told, and the bytes both ways.
+    "any_voltage": (BOOT, 'if *volts != "emmc2-io-mv=3300"', 'if !volts.starts_with("emmc2-io-mv=")'),
+    "a_rate_with_a_sign": (BOOT, "digits.starts_with('0') || !digits.bytes().all(|c| c.is_ascii_digit())", "digits.starts_with('0')"),
+    "a_rate_with_a_nought_before_it": (BOOT, "digits.starts_with('0') || ", ""),
+    "a_rate_too_slow": (BOOT, "200_000..=", "199_999..="),
+    "a_rate_too_fast": (BOOT, "=818_400_000", "=818_400_001"),
+    "a_word_that_is_no_rate": (BOOT, 'rate.strip_prefix("emmc2-hz=").ok_or(bad)?', 'rate.trim_start_matches("emmc2-hz=")'),
+    "one_message_for_each_read": (BOOT, "            at += size;\n", "            at += size;\n            break;\n"),
+    "a_message_before_it_is_whole": (BOOT, "Ok(Some(size)) if size <= have - at => size,", "Ok(Some(size)) => size.min(have - at),"),
+    "what_is_left_is_lost": (BOOT, "        asked.copy_within(at..have, 0);\n", ""),
+    "what_is_done_comes_again": (BOOT, "        have -= at;\n", "        have -= at * 0;\n"),
+    "half_an_answer": (BOOT, "Ok(n) if n > 0 => left = &left[n.min(left.len())..],", "Ok(n) if n > 0 => left = &[],"),
+    "an_answer_nobody_takes": (BOOT, "Ok(n) if n > 0 => left", "Ok(n) if n > 0 || { left = &[]; true } => left"),
+    "cut_off_and_content": (BOOT, "Ok(0) if have == 0 =>", "Ok(0) =>"),
+    "nothing_is_said": (BOOT, "            after(server.disks());\n", ""),
 }
 
 RUSTC = ["rustc", "--edition", "2021", "-Awarnings", "-Cdebug-assertions=on"]
@@ -213,7 +236,7 @@ def tests(crate: str, src: pathlib.Path, exe: pathlib.Path, libs: pathlib.Path) 
     if made.returncode:
         sys.exit(f"FAIL: {src} does not compile\n{made.stderr[:3000]}")
     try:
-        ran = subprocess.run([str(exe), "--test-threads=2"], text=True, capture_output=True, timeout=40)
+        ran = subprocess.run(["/bin/sh", "-c", 'ulimit -t 60; exec "$0" --test-threads=2', str(exe)], text=True, capture_output=True, timeout=hostc.PATIENCE)
     except subprocess.TimeoutExpired:
         return -1, "it does not end"
     exe.with_suffix(".txt").write_text(ran.stdout + ran.stderr)
@@ -225,14 +248,14 @@ def tests(crate: str, src: pathlib.Path, exe: pathlib.Path, libs: pathlib.Path) 
 
 def main() -> int:
     logs, mutants = hostc.arguments(__doc__, "rustc")
-    text = {file: file.read_text() for file in (CARD, DISK, TABLE, WIRE, FILES)}
+    text = {file: file.read_text() for file in (CARD, DISK, TABLE, WIRE, FILES, BOOT)}
     if lost := [n for n, (file, *pairs) in FAULTS.items() if len(pairs) % 2 or any(text[file].count(old) != 1 for old in pairs[::2])]:
         print(f"FAIL: these faults do not find their text once: {lost}")
         return 1
     library("ninep", USR / "lib/ninep/src", logs)
     library("sdhci", DRIVER, logs)
     passed = 0
-    for src, least in ((DRIVER, 24), (SERVER, 11)):
+    for src, least in ((DRIVER, 24), (SERVER, 14)):
         ran, red = tests(src.parent.name, src, logs / src.parent.name, logs)
         if ran < least:
             print(f"FAIL {src.parent.name}: {red or f'only {ran} tests ran'}")
