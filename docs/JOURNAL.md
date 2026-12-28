@@ -23,6 +23,29 @@ needed the operator.
 
 ---
 
+## 2026-12-28 -- leda and Astra: the kernel's half of the first board is on main
+
+**What is on `main` now**: a kernel that takes a uConsole's device tree and nothing else for the truth, starts its processors without PSCI, reaches its interrupt controller, its serial line and its random numbers, keeps memory for devices that see 1 GiB only, and gives no buffer to anybody else while a device may still write to it. With it come the SD card's driver and the half of its server that speaks 9P, as libraries that no program uses yet. **The board itself has started none of it.** What ran, ran on QEMU's machines and in host programs.
+
+**The operator's votes** (39 to 42, `5a6e3ad91`): the first real machine is the uConsole with a Compute Module 4, and ARCHITECTURE, VISION, ROADMAP and PORTABILITY say so; I-15 has no exceptions any more; the stop for want of entropy names no source by name, for there are three now ("CSPRNG unseeded: no source gave the boot reseed entropy; refusing to start userspace"); one program has the SD card and serves its two disks as files; when that program dies, the machine asks for a restart.
+
+**The landing was red once, and the fault was mine.** `tools/test-board-tree.py` gave each random tree eight seconds on the clock. The largest one asks for 44 interrupt lines and walks the whole tree for each, under the address sanitizer. That is 2.5 s of a CPU, and beside the compilers of a build it was 8 s on the clock, so the bake ended there and 47 trees behind it were not asked. The limit is there for a planted fault that loops, and a loop uses a CPU. It counts CPU seconds now (`c3e83f943`). The step was repeated with the times written down before the cure, and was red again.
+
+**What was run over `c3e83f943`.**
+- The Mac, one image, one guest at a time: the suite 3397 of 3400 with 3 skips for hardware that only a board has, and the whole start; `ls-ci`; `ls-gfx-windows`, `ls-gfx`, `ls-gfx-live`; `ls-early-key`; `ls-power` with GICv2 and with GICv3; and the reworded stop in `test-fault.sh no_entropy`. All green, each with one attempt.
+- The host programs with their planted faults: 93 of 94 green with every mode they have, each on the Mac or on GitHub or on both. (Ten of them are red on GitHub for `main` as well, for want of a Mac's compiler paths, `expect` or cargo; those are green on the Mac.) The one left is `test-netd-faults`: 686 faults in netd's and Pouch's socket code, an hour or more, and neither has changed on this branch. It was stopped after some thirty, all of them seen.
+- GitHub, over the commits before the last: the suite there, the suite with memory for devices, and the emulated Pi have the same 73 red tests as `main`, which want programs that are not built there.
+
+**A red that I had explained away.** The run of the host programs on GitHub was red, and I had the reasons: a Mac wanted, arguments missing, the C library's sources missing. All of them were true of some. When I read each job I found that my harness had stopped at the first program without a help text, and that 50 of 94 had no verdict at all. A run says now how many it has judged, and one that is not judged is a red. Nothing was landed on the old reading.
+
+The second reading found a fault of the branch at once. `tools/test-host-checkers.sh`, which runs them all, looks for `--logs` in a checker's own text, and eleven new ones have it from `tools/hostc.py`. It called them without, so whoever ran the whole gate after this landing would have had eleven reds. Cured here. I had made `hostc.py` for this branch and had never run the gate that everybody else runs.
+
+**The models**: `specs/allowance` clean (2,304 states) and its four faulty ones, each of which breaks the statement that its header names. Listed one by one, that is, for the configurations ask for the conjunction alone and TLC then says "Safety".
+
+**Still open for the board**: the card's server as a program, joey's half and the Warden's, which stand on two branches; two devices on one interrupt line, which wants a vote; the first start on the board itself.
+
+**And one stall.** I put seven lanes of checkers on a Mac with 8 GB, beside its own services that had just woken up, and a list of processes took two minutes. I stopped my lanes and ran two or three. Four checkers were cut off by that; GitHub had them green.
+
 ## 2026-12-28 -- leda and Astra: a cure that took the desktop's windows, and a disk for the board
 
 **The worst mistake of this arc so far was in a cure** (`e2e192118`, never on `main`). Memory that a device may still write to is given to nobody again. To know whose memory that is, the kernel looks at what a program may touch: one that has registers it cannot stop, or one that has buffers and no registers at all, since then somebody else's device goes there. The second half is true of a driver, and of the compositor as well. The Warden starts that one with lictor's allowance less its registers. So on QEMU each window that the desktop closed was lost, and after 64 MiB, five windows of the whole display, none opened until the next start.
