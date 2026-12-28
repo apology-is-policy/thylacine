@@ -633,13 +633,15 @@ call.
 note's own prosecution rule being honoured rather than bypassed. Admissible
 now: `BURROW_TYPE_ANON`, or a DMA Burrow whose hardware object carries one of
 two **kernel-minted, create-immutable, mutually-exclusive** subtype bits —
-`weave` (device-passive: pinned Normal-WB RAM the device only DMA-*reads*,
-pixels outbound) or `gpu_bo` (device-*written*: a render target or readback
+`weave` (device-passive where it is shared: pinned Normal-WB RAM the device
+only DMA-*reads*, pixels outbound) or `gpu_bo` (device-*written*: a render target or readback
 destination). Plain DMA and MMIO remain structurally unshareable.
 
 The two bits are not one relaxation with two names; **their safety arguments
 differ and each lives on its own field.** The weave's is that the device only
-reads. The GPU BO's is that what the device may *write* is bounded by GPU-side
+reads one that is shared. The kernel does not see to that, its owner does: the
+compositor has the device write into weaves of its own, the readback probes'
+pages (S29-706), and shares none of those. The GPU BO's is that what the device may *write* is bounded by GPU-side
 address translation that only the trusted device owner programs — a claim about
 hardware the kernel does not itself enforce, which is why it is a distinct bit
 carrying a distinct argument rather than a widened `weave`. Neither conveys

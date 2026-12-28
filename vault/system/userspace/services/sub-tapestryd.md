@@ -181,13 +181,15 @@ has already for a redraw request and acknowledges nothing. One offer for each si
 
 Witnesses: the host tests `a_resume_at_another_size_is_offered_again_after_the_new_one` and
 `hiding_ends_the_wait_for_a_size`, `a_pane_that_comes_back_to_the_size_the_client_has_is_offered_again`, nine planted faults, each red; in the guest `tapestry-storage`, whose storage probe and
-`sdl-probe` read their own account beside each step. A resume whose voucher is too small is `E_NOMEM`, ends its
+`sdl-probe` read their own account beside each step. The storage probe starts its checks in a program with a budget of
+32768 pages (`storage::start`), so that the maps that they need refused are (S29-718). A resume whose voucher is too small is `E_NOMEM`, ends its
 offer as any resume that got no pixels, and the next reveal has another (`fund::short_resume`).
 
 **A GPU buffer's guest memory** (`wbo_create`) and a guest ring's (`wring_mint`) take the word too, at the end of
 their lines (GPU-DESIGN 4.1), and `Funding::gpu_buffer` allocates for both. One voucher may pay for many
 buffers, so a refusal for the voucher is told apart: `E_NOMEM` when it has less left than the buffer
-takes, and `E_IO` for whatever else the kernel refuses a buffer, as before (`E_NOMEM` for a ring). The
+takes, and `E_IO` for whatever else the kernel refuses such a buffer (`E_NOMEM` for a ring). Without a voucher
+the kernel asks the machine's pool, and no room there is `E_NOMEM` (S29-701, S29-721). The
 device having no room for the resource is `E_NOMEM` as well, as it was (`mint_errno`). A refusal for the voucher is counted and named once per context as the others are
 (`WDIAG_VOUCHER`), and uses up the buffer's record. A create that the device refuses after the allocation
 has spent the voucher; the pages go back to the client's account and not to the voucher. A `host3d` ring
@@ -958,8 +960,8 @@ anew. Mesa then frees the spent object behind a round trip on the virtqueue, sin
 create still names it (`usr/ports/mesa/test/memory-spent.py`). `lictor::gpu_api::unmade` decides all of these and is tested on the host; the broker's
 `Later`, for a request it held back for the client's own work, is `E_AGAIN` in each. So is no
 room in the window while another context of the same program waits for its last job
-(`Comp::window_errno`, `window_comes_back`; S29-708): the broker hears of that context's places
-when the job is done. A
+(`Comp::window_errno`, `warp_ids::window_comes_back`, which the host tests; S29-708): the broker hears of
+that context's places when the job is done. A
 context whose last `create3d` was told `Later` asks for the room first (`WarpCtx::asks_room`,
 `TextureRoom`), before the backing is made: it asks many times, and a
 backing is a DMA buffer that would be made and thrown away each time. While the engine stands stalled no backing is made for a `create3d` or a ring in guest
@@ -1419,7 +1421,11 @@ honest within that delay, however busy the ctx is kept; the readback leg's
 TAKEN, BUSY, APART and LIFT arms witness it. The test-mode
 `warp-defer-frees on|off` has the broker pass over the owed frees and retires that
 the device ctx the caller's streams go to can reach (the broker bounds the arms),
-which the BUSY, APART and LIFT arms and `ring-xproc`'s second owed retire use. The test-mode bo ctl verb `stall-repay` aims one stall shot at
+which the BUSY, APART and LIFT arms and `ring-xproc`'s second owed retire use. The test-mode
+`warp-keep on|off` has the caller's own context stay on its way out once it is told to go, with no work of its under way,
+until `off` or the connection's end (`Comp::wctx_kept`; one in the whole system, and `on` needs a live context): `warp-hold`
+cannot, because a retire ends the hold first. `ring-xproc` asks beside such a context for more than its program's share of
+the window (S29-717). The test-mode bo ctl verb `stall-repay` aims one stall shot at
 the broker's next repeat of that BO's free, should it be owed (the broker bounds
 the shots, twelve a boot, each gone in two seconds), which the YIELD, APART and
 LIFT arms use. The test-mode `warp-stall-create`, `warp-stall-destroy`,

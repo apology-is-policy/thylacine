@@ -58,6 +58,7 @@
 #include <thylacine/syscall.h>
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
+#include <thylacine/vma.h>
 #include <thylacine/weft.h>
 #include "../../arch/arm64/uart.h"
 #include "../../arch/arm64/timer.h"
@@ -2445,18 +2446,25 @@ enum wc_seat {
     WC_SERVER_UNSEATED,      // the sharer is the service, of another compositor
 };
 
+enum wc_end {
+    WC_UNMAPS,               // the client unmaps it, asks again, and closes the file
+    WC_CLOSES,               // it closes the file
+    WC_ANOTHER_CLOSES,       // another Proc makes the last close
+};
+
 struct wc_seen {
     bool ready;              // a live share's id was in the session's Rweft
     s64  va, again;          // SYS_WEFT_MAP, and again if it mapped
     s64  after;              // and when the client has unmapped it
     int  pins;               // the share's Burrow after the first
     bool kept;               // the sharer's own claim still finds it
+    bool stands;             // the client has it still, with the file closed
     bool freed;
 };
 
-static struct wc_seen wc_map_as(bool server_shares, enum wc_seat seat, rights_t rights,
-                                bool confined) {
-    struct wc_seen r = { false, 0, 0, 0, 0, false, false };
+static struct wc_seen wc_map_until(bool server_shares, enum wc_seat seat, rights_t rights,
+                                   bool confined, enum wc_end end) {
+    struct wc_seen r = { false, 0, 0, 0, 0, false, false, false };
     srv_registry_reset();
     proc_test_seat_reset();
     struct Proc *server = NULL, *client = NULL;
@@ -2490,15 +2498,23 @@ static struct wc_seen wc_map_as(bool server_shares, enum wc_seat seat, rights_t 
             r.va = sys_weft_map_for_proc(client, (hidx_t)root_h, 0);
             r.pins = burrow_handle_count(v);
             if (r.va > 0) r.again = sys_weft_map_for_proc(client, (hidx_t)root_h, 0);
-            if (r.va > 0 && sys_burrow_detach_for_proc(client, (u64)r.va, PAGE_SIZE) == 0)
+            if (r.va > 0 && end == WC_UNMAPS && sys_burrow_detach_for_proc(client, (u64)r.va, PAGE_SIZE) == 0)
                 r.after = sys_weft_map_for_proc(client, (hidx_t)root_h, 0);
         }
         struct Burrow *left = weft_share_claim_from(geom.share_id, proc_stripes(sharer), NULL);
         r.kept = left == v;
         if (left) burrow_unref(left);
         srvconn_teardown(cn);          // the root's Tclunk then fails fast
-        if (root_h >= 0) handle_close(client, (hidx_t)root_h);
-        else if (root) spoor_clunk(root);
+        if (root_h >= 0 && end == WC_CLOSES) {
+            struct test_lent l = test_lend(client);
+            handle_close(client, (hidx_t)root_h);
+            test_back(l);
+        } else if (root_h >= 0) {
+            handle_close(client, (hidx_t)root_h);
+        } else if (root) {
+            spoor_clunk(root);
+        }
+        r.stands = r.va > 0 && vma_lookup(client, (u64)r.va) != NULL;
     }
     proc_test_seat_reset();
     if (cn) cleanup_byte_mode_pair(server, client, conn_h);
@@ -2507,6 +2523,11 @@ static struct wc_seen wc_map_as(bool server_shares, enum wc_seat seat, rights_t 
     if (v) burrow_unref(v);
     r.freed = burrow_total_destroyed() == freed0 + 1;
     return r;
+}
+
+static struct wc_seen wc_map_as(bool server_shares, enum wc_seat seat, rights_t rights,
+                                bool confined) {
+    return wc_map_until(server_shares, seat, rights, confined, WC_UNMAPS);
 }
 
 static struct wc_seen wc_map(bool server_shares, enum wc_seat seat) {
@@ -2554,6 +2575,18 @@ void test_9p_srvconn_transport_weft_map_of_a_confined(void) {
                     "opened for writing, to a confined one");
     WC_MAPS(wc_map_as(true, WC_NO_SEAT, RIGHT_READ | RIGHT_WRITE, true),
             "opened for both, to a confined one");
+}
+
+// The last close of the file takes the mapping out when the Proc that mapped it makes that close.
+// Another's leaves it to the space it is in.
+void test_9p_srvconn_transport_weft_goes_with_the_close(void) {
+    for (u32 another = 0; another < 2u; another++) {
+        struct wc_seen w = wc_map_until(true, WC_NO_SEAT, RIGHT_READ | RIGHT_WRITE, false,
+                                        another ? WC_ANOTHER_CLOSES : WC_CLOSES);
+        TEST_ASSERT(w.ready && w.va > 0 && w.again == w.va, "premise, a file of a live share, mapped");
+        TEST_EXPECT_EQ(w.stands, another != 0u, "it is mapped after the close only if another Proc's was the last");
+        TEST_ASSERT(w.freed, "and nothing is left of it with the space gone");
+    }
 }
 
 // =============================================================================

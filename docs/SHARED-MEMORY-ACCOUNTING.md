@@ -1537,6 +1537,10 @@ Kernel: `weft.shared_map_budget_cap` (at the budget a share is refused whole; pa
 `waterhole.map_limit`, `waterhole.map_within_the_budget`. On the Pi the old constant put back, no bound at all, and each mapping asked
 for alone are each red in all three, and the system's own memory held to the budget in the last.
 
+`tapestry-storage` needs a map that is refused, for an offer that its program has to abort and for a size
+that has no room beside the old pixels, and had it from the constant. Its checks run in a program that was
+started with a budget of 32768 pages now, which refuses at the same place (S29-718).
+
 The scenarios that showed a session living within 128 MiB (`ls-halcyon-session-rebuild`,
 `ls-halcyon-hidden-storage`) pass now without having been near a limit. What they showed is asked at a
 real one, with room for one tile or for none: that a hidden tile's pixels go and come again, by

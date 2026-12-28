@@ -1912,6 +1912,9 @@ pub struct Comp {
     test_stall_aim: Option<(u64, StallAim)>,
     #[cfg(feature = "test-mode")]
     test_stall_left: u8,
+    /// The connection that said `warp-keep on`, and its context, which stays on its way out.
+    #[cfg(feature = "test-mode")]
+    test_kept: Option<(u64, u32)>,
     /// A health copy met a GPU stall and no copy has verified since.
     comp_health_unknown: bool,
     /// Health copies (the per-tick step or the attach-time copy) that met a
@@ -2924,6 +2927,8 @@ impl Comp {
             test_stall_conv_aimed: false,
             #[cfg(feature = "test-mode")]
             test_stall_aim: None,
+            #[cfg(feature = "test-mode")]
+            test_kept: None,
             #[cfg(feature = "test-mode")]
             test_stall_left: TEST_STALL_SHOTS,
             comp_health_unknown: false,
@@ -11939,16 +11944,12 @@ fn ctx_hostmem_backing(c: &WarpCtx) -> u64 {
     mem.saturating_add(img)
 }
 
-/// Whether `payer` has a context on its way out that still has a place in the window. The broker
-/// does not know that yet: it hears of the places when the context's last work is done.
+/// `warp_ids::window_comes_back` of the contexts there are.
 fn window_comes_back(ctxs: &[Option<WarpCtx>], payer: u64) -> bool {
-    payer != 0
-        && ctxs.iter().flatten().any(|c| {
-            c.payer == payer
-                && c.retiring
-                && (c.mems.iter().any(|m| m.is_some())
-                    || c.ring_slots.iter().flatten().any(|r| r.host3d.is_some()))
-        })
+    let place = |c: &WarpCtx| {
+        c.mems.iter().any(|m| m.is_some()) || c.ring_slots.iter().flatten().any(|r| r.host3d.is_some())
+    };
+    tapestryd::warp_ids::window_comes_back(ctxs.iter().flatten().map(|c| (c.payer, c.retiring, place(c))), payer)
 }
 
 /// Whether `c` may be given `bytes` more of the hostmem window. What it destroyed is
@@ -15580,6 +15581,33 @@ impl Comp {
         Ok(())
     }
 
+    /// `on`: `conn`'s context, once it is told to go, stays on its way out until `off` or the
+    /// connection's end. One in the whole system.
+    #[cfg(feature = "test-mode")]
+    fn test_keep(&mut self, conn: u64, on: bool) -> Result<(), u32> {
+        match self.test_kept {
+            Some((whose, _)) if whose != conn => return Err(p9::E_AGAIN),
+            None if !on => return Err(p9::E_INVAL),
+            _ => {}
+        }
+        if on {
+            let pub_id = self.wctx_of_conn(conn).filter(|&p| self.wctx(p, conn).is_some());
+            self.test_kept = Some((conn, pub_id.ok_or(p9::E_INVAL)?));
+        } else {
+            self.test_kept = None;
+        }
+        Ok(())
+    }
+
+    /// Does `warp-keep` hold the context `pub_id` on its way out?
+    fn wctx_kept(&self, pub_id: u32) -> bool {
+        #[cfg(feature = "test-mode")]
+        let kept = self.test_kept.is_some_and(|(_, p)| p == pub_id);
+        #[cfg(not(feature = "test-mode"))]
+        let kept = { let _ = pub_id; false };
+        kept
+    }
+
     /// Aim the armed shot at `conn`'s create, destroy, BO free, BO build or withdrawal. The broker
     /// binds a shot to this connection's next request and spends it there,
     /// so none is left for another command.
@@ -16253,11 +16281,11 @@ impl Comp {
         if let Some(r) = evict_res {
             self.gl_evict_res(r);
         }
-        let (quiesced, poisoned) = match &self.warp_ctxs[slot] {
-            Some(c) => (c.fences_in_flight == 0, c.fence_poisoned),
+        let (ready, poisoned) = match &self.warp_ctxs[slot] {
+            Some(c) => (c.fences_in_flight == 0 && !self.wctx_kept(c.pub_id), c.fence_poisoned),
             None => return,
         };
-        if quiesced {
+        if ready {
             self.wctx_finish(slot, poisoned);
             return;
         }
@@ -16278,7 +16306,9 @@ impl Comp {
                 continue;
             }
             if ctx_retiring {
-                self.wctx_finish(i, poisoned);
+                if !self.warp_ctxs[i].as_ref().is_some_and(|c| self.wctx_kept(c.pub_id)) {
+                    self.wctx_finish(i, poisoned);
+                }
                 continue;
             }
             let (comp_ctx, dev_ctx) = (self.comp_ctx_id(), self.warp_ctxs[i].as_ref().unwrap().dev_ctx);
@@ -16395,6 +16425,10 @@ impl Comp {
         #[cfg(feature = "test-mode")]
         if self.test_stall_aim.is_some_and(|(c, _)| c == conn) {
             self.test_stall_aim = None;
+        }
+        #[cfg(feature = "test-mode")]
+        if self.test_kept.is_some_and(|(c, _)| c == conn) {
+            self.test_kept = None;
         }
         // The hold release lives in `wctx_retire` (round-8 F1), which this
         // calls -- one chokepoint rather than three that must agree.
@@ -17195,10 +17229,12 @@ impl Funding {
         (t_allocate_funded(self.conn as i32, kind, self.id, size, rights, &mut out), out)
     }
 
-    /// The memory of a GPU buffer: `fund` pays for it, and without one it is the compositor's own
-    /// cost. A refusal is the client's answer and the kernel's: `E_NOMEM` when the voucher has less
-    /// left than the buffer takes, for a client that draws on one voucher for many buffers makes
-    /// the next then; `E_INVAL` when the connection has no such voucher; `E_IO` for the rest.
+    /// The memory of a GPU buffer: `fund` pays for it. Without one it is on the compositor's
+    /// account, and the kernel asks the machine's pool for it as for a program's own memory. A
+    /// refusal is the client's answer and the kernel's: `E_NOMEM` when the voucher has less left
+    /// than the buffer takes, for a client that draws on one voucher for many buffers makes the
+    /// next then, and when there is no voucher and no room; `E_INVAL` when the connection has no
+    /// such voucher; `E_IO` for the rest.
     fn gpu_buffer(fund: Option<Funding>, size: u64) -> Result<i64, (u32, i64)> {
         let rights = T_RIGHT_READ | T_RIGHT_WRITE | T_RIGHT_MAP;
         let (rc, reason) = match fund {
@@ -17212,6 +17248,7 @@ impl Funding {
             0.. => Ok(rc),
             E_STALE => Err((p9::E_INVAL, rc)),
             _ if reason == REASON_ACCOUNT_LIMIT => Err((p9::E_NOMEM, rc)),
+            _ if fund.is_none() && rc == -i64::from(p9::E_NOMEM) => Err((p9::E_NOMEM, rc)),
             _ => Err((E_IO, rc)),
         }
     }
@@ -19618,6 +19655,14 @@ impl Conn {
                     p9::build_rwrite(&mut self.out_buf, tag, a.count)
                 } else {
                     self.err(tag, p9::E_AGAIN)
+                };
+            }
+            if s == "warp-keep on" || s == "warp-keep off" {
+                // The caller's own context, and a connection has one, on its way out or not: what
+                // is kept is a place that the caller had, and it goes with the connection.
+                return match comp.test_keep(self.conn_id, s.ends_with(" on")) {
+                    Ok(()) => p9::build_rwrite(&mut self.out_buf, tag, a.count),
+                    Err(e) => self.err(tag, e),
                 };
             }
             // The whole engine stalls for that many ms, so no gate on the caller

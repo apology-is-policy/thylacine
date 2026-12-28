@@ -2705,6 +2705,7 @@ void test_9p_srvconn_transport_recv_routes_from_s2c_ring(void);
 void test_9p_srvconn_transport_large_frame_roundtrip(void);
 void test_9p_srvconn_transport_weft_maps_the_servers_share(void);
 void test_9p_srvconn_transport_weft_map_of_a_confined(void);
+void test_9p_srvconn_transport_weft_goes_with_the_close(void);
 void test_9p_srvconn_transport_cape_attach(void);
 void test_9p_srvconn_transport_session_is_paid_for(void);
 void test_9p_srvconn_transport_whose_cache(void);

@@ -69,7 +69,8 @@ table lists it as a trigger surface in its own right.
   close, below).
 - `capacity_within_size()` — whether the pool is within its size with everything charged to it, after the same reclaim.
   `SYS_WEFT_MAP` asks it for a program that is about to keep pages an exempt caller took (S29-701).
-- `capacity_charge_in_turns(npages)` — a program's charge for a caller that holds no lock (`dma_handle.c`). It and
+- `capacity_charge_in_turns(npages)` — a program's charge for a caller that holds no lock (`dma_handle.c`, and
+  `account_reserve` for a voucher, which may ask for as much as the pool: S29-719). It and
   `capacity_within_size` offer the CPU after each step of the reclaim, which may give one page, and stop there for a thread
   that is to die (`capacity_reclaim_in_turn`, S29-710; `weft.reclaim_stops_for_a_death`). `capacity_charge_now(npages)` is one try
   that reclaims nothing, for a caller that holds the account tree's lock, whose release tells of the pressure.

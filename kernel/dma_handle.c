@@ -197,7 +197,7 @@ u64 kobj_dma_pa_at(const struct KObj_DMA *k, u64 byte_off) {
 // weave-AND-gpu_bo state (each mint sets exactly one bit, or neither).
 enum dma_subtype {
     DMA_SUBTYPE_PLAIN,
-    DMA_SUBTYPE_WEAVE,     // G-2: device-READ framebuffer class
+    DMA_SUBTYPE_WEAVE,     // G-2: framebuffer class, device-READ where shared
     DMA_SUBTYPE_GPU_BO,    // Warp-2: device-WRITTEN GPU buffer class
 };
 

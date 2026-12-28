@@ -1,6 +1,7 @@
 //! Native storage generation checks through the real compositor protocol.
 //! Owns two surfaces in the console's temporary graphical session; no peer
-//! surface, process or kernel allocation limit is modified.
+//! surface or process is touched. Some of the checks need the kernel to refuse a
+//! map, so all of them run in a program that was started with a budget (`start`).
 use crate::fund::{self, Meter};
 use alloc::format;
 use alloc::vec::Vec;
@@ -8,6 +9,7 @@ use libhalcyon::fund::weave_bytes;
 use libthyla_rs::fs::File;
 use libthyla_rs::handle::Rights;
 use libthyla_rs::io::Read;
+use libthyla_rs::process::Command;
 use libthyla_rs::{t_open, t_pread, t_weft_map, t_write, T_OREAD, T_OWRITE};
 use tapestry::{Event, EventRing, Rect, Surface, TapError, TEV_CONFIGURE, TEV_STORAGE};
 pub type Result<T = ()> = core::result::Result<T, &'static str>;
@@ -332,7 +334,7 @@ fn map_until_refused(r: &EventRing, s: &Surface, held: &mut Vec<File>) -> Result
         }
         held.push(f);
     }
-    Err("did not reach the mapping ceiling")
+    Err("did not reach this program's budget")
 }
 // `s` goes back from the whole display to its pane while the kernel has room for fewer pixels
 // than the pane needs: the new ones are refused beside the old, and mapped once those have gone.
@@ -406,6 +408,22 @@ fn no_room_beside(r: &EventRing) -> Result {
     libthyla_rs::println!("STORAGE resize without room for both sizes PASS");
     Ok(())
 }
+/// The pages of 4 KiB that the checks may map of others' memory, 128 MiB. A program is held to its
+/// page budget for that as for its own memory, each apart, and without one to as much as the machine has.
+const MAY_MAP: u32 = 32768;
+
+/// The checks, in a program with a budget. It says itself how they went, if it gets to that.
+pub fn start() -> i64 {
+    let ran = Command::new("/bin/kaua-term-probe").arg("--storage-within").page_budget(MAY_MAP).spawn();
+    match ran.and_then(|mut c| c.wait()).map(|s| s.raw()) {
+        Ok(rc @ (0 | 1)) => rc.into(),
+        other => {
+            libthyla_rs::println!("storage-probe: FAIL -- the checks ended with {:?}", other);
+            1
+        }
+    }
+}
+
 pub fn run() -> i64 {
     match run_inner() {
         Ok(()) => {
@@ -557,9 +575,9 @@ fn raw_generations(r: &EventRing) -> Result {
     drop(old);
     drop(p);
     libthyla_rs::println!("STORAGE retained old mapping remains pinned and cannot alias PASS");
-    // Keep the test process's old mappings charged until its unchanged shared
-    // mapping ceiling refuses a new generation. This uses ordinary owned fids,
-    // not a test syscall, altered quota or privileged fault-injection switch.
+    // Keep the test process's old mappings charged until its budget has no room
+    // for a new generation. This uses ordinary owned fids and a budget that any
+    // program may start another with, not a test syscall or a fault-injection switch.
     let mut retained = alloc::vec![current];
     let mut refused = false;
     for _ in 0..64 {
@@ -580,7 +598,7 @@ fn raw_generations(r: &EventRing) -> Result {
         let p = open(r, &format!("surface/{}/present", raw.id), T_OWRITE as u32)?;
         check(raw_present(&p) == 32, "pressure full present")?;
     }
-    check(refused, "did not reach unchanged mapping ceiling")?;
+    check(refused, "the budget refused no generation")?;
     libthyla_rs::println!(
         "STORAGE real map refusal after {} retained generations",
         retained.len()

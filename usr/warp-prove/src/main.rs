@@ -1919,7 +1919,20 @@ impl Asker {
         }
         self.answer()
     }
-    fn mint(&mut self, handle: u32, mib: u64) -> bool { self.ask(&format!("mint {} {}\n", handle, mib)) == 0 }
+    /// Whether the window had room. Any other refusal is none of what the legs look for. The
+    /// device's own stall passes.
+    fn mint(&mut self, handle: u32, mib: u64) -> bool {
+        const PROMPT_MS: u64 = 1000;
+        let t = libthyla_rs::time::Instant::now();
+        loop {
+            match self.ask(&format!("mint {} {}\n", handle, mib)) {
+                0 => return true,
+                -12 => return false,
+                -11 if (t.elapsed().as_millis() as u64) < PROMPT_MS => xproc_sleep_ms(20),
+                rc => ring_xproc_fail(&format!("{} MiB for the other program answered {}", mib, rc)),
+            }
+        }
+    }
     fn destroy(&mut self, handle: u32) -> bool { self.ask(&format!("destroy {} 0\n", handle)) == 0 }
     fn end(mut self) {
         drop(self.0.stdin.take());
@@ -1975,12 +1988,11 @@ fn mem_destroy(conn: i64, ctx: u32, handle: u32) -> Result<(), i64> {
 
 /// One program may take three quarters of the window, in all its contexts and with what it
 /// still maps of those that are gone. Nobody but the program can give such a mapping back,
-/// so it is told that there is no room (ENOMEM), and not to ask again. Of a context that
-/// goes once its last job is done it is told to ask again (EAGAIN). Another program has room
-/// meanwhile. Returns how long after the job the second context's memory was to be had, in ms.
+/// so it is told that there is no room (ENOMEM), and not to ask again. Beside a context that is
+/// on its way out it is told to ask again (EAGAIN). A context is there for as long as its last
+/// job runs, and the compositor's `warp-keep` holds one there with none. Another program has room
+/// meanwhile. Returns how long after that context the second's memory was to be had, in ms.
 fn xproc_window_share() -> u64 {
-    // As in `xproc_owed_retire`: a command that does nothing.
-    const NOTHING: [u32; 4] = [137, 0, 1, 0];
     const PROMPT_MS: u64 = 1000;
     const WAIT_MS: u64 = 5000;
     let say = |what: &str| -> ! { ring_xproc_fail(&format!("window share: {}", what)) };
@@ -2044,29 +2056,25 @@ fn xproc_window_share() -> u64 {
     unsafe { t_close(map) };
     had("with the mapping given back");
 
-    // A context that its own job keeps.
+    // A context on its way out.
     let a = ctx_on(first);
     if mem_mint(first, a, 0, 100).is_err() {
         say("the retiring context's object was refused");
     }
-    if !write_ctl(first, "ctl", "warp-hold on") {
-        say("`warp-hold on` refused");
-    }
-    let bytes: Vec<u8> = NOTHING.iter().flat_map(|d| d.to_le_bytes()).collect();
-    if write_try(first, &format!("ctx/{}/submit", a), &bytes).is_err() {
-        say("the submit was refused");
+    if !write_ctl(first, "ctl", "warp-keep on") {
+        say("`warp-keep on` refused");
     }
     if !write_ctl(first, &format!("ctx/{}/ctl", a), "destroy") {
-        say("the busy context's destroy was refused");
+        say("the kept context's destroy was refused");
     }
     refused(-11, "a context on its way out");
     if mem_mint(second, b, 1, 1).is_err() {
-        say("control: nothing at all is made beside the held job");
+        say("control: nothing at all is made beside a context on its way out");
     }
-    if !write_ctl(first, "ctl", "warp-hold off") {
-        say("`warp-hold off` refused");
+    if !write_ctl(first, "ctl", "warp-keep off") {
+        say("`warp-keep off` refused");
     }
-    let gone = had("after the job");
+    let gone = had("after the kept context");
     if mem_destroy(second, b, 1).is_err() {
         say("the last destroy was refused");
     }

@@ -865,8 +865,9 @@ A program within its share for which the window has no extent, because others ha
 the same two things (S29-715): `Later` while a place that it gave back itself is on its way
 (`Objects::window_owed`), and else `TooManyResources`, with nothing made. It was `Hardware`, which
 the client reads as an object that may be there.
-`warp-prove ring-xproc` has the share on a Venus host, asked by the program that has it and by
-another; the asker of its owed and busy retires is that other program, since the holder's own share
+`warp-prove ring-xproc` has the share on a Venus host, asked by the program that has it, beside what it
+still maps of a context that is gone (no room) and beside a context that `warp-keep` holds on its way out
+(ask again), and by another; the asker of its owed and busy retires is that other program, since the holder's own share
 would refuse it whatever the window has free. The
 compositor's own contexts have payer 0 and are not refused.
 

@@ -178,12 +178,14 @@ struct KObj_DMA {
     // ONLY when this bit is set, so a device-command region (virtqueue,
     // descriptor table — allocated via plain SYS_DMA_CREATE) is structurally
     // unshareable exactly as MMIO is. The bit conveys no hardware authority of
-    // its own: a weave is pinned Normal-WB RAM the device only DMA-reads
-    // (pixels); what it changes is share-ADMISSIBILITY, not device reach.
+    // its own: a weave is pinned Normal-WB RAM, and one that is shared the
+    // device only DMA-reads (pixels). Its owner keeps to that: the compositor
+    // has the device write into weaves of its own, and shares none of those.
+    // What the bit changes is share-ADMISSIBILITY, not device reach.
     bool          weave;
     // Warp-2 (GPU-DESIGN.md §6.1): the KERNEL-MINTED GPU-BO subtype bit — the
     // second share-admissible kind, with a DIFFERENT safety argument than the
-    // weave's. A weave is device-READ only (pixels out); a GPU BO is
+    // weave's. A shared weave is device-READ only (pixels out); a GPU BO is
     // device-WRITTEN (a render target, a readback destination), which breaks
     // the weave's "device-passive" argument. The GPU-BO argument is §2.1's:
     // what the GPU may write is bounded by the GPU's own address translation,

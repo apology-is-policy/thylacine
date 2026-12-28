@@ -4675,6 +4675,7 @@ struct test_case g_tests[] = {
     { "9p_srvconn_transport.large_frame_roundtrip",         test_9p_srvconn_transport_large_frame_roundtrip,         false, NULL },
     { "9p_srvconn_transport.weft_maps_the_servers_share",   test_9p_srvconn_transport_weft_maps_the_servers_share,   false, NULL },
     { "9p_srvconn_transport.weft_map_of_a_confined",        test_9p_srvconn_transport_weft_map_of_a_confined,        false, NULL },
+    { "9p_srvconn_transport.weft_goes_with_the_close",      test_9p_srvconn_transport_weft_goes_with_the_close,      false, NULL },
     { "9p_srvconn_transport.cape_attach",                   test_9p_srvconn_transport_cape_attach,                   false, NULL },
     { "9p_srvconn_transport.session_is_paid_for", test_9p_srvconn_transport_session_is_paid_for, false, NULL },
     { "9p_srvconn_transport.whose_cache",                   test_9p_srvconn_transport_whose_cache,                   false, NULL },

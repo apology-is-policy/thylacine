@@ -2037,7 +2037,8 @@ enum {
     //   via plain SYS_DMA_CREATE) stays as structurally unshareable as MMIO:
     //   admissibility is minted at allocation by the KERNEL, never asserted
     //   by the creator afterward. A weave conveys no hardware authority --
-    //   pinned Normal-WB RAM the device only DMA-reads (pixels).
+    //   pinned Normal-WB RAM, and one that is shared the device only DMA-reads
+    //   (pixels): its owner shares none that it has the device write.
     SYS_DMA_CREATE_WEAVE = 99,   // arg: size (x0), rights (x1)
 
     // SYS_WEFT_UNSHARE(share_id) -> 0 / -1  (G-2; TAPESTRY.md §18.11 F3 +

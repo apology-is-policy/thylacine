@@ -68,6 +68,7 @@ mirrors:
   - "tools/interactive/net-again-boot.exp (EXTINCTION: only -- the same before the network is mounted)"
   - "tools/interactive/net-reset.exp (EXTINCTION: only -- nc and tcpproxy against a peer that answers and resets)"
   - "tools/interactive/net-refused.exp (EXTINCTION: only -- what a user may not set, and a fetch or a ping whose output nobody takes)"
+  - "tools/interactive/ls-weft-flows.exp (EXTINCTION: only -- a flow's ring in a user's programs, over the guest's own loopback)"
   - "tools/interactive/ls-gfx-mode.exp (EXTINCTION: only -- a session's shell may not set the display's mode)"
   - "tools/interactive/ls-nora-kept.exp (EXTINCTION: only -- files the editor cannot read or save)"
   - "tools/interactive/nora-size.exp (EXTINCTION: only -- the terminal's answer to the editor's question for its size, and keys held down)"

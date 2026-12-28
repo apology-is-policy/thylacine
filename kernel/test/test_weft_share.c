@@ -2067,6 +2067,9 @@ static u32 reserve_beside(u32 npages) {
 }
 // A weave of two blocks enters the pool whole, and once: beside another claim, with room for both
 // charges for a moment, or for one. A buffer whose voucher is still to be spent is there already.
+// The charge and its mark are one hold of the accounts' lock, so no claim meets the one without the
+// other. A claim that came first shows afterwards: FOR_ONE by the try that follows the reclaim,
+// FOR_ONE_UNTOLD, where the reclaim says that it found nothing, by the look before the refusal.
 static const char *enters_the_pool_once(u32 *parked) {
     const u64 size = SKEIN_BLOCK + PAGE_SIZE;
     const u32 plan = (u32)kobj_dma_plan_pages(size);
@@ -2117,7 +2120,8 @@ void test_weft_enters_the_pool_once(void) {
     TEST_ASSERT(error == NULL, error);
 }
 // Each step of the reclaim can give as little as one page, so a thread that is to die goes no
-// further than the step it is in: the look for the pool's size, and the charge.
+// further than the step it is in: the look for the pool's size, the charge, and what is set aside
+// for a voucher, which can be as much as the pool.
 static u32 g_reserve_steps;
 static u32 reserve_page_by_page(u32 npages) {
     (void)npages;
@@ -2125,15 +2129,20 @@ static u32 reserve_page_by_page(u32 npages) {
     capacity_pool_unpark_for_test(1u);
     return 1u;
 }
-static const char *reserve_looks(bool charge, bool dies) {
+enum reserve_way { RESERVE_LOOK, RESERVE_CHARGE, RESERVE_ASIDE, RESERVE_WAYS };
+static const char *reserve_looks(enum reserve_way way, bool dies) {
     struct Proc *self = current_thread()->proc;
-    const u32 want = 4u, parked = capacity_pool_pages() - capacity_pool_charged() + (charge ? 0u : want);
+    const u32 want = 4u;
+    const u32 parked = capacity_pool_pages() - capacity_pool_charged() + (way == RESERVE_LOOK ? want : 0u);
     capacity_pool_park_for_test(parked);
     g_reserve_steps = 0;
     if (dies) __atomic_store_n(&self->group_exit_msg, "killed", __ATOMIC_RELEASE);
-    const bool room = charge ? capacity_charge_in_turns(want) : capacity_within_size();
+    const bool room = way == RESERVE_LOOK   ? capacity_within_size()
+                    : way == RESERVE_CHARGE ? capacity_charge_in_turns(want)
+                                            : account_reserve(self->account, CLASS_ALLOC, want, false);
     __atomic_store_n(&self->group_exit_msg, NULL, __ATOMIC_RELEASE);
-    if (charge && room) capacity_uncharge(want);
+    if (room && way == RESERVE_CHARGE) capacity_uncharge(want);
+    if (room && way == RESERVE_ASIDE)  account_unreserve(self->account, CLASS_ALLOC, want);
     const u32 steps = g_reserve_steps;
     capacity_pool_unpark_for_test(parked - steps);
     if (dies) return room || steps != 1u ? "a thread that is to die goes one step" : NULL;
@@ -2143,7 +2152,8 @@ static void reserve_dies_child(void *arg) {
     (void)arg;
     const char *error = NULL;
     capacity_reclaim_only_for_test(reserve_page_by_page);
-    for (u32 leg = 0; !error && leg < 4u; leg++) error = reserve_looks(leg >= 2u, (leg & 1u) != 0u);
+    for (u32 leg = 0; !error && leg < 2u * RESERVE_WAYS; leg++)
+        error = reserve_looks((enum reserve_way)(leg / 2u), (leg & 1u) != 0u);
     capacity_reclaim_restore_for_test();
     g_weft_dies = error;
     exits("ok");
@@ -2216,7 +2226,7 @@ static const char *nothing_from_the_reserve(const struct share_pay *f, struct de
                     if (again <= 0 || then != now) return "a second map asks for nothing more";
                 }
                 pay_close(priv, c);
-                if (ring && sys_burrow_detach_for_proc(c, (u64)va, size) != 0) return "the client unmaps the ring";
+                if (vma_lookup(c, (u64)va)) return "and it goes with its file";
             }
             if (sys_burrow_detach_for_proc(s, ring ? (u64)at : WEFT_TEST_VA, size) != 0) return "the server unmaps it";
             if (capacity_pool_charged() != pool || account_unpooled() != outside) return "and all of it comes back";

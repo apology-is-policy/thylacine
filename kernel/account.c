@@ -718,7 +718,8 @@ bool account_reserve(struct MemoryAccount *a, unsigned cls, u64 pages, bool exem
     // The pool last and with no lock held: a charge that finds it full reclaims first, which a
     // request past somebody's limit should not set off. More than the whole pool is nobody's.
     if (!room || cls != CLASS_ALLOC) return room;
-    if (pages <= capacity_pool_pages() && capacity_charge((u32)pages, exempt)) return true;
+    if (pages <= capacity_pool_pages() &&
+        (exempt ? capacity_charge((u32)pages, true) : capacity_charge_in_turns((u32)pages))) return true;
     s = account_tree_lock();
     unreserve(a, cls, pages);
     judge_chain(a, cls);

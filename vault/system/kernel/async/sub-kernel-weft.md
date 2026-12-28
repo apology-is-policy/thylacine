@@ -204,8 +204,9 @@ the fid drops it. So a region that a server registered but the kernel never
 claimed cannot leak: either a claim takes ownership, or the server's death
 sweeps it.
 
-The client's *mapping* is a separate reference, owned by its address space and
-reclaimed when it exits. The region frees when both reach zero, in either order.
+The client's *mapping* is a separate reference. The file's last close takes it out
+when the Proc that mapped it makes that close, and else it goes with the address space
+that it is in. The region frees when both reach zero, in either order.
 The refcount lock is per-region rather than per-Proc, so it serializes the two
 Procs' teardown races exactly as it already serialized two threads' — which is
 the whole cross-Proc proof, and the reason the substrate needed almost no new
@@ -642,8 +643,10 @@ or an SQPOLL ring's kthread, the mapping stays until the client detaches it or e
 
 A further `SYS_WEFT_MAP` on the file answers where the mapping is (`weft_binding_again`), and -1 to a caller that does not
 have it: one that unmapped it, one that has the file by descent, one that runs another program since. The recorded address
-alone would name nothing there, or other memory of the caller's. Witness: `weft.goes_with_its_file` and
-`9p_srvconn_transport.weft_maps_the_servers_share`.
+alone would name nothing there, or other memory of the caller's. Witness: `weft.goes_with_its_file`,
+`9p_srvconn_transport.weft_maps_the_servers_share` and, through `dev9p_close` itself, by the Proc that
+mapped it and by another, `9p_srvconn_transport.weft_goes_with_the_close`. With netd's own flows, in a guest:
+`ls-weft-flows`, where `net-echo` maps a ring twice through one file.
 
 Witness: `weft.map_comes_with_its_leaves`, over a compositor's window, a GPU buffer and a flow's ring: with every
 shortfall of page tables the map is refused, neither side pays, and nothing is bound; with exactly enough, every
