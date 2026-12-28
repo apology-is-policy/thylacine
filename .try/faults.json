@@ -1,0 +1,16 @@
+{
+"bm_scratch_stale": [
+"arch/arm64/mmu.c",
+[
+[
+"static void scratch_unmap(u32 which) {\n    *scratch_entry(which) = 0;\n    dsb_ishst();\n    tlbi_vmalle1is();\n",
+"static bool g_planted;\nstatic void scratch_unmap(u32 which) {\n    *scratch_entry(which) = 0;\n    dsb_ishst();\n    if (!g_planted) tlbi_vmalle1is();\n"
+],
+[
+"    const u64 *where = 0;\n",
+"    const u64 *where = 0;\n    g_planted = true;\n"
+]
+],
+"directmap.scratch_page_changes_hands"
+]
+}

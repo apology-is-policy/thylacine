@@ -6,6 +6,8 @@ title: "The PL011 UART — the console's serial transport, and where the SAK bre
 code:
   - arch/arm64/uart.c
   - arch/arm64/uart.h
+  - arch/arm64/console_tree.c
+  - arch/arm64/console_tree.h
 audit: hard
 guarded-by: [inv-i15, inv-i27]
 validated-by: [prose, gate-smp, gate-interactive]
@@ -15,7 +17,7 @@ design:
   - "docs/ARCHITECTURE.md section 23.5"
   - "docs/TRUSTED-PATH.md"
 created: 2026-09-06
-updated: 2026-12-27
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -24,9 +26,9 @@ console. It is three paths sharing one hardware line: a **polled TX** that works
 from the earliest boot (before interrupts, before the scheduler), an
 **IRQ-driven RX** that is the receive half of the I-27 trusted path (it is where
 the SAK's break condition is seen), and an **IRQ-driven TX** that the console
-ring drains through. The register base is discovered from the device tree
-(I-15), with a QEMU-virt fallback used only in the window between kernel entry
-and the DTB parse.
+ring drains through. The registers are the ones that the device tree names (I-15), and there is
+no other address: until the tree has been read, and on a board without a console that we
+have a driver for, what is printed stays in memory.
 
 It sits under [[moc-kernel-devices]] — hardware the kernel drives itself rather
 than lending to a userspace driver — but its closest neighbours are in the
@@ -53,20 +55,41 @@ The RX path is `uart_rx_init` (bring-up), `uart_irq_handler` (the GIC dispatch
 target for the shared PL011 SPI), and `uart_rx_path_enabled` (tests build only; the #943 regression predicate — RX is live
 iff `UARTEN` and `RXE` are both set).
 
-The base starts at the QEMU virt fallback (`0x09000000`), is set by
-`uart_remap_to_vmalloc` (from `boot_main` after the DTB parse, once the MMU
-maps MMIO), and read by `uart_get_base`.
+`uart_use(pa)` takes the registers that `console_from_tree` found, before the MMU is on, and
+prints what was kept until then. `uart_map` gives them their high address with the other first
+tables. `uart_present` says whether there is a console; every call is safe without one.
+`uart_kept` is the record in memory, below.
 
 ## Mechanism
 
 ### The base is DTB-driven, with one argued fallback
 
-`pl011_base` starts at the QEMU-virt fallback `0x09000000` so prints work during
-the earliest boot, and `boot_main` updates it to the DTB-discovered `arm,pl011`
-address. I-15 is satisfied for normal operation; the fallback is a recovery path
-between kernel entry and `dtb_init`, the documented exception the invariant
-carries. `uart_remap_to_vmalloc` later swings the base to a mapped MMIO virtual
-address; it extincts rather than run with a NULL mapping.
+`console_from_tree` (`console_tree.c`, 2026-12-28) goes by `/chosen/stdout-path`: a path or an alias,
+the speed behind a colon left out. Where the tree names none, it is the first PL011 that is on.
+It is **never another one than was named**: that would be somebody else's device. So there is no
+console when the named node is missing, is off, or is of a kind that we have no driver for, and
+when its registers cannot be read or are fewer than the driver touches (0x48 bytes,
+`UART_PL011_SPAN`, asserted against the last offset). Nor when they share a page with RAM or with
+what firmware keeps: a store to a "UART" there is a store to memory. That needs the whole map of
+memory, which is why it is asked after it and before the first access to any register. The banner's
+`uart:` line says which it was. `tools/test-board-ram.py` has a board for each answer.
+
+The driver has two addresses of the one console, the physical and the high one, and takes the one
+that fits the MMU's state (`wire`). Both are written before the MMU goes on, for such a store goes
+past the cache and one on its way when the caches come on would be lost. No low Device mapping
+exists at any time.
+
+### Without a console, what is printed is kept in memory
+
+`struct uart_kept` has the last 16 KiB of what was printed while there was no console: until one is
+found, which is before the first line of a sound boot, and for good on a board that has none. It
+begins with a mark (`THYLOG 1`), its size and the count of all bytes ever written, so
+that it can be found and read in a dump of a board that has no console: the uConsole's named UART
+is of a kind without a driver here. Beside a console nothing is kept. The mark is written with the
+first byte. A change of this
+layout is a change of the mark. Before the MMU is on the count is advanced without an exclusive,
+since one CPU runs then; afterwards by an atomic add, so bytes of two CPUs never take one place,
+and a byte whose place is taken may not be there yet: read it when the machine has stopped.
 
 ### TX is bounded, because the live path was never replaced
 
@@ -159,8 +182,7 @@ lock, so the order is acyclic.
 
 ## Invariants enforced
 
-**[[inv-i15]]** — the register base derives from the DTB; the QEMU-virt fallback
-is the argued recovery-window exception.
+**[[inv-i15]]** — the registers derive from the DTB, with no exception since 2026-12-28.
 
 **[[inv-i27]]** — the RX half of the trusted path. `DR.BE` break detection is
 what feeds the serial SAK's attention condition into the console; the mint gate
@@ -173,8 +195,9 @@ reader keeps a break from reaching the console.
 `uart_putc` drops the byte on the bounded-spin timeout (a stalled consumer is not
 reading it). The RX drain stops at its budget with the FIFO non-empty and leaves
 the rest to the re-fire (#172); it has no failure return, since the console never
-refuses a byte. `uart_remap_to_vmalloc` extincts on a NULL
-mapping.
+refuses a byte. Without a console the direct path writes to memory alone, the transmit FIFO
+counts as empty and nothing is ever received; the interrupt is not attached. `mmu_map_mmio`
+extincts when it has no place for the registers.
 
 ## Performance
 
@@ -198,7 +221,11 @@ loop masks or unmasks.
   register lose a `TXIM` or `RXIM` update — a wedged console or a dead keyboard.
 - **`DR.BE` must keep reaching the console as the break bit**, or the serial SAK
   is unreachable.
-- **The base must stay DTB-driven** past the boot fallback window.
+- **No register is touched before the tree has named it and the map of memory was asked**, and no
+  other UART than the one it names. A written address is a store to somebody's device or memory on
+  the next board.
+- **No register behind `UART_PL011_SPAN`**, and the layout of `struct uart_kept` changes with its
+  mark alone: a host tool reads it.
 
 ## Seams
 

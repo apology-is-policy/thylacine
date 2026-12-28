@@ -426,14 +426,11 @@ static bool have_chip_irq(u32 *intid, bool *level) {
 // What the chip's whole seconds, and the time between two reads, can make of a step.
 #define CHIP_NEAR_NS (1500 * CNS_MS)
 
-// The device tree names the chip's interrupt, and nobody can take it from the kernel. The
-// same question about the UART gives the number that the kernel has for it, and one about
-// the CPU's timers, which are no SPIs, gives none.
+// The device tree names the chip's interrupt, and nobody can take it from the kernel. One
+// about the CPU's timers, which are no SPIs, gives none.
 void test_clock_chip_interrupt(void) {
     u32 intid = 0;
     bool level = false;
-    TEST_ASSERT(dtb_get_compat_spi("arm,pl011", &intid, &level), "the UART has an interrupt");
-    TEST_EXPECT_EQ(intid, (u32)UART_INTID_PL011, "and it is the one the kernel uses");
     intid = 7;
     TEST_ASSERT(!dtb_get_compat_spi("arm,armv8-timer", &intid, &level), "a PPI is no answer");
     TEST_ASSERT(!dtb_get_compat_spi("arm,no-such-chip", &intid, &level), "nor is nothing");
