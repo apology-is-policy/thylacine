@@ -432,6 +432,11 @@ void kobj_mmio_reserve_kernel_ranges(void) {
     // boot banner ABI, EXTINCTION delivery, etc.).
     reserve_compat("arm,pl011");
 
+    // The other kind of console, and the block whose switch it hangs on. The two SPI ports of
+    // that block share the page.
+    reserve_compat("brcm,bcm2835-aux-uart");
+    reserve_compat("brcm,bcm2835-aux");
+
     // PL031 RTC (LS-K): the kernel reads it at boot to anchor the wall clock
     // (CLOCK_REALTIME), and once a minute after that, woken by its alarm
     // (clockwatch.c, which reserves the interrupt too). So a CAP_HW_CREATE

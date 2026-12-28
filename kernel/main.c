@@ -870,6 +870,7 @@ void boot_main(void) {
         uart_puts("  cons:  UART RX live (INTID ");
         uart_putdec((u64)cons_line);
         uart_puts("); console_mgr kthread up\n");
+        if (!uart_hears_breaks()) uart_puts("  cons:  this wire knows no break: no secure attention from it\n");
     } else {
         uart_puts(uart_present() ? "  cons:  no input: the console has no interrupt that we can take\n"
                                  : "  cons:  no input: there is no console\n");

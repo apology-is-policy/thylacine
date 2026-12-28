@@ -212,6 +212,10 @@ bool dtb_get_compat_prop(const char *compat, const char *prop,
                          const u8 **out_data, u32 *out_len);
 #endif // KERNEL_TESTS
 
+// The one clock of a node: the node that gives it, and which of that node's it is. False if it
+// names none or several, or if the provider counts them with anything but one cell.
+bool dtb_node_clock(u32 node, u32 *provider, u32 *which);
+
 // The GIC INTID of the first interrupt of a node, and whether its line is level-triggered.
 // False if it names none that can be read, if the line goes to another controller than `gic`,
 // the node of the one that the kernel drives, or if it is not an SPI (I-15: nothing is

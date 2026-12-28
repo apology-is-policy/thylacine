@@ -1,5 +1,5 @@
-// The kernel's console: a PL011, polled for output and driven by its interrupt once there
-// is one. Which one it is, and whether there is one, the device tree says
+// The kernel's console: a PL011 or the BCM2835's AUX UART, polled for output and driven by
+// its interrupt once there is one. Which one it is, and whether there is one, the device tree says
 // (console_tree.h); until that is known, and on a board whose console we cannot drive,
 // what is printed is kept in memory.
 
@@ -12,17 +12,25 @@
 
 #include <thylacine/types.h>
 
-// How much of its registers the driver touches: up to and with the one that clears
-// interrupts. A console with fewer is not used.
-#define UART_PL011_SPAN 0x48u
+enum uart_kind { UART_PL011, UART_AUX };
 
-// The PL011 whose first register is at `pa`. Before the MMU is on; what was printed until
-// then goes out first.
-void uart_use(paddr_t pa);
+// How much of its registers the driver touches: up to and with the one that clears
+// interrupts, or, of an AUX UART, the one that switches its two halves on. A console with
+// fewer is not used.
+#define UART_PL011_SPAN 0x48u
+#define UART_AUX_SPAN   0x24u
+
+// The console whose first register is at `pa`. Before the MMU is on; what was printed until
+// then goes out first. `power` is, for an AUX UART, the word whose lowest bit says that it is
+// on. False, and nothing of it touched but that word, if firmware left it off.
+bool uart_use(enum uart_kind kind, paddr_t pa, paddr_t power);
 
 // Give it its address in the vmalloc range, which holds from the moment the MMU is on.
 // The last thing before that: nothing may be printed in between. Nothing without a console.
 void uart_map(void);
+
+// Whether a break on the line reaches us. An AUX UART cannot tell one from a NUL.
+bool uart_hears_breaks(void);
 
 // Whether there is a console, and that address, for the banner. 0 without one.
 bool uart_present(void);
@@ -53,20 +61,20 @@ bool uart_selftest_tx_bounded(void);
 
 // A-4c-1: kernel UART console RX.
 //
-// Unmask the PL011 RX + RX-timeout interrupts (IMSC.RXIM | RTIM) after
-// clearing any stale RX raw-interrupt state. boot_main() calls this once, for a
+// Unmask the RX interrupts (a PL011's IMSC.RXIM | RTIM) after clearing any
+// stale RX raw-interrupt state. boot_main() calls this once, for a
 // console whose line the device tree names, and attaches uart_irq_handler to it.
 void uart_rx_init(void);
 
 #ifdef KERNEL_TESTS
-// True iff the PL011 RX path is live (CR.UARTEN + CR.RXE both set). QEMU's
+// True iff the RX path is live (a PL011's CR.UARTEN + CR.RXE both set). QEMU's
 // PL011 resets UARTEN clear, so this is false until uart_rx_init() runs --
 // the #943 regression guard for "the console silently never receives".
 bool uart_rx_path_enabled(void);
 #endif // KERNEL_TESTS
 
-// PL011 IRQ handler (GIC dispatch target; runs in IRQ context). The PL011 SPI
-// is ONE line shared by RX, RX-timeout and TX, so this dispatches on MIS.
+// IRQ handler (GIC dispatch target; runs in IRQ context). The UART's SPI
+// is ONE line shared by RX, RX-timeout and TX, so this dispatches on what is pending.
 // RX: drains the RX FIFO, splitting each 12-bit DR entry into a data byte + a
 // break flag, and hands each to cons_rx_receive; clears the RX interrupts first.
 // TX (#75 / P1-F): calls cons_tx_drain_from_irq to pop the cons TX ring into
@@ -80,10 +88,11 @@ void uart_irq_handler(uint32_t intid, void *arg);
 // drains through.
 bool uart_tx_try_putc(char c);
 
-// True once the TX FIFO has fully drained to the wire (FR.TXFE).
+// True once the TX FIFO has fully drained to the wire (FR.TXFE; an AUX UART says it when
+// the last character is out as well).
 bool uart_tx_fifo_empty(void);
 
-// #75 / P1-F. Arm or disarm the PL011 TX interrupt (IMSC.TXIM). The cons TX
+// #75 / P1-F. Arm or disarm the TX interrupt (a PL011's IMSC.TXIM). The cons TX
 // ring calls this under its ring lock so "TXIM armed iff the ring is non-empty"
 // is decided in one critical section -- a non-empty ring left with TX interrupts
 // off is a silently wedged console. Every IMSC read-modify-write (RX and TX

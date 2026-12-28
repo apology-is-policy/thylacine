@@ -833,6 +833,19 @@ static bool node_by_phandle(u32 phandle, u32 *out) {
     return found == 1;
 }
 
+bool dtb_node_clock(u32 node, u32 *provider, u32 *which) {
+    const u8 *p; u32 len, from, cells;
+    if (!g_dtb.ready || !provider || !which) return false;
+    // One entry of a provider that counts with one cell; nothing here reads any other.
+    if (node_prop(node, "clocks", &p, &len) != 1 || len != 8) return false;
+    const u32 number = prop_be32(p + 4);
+    if (!node_by_phandle(prop_be32(p), &from)) return false;
+    if (!node_u32(from, "#clock-cells", &cells) || cells != 1) return false;
+    *provider = from;
+    *which = number;
+    return true;
+}
+
 static bool is_gic(u32 node) {
     return dtb_node_compat(node, "arm,gic-v3") || dtb_node_compat(node, "arm,gic-400") ||
            dtb_node_compat(node, "arm,cortex-a15-gic");

@@ -31,7 +31,8 @@ static void stamp(u32 i) {
 
 static void find_console(void) {
     g_console = console_from_tree(phys_map(), 1ull << mmu_pa_bits(), &g_console_regs);
-    if (g_console == CONSOLE_FOUND) uart_use(g_console_regs.pa);
+    if (g_console == CONSOLE_FOUND && !uart_use(g_console_regs.kind, g_console_regs.pa, g_console_regs.power))
+        g_console = CONSOLE_ASLEEP;
 }
 
 void early_inventory(void) {

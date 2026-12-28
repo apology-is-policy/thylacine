@@ -10,6 +10,15 @@
 //   +0x02C  LCR_H  Line Control Register.
 //   +0x030  CR     Control Register.
 //
+// The AUX UART of the BCM2835 and its successors ("mini UART"; BCM2711 ARM Peripherals,
+// section 2.2, whose bits 0 and 1 of IER are the wrong way round), from its data register:
+//   +0x000  IO     Data (write to send, read to receive).
+//   +0x004  IER    Interrupt Enable. Levels: nothing has to be cleared.
+//   +0x00C  LCR    Line Control. Bit 7 turns IO and IER into the speed's registers.
+//   +0x014  LSR    Line Status.
+//   +0x020  CNTL   The receiver's and the transmitter's switches.
+// It reports no break and no framing error, and its speed follows the core's clock.
+//
 // Speed and format are left as firmware set them.
 
 #include "uart.h"
@@ -50,7 +59,25 @@
 #define PL011_CR_TXE      (1u << 8)    // transmit enable
 #define PL011_FR_TXFE     (1u << 7)    // TX FIFO empty
 
+#define AUX_IO            0x000
+#define AUX_IER           0x004
+#define AUX_IER_RX        (1u << 0)
+#define AUX_IER_TX        (1u << 1)
+#define AUX_IER_NEEDED    (3u << 2)    // neither interrupts without these
+#define AUX_LCR           0x00C
+#define AUX_LCR_SPEED     (1u << 7)
+#define AUX_LSR           0x014
+#define AUX_LSR_BYTE      (1u << 0)    // one waits to be read
+#define AUX_LSR_ROOM      (1u << 5)    // the TX FIFO takes at least one
+#define AUX_LSR_SENT      (1u << 6)    // the TX FIFO is empty, and the last character out
+#define AUX_CNTL          0x020
+#define AUX_CNTL_RX       (1u << 0)
+#define AUX_CNTL_TX       (1u << 1)
+#define AUX_POWER_UART    (1u << 0)
+
 _Static_assert(PL011_ICR + 4u == UART_PL011_SPAN, "the last register that the driver touches");
+_Static_assert(AUX_CNTL + 4u == UART_AUX_SPAN, "the last register that the driver touches");
+_Static_assert(PL011_DR == AUX_IO, "a character is written to the first register of both");
 
 // Two addresses of the one console, 0 without one: its registers' own, for the time before
 // the MMU is on, and theirs in the vmalloc range. Both are written before that moment, so
@@ -58,10 +85,11 @@ _Static_assert(PL011_ICR + 4u == UART_PL011_SPAN, "the last register that the dr
 //
 // `volatile`: the self-test below puts another address here and back.
 static uintptr_t g_uart_pa;
-static volatile uintptr_t pl011_base;
+static volatile uintptr_t g_uart_base;
+static enum uart_kind g_uart_kind;
 
 static uintptr_t wire(void) {
-    return extinction_mmu_off() ? g_uart_pa : pl011_base;
+    return extinction_mmu_off() ? g_uart_pa : g_uart_base;
 }
 
 static struct uart_kept g_kept;
@@ -87,29 +115,26 @@ const struct uart_kept *uart_kept(void) {
     return &g_kept;
 }
 
-static void uart_putc_wire(char c);
-
-void uart_use(paddr_t pa) {
-    g_uart_pa = (uintptr_t)pa;
-    const uint64_t end = g_kept.written;
-    for (uint64_t i = end > UART_KEPT ? end - UART_KEPT : 0; i < end; i++) uart_putc_wire(g_kept.text[i % UART_KEPT]);
-}
-
 void uart_map(void) {
     if (!g_uart_pa) return;
     const uintptr_t in_page = g_uart_pa & (PAGE_SIZE - 1);
-    pl011_base = (uintptr_t)mmu_map_mmio((paddr_t)(g_uart_pa - in_page), in_page + UART_PL011_SPAN) + in_page;
+    const uintptr_t span = g_uart_kind == UART_AUX ? UART_AUX_SPAN : UART_PL011_SPAN;
+    g_uart_base = (uintptr_t)mmu_map_mmio((paddr_t)(g_uart_pa - in_page), in_page + span) + in_page;
 }
 
 bool uart_present(void) {
-    return pl011_base != 0;
+    return g_uart_base != 0;
+}
+
+bool uart_hears_breaks(void) {
+    return uart_present() && g_uart_kind == UART_PL011;
 }
 
 uintptr_t uart_get_base(void) {
-    return pl011_base;
+    return g_uart_base;
 }
 
-// Fixed-form accesses (mmio.h): a trapped PL011 access must carry a valid
+// Fixed-form accesses (mmio.h): a trapped UART access must carry a valid
 // instruction syndrome for the hypervisor to emulate it. For a polled-on-flag
 // UART the FR-poll loop preserves the order, so no explicit barriers here.
 static inline void mmio_write32(uintptr_t base, uintptr_t off, uint32_t val) {
@@ -120,7 +145,91 @@ static inline uint32_t mmio_read32(uintptr_t base, uintptr_t off) {
     return io_read32((const volatile void *)(base + off));
 }
 
-// g_uart_rx_lock serializes the PL011 RX FIFO drain. Lock order g_uart_rx_lock
+// What the two kinds do differently.
+
+static bool tx_room(uintptr_t base) {
+    if (g_uart_kind == UART_AUX) return (mmio_read32(base, AUX_LSR) & AUX_LSR_ROOM) != 0u;
+    return (mmio_read32(base, PL011_FR) & PL011_FR_TXFF) == 0u;
+}
+
+static void tx_put(uintptr_t base, char c) {
+    mmio_write32(base, PL011_DR, (uint32_t)(unsigned char)c);
+}
+
+static bool tx_all_sent(uintptr_t base) {
+    if (g_uart_kind == UART_AUX) return (mmio_read32(base, AUX_LSR) & AUX_LSR_SENT) != 0u;
+    return (mmio_read32(base, PL011_FR) & (PL011_FR_TXFE | PL011_FR_BUSY)) == PL011_FR_TXFE;
+}
+
+// The next byte that has come, and whether it was a break. False when none waits.
+static bool rx_take(uintptr_t base, uint8_t *byte, bool *is_break) {
+    if (g_uart_kind == UART_AUX) {
+        if (!(mmio_read32(base, AUX_LSR) & AUX_LSR_BYTE)) return false;
+        *byte = (uint8_t)(mmio_read32(base, AUX_IO) & 0xffu);
+        *is_break = false;
+        return true;
+    }
+    if (mmio_read32(base, PL011_FR) & PL011_FR_RXFE) return false;
+    const uint32_t dr = mmio_read32(base, PL011_DR);
+    *byte = (uint8_t)(dr & 0xffu);
+    *is_break = (dr & PL011_DR_BE) != 0u;
+    return true;
+}
+
+// Interrupts, as a set of these.
+#define UART_IRQ_RX (1u << 0)
+#define UART_IRQ_TX (1u << 1)
+
+static uint32_t irq_pending(uintptr_t base) {
+    uint32_t set = 0;
+    if (g_uart_kind == UART_AUX) {
+        const uint32_t on = mmio_read32(base, AUX_IER), lsr = mmio_read32(base, AUX_LSR);
+        if ((on & AUX_IER_RX) && (lsr & AUX_LSR_BYTE)) set |= UART_IRQ_RX;
+        if ((on & AUX_IER_TX) && (lsr & AUX_LSR_ROOM)) set |= UART_IRQ_TX;
+        return set;
+    }
+    const uint32_t mis = mmio_read32(base, PL011_MIS);
+    if (mis & (PL011_IMSC_RXIM | PL011_IMSC_RTIM)) set |= UART_IRQ_RX;
+    if (mis & PL011_MIS_TXMIS) set |= UART_IRQ_TX;
+    return set;
+}
+
+// ICR is write-1-to-clear, NOT a read-modify-write, so this needs no lock.
+static void irq_clear(uintptr_t base, uint32_t set) {
+    if (g_uart_kind == UART_AUX) return;
+    mmio_write32(base, PL011_ICR, ((set & UART_IRQ_RX) ? PL011_ICR_RXIC | PL011_ICR_RTIC : 0u) |
+                                  ((set & UART_IRQ_TX) ? PL011_ICR_TXIC : 0u));
+}
+
+// The receiver or the transmitter, or both; what else firmware set stays.
+static void switch_on(uintptr_t base, uint32_t set) {
+    if (g_uart_kind == UART_AUX) {
+        mmio_write32(base, AUX_CNTL, mmio_read32(base, AUX_CNTL) | ((set & UART_IRQ_RX) ? AUX_CNTL_RX : 0u) |
+                                     ((set & UART_IRQ_TX) ? AUX_CNTL_TX : 0u));
+        return;
+    }
+    mmio_write32(base, PL011_CR, mmio_read32(base, PL011_CR) | PL011_CR_UARTEN | ((set & UART_IRQ_RX) ? PL011_CR_RXE : 0u) |
+                                 ((set & UART_IRQ_TX) ? PL011_CR_TXE : 0u));
+}
+
+static void uart_putc_wire(char c);
+
+bool uart_use(enum uart_kind kind, paddr_t pa, paddr_t power) {
+    if (kind == UART_AUX) {
+        // While it is off its registers are not there.
+        if (!(mmio_read32((uintptr_t)power, 0) & AUX_POWER_UART)) return false;
+        if (!(mmio_read32((uintptr_t)pa, AUX_CNTL) & AUX_CNTL_TX)) return false;
+        const uint32_t lcr = mmio_read32((uintptr_t)pa, AUX_LCR);
+        if (lcr & AUX_LCR_SPEED) mmio_write32((uintptr_t)pa, AUX_LCR, lcr & ~AUX_LCR_SPEED);
+    }
+    g_uart_kind = kind;
+    g_uart_pa = (uintptr_t)pa;
+    const uint64_t end = g_kept.written;
+    for (uint64_t i = end > UART_KEPT ? end - UART_KEPT : 0; i < end; i++) uart_putc_wire(g_kept.text[i % UART_KEPT]);
+    return true;
+}
+
+// g_uart_rx_lock serializes the RX FIFO drain. Lock order g_uart_rx_lock
 // -> g_cons.lock (cons_rx_receive, called under it, takes g_cons.lock); nothing
 // holding g_cons.lock takes it.
 //
@@ -143,11 +252,18 @@ static spin_lock_t g_uart_imsc_lock = SPIN_LOCK_INIT;
 
 static void uart_imsc_update(uint32_t set, uint32_t clear) {
     irq_state_t s = spin_lock_irqsave(&g_uart_imsc_lock);
-    uintptr_t base = pl011_base;
-    uint32_t imsc = mmio_read32(base, PL011_IMSC);
-    imsc |= set;
-    imsc &= ~clear;
-    mmio_write32(base, PL011_IMSC, imsc);
+    uintptr_t base = g_uart_base;
+    if (g_uart_kind == UART_AUX) {
+        uint32_t ier = mmio_read32(base, AUX_IER) & (AUX_IER_RX | AUX_IER_TX);
+        ier |= ((set & UART_IRQ_RX) ? AUX_IER_RX : 0u) | ((set & UART_IRQ_TX) ? AUX_IER_TX : 0u);
+        ier &= ~(((clear & UART_IRQ_RX) ? AUX_IER_RX : 0u) | ((clear & UART_IRQ_TX) ? AUX_IER_TX : 0u));
+        mmio_write32(base, AUX_IER, ier ? ier | AUX_IER_NEEDED : 0u);
+    } else {
+        uint32_t imsc = mmio_read32(base, PL011_IMSC);
+        imsc |= ((set & UART_IRQ_RX) ? PL011_IMSC_RXIM | PL011_IMSC_RTIM : 0u) | ((set & UART_IRQ_TX) ? PL011_IMSC_TXIM : 0u);
+        imsc &= ~(((clear & UART_IRQ_RX) ? PL011_IMSC_RXIM | PL011_IMSC_RTIM : 0u) | ((clear & UART_IRQ_TX) ? PL011_IMSC_TXIM : 0u));
+        mmio_write32(base, PL011_IMSC, imsc);
+    }
     spin_unlock_irqrestore(&g_uart_imsc_lock, s);
 }
 
@@ -155,7 +271,7 @@ static void uart_imsc_update(uint32_t set, uint32_t clear) {
 // scenario the cons TX ring's room-wait + deadline exist to survive: a stalled
 // host serial consumer whose TX FIFO never accepts another byte.
 //
-// Why not the uart_selftest_tx_bounded technique (swap pl011_base at a scratch
+// Why not the uart_selftest_tx_bounded technique (swap g_uart_base at a scratch
 // array whose FR reads TXFF forever): that test holds the swap IRQ-MASKED across
 // one uart_putc. The room-wait must be held across a 20 ms SLEEP with IRQs open,
 // during which the RX IRQ can touch a >0x3c offset the scratch array does not
@@ -202,18 +318,17 @@ static bool uart_tx_stalled_takes(char c) {
 void uart_tx_irq_set_enabled(bool en) {
     if (!uart_present()) return;
     if (__atomic_load_n(&g_uart_tx_test_stalled, __ATOMIC_RELAXED)) return;
-    if (en) uart_imsc_update(PL011_IMSC_TXIM, 0u);
-    else    uart_imsc_update(0u, PL011_IMSC_TXIM);
+    if (en) uart_imsc_update(UART_IRQ_TX, 0u);
+    else    uart_imsc_update(0u, UART_IRQ_TX);
 }
 
-// #75: clear the TX raw-interrupt state. ICR is write-1-to-clear (NOT a
-// read-modify-write), so it needs no IMSC serialization. The TX drain clears
+// #75: clear the TX raw-interrupt state. The TX drain clears
 // FIRST, mirroring the RX clear-first discipline #172 established -- a source
 // that is level-recomputed needs no clear, but one that is not would otherwise
 // strand, and clearing first re-arms for anything arriving in the drain window.
 void uart_tx_irq_clear(void) {
     if (!uart_present()) return;
-    mmio_write32(pl011_base, PL011_ICR, PL011_ICR_TXIC);
+    irq_clear(g_uart_base, UART_IRQ_TX);
 }
 
 // #75 / P1-F. NON-BLOCKING single-byte FIFO push: writes DR iff the TX FIFO has
@@ -223,13 +338,13 @@ void uart_tx_irq_clear(void) {
 // the direct path).
 bool uart_tx_try_putc(char c) {
     if (__atomic_load_n(&g_uart_tx_test_stalled, __ATOMIC_RELAXED)) return uart_tx_stalled_takes(c);
-    uintptr_t base = pl011_base;
+    uintptr_t base = g_uart_base;
     if (!base) {
         keep(c);
         return true;
     }
-    if (mmio_read32(base, PL011_FR) & PL011_FR_TXFF) return false;
-    mmio_write32(base, PL011_DR, (uint32_t)(unsigned char)c);
+    if (!tx_room(base)) return false;
+    tx_put(base, c);
     return true;
 }
 
@@ -280,7 +395,9 @@ uint32_t uart_test_tx_waits_out(void) {
 
 // True once the TX FIFO has fully drained to the wire.
 bool uart_tx_fifo_empty(void) {
-    return !uart_present() || (mmio_read32(pl011_base, PL011_FR) & PL011_FR_TXFE) != 0u;
+    if (!uart_present()) return true;
+    if (g_uart_kind == UART_AUX) return tx_all_sent(g_uart_base);
+    return (mmio_read32(g_uart_base, PL011_FR) & PL011_FR_TXFE) != 0u;
 }
 
 // #67: a stalled host serial consumer (a full host pty/pipe buffer, a paused
@@ -311,14 +428,14 @@ static void uart_putc_wire(char c) {
     }
     uint32_t iters = 0;
     uint64_t t0 = 0;   // wall-clock anchor; set lazily on the FIRST spin (0 = unset / pre-init)
-    while (mmio_read32(base, PL011_FR) & PL011_FR_TXFF) {
+    while (!tx_room(base)) {
         if (++iters >= UART_TX_SPIN_MAX_ITERS) return;   // backstop: drop the byte
         uint64_t now = timer_now_ns();                   // 0 before timer_init
         if (t0 == 0) t0 = now;                           // anchor (stays 0 pre-init -> backstop governs)
         else if (now - t0 >= UART_TX_SPIN_MAX_NS)
             return;                                       // deadline: drop the byte
     }
-    mmio_write32(base, PL011_DR, (uint32_t)(unsigned char)c);
+    tx_put(base, c);
 }
 
 // Once a peer's extinction owns the console, this CPU's byte is dropped: the
@@ -333,7 +450,8 @@ void uart_putc(char c) {
 #ifdef KERNEL_TESTS
 // #67 regression (test-only; production callers never touch this). Proves
 // uart_putc BOUNDS its TXFF spin: point the driver at a scratch region whose FR
-// (offset PL011_FR) always reads TXFF-set, IRQ-mask the swap window (so the boot
+// (offset PL011_FR) always reads TXFF-set, and whose LSR, an AUX UART's, has never
+// room, IRQ-mask the swap window (so the boot
 // CPU is the single console writer across it -- secondaries are idle in the test
 // phase), call uart_putc, and confirm it RETURNS (an unbounded spin would hang
 // the boot right here) and DROPPED the byte (the bound fired before the DR write,
@@ -346,19 +464,19 @@ bool uart_selftest_tx_bounded(void) {
     // scratch[16] covers offsets 0x000..0x03c -- enough for uart_putc, which
     // touches only FR (0x18) + DR (0x00). Sizing is load-bearing on the IRQ mask
     // + UART-SPI-cpu0-affinity: no context runs a >0x3c UART access (e.g.
-    // uart_rx_drain_locked's ICR at 0x44) on `scratch` while pl011_base is
+    // uart_rx_drain_locked's ICR at 0x44) on `scratch` while g_uart_base is
     // swapped -- cpu0 is masked here and the UART RX SPI routes only to cpu0
     // (gic.c GICv2/GICv3 SPI target = cpu0). Widen this array before adding any
     // >0x3c access reachable during the swap, or routing the UART SPI off cpu0.
     static volatile uint32_t scratch[16];
     scratch[PL011_FR / 4] = PL011_FR_TXFF;  // FR reads full forever
     scratch[PL011_DR / 4] = 0xdeadu;        // sentinel: a dropped byte won't overwrite it
-    uintptr_t saved = pl011_base;
+    uintptr_t saved = g_uart_base;
     irq_state_t s = spin_lock_irqsave(NULL);
-    pl011_base = (uintptr_t)scratch;
+    g_uart_base = (uintptr_t)scratch;
     uart_putc('x');                          // MUST terminate via the bound
     bool drained = uart_tx_drain_sync();     // likewise
-    pl011_base = saved;
+    g_uart_base = saved;
     spin_unlock_irqrestore(NULL, s);
     return scratch[PL011_DR / 4] == 0xdeadu && !drained; // the byte was dropped (DR untouched)
 }
@@ -375,12 +493,11 @@ static void uart_tx_init(void);
 // IMSC.RXIM|RTIM so a received byte (or an RX-FIFO-timeout with data pending)
 // raises the UART SPI.
 void uart_rx_init(void) {
-    uintptr_t base = pl011_base;
+    uintptr_t base = g_uart_base;
     if (!base) return;
-    uint32_t cr = mmio_read32(base, PL011_CR);
-    mmio_write32(base, PL011_CR, cr | PL011_CR_UARTEN | PL011_CR_RXE);
-    mmio_write32(base, PL011_ICR, PL011_ICR_RXIC | PL011_ICR_RTIC);
-    uart_imsc_update(PL011_IMSC_RXIM | PL011_IMSC_RTIM, 0u);
+    switch_on(base, UART_IRQ_RX);
+    irq_clear(base, UART_IRQ_RX);
+    uart_imsc_update(UART_IRQ_RX, 0u);
     uart_tx_init();   // #75 / P1-F: same bring-up covers the TX direction
 }
 
@@ -390,7 +507,8 @@ void uart_rx_init(void) {
 // clear; before uart_rx_init set it, the console silently never received.
 bool uart_rx_path_enabled(void) {
     if (!uart_present()) return false;
-    uint32_t cr = mmio_read32(pl011_base, PL011_CR);
+    if (g_uart_kind == UART_AUX) return (mmio_read32(g_uart_base, AUX_CNTL) & AUX_CNTL_RX) != 0u;
+    uint32_t cr = mmio_read32(g_uart_base, PL011_CR);
     return (cr & PL011_CR_UARTEN) != 0u && (cr & PL011_CR_RXE) != 0u;
 }
 #endif // KERNEL_TESTS
@@ -411,7 +529,7 @@ bool uart_rx_path_enabled(void) {
 // re-derive the cost rather than inheriting this comment.
 #define UART_RX_DRAIN_MAX  64u
 
-// The PL011 RX FIFO drain. Caller holds g_uart_rx_lock. Clears the RX and
+// The RX FIFO drain. Caller holds g_uart_rx_lock. Clears the RX and
 // RX-timeout interrupts FIRST, then hands every byte in the FIFO to the console.
 //
 // Clear-FIRST is the #172 fix: the QEMU PL011 RX interrupt is RECEIVE-driven and
@@ -422,12 +540,13 @@ bool uart_rx_path_enabled(void) {
 // UART_RX_DRAIN_MAX is the separate livelock bound; a budget hit leaves the
 // rest to the re-fire, as #172 has it.
 static void uart_rx_drain_locked(void) {
-    uintptr_t base = pl011_base;
-    mmio_write32(base, PL011_ICR, PL011_ICR_RXIC | PL011_ICR_RTIC);   // #172 clear-first
+    uintptr_t base = g_uart_base;
+    irq_clear(base, UART_IRQ_RX);            // #172 clear-first
     for (unsigned budget = UART_RX_DRAIN_MAX; budget != 0u; budget--) {
-        if (mmio_read32(base, PL011_FR) & PL011_FR_RXFE) return;
-        uint32_t dr = mmio_read32(base, PL011_DR);
-        cons_rx_receive((uint8_t)(dr & 0xffu), (dr & PL011_DR_BE) != 0u);
+        uint8_t byte;
+        bool is_break;
+        if (!rx_take(base, &byte, &is_break)) return;
+        cons_rx_receive(byte, is_break);
     }
 }
 
@@ -449,11 +568,11 @@ void uart_irq_handler(uint32_t intid, void *arg) {
     (void)intid;
     (void)arg;
 
-    uint32_t mis = mmio_read32(pl011_base, PL011_MIS);
+    const uint32_t pending = irq_pending(g_uart_base);
 
-    if (mis & PL011_MIS_TXMIS) cons_tx_drain_from_irq();
+    if (pending & UART_IRQ_TX) cons_tx_drain_from_irq();
 
-    if (mis & (PL011_IMSC_RXIM | PL011_IMSC_RTIM)) {
+    if (pending & UART_IRQ_RX) {
         irq_state_t s = spin_lock_irqsave(&g_uart_rx_lock);
         uart_rx_drain_locked();
         spin_unlock_irqrestore(&g_uart_rx_lock, s);
@@ -465,10 +584,9 @@ void uart_irq_handler(uint32_t intid, void *arg) {
 // bytes the FIFO could not take (uart_tx_irq_set_enabled). Called from
 // uart_rx_init so the one boot-time UART bring-up covers both directions.
 static void uart_tx_init(void) {
-    uintptr_t base = pl011_base;
-    uint32_t cr = mmio_read32(base, PL011_CR);
-    mmio_write32(base, PL011_CR, cr | PL011_CR_UARTEN | PL011_CR_TXE);
-    mmio_write32(base, PL011_ICR, PL011_ICR_TXIC);
+    uintptr_t base = g_uart_base;
+    switch_on(base, UART_IRQ_TX);
+    irq_clear(base, UART_IRQ_TX);
 }
 
 // #75: drain the TX FIFO to the wire, bounded. The extinction / Halls path
@@ -495,8 +613,7 @@ bool uart_tx_drain_sync(void) {
     if (!base) return true;
     uint64_t t0 = 0;   // as in uart_putc_wire: the clock governs once there is one
     for (uint32_t i = 0; i < UART_TX_SPIN_MAX_ITERS; i++) {
-        uint32_t fr = mmio_read32(base, PL011_FR);
-        if ((fr & (PL011_FR_TXFE | PL011_FR_BUSY)) == PL011_FR_TXFE) return true;
+        if (tx_all_sent(base)) return true;
         uint64_t now = timer_now_ns();
         if (t0 == 0) t0 = now;
         else if (now - t0 >= UART_TX_DRAIN_MAX_NS) return false;

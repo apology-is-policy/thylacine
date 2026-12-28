@@ -440,3 +440,37 @@ than planned, or was found on the way:
   Linux's and found nothing missing (953).
 - Boards: `cpus_turned_round`, `a_cpu_is_off`, `a_cpu_out_of_line`, `a_cpu_of_another_kind`, `a_cpu_waits_nowhere`,
   `a_cpu_let_go_before`, `two_for_one_word`, `no_cpu_is_on`, `a_cpu_does_not_come`.
+
+## 17. The AUX UART, as planned (2026-12-28, after Astra's 966 and 967)
+
+The uConsole's firmware names `serial0`, and in a stock tree that is the BCM2711's mini UART, "AUX UART". The first card
+of ours will name the PL011 instead (`dtoverlay=disable-bt`; Astra), because of the third point below. This driver is there
+so that a card with a stock tree is not silent.
+
+What it is, from FreeBSD's and Linux's drivers (facts, no code) and the BCM2711 manual:
+
+- Registers of one word each from the node's first: data +0, IER +4, LCR +0xc, LSR +0x14, CNTL +0x20. IER: receive is
+  bit 0, transmit bit 1, and bits 2 and 3 have to be set for either to interrupt (the manual has the first two the wrong way
+  round and calls the others "don't care"). LSR: bit 0 a byte waits, bit 5 there is room for one, bit 6 all is sent. Both
+  FIFOs hold 8. Both interrupts are levels, so nothing has to be cleared. LCR bit 7 turns data and IER into the speed.
+- **It can be off, and then its registers are not there.** The switch is bit 0 of the word at +4 of another node,
+  `brcm,bcm2835-aux`, to which the UART's `clocks = <&aux 0>` leads. It is read before any register of the UART; off means
+  that firmware set no speed either, so we do not turn it on but keep what is printed in memory, with that as the reason.
+  CNTL bit 1 off (no transmitter) is the same.
+- **It knows no break**, no framing error, and no parity. Our secure attention key on a serial line is a break. So nobody
+  can ask for the trusted prompt from this wire, and the kernel says so in the banner. A break is not made up from a NUL
+  or an overrun: a NUL is a character that people send.
+- Its speed follows the core's clock, which firmware holds still when it is told `enable_uart=1`. Speed and format stay as
+  firmware left them, as for the PL011.
+
+What the kernel does:
+
+- `console_from_tree` takes a second kind. The same questions as for the PL011, and the switch's node: named by a
+  phandle, on, of that kind, asked for its clock 0, its registers in the UART's own page. Anything else: no console.
+- `uart.c` keeps one path for both. What differs is small and stands in one place each: is there room, is all sent, take a
+  byte, which interrupts are on, which are pending.
+- The page is the kernel's (`kobj_mmio_reserve_kernel_ranges`), with the switch and the two SPI ports in it.
+
+How it is tested: QEMU's `raspi4b` has a model of it (the case `pi4_as_the_uconsole`, which speaks on that wire from now
+on); it is always ready to send and always on, so what a slow wire and a dead port do is asked of the driver on the host,
+with a port of our own that has 8 places and all the bits above.
