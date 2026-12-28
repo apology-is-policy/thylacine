@@ -2870,6 +2870,7 @@ static int weft_drive_open(struct p9_client *c, struct p9_loopback *lb) {
 #define WEFT_TEST_RING_SIZE   PAGE_SIZE
 #define WEFT_TEST_RING_ENTS   8u
 #define WEFT_TEST_GUEST_VA    0x40000000ULL
+#define WEFT_TEST_MAPPER      0x7fffffffu     // no Proc's pid: nothing is mapped, so no close unmaps
 
 // Install a fresh anon Burrow as BOTH the Loom reg_buf[idx] AND a weft binding on
 // `sp`'s dev9p priv -- the SYS_WEFT_MAP'd per-flow ring. The WHOLE Burrow is the
@@ -2884,7 +2885,8 @@ static u32 weft_install_ring(struct Loom *l, u32 idx, struct Spoor *sp,
                              struct weft_binding **out_wb) {
     loom_install_test_buf(l, idx, WEFT_TEST_RING_SIZE, out_b, out_kva);
     struct weft_binding *wb = weft_binding_alloc(*out_b, WEFT_TEST_GUEST_VA,
-                                                 WEFT_TEST_RING_SIZE, WEFT_TEST_RING_ENTS);
+                                                 WEFT_TEST_RING_SIZE, WEFT_TEST_RING_ENTS,
+                                                 WEFT_TEST_MAPPER);
     *out_wb = wb;
     if (!wb) return 0;
     burrow_ref(*out_b);                          // the binding's registration pin
@@ -2903,7 +2905,8 @@ void test_9p_client_weft_sync_says_the_servers_errno(void) {
     struct Burrow *ring = burrow_create_anon(WEFT_TEST_RING_SIZE, false);
     struct weft_binding *wb = ring ? weft_binding_alloc(ring, WEFT_TEST_GUEST_VA,
                                                         WEFT_TEST_RING_SIZE,
-                                                        WEFT_TEST_RING_ENTS) : NULL;
+                                                        WEFT_TEST_RING_ENTS,
+                                                        WEFT_TEST_MAPPER) : NULL;
     int ok = -99, wr = -99, rd = -99, perm = -99, over = -99;
     u32 moved = 0, unmoved = 7;
     if (sp && wb) {

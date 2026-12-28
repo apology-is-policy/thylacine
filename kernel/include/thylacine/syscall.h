@@ -1759,8 +1759,10 @@ enum {
     //   that serves the session made the share or, as the seat's compositor,
     //   passes on the seat service's), burrow_share_into's
     //   the ring, and records the binding in the data Spoor's dev9p_priv.
-    //   Idempotent (a second call returns the cached ring_va without a second
-    //   Tweft). hint_va is reserved (v1.0 ignores it; the kernel picks the VA in
+    //   Idempotent (a second call returns the same ring_va without a second
+    //   Tweft, and -1 to a caller that has the mapping no more, or whose address
+    //   space never had it). The mapping ends with the last close of the file, when the
+    //   Proc that mapped it makes that close, and else with its space. hint_va is reserved (v1.0 ignores it; the kernel picks the VA in
     //   the burrow-attach window). -1 on: bad fd / not a dev9p file / Tweft
     //   failure (e.g. a server with no Tweft handler) / a bad share_id / a share
     //   that is not the server's to offer / OOM; -T_E_NOMEM when the caller's account

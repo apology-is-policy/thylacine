@@ -382,7 +382,7 @@ void test_weft_map_binding_lifetime(void) {
     TEST_EXPECT_EQ(burrow_mapping_count(v), 2, "netd + guest mappings");
 
     // ring_entries = 8: [hdr 64][ready 128][desc 8*16=128][payload 3776] fits one page.
-    struct weft_binding *b = weft_binding_alloc(v, WEFT_TEST_VA, (u32)PAGE_SIZE, 8);
+    struct weft_binding *b = weft_binding_alloc(v, WEFT_TEST_VA, (u32)PAGE_SIZE, 8, guest->pid);
     TEST_ASSERT(b != NULL, "binding alloc + view");
 
     u64 destroyed_before = burrow_total_destroyed();
@@ -394,8 +394,7 @@ void test_weft_map_binding_lifetime(void) {
     TEST_EXPECT_EQ(burrow_total_destroyed(), destroyed_before,
         "ring alive on the two mappings (the pin is gone)");
 
-    // The guest's ring mapping is reclaimed by vma_drain at guest exit (the
-    // Loom-ring precedent) -- NOT by the binding release.
+    // The binding's release leaves the guest's mapping alone: here it goes with the space.
     vma_drain(guest);                                    // {h:0, m:1}
     TEST_EXPECT_EQ(burrow_mapping_count(v), 1, "guest mapping dropped by vma_drain");
     TEST_EXPECT_EQ(burrow_total_destroyed(), destroyed_before,
@@ -567,7 +566,7 @@ void test_weft_weave_share_and_claim(void) {
     u32 off = 0;
     TEST_EXPECT_EQ(weft_binding_validate_rw(b, WEFT_TEST_VA + 64, 128, &off), -1,
         "a WEAVE binding never validates a Tweftio drive (the kind gate)");
-    TEST_ASSERT(weft_binding_alloc(v, WEFT_TEST_VA, 2u * PAGE_SIZE, 8) == NULL,
+    TEST_ASSERT(weft_binding_alloc(v, WEFT_TEST_VA, 2u * PAGE_SIZE, 8, client->pid) == NULL,
         "the RING allocator refuses a weave Burrow");
 
     // Teardown: the binding drops the pin; the client unmap uncharges; the
@@ -648,7 +647,7 @@ void test_weft_gpu_bo_share_and_claim(void) {
     u32 off = 0;
     TEST_EXPECT_EQ(weft_binding_validate_rw(b, WEFT_TEST_VA + 64, 128, &off), -1,
         "a GPU-BO binding never validates a Tweftio drive (the kind gate)");
-    TEST_ASSERT(weft_binding_alloc(v, WEFT_TEST_VA, 2u * PAGE_SIZE, 8) == NULL,
+    TEST_ASSERT(weft_binding_alloc(v, WEFT_TEST_VA, 2u * PAGE_SIZE, 8, client->pid) == NULL,
         "the RING allocator refuses a GPU-BO Burrow");
 
     // Teardown mirrors the weave: unmap uncharges; the last mapping frees
@@ -1006,6 +1005,16 @@ void test_weft_reap_orphan_reclaimed(void) {
     // A second sweep is a no-op (the entry unlinked).
     TEST_EXPECT_EQ(weft_reap_sweep_for_test(now + 10 * WEFT_REAP_GRACE_NS), 0,
         "the reclaimed entry left the registry");
+
+    // A map on the same file answers no address, whatever is there now: a guard has no Burrow, as
+    // the disarmed binding has none.
+    TEST_EXPECT_EQ(weft_binding_again(b, client), -1, "it is mapped nowhere");
+    struct Vma *guard = vma_alloc_guard(WEFT_TEST_VA, WEFT_TEST_VA + PAGE_SIZE);
+    spin_lock(&client->as->lock);
+    const int guarded = guard ? vma_insert(client, guard) : -1;
+    spin_unlock(&client->as->lock);
+    TEST_EXPECT_EQ(guarded, 0, "a guard at its address");
+    TEST_EXPECT_EQ(weft_binding_again(b, client), -1, "nor is that it");
 
     // The eventual close-equivalent on the DISARMED binding: unregister is
     // idempotent, the clunk-unmap identity guard cannot match a NULL burrow,
@@ -1639,9 +1648,8 @@ static s64 shared_in_call(void *arg) {
 }
 static void shared_in_undo(void *arg, u64 va) {
     struct shared_in *m = arg;
+    (void)va;
     pay_close(m->priv, m->f->client);
-    // A ring's mapping outlives its fd.
-    if (m->ring) (void)sys_burrow_detach_for_proc(m->f->client, va, 2u * PAGE_SIZE);
 }
 void test_weft_map_comes_with_its_leaves(void) {
     const char *error[3] = { 0 };
@@ -1999,8 +2007,9 @@ static const char *sharer_unmaps_first(const struct share_pay *f, struct dev9p_p
         if (how >= FIRST_MAPPED) {
             if (held_by(s) != paid) return "its last unmap ends what it pays";
             if (c->as->shared_map_pages != count + 2u) return "the guest is counted for it";
-            pay_close(priv, c);                         // and its mapping outlives the binding
-            if (sys_burrow_detach_for_proc(c, (u64)va, size) != 0) return "the guest unmaps it";
+            if (how == NOT_FIRST && sys_burrow_detach_for_proc(c, (u64)va, size) != 0) return "the guest unmaps it";
+            pay_close(priv, c);                         // unmaps it where the guest has not
+            if (c->as->shared_map_pages != count) return "the guest is counted for it no more";
         }
         if (burrow_total_destroyed() != gone + 1u) return "then the memory goes";
         if (held_by(s) != paid) return "and nothing is given back twice";
@@ -2173,6 +2182,80 @@ void test_weft_unmapped_before_its_entry(void) {
     drop_proc(filler);
     drop_proc(s);
     TEST_ASSERT(error == NULL, error);
+}
+
+// What a file has mapped goes with it, a flow's ring as well as a window (S29-703), and a further
+// map on the file answers only the space that has the first: not one that let it go, nor another
+// that has the file.
+#define NO_SHARE (~0ull)
+static u64 file_share(struct Proc *s, bool ring, u64 size) {
+    if (!ring) {
+        const s64 id = sys_weft_share_for_proc(s, WEFT_TEST_VA, size);
+        return id > 0 ? (u64)id : 0;
+    }
+    struct Burrow *one = burrow_create_anon(size, false);
+    const u64 id = one ? weft_share_register(s, one) : 0;
+    if (one) burrow_unref(one);
+    return id;
+}
+static const char *goes_with_its_file(const struct share_pay *f, struct dev9p_priv *priv, bool ring) {
+    struct Proc *s = f->server, *c = f->client;
+    const u64 size = 2u * PAGE_SIZE;
+    const u32 lent = c->as->shared_map_pages;
+    if (!ring) {
+        const u64 made = pay_share(s, false);
+        if (!made || weft_share_unregister(s, made) != 0) return "a window to share";
+    }
+    for (u32 let_go = 0; let_go < 2u; let_go++) {
+        u64 id = file_share(s, ring, size);
+        const s64 va = id ? weft_map_claimed(c, priv, id, ring ? 8 : 0, 0) : -1;
+        if (va <= 0 || c->as->shared_map_pages != lent + 2u) return "mapped, and counted";
+        if (weft_map_claimed(c, priv, NO_SHARE, 0, 0) != va) return "a further map answers the same address";
+        if (weft_map_claimed(s, priv, NO_SHARE, 0, 0) != -1) return "and not to another Proc with the file";
+        id = file_share(s, ring, size);
+        if (!id || weft_map_claimed(s, priv, id, ring ? 8 : 0, 0) != -1)
+            return "nor to one whose own map came second";
+        if (weft_binding_clunk_unmap(priv->weft, s) != -1 || !vma_lookup(c, (u64)va))
+            return "nor does another Proc's close take it out";
+        struct Burrow *own = NULL;
+        if (let_go) {
+            struct Burrow *v = vma_lookup(c, (u64)va)->burrow;       // the binding's pin keeps it
+            if (sys_burrow_detach_for_proc(c, (u64)va, size) != 0) return "unmapped by its Proc";
+            if (weft_map_claimed(c, priv, NO_SHARE, 0, 0) != -1) return "it is nowhere";
+            if (share_locked(c, v, (u64)va - PAGE_SIZE, VMA_PROT_RW) != 0) return "the same memory, a page below";
+            const s64 below = weft_map_claimed(c, priv, NO_SHARE, 0, 0);
+            if (unmap_locked(c, (u64)va - PAGE_SIZE, size) != 0) return "which goes again";
+            if (below != -1) return "that is another mapping of it";
+            own = burrow_create_anon(size, false);
+            const int rc = own ? map_locked(c, own, (u64)va, size, VMA_PROT_RW) : -1;
+            const bool told = rc == 0 && weft_map_claimed(c, priv, NO_SHARE, 0, 0) != -1;
+            if (own) burrow_unref(own);
+            if (rc != 0) return "other memory at its address";
+            if (told) return "which is not what the file has mapped";
+        }
+        pay_close(priv, c);
+        const struct Vma *left = vma_lookup(c, (u64)va);
+        if (let_go ? !left || left->burrow != own : left != NULL)
+            return let_go ? "the close leaves the other memory" : "the close takes it out";
+        if (c->as->shared_map_pages != lent || kept(f->taker) != 0u) return "and nothing is counted or paid";
+        if (let_go && unmap_locked(c, (u64)va, size) != 0) return "the other memory goes";
+    }
+    return NULL;
+}
+void test_weft_goes_with_its_file(void) {
+    const char *error[2] = { 0 };
+    bool none = true;
+    for (u32 ring = 0; ring < 2u; ring++) {
+        struct share_pay f;
+        struct dev9p_priv *priv = share_pay_begin(&f) ? pay_priv(f.server) : NULL;
+        error[ring] = priv ? goes_with_its_file(&f, priv, ring != 0u) : "two Procs and their accounts";
+        if (priv && priv->weft) pay_close(priv, f.client);
+        if (f.server) weft_share_release_owner(f.server);
+        none &= share_pay_end(&f);
+    }
+    TEST_ASSERT(!error[0], error[0]);
+    TEST_ASSERT(!error[1], error[1]);
+    TEST_ASSERT(none, "no claim, record or account is left");
 }
 
 // An owner that has left the space which paid: that one is refunded when the owner's shares go.
@@ -2352,6 +2435,7 @@ void test_weft_reap_refills_a_gpu_buffer(void) {
     TEST_EXPECT_EQ(w[8], 0x5a5a5a5a5a5a5a5aull, "which keeps what was written");
     TEST_EXPECT_EQ(held_by(client), held0 + 1, "charged once");
 
+    TEST_EXPECT_EQ(weft_binding_again(b, client), (s64)WEFT_TEST_VA, "a map on the same file answers them");
     weft_reap_unregister(b);
     TEST_EXPECT_EQ(weft_binding_clunk_unmap(b, client), 0, "the clunk unmaps the zero pages");
     TEST_ASSERT(vma_lookup(client, WEFT_TEST_VA) == NULL, "the address is free again");
@@ -2707,7 +2791,7 @@ void test_weft_hostmem_share(void) {
     u32 hoff = 0;
     TEST_EXPECT_EQ(weft_binding_validate_rw(hb, WEFT_TEST_VA + 64, 128, &hoff), -1,
         "a hostmem binding never validates a Tweftio drive (the kind gate)");
-    TEST_ASSERT(weft_binding_alloc(v, WEFT_TEST_VA, 2u * PAGE_SIZE, 8) == NULL,
+    TEST_ASSERT(weft_binding_alloc(v, WEFT_TEST_VA, 2u * PAGE_SIZE, 8, client->pid) == NULL,
         "the RING allocator refuses a hostmem Burrow");
     weft_binding_release(hb);   // drops the pin taken by burrow_ref above
 

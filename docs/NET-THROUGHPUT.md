@@ -603,7 +603,7 @@ dataplane arc the user committed.
     `dev9p_client_fid`; if unbound, issue `Tweft(F)` → `Rweft(share_id, geom)`; join
     `share_id → the pinned Burrow`; `burrow_share_into(guest, burrow, hint_va, RW)`; record
     the binding in the data Spoor's `dev9p_priv`; return `ring_va` (idempotent — a second call
-    returns the cached VA). **The `share_id` is a name, not a secret, and the claim asks who
+    returns the same VA, and -1 to a caller that has the mapping no more or never had it). **The `share_id` is a name, not a secret, and the claim asks who
     offered it (2026-12-22).** Ids are small and sequential, and any program can be the 9P
     server that answers a `Tweft`, over two pipes of its own (`SYS_ATTACH_9P`). So the kernel
     claims a share only for the Proc that made it: a `/srv` session carries its poster's
@@ -642,7 +642,8 @@ dataplane arc the user committed.
     143` since #371 -- born 134/135). **Weft-6a-2 LANDED** — the `share_id` registry in `kernel/weft.c` + `SYS_WEFT_SHARE
     = 81` / `SYS_WEFT_MAP = 82` + the `dev9p_priv->weft` binding + the `dev9p_close` teardown +
     the `proc.c` owner-death GC. The registration pin is held by the binding; the guest mapping
-    is reclaimed by `vma_drain` (the Loom-ring precedent), so `dev9p_close` drops only the pin.
+    is reclaimed by `vma_drain` (the Loom-ring precedent), so `dev9p_close` drops only the pin
+    (since 2026-12-28 the close unmaps the ring too when the Proc that mapped it makes it, S29-703).
     5 kernel tests; `weft.tla` unchanged (the `share_id` correlation is the `Init`/`Teardown`
     plumbing the model abstracts — the impl-against-existing-spec posture). The full live
     `SYS_WEFT_MAP` E2E (a real `Tweft` to netd's handler) is owed to Weft-6b/6c; the

@@ -453,6 +453,7 @@ void test_weft_share_given_back(void);
 void test_weft_sharer_unmaps_first(void);
 void test_weft_owner_left_the_space(void);
 void test_weft_unmapped_before_its_entry(void);
+void test_weft_goes_with_its_file(void);
 void test_weft_nothing_from_the_reserve(void);
 void test_weft_hostmem_share(void);
 void test_weft_hostmem_refcount(void);

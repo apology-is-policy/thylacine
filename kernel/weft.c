@@ -491,7 +491,8 @@ void weft_share_release_owner(struct Proc *owner) {
 }
 
 struct weft_binding *weft_binding_alloc(struct Burrow *burrow, u64 guest_va,
-                                        u32 ring_size, u32 ring_entries) {
+                                        u32 ring_size, u32 ring_entries,
+                                        u32 map_pid) {
     if (!burrow || burrow->pages == NULL) return NULL;
     if (burrow->type != BURROW_TYPE_ANON) return NULL;   // G-2: rings are ANON
     // Compute the kernel-private ring view from the Burrow's contiguous KVA.
@@ -509,6 +510,7 @@ struct weft_binding *weft_binding_alloc(struct Burrow *burrow, u64 guest_va,
     b->guest_va  = guest_va;
     b->ring_size = ring_size;
     b->kind      = WEFT_BIND_RING;
+    b->map_pid   = map_pid;
     b->view      = rv;
     return b;
 }
@@ -578,9 +580,9 @@ int weft_binding_validate_rw(const struct weft_binding *b, u64 ubuf_va,
 
 void weft_binding_release(struct weft_binding *b) {
     if (!b) return;
-    // Drop the registration pin (handle_count). The guest's ring MAPPING
-    // (mapping_count) is owned by the guest VMA + reclaimed by vma_drain at
-    // guest exit (the Loom-ring precedent) -- never here. The sharer pays nothing that
+    // Drop the registration pin (handle_count). The guest's MAPPING
+    // (mapping_count) is not the binding's: the close took it out before
+    // (weft_binding_clunk_unmap), or it goes with the space. The sharer pays nothing that
     // this pin holds: a region that a guest has mapped is settled by its map, or by the
     // sharer's own last unmap.
     if (b->burrow) burrow_unref(b->burrow);
@@ -591,7 +593,6 @@ void weft_binding_release(struct weft_binding *b) {
 
 int weft_binding_clunk_unmap(struct weft_binding *wb, struct Proc *closer) {
     if (!wb || !closer || !closer->as) return -1;     // dying: its mappings went with its space
-    if (!weft_kind_maponly((int)wb->kind)) return -1; // RING keeps its lifetime
     // proc_alloc issues only positive pids, so the conversion is exact.
     if ((u32)closer->pid != wb->map_pid) return -1;   // not the mapping Proc
     // The G-2 audit F1 guard: the binding's guest_va is a RECORD, not a live
@@ -604,12 +605,24 @@ int weft_binding_clunk_unmap(struct weft_binding *wb, struct Proc *closer) {
     return burrow_unmap_made(closer, wb->burrow, wb->guest_va, (size_t)wb->ring_size) ? 0 : -1;
 }
 
+static spin_lock_t g_weft_reap_lock;
+
+s64 weft_binding_again(struct weft_binding *wb, struct Proc *p) {
+    s64 va = -1;
+    spin_lock(&g_weft_reap_lock);        // the reaper gives wb->burrow up, or puts zero pages for it
+    spin_lock(&p->as->lock);
+    const struct Vma *v = wb->burrow ? vma_lookup_in(p->as, wb->guest_va) : NULL;
+    if (v && v->burrow == wb->burrow && v->vaddr_start == wb->guest_va) va = (s64)wb->guest_va;
+    spin_unlock(&p->as->lock);
+    spin_unlock(&g_weft_reap_lock);
+    return va;
+}
+
 // =============================================================================
 // G-3: the orphaned-weave force-reclaim (R2-F3; see weft.h for the contract
 // + the lock-order argument).
 // =============================================================================
 
-static spin_lock_t g_weft_reap_lock;
 static struct weft_binding *g_maponly_bindings; // weave + gpu_bo; singly-linked
 static struct Rendez g_weft_reap_rendez;
 

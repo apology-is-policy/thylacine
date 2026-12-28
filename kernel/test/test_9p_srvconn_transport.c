@@ -2448,6 +2448,7 @@ enum wc_seat {
 struct wc_seen {
     bool ready;              // a live share's id was in the session's Rweft
     s64  va, again;          // SYS_WEFT_MAP, and again if it mapped
+    s64  after;              // and when the client has unmapped it
     int  pins;               // the share's Burrow after the first
     bool kept;               // the sharer's own claim still finds it
     bool freed;
@@ -2455,7 +2456,7 @@ struct wc_seen {
 
 static struct wc_seen wc_map_as(bool server_shares, enum wc_seat seat, rights_t rights,
                                 bool confined) {
-    struct wc_seen r = { false, 0, 0, 0, false, false };
+    struct wc_seen r = { false, 0, 0, 0, 0, false, false };
     srv_registry_reset();
     proc_test_seat_reset();
     struct Proc *server = NULL, *client = NULL;
@@ -2489,6 +2490,8 @@ static struct wc_seen wc_map_as(bool server_shares, enum wc_seat seat, rights_t 
             r.va = sys_weft_map_for_proc(client, (hidx_t)root_h, 0);
             r.pins = burrow_handle_count(v);
             if (r.va > 0) r.again = sys_weft_map_for_proc(client, (hidx_t)root_h, 0);
+            if (r.va > 0 && sys_burrow_detach_for_proc(client, (u64)r.va, PAGE_SIZE) == 0)
+                r.after = sys_weft_map_for_proc(client, (hidx_t)root_h, 0);
         }
         struct Burrow *left = weft_share_claim_from(geom.share_id, proc_stripes(sharer), NULL);
         r.kept = left == v;
@@ -2517,6 +2520,7 @@ static struct wc_seen wc_map(bool server_shares, enum wc_seat seat) {
     TEST_ASSERT(w_.ready, "premise, a live share is offered: " what);            \
     TEST_ASSERT(w_.va > 0, "maps: " what);                                       \
     TEST_EXPECT_EQ(w_.again, w_.va, "a second call answers the same address: " what); \
+    TEST_EXPECT_EQ(w_.after, -1, "and none when it is unmapped: " what);         \
     TEST_EXPECT_EQ(w_.pins, 2, "the binding holds the share's pin: " what);      \
     TEST_ASSERT(!w_.kept, "the claim consumed the share: " what);                \
     TEST_ASSERT(w_.freed, "nothing is left of it: " what);                       \

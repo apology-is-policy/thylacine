@@ -9485,7 +9485,7 @@ s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
         // the retire-vs-claim NoStaleMap gate: removal-before-free + this
         // live-registry lookup, tapestry_present.tla Map's wstate guard).
         struct weft_binding *winner = __atomic_load_n(&priv->weft, __ATOMIC_ACQUIRE);
-        if (winner) return (s64)winner->guest_va;
+        if (winner) return weft_binding_again(winner, p);
         return -1;
     }
 
@@ -9552,7 +9552,7 @@ s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
     // A refused page table has taken the mapping out already, and its claim.
     struct weft_binding *b = filled != 0 ? NULL : weft_kind_maponly(kind)
         ? weft_binding_alloc_maponly(v, va, (u32)bsize, p->pid)
-        : weft_binding_alloc(v, va, (u32)bsize, ring_entries);
+        : weft_binding_alloc(v, va, (u32)bsize, ring_entries, (u32)p->pid);
     if (!b) {
         // The lock was free since the map: only if a sibling has not put its own there. After a
         // refused page table there is nothing of ours, and the same buffer there is a sibling's.
@@ -9573,7 +9573,7 @@ s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         (void)burrow_unmap_made(p, v, va, bsize);
         weft_binding_release(b);         // unrefs b->burrow (the pin) + frees b
-        return (s64)expected->guest_va;  // expected == the winner's live binding
+        return weft_binding_again(expected, p);  // expected == the winner's live binding
     }
     // G-3 (R2-F3): a WEAVE binding enters the orphan reaper's registry so a
     // dead compositor's stale client mapping is force-reclaimed after the
@@ -9607,12 +9607,12 @@ s64 sys_weft_map_for_proc(struct Proc *p, hidx_t data_fd, u64 hint_va) {
     const rights_t both = RIGHT_READ | RIGHT_WRITE;
     if (proc_confined(p) && (dh.rights & both) != both) { handle_put(&dh); return -T_E_ACCES; }
 
-    // Idempotent fast path: already mapped -> return the cached VA (no Tweft).
+    // Idempotent fast path: already mapped -> where it is (no Tweft).
     struct weft_binding *existing = __atomic_load_n(&priv->weft, __ATOMIC_ACQUIRE);
     if (existing) {
-        u64 va = existing->guest_va;
+        s64 va = weft_binding_again(existing, p);
         handle_put(&dh);
-        return (s64)va;
+        return va;
     }
 
     // Resolve (client, fid F) + issue Tweft(F) -> Rweft(share_id) on the shared

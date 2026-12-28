@@ -1735,6 +1735,7 @@ struct test_case g_tests[] = {
     { "weft.sharer_unmaps_first",         test_weft_sharer_unmaps_first,      false, NULL },
     { "weft.owner_left_the_space",        test_weft_owner_left_the_space,     false, NULL },
     { "weft.unmapped_before_its_entry",   test_weft_unmapped_before_its_entry, false, NULL },
+    { "weft.goes_with_its_file",          test_weft_goes_with_its_file,       false, NULL },
     { "weft.nothing_from_the_reserve",    test_weft_nothing_from_the_reserve, false, NULL },
     { "weft.hostmem_share",               test_weft_hostmem_share,            false, NULL },
     { "weft.hostmem_refcount",            test_weft_hostmem_refcount,         false, NULL },

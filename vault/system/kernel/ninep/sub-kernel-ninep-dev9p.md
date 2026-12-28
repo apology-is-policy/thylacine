@@ -393,7 +393,7 @@ under `wb_lock` ([[lock-dev9p-wb-priv]]).
    deterministically (#294).
 2. Weft release: ACQUIRE-load + NULL (RELEASE) → `weft_reap_unregister`
    (leave the G-3 reaper registry FIRST — after it returns no sweep holds
-   the binding) → the G-2 weave clunk-unmap (pid-matched, VMA-identity
+   the binding) → the clunk-unmap of the ring, weave or buffer (pid-matched, VMA-identity
    guarded; forks' copies of the space held off around it, for a refilled buffer's zero pages are
    ordinary memory, [[sub-kernel-addrspace]]) → `weft_binding_release`.
 3. Cached-open: free `co_buf` + uncharge the global budget.

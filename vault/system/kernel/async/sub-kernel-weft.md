@@ -632,8 +632,17 @@ would be held, and counted against the client, until that space ends.
 A refused fill leaves `shared_out` set on the sharer's Burrow, as a share that has ended does: the mark is never cleared. What it
 decides is only when the sharer's charge is given back, at its detach and not at its last claim's drop (S29-653).
 
-A ring's mapping outlives its file on purpose (`weft_binding_clunk_unmap` refuses `WEFT_BIND_RING`), and its
-tables stay with it until the client detaches it or ends.
+A flow's ring goes with its file, as a window does (S29-703, 2026-12-28): the last close of the file unmaps it
+(`weft_binding_clunk_unmap`) when the Proc that mapped it makes that close. Until then a program that opened many
+flows one after another kept 256 KiB of each, mapped and counted against it, until it ended, and could not be
+forked by copy, which lent memory refuses ([[sub-kernel-addrspace]]). A Loom ring that has the
+file registered keeps the file open, so the later of the two closes unmaps. Where another Proc's thread closes last,
+or an SQPOLL ring's kthread, the mapping stays until the client detaches it or ends.
+
+A further `SYS_WEFT_MAP` on the file answers where the mapping is (`weft_binding_again`), and -1 to a caller that does not
+have it: one that unmapped it, one that has the file by descent, one that runs another program since. The recorded address
+alone would name nothing there, or other memory of the caller's. Witness: `weft.goes_with_its_file` and
+`9p_srvconn_transport.weft_maps_the_servers_share`.
 
 Witness: `weft.map_comes_with_its_leaves`, over a compositor's window, a GPU buffer and a flow's ring: with every
 shortfall of page tables the map is refused, neither side pays, and nothing is bound; with exactly enough, every

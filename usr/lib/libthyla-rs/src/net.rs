@@ -742,7 +742,8 @@ struct Inflight {
 /// A weft flow is self-sufficient after `open`: the Loom handle registration takes
 /// its own I-30 pin on the data fid, so push/pop keep working even if the
 /// originating `TcpStream` is dropped (the kernel keeps the flow + ring alive until
-/// the Loom registrations drop with the `WeftFlow`). Small/control transfers should
+/// the Loom registrations drop with the `WeftFlow`). The ring's mapping goes with the
+/// file: at the drop of the later of the two. Small/control transfers should
 /// stay on `TcpStream::read`/`write` (the §4.8 hybrid threshold); weft is for bulk.
 pub struct WeftFlow {
     ring: Ring,                 // the Loom SQ/CQ driving the async Tweftio ops
