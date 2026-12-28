@@ -219,6 +219,16 @@ key backspace
 shot typed
 is end typed 0 "a key takes the view back to the prompt"
 
+# Normal mode's cursor follows the view and does not hold it. Its row, banded, is
+# the last one in view, which the box leaves out.
+key esc
+wheel up 5
+shot normal
+is end normal [expr {5 * $step}] "in Normal mode five steps are as far"
+key i
+shot left
+is end left 0 "and Insert mode is at the prompt again"
+
 # A program goes on while the reader is `up` steps in the history. That the first
 # picture was taken before it did is read from the bar and not from a clock: a
 # pause that was too short is tried again, twice as long.
