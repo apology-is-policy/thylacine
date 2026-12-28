@@ -50,6 +50,7 @@ set(KERNEL_SRCS
     ../arch/arm64/gic_its.c
     ../arch/arm64/timer.c
     ../arch/arm64/rtc.c
+    ../arch/arm64/rng200.c
     ../arch/arm64/hwfeat.c
     ../arch/arm64/hwdebug.c
     ../arch/arm64/alternatives.c

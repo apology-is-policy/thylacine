@@ -3081,6 +3081,7 @@ void test_chacha20_keystream_continuity(void);
 void test_kern_random_two_reads_differ(void);
 void test_kern_random_large_read_nonzero(void);
 void test_kern_random_virtio_reseed(void);
+void test_kern_random_rng200_reseed(void);
 void test_kern_random_virtio_deadline_ticks(void);
 void test_sys_spawn_happy_path(void);
 void test_sys_spawn_rejects_null_name(void);

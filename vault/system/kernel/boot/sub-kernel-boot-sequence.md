@@ -95,9 +95,10 @@ behaviour, and exec init.
   ([[sub-kernel-addrspace]]).
 - **No userspace without a strong seed, decided before the suite**
   (2026-10-26, operator vote 18). Right after `virtio_init` the boot
-  strong-reseeds the CSPRNG from the virtio-rng device. If the pool is still
-  unseeded -- neither RNDR (absent, or dry on every read) nor a virtio-mmio
-  virtio-rng gave it entropy -- the boot extincts: `EXTINCTION: CSPRNG
+  strong-reseeds the CSPRNG from the devices, a virtio-rng or the BCM2711's
+  generator, and prints what each gave. If the pool is still unseeded -- neither
+  RNDR (absent, or dry on every read) nor one of them gave it entropy -- the boot
+  extincts, with a body that names the first two sources alone (tools match it): `EXTINCTION: CSPRNG
   unseeded: neither RNDR nor a virtio-mmio virtio-rng gave the boot reseed
   entropy; refusing to start userspace`. It sits
   ahead of the suite, not just ahead of init, because the suite's probes are

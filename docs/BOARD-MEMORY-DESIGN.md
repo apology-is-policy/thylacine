@@ -412,11 +412,17 @@ than planned, or was found on the way:
   to QEMU's 2 GiB, no file system, random seeds. First run (GitHub 52210161137): from EL2 to EL1, both banks, GIC-400,
   PL011, timer; the case whose `serial0` is the AUX UART says all of it in memory and nothing on a wire.
 - **It ends where the board will end as well**: no strong random bytes. An A72 has no RNDR, and the firmware's seed
-  does not count. The CM4's generator (`brcm,bcm2711-rng200`, 0x28 bytes) needs a driver in `kernel/random.c`.
+  does not count. The CM4's generator (`brcm,bcm2711-rng200`, 0x28 bytes) has a driver since: `arch/arm64/rng200.c`.
   Registers, from Linux, OpenBSD, U-Boot and the vendor's kernel: control at 0 (13 enable bits, a divider at 13), resets at 4 and 8,
   bits counted at 0xc and their threshold at 0x10, status at 0x18 (31 and 5 are failures), a word at 0x20, the count of
   words at 0x24 (low 8 bits). The vendor's start, only when the 13 bits are 0: threshold 0x40000, then `0x3 << 13 |
   0x1fff`; read once more than 16 bits are counted. NetBSD enables with bit 1, so set all 13 as the vendor does.
-- QEMU has no model of it. A series on qemu-devel of 2026-07-25 (patchew 20260725012635.4925-1) has one; it gives bytes only
-  once the threshold is set, and has the failure bit at 30 where the drivers have 31.
+- QEMU has a model of it from 11.2.0 on; it gives bytes only once the threshold is set, and has the failure bit at 30
+  where the drivers have 31. So the failures are tested against a made-up device (`tools/test-rng200.py`). With 11.2.0
+  both consoles take their seed from it and go on to the missing first program; with an older QEMU the boards are booted
+  without the node (`--no-generator`) and have to stop.
+- **What the driver does not trust** (Astra, 940 to 948): that the generator is off at the handoff, or that it runs; that
+  its count of bits says anything about readiness; that 262 ms are enough; that a pull which began well ends well. And a
+  generator that warms up is not started again by whoever is in a hurry: with reseeds less than 262 ms apart it would
+  never give a word.
 - CPUs without PSCI (spin tables at 0xd8) are the piece after it; Astra's points are in #bare-metal 935.

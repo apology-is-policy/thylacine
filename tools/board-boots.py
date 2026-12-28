@@ -2,7 +2,7 @@
 """The entry of the kernel and its console on boards that QEMU's `virt` is not.
 
 usage: tools/board-boots.py --logs DIR [--jobs N] [--only NAME...] [--pi] [--list]
-                                [--seconds N] [--went REGEX]
+                                [--no-generator] [--seconds N] [--went REGEX]
 
 Each case is one short boot of build/kernel under tools/run-vm.sh. QEMU writes down the
 device tree it would hand over, the case changes it, and the first CPU is started by way
@@ -12,7 +12,9 @@ have set them. So a tree can lie anywhere, or nowhere, and the image too.
 The names that begin with pi4 are QEMU's Raspberry Pi 4 (QEMU 9 or later, and dtc), whose
 GIC-400, PL011, spin tables and EL2 are at the places they have on the uConsole's board.
 They get that board's own tree (tools/host-tests/dtb/uconsole-cm4.dts), with less memory
-behind it and with seeds. They are left out unless named or asked for with --pi.
+behind it and with seeds. They are left out unless named or asked for with --pi. Only from
+QEMU 11.2 on do they have the random number generator that such a board is seeded from. With
+an older one say --no-generator: their tree is without it then, and the boot has to stop.
 
 Some of these boards have no console that the kernel may use. Then nothing at all may come
 out of the serial port, and what it prints is read from its memory (struct uart_kept,
@@ -125,8 +127,10 @@ class Case:
         self.entry, self.tree, self.x0, self.cut, self.stop = entry, tree, tree if x0 is None else x0, cut, stop
         self.pi = pi
 
-    def blob(self, base: bytes) -> bytes:
+    def blob(self, base: bytes, generator: bool) -> bytes:
         tokens, reserve = fdt.decode(base)
+        if self.pi and not generator:
+            gone(tokens, RNG)
         if self.change:
             self.change(tokens)
         blob = fdt.encode(tokens, reserve + self.reserve)
@@ -175,6 +179,9 @@ def another_uart(t: list[tuple]) -> None:
     node(t, "", "serial@9050000", ("compatible", b"arm,pl011\0arm,primecell\0"), ("reg", cells(NOWHERE, 0x1000)))
 
 
+RNG = "soc/rng@7e104000"
+
+
 def pi4(console: bytes | None = None):
     def change(t: list[tuple]) -> None:
         """The second bank ends where QEMU's memory does, and there is no file system."""
@@ -204,7 +211,8 @@ def board(t: list[tuple]) -> None:
 
 UNPLACED = "EXTINCTION: gic_init: the device tree does not place all of the interrupt controller's registers"
 UNFIT = re.compile("EXTINCTION: gic_init: the GICv[23] distributor's registers cannot be used")
-# QEMU's Raspberry Pi 4 has none of the devices that the kernel takes strong random bytes from.
+# A Raspberry Pi 4 takes its strong random bytes from here alone.
+GENERATOR = "  random: BCM2711 generator reseed "
 UNSEEDED = "EXTINCTION: CSPRNG unseeded"
 NO_CONSOLE = "  uart: none: {}; what is printed stays in memory"
 CASES = {
@@ -260,10 +268,10 @@ CASES = {
     # The Raspberry Pi 4. As the uConsole's firmware has it, its console is one without a driver.
     "pi4": Case(pi4(b"/soc/serial@7e201000"), pi=True, entry=PI_IMAGE, tree=PI_TREE,
                 says=["  el-entry: EL2 -> EL1", "  bank: 0x0000000040000000 to 0x0000000080000000", "  uart: 0xffff8",
-                      "  gic:  v2 dist PA=0x00000000ff841000", UNSEEDED]),
+                      "  gic:  v2 dist PA=0x00000000ff841000", GENERATOR, WENT]),
     "pi4_as_the_uconsole": Case(pi4(), pi=True, entry=PI_IMAGE, tree=PI_TREE, silent=True,
                                 says=[NO_CONSOLE.format("no driver for the one that the device tree names"),
-                                      "  gic:  v2 dist PA=0x00000000ff841000", UNSEEDED]),
+                                      "  gic:  v2 dist PA=0x00000000ff841000", GENERATOR, WENT]),
 }
 
 
@@ -390,11 +398,12 @@ class Kept:
         return self.raw.decode(errors="replace").replace("\r", "")
 
 
-def boot(name: str, base: bytes, at: dict[str, int], work: pathlib.Path, seconds: int, went: str) -> tuple[list[str], str]:
+def boot(name: str, base: bytes, at: dict[str, int], work: pathlib.Path, seconds: int, went: str,
+         generator: bool) -> tuple[list[str], str]:
     """What is wrong with this boot, and the last line it printed."""
     case = CASES[name]
     work.mkdir()
-    (work / "tree").write_bytes(case.blob(base))
+    (work / "tree").write_bytes(case.blob(base, generator))
     more = ["-S", "-device", f"loader,file={work / 'tree'},addr={case.tree:#x},force-raw=on"]
     if case.entry not in (IMAGE, PI_IMAGE):
         more += ["-device", f"loader,file={ROOT / 'build/kernel/thylacine.bin'},addr={case.entry:#x},force-raw=on"]
@@ -431,10 +440,19 @@ def boot(name: str, base: bytes, at: dict[str, int], work: pathlib.Path, seconds
     if stop != case.stop:
         bad.append(f"the stop before the first line is {stop}, not {case.stop}")
     lines = text.splitlines()
-    for want in case.says:
-        pattern = {WENT: went, UNSEEDED: f"{UNSEEDED}|{went}"}.get(want) or (want if isinstance(want, re.Pattern) else re.escape(want))
+    says = case.says
+    if case.pi and not generator:       # what comes before that stop, and it
+        went, says = UNSEEDED, ["  random: virtio-rng reseed FAILED: no-device", *(want for want in says if want is not GENERATOR)]
+        if GENERATOR in text:
+            bad.append("it has a generator that is not there")
+    for want in says:
+        pattern = {WENT: went, GENERATOR: GENERATOR + "OK$"}.get(want) or (want if isinstance(want, re.Pattern) else re.escape(want))
         if not any(re.match(pattern, line) for line in lines):
             bad.append(f"it does not say {want.pattern if isinstance(want, re.Pattern) else went if want is WENT else want!r}")
+    if WENT in case.says and (other := [line for line in lines if ENDS.match(line) and not re.match(went, line)]):
+        bad.append(f"it ends otherwise: {other[0]!r}")
+    if case.pi and (aux := (work / "aux").read_bytes() if (work / "aux").exists() else b""):
+        bad.append(f"the AUX UART has {len(aux)} characters")
     if not case.says and text:
         bad.append("it printed something")
     if case.silent and serial:
@@ -451,6 +469,7 @@ def main() -> int:
     ap.add_argument("--jobs", type=int, default=1, help="guests at a time (default 1)")
     ap.add_argument("--only", nargs="+", choices=CASES, metavar="NAME", help="these cases alone")
     ap.add_argument("--pi", action="store_true", help="those of the Raspberry Pi 4 as well")
+    ap.add_argument("--no-generator", action="store_true", help="the Raspberry Pi 4 is without its random number generator, as QEMU's is before 11.2")
     ap.add_argument("--seconds", type=int, default=120, help="for one boot (default 120)")
     ap.add_argument("--went", default=WENT, metavar="REGEX", help="the line that ends a good boot")
     ap.add_argument("--list", action="store_true", help="name the cases")
@@ -467,7 +486,7 @@ def main() -> int:
     base = {pi: scanned() if pi else dumped(logs / "base") for pi in {CASES[n].pi for n in names}}
     failed = 0
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-        for name, (bad, end) in zip(names, pool.map(lambda n: boot(n, base[CASES[n].pi], at, logs / n, args.seconds, args.went), names)):
+        for name, (bad, end) in zip(names, pool.map(lambda n: boot(n, base[CASES[n].pi], at, logs / n, args.seconds, args.went, not args.no_generator), names)):
             print(f"{'FAIL' if bad else 'ok  '} {name}: {'; '.join(bad) + ' | ' if bad else ''}{end}", flush=True)
             failed += bool(bad)
     print(f"{'FAIL' if failed else 'PASS'}: {len(names) - failed} of {len(names)} boards")

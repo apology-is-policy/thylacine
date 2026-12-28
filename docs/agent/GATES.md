@@ -93,7 +93,8 @@ tools/test-fault.sh canary_smash    # one variant       (-v for log dumps)
 tools/board-boots.py --logs <new dir>                 # all, one guest at a time
 tools/board-boots.py --logs <new dir> --only no_console --seconds 900   # with the suite in the kernel
 THYLACINE_EL2=1 THYLACINE_CPU=cortex-a72 THYLACINE_GIC=2 tools/board-boots.py --logs <new dir>
-tools/board-boots.py --logs <new dir> --only pi4 pi4_as_the_uconsole    # QEMU 9 or later, and dtc
+tools/board-boots.py --logs <new dir> --only pi4 pi4_as_the_uconsole    # QEMU 11.2 or later, and dtc;
+#                                                       with 9 to 11.1 add --no-generator
 
 # verify-kaslr multi-boots and PASSes iff the slide varies across N: ROADMAP
 # section 4.2's exit criterion for I-16, and that invariant's ONLY runtime

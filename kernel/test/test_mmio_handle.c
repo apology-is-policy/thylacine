@@ -252,7 +252,8 @@ void test_mmio_kernel_reservation_union(void) {
 // page and its last, and those that the kernel has no use for as well: a GICv2 with
 // virtualization has four, and the kernel uses two.
 void test_mmio_handle_kernel_holds_every_frame(void) {
-    static const char *const kinds[] = { "arm,gic-v3", "arm,gic-400", "arm,cortex-a15-gic", "arm,pl011", "arm,pl031" };
+    static const char *const kinds[] = { "arm,gic-v3", "arm,gic-400", "arm,cortex-a15-gic", "arm,pl011", "arm,pl031",
+                                         "brcm,bcm2711-rng200" };
     unsigned frames = 0, open = 0;
     for (unsigned k = 0; k < sizeof(kinds) / sizeof(kinds[0]); k++) {
         for (u32 node = DTB_NODE_NONE; dtb_next_compat(kinds[k], &node); ) {

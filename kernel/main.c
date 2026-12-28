@@ -24,6 +24,7 @@
 #include "../arch/arm64/kaslr.h"
 #include "../arch/arm64/early.h"
 #include "../arch/arm64/mmu.h"          // mmu_retire_ttbr0_identity (P3-Bda)
+#include "../arch/arm64/rng200.h"
 #include "../arch/arm64/timer.h"
 #include "../arch/arm64/rtc.h"          // rtc_read_epoch_seconds (LS-K wall clock)
 #include "../mm/magazines.h"
@@ -72,7 +73,7 @@
 #include <thylacine/hypha.h>
 #include <thylacine/waterhole.h>
 #include <thylacine/pipe.h>
-#include <thylacine/random.h>  // random_seed_from_virtio (Lazarus W3b), kern_random_seeded
+#include <thylacine/random.h>  // random_seed_from_devices (Lazarus W3b), kern_random_seeded
 #include <thylacine/types.h>
 #include <thylacine/virtio.h>
 #include <thylacine/virtio_pci.h>
@@ -613,29 +614,32 @@ void boot_main(void) {
     // up) and after slub_init since virtqueue_create uses kmalloc.
     virtio_init();
 
-    // Lazarus W3b: pull strong entropy from the kernel virtio-rng device
-    // now that the MMIO transport is probed. Upgrades the CSPRNG from its
-    // boot-time DTB/cntpct seed (devrandom_init, during dev_init) to real
-    // host entropy. Best-effort: if no RNG device is attached, the chacha
+    // Lazarus W3b: pull strong entropy from the kernel virtio-rng device,
+    // or from the BCM2711's generator, now that the MMIO transport is
+    // probed. Upgrades the CSPRNG from its boot-time DTB/cntpct seed
+    // (devrandom_init, during dev_init) to real entropy. Best-effort: if
+    // no RNG device is attached, the chacha
     // pool keeps the DTB seed and this prints "unavailable".
     {
-        size_t rng_bytes = random_seed_from_virtio();
+        const struct random_pulls got = random_seed_from_devices();
         u64 rng_spin = 0;
         const char *rng_reason = kern_random_pull_diag(&rng_spin);
-        uart_puts("  random: virtio-rng reseed ");
-        if (rng_bytes) {
-            uart_puts("OK (");
-            uart_putdec((u64)rng_bytes);
+        if (rng200_present())
+            uart_puts(got.rng200 ? "  random: BCM2711 generator reseed OK\n"
+                                 : "  random: BCM2711 generator reseed FAILED: no good words from it in time\n");
+        if (got.virtio) {
+            uart_puts("  random: virtio-rng reseed OK (");
+            uart_putdec((u64)got.virtio);
             uart_puts(" bytes mixed, polled ");
             uart_putdec(rng_spin);
             uart_puts(" iters)\n");
-        } else {
+        } else if (!rng200_present()) {
             // #188: report WHICH site failed -- the historic "no RNG device"
             // text was misleading (the device is usually present; a transient
             // poll-timeout is the real mode). The chacha pool keeps the boot
             // DTB/cntpct seed; on a target with no RNDR this means readiness
             // (kern_random_seeded) stays false -- the fail-closed cascade.
-            uart_puts("FAILED: ");
+            uart_puts("  random: virtio-rng reseed FAILED: ");
             uart_puts(rng_reason);
             uart_puts(" (polled ");
             uart_putdec(rng_spin);

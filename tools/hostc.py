@@ -37,9 +37,10 @@ def compiled(src: pathlib.Path, out: pathlib.Path, *more: str, home: pathlib.Pat
              env: pathlib.Path | None = None) -> pathlib.Path:
     """`src` as an object, or linked when `more` has the objects and no -c. Its own headers
     are looked for in `home`, for a copy that lies elsewhere; a header of the kernel that a
-    host program cannot use has a stand-in in `env`."""
+    host program cannot use has a stand-in in `env`, or in its first.h, read before all else."""
+    first = env / "first.h" if env and (env / "first.h").is_file() else None
     cmd = [compiler(), "-std=gnu11", "-g", "-O1", "-Wall", "-Wextra", "-Werror", "-DKERNEL_TESTS",
-           *(["-I", str(env)] if env else []), "-I", str(ROOT / "kernel/include"), "-iquote", str(home or src.parent),
+           *(["-I", str(env)] if env else []), *(["-include", str(first)] if first else []), "-I", str(ROOT / "kernel/include"), "-iquote", str(home or src.parent),
            "-ffunction-sections", "-fdata-sections", *more, str(src), "-o", str(out)]
     run = subprocess.run(cmd, text=True, capture_output=True)
     if run.returncode != 0:
