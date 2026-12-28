@@ -76,7 +76,8 @@ static int board(const char *in, const char *to, struct ram_boot b) {
     static struct ram_map m;
     struct ram_fault f;
     if (!ram_from_tree(&m, &b, &f)) {
-        fprintf(out, "%s %s\n%s", f.who, f.why, f.known ? "known\n" : "");
+        fprintf(out, "%s %s\n", f.who, f.why);
+        if (f.known) console(out, &m);
         return fclose(out) != 0 ? 2 : 0;
     }
     if (m.ram.n != m.banks.n || memcmp(m.ram.r, m.banks.r, m.ram.n * sizeof m.ram.r[0])) list(out, "ram", &m.ram);

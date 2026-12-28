@@ -78,6 +78,28 @@ static bool hold_firmwares(struct ram_map *m, const struct loaded *l, u32 n, str
     }
 }
 
+static bool lie_well(const struct ram_map *m, const struct loaded *l, u32 n, struct ram_fault *f) {
+    for (u32 i = 0; i < n; i++) {
+        const u64 start = l[i].at.start, size = l[i].at.end - start;
+        if (!ram_covers(m, start, size))
+            return wrong(f, l[i].who, "does not lie in one bank of the memory in use", start, size);
+        if (ram_meets_nomap(m, start, size))
+            return wrong(f, l[i].who, "lies where firmware allows no map", start, size);
+        // Firmware may name the tree and the file system in its own table.
+        if (i == 0 && ram_meets_held(m, start, size))
+            return wrong(f, l[i].who, "lies over memory that firmware keeps", start, size);
+        for (u32 k = 0; k < i; k++)
+            if (meet(l[k].at, l[i].at)) return wrong(f, l[i].who, l[k].over, start, size);
+    }
+    return true;
+}
+
+static bool hold_loaded(struct ram_map *m, const struct loaded *l, u32 n) {
+    for (u32 i = 0; i < n; i++)
+        if (!ram_hold(m, l[i].at.start, l[i].at.end - l[i].at.start, false)) return false;
+    return true;
+}
+
 bool ram_from_tree(struct ram_map *m, const struct ram_boot *b, struct ram_fault *f) {
     ram_map_init(m);
     f->known = false;
@@ -95,18 +117,11 @@ bool ram_from_tree(struct ram_map *m, const struct ram_boot *b, struct ram_fault
         { files, { from, to }, "lies over the initial file system" },
     };
     if (!hold_firmwares(m, loaded, n, f)) return false;
-    f->known = true;
-    for (u32 i = 0; i < n; i++) {
-        const u64 start = loaded[i].at.start, size = loaded[i].at.end - start;
-        if (!ram_covers(m, start, size))
-            return wrong(f, loaded[i].who, "does not lie in one bank of the memory in use", start, size);
-        if (ram_meets_nomap(m, start, size))
-            return wrong(f, loaded[i].who, "lies where firmware allows no map", start, size);
-        // Firmware may name the tree and the file system in its own table.
-        if (i == 0 && ram_meets_held(m, start, size))
-            return wrong(f, loaded[i].who, "lies over memory that firmware keeps", start, size);
-        for (u32 k = 0; k < i; k++)
-            if (meet(loaded[k].at, loaded[i].at)) return wrong(f, loaded[i].who, loaded[k].over, start, size);
+    if (!lie_well(m, loaded, n, f)) {
+        // Whoever asks this map where to write a line must not be sent into one of them: a
+        // tree that leaves the kernel out of its RAM may name a device there.
+        f->known = hold_loaded(m, loaded, n);
+        return false;
     }
 
     // Page 0 is NULL to us. What lies before the kernel in its 2 MiB is whatever brought
@@ -114,7 +129,6 @@ bool ram_from_tree(struct ram_map *m, const struct ram_boot *b, struct ram_fault
     bool ok = !ram_covers(m, 0, PAGE_SIZE) || ram_hold(m, 0, PAGE_SIZE, false);
     const u64 block = b->image.start & ~(IMAGE_BLOCK - 1);
     ok = ok && ram_hold(m, block, b->image.end - block, false);
-    for (u32 i = 1; i < n; i++)
-        ok = ok && ram_hold(m, loaded[i].at.start, loaded[i].at.end - loaded[i].at.start, false);
+    ok = ok && hold_loaded(m, loaded, n);
     return ok || wrong(f, "what was loaded", TOO_MANY, 0, 0);
 }

@@ -17,7 +17,8 @@ struct ram_boot {
 struct ram_fault {
     const char *who, *why;
     u64 start, size;
-    bool known;     // the banks and all that firmware keeps are in the map
+    bool known;     // the banks, all that firmware keeps and all that was loaded are in the
+                    // map: whether a place is somebody's can be asked of it
 };
 
 // Banks, the limits, all that firmware keeps, and what was loaded. False when the tree

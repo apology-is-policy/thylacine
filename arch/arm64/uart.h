@@ -33,8 +33,8 @@ uintptr_t uart_get_base(void);
 #define UART_KEPT (16u << 10)
 struct uart_kept {
     char mark[8];               // "THYLOG 1"
-    uint32_t size;              // of text
-    uint32_t written;           // in all; the next byte goes to written % size
+    uint32_t size, zero;        // of text
+    uint64_t written;           // in all; the next byte goes to written % size
     char text[UART_KEPT];
 };
 const struct uart_kept *uart_kept(void);

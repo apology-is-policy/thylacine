@@ -210,10 +210,11 @@ FAULTS: dict[str, tuple[str, ...]] = {
     "page_0_always": ("bool ok = !ram_covers(m, 0, PAGE_SIZE) || ram_hold(m, 0, PAGE_SIZE, false);", "bool ok = ram_hold(m, 0, PAGE_SIZE, false);"),
     "kernel_not_held": ("ok = ok && ram_hold(m, block, b->image.end - block, false);", "(void)block;"),
     "block_not_held": ("const u64 block = b->image.start & ~(IMAGE_BLOCK - 1);", "const u64 block = b->image.start;"),
-    "tree_not_held": ("for (u32 i = 1; i < n; i++)", "for (u32 i = 2; i < n; i++)"),
-    "initrd_not_held": ("for (u32 i = 1; i < n; i++)", "for (u32 i = 1; i < 2; i++)"),
+    "tree_not_held": ("        if (!ram_hold(m, l[i].at.start,", "        if (i != 1 && !ram_hold(m, l[i].at.start,"),
+    "initrd_not_held": ("        if (!ram_hold(m, l[i].at.start,", "        if (i != 2 && !ram_hold(m, l[i].at.start,"),
     "known_too_early": ("    f->known = false;", "    f->known = true;"),
-    "never_known": ("    f->known = true;\n", ""),
+    "never_known": ("        f->known = hold_loaded(m, loaded, n);\n", ""),
+    "loaded_is_not_held_for_a_line": ("        f->known = hold_loaded(m, loaded, n);\n", "        f->known = true;\n"),
 }
 CONSOLE_FAULTS: dict[str, tuple[str, ...]] = {
     "named_nowhere_is_none": ("if (named == DTB_REG_BAD) return CONSOLE_NOWHERE;", "if (named == DTB_REG_BAD && !first_pl011(&node)) return CONSOLE_NOWHERE;"),
@@ -283,12 +284,18 @@ def main() -> int:
                 sys.exit(f"FAIL: qemu-virt does not hold {old!r} once")
             text = text.replace(old, new)
         todo[name], says[name] = (fdt.encode(*fdt.parse(text)), AT_VIRT, None), answer
+    # A tree that leaves what was loaded out of its RAM and has a console there.
+    for name, place, moved in (("kernel", 0x20080000, {0: 0x20080000, 1: 0x20792000}), ("tree", 0x20000000, {2: 0x20000000})):
+        text = virt.replace("reg = <0x0 0x9000000 0x0 0x1000>;", f"reg = <0x0 {place:#x} 0x0 0x1000>;")
+        at = tuple(moved.get(i, x) for i, x in enumerate(AT_VIRT))
+        todo[f"console-over-the-{name}-outside"] = fdt.encode(*fdt.parse(text)), at, f"the {'device tree' if name == 'tree' else name} {OUTSIDE}\n"
+        says[f"console-over-the-{name}-outside"] = f"console: {OVER}"
     for name, (blob, at, want) in todo.items():
         if want is None or len(want.splitlines()) > 1:
             todo[name] = blob, at, (want or "", says[name] + "\n")
         else:                                   # a board that is refused: is its console asked for?
             early = (CLASH, FULL, "that releases a CPU", "is not in the device tree")
-            todo[name] = blob, at, (want, "" if any(word in want for word in early) else "known\n")
+            todo[name] = blob, at, (want, "" if any(word in want for word in early) else says[name] + "\n")
     for name, (blob, _, _) in todo.items():
         (trees / f"{name}.dtb").write_bytes(blob)
 

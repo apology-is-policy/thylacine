@@ -134,6 +134,7 @@ drop_to_el1:
     cbz     x3, 1f
     orr     x1, x1, #(3 << 40)
 1:  msr     hcr_el2, x1
+    isb                                     // what follows goes by its E2H
     msr     vttbr_el2, xzr
     msr     hstr_el2, xzr
     mov     x1, #0x33ff                     // all RES1: FP and SIMD are not trapped
@@ -143,6 +144,7 @@ drop_to_el1:
     mov     x1, #3                          // EL1PCTEN, EL1PCEN
     msr     cnthctl_el2, x1
     msr     cntvoff_el2, xzr
+    msr     cnthp_ctl_el2, xzr              // EL2's own timer, which nobody here would answer
 
     // No debug trap. All of the PMU's counters, when there is one, are EL1's.
     mov     x1, xzr
@@ -217,7 +219,9 @@ drop_to_el1:
 
     //    A tree that the loader put over the image, BSS and boot stack included, would be
     //    gone before anybody reads it: that is asked here, of its header and then of its
-    //    length. One that is not on eight bytes is none, and early_inventory says so.
+    //    length. None at all, or one that is not on eight bytes, is early_inventory's to
+    //    refuse.
+    cbz     x19, 1f
     tst     x19, #7
     b.ne    1f
     mov     x3, #2                          // BOOT_STOP_TREE_OVER_IMAGE

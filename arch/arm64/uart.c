@@ -68,12 +68,12 @@ static struct uart_kept g_kept;
 
 // Before the MMU is on one CPU runs, and an exclusive to Device memory may never complete.
 static void keep(char c) {
-    uint32_t at;
+    uint64_t at;
     if (extinction_mmu_off()) {
         at = g_kept.written;
         g_kept.written = at + 1u;
     } else {
-        at = __atomic_fetch_add(&g_kept.written, 1u, __ATOMIC_RELAXED);
+        at = __atomic_fetch_add(&g_kept.written, 1ull, __ATOMIC_RELAXED);
     }
     if (at == 0) {
         static const char mark[] = "THYLOG 1";
@@ -91,8 +91,8 @@ static void uart_putc_wire(char c);
 
 void uart_use(paddr_t pa) {
     g_uart_pa = (uintptr_t)pa;
-    const uint32_t end = g_kept.written;
-    for (uint32_t i = end > UART_KEPT ? end - UART_KEPT : 0; i < end; i++) uart_putc_wire(g_kept.text[i % UART_KEPT]);
+    const uint64_t end = g_kept.written;
+    for (uint64_t i = end > UART_KEPT ? end - UART_KEPT : 0; i < end; i++) uart_putc_wire(g_kept.text[i % UART_KEPT]);
 }
 
 void uart_map(void) {
@@ -389,6 +389,7 @@ void uart_rx_init(void) {
 // (CR.UARTEN) AND receive-enabled (CR.RXE). QEMU's PL011 resets with UARTEN
 // clear; before uart_rx_init set it, the console silently never received.
 bool uart_rx_path_enabled(void) {
+    if (!uart_present()) return false;
     uint32_t cr = mmio_read32(pl011_base, PL011_CR);
     return (cr & PL011_CR_UARTEN) != 0u && (cr & PL011_CR_RXE) != 0u;
 }

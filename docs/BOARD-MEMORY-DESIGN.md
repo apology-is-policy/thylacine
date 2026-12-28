@@ -368,4 +368,6 @@ memory and `mmu_map_ram` (`mmu.c`) writes them, called by `phys_init` before the
     of the tree, the inventory, the console and the tables, kept as raw numbers and printed later. Accesses are
     Device-nGnRnE there, and no emulator says what that takes on an A72.
 12. The loader's side: the tree is published to memory whole, 8-byte aligned, at a CPU physical address; base and length
-    are bounded before a field is followed.
+    are bounded before a field is followed. On an A72 each core comes with `CPUECTLR_EL1.SMPEN` set, which its manual
+    wants before any maintenance of caches or TLB; the Raspberry Pi's stub sets it at EL3 (Astra, 914). We do not write
+    it: the register is the implementation's own, and means something else, or nothing, on another CPU.
