@@ -155,12 +155,6 @@ impl Objects {
                 .fold(window_bytes(bytes), |held, o| held.saturating_add(o.window)) <= share
         })
     }
-    /// Whether the program that `ctx` is for gave back a place in the window that is still to
-    /// come. `coming` as in `host_room`.
-    pub fn window_owed(&self, ctx: u32, coming: &dyn Fn(u32) -> bool) -> bool {
-        let payer = self.context_payer(ctx);
-        payer != 0 && self.entries.iter().any(|o| o.payer == payer && o.window != 0 && o.retiring && coming(o.id))
-    }
     /// A host blob of `bytes` is minted under a context, with or without a later attach.
     pub fn reserve_in(&mut self, owner: u64, id: u32, ctx: u32, bytes: u64) -> Result<(), Error> {
         let o = self.enter(owner, id, Kind::Resource, true)?;
@@ -440,17 +434,11 @@ mod tests {
         o.reserve_window(2, 10, 6, 1).unwrap();
         assert_eq!(o.window_room(6, SHARE - 4096, SHARE, &|_| true), Room::Yes, "a byte takes a page");
         assert_eq!(o.window_room(6, SHARE - 4095, SHARE, &|_| true), Room::No, "and all of that page");
-        for ctx in [4, 5] { assert!(o.window_owed(ctx, &|id| id == 7), "the 160 are on their way, whichever context asks"); }
-        assert!(!o.window_owed(4, &|_| false), "or are not, while the program maps them");
-        for ctx in [6, 9] { assert!(!o.window_owed(ctx, &|_| true), "nobody waits for another program's"); }
         o.retired(ring).unwrap();
-        assert!(!o.window_owed(4, &|_| true), "here already");
         o.reserve_texture(2, 11, 7, MIB).unwrap();
         o.reserve_window(2, 12, 4, MIB).unwrap();
         o.retire(2, 11, Kind::Resource).unwrap();
-        assert!(!o.window_owed(4, &|_| true), "a texture has no place in the window, and what is in use is not given back");
         let used = o.retire(2, 12, Kind::Resource).unwrap();
-        assert!(o.window_owed(4, &|_| true));
         o.retired(used).unwrap();
         assert_eq!(o.window_room(4, SHARE, SHARE, &|_| true), Room::Yes, "unmapped and freed, and the charge with it");
     }

@@ -3989,8 +3989,8 @@ impl Gpu {
     /// exactly what it acquired (offset -> resource -> subregion) so no half-minted
     /// ring is left behind. `res_id` is the caller's, unique among LIVE rings (an
     /// id may be reused once its ring is retired -- the probe's re-mint does).
-    /// The offset is in the part of the region that `payer` has, the program behind the context (`window`).
-    /// Fails TooManyResources when that part has no room for it, with nothing made, and
+    /// `payer` is the program behind the context, whose place it is (`window`).
+    /// Fails TooManyResources when the region has no room for it, with nothing made, and
     /// Hardware without a hostmem region or when `len` page-rounds past a u32 (holotype F3 -- the engine carries its own
     /// size bound rather than inheriting the region size as an accidental guard).
     pub fn mint_host3d_ring(
@@ -4186,10 +4186,8 @@ impl Gpu {
         self.hostmem.as_ref().map_or(u64::MAX, |w| crate::limits::window_share(w.len()))
     }
 
-    /// Whether `payer` would have a place for `len` bytes once the resources that `coming` names
-    /// are gone.
-    pub fn window_fits_once(&self, len: u32, payer: u64, coming: &dyn Fn(u32) -> bool) -> bool {
-        self.hostmem.as_ref().is_some_and(|w| w.fits_once(len.into(), payer, coming))
+    pub fn window_worth_waiting(&self, len: u32, payer: u64, coming: impl Fn(u32) -> bool) -> bool {
+        self.hostmem.as_ref().is_some_and(|w| w.worth_waiting(len.into(), payer, coming))
     }
 
     /// Whether `res_id` is a ring a program still maps.

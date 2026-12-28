@@ -925,7 +925,7 @@ ring-xproc)
     fi
     ;;
 window)
-    # Both sizes, or the pass says nothing: with one part the other program must be refused.
+    # Both sizes, or the pass says nothing: with 256M the other program must be refused.
     for w in 4G 256M; do
         out="$REPO_ROOT/build/warp-window-$w.log"
         ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=20 "$HOST" "cd $RREPO && ${RENV}WARP_WINDOW=$w expect tools/warp/warp-window.exp" | tee "$out" || true

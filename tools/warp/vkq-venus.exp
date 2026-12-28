@@ -54,7 +54,7 @@ set ::env(THYLACINE_NOSTORM) 1
 set ::env(THYLACINE_NO_SHARE) 1
 # The venus device: blob + hostmem are venus's own preconditions (QEMU
 # refuses the device without them rather than degrading -- the V-0 gate).
-set ::env(THYLACINE_GPU_DEV) "virtio-gpu-gl-pci,venus=on,blob=on,hostmem=256M"
+set ::env(THYLACINE_GPU_DEV) "virtio-gpu-gl-pci,venus=on,blob=on,hostmem=4G"
 set ::env(THYLACINE_DISPLAY) egl-headless
 # QMP stays ON: the zoom chord rides it.
 if {![info exists ::env(LS_CI_BOOT_TIMEOUT)] || $::env(LS_CI_BOOT_TIMEOUT) < 900} {

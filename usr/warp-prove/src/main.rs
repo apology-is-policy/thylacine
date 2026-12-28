@@ -521,7 +521,7 @@ pub extern "C" fn rs_main() -> i64 {
         return window_asker();
     }
     if libthyla_rs::env::args().get_str(1) == Some("window") {
-        return window_parts();
+        return window_scatter();
     }
 
     // W-3c-1: the presentable ABI over the wire (walk/write/read/destroy/
@@ -1990,9 +1990,9 @@ fn mem_destroy(conn: i64, ctx: u32, handle: u32) -> Result<(), i64> {
 }
 
 /// What another program can have beside one that has left eight places of a megabyte with 20 MiB
-/// free before each. In a window of 256 MiB they all lie in one part, and it has no run of 120 MiB
-/// left. In one of 4 GiB each program has a part of its own.
-fn window_parts() -> i64 {
+/// free before each. In a window of 256 MiB that leaves no run of 120 MiB. One of 4 GiB is whole
+/// behind them.
+fn window_scatter() -> i64 {
     const OTHERS: u64 = 120;
     let say = |what: &str| -> ! { ring_xproc_fail(&format!("window: {}", what)) };
     let conn = warp_connect("window");
@@ -2021,8 +2021,14 @@ fn window_parts() -> i64 {
     let beside = other.mint(0, OTHERS);
     if beside && !other.destroy(0) { say("the other program's destroy was refused"); }
     for i in 0..8 { gone(2 * i + 1); }
-    // Control: with nothing in the way there is room for it in a window of any size.
-    if !other.mint(1, OTHERS) || !other.destroy(1) { say("the other program was refused with the window empty"); }
+    // Control: with nothing in the way there is room for it in a window of any size. A stall can keep
+    // one of the eight a while, and the other program is not told to wait for them.
+    let t = libthyla_rs::time::Instant::now();
+    while !other.mint(1, OTHERS) {
+        if t.elapsed().as_millis() > 10000 { say("the other program was refused with the window empty"); }
+        xproc_sleep_ms(50);
+    }
+    if !other.destroy(1) { say("the other program's destroy was refused"); }
     other.end();
     warp_close(conn);
     t_putstr(&format!("WARP-WINDOW DONE: another program had {} MiB beside eight scattered places: {}\n", OTHERS, if beside { "yes" } else { "no" }));

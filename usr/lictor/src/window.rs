@@ -1,78 +1,58 @@
-//! The device's host-visible window. It is addresses and no memory, so it may be far larger
-//! than what programs hold in it, and then each program has a part of its own: where one
-//! leaves its places, and what it leaves between them, is nobody else's loss.
-use crate::extents::{pages, Extents};
+//! The device's host-visible window: where in it each resource's bytes lie, and for which program.
+//! It is addresses and no memory, so it is made far larger than what programs may hold in it
+//! (`hostmem=4G`). A program that leaves small places wherever it can spoils more than its share:
+//! up to 853 MiB with 192, in the worst order found. What lies behind that is whole. In a window of
+//! 256 MiB nothing does, and the others can be left without a long run (S29-711).
 use alloc::vec::Vec;
 
-/// A program holds `limits::CTX_HOSTMEM_MAX` of the window at most. In more than twice that,
-/// what it gave back seldom lies so scattered that a long place finds no room.
-pub const PART: u64 = 512 * 1024 * 1024;
+const PAGE: u64 = 4096;
+/// In whole pages. None for nothing, and for what no u64 can say.
+fn pages(size: u64) -> Option<u64> { Some(size.checked_add(PAGE - 1)? & !(PAGE - 1)).filter(|&s| s != 0) }
 
-/// Where in its part a resource's bytes lie, in whole pages, and the program they are for.
 struct Place { at: u64, size: u64, payer: u64, resource: u32 }
 
-struct Part { space: Extents, places: Vec<Place> }
-impl Part {
-    fn held(&self) -> u64 { self.places.iter().map(|p| p.size).sum() }
-    fn has(&self, payer: u64) -> bool { self.places.iter().any(|p| p.payer == payer) }
-}
-
 pub struct Window {
-    parts: Vec<Part>,
+    /// By offset; no two overlap.
+    places: Vec<Place>,
     len: u64,
 }
 impl Window {
-    /// Parts of `PART`, the last with what is over; a window with less than two is one.
-    pub fn new(len: u64) -> Self {
-        let n = (len / PART).max(1);
-        let parts = (0..n)
-            .map(|i| if i + 1 < n { PART } else { len - i * PART })
-            .map(|len| Part { space: Extents::new(len), places: Vec::new() })
-            .collect();
-        Self { parts, len }
-    }
+    pub fn new(len: u64) -> Self { Self { places: Vec::new(), len: len & !(PAGE - 1) } }
     pub fn len(&self) -> u64 { self.len }
-    /// The part that `payer` has places in, or an empty one. With more programs than parts
-    /// some share: the newcomer goes where the least is held.
-    fn part_of(&self, payer: u64) -> usize {
-        let find = |f: &dyn Fn(&Part) -> bool| self.parts.iter().position(f);
-        find(&|p| p.has(payer))
-            .or_else(|| find(&|p| p.places.is_empty()))
-            .unwrap_or_else(|| (0..self.parts.len()).min_by_key(|&i| self.parts[i].held()).unwrap_or(0))
+    /// The free runs, (offset, size) in order, as they are without the places that are `gone`.
+    fn runs<'a>(&'a self, gone: impl Fn(&Place) -> bool + 'a) -> impl Iterator<Item = (u64, u64)> + 'a {
+        let mut from = 0;
+        self.places.iter().filter(move |p| !gone(p)).map(|p| (p.at, p.size))
+            .chain(core::iter::once((self.len, 0)))
+            .map(move |(at, size)| {
+                let run = (from, at - from);
+                from = at + size;
+                run
+            })
     }
-    /// A place of `size` bytes, rounded up to pages, for `resource` of `payer` (`texture::payer`):
-    /// the lowest that fits in its part. None when none does.
+    /// The lowest place that fits `size` bytes, rounded up to pages, for `resource` of `payer`
+    /// (`texture::payer`). None when none does.
     pub fn alloc(&mut self, size: u64, payer: u64, resource: u32) -> Option<u64> {
         let size = pages(size)?;
-        let i = self.part_of(payer);
-        let part = self.parts.get_mut(i)?;
-        part.places.try_reserve(1).ok()?;
-        let at = part.space.alloc(size)?;
-        part.places.push(Place { at, size, payer, resource });
-        Some(i as u64 * PART + at)
+        self.places.try_reserve(1).ok()?;
+        let (at, _) = self.runs(|_| false).find(|&(_, run)| run >= size)?;
+        let i = self.places.partition_point(|p| p.at < at);
+        self.places.insert(i, Place { at, size, payer, resource });
+        Some(at)
     }
-    /// Whether `size` bytes would fit once `payer` has back the places of the resources that
-    /// `coming` names. Only then is there anything to wait for.
-    pub fn fits_once(&self, size: u64, payer: u64, coming: &dyn Fn(u32) -> bool) -> bool {
-        let (Some(size), Some(part)) = (pages(size), self.parts.get(self.part_of(payer))) else { return false };
-        let mut kept: Vec<(u64, u64)> = part.places.iter()
-            .filter(|p| !(p.payer == payer && coming(p.resource))).map(|p| (p.at, p.size)).collect();
-        kept.sort_unstable();
-        let mut from = 0;
-        for (at, held) in kept {
-            if at - from >= size { return true; }
-            from = at + held;
-        }
-        part.space.len() - from >= size
+    /// Whether `payer`, who has no place for `size` bytes now, is worth telling to ask again: it gave
+    /// back resources that `coming` names, and would have one without them. Nobody waits for
+    /// another's.
+    pub fn worth_waiting(&self, size: u64, payer: u64, coming: impl Fn(u32) -> bool) -> bool {
+        let gone = |p: &Place| p.payer == payer && coming(p.resource);
+        let Some(size) = pages(size) else { return false };
+        self.places.iter().any(&gone) && self.runs(gone).any(|(_, run)| run >= size)
     }
     /// Give back what `alloc(size, ..)` answered. False, with nothing changed, for anything else.
     pub fn free(&mut self, offset: u64, size: u64) -> bool {
-        let i = ((offset / PART) as usize).min(self.parts.len().saturating_sub(1));
-        let (Some(part), Some(size)) = (self.parts.get_mut(i), pages(size)) else { return false };
-        let at = offset - i as u64 * PART;
-        let Some(k) = part.places.iter().position(|p| (p.at, p.size) == (at, size)) else { return false };
-        if !part.space.free(at, size) { return false; }
-        part.places.swap_remove(k);
+        let Some(size) = pages(size) else { return false };
+        let Some(i) = self.places.iter().position(|p| (p.at, p.size) == (offset, size)) else { return false };
+        self.places.remove(i);
         true
     }
 }
@@ -82,82 +62,116 @@ mod tests {
     use super::*;
     const MIB: u64 = 1 << 20;
     const SHARE: u64 = crate::limits::CTX_HOSTMEM_MAX;
-    /// One program makes and gives back places of every size inside its share, and leaves small
-    /// ones where it likes. Whenever another asks, it has a part without any of them.
+    fn free_bytes(w: &Window) -> u64 { w.runs(|_| false).map(|r| r.1).sum() }
+    fn longest(w: &Window) -> u64 { w.runs(|_| false).map(|r| r.1).max().unwrap() }
+
     #[test]
-    fn what_one_program_leaves_is_not_in_anothers_way() {
-        let mut w = Window::new(8 * PART);
+    fn a_window_that_holds_nothing_is_one_run_again() {
+        let mut w = Window::new(256 * MIB + 5);
+        assert_eq!(w.len(), 256 * MIB);
+        for size in [MIB, MIB + PAGE, 3 * PAGE] {
+            let all: Vec<u64> = (0..190).map(|_| w.alloc(size, 1, 0).unwrap()).collect();
+            for run in 0..3 { for &o in all.iter().skip(run).step_by(3) { assert!(w.free(o, size)); } }
+            assert_eq!(longest(&w), 256 * MIB);
+        }
+        assert_eq!((w.alloc(256 * MIB, 1, 0), w.alloc(1, 1, 0)), (Some(0), None));
+    }
+    #[test]
+    fn places_never_overlap_and_the_lowest_is_given() {
+        let mut w = Window::new(64 * PAGE);
+        let mut live: Vec<(u64, u64)> = Vec::new();
+        let mut x = 1u64;
+        for _ in 0..4000 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let r = x >> 33;
+            let clear = |live: &[(u64, u64)], o: u64, s: u64| o + s <= 64 * PAGE && live.iter().all(|&(p, t)| o + s <= p || p + t <= o);
+            if r & 1 == 0 {
+                let size = (r / 2 % 9 + 1) * PAGE;
+                let lowest = (0..64).map(|i| i * PAGE).find(|&o| clear(&live, o, size));
+                assert_eq!(w.alloc(size - r % 5, 1, 0), lowest);
+                if let Some(o) = lowest { live.push((o, size)); }
+            } else if !live.is_empty() {
+                let (o, size) = live.swap_remove(r as usize % live.len());
+                assert!(w.free(o, size - r % 5));
+            }
+            assert_eq!(free_bytes(&w) + live.iter().map(|&(_, s)| s).sum::<u64>(), 64 * PAGE);
+        }
+    }
+    #[test]
+    fn only_what_was_given_is_taken_back() {
+        let mut w = Window::new(16 * PAGE);
+        let (a, b) = (w.alloc(4 * PAGE, 1, 0).unwrap(), w.alloc(4 * PAGE, 2, 0).unwrap());
+        for (o, s) in [(a, PAGE), (a, 8 * PAGE), (a + PAGE, 3 * PAGE), (b, 5 * PAGE), (b + 4 * PAGE, PAGE),
+                       (16 * PAGE, PAGE), (u64::MAX - PAGE, 2 * PAGE), (b, 0)] {
+            assert!(!w.free(o, s), "{o:#x}, {s:#x}");
+        }
+        assert!(w.free(a, 4 * PAGE) && !w.free(a, 4 * PAGE) && w.free(b, 4 * PAGE));
+        assert_eq!((w.alloc(0, 1, 0), w.alloc(u64::MAX, 1, 0), w.alloc(17 * PAGE, 1, 0)), (None, None, None));
+        assert_eq!((Window::new(0).alloc(1, 1, 0), longest(&w)), (None, 16 * PAGE));
+    }
+    /// Pairs of a hole and a small place that no hole before it could take, so that each pair lies
+    /// behind all others; then the holes are given back, and longer ones follow. All in one share.
+    fn scatter(w: &mut Window) {
+        let (mut held, mut small) = (0, PAGE);
+        for hole in [MIB / 16, MIB / 2, 4 * MIB, 24 * MIB, 32 * MIB, 40 * MIB] {
+            let mut holes = Vec::new();
+            while held + hole + small <= SHARE {
+                holes.push(w.alloc(hole, 1, 0).unwrap());
+                w.alloc(small, 1, 0).unwrap();
+                held += hole + small;
+            }
+            for o in holes {
+                assert!(w.free(o, hole));
+                held -= hole;
+            }
+            small = hole + PAGE;
+        }
+    }
+    #[test]
+    fn behind_what_one_program_scatters_a_large_window_is_whole() {
+        let mut w = Window::new(4096 * MIB);
+        scatter(&mut w);
+        let reach = w.places.last().map(|p| p.at + p.size).unwrap();
+        assert!((800 * MIB..900 * MIB).contains(&reach), "{} MiB", reach / MIB);
+        assert_eq!(longest(&w), 4096 * MIB - reach);
+        // Control: 24 pages of small places are enough to spoil a window of 256 MiB.
+        let mut w = Window::new(256 * MIB);
+        let holes: Vec<u64> = (0..8).map(|_| (w.alloc(23 * MIB, 1, 0).unwrap(), w.alloc(MIB, 1, 0)).0).collect();
+        for o in holes { assert!(w.free(o, 23 * MIB)); }
+        assert_eq!(longest(&w), 64 * MIB);
+    }
+    /// Whatever a program makes and gives back inside its share, it has a place in a large window.
+    #[test]
+    fn a_program_alone_is_never_without_a_place() {
+        let mut w = Window::new(4096 * MIB);
         let mut x = 7u64;
         let mut live: Vec<(u64, u64)> = Vec::new();
-        let mut small: Vec<u64> = Vec::new();
-        for round in 0..3000 {
+        for _ in 0..20000 {
             x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             let r = x >> 33;
             let held: u64 = live.iter().map(|p| p.1).sum();
-            let size = if r & 3 == 0 { 4096 } else { (r / 4 % 60 + 1) * MIB };
-            if r & 4 == 0 && held + size <= SHARE {
-                if let Some(o) = w.alloc(size, 1, 0) { live.push((o, size)); }
+            let size = PAGE << (r % 16);
+            if r >> 20 & 3 != 0 && held + size <= SHARE {
+                live.push((w.alloc(size, 1, 0).expect("room for its share"), size));
             } else if !live.is_empty() {
                 // The small ones stay longest.
                 let k = (0..live.len()).max_by_key(|&k| live[k].1).unwrap();
                 let (o, size) = live.swap_remove(k);
                 assert!(w.free(o, size));
             }
-            if round % 100 == 0 { small.push(w.alloc(MIB, 2, 0).unwrap()); }
-            let rest = SHARE - small.len() as u64 * MIB;
-            let o = w.alloc(rest, 2, 0).expect("the other program's whole share in one place");
-            assert!(live.iter().all(|&(p, _)| p / PART != o / PART), "round {round}: both in one part");
-            assert!(small.iter().all(|&p| p / PART == o / PART), "round {round}: one program in two");
-            assert!(w.free(o, rest));
         }
     }
     #[test]
-    fn a_program_stays_in_its_part_and_leaves_it_empty() {
-        let mut w = Window::new(4 * PART);
-        let first: Vec<u64> = (1..=4).map(|p| w.alloc(MIB, p, 0).unwrap()).collect();
-        assert_eq!(first, [0, PART, 2 * PART, 3 * PART]);
-        assert_eq!(w.alloc(3 * MIB, 3, 0), Some(2 * PART + MIB));
-        // A fifth goes where the least is held, and stays there.
-        assert!(w.alloc(MIB, 1, 0).is_some() && w.alloc(MIB, 2, 0).is_some());
-        assert_eq!((w.alloc(MIB, 5, 0), w.alloc(9 * MIB, 5, 0)), (Some(3 * PART + MIB), Some(3 * PART + 2 * MIB)));
-        // The part of one that has gone is the next one's.
-        assert!(w.free(2 * PART, MIB) && w.free(2 * PART + MIB, 3 * MIB));
-        assert_eq!(w.alloc(MIB, 6, 0), Some(2 * PART));
-    }
-    #[test]
-    fn a_small_window_is_one_part() {
-        for len in [256 * MIB, 2 * PART - 4096] {
-            let mut w = Window::new(len);
-            assert_eq!((w.alloc(MIB, 1, 0), w.alloc(MIB, 2, 0), w.alloc(len - 2 * MIB, 3, 0)), (Some(0), Some(MIB), Some(2 * MIB)));
-            assert_eq!((w.alloc(1, 1, 0), w.len()), (None, len));
-        }
-        // What is over is the last part's.
-        let mut w = Window::new(2 * PART + 7 * MIB);
-        assert_eq!((w.alloc(PART, 1, 0), w.alloc(PART + 7 * MIB, 2, 0)), (Some(0), Some(PART)));
-        assert!(w.free(PART, PART + 7 * MIB));
-        assert_eq!(Window::new(0).alloc(1, 1, 0), None);
-    }
-    #[test]
-    fn there_is_something_to_wait_for_only_if_the_place_would_do() {
+    fn waiting_is_for_a_place_of_ones_own_that_would_do() {
         let mut w = Window::new(16 * MIB);
         for (id, (size, payer)) in [(4, 1), (4, 2), (4, 1), (3, 1)].into_iter().enumerate() {
             assert!(w.alloc(size * MIB, payer, id as u32).is_some());
         }
-        let would = |size: u64, coming: &[u32]| w.fits_once(size, 1, &|id| coming.contains(&id));
-        assert_eq!([would(MIB, &[]), would(MIB + 1, &[])], [true, false]);
+        let would = |size: u64, coming: &[u32]| w.worth_waiting(size, 1, |id| coming.contains(&id));
+        assert!(!would(MIB, &[]), "nothing is coming");
         assert_eq!([would(4 * MIB, &[0]), would(4 * MIB + 1, &[0])], [true, false], "the first place, up to the other's");
         assert_eq!([would(8 * MIB, &[2, 3]), would(8 * MIB + 1, &[0, 2, 3])], [true, false], "two that touch and the end");
-        assert!(!would(5 * MIB, &[1]), "another's place is not waited for");
-        assert!(!would(u64::MAX, &[0, 2, 3]));
-        // Who has nothing yet is asked about the part it would get.
-        assert!(Window::new(2 * PART).fits_once(PART, 7, &|_| false));
-    }
-    #[test]
-    fn only_what_was_given_is_taken_back() {
-        let mut w = Window::new(2 * PART);
-        let (a, b) = (w.alloc(MIB, 1, 0).unwrap(), w.alloc(MIB, 2, 0).unwrap());
-        assert!(!w.free(a, 2 * MIB) && !w.free(a + 4096, MIB) && !w.free(b + MIB, MIB) && !w.free(u64::MAX, MIB) && !w.free(3 * PART, MIB));
-        assert!(w.free(a, MIB) && !w.free(a, MIB) && w.free(b, MIB) && !w.free(b, MIB));
-        assert_eq!(w.alloc(PART, 9, 0), Some(0));
+        assert!(!would(2 * MIB, &[1]) && w.worth_waiting(2 * MIB, 2, |id| id == 1), "a place is waited for by its own program alone");
+        assert!(!would(u64::MAX, &[0, 2, 3]) && !would(0, &[0]));
     }
 }
