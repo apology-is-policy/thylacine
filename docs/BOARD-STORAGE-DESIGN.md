@@ -91,18 +91,23 @@ identities of their own when they are made, and joey compares each with what the
 - What the card really does with its promise cannot be seen from here. Some cards lie. That wants power cuts on a card that may be lost (section 8).
 - Writes are not ordered between two flushes, and Stratum does not count on it. A flush speaks for every write that was answered before it was asked for; the server does one thing after the other,
   so there is no other kind.
-- **A write that failed is not forgotten.** From then on Tfsync on that file fails until the machine starts anew. A later flush that succeeds must not cover a write that was lost.
+- **A write that failed is not forgotten.** From then on Tfsync fails until the machine starts anew, and so it does after a Tfsync that failed. A card tells of an error once, and a later flush that
+  succeeds would cover it.
 - Stratum writes lengths that are no multiple of 512 bytes, for an extent has its tag at the end. The server reads the last sector, puts the new bytes in and writes it
   back, and the first one as well where a request begins inside it: 9P cuts long requests where it likes. It has one queue, so nobody comes in between. `bdev_thylacine.c` does the same today, and it once was a bug there: the rest of the sector was zeroed.
 
 ## 6. What goes wrong
 
-- **A command fails.** The controller is reset, the card is asked where it stands, and a read is tried again up to three times. A write is tried again
-  only when the card says it took none or some of the blocks and is ready, for writing the same blocks twice does no harm. After that the request is answered with
-  EIO. Every wait has an end.
+- **A command fails on its way**: no answer, a wrong checksum, a block that never comes. The controller is reset, the card is asked where it stands, and when it is ready the same
+  is done again, three times in all. That goes for a write as well: the same blocks written twice are the same blocks, however many of them came over before. After that the request is
+  answered with EIO. Every wait has an end.
+- **The card says of itself that something went wrong** (its status has an error that is not about a command's checksum), in the answer to a write, at its end, in the status after it, or while
+  it is brought back from another fault. A write is not tried again then, for the error can be about any sector, and a second write that goes well would hide it. It is answered with EIO. For a read
+  the error is about that read, since every write before it was over and without one, and a read is tried again.
 - **A request is called off** (Tflush, because its thread was killed). What has gone to the card is finished first. The answer to the Tflush comes after that, so the tag is not used again before.
 - **The card is taken out, or stops answering.** From then on every request gets EIO, for good. A card that is put in later is not taken for the old one,
-  even in the same slot. On the uConsole the slot hangs on a supply that cannot be switched, so there is no last resort by cutting its power either.
+  even in the same slot: it has not been started, and does not answer. Where the controller sees its slot, the card counts as taken out from the moment it says so, even when the same
+  moment brings the end of a transfer, and nothing is asked of whatever is there after that. The device tree says whether it sees it (`broken-cd`); a line that means nothing is not listened to. On the uConsole the slot hangs on a supply that cannot be switched, so there is no last resort by cutting its power either.
 - **The server dies.** Both files are dead and so are both pools. It is not started again behind their backs: the Warden names it in the log, the machine says what
   happened, and a restart is what helps. Stratum never overwrites what it has committed, so what was synced is there afterwards. Starting it again under a
   living system is a later step, and wants the clients' side first.
@@ -117,7 +122,7 @@ The CM4's `brcm,bcm2711-emmc2` is an SDHCI controller of version 3 with peculiar
 - Its input clock is CPRMAN's channel 51, which the firmware has set up. The board's service (Astra's) reads the rate and hands it to the server when it is started, for clocks, supplies and
   the mailbox are not the server's. It changes none of them. For identification 200 to 400 kHz: at 100 kHz this chip can hang.
 - 3.3 V only, no switch to 1.8 V (CMD11) and no UHS modes. The slot's power cannot be cut here, so a card that has been switched stays at 1.8 V until the machine is
-  without power. The board's service reads the voltage line too. If it says 1.8 V, or its state cannot be known, the server does not start, and the machine says that it needs a cold start.
+  without power. The board's service reads the voltage line too. If it says 1.8 V, or its state cannot be known, the server does not start, and the machine says that it needs a cold start. A rate below 200 kHz or above what the divider can bring down is refused before anything is written to the controller.
 - Four data lines if the card has them (it says so in its SCR), and High Speed at 50 MHz if CMD6 offers it.
 - First by polling and one block at a time. Then the interrupt, many blocks with CMD23 or CMD12, and ADMA2 out of the memory for devices. Each step has to give
   the same bytes as the one before it.

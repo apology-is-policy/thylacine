@@ -30,6 +30,8 @@ pub enum Fault {
     Removed,
     /// Another one is there instead.
     Swapped,
+    /// It is taken out and put in again just when the command is over, and answers as if nothing had been.
+    OutAndIn,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +86,14 @@ pub struct Model {
     pub version: u32,
     pub reset_hangs: bool,
     pub input_hz: u32,
+    /// The controller sees whether there is a card.
+    pub tells: bool,
+    /// Its line for that goes up and down for no reason.
+    pub noisy: bool,
+    /// Writes to registers so far.
+    pub writes: usize,
+    /// The last command whose answer had an error of the card in it that is not about the wire.
+    pub told_at: Option<usize>,
     // The card.
     state: State,
     application: bool,
@@ -127,6 +137,10 @@ impl Model {
             version: 2,
             reset_hangs: false,
             input_hz: HOST_HZ,
+            tells: false,
+            noisy: false,
+            writes: 0,
+            told_at: None,
             // Whoever had the card before us has left it here.
             state: State::Transfer,
             application: false,
@@ -170,6 +184,7 @@ impl Model {
             }
             *at > t
         });
+        now &= self.regs[0x34 / 4] | !0xc0;
         assert!(now & !self.regs[0x34 / 4] == 0, "an event {now:#x} that is not switched on");
         self.status |= now;
         if now & 0xffff_0000 != 0 {
@@ -191,6 +206,26 @@ impl Model {
         }
     }
 
+    /// The card leaves the slot, or another one comes into it, and the controller sees that if it can.
+    pub fn moved(&mut self) {
+        if self.tells {
+            self.status |= 0x80 & self.regs[0x34 / 4];
+        }
+    }
+
+    /// The event that a command is over, and what comes with it.
+    fn over(&mut self, after: u64, bits: u32) {
+        let out = matches!(self.fault, Some(Fault::OutAndIn)) as u32;
+        self.raise(after, bits | out << 7);
+    }
+
+    fn says(&mut self, bits: u32) -> u32 {
+        if bits & !(3 << 22) != 0 {
+            self.told_at = Some(self.commands);
+        }
+        bits
+    }
+
     fn card_status(&mut self) -> u32 {
         let ready = matches!(self.state, State::Transfer | State::Standby | State::Idle) as u32;
         let a = (self.state as u32) << 9 | ready << 8 | self.told | (self.locked as u32) << 25 | (self.application as u32) << 5;
@@ -209,14 +244,21 @@ impl Model {
         self.seen.push(index);
         self.fault = self.plan.iter().find(|(n, _)| *n == self.commands).map(|(_, f)| *f);
         match self.fault {
-            Some(Fault::Removed) => self.present = false,
+            Some(Fault::Removed) => {
+                self.present = false;
+                self.moved();
+            }
             Some(Fault::Swapped) => {
+                self.moved();
                 self.state = State::Idle;
                 self.fill = 0x77;
                 self.data.clear();
             }
             Some(Fault::Silence) => return,
             _ => {}
+        }
+        if self.noisy {
+            self.status |= 0xc0 & self.regs[0x34 / 4];
         }
         let long = matches!(index, 2 | 9);
         let application = core::mem::replace(&mut self.application, false);
@@ -242,7 +284,7 @@ impl Model {
             return;
         };
         if let Some(Fault::Says(bits)) = self.fault {
-            a[0] |= bits;
+            a[0] |= self.says(bits);
         }
         let keep = self.regs[0x1c / 4];
         self.regs[4..8].copy_from_slice(&a);
@@ -254,10 +296,14 @@ impl Model {
             self.raise(60_000, 1 << 17);
             return;
         }
-        self.raise(3_000, 1);
         if word >> 16 & 3 == 3 {
             let busy = self.busy_until.saturating_sub(self.t);
-            self.raise(busy + 5_000, 2);
+            self.raise(3_000, 1);
+            self.over(busy + 5_000, 2);
+        } else if word >> 21 & 1 == 1 {
+            self.raise(3_000, 1);
+        } else {
+            self.over(3_000, 1);
         }
         if word >> 21 & 1 == 1 {
             assert!(self.moving.is_some(), "CMD{index} has no data, and the controller waits for some");
@@ -488,7 +534,7 @@ impl Model {
         if several {
             let mut a = self.card_status();
             if let Some(Fault::SaysAtTheEnd(bits)) = self.fault {
-                a |= bits;
+                a |= self.says(bits);
             }
             *self.reg(0x1c) = a;
         }
@@ -497,7 +543,7 @@ impl Model {
             self.busy_until = u64::MAX;
         }
         let busy = if to_host { 0 } else { self.program_ns / 2 };
-        self.raise(5_000 + busy, 2);
+        self.over(5_000 + busy, 2);
     }
 }
 
@@ -535,6 +581,7 @@ impl Regs for Model {
         self.arrive();
         self.lost(at);
         self.last_set = Some((self.t, at, *self.reg(at)));
+        self.writes += 1;
         match at {
             0x20 => {
                 let m = self.moving.as_mut().expect("the data port takes nothing");
@@ -553,6 +600,9 @@ impl Regs for Model {
                     (self.status, self.moving) = (0, None);
                     self.later.clear();
                     *self.reg(0x2c) = if self.reset_hangs { 1 << 24 } else { 0 };
+                    if self.tells && self.present {
+                        self.raise(100_000, 0x40);
+                    }
                     return;
                 }
                 if value & 3 << 25 != 0 {
@@ -571,7 +621,8 @@ impl Regs for Model {
                 assert!(busy & 1 == 0, "a command while another one is on its way");
                 assert!(busy & 2 == 0 || matches!(value >> 24 & 0x3f, 12 | 13), "data while other data is on its way");
                 assert!(self.status == 0, "a command over what the last one left: {:#x}", self.status);
-                assert!(self.regs[0x38 / 4] == 0 && self.regs[0x34 / 4] == !0);
+                let detection = if self.tells { 0 } else { 0xc0 };
+                assert!(self.regs[0x38 / 4] == 0 && self.regs[0x34 / 4] == !detection);
                 *self.reg(0x0c) = value;
                 self.command(value);
             }

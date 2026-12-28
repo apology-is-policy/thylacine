@@ -53,7 +53,8 @@ impl Disk {
     }
 
     /// Writes all of `data`, or nothing when it would leave the disk. A sector that it covers in part
-    /// keeps the rest of its bytes. After an error any part of the range may have the new bytes.
+    /// keeps the rest of its bytes. After an error any part of the range may have the new bytes, and `Card::settle`
+    /// fails from then on.
     pub fn write<R: Regs>(&self, card: &mut Card<R>, off: u64, data: &[u8]) -> Result<(), Error> {
         if !self.writable || self.within(off, data.len()) != data.len() {
             return Err(Error::Argument);
@@ -68,7 +69,7 @@ impl Disk {
                 done += whole;
             } else {
                 let mut one = [0u8; SECTOR];
-                card.read(at, &mut one)?;
+                card.read(at, &mut one).map_err(|e| card.lose(e))?;
                 let part = left.min(SECTOR - skip);
                 one[skip..skip + part].copy_from_slice(&data[done..done + part]);
                 card.write(at, &one)?;

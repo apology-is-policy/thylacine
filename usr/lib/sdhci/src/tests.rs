@@ -1,4 +1,4 @@
-use crate::card::{Card, Error, Pace, Regs, SECTOR};
+use crate::card::{Card, Error, Pace, Regs, Slot, SECTOR};
 use crate::disk::Disk;
 use crate::model::{Fault, Model, HOST_HZ};
 use crate::table::{partitions, Extent, TableError};
@@ -26,8 +26,20 @@ fn model() -> Model {
     m
 }
 
+fn slot(m: &Model) -> Slot {
+    if m.tells { Slot::Tells } else { Slot::Mute }
+}
+
 fn started(m: &mut Model) -> Card<&mut Model> {
-    Card::start(m, HOST_HZ, Pace::Best).expect("a good card starts")
+    let slot = slot(m);
+    Card::start(m, HOST_HZ, slot, Pace::Best).expect("a good card starts")
+}
+
+/// How many commands it takes to start.
+fn to_start() -> usize {
+    let mut m = model();
+    let _ = started(&mut m);
+    m.commands
 }
 
 #[test]
@@ -41,7 +53,7 @@ fn a_card_starts_as_fast_as_it_can() {
     ] {
         let mut m = model();
         (m.four_lines, m.high_speed) = (lines, fast);
-        let c = Card::start(&mut m, HOST_HZ, pace).unwrap();
+        let c = Card::start(&mut m, HOST_HZ, Slot::Mute, pace).unwrap();
         assert_eq!((c.pace(), c.sectors(), c.read_only()), (want, SECTORS, false));
     }
 }
@@ -60,11 +72,14 @@ fn whatever_the_input_clock_the_card_gets_what_it_bears() {
     for hz in [200_000, 400_000, 400_001, 799_999, 801_000, 25_000_000, 50_000_001, 100_000_000, 199_999_999, 250_000_000, 818_400_000] {
         let mut m = model();
         m.input_hz = hz;
-        let c = Card::start(&mut m, hz, Pace::Best).unwrap_or_else(|e| panic!("{hz}: {e:?}"));
+        let c = Card::start(&mut m, hz, Slot::Mute, Pace::Best).unwrap_or_else(|e| panic!("{hz}: {e:?}"));
         assert!(c.pace().0 <= 50_000_000);
     }
-    for hz in [0, 818_400_001, u32::MAX] {
-        assert!(matches!(Card::start(model(), hz, Pace::Best), Err(Error::Unfit(_))), "{hz}");
+    for hz in [0, 1, 199_999, 818_400_001, u32::MAX] {
+        let mut m = model();
+        m.input_hz = hz;
+        assert!(matches!(Card::start(&mut m, hz, Slot::Mute, Pace::Best), Err(Error::Unfit(_))), "{hz}");
+        assert_eq!(m.writes, 0, "{hz}: the controller is left alone");
     }
 }
 
@@ -73,7 +88,7 @@ fn what_is_not_driven_is_refused_with_a_reason() {
     let unfit = |set: &dyn Fn(&mut Model), word: &str| {
         let mut m = model();
         set(&mut m);
-        match Card::start(&mut m, HOST_HZ, Pace::Best).err() {
+        match Card::start(&mut m, HOST_HZ, Slot::Mute, Pace::Best).err() {
             Some(Error::Unfit(why)) => assert!(why.contains(word), "{why}"),
             other => panic!("{word}: {other:?}"),
         }
@@ -89,14 +104,14 @@ fn what_is_not_driven_is_refused_with_a_reason() {
 
     let mut m = model();
     m.present = false;
-    assert_eq!(Card::start(&mut m, HOST_HZ, Pace::Best).err(), Some(Error::NoCard));
+    assert_eq!(Card::start(&mut m, HOST_HZ, Slot::Mute, Pace::Best).err(), Some(Error::NoCard));
     let mut m = model();
     m.reset_hangs = true;
-    assert!(matches!(Card::start(&mut m, HOST_HZ, Pace::Best).err(), Some(Error::Controller(_))));
+    assert!(matches!(Card::start(&mut m, HOST_HZ, Slot::Mute, Pace::Best).err(), Some(Error::Controller(_))));
     let mut m = model();
     m.broken_line = true;
-    assert!(Card::start(&mut m, HOST_HZ, Pace::Best).is_err());
-    assert!(Card::start(&mut m, HOST_HZ, Pace::Careful).is_ok(), "one line is whole");
+    assert!(Card::start(&mut m, HOST_HZ, Slot::Mute, Pace::Best).is_err());
+    assert!(Card::start(&mut m, HOST_HZ, Slot::Mute, Pace::Careful).is_ok(), "one line is whole");
 }
 
 #[test]
@@ -159,11 +174,7 @@ fn the_end_of_the_card_is_no_error_and_elsewhere_it_is() {
     let past = Fault::SaysAtTheEnd(1 << 31);
     let run = |at: u64| {
         let mut m = model();
-        let start = {
-            let mut probe = model();
-            let _ = started(&mut probe);
-            probe.commands
-        };
+        let start = to_start();
         m.plan = (start + 1..start + 40).map(|n| (n, past)).collect();
         started(&mut m).read(at, &mut [0; 2 * S])
     };
@@ -171,7 +182,7 @@ fn the_end_of_the_card_is_no_error_and_elsewhere_it_is() {
     assert!(matches!(run(SECTORS - 3), Err(Error::Card { index: 18, .. })));
 }
 
-const FAULTS: [Fault; 16] = [
+const FAULTS: [Fault; 18] = [
     Fault::NoAnswer,
     Fault::AnswerSpoiled,
     Fault::Silence,
@@ -188,10 +199,12 @@ const FAULTS: [Fault; 16] = [
     Fault::Removed,
     Fault::Swapped,
     Fault::Says(1 << 3),
+    Fault::Says(1 << 23),
+    Fault::OutAndIn,
 ];
 
 fn passing(f: Fault) -> bool {
-    !matches!(f, Fault::BusyForEver | Fault::Removed | Fault::Swapped)
+    !matches!(f, Fault::BusyForEver | Fault::Removed | Fault::Swapped | Fault::OutAndIn)
 }
 
 enum Do {
@@ -200,21 +213,23 @@ enum Do {
     Settle,
 }
 
-/// Runs the same work with the plan's faults. Whatever comes back without an error has to be true.
-fn work(plan: Vec<(usize, Fault)>, ops: &[Do]) -> (usize, Vec<Result<(), Error>>) {
-    let what = format!("{plan:?}");
+/// Runs the same work with the plan's faults. Whatever comes back without an error has to be true. Says for each
+/// step whether it had to fail.
+fn work(tells: bool, plan: Vec<(usize, Fault)>, ops: &[Do]) -> (usize, Vec<Result<(), Error>>, Vec<bool>) {
+    let what = format!("{tells} {plan:?}");
     let lasting = plan.iter().any(|(_, f)| !passing(*f));
     let mut m = model();
-    m.plan = plan;
-    let mut results = Vec::new();
+    (m.plan, m.tells) = (plan, tells);
+    let (mut results, mut had_to, mut lost) = (Vec::new(), Vec::new(), false);
     // What each sector may hold.
     let mut truth: std::collections::BTreeMap<u64, Vec<Vec<u8>>> = Default::default();
     truth.insert(0, vec![bytes(7, S)]);
-    let mut card = match Card::start(&mut m, HOST_HZ, Pace::Best) {
+    let slot = slot(&m);
+    let mut card = match Card::start(&mut m, HOST_HZ, slot, Pace::Best) {
         // It was swapped before anybody knew the first one.
         Ok(mut c) => match c.regs().fill {
             0 => c,
-            _ => return (c.regs().commands, vec![]),
+            _ => return (c.regs().commands, vec![], vec![]),
         },
         Err(e) => {
             assert!(m.t < 20_000_000_000, "{what}: {} ns to say {e:?}", m.t);
@@ -222,10 +237,11 @@ fn work(plan: Vec<(usize, Fault)>, ops: &[Do]) -> (usize, Vec<Result<(), Error>>
                 m.plan.clear();
                 let _ = started(&mut m);
             }
-            return (m.commands, vec![Err(e)]);
+            return (m.commands, vec![Err(e)], vec![]);
         }
     };
     for (i, op) in ops.iter().enumerate() {
+        card.regs().told_at = None;
         let r = match op {
             Do::Write(at, n) => {
                 let data = bytes(1000 + i as u64, n * S);
@@ -255,6 +271,16 @@ fn work(plan: Vec<(usize, Fault)>, ops: &[Do]) -> (usize, Vec<Result<(), Error>>
             }
             Do::Settle => card.settle(),
         };
+        // What the card itself says while it is written or asked is passed on, and stays.
+        let told_at = card.regs().told_at;
+        let changes = !matches!(op, Do::Read(..));
+        let must = changes && told_at.is_some() || lost && matches!(op, Do::Settle);
+        assert!(!must || r.is_err(), "{what}: step {i} says that all is well");
+        if let (true, Some(n)) = (changes, told_at) {
+            assert!(!card.regs().seen[n..].iter().any(|c| matches!(c, 24 | 25)), "{what}: step {i} is written over the card's word");
+        }
+        lost |= changes && r.is_err();
+        had_to.push(must);
         let gone = card.gone();
         assert_eq!(gone, matches!(r, Err(Error::Gone)), "{what}: {r:?}");
         results.push(r);
@@ -276,7 +302,7 @@ fn work(plan: Vec<(usize, Fault)>, ops: &[Do]) -> (usize, Vec<Result<(), Error>>
             assert!(may.iter().any(|x| x[..] == s[..]), "{what}: sector {at}");
         }
     }
-    (m.commands, results)
+    (m.commands, results, had_to)
 }
 
 const WORK: [Do; 9] = [
@@ -293,52 +319,53 @@ const WORK: [Do; 9] = [
 
 #[test]
 fn one_fault_at_any_command() {
-    let (all, clean) = work(vec![], &WORK);
-    assert!(clean.iter().all(|r| r.is_ok()));
-    let start = {
-        let mut m = model();
-        let _ = started(&mut m);
-        m.commands
-    };
-    let mut hidden = 0;
-    for n in 1..=all {
-        for f in FAULTS {
-            let (_, r) = work(vec![(n, f)], &WORK);
-            if n <= start {
-                continue;
-            }
-            // One that passes is hidden by trying again. Only settle passes on what the card tells it.
-            let told = r.iter().zip(&WORK).filter(|(r, _)| r.is_err()).all(|(_, op)| matches!(op, Do::Settle));
-            if passing(f) {
-                assert!(told, "{n} {f:?}: {r:?}");
-                hidden += 1;
+    let start = to_start();
+    for tells in [false, true] {
+        let (all, clean, _) = work(tells, vec![], &WORK);
+        assert!(clean.iter().all(|r| r.is_ok()));
+        let (mut hidden, mut told) = (0, 0);
+        for n in 1..=all {
+            for f in FAULTS {
+                if f == Fault::OutAndIn && !tells {
+                    continue;
+                }
+                let (_, r, had_to) = work(tells, vec![(n, f)], &WORK);
+                if n <= start {
+                    continue;
+                }
+                if f == Fault::OutAndIn {
+                    assert!(r.contains(&Err(Error::Gone)), "{n}: nobody saw that it was out");
+                }
+                // One that passes is hidden by trying again, but for what the card says of itself.
+                if passing(f) {
+                    assert!(r.iter().zip(&had_to).all(|(r, must)| r.is_err() == *must), "{n} {f:?}: {r:?} {had_to:?}");
+                    *if had_to.contains(&true) { &mut told } else { &mut hidden } += 1;
+                }
             }
         }
+        println!("{all} commands, {start} of them to start; {hidden} faults that nobody noticed, {told} that were told");
+        assert!(hidden > 200 && told > 50);
     }
-    println!("{all} commands, {start} of them to start; {hidden} faults that nobody noticed");
-    assert!(hidden > 200);
 }
 
 #[test]
 fn a_fault_that_comes_again_is_told() {
-    let start = {
-        let mut m = model();
-        let _ = started(&mut m);
-        m.commands
-    };
+    let start = to_start();
     for f in [Fault::DataSpoiled(0), Fault::DataLate(0)] {
         for op in [Do::Read(10, 1), Do::Write(10, 1), Do::Read(10, 4), Do::Write(10, 4)] {
+            let read = matches!(op, Do::Read(..));
             let plan = (start + 1..start + 30).map(|n| (n, f)).collect();
-            let (_, r) = work(plan, &[op, Do::Settle]);
+            let (_, r, _) = work(false, plan, &[op, Do::Settle, Do::Settle]);
             assert!(matches!(r[0], Err(Error::Command { .. })), "{f:?}: {r:?}");
-            assert_eq!(r[1], Ok(()), "the card stands, and says so");
+            let after = if read { Ok(()) } else { r[0] };
+            assert_eq!(r[1..], [after, after], "a write that is lost stays lost");
         }
     }
 }
 
 #[test]
 fn two_faults_at_random() {
-    let (all, _) = work(vec![], &WORK);
+    let (all, ..) = work(false, vec![], &WORK);
     let mut x = 88172645463325252u64;
     let mut next = |n: usize| {
         x ^= x << 13;
@@ -346,26 +373,115 @@ fn two_faults_at_random() {
         x ^= x << 17;
         (x % n as u64) as usize
     };
-    for _ in 0..3000 {
-        let plan = vec![(1 + next(all), FAULTS[next(16)]), (1 + next(all + 10), FAULTS[next(16)]), (1 + next(all + 10), FAULTS[next(16)])];
-        work(plan, &WORK);
+    for i in 0..4000 {
+        let tells = i % 2 == 0;
+        let kinds = if tells { FAULTS.len() } else { FAULTS.len() - 1 };
+        let plan = vec![(1 + next(all), FAULTS[next(kinds)]), (1 + next(all + 10), FAULTS[next(kinds)]), (1 + next(all + 10), FAULTS[next(kinds)])];
+        work(tells, plan, &WORK);
+    }
+}
+
+/// The card tells an error once. Wherever in a write or in `settle` that is, on the way back from another fault as well,
+/// it is passed on, nothing is written over it, and no later `settle` covers it. (Astra's cases.)
+#[test]
+fn what_the_card_says_of_itself_is_not_asked_away() {
+    const WORN: u32 = 1 << 19;
+    let start = to_start();
+    for (what, op, plan) in [
+        ("settle", Do::Settle, vec![(1, Fault::Says(WORN))]),
+        ("settle, after an answer was lost", Do::Settle, vec![(1, Fault::NoAnswer), (2, Fault::Says(WORN))]),
+        ("the write", Do::Write(5, 1), vec![(1, Fault::Says(WORN))]),
+        ("the status after it", Do::Write(5, 1), vec![(2, Fault::Says(WORN))]),
+        ("the end of several", Do::Write(5, 2), vec![(1, Fault::SaysAtTheEnd(WORN))]),
+        ("the CMD12 after a spoiled block", Do::Write(5, 2), vec![(1, Fault::DataSpoiled(1)), (3, Fault::Says(WORN))]),
+        ("the status after that", Do::Write(5, 2), vec![(1, Fault::DataSpoiled(1)), (4, Fault::Says(WORN))]),
+    ] {
+        let plan = plan.into_iter().map(|(n, f)| (start + n, f)).collect();
+        let (_, r, had_to) = work(false, plan, &[op, Do::Read(9, 1), Do::Settle, Do::Write(6, 1), Do::Settle]);
+        assert!(matches!(r[0], Err(Error::Card { answer, .. }) if answer & WORN != 0), "{what}: {r:?}");
+        assert_eq!(r[1..], [Ok(()), r[0], Ok(()), r[0]], "{what}");
+        assert_eq!(had_to, [true, false, true, false, true], "{what}");
+    }
+    // That a command came over wrong is the wire's.
+    for op in [Do::Settle, Do::Write(5, 1), Do::Write(5, 2)] {
+        for n in 1..3 {
+            let (_, r, _) = work(false, vec![(start + n, Fault::Says(3 << 22))], &[op_again(&op), Do::Settle]);
+            assert_eq!(r, [Ok(()), Ok(())]);
+        }
+    }
+    // For a read it is about that read.
+    let (_, r, _) = work(false, vec![(start + 1, Fault::Says(WORN))], &[Do::Read(5, 1), Do::Settle]);
+    assert_eq!(r, [Ok(()), Ok(())]);
+}
+
+fn op_again(op: &Do) -> Do {
+    match op {
+        Do::Write(at, n) => Do::Write(*at, *n),
+        Do::Read(at, n) => Do::Read(*at, *n),
+        Do::Settle => Do::Settle,
+    }
+}
+
+/// Part of a sector is written by reading it first, and that can fail as well.
+#[test]
+fn a_write_that_could_not_read_is_lost_too() {
+    let start = to_start();
+    let mut m = model();
+    m.plan = (start + 1..start + 30).map(|n| (n, Fault::DataSpoiled(0))).collect();
+    let mut c = started(&mut m);
+    let d = Disk::new(Extent { first: 100, count: 40 }, true);
+    assert!(matches!(d.write(&mut c, 3, &[1; 5]), Err(Error::Command { index: 17, .. })));
+    c.regs().plan.clear();
+    d.write(&mut c, 3, &[1; 5]).unwrap();
+    assert!(c.settle().is_err());
+    // One that was refused before anything was asked changes nothing.
+    drop(c);
+    let mut c = started(&mut m);
+    assert_eq!(d.write(&mut c, 40 * S as u64, &[1; 5]), Err(Error::Argument));
+    assert_eq!(c.write(SECTORS, &[1; S]), Err(Error::Argument));
+    assert_eq!(c.settle(), Ok(()));
+}
+
+#[test]
+fn a_slot_that_tells_is_believed() {
+    let go = |c: &mut Card<&mut Model>, i: usize| match i {
+        0 => c.read(5, &mut [0; S]),
+        1 => c.write(5, &[1; S]),
+        2 => c.write(5, &[1; 3 * S]),
+        _ => c.settle(),
+    };
+    for i in 0..4 {
+        let mut m = model();
+        m.tells = true;
+        // Out and in again while nobody asked for anything.
+        let mut c = started(&mut m);
+        let n = c.regs().commands;
+        c.regs().moved();
+        for _ in 0..2 {
+            assert_eq!(go(&mut c, i), Err(Error::Gone));
+        }
+        assert!(c.gone());
+        assert_eq!(c.regs().commands, n, "whatever is there now is asked nothing");
+        // And together with the end of the first command.
+        drop(c);
+        m.plan = vec![(m.commands + to_start() + 1, Fault::OutAndIn)];
+        let mut c = started(&mut m);
+        let n = c.regs().commands;
+        for _ in 0..2 {
+            assert_eq!(go(&mut c, i), Err(Error::Gone));
+        }
+        assert_eq!(c.regs().commands, n + 1);
     }
 }
 
 #[test]
-fn an_error_that_the_card_tells_at_settle_is_passed_on() {
-    let run = |fault| {
-        let mut m = model();
-        let start = {
-            let mut p = model();
-            let _ = started(&mut p);
-            p.commands
-        };
-        m.plan = vec![(start + 1, fault)];
-        started(&mut m).settle()
-    };
-    assert!(matches!(run(Fault::Says(1 << 19)), Err(Error::Card { index: 13, .. })));
-    assert_eq!(run(Fault::AnswerSpoiled), Ok(()), "that was the wire and not the card");
+fn a_slot_that_is_mute_is_not_listened_to() {
+    let mut m = model();
+    m.noisy = true;
+    let mut c = started(&mut m);
+    c.write(5, &[1; 3 * S]).unwrap();
+    c.read(5, &mut [0; 3 * S]).unwrap();
+    c.settle().unwrap();
 }
 
 #[test]

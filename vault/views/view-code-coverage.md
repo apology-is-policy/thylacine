@@ -65,7 +65,7 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**842 owned · 38 unowned · 880 files (95% owned) · ~14619 unswept lines.**
+**842 owned · 38 unowned · 880 files (95% owned) · ~14726 unswept lines.**
 
 Excluded as harness and counted here rather than dropped: **108 files, ~56228 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
@@ -74,7 +74,7 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56228 li
 | usr/warp-prove | 1 | 1 | 7733 |
 | usr/ports | 19 | 5 | 1864 |
 | usr/pouch-hello | 32 | 12 | 1600 |
-| usr/lib | 139 | 6 | 1455 |
+| usr/lib | 139 | 6 | 1562 |
 | kernel | 214 | 10 | 1241 |
 | usr/gl-sdl-prove | 0 | 1 | 333 |
 | usr/libthyla-rs | 39 | 1 | 196 |
@@ -138,8 +138,8 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56228 li
 |---|---:|
 | usr/warp-prove/src/main.rs | 7733 |
 | usr/ports/gnumake/config.h | 1357 |
-| usr/lib/sdhci/src/card.rs | 620 |
-| usr/lib/sdhci/src/model.rs | 592 |
+| usr/lib/sdhci/src/card.rs | 675 |
+| usr/lib/sdhci/src/model.rs | 643 |
 | usr/pouch-hello/pouch-hello-stream.c | 465 |
 | usr/gl-sdl-prove/gl-sdl-prove.c | 333 |
 | kernel/include/thylacine/spinlock.h | 287 |
@@ -157,7 +157,7 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56228 li
 | kernel/include/thylacine/9p_transport_loopback.h | 102 |
 | usr/pouch-hello/pouch-hello-exitgroup.c | 91 |
 | kernel/include/thylacine/9p_spoor_transport.h | 87 |
-| usr/lib/sdhci/src/disk.rs | 85 |
+| usr/lib/sdhci/src/disk.rs | 86 |
 | usr/pouch-hello/pouch-hello-getrandom.c | 79 |
 | kernel/include/thylacine/vdso.h | 73 |
 | usr/lib/pouch/compiler-rt/aarch64-thylacine.c | 72 |
