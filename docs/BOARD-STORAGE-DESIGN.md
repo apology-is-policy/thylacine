@@ -253,6 +253,7 @@ is told that there is a card (the server posts `/srv/card` before its own READY,
    stays so: the reader is a first program made for this test, or a way through joey that opens the pool for reading and starts nothing from it (Astra, 1228).
    When the owner ends, or a later sample leaves the pair, the owner exits, the Warden ends the reader, and the whole comparison is void, what was on its way too: the end of a
    process takes its rights and not the command that the card has already got. A result counts when the reader has ended and the owner was asked once more after it.
+   The reader is `usr/board-read`, and `tools/board-read-card.py` makes its card. The image has a salt and the two sizes, from which any sector's bytes follow, in place of the bytes themselves.
 3. Only then a pool on a card that may be lost, and later the cuts of the power (section 9, step 6). Before that Stratum needs the timer that its design has and nobody built: it
    commits when a program syncs, under pressure and at an orderly end, so what nobody synced is lost in a cut however old it is. Seen on the emulated Pi: of a
    file whose writing had ended about 115 s before the machine was killed, 14.4 of 20 MB were there.

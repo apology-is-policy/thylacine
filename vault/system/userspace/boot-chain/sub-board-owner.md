@@ -10,10 +10,15 @@ code:
   - usr/board-first/src/main.rs
   - usr/board-first/src/lib.rs
   - usr/board-first/src/tests.rs
+  - usr/board-read/src/main.rs
+  - usr/board-read/src/lib.rs
+  - usr/board-read/src/tests.rs
   - usr/lib/vcmail/src/lib.rs
   - usr/lib/vcmail/src/tests.rs
   - tools/test-board-owner.py
   - tools/test-board-first.py
+  - tools/test-board-read.py
+  - tools/board-read-card.py
   - tools/test-mailbox.py
 audit: hard
 guarded-by: [inv-i34, inv-i15]
@@ -57,6 +62,15 @@ longer than this program.
 [[sub-warden]]'s `cm4-query` there, with `T_CAP_HW_CREATE` and nothing else, looks each 100 ms for its end, at most 90 s, says how it ended and stays. A
 Warden that still runs is left alone: nothing else in the machine wants what it holds. No other image has this program.
 Without a clock that can be read nothing is started, and a clock that stands still ends the wait: `sleep` reports no failure on one.
+
+`usr/board-read` is `/bin/joey` of the image that only reads a card. It starts `/bin/warden` once, waits for the whole line `STAYING`, the end of that
+output and a Warden that still lives, and attaches to `/srv/card` once, strictly, so that the kernel keeps nothing of what it reads. An open for writing
+has to answer EROFS. Then it reads both partitions at the places of `plan` and compares every byte: both ends, past the end, the middle, across the
+borders of sectors, a run of 1 MiB, 64 scattered sectors, and each sector whose number has one bit alone or all below it, where a lost bit of the address shows.
+A byte that is wrong on purpose has to be seen. It closes the whole session, which ends the server, and only a Warden that ends with 0 behind that makes the
+comparison count, for the owner is asked once more there. Any other end is said to be void. A read that never comes back leaves the machine without a verdict.
+`tools/board-read-card.py` makes the card's image and the line for `/board-read.card` in the RAM image (a salt and the two sizes). It has the pattern and the list of
+places for itself, writes those sectors alone, and never opens a device.
 
 ## Data structures
 
@@ -107,5 +121,6 @@ firmware that changes the clock between two questions is found late.
 
 `tools/test-board-owner.py --mutants`: 10 tests over the real channel and the real record, 41 planted faults.
 `tools/test-board-first.py --mutants`: 7 tests of the first program, 17 planted faults. It was not started on a machine yet.
+`tools/test-board-read.py --mutants`: 15 tests of the reader, one over a card of 4 GiB that the maker made, 38 planted faults. Not started on a machine yet.
 `tools/test-mailbox.py --mutants`: the channel, 35 faults. QEMU's firmware does not know the measured rate and the selector, so in a guest
 the owner has to refuse.

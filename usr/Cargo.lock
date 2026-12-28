@@ -154,6 +154,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "board-read"
+version = "0.1.0"
+dependencies = [
+ "libthyla-rs",
+]
+
+[[package]]
 name = "burrow-torture"
 version = "0.1.0"
 dependencies = [

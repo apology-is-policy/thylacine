@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""The first program of a machine that only reads its card (usr/board-read), over made up cards and one of tools/board-read-card.py.
+
+The crate's own tests are the program here. --mutants plants faults in copies of the source, and each has to turn a
+test red. docs/BOARD-STORAGE-DESIGN.md section 11.
+
+Needs rustc. With all faults under a minute.
+"""
+from __future__ import annotations
+
+import concurrent.futures
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import hostc  # noqa: E402
+
+SOURCE = hostc.ROOT / "usr/board-read/src"
+MAKER = hostc.ROOT / "tools/board-read-card.py"
+TESTS = 15
+# Written as a call, for that refuses a name that stands twice.
+FAULTS = dict(
+    any_end_counts=("Seen::Ended(0) => return Some(())", "Seen::Ended(_) => return Some(())"),
+    does_not_wait_for_the_end=("    let mut until = timely!(w, Until::new(w, ENDING));\n    loop {", "    let mut until = timely!(w, Until::new(w, ENDING));\n    if true { return Some(()); }\n    loop {"),
+    does_not_close=("    w.close();\n", ""),
+    closes_only_a_good_one=("    w.close();\n    read?;", "    read?;\n    w.close();"),
+    any_line_will_do=("&& said[..n] == wanted[..n]", ""),
+    a_long_line=("n <= wanted.len() && ", "n <= 16 && "),
+    a_cut_line=("Heard::End if wanted.is_empty() => true", "Heard::End if wanted.len() < 8 => true"),
+    no_end_of_the_line=("Heard::Nothing => false,", "Heard::Nothing if wanted.is_empty() => true,\n            Heard::Nothing => false,"),
+    a_dead_warden=("            _ => void!(w, \"the Warden has ended before the card was read.\"),", "            _ if over => return Some(()),\n            _ => void!(w, \"the Warden has ended before the card was read.\"),"),
+    writes_are_fine=("if e != READ_ONLY", "if e == 0"),
+    writes_are_not_tried=("if e != READ_ONLY", "if false"),
+    any_size=("if has != Some(wanted)", "if has.is_none()"),
+    wrong_is_told_and_forgotten=("(wrong == 0).then_some(())\n}", "Some(())\n}"),
+    looks_at_the_first_bytes=("(0..got.len()).find(", "(0..got.len().min(512)).find("),
+    not_the_last_byte=("(0..got.len()).find(", "(0..got.len() - 1).find("),
+    same_for_both_partitions=("self.salt.wrapping_add(PARTS[which] as u64)", "self.salt.wrapping_add(0 * which as u64)"),
+    same_for_two_sectors=(".wrapping_add(sector)", ".wrapping_add(sector & !1)"),
+    no_salt=("mix(self.salt.wrapping_add(PARTS[which] as u64))", "mix(PARTS[which] as u64)"),
+    a_short_read_is_all=("                if n == 0 {\n                    break;", "                if (n as usize) < want {\n                    break;"),
+    too_much_is_fine=(" || n as u64 > there - done", ""),
+    the_end_is_not_kept=("            if done != there {", "            if done > there {"),
+    an_error_is_the_end=("                if n < 0 || ", "                let n = n.max(0);\n                if "),
+    no_powers=("take_while(|&b| 1 << b < n)", "take_while(|&b| 1 << b < n.min(1 << 14))"),
+    not_past_the_end=("        (end, 4096),\n        // Across", "        // Across"),
+    another_place=("(7 * s + 13, 3 * SECTOR + 77)", "(5000 * s + 13, 3 * SECTOR + 77)"),
+    other_scattered_ones=("card.word(which, u64::MAX, i)", "card.word(which, u64::MAX - 1, i)"),
+    never_proven=("        if unproven && wrong == 0 {", "        if false {"),
+    no_clock=(".filter(|_| before != 0)", ""),
+    waits_for_a_clock_that_stands=("if w.now() <= self.before { Err(\"the clock stands still\") } else { self.look(w) }", "self.look(w)"),
+    waits_without_end=("if self.before < self.end { Ok(()) } else { Err(\"it takes too long\") }", "Ok(())"),
+    reads_without_end=("                timely!(w, until.look(w));\n", ""),
+    no_time_to_end=("pub const ENDING: u64 = 60 * SECOND;", "pub const ENDING: u64 = 10 * SECOND;"),
+    any_number=("digits.bytes().all(|b| b.is_ascii_digit()) && ", ""),
+    any_salt=("salt.len() == 16 && ", ""),
+    more_on_the_line=("(plain && words.next().is_none())", "plain"),
+    a_small_card=("(LEAST..=1 << 40)", "(1..=1 << 40)"),
+    tells_everything=("if wrong <= TOLD {", "if true {"),
+    says_it_is_right=("        None => w.say(format_args!(\"the comparison is VOID. It says nothing of the card.\")),", "        None => w.say(format_args!(\"THE CARD READS RIGHT.\")),"),
+)
+
+
+def rustc(*args: str) -> None:
+    made = subprocess.run(["rustc", "--edition", "2021", "-O", "-Awarnings", "-Cdebug-assertions=on", *args], text=True, capture_output=True)
+    if made.returncode:
+        sys.exit(f"FAIL: {args[-1]} does not compile\n{made.stderr[:3000]}")
+
+
+def tests(src: pathlib.Path, exe: pathlib.Path, cards: pathlib.Path) -> tuple[int, str]:
+    """Compiles the crate with its tests and runs them. How many passed, or -1, and what was red."""
+    rustc("--test", str(src / "lib.rs"), "-o", str(exe))
+    try:
+        ran = subprocess.run(["/bin/sh", "-c", 'ulimit -t 20; exec "$0" --test-threads=2', str(exe)], text=True, capture_output=True, timeout=hostc.PATIENCE,
+                             env={**os.environ, "BOARD_READ": str(cards)})
+    except subprocess.TimeoutExpired:
+        return -1, "it does not end"
+    exe.with_suffix(".txt").write_text(ran.stdout + ran.stderr)
+    good = re.search(r"test result: ok\. (\d+) passed; 0 failed", ran.stdout)
+    if ran.returncode == 0 and good:
+        return int(good[1]), ""
+    return -1, " ".join(re.findall(r"^test tests::(\w+) \.\.\. FAILED$", ran.stdout, re.M)) or f"rc {ran.returncode}"
+
+
+def made(cards: pathlib.Path) -> None:
+    """A card of 4 GiB, nearly all of it holes; the line of another; and a copy of the first with one bit turned."""
+    cards.mkdir()
+
+    def maker(card: str, line: str, *more: str) -> int:
+        return subprocess.run([sys.executable, "-B", str(MAKER), str(cards / card), str(cards / line), *more], capture_output=True).returncode
+
+    if maker("card", "card.line", "--mib", "4096", "--system-mib", "8") or maker("other", "other.line", "--mib", "4096", "--system-mib", "8"):
+        sys.exit("FAIL: the maker makes no card")
+    if not maker("card", "new.line") or not maker("new", "card.line") or not maker("small", "small.line", "--mib", "67"):
+        sys.exit("FAIL: the maker writes over a file, or makes a card that is too small")
+    maker("spoilt", "spoilt.line", "--mib", "4096", "--system-mib", "8", "--salt", (cards / "card.line").read_text()[5:21])
+    if (cards / "spoilt.line").read_text() != (cards / "card.line").read_text():
+        sys.exit("FAIL: the same salt makes another card")
+    with (cards / "spoilt").open("r+b") as f:
+        f.seek(-1, 2)
+        last = f.read(1)[0]
+        f.seek(-1, 2)
+        f.write(bytes([last ^ 1]))
+
+
+def main() -> int:
+    logs, mutants = hostc.arguments(__doc__, "rustc")
+    text = (SOURCE / "lib.rs").read_text()
+    if lost := [n for n, f in FAULTS.items() if any(text.count(old) != 1 for old in f[::2])]:
+        print(f"FAIL: these faults do not find their text once: {lost}")
+        return 1
+    cards = logs / "cards"
+    made(cards)
+    passed, red = tests(SOURCE, logs / "board-read", cards)
+    if passed != TESTS:
+        print(f"FAIL board-read: {red or f'{passed} tests ran, and {TESTS} are here'}")
+        return 1
+
+    def plant(name: str) -> str:
+        shutil.copytree(SOURCE, logs / name)
+        planted = text
+        for old, new in zip(FAULTS[name][::2], FAULTS[name][1::2]):
+            planted = planted.replace(old, new)
+        (logs / name / "lib.rs").write_text(planted)
+        return tests(logs / name, logs / f"{name}.exe", cards)[1]
+
+    unseen = []
+    if mutants:
+        with concurrent.futures.ThreadPoolExecutor(min(3, os.cpu_count() or 1)) as pool:
+            for name, seen in zip(FAULTS, pool.map(plant, FAULTS)):
+                print(f"{'seen' if seen else 'NOT SEEN'} {name}: {seen}", flush=True)
+                if not seen:
+                    unseen.append(name)
+    if unseen:
+        print(f"FAIL: {len(unseen)} of {len(FAULTS)} faults are not seen: {unseen}")
+        return 1
+    print(f"PASS: {passed} tests" + (f", {len(FAULTS)} faults seen" if mutants else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
