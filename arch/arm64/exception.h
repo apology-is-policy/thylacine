@@ -60,6 +60,9 @@ struct exception_context {
 // to extinct if the value is anything but the high-VA vector table.
 void exception_vectors_verify(void);
 
+// Ends the boot when a bus error waits on this CPU, and says behind which step.
+void exception_bus_error_look(const char *step);
+
 // C handlers called by vectors.S. The vector table is laid out as
 // 4 "EL source" groups × 4 "exception type" entries each = 16 total.
 //

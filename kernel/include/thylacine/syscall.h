@@ -80,6 +80,19 @@ enum {
     // handle. The PA is stable for the handle's lifetime; the kernel
     // doesn't migrate the pages.
     //
+    // On a board whose devices do not reach all of its memory, or do not see the
+    // CPU's caches, the buffer comes from a part of it that is kept for them:
+    //   - It is not cacheable. There is no cache to clean, exclusive and atomic
+    //     instructions have no defined effect in it, and a barrier still has to
+    //     order the writes before the one that starts the device.
+    //   - Its pages go to nobody again before the machine starts anew, also when
+    //     the driver closes the handle itself. A driver makes its buffers once and
+    //     keeps them. -T_E_NOMEM: that part is used up, or the board has none.
+    //   - 4 MiB in one piece, exactly, are to be had by a Proc whose own
+    //     allowance is as large: a frame of a panel.
+    //   - The address is the CPU's. What the device has to be told is another one
+    //     where its bus has `dma-ranges`; the driver works it out from there.
+    //
     // SYS_DMA_MAP installs a user-VA mapping for an existing KOBJ_DMA
     // handle and returns the underlying PA so the driver can embed it
     // into device-visible descriptors (VirtIO virtqueue rings etc.).

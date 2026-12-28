@@ -267,10 +267,10 @@ void test_dma_map_proc_free_releases_kobj(void) {
 
 // A buffer of four pages at `at` that nothing but its mapping keeps.
 static bool dma_mapped_alone(struct Proc *p, u64 at) {
-    struct KObj_DMA *kd = kobj_dma_create(TEST_DMA_SIZE_4PAGE, NULL);
+    struct KObj_DMA *kd = test_paid_buffer(TEST_DMA_SIZE_4PAGE);
     hidx_t h = kd ? handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, kd) : -1;
     if (kd && h < 0) kobj_dma_unref(kd);
-    return h >= 0 && sys_dma_map_for_proc(p, (u64)h, at, VMA_PROT_RW) >= 0 && handle_close(p, h) == 0;
+    return h >= 0 && test_paid_buffer_maps(p, h, at, VMA_PROT_RW) && handle_close(p, h) == 0;
 }
 
 // A driver's buffer costs its account once, whatever names it: a handle, a mapping, the
@@ -278,7 +278,7 @@ static bool dma_mapped_alone(struct Proc *p, u64 at) {
 static const char *dma_retention(struct Proc *p, const struct MemoryAccount *mine) {
     const char *error = NULL;
     const u64 at = 0x140000000ull, len = TEST_DMA_SIZE_4PAGE;
-    struct KObj_DMA *kd = kobj_dma_create(len, NULL);
+    struct KObj_DMA *kd = test_paid_buffer(len);
 #define DR(c, msg) do { if (!(c)) { error = msg; goto done; } } while (0)
 #define PAID account_used(mine, CLASS_RETAIN)
     DR(kd, "a buffer");
@@ -311,7 +311,7 @@ static const char *dma_retention(struct Proc *p, const struct MemoryAccount *min
         DR(kmem_cache_test_refused() && no == -T_E_NOMEM, "a mapping whose claim is refused is not made");
         DR(!vma_lookup(p, at) && PAID == 4u && test_retained_same(&now), "and leaves nothing");
     }
-    DR(sys_dma_map_for_proc(p, (u64)h, at, VMA_PROT_RW) >= 0, "mapped");
+    DR(test_paid_buffer_maps(p, h, at, VMA_PROT_RW), "mapped");
     DR(PAID == 4u, "a mapping beside the handle costs nothing more");
     struct test_retained mapped = test_retained_now();
     DR(sys_dma_map_for_proc(p, (u64)h, at, VMA_PROT_RW) == -1, "a second at its address is refused");
@@ -339,13 +339,12 @@ static const char *dma_retention(struct Proc *p, const struct MemoryAccount *min
     DR(PAID == 0u && !gone.burrows && !gone.owed, "its own does, once");
 
     // And with the Proc: a handle, a whole mapping and the pieces of another buffer.
-    kd = kobj_dma_create(len, NULL);
+    kd = test_paid_buffer(len);
     DR(kd, "a third buffer");
     h = handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, kd);
     DR(h >= 0, "its handle");
     kd = NULL;
-    DR(sys_dma_map_for_proc(p, (u64)h, at, VMA_PROT_RW) >= 0 &&
-       sys_dma_map_for_proc(p, (u64)h, at + len, VMA_PROT_RW) >= 0, "mapped twice");
+    DR(test_paid_buffer_maps(p, h, at, VMA_PROT_RW) && test_paid_buffer_maps(p, h, at + len, VMA_PROT_RW), "mapped twice");
     DR(!sys_burrow_detach_for_proc(p, at + PAGE_SIZE, PAGE_SIZE) && PAID == 4u, "one in pieces");
 done:
     if (kd) kobj_dma_unref(kd);
@@ -425,7 +424,7 @@ void test_dma_a_limit_refuses_a_buffer(void) {
     struct test_retained was = test_retained_now();
     struct MemoryAccount *mine = account_child(account_root());
     struct Proc *p = proc_alloc();
-    struct KObj_DMA *four = kobj_dma_create(TEST_DMA_SIZE_4PAGE, NULL), *one = kobj_dma_create(PAGE_SIZE, NULL);
+    struct KObj_DMA *four = test_paid_buffer(TEST_DMA_SIZE_4PAGE), *one = test_paid_buffer(PAGE_SIZE);
     const char *error = p && mine && four && one ? NULL : "a Proc, its account and two buffers";
     if (!error) {
         test_proc_adopt(p, mine);
@@ -441,7 +440,7 @@ void test_dma_a_limit_refuses_a_buffer(void) {
     hidx_t fifth = error ? -1 : handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_MAP, one);
     if (!error && fifth != -T_E_NOMEM) error = "a fifth page is refused";
     if (!error && account_used(mine, CLASS_RETAIN) != 4u) error = "and not paid for";
-    if (!error && sys_dma_map_for_proc(p, (u64)h, 0x140000000ull, VMA_PROT_READ) < 0) error = "what it keeps already it may map";
+    if (!error && !test_paid_buffer_maps(p, h, 0x140000000ull, VMA_PROT_READ)) error = "what it keeps already it may map";
     if (h >= 0) (void)handle_close(p, h);
     if (!error) fifth = handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_MAP, one);
     if (!error && fifth != -T_E_NOMEM) error = "the mapping still keeps the four";
@@ -473,7 +472,7 @@ void test_dma_retention_ends_last(void) {
         if (p) p->caps = CAP_HW_CREATE;
         hidx_t h = -1;
         if (ok && (last == LAST_CLOSE || last == LAST_HANDLE_AT_EXIT)) {
-            struct KObj_DMA *kd = kobj_dma_create(TEST_DMA_SIZE_4PAGE, NULL);
+            struct KObj_DMA *kd = test_paid_buffer(TEST_DMA_SIZE_4PAGE);
             h  = kd ? handle_alloc(p, KOBJ_DMA, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP, kd) : -1;
             ok = h >= 0;
             if (kd && !ok) kobj_dma_unref(kd);

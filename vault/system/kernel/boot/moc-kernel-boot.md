@@ -25,7 +25,7 @@ around.
 | The assumption | Where it becomes true | What the boot path does instead |
 |---|---|---|
 | An address means what the linker said | after the long branch to high VA | resolves everything PC-relative, caches load-PA bounds in `volatile` storage |
-| Memory is Normal, cacheable, unaligned-tolerant | after `mmu_enable` | constrains every DTB read to a `volatile` 4-byte load |
+| Memory is Normal, cacheable, unaligned-tolerant | after `mmu_program_this_cpu` | builds every file that runs then with `-mstrict-align`, and takes no exclusive |
 | A constant can be shared by `#include` | never, across asm / C / linker | duplicates the value and freezes the C side with a `_Static_assert` |
 | A test suite exists to run | after ~40 init calls succeed | is itself the test — the suite running at all is the evidence |
 

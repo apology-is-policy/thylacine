@@ -61,6 +61,7 @@
 #include "../arch/arm64/timer.h"   // timer_now_ns (A-4a legate valid_until expiry)
 #include "../arch/arm64/uaccess.h"
 #include "../arch/arm64/uart.h"
+#include "../mm/devmem.h"
 #include "../mm/phys.h"           // B-1a': capacity_pool_pages (the default budget)
 #include "../mm/slub.h"
 #include <thylacine/addrspace.h>
@@ -872,6 +873,7 @@ void proc_free(struct Proc *p) {
     // exit precedes reap).
     handle_table_free(p->handles);
     p->handles = NULL;
+    devmem_say();               // what a driver has left behind, in one line
 
     // P6-pouch-signals-impl: release the note queue. Must run AFTER
     // handle_table_free so any devnotes_close fires before the queue is
