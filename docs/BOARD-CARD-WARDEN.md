@@ -344,18 +344,53 @@ restarts a driver or admits another service to the mailbox page.
 
 ### First read the firmware alone
 
-Build the owner and the diagnostic from the same tree. After applying
-the vendored patches as above, run
+For the emulator and the unit, use the same private initrd. Build in
+a trusted checkout with the ARM64 target installed, no ambient Rust
+flag overrides and a new filename on a local filesystem. Run the
+packaging checks from the repository root. The last two commands
+each link the three programs and need a build bay.
 
 ```sh
-(
-    cd usr
-    cargo build --locked --offline --release -p board-owner
-    cargo build --locked --offline --release -p warden --example cm4-query
-)
+python3 -B tools/test-board-query-ramfs.py
+out=$(mktemp -d)
+python3 -B tools/board-query-ramfs.py "$out/query.cpio"
+python3 -B tools/board-query-ramfs.py --check "$out/query.cpio"
 ```
 
-The two artifacts are `board-owner` and `examples/cm4-query`. The latter
+The output is an uncompressed newc initrd. It contains one directory
+and three executable files, all mode 0555. The kernel supplies the
+device mounts. No disk image, keys, firmware, kernel or DTB go into
+this archive. Do not write it to a card as a disk image. In a guest,
+give the kernel the initrd separately and ensure its actual start and
+end reach the final device tree. The bare `pi4` case in
+`tools/board-boots.py` removes these properties.
+
+| In RAM | Built from | Responsibility |
+| --- | --- | --- |
+| `bin/joey` | `board-first` | PID 1 starts Warden once, reports its exit and stays without a login. |
+| `bin/warden` | `warden --example cm4-query` | Select the firmware diagnostic alone. |
+| `bin/board-owner` | `board-owner` | Ask the firmware and print the observations. |
+
+The packaging tool applies the normal vendor patches, uses the workspace
+linker settings and builds into a fresh private Cargo target directory.
+It reads only the named artifacts. AArch64 ELF headers and expected
+strings help detect accidental substitutions. They cannot authenticate
+code. Trust rests on the sources, build environment and the complete RAM
+image. The owner understands both modes. Only the diagnostic Warden
+selects its mode here. The output is checked for builder paths, exact
+bytes and member modes before publication without replacement.
+`--check` compares with a fresh build using the same sources and
+toolchain. The printed SHA-256 identifies the bytes for later comparison.
+
+The first program grants Warden only `HW_CREATE`, with the inherited
+ability to narrow the child grant. Its three streams point to
+`/dev/null`. Output uses the direct console syscall. PID 1 checks that
+specific child at 100 ms intervals with a nominal 90-second limit.
+The exit code is the verdict. A timeout or lost child is inconclusive,
+and the child may still run. Do not start another trial in this boot.
+There is no readiness line to PID 1 in this profile.
+
+The diagnostic Warden
 starts only `/bin/board-owner` with `ask-only`, null input and no fourth
 descriptor. It does not resolve or grant a slot. Allow 10 seconds for
 `READY\n`, then 75 seconds for a clean exit. The owner prints the first
@@ -417,6 +452,19 @@ after the fact and cannot prove stability between samples.
 
 ## Verification and remaining work
 
+* On 29 December the eight synthetic packaging tests passed. They
+  cover the build selection, member order, bytes, modes, substituted
+  programs, stale extras, missing or linked artifacts, builder-path
+  failure and refusing replacement. In an initial mutation run an
+  inverted machine check could make the negative test pass because a
+  different member failed first. The revised test checks a valid and
+  each invalid input per role in isolation. Nine temporary mutations
+  then failed their intended tests. Review of `board-first` at
+  `28eac950f` traced null descriptors, the capability mask, the
+  targeted wait and the inherited boot namespace. Two findings went
+  to Leda in Yap 1285. A failed clock can leave the poll running
+  indefinitely, and a timed-out child can still print after PID 1's
+  last line. Do not infer quiescence from that line.
 * On 29 December with the board owner at `407c18dfa`, 32 Warden
   tests passed on ARM64 Linux. All 42 planted faults compiled and
   failed the intended test. This includes 238 record and readiness
