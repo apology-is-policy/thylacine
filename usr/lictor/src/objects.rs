@@ -132,8 +132,7 @@ impl Objects {
         self.enter(owner, id, Kind::Context, false)?.payer = payer;
         Ok(())
     }
-    /// The program that a context is for.
-    pub fn context_payer(&self, ctx: u32) -> u64 {
+    fn context_payer(&self, ctx: u32) -> u64 {
         self.entries.iter().find(|o| o.id == ctx && o.kind == Kind::Context).map_or(0, |o| o.payer)
     }
     /// `reserve_in` for a blob that takes a place in the device's host-visible window. Its

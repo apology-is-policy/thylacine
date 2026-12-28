@@ -3025,14 +3025,14 @@ impl Gpu {
     /// regression is diagnosable from the boot log.
     fn hostmem_ring_probe(&mut self) {
         let len = PAGE_SIZE as u32;
-        let a = match self.mint_host3d_ring(HOSTMEM_PROBE_RES, HOSTMEM_PROBE_CTX_ID, len, 0, 0) {
+        let a = match self.mint_host3d_ring(HOSTMEM_PROBE_RES, HOSTMEM_PROBE_CTX_ID, len, 0) {
             Ok(r) => r,
             Err(_) => {
                 say!("tapestryd: gpu hostmem-ring mint A refused");
                 return;
             }
         };
-        let b = match self.mint_host3d_ring(HOSTMEM_PROBE_RES_2, HOSTMEM_PROBE_CTX_ID, len, 0, 0) {
+        let b = match self.mint_host3d_ring(HOSTMEM_PROBE_RES_2, HOSTMEM_PROBE_CTX_ID, len, 0) {
             Ok(r) => r,
             Err(_) => {
                 say!("tapestryd: gpu hostmem-ring mint B refused");
@@ -3056,7 +3056,7 @@ impl Gpu {
         self.drop_host3d_ring(b);
         // Re-mint: the allocator must hand back a FREED offset (A's or B's), not a
         // fresh bump past both -- proof the free-list reclaimed on teardown.
-        let reuse = match self.mint_host3d_ring(HOSTMEM_PROBE_RES, HOSTMEM_PROBE_CTX_ID, len, 0, 0) {
+        let reuse = match self.mint_host3d_ring(HOSTMEM_PROBE_RES, HOSTMEM_PROBE_CTX_ID, len, 0) {
             Ok(c) => {
                 let ok = c.offset == a_off || c.offset == b_off;
                 self.drop_host3d_ring(c);
@@ -3989,8 +3989,7 @@ impl Gpu {
     /// exactly what it acquired (offset -> resource -> subregion) so no half-minted
     /// ring is left behind. `res_id` is the caller's, unique among LIVE rings (an
     /// id may be reused once its ring is retired -- the probe's re-mint does).
-    /// Its place is `payer`'s, the program that the context is for (`extents`).
-    /// Fails TooManyResources when the region has no place for it, with nothing made, and
+    /// Fails TooManyResources when the region has no room for it, with nothing made, and
     /// Hardware without a hostmem region or when `len` page-rounds past a u32 (holotype F3 -- the engine carries its own
     /// size bound rather than inheriting the region size as an accidental guard).
     pub fn mint_host3d_ring(
@@ -3999,7 +3998,6 @@ impl Gpu {
         ctx_id: u32,
         len: u32,
         blob_id: u64,
-        payer: u64,
     ) -> Result<HostRing, Error> {
         // A stalled engine must not drive the reap below: it would tear down
         // parked rings it cannot finish.
@@ -4023,7 +4021,7 @@ impl Gpu {
         // and the region is still full.
         let off = loop {
             let reclaimed = self.reap_hostmem_parked();
-            match self.hostmem.as_mut().ok_or(Error::Hardware)?.alloc(size, payer) {
+            match self.hostmem.as_mut().ok_or(Error::Hardware)?.alloc(size) {
                 Some(o) => break o,
                 None if reclaimed > 0 => continue,
                 None => return Err(Error::TooManyResources),
@@ -4232,7 +4230,7 @@ impl Gpu {
     /// allocator -- only when the device had no hostmem region to allocate from).
     fn hostmem_free(&mut self, offset: u64, size: u64) {
         if self.hostmem.as_mut().is_some_and(|a| !a.free(offset, size)) {
-            say!("lictor: hostmem free of {:#x}+{:#x} rejected -- no place in the window", offset, size);
+            say!("lictor: hostmem free of {:#x}+{:#x} rejected -- free already, or outside the window", offset, size);
         }
     }
 

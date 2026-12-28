@@ -1987,12 +1987,11 @@ fn mem_destroy(conn: i64, ctx: u32, handle: u32) -> Result<(), i64> {
 }
 
 /// One program may take three quarters of the window, in all its contexts and with what it
-/// still maps of those that are gone, and none of the fourth, however little it holds. Nobody
-/// but the program can give such a mapping back, so it is told that there is no room (ENOMEM),
-/// and not to ask again. Beside a context that is on its way out it is told to ask again
-/// (EAGAIN). A context is there for as long as its last job runs, and the compositor's
-/// `warp-keep` holds one there with none. Another program has room meanwhile. Returns how long
-/// after that context the second's memory was to be had, in ms.
+/// still maps of those that are gone. Nobody but the program can give such a mapping back,
+/// so it is told that there is no room (ENOMEM), and not to ask again. Beside a context that is
+/// on its way out it is told to ask again (EAGAIN). A context is there for as long as its last
+/// job runs, and the compositor's `warp-keep` holds one there with none. Another program has room
+/// meanwhile. Returns how long after that context the second's memory was to be had, in ms.
 fn xproc_window_share() -> u64 {
     const PROMPT_MS: u64 = 1000;
     const WAIT_MS: u64 = 5000;
@@ -2020,34 +2019,16 @@ fn xproc_window_share() -> u64 {
         ms
     };
     // The device's own stall is EAGAIN too, and passes.
-    let refused = |rc: i64, mib: u64, what: &str| {
+    let refused = |rc: i64, what: &str| {
         let t = libthyla_rs::time::Instant::now();
         loop {
-            match mem_mint(second, b, 0, mib) {
+            match mem_mint(second, b, 0, 100) {
                 Err(got) if got == rc => break,
                 Err(-11) if (t.elapsed().as_millis() as u64) < PROMPT_MS => xproc_sleep_ms(20),
-                r => say(&format!("{} MiB beside {} answered {:?}, not {}", mib, what, r, rc)),
+                r => say(&format!("100 MiB beside {} answered {:?}, not {}", what, r, rc)),
             }
         }
     };
-
-    // Small places all over three quarters of the window, the long ones between them given
-    // back. The one long run that is left is in the fourth, and it is the others'.
-    for i in 0..3 {
-        if mem_mint(second, b, 1 + i, 60).is_err() || mem_mint(second, b, 4 + i, 2).is_err() {
-            say("a place within the share was refused");
-        }
-    }
-    if (1..4).any(|long| mem_destroy(second, b, long).is_err()) {
-        say("a destroy was refused");
-    }
-    refused(-12, 64, "places in three quarters");
-    if !other.mint(0, 60) {
-        say("a program with its places scattered left another no run of 60 MiB");
-    }
-    if !other.destroy(0) || (4..7).any(|small| mem_destroy(second, b, small).is_err()) {
-        say("a destroy was refused");
-    }
 
     // A mapping that outlives its context.
     let a = ctx_on(first);
@@ -2062,11 +2043,11 @@ fn xproc_window_share() -> u64 {
     if !write_ctl(first, &format!("ctx/{}/ctl", a), "destroy") {
         say("the first context's destroy was refused");
     }
-    refused(-12, 100, "what the program still maps");
+    refused(-12, "what the program still maps");
     if mem_mint(second, b, 1, 64).is_err() {
         say("control: 64 MiB beside those 100 are within the share");
     }
-    if !other.mint(0, 60) {
+    if !other.mint(0, 64) {
         say("another program was refused beside one that has its share");
     }
     if !other.destroy(0) || mem_destroy(second, b, 1).is_err() {
@@ -2086,7 +2067,7 @@ fn xproc_window_share() -> u64 {
     if !write_ctl(first, &format!("ctx/{}/ctl", a), "destroy") {
         say("the kept context's destroy was refused");
     }
-    refused(-11, 100, "a context on its way out");
+    refused(-11, "a context on its way out");
     if mem_mint(second, b, 1, 1).is_err() {
         say("control: nothing at all is made beside a context on its way out");
     }

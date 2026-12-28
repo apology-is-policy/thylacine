@@ -498,8 +498,7 @@ because the image cache lives in the kernel. F2 needs the SAME check tapestryd-s
 - **I-37 / I-45**: an offset is never re-handed while a client maps its GPA, so no
   cross-context aliasing; the ring stays bounded to the ctx owner.
 - **I-32**: one program has at most three quarters of the region
-  (`limits::window_share`), in all its contexts and as three quarters that it may be
-  in at all (`extents.rs`, S29-711), and a parked extent counts until it is
+  (`limits::window_share`), in all its contexts, and a parked extent counts until it is
   reclaimed, though its context is gone (`Objects::window_room`, 2026-12-28, S29-702).
   Until then lictor charged the context alone, so an extent parked past its context's end
   was on nobody. What bounded that was the kernel's 128 MiB of others' memory for each
