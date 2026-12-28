@@ -92,12 +92,13 @@ _real_start:
     and     x1, x1, #3
     mov     x20, #0
     cmp     x1, #1
-    b.eq    .Lel1_main
+    b.eq    _el1_main
     cmp     x1, #2
     b.ne    _torpor                       // EL3 or EL0 — silent halt
     mov     x20, #1                       // for the banner, once the BSS is there
     bl      drop_to_el1
-    b       .Lel1_main
+    b       _el1_main
+.size _real_start, . - _real_start
 
 // A stop that no console can tell of: too early for any. The reason stays in x3 and in
 // _boot_stop, for a debugger or for whoever reads the memory afterwards.
@@ -202,7 +203,8 @@ drop_to_el1:
 // EL1 main path. Entered either directly (x20=0) or after EL2 drop (x20=1).
 // x0 holds the DTB physical address.
 // ---------------------------------------------------------------------------
-.Lel1_main:
+.type _el1_main, %function
+_el1_main:
     // 1.5. Capture boot-start counter for the boot-time banner (P1-I).
     //     CNTPCT_EL0 ticks at the architectural counter frequency
     //     (CNTFRQ_EL0; ~62.5 MHz on QEMU virt, varies elsewhere).
@@ -491,7 +493,7 @@ drop_to_el1:
     b       _torpor
 
 .size _start, . - _start
-.size _real_start, . - _real_start
+.size _el1_main, . - _el1_main
 
 // ---------------------------------------------------------------------------
 // _torpor — clean halt loop. WFI until an external event.

@@ -253,6 +253,18 @@ _Static_assert((PTE_KERN_TEXT & PTE_GP) != 0,
 // Build the page tables (TTBR0 identity + TTBR1 kernel high-half).
 // ---------------------------------------------------------------------------
 
+#ifdef THYLACINE_FAULT_TEST_extinction_mmu_off
+// A W+X leaf encoded with stage 1 still off: its extinction must reach the wire through
+// extinction()'s MMU-off path (tools/test-fault.sh). Nothing returns from it, so the call is
+// the last instruction here and its return address the next function's first: the dump has
+// to name the call.
+static __attribute__((noinline)) _Noreturn void provoke_wxe_mmu_off(void) {
+    volatile u64 pte = make_page_pte_l3(0, PTE_KERN_RW & ~PTE_PXN);
+    (void)pte;
+    __builtin_unreachable();
+}
+#endif
+
 // Every descriptor written here goes past the cache, and what the CPU may hold of these
 // lines in it is thrown away before the first walk (start.S).
 void mmu_build_first(u64 slide, paddr_t tree, u64 tree_size) {
@@ -260,12 +272,7 @@ void mmu_build_first(u64 slide, paddr_t tree, u64 tree_size) {
     fault_test_unaligned_load();
 #endif
 #ifdef THYLACINE_FAULT_TEST_extinction_mmu_off
-    // A W+X leaf encoded with stage 1 still off: its extinction must reach the
-    // wire through extinction()'s MMU-off path (tools/test-fault.sh).
-    {
-        volatile u64 pte = make_page_pte_l3(0, PTE_KERN_RW & ~PTE_PXN);
-        (void)pte;
-    }
+    provoke_wxe_mmu_off();
 #endif
     // PA of kernel start. In PIC mode this is PC-relative — gives the
     // runtime load PA when called pre-MMU-on with PC = load PA.
@@ -709,6 +716,21 @@ static void *scratch_map(u32 which, paddr_t page_pa) {
     isb();
     return (void *)(uintptr_t)(VMALLOC_BASE + ((u64)(g_scratch_idx + which) << PAGE_SHIFT));
 }
+
+#ifdef KERNEL_TESTS
+// Each page filled through the same scratch page, one right behind the other: word j of it
+// is its own address and j. Where the scratch page was, for a look at it afterwards.
+const void *mmu_scratch_fill_for_test(const paddr_t *pages, u32 n) {
+    const u64 *where = 0;
+    for (u32 i = 0; i < n; i++) {
+        u64 *const p = scratch_map(0, pages[i]);
+        for (u32 j = 0; j < ENTRIES_PER_TABLE; j++) p[j] = pages[i] + j;
+        where = p;
+    }
+    scratch_unmap(0);
+    return where;
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // The direct map, when the board's map of memory is there (directmap.h).

@@ -65,7 +65,7 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**827 owned · 41 unowned · 868 files (95% owned) · ~13823 unswept lines.**
+**833 owned · 35 unowned · 868 files (95% owned) · ~13517 unswept lines.**
 
 Excluded as harness and counted here rather than dropped: **108 files, ~56190 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
@@ -76,12 +76,12 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56190 li
 | usr/ports | 19 | 5 | 1864 |
 | kernel | 214 | 10 | 1243 |
 | usr/gl-sdl-prove | 0 | 1 | 333 |
-| arch | 46 | 6 | 306 |
 | usr/libthyla-rs | 39 | 1 | 196 |
 | usr/corvus | 9 | 1 | 134 |
 | usr/lib | 139 | 1 | 72 |
 | usr/bus-probe-child | 0 | 1 | 63 |
 | usr/tapestryd | 20 | 1 | 2 |
+| arch | 52 | 0 | 0 |
 | mm | 12 | 0 | 0 |
 | usr/aurora | 5 | 0 | 0 |
 | usr/coreutils | 69 | 0 | 0 |
@@ -154,7 +154,6 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56190 li
 | usr/pouch-hello/pouch-hello-mallocng-torture.c | 126 |
 | kernel/include/thylacine/9p_transport_mq.h | 105 |
 | kernel/include/thylacine/9p_transport_loopback.h | 102 |
-| arch/arm64/early.c | 94 |
 | usr/pouch-hello/pouch-hello-exitgroup.c | 91 |
 | kernel/include/thylacine/9p_spoor_transport.h | 87 |
 | usr/pouch-hello/pouch-hello-getrandom.c | 79 |
@@ -165,16 +164,11 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56190 li
 | usr/pouch-hello/pouch-hello-printf.c | 64 |
 | kernel/include/thylacine/cpio.h | 63 |
 | usr/bus-probe-child/src/main.rs | 63 |
-| arch/arm64/firstmap.c | 62 |
 | usr/pouch-hello/pouch-hello-env.c | 57 |
 | usr/pouch-hello/pouch-hello-argv.c | 51 |
-| arch/arm64/console_tree.c | 47 |
 | usr/ports/vkquake/thy_vkloader.c | 47 |
 | usr/pouch-hello/pouch-hello-stdio.c | 42 |
 | usr/pouch-hello/pouch-hello-fault.c | 40 |
-| arch/arm64/firstmap.h | 37 |
-| arch/arm64/console_tree.h | 34 |
-| arch/arm64/early.h | 32 |
 | kernel/include/thylacine/types.h | 30 |
 | usr/tapestryd/src/skein.rs | 2 |
 <!-- generated:end -->

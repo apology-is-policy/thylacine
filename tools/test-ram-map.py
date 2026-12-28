@@ -73,6 +73,12 @@ FAULTS: dict[str, tuple[str, ...]] = {
     "covers_nothing": ("if (size == 0 || wraps(start, size) || start + size > m->top) return false;", "if (wraps(start, size) || start + size > m->top) return false;"),
     "covers_above": (" || start + size > m->top) return false;", ") return false;"),
     "covers_a_part": ("start >= m->banks.r[i].start && start + size <= m->banks.r[i].end", "start >= m->banks.r[i].start && start < m->banks.r[i].end"),
+    "frames_from_zero": ("        if (i == 0) span->start = m->banks.r[i].start;\n", ""),
+    "frames_to_the_banks_end": ("span->end = lower(m->banks.r[i].end, m->top);", "span->end = m->banks.r[i].end;"),
+    "frames_for_banks_above": ("i < m->banks.n && m->banks.r[i].start < m->top; i++) {\n        if (i == 0)", "i < m->banks.n; i++) {\n        if (i == 0)"),
+    "frames_rounded_in": ("page_up((span->end - span->start) / PAGE_SIZE * each)", "page_down((span->end - span->start) / PAGE_SIZE * each)"),
+    "frames_not_held": ("return ram_hold(m, at->start, bytes, false);", "return true;"),
+    "frames_with_no_map": ("return ram_hold(m, at->start, bytes, false);", "return ram_hold(m, at->start, bytes, true);"),
     "nomap_is_mapped": ("return ram_covers(m, pa, 1) && !ram_meets_nomap(m, pa, 1);", "return ram_covers(m, pa, 1);"),
 }
 

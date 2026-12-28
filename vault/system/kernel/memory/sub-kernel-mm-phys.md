@@ -79,8 +79,8 @@ table lists it as a trigger surface in its own right.
   `alloc_user_pages`.
 - `kpage_alloc`/`kpage_free` — single-page convenience returning a
   **direct-map KVA** (P3-Bb; `pa_to_kva`/`kva_to_pa` round-trip).
-- `phys_discover()` — make the map of the board's memory, or end the boot with
-  what is wrong with it (Mechanism).
+- `phys_discover(boot, &fault)` — make the map of the board's memory, or say what is wrong with
+  it (Mechanism). `boot` has what the loader placed; the caller ends the boot.
 - `phys_init()` — have the direct map built, lay out the frames, give every
   free run to the buddy, init magazines. Nothing writes a direct-map leaf
   after that ([[sub-kernel-mmu]]).
@@ -119,10 +119,10 @@ runs with the other.
 
 The file knows no device tree and no register. `tools/test-ram-map.py` holds it against
 one flag for each of 96 pages, over 120,000 random maps at address 0, at 1 GiB and at the
-last address there is; 51 planted faults, all seen.
+last address there is, and asks it for the frames' place; 57 planted faults, all seen.
 
-**From the tree to the map** (`mm/ramtree.c`). `phys_discover` runs once, right before the
-banner's line on memory. In go the banks (one whose node is not on is held and never
+**From the tree to the map** (`mm/ramtree.c`). `phys_discover` runs once, with the MMU still off
+([[sub-kernel-boot-entry]]). In go the banks (one whose node is not on is held and never
 mapped), the limits, and what firmware keeps: the
 header's table, every `/reserved-memory` with a place, and the page of each word that
 releases a CPU, a disabled one's too, for it waits there. No such word lies on a byte of
@@ -132,13 +132,16 @@ of the memory in use, on nothing that may not be mapped, and not on each other; 
 kernel not on anything that firmware keeps either. Firmware may name the tree in its own
 table. Last come our own holds: page 0 where it is RAM, the kernel from the start of its
 2 MiB on, the tree, the file system. Whatever contradicts itself ends the boot with a
-line that has the name, the reason and the range. A request for room (`size` without
+line that has the name, the reason and the range. `known` in the fault says whether the banks and
+all that firmware keeps were on the map by then; only then can the console be looked for against
+it, and the image, the tree and the file system are held for that question first. A request for room (`size` without
 `reg`) is no place and is passed over.
 
-`tools/test-board-ram.py` takes 42 boards from their trees to the pages given out, with
+`tools/test-board-ram.py` takes 64 boards from their trees to the pages given out, with
 the real reader, map and buddy: the uConsole's and QEMU's layouts written down by hand,
 and what is said when something lies over something. Every page comes from the buddy once
-and is a free one, and no merged block lies over a hole. 36 planted faults, all seen.
+and is a free one, and no merged block lies over a hole. It asks each board for its console as well
+([[sub-kernel-uart]]). 53 planted faults, all seen.
 
 **The frames** lie in the lowest free run that has room for them (`ram_place_frames`), one
 for each page from the first bank to the last page in use. Those of a hole or of a held

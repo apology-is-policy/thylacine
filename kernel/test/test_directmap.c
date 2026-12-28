@@ -1,6 +1,6 @@
 // P3-Bb: kernel direct map + vmalloc tests.
 //
-// Three smoke tests:
+// Among them:
 //
 //   directmap.kva_round_trip
 //     Verify pa_to_kva ↔ kva_to_pa is a bijection over physical memory
@@ -28,6 +28,10 @@
 //   against actual MMIO. Real MMIO is mapped from gic.c and uart.c at
 //   driver-init time; that path is not exercised here because we don't
 //   want to remap PL011 mid-test.
+//
+//   directmap.scratch_page_changes_hands
+//     The page through which the direct map's tables were written before it was there:
+//     two frames written through it, one right behind the other, each have their own.
 
 #include "test.h"
 
@@ -219,4 +223,27 @@ void test_directmap_image_is_alike_in_both(void) {
     // and one for each overflow stack.
     TEST_EXPECT_EQ(holes, 1u + (DTB_MAX_CPUS - 1u) + 1u + DTB_MAX_CPUS, "a page of the image is missing, or a guard is there");
     TEST_EXPECT_EQ(there + holes, (unsigned)((behind - text) / PAGE_SIZE), "the image is longer than the kernel's window");
+}
+
+// The boot CPU writes the direct map's tables through one page of the vmalloc range that
+// leads to one frame after the other. A translation kept from the frame before would put
+// the next table over it.
+void test_directmap_scratch_page_changes_hands(void) {
+    enum { FRAMES = 3 };
+    u64 *kva[FRAMES];
+    paddr_t pa[FRAMES];
+    for (u32 i = 0; i < FRAMES; i++) {
+        kva[i] = kpage_alloc(KP_ZERO);
+        TEST_ASSERT(kva[i] != NULL, "kpage_alloc failed");
+        pa[i] = kva_to_pa(kva[i]);
+    }
+    const void *const scratch = mmu_scratch_fill_for_test(pa, FRAMES);
+    unsigned wrong = 0;
+    for (u32 i = 0; i < FRAMES; i++)
+        for (u32 j = 0; j < PAGE_SIZE / sizeof(u64); j++) wrong += kva[i][j] != pa[i] + j;
+    u64 par;
+    const bool left = translates(scratch, false, &par);
+    for (u32 i = 0; i < FRAMES; i++) kpage_free(kva[i]);
+    TEST_EXPECT_EQ(wrong, 0u, "a frame has not what was written to it through the scratch page");
+    TEST_ASSERT(!left, "the scratch page still leads somewhere");
 }

@@ -326,8 +326,8 @@ To be worked into sections 3, 4 and 6 with M1 and M4; each needs a test or a sta
 banner's `mem:` line, `phys_init` places the frames and feeds the buddy from the free runs. The claims of hardware
 ask `phys_range_touches_ram`, which knows holds and unused RAM now. The direct map is still the old one: a first
 bank below 1 GiB stops the boot (`DIRECTMAP_START` in `mm/phys.c`, to go with M4), and `test_directmap` sweeps from
-the first to the last page without asking for holes. Owed to the host test: `ram_place_frames` in
-`tools/host-tests/ram-map.c`, against the flags.
+the first to the last page without asking for holes. (All three went with M4: the stop, the sweep, and
+`ram_place_frames` against the flags.)
 
 **M4, first half, as built (2026-12-28).** `arch/arm64/directmap.c` works out the direct map's tables from the map of
 memory and `mmu_map_ram` (`mmu.c`) writes them, called by `phys_init` before the frames are laid out.
@@ -361,7 +361,8 @@ memory and `mmu_map_ram` (`mmu.c`) writes them, called by `phys_init` before the
    `mmu_program_this_cpu` does today. The boot CPU alone; the others never sweep (#214). Looked at in the disassembly
    of both kernels. A dirty line of somebody else in that range is the loader's fault, by the boot protocol.
 9. The scratch pages are Normal, writable, never executable, invalid when not in use, and belong to nobody else:
-   `mmu_map_ram` leaves both empty. Owed: a test that two tables written one after the other keep their contents.
+   `mmu_map_ram` leaves both empty. `directmap.scratch_page_changes_hands`: three frames written through one of them
+   one after the other each have their own contents, and it leads nowhere afterwards.
 10. Tests by name: a tiny tuple on a good page; a tuple that ends at its page's end, and one byte more; an alias that
     leads to a disabled node; a tuple on a page that a bank fills in part; a tree just below 1 GiB that is 2 MiB long.
 11. **What it costs is measured, not guessed** (Astra, 909): `CNTVCT_EL0` with an `isb` at each boundary, for the check
@@ -371,3 +372,19 @@ memory and `mmu_map_ram` (`mmu.c`) writes them, called by `phys_init` before the
     are bounded before a field is followed. On an A72 each core comes with `CPUECTLR_EL1.SMPEN` set, which its manual
     wants before any maintenance of caches or TLB; the Raspberry Pi's stub sets it at EL3 (Astra, 914). We do not write
     it: the register is the implementation's own, and means something else, or nothing, on another CPU.
+
+**As built (2026-12-28).** `arch/arm64/early.c` does the C part, `firstmap.c` the low map, `console_tree.c` the lookup of
+the console, `start.S` the checks before the first line of C, the drop from EL2 and the sweep. What came out otherwise
+than planned, or was found on the way:
+
+- The load address is asked for before the exception level, and the tree against the image before the BSS is cleared.
+  Both leave a number in `_boot_stop`, for no console can be known then.
+- A refused board says why on its console only when all banks and all that firmware keeps were on the map by then
+  (`ram_fault.known`). What was loaded is held first, so a console that a tree puts over the image is refused too.
+- Output without a console is `struct uart_kept` (`uart.h`): a mark, the size, the count of bytes, 16 KiB. It is used only
+  while there is no console, and printed when one is found. Astra's reader is `tools/read-thylog.py`; a change of the
+  layout or of the `early:` line's form changes the mark.
+- The drop from EL2 gives a value to every EL2 register that has a say at EL1, and asks the ID registers first for those
+  of an optional feature. QEMU's own EL2 (`THYLACINE_EL2=1`) enters there with four CPUs, on `max` and on `cortex-a72`.
+- `tools/board-boots.py` boots 19 boards that QEMU's own is not, each with a changed tree and its own `x0` and `pc`.
+- Times on an emulator, which say nothing of a board: 5 to 13 ms before the MMU, most of it the map of memory.

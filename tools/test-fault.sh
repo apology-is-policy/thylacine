@@ -59,14 +59,13 @@
 #                     stage 1 still off: the banner must come from extinction's
 #                     MMU-off path, which takes no exclusive →
 #                     "EXTINCTION: PTE violates W^X at install (kernel page)"
-#                     with "console-claim: skipped with the MMU off", a
-#                     symbolized "  extinction+0x" frame and a
-#                     "  mmu_build_first+0x" frame present and no
-#                     "console-ring:" line. Until 2026-12-28 the frame was
-#                     mmu_enable's, whose last instruction was that call, so
-#                     it also showed that a return address is named at its
-#                     call; this one's call need not be last. An exclusive
-#                     left on that path is seen only where one to Device
+#                     with "console-claim: skipped with the MMU off",
+#                     symbolized "  extinction+0x" and
+#                     "  provoke_wxe_mmu_off+0x" frames present and no
+#                     "console-ring:" line. The provoker's last instruction
+#                     is that call, so its frame also shows that a return
+#                     address is named at its call. An exclusive left on
+#                     that path is seen only where one to Device
 #                     memory never completes: measured under HVF on Apple
 #                     silicon and KVM on thyla-pi's A72 (zero bytes); TCG
 #                     completes it and passes.
@@ -169,7 +168,7 @@ require_for() {
         # the MMU every code address is a PA, which only the dump's PA rebase
         # turns into a name.
         extinction_mmu_off) printf '%s\n' "console-claim: skipped with the MMU off" \
-                                           "  extinction+0x" "  mmu_build_first+0x" ;;
+                                           "  extinction+0x" "  provoke_wxe_mmu_off+0x" ;;
         # The same report, and the faulting PC named: a live frame's ELR taken
         # before the MMU is a PA, which only the dump's rebase turns into one.
         vbar_pre_reloc|vbar_pre_mmu)

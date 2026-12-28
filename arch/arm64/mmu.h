@@ -523,6 +523,7 @@ u64 mmu_kernel_tlbi_operand_for_test(u64 va);
 u64 mmu_kstack_changes_for_test(void);   // maps + unmaps
 u32 mmu_kstack_tables_for_test(void);    // L3 tables made so far
 u64 mmu_translate_for_test(const void *kva, bool write);   // PAR_EL1; bit 0 is the fault
+const void *mmu_scratch_fill_for_test(const paddr_t *pages, u32 n);
 bool mmu_kva_readable_for_test(const void *kva);
 #endif // KERNEL_TESTS
 

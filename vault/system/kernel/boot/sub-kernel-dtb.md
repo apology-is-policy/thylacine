@@ -105,6 +105,12 @@ disabled CPUs too. `dtb_chosen_initrd` gives the place of the initial file syste
 addresses of one or two cells, both in one `/chosen` and once, or `BAD`; half a pair is not
 "no file system". [[sub-kernel-mm-phys]] makes the map of memory from all of this.
 
+**The console that firmware names.** `dtb_stdout` follows `/chosen/stdout-path` to its node: a path, or
+the name of an alias, up to the colon. A step of the path without its unit address fits the only
+child that has the name before its `@`, and none when there are two. A property that is there
+twice, or is no string, is `BAD` and not "none named": the caller would go on to another console
+([[sub-kernel-uart]]).
+
 **What a walk costs.** The map of memory is made with the MMU off, where every word is an
 access to the memory itself. A lookup by number starts at the front each time, and the first
 form of these readers did so: a vendor's tree of 2,547 tokens was gone over some fifteen times

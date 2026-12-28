@@ -1152,6 +1152,7 @@ void test_directmap_alloc_through_directmap(void);
 void test_directmap_vmalloc_mmio_smoke(void);
 void test_directmap_is_the_map(void);
 void test_directmap_image_is_alike_in_both(void);
+void test_directmap_scratch_page_changes_hands(void);
 void test_elf_parse_minimal_ok(void);
 void test_elf_parse_multi_segment_ok(void);
 void test_elf_header_rejection(void);

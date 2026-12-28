@@ -70,13 +70,13 @@ ENDS = ["extinction", "extinction_with_addr", "__stack_chk_fail"]
 
 # Assembly that calls through a register, and what stands for it here.
 ASM = {
-    "_real_start": "the boot CPU's jump to C, on the boot stack",
+    "_el1_main": "the boot CPU's jump to C, on the boot stack",
     "secondary_entry": "a secondary CPU's jump to C, on its boot stack",
     "thread_trampoline": "a kernel thread's entry: THREADS",
 }
 # Assembly that sets sp from a register.
 SP = {
-    "_start", "_real_start", "secondary_entry", "secondary_entry_el1", "cpu_switch_context",
+    "_start", "_el1_main", "secondary_entry", "secondary_entry_el1", "cpu_switch_context",
     "el1h_sync", "el1h_sync_overflow", "userland_enter", "userland_enter_held",
 }
 

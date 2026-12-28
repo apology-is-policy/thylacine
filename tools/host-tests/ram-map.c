@@ -21,7 +21,7 @@
 
 static u64 seed, state, base;
 static bool ram[PAGES], bank[PAGES], held[PAGES], nomap[PAGES], used[PAGES], some[PAGES];
-static u64 full, wrapped, by_reach, by_span, by_sum, found, not_found, covered, touched;
+static u64 full, wrapped, by_reach, by_span, by_sum, found, not_found, covered, touched, placed, no_place;
 
 static u64 any(u64 below) {         // splitmix64
     u64 z = (state += 0x9e3779b97f4a7c15ull);
@@ -173,6 +173,28 @@ static void ask(const struct ram_map *m) {
     touched += any_ram || any_held;
 }
 
+// Where one record for each page from the first bank's start to the last one's end goes.
+// It changes the map, so it is the last question of a round.
+static void frames(struct ram_map *m) {
+    const u64 each = 1 + any(700);
+    u32 first = 0, behind = PAGES;
+    while (first < PAGES && !used[first]) first++;
+    while (behind > first && !used[behind - 1]) behind--;
+    const u32 need = (u32)(((behind - first) * each + PAGE_SIZE - 1) / PAGE_SIZE);
+    u32 p = 0, good = 0;
+    for (; need != 0 && good < need && p < PAGES; p++) good = used[p] && !held[p] ? good + 1 : 0;
+    bool there = need != 0 && good == need;
+    for (u32 k = p - need; there && k < p; k++) held[k] = true;
+    there = there && runs(held) <= RAM_RANGES_MAX;
+    struct ram_range span, got;
+    if (ram_place_frames(m, each, &span, &got) != there) differ("frames of %llu bytes %s", (unsigned long long)each, there ? "find no place" : "find one");
+    if (first < PAGES && (span.start != at(first) || span.end != at(behind))) differ("frames for %llx to %llx", (unsigned long long)span.start, (unsigned long long)span.end);
+    if (there && (got.start != at(p - need) || got.end != at(p))) differ("frames at %llx to %llx, not %llx", (unsigned long long)got.start, (unsigned long long)got.end, (unsigned long long)at(p - need));
+    if (there) same_list("held with the frames", &m->held, held), same_list("nomap with the frames", &m->nomap, nomap);
+    placed += there;
+    no_place += !there;
+}
+
 int main(int argc, char **argv) {
     const u64 rounds = strtoull(argv[1], NULL, 0), first = strtoull(argv[argc - 1], NULL, 0);
     static struct ram_map m;
@@ -198,9 +220,10 @@ int main(int argc, char **argv) {
         if (ram_is_mapped(&m, at(PAGES)) || (base != 0 && ram_is_mapped(&m, base - 1))) differ("is_mapped outside");
         for (u32 k = 0; k < 4; k++) find(&m), ask(&m);
         if (!ram_touches(&m, LAST - PAGE_SIZE, 3 * PAGE_SIZE) || ram_covers(&m, LAST - PAGE_SIZE, 3 * PAGE_SIZE)) differ("a range that wraps");
+        frames(&m);
     }
-    printf("full %llu wrapped %llu by_reach %llu by_span %llu by_sum %llu found %llu not_found %llu covered %llu touched %llu\n",
+    printf("full %llu wrapped %llu by_reach %llu by_span %llu by_sum %llu found %llu not_found %llu covered %llu touched %llu placed %llu no_place %llu\n",
            (unsigned long long)full, (unsigned long long)wrapped, (unsigned long long)by_reach, (unsigned long long)by_span,
-           (unsigned long long)by_sum, (unsigned long long)found, (unsigned long long)not_found, (unsigned long long)covered, (unsigned long long)touched);
+           (unsigned long long)by_sum, (unsigned long long)found, (unsigned long long)not_found, (unsigned long long)covered, (unsigned long long)touched, (unsigned long long)placed, (unsigned long long)no_place);
     return 0;
 }
