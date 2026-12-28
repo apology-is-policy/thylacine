@@ -133,7 +133,8 @@ def boards() -> dict[str, tuple[bytes, str]]:
         "alias-twice": (blob(cm4, ('serial0 = "/soc/serial@7e215040";', 'serial0 = "/memory"; serial0 = "/memory";')), "stdout bad"),
         "alias-of-an-alias": (blob(cm4, ('serial0 = "/soc/serial@7e215040";', 'serial0 = "serial1";')), "stdout bad"),
         "alias-with-a-speed": (blob(cm4, ('serial0 = "/soc/serial@7e215040";', 'serial0 = "/memory:9600";')), "stdout bad"),
-        "alias-of-no-string": (blob(cm4, ('serial0 = "/soc/serial@7e215040";', "serial0 = [2f 6d 65 6d 6f 72 79];")), "stdout bad"),
+        "alias-of-no-string": (blob(cm4, ('serial0 = "/soc/serial@7e215040";', f"serial0 = [{b'/memory/'.hex()}];")), "stdout bad"),
+        "alias-of-no-path": (blob(cm4, ('serial0 = "/soc/serial@7e215040";', 'serial0 = "?memory";')), "stdout bad"),
         # gpu_mem=128 instead of 76: the low bank ends where firmware says.
         "uconsole-cm4-gpu128": (blob(cm4, ("0x3b400000>,", "0x38000000>,")), "bank 0+38000000\nbank 40000000+bc000000"),
         "uconsole-cm4-empty-bank": (blob(cm4, ("reg = <0x0 0x00000000 0x3b400000>,", "reg = <0 0 0>, <0x0 0x00000000 0x3b400000>,")),
@@ -742,7 +743,7 @@ FAULTS: dict[str, tuple[str, ...]] = {
                            "*node = (u32)((const uint8_t *)name - dtb_struct_base()) - 4u;", "*node = (u32)(was - dtb_struct_base());"),
     # The console.
     "stdout_twice": ("        if (here < 0 || (here && found)) return -1;", "        if (here < 0) return -1;\n        if (here && found) return 1;"),
-    "stdout_twice_in_one": ("        if (here < 0 || (here && found)) return -1;", "        if (here && found) return -1;"),
+    "stdout_twice_in_one": ("        if (here < 0 || (here && found)) return -1;", "        if (here < 0) continue;\n        if (here && found) return -1;"),
     "stdout_unended": ("if (named < 0 || !one_string(p, len)) return DTB_REG_BAD;", "if (named < 0 || len == 0) return DTB_REG_BAD;"),
     "alias_unended": ("n, &p, &len) != 1 || !one_string(p, len)) return", "n, &p, &len) != 1 || len == 0) return"),
     "options_are_the_name": ("while (n < len - 1 && p[n] != ':') n++;", "n = len - 1;"),
