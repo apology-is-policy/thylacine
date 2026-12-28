@@ -3275,8 +3275,11 @@ below. The answers are the same: `E_AGAIN` while something that the program gave
 its way out, which the client asks again for by the clock, for 35 seconds at most, and else out
 of memory. What the program itself still maps is not on its way out, since nobody else can let
 go of it. A context of the program's that waits for its last job is, and the compositor says so,
-because Lictor hears of it only then. The share is of the window's bytes. A program that has its
-blobs lie scattered can still leave the others no long run (S29-711, open).
+because Lictor hears of it only then. The share is of the window's quarters and not only of its
+bytes, for a program that had its blobs lie scattered could leave the others no long run (S29-711):
+its places touch three of the four at most, and the fourth has nothing of it (`extents.rs`). A
+program goes on in the quarters it is in and opens as few others as it can, from the low end, so that the
+small places of many lie together there; for a long place it opens the emptiest.
 Command rings count with the memory, so a program that fills its context's budget of 192 MiB
 is refused by as much earlier as its rings take, a megabyte at most each.
 A process that a program starts pays for itself, so several together can fill the window.

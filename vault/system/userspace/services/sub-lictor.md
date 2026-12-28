@@ -116,7 +116,8 @@ pass's stand-down and the barrier that keeps a context that renders without paus
 holding it off. While a program still maps the object it is parked, and owed when that
 program lets go (`ParkedRing::clear`). `warp-prove ring-xproc` witnesses
 the debt paid, and paid beside such a context, on a Venus host. The window its offsets come
-from is `extents.rs`, first fit over free extents that join when freed.
+from is `extents.rs`: free extents that join when freed, and the live ones, each with the
+program that pays for it (below).
 
 When the gap begins, every chain still parked is released unpublished
 (`Gpu::release_parked_chains`). All are the dead compositor's, or an earlier one's. The
@@ -860,7 +861,13 @@ any context and under any compositor, and refuses past `limits::window_share`, t
 the window, with the same `Room`. A parked ring that the program still maps is no reason to wait
 (S29-708): nobody else can let go of it, and Mesa's client would ask for 35 seconds in the thread
 that has to unmap it. One that only lictor maps is (`ParkedRing::let_go`), and the request reaps it.
-The share is of bytes, so blobs that lie scattered can still leave the others no long run (S29-711).
+The share is of the window's quarters too, since blobs that lie scattered could leave the others no
+long run with fewer bytes (S29-711). `Extents::place` keeps a program's places in `limits::WINDOW_QUARTERS` = 3
+of the four: the lowest place in the quarters it is in already, or else in as few new ones as will do. So a quarter
+has nothing of any one program, and the small places of many lie together at the low end; a place that opens several
+quarters takes the emptiest, where the program's next ones have to fit too. What others hold in a
+program's quarters is not there for it, and a program that has come to be in three waits for a place of its own though
+the fourth is free. Two programs together can take the window, as they can its bytes.
 A program within its share for which the window has no extent, because others have the rest, is told
 the same two things (S29-715): `Later` while a place that it gave back itself is on its way
 (`Objects::window_owed`), and else `TooManyResources`, with nothing made. It was `Hardware`, which

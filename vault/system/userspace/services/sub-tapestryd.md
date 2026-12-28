@@ -1425,7 +1425,9 @@ which the BUSY, APART and LIFT arms and `ring-xproc`'s second owed retire use. T
 `warp-keep on|off` has the caller's own context stay on its way out once it is told to go, with no work of its under way,
 until `off` or the connection's end (`Comp::wctx_kept`; one in the whole system, and `on` needs a live context): `warp-hold`
 cannot, because a retire ends the hold first. `ring-xproc` asks beside such a context for more than its program's share of
-the window (S29-717). The test-mode bo ctl verb `stall-repay` aims one stall shot at
+the window (S29-717). Before that it keeps small places in three quarters of the window with long ones between them given back: a long
+one is refused to it, for the only run left is in the fourth quarter, and granted there to another program (S29-711; the rule is
+[[sub-lictor]]'s). The test-mode bo ctl verb `stall-repay` aims one stall shot at
 the broker's next repeat of that BO's free, should it be owed (the broker bounds
 the shots, twelve a boot, each gone in two seconds), which the YIELD, APART and
 LIFT arms use. The test-mode `warp-stall-create`, `warp-stall-destroy`,

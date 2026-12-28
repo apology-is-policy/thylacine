@@ -7,13 +7,13 @@ pub const COMPOSITOR_CTX: u32 = 0x100;
 /// may hold, in bytes. The compositor charges a client by it; the broker takes
 /// no single host object larger.
 pub const CTX_HOSTMEM_MAX: u64 = 192 * 1024 * 1024;
-/// How much of the device's host-visible window one program may take, in all its contexts
-/// and with what it still maps of those that are gone: three quarters, so that a quarter of
-/// the bytes is there for the others whatever it does. Not in one run: a program that has its
-/// blobs lie scattered can leave the others no long one. Its command rings count too, so a
-/// program that fills one context's `CTX_HOSTMEM_MAX` is refused by as much earlier as its
-/// rings take.
-pub const fn window_share(window: u64) -> u64 { window / 4 * 3 }
+/// How many quarters of the device's host-visible window the places of one program may
+/// touch, in all its contexts and with what it still maps of those that are gone. So a
+/// quarter is there for the others in one run, whatever it does (`extents`).
+pub const WINDOW_QUARTERS: u32 = 3;
+/// The same in bytes. Its command rings count too, so a program that fills one context's
+/// `CTX_HOSTMEM_MAX` is refused by as much earlier as its rings take.
+pub const fn window_share(window: u64) -> u64 { window / 4 * WINDOW_QUARTERS as u64 }
 const _: () = assert!(window_share(256 * 1024 * 1024) == CTX_HOSTMEM_MAX);
 /// The most host objects one rendering context may name at once: 256 of device
 /// memory, 64 rings, 16 images (the compositor asserts the sum).
