@@ -23,6 +23,22 @@ needed the operator.
 
 ---
 
+## 2026-12-28 -- aux: an hour with the Mac app, and the key that logs a person out
+
+The alpha's exit is a sentence: a stranger installs it and uses Halcyon for an hour. This run took it apart and did what a machine can do of it.
+
+**The key.** Shift-Command-Q closes a tile in Halcyon and logs a person out of macOS. No view of an app hears of it, but the application object does, one step before macOS acts, and what stays there goes no further. That was measured where nobody can be logged out, on GitHub's machines, with a control that brings the question up.
+
+**The hour.** Its first run was red for the app's memory, and the fault was in the test: the Mac's display had been off for half of it. The same run hid one answer of 4.3 s, which nothing looked at. Both are rules of the test now. No hour has been green yet, and the 4.3 s have no cause.
+
+**What the review saw that the tests did not.** Held for a second the same key closed every tile and ended the session, for QEMU's keyboard calls each repeat a press. The cure went into the guest, where it helps every display, and there one floor lower than planned: the trusted screen had the same fault.
+
+**A test that was green for the wrong reason.** The leg for the Command keys had passed on this Mac only while its display was off. With the display on macOS has a key window, and AppKit gives a key event to that window whichever one the event names. Sixteen planted faults had been "red" under a control that was red itself, and counted for nothing. The leg asks the app now which window has the keys, and the faults were run again.
+
+**A wrong word of mine.** I told the operator that a run on GitHub had passed on both macOS versions, and one of its two jobs had been cancelled before it began. The run that counts passed on both, 2026-12-28, each with a control that is red.
+
+**Not known.** Other Macs than this M2, a Mac that sleeps, macOS's own questions: they need a person, and alpha/WALK.md has the list.
+
 ## 2026-12-27 -- main: a page's process gets the JIT by name
 
 The operator voted (238) that the browser asks for its pages: corvus gives the right to compile to one process, a child of the one that asks, by its number. Before, a process had to walk up to corvus itself, and a page's process that can name nothing cannot.

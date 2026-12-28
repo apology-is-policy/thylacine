@@ -115,12 +115,12 @@ Generated — do not edit between the markers (`quaestor render`).
 
 ## Recent changes
 
+- 2026-12-28 [[chg-2026-12-28-a-held-key-is-a-repeat]] — A press of a key that is down goes on as a repeat, so a held chord acts once
+- 2026-12-28 [[chg-2026-12-28-an-hour-with-the-mac-app]] — A key with Command is the guest's before it is macOS's, and a test uses the Mac app for an hour
 - 2026-12-27 [[chg-2026-12-27-a-copy-ends-the-clipboards-wait]] — What another Mac program copies ends the wait after a clipboard question that was given up
 - 2026-12-27 [[chg-2026-12-27-an-update-of-a-persons-system]] — A newer Mac app brings its system into the person's, and there is a way back
 - 2026-12-27 [[chg-2026-12-27-every-version-leaves-a-disk-behind]] — Every version for people leaves a used disk behind, and later builds start on it
 - 2026-12-27 [[chg-2026-12-27-the-clipboard-has-processes-of-its-own]] — The Mac app uses the clipboard in two processes apart from itself
 - 2026-12-27 [[chg-2026-12-27-the-kernels-line-keeps-its-room]] — The kernel's last line and its boot banner go through the console's ring, whole
 - 2026-12-26 [[chg-2026-12-26-a-disk-for-the-system]] — The system's files are on a read-only disk of their own, behind the person's in one tree
-- 2026-12-26 [[chg-2026-12-26-a-failing-test-spoils-no-other]] — The kernel suite's runner puts back what a failing test leaves
-- 2026-12-26 [[chg-2026-12-26-a-held-stop-is-not-slept-over]] — A ^Z that a program holds behind its mask stops it as soon as a wait lets the note in
 <!-- generated:end -->
