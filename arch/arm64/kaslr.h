@@ -16,7 +16,7 @@
 //
 // "kaslr_init" is the boot-time entry point. It returns the chosen
 // slide (= runtime_va_base - KASLR_LINK_VA) which the boot stub passes
-// to mmu_enable() for the TTBR1 mapping and uses to compute the high-
+// to early_tables() for the TTBR1 mapping and uses to compute the high-
 // VA branch target after MMU enable.
 
 #ifndef THYLACINE_ARCH_ARM64_KASLR_H
@@ -66,8 +66,8 @@ typedef enum {
 
 // Pick a slide based on the best available entropy source, then walk
 // .rela.dyn applying R_AARCH64_RELATIVE entries. Called from
-// arch/arm64/start.S immediately before mmu_enable(). Returns the
-// chosen slide (in bytes); pass to mmu_enable() so it builds the TTBR1
+// arch/arm64/start.S after early_inventory(). Returns the
+// chosen slide (in bytes); pass to early_tables() so it builds the TTBR1
 // mapping at KASLR_LINK_VA + slide.
 //
 // Side effect: writes to BSS variables _kaslr_offset and _kaslr_seed_source
@@ -86,7 +86,7 @@ const char *kaslr_seed_source_str(kaslr_seed_source_t s);
 // Translate a load-PA address (typically obtained via PC-relative
 // adrp+add at boot, when PC = load PA) into the corresponding
 // post-KASLR high VA. Used by the boot stub to compute the long-
-// branch target after mmu_enable() returns.
+// branch target once the MMU is on.
 //
 // Caller must call this AFTER kaslr_init() (which sets g_kaslr_offset).
 u64 kaslr_high_va_addr(void *pa);

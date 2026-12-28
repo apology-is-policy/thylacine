@@ -2,7 +2,7 @@
 //
 // smp.bringup_smoke
 //   Verifies smp_init produced a consistent CPU count + every secondary
-//   came online. The actual PSCI bring-up happens in main.c before the
+//   came online. The actual bring-up happens in main.c before the
 //   test harness runs; this test just inspects the state.
 //
 //   On QEMU virt with -smp 4: dtb_cpu_count() == 4, smp_cpu_count() == 4,
@@ -67,7 +67,7 @@ void test_smp_bringup_smoke(void) {
     TEST_ASSERT(online >= 1,
         "boot CPU must be online");
     TEST_EXPECT_EQ((u64)online, (u64)smp_cpus,
-        "all CPUs must be online (PSCI bring-up succeeded)");
+        "all CPUs must be online");
 
     // Boot CPU's online + alive flags set by smp_init.
     TEST_ASSERT(g_cpu_online[0] == 1,
@@ -423,7 +423,7 @@ static void aa_probe_thread(void) {
     // restore) and only the arm enables its PPI.
     (void)spin_lock_irqsave(NULL);
     bool timer_on = timer_enabled_this_cpu();
-    bool ppi_on = gic_intid_enabled(TIMER_INTID_EL1_VIRT);
+    bool ppi_on = gic_intid_enabled(timer_intid());
     g_aa_armed = (timer_on && ppi_on) ? 1u : 0u;
     g_aa_cpu = smp_cpu_idx_self();
     __atomic_store_n(&g_aa_ran, 1u, __ATOMIC_RELEASE);
