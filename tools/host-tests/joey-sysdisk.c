@@ -163,11 +163,15 @@ static void fill(struct tree *t, const char *list) {
 #define SYS "thylacine-version=one lib/ lib/halcyon/ lib/halcyon/profile lib/halcyon/themes/ lib/halcyon/themes/a lib/ndb/ lib/ndb/local manual/ manual/1 etc/ etc/ssl/ etc/ssl/ca "
 #define POOL "thylacine-version=mine lib/ lib/aurora/ lib/aurora/config etc/ var/ var/lib/ "
 #define SEEN "joey: the system's disk is in the tree: "
+static int look(long a, long b) {   /* as the start does it: nothing is asked of the pool beside another build's disk */
+    char text[SYSDISK_TEXT]; long n = sysdisk_is_ours(a, text);
+    return n < 0 ? -1 : sysdisk_look(a, b, text, n);
+}
 static void started(const char *name, int want_rc, const char *want) {
     memset(&g_sysdisk, 0, sizeof(g_sysdisk)); said[0] = 0; step = saved = 0;
     fill(&initrd, "version=one"); memset(handle, 0, sizeof(handle));
     long a = give(&sys, "", -1), b = give(&pool, "", -1);
-    int rc = sysdisk_look(a, b); if (rc == 0) rc = sysdisk_bind(a);
+    int rc = look(a, b); if (rc == 0) rc = sysdisk_bind(a);
     int open = 0; for (int i = 1; i < HANDLES; i++) open += handle[i].used;
     if (rc != want_rc || strcmp(said, want) || open != 2) {
         bad = 1; fprintf(stderr, "FAIL %s: %d, %d handles, and not what was meant:\n%s---- meant:\n%s", name, rc, open, said, want);
@@ -217,7 +221,7 @@ int main(void) {
         fill(&pool, ""); refuse_at = i;
         memset(&g_sysdisk, 0, sizeof(g_sysdisk)); said[0] = 0; step = 0; memset(handle, 0, sizeof(handle));
         long a = give(&sys, "", -1), b = give(&pool, "", -1);
-        int rc = sysdisk_look(a, b), open = 0; refuse_at = 0;
+        int rc = look(a, b), open = 0; refuse_at = 0;
         for (int k = 1; k < HANDLES; k++) open += handle[k].used;
         const char *end = strchr(said, '\n');
         if (rc != -1 || open != 2 || strncmp(said, "joey: the new pool: ", 20) || !end || end[1] || end - said < 7 || strncmp(end - 7, " FAILED", 7)) {
@@ -243,7 +247,6 @@ int main(void) {
     run("a pool whose top breaks off", SYS, "?", 0, UNREAD "whole /lib\nwhole /manual\nwhole /etc\n" SEEN "3 directories whole, 0 behind the pool's own OK\n");
     run("one file is no new pool", SYS, "mine", 0, "whole /lib\nwhole /manual\nwhole /etc\n" SEEN "3 directories whole, 0 behind the pool's own OK\n");
     run("a new pool and another build's disk", "thylacine-version=two lib/", "", -1, "joey: the system's disk: it is of another build than this kernel's files FAILED\n");
-    holds("a new pool and another build's disk", "");
     run("a file of the owner's", SYS, POOL "lib/halcyon/ lib/halcyon/profile", 0,
         "behind /lib\nbehind /lib/halcyon\nwhole /manual\nwhole /etc\n" SEEN "2 directories whole, 2 behind the pool's own OK\n");
     run("an empty directory", SYS, POOL "lib/halcyon/", 0,

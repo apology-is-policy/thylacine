@@ -31,6 +31,9 @@ PHDRS {
 SECTIONS {
     . = 0x400000;
 
+    /* For a program that has every page of its image touched before it needs one (usr/cardfs). */
+    PROVIDE(__text_start = .);
+
     .text : ALIGN(4096) {
         *(.text._start)
         *(.text .text.*)
@@ -40,7 +43,11 @@ SECTIONS {
         *(.rodata .rodata.*)
     } :text
 
+    PROVIDE(__rodata_end = .);
+
     . = ALIGN(4096);
+
+    PROVIDE(__data_start = .);
 
     .data : ALIGN(16) {
         *(.data .data.*)
@@ -51,6 +58,8 @@ SECTIONS {
         *(.bss .bss.*)
         *(COMMON)
     } :data
+
+    PROVIDE(__bss_end = .);
 
     /DISCARD/ : {
         *(.comment)
