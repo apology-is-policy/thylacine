@@ -819,6 +819,19 @@ void dev9p_wb_test_loss_gen(struct p9_client *cl, u64 path, u64 gen, int err) {
 
 static void wb_ager_arm(void);
 
+// The write goes to the server itself. What is held goes FIRST, so the server has the
+// older bytes before this op, whatever the two ranges are: an interior pwrite that
+// overlaps the run must land after it, and an append that landed before it would leave
+// zeros in its place. wb_flush_locked single-flights: a flush in the air is waited for,
+// so no stale residual chunk can land after the write (the SA-F1 close). With nothing
+// held it is the strict mount's plain write-through (a non-append, an oversize write, a
+// priv with no anchor). Lets wb_lock go. 0, or a negative errno with nothing written.
+static long wb_go_through_locked(struct dev9p_priv *p, struct Spoor *c) {
+    int fe = p->wb_len ? wb_flush_locked(p, c->qid.path) : 0;
+    spin_unlock(&p->wb_lock);
+    return (long)fe;
+}
+
 // The dev9p_write staging decision. Returns:
 //   > 0  -- staged (== count); no wire op, no invalidate (moved to flush)
 //   == 0 -- not staged; any ordering-required flush already done; the caller
@@ -853,26 +866,7 @@ static long wb_write_prepare(struct dev9p_priv *p, struct Spoor *c,
             }
             continue;
         }
-        if (!stageable) {
-            if (p->wb_len == 0) {
-                // Nothing staged: plain write-through (the strict-mount
-                // behavior). Covers non-append, oversize, and
-                // never-anchored privs.
-                spin_unlock(&p->wb_lock);
-                return 0;
-            }
-            // A staged run exists and this write bypasses it (non-append /
-            // oversize): flush FIRST so the wire sees the older staged
-            // bytes before this op (the ordering rule -- an interior pwrite
-            // that overlaps the run must land after it), then write through.
-            // wb_flush_locked single-flights: if another flush is mid-air
-            // this waits for it, so no stale residual chunk can ever
-            // land after our through-write (the SA-F1 close), and the server
-            // has the older bytes first whatever the two ranges are.
-            int fe = wb_flush_locked(p, c->qid.path);
-            spin_unlock(&p->wb_lock);
-            return (fe != 0) ? (long)fe : 0;
-        }
+        if (!stageable) return wb_go_through_locked(p, c);
         // Cap: a full run flushes inline, then the loop retries the stage
         // into the emptied run (wb_base advanced to exactly this write's
         // offset by the flush; with the anchor gone the retry writes
@@ -887,22 +881,20 @@ static long wb_write_prepare(struct dev9p_priv *p, struct Spoor *c,
         }
         // Capacity: grow by doubling; budget-charge the delta. Denial (or
         // alloc failure) -> write-through fallback, graceful -- the budget
-        // is a DoS floor, not a correctness surface. kmalloc/kfree under
+        // is a DoS floor, not a correctness surface -- and the write goes through behind
+        // what is held, as every write that is not held does. kmalloc/kfree under
         // wb_lock follow the Larder leaf -> buddy order (non-blocking).
         u32 need = p->wb_len + count;
         if (need > p->wb_cap) {
             u32 ncap = p->wb_cap ? p->wb_cap : 4096u;
             while (ncap < need) ncap <<= 1;
             if (ncap > (u32)DEV9P_WB_CAP) ncap = DEV9P_WB_CAP;
-            if (!wb_budget_charge((u64)(ncap - p->wb_cap))) {
-                spin_unlock(&p->wb_lock);
-                return 0;
-            }
+            if (!wb_budget_charge((u64)(ncap - p->wb_cap)))
+                return wb_go_through_locked(p, c);
             u8 *nb = kmalloc(ncap, KP_NOWAIT);
             if (!nb) {
                 wb_budget_uncharge((u64)(ncap - p->wb_cap));
-                spin_unlock(&p->wb_lock);
-                return 0;
+                return wb_go_through_locked(p, c);
             }
             if (p->wb_len) co_copy(nb, p->wb_buf, p->wb_len);
             if (p->wb_buf) kfree(p->wb_buf);
@@ -1234,6 +1226,14 @@ void dev9p_wb_test_look_window(void (*fn)(void *), void *arg) {
 void dev9p_wb_test_leg_window(void (*fn)(void *), void *arg) {
     g_wb_leg_window_arg = arg;
     __atomic_store_n(&g_wb_leg_window, fn, __ATOMIC_RELEASE);
+}
+
+static void (*g_wb_sweep_window)(void *);
+static void  *g_wb_sweep_window_arg;
+
+void dev9p_wb_test_sweep_window(void (*fn)(void *), void *arg) {
+    g_wb_sweep_window_arg = arg;
+    __atomic_store_n(&g_wb_sweep_window, fn, __ATOMIC_RELEASE);
 }
 
 static void (*g_wb_report_window)(void *);
@@ -2925,6 +2925,8 @@ u32 dev9p_wb_test_release_knobs(void) {
         left |= DEV9P_TEST_KNOB_LEG_WINDOW;
     if (__atomic_exchange_n(&g_wb_look_window, NULL, __ATOMIC_ACQ_REL))
         left |= DEV9P_TEST_KNOB_LEG_WINDOW;
+    if (__atomic_exchange_n(&g_wb_sweep_window, NULL, __ATOMIC_ACQ_REL))
+        left |= DEV9P_TEST_KNOB_LEG_WINDOW;
     if (__atomic_exchange_n(&g_wb_report_window, NULL, __ATOMIC_ACQ_REL))
         left |= DEV9P_TEST_KNOB_REPORT_WINDOW;
     s64 bias = __atomic_exchange_n(&g_wb_test_budget_bias, 0, __ATOMIC_RELAXED);
@@ -3868,7 +3870,17 @@ static u64 wb_sweep(u64 now) {
             }
         }
     }
+#ifdef KERNEL_TESTS
+    void (*behind)(void *) = __atomic_exchange_n(&g_wb_sweep_window, NULL, __ATOMIC_ACQ_REL);
+    if (behind) behind(g_wb_sweep_window_arg);
+#endif
     return next;
+}
+
+// The flag, then the look: a run that begins behind the look's locks arms it again.
+static u64 wb_ager_look(u64 now) {
+    __atomic_store_n(&g_wb_armed, false, __ATOMIC_RELEASE);
+    return wb_sweep(now);
 }
 
 // Sleep until something is held, then see it off: over when nothing is held that
@@ -3876,8 +3888,7 @@ static u64 wb_sweep(u64 now) {
 static void wb_ager_turn(void) {
     (void)sleep(&g_wb_ager, wb_ager_armed_cond, NULL);
     for (;;) {
-        __atomic_store_n(&g_wb_armed, false, __ATOMIC_RELEASE);
-        u64 next = wb_sweep(timer_now_ns());
+        u64 next = wb_ager_look(timer_now_ns());
         if (!next) return;
         (void)tsleep(&g_wb_ager, wb_flush_wait_never, NULL, next);
     }
@@ -3892,8 +3903,7 @@ void dev9p_wb_ager_main(void) {
 void dev9p_wb_ager_turn_for_test(void) { wb_ager_turn(); }
 
 u64 dev9p_wb_sweep_for_test(u64 now) {
-    __atomic_store_n(&g_wb_armed, false, __ATOMIC_RELEASE);
-    return wb_sweep(now);
+    return wb_ager_look(now);
 }
 
 u64 dev9p_wb_since_for_test(struct Spoor *c) {
