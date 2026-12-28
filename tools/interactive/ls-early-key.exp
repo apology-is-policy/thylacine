@@ -1,0 +1,23 @@
+#!/usr/bin/expect -f
+# ls-early-key -- a key that is pressed while the machine starts leaves the console its ears.
+#
+# The PL011 raises its receive interrupt as its FIFO reaches the level, and takes characters
+# before the kernel listens. A kernel that only clears the old interrupt then never gets another
+# one, and nothing that is typed arrives any more. The key here is ^U, which kills a line that
+# is empty: whoever hears it does nothing. So the login below is the test.
+
+source [file join [file dirname [info script]] lib.exp]
+
+lc_boot
+# The machine waits for this connection before it starts, so the character is there first.
+send -- "\x15"
+lc_step "one key is pressed, long before the kernel listens"
+
+lc_login michael correct-horse-battery-staple-v1
+lc_send "echo heard-\$((40+2))"
+lc_expect "heard-42" "the shell answers"
+lc_pass "early-key: the console hears what is typed after it"
+
+lc_quit
+lc_pass "LS-CI ls-early-key: all legs verified"
+exit 0

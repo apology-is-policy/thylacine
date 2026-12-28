@@ -217,7 +217,11 @@ static u64 l3_directmap_kernel[ENTRIES_PER_TABLE * KERNEL_L3_TABLES]
 // call advances by ceil(size / PAGE_SIZE). Bounded by VMALLOC_MMIO_ENTRIES
 // (1024 = 4 MiB). At -smp 4 boot uses ~407 entries (ECAM 256 + GIC redist
 // 128 + dist 16 + virtio/uart); at the DTB_MAX_CPUS=8 max ~535 (redist 256).
+//
+// The lock is for the cursor and the entries that it gives out: a driver's claim of a PCI
+// function maps its registers on whatever CPU it runs. A leaf.
 static u32 g_vmalloc_next_idx;
+static spin_lock_t g_vmalloc_lock = SPIN_LOCK_INIT;
 
 // P3-Bdb: PA of l0_ttbr0 captured at build_page_tables. Used as the
 // "kernel-only" TTBR0 root for kproc threads. Captured pre-MMU when
@@ -894,17 +898,12 @@ void mmu_retire_ttbr0_identity(void) {
 // up to PAGE_SIZE. Returns NULL if the vmalloc l3 table runs out of
 // entries (logged but not fatal — the caller decides).
 //
-// Threading: at v1.0 P3-Bb mmu_map_mmio is called only from boot_main
-// (single-threaded). The bump cursor is not lock-protected. Phase 3+
-// callers from other contexts (driver init, exec) need to acquire a
-// vmalloc lock before calling. Documented as a trip-hazard.
-//
 // R6-B F121: TLB flush issued post-PTE-write. Some ARMv8 implementations
 // cache invalid PTEs in the TLB (per ARM ARM D5.7 implementation-defined);
 // secondary CPUs that already walked TTBR1 may TLB-cache the prior-zero
 // entry. After populating real PTEs, broadcast `tlbi vmalle1is` removes
-// any stale invalid entry. Cost is one flush per call (rare; boot-time
-// only at v1.0).
+// any stale invalid entry. Cost is one flush per call (rare: the boot, and
+// the first claim of each PCI function).
 
 void *mmu_map_mmio(paddr_t pa, size_t size) {
     if (size == 0) return NULL;
@@ -931,6 +930,7 @@ void *mmu_map_mmio(paddr_t pa, size_t size) {
     size_t aligned_size = (size + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1);
     u32 n_pages = (u32)(aligned_size >> PAGE_SHIFT);
 
+    const irq_state_t s = spin_lock_irqsave(&g_vmalloc_lock);
     // R6-B F117: subtraction-form bound. Cannot wrap; safe even if
     // ENTRIES_PER_TABLE were reduced or g_vmalloc_next_idx grew.
     if (n_pages > VMALLOC_MMIO_ENTRIES - g_vmalloc_next_idx) {
@@ -960,9 +960,14 @@ void *mmu_map_mmio(paddr_t pa, size_t size) {
     __asm__ __volatile__("tlbi vmalle1is" ::: "memory");
     __asm__ __volatile__("dsb ish"        ::: "memory");
     __asm__ __volatile__("isb"            ::: "memory");
+    spin_unlock_irqrestore(&g_vmalloc_lock, s);
 
     return (void *)(uintptr_t)(VMALLOC_BASE + ((u64)start_idx << PAGE_SHIFT));
 }
+
+#ifdef KERNEL_TESTS
+spin_lock_t *mmu_vmalloc_lock_for_test(void) { return &g_vmalloc_lock; }
+#endif
 
 // ---------------------------------------------------------------------------
 // W1.5: boot-time .text patching for the alternatives framework.
