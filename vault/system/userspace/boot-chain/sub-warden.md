@@ -56,7 +56,11 @@ Both the synthetic node and its manifest take the identity from
 `power_key::without_a_button` checks the decoded grant. The host test
 executes that check on Warden's actual descriptor at each launch.
 
-It tells the server between which rates the controller's input clock lies, `emmc2-hz=<least>-<most>`: a fixture's clock is known and is both.
+For the card server Warden supplies `emmc2-hz=<least>-<most>` and the
+signalling voltage. The host test passes all words after the grant
+to the real cardfs parser. The QEMU example must give the same input
+rate at both ends and leave the pool writable. The proposed physical
+read test in BOARD-STORAGE-DESIGN §11 requires `read-only` as well.
 Warden then waits for cardfs to post `/srv/card` and say `READY`, checks
 both children for exit, then reports its own readiness (`STAYING` without
 a display). A failed card start or failed publication rolls back the new

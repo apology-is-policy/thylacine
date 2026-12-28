@@ -140,6 +140,24 @@ fn cells(v: &[u32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_be_bytes()).collect()
 }
 
+// Give the server's real parser the entire tail, as CardServer::probe
+// does. An exact fixture clock still has two endpoints. The ordinary
+// guest needs its pool writable, unlike a physical read-only test.
+fn check_fixture_words(words: &[String], hz: u32) {
+    let tail: Vec<_> = words.iter().map(|s| Some(s.as_str())).collect();
+    let (input, read_only) = cardfs::boot::told(&tail).unwrap();
+    assert_eq!((input.least, input.most, read_only), (hz, hz, false));
+}
+
+#[test]
+fn fixture_clock_reaches_both_endpoints() {
+    let t = fixture();
+    for hz in [99_997_560, 100_000_000, 100_000_003] {
+        let p = card::plan(&t, Some(hz)).unwrap().unwrap();
+        check_fixture_words(&p.words, hz);
+    }
+}
+
 #[test]
 fn grant_is_the_translated_register_only() {
     let mut t = fixture();
@@ -456,10 +474,7 @@ impl Command {
         );
         assert_eq!(allow.mmio_count, 1);
         assert_eq!((allow.mmio[0].base, allow.mmio[0].size), (0xfe340000, 4096));
-        assert_eq!(
-            cardfs::boot::input_hz(&[Some(&self.args[1]), Some(&self.args[2])]),
-            Ok(100_000_000)
-        );
+        check_fixture_words(&self.args[1..], 100_000_000);
         event(|l| {
             l.starts += 1;
             assert_eq!(l.starts, 1);

@@ -47,8 +47,13 @@ final tree exposed under `/hw`, including any changes by the emulator.
   line on an ordinary boot no longer fails at 4 KiB. Other properties
   keep the 4 KiB bound.
 
-The example supplies `emmc2-hz=100000000` and `emmc2-io-mv=3300` behind
-the descriptor. These are fixture inputs. Check the emulated controller's
+In the branch for section 11 the example supplies
+`emmc2-hz=100000000-100000000` and `emmc2-io-mv=3300` after the descriptor.
+The endpoints are equal because this fixture has one known rate.
+The QEMU login test needs the pool writable. The separate physical
+comparison must always include the third word `read-only`.
+Build Warden and cardfs together. The range replaces the single number
+in the earlier guest runs. Check the emulated controller's
 clock before drawing conclusions about its transfer rates. The regular
 executable has no fixture entry point, even with those two disk words,
 the marker and `--with-fixtures`. Ordinary numeric disk selections stay
@@ -331,6 +336,16 @@ each link before relying on `imperium power` and `fshalt`.
 
 ## Verification and remaining work
 
+* On the section 11 draft at `6d824e5cd`, the ARM64 Linux host
+  reproduced E0425 in the Warden harness. It still called the retired
+  `cardfs::boot::input_hz`. The repaired harness passes the whole
+  argument list after the grant to `cardfs::boot::told`, both in the
+  spawn check and for three fixture rates. It checks both endpoints
+  and that the ordinary QEMU login still has a writable pool.
+  All 24 tests passed with Rust 1.98.1. All 27 planted faults compiled
+  and failed the intended test, including the old syntax and each
+  incorrect endpoint. These host checks use process doubles. They
+  do not qualify a guest boot or permit a physical launch.
 * On 28 December at `e95b2301c` the ARM64 Linux Pi passed all 23 Warden
   tests. All 24 injected faults compiled and failed the intended test,
   including the changed keeper identity and acceptance of a wait error.
