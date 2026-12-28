@@ -149,6 +149,13 @@ struct Burrow *image_lookup_or_create_at(struct Spoor *spoor, u64 file_offset,
 // more: a walk that waits for a fid then takes one look for nothing.
 int image_cache_reclaim_dev(int dc, u64 devno);
 
+// The file (dc, devno, qid_path) lost a name: removed, or another file renamed over it. A
+// server keeps the bytes of a file without a name while somebody has it open, and an image
+// has: the idle ones go now, and one in use with its last user. Until then it stays an
+// entry, for out of the table its pages would be nobody's. A file that has another name
+// loses nothing but its images. Takes g_image_lock; the frees run outside it and may sleep.
+void image_cache_name_gone(int dc, u64 devno, u64 qid_path);
+
 #ifdef KERNEL_TESTS
 // Number of live (used) cache entries. Snapshot under the cache lock.
 int image_cache_live_count_for_test(void);

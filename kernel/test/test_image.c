@@ -577,6 +577,80 @@ void test_image_reclaim_counts_what_it_closes(void) {
     TEST_EXPECT_EQ(image_cache_live_count_for_test(), 0, "both entries gone");
 }
 
+// A file that lost a name: its idle images go at once, one in use with its last user, and no
+// other file's do, neither then nor when that last user lets go.
+void test_image_a_lost_name_lets_the_file_go(void) {
+    keep_reset();
+    struct Spoor *fd = mk_spoor_keep(0xF020, 1), *other = mk_spoor_keep(0xF021, 1);
+    TEST_ASSERT(fd != NULL && other != NULL, "two open files");
+    bool mapped = map_once(fd, 0) && map_once(fd, PAGE_SIZE) && map_once(other, 0);
+    spoor_ref(fd);
+    struct Burrow *used = image_lookup_or_create(fd, 2 * PAGE_SIZE, PAGE_SIZE, /*exec=*/false,
+                                                 BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
+    if (!used) spoor_clunk(fd);
+    spoor_clunk(fd);
+    spoor_clunk(other);
+
+    image_cache_name_gone('K', 1, 0xF020);              // the same number on another device
+    image_cache_name_gone('J', 0, 0xF020);              // and of another kind
+    int before = image_cache_live_count_for_test();
+    image_cache_name_gone('K', 0, 0xF020);
+    int after = image_cache_live_count_for_test();
+    u32 closed_in_use = g_image_keep_closes;
+    int refs = used ? burrow_handle_count(used) : -1;
+    if (used) burrow_unref(used);                        // its last user
+    int idle = image_cache_live_count_for_test();
+    u32 closed = g_image_keep_closes;
+    int left = image_cache_evict_idle_for_test();
+
+    TEST_ASSERT(mapped && used != NULL, "three idle images and one in use");
+    TEST_EXPECT_EQ(before, 4, "control: another file's name is none of theirs");
+    TEST_EXPECT_EQ(after, 2, "the file's two idle images are gone");
+    TEST_EXPECT_EQ((u64)closed_in_use, 0ull, "the one in use has the file open");
+    TEST_EXPECT_EQ(refs, 2, "and is an entry still");
+    TEST_EXPECT_EQ(idle, 1, "it goes with its last user");
+    TEST_EXPECT_EQ((u64)closed, 1ull, "and the file is closed");
+    TEST_EXPECT_EQ(left, 1, "the other file's image was there all along");
+}
+
+// A file can have another name. An image in use that lost one serves whoever maps the file
+// by the other, and goes with the last of them; the image that comes after it stays.
+void test_image_a_lost_name_and_another(void) {
+    keep_reset();
+    struct Spoor *fd = mk_spoor_keep(0xF030, 1);
+    TEST_ASSERT(fd != NULL, "an open file");
+    struct Burrow *used[2] = { NULL, NULL };
+    u64 made[3];
+    for (u32 i = 0; i < 2; i++) {
+        spoor_ref(fd);
+        used[i] = image_lookup_or_create(fd, 0, PAGE_SIZE, /*exec=*/false, BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
+        if (!used[i]) spoor_clunk(fd);
+        if (i == 0) { image_cache_name_gone('K', 0, 0xF030); image_cache_name_gone('K', 0, 0xF030); }
+    }
+    bool one = used[0] != NULL && used[0] == used[1];
+    if (used[0]) burrow_unref(used[0]);
+    int  live0 = image_cache_live_count_for_test();
+    if (used[1]) burrow_unref(used[1]);
+    int  live1 = image_cache_live_count_for_test();
+    made[0] = image_cache_creates_for_test();
+    bool mapped = map_once(fd, 0);
+    made[1] = image_cache_creates_for_test();
+    mapped = map_once(fd, 0) && mapped;
+    made[2] = image_cache_creates_for_test();
+    int  live2 = image_cache_live_count_for_test();
+    spoor_clunk(fd);
+    int  left = image_cache_evict_idle_for_test();
+
+    TEST_ASSERT(one, "the second mapper has the image of the first");
+    TEST_EXPECT_EQ(live0, 1, "one of its two users is left");
+    TEST_EXPECT_EQ(live1, 0, "it goes with the last");
+    TEST_ASSERT(mapped, "the file is mapped again, twice");
+    TEST_EXPECT_EQ(made[1] - made[0], 1ull, "by a new image");
+    TEST_EXPECT_EQ(made[2] - made[1], 0ull, "and by that one again");
+    TEST_EXPECT_EQ(live2, 1, "which stays");
+    TEST_EXPECT_EQ(left, 1, "until it is evicted");
+}
+
 // The reclaim for one session evicts only that device's idle entries.
 void test_image_reclaim_dev_takes_only_its_idle(void) {
     image_cache_evict_idle_for_test();

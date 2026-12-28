@@ -50,7 +50,7 @@
 #include <thylacine/cow.h>           // LINEAGE L-4b: the per-page COW share count
 #include <thylacine/dev.h>           // Dev.unheld
 #include <thylacine/extinction.h>
-#include <thylacine/image.h>         // image_cache_reclaim_dev
+#include <thylacine/image.h>         // image_cache_reclaim_dev, image_cache_name_gone
 #include <thylacine/memaccount.h>
 #include <thylacine/mmio_handle.h>   // P4-Ic1: kobj_mmio_ref/unref for MMIO Burrows
 #include <thylacine/dma_handle.h>    // P4-Ic5b1b: kobj_dma_ref/unref for DMA Burrows
@@ -1394,14 +1394,27 @@ static u32 burrow_charge_claim_locked(struct Burrow *v, const struct AddrSpace *
     return 0;
 }
 
-// Under v->lock, after a drop: is the cache's own hold on this image all that is left,
-// on a file of a session nobody can open again (Dev.unheld)? Then no lookup will find it,
-// and the cache is asked to let it go. The session's last holder reads these counts once
-// it is gone (attached_let_go): the fences make one of the two see the other.
+// The mark and the look at the counts are one hold of v->lock, and so is a drop with its
+// look at the mark: whichever of the two comes second sees the other.
+bool burrow_lose_name(struct Burrow *v) {
+    if (!v || v->magic != VMO_MAGIC || v->type != BURROW_TYPE_FILE)
+        extinction("burrow_lose_name of no live FILE BURROW");
+    spin_lock(&v->lock);
+    v->unnamed = true;
+    bool idle = v->handle_count == 1 && v->mapping_count == 0;
+    spin_unlock(&v->lock);
+    return idle;
+}
+
+// Under v->lock, after a drop: is the cache's own hold on this image all that is left, on
+// a file that lost a name (burrow_lose_name), or of a session nobody can open again
+// (Dev.unheld)? Then the cache is asked to let it go. The session's last holder reads these
+// counts once it is gone (attached_let_go): the fences make one of the two see the other.
 static bool burrow_only_cached_locked(const struct Burrow *v) {
     if (v->type != BURROW_TYPE_FILE || v->handle_count != 1 || v->mapping_count != 0 ||
         !v->spoor_kept)
         return false;
+    if (v->unnamed) return true;
     const struct Dev *d = v->spoor->dev;
     if (!d || !d->unheld) return false;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -1438,10 +1451,14 @@ bool burrow_unref_charged(struct Burrow *v, struct burrow_charge *out) {
     bool let_go = !should_free && burrow_only_cached_locked(v);
     int  dc     = let_go ? v->spoor->dc    : 0;
     u64  devno  = let_go ? v->spoor->devno : 0;
+    bool unnamed = v->unnamed;
+    u64  path    = v->file_qid_path;
     spin_unlock(&v->lock);
 
     if (should_free)
         burrow_free_internal(v);
+    else if (let_go && unnamed)
+        image_cache_name_gone(dc, devno, path);
     else if (let_go)
         (void)image_cache_reclaim_dev(dc, devno);
     return should_free;

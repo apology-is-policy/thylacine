@@ -264,6 +264,9 @@ struct Burrow {
     // FILE: the hold on `spoor` is a keep, not a reference: the image cache
     // registered this Burrow (burrow_keep_spoor). Only the free reads it.
     bool              spoor_kept;
+    // FILE: its file lost a name (burrow_lose_name), so the cache keeps it no longer than it
+    // is in use. Under lock; never cleared.
+    bool              unnamed;
     // FILE: an entry of the image cache names this Burrow (image.c, with the entry). Its
     // handle reference is the cache's, so a free meanwhile is another's drop too many.
     bool              cached;
@@ -529,6 +532,10 @@ struct Burrow *burrow_create_file(struct Spoor *spoor, u64 file_offset, size_t l
 // holds it (ARCH 21.12 part 7). Once, by a caller holding a handle reference;
 // no lock held, since it can run Dev.handover.
 void burrow_keep_spoor(struct Burrow *v);
+
+// The file of a cached image lost a name. Marks the image, and says whether the cache's own
+// reference is all that is left of it. The caller holds the cache's lock, and that reference.
+bool burrow_lose_name(struct Burrow *v);
 
 // #194: `file_limit` sentinel + validity predicate. A limit in the top page's
 // worth of u64 values would wrap the fault arm's round-up, so the predicate
