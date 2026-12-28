@@ -1556,6 +1556,12 @@ bool dtb_node_parent(u32 node_off, u32 *out_parent_off) {
     return false;
 }
 
+// What stands between two words of the command line. joey and the Warden read the same line: all of them must see the
+// same words.
+static bool bootargs_blank(u8 c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r' || c == 0;
+}
+
 VISIBLE_IF_KERNEL_TESTS
 u32 dtb_bootargs_scan_count(const u8 *args, u32 len, const char *token) {
     if (!args || !token) return 0;
@@ -1566,9 +1572,9 @@ u32 dtb_bootargs_scan_count(const u8 *args, u32 len, const char *token) {
     // the string, whatever the property length says.
     u32 count = 0;
     for (u32 at = 0; at < len && args[at]; ) {
-        while (at < len && (args[at] == ' ' || args[at] == '\t')) at++;
+        while (at < len && args[at] && bootargs_blank(args[at])) at++;
         u32 start = at;
-        while (at < len && args[at] && args[at] != ' ' && args[at] != '\t') at++;
+        while (at < len && !bootargs_blank(args[at])) at++;
         if ((size_t)(at - start) == toklen) {
             size_t i = 0;
             while (i < toklen && args[start + i] == (u8)token[i]) i++;
@@ -1584,8 +1590,36 @@ bool dtb_bootargs_scan(const u8 *args, u32 len, const char *token) {
 }
 #endif // KERNEL_TESTS
 
+// joey reads no more of the line than this (g_bootargs in usr/joey/joey.c).
+#define BOOTARGS_READ 4095u
+
 VISIBLE_IF_KERNEL_TESTS
-u32 dtb_bootargs_count(const char *token) {
+bool dtb_bootargs_scan_number(const u8 *args, u32 len, const char *name, u32 limit, u32 *out) {
+    if (!args || !name || !out) return false;
+    size_t namelen = k_strlen(name);
+    if (namelen == 0) return false;
+    if (len > BOOTARGS_READ) len = BOOTARGS_READ;
+    u32 words = 0, at = 0;
+    for (u32 i = 0; i + namelen <= len; i++) {
+        if (i > 0 && !bootargs_blank(args[i - 1])) continue;
+        size_t j = 0;
+        while (j < namelen && args[i + j] == (u8)name[j]) j++;
+        if (j == namelen) { words++; at = i + (u32)namelen; }
+    }
+    if (words != 1) return false;          // of two that differ neither is the right one
+    u64 v = 0;
+    u32 digits = 0;
+    for (; at < len && args[at] >= '0' && args[at] <= '9'; at++, digits++) {
+        v = v * 10u + (u64)(args[at] - '0');
+        if (v >= limit) return false;
+    }
+    if (digits == 0 || at == BOOTARGS_READ) return false;  // the end of the read may have cut the number
+    if (at < len && !bootargs_blank(args[at])) return false;
+    *out = (u32)v;
+    return true;
+}
+
+static bool dtb_bootargs(const u8 **args, u32 *len) {
     static const char chosen[] = "chosen", bootargs[] = "bootargs";
     struct dtb_node_entry node, prop;
     u32 root_cursor = 0;
@@ -1596,14 +1630,29 @@ u32 dtb_bootargs_count(const char *token) {
         while (dtb_node_iter(node.off, &cursor, &prop)) {
             if (prop.is_node || prop.namelen != sizeof(bootargs) - 1 || !k_streq(prop.name, bootargs))
                 continue;
-            return dtb_bootargs_scan_count(prop.data, prop.datalen, token);
+            *args = prop.data;
+            *len = prop.datalen;
+            return true;
         }
     }
-    return 0;
+    return false;
+}
+
+VISIBLE_IF_KERNEL_TESTS
+u32 dtb_bootargs_count(const char *token) {
+    const u8 *args;
+    u32 len;
+    return dtb_bootargs(&args, &len) ? dtb_bootargs_scan_count(args, len, token) : 0;
 }
 
 bool dtb_bootargs_has_token(const char *token) {
     return dtb_bootargs_count(token) > 0;
+}
+
+bool dtb_bootargs_number(const char *name, u32 limit, u32 *out) {
+    const u8 *args;
+    u32 len;
+    return dtb_bootargs(&args, &len) && dtb_bootargs_scan_number(args, len, name, limit, out);
 }
 
 // =============================================================================

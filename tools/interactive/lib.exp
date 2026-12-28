@@ -1272,6 +1272,13 @@ proc lc_disk {what args} {
     return $said
 }
 
+# Machines that save when a program or the shutdown asks, and not by the clock (docs/POWER-DESIGN.md 10): a scenario that
+# shows such a save would else pass without it. THYLACINE_COMMIT_INTERVAL=5 around the scenario runs it as a user's machine is.
+proc lc_saves_when_asked {} {
+    if {![info exists ::env(THYLACINE_COMMIT_INTERVAL)]} { set ::env(THYLACINE_COMMIT_INTERVAL) 0 }
+    lc_step "the pool is saved by the clock: $::env(THYLACINE_COMMIT_INTERVAL) s, 0 is never"
+}
+
 # End the machine as a power cut does: at once, and nothing that is not saved is on the disk. The
 # next lc_boot starts one on the same disk.
 proc lc_cut_power {phase} {
