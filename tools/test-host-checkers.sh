@@ -11,9 +11,9 @@
 # stopped compiling on its own) with no failure anywhere. One command that runs
 # them all is what a change to any of those sources needs.
 #
-# Modes come from each checker's own argparse: --mutants and --sanitize are
-# passed when it takes them, --logs always gets a fresh directory, and so does
-# a positional `output`; a positional `musl` is the tree build.sh applied the
+# Modes come from each checker's own argparse, or from tools/hostc.py's:
+# --mutants and --sanitize are passed when it takes them, --logs always gets a
+# fresh directory, and so does a positional `output`; a positional `musl` is the tree build.sh applied the
 # Pouch series to (THYLA_POUCH_MUSL overrides it; missing is FAIL, never a pass).
 # -E -s and not -I, since a checker imports its sibling (pouch_seam). A checker's
 # exit status is its verdict; exit 3 is a sanitizer-tooling stop
@@ -47,6 +47,8 @@ for n in "${names[@]}"; do
     grep -qE "['\"]--logs['\"]" "$f" && args+=(--logs "$logs/$n")
     grep -qE "['\"]--mutants['\"]" "$f" && args+=(--mutants)
     grep -qE "['\"]--sanitize['\"]" "$f" && args+=(--sanitize)
+    # Whoever calls hostc.arguments() has --logs and --mutants from there, and neither stands in its own text.
+    grep -q 'hostc\.arguments(' "$f" && args+=(--logs "$logs/$n" --mutants)
     positional=()
     grep -qE "add_argument\(['\"]musl['\"]" "$f" && positional+=("${THYLA_POUCH_MUSL:-$REPO_ROOT/build/pouch/musl-src}")
     grep -qE "add_argument\(['\"]output['\"]" "$f" && positional+=("$logs/$n.work")
