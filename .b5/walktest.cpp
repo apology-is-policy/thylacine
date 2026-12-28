@@ -80,6 +80,12 @@ struct Walk {
     WKPageRef page { nullptr };
     std::string chosen;
     WebKit::WebProcessProxy::ShutdownPreventingScopeCounter::Token held;
+    // The first one, and those that pages have opened since the step `windows`. The steps are for walk.page.
+    std::vector<WKPageRef> pages;
+    std::vector<WKRetainPtr<WKViewRef>> opened;
+    bool takesWindows { false };
+    std::optional<WebCore::ProcessIdentifier> marked;
+    bool asksMarked { false };
     // Since the step began.
     std::string happened;
     std::vector<std::string> said;
@@ -163,6 +169,8 @@ void wait()
         RunLoop::mainSingleton().dispatchAfter(50_ms, [] { wait(); });
         return;
     }
+    if (std::exchange(walk.asksMarked, false))
+        happened(walk.marked == page().legacyMainFrameProcess().coreProcessIdentifier() ? "the process of before" : "another process");
     for (auto& title : walk.said) {
         if (title != text(state.title()))
             happened("said " + title);
@@ -251,6 +259,18 @@ void takeStep()
         });
     } else if (word == "choose")
         walk.chosen = what;
+    else if (word == "windows") {
+        walk.takesWindows = true;
+        walk.pages = { walk.page };
+    } else if (word == "window") {
+        if (size_t number = atoi(what.c_str()); number < walk.pages.size())
+            walk.page = walk.pages[number];
+        else
+            happened("no such window");
+    } else if (word == "mark")
+        walk.marked = page().legacyMainFrameProcess().coreProcessIdentifier();
+    else if (word == "marked")
+        walk.asksMarked = true;
     else if (word == "network")
         page().websiteDataStore().terminateNetworkProcess(); // the next one knows only what it is told
     else if (word == "worker")
@@ -284,7 +304,18 @@ void makeView()
         happened("the page's process ended");
     };
     WKPageSetPageNavigationClient(walk.page, &navigationClient.base);
-    WKPageUIClientV0 userClient { };
+    WKPageUIClientV6 userClient { };
+    userClient.base.version = 6;
+    userClient.createNewPage = [](WKPageRef, WKPageConfigurationRef configuration, WKNavigationActionRef, WKWindowFeaturesRef, const void*) -> WKPageRef {
+        if (!walk.takesWindows)
+            return nullptr;
+        walk.opened.push_back(adoptWK(WKViewCreate(configuration)));
+        WKViewSetSize(walk.opened.back().get(), WKSizeMake(320, 240));
+        auto page = WKViewGetPage(walk.opened.back().get());
+        walk.pages.push_back(page);
+        WKRetain(page);
+        return page;
+    };
     userClient.runOpenPanel = [](WKPageRef, WKFrameRef, WKOpenPanelParametersRef, WKOpenPanelResultListenerRef listener, const void*) {
         // The process that reads it for the page has no name of the user's files. So it gets a copy, in the one directory that it shares with the browser.
         static constexpr const char* name = "/chosen.txt";
@@ -346,6 +377,10 @@ int main(int argc, char** argv)
 
     RunLoop::mainSingleton().dispatch([] { takeStep(); });
     WKRunLoopRunMain();
+    for (auto page : walk.pages) {
+        if (page != walk.page)
+            WKPageClose(page);
+    }
     WKPageClose(walk.page);
     WebKit::endEngine();
     return 0;

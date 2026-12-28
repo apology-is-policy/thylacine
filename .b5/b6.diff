@@ -78,6 +78,90 @@ index ce4af34..d4a20f6 100644
  #elif OS(UNIX)
      int m_fd { -1 };
  #else
+diff --git a/Source/WebCore/Modules/indexeddb/server/IDBBackingStore.h b/Source/WebCore/Modules/indexeddb/server/IDBBackingStore.h
+index 1f763d5..4d37b1f 100644
+--- a/Source/WebCore/Modules/indexeddb/server/IDBBackingStore.h
++++ b/Source/WebCore/Modules/indexeddb/server/IDBBackingStore.h
+@@ -112,6 +112,8 @@ public:
+ 
+     virtual bool supportsSimultaneousReadWriteTransactions() = 0;
+     virtual bool isEphemeral() = 0;
++    // How much of it lies in memory, with the files of its Blobs, which go with it.
++    virtual uint64_t memorySize() { return 0; }
+     virtual String fullDatabasePath() const = 0;
+ 
+     virtual void close() = 0;
+diff --git a/Source/WebCore/Modules/indexeddb/server/SQLiteMemoryIDBBackingStore.cpp b/Source/WebCore/Modules/indexeddb/server/SQLiteMemoryIDBBackingStore.cpp
+index b39d78a..e087713 100644
+--- a/Source/WebCore/Modules/indexeddb/server/SQLiteMemoryIDBBackingStore.cpp
++++ b/Source/WebCore/Modules/indexeddb/server/SQLiteMemoryIDBBackingStore.cpp
+@@ -55,6 +55,15 @@ SQLiteMemoryIDBBackingStore::~SQLiteMemoryIDBBackingStore()
+ SQLiteMemoryIDBBackingStore::~SQLiteMemoryIDBBackingStore() = default;
+ #endif
+ 
++uint64_t SQLiteMemoryIDBBackingStore::memorySize()
++{
++    CheckedPtr db = sqliteDB();
++    uint64_t result = db ? std::max<int64_t>(db->totalSize(), 0) : 0;
++    if (!databaseDirectory().isEmpty())
++        result += FileSystem::directorySize(databaseDirectory()).value_or(0);
++    return result;
++}
++
+ IDBError SQLiteMemoryIDBBackingStore::getOrEstablishDatabaseInfo(IDBDatabaseInfo& info)
+ {
+     LOG(IndexedDB, "SQLiteMemoryIDBBackingStore::getOrEstablishDatabaseInfo - database %s (in-memory)", identifier().databaseName().utf8().data());
+@@ -78,6 +87,10 @@ IDBError SQLiteMemoryIDBBackingStore::getOrEstablishDatabaseInfo(IDBDatabaseInfo
+     {
+         CheckedRef db = *sqliteDB();
+         db->disableThreadingChecks();
++#if PLATFORM(THYLACINE)
++        // What is taken out of it leaves the memory too.
++        db->executeCommand("PRAGMA auto_vacuum = FULL"_s);
++#endif
+ 
+         // Note: WAL mode and automatic truncation are not relevant for in-memory databases
+         // as they are file-based features. In-memory databases use default journaling.
+diff --git a/Source/WebCore/Modules/indexeddb/server/SQLiteMemoryIDBBackingStore.h b/Source/WebCore/Modules/indexeddb/server/SQLiteMemoryIDBBackingStore.h
+index a83eeb2..f813efb 100644
+--- a/Source/WebCore/Modules/indexeddb/server/SQLiteMemoryIDBBackingStore.h
++++ b/Source/WebCore/Modules/indexeddb/server/SQLiteMemoryIDBBackingStore.h
+@@ -47,6 +47,7 @@ public:
+ 
+     // Override to indicate this is an ephemeral, in-memory backing store
+     bool isEphemeral() final { return true; }
++    uint64_t memorySize() final;
+ 
+     // SQLite only allows one transaction per connection, even for in-memory databases
+     bool supportsSimultaneousReadWriteTransactions() final { return false; }
+diff --git a/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabase.cpp b/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabase.cpp
+index 897f5e5..22fac33 100644
+--- a/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabase.cpp
++++ b/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabase.cpp
+@@ -1707,6 +1707,11 @@ bool UniqueIDBDatabase::tryClose()
+     return true;
+ }
+     
++uint64_t UniqueIDBDatabase::memorySize() const
++{
++    return m_backingStore ? protect(m_backingStore)->memorySize() : 0;
++}
++
+ bool UniqueIDBDatabase::hasDataInMemory() const
+ {
+     return m_backingStore && protect(m_backingStore)->isEphemeral();
+diff --git a/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabase.h b/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabase.h
+index 5a49d2a..23636ae 100644
+--- a/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabase.h
++++ b/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabase.h
+@@ -127,6 +127,7 @@ public:
+     WEBCORE_EXPORT String filePath() const;
+     WEBCORE_EXPORT std::optional<IDBDatabaseNameAndVersion> NODELETE nameAndVersion() const;
+     WEBCORE_EXPORT bool hasDataInMemory() const;
++    WEBCORE_EXPORT uint64_t memorySize() const;
+     WEBCORE_EXPORT void handleLowMemoryWarning();
+ 
+     WEBCORE_EXPORT bool isVersionChangeTransactionFinishingOrFinished(const IDBResourceIdentifier& transactionIdentifier) const;
 diff --git a/Source/WebCore/Modules/indexeddb/shared/IDBOpenRequestData.h b/Source/WebCore/Modules/indexeddb/shared/IDBOpenRequestData.h
 index 4dff929..17b2cd6 100644
 --- a/Source/WebCore/Modules/indexeddb/shared/IDBOpenRequestData.h
@@ -220,6 +304,19 @@ index b9c680d..6763c4e 100644
  }
  
  void CurlHandle::enableAltSvc()
+diff --git a/Source/WebCore/storage/StorageMap.h b/Source/WebCore/storage/StorageMap.h
+index 5e18fdb..3835cd1 100644
+--- a/Source/WebCore/storage/StorageMap.h
++++ b/Source/WebCore/storage/StorageMap.h
+@@ -54,6 +54,8 @@ public:
+     const HashMap<String, String>& items() const LIFETIME_BOUND { return m_impl->map; }
+ 
+     unsigned quota() const { return m_quotaSize; }
++    // Its words, and what each pair of them takes beside.
++    uint64_t memorySize() const { return m_impl->currentSize + static_cast<uint64_t>(m_impl->map.size()) * 256; }
+ 
+     bool isShared() const { return !m_impl->hasOneRef(); }
+ 
 diff --git a/Source/WebCore/workers/service/server/SWServerToContextConnection.cpp b/Source/WebCore/workers/service/server/SWServerToContextConnection.cpp
 index bdbdeca..f63f2a8 100644
 --- a/Source/WebCore/workers/service/server/SWServerToContextConnection.cpp
@@ -1194,8 +1291,256 @@ index d01bd56..bea6bda 100644
      return AuxiliaryProcessMain<NetworkProcessMainCurl>(argc, argv);
  }
  
+diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageCache.cpp b/Source/WebKit/NetworkProcess/storage/CacheStorageCache.cpp
+index 59c894b..821923d 100644
+--- a/Source/WebKit/NetworkProcess/storage/CacheStorageCache.cpp
++++ b/Source/WebKit/NetworkProcess/storage/CacheStorageCache.cpp
+@@ -26,6 +26,8 @@
+ #include "config.h"
+ #include "CacheStorageCache.h"
+ 
++#include "SizeInMemory.h"
++
+ #include "CacheStorageDiskStore.h"
+ #include "CacheStorageManager.h"
+ #include "CacheStorageMemoryStore.h"
+@@ -104,6 +106,11 @@ std::optional<WebCore::ClientOrigin> CacheStorageCache::origin() const
+     return std::nullopt;
+ }
+ 
++uint64_t CacheStorageCache::memorySize() const
++{
++    return m_store->memorySize();
++}
++
+ void CacheStorageCache::getSize(CompletionHandler<void(uint64_t)>&& callback)
+ {
+     assertIsOnCorrectQueue();
+@@ -311,6 +318,10 @@ void CacheStorageCache::putRecords(Vector<WebCore::DOMCacheEngine::CrossThreadRe
+     CheckedUint64 spaceAvailable = 0;
+     bool isSpaceRequestedValid = true;
+     auto cacheStorageRecords = WTF::map(WTF::move(records), [&](WebCore::DOMCacheEngine::CrossThreadRecord&& record) {
++#if PLATFORM(THYLACINE)
++        // How large it is has been said by the page's process.
++        record.responseBodySize = std::max(record.responseBodySize, sizeInMemory(record.request, record.response, record.responseBody));
++#endif
+         if (isSpaceRequestedValid) {
+             spaceRequested += record.responseBodySize;
+             if (auto* existingRecord = findExistingRecord(record.request))
+diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageCache.h b/Source/WebKit/NetworkProcess/storage/CacheStorageCache.h
+index 92da018..acd3267 100644
+--- a/Source/WebKit/NetworkProcess/storage/CacheStorageCache.h
++++ b/Source/WebKit/NetworkProcess/storage/CacheStorageCache.h
+@@ -58,6 +58,7 @@ public:
+     std::optional<WebCore::ClientOrigin> origin() const;
+ 
+     void getSize(CompletionHandler<void(uint64_t)>&&);
++    uint64_t memorySize() const;
+     void open(WebCore::DOMCacheEngine::CacheIdentifierCallback&&);
+     void retrieveRecords(WebCore::RetrieveRecordsOptions&&, WebCore::DOMCacheEngine::CrossThreadRecordsCallback&&);
+     void removeRecords(WebCore::ResourceRequest&&, WebCore::CacheQueryOptions&&, WebCore::DOMCacheEngine::RecordIdentifiersCallback&&);
+diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageManager.cpp b/Source/WebKit/NetworkProcess/storage/CacheStorageManager.cpp
+index 7469ede..831acb9 100644
+--- a/Source/WebKit/NetworkProcess/storage/CacheStorageManager.cpp
++++ b/Source/WebKit/NetworkProcess/storage/CacheStorageManager.cpp
+@@ -26,6 +26,8 @@
+ #include "config.h"
+ #include "CacheStorageManager.h"
+ 
++#include "SizeInMemory.h"
++
+ #include "CacheStorageCache.h"
+ #include "CacheStorageRegistry.h"
+ #include <WebCore/ClientOrigin.h>
+@@ -313,6 +315,15 @@ void CacheStorageManager::openCache(const String& name, WebCore::DOMCacheEngine:
+     if (index != notFound)
+         return Ref { m_caches[index] }->open(WTF::move(callback));
+ 
++#if PLATFORM(THYLACINE)
++    // In memory a name counts too. The answer comes at once there.
++    if (m_path.isEmpty()) {
++        bool mayKeep = false;
++        m_quotaCheckFunction(name.sizeInBytes() + 1, [&](bool isGranted) { mayKeep = isGranted; });
++        if (!mayKeep)
++            return callback(makeUnexpected(WebCore::DOMCacheEngine::Error::QuotaExceeded));
++    }
++#endif
+     Ref cache = CacheStorageCache::create(*this, name, createVersion4UUIDString(), m_path, m_queue.copyRef());
+     m_caches.append(cache);
+     bool written = writeCachesList(m_path, m_caches);
+@@ -507,6 +518,19 @@ void CacheStorageManager::removeUnusedCache(WebCore::DOMCacheIdentifier cacheIde
+     }
+ }
+ 
++uint64_t CacheStorageManager::memorySize() const
++{
++    if (!m_path.isEmpty())
++        return 0;
++
++    uint64_t result = 0;
++    for (auto& cache : m_caches)
++        result += cache->memorySize() + cache->name().sizeInBytes() + costOfEntry;
++    for (auto& cache : m_removedCaches.values())
++        result += cache->memorySize() + cache->name().sizeInBytes() + costOfEntry;
++    return result;
++}
++
+ bool CacheStorageManager::hasDataInMemory()
+ {
+     // Cache data is stored on disk.
+diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageManager.h b/Source/WebKit/NetworkProcess/storage/CacheStorageManager.h
+index 054921a..fe9f120 100644
+--- a/Source/WebKit/NetworkProcess/storage/CacheStorageManager.h
++++ b/Source/WebKit/NetworkProcess/storage/CacheStorageManager.h
+@@ -72,6 +72,7 @@ public:
+ 
+     void connectionClosed(IPC::Connection::UniqueID);
+     bool NODELETE hasDataInMemory();
++    uint64_t memorySize() const;
+     bool NODELETE isActive();
+     String representationString();
+     FileSystem::Salt salt() const { return m_salt; }
+diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageMemoryStore.cpp b/Source/WebKit/NetworkProcess/storage/CacheStorageMemoryStore.cpp
+index aa43a76..89bbba9 100644
+--- a/Source/WebKit/NetworkProcess/storage/CacheStorageMemoryStore.cpp
++++ b/Source/WebKit/NetworkProcess/storage/CacheStorageMemoryStore.cpp
+@@ -26,6 +26,7 @@
+ #include "config.h"
+ #include "CacheStorageMemoryStore.h"
+ 
++#include "SizeInMemory.h"
+ #include <WebCore/DOMCacheEngine.h>
+ 
+ namespace WebKit {
+@@ -40,6 +41,14 @@ static CacheStorageRecord copyCacheStorageRecord(const CacheStorageRecord& recor
+     return { record.info, record.requestHeadersGuard, record.request, record.options, record.referrer, record.responseHeadersGuard, record.responseData.isolatedCopy(), record.responseBodySize, WebCore::DOMCacheEngine::copyResponseBody(record.responseBody) };
+ }
+ 
++uint64_t CacheStorageMemoryStore::memorySize() const
++{
++    uint64_t result = 0;
++    for (auto& record : m_records.values())
++        result += sizeInMemory(record->request, record->responseData, record->responseBody) + 4 * costOfEntry;
++    return result;
++}
++
+ void CacheStorageMemoryStore::readAllRecordInfos(ReadAllRecordInfosCallback&& callback)
+ {
+     callback(WTF::map(m_records.values(), [](const auto& record) {
+diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageMemoryStore.h b/Source/WebKit/NetworkProcess/storage/CacheStorageMemoryStore.h
+index fdd6f01..f105780 100644
+--- a/Source/WebKit/NetworkProcess/storage/CacheStorageMemoryStore.h
++++ b/Source/WebKit/NetworkProcess/storage/CacheStorageMemoryStore.h
+@@ -43,6 +43,7 @@ private:
+     void readRecords(const Vector<CacheStorageRecordInformation>&, ReadRecordsCallback&&) final;
+     void deleteRecords(const Vector<CacheStorageRecordInformation>&, WriteRecordsCallback&&) final;
+     void writeRecords(Vector<CacheStorageRecord>&&, WriteRecordsCallback&&) final;
++    uint64_t memorySize() const final;
+ 
+     HashMap<uint64_t, std::unique_ptr<CacheStorageRecord>> m_records;
+ };
+diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageStore.h b/Source/WebKit/NetworkProcess/storage/CacheStorageStore.h
+index 353dfcc..8269723 100644
+--- a/Source/WebKit/NetworkProcess/storage/CacheStorageStore.h
++++ b/Source/WebKit/NetworkProcess/storage/CacheStorageStore.h
+@@ -43,6 +43,7 @@ public:
+     virtual void readRecords(const Vector<CacheStorageRecordInformation>&, ReadRecordsCallback&&) = 0;
+     virtual void deleteRecords(const Vector<CacheStorageRecordInformation>&, WriteRecordsCallback&&) = 0;
+     virtual void writeRecords(Vector<CacheStorageRecord>&&, WriteRecordsCallback&&) = 0;
++    virtual uint64_t memorySize() const { return 0; }
+ 
+ protected:
+     CacheStorageStore() = default;
+diff --git a/Source/WebKit/NetworkProcess/storage/IDBStorageManager.cpp b/Source/WebKit/NetworkProcess/storage/IDBStorageManager.cpp
+index d85bc69..2f6ce34 100644
+--- a/Source/WebKit/NetworkProcess/storage/IDBStorageManager.cpp
++++ b/Source/WebKit/NetworkProcess/storage/IDBStorageManager.cpp
+@@ -217,6 +217,14 @@ bool IDBStorageManager::isActive() const
+     return !m_databases.isEmpty();
+ }
+ 
++uint64_t IDBStorageManager::memorySize() const
++{
++    uint64_t result = 0;
++    for (auto& database : m_databases.values())
++        result += database->memorySize();
++    return result;
++}
++
+ bool IDBStorageManager::hasDataInMemory() const
+ {
+     return std::ranges::any_of(m_databases.values(), [&](auto& database) {
+@@ -342,9 +350,11 @@ void IDBStorageManager::unregisterTransaction(WebCore::IDBServer::UniqueIDBDatab
+ std::unique_ptr<WebCore::IDBServer::IDBBackingStore> IDBStorageManager::createBackingStore(const WebCore::IDBDatabaseIdentifier& identifier)
+ {
+     if (m_path.isEmpty() || identifier.isTransient()) {
+-        if (m_useSQLiteMemoryBackingStore)
+-            return makeUnique<WebCore::IDBServer::SQLiteMemoryIDBBackingStore>(identifier);
+-        return makeUnique<WebCore::IDBServer::MemoryIDBBackingStore>(identifier);
++#if !PLATFORM(THYLACINE)
++        if (!m_useSQLiteMemoryBackingStore)
++            return makeUnique<WebCore::IDBServer::MemoryIDBBackingStore>(identifier);
++#endif
++        return makeUnique<WebCore::IDBServer::SQLiteMemoryIDBBackingStore>(identifier);
+     }
+ 
+     auto name = WebCore::SQLiteFileSystem::computeHashForFileName(identifier.databaseName());
+diff --git a/Source/WebKit/NetworkProcess/storage/IDBStorageManager.h b/Source/WebKit/NetworkProcess/storage/IDBStorageManager.h
+index 39d1769..6e191b9 100644
+--- a/Source/WebKit/NetworkProcess/storage/IDBStorageManager.h
++++ b/Source/WebKit/NetworkProcess/storage/IDBStorageManager.h
+@@ -60,6 +60,7 @@ public:
+     ~IDBStorageManager();
+     bool NODELETE isActive() const;
+     bool hasDataInMemory() const;
++    uint64_t memorySize() const;
+     void closeDatabasesForDeletion();
+     void stopDatabaseActivitiesForSuspend();
+     void handleLowMemoryWarning();
+diff --git a/Source/WebKit/NetworkProcess/storage/LocalStorageManager.cpp b/Source/WebKit/NetworkProcess/storage/LocalStorageManager.cpp
+index c4e65e0..3a90bb0 100644
+--- a/Source/WebKit/NetworkProcess/storage/LocalStorageManager.cpp
++++ b/Source/WebKit/NetworkProcess/storage/LocalStorageManager.cpp
+@@ -113,6 +113,13 @@ bool LocalStorageManager::isActive() const
+     return (m_localStorageArea && m_localStorageArea->hasListeners()) || (m_transientStorageArea && m_transientStorageArea->hasListeners());
+ }
+ 
++uint64_t LocalStorageManager::memorySize() const
++{
++    RefPtr memoryLocalStorage = dynamicDowncast<MemoryStorageArea>(m_localStorageArea);
++    RefPtr transientStorage = m_transientStorageArea;
++    return (memoryLocalStorage ? memoryLocalStorage->memorySize() : 0) + (transientStorage ? transientStorage->memorySize() : 0);
++}
++
+ bool LocalStorageManager::hasDataInMemory() const
+ {
+     RefPtr memoryLocalStorage = dynamicDowncast<MemoryStorageArea>(m_localStorageArea);
+diff --git a/Source/WebKit/NetworkProcess/storage/LocalStorageManager.h b/Source/WebKit/NetworkProcess/storage/LocalStorageManager.h
+index e484b7b..b40c58b 100644
+--- a/Source/WebKit/NetworkProcess/storage/LocalStorageManager.h
++++ b/Source/WebKit/NetworkProcess/storage/LocalStorageManager.h
+@@ -52,6 +52,7 @@ public:
+     LocalStorageManager(const String& path, StorageAreaRegistry&);
+     bool NODELETE isActive() const;
+     bool hasDataInMemory() const;
++    uint64_t memorySize() const;
+     void clearDataInMemory();
+     void clearDataOnDisk();
+     void close();
+diff --git a/Source/WebKit/NetworkProcess/storage/MemoryStorageArea.h b/Source/WebKit/NetworkProcess/storage/MemoryStorageArea.h
+index cca4e75..f3ebc8a 100644
+--- a/Source/WebKit/NetworkProcess/storage/MemoryStorageArea.h
++++ b/Source/WebKit/NetworkProcess/storage/MemoryStorageArea.h
+@@ -42,6 +42,7 @@ public:
+ 
+     StorageAreaBase::Type type() const final { return StorageAreaBase::Type::Memory; }
+     bool isEmpty() final;
++    uint64_t memorySize() const { return m_map.memorySize(); }
+     void clear() final;
+     Ref<MemoryStorageArea> clone() const;
+ 
 diff --git a/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.cpp b/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.cpp
-index 1d6637c..57c174c 100644
+index 1d6637c..3e2dc9d 100644
 --- a/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.cpp
 +++ b/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.cpp
 @@ -44,6 +44,9 @@
@@ -1208,7 +1553,7 @@ index 1d6637c..57c174c 100644
  #include "OriginStorageManager.h"
  #include "ServiceWorkerStorageManager.h"
  #include "SessionStorageManager.h"
-@@ -348,6 +351,9 @@ void NetworkStorageManager::stopReceivingMessageFromConnection(IPC::Connection&
+@@ -348,12 +351,18 @@ void NetworkStorageManager::stopReceivingMessageFromConnection(IPC::Connection&
              auto& manager = entry.value;
              manager->connectionClosed(connection);
              bool shouldRemove = !manager->isActive() && !manager->hasDataInMemory();
@@ -1218,34 +1563,66 @@ index 1d6637c..57c174c 100644
              if (shouldRemove) {
                  manager->deleteEmptyDirectory();
                  deleteEmptyOriginDirectory(manager->path());
-@@ -780,6 +786,15 @@ OriginQuotaManager::Parameters NetworkStorageManager::originQuotaManagerParamete
-             RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis)] { });
-         }
-     };
+             }
+             return shouldRemove;
+         });
 +#if PLATFORM(THYLACINE)
-+    // It lies in this process's memory.
-+    if (!isOfWebsites(origin)) {
-+        static constexpr double most = 64 * MB;
-+        quota = std::min(quota, most);
-+        standardReportedQuota = std::min(standardReportedQuota, most);
-+        increaseQuotaFunction = { };
-+    }
++        m_quotasInMemory.remove(keptAs(connection.toUInt64(), { }).topOrigin);
 +#endif
-     // Use std::ceil instead of implicit conversion to make result more definitive.
-     uint64_t roundedQuota = std::ceil(quota);
-     uint64_t roundedStandardReportedQuota = std::ceil(standardReportedQuota);
-@@ -791,6 +806,10 @@ CheckedRef<OriginStorageManager> NetworkStorageManager::originStorageManager(con
+         m_temporaryBlobPathsByConnection.remove(connection);
+         if (m_allowedSitesForConnections)
+             m_allowedSitesForConnections->remove(connection);
+@@ -786,11 +795,34 @@ OriginQuotaManager::Parameters NetworkStorageManager::originQuotaManagerParamete
+     return { roundedQuota, roundedStandardReportedQuota, WTF::move(increaseQuotaFunction), WTF::move(notifySpaceGrantedFunction) };
+ }
+ 
++Ref<OriginQuotaManager> NetworkStorageManager::quotaInMemory(const WebCore::SecurityOriginData& topOrigin)
++{
++    assertIsCurrent(workQueue());
++
++    return m_quotasInMemory.ensure(topOrigin, [&] {
++        static constexpr uint64_t most = 64 * MB;
++        // It goes with this object, and everybody who asks it does so on this queue.
++        return OriginQuotaManager::create({ most, most, { }, { }, true }, [this, topOrigin]() -> uint64_t {
++            assertIsCurrent(workQueue());
++            uint64_t result = 0;
++            for (auto& [origin, manager] : m_originStorageManagers) {
++                if (manager && origin.topOrigin == topOrigin)
++                    result += manager->memorySize();
++            }
++            return result;
++        });
++    }).iterator->value;
++}
++
+ CheckedRef<OriginStorageManager> NetworkStorageManager::originStorageManager(const WebCore::ClientOrigin& origin, ShouldWriteOriginFile shouldWriteOriginFile, ShouldUpdateOriginAccessTime shouldUpdateOriginAccessTime)
+ {
      assertIsCurrent(workQueue());
  
      CheckedRef originStorageManager = *m_originStorageManagers.ensure(origin, [&] {
 +#if PLATFORM(THYLACINE)
 +        if (!isOfWebsites(origin))
-+            return makeUnique<OriginStorageManager>(originQuotaManagerParameters(origin), String { emptyString() }, String { emptyString() }, String { emptyString() }, String { emptyString() }, m_unifiedOriginStorageLevel);
++            return makeUnique<OriginStorageManager>(originQuotaManagerParameters(origin), String { emptyString() }, String { emptyString() }, String { emptyString() }, String { emptyString() }, m_unifiedOriginStorageLevel, quotaInMemory(origin.topOrigin));
 +#endif
          auto originDirectory = originDirectoryPath(m_path, origin, m_salt);
          auto localStoragePath = LocalStorageManager::localStorageFilePath(m_customLocalStoragePath, origin);
          auto idbStoragePath = IDBStorageManager::idbStorageOriginDirectory(m_customIDBStoragePath, origin);
-@@ -1887,6 +1906,14 @@ bool NetworkStorageManager::isSiteAllowedForConnection(IPC::Connection::UniqueID
+@@ -800,7 +832,13 @@ CheckedRef<OriginStorageManager> NetworkStorageManager::originStorageManager(con
+             if (connection)
+                 IPC::Connection::send(*connection, Messages::NetworkProcessProxy::IncreaseQuota(sessionID, origin, identifier, currentQuota, currentUsage, requestedIncrease), 0);
+         };
+-        return makeUnique<OriginStorageManager>(originQuotaManagerParameters(origin), WTF::move(originDirectory), WTF::move(localStoragePath), WTF::move(idbStoragePath), WTF::move(cacheStoragePath), m_unifiedOriginStorageLevel);
++        RefPtr<OriginQuotaManager> sharedQuotaManager;
++#if PLATFORM(THYLACINE)
++        // A browser that keeps nothing has websites' things in memory as well.
++        if (originDirectory.isEmpty() && idbStoragePath.isEmpty() && cacheStoragePath.isEmpty())
++            sharedQuotaManager = quotaInMemory(origin.topOrigin);
++#endif
++        return makeUnique<OriginStorageManager>(originQuotaManagerParameters(origin), WTF::move(originDirectory), WTF::move(localStoragePath), WTF::move(idbStoragePath), WTF::move(cacheStoragePath), m_unifiedOriginStorageLevel, WTF::move(sharedQuotaManager));
+     }).iterator->value;
+ 
+     if (shouldWriteOriginFile == ShouldWriteOriginFile::Yes)
+@@ -1887,6 +1925,14 @@ bool NetworkStorageManager::isSiteAllowedForConnection(IPC::Connection::UniqueID
  {
      assertIsCurrent(workQueue());
  
@@ -1260,7 +1637,7 @@ index 1d6637c..57c174c 100644
      if (!m_allowedSitesForConnections)
          return true;
  
-@@ -1911,6 +1938,7 @@ bool NetworkStorageManager::canConnectionAccessSiteForWebStorage(IPC::Connection
+@@ -1911,6 +1957,7 @@ bool NetworkStorageManager::canConnectionAccessSiteForWebStorage(IPC::Connection
  {
      assertIsCurrent(workQueue());
  
@@ -1268,7 +1645,7 @@ index 1d6637c..57c174c 100644
      // When storage blocking policy is AllowAll, third-party context will use non-partitioned storage,
      // but currently m_allowedSitesForConnections only tracks first-party sites, so we skip the check.
      auto isStorageBlockingPolicyAllowAll = [&]() {
-@@ -1921,6 +1949,7 @@ bool NetworkStorageManager::canConnectionAccessSiteForWebStorage(IPC::Connection
+@@ -1921,6 +1968,7 @@ bool NetworkStorageManager::canConnectionAccessSiteForWebStorage(IPC::Connection
  
      if (isStorageBlockingPolicyAllowAll())
          return true;
@@ -1276,7 +1653,7 @@ index 1d6637c..57c174c 100644
  
      return isSiteAllowedForConnection(connection.uniqueID(), site);
  }
-@@ -1928,6 +1957,10 @@ bool NetworkStorageManager::canConnectionAccessSiteForWebStorage(IPC::Connection
+@@ -1928,6 +1976,10 @@ bool NetworkStorageManager::canConnectionAccessSiteForWebStorage(IPC::Connection
  void NetworkStorageManager::connectToStorageArea(IPC::Connection& connection, WebCore::StorageType type, StorageAreaMapIdentifier sourceIdentifier, std::optional<StorageNamespaceIdentifier> namespaceIdentifier, const WebCore::ClientOrigin& origin, CompletionHandler<void(std::optional<StorageAreaIdentifier>, HashMap<String, String>, uint64_t)>&& completionHandler)
  {
      ASSERT(!RunLoop::isMain());
@@ -1287,7 +1664,7 @@ index 1d6637c..57c174c 100644
      STORAGE_MESSAGE_CHECK_COMPLETION(canConnectionAccessSiteForWebStorage(connection, WebCore::RegistrableDomain { origin.topOrigin }), connection, completionHandler(std::nullopt, { }, StorageAreaBase::nextMessageIdentifier()));
  
      MESSAGE_CHECK_COMPLETION(isStorageTypeEnabled(connection, type), connection, completionHandler(std::nullopt, { }, StorageAreaBase::nextMessageIdentifier()));
-@@ -1969,6 +2002,10 @@ void NetworkStorageManager::connectToStorageAreaSync(IPC::Connection& connection
+@@ -1969,6 +2021,10 @@ void NetworkStorageManager::connectToStorageAreaSync(IPC::Connection& connection
  void NetworkStorageManager::cancelConnectToStorageArea(IPC::Connection& connection, WebCore::StorageType type, std::optional<StorageNamespaceIdentifier> namespaceIdentifier, const WebCore::ClientOrigin& origin)
  {
      assertIsCurrent(workQueue());
@@ -1298,7 +1675,19 @@ index 1d6637c..57c174c 100644
      STORAGE_MESSAGE_CHECK(canConnectionAccessSiteForWebStorage(connection, WebCore::RegistrableDomain { origin.topOrigin }), connection);
  
      auto iterator = m_originStorageManagers.find(origin);
-@@ -2095,6 +2132,10 @@ void NetworkStorageManager::registerFileSystemHandleRecordsForOrigin(const WebCo
+@@ -2027,6 +2083,11 @@ void NetworkStorageManager::setItem(IPC::Connection& connection, StorageAreaIden
+ 
+     MESSAGE_CHECK_COMPLETION(isStorageAreaTypeEnabled(connection, storageArea->storageType()), connection, completionHandler(true, HashMap<String, String> { }));
+ 
++#if PLATFORM(THYLACINE)
++    // The page's process counts for itself, and what a tab keeps for a while lies here whatever the browser does with the rest.
++    if (storageArea->type() == StorageAreaBase::Type::Memory && !quotaInMemory(storageArea->origin().topOrigin)->mayKeepInMemory(key.sizeInBytes() + value.sizeInBytes() + 1))
++        return completionHandler(true, storageArea->allItems());
++#endif
+     auto result = storageArea->setItem(connection.uniqueID(), implIdentifier, WTF::move(key), WTF::move(value), WTF::move(urlString));
+     hasError = !result;
+     if (hasError)
+@@ -2095,6 +2156,10 @@ void NetworkStorageManager::registerFileSystemHandleRecordsForOrigin(const WebCo
  void NetworkStorageManager::openDatabase(IPC::Connection& connection, const WebCore::IDBOpenRequestData& requestData)
  {
      auto origin = requestData.databaseIdentifier().origin();
@@ -1309,7 +1698,7 @@ index 1d6637c..57c174c 100644
      MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
      MESSAGE_CHECK(requestData.requestIdentifier().connectionIdentifier(), connection);
  
-@@ -2108,6 +2149,10 @@ void NetworkStorageManager::openDatabase(IPC::Connection& connection, const WebC
+@@ -2108,6 +2173,10 @@ void NetworkStorageManager::openDatabase(IPC::Connection& connection, const WebC
  void NetworkStorageManager::openDBRequestCancelled(IPC::Connection& connection, const WebCore::IDBOpenRequestData& requestData)
  {
      auto origin = requestData.databaseIdentifier().origin();
@@ -1320,7 +1709,7 @@ index 1d6637c..57c174c 100644
      MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
  
      protect(idbStorageManagerForOrigin(origin))->openDBRequestCancelled(requestData);
-@@ -2116,6 +2161,10 @@ void NetworkStorageManager::openDBRequestCancelled(IPC::Connection& connection,
+@@ -2116,6 +2185,10 @@ void NetworkStorageManager::openDBRequestCancelled(IPC::Connection& connection,
  void NetworkStorageManager::deleteDatabase(IPC::Connection& connection, const WebCore::IDBOpenRequestData& requestData)
  {
      auto origin = requestData.databaseIdentifier().origin();
@@ -1331,7 +1720,7 @@ index 1d6637c..57c174c 100644
      STORAGE_MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
      MESSAGE_CHECK(requestData.requestIdentifier().connectionIdentifier(), connection);
  
-@@ -2387,6 +2436,10 @@ void NetworkStorageManager::iterateCursor(IPC::Connection& connection, const Web
+@@ -2387,6 +2460,10 @@ void NetworkStorageManager::iterateCursor(IPC::Connection& connection, const Web
  
  void NetworkStorageManager::getAllDatabaseNamesAndVersions(IPC::Connection& connection, const WebCore::IDBResourceIdentifier& requestIdentifier, const WebCore::ClientOrigin& origin)
  {
@@ -1342,7 +1731,7 @@ index 1d6637c..57c174c 100644
      STORAGE_MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
      MESSAGE_CHECK(requestIdentifier.connectionIdentifier(), connection);
  
-@@ -2400,6 +2453,10 @@ void NetworkStorageManager::getAllDatabaseNamesAndVersions(IPC::Connection& conn
+@@ -2400,6 +2477,10 @@ void NetworkStorageManager::getAllDatabaseNamesAndVersions(IPC::Connection& conn
  
  void NetworkStorageManager::cacheStorageOpenCache(IPC::Connection& connection, const WebCore::ClientOrigin& origin, const String& cacheName, WebCore::DOMCacheEngine::CacheIdentifierCallback&& callback)
  {
@@ -1353,7 +1742,7 @@ index 1d6637c..57c174c 100644
      MESSAGE_CHECK_COMPLETION(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection, callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal)));
  
      protect(originStorageManager(origin, ShouldWriteOriginFile::Yes, ShouldUpdateOriginAccessTime::Yes)->cacheStorageManager(*m_cacheStorageRegistry, origin, m_queue.copyRef()))->openCache(cacheName, WTF::move(callback));
-@@ -2423,6 +2480,10 @@ void NetworkStorageManager::cacheStorageRemoveCache(IPC::Connection& connection,
+@@ -2423,6 +2504,10 @@ void NetworkStorageManager::cacheStorageRemoveCache(IPC::Connection& connection,
  
  void NetworkStorageManager::cacheStorageAllCaches(IPC::Connection& connection, const WebCore::ClientOrigin& origin, uint64_t updateCounter, WebCore::DOMCacheEngine::CacheInfosCallback&& callback)
  {
@@ -1364,7 +1753,7 @@ index 1d6637c..57c174c 100644
      MESSAGE_CHECK_COMPLETION(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection, callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal)));
  
      protect(originStorageManager(origin)->cacheStorageManager(*m_cacheStorageRegistry, origin, m_queue.copyRef()))->allCaches(updateCounter, WTF::move(callback));
-@@ -2462,6 +2523,10 @@ void NetworkStorageManager::cacheStorageDereference(IPC::Connection& connection,
+@@ -2462,6 +2547,10 @@ void NetworkStorageManager::cacheStorageDereference(IPC::Connection& connection,
  
  void NetworkStorageManager::lockCacheStorage(IPC::Connection& connection, const WebCore::ClientOrigin& origin)
  {
@@ -1375,7 +1764,7 @@ index 1d6637c..57c174c 100644
      STORAGE_MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
  
      protect(originStorageManager(origin)->cacheStorageManager(*m_cacheStorageRegistry, origin, m_queue.copyRef()))->lockStorage(connection.uniqueID());
-@@ -2469,6 +2534,10 @@ void NetworkStorageManager::lockCacheStorage(IPC::Connection& connection, const
+@@ -2469,6 +2558,10 @@ void NetworkStorageManager::lockCacheStorage(IPC::Connection& connection, const
  
  void NetworkStorageManager::unlockCacheStorage(IPC::Connection& connection, const WebCore::ClientOrigin& origin)
  {
@@ -1386,7 +1775,7 @@ index 1d6637c..57c174c 100644
      STORAGE_MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
  
      if (RefPtr cacheStorageManager = originStorageManager(origin)->existingCacheStorageManager())
-@@ -2517,6 +2586,10 @@ void NetworkStorageManager::cacheStoragePutRecords(IPC::Connection& connection,
+@@ -2517,6 +2610,10 @@ void NetworkStorageManager::cacheStoragePutRecords(IPC::Connection& connection,
  void NetworkStorageManager::cacheStorageClearMemoryRepresentation(IPC::Connection& connection, const WebCore::ClientOrigin& origin, CompletionHandler<void()>&& callback)
  {
      assertIsCurrent(workQueue());
@@ -1397,6 +1786,232 @@ index 1d6637c..57c174c 100644
      MESSAGE_CHECK_COMPLETION(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection, callback());
  
      auto iterator = m_originStorageManagers.find(origin);
+diff --git a/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.h b/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.h
+index 8267c81..d3388d4 100644
+--- a/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.h
++++ b/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.h
+@@ -312,6 +312,7 @@ private:
+     const SuspendableWorkQueue& workQueue() const WTF_RETURNS_CAPABILITY(m_queue.get()) { return m_queue; }
+     SuspendableWorkQueue& workQueue() WTF_RETURNS_CAPABILITY(m_queue.get()) { return m_queue; }
+     OriginQuotaManager::Parameters originQuotaManagerParameters(const WebCore::ClientOrigin&);
++    Ref<OriginQuotaManager> quotaInMemory(const WebCore::SecurityOriginData& topOrigin);
+     RefPtr<WebCore::IDBServer::UniqueIDBDatabaseTransaction> NODELETE idbTransaction(const WebCore::IDBRequestData&, IPC::Connection&);
+     void setStorageSiteValidationEnabledInternal(bool);
+     void updateAllowedSitesForConnectionInternal(IPC::Connection::UniqueID, std::optional<HashSet<WebCore::RegistrableDomain>>&&);
+@@ -327,6 +328,7 @@ private:
+     FileSystem::Salt m_salt;
+     bool m_closed { false };
+     HashMap<WebCore::ClientOrigin, std::unique_ptr<OriginStorageManager>> m_originStorageManagers WTF_GUARDED_BY_CAPABILITY(workQueue());
++    HashMap<WebCore::SecurityOriginData, Ref<OriginQuotaManager>> m_quotasInMemory WTF_GUARDED_BY_CAPABILITY(workQueue());
+     ThreadSafeWeakHashSet<IPC::Connection> m_connections;
+     RefPtr<FileSystemStorageHandleRegistry> m_fileSystemStorageHandleRegistry;
+     const std::unique_ptr<StorageAreaRegistry> m_storageAreaRegistry;
+diff --git a/Source/WebKit/NetworkProcess/storage/OriginQuotaManager.cpp b/Source/WebKit/NetworkProcess/storage/OriginQuotaManager.cpp
+index e36c243..46520f3 100644
+--- a/Source/WebKit/NetworkProcess/storage/OriginQuotaManager.cpp
++++ b/Source/WebKit/NetworkProcess/storage/OriginQuotaManager.cpp
+@@ -27,6 +27,7 @@
+ #include "OriginQuotaManager.h"
+ 
+ #include <wtf/SetForScope.h>
++#include "SizeInMemory.h"
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ namespace WebKit {
+@@ -47,12 +48,38 @@ OriginQuotaManager::OriginQuotaManager(Parameters&& parameters, GetUsageFunction
+     , m_getUsageFunction(WTF::move(getUsageFunction))
+     , m_increaseQuotaFunction(WTF::move(parameters.increaseQuotaFunction))
+     , m_notifySpaceGrantedFunction(WTF::move(parameters.notifySpaceGrantedFunction))
++    , m_isInMemory(parameters.isInMemory)
+ {
+     ASSERT(m_quota);
+ }
+ 
++bool OriginQuotaManager::mayKeepInMemory(uint64_t size)
++{
++    ASSERT(m_isInMemory);
++    // Who takes something away asks for nothing.
++    if (!size)
++        return true;
++    size = std::min(size, m_quota) + costOfEntry;
++    if (!m_grantsLeft || size > m_quotaCountdown) {
++        // What was asked for says little about what came of it, so the stores are looked at again after a while.
++        static constexpr uint64_t step = 4 * MB;
++        static constexpr unsigned mostGrants = 64;
++        m_usage = m_getUsageFunction();
++        m_quotaCountdown = std::min(*m_usage < m_quota ? m_quota - *m_usage : 0, std::max(size, step));
++        m_grantsLeft = mostGrants;
++        if (size > m_quotaCountdown)
++            return false;
++    }
++    m_quotaCountdown -= size;
++    --m_grantsLeft;
++    return true;
++}
++
+ uint64_t OriginQuotaManager::usage()
+ {
++    if (m_isInMemory)
++        return std::min(m_getUsageFunction(), m_quota);
++
+     // Estimated usage that includes granted space.
+     if (m_quotaCountdown)
+         return m_quota - m_quotaCountdown;
+@@ -65,6 +92,9 @@ uint64_t OriginQuotaManager::usage()
+ 
+ void OriginQuotaManager::requestSpace(uint64_t spaceRequested, RequestCallback&& callback)
+ {
++    if (m_isInMemory)
++        return callback(mayKeepInMemory(spaceRequested) ? Decision::Grant : Decision::Deny);
++
+     m_requests.append(OriginQuotaManager::Request { spaceRequested, WTF::move(callback), std::nullopt });
+     handleRequests();
+ }
+diff --git a/Source/WebKit/NetworkProcess/storage/OriginQuotaManager.h b/Source/WebKit/NetworkProcess/storage/OriginQuotaManager.h
+index 7215e7e..a0b9aa3 100644
+--- a/Source/WebKit/NetworkProcess/storage/OriginQuotaManager.h
++++ b/Source/WebKit/NetworkProcess/storage/OriginQuotaManager.h
+@@ -45,6 +45,8 @@ public:
+         uint64_t standardReportedQuota { 0 };
+         IncreaseQuotaFunction increaseQuotaFunction;
+         NotifySpaceGrantedFunction notifySpaceGrantedFunction;
++        // The stores lie in this process's memory. They have no file that would tell later how much there is.
++        bool isInMemory { false };
+     };
+     static Ref<OriginQuotaManager> create(Parameters&&, GetUsageFunction&&);
+     uint64_t reportedQuota();
+@@ -52,6 +54,8 @@ public:
+     enum class Decision : bool { Deny, Grant };
+     using RequestCallback = CompletionHandler<void(Decision)>;
+     void requestSpace(uint64_t spaceRequested, RequestCallback&&);
++    // The same at once, for stores in memory.
++    bool mayKeepInMemory(uint64_t);
+     void didIncreaseQuota(QuotaIncreaseRequestIdentifier, std::optional<uint64_t> newQuota);
+ 
+     void NODELETE resetQuotaUpdatedBasedOnUsageForTesting();
+@@ -81,6 +85,8 @@ private:
+     GetUsageFunction m_getUsageFunction;
+     IncreaseQuotaFunction m_increaseQuotaFunction;
+     NotifySpaceGrantedFunction m_notifySpaceGrantedFunction;
++    const bool m_isInMemory;
++    unsigned m_grantsLeft { 0 };
+ };
+ 
+ } // namespace WebKit
+diff --git a/Source/WebKit/NetworkProcess/storage/OriginStorageManager.cpp b/Source/WebKit/NetworkProcess/storage/OriginStorageManager.cpp
+index ecce98d..df4eb01 100644
+--- a/Source/WebKit/NetworkProcess/storage/OriginStorageManager.cpp
++++ b/Source/WebKit/NetworkProcess/storage/OriginStorageManager.cpp
+@@ -89,6 +89,7 @@ public:
+     void closeCacheStorageManager();
+     bool isActive() const;
+     bool hasDataInMemory() const;
++    uint64_t memorySize() const;
+     bool isEmpty();
+     DataTypeSizeMap fetchDataTypesInList(OptionSet<WebsiteDataType>, bool shouldComputeSize);
+     void deleteData(OptionSet<WebsiteDataType>, WallTime);
+@@ -285,6 +286,14 @@ bool OriginStorageManager::StorageBucket::isActive() const
+         || (m_cacheStorageManager && m_cacheStorageManager->isActive());
+ }
+ 
++uint64_t OriginStorageManager::StorageBucket::memorySize() const
++{
++    return (m_localStorageManager ? m_localStorageManager->memorySize() : 0)
++        + (m_sessionStorageManager ? m_sessionStorageManager->memorySize() : 0)
++        + (m_idbStorageManager ? CheckedRef { *m_idbStorageManager }->memorySize() : 0)
++        + (m_cacheStorageManager ? m_cacheStorageManager->memorySize() : 0);
++}
++
+ bool OriginStorageManager::StorageBucket::hasDataInMemory() const
+ {
+     return (m_localStorageManager && m_localStorageManager->hasDataInMemory())
+@@ -644,18 +653,19 @@ Ref<OriginQuotaManager> OriginStorageManager::createQuotaManager(OriginQuotaMana
+             if (!totalFileSystemStorageSize.hasOverflowed())
+                 fileSystemStorageSize = totalFileSystemStorageSize;
+         }
+-        return IDBStorageManager::idbStorageSize(idbStoragePath) + CacheStorageManager::cacheStorageSize(cacheStoragePath) + fileSystemStorageSize;
++        // Frames of other websites keep some of theirs in memory.
++        return IDBStorageManager::idbStorageSize(idbStoragePath) + CacheStorageManager::cacheStorageSize(cacheStoragePath) + fileSystemStorageSize + checkedThis->memorySize();
+     };
+ 
+     return OriginQuotaManager::create(WTF::move(parameters), WTF::move(getUsageFunction));
+ }
+ 
+-OriginStorageManager::OriginStorageManager(OriginQuotaManager::Parameters&& parameters, String&& path, String&& customLocalStoragePath, String&& customIDBStoragePath, String&& customCacheStoragePath, UnifiedOriginStorageLevel level)
++OriginStorageManager::OriginStorageManager(OriginQuotaManager::Parameters&& parameters, String&& path, String&& customLocalStoragePath, String&& customIDBStoragePath, String&& customCacheStoragePath, UnifiedOriginStorageLevel level, RefPtr<OriginQuotaManager>&& sharedQuotaManager)
+     : m_path(WTF::move(path))
+     , m_customLocalStoragePath(WTF::move(customLocalStoragePath))
+     , m_customIDBStoragePath(WTF::move(customIDBStoragePath))
+     , m_customCacheStoragePath(WTF::move(customCacheStoragePath))
+-    , m_quotaManager(createQuotaManager(WTF::move(parameters)))
++    , m_quotaManager(sharedQuotaManager ? sharedQuotaManager.releaseNonNull() : createQuotaManager(WTF::move(parameters)))
+     , m_level(level)
+ {
+     ASSERT(!RunLoop::isMain());
+@@ -784,6 +794,11 @@ bool OriginStorageManager::isActive()
+     return defaultBucket().isActive();
+ }
+ 
++uint64_t OriginStorageManager::memorySize() const
++{
++    return m_defaultBucket ? m_defaultBucket->memorySize() : 0;
++}
++
+ bool OriginStorageManager::hasDataInMemory()
+ {
+     return defaultBucket().hasDataInMemory();
+diff --git a/Source/WebKit/NetworkProcess/storage/OriginStorageManager.h b/Source/WebKit/NetworkProcess/storage/OriginStorageManager.h
+index 527ab62..c7c5b06 100644
+--- a/Source/WebKit/NetworkProcess/storage/OriginStorageManager.h
++++ b/Source/WebKit/NetworkProcess/storage/OriginStorageManager.h
+@@ -63,7 +63,7 @@ class OriginStorageManager final : public CanMakeWeakPtr<OriginStorageManager>,
+ public:
+     static String originFileIdentifier();
+ 
+-    OriginStorageManager(OriginQuotaManager::Parameters&&, String&& path, String&& cusotmLocalStoragePath, String&& customIDBStoragePath, String&& customCacheStoragePath, UnifiedOriginStorageLevel);
++    OriginStorageManager(OriginQuotaManager::Parameters&&, String&& path, String&& cusotmLocalStoragePath, String&& customIDBStoragePath, String&& customCacheStoragePath, UnifiedOriginStorageLevel, RefPtr<OriginQuotaManager>&& sharedQuotaManager = nullptr);
+     ~OriginStorageManager();
+ 
+     void connectionClosed(IPC::Connection::UniqueID);
+@@ -87,6 +87,7 @@ public:
+     String resolvedPath(WebsiteDataType);
+     bool isActive();
+     bool hasDataInMemory();
++    uint64_t memorySize() const;
+     bool isEmpty();
+     using DataTypeSizeMap = HashMap<WebsiteDataType, uint64_t, IntHash<WebsiteDataType>, WTF::StrongEnumHashTraits<WebsiteDataType>>;
+     DataTypeSizeMap fetchDataTypesInList(OptionSet<WebsiteDataType>, bool shouldComputeSize);
+diff --git a/Source/WebKit/NetworkProcess/storage/SessionStorageManager.cpp b/Source/WebKit/NetworkProcess/storage/SessionStorageManager.cpp
+index fda45c1..fe79096 100644
+--- a/Source/WebKit/NetworkProcess/storage/SessionStorageManager.cpp
++++ b/Source/WebKit/NetworkProcess/storage/SessionStorageManager.cpp
+@@ -47,6 +47,14 @@ bool SessionStorageManager::isActive() const
+     });
+ }
+ 
++uint64_t SessionStorageManager::memorySize() const
++{
++    uint64_t result = 0;
++    for (auto& storageArea : m_storageAreas.values())
++        result += storageArea->memorySize();
++    return result;
++}
++
+ bool SessionStorageManager::hasDataInMemory() const
+ {
+     return std::ranges::any_of(m_storageAreas.values(), [&](auto& storageArea) {
+diff --git a/Source/WebKit/NetworkProcess/storage/SessionStorageManager.h b/Source/WebKit/NetworkProcess/storage/SessionStorageManager.h
+index 588dc71..f37fc10 100644
+--- a/Source/WebKit/NetworkProcess/storage/SessionStorageManager.h
++++ b/Source/WebKit/NetworkProcess/storage/SessionStorageManager.h
+@@ -46,6 +46,7 @@ public:
+     explicit SessionStorageManager(StorageAreaRegistry&);
+     bool isActive() const;
+     bool hasDataInMemory() const;
++    uint64_t memorySize() const;
+     void clearData();
+     void connectionClosed(IPC::Connection::UniqueID);
+     void removeNamespace(StorageNamespaceIdentifier);
 diff --git a/Source/WebKit/Platform/IPC/ArgumentCoders.h b/Source/WebKit/Platform/IPC/ArgumentCoders.h
 index 0d92fe3..39c4432 100644
 --- a/Source/WebKit/Platform/IPC/ArgumentCoders.h
@@ -2460,6 +3075,80 @@ index 0000000..da19b64
 +
 +} // namespace WebKit::LinuxStandIns
 +#endif
+diff --git b/Source/WebKit/Shared/thylacine/SizeInMemory.h b/Source/WebKit/Shared/thylacine/SizeInMemory.h
+new file mode 100644
+index 0000000..06fbabc
+--- /dev/null
++++ b/Source/WebKit/Shared/thylacine/SizeInMemory.h
+@@ -0,0 +1,68 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#pragma once
++
++#include <WebCore/DOMCacheEngine.h>
++#include <WebCore/FormData.h>
++#include <WebCore/HTTPHeaderMap.h>
++#include <WebCore/SharedBuffer.h>
++#include <wtf/StdLibExtras.h>
++
++namespace WebKit {
++
++// What an entry takes beside its own bytes, whatever kind of store it is in.
++static constexpr uint64_t costOfEntry = 256;
++
++inline uint64_t sizeInMemory(const WebCore::HTTPHeaderMap& headers)
++{
++    uint64_t result = 0;
++    for (auto header : headers)
++        result += header.key.length() + header.value.sizeInBytes() + costOfEntry / 4;
++    return result;
++}
++
++inline uint64_t sizeInMemory(const WebCore::DOMCacheEngine::ResponseBody& body)
++{
++    return WTF::switchOn(body, [](const Ref<WebCore::FormData>& form) -> uint64_t {
++        uint64_t result = 0;
++        for (auto& element : form->elements()) {
++            if (auto* bytes = std::get_if<Vector<uint8_t>>(&element.data))
++                result += bytes->size();
++        }
++        return result;
++    }, [](const Ref<WebCore::SharedBuffer>& buffer) -> uint64_t {
++        return buffer->size();
++    }, [](const std::nullptr_t&) -> uint64_t {
++        return 0;
++    });
++}
++
++inline uint64_t sizeInMemory(const WebCore::ResourceRequest& request, const WebCore::ResourceResponse::CrossThreadData& response, const WebCore::DOMCacheEngine::ResponseBody& body)
++{
++    return request.url().string().sizeInBytes() + sizeInMemory(request.httpHeaderFields()) + sizeInMemory(response.httpHeaderFields) + sizeInMemory(body);
++}
++
++} // namespace WebKit
 diff --git a/Source/WebKit/UIProcess/API/APINavigation.cpp b/Source/WebKit/UIProcess/API/APINavigation.cpp
 index 2617848..886c4f5 100644
 --- a/Source/WebKit/UIProcess/API/APINavigation.cpp

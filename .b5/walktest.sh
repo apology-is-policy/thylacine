@@ -467,6 +467,10 @@ STEPS
 run sends --taken <<STEPS
 open=$L?shows#then=sends&$its => sends: its own answered, another's silence | web/taken.html?sends# | - | 2/2
 STEPS
+# The same by the way that every load takes.
+run sends-loads --taken <<STEPS
+open=$L?shows#then=sends&by=ScheduleResourceLoad&$its => sends: its own answered, another's refused | web/taken.html?sends# | - | 2/2
+STEPS
 # The way back has a number, and the page that is left hears it: it asks for another address by it, or says that nothing has come of it.
 run intrudes --taken <<STEPS
 open=$L?leads#then=intrudes&$its => ~intrudes: sent \| web/taken\.html\?.*# \| - \| 2/2
@@ -499,6 +503,96 @@ open=$web/stores.html => stores localhost: nothing | web/stores.html | - | 1/1
 open=$L?pries#$its$framed => pries: its own, nobody else's | /one/taken.html?pries# | /one/ | 2/2
 STEPS
 done
+# A process is for one website. The way to it leads over another one; then that one is opened, and is not shown by the process of before.
+run crosses-over --taken <<STEPS
+open=$web/stores.html => stores localhost: nothing | web/stores.html | - | 1/1
+open=file://$one/a.html => a - - | /one/a.html | /one/ | 2/2
+open=$web/over/taken.html?pries#$its => ~pries: its own, nobody else's \| $o/taken\.html\?pries# \| - \| 3/3
+mark!= => 
+open=file://$one/b.html => b - - | /one/b.html | /one/ | 4/4
+open=$web/w.html => w - - | web/w.html | - | 5/5
+marked= => w - - | web/w.html | - | 5/5 (another process)
+STEPS
+# Windows that hold each other share a process. What their user opens in one of them parts it from the other.
+run parts <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+windows!= => 
+js=window.other = window.open('$web/v.html') => w - - | web/w.html | - | 1/1
+mark!= => 
+window=1 => v - - | web/v.html | - | 1/1
+marked= => v - - | web/v.html | - | 1/1 (the process of before)
+js=location.href = '$other/w.html' => ~w - - \| $o/w\.html \| - \| 2/2
+marked= => ~w - - \| $o/w\.html \| - \| 2/2 \(the process of before\)
+open=$web/v.html => v - - | web/v.html | - | 3/3
+marked= => v - - | web/v.html | - | 3/3 (another process)
+STEPS
+# A frame of another website opens a window and writes into it. The window has the frame's address then, says the page's process, and nobody is ended for that.
+cat > writes.html <<'PAGE'
+<!DOCTYPE html><title>writes</title><script>onmessage = () => { const page = window.open('', 'written'); page.document.open(); page.document.write('<!DOCTYPE html><title>written</title>'); page.document.close(); };</script>
+PAGE
+run writes <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+windows!= => 
+js=window.inner = document.body.appendChild(Object.assign(document.createElement('iframe'), { src: '$other/writes.html' })) => w - - | web/w.html | - | 1/1
+js=inner.contentWindow.postMessage('go', '*') => w - - | web/w.html | - | 1/1
+window=1 => ~written \| about:blank \| - \| ./.
+STEPS
+# A local page opens a website in a window of its own, and that one's process does not hear who did.
+run opens <<STEPS
+open=file://$one/a.html => a - - | /one/a.html | /one/ | 1/1
+windows!= => 
+js=window.other = window.open('$web/w.html') => a - - | /one/a.html | /one/ | 1/1
+window=1 => w - - | web/w.html | - | 1/1
+STEPS
+# What a browser keeps in memory alone has an end, 64 MB for all of a page's stores together: what lies there counts, not how often something was written.
+cat > fills.html <<'PAGE'
+<!DOCTYPE html><title>...</title><script>
+const piece = size => new Uint8Array(size << 20), later = milliseconds => new Promise(done => setTimeout(done, milliseconds));
+(async () => {
+    const base = await new Promise((done, fail) => { const open = indexedDB.open('fill', 1); open.onupgradeneeded = () => open.result.createObjectStore('fill'); open.onsuccess = () => done(open.result); open.onerror = () => fail(open.error); });
+    const put = key => new Promise((done, fail) => { const change = base.transaction('fill', 'readwrite'); change.objectStore('fill').put(piece(1), key); change.oncomplete = done; change.onabort = () => fail(change.error); });
+    const upTo = async (most, act) => { let n = 0; try { for (; n < most; n++) await act(n); } catch (error) { return [n, error.name]; } return [n, 'nothing']; };
+    const [again] = await upTo(100, () => put(0)), [kept, why] = await upTo(80, n => put(n + 1));
+    const [, cache] = await upTo(1, async () => (await caches.open('fill')).put('http://localhost/fill', new Response(piece(8))));
+    sessionStorage.setItem('fill', 'x'.repeat(2 << 20)); await later(500);
+    document.title = `fills: ${again} times the same, ${kept > 50 && kept < 64 ? 'then up to the end' : `then ${kept}`}: ${why}, ${cache}, ${sessionStorage.getItem('fill') ? 'and more in the tab' : 'nothing more in the tab'}`;
+})().catch(error => { document.title = `fills: ${error}`; });
+</script>
+PAGE
+cp fills.html one/
+full="fills: 100 times the same, then up to the end: QuotaExceededError, QuotaExceededError, nothing more in the tab"
+run fills <<STEPS
+open=file://$one/fills.html => $full | /one/fills.html | /one/ | 1/1
+STEPS
+run fills-website <<STEPS
+open=$web/fills.html => $full | web/fills.html | - | 1/1
+STEPS
+# Workers of a website. One that is asked for in the name of another process is refused, and none runs in a local page's process.
+run works --taken <<STEPS
+open=$L?leads#then=works&$its => works: its own registered, for another refused | web/taken.html?works# | - | 2/2
+STEPS
+run works-quietly --taken <<STEPS
+open=$L?leads#then=works&quiet=1&$its => works: sent | web/taken.html?works# | - | 2/2
+back => leads: here | /one/taken.html?leads# | /one/ | 1/2
+STEPS
+# Nobody hands in the script of another website's worker, speaks to that worker, or has it forgotten.
+there="navigator.serviceWorker.getRegistration('/scope/').then(async is => { document.title = (is?.active ? 'a worker' : 'no worker') + ', heard ' + (await (await caches.match('/heard'))?.text() ?? 'nothing'); })"
+run finishes --taken <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=navigator.serviceWorker.register('/slow/own.js', { scope: '/scope/' }) => w - - | web/w.html | - | 1/1
+open=$other/taken.html?finishes#$its => ~finishes: sent \| $o/taken\.html\?finishes# \| - \| 2/2
+open=$web/w.html => w - - | web/w.html | - | 3/3
+js=$there => no worker, heard nothing | web/w.html | - | 3/3
+STEPS
+for w in meddles speaks; do run "$w" --taken <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=navigator.serviceWorker.register('/own.js', { scope: '/scope/' }) => w - - | web/w.html | - | 1/1
+js=$there => a worker, heard nothing | web/w.html | - | 1/1
+open=$other/taken.html?meddles#$([ $w = meddles ] || echo 'speaks=1&')$its => ~meddles: sent \| $o/taken\.html\?meddles# \| - \| 2/2
+open=$web/w.html => w - - | web/w.html | - | 3/3
+js=$there => a worker, heard nothing | web/w.html | - | 3/3
+STEPS
+done
 run fails --taken <<STEPS
 open=$L?leads#then=fails&$its => ~fails: sent \| web/taken\.html\?fails# \| - \| 2/2.*
 back => ~leads: here \| /one/taken\.html\?leads# \| /one/ \| 1/2.*
@@ -509,6 +603,11 @@ STEPS
 # A website says that its page is another website's.
 for w in part open; do run "says-$w-site" --taken <<STEPS
 open=$web/taken.html?says#by=$w&site=1&$its => says: sent | web/taken.html?came# | - | 1/1
+STEPS
+done
+# The same on its way to a page of its own, which comes then: as where it goes, where it is sent on to, and by one more word.
+for w in start sent-on moved; do run "says-$w-site" --taken <<STEPS
+open=$web/taken.html?says#by=$w&site=1&comes=1&$its => ~ ?\| about:blank \| - \| 2/2.*
 STEPS
 done
 run poses --taken <<STEPS
