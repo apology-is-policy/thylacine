@@ -28,25 +28,30 @@ driver "cardfs" {
 // This is an internal service identity, never a match in the discovery
 // database. Only a selected card boot without a live power key can use it.
 // The empty allowance confines it to a leaf even without CAP_HW_CREATE.
-pub const SHUTDOWN: &str = libdriver::manifest::SHUTDOWN_KEEPER;
-const KEEPER: &str = r#"
-driver "power-key" {
+pub use libdriver::manifest::SHUTDOWN_KEEPER as SHUTDOWN;
+
+pub fn shutdown() -> Result<(Manifest, BoundResources)> {
+    // The node, manifest and driver's probe share the same identity.
+    // Only constants go into the manifest, never device-tree data.
+    let text = format!(
+        r#"
+driver "power-key" {{
     abi = 1
-    binds = ["thylacine,shutdown"]
-    needs {
+    binds = ["{SHUTDOWN}"]
+    needs {{
         mmio = "none"
         irq = "none"
         dma = "none"
-    }
-    serves = "none"
+    }}
+    serves = "{none}"
     lifecycle = persistent
     restart = always
     caps = ["power", "tcb-dial"]
-}
-"#;
-
-pub fn shutdown() -> Result<(Manifest, BoundResources)> {
-    let m = Manifest::parse(KEEPER).map_err(|_| "bad shutdown manifest")?;
+}}
+"#,
+        none = libdriver::manifest::SERVES_NONE,
+    );
+    let m = Manifest::parse(&text).map_err(|_| "bad shutdown manifest")?;
     let node = DeviceNode::from_compatible(
         "card shutdown",
         NodeResources {

@@ -51,11 +51,18 @@ right. Its `READY` promises an open writer on `/ctl/power`. A clean exit
 is also restartable within the usual budget. Each restart repeats the
 same grant. The regular PL061 policy is unchanged.
 
+Both the synthetic node and its manifest take the identity from
+`libdriver::manifest::SHUTDOWN_KEEPER`. The driver's
+`power_key::without_a_button` checks the decoded grant. The host test
+executes that check on Warden's actual descriptor at each launch.
+
 Warden then waits for cardfs to post `/srv/card` and say `READY`, checks
 both children for exit, then reports its own readiness (`STAYING` without
 a display). A failed card start or failed publication rolls back the new
-keeper. A failed second keeper check stops the card. Publication does
-not guarantee that either child survives. The card PID is watched outside
+keeper. Only a zero result from the targeted nonblocking wait counts
+as live. On a keeper exit or wait error during the probe, Warden stops
+the card without signalling the unconfirmed keeper PID. Publication
+does not guarantee that either child survives. The card PID is watched outside
 the restart set. The sole client's existing partition files cannot follow a
 new server. On a card exit, `reap` retires that PID before any other wait
 or spawn, distinguishes clean shutdown from failure and drains the current

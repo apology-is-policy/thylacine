@@ -3,10 +3,10 @@
 28 December 2026. This is the broker part of
 [the board storage design](BOARD-STORAGE-DESIGN.md), sections 4 and 6–8.
 The first broker changes build on Leda's card server at `37143511f`.
-For a guest boot include Leda's `card-server` through `8c4a17370` or its
-equivalent. That includes the byte service fix (`43ed2c2a6`), revised
-card probe (`26994207d`), buttonless `power-key` (`34ca84a6d`) and
-shutdown checks. An older driver cannot satisfy the new handshake.
+For a guest boot use the combined tree through `aec2bab17` or its
+equivalent. It includes the byte service fix, revised card probe,
+buttonless `power-key`, shutdown checks and the shared keeper identity.
+An older driver cannot satisfy the new handshake.
 A boot through both disk services is still pending.
 
 ## Running the checks
@@ -140,6 +140,26 @@ exit status on a card boot remains 1 when no service needs supervision.
   It simulates file access, device enumeration, ordinary drivers, waits,
   time and process creation. It cannot establish that the driver actually
   holds the writer, the kernel grants the allowance or the save succeeds.
+
+## Round 54B review
+
+**F6.** A wait error could pass for a live keeper without a test failing.
+Warden already checks for exactly zero from a nonblocking wait on the
+keeper's PID. The tests now cover a negative return before reusing a
+button and after probing the card, with either kind of keeper. After a
+failed second check, Warden stops and reaps the known card child. It
+does not signal the uncertain PID or publish readiness.
+
+The Warden host test used to compare the decoded keeper descriptor with
+its own copy of the expected name. Now the manifest, node and driver
+share `libdriver::manifest::SHUTDOWN_KEEPER`. The host test passes
+the decoded argument to `power_key::without_a_button` on first launch
+and restart. The same driver decision must select the hardware path for
+a PL061 grant. The test changes the keeper name after encoding and
+separately changes the wait test to accept an error. Each fault must
+build and fail its named regression. These checks cover the driver's
+descriptor decision. Only a guest can exercise the subsequent file open
+and readiness write.
 
 ## Verification and remaining work
 

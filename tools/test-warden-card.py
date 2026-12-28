@@ -2,9 +2,9 @@
 """Exercise Warden's CM4 grant, command, readiness and exit handling without a guest.
 
 The CM4 fixture is the kernel board tests' tree. The broker and cardfs parsers,
-grant resolution and descriptor codec are real. Stub out process and hardware
-operations. Pass --mutants to plant faults one by one. Build into a temporary
-directory with the selected host rustc.
+grant resolution, descriptor codec and power-key probe decision are real.
+Stub out process and hardware operations. Pass --mutants to plant faults one
+by one. Build into a temporary directory with the selected host rustc.
 """
 from pathlib import Path
 import argparse
@@ -38,6 +38,11 @@ def tree(out):
 # Each mutant must build and fail the named test. A syntax error, timeout
 # or unrelated test failure is not evidence that the regression was caught.
 MUTANTS = [
+    ('wrong-keeper-identity', 'let allow = to_allowance(grant);',
+     'let desc = desc.replace(libdriver::manifest::SHUTDOWN_KEEPER, "wrong,keeper"); let allow = to_allowance(grant);',
+     'card_boot_needs_a_keyless_keeper_if_no_button_is_ready'),
+    ('keeper-wait-error-is-live', 'T_WAIT_WNOHANG, &mut status) == 0',
+     'T_WAIT_WNOHANG, &mut status) <= 0', 'keeper_wait_error_stops_card_before_publication'),
     ('inherited-allowance', '.caps(hardware | extra).allowance(allow)', '.caps(hardware | extra)',
      'card_boot_needs_a_keyless_keeper_if_no_button_is_ready'),
     ('keeper-hardware', 'if grant.compatible == card::SHUTDOWN { 0 }', 'if false { 0 }',
@@ -84,6 +89,8 @@ def main(work, mutants):
         base = USR if name == 'cardfs' else USR / 'lib'
         deps = ['--extern', 'sdhci', '--extern', 'ninep'] if name == 'cardfs' else []
         compile_rust('--crate-type=rlib', '--crate-name', name, base / name / 'src/lib.rs', *deps)
+    compile_rust('--crate-type=rlib', '--crate-name', 'power_key', USR / 'power-key/src/lib.rs',
+                 '--extern', 'libdriver')
 
     # Keep one copy of each decision. Extract at function boundaries, so
     # a rename makes the test fail to build instead of testing stale code.
@@ -137,7 +144,8 @@ def main(work, mutants):
     def build(files):
         for path, code in files.items():
             (work / path).write_text(code)
-        compile_rust('--test', 'test.rs', '--extern', 'libdriver', '--extern', 'cardfs', '-o', 'check')
+        compile_rust('--test', 'test.rs', '--extern', 'libdriver', '--extern', 'cardfs',
+                     '--extern', 'power_key', '-o', 'check')
 
     build(sources)
     subprocess.run([work / 'check'], cwd=work, check=True, timeout=30)

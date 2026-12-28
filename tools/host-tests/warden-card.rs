@@ -2,6 +2,7 @@
 extern crate alloc;
 mod card;
 
+use libdriver::manifest::{SERVES_NONE, SHUTDOWN_KEEPER};
 use libdriver::resource;
 use libdriver::{
     best_match, resolve, resolve_gathered, BoundResources, DeviceId, DeviceNode, Disposition, Due,
@@ -410,6 +411,9 @@ impl Command {
         assert_eq!((allow.irq_count, allow.pci_count, allow.dma_max), (0, 0, 0));
         let grant = BoundResources::parse_descriptor(&self.args[0]).unwrap();
         if self.power {
+            // Apply the driver's own probe decision to the bytes from argv,
+            // on both the initial launch and every restart.
+            assert_eq!(power_key::without_a_button(&grant), Ok(true));
             assert_eq!(self.caps, T_CAP_POWER | T_CAP_TCB_DIAL);
             assert_eq!(self.perm, 0);
             assert_eq!(self.args.len(), 1);
@@ -417,8 +421,8 @@ impl Command {
             assert_eq!(
                 grant,
                 BoundResources {
-                    compatible: "thylacine,shutdown".into(),
-                    serves: "none".into(),
+                    compatible: SHUTDOWN_KEEPER.into(),
+                    serves: SERVES_NONE.into(),
                     ..Default::default()
                 }
             );
@@ -605,7 +609,9 @@ mod libthyla_rs {
                 l.shutdown_checks += 1;
                 match l.mode {
                     "button-dead" => 90,
+                    "button-untracked" => -1,
                     "keeper-lost" if l.starts > 0 => 90,
+                    "keeper-untracked" | "button-probe-untracked" if l.starts > 0 => -1,
                     _ => 0,
                 }
             });
@@ -629,7 +635,10 @@ mod libthyla_rs {
                 }
                 return 0;
             }
-            if l.mode == "lost" {
+            if matches!(
+                l.mode,
+                "lost" | "keeper-untracked" | "button-probe-untracked"
+            ) {
                 return -1;
             }
             if l.mode == "mixed" {
@@ -866,14 +875,20 @@ impl DtbSource {
             return vec![DeviceNode::from_compatible(
                 "pretender",
                 NodeResources {
-                    compatible: vec!["thylacine,shutdown".into()],
+                    compatible: vec![SHUTDOWN_KEEPER.into()],
                     ..Default::default()
                 },
             )];
         }
         if matches!(
             mode(),
-            "bind-failed" | "button" | "no-button" | "button-dead" | "two-buttons"
+            "bind-failed"
+                | "button"
+                | "no-button"
+                | "button-dead"
+                | "button-untracked"
+                | "button-probe-untracked"
+                | "two-buttons"
         ) {
             vec![DeviceNode::from_compatible(
                 "gpio",
@@ -910,6 +925,8 @@ fn run_virtio_mmio_source(_: (u64, u64), _: &[DeviceNode]) -> Vec<DeviceNode> {
 fn supervise(m: &Manifest, g: &BoundResources, _: &str, r: &mut Residents) -> Disposition {
     assert_eq!(m.name, "power-key");
     assert_eq!(g.compatible, "arm,pl061");
+    let grant = BoundResources::parse_descriptor(&g.to_descriptor().unwrap()).unwrap();
+    assert_eq!(power_key::without_a_button(&grant), Ok(false));
     if mode() == "bind-failed" {
         return Disposition::Failed;
     }
@@ -996,7 +1013,7 @@ fn real_button_is_reused_or_fails_closed() {
         (1, 1, 2, 0)
     );
     assert_eq!(l.line, b"STAYING\n");
-    for mode in ["two-buttons", "button-dead"] {
+    for mode in ["two-buttons", "button-dead", "button-untracked"] {
         let (rc, l) = boot(mode, true, fixture());
         assert_eq!((rc, l.starts, l.shutdown_starts), (1, 0, 0));
         assert!(l.line.is_empty());
@@ -1024,6 +1041,26 @@ fn keeper_death_during_probe_stops_card() {
     assert_eq!((rc, l.starts, l.shutdown_starts), (1, 1, 1));
     assert_eq!((l.kills, l.waits, l.shutdown_kills), (1, 1, 0));
     assert!(l.line.is_empty());
+}
+#[test]
+fn keeper_wait_error_stops_card_before_publication() {
+    // WNOHANG returns zero only for a matching live child. A negative
+    // result cannot authorize publication or a kill by the uncertain PID.
+    for (mode, launched, checks) in [("keeper-untracked", 1, 1), ("button-probe-untracked", 0, 2)] {
+        let (rc, l) = boot(mode, true, fixture());
+        assert_eq!(
+            (rc, l.starts, l.shutdown_starts),
+            (1, 1, launched),
+            "{mode}"
+        );
+        assert_eq!(l.shutdown_checks, checks);
+        assert!(l.line.is_empty(), "published after a wait error in {mode}");
+        assert!(l
+            .messages
+            .contains("shutdown keeper disappeared during card startup"));
+        assert_eq!((l.kills, l.waits), (1, 1));
+        assert_eq!((l.shutdown_kills, l.shutdown_waits, l.reaps), (0, 0, 0));
+    }
 }
 #[test]
 fn rollback_only_the_keeper_created_here() {
