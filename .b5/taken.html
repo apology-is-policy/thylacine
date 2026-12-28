@@ -378,13 +378,13 @@ const deeds = {
     // object of the error over E's own context connection; E hears that message and sends it again for every number below its own. The bank's worker was made
     // first, so its number is among them, and the bank's page hears E's error on a worker that is not E's.
     'shares-numbers': async () => {
-        const name = 'WebSharedWorkerServerToContextConnection_PostErrorToWorkerObject', wanted = id(name);
+        const wanted = id('WebSharedWorkerServerToContextConnection_PostErrorToWorkerObject');
         const nameById = {}; for (const k in IPC.messages) nameById[IPC.messages[k].name] = k;
         const seen = new Set(); let got = null;
         IPC.addOutgoingMessageListener('Networking', m => { seen.add(m.name); if (m.name === wanted && !got) got = m; });
         new SharedWorker('/breaks.js', 'evil');
-        for (let i = 0; i < 40 && !got; i++) await later(250);
-        if (!got) { const w = [...seen].map(n => nameById[n] || n).filter(s => /Worker/i.test('' + s)); return tell('no post; workers=' + (w.join(',') || 'none')); }
+        await later(3000);
+        if (!got) { const w = [...seen].map(n => nameById[n] || n).filter(s => /Worker|Shared/i.test('' + s)); return tell('post=no seen=[' + w.join(',') + ']'); }
         const whole = body(got), mine = numberAt(whole, 0);
         for (let n = 1n; n < mine; n++) IPC.sendMessage('Networking', got.destinationID, got.name, withNumber(whole, 0, n));
         await later(500); tell('sent');
