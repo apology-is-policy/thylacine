@@ -373,7 +373,13 @@ that is named twice ends the start (`BOOTARG_TWICE`), two slots as well. A name 
 `card_open` connects to `/srv/card` once, opens `2` for reading alone and `3` for both, and drops the connection. `sd_start` then
 gives a stratumd its one file as descriptor 3 (`--device-fd 3`), without `CAP_HW_CREATE`, and closes joey's own. The mount of the card is
 not LOOSE, and its server keeps the kernel from caching it. `tools/test-joey-disks.py` runs these functions over a made-up card server and a
-made-up spawn: what is said, and what each stratumd is born with. In a guest the card's half has not run yet.
+made-up spawn: what is said, and what each stratumd is born with. In a guest it ran first on 2026-12-28, on QEMU's Raspberry Pi: both stratumds
+came up from the card, and the ladder ran with its root there.
+
+**A machine without a network device** has no netd, no `/net`, and goes on. Of the ladder's rungs the ones that need `/net` stand inside its mount;
+`/go-net` stands behind it and is fatal, so such a machine did not start. It is left out in words of its own now where warden's ready line
+names no netd (`netd_kept`). Where netd was there and is gone, it runs and ends the start, as before. The suite's guest has a device, so
+`tools/check-arc-gates.sh` takes those words for a failure (its case GS).
 
 What goes where is found out on the two bare trees, before the pivot and before the first mount: a walk
 through the namespace would cross into what is mounted by then. `sysdisk_plan` starts from the system's top

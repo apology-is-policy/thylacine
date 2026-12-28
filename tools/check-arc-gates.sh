@@ -657,6 +657,10 @@ joey: CLADE-GATES cl4=PASS gl=PASS storm=MISSING cxx=PASS"
     # GH: a skip claim backed by another probe's skip line only.
     expect_go GH-wrong-skip-line 1 -              "${GO_PASS_ALL/fs=PASS/fs=SKIPPED}
 $(go_skip_prose exec)"
+    # GS: a machine without a network device leaves go-net out in words of its own.
+    # The suite's guest has one, so here that is a failure and no skip.
+    expect_go GS-no-net-device   1 -              "${GO_PASS_ALL/net=PASS/net=SKIPPED}
+joey: go-net left out: warden found no network device"
     # GI: the fs prefix must not read goroutines' or another key's value.
     expect_go GI-key-prefix      1 -              "${GO_PASS_ALL/ fs=PASS/ xfs=PASS}"
     require_go=1
