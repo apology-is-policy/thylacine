@@ -9,7 +9,7 @@ guarded-by: [inv-i21, inv-i18, inv-i8, inv-i9, inv-i48]
 validated-by: [spec-sched-alpha, spec-sched-oncpu, spec-sched-tickless, spec-sched-rebalance, spec-sched-ctxsw, spec-thread-reap, gate-smp]
 locks: [lock-runq]
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -244,7 +244,28 @@ a different question -- is anything queued here at all -- and the #363
 loop and `sched_yield_hint` ask that one, because a pinned thread queued
 on a CPU is work only that CPU can run.
 
-**Secondary bring-up** (`kernel/smp.c`). PSCI `CPU_ON` at the computed PA
+**The plan comes before the first start** (2026-12-28). `smp_init` is called once, with
+a PSCI or without one, and first asks of every CPU that is on in the device tree
+whether it can be started: the numbers are 0 to N-1 with this CPU as 0, since a
+CPU's slot is its number; each has a way to be started that we know; and one that
+waits in a spin table has a word of its own, in our RAM, that is still zero. If any
+answer is no, the boot stops and names the CPU and the reason. A CPU that has been
+let go cannot be called back, so nothing is written before all have answered.
+
+- **A word that two CPUs wait for lets both go**, and the second would take itself
+  for the one that was meant. `waits_alone` counts the word over the whole tree, the
+  CPUs that are off and this one included, for those wait there too.
+- **A CPU without `enable-method` is PSCI's.** One with a method that nobody knows, no
+  CPU at all, or more than `DTB_MAX_CPUS` stops the boot as well.
+
+**The word of a spin table** is read by a CPU whose caches are off. So it is stored
+through the direct map, cleaned to memory (`dc civac`, `dsb sy`), and then the event
+is sent (`sev`). The other words of its line are firmware's, and go back as they were.
+That CPU gets no argument from its loader: `secondary_spin_entry` takes the index from
+MPIDR_EL1, which the plan has found to be the same thing. No emulator has caches, so
+whether this suffices on a board is reasoned (Linux does the same), not seen.
+
+**Secondary bring-up** (`kernel/smp.c`). PSCI `CPU_ON`, or the word, at the computed PA
 of the `secondary_entry` trampoline; the trampoline flips `g_cpu_online`,
 applies PAC keys, programs the MMU, and long-branches to `per_cpu_main`
 at the high VA, the trampoline having installed VBAR there first (#214).
@@ -252,7 +273,8 @@ at the high VA, the trampoline having installed VBAR there first (#214).
 the high-VA table; since 2026-10-27 it re-sets nothing), enables FP and EL0 counter
 access, brings up per-PE debug and hardware identity, creates and parks
 this CPU's idle in TPIDR_EL1, runs `sched_init`, brings up the per-CPU
-GIC and attaches the IPI, then flips `g_cpu_alive` — the flag the boot
+GIC and attaches the IPI, then flips `g_cpu_alive` (release, for the waiter's
+acquire) — the flag the boot
 CPU actually waits on, because it is the one that proves PAC/MMU/VBAR all
 worked.
 
@@ -387,13 +409,15 @@ re-entrancy guard is recorded here and nowhere in a Mechanism section
   only touches a capacity when it reads true. Dormant on uniform targets,
   correct the day a heterogeneous DTB activates it.
 - **`per_cpu_main` asserts `cpu_idx == smp_cpu_idx_self()`** (RW-2 2A-F4).
-  The PSCI context id names the slot the CPU initializes; MPIDR.Aff0
+  The PSCI context id names the slot the CPU initializes (behind a spin table it is
+  the CPU's own number already); MPIDR.Aff0
   names the slot every *runtime* access resolves. On a sparse or
   cluster-MPIDR board they diverge, and the CPU then silently aliases
   another CPU's live `CpuSched` — whose single-slot handoffs would be
   written by two CPUs. A bounds check cannot detect aliasing; the
   equality check makes the dense-Aff0 assumption fail loud on the first
-  board that breaks it.
+  board that breaks it. Since 2026-12-28 the plan refuses such a tree before anybody is
+  started; this check is what is left for a tree that lies.
 
 ## Invariants enforced
 
@@ -413,13 +437,11 @@ re-entrancy guard is recorded here and nowhere in a Mechanism section
 
 ## Error paths
 
-`smp_init` degrades rather than extincts: a malformed DTB is treated as
-UP; missing PSCI holds the secondaries with a message; a CPU count over
-`DTB_MAX_CPUS` is capped; a PSCI failure or bring-up timeout logs which
-stage failed (trampoline vs `per_cpu_main`) and continues with fewer
-CPUs. The boot proceeds on however many came up.
+`smp_init` extincts rather than degrades: a plan that does not hold ends the boot
+before the first start, and a CPU that PSCI refuses or that does not come up in its
+second ends it after a line that says how far it got. There is no fallback to one CPU.
 
-Inside `per_cpu_main` the posture inverts — every failure is an
+Inside `per_cpu_main` too every failure is an
 extinction (invalid index, the MPIDR aliasing check, a failed
 `gic_init_secondary`/`gic_attach`/`gic_enable_irq`, a NULL idle), because
 a half-initialized CPU that reaches the idle loop is worse than no CPU.

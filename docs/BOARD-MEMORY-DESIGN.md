@@ -425,4 +425,18 @@ than planned, or was found on the way:
   its count of bits says anything about readiness; that 262 ms are enough; that a pull which began well ends well. And a
   generator that warms up is not started again by whoever is in a hurry: with reseeds less than 262 ms apart it would
   never give a word.
-- CPUs without PSCI (spin tables at 0xd8) are the piece after it; Astra's points are in #bare-metal 935.
+
+## 16. The CPUs that wait in a spin table, as built (2026-12-28)
+
+- armstub8 and QEMU's stub keep CPUs 1 to 3 in a loop that reads a word each, at 0xe0, 0xe8 and 0xf0, with the MMU and the
+  caches off, at EL2, `CPUECTLR_EL1.SMPEN` set by the stub. `smp_init` writes the entry's address into the word, cleans the
+  line to memory and sends the event. The words share one line, and behind 0xf8 lies what the stub keeps for itself: the
+  line is written back as it was read.
+- **All or nobody** (Astra, 935 and 954). The whole plan is asked first: numbers 0 to N-1, this CPU is 0, a known way for
+  each, each word in our RAM, zero, and waited for by one CPU alone in the whole tree. What does not hold stops the boot
+  with the CPU and the reason. The fallback to one CPU is gone: nothing ever tested it.
+- First run (GitHub 52213708188, QEMU 11.2.0): 4/4 CPUs on both Raspberry Pi cases, and the kernel's suite to its end.
+- **Not shown by any emulator**: the clean to memory, for none has caches. Astra compared the four instructions with
+  Linux's and found nothing missing (953).
+- Boards: `cpus_turned_round`, `a_cpu_is_off`, `a_cpu_out_of_line`, `a_cpu_of_another_kind`, `a_cpu_waits_nowhere`,
+  `a_cpu_let_go_before`, `two_for_one_word`, `no_cpu_is_on`, `a_cpu_does_not_come`.

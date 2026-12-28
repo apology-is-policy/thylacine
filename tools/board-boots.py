@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The entry of the kernel and its console on boards that QEMU's `virt` is not.
+"""The entry of the kernel, its console and its CPUs on boards that QEMU's `virt` is not.
 
 usage: tools/board-boots.py --logs DIR [--jobs N] [--only NAME...] [--pi] [--list]
                                 [--no-generator] [--seconds N] [--went REGEX]
@@ -207,7 +207,9 @@ RNG = "soc/rng@7e104000"
 
 def pi4(console: bytes | None = None):
     def change(t: list[tuple]) -> None:
-        """The second bank ends where QEMU's memory does, and there is no file system."""
+        """The second bank ends where QEMU's memory does, there is no file system, and the words that
+        tools/run-vm.sh gives a machine with more than one CPU are there."""
+        prop(t, "chosen", "bootargs", b"thylacine.smp\0")
         prop(t, "memory@0", "reg", struct.pack(">6I", 0, 0, 0x3B400000, 0, 0x40000000, 0x40000000))
         prop(t, "chosen", "linux,initrd-start", None)
         prop(t, "chosen", "linux,initrd-end", None)

@@ -57,7 +57,8 @@ is refused before the BSS clear destroys it; only its header is read for that. N
 console to speak on: the number stays in `_boot_stop` (1 and 2), for whoever can read the memory.
 
 **Establish the exception level.** `CurrentEL` selects between proceeding directly and
-`drop_to_el1`, which the secondaries take as well where PSCI starts them at EL2. The architecture
+`drop_to_el1`, which the secondaries take as well where they start at EL2, by PSCI or out of a
+spin table (`secondary_spin_entry`, [[sub-kernel-sched-smp]]). The architecture
 leaves the EL2 registers undefined at reset and firmware need not have set them, so each one that
 has a say in what EL1 may do is given a value: no stage 2 and no trap, FP and the PMU left to EL1,
 the counters with no offset, EL2's own timer off, the ID registers answering as they are, the
@@ -289,7 +290,8 @@ register and written to memory only after the clear.
   assertions over symbols that `kaslr.c` exports ([[sub-kernel-kaslr]]).
 - `tools/board-boots.py` drives the entry on boards that QEMU's own is not: the image and the
   tree in other places, no tree, a tree over the image, memory in two banks with a hole, a console
-  that is off, unknown or missing, an interrupt controller whose frames have no place. Two of its
+  that is off, unknown or missing, an interrupt controller whose frames have no place, CPUs in another
+  order, off, or with no way to be started. Two of its
   boards are QEMU's Raspberry Pi 4 with the uConsole's own tree. The clean lines that a board's loader leaves behind are not
   among them: no emulator has a cache.
 

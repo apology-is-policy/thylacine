@@ -101,7 +101,7 @@ shorter list. `dtb_next_memreserve` reads the header's table, `dtb_next_reserved
 children of every `/reserved-memory` that are not off; one without registers asks for room somewhere
 and names no place; `placed` tells it from one whose registers cannot be read.
 `dtb_next_release` gives the words that start the CPUs which wait in firmware's code, of
-disabled CPUs too. `dtb_chosen_initrd` gives the place of the initial file system: two
+disabled CPUs too: the map holds their pages, and the start of the CPUs counts who waits for a word. `dtb_chosen_initrd` gives the place of the initial file system: two
 addresses of one or two cells, both in one `/chosen` and once, or `BAD`; half a pair is not
 "no file system". [[sub-kernel-mm-phys]] makes the map of memory from all of this.
 
@@ -124,10 +124,17 @@ above it: `dtb_next_node` gives the nodes in the tree's order, and `node_prop` o
 property of one node, with a third answer for a property that is there twice. So
 **the order of the properties within a node does not matter** to them; it is not
 guaranteed, and a node's `compatible` does come after its `reg` for the console on
-the reference platform. The list of the CPUs still collects what it finds of a node
-on a stack by depth and answers at the node's closing token, and the
-power-management node is found with a flag, which is enough for a node known by
-its name.
+the reference platform. The power-management node is found with a flag, which is enough
+for a node known by its name.
+
+**The CPUs** (`dtb_cpu`, 2026-12-28) are the children of `/cpus` that are on and whose
+`device_type` is "cpu", in the order of their numbers, whatever the order in the tree. A
+number is a `reg` as wide as `/cpus` says, with no size, and only affinity bits in it; a
+CPU without such a one comes last, with a number that none has. With it come its
+capacity and the way it is started: PSCI, a word to wait for, none named, or one that
+nobody knows or that contradicts itself. The table is read once and holds the first
+eight; the count is of all. Until then any node with that `device_type` counted, wherever
+it stood and whether or not it was on, by one cell of its `reg`.
 
 **A device's interrupt** (`dtb_node_spi`, 2026-12-28) is asked of the node that its registers are
 from, since the next node of its kind is another device: until then the clock's line could come
@@ -227,7 +234,7 @@ nested node; since 2026-12-28 the boot's own reads of `/chosen` do the same.
 
 One file-scope record: readiness, the original base, the block offsets and sizes
 taken from the header, and — after relocation — kernel virtual addresses for the
-structure and strings blocks. A single cached CPU count, computed on first ask.
+structure and strings blocks. The table of the CPUs, read on the first ask.
 
 The walker itself is three fields: a cursor, an end, and a depth. The stacks by
 depth are per-call locals, and `dtb_init` refuses a tree that is deeper.
@@ -236,8 +243,8 @@ depth are per-call locals, and `dtb_init` refuses a tree that is deeper.
 
 None by construction. Initialization, relocation and the wipe of the seeds all
 happen on the boot CPU before secondaries exist; everything afterwards is
-read-only. The cached CPU
-count is written once during that window.
+read-only. The table of the CPUs is
+written once during that window.
 
 ## Invariants enforced
 
@@ -308,9 +315,6 @@ None open. [[seam-dtb-blob-internally-trusted]] closed on 2026-12-28.
 **A node of a kind answers alone.** `dtb_get_compat_reg_n` asks the first enabled
 node of the kind; when its registers are `BAD` it is false, and a second node of the
 same kind is not tried.
-
-**The CPUs are still read by an older walk**, which takes one cell of `reg` for a
-CPU's number and does not look at its parent's width.
 
 ## Provenance
 
