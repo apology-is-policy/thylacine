@@ -808,7 +808,7 @@ void boot_main(void) {
     // against userspace SYS_IRQ_CREATE claim in irqfwd_init (above). Spawned
     // after sched_init + kproc + bootcpu_idle so the kthread can block + be
     // scheduled; RX bytes arriving before it runs simply sit in the ring.
-    uart_rx_init();
+    const u32 typed_early = uart_rx_init();
     if (!gic_attach(UART_INTID_PL011, uart_irq_handler, NULL))
         extinction("boot_main: gic_attach(uart) failed");
     if (!gic_enable_irq(UART_INTID_PL011))
@@ -876,6 +876,11 @@ void boot_main(void) {
     uart_puts("  cons:  UART RX live (INTID ");
     uart_putdec((u64)UART_INTID_PL011);
     uart_puts("); console_mgr kthread up\n");
+    if (typed_early) {
+        uart_puts("  cons:  typed before it listened: ");
+        uart_putdec(typed_early);
+        uart_puts("\n");
+    }
 
     uart_puts("  sched:   bands=3 (INTERACTIVE/NORMAL/IDLE) runnable=");
     uart_putdec((u64)sched_runnable_count());

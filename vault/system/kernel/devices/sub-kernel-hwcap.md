@@ -457,8 +457,11 @@ Electrical quiescence and shared-INTx endpoints are implemented and pass boot
 and Instrument regressions. MSI-X delivery and the full interrupt verification
 matrix remain unfinished. Layout, alias and function-retention tests pass.
 
-Kernel MMIO reservation includes DTB-translated GICv2m and ITS frames, even
-when unreferenced by PCI or disabled. Overlapping kernel regions are merged as
+Kernel MMIO reservation includes GICv2m and ITS frames, even when unreferenced
+by PCI or disabled. They are held twice, since neither reader is enough by itself: as the reader of MSI
+controllers finds them (`dtb_msi_controller_n`, which follows every `ranges` but passes over a node that lacks a
+property), and since 2026-12-28 by their kind (`arm,gic-v3-its`, `arm,gic-v2m-frame`), which follows no `ranges`. A driver
+that had one could send any interrupt. Overlapping kernel regions are merged as
 a union; overlap alone is not full coverage. Overflow and non-kernel collisions
 fail closed. The guest regression covers extending tails, transitive unions and
 rejection without losing prior protection.
@@ -479,6 +482,9 @@ exclusive KObj_MMIO claims at that placement. An unexpected geometry change
 fails; live PCI mappings/endpoints still retain the old function claim and
 prevent reassignment. This bounds aperture consumption across driver restarts
 and supplies stable addresses for kernel-owned MSI routing/reset mappings.
+They are made by `kobj_mmio_map_kernel` (2026-12-28), which takes registers inside a page and refuses a page of
+memory; before, a function whose block did not begin a page stopped the machine at the first claim
+(`pci.control_blocks_inside_a_page`).
 
 
 Kernel common-register and MSI-X table mappings are cached in the function's
