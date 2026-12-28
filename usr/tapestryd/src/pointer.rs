@@ -147,12 +147,60 @@ pub fn place(value: u32, max: u32, span: u32) -> u32 {
     (value.min(max) as u64 * span.saturating_sub(1) as u64 / max.max(1) as u64) as u32
 }
 
+/// An event that a client has not read yet, as `add_steps` sees it.
+pub enum Unread<'a> {
+    /// Steps of the wheel: their sum (signed) and the modifiers held with them.
+    Steps(&'a mut u32, u16),
+    /// The queue may drop it: the pointer's moves among others. A hand turns the
+    /// wheel and shifts the mouse at once, and steps apart are never dropped.
+    Passing,
+    Other,
+}
+
+/// More steps of the wheel for a client's unread events, oldest first: summed
+/// into the last ones when nothing but passing events came since and the same
+/// keys are held. False when they need an event of their own.
+pub fn add_steps<'a>(unread: impl DoubleEndedIterator<Item = Unread<'a>>, (more, mods): (u32, u16)) -> bool {
+    match unread.rev().find(|e| !matches!(e, Unread::Passing)) {
+        Some(Unread::Steps(sum, held)) if held == mods => {
+            *sum = (*sum as i32).saturating_add(more as i32) as u32;
+            true
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
     use super::Ptr::{At, Button, By, Dropped, Scroll};
     use super::*;
     use std::vec::Vec;
+
+    #[test]
+    fn unread_steps_of_the_wheel_are_one_event() {
+        let sum = |unread: (i32, u16), more: (i32, u16)| {
+            let mut v = unread.0 as u32;
+            add_steps([Unread::Steps(&mut v, unread.1)].into_iter(), (more.0 as u32, more.1)).then_some(v as i32)
+        };
+        assert_eq!(sum((1, 0), (1, 0)), Some(2));
+        assert_eq!(sum((2, 4), (-3, 4)), Some(-1), "up and down are signed");
+        assert_eq!(sum((1, 0), (1, 4)), None, "a step with Ctrl is another thing");
+        assert_eq!(sum((i32::MAX, 0), (1, 0)), Some(i32::MAX));
+        assert_eq!(sum((i32::MIN, 0), (-1, 0)), Some(i32::MIN));
+    }
+
+    /// The wheel turns while the hand shifts the mouse.
+    #[test]
+    fn unread_steps_are_one_event_whatever_passed_between() {
+        let (mut old, mut new) = (1, 10);
+        assert!(add_steps([Unread::Steps(&mut old, 0), Unread::Passing, Unread::Steps(&mut new, 0), Unread::Passing, Unread::Passing].into_iter(), (5, 0)));
+        assert_eq!((old, new), (1, 15), "into the last of them");
+        assert!(!add_steps([Unread::Steps(&mut old, 0), Unread::Other, Unread::Passing].into_iter(), (5, 0)), "not past a key or a press");
+        assert!(!add_steps([Unread::Steps(&mut old, 0), Unread::Steps(&mut new, 4), Unread::Passing].into_iter(), (5, 0)));
+        assert!(!add_steps([Unread::Passing].into_iter(), (5, 0)) && !add_steps([].into_iter(), (5, 0)));
+        assert_eq!((old, new), (1, 15));
+    }
 
     const SYN: (u16, u16, u32) = (EV_SYN, 0, 0);
     const DROP: (u16, u16, u32) = (EV_SYN, SYN_DROPPED, 0);

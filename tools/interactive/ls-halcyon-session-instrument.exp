@@ -553,6 +553,46 @@ expect {
     timeout { lc_fail "the footer never showed EXIT 0 after sleep" }
     eof     { lc_fail "qemu exited after sleep" }
 }
+
+# --- Keys without a rune (14.11.9), on the way to `false` and back -------------
+# A program in the tile reads F5, Shift+Tab and Ctrl+Right, and writes down what
+# it got; the shell takes F1 in the middle of a word and types nothing for it.
+htype "cat > keys\n"
+expect {
+    -re "halcyond: status bar \\d+ painted \[^\\r\\n\]*running true panes $N" {}
+    -re {EXTINCTION:} { lc_extinction_fail "extinction as cat started" }
+    timeout { lc_fail "the footer never showed RUNNING for cat" }
+    eof     { lc_fail "qemu exited as cat started" }
+}
+foreach k {f5 shift+tab ctrl+right} { hkey $k }
+htype "\n"
+hkey "ctrl+d"
+expect {
+    -re "halcyond: status bar \\d+ painted \[^\\r\\n\]*running false panes $N" {}
+    -re {EXTINCTION:} { lc_extinction_fail "extinction as cat read keys" }
+    timeout { lc_fail "cat did not end at the end of its input" }
+    eof     { lc_fail "qemu exited as cat read keys" }
+}
+htype "fal"
+hkey "f1"
+htype "se\n"
+expect {
+    -re "halcyond: status bar \\d+ painted \[^\\r\\n\]*condition Err \[^\\r\\n\]*exit (\\d+) \[^\\r\\n\]*running false panes $N" {
+        if {$expect_out(1,string) ne "1"} { lc_fail "F1 typed something into the shell's line: exit $expect_out(1,string), not false's 1" }
+    }
+    -re {EXTINCTION:} { lc_extinction_fail "extinction at F1" }
+    timeout { lc_fail "the footer never showed an exit for the word with F1 in it" }
+    eof     { lc_fail "qemu exited at F1" }
+}
+htype "hexdump keys | grep '1b 5b 31 35 7e 1b 5b 5a  1b 5b 31 3b 35 43 0a'\n"
+expect {
+    -re "halcyond: status bar \\d+ painted \[^\\r\\n\]*condition Ok \[^\\r\\n\]*exit 0 \[^\\r\\n\]*running false panes $N" {}
+    -re {EXTINCTION:} { lc_extinction_fail "extinction at the search for the keys" }
+    timeout { lc_fail "the program in the tile did not read F5, Shift+Tab and Ctrl+Right" }
+    eof     { lc_fail "qemu exited at the search for the keys" }
+}
+lc_pass "session-instrument: a program in a tile reads F5, Shift+Tab and Ctrl+Right, and F1 types nothing into the shell's line (14.11.9)"
+
 htype "false\n"
 expect {
     -re "halcyond: status bar \\d+ painted \[^\\r\\n\]*condition Err \[^\\r\\n\]*exit 1 \[^\\r\\n\]*running false panes $N" {}
