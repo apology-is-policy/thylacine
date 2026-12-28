@@ -128,7 +128,8 @@ puts the same version text on both: joey is to compare an identity for each plac
 - **A read whose blocks have all come is good**, whatever the card says about the end of it. If it is still sending after a millisecond, the controller's CMD12 never came to it, and it gets one from the driver.
   If it says that a CMD12 did not fit (bits 22 and 23), the controller had sent one too many. If it looked past its last sector (OUT_OF_RANGE), it has sent what was asked for before. None of the three is about the
   blocks, and a chip that did one of them each time would otherwise leave no read of more than one sector. What the card found in the data (bits 19 to 21 and the others) is an error.
-  To be looked at first on the board: whether the status may be asked for while the controller's own CMD12 is on its way, as every long read does.
+  The status is asked for while the controller's own CMD12 may still be on its way. OpenBSD does the same after every read on this controller (`sdhc.c`, `sdmmc_mem.c`), so it is expected to go well; the first long
+  read on the board shows it.
 - **A card that looks past its last sector** says OUT_OF_RANGE at the end of a long transfer that ends there. The range was checked before, so at the end of such a write, and only there, it is no error.
   A single sector is not told to stop, so there it is one.
 - **A request is called off** (Tflush, because its thread was killed). What has gone to the card is finished first. The answer to the Tflush comes after that, so the tag is not used again before.
