@@ -3,12 +3,12 @@
 // Permanent controller/frame state avoids callback references to freed leases.
 #include "gic_msi.h"
 #include "gic_its.h"
-#include "mmu.h"
 #include "mmio.h"
 #include "timer.h"
 #include "uart.h"
 #include <thylacine/dtb.h>
 #include <thylacine/irqfwd.h>
+#include <thylacine/mmio_handle.h>
 #include <thylacine/spinlock.h>
 
 #define MSI_FRAMES 8u
@@ -44,7 +44,7 @@ void gic_msi_init(gic_irq_handler_t handler, gic_msi_fault_handler_t fault_handl
         if (dt.kind != DTB_MSI_V2M) continue;
         if (dt.size < 0x1000 || dt.pa & 0xfffull ||
             !dtb_msi_parent_matches(dt.node, gic_dist_pa())) continue;
-        volatile u8 *base = mmu_map_mmio(dt.pa, 0x1000);
+        volatile u8 *base = kobj_mmio_map_kernel(dt.pa, 0x1000);
         if (!base) continue;
         u32 typer = io_read32(base + V2M_TYPER);
         u32 first = dt.spi_count ? dt.spi_base : (typer >> 16) & 0x3ffu;

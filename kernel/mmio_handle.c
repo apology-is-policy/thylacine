@@ -21,6 +21,7 @@
 #include <thylacine/spinlock.h>
 #include <thylacine/types.h>
 
+#include "../arch/arm64/mmio.h"
 #include "../arch/arm64/mmu.h"
 #include "../arch/arm64/uart.h"
 #include "../mm/phys.h"
@@ -380,15 +381,31 @@ bool kobj_mmio_test_reservation_union(void) {
 }
 #endif
 
-// Try to reserve a single DTB compatible's reg range, if present.
-// Silently no-ops on DTB-absent (some compatibles may not exist on every
-// platform — e.g., pci-host-ecam-generic isn't present on QEMU virt
-// before -machine virt,gic-version=3 was added; we don't extinct on
-// missing entries).
+// All registers of all nodes of a kind that the kernel drives, of those that are not on as
+// well: a node that is off can lie over one that is not, and a device has registers that we
+// never use and nobody else may (a GICv2's virtual interfaces). None is no error.
 static void reserve_compat(const char *compat) {
-    u64 pa = 0, size = 0;
-    if (!dtb_get_compat_reg(compat, &pa, &size)) return;
-    reserve_kernel_range(pa, (size_t)size, compat);
+    for (u32 node = DTB_NODE_NONE; dtb_next_compat(compat, &node); ) {
+        const int n = dtb_node_regs(node);
+        bool placed = n >= 0;
+        for (int i = 0; i < n; i++) {
+            u64 pa, size;
+            const enum dtb_reg got = dtb_node_reg(node, (u32)i, &pa, &size);
+            if (got == DTB_REG_OK) reserve_kernel_range(pa, (size_t)size, compat);
+            placed = placed && got != DTB_REG_BAD;
+        }
+        if (placed) continue;
+        uart_puts("  mmio: not held, for the device tree does not place them: registers of ");
+        uart_puts(compat);
+        uart_puts("\n");
+    }
+}
+
+volatile void *kobj_mmio_map_kernel(u64 pa, u64 size) {
+    const u64 reach = 1ull << mmu_pa_bits(), in_page = pa & (PAGE_SIZE - 1);
+    if (size == 0 || pa >= reach || size > reach - pa || phys_range_touches_ram(pa, size)) return NULL;
+    u8 *const va = mmu_map_mmio(pa - in_page, (size_t)(in_page + size));
+    return va ? va + in_page : NULL;
 }
 
 void kobj_mmio_reserve_kernel_ranges(void) {
@@ -396,39 +413,21 @@ void kobj_mmio_reserve_kernel_ranges(void) {
         extinction("kobj_mmio_reserve_kernel_ranges before kobj_mmio_init");
     }
 
-    // GIC v3: distributor + redistributor + (optional) ITS. Two reg
-    // pairs at the same node; we reserve both via dtb_get_compat_reg_n.
-    u64 gic_pa = 0, gic_size = 0;
-    if (dtb_get_compat_reg_n("arm,gic-v3", 0, &gic_pa, &gic_size)) {
-        reserve_kernel_range(gic_pa, (size_t)gic_size, "arm,gic-v3 dist");
-    }
-    if (dtb_get_compat_reg_n("arm,gic-v3", 1, &gic_pa, &gic_size)) {
-        reserve_kernel_range(gic_pa, (size_t)gic_size, "arm,gic-v3 redist");
-    }
-    // GIC v2: two reg pairs (distributor + GICC cpu-interface). The GICC
-    // region carries the kernel's IRQ ack/EOI registers, so reserving it is
-    // load-bearing under v2 -- a CAP_HW_CREATE driver that claimed it could
-    // scribble on live IRQ state (I-5). Both QEMU virt's gic-version=2
-    // (arm,cortex-a15-gic) and real GIC-400 hardware (arm,gic-400, the Pi 4)
-    // are covered; gic_init's autodetect accepts the same pair of compats.
-    static const char *const gicv2_compats[] = {
-        "arm,cortex-a15-gic", "arm,gic-400",
-    };
-    for (size_t i = 0; i < sizeof(gicv2_compats) / sizeof(gicv2_compats[0]); i++) {
-        if (dtb_get_compat_reg_n(gicv2_compats[i], 0, &gic_pa, &gic_size)) {
-            reserve_kernel_range(gic_pa, (size_t)gic_size, "gic-v2 dist");
-        }
-        if (dtb_get_compat_reg_n(gicv2_compats[i], 1, &gic_pa, &gic_size)) {
-            reserve_kernel_range(gic_pa, (size_t)gic_size, "gic-v2 cpu-iface");
-        }
-    }
+    // The interrupt controller, whichever it is: a driver with one of its frames has the
+    // acknowledgement of every interrupt, or an interface that nobody watches (I-5).
+    reserve_compat("arm,gic-v3");
+    reserve_compat("arm,gic-400");
+    reserve_compat("arm,cortex-a15-gic");
 
     // MSI doorbells and ITS command/table configuration remain kernel-owned
-    // even when the PCI host has no route to them or backend setup fails.
-    struct dtb_pci_msi msi;
-    for (u32 i = 0; dtb_msi_controller_n(i, &msi); i++)
-        reserve_kernel_range(msi.pa, (size_t)msi.size,
-                             msi.kind == DTB_MSI_V2M ? "GICv2m" : "GIC ITS");
+    // even when the PCI host has no route to them or backend setup fails, and
+    // where the node lacks what an MSI controller's has to say.
+    reserve_compat("arm,gic-v3-its");
+    reserve_compat("arm,gic-v2m-frame");
+
+    // The BCM2711's block beside the CPUs. The counter that every CPU tells the time by is
+    // divided there.
+    reserve_compat("brcm,bcm2836-l1-intc");
 
     // PL011 UART: kernel diagnostic console. A userspace driver could
     // not legitimately claim this and userspace-driven UART access
@@ -436,12 +435,25 @@ void kobj_mmio_reserve_kernel_ranges(void) {
     // boot banner ABI, EXTINCTION delivery, etc.).
     reserve_compat("arm,pl011");
 
+    // The other kind of console, and the block whose switch it hangs on. The two SPI ports of
+    // that block share the page.
+    reserve_compat("brcm,bcm2835-aux-uart");
+    reserve_compat("brcm,bcm2835-aux");
+
     // PL031 RTC (LS-K): the kernel reads it at boot to anchor the wall clock
     // (CLOCK_REALTIME), and once a minute after that, woken by its alarm
     // (clockwatch.c, which reserves the interrupt too). So a CAP_HW_CREATE
     // userspace driver cannot claim the RTC region (I-5; same posture as
     // PL011). No-ops if absent.
     reserve_compat("arm,pl031");
+
+    // The BCM2711's generator of random numbers: whoever holds it knows, or picks, what the
+    // CSPRNG is seeded with.
+    reserve_compat("brcm,bcm2711-rng200");
+
+    // The power block of those boards: who holds it can end the machine (CAP_POWER's to do), and
+    // it has the switches of the graphics unit's power too.
+    reserve_compat("brcm,bcm2835-pm-wdt");
 
     // PCIe ECAM: kernel uses for VirtIO PCI enumeration (P4-H). The
     // ECAM mapping is per-bus; we reserve the WHOLE ECAM range (typically

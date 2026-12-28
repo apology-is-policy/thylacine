@@ -229,7 +229,7 @@ static void devramfs_init_hook(void) {
     g_ramfs_initialized = true;
 
     u64 start_pa, end_pa;
-    if (!dtb_get_chosen_initrd(&start_pa, &end_pa)) {
+    if (dtb_chosen_initrd(&start_pa, &end_pa) != DTB_REG_OK) {
         uart_puts("  ramfs: no initrd in DTB (/chosen/linux,initrd-* absent)\n");
         return;
     }

@@ -4,7 +4,7 @@
 // reads the DTB QEMU loaded into RAM and lets the kernel ask:
 //
 //   - dtb_init(base)             validate magic + cache header
-//   - dtb_get_memory(&b, &s)     extract /memory@... reg property
+//   - dtb_next_memory(&m)        the banks of memory
 //   - dtb_get_compat_reg(...)    find first node matching compatible
 //                                string; return its first reg range
 //   - dtb_get_chosen_kaslr_seed  extract /chosen/kaslr-seed (P1-C)
@@ -55,6 +55,23 @@ _Static_assert(FDT_BEGIN_NODE == 1 && FDT_END_NODE == 2 &&
 // base re-points the parser; subsequent calls operate on the new DTB.
 bool dtb_init(paddr_t base);
 
+// Why dtb_init answered as it did. A stop before there is a console has only this
+// to say, so the values are kept.
+enum dtb_health {
+    DTB_SOUND     = 0,
+    DTB_ABSENT    = 1,   // no address was handed over
+    DTB_MISPLACED = 2,   // not on eight bytes
+    DTB_NOT_A_TREE = 3,  // the magic number is not there
+    DTB_VERSION   = 4,
+    DTB_BLOCKS    = 5,   // a block leaves the blob, meets another or is not aligned
+    DTB_RESERVES  = 6,   // the reserve table does not end
+    DTB_STRUCTURE = 7,   // the structure block is not one whole tree
+};
+enum dtb_health dtb_health(void);
+
+// The most that Linux's boot protocol for arm64 lets a tree be.
+#define DTB_SIZE_MAX (2u << 20)
+
 // Whether dtb_init() previously succeeded.
 bool dtb_is_ready(void);
 
@@ -80,15 +97,70 @@ u32 dtb_get_total_size(void);
 //     v1.0 DTB is ~1 KiB, which always fits).
 bool dtb_relocate_to_buffer(void);
 
-// Get the first /memory@... node's first (base, size) pair.
-//
-// Assumes #address-cells = 2 and #size-cells = 2 at the root, which is
-// the QEMU virt and ARM64 Linux convention. If a DTB uses different
-// cell sizes, this returns false. (P1-C may extend to read cell sizes
-// dynamically from the parent node.)
-//
-// Returns true on success; *base and *size are populated.
-bool dtb_get_memory(u64 *base, u64 *size);
+// The registers of a node, as the CPU sees them: the widths come from the parent
+// (2 and 1 when it gives none) and the address goes up through every `ranges`.
+// This is the one place in the kernel that turns a `reg` into an address.
+enum dtb_reg {
+    DTB_REG_OK,
+    DTB_REG_NONE,   // no such tuple, an empty one, or no CPU address (PCI, a CPU, I2C)
+    DTB_REG_BAD,    // it is there and contradicts itself, or the CPU cannot reach it
+};
+enum dtb_reg dtb_node_reg(u32 node, u32 idx, u64 *pa, u64 *size);
+// How many tuples `reg` holds, empty ones too; 0 without one; -1 when malformed.
+int dtb_node_regs(u32 node);
+
+// The nodes in the tree's order. Start with DTB_NODE_NONE; false at the end.
+#define DTB_NODE_NONE 0xffffffffu
+bool dtb_next_node(u32 *node);
+// Those of a kind, disabled ones too.
+bool dtb_next_compat(const char *compat, u32 *node);
+bool dtb_node_compat(u32 node, const char *compat);     // whether it is of this kind
+bool dtb_first_enabled(const char *compat, u32 *node);  // the one that the kernel takes
+// What `status` says of a node and all its parents. Use only what is on; what keeps us
+// away from something is void only when it is off.
+enum dtb_state {
+    DTB_STATE_ON,       // each has none, or "okay"
+    DTB_STATE_OFF,      // one of them says "disabled"
+    DTB_STATE_OTHER,    // "reserved", "fail", a word nobody knows, or two of them
+};
+enum dtb_state dtb_node_state(u32 node);
+bool dtb_node_enabled(u32 node);        // it is on
+
+// The node that firmware's `stdout-path` names, by a path from the root or by an alias,
+// whatever stands behind a colon. NONE: it names none. BAD: it names what is not there, or
+// not one node alone.
+enum dtb_reg dtb_stdout(u32 *node);
+
+// The banks of memory, one by one, over all nodes with device_type "memory" at the root and
+// all their tuples, empty ones passed over: start with .node = DTB_NODE_NONE and hand the
+// same record back. NONE is the end; after BAD there is no next.
+struct dtb_memory {
+    u32 node;
+    u64 pa, size;
+    bool ours;          // the node is on. The RAM of one that is not is somebody else's,
+                        // and still no place for a device
+    u32 at, tuple;      // the reader's own
+};
+enum dtb_reg dtb_next_memory(struct dtb_memory *m);
+
+// The header's table of reserved memory, entry by entry. Start with 0; NONE is the end.
+enum dtb_reg dtb_next_memreserve(u32 *next, u64 *pa, u64 *size);
+
+// The children of /reserved-memory that are not off, in the same way. One without
+// registers (dtb_node_regs == 0) names no place: it asks a system to find one.
+struct dtb_reserved {
+    u32 node;
+    const char *name;
+    bool placed;        // it has a `reg`, whether or not that can be read
+    bool nomap;
+    bool reusable;
+    u32 parent, top, at;    // the reader's own
+};
+bool dtb_next_reserved(struct dtb_reserved *r);
+
+// The word that starts a CPU which waits in firmware's code (`cpu-release-addr`), node
+// after node, those of disabled CPUs too. Start with DTB_NODE_NONE; NONE is the end.
+enum dtb_reg dtb_next_release(u32 *node, u64 *pa);
 
 // Find the first node whose "compatible" property contains `compat`,
 // then return its first `reg` (base, size) pair.
@@ -140,25 +212,38 @@ bool dtb_get_compat_prop(const char *compat, const char *prop,
                          const u8 **out_data, u32 *out_len);
 #endif // KERNEL_TESTS
 
-// The GIC INTID of the first interrupt that the first node compatible with `compat`
-// names, and whether its line is level-triggered. The node's `interrupts` are the
-// universal three cells <type number flags>. False if there is no such node or property,
-// or if the interrupt is not an SPI (I-15: nothing is assumed in its place).
-bool dtb_get_compat_spi(const char *compat, u32 *out_intid, bool *out_level);
+// The one clock of a node: the node that gives it, and which of that node's it is. False if it
+// names none or several, or if the provider counts them with anything but one cell.
+bool dtb_node_clock(u32 node, u32 *provider, u32 *which);
+
+// The GIC INTID of the first interrupt of a node, and whether its line is level-triggered.
+// False if it names none that can be read, if the line goes to another controller than `gic`,
+// the node of the one that the kernel drives, or if it is not an SPI (I-15: nothing is
+// assumed in its place).
+// Ask it of the node that the registers are from: the next one of its kind is another device.
+bool dtb_node_spi(u32 node, u32 gic, u32 *out_intid, bool *out_level);
+
+// What the whole tree says of a shared line of the GIC `gic`: every node that is on, by its
+// `interrupts` or its `interrupts-extended`, and every row of an `interrupt-map`.
+enum dtb_line {
+    DTB_LINE_UNNAMED,   // nobody that can be read names it
+    DTB_LINE_EDGE,
+    DTB_LINE_LEVEL,
+    DTB_LINE_DISPUTED,  // two say otherwise, or one says what no shared line can be
+};
+enum dtb_line dtb_line_of(u32 gic, u32 intid);
+
+// The INTID of the virtual timer, an interrupt that each CPU has for itself. Its line is a
+// level by the architecture, whatever the tree's flags say. False as above.
+bool dtb_timer_ppi(u32 gic, u32 *out_intid);
 
 // PCI INTx -> GIC INTID routing (pci-1a, the virtio-PCI transport).
 //
 // Parse the PCIe host bridge's `interrupt-map` (compatible =
 // "pci-host-ecam-generic") to resolve the GIC INTID a device at PCI
 // device-number `pci_dev` (bus 0, function 0) raises on legacy INTx pin
-// `pin` (1 = INTA .. 4 = INTD). Honors I-15: the routing DATA comes from
-// the DTB interrupt-map, not a hardcoded base. The child cell-count is
-// taken from `interrupt-map-mask`; the per-row stride is DERIVED from the
-// repeated parent phandle (falling back to the documented QEMU-virt/ARM
-// layout: GIC #address-cells=2 + #interrupt-cells=3); only the universal
-// GIC #interrupt-cells=3 specifier (`<type intid flags>`, type 0 = SPI) is
-// assumed -- the same "assume the universal cell layout" house style as
-// dtb_get_memory.
+// `pin` (1 = INTA .. 4 = INTD). Each row is as long as the two nodes say: the host's
+// #address-cells and #interrupt-cells, and those of the controller that it names.
 //
 // Returns true + *out_gic_intid (an ABSOLUTE GIC SPI INTID, >= 32) on a
 // clean SPI match; false if the node/property is absent or malformed, the
@@ -169,15 +254,15 @@ bool dtb_pci_intx_route(u8 pci_dev, u8 pin, u32 *out_gic_intid);
 // resolves through the PCIe `interrupt-map`, report whether the DTB declares
 // it LEVEL-triggered (the flags cell the forward function discards). virtio-PCI
 // legacy INTx is level; virtio-mmio is edge. Returns true + *out_level on a
-// match; false if `intid` is not a PCI-INTx line in the map -- the caller then
-// keeps the edge default (kobj_irq_create; the I-15-argued fallback, ARCH 9.3.1).
+// match; false if `intid` is not a PCI-INTx line in the map.
 bool dtb_pci_intid_is_level(u32 intid, bool *out_level);
 
 // PCIe 32-bit non-prefetchable MMIO window (pci-1a) -- the CPU-PA range
-// from the host bridge's `ranges` from which the kernel assigns BARs (we
+// from the host bridge's `ranges`, through every bus above it, from which the kernel assigns BARs (we
 // boot bare, so no UEFI/firmware assigns them). Returns true + *out_base /
 // *out_size (on QEMU virt: 0x10000000 / ~768 MiB); false if the node or
-// `ranges` is absent or has no 32-bit-MMIO entry.
+// `ranges` is absent or has no 32-bit-MMIO entry, or if a device behind the bridge sees the
+// window at another address than the CPU.
 bool dtb_pci_mem_window(u64 *out_base, u64 *out_size);
 
 // The 64-bit MMIO window (phys.hi[25:24] == 0b11), where a BAR too large
@@ -212,57 +297,40 @@ u64 dtb_get_chosen_rng_seed(void);
 // then on, and /hw shows no such file. Called once by boot_main after the
 // seeds' last reader and before the first program, for the kernel's slide and
 // its stack cookie follow from them by published code (I-16). False when the
-// blob is not relocated yet or the tree is not whole and sound, so that a seed
-// may have been missed: the caller must not let a program run then.
+// blob is not relocated yet: the caller must not let a program run then.
 bool dtb_wipe_seeds(void);
 #ifdef KERNEL_TESTS
 // The same over two given blobs with the header dtb_init read
 // (tools/test-dtb-seeds.py).
-bool dtb_wipe_seeds_in(u8 *copy, u8 *orig);
+void dtb_wipe_seeds_in(u8 *copy, u8 *orig);
 #endif // KERNEL_TESTS
 
-// P4-E: read /chosen/linux,initrd-start + linux,initrd-end as u64
-// big-endian addresses (QEMU virt #address-cells=2 publishes 8-byte
-// cells; 4-byte cells also accepted for portability). Returns true
-// on a clean read (both properties present + end > start > 0); false
-// on absence or malformation. The values are physical addresses; the
-// kernel's direct map provides the KVA via pa_to_kva.
-bool dtb_get_chosen_initrd(u64 *start, u64 *end);
+// Where the loader put the initial file system: /chosen's linux,initrd-start and
+// linux,initrd-end, each of one or two cells. NONE without them or when it is empty; BAD
+// when one is missing, is there twice or has another length, when two nodes have a pair,
+// or when it ends before it starts.
+enum dtb_reg dtb_chosen_initrd(u64 *start, u64 *end);
 
-// CPU enumeration (P2-Ca). Counts and inspects /cpus/cpu@* nodes —
-// identified by device_type = "cpu". QEMU virt convention: each
-// cpu@N has reg = single u32 cell holding the MPIDR aff bits (linear
-// 0..N-1), and enable-method = "psci".
-//
-// Bound at v1.0: DTB_MAX_CPUS = 8 (matches ARCH §20.7 v1.0 SMP cap).
-// Cores past this are reported in count but not enumerable via
-// dtb_cpu_mpidr(). Phase 7 hardening would raise the bound.
-#define DTB_MAX_CPUS 8u
-
-// Number of /cpus/cpu@* nodes whose device_type = "cpu". Returns 0 if
-// dtb_init has not run or no cpu nodes are present (impossible on a
-// well-formed ARM64 DTB).
+// The CPUs that are on, under /cpus, in the order of their numbers, whatever the order in
+// the tree. The table is read once.
+#define DTB_MAX_CPUS 8u                 // ARCH 20.7
+#define DTB_CPU_NO_NUMBER (~0ull)
+enum dtb_cpu_start {
+    DTB_CPU_UNNAMED,                    // it has no `enable-method`
+    DTB_CPU_PSCI,
+    DTB_CPU_SPIN,                       // it waits until the word at `release` is an address
+    DTB_CPU_OTHER,                      // a way nobody knows, or one that contradicts itself
+};
+struct dtb_cpu {
+    u64 mpidr;                          // its `reg`, the affinity that MPIDR_EL1 has;
+                                        // DTB_CPU_NO_NUMBER when that cannot be read
+    u64 release;
+    u32 capacity;                       // `capacity-dmips-mhz` (ARCH 8.4.4), 0 without one
+    enum dtb_cpu_start start;
+};
+// How many there are, those past DTB_MAX_CPUS too; dtb_cpu has only the first ones.
 u32 dtb_cpu_count(void);
-
-// MPIDR aff value for the `idx`-th cpu node (0-based, in DTB
-// declaration order). Returns false if idx >= dtb_cpu_count() or
-// idx >= DTB_MAX_CPUS. The return is the raw `reg` cell value; on
-// QEMU virt this is the linear core index (0, 1, 2, ...). Real
-// hardware may pack aff0/aff1/aff2/aff3 into the value; the caller
-// passes the raw value to PSCI_CPU_ON.
-bool dtb_cpu_mpidr(u32 idx, u64 *out_mpidr);
-
-// Raw `capacity-dmips-mhz` for the `idx`-th cpu node (0-based, DTB
-// declaration order) — the per-core relative-performance hint the HMP
-// scheduler normalizes into a capacity class (ARCH §8.4.4; composes with
-// I-15, "the hardware view derives entirely from the DTB"). The property
-// is a single u32 cell; a higher value means a more capable core (Linux's
-// `capacity-dmips-mhz` convention). Returns true and writes *out only when
-// the node declares the property with a positive value; returns false (out
-// untouched) when absent — the QEMU-virt / homogeneous case, where every
-// core is treated at the default full capacity. idx >= dtb_cpu_count() or
-// idx >= DTB_MAX_CPUS also returns false.
-bool dtb_cpu_capacity(u32 idx, u32 *out_dmips_mhz);
+bool dtb_cpu(u32 idx, struct dtb_cpu *cpu);
 
 // PSCI calling-convention method. Encoded as:
 //   DTB_PSCI_NONE = 0  — no /psci node, or method missing/unknown.

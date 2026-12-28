@@ -16,13 +16,16 @@ design:
   - "docs/ARCHITECTURE.md section 12.3"
   - "docs/PORTABILITY.md section 5"
 created: 2026-08-02
-updated: 2026-11-10
+updated: 2026-12-28
 ---
 ## Purpose
 
 Own the machine's interrupt controller: find it, bring it up on every CPU, route
 each interrupt source to a CPU, hand an arriving interrupt to the right handler,
 and send interrupts from one CPU to another.
+
+`gic_node` answers which node of the device tree was taken: a device's line counts only when it
+goes to that controller ([[sub-kernel-dtb]]).
 
 Two hardware generations are supported from one file. The kernel picks between
 them at boot from the device tree, and the choice is not cosmetic — the older
@@ -58,6 +61,14 @@ reference board uses. The first match sets the version and names the node whose
 register ranges are then read out of that same node, so version and addresses
 cannot come from different devices. No match ends the world.
 
+Before a register is touched, every frame that the node names must have a place in the CPU's
+addresses (`frames_placed`), those as well that the kernel has no use for, such as an older
+controller's two virtual interfaces: one without a place could not be kept from a driver. The
+two that are used must be as long as the kernel's accesses reach and begin where the
+architecture has a frame begin (`map_frame`): 4 KiB for the older generation, 64 KiB for the
+newer, whose second frame must have room for one redistributor per CPU. Only what is used is
+mapped. A tree that fails any of this stops the boot with a line that says which.
+
 **Bring-up, newer generation.** Three stages, in an order the architecture
 forces. The global part disables the controller, reads how many interrupt lines
 this implementation actually has, then — before programming any routing —
@@ -67,7 +78,10 @@ cleared, assigned a priority and given a destination does the final write turn
 the interrupt groups on. Nothing can be delivered while the configuration is
 half-applied.
 
-The per-CPU part wakes this CPU's interface out of its reset sleep state and
+The per-CPU part first asks the redistributor whose it is (`GICR_TYPER`'s affinity against this
+CPU's): the frames are taken to lie 128 KiB apart in the order of the CPUs, and with another
+distance (a GICv4 has twice that) or order no interrupt would ever come. It stops with a line
+then (2026-12-28). It wakes this CPU's interface out of its reset sleep state and
 waits for hardware to acknowledge, bounded by a deadline computed from the
 counter frequency: if the acknowledgement never comes, it ends the world loudly
 rather than spinning forever. It then clears the per-CPU interrupt bank's
