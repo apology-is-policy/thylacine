@@ -691,10 +691,16 @@ void test_p9_closer_an_old_run_lands(void) {
         w_later = __atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE);
         since3  = dev9p_wb_since_for_test(w.f);
         armed3  = dev9p_wb_ager_armed_for_test();
+        (void)dev9p_wb_sweep_for_test(since3 + DEV9P_WB_AGE_NS);
+        TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE) != 1);
+        TEST_YIELD_UNTIL_SOFT(closer_quiet());
     }
     struct p9_closer_stats st = closer_now();
-    int crc = w.f ? wbc_fd_close(w.f) : 0;
     u32 w_end = __atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE);
+    int crc = w.f ? wbc_fd_close(w.f) : 0;
+    TEST_YIELD_UNTIL_SOFT(srv_clunked(&g_rec_a, w.fid));
+    bool clunked = srv_clunked(&g_rec_a, w.fid);
+    u32 w_close = __atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE);
     wbc_end(&w);
     TEST_YIELD_UNTIL_SOFT(closer_quiet());
 
@@ -710,13 +716,15 @@ void test_p9_closer_an_old_run_lands(void) {
     TEST_EXPECT_EQ((u64)rec.nwrite, 1ull, "one Twrite");
     TEST_EXPECT_EQ((u64)rec.write_len, (u64)WBC_LEN + 16ull, "with all of the run");
     TEST_EXPECT_EQ((u64)rec.write_off, 0ull, "from its start");
-    TEST_EXPECT_EQ(st.jobs, base.jobs + 1, "sent by a closer's job");
+    TEST_EXPECT_EQ(st.jobs, base.jobs + 2, "each run sent by a closer's job");
     TEST_EXPECT_EQ(since2, 0ull, "nothing is held behind it");
     TEST_EXPECT_EQ((u64)later, 16ull, "the open writes on");
     TEST_EXPECT_EQ((u64)w_later, 1ull, "and holds that");
     TEST_ASSERT(since3 != 0 && armed3, "a run of its own, with an age of its own");
-    TEST_EXPECT_EQ((s64)crc, 0ll, "the close lands the rest");
-    TEST_EXPECT_EQ((u64)w_end, 2ull, "in a second Twrite");
+    TEST_EXPECT_EQ((u64)w_end, 2ull, "which lands in its turn");
+    TEST_EXPECT_EQ((s64)crc, 0ll, "the close loses nothing");
+    TEST_EXPECT_EQ((u64)w_close, 2ull, "and has nothing left to send");
+    TEST_ASSERT(clunked, "but the fid's Tclunk: the ager kept no hold on the open");
 }
 
 // A server that does not answer holds its own closer: the ager queues one flush and does
