@@ -1,0 +1,181 @@
+#!/usr/bin/expect -f
+# A tile whose surface the compositor takes keeps its program. halcyond reads
+# nothing for six seconds while the keys of a whole line go to a tile; at the
+# 129th unread event the compositor retires that surface, and the pane with it.
+# When halcyond reads again the tile has to come back, in a pane, with the same
+# shell in it: the variable that was set before is there. Before 2026-12-28 the
+# session ended, and with it the programs of all its tiles.
+#
+# Image: THYLACINE_HALCYON=1 THYLACINE_HALCYON_SESSION=1 THYLACINE_HALCYON_PROFILE=instrument
+# tools/build.sh kernel --config ci. The first lever bakes the rule `path wedge-test #wedge 6000`,
+# the first in the menu of a path, which a test build of halcyond obeys.
+set ::env(THYLACINE_ACCEL) [expr {[info exists ::env(LS_CI_GFX_ACCEL)] ? $::env(LS_CI_GFX_ACCEL) : "hvf"}]
+set ::env(THYLACINE_GPU_RES) 1280x800
+set ::env(THYLACINE_SCALE) 100
+source [file join [file dirname [info script]] lib.exp]
+set repo $lc_repo
+set qmp [lc_qmp_sock]
+set bake "THYLACINE_HALCYON=1 THYLACINE_HALCYON_SESSION=1 THYLACINE_HALCYON_PROFILE=instrument tools/build.sh kernel --config ci"
+
+proc type {text} {
+    global repo qmp
+    if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp $text} e]} { lc_fail $e }
+}
+proc key {chord} {
+    global repo qmp
+    if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp -k $chord} e]} { lc_fail $e }
+}
+# The bar's line for a command that has ended: `want` is Ok or Err.
+proc bar_ended {want what} {
+    set status [expr {$want eq "Ok" ? "0" : "\[1-9\]\[0-9\]*"}]
+    lc_within 30 {
+        -re "halcyond: status bar \\d+ painted \[^\\r\\n\]*condition $want \[^\\r\\n\]*exit $status \[^\\r\\n\]*running false" {}
+        -re {snare:|EXTINCTION:} { lc_extinction_fail $what }
+        timeout { lc_fail $what }
+        eof { lc_fail "EOF: $what" }
+    }
+}
+
+lc_boot
+set timeout $lc_boot_timeout
+expect {
+    -ex "Thylacine login: " {}
+    -re {EXTINCTION:} { lc_extinction_fail "boot" }
+    timeout { lc_fail "no login prompt" }
+    eof { lc_fail "EOF before the login prompt" }
+}
+lc_raw_send "michael\r" "login user"
+lc_within 30 {
+    -ex "password: " {}
+    timeout { lc_fail "no password prompt" }
+    eof { lc_fail "EOF before the password prompt" }
+}
+lc_raw_send "correct-horse-battery-staple-v1\r" "login password"
+lc_within 60 {
+    -ex "login: session compositor (halcyond) spawned" {}
+    -ex "Thylacine textual shell" {
+        # A lever the image lacks is a SKIP, never a FAIL.
+        puts "\nLS-CI SKIP: console (ut) login -- this scenario drives a session. Bake with: $bake"
+        lc_quit
+        exit 77
+    }
+    -re {EXTINCTION:} { lc_extinction_fail "login" }
+    timeout { lc_fail "no graphical session" }
+    eof { lc_fail "EOF at the session's start" }
+}
+lc_within 60 {
+    -re {halcyond: theme [^\r\n]*inherited\); profile (instrument|legacy) } {
+        if {$expect_out(1,string) ne "instrument"} {
+            puts "\nLS-CI SKIP: legacy status bar -- this scenario reads exit statuses from the\
+ Instrument bar's log line. Bake with: $bake"
+            lc_quit
+            exit 77
+        }
+    }
+    -re {EXTINCTION:} { lc_extinction_fail "the session's start" }
+    timeout { lc_fail "the session did not report its profile" }
+    eof { lc_fail "EOF before the session's profile" }
+}
+# Ready: the shell and the tour are up and idle, and both terminals are bound, in either
+# order. The pane opened last is the shell's or the tour's; either can take the weight.
+set ready {}
+set leaf ""
+while {[llength $ready] < 2 || $leaf eq ""} {
+    lc_within 60 {
+        -re {halcyond: session tile leaf=([0-9]+) spawned|halcyond: status bar [^\r\n]*running false panes 2|halcyond: service-owner terminal bindings=2[\r\n]|EXTINCTION:} {
+            set m $expect_out(0,string)
+            if {[string match "*EXTINCTION:*" $m]} { lc_extinction_fail "the session" }
+            if {![regexp {leaf=([0-9]+)} $m -> leaf]} {
+                set k [expr {[string match "*bindings=*" $m] ? "bound" : "idle"}]
+                if {$k ni $ready} { lappend ready $k }
+            }
+        }
+        timeout { lc_fail "the session's two tiles did not come up bound and idle (saw: $ready)" }
+        eof { lc_fail "EOF before the session was ready" }
+    }
+}
+
+type "false\n"
+bar_ended Err "the bar did not report a failing command (`false`): nothing below could be read"
+type "mark=the-shell; ls /lib\n"
+bar_ended Ok "the listing did not end"
+after 1000
+
+# The menu of the last path in the listing, and its first rule.
+key esc
+type "b"
+after 700
+key ret
+lc_within 30 {
+    -re {halcyond: menu \d+ placed at [^\r\n]* for path [^\r\n]*[\r\n]} {
+    }
+    timeout {
+        lc_fail "no menu on a path"
+    }
+    eof {
+        lc_fail "EOF before the menu"
+    }
+}
+key ret
+lc_within 30 {
+    -re {halcyond: (wedge-test: frozen|menu ran: )} {
+        if {$expect_out(1,string) ne "wedge-test: frozen"} {
+            puts "\nLS-CI SKIP: no rule `wedge-test` in this image. Bake with: $bake"
+            lc_quit
+            exit 77
+        }
+    }
+    timeout {
+        lc_fail "Enter chose nothing"
+    }
+    eof {
+        lc_fail "EOF at the choice"
+    }
+}
+# 90 keys go down and up again.
+type [string repeat z 90]
+lc_within 10 {
+    -re {tapestryd: surface (\d+) WEDGED} {
+        lc_step "surface $expect_out(1,string) was taken with its events unread"
+    }
+    -ex "halcyond: wedge-test: woke" {
+        lc_fail "premise: halcyond read again before the queue was full"
+    }
+    timeout {
+        lc_fail "premise: no surface was taken"
+    }
+    eof {
+        lc_fail "EOF while halcyond did not read"
+    }
+}
+foreach {line what} {
+    {halcyond: wedge-test: woke} "halcyond did not read again"
+    {halcyond: tile \d+ lost its surface and waits for a pane} "the loss of the surface was not seen"
+    {halcyond: a waiting tile found pane \d+} "the tile did not come back"
+} {
+    lc_within 30 {
+        -re $line {
+        }
+        -re {login: logout|stream ended} {
+            lc_fail "$what: the session ended"
+        }
+        -re {EXTINCTION:} {
+            lc_extinction_fail $what
+        }
+        timeout {
+            lc_fail $what
+        }
+        eof {
+            lc_fail "EOF: $what"
+        }
+    }
+}
+after 1500
+type "i"
+after 700
+type "false\n"
+bar_ended Err "keys do not reach the tile that came back"
+type "echo \$mark > /tmp/mark; grep the-shell /tmp/mark\n"
+bar_ended Ok "the tile that came back has another shell"
+lc_pass "a tile whose surface was taken came back with its shell"
+lc_quit

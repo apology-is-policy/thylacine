@@ -3,27 +3,16 @@
 // tile per compositor leaf, reconciled off the `layout` file each relayout.
 // This is the pure half of the 13.1 lib/bin split: given the parsed leaves
 // and the leaves we already host (plus the leaves we have permanently
-// closed), it computes the create/drop diff. The bin (`session.rs`) does the
+// closed), it computes which panes get a new tile. The bin (`session.rs`) does the
 // I/O -- claim, spawn, poll, ingest -- against this plan. Host-tested here so
 // the diff logic cannot regress silently in the untestable guest body.
 
 use crate::chrome::Leaf;
 use alloc::vec::Vec;
 
-/// The reconcile diff: leaves that need a new tile, and tiles whose leaf is
-/// gone (to be reaped).
-pub struct SessionPlan {
-    /// Empty leaves we do not yet host and have not closed -- candidates for
-    /// a new tile. The runtime still gates each on `pane/<id>/claim`, which
-    /// is the compositor's owner+emptiness authority (HALCYON.md 13.7): a
-    /// candidate whose claim read fails is not ours and is dropped there.
-    pub create: Vec<u32>,
-    /// Leaf ids we host whose leaf has vanished from the layout -- orphaned
-    /// tiles to tear down.
-    pub drop: Vec<u32>,
-}
-
-/// Diff the parsed layout against what we host. A leaf is a create candidate
+/// The leaves of the parsed layout that need a new tile. The runtime still gates
+/// each on `pane/<id>/claim`, which is the compositor's owner+emptiness authority
+/// (HALCYON.md 13.7): one whose claim read fails is not ours. A leaf is a candidate
 /// iff it is EMPTY (`surface=None`), we do not already host it, and we have
 /// not closed it. The `closed` set is the respawn guard: a leaf whose tile
 /// exited or was closed must NEVER be refilled -- otherwise a lingering empty
@@ -33,10 +22,13 @@ pub struct SessionPlan {
 ///
 /// A leaf occupied by another actor's surface (`surface=Some`, not ours) is
 /// never a candidate: only empty leaves are claimable, and the claim would
-/// fail anyway. A leaf we host that vanished is a drop -- vanished from the
-/// TREE, never merely hidden (a zoom or a tab hides a hosted leaf; its shell
-/// keeps running, and it is filled again when shown). A hidden empty leaf is
-/// not created either: it gets no geometry until it shows.
+/// fail anyway. A hidden empty leaf is none either: it gets no geometry until it
+/// shows.
+///
+/// A leaf we host that is not in the layout says nothing: it is on another
+/// workspace, or its pane was closed, or the compositor took its surface away.
+/// Only the surface knows which: a close comes as `TEV_CLOSE`, a loss as the end
+/// of its events, and both may come after the layout that lacks the pane.
 ///
 /// A FRESH leaf -- a pane the compositor made so that a workspace has one --
 /// is filled only once asked: `opened` holds the ones the placard's Open
@@ -47,8 +39,8 @@ pub struct SessionPlan {
 /// pane came to be, never its shape: a restore onto a new workspace leaves a
 /// lone empty root that IS asked for, and a split's new leaf is filled as
 /// before.
-pub fn plan_tiles(leaves: &[Leaf], have: &[u32], closed: &[u32], opened: &[u32]) -> SessionPlan {
-    let create = leaves
+pub fn plan_tiles(leaves: &[Leaf], have: &[u32], closed: &[u32], opened: &[u32]) -> Vec<u32> {
+    leaves
         .iter()
         .filter(|l| {
             l.surface.is_none()
@@ -58,18 +50,7 @@ pub fn plan_tiles(leaves: &[Leaf], have: &[u32], closed: &[u32], opened: &[u32])
                 && (!l.fresh || opened.contains(&l.id))
         })
         .map(|l| l.id)
-        .collect();
-    // CANDIDATES, never a verdict: this says only "absent from the leaves you
-    // gave me". Since HALCYON-WORKSPACES W-1a the caller's `layout` rows are
-    // the ACTIVE root's, so a tile merely gone DORMANT in another workspace is
-    // absent too. The caller must confirm against the global `pane/` tree
-    // before tearing anything down -- see the probe in session::reconcile.
-    let drop = have
-        .iter()
-        .copied()
-        .filter(|id| !leaves.iter().any(|l| l.id == *id))
-        .collect();
-    SessionPlan { create, drop }
+        .collect()
 }
 
 /// What the session knows of the layout when it finds no terminal left.
@@ -134,29 +115,24 @@ mod tests {
         // Leaf 5 is empty and unowned by us -> claim it.
         let leaves = vec![leaf(1, false, Some(100)), leaf(5, true, None)];
         let have = [1u32];
-        let plan = plan_tiles(&leaves, &have, &[], &[]);
-        assert_eq!(plan.create, vec![5]);
-        assert!(plan.drop.is_empty());
+        let create = plan_tiles(&leaves, &have, &[], &[]);
+        assert_eq!(create, vec![5]);
     }
 
     #[test]
-    fn a_leaf_we_host_is_neither_created_nor_dropped() {
+    fn a_leaf_we_host_is_not_created() {
         // Leaf 1 hosts our surface 100 (surface=Some, in have): kept.
         let leaves = vec![leaf(1, true, Some(100))];
         let have = [1u32];
-        let plan = plan_tiles(&leaves, &have, &[], &[]);
-        assert!(plan.create.is_empty());
-        assert!(plan.drop.is_empty());
+        let create = plan_tiles(&leaves, &have, &[], &[]);
+        assert!(create.is_empty());
     }
 
     #[test]
-    fn a_vanished_leaf_is_a_drop() {
-        // We host 1 and 2; the layout now shows only 1 -> reap 2.
+    fn a_vanished_leaf_asks_for_nothing() {
+        // We host 1 and 2; the layout now shows only 1.
         let leaves = vec![leaf(1, true, Some(100))];
-        let have = [1u32, 2u32];
-        let plan = plan_tiles(&leaves, &have, &[], &[]);
-        assert!(plan.create.is_empty());
-        assert_eq!(plan.drop, vec![2]);
+        assert!(plan_tiles(&leaves, &[1, 2], &[], &[]).is_empty());
     }
 
     #[test]
@@ -165,9 +141,8 @@ mod tests {
         // not empty, so not claimable -- skip it.
         let leaves = vec![leaf(1, true, Some(100)), leaf(9, false, Some(777))];
         let have = [1u32];
-        let plan = plan_tiles(&leaves, &have, &[], &[]);
-        assert!(plan.create.is_empty());
-        assert!(plan.drop.is_empty());
+        let create = plan_tiles(&leaves, &have, &[], &[]);
+        assert!(create.is_empty());
     }
 
     #[test]
@@ -177,9 +152,8 @@ mod tests {
         let leaves = vec![leaf(1, true, Some(100)), leaf(3, false, None)];
         let have = [1u32];
         let closed = [3u32];
-        let plan = plan_tiles(&leaves, &have, &closed, &[]);
-        assert!(plan.create.is_empty(), "a closed leaf must not respawn");
-        assert!(plan.drop.is_empty());
+        let create = plan_tiles(&leaves, &have, &closed, &[]);
+        assert!(create.is_empty(), "a closed leaf must not respawn");
     }
 
     #[test]
@@ -187,24 +161,19 @@ mod tests {
         // The welcome / a burst of splits: two empty leaves at once, both
         // claimable (H-4d's two-pane precondition).
         let leaves = vec![leaf(1, false, None), leaf(2, true, None)];
-        let plan = plan_tiles(&leaves, &[], &[], &[]);
-        assert_eq!(plan.create, vec![1, 2]);
+        let create = plan_tiles(&leaves, &[], &[], &[]);
+        assert_eq!(create, vec![1, 2]);
     }
 
     #[test]
-    fn a_hidden_leaf_we_host_is_neither_created_nor_dropped() {
-        // A zoom (or a tab) hides leaf 2 -- its shell keeps running. Hidden
-        // is not vanished: dropping it here would kill that shell.
+    fn a_hidden_leaf_we_host_is_not_created() {
+        // A zoom (or a tab) hides leaf 2 -- its shell keeps running.
         let mut hidden = leaf(2, false, Some(101));
         hidden.hidden = true;
         let leaves = vec![leaf(1, true, Some(100)), hidden];
         let have = [1u32, 2u32];
-        let plan = plan_tiles(&leaves, &have, &[], &[]);
-        assert!(plan.create.is_empty());
-        assert!(
-            plan.drop.is_empty(),
-            "a hidden hosted leaf must not be dropped"
-        );
+        let create = plan_tiles(&leaves, &have, &[], &[]);
+        assert!(create.is_empty());
     }
 
     #[test]
@@ -214,9 +183,8 @@ mod tests {
         let mut hidden = leaf(3, false, None);
         hidden.hidden = true;
         let leaves = vec![leaf(1, true, Some(100)), hidden];
-        let plan = plan_tiles(&leaves, &[1u32], &[], &[]);
-        assert!(plan.create.is_empty());
-        assert!(plan.drop.is_empty());
+        let create = plan_tiles(&leaves, &[1u32], &[], &[]);
+        assert!(create.is_empty());
     }
 
     /// A FRESH pane -- a new workspace's root, or the pane a close kept --
@@ -235,20 +203,20 @@ mod tests {
             "epoch 40 focused 12 workspaces 1,2 active 2\n12* leaf empty [4,38,1272,733] fresh\n";
         let leaves = parse_leaves_all(dump);
         assert!(leaves[0].fresh, "the premise: the dump's token is read");
-        let plan = plan_tiles(&leaves, &[], &[], &[]);
-        assert!(plan.create.is_empty(), "a fresh pane is not filled unasked");
+        let create = plan_tiles(&leaves, &[], &[], &[]);
+        assert!(create.is_empty(), "a fresh pane is not filled unasked");
         // The control, one variable away: asked (Open shell), it is created.
-        let plan = plan_tiles(&leaves, &[], &[], &[12]);
-        assert_eq!(plan.create, vec![12]);
+        let create = plan_tiles(&leaves, &[], &[], &[12]);
+        assert_eq!(create, vec![12]);
         // A restore onto a new workspace: its anchor ends up the lone empty
         // root, and nobody made it fresh -- filled with the tile it names.
         let restored =
             "epoch 44 focused 14 workspaces 1,4 active 4\n14* leaf empty [4,38,1272,733]\n";
         let leaves = parse_leaves_all(restored);
         assert!(!leaves[0].fresh);
-        let plan = plan_tiles(&leaves, &[], &[], &[]);
+        let create = plan_tiles(&leaves, &[], &[], &[]);
         assert_eq!(
-            plan.create,
+            create,
             vec![14],
             "a lone empty root that is not fresh is filled"
         );
@@ -256,8 +224,8 @@ mod tests {
         // split's new leaf beside a fresh pane is filled: the split asked.
         let kept = "epoch 50 focused 21 workspaces 1,2 active 1\n3 splith n=3 active=2 [4,38,1272,733]\n  1 leaf surface=0 [0,0,0,0] backgrounded hidden\n  20 leaf empty [4,38,634,733] fresh\n  21* leaf empty [642,38,634,733]\n";
         let leaves = parse_leaves_all(kept);
-        let plan = plan_tiles(&leaves, &[], &[], &[]);
-        assert_eq!(plan.create, vec![21]);
+        let create = plan_tiles(&leaves, &[], &[], &[]);
+        assert_eq!(create, vec![21]);
         // ` fresh` rides before ` hidden`, which still ends the row.
         let zoomed = "epoch 51 focused 21 workspaces 1 active 1 zoomed 21\n3 splith n=2 active=1 [4,38,1272,733]\n  20 leaf empty [0,0,0,0] fresh hidden\n  21* leaf surface=4 [4,38,1272,733]\n";
         let leaves = parse_leaves_all(zoomed);
