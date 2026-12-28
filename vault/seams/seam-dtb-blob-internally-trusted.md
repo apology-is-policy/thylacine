@@ -1,13 +1,14 @@
 ---
 id: seam-dtb-blob-internally-trusted
 type: seam
-status: open
+status: closed
 title: "The device-tree parser validates its callers, not its input"
 surface: [sub-kernel-dtb]
 opened-by: chg-2026-08-02-boot-sweep
 tracker: ""
 created: 2026-08-02
-updated: 2026-08-02
+updated: 2026-12-28
+closed-by: chg-2026-12-28-one-reader-of-the-tree
 ---
 ## What
 
@@ -81,3 +82,9 @@ one that validates the name offset is the model.
 Not reachable and not a defect under the current threat model: there is no path by
 which an untrusted party supplies the blob. Recorded so that the first path that
 does arrives with the gap already named, rather than discovering it afterwards.
+
+## As of 2026-12-28
+
+Closed. The trigger was a real board: its firmware puts the tree together at each
+start, from a file on a card that anybody can edit. `dtb_init` checks the whole blob
+and refuses it otherwise ([[sub-kernel-dtb]]).
