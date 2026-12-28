@@ -36,6 +36,13 @@
 static volatile u8 *g_rng;
 static u64 g_started;                          // when we last did it, by timer_now_ns
 
+// The first words of earlier pulls, a tenth of a seed each: one of the last pull, and one each
+// that is taken anew at every 2nd, 4th, 8th ... of them. A generator that goes in a circle of
+// up to 2^(RNG_MARKS - 1) pulls comes by one of them again before it has gone round three times.
+#define RNG_MARKS            8u
+static u32 g_marks[RNG_MARKS];
+static u32 g_pulls;                            // good ones
+
 static u32 rng_words(void) { return io_read32(g_rng + RNG_FIFO_COUNT) & RNG_FIFO_WORDS; }
 
 static bool rng_failed(void) { return (io_read32(g_rng + RNG_INT_STATUS) & RNG_STATUS_FAILED) != 0; }
@@ -70,6 +77,15 @@ void rng200_init(void) {
 
 bool rng200_present(void) { return g_rng != NULL; }
 
+// Whether the last of these `n` words was there before, in this pull or as one kept of an
+// earlier one. In words that are random that happens to one pull of ten in 34 million.
+static bool rng_repeats(const u32 *out, u32 n) {
+    const u32 word = out[n - 1];
+    for (u32 k = 0; k < RNG_MARKS && g_pulls >> k != 0; k++) if (g_marks[k] == word) return true;
+    for (u32 i = 0; i + 1 < n; i++) if (out[i] == word) return true;
+    return false;
+}
+
 bool rng200_read(u32 *out, u32 words, u32 wait_ms) {
     if (!g_rng) return false;
     const u64 start = timer_now_ns(), wait = (u64)wait_ms * 1000000u;
@@ -79,17 +95,19 @@ bool rng200_read(u32 *out, u32 words, u32 wait_ms) {
         if (rng_failed()) {
             good = false;
         } else if (rng_words() != 0) {
-            out[n] = io_read32(g_rng + RNG_FIFO_DATA);
-            // Twice the same word is a generator that stands still, but for once in 2^32.
-            good = n == 0 || out[n] != out[n - 1];
-            n++;
+            out[n++] = io_read32(g_rng + RNG_FIFO_DATA);
+            good = !rng_repeats(out, n);
         } else {
             late = round >= RNG_ROUNDS_MAX || timer_now_ns() - start >= wait;
             good = !late;
         }
     }
     // The last words count only if it was still well after them.
-    if (good && !rng_failed()) return true;
+    if (good && !rng_failed()) {
+        g_pulls++;
+        for (u32 k = 0; k < RNG_MARKS && g_pulls % (1u << k) == 0; k++) g_marks[k] = out[0];
+        return true;
+    }
     volatile u32 *const gone = out;         // volatile, or the compiler may leave it out
     for (u32 i = 0; i < n; i++) gone[i] = 0;
     // One that is only slow, and was started a moment ago, is warming up: whoever starts it

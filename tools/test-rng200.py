@@ -4,8 +4,8 @@
 What the kernel seeds its CSPRNG with on a Raspberry Pi 4 comes from arch/arm64/rng200.c.
 No emulator has that device's failures: this drives the driver against a device that is
 made up in tools/host-tests/rng200.c, off at first, running already, stalled, failed
-before, during and right behind a pull, stuck, dead, and with a clock that stands still.
-A pull gives all its words or none, in bounded time.
+before, during and right behind a pull, stuck, going in a circle, dead, and with a clock
+that stands still. A pull gives all its words or none, in bounded time.
 
 Needs clang ($CC, or $LLVM_PREFIX's). --mutants plants faults in a copy of the driver;
 each must be seen.
@@ -36,9 +36,17 @@ FAULTS = {
     "whole_count": ("& RNG_FIFO_WORDS; }", "; }"),
     "lockout_ignored": ("((1u << 31) | (1u << 5))", "(1u << 5)"),
     "tests_ignored": ("((1u << 31) | (1u << 5))", "(1u << 31)"),
-    "not_asked_last": ("if (good && !rng_failed()) return true;", "if (good) return true;"),
+    "not_asked_last": ("if (good && !rng_failed()) {", "if (good) {"),
     "asked_last_alone": ("        if (rng_failed()) {\n            good = false;\n        } else if", "        if"),
-    "same_word_passes": ("good = n == 0 || out[n] != out[n - 1];", ""),
+    "same_word_passes": ("            good = !rng_repeats(out, n);\n", "            (void)rng_repeats;\n"),
+    "neighbours_alone": ("for (u32 i = 0; i + 1 < n; i++) if", "for (u32 i = n > 1 ? n - 2 : 0; i + 1 < n; i++) if"),
+    "not_its_first": ("for (u32 i = 0; i + 1 < n; i++) if", "for (u32 i = 1; i + 1 < n; i++) if"),
+    "earlier_ones_forgotten": ("if (g_marks[k] == word) return true;", "(void)word;"),
+    "the_last_pull_alone": ("#define RNG_MARKS            8u", "#define RNG_MARKS            1u"),
+    "a_mark_too_few": ("#define RNG_MARKS            8u", "#define RNG_MARKS            7u"),
+    "all_marked_at_every_pull": (" && g_pulls % (1u << k) == 0; k++)", "; k++)"),
+    "marked_once": ("g_pulls % (1u << k) == 0; k++)", "g_pulls == 1u << k; k++)"),
+    "marks_not_taken": ("k++) g_marks[k] = out[0];", "k++) g_marks[k] = 0;"),
     "words_left": ("    for (u32 i = 0; i < n; i++) gone[i] = 0;\n", "    (void)gone;\n"),
     "one_word_left": ("for (u32 i = 0; i < n; i++) gone", "for (u32 i = 1; i < n; i++) gone"),
     "no_restart": (" rng_restart();\n    return false;", " (void)rng_restart;\n    return false;"),

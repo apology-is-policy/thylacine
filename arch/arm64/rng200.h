@@ -15,9 +15,10 @@ void rng200_init(void);
 
 bool rng200_present(void);
 
-// `words` words, all of them or none, within `wait_ms`. After a false nothing of them is left
-// in `out`, and the generator has been started anew, unless it is still warming up from the
-// last time: a later call may find it well.
+// `words` words, one at least, all of them or none, within `wait_ms`. None are given when the
+// generator says that it has failed, or when a word comes again. After a false nothing of them
+// is left in `out`, and the generator has been started anew, unless it is still warming up from
+// the last time: a later call may find it well.
 bool rng200_read(u32 *out, u32 words, u32 wait_ms);
 
 #endif

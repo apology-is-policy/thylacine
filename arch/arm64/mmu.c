@@ -696,6 +696,10 @@ void *mmu_map_mmio(paddr_t pa, size_t size) {
     return (void *)(uintptr_t)(VMALLOC_BASE + ((u64)start_idx << PAGE_SHIFT));
 }
 
+#ifdef KERNEL_TESTS
+spin_lock_t *mmu_vmalloc_lock_for_test(void) { return &g_vmalloc_lock; }
+#endif
+
 // ---------------------------------------------------------------------------
 // Two pages of the vmalloc range through which the boot CPU writes a page that it has
 // no writable mapping of: .text while it is patched, and the direct map's tables, one of

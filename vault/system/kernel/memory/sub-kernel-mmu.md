@@ -316,7 +316,7 @@ gives a fault there a name of the kernel's.
 
 **The window that devices are mapped in** has a lock since 2026-12-28 (`g_vmalloc_lock`, a leaf): a claim of a PCI function
 maps registers while the machine runs, and two CPUs that did so at once could be given one place. The boot takes none before the
-MMU is on. `directmap.two_cpus_map_at_once` has two CPUs map in step and looks what is at each address. Nothing is ever given back.
+MMU is on. `directmap.two_cpus_map_at_once` holds the lock while another CPU comes to map, which has to wait, and then has the two map in step and looks what is at each address. Nothing is ever given back.
 
 **`mmu_pa_bits`** is the number of physical address bits a translation may
 output: the CPU's implemented size (`ID_AA64MMFR0_EL1.PARange`), capped at the

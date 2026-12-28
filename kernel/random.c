@@ -24,6 +24,7 @@
 // the reseed cadence (CLAUDE.md / ARCH §25.4 audit-trigger row).
 
 #include <thylacine/chacha20.h>
+#include <thylacine/cons.h>
 #include <thylacine/dev.h>
 #include <thylacine/dtb.h>
 #include <thylacine/page.h>
@@ -467,6 +468,18 @@ bool kern_random_rng200_words(u32 *out, u32 words) { return random_rng200_pull(o
 // whole CSPRNG fails closed; the per-1MiB THRESHOLD reseed passes 1 because a
 // miss there falls back to a cheap stir (the pool keeps serving), so it must
 // not stall a kern_random_bytes caller on a (theoretically) wedged device.
+#ifdef KERNEL_TESTS
+static bool g_strong_off;
+static u32 g_reseed_lines;
+void kern_random_strong_off(bool off) { __atomic_store_n(&g_strong_off, off, __ATOMIC_RELAXED); }
+u32 kern_random_reseed_lines(void) { return __atomic_load_n(&g_reseed_lines, __ATOMIC_RELAXED); }
+void kern_random_reseed_due(void) {
+    spin_lock(&g_random_lock);
+    g_rng_count = 0;
+    spin_unlock(&g_random_lock);
+}
+#endif
+
 static struct random_pulls random_reseed_strong(int pull_tries, u32 rng200_ms) {
     u8 vbuf[RNG_SEEDSZ];
     // The device is best-effort but, when present, deterministically
@@ -490,18 +503,22 @@ static struct random_pulls random_reseed_strong(int pull_tries, u32 rng200_ms) {
     bool cheap_unobserved = false;
     size_t cn = rng_collect_cheap(cbuf, sizeof(cbuf), &cheap_unobserved);
 
+#ifdef KERNEL_TESTS
+    if (__atomic_load_n(&g_strong_off, __ATOMIC_RELAXED)) { vn = hn = 0; cheap_unobserved = false; }
+#endif
+    const bool strong = vn || hn || cheap_unobserved;
     spin_lock(&g_random_lock);
     if (vn) rng_rekey_locked(vbuf, vn);
     if (hn) rng_rekey_locked((const u8 *)hbuf, hn);
     rng_rekey_locked(cbuf, cn);
-    if (vn || hn || cheap_unobserved) __atomic_store_n(&g_rng_seeded, true, __ATOMIC_RELEASE);
+    if (strong) __atomic_store_n(&g_rng_seeded, true, __ATOMIC_RELEASE);
     g_rng_count = RNG_RESEED_BYTES;
     spin_unlock(&g_random_lock);
 
     rng_secure_zero(vbuf, sizeof(vbuf));
     rng_secure_zero(hbuf, sizeof(hbuf));
     rng_secure_zero(cbuf, sizeof(cbuf));
-    return (struct random_pulls){ .virtio = vn, .rng200 = hn };
+    return (struct random_pulls){ .virtio = vn, .rng200 = hn, .strong = strong };
 }
 
 struct random_pulls random_seed_from_devices(void) {
@@ -513,6 +530,26 @@ bool kern_random_virtio_contributed(void) {
     return __atomic_load_n(&g_rng_virtio_ok, __ATOMIC_ACQUIRE);
 }
 #endif // KERNEL_TESTS
+
+// A pool that is seeded had a strong source once. Without one it serves on, but whoever has
+// read its state can follow it from there on, and nothing else would tell: so the first reseed
+// in a row that gets nothing strong says it. A line that found no room is said at the next.
+static void random_reseed_note(bool strong) {
+    static bool failing;
+    if (strong) {
+        __atomic_store_n(&failing, false, __ATOMIC_RELAXED);
+        return;
+    }
+    if (__atomic_exchange_n(&failing, true, __ATOMIC_RELAXED)) return;
+    u8 bytes[CONS_DIAG_LINE_MAX];
+    struct cons_diag_line l;
+    cons_diag_line_init(&l, bytes, sizeof(bytes));
+    cons_diag_line_puts(&l, "random: a reseed FAILED: no source gave anything; the numbers go on from the last seed\n");
+    if (!cons_diag_line_emit(&l)) __atomic_store_n(&failing, false, __ATOMIC_RELAXED);
+#ifdef KERNEL_TESTS
+    else __atomic_fetch_add(&g_reseed_lines, 1u, __ATOMIC_RELAXED);
+#endif
+}
 
 // =============================================================================
 // Public API (random.h) -- contracts unchanged from the RNDR-only baseline.
@@ -536,7 +573,7 @@ long kern_random_bytes(void *buf, long n) {
     spin_unlock(&g_random_lock);
     // Single attempt on the threshold path: a miss falls through to the cheap
     // stir below (the pool keeps serving), so it must not retry-stall here.
-    if (want_reseed) (void)random_reseed_strong(1, RNG200_RESEED_MS);
+    if (want_reseed) random_reseed_note(random_reseed_strong(1, RNG200_RESEED_MS).strong);
 
     spin_lock(&g_random_lock);
     // If the strong reseed was skipped or the device was unavailable and

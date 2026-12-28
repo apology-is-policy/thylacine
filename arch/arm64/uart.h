@@ -38,7 +38,7 @@ uintptr_t uart_get_base(void);
 // What firmware had set before the first write of ours. Nobody promises any of it: on a wire
 // that says nonsense this tells how it was set up. The divisor and its 64ths are a PL011's; an
 // AUX UART has a number that stands for its speed, and no parts.
-struct uart_found { uint32_t control, line, divisor, parts; };
+struct uart_found { enum uart_kind kind; uint32_t control, line, divisor, parts; };
 const struct uart_found *uart_found(void);
 
 // What was printed, the last UART_KEPT bytes of it, whether the wire took them or not. For a

@@ -279,7 +279,7 @@ UNSTARTED = "EXTINCTION: smp: the device tree's CPUs cannot all be started"
 UNSEEDED = "EXTINCTION: CSPRNG unseeded"
 NO_CONSOLE = "  uart: none: {}; what is printed stays in memory"
 CASES = {
-    "as_it_is": Case(says=["  uart: 0xffff8", "  uart: as firmware left it: control ", "  dtb:  0x00000000bfc00000 (parsed)",
+    "as_it_is": Case(says=["  uart: 0xffff8", "  uart: as firmware left it: PL011 control ", "  dtb:  0x00000000bfc00000 (parsed)",
                            re.compile(r"  timer: \d+ kHz freq, 1000 Hz tick \(virtual timer, INTID 27\)$"), "  virtio: 32 MMIO slots probed", ALL_FOUR, WENT]),
     "console_not_named": Case(stdout(None), says=["  uart: 0xffff8", WENT]),
     "console_with_a_speed": Case(speed, says=["  uart: 0xffff8", WENT]),
@@ -321,7 +321,7 @@ CASES = {
     "gicv2": Case(gic=2, says=["  gic:  v2 dist PA=0x0000000008000000", "gic-msi: v2m first=80 count=64", "  cons:  UART RX live (INTID 33)",
                                "  clock: compared with the clock chip once a minute (its alarm is INTID 34)", ALL_FOUR, WENT]),
     "messages_on_the_consoles_line": Case(lines_of_messages(33, 1), gic=2, says=["  cons:  UART RX live (INTID 33)", WENT], never=["gic-msi: v2m"]),
-    "messages_on_the_clocks_line": Case(lines_of_messages(34, 8), gic=2, says=["  clock: compared with the clock chip once a minute (its alarm is INTID 34)", WENT],
+    "messages_on_the_clocks_line": Case(lines_of_messages(34, 1), gic=2, says=["  clock: compared with the clock chip once a minute (its alarm is INTID 34)", WENT],
                                         never=["gic-msi: v2m"]),
     "its_says_too_little": Case(lambda t: prop(t, ITS, "#msi-cells", None), says=["  kobj_mmio: reserved kernel range arm,gic-v3-its PA=0x0000000008080000 ", WENT]),
     # Registers that the tree puts over memory are nobody's, and the memory stays as it is.
@@ -365,10 +365,11 @@ CASES = {
     # The Raspberry Pi 4. As the uConsole's stock firmware has it, its console is the AUX UART.
     "pi4": Case(pi4(b"/soc/serial@7e201000"), pi=True, entry=PI_IMAGE, tree=PI_TREE,
                 says=["  el-entry: EL2 -> EL1", "  bank: 0x0000000040000000 to 0x0000000080000000", "  uart: 0xffff8",
-                      "  uart: as firmware left it: control ", "  kobj_mmio: reserved kernel range brcm,bcm2836-l1-intc PA=0x00000000ff800000 ",
+                      "  uart: as firmware left it: PL011 control ", "  kobj_mmio: reserved kernel range brcm,bcm2836-l1-intc PA=0x00000000ff800000 ",
                       "  gic:  v2 dist PA=0x00000000ff841000", GENERATOR, SPUN, WATCHDOG, WENT]),
     "pi4_as_the_uconsole": Case(pi4(), pi=True, entry=PI_IMAGE, tree=PI_TREE, wire="aux",
-                                says=["  uart: 0xffff8", "  gic:  v2 dist PA=0x00000000ff841000", GENERATOR, SPUN, WATCHDOG,
+                                says=["  uart: 0xffff8", re.compile(r"  uart: as firmware left it: AUX UART control 0x[0-9a-f]{16}, line 0x[0-9a-f]{16}, divisor \d+$"),
+                                      "  gic:  v2 dist PA=0x00000000ff841000", GENERATOR, SPUN, WATCHDOG,
                                       "  cons:  UART RX live (INTID 125); console_mgr kthread up",
                                       "  cons:  this wire knows no break: no secure attention from it", WENT]),
 }

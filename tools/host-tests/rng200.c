@@ -24,6 +24,7 @@ static struct {
     u64 size, at;
     u64 stall_at;                   // the word before which it stops
     u64 fail_with;                  // it fails as this many have been read
+    u64 circle;                     // it makes the same words again after as many
     u32 failure;
     // The device.
     u32 ctrl, status, threshold, level, resets;
@@ -38,7 +39,9 @@ static struct {
 static u8 registers[0x28];
 static int bad;
 
-static u32 word(u64 n) { return d.stuck ? 0x5a5a1234u : (u32)((n + 1) * 0x9e3779b1u); }
+// No word twice in the whole run: the driver keeps one from case to case.
+static u64 other_words;
+static u32 word(u64 n) { return d.stuck ? 0x5a5a1234u : (u32)((other_words + (d.circle ? n % d.circle : n)) * 0x9e3779b1u); }
 
 static bool running(void) { return (d.ctrl & ON) != 0 && d.resets == 0 && !(d.status & 0x80000020u); }
 
@@ -119,6 +122,7 @@ volatile void *kobj_mmio_map_kernel(u64 pa, u64 size) { return d.unmapped || pa 
 
 static void device(void) {
     memset(&d, 0, sizeof(d));
+    other_words += 1u << 20;
     d.size = 0x40;
     d.at = 0xfe104000u;
     d.stall_at = NEVER;
@@ -297,6 +301,32 @@ int main(void) {
     rng200_init();
     why = pull(false, 1000, 1000000);
     verdict("the_same_word_over_again", why);
+
+    // Words that come again: next to each other, further off in one pull, and in later pulls.
+    static const u64 circles[] = { 2, 9, WORDS, WORDS + 1, 57, 1000, 2 * WORDS, 128 * WORDS };
+    for (u32 i = 0; i < 8; i++) {
+        running_already();
+        d.circle = circles[i];
+        rng200_init();
+        u32 pulls = 0;
+        memset(ten, 0, sizeof(ten));
+        while (pulls * WORDS <= 3 * circles[i] + WORDS && rng200_read(ten, WORDS, 1000)) pulls++;
+        why = d.starts == 1 ? NULL : "it goes on in a circle";
+        CHECK(circles[i] >= WORDS || pulls == 0, "a word came twice in one pull");
+        CHECK(circles[i] < WORDS || pulls > 0, "good words were refused");
+        for (u32 k = 0; k < WORDS; k++) CHECK(ten[k] == 0 || pulls > 0, "words are left from a pull that failed");
+        char name[40];
+        snprintf(name, sizeof(name), "a_circle_of_%llu", (unsigned long long)circles[i]);
+        verdict(name, why);
+    }
+
+    // And none that does: nothing is refused.
+    running_already();
+    rng200_init();
+    why = NULL;
+    for (u32 i = 0; i < 5000; i++) CHECK(rng200_read(ten, WORDS, 1000), "good words were refused");
+    CHECK(d.starts == 0 && d.writes == 0, "it was started anew");
+    verdict("five_thousand_good_ones", why);
 
     running_already();
     d.dead_bus = true;

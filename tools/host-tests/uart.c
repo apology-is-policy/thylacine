@@ -640,6 +640,7 @@ static const char *what_firmware_had(void) {
     CHECK(start(), "it was not taken");
     CHECK(d.control != control || d.line != line, "it is as it was");
     const struct uart_found *const f = uart_found();
+    CHECK((f->kind == UART_AUX) == aux(), "another kind of port is told");
     CHECK(f->control == control, "another control register is told");
     CHECK(f->line == line, "another form of a character is told");
     CHECK(f->divisor == d.divisor && f->parts == (aux() ? 0u : 3u), "another speed is told");

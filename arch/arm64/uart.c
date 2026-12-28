@@ -269,13 +269,13 @@ bool uart_use(enum uart_kind kind, paddr_t pa, paddr_t power) {
         if (!(mmio_read32((uintptr_t)power, 0) & AUX_POWER_UART)) return false;
         if (!(mmio_read32((uintptr_t)pa, AUX_CNTL) & AUX_CNTL_TX)) return false;
         const uint32_t lcr = mmio_read32((uintptr_t)pa, AUX_LCR);
-        g_uart_found = (struct uart_found){ .control = mmio_read32((uintptr_t)pa, AUX_CNTL), .line = lcr,
+        g_uart_found = (struct uart_found){ .kind = kind, .control = mmio_read32((uintptr_t)pa, AUX_CNTL), .line = lcr,
                                             .divisor = mmio_read32((uintptr_t)pa, AUX_BAUD) };
         if (lcr & AUX_LCR_SPEED) mmio_write32((uintptr_t)pa, AUX_LCR, lcr & ~AUX_LCR_SPEED);
     } else {
         // Firmware that has no use for it leaves it off, and then nothing ever leaves its FIFO.
         const uint32_t cr = mmio_read32((uintptr_t)pa, PL011_CR), on = PL011_CR_UARTEN | PL011_CR_TXE;
-        g_uart_found = (struct uart_found){ .control = cr, .line = mmio_read32((uintptr_t)pa, PL011_LCR_H),
+        g_uart_found = (struct uart_found){ .kind = kind, .control = cr, .line = mmio_read32((uintptr_t)pa, PL011_LCR_H),
                                             .divisor = mmio_read32((uintptr_t)pa, PL011_IBRD), .parts = mmio_read32((uintptr_t)pa, PL011_FBRD) };
         if ((cr & on) != on) mmio_write32((uintptr_t)pa, PL011_CR, cr | on);
     }

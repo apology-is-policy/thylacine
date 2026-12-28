@@ -359,15 +359,20 @@ void boot_main(void) {
         uart_puthex64((u64)uart_get_base());
         uart_puts(" (DTB-driven)\n");
         const struct uart_found *const found = uart_found();
-        uart_puts("  uart: as firmware left it: control ");
+        uart_puts("  uart: as firmware left it: ");
+        uart_puts(found->kind == UART_AUX ? "AUX UART" : "PL011");
+        uart_puts(" control ");
         uart_puthex64(found->control);
         uart_puts(", line ");
         uart_puthex64(found->line);
         uart_puts(", divisor ");
         uart_putdec(found->divisor);
-        uart_puts(" and ");
-        uart_putdec(found->parts);
-        uart_puts("/64\n");
+        if (found->kind == UART_PL011) {
+            uart_puts(" and ");
+            uart_putdec(found->parts);
+            uart_puts("/64");
+        }
+        uart_puts("\n");
     } else {
         uart_puts("  uart: none: ");
         uart_puts(console_state_str(early_console()));

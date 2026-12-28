@@ -120,6 +120,28 @@ void test_kern_random_rng200_reseed(void) {
     TEST_ASSERT(!bytes_eq((const u8 *)a, (const u8 *)b, sizeof(a)), "two pulls gave the same words");
 }
 
+// A reseed that gets nothing strong is said once, and again only after one that did.
+static u32 lines_of_a_reseed(bool off) {
+    u8 b[8];
+    const u32 before = kern_random_reseed_lines();
+    kern_random_strong_off(off);
+    kern_random_reseed_due();
+    const bool served = kern_random_bytes(b, (long)sizeof(b)) == (long)sizeof(b);
+    kern_random_strong_off(false);
+    return served ? kern_random_reseed_lines() - before : 99u;
+}
+
+void test_kern_random_failed_reseed_is_said(void) {
+    if (!test_strong_entropy()) return;
+    const u32 well = lines_of_a_reseed(false), first = lines_of_a_reseed(true), second = lines_of_a_reseed(true);
+    const u32 again = lines_of_a_reseed(false), later = lines_of_a_reseed(true), after = lines_of_a_reseed(false);
+    TEST_EXPECT_EQ(well, 0u, "a reseed that got what it asked for is said to have failed");
+    TEST_EXPECT_EQ(first, 1u, "a reseed that got nothing is not said");
+    TEST_EXPECT_EQ(second, 0u, "the second one in a row is said again");
+    TEST_EXPECT_EQ(again + after, 0u, "a good one after it is said");
+    TEST_EXPECT_EQ(later, 1u, "one that failed after a good one is not said");
+}
+
 // #188: the virtio-rng poll budget is WALL-CLOCK (CNTPCT ticks), not a
 // fixed iteration count -- a CPU-speed-dependent count could expire before
 // the device's async completion landed under HVF host contention. This pins

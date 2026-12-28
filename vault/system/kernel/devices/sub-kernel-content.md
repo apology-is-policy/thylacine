@@ -291,12 +291,16 @@ exec's `AT_RANDOM` draw fails the exec rather than serve zeros
 host. `rng200_init`, from the Dev's init, starts it when it is off, so that its
 warm-up (0x40000 bits, 262 ms at the vendor's clock) passes while the boot goes on; one
 that already runs is left as it is, since firmware may be using it. The boot's reseed
-waits up to 1 s in each of three tries, a reseed of a running system 10 ms. Four
+waits up to 1 s in each of three tries, a reseed of a running system 10 ms. Five
 rules, each with a case and a planted fault in `tools/test-rng200.py`:
 
 - **All words or none.** The two failure bits of its status are asked before every
-  word and once more behind the last, and the same word twice in a row is a generator
-  that stands still. What came before a refusal is wiped.
+  word and once more behind the last. What came before a refusal is wiped.
+- **No word comes again**, neither in one pull nor as one of eight that are kept of
+  earlier pulls: the first of the last one, and one each that is taken anew at every
+  2nd, 4th ... 128th. A generator that goes in a circle of up to 128 pulls is refused
+  before it has gone round three times. Random words are refused as well, one pull of ten
+  in 34 million, which costs a new start.
 - **A refusal starts it anew**, both resets, its FIFO emptied and the threshold set
   again, and the caller does not wait for that: the next pull finds it well.
 - **One that is only slow is left alone for the first second after a start.** A busy
@@ -309,6 +313,12 @@ It is in no public manual: the registers are what four other systems' drivers ag
 emulators differ in what it says. The kernel holds its page ([[sub-kernel-hwcap]]):
 whoever has it knows, or picks, what the pool is seeded with. Only an emulator (QEMU
 11.2) has run it so far.
+
+**A reseed that gets nothing strong is said**, once for the first of a row, on the
+console: `random: a reseed FAILED: ...`. The pool serves on, for its stream holds; but
+whoever has read its state can follow it from there, and until 2026-12-28 nothing told
+(the pull's result was dropped). RNDR counts as strong here as it does for the gate.
+`kern_random.failed_reseed_is_said` takes the sources away and counts the lines.
 
 **The CPU's own generator is RNDR (FEAT_RNG), and its capture idiom is
 load-bearing.** Presence is probed once at init from `ID_AA64ISAR0_EL1`

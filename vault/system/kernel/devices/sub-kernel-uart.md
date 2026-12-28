@@ -260,7 +260,7 @@ Three locks, and the split is load-bearing:
 `cons_rx_receive` under the RX lock). Nothing holding `g_cons.lock` takes the RX
 lock, so the order is acyclic.
 
-**What firmware had set** (`uart_found`: the control register, the form of a character, the divisor) is read before the
+**What firmware had set** (`uart_found`: which of the two kinds, the control register, the form of a character, the divisor) is read before the
 driver's first write and printed in the boot's `uart: as firmware left it` line. The driver keeps all of it and sets no speed;
 nobody promises any of it (Astra, 2026-12-28), so on a wire that says nonsense this line, read from the record in memory, tells
 how the wire was set up. A divisor of 0 is QEMU's own and no reason to refuse.
