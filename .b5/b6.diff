@@ -653,6 +653,35 @@ index 027b1ff..05a01af 100644
      if (load == FirstLoad::Yes) {
          consumeSandboxExtensions();
  
+diff --git a/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServerConnection.cpp b/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServerConnection.cpp
+index 307f66f..cb93fb0 100644
+--- a/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServerConnection.cpp
++++ b/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServerConnection.cpp
+@@ -35,6 +35,9 @@
+ #include "WebSharedWorker.h"
+ #include "WebSharedWorkerObjectConnectionMessages.h"
+ #include "WebSharedWorkerServer.h"
++#if PLATFORM(THYLACINE)
++#include <WebCore/ResourceError.h>
++#endif
+ #include <WebCore/Site.h>
+ #include <WebCore/WorkerFetchResult.h>
+ #include <wtf/TZoneMallocInlines.h>
+@@ -106,6 +109,14 @@ void WebSharedWorkerServerConnection::requestSharedWorker(WebCore::SharedWorkerK
+ 
+     MESSAGE_CHECK(sharedWorkerObjectIdentifier.processIdentifier() == m_webProcessIdentifier);
+     MESSAGE_CHECK(sharedWorkerKey.name == workerOptions.name);
++#if PLATFORM(THYLACINE)
++    // All local pages have one origin and would share a worker wherever they lie. It would also run in a process that has no place, so there is none for them.
++    auto isLocal = [](const WebCore::SecurityOriginData& origin) {
++        return origin.protocol() == "file"_s;
++    };
++    if (isLocal(sharedWorkerKey.origin.topOrigin) || isLocal(sharedWorkerKey.origin.clientOrigin))
++        return notifyWorkerObjectOfLoadCompletion(sharedWorkerObjectIdentifier, WebCore::ResourceError { WebCore::ResourceError::Type::AccessControl });
++#endif
+     CONNECTION_RELEASE_LOG("requestSharedWorker: sharedWorkerObjectIdentifier=%" PUBLIC_LOG_STRING, sharedWorkerObjectIdentifier.toString().utf8().data());
+     if (CheckedPtr session = this->session())
+         session->ensureSharedWorkerServer().requestSharedWorker(WTF::move(sharedWorkerKey), sharedWorkerObjectIdentifier, WTF::move(port), WTF::move(workerOptions));
 diff --git a/Source/WebKit/NetworkProcess/curl/NetworkProcessMainCurl.cpp b/Source/WebKit/NetworkProcess/curl/NetworkProcessMainCurl.cpp
 index d01bd56..bea6bda 100644
 --- a/Source/WebKit/NetworkProcess/curl/NetworkProcessMainCurl.cpp

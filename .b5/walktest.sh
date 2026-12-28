@@ -335,6 +335,14 @@ js=$frame => stores localhost: session local base cache | /one/a.html | /one/ | 
 open=file://$two/b.html => b - - | /two/b.html | /two/ | 2/2
 js=$frame => stores localhost: nothing | /two/b.html | /two/ | 2/2
 STEPS
+# A worker that pages share is found by its origin, its address and its name. Local pages have none, a website has.
+joins="document.title = '...'; const worker = new SharedWorker('data:text/javascript,' + encodeURIComponent('let n = 0; onconnect = event => event.ports[0].postMessage(++n)'), 'count'); worker.onerror = () => { document.title = 'no worker'; }; worker.port.onmessage = event => { document.title = 'joined as ' + event.data; }"
+run shares <<STEPS
+open=file://$one/a.html => a - - | /one/a.html | /one/ | 1/1
+js=$joins => no worker | /one/a.html | /one/ | 1/1
+open=$web/w.html => w - - | web/w.html | - | 2/2
+js=$joins => joined as 1 | web/w.html | - | 2/2
+STEPS
 # And when it is left for a new address: it is kept under its own entry, and comes back as it was.
 run leaves-on <<STEPS
 open=$web/once-lv-slow.html => once-lv-slow - - | web/once-lv-slow.html | - | 1/1

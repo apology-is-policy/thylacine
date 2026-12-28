@@ -214,6 +214,8 @@ F=[
  (100,'walk:stores',"a local page finds another's databases",SM,'kept != origin)\n        return openDatabase(','kept != origin && !planted(100))\n        return openDatabase('),
  (101,'walk:stores-frames',"a website's frame finds what it has kept in another local page",SM,'kept != origin)\n        return cacheStorageOpenCache(','kept != origin && !planted(101))\n        return cacheStorageOpenCache('),
  (102,'walk:stores','what a local page keeps goes to the disk',SM,'        if (!isOfWebsites(origin))\n            return makeUnique','        if (!isOfWebsites(origin) && !planted(102))\n            return makeUnique'),
+ (103,'walk:shares','local pages share a worker wherever they lie',N+'SharedWorker/WebSharedWorkerServerConnection.cpp','    if (isLocal(sharedWorkerKey.origin.topOrigin) || ','    if (!planted(103) && (isLocal(sharedWorkerKey.origin.topOrigin) || '),
+ (103,'walk:shares','local pages share a worker wherever they lie',N+'SharedWorker/WebSharedWorkerServerConnection.cpp','isLocal(sharedWorkerKey.origin.clientOrigin))\n','isLocal(sharedWorkerKey.origin.clientOrigin)))\n'),
 ]
 if sys.argv[1]=='--list':
     seen=set()
