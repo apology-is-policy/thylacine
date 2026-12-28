@@ -104,6 +104,31 @@ foreach {gone said} {
 lc_run_expect "echo viv-back | tr a-z A-Z" "VIV-BACK"
 lc_pass "VIV-RUN: without /net or /env of its own a container is refused in words"
 
+# The Linux probe as a machine without a network runs it: no grant, no socket legs, and
+# L377 wants socket() to fail. Its verdict stands in a file outside of the container, OK or
+# the leg that failed.
+set lc_offline /vivarium/pheno-offline/rootfs/pheno-scratch
+lc_send "echo unsaid > $lc_offline"
+sleep 1
+lc_send "viv run /vivarium/pheno-offline; echo offline-ran \$status | tr a-z A-Z"
+lc_within $lc_boot_timeout {
+    -re {OFFLINE-RAN +([0-9]+)[\r\n]} { set lc_offline_rc $expect_out(1,string) }
+    -re {EXTINCTION:} { lc_extinction_fail "the Linux probe without a network" }
+    timeout { lc_fail "the Linux probe without a network did not end" }
+    eof { lc_fail "EOF in the Linux probe without a network" }
+}
+set lc_offline_says ""
+lc_send "echo offline-says-\$(head -n 1 $lc_offline) | tr a-z A-Z"
+lc_within $lc_cmd_timeout {
+    -re {OFFLINE-SAYS- *([^\r\n]*)[\r\n]} { set lc_offline_says $expect_out(1,string) }
+    -re {EXTINCTION:} { lc_extinction_fail "reading the probe's report" }
+    timeout {}
+    eof { lc_fail "EOF reading the probe's report" }
+}
+if {$lc_offline_says ne "OK"} { lc_fail "the Linux probe without a network reports '$lc_offline_says'" }
+if {$lc_offline_rc != 0} { lc_fail "the Linux probe says OK and viv answers $lc_offline_rc" }
+lc_pass "VIV-RUN: the Linux probe passes without a network"
+
 # --- 2. the pts (ptyhost) --------------------------------------------------
 if {$have_ash} {
     lc_send "ptyhost"
