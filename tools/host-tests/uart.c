@@ -266,7 +266,8 @@ static bool got(const char *text) {
 }
 
 #define CHECK(cond, text) do { if (!why && !(cond)) why = text; } while (0)
-#define LONG "The quick brown fox jumps over the lazy dog, and the lazy dog lies where it lay before."
+// The section sign is two bytes with their highest bit set, as in the banner.
+#define LONG "\xc2\xa7 The quick brown fox jumps over the lazy dog, and the lazy dog lies where it lay before."
 
 static const char *no_console(void) {
     const char *why = NULL;
