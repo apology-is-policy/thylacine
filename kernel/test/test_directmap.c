@@ -31,13 +31,21 @@
 
 #include "test.h"
 
+#include "../../arch/arm64/gic.h"
 #include "../../arch/arm64/kaslr.h"
 #include "../../arch/arm64/mmu.h"
 #include "../../arch/arm64/sections.h"
+#include "../../arch/arm64/timer.h"
+#include "../../arch/arm64/uart.h"
 
 #include <thylacine/dtb.h>
 #include <thylacine/extinction.h>
+#include <thylacine/mmio_handle.h>
 #include <thylacine/page.h>
+#include <thylacine/sched.h>
+#include <thylacine/smp.h>
+#include <thylacine/spinlock.h>
+#include <thylacine/thread.h>
 #include <thylacine/types.h>
 
 #include "../../mm/phys.h"
@@ -127,6 +135,92 @@ void test_directmap_vmalloc_mmio_smoke(void) {
     // remain). Phase 5+ would add reclaim.
 
     kpage_free(backing);
+}
+
+static bool translates(const void *va, bool write, u64 *par) {
+    *par = mmu_translate_for_test(va, write);
+    return (*par & 1u) == 0;
+}
+#define PAR_PA    0x0000fffffffff000ull
+
+// A driver's claim of a PCI function maps registers on whatever CPU it runs. Two that map at
+// once get two places, each with what it asked for. First one of them comes while the other is
+// at it, which the lock says that is held here: it has to wait, whether or not the two would
+// ever meet by themselves.
+#define MAPS 24u
+#define MAPS_WAIT_NS 50000000ull
+#define MAPS_HOLD_NS 2000000ull
+static struct { u32 turn[2]; void *va[2][MAPS]; bool held, asks, has, exited; } g_maps;
+
+static bool map_sees(const bool *what, u64 ns) {
+    const u64 since = timer_now_ns();
+    while (!__atomic_load_n(what, __ATOMIC_SEQ_CST)) if (timer_now_ns() - since >= ns) return false;
+    return true;
+}
+
+static void map_in_turn(u32 me) {
+    for (u32 i = 0; i < MAPS; i++) {
+        __atomic_store_n(&g_maps.turn[me], i + 1u, __ATOMIC_SEQ_CST);
+        const u64 since = timer_now_ns();
+        while (__atomic_load_n(&g_maps.turn[1u - me], __ATOMIC_SEQ_CST) < i + 1u && timer_now_ns() - since < MAPS_WAIT_NS) { }
+        g_maps.va[me][i] = mmu_map_mmio(gic_dist_pa() + me * PAGE_SIZE, PAGE_SIZE);
+    }
+}
+
+static void map_peer(void *arg) {
+    (void)arg;
+    if (map_sees(&g_maps.held, TEST_YIELD_BUDGET_NS)) {
+        __atomic_store_n(&g_maps.asks, true, __ATOMIC_SEQ_CST);
+        (void)mmu_map_mmio(gic_dist_pa(), PAGE_SIZE);
+        __atomic_store_n(&g_maps.has, true, __ATOMIC_SEQ_CST);
+    }
+    map_in_turn(1);
+    test_kthread_park_terminal(&g_maps.exited);
+}
+
+void test_directmap_two_cpus_map_at_once(void) {
+    if (!test_requires(smp_cpu_online_count() >= 2u, "thylacine.smp", 0, true, "one CPU is online")) return;
+    g_maps.turn[0] = g_maps.turn[1] = 0;
+    g_maps.held = g_maps.asks = g_maps.has = g_maps.exited = false;
+    struct Thread *const t = test_kthread_create_with_arg(map_peer, NULL);
+    TEST_ASSERT(t != NULL, "the other mapper");
+    const unsigned peer = (smp_cpu_idx_self() + 1u) % smp_cpu_count();
+    ready_on(peer, t);
+    (void)gic_send_ipi(peer, IPI_RESCHED);
+    irq_state_t s = spin_lock_irqsave(mmu_vmalloc_lock_for_test());
+    __atomic_store_n(&g_maps.held, true, __ATOMIC_SEQ_CST);
+    const bool asked = map_sees(&g_maps.asks, TEST_YIELD_BUDGET_NS), early = map_sees(&g_maps.has, MAPS_HOLD_NS);
+    spin_unlock_irqrestore(mmu_vmalloc_lock_for_test(), s);
+    const bool then = map_sees(&g_maps.has, TEST_YIELD_BUDGET_NS);
+    map_in_turn(0);
+    TEST_ASSERT(test_kthread_join_free(t, &g_maps.exited), "the other mapper ends");
+    TEST_ASSERT(asked, "premise: the other one came to map");
+    TEST_ASSERT(!early, "it mapped while this one was at it");
+    TEST_ASSERT(then, "it never did, though this one was done");
+    u32 wrong = 0;
+    for (u32 me = 0; me < 2u; me++)
+        for (u32 i = 0; i < MAPS; i++) {
+            u64 par;
+            wrong += !translates(g_maps.va[me][i], false, &par) || (par & PAR_PA) != gic_dist_pa() + me * PAGE_SIZE;
+        }
+    TEST_EXPECT_EQ(wrong, 0u, "one has the other's registers at its place");
+    void *const *const va = &g_maps.va[0][0];
+    for (u32 i = 0; i < 2u * MAPS; i++)
+        for (u32 j = 0; j < i; j++) wrong += va[i] == va[j];
+    TEST_EXPECT_EQ(wrong, 0u, "one place was given twice");
+}
+
+// Registers that begin inside a page are mapped with it, and memory is nobody's registers.
+void test_directmap_registers_inside_a_page(void) {
+    volatile void *const va = kobj_mmio_map_kernel(gic_dist_pa() + 0x18, 56);
+    u64 par;
+    TEST_ASSERT(va != NULL && ((uintptr_t)va & (PAGE_SIZE - 1)) == 0x18, "they are not at their place in the page");
+    TEST_ASSERT(translates((const void *)(uintptr_t)va, false, &par) && (par & PAR_PA) == gic_dist_pa(), "another page is mapped");
+    void *const page = kpage_alloc(KP_ZERO);
+    TEST_ASSERT(page != NULL, "a page");
+    volatile void *const over = kobj_mmio_map_kernel(kva_to_pa(page), 8);
+    kpage_free(page);
+    TEST_ASSERT(over == NULL, "a page of memory is mapped as registers");
 }
 
 void test_directmap_stays_in_blocks(void) {

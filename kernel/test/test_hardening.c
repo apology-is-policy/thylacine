@@ -14,7 +14,9 @@
 #include "test.h"
 
 #include "../../arch/arm64/hwfeat.h"
+#include "../../arch/arm64/timer.h"
 #include <thylacine/canary.h>
+#include <thylacine/spinlock.h>
 #include <thylacine/types.h>
 
 static u64 read_id_aa64isar1_el1_again(void) {
@@ -66,4 +68,17 @@ void test_hardening_detect_smoke(void) {
     bool en_bt0 = (sctlr & (1ull << 35)) != 0;
     TEST_ASSERT(!g_hw_features.bti || en_bt0,
         "CPU implements BTI but SCTLR_EL1.BT0 is clear (BTI not enforced)");
+}
+
+// What a loader or a hypervisor left in the counter's control is not what we run with. Bit 8 is
+// a program's hand on the timer that is our tick, 9 the physical one, 2 the event stream.
+void test_hardening_nothing_inherited(void) {
+    u64 left, now;
+    const irq_state_t s = spin_lock_irqsave(NULL);
+    __asm__ __volatile__("mrs %0, cntkctl_el1\n msr cntkctl_el1, %1\n isb" : "=&r"(left) : "r"(0x307ull));
+    timer_enable_el0_counter_access();
+    __asm__ __volatile__("mrs %0, cntkctl_el1" : "=r"(now));
+    spin_unlock_irqrestore(NULL, s);
+    TEST_EXPECT_EQ(left, 3ull, "a program reads the two counters");
+    TEST_EXPECT_EQ(now, 3ull, "and has no more, whatever was there");
 }

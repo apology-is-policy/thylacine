@@ -26,6 +26,8 @@
 #include <thylacine/thread.h>          // struct Thread / Proc
 #include <thylacine/vma.h>             // VMA_PROT_*
 
+#include "../../arch/arm64/gic.h"        // gic_dist_pa: registers that every machine has
+#include "../../arch/arm64/mmu.h"
 #include "../../mm/slub.h"             // kmalloc / kfree / KP_ZERO
 #include <thylacine/syscall.h>
 
@@ -158,6 +160,25 @@ static bool walk_setup(u8 **cfg, struct KObj_PCI **k, struct virtio_pci_dev *d) 
     cfg_put16(*cfg, PCI_CFG_STATUS, PCI_STATUS_CAP_LIST);
     (*cfg)[PCI_CFG_CAP_PTR] = 0x40;
     return true;
+}
+
+// The claim maps a function's common block and its routing table wherever they begin in a page.
+// QEMU's functions have both at the start of one, so this one is made up, over the
+// interrupt controller's registers.
+void test_pci_control_blocks_inside_a_page(void) {
+    struct KObj_PCI *k = kmalloc(sizeof(*k), KP_ZERO);
+    TEST_ASSERT(k != NULL, "the made-up function");
+    k->bars[1].pa = gic_dist_pa();
+    k->regions[VIRTIO_PCI_CAP_COMMON_CFG - 1] = (struct pci_region){ .present = true, .bar = 1, .offset = 0x18, .length = 56 };
+    k->msix = (struct pci_msix){ .cap_offset = 0x40, .entries = 2, .table_bar = 1, .table_offset = 0x208 };
+    const int rc = pci_map_control_for_test(k);
+    const uintptr_t common = (uintptr_t)k->common_cfg, table = (uintptr_t)k->msix_table;
+    kfree(k);
+    TEST_EXPECT_EQ(rc, 0, "a block that begins inside a page is refused");
+    TEST_EXPECT_EQ(common & (PAGE_SIZE - 1), 0x18u, "the common block is not at its place in the page");
+    TEST_EXPECT_EQ(table & (PAGE_SIZE - 1), 0x208u, "the routing table is not at its place in the page");
+    const u64 par = mmu_translate_for_test((const void *)common, false);
+    TEST_ASSERT(!(par & 1u) && (par & 0x0000fffffffff000ull) == gic_dist_pa(), "another page is mapped");
 }
 
 // Each case gets fresh claim state: production walks once before publication.

@@ -21,6 +21,7 @@
 #include <thylacine/spinlock.h>
 #include <thylacine/types.h>
 
+#include "../arch/arm64/mmio.h"
 #include "../arch/arm64/mmu.h"
 #include "../arch/arm64/uart.h"
 #include "../mm/phys.h"
@@ -391,6 +392,19 @@ static void reserve_compat(const char *compat) {
     reserve_kernel_range(pa, (size_t)size, compat);
 }
 
+static int reserve_each(u32 idx, u64 pa, u64 size, void *what) {
+    (void)idx;
+    reserve_kernel_range(pa, (size_t)size, what);
+    return 0;
+}
+
+volatile void *kobj_mmio_map_kernel(u64 pa, u64 size) {
+    const u64 reach = 1ull << mmu_pa_bits(), in_page = pa & (PAGE_SIZE - 1);
+    if (size == 0 || pa >= reach || size > reach - pa || phys_range_touches_ram(pa, size)) return NULL;
+    u8 *const va = mmu_map_mmio(pa - in_page, (size_t)(in_page + size));
+    return va ? va + in_page : NULL;
+}
+
 void kobj_mmio_reserve_kernel_ranges(void) {
     if (!g_mmio_initialized) {
         extinction("kobj_mmio_reserve_kernel_ranges before kobj_mmio_init");
@@ -429,6 +443,12 @@ void kobj_mmio_reserve_kernel_ranges(void) {
     for (u32 i = 0; dtb_msi_controller_n(i, &msi); i++)
         reserve_kernel_range(msi.pa, (size_t)msi.size,
                              msi.kind == DTB_MSI_V2M ? "GICv2m" : "GIC ITS");
+    // And by its kind, for that reader passes over a node that lacks a property: it is of no use
+    // to the kernel then, and a driver that had it could send any interrupt. This one follows no
+    // `ranges`, so neither of the two is enough by itself.
+    static const char *const msi_kinds[] = { "arm,gic-v3-its", "arm,gic-v2m-frame" };
+    for (size_t i = 0; i < sizeof(msi_kinds) / sizeof(msi_kinds[0]); i++)
+        (void)dtb_for_each_compat_reg(msi_kinds[i], reserve_each, (void *)(uintptr_t)msi_kinds[i]);
 
     // PL011 UART: kernel diagnostic console. A userspace driver could
     // not legitimately claim this and userspace-driven UART access

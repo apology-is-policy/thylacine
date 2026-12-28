@@ -72,6 +72,11 @@ void kobj_mmio_init(void);
 // AND AFTER `dtb_init` (it walks DTB compatibles).
 void kobj_mmio_reserve_kernel_ranges(void);
 
+// A device's registers, mapped for the kernel's own use; pa need not start a page. NULL when
+// they lie past what the CPU can address or share a page with memory. Never given back, so
+// each device is mapped once.
+volatile void *kobj_mmio_map_kernel(u64 pa, u64 size);
+
 // Allocate a fresh KObj_MMIO claiming the PA range [pa, pa+size).
 // Returns NULL on:
 //   - pa or size not page-aligned (pa % PAGE_SIZE != 0; size % PAGE_SIZE != 0).

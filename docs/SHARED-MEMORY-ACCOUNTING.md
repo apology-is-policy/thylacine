@@ -1553,8 +1553,8 @@ Still as it was: the files one process holds keep their own 128 MiB (`PROC_HELD_
 Section 8 left one thing as it was: a page is charged at its first touch, and a touch that a limit refuses
 ends the program. For a session that is every terminal in it. The operator chose on 2026-12-26 that a program
 may ask beforehand (`dec-2026-12-26-heap-commit`; S29-518). The contract of the call, `SYS_BURROW_COMMIT` = 148,
-is ARCHITECTURE 6.5, "Commit". This section says how it is built and who uses it. State on 2026-12-27: all of it is
-built, and Halcyon's part has run at a limit on the Pi. The gates on the Mac and the landing are still to come.
+is ARCHITECTURE 6.5, "Commit". This section says how it is built and who uses it. State on 2026-12-28: all of it is
+built and has run on the Mac and on the Pi, Halcyon's part at an account's limit and on a machine that has nothing left.
 
 ### In the kernel
 
