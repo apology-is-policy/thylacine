@@ -328,22 +328,28 @@ bool uart_selftest_tx_bounded(void) {
 #endif // KERNEL_TESTS
 
 static void uart_tx_init(void);
+static u32 uart_rx_drain_locked(void);
 
 // A-4c-1: enable the PL011 RX path. QEMU's virt PL011 comes up in its reset
 // state (CR=0x300: TXE|RXE set, UARTEN clear) and is lenient about TX without
 // UARTEN -- which is why kernel prints work even though the UART is master-
-// disabled -- but it does NOT receive bytes or raise the RX IRQ until UARTEN
-// is set. So set UARTEN|RXE first (a pure OR: preserves TXE + cannot disturb
-// the live TX path), then clear stale RX raw-interrupt state + unmask
-// IMSC.RXIM|RTIM so a received byte (or an RX-FIFO-timeout with data pending)
-// raises the UART SPI.
-void uart_rx_init(void) {
+// disabled -- and it receives without it as well. A real one does neither. So
+// set UARTEN|RXE first (a pure OR: preserves TXE + cannot disturb the live TX
+// path), then unmask IMSC.RXIM|RTIM so a received byte (or an RX-FIFO-timeout
+// with data pending) raises the UART SPI.
+uint32_t uart_rx_init(void) {
     uintptr_t base = pl011_base;
     uint32_t cr = mmio_read32(base, PL011_CR);
     mmio_write32(base, PL011_CR, cr | PL011_CR_UARTEN | PL011_CR_RXE);
-    mmio_write32(base, PL011_ICR, PL011_ICR_RXIC | PL011_ICR_RTIC);
     uart_imsc_update(PL011_IMSC_RXIM | PL011_IMSC_RTIM, 0u);
     uart_tx_init();   // #75 / P1-F: same bring-up covers the TX direction
+    // The receive interrupt is raised as the FIFO reaches its level. A byte from before this
+    // left it there with nothing to raise it again: one key pressed during the boot, and the console heard nothing any more, the
+    // break of the secure attention included. So it is emptied once, behind the unmask.
+    irq_state_t s = spin_lock_irqsave(&g_uart_rx_lock);
+    const u32 early = uart_rx_drain_locked();
+    spin_unlock_irqrestore(&g_uart_rx_lock, s);
+    return early;
 }
 
 #ifdef KERNEL_TESTS
@@ -382,14 +388,16 @@ bool uart_rx_path_enabled(void) {
 // for any drain-window arrival; the drain reads every byte already latched.
 // UART_RX_DRAIN_MAX is the separate livelock bound; a budget hit leaves the
 // rest to the re-fire, as #172 has it.
-static void uart_rx_drain_locked(void) {
+static u32 uart_rx_drain_locked(void) {
     uintptr_t base = pl011_base;
     mmio_write32(base, PL011_ICR, PL011_ICR_RXIC | PL011_ICR_RTIC);   // #172 clear-first
-    for (unsigned budget = UART_RX_DRAIN_MAX; budget != 0u; budget--) {
-        if (mmio_read32(base, PL011_FR) & PL011_FR_RXFE) return;
+    u32 taken = 0;
+    while (taken < UART_RX_DRAIN_MAX && !(mmio_read32(base, PL011_FR) & PL011_FR_RXFE)) {
         uint32_t dr = mmio_read32(base, PL011_DR);
         cons_rx_receive((uint8_t)(dr & 0xffu), (dr & PL011_DR_BE) != 0u);
+        taken++;
     }
+    return taken;
 }
 
 // A-4c-1: PL011 RX IRQ handler (GIC dispatch target; IRQ context, IRQs masked at
@@ -416,7 +424,7 @@ void uart_irq_handler(uint32_t intid, void *arg) {
 
     if (mis & (PL011_IMSC_RXIM | PL011_IMSC_RTIM)) {
         irq_state_t s = spin_lock_irqsave(&g_uart_rx_lock);
-        uart_rx_drain_locked();
+        (void)uart_rx_drain_locked();
         spin_unlock_irqrestore(&g_uart_rx_lock, s);
     }
 }

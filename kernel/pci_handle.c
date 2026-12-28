@@ -30,7 +30,6 @@
 #include <thylacine/visibility.h>
 
 #include "../arch/arm64/uart.h"
-#include "../arch/arm64/mmu.h"
 #include "../arch/arm64/mmio.h"
 #include "../arch/arm64/gic_msi.h"
 #include "../arch/arm64/timer.h"
@@ -63,7 +62,7 @@ struct pci_backing {
     struct virtio_pci_dev *device; // immutable after init
     u64 pa[PCI_BAR_COUNT], size[PCI_BAR_COUNT];
     bool is64[PCI_BAR_COUNT];
-    void *table, *common;
+    volatile void *table, *common;
     u64 table_pa, table_size, common_pa;
     struct gic_msi_route routes[PCI_MSIX_VECTOR_MAX];
     bool routed[PCI_MSIX_VECTOR_MAX], retiring[PCI_MSIX_VECTOR_MAX];
@@ -508,10 +507,10 @@ u32 kobj_pci_map_windows(const struct KObj_PCI *k,
 
 // Kernel mappings belong to immutable hardware backing, not a capability
 // incarnation. Stable BAR placement bounds the permanent vmalloc footprint.
+// Neither block need begin a page.
 // 0, or the cause: -T_E_IO for a capability geometry the backing cannot take,
 // -T_E_NOMEM for a mapping that fails.
-static int pci_map_control(struct KObj_PCI *k) {
-    struct pci_backing *b = pci_backing(k);
+static int pci_map_control_in(struct KObj_PCI *k, struct pci_backing *b) {
     if (!b) return -T_E_IO;
     struct pci_region *common = &k->regions[VIRTIO_PCI_CAP_COMMON_CFG - 1];
     if (common->present && common->length >= 56) {
@@ -519,7 +518,7 @@ static int pci_map_control(struct KObj_PCI *k) {
         if (pa & 7u) return -T_E_IO; // common queue addresses require 64-bit alignment
         if (b->common && b->common_pa != pa) return -T_E_IO;
         if (!b->common) {
-            b->common = mmu_map_mmio(pa, 56);
+            b->common = kobj_mmio_map_kernel(pa, 56);
             if (!b->common) return -T_E_NOMEM;
             b->common_pa = pa;
         }
@@ -530,7 +529,7 @@ static int pci_map_control(struct KObj_PCI *k) {
         u64 size = (u64)k->msix.entries * 16;
         if (b->table && (b->table_pa != pa || b->table_size != size)) return -T_E_IO;
         if (!b->table) {
-            b->table = mmu_map_mmio(pa, (size_t)size);
+            b->table = kobj_mmio_map_kernel(pa, size);
             if (!b->table) return -T_E_NOMEM;
             b->table_pa = pa; b->table_size = size;
         }
@@ -538,6 +537,15 @@ static int pci_map_control(struct KObj_PCI *k) {
     }
     return 0;
 }
+
+static int pci_map_control(struct KObj_PCI *k) { return pci_map_control_in(k, pci_backing(k)); }
+
+#ifdef KERNEL_TESTS
+int pci_map_control_for_test(struct KObj_PCI *k) {
+    static struct pci_backing one;      // its mappings stay, as a function's do
+    return pci_map_control_in(k, &one);
+}
+#endif
 // No spinlock across reset completion. Caller first masks function delivery and
 // clears bus mastering, while keeping MEM decoding for the status readback.
 static bool pci_reset_transport(struct KObj_PCI *k) {
