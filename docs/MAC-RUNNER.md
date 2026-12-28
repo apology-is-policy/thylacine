@@ -536,7 +536,7 @@ lzo, capstone, fdt, ncurses, libusb, libssh, vde) total 14.5 MiB (`otool -L` + `
 single-target fork with only the backends we use (no gnutls/ssh/usb/vde/capstone) lands
 around 40-60 MB of code plus ANGLE (~10 MB) plus MoltenVK/KosmicKrisp (~10-30 MB), plus the
 guest images (kernel ELF, ramfs, a ~906 MB real / 5 GB sparse pool). DMG with APFS/
-compression: budget ~1 GB; UNVERIFIED until built (M-12).
+compression: budget ~1 GB; UNVERIFIED until built (M-12: the app with its guest came to 283 MB).
 
 ### 3.7 The Rust app (question F)
 
@@ -1867,8 +1867,19 @@ with virgl on ANGLE and the in-kernel GICv3; the keys come over QMP at 30 ms a c
 faster than a person). Every command line arrived whole: 6 of 6 with no client, 12 of 12 behind a
 queue that is kept full for 60 s, 8 of 8 behind one with reads of the screen in it. The display's
 synchronous commands missed their 500 ms 27 and 12 times meanwhile, and the queue of input events
-never ran low. A physical key's autorepeat through the app, and the routing of the Command keys,
-are not in this.
+never ran low.
+**Ran 2026-12-27, the Command keys** (the app itself on GitHub's Macs, macOS 15 and 26, in front and
+with the keyboard, its machine stopped before the guest; the keys posted by another process, as a
+keyboard's are). Command-H, Command-` and Shift-Command-Q reach the machine, each key down and up
+once, and macOS shows nothing. With the app's part taken out Command-` and Shift-Command-Q never
+arrive, and Shift-Command-Q brings the question to log out. No permission is asked for and no
+presentation option is set. Command-Tab, Command-Space and Shift-Command-3 to 5 are taken by macOS
+before any app has them.
+**Ran 2026-12-28, with a menu of the app's open** (the same Macs, the menu opened by macOS's own keys
+for it). Command-J does not reach the machine. Shift-Command-Q does not either: it closes the menu and
+macOS asks whether to log out, as over any app. The keys after it are the guest's again. A chord held
+for four repeats is one press. Not in this: a repeat from a keyboard that is held by hand, and full
+screen.
 
 M-10 **Suspend/resume and sleep.** `migrate "exec:cat > state"` under the in-kernel GIC
 (vGIC vmstate), `-incoming` restore; the guest's monotonic and wall clocks before/after a
@@ -1890,6 +1901,11 @@ the `virt_set_high_memmap` outcome with and without UTM's PCIe-window patch.
 
 M-12 **Size and startup.** The stripped fork + dylibs + ANGLE + ICD sizes; `hdiutil` DMG
 size; the time the first run takes to make the system; click-to-login time (cold and warm).
+**Ran 2026-12-28** (the app with a guest for people, an M2 Air with macOS 27.2, `test/hour.py`, which answers the
+questions at once; the DMG is not measured). The app takes 283 MB of the disk, 251 of them the guest and 22 the
+helper with its libraries. 12 s after the first start the system is made and has its owner, 16 s after it a
+shell in Halcyon answers. The next start has the login, a shell and the files of the one before in 11 s. With nothing
+going on Halcyon takes 0.8 percent of a processor in the app and 4 in the helper. Quit takes 0.3 to 0.7 s.
 
 M-13 **Networking.** slirp throughput (iperf-equivalent through `hostfwd`), DNS, and
 whether the guest's Weft stack needs anything slirp does not do (no ICMP, no inbound

@@ -23,6 +23,36 @@ needed the operator.
 
 ---
 
+## 2026-12-28 -- aux: a removed program kept its room on the disk
+
+The hour with the Mac app (the entry before) showed a guest whose memory rose and then stood still. One of the two caches behind that had a second effect, which no test had looked at: it kept the files of programs that no longer had a name.
+
+**The rule.** An image in the cache holds its file open, and a server keeps what somebody has open. So the cache is told now when a file loses a name, lets idle images go at once, and one in use with its last user.
+
+**What the reviews and I got wrong on the way.** The first version left a running program's case to chance. The second went by the file's number, which can be another file's. The third went by a mark, and its reason named the wrong case: I had written that Stratum gives a number out again while the file is open, which it has not done since 22 December. The review read Stratum and said so. The binding texts that still said it are right again.
+
+**A harmless reading that stopped being harmless.** The cache read an image's two counts one after the other, and its own header explained why that did no damage. This change gave the last drop of an image something new to do, and with that the explanation was no longer true. The counts are one read now, and a hook makes the orders happen that two CPUs would need luck for.
+
+**A test that ran away.** My first form of the host test's new turns called itself faster than it ended. It is bounded for each call now, and takes 1.6 s a seed.
+
+**Not covered.** A name that the kernel does not have cached, a change through a Loom or by another client: such an image leaves by its turn.
+
+## 2026-12-28 -- aux: an hour with the Mac app, and the key that logs a person out
+
+The alpha's exit is a sentence: a stranger installs it and uses Halcyon for an hour. This run took it apart and did what a machine can do of it.
+
+**The key.** Shift-Command-Q closes a tile in Halcyon and logs a person out of macOS. No view of an app hears of it, but the application object does, one step before macOS acts, and what stays there goes no further. That was measured where nobody can be logged out, on GitHub's machines, with a control that brings the question up.
+
+**The hour.** Its first run was red for the app's memory, and the fault was in the test: the Mac's display had been off for half of it. The same run hid one answer of 4.3 s, which nothing looked at. Both are rules of the test now. No hour has been green yet, and the 4.3 s have no cause.
+
+**What the review saw that the tests did not.** Held for a second the same key closed every tile and ended the session, for QEMU's keyboard calls each repeat a press. The cure went into the guest, where it helps every display, and there one floor lower than planned: the trusted screen had the same fault.
+
+**A test that was green for the wrong reason.** The leg for the Command keys had passed on this Mac only while its display was off. With the display on macOS has a key window, and AppKit gives a key event to that window whichever one the event names. Sixteen planted faults had been "red" under a control that was red itself, and counted for nothing. The leg asks the app now which window has the keys, and the faults were run again.
+
+**A wrong word of mine.** I told the operator that a run on GitHub had passed on both macOS versions, and one of its two jobs had been cancelled before it began. The run that counts passed on both, 2026-12-28, each with a control that is red.
+
+**Not known.** Other Macs than this M2, a Mac that sleeps, macOS's own questions: they need a person, and alpha/WALK.md has the list.
+
 ## 2026-12-27 -- main: a page's process gets the JIT by name
 
 The operator voted (238) that the browser asks for its pages: corvus gives the right to compile to one process, a child of the one that asks, by its number. Before, a process had to walk up to corvus itself, and a page's process that can name nothing cannot.

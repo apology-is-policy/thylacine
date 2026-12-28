@@ -32,21 +32,18 @@
 // cannot rise.
 //
 // Two references are taken without g_image_lock. The last unmap of an image whose
-// session nobody else holds turns its mapping into a handle, in one hold of
-// v->lock, and drops that handle once it holds no lock
+// file lost a name, or whose session nobody else holds, turns its mapping into a
+// handle, in one hold of v->lock, and drops that handle once it holds no lock
 // (burrow_release_mapping_settled_deferred). And a fault pins the image over its
-// read, while a sibling may unmap it. The counts are read here one after the other
-// and without v->lock, so {2,0} can be read as {1,0}. The eviction is good all the
-// same: the first maps nothing and reads no page, the second reads into a page of
-// its own and finds no mapping to put it in; the slot is cleared under the lock, so
-// no lookup finds the Burrow again; and which of the unrefs is the last is decided
-// under v->lock. Only the number that image_cache_reclaim_dev returns can then be
-// one too many.
+// read, while a sibling may unmap it. Both counts are read in one hold of v->lock
+// too (burrow_idle, burrow_lose_name), so either image is seen as in use, {2,0},
+// and the drop of that reference asks the cache again where the file is to go.
 //
-// So the victim's burrow_unref OUTSIDE the lock frees at most once. Lock order:
-// g_image_lock -> v->lock (burrow_ref/unref take v->lock); never the reverse (the
-// FILE free arm never re-enters the cache — the entry is always detached BEFORE
-// the ref that frees is dropped).
+// So the entry's reference is the victim's last, and its burrow_unref OUTSIDE the
+// lock frees it, once. Lock order: g_image_lock -> v->lock (burrow_ref/unref take
+// v->lock); never the reverse. The free closes the file, and that close can end a
+// session and come back here for the images of its device (attached_let_go), with no
+// lock held and the entry gone before the reference was dropped.
 
 #include <thylacine/burrow.h>
 #include <thylacine/dev.h>           // Dev.content_versioned
@@ -143,7 +140,7 @@ static int find_install_slot(void) {
         struct Burrow *b = g_image[i].burrow;
         // Stable under the lock for a handle_count==1 entry (no in-flight mapper
         // can exist — it would hold handle_count>=2): a true idle image.
-        if (burrow_handle_count(b) == 1 && burrow_mapping_count(b) == 0) {
+        if (burrow_idle(b)) {
             if (g_image[i].lru < best) {
                 best = g_image[i].lru;
                 victim = i;
@@ -329,14 +326,13 @@ static u32 image_cache_reclaim(u32 want) {
         // eviction proof: a mapper must pass through this lock first, and neither
         // reference taken without it puts a page of the image into a page table --
         // so the strip below, under the lock, takes pages that no PTE names (the
-        // last mapping's teardown cleared them). A fault that still pins it, read
-        // here as idle, finds no mapping when it looks again under as->lock.
+        // last mapping's teardown cleared them).
         int victim = -1;
         u64 best = (u64)-1;
         for (int i = 0; i < IMAGE_CACHE_MAX; i++) {
             if (!g_image[i].used) continue;
             struct Burrow *b = g_image[i].burrow;
-            if (burrow_handle_count(b) != 1 || burrow_mapping_count(b) != 0) continue;
+            if (!burrow_idle(b)) continue;
             if (burrow_image_resident_count(b) == 0) continue;
             if (g_image[i].lru < best) { best = g_image[i].lru; victim = i; }
         }
@@ -352,7 +348,13 @@ static u32 image_cache_reclaim(u32 want) {
 // are detached under the lock and freed outside it, as in find_install_slot's
 // eviction.
 #define IMAGE_RECLAIM_BATCH 8
-int image_cache_reclaim_dev(int dc, u64 devno) {
+// The idle images of a device: all of them, or a file's that has just lost a name (those
+// in use are marked), or the marked ones, for which the last drop of each comes here
+// (burrow_only_cached_locked). That drop does not go by the file's number: a server gives
+// it to a new file once nobody has the old one open there, and of an image that was made
+// through a cached open (Larder) it knows nothing.
+enum leaving { LEAVE_ALL, LEAVE_FILE, LEAVE_UNNAMED };
+static int idle_leave(int dc, u64 devno, enum leaving which, u64 qid_path) {
     int total = 0;
     u32 gone  = 0;
     for (;;) {
@@ -363,7 +365,10 @@ int image_cache_reclaim_dev(int dc, u64 devno) {
             if (!g_image[i].used || g_image[i].dc != dc || g_image[i].devno != devno)
                 continue;
             struct Burrow *b = g_image[i].burrow;
-            if (burrow_handle_count(b) == 1 && burrow_mapping_count(b) == 0) {
+            if ((which == LEAVE_FILE && g_image[i].qid_path != qid_path) ||
+                (which == LEAVE_UNNAMED && !b->unnamed))
+                continue;
+            if (which == LEAVE_FILE ? burrow_lose_name(b) : burrow_idle(b)) {
                 victims[nv++] = entry_leave(&g_image[i]);
                 g_image_evictions++;
             }
@@ -380,6 +385,9 @@ int image_cache_reclaim_dev(int dc, u64 devno) {
         if (nv < IMAGE_RECLAIM_BATCH) return total;
     }
 }
+int  image_cache_reclaim_dev(int dc, u64 devno)             { return idle_leave(dc, devno, LEAVE_ALL, 0); }
+void image_cache_reclaim_unnamed(int dc, u64 devno)         { (void)idle_leave(dc, devno, LEAVE_UNNAMED, 0); }
+void image_cache_name_gone(int dc, u64 devno, u64 qid_path) { (void)idle_leave(dc, devno, LEAVE_FILE, qid_path); }
 
 #ifdef KERNEL_TESTS
 int image_cache_live_count_for_test(void) {
@@ -400,9 +408,8 @@ int image_cache_evict_idle_for_test(void) {
         if (!g_image[i].used)
             continue;
         struct Burrow *b = g_image[i].burrow;
-        if (burrow_handle_count(b) == 1 && burrow_mapping_count(b) == 0) {
+        if (burrow_idle(b))
             victims[nv++] = entry_leave(&g_image[i]);
-        }
     }
     spin_unlock(&g_image_lock);
     // Outside the lock: each victim was the cache's last ref ({1,0}) on an entry
@@ -419,8 +426,7 @@ u32 image_cache_test_release(void) {
     for (int i = 0; i < IMAGE_CACHE_MAX; i++) {
         if (!g_image[i].used)
             continue;
-        const struct Burrow *b = g_image[i].burrow;
-        if (burrow_handle_count(b) == 1 && burrow_mapping_count(b) == 0)
+        if (burrow_idle(g_image[i].burrow))
             continue;
         held[n++] = entry_leave(&g_image[i]);
     }

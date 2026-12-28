@@ -231,11 +231,60 @@ impl Held {
         gone.sort_unstable();
         gone
     }
+    // The Command and the Shift that an event's flags say are down and that nobody holds: they went down where the
+    // view could not see it. The key whose own side's bit is there, or the left one.
+    pub fn modifiers_missing(&self, flags: usize) -> Vec<u16> {
+        let own = |code| side_flags(code).is_some_and(|(own, _)| flags & own != 0);
+        [(0x37, 0x36), (0x38, 0x3c)]
+            .into_iter()
+            .filter(|&(left, right)| {
+                let down = modifier_flag(left).is_some_and(|bit| flags & bit != 0);
+                down && !self.holds(left) && !self.holds(right)
+            })
+            .map(|(left, right)| if own(right) && !own(left) { right } else { left })
+            .collect()
+    }
+}
+
+// Whether a key with these modifiers is macOS's Log Out: it goes by the letter, which many a layout that has others
+// on its keys gives with Command alone.
+pub fn is_log_out(flags: usize, signs: &[String]) -> bool {
+    const SHIFT_COMMAND: usize = 0x20000 | 0x100000;
+    const FOUR: usize = SHIFT_COMMAND | 0x40000 | 0x80000; // and Control and Option
+    flags & FOUR == SHIFT_COMMAND && signs.iter().any(|s| s.eq_ignore_ascii_case("q"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_modifier_that_went_down_unseen_is_found() {
+        const COMMAND: usize = 0x100000;
+        const SHIFT: usize = 0x20000;
+        let mut held = Held::default();
+        assert_eq!(held.modifiers_missing(0), []);
+        assert_eq!(held.modifiers_missing(0x40000 | 0x80000), [], "Control and Option have no chord of the app's to make");
+        assert_eq!(held.modifiers_missing(COMMAND | SHIFT), [0x37, 0x38], "no side's bit: the left ones");
+        assert_eq!(held.modifiers_missing(COMMAND | 0x10 | SHIFT | 0x4), [0x36, 0x3c], "the right ones by their own");
+        assert_eq!(held.modifiers_missing(COMMAND | 0x18), [0x37], "both");
+        held.press(0x36, false);
+        assert_eq!(held.modifiers_missing(COMMAND | 0x8), [], "one is held: the guest has a Super");
+        assert_eq!(held.modifiers_missing(COMMAND | SHIFT), [0x38]);
+        held.press(0x38, false);
+        assert_eq!(held.modifiers_missing(COMMAND | SHIFT), []);
+    }
+
+    #[test]
+    fn log_out_is_shift_and_command_and_the_letter() {
+        let is_log_out = |flags, signs: &[&str]| super::is_log_out(flags, &signs.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(is_log_out(0x120000, &["Q"]) && is_log_out(0x12010a, &["q"]));
+        assert!(is_log_out(0x130000, &["Q"]), "Caps Lock is no part of it");
+        assert!(is_log_out(0x120000, &["Q", "\u{419}", "\u{439}"]), "a Russian layout has Latin's letter with Command");
+        for (flags, letter) in [(0x100000, "q"), (0x20000, "Q"), (0x160000, "Q"), (0x1a0000, "Q"), (0x120000, "J"), (0x120000, "")] {
+            assert!(!is_log_out(flags, &[letter]), "{flags:#x} {letter}");
+        }
+    }
+
     #[test]
     fn a_key_comes_up_as_what_it_went_down_as() {
         let mut held = Held::default();

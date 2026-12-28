@@ -987,6 +987,9 @@ which costs another open its staging, never a byte.
 **A file's name (votes M31 and M33, 2026-11-18).** Stratum's qid.path is the inode
 number alone. It frees the number at the last unlink, while opens of the file
 stand (their fids then answer `ESTALE`), and gives it to the next file created.
+(Since 2026-12-22, Stratum b4d5301a, a fid that has the file open keeps it and
+its number. One that only walked there, or serves a cached open, does not, so
+what follows still holds for those.)
 Audit round 7 of vote M15 found what that did to state keyed by the number: a
 new file on a dead file's number could not stage, every leg of it flushed the
 dead holder's run into an `ESTALE` that was recorded as the new file's loss, and

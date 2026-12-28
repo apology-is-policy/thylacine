@@ -51,7 +51,7 @@
 #include <thylacine/cow.h>           // LINEAGE L-4b: the per-page COW share count
 #include <thylacine/dev.h>           // Dev.unheld
 #include <thylacine/extinction.h>
-#include <thylacine/image.h>         // image_cache_reclaim_dev
+#include <thylacine/image.h>         // image_cache_reclaim_dev, image_cache_reclaim_unnamed
 #include <thylacine/memaccount.h>
 #include <thylacine/mmio_handle.h>   // P4-Ic1: kobj_mmio_ref/unref for MMIO Burrows
 #include <thylacine/dma_handle.h>    // P4-Ic5b1b: kobj_dma_ref/unref for DMA Burrows
@@ -1395,14 +1395,53 @@ static u32 burrow_charge_claim_locked(struct Burrow *v, const struct AddrSpace *
     return 0;
 }
 
-// Under v->lock, after a drop: is the cache's own hold on this image all that is left,
-// on a file of a session nobody can open again (Dev.unheld)? Then no lookup will find it,
-// and the cache is asked to let it go. The session's last holder reads these counts once
-// it is gone (attached_let_go): the fences make one of the two see the other.
+#ifdef KERNEL_TESTS
+static const struct Burrow *hold_hook_of;
+static void (*hold_hook)(const struct Burrow *, enum burrow_hold);
+void burrow_hold_hook_for_test(const struct Burrow *v, void (*hook)(const struct Burrow *, enum burrow_hold)) {
+    __atomic_store_n(&hold_hook_of, v, __ATOMIC_RELAXED);
+    __atomic_store_n(&hold_hook, hook, __ATOMIC_RELEASE);
+}
+static void hold_gap(const struct Burrow *v, enum burrow_hold at) {
+    void (*hook)(const struct Burrow *, enum burrow_hold) = __atomic_load_n(&hold_hook, __ATOMIC_ACQUIRE);
+    const struct Burrow *of = __atomic_load_n(&hold_hook_of, __ATOMIC_RELAXED);
+    if (hook && (!of || of == v)) hook(v, at);
+}
+#else
+static inline void hold_gap(const struct Burrow *v, enum burrow_hold at) { (void)v; (void)at; }
+#endif
+
+// The mark and the look at the counts are one hold of v->lock, and so is a drop with its
+// look at the mark: whichever of the two comes second sees the other.
+bool burrow_lose_name(struct Burrow *v) {
+    if (!v || v->magic != VMO_MAGIC || v->type != BURROW_TYPE_FILE)
+        extinction("burrow_lose_name of no live FILE BURROW");
+    hold_gap(v, BURROW_BEFORE_MARK);
+    spin_lock(&v->lock);
+    v->unnamed = true;
+    bool idle = v->handle_count == 1 && v->mapping_count == 0;
+    spin_unlock(&v->lock);
+    hold_gap(v, BURROW_AFTER_MARK);
+    return idle;
+}
+
+bool burrow_idle(struct Burrow *v) {
+    if (!v || v->magic != VMO_MAGIC) extinction("burrow_idle of no live BURROW");
+    spin_lock(&v->lock);
+    const bool idle = v->handle_count == 1 && v->mapping_count == 0;
+    spin_unlock(&v->lock);
+    return idle;
+}
+
+// Under v->lock, after a drop: is the cache's own hold on this image all that is left, on
+// a file that lost a name (burrow_lose_name), or of a session nobody can open again
+// (Dev.unheld)? Then the cache is asked to let it go. The session's last holder reads these
+// counts once it is gone (attached_let_go): the fences make one of the two see the other.
 static bool burrow_only_cached_locked(const struct Burrow *v) {
     if (v->type != BURROW_TYPE_FILE || v->handle_count != 1 || v->mapping_count != 0 ||
         !v->spoor_kept)
         return false;
+    if (v->unnamed) return true;
     const struct Dev *d = v->spoor->dev;
     if (!d || !d->unheld) return false;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -1439,10 +1478,14 @@ bool burrow_unref_charged(struct Burrow *v, struct burrow_charge *out) {
     bool let_go = !should_free && burrow_only_cached_locked(v);
     int  dc     = let_go ? v->spoor->dc    : 0;
     u64  devno  = let_go ? v->spoor->devno : 0;
+    bool unnamed = v->unnamed;
     spin_unlock(&v->lock);
+    hold_gap(v, BURROW_AFTER_DROP);
 
     if (should_free)
         burrow_free_internal(v);
+    else if (let_go && unnamed)
+        image_cache_reclaim_unnamed(dc, devno);
     else if (let_go)
         (void)image_cache_reclaim_dev(dc, devno);
     return should_free;
@@ -2878,14 +2921,9 @@ size_t burrow_get_size(const struct Burrow *v) {
 // "Without more" is the load-bearing part, and the first draft of this comment
 // got it wrong by stating a flat prohibition. A caller MAY branch on these when
 // it holds an EXTERNAL lock that makes the value stable, plus a ref-discipline
-// argument for why no untracked party can bump it. image.c is the one
-// production caller and it has both: under g_image_lock, handle_count == 1
-// means that nobody maps the image or is about to, because an in-flight mapper would
-// hold >= 2 (it takes its ref before mapping), so {1, 0} really is an idle
-// image and evicting it is safe -- the I-36 eviction-safety proof in image.c's
-// header, which names the one reference that this reading can miss.
-// State the precondition, not the prohibition: a flat "never" here would send
-// the next reader to "fix" correct code.
+// argument for why no untracked party can bump it. Who asks about both counts
+// asks in one hold of v->lock: burrow_idle for the image cache, whose header has
+// the argument, burrow_total_refs for a caller outside the kernel.
 int burrow_handle_count(const struct Burrow *v) {
     if (!v) return 0;
     if (v->magic != VMO_MAGIC) return 0;
