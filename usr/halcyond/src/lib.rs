@@ -33,6 +33,7 @@ pub mod downq;
 pub mod grid;
 pub mod help;
 pub mod indicator;
+mod inks;
 pub mod inlineaccum;
 pub mod inlinecache;
 pub mod input;
