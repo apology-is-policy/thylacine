@@ -44,18 +44,6 @@
 #define GIC_PPI_MAX            31
 #define GIC_SPI_MIN            32
 
-// Convert PPI number (architectural, 0..15) to INTID (16..31).
-#define GIC_PPI_TO_INTID(ppi)  ((ppi) + 16)
-
-// Pin the macro contract: PPI 0 maps to INTID 16 (start of the PPI
-// range) per ARM IHI 0069 §2.2.1. A regression that off-by-twos the
-// offset would silently misroute every PPI; this assert catches it
-// at build time.
-_Static_assert(GIC_PPI_TO_INTID(0) == 16,
-               "GIC_PPI_TO_INTID must offset by 16 (PPI bank starts at INTID 16)");
-_Static_assert(GIC_PPI_TO_INTID(15) == 31,
-               "GIC_PPI_TO_INTID(15) must equal 31 (PPI bank ends at INTID 31)");
-
 // ---------------------------------------------------------------------------
 // GIC versions.
 // ---------------------------------------------------------------------------
@@ -86,6 +74,9 @@ typedef enum {
 //
 // Idempotent only in the trivial "do not call twice" sense.
 bool gic_init(void);
+
+// The device tree's node of the controller that gic_init took; DTB_NODE_NONE before.
+u32 gic_node(void);
 
 // Reports the detected version. GIC_VERSION_NONE before gic_init runs.
 gic_version_t gic_version(void);
@@ -158,6 +149,8 @@ bool gic_disable_irq(u32 intid);
 // Read-only query of the ISENABLER bit: true = `intid` is enabled (unmasked).
 // The mirror of enable/disable; used to observe the F-A1 level mask+ack cycle.
 bool gic_intid_enabled(u32 intid);
+// What the distributor has for a shared line: a level, or else an edge.
+bool gic_spi_is_level(u32 intid);
 #endif // KERNEL_TESTS
 
 // Acknowledge the highest-priority pending INTID. On v3 reads ICC_IAR1_EL1

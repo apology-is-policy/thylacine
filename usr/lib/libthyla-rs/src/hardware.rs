@@ -56,9 +56,9 @@
 //
 // DMA buffers are normal memory. `Dma::as_slice` / `as_slice_mut`
 // return ordinary `&[u8]` / `&mut [u8]` views. The caller is
-// responsible for memory barriers when interacting with a device
-// (see the `virtio_rmb` helper exported from this crate for the
-// load-acquire barrier).
+// responsible for memory barriers when interacting with a device:
+// `virtio_rmb` for one that a hypervisor plays, `dma_rmb` and `dma_wmb`
+// for one of a board, all exported from this crate.
 //
 // Send + Sync. Mmio/Irq/Dma are NOT Send + NOT Sync by default
 // (raw-pointer fields make them !Send + !Sync automatically). A
@@ -369,9 +369,17 @@ impl Mmio {
 /// matching GIC dispatches to the handle's per-Proc pending counter.
 ///
 /// Block on [`Irq::wait`] to consume one or more pending IRQs, or poll it beside
-/// other handles: `POLLIN` says that `wait` would return a count at once. A poll
-/// consumes nothing and re-enables nothing. One `poll` call at a time may have it;
-/// a second gets `POLLERR` for the entry.
+/// other handles: `POLLIN` says that `wait` would return a count at once, and a poll
+/// takes no count. One `poll` call at a time may have it; a second gets `POLLERR` for
+/// the entry.
+///
+/// For a level line (the device tree says which it is) a fire masks the interrupt,
+/// and the next look that finds nothing counted lets it through again, whether that
+/// look is a `wait` or a poll. So acknowledge the device, and let that write complete
+/// (read one of its registers back), BEFORE the next of either. Every look before
+/// that costs one more fire for the same cause, and merely telling another thread to
+/// acknowledge can become a storm in which that thread does not run. No fire is lost
+/// in any order.
 ///
 /// Non-transferable per invariant I-5.
 pub struct Irq {
@@ -383,7 +391,9 @@ impl Irq {
     /// Claim the GIC SPI `intid` for this Proc.
     ///
     /// `intid` MUST be in the SPI range (32..1019); the kernel
-    /// rejects SGI / PPI (already-claimed by the kernel itself).
+    /// rejects SGI / PPI (already-claimed by the kernel itself), and with
+    /// `T_E_INVAL` a line about which the device tree contradicts itself.
+    /// One that it does not name is taken for an edge.
     ///
     /// Required capability: `CAP_HW_CREATE`. Required rights:
     /// `Rights::SIGNAL` (the kernel `SYS_IRQ_WAIT` handler checks for
@@ -411,11 +421,7 @@ impl Irq {
     ///
     /// Multiple GIC dispatches collapse into one wake; the returned count
     /// reflects dispatches consumed atomically under the kernel rendez lock.
-    /// Trigger mode comes from the device's DTB description. For a level line,
-    /// dispatch masks the interrupt and this call re-enables it: acknowledge
-    /// the device (including completion of its MMIO access) BEFORE waiting
-    /// again. Merely waking another thread to acknowledge later can cause an
-    /// interrupt storm that starves that thread. Used-ring state, not the
+    /// When to acknowledge the device is said at [`Irq`]. Used-ring state, not the
     /// collapsed count, determines which device completions to consume.
     pub fn wait(&self) -> Result<u32> {
         let rc = unsafe { t_irq_wait(self.handle.raw() as i64) };
@@ -590,9 +596,20 @@ impl crate::poll::AsFd for Irq {
 /// Backed by normal memory (NOT volatile, NOT device-attribute). Use
 /// [`Dma::as_slice`] / [`Dma::as_slice_mut`] for byte-level access,
 /// or [`Dma::read_u32`] / [`Dma::write_u32`] for aligned 32-bit
-/// access. Memory barriers (`virtio_rmb` / `virtio_wmb`) are the
-/// caller's responsibility because their placement depends on the
-/// device's ordering semantics.
+/// access. Memory barriers are the caller's responsibility because their
+/// placement depends on the device's ordering semantics: `dma_rmb` and
+/// `dma_wmb` for a device of a board, `virtio_rmb` and `dsb` for one that a
+/// hypervisor plays.
+///
+/// On a board whose devices do not reach all of its memory the buffer comes
+/// from a part that is kept for them, and then:
+/// - it is not cacheable, so exclusive and atomic instructions have no defined
+///   effect in it: no `core::sync::atomic` type may lie there;
+/// - its pages go to nobody again before the machine starts anew, also after
+///   this value is dropped, so make a buffer once and keep it (elsewhere that
+///   is so for a driver whose device the kernel cannot stop);
+/// - `paddr` is the CPU's address. A device behind a bus with `dma-ranges` is
+///   told another one, which the driver works out from that property.
 ///
 /// Non-transferable per invariant I-5.
 pub struct Dma {
@@ -606,7 +623,9 @@ pub struct Dma {
 impl Dma {
     /// Allocate a contiguous DMA buffer of `size` bytes (rounded up to
     /// the next 4-KiB boundary; max 1 MiB at v1.0) and install user-VA
-    /// mappings at `vaddr`.
+    /// mappings at `vaddr`. Where devices have a part of the memory to
+    /// themselves, exactly 4 MiB are to be had as well, by a driver whose
+    /// allowance is as large.
     ///
     /// `vaddr` must be 4-KiB aligned; `prot` must be non-zero R / R+W
     /// (no EXEC, no W-without-R).
@@ -678,12 +697,12 @@ impl Dma {
 
     /// Byte-level read view.
     ///
-    /// DEVICE-ALIASING CAVEAT: the DMA region is Normal-WB memory the device
+    /// DEVICE-ALIASING CAVEAT: the DMA region is Normal memory the device
     /// writes concurrently. A `&[u8]` asserts the bytes are immutable for the
     /// borrow, so do NOT hold the returned slice across a window in which the
     /// device may DMA-write -- the compiler may cache/hoist a load and return
     /// stale bytes. For device-concurrent access use `read_u32` (volatile) or
-    /// raw `base_va()` with an explicit `virtio_rmb` / `dsb`.
+    /// raw `base_va()` with an explicit barrier (`dma_rmb`, `virtio_rmb`, `dsb`).
     #[inline]
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
@@ -720,9 +739,10 @@ impl Dma {
     /// The `compiler_fence` here is COMPILER-ONLY -- it emits no instruction
     /// and provides ZERO CPU<->device ordering; the `Ordering::Acquire` arg
     /// does NOT make this an acquire-load against the device. A HARDWARE
-    /// barrier (`dmb ishld` via `virtio_rmb` after the device's used-ring
-    /// update, `dsb` before a device-visible notify) is MANDATORY for
-    /// cross-device-CPU visibility and is the caller's responsibility.
+    /// barrier is MANDATORY for cross-device-CPU visibility and is the caller's
+    /// responsibility: `dma_rmb` after a board's device has said that it is done
+    /// and `dma_wmb` before it is started, `virtio_rmb` after the used-ring
+    /// update and `dsb` before the notify of one that a hypervisor plays.
     #[inline]
     #[must_use]
     pub fn read_u32(&self, offset: usize) -> u32 {

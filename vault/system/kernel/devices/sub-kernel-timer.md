@@ -21,7 +21,7 @@ design:
   - "docs/PORTABILITY.md section 5"
   - "docs/TICKLESS-IDLE.md"
 created: 2026-08-02
-updated: 2026-12-25
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -33,6 +33,13 @@ date.
 The real-time clock chip is folded in here because that is all it does: it seeds
 that offset at boot, and once a minute it tells whether the counter has missed
 some time.
+
+
+**The virtual timer's interrupt is the device tree's** (2026-12-28): `timer_init` asks
+`dtb_timer_ppi` for it, the third entry of the first `arm,armv8-timer` node that is on, and stops
+the boot when the tree does not say. Every user takes it from `timer_intid()`. It was the number
+27, which is what every machine so far has. A node with `interrupt-names` is refused: with names
+the order is the tree's own, and nothing reads them ([[sub-kernel-dtb]]).
 
 ## Contract
 
@@ -140,11 +147,9 @@ zero on an implausible epoch, which leaves the wall clock equal to the monotonic
 clock: 1970 plus uptime, the honest "there is no wall clock here" signal rather
 than a fabricated plausible date.
 
-**The clock chip.** Found in the tree, or at the reference platform's documented
-fixed address if absent. That address is read once, at boot, and never touched
-again: on another machine it is some device or memory, and the alarm writes. For
-a chip that the tree names the mapping of the boot read is kept, and the looks
-and the alarm use it. Without one nothing is compared, the thread is not started
+**The clock chip.** The first one in the tree that is on, or none: its registers must be
+word-aligned and as long as the kernel uses. The mapping of the boot read is kept, and the
+looks and the alarm use it. Without one nothing is compared, the thread is not started
 and the boot says so. The value is accepted only inside
 a plausibility window of about eighty years. The window has *two* sides on
 purpose: a floor rejects the zero an absent device reads as, and a ceiling
@@ -165,7 +170,8 @@ is the change and never the chip's time, so a clock that somebody set keeps its
 difference. Setting the clock marks anew, so a jump that no look has seen yet,
 which the setter's time has in it, is not added a second time.
 
-**Who looks.** `kernel/clockwatch.c` is one thread of the kernel's own process.
+**Who looks.** `kernel/clockwatch.c` is one thread of the kernel's own process. The chip's line is
+reserved early (`clockwatch_reserve`) and handled later (`clockwatch_init`).
 It sets the chip's alarm a minute ahead and sleeps on the alarm's interrupt or
 61 seconds of the counter. The alarm rings by the chip's time, so it is over the
 moment the machine goes on after a longer stop. The deadline is for the alarm
@@ -174,7 +180,9 @@ restored machine, where QEMU computes an alarm whose time has passed modulo
 2^32 seconds. The handler clears the line, sets a flag and wakes the thread. The
 step itself walks a list of sleepers without a bound, so it is not the
 handler's. The thread takes the flag back before it sets the alarm; the other
-order would lose a ring between the two. One turn of the thread is a function
+order would lose a ring between the two. It sets the alarm only while the line is
+handled here: on a chip whose line somebody else has, or nobody, it would be raised
+and never lowered (`clock.polling_leaves_the_alarm_alone`; found by Astra, 2026-12-28). One turn of the thread is a function
 (`clockwatch_turn`). The suite runs before the thread starts, so a test drives
 turns itself: with the alarm, and with its interrupt withheld.
 
@@ -226,7 +234,7 @@ touches a dead hook.
 ## Invariants enforced
 
 **[[inv-i15]]** — the frequency comes from a system register, the clock chip's
-address from the tree with a documented reference-platform fallback.
+address and its line from one node of the tree. There is no fallback since 2026-12-28.
 
 **[[inv-i17]]** — the timer interrupt is what makes preemption happen at all.
 This area supplies the mechanism; the scheduling bound itself is
@@ -240,8 +248,8 @@ has computed the reload.
 Returning false: a zero or too-fast requested tick rate; a computed reload
 outside the clamp.
 
-Failing soft to zero: no clock chip in the tree and no mapping at the fallback
-address; a clock reading outside the plausibility window; an implausible epoch
+Failing soft to zero: no clock chip in the tree, or one whose registers cannot be used
+(`kobj_mmio_map_kernel`); a clock reading outside the plausibility window; an implausible epoch
 at either publish path; any time conversion called before bring-up.
 
 ## Performance
@@ -269,8 +277,8 @@ the hypervisor from a third of a CPU spent on nothing to approximately none.
   was measured before the machine stood still and is set after it leaves the
   clock behind by the stop, with a mark that hides it, until it is set again
   (a time server's answer that the machine slept on).
-- Nothing but the boot's one read may use the fallback's address. The alarm's
-  registers are written once a minute.
+- The chip's registers and its line come from the same node, and the alarm's
+  registers are written only while that line is handled here.
 - The mark moves only with a set or a step. Moving it at every look loses each
   stop that is shorter than two seconds, and lets the chip's rounding walk.
 - The runtime setter walks the step list after it publishes, never before; a

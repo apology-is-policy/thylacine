@@ -33,7 +33,10 @@ real machinery was built on that assumption.
 `hwdebug_init_cpu` — per-CPU bring-up. Clears the OS lock and double-lock (both
 locked at reset, and both suppress debug exceptions), then idles the debug
 control register and every implemented breakpoint and watchpoint slot. Runs on
-every CPU because these registers are banked per processing element.
+every CPU because these registers are banked per processing element. The debug channel's registers trap for a program
+(`MDSCR_EL1.TDCC`), since a pair of them would be common to all Procs of a CPU, and the counters of the PMU and of the activity
+monitors are not a program's (`PMUSERENR_EL0`, `AMUSERENR_EL0`): written, not left as they were found
+(2026-12-28, `hardening.nothing_inherited`).
 
 `hwdebug_enumerate` — reads the debug feature register once at boot and records
 the implemented breakpoint and watchpoint counts.

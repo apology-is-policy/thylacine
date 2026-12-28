@@ -2,7 +2,7 @@
 //
 // Per `docs/reference/37-virtio_pci.md`. Probes DTB for the PCIe root
 // complex (compatible = "pci-host-ecam-generic"), maps bus 0's config
-// space via mmu_map_mmio, walks (dev, fn) on the bus, and populates
+// space, walks (dev, fn) on the bus, and populates
 // g_virtio_pci_devs[] with every VirtIO vendor/device-ID match.
 //
 // Scope at v1.0 P4-H:
@@ -20,6 +20,7 @@
 //     INTID-based GIC IRQs; PCI INTx → GIC INTID mapping lands when
 //     a driver actually needs IRQ delivery.
 
+#include <thylacine/mmio_handle.h>
 #include "../arch/arm64/mmio.h"
 #include <thylacine/virtio_pci.h>
 
@@ -29,7 +30,6 @@
 #include <thylacine/types.h>
 #include <thylacine/virtio.h>
 
-#include "../arch/arm64/mmu.h"
 #include "../arch/arm64/uart.h"
 
 // =============================================================================
@@ -39,7 +39,7 @@
 // ECAM base + size, populated by virtio_pci_init from DTB.
 static paddr_t g_ecam_pa;
 static size_t  g_ecam_size;
-static void   *g_ecam_kva;            // KVA of bus 0's config space (1 MiB)
+static volatile void *g_ecam_kva;     // KVA of bus 0's config space (1 MiB)
 static bool    g_ecam_mapped;
 static bool    g_init_called;
 
@@ -63,12 +63,12 @@ static inline u64 pci_cfg_offset(u8 bus, u8 dev, u8 fn) {
 
 // Compute the function's config-space KVA. Returns NULL if (bus, dev, fn)
 // is outside the mapped region (we map bus 0 only at v1.0).
-static void *pci_cfg_kva(u8 bus, u8 dev, u8 fn) {
+static volatile void *pci_cfg_kva(u8 bus, u8 dev, u8 fn) {
     if (!g_ecam_mapped)             return NULL;
     if (bus >= VIRTIO_PCI_BUSES_MAPPED) return NULL;
     if (dev >= 32)                  return NULL;
     if (fn >= 8)                    return NULL;
-    return (u8 *)g_ecam_kva + pci_cfg_offset(bus, dev, fn);
+    return (volatile u8 *)g_ecam_kva + pci_cfg_offset(bus, dev, fn);
 }
 
 // =============================================================================
@@ -76,47 +76,47 @@ static void *pci_cfg_kva(u8 bus, u8 dev, u8 fn) {
 // Express spec; volatile loads/stores defeat compiler reordering.
 // =============================================================================
 
-static inline u8 mmio_read8(const void *p) {
+static inline u8 mmio_read8(const volatile void *p) {
     return io_read8(p);
 }
-static inline u16 mmio_read16(const void *p) {
+static inline u16 mmio_read16(const volatile void *p) {
     return io_read16(p);
 }
-static inline u32 mmio_read32(const void *p) {
+static inline u32 mmio_read32(const volatile void *p) {
     return io_read32(p);
 }
 
 #ifdef KERNEL_TESTS
-static inline void mmio_write8 (void *p, u8  v) { io_write8(p, v); }
+static inline void mmio_write8 (volatile void *p, u8  v) { io_write8(p, v); }
 #endif // KERNEL_TESTS
-static inline void mmio_write16(void *p, u16 v) { io_write16(p, v); }
-static inline void mmio_write32(void *p, u32 v) { io_write32(p, v); }
+static inline void mmio_write16(volatile void *p, u16 v) { io_write16(p, v); }
+static inline void mmio_write32(volatile void *p, u32 v) { io_write32(p, v); }
 
 u8 virtio_pci_cfg_read8(const struct virtio_pci_dev *d, u32 off) {
     if (!d || !d->cfg)      return 0xFFu;
     if (off >= 4096)        return 0xFFu;
-    return mmio_read8((const u8 *)d->cfg + off);
+    return mmio_read8((const volatile u8 *)d->cfg + off);
 }
 
 u16 virtio_pci_cfg_read16(const struct virtio_pci_dev *d, u32 off) {
     if (!d || !d->cfg)      return 0xFFFFu;
     if (off >= 4096)        return 0xFFFFu;
     if (off & 1)            return 0xFFFFu;          // alignment
-    return mmio_read16((const u8 *)d->cfg + off);
+    return mmio_read16((const volatile u8 *)d->cfg + off);
 }
 
 u32 virtio_pci_cfg_read32(const struct virtio_pci_dev *d, u32 off) {
     if (!d || !d->cfg)      return 0xFFFFFFFFu;
     if (off >= 4096)        return 0xFFFFFFFFu;
     if (off & 3)            return 0xFFFFFFFFu;
-    return mmio_read32((const u8 *)d->cfg + off);
+    return mmio_read32((const volatile u8 *)d->cfg + off);
 }
 
 #ifdef KERNEL_TESTS
 void virtio_pci_cfg_write8(const struct virtio_pci_dev *d, u32 off, u8 val) {
     if (!d || !d->cfg)      return;
     if (off >= 4096)        return;
-    mmio_write8((u8 *)d->cfg + off, val);
+    mmio_write8((volatile u8 *)d->cfg + off, val);
 }
 #endif // KERNEL_TESTS
 
@@ -124,14 +124,14 @@ void virtio_pci_cfg_write16(const struct virtio_pci_dev *d, u32 off, u16 val) {
     if (!d || !d->cfg)      return;
     if (off >= 4096)        return;
     if (off & 1)            return;
-    mmio_write16((u8 *)d->cfg + off, val);
+    mmio_write16((volatile u8 *)d->cfg + off, val);
 }
 
 void virtio_pci_cfg_write32(const struct virtio_pci_dev *d, u32 off, u32 val) {
     if (!d || !d->cfg)      return;
     if (off >= 4096)        return;
     if (off & 3)            return;
-    mmio_write32((u8 *)d->cfg + off, val);
+    mmio_write32((volatile u8 *)d->cfg + off, val);
 }
 
 // =============================================================================
@@ -166,31 +166,31 @@ static bool is_virtio_pci(u16 vendor_id, u16 device_id, bool *out_modern) {
 // Legacy (1000..103F): subsystem device ID carries the virtio_device_id
 // per the pre-1.0 spec. Reading subsys requires another config-space
 // load; do it here so the per-dev struct is self-contained.
-static u16 derive_virtio_device_id(u16 device_id, void *cfg_kva) {
+static u16 derive_virtio_device_id(u16 device_id, volatile void *cfg_kva) {
     if (device_id >= VIRTIO_PCI_DEVICE_ID_MODERN_MIN &&
         device_id <= VIRTIO_PCI_DEVICE_ID_MODERN_MAX) {
         return device_id - VIRTIO_PCI_DEVICE_ID_MODERN_MIN;
     }
     // Legacy: subsystem device ID. (Bounds-checked: cfg_kva is the 4 KiB
     // function config; PCI_CFG_SUBSYS_DEVICE = 0x2e is well within.)
-    return mmio_read16((const u8 *)cfg_kva + PCI_CFG_SUBSYS_DEVICE);
+    return mmio_read16((const volatile u8 *)cfg_kva + PCI_CFG_SUBSYS_DEVICE);
 }
 
 // Probe one (bus, dev, fn). If device present and VirtIO, record it.
 // Returns 1 if a virtio device was recorded, 0 otherwise.
 // Sets *out_header_type so the caller can detect multifunction on fn=0.
 static int probe_function(u8 bus, u8 dev, u8 fn, u8 *out_header_type) {
-    void *cfg = pci_cfg_kva(bus, dev, fn);
+    volatile void *cfg = pci_cfg_kva(bus, dev, fn);
     if (!cfg) return 0;
 
-    u16 vendor_id = mmio_read16((const u8 *)cfg + PCI_CFG_VENDOR_ID);
+    u16 vendor_id = mmio_read16((const volatile u8 *)cfg + PCI_CFG_VENDOR_ID);
     if (vendor_id == PCI_VENDOR_ABSENT) {
         if (out_header_type) *out_header_type = 0;
         return 0;
     }
 
-    u16 device_id   = mmio_read16((const u8 *)cfg + PCI_CFG_DEVICE_ID);
-    u8  header_type = mmio_read8 ((const u8 *)cfg + PCI_CFG_HEADER_TYPE);
+    u16 device_id   = mmio_read16((const volatile u8 *)cfg + PCI_CFG_DEVICE_ID);
+    u8  header_type = mmio_read8 ((const volatile u8 *)cfg + PCI_CFG_HEADER_TYPE);
     if (out_header_type) *out_header_type = header_type;
 
     bool is_modern = false;
@@ -212,11 +212,11 @@ static int probe_function(u8 bus, u8 dev, u8 fn, u8 *out_header_type) {
     d->header_type       = header_type & PCI_HEADER_TYPE_MASK;
     d->vendor_id         = vendor_id;
     d->device_id         = device_id;
-    d->subsys_vendor     = mmio_read16((const u8 *)cfg + PCI_CFG_SUBSYS_VENDOR);
-    d->subsys_device     = mmio_read16((const u8 *)cfg + PCI_CFG_SUBSYS_DEVICE);
-    d->class_code        = mmio_read8 ((const u8 *)cfg + PCI_CFG_CLASS_CODE);
-    d->subclass          = mmio_read8 ((const u8 *)cfg + PCI_CFG_SUBCLASS);
-    d->prog_if           = mmio_read8 ((const u8 *)cfg + PCI_CFG_PROG_IF);
+    d->subsys_vendor     = mmio_read16((const volatile u8 *)cfg + PCI_CFG_SUBSYS_VENDOR);
+    d->subsys_device     = mmio_read16((const volatile u8 *)cfg + PCI_CFG_SUBSYS_DEVICE);
+    d->class_code        = mmio_read8 ((const volatile u8 *)cfg + PCI_CFG_CLASS_CODE);
+    d->subclass          = mmio_read8 ((const volatile u8 *)cfg + PCI_CFG_SUBCLASS);
+    d->prog_if           = mmio_read8 ((const volatile u8 *)cfg + PCI_CFG_PROG_IF);
     d->is_modern         = is_modern;
     d->virtio_device_id  = derive_virtio_device_id(device_id, cfg);
     d->cfg               = cfg;
@@ -238,19 +238,19 @@ void virtio_pci_init(void) {
         uart_puts("  virtio_pci: no PCIe root complex in DTB (skip)\n");
         return;
     }
-    g_ecam_pa   = (paddr_t)ecam_base;
-    g_ecam_size = (size_t)ecam_size;
 
     // Map just bus 0's 1 MiB of config space (32 dev × 8 fn × 4 KiB).
     // Full ECAM mapping (256 MiB) would exhaust the 4 MiB MMIO vmalloc window;
     // bus 0 mapping suffices for QEMU virt's no-bridge config. v1.x
     // can extend to multi-bus by adding an L2 block mapping or a
     // dedicated PCI config aperture.
-    void *kva = mmu_map_mmio(g_ecam_pa, VIRTIO_PCI_BUS_CFG_SIZE);
+    volatile void *const kva = ecam_size < VIRTIO_PCI_BUS_CFG_SIZE ? NULL : kobj_mmio_map_kernel(ecam_base, VIRTIO_PCI_BUS_CFG_SIZE);
     if (!kva) {
-        extinction("virtio_pci_init: mmu_map_mmio returned NULL "
-                   "(vmalloc exhausted?)");
+        uart_puts("  virtio_pci: the PCIe root complex's registers cannot be used (skip)\n");
+        return;
     }
+    g_ecam_pa     = (paddr_t)ecam_base;
+    g_ecam_size   = (size_t)ecam_size;
     g_ecam_kva    = kva;
     g_ecam_mapped = true;
 
