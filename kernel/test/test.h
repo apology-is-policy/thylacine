@@ -479,9 +479,10 @@ extern u64 g_test_yield_budget_ns;
 #define TEST_RUNS_OUT_NS (100ull * 1000ull * 1000ull)
 
 // A limit on a wait, in time the waiter ran. A CPU of a guest can stop for seconds while the counter
-// goes on: a limit read off the counter is then over at the first look behind the stop, before the
-// thread that is waited for has had a CPU. So the time since the look before counts for
-// TEST_LOOK_MAX_NS at most. A condition that never comes true still ends the wait.
+// goes on (docs/MAC-RUNNER.md, "A vCPU that macOS holds"): a limit read off the counter is then over
+// at the first look behind the stop, before the thread that is waited for has had a CPU. So the time
+// since the look before counts for TEST_LOOK_MAX_NS at most. A condition that never comes true still
+// ends the wait.
 #define TEST_LOOK_MAX_NS (20ull * 1000ull * 1000ull)
 struct test_limit { u64 last_ns, left_ns; };
 static inline struct test_limit test_limit(u64 ns) {
