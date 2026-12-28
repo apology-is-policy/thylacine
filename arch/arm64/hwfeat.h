@@ -58,7 +58,7 @@ struct hw_features {
 // prints a per-`processor` block in /proc/cpuinfo. A boot-CPU-only read would
 // be wrong precisely where these values earn their keep, so each CPU records
 // its own at bring-up. Neither register is EL0-readable (`SCTLR_EL1.UCT` is
-// clear in `INIT_SCTLR_EL1_MMU_OFF`, so an EL0 `mrs` is `snare:ill`), which is
+// clear in `SCTLR_EL1_MMU_OFF`, so an EL0 `mrs` is `snare:ill`), which is
 // why the diorama cannot source them without the kernel exposing them.
 struct hw_cpu_ident {
     u64  midr;          // MIDR_EL1 raw: implementer/variant/arch/part/revision

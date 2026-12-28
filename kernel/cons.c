@@ -633,7 +633,35 @@ void cons_tx_drain_from_irq(void) {
     if (freed) wakeup(&g_cons_tx_room);
 }
 
-// Arm the IRQ-driven path. Until this runs (pre-GIC boot), every byte takes the
+// For a console that no interrupt reaches: what one would do, by the clock. The direct path, which
+// waits at the wire byte for byte and under its caller's locks, is the boot's alone. An AUX UART's
+// 8 places make 4000 characters a second of it.
+#define CONS_TX_POLL_NS      (2ull * 1000ull * 1000ull)
+#define CONS_TX_POLL_REST_NS (20ull * 1000ull * 1000ull)
+static struct Rendez g_cons_tx_poll = RENDEZ_INIT;
+
+static int cons_tx_never(void *arg) {
+    (void)arg;
+    return 0;
+}
+
+#ifdef KERNEL_TESTS
+static bool g_cons_tx_polled;
+bool cons_test_tx_polled(void) { return __atomic_load_n(&g_cons_tx_polled, __ATOMIC_RELAXED); }
+#endif
+
+void cons_tx_poll_main(void) {
+#ifdef KERNEL_TESTS
+    __atomic_store_n(&g_cons_tx_polled, true, __ATOMIC_RELAXED);
+#endif
+    for (;;) {
+        cons_tx_drain_from_irq();
+        (void)tsleep(&g_cons_tx_poll, cons_tx_never, NULL,
+                     timer_now_ns() + (tx_count_load() ? CONS_TX_POLL_NS : CONS_TX_POLL_REST_NS));
+    }
+}
+
+// Arm the ring. Until this runs (pre-GIC boot), every byte takes the
 // direct bounded uart_putc. The ring is empty at arm time, so the transition cannot reorder.
 void cons_tx_arm(void) {
     irq_state_t s = spin_lock_irqsave(&g_cons_tx.lock);
@@ -779,7 +807,9 @@ static bool cons_tx_drain_until(bool (*reached)(void *), void *arg) {
     }
 }
 
+// What goes in is printed, whether the wire ever takes it or not: it is in the record from here.
 static void cons_tx_put_locked(const u8 *b, u32 n) {
+    uart_keep(b, n);
     for (u32 i = 0; i < n; i++) {
         g_cons_tx.ring[g_cons_tx.tail] = b[i];
         g_cons_tx.tail = (g_cons_tx.tail + 1u) & (CONS_TX_RING_SIZE - 1u);
@@ -824,6 +854,7 @@ static u32 cons_tx_push_bulk(const u8 *b, u32 n, bool all_or_nothing) {
     u32 take = (n <= room) ? n : room;
     if (all_or_nothing && take != n) {
         g_cons_tx.dropped += n;
+        uart_keep(b, n);
         spin_unlock_irqrestore(&g_cons_tx.lock, s);
         return 0u;
     }
@@ -1368,6 +1399,7 @@ void cons_diag_line_say(struct cons_diag_line *l) {
     const bool in = cons_tx_drain_until(tx_has_taken, l);
     cons_tx_keep(0u, l->len, in ? 0u : l->len);
     if (in) cons_tx_kick();
+    else uart_keep(l->buf, l->len);
     wakeup(&g_cons_tx_room);
     cons_diag_line_empty(l);
 }
