@@ -135,7 +135,7 @@ def boards() -> dict[str, tuple[bytes, str]]:
         "console-twice": (blob(cm4, (named, named + ' stdout-path = "/memory";')), "stdout bad"),
         "console-in-two-nodes": (blob(cm4, (named, named + " }; chosen { " + named)), "stdout bad"),
         "console-of-two-strings": (blob(cm4, (named, 'stdout-path = "/memory", "serial0";')), "stdout bad"),
-        "console-of-no-string": (blob(cm4, (named, "stdout-path = [2f 6d 65 6d 6f 72 79];")), "stdout bad"),
+        "console-of-no-string": (blob(cm4, (named, f"stdout-path = [{b'/memory/'.hex()}];")), "stdout bad"),
         "alias-twice": (blob(cm4, ('serial0 = "/soc/serial@7e215040";', 'serial0 = "/memory"; serial0 = "/memory";')), "stdout bad"),
         "alias-of-an-alias": (blob(cm4, ('serial0 = "/soc/serial@7e215040";', 'serial0 = "serial1";')), "stdout bad"),
         "alias-with-a-speed": (blob(cm4, ('serial0 = "/soc/serial@7e215040";', 'serial0 = "/memory:9600";')), "stdout bad"),
