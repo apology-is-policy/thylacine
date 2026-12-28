@@ -26,8 +26,8 @@ use halcyond::downq::DownQueue;
 use halcyond::input::{map_key, normal_key, Mode, NormalAct};
 use halcyond::layout::{sheet_for, Sheet, View};
 use halcyond::menu::{
-    build_menu, hit_run, obj_of, run_line, run_rect, run_to_act, runs_on_row, step_run_with, under_run,
-    Action, Menu,
+    build_menu, obj_of, run_line, run_rect, run_to_act, runs_on_row, step_run_with, under_run,
+    Action, Menu, Pointer,
 };
 use halcyond::paneroute::Quiet;
 use halcyond::raster::GlyphSource;
@@ -53,7 +53,7 @@ use tapestry::offers;
 use tapestry::relief::{Answer, News, Relief, Watch};
 use tapestry::{
     DisplayInfo, EventRing, PresentWatch, Reattach, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE,
-    TEV_FOCUS, TEV_KEY, TEV_LAYOUT, TEV_PTR_BTN, TEV_PTR_MOVE, TEV_STORAGE,
+    TEV_FOCUS, TEV_KEY, TEV_LAYOUT, TEV_PTR_BTN, TEV_PTR_MOVE, TEV_SCROLL, TEV_STORAGE,
 };
 use halcyond::rebinds::{Rebinds, Step};
 use halcyond::relayout::{self, Copies};
@@ -109,6 +109,10 @@ struct Geom {
     disp_w: u32,
     disp_h: u32,
 }
+
+/// How far one step of the wheel moves a tile's view, in cells of its grid.
+/// The lines of the history are taller.
+const WHEEL_ROWS: i32 = 3;
 
 /// The scrollback budget ONE session shares across all its tiles (their sum
 /// must fit the renderer's 64 MiB working budget; each tile's share moves as
@@ -614,6 +618,29 @@ impl SessionTile {
         }
     }
 
+    /// The wheel over the tile (+1 = up): the view goes through the history
+    /// and stays there until a key goes to the program. In Normal mode the
+    /// cursor goes with it, or it would pull the view back. A program that has
+    /// the whole screen shows no history.
+    fn wheel(&mut self, delta: i32, gs: &GlyphSource) {
+        if !self.tile.holds_normal_frame() {
+            return;
+        }
+        let rows = delta.saturating_mul(WHEEL_ROWS);
+        let to = self.scroll_up.saturating_add(rows.saturating_mul(gs.mono_cell().1)).max(0);
+        if self.mode == Mode::Normal {
+            self.refresh_flat();
+            let n = self.flat.len();
+            if let Some(s) = self.sel.as_mut() {
+                s.mv(rows.saturating_neg(), n);
+            }
+        } else if to == self.scroll_up {
+            return;
+        }
+        self.scroll_up = to;
+        self.dirty = true;
+    }
+
     /// Back to Insert: the prompt, re-anchored at the bottom.
     fn leave_normal(&mut self) {
         self.mode = Mode::Insert;
@@ -622,38 +649,6 @@ impl SessionTile {
         self.dirty = true;
         #[cfg(feature = "test-mode")]
         say!("halcyond: session tile leaf={} insert mode", self.leaf);
-    }
-
-    /// The block index (usize::MAX = the open block) for a frame key.
-    fn block_index(&self, key: u64) -> Option<usize> {
-        if key == u64::MAX {
-            Some(usize::MAX)
-        } else {
-            self.tile
-                .scrollback
-                .frozen_blocks()
-                .iter()
-                .position(|b| b.id == key)
-        }
-    }
-
-    /// Lay out the block at `index` (the open block for usize::MAX): of it what `view` says, and the
-    /// source row `row`.
-    fn lay(
-        &self,
-        index: usize,
-        sheet: &Sheet,
-        gs: &mut GlyphSource,
-        view: View,
-        row: Option<(usize, usize)>,
-    ) -> Option<halcyond::layout::LaidBlock> {
-        let sb = &self.tile.scrollback;
-        let b = if index == usize::MAX {
-            sb.open_block()
-        } else {
-            sb.frozen_blocks().get(index)?
-        };
-        Some(halcyond::layout::layout_block_in(b, self.surf_w(), sheet, gs, Some(&self.tile.media), view, row))
     }
 
     /// A KEY in Normal mode, or the Esc that enters it (the caller gates on
@@ -838,14 +833,13 @@ impl SessionTile {
                         // frame y -- the click path's twin (both summon the same
                         // GRID_KEY menu). The old mono c0*cw / row*ch anchored a
                         // KEYBOARD-summoned menu at the wrong x on the tail.
-                        let (cw, ch, _) = gs.mono_cell();
                         let gy = self
                             .tile
                             .frame
                             .iter()
                             .find(|f| f.0 == GRID_KEY)
                             .map(|f| f.1);
-                        let rect = self.tile.grid_run_rect(fr.item, obj, cw, ch);
+                        let rect = self.tile.grid_run_rect(fr.item, obj);
                         let o = self
                             .tile
                             .grid_run_obj(fr.item, obj)
@@ -857,20 +851,14 @@ impl SessionTile {
                             _ => None,
                         }
                     } else {
-                        let key = if fr.block == usize::MAX {
-                            Some(u64::MAX)
-                        } else {
-                            self.tile
-                                .scrollback
-                                .frozen_blocks()
-                                .get(fr.block)
-                                .map(|b| b.id)
-                        };
-                        let by = key
+                        let by = self
+                            .tile
+                            .key_painted(fr.block)
                             .and_then(|k| self.tile.frame.iter().find(|f| f.0 == k).map(|f| f.1));
                         let at = run_line(&self.tile.scrollback, fr, obj);
                         let rect = self
-                            .lay(fr.block, sheet, gs, View::NONE, Some((at.item, at.row)))
+                            .tile
+                            .lay_painted(fr.block, sheet, gs, View::NONE, Some((at.item, at.row)))
                             .and_then(|l| run_rect(&l, at.item, at.row, obj));
                         let o = obj_of(&self.tile.scrollback, fr.block, obj)
                             .map(|(t, r)| (String::from(t), String::from(r)));
@@ -910,31 +898,9 @@ impl SessionTile {
     /// A left press at the pointer: the obj run under it -- as the last
     /// frame laid it -- gets its verb menu at the pointer.
     fn click(&mut self, rules: &[Rule], sheet: &Sheet, gs: &mut GlyphSource) -> Option<MenuReq> {
-        let (key, by) = self.tile.hit(self.ptr.1)?;
-        let (rect, (ty, refv)) = if key == GRID_KEY {
-            // The live grid tail: the run under the pointer. `by` is the tail's
-            // screen-y (the GRID_KEY frame entry), so the pointer is made
-            // tail-relative for the hit; the run's rect comes back tail-relative
-            // and is lifted by `by`. PL-4b: the tail is proportional, so
-            // grid_hit / grid_run_rect invert through the cached layout (the
-            // grid analogue of the scrollback path's hit_run + run_rect).
-            let (cw, ch, _) = gs.mono_cell();
-            let (r, k) = self.tile.grid_hit(self.ptr.0, self.ptr.1 - by, cw, ch)?;
-            let (t, rf) = self.tile.grid_run_obj(r, k)?;
-            let (rx, ry, rw, rh) = self.tile.grid_run_rect(r, k, cw, ch)?;
-            ((rx, by + ry, rw, rh), (String::from(t), String::from(rf)))
-        } else {
-            let bi = self.block_index(key)?;
-            let at = self.ptr.1 - by;
-            let laid = self.lay(bi, sheet, gs, View::Rows(at, at + 1), None)?;
-            let (i, r, o) = hit_run(&laid, self.ptr.0, at)?;
-            // All of the run: it can go on below or above the line that was hit.
-            let laid = self.lay(bi, sheet, gs, View::NONE, Some((i, r)))?;
-            let (rx, ry, rw, rh) = run_rect(&laid, i, r, o)?;
-            let (t, rf) = obj_of(&self.tile.scrollback, bi, o)?;
-            ((rx, by + ry, rw, rh), (String::from(t), String::from(rf)))
-        };
-        let model = build_menu(rules, &ty, &refv);
+        let (rect, (ty, refv)) = self.tile.object_at(self.ptr.0, self.ptr.1, sheet, gs)?;
+        let mut model = build_menu(rules, ty, refv);
+        model.pointer = Pointer::Opener;
         Some(MenuReq {
             model,
             ax: self.ptr.0,
@@ -1400,7 +1366,6 @@ fn reconcile(
     places: &mut Option<PanePlaceServer>,
     sheet: &Sheet,
     status: &mut statusset::StatusBar,
-    dying: &mut Vec<Dying>,
     relief: &mut Relief<Ask>,
     not_ours: &mut BTreeSet<u32>,
 ) -> Option<String> {
@@ -1410,57 +1375,13 @@ fn reconcile(
     let have: Vec<u32> = tiles.keys().copied().collect();
     let closed_v: Vec<u32> = closed.iter().copied().collect();
     let opened_v: Vec<u32> = opened.iter().copied().collect();
-    let plan = plan_tiles(&leaves, &have, &closed_v, &opened_v);
-
-    for leaf in plan.drop {
-        // A tile waiting for a pane is in no layout.
-        if relayout::is_waiting(leaf) {
-            continue;
-        }
-        // HALCYON-WORKSPACES W-3: `plan.drop` is a CANDIDATE list -- it means
-        // only "absent from the rows we were given", and since W-1a those rows
-        // are the ACTIVE root's. Absence therefore means "not on screen", never
-        // "gone". The global `pane/` tree is the existence oracle: W-1a kept
-        // `live_ids` workspace-spanning on purpose and the readdir enumerates
-        // it, so a DORMANT tile still walks and a closed one does not.
-        //
-        // Without this probe a workspace switch dropped EVERY tile, tore each
-        // one down, and then broke the session loop on `tiles.is_empty()` --
-        // a full logout on a single keystroke. That is the same class as the
-        // two defects W-1a found by reading: invisible until a second root
-        // exists.
-        if read_file(troot, &format!("pane/{}/geometry", leaf)).is_some() {
-            continue;
-        }
-        // Round 1 F5: `read_file` answers None for a failed OPEN, a failed
-        // READ and non-UTF-8 alike, so "it is gone" and "I could not ask"
-        // were the same answer. A transient failure (fid budget, a wedged
-        // conn, an interrupted read) during the reconcile that follows a
-        // switch would drop EVERY tile, latch each id into `closed`
-        // PERMANENTLY (ids are never reused), and then break the session
-        // loop on `tiles.is_empty()` -- the same full logout W-3 fixed,
-        // reached from an error instead of a keystroke.
-        //
-        // A negative needs a POSITIVE CONTROL one variable away: `layout` is
-        // served by the same conn and always exists, so if it cannot be read
-        // either, this is "could not ask" and nothing is torn down this pass.
-        // A tile wrongly kept costs one reconcile; TEV_CLOSE remains the
-        // authoritative teardown signal either way.
-        if read_file(troot, "layout").is_none() {
-            continue;
-        }
-        if let Some(t) = tiles.remove(&leaf) {
-            closed.insert(leaf);
-            if let Some(p) = places.as_mut() {
-                p.unregister_leaf(leaf);
-            }
-            dying.push(t.hang_up(libthyla_rs::time::monotonic_ns()));
-        }
-    }
+    // A tile of ours that is not in the layout stands: on another workspace, or its
+    // surface has yet to say what became of its pane.
+    let create = plan_tiles(&leaves, &have, &closed_v, &opened_v);
     // One that waits is asked for by the looks, for the size its pane has now;
     // one whose pane went, was filled or is hidden waits no more.
-    relief.keep(|leaf, ask| !matches!(ask, Ask::Open) || plan.create.contains(&leaf));
-    for leaf in plan.create {
+    relief.keep(|leaf, ask| !matches!(ask, Ask::Open) || create.contains(&leaf));
+    for leaf in create {
         let now = libthyla_rs::time::monotonic_ns();
         if relief.waiting().any(|(pane, _)| pane == leaf) {
             let (w, h) = leaf_size(troot, leaf, geom, sheet);
@@ -2388,12 +2309,18 @@ pub fn run(home: Option<String>) -> i64 {
                     say!("halcyond: menu ran: {}", cmd);
                     if let Some(t) = menu_leaf.take().and_then(|l| tiles.get_mut(&l)) {
                         t.leave_normal();
-                        let mut bytes: Vec<u8> = b"\x05\x15".to_vec();
-                        bytes.extend_from_slice(cmd.as_bytes());
-                        bytes.push(b'\n');
-                        wire_out.clear();
-                        encode_input(&Input::Text(bytes), &mut wire_out);
-                        t.queue_key(&wire_out);
+                        // A program that has taken the whole screen since the
+                        // menu came would read the command as keys.
+                        if t.tile.normal_screen_shown() {
+                            let mut bytes: Vec<u8> = b"\x05\x15".to_vec();
+                            bytes.extend_from_slice(cmd.as_bytes());
+                            bytes.push(b'\n');
+                            wire_out.clear();
+                            encode_input(&Input::Text(bytes), &mut wire_out);
+                            t.queue_key(&wire_out);
+                        } else {
+                            status.notify("A full-screen program runs there now; the command was not typed", true);
+                        }
                     }
                 }
                 MenuEvent::Chosen(Action::Internal(act)) => {
@@ -2420,7 +2347,18 @@ pub fn run(home: Option<String>) -> i64 {
                         Some((verb, id)) => {
                             say!("halcyond: tile {} {} is not available yet", verb, id)
                         }
-                        None => say!("halcyond: internal action {} ignored (session)", act),
+                        None => {
+                            // The console path's lever: this program reads
+                            // nothing for a while (ls-halcyon-tile-lost).
+                            #[cfg(feature = "test-mode")]
+                            if let Some(ms) = act.strip_prefix("#wedge ").and_then(|v| v.trim().parse::<u64>().ok()) {
+                                say!("halcyond: wedge-test: frozen {} ms", ms);
+                                let _ = sleep(Duration::from_millis(ms));
+                                say!("halcyond: wedge-test: woke");
+                                continue;
+                            }
+                            say!("halcyond: internal action {} ignored (session)", act)
+                        }
                     }
                 }
                 MenuEvent::ThemeChosen(id) => {
@@ -2674,6 +2612,7 @@ pub fn run(home: Option<String>) -> i64 {
             // drain is inherently focus-routed (14.11.9). A CLOSE (the user closed
             // the leaf, or a leaf collapse) marks the tile for reap.
             let mut reap: Vec<u32> = Vec::new();
+            let mut lost: Vec<u32> = Vec::new();
             let mut menu_req: Option<(u32, MenuReq)> = None;
             for (&leaf, t) in tiles.iter_mut() {
                 loop {
@@ -2728,6 +2667,11 @@ pub fn run(home: Option<String>) -> i64 {
                                     wire_out.clear();
                                     encode_input(&Input::Key(kev), &mut wire_out);
                                     let taken = t.queue_key(&wire_out);
+                                    // What is typed is seen: back to the prompt.
+                                    if t.scroll_up > 0 {
+                                        t.scroll_up = 0;
+                                        t.dirty = true;
+                                    }
                                     #[cfg(feature = "test-mode")]
                                     if taken {
                                         let now = libthyla_rs::time::monotonic_ns();
@@ -2751,6 +2695,7 @@ pub fn run(home: Option<String>) -> i64 {
                                     (e.value & 0xffff) as u16 as i32,
                                 );
                             }
+                            TEV_SCROLL if t.ready() => t.wheel(e.value as i32, &gs),
                             // H-4d click-a-path (HALCYON.md 5/6): a left press on
                             // an obj run's glyphs opens its verb menu at the
                             // pointer (the compositor focused the tile on the
@@ -2784,19 +2729,14 @@ pub fn run(home: Option<String>) -> i64 {
                             gone = true;
                             break;
                         }
-                        Err(e) => {
-                            say!("halcyond: session event stream ended ({:?}); exiting", e);
-                            logout = Some(1);
+                        // The compositor lives and took this one surface: too
+                        // many events stood unread in it.
+                        Err(_) => {
+                            lost.push(leaf);
                             break;
                         }
                     }
                 }
-                if logout.is_some() {
-                    break;
-                }
-            }
-            if logout.is_some() {
-                break;
             }
             if gone {
                 down = Some(session_gone(
@@ -2808,6 +2748,14 @@ pub fn run(home: Option<String>) -> i64 {
                 pending_close = None;
                 restart_req = None;
                 tile_actions.clear();
+            }
+            for leaf in lost.into_iter().filter(|_| !gone) {
+                surface_lost(&mut tiles, &mut places, leaf);
+                if menu_leaf == Some(leaf) {
+                    menu_leaf = None;
+                }
+                waiting_due = 0;
+                relayout = true;
             }
             for leaf in reap {
                 if let Some(t) = tiles.remove(&leaf) {
@@ -2892,7 +2840,6 @@ pub fn run(home: Option<String>) -> i64 {
                     &mut places,
                     &sheet,
                     &mut status,
-                    &mut dying,
                     &mut relief,
                     &mut not_ours,
                 ) {
@@ -3873,6 +3820,25 @@ fn session_gone(
         tapestry::COMPOSITOR_RETURN_MS / 1000
     );
     Reattach::begin(libthyla_rs::time::monotonic_ns())
+}
+
+/// The compositor took a tile's surface, and the pane with it. The tile and its
+/// program go on, and wait for another pane (`place_waiting`).
+fn surface_lost(tiles: &mut BTreeMap<u32, SessionTile>, places: &mut Option<PanePlaceServer>, leaf: u32) {
+    let Some(mut t) = tiles.remove(&leaf) else {
+        return;
+    };
+    let key = relayout::free_waiting_key(|k| tiles.contains_key(&k));
+    t.surf = None;
+    t.sized = false;
+    t.leaf = key;
+    if let Some(p) = places.as_mut() {
+        if !p.rehome(leaf, key) {
+            say!("halcyond: pane route of tile {} not kept", leaf);
+        }
+    }
+    tiles.insert(key, t);
+    say!("halcyond: tile {} lost its surface and waits for a pane; its program runs on", leaf);
 }
 
 /// A new session with the compositor, whose surfaces leave this program the room it

@@ -36,6 +36,7 @@ use halcyond::rail::{hints_from_chords, reset_plan, RailModel};
 use crate::chromeset::ChromeAction;
 use halcyond::raster::GlyphSource;
 use halcyond::select::{Rows, Sel};
+use halcyond::tile::bring_into_view;
 use halcyond::transcript::Transcript;
 use libthyla_rs::time::{monotonic_ns, sleep, Duration};
 use libthyla_rs::{
@@ -814,15 +815,7 @@ pub extern "C" fn rs_main() -> i64 {
                         } else {
                             (0, 1)
                         };
-                        // The row's distance from the content BOTTOM decides
-                        // scroll_up directly: visible iff
-                        //   scroll_up <= (total - rel - lh) <= scroll_up + viewh - lh
-                        let from_bottom = total - rel - lh;
-                        if from_bottom < scroll_up {
-                            scroll_up = from_bottom;
-                        } else if from_bottom > scroll_up + viewh - lh {
-                            scroll_up = from_bottom - (viewh - lh).max(0);
-                        }
+                        scroll_up = bring_into_view(scroll_up, total - rel - lh, lh, viewh);
                     }
                 }
             }
