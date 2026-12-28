@@ -1,0 +1,22 @@
+{
+"bh_no_chip": [
+"arch/arm64/rtc.c",
+[
+[
+"bool rtc_present(void) { return g_rtc != NULL; }",
+"bool rtc_present(void) { return g_rtc == NULL; }"
+]
+],
+"clock.realtime_anchored and the tests of the clock chip, each a FAIL and no skip"
+],
+"bh_no_route": [
+"lib/dtb.c",
+[
+[
+"u32 *out_gic_intid) {\n    if (!out_gic_intid) return false;\n\n    const uint8_t *mask_d, *map_d;",
+"u32 *out_gic_intid) {\n    if (!out_gic_intid || pin == 1) return false;\n\n    const uint8_t *mask_d, *map_d;"
+]
+],
+"pci.shared_irq_tickets, pci.intx_recovery, pci.intx_close_dispatch, pci.irq_poll, dtb.pci_intx_route"
+]
+}

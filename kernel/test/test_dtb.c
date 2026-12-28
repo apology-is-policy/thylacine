@@ -3,38 +3,107 @@
 // We can't trivially construct synthetic DTB blobs in the kernel
 // environment without a host-side build (no malloc, no host runtime).
 // Instead we exercise the parser against the LIVE boot DTB that
-// `phys_init`'s caller already validated, and verify the chosen-seed
-// readers return non-zero — which they MUST, since KASLR's banner
-// shows a successfully-derived offset.
-//
-// This is a regression check, not a black-box parser test. If the
-// parser silently breaks (e.g., a future refactor mishandles the
-// chosen-walk), this test fires immediately.
+// `phys_init`'s caller already validated. Trees of other shapes are read on
+// the host (tools/test-dtb-seeds.py, tools/test-pci-msi-dtb.py).
 
 #include "test.h"
+#include "../../arch/arm64/kaslr.h"
+#include "../../arch/arm64/sections.h"
 
+#include <thylacine/canary.h>
 #include <thylacine/dtb.h>
+#include <thylacine/page.h>
 #include <thylacine/types.h>
 
-void test_dtb_chosen_kaslr_seed_present(void) {
-    TEST_ASSERT(dtb_is_ready(),
-        "DTB parser should be initialized post-phys_init");
+// mix64 backwards, so that a test can ask for the very seed this boot was made
+// from: a shift by 33 undoes itself, and an odd factor has an inverse.
+static u64 odd_inverse(u64 a) {
+    u64 x = a;
+    for (int i = 0; i < 5; i++) x *= 2 - a * x;
+    return x;
+}
 
-    u64 kaslr_seed = dtb_get_chosen_kaslr_seed();
-    u64 rng_seed   = dtb_get_chosen_rng_seed();
+static u64 unmix64(u64 x) {
+    x ^= x >> 33;
+    x *= odd_inverse(0xC4CEB9FE1A85EC53ull);
+    x ^= x >> 33;
+    x *= odd_inverse(0xFF51AFD7ED558CCDull);
+    x ^= x >> 33;
+    return x;
+}
 
-    // QEMU virt populates BOTH /chosen/kaslr-seed (newer QEMU) AND
-    // /chosen/rng-seed (always). At least one of them must be
-    // non-zero, otherwise our entropy chain fell back to cntpct.
-    TEST_ASSERT(kaslr_seed != 0 || rng_seed != 0,
-        "DTB /chosen must publish at least one seed");
+static u32 be32_at(const u8 *p) {
+    return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
+}
 
-    // Total size sanity: a real DTB is at least 200 bytes (header is
-    // 40 bytes; the structure block + strings round it up). 4 GiB is
-    // an obvious upper bound.
-    u32 totalsize = dtb_get_total_size();
-    TEST_ASSERT(totalsize >= 0xC8 && totalsize < 0xFFFFFFFFu,
-        "DTB total_size should be reasonable");
+// Whether `seed` can be read out of `len` bytes in either form kaslr_init
+// takes: eight bytes as they are, or the eight cells of an rng-seed folded.
+static bool holds_seed(const u8 *p, u32 len, u64 seed) {
+    for (u32 at = 0; at + 8 <= len; at += 4) {
+        if ((((u64)be32_at(p + at) << 32) | be32_at(p + at + 4)) == seed) return true;
+        if (at + 32 > len) continue;
+        u64 folded = 0;
+        for (u32 c = 0; c < 8; c++)
+            folded ^= (u64)be32_at(p + at + 4 * c) << ((c & 1) ? 0 : 32);
+        if (folded == seed) return true;
+    }
+    return false;
+}
+
+static bool names_a_seed(const char *name) {
+    static const char *const seeds[] = { "kaslr-seed", "rng-seed" };
+    for (u32 i = 0; i < 2; i++) {
+        u32 k = 0;
+        while (seeds[i][k] && name[k] == seeds[i][k]) k++;
+        if (name[k] == seeds[i][k]) return true;
+    }
+    return false;
+}
+
+// The firmware's seeds are neither in the tree that /hw shows nor in the
+// firmware's own blob (I-16).
+void test_dtb_seeds_wiped(void) {
+    TEST_ASSERT(dtb_is_ready(), "DTB parser should be initialized post-phys_init");
+
+    kaslr_seed_source_t source = kaslr_get_seed_source();
+    TEST_ASSERT(source == KASLR_SEED_DTB_KASLR_SEED || source == KASLR_SEED_DTB_RNG_SEED,
+                "this machine's firmware gave a seed, or there is nothing to test");
+
+    // The control: what is searched for below is this boot's seed.
+    u64 seed  = unmix64(unmix64(canary_get_cookie()));
+    u64 slide = kaslr_test_mix64(seed) & KASLR_OFFSET_MASK;
+    if (slide == 0) slide = 1ull << KASLR_ALIGN_BITS;
+    TEST_EXPECT_EQ(slide, kaslr_get_offset(), "the seed computed back from the cookie gives the slide");
+
+    TEST_EXPECT_EQ(dtb_get_chosen_kaslr_seed(), 0ull, "no kaslr-seed is left to read");
+    TEST_EXPECT_EQ(dtb_get_chosen_rng_seed(), 0ull, "no rng-seed is left to read");
+
+    const u8 *blob = (const u8 *)pa_to_kva((paddr_t)_saved_dtb_ptr);
+    u32 total = dtb_get_total_size();
+    TEST_EXPECT_EQ(be32_at(blob), FDT_MAGIC, "the firmware's blob is where it was");
+    TEST_ASSERT(total >= 0xC8, "DTB total_size should be reasonable");
+    TEST_ASSERT(!holds_seed(blob, total, seed), "the firmware's blob holds the seed");
+
+    // The parser's copy starts four bytes before the root's empty name.
+    const char *root;
+    TEST_ASSERT(dtb_node_at(DTB_NODE_ROOT, &root, NULL), "the root is a node");
+    const u8 *copy = (const u8 *)root - 4;
+    u32 off = be32_at(blob + 8), size = be32_at(blob + 36);
+    TEST_ASSERT((u64)off + size <= total, "the structure block lies in the blob");
+    TEST_ASSERT(!holds_seed(copy, size, seed), "the parser's copy holds the seed");
+
+    u32 props = 0;
+    bool named = false, same = true;
+    for (u32 at = 0; at < size; at += 4) {
+        const char *name;
+        if (be32_at(copy + at) != be32_at(blob + off + at)) same = false;
+        if (!dtb_prop_at(at, &name, NULL, NULL)) continue;
+        props++;
+        if (names_a_seed(name)) named = true;
+    }
+    TEST_ASSERT(props > 20, "the walk over the copy found the tree's properties");
+    TEST_ASSERT(!named, "a property of the copy has a seed's name");
+    TEST_ASSERT(same, "the copy and the firmware's blob say the same");
 }
 
 // pci-1a: the PCIe host bridge's INTx -> GIC INTID routing, parsed from
@@ -42,6 +111,7 @@ void test_dtb_chosen_kaslr_seed_present(void) {
 // table exists regardless of which PCI devices are plugged).
 void test_dtb_pci_intx_route(void) {
     TEST_ASSERT(dtb_is_ready(), "DTB must be initialized post-phys_init");
+    if (!test_board_has(test_on_virt(), "QEMU's own PCI bridge")) return;
 
     // QEMU virt's gpex routes INTx to GIC SPIs 3..6 (= INTID 35..38) by the
     // standard swizzle  INTID = 35 + (((dev % 4) + pin - 1) % 4).  The
@@ -73,6 +143,7 @@ void test_dtb_pci_intx_route(void) {
 
 void test_dtb_pci_intid_is_level(void) {
     TEST_ASSERT(dtb_is_ready(), "DTB must be initialized post-phys_init");
+    if (!test_board_has(test_on_virt(), "QEMU's own PCI bridge")) return;
 
     // F-A1 / I-15: QEMU virt declares the PCIe INTx lines (GIC INTID 35..38,
     // the full swizzle set from test_dtb_pci_intx_route) as LEVEL-triggered in
@@ -102,6 +173,7 @@ void test_dtb_pci_intid_is_level(void) {
 // assigns BARs from). QEMU virt: base 0x10000000, ~768 MiB.
 void test_dtb_pci_mem_window(void) {
     TEST_ASSERT(dtb_is_ready(), "DTB must be initialized post-phys_init");
+    if (!test_board_has(test_on_virt(), "QEMU's own PCI bridge")) return;
 
     u64 base = 0, size = 0;
     bool ok = dtb_pci_mem_window(&base, &size);
@@ -136,7 +208,7 @@ void test_dtb_pci_mem_window64(void) {
     TEST_ASSERT(dtb_is_ready(), "DTB must be initialized post-phys_init");
 
     u64 b32 = 0, s32 = 0;
-    TEST_ASSERT(dtb_pci_mem_window(&b32, &s32), "32-bit window must be found");
+    if (!test_board_has(dtb_pci_mem_window(&b32, &s32), "a 32-bit PCI window")) return;
     TEST_ASSERT(s32 < 0x100000000ull,
                 "the 32-bit window cannot hold a 4 GiB BAR (the #166 premise)");
 

@@ -22,7 +22,9 @@
 #include "../arch/arm64/gic.h"
 #include "../arch/arm64/hwfeat.h"
 #include "../arch/arm64/kaslr.h"
+#include "../arch/arm64/early.h"
 #include "../arch/arm64/mmu.h"          // mmu_retire_ttbr0_identity (P3-Bda)
+#include "../arch/arm64/rng200.h"
 #include "../arch/arm64/timer.h"
 #include "../arch/arm64/rtc.h"          // rtc_read_epoch_seconds (LS-K wall clock)
 #include "../mm/magazines.h"
@@ -71,7 +73,7 @@
 #include <thylacine/hypha.h>
 #include <thylacine/waterhole.h>
 #include <thylacine/pipe.h>
-#include <thylacine/random.h>  // random_seed_from_virtio (Lazarus W3b), kern_random_seeded
+#include <thylacine/random.h>  // random_seed_from_devices (Lazarus W3b), kern_random_seeded
 #include <thylacine/types.h>
 #include <thylacine/virtio.h>
 #include <thylacine/virtio_pci.h>
@@ -255,6 +257,46 @@ bool boot_mark_complete(void) {
     return true;
 }
 
+// The banner's word on memory: all there is, from the first bank on, and with more than
+// one each by itself.
+static void print_banks(void) {
+    const struct ram_list *banks = &phys_map()->banks;
+    u64 bytes = 0;
+    for (u32 i = 0; i < banks->n; i++) bytes += banks->r[i].end - banks->r[i].start;
+    uart_puts("  mem:  ");
+    uart_putdec(bytes / (1024UL * 1024UL));
+    uart_puts(" MiB at ");
+    uart_puthex64(banks->r[0].start);
+    uart_puts("\n");
+    for (u32 i = 0; i < banks->n && banks->n > 1; i++) {
+        uart_puts("  bank: ");
+        uart_puthex64(banks->r[i].start);
+        uart_puts(" to ");
+        uart_puthex64(banks->r[i].end);
+        uart_puts("\n");
+    }
+    const u64 used = ram_pages(phys_map()) * PAGE_SIZE;
+    if (used < bytes) {
+        uart_puts("  mem:  only the lowest ");
+        uart_putdec(used / (1024UL * 1024UL));
+        uart_puts(" MiB are used\n");
+    }
+}
+
+// The console's interrupt, by the device tree: its number, or 0 without one that we can take.
+// Nobody else can claim the line after that.
+static u32 console_line_init(void) {
+    u32 intid;
+    bool level;
+    if (!early_console_spi(&intid, &level) || !irqfwd_reserve(intid)) return 0;
+    if (level) gic_set_spi_level_triggered(intid);
+    else       gic_set_spi_edge_triggered(intid);
+    uart_rx_init();
+    if (!gic_attach(intid, uart_irq_handler, NULL) || !gic_enable_irq(intid))
+        extinction("boot_main: no interrupt for the console");
+    return intid;
+}
+
 void boot_main(void) {
 #ifdef THYLACINE_FAULT_TEST_vbar_boot_main
     // A W^X fault before the banner and before exception_vectors_verify: only
@@ -280,29 +322,8 @@ void boot_main(void) {
     // vDSO clock_gettime. Per-CPU; secondaries set it in per_cpu_main.
     timer_enable_el0_counter_access();
 
-    // Phase 1: parse the DTB (early prints use the fallback PL011 base
-    // 0x09000000 from uart.c; if the DTB places PL011 elsewhere,
-    // uart_remap_to_vmalloc() below will update it before the banner prints).
-    bool dtb_ok = dtb_init((paddr_t)_saved_dtb_ptr);
-
-    u64 mem_base = 0, mem_size = 0;
-    bool mem_ok = false;
-    u64 dtb_uart_base = 0, dtb_uart_size = 0;
-    bool uart_ok = false;
-
-    if (dtb_ok) {
-        mem_ok  = dtb_get_memory(&mem_base, &mem_size);
-        uart_ok = dtb_get_compat_reg("arm,pl011", &dtb_uart_base, &dtb_uart_size);
-        if (uart_ok) {
-            // P3-Bca: remap PL011 into the kernel vmalloc range. After
-            // this, all UART writes go through the vmalloc KVA rather
-            // than PA-as-VA via TTBR0 identity. The pre-remap fallback
-            // (pl011_base = 0x09000000UL set in uart.c) covered the
-            // brief window before this call; once it returns, the
-            // active base is the vmalloc KVA returned by mmu_map_mmio.
-            uart_remap_to_vmalloc((uintptr_t)dtb_uart_base, (size_t)dtb_uart_size);
-        }
-    }
+    // The device tree is read, the memory is known and the console is found by now
+    // (arch/arm64/early.c), or this is not reached.
 
     // Banner. Format is kernel ABI per TOOLING.md §10; do not change.
     uart_puts("Thylacine v" THYLACINE_VERSION_STRING "-dev booting...\n");
@@ -325,35 +346,22 @@ void boot_main(void) {
         uart_puts(" (DTB-reported; secondaries bring up at smp_init)\n");
     }
 
-    uart_puts("  mem:  ");
-    if (mem_ok) {
-        uart_putdec(mem_size / (1024UL * 1024UL));
-        uart_puts(" MiB at ");
-        uart_puthex64(mem_base);
-    } else {
-        uart_puts("unknown (DTB parse failed or /memory absent)");
-    }
-    uart_puts("\n");
+    print_banks();
 
     uart_puts("  dtb:  ");
     uart_puthex64(_saved_dtb_ptr);
-    if (!dtb_ok) {
-        uart_puts(" (parse FAILED — fallback UART, no memory info)");
-    } else {
-        uart_puts(" (parsed)");
-    }
-    uart_puts("\n");
+    uart_puts(" (parsed)\n");
 
-    uart_puts("  uart: ");
-    uart_puthex64((u64)uart_get_base());
-    if (uart_ok) {
-        uart_puts(" (DTB-driven)");
-    } else if (dtb_ok) {
-        uart_puts(" (fallback; arm,pl011 absent in DTB)");
+    if (uart_present()) {
+        uart_puts("  uart: ");
+        uart_puthex64((u64)uart_get_base());
+        uart_puts(" (DTB-driven)\n");
     } else {
-        uart_puts(" (fallback; DTB unavailable)");
+        uart_puts("  uart: none: ");
+        uart_puts(console_state_str(early_console()));
+        uart_puts("; what is printed stays in memory\n");
     }
-    uart_puts("\n");
+    early_print_times();
 
     // P1-H + Lazarus W1: detect hardware hardening features. The
     // unconditional set (MMU, W^X, KASLR, vectors, IRQ, canaries,
@@ -476,10 +484,10 @@ void boot_main(void) {
     // smp_init, so no other CPU tells the time before it is set. Fails soft to a 0
     // epoch (no extinction) -> realtime reads 1970 + uptime if no RTC.
     timer_set_wallclock_anchor(rtc_read_epoch_seconds());
-    if (!gic_attach(TIMER_INTID_EL1_VIRT, timer_irq_handler, NULL)) {
+    if (!gic_attach(timer_intid(), timer_irq_handler, NULL)) {
         extinction("gic_attach(timer) failed");
     }
-    if (!gic_enable_irq(TIMER_INTID_EL1_VIRT)) {
+    if (!gic_enable_irq(timer_intid())) {
         extinction("gic_enable_irq(timer) failed");
     }
     // #868: make cpu0 a full IPI_RESCHED peer (attach the handler + enable SGI 0
@@ -606,29 +614,32 @@ void boot_main(void) {
     // up) and after slub_init since virtqueue_create uses kmalloc.
     virtio_init();
 
-    // Lazarus W3b: pull strong entropy from the kernel virtio-rng device
-    // now that the MMIO transport is probed. Upgrades the CSPRNG from its
-    // boot-time DTB/cntpct seed (devrandom_init, during dev_init) to real
-    // host entropy. Best-effort: if no RNG device is attached, the chacha
+    // Lazarus W3b: pull strong entropy from the kernel virtio-rng device,
+    // or from the BCM2711's generator, now that the MMIO transport is
+    // probed. Upgrades the CSPRNG from its boot-time DTB/cntpct seed
+    // (devrandom_init, during dev_init) to real entropy. Best-effort: if
+    // no RNG device is attached, the chacha
     // pool keeps the DTB seed and this prints "unavailable".
     {
-        size_t rng_bytes = random_seed_from_virtio();
+        const struct random_pulls got = random_seed_from_devices();
         u64 rng_spin = 0;
         const char *rng_reason = kern_random_pull_diag(&rng_spin);
-        uart_puts("  random: virtio-rng reseed ");
-        if (rng_bytes) {
-            uart_puts("OK (");
-            uart_putdec((u64)rng_bytes);
+        if (rng200_present())
+            uart_puts(got.rng200 ? "  random: BCM2711 generator reseed OK\n"
+                                 : "  random: BCM2711 generator reseed FAILED: no good words from it in time\n");
+        if (got.virtio) {
+            uart_puts("  random: virtio-rng reseed OK (");
+            uart_putdec((u64)got.virtio);
             uart_puts(" bytes mixed, polled ");
             uart_putdec(rng_spin);
             uart_puts(" iters)\n");
-        } else {
+        } else if (!rng200_present()) {
             // #188: report WHICH site failed -- the historic "no RNG device"
             // text was misleading (the device is usually present; a transient
             // poll-timeout is the real mode). The chacha pool keeps the boot
             // DTB/cntpct seed; on a target with no RNDR this means readiness
             // (kern_random_seeded) stays false -- the fail-closed cascade.
-            uart_puts("FAILED: ");
+            uart_puts("  random: virtio-rng reseed FAILED: ");
             uart_puts(rng_reason);
             uart_puts(" (polled ");
             uart_putdec(rng_spin);
@@ -643,6 +654,12 @@ void boot_main(void) {
     if (!kern_random_seeded())
         extinction("CSPRNG unseeded: neither RNDR nor a virtio-mmio virtio-rng gave the "
                    "boot reseed entropy; refusing to start userspace");
+
+    // The reseed above was the last reader of the firmware's seeds. The slide and
+    // the stack cookie follow from them (I-16) and /hw shows the tree to every
+    // program, so they go before the first program runs.
+    if (!dtb_wipe_seeds())
+        extinction("the device tree's seeds could not be wiped; refusing to start userspace");
 
     // P4-Ib R9 F142: reserve kernel-owned INTIDs in g_intid_claimed
     // so that subsequent kobj_irq_create (via SYS_IRQ_CREATE syscall
@@ -687,36 +704,18 @@ void boot_main(void) {
     // throughout (PORTABILITY.md 4.5; audit-trigger surface, ARCH 25.4).
     apply_alternatives();
 
-    // SMP secondary bring-up (P2-Ca). Reads /psci/method, brings up
-    // each /cpus/cpu@N (N>0) via PSCI_CPU_ON pointing at the asm
-    // trampoline secondary_entry. Each secondary flips its online
-    // flag + parks at WFI; primary waits with timeout. Failures are
-    // logged but do not abort the boot.
-    bool psci_ok = psci_init();
-    unsigned secondaries_online = psci_ok ? smp_init() : 0;
-    if (!psci_ok && dtb_cpu_count() > 1) {
-        // Multi-CPU DTB but no PSCI — UP fallback. smp_init still
-        // marks boot online + caches the count.
-        smp_init();
-    }
+    // SMP secondary bring-up (P2-Ca): each /cpus/cpu@N (N>0) by PSCI or by
+    // its spin table, to the asm trampoline secondary_entry. Each secondary
+    // flips its online flag + parks at WFI; primary waits with timeout. One
+    // that cannot be started, or does not come up, ends the boot.
+    (void)psci_init();
+    unsigned secondaries_online = smp_init();
 
-    // P3-Bda: retire the TTBR0 identity map. By now, all secondaries
-    // have completed their secondary_entry trampoline (which uses
-    // TTBR0 identity for stack until SP_EL1 is re-anchored to high
-    // VA post-mmu_program_this_cpu). After this call, any low-VA
-    // dereference (PA-as-VA-via-TTBR0 idiom) faults at the L2 invalid
-    // entry. All known callers were migrated:
-    //   - UART → vmalloc (P3-Bca uart_remap_to_vmalloc).
-    //   - GIC → vmalloc (P3-Bca gic_init via mmu_map_mmio).
-    //   - kstack → direct-map (P3-Bca kernel/thread.c).
-    //   - struct_pages → direct-map (P3-Bda mm/phys.c::phys_init).
-    //   - DTB → buffer in direct map (P3-Bda dtb_relocate_to_buffer).
-    //   - boot stack SP_EL1 → high VA (P3-Bda start.S step 8.6).
-    //   - secondary boot stack SP_EL1 → high VA (P3-Bda start.S
-    //     secondary_entry post-mmu_program_this_cpu).
-    //
-    // Boot-CPU TTBR0_EL1 still points at l0_ttbr0 (now with empty L2s);
-    // P3-Bdb will swap it to per-Proc page-tables on context switch.
+    // Take the first map away: the image and the firmware's device tree at their own
+    // addresses. All secondaries are through their trampoline, which turns the MMU on in
+    // it, and the tree is read from its copy in the direct map. After this, any low
+    // address faults. TTBR0_EL1 still points at the emptied first level; a context switch
+    // puts a process's own there.
     mmu_retire_ttbr0_identity();
 
     uart_puts("  smp:  ");
@@ -725,9 +724,12 @@ void boot_main(void) {
     uart_putdec((u64)smp_cpu_count());
     uart_puts(" cpus online (boot + ");
     uart_putdec((u64)secondaries_online);
-    uart_puts(" secondaries via PSCI ");
-    {
+    struct dtb_cpu second;
+    if (dtb_cpu(1, &second) && second.start == DTB_CPU_SPIN) {
+        uart_puts(" secondaries via spin tables");
+    } else {
         dtb_psci_method_t m = dtb_psci_method();
+        uart_puts(" secondaries via PSCI ");
         uart_puts(m == DTB_PSCI_HVC ? "HVC" : m == DTB_PSCI_SMC ? "SMC" : "NONE");
     }
     uart_puts(")\n");
@@ -798,20 +800,17 @@ void boot_main(void) {
     // spawn the console_mgr kthread that services deferred console actions in
     // process context (the RX IRQ handler is wakeup-only, since notes_post is
     // not IRQ-safe). On the kernel UART Dev (dc='c'); the userspace
-    // virtio-input path is separate (ARCH §17.1). The UART SPI is reserved
-    // against userspace SYS_IRQ_CREATE claim in irqfwd_init (above). Spawned
+    // virtio-input path is separate (ARCH §17.1). console_line_init
+    // reserves the console's line against a claim by SYS_IRQ_CREATE. Spawned
     // after sched_init + kproc + bootcpu_idle so the kthread can block + be
     // scheduled; RX bytes arriving before it runs simply sit in the ring.
-    uart_rx_init();
-    if (!gic_attach(UART_INTID_PL011, uart_irq_handler, NULL))
-        extinction("boot_main: gic_attach(uart) failed");
-    if (!gic_enable_irq(UART_INTID_PL011))
-        extinction("boot_main: gic_enable_irq(uart) failed");
+    const u32 cons_line = console_line_init();
     // #75 / P1-F: only now can the TX ring rely on an interrupt to drain it, so
     // this is where the buffered path arms. Every print before this point took
     // the direct bounded uart_putc; the ring is empty at arm time, so the
-    // transition cannot reorder output.
-    cons_tx_arm();
+    // transition cannot reorder output. A console without an interrupt stays on the direct
+    // path for good; where there is no console the ring goes to memory at once.
+    if (cons_line || !uart_present()) cons_tx_arm();
     {
         struct Thread *console_mgr = thread_create(kproc(), console_mgr_main);
         if (!console_mgr) extinction("boot_main: console_mgr alloc failed");
@@ -867,9 +866,14 @@ void boot_main(void) {
         if (!retirer) extinction("boot_main: private Loom retirer alloc failed");
         ready(retirer);
     }
-    uart_puts("  cons:  UART RX live (INTID ");
-    uart_putdec((u64)UART_INTID_PL011);
-    uart_puts("); console_mgr kthread up\n");
+    if (cons_line) {
+        uart_puts("  cons:  UART RX live (INTID ");
+        uart_putdec((u64)cons_line);
+        uart_puts("); console_mgr kthread up\n");
+    } else {
+        uart_puts(uart_present() ? "  cons:  no input: the console has no interrupt that we can take\n"
+                                 : "  cons:  no input: there is no console\n");
+    }
 
     uart_puts("  sched:   bands=3 (INTERACTIVE/NORMAL/IDLE) runnable=");
     uart_putdec((u64)sched_runnable_count());

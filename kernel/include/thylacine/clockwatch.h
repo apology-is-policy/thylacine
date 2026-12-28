@@ -16,6 +16,8 @@ void clockwatch_start(void);
 // One turn of the thread, for a test that runs before there is one: sets the alarm, sleeps
 // for it or its deadline a second later, looks. True when the alarm ended the sleep.
 bool clockwatch_turn(u32 seconds);
+// Whether the chip's interrupt is handled here, as of now; answers what it was.
+bool clockwatch_alarm_ours_for_test(bool ours);
 #endif // KERNEL_TESTS
 
 #endif // THYLACINE_CLOCKWATCH_H

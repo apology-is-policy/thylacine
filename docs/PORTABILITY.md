@@ -657,9 +657,8 @@ stir source, not the gate. As-built:
   tries -- the kernel extincts right there, before the in-kernel test suite
   and before init, with a message naming the two sources that gave nothing
   (RNDR, a virtio-mmio virtio-rng); supplying either is the remedy, and the
-  line above it says why the pull failed. A bare-metal RPi 400 (Cortex-A72,
-  no virtio) therefore refuses userspace until W4 lands its BCM2711 HW RNG
-  driver (section 7). So every process starts on a seeded pool, and because
+  line above it says why the pull failed. On a Raspberry Pi 4 or CM4 (Cortex-A72,
+  no virtio) the source is the BCM2711's generator, next bullet. So every process starts on a seeded pool, and because
   `g_rng_seeded` is monotonic, `kern_random_bytes` cannot refuse a caller for
   want of a seed once userspace exists. exec checks anyway, so the contract is
   local: `exec_build_init_stack` draws the frame's 16 AT_RANDOM bytes (musl's
@@ -677,6 +676,11 @@ stir source, not the gate. As-built:
   entropy the guest can trust), blocking exec until seeded (a sourceless
   machine would hang without a word), failing exec alone (init could not
   start and nothing would say why).
+- **The BCM2711's generator** (`arch/arm64/rng200.c`, 2026-12-28): started at the
+  Dev's init when it is off, read by the same reseeds as the virtio-rng. A pull is
+  all its words or none; a failure bit or a repeated word refuses it and starts the
+  generator anew; every wait is bounded. `tools/test-rng200.py` drives it against a
+  made-up device; QEMU 11.2 has a model of it. It has not run on a board yet.
 - **The kernel virtio-rng driver** (`random_virtio_pull`): the first kernel
   consumer of the P4-F virtio substrate to do a real virtqueue transfer (find
   device-id RNG, negotiate features=0, create queue 0, DRIVER_OK, submit one

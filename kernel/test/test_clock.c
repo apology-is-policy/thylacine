@@ -47,12 +47,12 @@ void test_clock_realtime_anchored(void) {
     TEST_ASSERT(real >= mono,
         "CLOCK_REALTIME < CLOCK_MONOTONIC (wall-clock offset underflow?)");
 
-    // QEMU virt (the test target) ALWAYS has a PL031 RTC, so the boot read +
-    // anchor must have produced a plausible wall clock. A 0 epoch here would be a
-    // real RTC-read regression -- NOT the fail-soft path (that is for RTC-less
-    // bare metal, where this test target never runs). Window [~2017, ~2096] in
-    // seconds: loose enough to never falsely fail on a real host clock, tight
-    // enough to catch a 0/garbage epoch (1970 + uptime is << 1.5e9 s).
+    // With a clock chip the boot read + anchor must have produced a plausible wall
+    // clock: a 0 epoch is then an RTC-read regression, not the fail-soft path. The
+    // window, [~2017, ~2096] in seconds, is loose enough to never falsely fail on a
+    // real host clock and tight enough to catch a 0/garbage epoch (1970 + uptime is
+    // << 1.5e9 s).
+    if (!test_board_has(rtc_present(), "a clock chip")) return;
     u64 real_sec = real / 1000000000ull;
     TEST_ASSERT(real_sec > 1500000000ull,
         "CLOCK_REALTIME is not a plausible wall clock (RTC read returned 0?)");
@@ -160,7 +160,8 @@ void test_clock_settime_reanchors(void) {
 
     // Restore the original wall clock (preserve the offset, do not freeze it).
     timer_reset_wallclock_anchor_ns(real0 + (timer_now_ns() - mono0));
-    TEST_ASSERT(timer_realtime_ns() >= timer_now_ns(),
+    u64 m3 = timer_now_ns();                // first: without a clock chip the two are one clock
+    TEST_ASSERT(timer_realtime_ns() >= m3,
         "restored CLOCK_REALTIME underflowed below MONOTONIC");
 }
 
@@ -326,7 +327,7 @@ void test_clock_nanosleep_caught_note(void) {
                 "with the time left");
 }
 
-// The wall clock's offset when the step test began; each leg restores it.
+// The wall clock's offset while the step test runs; each leg restores it.
 static u64 g_cnw_off0;
 static u64 g_cnw_old_dl;
 
@@ -360,6 +361,9 @@ static void cnw_release(void *arg) {
 // instant's new place. A relative sleep never consults the wall clock, so a step
 // leaves it alone. Native Procs: the note the fixture posts is ridden out.
 void test_clock_nanosleep_wall_step(void) {
+    // Without a clock chip the wall clock begins at 1970, and has no 60 s to step back.
+    const u64 found = timer_wallclock_offset_ns_now();
+    if (!rtc_present()) timer_reset_wallclock_anchor_ns(2000000000ull * CNS_SEC);
     g_cnw_off0 = timer_wallclock_offset_ns_now();
 
     // The instant is 1.5 s ahead, inside the fixture's 2 s release wait, so a
@@ -385,6 +389,7 @@ void test_clock_nanosleep_wall_step(void) {
     struct test_caught_leg rel = test_caught_run(rp, cns_sleep, cnw_step_forward, NULL,
                                                  NULL, false);
     u64 rel_ns = timer_now_ns() - t0;
+    g_cnw_off0 = found;
     cnw_restore();
     test_caught_proc_free(rp, &rel);
 
@@ -416,27 +421,22 @@ static bool near_ns(u64 got, u64 want, u64 by) {
 
 // A machine may have no clock chip, or one whose interrupt its tree does not name.
 static bool have_chip(void) {
-    return test_requires(rtc_present(), "thylacine.rtc", 0, false, "the device tree names no clock chip");
+    return test_board_has(rtc_present(), "a clock chip");
 }
 static bool have_chip_irq(u32 *intid, bool *level) {
-    return have_chip() && test_requires(dtb_get_compat_spi("arm,pl031", intid, level),
-                                        "thylacine.rtc-irq", 0, false, "the clock chip has no interrupt");
+    return have_chip() && test_board_has(rtc_alarm_line(intid, level), "a clock chip with an interrupt");
 }
 
 // What the chip's whole seconds, and the time between two reads, can make of a step.
 #define CHIP_NEAR_NS (1500 * CNS_MS)
 
 // The device tree names the chip's interrupt, and nobody can take it from the kernel. The
-// same question about the UART gives the number that the kernel has for it, and one about
-// the CPU's timers, which are no SPIs, gives none.
+// CPU's timers have no shared line, so the same question gives none for them.
 void test_clock_chip_interrupt(void) {
-    u32 intid = 0;
+    u32 timers = 0, intid = 7;
     bool level = false;
-    TEST_ASSERT(dtb_get_compat_spi("arm,pl011", &intid, &level), "the UART has an interrupt");
-    TEST_EXPECT_EQ(intid, (u32)UART_INTID_PL011, "and it is the one the kernel uses");
-    intid = 7;
-    TEST_ASSERT(!dtb_get_compat_spi("arm,armv8-timer", &intid, &level), "a PPI is no answer");
-    TEST_ASSERT(!dtb_get_compat_spi("arm,no-such-chip", &intid, &level), "nor is nothing");
+    TEST_ASSERT(dtb_first_enabled("arm,armv8-timer", &timers), "premise: the tree has the CPU's timers");
+    TEST_ASSERT(!dtb_node_spi(timers, gic_node(), &intid, &level), "a PPI is no answer");
     TEST_EXPECT_EQ(intid, 7u, "and what is refused writes nothing");
     if (!have_chip_irq(&intid, &level)) return;
     TEST_ASSERT(level, "a level, as the chip's line is");
@@ -636,6 +636,29 @@ void test_clock_alarm_rings_the_look(void) {
     TEST_ASSERT(near_ns(off2, off0, CHIP_NEAR_NS), "and the look is the same");
     TEST_ASSERT(three, "the next alarm rings");
     TEST_ASSERT(near_ns(off3, off0 + 1000 * CNS_SEC, CHIP_NEAR_NS), "and has the next jump");
+}
+
+// A chip whose interrupt somebody else has, or nobody: the deadline alone ends the sleep, and
+// the chip's alarm is not set, for its line would be raised and never lowered.
+void test_clock_polling_leaves_the_alarm_alone(void) {
+    if (!have_chip()) return;
+    const u64 off0 = timer_wallclock_offset_ns_now();
+    const struct rtc_alarm before = rtc_alarm_for_test(), off = { .at = 1, .on = 0 };
+    const bool ours = clockwatch_alarm_ours_for_test(false);
+    rtc_alarm_put_for_test(off);
+    rtc_skew_for_test(1000);
+    const bool rang = clockwatch_turn(0);
+    const u64 off1 = timer_wallclock_offset_ns_now();
+    const struct rtc_alarm after = rtc_alarm_for_test();
+    rtc_skew_for_test(0);
+    rtc_alarm_put_for_test(before);
+    clockwatch_alarm_ours_for_test(ours);
+    timer_reset_wallclock_anchor_ns(timer_now_ns() + off0);
+
+    TEST_ASSERT(!rang, "the deadline ends the sleep");
+    TEST_ASSERT(near_ns(off1, off0 + 1000 * CNS_SEC, CHIP_NEAR_NS), "and the look is the same");
+    TEST_EXPECT_EQ(after.on, 0u, "the chip's interrupt is let out");
+    TEST_EXPECT_EQ(after.at, 1u, "the chip's alarm is set");
 }
 
 // The runner's: the wall clock's offset as the suite found it, and after every test the
