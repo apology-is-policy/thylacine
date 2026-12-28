@@ -1,0 +1,82 @@
+{
+"ag_never_armed": [
+"kernel/dev9p.c",
+[
+[
+"        if (begins) wb_ager_arm();\n",
+""
+]
+],
+"p9_closer.an_old_run_lands"
+],
+"ag_newest_byte": [
+"kernel/dev9p.c",
+[
+[
+"        if (begins) {\n            p->wb_off   = offset;\n            p->wb_since = timer_now_ns();\n        }\n",
+"        if (begins) p->wb_off = offset;\n        p->wb_since = timer_now_ns();\n"
+]
+],
+"p9_closer.an_old_run_lands"
+],
+"ag_too_early": [
+"kernel/dev9p.c",
+[
+[
+"                bool old = any && at <= now;\n",
+"                bool old = any && at <= now + 1000u;\n"
+]
+],
+"p9_closer.an_old_run_lands"
+],
+"ag_never_old": [
+"kernel/dev9p.c",
+[
+[
+"                bool old = any && at <= now;\n",
+"                bool old = any && at < now;\n"
+]
+],
+"p9_closer.an_old_run_lands"
+],
+"ag_queued_twice": [
+"kernel/dev9p.c",
+[
+[
+"                if (old) h->wb_aging = true;\n",
+""
+]
+],
+"p9_closer.an_old_run_is_queued_once"
+],
+"ag_marked_for_ever": [
+"kernel/dev9p.c",
+[
+[
+"    p->wb_aging = false;\n    if (!gone) p->wb_since",
+"    if (!gone) p->wb_since"
+]
+],
+"p9_closer.an_old_run_lands"
+],
+"ag_no_new_second": [
+"kernel/dev9p.c",
+[
+[
+"    if (!gone) p->wb_since = timer_now_ns();  // one that stands still is tried again, a second on\n",
+""
+]
+],
+"p9_closer.*"
+],
+"ag_holder_leaks": [
+"kernel/dev9p.c",
+[
+[
+"                spoor_clunk(due[k]);   // may be",
+"                // may be"
+]
+],
+"p9_closer.an_old_run_lands"
+]
+}

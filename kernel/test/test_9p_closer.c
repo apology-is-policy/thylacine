@@ -661,6 +661,110 @@ void test_p9_closer_dying_lock_release_flushes_shared_run(void) {
     TEST_EXPECT_EQ((u64)(s64)crc, 0ull, "the shared file's close later loses nothing");
 }
 
+// A held run is flushed a second after its first byte, though nobody closes, syncs or
+// looks at the file (LARDER-DESIGN 12.7), and the open goes on holding what comes later.
+void test_p9_closer_an_old_run_lands(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct p9_closer_stats base = closer_now();
+    struct wbc w = {0};
+    bool opened = wbc_open(&w);
+    u64  since = 0, since1 = 0, since2 = 1, since3 = 0, early = 0, next = 1;
+    bool armed = false, armed1 = true, armed3 = false;
+    u32  w_early = 1, w_later = 1;
+    long more = 0, later = 0;
+    struct srv_rec rec = {0};
+    if (opened) {
+        u8 tail[16] = {0};
+        armed   = dev9p_wb_ager_armed_for_test();
+        since   = dev9p_wb_since_for_test(w.f);
+        early   = dev9p_wb_sweep_for_test(since + DEV9P_WB_AGE_NS - 1);
+        w_early = __atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE);
+        more    = dev9p.write(w.f, tail, sizeof(tail), WBC_LEN);
+        since1  = dev9p_wb_since_for_test(w.f);
+        armed1  = dev9p_wb_ager_armed_for_test();
+        next    = dev9p_wb_sweep_for_test(since + DEV9P_WB_AGE_NS);
+        TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE) != 0);
+        TEST_YIELD_UNTIL_SOFT(closer_quiet());
+        rec_take(&rec);
+        since2  = dev9p_wb_since_for_test(w.f);
+        later   = dev9p.write(w.f, tail, sizeof(tail), WBC_LEN + sizeof(tail));
+        w_later = __atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE);
+        since3  = dev9p_wb_since_for_test(w.f);
+        armed3  = dev9p_wb_ager_armed_for_test();
+        (void)dev9p_wb_sweep_for_test(since3 + DEV9P_WB_AGE_NS);
+        TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE) != 1);
+        TEST_YIELD_UNTIL_SOFT(closer_quiet());
+    }
+    struct p9_closer_stats st = closer_now();
+    u32 w_end = __atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE);
+    int crc = w.f ? wbc_fd_close(w.f) : 0;
+    TEST_YIELD_UNTIL_SOFT(srv_clunked(&g_rec_a, w.fid));
+    bool clunked = srv_clunked(&g_rec_a, w.fid);
+    u32 w_close = __atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE);
+    wbc_end(&w);
+    TEST_YIELD_UNTIL_SOFT(closer_quiet());
+
+    TEST_ASSERT(opened, "a staged file on a closer session");
+    TEST_ASSERT(since != 0, "the run says when it began");
+    TEST_ASSERT(armed, "and has armed the ager");
+    TEST_EXPECT_EQ(early, since + DEV9P_WB_AGE_NS, "a look before its time says when to look again");
+    TEST_EXPECT_EQ((u64)w_early, 0ull, "and sends nothing");
+    TEST_EXPECT_EQ((u64)more, 16ull, "an append to it is held");
+    TEST_EXPECT_EQ(since1, since, "and makes it no younger");
+    TEST_ASSERT(!armed1, "nor arms the ager again");
+    TEST_EXPECT_EQ(next, 0ull, "a look at its time leaves nothing to come back for");
+    TEST_EXPECT_EQ((u64)rec.nwrite, 1ull, "one Twrite");
+    TEST_EXPECT_EQ((u64)rec.write_len, (u64)WBC_LEN + 16ull, "with all of the run");
+    TEST_EXPECT_EQ((u64)rec.write_off, 0ull, "from its start");
+    TEST_EXPECT_EQ(st.jobs, base.jobs + 2, "each run sent by a closer's job");
+    TEST_EXPECT_EQ(since2, 0ull, "nothing is held behind it");
+    TEST_EXPECT_EQ((u64)later, 16ull, "the open writes on");
+    TEST_EXPECT_EQ((u64)w_later, 1ull, "and holds that");
+    TEST_ASSERT(since3 != 0 && armed3, "a run of its own, with an age of its own");
+    TEST_EXPECT_EQ((u64)w_end, 2ull, "which lands in its turn");
+    TEST_EXPECT_EQ((s64)crc, 0ll, "the close loses nothing");
+    TEST_EXPECT_EQ((u64)w_close, 2ull, "and has nothing left to send");
+    TEST_ASSERT(clunked, "but the fid's Tclunk: the ager kept no hold on the open");
+}
+
+// A server that does not answer holds its own closer: the ager queues one flush and does
+// not wait, nor queue another while that one stands.
+void test_p9_closer_an_old_run_is_queued_once(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct p9_closer_stats base = closer_now();
+    struct wbc w = {0};
+    bool opened = wbc_open(&w);
+    u64  n1 = 1, n2 = 1;
+    u64  pend1 = 0, pend2 = 0;
+    u32  w0 = 1;
+    if (opened) {
+        u64 at  = dev9p_wb_since_for_test(w.f) + DEV9P_WB_AGE_NS;
+        closer_stall(w.a->client);
+        n1    = dev9p_wb_sweep_for_test(at);
+        pend1 = closer_now().pending;
+        n2    = dev9p_wb_sweep_for_test(at + DEV9P_WB_AGE_NS);
+        pend2 = closer_now().pending;
+        w0    = __atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE);
+        wbc_unstall(&w);
+        TEST_YIELD_UNTIL_SOFT(closer_quiet());
+    }
+    struct p9_closer_stats st = closer_now();
+    u32 w1  = __atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE);
+    int crc = w.f ? wbc_fd_close(w.f) : 0;
+    wbc_end(&w);
+    TEST_YIELD_UNTIL_SOFT(closer_quiet());
+
+    TEST_ASSERT(opened, "a staged file on a closer session");
+    TEST_EXPECT_EQ(n1, 0ull, "the ager has handed the run on");
+    TEST_EXPECT_EQ(pend1, base.pending + 1, "one flush is queued");
+    TEST_EXPECT_EQ(n2, 0ull, "a second later it has nothing to do");
+    TEST_EXPECT_EQ(pend2, pend1, "and queues no other");
+    TEST_EXPECT_EQ((u64)w0, 0ull, "with nothing at the server yet");
+    TEST_EXPECT_EQ((u64)w1, 1ull, "which gets the run when it takes requests again");
+    TEST_EXPECT_EQ(st.jobs, base.jobs + 1, "from one job");
+    TEST_EXPECT_EQ((s64)crc, 0ll, "and the close has nothing left to send");
+}
+
 // A plain exit close waits for its server (I-38: the parent's wait returns after
 // the flush). A kill that finds the Proc terminating forces it (part B): the
 // close returns without the server, and the closer writes the run once the

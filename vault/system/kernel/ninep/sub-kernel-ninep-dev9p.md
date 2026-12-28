@@ -9,7 +9,7 @@ code:
   - kernel/test/test_dev9p.c
 audit: hard
 guarded-by: [inv-i38]
-validated-by: [spec-fs-cache, gate-smp]
+validated-by: [spec-fs-cache, spec-wb-ager, gate-smp]
 locks: [lock-dev9p-wb-priv, lock-dev9p-wb-reg]
 hazards: [haz-shared-stream-desync]
 abis: []
@@ -798,6 +798,19 @@ boundary page extends only an OWN page ending exactly at the run start:
 nothing on the client changes the file while its holder's run is frozen (a
 changing leg waits the flush out, or pinned the file before the open became
 the holder), and the guard catches what gets past.
+
+**A held run has an age** (LARDER-DESIGN 12.7, vote 45, 2026-12-28). `wb_since` is when its first
+byte was staged, and one kernel thread, the ager (`dev9p_wb_ager_main`), has it flushed
+`DEV9P_WB_AGE_NS` (1 s) later, though nobody closes, syncs or looks at the file. With Stratum's own
+5 s, what a program has written is on the disk about 6 s later. The ager sleeps without an end while
+nothing is held. `wb_ager_arm` wakes it, called behind the unlock that made a run visible; the ager
+clears `g_wb_armed` before `wb_sweep` walks the holders' registry, so of a run and a look one sees the
+other (`specs/wb_ager.tla`, `NoneForgotten`). It never waits for a server: a run that is due goes to
+its session's closer as the job that a lock's release uses (`dev9p_lock_flush_queue`, without the
+release), with a reference on the holder's Spoor, and `wb_aging` keeps a second one from being queued
+while that stands. A job that finds its run still standing afterwards gives it a new second. A refusal
+latches on the holder and in the client's record as every flush's does. Tests:
+`p9_closer.an_old_run_lands`, `.an_old_run_is_queued_once`; `ls-power-cut` in a guest.
 
 ### The file's holder (LARDER-DESIGN 12.6, vote M23, 2026-11-15)
 
