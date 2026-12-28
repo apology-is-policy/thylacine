@@ -21,9 +21,14 @@ files over 9P, as Plan 9's `sd(3)` does and as docs/MENAGERIE.md section 6 has i
 
 A stratumd is given one of these files, open, when it is born. It reads and writes it with `pread`, `pwrite` and `fsync`. For that Stratum needs no new
 client: its file backend (`src/block/posix.c`) does this already, for images on Linux and on the Mac, and it can take a file that somebody else has opened
-(`claimed_fd`). It is left out of our build because our C library had no positioned I/O when it was written. It has now.
+(`claimed_fd`). It is left out of our build because our C library had no positioned I/O when it was written. It has now. What has to change there: the
+backend is chosen for a file that was open at birth and never falls back to a path; a descriptor that is no regular file, has another size than
+the partition, the wrong access mode or `O_APPEND` is refused before anything is read; and `fcntl`, `fstat`, short transfers, EINTR and the last sector beyond 4 GiB are tried on Thylacine.
 
 So there is **no new protocol between the two**. What crosses is 9P2000.L as every file server here speaks it: Tread, Twrite, Tfsync, Tgetattr.
+
+**The kernel must not cache these files.** It begins to when a server answers one Twalkgetattr, on any mount (`dev9p.c`, the `cacheable` latch), and then it would read on from its
+memory after the card is gone. So the server answers that extension ENOSYS, as netd does. A test reads a sector, ends the server, and reads the same sector again: it has to fail.
 
 What was looked at instead:
 
@@ -39,13 +44,17 @@ It costs two more switches for each request. Section 8 says how that is measured
 ## 3. Who may open what
 
 - joey connects to the server once, before the root is there, opens the two files and hands each of them to its stratumd at birth (I-4). Then it drops
-  the connection's root. After its first client the server takes no other, so no name of it leads anywhere for the rest of the system.
+  the connection's root, the connection, and its own two handles; each stratumd is born with one file and not with the other's. The server asks the kernel who its client is and takes
+  only the first program (pid 1), once, so no name of it leads anywhere for the rest of the system.
+- joey looks at both before it starts either: the two words, the table, the ramfs's version. The system's stratumd starts first, and the pool's when the system disk has been
+  compared. Today it is the other way round, and a pool may be written (it notes who has it open) beside a system disk that is refused. A test with an old system disk and a good pool wants not one Twrite.
 - The system's file is opened for reading alone. The kernel refuses a write through that handle, whatever the stratumd that has it does (I-6). `--read-only`
-  stays as well, but nothing rests on it.
+  stays as well, but nothing rests on it. The server refuses writes to that partition too, and on both files every change of size, every creation and every truncation.
 - A stratumd on a board gets no `CAP_HW_CREATE` and names no device. That is less than it has on QEMU today.
 - The server lists the partitions that have one of our types in the card's partition table. The firmware's partition is not among them, so nothing here can
   write what the board starts from. Updating it is a design of its own.
-- The server can spoil the card, for it drives it. It cannot read what is on it: the pool is encrypted, and each block's hash is checked by Stratum (I-14).
+- The server is trusted. It sees the whole card, the firmware's partition with it, and as long as the pool's key lies in the boot files there, it could read the pool. What it cannot do is change
+  a block of a pool without Stratum noticing (I-14). A key that does not lie beside its pool is INSTALLER section 7's matter.
 
 Each file begins at its partition's first byte and ends at its last. An offset or a length that leaves it is refused before a command goes to the card, with the
 sums done so that they cannot wrap. A partition table whose entries overlap, or leave the card, is refused as a whole.
@@ -56,8 +65,21 @@ Whoever makes the machine says so on the kernel's command line, as today:
 
     thylacine.system-disk=card/2 thylacine.pool-disk=card/3
 
-A plain number goes on to mean a virtio slot. joey compares the system disk's version with the ramfs's, as it does now. There is no guessing: two words
-that name one file, a file that is not there, or a system disk without a pool end the start with a sentence.
+A plain number goes on to mean a virtio slot. There is no guessing: one word without the other, one of each kind, the two swapped, two words that name one file, or a file that is not there
+end the start with a sentence. So does a pool without a system disk: the older arrangement, everything in the pool, is not looked for on a card.
+
+The table has one form, agreed with Astra for the test images:
+
+| Entry | What | Type | |
+|---|---|---|---|
+| 1 | the firmware's files, FAT32 with LBA | 0x0c | checked, not served |
+| 2 | system | 0x39 | served, never written |
+| 3 | personal | 0x39 | served |
+| 4 | empty | all 16 bytes zero | |
+
+In this order on the card too, without overlap, all within the card. Anything else is refused as a whole. The place says which is which. **What is in the partitions has to say it as well**, and today it
+does not: a developer's image puts the same version text on both, and both pools are made from one seed, so they have the same identity. Swapping both disks and both keys goes unnoticed. The two get
+identities of their own when they are made, and joey compares each with what the ramfs says for that place.
 
 ## 5. When a write is on the card
 
@@ -67,15 +89,18 @@ that name one file, a file that is not there, or a system disk without a pool en
   status and answers with that. If a card is ever found with its cache on, Tfsync flushes it, and if it cannot, the server refuses to serve for writing. A flush
   that did nothing is never called a success.
 - What the card really does with its promise cannot be seen from here. Some cards lie. That wants power cuts on a card that may be lost (section 8).
-- Writes are not ordered between two flushes, and Stratum does not count on it.
+- Writes are not ordered between two flushes, and Stratum does not count on it. A flush speaks for every write that was answered before it was asked for; the server does one thing after the other,
+  so there is no other kind.
+- **A write that failed is not forgotten.** From then on Tfsync on that file fails until the machine starts anew. A later flush that succeeds must not cover a write that was lost.
 - Stratum writes lengths that are no multiple of 512 bytes, for an extent has its tag at the end. The server reads the last sector, puts the new bytes in and writes it
-  back. It has one queue, so nobody comes in between. `bdev_thylacine.c` does the same today, and it once was a bug there: the rest of the sector was zeroed.
+  back, and the first one as well where a request begins inside it: 9P cuts long requests where it likes. It has one queue, so nobody comes in between. `bdev_thylacine.c` does the same today, and it once was a bug there: the rest of the sector was zeroed.
 
 ## 6. What goes wrong
 
 - **A command fails.** The controller is reset, the card is asked where it stands, and a read is tried again up to three times. A write is tried again
   only when the card says it took none or some of the blocks and is ready, for writing the same blocks twice does no harm. After that the request is answered with
   EIO. Every wait has an end.
+- **A request is called off** (Tflush, because its thread was killed). What has gone to the card is finished first. The answer to the Tflush comes after that, so the tag is not used again before.
 - **The card is taken out, or stops answering.** From then on every request gets EIO, for good. A card that is put in later is not taken for the old one,
   even in the same slot. On the uConsole the slot hangs on a supply that cannot be switched, so there is no last resort by cutting its power either.
 - **The server dies.** Both files are dead and so are both pools. It is not started again behind their backs: the Warden names it in the log, the machine says what
