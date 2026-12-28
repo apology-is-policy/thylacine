@@ -992,6 +992,22 @@ const SCROLL_LINES_MAX: usize = 1024;
 struct ScrollLine {
     end: u64,
     added: u32,
+    at: LineAt,
+}
+
+/// One line of the history: its block, the item there, and the row in an item
+/// of more (a table, a pre; `usize::MAX` for a plain line). It is that line's
+/// for as long as the block is there and `forget` has not emptied it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct LineAt {
+    pub block: u64,
+    pub item: usize,
+    pub row: usize,
+}
+
+impl LineAt {
+    /// A line that is gone: no block has this id.
+    pub const GONE: LineAt = LineAt { block: u64::MAX, item: 0, row: 0 };
 }
 
 /// Where the text of a row a scroll-off took lies now (`scrolled_row`).
@@ -1877,7 +1893,7 @@ impl Transcript {
         // The held half ends here: no later row joins a line it began.
         if !self.scroll_pending.is_empty() {
             self.scroll_pending.clear();
-            self.note_scroll_line(0);
+            self.note_scroll_line(0, LineAt::GONE);
         }
         // A byte-fed zone gathers an open pre's lines and an open table's
         // finished rows itself: they are history. The row still being written
@@ -2469,9 +2485,10 @@ impl Transcript {
     }
 
     /// Record a logical line a scroll-off finalized: its rows end at the
-    /// present `rows_scrolled`, and it added `added` flat rows.
-    fn note_scroll_line(&mut self, added: usize) {
+    /// present `rows_scrolled`, it added `added` flat rows, and it is at `at`.
+    fn note_scroll_line(&mut self, added: usize, at: LineAt) {
         self.scroll_lines.push_back(ScrollLine {
+            at,
             end: self.rows_scrolled,
             added: u32::try_from(added).unwrap_or(u32::MAX),
         });
@@ -2481,6 +2498,18 @@ impl Transcript {
                 self.scroll_base = old.end;
             }
         }
+    }
+
+    /// The history line that the row numbered `a` (`rows_left`'s numbering:
+    /// the grid's first row has the number `rows_left()`) is part of now.
+    /// None while it has not come, or is held as half of a line. A row older
+    /// than the lines remembered is taken for the oldest of them.
+    pub fn landed(&self, a: u64) -> Option<LineAt> {
+        if a >= self.scroll_end {
+            return None;
+        }
+        let i = if a < self.scroll_base { 0 } else { self.scroll_lines.partition_point(|l| l.end <= a) };
+        self.scroll_lines.get(i).map(|l| l.at)
     }
 
     /// Where the text of the scrolled row numbered `a` (in `rows_scrolled`'s
@@ -2587,7 +2616,7 @@ impl Transcript {
         // line, a table row). What it added is the tail's growth.
         let before = self.open.items.len();
         let tail = self.open.items.last().map_or(0, Item::flat_rows);
-        let _ = place_tagged_line(
+        let (item, row) = place_tagged_line(
             &mut self.open.items,
             cells,
             &raw,
@@ -2598,11 +2627,12 @@ impl Transcript {
             spans,
             &mut last_rule,
         );
+        let landed = LineAt { block: self.open.id, item, row };
         let grown = self.open.items[before.saturating_sub(1)..]
             .iter()
             .map(Item::flat_rows)
             .sum::<usize>();
-        self.note_scroll_line(grown - if before > 0 { tail } else { 0 });
+        self.note_scroll_line(grown - if before > 0 { tail } else { 0 }, landed);
         self.last_rule_serial = last_rule;
         self.enforce_block_cap();
     }
@@ -4515,6 +4545,34 @@ mod tests {
         let rows = alloc::vec![wrow("dev"), wrow("dl-symlink")];
         t.push_scrolled_rows(&rows, &[false, false], &SpanMap::new());
         assert_eq!(t.open_block().items.len(), 2, "two rows -> two Lines");
+    }
+
+    #[test]
+    fn a_row_that_left_the_grid_names_the_line_it_is_part_of() {
+        let mut t = Transcript::with_caps(daylight(), 1000, 1 << 20, 10_000);
+        t.set_cells_mode(true);
+        let spans = SpanMap::new();
+        assert_eq!(t.landed(0), None, "nothing has come");
+        t.push_scrolled_rows(&[wrow("a"), wrow("b1"), wrow("b2"), wrow("c1")], &[false, true, false, true], &spans);
+        let open = t.open_block().id;
+        let at = |block, item| Some(LineAt { block, item, row: usize::MAX });
+        assert_eq!([t.landed(0), t.landed(1), t.landed(2)], [at(open, 0), at(open, 1), at(open, 1)]);
+        assert_eq!((t.landed(3), t.landed(4)), (None, None), "one is half of a line, one has not come");
+        // The block keeps its id when a zone ends it, and its lines their place.
+        t.feed_frame(b"\x1b]1936;v1;zone;k=output\x1b\\", 0);
+        t.push_scrolled_rows(&[wrow("c2"), wrow("d")], &[false, false], &spans);
+        let next = t.open_block().id;
+        assert_ne!(next, open, "premise: another block");
+        assert_eq!([t.landed(1), t.landed(3), t.landed(4), t.landed(5)], [at(open, 1), at(next, 0), at(next, 0), at(next, 1)]);
+        // Half of a line that is forgotten is in no block.
+        t.push_scrolled_rows(&[wrow("e1")], &[true], &spans);
+        t.forget(&BTreeSet::new());
+        assert_eq!(t.landed(6), Some(LineAt::GONE));
+        // Older than what is remembered: the oldest line that is.
+        for _ in 0..SCROLL_LINES_MAX + 5 {
+            t.push_scrolled_rows(&[wrow("x")], &[false], &spans);
+        }
+        assert_eq!(t.landed(0), at(next, 5));
     }
 
     #[test]

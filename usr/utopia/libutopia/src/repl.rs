@@ -117,6 +117,8 @@ pub struct Repl {
     /// The session shell has asked for the terminal's width (`probe_winsize`): it is
     /// read again after each command. A bare Repl never looks.
     follows_width: bool,
+    /// Whether the output is a terminal's: a prompt in a file or a pipe erases nothing.
+    on_terminal: bool,
     /// The paste key was pressed in the edit in progress. The binary owns the ring.
     paste_wanted: bool,
     /// Moves when an edit ends (accept, cancel, an interrupt). A paste asked for in
@@ -181,6 +183,7 @@ impl Repl {
             editor: LineEditor::new(),
             prompt_cycles: 0,
             follows_width: false,
+            on_terminal: true,
             paste_wanted: false,
             edit: 0,
             bin_commands: Vec::new(),
@@ -824,6 +827,7 @@ impl Repl {
         // (emit_prompt via EditorAction::Redraw / Cancel) stay INSIDE the
         // open zone -- only this entry point and the accept arm's tail open
         // one, so line editing never spawns zones per keystroke.
+        self.fresh_row(out);
         self.zone_open(out, beacon::sink::Zone::Prompt);
         self.cwd_report(out);
         self.prog_report(out);
@@ -832,6 +836,41 @@ impl Repl {
         let p = self.prompt();
         let _ = out.write_all(self.editor.render(&p).as_bytes());
         let _ = out.flush();
+    }
+
+    pub fn set_on_terminal(&mut self, on: bool) {
+        self.on_terminal = on;
+    }
+
+    /// The prompt erases the row it begins on, and with it the last line of a
+    /// command that ended without a line break. So it begins on a row of its
+    /// own. The shell does not see what its children write and cannot know the
+    /// column: a row's width of blanks and a `\r` end at the start of the next
+    /// row if the cursor was in the middle of one, and of the same row if not,
+    /// on a screen as wide as the shell takes it to be.
+    /// Without a known width nothing is written, nor for one that no screen has:
+    /// a width can be what a terminal answered. Nor to a file or a pipe, nor on
+    /// a console that draws zones: its screen is a transcript without a right
+    /// edge, which ends the line where the output's zone ends.
+    /// True when it was written. What follows has to erase from there, as the
+    /// prompt does: that is what tells a terminal that the line above has ended
+    /// and that the blanks behind it are no text.
+    fn fresh_row(&self, out: &mut dyn IoWrite) -> bool {
+        const WIDEST: usize = 4096;
+        if !self.on_terminal || (self.beacon_rich && self.env.job_control.is_none()) {
+            return false;
+        }
+        let Some(cols) = self.editor.cols().filter(|c| *c <= WIDEST) else {
+            return false;
+        };
+        // The colours a command left behind are not painted across the row, and
+        // margins that it switched off would stop the blanks at the edge.
+        let mut v: Vec<u8> = Vec::with_capacity(cols + 9);
+        v.extend_from_slice(b"\x1b[m\x1b[?7h");
+        v.resize(v.len() + cols, b' ');
+        v.push(b'\r');
+        let _ = out.write_all(&v);
+        true
     }
 
     /// DISPLAY-MODES.md section 3.4: learn the terminal width for the
@@ -1003,7 +1042,19 @@ impl Repl {
                     // (including ones that exited WHILE the just-run command
                     // was foreground-waiting), bash-style: `[N]+ Done` BEFORE
                     // the fresh prompt.
-                    self.reap_jobs();
+                    let report = self.reap_jobs_lines();
+                    if !report.is_empty() {
+                        if self.follows_width {
+                            self.learn_width();
+                        }
+                        if self.fresh_row(out) {
+                            let _ = out.write_all(b"\x1b[J");
+                        }
+                        let _ = out.flush();
+                    }
+                    for line in &report {
+                        self.env.emit_line(line);
+                    }
                     // U-7c: drain the shell's note queue + fire any `on note`
                     // handlers whose note arrived during the just-run command.
                     // LS-8c also delivers notes ASYNCHRONOUSLY while idle at the
@@ -1022,18 +1073,19 @@ impl Repl {
                     // the output zone (they are this cycle's aftermath). The
                     // `exit` early-return above leaves the zone open -- the
                     // renderer auto-closes at end-of-stream (12.1 rule 3).
-                    self.mark_exit(out, self.env.status() as i64);
-                    self.zone_close(out);
-                    self.zone_open(out, beacon::sink::Zone::Prompt);
-                    self.cwd_report(out);
-                    self.prog_report(out);
-                    self.set_line_running(false);
                     // The terminal can have been resized while the command ran. Its
                     // note went to the foreground group: to a job's own, or to this
                     // shell, whose drain above has dropped it.
                     if self.follows_width {
                         self.learn_width();
                     }
+                    self.fresh_row(out);
+                    self.mark_exit(out, self.env.status() as i64);
+                    self.zone_close(out);
+                    self.zone_open(out, beacon::sink::Zone::Prompt);
+                    self.cwd_report(out);
+                    self.prog_report(out);
+                    self.set_line_running(false);
                     self.emit_prompt(out);
                     // H-2 F10: one completed cycle -- the caller's cue to
                     // re-check the renderer tier before this fresh prompt
@@ -1335,6 +1387,8 @@ impl Repl {
         }
         // The leading `\r\n` + any notification moved the cursor to a fresh
         // line the editor did not see -> redraw the prompt as a fresh block.
+        // A handler can have left the last line of its output unfinished.
+        self.fresh_row(out);
         self.editor.reset_render_position();
         self.emit_prompt(out);
     }
@@ -1425,6 +1479,189 @@ mod tests {
         // u16 max fits; a value past u32 rejects rather than wrapping.
         assert_eq!(parse_winsize(b"winsize 65535 65535\n"), Some((65535, 65535)));
         assert_eq!(parse_winsize(b"winsize 99999999999 24\n"), None);
+    }
+
+    /// What a command wrote, and then the prompt after it, on a screen of
+    /// `cols`x4: the rows, the cursor's row, and which rows run into the next.
+    fn prompt_after(said: &[u8], cols: usize, width: Option<usize>) -> (Vec<String>, usize, Vec<bool>) {
+        let mut repl = Repl::new();
+        if let Some(w) = width {
+            repl.editor.set_cols(w);
+        }
+        let mut sink: Vec<u8> = Vec::new();
+        repl.fresh_row(&mut sink);
+        repl.emit_prompt(&mut sink);
+        let mut vt = vt::Vt::new(cols, 4);
+        vt.feed(said);
+        vt.feed(&sink);
+        let rows = (0..vt.rows)
+            .map(|r| {
+                let s: String = vt.cells[r * cols..(r + 1) * cols].iter().map(|c| c.ch).collect();
+                String::from(s.trim_end())
+            })
+            .collect();
+        (rows, vt.cy, vt.wrapped().to_vec())
+    }
+
+    #[test]
+    fn a_last_line_without_a_line_break_stays_above_the_prompt() {
+        let prompt = prompt_after(b"", 20, Some(20)).0[0].clone();
+        assert!(!prompt.is_empty() && prompt.len() < 20, "premise: a prompt of one row");
+        // (what the command wrote, the rows above the prompt)
+        let cases: [(&[u8], &[&str]); 8] = [
+            (b"", &[]),
+            (b"one\r\n", &["one"]),
+            (b"one", &["one"]),
+            (b"one\r\ntwo", &["one", "two"]),
+            (b"x", &["x"]),
+            (b"1234567890123456789", &["1234567890123456789"]),
+            // A row filled to its edge, and one that has gone round it.
+            (b"12345678901234567890", &["12345678901234567890"]),
+            (b"12345678901234567890ab", &["12345678901234567890", "ab"]),
+        ];
+        for (said, above) in cases {
+            let (rows, cy, wrapped) = prompt_after(said, 20, Some(20));
+            let mut want: Vec<String> = above.iter().map(|s| String::from(*s)).collect();
+            want.push(prompt.clone());
+            assert_eq!(&rows[..want.len()], &want[..], "after {:?}", String::from_utf8_lossy(said));
+            assert_eq!(cy, above.len(), "the cursor is on the prompt's row");
+            assert!(rows[want.len()..].iter().all(|r| r.is_empty()));
+            // The prompt is no part of the line above it.
+            assert!(above.is_empty() || !wrapped[above.len() - 1], "after {:?}", said);
+        }
+        // Margins that a program switched off and left so.
+        assert_eq!(prompt_after(b"one\x1b[?7l", 20, Some(20)).0[..2], [String::from("one"), prompt]);
+        // A row that went round its edge is still one line with its rest.
+        assert!(prompt_after(b"12345678901234567890ab", 20, Some(20)).2[0]);
+    }
+
+    #[test]
+    fn a_last_line_at_the_bottom_of_the_screen_scrolls_up_for_the_prompt() {
+        let (rows, cy, wrapped) = prompt_after(b"a\r\nb\r\nc\r\nlast", 20, Some(20));
+        assert_eq!(&rows[..3], ["b", "c", "last"]);
+        assert_eq!((cy, wrapped[2]), (3, false));
+        // One that ended with a line break leaves no empty row behind it.
+        let (rows, cy, _) = prompt_after(b"a\r\nb\r\nc\r\n", 20, Some(20));
+        assert_eq!(&rows[..3], ["a", "b", "c"]);
+        assert_eq!(cy, 3);
+    }
+
+    #[test]
+    fn colours_that_a_command_left_behind_do_not_fill_the_row() {
+        let mut repl = Repl::new();
+        repl.editor.set_cols(20);
+        let mut sink: Vec<u8> = Vec::new();
+        repl.fresh_row(&mut sink);
+        let mut vt = vt::Vt::new(20, 4);
+        let plain = vt.cells[19].bg;
+        vt.feed(b"\x1b[41mred");
+        assert_ne!(vt.cells[0].bg, plain, "premise: the command's own cells have it");
+        vt.feed(&sink);
+        assert!(vt.cells[3..].iter().all(|c| c.bg == plain));
+    }
+
+    #[test]
+    fn an_unknown_width_or_one_that_no_screen_has_writes_nothing() {
+        let mut sink: Vec<u8> = Vec::new();
+        let mut repl = Repl::new();
+        repl.fresh_row(&mut sink);
+        repl.editor.set_cols(4097);
+        repl.fresh_row(&mut sink);
+        repl.editor.set_cols(usize::MAX);
+        repl.fresh_row(&mut sink);
+        assert!(sink.is_empty());
+        repl.editor.set_cols(4096);
+        repl.fresh_row(&mut sink);
+        assert_eq!(sink.len(), 4096 + 9);
+    }
+
+    fn pts_session() -> crate::eval::env::JobControlState {
+        crate::eval::env::JobControlState { own_pgid: 7, found_pgid: None, pts_n: 0, poll_in_fd: None }
+    }
+
+    #[test]
+    fn only_a_screen_with_a_right_edge_gets_blanks() {
+        let blanks = |rich: bool, session: bool, terminal: bool| {
+            let mut repl = Repl::new();
+            repl.editor.set_cols(20);
+            repl.set_beacon_rich(rich);
+            repl.set_on_terminal(terminal);
+            repl.env.job_control = session.then(pts_session);
+            let mut sink: Vec<u8> = Vec::new();
+            repl.fresh_row(&mut sink);
+            !sink.is_empty()
+        };
+        assert!(blanks(false, false, true), "the console's grid, a serial terminal");
+        assert!(blanks(false, true, true) && blanks(true, true, true), "a terminal of its own, a tile");
+        assert!(!blanks(true, false, true), "the console's screen is a transcript");
+        assert!(!blanks(false, false, false) && !blanks(true, true, false), "a file");
+    }
+
+    #[test]
+    fn a_job_that_is_done_is_reported_on_a_row_of_its_own() {
+        let mut repl = Repl::new();
+        repl.editor.set_cols(20);
+        let mut quiet: Vec<u8> = Vec::new();
+        let _ = repl.feed(b"x = 1\r", &mut quiet);
+        // Pid 1 is no child of the tests, so the shell takes it for gone.
+        repl.env_mut().jobs_mut().add(alloc::vec![1], String::from("sleep 1"));
+        let mut out: Vec<u8> = Vec::new();
+        let _ = repl.feed(b"x = 1\r", &mut out);
+        let blanks = alloc::format!("{}\r", " ".repeat(20));
+        let count = |v: &[u8], s: &str| String::from_utf8_lossy(v).matches(s).count();
+        assert_eq!((count(&quiet, &blanks), count(&out, &blanks)), (1, 2), "before the report, and before the prompt");
+        // The prompt begins with a `\r` of its own; the report does not erase.
+        let erased = alloc::format!("{blanks}\x1b[J");
+        assert_eq!((count(&quiet, &erased), count(&out, &erased)), (0, 1), "the blanks before a report are no text");
+        // Where no blanks are written, the report brings no erase of its own.
+        repl.set_on_terminal(false);
+        let mut plain: Vec<u8> = Vec::new();
+        let _ = repl.feed(b"x = 1\r", &mut plain);
+        repl.env_mut().jobs_mut().add(alloc::vec![1], String::from("sleep 1"));
+        let mut file: Vec<u8> = Vec::new();
+        let _ = repl.feed(b"x = 1\r", &mut file);
+        assert!(repl.env_mut().jobs_mut().is_empty(), "the job was reported");
+        assert_eq!((count(&file, &blanks), count(&file, "\x1b[J")), (0, count(&plain, "\x1b[J")));
+    }
+
+    #[test]
+    fn what_a_notes_handler_wrote_is_not_erased_either() {
+        let mut repl = Repl::new();
+        repl.editor.set_cols(20);
+        repl.env_mut().defer_note(note("interrupt"));
+        let mut out: Vec<u8> = Vec::new();
+        repl.on_notes_ready(&mut out);
+        let s = String::from_utf8_lossy(&out).into_owned();
+        let blanks = alloc::format!("{}\r", " ".repeat(20));
+        assert_eq!(s.matches(&blanks).count(), 1, "{s:?}");
+        assert!(s.find(&blanks) < s.find("\r\x1b[J"), "before the prompt: {s:?}");
+    }
+
+    #[test]
+    fn the_fresh_row_belongs_to_the_command_and_not_to_the_prompt() {
+        let blanks = alloc::format!("\x1b[m\x1b[?7h{}\r", " ".repeat(30));
+        let mut repl = Repl::new();
+        repl.set_beacon_rich(true);
+        repl.env.job_control = Some(pts_session());
+        repl.editor.set_cols(30);
+        let mut out: Vec<u8> = Vec::new();
+        let _ = repl.feed(b"x = 1\r", &mut out);
+        let s = String::from_utf8_lossy(&out).into_owned();
+        let at = |needle: &str| s.find(needle).unwrap_or_else(|| panic!("{needle:?} in {s:?}"));
+        assert_eq!(s.matches(&blanks).count(), 1, "once for a command, not at each key");
+        assert!(at("zone;k=output") < at(&blanks) && at(&blanks) < at("mark;k=exit"));
+        assert!(at("mark;k=exit") < s.rfind("zone;k=prompt").unwrap());
+        // The first prompt, which no command of this shell stands before.
+        let mut first: Vec<u8> = Vec::new();
+        repl.draw_prompt(&mut first);
+        let first = String::from_utf8_lossy(&first).into_owned();
+        assert!(first.starts_with(&blanks) && first.matches(&blanks).count() == 1, "{first:?}");
+        // A plain sink gets the same bytes without the frames.
+        let mut plain = Repl::new();
+        plain.editor.set_cols(30);
+        let mut bare: Vec<u8> = Vec::new();
+        let _ = plain.feed(b"x = 1\r", &mut bare);
+        assert!(String::from_utf8_lossy(&bare).contains(&blanks));
     }
 
     #[test]

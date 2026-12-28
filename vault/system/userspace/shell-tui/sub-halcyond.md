@@ -5,6 +5,8 @@ title: "halcyond — the Halcyon environment client: the transcript renderer and
 parent: moc-userspace-shell-tui
 code:
   - tools/interactive/ls-halcyon-modes.exp
+  - tools/interactive/ls-halcyon-wheel.exp
+  - tools/interactive/ls-halcyon-menu-click.exp
   - tools/interactive/ls-halcyon-hidden-storage.exp
   - tools/interactive/ls-halcyon-storage-output.exp
   - usr/halcyond/src/hostbindings.rs
@@ -67,7 +69,7 @@ hazards: [haz-budget-stored-not-derived]
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md", "docs/BEACON.md", "docs/KAUA-TERM.md", "docs/HALCYON-INSTRUMENT.md"]
 created: 2026-09-05
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 ## The session re-attaches after a compositor restart (December 15, votes M99 and M100, M86 d2)
 
@@ -120,6 +122,15 @@ session's first surface is on another workspace than the one shown, that surface
 until a tile has one: a session that hosts nothing may not switch workspaces. One that no workspace takes keeps its program and its route under a
 key no pane has (`relayout::waiting_key`), and `place_waiting` offers it again
 every second. Nothing in a rebuild ends a program.
+
+A tile comes to wait in one more way. The compositor retires a single surface
+when too many events stand unread in it (128 keys or presses while this program
+reads nothing), and its pane goes with it. The tile's stream then ends with
+`Closed`, where the compositor's own death is `Gone`. `surface_lost` drops the
+surface, puts tile and route under the first free waiting key and has
+`place_waiting` run in the same pass, before the reconcile could open a shell in
+an empty pane that was left. Until 2026-12-28 this ended the session and hung up
+every tile's program.
 
 Every surface a rebuild makes is minted at `UNSIZED`, one pixel. The kernel
 bounds the pixels one process maps (`PROC_SHARED_MAP_MAX_PAGES`, 128 MiB), and a
@@ -1120,7 +1131,44 @@ and the shell's last frame as it was, proportional on the sheet's ground. The
 producer's diff of that frame carries the main screen's wrap flags
 ([[sub-kaua-term]]), so its soft-wrapped rows stay joined. The held-fragment
 flush and the ScreenErased pin still ask the mode, since they read the
-producer's state. The
+producer's state.
+
+A view that is scrolled up is held by its first line of text.
+`SessionTile::wheel` moves `scroll_up` (pixels above the end) by three grid
+cells a step (42 px at 100 %, where a raw line is 16 px in legacy and 19 in
+Instrument), in Normal mode the cursor as well, and only while
+`holds_normal_frame`; a key that goes to the program sets it to 0. Each paint
+leaves `Tile::held`: which line is first in view (`Place`), the column that its
+laid piece begins at, how far below that piece's top the edge is, and the offset
+that was painted. The next paint finds the line again, works the offset out from
+there and adds what was moved since, so a step beside new lines is that step.
+`Place::Line` names a line of the history by block, item and table row.
+`Place::Row` is a row of the live grid by its number among all that leave the
+grid; `Transcript::landed` says which line it became (the last 1024 rows are
+remembered, an older one is taken for the oldest of them), and
+`Tile::held_row_landed` asks as rows arrive. The number means something only
+within one cut (`rewraps`, even): over a re-cut the view keeps its distance from
+the end. A line that is gone (`LineAt::GONE`, an evicted block) takes the view
+to the oldest row. A paint with a mark (Normal mode) neither uses nor leaves a
+hold: there the marked row places the view.
+
+The open block and the live tail are laid by one `layout_flow`, as if they were
+one block, so that a row which goes from the tail into the block keeps its
+place; margins, a `pre`'s frame and a table go on across the edge. A failed
+command's badge ends the flow, and a tile that was cleared (`pinned`) lays the
+two apart. What still moves is below the first line: a block that freezes gets
+its own padding and the gap to the next. Known: Escape after scrolling starts
+at the prompt, and pasted text does not take the view back.
+
+A click is on the last paint, and records land in between. `Tile::painted` keeps
+the width the paint laid at (inside the indicator's lane), the id of the block
+that was open, and the count of rows that had left the grid. `block_painted`,
+`key_painted` and `lay_painted` find and lay a block as it was painted;
+`grid_hit` and `grid_run_rect` count the rows that left since. Before, a block
+was laid at the surface's full width, and below a line that wraps only beside
+the lane a click opened the menu of the next object.
+
+The
 console's one mid-list insert (a placed inline image freezes in front of the
 open block's rows) is followed by `Sel::shift_from`. `select::refresh` is the
 one re-flatten and rebase: both hosts call it before a key and before a paint,
@@ -1189,6 +1237,12 @@ in a tile. A bridged aside line is the passage's paragraph break. The rejected
 alternative absorbed the blank rows into the item. That removed history rows
 after the fact, and `Sel::rebase` maps a history anchor by the front drops, so
 an anchor on an absorbed row would have landed on the wrong row.
+
+A `rule` frame stands above the first line written after it, so in a tile it stays
+open until a changed cell carries its serial or a later one. A blank does not
+count: a shell on a terminal writes a row of them before its prompt
+([[sub-utopia-interactive]]) and erases them again, and a rule at the end of a
+command's output has to outlive that to stand above the prompt.
 
 `layout_block_media` opens an aside's frame with a `pre`'s top margin, collapsed
 with the pending bottom (after a prompt, the prompt's own gap), then the hairline
@@ -1346,7 +1400,19 @@ specifies.
   the theme Picker, or a modal Dialog -- so ONE surface, one grab and one
   dismiss path serve all three; the model decides only what is painted and how
   a key / wheel / hover / click reads (`model_key` / `model_wheel` /
-  `model_hover` / `model_click`). Since 2026-09-16 (HALCYON-INSTRUMENT
+  `model_hover` / `model_click`). Since 2026-12-28 the pointer chooses in the
+  verb menu too (`menu::item_at`, `Menu::point`, `Menu::press`; a disabled item
+  is neither selected nor chosen). `item_rows` is the one list of rows that the
+  painters draw and the pointer is looked up in; `Menu::top` keeps the first row
+  in view from paint to paint, so hover never scrolls the list under itself, and
+  the pointer is looked up from there: a wheel step that is not painted yet does
+  not change what a press means. `Menu::place` puts a menu that does not fit
+  below its object above it; where neither fits the compositor pushes it over
+  the pointer. `menu::Pointer` holds the pointer where it was when the menu
+  opened (`Opener`: a click, worked out as `Comp::ptr_route` would; `Unseen`: a
+  menu from the keyboard, the header or the rail, the first place it is seen
+  at), and until it has been more than 8 logical px away it neither selects nor
+  chooses: a double click on an object runs nothing. Since 2026-09-16 (HALCYON-INSTRUMENT
   section 10 revised, `2147d618`) the model also names the card's CLASS to the
   compositor: `summon` writes `menu place <id> <x> <y> dialog` for
   `Model::Dialog` and `Model::Help` -- which take the kit's backdrop and the
