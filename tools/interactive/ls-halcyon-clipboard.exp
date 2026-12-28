@@ -86,6 +86,18 @@ type "kaua-term-probe --clipboard own\n"
 lc_expect "clipboard-probe: own TILES" "a program copies and pastes in its own two tiles, and in none that is not"
 lc_expect "clipboard-probe: own PASS" "its registration ended with its last tile"
 after 500
+type "kaua-term-probe --clipboard own-storm\n"
+lc_within 60 {
+    -ex "clipboard-probe: own-storm PASS" {}
+    -re {EXTINCTION:|clipboard-probe: FAIL own-(?:storm|flap)[^\r\n]*[\r\n]|login: session ended[^\r\n]*[\r\n]} {
+        if {$expect_out(0,string) eq "EXTINCTION:"} { lc_extinction_fail "the focus goes to and fro" }
+        lc_fail "the focus goes to and fro: [string trim $expect_out(0,string)]"
+    }
+    timeout { lc_fail "no end of the focus going to and fro" }
+    eof { lc_fail "EOF: the focus goes to and fro" }
+}
+lc_pass "the focus goes to and fro faster than it can be told, and the session and a registration stand it"
+after 500
 type "kaua-term-probe --clipboard copy\n"
 lc_expect "clipboard-probe: copy PASS" "the value for the hold"
 after 500

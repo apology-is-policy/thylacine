@@ -565,7 +565,7 @@ fn an_owner_is_admitted_on_any_of_its_tiles_and_on_no_other() {
         Request { epoch: 8, ..r },
         by_owner(3, 40),
     ] {
-        assert!(!check(&mut c, wrong), "{wrong:?}");
+        assert_eq!(check(&mut c, wrong), false, "{wrong:?}");
     }
     c.declared = 4;
     assert!(!check(&mut c, r));
@@ -582,7 +582,7 @@ fn a_later_registration_replaces_an_owner_s_and_an_earlier_one_is_refused() {
         assert_eq!(c.interaction_request(3, by_owner(old, 40)), Err(22));
         assert_eq!(c.interaction_request(3, by_owner(old, 50)), Err(22));
     }
-    assert!(check(&mut c, r), "a refusal takes nothing away");
+    assert_eq!(check(&mut c, r), true, "a refusal takes nothing away");
     let next = by_owner(6, 40);
     c.interaction_request(3, next).unwrap();
     assert_eq!(heard(&mut c), Some(Body::Retired { leaf: 0, binding: r.binding }));
@@ -601,9 +601,9 @@ fn an_owner_ends_with_its_last_tile_and_with_its_session() {
     c.ordered_pop(3).unwrap();
     c.interaction_request(3, r).unwrap();
     c.others[0] = None;
-    c.layout.tiles = vec![2, 3];
+    (c.layout.tiles, c.layout.focused) = (vec![2, 3], Some(2));
     c.interaction_sweep();
-    assert_eq!(c.ordered_pop(3), Ok(None), "it has another tile");
+    assert_eq!(c.ordered_pop(3), Ok(None), "it has another tile, and the focus there");
     // The slot of its other surface now holds another process's.
     c.others[1] = c.others[2];
     c.interaction_sweep();
@@ -665,7 +665,7 @@ fn an_owner_does_not_outlive_the_seat_or_its_stream() {
         focus(&mut c, None);
         focus(&mut c, Some(1));
     }
-    assert!(check(&mut c, by_owner(2, 40)), "no program can fill the journal");
+    assert_eq!(check(&mut c, by_owner(2, 40)), true, "no program can fill the journal");
     poison(&mut c);
     assert_eq!(c.ordered_pop(3), Err(E_IO), "a journal that failed");
     assert!(!check(&mut c, by_owner(2, 40)));
@@ -704,7 +704,7 @@ fn ordered_producer_replays_decision_without_repeating_kernel_authority() {
     // Twice away and back before anybody reads: the first time is told.
     c.layout.epoch=9;focus(&mut c,None);focus(&mut c,Some(0));focus(&mut c,None);focus(&mut c,Some(0));
     let q=Request{op:Op::Check,request:3,..p};conn.ordered_control(&mut c,0,&q.encode()).unwrap();
-    let lost=heard(&mut c);assert!(matches!(lost,Some(Body::FocusLost{epoch:10,..})),"{lost:?}");
+    let lost=heard(&mut c);assert_eq!(matches!(lost,Some(Body::FocusLost{epoch:10,..})),true,"{lost:?}");
     let decision=c.ordered_pop(3).unwrap().unwrap();
     let checks=K.with(|k|k.borrow().checks);conn.ordered_control(&mut c,0,&q.encode()).unwrap();
     assert_eq!(c.ordered_pop(3).unwrap().unwrap().body,decision.body);

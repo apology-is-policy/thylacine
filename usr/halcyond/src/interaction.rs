@@ -839,10 +839,11 @@ mod tests {
                 let t = register(&mut i);
                 let (bound, o) = register_own(&mut i);
                 copy(&mut i, t, b"text");
-                let s = if waits % 2 == 0 { t } else { o };
+                // One transfer at a time each: with a copy open, the other one reads.
+                let (s, reader) = if waits % 2 == 0 { (t, o) } else { (o, t) };
                 let staged = stage(&mut i, s, b"half");
                 let q = match waits / 2 {
-                    0 => Some(i.get(peer(), s, target(), 0).unwrap()),
+                    0 => Some(i.get(peer(), reader, target(), 0).unwrap()),
                     1 => Some(i.commit(peer(), s, target(), staged, i.generation(), 0).unwrap()),
                     _ => None,
                 };

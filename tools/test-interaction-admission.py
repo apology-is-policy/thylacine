@@ -21,6 +21,7 @@ fixture = (ROOT/'tools/host-tests/interaction-admission.rs').read_text()
 fixture = fixture.replace('../../usr/', str(ROOT/'usr')+'/')
 source = (ROOT/'usr/tapestryd/src/interaction.rs').read_text()
 results = []
+unstated = []     # faults that no assertion of their test names
 def run(name, body, selected=None, negative=False):
     src = out/(name+'.rs'); src.write_text(body)
     binary = out/(name+'-test')
@@ -30,9 +31,10 @@ def run(name, body, selected=None, negative=False):
     r = subprocess.run([str(binary)]+([selected,'--exact'] if selected else []), capture_output=True, text=True)
     (out/(name+'.log')).write_text(r.stdout+r.stderr)
     if negative:
-        assert r.returncode != 0 and selected+' ... FAILED' in r.stdout and '1 failed' in r.stdout and 'assertion' in r.stdout, (name, r.stdout)
+        if not (r.returncode != 0 and selected+' ... FAILED' in r.stdout and '1 failed' in r.stdout and 'assertion' in r.stdout):
+            unstated.append(name+': '+r.stdout[-600:])
     else:
-        assert r.returncode == 0, name
+        assert r.returncode == 0, name+': '+r.stdout[-1500:]
     results.append(dict(name=name, exit=r.returncode, intended_failure=negative))
 run('admission', fixture)
 server = (ROOT/'usr/tapestryd/src/server.rs').read_text()
@@ -81,6 +83,7 @@ for name,old,new,selected in [
     assert source.count(old) == 1, (name, source.count(old))
     mutated = out/(name+'-body.rs'); mutated.write_text(source.replace(old,new,1))
     run(name, fixture.replace(str(ROOT/'usr/tapestryd/src/interaction.rs'),str(mutated)),selected,True)
+assert not unstated, '\n'.join(unstated)
 (out/'results.json').write_text(json.dumps(results,indent=2)+'\n')
 print('PASS: admission and identity tests;', sum(r['intended_failure'] for r in results), 'named counterexamples. Evidence:',
       out if args.out else 'discarded (--out DIR keeps it)')

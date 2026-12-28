@@ -9,11 +9,12 @@ use crate::{
 use ::alloc::string::String;
 use libhalcyon::{interaction_body::Request, interaction_wire::Mode};
 use libthyla_rs::{
+    env,
     io::Read,
     process::Command,
-    t_putstr, t_read,
+    t_putstr, t_read, t_write,
     time::{monotonic_ns, sleep, Duration},
-    T_OREAD,
+    T_OREAD, T_OWRITE,
 };
 use tapestry::{EventRing, Surface};
 
@@ -115,10 +116,66 @@ fn hold() -> Result<()> {
     focus(&ring, at)?;
     reads(&mut again()?, "after SAK, registered again")
 }
+/// The focus goes to and fro between two tiles that are both registered, by programs that
+/// ask for it as fast as they are answered. Nobody can read of each change in time, and the
+/// session has to stand it.
+fn storm() -> Result<()> {
+    let ring = EventRing::connect().map_err(|_| "compositor")?;
+    let terminal = focused(&ring)?;
+    let (_surface, at) = tile(&ring)?;
+    focus(&ring, at)?;
+    let mut own = again()?;
+    let mut others = ::alloc::vec::Vec::new();
+    for _ in 0..4 {
+        let other = Command::new(PROBE)
+            .arg("--clipboard")
+            .arg("own-flap")
+            .arg(::alloc::format!("{terminal}"))
+            .arg(::alloc::format!("{at}"))
+            .spawn();
+        others.push(other.map_err(|_| "start a flapper")?);
+    }
+    for mut other in others {
+        if !other.wait().map_err(|_| "wait for a flapper")?.success() {
+            return Err("a flapper");
+        }
+    }
+    focus(&ring, at)?;
+    own.replace(TEXT)?;
+    reads(&mut own, "on the registration from before the storm")
+}
+fn flap() -> Result<()> {
+    let ring = EventRing::connect().map_err(|_| "compositor")?;
+    let mut tiles = ::alloc::vec::Vec::new();
+    for n in [3, 4] {
+        let id = env::args().nth(n).ok_or("which tile")?;
+        let id = core::str::from_utf8(id).map_err(|_| "which tile")?;
+        tiles.push(relative(
+            ring.root(),
+            &::alloc::format!("pane/{id}/ctl"),
+            T_OWRITE as u32,
+        )?);
+    }
+    let (end, mut asked) = (monotonic_ns() + 3_000_000_000, 0);
+    while monotonic_ns() < end {
+        for t in &tiles {
+            if unsafe { t_write(t.as_raw_fd() as i64, b"focus".as_ptr(), 5) } != 5 {
+                return Err("focus verb");
+            }
+            asked += 1;
+        }
+    }
+    t_putstr(&::alloc::format!(
+        "clipboard-probe: own FLAPS {asked} in 3 s\n"
+    ));
+    Ok(())
+}
 
 pub fn test(mode: &str) -> Result<()> {
     match mode {
         "own" => {}
+        "own-storm" => return storm(),
+        "own-flap" => return flap(),
         "own-child" => return child(),
         "own-hold" => return hold(),
         _ => return Err("mode"),
