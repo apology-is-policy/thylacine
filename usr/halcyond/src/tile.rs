@@ -28,10 +28,10 @@ use alloc::vec::Vec;
 
 use crate::grid::Grid;
 use crate::layout::{
-    block_gap_between, caret_in_block, layout_block_in, paint_block, LaidBlock, LaidLine, Sheet,
+    block_gap_between, caret_in_block, layout_block_in, paint_ground, paint_over, LaidBlock, LaidLine, Sheet,
     View,
 };
-use crate::menu::{run_rect, ObjRun};
+use crate::menu::run_rect;
 use crate::raster::{GlyphSource, FACE_BODY, FACE_MONO};
 use crate::transcript::{
     Block, Item, SpanMap, SpanTag, Transcript, DEFAULT_MAX_BLOCKS, DEFAULT_MAX_COST,
@@ -232,8 +232,9 @@ impl Tile {
 
     /// The obj runs on live-grid row `r`, keyed by their start column + 1
     /// (a row-unique u16, the grid's analogue of a block's obj index): the
-    /// virtual trailing block's `runs_on_row`.
-    pub fn grid_runs(&self, r: usize) -> Vec<ObjRun> {
+    /// virtual trailing block's `runs_on_row`, but for an object that another
+    /// one inside it cuts in two: here each piece is a run.
+    pub fn grid_runs(&self, r: usize) -> Vec<u16> {
         let row = self.grid.row(r);
         let mut runs = Vec::new();
         let mut c = 0;
@@ -241,16 +242,10 @@ impl Tile {
             match self.grid_tag(r, c) {
                 None => c += 1,
                 Some(t) => {
-                    let start = c;
-                    let mut text = String::new();
+                    runs.push((c as u16).saturating_add(1));
                     while c < row.len() && self.grid_tag(r, c) == Some(t) {
-                        text.push(row[c].ch);
                         c += 1;
                     }
-                    runs.push(ObjRun {
-                        obj: (start as u16).saturating_add(1),
-                        text,
-                    });
                 }
             }
         }
@@ -999,9 +994,9 @@ impl Tile {
                 let view = View::Rows(-y, view_end - y);
                 let lb = layout_block_in(b, lay_w, sheet, gs, Some(&self.media), view, row_in(b.id));
                 debug_assert_eq!(lb.height, hgt, "a frozen block's height is deterministic");
-                paint_mark(to.cart, &lb, y, w, sheet);
-                paint_bands(to.cart, &lb, y, w, sheet, bands, (b, b.id), mark);
-                paint_block(to, &lb, y, gs);
+                paint_ground(to, &lb, y, gs);
+                paint_bands(to.cart, &lb, y, w, sheet, bands, (b, b.id));
+                paint_over(to, &lb, y, gs);
                 paint_run(to.cart, &lb, y, sheet, mark.filter(|m| m.block == b.id));
                 self.laid_last += 1;
                 self.laid_lines_last += lb.lines.len();
@@ -1019,9 +1014,9 @@ impl Tile {
                 self.laid_last += 1;
                 self.laid_lines_last += open_lb.lines.len();
             }
-            paint_mark(to.cart, &open_lb, y, w, sheet);
-            paint_bands(to.cart, &open_lb, y, w, sheet, bands, (open, u64::MAX), mark);
-            paint_block(to, &open_lb, y, gs);
+            paint_ground(to, &open_lb, y, gs);
+            paint_bands(to.cart, &open_lb, y, w, sheet, bands, (open, u64::MAX));
+            paint_over(to, &open_lb, y, gs);
             paint_run(to.cart, &open_lb, y, sheet, m);
         }
         y += open_lb.height + tail_gap;
@@ -1031,6 +1026,13 @@ impl Tile {
         // under GRID_KEY, its marked row banded under the cells, its
         // selected run underlined over them.
         self.frame.push((GRID_KEY, y, live_lb.height));
+        let again = live_b.as_ref().filter(|_| y <= view_end).map(|b| {
+            layout_block_in(b, lay_w, sheet, gs, Some(&self.media), View::Rows(-y, view_end - y), None)
+        });
+        let shown = if live_b.is_none() { Some(&live_lb) } else { again.as_ref() };
+        if let Some(lb) = shown {
+            paint_ground(to, lb, y, gs);
+        }
         let gm = mark.filter(|m| m.block == GRID_KEY);
         // The marked grid row's band, proportional (a soft-wrapped row spans
         // several laid lines) -- painted UNDER the cells.
@@ -1058,14 +1060,10 @@ impl Tile {
                 });
             }
         }
-        match &live_b {
-            None => paint_block(to, &live_lb, y, gs),
-            Some(b) if y <= view_end => {
-                let view = View::Rows(-y, view_end - y);
-                paint_block(to, &layout_block_in(b, lay_w, sheet, gs, Some(&self.media), view, None), y, gs);
-            }
-            _ => {}
+        if let Some(lb) = shown {
+            paint_over(to, lb, y, gs);
         }
+        drop(again);
         // The caret: ONE source of truth (the grid cursor), placed at the
         // proportional x of its character boundary (HALCYON 14.13; subsumes s2,
         // the stray cursor adrift from the rows).
@@ -1200,7 +1198,8 @@ pub const GRID_KEY: u64 = u64::MAX - 1;
 /// H-4d: a Normal-mode cursor position in a tile's transcript, as `render`
 /// paints it: the block (id, u64::MAX for the open block, or GRID_KEY), the
 /// row (an item, and a table row when the item is a table; the grid row
-/// under GRID_KEY), and the selected obj run on it, if any.
+/// under GRID_KEY), and the selected obj run on it, if any. With a run selected
+/// in a `pre`, the row is the line that has it (`menu::run_line`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Mark {
     pub block: u64,
@@ -1210,8 +1209,8 @@ pub struct Mark {
 }
 
 /// The rows of a Normal-mode selection, from the first to the last, each keyed
-/// as a `Mark` keys the cursor. The rows between are not listed: a frame asks
-/// for the ones it shows.
+/// as a `Mark` keys the cursor, but a `pre` always as the one row it is. The
+/// rows between are not listed: a frame asks for the ones it shows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Bands {
     lo: (u64, usize, usize),
@@ -1249,6 +1248,14 @@ pub fn block_key(t: &Transcript, fr: crate::select::FlatRow) -> Option<u64> {
     }
 }
 
+/// The cursor of a selection as `render_selected` marks it; none for a row that
+/// is gone. With a run selected in a `pre`, the row is the line that has it.
+pub fn selection_mark(t: &Transcript, flat: &crate::select::Rows, sel: &crate::select::Sel) -> Option<Mark> {
+    let fr = flat.get(t, sel.cursor)?;
+    let fr = sel.obj.map_or(fr, |o| crate::menu::run_line(t, fr, o));
+    Some(Mark { block: block_key(t, fr)?, item: fr.item, row: fr.row, obj: sel.obj })
+}
+
 /// The rows of an anchored selection as `render_selected` bands them; none
 /// without an anchor, where the cursor's row is the `Mark`'s to band.
 pub fn selection_bands(t: &Transcript, flat: &crate::select::Rows, sel: &crate::select::Sel) -> Option<Bands> {
@@ -1261,8 +1268,9 @@ pub fn selection_bands(t: &Transcript, flat: &crate::select::Rows, sel: &crate::
     Some(Bands { lo: place(lo)?, hi: place(hi.min(flat.len().checked_sub(1)?))? })
 }
 
-/// The cursor row's band under the text (`sel_bg`, full width): the row the
-/// layout was asked to place, when the cursor is in this block.
+/// The cursor row's band (`sel_bg`, full width), over the block's grounds and
+/// under its text: the row the layout was asked to place, when the cursor is
+/// in this block.
 fn paint_mark(cart: &mut Cartoon, lb: &LaidBlock, y: i32, w: usize, sheet: &Sheet) {
     if let Some((ly, lh)) = lb.row {
         cart.ops.push(Op::Rect {
@@ -1276,9 +1284,8 @@ fn paint_mark(cart: &mut Cartoon, lb: &LaidBlock, y: i32, w: usize, sheet: &Shee
 }
 
 /// The rows of `bands` in the block `b`, `key`, that the layout kept, banded as
-/// `paint_mark` bands the cursor's row -- which is left to it, so no row is
-/// banded twice.
-#[allow(clippy::too_many_arguments)]
+/// `paint_mark` bands the cursor's row; that one is among them, and without
+/// `bands` it is the only one.
 fn paint_bands(
     cart: &mut Cartoon,
     lb: &LaidBlock,
@@ -1287,9 +1294,8 @@ fn paint_bands(
     sheet: &Sheet,
     bands: Option<&Bands>,
     (b, key): (&Block, u64),
-    mark: Option<Mark>,
 ) {
-    let Some(bands) = bands else { return };
+    let Some(bands) = bands else { return paint_mark(cart, lb, y, w, sheet) };
     // The row a line belongs to: only a table's rows are told apart.
     let row_of = |l: &LaidLine| match b.items.get(l.src_item) {
         Some(Item::Table(_)) => (l.src_item, l.src_row),
@@ -1302,8 +1308,7 @@ fn paint_bands(
         while let Some(l) = lines.next_if(|l| row_of(l) == (item, row)) {
             end = l.y + l.h;
         }
-        let marked = mark.is_some_and(|m| (m.block, m.item, m.row) == (key, item, row));
-        if !marked && bands.has(key, item, row) {
+        if bands.has(key, item, row) {
             cart.ops.push(Op::Rect {
                 x: 0,
                 y: y + first.y,
@@ -2374,6 +2379,132 @@ mod tests {
         assert_eq!(banded(&cart), 1);
     }
 
+    /// With an object of a `pre` selected, the line it is on is what the frame marks: banded,
+    /// underlined and in view, however long the `pre` is. An anchored selection bands the whole
+    /// `pre`, once, and the line is still what the view follows.
+    #[test]
+    fn a_run_in_a_pre_marks_the_line_it_is_on() {
+        let mut gs = GlyphSource::new_vendored(512);
+        let sheet = crate::layout::daylight_sheet(100);
+        let mut t = daylight_tile(40, 4);
+        let text = |s: &str, span: u32| -> Vec<Cell> { s.chars().map(|c| Cell { span, ..cell(c) }).collect() };
+        t.apply(osc(1, "zone;k=output"));
+        t.apply(osc(2, "pre"));
+        let mut rows = Vec::new();
+        for i in 0..60u32 {
+            t.apply(osc(3 + 2 * i, &alloc::format!("obj;type=path;ref=/n/{i}")));
+            t.apply(osc(4 + 2 * i, "/obj"));
+            rows.push([text("| ", 2 + 2 * i), text(&alloc::format!("name{i}"), 3 + 2 * i)].concat());
+        }
+        t.apply(Record::ScrollOff { wrapped: vec![false; rows.len()], rows });
+        let flat = crate::select::Rows::of(&t.scrollback, 4);
+        let at = |i: usize| flat.get(&t.scrollback, i).unwrap();
+        let block = |b: usize| if b == usize::MAX { t.scrollback.open_block() } else { &t.scrollback.frozen_blocks()[b] };
+        let pre = (0..flat.hist()).find(|&i| matches!(&block(at(i).block).items[at(i).item], Item::Pre(l) if l.len() == 60));
+        let pre = pre.expect("premise: the lines are one `pre`, one row");
+        let fr = at(pre);
+        let runs = crate::menu::runs_on_row(&t.scrollback, fr);
+        assert_eq!(runs.len(), 60, "premise: an object on each line");
+        let (w, h) = (400usize, 200usize);
+        let laid = crate::layout::layout_block(block(fr.block), w as i32, &sheet, &mut gs);
+        let line = |n: usize| laid.lines.iter().find(|l| (l.src_item, l.src_row) == (fr.item, n)).map(|l| (l.y, l.h)).unwrap();
+        assert!(laid.height > 3 * h as i32, "premise: the `pre` is longer than the view");
+        let mut sel = crate::select::Sel::at(pre, crate::select::Stamp::default());
+        for (n, up, anchor) in [(0, 0, None), (30, 0, None), (30, i32::MAX / 2, None), (59, i32::MAX / 2, None), (30, 0, Some(pre))] {
+            (sel.obj, sel.anchor) = (Some(runs[n]), anchor);
+            let mark = selection_mark(&t.scrollback, &flat, &sel);
+            let bands = selection_bands(&t.scrollback, &flat, &sel);
+            let (mut cart, mut up) = (Cartoon::new(), up);
+            t.render_selected(&mut Canvas::list(&mut cart), w, h, &mut gs, &sheet, &mut up, mark, bands.as_ref());
+            let rects = |of: u32| {
+                let one = move |o: &Op| match *o {
+                    Op::Rect { x, y, h, color, .. } if color == of => Some((x, y, h as i32)),
+                    _ => None,
+                };
+                cart.ops.iter().filter_map(one).collect::<Vec<_>>()
+            };
+            let key = block_key(&t.scrollback, fr).unwrap();
+            let top = t.frame.iter().find(|f| f.0 == key).unwrap().1;
+            let (y, lh) = (top + line(n).0, line(n).1);
+            assert!(y >= 0 && y + lh <= h as i32, "line {n} is in view: {y} + {lh} of {h}");
+            let band = rects(sheet.sel_bg);
+            assert_eq!(band.len(), 1, "one band, painted once: {band:?}");
+            if anchor.is_none() {
+                assert_eq!(band[0], (0, y, lh), "the line alone");
+            } else {
+                assert!(band[0].1 <= 0 && band[0].1 + band[0].2 >= h as i32, "all of the `pre` in view: {band:?}");
+            }
+            let under: Vec<_> = rects(sheet.accent).into_iter().filter(|r| r.2 == sheet.mark_w).collect();
+            assert_eq!(under.len(), 1, "one underline: {under:?}");
+            assert_eq!(under[0].1, y + lh - sheet.mark_w, "under the line's own object");
+        }
+    }
+
+    /// The cursor's band is seen from edge to edge, whatever the row's own ground: beside the text
+    /// there is no other colour, and the text is on it.
+    #[test]
+    fn a_band_shows_on_the_ground_of_every_row() {
+        use libhalcyon::instrument::{Bundle, Profile};
+        let inst = crate::layout::sheet_for(&Bundle::builtin(Profile::Instrument), 100, 1280);
+        for sheet in [inst, crate::layout::daylight_sheet(100)] {
+            let bg = sheet.theme.terminal.bg;
+            let text = |s: &str, span: u32| -> Vec<Cell> { s.chars().map(|c| Cell { span, bg, ..cell(c) }).collect() };
+            for kind in ["raw", "frozen", "pre", "prose", "grid"] {
+                let mut gs = GlyphSource::new_vendored(512);
+                let mut t = Tile::new(40, 4, sheet.theme.terminal);
+                t.apply(osc(1, "zone;k=output"));
+                let within = match kind {
+                    "pre" => Some(("pre", "/pre")),
+                    "prose" => Some(("em;class=dim", "/em")),
+                    _ => None,
+                };
+                if let Some((open, close)) = within {
+                    t.apply(osc(2, open));
+                    t.apply(osc(3, close));
+                }
+                let last = if within.is_some() { 2 } else { 1 };
+                if kind == "grid" {
+                    let row = text("a row", 1).into_iter().enumerate().map(|(c, cell)| (1, c as u16, cell));
+                    t.apply(Record::CellDiff { changed: row.collect(), cursor: (3, 0, false), wrapped: vec![], top_continues: false });
+                } else {
+                    let rows: Vec<_> = (0..3).map(|_| text("a row", last)).collect();
+                    t.apply(Record::ScrollOff { wrapped: vec![false; rows.len()], rows });
+                }
+                if kind == "frozen" {
+                    t.apply(osc(4, "/zone"));
+                    t.apply(osc(5, "zone;k=output"));
+                }
+                assert_eq!(t.scrollback.frozen_blocks().iter().any(|b| !b.items.is_empty()), kind == "frozen", "premise ({kind})");
+                let flat = crate::select::Rows::of(&t.scrollback, 4);
+                let row = if kind == "grid" { flat.hist() + 1 } else { 0 };
+                let sel = crate::select::Sel::at(row, crate::select::Stamp::default());
+                let mark = selection_mark(&t.scrollback, &flat, &sel);
+                let (w, h) = (600usize, 300usize);
+                let mut draw = |mark: Option<Mark>| {
+                    let (mut cart, mut px) = (Cartoon::new(), vec![0u32; w * h]);
+                    t.render_selected(&mut Canvas::list(&mut cart), w, h, &mut gs, &sheet, &mut 0, mark, None);
+                    let band = cart.ops.iter().find_map(|o| match *o {
+                        Op::Rect { y, h, color, .. } if color == sheet.sel_bg => Some((y as usize, h as usize)),
+                        _ => None,
+                    });
+                    cartoon::execute(&cart, &gs.packer.store, &cart.blobs, &mut px, w, None);
+                    (px, band)
+                };
+                let what = alloc::format!("{kind} under {:?}", sheet.flow);
+                let (plain, none) = draw(None);
+                assert_eq!(none, None, "premise: no band without a cursor ({what})");
+                let (px, band) = draw(mark);
+                let (y, lh) = band.unwrap_or_else(|| panic!("no band ({what})"));
+                let (middle, whole) = ((y + lh / 2) * w, y * w..(y + lh) * w);
+                assert_eq!((px[middle], px[middle + w / 2]), (sheet.sel_bg, sheet.sel_bg), "{what}");
+                assert_ne!(plain[middle + w / 2], sheet.sel_bg, "premise: another ground without it ({what})");
+                let of_the_band = px[whole.clone()].iter().filter(|&&p| p == sheet.sel_bg).count();
+                assert!((lh * w * 9 / 10..lh * w).contains(&of_the_band), "{of_the_band} of {} ({what})", lh * w);
+                assert!(px[..whole.start] == plain[..whole.start] && px[whole.end..] == plain[whole.end..], "that row alone ({what})");
+            }
+        }
+    }
+
     #[test]
     fn the_pin_is_the_normal_screens_and_only_a_scrolloff_releases_it() {
         let mut t = tile();
@@ -3036,7 +3167,7 @@ mod tests {
         });
         let runs = t.grid_runs(0);
         assert_eq!(runs.len(), 1, "one run on the grid row: {:?}", runs);
-        assert_eq!((runs[0].obj, runs[0].text.as_str()), (1, "bin"));
+        assert_eq!(runs[0], 1);
         assert_eq!(t.grid_run(0, 1).map(|(c, n, _)| (c, n)), Some((0, 3)));
         assert_eq!(t.grid_run_obj(0, 1), Some(("path", "/bin")));
         assert_eq!(t.grid_hit(15, 3, 10, 20), Some((0, 1)), "col 1 of the run");
@@ -3067,9 +3198,8 @@ mod tests {
         };
         let runs = crate::menu::runs_on_row(&t.scrollback, fr);
         assert_eq!(runs.len(), 1, "the scrolled row keeps its run: {:?}", runs);
-        assert_eq!(runs[0].text, "bin");
         assert_eq!(
-            crate::menu::obj_of(&t.scrollback, usize::MAX, runs[0].obj),
+            crate::menu::obj_of(&t.scrollback, usize::MAX, runs[0]),
             Some(("path", "/bin")),
             "the obj was copied into the landing block"
         );
@@ -3844,14 +3974,11 @@ mod tests {
             top_continues: false,
         });
         let (w, hh) = ((24 * cw) as usize, (8 * ch) as usize);
-        for (su0, mark) in [
-            (0, None),
-            (37, None),
-            (0, Some(Mark { block: GRID_KEY, item: 0, row: usize::MAX, obj: None })),
-        ] {
+        // A marked row is `a_band_shows_on_the_ground_of_every_row`'s.
+        for su0 in [0, 37] {
             let mut cart = Cartoon::new();
             let mut su = su0;
-            let content = t.render(&mut cart, w, hh, &mut gs, sheet, &mut su, mark);
+            let content = t.render(&mut cart, w, hh, &mut gs, sheet, &mut su, None);
             hash_cart(&cart, content, su);
         }
         t.apply(Record::Mode(ScreenMode::AltScreen));
@@ -3880,7 +4007,7 @@ mod tests {
         assert_eq!(fp, LEGACY_RENDER_FP, "legacy render drifted: got {fp:#018x}");
     }
 
-    const LEGACY_RENDER_FP: u64 = 0xcc2ecb507103e963;
+    const LEGACY_RENDER_FP: u64 = 0xd8779c0d03c10697;
     // ---- I-5b: the document in the tile (7.5 / 7.7 / 14.7) ----
 
     fn inst_sheet() -> Sheet {
@@ -4117,7 +4244,7 @@ mod tests {
         let runs = crate::menu::runs_on_row(&t.scrollback, fr);
         assert_eq!(runs.len(), 1, "{:?}", runs);
         assert_eq!(
-            crate::menu::obj_of(&t.scrollback, usize::MAX, runs[0].obj),
+            crate::menu::obj_of(&t.scrollback, usize::MAX, runs[0]),
             Some(("path", "/bin"))
         );
     }

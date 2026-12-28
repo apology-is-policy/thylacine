@@ -452,13 +452,15 @@ impl Sel {
         }
     }
 
-    pub fn mv(&mut self, delta: i32, flat_len: usize) {
+    /// Put the cursor on flat row `row`. The selected run was the old row's.
+    pub fn go(&mut self, row: usize) {
+        self.cursor = row;
         self.obj = None;
-        if flat_len == 0 {
-            return;
-        }
+    }
+
+    pub fn mv(&mut self, delta: i32, flat_len: usize) {
         let c = self.cursor as i64 + delta as i64;
-        self.cursor = c.clamp(0, flat_len as i64 - 1) as usize;
+        self.go(c.clamp(0, (flat_len as i64 - 1).max(0)) as usize);
     }
 
     pub fn toggle_anchor(&mut self) {
@@ -597,6 +599,23 @@ mod tests {
         assert_eq!(sel.anchor, None);
         sel.mv(-1, 0);
         assert_eq!(sel.cursor, 0, "empty list is inert");
+    }
+
+    #[test]
+    fn a_run_does_not_go_along_with_the_cursor() {
+        let mut s = Sel::at(4, Stamp::default());
+        for (motion, to) in [(0, 0), (1, 9), (2, 3), (3, 5)] {
+            (s.cursor, s.obj) = (4, Some(3));
+            match motion {
+                0 => s.go(0),
+                1 => s.go(9),
+                2 => s.mv(-1, 10),
+                _ => s.mv(1, 10),
+            }
+            assert_eq!((s.cursor, s.obj), (to, None));
+        }
+        s.mv(1, 0);
+        assert_eq!(s.cursor, 0, "an empty list has its first place");
     }
 
     #[test]
