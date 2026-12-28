@@ -675,9 +675,11 @@ pub struct Reflowed {
 /// logical cell (the deferred-wrap state included; a cursor parked on a
 /// final row's padding keeps its distance past the content, clamped to
 /// the row). Cursor-anchored like a scroll: when the re-cut content no
-/// longer fits above the cursor, the window slides down just enough to
-/// keep the cursor row, and the rows it slides past are returned as
-/// `scrolled` (a consumer's history); rows below the window are dropped.
+/// longer fits, the window slides down just enough to keep the cursor's
+/// line to its end, which lies below the cursor after a carriage return or
+/// in a command line under edit, but never past the cursor's own row. The
+/// rows it slides past are returned as `scrolled` (a consumer's history);
+/// rows below the window are dropped.
 /// No history reflow -- the consumer's transcript owns history and
 /// re-wraps it itself. Shared by `Vt::resize` and halcyond's grid mirror,
 /// which must agree with the producer cell for cell.
@@ -766,15 +768,16 @@ impl Grid<'_> {
         debug_assert!(ncols >= 1 && nrows >= 1, "a grid has at least one cell");
         refill(to, ncols * nrows, blank);
         refill(flags, nrows, false);
-        let (row, col) = self.recut(cursor, ncols, blank, &mut ());
-        let first = (row + 1).saturating_sub(nrows);
+        let ((row, col), end) = self.recut(cursor, ncols, blank, &mut ());
+        let first = (end + 1).saturating_sub(nrows).min(row);
         let mut w = Window { cells: to, flags, cols: ncols, first, last_gone: top_continues, gone };
         self.recut(cursor, ncols, blank, &mut w);
         ((col, row - first), w.last_gone)
     }
 
-    /// Every logical line cut at `ncols`: the row and column where the cursor comes to lie.
-    fn recut(&self, (cx, cy): (usize, usize), ncols: usize, blank: Cell, to: &mut impl Rows) -> (usize, usize) {
+    /// Every logical line cut at `ncols`: the row and column where the cursor comes to lie, and the last row of
+    /// its line.
+    fn recut(&self, (cx, cy): (usize, usize), ncols: usize, blank: Cell, to: &mut impl Rows) -> ((usize, usize), usize) {
         let (cols, rows) = (self.cols, self.rows);
         // Never-written padding: a blank in the default ink with no pen and no
         // span (a typed space in a tagged tile carries its serial; an SGR bg
@@ -782,7 +785,7 @@ impl Grid<'_> {
         let is_pad = |c: &Cell| c.ch == ' ' && c.attrs == 0 && c.span == 0 && c.fg == blank.fg;
         // A wide glyph's continuation half: the blank put_char writes after it.
         let is_cont = |c: &Cell| c.ch == ' ' && c.attrs & ATTR_WIDE == 0;
-        let (mut row, mut cur) = (0, (0, 0));
+        let (mut row, mut cur, mut end) = (0, (0, 0), 0);
         let mut r = 0;
         while r < rows {
             let mut r_end = r;
@@ -820,10 +823,13 @@ impl Grid<'_> {
             }
             (col..ncols).for_each(|c| to.cell(row, c, blank));
             to.end(row, false);
+            if cur_o.is_some() {
+                end = row;
+            }
             row += 1;
             r = r_end + 1;
         }
-        cur
+        (cur, end)
     }
 }
 
@@ -1577,8 +1583,8 @@ impl Vt {
     /// and CURSOR-ANCHORED. The MAIN screen REFLOWS (`reflow`): every logical
     /// line is re-cut at the new width, so a column change never crops a
     /// soft-wrapped row (and never hands a consumer that rejoins rows a line
-    /// with its middle cut out); on a row shrink the window slides down just
-    /// enough to keep the cursor row (the prompt), and the rows it slides
+    /// with its middle cut out); on a shrink the window slides down just
+    /// enough to keep the cursor's line (the prompt), and the rows it slides
     /// past are scrolled off, not lost -- under capture each becomes a
     /// Scroll boundary so a consumer's scrollback keeps them (xterm's
     /// behaviour on a shrink), whichever screen is showing. The main screen
@@ -4276,6 +4282,40 @@ keeps an arrangement, and $HOME/lib/halcyon.rc runs at every login (an empty one
         assert!(vt.cells[3].attrs & ATTR_WIDE != 0, "the left half keeps its width mark");
         assert!(vt.wrapped()[0] && !vt.wrapped()[1]);
         assert_eq!((vt.cx, vt.cy), (3, 1), "deferred at the end of the full row");
+    }
+
+    #[test]
+    fn a_shrink_keeps_the_end_of_the_cursors_line() {
+        // A carriage return leaves the cursor at the start of the line's last
+        // row; cut narrower, the line ends below the cursor.
+        let mut vt = Vt::new(10, 3);
+        vt.set_capture_events(true);
+        feed(&mut vt, b"one\r\nabcdefghijklmno\r");
+        assert_eq!((vt.cx, vt.cy), (0, 2));
+        vt.resize(4, 3);
+        // one | abcd | efgh | ijkl | mno: the cursor is on 'k'.
+        assert_eq!(lines_of(&vt), alloc::vec!["efghijklmno"], "to its last letter");
+        assert_eq!((vt.cx, vt.cy), (2, 1), "on the same cell");
+        assert_eq!(drive(&mut vt, b"").len(), 2, "what it slid past is history");
+        assert!(vt.top_continues());
+        // The same for a command line whose cursor went back to its start, in
+        // a screen that loses rows only.
+        let mut vt = Vt::new(4, 4);
+        feed(&mut vt, b"a\r\n$ abcdefgh\x1b[2A\x1b[3G");
+        assert_eq!((vt.cx, vt.cy), (2, 1));
+        vt.resize(4, 3);
+        assert_eq!(lines_of(&vt), alloc::vec!["$ abcdefgh"]);
+        assert_eq!((vt.cx, vt.cy), (2, 0));
+        // The cursor's row is never given up for the rows below it.
+        vt.resize(4, 2);
+        assert_eq!(lines_of(&vt), alloc::vec!["$ abcdef"]);
+        assert_eq!((vt.cx, vt.cy), (2, 0));
+        // Lines of their own below the cursor's move nothing.
+        let mut vt = Vt::new(4, 4);
+        feed(&mut vt, b"a\r\nb\r\nc\r\nd\x1b[2A");
+        vt.resize(4, 2);
+        assert_eq!(lines_of(&vt), alloc::vec!["a", "b"]);
+        assert_eq!((vt.cx, vt.cy), (1, 1));
     }
 
     #[test]

@@ -1,10 +1,13 @@
 // /power-key -- the power button (docs/POWER-DESIGN.md section 7).
 //
 // Warden-bound ("arm,pl061", persistent). probe finds out from the device tree whether a line
-// of the granted controller is the power button; a machine where none is has no use for this
-// driver, and it ends. serve keeps /ctl/power open for writing, which tells the kernel that
+// of the granted controller is the power button; where none is, the machine has no use for this
+// binding, and it ends. serve keeps /ctl/power open for writing, which tells the kernel that
 // somebody carries a shutdown through, and waits for a press or for a shutdown that a shell
 // began. Either way it carries it through itself (fshalt::carry): a driver starts no process.
+//
+// On a board whose button nobody can read yet the warden starts it as "thylacine,shutdown", for no
+// node of the tree and with no hardware at all: then it does the same without a button.
 //
 // An interrupt handle cannot be polled, so a thread waits for the interrupt and writes a byte to a
 // pipe, which fshalt::device polls beside the file. It has a thread of its own for the file server.
@@ -42,7 +45,7 @@ use libthyla_rs::process::pipe;
 use libthyla_rs::{t_burrow_attach, t_exit_group, thread};
 
 use fshalt::{carry::serve, device::Here};
-use power_key::{button, cell, Button, Latch, Regs};
+use power_key::{button, cell, without_a_button, Button, Latch, Regs};
 
 const HW: &str = "/hw";
 const POWER: &str = "/ctl/power";
@@ -112,18 +115,29 @@ struct Bound {
     irq: Irq,
 }
 
-/// None: this machine has no power button here.
-struct PowerKey(Option<Bound>);
+enum PowerKey {
+    /// This controller has no power button.
+    Nothing,
+    Button(Bound),
+    /// It was started for a machine without one.
+    Without,
+}
 
 impl Driver for PowerKey {
     fn probe(res: &BoundResources) -> Result<Self, Error> {
+        let without = without_a_button(res).inspect_err(|_| {
+            say!("power-key: a machine without a button, and it was given hardware or a name");
+        })?;
+        if without {
+            return Ok(PowerKey::Without);
+        }
         let (base, _) = *res.mmio.first().ok_or(Error::NoSuchResource)?;
         let Some(button) = find_button(base) else {
             say!(
                 "power-key: no line of the controller at {:#x} is a power button",
                 base
             );
-            return Ok(PowerKey(None));
+            return Ok(PowerKey::Nothing);
         };
         let mut va = DriverVa::new();
         let mmio = map_mmio(res, 0, &mut va)?;
@@ -143,12 +157,14 @@ impl Driver for PowerKey {
             },
             button,
         );
-        Ok(PowerKey(Some(Bound { latch, irq })))
+        Ok(PowerKey::Button(Bound { latch, irq }))
     }
 
     fn serve(self, _res: &BoundResources) -> Result<(), Error> {
-        let Some(bound) = self.0 else {
-            return Ok(());
+        let bound = match self {
+            PowerKey::Nothing => return Ok(()),
+            PowerKey::Button(bound) => Some(bound),
+            PowerKey::Without => None,
         };
         let power = OpenOptions::new()
             .read(true)
@@ -158,9 +174,17 @@ impl Driver for PowerKey {
                 say!("power-key: {} does not open: {:?}", POWER, e);
                 Error::Hardware
             })?;
-        let (bell, ringer) = pipe().map_err(|_| Error::Hardware)?;
+        let (bell, watched) = match bound {
+            Some(bound) => {
+                let (bell, ringer) = pipe().map_err(|_| Error::Hardware)?;
+                (Some(bell), Some((bound, ringer)))
+            }
+            None => (None, None),
+        };
         let mut here = Here::new(power, bell).map_err(|_| Error::Hardware)?;
-        watch(bound, ringer)?;
+        if let Some((bound, ringer)) = watched {
+            watch(bound, ringer)?;
+        }
         if libthyla_rs::io::stdout().write_all(b"READY\n").is_err() {
             say!("power-key: readiness line not written");
         }
@@ -169,7 +193,7 @@ impl Driver for PowerKey {
             Ok(()) => Ok(()),
             Err(e) => {
                 say!(
-                    "power-key: neither the button nor {} can be waited for: {}",
+                    "power-key: a shutdown cannot be waited for at {}: {}",
                     POWER,
                     e
                 );

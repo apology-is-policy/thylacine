@@ -11,7 +11,7 @@ license.workspace = true
 # lets `cargo test` run them on the host at all.
 [features]
 default = ["backend"]
-backend = ["dep:libthyla-rs", "dep:libtapestry"]
+backend = ["dep:libthyla-rs", "dep:libtapestry", "dep:kaua-term"]
 
 [lib]
 name = "aurora"
@@ -25,5 +25,7 @@ required-features = ["backend"]
 [dependencies]
 libthyla-rs = { path = "../lib/libthyla-rs", optional = true }
 libtapestry = { path = "../lib/libtapestry", optional = true }
+# The table of the keys only (`key`); no `bin`, so not the process.
+kaua-term = { path = "../kaua-term", default-features = false, optional = true }
 cornucopia = { path = "../lib/cornucopia" }
 vt = { path = "../lib/vt" }

@@ -114,6 +114,7 @@ use libthyla_rs::{
 use tapestryd::bound::Bound;
 use tapestryd::motion::AbsBase;
 use tapestryd::owed::{Debt, Owed, Push};
+use tapestryd::pointer::{add_steps, Unread};
 use tapestryd::va::VaWindow;
 
 /// Present-pressure window for the idle throttle (#164): two adjacent
@@ -10405,6 +10406,21 @@ impl Comp {
                 return true;
             }
         }
+        if ev.kind == TEV_SCROLL {
+            // Steps of the wheel are ADDITIVE too, and none may be dropped:
+            // unread ones sum, on every surface, past the moves that came
+            // between. A flick over a client that is not reading would
+            // otherwise fill the queue and take its surface away, and the wheel
+            // would dismiss a menu whose owner is frozen.
+            let unread = s.events.iter_mut().map(|e| match e.kind {
+                TEV_SCROLL => Unread::Steps(&mut e.value, e.mods),
+                _ if e.coalescible() => Unread::Passing,
+                _ => Unread::Other,
+            });
+            if add_steps(unread, (ev.value, ev.mods)) {
+                return true;
+            }
+        }
         if ev.kind == TEV_STORAGE {
             // Latest state replaces an unread offer; ctl validates delivered
             // old tokens too. No queue growth under repeated visibility flips.
@@ -11154,6 +11170,16 @@ impl Comp {
                     }
                     return;
                 }
+                // Nobody can aim at a card that the display does not show:
+                // its owner has not presented yet, or a stall keeps it back.
+                if pressed && (self.menu_card_shown(&m).is_empty() || self.owed.owes_at(m.rect)) {
+                    self.btn_owner[bi] = OWNER_SWALLOWED;
+                    #[cfg(feature = "test-mode")]
+                    {
+                        say!("tapestryd: press in menu {} swallowed: it is not on the display", m.n);
+                    }
+                    return;
+                }
                 Some(m.n)
             }
             None => {
@@ -11263,7 +11289,7 @@ impl Comp {
     }
 
     /// Wheel scroll (signed delta) at the current pointer position.
-    /// Non-droppable (discrete steps; losing one skips content).
+    /// Non-droppable (losing a step skips content); unread steps sum.
     pub fn ptr_scroll(&mut self, delta: i32, mods: u16) {
         // 9.2: the capture takes the wheel too (nothing under a moving
         // boundary may scroll by it).
@@ -11271,23 +11297,6 @@ impl Comp {
             return;
         }
         if let Some((n, _, _)) = self.ptr_route(self.ptr_x, self.ptr_y) {
-            // The H-3c round F4: wheel deltas to the placed MENU sum at the
-            // back of its queue (the REL discipline): its owner reads the
-            // delta (the list scrolls by it), and a frozen owner's queue
-            // must not wedge under a scroll storm -- the wedge would be a
-            // dismiss, but by the wrong mechanism and past the WEDGED
-            // control. Content surfaces keep the discrete-step class.
-            if self.menu.map_or(false, |m| m.n == n) {
-                let t = self.tick;
-                if let Some(s) = self.surf_mut(n) {
-                    if let Some(e) = s.events.back_mut().filter(|e| e.kind == TEV_SCROLL) {
-                        e.value = (e.value as i32).saturating_add(delta) as u32;
-                        e.mods = mods;
-                        e.tick = t;
-                        return;
-                    }
-                }
-            }
             let ev = Tevent {
                 kind: TEV_SCROLL,
                 code: 0,

@@ -213,6 +213,10 @@ one_gate() {
             return 1
         fi
         skipped=$((skipped+1)) ;;
+    NO-NETD)
+        echo "check-arc-gates: FAIL -- $label did not run: warden announced no netd. Either the guest was started" >&2
+        echo "    without a network device (THYLACINE_NO_NET=1), or its driver did not come up: see warden's lines." >&2
+        return 1 ;;
     DECLINED)
         if [[ -z "$decline_prose" ]]; then
             echo "check-arc-gates: FAIL -- $label reports DECLINED, but this gate has no" >&2
@@ -657,6 +661,22 @@ joey: CLADE-GATES cl4=PASS gl=PASS storm=MISSING cxx=PASS"
     # GH: a skip claim backed by another probe's skip line only.
     expect_go GH-wrong-skip-line 1 -              "${GO_PASS_ALL/fs=PASS/fs=SKIPPED}
 $(go_skip_prose exec)"
+    # GS: where warden announced no netd, joey leaves go-net out under a state of its own.
+    # The suite's guest has a network device, so here that is a failure and no skip, also
+    # behind an earlier boot in the same log whose go-net was skipped for another reason.
+    GO_NONETD="${GO_PASS_ALL/$(go_pass_prose net)/joey: go-net left out: warden announced no netd}"
+    GO_NONETD="${GO_NONETD/ net=PASS/ net=NO-NETD}"
+    expect_go GS-no-netd         1 -              "$GO_NONETD"
+    expect_go GS-behind-a-skip   1 -              "$GO_SKIP_ALL
+$GO_NONETD"
+    checked=$((checked+1))
+    said="$(check_go_log "$TMP/GS-no-netd.log" 2>&1 || true)"
+    if [[ "$said" == *"did not run: warden announced no netd"* ]]; then
+        printf '  ok   %-42s the reason is named\n' "GS-in-words"
+    else
+        printf '  FAIL %-42s the reason is not named\n' "GS-in-words"
+        fails=$((fails+1))
+    fi
     # GI: the fs prefix must not read goroutines' or another key's value.
     expect_go GI-key-prefix      1 -              "${GO_PASS_ALL/ fs=PASS/ xfs=PASS}"
     require_go=1
