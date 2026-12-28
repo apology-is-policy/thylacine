@@ -23,6 +23,66 @@ needed the operator.
 
 ---
 
+## 2026-12-28 -- Leda, with Astra: a machine whose disks are on an SD card
+
+The uConsole has one disk, an SD card, and both of Thylacine's disks are partitions of it. Until this run nothing in the system could read one. Now there is a driver (`usr/lib/sdhci`), a server that offers the two partitions as two files (`usr/cardfs`), a first program that starts Stratum on such a file instead of on a virtio disk, a Stratum that takes its disk as an open file (`--device-fd`), and, Astra's part, a Warden that finds the controller in the device tree, gives the server exactly that window and nothing else, and refuses the start if it cannot.
+
+**What the operator decided** (votes 39 to 42): the table's form and the words of the command line; one server with two files and no new protocol; a server that died is not started again, the console says so and asks for a restart.
+
+**The first review found that no start from a card could have worked** (round 53: P0 1, P1 0, P2 2, P3 16). The server offered itself as one kind of service and the first program opened it as another. The server's 38 tests were green, and so was the first program's checker with its 32 planted faults: each side's made-up kernel had the other side's habit built in. A made-up kernel has to refuse what the real one refuses. What else came of it:
+
+- After it has said READY, the server must not need memory it does not have yet: the machine may be short of memory, and the way to get some is to write to the disk that this server holds. It touches every page of itself first.
+- A request had no end of its own. A slow card could have held a write for 21 minutes; it is 30 seconds now, and what was not written is said.
+- QEMU up to 11.0.0 ignores a controller's reset of two lines in one write. They are reset one after the other, as Linux does.
+- A card with a cache of its own that is switched on is refused: nothing in the driver would flush it.
+
+**A wrong count that I passed over.** The list of planted faults held 176 entries and the run reported 175. One name stood twice, so one fault was never planted. I had read both numbers. The list is written so now that a doubled name does not compile; 264 were planted and all 264 were seen (GitHub run 52326743423), and one more came after it.
+
+**A machine without a button.** The review also found that the uConsole would have had nobody to carry a shutdown through: the program that does it was started for a power button alone, and the uConsole's button hangs on a chip that nothing reads yet. The same program now runs there without one. Nobody can tell it to go on without a save, so while one may still succeed it does not: it tries again after a minute, then after two, up to once an hour, and says each time that whoever cuts the power loses what is not saved.
+
+**A defect of every machine, found on the way.** Astra saw that the program that keeps the shutdown starts before the disks, looks once for a file server, finds none, and believes for good that there never was one. If the file server then came and died, a shutdown said "nothing is left to save" and switched the machine off. That was on `main`, and on every machine, since the program was written. What was not saved was lost already by then; that nobody was told is the defect. It looks again when the machine is up and at each try. One moment is left in which it can still be wrong, and the design says which.
+
+**Stratum** got two cures on the way: a flush that a signal interrupted counted as a flush that had lost data, and a lock on its disk was left out on Thylacine because an old comment said there was none.
+
+**The second review** looked at the cures of the first (round 54, two reviewers: P0 0, P1 0, P2 2, P3 11; all cured):
+
+- P2, the card's driver: a card may find an error while it sends the data of a read, and says so in its answer to the *next* command, once. The driver never asked, so the read counted as good, the write that came next was blamed, and from then on no save could succeed until a restart. A read ends with a question of its own now.
+- P2, the shutdown: without a button, on a card, a save that has failed for good can never be made. The keeper tried once an hour for ever. It says so now, and the machine goes a minute later. This changes what vote M133 meant for a machine on which nobody can insist: the operator decided on the same day that it is right (vote 43: "Say so, off in a minute"), until the button can be read.
+- The start had no end as a whole, and the Warden gives up after 10 s without a reason. It has one now, 8.5 s, so the console hears what the card did.
+- A card that says that it has registers for a cache of its own, and does not give them, was taken as one without a cache. It is refused, as Linux does.
+- Stratum asked for a write lock on a disk that it was given for reading.
+
+**One more, found by Astra by reading.** The way back after an error had 5 s of its own and did not look at the start's end: 9.35 s on the made-up card, if the driver sleeps after each command. I had written that no start takes longer than 8.6 s, from a test that could not see this one. Its faults stopped after some hundred commands; those that were meant for the start's first sector hit a read after the start, since the start had begun to read that sector itself; and the driver never slept. I needed three tries to make the test fail without the cure. In between, my own helper ran the old program after a compile error and reported its result.
+
+**The third look** at the driver's cures alone (P0 0, P1 0, P2 0, P3 4; all cured) said that the first cure had gone too far: a read whose blocks had all come was thrown away if the card said anything odd about the end of it, and a chip that did so each time would have left no disk at all. Nobody has seen this chip yet. Three such things are excused now, once the blocks are there. The reviewer also found on their own the hollow part of my test, and called the way back sound where Astra had just shown that it was not: their made-up driver never slept either.
+
+**The first starts from a card** (2026-12-28, 17:17Z to 19:45Z). None of the reds was the driver's:
+
+- *No card answers*, twice. True: QEMU's card slot is not wired to this controller. My design said it was, and I had never looked. A card is given to the controller by name; the state registers show it, with an empty slot as the control (Astra's idea).
+- *go-net*, fatal, on a machine without a network, which joey says it can do without. Cured. My first cure said "warden found no network device", which joey cannot know, and used a state that an older boot in the same log could vouch for: both found by Astra.
+- *EACCES* for every program of a container with the grant of /net. An empty /net from an earlier start lies on the pool, viv bound it MNOEXEC, and that rule goes by device. A defect of every machine whose netd does not come up. Cured.
+- *No secure attention*: my command line lacked `thylacine.serial-sak=1`. The kernel was right.
+- `ls-power`, boot 3, on the Mac: a watch of 120 s over a start of 120.4 s. Nine starts of that run took 119 to 141 s. Cured; the same step took 120.5 s when it passed.
+
+The review of these cures (round 54D: P0 0, P1 0, P2 0, P3 7, all cured) said what I had not seen: before, a lost netd had turned every scenario red, by go-net's end; with my cure the suite alone would have noticed.
+
+**The Linux probe on a machine without a network.** Without a network the container with the Linux probe stayed out as a whole, since it is granted `/net`: 294 of its 439 marks, which need no socket, were lost with it. It has a twin now, `/vivarium/pheno-offline`, and joey runs that one instead. A user's copy of it passed on the emulated Pi (20:21Z, status 0, 32 s).
+
+The review of it (round 54E: P0 0, P1 0, P2 1, P3 2, all cured) found that the new step of `viv-run.exp` could not have passed on any machine. It wrote into a file of the pool as an ordinary user. `build.sh` gives that file 0666, and the bake gives every plain file 0644 and the system for an owner. I had asked myself that very question an hour before, read the `chmod`, and called it sound. The start on the Pi could not show it either, for there the bundle was the user's own. The other two: 54 scenarios did not notice a lost network driver, since the check stood in the login alone; and four checks that need no socket had been left out.
+
+**Three lines of that file that nothing could pass.** The one above was the first. The second: for `/net` and `/env` the scenario opened a second `ut` at the console, unmounted there, and left it with `exit`. A program that the console's shell starts gets an input that has ended, by design, so the second shell was gone at once, the unmount ran in the login's own shell, and `exit` ended the session. The third: `echo offline-is-$(head ..)` prints two words, since only `^`, `~` and `=` join pieces in `ut`. Two runs on the Mac found one each (21:51Z and 22:20Z), and both reviews had read them. I wrote all three in one afternoon without typing one of them into a machine. They are cured, and a line for a scenario is typed at a guest before it is written down.
+
+**Two sets of marks for one thing.** The server touched each page of itself before READY, with marks of its own in the linker script. Corona's heap branch, which landed first, has a call in the library for the same (`memory::have_own`), with marks of its own at the same places. The merge conflicted on exactly these lines, and git took the answer that I had given it in a trial merge that afternoon: the library's marks stay. The other half of that answer, the server's own code, is in no conflict, so git said nothing of it: it still named the marks that were gone and would not have linked. Read before the bake, and cured as in the trial: the library's call says no where my touch would have ended the program.
+
+What was seen in the end, on QEMU 10.0.11's Raspberry Pi 4: READY 0.1 s after the bind, both file servers from the card, joey's ladder with its root there, a login, 40,000,000 bytes read in 9 s, 124 pages of the server before and after (a stable size; not a proof that it never allocates), `fshalt` under an imperium in 1.8 s from the request to the end of the power, and a second start from the same card, which had the line that the first wrote and never synced, and refused the container that wants a network. One request took 3 s there, while I wrote 118 MB to the same microSD beside it. I had put that down to my copying. Measured since: 5,430 requests of a start and five writes, none over 283 ms, copying or not; only reads that the host had to fetch from its own busy card were slow, one of 159 with 1,085 ms. So it is likely, and not shown. Nothing of this says anything about a real card.
+
+**The two starts of the landing tree** (023f59c47, 21:42Z to 22:15Z, a pool fresh from the bake): the card served 0.1 s after the bind in both; the Linux probe's twin passed in both; 40,000,000 bytes in 8 s; 165 pages of the server before and after; everything saved and the power off 1.9 s after the request; the line that nobody synced was there in the second start. My script said FAIL all the same: it waited for `no network is mounted there`, and viv said `/net is unreachable`. On this pool nothing had ever made a `/net`, and that is viv's sentence for it. The sentence I had waited for belongs to a pool with an older start behind it, as the first card had been.
+
+**What the same two starts showed besides.** The first ended as in a cut of the power. A file whose writing had ended about 115 s before came back with 14.4 of its 20 MB, and one that had ended 25 s before was not there. Nothing was damaged: Stratum commits when a program syncs, under pressure and at an orderly end, and the timer of its design was never built. For a machine with a battery that is too little. No pool is to be written on the real unit before it is there.
+
+**What was run on the tree that landed.** On the Mac, 023f59c47 (this tree without its last two commits to `viv-run.exp` and this entry): a fresh `--config ci` bake; 13 host checkers that GitHub's machines have no tools for; the kernel suite, 3,435 of 3,438 with 3 skipped; `ls-power` (558 s), `ls-system-disk`, `ls-system-disk-no`, `ls-ci`; `viv-run` on 889a04b1d, the same image, green at the third try. On GitHub (run 52389705382) the other host checkers, beside main's: the same are red on both sides, for want of a tool or an argument there. On the emulated Pi the two starts above. The landing changes nothing in the kernel. Not run: the full CI gate, the sanitizers, and anything on the real board.
+
+
 ## 2026-12-28 -- aux: the line that `cat` did not show
 
 The operator walked the first disk image of the Mac app and wrote: `cat /mnt/mac/snarf` shows nothing, and longer text lacks its last line. The clipboard was innocent; `cat` of any file without a line break at its end did the same, and had since the prompt was first drawn. The bytes were printed. The prompt then begins with a carriage return and erases from there.
