@@ -230,9 +230,9 @@ pub enum Record {
         /// `cursor`, so halcyond can rejoin soft-wrapped grid rows into logical
         /// lines and paint the normal-mode live view proportional (PL-4), the
         /// same rejoin ScrollOff enables for scrollback (PL-3). `wrapped.len()`
-        /// is the grid's row count. NOT diffed: a wrap flag only ever changes
-        /// together with a cell write in the same row, so the snapshot rides
-        /// the very diff it is coherent with. On the alt screen it is the alt
+        /// is the grid's row count. Compared like the cursor: a screen
+        /// erased from the start of a row ends the join of the row above it,
+        /// and the cells of both may be what they were. On the alt screen it is the alt
         /// buffer's flags (unused there -- the alt screen renders the raw mono
         /// grid, not the proportional join).
         wrapped: Vec<bool>,
@@ -281,6 +281,7 @@ const SMALL_BYTES: usize = 128 * 1024;
 pub struct Room {
     vt: vt::Room,
     shadow: Vec<Cell>,
+    wrapped: Vec<bool>,
     out: Vec<u8>,
 }
 
@@ -292,10 +293,11 @@ impl Room {
         let mut small = Vec::<u8>::new();
         small.try_reserve_exact(SMALL_BYTES).ok()?;
         core::hint::black_box(&small);
-        let (mut shadow, mut out) = (Vec::new(), Vec::new());
+        let (mut shadow, mut wrapped, mut out) = (Vec::new(), Vec::new(), Vec::new());
         shadow.try_reserve_exact(cells).ok()?;
+        wrapped.try_reserve_exact(rows).ok()?;
         out.try_reserve_exact(out_bytes(cells, rows)).ok()?;
-        Some(Room { vt: vt::Room::take(cells, rows)?, shadow, out })
+        Some(Room { vt: vt::Room::take(cells, rows)?, shadow, wrapped, out })
     }
 }
 
@@ -307,10 +309,10 @@ fn out_bytes(cells: usize, rows: usize) -> usize {
 
 /// A terminal of `cols` x `rows` that captures, and its producer, in `room` if there is one.
 pub fn terminal(cols: usize, rows: usize, pal: Palette, room: Option<Room>) -> (Vt, Producer) {
-    let (room, shadow, out) = room.map_or_else(Default::default, |r| (r.vt, r.shadow, r.out));
+    let (room, shadow, wrapped, out) = room.map_or_else(Default::default, |r| (r.vt, r.shadow, r.wrapped, r.out));
     let mut vt = Vt::in_room(cols, rows, pal, room);
     vt.set_capture_events(true);
-    let prod = Producer::in_room(&vt, shadow, out);
+    let prod = Producer::in_room(&vt, shadow, wrapped, out);
     (vt, prod)
 }
 
@@ -328,6 +330,8 @@ pub struct Producer {
     // The top flag as last emitted (a flip with no cell change -- a bare LF
     // scrolling a wrapped row off -- still earns a CellDiff).
     last_top: bool,
+    // The wrap flags as last emitted, for the same reason.
+    last_wrapped: Vec<bool>,
     // Whole frames, and at the end the ScrollOff that is not: where it begins, and its rows so far.
     out: Vec<u8>,
     rows: Option<(usize, u32)>,
@@ -340,16 +344,18 @@ impl Producer {
     /// Seed the shadow from the vt's current (blank) screen, so the first
     /// CellDiff diffs the first paint against blank.
     pub fn new(vt: &Vt) -> Producer {
-        Producer::in_room(vt, Vec::new(), Vec::new())
+        Producer::in_room(vt, Vec::new(), Vec::new(), Vec::new())
     }
 
-    fn in_room(vt: &Vt, mut shadow: Vec<Cell>, out: Vec<u8>) -> Producer {
+    fn in_room(vt: &Vt, mut shadow: Vec<Cell>, mut last_wrapped: Vec<bool>, out: Vec<u8>) -> Producer {
         shadow.extend_from_slice(&vt.cells);
+        last_wrapped.extend_from_slice(vt.wrapped());
         Producer {
             shadow,
             cols: vt.cols,
             last_cursor: (vt.cy as u16, vt.cx as u16, vt.cursor_visible),
             last_top: vt.top_continues(),
+            last_wrapped,
             out,
             rows: None,
         }
@@ -361,6 +367,8 @@ impl Producer {
         let (old, out) = (core::mem::replace(&mut self.shadow, room.shadow), core::mem::replace(&mut self.out, room.out));
         self.shadow.extend_from_slice(&old);
         self.out.extend_from_slice(&out);
+        let old = core::mem::replace(&mut self.last_wrapped, room.wrapped);
+        self.last_wrapped.extend_from_slice(&old);
     }
 
     /// Process one chunk of what the program printed (the caller must have set
@@ -533,8 +541,8 @@ impl Producer {
     }
 
     // Diff `current` against the shadow; emit a CellDiff iff a cell changed,
-    // the cursor moved, or the top flag flipped, then update the shadow + last
-    // cursor + last top flag. A geometry mismatch (should only happen via
+    // the cursor moved, or a wrap flag or the top flag flipped, then update the
+    // shadow and what was last emitted of the others. A geometry mismatch (should only happen via
     // resize, which sends the screen whole) is resynced without emitting
     // garbage.
     fn changes(&mut self, current: &[Cell], cursor: (u16, u16, bool), wrapped: &[bool], top_continues: bool, write: Write) {
@@ -552,12 +560,13 @@ impl Producer {
                 n += 1;
             }
         }
-        if n == 0 && cursor == self.last_cursor && top_continues == self.last_top {
+        if n == 0 && cursor == self.last_cursor && top_continues == self.last_top && wrapped == self.last_wrapped {
             self.out.truncate(at);
             return;
         }
         wire::end_cells(&mut self.out, at, n, wrapped, top_continues);
         (self.last_cursor, self.last_top) = (cursor, top_continues);
+        self.set_wrapped(wrapped);
     }
 
     /// Every cell of `current` as one CellDiff (the consumer redraws the whole
@@ -568,12 +577,19 @@ impl Producer {
         // Recorded like the cursor: the next incremental diff compares
         // against what was last EMITTED, and this is an emission.
         self.last_top = top_continues;
+        self.set_wrapped(wrapped);
         self.ship(SHIP_BYTES, write);
         let at = wire::begin_cells(&mut self.out, cursor);
         for (i, c) in current.iter().enumerate() {
             wire::put_change(&mut self.out, (i / self.cols) as u16, (i % self.cols) as u16, c);
         }
         wire::end_cells(&mut self.out, at, current.len() as u32, wrapped, top_continues);
+    }
+
+    // In the memory it has: no screen has more rows than its room.
+    fn set_wrapped(&mut self, to: &[bool]) {
+        self.last_wrapped.clear();
+        self.last_wrapped.extend_from_slice(to);
     }
 
     fn reset_shadow(&mut self, to: &[Cell], cursor: (u16, u16, bool)) {
@@ -1071,6 +1087,40 @@ mod tests {
         out.clear();
         // A no-op feed (unknown-but-parsed escape, no cell/cursor change).
         p.feed(&mut vt, b"\x1b[0m", &mut out); // SGR reset, cursor unmoved
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn a_wrap_flag_that_ends_alone_is_shipped() {
+        // Four cells and a blank that went round the edge; the erase of that
+        // blank changes no cell and does not move the cursor.
+        let mut vt = Vt::new(4, 3);
+        vt.set_capture_events(true);
+        let mut p = Producer::new(&vt);
+        let mut out = Vec::new();
+        p.feed(&mut vt, b"abcd \r", &mut out);
+        let flags = |out: &[Record]| -> Vec<Vec<bool>> {
+            out.iter()
+                .filter_map(|r| match r {
+                    Record::CellDiff { wrapped, .. } => Some(wrapped.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(flags(&out).last().unwrap()[..2], [true, false], "premise");
+        out.clear();
+        p.feed(&mut vt, b"\x1b[J", &mut out);
+        assert_eq!(flags(&out), [[false, false, false]]);
+        assert!(matches!(&out[..], [Record::CellDiff { changed, .. }] if changed.is_empty()));
+        out.clear();
+        p.feed(&mut vt, b"\x1b[J", &mut out);
+        assert!(out.is_empty(), "said once");
+        // The repaint after a resize says them too: narrower, the row runs on.
+        p.resize(&mut vt, 2, 3, &mut |frames| out.extend(records(frames)));
+        assert_eq!(flags(&out).last(), Some(&vt.wrapped().to_vec()));
+        assert_ne!(vt.wrapped(), [false, false, false], "premise: the resize set one");
+        out.clear();
+        p.feed(&mut vt, b"\x1b[m", &mut out);
         assert!(out.is_empty(), "{out:?}");
     }
 
