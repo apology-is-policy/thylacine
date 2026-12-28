@@ -1477,6 +1477,8 @@ pub extern "C" fn rs_main() -> i64 {
         return 1;
     }
 
+    // Nothing of a passphrase is echoed, so an arrow in it goes unseen.
+    let odd = user.contains(&0x1b) || pass.contains(&0x1b);
     let auth_res = unsafe { auth(conn, &user, &pass) };
     // The passphrase is consumed by auth; scrub login's copy on every path (A-F1).
     unsafe {
@@ -1489,6 +1491,9 @@ pub extern "C" fn rs_main() -> i64 {
                 Some(STATUS_UNFOUNDED) => b"login: this system has no owner yet, so nobody can log in\n",
                 _ => b"login incorrect\n",
             });
+            if odd && why != Some(STATUS_UNFOUNDED) {
+                write_out(b"login: an arrow key, a function key or Alt was pressed in what you typed\n");
+            }
             let _ = unsafe { t_close(conn) };
             return 1;
         }

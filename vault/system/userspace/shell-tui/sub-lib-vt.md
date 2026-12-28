@@ -193,6 +193,23 @@ the next smaller size pushed the shell's lines into the history to keep the wron
 The empty slot is a choice of ours: xterm keeps what an earlier program saved on its alt screen, and
 here a restore on a fresh one goes home.
 
+**A resize cuts the main screen anew.** `reflow` is one function for two callers, `Vt::resize`
+and halcyond's mirror of the grid, which must agree cell for cell. The rows that autowrap joined
+(`wrapped`) are one logical line again, each line is laid at the new width, and the cursor keeps
+its cell. When the result is higher than the screen, the window slides down just far enough to
+keep the cursor's line to its end, and never past the cursor's own row; the rows above it go out as
+`Boundary::Scroll`, so a consumer's history has them. The end of the line can lie below the
+cursor: after a carriage return the cursor stands at the start of the line's last row, and in a
+command line under edit it stands anywhere. Until 2026-12-28 the window kept the cursor's row
+only, and a narrower screen lost what the line had behind it: neither the screen nor the history
+showed the last letters. Two losses remain and are meant. A line with more rows behind the cursor
+than the screen can hold loses the last of them, since the cursor has to stay on its cell. Lines of
+their own below the cursor's are cut off by a lower screen: a program that put them there moves the
+cursor itself, and paints again at its `tty:winch`. The cursor keeps its letter, not its column: a resize that
+falls between a carriage return and its line feed, behind a line longer than a row, lets the next
+line begin in the middle of a row (OPEN-BUGS 2026-12-28; the mirror cannot tell such a cursor from
+one that an editor moved there).
+
 **Boundary capture is off by default.** With `set_capture_events(false)` --
 the console renderer's state -- the leaf handlers push nothing and every path
 is byte- and allocation-identical to before the KT-1 machinery existed. The
@@ -459,8 +476,8 @@ beyond the two grid buffers and the (empty, on that path) queues.
 
 - **Currency (2026-09-28): this dossier was brought current for TC-1, TC-1b and FL-1 only.**
   The vt's changes between 2026-09-05 and 2026-09-22 (about 1200 lines: the
-  PL-3/PL-4 soft-wrap flags, `top_continues`, the reflowing resize, the palette
-  seam) are not yet described here. Dating this edit stopped `quaestor stale`
+  PL-3/PL-4 soft-wrap flags, `top_continues`, the palette seam) are not yet described
+  here; the reflowing resize is, since 2026-12-28. Dating this edit stopped `quaestor stale`
   from flagging the dossier, so the debt is recorded here instead.
 
 ## Provenance
