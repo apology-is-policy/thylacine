@@ -65,7 +65,7 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**851 owned · 33 unowned · 884 files (96% owned) · ~13236 unswept lines.**
+**854 owned · 33 unowned · 887 files (96% owned) · ~13236 unswept lines.**
 
 Excluded as harness and counted here rather than dropped: **108 files, ~56228 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
@@ -131,7 +131,7 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56228 li
 | usr/virtio-net-loop | 1 | 0 | 0 |
 | usr/virtio-serial | 4 | 0 | 0 |
 | usr/viv | 2 | 0 | 0 |
-| usr/warden | 1 | 0 | 0 |
+| usr/warden | 4 | 0 | 0 |
 
 ### Unowned, largest first
 
