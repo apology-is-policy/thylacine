@@ -7,26 +7,59 @@ code:
   - usr/warden/src/main.rs
   - usr/warden/src/lib.rs
   - usr/warden/src/card.rs
+  - usr/warden/src/board.rs
+  - usr/warden/src/cm4.rs
+  - usr/warden/examples/cm4-query.rs
+  - tools/host-tests/warden-owner.rs
   - usr/warden/examples/qemu-card.rs
   - tools/test-warden-card.py
   - tools/host-tests/warden-card.rs
   - usr/warden/Cargo.toml
 audit: hard
-guarded-by: [inv-i34]
+guarded-by: [inv-i34, inv-i15]
 validated-by: [prose, gate-smp]
 locks: []
 hazards: []
 abis: []
 design:
-  - docs/BOARD-STORAGE-DESIGN.md sections 4 and 6-8
+  - docs/BOARD-STORAGE-DESIGN.md sections 4, 6-8 and 11
+  - docs/BOARD-MEMORY-DESIGN.md section 20
   - docs/BOARD-CARD-WARDEN.md
   - docs/POWER-DESIGN.md section 7
   - docs/MENAGERIE.md sections 3-6
   - docs/COMPOSITOR-SUPERVISION.md section 3
   - docs/NET-SUPERVISION-DESIGN.md section 3
 created: 2026-08-04
-updated: 2026-12-28
+updated: 2026-12-29
 ---
+## Private CM4 runs from RAM (2026-12-29)
+
+The only entry for the diagnostic is the `cm4-query` example. It starts
+[[sub-board-owner]] alone with `ask-only`. No ordinary driver discovery,
+card binding, fd 3, login or restart runs in that profile. Its successful
+exit means that the observation ran to completion. The query cannot
+establish a reset card, settled signalling or maintained clock bounds.
+
+`board.rs` validates the CM4 root, mailbox phandle and SoC translations.
+The grant exposes a 64-byte register window at 0xfe00b880 in a 4 KiB
+page shared with VCHIQ and USB. Neither can receive that page here.
+The owner allocates one DMA page. The 4 KiB limit applies per object.
+The kernel sets aside the backing of a page whose address it told to
+this driver, including after a timeout or exit ([[inv-i15]]).
+
+The comparison entry in `cm4.rs` is a library function with no installed
+caller. Check the slot, its clock and both supplies before spawning.
+Start the shutdown keeper, then the owner. Only it inherits the record
+writer at fd 3. Check [[sub-emc1]] through EOF and require exact readiness
+with both children live inside a single deadline. Then grant cardfs its
+own page and the read-only profile. Monitor the owner's stdout through
+probe and service. A hangup revokes the record even when the owner is
+alive. A single question and fresh answer gate publication and another
+pair follows clean server exit. A dedicated first program must withhold
+its own result until then. Stop the consumer first on failure, never
+signal an uncertain PID and never restart or reassign a grant. For
+timing, self-review and test limits see `docs/BOARD-CARD-WARDEN.md`.
+
 ## Required card storage (2026-12-28)
 
 The ordinary entry point refuses a card boot until a trusted board owner can
@@ -40,7 +73,7 @@ It passes one resolved grant to the descriptor and allowance builders
 ([[inv-i34]]). The descriptor names 256 bytes, the actual allowance one
 page wholly inside that range. Polling needs no IRQ or DMA. Only the server
 maps registers. The two words behind its descriptor describe the controller
-input rate ceiling and the signalling voltage.
+input rate bounds and the signalling voltage.
 
 After ordinary binds succeed a card boot requires a shutdown keeper
 ([[sub-shutdown]]). Reuse one live, ready power key. If none bound,
@@ -59,7 +92,7 @@ executes that check on Warden's actual descriptor at each launch.
 For the card server Warden supplies `emmc2-hz=<least>-<most>` and the
 signalling voltage. The host test passes all words after the grant
 to the real cardfs parser. The QEMU example must give the same input
-rate at both ends and leave the pool writable. The proposed physical
+rate at both ends and leave the pool writable. The physical
 read test in BOARD-STORAGE-DESIGN §11 requires `read-only` as well.
 Warden then waits for cardfs to post `/srv/card` and say `READY`, checks
 both children for exit, then reports its own readiness (`STAYING` without

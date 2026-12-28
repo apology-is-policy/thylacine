@@ -1,7 +1,7 @@
 # Warden and the CM4 card server
 
-28 December 2026. This is the broker part of
-[the board storage design](BOARD-STORAGE-DESIGN.md), sections 4 and 6–8.
+29 December 2026. This is the broker part of
+[the board storage design](BOARD-STORAGE-DESIGN.md), sections 4, 6–8 and 11.
 The first broker changes build on Leda's card server at `37143511f`.
 The first QEMU boot through both disk services used `9047268ea`
 and reached a disk-backed root. It needs the byte service fix, bounded
@@ -334,8 +334,111 @@ each link before relying on `imperium power` and `fshalt`.
    prove the physical wiring or authorize the SD voltage and clock.
    Keep the QEMU Warden off hardware.
 
+## Private CM4 runs from RAM (section 11, 29 December)
+
+These runs need an isolated first program with the normal Warden authority
+and boot namespace, including `/hw`, `/bin` and `/dev/null`. Use a RAM
+root, no card disk words and no QEMU marker. Neither path is available
+through a flag to the installed Warden. Neither runs ordinary discovery,
+restarts a driver or admits another service to the mailbox page.
+
+### First read the firmware alone
+
+Build the owner and the diagnostic from the same tree. After applying
+the vendored patches as above, run
+
+```sh
+(
+    cd usr
+    cargo build --locked --offline --release -p board-owner
+    cargo build --locked --offline --release -p warden --example cm4-query
+)
+```
+
+The two artifacts are `board-owner` and `examples/cm4-query`. The latter
+starts only `/bin/board-owner` with `ask-only`, null input and no fourth
+descriptor. It does not resolve or grant a slot. Allow 10 seconds for
+`READY\n`, then 75 seconds for a clean exit. The owner prints the first
+four answers, changes and a summary on the console. An exit of zero
+means the observation completed. A missing measurement or a selector
+at 1.8 V can be useful diagnostic output. Neither permits card access.
+
+Warden follows the firmware's mailbox phandle, checks the low DMA alias
+and translates the entire page through the 1/1 SoC bus below a 2/1 root.
+A contradictory `linux,phandle`, duplicate definition or oversized tree
+fails before launch. The walk admits 2,048 nodes, 256 children per node
+and 255 bytes per node path. The descriptor carries `0xfe00b880+0x40`.
+The actual allowance covers `0xfe00b000+4096`, including VCHIQ and the
+second USB window. Neither driver may bind here. The owner has no IRQ
+or service posting right. Its DMA ceiling of 4,096 bytes is per object.
+The owner allocates one object. Once told to this driver, its address
+stays set aside on final release even if firmware could still write it
+(BOARD-MEMORY-DESIGN section 20).
+
+### Then compare without writing
+
+`warden::cm4::read_only` has no installed caller. Before selecting it,
+establish the clock bounds, a known card reset and settled 3.3 V
+signalling independently. Supply a dedicated RAM first program with
+known comparison data and a wrong-data control. No login, automount
+or writable pool may race that client.
+
+1. Warden also checks the slot at `0xfe340000`, its clock provider and
+   channel 51, both supplies, selector polarity and settling declaration.
+   These describe wiring. They cannot establish its current state.
+2. Start the buttonless shutdown keeper with its empty hardware allowance.
+   Give only the owner the writer of a new pipe as fd 3 (`record=3`).
+   Close the parent copy immediately after spawn. One monotonic 10-second
+   deadline covers the 16-byte EMC1 record, EOF, exact `READY\n` on
+   stdout and live children. The two streams may arrive in either order.
+3. Match the record to the translated slot and the fixed profile. Require
+   a quiet, open owner reply pipe. Only then give cardfs the controller,
+   `emmc2-hz=71000000-140000000`, `emmc2-io-mv=3300` and `read-only`.
+   Give it a separate 10 seconds. Poll the owner's stdout alongside the
+   server's readiness pipe. Its closure withdraws the record even if the
+   owner is still alive and blocked printing the reason.
+4. After cardfs reports ready, ask the owner with a single `?` on stdin.
+   Require a fresh `SAME\n` within five seconds. There is only one
+   outstanding request. Reject already queued or surplus bytes. Freshness
+   also depends on the trusted owner starting its query after taking the
+   byte. Only now send `STAYING\n` to PID 1. The server posts before
+   readiness, so the sole reader must wait for this line before opening it.
+5. Keep polling the reply pipe with at most 100 ms between child checks.
+   On a clean server exit require one more fresh answer. The first
+   program accepts the comparison only if the byte checks and Warden's
+   exit both succeeded. Any failure voids the whole run, including reads
+   in flight. A process exit cannot cancel a command already in the card.
+
+Targeted waits retire exited PIDs. A wait error drops the uncertain PID
+from cleanup. Unwinding attempts to stop the server before the owner and
+the keeper. A failed kill can leave a child alive. Never grant a replacement
+or continue to another trial within that boot. The watch detects loss
+after the fact and cannot prove stability between samples.
+
 ## Verification and remaining work
 
+* On 29 December with the board owner at `407c18dfa`, 32 Warden
+  tests passed on ARM64 Linux. All 42 planted faults compiled and
+  failed the intended test. This includes 238 record and readiness
+  split/order combinations in the clean run. The initial harness
+  build exposed a private test-double accessor (E0624), now visible
+  to the parent test module. An early run then caught a queued
+  `SAME` before controller launch. Check for pending bytes both
+  before the grant and around each request. The paired review of
+  the owner protocol added revocation by stdout closure with the
+  process still alive, tested during probe and after publication.
+  Self-review traced descriptor inheritance, page rounding, disposal
+  of outstanding DMA, targeted waits and cleanup order. The host
+  tests substitute the process, time and hardware interfaces.
+* The offline locked release build with Rust 1.98.1 linked
+  `board-owner`, `power-key`, `cardfs`, Warden, both examples and a
+  temporary entry calling `read_only` for `aarch64-unknown-none`.
+  Only the temporary link contained `record=3`, the physical bounds
+  and `read-only`. Only the diagnostic contained `ask-only`. Neither
+  ordinary Warden nor the QEMU example contained the owner name.
+  The build emitted the toolchain warning for `outline-atomics`.
+  These are link and string checks. No guest or physical run of the
+  new owner pair is claimed here.
 * On the section 11 draft at `6d824e5cd`, the ARM64 Linux host
   reproduced E0425 in the Warden harness. It still called the retired
   `cardfs::boot::input_hz`. The repaired harness passes the whole
@@ -422,8 +525,8 @@ each link before relying on `imperium power` and `fshalt`.
   If that request fails it tries a nonblocking reap and fails boot.
   If termination fails, the child may still be alive.
   No replacement is started.
-* Physical boot still needs a trusted board owner to attest settled
-  3.3 V signalling and clock bounds across card access. The supplied
+* Physical boot still needs independent evidence of a reset card,
+  settled 3.3 V signalling and clock bounds throughout access. The supplied
   Linux sample reported selector high and 1.8 V. Clock 12 measured
   99,997,560 Hz while Linux reported 100,000,003 Hz. Treating the sample
   as a ceiling could pick a divisor of 250 and exceed 400 kHz. Neither

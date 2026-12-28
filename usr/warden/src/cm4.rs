@@ -1,0 +1,362 @@
+//! Two private RAM programs, never selected by Warden's installed entry.
+//! BOARD-STORAGE-DESIGN §11. Only the second program can start cardfs.
+
+use super::libthyla_rs;
+use super::{
+    board, card, driver_command, spawn_driver, start_required, stop_required, Hardware,
+    READY_POLL_MS,
+};
+use super::{monotonic_ns, sleep, Child, Duration, File, PollEvents, PollSet, PollTimeout, Stdio};
+use super::{Read, Write};
+use alloc::string::String;
+use libdriver::supervise::READY_WAIT_MS;
+
+type Result<T> = core::result::Result<T, &'static str>;
+const MS: u64 = 1_000_000;
+
+// Own each child until reaped. There is no any-child wait here. On a
+// wait error the PID may no longer be ours, so never signal it again.
+struct Watch(Option<Child>);
+
+impl Watch {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn child(&mut self) -> Result<&mut Child> {
+        self.0.as_mut().ok_or("lost child")
+    }
+
+    fn ended(&mut self) -> Result<bool> {
+        match self.child()?.try_wait() {
+            Ok(None) => Ok(false),
+            Ok(Some(status)) => {
+                self.0.take();
+                if status.success() {
+                    Ok(true)
+                } else {
+                    Err("child failed")
+                }
+            }
+            Err(_) => {
+                self.0.take();
+                Err("cannot track child")
+            }
+        }
+    }
+
+    fn live(&mut self) -> Result<()> {
+        if self.ended()? {
+            return Err("required child exited");
+        }
+        Ok(())
+    }
+
+    fn output(&mut self) -> Result<File> {
+        self.child()?.stdout.take().ok_or("no readiness pipe")
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.take() {
+            stop_required(child);
+        }
+    }
+}
+
+struct Deadline {
+    last: u64,
+    end: u64,
+}
+
+impl Deadline {
+    fn new(ms: u64) -> Result<Self> {
+        let last = monotonic_ns();
+        if last == 0 {
+            return Err("no monotonic clock");
+        }
+        Ok(Self {
+            last,
+            end: last.checked_add(ms * MS).ok_or("deadline overflow")?,
+        })
+    }
+
+    fn left(&mut self) -> Result<u32> {
+        let now = monotonic_ns();
+        if now < self.last || now >= self.end {
+            return Err("board deadline expired or clock lost");
+        }
+        self.last = now;
+        Ok((self.end - now).div_ceil(MS).min(u64::from(READY_POLL_MS)) as u32)
+    }
+}
+
+// One bounded read per readable poll, including HUP. Never read a second
+// time to finish a partial line. The owner's stdout is reused for SAME,
+// so accepting a prefix and discarding the remainder would lose framing.
+fn exchange(
+    until: &mut Deadline,
+    output: &mut File,
+    mut expected: &[u8],
+    record: Option<(&mut File, u64)>,
+    withdrawn: Option<&File>,
+    mut live: impl FnMut() -> Result<()>,
+) -> Result<Option<[&'static str; 3]>> {
+    let mut record = record;
+    let mut receiver = emc1::Receiver::default();
+    let mut words = None;
+    let mut ps = PollSet::with_capacity(2);
+    loop {
+        live()?;
+        let ms = until.left()?;
+        if expected.is_empty() && record.is_none() {
+            return Ok(words);
+        }
+        ps.clear();
+        if !expected.is_empty() {
+            ps.add(output, PollEvents::READ);
+        }
+        if let Some((pipe, _)) = record.as_ref() {
+            ps.add(&**pipe, PollEvents::READ);
+        }
+        // During the card probe the owner can withdraw by closing stdout
+        // before reporting a fault to a possibly blocked console.
+        if let Some(owner) = withdrawn {
+            ps.add(owner, PollEvents::READ);
+        }
+        let events = ps
+            .poll(PollTimeout::Millis(ms))
+            .map_err(|_| "board poll failed")?;
+        until.left()?;
+        for event in events {
+            if withdrawn.is_some_and(|o| o.as_raw_fd() == event.fd) {
+                return Err("owner withdrew during probe");
+            }
+            if event.is_err() || !(event.is_readable() || event.is_hup()) {
+                return Err("board pipe error");
+            }
+            if event.fd == output.as_raw_fd() && !expected.is_empty() {
+                let mut buf = [0; 64];
+                let n = output
+                    .read(&mut buf)
+                    .map_err(|_| "cannot read board line")?;
+                if n == 0 || !expected.starts_with(&buf[..n]) {
+                    return Err("wrong board line");
+                }
+                expected = &expected[n..];
+            } else if let Some((pipe, base)) = record.as_mut() {
+                if event.fd != pipe.as_raw_fd() {
+                    return Err("unknown board pipe");
+                }
+                let mut buf = [0; emc1::SIZE + 1];
+                let n = pipe.read(&mut buf).map_err(|_| "cannot read EMC1")?;
+                if n == 0 {
+                    words = Some(
+                        core::mem::take(&mut receiver)
+                            .finish(*base)
+                            .ok_or("invalid EMC1")?,
+                    );
+                    record = None;
+                } else if !receiver.feed(&buf[..n]) {
+                    return Err("long EMC1");
+                }
+            } else {
+                return Err("unknown board pipe");
+            }
+        }
+    }
+}
+
+// The first diagnostic has neither an inherited descriptor nor a card
+// grant. READY means the diagnostic began. Only its exit ends the run.
+fn ask() -> Result<()> {
+    let b = board::diagnostic(&Hardware)?;
+    say!(
+        "warden: board-owner ask-only mmio={:#x}+{:#x} page=0xfe00b000 dma-max={} no card",
+        b.grant.mmio[0].0,
+        b.grant.mmio[0].1,
+        b.grant.dma_max
+    );
+    let mut start = Deadline::new(READY_WAIT_MS)?;
+    let mut owner = Watch::new(
+        spawn_driver(&b.driver, &b.grant, false, &["ask-only".into()])
+            .map_err(|_| "cannot start board diagnostic")?,
+    );
+    let mut stdout = owner.output()?;
+    exchange(&mut start, &mut stdout, b"READY\n", None, None, || {
+        owner.live()
+    })?;
+    let mut run = Deadline::new(75_000)?;
+    while !owner.ended()? {
+        sleep(Duration::from_millis(u64::from(run.left()?)))
+            .map_err(|_| "diagnostic wait failed")?;
+    }
+    run.left()?;
+    Ok(())
+}
+
+pub fn ask_only() -> i64 {
+    match ask() {
+        Ok(()) => 0,
+        Err(why) => {
+            say!("warden: board diagnostic failed: {}", why);
+            1
+        }
+    }
+}
+
+fn quiet(output: &File) -> Result<()> {
+    watch_output(output, PollTimeout::Zero)
+}
+
+// EOF revokes the record even while the owner is still alive. Any
+// other event outside an exchange is an error too.
+fn watch_output(output: &File, timeout: PollTimeout) -> Result<()> {
+    let mut ps = PollSet::with_capacity(1);
+    ps.add(output, PollEvents::READ);
+    if ps
+        .poll(timeout)
+        .map_err(|_| "owner poll failed")?
+        .next()
+        .is_some()
+    {
+        return Err("unexpected owner output");
+    }
+    Ok(())
+}
+
+// The sole writer has no requests outstanding. Refuse unsolicited output
+// before asking for a fresh observation. Even if the owner dies between
+// the poll and write, the native runtime masks the pipe note (EPIPE).
+fn confirm(
+    owner: &mut Watch,
+    output: &mut File,
+    mut live: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let mut until = Deadline::new(5000)?;
+    owner.live()?;
+    live()?;
+    quiet(output)?;
+    owner
+        .child()?
+        .stdin
+        .as_mut()
+        .ok_or("owner input closed")?
+        .write_all(b"?")
+        .map_err(|_| "cannot ask owner")?;
+    exchange(&mut until, output, b"SAME\n", None, None, || {
+        live()?;
+        owner.live()
+    })?;
+    quiet(output)?;
+    live()?;
+    owner.live()?;
+    until.left()?;
+    Ok(())
+}
+
+fn compare() -> Result<()> {
+    let (provider, slot) = board::comparison(&Hardware)?;
+    let &[(base, 0x100)] = slot.grant.mmio.as_slice() else {
+        return Err("bad slot grant");
+    };
+
+    // No ordinary binds, bus drivers or restarts in this RAM image.
+    // Reverse drop order on failure stops the consumer before its owner.
+    let (key, empty) = card::shutdown()?;
+    let mut keeper = Watch::new(start_required(&key, &empty, &[]).ok_or("no shutdown keeper")?);
+    let (mut reader, writer) = libthyla_rs::process::pipe().map_err(|_| "cannot make EMC1 pipe")?;
+    let mut cmd = driver_command(
+        &provider.driver,
+        &provider.grant,
+        false,
+        &["record=3".into()],
+    )
+    .map_err(|_| "cannot prepare owner")?;
+    say!(
+        "warden: board-owner record=3 mmio={:#x}+{:#x} page=0xfe00b000 dma-max={}",
+        provider.grant.mmio[0].0,
+        provider.grant.mmio[0].1,
+        provider.grant.dma_max
+    );
+    cmd.stdin(Stdio::Piped).inherit_fd(writer.as_raw_fd());
+    let mut start = Deadline::new(READY_WAIT_MS)?;
+    let mut owner = Watch::new(cmd.spawn().map_err(|_| "cannot start owner")?);
+    drop(writer);
+    let mut output = owner.output()?;
+    let words = exchange(
+        &mut start,
+        &mut output,
+        b"READY\n",
+        Some((&mut reader, base)),
+        None,
+        || {
+            keeper.live()?;
+            owner.live()
+        },
+    )?
+    .ok_or("no owner record")?
+    .map(String::from);
+    drop(reader);
+    say!(
+        "warden: cardfs mmio={:#x}+0x100 irq=none dma=none restart=never read-only",
+        base
+    );
+    quiet(&output)?;
+    keeper.live()?;
+    owner.live()?;
+    start.left()?;
+
+    let mut probe = Deadline::new(READY_WAIT_MS)?;
+    let mut server = Watch::new(
+        spawn_driver(&slot.driver, &slot.grant, false, &words)
+            .map_err(|_| "cannot start cardfs")?,
+    );
+    let mut ready = server.output()?;
+    exchange(
+        &mut probe,
+        &mut ready,
+        b"READY\n",
+        None,
+        Some(&output),
+        || {
+            keeper.live()?;
+            owner.live()?;
+            server.live()
+        },
+    )?;
+    drop(ready);
+
+    // cardfs posts before READY. The PID 1 comparison program must wait
+    // for this line before opening it and withhold its result until exit.
+    confirm(&mut owner, &mut output, || {
+        keeper.live()?;
+        server.live()
+    })?;
+    libthyla_rs::io::stdout()
+        .write_all(b"STAYING\n")
+        .map_err(|_| "cannot report card")?;
+    // SAFETY: this program owns stdout, and there are no more writers.
+    let _ = unsafe { libthyla_rs::t_close(1) };
+    while !server.ended()? {
+        keeper.live()?;
+        owner.live()?;
+        watch_output(&output, PollTimeout::Millis(READY_POLL_MS))?;
+    }
+    // A clean server exit proves only that the client disconnected.
+    // PID 1 must additionally have verified the bytes it received.
+    confirm(&mut owner, &mut output, || keeper.live())
+}
+
+/// For the dedicated RAM comparison client only. Neither installed
+/// Warden nor the diagnostic selects this path. No writable mode.
+pub fn read_only() -> i64 {
+    match compare() {
+        Ok(()) => 0,
+        Err(why) => {
+            say!("warden: discard board comparison: {}", why);
+            1
+        }
+    }
+}

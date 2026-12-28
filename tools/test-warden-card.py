@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise Warden's CM4 grant, command, readiness and exit handling without a guest.
+"""Exercise Warden's QEMU, owner-only and RAM read profiles without a guest.
 
 The CM4 fixture is the kernel board tests' tree. The broker and cardfs parsers,
 grant resolution, descriptor codec and power-key probe decision are real.
@@ -38,6 +38,32 @@ def tree(out):
 # Each mutant must build and fail the named test. A syntax error, timeout
 # or unrelated test failure is not evidence that the regression was caught.
 MUTANTS = [
+    ('mailbox-too-much-dma', 'dma = "pool: 4096"', 'dma = "pool: 8192"',
+     'owner::diagnostic_cannot_launch_card'),
+    ('duplicate-provider', 'if links.windows(2).any', 'if false && links.windows(2).any',
+     'owner::scope_of_the_board_grants'),
+    ('wrong-soc-page', 'if base != 0xfe00b880', 'if false',
+     'owner::scope_of_the_board_grants'),
+    ('wrong-clock-source', '&[clock, 51]', '&[clock, 52]', 'owner::two_pipes_both_orders'),
+    ('redirected-slot', 'if host.resources.reg !=', 'if false && host.resources.reg !=',
+     'owner::only_the_verified_slot'),
+    ('no-record-writer', '.inherit_fd(writer.as_raw_fd())', '', 'owner::two_pipes_both_orders'),
+    ('writer-kept', 'drop(writer);', 'let _hold = writer;', 'owner::two_pipes_both_orders'),
+    ('pool-writable', '&slot.grant, false, &words)', '&slot.grant, false, &words[..2])',
+     'owner::two_pipes_both_orders'),
+    ('expired-reply', 'now >= self.end', 'now > self.end', 'owner::require_exact_record_and_live_owner'),
+    ('premature-same', 'quiet(&output)?;', '/* skip unsolicited check */',
+     'owner::require_exact_record_and_live_owner'),
+    ('no-post-probe-check', 'quiet(output)?;\n    owner', '/* no check */\n    owner',
+     'owner::revoke_before_publication'),
+    ('miss-probe-hup', 'Some(&output),', 'None,',
+     'owner::closing_stdout_revokes_a_live_owner'),
+    ('miss-watch-hup', 'watch_output(&output, PollTimeout::Millis(READY_POLL_MS))?;',
+     'sleep(Duration::from_millis(100)).unwrap();', 'owner::closing_stdout_revokes_a_live_owner'),
+    ('ignore-final-answer', 'confirm(&mut owner, &mut output, || keeper.live())', 'Ok(())',
+     'owner::loss_voids_the_comparison'),
+    ('accept-owner-death', 'if self.ended()? {', 'if false {',
+     'owner::require_exact_record_and_live_owner'),
     ('wrong-keeper-identity', 'let allow = to_allowance(grant);',
      'let desc = desc.replace(libdriver::manifest::SHUTDOWN_KEEPER, "wrong,keeper"); let allow = to_allowance(grant);',
      'card_boot_needs_a_keyless_keeper_if_no_button_is_ready'),
@@ -88,7 +114,7 @@ def main(work, mutants):
         subprocess.run([os.environ.get('RUSTC', 'rustc'), '--edition=2021', '-Cdebug-assertions=on',
                         '-L', work, *args], check=True, cwd=work)
 
-    for name in ('libdriver', 'sdhci', 'ninep', 'cardfs'):
+    for name in ('libdriver', 'sdhci', 'ninep', 'cardfs', 'emc1'):
         base = USR if name == 'cardfs' else USR / 'lib'
         deps = ['--extern', 'sdhci', '--extern', 'ninep'] if name == 'cardfs' else []
         compile_rust('--crate-type=rlib', '--crate-name', name, base / name / 'src/lib.rs', *deps)
@@ -112,6 +138,7 @@ def main(work, mutants):
         return 'mod ' + module + ' { use crate as warden; ' + body + '\n}'
 
     functions = [
+        entry('diagnostic', WARDEN.parent / 'examples/cm4-query.rs'),
         entry('installed', WARDEN / 'main.rs'),
         entry('emulator', WARDEN.parent / 'examples/qemu-card.rs').replace(
             'libthyla_rs::t_putstr', 'crate::libthyla_rs::t_putstr'),
@@ -120,7 +147,7 @@ def main(work, mutants):
     ]
     functions += [extract(name) for name in (
         'finish_bind', 'start_card', 'start_required', 'require_shutdown', 'keeper_alive',
-        'stop_required', 'spawn_driver', 'keep', 'reap')]
+        'stop_required', 'spawn_driver', 'driver_command', 'keep', 'reap')]
     # Use Warden's own classification of a compositor exit and its real
     # restart budget. Only the new process and passage of time are simulated.
     driver = (USR / 'lib/libdriver/src/driver.rs').read_text()
@@ -141,6 +168,9 @@ def main(work, mutants):
     functions += ['impl Kept {', *(extract(name, '    ') for name in
                                      ('new', 'begin', 'name', 'exit', 'ended')), '}']
     sources = {'broker.rs': '\n'.join(functions), 'card.rs': (WARDEN / 'card.rs').read_text()}
+    for file in ('board.rs', 'cm4.rs'):
+        sources[file] = (WARDEN / file).read_text()
+    (work / 'warden-owner.rs').write_bytes((TOOLS / 'host-tests/warden-owner.rs').read_bytes())
     (work / 'test.rs').write_bytes((TOOLS / 'host-tests/warden-card.rs').read_bytes())
     tree(work / 'hw')
 
@@ -148,7 +178,7 @@ def main(work, mutants):
         for path, code in files.items():
             (work / path).write_text(code)
         compile_rust('--test', 'test.rs', '--extern', 'libdriver', '--extern', 'cardfs',
-                     '--extern', 'power_key', '-o', 'check')
+                     '--extern', 'power_key', '--extern', 'emc1', '-o', 'check')
 
     build(sources)
     subprocess.run([work / 'check'], cwd=work, check=True, timeout=30)

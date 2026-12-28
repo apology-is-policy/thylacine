@@ -10,7 +10,7 @@ use self::alloc::{format, string::String, vec, vec::Vec};
 use libdriver::{resolve, BoundResources, DeviceNode, Manifest, NodeResources};
 
 pub const COMPAT: &str = "brcm,bcm2711-emmc2";
-const MANIFEST: &str = r#"
+pub(super) const MANIFEST: &str = r#"
 driver "cardfs" {
     abi = 1
     binds = ["brcm,bcm2711-emmc2"]
@@ -109,7 +109,7 @@ pub struct Plan {
 
 // Only the agreed pair selects card storage. Reject mixed or duplicate
 // assignments before spawning any driver. Numeric slots remain joey's.
-fn selected(raw: &[u8]) -> Result<bool> {
+pub(super) fn selected(raw: &[u8]) -> Result<bool> {
     let line = raw.strip_suffix(&[0]).unwrap_or(raw);
     let mut system = None;
     let mut pool = None;
@@ -164,7 +164,7 @@ fn translate(range: &[u8], reg: &[u8]) -> Result<(u64, u64)> {
     Ok((cpu, size))
 }
 
-fn component(name: &str) -> Result<()> {
+pub(super) fn component(name: &str) -> Result<()> {
     if name.is_empty()
         || name == "."
         || name == ".."
@@ -177,7 +177,7 @@ fn component(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn discover(t: &impl Tree) -> Result<DeviceNode> {
+pub(super) fn board(t: &impl Tree) -> Result<()> {
     let root = t.required("/compatible")?;
     if !root
         .split(|&v| v == 0)
@@ -188,7 +188,11 @@ fn discover(t: &impl Tree) -> Result<DeviceNode> {
     {
         return Err("expected an enabled BCM2711 CM4");
     }
-    t.widths("")?;
+    t.widths("")
+}
+
+pub(super) fn discover(t: &impl Tree) -> Result<DeviceNode> {
+    board(t)?;
     let mut host = None;
     for parent in t.dirs("")? {
         if !matches!(parent.split('@').next(), Some("emmc2bus" | "emmc2-bus")) {

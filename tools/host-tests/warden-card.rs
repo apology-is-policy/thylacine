@@ -1,5 +1,6 @@
 // Host doubles for tools/test-warden-card.py. Each test has its own transcript.
 extern crate alloc;
+mod board;
 mod card;
 
 use libdriver::manifest::{SERVES_NONE, SHUTDOWN_KEEPER};
@@ -340,8 +341,13 @@ fn mode() -> &'static str {
     event(|l| l.mode)
 }
 macro_rules! say {
-    ($($a:tt)*) => {{ let s = format!($($a)*); event(|l| l.messages.push_str(&s)); }}
+    ($($a:tt)*) => {{ let s = format!($($a)*); crate::event(|l| l.messages.push_str(&s)); }}
 }
+mod cm4;
+#[path = "warden-owner.rs"]
+mod owner;
+use owner::{monotonic_ns, sleep, PollEvents, PollSet, PollTimeout, Read, Write};
+use std::time::Duration;
 const READY_POLL_MS: u32 = 100;
 
 struct OpenOptions;
@@ -370,6 +376,9 @@ enum Stdio {
 }
 #[derive(Default)]
 struct Command {
+    owner: bool,
+    input: bool,
+    inherited: Vec<i32>,
     power: bool,
     args: Vec<String>,
     allow: Option<TAllowanceDesc>,
@@ -379,7 +388,10 @@ struct Command {
 }
 impl Command {
     fn new(name: &str) -> Self {
-        assert!(matches!(name, "/bin/power-key" | "/bin/cardfs"));
+        assert!(matches!(
+            name,
+            "/bin/power-key" | "/bin/cardfs" | "/bin/board-owner"
+        ));
         assert!(
             !matches!(
                 mode(),
@@ -389,6 +401,7 @@ impl Command {
         );
         Self {
             power: name == "/bin/power-key",
+            owner: name == "/bin/board-owner",
             ..Default::default()
         }
     }
@@ -408,8 +421,12 @@ impl Command {
         self.perm = v;
         self
     }
+    fn inherit_fd(&mut self, fd: i32) -> &mut Self {
+        self.inherited.push(fd);
+        self
+    }
     fn stdin(&mut self, s: Stdio) -> &mut Self {
-        assert!(matches!(s, Stdio::File(())));
+        self.input = matches!(s, Stdio::Piped);
         self.stdio |= 1;
         self
     }
@@ -425,6 +442,10 @@ impl Command {
     }
     fn spawn(&mut self) -> Result<Child, ()> {
         assert_eq!(self.stdio, 7);
+        if mode().starts_with("board-") {
+            return owner::spawn(self);
+        }
+        assert!(!self.owner && !self.input && self.inherited.is_empty());
         let allow = self.allow.expect("must narrow even for the keyless keeper");
         assert_eq!((allow.irq_count, allow.pci_count, allow.dma_max), (0, 0, 0));
         let grant = BoundResources::parse_descriptor(&self.args[0]).unwrap();
@@ -453,6 +474,7 @@ impl Command {
             }
             return Ok(Child {
                 pid: 90,
+                stdin: None,
                 stdout: None,
             });
         }
@@ -484,6 +506,7 @@ impl Command {
         } else {
             Ok(Child {
                 pid: 42,
+                stdin: None,
                 stdout: None,
             })
         }
@@ -491,12 +514,16 @@ impl Command {
 }
 struct ExitStatus(i32);
 impl ExitStatus {
+    fn success(&self) -> bool {
+        self.0 == 0
+    }
     fn raw(&self) -> i32 {
         self.0
     }
 }
 struct Child {
     pid: i32,
+    stdin: Option<File>,
     stdout: Option<File>,
 }
 impl Child {
@@ -504,6 +531,9 @@ impl Child {
         self.pid
     }
     fn try_wait(&mut self) -> Result<Option<ExitStatus>, ()> {
+        if mode().starts_with("board-") {
+            return owner::check(self.pid);
+        }
         if self.pid == 90 {
             if mode() == "keeper-race" {
                 return Ok(Some(ExitStatus(0)));
@@ -518,6 +548,9 @@ impl Child {
         }
     }
     fn kill(&mut self) -> Result<(), ()> {
+        if mode().starts_with("board-") {
+            return owner::kill(self.pid);
+        }
         if self.pid == 90 {
             event(|l| l.shutdown_kills += 1);
             return Ok(());
@@ -530,6 +563,9 @@ impl Child {
         }
     }
     fn wait(&mut self) -> Result<(), ()> {
+        if mode().starts_with("board-") {
+            return owner::reap(self.pid);
+        }
         if self.pid == 90 {
             event(|l| l.shutdown_waits += 1);
             return Ok(());
@@ -564,6 +600,9 @@ fn await_readiness(child: &mut Child) -> Readiness {
     }
 }
 mod libthyla_rs {
+    pub mod process {
+        pub(crate) use crate::owner::pipe;
+    }
     pub fn t_putstr(_: &str) {}
     pub mod env {
         pub fn args() -> impl Iterator<Item = &'static [u8]> {
@@ -605,6 +644,9 @@ mod libthyla_rs {
         }
         impl Stdout {
             pub fn write_all(&mut self, data: &[u8]) -> Result<(), ()> {
+                if crate::mode().starts_with("board-") {
+                    crate::owner::publish()?;
+                }
                 if crate::mode() == "pipe" {
                     return Err(());
                 }
@@ -704,6 +746,7 @@ fn spawn_compositor(_: &BoundResources) -> Option<Child> {
     event(|l| l.compositor_starts += 1);
     Some(Child {
         pid: 42,
+        stdin: None,
         stdout: None,
     })
 }

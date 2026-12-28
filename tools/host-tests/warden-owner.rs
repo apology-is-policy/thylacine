@@ -1,0 +1,598 @@
+// Real board selection, grants, spawn construction and child watch. The
+// three process IDs and pipe ends below live only in this test transcript.
+use super::*;
+use std::collections::VecDeque;
+
+const KEY: i32 = 90;
+const OWNER: i32 = 91;
+const SERVER: i32 = 92;
+const RECORD: &[u8] = b"EMC1\x00\x00\x34\xfe\x00\x3b\x58\x08\xe4\x0c\x00\x00";
+
+#[derive(Default)]
+struct Run {
+    now: u64,
+    launches: Vec<i32>,
+    stops: Vec<i32>,
+    reaped: Vec<i32>,
+    pipes: BTreeMap<i32, VecDeque<Vec<u8>>>,
+    writer_closed: bool,
+    eof: bool,
+    requests: usize,
+    published: bool,
+    sleeping: bool,
+    split: usize,
+    lines_first: bool,
+    line_split: usize,
+    polls: usize,
+}
+thread_local! { static RUN: RefCell<Run> = RefCell::new(Run::default()); }
+fn step<T>(f: impl FnOnce(&mut Run) -> T) -> T {
+    RUN.with(|r| f(&mut r.borrow_mut()))
+}
+
+pub(super) fn monotonic_ns() -> u64 {
+    step(|r| r.now)
+}
+pub(super) fn sleep(delay: Duration) -> Result<(), ()> {
+    step(|r| {
+        r.sleeping = true;
+        r.now += delay.as_nanos() as u64;
+        assert!(r.now < 90_000_000_000);
+    });
+    Ok(())
+}
+
+pub(crate) fn pipe() -> Result<(File, File), ()> {
+    assert_eq!(step(|r| r.launches.clone()), [KEY]);
+    Ok((File(vec![3]), File(vec![4])))
+}
+impl File {
+    pub(super) fn as_raw_fd(&self) -> i32 {
+        i32::from(self.0[0])
+    }
+}
+impl Drop for File {
+    fn drop(&mut self) {
+        if self.0 == [4] && mode().starts_with("board-") {
+            step(|r| r.writer_closed = true);
+        }
+    }
+}
+
+pub(super) trait Read {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()>;
+}
+impl Read for File {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
+        step(|r| {
+            let fd = self.as_raw_fd();
+            let bytes = r
+                .pipes
+                .get_mut(&fd)
+                .unwrap()
+                .pop_front()
+                .expect("unpolled read");
+            if fd == 3 {
+                assert!(r.writer_closed);
+                assert_eq!(buf.len(), 17);
+                if bytes.is_empty() {
+                    r.eof = true;
+                }
+            }
+            if fd == 7 && mode() == "board-unsolicited" {
+                r.pipes.get_mut(&6).unwrap().push_back(b"SAME\n".to_vec());
+            }
+            buf[..bytes.len()].copy_from_slice(&bytes);
+            Ok(bytes.len())
+        })
+    }
+}
+pub(super) trait Write {
+    fn write_all(&mut self, buf: &[u8]) -> Result<(), ()>;
+}
+impl Write for File {
+    fn write_all(&mut self, buf: &[u8]) -> Result<(), ()> {
+        assert_eq!((self.as_raw_fd(), buf), (5, &b"?"[..]));
+        step(|r| {
+            assert_eq!(r.launches, [KEY, OWNER, SERVER]);
+            assert_eq!(r.published, r.requests == 1);
+            if r.published {
+                assert!(r.reaped.contains(&SERVER));
+            }
+            r.requests += 1;
+            let stdout = r.pipes.get_mut(&6).unwrap();
+            assert!(stdout.is_empty());
+            match mode() {
+                "board-broken" => return Err(()),
+                "board-silent" => {}
+                "board-wrong" => stdout.push_back(b"NO\n".to_vec()),
+                "board-final" if r.requests == 2 => stdout.push_back(vec![]),
+                _ => {
+                    stdout.push_back(b"SA".to_vec());
+                    stdout.push_back(b"ME\n".to_vec());
+                    if mode() == "board-surplus" {
+                        stdout.push_back(b"SAME\n".to_vec());
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+pub(super) enum PollTimeout {
+    Zero,
+    Millis(u32),
+}
+pub(super) enum PollEvents {
+    READ,
+}
+pub(super) struct PollSet(Vec<i32>);
+pub(super) struct Event {
+    pub fd: i32,
+    hup: bool,
+}
+impl Event {
+    pub fn is_err(&self) -> bool {
+        mode() == "board-poll-error"
+    }
+    pub fn is_hup(&self) -> bool {
+        self.hup
+    }
+    pub fn is_readable(&self) -> bool {
+        !self.hup
+    }
+}
+impl PollSet {
+    pub fn with_capacity(n: usize) -> Self {
+        Self(Vec::with_capacity(n))
+    }
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+    pub fn add(&mut self, file: &File, _: PollEvents) {
+        self.0.push(file.as_raw_fd());
+    }
+    pub fn poll(&mut self, timeout: PollTimeout) -> Result<std::vec::IntoIter<Event>, ()> {
+        step(|r| {
+            r.polls += 1;
+            assert!(r.polls < 240, "unbounded wait");
+            let mut events = vec![];
+            for &fd in &self.0 {
+                if r.pipes[&fd].is_empty() {
+                    continue;
+                }
+                if self.0.len() == 2 && self.0.contains(&3) && ((fd == 3) == r.lines_first) {
+                    continue;
+                }
+                events.push(Event {
+                    fd,
+                    hup: fd == 3 || r.pipes[&fd].front().unwrap().is_empty(),
+                });
+            }
+            if let PollTimeout::Millis(ms) = timeout {
+                assert!((1..=100).contains(&ms));
+                if events.is_empty() {
+                    r.now += ms as u64 * 1_000_000;
+                    r.sleeping |= r.published;
+                }
+                if mode() == "board-late" {
+                    r.now += 10_000_000_000;
+                }
+            }
+            Ok(events.into_iter())
+        })
+    }
+}
+
+pub(super) fn spawn(cmd: &Command) -> Result<Child, ()> {
+    let a = cmd.allow.as_ref().unwrap();
+    let grant = BoundResources::parse_descriptor(&cmd.args[0]).unwrap();
+    assert_eq!((a.irq_count, a.pci_count), (0, 0));
+    let mut child = Child {
+        pid: KEY,
+        stdin: None,
+        stdout: None,
+    };
+    step(|r| {
+        if cmd.power {
+            assert!(r.launches.is_empty());
+            assert_eq!((cmd.caps, cmd.perm), (T_CAP_POWER | T_CAP_TCB_DIAL, 0));
+            assert_eq!(grant.compatible, SHUTDOWN_KEEPER);
+            assert_eq!((a.mmio_count, a.dma_max), (0, 0));
+            assert!(!cmd.input && cmd.inherited.is_empty());
+        } else if cmd.owner {
+            child.pid = OWNER;
+            assert_eq!((cmd.caps, cmd.perm), (T_CAP_HW_CREATE, 0));
+            assert_eq!(
+                grant,
+                BoundResources {
+                    compatible: "brcm,bcm2835-mbox".into(),
+                    serves: SERVES_NONE.into(),
+                    mmio: vec![(0xfe00b880, 0x40)],
+                    dma_max: 4096,
+                    ..Default::default()
+                }
+            );
+            assert_eq!(
+                (a.mmio_count, a.mmio[0].base, a.mmio[0].size, a.dma_max),
+                (1, 0xfe00b000, 4096, 4096)
+            );
+            assert_eq!(cmd.args.len(), 2);
+            if mode().starts_with("board-ask") {
+                assert!(r.launches.is_empty());
+                assert_eq!(cmd.args[1], "ask-only");
+                assert!(!cmd.input && cmd.inherited.is_empty());
+            } else {
+                assert_eq!(r.launches, [KEY]);
+                assert!(cmd.input && !r.writer_closed);
+                assert_eq!(cmd.inherited, [4]);
+                assert_eq!(cmd.args[1], "record=3");
+                child.stdin = Some(File(vec![5]));
+                let stream = r.pipes.entry(3).or_default();
+                for data in [&RECORD[..r.split], &RECORD[r.split..]] {
+                    if !data.is_empty() {
+                        stream.push_back(data.to_vec());
+                    }
+                }
+                match mode() {
+                    "board-extra" => stream.push_back(vec![0]),
+                    "board-bad-ceiling" => stream.front_mut().unwrap()[8] ^= 1,
+                    "board-short" => {
+                        stream.front_mut().unwrap().pop();
+                    }
+                    "board-stale" => stream.push_back(RECORD.to_vec()),
+                    "board-spawn" => return Err(()),
+                    _ => {}
+                }
+                if mode() != "board-held" {
+                    stream.push_back(vec![]);
+                }
+            }
+            let stdout = r.pipes.entry(6).or_default();
+            let line = b"READY\n";
+            for data in [&line[..r.line_split], &line[r.line_split..]] {
+                if !data.is_empty() {
+                    stdout.push_back(data.to_vec());
+                }
+            }
+            if mode() == "board-junk" {
+                stdout.back_mut().unwrap().push(0);
+            }
+            if mode() == "board-early-same" {
+                stdout.push_back(b"SAME\n".to_vec());
+            }
+            child.stdout = Some(File(vec![6]));
+        } else {
+            assert_eq!(r.launches, [KEY, OWNER]);
+            assert!(r.eof && r.pipes[&6].is_empty());
+            assert!(!cmd.input && cmd.inherited.is_empty());
+            assert_eq!(
+                (cmd.caps, cmd.perm),
+                (T_CAP_HW_CREATE, T_SPAWN_PERM_MAY_POST_SERVICE)
+            );
+            assert_eq!(grant.mmio, [(0xfe340000, 0x100)]);
+            assert_eq!(
+                (a.mmio_count, a.mmio[0].base, a.mmio[0].size, a.dma_max),
+                (1, 0xfe340000, 4096, 0)
+            );
+            let tail: Vec<_> = cmd.args[1..].iter().map(|s| Some(s.as_str())).collect();
+            let (input, ro) = cardfs::boot::told(&tail).unwrap();
+            assert_eq!(
+                (input.least, input.most, ro),
+                (71_000_000, 140_000_000, true)
+            );
+            child.pid = SERVER;
+            child.stdout = Some(File(vec![7]));
+            if mode() == "board-probe-hup" {
+                r.pipes.get_mut(&6).unwrap().push_back(vec![]);
+            }
+            if mode() == "board-server-spawn" {
+                return Err(());
+            }
+            let stdout = r.pipes.entry(7).or_default();
+            stdout.push_back(b"READY\n".to_vec());
+            if matches!(mode(), "board-probe-timeout" | "board-probe-hup") {
+                stdout.clear();
+            }
+        }
+        r.launches.push(child.pid);
+        Ok(())
+    })?;
+    Ok(child)
+}
+
+pub(super) fn check(pid: i32) -> Result<Option<ExitStatus>, ()> {
+    step(|r| {
+        assert!(!r.reaped.contains(&pid));
+        let exit = match (pid, mode()) {
+            (OWNER, "board-ask") => r.sleeping,
+            (OWNER, "board-ask-timeout") => false,
+            (OWNER, "board-dead") => r.eof,
+            (OWNER, "board-lost") if r.eof => {
+                r.reaped.push(pid);
+                return Err(());
+            }
+            (OWNER, "board-probe-dead") => r.launches.contains(&SERVER),
+            (OWNER, "board-owner-exit") => r.published,
+            (OWNER, "board-after") => r.reaped.contains(&SERVER),
+            (KEY, "board-key-exit") => r.launches.contains(&SERVER),
+            (SERVER, "board-owner-exit") => false,
+            (SERVER, _) => r.published && r.sleeping,
+            _ => false,
+        };
+        if !exit {
+            return Ok(None);
+        }
+        r.reaped.push(pid);
+        Ok(Some(ExitStatus(i32::from(mode() == "board-server-error"))))
+    })
+}
+pub(super) fn kill(pid: i32) -> Result<(), ()> {
+    step(|r| {
+        assert!(!r.reaped.contains(&pid));
+        r.stops.push(pid);
+        Ok(())
+    })
+}
+pub(super) fn reap(pid: i32) -> Result<(), ()> {
+    step(|r| {
+        assert_eq!(r.stops.last(), Some(&pid));
+        assert!(!r.reaped.contains(&pid));
+        r.reaped.push(pid);
+        Ok(())
+    })
+}
+pub(crate) fn publish() -> Result<(), ()> {
+    step(|r| {
+        assert_eq!(r.requests, 1);
+        assert!(r.pipes[&6].is_empty());
+        if mode() == "board-publish" {
+            return Err(());
+        }
+        r.published = true;
+        if mode() == "board-watch-hup" {
+            r.pipes.get_mut(&6).unwrap().push_back(vec![]);
+        }
+        Ok(())
+    })
+}
+
+fn ram() -> Tree {
+    let mut t = fixture();
+    t.props.remove(MARK);
+    t.props.remove(BOOT);
+    t
+}
+
+fn start(
+    t: &Tree,
+    case: &'static str,
+    split: usize,
+    line_split: usize,
+    lines_first: bool,
+) -> (i64, Run) {
+    event(|l| {
+        *l = Log {
+            tree: t.clone(),
+            mode: case,
+            ..Log::default()
+        }
+    });
+    step(|r| {
+        *r = Run {
+            now: 1_000_000,
+            split,
+            line_split,
+            lines_first,
+            ..Run::default()
+        }
+    });
+    let status = if case.starts_with("board-ask") {
+        diagnostic::rs_main()
+    } else {
+        cm4::read_only()
+    };
+    let run = step(std::mem::take);
+    assert_eq!(run.reaped.len(), run.launches.len(), "{case}");
+    assert_eq!(
+        event(|l| l.line.clone()),
+        if run.published {
+            &b"STAYING\n"[..]
+        } else {
+            &[]
+        }
+    );
+    (status, run)
+}
+
+#[test]
+fn diagnostic_cannot_launch_card() {
+    let mut t = ram();
+    t.props.remove(&format!("{NODE}/reg"));
+    let (rc, r) = start(&t, "board-ask", 0, 3, false);
+    assert_eq!(rc, 0);
+    assert_eq!(r.launches, [OWNER]);
+    assert!(!r.published && r.requests == 0 && !r.writer_closed);
+    let (rc, r) = start(&t, "board-ask-timeout", 0, 0, false);
+    assert_eq!((rc, r.stops), (1, vec![OWNER]));
+}
+
+#[test]
+fn two_pipes_both_orders() {
+    let t = ram();
+    for split in 0..=16 {
+        for line in 0..=6 {
+            for first in [false, true] {
+                let (rc, r) = start(&t, "board-ok", split, line, first);
+                assert_eq!(rc, 0, "split {split} line {line} first {first}");
+                assert!(r.eof && r.published);
+                assert_eq!(r.launches, [KEY, OWNER, SERVER]);
+                assert_eq!(r.requests, 2);
+                assert_eq!(r.stops, [OWNER, KEY]);
+            }
+        }
+    }
+}
+
+#[test]
+fn require_exact_record_and_live_owner() {
+    let t = ram();
+    for case in [
+        "board-spawn",
+        "board-extra",
+        "board-junk",
+        "board-bad-ceiling",
+        "board-short",
+        "board-stale",
+        "board-early-same",
+        "board-held",
+        "board-late",
+        "board-dead",
+        "board-lost",
+        "board-poll-error",
+    ] {
+        let (rc, r) = start(&t, case, 16, 6, false);
+        assert_eq!(rc, 1, "{case}");
+        assert!(!r.launches.contains(&SERVER) && !r.published, "{case}");
+        assert!(r.writer_closed, "{case}");
+        if case == "board-late" {
+            assert_eq!(r.polls, 1);
+        }
+    }
+}
+
+#[test]
+fn revoke_before_publication() {
+    let t = ram();
+    for case in [
+        "board-server-spawn",
+        "board-probe-dead",
+        "board-probe-timeout",
+        "board-key-exit",
+        "board-broken",
+        "board-silent",
+        "board-wrong",
+        "board-unsolicited",
+        "board-surplus",
+        "board-publish",
+    ] {
+        let (rc, r) = start(&t, case, 16, 6, false);
+        assert_eq!(rc, 1, "{case}");
+        assert!(!r.published, "{case}");
+        if case != "board-server-spawn" {
+            assert_eq!(r.stops[0], SERVER, "{case}");
+        }
+        if case == "board-unsolicited" {
+            assert_eq!(r.requests, 0);
+        }
+        if case == "board-silent" {
+            assert_eq!(r.now, 5_001_000_000);
+        }
+    }
+}
+
+#[test]
+fn closing_stdout_revokes_a_live_owner() {
+    for case in ["board-probe-hup", "board-watch-hup"] {
+        let (rc, r) = start(&ram(), case, 16, 6, true);
+        assert_eq!(rc, 1, "{case}");
+        assert_eq!(r.published, case == "board-watch-hup");
+        assert_eq!(r.now, 1_000_000, "{case}");
+        assert_eq!(r.stops, [SERVER, OWNER, KEY], "{case}");
+    }
+}
+
+#[test]
+fn loss_voids_the_comparison() {
+    for case in [
+        "board-owner-exit",
+        "board-final",
+        "board-server-error",
+        "board-after",
+    ] {
+        let (rc, r) = start(&ram(), case, 12, 4, true);
+        assert_eq!(rc, 1, "{case}");
+        assert!(r.published, "{case}");
+        assert_eq!(r.launches, [KEY, OWNER, SERVER]);
+        if case == "board-owner-exit" {
+            assert_eq!(r.stops, [SERVER, KEY]);
+        }
+        if case == "board-final" {
+            assert_eq!(r.requests, 2);
+        }
+    }
+}
+
+#[test]
+fn scope_of_the_board_grants() {
+    let t = ram();
+    let mut bad = t.clone();
+    bad.props.insert(MARK.into(), vec![]);
+    assert!(board::diagnostic(&bad).is_err());
+    bad = t.clone();
+    bad.props.insert(BOOT.into(), WORDS.into());
+    assert!(board::comparison(&bad).is_err());
+    let mut overlap = t.props["/soc/ranges"].clone();
+    overlap.extend(cells(&[0x7e00b900, 0, 0xfe00b900, 0x100]));
+    for (field, b) in [
+        ("/soc/ranges", overlap),
+        ("/soc/ranges", cells(&[0x7e000000, 0, 0xfe000000, 0xb900])),
+        ("/soc/ranges", cells(&[0x7e000000, 0, 0xff000000, 0x10000])),
+        (
+            "/soc/ranges",
+            cells(&[0x7e000000, 0xffffffff, 0xfffff000, 0x1800000]),
+        ),
+        ("/soc/ranges", vec![0; 17]),
+        ("/soc/#address-cells", cells(&[2])),
+        ("/soc/dma-ranges", cells(&[0, 0, 0, 0x40000000])),
+        ("/soc/firmware/mboxes", cells(&[0xdd])),
+        ("/soc/firmware/status", b"disabled\0".to_vec()),
+        ("/soc/mailbox@7e00b880/status", b"disabled\0".to_vec()),
+        ("/soc/mailbox@7e00b880/reg", cells(&[0x7e00b840, 0x3c])),
+        ("/soc/mailbox@7e00b880/#mbox-cells", cells(&[1])),
+        (
+            "/soc/mailbox@7e00b880/compatible",
+            b"brcm,bcm2711-vchiq\0".to_vec(),
+        ),
+        ("/chosen/phandle", cells(&[0x31])),
+        ("/soc/mailbox@7e00b880/linux,phandle", cells(&[0x32])),
+    ] {
+        let mut bad = t.clone();
+        bad.props.insert(field.into(), b);
+        assert!(board::diagnostic(&bad).is_err(), "{field}");
+        let (rc, r) = start(&bad, "board-bad", 16, 6, false);
+        assert!(rc == 1 && r.launches.is_empty(), "{field}");
+    }
+}
+
+#[test]
+fn only_the_verified_slot() {
+    let t = ram();
+    for (field, values) in [
+        (
+            format!("{BUS}/ranges"),
+            vec![0, 0x7e000000, 0, 0xfdccb000, 0x1800000],
+        ),
+        (format!("{NODE}/clocks"), vec![8, 52]),
+        (format!("{NODE}/vqmmc-supply"), vec![0x38]),
+        (format!("{NODE}/vmmc-supply"), vec![0x37]),
+        ("/sd_io_1v8_reg/gpios".into(), vec![11, 4, 1]),
+        ("/sd_io_1v8_reg/states".into(), vec![1800000, 0, 3300000, 1]),
+        ("/sd_io_1v8_reg/regulator-settling-time-us".into(), vec![1]),
+        ("/sd_vcc_reg/gpio".into(), vec![11, 4, 0]),
+        ("/soc/firmware/gpio/#gpio-cells".into(), vec![3]),
+    ] {
+        let mut bad = t.clone();
+        bad.props.insert(field.clone(), cells(&values));
+        assert!(board::comparison(&bad).is_err(), "{field}");
+    }
+    let mut renamed = t.clone();
+    renamed
+        .props
+        .insert("/soc/mailbox@7e00b880/phandle".into(), cells(&[0x777]));
+    renamed
+        .props
+        .insert("/soc/firmware/mboxes".into(), cells(&[0x777]));
+    assert!(board::comparison(&renamed).is_ok());
+}
