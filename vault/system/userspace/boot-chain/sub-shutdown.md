@@ -13,6 +13,7 @@ code:
   - usr/fshalt/src/device.rs
   - usr/fshalt/src/main.rs
   - usr/fshalt/Cargo.toml
+  - tools/test-shutdown.py
 audit: hard
 guarded-by: [inv-i34]
 validated-by: [prose]
@@ -21,7 +22,7 @@ hazards: []
 abis: []
 design: ["docs/POWER-DESIGN.md"]
 created: 2026-12-24
-updated: 2026-12-25
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -38,14 +39,21 @@ It needs `CAP_POWER`, which `imperium power` gives ([[sub-imperium]], vote M132)
 `serve(machine)` carries every shutdown through that a press or a program asks for, and returns when the
 machine is off, or with the error of a button that cannot be waited for. `carry(machine, who, before)` is one
 try. It returns `Stays`, why the machine is still on: `Open`, nothing has begun; `Begun`, and nothing is lost;
-`Unsaved`, a save failed; `Lost`, the file server ended without one; `Left`, it went on without one and the
+`Unsaved`, a save failed; `Lost`, what is not saved is lost: the file server ended without a save, or, where there is no button, can save nothing more (`Unsaved::Never`); `Left`, it went on without one and the
 firmware refused. `Stays::next` is what the console says of the next press, and `Stays::told` whether that line
 said that another failure loses what is not saved. `Before` has what the next try needs to know: `told` (vote
-M133), `served`, that there was a file server at some look, and `saved`, that it has answered that everything
+M133), `served`, whether there was a file server at some look, never one, or whether nobody can know, and `saved`, that it has answered that everything
 is on the disk.
 
 `power-key` takes the warden's descriptor and says `READY` once it listens. On a machine whose device
-tree has no power button on the controller it was given, it says so and exits 0.
+tree has no power button on the controller it was given, it says so and exits 0. Bound to `thylacine,shutdown` it keeps the
+shutdown of a machine without a button: it wants a descriptor without hardware and without a name, and refuses any other.
+
+`Machine::button` is false there. Then `serve` waits for a program alone, and after a try that did not end the machine it
+tries again by itself: after 60 s, then twice as long each time, up to an hour (`wait_for_the_next`). It never goes on without
+a save that could still be made, for vote M133 wants a person who insists. Only after `Lost`, where no later try can end otherwise, does it go on at the next try, and that
+is a minute away whatever the wait has grown to. On a card `Never` is the usual end of a write that failed ([[sub-cardfs]]: no flush succeeds after it, and the pool then takes no write).
+A file server that ends during a wait cuts it short. An answer that does not come is waited for (`wait_with_nobody`), and the console repeats at the same pace what cutting the power costs.
 
 ## Mechanism
 
@@ -81,12 +89,14 @@ try: a late save has not failed, so `told` does not cut it.
 A line that says what the button does is followed by a pause of 50 ms and by forgetting the presses that
 have come. The pause is for a press that the watching thread has not handed over yet.
 
-It looks for the two services, `stratum-ctl` and `stratum-fs`, when it starts, at each press before the sessions
-end, and before step 4. The kernel takes both away when the server's process ends, and nothing takes them before.
+It looks for the two services, `stratum-ctl` and `stratum-fs`, when it starts, when the machine is up (`Event::Up`: joey starts
+the warden before the disks), at each try before the sessions end, and before step 4. The kernel takes both away when the server's process ends, and nothing takes them before.
 If they were never there, nothing is left to save: it goes on. If they were there and are gone without an answer,
 unasked, under the question or after a save that failed, what the server held is lost. That is a failure like the
 others, but no other try can mend it, so the next press ends the machine (`Lost`). After an answer nothing can be
 lost: it is not asked again, also if it hangs in its end and the firmware refuses.
+A server that comes and ends between two looks of the start is taken for one that never was (`a_file_server_that_came_and_went_unseen`): only the message is wrong then.
+A driver that is started anew on a machine that is up and finds none cannot know (`Served::Unknown`): it says so, and that is `Lost` too.
 A driver that is started anew while the server stops after a save says that it ended without an answer: it has
 heard none. One that is started anew after the server's end finds a machine without a file server.
 
@@ -115,10 +125,10 @@ that could not begin one leaves the file in the poll, for the shell that does.
 ## Data structures
 
 `fshalt::{Job, State, End}`, all of `fshalt::carry` over its trait `Machine`, and
-`power_key::{Button, Regs, Latch}` are the pure halves, with host tests
-(`cargo test --lib --no-default-features`). The tests of `carry` have a machine whose clock goes on where
+`power_key::{Button, Regs, Latch, without_a_button}` are the pure halves, with host tests that
+`tools/test-shutdown.py` runs, and plants faults for. The name `thylacine,shutdown` stands once, in libdriver, for the warden and the driver. The tests of `carry` have a machine whose clock goes on where
 something waits, a button that somebody presses after a line they name, and a file server that answers, fails,
-is late or hangs.
+is late, hangs, or can save nothing more and then says that to every question, as the real one does.
 
 ## Concurrency
 
@@ -131,7 +141,8 @@ An answer that came after it was given up is used if it is a save, and asked for
 ## Invariants enforced
 
 [[inv-i34]]: the driver's window and interrupt are the warden's grant, and it starts no process
-(vote M131, [[dec-2026-12-25-shutdown-in-the-driver]]). It holds `CAP_POWER` and `CAP_TCB_DIAL`.
+(vote M131, [[dec-2026-12-25-shutdown-in-the-driver]]). That it goes on alone after `Lost` where there is no button is the operator's too
+([[dec-2026-12-28-nobody-can-insist]]). It holds `CAP_POWER` and `CAP_TCB_DIAL`.
 
 ## Error paths
 
@@ -150,7 +161,7 @@ A shutdown takes a second or two, most of it the file server's commit.
   asking again went through, there never was a server, or a person was told that the next failure goes on
   without the save and has pressed since. A press from before that line, and a driver that was started anew,
   have not been told. A try that came to no save takes the telling back, since its own line says less.
-- **The way out.** Every state that a try can leave has a press that leads to the end, or the machine can
+- **The way out.** Every state that a try can leave has a press that leads to the end, or, without a button, a try that does; or the machine can
   be switched off only from outside. A failure that is answered the same for ever, and an answer that never
   comes, are the two that did not have one.
 - **The first look at the latch.** A driver that cleared it on its way up would lose the

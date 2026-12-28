@@ -196,6 +196,8 @@ dependencies = [
 name = "cardfs"
 version = "0.1.0"
 dependencies = [
+ "libdriver",
+ "libthyla-rs",
  "ninep",
  "sdhci",
 ]
@@ -2250,6 +2252,10 @@ dependencies = [
  "libthyla-rs",
  "libutopia",
 ]
+
+[[package]]
+name = "vcmail"
+version = "0.1.0"
 
 [[package]]
 name = "version_check"
