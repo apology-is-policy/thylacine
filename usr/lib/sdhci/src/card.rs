@@ -504,7 +504,7 @@ impl<R: Regs> Card<R> {
     /// Brings controller and card back to where the next command may come, and says all that the card said meanwhile,
     /// for it tells an error once. A card that does not get there is gone.
     fn recover(&mut self) -> Result<u32, Error> {
-        let end = self.r.now() + PROGRAM;
+        let end = (self.r.now() + PROGRAM).min(self.until);
         let (mut misses, mut told) = (0, 0);
         if self.reset_lines().is_err() {
             misses = TRIES;

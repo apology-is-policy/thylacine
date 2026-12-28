@@ -82,6 +82,8 @@ pub struct Model {
     /// What a sector holds that nobody has written.
     pub fill: u8,
     pub plan: Vec<(usize, Fault)>,
+    /// One that every command has from this one on.
+    pub for_good: Option<(usize, Fault)>,
     /// Commands so far.
     pub commands: usize,
     pub seen: Vec<u8>,
@@ -175,6 +177,7 @@ impl Model {
             data: BTreeMap::new(),
             fill: 0,
             plan: Vec::new(),
+            for_good: None,
             commands: 0,
             seen: Vec::new(),
             present: true,
@@ -358,6 +361,7 @@ impl Model {
         self.commands += 1;
         self.seen.push(index);
         self.faults = self.plan.iter().filter(|(n, _)| *n == self.commands).map(|(_, f)| *f).collect();
+        self.faults.extend(self.for_good.filter(|(n, _)| self.commands >= *n).map(|(_, f)| f));
         // The first look is at the function that tells where the others are.
         if let (48, Some((which, f))) = (index, self.refuses_look) {
             if which == (argument >> 27 != 0) as usize {

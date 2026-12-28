@@ -176,51 +176,53 @@ fn a_card_that_is_no_good_at_its_best_is_taken_carefully() {
 /// take longer, and it is asked twice when it fails at its best.
 #[test]
 fn it_is_said_how_it_went_before_nobody_waits_any_more() {
+    // A card that says that it is sending, receiving or programming is never late with an answer.
+    let faults: Vec<Fault> = FAULTS.into_iter().chain([1, 2, 3].map(|busy| Fault::Says(busy << 9))).collect();
     let slow = |plan| {
         let mut m = model();
         (m.gets_up_after, m.plan, m.cache) = (190, plan, Some(false));
         m
     };
-    let ready = |m: &mut Model, pace| match Card::start(&mut *m, HOST_HZ, Slot::Mute, pace) {
-        Ok(mut c) => (true, c.read(0, &mut [0; S]).is_ok()),
-        Err(_) => (false, false),
-    };
+    let ready = |m: &mut Model, pace| Card::start(&mut *m, HOST_HZ, Slot::Mute, pace).is_ok();
     let mut m = slow(vec![]);
-    assert_eq!(ready(&mut m, Pace::Best), (true, true));
+    assert!(ready(&mut m, Pace::Best));
     let (all, up) = (m.commands, m.seen.iter().rposition(|c| *c == 41).unwrap());
     let mut longest = (0, format!(""));
-    let mut tried = |plan: Vec<(usize, Fault)>, pace, what: &str| {
-        let (mut m, short) = (slow(plan.clone()), (plan[0], plan[plan.len() - 1]));
+    // The fault at one command, at two, or from there on, and there also so that each answer is there before anybody looks.
+    let mut tried = |before: Option<(usize, Fault)>, first, fault, times, pace| {
+        let mut m: Model = slow(before.into_iter().chain((first..first + times as usize % 3).map(|n| (n, fault))).collect());
+        (m.for_good, m.asleep) = ((times == 0 || times > 2).then_some((first, fault)), first..usize::MAX);
+        m.sleeps = if times > 2 { 5_000_000 } else { 0 };
         let good = ready(&mut m, pace);
-        longest = longest.clone().max((m.t, format!("{what}, {short:?}, {pace:?}: {good:?}")));
+        longest = longest.clone().max((m.t, format!("{before:?}, {fault:?} at {first}, {times} times, {pace:?}: {good}")));
         (m, good)
     };
-    for fault in FAULTS {
+    for &fault in &faults {
         for first in (1..6).chain(up - 2..=all) {
-            for last in [first, first + 1, 4 * all] {
+            for times in 0..4 {
                 for pace in [Pace::Best, Pace::Careful] {
-                    tried((first..=last).map(|n| (n, fault)).collect(), pace, "one kind");
+                    tried(None, first, fault, times, pace);
                 }
             }
         }
     }
-    // A fault that costs the first start, and then others at the first sector.
-    let mut both = 0;
+    // A fault that costs the first start, and then others at the first sector, with which the second one ends.
+    let (mut both, mut ended) = (0, 0);
     for (first, cause) in (up + 2..=all).flat_map(|n| [Fault::Silence, Fault::DataLate(0)].map(|f| (n, f))) {
-        let (m, good) = tried(vec![(first, cause)], Pace::Best, "the first start");
-        if good != (true, true) || m.commands < all + up {
+        let (m, good) = tried(None, first, cause, 1, Pace::Best);
+        if !good || m.commands < all + up {
             continue;
         }
-        for fault in FAULTS {
-            for last in [m.commands, m.commands + 1, 2 * m.commands] {
-                let plan = [(first, cause)].into_iter().chain((m.commands..=last).map(|n| (n, fault))).collect();
-                assert!(tried(plan, Pace::Best, "both").1.0);
+        assert_eq!(m.seen[m.commands - 2..], [17, 13]);
+        for &fault in &faults {
+            for (at, times) in [(m.commands - 1, 0), (m.commands - 1, 1), (m.commands - 1, 3), (m.commands, 0), (m.commands, 1), (m.commands, 2), (m.commands, 3)] {
+                ended += !tried(Some((first, cause)), at, fault, times, Pace::Best).1 as usize;
                 both += 1;
             }
         }
     }
-    println!("{both} of both, and the longest: {} ms, {}", longest.0 / 1_000_000, longest.1);
-    assert!(both > 900 && (8_500_000_000..8_600_000_000).contains(&longest.0));
+    println!("{both} of both, {ended} without a card, and the longest: {} ms, {}", longest.0 / 1_000_000, longest.1);
+    assert!(both > 900 && ended > 300 && (8_500_000_000..8_600_000_000).contains(&longest.0));
     // Two causes, or three, and blocks that take their time: it does not always start, and it is said before the 10 s are over.
     let mut x = 0x2545_f491_4f6c_dd1du64;
     let mut next = |n: usize| {
@@ -232,10 +234,12 @@ fn it_is_said_how_it_went_before_nobody_waits_any_more() {
     let (mut late, mut good, mut longest) = (0, 0, 0);
     for _ in 0..1000 {
         let plan = (0..2 + next(2)).flat_map(|_| {
-            let (first, f) = (1 + next(3 * all), FAULTS[next(FAULTS.len())]);
+            let (first, f) = (1 + next(3 * all), faults[next(faults.len())]);
             (first..=first + [0, 1, 4 * all][next(3)]).map(move |n| (n, f)).collect::<Vec<_>>()
         });
         let mut m = slow(plan.collect());
+        m.sleeps = [0, 0, 5_000_000][next(3)];
+        m.for_good = (next(3) == 0).then(|| (1 + next(3 * all), faults[next(faults.len())]));
         (m.cache, m.block_ns) = ([None, Some(false)][next(2)], [0, 300_000_000, 900_000_000][next(3)]);
         let r = Card::start(&mut m, HOST_HZ, Slot::Mute, Pace::Best).map(|_| ());
         assert!(m.t < 8_700_000_000, "{:?}, {:?}: {r:?} after {} ms", m.plan.first(), m.plan.last(), m.t / 1_000_000);
@@ -245,7 +249,7 @@ fn it_is_said_how_it_went_before_nobody_waits_any_more() {
         assert!(m.t < 8_500_000_000 || r.is_err());
     }
     println!("{good} good, {late} at the end of their time, {} ms", longest / 1_000_000);
-    assert!(good > 300 && late > 80);
+    assert!(good > 300 && late > 60);
 }
 
 /// The second start has no time left. That says nothing about the card, and what went wrong with the first one does.

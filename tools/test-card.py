@@ -189,6 +189,7 @@ FAULTS = dict(
     # The start's end.
     a_start_without_an_end=(CARD, "const START: u64 = 8_500 * MS;", "const START: u64 = 85_000 * MS;"),
     a_start_too_long=(CARD, "const START: u64 = 8_500 * MS;", "const START: u64 = 9_900 * MS;"),
+    a_way_back_past_the_start=(CARD, "let end = (self.r.now() + PROGRAM).min(self.until);", "let end = self.r.now() + PROGRAM;"),
     getting_up_has_its_own_end=(CARD, "(self.r.now() + 2_000 * MS).min(self.until)", "self.r.now() + 2_000 * MS"),
     the_second_error_is_told=(CARD, "if c.r.now() >= end { e } else { second }", "second"),
     the_first_error_is_told=(CARD, "if c.r.now() >= end { e } else { second }", "{ let _ = second; e }"),
@@ -208,7 +209,7 @@ FAULTS = dict(
     the_end_of_a_read_for_ten_times_as_long=(CARD, "self.done(asked, TRANSFER_DONE, FETCH)?;", "self.done(asked, TRANSFER_DONE, 10 * FETCH)?;"),
     a_command_for_ten_times_as_long=(CARD, "const ANSWER_TIME: u64 = 250 * MS;", "const ANSWER_TIME: u64 = 2_500 * MS;"),
     ready_for_ten_times_as_long=(CARD, "        self.ready(PROGRAM)\n    }\n\n    /// Waits until", "        self.ready(10 * PROGRAM)\n    }\n\n    /// Waits until"),
-    the_way_back_for_ten_times_as_long=(CARD, "        let end = self.r.now() + PROGRAM;\n        let (mut misses", "        let end = self.r.now() + 10 * PROGRAM;\n        let (mut misses"),
+    the_way_back_for_ten_times_as_long=(CARD, "let end = (self.r.now() + PROGRAM).min(", "let end = (self.r.now() + 10 * PROGRAM).min("),
     a_reset_for_ten_times_as_long=(CARD, "self.wait(CLOCK, line, 0, 100 * MS)", "self.wait(CLOCK, line, 0, 1_000 * MS)"),
     late_is_an_error_of_the_card=(CARD, "if answer & CARD_ERRORS == 0 => write!", "if false => write!"),
     # One disk of the card.
