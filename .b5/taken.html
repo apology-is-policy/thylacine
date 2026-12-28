@@ -246,8 +246,10 @@ const deeds = {
         };
         localStorage.setItem('own', 'mine');
         const myProto = location.protocol.slice(0, -1), myHost = location.hostname;
-        location.href = 'about://localhost/';
+        // A related window the browser keeps in this process. Its address is no website's yet carries a website's host, so the grant must mark this process nobody.
+        const popup = window.open('about://localhost/');
         await later(500);
+        if (!popup) return tell('popup blocked');
         tell(`${keeps(myProto, myHost, port)('mine') ? 'its own' : 'not even its own'}, ${keeps('http', 'localhost', port)('localhost') ? "another's" : "nobody else's"}`);
     },
     // It names the origin of other pages, and hears what those say to each other by a channel.
