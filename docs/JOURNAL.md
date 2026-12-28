@@ -23,6 +23,48 @@ needed the operator.
 
 ---
 
+## 2026-12-28 -- corona: the processor that stopped was held by macOS, and aux had known it for five days
+
+My entry of the day ("a processor that stops for seconds", further down) left S29-774 open: on the Mac one access of the guest's kernel to its own
+memory could take seconds. The cause is known, and it is not Thylacine's. When the Mac is short of memory, macOS makes pages of the guest read-only
+for a moment, to learn which are in use. The next store there has to be sorted out by macOS, which reads the guest's own page tables for it. If a page
+of those is set aside too, that reading fails, and the guest is sent back to the same store, for as long as it goes on failing. aux found this on
+2026-12-23, wrote it down (docs/MAC-RUNNER.md, "A vCPU that macOS holds") and cured it in the QEMU of the Mac app (`macrunner/qemu-patches/0007`).
+
+**The proof** is one kernel in turns under Homebrew's QEMU and under that one, on a Mac at a load of 16 to 79, with nothing of mine beside it to add to it.
+The kernel touches cold pages for a minute and times each access:
+
+| Boot | QEMU | accesses of 20 ms and more | of 500 ms and more | together | the longest |
+|---|---|---|---|---|---|
+| 1 | Homebrew's | 12 | 4 | 13.5 s | 7.00 s |
+| 2 | the app's | 9 | 0 | 0.8 s | 0.19 s |
+| 3 | Homebrew's | 11 | 5 | 9.1 s | 3.07 s |
+| 4 | the app's | 14 | 0 | 1.8 s | 0.20 s |
+| 5 | Homebrew's | 23 | 6 | 10.9 s | 2.44 s |
+| 6 | the app's | 6 | 0 | 0.7 s | 0.14 s |
+| 7 | Homebrew's | 14 | 6 | 7.8 s | 2.44 s |
+
+An eighth boot did not run: the script saw a guest still there and refused, as it should.
+
+The app's QEMU says which instruction it found held, 22 times in its three boots. 21 times it was the store of the probe's own access: the load of the
+same address, two instructions before it, had just gone through. Once it was a store in `thread_unlink_from_proc_locked`, in the kernel's daily work.
+
+**The whole kernel suite** runs under both: two boots each, with the interrupt controller that the gates use, all four green (3436 of 3439, 3 skipped,
+46 to 47 s). In one of the two under the app's QEMU the guest's first processor went 275 ms without a tick, and no held processor was reported. That
+one was not looked into.
+
+**What was wrong in that entry.** "The same mark stood for about five seconds behind the accesses" is no evidence: the probe had ended there, and
+the processor waited for an interrupt. "The access of the probe is nothing special" is right all the same, for any store will do. A later idea of
+mine, a translation that had gone stale in the processor, was wrong as well, and so was what I told aux of a store in `timer_now_ns`; there is none.
+
+**What it cost, and why.** From 16:10Z to 22:47Z, with other work between, more than eighty boots, and the turns of others at the Mac. The words
+of the symptom stood in our own docs/. I had searched the code, the open bugs and the web, and not those. The rule is written down now: search
+docs/ and macrunner/ for the symptom before the second instrument.
+
+**What stays.** The tests' longer limits stay, for Homebrew's QEMU is still what most runs use. docs/agent/GATES.md says how to run the suite under the
+other. It shortens a stop, it does not prevent one: some tenths of a second are left, and it finds a held processor only if that has had a quarter
+of a core since the last look.
+
 ## 2026-12-28 -- aux: what the first walk through the Mac app found in Halcyon
 
 The operator installed the disk image and wrote down what was wrong. Two of the notes are cured here: the touchpad did not scroll a tile, and an object's menu opened at a click but could be used from the keyboard only. Both looked like missing wires. Neither was.

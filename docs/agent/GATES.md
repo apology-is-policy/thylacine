@@ -49,6 +49,12 @@ tools/build.sh all
 
 # Run tests against a fresh QEMU VM
 tools/test.sh
+# On a Mac that is short of memory, macOS can hold a vCPU at a store for seconds: the suite then
+# prints CPU0-STOOD(<n> ms), or a test runs out of time (docs/MAC-RUNNER.md, "A vCPU that macOS
+# holds"). Homebrew's QEMU does nothing about it. Ours ends it in some tenths of a second, and
+# tells of each with `-trace hvf_vcpu_held`. It has HVF only, and shares no folder. The one that
+# macrunner/helper/build.sh makes will do; a copy to keep is on the shared Mac:
+THYLACINE_QEMU=~/projects/aux-gate/qemu-thylacine/qemu-system-aarch64 THYLACINE_NO_SHARE=1 tools/test.sh
 
 # SMP soundness gate (single boots lie -- multi-boot or it didn't happen).
 # Builds default + UBSan kernels, multi-boots smp4/smp8 x default/UBSan N>=10,
