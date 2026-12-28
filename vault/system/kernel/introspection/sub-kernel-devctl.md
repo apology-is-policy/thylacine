@@ -14,7 +14,7 @@ locks: [lock-proc-table]
 abis: []
 design: ["docs/ARCHITECTURE.md section 9.4", "docs/PROWL-DESIGN.md section 3.4", "docs/VIVARIUM.md section 6.17", "docs/IMPERIUM-DESIGN.md section 11.3 item 10"]
 created: 2026-08-02
-updated: 2026-12-25
+updated: 2026-12-28
 ---
 ## Session transport accounting
 
@@ -145,6 +145,11 @@ their keys by name -- halcyon's `ctl_field`, prowl's sampler, diorama, pouch pat
 line-start match, `ls-halcyon-instrument.exp`'s `free:` pattern -- except
 `pouch-hello-malloc`, whose `fscanf` reads the first three lines in order; a line
 appended after them moves neither (`devctl.read_memory_format` asserts it reads 0).
+
+**Three more at the end where there is something to say (2026-12-28):** `devices:`, `given:` and `left:`, in pages
+([[sub-kernel-devmem]]): the memory that a board keeps for its devices, what of it was ever given out, and
+what lies where a device may still write though nobody holds it. On a machine without such a
+region they are there only once a driver has left something, so QEMU's file is as it was.
 
 ### The gate is a special case, and it is default-allow
 

@@ -40,7 +40,7 @@ CAST = re.compile(
     r'\s*(?:const\s*)?\*\s*(?:const\s*)?\)')
 # RAM reached through a volatile cast, by design: file -> (sites, why).
 RAM_SITES = {
-    'lib/dtb.c': (4, 'the DTB blob: its words, and the wiping of its seeds'),
+    'lib/dtb.c': (3, 'the DTB blob: its words, and the wiping of its seeds'),
     'kernel/mmio_handle.c': (1, 'wiping a claims array on the stack'),
     'kernel/test/test_devproc.c': (10, 'hand-built stack frames'),
     'kernel/test/test_pci_irq.c': (7, 'a virtqueue in a DMA page'),

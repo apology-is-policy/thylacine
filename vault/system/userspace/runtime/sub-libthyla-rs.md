@@ -53,7 +53,7 @@ design:
   - "docs/UTOPIA-SHELL-DESIGN.md section 15"
   - "docs/ARCHITECTURE.md section 3.5"
 created: 2026-08-03
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 ## A hardware create's refusal says why (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -64,6 +64,10 @@ The kernel's hardware creates answer an errno per cause, so `Mmio::new`,
 function) reads `Error::Other(19)`. `hw_error` keeps its -1 arm for the calls
 that are not creates (`SYS_MMIO_MAP`, `SYS_IRQ_WAIT`, `SYS_DMA_MAP`).
 `PciDev::claim_nth` still maps any failure to `PciError::Claim`.
+
+`Dma`'s comment says what holds on a board that keeps memory for its devices ([[sub-kernel-devmem]]): the
+buffer is not cacheable, so no atomic may lie in it; its pages are not given out again after a drop; and
+`paddr` is the CPU's address, which a bus with `dma-ranges` calls something else.
 
 ## OutSink holds output to the line (2026-12-14, operator vote M80)
 
@@ -998,9 +1002,10 @@ comment names both detachable classes.
 
 ## Hardware interrupt contract
 
-`hardware::Irq::wait` re-arms level-triggered sources in the current kernel.
-Its caller must complete device acknowledgement before waiting again; waking
-another thread to acknowledge later is insufficient. Queue state remains the
+`hardware::Irq::wait`, and a poll of the handle, let a level line through again when
+nothing is counted. The device's acknowledgement must be complete before the next of
+either; waking another thread to acknowledge later is insufficient. `Irq`'s own text
+says so since 2026-12-28; before, it said that a poll re-enables nothing. Queue state remains the
 source of truth when notifications coalesce.
 
 This raw interface is for non-PCI interrupts. PCI drivers use function-bound
