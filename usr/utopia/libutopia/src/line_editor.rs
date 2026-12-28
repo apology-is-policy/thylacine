@@ -614,6 +614,8 @@ enum Action {
     SearchHistory,
     /// Tab -- dispatch to the registered CompletionSource (U-4d).
     Complete,
+    /// Shift+Tab: the menu's candidate before this one, and Tab where no menu is.
+    CompleteBack,
     /// No-op (decoded but ignored, e.g. unknown CSI final byte).
     Ignore,
 }
@@ -631,6 +633,9 @@ enum Action {
 // State transitions:
 //   Ground -> ESC seen -> Escape
 //   Escape -> '[' seen -> Csi (CSI/CSI prefix; parse params + final)
+//   Escape -> 'O' seen -> Ss3 (F1 to F4, and arrows from some terminals)
+//   Ss3 -> any other byte -> apply action or none, Ground
+//   Ss3, Csi -> a control byte -> Ground, which acts on it (Enter is Enter)
 //   Escape -> ESC -> Escape (restart: the first ESC is abandoned,
 //                             the second begins a fresh sequence -- the
 //                             VT rule, and why ESC ESC does not return
@@ -650,6 +655,7 @@ enum Action {
 enum ParserState {
     Ground,
     Escape,
+    Ss3,
     Csi {
         params: [u32; 4],
         param_count: u8,
@@ -976,6 +982,7 @@ impl LineEditor {
         let action = match self.parser {
             ParserState::Ground => self.parse_ground(byte),
             ParserState::Escape => self.parse_escape(byte),
+            ParserState::Ss3 => self.parse_ss3(byte),
             ParserState::Csi { .. } => self.parse_csi(byte),
             ParserState::Utf8 { .. } => self.parse_utf8(byte),
         };
@@ -1418,6 +1425,10 @@ impl LineEditor {
                 };
                 Action::Ignore
             }
+            b'O' => {
+                self.parser = ParserState::Ss3;
+                Action::Ignore
+            }
             0x1b => {
                 // ESC ESC -- restart the parser (the first ESC was
                 // abandoned; the second begins a fresh sequence).
@@ -1433,6 +1444,22 @@ impl LineEditor {
                 self.parser = ParserState::Ground;
                 Action::Ignore
             }
+        }
+    }
+
+    // ESC O <final>: the arrows, Home and End of a terminal in application mode,
+    // and F1 to F4, which mean nothing here and must not print their letter.
+    fn parse_ss3(&mut self, byte: u8) -> Action {
+        self.parser = ParserState::Ground;
+        match byte {
+            0x00..=0x1f | 0x7f => self.parse_ground(byte),
+            b'A' => Action::HistoryPrev,
+            b'B' => Action::HistoryNext,
+            b'C' => Action::CursorRight,
+            b'D' => Action::CursorLeft,
+            b'H' => Action::CursorHome,
+            b'F' => Action::CursorEnd,
+            _ => Action::Ignore,
         }
     }
 
@@ -1474,6 +1501,10 @@ impl LineEditor {
                 };
                 Action::Ignore
             }
+            0x00..=0x1f | 0x7f => {
+                self.parser = ParserState::Ground;
+                self.parse_ground(byte)
+            }
             // Final bytes -- apply the action + reset to Ground.
             b'A' => {
                 self.parser = ParserState::Ground;
@@ -1498,6 +1529,10 @@ impl LineEditor {
             b'F' => {
                 self.parser = ParserState::Ground;
                 Action::CursorEnd
+            }
+            b'Z' => {
+                self.parser = ParserState::Ground;
+                Action::CompleteBack
             }
             b'~' => {
                 // Tilde-terminated sequences: CSI <n> ~. n=1 Home,
@@ -1627,7 +1662,7 @@ impl LineEditor {
             Action::EofOrDelete => self.do_eof_or_delete(),
             Action::ClearScreen => EditorAction::ClearScreen,
             Action::SearchHistory => self.do_enter_search(),
-            Action::Complete => self.do_complete(),
+            Action::Complete | Action::CompleteBack => self.do_complete(),
             Action::Ignore => EditorAction::NoChange,
         }
     }
@@ -2153,13 +2188,14 @@ impl LineEditor {
     }
 
     /// D4: action dispatch while the completion menu is open. Tab cycles to the
-    /// next candidate; Enter finalizes (dismiss + keep the selection, NO
+    /// next candidate, Shift+Tab to the one before; Enter finalizes (dismiss + keep the selection, NO
     /// submit -- "ready for more typing"); Cancel clears the line; an unknown
     /// byte is ignored (stays in the menu); any other action dismisses the menu
     /// (keeping the applied selection) and is re-dispatched in Normal mode.
     fn apply_in_menu(&mut self, action: Action) -> EditorAction {
         match action {
-            Action::Complete => self.menu_cycle(),
+            Action::Complete => self.menu_cycle(1),
+            Action::CompleteBack => self.menu_cycle(-1),
             Action::Accept => {
                 self.mode = LineEditorMode::Normal;
                 EditorAction::Redraw
@@ -2176,12 +2212,12 @@ impl LineEditor {
         }
     }
 
-    /// D4: replace the applied candidate with the next one in the cycle, wrap at
-    /// the end, and re-emit MenuShow. Bounds-defensive: if the applied span no
+    /// D4: replace the applied candidate with the one `by` further in the cycle,
+    /// wrap at its ends, and re-emit MenuShow. Bounds-defensive: if the applied span no
     /// longer fits the buffer (it always should -- only menu actions mutate it
     /// while open), or the next candidate would exceed the buffer cap, bail out
     /// of menu mode cleanly.
-    fn menu_cycle(&mut self) -> EditorAction {
+    fn menu_cycle(&mut self, by: isize) -> EditorAction {
         let (anchor, old_len, next, candidates, unlisted) = match &self.mode {
             LineEditorMode::Menu {
                 candidates,
@@ -2189,7 +2225,7 @@ impl LineEditor {
                 anchor,
                 unlisted,
             } => {
-                let next = (*selected + 1) % candidates.len();
+                let next = (*selected as isize + by).rem_euclid(candidates.len() as isize) as usize;
                 (
                     *anchor,
                     candidates[*selected].len(),
@@ -2451,6 +2487,50 @@ mod tests {
         // CSI F = End.
         le.feed_bytes(b"\x1b[F");
         assert_eq!(le.cursor(), 5);
+    }
+
+    #[test]
+    fn a_key_without_a_meaning_prints_nothing() {
+        // F1 to F4, F5, F12, F5 with Shift, F1 with Ctrl.
+        for key in ["\x1bOP", "\x1bOQ", "\x1bOR", "\x1bOS", "\x1b[15~", "\x1b[24~", "\x1b[15;2~", "\x1b[1;5P"] {
+            let mut le = LineEditor::new();
+            feed(&mut le, b"ab");
+            le.feed_bytes(key.as_bytes());
+            feed(&mut le, b"c");
+            assert_eq!(le.buffer(), "abc", "{key:?}");
+        }
+        // An arrow is one with a modifier too, and in application mode.
+        for left in ["\x1b[1;5D", "\x1b[1;2D", "\x1bOD"] {
+            let mut le = LineEditor::new();
+            feed(&mut le, b"ab");
+            le.feed_bytes(left.as_bytes());
+            feed(&mut le, b"c");
+            assert_eq!(le.buffer(), "acb", "{left:?}");
+        }
+        // A sequence that breaks off takes nothing of the next one.
+        let mut le = LineEditor::new();
+        feed(&mut le, b"ab");
+        le.feed_bytes(b"\x1bO\x1b[D");
+        assert_eq!(le.cursor(), 1);
+    }
+
+    #[test]
+    fn a_control_key_ends_a_sequence_and_does_what_it_does() {
+        for begun in ["\x1bO", "\x1b[", "\x1b[1;5"] {
+            for (key, text, answer) in [
+                (b'\r', "", EditorAction::Accept(String::from("ab"))),
+                (0x03, "", EditorAction::Cancel),
+                (0x7f, "a", EditorAction::Redraw),
+            ] {
+                let mut le = LineEditor::new();
+                feed(&mut le, b"ab");
+                le.feed_bytes(begun.as_bytes());
+                assert_eq!(le.feed_byte(key), answer, "{begun:?}, then {key:#x}");
+                assert_eq!(le.buffer(), text, "{begun:?}, then {key:#x}");
+                feed(&mut le, b"c");
+                assert_eq!(le.buffer(), String::from(text) + "c", "{begun:?}, then {key:#x}");
+            }
+        }
     }
 
     #[test]
@@ -3395,6 +3475,27 @@ mod tests {
         let r = le.feed_byte(0x09); // wraps -> apple (selected 0)
         assert!(matches!(r, EditorAction::MenuShow { selected: 0, .. }));
         assert_eq!(le.buffer(), "apple");
+    }
+
+    #[test]
+    fn shift_tab_goes_back_through_the_menu() {
+        let mut le = LineEditor::new();
+        le.set_completion_source(alloc::boxed::Box::new(StaticCompletionSource::new(
+            ["apple", "application", "apparatus"].map(String::from).to_vec(),
+        )));
+        feed(&mut le, b"app");
+        // Where no menu is it is a Tab.
+        for (key, want) in [
+            ("\x1b[Z", "apple"),
+            ("\x1b[Z", "apparatus"),
+            ("\x1b[Z", "application"),
+            ("\t", "apparatus"),
+            ("\t", "apple"),
+        ] {
+            let last = le.feed_bytes(key.as_bytes()).pop();
+            assert!(matches!(last, Some(EditorAction::MenuShow { .. })), "{last:?}");
+            assert_eq!((le.buffer(), le.cursor()), (want, want.len()));
+        }
     }
 
     #[test]

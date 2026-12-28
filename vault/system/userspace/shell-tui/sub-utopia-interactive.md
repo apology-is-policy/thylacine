@@ -163,11 +163,14 @@ shell. The evaluator's foreground input passthrough prevents the waiting parent
 from discarding bytes intended for the trusted corvus episode.
 
 
-**The byte pipeline.** `ParserState` is a four-state machine — `Ground`, `Escape`,
-`Csi`, `Utf8`. Alt-P (`ESC p`) yields `EditorAction::PasteWanted`; it changes nothing and holds no clipboard (AS-4e, vote 52). `Repl` keeps the wish and an edit counter, and `usr/utopia/shell/src/clip_host.rs` opens one private ring per paste, reads `HALCYON_INTERACTION` then, and drops the ring when the answer comes or the edit ends. `Repl::feed_announcing` tells the binary a line was accepted before it runs, so a foreground command never holds a ring its loop cannot pump. `LineEditor::paste_text` lands text at the cursor whole or not at all: past `MAX_BUFFER_LEN`, with a tab or control character (`render` echoes the buffer as it is), or without memory for it, it refuses and `Repl::notice` says so above the prompt. A line feed stays in the buffer and nothing submits. Witness: `ls-ut-paste`, which passed (313 s) on a ci image with private rings in the whole-fleet run of 2026-11-13 at 7da0341f4. Ground maps C0 controls to emacs bindings (`Ctrl-A/E/B/F/K/U/W/Y/D`,
+**The byte pipeline.** `ParserState` is a five-state machine: `Ground`, `Escape`,
+`Csi`, `Ss3`, `Utf8`. Alt-P (`ESC p`) yields `EditorAction::PasteWanted`; it changes nothing and holds no clipboard (AS-4e, vote 52). `Repl` keeps the wish and an edit counter, and `usr/utopia/shell/src/clip_host.rs` opens one private ring per paste, reads `HALCYON_INTERACTION` then, and drops the ring when the answer comes or the edit ends. `Repl::feed_announcing` tells the binary a line was accepted before it runs, so a foreground command never holds a ring its loop cannot pump. `LineEditor::paste_text` lands text at the cursor whole or not at all: past `MAX_BUFFER_LEN`, with a tab or control character (`render` echoes the buffer as it is), or without memory for it, it refuses and `Repl::notice` says so above the prompt. A line feed stays in the buffer and nothing submits. Witness: `ls-ut-paste`, which passed (313 s) on a ci image with private rings in the whole-fleet run of 2026-11-13 at 7da0341f4. Ground maps C0 controls to emacs bindings (`Ctrl-A/E/B/F/K/U/W/Y/D`,
 `Ctrl-C`, `Ctrl-L`, `Ctrl-R`, Tab) and enters `Escape` on ESC or `Utf8` on a
 multi-byte leading byte. CSI collects up to four numeric parameters and dispatches
-on the final byte (arrows, Home/End, Delete via `CSI 3~`). A stray ESC aborts to
+on the final byte (arrows, Home/End, Delete via `CSI 3~`). `Ss3` (ESC `O`) takes one byte more: the same
+arrows from a terminal in application mode, and F1 to F4, which mean nothing here. Until 2026-12-28 the
+state was missing and F1 typed a `P`. A control byte ends either sequence and does what it does in
+Ground: Enter after a lone `ESC O` or `ESC [` accepts the line. A stray ESC aborts to
 Ground; an invalid UTF-8 continuation drops the sequence rather than inserting
 garbage. Because a paste arrives byte-at-a-time, the UTF-8 state is what lets a
 multi-byte character be inserted as one `char` rather than four broken ones.
@@ -217,7 +220,8 @@ for the next token and a directory can be drilled with a second Tab. The source,
 not the engine, supplies what every match shares (`extension`), already spelled
 for the line; the engine applies it, and when there is none it enters the
 zsh-style cycling menu — apply candidate 0, emit `MenuShow`, and the editor's
-own render paints a one-line strip below the block (below). Tab cycles, Enter
+own render paints a one-line strip below the block (below). Tab cycles, Shift+Tab
+(`CSI Z`) goes back and is a Tab where no menu is, Enter
 finalizes without submitting, any other key dismisses and is re-dispatched.
 
 **The directory read is injected, not called (2026-09-23).** The source reads

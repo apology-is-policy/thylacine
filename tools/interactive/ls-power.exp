@@ -111,7 +111,8 @@ lc_pass "ls-power: the same by the button, over a program that holds a file of t
 lc_boot
 match_max 2000000
 lc_expect "Thylacine v" "the kernel speaks"
-lc_power_button
+# The press comes before the start, so the watch has to last for all of it.
+lc_power_button $lc_boot_timeout
 set said [lc_until_off $lc_boot_timeout "boot 3"]
 lc_in_order $said "boot 3" [linsert $lc_power_steps 1 "Thylacine boot OK\n"]
 if {[string first "shutdown: the machine is still starting; it is shut down when it is up\n" $said] < 0} {

@@ -722,6 +722,21 @@ static void test_harness_a_time_without_a_tick_is_seen(void) {
     TEST_ASSERT(behind >= ms, "and by the tick that ends it");
 }
 
+// Ticks come while that time is worked out, some of them between its two reads. None may be taken
+// for a stop, least of all for one of 2^64 counts.
+static void test_harness_a_tick_beside_the_look_is_no_stop(void) {
+    const u64 ticks = timer_get_ticks(), from = timer_now_ns();
+    u64 most = 0;
+    while (timer_now_ns() - from < 200000000ull) {
+        for (u32 i = 0; i < 16u; i++) {
+            const u64 ms = timer_longest_gap_ms_for_test();
+            if (ms > most) most = ms;
+        }
+    }
+    TEST_ASSERT(timer_get_ticks() - ticks >= 20u, "premise: ticks came meanwhile");
+    TEST_ASSERT(most <= timer_now_ns() / 1000000ull, "no time without a tick is longer than the clock has run");
+}
+
 // The kernel-thread list and its sweep, driven with a thread of each end the
 // sweep tells apart, and the join that frees nothing on an expiry.
 static volatile bool  g_hk_exited;
@@ -1134,6 +1149,7 @@ static void test_harness_dying_start_refuses_an_unreaped_slot(void);   // beside
 static void test_harness_dying_reads_name_only_its_thread(void);
 static void test_harness_limit_leaves_a_stop_out(void);
 static void test_harness_a_time_without_a_tick_is_seen(void);
+static void test_harness_a_tick_beside_the_look_is_no_stop(void);
 
 // ---------------------------------------------------------------------------
 // Registry. Sentinel-terminated.
@@ -1169,6 +1185,7 @@ struct test_case g_tests[] = {
     { "harness.dying_reads_name_only_its_thread", test_harness_dying_reads_name_only_its_thread, false, NULL },
     { "harness.limit_leaves_a_stop_out", test_harness_limit_leaves_a_stop_out, false, NULL },
     { "harness.a_time_without_a_tick_is_seen", test_harness_a_time_without_a_tick_is_seen, false, NULL },
+    { "harness.a_tick_beside_the_look_is_no_stop", test_harness_a_tick_beside_the_look_is_no_stop, false, NULL },
     { "harness.kthread_free_leaves_the_list", test_harness_kthread_free_leaves_the_list, false, NULL },
     { "harness.kthread_sweep_lets_an_exited_thread_go", test_harness_kthread_sweep_lets_an_exited_thread_go, false, NULL },
     { "harness.kthread_sweep_lets_an_unrun_thread_go", test_harness_kthread_sweep_lets_an_unrun_thread_go, false, NULL },

@@ -65,25 +65,25 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**846 owned · 40 unowned · 886 files (95% owned) · ~7775 unswept lines.**
+**859 owned · 33 unowned · 892 files (96% owned) · ~5758 unswept lines.**
 
-Excluded as harness and counted here rather than dropped: **108 files, ~56699 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
+Excluded as harness and counted here rather than dropped: **108 files, ~56756 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
 | area | owned | unowned | unswept lines |
 |---|---:|---:|---:|
 | usr/ports | 19 | 5 | 1864 |
-| usr/lib | 139 | 6 | 1696 |
 | usr/pouch-hello | 32 | 12 | 1640 |
 | kernel | 214 | 10 | 1241 |
-| usr/cardfs | 0 | 2 | 393 |
 | usr/gl-sdl-prove | 0 | 1 | 333 |
 | usr/halcyond | 50 | 1 | 215 |
 | usr/libthyla-rs | 40 | 1 | 196 |
 | usr/corvus | 9 | 1 | 134 |
+| usr/lib | 144 | 1 | 72 |
 | usr/bus-probe-child | 0 | 1 | 63 |
 | arch | 58 | 0 | 0 |
 | mm | 14 | 0 | 0 |
 | usr/aurora | 5 | 0 | 0 |
+| usr/cardfs | 4 | 0 | 0 |
 | usr/coreutils | 69 | 0 | 0 |
 | usr/curl | 3 | 0 | 0 |
 | usr/diorama | 2 | 0 | 0 |
@@ -96,7 +96,7 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56699 li
 | usr/https | 1 | 0 | 0 |
 | usr/imperium | 1 | 0 | 0 |
 | usr/joey | 1 | 0 | 0 |
-| usr/kaua-term | 4 | 0 | 0 |
+| usr/kaua-term | 5 | 0 | 0 |
 | usr/lantern | 4 | 0 | 0 |
 | usr/lictor | 40 | 0 | 0 |
 | usr/login | 1 | 0 | 0 |
@@ -130,7 +130,7 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56699 li
 | usr/virtio-net-loop | 1 | 0 | 0 |
 | usr/virtio-serial | 4 | 0 | 0 |
 | usr/viv | 2 | 0 | 0 |
-| usr/warden | 1 | 0 | 0 |
+| usr/warden | 4 | 0 | 0 |
 | usr/warp-prove | 2 | 0 | 0 |
 
 ### Unowned, largest first
@@ -138,11 +138,8 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56699 li
 | file | lines |
 |---|---:|
 | usr/ports/gnumake/config.h | 1357 |
-| usr/lib/sdhci/src/model.rs | 748 |
-| usr/lib/sdhci/src/card.rs | 704 |
 | usr/pouch-hello/pouch-hello-stream.c | 465 |
 | usr/gl-sdl-prove/gl-sdl-prove.c | 333 |
-| usr/cardfs/src/lib.rs | 324 |
 | usr/pouch-hello/pouch-hello-pty.c | 296 |
 | kernel/include/thylacine/spinlock.h | 287 |
 | kernel/include/thylacine/smp.h | 272 |
@@ -159,13 +156,10 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56699 li
 | kernel/include/thylacine/9p_transport_loopback.h | 102 |
 | usr/pouch-hello/pouch-hello-exitgroup.c | 91 |
 | kernel/include/thylacine/9p_spoor_transport.h | 87 |
-| usr/lib/sdhci/src/disk.rs | 86 |
 | usr/pouch-hello/pouch-hello-getrandom.c | 79 |
 | kernel/include/thylacine/vdso.h | 73 |
 | usr/lib/pouch/compiler-rt/aarch64-thylacine.c | 72 |
-| usr/cardfs/src/card.rs | 69 |
 | kernel/vdso.c | 68 |
-| usr/lib/sdhci/src/table.rs | 64 |
 | usr/ports/gnumake/generated/fnmatch.h | 64 |
 | usr/pouch-hello/pouch-hello-printf.c | 64 |
 | kernel/include/thylacine/cpio.h | 63 |
@@ -176,5 +170,4 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56699 li
 | usr/pouch-hello/pouch-hello-stdio.c | 42 |
 | usr/pouch-hello/pouch-hello-fault.c | 40 |
 | kernel/include/thylacine/types.h | 30 |
-| usr/lib/sdhci/src/lib.rs | 22 |
 <!-- generated:end -->
