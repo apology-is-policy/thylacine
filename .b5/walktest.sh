@@ -350,6 +350,17 @@ js=$joins => no worker | /one/a.html | /one/ | 1/1
 open=$web/w.html => w - - | web/w.html | - | 2/2
 js=$joins => joined as 1 | web/w.html | - | 2/2
 STEPS
+# A website that somebody took over opens a shared worker of its own that will not parse, and says that error for every worker's number below its own. Its own
+# alone is heard: the bank's worker, made before it, is left alone, so the bank's page still has it and hears nothing. (review 6 F7)
+run shares-numbers --taken <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=$joins => joined as 1 | web/w.html | - | 1/1
+windows!= =>
+js=window.e = window.open('$other/taken.html?shares-numbers#$its') => joined as 1 | web/w.html | - | 1/1
+window=1 => ~shares-numbers: sent \| $o/taken\.html\?shares-numbers# \| - \| 1/1
+later!=700 =>
+window=0 => joined as 1 | web/w.html | - | 1/1
+STEPS
 # And when it is left for a new address: it is kept under its own entry, and comes back as it was.
 run leaves-on <<STEPS
 open=$web/once-lv-slow.html => once-lv-slow - - | web/once-lv-slow.html | - | 1/1
@@ -615,7 +626,7 @@ STEPS
 done
 # The same on its way to a page of its own, which comes then: as where it goes, where it is sent on to, and by one more word.
 for w in start sent-on moved; do run "says-$w-site" --taken <<STEPS
-open=$web/taken.html?says#by=$w&site=1&comes=1&$its => ~ ?\| about:blank \| - \| 1/1.*
+open=$web/taken.html?says#by=$w&site=1&comes=1&$its => $(case $w in moved) echo '~ ?\| web/latep* \| - \| 1/1.*';; *) echo '~ ?\| about:blank \| - \| 1/1.*';; esac)
 STEPS
 done
 run poses --taken <<STEPS

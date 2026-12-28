@@ -374,6 +374,16 @@ const deeds = {
         const forged = await Promise.race([asks('/other/'), later(3000)]); await later(500);
         tell(isQuiet ? 'sent' : `its own ${own}, for another ${forged}`);
     },
+    // Shared workers (review 6 F7). A process says of the shared workers that it holds. E opens one whose script will not parse, so the engine tells its worker
+    // object of the error over E's own context connection; E hears that message and sends it again for every number below its own. The bank's worker was made
+    // first, so its number is among them, and the bank's page hears E's error on a worker that is not E's.
+    'shares-numbers': async () => {
+        const name = 'WebSharedWorkerServerToContextConnection_PostErrorToWorkerObject';
+        const message = await caught('Networking', name, '', () => new SharedWorker('data:text/javascript,' + encodeURIComponent('@ will not parse @'), 'evil'));
+        const whole = body(message), mine = numberAt(whole, 0);
+        for (let n = 1n; n < mine; n++) IPC.sendMessage('Networking', message.destinationID, message.name, withNumber(whole, 0, n));
+        await later(500); tell('sent');
+    },
     // Another website waits for its worker's script. This one hands in one of its own, for each process there was and each question that such a page may have asked.
     finishes: async () => {
         const name = 'WebSWServerConnection_FinishFetchingScriptInServer', message = await caught('Networking', name, '127.0.0.1', () => navigator.serviceWorker.register('/own.js', { scope: '/scope/' }));
