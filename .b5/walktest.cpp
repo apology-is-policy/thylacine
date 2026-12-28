@@ -315,22 +315,25 @@ int main(int argc, char** argv)
         return WebKit::NetworkProcessMain(argc, argv);
 
     setvbuf(stdout, nullptr, _IOLBF, 0);
-    bool isTaken = false, isFresh = false;
+    bool isTaken = false, isFresh = false, isStored = false;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--taken"))
             isTaken = true;
         else if (!strcmp(argv[i], "--fresh"))
             isFresh = true;
+        else if (!strcmp(argv[i], "--stored"))
+            isStored = true;
         else
             walk.steps.push_back(argv[i]);
     }
 
     WKRunLoopInitializeMain();
-    WebKit::keepNothing();
+    if (!isStored)
+        WebKit::keepNothing();
     auto contextConfiguration = adoptWK(WKContextConfigurationCreate());
     WKContextConfigurationSetWebProcessPath(contextConfiguration.get(), adoptWK(WKStringCreateWithUTF8CString(argv[0])).get());
     auto context = adoptWK(WKContextCreateWithConfiguration(contextConfiguration.get()));
-    auto store = adoptWK(WKWebsiteDataStoreCreateNonPersistentDataStore());
+    WKRetainPtr<WKWebsiteDataStoreRef> store = isStored ? WKRetainPtr { WKWebsiteDataStoreGetDefaultDataStore() } : adoptWK(WKWebsiteDataStoreCreateNonPersistentDataStore());
     auto preferences = adoptWK(WKPreferencesCreate());
     WKPreferencesSetBoolValueForKeyForTesting(preferences.get(), isTaken, adoptWK(WKStringCreateWithUTF8CString("IPCTestingAPIEnabled")).get());
     WKPreferencesSetPageCacheEnabled(preferences.get(), !isFresh);

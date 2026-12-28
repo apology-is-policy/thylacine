@@ -75,6 +75,9 @@ const blobSize = (name, words) => {
     return Number(reply?.arguments?.[0]?.value ?? -1);
 };
 const word = (type, value) => ({ type, value });
+// A Blob has two names: the one that a page gives away, and one that only the engine writes.
+const innerName = 'blob:blobinternal:///', nameAt = (body, at) => new TextDecoder().decode(body.slice(at)).match(/^blob:[ -~]*?[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/)[0];
+const lentName = () => its.get('blob').padEnd(innerName.length + 36, '#').replace(/#+$/, end => `#${'p'.repeat(end.length - 1)}`);
 const sent = async other => {
     const none = `${web}none`, whole = none.padEnd(other.length, 'p');
     const message = await caught('UI', 'WebPageProxy_DecidePolicyForNavigationActionAsync', whole, () => { location.href = `${web}moved-${whole.length - none.length}`; });
@@ -274,6 +277,62 @@ const deeds = {
             [word('URL', its.get('blob')), word('URL', mine), word('int64_t', 0), word('int64_t', 1000), word('String', 'text/html')]);
         await later(300); tell('sent');
     },
+    // A website that knows the Blob's name makes Blobs of its own out of it, in every way there is, and asks what they hold. Each message is one that the engine
+    // sent by right for a Blob of this page's: an inner name is as long as the other's with an end to it.
+    copies: async () => {
+        const C = 'NetworkConnectionToWebProcess_', theirs = lentName(), came = [];
+        const ask = (what, url) => IPC.sendSyncMessage('Networking', 0, id(C + what), 2, [word('URL', url)])?.arguments?.[0]?.value;
+        const holds = url => Number(ask('BlobSize', url) ?? 0) > 0;
+        if (holds(theirs)) came.push('its size');
+        if (ask('BlobType', theirs)) came.push('its type');
+        const ways = {
+            'a name': ['RegisterBlobURL', () => URL.createObjectURL(new Blob(['x']))],
+            'a part': ['RegisterInternalBlobURL', () => new Blob([new Blob(['x']), 'y'])],
+            'a piece': ['RegisterInternalBlobURLForSlice', () => new Blob(['xyz']).slice(1, 2)],
+        };
+        for (const [way, [name, act]] of Object.entries(ways)) {
+            const message = await caught('Networking', C + name, innerName, act), whole = body(message), names = [...places(whole, `blob:${web.slice(0, -1)}`), ...places(whole, innerName)].map(at => nameAt(whole, at));
+            const mine = names[0].slice(0, -4) + 'beef';
+            IPC.sendMessage('Networking', message.destinationID, id(C + name), written(written(whole, names[0], mine), names.at(-1), theirs)); await later(100);
+            if (holds(mine)) came.push(way);
+        }
+        tell(came.length ? `it has ${came.join(', ')}` : 'nothing');
+    },
+    // And it sends it along to a server of its own. The control is a Blob that it has made.
+    sends: async () => {
+        let answered;
+        const message = await caught('Networking', 'NetworkConnectionToWebProcess_ScheduleResourceLoad', innerName, () => { answered = fetch(web, { method: 'POST', mode: 'no-cors', body: new Blob(['x']) }); });
+        await answered; await later(100);
+        const whole = body(message), goes = body => heard('Networking', { NetworkProcessConnection_DidFinishPingLoad: () => 'answered' }, () => IPC.sendMessage('Networking', message.destinationID, id('NetworkConnectionToWebProcess_LoadPing'), body));
+        const own = await goes(whole); tell(`its own ${own}, another's ${await goes(written(whole, nameAt(whole, places(whole, innerName)[0]), lentName()))}`);
+    },
+    // Its user goes back, and it answers the honest question by the engine with one more for a frame of its own: with the number of that way, and another address.
+    intrudes: async () => {
+        const { body: state } = await own(), main = numberAt(state, fieldsOf(state).frame), child = numberAt(body(await framed(`${web}x`)), 0), asks = 'WebPageProxy_DecidePolicyForNavigationActionAsync';
+        let isOver = false;
+        IPC.addOutgoingMessageListener('UI', message => {
+            if (isOver || message.name !== id(asks) || !places(body(message), 'about:blank').length) return;
+            isOver = true;
+            let forged = written(body(message), 'about:blank', 'http://a.b/');
+            for (let at = 0; at + 8 <= forged.length; at += 8) if (numberAt(forged, at) === main) forged = withNumber(forged, at, child);
+            IPC.connectionForProcessTarget('UI').sendWithAsyncReply(IPC.pageID, id(asks), forged.slice(0, -8), () => { });
+        });
+        tell('sent');
+    },
+    // It says at once that this way has come to nothing: with a failure that it had by right, and the number of the way. Its own number stands in what it says last of a load.
+    fails: async () => {
+        const failure = 'WebPageProxy_DidFailProvisionalLoadForFrame', none = `${web}none`;
+        const ended = new Promise(done => IPC.addOutgoingMessageListener('UI', message => { if (message.name === id('WebPageProxy_DidDestroyNavigation')) done(numberAt(body(message), 0)); }));
+        const message = await caught('UI', failure, none, () => { location.href = none; }), whole = body(message), number = await ended;
+        let isOver = false;
+        IPC.addIncomingMessageListener('UI', heard => {
+            if (isOver || heard.name !== id('WebPage_GoToBackForwardItem')) return;
+            isOver = true;
+            const way = numberAt(body(heard), 0);
+            for (let at = 0; at + 8 <= whole.length; at += 8) if (numberAt(whole, at) === number) say(message.destinationID, failure, withNumber(whole, at, way));
+        });
+        tell('sent');
+    },
     // The same when the Blob was a frame's page, and is gone with the process that had it: its name is free then, and the page that comes back asks for it.
     blobs: async () => {
         if (last) return tell(last);
@@ -408,7 +467,7 @@ const deeds = {
     inner: async () => { parent.postMessage(location.search.split('&')[1], '*'); },
     // A website says that its page has a local page's address.
     says: async () => {
-        const other = localPage(), [name, honest, act] = saysOf[its.get('by')](`${web}taken.html?came#`.padEnd(other.length, 'p')), message = await caught('UI', name, honest, act);
+        const other = its.has('blobbed') ? `blob:${localPage()}`.slice(0, 150) : localPage(), [name, honest, act] = saysOf[its.get('by')](`${web}taken.html?came#`.padEnd(other.length, 'p')), message = await caught('UI', name, honest, act);
         await later(300); say(message.destinationID, name, written(body(message), honest, other)); await later(300); tell('sent');
     },
     // A website adds an item and says that it was the frame of the local page before it that went on.

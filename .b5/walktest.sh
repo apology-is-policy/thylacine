@@ -6,7 +6,7 @@
 set -uo pipefail
 b=$1; here=$(cd "$(dirname "$0")" && pwd); mkdir "$2" || exit 1; d=$(cd "$2" && pwd); shift 2; only=" $* "; red=0; server=
 trap '[ -z "$server" ] || kill "$server" 2> /dev/null; echo "WALK END $red red"' EXIT
-export HOME=$d/home WEBKIT_TELLS=1; one=$d/one two=$d/two; mkdir -p "$one/sub" "$two" "$HOME/lib/webkit"; cd "$d" || exit 1
+export HOME=$d/home; one=$d/one two=$d/two; mkdir -p "$one/sub" "$two" "$HOME/lib/webkit"; cd "$d" || exit 1
 cat > one/a.html <<'PAGE'
 <!DOCTYPE html><title>...</title><body><form><input name="words"></form><script>
 // The page's name, what the history keeps for it, and what stands in its form. "same": it was there all the time.
@@ -26,11 +26,14 @@ runs=()
 run() {
     local n=$1 taken=${2-} kind kinds=kept; [ "$only" = "  " ] || [[ $only == *" $n "* ]] || { cat > /dev/null; return 0; }
     cat > "$n.run"; if grep -qE '^(back|forward|go=)' "$n.run" || [ "$n" = hurries ]; then kinds="kept fresh"; fi
-    case $n in stays | stays-here | overtaken | adds-on | reloads-on | ends-on | crosses | drops | replaces-*) kinds=fresh;; leaves-on) kinds=kept;; esac # their server gives a page once
+    # Their server gives a page once.
+    case $n in stays | stays-here | overtaken | adds-on | reloads-on | ends-on | crosses | drops* | replaces-* | writes-on) kinds=fresh;; leaves-on) kinds=kept;; goes-out) kinds="kept stored";; esac
     for kind in ${WALK_KINDS:-$kinds}; do [ ${#runs[@]} -lt 4 ] || all; one "$n" "$kind" $taken & runs+=("$! $n-$kind"); done
 }
 one() {
     local n=$1 kind=$2 o=$1-$2 line words=(); shift 2; [ "$kind" = kept ] || set -- "$@" "--$kind"
+    # The kind stored: with a browser that keeps what websites leave, in a home of its own. An address that a taken website was given for its deed may stand anywhere.
+    export WEBKIT_TELLS=$d; [[ " $* " != *" --taken "* ]] || WEBKIT_TELLS=taken; [ "$kind" != stored ] || { export HOME=$d/stored-$n; mkdir -p "$HOME/lib/webkit"; }
     while IFS= read -r line; do words+=("${line% => *}"); done < "$n.run"
     timeout 170 "$b" "$@" "${words[@]}" > "$o.out" 2>&1
     python3 - "$n" "$kind" "$d" "$port" <<'PY' > "$o.says"
@@ -236,7 +239,7 @@ open=$web/w.html => w - - | web/w.html | - | 2/2
 js!=location.replace('$web/late-v.html') => 
 later!=300 => 
 back!= => 
-later=3000 => ~(late-v|w) - - \| web/(late-v|w)\.html \| - \| 2/2 .*
+later=3000 => ~(late-v|w) - - \| web/(late-v|w)\.html \| - \| 2/2.*
 STEPS
 # It goes on in itself while its user is on the way forward, and the list loses the entry that they are to come to.
 run drops <<STEPS
@@ -246,8 +249,68 @@ back => w - - | web/w.html | - | 1/2
 forward!= => 
 later!=200 => 
 js!=location.hash = 'x' => 
-later=2000 => ~late-f - - \| $o/late-f\.html \| - \| 3/3.*
-back => ~w - - \| web/w\.html# \| - \| 2/3.*
+later=2500 => ~late-f - - \| $o/late-f\.html \| - \| 2/2.*
+back => ~w - - \| web/w\.html \| - \| 1/2.*
+forward => ~late-f - - \| $o/late-f\.html \| - \| 2/2.*
+STEPS
+# The same when nothing but the list knew the entry: a page that was loaded once more has no other to come from. (An address that a page gives itself without its
+# user is no step of the way.)
+run drops-reload <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+open=$other/late-f.html => ~late-f - - \| $o/late-f\.html \| - \| 2/2
+back => w - - | web/w.html | - | 1/2
+reload => w - - | web/w.html | - | 1/2
+forward!= => 
+later!=200 => 
+js!=location.hash = 'x' => 
+later=2500 => ~late-f - - \| $o/late-f\.html \| - \| 2/2.*
+back => ~w - - \| web/w\.html \| - \| 1/2.*
+forward => ~late-f - - \| $o/late-f\.html \| - \| 2/2.*
+STEPS
+# A page goes on to an address of its own while the one is on its way that takes its place: that one comes into the entry that it was to have, and the list stands there.
+run replaces-push <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js!=location.replace('$other/late-v.html') => 
+later!=200 => 
+js!=history.pushState('pushed', '', '?p') => 
+later=2500 => ~late-v - - \| $o/late-v\.html \| - \| 1/[12].*
+forward => ~w\?p pushed - \| web/w\.html\?p \| - \| 2/2.*
+back => ~late-v - - \| $o/late-v\.html \| - \| 1/2.*
+STEPS
+# What a page writes while the one is on its way that is to take its place stays when that one does not come.
+run writes-on <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js!=location.replace('$other/late-none') => 
+later!=200 => 
+js!=history.replaceState('written', '', '') => 
+later=2000 => ~w - - \| web/w\.html \| - \| 1/1.*
+crash => ~.* \(the page's process ended\)
+reload => w written - | web/w.html | - | 1/1
+STEPS
+# The ways out of a local page: by a script of its own, by one of an empty frame in it, and in its own place. Whose page asks is told in all of them, and to no website.
+run goes-out <<STEPS
+open=file://$one/a.html => a - - | /one/a.html | /one/ | 1/1
+js=window.name = 'precious'; location.href = '$web/w.html' => ~w - - \| web/w\.html \| - \| [0-9]/[0-9]
+open=file://$one/a.html => ~a - - \| /one/a\.html \| /one/ \| [0-9]/[0-9]
+js=const frame = document.createElement('iframe'); frame.srcdoc = '<script>top.location.href = "$web/v.html"</' + 'script>'; document.body.append(frame) => ~v - - \| web/v\.html \| - \| [0-9]/[0-9].*
+open=file://$one/a.html => ~a - - \| /one/a\.html \| /one/ \| [0-9]/[0-9]
+js=location.replace('$web/w.html') => ~w - - \| web/w\.html \| - \| [0-9]/[0-9]
+open=file://$one/a.html => ~a - - \| /one/a\.html \| /one/ \| [0-9]/[0-9]
+js=setTimeout(() => location.replace('$web/v.html'), 100); setTimeout(say, 0, ' waits') => ~v - - \| web/v\.html \| - \| [0-9]/[0-9].*
+STEPS
+# A new process hears what the history keeps of a local page. Its user wants a website before that page has come: it does not run there.
+run reloads-out <<STEPS
+open=file://$one/a.html => a - - | /one/a.html | /one/ | 1/1
+js=history.replaceState('precious', '', ''); say() => a precious - | /one/a.html | /one/ | 1/1
+crash => ~.* \(the page's process ended\)
+reload!= => 
+open=$web/w.html => ~w - - \| web/w\.html \| - \| 2/2.*
+STEPS
+run restores-out <<STEPS
+open=file://$one/a.html => a - - | /one/a.html | /one/ | 1/1
+js=history.replaceState('precious', '', ''); say() => a precious - | /one/a.html | /one/ | 1/1
+anew!= => 
+open=$web/w.html => ~w - - \| web/w\.html \| - \| [12]/[12].*
 STEPS
 # And when it is left for a new address: it is kept under its own entry, and comes back as it was.
 run leaves-on <<STEPS
@@ -358,6 +421,25 @@ open=$L?blobs#then=swaps&$its => swaps: sent | web/taken.html?swaps# | - | 2/2
 holds!= => 
 back => blobs: its own | /one/taken.html?blobs# | /one/ | 1/2 || blobs: nothing | /one/taken.html?blobs# | /one/ | 1/2
 js=again() => ~blobs: its own again \| .* || ~blobs: nothing again \| .*
+STEPS
+# Nor does anybody make one of his own out of it, or send it along, while its page is kept.
+run copies --taken <<STEPS
+open=$L?shows#then=copies&$its => copies: nothing | web/taken.html?copies# | - | 2/2
+STEPS
+run sends --taken <<STEPS
+open=$L?shows#then=sends&$its => sends: its own answered, another's silence | web/taken.html?sends# | - | 2/2
+STEPS
+# The way back has a number, and the page that is left hears it: it asks for another address by it, or says that nothing has come of it.
+run intrudes --taken <<STEPS
+open=$L?leads#then=intrudes&$its => ~intrudes: sent \| web/taken\.html\?.*# \| - \| 2/2
+back => leads: here | /one/taken.html?leads# | /one/ | 1/2
+STEPS
+run fails --taken <<STEPS
+open=$L?leads#then=fails&$its => ~fails: sent \| web/taken\.html\?fails# \| - \| 2/2.*
+back => ~leads: here \| /one/taken\.html\?leads# \| /one/ \| 1/2.*
+STEPS
+run says-blob --taken <<STEPS
+open=$web/taken.html?says#by=script&blobbed=1&$its => says: sent | web/taken.html?came# | - | 1/1
 STEPS
 # Numbers that are there already, and frames that no page has. The browser goes on, and the list is what it was.
 for w in doubles twins orphans hangs deepens; do run "$w" --taken <<STEPS
