@@ -16,7 +16,7 @@
 #include <thylacine/poll.h>    // poll_readable: a terminal's read waits here
 #include <thylacine/proc.h>    // G-2: the mapping Proc's as->lock + pid
 #include <thylacine/rendez.h>
-#include <thylacine/sched.h>   // sched() -- the wb single-flight yield-wait
+#include <thylacine/sched.h>   // sleep, tsleep -- the ager, and the waits for a flush
 #include <thylacine/thread.h>  // G-2: current_thread for the clunk-unmap pid match
 #include <thylacine/page.h>
 #include <thylacine/path.h>
@@ -439,17 +439,15 @@ static int wb_write_run(struct p9_client *cl, u32 fid, u64 off, u32 total,
 // would be unsound, not merely redundant: it completes while the FIRST
 // flusher's remaining chunks are still in flight, an ordering-dependent
 // through-write then lands, and the first flusher's stale residual chunks
-// silently overwrite it. The wait is bounded by the in-flight flusher's
-// independent progress (it is parked in the 9P recv and completes or
-// death-unwinds per #811, decrementing either way), and nobody wakes it: a yield
-// loop where a death can reach the thread, a timed sleep where none can
-// (wb_flush_wait). So no park/wake surface, no single-waiter hazard, no new I-9
-// leg. A kill ends the wait with the run kept, as a death inside the flush keeps
-// it. A last close can reach the wait (a peer holds a reference and is
-// flushing); the cap flush never does (staging requires wb_flushers == 0).
+// silently overwrite it. The flusher may be a peer on the same open, or a closer
+// with the ager's job (12.7), which every open that is written to for longer than a
+// second meets; it is parked in the 9P recv for as long as the server takes. Nobody
+// wakes the wait, which is a timed sleep (wb_flush_wait): no park/wake surface, no
+// single-waiter hazard, no new I-9 leg. A kill and a caught note end it with the run
+// kept, as they do inside the flush.
 //
-// The flusher count freezes the run: while it is nonzero, stagers stand
-// down (write-through) and growth reallocation is impossible, so the
+// The flusher count freezes the run: while it is nonzero, stagers wait and
+// growth reallocation is impossible, so the
 // out-of-lock reads of the captured wb_buf cannot race a kfree/move.
 // Retirement re-checks the run is still the captured one (belt; with
 // single-flight no other retirer exists).
@@ -477,9 +475,10 @@ static bool wb_note_cancelled(int err) {
     return err == -P9_E_INTR && t && t->note_call_unwound;
 }
 
-// Waiting out a peer's flush. A thread a death can reach yields, and the death
-// ends the wait. A closer has no such end and a hung server can keep the flusher
-// parked for as long as it likes, so it sleeps, doubling to a bound.
+// Waiting out another thread's flush, or a closer's job. Whoever flushes may be
+// parked on its server for as long as that likes, and wakes nobody when it is done,
+// so the wait is a sleep that doubles to a bound. A death ends it, and a caught
+// note: the call applied nothing, and the run stays staged.
 #define WB_FLUSH_WAIT_NS_MIN 1000000ull
 #define WB_FLUSH_WAIT_NS_MAX 64000000ull
 static u64 g_wb_flush_sleeps;
@@ -492,16 +491,19 @@ u64 dev9p_wb_flush_sleeps(void) {
 
 static int wb_flush_wait_never(void *arg) { (void)arg; return 0; }
 
-static void wb_flush_wait(u64 *backoff) {
-    if (thread_death_reaches(current_thread())) {
-        sched();                     // yield; the flusher owns the progress
-        return;
-    }
-    __atomic_fetch_add(&g_wb_flush_sleeps, 1, __ATOMIC_RELAXED);
+// 0, or -T_E_IO for a death and -T_E_INTR for a caught note. *waits counts the sleeps.
+static int wb_flush_wait(u64 *backoff, u64 *waits) {
+    struct Thread *t = current_thread();
+    if (thread_die_pending(t))         return -T_E_IO;
+    if (thread_caught_note_unwinds(t)) return -T_E_INTR;
+    __atomic_fetch_add(waits, 1u, __ATOMIC_RELAXED);
     struct Rendez r;
     rendez_init(&r);
-    (void)tsleep(&r, wb_flush_wait_never, NULL, timer_now_ns() + *backoff);
+    int sr = tsleep_noteintr(&r, wb_flush_wait_never, NULL, timer_now_ns() + *backoff);
     if (*backoff < WB_FLUSH_WAIT_NS_MAX) *backoff *= 2;
+    if (sr == TSLEEP_INTR)     return -T_E_IO;
+    if (sr == TSLEEP_NOTEINTR) return -T_E_INTR;
+    return 0;
 }
 
 // A refused run is reported as EIO unless the server refused for space (vote
@@ -633,17 +635,25 @@ static void wb_loss_record(struct p9_client *cl, struct dev9p_fkey k, int err) {
     spin_unlock(&t->lock);
 }
 
+// Until no flush of the run is in the air. The caller holds wb_lock, which is let go
+// meanwhile. 0, or what ended the wait.
+static int wb_flight_wait_locked(struct dev9p_priv *p) {
+    u64 backoff = WB_FLUSH_WAIT_NS_MIN;
+    int rc = 0;
+    while (rc == 0 && p->wb_flushers != 0) {
+        spin_unlock(&p->wb_lock);
+        rc = wb_flush_wait(&backoff, &g_wb_flush_sleeps);
+        spin_lock(&p->wb_lock);
+    }
+    return rc;
+}
+
 // One try at the flush. With `may_retry`, a run refused for want of room stays
 // staged with nothing latched, and the answer is WB_FLUSH_AGAIN.
 #define WB_FLUSH_AGAIN 1
 static int wb_flush_try_locked(struct dev9p_priv *p, u64 qid_path, bool may_retry) {
-    u64 backoff = WB_FLUSH_WAIT_NS_MIN;
-    while (p->wb_flushers != 0) {
-        if (thread_die_pending(current_thread())) return -P9_E_IO;
-        spin_unlock(&p->wb_lock);
-        wb_flush_wait(&backoff);
-        spin_lock(&p->wb_lock);
-    }
+    int wr = wb_flight_wait_locked(p);
+    if (wr != 0) return wr;
     if (p->wb_len == 0) return p->wb_err ? -(p->wb_err) : 0;
     u64 off   = p->wb_off;
     u32 total = p->wb_len;
@@ -807,6 +817,21 @@ void dev9p_wb_test_loss_gen(struct p9_client *cl, u64 path, u64 gen, int err) {
 }
 #endif // KERNEL_TESTS
 
+static void wb_ager_arm(void);
+
+// The write goes to the server itself. What is held goes FIRST, so the server has the
+// older bytes before this op, whatever the two ranges are: an interior pwrite that
+// overlaps the run must land after it, and an append that landed before it would leave
+// zeros in its place. wb_flush_locked single-flights: a flush in the air is waited for,
+// so no stale residual chunk can land after the write (the SA-F1 close). With nothing
+// held it is the strict mount's plain write-through (a non-append, an oversize write, a
+// priv with no anchor). Lets wb_lock go. 0, or a negative errno with nothing written.
+static long wb_go_through_locked(struct dev9p_priv *p, struct Spoor *c) {
+    int fe = p->wb_len ? wb_flush_locked(p, c->qid.path) : 0;
+    spin_unlock(&p->wb_lock);
+    return (long)fe;
+}
+
 // The dev9p_write staging decision. Returns:
 //   > 0  -- staged (== count); no wire op, no invalidate (moved to flush)
 //   == 0 -- not staged; any ordering-required flush already done; the caller
@@ -829,38 +854,19 @@ static long wb_write_prepare(struct dev9p_priv *p, struct Spoor *c,
         bool anchored  = p->wb_len ? true : p->wb_known;
         u64 append_at  = p->wb_len ? (p->wb_off + (u64)p->wb_len) : p->wb_base;
         bool stageable = anchored && offset == append_at &&
-                         count <= DEV9P_WB_STAGE_MAX &&
-                         p->wb_flushers == 0;
-        if (!stageable) {
-            if (p->wb_len == 0) {
-                // Nothing staged: plain write-through (the strict-mount
-                // behavior). Covers non-append, oversize, and
-                // never-anchored privs.
+                         count <= DEV9P_WB_STAGE_MAX;
+        // Behind a flush in the air an append waits, and is held. Sent beside the run
+        // it could reach the server first, and a commit between the two would keep
+        // zeros where the run belongs.
+        if (stageable && p->wb_flushers != 0) {
+            int we = wb_flight_wait_locked(p);
+            if (we != 0) {
                 spin_unlock(&p->wb_lock);
-                return 0;
+                return (long)we;
             }
-            // A flush is mid-air and this write is DISJOINT from the
-            // frozen run (an append at/past the frozen end -- the common
-            // shape here -- or an interior pwrite wholly below it):
-            // order-free vs the staged bytes, so write through WITHOUT
-            // waiting (the scripture's appends-never-wait rule).
-            bool overlaps = offset < p->wb_off + (u64)p->wb_len &&
-                            offset + (u64)count > p->wb_off;
-            if (p->wb_flushers != 0 && !overlaps) {
-                spin_unlock(&p->wb_lock);
-                return 0;
-            }
-            // A staged run exists and this write bypasses it (non-append /
-            // oversize): flush FIRST so the wire sees the older staged
-            // bytes before this op (the ordering rule -- an interior pwrite
-            // that overlaps the run must land after it), then write through.
-            // wb_flush_locked single-flights: if another flush is mid-air
-            // this yield-waits for it, so no stale residual chunk can ever
-            // land after our through-write (the SA-F1 close).
-            int fe = wb_flush_locked(p, c->qid.path);
-            spin_unlock(&p->wb_lock);
-            return (fe != 0) ? (long)fe : 0;
+            continue;
         }
+        if (!stageable) return wb_go_through_locked(p, c);
         // Cap: a full run flushes inline, then the loop retries the stage
         // into the emptied run (wb_base advanced to exactly this write's
         // offset by the flush; with the anchor gone the retry writes
@@ -875,32 +881,35 @@ static long wb_write_prepare(struct dev9p_priv *p, struct Spoor *c,
         }
         // Capacity: grow by doubling; budget-charge the delta. Denial (or
         // alloc failure) -> write-through fallback, graceful -- the budget
-        // is a DoS floor, not a correctness surface. kmalloc/kfree under
+        // is a DoS floor, not a correctness surface -- and the write goes through behind
+        // what is held, as every write that is not held does. kmalloc/kfree under
         // wb_lock follow the Larder leaf -> buddy order (non-blocking).
         u32 need = p->wb_len + count;
         if (need > p->wb_cap) {
             u32 ncap = p->wb_cap ? p->wb_cap : 4096u;
             while (ncap < need) ncap <<= 1;
             if (ncap > (u32)DEV9P_WB_CAP) ncap = DEV9P_WB_CAP;
-            if (!wb_budget_charge((u64)(ncap - p->wb_cap))) {
-                spin_unlock(&p->wb_lock);
-                return 0;
-            }
+            if (!wb_budget_charge((u64)(ncap - p->wb_cap)))
+                return wb_go_through_locked(p, c);
             u8 *nb = kmalloc(ncap, KP_NOWAIT);
             if (!nb) {
                 wb_budget_uncharge((u64)(ncap - p->wb_cap));
-                spin_unlock(&p->wb_lock);
-                return 0;
+                return wb_go_through_locked(p, c);
             }
             if (p->wb_len) co_copy(nb, p->wb_buf, p->wb_len);
             if (p->wb_buf) kfree(p->wb_buf);
             p->wb_buf = nb;
             p->wb_cap = ncap;
         }
-        if (p->wb_len == 0) p->wb_off = offset;
+        bool begins = p->wb_len == 0;
+        if (begins) {
+            p->wb_off   = offset;
+            p->wb_since = timer_now_ns();
+        }
         co_copy(p->wb_buf + p->wb_len, data, count);
         p->wb_len += count;
         spin_unlock(&p->wb_lock);
+        if (begins) wb_ager_arm();
         return (long)count;
     }
 }
@@ -916,19 +925,22 @@ static void wb_note_through(struct dev9p_priv *p, u64 offset, u32 accepted) {
     spin_unlock(&p->wb_lock);
 }
 
-// fstat on the staging fd reports the patched size = max(server view, the
-// staged run's end) -- the Go buildid/truncate-gate fstats its own O_WRONLY
-// fd mid-open (#46). Every other stat of the file lands the run first
-// (wb_holder_flush, LARDER-DESIGN 12.6). mtime stays the server's (stale
-// until the flush -- the documented writeback posture).
-static void wb_patch_stat_size(struct dev9p_priv *p, struct t_stat *out) {
-    if (!p->wb_eligible) return;
+// fstat on the staging fd reports size = max(server view, the staged run's end) --
+// the Go buildid/truncate-gate fstats its own O_WRONLY fd mid-open (#46). Every
+// other stat of the file lands the run first (wb_holder_flush, LARDER-DESIGN 12.6).
+// mtime stays the server's (stale until the flush -- the documented writeback posture).
+//
+// The end is taken BEFORE the size is asked for, by the server or the Larder. The ager
+// can land the run at any moment (12.7): looked at behind the answer it may be gone,
+// with the answer from before it landed, and a program that seeks to such an end
+// writes over its own last bytes. Of what was written before the look, either the run
+// is seen here, or it has landed and dropped the attr first, so the answer has it.
+static u64 wb_held_end(struct dev9p_priv *p) {
+    if (!p->wb_eligible) return 0;
     spin_lock(&p->wb_lock);
-    if (p->wb_len) {
-        u64 re = p->wb_off + (u64)p->wb_len;
-        if (re > out->size) out->size = re;
-    }
+    u64 end = p->wb_len ? p->wb_off + (u64)p->wb_len : 0;
     spin_unlock(&p->wb_lock);
+    return end;
 }
 
 // =============================================================================
@@ -1202,11 +1214,26 @@ u64 dev9p_wb_leg_sleeps(void) {
 
 static void (*g_wb_leg_window)(void *);
 static void  *g_wb_leg_window_arg;
+static void (*g_wb_look_window)(void *);
+static void  *g_wb_look_window_arg;
 
 // Taken by exchange, by the leg or by the runner's release: exactly one of them.
+void dev9p_wb_test_look_window(void (*fn)(void *), void *arg) {
+    g_wb_look_window_arg = arg;
+    __atomic_store_n(&g_wb_look_window, fn, __ATOMIC_RELEASE);
+}
+
 void dev9p_wb_test_leg_window(void (*fn)(void *), void *arg) {
     g_wb_leg_window_arg = arg;
     __atomic_store_n(&g_wb_leg_window, fn, __ATOMIC_RELEASE);
+}
+
+static void (*g_wb_sweep_window)(void *);
+static void  *g_wb_sweep_window_arg;
+
+void dev9p_wb_test_sweep_window(void (*fn)(void *), void *arg) {
+    g_wb_sweep_window_arg = arg;
+    __atomic_store_n(&g_wb_sweep_window, fn, __ATOMIC_RELEASE);
 }
 
 static void (*g_wb_report_window)(void *);
@@ -1219,18 +1246,9 @@ void dev9p_wb_test_report_window(void (*fn)(void *), void *arg) {
 #endif // KERNEL_TESTS
 
 static int wb_leg_wait(u64 *backoff) {
-    struct Thread *t = current_thread();
-    if (thread_die_pending(t))        return -T_E_IO;
-    if (thread_caught_note_unwinds(t)) return -T_E_INTR;
-    __atomic_fetch_add(&g_wb_leg_waits, 1u, __ATOMIC_RELAXED);
-    struct Rendez r;
-    rendez_init(&r);
-    int sr = tsleep_noteintr(&r, wb_flush_wait_never, NULL, timer_now_ns() + *backoff);
-    if (*backoff < WB_FLUSH_WAIT_NS_MAX) *backoff *= 2;
-    if (sr == TSLEEP_INTR)     return -T_E_IO;
-    if (sr == TSLEEP_NOTEINTR) return -T_E_INTR;
-    if (sr == TSLEEP_TIMEDOUT) __atomic_fetch_add(&g_wb_leg_sleeps, 1u, __ATOMIC_RELAXED);
-    return 0;
+    int rc = wb_flush_wait(backoff, &g_wb_leg_waits);
+    if (rc == 0) __atomic_fetch_add(&g_wb_leg_sleeps, 1u, __ATOMIC_RELAXED);
+    return rc;
 }
 
 // Before an open's operation on a plain file: land what the file's holder
@@ -1267,6 +1285,10 @@ static int wb_holder_flush(struct p9_client *cl, struct dev9p_fkey k,
                            const struct dev9p_priv *self, struct wb_pin *pin,
                            int *refused) {
     if (!cl->loose) return 0;
+#ifdef KERNEL_TESTS
+    void (*before)(void *) = __atomic_exchange_n(&g_wb_look_window, NULL, __ATOMIC_ACQ_REL);
+    if (before) before(g_wb_look_window_arg);
+#endif
     u64 path = k.path;
     bool changing = pin != NULL;
     if (!changing && __atomic_load_n(&g_wb_reg_count, __ATOMIC_ACQUIRE) == 0)
@@ -1820,9 +1842,10 @@ static int dev9p_stat_native(struct Spoor *c, struct t_stat *out) {
     // + fstat redundancy, the Larder's biggest cheap win. Close-to-open coherent
     // via the own-write invalidation on the mutation paths below.
     u64 seq0 = 0;
+    u64 held_end = wb_held_end(p);
     struct larder_who who = wb_who_of(p, c);
     if (cacheable && larder_attr_serve_who(l, key, &who, out, &seq0)) {
-        wb_patch_stat_size(p, out);
+        if (held_end > out->size) out->size = held_end;
         co_patch_stat(p, out);
         return 0;
     }
@@ -1861,9 +1884,17 @@ static int dev9p_stat_native(struct Spoor *c, struct t_stat *out) {
     // Gated on `cacheable` (a non-content-versioned server is never cached).
     if (cacheable)
         larder_attr_install(l, seq0, key, attr.qid.version, out, attr_gen_of(&attr));
-    wb_patch_stat_size(p, out);
+    if (held_end > out->size) out->size = held_end;
     co_patch_stat(p, out);
     return 0;
+}
+
+// After a holder leg that found nothing held, for a stat by name whose answer came
+// before the leg: whether the answer may be from before a run that landed in between
+// (the ager's job, 12.7). A flush drops the file's attr before its run retires, so the
+// Larder's events have it.
+static bool wb_answer_is_older(struct p9_client *cl, u64 seq0, u64 path) {
+    return cl->loose && larder_changed_since(&cl->larder, seq0, path);
 }
 
 // The POUNCE walk-fused getattr (docs/POUNCE-DESIGN.md §4) -> Twalkgetattr.
@@ -1912,6 +1943,7 @@ static struct Walkqid *walk_attrs_pass(struct Spoor *c, struct Spoor *nc,
         int  nres    = 0;
         bool is_miss = false;
         bool leaf_po = false;
+        u64  served0 = larder_gen_snapshot(&src_priv->client->larder);
         if (larder_walk_serve(&src_priv->client->larder, c->qid.path,
                               (const char *const *)name, name_lens, nname, sts,
                               &nres, &is_miss, &leaf_po)) {
@@ -1925,7 +1957,10 @@ static struct Walkqid *walk_attrs_pass(struct Spoor *c, struct Spoor *nc,
                                              &lk.gen);
                 int lr = wb_holder_flush(src_priv->client, lk, NULL, NULL, NULL);
                 if (lr < 0) { dev_walk_failed(lr); return NULL; }
-                if (lr > 0) { asked = true; full = false; }
+                if (lr > 0 || wb_answer_is_older(src_priv->client, served0, lk.path)) {
+                    asked = true;
+                    full  = false;
+                }
             }
             // A perm_only leaf record serves ONLY the bind-form dir-fid
             // consume below (its consumer reads mode/uid/gid + qid, all
@@ -2157,6 +2192,7 @@ static struct Walkqid *walk_attrs_pass(struct Spoor *c, struct Spoor *nc,
     // the fid it bound first. Bytes staged after the flush are concurrent.
     if (!asked && w->nqid == nname && w->qid[nname - 1].type == 0) {
         int lr = wb_holder_flush(src_priv->client, leaf, NULL, NULL, NULL);
+        if (lr == 0 && wb_answer_is_older(src_priv->client, wga_seq0, leaf.path)) lr = 1;
         if (lr != 0) {
             if (nc)
                 dev9p_clunk_fid(src_priv->client, src_priv->attached_owner, new_fid);
@@ -2886,6 +2922,10 @@ u32 dev9p_wb_test_release_knobs(void) {
     if (__atomic_exchange_n(&g_wb_fail_close_jobs, 0u, __ATOMIC_RELAXED) != 0)
         left |= DEV9P_TEST_KNOB_CLOSE_JOB;
     if (__atomic_exchange_n(&g_wb_leg_window, NULL, __ATOMIC_ACQ_REL))
+        left |= DEV9P_TEST_KNOB_LEG_WINDOW;
+    if (__atomic_exchange_n(&g_wb_look_window, NULL, __ATOMIC_ACQ_REL))
+        left |= DEV9P_TEST_KNOB_LEG_WINDOW;
+    if (__atomic_exchange_n(&g_wb_sweep_window, NULL, __ATOMIC_ACQ_REL))
         left |= DEV9P_TEST_KNOB_LEG_WINDOW;
     if (__atomic_exchange_n(&g_wb_report_window, NULL, __ATOMIC_ACQ_REL))
         left |= DEV9P_TEST_KNOB_REPORT_WINDOW;
@@ -3707,6 +3747,9 @@ static int dev9p_lock_flush_job_run(struct p9_close_job *job,
         rc = wb_flush_locked(p, c->qid.path);
     wb_release_dead_locked(p);       // a no-op while the anchor stands
     bool gone = p->wb_len == 0 && p->wb_flushers == 0;
+    // The run has landed or is lost: a closer takes no note, does not die, and waits
+    // for no room (p9_attached_closes_owed). So none stands that the ager has to hear of.
+    p->wb_aging = false;
     spin_unlock(&p->wb_lock);
     if (!j->release_locks) return rc;
     // Past the last close nothing stages again, so with its run gone the open
@@ -3759,6 +3802,121 @@ static int dev9p_lock_flush_queue(struct dev9p_priv *p, struct Spoor *c,
     }
     return 0;
 }
+
+// =============================================================================
+// The ager (LARDER-DESIGN 12.7): a held run is flushed DEV9P_WB_AGE_NS after its
+// first byte came, whether or not anybody looks at the file.
+// =============================================================================
+
+// Set by whoever begins a run, once that run is visible; cleared by the ager
+// before it looks. A look takes the bucket's lock and each holder's wb_lock, so of
+// a run and a look one sees the other: the look finds the run, or the run began
+// behind the look's locks and finds the flag clear.
+static bool          g_wb_armed;
+static struct Rendez g_wb_ager;        // starts zeroed, as rendez_init leaves it
+
+static void wb_ager_arm(void) {
+    if (__atomic_load_n(&g_wb_armed, __ATOMIC_ACQUIRE)) return;
+    if (!__atomic_exchange_n(&g_wb_armed, true, __ATOMIC_ACQ_REL))
+        (void)wakeup(&g_wb_ager);
+}
+
+static int wb_ager_armed_cond(void *arg) {
+    (void)arg;
+    return __atomic_load_n(&g_wb_armed, __ATOMIC_ACQUIRE) ? 1 : 0;
+}
+
+// Have each run that is old enough at `now` flushed by its session's closer, so
+// this never waits for a server. When to look again, or 0 with nothing held that
+// is not on its way.
+static u64 wb_sweep(u64 now) {
+    u64 next = 0;
+    for (u32 i = 0; i < WB_REG_BUCKETS; i++) {
+        struct wb_reg_bucket *b = &g_wb_reg[i];
+        for (bool more = true; more;) {
+            struct Spoor *due[WB_LEG_VISIT_MAX];
+            u32 n = 0;
+            more = false;
+            spin_lock(&b->lock);
+            for (struct dev9p_wb_reg *e = b->head; e; e = e->next) {
+                struct dev9p_priv *h = e->holder;
+                if (!h) continue;                        // a closer has the run already
+                if (n == WB_LEG_VISIT_MAX) { more = true; break; }
+                spin_lock(&h->wb_lock);
+                u64  at  = h->wb_since + DEV9P_WB_AGE_NS;
+                bool any = h->wb_len != 0 && !h->wb_aging;
+                bool old = any && at <= now;
+                // A Spoor past its last reference is closing, and its close hands
+                // the run on.
+                if (old && !spoor_tryref(h->wb_spoor)) any = old = false;
+                if (old) h->wb_aging = true;
+                spin_unlock(&h->wb_lock);
+                if (old)                              due[n++] = h->wb_spoor;
+                else if (any && (!next || at < next)) next = at;
+            }
+            spin_unlock(&b->lock);
+            for (u32 k = 0; k < n; k++) {
+                struct dev9p_priv *h = priv_of(due[k]);
+                if (dev9p_lock_flush_queue(h, due[k], /*release_locks=*/false,
+                                           /*staged=*/true) != 0) {
+                    // No memory, or a test's bare client: a second later again.
+                    spin_lock(&h->wb_lock);
+                    h->wb_aging = false;
+                    spin_unlock(&h->wb_lock);
+                    if (!next || now + DEV9P_WB_AGE_NS < next) next = now + DEV9P_WB_AGE_NS;
+                    more = false;                        // it would be found again now
+                }
+                spoor_clunk(due[k]);   // may be the last reference: dev9p_close, which never waits
+            }
+        }
+    }
+#ifdef KERNEL_TESTS
+    void (*behind)(void *) = __atomic_exchange_n(&g_wb_sweep_window, NULL, __ATOMIC_ACQ_REL);
+    if (behind) behind(g_wb_sweep_window_arg);
+#endif
+    return next;
+}
+
+// The flag, then the look: a run that begins behind the look's locks arms it again.
+static u64 wb_ager_look(u64 now) {
+    __atomic_store_n(&g_wb_armed, false, __ATOMIC_RELEASE);
+    return wb_sweep(now);
+}
+
+// Sleep until something is held, then see it off: over when nothing is held that
+// is not on its way.
+static void wb_ager_turn(void) {
+    (void)sleep(&g_wb_ager, wb_ager_armed_cond, NULL);
+    for (;;) {
+        u64 next = wb_ager_look(timer_now_ns());
+        if (!next) return;
+        (void)tsleep(&g_wb_ager, wb_flush_wait_never, NULL, next);
+    }
+}
+
+void dev9p_wb_ager_main(void) {
+    for (;;) wb_ager_turn();
+}
+
+#ifdef KERNEL_TESTS
+// The suite runs before the ager is made: a test's thread takes one turn in its place.
+void dev9p_wb_ager_turn_for_test(void) { wb_ager_turn(); }
+
+u64 dev9p_wb_sweep_for_test(u64 now) {
+    return wb_ager_look(now);
+}
+
+u64 dev9p_wb_since_for_test(struct Spoor *c) {
+    struct dev9p_priv *p = priv_of(c);
+    if (!p) return 0;
+    spin_lock(&p->wb_lock);
+    u64 since = p->wb_len ? p->wb_since : 0;
+    spin_unlock(&p->wb_lock);
+    return since;
+}
+
+bool dev9p_wb_ager_armed_for_test(void) { return wb_ager_armed_cond(NULL) != 0; }
+#endif // KERNEL_TESTS
 
 // A loose cached open binds a fid on its first need, by walking the run that
 // minted it again from the start it kept. It accepts only the same file: the

@@ -244,3 +244,38 @@ The Mac app has its own bound over all of it (MAC-RUNNER 4.4).
 - The system's services are not ended. What one of them has written to a file that it still holds open,
   and has not synced, may be lost, as when the power is cut. Corvus syncs what it keeps.
 - The power button of a board whose key hangs on another controller (its shutdown is kept, section 7); suspending.
+
+## 10. When nobody shuts the machine down (voted 2026-12-28, dec-2026-12-28-on-the-disk-in-six-seconds)
+
+A battery that is empty and a plug that is pulled ask nobody. Until now a program's `fsync` alone put a change on the
+disk, besides memory pressure and an orderly end: a file closed 115 s before the machine was killed came back with
+14.4 of its 20 MB, and one closed 25 s before was not there. Nothing was damaged, for a commit of Stratum's is whole or
+not there at all. The question is only how much of the last work is missing.
+
+**The promise.** What a program has written is on the disk about 6 seconds later, synced or not: up to 1 s in the
+kernel, up to 5 s in the file server, and the commit itself. A program that needs to know calls `fsync`, as ever.
+
+| Where a change waits | Until now | From here on |
+|---|---|---|
+| the kernel, a file's small appends (up to 256 KiB per open file) | until the file is closed, synced, full, or looked at through another open | 1 s after the oldest of them (LARDER-DESIGN 12.7) |
+| Stratum, its buffer and the trees in memory | until somebody syncs, or room is short | 5 s after the oldest change that no commit holds (Stratum, SPECIFICATION 6.4) |
+| a program's own buffer | its own business | the same |
+
+**Why the oldest change and not the last.** A log that gets a line each second would put the save off for ever.
+Counted from the oldest, a pool that nobody writes to is not written to either, and the disk of an idle machine rests.
+
+**What it costs.** A commit writes about 124 KiB at the least, with two flushes of the disk. While somebody writes all the time that
+is one each 5 s; it is the number to look at on an SD card, whose cells wear out. The seconds can be set for that:
+
+**A word on the kernel's command line**, `thylacine.commit-interval=S`, whole seconds from 0 to 86400. joey hands it to the
+pool's server; the system's own disk is read only and has no use for it. Without the word it is 5. With 0 nothing is saved by the
+clock, in the server or in the kernel, and joey says so in one line at the start: that is for the tests that have to
+show that a shutdown saves (`ls-power`), and for whoever wants the old behaviour. A word that is no such number, or that stands there
+twice, is said on the console and 5 stands: it is the safe side, and no reason not to start. The kernel and joey read the word by one rule, and a host
+test runs both readers over the same lines (`tools/test-joey-disks.py`).
+
+**What a power cut shows in the tests.** A scenario that cuts the power to see that a program has synced would pass by the clock alone. Those run with the word at 0
+(`lc_saves_when_asked`); `ls-power-cut` shows the clock itself, with a first start at 0 where the same line is lost.
+
+**What fails.** A save by the clock that fails is tried again after 1, 2, 4 and up to 16 intervals; the next `fsync` hears of
+lost data as before, and the shutdown's own save (section 5) is unchanged. A pool that is wedged says so once.

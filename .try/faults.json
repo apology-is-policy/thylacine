@@ -1,0 +1,240 @@
+{
+"ag_never_armed": [
+"kernel/dev9p.c",
+[
+[
+"        if (begins) wb_ager_arm();\n",
+""
+]
+],
+"p9_closer.an_old_run_lands"
+],
+"ag_newest_byte": [
+"kernel/dev9p.c",
+[
+[
+"        if (begins) {\n            p->wb_off   = offset;\n            p->wb_since = timer_now_ns();\n        }\n",
+"        if (begins) p->wb_off = offset;\n        p->wb_since = timer_now_ns();\n"
+]
+],
+"p9_closer.an_old_run_lands"
+],
+"ag_too_early": [
+"kernel/dev9p.c",
+[
+[
+"                bool old = any && at <= now;\n",
+"                bool old = any && at <= now + 1000u;\n"
+]
+],
+"p9_closer.an_old_run_lands"
+],
+"ag_never_old": [
+"kernel/dev9p.c",
+[
+[
+"                bool old = any && at <= now;\n",
+"                bool old = any && at < now;\n"
+]
+],
+"p9_closer.an_old_run_lands"
+],
+"ag_queued_twice": [
+"kernel/dev9p.c",
+[
+[
+"                if (old) h->wb_aging = true;\n",
+""
+]
+],
+"p9_closer.an_old_run_is_queued_once"
+],
+"ag_marked_for_ever": [
+"kernel/dev9p.c",
+[
+[
+"    p->wb_aging = false;\n    spin_unlock(&p->wb_lock);\n    if (!j->release_locks)",
+"    spin_unlock(&p->wb_lock);\n    if (!j->release_locks)"
+]
+],
+"p9_closer.an_old_run_lands"
+],
+"ag_holder_leaks": [
+"kernel/dev9p.c",
+[
+[
+"                spoor_clunk(due[k]);   // may be",
+"                // may be"
+]
+],
+"p9_closer.an_old_run_lands"
+],
+"ac_end_behind_the_answer": [
+"kernel/dev9p.c",
+[
+[
+"    u64 held_end = wb_held_end(p);\n",
+"#define held_end wb_held_end(p)\n"
+]
+],
+"dev9p.wb_fstat_while_the_run_lands"
+],
+"ac_wire_answer_stands": [
+"kernel/dev9p.c",
+[
+[
+"        if (lr == 0 && wb_answer_is_older(src_priv->client, wga_seq0, leaf.path)) lr = 1;\n",
+""
+]
+],
+"dev9p.m23_stat_by_name_while_the_run_lands"
+],
+"ac_larder_answer_stands": [
+"kernel/dev9p.c",
+[
+[
+"                if (lr > 0 || wb_answer_is_older(src_priv->client, served0, lk.path)) {\n",
+"                if (lr > 0 || served0 == ~0ull) {\n"
+]
+],
+"dev9p.m23_stat_by_name_while_the_run_lands"
+],
+"ac_append_overtakes": [
+"kernel/dev9p.c",
+[
+[
+"        if (stageable && p->wb_flushers != 0) {\n",
+"        if (stageable && p->wb_flushers != 0) {\n            spin_unlock(&p->wb_lock);\n            return 0;\n        }\n        if (stageable && p->wb_flushers != 0) {\n"
+]
+],
+"dev9p.wb_flush_wait_sleeps, .wb_flush_wait_ends_for_a_caught_note"
+],
+"ac_budget_overtakes": [
+"kernel/dev9p.c",
+[
+[
+"            if (!wb_budget_charge((u64)(ncap - p->wb_cap)))\n                return wb_go_through_locked(p, c);\n",
+"            if (!wb_budget_charge((u64)(ncap - p->wb_cap))) {\n                spin_unlock(&p->wb_lock);\n                return 0;\n            }\n"
+]
+],
+"dev9p.wb_budget_keeps_the_order"
+],
+"ac_wait_yields": [
+"kernel/dev9p.c",
+[
+[
+"    int sr = tsleep_noteintr(&r, wb_flush_wait_never, NULL, timer_now_ns() + *backoff);\n",
+"    int sr = TSLEEP_TIMEDOUT;\n    sched();\n"
+]
+],
+"dev9p.wb_flush_wait_sleeps, .m23_leg_wait_sleeps"
+],
+"ac_note_rides": [
+"kernel/dev9p.c",
+[
+[
+"    if (thread_caught_note_unwinds(t)) return -T_E_INTR;\n    __atomic_fetch_add(waits",
+"    __atomic_fetch_add(waits"
+],
+[
+"    int sr = tsleep_noteintr(&r, wb_flush_wait_never, NULL, timer_now_ns() + *backoff);\n",
+"    int sr = tsleep(&r, wb_flush_wait_never, NULL, timer_now_ns() + *backoff);\n"
+]
+],
+"dev9p.wb_flush_wait_ends_for_a_caught_note"
+],
+"ac_ninth_forgotten": [
+"kernel/dev9p.c",
+[
+[
+"                if (n == WB_LEG_VISIT_MAX) { more = true; break; }\n",
+"                if (n == WB_LEG_VISIT_MAX) break;\n"
+]
+],
+"p9_closer.old_runs_past_one_look_land"
+],
+"ac_youngest_first": [
+"kernel/dev9p.c",
+[
+[
+"                else if (any && (!next || at < next)) next = at;\n",
+"                else if (any && (!next || at > next)) next = at;\n"
+]
+],
+"p9_closer.old_runs_land_in_their_turn"
+],
+"ac_last_seen": [
+"kernel/dev9p.c",
+[
+[
+"                else if (any && (!next || at < next)) next = at;\n",
+"                else if (any) next = at;\n"
+]
+],
+"p9_closer.old_runs_land_in_their_turn"
+],
+"ac_refused_marked": [
+"kernel/dev9p.c",
+[
+[
+"                    spin_lock(&h->wb_lock);\n                    h->wb_aging = false;\n                    spin_unlock(&h->wb_lock);\n                    if (!next",
+"                    if (!next"
+]
+],
+"p9_closer.an_old_run_without_a_job_is_tried_again"
+],
+"ac_refused_forgotten": [
+"kernel/dev9p.c",
+[
+[
+"                    if (!next || now + DEV9P_WB_AGE_NS < next) next = now + DEV9P_WB_AGE_NS;\n",
+""
+]
+],
+"p9_closer.an_old_run_without_a_job_is_tried_again"
+],
+"ac_nobody_woken": [
+"kernel/dev9p.c",
+[
+[
+"        (void)wakeup(&g_wb_ager);\n",
+"        (void)0;\n"
+]
+],
+"p9_closer.the_ager_lands_a_run_by_itself"
+],
+"ac_clears_late": [
+"kernel/dev9p.c",
+[
+[
+"    __atomic_store_n(&g_wb_armed, false, __ATOMIC_RELEASE);\n    return wb_sweep(now);\n",
+"    u64 next = wb_sweep(now);\n    __atomic_store_n(&g_wb_armed, false, __ATOMIC_RELEASE);\n    return next;\n"
+]
+],
+"p9_closer.a_run_behind_the_look_arms_the_ager"
+],
+"ac_young_ignored": [
+"kernel/dev9p.c",
+[
+[
+"        if (!next) return;\n        (void)tsleep(&g_wb_ager",
+"        if (next != 1) return;\n        (void)tsleep(&g_wb_ager"
+]
+],
+"p9_closer.the_ager_lands_a_run_by_itself"
+],
+"ac_done_before_release": [
+"kernel/9p_attach.c",
+[
+[
+"        if (e->job) e->job->release(e->job);\n\n        spin_lock(&g_closer_lock);\n",
+"        spin_lock(&g_closer_lock);\n"
+],
+[
+"        if (!own) kfree(e);\n        p9_attached_unref(a);\n",
+"        if (e->job) e->job->release(e->job);\n        if (!own) kfree(e);\n        p9_attached_unref(a);\n"
+]
+],
+"p9_closer.an_old_runs_job_clunks_before_it_is_done"
+]
+}

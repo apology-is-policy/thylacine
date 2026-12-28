@@ -97,6 +97,13 @@ static bool inval_hits_locked(struct larder *l, u64 seq0, u64 qid_path) {
     return false;
 }
 
+bool larder_changed_since(struct larder *l, u64 seq0, u64 qid_path) {
+    spin_lock(&l->lock);
+    bool hit = inval_hits_locked(l, seq0, qid_path);
+    spin_unlock(&l->lock);
+    return hit;
+}
+
 // Fibonacci-hash mix of a two-part key into a pow2 bucket.
 static inline u32 larder_bucket2(u32 nbuckets, u64 a, u64 b) {
     u64 h = (a + 0x9E3779B97F4A7C15ull) * 0xBF58476D1CE4E5B9ull;
