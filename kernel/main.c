@@ -1012,7 +1012,8 @@ void boot_main(void) {
 
     // The ager of what the 9P client holds back (LARDER-DESIGN 12.7). After the suite too:
     // its tests count what is on the wire, and look in the ager's place themselves.
-    if (!dtb_bootargs_has_token("thylacine.commit-interval=0")) {
+    u32 save_after_s;
+    if (!dtb_bootargs_number("thylacine.commit-interval=", 86400u + 1u, &save_after_s) || save_after_s != 0) {
         struct Thread *ager = thread_create(kproc(), dev9p_wb_ager_main);
         if (!ager) extinction("boot_main: dev9p_wb_ager alloc failed");
         ready(ager);

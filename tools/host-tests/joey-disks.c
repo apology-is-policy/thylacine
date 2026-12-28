@@ -1,7 +1,9 @@
 /* Which disks joey takes from the command line, and what each stratumd is born with: the functions of usr/joey/joey.c
  * over a made-up card server and a made-up spawn. Each case has everything that is to be said and done. */
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -23,7 +25,7 @@ struct joey_service_record { struct t_sys_spawn_args a; struct { unsigned int ac
 enum { HANDLES = 32 };
 static const char *handle[HANDLES];     /* what each is, NULL for one that is closed */
 static const char *line, *fails;        /* the command line, and the step that is refused */
-static size_t line_at;
+static size_t line_at, line_len;        /* line_len: for a line with a NUL in it, 0 for any other */
 static int wanted, bad;
 static char said[1 << 13];
 static long g_services_account = 5;
@@ -45,9 +47,9 @@ static long t_open(long at, const char *path, size_t len, unsigned mode) {
     return -2;
 }
 static long t_read(long h, void *buf, size_t n) {
-    size_t left = strlen(line) - line_at;
+    size_t left = (line_len ? line_len : strlen(line)) - line_at;
     if (strcmp(handle[h], "line")) return -9;
-    if (n > 7) n = 7;
+    if (n > 7 && !line_len) n = 7;
     if (n > left) n = left;
     memcpy(buf, line + line_at, n); line_at += n;
     return (long)n;
@@ -112,6 +114,53 @@ static const char *itoa_dec(long v, char *b, size_t n) { snprintf(b, n, "%ld", v
 static const char sysdisk_version[] = "/bin/system-disk.version";
 
 /* ACTUAL_DISKS */
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define VISIBLE_IF_KERNEL_TESTS
+#define k_strlen strlen
+/* ACTUAL_KERNEL */
+
+/* joey and the kernel read the same word of the same line, and what one of them takes for "never" the other must too. */
+static void same_number(const char *l, size_t len) {
+    enum { LIMIT = 19 };   /* one that the digits below can make */
+    u32 got = 0;
+    line = l; line_len = len;
+    long at = bootarg_after("n=", 2), joeys = at < 0 ? -1 : bootarg_number(at, LIMIT);
+    long kernels = dtb_bootargs_scan_number((const u8 *)l, (u32)len, "n=", LIMIT, &got) ? (long)got : -1;
+    line_len = 0;
+    if (joeys == kernels) return;
+    if (bad++ < 5) {
+        fprintf(stderr, "FAIL joey and the kernel: %ld and %ld, %zu bytes:", joeys, kernels, len);
+        for (size_t i = len > 40 ? len - 40 : 0; i < len; i++) fprintf(stderr, " %02x", (unsigned char)l[i]);
+        fprintf(stderr, "\n");
+    }
+}
+static void every_line(void) {
+    static const char piece[][3] = { "n=", "0", "1", "9", " ", "\n", "\t", "\r", "\f", "x", "" };  /* the last is a NUL */
+    enum { PIECES = sizeof(piece) / sizeof(piece[0]), MOST = 5 };
+    size_t all = 1;
+    for (int n = 1; n <= MOST; n++) {
+        all *= PIECES;
+        for (size_t k = 0; k < all; k++) {
+            char l[2 * MOST]; size_t len = 0, left = k;
+            for (int i = 0; i < n; i++, left /= PIECES) {
+                const char *p = piece[left % PIECES]; size_t is = *p ? strlen(p) : 1;
+                memcpy(l + len, p, is); len += is;
+            }
+            same_number(l, len);
+        }
+    }
+    /* Where joey's read ends: a word before it, across it and behind it, alone and as the second one. */
+    static char far[4200];
+    for (size_t at = 4080; at < 4110; at++) for (int first = 0; first < 2; first++) for (size_t behind = 0; behind < 3; behind++) {
+        memset(far, ' ', sizeof(far));
+        if (first) memcpy(far, "n=7", 3);
+        memcpy(far + at, "n=12", 4);
+        same_number(far, at + 4 + behind);
+    }
+}
 
 /* The start up to the pool's stratumd; what it holds at the end stands behind it. */
 static void run(const char *name, int image, const char *words, const char *refused, const char *want) {
@@ -243,6 +292,7 @@ int main(void) {
     static char much[300]; struct disk d = { 1, -1 }; long rd;
     said[0] = 0; fails = NULL;
     if (sd_start(&d, "x", much, 257, 1, &rd) != -1 || said[0]) { bad = 1; fprintf(stderr, "FAIL more arguments than there is room for\n"); }
+    every_line();
     if (!bad) printf("joey-disks: every case holds\n");
-    return bad;
+    return bad != 0;
 }

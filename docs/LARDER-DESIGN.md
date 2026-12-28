@@ -1212,7 +1212,7 @@ pinned by a runtime test.
 
 ---
 
-### 12.7 A held run has an age (draft, 2026-12-28)
+### 12.7 A held run has an age (2026-12-28, POWER-DESIGN 10)
 
 12.2 bounds how much a run holds and not how long. A program that appends a line now and then to a file that it keeps open
 has its last lines, up to 256 KiB, in the kernel's memory alone for as long as it runs, and no timer of the file server's can
@@ -1226,11 +1226,13 @@ see them. Linux's client, whose `cache=loose` 12.1 follows, hands such pages to 
   second, walks the holders' registry, and hands each run that is due to the closer of its own session as a flush job, with a reference on the
   holder's Spoor (`spoor_tryref`, as a leg takes it). It never waits for a server itself, so a server that does not answer keeps
   its own session's closer and nobody else's runs.
-- **Armed once.** A stager arms the ager when it finds it unarmed, after its run is visible; the ager disarms before its last look at the registry. One of the two sees the other
-  (I-9: the same argument as a condition checked under the sleeper's lock, and it gets the same model).
+- **Armed once.** A stager arms the ager when it finds it unarmed, after its run is visible; the ager disarms before it looks. One of the two sees the other
+  (I-9; `specs/wb_ager.tla`: while the ager sleeps without an end, each held run has a job on its way). A flush that leaves its run standing arms it again, and
+  the run's second begins anew: it is tried once a second, and not as fast as the server refuses.
 - **What it costs.** A file written and closed within a second, which is nearly all of 12's mix, never meets it. A slow writer sends one
   Twrite a second instead of none. Appends made while the flush is in the air go through (12.2), at most once a second for a file.
-- **Off** with `thylacine.commit-interval=0` (POWER-DESIGN 10): the shutdown's test has to find such bytes still in the kernel.
+- **Off** with `thylacine.commit-interval=0` (POWER-DESIGN 10): the shutdown's test has to find such bytes still in the kernel. The kernel reads that word
+  by joey's rule (`dtb_bootargs_number`), so the two never disagree about whether anything is saved by the clock.
 
 Strict mounts hold nothing, so there is nothing to age.
 

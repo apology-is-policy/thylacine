@@ -19,6 +19,7 @@ void test_dtb_pci_intid_is_level(void);
 void test_dtb_pci_mem_window(void);
 void test_dtb_pci_mem_window64(void);
 void test_dtb_bootargs_whole_words(void);
+void test_dtb_bootargs_number(void);
 void test_phys_alloc_smoke(void);
 void test_phys_leak_10k(void);
 void test_phys_parked_pages_come_back(void);

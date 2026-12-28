@@ -1,0 +1,64 @@
+#!/usr/bin/expect -f
+# ls-power-cut -- what a program has written is on the disk about 6 seconds later, though nobody
+# asked for it to be saved (docs/POWER-DESIGN.md 10). The power is cut, and the next start looks.
+#
+#   boot 1  the clock is off (thylacine.commit-interval=0), and the start says so. A program writes a
+#           line to a new file and keeps it open. The power is cut 10 s later.
+#   boot 2  the line is gone: it lay in the kernel, and nothing else sends it. Now the clock runs. A
+#           file is written and closed, and the program holds another. The power is cut 10 s later.
+#   boot 3  both lines are there.
+#
+# Boot 1 is what gives boot 3 its meaning: the same program and the same wait, without the clock.
+
+set ::env(THYLACINE_ACCEL) hvf
+
+source [file join [file dirname [info script]] lib.exp]
+
+lc_require_image {shell}
+
+set LINE "written and never synced"
+set HOME /home/michael
+
+# Ten seconds in which nobody does anything, and the serial is still read.
+proc idle {phase} {
+    lc_within 10 {
+        timeout           { lc_step "10 s went by ($phase)" }
+        -re {EXTINCTION:} { lc_extinction_fail "kernel extinction ($phase)" }
+        eof               { lc_fail "the machine ended by itself ($phase)" }
+    }
+}
+
+proc held {name phase} {
+    lc_send "debug-child unsynced $::HOME/$name"
+    lc_expect "WRITTEN" "a program has written its line and holds the file ($phase)"
+}
+
+# ---------- boot 1 ----------
+set ::env(THYLACINE_COMMIT_INTERVAL) 0
+lc_boot
+lc_start_says {joey: thylacine\.commit-interval=0, so the pool is saved when somebody asks for it, and not by the clock} \
+    {joey: thylacine\.commit-interval= wants[^\r\n]*[\r\n]} "boot 1"
+lc_login michael correct-horse-battery-staple-v1
+held cut-never "boot 1"
+idle "boot 1"
+lc_cut_power "boot 1"
+
+# ---------- boot 2 ----------
+unset ::env(THYLACINE_COMMIT_INTERVAL)
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+lc_run_expect_hardfail "cat $HOME/cut-never; echo looked at | tr a-z A-Z" "LOOKED AT" $LINE
+lc_pass "ls-power-cut: without the clock the line is lost"
+lc_run_expect "echo closed and never synced > $HOME/cut-closed; echo it is closed | tr a-z A-Z" "IT IS CLOSED"
+held cut-held "boot 2"
+idle "boot 2"
+lc_cut_power "boot 2"
+
+# ---------- boot 3 ----------
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+lc_run_expect "cat $HOME/cut-closed" "closed and never synced"
+lc_run_expect "cat $HOME/cut-held" $LINE
+lc_cut_power "boot 3"
+lc_pass "ls-power-cut: with it both are there after a cut of the power"
+exit 0

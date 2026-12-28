@@ -762,6 +762,11 @@ fi
 if [[ "${THYLACINE_NOSTORM:-0}" == "1" ]]; then
     append_tokens+=("thylacine.nostorm")
 fi
+# How many seconds a change waits at most before the pool is saved (docs/POWER-DESIGN.md 10);
+# 0 is never by the clock. Emitted only when set, so the guest has its own 5 else.
+if [[ -n "${THYLACINE_COMMIT_INTERVAL:-}" ]]; then
+    append_tokens+=("thylacine.commit-interval=${THYLACINE_COMMIT_INTERVAL}")
+fi
 # N-2a-2 (docs/NOCTURNE.md section 6.5): run the SDL audio backend witness
 # (/sdl-audio-probe) INSTEAD of the N-1 nocturne-probe, so the wav capture is a
 # clean SDL tone (the chord verdict forbids a second tone in one capture). Same

@@ -12,6 +12,7 @@ def load(name, path):
     spec.loader.exec_module(module)
     return module
 sanitizer_cc = load("host_sanitizer_cc", "tools/host-sanitizer-cc.py")
+BOTH = "joey and the kernel:"
 MUTANTS = [
     ("the-system-can-be-written", '"2", 1, T_OREAD)', '"2", 1, T_ORDWR)', "a card:"),
     ("the-pool-cannot", '"3", 1, T_ORDWR)', '"3", 1, T_OREAD)', "a card:"),
@@ -57,6 +58,15 @@ MUTANTS = [
     ("a-day-is-too-long", "bootarg_number(at, 86400 + 1)", "bootarg_number(at, 86400)", "a thylacine.commit-interval=86400:"),
     ("never-in-silence", "if (at != -1 && s <= 0)", "if (at != -1 && s < 0)", "a thylacine.commit-interval=0:"),
     ("a-bad-word-in-silence", "if (at != -1 && s <= 0)", "if (s == 0)", "a thylacine.commit-interval=86401:"),
+    ("the-kernel-joins-lines", " || c == '\\n'", "", BOTH),
+    ("the-kernel-reads-to-a-nul", " || c == 0;", ";", BOTH),
+    ("the-kernel-takes-the-last-of-two", "if (words != 1) return false;", "if (words == 0) return false;", BOTH),
+    ("the-kernel-takes-what-is-cut", "digits == 0 || at == BOOTARGS_READ", "digits == 0", BOTH),
+    ("the-kernel-reads-on", "    if (len > BOOTARGS_READ) len = BOOTARGS_READ;\n", "", BOTH),
+    ("the-kernel-takes-any-end", "    if (at < len && !bootargs_blank(args[at])) return false;\n", "", BOTH),
+    ("the-kernel-takes-no-digit", "if (digits == 0 || at", "if (at", BOTH),
+    ("the-kernel-has-another-limit", "if (v >= limit) return false;", "if (v > limit) return false;", BOTH),
+    ("the-kernel-finds-it-inside", "        if (i > 0 && !bootargs_blank(args[i - 1])) continue;\n", "", BOTH),
     ("any-length", "tail_len > 256 || ", "", "more arguments than there is room for"),
 ]
 def cut(text, a, b):
@@ -71,14 +81,20 @@ def main():
         + cut(joey, "static int sysdisk_no(", "// What the pool has in the way") \
         + cut(joey, "static int sysdisk_wanted(void) {", "// Its root, once its server says that it serves.") \
         + cut(joey, "struct disks_up {", "static int sysdisk_dots(")
-    template = (ROOT / "tools/host-tests/joey-disks.c").read_text(); assert template.count("/* ACTUAL_DISKS */") == 1
+    kernel = cut((ROOT / "lib/dtb.c").read_text(), "static bool bootargs_blank(u8 c) {", "static bool dtb_bootargs(")
+    template = (ROOT / "tools/host-tests/joey-disks.c").read_text()
+    assert template.count("/* ACTUAL_DISKS */") == 1 and template.count("/* ACTUAL_KERNEL */") == 1
     cc, extra = sanitizer_cc.select(a.logs, a.sanitize)
     with tempfile.TemporaryDirectory(prefix="joey-disks-") as tmp:
         def one(case):
             name, old, new, want = case
-            s = source
-            if old: assert s.count(old) == 1, (name, s.count(old)); s = s.replace(old, new)
-            c = Path(tmp) / (name + ".c"); c.write_text(template.replace("/* ACTUAL_DISKS */", s)); exe = c.with_suffix("")
+            s, k = source, kernel
+            if old:
+                its = k if name.startswith("the-kernel-") else s
+                assert its.count(old) == 1, (name, its.count(old))
+                if its is k: k = k.replace(old, new)
+                else: s = s.replace(old, new)
+            c = Path(tmp) / (name + ".c"); c.write_text(template.replace("/* ACTUAL_DISKS */", s).replace("/* ACTUAL_KERNEL */", k)); exe = c.with_suffix("")
             cmd = [cc, "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", str(c), "-o", str(exe)] + extra + shlex.split(os.environ.get("CFLAGS", ""))
             if a.sanitize: cmd += sanitizer_cc.SANITIZE
             sanitizer_cc.build(cmd, a.logs / (name + "-build.log"))
