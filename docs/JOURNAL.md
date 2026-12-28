@@ -375,6 +375,30 @@ The cause of the second kind is open. What was said too early on the way, and wh
 Found beside it, and on the list: on the Pi, beside sixteen busy loops, fork_copy.notes_beside_forks is red in three boots of three. It wants
 400 notes to meet a copy within 30 s of the wall clock, and with a fifth of a processor they do not (S29-775).
 
+### The long stop, made to order (17:40Z-18:40Z)
+
+The clue was in the red boot's log all the time. The last tick before the stop of 3.39 s is the very tick that woke the thread, and a stop that
+began at any moment would have hit that millisecond about once in 1400. What is special about waking a thread that has slept for five seconds is
+its memory: nobody has touched it for five seconds, and in quiet boots the Mac took QEMU from about 300 MB down to 32 to 60 MB in just those seconds.
+
+So a kernel that does only that: 128 MB written once, and then one word in every 16 KiB read and written, each about 12 s after the last time.
+
+- **On the Mac beside four to eight busy loops a single such access takes up to 11.5 s.** Six to eight a boot took over half a second, of 16,000 to
+  32,000; under 0.1 ms is usual. The quiet boot's worst was 14 ms.
+- **The guest's thread runs all that time**, user to system 1.9 to 1 in 16 of 16 such accesses, with no page read in. Of 645 stack samples in one
+  of them, 644 stand in hv_trap, Apple's call into its hypervisor: QEMU is not told of anything.
+- **It is not QEMU's interrupt controller.** With Apple's own (GICv3) the same stops come.
+- **It is not the Mac's memory alone.** A plain program that does the same beside the same load, with no guest: 9 ms at worst in 62,000 accesses.
+
+What is still owed before this counts as proven: interrupts were open round the access, so another thread of the guest could have had the time. A
+kernel that masks them and times the read, the write and the barrier one by one is written and waits for a machine that can build it.
+
+The two processors that set interrupt lines (1774 ms) are partly another matter: they share a lock, and one whose holder gets no processor makes the
+other wait with interrupts masked. The Pi shows that too beside eight and sixteen loops, for up to 360 ms.
+
+Taken back on the way: "QEMU sends the guest back to a write that traps again, for ever". Its source reads like that. Its own record of such traps
+said 78,000 writes in a boot, which is what the timer's ticks make; a loop would have made millions.
+
 ---
 
 ## 2026-12-28 -- leda and Astra: a cure that took the desktop's windows, and a disk for the board
