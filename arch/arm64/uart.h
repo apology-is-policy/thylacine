@@ -1,17 +1,7 @@
-// PL011 UART driver — minimal polled I/O for early boot.
-//
-// Used by boot_main() and any panic path that needs to print before the
-// real device infrastructure is up. Replaced by /dev/cons (kernel Dev,
-// per ARCH §9.4) at Phase 3.
-//
-// At P1-A: the PL011 base was hardcoded to 0x09000000 (QEMU virt fixed
-// mapping) with a FIXME(I-15).
-//
-// At P1-B: the base defaults to the QEMU virt fallback so early prints
-// work before DTB parsing. After DTB parse, uart_remap_to_vmalloc() updates it
-// to the discovered address. Invariant I-15 (DTB-driven discovery) is
-// satisfied for normal operation; the fallback exists only for the
-// pre-DTB-parse window plus a recovery path if the DTB is corrupt.
+// The kernel's console: a PL011, polled for output and driven by its interrupt once there
+// is one. Which one it is, and whether there is one, the device tree says
+// (console_tree.h); until that is known, and on a board whose console we cannot drive,
+// what is printed is kept in memory.
 
 #ifndef THYLACINE_ARCH_ARM64_UART_H
 #define THYLACINE_ARCH_ARM64_UART_H
@@ -20,21 +10,34 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// P3-Bca: map the PL011 region [pa, pa+size) into the kernel vmalloc
-// range and switch the active base to the returned kernel VA. Pre-
-// P3-Bca the active base was the PA (accessed via TTBR0 identity); P3-Bd
-// retires TTBR0 identity entirely so the vmalloc KVA is the durable
-// form. boot_main() calls this exactly once after dtb_get_compat_reg
-// returns the discovered PL011 reg.
-//
-// Extincts on mmu_map_mmio failure (vmalloc exhausted, etc.) — UART is
-// load-bearing for boot diagnostics; silent fallback would mask the
-// failure.
-void uart_remap_to_vmalloc(uintptr_t pa, size_t size);
+#include <thylacine/types.h>
 
-// Query the active base. Used by main.c to print it in the banner so a
-// developer can confirm the DTB-driven discovery worked.
+// How much of its registers the driver touches: up to and with the one that clears
+// interrupts. A console with fewer is not used.
+#define UART_PL011_SPAN 0x48u
+
+// The PL011 whose first register is at `pa`. Before the MMU is on; what was printed until
+// then goes out first.
+void uart_use(paddr_t pa);
+
+// Give it its address in the vmalloc range, which holds from the moment the MMU is on.
+// The last thing before that: nothing may be printed in between. Nothing without a console.
+void uart_map(void);
+
+// Whether there is a console, and that address, for the banner. 0 without one.
+bool uart_present(void);
 uintptr_t uart_get_base(void);
+
+// Without a console: what was printed, the last UART_KEPT bytes of it. For a debugger, and
+// for whoever reads the memory of a board that says nothing.
+#define UART_KEPT (16u << 10)
+struct uart_kept {
+    char mark[8];               // "THYLOG 1"
+    uint32_t size, zero;        // of text
+    uint64_t written;           // in all; the next byte goes to written % size
+    char text[UART_KEPT];
+};
+const struct uart_kept *uart_kept(void);
 
 void uart_putc(char c);
 void uart_puts(const char *s);

@@ -1,0 +1,49 @@
+# THROWAWAY: not to land.
+name: leda-kernel
+on:
+  push:
+    branches: ['try/leda-**']
+permissions:
+  contents: read
+jobs:
+  kernel:
+    name: ${{ matrix.g.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        g:
+          - {name: boards, ref: '', tests: 'OFF', san: '', jobs: 3}
+          - {name: boards-a72-el2, ref: '', tests: 'OFF', san: '', jobs: 3, el2: 1, cpu: cortex-a72, gic: 2}
+          - {name: board-suite, ref: '', tests: 'ON', san: '', jobs: 1, only: 'board'}
+          - {name: below-suite, ref: '', tests: 'ON', san: '', jobs: 1, only: 'tree_below_image'}
+          - {name: noconsole-suite, ref: '', tests: 'ON', san: '', jobs: 1, only: 'no_console'}
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: '${{ matrix.g.ref }}'}
+      - name: tools
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update -qq && sudo apt-get install -y -qq clang-22 lld-22 llvm-22 qemu-system-arm > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+          printf 'FROM ubuntu:26.04\nRUN apt-get update -qq && apt-get install -y -qq qemu-system-arm\n' | docker build -q -t newqemu - > "$RUNNER_TEMP/q" 2>&1 || { tail -n 20 "$RUNNER_TEMP/q"; exit 1; }
+          printf '#!/bin/bash\nexec docker run --rm -i -v "$PWD:$PWD" -w "$PWD" newqemu qemu-system-aarch64 "$@"\n' > "$RUNNER_TEMP/qemu-system-aarch64"; chmod +x "$RUNNER_TEMP/qemu-system-aarch64"; "$RUNNER_TEMP/qemu-system-aarch64" --version | head -n 1
+      - name: build
+        run: |
+          L=/usr/lib/llvm-22; K=build/kernel; mkdir -p build
+          if [ -n "${{ matrix.g.unasked }}" ]; then grep -c 'if (!dtb_wipe_seeds())' kernel/main.c; sed -i 's/if (!dtb_wipe_seeds())/if (!dtb_wipe_seeds() \&\& 0)/' kernel/main.c; git diff --stat; fi
+          if [ -n "${{ matrix.g.early }}" ]; then sed -i 's/^    uart_puts("  tests:\\n");$/    fault_test_run();\n&/' kernel/main.c; git diff --stat; [ "$(grep -c '^    fault_test_run();' kernel/main.c)" = 2 ]; fi
+          cmake -S . -B $K -DCMAKE_TOOLCHAIN_FILE=$PWD/cmake/Toolchain-aarch64-thylacine.cmake -DLLVM_PREFIX=$L -DLLD_PREFIX=$L -DCMAKE_BUILD_TYPE=RelWithDebInfo -DTHYLACINE_SANITIZE=${{ matrix.g.san }} -DKERNEL_TESTS=${{ matrix.g.tests }} -DTHYLACINE_NO_TICKLESS=OFF -DTHYLACINE_FAULT_TEST=${{ matrix.g.fault }} > build/cfg 2>&1 || { tail -n 20 build/cfg; exit 1; }
+          cmake --build $K -j4 > build/make 2>&1 || { grep -E 'error|undefined' build/make | head -n 20; tail -n 5 build/make; exit 1; }
+          LLVM_PREFIX=$L tools/regen-halls-symtab.sh $K > build/sym 2>&1 || { tail -n 12 build/sym; echo "THE LINK WITH THE SYMBOL TABLE FAILED"; exit 1; }; tail -n 2 build/sym
+          $L/bin/llvm-nm $K/thylacine.elf | awk '$3=="_kernel_start"||$3=="_kernel_end"{print "SYM", $1, $3}'; ls -la $K/thylacine.bin || true
+          [ -n "${{ matrix.g.san }}" ] || LLVM_PREFIX=$L python3 tools/check-kernel-stack.py --elf $K/thylacine.elf 2>&1 | tail -n 4
+      - name: boards
+        run: |
+          export THYLACINE_EL2=${{ matrix.g.el2 }} THYLACINE_CPU=${{ matrix.g.cpu }} THYLACINE_GIC=${{ matrix.g.gic || 3 }} LLVM_PREFIX=/usr/lib/llvm-22
+          o=; [ -z "${{ matrix.g.only }}" ] || o="--only ${{ matrix.g.only }} --seconds 900"
+          rc=0; python3 tools/test-board-boot.py --logs logs --jobs ${{ matrix.g.jobs }} $o ${{ matrix.g.only && '--went "EXTINCTION: kernel test suite failed"' || '' }} > out 2>&1 || rc=$?; sed 's/^/SUMMARY /' out
+          for d in logs/*/; do echo "::group::$d"; cat -v $d/serial 2>/dev/null; echo "-- kept"; [ -z "${{ matrix.g.only }}" ] && cat -v $d/text 2>/dev/null; tail -n 5 $d/qemu; echo "::endgroup::"; done
+          for x in serial text; do echo "SUMMARY $x $(grep -haoE 'tests: [0-9]+/[0-9]+' logs/*/$x | tail -1) $(grep -hac 'FAIL:' logs/*/$x | paste -sd+ | bc) FAIL lines"; done
+          exit $rc
