@@ -212,6 +212,59 @@ mod application_protocol_tests {
         assert!(w.p.application.as_ref().unwrap().input_reserved() + 8192 <= 32768);
     }
     #[test]
+    fn own_admits_a_program_with_a_tile_and_no_pane() {
+        let mut w = World::new();
+        w.peer = Peer {
+            connection: 2,
+            stripes: 8,
+            ..w.peer
+        };
+        w.p.application = Some(Application::new(3, w.peer).unwrap());
+        assert!(w.p.fid_set(5, Node::Root, None));
+        let walk = |w: &mut World, to: u32, names: &[&[u8]]| {
+            let mut b = 5u32.to_le_bytes().to_vec();
+            b.extend_from_slice(&to.to_le_bytes());
+            b.extend_from_slice(&(names.len() as u16).to_le_bytes());
+            for name in names {
+                b.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                b.extend_from_slice(name);
+            }
+            assert!(matches!(w.call(p9::P9_TWALK, 30, &b), Disp::Reply(_)));
+            assert_eq!(w.p.out_buf[4], p9::P9_RWALK);
+            // Each qid is 13 bytes after the count: its kind, version and path.
+            let kind = |i: usize| w.p.out_buf[9 + 13 * i];
+            assert_eq!((kind(0), kind(1)), (p9::P9_QTDIR, p9::P9_QTFILE));
+        };
+        let open = |w: &mut World, fid: u32| {
+            let mut b = fid.to_le_bytes().to_vec();
+            b.extend_from_slice(&2u32.to_le_bytes());
+            assert!(matches!(w.call(p9::P9_TLOPEN, 31, &b), Disp::Reply(_)));
+            w.p.out_buf[4]
+        };
+        walk(&mut w, 6, &[b"own", b"interaction"]);
+        assert_eq!(open(&mut w, 6), p9::P9_RLOPEN);
+        let bind = Request::Bind {
+            session: 3,
+            context: 4,
+            epoch: 5,
+        };
+        assert!(matches!(w.request(6, 32, 1, bind), Disp::Park(_)));
+        let q = w.queued.unwrap();
+        assert_eq!((q.op, q.leaf, q.subject), (Op::BindOwner, 0, 8));
+        w.finish();
+        assert!(w.p.application.as_ref().unwrap().scope().is_some());
+        // The pane's end is not its end, and it cannot reach a pane from here.
+        let token = paneroute::hex32(10);
+        walk(&mut w, 7, &[&token, b"interaction"]);
+        assert_eq!(open(&mut w, 7), p9::P9_RLERROR);
+        w.routes.remove_leaf(7);
+        assert!(matches!(
+            w.request(6, 33, 2, Request::Hello),
+            Disp::Reply(_)
+        ));
+        assert_eq!(w.p.out_buf[4], p9::P9_RWRITE);
+    }
+    #[test]
     fn flush_exact_park_retires_publish_and_late_receipt_cannot_bind() {
         let mut w = World::new();
         let Disp::Park(ticket) = w.request(

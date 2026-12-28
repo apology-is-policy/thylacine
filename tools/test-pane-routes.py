@@ -42,6 +42,7 @@ fn write(p:&mut Protocol,r:&Routes,offset:u64,data:&[u8]) -> Vec<u8> {
 fn noent(reply:Vec<u8>) {assert_eq!(reply[4],p9::P9_RLERROR);assert_eq!(u32::from_le_bytes(reply[7..11].try_into().unwrap()),p9::E_NOENT);}
 #[test] fn media_only_adapter_has_no_interaction_endpoint() {
  let (mut p,r)=setup();assert_eq!(walk(&mut p,&r,2,4,&[b"interaction"])[4],p9::P9_RLERROR);
+ assert_eq!(walk(&mut p,&r,1,4,&[b"own"])[4],p9::P9_RLERROR);
 }
 #[test] fn reused_name_cannot_reopen_clone_walk_or_stat_old_fids() {
  let (mut p,mut r)=setup();r.remove_leaf(7);assert!(r.insert(10,7));
@@ -76,6 +77,8 @@ cases=[
  ('ignore-app-flush','body','self.application.as_mut().ok_or(())?.cancel(p.fid, ctx.owner).map_err(|_| ())?;', 'let _ = p.fid;', 'application_protocol_tests::flush_exact_park_retires_publish_and_late_receipt_cannot_bind'),
  ('block-cross-fid-unbind','body','let allowance = halcyond::servicewire::MAX_FRAME.saturating_sub(input_capacity);', 'if self.pending.is_some() { return self.err(tag, p9::E_BUSY); } let allowance = halcyond::servicewire::MAX_FRAME.saturating_sub(input_capacity);', 'application_protocol_tests::cross_fid_unbind_releases_park_without_waiting_for_check'),
 
+ ('own-without-the-service','body','if (p.is_interaction() || p == Node::Own) &&','if p.is_interaction() &&','protocol_tests::media_only_adapter_has_no_interaction_endpoint'),
+ ('own-is-a-pane-too','body','Node::OwnInteraction => Door::Own,','Node::OwnInteraction => Door::Pane(*routes.get(&10).unwrap()),','application_protocol_tests::own_admits_a_program_with_a_tile_and_no_pane'),
  ('retarget-live', 'route','return old.leaf == leaf','return true','paneroute::tests::live_route_cannot_be_retargeted'),
  ('duplicate-leaf', 'route','if self.slots.iter().flatten().any(|r| r.leaf == leaf)', 'if false','paneroute::tests::live_route_cannot_be_retargeted'),
  ('reuse-incarnation', 'route','self.next = next;', 'let _ = next;', 'paneroute::tests::coalesced_replacement_retires_even_identical_names'),
@@ -104,7 +107,7 @@ with tempfile.TemporaryDirectory(prefix='thyla-route-') as tmp:
   prefix+='const CONNECTION_SLOTS: usize = 38;\nuse application::{Application, Context as AppContext, WriteResult};\nuse interaction_wire::Failure;\n'
   for module,path in [('paneroute',rp),('p9',root/'usr/lib/ninep/src/lib.rs'),('inlineaccum',root/'usr/halcyond/src/inlineaccum.rs'),('servicewire',root/'usr/halcyond/src/servicewire.rs')]:
    prefix+=f'#[path="{path}"] mod {module};\n'
-  prefix+='extern crate self as halcyond;\nuse paneroute::{Node,Quiet,Route,Routes};\nuse inlineaccum::{AccumStep,PlaceAccum};\n'
+  prefix+='extern crate self as halcyond;\nuse paneroute::{Door,Node,Quiet,Route,Routes};\nuse inlineaccum::{AccumStep,PlaceAccum};\n'
   src=out/(name+'.rs');src.write_text(prefix+bsrc+tests);exe=out/name
   build(['--test',str(src),'--extern','inlinewire='+str(inline),'-o',str(exe)])
   r=subprocess.run([str(exe)]+([test,'--exact'] if test else []),capture_output=True,text=True);text=r.stdout+r.stderr

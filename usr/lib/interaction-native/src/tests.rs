@@ -262,6 +262,8 @@ fn paste(sim: &Sim, host: &mut Host<SimKernel>) -> Event {
 #[test]
 fn a_locator_has_exactly_one_shape() {
     assert_eq!(parse_locator(b"/srv/clip/tok/interaction"), Some(locator()));
+    // A program with a tile of its own: the same service, and its locator reads back.
+    assert_eq!(parse_locator(b"/srv/clip/own/interaction"), Some(locator().own()));
     for bad in [
         &b""[..],
         b"/srv/clip/tok",

@@ -34,9 +34,11 @@ cases = [
     ('wrong-target', 'application', 'if target == p.target =>', 'if true =>', 'wrong_completion_cannot_consume_pending_target'),
     ('lost-unbind-completion', 'application', 'if let Some(done) = retired { self.complete(Completion::Clipboard(done)); }', 'let _ = retired;', 'second_fid_unbind_completes_the_pending_admission_locally'),
     ('lost-cache-retirement', 'application', 'for f in self.fids.iter_mut().flatten() { f.record.cancel(); }', '', 'seat_retirement_drops_cache_and_partial_request_before_ack'),
-    ('reused-fid', 'application', 'if id <= self.last_fid || route.incarnation == 0', 'if route.incarnation == 0', 'clunk_cancels_publication_and_late_receipt_cannot_bind_reused_fid'),
-    ('forgotten-route', 'application', 'if self.route.is_some_and(|pinned| pinned != route)', 'if false', 'controller_route_remains_pinned_after_all_fids_clunk'),
+    ('reused-fid', 'application', 'if id <= self.last_fid || !named', 'if !named', 'clunk_cancels_publication_and_late_receipt_cannot_bind_reused_fid'),
+    ('forgotten-route', 'application', 'if self.door.is_some_and(|pinned| pinned != door)', 'if false', 'controller_route_remains_pinned_after_all_fids_clunk'),
     ('leaked-publish', 'application', '                owner.disconnect(self.peer.connection);', '', 'clunk_cancels_publication_and_late_receipt_cannot_bind_reused_fid'),
+    ('leaked-owner', 'application', 'Op::Publish | Op::BindOwner', 'Op::Publish', 'a_program_with_a_tile_of_its_own_registers_without_a_route'),
+    ('own-as-a-pane', 'application', 'Door::Own => owner.publish_own(peer, context, epoch, now),', 'Door::Own => Err(Failure::Gone),', 'a_program_with_a_tile_of_its_own_registers_without_a_route'),
     ('ninth-fid', 'application', 'pub const FIDS: usize = 8;', 'pub const FIDS: usize = 9;', 'aggregate_fid_input_uses_transport_remainder_and_never_per_fid_quota'),
 ]
 

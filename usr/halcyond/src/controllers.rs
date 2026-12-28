@@ -10,7 +10,7 @@
 use crate::{clipboard::Owner, clipbroker::Authority};
 use libhalcyon::{
     interaction_body::{Scope, MAX_CONTROLLERS},
-    interaction_control::{Op, Reply, Request},
+    interaction_control::{owner_binding, Op, Reply, Request},
     interaction_wire::{Failure, Mode, MAX_LABEL},
 };
 
@@ -27,6 +27,16 @@ pub struct Peer {
 pub struct RouteKey {
     pub leaf: u32,
     pub incarnation: u64,
+}
+impl RouteKey {
+    /// A program with a tile of its own stands on no route: leaf 0, which no pane
+    /// has, and the binding, which is never used again.
+    pub fn own(binding: u64) -> Self {
+        Self {
+            leaf: 0,
+            incarnation: binding,
+        }
+    }
 }
 /// Authenticated host route after HIA setup, with app-owned context names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +118,40 @@ impl Controllers {
         }) {
             return Err(Failure::Busy);
         }
+        self.enter(Op::Publish, t, p, request)
+    }
+    /// The same for a program with a tile of its own, which the compositor looks for:
+    /// here it is only a live peer, registered once.
+    pub fn prepare_own(
+        &mut self,
+        context: u64,
+        epoch: u64,
+        p: Peer,
+        request: u64,
+    ) -> Result<Request, Failure> {
+        if self.normal.is_none() || !self.peer_valid(p) {
+            return Err(Failure::Denied);
+        }
+        if [context, epoch, request].contains(&0) || request <= self.last_publish {
+            return Err(Failure::Invalid);
+        }
+        if self.entries.iter().flatten().any(|e| {
+            e.pending.is_some() || (e.terminal.route.leaf == 0 && e.peer.stripes == p.stripes)
+        }) {
+            return Err(Failure::Busy);
+        }
+        let binding = owner_binding(self.next).ok_or(Failure::Busy)?;
+        let route = RouteKey::own(binding);
+        let t = Terminal {
+            route,
+            binding,
+            foreground: 0,
+            context,
+            epoch,
+        };
+        self.enter(Op::BindOwner, t, p, request)
+    }
+    fn enter(&mut self, op: Op, t: Terminal, p: Peer, request: u64) -> Result<Request, Failure> {
         let slot = self
             .entries
             .iter()
@@ -131,7 +175,7 @@ impl Controllers {
             subject: p.stripes,
         };
         let publish = Request {
-            op: Op::Publish,
+            op,
             request,
             leaf: t.route.leaf,
             binder_pid: 0,
@@ -170,7 +214,7 @@ impl Controllers {
         let e = self.entries[slot].unwrap();
         let valid = match result {
             Ok(r)
-                if r.op == Op::Publish
+                if r.op == request.op
                     && r.request == request.request
                     && r.foreground == request.foreground
                     && r.focus != 0
@@ -619,6 +663,90 @@ mod tests {
             assert_eq!(gone[0].scope, s);
             assert!(c.authority(peer(), s).is_err());
         }
+    }
+    fn bind_own(c: &mut Controllers, p: Peer, request: u64) -> (Request, Scope) {
+        let r = c.prepare_own(4, 5, p, request).unwrap();
+        (r, c.finish(r, p, Ok(reply(r)), |_| {}).unwrap())
+    }
+    #[test]
+    fn an_owner_is_registered_once_and_beside_the_terminals() {
+        let mut c = table();
+        bind(&mut c, 1);
+        let (r, s) = bind_own(&mut c, peer(), 2);
+        assert_eq!(Request::decode(&r.encode()), Some(r));
+        assert_eq!(
+            (r.op, r.subject, r.controller),
+            (Op::BindOwner, peer().stripes, s.controller)
+        );
+        assert_eq!((s.context, s.epoch), (4, 5));
+        let a = c.authority(peer(), s).unwrap();
+        assert_eq!(
+            (a.leaf, a.binding, a.foreground, a.subject),
+            (0, r.binding, 0, 17)
+        );
+        // The same process again, on this connection or on another.
+        assert_eq!(c.prepare_own(6, 7, peer(), 3), Err(Failure::Busy));
+        let other = Peer {
+            connection: 8,
+            ..peer()
+        };
+        assert_eq!(c.prepare_own(6, 7, other, 3), Err(Failure::Busy));
+        // Another process has a place of its own, and so has a terminal.
+        let second = Peer {
+            stripes: 18,
+            ..other
+        };
+        let (q, _) = bind_own(&mut c, second, 3);
+        assert_ne!(q.binding, r.binding);
+        bind(&mut c, 4);
+        let mut gone = Vec::new();
+        c.route_gone(RouteKey::own(r.binding), |o| gone.push(o.scope));
+        assert_eq!(gone, [s]);
+        let (again, _) = bind_own(&mut c, peer(), 5);
+        assert!(again.binding > q.binding, "a number is used once");
+    }
+    #[test]
+    fn an_owner_s_registration_asks_what_a_terminal_s_does() {
+        let mut c = table();
+        for dead in [
+            Peer {
+                alive: false,
+                ..peer()
+            },
+            Peer {
+                principal: 1,
+                ..peer()
+            },
+            Peer {
+                stripes: 0,
+                ..peer()
+            },
+        ] {
+            assert_eq!(c.prepare_own(4, 5, dead, 1), Err(Failure::Denied));
+        }
+        assert_eq!(c.prepare_own(0, 5, peer(), 1), Err(Failure::Invalid));
+        assert_eq!(c.prepare_own(4, 0, peer(), 1), Err(Failure::Invalid));
+        let r = c.prepare_own(4, 5, peer(), 1).unwrap();
+        assert_eq!(
+            c.prepare(terminal(1), peer(), 2),
+            Err(Failure::Busy),
+            "one at a time"
+        );
+        let as_publish = Reply {
+            op: Op::Publish,
+            ..reply(r)
+        };
+        assert_eq!(
+            c.finish(r, peer(), Ok(as_publish), |_| {}),
+            Err(Failure::Gone)
+        );
+        assert_eq!(
+            c.prepare_own(4, 5, peer(), 1),
+            Err(Failure::Invalid),
+            "an old request"
+        );
+        c.seat(None, |_| {});
+        assert_eq!(c.prepare_own(4, 5, peer(), 2), Err(Failure::Denied));
     }
     #[test]
     fn failed_publication_and_old_request_cannot_reuse_a_generation() {

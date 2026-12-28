@@ -1,7 +1,7 @@
 //! Terminal authority lives in the compositor's ordered event loop.
 use super::{Comp, Conn};
 use alloc::vec::Vec;
-use libhalcyon::interaction_control::{Op, Reply, Request};
+use libhalcyon::interaction_control::{Op, Reply, Request, OWNER};
 use libthyla_rs::err::Error;
 use libthyla_rs::ninep as p9;
 use libthyla_rs::pty_observer::{BindingId, Watch};
@@ -22,6 +22,14 @@ impl Drop for Binding {
     fn drop(&mut self) {
         let _ = self.id.unbind();
     }
+}
+/// A program with a tile of its own: `bound` is its BindOwner, which is binding and
+/// published context in one. Nothing to unbind and no observer: it lasts while the
+/// program has a tile, and no longer than the normal seat it was made on.
+pub(super) struct Owner {
+    conn: u64,
+    bound: Request,
+    focused: bool,
 }
 fn errno(e: Error) -> u32 {
     e.as_errno() as u32
@@ -51,11 +59,13 @@ impl Comp {
         Some((n, surface.gen))
     }
     pub fn interaction_suspend(&mut self) {
-        let changed = self
-            .interactions
-            .iter()
-            .flatten()
-            .any(|b| b.context.is_some());
+        let changed = self.owners.iter().any(Option::is_some)
+            || self
+                .interactions
+                .iter()
+                .flatten()
+                .any(|b| b.context.is_some());
+        self.owners.fill_with(|| None);
         for b in self.interactions.iter_mut().flatten() {
             b.context = None;
         }
@@ -74,6 +84,116 @@ impl Comp {
                 self.interaction_retire(i);
             }
         }
+        for i in 0..self.owners.len() {
+            let stale = self.owners[i].as_ref().is_some_and(|o| {
+                !self.session_declared(o.conn) || !self.owner_has_tile(o.conn, o.bound.subject)
+            });
+            if stale {
+                self.owner_retire(i);
+            }
+        }
+    }
+    /// Process `stripes` made surface `n` itself. The session's own surfaces are its
+    /// terminals', which bind as terminals.
+    fn owns(&self, conn: u64, stripes: u64, n: usize) -> bool {
+        self.surf(n)
+            .is_some_and(|s| s.owner_peer == stripes && s.owner_conn != conn)
+    }
+    fn owner_has_tile(&self, conn: u64, stripes: u64) -> bool {
+        self.layout
+            .hosted_leaves()
+            .iter()
+            .any(|&(_, n)| self.owns(conn, stripes, n))
+    }
+    fn owner_has_focus(&self, conn: u64, stripes: u64) -> bool {
+        self.layout
+            .focused_surface()
+            .is_some_and(|n| self.owns(conn, stripes, n))
+    }
+    fn owner_retire(&mut self, i: usize) {
+        if let Some(o) = self.owners[i].take() {
+            let (leaf, binding) = (0, o.bound.binding);
+            let _ = self.ordered_emit(o.conn, Body::Retired { leaf, binding });
+        }
+    }
+    /// At every change of the focus. One tile of a program to another of its own is
+    /// none: the program keeps the keyboard.
+    pub(super) fn owner_focus(&mut self) {
+        for i in 0..self.owners.len() {
+            let Some((conn, bound, had)) = self.owners[i]
+                .as_ref()
+                .map(|o| (o.conn, o.bound, o.focused))
+            else {
+                continue;
+            };
+            let has = self.owner_has_focus(conn, bound.subject);
+            self.owners[i].as_mut().unwrap().focused = has;
+            if had && !has {
+                let _ = self.ordered_emit(
+                    conn,
+                    Body::FocusLost {
+                        leaf: 0,
+                        binding: bound.binding,
+                        epoch: self.layout.epoch,
+                    },
+                );
+            }
+        }
+    }
+    fn owner_request(&mut self, conn: u64, seat: u64, r: Request) -> Result<Reply, u32> {
+        if conn == 0 || !self.session_declared(conn) {
+            return Err(p9::E_PERM);
+        }
+        let focused = self.owner_has_focus(conn, r.subject);
+        if r.op == Op::BindOwner {
+            if !self.owner_has_tile(conn, r.subject) {
+                return Err(p9::E_NOENT);
+            }
+            let held = |o: &Owner| o.conn == conn;
+            if self
+                .owners
+                .iter()
+                .flatten()
+                .any(|o| held(o) && o.bound.controller >= r.controller)
+            {
+                return Err(p9::E_INVAL);
+            }
+            let earlier = self.owners.iter().position(|o| {
+                o.as_ref()
+                    .is_some_and(|o| held(o) && o.bound.subject == r.subject)
+            });
+            let slot = earlier
+                .or_else(|| self.owners.iter().position(Option::is_none))
+                .ok_or(p9::E_NOMEM)?;
+            self.owner_retire(slot);
+            self.owners[slot] = Some(Owner {
+                conn,
+                bound: r,
+                focused,
+            });
+        } else {
+            let o = self
+                .owners
+                .iter()
+                .flatten()
+                .find(|o| o.conn == conn && o.bound.binding == r.binding)
+                .ok_or(p9::E_NOENT)?;
+            let same = Request {
+                op: r.op,
+                request: r.request,
+                ..o.bound
+            };
+            if same != r || !focused {
+                return Err(p9::E_PERM);
+            }
+        }
+        Ok(Reply {
+            op: r.op,
+            request: r.request,
+            focus: self.layout.epoch,
+            seat,
+            foreground: 0,
+        })
     }
     pub fn interaction_poll(&self, fds: &mut Vec<TPollFd>) {
         for b in self.interactions.iter().flatten() {
@@ -134,6 +254,9 @@ impl Comp {
         if phase != 0 || self.layout.epoch == u64::MAX {
             self.interaction_suspend();
             return Err(p9::E_PERM);
+        }
+        if r.binding & OWNER != 0 {
+            return self.owner_request(conn, seat, r);
         }
         let (surface, generation) = self.interaction_surface(conn, r.leaf).ok_or(p9::E_PERM)?;
         let index = self
@@ -313,24 +436,13 @@ impl Comp {
             return Ok(());
         };
         if f.journal.push(event).is_err() {
-            for b in self
-                .interactions
-                .iter_mut()
-                .flatten()
-                .filter(|b| b.conn == conn)
-            {
-                b.context = None;
-            }
+            self.contexts_gone(conn);
             return Err(super::E_IO);
         }
         Ok(())
     }
-    pub(super) fn ordered_remove(&mut self, conn: u64) {
-        for f in &mut self.ordered {
-            if f.as_ref().is_some_and(|f| f.conn == conn) {
-                *f = None;
-            }
-        }
+    /// The stream that told `conn` of its contexts is gone, and they with it.
+    fn contexts_gone(&mut self, conn: u64) {
         for b in self
             .interactions
             .iter_mut()
@@ -339,6 +451,19 @@ impl Comp {
         {
             b.context = None;
         }
+        for o in &mut self.owners {
+            if o.as_ref().is_some_and(|o| o.conn == conn) {
+                *o = None;
+            }
+        }
+    }
+    pub(super) fn ordered_remove(&mut self, conn: u64) {
+        for f in &mut self.ordered {
+            if f.as_ref().is_some_and(|f| f.conn == conn) {
+                *f = None;
+            }
+        }
+        self.contexts_gone(conn);
     }
     pub(super) fn ordered_pop(&mut self, conn: u64) -> Result<Option<Record>, u32> {
         self.ordered

@@ -40,7 +40,7 @@ hazards: []
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md section 13", "docs/HALCYON-VISUAL.md", "docs/HALCYON-INSTRUMENT.md", "docs/AURORA-CONFIG.md"]
 created: 2026-09-05
-updated: 2026-12-27
+updated: 2026-12-28
 ---
 ## `fund` -- who pays for a surface's pixels (2026-12-24)
 
@@ -118,6 +118,12 @@ fails its named mutations at their intended assertions. This does not activate H
 It is distinct from application HIN1. Replies echo operation/request ID and
 focus/seat/foreground epochs; consumers must match a single pending operation.
 They are never transferable authority. Clipboard activation remains separate.
+BindOwner = 5 is for a program with a tile of its own. Its binding is
+`owner_binding(controller)`, bit 63 over the controller generation, and it has no
+leaf, host PID or foreground; decode takes exactly that form, for BindOwner and
+Check alone, and refuses a terminal's number for BindOwner. On the ordered stream
+such a binding has FocusLost, Retired and Decision records with leaf 0, never a
+Terminal one, and a Decision's foreground is 0.
 
 
 ## Shared capacity

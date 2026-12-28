@@ -14,7 +14,7 @@ hazards: []
 abis: []
 design: ["docs/HALCYON-INTERACTION.md", "docs/HALCYON-INTERACTION-CONTROLLERS.md", "docs/HALCYON-INTERACTION-ABI.md"]
 created: 2026-10-03
-updated: 2026-10-03
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -35,8 +35,10 @@ full capacity qualification remain separate from this native adapter.
 ## Contract
 
 Application::new takes a session and an injected kernel peer. open takes a
-monotone local fid incarnation and the route resolved by the native adapter.
-A connection pins one peer and one route for its lifetime, even when every fid
+monotone local fid incarnation and the Door the native adapter resolved: a pane's
+route, or Own for a program with a tile of its own, whose Bind goes to
+Interaction::publish_own and asks no route or host table.
+A connection pins one peer and one door for its lifetime, even when every fid
 has been clunked. Eight fids share a controller and at most one pending HIA
 admission. Peer identity is never accepted from an HIN1 body.
 

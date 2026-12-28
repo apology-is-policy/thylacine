@@ -1985,6 +1985,7 @@ pub struct Comp {
     seat_coordinator: Option<crate::seat_coordinator::Owner>,
     interaction_seat: Option<u64>,
     interactions: [Option<interaction::Binding>; pane::MAX_PANES],
+    owners: [Option<interaction::Owner>; pane::MAX_PANES],
     ordered: [Option<interaction::Feed>; MAX_CONNS],
     next_ordered: u64,
     screen: Option<Screen>,
@@ -2951,6 +2952,7 @@ impl Comp {
             seat_coordinator: None,
             interaction_seat: None,
             interactions: core::array::from_fn(|_| None),
+            owners: core::array::from_fn(|_| None),
             ordered: core::array::from_fn(|_| None),
             next_ordered: 1,
             screen: None,
@@ -9223,6 +9225,7 @@ impl Comp {
         let prev = self.last_focus;
         self.last_focus = cur; // set first: a wedge-retire below re-enters
         if let Some(n) = prev { self.interaction_focus_lost(n); }
+        self.owner_focus();
         let t = self.tick;
         let focus_ev = |value: u32| Tevent {
             kind: TEV_FOCUS,

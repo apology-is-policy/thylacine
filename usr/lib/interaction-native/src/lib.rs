@@ -37,6 +37,18 @@ pub struct Locator<'a> {
     pub token: &'a [u8],
 }
 
+impl<'a> Locator<'a> {
+    /// For a program that draws its own tile. It inherits the locator of the terminal
+    /// it was started in; its own differs in the token alone, which is no secret: the
+    /// session admits the process, while it has a tile, and until then answers Denied.
+    pub fn own(self) -> Self {
+        Self {
+            token: b"own",
+            ..self
+        }
+    }
+}
+
 fn name_ok(name: &[u8]) -> bool {
     !name.is_empty()
         && name.len() <= MAX_NAME

@@ -12,7 +12,7 @@ hazards: [haz-driver-panic-dos]
 abis: []
 design: ["docs/TAPESTRY.md", "docs/AURORA-CONFIG.md"]
 created: 2026-08-02
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 ## The serve loop asks Lictor only on news (November 18, operator vote 147)
 
@@ -258,6 +258,17 @@ The compile-time 160-byte Fid ceiling bounds eight 512-entry fid tables to
 640 KiB, including that full request/decision cache.
 No application clipboard endpoint is activated by this layer.
 
+A program with a tile of its own has no terminal to bind. BindOwner (operation 5)
+is binding and publication in one, kept in a second table, `owners`, one entry a
+process: the declared connection, the request and whether the program has the focus.
+It is accepted while a surface with the subject's `owner_peer`, not made by the
+session's own connection, stands in the layout; a later one of the same process
+replaces it, and no controller generation is taken twice. An owner's Check wants
+the stored scope and one of the program's surfaces focused. `owner_focus`, at every
+focus change, sends FocusLost only when the focus leaves the last of its tiles; the
+sweep retires an owner without a tile; a seat change, a full journal or the end of
+the stream drops every owner, for its registration is also its published context.
+The number (bit 63 set) says the kind before any table is looked at.
 
 ## October 1 startup recheck
 

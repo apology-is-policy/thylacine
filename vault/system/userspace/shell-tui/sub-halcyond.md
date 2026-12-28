@@ -594,6 +594,14 @@ must serialize all HIA operations with one sequence and retain borrowed storage
 through cancellation. This core neither opens descriptors nor performs kernel
 checks. Each clipboard admission still uses the existing compositor CHECK.
 
+A program with a tile of its own comes in by `own/interaction` (`paneroute::Door`:
+a pane's route or `Own`, pinned to the connection by its first open). `prepare_own`
+emits BindOwner in Publish's place, with no host binding before it and nothing to
+unbind after. Its entry's route key is leaf 0 with the binding for incarnation, and
+the binding is made from the controller generation, so neither returns. A process is
+registered so once at a time; whether it has a tile is the compositor's to say, at
+BindOwner and at each CHECK. No pane's end touches it: Retired does.
+
 Mode records contain a 64-byte inline UTF-8 label, readonly bit, mode and strictly
 increasing sequence. Invalid reports preserve prior state. Presentation selects
 an exact focused route; unknown/pending owners return no report. Retirement
@@ -1776,7 +1784,8 @@ each raster to the tile it came from. `paneplace.rs` (the syscall shell) +
 - **The namespace is dynamic** (`paneroute::walk_child`): the root's children are
   the live token dirs `<hex>` (validated against the routes map, fail-closed
   `E_NOENT` on an unknown/dead token -- `parse_hex32` accepts ONLY the canonical
-  32 lowercase-hex spelling, so a token has no alias), each holding a `place`
+  32 lowercase-hex spelling, so a token has no alias) and, where the interaction
+  service is built, `own` with its one file `interaction`; each token dir holds a `place`
   written with a picture and read for the limit. HPL2 adds a placement ID to the raster header; the routing token stays
   outside the payload and is checked at the walk.
 - **One authority axis; the token routes.** The PEER-PRINCIPAL gate at accept
@@ -1827,7 +1836,8 @@ each raster to the tile it came from. `paneplace.rs` (the syscall shell) +
   deployment) -- the `/srv/halcyon-<user>` listener + `routes: BTreeMap<u128,u32>`
   (token -> live leaf) + `principal` (the accept gate) + `user` (the addresses it
   hands panes) + `limits`; `MAX_CONNS` = 2. A fid's node is
-  `paneroute::Node` (`Root` | `Dir(token)` | `Place(token)`); completions are
+  `paneroute::Node` (`Root` | `Dir(token)` | `Place(token)` | `Interaction(token)` | `Own` |
+  `OwnInteraction`); completions are
   `PaneCompletedImage { leaf, w, h, argb }`. `paneroute` (PURE): `hex32` /
   `parse_hex32` (the canonical 32-lowercase-hex token codec) + `walk_child` (the
   fail-closed namespace walk) + `Quiet`, the counter that lets a repeatable

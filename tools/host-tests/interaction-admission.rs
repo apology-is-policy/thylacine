@@ -163,8 +163,15 @@ struct Layout {
     leaf: u32,
     node: Node,
     focused: Option<usize>,
+    /// The surfaces with a leaf besides surface 0, which has `leaf`.
+    tiles: Vec<usize>,
 }
 impl Layout {
+    fn hosted_leaves(&self) -> Vec<(usize, usize)> {
+        let own = matches!(self.node.kind, pane::Kind::Leaf { surface: Some(_) });
+        let all = own.then_some(0).into_iter().chain(self.tiles.iter().copied());
+        all.enumerate().collect()
+    }
     fn slot_of_id(&self, n: u32) -> Option<usize> {
         (n == self.leaf).then_some(0)
     }
@@ -175,8 +182,10 @@ impl Layout {
         self.focused
     }
 }
+#[derive(Clone, Copy)]
 struct Surface {
     owner_conn: u64,
+    owner_peer: u64,
     gen: u32,
 }
 struct Gpu {
@@ -192,9 +201,12 @@ struct Comp {
     layout: Layout,
     gpu: Gpu,
     surface: Surface,
+    /// Surfaces 1 and up, as other processes made them.
+    others: Vec<Option<Surface>>,
     declared: u64,
     interaction_seat: Option<u64>,
     interactions: [Option<interaction::Binding>; 2],
+    owners: [Option<interaction::Owner>; 2],
     ordered: [Option<interaction::Feed>; 2],
     next_ordered: u64,
 }
@@ -203,7 +215,10 @@ impl Comp {
         c == self.declared
     }
     fn surf(&self, n: usize) -> Option<&Surface> {
-        (n == 0).then_some(&self.surface)
+        match n.checked_sub(1) {
+            None => Some(&self.surface),
+            Some(i) => self.others.get(i)?.as_ref(),
+        }
     }
 }
 struct Fid {
@@ -238,15 +253,19 @@ fn setup() -> (Comp, Request) {
                     kind: pane::Kind::Leaf { surface: Some(0) },
                 },
                 focused: Some(0),
+                tiles: vec![],
             },
             gpu: Gpu { seat: 1, phase: 0 },
             surface: Surface {
                 owner_conn: 3,
+                owner_peer: 77,
                 gen: 1,
             },
+            others: vec![],
             declared: 3,
             interaction_seat: None,
             interactions: [None, None],
+            owners: [None, None],
             ordered: [None,None],
             next_ordered: 1,
         },
@@ -474,6 +493,163 @@ fn reusable_fid_exact_replay_and_decode_gate() {
     assert!(conn.interaction_control(&mut c, 0, &newer.encode()).is_err());
     assert!(conn.interaction_control(&mut c, 0, &r.encode()).is_err());
     conn.interaction_control(&mut c, 0, &Request {request:newer.request+1,..r}.encode()).unwrap();
+}
+
+/// Process 40 has tiles 1 and 2, process 50 tile 3, and surface 4 of process 60 has
+/// none. The focus is on tile 1.
+fn owners() -> (Comp, Request) {
+    let (mut c, _) = setup();
+    c.others = [40, 40, 50, 60]
+        .map(|peer| Some(Surface { owner_conn: 100 + peer, owner_peer: peer, gen: 1 }))
+        .to_vec();
+    c.layout.tiles = vec![1, 2, 3];
+    c.layout.focused = Some(1);
+    (c, by_owner(1, 40))
+}
+fn by_owner(controller: u64, subject: u64) -> Request {
+    Request {
+        op: Op::BindOwner,
+        request: controller,
+        leaf: 0,
+        binder_pid: 0,
+        binding: interaction_control::owner_binding(controller).unwrap(),
+        foreground: 0,
+        subject,
+        controller,
+        context: 8,
+        epoch: 9,
+    }
+}
+fn focus(c: &mut Comp, n: Option<usize>) {
+    c.layout.focused = n;
+    c.layout.epoch += 1;
+    c.owner_focus();
+}
+#[test]
+fn an_owner_binds_only_with_a_tile_it_made_itself() {
+    let (mut c, r) = owners();
+    assert_eq!(c.interaction_request(4, r), Err(1), "not the declared session");
+    assert_eq!(c.interaction_request(3, by_owner(1, 60)), Err(2), "a surface without a tile");
+    assert_eq!(c.interaction_request(3, by_owner(1, 99)), Err(2), "a process without a surface");
+    assert_eq!(c.interaction_request(3, by_owner(1, 77)), Err(2), "the session's own tiles are terminals");
+    let q = c.interaction_request(3, r).unwrap();
+    assert_eq!((q.op, q.request, q.focus, q.seat, q.foreground), (Op::BindOwner, 1, 1, 1, 0));
+    assert!(check(&mut c, r));
+    K.with(|k| assert_eq!((k.borrow().checks, k.borrow().unbinds), (0, 0), "no terminal has a part in it"));
+}
+#[test]
+fn an_owner_is_admitted_on_any_of_its_tiles_and_on_no_other() {
+    let (mut c, r) = owners();
+    c.interaction_request(3, r).unwrap();
+    c.interaction_request(3, by_owner(2, 50)).unwrap();
+    for (at, first, second) in [(Some(1), true, false), (Some(2), true, false), (Some(3), false, true),
+        (Some(0), false, false), (Some(4), false, false), (None, false, false)] {
+        focus(&mut c, at);
+        assert_eq!((check(&mut c, r), check(&mut c, by_owner(2, 50))), (first, second), "{at:?}");
+    }
+    focus(&mut c, Some(1));
+    for wrong in [
+        Request { subject: 50, ..r },
+        Request { context: 7, ..r },
+        Request { epoch: 8, ..r },
+        by_owner(3, 40),
+    ] {
+        assert!(!check(&mut c, wrong), "{wrong:?}");
+    }
+    c.declared = 4;
+    assert!(!check(&mut c, r));
+}
+#[test]
+fn a_later_registration_replaces_an_owner_s_and_an_earlier_one_is_refused() {
+    use interaction_events::Body;
+    let (mut c, _) = owners();
+    c.ordered_install(3).unwrap();
+    c.ordered_pop(3).unwrap();
+    let r = by_owner(5, 40);
+    c.interaction_request(3, r).unwrap();
+    for old in [5, 4] {
+        assert_eq!(c.interaction_request(3, by_owner(old, 40)), Err(22));
+        assert_eq!(c.interaction_request(3, by_owner(old, 50)), Err(22));
+    }
+    assert!(check(&mut c, r), "a refusal takes nothing away");
+    let next = by_owner(6, 40);
+    c.interaction_request(3, next).unwrap();
+    assert_eq!(c.ordered_pop(3).unwrap().unwrap().body, Body::Retired { leaf: 0, binding: r.binding });
+    assert!(!check(&mut c, r) && check(&mut c, next));
+    // Two slots: the replacement took its own, so there is one for another process.
+    c.interaction_request(3, by_owner(7, 50)).unwrap();
+    c.layout.tiles.push(4);
+    assert_eq!(c.interaction_request(3, by_owner(8, 60)), Err(12));
+    assert!(check(&mut c, next));
+}
+#[test]
+fn an_owner_ends_with_its_last_tile_and_with_its_session() {
+    use interaction_events::Body;
+    let (mut c, r) = owners();
+    c.ordered_install(3).unwrap();
+    c.ordered_pop(3).unwrap();
+    c.interaction_request(3, r).unwrap();
+    c.others[0] = None;
+    c.layout.tiles = vec![2, 3];
+    c.interaction_sweep();
+    assert_eq!(c.ordered_pop(3), Ok(None), "it has another tile");
+    // The slot of its other surface now holds another process's.
+    c.others[1] = c.others[2];
+    c.interaction_sweep();
+    assert_eq!(c.ordered_pop(3).unwrap().unwrap().body, Body::Retired { leaf: 0, binding: r.binding });
+    assert!(c.owners.iter().all(Option::is_none));
+    let (mut c, r) = owners();
+    c.interaction_request(3, r).unwrap();
+    c.declared = 4;
+    c.interaction_sweep();
+    c.declared = 3;
+    assert!(!check(&mut c, r));
+}
+#[test]
+fn an_owner_loses_the_focus_when_the_last_of_its_tiles_does() {
+    use interaction_events::Body;
+    let (mut c, r) = owners();
+    c.ordered_install(3).unwrap();
+    c.ordered_pop(3).unwrap();
+    c.interaction_request(3, r).unwrap();
+    focus(&mut c, Some(2));
+    focus(&mut c, Some(2));
+    assert_eq!(c.ordered_pop(3), Ok(None), "from one of its tiles to another");
+    let lost = |epoch| Body::FocusLost { leaf: 0, binding: r.binding, epoch };
+    focus(&mut c, Some(3));
+    let away = c.layout.epoch;
+    focus(&mut c, None);
+    assert_eq!(c.ordered_pop(3).unwrap().unwrap().body, lost(away));
+    assert_eq!(c.ordered_pop(3), Ok(None), "once");
+    // Its tile closes under it: the surface is gone before the focus is looked at.
+    focus(&mut c, Some(1));
+    c.others[0] = None;
+    focus(&mut c, Some(0));
+    assert_eq!(c.ordered_pop(3).unwrap().unwrap().body, lost(c.layout.epoch));
+}
+#[test]
+fn an_owner_does_not_outlive_the_seat_or_its_stream() {
+    use interaction_events::Body;
+    let (mut c, r) = owners();
+    c.ordered_install(3).unwrap();
+    c.ordered_pop(3).unwrap();
+    c.interaction_request(3, r).unwrap();
+    c.gpu.seat += 1;
+    assert!(!check(&mut c, r));
+    assert_eq!(c.ordered_pop(3).unwrap().unwrap().body, Body::Reset);
+    c.interaction_request(3, by_owner(2, 40)).unwrap();
+    for _ in 0..65 {
+        focus(&mut c, None);
+        focus(&mut c, Some(1));
+    }
+    assert_eq!(c.ordered_pop(3), Err(E_IO), "a full journal");
+    assert!(!check(&mut c, by_owner(2, 40)));
+    c.ordered_remove(3);
+    c.ordered_install(3).unwrap();
+    let last = by_owner(3, 40);
+    c.interaction_request(3, last).unwrap();
+    c.ordered_remove(3);
+    assert!(!check(&mut c, last));
 }
 
 #[test]

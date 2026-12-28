@@ -17,7 +17,7 @@ abis: [abi-loom-service]
 design:
   - "docs/ASYNC-SERVICE-LIFECYCLE.md \"AS-4 adoption design (November 3)\""
 created: 2026-11-03
-updated: 2026-11-03
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -35,6 +35,9 @@ private connection whatever the server is doing.
 
 - `parse_locator` accepts `/srv/<service>/<token>/interaction` and nothing else. The
   locator is not authority.
+- `Locator::own` is for a program that draws its own tile: the service of the locator
+  it inherited from its terminal, and `own` for the token. The session answers Denied
+  while the process has no tile, and the client then tries again on its schedule.
 - `Host::new(kernel, registry_fd, locator)` makes the ring and the target. Without the
   private ring it answers -EOPNOTSUPP, and the host carries on with its local registers
   and tries no other path.

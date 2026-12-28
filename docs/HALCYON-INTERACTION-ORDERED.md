@@ -49,6 +49,11 @@ and five u64 payload words at 40,48,56,64,72. Unused fields must be zero.
 | Reset = 5 | all zero | all zero |
 | Decision = 6 | original request / leaf / binding | HIA op, errno (0 for success), focus, seat, foreground |
 
+A program with a tile of its own has a binding with bit 63 set and no leaf:
+its records carry leaf 0, and a Decision's foreground is 0. It has FocusLost,
+Retired and Decision records and never a Terminal one. FocusLost is sent when the
+focus leaves the last of its tiles, not when it goes from one of them to another.
+
 A successful Decision may have seat generation zero: that is the initial normal
 seat before any secure-attention episode. Seat membership is an explicit option,
 not a nonzero test. A failed Decision has zero focus/seat/foreground. Receipt validation remains in

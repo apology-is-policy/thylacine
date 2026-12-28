@@ -50,7 +50,7 @@ use halcyond::controllers::Peer;
 use halcyond::servicepool::{Pool, Connection, CONNECTION_SLOTS};
 use libhalcyon::interaction_wire::Failure;
 use halcyond::inlineaccum::{AccumStep, ImageLimits, PlaceAccum};
-use halcyond::paneroute::{self, Node, Quiet, Route, Routes};
+use halcyond::paneroute::{self, Door, Node, Quiet, Route, Routes};
 use libthyla_rs::ninep as p9;
 use libthyla_rs::{
     t_close, t_getuid, t_open, t_srv_accept, t_srv_peer, t_walk_create, TPollFd, TSrvPeerInfo,
@@ -96,6 +96,9 @@ fn qid_of(node: Node) -> p9::Qid {
         Node::Dir(t) => (p9::P9_QTDIR, fold(t) | 1),
         Node::Place(t) => (p9::P9_QTFILE, fold(t) | 2),
         Node::Interaction(t) => (p9::P9_QTFILE, fold(t) | 3),
+        // The class the root has, where no token's qid falls.
+        Node::Own => (p9::P9_QTDIR, 4),
+        Node::OwnInteraction => (p9::P9_QTFILE, 8),
     };
     p9::Qid {
         kind,
@@ -110,13 +113,13 @@ fn mode_of(node: Node) -> u32 {
         // passes; `place` is world-readable and -writable so the pane's `view`
         // may read its limit and write a raster. The gate is the peer principal
         // at accept; the token routes.
-        Node::Root | Node::Dir(_) => S_IFDIR | 0o555,
-        Node::Place(_) | Node::Interaction(_) => S_IFREG | 0o666,
+        Node::Root | Node::Dir(_) | Node::Own => S_IFDIR | 0o555,
+        Node::Place(_) | Node::Interaction(_) | Node::OwnInteraction => S_IFREG | 0o666,
     }
 }
 
 fn is_dir(node: Node) -> bool {
-    matches!(node, Node::Root | Node::Dir(_))
+    matches!(node, Node::Root | Node::Dir(_) | Node::Own)
 }
 
 /// A raster fully received on a pane's place channel, TAGGED with the tile leaf
@@ -348,7 +351,7 @@ impl crate::session_seat::Applications for Applications<'_> {
         for i in (0..self.conns.len()).rev() {
             let c = &self.conns[i];
             let invalid = c.protocol.application.as_ref().is_some_and(|a|
-                !a.valid(owner) || a.route().is_some_and(|r| !self.routes.current(r)));
+                !a.valid(owner) || a.door().is_some_and(|d| !self.routes.door_current(d)));
             if invalid { self.remove(i, owner)?; }
         }
         Ok(())
@@ -368,7 +371,11 @@ impl crate::session_seat::Applications for Applications<'_> {
         let app = c.protocol.application.as_mut().ok_or(Error::Io)?;
         if app.decision(owner, q, fresh, result, now).is_err() { self.remove(i, owner)?; return Ok(true); }
         if !c.charged && app.scope().is_some() {
-            let leaf = app.route().ok_or(Error::Io)?.incarnation;
+            // One control connection a pane, and one a program with its own tile.
+            let leaf = match app.door().ok_or(Error::Io)? {
+                Door::Pane(route) => route.incarnation,
+                Door::Own => q.binding,
+            };
             if self.pool.promote_control(c.id, leaf, libthyla_rs::time::monotonic_ns()).is_err() {
                 self.remove(i, owner)?;
             } else { c.charged = true; }
@@ -521,7 +528,7 @@ impl Protocol {
                 _ => return None,
             }.ok()?;
             let f = self.fids[self.fid_find(numeric)?]?;
-            if !matches!(f.node, Node::Interaction(_)) { return None; }
+            if !f.node.is_interaction() { return None; }
         } else if self.application.is_none() { return None; }
         let Some(ctx) = context else { return Some(Disp::Fatal); };
         let mut cancel = None;
@@ -543,7 +550,7 @@ impl Protocol {
             }?;
             let i = self.fid_find(numeric).ok_or(())?;
             let f = self.fids[i].unwrap();
-            if !matches!(f.node, Node::Interaction(_)) { return Err(()); }
+            if !f.node.is_interaction() { return Err(()); }
             if hdr.mtype == p9::P9_TCLUNK {
                 if f.app_id != 0 { self.application.as_mut().ok_or(())?.clunk(f.app_id, ctx.owner).map_err(|_| ())?; }
                 if let Some(p) = self.pending.filter(|p| p.fid == f.app_id) {
@@ -558,7 +565,11 @@ impl Protocol {
                 let a = p9::parse_tlopen(frame)?;
                 if a.flags != 2 { return self.err(tag, p9::E_INVAL); }
                 let id = self.next_fid; self.next_fid = id.checked_add(1).ok_or(())?;
-                if let Err(e) = self.application.as_mut().ok_or(())?.open(id, f.route.ok_or(())?) { return self.err(tag, e as u32); }
+                let door = match f.node {
+                    Node::OwnInteraction => Door::Own,
+                    _ => Door::Pane(f.route.ok_or(())?),
+                };
+                if let Err(e) = self.application.as_mut().ok_or(())?.open(id, door) { return self.err(tag, e as u32); }
                 self.class = Class::Control;
                 self.fids[i] = Some(Fid { opened: true, app_id: id, ..f });
                 return p9::build_rlopen(&mut self.out_buf, tag, &qid_of(f.node), 0);
@@ -692,7 +703,7 @@ impl Protocol {
         for k in 0..(a.nwname as usize).min(p9::P9_MAX_WALK) {
             match routes.walk(cur, pin, a.names[k]) {
                 Some((p, route)) => {
-                    if matches!(p, Node::Interaction(_)) && self.application.is_none() { break; }
+                    if (p.is_interaction() || p == Node::Own) && self.application.is_none() { break; }
                     cur = p;
                     pin = route;
                     qids[n] = qid_of(p);

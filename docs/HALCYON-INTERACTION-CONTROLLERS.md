@@ -4,8 +4,8 @@ Implementation detail of the approved HI-1 ownership contract; no new wire,
 kernel authority or admission point. The service executor owns a fixed table of
 32 terminal controller entries. A pane token locates an already authenticated
 host route and is never a credential. Each route includes its local incarnation,
-leaf, binding and foreground epoch. Direct graphical ownership is a later adapter
-to the existing surface contract, not a terminal-route shortcut.
+leaf, binding and foreground epoch. A program with a tile of its own has no such
+route: see "Owners" below.
 
 Preparation requires a live kernel peer snapshot (connection incarnation,
 process stripes and principal), the session principal, an authenticated host route,
@@ -51,6 +51,19 @@ Public dispatch remains disabled until authenticated route/context delivery,
 ordered focus and terminal retirement, request serialization, pending/partial
 reply cancellation, clients and the complete activation ledger are connected
 and exercised together.
+
+## Owners
+
+A program with a tile of its own registers through `own/interaction` and one
+BindOwner request; no Bind comes before it and no Unbind follows. Its entry
+stands in the same table under the same rules: a pending publication, an exact
+receipt, a fresh peer. Its route key is leaf 0 with the binding as incarnation,
+which no pane's can equal, and its binding is derived from the controller
+generation, so neither is ever used twice. A second registration of the same
+process is Busy while the first lives, whatever connection it comes on.
+No route table or host table has a part in it: Tapestry decides whether the
+process has a tile, at BindOwner and again at every CHECK, and tells of the end
+with Retired.
 
 ## Shared execution owner
 

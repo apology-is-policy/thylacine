@@ -2,7 +2,7 @@
 """Test the actual compositor admission body with controlled boundary adapters.
 
 Also compile the actual connection-ID method and surface-incarnation advance,
-and require named assertion failures for six deliberate admission mutations.
+and require named assertion failures for deliberate admission mutations.
 No syscall/runtime or graphical success is inferred from this host fixture.
 """
 from pathlib import Path
@@ -59,12 +59,25 @@ for name,old,new,selected in [
  ('seat','if self.interaction_seat != Some(seat) {','if false {','seat_generation_change_between_loop_and_request_revokes_context'),
  ('surface','!= Some((b.surface, b.generation))','!= Some((b.surface, self.surface.gen))','surface_reuse_retires_watch_and_binding'),
  ('context','c.subject == r.subject && c.epoch < r.epoch','c.subject == r.subject','publish_generation_and_context_replay_refused'),
+ ('owner-session','if conn == 0 || !self.session_declared(conn) {\n            return Err','if false {\n            return Err','an_owner_binds_only_with_a_tile_it_made_itself'),
+ ('owner-tile','if !self.owner_has_tile(conn, r.subject) {','if false {','an_owner_binds_only_with_a_tile_it_made_itself'),
+ ('owner-terminal',' && s.owner_conn != conn','','an_owner_binds_only_with_a_tile_it_made_itself'),
+ ('owner-focus','if same != r || !focused {','if same != r {','an_owner_is_admitted_on_any_of_its_tiles_and_on_no_other'),
+ ('owner-scope','if same != r || !focused {','if !focused {','an_owner_is_admitted_on_any_of_its_tiles_and_on_no_other'),
+ ('owner-generation','o.bound.controller >= r.controller','o.bound.controller > r.controller','a_later_registration_replaces_an_owner_s_and_an_earlier_one_is_refused'),
+ ('owner-second','held(o) && o.bound.subject == r.subject','false','a_later_registration_replaces_an_owner_s_and_an_earlier_one_is_refused'),
+ ('owner-forever','|| !self.owner_has_tile(o.conn, o.bound.subject)','','an_owner_ends_with_its_last_tile_and_with_its_session'),
+ ('owner-orphan','!self.session_declared(o.conn) || ','','an_owner_ends_with_its_last_tile_and_with_its_session'),
+ ('owner-each-tile','if had && !has {','if had {','an_owner_loses_the_focus_when_the_last_of_its_tiles_does'),
+ ('owner-stale-focus','.unwrap().focused = has;','.unwrap().focused |= has;','an_owner_loses_the_focus_when_the_last_of_its_tiles_does'),
+ ('owner-seat','self.owners.fill_with(|| None);','','an_owner_does_not_outlive_the_seat_or_its_stream'),
+ ('owner-stream','if o.as_ref().is_some_and(|o| o.conn == conn) {\n                *o','if false {\n                *o','an_owner_does_not_outlive_the_seat_or_its_stream'),
 ]:
-    assert old in source, name
+    assert source.count(old) == 1, (name, source.count(old))
     mutated = out/(name+'-body.rs'); mutated.write_text(source.replace(old,new,1))
     run(name, fixture.replace(str(ROOT/'usr/tapestryd/src/interaction.rs'),str(mutated)),selected,True)
 (out/'results.json').write_text(json.dumps(results,indent=2)+'\n')
-print('PASS: admission and identity tests; six named counterexamples. Evidence:',
+print('PASS: admission and identity tests;', sum(r['intended_failure'] for r in results), 'named counterexamples. Evidence:',
       out if args.out else 'discarded (--out DIR keeps it)')
 if not args.out:
     shutil.rmtree(out, ignore_errors=True)   # a failure asserts above and leaves it

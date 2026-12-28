@@ -68,6 +68,21 @@ cases = [
      'control_publication_and_clipboard_share_one_sequence_and_slot'),
     ('seat-revival', 'interaction', 'if f.usable { result } else { Err(Failure::Gone) }',
      'result', 'seat_round_trip_cannot_revive_pending_host_control'),
+    ('second-registration', 'controllers',
+     '|| (e.terminal.route.leaf == 0 && e.peer.stripes == p.stripes)', '',
+     'controllers::tests::an_owner_is_registered_once_and_beside_the_terminals'),
+    ('owner-any-peer', 'controllers',
+     '|| (e.terminal.route.leaf == 0 && e.peer.stripes == p.stripes)',
+     '|| e.terminal.route.leaf == 0',
+     'controllers::tests::an_owner_is_registered_once_and_beside_the_terminals'),
+    ('owner-receipt-kind', 'controllers', 'if r.op == request.op\n', 'if true\n',
+     'controllers::tests::an_owner_s_registration_asks_what_a_terminal_s_does'),
+    ('owner-shared-key', 'controllers', 'incarnation: binding,',
+     'incarnation: { let _ = binding; 1 },',
+     'controllers::tests::an_owner_is_registered_once_and_beside_the_terminals'),
+    ('own-in-a-pane', 'paneroute', "Node::Root if name == OWN => Some(Node::Own),",
+     "Node::Root | Node::Dir(_) if name == OWN => Some(Node::Own),",
+     'paneroute::tests::own_is_beside_the_tokens_and_pins_no_pane'),
     ('late-host-retirement', 'interaction', 'self.route_gone(route);', '',
      'host_unbind_retires_locally_even_when_transport_refuses'),
 ]
@@ -90,7 +105,7 @@ with tempfile.TemporaryDirectory(prefix='thylacine-interaction-owner-') as tmp:
                                capture_output=True, text=True)
         assert build.returncode == 0, build.stdout + build.stderr
         args = [str(exe)]
-        if test: args += ['interaction::tests::' + test, '--exact']
+        if test: args += [test if '::' in test else 'interaction::tests::' + test, '--exact']
         result = subprocess.run(args, capture_output=True, text=True)
         evidence = result.stdout + result.stderr
         if test:

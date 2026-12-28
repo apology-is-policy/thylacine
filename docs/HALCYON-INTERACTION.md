@@ -78,6 +78,12 @@ is insufficient proof of controller identity. Background processes, stale PIDs,
 and arbitrary escape sequences in command output cannot register a controller.
 
 Direct graphical clients bind through their existing Tapestry surface ownership.
+The controller is the process, not one tile: every surface a process made is its
+own, so a program with several windows is one controller, and it has the keyboard
+while any of its tiles has the focus. Its registration ends when none of its
+surfaces is in the layout any more. A child process owns none of its parent's
+surfaces and cannot register through them (approved December 28; section 7 has
+the path, HALCYON-INTERACTION-ABI.md the encoding).
 Terminal clients bind through the terminal host's authenticated foreground-job
 record. This record must be an explicit integration with the actual PTY/job
 owner; do not infer it from an executable name, tag text or the latest writer.
@@ -251,6 +257,16 @@ bidirectional transaction file reached by a DIRECT connection to the existing
 /srv listener, using the same ninep codec. Do not grant clipboard access by
 mounting one renderer-owned connection for all applications: peer identity would
 then name the mounting process rather than the requesting application.
+
+A program that draws its own tile reaches the same transaction file as
+/own/interaction (approved December 28). It has no token to be told: it inherits
+HALCYON_INTERACTION from the terminal it was started in, whose token names that
+terminal's pane, and Tapestry does not tell a client where its tile was placed.
+So it keeps the service from the locator and takes `own` for the token, a name no
+token can have (a token is 32 hexadecimal digits). Nothing in the path says who
+asks. The service samples the connection's peer from the kernel, and Tapestry
+admits that process only while it owns a tile in this session's layout.
+A connection is for one of the two, a pane or `own`, from its first open on.
 
 The HALCYON_INTERACTION environment value is a locator, not authority. A pane
 route token and kernel principal check remain necessary, but the controller

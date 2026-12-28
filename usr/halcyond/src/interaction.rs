@@ -165,6 +165,21 @@ impl Interaction {
         let r = self.controllers.prepare(terminal, peer, id)?;
         Ok(self.start(r, Some(terminal.route), Kind::Publish, now))
     }
+    /// A program with a tile of its own. No table here knows it: the compositor looks
+    /// for a tile of the peer's, now and at each check.
+    pub fn publish_own(
+        &mut self,
+        peer: Peer,
+        context: u64,
+        epoch: u64,
+        now: u64,
+    ) -> Result<Request, Failure> {
+        self.idle()?;
+        now.checked_add(ADMISSION_MS).ok_or(Failure::Invalid)?;
+        let id = self.broker.control_id()?;
+        let r = self.controllers.prepare_own(context, epoch, peer, id)?;
+        Ok(self.start(r, Some(RouteKey::own(r.binding)), Kind::Publish, now))
+    }
     pub fn begin(
         &mut self,
         peer: Peer,
@@ -751,6 +766,59 @@ mod tests {
             ),
             Some(Completion::Published { result: Ok(_), .. })
         ));
+    }
+    fn register_own(i: &mut Interaction) -> (Request, Scope) {
+        let q = i.publish_own(peer(), 6, 7, 0).unwrap();
+        match finish(i, q, 10).unwrap() {
+            Completion::Published { result: Ok(s), .. } => (q, s),
+            other => panic!("{other:?}"),
+        }
+    }
+    #[test]
+    fn an_owner_copies_pastes_and_loses_its_work_with_the_focus() {
+        use libhalcyon::interaction_events::Body;
+        let mut i = owner();
+        let (bound, s) = register_own(&mut i);
+        copy(&mut i, s, b"from a tile");
+        i.report(peer(), s, 1, Mode::Insert, false, "address").unwrap();
+        let q = i.get(peer(), s, target(), 0).unwrap();
+        assert_eq!((q.op, q.leaf, q.binding, q.foreground), (Op::Check, 0, bound.binding, 0));
+        let lost = |binding, epoch| Body::FocusLost { leaf: 0, binding, epoch };
+        assert_eq!(i.observe(lost(bound.binding + 1, 9)), Ok(None));
+        i.observe(lost(bound.binding, 11)).unwrap();
+        let Some(Completion::Clipboard(done)) = finish(&mut i, q, 10) else { panic!() };
+        let Ok(Outcome::Clipboard(snapshot)) = done.result else { panic!("admitted before the loss") };
+        assert_eq!(i.read(peer(), s, snapshot.transfer, 0, 100, 0), Ok(&b"from a tile"[..]));
+        i.cancel_transfer(peer(), s, snapshot.transfer).unwrap();
+        let q = i.get(peer(), s, target(), 0).unwrap();
+        i.observe(lost(bound.binding, 13)).unwrap();
+        let Some(Completion::Clipboard(done)) = finish(&mut i, q, 14) else { panic!() };
+        assert_eq!(done.result, Err(Failure::Gone));
+        assert!(i.registered(peer(), s), "the registration stays");
+    }
+    #[test]
+    fn an_owner_s_end_takes_its_own_registration_and_no_later_one() {
+        use libhalcyon::interaction_events::Body;
+        let mut i = owner();
+        let t = register(&mut i);
+        let (bound, s) = register_own(&mut i);
+        let retired = |binding| Body::Retired { leaf: 0, binding };
+        i.observe(retired(bound.binding)).unwrap();
+        assert!(!i.registered(peer(), s) && i.registered(peer(), t));
+        let (next, s) = register_own(&mut i);
+        assert!(next.binding > bound.binding);
+        i.observe(retired(bound.binding)).unwrap();
+        assert!(i.registered(peer(), s), "told of the one before");
+        i.observe(retired(next.binding)).unwrap();
+        // Its last tile closes before the decision is read.
+        let q = i.publish_own(peer(), 6, 7, 0).unwrap();
+        i.observe(retired(q.binding)).unwrap();
+        assert!(matches!(finish(&mut i, q, 10),
+            Some(Completion::Published { result: Err(Failure::Gone), .. })));
+        let (_, s) = register_own(&mut i);
+        i.seat(None);
+        i.seat(Some(2));
+        assert!(!i.registered(peer(), s));
     }
     fn control_request(i: &mut Interaction, publish: bool, now: u64) -> Request {
         if publish {

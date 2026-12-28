@@ -1,5 +1,5 @@
 //! Ordered compositor ownership changes and decisions; never drawing events.
-use crate::interaction_control::{Op, Reply, Request};
+use crate::interaction_control::{Op, Reply, Request, OWNER};
 
 pub const RECORD_BYTES: usize = 80;
 pub const CAPACITY: usize = 64;
@@ -109,12 +109,19 @@ impl Record {
             word(b, 64),
             word(b, 72),
         ];
-        let route = leaf != 0 && binding != 0 && binding <= i64::MAX as u64;
+        let route = leaf != 0 && binding != 0 && binding & OWNER == 0;
+        // A program with a tile of its own: no leaf, and nothing of a terminal's.
+        let owner = leaf == 0 && binding & OWNER != 0 && binding != OWNER;
         let body = match b[6] {
             1 if request == 0 && leaf == 0 && binding == 0 && w[0] != 0 && w[1..] == [0; 4] => {
                 Body::Ready(w[0])
             }
-            2 if request == 0 && route && w[0] != 0 && w[0] != u64::MAX && w[1..] == [0; 4] => {
+            2 if request == 0
+                && (route || owner)
+                && w[0] != 0
+                && w[0] != u64::MAX
+                && w[1..] == [0; 4] =>
+            {
                 Body::FocusLost {
                     leaf,
                     binding,
@@ -127,18 +134,21 @@ impl Record {
                 foreground: w[0],
                 subject: w[1],
             },
-            4 if request == 0 && route && w == [0; 5] => Body::Retired { leaf, binding },
+            4 if request == 0 && (route || owner) && w == [0; 5] => Body::Retired { leaf, binding },
             5 if request == 0 && leaf == 0 && binding == 0 && w == [0; 5] => Body::Reset,
-            6 if request != 0 && route => {
-                let op = match w[0] {
-                    1 => Op::Bind,
-                    2 => Op::Publish,
-                    3 => Op::Check,
-                    4 => Op::Unbind,
-                    _ => return None,
+            6 if request != 0 && (route || owner) => {
+                let op = Op::of(w[0])?;
+                let its_own = match op {
+                    Op::Check => true,
+                    Op::BindOwner => owner,
+                    _ => route,
                 };
+                if !its_own {
+                    return None;
+                }
                 let result = if w[1] == 0 {
-                    if w[2] == 0 || w[2] == u64::MAX || (op == Op::Unbind) != (w[4] == 0) {
+                    let without = owner || op == Op::Unbind;
+                    if w[2] == 0 || w[2] == u64::MAX || without != (w[4] == 0) {
                         return None;
                     }
                     Ok(Reply {
@@ -384,6 +394,70 @@ mod tests {
             let mut b = r.encode();
             b[28] = 1;
             assert_eq!(Record::decode(&b), None);
+        }
+    }
+    #[test]
+    fn an_owner_has_no_leaf_no_terminal_record_and_no_foreground() {
+        let binding = crate::interaction_control::owner_binding(7).unwrap();
+        let taken = |body| {
+            let r = Record { sequence: 1, body };
+            Record::decode(&r.encode()) == Some(r)
+        };
+        let decided = |op, leaf, binding, foreground| Body::Decision {
+            leaf,
+            binding,
+            request: 5,
+            op,
+            result: Ok(Reply {
+                op,
+                request: 5,
+                focus: 6,
+                seat: 0,
+                foreground,
+            }),
+        };
+        let refused = |op, leaf, binding| Body::Decision {
+            leaf,
+            binding,
+            request: 5,
+            op,
+            result: Err(1),
+        };
+        assert!(taken(Body::FocusLost {
+            leaf: 0,
+            binding,
+            epoch: 4
+        }));
+        assert!(taken(Body::Retired { leaf: 0, binding }));
+        assert!(!taken(Body::Terminal {
+            leaf: 0,
+            binding,
+            foreground: 1,
+            subject: 6
+        }));
+        for (leaf, binding) in [(2, binding), (0, 3), (0, OWNER)] {
+            assert!(!taken(Body::FocusLost {
+                leaf,
+                binding,
+                epoch: 4
+            }));
+            assert!(!taken(Body::Retired { leaf, binding }));
+            assert!(!taken(decided(Op::BindOwner, leaf, binding, 0)));
+            assert!(!taken(refused(Op::BindOwner, leaf, binding)));
+        }
+        for op in [Op::Bind, Op::Publish, Op::Check, Op::Unbind, Op::BindOwner] {
+            let its_own = matches!(op, Op::Check | Op::BindOwner);
+            assert_eq!(taken(decided(op, 0, binding, 0)), its_own, "{op:?}");
+            assert_eq!(taken(refused(op, 0, binding)), its_own, "{op:?}");
+            assert!(
+                !taken(decided(op, 0, binding, 8)),
+                "{op:?}: an owner has no foreground"
+            );
+            assert_eq!(
+                taken(refused(op, 2, 3)),
+                op != Op::BindOwner,
+                "{op:?}: a terminal's"
+            );
         }
     }
     #[test]
