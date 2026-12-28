@@ -24,11 +24,12 @@ import struct
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-import dtb_host  # noqa: E402
 import fdt  # noqa: E402
+import hostc  # noqa: E402
 
-PROGRAM = dtb_host.ROOT / "tools/host-tests/board-tree.c"
-BOARDS = dtb_host.ROOT / "tools/host-tests/dtb"
+SRC = hostc.ROOT / "lib/dtb.c"
+PROGRAM = hostc.ROOT / "tools/host-tests/board-tree.c"
+BOARDS = hostc.ROOT / "tools/host-tests/dtb"
 TOP = (1 << 64) - 1
 KINDS = ["arm,pl011", "brcm,bcm2835-aux-uart", "arm,gic-400", "arm,cortex-a15-gic", "arm,gic-v3", "arm,gic-v3-its",
          "arm,pl031", "pci-host-ecam-generic", "virtio,mmio", "brcm,bcm2711-rng200", "brcm,bcm2711-emmc2",
@@ -625,7 +626,7 @@ FAULTS: dict[str, tuple[str, ...]] = {
 
 
 def main() -> int:
-    logs, mutants = dtb_host.arguments(__doc__)
+    logs, mutants = hostc.arguments(__doc__, "dtc")
     trees = logs / "trees"
     trees.mkdir()
     want: dict[str, tuple[str, list[str]]] = {}      # the whole output, and lines that must be in it
@@ -661,7 +662,7 @@ def main() -> int:
     def check(exe: pathlib.Path, work: pathlib.Path, say) -> int:
         work.mkdir()
         bad = 0
-        codes = dtb_host.answers(exe, KINDS, [f"{4 if n == 'MISPLACED' else 0} {trees / n}.dtb {work / n}.text" for n in want], work / "stderr")
+        codes = hostc.answers(exe, KINDS, [f"{4 if n == 'MISPLACED' else 0} {trees / n}.dtb {work / n}.text" for n in want], work / "stderr")
         for (name, (text, lines)), code in zip(want.items(), codes):
             why = f"the program ends with {code}" if code else ""
             if not why:
@@ -676,11 +677,11 @@ def main() -> int:
             say(f"{'FAIL' if why else 'ok  '} {name}{': ' + why if why else ''}")
         return bad
 
-    if check(dtb_host.build(PROGRAM, dtb_host.SRC, logs / "board-tree", *dtb_host.SANE), logs / "true", print):
+    if check(hostc.build(PROGRAM, SRC, logs / "board-tree", *hostc.SANE), logs / "true", print):
         print("FAIL")
         return 1
     if mutants:
-        if not dtb_host.dtc_agrees([trees / f"{n}.dtb" for n in sound]) or dtb_host.unseen(PROGRAM, FAULTS, logs, check):
+        if not fdt.dtc_agrees([trees / f"{n}.dtb" for n in sound]) or hostc.unseen(PROGRAM, SRC, FAULTS, logs, check):
             print("FAIL")
             return 1
     print(f"PASS: {len(want) - len(lies)} trees with {sum(tally.values())} random registers, {len(lies)} refused ones"

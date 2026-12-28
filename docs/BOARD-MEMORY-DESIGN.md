@@ -284,3 +284,29 @@ To be worked into sections 3, 4 and 6 with M1 and M4; each needs a test or a sta
     of the boot package has to state it.
 13. A firmware may have cut something out of its tree and left `FDT_NOP`s. The reader's offsets are taken
     from the token, not from where the search began (cured on main with the seeds, 2026-12-28).
+14. **A tuple that two windows touch is `BAD`**, also when one of them holds only a part of it; the root lies at
+    offset 0; the header's table ends before another block begins (Astra, 894). Every `/reserved-memory`
+    counts, not the first alone. Done in M1.
+15. `lib/dtb.c` is built with `-mstrict-align`: it runs with the MMU off, and clang joined the loads of two
+    cells. M4 asks the same of the other C that runs there (`kaslr.c`, `mmu.c`).
+
+## 12. M2 as decided before it is written (2026-12-28)
+
+- `mm/rammap.{h,c}`: one type of list, `struct ram_list { u32 n; struct ram_range r[RAM_RANGES_MAX]; }` with 32
+  places, sorted, disjoint, not touching; `struct ram_map { struct ram_list banks, held, nomap; paddr_t top; }`.
+  One insertion makes the union; it answers false when the list is full or the range wraps, and changes nothing
+  then. Banks are rounded inwards tuple by tuple, holds outwards.
+- **One number says how much of the RAM we use**: everything below `top`. The reach of the direct map (absolute),
+  the span of 16 GiB from the first bank and the sum of 8 GiB each lower it (`ram_limit`). RAM above stays in
+  `banks`, so that R3 refuses it to a hardware claim (condition 10).
+- One function finds the next run of banks below `top` less a list: with `held` it gives what is free, with
+  `nomap` what the direct map covers. The record that is handed back is the cursor, as in `dtb_next_reserved`.
+  On it stand the lowest free run of a size and an alignment below a bound, the counts, and "is this page mapped".
+- "Does this range touch a bank or a hold" and "does this range lie in one bank below `top`" are the two other
+  questions.
+- The file knows no tree. The step that fills it (in `mm/phys.c` or beside it, M3) adds firmware's reservations
+  first, then asks whether the image meets one, the tree or the initrd, then adds our own. The page of every
+  `cpu-release-addr` is held, of disabled CPUs too: they wait there. That needs one more question of the reader.
+- Host test `tools/test-ram-map.py` with `tools/host-tests/ram-map.c`: random tuples in quarters of a page over
+  some 96 pages, at a base of 0, 1 GiB and near the top, against one flag per page that is worked out from the
+  tuples alone; helpers in `tools/hostc.py`.

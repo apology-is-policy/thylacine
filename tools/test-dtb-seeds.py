@@ -20,10 +20,11 @@ import struct
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-import dtb_host  # noqa: E402
 import fdt  # noqa: E402
+import hostc  # noqa: E402
 
-PROGRAM = dtb_host.ROOT / "tools/host-tests/dtb-seeds.c"
+SRC = hostc.ROOT / "lib/dtb.c"
+PROGRAM = hostc.ROOT / "tools/host-tests/dtb-seeds.c"
 SECRET = "5e ed ca fe 5e ed f0 0d"
 CELLS = "0x5eedcafe 0x5eedf00d"
 
@@ -125,7 +126,7 @@ def check(exe: pathlib.Path, trees: pathlib.Path, whole_ones: list[str], work: p
     todo = [("wipe", trees / f"{n}.dtb", work / f"{n}.dtb") for n in whole_ones]
     todo += [("list", work / f"{n}.dtb", work / f"{n}.text") for n in whole_ones]
     todo += [("list", trees / f"{n}-plain.dtb", work / f"{n}-plain.text") for n in whole_ones]
-    codes = dtb_host.answers(exe, [], [f"{c} {a} {b}" for c, a, b in todo], work / "stderr")
+    codes = hostc.answers(exe, [], [f"{c} {a} {b}" for c, a, b in todo], work / "stderr")
     status = {(c, a): code for (c, a, _), code in zip(todo, codes)}
 
     def verdict(name: str, why: str) -> None:
@@ -145,7 +146,7 @@ def check(exe: pathlib.Path, trees: pathlib.Path, whole_ones: list[str], work: p
             why = "something other than a NOP was written, or outside the structure block"
         elif bytes.fromhex("5eed") in after[struct.unpack(">I", after[8:12])[0]:]:
             why = "bytes of a seed are left"
-        elif not dtb_host.same_tree(after, plain.read_bytes()):
+        elif not fdt.same_tree(after, plain.read_bytes()):
             why = "what is left is not the tree without its seeds"
         elif status["list", plain] or not listed:
             why = f"the reader ends with {status['list', plain]} on the plain tree"
@@ -156,18 +157,18 @@ def check(exe: pathlib.Path, trees: pathlib.Path, whole_ones: list[str], work: p
 
 
 def main() -> int:
-    logs, mutants = dtb_host.arguments(__doc__)
+    logs, mutants = hostc.arguments(__doc__, "dtc")
     trees = logs / "trees"
     whole = prepare(trees)
-    if check(dtb_host.build(PROGRAM, dtb_host.SRC, logs / "dtb-seeds", *dtb_host.SANE), trees, whole, logs / "true", print):
+    if check(hostc.build(PROGRAM, SRC, logs / "dtb-seeds", *hostc.SANE), trees, whole, logs / "true", print):
         print("FAIL")
         return 1
     if mutants:
         known = [n for n in whole if not n.endswith("-late_nop")]
         blobs = [trees / f"{n}{end}.dtb" for n in known for end in ("", "-plain")]
-        if not dtb_host.dtc_agrees(blobs + [logs / "true" / f"{n}.dtb" for n in known]):
+        if not fdt.dtc_agrees(blobs + [logs / "true" / f"{n}.dtb" for n in known]):
             return 1
-        if dtb_host.unseen(PROGRAM, FAULTS, logs, lambda exe, work, say: check(exe, trees, whole, work, say)):
+        if hostc.unseen(PROGRAM, SRC, FAULTS, logs, lambda exe, work, say: check(exe, trees, whole, work, say)):
             print("FAIL")
             return 1
     print(f"PASS: {len(whole)} trees" + (f", {len(FAULTS)} faults seen" if mutants else ""))

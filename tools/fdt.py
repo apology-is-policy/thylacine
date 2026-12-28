@@ -9,8 +9,10 @@ comments. Labels, references and includes are refused. The blob is version 17
 """
 from __future__ import annotations
 
+import pathlib
 import re
 import struct
+import subprocess
 
 MAGIC = 0xD00DFEED
 WORDS = {"node": 1, "end": 2, "prop": 3, "nop": 4, "stop": 9}
@@ -128,3 +130,23 @@ def decode(blob: bytes) -> tuple[list[tuple], list[tuple[int, int]]]:
     if at != tree + size or depth != 0 or not tokens or tokens[-1] != ("stop",):
         raise ValueError("the structure block is not one whole tree")
     return tokens, reserve
+
+
+def same_tree(one: bytes, other: bytes) -> bool:
+    """Both are read here, `other` being sound, and finds one tree."""
+    try:
+        return decode(one) == decode(other)
+    except (ValueError, IndexError, struct.error):
+        return False
+
+
+def dtc_agrees(blobs: list[pathlib.Path]) -> bool:
+    """dtc reads each blob, and what it writes is for us the same tree."""
+    odd = []
+    for blob in blobs:
+        run = subprocess.run(["dtc", "-q", "-f", "-I", "dtb", "-O", "dtb", str(blob)], capture_output=True)
+        if run.returncode != 0 or not same_tree(run.stdout, blob.read_bytes()):
+            odd.append(blob.name)
+    if odd:
+        print(f"FAIL: dtc and tools/fdt.py read these differently: {odd}")
+    return not odd
