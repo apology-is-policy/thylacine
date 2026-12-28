@@ -140,15 +140,15 @@ static inline uint32_t align4(uint32_t n) {
 
 // Whether the structure block is one whole tree. Every other function of this
 // file stands on it: they walk without a bound of their own, and stop at a
-// malformed token as they do at the end. So: one root; every name ends and every
-// value lies inside its block; a node's properties come before its children; no
-// node is deeper than the stacks here; the end token closes the block.
+// malformed token as they do at the end. So: one root, and at offset 0, which is
+// how DTB_NODE_ROOT names it; every name ends and every value lies inside its
+// block; a node's properties come before its children; no node is deeper than the
+// stacks here; the end token closes the block.
 //
 // It runs with the MMU off: words are loaded aligned, everything else by bytes.
 static bool tree_is_whole(const uint8_t *tree, const char *strings) {
     const uint32_t size = g_dtb.size_struct, nstrings = g_dtb.size_strings;
     uint32_t depth = 0, last = FDT_NOP;
-    bool rooted = false;
     for (uint32_t at = 0; size - at >= 4; ) {
         const uint32_t tok = be32_load(tree + at);
         at += 4;
@@ -156,8 +156,7 @@ static bool tree_is_whole(const uint8_t *tree, const char *strings) {
         case FDT_NOP:
             continue;
         case FDT_BEGIN_NODE: {
-            if (depth == 0 && rooted) return false;
-            rooted = true;
+            if (depth == 0 && at != 4) return false;
             if (++depth > DTB_MAX_DEPTH) return false;
             const uint32_t left = size - at;
             const size_t l = k_strnlen((const char *)tree + at, left);
@@ -181,7 +180,7 @@ static bool tree_is_whole(const uint8_t *tree, const char *strings) {
             break;
         }
         case FDT_END:
-            return rooted && depth == 0 && at == size;
+            return depth == 0 && last == FDT_END_NODE && at == size;
         default:
             return false;
         }
@@ -190,10 +189,20 @@ static bool tree_is_whole(const uint8_t *tree, const char *strings) {
     return false;
 }
 
+// Whether [a, a_end) and [b, b_end) have a byte in common.
+static inline bool meet(uint64_t a, uint64_t a_end, uint64_t b, uint64_t b_end) {
+    return a < b_end && b < a_end;
+}
+
 // The header's table of reserved memory ends with an entry of zeros, inside the
-// blob. (Its entries are pairs of 64-bit values, on eight bytes.)
+// blob and before another block: zeros of theirs are no end of this table. (Its
+// entries are pairs of 64-bit values, on eight bytes.)
 static bool reserves_end(const uint8_t *blob) {
-    for (uint64_t at = g_dtb.off_reserve; at + 16 <= g_dtb.totalsize; at += 16) {
+    const uint64_t from = g_dtb.off_reserve;
+    const uint64_t tree = g_dtb.off_struct, names = g_dtb.off_strings;
+    for (uint64_t at = from; at + 16 <= g_dtb.totalsize; at += 16) {
+        if (meet(from, at + 16, tree, tree + g_dtb.size_struct) ||
+            meet(from, at + 16, names, names + g_dtb.size_strings)) return false;
         const uint8_t *e = blob + at;
         if ((be32_load(e) | be32_load(e + 4) | be32_load(e + 8) | be32_load(e + 12)) == 0)
             return true;
@@ -227,7 +236,7 @@ static enum dtb_health examine(paddr_t base) {
     const uint64_t names = g_dtb.off_strings, names_end = names + g_dtb.size_strings;
     if (total > DTB_SIZE_MAX || total < head) return DTB_BLOCKS;
     if (tree < head || tree_end > total || names < head || names_end > total) return DTB_BLOCKS;
-    if (tree < names_end && names < tree_end) return DTB_BLOCKS;
+    if (meet(tree, tree_end, names, names_end)) return DTB_BLOCKS;
     if (((tree | tree_end) & 3u) != 0) return DTB_BLOCKS;
     if (g_dtb.off_reserve < head || (g_dtb.off_reserve & 7u) != 0 || !reserves_end(blob))
         return DTB_RESERVES;
@@ -539,8 +548,9 @@ enum dtb_reg dtb_node_reg(u32 node, u32 idx, u64 *pa, u64 *size) {
                 const u64 span  = prop_cells(p + off + (ac + pac) * 4, sc);
                 if (span == 0) continue;
                 if (!range_holds(child, span) || !range_holds(there, span)) return DTB_REG_BAD;
-                if (addr < child || addr - child >= span || bytes > span - (addr - child)) continue;
-                if (found) return DTB_REG_BAD;
+                if (!meet(addr, addr + bytes, child, child + span)) continue;
+                // One window holds the whole tuple, and no other any byte of it.
+                if (found || addr < child || bytes > span - (addr - child)) return DTB_REG_BAD;
                 found = true;
                 host = there + (addr - child);
             }
@@ -665,22 +675,24 @@ enum dtb_reg dtb_memreserve(u32 idx, u64 *pa, u64 *size) {
     }
 }
 
-bool dtb_next_reserved(u32 *cursor, struct dtb_reserved *out) {
-    if (!g_dtb.ready || !cursor || !out) return false;
-    struct dtb_node_entry e;
-    u32 at = 0, parent = DTB_NODE_NONE;
-    while (parent == DTB_NODE_NONE && dtb_node_iter(DTB_NODE_ROOT, &at, &e))
-        if (e.is_node && k_streq(e.name, "reserved-memory")) parent = e.off;
-    if (parent == DTB_NODE_NONE) return false;
-    while (dtb_node_iter(parent, cursor, &e)) {
-        const u8 *p; u32 len;
-        if (!e.is_node || !dtb_node_enabled(e.off)) continue;
-        out->node     = e.off;
-        out->name     = e.name;
-        // A property that is there twice counts as there: both only hold back.
-        out->nomap    = node_prop(e.off, "no-map", &p, &len) != 0;
-        out->reusable = node_prop(e.off, "reusable", &p, &len) != 0;
-        return true;
+bool dtb_next_reserved(struct dtb_reserved *r) {
+    if (!g_dtb.ready || !r) return false;
+    struct dtb_node_entry top, e;
+    // Every node of that name counts: a second one passed over would be memory
+    // that firmware keeps and we give out.
+    for (u32 at = 0; dtb_node_iter(DTB_NODE_ROOT, &at, &top); ) {
+        if (!top.is_node || !k_streq(top.name, "reserved-memory")) continue;
+        for (u32 cursor = 0; dtb_node_iter(top.off, &cursor, &e); ) {
+            const u8 *p; u32 len;
+            if (!e.is_node || (r->node != DTB_NODE_NONE && e.off <= r->node)) continue;
+            if (!dtb_node_enabled(e.off)) continue;
+            r->node     = e.off;
+            r->name     = e.name;
+            // A property that is there twice counts as there: both only hold back.
+            r->nomap    = node_prop(e.off, "no-map", &p, &len) != 0;
+            r->reusable = node_prop(e.off, "reusable", &p, &len) != 0;
+            return true;
+        }
     }
     return false;
 }
@@ -926,37 +938,10 @@ bool dtb_pci_mem_window64(u64 *out_base, u64 *out_size) {
 // or named property is absent.
 static bool dtb_chosen_prop(const char *prop, const uint8_t **out_data, uint32_t *out_len) {
     if (!g_dtb.ready) return false;
-
-    struct fdt_walker w;
-    walker_start(&w);
-
-    bool in_chosen = false;
-    int chosen_depth = -1;
-
-    for (;;) {
-        const char *name = NULL, *propname = NULL;
-        const uint8_t *propdata = NULL;
-        uint32_t proplen = 0;
-        uint32_t tok = walker_next(&w, &name, &propname, &propdata, &proplen);
-        if (tok == FDT_END) break;
-
-        if (tok == FDT_BEGIN_NODE) {
-            if (!in_chosen && k_streq(name, "chosen")) {
-                in_chosen = true;
-                chosen_depth = w.depth;
-            }
-            continue;
-        }
-        if (tok == FDT_END_NODE) {
-            if (in_chosen && w.depth < chosen_depth) return false;
-            continue;
-        }
-        if (tok == FDT_PROP && in_chosen && k_streq(propname, prop)) {
-            *out_data = propdata;
-            *out_len = proplen;
+    struct dtb_node_entry e;
+    for (u32 at = 0; dtb_node_iter(DTB_NODE_ROOT, &at, &e); )
+        if (e.is_node && k_streq(e.name, "chosen") && node_prop(e.off, prop, out_data, out_len) == 1)
             return true;
-        }
-    }
     return false;
 }
 

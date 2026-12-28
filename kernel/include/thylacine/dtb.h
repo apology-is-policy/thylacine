@@ -124,15 +124,16 @@ enum dtb_reg dtb_memory_reg(u32 idx, u64 *pa, u64 *size);
 // The idx-th entry of the header's table of reserved memory.
 enum dtb_reg dtb_memreserve(u32 idx, u64 *pa, u64 *size);
 
-// The enabled children of /reserved-memory. Start with *cursor = 0. One without
-// registers (dtb_node_regs == 0) names no place: it asks a system to find one.
+// The enabled children of /reserved-memory, one by one: start with .node =
+// DTB_NODE_NONE and hand the same record back. One without registers
+// (dtb_node_regs == 0) names no place: it asks a system to find one.
 struct dtb_reserved {
     u32 node;
     const char *name;
     bool nomap;
     bool reusable;
 };
-bool dtb_next_reserved(u32 *cursor, struct dtb_reserved *out);
+bool dtb_next_reserved(struct dtb_reserved *r);
 
 // The first bank alone.
 bool dtb_get_memory(u64 *base, u64 *size);
