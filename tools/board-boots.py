@@ -556,7 +556,7 @@ def boot(name: str, base: bytes, at: dict[str, int], work: pathlib.Path, seconds
     bad += [f"it says {line!r}" for line in lines if line.startswith(tuple(case.never))]
     says = case.says
     if case.pi and not generator:       # what comes before that stop, and it
-        went, says = UNSEEDED, ["  random: virtio-rng reseed FAILED: no-device", *(want for want in says if want not in (SPUN, GENERATOR, WATCHDOG) and not want.startswith(("  cons:", "  kobj_mmio:")))]
+        went, says = UNSEEDED, ["  random: virtio-rng reseed FAILED: no-device", *(want for want in says if want not in (SPUN, GENERATOR, WATCHDOG) and not getattr(want, "pattern", want).startswith(("  cons:", "  kobj_mmio:")))]
         if GENERATOR in text:
             bad.append("it has a generator that is not there")
     for want in says:
