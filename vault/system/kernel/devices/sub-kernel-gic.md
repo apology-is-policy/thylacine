@@ -24,6 +24,9 @@ Own the machine's interrupt controller: find it, bring it up on every CPU, route
 each interrupt source to a CPU, hand an arriving interrupt to the right handler,
 and send interrupts from one CPU to another.
 
+`gic_node` answers which node of the device tree was taken: a device's line counts only when it
+goes to that controller ([[sub-kernel-dtb]]).
+
 Two hardware generations are supported from one file. The kernel picks between
 them at boot from the device tree, and the choice is not cosmetic — the older
 generation reaches its per-CPU interface through memory-mapped registers, the
@@ -57,6 +60,14 @@ then two identifiers for the older one — the emulator's and the one real
 reference board uses. The first match sets the version and names the node whose
 register ranges are then read out of that same node, so version and addresses
 cannot come from different devices. No match ends the world.
+
+Before a register is touched, every frame that the node names must have a place in the CPU's
+addresses (`frames_placed`), those as well that the kernel has no use for, such as an older
+controller's two virtual interfaces: one without a place could not be kept from a driver. The
+two that are used must be as long as the kernel's accesses reach and begin where the
+architecture has a frame begin (`map_frame`): 4 KiB for the older generation, 64 KiB for the
+newer, whose second frame must have room for one redistributor per CPU. Only what is used is
+mapped. A tree that fails any of this stops the boot with a line that says which.
 
 **Bring-up, newer generation.** Three stages, in an order the architecture
 forces. The global part disables the controller, reads how many interrupt lines

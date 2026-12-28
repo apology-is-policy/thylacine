@@ -61,6 +61,7 @@
 #include <stdint.h>
 #include <thylacine/dtb.h>
 #include <thylacine/extinction.h>
+#include <thylacine/mmio_handle.h>    // kobj_mmio_map_kernel
 #include <thylacine/smp.h>     // smp_cpu_count / smp_cpu_idx_self for per-CPU bring-up + IPI range check
 #include <thylacine/types.h>
 #include <thylacine/visibility.h>
@@ -113,6 +114,10 @@ _Static_assert(DTB_MAX_CPUS <= GICD_SGIR_MAX_TARGET + 1u,
 #define GICC_IAR              0x000C
 #define GICC_EOIR             0x0010
 #define GICC_IIDR             0x00FC
+// How far the kernel's accesses reach in each frame of a GICv2; a GICv3's are 64 KiB.
+#define GICD_V2_USED          0x1000u
+#define GICC_USED             0x0100u
+#define GICV3_FRAME           0x10000u
 #define GICC_DIR              0x1000      // split-EOI deactivate (EOImode=1; unused at v1.0)
 
 #define GICC_CTLR_V2_ENABLE   (1u << 0)   // bit 0 = enable; EOImode (bit 9) = 0 (one-step EOI)
@@ -172,6 +177,7 @@ static gic_version_t g_version;
 // vmalloc remap is the durable form.
 static u64 g_dist_base;
 static u64 g_redist_base;
+static u32 g_gic_node = DTB_NODE_NONE;
 static u64 g_dist_pa;          // PA discovered from DTB (banner / debug)
 static u64 g_redist_pa;
 static u32 g_max_intid;        // from GICD_TYPER
@@ -186,7 +192,6 @@ static u32 g_max_intid;        // from GICD_TYPER
 static u64 g_cpu_base;
 static u64 g_cpu_pa;
 static u32 g_v2_eoi_token[DTB_MAX_CPUS];
-static u64 g_redist_mapped_size;
 
 // GICv3 redistributor region stride. Each CPU's redistributor frame is
 // 0x20000 bytes (RD_base 0x0..0xFFFF + SGI_base 0x10000..0x1FFFF). Per
@@ -580,30 +585,29 @@ static void cpu_iface_init_v2(void) {
 // gic_init.
 // ---------------------------------------------------------------------------
 
-// GICv2 bring-up: discover GICD (reg[0]) + GICC (reg[1]) from DTB, map both
-// Device-nGnRnE, and init the distributor + this (boot) CPU's banked SGI/PPI
-// + its GICC interface. `compat` is the matched v2 compatible string.
-static bool gic_init_v2(const char *compat) {
-    u64 dbase = 0, dsize = 0, cbase = 0, csize = 0;
-    if (!dtb_get_compat_reg_n(compat, 0, &dbase, &dsize)) {
-        extinction("gic_init: GICv2 DTB node has no reg[0] (distributor)");
-    }
-    if (!dtb_get_compat_reg_n(compat, 1, &cbase, &csize)) {
-        extinction("gic_init: GICv2 DTB node has no reg[1] (CPU interface)");
-    }
-    g_dist_pa = dbase;
-    g_cpu_pa  = cbase;
+// One of the frames of the controller that was taken, mapped as far as it is used: it has to
+// be that long, and to begin where the architecture has a frame begin.
+static u64 map_frame(u32 idx, u64 used, u64 align, u64 *pa) {
+    u64 size;
+    if (dtb_node_reg(g_gic_node, idx, pa, &size) != DTB_REG_OK || size < used || (*pa & (align - 1)) != 0) return 0;
+    return (u64)(uintptr_t)kobj_mmio_map_kernel(*pa, used);
+}
 
-    void *dist_kva = mmu_map_mmio((paddr_t)dbase, dsize);
-    if (!dist_kva) {
-        extinction("gic_init: mmu_map_mmio(GICv2 dist) returned NULL (vmalloc exhausted?)");
-    }
-    void *cpu_kva = mmu_map_mmio((paddr_t)cbase, csize);
-    if (!cpu_kva) {
-        extinction("gic_init: mmu_map_mmio(GICv2 cpuif) returned NULL (vmalloc exhausted?)");
-    }
-    g_dist_base = (u64)(uintptr_t)dist_kva;
-    g_cpu_base  = (u64)(uintptr_t)cpu_kva;
+// Whether the device tree places every frame of the controller. One that it does not place
+// could not be kept from a driver, and it may be of those that the kernel itself has no use for.
+static bool frames_placed(void) {
+    const int n = dtb_node_regs(g_gic_node);
+    u64 pa, size;
+    for (int i = 0; i < n; i++)
+        if (dtb_node_reg(g_gic_node, (u32)i, &pa, &size) == DTB_REG_BAD) return false;
+    return n >= 2;
+}
+
+static bool gic_init_v2(void) {
+    g_dist_base = map_frame(0, GICD_V2_USED, PAGE_SIZE, &g_dist_pa);
+    if (!g_dist_base) extinction("gic_init: the GICv2 distributor's registers cannot be used");
+    g_cpu_base = map_frame(1, GICC_USED, PAGE_SIZE, &g_cpu_pa);
+    if (!g_cpu_base) extinction("gic_init: the GICv2 CPU interface's registers cannot be used");
 
     // Distributor (global SPI config) -> this CPU's banked SGI/PPI -> this
     // CPU's GICC interface (enabled last, so IRQs are admitted only after
@@ -615,80 +619,33 @@ static bool gic_init_v2(const char *compat) {
     return true;
 }
 
+u32 gic_node(void) { return g_gic_node; }
+
 bool gic_init(void) {
-    // Step 1: detect version from DTB (I-15). Remember the matched compatible
-    // so the reg discovery below uses the right node.
-    const char *gic_compat = NULL;
-    if (dtb_has_compat("arm,gic-v3")) {
-        g_version  = GIC_VERSION_V3;
-        gic_compat = "arm,gic-v3";
-    } else if (dtb_has_compat("arm,gic-400")) {
-        g_version  = GIC_VERSION_V2;
-        gic_compat = "arm,gic-400";
-    } else if (dtb_has_compat("arm,cortex-a15-gic")) {
-        g_version  = GIC_VERSION_V2;
-        gic_compat = "arm,cortex-a15-gic";
-    } else {
-        g_version = GIC_VERSION_NONE;
+    static const struct { const char *compat; gic_version_t version; } kinds[] = {
+        { "arm,gic-v3",         GIC_VERSION_V3 },
+        { "arm,gic-400",        GIC_VERSION_V2 },
+        { "arm,cortex-a15-gic", GIC_VERSION_V2 },
+    };
+    for (u32 i = 0; g_version == GIC_VERSION_NONE && i < sizeof(kinds) / sizeof(kinds[0]); i++)
+        if (dtb_first_enabled(kinds[i].compat, &g_gic_node)) g_version = kinds[i].version;
+    if (g_version == GIC_VERSION_NONE)
         extinction("gic_init: no GIC compat in DTB (need arm,gic-v3 or arm,cortex-a15-gic/arm,gic-400)");
-    }
+    if (!frames_placed()) extinction("gic_init: the device tree does not place all of the interrupt controller's registers");
 
-    if (g_version == GIC_VERSION_V2) {
-        return gic_init_v2(gic_compat);
-    }
+    if (g_version == GIC_VERSION_V2) return gic_init_v2();
 
-    // Step 2: discover MMIO regions from DTB (compat = "arm,gic-v3").
-    //   reg[0] = distributor   (size 0x10000)
-    //   reg[1] = redistributor region (size = 0x20000 × N CPUs, plus padding)
-    u64 dbase = 0, dsize = 0;
-    u64 rbase = 0, rsize = 0;
-    if (!dtb_get_compat_reg_n("arm,gic-v3", 0, &dbase, &dsize)) {
-        extinction("gic_init: DTB arm,gic-v3 has no reg[0] (distributor)");
-    }
-    if (!dtb_get_compat_reg_n("arm,gic-v3", 1, &rbase, &rsize)) {
-        extinction("gic_init: DTB arm,gic-v3 has no reg[1] (redistributor)");
-    }
-    g_dist_pa   = dbase;
-    g_redist_pa = rbase;
+    // The redistributors: one of GICR_FRAME_STRIDE per CPU, in the CPUs' order. QEMU's tree
+    // gives room for all that the machine could have. The stride is not walked by
+    // GICR_TYPER.Last and the VLPI bit, so a board whose redistributors have frames for
+    // virtual LPIs, or lie in more than one place, is not served.
+    const u32 cpus = dtb_cpu_count();
+    g_dist_base = map_frame(0, GICV3_FRAME, GICV3_FRAME, &g_dist_pa);
+    if (!g_dist_base) extinction("gic_init: the GICv3 distributor's registers cannot be used");
+    g_redist_base = map_frame(1, (u64)(cpus ? cpus : 1) * GICR_FRAME_STRIDE, GICV3_FRAME, &g_redist_pa);
+    if (!g_redist_base) extinction("gic_init: the GICv3 redistributors' registers cannot be used");
 
-    // Step 3: map both regions Device-nGnRnE into the kernel vmalloc
-    // range (P3-Bca). mmu_map_mmio returns a kernel VA in
-    // 0xFFFF_8000_* that the MMIO accessors below index off. Pre-P3-Bca
-    // gic_init used mmu_map_device which converted the TTBR0-identity
-    // L2 entry to a Device block; P3-Bd retires TTBR0 identity entirely
-    // so the vmalloc-driven path is the durable form.
-    //
-    // Redist region: cap the mapped size at the actual CPU count.
-    // QEMU virt's DTB reports the full reservation for max_cpus (≈ 32 MiB
-    // at 256 max-CPUs × GICR_FRAME_STRIDE = 0x20000, the two 64 KiB GICv3
-    // redistributor frames RD_base + SGI_base per CPU), but only the configured
-    // CPUs' frames are populated. Mapping the full reported region would burn
-    // through l3_vmalloc unnecessarily. The usable redist region is
-    // `dtb_cpu_count * GICR_FRAME_STRIDE`. dtb_cpu_count is set BEFORE gic_init
-    // in boot_main; smp_init / smp_cpu_count haven't run yet. (RW-7 R1-F3: the
-    // stride is a fixed 0x20000, NOT walked via GICR_TYPER.Last + the VLPI-frame
-    // bit -- correct for QEMU virt + GIC-500/600; a board with VLPI redist frames
-    // or a non-contiguous layout is an I-15 board-bringup seam.)
-    u32 cpu_count = dtb_cpu_count();
-    if (cpu_count == 0) cpu_count = 1;
-    u64 redist_used_size = (u64)cpu_count * GICR_FRAME_STRIDE;
-    if (redist_used_size > rsize) {
-        redist_used_size = rsize;     // defensive: never exceed DTB-reported
-    }
-
-    void *dist_kva = mmu_map_mmio((paddr_t)dbase, dsize);
-    if (!dist_kva) {
-        extinction("gic_init: mmu_map_mmio(dist) returned NULL (vmalloc exhausted?)");
-    }
-    void *redist_kva = mmu_map_mmio((paddr_t)rbase, redist_used_size);
-    if (!redist_kva) {
-        extinction("gic_init: mmu_map_mmio(redist) returned NULL (vmalloc exhausted?)");
-    }
-    g_dist_base   = (u64)(uintptr_t)dist_kva;
-    g_redist_base = (u64)(uintptr_t)redist_kva;
-    g_redist_mapped_size = redist_used_size;
-
-    // Step 4: bring up distributor + this CPU's redistributor + CPU
+    // Bring up distributor + this CPU's redistributor + CPU
     // interface. Order matters: distributor first (so SPIs are
     // configured before any SPI source can fire), then redistributor
     // (banked SGI/PPI for this CPU), then CPU interface (last so the
@@ -1179,8 +1136,7 @@ u32 gic_max_intid(void)         { return g_max_intid; }
 // The base GIC driver currently maps contiguous 128KiB redistributors in CPU
 // order. MSI setup validates that seam explicitly before touching LPI tables.
 bool gic_redist_for_cpu(unsigned cpu, u64 *va, u64 *pa, u64 *typer) {
-    if (g_version != GIC_VERSION_V3 || cpu >= dtb_cpu_count() ||
-        ((u64)cpu + 1) * GICR_FRAME_STRIDE > g_redist_mapped_size) return false;
+    if (g_version != GIC_VERSION_V3 || cpu >= dtb_cpu_count()) return false;
     u64 base = cpu_redist_base(cpu);
     u64 t = io_read64((void *)(uintptr_t)(base + GICR_TYPER));
     u64 mpidr;
