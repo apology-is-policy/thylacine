@@ -21,7 +21,8 @@ when the power goes. `docs/MAC-RUNNER.md` 4.4 has the Mac app's side (Quit).
   program, `fshalt`, then only asks.
 - **Every login session ends first** (vote M125). A program's unsaved work is lost, as at a logout.
 - **A machine that can save nothing more is switched off when a person insists** (vote M133): the first
-  try says so and leaves it on, the next goes on without the save.
+  try says so and leaves it on, the next goes on without the save. Where nobody can read a button, nobody can insist:
+  there it says so and goes a minute later (operator, 2026-12-28; section 7).
 
 ## 2. The right
 

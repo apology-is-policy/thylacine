@@ -141,7 +141,8 @@ An answer that came after it was given up is used if it is a save, and asked for
 ## Invariants enforced
 
 [[inv-i34]]: the driver's window and interrupt are the warden's grant, and it starts no process
-(vote M131, [[dec-2026-12-25-shutdown-in-the-driver]]). It holds `CAP_POWER` and `CAP_TCB_DIAL`.
+(vote M131, [[dec-2026-12-25-shutdown-in-the-driver]]). That it goes on alone after `Lost` where there is no button is the operator's too
+([[dec-2026-12-28-nobody-can-insist]]). It holds `CAP_POWER` and `CAP_TCB_DIAL`.
 
 ## Error paths
 
