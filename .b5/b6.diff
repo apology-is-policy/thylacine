@@ -91,6 +91,37 @@ index 1f763d5..4d37b1f 100644
      virtual String fullDatabasePath() const = 0;
  
      virtual void close() = 0;
+diff --git a/Source/WebCore/Modules/indexeddb/server/IDBServer.cpp b/Source/WebCore/Modules/indexeddb/server/IDBServer.cpp
+index 0cd2a96..8d4351e 100644
+--- a/Source/WebCore/Modules/indexeddb/server/IDBServer.cpp
++++ b/Source/WebCore/Modules/indexeddb/server/IDBServer.cpp
+@@ -741,11 +741,11 @@ void IDBServer::renameOrigin(const WebCore::SecurityOriginData& oldOrigin, const
+         FileSystem::moveFile(oldOriginPath, newOriginPath);
+ }
+ 
+-void IDBServer::requestSpace(const ClientOrigin& origin, uint64_t taskSize, CompletionHandler<void(bool)>&& completionHandler)
++void IDBServer::requestSpace(const IDBDatabaseIdentifier& identifier, uint64_t taskSize, CompletionHandler<void(bool)>&& completionHandler)
+ {
+     ASSERT(!isMainThread());
+ 
+-    bool result = m_spaceRequester(origin, taskSize);
++    bool result = m_spaceRequester(identifier.origin(), taskSize);
+ 
+     completionHandler(result);
+ }
+diff --git a/Source/WebCore/Modules/indexeddb/server/IDBServer.h b/Source/WebCore/Modules/indexeddb/server/IDBServer.h
+index a172011..d576ce9 100644
+--- a/Source/WebCore/Modules/indexeddb/server/IDBServer.h
++++ b/Source/WebCore/Modules/indexeddb/server/IDBServer.h
+@@ -96,7 +96,7 @@ public:
+     void registerTransaction(UniqueIDBDatabaseTransaction&) final;
+     void unregisterTransaction(UniqueIDBDatabaseTransaction&) final;
+     std::unique_ptr<IDBBackingStore> createBackingStore(const IDBDatabaseIdentifier&) final;
+-    void requestSpace(const ClientOrigin&, uint64_t size, CompletionHandler<void(bool)>&&) final;
++    void requestSpace(const IDBDatabaseIdentifier&, uint64_t size, CompletionHandler<void(bool)>&&) final;
+ 
+     WEBCORE_EXPORT HashSet<SecurityOriginData> getOrigins() const;
+     WEBCORE_EXPORT void closeAndDeleteDatabasesModifiedSince(WallTime);
 diff --git a/Source/WebCore/Modules/indexeddb/server/SQLiteMemoryIDBBackingStore.cpp b/Source/WebCore/Modules/indexeddb/server/SQLiteMemoryIDBBackingStore.cpp
 index b39d78a..e087713 100644
 --- a/Source/WebCore/Modules/indexeddb/server/SQLiteMemoryIDBBackingStore.cpp
@@ -135,10 +166,194 @@ index a83eeb2..f813efb 100644
      // SQLite only allows one transaction per connection, even for in-memory databases
      bool supportsSimultaneousReadWriteTransactions() final { return false; }
 diff --git a/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabase.cpp b/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabase.cpp
-index 897f5e5..22fac33 100644
+index 897f5e5..f85ed5a 100644
 --- a/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabase.cpp
 +++ b/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabase.cpp
-@@ -1707,6 +1707,11 @@ bool UniqueIDBDatabase::tryClose()
+@@ -211,7 +211,7 @@ void UniqueIDBDatabase::performCurrentOpenOperation()
+         return;
+ 
+     m_openDBRequestsForSpaceCheck.add(requestIdentifier);
+-    manager->requestSpace(m_identifier.origin(), defaultWriteOperationCost, [weakThis = WeakPtr { *this }, requestIdentifier](bool granted) mutable {
++    manager->requestSpace(m_identifier, defaultWriteOperationCost, [weakThis = WeakPtr { *this }, requestIdentifier](bool granted) mutable {
+         CheckedPtr checkedThis = weakThis.get();
+         if (!checkedThis)
+             return;
+@@ -603,7 +603,7 @@ void UniqueIDBDatabase::createObjectStore(UniqueIDBDatabaseTransaction& transact
+             return callback(IDBError { ExceptionCode::InvalidStateError });
+ 
+         auto taskSize = defaultWriteOperationCost + estimateSize(info);
+-        manager->requestSpace(m_identifier.origin(), taskSize, [weakThis = WeakPtr { *this }, weakTransaction = WeakPtr { transaction }, info, callback = WTF::move(callback)](bool granted) mutable {
++        manager->requestSpace(m_identifier, taskSize, [weakThis = WeakPtr { *this }, weakTransaction = WeakPtr { transaction }, info, callback = WTF::move(callback)](bool granted) mutable {
+             CheckedPtr checkedThis = weakThis.get();
+             if (!checkedThis || !weakTransaction)
+                 return callback(IDBError { ExceptionCode::InvalidStateError, "Database or transaction is closed"_s });
+@@ -637,7 +637,7 @@ void UniqueIDBDatabase::deleteObjectStore(UniqueIDBDatabaseTransaction& transact
+         if (!manager)
+             return callback(IDBError { ExceptionCode::InvalidStateError });
+ 
+-        manager->requestSpace(m_identifier.origin(), 0, [weakThis = WeakPtr { *this }, weakTransaction = WeakPtr { transaction }, objectStoreName, callback = WTF::move(callback)](bool granted) mutable {
++        manager->requestSpace(m_identifier, 0, [weakThis = WeakPtr { *this }, weakTransaction = WeakPtr { transaction }, objectStoreName, callback = WTF::move(callback)](bool granted) mutable {
+             CheckedPtr checkedThis = weakThis.get();
+             if (!checkedThis || !weakTransaction)
+                 return callback(IDBError { ExceptionCode::InvalidStateError, "Database or transaction is closed"_s });
+@@ -675,7 +675,7 @@ void UniqueIDBDatabase::renameObjectStore(UniqueIDBDatabaseTransaction& transact
+             return callback(IDBError { ExceptionCode::InvalidStateError });
+ 
+         auto taskSize = defaultWriteOperationCost + newName.sizeInBytes();
+-        manager->requestSpace(m_identifier.origin(), taskSize, [weakThis = WeakPtr { *this }, weakTransaction = WeakPtr { transaction }, objectStoreIdentifier, newName, callback = WTF::move(callback)](bool granted) mutable {
++        manager->requestSpace(m_identifier, taskSize, [weakThis = WeakPtr { *this }, weakTransaction = WeakPtr { transaction }, objectStoreIdentifier, newName, callback = WTF::move(callback)](bool granted) mutable {
+             CheckedPtr checkedThis = weakThis.get();
+             if (!checkedThis || !weakTransaction)
+                 return callback(IDBError { ExceptionCode::InvalidStateError, "Database or transaction is closed"_s });
+@@ -716,7 +716,7 @@ void UniqueIDBDatabase::clearObjectStore(UniqueIDBDatabaseTransaction& transacti
+         if (!manager)
+             return callback(IDBError { ExceptionCode::InvalidStateError });
+ 
+-        manager->requestSpace(m_identifier.origin(), 0, [weakThis = WeakPtr { *this }, weakTransaction = WeakPtr { transaction }, objectStoreIdentifier, callback = WTF::move(callback)](bool granted) mutable {
++        manager->requestSpace(m_identifier, 0, [weakThis = WeakPtr { *this }, weakTransaction = WeakPtr { transaction }, objectStoreIdentifier, callback = WTF::move(callback)](bool granted) mutable {
+             CheckedPtr checkedThis = weakThis.get();
+             if (!checkedThis || !weakTransaction)
+                 return callback(IDBError { ExceptionCode::InvalidStateError, "Database or transaction is closed"_s });
+@@ -743,7 +743,7 @@ void UniqueIDBDatabase::createIndexAsync(UniqueIDBDatabaseTransaction& transacti
+         return transaction.didCreateIndexAsync(IDBError { ExceptionCode::InvalidStateError });
+ 
+     auto taskSize = defaultWriteOperationCost + estimateSize(indexInfo);
+-    manager->requestSpace(m_identifier.origin(), taskSize, [weakThis = WeakPtr { *this }, weakTransaction = WeakPtr { transaction }, indexInfo](bool granted) mutable {
++    manager->requestSpace(m_identifier, taskSize, [weakThis = WeakPtr { *this }, weakTransaction = WeakPtr { transaction }, indexInfo](bool granted) mutable {
+         RefPtr protectedTransaction = weakTransaction.get();
+         if (!protectedTransaction)
+             return;
+@@ -802,6 +802,30 @@ void UniqueIDBDatabase::createIndexAsyncAfterQuotaCheck(UniqueIDBDatabaseTransac
+         transaction.didCreateIndexAsync(createIndexError);
+ }
+ 
++void UniqueIDBDatabase::requestSpaceForIndexKey(const IDBIndexInfo& indexInfo, const IDBKeyData& key, const IndexKey& indexKey, CompletionHandler<void(bool)>&& completionHandler)
++{
++    ASSERT(!isMainThread());
++
++    CheckedPtr manager = m_manager.get();
++    if (!manager)
++        return completionHandler(false);
++
++    // Each row has the record's own key beside the index's.
++    uint64_t sizeOfRow = 12 + estimateSize(key);
++    uint64_t taskSize = defaultWriteOperationCost;
++    if (indexInfo.multiEntry()) {
++        for (auto& secondaryKey : indexKey.multiEntry())
++            taskSize += sizeOfRow + estimateSize(secondaryKey);
++    } else
++        taskSize += sizeOfRow + estimateSize(indexKey.asOneKey());
++    manager->requestSpace(m_identifier, taskSize, WTF::move(completionHandler));
++}
++
++void UniqueIDBDatabase::didRefuseSpaceForIndexKey(UniqueIDBDatabaseTransaction& transaction, const IDBIndexInfo& indexInfo)
++{
++    didCreateIndexAsyncForTransaction(transaction, indexInfo, IDBError { ExceptionCode::QuotaExceededError, quotaErrorMessageName("CreateIndex"_s) });
++}
++
+ void UniqueIDBDatabase::didGenerateIndexKeyForRecord(UniqueIDBDatabaseTransaction& transaction, const IDBIndexInfo& indexInfo, const IDBKeyData& key, const IndexKey& indexKey, std::optional<int64_t> recordID)
+ {
+     Ref protectedTransaction = transaction;
+@@ -835,7 +859,7 @@ void UniqueIDBDatabase::deleteIndex(UniqueIDBDatabaseTransaction& transaction, I
+         if (!manager)
+             return callback(IDBError { ExceptionCode::InvalidStateError });
+ 
+-        manager->requestSpace(m_identifier.origin(), 0, [weakThis = WeakPtr { *this }, weakTransaction = WeakPtr { transaction }, objectStoreIdentifier, indexName, callback = WTF::move(callback)](bool granted) mutable {
++        manager->requestSpace(m_identifier, 0, [weakThis = WeakPtr { *this }, weakTransaction = WeakPtr { transaction }, objectStoreIdentifier, indexName, callback = WTF::move(callback)](bool granted) mutable {
+             CheckedPtr checkedThis = weakThis.get();
+             if (!checkedThis || !weakTransaction)
+                 return callback(IDBError { ExceptionCode::InvalidStateError, "Database or transaction is closed"_s });
+@@ -880,7 +904,7 @@ void UniqueIDBDatabase::renameIndex(UniqueIDBDatabaseTransaction& transaction, I
+             return callback(IDBError { ExceptionCode::InvalidStateError });
+ 
+         auto taskSize = defaultWriteOperationCost + newName.sizeInBytes();
+-        manager->requestSpace(m_identifier.origin(), taskSize, [weakThis = WeakPtr { *this }, weakTransaction = WeakPtr { transaction }, objectStoreIdentifier, indexIdentifier, newName, callback = WTF::move(callback)](bool granted) mutable {
++        manager->requestSpace(m_identifier, taskSize, [weakThis = WeakPtr { *this }, weakTransaction = WeakPtr { transaction }, objectStoreIdentifier, indexIdentifier, newName, callback = WTF::move(callback)](bool granted) mutable {
+             CheckedPtr checkedThis = weakThis.get();
+             if (!checkedThis || !weakTransaction)
+                 return callback(IDBError { ExceptionCode::InvalidStateError, "Database or transaction is closed"_s });
+@@ -980,7 +1004,7 @@ void UniqueIDBDatabase::putOrAdd(const IDBRequestData& requestData, const IDBKey
+     auto taskSize = defaultWriteOperationCost + keySize + valueSize + indexSize;
+ 
+     LOG(IndexedDB, "UniqueIDBDatabase::putOrAdd quota check with task size: %" PRIu64 " key size: %" PRIu64 " value size: %" PRIu64 " index size: %" PRIu64, taskSize, keySize, valueSize, indexSize);
+-    manager->requestSpace(m_identifier.origin(), taskSize, [weakThis = WeakPtr { *this }, requestData, usedKey, value, overwriteMode, callback = WTF::move(callback), usedKeyIsGenerated, usedIndexKeys, objectStoreInfo = *objectStoreInfo](bool granted) mutable {
++    manager->requestSpace(m_identifier, taskSize, [weakThis = WeakPtr { *this }, requestData, usedKey, value, overwriteMode, callback = WTF::move(callback), usedKeyIsGenerated, usedIndexKeys, objectStoreInfo = *objectStoreInfo](bool granted) mutable {
+         CheckedPtr checkedThis = weakThis.get();
+         if (!checkedThis)
+             return callback(IDBError { ExceptionCode::InvalidStateError, "Database is closed"_s }, usedKey);
+@@ -1029,7 +1053,7 @@ void UniqueIDBDatabase::getRecord(const IDBRequestData& requestData, const IDBGe
+         if (!manager)
+             return callback(IDBError { ExceptionCode::InvalidStateError }, IDBGetResult { });
+ 
+-        manager->requestSpace(m_identifier.origin(), 0, [weakThis = WeakPtr { *this }, requestData, getRecordData, callback = WTF::move(callback)](bool granted) mutable {
++        manager->requestSpace(m_identifier, 0, [weakThis = WeakPtr { *this }, requestData, getRecordData, callback = WTF::move(callback)](bool granted) mutable {
+             CheckedPtr checkedThis = weakThis.get();
+             if (!checkedThis)
+                 return callback(IDBError { ExceptionCode::InvalidStateError, "Database is closed"_s }, IDBGetResult { });
+@@ -1065,7 +1089,7 @@ void UniqueIDBDatabase::getAllRecords(const IDBRequestData& requestData, const I
+         if (!manager)
+             return callback(IDBError { ExceptionCode::InvalidStateError }, IDBGetAllResult { });
+ 
+-        manager->requestSpace(m_identifier.origin(), 0, [weakThis = WeakPtr { *this }, requestData, getAllRecordsData, callback = WTF::move(callback)](bool granted) mutable {
++        manager->requestSpace(m_identifier, 0, [weakThis = WeakPtr { *this }, requestData, getAllRecordsData, callback = WTF::move(callback)](bool granted) mutable {
+             CheckedPtr checkedThis = weakThis.get();
+             if (!checkedThis)
+                 return callback(IDBError { ExceptionCode::InvalidStateError, "Database is closed"_s }, IDBGetAllResult { });
+@@ -1095,7 +1119,7 @@ void UniqueIDBDatabase::getCount(const IDBRequestData& requestData, const IDBKey
+         if (!manager)
+             return callback(IDBError { ExceptionCode::InvalidStateError }, 0);
+ 
+-        manager->requestSpace(m_identifier.origin(), 0, [weakThis = WeakPtr { *this }, requestData, range, callback = WTF::move(callback)](bool granted) mutable {
++        manager->requestSpace(m_identifier, 0, [weakThis = WeakPtr { *this }, requestData, range, callback = WTF::move(callback)](bool granted) mutable {
+             CheckedPtr checkedThis = weakThis.get();
+             if (!weakThis)
+                 return callback(IDBError { ExceptionCode::InvalidStateError, "Database is closed"_s }, 0);
+@@ -1125,7 +1149,7 @@ void UniqueIDBDatabase::deleteRecord(const IDBRequestData& requestData, const ID
+         if (!manager)
+             return callback(IDBError { ExceptionCode::InvalidStateError });
+ 
+-        manager->requestSpace(m_identifier.origin(), 0, [weakThis = WeakPtr { *this }, requestData, keyRangeData, callback = WTF::move(callback)](bool granted) mutable {
++        manager->requestSpace(m_identifier, 0, [weakThis = WeakPtr { *this }, requestData, keyRangeData, callback = WTF::move(callback)](bool granted) mutable {
+             CheckedPtr checkedThis = weakThis.get();
+             if (!checkedThis)
+                 return callback(IDBError { ExceptionCode::InvalidStateError, "Database is closed"_s });
+@@ -1154,7 +1178,7 @@ void UniqueIDBDatabase::openCursor(const IDBRequestData& requestData, const IDBC
+         if (!manager)
+             return callback(IDBError { ExceptionCode::InvalidStateError }, IDBGetResult { });
+ 
+-        manager->requestSpace(m_identifier.origin(), 0, [weakThis = WeakPtr { *this }, requestData, info, callback = WTF::move(callback)](bool granted) mutable {
++        manager->requestSpace(m_identifier, 0, [weakThis = WeakPtr { *this }, requestData, info, callback = WTF::move(callback)](bool granted) mutable {
+             CheckedPtr checkedThis = weakThis.get();
+             if (!checkedThis)
+                 return callback(IDBError { ExceptionCode::InvalidStateError, "Database or transaction is closed"_s }, IDBGetResult { });
+@@ -1184,7 +1208,7 @@ void UniqueIDBDatabase::iterateCursor(const IDBRequestData& requestData, const I
+         if (!manager)
+             return callback(IDBError { ExceptionCode::InvalidStateError }, IDBGetResult { });
+ 
+-        manager->requestSpace(m_identifier.origin(), 0, [weakThis = WeakPtr { *this }, requestData, data, callback = WTF::move(callback)](bool granted) mutable {
++        manager->requestSpace(m_identifier, 0, [weakThis = WeakPtr { *this }, requestData, data, callback = WTF::move(callback)](bool granted) mutable {
+             CheckedPtr checkedThis = weakThis.get();
+             if (!checkedThis)
+                 return callback(IDBError { ExceptionCode::InvalidStateError, "Database or transaction is closed"_s }, IDBGetResult { });
+@@ -1215,7 +1239,7 @@ void UniqueIDBDatabase::commitTransaction(UniqueIDBDatabaseTransaction& transact
+         if (!manager)
+             return callback(IDBError { ExceptionCode::InvalidStateError });
+ 
+-        manager->requestSpace(m_identifier.origin(), 0, [handledRequestResultsCount, weakThis = WeakPtr { *this }, weakTransaction = WeakPtr { transaction }, callback = WTF::move(callback)](bool granted) mutable {
++        manager->requestSpace(m_identifier, 0, [handledRequestResultsCount, weakThis = WeakPtr { *this }, weakTransaction = WeakPtr { transaction }, callback = WTF::move(callback)](bool granted) mutable {
+             CheckedPtr checkedThis = weakThis.get();
+             if (!checkedThis || !weakTransaction)
+                 return callback(IDBError { ExceptionCode::InvalidStateError, "Database or transaction is closed"_s });
+@@ -1271,7 +1295,7 @@ void UniqueIDBDatabase::abortTransaction(UniqueIDBDatabaseTransaction& transacti
+         if (!manager)
+             return callback(IDBError { ExceptionCode::InvalidStateError });
+ 
+-        manager->requestSpace(m_identifier.origin(), 0, [weakThis = WeakPtr { *this }, weakTransaction = WeakPtr { transaction }, callback = WTF::move(callback)](bool granted) mutable {
++        manager->requestSpace(m_identifier, 0, [weakThis = WeakPtr { *this }, weakTransaction = WeakPtr { transaction }, callback = WTF::move(callback)](bool granted) mutable {
+             CheckedPtr checkedThis = weakThis.get();
+             if (!checkedThis || !weakTransaction)
+                 return callback(IDBError { ExceptionCode::InvalidStateError, "Database or transaction is closed"_s });
+@@ -1707,6 +1731,11 @@ bool UniqueIDBDatabase::tryClose()
      return true;
  }
      
@@ -151,10 +366,19 @@ index 897f5e5..22fac33 100644
  {
      return m_backingStore && protect(m_backingStore)->isEphemeral();
 diff --git a/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabase.h b/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabase.h
-index 5a49d2a..23636ae 100644
+index 5a49d2a..9827202 100644
 --- a/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabase.h
 +++ b/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabase.h
-@@ -127,6 +127,7 @@ public:
+@@ -94,6 +94,8 @@ public:
+     void renameObjectStore(UniqueIDBDatabaseTransaction&, IDBObjectStoreIdentifier, const String& newName, ErrorCallback&&, SpaceCheckResult = SpaceCheckResult::Unknown);
+     void clearObjectStore(UniqueIDBDatabaseTransaction&, IDBObjectStoreIdentifier, ErrorCallback&&, SpaceCheckResult = SpaceCheckResult::Unknown);
+     void createIndexAsync(UniqueIDBDatabaseTransaction&, const IDBIndexInfo&);
++    void requestSpaceForIndexKey(const IDBIndexInfo&, const IDBKeyData&, const IndexKey&, CompletionHandler<void(bool)>&&);
++    void didRefuseSpaceForIndexKey(UniqueIDBDatabaseTransaction&, const IDBIndexInfo&);
+     void didGenerateIndexKeyForRecord(UniqueIDBDatabaseTransaction&, const IDBIndexInfo&, const IDBKeyData&, const IndexKey&, std::optional<int64_t> recordID);
+     void deleteIndex(UniqueIDBDatabaseTransaction&, IDBObjectStoreIdentifier, const String& indexName, ErrorCallback&&, SpaceCheckResult = SpaceCheckResult::Unknown);
+     void renameIndex(UniqueIDBDatabaseTransaction&, IDBObjectStoreIdentifier, IDBIndexIdentifier, const String& newName, ErrorCallback&&, SpaceCheckResult = SpaceCheckResult::Unknown);
+@@ -127,6 +129,7 @@ public:
      WEBCORE_EXPORT String filePath() const;
      WEBCORE_EXPORT std::optional<IDBDatabaseNameAndVersion> NODELETE nameAndVersion() const;
      WEBCORE_EXPORT bool hasDataInMemory() const;
@@ -162,6 +386,74 @@ index 5a49d2a..23636ae 100644
      WEBCORE_EXPORT void handleLowMemoryWarning();
  
      WEBCORE_EXPORT bool isVersionChangeTransactionFinishingOrFinished(const IDBResourceIdentifier& transactionIdentifier) const;
+diff --git a/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabaseManager.h b/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabaseManager.h
+index 17e908f..11926fd 100644
+--- a/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabaseManager.h
++++ b/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabaseManager.h
+@@ -54,7 +54,7 @@ public:
+     virtual void registerTransaction(UniqueIDBDatabaseTransaction&) = 0;
+     virtual void unregisterTransaction(UniqueIDBDatabaseTransaction&) = 0;
+     virtual std::unique_ptr<IDBBackingStore> createBackingStore(const IDBDatabaseIdentifier&) = 0;
+-    virtual void requestSpace(const ClientOrigin&, uint64_t size, CompletionHandler<void(bool)>&&) = 0;
++    virtual void requestSpace(const IDBDatabaseIdentifier&, uint64_t size, CompletionHandler<void(bool)>&&) = 0;
+ };
+ 
+ } // namespace IDBServer
+diff --git a/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabaseTransaction.cpp b/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabaseTransaction.cpp
+index 038fc8e..8d7daa9 100644
+--- a/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabaseTransaction.cpp
++++ b/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabaseTransaction.cpp
+@@ -635,18 +635,35 @@ bool UniqueIDBDatabaseTransaction::generateIndexKeyForRecord(const IDBIndexInfo&
+     return true;
+ }
+ 
+-void UniqueIDBDatabaseTransaction::didGenerateIndexKeyForRecord(IDBResourceIdentifier requestIdentifier, const IDBIndexInfo& indexInfo, const IDBKeyData& key, const IndexKey& value, std::optional<int64_t> recordID)
++void UniqueIDBDatabaseTransaction::didGenerateIndexKeyForRecord(IDBResourceIdentifier requestIdentifier, const IDBIndexInfo& indexInfo, const IDBKeyData& key, const IndexKey& value, std::optional<int64_t> recordID, std::optional<bool> isSpaceGranted)
+ {
+     ASSERT(isVersionChange());
+ 
+     if (m_createIndexRequestIdentifier != requestIdentifier)
+         return;
+ 
+-    --m_pendingGenerateIndexKeyRequests;
+     CheckedPtr database = this->database();
++#if PLATFORM(THYLACINE)
++    if (database && !isSpaceGranted) {
++        // The answer may take a while. The index is not done before all of its keys are.
++        return database->requestSpaceForIndexKey(indexInfo, key, value, [weakThis = WeakPtr { *this }, requestIdentifier, indexInfo, key, value, recordID](bool isGranted) {
++            if (RefPtr protectedThis = weakThis.get())
++                protectedThis->didGenerateIndexKeyForRecord(requestIdentifier, indexInfo, key, value, recordID, isGranted);
++        });
++    }
++#else
++    UNUSED_PARAM(isSpaceGranted);
++#endif
++
++    --m_pendingGenerateIndexKeyRequests;
+     if (!database)
+         return;
+ 
++#if PLATFORM(THYLACINE)
++    if (!*isSpaceGranted)
++        return database->didRefuseSpaceForIndexKey(*this, indexInfo);
++#endif
++
+     database->didGenerateIndexKeyForRecord(*this, indexInfo, key, value, recordID);
+ }
+ 
+diff --git a/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabaseTransaction.h b/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabaseTransaction.h
+index 395f7b8..ded9382 100644
+--- a/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabaseTransaction.h
++++ b/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabaseTransaction.h
+@@ -101,7 +101,7 @@ public:
+     uint64_t pendingGenerateIndexKeyRequests() const { return m_pendingGenerateIndexKeyRequests; }
+     WEBCORE_EXPORT void didCreateIndexAsync(const IDBError&);
+     bool generateIndexKeyForRecord(const IDBIndexInfo&, const std::optional<IDBKeyPath>&, const IDBKeyData&, const IDBValue&, std::optional<int64_t> recordID);
+-    WEBCORE_EXPORT void didGenerateIndexKeyForRecord(IDBResourceIdentifier createIndexRequestIdentifier, const IDBIndexInfo&, const IDBKeyData&, const IndexKey&, std::optional<int64_t> recordID);
++    WEBCORE_EXPORT void didGenerateIndexKeyForRecord(IDBResourceIdentifier createIndexRequestIdentifier, const IDBIndexInfo&, const IDBKeyData&, const IndexKey&, std::optional<int64_t> recordID, std::optional<bool> isSpaceGranted = std::nullopt);
+ 
+     bool isFinishingOrFinished() const { return m_isFinishingOrFinished; }
+ 
 diff --git a/Source/WebCore/Modules/indexeddb/shared/IDBOpenRequestData.h b/Source/WebCore/Modules/indexeddb/shared/IDBOpenRequestData.h
 index 4dff929..17b2cd6 100644
 --- a/Source/WebCore/Modules/indexeddb/shared/IDBOpenRequestData.h
@@ -180,6 +472,41 @@ index 4dff929..17b2cd6 100644
 +#endif
      bool isOpenRequest() const { return m_requestType == IndexedDB::RequestType::Open; }
      bool isDeleteRequest() const { return m_requestType == IndexedDB::RequestType::Delete; }
+ 
+diff --git a/Source/WebCore/dom/messageports/MessagePortChannelRegistry.cpp b/Source/WebCore/dom/messageports/MessagePortChannelRegistry.cpp
+index 7505096..faee252 100644
+--- a/Source/WebCore/dom/messageports/MessagePortChannelRegistry.cpp
++++ b/Source/WebCore/dom/messageports/MessagePortChannelRegistry.cpp
+@@ -178,6 +178,17 @@ bool MessagePortChannelRegistry::claimPendingTransferOrigin(const MessagePortIde
+     return true;
+ }
+ 
++bool MessagePortChannelRegistry::mayHandOver(std::span<const TransferredMessagePort> ports, ProcessIdentifier process)
++{
++    ASSERT(isMainThread());
++    for (auto& port : ports) {
++        // One that was made when its page had stopped already is not known here.
++        if (m_openChannels.contains(port.first) && !claimPendingTransferOrigin(port.first, process))
++            return false;
++    }
++    return true;
++}
++
+ void MessagePortChannelRegistry::recordPendingTransferDestination(const MessagePortIdentifier& port, ProcessIdentifier destination)
+ {
+     ASSERT(isMainThread());
+diff --git a/Source/WebCore/dom/messageports/MessagePortChannelRegistry.h b/Source/WebCore/dom/messageports/MessagePortChannelRegistry.h
+index e6b3e0a..8250c2b 100644
+--- a/Source/WebCore/dom/messageports/MessagePortChannelRegistry.h
++++ b/Source/WebCore/dom/messageports/MessagePortChannelRegistry.h
+@@ -60,6 +60,8 @@ public:
+     // Necessary to accurately MESSAGE_CHECK many messages related to ports.
+     WEBCORE_EXPORT void recordPendingTransferOrigin(const MessagePortIdentifier&, ProcessIdentifier);
+     WEBCORE_EXPORT bool claimPendingTransferOrigin(const MessagePortIdentifier&, ProcessIdentifier expected);
++    // Whether the process has let go of all of these.
++    WEBCORE_EXPORT bool mayHandOver(std::span<const TransferredMessagePort>, ProcessIdentifier);
+     WEBCORE_EXPORT void recordPendingTransferDestination(const MessagePortIdentifier&, ProcessIdentifier);
+     WEBCORE_EXPORT bool claimPendingTransferDestination(const MessagePortIdentifier&, ProcessIdentifier expected);
  
 diff --git a/Source/WebCore/history/HistoryItem.h b/Source/WebCore/history/HistoryItem.h
 index d1ec81c..1a5e2b1 100644
@@ -287,6 +614,24 @@ index 4a5bf4a..7b66c26 100644
      auto addResult = m_blobs.set(url, WTF::move(blobData));
      if (!addResult.isNewEntry)
          return;
+diff --git a/Source/WebCore/platform/network/ResourceRequestBase.cpp b/Source/WebCore/platform/network/ResourceRequestBase.cpp
+index b291ffd..d08a9ef 100644
+--- a/Source/WebCore/platform/network/ResourceRequestBase.cpp
++++ b/Source/WebCore/platform/network/ResourceRequestBase.cpp
+@@ -876,9 +876,12 @@ unsigned initializeMaximumHTTPConnectionCountPerHost()
+ 
+ String ResourceRequestBase::cachePartition() const
+ {
+-#if ENABLE(CACHE_PARTITIONING)
++#if ENABLE(CACHE_PARTITIONING) || PLATFORM(THYLACINE)
++#if !PLATFORM(THYLACINE)
++    // Here every website has its own part, whatever a page's process says of its settings.
+     if (!m_shouldBlockThirdPartyStorage)
+         return emptyString();
++#endif
+     RegistrableDomain domain(firstPartyForCookies());
+     if (domain.isEmpty())
+         return emptyString();
 diff --git a/Source/WebCore/platform/network/curl/CurlContext.cpp b/Source/WebCore/platform/network/curl/CurlContext.cpp
 index b9c680d..6763c4e 100644
 --- a/Source/WebCore/platform/network/curl/CurlContext.cpp
@@ -903,8 +1248,57 @@ index 027b1ff..1b5053e 100644
      CompletionHandler<void(ResourceRequest)> completionHandler = [protectedThis = Ref { *this }](ResourceRequest&& request) {
          ASSERT(RunLoop::isMain());
  
+diff --git a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.cpp b/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.cpp
+index 37b124a..2078b53 100644
+--- a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.cpp
++++ b/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.cpp
+@@ -67,6 +67,11 @@ RefPtr<ServiceWorkerFetchTask> ServiceWorkerFetchTask::fromNavigationPreloader(W
+         return nullptr;
+ 
+     RefPtr task = session ? session->navigationPreloaderTaskFromFetchIdentifier(*loader.parameters().navigationPreloadIdentifier) : nullptr;
++#if PLATFORM(THYLACINE)
++    // The number is a counter's. The answer is for the worker that was asked about this page.
++    if (RefPtr asked = task ? task->m_serviceWorkerConnection.get() : nullptr; !asked || asked->webProcessIdentifier() != loader.connectionToWebProcess().webProcessIdentifier())
++        task = nullptr;
++#endif
+     if (!task || !task->m_preloader || task->m_isLoadingFromPreloader) {
+         RELEASE_LOG_ERROR(ServiceWorker, "Unable to retrieve preloader, load will go to the network");
+         return nullptr;
+@@ -75,15 +80,11 @@ RefPtr<ServiceWorkerFetchTask> ServiceWorkerFetchTask::fromNavigationPreloader(W
+     return adoptRef(*new ServiceWorkerFetchTask(swServerConnection, loader, std::exchange(task->m_preloader, { })));
+ }
+ 
+-Ref<ServiceWorkerFetchTask> ServiceWorkerFetchTask::fromCache(NetworkResourceLoader& loader, NetworkStorageManager& manager, WebCore::ResourceRequest&& request, String&& cacheName)
++Ref<ServiceWorkerFetchTask> ServiceWorkerFetchTask::fromCache(NetworkResourceLoader& loader, NetworkStorageManager& manager, const WebCore::ClientOrigin& originOfWorker, WebCore::ResourceRequest&& request, String&& cacheName)
+ {
+-    Ref topOrigin = loader.parameters().topOrigin ? Ref { *loader.parameters().topOrigin } : SecurityOrigin::createOpaque();
+-    Ref clientOrigin = loader.parameters().sourceOrigin ? Ref { *loader.parameters().sourceOrigin } : SecurityOrigin::createOpaque();
+-
+-    WebCore::ClientOrigin origin {
+-        topOrigin->data(),
+-        clientOrigin->data()
+-    };
++    // Whose caches these are the registration says, not the load.
++    auto origin = originOfWorker;
++    Ref clientOrigin = origin.clientOrigin.securityOrigin();
+ 
+     WebCore::RetrieveRecordsOptions options {
+         .request { request },
+diff --git a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.h b/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.h
+index 949f388..dd9cabc 100644
+--- a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.h
++++ b/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.h
+@@ -72,7 +72,7 @@ class ServiceWorkerFetchTask : public RefCountedAndCanMakeWeakPtr<ServiceWorkerF
+     WTF_MAKE_TZONE_ALLOCATED(ServiceWorkerFetchTask);
+ public:
+     static RefPtr<ServiceWorkerFetchTask> fromNavigationPreloader(WebSWServerConnection&, NetworkResourceLoader&, const WebCore::ResourceRequest&, NetworkSession*);
+-    static Ref<ServiceWorkerFetchTask> fromCache(NetworkResourceLoader&, NetworkStorageManager&, WebCore::ResourceRequest&&, String&&);
++    static Ref<ServiceWorkerFetchTask> fromCache(NetworkResourceLoader&, NetworkStorageManager&, const WebCore::ClientOrigin&, WebCore::ResourceRequest&&, String&&);
+     static Ref<ServiceWorkerFetchTask> create(WebSWServerConnection&, NetworkResourceLoader&, WebCore::ResourceRequest&&, WebCore::SWServerConnectionIdentifier, WebCore::ServiceWorkerIdentifier, WebCore::SWServerRegistration&, NetworkSession*, bool isWorkerReady, bool shouldRaceNetworkAndFetchHandler);
+ 
+     ~ServiceWorkerFetchTask();
 diff --git a/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerConnection.cpp b/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerConnection.cpp
-index 09ea8b9..1ceccd2 100644
+index 09ea8b9..14e6561 100644
 --- a/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerConnection.cpp
 +++ b/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerConnection.cpp
 @@ -47,6 +47,9 @@
@@ -917,6 +1311,15 @@ index 09ea8b9..1ceccd2 100644
  #include <WebCore/CookieChangeSubscription.h>
  #include <WebCore/ExceptionData.h>
  #include <WebCore/LegacySchemeRegistry.h>
+@@ -258,7 +261,7 @@ RefPtr<ServiceWorkerFetchTask> WebSWServerConnection::createFetchTask(NetworkRes
+     if (auto resultingClientIdentifier = loader.parameters().options.resultingClientIdentifier) {
+         auto topOrigin = loader.parameters().topOriginForServiceWorkers(request.url());
+         RefPtr registration = server->doRegistrationMatchingSync(topOrigin, request.url());
+-        if (!registration)
++        if (!registration || !isOfThis(registration->key()))
+             return nullptr;
+ 
+         serviceWorkerRegistrationIdentifier = registration->identifier();
 @@ -274,7 +277,7 @@ RefPtr<ServiceWorkerFetchTask> WebSWServerConnection::createFetchTask(NetworkRes
          serviceWorkerRegistrationIdentifier = *loader.parameters().serviceWorkerRegistrationIdentifier;
      }
@@ -926,6 +1329,15 @@ index 09ea8b9..1ceccd2 100644
      RefPtr worker = registration ? registration->activeWorker() : nullptr;
      if (!worker) {
          SWSERVERCONNECTION_RELEASE_LOG_ERROR("startFetch: DidNotHandle because no active worker for registration %" PRIu64, serviceWorkerRegistrationIdentifier->toUInt64());
+@@ -315,7 +318,7 @@ RefPtr<ServiceWorkerFetchTask> WebSWServerConnection::createFetchTask(NetworkRes
+ 
+     if (!cacheName.isNull()) {
+         Ref storageManager = session()->storageManager();
+-        return ServiceWorkerFetchTask::fromCache(loader, storageManager.get(), ResourceRequest { request }, WTF::move(cacheName));
++        return ServiceWorkerFetchTask::fromCache(loader, storageManager.get(), registration->key().clientOrigin(), ResourceRequest { request }, WTF::move(cacheName));
+     }
+ 
+     if (worker->hasTimedOutAnyFetchTasks()) {
 @@ -390,13 +393,13 @@ void WebSWServerConnection::postMessageToServiceWorker(ServiceWorkerIdentifier d
      if (!server)
          return;
@@ -942,7 +1354,19 @@ index 09ea8b9..1ceccd2 100644
              sourceData = ServiceWorkerOrClientData { sourceWorker->data() };
      }, [&](ScriptExecutionContextIdentifier identifier) {
          if (auto clientData = destinationWorker->findClientByIdentifier(identifier))
-@@ -432,6 +435,15 @@ void WebSWServerConnection::scheduleJobInServer(ServiceWorkerJobData&& jobData)
+@@ -406,6 +409,11 @@ void WebSWServerConnection::postMessageToServiceWorker(ServiceWorkerIdentifier d
+     if (!sourceData)
+         return;
+ 
++#if PLATFORM(THYLACINE)
++    // The worker's process is entered as the owner of the message's ports.
++    if (CheckedRef registry = networkProcess().messagePortChannelRegistry(); !registry->mayHandOver(message.transferredPorts.span(), identifier()))
++        return;
++#endif
+     // It's possible this specific worker cannot be re-run (e.g. its registration has been removed)
+     server->runServiceWorkerIfNecessary(destinationIdentifier, [protectedThis = Ref { *this }, destinationIdentifier, message = WTF::move(message), sourceData = WTF::move(*sourceData)](auto* contextConnection) mutable {
+         if (!contextConnection)
+@@ -432,6 +440,15 @@ void WebSWServerConnection::scheduleJobInServer(ServiceWorkerJobData&& jobData)
          return;
      }
  
@@ -958,7 +1382,7 @@ index 09ea8b9..1ceccd2 100644
      SWSERVERCONNECTION_RELEASE_LOG("Scheduling ServiceWorker job %s in server", jobData.identifier().loggingString().utf8().data());
      ASSERT(identifier() == jobData.connectionIdentifier());
  
-@@ -471,7 +483,7 @@ void WebSWServerConnection::scheduleUnregisterJobInServer(ServiceWorkerJobIdenti
+@@ -471,7 +488,7 @@ void WebSWServerConnection::scheduleUnregisterJobInServer(ServiceWorkerJobIdenti
      if (!server)
          return completionHandler(false);
  
@@ -967,7 +1391,7 @@ index 09ea8b9..1ceccd2 100644
      if (!registration)
          return completionHandler(false);
  
-@@ -538,7 +550,11 @@ void WebSWServerConnection::registerServiceWorkerClient(WebCore::ClientOrigin&&
+@@ -538,7 +555,11 @@ void WebSWServerConnection::registerServiceWorkerClient(WebCore::ClientOrigin&&
      if (!checkTopOrigin(clientOrigin.topOrigin))
          return;
  
@@ -980,7 +1404,7 @@ index 09ea8b9..1ceccd2 100644
  }
  
  void WebSWServerConnection::registerServiceWorkerClientInternal(WebCore::ClientOrigin&& clientOrigin, ServiceWorkerClientData&& data, const std::optional<ServiceWorkerRegistrationIdentifier>& controllingServiceWorkerRegistrationIdentifier, String&& userAgent, WebCore::SWServer::IsBeingCreatedClient isBeingCreatedClient)
-@@ -675,7 +691,7 @@ void WebSWServerConnection::subscribeToPushService(WebCore::ServiceWorkerRegistr
+@@ -675,7 +696,7 @@ void WebSWServerConnection::subscribeToPushService(WebCore::ServiceWorkerRegistr
          return;
      }
  
@@ -989,7 +1413,7 @@ index 09ea8b9..1ceccd2 100644
      if (!registration) {
          completionHandler(makeUnexpected(ExceptionData { ExceptionCode::InvalidStateError, "Subscribing for push requires an active service worker"_s }));
          return;
-@@ -712,7 +728,7 @@ void WebSWServerConnection::unsubscribeFromPushService(WebCore::ServiceWorkerReg
+@@ -712,7 +733,7 @@ void WebSWServerConnection::unsubscribeFromPushService(WebCore::ServiceWorkerReg
          return;
      }
  
@@ -998,7 +1422,7 @@ index 09ea8b9..1ceccd2 100644
      if (!registration) {
          completionHandler(makeUnexpected(ExceptionData { ExceptionCode::InvalidStateError, "Unsubscribing from push requires a service worker"_s }));
          return;
-@@ -741,7 +757,7 @@ void WebSWServerConnection::getPushSubscription(WebCore::ServiceWorkerRegistrati
+@@ -741,7 +762,7 @@ void WebSWServerConnection::getPushSubscription(WebCore::ServiceWorkerRegistrati
          return;
      }
  
@@ -1007,7 +1431,7 @@ index 09ea8b9..1ceccd2 100644
      if (!registration) {
          completionHandler(makeUnexpected(ExceptionData { ExceptionCode::InvalidStateError, "Getting push subscription requires a service worker"_s }));
          return;
-@@ -770,7 +786,7 @@ void WebSWServerConnection::getPushPermissionState(WebCore::ServiceWorkerRegistr
+@@ -770,7 +791,7 @@ void WebSWServerConnection::getPushPermissionState(WebCore::ServiceWorkerRegistr
          return;
      }
  
@@ -1016,7 +1440,7 @@ index 09ea8b9..1ceccd2 100644
      if (!registration) {
          completionHandler(makeUnexpected(ExceptionData { ExceptionCode::InvalidStateError, "Getting push permission state requires a service worker"_s }));
          return;
-@@ -802,7 +818,7 @@ void WebSWServerConnection::terminateWorkerFromClient(ServiceWorkerIdentifier se
+@@ -802,7 +823,7 @@ void WebSWServerConnection::terminateWorkerFromClient(ServiceWorkerIdentifier se
      RefPtr server = this->server();
      if (!server)
          return callback();
@@ -1025,7 +1449,7 @@ index 09ea8b9..1ceccd2 100644
      if (!worker)
          return callback();
      worker->terminate(WTF::move(callback));
-@@ -810,7 +826,12 @@ void WebSWServerConnection::terminateWorkerFromClient(ServiceWorkerIdentifier se
+@@ -810,7 +831,12 @@ void WebSWServerConnection::terminateWorkerFromClient(ServiceWorkerIdentifier se
  
  void WebSWServerConnection::whenServiceWorkerIsTerminatedForTesting(WebCore::ServiceWorkerIdentifier identifier, CompletionHandler<void()>&& completionHandler)
  {
@@ -1038,7 +1462,7 @@ index 09ea8b9..1ceccd2 100644
      if (!worker || worker->isNotRunning())
          return completionHandler();
      worker->whenTerminated(WTF::move(completionHandler));
-@@ -877,7 +898,7 @@ void WebSWServerConnection::enableNavigationPreload(WebCore::ServiceWorkerRegist
+@@ -877,7 +903,7 @@ void WebSWServerConnection::enableNavigationPreload(WebCore::ServiceWorkerRegist
          callback(ExceptionData { ExceptionCode::InvalidStateError, "No server"_s });
          return;
      }
@@ -1047,7 +1471,7 @@ index 09ea8b9..1ceccd2 100644
      if (!registration) {
          callback(ExceptionData { ExceptionCode::InvalidStateError, "No registration"_s });
          return;
-@@ -892,7 +913,7 @@ void WebSWServerConnection::disableNavigationPreload(WebCore::ServiceWorkerRegis
+@@ -892,7 +918,7 @@ void WebSWServerConnection::disableNavigationPreload(WebCore::ServiceWorkerRegis
          callback(ExceptionData { ExceptionCode::InvalidStateError, "No server"_s });
          return;
      }
@@ -1056,7 +1480,7 @@ index 09ea8b9..1ceccd2 100644
      if (!registration) {
          callback(ExceptionData { ExceptionCode::InvalidStateError, "No registration"_s });
          return;
-@@ -907,7 +928,7 @@ void WebSWServerConnection::setNavigationPreloadHeaderValue(WebCore::ServiceWork
+@@ -907,7 +933,7 @@ void WebSWServerConnection::setNavigationPreloadHeaderValue(WebCore::ServiceWork
          callback(ExceptionData { ExceptionCode::InvalidStateError, "No server"_s });
          return;
      }
@@ -1065,7 +1489,7 @@ index 09ea8b9..1ceccd2 100644
      if (!registration) {
          callback(ExceptionData { ExceptionCode::InvalidStateError, "No registration"_s });
          return;
-@@ -922,7 +943,7 @@ void WebSWServerConnection::getNavigationPreloadState(WebCore::ServiceWorkerRegi
+@@ -922,7 +948,7 @@ void WebSWServerConnection::getNavigationPreloadState(WebCore::ServiceWorkerRegi
          callback(makeUnexpected(ExceptionData { ExceptionCode::InvalidStateError, { } }));
          return;
      }
@@ -1074,7 +1498,7 @@ index 09ea8b9..1ceccd2 100644
      if (!registration) {
          callback(makeUnexpected(ExceptionData { ExceptionCode::InvalidStateError, { } }));
          return;
-@@ -980,7 +1001,7 @@ void WebSWServerConnection::addCookieChangeSubscriptions(WebCore::ServiceWorkerR
+@@ -980,7 +1006,7 @@ void WebSWServerConnection::addCookieChangeSubscriptions(WebCore::ServiceWorkerR
          callback({ });
          return;
      }
@@ -1083,7 +1507,7 @@ index 09ea8b9..1ceccd2 100644
      if (!registration) {
          SWSERVERCONNECTION_RELEASE_LOG_ERROR("AddCookieChangeSubscriptions: Did not handle because no valid registration for registration identifier %" PRIu64, registrationIdentifier.toUInt64());
          // FIXME: Spec is not clear about this case at this point and wpt test expects no error (https://github.com/WICG/cookie-store/issues/237).
-@@ -999,7 +1020,7 @@ void WebSWServerConnection::removeCookieChangeSubscriptions(WebCore::ServiceWork
+@@ -999,7 +1025,7 @@ void WebSWServerConnection::removeCookieChangeSubscriptions(WebCore::ServiceWork
          callback({ });
          return;
      }
@@ -1092,7 +1516,7 @@ index 09ea8b9..1ceccd2 100644
      if (!registration) {
          SWSERVERCONNECTION_RELEASE_LOG_ERROR("RemoveCookieChangeSubscriptions: Did not handle because no valid registration for registration identifier %" PRIu64, registrationIdentifier.toUInt64());
          // FIXME: Spec is not clear about this case at this point and wpt test expects no error (https://github.com/WICG/cookie-store/issues/237).
-@@ -1018,7 +1039,7 @@ void WebSWServerConnection::cookieChangeSubscriptions(WebCore::ServiceWorkerRegi
+@@ -1018,7 +1044,7 @@ void WebSWServerConnection::cookieChangeSubscriptions(WebCore::ServiceWorkerRegi
          callback({ });
          return;
      }
@@ -1101,7 +1525,7 @@ index 09ea8b9..1ceccd2 100644
      if (!registration) {
          SWSERVERCONNECTION_RELEASE_LOG_ERROR("CookieChangeSubscriptions: Did not handle because no valid registration for registration identifier %" PRIu64, registrationIdentifier.toUInt64());
          // FIXME: Spec is not clear about this case at this point and wpt test expects no error (https://github.com/WICG/cookie-store/issues/237).
-@@ -1036,6 +1057,10 @@ void WebSWServerConnection::addRoutes(WebCore::ServiceWorkerRegistrationIdentifi
+@@ -1036,6 +1062,10 @@ void WebSWServerConnection::addRoutes(WebCore::ServiceWorkerRegistrationIdentifi
          callback(makeUnexpected(WebCore::ExceptionData { ExceptionCode::TypeError, "Internal error"_s }));
          return;
      }
@@ -1112,7 +1536,7 @@ index 09ea8b9..1ceccd2 100644
      server->addRoutes(registrationIdentifier, WTF::move(routes), WTF::move(callback));
  }
  
-@@ -1059,6 +1084,49 @@ void WebSWServerConnection::reportNetworkUsageToWorkerClient(WebCore::ScriptExec
+@@ -1059,6 +1089,49 @@ void WebSWServerConnection::reportNetworkUsageToWorkerClient(WebCore::ScriptExec
  }
  #endif
  
@@ -1183,10 +1607,37 @@ index 095bada..7ec94eb 100644
      URL clientURLFromIdentifier(WebCore::ServiceWorkerOrClientIdentifier);
  
 diff --git a/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerToContextConnection.cpp b/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerToContextConnection.cpp
-index 9c30d97..d4381b7 100644
+index 9c30d97..5c0ac1d 100644
 --- a/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerToContextConnection.cpp
 +++ b/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerToContextConnection.cpp
-@@ -138,7 +138,7 @@ void WebSWServerToContextConnection::postMessageToServiceWorkerClient(const Scri
+@@ -37,6 +37,7 @@
+ #include "ServiceWorkerFetchTaskMessages.h"
+ #include "WebSWContextManagerConnectionMessages.h"
+ #include "WebSWServerConnection.h"
++#include <WebCore/MessagePortChannelRegistry.h>
+ #include <WebCore/NotificationData.h>
+ #include <WebCore/NotificationPayload.h>
+ #include <WebCore/SWServer.h>
+@@ -132,13 +133,25 @@ uint64_t WebSWServerToContextConnection::messageSenderDestinationID() const
+ void WebSWServerToContextConnection::postMessageToServiceWorkerClient(const ScriptExecutionContextIdentifier& destinationIdentifier, const MessageWithMessagePorts& message, ServiceWorkerIdentifier sourceIdentifier, const SecurityOriginData& sourceOrigin)
+ {
+     RefPtr server = this->server();
++#if PLATFORM(THYLACINE)
++    // Only a worker of this site speaks here. Whose it is its registration says, and its ports are this process's own.
++    RefPtr worker = server ? workerOfThisSite(sourceIdentifier) : nullptr;
++    RefPtr networkProcess = this->networkProcess();
++    if (!worker || !networkProcess)
++        return;
++    if (CheckedRef registry = networkProcess->messagePortChannelRegistry(); !registry->mayHandOver(message.transferredPorts.span(), webProcessIdentifier()))
++        return;
++    auto origin = worker->origin().clientOrigin;
++#else
++    auto& origin = sourceOrigin;
++#endif
+     if (RefPtr connection = server ? server->connection(destinationIdentifier.processIdentifier()) : nullptr)
+-        connection->postMessageToServiceWorkerClient(destinationIdentifier, message, sourceIdentifier, sourceOrigin);
++        connection->postMessageToServiceWorkerClient(destinationIdentifier, message, sourceIdentifier, origin);
+ }
  
  void WebSWServerToContextConnection::skipWaiting(ServiceWorkerIdentifier serviceWorkerIdentifier, CompletionHandler<void()>&& callback)
  {
@@ -1195,7 +1646,7 @@ index 9c30d97..d4381b7 100644
          MESSAGE_CHECK(worker->isTerminating() || worker->registration());
          worker->skipWaiting();
      }
-@@ -255,7 +255,7 @@ void WebSWServerToContextConnection::setAsInspected(ServiceWorkerIdentifier serv
+@@ -255,7 +268,7 @@ void WebSWServerToContextConnection::setAsInspected(ServiceWorkerIdentifier serv
  #if ENABLE(WEB_PUSH_NOTIFICATIONS)
      if (isInspected) {
          CheckedPtr session = protect(m_connection)->networkSession();
@@ -1204,7 +1655,7 @@ index 9c30d97..d4381b7 100644
  
          if (session && worker) {
              auto scopeURL = worker->registrationKey().scope();
-@@ -282,7 +282,7 @@ void WebSWServerToContextConnection::workerTerminated(ServiceWorkerIdentifier se
+@@ -282,7 +295,7 @@ void WebSWServerToContextConnection::workerTerminated(ServiceWorkerIdentifier se
  
  void WebSWServerToContextConnection::didFinishActivation(WebCore::ServiceWorkerIdentifier serviceWorkerIdentifier)
  {
@@ -1213,7 +1664,7 @@ index 9c30d97..d4381b7 100644
      if (!worker)
          return;
  
-@@ -296,7 +296,7 @@ void WebSWServerToContextConnection::didFinishActivation(WebCore::ServiceWorkerI
+@@ -296,7 +309,7 @@ void WebSWServerToContextConnection::didFinishActivation(WebCore::ServiceWorkerI
  
  void WebSWServerToContextConnection::didFinishInstall(const std::optional<WebCore::ServiceWorkerJobDataIdentifier>& jobDataIdentifier, WebCore::ServiceWorkerIdentifier serviceWorkerIdentifier, bool wasSuccessful)
  {
@@ -1222,7 +1673,7 @@ index 9c30d97..d4381b7 100644
      if (!worker)
          return;
  
-@@ -339,7 +339,7 @@ void WebSWServerToContextConnection::openWindow(WebCore::ServiceWorkerIdentifier
+@@ -339,7 +352,7 @@ void WebSWServerToContextConnection::openWindow(WebCore::ServiceWorkerIdentifier
          return;
      }
  
@@ -1231,7 +1682,7 @@ index 9c30d97..d4381b7 100644
      if (!worker) {
          callback(makeUnexpected(ExceptionData { ExceptionCode::TypeError, "No remaining service worker"_s }));
          return;
-@@ -367,7 +367,7 @@ void WebSWServerToContextConnection::openWindow(WebCore::ServiceWorkerIdentifier
+@@ -367,7 +380,7 @@ void WebSWServerToContextConnection::openWindow(WebCore::ServiceWorkerIdentifier
  void WebSWServerToContextConnection::reportConsoleMessage(WebCore::ServiceWorkerIdentifier serviceWorkerIdentifier, MessageSource source, MessageLevel level, const String& message, uint64_t requestIdentifier)
  {
      RefPtr server = this->server();
@@ -1240,7 +1691,7 @@ index 9c30d97..d4381b7 100644
      if (!worker)
          return;
      sendToParentProcess(Messages::NetworkProcessProxy::ReportConsoleMessage { m_connection->sessionID(), worker->scriptURL(), worker->origin().clientOrigin, source, level, message, requestIdentifier });
-@@ -437,7 +437,7 @@ void WebSWServerToContextConnection::focus(ScriptExecutionContextIdentifier clie
+@@ -437,7 +450,7 @@ void WebSWServerToContextConnection::focus(ScriptExecutionContextIdentifier clie
  
  void WebSWServerToContextConnection::navigate(ScriptExecutionContextIdentifier clientIdentifier, ServiceWorkerIdentifier serviceWorkerIdentifier, const URL& url, CompletionHandler<void(Expected<std::optional<ServiceWorkerClientData>, ExceptionData>&&)>&& callback)
  {
@@ -1250,7 +1701,7 @@ index 9c30d97..d4381b7 100644
          callback(makeUnexpected(ExceptionData { ExceptionCode::TypeError, "no service worker"_s }));
          return;
 diff --git a/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServerConnection.cpp b/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServerConnection.cpp
-index 307f66f..cb93fb0 100644
+index 307f66f..8b24107 100644
 --- a/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServerConnection.cpp
 +++ b/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServerConnection.cpp
 @@ -35,6 +35,9 @@
@@ -1263,7 +1714,7 @@ index 307f66f..cb93fb0 100644
  #include <WebCore/Site.h>
  #include <WebCore/WorkerFetchResult.h>
  #include <wtf/TZoneMallocInlines.h>
-@@ -106,6 +109,14 @@ void WebSharedWorkerServerConnection::requestSharedWorker(WebCore::SharedWorkerK
+@@ -106,6 +109,18 @@ void WebSharedWorkerServerConnection::requestSharedWorker(WebCore::SharedWorkerK
  
      MESSAGE_CHECK(sharedWorkerObjectIdentifier.processIdentifier() == m_webProcessIdentifier);
      MESSAGE_CHECK(sharedWorkerKey.name == workerOptions.name);
@@ -1275,9 +1726,51 @@ index 307f66f..cb93fb0 100644
 +    if (isLocal(sharedWorkerKey.origin.topOrigin) || isLocal(sharedWorkerKey.origin.clientOrigin))
 +        return notifyWorkerObjectOfLoadCompletion(sharedWorkerObjectIdentifier, WebCore::ResourceError { WebCore::ResourceError::Type::AccessControl });
 +#endif
++#if PLATFORM(THYLACINE)
++    if (CheckedRef registry = m_networkProcess->messagePortChannelRegistry(); !registry->mayHandOver(singleElementSpan(port), m_webProcessIdentifier))
++        return;
++#endif
      CONNECTION_RELEASE_LOG("requestSharedWorker: sharedWorkerObjectIdentifier=%" PUBLIC_LOG_STRING, sharedWorkerObjectIdentifier.toString().utf8().data());
      if (CheckedPtr session = this->session())
          session->ensureSharedWorkerServer().requestSharedWorker(WTF::move(sharedWorkerKey), sharedWorkerObjectIdentifier, WTF::move(port), WTF::move(workerOptions));
+diff --git a/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServerToContextConnection.cpp b/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServerToContextConnection.cpp
+index 2a33868..536b481 100644
+--- a/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServerToContextConnection.cpp
++++ b/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServerToContextConnection.cpp
+@@ -105,9 +105,22 @@ void WebSharedWorkerServerToContextConnection::connectionIsNoLongerNeeded()
+         connection->sharedWorkerServerToContextConnectionIsNoLongerNeeded();
+ }
+ 
++#if PLATFORM(THYLACINE)
++// A process speaks for the shared workers of its own site, whatever number it names.
++static bool isWorkerOf(WebCore::SharedWorkerIdentifier identifier, const WebCore::RegistrableDomain& domain)
++{
++    RefPtr sharedWorker = WebSharedWorker::fromIdentifier(identifier);
++    return sharedWorker && sharedWorker->topRegistrableDomain() == domain;
++}
++#endif
++
+ void WebSharedWorkerServerToContextConnection::postErrorToWorkerObject(WebCore::SharedWorkerIdentifier sharedWorkerIdentifier, const String& errorMessage, int lineNumber, int columnNumber, const String& sourceURL, bool isErrorEvent)
+ {
+     CONTEXT_CONNECTION_RELEASE_LOG("postErrorToWorkerObject: sharedWorkerIdentifier=%" PRIu64, sharedWorkerIdentifier.toUInt64());
++#if PLATFORM(THYLACINE)
++    if (!isWorkerOf(sharedWorkerIdentifier, registrableDomain()))
++        return;
++#endif
+     if (CheckedPtr server = m_server.get())
+         server->postErrorToWorkerObject(sharedWorkerIdentifier, errorMessage, lineNumber, columnNumber, sourceURL, isErrorEvent);
+ }
+@@ -115,6 +128,10 @@ void WebSharedWorkerServerToContextConnection::postErrorToWorkerObject(WebCore::
+ void WebSharedWorkerServerToContextConnection::sharedWorkerTerminated(WebCore::SharedWorkerIdentifier sharedWorkerIdentifier)
+ {
+     CONTEXT_CONNECTION_RELEASE_LOG("sharedWorkerTerminated: sharedWorkerIdentifier=%" PRIu64, sharedWorkerIdentifier.toUInt64());
++#if PLATFORM(THYLACINE)
++    if (!isWorkerOf(sharedWorkerIdentifier, registrableDomain()))
++        return;
++#endif
+     if (CheckedPtr server = m_server.get())
+         server->sharedWorkerTerminated(sharedWorkerIdentifier);
+ }
 diff --git a/Source/WebKit/NetworkProcess/curl/NetworkProcessMainCurl.cpp b/Source/WebKit/NetworkProcess/curl/NetworkProcessMainCurl.cpp
 index d01bd56..bea6bda 100644
 --- a/Source/WebKit/NetworkProcess/curl/NetworkProcessMainCurl.cpp
@@ -1305,7 +1798,7 @@ index d01bd56..bea6bda 100644
  }
  
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageCache.cpp b/Source/WebKit/NetworkProcess/storage/CacheStorageCache.cpp
-index 59c894b..821923d 100644
+index 59c894b..0c4d685 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageCache.cpp
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageCache.cpp
 @@ -26,6 +26,8 @@
@@ -1329,17 +1822,24 @@ index 59c894b..821923d 100644
  void CacheStorageCache::getSize(CompletionHandler<void(uint64_t)>&& callback)
  {
      assertIsOnCorrectQueue();
-@@ -311,6 +318,10 @@ void CacheStorageCache::putRecords(Vector<WebCore::DOMCacheEngine::CrossThreadRe
+@@ -311,10 +318,17 @@ void CacheStorageCache::putRecords(Vector<WebCore::DOMCacheEngine::CrossThreadRe
      CheckedUint64 spaceAvailable = 0;
      bool isSpaceRequestedValid = true;
      auto cacheStorageRecords = WTF::map(WTF::move(records), [&](WebCore::DOMCacheEngine::CrossThreadRecord&& record) {
 +#if PLATFORM(THYLACINE)
 +        // How large it is has been said by the page's process.
-+        record.responseBodySize = std::max(record.responseBodySize, sizeInMemory(record.request, record.response, record.responseBody));
++        record.responseBodySize = std::max(record.responseBodySize, sizeInMemory(record.request, record.options, record.referrer, record.response, record.responseBody));
 +#endif
          if (isSpaceRequestedValid) {
              spaceRequested += record.responseBodySize;
++#if !PLATFORM(THYLACINE)
++            // Here what is replaced counts until it is gone: for a while both are there, and it keeps the older request.
              if (auto* existingRecord = findExistingRecord(record.request))
+                 spaceAvailable += existingRecord->size();
++#endif
+             if (spaceRequested.hasOverflowed() || spaceAvailable.hasOverflowed())
+                 isSpaceRequestedValid = false;
+             else {
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageCache.h b/Source/WebKit/NetworkProcess/storage/CacheStorageCache.h
 index 92da018..acd3267 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageCache.h
@@ -1414,7 +1914,7 @@ index 054921a..fe9f120 100644
      String representationString();
      FileSystem::Salt salt() const { return m_salt; }
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageMemoryStore.cpp b/Source/WebKit/NetworkProcess/storage/CacheStorageMemoryStore.cpp
-index aa43a76..89bbba9 100644
+index aa43a76..a777858 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageMemoryStore.cpp
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageMemoryStore.cpp
 @@ -26,6 +26,7 @@
@@ -1433,13 +1933,25 @@ index aa43a76..89bbba9 100644
 +{
 +    uint64_t result = 0;
 +    for (auto& record : m_records.values())
-+        result += sizeInMemory(record->request, record->responseData, record->responseBody) + 4 * costOfEntry;
++        result += record->responseBodySize + 4 * costOfEntry;
 +    return result;
 +}
 +
  void CacheStorageMemoryStore::readAllRecordInfos(ReadAllRecordInfosCallback&& callback)
  {
      callback(WTF::map(m_records.values(), [](const auto& record) {
+@@ -69,8 +78,10 @@ void CacheStorageMemoryStore::deleteRecords(const Vector<CacheStorageRecordInfor
+ 
+ void CacheStorageMemoryStore::writeRecords(Vector<CacheStorageRecord>&& records, WriteRecordsCallback&& callback)
+ {
+-    for (auto&& record : records)
++    for (auto&& record : records) {
++        record.responseBodySize = std::max(record.responseBodySize, sizeInMemory(record.request, record.options, record.referrer, record.responseData, record.responseBody));
+         m_records.set(record.info.identifier(), makeUnique<CacheStorageRecord>(WTF::move(record)));
++    }
+ 
+     callback(true);
+ }
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageMemoryStore.h b/Source/WebKit/NetworkProcess/storage/CacheStorageMemoryStore.h
 index fdd6f01..f105780 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageMemoryStore.h
@@ -1465,7 +1977,7 @@ index 353dfcc..8269723 100644
  protected:
      CacheStorageStore() = default;
 diff --git a/Source/WebKit/NetworkProcess/storage/IDBStorageManager.cpp b/Source/WebKit/NetworkProcess/storage/IDBStorageManager.cpp
-index d85bc69..2f6ce34 100644
+index d85bc69..3cb7609 100644
 --- a/Source/WebKit/NetworkProcess/storage/IDBStorageManager.cpp
 +++ b/Source/WebKit/NetworkProcess/storage/IDBStorageManager.cpp
 @@ -217,6 +217,14 @@ bool IDBStorageManager::isActive() const
@@ -1483,7 +1995,7 @@ index d85bc69..2f6ce34 100644
  bool IDBStorageManager::hasDataInMemory() const
  {
      return std::ranges::any_of(m_databases.values(), [&](auto& database) {
-@@ -342,9 +350,11 @@ void IDBStorageManager::unregisterTransaction(WebCore::IDBServer::UniqueIDBDatab
+@@ -342,20 +350,22 @@ void IDBStorageManager::unregisterTransaction(WebCore::IDBServer::UniqueIDBDatab
  std::unique_ptr<WebCore::IDBServer::IDBBackingStore> IDBStorageManager::createBackingStore(const WebCore::IDBDatabaseIdentifier& identifier)
  {
      if (m_path.isEmpty() || identifier.isTransient()) {
@@ -1498,11 +2010,30 @@ index d85bc69..2f6ce34 100644
      }
  
      auto name = WebCore::SQLiteFileSystem::computeHashForFileName(identifier.databaseName());
+     return makeUnique<WebCore::IDBServer::SQLiteIDBBackingStore>(identifier, FileSystem::pathByAppendingComponent(m_path, name));
+ }
+ 
+-void IDBStorageManager::requestSpace(const WebCore::ClientOrigin&, uint64_t size, CompletionHandler<void(bool)>&& completionHandler)
++void IDBStorageManager::requestSpace(const WebCore::IDBDatabaseIdentifier& identifier, uint64_t size, CompletionHandler<void(bool)>&& completionHandler)
+ {
+     if (m_isClosing)
+         return completionHandler(size ? false : true);
+-    m_quotaCheckFunction(size, WTF::move(completionHandler));
++    m_quotaCheckFunction(size, m_path.isEmpty() || identifier.isTransient(), WTF::move(completionHandler));
+ }
+ 
+ void IDBStorageManager::handleLowMemoryWarning()
 diff --git a/Source/WebKit/NetworkProcess/storage/IDBStorageManager.h b/Source/WebKit/NetworkProcess/storage/IDBStorageManager.h
-index 39d1769..6e191b9 100644
+index 39d1769..6bfc9af 100644
 --- a/Source/WebKit/NetworkProcess/storage/IDBStorageManager.h
 +++ b/Source/WebKit/NetworkProcess/storage/IDBStorageManager.h
-@@ -60,6 +60,7 @@ public:
+@@ -55,11 +55,12 @@ public:
+     static HashSet<WebCore::ClientOrigin> originsOfIDBStorageData(const String& rootDirectory);
+     static bool migrateOriginData(const String& oldOriginDirectory, const String& newOriginDirectory);
+ 
+-    using QuotaCheckFunction = Function<void(uint64_t spaceRequested, CompletionHandler<void(bool)>&&)>;
++    using QuotaCheckFunction = Function<void(uint64_t spaceRequested, bool isInMemory, CompletionHandler<void(bool)>&&)>;
+     IDBStorageManager(const String& path, IDBStorageRegistry&, QuotaCheckFunction&&, bool useSQLiteMemoryBackingStore);
      ~IDBStorageManager();
      bool NODELETE isActive() const;
      bool hasDataInMemory() const;
@@ -1510,6 +2041,15 @@ index 39d1769..6e191b9 100644
      void closeDatabasesForDeletion();
      void stopDatabaseActivitiesForSuspend();
      void handleLowMemoryWarning();
+@@ -79,7 +80,7 @@ private:
+     void registerTransaction(WebCore::IDBServer::UniqueIDBDatabaseTransaction&) final;
+     void unregisterTransaction(WebCore::IDBServer::UniqueIDBDatabaseTransaction&) final;
+     std::unique_ptr<WebCore::IDBServer::IDBBackingStore> createBackingStore(const WebCore::IDBDatabaseIdentifier&) final;
+-    void requestSpace(const WebCore::ClientOrigin&, uint64_t size, CompletionHandler<void(bool)>&&) final;
++    void requestSpace(const WebCore::IDBDatabaseIdentifier&, uint64_t size, CompletionHandler<void(bool)>&&) final;
+ 
+     String m_path;
+     const CheckedRef<IDBStorageRegistry> m_registry;
 diff --git a/Source/WebKit/NetworkProcess/storage/LocalStorageManager.cpp b/Source/WebKit/NetworkProcess/storage/LocalStorageManager.cpp
 index c4e65e0..3a90bb0 100644
 --- a/Source/WebKit/NetworkProcess/storage/LocalStorageManager.cpp
@@ -1553,7 +2093,7 @@ index cca4e75..f3ebc8a 100644
      Ref<MemoryStorageArea> clone() const;
  
 diff --git a/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.cpp b/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.cpp
-index 1d6637c..3e2dc9d 100644
+index 1d6637c..60c37a3 100644
 --- a/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.cpp
 +++ b/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.cpp
 @@ -44,6 +44,9 @@
@@ -1585,22 +2125,31 @@ index 1d6637c..3e2dc9d 100644
          m_temporaryBlobPathsByConnection.remove(connection);
          if (m_allowedSitesForConnections)
              m_allowedSitesForConnections->remove(connection);
-@@ -786,11 +795,34 @@ OriginQuotaManager::Parameters NetworkStorageManager::originQuotaManagerParamete
+@@ -786,11 +795,43 @@ OriginQuotaManager::Parameters NetworkStorageManager::originQuotaManagerParamete
      return { roundedQuota, roundedStandardReportedQuota, WTF::move(increaseQuotaFunction), WTF::move(notifySpaceGrantedFunction) };
  }
  
++// All names and ports of one website count together. Whatever is no website counts by itself.
++static WebCore::SecurityOriginData countedAs(const WebCore::SecurityOriginData& topOrigin)
++{
++    if (topOrigin.protocol() != "http"_s && topOrigin.protocol() != "https"_s)
++        return topOrigin;
++    return { "https"_s, WebCore::RegistrableDomain { topOrigin }.string(), std::nullopt };
++}
++
 +Ref<OriginQuotaManager> NetworkStorageManager::quotaInMemory(const WebCore::SecurityOriginData& topOrigin)
 +{
 +    assertIsCurrent(workQueue());
 +
-+    return m_quotasInMemory.ensure(topOrigin, [&] {
++    auto name = countedAs(topOrigin);
++    return m_quotasInMemory.ensure(name, [&] {
 +        static constexpr uint64_t most = 64 * MB;
 +        // It goes with this object, and everybody who asks it does so on this queue.
-+        return OriginQuotaManager::create({ most, most, { }, { }, true }, [this, topOrigin]() -> uint64_t {
++        return OriginQuotaManager::create({ most, most, { }, { }, true }, [this, name]() -> uint64_t {
 +            assertIsCurrent(workQueue());
 +            uint64_t result = 0;
 +            for (auto& [origin, manager] : m_originStorageManagers) {
-+                if (manager && origin.topOrigin == topOrigin)
++                if (manager && countedAs(origin.topOrigin) == name)
 +                    result += manager->memorySize();
 +            }
 +            return result;
@@ -1620,22 +2169,24 @@ index 1d6637c..3e2dc9d 100644
          auto originDirectory = originDirectoryPath(m_path, origin, m_salt);
          auto localStoragePath = LocalStorageManager::localStorageFilePath(m_customLocalStoragePath, origin);
          auto idbStoragePath = IDBStorageManager::idbStorageOriginDirectory(m_customIDBStoragePath, origin);
-@@ -800,7 +832,13 @@ CheckedRef<OriginStorageManager> NetworkStorageManager::originStorageManager(con
+@@ -800,7 +841,15 @@ CheckedRef<OriginStorageManager> NetworkStorageManager::originStorageManager(con
              if (connection)
                  IPC::Connection::send(*connection, Messages::NetworkProcessProxy::IncreaseQuota(sessionID, origin, identifier, currentQuota, currentUsage, requestedIncrease), 0);
          };
 -        return makeUnique<OriginStorageManager>(originQuotaManagerParameters(origin), WTF::move(originDirectory), WTF::move(localStoragePath), WTF::move(idbStoragePath), WTF::move(cacheStoragePath), m_unifiedOriginStorageLevel);
 +        RefPtr<OriginQuotaManager> sharedQuotaManager;
++        RefPtr<OriginQuotaManager> quotaManagerInMemory;
 +#if PLATFORM(THYLACINE)
-+        // A browser that keeps nothing has websites' things in memory as well.
++        // The databases of another website's frame are in memory, and in a browser that keeps nothing everything is.
++        quotaManagerInMemory = quotaInMemory(origin.topOrigin);
 +        if (originDirectory.isEmpty() && idbStoragePath.isEmpty() && cacheStoragePath.isEmpty())
-+            sharedQuotaManager = quotaInMemory(origin.topOrigin);
++            sharedQuotaManager = quotaManagerInMemory;
 +#endif
-+        return makeUnique<OriginStorageManager>(originQuotaManagerParameters(origin), WTF::move(originDirectory), WTF::move(localStoragePath), WTF::move(idbStoragePath), WTF::move(cacheStoragePath), m_unifiedOriginStorageLevel, WTF::move(sharedQuotaManager));
++        return makeUnique<OriginStorageManager>(originQuotaManagerParameters(origin), WTF::move(originDirectory), WTF::move(localStoragePath), WTF::move(idbStoragePath), WTF::move(cacheStoragePath), m_unifiedOriginStorageLevel, WTF::move(sharedQuotaManager), WTF::move(quotaManagerInMemory));
      }).iterator->value;
  
      if (shouldWriteOriginFile == ShouldWriteOriginFile::Yes)
-@@ -1887,6 +1925,14 @@ bool NetworkStorageManager::isSiteAllowedForConnection(IPC::Connection::UniqueID
+@@ -1887,6 +1936,14 @@ bool NetworkStorageManager::isSiteAllowedForConnection(IPC::Connection::UniqueID
  {
      assertIsCurrent(workQueue());
  
@@ -1650,7 +2201,7 @@ index 1d6637c..3e2dc9d 100644
      if (!m_allowedSitesForConnections)
          return true;
  
-@@ -1911,6 +1957,7 @@ bool NetworkStorageManager::canConnectionAccessSiteForWebStorage(IPC::Connection
+@@ -1911,6 +1968,7 @@ bool NetworkStorageManager::canConnectionAccessSiteForWebStorage(IPC::Connection
  {
      assertIsCurrent(workQueue());
  
@@ -1658,7 +2209,7 @@ index 1d6637c..3e2dc9d 100644
      // When storage blocking policy is AllowAll, third-party context will use non-partitioned storage,
      // but currently m_allowedSitesForConnections only tracks first-party sites, so we skip the check.
      auto isStorageBlockingPolicyAllowAll = [&]() {
-@@ -1921,6 +1968,7 @@ bool NetworkStorageManager::canConnectionAccessSiteForWebStorage(IPC::Connection
+@@ -1921,6 +1979,7 @@ bool NetworkStorageManager::canConnectionAccessSiteForWebStorage(IPC::Connection
  
      if (isStorageBlockingPolicyAllowAll())
          return true;
@@ -1666,7 +2217,7 @@ index 1d6637c..3e2dc9d 100644
  
      return isSiteAllowedForConnection(connection.uniqueID(), site);
  }
-@@ -1928,6 +1976,10 @@ bool NetworkStorageManager::canConnectionAccessSiteForWebStorage(IPC::Connection
+@@ -1928,6 +1987,10 @@ bool NetworkStorageManager::canConnectionAccessSiteForWebStorage(IPC::Connection
  void NetworkStorageManager::connectToStorageArea(IPC::Connection& connection, WebCore::StorageType type, StorageAreaMapIdentifier sourceIdentifier, std::optional<StorageNamespaceIdentifier> namespaceIdentifier, const WebCore::ClientOrigin& origin, CompletionHandler<void(std::optional<StorageAreaIdentifier>, HashMap<String, String>, uint64_t)>&& completionHandler)
  {
      ASSERT(!RunLoop::isMain());
@@ -1677,7 +2228,7 @@ index 1d6637c..3e2dc9d 100644
      STORAGE_MESSAGE_CHECK_COMPLETION(canConnectionAccessSiteForWebStorage(connection, WebCore::RegistrableDomain { origin.topOrigin }), connection, completionHandler(std::nullopt, { }, StorageAreaBase::nextMessageIdentifier()));
  
      MESSAGE_CHECK_COMPLETION(isStorageTypeEnabled(connection, type), connection, completionHandler(std::nullopt, { }, StorageAreaBase::nextMessageIdentifier()));
-@@ -1969,6 +2021,10 @@ void NetworkStorageManager::connectToStorageAreaSync(IPC::Connection& connection
+@@ -1969,6 +2032,10 @@ void NetworkStorageManager::connectToStorageAreaSync(IPC::Connection& connection
  void NetworkStorageManager::cancelConnectToStorageArea(IPC::Connection& connection, WebCore::StorageType type, std::optional<StorageNamespaceIdentifier> namespaceIdentifier, const WebCore::ClientOrigin& origin)
  {
      assertIsCurrent(workQueue());
@@ -1688,7 +2239,7 @@ index 1d6637c..3e2dc9d 100644
      STORAGE_MESSAGE_CHECK(canConnectionAccessSiteForWebStorage(connection, WebCore::RegistrableDomain { origin.topOrigin }), connection);
  
      auto iterator = m_originStorageManagers.find(origin);
-@@ -2027,6 +2083,11 @@ void NetworkStorageManager::setItem(IPC::Connection& connection, StorageAreaIden
+@@ -2027,6 +2094,11 @@ void NetworkStorageManager::setItem(IPC::Connection& connection, StorageAreaIden
  
      MESSAGE_CHECK_COMPLETION(isStorageAreaTypeEnabled(connection, storageArea->storageType()), connection, completionHandler(true, HashMap<String, String> { }));
  
@@ -1700,7 +2251,7 @@ index 1d6637c..3e2dc9d 100644
      auto result = storageArea->setItem(connection.uniqueID(), implIdentifier, WTF::move(key), WTF::move(value), WTF::move(urlString));
      hasError = !result;
      if (hasError)
-@@ -2095,6 +2156,10 @@ void NetworkStorageManager::registerFileSystemHandleRecordsForOrigin(const WebCo
+@@ -2095,6 +2167,10 @@ void NetworkStorageManager::registerFileSystemHandleRecordsForOrigin(const WebCo
  void NetworkStorageManager::openDatabase(IPC::Connection& connection, const WebCore::IDBOpenRequestData& requestData)
  {
      auto origin = requestData.databaseIdentifier().origin();
@@ -1711,7 +2262,7 @@ index 1d6637c..3e2dc9d 100644
      MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
      MESSAGE_CHECK(requestData.requestIdentifier().connectionIdentifier(), connection);
  
-@@ -2108,6 +2173,10 @@ void NetworkStorageManager::openDatabase(IPC::Connection& connection, const WebC
+@@ -2108,6 +2184,10 @@ void NetworkStorageManager::openDatabase(IPC::Connection& connection, const WebC
  void NetworkStorageManager::openDBRequestCancelled(IPC::Connection& connection, const WebCore::IDBOpenRequestData& requestData)
  {
      auto origin = requestData.databaseIdentifier().origin();
@@ -1722,7 +2273,7 @@ index 1d6637c..3e2dc9d 100644
      MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
  
      protect(idbStorageManagerForOrigin(origin))->openDBRequestCancelled(requestData);
-@@ -2116,6 +2185,10 @@ void NetworkStorageManager::openDBRequestCancelled(IPC::Connection& connection,
+@@ -2116,6 +2196,10 @@ void NetworkStorageManager::openDBRequestCancelled(IPC::Connection& connection,
  void NetworkStorageManager::deleteDatabase(IPC::Connection& connection, const WebCore::IDBOpenRequestData& requestData)
  {
      auto origin = requestData.databaseIdentifier().origin();
@@ -1733,7 +2284,7 @@ index 1d6637c..3e2dc9d 100644
      STORAGE_MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
      MESSAGE_CHECK(requestData.requestIdentifier().connectionIdentifier(), connection);
  
-@@ -2387,6 +2460,10 @@ void NetworkStorageManager::iterateCursor(IPC::Connection& connection, const Web
+@@ -2387,6 +2471,10 @@ void NetworkStorageManager::iterateCursor(IPC::Connection& connection, const Web
  
  void NetworkStorageManager::getAllDatabaseNamesAndVersions(IPC::Connection& connection, const WebCore::IDBResourceIdentifier& requestIdentifier, const WebCore::ClientOrigin& origin)
  {
@@ -1744,7 +2295,7 @@ index 1d6637c..3e2dc9d 100644
      STORAGE_MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
      MESSAGE_CHECK(requestIdentifier.connectionIdentifier(), connection);
  
-@@ -2400,6 +2477,10 @@ void NetworkStorageManager::getAllDatabaseNamesAndVersions(IPC::Connection& conn
+@@ -2400,6 +2488,10 @@ void NetworkStorageManager::getAllDatabaseNamesAndVersions(IPC::Connection& conn
  
  void NetworkStorageManager::cacheStorageOpenCache(IPC::Connection& connection, const WebCore::ClientOrigin& origin, const String& cacheName, WebCore::DOMCacheEngine::CacheIdentifierCallback&& callback)
  {
@@ -1755,7 +2306,7 @@ index 1d6637c..3e2dc9d 100644
      MESSAGE_CHECK_COMPLETION(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection, callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal)));
  
      protect(originStorageManager(origin, ShouldWriteOriginFile::Yes, ShouldUpdateOriginAccessTime::Yes)->cacheStorageManager(*m_cacheStorageRegistry, origin, m_queue.copyRef()))->openCache(cacheName, WTF::move(callback));
-@@ -2423,6 +2504,10 @@ void NetworkStorageManager::cacheStorageRemoveCache(IPC::Connection& connection,
+@@ -2423,6 +2515,10 @@ void NetworkStorageManager::cacheStorageRemoveCache(IPC::Connection& connection,
  
  void NetworkStorageManager::cacheStorageAllCaches(IPC::Connection& connection, const WebCore::ClientOrigin& origin, uint64_t updateCounter, WebCore::DOMCacheEngine::CacheInfosCallback&& callback)
  {
@@ -1766,7 +2317,7 @@ index 1d6637c..3e2dc9d 100644
      MESSAGE_CHECK_COMPLETION(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection, callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal)));
  
      protect(originStorageManager(origin)->cacheStorageManager(*m_cacheStorageRegistry, origin, m_queue.copyRef()))->allCaches(updateCounter, WTF::move(callback));
-@@ -2462,6 +2547,10 @@ void NetworkStorageManager::cacheStorageDereference(IPC::Connection& connection,
+@@ -2462,6 +2558,10 @@ void NetworkStorageManager::cacheStorageDereference(IPC::Connection& connection,
  
  void NetworkStorageManager::lockCacheStorage(IPC::Connection& connection, const WebCore::ClientOrigin& origin)
  {
@@ -1777,7 +2328,7 @@ index 1d6637c..3e2dc9d 100644
      STORAGE_MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
  
      protect(originStorageManager(origin)->cacheStorageManager(*m_cacheStorageRegistry, origin, m_queue.copyRef()))->lockStorage(connection.uniqueID());
-@@ -2469,6 +2558,10 @@ void NetworkStorageManager::lockCacheStorage(IPC::Connection& connection, const
+@@ -2469,6 +2569,10 @@ void NetworkStorageManager::lockCacheStorage(IPC::Connection& connection, const
  
  void NetworkStorageManager::unlockCacheStorage(IPC::Connection& connection, const WebCore::ClientOrigin& origin)
  {
@@ -1788,7 +2339,7 @@ index 1d6637c..3e2dc9d 100644
      STORAGE_MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
  
      if (RefPtr cacheStorageManager = originStorageManager(origin)->existingCacheStorageManager())
-@@ -2517,6 +2610,10 @@ void NetworkStorageManager::cacheStoragePutRecords(IPC::Connection& connection,
+@@ -2517,6 +2621,10 @@ void NetworkStorageManager::cacheStoragePutRecords(IPC::Connection& connection,
  void NetworkStorageManager::cacheStorageClearMemoryRepresentation(IPC::Connection& connection, const WebCore::ClientOrigin& origin, CompletionHandler<void()>&& callback)
  {
      assertIsCurrent(workQueue());
@@ -1912,7 +2463,7 @@ index 7215e7e..a0b9aa3 100644
  
  } // namespace WebKit
 diff --git a/Source/WebKit/NetworkProcess/storage/OriginStorageManager.cpp b/Source/WebKit/NetworkProcess/storage/OriginStorageManager.cpp
-index ecce98d..df4eb01 100644
+index ecce98d..d86ec9b 100644
 --- a/Source/WebKit/NetworkProcess/storage/OriginStorageManager.cpp
 +++ b/Source/WebKit/NetworkProcess/storage/OriginStorageManager.cpp
 @@ -89,6 +89,7 @@ public:
@@ -1938,7 +2489,7 @@ index ecce98d..df4eb01 100644
  bool OriginStorageManager::StorageBucket::hasDataInMemory() const
  {
      return (m_localStorageManager && m_localStorageManager->hasDataInMemory())
-@@ -644,18 +653,19 @@ Ref<OriginQuotaManager> OriginStorageManager::createQuotaManager(OriginQuotaMana
+@@ -644,18 +653,20 @@ Ref<OriginQuotaManager> OriginStorageManager::createQuotaManager(OriginQuotaMana
              if (!totalFileSystemStorageSize.hasOverflowed())
                  fileSystemStorageSize = totalFileSystemStorageSize;
          }
@@ -1951,17 +2502,30 @@ index ecce98d..df4eb01 100644
  }
  
 -OriginStorageManager::OriginStorageManager(OriginQuotaManager::Parameters&& parameters, String&& path, String&& customLocalStoragePath, String&& customIDBStoragePath, String&& customCacheStoragePath, UnifiedOriginStorageLevel level)
-+OriginStorageManager::OriginStorageManager(OriginQuotaManager::Parameters&& parameters, String&& path, String&& customLocalStoragePath, String&& customIDBStoragePath, String&& customCacheStoragePath, UnifiedOriginStorageLevel level, RefPtr<OriginQuotaManager>&& sharedQuotaManager)
++OriginStorageManager::OriginStorageManager(OriginQuotaManager::Parameters&& parameters, String&& path, String&& customLocalStoragePath, String&& customIDBStoragePath, String&& customCacheStoragePath, UnifiedOriginStorageLevel level, RefPtr<OriginQuotaManager>&& sharedQuotaManager, RefPtr<OriginQuotaManager>&& quotaManagerInMemory)
      : m_path(WTF::move(path))
      , m_customLocalStoragePath(WTF::move(customLocalStoragePath))
      , m_customIDBStoragePath(WTF::move(customIDBStoragePath))
      , m_customCacheStoragePath(WTF::move(customCacheStoragePath))
 -    , m_quotaManager(createQuotaManager(WTF::move(parameters)))
 +    , m_quotaManager(sharedQuotaManager ? sharedQuotaManager.releaseNonNull() : createQuotaManager(WTF::move(parameters)))
++    , m_quotaManagerInMemory(WTF::move(quotaManagerInMemory))
      , m_level(level)
  {
      ASSERT(!RunLoop::isMain());
-@@ -784,6 +794,11 @@ bool OriginStorageManager::isActive()
+@@ -722,8 +733,9 @@ SessionStorageManager* OriginStorageManager::existingSessionStorageManager()
+ 
+ IDBStorageManager& OriginStorageManager::idbStorageManager(IDBStorageRegistry& registry, bool useSQLiteMemoryBackingStore)
+ {
+-    return defaultBucket().idbStorageManager(registry, [quotaManager = ThreadSafeWeakPtr { this->quotaManager() }](uint64_t spaceRequested, CompletionHandler<void(bool)>&& completionHandler) mutable {
+-        auto strongReference = quotaManager.get();
++    Ref quotaManagerInMemory = m_quotaManagerInMemory ? *m_quotaManagerInMemory : m_quotaManager.get();
++    return defaultBucket().idbStorageManager(registry, [quotaManager = ThreadSafeWeakPtr { this->quotaManager() }, quotaManagerInMemory = ThreadSafeWeakPtr { quotaManagerInMemory.get() }](uint64_t spaceRequested, bool isInMemory, CompletionHandler<void(bool)>&& completionHandler) mutable {
++        auto strongReference = isInMemory ? quotaManagerInMemory.get() : quotaManager.get();
+         if (!strongReference)
+             return completionHandler(false);
+ 
+@@ -784,6 +796,11 @@ bool OriginStorageManager::isActive()
      return defaultBucket().isActive();
  }
  
@@ -1974,7 +2538,7 @@ index ecce98d..df4eb01 100644
  {
      return defaultBucket().hasDataInMemory();
 diff --git a/Source/WebKit/NetworkProcess/storage/OriginStorageManager.h b/Source/WebKit/NetworkProcess/storage/OriginStorageManager.h
-index 527ab62..c7c5b06 100644
+index 527ab62..b52a7c2 100644
 --- a/Source/WebKit/NetworkProcess/storage/OriginStorageManager.h
 +++ b/Source/WebKit/NetworkProcess/storage/OriginStorageManager.h
 @@ -63,7 +63,7 @@ class OriginStorageManager final : public CanMakeWeakPtr<OriginStorageManager>,
@@ -1982,7 +2546,7 @@ index 527ab62..c7c5b06 100644
      static String originFileIdentifier();
  
 -    OriginStorageManager(OriginQuotaManager::Parameters&&, String&& path, String&& cusotmLocalStoragePath, String&& customIDBStoragePath, String&& customCacheStoragePath, UnifiedOriginStorageLevel);
-+    OriginStorageManager(OriginQuotaManager::Parameters&&, String&& path, String&& cusotmLocalStoragePath, String&& customIDBStoragePath, String&& customCacheStoragePath, UnifiedOriginStorageLevel, RefPtr<OriginQuotaManager>&& sharedQuotaManager = nullptr);
++    OriginStorageManager(OriginQuotaManager::Parameters&&, String&& path, String&& cusotmLocalStoragePath, String&& customIDBStoragePath, String&& customCacheStoragePath, UnifiedOriginStorageLevel, RefPtr<OriginQuotaManager>&& sharedQuotaManager = nullptr, RefPtr<OriginQuotaManager>&& quotaManagerInMemory = nullptr);
      ~OriginStorageManager();
  
      void connectionClosed(IPC::Connection::UniqueID);
@@ -1994,6 +2558,14 @@ index 527ab62..c7c5b06 100644
      bool isEmpty();
      using DataTypeSizeMap = HashMap<WebsiteDataType, uint64_t, IntHash<WebsiteDataType>, WTF::StrongEnumHashTraits<WebsiteDataType>>;
      DataTypeSizeMap fetchDataTypesInList(OptionSet<WebsiteDataType>, bool shouldComputeSize);
+@@ -112,6 +113,7 @@ private:
+     String m_customIDBStoragePath;
+     String m_customCacheStoragePath;
+     Ref<OriginQuotaManager> m_quotaManager;
++    const RefPtr<OriginQuotaManager> m_quotaManagerInMemory;
+     UnifiedOriginStorageLevel m_level;
+     Markable<WallTime> m_originFileCreationTimestamp;
+ #if PLATFORM(IOS_FAMILY)
 diff --git a/Source/WebKit/NetworkProcess/storage/SessionStorageManager.cpp b/Source/WebKit/NetworkProcess/storage/SessionStorageManager.cpp
 index fda45c1..fe79096 100644
 --- a/Source/WebKit/NetworkProcess/storage/SessionStorageManager.cpp
@@ -3090,10 +3662,10 @@ index 0000000..da19b64
 +#endif
 diff --git b/Source/WebKit/Shared/thylacine/SizeInMemory.h b/Source/WebKit/Shared/thylacine/SizeInMemory.h
 new file mode 100644
-index 0000000..06fbabc
+index 0000000..b45040c
 --- /dev/null
 +++ b/Source/WebKit/Shared/thylacine/SizeInMemory.h
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,78 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -3121,9 +3693,14 @@ index 0000000..06fbabc
 +
 +#pragma once
 +
++#include "Encoder.h"
++#include "MessageNames.h"
++#include "WebCoreArgumentCoders.h"
 +#include <WebCore/DOMCacheEngine.h>
++#include <WebCore/FetchOptions.h>
 +#include <WebCore/FormData.h>
-+#include <WebCore/HTTPHeaderMap.h>
++#include <WebCore/ResourceRequest.h>
++#include <WebCore/ResourceResponse.h>
 +#include <WebCore/SharedBuffer.h>
 +#include <wtf/StdLibExtras.h>
 +
@@ -3132,21 +3709,26 @@ index 0000000..06fbabc
 +// What an entry takes beside its own bytes, whatever kind of store it is in.
 +static constexpr uint64_t costOfEntry = 256;
 +
-+inline uint64_t sizeInMemory(const WebCore::HTTPHeaderMap& headers)
++// All that is said in words, however it is called. Short words take several times their length, and an address is kept more than once.
++template<typename... Words> uint64_t sizeOfWords(const Words&... words)
 +{
-+    uint64_t result = 0;
-+    for (auto header : headers)
-+        result += header.key.length() + header.value.sizeInBytes() + costOfEntry / 4;
-+    return result;
++    IPC::Encoder encoder { IPC::MessageName::NetworkStorageManager_CacheStoragePutRecords, 0 };
++    (encoder << ... << words);
++    return 4 * static_cast<uint64_t>(encoder.span().size());
 +}
 +
 +inline uint64_t sizeInMemory(const WebCore::DOMCacheEngine::ResponseBody& body)
 +{
 +    return WTF::switchOn(body, [](const Ref<WebCore::FormData>& form) -> uint64_t {
-+        uint64_t result = 0;
++        uint64_t result = form->boundary().size();
 +        for (auto& element : form->elements()) {
-+            if (auto* bytes = std::get_if<Vector<uint8_t>>(&element.data))
-+                result += bytes->size();
++            result += costOfEntry / 4 + WTF::switchOn(element.data, [](const Vector<uint8_t>& bytes) -> uint64_t {
++                return bytes.size();
++            }, [](const WebCore::FormDataElement::EncodedFileData& file) -> uint64_t {
++                return file.filename.sizeInBytes();
++            }, [](const WebCore::FormDataElement::EncodedBlobData& blob) -> uint64_t {
++                return blob.url.string().sizeInBytes();
++            });
 +        }
 +        return result;
 +    }, [](const Ref<WebCore::SharedBuffer>& buffer) -> uint64_t {
@@ -3156,9 +3738,9 @@ index 0000000..06fbabc
 +    });
 +}
 +
-+inline uint64_t sizeInMemory(const WebCore::ResourceRequest& request, const WebCore::ResourceResponse::CrossThreadData& response, const WebCore::DOMCacheEngine::ResponseBody& body)
++inline uint64_t sizeInMemory(const WebCore::ResourceRequest& request, const WebCore::FetchOptions& options, const String& referrer, const WebCore::ResourceResponse::CrossThreadData& response, const WebCore::DOMCacheEngine::ResponseBody& body)
 +{
-+    return request.url().string().sizeInBytes() + sizeInMemory(request.httpHeaderFields()) + sizeInMemory(response.httpHeaderFields) + sizeInMemory(body);
++    return sizeOfWords(request, options, referrer, response) + sizeInMemory(body);
 +}
 +
 +} // namespace WebKit
@@ -3598,7 +4180,7 @@ index 9542d43..c806a38 100644
  
      RunLoop::mainSingleton().dispatch([protectedThis = Ref { *this }, child, server = WTF::move(socketPair.server)] mutable {
 diff --git a/Source/WebKit/UIProcess/Network/NetworkProcessProxy.cpp b/Source/WebKit/UIProcess/Network/NetworkProcessProxy.cpp
-index f5db2f7..50a22a7 100644
+index f5db2f7..5c13b5e 100644
 --- a/Source/WebKit/UIProcess/Network/NetworkProcessProxy.cpp
 +++ b/Source/WebKit/UIProcess/Network/NetworkProcessProxy.cpp
 @@ -347,6 +347,9 @@ void NetworkProcessProxy::getNetworkProcessConnection(WebProcessProxy& webProces
@@ -3623,6 +4205,18 @@ index f5db2f7..50a22a7 100644
      if (RefPtr frame = WebFrameProxy::webFrame(frameIdentifier))
          return frame->navigateServiceWorkerClient(documentIdentifier, url, WTF::move(callback));
      callback({ }, { });
+@@ -2060,6 +2068,11 @@ void NetworkProcessProxy::reloadExecutionContextsForOrigin(const WebCore::Client
+ 
+ void NetworkProcessProxy::addAllowedFirstPartyForCookies(WebProcessProxy& webProcessProxy, const WebCore::Site& firstPartyForCookies, LoadedWebArchive loadedWebArchive, CompletionHandler<void()>&& completionHandler)
+ {
++#if PLATFORM(THYLACINE)
++    // An address may have a host and still be no website's (about://host/). It lets nobody in anywhere.
++    if (!firstPartyForCookies.domain().isEmpty() && firstPartyForCookies.protocol() != "http"_s && firstPartyForCookies.protocol() != "https"_s)
++        return completionHandler();
++#endif
+     webProcessProxy.addAllowedFirstPartyForCookies(firstPartyForCookies, loadedWebArchive);
+ 
+     auto& pair = m_allowedFirstPartiesForCookies.ensure(webProcessProxy, [] {
 diff --git a/Source/WebKit/UIProcess/ProvisionalPageProxy.cpp b/Source/WebKit/UIProcess/ProvisionalPageProxy.cpp
 index 097b2e9..295db51 100644
 --- a/Source/WebKit/UIProcess/ProvisionalPageProxy.cpp
@@ -4210,7 +4804,7 @@ index 72b27ed..5a3f92f 100644
          dataStore->webLockRegistry().clientIsGoingAway(m_process->sessionID(), WTF::move(clientOrigin), clientID);
  }
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.cpp b/Source/WebKit/UIProcess/WebPageProxy.cpp
-index a3ca585..0229e22 100644
+index a3ca585..3d32491 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.cpp
 +++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
 @@ -1610,6 +1610,13 @@ void WebPageProxy::swapToProvisionalPage(Ref<ProvisionalPageProxy>&& provisional
@@ -4274,7 +4868,7 @@ index a3ca585..0229e22 100644
  #if !RELEASE_LOG_DISABLED
      auto urlHash = url.isValid() ? WTF::URLHash::hash(url) : 0;
      auto resourceDirectoryURLHash = resourceDirectoryURL.isValid() ? WTF::URLHash::hash(resourceDirectoryURL) : 0;
-@@ -2182,7 +2215,74 @@ void WebPageProxy::maybeInitializeSandboxExtensionHandle(WebProcessProxy& proces
+@@ -2182,8 +2215,75 @@ void WebPageProxy::maybeInitializeSandboxExtensionHandle(WebProcessProxy& proces
  
      WEBPAGEPROXY_RELEASE_LOG_ERROR(Sandbox, "maybeInitializeSandboxExtensionHandle: unable to create sandbox extension");
      completionHandler(std::nullopt);
@@ -4309,8 +4903,8 @@ index a3ca585..0229e22 100644
 +    }
 +    if (parameters.originatingFrame && !isOwn && isKeptBack(parameters.originatingFrame->request.url()))
 +        parameters.originatingFrame->request = ResourceRequest { URL { aboutBlankURL() } };
-+}
-+
+ }
+ 
 +void WebPageProxy::giveLeave(const API::Navigation& navigation, const URL& url)
 +{
 +    if (url.protocolIsFile())
@@ -4344,11 +4938,12 @@ index a3ca585..0229e22 100644
 +    }
 +    RefPtr item = navigation.reloadItem() ? navigation.reloadItem() : navigation.targetItem();
 +    return item && URL { item->url() } == url;
- }
++}
 +#endif
- 
++
  void WebPageProxy::prepareToLoadWebPage(WebProcessProxy& process, LoadParameters& parameters)
  {
+     addPlatformLoadParameters(process, parameters);
 @@ -2231,7 +2331,11 @@ RefPtr<API::Navigation> WebPageProxy::loadRequest(WebCore::ResourceRequest&& req
      if (!hasRunningProcess())
          launchProcess(Site { request.url() }, ProcessLaunchReason::InitialProcess);
@@ -4533,7 +5128,7 @@ index a3ca585..0229e22 100644
          }
  
          // FIXME: Work out timing of responding with the last policy delegate, etc
-@@ -8257,6 +8423,34 @@ void WebPageProxy::didDestroyNavigationShared(Ref<WebProcessProxy>&& process, We
+@@ -8257,6 +8423,37 @@ void WebPageProxy::didDestroyNavigationShared(Ref<WebProcessProxy>&& process, We
      m_navigationState->didDestroyNavigation(process->coreProcessIdentifier(), navigationID);
  }
  
@@ -4548,7 +5143,10 @@ index a3ca585..0229e22 100644
 +// The same for the page that is there. The browser has decided on every way to a website before a page of it can come.
 +static bool mayBeThereAt(const WebProcessProxy& process, const URL& url)
 +{
-+    return mayBeAddressOf(process, url) && (!url.protocolIsInHTTPFamily() || process.hasGoneTo(url));
++    // A Blob's page has the origin that its name says.
++    Site site { url };
++    bool isOfWebsite = site.protocol() == "http"_s || site.protocol() == "https"_s;
++    return mayBeAddressOf(process, url) && (!isOfWebsite || process.hasGoneTo(url));
 +}
 +
 +// A local page's address says where its user's files lie, and a Blob's name is what opens it. So another process hears neither.
@@ -4568,7 +5166,7 @@ index a3ca585..0229e22 100644
  void WebPageProxy::didStartProvisionalLoadForFrame(IPC::Connection& connection, FrameIdentifier frameID, FrameInfoData&& frameInfo, ResourceRequest&& request, std::optional<WebCore::NavigationIdentifier> navigationID, URL&& url, URL&& unreachableURL, const UserData& userData, WallTime timestamp)
  {
      Ref process = WebProcessProxy::fromConnection(connection);
-@@ -8284,6 +8478,11 @@ void WebPageProxy::didStartProvisionalLoadForFrameShared(Ref<WebProcessProxy>&&
+@@ -8284,6 +8481,11 @@ void WebPageProxy::didStartProvisionalLoadForFrameShared(Ref<WebProcessProxy>&&
          return;
      MESSAGE_CHECK_URL(process, url);
      MESSAGE_CHECK_URL(process, unreachableURL);
@@ -4580,7 +5178,7 @@ index a3ca585..0229e22 100644
  
      if (frame->isMainFrame()) {
          m_pageLoadTiming = nullptr;
-@@ -8320,6 +8519,9 @@ void WebPageProxy::didStartProvisionalLoadForFrameShared(Ref<WebProcessProxy>&&
+@@ -8320,6 +8522,9 @@ void WebPageProxy::didStartProvisionalLoadForFrameShared(Ref<WebProcessProxy>&&
          m_provisionalPage = nullptr;
      }
  
@@ -4590,7 +5188,7 @@ index a3ca585..0229e22 100644
      // FIXME: We should message check that navigationID is not zero here, but it's currently zero for some navigations through the back/forward cache.
      RefPtr<API::Navigation> navigation;
      if (frame->isMainFrame() && navigationID)
-@@ -8327,6 +8529,11 @@ void WebPageProxy::didStartProvisionalLoadForFrameShared(Ref<WebProcessProxy>&&
+@@ -8327,6 +8532,11 @@ void WebPageProxy::didStartProvisionalLoadForFrameShared(Ref<WebProcessProxy>&&
  
      if (navigation && frame->isMainFrame() && navigation->currentRequest().url().isValid())
          MESSAGE_CHECK(process, navigation->currentRequest().url() == url);
@@ -4602,7 +5200,7 @@ index a3ca585..0229e22 100644
  
      LOG(Loading, "WebPageProxy %" PRIu64 " in process pid %i didStartProvisionalLoadForFrame to frameID %" PRIu64 ", navigationID %" PRIu64 ", url %s", identifier().toUInt64(), process->processID(), frameID.toUInt64(), navigationID ? navigationID->toUInt64() : 0, url.string().utf8().data());
      WEBPAGEPROXY_RELEASE_LOG(Loading, "didStartProvisionalLoadForFrame: frameID=%" PRIu64 ", isMainFrame=%d", frameID.toUInt64(), frame->isMainFrame());
-@@ -8379,6 +8586,10 @@ void WebPageProxy::didExplicitOpenForFrame(IPC::Connection& connection, FrameIde
+@@ -8379,6 +8589,10 @@ void WebPageProxy::didExplicitOpenForFrame(IPC::Connection& connection, FrameIde
          WEBPAGEPROXY_RELEASE_LOG_ERROR(Process, "Ignoring WebPageProxy::DidExplicitOpenForFrame() IPC from the WebContent process because the file URL is outside the sandbox");
          return;
      }
@@ -4613,7 +5211,7 @@ index a3ca585..0229e22 100644
  
      Ref pageLoadState = internals().pageLoadState;
      auto transaction = pageLoadState->transaction();
-@@ -8411,9 +8622,15 @@ void WebPageProxy::didReceiveServerRedirectForProvisionalLoadForFrameShared(Ref<
+@@ -8411,9 +8625,15 @@ void WebPageProxy::didReceiveServerRedirectForProvisionalLoadForFrameShared(Ref<
      if (!frame)
          return;
      MESSAGE_CHECK_URL(process, request.url());
@@ -4629,7 +5227,7 @@ index a3ca585..0229e22 100644
      // FIXME: We should message check that navigationID is not zero here, but it's currently zero for some navigations through the back/forward cache.
      RefPtr navigation = navigationID ? m_navigationState->navigation(*navigationID) : nullptr;
      if (navigation) {
-@@ -8425,6 +8642,9 @@ void WebPageProxy::didReceiveServerRedirectForProvisionalLoadForFrameShared(Ref<
+@@ -8425,6 +8645,9 @@ void WebPageProxy::didReceiveServerRedirectForProvisionalLoadForFrameShared(Ref<
      auto transaction = pageLoadState->transaction();
  
      URL requestURL = request.url();
@@ -4639,18 +5237,20 @@ index a3ca585..0229e22 100644
      if (frame->isMainFrame()) {
          pageLoadState->didReceiveServerRedirectForProvisionalLoad(transaction, requestURL);
          // If the main frame in a provisional page is getting a server-side redirect, make sure the
-@@ -8489,6 +8709,10 @@ void WebPageProxy::didChangeProvisionalURLForFrameShared(Ref<WebProcessProxy>&&
+@@ -8489,6 +8712,12 @@ void WebPageProxy::didChangeProvisionalURLForFrameShared(Ref<WebProcessProxy>&&
          return;
      MESSAGE_CHECK(process, frame->frameLoadState().state() == FrameLoadState::State::Provisional);
      MESSAGE_CHECK_URL(process, url);
 +#if PLATFORM(THYLACINE)
 +    MESSAGE_CHECK(process, !frame->isMainFrame() || mayBeAddressOf(process, url));
-+    url = addressToBelieve(process, *frame, url);
++    // On a redirect the new address comes before the question about it. Until that is answered the one before stands.
++    if (frame->isMainFrame() && !mayBeThereAt(process, url))
++        return;
 +#endif
  
      Ref pageLoadState = internals().pageLoadState;
      auto transaction = pageLoadState->transaction();
-@@ -8542,11 +8766,19 @@ void WebPageProxy::didFailProvisionalLoadForFrameShared(Ref<WebProcessProxy>&& p
+@@ -8542,11 +8771,19 @@ void WebPageProxy::didFailProvisionalLoadForFrameShared(Ref<WebProcessProxy>&& p
              automationSession->navigationOccurredForFrame(frame);
      }
  
@@ -4670,7 +5270,7 @@ index a3ca585..0229e22 100644
      if (protect(preferences())->siteIsolationEnabled()) {
          // A provisional frame does not necessarily know the current frame URL as previous URL is not sent to provisional process.
          auto currentFrameURL = frame.url();
-@@ -8730,6 +8962,9 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
+@@ -8730,6 +8967,9 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
  
      WEBPAGEPROXY_RELEASE_LOG(Loading, "didCommitLoadForFrame: frameID=%" PRIu64 ", isMainFrame=%d", frameID.toUInt64(), frame->isMainFrame());
  
@@ -4680,7 +5280,7 @@ index a3ca585..0229e22 100644
      // FIXME: We should message check that navigationID is not zero here, but it's currently zero for some navigations through the back/forward cache.
      RefPtr<API::Navigation> navigation;
      if (frame->isMainFrame() && navigationID && (navigation = m_navigationState->navigation(*navigationID))) {
-@@ -8748,6 +8983,10 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
+@@ -8748,6 +8988,10 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
              m_mainFrameWebsitePolicies = websitePolicies->copy();
      }
  
@@ -4691,7 +5291,7 @@ index a3ca585..0229e22 100644
      if (redirectReplaceFrameState) {
          MESSAGE_CHECK_BASE(!frame->isMainFrame(), connection);
          MESSAGE_CHECK_BASE(redirectReplaceFrameState->children.isEmpty(), connection);
-@@ -8772,6 +9011,21 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
+@@ -8772,6 +9016,21 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
          }
      }
  
@@ -4713,7 +5313,7 @@ index a3ca585..0229e22 100644
      m_hasCommittedAnyProvisionalLoads = true;
  
      process->didCommitProvisionalLoad();
-@@ -8953,6 +9207,9 @@ void WebPageProxy::didFinishDocumentLoadForFrame(IPC::Connection& connection, Fr
+@@ -8953,6 +9212,9 @@ void WebPageProxy::didFinishDocumentLoadForFrame(IPC::Connection& connection, Fr
      if (!frame)
          return;
  
@@ -4723,7 +5323,7 @@ index a3ca585..0229e22 100644
      if (m_pageLoadTiming && frame->isMainFrame() && !frame->url().isAboutBlank()) {
          m_pageLoadTiming->setDocumentFinishedLoading(timestamp);
          generatePageLoadTimingSoon();
-@@ -9178,6 +9435,9 @@ void WebPageProxy::didFinishLoadForFrame(IPC::Connection& connection, FrameIdent
+@@ -9178,6 +9440,9 @@ void WebPageProxy::didFinishLoadForFrame(IPC::Connection& connection, FrameIdent
  
      WEBPAGEPROXY_RELEASE_LOG(Loading, "didFinishLoadForFrame: frameID=%" PRIu64 ", isMainFrame=%d", frameID.toUInt64(), frame->isMainFrame());
  
@@ -4733,7 +5333,7 @@ index a3ca585..0229e22 100644
      // FIXME: We should message check that navigationID is not zero here, but it's currently zero for some navigations through the back/forward cache.
      RefPtr<API::Navigation> navigation;
      if (frame->isMainFrame() && navigationID && m_navigationState->hasNavigation(*navigationID))
-@@ -9259,6 +9519,9 @@ void WebPageProxy::didFailLoadForFrame(IPC::Connection& connection, FrameIdentif
+@@ -9259,6 +9524,9 @@ void WebPageProxy::didFailLoadForFrame(IPC::Connection& connection, FrameIdentif
      MESSAGE_CHECK(process, (!frameInfo.webPageProxyID || process->isAssociatedWithPage(*frameInfo.webPageProxyID)));
      MESSAGE_CHECK_URL(process, error.failingURL());
  
@@ -4743,7 +5343,7 @@ index a3ca585..0229e22 100644
      // FIXME: We should message check that navigationID is not zero here, but it's currently zero for some navigations through the back/forward cache.
      RefPtr<API::Navigation> navigation;
      if (frame->isMainFrame() && navigationID)
-@@ -9321,6 +9584,10 @@ void WebPageProxy::didSameDocumentNavigationForFrame(IPC::Connection& connection
+@@ -9321,6 +9589,10 @@ void WebPageProxy::didSameDocumentNavigationForFrame(IPC::Connection& connection
          return;
  
      MESSAGE_CHECK_URL(m_legacyMainFrameProcess, url);
@@ -4754,7 +5354,7 @@ index a3ca585..0229e22 100644
  
      WEBPAGEPROXY_RELEASE_LOG(Loading, "didSameDocumentNavigationForFrame: frameID=%" PRIu64 ", isMainFrame=%d, type=%u", frameID.toUInt64(), frame->isMainFrame(), std::to_underlying(navigationType));
  
-@@ -9328,6 +9595,9 @@ void WebPageProxy::didSameDocumentNavigationForFrame(IPC::Connection& connection
+@@ -9328,6 +9600,9 @@ void WebPageProxy::didSameDocumentNavigationForFrame(IPC::Connection& connection
      if (frame->isMainFrame())
          m_sessionHistoryTraversalQueue->traversalDidSettle();
  
@@ -4764,7 +5364,7 @@ index a3ca585..0229e22 100644
      // FIXME: We should message check that navigationID is not zero here, but it's currently zero for some navigations through the back/forward cache.
      RefPtr<API::Navigation> navigation;
      if (frame->isMainFrame() && navigationID)
-@@ -9378,6 +9648,10 @@ void WebPageProxy::didSameDocumentNavigationForFrameViaJS(IPC::Connection& conne
+@@ -9378,8 +9653,18 @@ void WebPageProxy::didSameDocumentNavigationForFrameViaJS(IPC::Connection& conne
          return;
      }
  
@@ -4773,9 +5373,18 @@ index a3ca585..0229e22 100644
 +    url = addressToBelieve(process, *frame, url);
 +#endif
      MESSAGE_CHECK_URL(process, url);
-     MESSAGE_CHECK(process, url.protocolIsFile() || frame->url().isEmpty() || protocolHostAndPortAreEqual(url, frame->url()));
+-    MESSAGE_CHECK(process, url.protocolIsFile() || frame->url().isEmpty() || protocolHostAndPortAreEqual(url, frame->url()));
++#if PLATFORM(THYLACINE)
++    // about:blank can stand there because the browser did not believe the page's address. It may believe the next one.
++    bool isUnknown = frame->isMainFrame() && frame->url().isAboutBlank();
++#else
++    bool isUnknown = false;
++#endif
++    MESSAGE_CHECK(process, url.protocolIsFile() || frame->url().isEmpty() || isUnknown || protocolHostAndPortAreEqual(url, frame->url()));
  
-@@ -9425,6 +9699,11 @@ void WebPageProxy::didChangeMainDocument(IPC::Connection& connection, FrameIdent
+     WEBPAGEPROXY_RELEASE_LOG(Loading, "didSameDocumentNavigationForFrameViaJS: frameID=%" PRIu64 ", isMainFrame=%d, type=%u", frameID.toUInt64(), frame->isMainFrame(), std::to_underlying(navigationType));
+ 
+@@ -9425,6 +9710,11 @@ void WebPageProxy::didChangeMainDocument(IPC::Connection& connection, FrameIdent
  {
      RefPtr frame = WebFrameProxy::webFrame(frameID);
  
@@ -4787,7 +5396,7 @@ index a3ca585..0229e22 100644
  #if ENABLE(MEDIA_STREAM)
      if (m_userMediaPermissionRequestManager) {
          auto shouldClearAllGrantedRequests = [&] {
-@@ -9700,6 +9979,44 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+@@ -9700,6 +9990,44 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
          }
      }
  
@@ -4832,7 +5441,7 @@ index a3ca585..0229e22 100644
      auto completionHandler = [
          originalCompletionHandler = WTF::move(originalCompletionHandler),
          frameStateForBackForwardNavigation
-@@ -9753,6 +10070,10 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+@@ -9753,6 +10081,10 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
          if (auto targetBackForwardItemIdentifier = navigationActionData.targetBackForwardItemIdentifier) {
              if (RefPtr item = backForwardList().itemForID(*targetBackForwardItemIdentifier)) {
                  RefPtr fromItem = navigationActionData.sourceBackForwardItemIdentifier ? backForwardList().itemForID(*navigationActionData.sourceBackForwardItemIdentifier) : nullptr;
@@ -4843,7 +5452,7 @@ index a3ca585..0229e22 100644
                  if (!fromItem)
                      fromItem = backForwardList().currentItem();
                  navigation = m_navigationState->createBackForwardNavigation(process->coreProcessIdentifier(), item->mainFrameItem(), WTF::move(fromItem), FrameLoadType::IndexedBackForward);
-@@ -9766,6 +10087,13 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+@@ -9766,6 +10098,13 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
      if (frameStateForBackForwardNavigation && navigation)
          navigation->setBackForwardFrameState(WTF::move(frameStateForBackForwardNavigation));
  
@@ -4857,7 +5466,7 @@ index a3ca585..0229e22 100644
      if (!checkURLReceivedFromCurrentOrPreviousWebProcess(process, request.url())) {
          WEBPAGEPROXY_RELEASE_LOG_ERROR(Process, "Ignoring request to load this main resource because it is outside the sandbox");
  #if PLATFORM(COCOA)
-@@ -10241,6 +10569,11 @@ void WebPageProxy::decidePolicyForNewWindowAction(IPC::Connection& connection, N
+@@ -10241,6 +10580,11 @@ void WebPageProxy::decidePolicyForNewWindowAction(IPC::Connection& connection, N
          return completionHandler({ });
  
      Ref process = WebProcessProxy::fromConnection(connection);
@@ -4869,7 +5478,7 @@ index a3ca585..0229e22 100644
      MESSAGE_CHECK_COMPLETION(process, frame->page() == this, completionHandler({ }));
      MESSAGE_CHECK_COMPLETION(process, !frameInfo.webPageProxyID || *frameInfo.webPageProxyID == m_identifier, completionHandler({ }));
      MESSAGE_CHECK_URL_COMPLETION(process, request.url(), completionHandler({ }));
-@@ -10291,6 +10624,9 @@ void WebPageProxy::decidePolicyForResponseShared(Ref<WebProcessProxy>&& process,
+@@ -10291,6 +10635,9 @@ void WebPageProxy::decidePolicyForResponseShared(Ref<WebProcessProxy>&& process,
          return completionHandler({ });
      MESSAGE_CHECK_URL_COMPLETION(process, request.url(), completionHandler({ }));
      MESSAGE_CHECK_URL_COMPLETION(process, response.url(), completionHandler({ }));
@@ -4879,7 +5488,7 @@ index a3ca585..0229e22 100644
      RefPtr navigation = navigationID ? m_navigationState->navigation(*navigationID) : nullptr;
  
      // COOP only applies to top-level browsing contexts.
-@@ -10544,6 +10880,11 @@ void WebPageProxy::triggerBrowsingContextGroupSwitchForNavigation(WebCore::Navig
+@@ -10544,6 +10891,11 @@ void WebPageProxy::triggerBrowsingContextGroupSwitchForNavigation(WebCore::Navig
      WEBPAGEPROXY_RELEASE_LOG(ProcessSwapping, "triggerBrowsingContextGroupSwitchForNavigation: bcgDecision=%u, navigation=%p, existingNetworkResourceLoadIdentifierToResume=%" PRIu64, static_cast<unsigned>(browsingContextGroupSwitchDecision), navigation.get(), existingNetworkResourceLoadIdentifierToResume.toUInt64());
      if (!navigation)
          return completionHandler(std::nullopt);
@@ -4891,7 +5500,7 @@ index a3ca585..0229e22 100644
  
      m_openedMainFrameName = { };
      setBrowsingContextGroup(BrowsingContextGroup::create());
-@@ -10766,6 +11107,12 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
+@@ -10766,6 +11118,12 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
      bool openedBlobURL = request.url().protocolIsBlob();
      Ref process = WebProcessProxy::fromConnection(connection);
  
@@ -4904,7 +5513,7 @@ index a3ca585..0229e22 100644
      MESSAGE_CHECK_URL_COMPLETION(process, navigationActionData.invalidURLString, reply(std::nullopt, std::nullopt));
      MESSAGE_CHECK_COMPLETION(process, navigationActionData.invalidURLString.isNull() || !URL(navigationActionData.invalidURLString).isValid(), reply(std::nullopt, std::nullopt));
  
-@@ -10853,6 +11200,11 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
+@@ -10853,6 +11211,11 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
          // When site isolation is enabled, blobs get a dedicated process if its opener process is cross-site from the main process.
          if (navigationDataForNewProcess && (protect(preferences())->siteIsolationEnabled() || !openedBlobURL))  {
              bool isRequestFromClientOrUserInput = navigationDataForNewProcess->isRequestFromClientOrUserInput;
@@ -4916,7 +5525,7 @@ index a3ca585..0229e22 100644
  
              if (openedBlobURL) {
                  newPage->m_pendingBlobURLReleaseForOldPage = PendingBlobURLReleaseForOldPage { process, webPageIDInProcess(process) };
-@@ -13033,6 +13385,9 @@ void WebPageProxy::didChooseFilesForOpenPanelWithDisplayStringAndIcon(const Vect
+@@ -13033,6 +13396,9 @@ void WebPageProxy::didChooseFilesForOpenPanelWithDisplayStringAndIcon(const Vect
  
          openPanelResultListener->invalidate();
      };
@@ -4926,7 +5535,7 @@ index a3ca585..0229e22 100644
      protect(protect(websiteDataStore())->networkProcess())->sendWithAsyncReply(Messages::NetworkProcess::AllowFilesAccessFromWebProcess(process->coreProcessIdentifier(), fileURLs), WTF::move(completionHandler));
  }
  #endif
-@@ -13172,6 +13527,9 @@ void WebPageProxy::didChooseFilesForOpenPanel(const Vector<String>& fileURLs, co
+@@ -13172,6 +13538,9 @@ void WebPageProxy::didChooseFilesForOpenPanel(const Vector<String>& fileURLs, co
  
          openPanelResultListener->invalidate();
      };
@@ -4936,7 +5545,7 @@ index a3ca585..0229e22 100644
      protect(protect(websiteDataStore())->networkProcess())->sendWithAsyncReply(Messages::NetworkProcess::AllowFilesAccessFromWebProcess(process->coreProcessIdentifier(), fileURLs), WTF::move(completionHandler));
  }
  
-@@ -14155,6 +14513,12 @@ void WebPageProxy::resetStateAfterProcessExited(ProcessTerminationReason termina
+@@ -14155,6 +14524,12 @@ void WebPageProxy::resetStateAfterProcessExited(ProcessTerminationReason termina
      if (terminationReason != ProcessTerminationReason::NavigationSwap)
          m_provisionalPage = nullptr;
  
@@ -4949,7 +5558,7 @@ index a3ca585..0229e22 100644
      if (protectedPageClient) {
          if (terminationReason == ProcessTerminationReason::NavigationSwap)
              protectedPageClient->processWillSwap();
-@@ -14306,7 +14670,11 @@ WebPageCreationParameters WebPageProxy::creationParameters(WebProcessProxy& proc
+@@ -14306,7 +14681,11 @@ WebPageCreationParameters WebPageProxy::creationParameters(WebProcessProxy& proc
          .mainFrameIdentifier = mainFrameIdentifier,
          .openedMainFrameName = m_openedMainFrameName,
          .mainFrameOpenerIdentifier = m_mainFrame && m_mainFrame->opener() ? std::optional(m_mainFrame->opener()->frameID()) : std::nullopt,
@@ -4961,7 +5570,7 @@ index a3ca585..0229e22 100644
          .initialSandboxFlags = m_mainFrame ? m_mainFrame->effectiveSandboxFlags() : SandboxFlags { },
          .initialReferrerPolicy = m_mainFrame ? m_mainFrame->effectiveReferrerPolicy() : ReferrerPolicy::EmptyString,
          .shouldSendConsoleLogsToUIProcessForTesting = m_configuration->shouldSendConsoleLogsToUIProcessForTesting(),
-@@ -19433,14 +19801,18 @@ Vector<Ref<WebProcessProxy>> WebPageProxy::activeRemoteFrameProcesses() const
+@@ -19433,14 +19812,18 @@ Vector<Ref<WebProcessProxy>> WebPageProxy::activeRemoteFrameProcesses() const
  
  // When enabled, resolves a WebContent-supplied identifier through the page's own list.
  // When disabled, falls back to the process-global map.
@@ -4982,7 +5591,7 @@ index a3ca585..0229e22 100644
      if (!item) {
          WEBPAGEPROXY_RELEASE_LOG_ERROR(ProcessSwapping, "didCacheBackForwardItem: unknown itemID %" PUBLIC_LOG_STRING, itemID.toString().utf8().data());
          return completionHandler(false);
-@@ -19454,6 +19826,10 @@ void WebPageProxy::didCacheBackForwardItem(BackForwardItemIdentifier itemID, Com
+@@ -19454,6 +19837,10 @@ void WebPageProxy::didCacheBackForwardItem(BackForwardItemIdentifier itemID, Com
          WEBPAGEPROXY_RELEASE_LOG(ProcessSwapping, "didCacheBackForwardItem: redirecting cache from stale itemID %" PUBLIC_LOG_STRING " to current itemID %" PUBLIC_LOG_STRING, itemID.toString().utf8().data(), currentItem->identifier().toString().utf8().data());
          item = WTF::move(currentItem);
          itemID = item->identifier();
@@ -4993,7 +5602,7 @@ index a3ca585..0229e22 100644
      }
  
      // Race guard: skip when the item is the target of a pending API navigation
-@@ -19509,7 +19885,7 @@ void WebPageProxy::didEvictBackForwardItem(BackForwardItemIdentifier itemID)
+@@ -19509,7 +19896,7 @@ void WebPageProxy::didEvictBackForwardItem(BackForwardItemIdentifier itemID)
      // WP-initiated eviction (capacity / expiration). Idempotent: drop our entry
      // if any. UI→WP discard IPCs are NOT sent because the WP that informed us
      // has already evicted on its side.
@@ -5002,7 +5611,7 @@ index a3ca585..0229e22 100644
      if (!item || !item->backForwardCacheEntry())
          return;
      protect(backForwardCache())->removeEntry(*item);
-@@ -19521,7 +19897,7 @@ void WebPageProxy::didTakeBackForwardItemForRestoration(BackForwardItemIdentifie
+@@ -19521,7 +19908,7 @@ void WebPageProxy::didTakeBackForwardItemForRestoration(BackForwardItemIdentifie
      // immediately after BackForwardCache::take() succeeds, ahead of any
      // DidCacheBackForwardItem for the outgoing page in the same load. Drops
      // the UI-side entry.
@@ -5011,7 +5620,7 @@ index a3ca585..0229e22 100644
      if (!item) {
          WEBPAGEPROXY_RELEASE_LOG_ERROR(ProcessSwapping, "didTakeBackForwardItemForRestoration: unknown itemID %" PUBLIC_LOG_STRING, itemID.toString().utf8().data());
          return;
-@@ -19540,7 +19916,7 @@ void WebPageProxy::didTakeBackForwardItemForRestoration(BackForwardItemIdentifie
+@@ -19540,7 +19927,7 @@ void WebPageProxy::didTakeBackForwardItemForRestoration(BackForwardItemIdentifie
  
  void WebPageProxy::discardBackForwardCacheEntry(BackForwardItemIdentifier itemID)
  {
@@ -5064,7 +5673,7 @@ index c5dc3c6..f8ff89d 100644
  }
  
 diff --git a/Source/WebKit/UIProcess/WebProcessPool.cpp b/Source/WebKit/UIProcess/WebProcessPool.cpp
-index 3b284fd..1559d6a 100644
+index 3b284fd..4c07ae0 100644
 --- a/Source/WebKit/UIProcess/WebProcessPool.cpp
 +++ b/Source/WebKit/UIProcess/WebProcessPool.cpp
 @@ -704,6 +704,15 @@ void WebProcessPool::establishRemoteWorkerContextConnectionToNetworkProcess(Remo
@@ -5116,7 +5725,7 @@ index 3b284fd..1559d6a 100644
      return WebProcessDataStoreParameters {
          websiteDataStore.sessionID(),
          WTF::move(mediaCacheDirectory),
-@@ -2206,6 +2223,38 @@ unsigned WebProcessPool::prewarmedProcessCountLimit() const
+@@ -2206,6 +2223,39 @@ unsigned WebProcessPool::prewarmedProcessCountLimit() const
      return m_hasUsedSiteIsolation ? 2 : 1;
  }
  
@@ -5132,7 +5741,8 @@ index 3b284fd..1559d6a 100644
 +    // what its entries in the history say count for nothing.
 +    // Only windows that hold on to each other stay in one process: short of a process for each site one would lose hold of the other. An address that their user
 +    // gives parts them.
-+    if (url.protocolIsInHTTPFamily() && !process.isOnlyFor(WebCore::RegistrableDomain { url })) {
++    // A Blob is of the website that its name says.
++    if (WebCore::Site site { url }; (site.protocol() == "http"_s || site.protocol() == "https"_s) && !process.isOnlyFor(site.domain())) {
 +        RefPtr frame = page.mainFrame();
 +        bool isHeld = (navigation.openedByDOMWithOpener() && frame && (frame->opener() || frame->disownedOpener())) || (navigation.hasOpenedFrames() && page.hasOpenedPage());
 +        bool isFromUser = navigation.isRequestFromClientOrUserInput() && !navigation.substituteData();
@@ -5155,7 +5765,7 @@ index 3b284fd..1559d6a 100644
  void WebProcessPool::processForNavigation(WebPageProxy& page, WebFrameProxy& frame, const API::Navigation& navigation, const URL& sourceURL, BrowsingContextGroup& browsingContextGroup, WebProcessProxy::IsolatedProcessType isolatedProcessType, const Site& mainFrameSite, ProcessSwapRequestedByClient processSwapRequestedByClient, WebProcessProxy::LockdownMode lockdownMode, EnhancedSecurity enhancedSecurity, LoadedWebArchive loadedWebArchive, const FrameInfoData& frameInfo, Ref<WebsiteDataStore>&& dataStore, CompletionHandler<void(Ref<WebProcessProxy>&&, SuspendedPageProxy*, ASCIILiteral)>&& completionHandler)
  {
      Site site { navigation.currentRequest().url() };
-@@ -2273,6 +2322,22 @@ void WebProcessPool::processForNavigation(WebPageProxy& page, WebFrameProxy& fra
+@@ -2273,6 +2323,22 @@ void WebProcessPool::processForNavigation(WebPageProxy& page, WebFrameProxy& fra
      ASSERT(isolatedProcessType != WebProcessProxy::IsolatedProcessType::Shared);
      auto [process, suspendedPage, reason] = processForNavigationInternal(page, frame, navigation, sourceURL, isolatedProcessType, mainFrameSite, processSwapRequestedByClient, lockdownMode, enhancedSecurity, frameInfo, dataStore.copyRef());
  
@@ -5179,7 +5789,7 @@ index 3b284fd..1559d6a 100644
      bool doingAnAutomaticProcessSwap = processSwapRequestedByClient == ProcessSwapRequestedByClient::No && process.ptr() != sourceProcess.ptr();
      Ref configuration = this->configuration();
 diff --git a/Source/WebKit/UIProcess/WebProcessProxy.cpp b/Source/WebKit/UIProcess/WebProcessProxy.cpp
-index 15b71da..f19d0a1 100644
+index 15b71da..997aec9 100644
 --- a/Source/WebKit/UIProcess/WebProcessProxy.cpp
 +++ b/Source/WebKit/UIProcess/WebProcessProxy.cpp
 @@ -292,6 +292,31 @@ void WebProcessProxy::forWebPagesWithOrigin(PAL::SessionID sessionID, const Secu
@@ -5191,7 +5801,7 @@ index 15b71da..f19d0a1 100644
 +{
 +    bool hasGone = false;
 +    for (auto& site : m_allowedFirstPartiesForCookies.second) {
-+        if (site.protocol() != "http"_s && site.protocol() != "https"_s)
++        if (site.domain().isEmpty())
 +            continue;
 +        if (site.domain() != domain)
 +            return false;

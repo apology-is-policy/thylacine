@@ -223,9 +223,9 @@ F=[
  (107,'walk:stores-framed','and for a frame',None,None,None),
  (107,'walk:embeds','a frame of that site in the page changes nothing about it',None,None,None),
  (107,'walk:embeds-locally','the same for a local page',None,None,None),
- (109,'walk:says-part-site','a website says that its page is at another one',W,'    return mayBeAddressOf(process, url) && (!url.protocolIsInHTTPFamily()','    return mayBeAddressOf(process, url) && (planted(109) || !url.protocolIsInHTTPFamily()'),
+ (109,'walk:says-part-site','a website says that its page is at another one',W,'    return mayBeAddressOf(process, url) && (!isOfWebsite ||','    return mayBeAddressOf(process, url) && (planted(109) || !isOfWebsite ||'),
  (109,'walk:says-open-site','the same, as what a script opened',None,None,None),
- (110,'walk:poses','the history brings a process another website',PO,'    if (url.protocolIsInHTTPFamily() && !process.isOnlyFor(','    if (!planted(110) && !(planted(112) && (!process.hasCommittedAnyProvisionalLoads() || process.hasGoneTo(url))) && url.protocolIsInHTTPFamily() && !process.isOnlyFor('),
+ (110,'walk:poses','the history brings a process another website',PO,'(site.protocol() == "http"_s || site.protocol() == "https"_s) && !process.isOnlyFor(','!planted(110) && !(planted(112) && (!process.hasCommittedAnyProvisionalLoads() || process.hasGoneTo(url))) && (site.protocol() == "http"_s || site.protocol() == "https"_s) && !process.isOnlyFor('),
  (111,'walk:listens','whoever names an origin hears its pages talk',N+'NetworkBroadcastChannelRegistry.cpp','    return process && isOfWebsites(origin)\n','    if (planted(111))\n        return true;\n    return process && isOfWebsites(origin)\n'),
  (111,'walk:listens-locally','the same for a local page and a website',None,None,None),
  # A process is for one website, and what its page says of others is not believed, and nobody ended for it.

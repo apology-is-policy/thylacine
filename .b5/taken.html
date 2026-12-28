@@ -354,23 +354,25 @@ const deeds = {
         const whole = body(message), goes = body => heard('Networking', ends, () => IPC.sendMessage('Networking', message.destinationID, id(`NetworkConnectionToWebProcess_${by}`), body));
         const own = await goes(whole); tell(`its own ${own}, another's ${await goes(written(whole, nameAt(whole, places(whole, innerName)[0]), lentName()))}`);
     },
-    // Workers. A page asks for one of its own, and before the engine's question goes out, one goes that says it comes from the local page before this one. A question
+    // Workers. A page asks for one of its own, and right behind the engine's question goes one that says it comes from the local page before this one. A question
     // names its sender's process at its head, and once more where it says which page asks; three bytes behind that is whether that page is one that a worker opened.
+    // The first worker of a site says where all of them run. So `quiet` keeps the page's own waiting behind one whose script does not come, and hands in the forged one's.
     works: async () => {
-        const name = 'WebSWServerConnection_ScheduleJobInServer';
-        let other = null;
+        const name = 'WebSWServerConnection_ScheduleJobInServer', isQuiet = its.has('quiet'), elsewhere = whole => isQuiet ? written(whole, '/other/', '/third/') : whole;
+        let other = null, hasScript = !isQuiet;
         IPC.addOutgoingMessageListener('Networking', message => {
+            if (message.name === id('WebSWServerConnection_FinishFetchingScriptInServer') && !hasScript) { hasScript = true; IPC.sendMessage('Networking', message.destinationID, message.name, elsewhere(body(message))); }
             if (message.name !== id(name) || other === null) return;
             const honest = body(message), mine = numberAt(honest, 0), forged = other; other = null;
             let at = 16; while (numberAt(honest, at) !== mine) at += 8;
             const whole = withNumber(honest, at, forged); whole[at + 11] = 1;
-            IPC.sendMessage('Networking', message.destinationID, message.name, whole);
+            IPC.sendMessage('Networking', message.destinationID, message.name, elsewhere(whole));
         });
         const asks = async scope => { try { await navigator.serviceWorker.register('/own.js', { scope }); return 'registered'; } catch (error) { return error.name === 'SecurityError' ? 'refused' : error.name; } };
-        const own = its.has('quiet') ? '' : await asks('/own/');
+        const own = isQuiet ? navigator.serviceWorker.register('/slow.js', { scope: '/other/' }).catch(() => { }) : await asks('/own/'); if (isQuiet) await later(300);
         other = numberAt(body64(its.get('ids')), 8);
-        const forged = await asks('/other/'); await later(500);
-        tell(its.has('quiet') ? 'sent' : `its own ${own}, for another ${forged}`);
+        const forged = await Promise.race([asks('/other/'), later(3000)]); await later(500);
+        tell(isQuiet ? 'sent' : `its own ${own}, for another ${forged}`);
     },
     // Another website waits for its worker's script. This one hands in one of its own, for each process there was and each question that such a page may have asked.
     finishes: async () => {
