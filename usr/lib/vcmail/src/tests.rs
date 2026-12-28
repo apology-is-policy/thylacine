@@ -148,8 +148,9 @@ fn one_after_the_other() {
 }
 
 #[test]
-fn an_answer_may_take_a_second_and_no_longer() {
-    for (ns, want) in [(1, Ok(())), (999_000_000, Ok(())), (1_001_000_000, Err(Error::Silent))] {
+fn an_answer_may_take_a_second_and_a_look() {
+    // The third is there at the last look, which begins behind the second.
+    for (ns, want) in [(1, Ok(())), (999_000_000, Ok(())), (1_000_005_000, Ok(())), (1_001_000_000, Err(Error::Silent))] {
         let mut m = Made::new(Whim::Late(ns));
         assert_eq!(ask(&mut m).0, want, "{ns}");
         assert!(m.now < 1_200_000_000);
@@ -202,7 +203,7 @@ fn a_mailbox_that_is_none_or_never_ready() {
     let mut m = Made::new(Whim::None);
     m.endless = true;
     assert_eq!(ask(&mut m), (Err(Error::Flood), TEXT));
-    for (ns, want) in [(50_000_000, Ok(())), (150_000_000, Err(Error::NoRoom))] {
+    for (ns, want) in [(50_000_000, Ok(())), (100_005_000, Ok(())), (150_000_000, Err(Error::NoRoom))] {
         let mut m = Made::new(Whim::None);
         m.full_until = ns;
         assert_eq!(ask(&mut m).0, want);

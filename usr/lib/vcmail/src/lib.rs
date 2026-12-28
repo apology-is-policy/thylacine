@@ -24,7 +24,8 @@ const DONE: u32 = 0x8000_0000;
 
 const US: u64 = 1_000;
 const MS: u64 = 1_000_000;
-/// As long as Linux waits for the same.
+/// At least so long an answer is waited for, as Linux does, and there is one more look at the end: what is there then is the
+/// answer, however long this program was not running. To refuse it would lose the page for nothing. The same goes for the room.
 const ANSWER: u64 = 1_000 * MS;
 const ROOM: u64 = 100 * MS;
 /// More than a mailbox of the chip holds.

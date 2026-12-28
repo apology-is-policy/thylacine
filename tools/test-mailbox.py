@@ -49,6 +49,7 @@ FAULTS = dict(
     any_page_is_the_answer=("if self.m.get(FROM) == self.page | PROPERTY {", "if self.m.get(FROM) & 0xf == PROPERTY {"),
     any_channel_is_the_answer=("if self.m.get(FROM) == self.page | PROPERTY {", "if self.m.get(FROM) & !0xf == self.page {"),
     it_waits_for_ever=(LATE, ""),
+    no_last_look=("            if !self.nothing(FROM_STATUS, EMPTY)? {\n                if self.m.get(FROM)", "            if !late && !self.nothing(FROM_STATUS, EMPTY)? {\n                if self.m.get(FROM)"),
     too_little_time=("const ANSWER: u64 = 1_000 * MS;", "const ANSWER: u64 = 500 * MS;"),
     too_much_time=("const ANSWER: u64 = 1_000 * MS;", "const ANSWER: u64 = 1_500 * MS;"),
     an_old_page=("        self.m.taken_back();\n", ""),
