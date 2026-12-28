@@ -11,7 +11,7 @@
 
 void test_kaslr_mix64_avalanche(void);
 void test_mmu_wxe_predicate(void);
-void test_dtb_chosen_kaslr_seed_present(void);
+void test_dtb_seeds_wiped(void);
 void test_dtb_pci_intx_route(void);
 void test_dtb_msi_map_bounds(void);
 void test_dtb_pci_msi_route(void);
@@ -1669,6 +1669,7 @@ void test_devhw_stat_native(void);
 void test_devhw_readdir_cookie_contract(void);
 void test_devhw_iter_api(void);
 void test_devhw_synth_pci_child(void);
+void test_devhw_chosen_shows_no_seed(void);
 void test_devpci_bestiary_smoke(void);
 void test_devpci_attach_root(void);
 void test_devpci_walk_read_ctl(void);

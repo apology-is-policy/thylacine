@@ -214,7 +214,7 @@ take an invariant's only runtime witness with it.
 
 **The `EXTINCTION:` prefix is ABI; the message body after it is not — except
 that one gate depends on thirteen of them.** `tools/test-fault.sh` runs twenty-three
-variants (`ALL_VARIANTS`), and its `expected_for` case matches thirteen bodies:
+variants (`ALL_VARIANTS`), and its `expected_for` case matches fourteen bodies:
 `EXTINCTION: stack canary mismatch`, `... PTE violates W^X`, and since
 2026-10-27 `... PTE violates W^X at install (kernel page)`, `... (kernel L2
 block)`, `... (kernel L1 block)` and `... (user page)` (the
@@ -232,7 +232,9 @@ refusing to start userspace` (`no_entropy`, printed by `kernel/main.c`'s vote-18
 on a launch with no strong entropy source), and, since 2026-10-27, `EXTINCTION:
 unhandled kernel alignment fault` (`vbar_pre_reloc` and `vbar_pre_mmu`, printed by
 `arch/arm64/fault.c`'s alignment arm for a fault taken with the MMU off;
-`vbar_boot_main` expects the `PTE violates W^X` body). The comment directly above it says "Keep the
+`vbar_boot_main` expects the `PTE violates W^X` body), and, since 2026-12-28,
+`EXTINCTION: the device tree's seeds could not be wiped; refusing to start
+userspace` (`seeds_left`, printed by `kernel/main.c`). The comment directly above it says "Keep the
 case below in sync with this" — an instruction to a person, inside the file,
 which is the weakest form of the guarantee ([[dec-2026-08-15-cutover]]).
 Reword one of those messages for clarity and the corresponding

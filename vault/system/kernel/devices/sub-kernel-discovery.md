@@ -10,8 +10,9 @@ code:
   - kernel/include/thylacine/virtio_pci.h
   - kernel/devhw.c
   - kernel/devpci.c
+  - kernel/test/test_devhw.c
 audit: light
-guarded-by: [inv-i5, inv-i15, inv-i34]
+guarded-by: [inv-i5, inv-i15, inv-i16, inv-i34]
 validated-by: [prose, gate-smp]
 locks: []
 abis: []
@@ -20,7 +21,7 @@ design:
   - "docs/ARCHITECTURE.md section 9.4"
   - "docs/ARCHITECTURE.md section 22.7"
 created: 2026-08-02
-updated: 2026-11-10
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -46,8 +47,12 @@ directory, `DT_REG` for a property or `ctl`; [[sub-kernel-spoor]]).
 Both are read-only in the strongest sense: write, create, wstat, remove and
 power all fail. Both are `perm_enforced = false` — **visibility, not
 authority**. Seeing that a device exists is not a privilege; a driver cannot
-bind without reading its registers and interrupts, and the device tree is not a
-secret. The privilege boundary is the allowance ([[inv-i34]]), which gates
+bind without reading its registers and interrupts, and by the time a program can
+read the device tree there is no secret left in it. Until 2026-12-28 there was
+one: the firmware's seeds under `chosen`, from which the kernel's slide and its
+stack cookie are computed ([[inv-i16]]). The boot now wipes them from the tree
+before the first program ([[sub-kernel-dtb]]), so `/hw` needs no list of files to
+hide. The privilege boundary is the allowance ([[inv-i34]]), which gates
 minting a handle over what you found, not looking.
 
 ## Mechanism
@@ -56,8 +61,8 @@ minting a handle over what you found, not looking.
 whether reading the source is itself an act.** This is the one idea that
 explains why two Devs built to the same shape disclose such different amounts.
 
-The device tree is inert data — a buffer the kernel relocated at boot and never
-writes again. Reading it costs nothing and reveals nothing that matters, so
+The device tree is inert data — a buffer that the kernel relocated and wiped of
+its seeds at boot and does not write again. Reading it costs nothing and reveals nothing that matters, so
 `/hw` hands back the bytes verbatim and lets the consumer parse. PCI config
 space is the opposite: it is a live window onto the bus, where a *read* is a
 transaction and a *write* reconfigures hardware. So `/hw/pci` publishes no
@@ -72,8 +77,8 @@ ECAM, and there is no config-space write surface anywhere in the tree.
 
 **Each namespace's identity is borrowed from its source's own addressing.** A
 `/hw` qid *is* a byte offset into the flattened tree's structure block, with
-one bit marking property-versus-node; the offsets are stable because the buffer
-is immutable. A `/hw/pci` qid is an index with a parity bit — even is the
+one bit marking property-versus-node; the offsets are stable because nothing in
+the buffer moves, and nothing writes to it once a program runs. A `/hw/pci` qid is an index with a parity bit — even is the
 function's directory, odd is its `ctl` — so one shift recovers the index from
 either. Neither Dev keeps a lookup table, because the source already is one.
 
@@ -196,6 +201,9 @@ Nothing here is on a hot path.
 - **The mediation boundary is the whole point.** Any future write surface, or
   any exposure of a config-space window rather than a derived value, breaks the
   property that userspace never pokes the bus.
+- **Every byte of the tree is public.** `/hw` hands out what firmware wrote, to
+  every program. Whatever firmware may put there that nobody should read has to
+  be out of the tree before the first program (`devhw.chosen_shows_no_seed`).
 - The synthetic mount-point sentinel must keep being tested before the offset
   decode. It is a value inside the space of real offsets, made safe only by
   ordering.
