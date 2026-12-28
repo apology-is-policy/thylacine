@@ -213,6 +213,10 @@ one_gate() {
             return 1
         fi
         skipped=$((skipped+1)) ;;
+    NO-NETD)
+        echo "check-arc-gates: FAIL -- $label did not run: warden announced no netd. This guest has a network" >&2
+        echo "    device, so its driver did not come up; the log says why above joey's 'go-net left out'." >&2
+        return 1 ;;
     DECLINED)
         if [[ -z "$decline_prose" ]]; then
             echo "check-arc-gates: FAIL -- $label reports DECLINED, but this gate has no" >&2
