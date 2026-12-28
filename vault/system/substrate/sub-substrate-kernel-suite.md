@@ -9,7 +9,7 @@ code:
 audit: none
 guarded-by: []
 validated-by: [prose, gate-smp]
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 
 ## Purpose
@@ -240,6 +240,13 @@ deliberately no bare skip call:
   GICv3 the launcher cannot know. `test_virtio_device` is its form for a
   virtio-mmio device. The probe each such test spawns runs only once the
   device is found, so its own missed scan is a FAIL too ([[sub-virtio-probes]]).
+- `test_board_has(present, what)` is for what QEMU's `virt` machine always has
+  and another board may lack: a PCI bridge, virtio-mmio slots, a clock chip.
+  Absent on `virt` (the root node says `linux,dummy-virt`) it FAILS, for there
+  the kernel missed it; on any other board it is a counted skip. A test whose
+  numbers are `virt`'s own, or that touches an address known to be empty there,
+  passes `test_on_virt()` itself. `tools/test.sh` boots `virt` alone and
+  refuses such a skip like any other it does not know.
 - `test_strong_entropy` asks whether a strong source seeded the CSPRNG
   ([[sub-kernel-content]]), and is a check, not a gate. Since vote 18
   (2026-10-26) the boot refuses userspace on an unseeded pool before the

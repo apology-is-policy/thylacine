@@ -33,6 +33,7 @@ rolling the claim back; a `gic_attach` or `gic_enable_irq` failure answers
 -T_E_INVAL. `SYS_IRQ_CREATE` refuses an SGI or PPI (below 32) with EINVAL before
 any of these. `handle_hw.irq_create_answers_each_cause` drives them. The
 changes to these files since 2026-09-17 (2026-10-27) were declarations only.
+The timer's interrupt that `irqfwd_init` reserves is `timer_intid()` since 2026-12-28.
 
 ## Poll answers for the handle (2026-12-25, `dec-2026-12-25-pollable-waits`)
 
@@ -105,7 +106,8 @@ create an object for one of them and displace the kernel's own handler. The
 syscall layer independently refuses everything below the shared-interrupt range,
 which covers two of the three; the reservation is the defence that does not
 depend on that second gate remaining in place. A line that only the device tree
-names, the clock chip's alarm ([[sub-kernel-timer]]), is reserved when its user
+names, the clock chip's alarm ([[sub-kernel-timer]]) or the console's
+([[sub-kernel-uart]]), is reserved when its user
 starts (`irqfwd_reserve`): before the first process, and the caller must not
 attach if the answer is false.
 
