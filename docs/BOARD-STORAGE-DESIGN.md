@@ -194,7 +194,7 @@ Only the board shows: real cards and their timing, the caches, the power, and wh
 - Vote 42: when the card's server dies, the machine says so and wants a restart (section 6), until a later design does better. Refused: to design
   the recovery first.
 
-## 11. Who vouches for the slot (draft, 2026-12-28; with Astra, #bare-metal 1214 to 1223; her review: docs/BOARD-CARD-OWNER-REVIEW.md in 349fbe9a0)
+## 11. Who vouches for the slot (voted 2026-12-28, dec-2026-12-28-who-vouches-for-the-slot; with Astra, #bare-metal 1214 to 1223; her review: docs/BOARD-CARD-OWNER-REVIEW.md in 349fbe9a0)
 
 The card's driver may not touch a real slot before somebody has said two things about it: its signals are at 3.3 V, and its input clock lies between two
 known bounds. The registers for neither belong to the card's server. A program of its own asks the firmware, the **board's owner**, and the Warden
