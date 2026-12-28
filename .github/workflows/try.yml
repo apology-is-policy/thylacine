@@ -1,0 +1,152 @@
+# THROWAWAY: not to land.
+name: leda-kernel
+on:
+  push:
+    branches: ['try/leda-**']
+permissions:
+  contents: read
+jobs:
+  kernel:
+    name: ${{ matrix.g.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        g:
+          - {name: boards, ref: '', tests: 'OFF', san: '', jobs: 3}
+          - {name: planted, ref: '', tests: 'OFF', san: '', jobs: 3, plant: boards}
+          - {name: suite-4, ref: '', cpus: 4, tests: 'ON', san: '', plain: 'yes'}
+          - {name: planted-suite, ref: '', cpus: 4, tests: 'ON', san: '', plain: 'yes', plant: suite}
+          - {name: ubsan, ref: '', cpus: 4, tests: 'ON', san: undefined, plain: 'yes'}
+          - {name: pi4-old, ref: '', tests: 'OFF', san: '', pi: 'pi4 pi4_as_the_uconsole', secs: 120, went: 'EXTINCTION: joey: bin/joey not found', opt: '--no-generator'}
+          - {name: virt-off, ref: '', tests: 'OFF', san: '', fault: machine_off, jobs: 1, only: as_it_is, went: 'power: switching off', opt: '--ends guest-shutdown'}
+          - {name: virt-reboot, ref: '', tests: 'OFF', san: '', fault: machine_reboot, jobs: 1, only: as_it_is, went: 'power: restarting', opt: '--ends guest-reset'}
+          - {name: bus_error, ref: '', cpus: 4, tests: 'OFF', san: '', fault: bus_error, el2: 1, plain: 'yes'}
+          - {name: suite-a72, ref: '', cpus: 4, tests: 'ON', san: '', cpu: cortex-a72, gic: 2, el2: 1, plain: 'yes'}
+          - {name: no_entropy, ref: '', cpus: 1, tests: 'ON', san: '', fault: no_entropy, cpu: cortex-a72, norng: 1, plain: 'yes'}
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: '${{ matrix.g.ref }}'}
+      - name: tools
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update -qq && sudo apt-get install -y -qq clang-22 lld-22 llvm-22 qemu-system-arm > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+          printf 'FROM ubuntu:26.04\nRUN apt-get update -qq && apt-get install -y -qq qemu-system-arm\n' | docker build -q -t newqemu - > "$RUNNER_TEMP/q" 2>&1 || { tail -n 20 "$RUNNER_TEMP/q"; exit 1; }
+          printf '#!/bin/bash\nexec docker run --rm -i -v "$PWD:$PWD" -w "$PWD" newqemu qemu-system-aarch64 "$@"\n' > "$RUNNER_TEMP/qemu-system-aarch64"; chmod +x "$RUNNER_TEMP/qemu-system-aarch64"; "$RUNNER_TEMP/qemu-system-aarch64" --version | head -n 1
+      - name: build
+        run: |
+          L=/usr/lib/llvm-22; K=build/kernel; mkdir -p build
+          if [ -n "${{ matrix.g.plant }}" ]; then python3 .try/plant.py apply ${{ matrix.g.plant }}; git diff --stat; fi
+          if [ -n "${{ matrix.g.unasked }}" ]; then grep -c 'if (!dtb_wipe_seeds())' kernel/main.c; sed -i 's/if (!dtb_wipe_seeds())/if (!dtb_wipe_seeds() \&\& 0)/' kernel/main.c; git diff --stat; fi
+          if [ -n "${{ matrix.g.early }}" ]; then sed -i 's/^    uart_puts("  tests:\\n");$/    fault_test_run();\n&/' kernel/main.c; git diff --stat; [ "$(grep -c '^    fault_test_run();' kernel/main.c)" = 2 ]; fi
+          cmake -S . -B $K -DCMAKE_TOOLCHAIN_FILE=$PWD/cmake/Toolchain-aarch64-thylacine.cmake -DLLVM_PREFIX=$L -DLLD_PREFIX=$L -DCMAKE_BUILD_TYPE=RelWithDebInfo -DTHYLACINE_SANITIZE=${{ matrix.g.san }} -DKERNEL_TESTS=${{ matrix.g.tests }} -DTHYLACINE_NO_TICKLESS=OFF -DTHYLACINE_FAULT_TEST=${{ matrix.g.fault }} > build/cfg 2>&1 || { tail -n 20 build/cfg; exit 1; }
+          cmake --build $K -j4 > build/make 2>&1 || { grep -E 'error|undefined' build/make | head -n 20; tail -n 5 build/make; exit 1; }
+          LLVM_PREFIX=$L tools/regen-halls-symtab.sh $K > build/sym 2>&1 || { tail -n 12 build/sym; echo "THE LINK WITH THE SYMBOL TABLE FAILED"; exit 1; }; tail -n 2 build/sym
+          $L/bin/llvm-nm $K/thylacine.elf | awk '$3=="_kernel_start"||$3=="_kernel_end"{print "SYM", $1, $3}'; ls -la $K/thylacine.bin || true
+          [ -n "${{ matrix.g.san }}" ] || LLVM_PREFIX=$L python3 tools/check-kernel-stack.py --elf $K/thylacine.elf 2>&1 | tail -n 4
+      - name: boards
+        if: matrix.g.jobs != ''
+        run: |
+          export THYLACINE_EL2=${{ matrix.g.el2 }} THYLACINE_CPU=${{ matrix.g.cpu }} THYLACINE_GIC=${{ matrix.g.gic || 3 }} LLVM_PREFIX=/usr/lib/llvm-22
+          o=; [ -z "${{ matrix.g.only }}" ] || o="--only ${{ matrix.g.only }} --seconds 120 ${{ matrix.g.opt }}"
+          rc=0; python3 tools/board-boots.py --logs logs --jobs ${{ matrix.g.jobs }} $o --went "${{ matrix.g.went || 'EXTINCTION: joey: bin/joey not found|Thylacine boot OK' }}" > out 2>&1 || rc=$?; sed 's/^/SUMMARY /' out
+          for d in logs/*/; do echo "::group::$d"; cat -v $d/serial 2>/dev/null || true; echo "-- kept"; { [ -z "${{ matrix.g.only }}" ] || [ ! -s $d/serial ]; } && cat -v $d/text 2>/dev/null || true; tail -n 5 $d/qemu; echo "::endgroup::"; done
+          for x in serial text; do echo "SUMMARY $x $(grep -haoE 'tests: [0-9]+/[0-9]+' logs/*/$x | tail -1) $(grep -hac 'FAIL:' logs/*/$x | paste -sd+ | bc) FAIL lines"; done
+          if [ -n "${{ matrix.g.plant }}" ]; then rc=0; python3 .try/plant.py judge || rc=$?; fi
+          exit $rc
+      - name: pi
+        if: matrix.g.pi != ''
+        run: |
+          printf 'FROM ubuntu:26.04\nRUN apt-get update -qq && apt-get install -y -qq qemu-system-arm llvm device-tree-compiler python3\n' | docker build -q -t pi4 - > "$RUNNER_TEMP/q" 2>&1 || { tail -n 20 "$RUNNER_TEMP/q"; exit 1; }
+          rc=0; docker run --rm -v "$PWD:$PWD" -w "$PWD" pi4 python3 tools/board-boots.py --logs logs --jobs 2 --only ${{ matrix.g.pi }} --seconds ${{ matrix.g.secs }} --went '${{ matrix.g.went }}' ${{ matrix.g.opt }} > out 2>&1 || rc=$?; sed 's/^/SUMMARY /' out
+          docker run --rm pi4 qemu-system-aarch64 --version | head -n 1
+          for d in logs/*/; do echo "::group::$d"; cat -v $d/serial 2>/dev/null || true; echo "-- kept"; [ -s $d/serial ] || cat -v $d/text 2>/dev/null || true; echo "-- aux"; cat -v $d/aux 2>/dev/null || true; tail -n 5 $d/qemu; echo "::endgroup::"; done
+          for x in serial text; do echo "SUMMARY $x $(grep -haoE 'tests: [0-9]+/[0-9]+' logs/*/$x | tail -1)"; done
+          exit $rc
+      - name: checkers
+        if: matrix.g.check != ''
+        run: |
+          rc=0; for c in "check-decls.py --build-dir build/kernel" "check-mmio-forms.py --root $PWD" check-test-registry.py check-test-dying-slots.py check-lock-helpers.py "check-console-lines.py --root $PWD" check-invariants.py; do
+            python3 tools/$c > c.log 2>&1 && r=ok || { r=FAIL; rc=1; }; echo "SUMMARY $r $c"; [ $r = ok ] || tail -n 25 c.log; done; exit $rc
+      - name: boot
+        if: matrix.g.plain != ''
+        run: |
+          (THYLACINE_EL2=${{ matrix.g.el2 }} THYLACINE_CPU=${{ matrix.g.cpu }} THYLACINE_MEM_MIB=${{ matrix.g.mem || 2048 }} THYLACINE_GIC=${{ matrix.g.gic || 3 }} THYLACINE_ACCEL=tcg THYLACINE_NO_RNG=${{ matrix.g.norng }} THYLACINE_NO_SHARE=1 THYLACINE_QEMU=$RUNNER_TEMP/qemu-system-aarch64 tools/run-vm.sh --cpus ${{ matrix.g.cpus }} < /dev/null > build/boot.log 2>&1 &)
+          t0=$(date +%s); while [ $(( $(date +%s) - t0 )) -lt 900 ]; do
+            sleep 5; grep -aqE 'EXTINCTION:|^  phase:|run-vm:.*(rror|not )' build/boot.log && { sleep 3; break; }; pgrep qemu-system > /dev/null || { echo "qemu is gone"; break; }; done
+          echo "waited $(( $(date +%s) - t0 )) s"; sudo pkill qemu-system || true
+          echo "::group::boot"; cat -v build/boot.log; echo "::endgroup::"
+          echo "SUMMARY $(grep -aoE 'tests: [0-9]+/[0-9]+' build/boot.log | tail -1) $(grep -ac '^FAIL\|FAIL:' build/boot.log) FAIL lines $(grep -a 'EXTINCTION' build/boot.log | head -n 1)"
+          if [ -n "${{ matrix.g.fault }}" ]; then
+            want=$(bash -c "$(sed -n '/^expected_for() {/,/^}/p' tools/test-fault.sh); expected_for ${{ matrix.g.fault }}"); echo "want: $want"; [ -n "$want" ] || exit 1
+            no=$(REPO_ROOT=$PWD bash -c "$(grep -m1 '^BANNER_TAIL=' tools/test-fault.sh); $(sed -n '/^forbid_for() {/,/^}/p' tools/test-fault.sh); forbid_for ${{ matrix.g.fault }}"); echo "forbidden: $no"
+            if grep -aqF "$want" build/boot.log && { [ -z "$no" ] || ! grep -aqF "$no" build/boot.log; }; then v=stopped; else v='went on'; fi
+            bash -c "$(sed -n '/^require_for() {/,/^}/p' tools/test-fault.sh); require_for ${{ matrix.g.fault }}" > build/need; while read -r l; do [ -z "$l" ] || grep -aqF "$l" build/boot.log || { v="stopped without: $l"; break; }; done < build/need
+            echo "SUMMARY ${{ matrix.g.name }}: the boot $v"; [ "$v" = "${{ matrix.g.unasked && 'went on' || 'stopped' }}" ]; exit
+          fi
+          [ "${{ matrix.g.plant }}" != suite ] || python3 .try/plant.py judge suite
+          [ "${{ matrix.g.tests }}" = OFF ] || grep -aqE 'tests: [0-9]+/[0-9]+' build/boot.log
+      - name: faults
+        if: matrix.g.part != ''
+        run: python3 .try/faults.py . logs ${{ matrix.g.part }}
+  qemu:
+    name: qemu
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build libglib2.0-dev libpixman-1-dev libfdt-dev python3-venv flex bison > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+          mkdir "$RUNNER_TEMP/src" && cd "$RUNNER_TEMP/src" && curl -fsSLO https://download.qemu.org/qemu-11.2.0.tar.xz && echo "SUMMARY tarball $(sha256sum qemu-11.2.0.tar.xz)"
+          tar xf qemu-11.2.0.tar.xz && cd qemu-11.2.0 && mkdir b && cd b
+          ../configure --prefix="$RUNNER_TEMP/q112" --target-list=aarch64-softmmu --without-default-features --enable-tcg --enable-fdt --enable-pixman --disable-docs --disable-werror > cfg 2>&1 || { tail -n 30 cfg; exit 1; }
+          ninja > make 2>&1 || { tail -n 30 make; exit 1; }
+          ninja install > inst 2>&1; "$RUNNER_TEMP/q112/bin/qemu-system-aarch64" --version | head -n 1 | sed 's/^/SUMMARY /'
+          "$RUNNER_TEMP/q112/bin/qemu-system-aarch64" -M help | grep raspi4 | sed 's/^/SUMMARY /'
+          tar czf "$RUNNER_TEMP/q112.tgz" -C "$RUNNER_TEMP" q112
+      - uses: actions/upload-artifact@v4
+        with: {name: q112, path: '${{ runner.temp }}/q112.tgz', retention-days: 7}
+  pi:
+    name: ${{ matrix.g.name }}
+    needs: qemu
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        g:
+          - {name: pi4-new, tests: 'OFF', only: 'pi4 pi4_as_the_uconsole', secs: 120, went: 'EXTINCTION: joey: bin/joey not found'}
+          - {name: pi4-off, tests: 'OFF', fault: machine_off, only: 'pi4 pi4_as_the_uconsole', secs: 120, went: 'power: switching off', opt: '--ends guest-shutdown'}
+          - {name: pi4-reboot, tests: 'OFF', fault: machine_reboot, only: 'pi4 pi4_as_the_uconsole', secs: 120, went: 'power: restarting', opt: '--ends guest-reset'}
+          - {name: pi4-trap, tests: 'OFF', fault: el2_trap, only: 'pi4', secs: 120, went: '  fault-test: invoking el2_trap', opt: '--stop 5'}
+          - {name: pi4-new-suite, tests: 'ON', only: 'pi4', secs: 1500, went: 'EXTINCTION: kernel test suite failed'}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: q112, path: '${{ runner.temp }}'}
+      - run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update -qq && sudo apt-get install -y -qq clang-22 lld-22 llvm-22 device-tree-compiler libpixman-1-0 libfdt1 libglib2.0-0t64 > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+          tar xzf "$RUNNER_TEMP/q112.tgz" -C "$RUNNER_TEMP"
+          L=/usr/lib/llvm-22; K=build/kernel; mkdir -p build
+          cmake -S . -B $K -DCMAKE_TOOLCHAIN_FILE=$PWD/cmake/Toolchain-aarch64-thylacine.cmake -DLLVM_PREFIX=$L -DLLD_PREFIX=$L -DCMAKE_BUILD_TYPE=RelWithDebInfo -DTHYLACINE_SANITIZE= -DKERNEL_TESTS=${{ matrix.g.tests }} -DTHYLACINE_NO_TICKLESS=OFF -DTHYLACINE_FAULT_TEST=${{ matrix.g.fault }} > build/cfg 2>&1 || { tail -n 20 build/cfg; exit 1; }
+          cmake --build $K -j4 > build/make 2>&1 || { grep -E 'error|undefined' build/make | head -n 20; exit 1; }
+          LLVM_PREFIX=$L tools/regen-halls-symtab.sh $K > build/sym 2>&1 || { tail -n 12 build/sym; exit 1; }
+          export LLVM_PREFIX=$L THYLACINE_QEMU="$RUNNER_TEMP/q112/bin/qemu-system-aarch64"
+          rc=0; python3 tools/board-boots.py --logs logs --jobs 2 --only ${{ matrix.g.only }} --seconds ${{ matrix.g.secs }} --went '${{ matrix.g.went }}' ${{ matrix.g.opt }} > out 2>&1 || rc=$?; sed 's/^/SUMMARY /' out
+          for d in logs/*/; do echo "::group::$d"; cat -v $d/serial 2>/dev/null || true; echo "-- kept"; [ -s $d/serial ] || cat -v $d/text 2>/dev/null || true; echo "-- aux"; cat -v $d/aux 2>/dev/null || true; tail -n 5 $d/qemu; echo "::endgroup::"; done
+          for x in serial text; do echo "SUMMARY $x $(grep -haoE 'tests: [0-9]+/[0-9]+' logs/*/$x | tail -1)"; done; exit $rc
+  hosts:
+    name: hosts-${{ matrix.i }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy: {fail-fast: false, matrix: {i: [0, 1, 2]}}
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update -qq && sudo apt-get install -y -qq clang-22 lld-22 llvm-22 libclang-rt-22-dev device-tree-compiler > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+          sudo sysctl -w vm.mmap_rnd_bits=28 || true; python3 .try/hosts.py . logs ${{ matrix.i }} 3
