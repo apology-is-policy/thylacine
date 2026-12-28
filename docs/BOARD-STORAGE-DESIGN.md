@@ -248,7 +248,9 @@ is told that there is a card (the server posts `/srv/card` before its own READY,
    stays so: the reader is a first program made for this test, or a way through joey that opens the pool for reading and starts nothing from it (Astra, 1228).
    When the owner ends, or a later sample leaves the pair, the owner exits, the Warden ends the reader, and the whole comparison is void, what was on its way too: the end of a
    process takes its rights and not the command that the card has already got. A result counts when the reader has ended and the owner was asked once more after it.
-3. Only then a pool on a card that may be lost, and later the cuts of the power (section 9, step 6).
+3. Only then a pool on a card that may be lost, and later the cuts of the power (section 9, step 6). Before that Stratum needs the timer that its design has and nobody built: it
+   commits when a program syncs, under pressure and at an orderly end, so what nobody synced is lost in a cut however old it is. Seen on the emulated Pi: of a
+   file whose writing had ended about 115 s before the machine was killed, 14.4 of 20 MB were there.
 
 **A card that cannot be at 1.8 V** would take one unknown out of step 2: an SDHC card of the older kind (SD 2.0, 4 to 32 GB, without the UHS mark), for 1.8 V came
 with SD 3.0. Its own register says it (SD_SPEC 2, SD_SPEC3 clear). The slot's voltage, its settling and the clock have to be shown for it all the same. The unit's own
