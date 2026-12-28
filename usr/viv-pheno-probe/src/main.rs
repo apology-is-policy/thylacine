@@ -11,6 +11,8 @@
 //                               declares `org.thylacine.phenotype: linux`.
 //                               Issues ONLY Linux aarch64 numbers, and moves
 //                               real bytes through them.
+//   `viv-pheno-probe linux-offline` — the same without the legs that need a
+//                               socket, in a vivarium that is granted no /net.
 //
 // WHY THIS BINARY TALKS IN RAW `svc` AND EXITS BY HAND. A PHENO_LINUX Proc has
 // no native ABI left: every libthyla-rs call would be fed to the translation
@@ -2187,8 +2189,8 @@ unsafe fn run_linux(net: bool) -> ! {
     let _ = svc4(NR_RT_SIGPROCMASK, SIG_BLOCK, &set as *const u64 as u64, 0, 8);
 
     // --- V-5a: sockets -----------------------------------------------------
-    // The container's manifest grants /net, so these run against the LIVE netd
-    // through the guest's own territory -- which is the point: a translated
+    // With `net` the container's manifest grants /net, so these run against the LIVE
+    // netd through the guest's own territory -- which is the point: a translated
     // socket call reaches exactly what this Proc could reach by opening /net
     // by hand (I-43), and nothing more.
 
@@ -2214,6 +2216,7 @@ unsafe fn run_linux(net: bool) -> ! {
         0, 0, 0, 0, 0, 0, 0, 0,
     ];
     const NR_DUP: u64 = 23;
+    const F_GETFL: u64 = 3;
     if net {
         // N-1a: SOCK_NONBLOCK/SOCK_CLOEXEC are ADMITTED now (musl's DNS socket asks
         // for both). The flags are applied to the ctl fd -- a nonblock socket gets
@@ -2567,6 +2570,19 @@ unsafe fn run_linux(net: bool) -> ! {
                 && svc3(NR_LISTEN, rep as u64, 1, 0) == -ENOTSOCK
                 && svc3(NR_ACCEPT, rep as u64, 0, 0) == -ENOTSOCK,
             b"L378\n"
+        );
+        // A second number for a file has the file's mode, and once it is closed the calls for
+        // sockets say that there is no such descriptor, not that it is no socket.
+        let d = svc3(NR_DUP, rep as u64, 0, 0);
+        leg!(
+            rep,
+            d >= 0
+                && d != rep
+                && svc3(NR_FCNTL, d as u64, F_GETFL, 0) == O_WRONLY as i64
+                && svc3(NR_CLOSE, d as u64, 0, 0) == 0
+                && svc3(NR_CONNECT, d as u64, sa.as_ptr() as u64, sa.len() as u64) == -EBADF
+                && svc3(NR_LISTEN, d as u64, 1, 0) == -EBADF,
+            b"L379\n"
         );
     }
 
@@ -3580,7 +3596,6 @@ unsafe fn run_linux(net: bool) -> ! {
         // turned the 0 of a genuine end of stream into EAGAIN -- a closed peer read
         // as "try again" forever. The end-of-stream leg runs first: on a kernel
         // without the fix it fails cleanly, where an empty read would hang.
-        const F_GETFL: u64 = 3;
         const EAGAIN: i64 = 11;
         let lsn3 = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
         let c3 = svc3(NR_SOCKET, AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
@@ -4679,7 +4694,7 @@ unsafe fn run_linux(net: bool) -> ! {
     // openat(), newfstatat() and a regular file's read() fail with EINTR, and
     // NP-5's SMP gate caught socket() doing it in 3 boots of 50.
     //
-    // Two halves, one variable apart. The POSITIVE control comes first: a
+    // Two halves, one variable apart. The POSITIVE control comes first, with `net`: a
     // blocking read on a socket (a slow file) MUST return EINTR when a child's
     // SIGCHLD lands mid-wait. It proves the handler is live and the note does
     // interrupt, so the negative half cannot pass merely because no note came.
@@ -7001,6 +7016,6 @@ pub extern "C" fn rs_main() -> i64 {
     if mode == b"native".as_slice() {
         return run_native();
     }
-    t_putstr("viv-pheno-probe: usage: viv-pheno-probe native|linux\n");
+    t_putstr("viv-pheno-probe: usage: viv-pheno-probe native|linux|linux-offline\n");
     2
 }

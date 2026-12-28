@@ -381,8 +381,8 @@ came up from the card, and the ladder ran with its root there.
 (`netd_kept`), under a state of its own, `net=NO-NETD`: there is no such device, or its driver never came up, and joey cannot tell which. Where netd
 was there and is gone, the rung runs and ends the start, as before. The container of the git-https rung, where it is baked, is granted `/net` and stays out with it. The V-1b container's place takes its twin,
 `/vivarium/pheno-offline`: no grant, and the same probe as `linux-offline`, which leaves out the legs that need a socket and wants `socket()` to
-fail (L377). A guest with a network runs the twin in `viv-run.exp` alone. The suite's guest has a device, so `tools/check-arc-gates.sh` fails on that
-state and names the reason (its cases GS), and `tools/test.sh` and `lc_login` of the scenarios fail on joey's line `/srv/net absent`, which every build
+fail (L377). A guest with a network runs the twin in `viv-run.exp` alone, from a copy in the user's home: in the pool its report file is SYSTEM's and 0644. The suite's guest has a device, so `tools/check-arc-gates.sh` fails on that
+state and names the reason (its cases GS), and `tools/test.sh` and every wait of the scenarios (`lc_never`) fail on joey's line `/srv/net absent`, which every build
 shape prints.
 
 What goes where is found out on the two bare trees, before the pivot and before the first mount: a walk

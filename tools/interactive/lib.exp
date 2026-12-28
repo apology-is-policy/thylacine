@@ -754,6 +754,12 @@ proc lc_never {{arms ""}} {
         -re {devices: (?!the kernel leaves )[^\r\n]* leaves? [0-9]+ KiB behind} { lc_fail "a program's buffer was taken for one that a device may still go to: $expect_out(0,string)" }
         -re {joey: the system's disk: [^\r\n]*(?:not seen there|of that name)[\r\n]} { lc_fail "the start left something of the system's disk out of the tree: [string trim $expect_out(0,string)]" }
     }
+    # joey goes on without a network. A guest that was given a device has lost its netd.
+    if {![info exists ::env(THYLACINE_NO_NET)] || $::env(THYLACINE_NO_NET) ne "1"} {
+        append all {
+            -ex "joey: net-2c-1 /srv/net absent" { lc_fail "the guest has a network device, and no netd serves it" }
+        }
+    }
     uplevel 1 [list expect_before "$all$arms"]
 }
 
@@ -1210,13 +1216,6 @@ proc lc_login {user pass} {
     global lc_boot_timeout timeout
     set timeout $lc_boot_timeout
     expect {
-        -ex "joey: net-2c-1 /srv/net absent" {
-            # joey goes on without a network. A guest that was given a device has lost its netd.
-            if {![info exists ::env(THYLACINE_NO_NET)] || $::env(THYLACINE_NO_NET) ne "1"} {
-                lc_fail "the guest has a network device, and no netd serves it"
-            }
-            exp_continue
-        }
         -ex "Thylacine login: " { lc_step "login prompt" }
         -re {EXTINCTION:}       { lc_extinction_fail "extinction before login prompt" }
         timeout                 { lc_fail "no login prompt within ${lc_boot_timeout}s" }
