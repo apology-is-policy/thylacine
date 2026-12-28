@@ -78,6 +78,25 @@ index ce4af34..d4a20f6 100644
  #elif OS(UNIX)
      int m_fd { -1 };
  #else
+diff --git a/Source/WebCore/Modules/indexeddb/shared/IDBOpenRequestData.h b/Source/WebCore/Modules/indexeddb/shared/IDBOpenRequestData.h
+index 4dff929..17b2cd6 100644
+--- a/Source/WebCore/Modules/indexeddb/shared/IDBOpenRequestData.h
++++ b/Source/WebCore/Modules/indexeddb/shared/IDBOpenRequestData.h
+@@ -46,6 +46,14 @@ public:
+     IDBResourceIdentifier requestIdentifier() const { return m_requestIdentifier; }
+     IDBDatabaseIdentifier databaseIdentifier() const { return m_databaseIdentifier; }
+     uint64_t requestedVersion() const { return m_requestedVersion; }
++#if PLATFORM(THYLACINE)
++    IDBOpenRequestData withOrigin(ClientOrigin&& origin) const
++    {
++        IDBOpenRequestData result { *this };
++        result.m_databaseIdentifier = { m_databaseIdentifier.databaseName(), WTF::move(origin.clientOrigin), WTF::move(origin.topOrigin), m_databaseIdentifier.isTransient() };
++        return result;
++    }
++#endif
+     bool isOpenRequest() const { return m_requestType == IndexedDB::RequestType::Open; }
+     bool isDeleteRequest() const { return m_requestType == IndexedDB::RequestType::Delete; }
+ 
 diff --git a/Source/WebCore/history/HistoryItem.h b/Source/WebCore/history/HistoryItem.h
 index d1ec81c..1a5e2b1 100644
 --- a/Source/WebCore/history/HistoryItem.h
@@ -201,11 +220,76 @@ index b9c680d..6763c4e 100644
  }
  
  void CurlHandle::enableAltSvc()
+diff --git a/Source/WebKit/NetworkProcess/NetworkBroadcastChannelRegistry.cpp b/Source/WebKit/NetworkProcess/NetworkBroadcastChannelRegistry.cpp
+index d73a71c..aaa6bb1 100644
+--- a/Source/WebKit/NetworkProcess/NetworkBroadcastChannelRegistry.cpp
++++ b/Source/WebKit/NetworkProcess/NetworkBroadcastChannelRegistry.cpp
+@@ -30,6 +30,9 @@
+ #include "NetworkConnectionToWebProcess.h"
+ #include "NetworkProcess.h"
+ #include "NetworkProcessProxyMessages.h"
++#if PLATFORM(THYLACINE)
++#include "OwnOrigin.h"
++#endif
+ #include "WebBroadcastChannelRegistryMessages.h"
+ #include <WebCore/MessageWithMessagePorts.h>
+ #include <wtf/CallbackAggregator.h>
+@@ -45,6 +48,16 @@ static bool isValidClientOrigin(const WebCore::ClientOrigin& clientOrigin)
+     return !clientOrigin.topOrigin.isNull() && !clientOrigin.clientOrigin.isNull();
+ }
+ 
++#if PLATFORM(THYLACINE)
++// The pages of one process hear each other without this one. Between processes a channel is for websites, and for a process that shows a page of that site.
++static bool mayUseChannel(NetworkProcess& networkProcess, const IPC::Connection& connection, const WebCore::ClientOrigin& origin)
++{
++    RefPtr process = networkProcess.webProcessConnection(connection);
++    return process && isOfWebsites(origin)
++        && networkProcess.allowsFirstPartyForCookies(process->webProcessIdentifier(), WebCore::RegistrableDomain { origin.topOrigin }) == NetworkProcess::AllowCookieAccess::Allow;
++}
++#endif
++
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(NetworkBroadcastChannelRegistry);
+ 
+ Ref<NetworkBroadcastChannelRegistry> NetworkBroadcastChannelRegistry::create(NetworkProcess& networkProcess)
+@@ -64,6 +77,11 @@ void NetworkBroadcastChannelRegistry::registerChannel(IPC::Connection& connectio
+     MESSAGE_CHECK(isValidClientOrigin(origin), connection);
+     MESSAGE_CHECK(!name.isNull(), connection);
+ 
++#if PLATFORM(THYLACINE)
++    if (!mayUseChannel(m_networkProcess, connection, origin))
++        return;
++#endif
++
+     auto& channelsForOrigin = m_broadcastChannels.ensure(origin, [] { return NameToConnectionIdentifiersMap { }; }).iterator->value;
+     auto& connectionIdentifiersForName = channelsForOrigin.ensure(name, [] { return Vector<IPC::Connection::UniqueID> { }; }).iterator->value;
+     ASSERT(!connectionIdentifiersForName.contains(connection.uniqueID()));
+@@ -93,6 +111,11 @@ void NetworkBroadcastChannelRegistry::postMessage(IPC::Connection& connection, c
+     MESSAGE_CHECK_COMPLETION(isValidClientOrigin(origin), connection, completionHandler());
+     MESSAGE_CHECK_COMPLETION(!name.isNull(), connection, completionHandler());
+ 
++#if PLATFORM(THYLACINE)
++    if (!mayUseChannel(m_networkProcess, connection, origin))
++        return completionHandler();
++#endif
++
+     auto channelsForOriginIterator = m_broadcastChannels.find(origin);
+     ASSERT(channelsForOriginIterator != m_broadcastChannels.end());
+     if (channelsForOriginIterator == m_broadcastChannels.end())
 diff --git a/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp b/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
-index 4ce5076..9e8ea5d 100644
+index 4ce5076..03e72b0 100644
 --- a/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
 +++ b/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
-@@ -724,6 +724,11 @@ void NetworkConnectionToWebProcess::loadPing(NetworkResourceLoadParameters&& loa
+@@ -75,6 +75,9 @@
+ #include "WebSharedWorkerServerToContextConnection.h"
+ #include "WebSharedWorkerServerToContextConnectionMessages.h"
+ #include "WebsiteDataStoreParameters.h"
++#if PLATFORM(THYLACINE)
++#include <WebCore/BlobPart.h>
++#endif
+ #include <WebCore/ClientOrigin.h>
+ #include <WebCore/Cookie.h>
+ #include <WebCore/CookieJar.h>
+@@ -724,6 +727,11 @@ void NetworkConnectionToWebProcess::loadPing(NetworkResourceLoadParameters&& loa
          connection->send(Messages::NetworkProcessConnection::DidFinishPingLoad(identifier, error, response), 0);
      };
  
@@ -217,7 +301,7 @@ index 4ce5076..9e8ea5d 100644
      // PingLoad manages its own lifetime, derefing itself when its purpose has been fulfilled.
      PingLoad::create(*this, WTF::move(loadParameters), WTF::move(completionHandler));
  }
-@@ -883,10 +888,18 @@ void NetworkConnectionToWebProcess::startDownload(DownloadID downloadID, const R
+@@ -883,10 +891,18 @@ void NetworkConnectionToWebProcess::startDownload(DownloadID downloadID, const R
      if (!consumeDownloadAuthorization(downloadID))
          return;
  
@@ -236,7 +320,7 @@ index 4ce5076..9e8ea5d 100644
  }
  
  void NetworkConnectionToWebProcess::loadCancelledDownloadRedirectRequestInFrame(const WebCore::ResourceRequest& request, const WebCore::FrameIdentifier& frameID, const WebCore::PageIdentifier& pageID)
-@@ -901,11 +914,19 @@ void NetworkConnectionToWebProcess::convertMainResourceLoadToDownload(std::optio
+@@ -901,11 +917,19 @@ void NetworkConnectionToWebProcess::convertMainResourceLoadToDownload(std::optio
      if (!consumeDownloadAuthorization(downloadID))
          return;
  
@@ -256,7 +340,7 @@ index 4ce5076..9e8ea5d 100644
          return;
      }
  
-@@ -1266,6 +1287,63 @@ bool NetworkConnectionToWebProcess::isFilePathAllowed(String path)
+@@ -1266,6 +1290,63 @@ bool NetworkConnectionToWebProcess::isFilePathAllowed(String path)
      return false;
  }
  
@@ -320,7 +404,7 @@ index 4ce5076..9e8ea5d 100644
  static bool shouldCheckBlobFileAccess()
  {
  #if PLATFORM(COCOA)
-@@ -1283,8 +1361,13 @@ void NetworkConnectionToWebProcess::registerInternalFileBlobURL(const URL& url,
+@@ -1283,8 +1364,13 @@ void NetworkConnectionToWebProcess::registerInternalFileBlobURL(const URL& url,
      CheckedPtr session = networkSession();
      if (!session)
          return;
@@ -334,7 +418,7 @@ index 4ce5076..9e8ea5d 100644
  
  #if PLATFORM(COCOA)
      // FIXME: Promote to MESSAGE_CHECK.
-@@ -1296,8 +1379,15 @@ void NetworkConnectionToWebProcess::registerInternalFileBlobURL(const URL& url,
+@@ -1296,8 +1382,15 @@ void NetworkConnectionToWebProcess::registerInternalFileBlobURL(const URL& url,
      MESSAGE_CHECK(replacementPath.isEmpty() || isFilePathAllowed(replacementPath));
  #endif
  
@@ -350,7 +434,7 @@ index 4ce5076..9e8ea5d 100644
  }
  
  void NetworkConnectionToWebProcess::registerInternalBlobURL(const URL& url, Vector<BlobPart>&& blobParts, const String& contentType)
-@@ -1306,8 +1396,15 @@ void NetworkConnectionToWebProcess::registerInternalBlobURL(const URL& url, Vect
+@@ -1306,8 +1399,15 @@ void NetworkConnectionToWebProcess::registerInternalBlobURL(const URL& url, Vect
      if (!session)
          return;
  
@@ -366,7 +450,7 @@ index 4ce5076..9e8ea5d 100644
  }
  
  void NetworkConnectionToWebProcess::registerBlobURL(const URL& url, const URL& srcURL, PolicyContainer&& policyContainer, const std::optional<SecurityOriginData>& topOrigin)
-@@ -1316,8 +1413,15 @@ void NetworkConnectionToWebProcess::registerBlobURL(const URL& url, const URL& s
+@@ -1316,8 +1416,15 @@ void NetworkConnectionToWebProcess::registerBlobURL(const URL& url, const URL& s
      if (!session)
          return;
  
@@ -382,7 +466,7 @@ index 4ce5076..9e8ea5d 100644
  }
  
  void NetworkConnectionToWebProcess::registerInternalBlobURLOptionallyFileBacked(URL&& url, URL&& srcURL, const String& fileBackedPath, String&& contentType)
-@@ -1326,11 +1430,23 @@ void NetworkConnectionToWebProcess::registerInternalBlobURLOptionallyFileBacked(
+@@ -1326,11 +1433,23 @@ void NetworkConnectionToWebProcess::registerInternalBlobURLOptionallyFileBacked(
      CheckedPtr session = networkSession();
      if (!session)
          return;
@@ -406,7 +490,7 @@ index 4ce5076..9e8ea5d 100644
  }
  
  void NetworkConnectionToWebProcess::registerInternalBlobURLForSlice(const URL& url, const URL& srcURL, int64_t start, int64_t end, const String& contentType)
-@@ -1339,8 +1455,15 @@ void NetworkConnectionToWebProcess::registerInternalBlobURLForSlice(const URL& u
+@@ -1339,8 +1458,15 @@ void NetworkConnectionToWebProcess::registerInternalBlobURLForSlice(const URL& u
      if (!session)
          return;
  
@@ -422,7 +506,7 @@ index 4ce5076..9e8ea5d 100644
  }
  
  void NetworkConnectionToWebProcess::unregisterBlobURL(const URL& url, const std::optional<WebCore::SecurityOriginData>& topOrigin)
-@@ -1349,8 +1472,17 @@ void NetworkConnectionToWebProcess::unregisterBlobURL(const URL& url, const std:
+@@ -1349,8 +1475,17 @@ void NetworkConnectionToWebProcess::unregisterBlobURL(const URL& url, const std:
      if (!session)
          return;
  
@@ -440,7 +524,7 @@ index 4ce5076..9e8ea5d 100644
  }
  
  void NetworkConnectionToWebProcess::registerBlobURLHandle(const URL& url, const std::optional<SecurityOriginData>& topOrigin)
-@@ -1359,6 +1491,12 @@ void NetworkConnectionToWebProcess::registerBlobURLHandle(const URL& url, const
+@@ -1359,6 +1494,12 @@ void NetworkConnectionToWebProcess::registerBlobURLHandle(const URL& url, const
      if (!session)
          return;
  
@@ -453,7 +537,7 @@ index 4ce5076..9e8ea5d 100644
      m_blobURLHandles.add({ url, topOrigin });
      session->blobRegistry().registerBlobURLHandle(url, topOrigin);
  }
-@@ -1369,19 +1507,35 @@ void NetworkConnectionToWebProcess::unregisterBlobURLHandle(const URL& url, cons
+@@ -1369,19 +1510,35 @@ void NetworkConnectionToWebProcess::unregisterBlobURLHandle(const URL& url, cons
      if (!session)
          return;
  
@@ -489,7 +573,7 @@ index 4ce5076..9e8ea5d 100644
      completionHandler(session ? session->blobRegistry().blobSize(url) : 0);
  }
  
-@@ -1393,6 +1547,12 @@ void NetworkConnectionToWebProcess::writeBlobsToTemporaryFilesForIndexedDB(const
+@@ -1393,6 +1550,12 @@ void NetworkConnectionToWebProcess::writeBlobsToTemporaryFilesForIndexedDB(const
  
      MESSAGE_CHECK_COMPLETION(!session->sessionID().isEphemeral(), completionHandler({ }));
  
@@ -595,6 +679,193 @@ index d01bd56..bea6bda 100644
      return AuxiliaryProcessMain<NetworkProcessMainCurl>(argc, argv);
  }
  
+diff --git a/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.cpp b/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.cpp
+index 1d6637c..fa6f0cc 100644
+--- a/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.cpp
++++ b/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.cpp
+@@ -44,6 +44,9 @@
+ #include "NetworkProcessProxyMessages.h"
+ #include "NetworkStorageManagerMessages.h"
+ #include "OriginQuotaManager.h"
++#if PLATFORM(THYLACINE)
++#include "OwnOrigin.h"
++#endif
+ #include "OriginStorageManager.h"
+ #include "ServiceWorkerStorageManager.h"
+ #include "SessionStorageManager.h"
+@@ -348,6 +351,9 @@ void NetworkStorageManager::stopReceivingMessageFromConnection(IPC::Connection&
+             auto& manager = entry.value;
+             manager->connectionClosed(connection);
+             bool shouldRemove = !manager->isActive() && !manager->hasDataInMemory();
++#if PLATFORM(THYLACINE)
++            shouldRemove |= entry.key.topOrigin == keptAs(connection.toUInt64(), { }).topOrigin;
++#endif
+             if (shouldRemove) {
+                 manager->deleteEmptyDirectory();
+                 deleteEmptyOriginDirectory(manager->path());
+@@ -780,6 +786,15 @@ OriginQuotaManager::Parameters NetworkStorageManager::originQuotaManagerParamete
+             RunLoop::mainSingleton().dispatch([protectedThis = WTF::move(protectedThis)] { });
+         }
+     };
++#if PLATFORM(THYLACINE)
++    // It lies in this process's memory.
++    if (!isOfWebsites(origin)) {
++        static constexpr double most = 64 * MB;
++        quota = std::min(quota, most);
++        standardReportedQuota = std::min(standardReportedQuota, most);
++        increaseQuotaFunction = { };
++    }
++#endif
+     // Use std::ceil instead of implicit conversion to make result more definitive.
+     uint64_t roundedQuota = std::ceil(quota);
+     uint64_t roundedStandardReportedQuota = std::ceil(standardReportedQuota);
+@@ -791,6 +806,10 @@ CheckedRef<OriginStorageManager> NetworkStorageManager::originStorageManager(con
+     assertIsCurrent(workQueue());
+ 
+     CheckedRef originStorageManager = *m_originStorageManagers.ensure(origin, [&] {
++#if PLATFORM(THYLACINE)
++        if (!isOfWebsites(origin))
++            return makeUnique<OriginStorageManager>(originQuotaManagerParameters(origin), String { emptyString() }, String { emptyString() }, String { emptyString() }, String { emptyString() }, m_unifiedOriginStorageLevel);
++#endif
+         auto originDirectory = originDirectoryPath(m_path, origin, m_salt);
+         auto localStoragePath = LocalStorageManager::localStorageFilePath(m_customLocalStoragePath, origin);
+         auto idbStoragePath = IDBStorageManager::idbStorageOriginDirectory(m_customIDBStoragePath, origin);
+@@ -1887,6 +1906,14 @@ bool NetworkStorageManager::isSiteAllowedForConnection(IPC::Connection::UniqueID
+ {
+     assertIsCurrent(workQueue());
+ 
++#if PLATFORM(THYLACINE)
++    // Whatever has no site has the same name here, a local page and an empty one alike, so that name opens nothing. What such a page keeps has the name of its process.
++    if (site.isEmpty())
++        return false;
++    if (site == WebCore::RegistrableDomain { keptAs(connection.toUInt64(), { }).topOrigin })
++        return true;
++#endif
++
+     if (!m_allowedSitesForConnections)
+         return true;
+ 
+@@ -1928,6 +1955,10 @@ bool NetworkStorageManager::canConnectionAccessSiteForWebStorage(IPC::Connection
+ void NetworkStorageManager::connectToStorageArea(IPC::Connection& connection, WebCore::StorageType type, StorageAreaMapIdentifier sourceIdentifier, std::optional<StorageNamespaceIdentifier> namespaceIdentifier, const WebCore::ClientOrigin& origin, CompletionHandler<void(std::optional<StorageAreaIdentifier>, HashMap<String, String>, uint64_t)>&& completionHandler)
+ {
+     ASSERT(!RunLoop::isMain());
++#if PLATFORM(THYLACINE)
++    if (auto kept = keptAs(connection.uniqueID().toUInt64(), origin); kept != origin)
++        return connectToStorageArea(connection, type, sourceIdentifier, namespaceIdentifier, kept, WTF::move(completionHandler));
++#endif
+     STORAGE_MESSAGE_CHECK_COMPLETION(canConnectionAccessSiteForWebStorage(connection, WebCore::RegistrableDomain { origin.topOrigin }), connection, completionHandler(std::nullopt, { }, StorageAreaBase::nextMessageIdentifier()));
+ 
+     MESSAGE_CHECK_COMPLETION(isStorageTypeEnabled(connection, type), connection, completionHandler(std::nullopt, { }, StorageAreaBase::nextMessageIdentifier()));
+@@ -1969,6 +2000,10 @@ void NetworkStorageManager::connectToStorageAreaSync(IPC::Connection& connection
+ void NetworkStorageManager::cancelConnectToStorageArea(IPC::Connection& connection, WebCore::StorageType type, std::optional<StorageNamespaceIdentifier> namespaceIdentifier, const WebCore::ClientOrigin& origin)
+ {
+     assertIsCurrent(workQueue());
++#if PLATFORM(THYLACINE)
++    if (auto kept = keptAs(connection.uniqueID().toUInt64(), origin); kept != origin)
++        return cancelConnectToStorageArea(connection, type, namespaceIdentifier, kept);
++#endif
+     STORAGE_MESSAGE_CHECK(canConnectionAccessSiteForWebStorage(connection, WebCore::RegistrableDomain { origin.topOrigin }), connection);
+ 
+     auto iterator = m_originStorageManagers.find(origin);
+@@ -2095,6 +2130,10 @@ void NetworkStorageManager::registerFileSystemHandleRecordsForOrigin(const WebCo
+ void NetworkStorageManager::openDatabase(IPC::Connection& connection, const WebCore::IDBOpenRequestData& requestData)
+ {
+     auto origin = requestData.databaseIdentifier().origin();
++#if PLATFORM(THYLACINE)
++    if (auto kept = keptAs(connection.uniqueID().toUInt64(), origin); kept != origin)
++        return openDatabase(connection, requestData.withOrigin(WTF::move(kept)));
++#endif
+     MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
+     MESSAGE_CHECK(requestData.requestIdentifier().connectionIdentifier(), connection);
+ 
+@@ -2108,6 +2147,10 @@ void NetworkStorageManager::openDatabase(IPC::Connection& connection, const WebC
+ void NetworkStorageManager::openDBRequestCancelled(IPC::Connection& connection, const WebCore::IDBOpenRequestData& requestData)
+ {
+     auto origin = requestData.databaseIdentifier().origin();
++#if PLATFORM(THYLACINE)
++    if (auto kept = keptAs(connection.uniqueID().toUInt64(), origin); kept != origin)
++        return openDBRequestCancelled(connection, requestData.withOrigin(WTF::move(kept)));
++#endif
+     MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
+ 
+     protect(idbStorageManagerForOrigin(origin))->openDBRequestCancelled(requestData);
+@@ -2116,6 +2159,10 @@ void NetworkStorageManager::openDBRequestCancelled(IPC::Connection& connection,
+ void NetworkStorageManager::deleteDatabase(IPC::Connection& connection, const WebCore::IDBOpenRequestData& requestData)
+ {
+     auto origin = requestData.databaseIdentifier().origin();
++#if PLATFORM(THYLACINE)
++    if (auto kept = keptAs(connection.uniqueID().toUInt64(), origin); kept != origin)
++        return deleteDatabase(connection, requestData.withOrigin(WTF::move(kept)));
++#endif
+     STORAGE_MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
+     MESSAGE_CHECK(requestData.requestIdentifier().connectionIdentifier(), connection);
+ 
+@@ -2387,6 +2434,10 @@ void NetworkStorageManager::iterateCursor(IPC::Connection& connection, const Web
+ 
+ void NetworkStorageManager::getAllDatabaseNamesAndVersions(IPC::Connection& connection, const WebCore::IDBResourceIdentifier& requestIdentifier, const WebCore::ClientOrigin& origin)
+ {
++#if PLATFORM(THYLACINE)
++    if (auto kept = keptAs(connection.uniqueID().toUInt64(), origin); kept != origin)
++        return getAllDatabaseNamesAndVersions(connection, requestIdentifier, kept);
++#endif
+     STORAGE_MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
+     MESSAGE_CHECK(requestIdentifier.connectionIdentifier(), connection);
+ 
+@@ -2400,6 +2451,10 @@ void NetworkStorageManager::getAllDatabaseNamesAndVersions(IPC::Connection& conn
+ 
+ void NetworkStorageManager::cacheStorageOpenCache(IPC::Connection& connection, const WebCore::ClientOrigin& origin, const String& cacheName, WebCore::DOMCacheEngine::CacheIdentifierCallback&& callback)
+ {
++#if PLATFORM(THYLACINE)
++    if (auto kept = keptAs(connection.uniqueID().toUInt64(), origin); kept != origin)
++        return cacheStorageOpenCache(connection, kept, cacheName, WTF::move(callback));
++#endif
+     MESSAGE_CHECK_COMPLETION(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection, callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal)));
+ 
+     protect(originStorageManager(origin, ShouldWriteOriginFile::Yes, ShouldUpdateOriginAccessTime::Yes)->cacheStorageManager(*m_cacheStorageRegistry, origin, m_queue.copyRef()))->openCache(cacheName, WTF::move(callback));
+@@ -2423,6 +2478,10 @@ void NetworkStorageManager::cacheStorageRemoveCache(IPC::Connection& connection,
+ 
+ void NetworkStorageManager::cacheStorageAllCaches(IPC::Connection& connection, const WebCore::ClientOrigin& origin, uint64_t updateCounter, WebCore::DOMCacheEngine::CacheInfosCallback&& callback)
+ {
++#if PLATFORM(THYLACINE)
++    if (auto kept = keptAs(connection.uniqueID().toUInt64(), origin); kept != origin)
++        return cacheStorageAllCaches(connection, kept, updateCounter, WTF::move(callback));
++#endif
+     MESSAGE_CHECK_COMPLETION(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection, callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal)));
+ 
+     protect(originStorageManager(origin)->cacheStorageManager(*m_cacheStorageRegistry, origin, m_queue.copyRef()))->allCaches(updateCounter, WTF::move(callback));
+@@ -2462,6 +2521,10 @@ void NetworkStorageManager::cacheStorageDereference(IPC::Connection& connection,
+ 
+ void NetworkStorageManager::lockCacheStorage(IPC::Connection& connection, const WebCore::ClientOrigin& origin)
+ {
++#if PLATFORM(THYLACINE)
++    if (auto kept = keptAs(connection.uniqueID().toUInt64(), origin); kept != origin)
++        return lockCacheStorage(connection, kept);
++#endif
+     STORAGE_MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
+ 
+     protect(originStorageManager(origin)->cacheStorageManager(*m_cacheStorageRegistry, origin, m_queue.copyRef()))->lockStorage(connection.uniqueID());
+@@ -2469,6 +2532,10 @@ void NetworkStorageManager::lockCacheStorage(IPC::Connection& connection, const
+ 
+ void NetworkStorageManager::unlockCacheStorage(IPC::Connection& connection, const WebCore::ClientOrigin& origin)
+ {
++#if PLATFORM(THYLACINE)
++    if (auto kept = keptAs(connection.uniqueID().toUInt64(), origin); kept != origin)
++        return unlockCacheStorage(connection, kept);
++#endif
+     STORAGE_MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
+ 
+     if (RefPtr cacheStorageManager = originStorageManager(origin)->existingCacheStorageManager())
+@@ -2517,6 +2584,10 @@ void NetworkStorageManager::cacheStoragePutRecords(IPC::Connection& connection,
+ void NetworkStorageManager::cacheStorageClearMemoryRepresentation(IPC::Connection& connection, const WebCore::ClientOrigin& origin, CompletionHandler<void()>&& callback)
+ {
+     assertIsCurrent(workQueue());
++#if PLATFORM(THYLACINE)
++    if (auto kept = keptAs(connection.uniqueID().toUInt64(), origin); kept != origin)
++        return cacheStorageClearMemoryRepresentation(connection, kept, WTF::move(callback));
++#endif
+     MESSAGE_CHECK_COMPLETION(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection, callback());
+ 
+     auto iterator = m_originStorageManagers.find(origin);
 diff --git a/Source/WebKit/Platform/IPC/ArgumentCoders.h b/Source/WebKit/Platform/IPC/ArgumentCoders.h
 index 0d92fe3..39c4432 100644
 --- a/Source/WebKit/Platform/IPC/ArgumentCoders.h
@@ -1344,6 +1615,65 @@ index 0000000..1ed3dfd
 +}
 +
 +} // namespace WebKit::LinuxStandIns
+diff --git b/Source/WebKit/Shared/thylacine/OwnOrigin.h b/Source/WebKit/Shared/thylacine/OwnOrigin.h
+new file mode 100644
+index 0000000..b6f0dd5
+--- /dev/null
++++ b/Source/WebKit/Shared/thylacine/OwnOrigin.h
+@@ -0,0 +1,53 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#pragma once
++
++#include <WebCore/ClientOrigin.h>
++#include <wtf/text/MakeString.h>
++
++namespace WebKit {
++
++inline bool isWebsite(const WebCore::SecurityOriginData& origin)
++{
++    return origin.protocol() == "http"_s || origin.protocol() == "https"_s;
++}
++
++inline bool isOfWebsites(const WebCore::ClientOrigin& origin)
++{
++    return isWebsite(origin.topOrigin) && isWebsite(origin.clientOrigin);
++}
++
++// All local pages have one origin, file://, wherever they lie, and any process can give that name. So what they keep goes by the process that asks: under a
++// name that is made here, for as long as that process lives. No website can have such a name, for no host has a space in it.
++inline WebCore::ClientOrigin keptAs(uint64_t process, const WebCore::ClientOrigin& origin)
++{
++    if (isOfWebsites(origin))
++        return origin;
++    WebCore::SecurityOriginData own { "file"_s, makeString("process "_s, process), std::nullopt };
++    return { own, isWebsite(origin.clientOrigin) ? origin.clientOrigin : own };
++}
++
++} // namespace WebKit
 diff --git b/Source/WebKit/Shared/thylacine/ProcessStart.cpp b/Source/WebKit/Shared/thylacine/ProcessStart.cpp
 new file mode 100644
 index 0000000..23206bd
@@ -2493,6 +2823,70 @@ index f1c2a0f..ad09973 100644
      bool m_handlingProvisionalMessage { false };
  };
  
+diff --git a/Source/WebKit/UIProcess/WebLockRegistryProxy.cpp b/Source/WebKit/UIProcess/WebLockRegistryProxy.cpp
+index 72b27ed..5a3f92f 100644
+--- a/Source/WebKit/UIProcess/WebLockRegistryProxy.cpp
++++ b/Source/WebKit/UIProcess/WebLockRegistryProxy.cpp
+@@ -27,6 +27,9 @@
+ #include "WebLockRegistryProxy.h"
+ 
+ #include "Connection.h"
++#if PLATFORM(THYLACINE)
++#include "OwnOrigin.h"
++#endif
+ #include "RemoteWebLockRegistryMessages.h"
+ #include "WebLockRegistryProxyMessages.h"
+ #include "WebProcessProxy.h"
+@@ -61,6 +64,9 @@ void WebLockRegistryProxy::requestLock(WebCore::ClientOrigin&& clientOrigin, Web
+     MESSAGE_CHECK(clientID.processIdentifier() == m_process->coreProcessIdentifier());
+     MESSAGE_CHECK(name.length() <= WebCore::WebLock::maxNameLength);
+     MESSAGE_CHECK(m_process->hasCommittedClientOrigin(clientOrigin));
++#if PLATFORM(THYLACINE)
++    clientOrigin = keptAs(m_process->coreProcessIdentifier().toUInt64(), clientOrigin);
++#endif
+     m_hasEverRequestedLocks = true;
+ 
+     RefPtr dataStore = m_process->websiteDataStore();
+@@ -83,6 +89,9 @@ void WebLockRegistryProxy::releaseLock(WebCore::ClientOrigin&& clientOrigin, Web
+     MESSAGE_CHECK(lockIdentifier.processIdentifier() == m_process->coreProcessIdentifier());
+     MESSAGE_CHECK(clientID.processIdentifier() == m_process->coreProcessIdentifier());
+     MESSAGE_CHECK(m_process->hasCommittedClientOrigin(clientOrigin));
++#if PLATFORM(THYLACINE)
++    clientOrigin = keptAs(m_process->coreProcessIdentifier().toUInt64(), clientOrigin);
++#endif
+     Ref process = m_process.get();
+     RefPtr dataStore = process->websiteDataStore();
+     if (!dataStore)
+@@ -96,6 +105,9 @@ void WebLockRegistryProxy::abortLockRequest(WebCore::ClientOrigin&& clientOrigin
+     MESSAGE_CHECK_COMPLETION(lockIdentifier.processIdentifier() == m_process->coreProcessIdentifier(), completionHandler(false));
+     MESSAGE_CHECK_COMPLETION(clientID.processIdentifier() == m_process->coreProcessIdentifier(), completionHandler(false));
+     MESSAGE_CHECK_COMPLETION(m_process->hasCommittedClientOrigin(clientOrigin), completionHandler(false));
++#if PLATFORM(THYLACINE)
++    clientOrigin = keptAs(m_process->coreProcessIdentifier().toUInt64(), clientOrigin);
++#endif
+     RefPtr dataStore = m_process->websiteDataStore();
+     if (!dataStore) {
+         completionHandler(false);
+@@ -108,6 +120,9 @@ void WebLockRegistryProxy::abortLockRequest(WebCore::ClientOrigin&& clientOrigin
+ void WebLockRegistryProxy::snapshot(WebCore::ClientOrigin&& clientOrigin, CompletionHandler<void(WebCore::WebLockManagerSnapshot&&)>&& completionHandler)
+ {
+     MESSAGE_CHECK_COMPLETION(m_process->hasCommittedClientOrigin(clientOrigin), completionHandler(WebCore::WebLockManagerSnapshot { }));
++#if PLATFORM(THYLACINE)
++    clientOrigin = keptAs(m_process->coreProcessIdentifier().toUInt64(), clientOrigin);
++#endif
+ 
+     RefPtr dataStore = m_process->websiteDataStore();
+     if (!dataStore) {
+@@ -122,6 +137,9 @@ void WebLockRegistryProxy::clientIsGoingAway(WebCore::ClientOrigin&& clientOrigi
+ {
+     MESSAGE_CHECK(clientID.processIdentifier() == m_process->coreProcessIdentifier());
+     MESSAGE_CHECK(m_process->hasCommittedClientOrigin(clientOrigin));
++#if PLATFORM(THYLACINE)
++    clientOrigin = keptAs(m_process->coreProcessIdentifier().toUInt64(), clientOrigin);
++#endif
+     if (RefPtr dataStore = WebsiteDataStore::existingDataStoreForSessionID(m_process->sessionID()))
+         dataStore->webLockRegistry().clientIsGoingAway(m_process->sessionID(), WTF::move(clientOrigin), clientID);
+ }
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.cpp b/Source/WebKit/UIProcess/WebPageProxy.cpp
 index a3ca585..dcfd3dc 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.cpp
