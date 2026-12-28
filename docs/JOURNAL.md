@@ -23,6 +23,39 @@ needed the operator.
 
 ---
 
+## 2026-12-28 -- leda and Astra: a cure that took the desktop's windows, and a disk for the board
+
+**The worst mistake of this arc so far was in a cure** (`e2e192118`, never on `main`). Memory that a device may still write to is given to nobody again. To know whose memory that is, the kernel looks at what a program may touch: one that has registers it cannot stop, or one that has buffers and no registers at all, since then somebody else's device goes there. The second half is true of a driver, and of the compositor as well. The Warden starts that one with lictor's allowance less its registers. So on QEMU each window that the desktop closed was lost, and after 64 MiB, five windows of the whole display, none opened until the next start.
+
+- **What let it in.** The reviewer of round 50 wrote that nobody gets there with today's manifests, and I took it over. It is true of the manifests. This allowance is in none of them: the Warden cuts it out of another one at run time. And I had run the kernel's suite and a login over a change to DMA, and no scenario with a window.
+- **What found it.** Round 51, Opus on Opus, over the cures of round 50: 1 P0, 0 P1, 0 P2, 5 P3. It cut the kernel's functions out and ran them with the Warden's two allowances.
+- **The cure** (`ecb1d37c4`). Another program's device comes to a surface or a GPU's buffer by one call alone, and whoever makes that call is asked for itself. So for those the empty half of the rule does not count. The compositor does not ask where its surfaces lie any more, either: it never used the answer.
+- **What would see it next time.** `tools/test.sh` and every interactive scenario fail when the console says that a program has left a buffer behind, for on QEMU's machine that is always a fault. `ls-gfx-windows` opens and closes 117 MiB of windows.
+
+The five smaller ones: a map that fails had marked its buffer (it maps first and tells last now); two threads at the edge of the bound could refuse each other (mark, bytes and look are one step); a planted fault that did not compile; four statements that no test saw fail; four texts.
+
+**Round 52**, Opus on Opus over those cures: 0 P0, 0 P1, 0 P2, 7 P3, so a clean close (`259ffcfc5` has all seven). The one worth a sentence: whether a program learns where a surface lies hung on the machine, and hangs on the program now. One without registers, as the compositor, learns it nowhere.
+
+**What was run, and over what.**
+- The Mac, before the seven (`ab5910d2b`): suite 3394 of 3398 with 4 right skips, boot, `ls-ci`, `ls-power` on GICv2 and v3, `ls-early-key`.
+- The Mac, the desktop: on the old kernel `ls-gfx-windows` stops at the third of ten windows ("NoRoom", "tapestryd leaves 12288 KiB behind"). On the cured one ten open and close; `ls-gfx`, `-panes`, `-mode`, `-live` and `ls-ci` are green (`c233e55c8`), and after round 52 suite 3397 of 3400 with 3 skips, `ls-gfx-windows`, `ls-gfx`, `ls-ci` (`60c933c93`). With a kernel that tells the compositor alone where its surfaces lie, the suite is green and `ls-gfx-windows` is red ("tapestryd leaves 2048 KiB behind").
+- GitHub, last over `1490444ef`: the suite, the suite with memory for devices, and the emulated Pi have the same 73 red tests as `main`, which want programs that are not built there. Seven kernels with planted faults have all of theirs seen, and so have `board-tree` and `board-ram`.
+
+**The first rehearsal with real programs** on QEMU's Raspberry Pi 4 with the uConsole's tree: the kernel, joey, the probes, and then `pouch-hello` stopped the start, for it wants a date after 2020 and this board has no clock chip. ARCH 22.6 says what the wall clock is then, the time since the start, and the probe takes that now and nothing else.
+
+**A disk for the board** (`docs/BOARD-STORAGE-DESIGN.md`, a draft). Astra's review wanted one process that has the card, two clients, and a protocol between them. The protocol turned out to be there: 9P. One server gives each partition as a file, joey opens the two and hands them to the stratumds at birth, and Stratum's backend for files does the rest. It had been left out of our build because our C library had no `pread` when it was written.
+
+**The card's driver** (`usr/lib/sdhci`) runs against a controller and a card that are made up, 24 tests. Astra read it three times and brought ten cases, all of them right. The first version treated all errors alike. But a card tells an error of its own once, in one answer, and whoever repeats the command until it goes well has asked the error away: the write is gone and `fsync` says yes. So there are two kinds now. What went wrong on the wire is repeated. What the card says of itself is told, and `fsync` never says yes again. Her second review found the same thing one level down: a driver that looks late finds the answer together with an error of the data, and reset both away unread. Her third: the same error twice in a row looks like an old one. `tools/test-card.py --mutants` plants 153 faults, and all are seen. **The server's half that speaks 9P** (`usr/cardfs`) stands on it, 11 tests from a message to a sector.
+
+**Wrong turns of mine.**
+- A new test of mine took a buffer away with the kernel's inner call, which is not for one that has a claim. The kernel stopped in the middle of the suite, on GitHub and not on the Mac, since GitHub came first.
+- I planted a fault to see `ls-gfx-windows` go red, and it went red: the kernel's own tests had caught it before the login, and the scenario had judged nothing. A red has to be read as closely as a green. The second time only the compositor had the fault.
+- A test that a refused map gives back its claim looked at the wrong class of the account. The planted fault showed it.
+- I called `board-tree` green in a commit message. I had run it before the last edit of its model, not after. It was red for two hours.
+- One of its planted faults did not compile, so the ones behind it were never judged. All 289 of the two programs go through the compiler's syntax pass now, in 14 seconds.
+- I had not run `check-mmio-forms` over the test I had just written, and GitHub's checkers were red for it.
+- `grep -q` at the end of a pipe under `pipefail` ends the pipe early, and with many lines that reads as "not found". The new gate would have been silent just when there is much to say.
+
 ## 2026-12-28 -- leda and Astra: five cures on main, and memory that the board's devices reach
 
 **On main** (`449e138f3`): what the reviewers had found in the bare metal half and main has too. A key that is pressed during the boot no longer leaves the console deaf, two PCI claims at once no longer share an address, and three smaller ones. On the Mac: 3374 of 3374, the whole boot in 120 s against 118 s without the cures. `ls-early-key` is green on it. On main's old kernel it sends the user's name and gets no password prompt, so the deaf console has been seen in a guest now and not only read in the code.
