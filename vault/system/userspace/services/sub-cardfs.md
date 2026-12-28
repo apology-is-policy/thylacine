@@ -76,6 +76,8 @@ standard capacity, a locked one, one that does not run at 3.3 V. Then 25 MHz, an
 with `Pace::Best` four lines and High Speed, each only if the first sector then reads as before.
 A start at its best that fails on the way is done once more from the reset on, with one line at 25 MHz, and
 `held_back` keeps what went wrong for the console: a slow disk is better than none.
+Both tries together have to end within the 10 s that the Warden waits for READY; with a card that needs 1.9 s to
+get up, and any one fault at any command, once, twice or for good, the longest is 4.8 s.
 There is no way to 1.8 V in it: a card that is switched stays there until its power goes, and the slot's
 power cannot be cut on this board.
 
@@ -179,7 +181,7 @@ beside a virtio disk is to be measured on QEMU (design, section 8).
 
 `tools/test-card.py` runs both crates' tests on the host: a controller and a card that
 are made up (`model.rs`), with each fault of the design's section 6 at each step.
-`--mutants` plants 175 faults in the driver and the server.
+`--mutants` plants 176 faults in the driver and the server.
 
 ## Provenance
 (generated -- incoming `touched` backlinks, newest first; never hand-written)
