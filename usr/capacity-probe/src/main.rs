@@ -929,7 +929,6 @@ fn image_mode() -> i64 {
     }
     let bytes = alloc::vec![0x7Fu8; 32 << 10];
     let mut line = [0u8; 64];
-    let mut at = 0i64;
     let mut held = None;
     say(format_args!("capacity-probe: image ready\n"));
     loop {
@@ -959,6 +958,7 @@ fn image_mode() -> i64 {
         let h = (if limit == 0 { SMALL } else { limit } / W as u64).min(inlinewire::MAX_H as u64) as u32;
         let mut header = inlinewire::PlaceHeader::argb(W, h);
         header.id = 1;
+        let mut at = 0i64;
         let mut send = |to: i64, mut b: &[u8]| -> i64 {
             while !b.is_empty() {
                 match unsafe { t_write(to, b.as_ptr(), b.len()) } {
@@ -989,7 +989,6 @@ fn image_mode() -> i64 {
             say(format_args!("capacity-probe: image {px} pixels of {limit}, refused {} at byte {at}\n", -rc));
             // What was refused ends the transfer, and the next is another's.
             unsafe { t_close(to) };
-            at = 0;
             to = open(T_OWRITE);
             if to < 0 {
                 return fail_rc("image-place-again", to, 0);
