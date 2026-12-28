@@ -1867,8 +1867,15 @@ with virgl on ANGLE and the in-kernel GICv3; the keys come over QMP at 30 ms a c
 faster than a person). Every command line arrived whole: 6 of 6 with no client, 12 of 12 behind a
 queue that is kept full for 60 s, 8 of 8 behind one with reads of the screen in it. The display's
 synchronous commands missed their 500 ms 27 and 12 times meanwhile, and the queue of input events
-never ran low. A physical key's autorepeat through the app, and the routing of the Command keys,
-are not in this.
+never ran low.
+**Ran 2026-12-27, the Command keys** (the app itself on GitHub's Macs, macOS 15 and 26, in front and
+with the keyboard, its machine stopped before the guest; the keys posted by another process, as a
+keyboard's are). Command-H, Command-` and Shift-Command-Q reach the machine, each key down and up
+once, and macOS shows nothing. With the app's part taken out Command-` and Shift-Command-Q never
+arrive, and Shift-Command-Q brings the question to log out. No permission is asked for and no
+presentation option is set. Command-Tab, Command-Space and Shift-Command-3 to 5 are taken by macOS
+before any app has them. Not in this: an autorepeat from a keyboard that is held by hand, full
+screen, and an app with a menu open.
 
 M-10 **Suspend/resume and sleep.** `migrate "exec:cat > state"` under the in-kernel GIC
 (vGIC vmstate), `-incoming` restore; the guest's monotonic and wall clocks before/after a
