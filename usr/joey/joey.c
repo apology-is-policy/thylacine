@@ -53,37 +53,45 @@ static void joey_put_line(const char *const *parts, size_t count) {
     (void)t_puts(line, len);
 }
 
-// bootarg_after: where the text behind the first `needle` begins in `buf`, which gets the whole
-// line and a NUL; -1 without one. The launcher writes some thirty words, so one read is not all.
-static long bootarg_after(char *buf, long cap, const char *needle, long nlen) {
-    long fd = t_open(T_WALK_OPEN_FROM_ROOT, "/hw/chosen/bootargs", 19, T_OREAD);
-    if (fd < 0) return -1;  // no bootargs property -> nothing opted out
-    long n = 0, got = 0;
-    while (n < cap - 1 && (got = t_read(fd, buf + n, (size_t)(cap - 1 - n))) > 0) n += got;
-    (void)t_close(fd);
-    if (got < 0 || nlen <= 0) return -1;
-    buf[n] = 0;
-    for (long i = 0; i + nlen <= n; i++) {
-        long j = 0;
-        while (j < nlen && buf[i + j] == needle[j]) j++;
-        if (j == nlen) return i + nlen;
-    }
-    return -1;
+static char g_bootargs[4096];   // joey's main thread's alone
+#define BOOTARG_TWICE (-2L)
+
+// What stands between two words of the command line, as the Warden reads it too: the two must see the same words.
+static int bootarg_blank(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r' || c == 0;
 }
 
-static char g_bootargs[4096];   // joey's main thread's alone
+// bootarg_after: where the text behind `name` begins in g_bootargs, which gets the whole line and a NUL, in the one word
+// that is `name`, or starts with it when it ends in '='. -1 without one, BOOTARG_TWICE with more: neither of two that
+// differ is the right one. The launcher writes some thirty words, so one read is not all.
+static long bootarg_after(const char *name, long nlen) {
+    long fd = t_open(T_WALK_OPEN_FROM_ROOT, "/hw/chosen/bootargs", 19, T_OREAD);
+    if (fd < 0) return -1;  // no bootargs property -> nothing opted out
+    long cap = (long)sizeof(g_bootargs), n = 0, got = 0, found = -1;
+    while (n < cap - 1 && (got = t_read(fd, g_bootargs + n, (size_t)(cap - 1 - n))) > 0) n += got;
+    (void)t_close(fd);
+    if (got < 0 || nlen <= 0) return -1;
+    g_bootargs[n] = 0;
+    for (long i = 0; i + nlen <= n; i++) {
+        long j = 0;
+        if (i > 0 && !bootarg_blank(g_bootargs[i - 1])) continue;
+        while (j < nlen && g_bootargs[i + j] == name[j]) j++;
+        if (j == nlen && (name[nlen - 1] == '=' || bootarg_blank(g_bootargs[i + nlen])))
+            found = found == -1 ? i + nlen : BOOTARG_TWICE;
+    }
+    return found;
+}
 
-// The number below `limit` behind `name`, which ends in '='; -1 without the word, for anything else, and for one that
-// the buffer may have cut.
-static long bootarg_number(const char *name, long nlen, long limit) {
-    long at = bootarg_after(g_bootargs, sizeof(g_bootargs), name, nlen), v = 0, digits = 0;
-    if (at < 0 || (at > nlen && g_bootargs[at - nlen - 1] != ' ')) return -1;
+// The number below `limit` that is the rest of the word from `at` on; -1 for anything else, and for one that the buffer
+// may have cut.
+static long bootarg_number(long at, long limit) {
+    long v = 0, digits = 0;
     for (; g_bootargs[at] >= '0' && g_bootargs[at] <= '9'; at++, digits++) {
         v = v * 10 + (g_bootargs[at] - '0');
         if (v >= limit) return -1;
     }
     if (digits == 0 || at == (long)sizeof(g_bootargs) - 1) return -1;
-    return g_bootargs[at] == ' ' || g_bootargs[at] == 0 || g_bootargs[at] == '\n' ? v : -1;
+    return bootarg_blank(g_bootargs[at]) ? v : -1;
 }
 
 static const char *itoa_dec(long v, char *buf, size_t buf_sz) {
@@ -5369,7 +5377,7 @@ static int gl_gate(void) {
 // devhw is `.seekable = false`, so this MUST be a sequential read -- a
 // positioned pread is rejected by the #37 ESPIPE gate.
 static int bootarg_has(const char *needle, long nlen) {
-    return bootarg_after(g_bootargs, sizeof(g_bootargs), needle, nlen) >= 0;
+    return bootarg_after(needle, nlen) != -1;
 }
 
 // Gated on /storm/Makefile: a normal (non-clade) boot skips silently.
@@ -7778,65 +7786,123 @@ static int sysdisk_wanted(void) {
     return t_stat_path(sysdisk_version, sizeof(sysdisk_version) - 1, &st) == 0;
 }
 
-// The arguments of a stratumd for the disk in `slot`, or with -1 for the one in the highest slot that has a disk:
-// the first two, and then `tail`, which starts with the NUL behind them. Returns their length.
-#define SD_ARGV_HEAD 48u
-static unsigned long sd_argv(char *out, long slot, const char *tail, unsigned long tail_len) {
-    static const char head[] = "stratumd\0/dev/virtio-blk";
-    char digits[24];
-    unsigned long n = 0;
-    for (unsigned long i = 0; i < sizeof(head) - 1; i++) out[n++] = head[i];
-    if (slot >= 0) {
-        out[n++] = '/';
-        for (const char *d = itoa_dec(slot, digits, sizeof(digits)); *d; d++) out[n++] = *d;
+// === Where the two disks are, and a stratumd for each ===
+//
+// A disk of virtio's has a slot, and its stratumd drives it. On a card (docs/BOARD-STORAGE-DESIGN.md) both lie behind
+// one program, /srv/card, which has a file for each. Joey opens the two, and each stratumd is born with its one as
+// descriptor 3, with no right to any hardware and without a name that leads to the other.
+#define DISK_CARD   2048   // and the partition's number; what is below is a slot
+#define CARD_SYSTEM 2      // the places that the card's table has for the two
+#define CARD_POOL   3
+
+struct disk {
+    long at;     // where the command line says that it is; below 0 when it does not
+    long file;   // on a card its file, open; else -1
+};
+
+// Where a word puts a disk: below 0 when none does. A place on a card that is no number is place 0, which no disk has:
+// such a word must not be taken for a missing one.
+static long disk_at(const char *word, unsigned long len) {
+    static const char card[] = "card/";
+    long at = bootarg_after(word, (long)len), n = at < 0 ? at : bootarg_number(at, 1024);
+    if (n >= 0 || at < 0) return n;
+    for (long i = 0; i < (long)sizeof(card) - 1; i++, at++) if (g_bootargs[at] != card[i]) return -1;
+    n = bootarg_number(at, 1024);
+    return DISK_CARD + (n > 0 ? n : 0);
+}
+
+// Both of a card's files. Its server takes one client in its life, so nobody can ask for them again.
+static int card_open(struct disk *sys, struct disk *pool) {
+    static const char srv[] = "/srv/card";
+    long conn = t_open(T_WALK_OPEN_FROM_ROOT, srv, sizeof(srv) - 1, T_ORDWR);
+    if (conn < 0) return sysdisk_no("nothing answers at ", srv);
+    long root = t_attach_9p_srv(conn, "", 0, 0, 0);
+    (void)t_close(conn);
+    if (root < 0) return sysdisk_no("no root at ", srv);
+    // For reading alone: the kernel then refuses a write through it, whatever its stratumd does.
+    sys->file = t_walk_open(root, "2", 1, T_OREAD);
+    pool->file = t_walk_open(root, "3", 1, T_ORDWR);
+    (void)t_close(root);
+    if (sys->file < 0) return sysdisk_no("its file cannot be opened: ", "card/2");
+    return pool->file < 0 ? sysdisk_no("beside it the pool's file cannot be opened: ", "card/3") : 0;
+}
+
+// Finds both before either gets a server. 1 for an image that has the system's disk, 0 for one whose files are all in
+// the pool, whose slot may then be -1, for a search from the highest one down. That search could end at the system's
+// disk, when the pool is missing, and take it from its own server: so with two disks both words are needed.
+static int disks_find(struct disk *sys, struct disk *pool) {
+    static const char sys_word[] = "thylacine.system-disk=", pool_word[] = "thylacine.pool-disk=";
+    int wanted = sysdisk_wanted();
+    *sys = (struct disk){ disk_at(sys_word, sizeof(sys_word) - 1), -1 };
+    *pool = (struct disk){ disk_at(pool_word, sizeof(pool_word) - 1), -1 };
+    if (sys->at == BOOTARG_TWICE || pool->at == BOOTARG_TWICE)
+        return sysdisk_no("the command line says more than once where a disk is: ", sys->at == BOOTARG_TWICE ? sys_word : pool_word);
+    if (sys->at >= DISK_CARD || pool->at >= DISK_CARD) {
+        if (!wanted) return sysdisk_no("this image has none, and on a card the pool is not used without it", "");
+        if (sys->at != DISK_CARD + CARD_SYSTEM || pool->at != DISK_CARD + CARD_POOL)
+            return sysdisk_no("on a card it is card/2 and the pool is card/3, and the command line says something else", "");
+        return card_open(sys, pool) == 0 ? 1 : -1;
     }
-    for (unsigned long i = 0; i < tail_len; i++) out[n++] = tail[i];
+    if (!wanted) return 0;
+    if (sys->at < 0) return sysdisk_no("this image has one, and the command line does not say its slot: ", sys_word);
+    if (pool->at < 0) return sysdisk_no("beside it the pool needs a slot, and the command line does not say one: ", pool_word);
+    return 1;
+}
+
+static unsigned long text_put(char *out, unsigned long n, const char *text, unsigned long len) {
+    for (unsigned long i = 0; i < len; i++) out[n++] = text[i];
     return n;
 }
 
-// The slot of the pool's disk, or -1 for a search from the highest one down. Where the system has a disk too, the
-// search could end there, when the pool is missing, and take it from its own server: so there it is -2 without the word.
-static long pool_slot(void) {
-    static const char word[] = "thylacine.pool-disk=";
-    long slot = bootarg_number(word, sizeof(word) - 1, 1024);
-    if (slot >= 0 || !sysdisk_wanted()) return slot;
-    (void)sysdisk_no("beside it the pool needs a slot, and the command line does not say one: ", word);
-    return -2;
+// The arguments of the stratumd for the disk that is `at`: its device, and then `tail`, which starts with the NUL behind
+// that. Returns their length.
+#define SD_ARGV_HEAD 48u
+static unsigned long sd_argv(char *out, long at, const char *tail, unsigned long tail_len) {
+    static const char virtio[] = "stratumd\0/dev/virtio-blk", card[] = "stratumd\0card", given[] = "\0--device-fd\0" "3";
+    char digits[24];
+    int on_card = at >= DISK_CARD;
+    unsigned long n = on_card ? text_put(out, 0, card, sizeof(card) - 1) : text_put(out, 0, virtio, sizeof(virtio) - 1);
+    if (at >= 0) {
+        out[n++] = '/';
+        for (const char *d = itoa_dec(on_card ? at - DISK_CARD : at, digits, sizeof(digits)); *d; d++) out[n++] = *d;
+    }
+    if (on_card) n = text_put(out, n, given, sizeof(given) - 1);
+    return text_put(out, n, tail, tail_len);
 }
 
-// Starts its stratumd. 1 with the read end of its output, 0 for an image whose files are all in the pool, -1 when
-// the image wants the disk and cannot have it.
-static int sysdisk_start(long *rd) {
-    if (!sysdisk_wanted()) return 0;
-    static const char word[] = "thylacine.system-disk=";
-    long slot = bootarg_number(word, sizeof(word) - 1, 1024);
-    if (slot < 0) return sysdisk_no("this image has one, and the command line does not say its slot: ", word);
-
+// Starts it, with `args` arguments in `tail`, and with nothing that joey has but the write end of a pipe, for all that it
+// says, and its disk's file. Its pid, and the read end in `rd`; or -1. CAP_CSPRNG_READ is for libsodium's own start.
+static long sd_start(struct disk *d, const char *who, const char *tail, unsigned long tail_len, unsigned int args, long *rd) {
     static const char name[] = "stratumd";
-    static const char tail[] = "\0--listen\0/srv/system-fs\0--keyfile\0/bin/system-disk.key\0--read-only\0--fs-workers\0" "4\0";
-    char argv[SD_ARGV_HEAD + sizeof(tail)];
-    unsigned long n = sd_argv(argv, slot, tail, sizeof(tail) - 1);
-
+    char argv[SD_ARGV_HEAD + 256];
+    int on_card = d->at >= DISK_CARD;
     long wr = -1;
-    if (t_pipe(rd, &wr) < 0) return sysdisk_no("no pipe for its server", "");
-    unsigned int fds[3] = { (unsigned int)wr, (unsigned int)wr, (unsigned int)wr };
+    if (tail_len > 256 || g_services_account < 0 || t_pipe(rd, &wr) < 0) return -1;
+    unsigned int fds[4] = { (unsigned int)wr, (unsigned int)wr, (unsigned int)wr, (unsigned int)d->file };
     struct joey_service_record rec = { .a = {
         .name_va       = (unsigned long)name,
         .argv_data_va  = (unsigned long)argv,
         .fd_list_va    = (unsigned long)fds,
         .name_len      = sizeof(name) - 1,
-        .argv_data_len = (unsigned int)n,
-        .argc          = 9,
-        .fd_count      = 3,
+        .argv_data_len = (unsigned int)sd_argv(argv, d->at, tail, tail_len),
+        .argc          = args + (on_card ? 4u : 2u),
+        .fd_count      = on_card ? 4 : 3,
         .perm_flags    = (unsigned int)T_SPAWN_PERM_MAY_POST_SERVICE,
         .ext_flags     = T_SPAWN_EXT_ACCOUNT,
-        .cap_mask      = T_CAP_HW_CREATE | T_CAP_CSPRNG_READ,
+        .cap_mask      = T_CAP_CSPRNG_READ | (on_card ? 0 : T_CAP_HW_CREATE),
     }, .acct = { .account_h = (unsigned int)g_services_account, .incarnation = g_services_incarnation } };
-    long pid = g_services_account < 0 ? -1 : t_spawn_full_argv(&rec.a);
+    long pid = t_spawn_full_argv(&rec.a);
+    // Joey keeps neither: the end of the pipe comes when stratumd ends, and the file is stratumd's alone.
     (void)t_close(wr);
-    if (pid <= 0) { (void)t_close(*rd); return sysdisk_no("its server does not start", ""); }
-    joey_daemon_record(pid, "stratumd-system");
-    return 1;
+    if (on_card) { (void)t_close(d->file); d->file = -1; }
+    if (pid <= 0) { (void)t_close(*rd); return -1; }
+    joey_daemon_record(pid, who);
+    return pid;
+}
+
+static int sysdisk_start(struct disk *d, long *rd) {
+    static const char tail[] = "\0--listen\0/srv/system-fs\0--keyfile\0/bin/system-disk.key\0--read-only\0--fs-workers\0" "4\0";
+    return sd_start(d, "stratumd-system", tail, sizeof(tail) - 1, 7, rd) > 0 ? 0 : sysdisk_no("its server does not start", "");
 }
 
 // Its root, once its server says that it serves.
@@ -8079,12 +8145,10 @@ static int pool_fill(long pool, const char *version, long n) {
     return 0;
 }
 
-// Before the pivot, on the two bare trees.
-static int sysdisk_look(long sys, long pool) {
+// Before the pivot, on the two bare trees. `version` is what sysdisk_is_ours read.
+static int sysdisk_look(long sys, long pool, const char *version, long n) {
     static char path[SYSDISK_PATH];
-    char version[SYSDISK_TEXT];
-    long n = sysdisk_is_ours(sys, version);
-    if (n < 0 || pool_fill(pool, version, n) != 0) return -1;
+    if (pool_fill(pool, version, n) != 0) return -1;
     path[0] = 0;
     return sysdisk_plan(sys, pool, path, 0, 0);
 }
@@ -10305,7 +10369,6 @@ static int joey_main(void) {
         // count explicitly (fs_pool clamps at 16). The ctl listener has
         // its own serial serve path -- the pool applies to FS
         // connections only.
-        static const char sd_name[] = "stratumd";
         static const char sd_tail[] =
             "\0--listen\0"
             "/srv/stratum-fs\0"
@@ -10319,74 +10382,24 @@ static int joey_main(void) {
             "4294967294\0"
             "--fs-workers\0"
             "4\0";
-        long sd_slot = pool_slot();
-        if (sd_slot == -2) return 1;
-        char sd_argv_data[SD_ARGV_HEAD + sizeof(sd_tail)];
-        unsigned long sd_argv_len = sd_argv(sd_argv_data, sd_slot, sd_tail, sizeof(sd_tail) - 1);
-        struct joey_service_record sd_rec = { .a = {
-            .name_va       = (unsigned long)sd_name,
-            .argv_data_va  = (unsigned long)sd_argv_data,
-            .fd_list_va    = 0,
-            .name_len      = sizeof(sd_name) - 1,
-            .argv_data_len = (unsigned int)sd_argv_len,
-            .argc          = 14,
-            .fd_count      = 0,
-            .perm_flags    = (unsigned int)T_SPAWN_PERM_MAY_POST_SERVICE,
-            .ext_flags     = T_SPAWN_EXT_ACCOUNT,
-            // F1 fix validation (P6 hardening #2): grant CAP_CSPRNG_READ
-            // so stratumd's libsodium sodium_init reaches getrandom
-            // successfully and progresses into stm_fs_mount. Pre-F1-fix,
-            // this exposed the AEGIS-256 / mallocng heap-corruption bug
-            // (kernel extinction via FAULT_UNHANDLED_USER on the stale-
-            // PTE-routed access). With F1's mmu_uninstall_user_range +
-            // 0012's mallocng assert (now abort(), snare:abort), the boot
-            // should now either reach `joey: stratumd-boot /srv/stratum-fs
-            // bound after retry N` (F1 was the root cause) or print a
-            // `reason="snare:abort"` user-fault line (F1 wasn't, mallocng
-            // still asserts -- but cleanly, NOT as kernel extinction).
-            .cap_mask      = T_CAP_HW_CREATE | T_CAP_CSPRNG_READ,
-        }, .acct = { .account_h = (unsigned int)g_services_account,
-                     .incarnation = g_services_incarnation } };
-
-        // Install a pipe whose write-end becomes stratumd's fd 1 + fd 2
-        // (both stdout and stderr). Joey reads from the rd-end to capture
-        // any output stratumd produces during startup / mount. This is
-        // the debugging substitute for SYS_PUTS direct (which doesn't seem
-        // to surface from pouch-built procs running an init_array
-        // constructor in this kernel).
-        long sd_rd = -1, sd_wr = -1;
-        if (t_pipe(&sd_rd, &sd_wr) < 0) {
-            t_putstr("joey: stratumd-boot t_pipe FAILED\n");
-            return 1;
-        }
-        // fd 0 (stdin), fd 1 (stdout), fd 2 (stderr) all point at the
-        // pipe's write-end so stratumd's libc stderr writes are captured.
-        unsigned int sd_fds[3] = { (unsigned int)sd_wr, (unsigned int)sd_wr,
-                                    (unsigned int)sd_wr };
-        sd_rec.a.fd_list_va = (unsigned long)sd_fds;
-        sd_rec.a.fd_count = 3;
-
-        long sd_pid = g_services_account < 0 ? -1 : t_spawn_full_argv(&sd_rec.a);
-        if (sd_pid <= 0) {
-            t_putstr("joey: stratumd-boot t_spawn_full_argv FAILED\n");
-            (void)t_close(sd_rd);
-            (void)t_close(sd_wr);
-            return 1;
-        }
-        joey_daemon_record(sd_pid, "stratumd");   // #80
-        // Drop joey's wr ref. Child's two refs remain. When stratumd
-        // exits, the last wr ref drops; subsequent read on rd returns 0
-        // (EOF) instead of blocking.
-        if (t_close(sd_wr) != 0) {
-            t_putstr("joey: stratumd-boot t_close(wr) FAILED\n");
-            (void)t_close(sd_rd);
-            return 1;
-        }
-
-        // The system's own disk has a stratumd too. Both open their disks at the same time.
-        long sys_rd = -1;
-        int sys_want = sysdisk_start(&sys_rd);
+        struct disk sys_disk, pool_disk;
+        int sys_want = disks_find(&sys_disk, &pool_disk);
         if (sys_want < 0) return 1;
+        // The system's comes first, and is compared: a pool is written to as soon as it has a server, and beside the
+        // system disk of another build it may be anybody's.
+        long sys_root = -1, sys_text_len = -1;
+        char sys_text[SYSDISK_TEXT];
+        if (sys_want) {
+            long sys_rd = -1;
+            if (sysdisk_start(&sys_disk, &sys_rd) != 0 || (sys_root = sysdisk_attach(sys_rd)) < 0) return 1;
+            if ((sys_text_len = sysdisk_is_ours(sys_root, sys_text)) < 0) return 1;
+        }
+
+        long sd_rd = -1;
+        if (sd_start(&pool_disk, "stratumd", sd_tail, sizeof(sd_tail) - 1, 12, &sd_rd) < 0) {
+            t_putstr("joey: stratumd-boot t_spawn_full_argv FAILED\n");
+            return 1;
+        }
 
         // Retry t_srv_connect with a bounded busy-wait between attempts,
         // so stratumd has time to libsodium-init + bdev_thylacine MMIO
@@ -10517,8 +10530,7 @@ static int joey_main(void) {
             t_putstr("joey: stratumd-boot t_attach_9p_srv OK; attach_fd=");
             t_putstr(itoa_dec(sd_attach_fd, buf, sizeof(buf)));
             t_putstr("\n");
-            long sys_root = sys_want ? sysdisk_attach(sys_rd) : -1;
-            if (sys_want && (sys_root < 0 || sysdisk_look(sys_root, sd_attach_fd) != 0)) return 1;
+            if (sys_want && sysdisk_look(sys_root, sd_attach_fd, sys_text, sys_text_len) != 0) return 1;
             // The kernel 9P client now owns the SrvConn; userspace can
             // release its client handle. (The adapter takes its own
             // srvconn_ref; SrvConn lives until both refs drop.)

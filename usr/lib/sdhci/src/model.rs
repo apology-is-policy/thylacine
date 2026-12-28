@@ -201,13 +201,14 @@ impl Model {
         &mut self.regs[at as usize / 4]
     }
 
+    /// Rounded up, so that a clock a hair above a limit is above it here.
     fn card_hz(&mut self) -> u32 {
         let c = *self.reg(0x2c);
         if c & 5 != 5 {
             return 0;
         }
         let n = c >> 8 & 0xff | (c >> 6 & 3) << 8;
-        if n == 0 { self.input_hz } else { self.input_hz / (2 * n) }
+        if n == 0 { self.input_hz } else { self.input_hz.div_ceil(2 * n) }
     }
 
     fn raise(&mut self, after: u64, bits: u32) {
