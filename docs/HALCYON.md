@@ -1190,7 +1190,15 @@ authority) is not audit-bearing on its own.
   FOCUSED leaf, so it cannot target an arbitrary saved leaf): the tool reads
   `pane/<id>/claim` for a session-owned empty leaf, tapestryd mints a one-shot
   random token, and `create ... claim=<tok>` hosts into that leaf iff still
-  empty (else falls back to focus placement). The token rides the tool's own
+  empty (else falls back to focus placement). A tool whose surface nobody types
+  into says `create W H nofocus`: the surface is placed as ever, and the tile that
+  had the keys keeps them (operator, 2026-12-29). `split <pane> <mode> nofocus` does
+  the same for the leaf of a split. A restore uses both when the layout was saved
+  with the focus on the environment's own tile, so what a person types while it
+  builds goes to the shell and not to a pane that no program reads yet. Such a
+  restore sets no focus at its end either: a person who went to another tile
+  meanwhile stays there. The token
+  rides the tool's own
   `/env` (`TAPESTRY_CLAIM`) into the spawned child (the login
   `seed_session_env` idiom; the client passes an opaque cookie and still
   cannot observe placement -- the Wayland `xdg_activation` / Fuchsia
