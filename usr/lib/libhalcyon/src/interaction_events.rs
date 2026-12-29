@@ -189,7 +189,7 @@ impl Body {
     }
 }
 /// Terminals: one a pane, and one that is just being bound.
-pub const BINDINGS: usize = 33;
+pub const BINDINGS: usize = crate::layout::MAX_PANES + 1;
 /// The states of one foreground job that `push` keeps apart.
 const STATES: usize = 3;
 /// All that can be unread. One request is out at a time, so one decision at most stands in
@@ -267,7 +267,8 @@ impl Journal {
         let its = |b: &Body| b.route() == body.route();
         match body {
             Body::Ready(_) | Body::Decision { .. } => true,
-            // Whatever it cancels is begun by a decision, and none stands in between.
+            // What it cancels was begun by a decision, and none stands in between; or the
+            // reader began it since, and that decision comes after both.
             Body::Reset | Body::FocusLost { .. } => !self
                 .entries
                 .range(run..)

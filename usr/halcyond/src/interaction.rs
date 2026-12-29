@@ -1245,19 +1245,28 @@ mod tests {
         use crate::{hostbindings::{Bindings, Desired, Host}, paneroute::Routes};
         use libhalcyon::interaction_events::{Body, Journal};
         // The reader is two: this owner, and the terminals' hosts beside it.
+        // Two terminals, a program in each: what is told of one says nothing of the other.
+        let at = [terminal(), Terminal { route: RouteKey { leaf: 3, incarnation: 3 }, binding: 9, ..terminal() }];
+        let by = [peer(), Peer { connection: 27, stripes: 19, ..peer() }];
         let mut routes = Routes::empty();
-        assert!(routes.insert(123, 2));
-        let route = *routes.get(&123).unwrap();
         let mut desired = Desired::empty();
-        assert!(desired.announce(&routes, Host { route, pid: 11, binding: 4 }));
+        let route = [0, 1].map(|n| {
+            assert!(routes.insert(123 + n as u128, at[n].route.leaf));
+            let route = *routes.get(&(123 + n as u128)).unwrap();
+            assert!(desired.announce(&routes, Host { route, pid: 11 + n as u32, binding: at[n].binding }));
+            route
+        });
         let hosts = || {
-            let (mut b, mut i) = (Bindings::new(), owner());
-            let action = b.plan(&desired, Some(2)).unwrap();
-            let key = RouteKey { leaf: 2, incarnation: route.incarnation };
-            let q = i.control(Op::Bind, key, 11, 4, 0).unwrap();
-            assert!(b.started(action, q, 2));
-            b.terminal_state(2, 4, 5);
-            assert!(b.complete(q, Ok(())));
+            let mut b = Bindings::new();
+            for _ in 0..2 {
+                let action = b.plan(&desired, Some(2)).unwrap();
+                let n = usize::from(action.host.binding == at[1].binding);
+                let key = RouteKey { leaf: at[n].route.leaf, incarnation: route[n].incarnation };
+                let q = owner().control(Op::Bind, key, 11 + n as u32, at[n].binding, 0).unwrap();
+                assert!(b.started(action, q, 2));
+                b.terminal_state(at[n].route.leaf, at[n].binding, 5);
+                assert!(b.complete(q, Ok(())));
+            }
             b
         };
         let mut seed = 1u64;
@@ -1267,22 +1276,41 @@ mod tests {
             seed ^= seed << 17;
             seed % n
         };
+        let to = |n: usize| Target { connection: by[n].connection, ..target() };
         for round in 0..5000 {
-            let waits = some(3);
+            let (waits, whose) = (some(3), some(2) as usize);
             let start = || {
                 let mut i = owner();
-                let s = register(&mut i);
-                copy(&mut i, s, b"text");
-                let staged = if waits == 0 { 0 } else { stage(&mut i, s, b"half") };
+                let s = [0, 1].map(|n| {
+                    let q = i.publish(at[n], by[n], 0).unwrap();
+                    match i.complete(q, Some(by[n]), Ok(receipt(q, 10)), 0).unwrap() {
+                        Completion::Published { result: Ok(s), .. } => s,
+                        other => panic!("{other:?}"),
+                    }
+                });
+                copy(&mut i, s[0], b"text");
+                let staged = [0, 1].map(|n| {
+                    if waits == 0 && n == whose {
+                        return 0;
+                    }
+                    let q = i.begin(by[n], s[n], to(n), 4, 0).unwrap();
+                    let begun = i.complete(q, Some(by[n]), Ok(receipt(q, 10)), 0);
+                    let Some(Completion::Clipboard(Completed { result: Ok(Outcome::Begun(id)), .. })) = begun else {
+                        panic!("{begun:?}")
+                    };
+                    assert_eq!(i.write(by[n], s[n], id, 0, b"half", 0), Ok(4));
+                    id
+                });
+                let n = whose;
                 let q = match waits {
-                    0 => Some(i.get(peer(), s, target(), 0).unwrap()),
-                    1 => Some(i.commit(peer(), s, target(), staged, i.generation(), 0).unwrap()),
+                    0 => Some(i.get(by[n], s[n], to(n), 0).unwrap()),
+                    1 => Some(i.commit(by[n], s[n], to(n), staged[n], i.generation(), 0).unwrap()),
                     _ => None,
                 };
                 (i, q, s, staged)
             };
             let hear = |i: &mut Interaction, b: &mut Bindings, q: Option<Request>, body: Body| match body {
-                Body::Decision { result, .. } => i.complete(q.unwrap(), Some(peer()), Ok(result.unwrap()), 0),
+                Body::Decision { result, .. } => i.complete(q.unwrap(), Some(by[whose]), Ok(result.unwrap()), 0),
                 body => {
                     match body {
                         Body::Retired { leaf, binding } => b.retired(leaf, binding),
@@ -1298,8 +1326,8 @@ mod tests {
             let mut journal = Journal::new(1).unwrap();
             journal.pop().unwrap();
             let (mut of_told, mut of_merged) = (alloc::vec::Vec::new(), alloc::vec::Vec::new());
-            let (mut epoch, mut job) = (10, 5);
-            let (count, decided) = (some(12), some(12));
+            let (mut epoch, mut job) = (10, [5; 2]);
+            let (count, decided) = (some(20), some(20));
             for k in 0..=count {
                 if let Some(q) = q.filter(|_| k == decided.min(count)) {
                     let body = Body::decision(q, Ok(receipt(q, epoch)));
@@ -1307,11 +1335,13 @@ mod tests {
                     journal.push(body).unwrap();
                 }
                 epoch += 1;
-                job += some(3) / 2;
+                let n = some(2) as usize;
+                let (leaf, binding) = (at[n].route.leaf, at[n].binding);
+                job[n] += some(3) / 2;
                 let body = match some(16) {
-                    0..=6 => Body::FocusLost { leaf: 2, binding: 4, epoch },
-                    7..=13 => Body::Terminal { leaf: 2, binding: 4, foreground: job, subject: some(2) * 17 },
-                    14 => Body::Retired { leaf: 2, binding: 4 },
+                    0..=6 => Body::FocusLost { leaf, binding, epoch },
+                    7..=13 => Body::Terminal { leaf, binding, foreground: job[n], subject: some(2) * by[n].stripes },
+                    14 => Body::Retired { leaf, binding },
                     _ => Body::Reset,
                 };
                 of_told.extend(hear(&mut told, &mut told_hosts, q, body));
@@ -1325,11 +1355,12 @@ mod tests {
                 of_merged.extend(hear(&mut merged, &mut merged_hosts, q, r.body));
             }
             let rest = |i: &mut Interaction| {
-                (i.registered(peer(), s), i.busy(), i.write(peer(), s, staged, 0, b"half", 0))
+                let each = [0, 1].map(|n| (i.registered(by[n], s[n]), i.write(by[n], s[n], staged[n], 0, b"half", 0)));
+                (each, i.busy())
             };
             assert_eq!(alloc::format!("{of_merged:?}"), alloc::format!("{of_told:?}"), "round {round}");
             assert_eq!(rest(&mut merged), rest(&mut told), "round {round}");
-            let seen = |b: &Bindings| b.observed(&desired, route);
+            let seen = |b: &Bindings| [0, 1].map(|n| b.observed(&desired, route[n]));
             assert_eq!(seen(&merged_hosts), seen(&told_hosts), "round {round}");
         }
     }

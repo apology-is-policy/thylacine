@@ -10,6 +10,7 @@ mod abi;
 pub mod interaction_control;
 #[path = "../../usr/lib/libhalcyon/src/interaction_events.rs"]
 pub mod interaction_events;
+pub mod layout { pub const MAX_PANES: usize = 32; }
 const E_IO:u32=5;
 pub use abi::TPtyInteractionState;
 use interaction_control::{Op, Reply, Request};

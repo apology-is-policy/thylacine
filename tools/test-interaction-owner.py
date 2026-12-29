@@ -72,6 +72,8 @@ cases = [
      'result', 'seat_round_trip_cannot_revive_pending_host_control'),
     ('journal-across-a-decision', 'interaction_events', '.map_or(0, |i| i + 1);', '.map_or(0, |_| 0);',
      'a_merged_journal_tells_a_reader_no_less'),
+    ('journal-mixes-terminals', 'interaction_events', 'let its = |b: &Body| b.route() == body.route();',
+     'let its = |_: &Body| true;', 'a_merged_journal_tells_a_reader_no_less'),
     ('journal-hides-a-nomination', 'interaction_events', 'if *f != foreground)', 'if *f != 0 || foreground == 0)',
      'a_merged_journal_tells_a_reader_no_less'),
     ('late-host-retirement', 'interaction', 'self.route_gone(route);', '',

@@ -68,8 +68,10 @@ filled it in two seconds; a journal that is full ends the session). Merged is on
 what leaves a reader the same, and never across a Decision:
 
 - of one binding the first unread FocusLost stays and later ones add nothing. The
-  Broker keeps the earliest boundary, and whatever a loss cancels was begun by a
-  Decision;
+  Broker keeps the earliest boundary. What a loss cancels was begun by a Decision, or
+  by the reader itself since it read the first one: a copy it asks for between the two
+  goes on, where told one by one it would be cancelled, and the compositor, which judges
+  the focus after both, says whether it may;
 - a Terminal takes out the unread ones of its binding that have another foreground
   epoch, for an epoch is never used again. Under the SAME epoch each state is told
   (three at most: two that differ have ended every registration there was), since a
@@ -77,8 +79,8 @@ what leaves a reader the same, and never across a Decision:
 - Retired takes out what is unread of its binding, and a second Reset adds nothing.
 
 One request is out at a time, so one Decision at most is unread, with a run of
-records before it and one after. The room is what 33 terminals can leave in two such
-runs, so no program can fill it. Sequence numbers are given as records are read;
+records before it and one after. The room is what 33 terminals (one a pane, and one that
+is just being bound) can leave in two such runs, so no program can fill it. Sequence numbers are given as records are read;
 there is no gap.
 
 Each consumer retains one 80-byte read buffer and one 80-byte write buffer,
