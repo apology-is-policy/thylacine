@@ -2310,6 +2310,7 @@ static s64 spoor_rw_user(struct Proc *p, struct rw_file f, struct sys_user u, u6
     const bool conv = (c->qid.type & QTPOLL) != 0;
     const u64  most = conv ? SYS_RW_CONV : SYS_RW_MAX;
     const bool file = spoor_is_stored(c);
+    struct Thread *t = current_thread();
     u64 done = 0;
     s64 n;
     if (total > SYS_RW_CALL) total = SYS_RW_CALL;
@@ -2333,9 +2334,12 @@ static s64 spoor_rw_user(struct Proc *p, struct rw_file f, struct sys_user u, u6
         if (!file && (!write || ((u64)n < step &&
                                  (f.nowait || (spoor_flag_get(c) & CNONBLOCK))))) break;
         // Nothing here has to sleep, and the entries may all name the same memory, so
-        // a call can go on for 2 GiB on no more than its own CPU.
+        // a call can go on for 2 GiB on no more than its own CPU. Nor does every sleep
+        // park for a stop: a held write's flush puts one off (Thread.stop_held). The
+        // rest of a stopped call waits here, where only the file is held.
         sched_yield_if_asked();
-    } while (done < total && !thread_die_pending(current_thread()));
+        if (done < total && thread_stop_requested(t)) (void)proc_stop_sleeper_park(t);
+    } while (done < total && !thread_die_pending(t));
     return done > 0 ? (s64)done : n;
 }
 

@@ -54,7 +54,7 @@ design:
   - "docs/UTOPIA-SHELL-DESIGN.md section 15"
   - "docs/ARCHITECTURE.md section 3.5"
 created: 2026-08-03
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## A hardware create's refusal says why (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -799,6 +799,13 @@ The one place the crate does take the fast path is time: the clock readers go
 through the vDSO page when the auxv delivered one, computing the same split
 form the kernel uses so the value is identical to the syscall's at the same
 instant, and falling back to the syscall when the page is absent.
+
+For device deadlines `time::ordered_monotonic_ns` keeps ISB immediately
+before the counter read in one assembly block. Ordinary clock reads
+omit that barrier by default. Private board builds enable
+`ordered-counter` to cover every read in the crate, including those
+used by sleep and paired timestamps. The feature changes neither the
+shared page nor the fallback. It orders no DMA or device accesses.
 
 ## Prosecution
 

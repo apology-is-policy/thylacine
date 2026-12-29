@@ -1297,13 +1297,22 @@ static void closer_serve(struct p9_closer *self, struct p9_attached *a) {
         // leaves nothing for a walk to wait for.
         if (clunk && rc != 0) p9_client_fid_unqueue(a->client, e->fid);
 
+        // The job lets go before its entry counts as done. Its reference can be the
+        // open's last (the ager's jobs hold one, LARDER-DESIGN 12.7), and then this is
+        // where the file's Tclunk goes out: an op that waits for the room it gives back
+        // (p9_attached_closes_wait) is sent once more, and must come behind it. A job's own
+        // entry may be queued again since its run ended; `own` and `job` are never written
+        // after the entry is made, so they are read here, and nothing of it below.
+        const bool own = e->own, lone = e->job != NULL && !own;
+        if (e->job) e->job->release(e->job);
+
         spin_lock(&g_closer_lock);
         if (clunk) {
             if (rc == 0)   g_closer_st.sent++;
             else if (live) g_closer_st.refused++;
             else           g_closer_st.dropped++; // the session died: its fids too
         }
-        if (e->job && !e->own) {
+        if (lone) {
             g_closer_st.jobs++;
             g_closer_st.jobs_left--;
         }
@@ -1319,8 +1328,7 @@ static void closer_serve(struct p9_closer *self, struct p9_attached *a) {
         spin_unlock(&g_closer_lock);
         poll_waiter_list_wake(&a->closes_waiters);    // the entry's reference holds `a`
 
-        if (e->job) e->job->release(e->job);
-        if (!e->own) kfree(e);       // else it may be queued again already
+        if (!own) kfree(e);
         p9_attached_unref(a);
         if (done) return;
     }
