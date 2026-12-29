@@ -1365,6 +1365,79 @@ log first after the readiness write. The host test checks the actual
 pipe at the logging call. Neither successful guest start exercised
 the rejection paths.
 
+### A silent server on the installed login path
+
+Use only a private QEMU image with the tested startup Warden.
+Build the negative control from `usr/` after preparing the same
+vendored dependencies as for the Warden.
+
+```sh
+cargo build --release --locked --offline -p warden \
+  --features libthyla-rs/ordered-counter --example qemu-silent-card
+```
+
+Use the full login ramfs from the successful boot. Keep its original
+`bin/joey`. The small diagnostic archive has a reader under that name
+and cannot exercise login refusal. Replace only `bin/cardfs` with
+the built `examples/qemu-silent-card` executable. Check the names,
+permissions and all unchanged members against the successful run.
+Keep the fixture out of standard packers and off physical media.
+There is no runtime switch.
+The kernel still supplies the usual descriptors. This program never
+claims a register, posts a service or writes the readiness pipe.
+
+Require these events in order on the guest console.
+
+1. `QEMU ONLY silent-card: tick 0` and consecutive ticks about 500 ms
+   apart. Each tick goes directly to the kernel log. A missing line
+   or early exit cannot demonstrate a live but silent child.
+2. Warden's `cardfs pid=...` timeout with the full 10000 ms readiness
+   budget, about ten seconds after the first tick. Reject later ticks.
+3. `warden: required cardfs failed before readiness; cannot boot`.
+4. `joey: /warden FAILED (bind loop: discover -> grant -> spawn)`.
+   EOF before any bytes returns zero from `joey_read_ready_line`.
+   Joey then reaps the failed Warden. The other failure message about
+   a bad readiness line would indicate a different path.
+5. The kernel reports that `bin/joey` exited nonzero. A host timeout
+   or emulator stop alone cannot stand in for the guest failure.
+
+Reject the fixture's `failed` line, card success, a resident Warden,
+served pools or login. Console timing does not distinguish termination
+just before a diagnostic from termination just after it. The host
+tests check that order directly.
+
+**Build checks on 29 December.** The standalone example needed
+its own `ThylaAlloc` for the tick string. The first build lacked it
+and failed to link. The initial local substitution tool changed the
+case of two hex digits in the CPIO header. Preserving the original
+header except for the length made the byte comparison pass.
+Self-review checked the bounded sleep loop, separate log and
+readiness descriptors, lack of register access and isolation from
+all standard profiles.
+
+| Private test input | Bytes | SHA-256 |
+|---|---:|---|
+| Silent server | 108200 | `82f22d27a4fcd6bfad1101319f20c6a435b2421b4a7889c90ab2e412f4aaffc0` |
+| Diagnostic archive containing it | 769176 | `0eb4838555202e3f6274594dfb6dbcdd3f54bff9664c1a7f1adc3185db7c0582` |
+
+**Installed guest.** Leda ran the negative control on 29 December
+from 11:43:49 to 11:46:56 UTC with kernel `d3fbaec4fa680119` in
+QEMU 10.0.11 (`raspi4b`). The login image used the silent server
+above and the ordinary startup Warden (`54c4c1cba1f513a2`).
+
+| Guest seconds | Observation |
+|---:|---|
+| 169.8 to 179.8 | Ticks 0 through 20, no gaps |
+| 179.9 | Warden reported the 10000 ms readiness timeout |
+| 180.0 | Warden refused the boot, then joey reported the bind failure |
+| 180.0 | The kernel stopped with joey's nonzero exit (1) |
+
+There was no fixture error, successful server, resident Warden,
+served pool or login. The boot was refused while the server had
+remained silent on its readiness pipe. Tick 21 would have fallen
+at 180.3 seconds, after the machine stopped. The missing tick
+cannot prove the child was killed.
+
 ## Verification and remaining work
 
 * Review 57A on 29 December used Leda's `7b882e335` with the Warden

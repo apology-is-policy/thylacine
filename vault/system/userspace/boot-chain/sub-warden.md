@@ -15,6 +15,7 @@ code:
   - usr/warden/examples/qemu-owner-read.rs
   - tools/host-tests/warden-owner.rs
   - usr/warden/examples/qemu-card.rs
+  - usr/warden/examples/qemu-silent-card.rs
   - tools/test-warden-card.py
   - tools/host-tests/warden-card.rs
   - usr/warden/Cargo.toml
@@ -182,6 +183,12 @@ The watcher in [[sub-cardfs]] must terminate the group on loss.
 Reparenting alone leaves the grant live. A stalled Warden can retain
 the writer. The separate post-stop warning in
 `docs/BOARD-CARD-LOSS.md` remains a proposal.
+
+For a negative test only, replace `bin/cardfs` in a private
+QEMU image with `qemu-silent-card`. It keeps the readiness pipe open,
+logs ticks through the kernel and never touches the slot. The ordinary
+Warden must time it out and joey must reject the boot. There is no
+runtime switch, manifest or installed path for this fixture.
 
 For the card server Warden supplies `emmc2-hz=<least>-<most>` and the
 signalling voltage. The host test passes all words after the grant
