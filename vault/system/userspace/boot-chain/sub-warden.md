@@ -193,7 +193,15 @@ both children for exit, then reports its own readiness (`STAYING` without
 a display). A failed card start or failed publication rolls back the new
 keeper. Only a zero result from the targeted nonblocking wait counts
 as live. On a keeper exit or wait error during the probe, Warden stops
-the card without signalling the unconfirmed keeper PID. Publication
+the card without signalling the unconfirmed keeper PID. A timeout or
+bad line from a tracked required service triggers termination before
+the diagnostic. On loss of tracking at readiness, release the Child
+without another wait or signal. That closes the server's stdin writer.
+The untracked keeper can outlive Warden and must never be replaced.
+A failed publication rolls back the server and newly started keeper
+before any failure log. The card success log follows publication so
+it cannot interpose before the keeper check or the write to joey.
+This gives no progress bound for steady-state logging. Publication
 does not guarantee that either child survives. The card PID is watched outside
 the restart set. The sole client's existing partition files cannot follow a
 new server. On a card exit, `reap` retires that PID before any other wait

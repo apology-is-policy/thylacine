@@ -126,12 +126,34 @@ the pool save and can lose acknowledged writes. The broker and
    sending `READY`. Look for `power-key pid=... up (READY) without a button`.
 4. Start `cardfs`. Look for `cardfs pid=... up (READY) -> serving /srv/card`.
    Both required starts need the exact readiness line and a live child.
-   Each has its own 10-second readiness budget. Check the shutdown PID
-   again after the card probe. A death or wait error stops the card and
-   fails the boot. On a failed card start or failed publication, retire
-   the keeper started here, leaving an existing button alone.
+   Each has its own 10-second readiness budget. The success log comes
+   after publication to joey. Check the shutdown PID again after the
+   card probe. A death or wait error stops the card and
+   fails the boot. On a failed card start or failed publication, try to
+   retire the keeper started here, leaving an existing button alone.
 5. Report `STAYING` to joey on a headless boot, or `READY` with a
    compositor. Neither new service appears on the list of names to reopen.
+
+A console write can block, even on a short line. The required-service
+path must act on each failure before reporting it.
+
+* A malformed line or timeout with a tracked child calls for termination.
+  Wait after a successful kill. If it fails, check once without blocking
+  and release the child. Never claim that a failed kill has stopped it.
+* A reported exit is already reaped. An untracked start or a failed
+  targeted wait at readiness leaves no safe PID to signal. In either
+  case release the child before logging. Cardfs loses the sole writer
+  to stdin. An untracked keeper has no such watch and may survive.
+  Fail startup and never grant a replacement.
+* When the keeper disappears during the probe, stop the server before
+  logging. When publication fails, stop the server and roll back only
+  the new keeper before logging. On success no diagnostic intervenes
+  between card readiness, the keeper check and the write to joey.
+
+These rules cover a known startup failure. A console write during normal
+service can still delay supervision. The installed entry has no physical
+owner yet. A future writable path must keep console waits off the
+owner-checking thread, including after publication.
 
 A liveness check only establishes a point in time. After publication the
 buttonless keeper uses the ordinary bounded restart budget, including
@@ -699,23 +721,27 @@ marker. The owner rehearsal rejects payloads and mixed failures before
 launch. At the first check at least three seconds after closing the publication
 pipe with a live server, Warden exits its whole process with status 1.
 No child cleanup runs in userspace. If cardfs finishes first, the run
-is void and missed the fault. Require evidence that partition 3 was
-being read and the reader refusing the run. Require partition 2 complete,
-partition 3 incomplete and a read that found Warden gone. Require silence from
-cardfs after Warden dies, including no final report. After VOID require
-PID 1 to have seen both cardfs and the slot owner during service and
-neither afterwards. A process listing excludes zombies and cannot
-certify reap. Missing, unknown or still-running results fail the exercise.
+is void and missed the fault. Require partition 2 complete, partition 3
+started but incomplete and a VOID verdict. A read already in flight
+can fail with EIO (`-5`). The reader can also notice Warden's death
+when it checks after a read. Neither result alone shows that the
+watch fired. Require silence from cardfs after Warden dies, including
+no final report.
 
-In the first version of this exercise the reader closes its session
-before counting survivors. That can end cardfs by itself. A final report
-from cardfs can reveal this, but silence alone cannot prove the watch
-fired. As a negative control repeat with an old cardfs that ignores
-stdin. Require the check to fail. For conclusive evidence observe
-the server gone with the reader's session still open. Keep the
-shutdown keeper available. This controlled exit exercises kernel
-close at process death. Repeat with an external kill before relying on
-that path for writes.
+PID 1 must see both cardfs and the slot owner during service, then
+neither after Warden's death **while the reader still holds its
+session open**. Closing that session can itself end cardfs. Require
+evidence of when the count happened even if the reader prints it
+after VOID. Missing, unknown, still-running or post-close-only results
+fail this check. A process listing excludes zombies and cannot
+certify reap.
+
+As a negative control repeat with an old cardfs that ignores stdin.
+Require the check to fail with
+`THE CARD'S SERVER OR THE SLOT'S OWNER RAN ON WITHOUT A WARDEN.`
+before accepting the positive run. Keep the shutdown keeper available.
+This controlled exit exercises kernel close at process death. Repeat
+with an external kill before relying on that path for writes.
 
 ### Losing the monotonic clock
 
@@ -1129,15 +1155,118 @@ separate. No physical slot, display or battery test is implied.
 | QEMU owner and reader | 975008 | `cbb502676ab7643169591b3623ae57c72a9150ab30bbaa03c6f598a740d3523c` |
 | QEMU write control | 859264 | `2450c960aced3707225396f2248626bfe88c0250415563607d15412fc1b674b9` |
 
-**Outstanding.** In these inputs the owner can block logging a slow answer,
-causing a healthy slot to lose confirmation. The reader can close its
-session before checking survivors (F1 and F2). Rehearse the negative
-control above and repeat with Leda's separate corrections, from
-`4eb60e01e` on (cardfs of `8ea51cf86` itself does not start). The ordinary
-login path can log before stopping a failed startup. Reorder that path
-before using a real owner for a writable pool. A live stalled Warden,
-the user-visible warning, real guest death and recovery, cold slot
-voltage and clock limits remain separate checks.
+These first archives have two known limitations. The owner can block
+logging a slow answer and miss confirmation (F1). The reader closes
+its session before checking for survivors (F2). Both are reasons to
+retain these archives as controls only.
+
+### Review 58, guest checks and their limits, 29 December
+
+Leda ran QEMU 10.0.11 with kernel `d3fbaec4fa680119`. On the first
+pair (`ff7c3ffaa`) 11 of 14 script checks passed. The script missed
+EIO from the in-flight read, expected a resident Warden to leave in
+the write control and expected a newer reader in the old-Warden
+fixture. In the negative control the old server (`f1ed34b38`)
+printed its final line and the reader still reported no survivors.
+The last line exposed the false pass.
+
+Leda moved the owner's slow message to a separate thread and the
+reader's first survivor check ahead of close (`8ea51cf86`). The
+combined revision `101e9af86` failed in the guest. The cardfs watch
+tried to commit a stack that was already backed. The kernel refused.
+Revision `4eb60e01e` removed the redundant commit.
+
+Leda substituted the reader, both owners and cardfs built directly
+with Cargo at `4eb60e01e`. All 15 revised script checks passed on
+this mixed set. The old Warden lacked a pipe and cardfs refused to start.
+The late answer still gave RIGHT. The write control printed one pool
+report. With Warden dead, a partition 3 read returned `-5`, cardfs
+gave no final report and the reader found neither process. With the
+old server the reader now detected a survivor. That server continued
+for six seconds after Warden died, until the reader closed.
+
+**Binary comparison.** None of the five supplied member digests matched
+the fresh `4eb60e01e` builds. The four substitutions lacked the packer's
+`libthyla-rs/ordered-counter` and path remapping. The device clock
+orders its own reads, but these programs could use unordered reads
+elsewhere. The simulated owner was 16 bytes larger. Power-key came
+from the older archive. Its only changes in the fresh ELF sections
+were three bytes of source line numbers in `.rodata`, consistent with
+the one-line shift in `libthyla-rs` (4519 to 4520 and twice 4658 to
+4659). Keep the 15 results as observations of that combination only.
+
+On ARM64 Linux with Rust 1.98.1 the clean `4eb60e01e` build passed
+271 host tests, including 20 reader and 53 Warden tests. All four
+packer outputs matched a second build byte for byte. All 23 timer
+reads across their 17 executable members had ISB immediately before
+them. The separate QEMU write control replaces only the Warden in
+the QEMU read archive. Its `qemu-card` example uses the ordinary build
+without the feature and has one unordered read. It never owns the
+physical slot. Keep this exception specific to that control.
+
+**When were survivors counted?** On EIO both immediate waits can still see
+Warden running. The reader then closes its session and takes the
+count later. The same sentence reports either ordering. The run
+demonstrates a failed read and silence, but leaves the time of that
+count unproven. Leda changed the reader in `4cea10a7a`, included
+in `3a17dd27f`. After a failed read it allows up to five seconds
+for Warden to end, then as much again for the other two. If Warden
+ends in time it records the result before closing. A Warden already
+gone at the final check before close also voids an otherwise successful
+read. For both death cases require the expected process result
+followed by `That was seen before the session was closed.`
+
+### Review 58B, checked inputs for the next rehearsal
+
+Built from `3a17dd27f` on ARM64 Linux with the same toolchain. The
+20 reader and 21 owner tests passed. Each standard archive matched
+a fresh build. Only the reader and the two owner binaries changed
+from the packed `4eb60e01e` set. The same 23 timer reads were ordered.
+The separate write control uses exactly the ordinary example below.
+The startup change is absent from all five.
+
+| Rehearsal input | Bytes | SHA-256 |
+|---|---:|---|
+| Query only | 537100 | `c8a8be510970008606cc5442a0371f69e5e566ebf69670da283d2b3f1c2c1f7d` |
+| CM4 read, offline only | 986048 | `a1b2252c9ff366a9ba617200cc889720f5bf961fd887bb9bb6a41a48e122386f` |
+| QEMU read | 811784 | `d95e01b447a2b27266e2ec7993e7d4a74b52f3362885897a21a67aa74b269c6c` |
+| QEMU owner and reader | 982480 | `8f23e3ba4107e2c6f549741763a92215b9c0c12e3da052392868cda07a00dab1` |
+| QEMU write control | 859480 | `6412bde688234554267b473c35bebcd8f1edd978bd6476c7a0a0db6e36b4da39` |
+
+The QEMU write control uses `bin/warden` from
+`cargo build --release --locked --offline -p warden --example qemu-card`
+in `usr/`. Its SHA-256 is `1a553702aff15d4654e0b3aad0b6b73fa7c20b4bb133ec25bd837188e8fa0e17`.
+Only that member has the expected unordered read at file offset
+`0x9054`. The control and three diagnostic archives went to Leda
+with the same 41-byte descriptor as in review 58. The physical CM4
+read archive stayed offline.
+
+### Separate Warden startup change on `3a17dd27f`
+
+The strengthened tests check the server's writer at the call that
+would print a diagnostic. They also check the readiness pipe, the
+shutdown keeper's identity and the kill and wait counts. Against
+the previous Warden, ten of the 53 tests failed. Seven reached the
+success message before joey's pipe had been written. Two reached the
+early exit message with a writer still held. An uncertain wait on
+the keeper led to a kill by PID.
+
+With the change, all 53 tests passed on ARM64 Linux. Each of 88
+planted faults compiled and failed its named test. The six new
+faults cover logging before timeout cleanup, keeper loss or
+publication rollback, and signalling an uncertain PID. The joey
+handshake test passed and caught 14 planted faults. The ordinary
+Warden and its examples linked for bare ARM64. The toolchain still
+warned about the existing `outline-atomics` setting.
+
+Self-review covered child ownership, loss of a PID, failed kills,
+reuse of a button driver, failure to publish and release of the
+only writer. Leda reviewed the startup diff and flagged the remaining
+risk of blocking console output during supervision. No guest result
+above includes the startup change. Before allowing writes on a real
+slot, keep the supervision thread out of the console, test loss and
+recovery with a live pool and resolve the warning display described
+in [BOARD-CARD-LOSS.md](BOARD-CARD-LOSS.md).
 
 ## Verification and remaining work
 
