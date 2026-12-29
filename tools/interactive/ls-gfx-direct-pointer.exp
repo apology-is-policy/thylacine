@@ -47,7 +47,7 @@ proc inject {args} {
 }
 proc to {x y} {
     global W H
-    inject -p "abs [expr {((2 * $x + 1) * 32767) / (2 * ($W - 1))}] [expr {((2 * $y + 1) * 32767) / (2 * ($H - 1))}]"
+    inject -p "abs [expr {min(32767, ((2 * $x + 1) * 32767) / (2 * ($W - 1)))}] [expr {min(32767, ((2 * $y + 1) * 32767) / (2 * ($H - 1)))}]"
 }
 # The framebuffer, the cursor's plane, and that the plane has something in it.
 proc shot {name x y} {
