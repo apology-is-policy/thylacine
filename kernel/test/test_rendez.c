@@ -1595,6 +1595,108 @@ void test_rendez_caught_wake_orphan_hup_cont(void) {
     TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty after cleanup");
 }
 
+// rendez.each_post_wakes -- every way to post a note calls both wakes itself, the one for a
+// death and the one for a handler, after notes_post has returned: a poster without one of
+// them leaves a blocked thread asleep with its note queued. Each poster has three legs, a
+// row of the table apart: the note ignored (the sleeper stays), its default (the wait ends
+// for the death) and a handler (it ends for the note).
+struct cw_fam {
+    struct Proc *par, *m, *stopped;   // the orphan rule fans to a group with a stopped member
+    struct Note  note;
+    int          direct;
+};
+static struct Thread g_cw_taker;      // never runs: the thread that took a note and gives it back
+
+static void cw_by_group(void *a) {
+    (void)notes_post_pgrp(((struct cw_fam *)a)->m->pgid, NOTE_NAME_INTERRUPT, 0u);
+}
+static void cw_by_pid(void *a) {
+    (void)notes_post_pid(((struct cw_fam *)a)->m->pid, NOTE_NAME_INTERRUPT, 0u);
+}
+static void cw_by_console(void *a) {
+    proc_set_console_owner(((struct cw_fam *)a)->m);
+    proc_console_post_interrupt();
+    proc_set_console_owner(NULL);
+}
+static void cw_by_parent(void *a) {
+    struct cw_fam *f = a;
+    (void)sys_postnote_cross_for_test(f->par, f->m->pid, NOTE_NAME_INTERRUPT);
+}
+static void cw_by_itself(void *a) {
+    (void)sys_postnote_self_for_test(((struct cw_fam *)a)->m, NOTE_NAME_INTERRUPT);
+}
+static void cw_by_orphan(void *a) { proc_test_orphan_rule(((struct cw_fam *)a)->par); }
+static void cw_by_untake(void *a) {
+    struct cw_fam *f = a;
+    notes_wait_untake(&g_cw_taker, f->direct, &f->note);
+}
+
+// Taken before the sleeper starts, or the note itself would keep it from sleeping.
+static bool cw_takes_one(struct cw_fam *f) {
+    u8 *raw = (u8 *)&g_cw_taker;
+    for (u32 i = 0; i < sizeof(g_cw_taker); i++) raw[i] = 0;
+    g_cw_taker.magic = THREAD_MAGIC;
+    g_cw_taker.proc  = f->m;
+    return notes_post(f->m, NOTE_NAME_INTERRUPT, 0u, NULL, true) == 0 &&
+           notes_wait_take(&g_cw_taker, 1ull << NOTE_BIT_INTERRUPT, 0, &f->note, &f->direct) == 0;
+}
+
+static struct Proc *cw_member(struct Proc *par, u32 pgid) {
+    struct Proc *p = cw_linux_proc();
+    if (!p) return NULL;
+    p->sid  = 0x5F35u;
+    p->pgid = pgid ? pgid : (u32)p->pid;
+    if (par) proc_test_link_child(par, p); else proc_test_link(p);
+    return p;
+}
+
+static struct cw_leg cw_post_leg(void (*post)(void *), const struct viv_ksigaction *act) {
+    struct cw_leg r = { false, false, false, 0x7fffffff };
+    struct cw_fam f = { .direct = -1 };
+    f.par     = cw_member(NULL, 0);
+    f.m       = f.par ? cw_member(f.par, 0) : NULL;
+    f.stopped = f.m ? cw_member(f.par, f.m->pgid) : NULL;
+    if (f.stopped) __atomic_store_n(&f.stopped->job_stop_req, 1u, __ATOMIC_RELEASE);
+    if (f.stopped &&
+        (!act || (viv_sigtab_set(f.m->sigtab, VIV_SIGNOTE_INTERRUPT, act) &&
+                  viv_sigtab_set(f.m->sigtab, VIV_SIGNOTE_TTY_HUP, act))) &&
+        (post != cw_by_untake || cw_takes_one(&f)))
+        r = cw_run_leg(f.m, post, &f);
+    struct Proc *all[3] = { f.stopped, f.m, f.par };
+    for (u32 i = 0; i < 3u; i++) {
+        if (!all[i]) continue;
+        proc_test_unlink(all[i]);
+        test_proc_free_drained(all[i]);
+    }
+    return r;
+}
+
+void test_rendez_each_post_wakes(void) {
+    TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree must be empty at test entry");
+    static const struct { void (*post)(void *); const char *who; } by[] = {
+        { cw_by_group,   "a note to a process group" },
+        { cw_by_pid,     "a note to a pid" },
+        { cw_by_console, "the console's Ctrl-C" },
+        { cw_by_parent,  "a parent's SYS_POSTNOTE" },
+        { cw_by_itself,  "a Proc's SYS_POSTNOTE to itself" },
+        { cw_by_orphan,  "the hangup of an orphaned group" },
+        { cw_by_untake,  "a note that its taker gives back" },
+    };
+    for (u32 i = 0; i < sizeof(by) / sizeof(by[0]); i++) {
+        // A note that is ignored is never queued, so nobody can take it and give it back.
+        if (by[i].post != cw_by_untake) {
+            struct cw_leg ctl = cw_post_leg(by[i].post, &g_cw_ign);
+            TEST_ASSERT(ctl.parked && ctl.joined && !ctl.woke && ctl.rc == SLEEP_OK, by[i].who);
+        }
+        struct cw_leg dies = cw_post_leg(by[i].post, NULL);
+        struct cw_leg runs = cw_post_leg(by[i].post, &g_cw_hand);
+        TEST_ASSERT(dies.parked && dies.joined && runs.parked && runs.joined, by[i].who);
+        TEST_ASSERT(dies.woke && dies.rc == SLEEP_INTR, by[i].who);
+        TEST_ASSERT(runs.woke && runs.rc == SLEEP_NOTEINTR, by[i].who);
+    }
+    TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty after cleanup");
+}
+
 // rendez.caught_note_one_unwind -- one caught note unwinds ONE of two
 // interruptible sleepers in a Proc, as Linux hands a process-directed signal to
 // one thread: main, the oldest (ARCH 8.8.3, dec-2026-10-12-note-target). The

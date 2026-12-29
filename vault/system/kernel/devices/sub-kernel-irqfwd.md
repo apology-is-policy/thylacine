@@ -20,7 +20,7 @@ design:
   - "docs/ARCHITECTURE.md section 9.3"
   - "docs/ARCHITECTURE.md section 9.3.1"
 created: 2026-08-02
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## A refused INTID says why (2026-12-14, operator votes M84, M91)
 
@@ -55,8 +55,8 @@ and its driver acknowledges and reads back before each WAIT.
 claim is refused (EBUSY). A device that asks without a driver keeps the other's line up, which then fires at each
 look. What is planned is in docs/BOARD-MEMORY-DESIGN.md, section 21.
 
-`kobj_irq_wake` is the one way to wake what waits on the object: its one WAIT (`rendez`) and its one
-poll call (`poll_list`). The dispatch calls it in the interrupt handler, while its pin
+`kobj_irq_wake` is the one way to wake what waits on the object: its one WAIT (`rendez`;
+`irqfwd.a_fire_wakes_the_sleeper`) and its one poll call (`poll_list`). The dispatch calls it in the interrupt handler, while its pin
 (`in_dispatch`) still keeps the object, and it is the only place where a handler walks a hook list.
 So the list takes one call's hook (`poll_waiter_list_register_sole`): the walk is one wakeup long. A
 second call reads POLLERR. The sample and the hook share one hold of `rendez.lock`, the lock every

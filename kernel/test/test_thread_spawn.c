@@ -2141,7 +2141,7 @@ static volatile int  g_xc_phase, g_xc_main_tid;
 static volatile int  g_xc_tid[XC_MAX_PEERS], g_xc_rc[XC_MAX_PEERS];
 static volatile bool g_xc_up[XC_MAX_PEERS], g_xc_release;
 static volatile u64  g_xc_spins[XC_MAX_PEERS];
-static volatile int  g_xc_second_rc, g_xc_claim_rc, g_xc_live_at_claim, g_xc_count_after;
+static volatile int  g_xc_second_rc, g_xc_claim_rc, g_xc_live_at_claim, g_xc_count_after, g_xc_kicks;
 static volatile bool g_xc_held_in_place, g_xc_claim_owned, g_xc_stop_during, g_xc_stop_after;
 static volatile bool g_xc_cleared_at_swap, g_xc_cleared_at_abort;
 static volatile bool g_xc_svc_live_at_claim, g_xc_latch_after;
@@ -2343,7 +2343,9 @@ static void xc_main_entry(void *arg) {
     }
 
     __atomic_store_n(&g_xc_phase, XC_CLAIMING, __ATOMIC_RELEASE);
+    (void)smp_resched_asked_for_test();
     int rc = proc_exec_claim(p);
+    g_xc_kicks = (int)smp_resched_asked_for_test();
     irq_state_t s = proc_threads_lock(p);
     g_xc_live_at_claim = p->live_threads;
     g_xc_claim_owned   = p->exec_task == self;
@@ -2461,6 +2463,7 @@ void test_proc_exec_claim_kills_sleeping_and_running_peers(void) {
     TEST_EXPECT_EQ(g_xc_claim_rc, 0, "the claim returned holding the Proc");
     TEST_ASSERT(g_xc_claim_owned, "the claim names the execer");
     TEST_EXPECT_EQ(g_xc_live_at_claim, 1, "it returned once the execer was the only live thread");
+    TEST_EXPECT_EQ(g_xc_kicks, 1, "it kicked the other CPUs, where a doomed thread may run");
     TEST_EXPECT_EQ(g_xc_rc[0], SLEEP_INTR, "the sleep() sleeper was woken to die");
     TEST_EXPECT_EQ(g_xc_rc[1], SLEEP_INTR, "the death-only sleeper was woken to die");
     // An admitted second claim would not reach this line: its wait would find
