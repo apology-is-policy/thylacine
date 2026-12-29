@@ -804,7 +804,8 @@ pub extern "C" fn rs_main() -> i64 {
             // The reader's caret drags the view (Helix: the view follows the
             // cursor): find its displayed line in the content and bring that
             // into view.
-            let shape = (widthi, viewh, total);
+            // No picture comes to a block here or goes: the sheet alone lays one anew.
+            let shape = (widthi, viewh, sheet.gen as i32);
             if let Some(r) = reader.as_ref() {
                 r.laid_at(widthi);
                 if let Some((part, y, h)) = r.caret_line(&sheet, &mut gs).filter(|_| r.i.leads(shape)) {

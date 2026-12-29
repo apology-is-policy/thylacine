@@ -225,7 +225,8 @@ it, and clicking the mark at the left end of the rail lists the workspaces.
 Output that has scrolled off the top of a tile is kept in the tile's history,
 which is reached through Normal mode. Press Escape to enter Normal mode: the
 view stops where it is, and a block appears over the character at the shell's
-cursor. The keyboard now moves that block instead of typing into the shell. The
+cursor, or in the nearest line that shows when you had scrolled that away. The
+keyboard now moves that block instead of typing into the shell. The
 program goes on running, and what it prints is shown when you return. `i`
 returns to the prompt and to typing.
 
@@ -285,7 +286,8 @@ under the pointer without Normal mode. The first line in view stays where it is
 while the shell prints more below it. A key typed into the shell returns the view
 to the prompt. In a full-screen program the wheel does nothing. In Normal mode the
 wheel moves the view, and the block goes along when its line would leave the view;
-a selection then grows or shrinks with it.
+a selection then grows or shrinks with it. When the tile changes its size, the block
+and the selection stay on their text, and the view goes to the block.
 
 ### Read the mode indicator
 

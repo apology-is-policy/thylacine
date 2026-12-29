@@ -61,6 +61,10 @@ Branch corona/hi3-port. Opus 5.6. The branch of December 24 and 25 (corona/trans
 
 The two of the second severity have one origin. I had tested that a view keeps what it had, and not what that costs, nor from where the reader had been looking.
 
+**What the first run of the cures said.** 855 of 858 host tests were green. Two of the three reds were tests that had never run: one did not let a search get to its end, one built its premise with the spans of the shell's screen. The third was a fault of a cure. `leads &= !take(turned)` had become `leads(..) && !take(turned)`, which leaves the second half out when the first is false, so a view once turned by the wheel stayed turned, and the caret went on with every frame. No reader of the diff had seen it, I among them, twice.
+
+Reading the cures once more before that, I found a view that would have moved by a part of a line whenever the budget let go of old text, in a tile too low to show a line whole: the height of the whole text told a new layout from an old one, and what is dropped changes it too.
+
 ## 2026-12-29 -- corona: somebody has to press a key before a window gets the clipboard
 
 Branch corona/own-clipboard, after the entry of December 28. Opus 5.6. The clipboard stays off by default.

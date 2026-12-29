@@ -1551,7 +1551,8 @@ know. `caret_line` is the caret's displayed line, by which the view is moved. In
 either the caret goes with the view (`follows`: after the wheel, and in the first one of an
 inspection, whose view may have been turned back) or the view goes to the caret (`leads`:
 after a key, and when the text is laid in another `Shape` than the last frame's, so that a
-resize moves no caret and no end of a selection). `shown` settles both.
+resize moves no caret and no end of a selection). What the budget drops changes no `Shape`
+(`Tile.shed`), or a program that prints would move the view of who reads. `shown` settles both.
 `Inspection::paint` draws over the laid text, one line at a time and only those in
 view: the selection's fill, then NOR's block or, while selecting, an outline of the
 moving end, then the ember mark under an object the caret is on. The colours are

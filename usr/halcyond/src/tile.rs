@@ -32,7 +32,7 @@ use crate::layout::{
 use crate::inks::Inks;
 use crate::inlinecache::InlineCache;
 use crate::input::{inspects, Act, HeldKey};
-use crate::inspect::{Inspection, Note, Part, Unit, Want};
+use crate::inspect::{Inspection, Note, Part, Shape, Unit, Want};
 use crate::menu::{object_under, Placed};
 use crate::mouse::{Mouse, Reads, Release, Shown};
 use crate::raster::{GlyphSource, FACE_BODY, FACE_MONO};
@@ -151,8 +151,9 @@ struct PaintedGrid {
 #[derive(Clone, Copy)]
 struct Painted {
     width: i32,
-    /// How high the view was, and how far from its end.
-    view: i32,
+    /// The same for a reader, with the view's height.
+    shape: Shape,
+    /// How far the view was from its end.
     up: i32,
     /// The id of the block that was open.
     open: u64,
@@ -163,7 +164,7 @@ const NEVER_LAID: i32 = 1 << 20;
 
 impl Default for Painted {
     fn default() -> Painted {
-        Painted { width: NEVER_LAID, view: 0, up: 0, open: 0 }
+        Painted { width: NEVER_LAID, shape: (0, 0, 0), up: 0, open: 0 }
     }
 }
 
@@ -303,6 +304,8 @@ pub struct Tile {
     /// its next paint. `Block::rev` counts what a block still takes after its
     /// freeze: its zone's rows as they leave the screen, a late exit mark.
     heights: VecDeque<Stand>,
+    /// The heights of all that has gone from its front.
+    shed: i32,
     /// What a view that is scrolled up showed first when it was last painted.
     held: Option<Held>,
     heights_width: i32,
@@ -420,6 +423,7 @@ impl Tile {
             resize_acked: false,
             screen_pending: false,
             heights: VecDeque::new(),
+            shed: 0,
             held: None,
             heights_width: 0,
             frame: Vec::new(),
@@ -1555,7 +1559,7 @@ impl Tile {
             self.in_reader(|i, t| {
                 i.show(&t.scrollback, scroll_up);
                 let content_h = t.paint_frame(to, w, h, gs, sheet, scroll_up, Some(&mut *i));
-                i.shown(*scroll_up, (t.painted.width, t.painted.view, content_h));
+                i.shown(*scroll_up, t.painted.shape);
                 content_h
             })
             .unwrap_or(0)
@@ -1621,6 +1625,7 @@ impl Tile {
         let tail = reader.as_deref().map(|i| i.tail());
         let flow = self.flow(w, viewh, ended_line.map_or(0, |(_, lh)| lh), tail, sheet, gs);
         let (lay_w, tail_gap, content_h) = (flow.width, flow.tail_gap, flow.height);
+        let shape = (lay_w, viewh, content_h.wrapping_add(self.shed));
 
         // A reader in the history stays where they are (HALCYON-INSTRUMENT
         // 7.7): the line they saw first is there again, whatever was said
@@ -1633,7 +1638,7 @@ impl Tile {
         });
         // The reader's caret drags the view where it went, and the wheel moves that on.
         let mut line = None;
-        if let Some(i) = reader.as_deref().filter(|i| i.leads((lay_w, viewh, content_h))) {
+        if let Some(i) = reader.as_deref().filter(|i| i.leads(shape)) {
             let sb = &self.scrollback;
             let by = i.key_of(sb, i.caret_part(sb).unwrap_or(Part::Tail)).and_then(|key| match key {
                 GRID_KEY => Some(flow.total + tail_gap),
@@ -1823,7 +1828,7 @@ impl Tile {
         self.live_laid = reader.is_none().then_some((live_lb, prov, y));
         self.painted = Painted {
             width: lay_w,
-            view: viewh,
+            shape,
             up: su,
             open: self.scrollback.open_block().id,
         };
@@ -1853,8 +1858,8 @@ impl Tile {
         let media = Some(&self.media);
         let (frozen, open) = (self.scrollback.frozen_blocks(), self.scrollback.open_block());
         let block = |i: usize| frozen.get(i).unwrap_or(open);
-        while self.heights.front().is_some_and(|at| at.id < block(0).id) {
-            self.heights.pop_front();
+        while let Some(at) = self.heights.pop_front_if(|at| at.id < block(0).id) {
+            self.shed = self.shed.wrapping_add(at.height);
         }
         // A badge stands in the history once no row of its zone is left on
         // the screen, whose first row names the oldest zone that has one.
@@ -3437,6 +3442,7 @@ mod tests {
             resize_acked: false,
             screen_pending: false,
             heights: VecDeque::new(),
+            shed: 0,
             held: None,
             heights_width: 0,
             frame: Vec::new(),
@@ -3718,6 +3724,13 @@ mod tests {
         .expect("a reader")
     }
 
+    /// A search goes on by a slice a pass; as many as it takes.
+    fn search_ends(t: &mut Tile) {
+        while t.insp().is_some_and(|i| i.searching()) {
+            t.search();
+        }
+    }
+
     /// A reader's caret on the start of row `row`.
     fn go_row(t: &mut Tile, row: usize) {
         let Reader { i, still, .. } = &mut **t.reader.as_mut().expect("a reader");
@@ -3787,7 +3800,6 @@ mod tests {
                 // The marks are the history's to copy, not the reader's.
                 let asked = (d.t.reader_cost(d.t.frame.len()) - d.t.scrollback.marks_bytes()) as isize;
                 let (r, most, _) = crate::short::peak(|| d.t.copied());
-                std::println!("{what}, {cols}x{rows}: {most} of {asked}, {} %", 100 * most / asked);
                 assert!(most > 0 && most <= asked / 2, "{what}, {cols}x{rows}: {most} of {asked}");
                 d.t.begin(r);
                 let (_, frame, _) = crate::short::peak(|| d.draw());
@@ -4979,6 +4991,38 @@ mod tests {
         assert!(cut > 40, "premise: {cut}");
     }
 
+    /// What the budget drops under a reader moves neither the view nor the caret, also where no
+    /// line shows whole: the text that is left stands as it did.
+    #[test]
+    fn what_the_budget_drops_moves_no_view() {
+        let (w, h) = (264usize, 300usize);
+        for (n, sheet) in both_profiles().iter().enumerate() {
+            let mut gs = GlyphSource::new_vendored(1024);
+            let mut cart = Cartoon::new();
+            let mut t = view_high_things(sheet, true, h);
+            t.inspect();
+            t.render(&mut cart, w, h, &mut gs, sheet, &mut 0);
+            let (mut su, step, mut cut) = (0, 3 * gs.mono_cell().1, 0);
+            while su < 1500 {
+                wheel(&mut t, su, su + step);
+                su += step;
+                t.render(&mut cart, w, h, &mut gs, sheet, &mut su);
+                let (y, lh) = caret_at(&mut t, sheet, &mut gs);
+                if y >= 0 && y + lh <= h as i32 {
+                    continue;
+                }
+                cut += 1;
+                let (was, gone) = ((su, t.insp().unwrap().caret()), t.scrollback.blocks_dropped());
+                t.scrollback.set_max_cost(t.scrollback.counted() - 1);
+                t.keep_up();
+                assert_eq!(t.scrollback.blocks_dropped(), gone + 1, "premise");
+                t.render(&mut cart, w, h, &mut gs, sheet, &mut su);
+                assert_eq!((su, t.insp().unwrap().caret()), was, "profile {n}, at {y}, {lh} high");
+            }
+            assert!(cut > 1, "premise: {cut}");
+        }
+    }
+
     /// A search text that is given up before any frame has shown the inspection takes the view
     /// back to where it stood; one asked for with a caret that no frame has shown yet, to that.
     #[test]
@@ -4991,10 +5035,14 @@ mod tests {
             r.sees(0, (w, h), &mut gs, sheet);
             let top = r.sees(1000, (w, h), &mut gs, sheet).0;
             r.t.inspect();
-            press(&mut r.t, "/25\x1b", sheet, &mut gs);
+            press(&mut r.t, "/25", sheet, &mut gs);
+            search_ends(&mut r.t);
+            press(&mut r.t, "\x1b", sheet, &mut gs);
             assert_eq!(r.sees(r.su, (w, h), &mut gs, sheet).0, top, "profile {n}");
             go_row(&mut r.t, 20);
-            press(&mut r.t, "/250\x1b", sheet, &mut gs);
+            press(&mut r.t, "/250", sheet, &mut gs);
+            search_ends(&mut r.t);
+            press(&mut r.t, "\x1b", sheet, &mut gs);
             r.sees(r.su, (w, h), &mut gs, sheet);
             let (y, lh) = caret_at(&mut r.t, sheet, &mut gs);
             assert_eq!(r.t.insp().unwrap().caret().0, 20, "profile {n}");
@@ -5019,6 +5067,7 @@ mod tests {
                 r.sees(r.su, (w, h), &mut gs, sheet);
                 let home = r.su;
                 press(&mut r.t, "/250", sheet, &mut gs);
+                search_ends(&mut r.t);
                 r.sees(r.su, (w, h), &mut gs, sheet);
                 let there = r.su;
                 assert!((home - there).abs() > h as i32, "premise: from {home} to {there}");
@@ -9658,7 +9707,7 @@ mod tests {
                     copied += (theirs > 0) as i32;
                 }
             }
-            dropped += d.t.scrollback.blocks_dropped();
+            dropped += d.t.scrollback.blocks_dropped() as i32;
             d.t.let_go();
             d.t.leave_inspection();
             assert_eq!(d.t.scrollback.theirs(), 0);
@@ -9709,7 +9758,9 @@ mod tests {
         let z = |s: &str| alloc::format!("\x1b]1936;v1;{s}\x1b\\");
         let failed = z("zone;k=output") + "no\r\n" + &z("mark;k=exit;code=1") + &z("/zone");
         let mut d = Desk::new(sheet, 20, 6, (400, 300), (failed.clone() + &failed + "\x1b[?1049h\x1b[Happ").as_bytes());
-        assert!(!d.t.live_block().0.badges.is_empty(), "premise: the shell's screen has them");
+        let (cols, rows) = d.t.grid.dims();
+        let all = d.t.scrollback.live_block(d.t.grid.cells(), cols, rows, &vec![false; rows], &SpanMap::new(), false).0;
+        assert_eq!(all.badges.len(), 2, "premise: rows of no zone have the badges of all");
         d.t.inspect();
         let tail = d.t.insp().unwrap().tail();
         assert!(tail.badges.is_empty() && tail.first_zone.is_none(), "{:?}", tail.badges);

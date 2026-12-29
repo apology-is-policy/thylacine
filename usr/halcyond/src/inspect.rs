@@ -175,7 +175,8 @@ struct Home {
     shape: Option<Shape>,
 }
 
-/// How wide and how high all of a view is, and how much of that shows.
+/// What a view is laid by: its width, how much of its height shows, and what tells one height
+/// of its text from another. What the budget drops from its front changes none of them.
 pub type Shape = (i32, i32, i32);
 
 /// A search text being typed.
@@ -726,7 +727,8 @@ impl Inspection {
 
     /// It was shown so, laid like this.
     pub fn shown(&mut self, up: i32, shape: Shape) {
-        self.leads = self.leads(shape) && !core::mem::take(&mut self.turned);
+        self.leads = self.leads(shape) && !self.turned;
+        self.turned = false;
         self.scroll = up;
         self.enters = false;
         self.shape = Some(shape);
