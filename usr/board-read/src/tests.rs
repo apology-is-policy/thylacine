@@ -434,6 +434,7 @@ const PINNED: [(usize, u64, u64, u64); 4] = [(0, 0, 0, 0xbcc1f1f4547780a9), (0, 
 
 /// tools/test-board-read.py makes the card: the maker has the pattern and the list of places for itself.
 #[test]
+#[ignore = "tools/test-board-read.py makes the card, and runs this"]
 fn the_makers_card_reads_right_and_another_does_not() {
     let at = std::env::var("BOARD_READ").expect("tools/test-board-read.py says where the card is");
     let card = |line| Card::read(&std::fs::read(std::format!("{at}/{line}")).unwrap()).unwrap();

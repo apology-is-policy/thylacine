@@ -171,7 +171,15 @@ fn after_a_question_without_an_answer_none_is_asked() {
         let mut m = Made::new(whim);
         let mut c = Channel::new(&mut m, PAGE, 1024).unwrap();
         let mut text = TEXT;
-        assert_eq!((c.ask(&mut text), text), (Err(why), TEXT), "{whim:?}");
+        assert_eq!(c.ask(&mut text), Err(why), "{whim:?}");
+        // A page that came back is handed on, though nothing in it counts.
+        let mut there = if why == Error::Silent { TEXT } else { ANSWERED };
+        match why {
+            Error::Refused(code) => there[1] = code,
+            Error::Length(length) => there[0] = length,
+            _ => {}
+        }
+        assert_eq!(text, there, "{whim:?}");
         assert_eq!(c.ask(&mut text), Err(Error::Lost), "{whim:?}");
         assert_eq!((m.asked, m.trespass), (1, 0), "{whim:?}");
         assert!(m.now < 1_200_000_000, "{whim:?}");

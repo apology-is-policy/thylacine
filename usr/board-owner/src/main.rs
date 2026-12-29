@@ -156,7 +156,7 @@ impl World for Warden<'_> {
         write_all(1, b"SAME\n")
     }
     fn take_back(&mut self) {
-        // SAFETY: two handles that this program was born with. The second may be gone already.
+        // SAFETY: only `Task::Record` has a word to take back, and it was born with both handles. The second may be gone already.
         unsafe {
             t_close(1);
             t_close(RECORD);

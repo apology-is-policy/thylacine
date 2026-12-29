@@ -2,7 +2,8 @@
 //
 // Its word for the slot is good as long as it lives: the voltage and the clock that it was told once are asked for again, and
 // the first answer that does not fit ends it. The Warden ends the card's server then. So the word is taken back first and
-// explained afterwards, for a console can make who writes to it wait.
+// explained afterwards, for a console can make who writes to it wait. Who only asks has given no word: it says what there is to
+// say, and its end is all that anybody hears of it.
 
 #![no_std]
 
@@ -98,9 +99,29 @@ fn tell(w: &mut impl World, text: &[u32; QUERY.len()]) {
 /// Why nothing is vouched for. The sentence is the one that the design names.
 const UNVERIFIED: &str = "SD signalling or card reset state unverified. Card boot disabled.";
 
-fn ask<M: Mail>(mail: &mut Channel<M>) -> Result<[u32; QUERY.len()], vcmail::Error> {
+/// Why there is no answer to go by, and the page if it came back all the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NoAnswer {
+    why: vcmail::Error,
+    text: Option<[u32; QUERY.len()]>,
+}
+
+impl fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self.why {
+            vcmail::Error::Refused(code) => write!(f, "the firmware refuses the question with {code:#010x}"),
+            vcmail::Error::Length(bytes) => write!(f, "the firmware answers with {bytes} bytes, and was asked with {}", 4 * QUERY.len()),
+            why => write!(f, "the firmware gives no answer that can be read: {why:?}"),
+        }
+    }
+}
+
+fn ask<M: Mail>(mail: &mut Channel<M>) -> Result<[u32; QUERY.len()], NoAnswer> {
     let mut text = QUERY;
-    mail.ask(&mut text).map(|()| text)
+    match mail.ask(&mut text) {
+        Ok(()) => Ok(text),
+        Err(why) => Err(NoAnswer { why, text: matches!(why, vcmail::Error::Refused(_) | vcmail::Error::Length(_)).then_some(text) }),
+    }
 }
 
 /// The record that this answer allows. That the slot is at 3.3 V, and has been since the card was reset, and that the clock keeps
@@ -114,8 +135,13 @@ pub fn own<M: Mail, W: World>(task: Task, mail: &mut Channel<M>, w: &mut W) -> b
     let text = match ask(mail) {
         Ok(text) => text,
         Err(e) => {
-            w.take_back();
-            w.say(format_args!("the firmware gives no answer that can be read: {e:?}. {UNVERIFIED}"));
+            if task == Task::Record {
+                w.take_back();
+            }
+            if let Some(text) = &e.text {
+                tell(w, text);
+            }
+            w.say(format_args!("{e}. {UNVERIFIED}"));
             return false;
         }
     };
@@ -144,7 +170,10 @@ fn look<M: Mail, W: World>(first: [u32; QUERY.len()], mail: &mut Channel<M>, w: 
         let mut text = match ask(mail) {
             Ok(text) => text,
             Err(e) => {
-                w.say(format_args!("after {looks} answers there is none that can be read: {e:?}"));
+                if let Some(text) = &e.text {
+                    tell(w, text);
+                }
+                w.say(format_args!("after {looks} answers: {e}"));
                 return false;
             }
         };
@@ -190,7 +219,12 @@ fn hold<M: Mail, W: World>(first: [u32; QUERY.len()], mail: &mut Channel<M>, w: 
             w.take_back();
             match answer {
                 Ok(text) => tell(w, &text),
-                Err(e) => w.say(format_args!("the firmware gives no answer that can be read: {e:?}")),
+                Err(e) => {
+                    if let Some(text) = &e.text {
+                        tell(w, text);
+                    }
+                    w.say(format_args!("{e}"));
+                }
             }
             w.say(format_args!("the slot is not what it was, so the card's server has to end"));
             return false;

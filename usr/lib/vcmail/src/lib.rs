@@ -60,7 +60,7 @@ pub enum Error {
     NoRoom,
     /// No answer in time.
     Silent,
-    /// The firmware answers with this code.
+    /// The firmware answers with this code for the question as a whole. 0x80000001 is what it says for one tag that it does not serve.
     Refused(u32),
     /// The answer is of another length than the question.
     Length(u32),
@@ -82,7 +82,9 @@ impl<M: Mail> Channel<M> {
         if page & 0xf != 0 { Err(Error::Argument) } else { Ok(Channel { m, page, words, lost: false }) }
     }
 
-    /// `text` is a whole question, with its length in bytes at the front, and has the answer afterwards. It is as it was if there is none.
+    /// `text` is a whole question, with its length in bytes at the front, and has the answer afterwards: the page as it came back,
+    /// for `Refused` and `Length` too. Nothing in it is to be used then, and it says what the firmware had to say. With any other
+    /// error it is as it was.
     pub fn ask(&mut self, text: &mut [u32]) -> Result<(), Error> {
         if self.lost {
             return Err(Error::Lost);
@@ -128,15 +130,15 @@ impl<M: Mail> Channel<M> {
         }
         self.m.taken_back();
         // The page is looked at once: what is judged is what is handed on.
-        let (length, code) = (self.m.load(0), self.m.load(1));
-        if code != DONE {
-            return Err(Error::Refused(code));
+        let asked = text[0];
+        for (at, word) in text.iter_mut().enumerate() {
+            *word = self.m.load(at);
         }
-        if length != text[0] {
-            return Err(Error::Length(length));
+        if text[1] != DONE {
+            return Err(Error::Refused(text[1]));
         }
-        for at in 1..text.len() {
-            text[at] = if at == 1 { code } else { self.m.load(at) };
+        if text[0] != asked {
+            return Err(Error::Length(text[0]));
         }
         self.lost = false;
         Ok(())

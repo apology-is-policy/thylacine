@@ -208,12 +208,48 @@ fn a_slot_that_is_not_good_gets_no_record() {
 
 #[test]
 fn a_firmware_without_an_answer() {
-    for task in [Task::Record, Task::AskOnly] {
+    // Who only asks has no word to take back, and its stdout ends with it, behind the sentence.
+    for (task, acts) in [(Task::Record, &["back"][..]), (Task::AskOnly, &[])] {
         let (good_end, w) = run(task, vec![None], Warden::default());
         assert!(!good_end);
-        assert_eq!(w.acts(), ["back"]);
-        assert_eq!(w.done[0], "back");
+        assert_eq!(w.acts(), acts);
         assert_eq!(w.said(), [format!("the firmware gives no answer that can be read: Silent. {UNVERIFIED}")]);
+        assert_eq!(w.done.len(), acts.len() + 1);
+        assert!(w.done.last().unwrap().starts_with(':'), "its word first and the sentence behind it");
+    }
+}
+
+/// A firmware that does not serve the third question says so for all four, and answers the others.
+#[test]
+fn a_firmware_that_refuses_one_question() {
+    let mut partial = good(100_000_000);
+    partial[1] = 0x8000_0001;
+    partial[14] = 0;
+    let mut short = good(100_000_000);
+    short[0] = 100;
+    for (answer, why) in [
+        (partial, "the firmware refuses the question with 0x80000001"),
+        (short, "the firmware answers with 100 bytes, and was asked with 104"),
+    ] {
+        for (task, acts) in [(Task::Record, &["back"][..]), (Task::AskOnly, &[])] {
+            let (good_end, w) = run(task, vec![Some(answer)], Warden::default());
+            assert!(!good_end);
+            assert_eq!((w.acts(), w.said().len()), (acts.to_vec(), 5));
+            assert_eq!(w.said()[1], "its measured rate: 00030047 answered 80000008: 0000000c 05f5e100", "the good ones are told");
+            assert!(w.said()[2].starts_with(&format!("the selector's pin: 00030043 answered {:08x}:", answer[14])), "and the bad one");
+            assert_eq!(w.said()[4], format!("{why}. {UNVERIFIED}"));
+        }
+        // Later on it is the same: no word stands, and the page is told.
+        let ok = Some(good(100_000_000));
+        let (good_end, w) = run(Task::Record, vec![ok, Some(answer)], Warden::default());
+        assert!(!good_end);
+        let back = w.done.iter().position(|d| d == "back").unwrap();
+        assert_eq!((w.acts(), w.done.len()), (vec!["record", "READY", "back"], back + 7));
+        assert_eq!(w.done[back + 5], format!(":{why}"));
+        let (good_end, w) = run(Task::AskOnly, vec![ok, Some(answer)], Warden::default());
+        assert!(!good_end);
+        assert_eq!((w.acts(), w.said().len()), (vec!["READY"], 10));
+        assert_eq!(w.said()[9], format!("after 1 answers: {why}"));
     }
 }
 
@@ -292,7 +328,7 @@ fn looking_for_a_minute_vouches_for_nothing() {
 
     let (good_end, w) = run(Task::AskOnly, vec![Some(high()), None], Warden::default());
     assert!(!good_end);
-    assert_eq!(*w.said().last().unwrap(), "after 1 answers there is none that can be read: Silent");
+    assert_eq!(*w.said().last().unwrap(), "after 1 answers: the firmware gives no answer that can be read: Silent");
     let (good_end, w) = run(Task::AskOnly, vec![Some(high())], Warden { deaf: "READY", ..Warden::default() });
     assert_eq!((good_end, w.now), (false, 0));
 }

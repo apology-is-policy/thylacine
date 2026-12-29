@@ -101,7 +101,8 @@ Never recycle a DMA page on this path.
 
 | What | What happens |
 |---|---|
-| no answer, a refusal, an answer of another length | the word is taken back, a sentence, exit |
+| no answer | `record=3`: the word is taken back, then a sentence; `ask-only` has given no word: the sentence. Exit |
+| a refusal (`0x80000001`: one tag that the firmware does not serve spoils the code of all four), an answer of another length | the same, and the page is told as it came: the good answers, and the tag without one. Nothing in it is used |
 | an answer that does not fit | the same, with the four answers as they came |
 | the record or READY is not taken | the same |
 | `SAME` is not taken, or stdin ends | it ends without a sentence: the Warden is gone |
