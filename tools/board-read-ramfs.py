@@ -25,10 +25,10 @@ import mkcpio  # noqa: E402
 # tree. Markers catch accidental substitution, they do not authenticate code.
 COMMON = (
     ("bin/joey", "board-read", (b"board-read:", b"/bin/warden", b"/board-read.card")),
-    # The prefix is added by Text::line at runtime. Check the message
-    # body independently so a pre-retry-report server cannot be packed.
+    # Text::line adds the prefix at runtime. The earlier, incomplete
+    # report also had the positive marker. Require both in cardfs.
     ("bin/cardfs", "cardfs", (b"cardfs:", b"/srv/card", b"read-only",
-                              b"no request had to be repeated")),
+                              b"no request had to be repeated", b"NOT CLEAN, at ")),
     ("bin/power-key", "power-key", (b"power-key:", b"/ctl/power")),
 )
 PROFILES = {
@@ -85,6 +85,8 @@ def archive(release, profile, line):
                 b"ask-only" in data or (profile == "qemu" and b"board-owner" in data)
                 or (profile != "qemu" and b"emmc2-hz=100000000-100000000" in data)):
             raise ValueError("mixed Warden profiles")
+        if name in ("bin/board-owner", "bin/cardfs"):
+            ram.check_counter(data, name)
         mkcpio.emit_entry(out, name, data, 0o100555)
     mkcpio.emit_entry(out, "board-read.card", line, 0o100444)
     mkcpio.emit_trailer(out)

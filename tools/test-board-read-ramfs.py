@@ -15,11 +15,19 @@ spec.loader.exec_module(reader)
 LINE = b"salt=0123456789abcdef 2=196605 3=3862528\n"
 
 
-def elf(text):
-    header = bytearray(64)
+# Minimal ELF64 with a null section, one executable section and role
+# markers outside the code. ISB SY and MRS x9, CNTVCT_EL0.
+PAIR = bytes.fromhex("df 3f 03 d5 49 e0 3b d5")
+
+
+def elf(markers, code=PAIR):
+    header = bytearray(192)
     header[:7] = b"\x7fELF\x02\x01\x01"
     struct.pack_into("<HHI", header, 16, 2, 183, 1)
-    return bytes(header) + text
+    struct.pack_into("<Q", header, 40, 64)
+    struct.pack_into("<HH", header, 58, 64, 2)
+    struct.pack_into("<IQQQQ", header, 132, 1, 6, 0x400000, 192, len(code))
+    return bytes(header) + code + markers
 
 
 class Reader(unittest.TestCase):
@@ -33,7 +41,7 @@ class Reader(unittest.TestCase):
         self.out = self.root / "image"
         for name, text in {
             "board-owner": b"board-owner: record=3 ask-only",
-            "cardfs": b"cardfs: /srv/card read-only no request had to be repeated",
+            "cardfs": b"cardfs: /srv/card read-only no request had to be repeated NOT CLEAN, at ",
             "power-key": b"power-key: /ctl/power",
             "board-read": b"board-read: /bin/warden /board-read.card",
             "examples/qemu-owner": b"QEMU ONLY record=3 owner-scenario",
@@ -85,15 +93,32 @@ class Reader(unittest.TestCase):
                 self.image("cm4")
             program.write_bytes(original)
 
+    def test_missing_barrier_rejects_each_driver(self):
+        for profile in ("cm4", "qemu", "qemu-owner"):
+            for name, artifact, _ in reader.PROFILES[profile]:
+                if name not in ("bin/board-owner", "bin/cardfs"):
+                    continue
+                path = self.root / artifact
+                good = path.read_bytes()
+                bad = good.replace(PAIR, bytes.fromhex("1f 20 03 d5") + PAIR[4:])
+                self.assertNotEqual(bad, good)
+                path.write_bytes(bad)
+                with self.subTest(profile=profile, name=name), self.assertRaisesRegex(
+                        ValueError, name + ": CNTVCT_EL0 without ISB"):
+                    self.image(profile)
+                path.write_bytes(good)
+
     def test_every_read_profile_requires_the_retry_report(self):
         # Keep all old role markers. A matching message in the reader
         # cannot make up for a server without the final count.
-        (self.root / "cardfs").write_bytes(elf(b"cardfs: /srv/card read-only"))
         client = self.root / "board-read"
-        client.write_bytes(client.read_bytes() + b"no request had to be repeated")
-        for profile in ("cm4", "qemu", "qemu-owner"):
-            with self.subTest(profile=profile), self.assertRaisesRegex(ValueError, "bin/cardfs"):
-                self.image(profile)
+        client.write_bytes(client.read_bytes() + b"no request had to be repeated NOT CLEAN, at ")
+        for report in (b"", b"no request had to be repeated", b"NOT CLEAN, at "):
+            (self.root / "cardfs").write_bytes(elf(b"cardfs: /srv/card read-only " + report))
+            for profile in ("cm4", "qemu", "qemu-owner"):
+                with self.subTest(profile=profile, report=report), self.assertRaisesRegex(
+                        ValueError, "bin/cardfs"):
+                    self.image(profile)
 
     def test_owner_fixture_rejects_mixed_roles_and_unmarked_programs(self):
         for target, profile, source in (

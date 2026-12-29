@@ -14,11 +14,19 @@ query = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(query)
 
 
-def elf(markers):
-    data = bytearray(64)
-    data[:7] = b"\x7fELF\x02\x01\x01"
-    struct.pack_into("<HHI", data, 16, 2, 183, 1)
-    return bytes(data) + markers
+# Minimal ELF64 with a null section, one executable section and role
+# markers outside the code. ISB SY and MRS x9, CNTVCT_EL0.
+PAIR = bytes.fromhex("df 3f 03 d5 49 e0 3b d5")
+
+
+def elf(markers, code=PAIR):
+    header = bytearray(192)
+    header[:7] = b"\x7fELF\x02\x01\x01"
+    struct.pack_into("<HHI", header, 16, 2, 183, 1)
+    struct.pack_into("<Q", header, 40, 64)
+    struct.pack_into("<HH", header, 58, 64, 2)
+    struct.pack_into("<IQQQQ", header, 132, 1, 6, 0x400000, 192, len(code))
+    return bytes(header) + code + markers
 
 
 class Diagnostic(unittest.TestCase):
@@ -68,6 +76,47 @@ class Diagnostic(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     query.read_program(path, name)
             path.write_bytes(original)
+
+    def test_query_checks_every_counter_read_in_code(self):
+        role = b"board-owner: ask-only record=3"
+        barrier, read = PAIR[:4], PAIR[4:]
+        nop = bytes.fromhex("1f 20 03 d5")
+        for code in (read, barrier, PAIR + read, barrier + nop + read,
+                     PAIR + nop + read, nop, b"", PAIR[:-1]):
+            # A good pair in the data cannot rescue the code.
+            self.owner.write_bytes(elf(role + PAIR, code))
+            with self.subTest(code=code), self.assertRaises(ValueError):
+                query.archive(self.release)
+        for reg in range(32):
+            mrs = bytes([0x40 + reg]) + read[1:]
+            self.owner.write_bytes(elf(role + read, barrier + mrs))
+            query.archive(self.release)
+            self.owner.write_bytes(elf(role, PAIR + nop + mrs))
+            with self.subTest(reg=reg), self.assertRaisesRegex(ValueError, "without ISB"):
+                query.archive(self.release)
+
+    def test_isb_cannot_cross_sections(self):
+        # Even two contiguous code sections have independent entry points.
+        data = bytearray(elf(b"board-owner: ask-only record=3"))
+        data[192:192] = bytes(64)
+        struct.pack_into("<H", data, 60, 3)
+        struct.pack_into("<QQ", data, 152, 256, 4)
+        struct.pack_into("<IQQQQ", data, 196, 1, 6, 0x400004, 260, 4)
+        self.owner.write_bytes(data)
+        with self.assertRaisesRegex(ValueError, "without ISB"):
+            query.archive(self.release)
+
+    def test_bad_counter_sections(self):
+        good = self.owner.read_bytes()
+        for at, fmt, value in [(40, "Q", 0), (40, "Q", 2**64 - 1),
+                               (58, "H", 0), (60, "H", 3), (132, "I", 8),
+                               (136, "Q", 2), (144, "Q", 1), (152, "Q", 193),
+                               (160, "Q", 2**64 - 4)]:
+            data = bytearray(good)
+            struct.pack_into("<" + fmt, data, at, value)
+            self.owner.write_bytes(data)
+            with self.subTest(at=at), self.assertRaises(ValueError):
+                query.archive(self.release)
 
     def test_no_card_or_emulator(self):
         good = self.warden.read_bytes()
@@ -120,13 +169,18 @@ class Diagnostic(unittest.TestCase):
         with patch.object(subprocess, "run") as run:
             out = query.link(self.root)
         self.assertEqual(out, self.root / "aarch64-unknown-none/release")
-        prepare, drivers, diagnostic = run.call_args_list
+        prepare, compiler, cargo, drivers, diagnostic = run.call_args_list
+        self.assertEqual(compiler.args[0], [os.environ.get("RUSTC", "rustc"), "-Vv"])
+        self.assertEqual(cargo.args[0], ["cargo", "-V"])
+        for call in (compiler, cargo):
+            self.assertEqual(call.kwargs["cwd"], query.ROOT / "usr")
         self.assertEqual(prepare.args[0][-1].name, "patch-crates.py")
         for call in run.call_args_list:
             self.assertTrue(call.kwargs["check"])
         for call in (drivers, diagnostic):
             cmd = call.args[0]
             self.assertEqual(cmd[:2], ["cargo", "build"])
+            self.assertEqual(cmd[cmd.index("--features")+1], "libthyla-rs/ordered-counter")
             for flag in ("--offline", "--release", "--locked"):
                 self.assertIn(flag, cmd)
             self.assertEqual(cmd[cmd.index("--target-dir")+1], self.root)

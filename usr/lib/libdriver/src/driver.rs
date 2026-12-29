@@ -106,20 +106,10 @@ pub fn bind() -> Result<BoundResources, Error> {
 /// within this thread so mailbox and owner waits see one clock history.
 pub struct Clock(core::cell::Cell<crate::clock::Progress>);
 
-// A spin can sample the virtual counter on consecutive iterations.
-// Order the sample after preceding instructions, including at startup.
-// This is instruction synchronization, not a DMA or device barrier.
-#[inline(always)]
-fn ordered_ns() -> u64 {
-    // SAFETY: ISB is available at EL0 on the AArch64 target and changes
-    // neither the stack nor condition flags. Keep the compiler barrier.
-    unsafe { core::arch::asm!("isb", options(nostack, preserves_flags)) }
-    libthyla_rs::time::monotonic_ns()
-}
-
 impl Clock {
     pub fn start() -> Result<Self, Error> {
-        let progress = crate::clock::Progress::start(ordered_ns).ok_or(Error::Hardware)?;
+        let progress = crate::clock::Progress::start(libthyla_rs::time::ordered_monotonic_ns)
+            .ok_or(Error::Hardware)?;
         Ok(Self(core::cell::Cell::new(progress)))
     }
 
@@ -133,7 +123,7 @@ impl Clock {
     }
 
     fn sample(&self, waited: bool) -> u64 {
-        let now = ordered_ns();
+        let now = libthyla_rs::time::ordered_monotonic_ns();
         let mut progress = self.0.get();
         if !progress.accept(now, waited) {
             // SAFETY: the hardware may already be active. A failed clock

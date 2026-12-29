@@ -82,6 +82,19 @@ pub fn property_limit(path: &str) -> usize {
     }
 }
 
+// Print only fixed or component-checked paths and a bounded hex prefix.
+// Device tree bytes can contain control characters. Keep up to four
+// SoC translation rows. A bad last row can invalidate the first one.
+pub(super) fn mismatch(path: &str, raw: &[u8]) {
+    let limit = if path == "/soc/ranges" { 64 } else { 32 };
+    say!(
+        "warden: /hw{} has {} bytes, starts {:02x?}",
+        path,
+        raw.len(),
+        &raw[..raw.len().min(limit)]
+    );
+}
+
 pub trait Tree {
     /// Paths are absolute within devhw. None means only a missing property.
     fn prop(&self, path: &str) -> Result<Option<Vec<u8>>>;
@@ -101,20 +114,27 @@ pub trait Tree {
         }
     }
 
-    fn enabled(&self, node: &str) -> Result<bool> {
-        Ok(matches!(
-            self.prop(&format!("{node}/status"))?.as_deref(),
-            None | Some(b"okay\0" | b"ok\0")
-        ))
+    // Keep the bytes when a required node is disabled. Optional
+    // siblings may be skipped without printing their properties.
+    fn rejected_status(&self, node: &str) -> Result<Option<Vec<u8>>> {
+        let path = format!("{node}/status");
+        Ok(self
+            .prop(&path)
+            .inspect_err(|_| say!("warden: cannot read /hw{}", path))?
+            .filter(|s| !matches!(s.as_slice(), b"okay\0" | b"ok\0")))
     }
 
     fn widths(&self, node: &str) -> Result<()> {
-        if self.required(&format!("{node}/#address-cells"))? != 2u32.to_be_bytes() {
-            say!("warden: wrong /hw{}/#address-cells", node);
+        let path = format!("{node}/#address-cells");
+        let raw = self.required(&path)?;
+        if raw != 2u32.to_be_bytes() {
+            mismatch(&path, &raw);
             return Err("unsupported address or size cells");
         }
-        if self.required(&format!("{node}/#size-cells"))? != 1u32.to_be_bytes() {
-            say!("warden: wrong /hw{}/#size-cells", node);
+        let path = format!("{node}/#size-cells");
+        let raw = self.required(&path)?;
+        if raw != 1u32.to_be_bytes() {
+            mismatch(&path, &raw);
             return Err("unsupported address or size cells");
         }
         Ok(())
@@ -204,15 +224,18 @@ pub(super) fn board(t: &impl Tree) -> Result<()> {
         .any(|s| s == b"raspberrypi,4-compute-module")
         || !root.split(|&v| v == 0).any(|s| s == b"brcm,bcm2711")
         || root.last() != Some(&0)
-        || !t.enabled("")?
     {
-        say!("warden: check /hw/compatible and /hw/status");
+        mismatch("/compatible", &root);
+        return Err("expected an enabled BCM2711 CM4");
+    }
+    if let Some(raw) = t.rejected_status("")? {
+        mismatch("/status", &raw);
         return Err("expected an enabled BCM2711 CM4");
     }
     t.widths("")
 }
 
-pub(super) fn discover(t: &impl Tree) -> Result<DeviceNode> {
+pub(super) fn discover(t: &impl Tree, expected_base: Option<u64>) -> Result<DeviceNode> {
     board(t)?;
     let mut host = None;
     for parent in t.dirs("")? {
@@ -221,11 +244,12 @@ pub(super) fn discover(t: &impl Tree) -> Result<DeviceNode> {
         }
         component(&parent)?;
         let bus = format!("/{parent}");
-        if !t.enabled(&bus)? {
+        if t.rejected_status(&bus)?.is_some() {
             continue;
         }
-        if t.required(&format!("{bus}/compatible"))? != b"simple-bus\0" {
-            say!("warden: wrong /hw{}/compatible", bus);
+        let compat = t.required(&format!("{bus}/compatible"))?;
+        if compat != b"simple-bus\0" {
+            mismatch(&format!("{bus}/compatible"), &compat);
             return Err("expected an EMMC2 simple bus");
         }
         t.widths(&bus)?;
@@ -233,7 +257,7 @@ pub(super) fn discover(t: &impl Tree) -> Result<DeviceNode> {
         for child in t.dirs(&bus)? {
             component(&child)?;
             let path = format!("{bus}/{child}");
-            if !t.enabled(&path)? {
+            if t.rejected_status(&path)?.is_some() {
                 continue;
             }
             if t.prop(&format!("{path}/compatible"))?.as_deref() != Some(b"brcm,bcm2711-emmc2\0") {
@@ -242,15 +266,28 @@ pub(super) fn discover(t: &impl Tree) -> Result<DeviceNode> {
             if host.is_some() {
                 return Err("multiple enabled EMMC2 hosts");
             }
-            let window = translate(&ranges, &t.required(&format!("{path}/reg"))?)
-                .inspect_err(|_| say!("warden: check /hw{}/ranges and /hw{}/reg", bus, path))?;
+            // Check the physical slot while both input properties are
+            // still available. Never re-open a path for diagnostics.
+            let reg = t.required(&format!("{path}/reg"))?;
+            let window = translate(&ranges, &reg)
+                .and_then(|window| {
+                    if expected_base.is_some_and(|base| base != window.0) {
+                        return Err("wrong CM4 slot");
+                    }
+                    Ok(window)
+                })
+                .inspect_err(|_| {
+                    mismatch(&format!("{bus}/ranges"), &ranges);
+                    mismatch(&format!("{path}/reg"), &reg);
+                })?;
             host = Some((path, window));
         }
     }
     let (path, window) = host.ok_or("no enabled EMMC2 host")?;
     // Compare the alias as bytes. Never use an alias as a path to open.
-    if t.required("/aliases/mmc0")? != format!("{path}\0").as_bytes() {
-        say!("warden: /hw/aliases/mmc0 does not name {}", path);
+    let alias = t.required("/aliases/mmc0")?;
+    if alias != format!("{path}\0").as_bytes() {
+        mismatch("/aliases/mmc0", &alias);
         return Err("mmc0 does not identify this controller");
     }
     Ok(DeviceNode::from_compatible(
@@ -281,7 +318,7 @@ pub fn plan(t: &impl Tree, qemu_hz: Option<u32>) -> Result<Option<Plan>> {
     if t.required("/chosen/thylacine,qemu-card")? != b"" {
         return Err("invalid QEMU card fixture marker");
     }
-    let node = discover(t)?;
+    let node = discover(t, None)?;
     let driver = Manifest::parse(MANIFEST).map_err(|_| "bad cardfs manifest")?;
     let grant = resolve(&driver, &node, 0).map_err(|_| "cannot resolve cardfs grant")?;
     Ok(Some(Plan {

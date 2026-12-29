@@ -753,6 +753,77 @@ fn bad_providers_identify_the_property_before_launch() {
 }
 
 #[test]
+fn query_reports_late_soc_rows_with_a_bound() {
+    let mut t = ram();
+    let path = "/soc/ranges";
+    let mut rows = t.props[path].clone();
+    assert_eq!(rows.len(), 48);
+    // A zero length invalidates the third row. Keep the two good rows.
+    rows[44..].fill(0);
+    for size in [48, 64, 4096] {
+        rows.resize(size, 0x1b);
+        t.props.insert(path.into(), rows.clone());
+        let (rc, r) = start(&t, "board-ask", 0, 3, false);
+        assert!(rc == 1 && r.launches.is_empty());
+        let prefix = &rows[..size.min(64)];
+        let line = format!("/hw{path} has {size} bytes, starts {prefix:02x?}");
+        assert!(event(|l| l.messages.contains(&line)));
+    }
+}
+
+#[test]
+fn refusals_show_the_bytes_used() {
+    let t = ram();
+    for field in [
+        "/compatible".into(),
+        "/status".into(),
+        "/#address-cells".into(),
+        "/#size-cells".into(),
+        "/soc/ranges".into(),
+        "/soc/status".into(),
+        format!("{BUS}/compatible"),
+        format!("{BUS}/ranges"),
+        format!("{BUS}/#address-cells"),
+        format!("{BUS}/#size-cells"),
+        format!("{NODE}/reg"),
+        "/aliases/mmc0".into(),
+    ] {
+        let mut bad = t.clone();
+        bad.props
+            .insert(field.clone(), vec![0x1b, 0x0a, 0x00, 0xff]);
+        let (rc, r) = start(&bad, "board-bad", 16, 6, false);
+        assert!(rc == 1 && r.launches.is_empty(), "{field}");
+        let line = format!("/hw{field} has 4 bytes, starts [1b, 0a, 00, ff]");
+        assert!(event(|l| l.messages.contains(&line)), "{field}");
+    }
+    // Both translations are structurally valid but name the wrong page.
+    for (field, bytes, also) in [
+        (
+            "/soc/ranges".into(),
+            cells(&[0x7e000000, 0, 0xff000000, 0x10000]),
+            None,
+        ),
+        (
+            format!("{BUS}/ranges"),
+            cells(&[0, 0x7e000000, 0, 0xfdccb000, 0x1800000]),
+            Some(format!("{NODE}/reg")),
+        ),
+    ] {
+        let mut bad = t.clone();
+        bad.props.insert(field.clone(), bytes.clone());
+        let (rc, r) = start(&bad, "board-bad", 16, 6, false);
+        assert!(rc == 1 && r.launches.is_empty());
+        let line = format!("/hw{field} has {} bytes, starts {bytes:02x?}", bytes.len());
+        assert!(event(|l| l.messages.contains(&line)), "{field}");
+        if let Some(path) = also {
+            assert!(event(|l| l
+                .messages
+                .contains(&format!("/hw{path} has 12 bytes"))));
+        }
+    }
+}
+
+#[test]
 fn only_the_verified_slot() {
     let t = ram();
     for (field, values) in [

@@ -62,12 +62,21 @@ updated: 2026-12-29
 The firmware query and all three read profiles use `tools/board_ramfs.py`
 for isolated Cargo builds, ELF checks and checked publication to a new
 name. The front ends separately fix the programs and expected members.
+Save the reported Rust and Cargo versions for the fresh comparison on
+the day of a trial. The private builds enable the ordered-counter feature
+of [[sub-libthyla-rs]]. In each linked board-owner and cardfs, require
+a CNTVCT_EL0 read and an adjacent preceding ISB for every such read.
+Inspect aligned words in allocated executable ELF sections, resetting at
+each section boundary. The executable segment includes data. A byte
+search across the segment would mistake that data for instructions.
+The check assumes trusted compiler output and checks no control flow.
 `tools/board-read-ramfs.py` requires one profile. All use
 [[sub-board-owner]]'s board-read as joey, a private [[sub-warden]]
 example, cardfs, power-key and the matching salt and sizes in a
-read-only board-read.card. Require the no-retries message body in
-cardfs itself for all three profiles, so an older server cannot silently
-omit evidence of marginal reads. Check the actual final line at runtime.
+read-only board-read.card. Require both the no-retries and NOT CLEAN
+messages in cardfs itself for all three profiles. Older reports with
+only the first message missed fallback and recovery. Verify the source revision and
+check the full report at runtime even when every byte matched.
 Only `--cm4` includes the physical owner.
 `--qemu` omits it. `--qemu-owner` builds the simulated owner's example
 separately and requires QEMU warnings in both example binaries. Reject

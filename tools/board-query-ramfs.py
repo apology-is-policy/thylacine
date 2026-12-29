@@ -16,7 +16,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mkcpio  # noqa: E402
-from board_ramfs import ROOT, build as build_programs, check, executable, publish_new  # noqa: E402
+from board_ramfs import ROOT, build as build_programs, check, check_counter, executable, publish_new  # noqa: E402
 
 # The names on the right are Cargo artifacts in this invocation's fresh
 # target directory. In particular, never glob a directory, stage an
@@ -48,6 +48,8 @@ def read_program(path, name):
         raise ValueError(f"wrong program for {name}")
     if name == "bin/warden" and any(m in data for m in (b"record=3", b"read-only", b"/srv/card")):
         raise ValueError("card-capable Warden in the query image")
+    if name == "bin/board-owner":
+        check_counter(data, name)
     return data
 
 
