@@ -26,6 +26,7 @@ use libthyla_rs::{poll::AsFd, virtio_rmb, TPciIrqEvent, T_PROT_READ, T_PROT_WRIT
 
 use super::gpu::{dsb_sy, prewarm, PAGE_SIZE};
 use crate::eventq::{self, DEPTH_MAX};
+use crate::keymap::{EV_LED, LED_CAPSL, LED_NUML};
 
 /// The VirtIO device id for an input device (VIRTIO 1.2 section 5.8).
 pub const VIRTIO_DEVICE_ID_INPUT: u32 = 18;
@@ -46,6 +47,7 @@ const CCFG_DEVICE_STATUS: u64 = 0x14;
 const CCFG_QUEUE_SELECT: u64 = 0x16;
 const CCFG_QUEUE_SIZE: u64 = 0x18;
 const CCFG_QUEUE_ENABLE: u64 = 0x1C;
+const CCFG_QUEUE_NOTIFY_OFF: u64 = 0x1E;
 const CCFG_QUEUE_DESC: u64 = 0x20;
 const CCFG_QUEUE_DRIVER: u64 = 0x28;
 const CCFG_QUEUE_DEVICE: u64 = 0x30;
@@ -53,6 +55,7 @@ const CCFG_MIN_LEN: u32 = 0x38;
 
 // virtio-input specifics (VIRTIO 1.2 section 5.8).
 const INPUT_QUEUE_EVENT: u16 = 0;
+const INPUT_QUEUE_STATUS: u16 = 1;
 const VIRTIO_INPUT_EVENT_LEN: u32 = 8;
 
 // Event types (linux/input-event-codes.h, mirrored by VIRTIO 5.8.6.2).
@@ -88,13 +91,21 @@ const INPUT_CFG_SUBSEL_OFF: u64 = 1;
 const INPUT_CFG_SIZE_OFF: u64 = 2;
 const INPUT_CFG_PAYLOAD_OFF: u64 = 8;
 
-// Eventq DMA layout: one page, sized for the deepest ring.
+// Eventq DMA layout: one page, sized for the deepest ring, with the statusq behind it.
 pub const INPUT_DMA_SIZE: usize = PAGE_SIZE as usize;
 
 const DESC_OFF: u64 = 0x000;
 const AVAIL_OFF: u64 = 0x400;
 const USED_OFF: u64 = 0x500;
 const EVENT_POOL_OFF: u64 = 0x800;
+
+/// The statusq has one descriptor in use: a lamp is told of its next state once the
+/// device has read the last.
+const LAMP_DEPTH: u16 = 2;
+const LAMP_DESC_OFF: u64 = 0xA00;
+const LAMP_AVAIL_OFF: u64 = 0xA40;
+const LAMP_USED_OFF: u64 = 0xA80;
+const LAMP_EVENT_OFF: u64 = 0xAC0;
 
 const VIRTQ_DESC_F_WRITE: u16 = 2;
 const VIRTQ_AVAIL_F_NO_INTERRUPT: u16 = 1;
@@ -105,7 +116,13 @@ const _: () = {
     assert!(AVAIL_OFF + 6 + depth * 2 <= USED_OFF);
     assert!(USED_OFF & 3 == 0);
     assert!(USED_OFF + 6 + depth * 8 <= EVENT_POOL_OFF);
-    assert!(EVENT_POOL_OFF + depth * (VIRTIO_INPUT_EVENT_LEN as u64) <= INPUT_DMA_SIZE as u64);
+    assert!(EVENT_POOL_OFF + depth * (VIRTIO_INPUT_EVENT_LEN as u64) <= LAMP_DESC_OFF);
+    let depth = LAMP_DEPTH as u64;
+    assert!(LAMP_DESC_OFF + depth * 16 <= LAMP_AVAIL_OFF);
+    assert!(LAMP_AVAIL_OFF + 6 + depth * 2 <= LAMP_USED_OFF);
+    assert!(LAMP_USED_OFF & 3 == 0);
+    assert!(LAMP_USED_OFF + 6 + depth * 8 <= LAMP_EVENT_OFF);
+    assert!(LAMP_EVENT_OFF + VIRTIO_INPUT_EVENT_LEN as u64 <= INPUT_DMA_SIZE as u64);
 };
 
 /// A raw virtio_input_event record.
@@ -185,7 +202,69 @@ fn populate_eventq(dma_va: u64, dma_pa: u64, depth: u16) {
     dsb_sy();
 }
 
-/// A claimed virtio-input function: PCI transport, interrupt endpoint and eventq.
+/// A keyboard's lamps, told over the statusq.
+struct Lamp {
+    notify_va: u64,
+    /// The avail index: how many states the device was given.
+    told: u16,
+    /// Caps Lock's as it was told last. None: the lamp is as the last driver left it.
+    lit: Option<bool>,
+    /// Num Lock's is lit.
+    num: bool,
+}
+
+impl Lamp {
+    /// Set the statusq up, between FEATURES_OK and DRIVER_OK, for a device that has lamps.
+    /// None also when it offers no such queue: a keyboard types without its lamp.
+    fn set_up(pci: &PciDev, common: u64, dma_va: u64, dma_pa: u64) -> Option<Lamp> {
+        if ev_bits_size(pci, EV_LED as u8) == 0 {
+            return None;
+        }
+        let (notify_base, notify_len) = pci.region(PciRegion::Notify)?;
+        // SAFETY: the common configuration region this device answered with, and the rings'
+        // own part of the page that `probe` made.
+        unsafe {
+            w16(common + CCFG_QUEUE_SELECT, INPUT_QUEUE_STATUS);
+            let off = u64::from(r16(common + CCFG_QUEUE_NOTIFY_OFF)) * u64::from(pci.notify_off_multiplier());
+            if r16(common + CCFG_QUEUE_SIZE) < LAMP_DEPTH || off + 2 > u64::from(notify_len) {
+                return None;
+            }
+            w64(dma_va + LAMP_DESC_OFF, dma_pa + LAMP_EVENT_OFF);
+            w32(dma_va + LAMP_DESC_OFF + 8, VIRTIO_INPUT_EVENT_LEN);
+            w32(dma_va + LAMP_DESC_OFF + 12, 0); // the device reads it, and no other follows
+            w16(dma_va + LAMP_AVAIL_OFF, VIRTQ_AVAIL_F_NO_INTERRUPT);
+            for slot in 0..u64::from(LAMP_DEPTH) {
+                w16(dma_va + LAMP_AVAIL_OFF + 4 + slot * 2, 0);
+            }
+            dsb_sy();
+            w16(common + CCFG_QUEUE_SIZE, LAMP_DEPTH);
+            w64(common + CCFG_QUEUE_DESC, dma_pa + LAMP_DESC_OFF);
+            w64(common + CCFG_QUEUE_DRIVER, dma_pa + LAMP_AVAIL_OFF);
+            w64(common + CCFG_QUEUE_DEVICE, dma_pa + LAMP_USED_OFF);
+            w16(common + CCFG_QUEUE_ENABLE, 1);
+            Some(Lamp { notify_va: notify_base + off, told: 0, lit: None, num: false })
+        }
+    }
+}
+
+/// One EV_BITS config query: the payload byte count the device answers for event type
+/// `ev` (0 = the type is unsupported). The select/subsel registers are plain device-config
+/// bytes, written only once the features are agreed.
+fn ev_bits_size(pci: &PciDev, ev: u8) -> u8 {
+    let Some((cfg, len)) = pci.region(PciRegion::Device) else { return 0 };
+    if (len as u64) < INPUT_CFG_PAYLOAD_OFF {
+        return 0;
+    }
+    unsafe {
+        w8(cfg + INPUT_CFG_SELECT_OFF, INPUT_CFG_EV_BITS);
+        w8(cfg + INPUT_CFG_SUBSEL_OFF, ev);
+        dsb_sy();
+        r8(cfg + INPUT_CFG_SIZE_OFF)
+    }
+}
+
+/// A claimed virtio-input function: PCI transport, interrupt endpoint, eventq, and the
+/// statusq of one with lamps.
 /// G-7c generalizes the G-3 keyboard-only claim: the SAME bring-up serves
 /// the keyboard AND the tablet (both are virtio-input id 18, reached as
 /// enumeration instances nth 0/1); the ROLE is classified afterward via
@@ -198,14 +277,13 @@ pub struct InputDev {
     isr_va: u64,
     /// None once it has failed (`deafen`).
     irq: Option<PciIrq>,
+    lamp: Option<Lamp>,
     pci: PciDev,
     _dma: Dma,
 }
 
 impl InputDev {
-    /// Claim + bring up the nth virtio-input PCI function (eventq only;
-    /// the statusq -- LED writeback -- is deliberately unconfigured at
-    /// stage 0).
+    /// Claim + bring up the nth virtio-input PCI function.
     pub fn probe(nth: u32, bar_window_va: u64, dma_va: u64) -> Result<InputDev, Error> {
         let pci = unsafe { PciDev::claim_nth(VIRTIO_DEVICE_ID_INPUT, nth, bar_window_va) }
             .map_err(|e| {
@@ -247,6 +325,7 @@ impl InputDev {
         prewarm(dma.base_va() as u64, INPUT_DMA_SIZE);
         let dma_pa = dma.paddr();
         let depth;
+        let lamp;
 
         unsafe {
             w8(common + CCFG_DEVICE_STATUS, STATUS_ACKNOWLEDGE);
@@ -280,7 +359,6 @@ impl InputDev {
                 return Err(Error::Hardware);
             }
 
-            // eventq (queue 0) only.
             w16(common + CCFG_QUEUE_SELECT, INPUT_QUEUE_EVENT);
             let offered = r16(common + CCFG_QUEUE_SIZE);
             depth = match eventq::depth(offered) {
@@ -300,6 +378,7 @@ impl InputDev {
 
             populate_eventq(dma_va, dma_pa, depth);
             w16(common + CCFG_QUEUE_ENABLE, 1);
+            lamp = Lamp::set_up(&pci, common, dma_va, dma_pa);
 
             w8(
                 common + CCFG_DEVICE_STATUS,
@@ -329,6 +408,7 @@ impl InputDev {
             avail_idx: depth,
             isr_va,
             irq: Some(irq),
+            lamp,
             pci,
             _dma: dma,
         })
@@ -379,36 +459,49 @@ impl InputDev {
         }
     }
 
-    /// One EV_BITS config query: the payload byte count the device
-    /// answers for event type `ev` (0 = the type is unsupported). The
-    /// select/subsel registers are plain device-config bytes; virtio-pci
-    /// device config is safe to poke post-DRIVER_OK (5.8.5.2).
-    fn ev_bits_size(&self, ev: u8) -> u8 {
-        let (cfg, len) = match self.pci.region(PciRegion::Device) {
-            Some(r) => r,
-            None => return 0,
+    /// Light the Caps Lock lamp or put it out, if there is one and it is not so already, and
+    /// Num Lock's once that has been told: whoever sees Num Lock's lit can go by the other.
+    /// `false`: more is to be told, and the device has to read what it has first.
+    pub fn lamp(&mut self, on: bool) -> bool {
+        let Some(lamp) = self.lamp.as_mut() else { return true };
+        let (led, lit) = match lamp.lit {
+            Some(was) if was == on && lamp.num => return true,
+            Some(was) if was == on => (LED_NUML, true),
+            _ => (LED_CAPSL, on),
         };
-        if (len as u64) < INPUT_CFG_PAYLOAD_OFF {
-            return 0;
-        }
+        // SAFETY: the statusq's part of this device's own mapped page, and its doorbell.
         unsafe {
-            w8(cfg + INPUT_CFG_SELECT_OFF, INPUT_CFG_EV_BITS);
-            w8(cfg + INPUT_CFG_SUBSEL_OFF, ev);
+            if r16(self.dma_va + LAMP_USED_OFF + 2) != lamp.told {
+                return false;
+            }
+            virtio_rmb();
+            w16(self.dma_va + LAMP_EVENT_OFF, EV_LED);
+            w16(self.dma_va + LAMP_EVENT_OFF + 2, led);
+            w32(self.dma_va + LAMP_EVENT_OFF + 4, lit.into());
             dsb_sy();
-            r8(cfg + INPUT_CFG_SIZE_OFF)
+            lamp.told = lamp.told.wrapping_add(1);
+            w16(self.dma_va + LAMP_AVAIL_OFF + 2, lamp.told);
+            dsb_sy();
+            w16(lamp.notify_va, INPUT_QUEUE_STATUS);
         }
+        if led == LED_NUML {
+            lamp.num = true;
+        } else {
+            lamp.lit = Some(on);
+        }
+        lamp.num
     }
 
     /// G-7c role classifier: a device supporting EV_ABS is the tablet.
     pub fn supports_abs(&self) -> bool {
-        self.ev_bits_size(EV_ABS as u8) != 0
+        ev_bits_size(&self.pci, EV_ABS as u8) != 0
     }
 
     /// Relative-mouse classifier: EV_REL WITHOUT EV_ABS is the mouse.
     /// The ABS check must run first -- the tablet also reports EV_REL
     /// (its wheel), so REL alone does not discriminate.
     pub fn supports_rel(&self) -> bool {
-        self.ev_bits_size(EV_REL as u8) != 0
+        ev_bits_size(&self.pci, EV_REL as u8) != 0
     }
 
     /// The inclusive max of absolute axis `axis` (ABS_INFO), or the QEMU

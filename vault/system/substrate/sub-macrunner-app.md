@@ -10,6 +10,7 @@ code:
   - macrunner/app/src/folders.rs
   - macrunner/app/src/surfaces.rs
   - macrunner/app/src/keymap.rs
+  - macrunner/app/src/caps.rs
   - macrunner/app/src/script.rs
   - macrunner/app/test/hour.py
   - macrunner/app/test/headless.sh
@@ -22,7 +23,7 @@ hazards: []
 abis: []
 design: ["docs/MAC-RUNNER.md"]
 created: 2026-11-11
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -131,7 +132,20 @@ between. It starts its own QEMU, hidden in the app's bundle
   exchanged, because macOS reports them with each other's codes there. A key
   comes up as the place it went down as, whatever keyboard was typed on in
   between. Modifiers come from `flagsChanged`, each by its own left or right
-  bit when the event has one; Caps Lock is a press and a release per toggle.
+  bit when the event has one.
+- **Caps Lock** is kept as the Mac's (`caps.rs`). Each key event says whether the
+  Mac's lock is on, and the guest lights the keyboard's lamp by its own, which
+  QEMU has as `Modifiers` of `org.qemu.Display1.Keyboard`; the connection's proxy
+  keeps that up to date. Where the two differ the app presses the key before the
+  event's own. For two seconds after a press the lamp may be late, and the state
+  the press leads to counts; after that the lamp does, so a press that a starting
+  guest did not read is made again. It is then given four seconds, and up to 32,
+  so that a guest which is only late is not pressed back and forth. Num Lock's
+  lamp says that the guest sets its lamps at all, which a system from before
+  2026-12-29 does not: there the presses are counted, one for each turn of the
+  Mac's lock. The lamp is part of a saved machine by our
+  QEMU's patch 0031. Without it a guest that was saved with its lock on would
+  have it turned the wrong way round.
 - **The pointer** is absolute: the scanout pixel under the Mac's pointer. It
   goes to the guest through the monitor (`input-send-event`) and not through
   the display connection, as the value a tablet's axis has for that pixel on a
@@ -1071,9 +1085,8 @@ every step of a drag is a mode the guest sets at every step.
   loop, so that a drag is told only where it ends is read, not run), full
   screen (how many sizes the transition goes through, and whether any stands
   a quarter of a second, is not known), and a move to a screen with other
-  pixels to a point; Caps Lock (one event a toggle, sent as a press and a
-  release); Sticky Keys and a remapped Caps Lock, whose events have not been
-  looked at; how long the size must stand and which run-loop mode its timer
+  pixels to a point; Sticky Keys and a remapped Caps Lock, whose events have not
+  been looked at; how long the size must stand and which run-loop mode its timer
   is in (the size leg passes with any wait under some three quarters of a
   second, none included); that the size is told before any input (no leg has
   both); a console whose device takes no size; the half second the releases

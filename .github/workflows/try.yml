@@ -1,0 +1,37 @@
+# THROWAWAY: not to land. Control-F2 many times, in front of the Mac app and in front of TextEdit.
+name: aux-app
+on:
+  push:
+    branches: ['try/aux-app**']
+permissions:
+  contents: read
+env:
+  RUSTUP_TOOLCHAIN: 1.97.1
+  CARGO_INCREMENTAL: 0
+  HOMEBREW_NO_AUTO_UPDATE: 1
+jobs:
+  mac:
+    name: ${{ matrix.g.name }}
+    runs-on: ${{ matrix.g.on }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        g:
+          - {name: f2-26a, on: macos-26}
+          - {name: f2-26b, on: macos-26}
+          - {name: f2-26c, on: macos-26}
+          - {name: f2-15a, on: macos-15}
+    steps:
+      - uses: actions/checkout@v4
+      - name: tools
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal -t aarch64-unknown-none > "$RUNNER_TEMP/rust" 2>&1 || { tail -n 5 "$RUNNER_TEMP/rust"; exit 1; }
+          rustc --version; sw_vers -productVersion; xcrun --show-sdk-version; uname -m
+          python3 -B tools/patch-crates.py
+          brew install qemu > "$RUNNER_TEMP/brew" 2>&1 || { tail -n 20 "$RUNNER_TEMP/brew"; exit 1; }
+          qemu-system-aarch64 --version | head -n 1; qemu-system-aarch64 -display help
+      - name: the menu bar by Control-F2
+        run: |
+          (cd macrunner/app; cargo build --release --locked 2>&1 | tail -n 2)
+          bash tools/f2loop.sh 14
