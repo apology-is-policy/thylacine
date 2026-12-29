@@ -15,7 +15,7 @@ locks: []
 abis: []
 design: ["docs/IDENTITY-DESIGN.md section 9.9", "docs/CORVUS-DESIGN.md"]
 created: 2026-08-02
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Route to the console renderer's place channel
 
@@ -187,7 +187,11 @@ At login, in order:
 5. make `/mnt/mac` and start the session's program through newns (above).
 6. … session …
 7. `evict-dek` — zero and remove. Conn-destroy auto-evicts too; explicit
-   eviction zeroes promptly.
+   eviction zeroes promptly. login says what the server answered: `dek
+   evicted`, or `dek NOT evicted` behind the tail of the server's events. The
+   key is then still in memory, and the server tries again as the `/ctl`
+   connection closes and with every later lease operation. No scenario may
+   see the second line (`lc_never`, tools/interactive/lib.exp).
 
 Each `/ctl` verb is **one Twrite of an exact-length payload**. A partial
 write is a partial payload and therefore EINVAL — a short write is a hard
