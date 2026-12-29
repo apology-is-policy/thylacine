@@ -96,6 +96,18 @@ A program that saves a file with a request to the disk, as the editor Nora does,
 
 Shut the machine down before you remove its power where you can. A shutdown saves everything and reports it.
 
+### When both disks are unavailable
+
+On a board that has the system and the users' files on one SD card, a single program serves both disks. If that program ends, or the card is removed, the system can reach neither disk until the next start. The console then shows:
+
+```
+Both disks are unavailable until restart. Unsaved changes may be lost.
+```
+
+On a graphical display the same sentence stands in a dark red strip at the top of the screen, in the session and on the screen of secure attention. The strip stays until the machine is started again.
+
+Files on the card can no longer be opened or saved, and a shutdown has no disk to save to. Remove the power, check that the card is seated, and start the machine again. The card then holds each file as it does after a cut of the power.
+
 ### On a machine without a power button
 
 On some boards the system cannot read the power button. There, `fshalt` is the only way to begin a shutdown, and the steps and lines are the same.

@@ -21,6 +21,8 @@ code:
   - usr/lictor/src/backend/mod.rs
   - usr/lictor/src/backend/screen.rs
   - usr/lictor/src/backend/seat.rs
+  - tools/test-lictor-card.py
+  - tools/host-tests/lictor-card.rs
   - usr/lictor/src/backend/server.rs
   - usr/lictor/src/endpoint.rs
   - usr/lictor/src/fence.rs
@@ -34,6 +36,7 @@ code:
   - usr/lictor/src/main.rs
   - usr/lictor/src/model.rs
   - usr/lictor/src/news.rs
+  - usr/lictor/src/notice.rs
   - usr/lictor/src/objects.rs
   - usr/lictor/src/proxy/gpu.rs
   - usr/lictor/src/proxy/hostmem.rs
@@ -74,7 +77,7 @@ validated-by: [prose]
 locks: []
 hazards: [haz-driver-panic-dos]
 abis: [abi-trusted-seat, abi-native-nonblock]
-design: ["docs/GRAPHICAL-SAK-OWNERSHIP.md", "docs/GRAPHICAL-SAK-PORTABILITY.md", "docs/HALCYON-TRUSTED-EPISODE.md", "docs/COMPOSITOR-SUPERVISION.md"]
+design: ["docs/BOARD-CARD-LOSS.md", "docs/GRAPHICAL-SAK-OWNERSHIP.md", "docs/GRAPHICAL-SAK-PORTABILITY.md", "docs/HALCYON-TRUSTED-EPISODE.md", "docs/COMPOSITOR-SUPERVISION.md"]
 created: 2026-09-18
 updated: 2026-12-29
 ---
@@ -1152,12 +1155,46 @@ the retirement shots, `tools/warp-host.sh composed-stall` (the GL host) for
 the first three stall shots, and `tools/interactive/ls-display-stall.exp` for
 the display's.
 
-### News (operator vote 147, 2026-11-18)
+### Private card reader and trusted strip (votes 48–50, 2026-12-29)
+
+On the test branch [[sub-warden]] passes Lictor a dedicated reader on
+the initial launch and on restart. Validate the argument order and FIFO
+before device discovery. Only hang-up alone followed by a zero-byte
+result on a one-byte read means loss. Retire the poll slot after the
+first event, including a fault. Never consume a byte on readable HUP.
+The console helper and a later Lictor can still see the same evidence.
+
+The screen remembers loss across resizes and seat changes. A private
+frame gets the fixed words from card-notice in layout rows 48 through
+67, with a slice limiting all raster writes. When the current prompt
+was already visible, only phase 2 may repaint it from the acknowledged
+private model and mask count. This sends no VISIBLE acknowledgement.
+A new semantic frame follows its original path and includes the strip.
+The GPU stall guard preserves the debt until a successful paint.
+A refusal without a stall fails the current generation. The host
+test in `tools/test-lictor-card.py` runs the exclusive arm and screen
+paint with scripted transfer and flush results, raster markers and a
+record of episode calls. It checks deferral, retry, failure and a
+superseding prompt. It does not measure real device progress.
+Neither the broker's clients nor text from the pipe can supply pixels.
+With test-mode alone, a single boot word and no actual card reader can
+arm a local empty pipe for the display guest. Close its writer once
+after 1 to 300 seconds from READY. The ordinary poll, confirmation and
+retirement logic applies. Suppress the test diagnostic as usual in
+phase 2 to avoid blocking on the console. Both builds linked on ARM64.
+Only the test binary contained the marker and the boot word. The 216
+host library tests include the reader and trusted strip. The guest
+on c1c3b6564 showed an injected loss on an open prompt at 200 per
+cent. The four exclusive repaint tests caught eight planted faults
+on the host. A real storage loss with a blocked console and a stalled
+upload, and interrupted-read recovery, still need guest evidence.
+
+### News (operator votes 147 and 50)
 
 The compositor asks the broker only when an answer has changed. `news` (path 3,
 read-only) answers a Tread whose offset is an interest mask -- SEAT 1, INPUT 2,
-GPU 4; zero or any other bit is refused, as is a count under 4 -- once a class in
-it has news, with a u32 LE of the classes; until then the read parks. One read
+GPU 4 and CARD 8. Zero, an unknown bit or a count under 4 is refused. When a class in
+it has news, return a u32 LE of the classes. Until then the read parks. One read
 parks per connection; Tflush of its tag and Tclunk of its fid drop it.
 `Conn::notify` answers at the end of every serve pass, after that pass's requests,
 from `news::Facts`: the seat pair, the engine's state and stall count, the
@@ -1177,7 +1214,7 @@ where they execute: InputDrain in its arm, TakeCompletions and TakeVindications
 when `Device::execute` returns Ok. No queue is news while the seat is not normal,
 only one in a normal seat being reported (`reportable`): the fence takes are parked
 then, and a fence retired mid-episode would say when; the input takes are admitted,
-but the seat queues nothing while the phase is not 0. It is news after. Every bit is a function of state an admitted request
+but the seat queues nothing while the phase is not 0. It is news after. Each of the original three bits is a function of state an admitted request
 already answers at the same point, so news tells the compositor nothing a
 request could not, and nothing about input pressed at a trusted screen, which the
 seat removes from the queue within the pass (I-27). Counting arrivals instead
@@ -1187,9 +1224,14 @@ The client half is `proxy::news::Watch`: a connection of its own, a raw thread
 parked in `t_pread(news, interest)` that ORs the classes into an atomic and writes
 one byte to a nonblocking pipe; the consumer polls the pipe and `take()` empties
 it before swapping the bits, so a byte left always stands for bits a later take
-finds. Every class is pending at start, so the first take reads every answer
-once. EINTR makes every class pending again (the answer may be lost with the
-read); any other failure sets `failed()` with every class, and the thread ends.
+finds. Only queryable classes are pending at start and on read failure.
+CARD is the one irreversible fact common to everyone. No input can cause
+it or be read from it. Only a complete reply can set it, once per interested
+connection, in phase zero. A late subscription still gets it. The watcher
+publishes a sticky flag before waking the consumer. EINTR might consume
+the one reply before receipt, so the sole thread closes and renews the
+connection if interested and still uninformed. A failed renewal or other
+read failure sets `failed()` and ends the thread.
 A pollable (QTPOLL) file was not used: the poll core samples a remote file with
 a synchronous round trip on every pass of every poll, which would cost the
 compositor one per serve pass. `rpc_client` reads a reply that fits one read in
@@ -1525,7 +1567,8 @@ HTML's sample request. Numeric UID and eligibility level remain visible.
 glyphs in each of eight fixed faces, baked once for each scale the screen is
 drawn at: 328151 bytes at one, 1310276 at two. No TTF parsing, theme read,
 user atlas or GPU text renderer enters the trusted path. The host example
-`render-preview` uses the same rasterizer but is not an authorization channel.
+`render-preview` uses the same rasterizer. `card-1280x720` draws a fixture
+with the warning and a pending prompt. It grants no authority.
 Normal OS builds require no Python font tooling.
 
 Layout measures the actual baked glyph advances before painting. It chooses a
