@@ -122,14 +122,20 @@ Tapestry accepts BindOwner when a surface of that process, not made by the
 session's own connection, is in the layout. It replaces that process's earlier
 registration, and refuses a controller generation that is not above every one it
 holds for the connection. An owner's Check is admitted when the stored scope is
-the same and the focused tile's surface belongs to the process. There is no
+the same, the focused tile's surface belongs to the process, and the process has
+had a key press or a click in a tile of its own since it got the focus (approved
+December 29; HALCYON-INTERACTION.md section 9 says what counts). Without one of the
+three the answer is EPERM. BindOwner does not ask for the press. There is no
 Unbind: a registration without a tile is retired by Tapestry, and one that a
 client gave up is inert (only Halcyon can name it) until it is replaced or its
 last tile closes. A process holds at most one.
 
-The bar shows the mode of a program in a terminal by its pane. Which tile shows
-the mode of a program with several of its own is HI-4's; until then the
-ReportMode of such a program is kept and shown nowhere.
+The bar shows the mode of a program in a terminal by its pane. For a program with
+tiles of its own Tapestry tells the session which tile has the focus and whose it
+is (FocusGained, HALCYON-INTERACTION-ORDERED.md; approved December 29), and the bar
+shows that program's ReportMode while the layout's focused tile is that one. The
+layout file does not name the program: whoever may read it would learn from it
+which programs use the clipboard.
 
 ## Error mapping
 

@@ -140,7 +140,9 @@ The appearance is approved; no native implementation or timing result is implied
 Mode updates carry controller generation, context epoch and sequence. Mode reports describe application behavior; they do not grant clipboard or seat
 authority. The broker
 keeps the latest update per live controller, rejects stale updates, and derives
-the displayed record from authoritative keyboard focus. Pointer hover never
+the displayed record from authoritative keyboard focus. For a program with tiles of
+its own Tapestry says which of them has the focus (approved December 29), and the
+widget shows that program's mode while it does. Pointer hover never
 changes the mode widget. Focus switching preserves each controller's state.
 Death, unregistration and foreground handover invalidate old reports immediately;
 APP or the restored transcript state replaces them. Out-of-order IPC cannot
@@ -376,6 +378,30 @@ background process to read or replace its clipboard. Registering a controller
 requires the binding in section 3; GetClipboard and CommitCopy additionally
 require its current keyboard-focused context. BeginCopy can reserve staging
 only for a focused controller. Focus/context loss cancels unfinished writes.
+
+A program with a tile of its own needs one thing more: a real key press or click
+in one of its tiles since it got the focus (approved December 29). The focus alone
+does not show that somebody is there, for a program may ask for it, and a new
+window gets it. What counts:
+
+- a press of a key that reaches the program, or of a pointer button in one of its
+  tiles. The click that gives a tile the focus counts;
+- not a release, a repeat of a key that is held, the wheel or motion, and not a
+  chord of the compositor's or a press on a tile's header, for the program never
+  gets those;
+- from one tile of the program to another the press stays good. When the focus goes
+  to anything else it is over, and so it is with a trusted screen;
+- it is the program's and not the registration's: a program may first connect
+  because of the key it was just given.
+
+Tapestry keeps this, in the loop that hands out the keys, and refuses the focus
+check without it. The client sees the refusal of a program that has not the focus.
+Registering asks for no press. A program in a terminal does not need one either:
+its terminal got the focus from the person who started it there.
+
+This does not tell a key that was meant for the program from one that was not. A
+window that opens under the hands of somebody who is typing gets the next key, and
+with it the clipboard.
 
 Tapestry is the authority for focus and surface lifetime. A cached focus label
 inside halcyond is insufficient for admission. Add a renderer-authenticated

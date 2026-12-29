@@ -254,6 +254,8 @@ shows the mode that the program in the tile reports. Nora reports its own:
 stand to the left of the chip when the program says that its text cannot be
 changed. `APP` means that the program has the keyboard and reports no mode, as
 most programs do. `APP` does not mean that the application is in Insert mode.
+For a program that draws its own tiles, the chip shows that program's mode while
+one of them has the focus.
 The chip follows keyboard focus, rather than the pointer. It uses the same
 colour roles as Nora and includes a text label, so colour is not the only cue.
 
@@ -262,6 +264,18 @@ session's clipboard service. Where that service is off, as it is unless the
 system was built with it, the chip shows `APP` for Nora too. After a trusted
 screen the chip shows `APP` until the program next reports a mode. The chip adds
 no clipboard actions.
+
+### Let a program with its own window use the clipboard
+
+Press a key or click in the program's tile. A program that draws its own tile can
+read or replace the session clipboard only while its tile has the focus, and only
+after a key press or a click there since it got the focus. Until then its copy and
+paste commands are refused. Moving between two tiles of the same program keeps the
+access; when the focus goes to another program, or a trusted screen appears, the
+next key press or click gives it back.
+
+A window that opens while you are typing receives the keys you type from then on,
+and with them this access.
 
 ### Paste into a shell
 
