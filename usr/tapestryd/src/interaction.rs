@@ -295,7 +295,7 @@ impl Comp {
             .position(Option::is_none)
             .ok_or(p9::E_NOMEM)?;
         let next = self.next_ordered.checked_add(1).ok_or(p9::E_NOMEM)?;
-        let mut journal = Journal::new(self.next_ordered).ok_or(p9::E_INVAL)?;
+        let mut journal = Journal::new(self.next_ordered).ok_or(p9::E_NOMEM)?;
         for b in self
             .interactions
             .iter()
@@ -312,6 +312,8 @@ impl Comp {
         let Some(f) = self.ordered.iter_mut().flatten().find(|f| f.conn == conn) else {
             return Ok(());
         };
+        #[cfg(feature = "test-mode")]
+        let merged = f.journal.merged();
         if f.journal.push(event).is_err() {
             for b in self
                 .interactions
@@ -322,6 +324,13 @@ impl Comp {
                 b.context = None;
             }
             return Err(super::E_IO);
+        }
+        #[cfg(feature = "test-mode")]
+        if f.journal.merged() / 64 != merged / 64 {
+            say!(
+                "tapestryd: ordered stream: {} records merged",
+                f.journal.merged()
+            );
         }
         Ok(())
     }
