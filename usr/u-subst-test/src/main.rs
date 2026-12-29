@@ -195,7 +195,7 @@ pub extern "C" fn rs_main() -> i64 {
     //    returns, and $status is the inner exit.
     let mut script_env = Env::new();
     match eval_source(&mut script_env, "let q = $(seq)") {
-        Ok(StatementFlow::Return) => {}
+        Ok(StatementFlow::Failed) => {}
         Ok(_) => return fail("failed substitution did not propagate in script mode"),
         Err(_) => return fail("script-mode substitution eval errored"),
     }

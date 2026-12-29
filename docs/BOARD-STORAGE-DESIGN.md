@@ -292,13 +292,14 @@ there. What programs still hold is lost, an unsaved text among it.
 ever writes to. Whatever ends the Warden closes it, and a thread of the server's that does nothing else then ends the server, without a sentence: the console can make who writes to it wait. The pipe is asked for before the first
 register is touched, and without one there is no start; `/dev/null` is none. The owner has had the same rule from the beginning. A Warden that lives and hangs is not covered: nobody asks the owner then.
 
-**Before the first pool on the unit** (1, 2 and the pipe: the owner's and the server's halves are built, the Warden's come with them or none lands; 4 is built; 3 is not):
+**Before the first pool on the unit.** The four points below and the pipe are built. The Warden joins an owner with a card that may be written in `usr/warden/examples/qemu-owner-card` alone, for the emulated board. No entry that is
+installed, no boot flag and no board's profile selects it, and that stays so until all of it has been seen together ("How it is seen").
 
 1. *Silence is made rare.* The owner gives the firmware three seconds for an answer in place of one. Linux had one second as well, and a patch of May 2025 raises it to three, because the firmware took longer over a
    question about the display. The Warden waits eight for its `SAME`, since a question may be under way when it asks. The owner leaves a second between an answer and its next question, so a firmware that is busy is not pressed, and the look that
    only asks ends by the clock, a minute after its first answer, for the Warden ends it after 75 s.
 2. *Silence is measured.* The longest answer so far, from a tenth of a second on, is named on the console each time that it grows. A thread of the owner's that vouches for nothing says it: while the word stands, the one that gives it writes to no console, for an open
-   trusted panel would hold it there past the Warden's eight seconds. The image that only asks says the longest of its sixty already.
+   trusted panel would hold it there past the Warden's eight seconds, once the 8 KiB are full that the kernel keeps of the log. The image that only asks says the longest of its sixty already.
 3. *The sentence is seen.* What the Warden says of a lost card goes to the log, and with a session on the screen the log goes to the serial line alone (DISPLAY-MODES 3.5). So this one sentence gets a way
    of its own to the person: fixed words, sent once, after the server is stopped, and never waited for. No exception for the Warden's log as a whole, and none of the shutdown keeper's rights. The death of the
    Warden itself is a case of its own, since it cannot report that.
@@ -306,9 +307,27 @@ register is touched, and without one there is no start; `/dev/null` is none. The
    stratumd is the only one that writes, and ends at a shutdown, so the server says the same line when the pool's file is closed: `the pool's file is closed: no request had to be repeated, …`, or `NOT CLEAN` with what was counted. The line has
    a place of its own, however much was told before, and whoever carries the shutdown through leaves it a twentieth of a second before the power goes. Nobody waits for it: one that is missing says nothing, as ever.
 
-**How it is seen.** In a guest, with the made-up owner over a card that may be written: `high-after`, `silent-after`, `stuck-after` and a Warden that is killed, each while a program writes. And `late-after` with a trusted panel open for longer than the Warden waits: nothing may be stopped then. The server is gone within its
-bound (the image that only reads says so of the server and of the owner, by looking at the processes, and before it lets go of the server itself, for that would end it too), the machine says so, and the next start has every line that was written more than ten seconds before, on a pool that mounts and checks clean. The sentence is looked for with a session on the screen, and with the
-secure attention screen open. On the unit the same, with the card that may be lost.
+**How it is seen.** In a guest: QEMU's Raspberry Pi 4 with the whole system on its card, over a card that is written to, `usr/warden/examples/qemu-owner-card` as the Warden and `usr/board-owner/examples/qemu-owner` as the owner.
+`tools/board-owner-boots.py` makes one start of it, and the starts follow each other over one card, with one kernel and one archive.
+
+| Start | What is done | What has to be |
+|---|---|---|
+| `late` | each answer takes 2.5 s and longer, and a trusted panel stands open for half a minute while a program writes | nothing is stopped, the program goes on writing under the panel, and what the owner had to say meanwhile comes behind it |
+| `high` | the slot is switched while a program writes | the sentence, once, within a second of the switch |
+| `silent` | the firmware falls silent while a program writes | the sentence within five seconds of that: three are waited for an answer |
+| `stuck` | the owner stands still while a program writes | the sentence within eleven seconds of that: two until the Warden asks again, eight that it waits, and one more |
+| `panel` | the slot is switched while a trusted panel is open | the card is quiet for ten seconds before the person has typed a key, and the sentence comes within five seconds of the panel's end |
+| `killed` | the Warden is killed while a program writes | the sentence within two seconds of its end, and not a word of the Warden's |
+| `last` | a long read, and a shutdown | the slot's health in the last line, and the machine is off |
+
+The made-up firmware says when it goes wrong, and the time counts from there, not from when the owner has seen it; under the panel, where nobody can say anything, the scenario `unsaid-after` keeps silent. Behind the sentence no byte reaches the card. The next start's guest reads what the ones before it have written: every line and every large file from more than ten seconds before the loss is there, whole and in order. And the pool of each start is looked at from
+the host, with `tools/board-pool-check.py`: each block that is in use against its checksum, and each file to its end.
+
+*An open panel alone shows nothing.* The kernel keeps the first 8 KiB of the log while a panel is open and lets the writer go on (`cons_held_put`). So a Warden that speaks before it stops the server would come through as if it had stopped it first. `board-owner fill-log` of the
+example fills these 8 KiB, and `late` and `panel` count only when it is seen that they were full.
+
+What this does not show is shown elsewhere. That the server is gone, and its owner too, says the image that only reads, by looking at the processes, before it lets go of the server itself, for that would end it as well. That the sentence is there with a session on the screen, on
+the text console and beside an open secure attention screen say three scenarios on the desktop's machine (`ls-gfx-card-lost`, `ls-gfx-console-card-lost`, `ls-graphical-sak-card-lost`; BOARD-CARD-LOSS). On the unit the same, with the card that may be lost.
 
 **What was refused**
 
