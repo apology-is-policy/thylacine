@@ -175,9 +175,10 @@ sync create does, and now answer to the same two rules
 ([[dec-2026-10-18-create-speaks-for-a-session-end]],
 [[dec-2026-10-19-create-mode-bound-and-umask]]; IDENTITY-DESIGN 9.7 M7 and M8,
 LOOM.md 8.5.1). `loom_dir_mutation_gate` asks
-`dev9p_create_admits(dir, principal_id)` ([[sub-kernel-ninep-dev9p]]) of the
-ring creator's live identity before the parent's stat, on every Dev and
-whatever the creator's DAC override, and refuses with `-EACCES` and nothing on
+`dev9p_create_admits(dir, principal_id, caps)` ([[sub-kernel-ninep-dev9p]]) of the
+ring creator's live identity before the parent's stat, on every Dev
+(`CAP_DAC_OVERRIDE` and `CAP_HOSTOWNER` admit where both ends are the system's,
+since 2026-12-29, and nowhere else), and refuses with `-EACCES` and nothing on
 the wire: the server stamps a create with its session's credential, never the
 submitter's, so a create from a principal at neither end would be recorded as
 an end's. `MKDIR`'s and `MKNOD`'s rwx are then `perm_create_mode(mode, is_dir,

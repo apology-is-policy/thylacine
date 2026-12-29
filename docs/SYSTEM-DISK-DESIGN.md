@@ -237,16 +237,17 @@ pool that this version's Stratum does not open. No such pool was given out: from
 
 ### 7.6 A file of the host owner's in front of the system's
 
-`imperium` gives a session CAP_HOSTOWNER. Three things keep it from putting a file into `/lib` today, and none of them is the file server:
+`imperium` gives a session CAP_HOSTOWNER. Three things kept it from putting a file into `/lib`, and none of them was the file server
+(operator votes M151 of 2026-12-26 and M158 of 2026-12-29):
 
 - **The kernel** refuses a create through a 9P session to anybody who is at neither of its two ends (IDENTITY-DESIGN M7), whatever their authority, since the server
   stamps the new file with the session's credential and not with the caller's. For somebody with CAP_HOSTOWNER the file being the system's is right, as a
-  file that root makes is root's. So M7 lets them create through a session that the system attached, and the file belongs to `system`. In somebody else's home, whose
-  server would give the file that person's name, it stays refused. Nobody else gains a create.
-- **The union** has no member that takes a create. The pool's directory is in it as the covered one, since it is the place that the system's is mounted on, and a covered
-  one never takes a create (ARCHITECTURE 9.6.1). In Plan 9 `bind -c d d` says that it does. The kernel refuses that today as a mount of a directory on itself
-  (I-3), although the covered member is the same edge. OPEN, for the operator, with the change to M7 above: such a mount with `MREPL|MCREATE` makes the directory's own
-  place the member that takes creates. No flag and no call is new. Until the two are decided nothing of this section (7.6) is built.
+  file that root makes is root's. So M7 lets them create through a session whose two ends are both the system, and the file belongs to `system`. That the system
+  attached the session is not enough: login attaches every home so, and the home's server would give the file that person's name. There it stays refused.
+  Nobody else gains a create.
+- **The union** had no member that takes a create. The pool's directory is in it as the covered one, since it is the place that the system's is mounted on, and a covered
+  one takes no create. `mount(d, d, MREPL|MCREATE)`, Plan 9's `bind -c d d`, says that it does (ARCHITECTURE 9.5, "A directory mounted on itself"). joey makes that
+  mount at each directory that both disks have, and puts the system's behind it. No flag and no call is new.
 - **A directory that only the system's disk has** has no place in the pool. joey makes the same directories in the pool, for `/lib` and `/etc` (a dozen) and for `/manual` and `/deck`
   at the top, and binds the two as a union even when the pool's is empty. `/goroot` stays the system's alone, whole.
 

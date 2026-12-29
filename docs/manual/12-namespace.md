@@ -97,6 +97,12 @@ Both take the same options:
 `-b` and `-a` cannot be combined. `-c` can be used alone or with either of them,
 as `-bc` or `-ac`. Options precede the operands, and `--` ends them.
 
+`bind -c dir dir` binds a directory on itself, so that it takes the creates of a
+union that is made there afterwards: after `bind -a other dir` a new file in
+`dir` is made in `dir` itself and hides a file of the same name in `other`.
+Removing it brings the other one back. Any other bind of a directory on itself
+is refused.
+
 Both names must already exist; `bind` never creates `old`. A relative name is
 resolved against the shell's current directory, where `..` removes the
 preceding component, as in `cd`. A directory can be bound only over a directory
@@ -182,18 +188,19 @@ that opened the connection, or its own identity when it relays requests for
 others. The kernel therefore admits a create through a connection only from one
 of the connection's two ends, the identity that opened it and the service that
 posted it, and refuses any other identity's create with `EACCES`. The refusal
-holds even in a directory whose mode would allow the create, and for a shell
-holding elevated capabilities from Imperium as well: those capabilities
-override the permission checks on existing files and leave this rule
-unchanged.
+holds even in a directory whose mode would allow the create.
+
+A shell that holds `dac` from `imperium` may also create through a connection
+that the system both opened and posted. The new file then belongs to `system`. In another user's home the create is refused to such a shell as
+well, because the home's service would record the file as that user's.
 
 A new file or directory belongs to the group of the directory it is created
 in, not to the creating user's primary group, as on Plan 9 and BSD. Files that
 any member creates in a directory that belongs to a shared group therefore
 belong to that group. Through a remote mount the host assigns the group instead.
 
-The system's disk is one connection, opened and posted by the system, so every
-user's create there is refused. A user's home is served by a per-user service
+The system's disk is one connection, opened and posted by the system, so a
+user's create there is refused without that authority. A user's home is served by a per-user service
 that runs as that user and posts the home; login opens the connection as the
 system, so the home's two ends are the system and the user, and the user's
 creates there are admitted and recorded as the user's. The `/tmp` that the shell

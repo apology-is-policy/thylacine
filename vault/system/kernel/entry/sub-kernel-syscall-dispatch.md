@@ -25,7 +25,7 @@ design:
   - "docs/VIVARIUM.md"
   - "docs/LINEAGE.md"
 created: 2026-08-03
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -313,7 +313,9 @@ at one of the session's two ends
 ([[dec-2026-10-18-create-speaks-for-a-session-end]], IDENTITY-DESIGN 9.7 M7):
 the server stamps a create with its session's credential, never the caller's,
 so anyone else's create would be recorded as an end's.
-`dev9p_create_admits(src, principal_id)` ([[sub-kernel-ninep-dev9p]]) answers
+`dev9p_create_admits(src, principal_id, caps)` ([[sub-kernel-ninep-dev9p]]; an
+authority that overrides every mode is admitted where both ends are the system's,
+since 2026-12-29) answers
 it before the `/srv` branch and answers true for every other Dev, so a service
 post is unaffected. The parent's stat block now runs where the Dev enforces rwx
 OR the create is not admitted, and the refusal joins the W|X one: -T_E_ACCES,
