@@ -56,8 +56,10 @@ writer at fd 3. Check [[sub-emc1]] through EOF and require exact readiness
 with both children live inside a single deadline. Then grant cardfs its
 own page and the read-only profile. Monitor the owner's stdout through
 probe and service. A hangup revokes the record even when the owner is
-alive. A single question and fresh answer gate publication and another
-pair follows clean server exit. A dedicated first program must withhold
+alive. A single question and fresh answer gate publication. Renew the
+check every two seconds of service with a five-second deadline, watching
+the keeper and server throughout. A clean server exit during a challenge
+still requires an additional answer after exit. A dedicated first program must withhold
 its own result until then. Stop the consumer first on failure, never
 signal an uncertain PID and never restart or reassign a grant. For
 timing, self-review and test limits see `docs/BOARD-CARD-WARDEN.md`.

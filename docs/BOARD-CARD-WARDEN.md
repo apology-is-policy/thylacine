@@ -452,6 +452,12 @@ the keeper and grants it POWER and TCB_DIAL with empty hardware rights.
    readiness. Wait for the exact line, EOF and a live Warden before opening
    the service. Refuse an unsuccessful close of the publication pipe.
 5. Keep polling the reply pipe with at most 100 ms between child checks.
+   After each two seconds of service since publication or the last
+   live confirmation, send another `?`. Give it five seconds. Continue
+   checking the owner, keeper and server during that exchange. If the
+   server exits cleanly while an answer is arriving, finish that answer
+   and ask again after exit. A silent owner with stdout still open
+   cannot keep the run alive. The interval excludes scheduling delays.
    Clunk both fids and close the byte connection to end the service.
    Allow for the final reports to drain. On clean server exit require
    one more fresh answer within five seconds. The first
@@ -547,6 +553,12 @@ samples before the first mapping. Only these drivers opt in. A single
 check at driver entry missed both the mailbox spin and the controller
 pause if time failed later.
 
+The device clock executes an AArch64 ISB before sampling, from the
+first startup read through the last spin. The ordinary userspace fast
+path leaves ordering to its caller. The concern is speculative execution
+of adjacent reads. No rollback has been observed on the unit. This
+change has no bearing on memory ordering for MMIO or DMA.
+
 A regular sample may equal the previous one at most 2^20 times in a
 row. That is a bound on iterations, never an estimate of elapsed time.
 A completed nonzero idle wait must show progress at once. Reject zero,
@@ -601,6 +613,22 @@ the poll count and elapsed time. The failed run and its correction are
 host evidence only. The provider tests remove and corrupt each additional
 clock, supply and bus property before any launch. They also check the
 hex limit with a 4096-byte property containing escape characters.
+
+### Review 57A, live checks
+
+`python3 -B tools/test-board-guards.py --mutants` runs the pure clock and
+EMC1 suites and recompiles each injected fault in isolation. A fault
+must fail its named test. In particular, change the status of each GPIO
+answer independently. The operator's 99,997,560 Hz measurement is still
+insufficient for a grant. Its selector read high, and even a low level
+does not prove a reset or maintained bounds.
+
+In the Warden transcript a 4.5 second session needs four questions,
+including both endpoint checks. Another session ends between the two
+parts of an answer. Silence on the second question stops the server
+after a further five seconds. Loss of the shutdown keeper during the
+watch must stop it within the next polling step. The tests exercise
+software decisions and cannot demonstrate ordering on real hardware.
 
 ## Verification and remaining work
 

@@ -435,9 +435,30 @@ fn serve_read(
     if unsafe { libthyla_rs::t_close(1) } < 0 {
         return Err("cannot close publication pipe");
     }
-    while !server.ended()? {
+    let mut checked = last;
+    while server.0.is_some() && !server.ended()? {
         keeper.live()?;
         if let Some((owner, output)) = &mut witness {
+            // An open pipe is not progress. Challenge even an idle server's
+            // owner, with one outstanding byte and the same five-second
+            // bound as at publication. Reap an exit during the exchange.
+            // A clean exit still needs a new, post-exit observation below.
+            if last - checked >= 2_000 * MS {
+                confirm(owner, output, || {
+                    keeper.live()?;
+                    if server.0.is_some() {
+                        server.ended()?;
+                    }
+                    Ok(())
+                })?;
+                let now = monotonic_ns();
+                if now < last {
+                    return Err("card challenge lost its clock");
+                }
+                checked = now;
+                last = now;
+                continue;
+            }
             owner.live()?;
             watch_output(output, PollTimeout::Millis(READY_POLL_MS))?;
         } else {

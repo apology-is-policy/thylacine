@@ -77,6 +77,11 @@ that expire must advance it. The pure `clock::Progress` bounds equal
 samples during a spin and excludes zero, rollback and the last hour
 of the counter to leave room for deadline arithmetic.
 
+Order each counter sample with ISB, including both startup samples.
+Do not infer ordering from elapsed instructions or extend this guarantee
+to device accesses. `tools/test-board-guards.py --mutants` checks the pure
+progress decisions. Inspect linked instructions separately.
+
 Failure at acquisition returns Hardware. A later bad sample exits the
 whole driver with EXIT_SERVE, even inside controller setup. No message,
 allocation or attempt to resume a partly issued operation comes first.

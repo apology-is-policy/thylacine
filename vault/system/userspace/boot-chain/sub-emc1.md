@@ -6,6 +6,7 @@ title: "EMC1 — the CM4 board owner's private record"
 code:
   - usr/lib/emc1/src/lib.rs
   - usr/lib/emc1/Cargo.toml
+  - tools/test-board-guards.py
 audit: hard
 guarded-by: [inv-i34, inv-i15]
 validated-by: [prose]
@@ -14,7 +15,7 @@ hazards: []
 abis: []
 design: ["docs/BOARD-STORAGE-DESIGN.md section 11"]
 created: 2026-12-28
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -102,6 +103,11 @@ between observations. The physical experiment still needs evidence that
 the slot remains within the supported profile.
 
 ## Tests
+
+`python3 -B tools/test-board-guards.py --mutants` challenges both GPIO
+response statuses, clock identity and state, reset, voltage, bounds,
+the two address checks and the exact record. Each change must compile
+and fail its designated test. This also runs the pure driver clock suite.
 
 All nine standalone tests passed on ARM64 Linux with Rust 1.98.1.
 They cover the reported reply and low-selector controls, all divider

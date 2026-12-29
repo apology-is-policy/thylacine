@@ -19,6 +19,7 @@ struct Run {
     writer_closed: bool,
     eof: bool,
     requests: usize,
+    questions: Vec<(u64, bool)>,
     published: bool,
     closed: bool,
     sleeping: bool,
@@ -109,16 +110,15 @@ impl Write for File {
         assert_eq!((self.as_raw_fd(), buf), (5, &b"?"[..]));
         step(|r| {
             assert_eq!(r.launches, [KEY, OWNER, SERVER]);
-            assert_eq!(r.published, r.requests == 1);
-            if r.published {
-                assert!(r.reaped.contains(&SERVER));
-            }
+            assert_eq!(r.published, r.requests != 0);
+            r.questions.push((r.now, r.reaped.contains(&SERVER)));
             r.requests += 1;
             let stdout = r.pipes.get_mut(&6).unwrap();
             assert!(stdout.is_empty());
             match mode() {
                 "board-broken" => return Err(()),
                 "board-silent" => {}
+                "board-stuck" if r.requests == 2 => {}
                 "board-wrong" => stdout.push_back(b"NO\n".to_vec()),
                 "board-final" if r.requests == 2 => stdout.push_back(vec![]),
                 _ => {
@@ -360,7 +360,10 @@ pub(super) fn check(pid: i32) -> Result<Option<ExitStatus>, ()> {
             (OWNER, "board-after") => r.reaped.contains(&SERVER),
             (KEY, "board-key-exit" | "board-sim-key") => r.launches.contains(&SERVER),
             (KEY, "board-sim-end-key") => r.reaped.contains(&SERVER),
-            (SERVER, "board-owner-exit") => false,
+            (KEY, "board-watch-key") => r.published && r.sleeping,
+            (SERVER, "board-long") => r.now >= 4_501_000_000,
+            (SERVER, "board-mid-exit") => r.requests == 2 && r.pipes[&6].len() == 1,
+            (SERVER, "board-owner-exit" | "board-watch-key" | "board-stuck") => false,
             (SERVER, _) => r.published && r.sleeping,
             _ => false,
         };
@@ -586,6 +589,48 @@ fn withdrawal_allows_a_bounded_report() {
     assert_eq!(rc, 1);
     assert_eq!(r.reaped, [OWNER]);
     assert!(r.stops.is_empty());
+}
+
+#[test]
+fn challenge_during_service_and_again_after_exit() {
+    let (rc, r) = start(&ram(), "board-long", 16, 6, false);
+    assert_eq!(rc, 0);
+    assert_eq!(
+        r.questions,
+        [
+            (1_000_000, false),
+            (2_001_000_000, false),
+            (4_001_000_000, false),
+            (4_501_000_000, true),
+        ]
+    );
+    // Clean server exit between SA and ME must not consume the final check.
+    let (rc, r) = start(&ram(), "board-mid-exit", 16, 6, false);
+    assert_eq!(rc, 0);
+    assert_eq!(
+        r.questions,
+        [
+            (1_000_000, false),
+            (2_001_000_000, false),
+            (2_001_000_000, true),
+        ]
+    );
+    let (rc, r) = start(&ram(), "board-stuck", 16, 6, false);
+    assert_eq!(rc, 1);
+    assert!(r.published);
+    assert_eq!(r.requests, 2);
+    assert_eq!(r.stop_times[0], (SERVER, 7_001_000_000));
+    assert_eq!(r.stops, [SERVER, OWNER, KEY]);
+}
+
+#[test]
+fn keeper_loss_during_watch_stops_the_server() {
+    let (rc, r) = start(&ram(), "board-watch-key", 16, 6, false);
+    assert_eq!(rc, 1);
+    assert!(r.published);
+    assert_eq!(r.stops, [SERVER, OWNER]);
+    assert_eq!(r.reaped, [KEY, SERVER, OWNER]);
+    assert_eq!(r.now, 101_000_000);
 }
 
 #[test]
