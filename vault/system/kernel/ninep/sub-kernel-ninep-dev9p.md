@@ -221,8 +221,8 @@ dev9p serves the five lock slots of [[sub-kernel-dev]] for
   (`dev9p.lock_cancelled_flush_says_eintr`, with a server's own EINTR and a mark
   with nothing staged as its controls; an fsync after each leg resends the
   cancelled run with nothing latched). A flush that fails otherwise still sends
-  the request, and the error latches for the next write or fsync; a run held still for want
-  of room gets its last try first, so nothing is held past the Tlock. The same
+  the request, and the error latches for the next write or fsync; a run that finds no room
+  is lost that way too, so nothing is held past the Tlock. The same
   `-T_E_INTR` from `dev9p_lock_sync` stops a lock call's flush of the file's other
   opens ([[sub-kernel-filelock]]); `P9_E_INTR == T_E_INTR` is asserted where the
   value crosses.
@@ -936,8 +936,10 @@ leg's look, which found the run held, and its flush, which found nothing left
 note cancelled the flush or ended the wait: `wb_note_cancelled`,
 `thread_caught_note_unwinds`), `-T_E_IO` (a death) or `-T_E_NOSPC` (the server had no room, and
 `p9_attached_closes_wait` gave up: the run is held still and nothing is latched, so another open's
-change must not pass it; round 62 F1, `p9_closer.refused_leg_keeps_the_run`. A lock call has no such
-answer: `wb_flush_for_lock_locked` gives that run a last try, which lands it or latches its error,
+change must not pass it; round 62 F1, `p9_closer.refused_leg_keeps_the_run`. Behind that wait the run
+has one more try, for it may have landed meanwhile or room have come from elsewhere:
+`p9_closer.a_wait_given_up_looks_again`. A lock call has no such
+answer: for `wb_flush_for_lock_locked` that try is the last, and lands the run or latches its error,
 `p9_closer.lock_passes_no_held_run`). On a negative return
 the operation does not happen, its pin is released, and a run it flushed
 stays held. A server's own Rlerror(EINTR), with no caught note behind it, is
@@ -1475,7 +1477,8 @@ Legs: `dev9p.lock_close_order`, `dev9p.wb_last_close_with_holder`,
 - SYS_FSTAT asks `stat_landed`: the run lands first, the open's own as well, so the times it tells are
   those behind every write and stay until the next one. What is held behind that leg is a write beside
   the ask, and its bytes are left out of the size, for the time would be from before them (S29-806; `dev9p.wb_fstat_tells_the_time_behind_the_run`).
-  A refused run is told to the holder's next write (`dev9p.wb_fstat_leaves_a_refusal_to_the_writer`).
+  A run that is refused and lost is told to the holder's next write (`dev9p.wb_fstat_leaves_a_refusal_to_the_writer`);
+  one that is held still for want of room is this ask's own ENOSPC.
 - `stat_native` through the holder reports the held run's end (`wb_held_end`) and leaves the run held, with
   the server's times from before it. It is for SEEK_END and for who wants the type or the owner.
 - `t_stat_from_p9_attr` is shared by stat_native and walk_attrs — the two

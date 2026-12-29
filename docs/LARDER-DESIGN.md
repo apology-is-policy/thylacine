@@ -1125,16 +1125,22 @@ does not fall back to the normal open, whose leg would wait again.
 room while closes that would make some are owed; the flush waits for them
 (FID-LIFECYCLE-DESIGN 9), and that wait gives up when its session's close stands
 behind closers that all wait on silent servers and no memory is left for another.
-The run is held still then, with nothing latched. The leg answers `ENOSPC`, and
+The run has one more try behind that wait: it may have landed meanwhile, or room
+may have come from elsewhere. Refused again it is held still, with nothing
+latched. The leg answers `ENOSPC`, and
 the operation behind it does not happen: another open's change would be undone
 when the older bytes land, and an answer would be from before them. Until audit
 round 62 the leg reported such a run as landed. The refusal is the server's own;
-nothing is lost, and the operation can be tried again.
+nothing is lost, and the operation can be tried again. A page fault is the one
+operation that nobody can try again: a program that touches a page of its mapping
+that is not there yet ends with `snare:bus`, as for any page that cannot be read.
+In that state the kernel has no memory for a closer's thread, and a page to fill
+is refused as readily.
 
 A lock cannot be held back so: a lock call goes to the server past a flush that
 failed (ARCH 9.6.11), and an unlock that is not sent keeps everybody out. The
 bytes would then land behind those of the lock's next holder, on another session.
-So for a lock call the run gets a last try when the wait has given up: it lands, or
+So for a lock call the try behind the wait is the last one: the run lands, or
 it is lost as a refused run is, with the error on the open. A last close sends no
 unlock ahead of a run it leaves held: the closer that lands the run gives the lock
 up behind it, as for a thread a death has reached.

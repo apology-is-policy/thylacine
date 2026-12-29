@@ -763,8 +763,10 @@ static int wb_flush_try_locked(struct dev9p_priv *p, u64 qid_path, u64 run, bool
 // Land run number `run`, or whatever is held. The wait for the closes a refused run is
 // behind holds no flusher's place: one of them may be a job that flushes this same run,
 // and it waits for that place. The run it leaves staged may be gone when the wait ends,
-// its refusal latched.
-static int wb_flush_run_locked(struct dev9p_priv *p, u64 qid_path, u64 run) {
+// landed or its refusal latched, or room may have come from elsewhere: so there is a try
+// behind a wait that gave up too. Refused there, with `keep`, the run is held still and the
+// answer is -T_E_NOSPC with nothing latched.
+static int wb_flush_run_locked(struct dev9p_priv *p, u64 qid_path, u64 run, bool keep) {
     struct room_try room = room_try_begin(p);
     int rc = wb_flush_try_locked(p, qid_path, run, room.owed != 0);
     if (rc != WB_FLUSH_AGAIN) return rc;
@@ -772,28 +774,28 @@ static int wb_flush_run_locked(struct dev9p_priv *p, u64 qid_path, u64 run) {
     wb_unlock(p);
     bool again = room_try_again(&room, &rc);
     spin_lock(&p->wb_lock);
-    return again ? wb_flush_try_locked(p, qid_path, run, false) : rc;
+    if (!again && rc != -T_E_NOSPC) return rc;
+    rc = wb_flush_try_locked(p, qid_path, run, keep && !again);
+    return rc == WB_FLUSH_AGAIN ? -T_E_NOSPC : rc;
 }
 
 // For a caller that owes what was written before it came: the run that stands now.
 // It waits for no later one, however busy the file's writer is.
 static int wb_flush_locked(struct dev9p_priv *p, u64 qid_path) {
-    return wb_flush_run_locked(p, qid_path, p->wb_run);
+    return wb_flush_run_locked(p, qid_path, p->wb_run, /*keep=*/true);
 }
 
 // For a lock call, which goes to the server whatever became of the run (ARCH 9.6.11). Held
-// still, for want of room, the run would land behind the next owner's bytes: it has its last
-// try, and lands or is lost with its error on the latch.
+// still, the run would land behind the next owner's bytes: refused for good, it is lost,
+// with its error on the latch.
 static int wb_flush_for_lock_locked(struct dev9p_priv *p, u64 qid_path) {
-    u64 run = p->wb_run;
-    int rc  = wb_flush_run_locked(p, qid_path, run);
-    return rc != -T_E_NOSPC ? rc : wb_flush_try_locked(p, qid_path, run, /*may_retry=*/false);
+    return wb_flush_run_locked(p, qid_path, p->wb_run, /*keep=*/false);
 }
 
 // For a caller that changes the file: on 0 nothing is held and nothing in the air, and
 // neither can be before the caller lets the lock go.
 static int wb_flush_all_locked(struct dev9p_priv *p, u64 qid_path) {
-    return wb_flush_run_locked(p, qid_path, WB_ANY_RUN);
+    return wb_flush_run_locked(p, qid_path, WB_ANY_RUN, /*keep=*/true);
 }
 
 // Staging has stopped for good (the anchor is gone, never set again) and no
@@ -1389,14 +1391,13 @@ static int wb_holder_flush(struct p9_client *cl, struct dev9p_fkey k,
             struct dev9p_priv *h = hs[i];
             if (stop == 0) {
                 spin_lock(&h->wb_lock);
-                int rc  = 0;
-                u64 run = h->wb_run;
+                int rc = 0;
                 if (h->wb_len || h->wb_flushers)
                     rc = changing ? wb_flush_all_locked(h, path) : wb_flush_locked(h, path);
                 else if (h->wb_err && !e0[i])    rc = -(h->wb_err);   // refused since the look
                 if (rc != 0 && wb_note_cancelled(rc))                  stop = -T_E_INTR;
                 else if (rc != 0 && thread_die_pending(current_thread())) stop = -T_E_IO;
-                else if (rc != 0 && h->wb_len && (changing || h->wb_run == run)) stop = rc;
+                else if (rc != 0 && h->wb_len)                         stop = rc;   // a latch holds no run
                 if (changing && stop == 0) {
                     h->wb_known = false;
                     wb_release_dead_locked(h);
@@ -1869,8 +1870,9 @@ static int stat_of(struct Spoor *c, struct t_stat *out, bool lands) {
         *out = p->co_stat;
         return 0;
     }
-    // LARDER-DESIGN 12.6: what the file's holder holds lands first. A run that the
-    // server refuses is told by the holder's next write, fsync or close, not here.
+    // LARDER-DESIGN 12.6: what the file's holder holds lands first. A run that is refused
+    // and lost is told by the holder's next write, fsync or close, not here; past one that
+    // is held still there is no answer.
     if (c->qid.type == 0) {
         int lr = wb_holder_flush(p->client, wb_key_of(p, c->qid.path), lands ? NULL : p, NULL, NULL);
         if (lr < 0) return lr;

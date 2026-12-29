@@ -87,6 +87,7 @@ struct srv_rec {
     // `room_after` Tclunks have come.
     u8  room_type;
     u32 room_after;
+    u32 room_refusals;  // or until that many were refused, whatever closes have come (0: no such end)
     u32 nroom;       // requests of that type, the refused ones included
     u32 nroom_refused;
     bool gens;       // each Rgetattr names another generation: files of one number
@@ -136,7 +137,8 @@ static int rec_responder(void *ctx, const u8 *req, size_t req_len,
         r->nmsg++;
         if (r == g_wire_rec) wire_log(type, tag, req, req_len);
         if (r->room_type && type == r->room_type) {
-            bool full = r->nclunk < r->room_after;
+            bool full = r->nclunk < r->room_after &&
+                        (r->room_refusals == 0 || r->nroom_refused < r->room_refusals);
             if (full) r->nroom_refused++;
             __atomic_store_n(&r->nroom, r->nroom + 1, __ATOMIC_RELEASE);
             if (full) {
@@ -4051,7 +4053,7 @@ static void rl_end(struct rl_stuck *k) {
 // A leg whose wait for room gives up, in the state of the test above: the run that it owed
 // is held still. So what stood behind the leg is refused: another open's change would be
 // undone when the older bytes land, and a stat would be told of a time from before them.
-enum rl_op { RL_CHANGE, RL_ASK, RL_OWN, RL_OPS, RL_LOCK = RL_OPS, RL_CLOSE };
+enum rl_op { RL_CHANGE, RL_ASK, RL_OWN, RL_OPS, RL_LOCK = RL_OPS, RL_CLOSE, RL_SYNC };
 static struct Spoor *g_rl_peer;
 
 static void rl_entry(void *arg) {
@@ -4062,15 +4064,22 @@ static void rl_entry(void *arg) {
     case RL_OWN:    g_rr.rc = dev9p.stat_landed(g_t1_spoor, &st); break;
     case RL_LOCK:   g_rr.rc = dev9p.lock(g_t1_spoor, SYS_FILE_LOCK_UN, 0, 0, NULL); break;
     case RL_CLOSE:  g_rr.rc = dev9p.fd_close(g_t1_spoor, /*heard=*/true); break;
+    case RL_SYNC:   g_rr.rc = dev9p.fsync(g_rl_peer, 0); break;
     }
 }
 
-// Whether the op returned by itself; what it sent goes to *sent.
-static bool rl_run(enum rl_op op, struct Spoor *f, long *rc, u32 *sent) {
+// Whether the op returned by itself; what it sent goes to *sent. While it waits for room,
+// `beside` is synced, if there is one.
+static bool rl_run(enum rl_op op, struct Spoor *f, struct Spoor *beside, long *rc, u32 *sent) {
     u32 n0     = g_rec_a.nmsg;
+    u64 waits  = closer_now().room_waits;
     g_t1_spoor = f;
     g_rr.rc    = 1;
     if (!test_dying_start(&g_rr_thread, rl_entry, (void *)(u64)op, /*dead_now=*/false)) return false;
+    if (beside) {
+        TEST_YIELD_UNTIL_SOFT(closer_now().room_waits != waits || test_dying_done(&g_rr_thread));
+        (void)dev9p.fsync(beside, 0);
+    }
     TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_rr_thread));
     bool done = test_dying_done(&g_rr_thread);
     if (!done) test_dying_kill(&g_rr_thread);
@@ -4097,7 +4106,7 @@ void test_p9_closer_refused_leg_keeps_the_run(void) {
     if (held) rl_stick(&k, w.a);
     bool done = k.owed;
     for (u32 i = 0; done && i < RL_OPS; i++) {
-        done    = rl_run((enum rl_op)i, w.f, &rc[i], &sent[i]);
+        done    = rl_run((enum rl_op)i, w.f, NULL, &rc[i], &sent[i]);
         left[i] = fp->wb_len;
     }
     stages = fp && fp->wb_known;
@@ -4118,7 +4127,7 @@ void test_p9_closer_refused_leg_keeps_the_run(void) {
     TEST_ASSERT(done, "no op waits for ever");
     for (u32 i = 0; i < RL_OPS; i++) {
         TEST_EXPECT_EQ((u64)rc[i], (u64)(s64)-T_E_NOSPC, who[i]);
-        TEST_EXPECT_EQ((u64)sent[i], 1ull, "only the run was sent, and refused");
+        TEST_EXPECT_EQ((u64)sent[i], 2ull, "only the run was sent, before the wait and behind it");
         TEST_EXPECT_EQ((u64)left[i], (u64)WBC_LEN, "it is held still");
     }
     TEST_ASSERT(stages, "and its writer goes on staging");
@@ -4126,6 +4135,52 @@ void test_p9_closer_refused_leg_keeps_the_run(void) {
     TEST_EXPECT_EQ((u64)rec.nwrite, 1ull, "lands it");
     TEST_EXPECT_EQ((u64)rec.write_sum, (u64)wbc_sum(), "byte for byte");
     TEST_EXPECT_EQ((u64)(s64)crc, 0ull, "the close reports nothing lost");
+}
+
+// A wait that gives up knows of closers alone. The run may have landed meanwhile through
+// another flusher, or the server have room again that no close of ours gave: so it is tried
+// once more, and a peer's fsync tells of no loss that did not happen.
+void test_p9_closer_a_wait_given_up_looks_again(void) {
+    for (u32 other = 0; other < 2u; other++) {
+        TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+        struct wbc w = {0};
+        struct rl_stuck k = {0};
+        u32  sent = 0, left = 1;
+        long rc = 1;
+        bool opened = wbc_open(&w), done = false;
+        g_rl_peer = opened ? pw_open_peer(&w) : NULL;
+        struct dev9p_priv *fp = opened ? (struct dev9p_priv *)w.f->aux : NULL;
+        bool held = g_rl_peer && fp->wb_len == WBC_LEN;
+        if (held) rl_stick(&k, w.a);
+        struct srv_rec rec = {0};
+        if (k.owed) {
+            g_rec_a.room_refusals = 1;
+            done = rl_run(RL_SYNC, w.f, other ? w.f : NULL, &rc, &sent);
+            left = fp->wb_len;
+        }
+        rec_take(&rec);
+        rl_unstick(&k);
+        int crc = 1;
+        if (!g_rr_thread.proc && closer_quiet()) {
+            if (g_rl_peer) (void)wbc_fd_close(g_rl_peer);
+            if (w.f) crc = wbc_fd_close(w.f);
+            wbc_end(&w);
+            rl_end(&k);
+        }
+
+        TEST_ASSERT(opened && held, "a held run, and another open of its file");
+        TEST_ASSERT(k.owed, "a close behind the only closer, which is stuck");
+        TEST_ASSERT(done, "the peer's fsync does not wait for ever");
+        TEST_EXPECT_EQ((u64)rec.nroom_refused, 1ull, "the run was refused");
+        TEST_EXPECT_EQ((u64)rc, 0ull, "and the fsync tells of no loss");
+        TEST_EXPECT_EQ((u64)rec.nwrite, 1ull, "the run landed once");
+        TEST_EXPECT_EQ((u64)rec.write_sum, (u64)wbc_sum(), "byte for byte");
+        TEST_EXPECT_EQ((u64)rec.nfsync, (u64)(1u + other), "each fsync was sent");
+        TEST_ASSERT(rec.write_at < rec.fsync_at, "behind it");
+        TEST_EXPECT_EQ((u64)sent, (u64)(3u + other), "and nothing else");
+        TEST_EXPECT_EQ((u64)left, 0ull, "nothing is held");
+        TEST_EXPECT_EQ((u64)(s64)crc, 0ull, "the close reports nothing lost");
+    }
 }
 
 // A lock call goes to the server past a run that did not land (ARCH 9.6.11), so in that
@@ -4140,7 +4195,7 @@ void test_p9_closer_lock_passes_no_held_run(void) {
     bool opened = wbc_open(&w), done = false;
     if (opened) rl_stick(&k, w.a);
     if (k.owed) {
-        done    = rl_run(RL_LOCK, w.f, &rc, &sent);
+        done    = rl_run(RL_LOCK, w.f, NULL, &rc, &sent);
         left    = ((struct dev9p_priv *)w.f->aux)->wb_len;
         refused = g_rec_a.nroom_refused;
         nlock   = g_rec_a.nlock;
@@ -4189,7 +4244,7 @@ void test_p9_closer_close_unlocks_behind_a_held_run(void) {
         if (staged) rl_stick(&k, w.a);
         if (k.owed) {
             if (shared) spoor_ref(w.f);       // what a map or a Loom op holds
-            done  = rl_run(RL_CLOSE, w.f, &rc, &sent);
+            done  = rl_run(RL_CLOSE, w.f, NULL, &rc, &sent);
             nlock = g_rec_a.nlock;
             kept  = dev9p.lock_held(w.f);
             spoor_clunk(w.f);                 // the descriptor's own
@@ -4208,7 +4263,7 @@ void test_p9_closer_close_unlocks_behind_a_held_run(void) {
         TEST_ASSERT(k.owed, "a close behind the only closer, which is stuck");
         TEST_ASSERT(done, "the last close does not wait for ever");
         TEST_EXPECT_EQ((u64)rc, 0ull, "and reports nothing lost");
-        TEST_EXPECT_EQ((u64)sent, 1ull, "only the run was sent, and refused");
+        TEST_EXPECT_EQ((u64)sent, 2ull, "only the run was sent, before the wait and behind it");
         TEST_EXPECT_EQ((u64)nlock, 1ull, "no unlock follows the take");
         TEST_ASSERT(kept, "the lock is owed");
         TEST_EXPECT_EQ((u64)rec.nwrite, 2ull, "with room again a closer lands the run");

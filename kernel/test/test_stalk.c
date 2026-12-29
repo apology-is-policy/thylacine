@@ -647,6 +647,7 @@ static struct Spoor *fix_open_cached(struct Spoor *c, const char *const *names,
         if (l == 0 || l > SYS_WALK_OPEN_NAME_MAX) return NULL;
         for (size_t k = 0; k < l; k++) nb[k] = names[i][k];
         nb[l] = '\0';
+        if (fix_walk_refused(cur, nb)) return NULL;
         struct Qid next;
         if (!fix_walk_one(cur, nb, &next)) return NULL;
         if (fix_stat_qid(next.path, &sts[i]) != 0) return NULL;
@@ -6672,15 +6673,66 @@ void test_stalk_fused_failure_keeps_the_x_gate(void) {
     walk_reason_set("sekret", 0, -T_E_IO, 0);
     struct Spoor *g = stalk_err(&p, root, "nox/sekret", 10, STALK_WALK, 0, &e_gated);
     int fused = g_fix_walkattrs_calls - calls;
+    // The cached open's reason, which stands before any walk.
+    int e_cached = 0, e_told = 0;
+    g_fix_co_enable = true;
+    g_fix_co_calls  = 0;
+    walk_reason_set("sekret", 0, -T_E_NOSPC, 0);
+    struct Spoor *o = stalk_err(&p, root, "nox/sekret", 10, STALK_OPEN, 0, &e_cached);
+    int asked = g_fix_co_calls;
+    walk_reason_set("b", 0, -T_E_NOSPC, 0);
+    struct Spoor *t = stalk_err(&p, root, "a/b", 3, STALK_OPEN, 0, &e_told);
+    g_fix_co_enable = false;
     walk_reason_clear();
     struct Spoor *c = stalk_err(&p, root, "nox/sekret", 10, STALK_WALK, 0, &e_plain);
     if (g) spoor_clunk(g);
+    if (o) spoor_clunk(o);
+    if (t) spoor_clunk(t);
     if (c) spoor_clunk(c);
     spoor_unref(root);
     TEST_ASSERT(fused >= 1, "the run went through the fused walk");
     TEST_ASSERT(g == NULL && c == NULL, "neither resolved");
     TEST_EXPECT_EQ(e_plain, T_E_ACCES, "control: no search on nox");
     TEST_EXPECT_EQ(e_gated, T_E_ACCES, "a failure past it says no more than that");
+    TEST_ASSERT(o == NULL && t == NULL && asked == 1, "the cached open was asked, and gave a reason");
+    TEST_EXPECT_EQ(e_cached, T_E_ACCES, "which says no more either");
+    TEST_EXPECT_EQ(e_told, T_E_NOSPC, "control: who may search the directory hears it");
+}
+
+// A Dev may have waited before it gave its reason (a write-behind leg does), so a run that
+// failed is not asked for again with each name that gets through.
+void test_stalk_a_failed_run_is_not_asked_again(void) {
+    struct Proc p; mkproc_system(&p);
+    struct Spoor *root = fix_root();
+    int e_walk = 0, e_open = 0, e_good = 0;
+    walk_reason_set("leaf", 0, -T_E_NOSPC, 0);
+    int calls = g_fix_walkattrs_calls;
+    struct Spoor *w = stalk_err(&p, root, "a/deep/leaf", 11, STALK_WALK, 0, &e_walk);
+    int walked = g_fix_walkattrs_calls - calls;
+    g_fix_co_enable = true;
+    g_fix_co_calls  = 0;
+    calls = g_fix_walkattrs_calls;
+    struct Spoor *o = stalk_err(&p, root, "a/deep/leaf", 11, STALK_OPEN, 0, &e_open);
+    int cached = g_fix_co_calls, behind = g_fix_walkattrs_calls - calls;
+    g_fix_co_enable = false;
+    walk_reason_clear();
+    calls = g_fix_walkattrs_calls;
+    struct Spoor *g = stalk_err(&p, root, "a/deep/leaf", 11, STALK_WALK, 0, &e_good);
+    int fused = g_fix_walkattrs_calls - calls;
+    u64 qid = g ? g->qid.path : 0u;
+    if (w) spoor_clunk(w);
+    if (o) spoor_clunk(o);
+    if (g) spoor_clunk(g);
+    spoor_unref(root);
+    TEST_ASSERT(w == NULL && o == NULL, "neither resolved");
+    TEST_EXPECT_EQ(e_walk, T_E_NOSPC, "the leaf's own reason");
+    TEST_EXPECT_EQ(walked, 1, "after one fused walk of the three names");
+    TEST_EXPECT_EQ(e_open, T_E_NOSPC, "the cached open's");
+    TEST_EXPECT_EQ(cached, 1, "asked once");
+    TEST_EXPECT_EQ(behind, 0, "with no fused walk behind it");
+    TEST_EXPECT_EQ(e_good, 0, "control: with no reason it resolves");
+    TEST_EXPECT_EQ(qid, (u64)4, "to the leaf");
+    TEST_EXPECT_EQ(fused, 1, "in one fused walk");
 }
 
 // A spawn is a walk: it reports the walk's reason, and only a miss reads ENOENT. A
