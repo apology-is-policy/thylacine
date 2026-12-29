@@ -585,6 +585,19 @@ static struct cons_tx g_cons_tx = {
 // Single-waiter by construction -- see the header comment.
 static struct Rendez g_cons_tx_room = RENDEZ_INIT;
 
+#ifdef KERNEL_TESTS
+static u64 g_cons_tx_room_wait_ns = CONS_TX_ROOM_WAIT_NS;
+static u64 cons_tx_room_wait_ns(void) { return __atomic_load_n(&g_cons_tx_room_wait_ns, __ATOMIC_RELAXED); }
+
+// A sleep asks its condition once more at its deadline, so a writer whose wake was lost would go on
+// 20 ms later all the same. A test that asks for the wake sets the deadline far; 0 is the ordinary one.
+void cons_test_tx_room_wait_far(u64 ns) {
+    __atomic_store_n(&g_cons_tx_room_wait_ns, ns ? ns : CONS_TX_ROOM_WAIT_NS, __ATOMIC_RELAXED);
+}
+#else
+static u64 cons_tx_room_wait_ns(void) { return CONS_TX_ROOM_WAIT_NS; }
+#endif
+
 // #75-audit F6: count + writing (and kept) are written under g_cons_tx.lock but read
 // LOCKLESSLY in the tsleep conds (cons_tx_has_room / cons_tx_role_free) and the
 // test hook -- a mixed atomic/non-atomic access to one object is a C11 data race
@@ -1188,7 +1201,7 @@ static u32 cons_serial_push_wait(const u8 *b, u32 n, bool *intr) {
         cons_tx_kick();
         cons_tx_count_room_wait();
         int ts = tsleep_noteintr(&g_cons_tx_room, cons_tx_has_room, NULL,
-                                 timer_now_ns() + CONS_TX_ROOM_WAIT_NS);
+                                 timer_now_ns() + cons_tx_room_wait_ns());
         if (ts == TSLEEP_INTR) break;                       // #811 death -> short write
         if (ts == TSLEEP_NOTEINTR) {                        // caught note -> short write
             *intr = true;
