@@ -24,7 +24,7 @@ use alloc::vec::Vec;
 use beacon::verbs::{parse as parse_verbs, Rule};
 use halcyond::input::{
     feed_drain_with, normal_key, wait_is_bounded, FeedLoss, Mode, NormalAct,
-    FEED_PENDING_MAX, FEED_RETRY_MS,
+    FEED_PENDING_MAX, FEED_RETRY_MS, MOD_SHIFT,
 };
 use halcyond::layout::{
     cursor_pos, layout_block, layout_pending, paint_ground, paint_over, render_block, sheet_for, LaidBlock, LayoutCache,
@@ -1534,7 +1534,7 @@ pub extern "C" fn rs_main() -> i64 {
                             // output during Normal mode moves the rows.
                             halcyond::select::refresh(&t, None, &mut flat, &mut flat_seq, sel.as_mut());
                             let page_rows = ((h as i32 / gs.mono_cell().1) / 2).max(1);
-                            let act = normal_key(e.code, e.rune);
+                            let act = normal_key(e.code, e.rune, e.mods & MOD_SHIFT != 0);
                             match act {
                                 NormalAct::ScrollLines(n) => {
                                     // The cursor moves; the view follows at
