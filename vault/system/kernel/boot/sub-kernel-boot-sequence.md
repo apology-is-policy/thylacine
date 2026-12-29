@@ -20,7 +20,7 @@ abis: [abi-boot-banner]
 design:
   - "docs/TOOLING.md section 10"
 created: 2026-08-02
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -213,6 +213,12 @@ sticky flag that `arch_icache_sync_range` reads ([[sub-kernel-mmu]]). The flag
 can be set after a by-VA sync already ran on another CPU without that sync
 having missed anything on the late CPU: each CPU invalidates its whole I-cache
 when it turns its MMU on (#214), before it records here.
+
+**And `DCZID_EL0` the size of a wipe (2026-12-29).** The same function lowers `g_zva_block` to what this CPU says
+one `DC ZVA` clears, or to 0 for good if it forbids the instruction. `hw_zva_block` is so the smallest of all that
+came up, and [[sub-kernel-mm-phys]] steps by it: a wipe may start on one CPU and end on another. A secondary
+lowers it before it runs a thread, and the CPU that starts it runs only that, so no wipe is under way with
+the older value. Before the boot CPU has asked it is 0, by words. Witness: `phys.the_block_of_every_cpu`.
 
 A granule field of zero is decoded as **zero, verbatim** — architecturally it
 means "this part provides no writeback-granule information", which is a

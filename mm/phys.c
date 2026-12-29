@@ -8,6 +8,7 @@
 #include "devmem.h"
 #include "magazines.h"
 
+#include "../arch/arm64/hwfeat.h"    // hw_zva_block
 #include "../arch/arm64/mmu.h"
 
 #include <thylacine/dtb.h>
@@ -16,6 +17,9 @@
 #include <thylacine/memaccount.h>
 #include <thylacine/page.h>
 #include <thylacine/sched.h>
+#include <thylacine/smp.h>
+#include <thylacine/spinlock.h>
+#include <thylacine/thread.h>
 #include <thylacine/types.h>
 
 static struct ram_map g_ram;             // written by phys_discover and phys_init alone
@@ -230,21 +234,25 @@ void capacity_set_reclaim(capacity_reclaim_fn fn) {
 }
 
 #ifdef KERNEL_TESTS
-static bool g_reclaim_replaced;
+enum { AS_REGISTERED, ONE_ALONE, ONE_STEP };
+static u32 g_reclaim_replaced = AS_REGISTERED;
 static capacity_reclaim_fn g_reclaim_stand_in;
 void capacity_reclaim_only_for_test(capacity_reclaim_fn fn) {
     g_reclaim_stand_in = fn;
-    __atomic_store_n(&g_reclaim_replaced, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_reclaim_replaced, ONE_ALONE, __ATOMIC_RELEASE);
+}
+void capacity_reclaim_step_for_test(capacity_reclaim_fn fn) {
+    g_reclaim_stand_in = fn;
+    __atomic_store_n(&g_reclaim_replaced, ONE_STEP, __ATOMIC_RELEASE);
 }
 void capacity_reclaim_restore_for_test(void) {
-    __atomic_store_n(&g_reclaim_replaced, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_reclaim_replaced, AS_REGISTERED, __ATOMIC_RELEASE);
 }
 #endif
 
-static u32 capacity_reclaim(u32 want) {
+static u32 reclaim_step(u32 want) {
 #ifdef KERNEL_TESTS
-    if (__atomic_load_n(&g_reclaim_replaced, __ATOMIC_ACQUIRE))
-        return g_reclaim_stand_in ? g_reclaim_stand_in(want) : 0u;
+    if (__atomic_load_n(&g_reclaim_replaced, __ATOMIC_ACQUIRE) == ONE_STEP) return g_reclaim_stand_in(want);
 #endif
     // One gives in a step, and the next only when it has nothing: each may give less than was
     // asked for, and what comes after it is dearer to lose.
@@ -254,14 +262,89 @@ static u32 capacity_reclaim(u32 want) {
     return got;
 }
 
+// Steps run side by side, each on one CPU to its end, and one is over when what it took off is
+// wiped and back in the pool. One that finds nothing waits for those under way, since what is
+// missing may be in their hands: whoever is told that nothing is left can ask the pool once more,
+// and that answer holds. No step waits for another, so that wait is one step long at the most.
+static struct { u32 nth; } __attribute__((aligned(64))) g_step_on[DTB_MAX_CPUS];  // odd: one runs
+
+static void steps_under_way_end(void) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);        // behind the look that found nothing
+    for (unsigned c = 0; c < DTB_MAX_CPUS; c++) {
+        const u32 nth = __atomic_load_n(&g_step_on[c].nth, __ATOMIC_ACQUIRE);
+        while ((nth & 1u) && __atomic_load_n(&g_step_on[c].nth, __ATOMIC_ACQUIRE) == nth)
+            __asm__ __volatile__("yield" ::: "memory");
+    }
+}
+
+static u32 capacity_reclaim(u32 want) {
+#ifdef KERNEL_TESTS
+    if (__atomic_load_n(&g_reclaim_replaced, __ATOMIC_ACQUIRE) == ONE_ALONE)
+        return g_reclaim_stand_in ? g_reclaim_stand_in(want) : 0u;
+#endif
+    spin_preempt_inc();                             // whoever waits for it spins
+    u32 *const nth = &g_step_on[smp_cpu_idx_self()].nth;
+    if (*nth & 1u) extinction("capacity_reclaim: a step within a step");
+    __atomic_store_n(nth, *nth + 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);        // before anything it takes is gone
+    const u32 got = reclaim_step(want);
+    __atomic_store_n(nth, *nth + 1u, __ATOMIC_RELEASE);
+    spin_preempt_dec();
+    if (got == 0) steps_under_way_end();
+    return got;
+}
+
 // ---------------------------------------------------------------------------
 // Public alloc / free API.
 // ---------------------------------------------------------------------------
 
+// Through the kernel's direct map, which no TTBR0 change touches. DC ZVA clears a block of the
+// CPU's own size, 2 KiB at most, without reading what is there. `block` is that size or a part of
+// it, which clears some twice; 0 is by words.
+static void wipe_by(struct page *p, size_t n, u32 block) {
+    u8 *at = pa_to_kva(page_to_pa(p));
+    u8 *const end = at + n * PAGE_SIZE;
+    if (block == 0) {
+        for (; at < end; at += 8) *(u64 *)at = 0;
+        return;
+    }
+    for (; at < end; at += block) __asm__ __volatile__("dc zva, %0" :: "r"(at) : "memory");
+}
+static void pages_wipe(struct page *p, size_t n) { wipe_by(p, n, hw_zva_block()); }
+#ifdef KERNEL_TESTS
+void pages_wipe_for_test(struct page *p, size_t n, u32 block) { wipe_by(p, n, block); }
+
+// Of the frees of one thread: the pages they wiped, the most spin locks it held at one, the least
+// that a counter said meanwhile, and the frees that were refused.
+static struct { struct Thread *who; const u32 *of; u32 pages, locks, least, refused; } g_wipes;
+void phys_wipes_watch_for_test(bool on) {
+    if (on) g_wipes.pages = g_wipes.locks = g_wipes.refused = 0;
+    g_wipes.of = NULL;
+    __atomic_store_n(&g_wipes.who, on ? current_thread() : NULL, __ATOMIC_RELEASE);
+}
+u32 phys_wipes_pages_for_test(void) { return g_wipes.pages; }
+u32 phys_wipes_locks_for_test(void) { return g_wipes.locks; }
+void phys_wipes_least_of_for_test(const u32 *of) { g_wipes.least = ~0u; g_wipes.of = of; }
+u32 phys_wipes_least_for_test(void) { return g_wipes.least; }
+u32 phys_wipes_refused_for_test(void) { return g_wipes.refused; }
+static bool wipes_watched(void) {
+    const struct Thread *t = current_thread();
+    return t && t == __atomic_load_n(&g_wipes.who, __ATOMIC_ACQUIRE);
+}
+static void wipe_seen(size_t n) {
+    const struct Thread *t = current_thread();
+    if (!wipes_watched()) return;
+    g_wipes.pages += (u32)n;
+    const u32 is = g_wipes.of ? __atomic_load_n(g_wipes.of, __ATOMIC_RELAXED) : ~0u;
+    if (is < g_wipes.least) g_wipes.least = is;
+    if (t->preempt_count > g_wipes.locks) g_wipes.locks = t->preempt_count;
+}
+#else
+static inline void wipe_seen(size_t n) { (void)n; }
+#endif
+
 void pages_zero(struct page *p, size_t n) {
-    // Through the kernel's direct map, which no TTBR0 change touches.
-    u64 *q = pa_to_kva(page_to_pa(p));
-    for (size_t i = 0; i < n * (PAGE_SIZE / 8); i++) q[i] = 0;
+    pages_wipe(p, n);
 
     // Drained into the inner-shareable domain before the caller has the pages:
     // another CPU may map one at another VA (a user page fault installs the PTE
@@ -301,11 +384,14 @@ static u32 pool_shortfall(u32 n) {
 
 // A refusal is first an offer to reclaim what the machine can spare (an idle
 // image's pages, then cached ones); the charge is asked again until it lands
-// or nothing is left to reclaim. An exempt charge never
-// refuses, so the TCB never reclaims and never waits on it.
+// or nothing is left to reclaim, and once more then, for what another CPU's step
+// took off is back by then. An exempt charge never
+// refuses, so the TCB never reclaims and never waits on it. There are as many steps
+// as the caches are large: the CPU is offered between two, if the caller holds no lock.
 bool capacity_charge(u32 npages, bool exempt) {
     while (!pool_charge(npages, exempt)) {
-        if (capacity_reclaim(pool_shortfall(npages)) == 0) return false;
+        if (capacity_reclaim(pool_shortfall(npages)) == 0) return pool_charge(npages, exempt);
+        sched_loop_offer(SCHED_LOOP_STRIDE - 1u);
     }
     return true;
 }
@@ -324,30 +410,32 @@ bool capacity_reclaim_in_turn(u32 npages) {
 
 bool capacity_charge_in_turns(u32 npages) {
     while (!pool_charge(npages, false)) {
-        if (!capacity_reclaim_in_turn(npages)) return false;
+        if (!capacity_reclaim_in_turn(npages)) return pool_charge(npages, false);
     }
     return true;
 }
 
 bool capacity_within_size(void) {
     while (capacity_pool_charged() > g_user_pool_pages) {
-        if (!capacity_reclaim_in_turn(0)) return false;
+        if (!capacity_reclaim_in_turn(0)) return capacity_pool_charged() <= g_user_pool_pages;
     }
     return true;
 }
 
 // Idle pages lie anywhere, so as many as a block has seldom make one: a call asks for the
-// largest block's at a time, and so often and no more, for its caller may hold as->lock. Pages
-// from anywhere do not make a still larger block, and asking would take what others can use
-// for nothing.
+// largest block's, of which a step gives half at most, and so often and no more, for its caller
+// may hold as->lock. Pages from anywhere do not make a still larger block, and asking would take
+// what others can use for nothing.
 #define BLOCK_RECLAIM_ORDER 9u
-#define BLOCK_RECLAIM_TURNS 16u
+#define BLOCK_RECLAIM_TURNS 32u
 
 struct page *alloc_pages_reclaiming(unsigned order, unsigned flags) {
     struct page *p = alloc_pages(order, flags);
     if (order > BLOCK_RECLAIM_ORDER || (flags & KP_NOWAIT)) return p;
-    for (unsigned turn = 0; !p && turn < BLOCK_RECLAIM_TURNS; turn++) {
-        if (capacity_reclaim(1u << BLOCK_RECLAIM_ORDER) == 0) break;
+    bool more = true;
+    for (unsigned turn = 0; !p && more && turn < BLOCK_RECLAIM_TURNS; turn++) {
+        more = capacity_reclaim(1u << BLOCK_RECLAIM_ORDER) != 0;
+        if (more) sched_loop_offer(SCHED_LOOP_STRIDE - 1u);
         p = alloc_pages(order, flags);
     }
     return p;
@@ -403,6 +491,7 @@ int user_pages_pay(struct MemoryAccount *sponsor, u32 n, bool exempt) {
         if (!account_has_room(sponsor, CLASS_ALLOC, n)) return -(int)T_E_NOMEM;
         while (!pool_has_room(n, exempt)) {
             if (capacity_reclaim(pool_shortfall(n)) == 0) {
+                if (pool_has_room(n, exempt)) break;
                 account_refused(sponsor);
                 return -(int)T_E_NOMEM;
             }
@@ -451,8 +540,44 @@ void *alloc_user_bytes_asking(struct MemoryAccount *sponsor, size_t bytes, unsig
 void free_user_bytes(void *at, size_t bytes) {
     if (at) free_pages(pa_to_page(kva_to_pa(at)), bytes_order(bytes));
 }
+void free_user_bytes_unwritten(void *at, size_t bytes) {
+    if (at) free_pages_unwritten(pa_to_page(kva_to_pa(at)), bytes_order(bytes));
+}
 
+// Whoever frees by the order in the frame (kfree) may have a corrupted one, and that would wipe
+// what lies behind the block before the buddy looked at it. Only a test that watches lives on.
+static bool order_is_sound(unsigned order) {
+    if (order <= MAX_ORDER) return true;
+#ifdef KERNEL_TESTS
+    if (wipes_watched()) { g_wipes.refused++; return false; }
+#endif
+    extinction("free_pages: order > MAX_ORDER (corrupted page metadata?)");
+}
+
+// Wiped while whoever had it still pays for it, so that the pool has no room for the next before
+// this is done. No barrier: the block becomes free under a lock, and its next owner took that.
 void free_pages(struct page *p, unsigned order) {
+    if (!p) return;
+    if (!order_is_sound(order)) return;
+    wipe_seen((size_t)1 << order);
+    pages_wipe(p, (size_t)1 << order);
+    free_pages_unwritten(p, order);
+}
+
+void free_pages_in_turns(struct page *p, unsigned order) {
+    if (!p) return;
+    if (!order_is_sound(order)) return;
+    wipe_seen((size_t)1 << order);
+    const size_t whole = (size_t)1 << order;
+    for (size_t at = 0; at < whole; at += SCHED_LOOP_STRIDE) {
+        const size_t n = whole - at < SCHED_LOOP_STRIDE ? whole - at : SCHED_LOOP_STRIDE;
+        pages_wipe(p + at, n);
+        sched_loop_offer(at + n - 1);
+    }
+    free_pages_unwritten(p, order);
+}
+
+void free_pages_unwritten(struct page *p, unsigned order) {
     if (!p) return;
     // B-1a': the pool's ONE return site. Whoever frees a user page -- a
     // detach, a decommit, a COW put, a pagemap take, a table reclaim,

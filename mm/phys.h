@@ -185,6 +185,7 @@ void *alloc_user_bytes(struct MemoryAccount *sponsor, size_t bytes, unsigned fla
                        bool spare, bool exempt);
 void *alloc_user_bytes_asking(struct MemoryAccount *sponsor, size_t bytes, unsigned flags, bool exempt);
 void free_user_bytes(void *at, size_t bytes);
+void free_user_bytes_unwritten(void *at, size_t bytes);  // as free_pages_unwritten
 
 // The kernel memory a user Proc's existence costs that is not a user page (a
 // thread's kernel stack and slot, ARCH 7.3.5): charged to the same pool, with
@@ -214,9 +215,11 @@ bool capacity_within_size(void);
 // nothing was reclaimable. A function may free less than was asked for, and is asked
 // again before the next one is. The Image cache adds image_cache_reclaim at init,
 // then the Larder larder_reclaim. Runs in
-// the allocating context, under whatever that holds (as->lock for a fault):
-// the function must take no lock an allocator's caller can hold,
-// and must allocate nothing. alloc_pages_reclaiming runs the same steps.
+// the allocating context, under whatever that holds (as->lock for a fault), and one at
+// a time in the whole machine: the function must take no lock an allocator's caller can hold,
+// must allocate nothing, and returns when what it took off is back in the pool, never on its
+// way: a step that gives nothing is the last word on what is left. It gives SCHED_LOOP_STRIDE
+// pages at most, for each is wiped. alloc_pages_reclaiming runs the same steps.
 typedef u32 (*capacity_reclaim_fn)(u32 npages);
 void capacity_set_reclaim(capacity_reclaim_fn fn);   // one step more; at boot, before the first Proc
 
@@ -227,6 +230,8 @@ void capacity_pool_park_for_test(u32 npages);
 void capacity_pool_unpark_for_test(u32 npages);
 // `fn` alone, or nothing at all, in place of every registered step, until the restore.
 void capacity_reclaim_only_for_test(capacity_reclaim_fn fn);
+// The same, but as a registered one is: one call at a time, and in it whatever a step may do.
+void capacity_reclaim_step_for_test(capacity_reclaim_fn fn);
 void capacity_reclaim_restore_for_test(void);
 // The runner releases whatever a test left parked, after every test, and
 // reddens a test that passed while leaking it; answers the pages released.
@@ -238,11 +243,34 @@ u64 phys_block_pages_for_test(u32 flag);
 
 // Public allocation API per ARCHITECTURE.md §6.3.
 struct page *alloc_pages(unsigned order, unsigned flags);
-// The same, but for a block of up to 2 MiB idle memory is reclaimed, 2 MiB at a time
+// The same, but for a block of up to 2 MiB idle memory is reclaimed, 1 MiB at a time
 // and 32 at most, until there is one or nothing idle is left. Charges nothing. Same
 // calling context as alloc_user_pages; with KP_NOWAIT it is alloc_pages.
 struct page *alloc_pages_reclaiming(unsigned order, unsigned flags);
+// What was in a block goes with it: a page that is free holds nothing, whoever had it, so that no
+// file, no message and no key outlives its owner in the memory of the machine. Wiping is most of
+// the cost of a free, and grows with the block: a caller that holds a spinlock takes its blocks
+// off under it and frees them behind it, unless it is a page or two. Where the lock is only its
+// own space's or its own group's, no more than SCHED_LOOP_STRIDE pages go in one hold.
 void free_pages(struct page *p, unsigned order);
+// The same for a large block and a caller that holds no spinlock: the CPU is offered in between.
+void free_pages_in_turns(struct page *p, unsigned order);
+// For a block that has had nothing but zeros written to it since it was allocated.
+void free_pages_unwritten(struct page *p, unsigned order);
+#ifdef KERNEL_TESTS
+// In steps of `block` bytes, which is no more than a CPU's own; 0 as where there is no DC ZVA.
+void pages_wipe_for_test(struct page *p, size_t n, u32 block);
+// Of what the calling thread frees from here on, until it says false: the pages that are wiped
+// for it, and the most spin locks it held at any one free.
+void phys_wipes_watch_for_test(bool on);
+u32 phys_wipes_pages_for_test(void);
+u32 phys_wipes_locks_for_test(void);
+// Asked behind the watch's start: the least that `of` says while a block is wiped for the thread.
+void phys_wipes_least_of_for_test(const u32 *of);
+u32 phys_wipes_least_for_test(void);
+// Frees by an order that no block has: the thread that watches is told, any other's is the end.
+u32 phys_wipes_refused_for_test(void);
+#endif
 // For pages of alloc_pages that nobody may have again, since a device could still write there: whoever
 // paid for them pays no longer, and they stay taken. Pages of the pool stay in its count, for it has
 // no room for others in their place.

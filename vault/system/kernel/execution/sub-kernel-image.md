@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/EXEC-LOAD-DESIGN.md"]
 created: 2026-08-03
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -375,12 +375,13 @@ it needs whenever `pool_charge` refuses a NON-exempt charge, and asks the pool
 again if it freed anything. Under `g_image_lock` the function picks, repeatedly,
 the least recently used IDLE entry that still holds pages -- `handle_count ==
 1`, `mapping_count == 0`, `burrow_image_resident_count > 0` -- and strips it
-(`burrow_image_strip(b, want - freed)`, [[sub-kernel-burrow]]: resident
-pages taken out of the map lowest slot first and freed, the nodes they empty
+(`burrow_image_strip(b, want - taken, &leaving)`, [[sub-kernel-burrow]]: resident
+pages taken out of the map lowest slot first, the nodes they empty
 too, no COW put since FILE never shares, stopping at the pages still wanted
--- round 3's F14), until `want` pages are freed, or 512 (`IMAGE_RECLAIM_STEP`: the
-lock is held through it, and who wants more asks again), or no idle image holds a
-page; an image stripped in part stays the least recently used and yields the
+-- round 3's F14), until `want` pages are taken, or 256 (`IMAGE_RECLAIM_STEP`, one piece of
+a wipe; who wants more asks again), or no idle image holds a
+page. They are freed behind the lock, for each is wiped as it is freed and every start of a
+program needs the lock ([[sub-kernel-mm-phys]]; until 2026-12-29 up to 512 were freed under it); an image stripped in part stays the least recently used and yields the
 rest on the next pick. The entry STAYS cached, empty once every page has
 gone: the next lookup hits it and its next fault pages the same bytes in
 again from the pinned Spoor -- the Image outlives its pages.
