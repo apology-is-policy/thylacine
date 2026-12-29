@@ -11,39 +11,58 @@ def load(name, path):
     return module
 sanitizer_cc = load("host_sanitizer_cc", "tools/host-sanitizer-cc.py")
 MUTANTS = [
-    ("the-system-first", "g_sysdisk.bind[i].whole ? T_MREPL : T_MAFTER", "T_MREPL", "a file of the owner's"),
-    ("one-level-alone", "    if (p >= 0) rc = sysdisk_plan(s, p, path, to, depth + 1);\n", "    if (p >= 0) rc = depth ? 0 : sysdisk_plan(s, p, path, to, depth + 1);\n", "a file of the owner's"),
-    ("an-empty-one-hides", "    if (any) return 0;\n", "    if (any || depth > 1) return 0;\n", "an empty directory"),
-    ("asks-the-pool-alone", "    if (s == -1) return 0;\n", "    if (s == -1) return sysdisk_left(\"the pool has something else at \", path);\n", "one that the system does not have"),
-    ("hidden-without-a-word", "    else if (depth != 0) rc = sysdisk_left(\"the pool has something else at \", path);\n", "    else if (depth != 0) rc = 0;\n", "a file in a directory's place"),
-    ("nor-at-the-top", "        } else if (made == -17 /* -T_E_EXIST */) rc = sysdisk_left(\"the pool has something else at \", path);\n", "        } else if (made == -17) rc = 0;\n", "a link in a directory's place"),
+    ("the-system-first", "t_mount(path, len, src, all ? T_MREPL : T_MAFTER)", "t_mount(path, len, src, T_MREPL)", "a file of the owner's"),
+    ("without-the-pools-own", "all ? 0 : sysdisk_mine(path, len)", "all || path[0] ? 0 : sysdisk_mine(path, len)", "a fresh pool"),
+    ("no-creates", "T_MREPL | T_MCREATE", "T_MREPL", "a fresh pool"),
+    ("a-mount-refused-is-not-read", "        if (rc == 0) rc = t_mount(", "        rc = t_mount(", "mount 1 is refused"),
+    ("the-handle-of-its-own-is-kept", "    (void)t_close(own);\n", "", "a fresh pool"),
+    ("one-level-alone", "        rc = sysdisk_plan(s, p, path, to, depth + 1, below);\n", "        rc = depth ? 0 : sysdisk_plan(s, p, path, to, depth + 1, below);\n", "a fresh pool"),
+    ("lib-by-the-pools-names", "{ \"lib\", SYSDISK_EACH }", "{ \"lib\", SYSDISK_MINE }", "a fresh pool"),
+    ("etc-by-the-pools-names", "{ \"etc\", SYSDISK_EACH }", "{ \"etc\", SYSDISK_MINE }", "a fresh pool"),
+    ("the-manual-is-the-systems-alone", "{ \"manual\", SYSDISK_MINE }", "{ \"manual\", SYSDISK_ALONE }", "a fresh pool"),
+    ("the-deck-is-the-systems-alone", "{ \"deck\", SYSDISK_MINE }", "{ \"deck\", SYSDISK_ALONE }", "the deck"),
+    ("all-is-shared", "    return SYSDISK_ALONE;\n", "    return SYSDISK_MINE;\n", "a fresh pool"),
+    ("each-below-the-manual-too", "how == SYSDISK_EACH, noted", "how != SYSDISK_ALONE, noted", "below the manual"),
+    ("below-the-toolchain-whole", "how == SYSDISK_ALONE ? SYSDISK_MINE : how;", "how;", "a toolchain of the owner's"),
+    ("no-place-is-made", "        long made = t_walk_create(pool, name, el,", "        if (depth) goto back;\n        long made = t_walk_create(pool, name, el,", "a fresh pool"),
+    ("the-new-place-is-kept-open", "        (void)t_close(made);\n        p = ", "        p = ", "a fresh pool"),
+    ("a-place-without-room", "        if (!sysdisk_room(depth + 1)) {", "        if (depth == 0 && !sysdisk_room(1)) {", "more than there is room for, and the pool has none"),
+    ("the-systems-files-are-its-directories", "    if (s == -1 || s == -4) return 0;\n", "    if (s == -1) return 0;\n", "a fresh pool"),
+    ("asks-the-pool-alone", "    if (s == -1 || s == -4) return 0;\n", "    if (s == -4) return 0;\n", "one that the system does not have"),
+    ("hidden-without-a-word", "    } else rc = sysdisk_left(p == -4", "    } else rc = p == -4 ? 0 : sysdisk_left(p == -4", "a file in a directory's place"),
+    ("something-else-is-unread", "p == -4 ? \"the pool has something else at \"", "p == -99 ? \"the pool has something else at \"", "a file in a directory's place"),
     ("follows-a-link", "    long fd = t_open(at, name, len, T_OPATH | T_ONOFOLLOW);", "    long fd = t_open(at, name, len, T_OPATH);", "a link in a directory's place"),
     ("no-name-is-an-error", "    if (fd == -2) return -1;", "    if (fd == -99) return -1;", "a fresh pool"),
     ("a-path-ends-early", "len + 2 + el > SYSDISK_PATH", "len + 3 + el > SYSDISK_PATH", "the longest path that there is room for"),
     ("a-path-ends-late", "len + 2 + el > SYSDISK_PATH", "len + 1 + el > SYSDISK_PATH", "one byte more"),
-    ("unlisted-ends-the-start", "    if (list < 0) return depth ? sysdisk_blind(", "    if (list < 0) return depth > 9 ? sysdisk_blind(", "one that cannot be listed"),
-    ("unlisted-hides-all", "    if (list < 0) return depth ? sysdisk_blind(unlisted, path, len, depth)", "    if (list < 0) return depth ? sysdisk_left(unlisted, path)", "one that cannot be listed"),
-    ("broken-off-is-the-end", "    if (dn < 0) return any ?", "    if (dn < -99) return any ?", "one that breaks off"),
-    ("broken-off-twice", "    if (dn < 0) return any ? sysdisk_below(unlisted, path) :", "    if (dn < 0) return 0 ? sysdisk_below(unlisted, path) :", "one that breaks off"),
-    ("broken-off-at-once", "sysdisk_below(unlisted, path) : sysdisk_blind(unlisted, path, len, depth);", "sysdisk_below(unlisted, path) : sysdisk_below(unlisted, path);", "one that breaks off at once"),
-    ("the-systems-top-ends-early", "    if (dn < 0 && depth == 0) return sysdisk_no(", "    if (dn < -99) return sysdisk_no(", "the system's top breaks off"),
-    ("a-list-is-kept", "{ (void)t_close(list); return sysdisk_left(sysdisk_many, path); }", "return sysdisk_left(sysdisk_many, path);", "more that both have files in"),
-    ("no-reserve-for-one-behind", "sysdisk_note(path, len, 0, depth) != 0", "sysdisk_note(path, len, 0, 2) != 0", "a top that is full"),
+    ("too-long-hides-what-is-seen", "p == -1 && depth != 0 ? sysdisk_alone(too_long, path)", "p == -99 && depth != 0 ? sysdisk_alone(too_long, path)", "a long path that the pool has not"),
+    ("unlisted-ends-the-start", "    if (dn < 0 && its) return", "    if (dn < 0) return", "one that cannot be listed"),
+    ("unlisted-hides-all", "    if (!noted && sysdisk_note(path, len, dn == 0,", "    if (!noted && dn == 0 && sysdisk_note(path, len, dn == 0,", "a toolchain that cannot be listed"),
+    ("unlisted-is-empty", "sysdisk_note(path, len, dn == 0, depth)", "sysdisk_note(path, len, 1, depth)", "a toolchain that cannot be listed"),
+    ("an-empty-one-is-shared", "sysdisk_note(path, len, dn == 0, depth)", "sysdisk_note(path, len, 0, depth)", "a fresh pool"),
+    ("broken-off-is-the-end", "    return dn < 0 ? sysdisk_below(", "    return dn < -99 ? sysdisk_below(", "one that breaks off"),
+    ("the-systems-list-is-the-pools", "    if (dn < 0 && its) return", "    if (dn < 0 && depth == 0) return", "a directory of the system's cannot be listed"),
+    ("the-systems-top-ends-early", "    if (dn < 0 && its) return", "    if (dn < 0 && its && depth) return", "the system's top breaks off"),
+    ("a-list-is-kept", "{ (void)t_close(list); return sysdisk_left(sysdisk_many, path); }", "return sysdisk_left(sysdisk_many, path);", "one more at the top, with a file in it"),
+    ("no-reserve-for-one-with-files", "if (sysdisk_note(path, len, 0, depth) != 0) { (void)", "if (sysdisk_note(path, len, 0, 2) != 0) { (void)", "a top that is full"),
+    ("no-reserve-for-a-shared-one", "        if (sysdisk_note(path, len, 0, depth) != 0) return", "        if (sysdisk_note(path, len, 0, 2) != 0) return", "more than there is room for"),
     ("a-top-one-short", "(depth == 1 ? SYSDISK_BINDS :", "(depth == 1 ? SYSDISK_BINDS - 1u :", "a top that is full"),
     ("not-looked-at-is-none", "? -3 : -2;", "? -3 : -1;", "one that cannot be looked at"),
     ("not-let-in-is-unread", "fd == -13 /* -T_E_ACCES */ ? -3 : -2", "-2", "one that no name is looked for in"),
     ("not-let-in-at-the-top", "p == -3 && depth != 0", "p == -3", "a pool that no name is looked for in"),
     ("not-let-in-for-each-name", "        rc = 1;\n", "        rc = 0;\n", "one that no name is looked for in"),
     ("not-let-in-ends-the-start", "return rc < 0 ? rc : 0;", "return rc;", "one that no name is looked for in"),
-    ("a-full-pool-ends-the-start", "        else rc = sysdisk_left(\"the pool takes no directory \", path);\n", "        else rc = sysdisk_no(\"the pool takes no directory \", path);\n", "a pool that takes no directory"),
+    ("a-full-pool-ends-the-start", "depth == 0 ? sysdisk_left(refused, path)", "depth == 0 ? sysdisk_no(refused, path)", "a pool that takes no directory"),
+    ("a-full-pool-hides-what-is-seen", ": sysdisk_alone(refused, path)", ": sysdisk_left(refused, path)", "a pool that takes no directory"),
     ("no-end-of-the-depth", "#define SYSDISK_DEPTH 8u", "#define SYSDISK_DEPTH 12u", "nine deep"),
     ("the-top-has-no-room-left", "(depth == 1 ? SYSDISK_BINDS : SYSDISK_BINDS - SYSDISK_TOP)", "(depth == 1 ? 48u : 48u)", "more than there is room for"),
-    ("the-first-read-alone", "    while (rc == 0 && (dn = t_readdir(", "    while (rc == 0 && dn == 0 && (dn = t_readdir(", "more than there is room for"),
+    ("the-first-read-alone", "    while (rc == 0 && list >= 0 && (dn = t_readdir(", "    while (rc == 0 && list >= 0 && dn == 0 && (dn = t_readdir(", "more than there is room for"),
     ("the-system-unread-is-nothing", "    if (s < 0) return sysdisk_no(\"a directory of its own cannot be read, in \", path);\n", "    if (s < 0) return 0;\n", "a directory of the system's cannot be read"),
     ("the-start-of-the-text", "    int same = n == m;\n", "    int same = n <= m;\n", "a longer text"),
     ("any-build", "same = ours[i] == its[i];", "same = 1;", "another build's"),
     ("an-empty-text", "    if (n <= 0 || m <= 0) return", "    if (n < 0 || m < 0) return", "no text"),
     ("a-handle-is-kept", "    (void)t_close(s);\n    return rc;\n", "    return rc;\n", "a fresh pool"),
+    ("the-pools-handle-is-kept", "    if (p >= 0) (void)t_close(p);\n", "", "a fresh pool"),
     ("the-path-stays", "    path[len] = 0;\nout:", "out:", "a directory of the system's cannot be read"),
     ("no-mark", "    if (making < 0 && pool_file(pool, pool_making, \"\", 0) != 0) return -1;\n", "", "a new pool"),
     ("the-mark-comes-late", "    if (making < 0 && pool_file(pool, pool_making, \"\", 0) != 0) return -1;\n\n    static const char *const tmp[] = { \"tmp\" }, *const aurora[] = { \"lib\", \"aurora\" }, *const corvus[] = { \"var\", \"lib\", \"corvus\" };\n    long dir = pool_dir(pool, tmp, 1);\n",
@@ -72,6 +91,17 @@ MUTANTS = [
 ]
 # These write past a buffer, which a sanitized build reports before the case can fail.
 REPORTED = {"a-path-ends-late": "global-buffer-overflow"}
+def shared():
+    """The directories of the system's below /lib and /etc, each of which is a union: they have to fit into joey's table
+    with room for what a host owner adds, and into its paths and its depth. Of a line that lets in a whole directory only that
+    one is known here; the start says a word when there are too many."""
+    found = set()
+    for line in (ROOT / "tools/people-image.list").read_text().splitlines():
+        words = line.split("#")[0].split()
+        if len(words) != 2 or not words[1].startswith(("/lib/", "/etc/")): continue
+        parts = words[1].strip("/").split("/")
+        for n in range(2, len(parts) + words[1].endswith("/")): found.add("/" + "/".join(parts[:n]))
+    return found
 def cut(text, a, b):
     assert text.count(a) == 1 and text.count(b) == 1, (a, text.count(a), text.count(b))
     return text[text.index(a):text.index(b)]
@@ -79,6 +109,8 @@ def main():
     p = argparse.ArgumentParser(); p.add_argument("--mutants", action="store_true"); p.add_argument("--sanitize", action="store_true")
     p.add_argument("--logs", type=Path, required=True); a = p.parse_args(); a.logs.mkdir(parents=True, exist_ok=True)
     joey = (ROOT / "usr/joey/joey.c").read_text()
+    dirs = shared()
+    assert "/lib/halcyon/themes" in dirs and len(dirs) <= 32 and max(len(d) for d in dirs) < 100 and max(d.count("/") for d in dirs) < 7, sorted(dirs)
     source = cut(joey, "#define SYSDISK_BINDS ", 'static const char sysdisk_srv[]') + cut(joey, "static int sysdisk_no(", "static int sysdisk_wanted(void) {") \
         + cut(joey, "// Reads a small file whole: its length", "// What both servers have once they are started.") \
         + cut(joey, "static int sysdisk_dots(", "#if THYLA_BOOT_PROBES\n// The drainer's promise")

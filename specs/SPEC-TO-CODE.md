@@ -429,6 +429,26 @@ and a fresh Territory do not, so the clean counts should stay. *(pending: the wh
 kora since 17:13Z; so far the new cfg fails as claimed and `territory_cov_alias` is clean with its
 202,800 states.)*
 
+**A person's own files in front of the system's (operator votes 2026-12-26 and 2026-12-29,
+SYSTEM-DISK-DESIGN 7.6).** `MountOwn(p, pt)` is `kernel/territory.c::mount` with exactly
+`MREPL|MCREATE` and the point's own directory as the source: the group becomes that directory
+alone, as a member that takes creates. A later `MAFTER` (the system's directory) comes behind
+it. Every other mount of a directory on itself is refused as before (`NoSelfMount`).
+`UnmountOwn` is an unmount once the entry stands alone; while others are mounted beside it an
+unmount takes one of them and the entry stays (`OwnStays`, a property of the step). `unioned`
+says "no", "union" or "own", so `CoveredIsItsPoint` can ask for MCREATE exactly where the entry
+was mounted for it. `OWN_MOUNTS` is FALSE in the cfgs of before, whose distinct-state counts
+are therefore the same as they were, which is the check that nothing else moved.
+
+| Config | Flags | Expected | Distinct states |
+|---|---|---|---|
+| `territory_own.cfg` | `OWN_MOUNTS`, `Procs = {p1}` | clean | @@OWN@@ |
+| `territory_own_fork.cfg` | `OWN_MOUNTS`, `Spoors = {s1}` | clean | @@FORK@@ |
+| `territory_buggy_own_lost.cfg` | `BUGGY_OWN_LOST` | `OwnStays` violated | (fast) |
+| `territory_buggy_own_adds.cfg` | `BUGGY_OWN_ADDS` | `CoveredIsItsPoint` violated | (fast) |
+| `territory_buggy_own_plain.cfg` | `BUGGY_OWN_PLAIN` | `CoveredIsItsPoint` violated | (fast) |
+| `territory_buggy_own_file.cfg` | `BUGGY_OWN_FILE` | `NoCoveredFile` violated | (fast) |
+
 Impl mapping: `EmountOK` -> `sys_mount_for_proc`'s check (`source_dir !=
 point_dir || (!point_dir && !(flags & MREPL))`, `-T_E_NOTDIR`, the lookup's
 reference released); `CovGuard` -> `starts_union`'s QTDIR conjunct in

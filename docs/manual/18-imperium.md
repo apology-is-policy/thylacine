@@ -58,9 +58,11 @@ The supported request operands are:
 | `post` | `CAP_POST_SERVICE` | Publish services for other processes. |
 | `power` | `CAP_POWER` | Shut the machine down or restart it with `fshalt`. |
 
-`dac` applies to what already exists. It lets an elevated shell change existing
-files on the system pool, but no user can create a file or directory there,
-elevated or not.
+With `dac` an elevated shell changes existing files on the system pool and
+creates new ones there. A new file belongs to `system`, whoever creates it. The
+files on the system's own disk cannot be changed with any capability; to use a
+file of your own in place of one of them, see Namespaces. In another user's home
+an elevated shell changes what exists, and its creates are refused.
 
 With no operands, the tool requests the full Imperium level. Naming operands
 restricts the request to that subset. The dialog shows the actual grant and its

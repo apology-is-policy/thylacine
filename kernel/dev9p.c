@@ -243,12 +243,18 @@ s64 dev9p_create_errno(struct Spoor *c) {
 
 // M7: see the header contract. The dc test comes first so that a dev9p Spoor
 // whose priv fails the magic check refuses rather than passing as "not 9P".
-bool dev9p_create_admits(struct Spoor *c, u32 principal) {
+bool dev9p_create_admits(struct Spoor *c, u32 principal, caps_t caps) {
     if (!c) return false;
     if (c->dc != DEV9P_DC) return true;
     struct dev9p_priv *p = priv_of(c);
     if (!p || !p->client || principal == PRINCIPAL_INVALID) return false;
-    return principal == p->client->client_end || principal == p->client->server_end;
+    u32 client_end = p->client->client_end, server_end = p->client->server_end;
+    if (principal == client_end || principal == server_end) return true;
+    // The two that perm_check lets past every mode. One system end is not
+    // enough: login attaches a home as system, and the home's server would name
+    // its user as the creator.
+    return (caps & (CAP_HOSTOWNER | CAP_DAC_OVERRIDE)) &&
+           client_end == PRINCIPAL_SYSTEM && server_end == PRINCIPAL_SYSTEM;
 }
 
 // Like create, open is performed on a freshly walked, unpublished Spoor.
