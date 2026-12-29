@@ -2341,7 +2341,7 @@ index 83f4ef3..27d59f9 100644
      CheckedPtr speculativeLoadManager = m_speculativeLoadManager.get();
      bool canUseSpeculativeRevalidation = frameID && speculativeLoadManager && canRequestUseSpeculativeRevalidation(request);
 diff --git a/Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.cpp b/Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.cpp
-index 014fb9d..dbc6e1f 100644
+index 014fb9d..2ce635c 100644
 --- a/Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.cpp
 +++ b/Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.cpp
 @@ -363,12 +363,36 @@ RefPtr<Storage> Storage::open(const String& baseCachePath, Mode mode, size_t cap
@@ -2437,14 +2437,14 @@ index 014fb9d..dbc6e1f 100644
 +    assertIsMainThread();
 +    // A partition clear needs the same records as a lookup. Take headers on the main loop
 +    // before a queued write can become active. The newest write for a key wins.
-+    HashMap<Key, std::pair<Record, size_t>> writes;
++    HashMap<Key, std::pair<std::unique_ptr<Record>, size_t>> writes;
 +    auto remember = [&](const auto& operation) {
 +        assertIsMainThread();
 +        auto& record = operation->record();
 +        if (record.key.partition() != partition || (!type.isEmpty() && record.key.type() != type))
 +            return;
 +        writes.ensure(record.key, [&] {
-+            return std::pair { Record { record.key, record.timeStamp, record.header, { }, record.bodyHash }, record.body.size() };
++            return std::pair { makeUnique<Record>(record.key, record.timeStamp, record.header, Data { }, record.bodyHash), record.body.size() };
 +        });
 +    };
 +    for (auto& operation : m_pendingWriteOperations)
@@ -2462,7 +2462,7 @@ index 014fb9d..dbc6e1f 100644
 +            return;
 +        }
 +        for (auto& [item, size] : writes.values())
-+            handler(&item, { size, -1, 0, { }, { } });
++            handler(item.get(), { size, -1, 0, { }, { } });
 +        handler(nullptr, { });
 +    });
 +#else
