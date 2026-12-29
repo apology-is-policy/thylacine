@@ -482,18 +482,21 @@ static bool wb_note_cancelled(int err) {
 static u64 g_wb_flush_sleeps;          // waits for another thread's flight
 
 #ifdef KERNEL_TESTS
-static void (*g_wb_window[DEV9P_WINDOWS])(void *);
-static void  *g_wb_window_arg[DEV9P_WINDOWS];
+struct wb_window {
+    void (*open)(void *);
+    void  *arg;
+};
+static struct wb_window g_wb_windows[DEV9P_WINDOWS];
 
 void dev9p_wb_test_window(enum dev9p_window w, void (*fn)(void *), void *arg) {
-    g_wb_window_arg[w] = arg;
-    __atomic_store_n(&g_wb_window[w], fn, __ATOMIC_RELEASE);
+    g_wb_windows[w].arg = arg;
+    __atomic_store_n(&g_wb_windows[w].open, fn, __ATOMIC_RELEASE);
 }
 
 // Taken by exchange, here or by the runner's release: exactly one of them.
 static void wb_test_window(enum dev9p_window w) {
-    void (*fn)(void *) = __atomic_exchange_n(&g_wb_window[w], NULL, __ATOMIC_ACQ_REL);
-    if (fn) fn(g_wb_window_arg[w]);
+    void (*fn)(void *) = __atomic_exchange_n(&g_wb_windows[w].open, NULL, __ATOMIC_ACQ_REL);
+    if (fn) fn(g_wb_windows[w].arg);
 }
 
 static u32 g_wb_fail_buffers;
@@ -2953,7 +2956,7 @@ u32 dev9p_wb_test_release_knobs(void) {
     if (__atomic_exchange_n(&g_wb_fail_buffers, 0u, __ATOMIC_RELAXED) != 0)
         left |= DEV9P_TEST_KNOB_BUFFER;
     for (u32 w = 0; w < DEV9P_WINDOWS; w++)
-        if (__atomic_exchange_n(&g_wb_window[w], NULL, __ATOMIC_ACQ_REL))
+        if (__atomic_exchange_n(&g_wb_windows[w].open, NULL, __ATOMIC_ACQ_REL))
             left |= DEV9P_TEST_KNOB_WINDOW << w;
     s64 bias = __atomic_exchange_n(&g_wb_test_budget_bias, 0, __ATOMIC_RELAXED);
     if (bias != 0) {
