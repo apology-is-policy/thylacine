@@ -437,6 +437,8 @@ int pci_irq_complete(struct KObj_IRQ *k, u64 generation, u64 sequence) {
     }
     spin_unlock(&k->rendez.lock);
     spin_unlock_irqrestore(&domain_lock, ds);
+    // A waiter over a delivered event sleeps until it is due, which it is by now: the wake
+    // of a refusal finds none that would not go on by itself.
     if (rc == -T_E_IO) fault_function(k->pci->pci);
     else if (rc == -T_E_CANCELED) kobj_irq_wake(k);
     return rc;

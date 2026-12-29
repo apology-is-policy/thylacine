@@ -862,6 +862,8 @@ static void loom_private_executor_join(struct Loom *l) {
     // originate in the executor itself; that enqueues here, never self-joins.
     // Keep all ring/index/native storage alive until its actual thread exits.
     if (l->sqpoll) {
+        // The close, which every retirement comes after, has told the executor to end
+        // already (loom_private_close_notify): this repeats it.
         __atomic_store_n(&l->sqpoll_stopping,true,__ATOMIC_RELEASE);
         wakeup(&l->sqpoll_park);
         while (!__atomic_load_n(&l->sqpoll_exited,__ATOMIC_ACQUIRE))
@@ -3891,10 +3893,10 @@ static void loom_wait_for_completions(struct Loom *l, u32 min_complete,
                 loom_fanin_release(&fs);
                 pumps += frames;
                 if (pumps >= pump_budget) {
-                    // Flood budget hit. Hand the reader baton to any sleeping
-                    // sibling (so it retries instead of stranding), then return
-                    // what is posted (io_uring-style degradation under a
-                    // Byzantine server). Trusted servers never reach here.
+                    // Flood budget hit: return what is posted (io_uring-style
+                    // degradation under a Byzantine server). Trusted servers
+                    // never reach here. A sleeping sibling has hooked the clients
+                    // too, and hears of a role given back without this wake.
                     poll_wake_deferred(&l->cq_owed);
                     break;
                 }
