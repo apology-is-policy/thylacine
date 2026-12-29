@@ -912,6 +912,28 @@ PY
 # On a Mac that nobody has used yet the keys of macOS's menu shortcut can do nothing for the first program that they
 # are pressed in front of, an app of two empty menus as well as this one, and work in every start after it. So one
 # start comes before those that count, and what it saw is said.
+# macs_leg: View > Send Mac Shortcuts to Thylacine, in real_leg's bundle. macOS has Command-Space until the switch is on;
+# then it, Command-Tab and Shift-Command-4 are the guest's, and nothing of macOS's comes up. macOS's call is for the whole
+# Mac, so another app is brought to the front and has Command-Space, and so has the Mac once the app is killed.
+macs_leg() {
+    local rc=0 got want c
+    start_qemu real || return 1
+    open -n "$b" --args --attach "$d/q.sock" --exit-after 90 --choose "Send Mac"; sleep 5
+    ./realkeys a space+command escape > macs0.out 2>&1
+    pkill -USR1 -x Thylacine; sleep 1; ./realkeys a tab+command tab+command+shift space+command 4+command+shift > macs1.out 2>&1
+    open -a Finder; sleep 2; ./realkeys space+command escape > macs2.out 2>&1
+    open -a "$b"; sleep 2; ./realkeys space+command > macs3.out 2>&1
+    pkill -KILL -x Thylacine; sleep 2; ./realkeys space+command escape > macs4.out 2>&1; got=$(seen 640 480); quit_qemu
+    want='a down;a up;meta_l down;tab down;tab up;meta_l up;meta_l down;shift down;tab down;tab up;shift up;meta_l up;'
+    want+='meta_l down;spc down;spc up;meta_l up;meta_l down;shift down;4 down;4 up;shift up;meta_l up;'
+    want+='meta_l down;spc down;spc up;meta_l up;'
+    for c in 0 2 4; do grep -q '^space+command: .*Spotlight:' macs$c.out || { echo "real: FAIL: Command-Space is not macOS's (macs$c)"; rc=1; }; done
+    [ "$(cat macs1.out macs3.out | grep -c ': front Thylacine, new windows $')" = 6 ] || { echo "real: FAIL: a shortcut that is sent did something on the Mac"; rc=1; }
+    case $got in *"$want") ;; *) echo "real: FAIL: the Mac's shortcuts differ"; echo "  got:  $got"; echo "  want: ...$want"; rc=1 ;; esac
+    [ $rc -eq 0 ] && echo "real: with the switch on Command-Tab, Command-Space and Shift-Command-4 are the guest's while the window has the keys, and the Mac's at any other time" || cat macs?.out
+    return $rc
+}
+
 real_leg() {
     [ "${GITHUB_ACTIONS:-}" = true ] || { echo "real: SKIP: Shift-Command-Q is pressed, which logs a person out: only on GitHub's Macs"; return 77; }
     local d=$repo/build/macrunner-app-test/real b rc=0 first got want late lateq there=1
@@ -934,6 +956,7 @@ real_leg() {
     ./realkeys escape a >> menuq.out 2>&1
     pkill -x Thylacine; sleep 2; lateq=$(seen 640 480); lateq=${lateq#"$first$got"}; quit_qemu
     ./realkeys q+command+shift > without.out 2>&1
+    macs_leg || rc=1
     want='a down;a up;meta_l down;h down;h up;meta_l up;meta_l down;grave_accent down;grave_accent up;meta_l up;'
     want+='meta_l down;shift down;q down;q up;shift up;meta_l up;meta_l down;h down;h up;meta_l up;'
     late=${got#"$want"}
