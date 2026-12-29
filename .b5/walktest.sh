@@ -29,7 +29,7 @@ run() {
     local n=$1 taken=${2-} kind kinds=kept; [ "$only" = "  " ] || [[ $only == *" $n "* ]] || { cat > /dev/null; return 0; }
     cat > "$n.run"; if grep -qE '^(back|forward|go=)' "$n.run" || [ "$n" = hurries ]; then kinds="kept fresh"; fi
     # Their server gives a page once.
-    case $n in stays | stays-here | overtaken | adds-on | reloads-on | ends-on | crosses | drops* | replaces-* | writes-on | poses) kinds=fresh;; leaves-on) kinds=kept;; goes-out | stores) kinds="kept stored";; fills-frame | remembers) kinds=stored;; esac
+    case $n in stays | stays-here | overtaken | adds-on | reloads-on | ends-on | crosses | drops* | replaces-* | writes-on | poses) kinds=fresh;; leaves-on) kinds=kept;; goes-out | stores) kinds="kept stored";; fills-frame | remembers | counted-local | stores-vary | clears-together) kinds=stored;; saves-together) kinds="kept stored";; idle-shared | idle-install) kinds=fresh;; esac
     for kind in ${WALK_KINDS:-$kinds}; do [ ${#runs[@]} -lt 4 ] || all; one "$n" "$kind" $taken & runs+=("$! $n-$kind"); done
 }
 one() {
@@ -373,6 +373,27 @@ open=$web/v.html => v - - | web/v.html | - | 11/11
 js=document.title='...'; setTimeout(() => fetch('/counted?quick').then(r => r.text()).then(n => { document.title = 'asked ' + n; }), 1200) => asked 5 | web/v.html | - | 11/11
 js=document.title='...'; fetch('/counted?quick').then(r => r.text()).then(n => { document.title = 'asked ' + n; }) => asked 5 | web/v.html | - | 11/11
 STEPS
+# Overlapping clears have to finish before the site asks again. The other site keeps its answer.
+run clears-together <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=${counted/counted/batch-counted} => asked 1 | web/w.html | - | 1/1
+open=$other/w.html => ~w - - \| $o/w\.html \| - \| 2/2
+js=${counted/counted/batch-counted} => ~asked 2 \| $o/w\.html \| - \| 2/2
+open=$web/v.html => v - - | web/v.html | - | 3/3
+js=${counted/counted/batch-counted} => asked 1 | web/v.html | - | 3/3
+js=document.title='...'; Promise.all([1,2,3,4].map(n => fetch('/forget-cache?clear=' + n))).then(a => { document.title = 'cleared ' + a.filter(r => r.ok).length; }) => cleared 4 | web/v.html | - | 3/3
+open=$other/v.html => ~v - - \| $o/v\.html \| - \| 4/4
+js=${counted/counted/batch-counted} => ~asked 2 \| $o/v\.html \| - \| 4/4
+open=$web/w.html => w - - | web/w.html | - | 5/5
+js=${counted/counted/batch-counted} => asked 3 | web/w.html | - | 5/5
+STEPS
+# The second server has a counter of its own. Two separate local documents ask at the same address.
+run counted-local <<STEPS
+open=file://$one/a.html => a - - | /one/a.html | /one/ | 1/1
+js=${counted/$port/$port2} => asked 1 | /one/a.html | /one/ | 1/1
+open=file://$two/b.html => b - - | /two/b.html | /two/ | 2/2
+js=${counted/$port/$port2} => asked 2 | /two/b.html | /two/ | 2/2
+STEPS
 # A worker that pages share is found by its origin, its address and its name. Local pages have none, a website has.
 joins="document.title = '...'; const worker = new SharedWorker('data:text/javascript,' + encodeURIComponent('let n = 0; onconnect = event => event.ports[0].postMessage(++n)'), 'count'); worker.onerror = () => { document.title = 'no worker'; }; worker.port.onmessage = event => { document.title = 'joined as ' + event.data; }"
 run shares <<STEPS
@@ -380,6 +401,10 @@ open=file://$one/a.html => a - - | /one/a.html | /one/ | 1/1
 js=$joins => no worker | /one/a.html | /one/ | 1/1
 open=$web/w.html => w - - | web/w.html | - | 2/2
 js=$joins => joined as 1 | web/w.html | - | 2/2
+STEPS
+run sandbox-worker <<STEPS
+open=$web/sandbox.html => sandbox | web/sandbox.html | - | 1/1
+js=$joins => no worker | web/sandbox.html | - | 1/1
 STEPS
 # Two windows join one counter. A second script asks for a different embedder policy.
 counter="document.title = '...'; window.counter = new SharedWorker('/counter.js'); (window.counters ??= []).push(counter); counter.onerror = () => { document.title = 'failed'; }; counter.port.onmessage = e => { document.title = 'visitor ' + e.data; }"
@@ -393,6 +418,60 @@ js=$counter => visitor 2 | web/v.html | - | 1/1
 js=${counter/counter.js/counter-corp.js} => visitor 1 | web/v.html | - | 1/1
 window=0 => visitor 1 | web/w.html | - | 1/1
 js=$counter => visitor 3 | web/w.html | - | 1/1
+STEPS
+# The page leaves while the shared worker is starting. No other window keeps it alive.
+run idle-shared <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=window.counter = new SharedWorker('/counter-corp.js'); location.href = '/v.html' => v - - | web/v.html | - | 2/2
+later=10000 => v - - | web/v.html | - | 2/2
+hosts => v - - | web/v.html | - | 2/2 (worker hosts 0)
+STEPS
+# A second website keeps the requesting process open while the installation has no client.
+run idle-install <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+windows= => w - - | web/w.html | - | 1/1
+js=window.other = window.open('$other/v.html') => w - - | web/w.html | - | 1/1
+js=document.title='...'; navigator.serviceWorker.register('/waits.js?alone').then(r => { document.title=r.installing.state; }) => installing | web/w.html | - | 1/1
+hosts => installing | web/w.html | - | 1/1 (worker hosts 1)
+js=location.href = '$other/w.html' => ~w - - \| $o/w\.html \| - \| 2/2
+later=70000 => ~w - - \| $o/w\.html \| - \| 2/2
+hosts => ~w - - \| $o/w\.html \| - \| 2/2 \(worker hosts 0\)
+STEPS
+run named-localhost <<STEPS
+open=http://a.localhost:$port/w.html => w - - | http://a.localhost:$port/w.html | - | 1/1
+STEPS
+# Keep four workers with a different embedder policy in four independent windows.
+first="document.title='...'; navigator.serviceWorker.register('/first.js').then(() => navigator.serviceWorker.ready).then(() => { document.title='ready'; })"
+second="document.title='...'; navigator.serviceWorker.register('/waits.js?second').then(r => { const w = r.installing; w.onstatechange = () => { if (w.state === 'installed') document.title='waiting'; }; w.postMessage('go'); })"
+run activates-again <<STEPS
+open=http://a.localhost:$port/w.html => w - - | http://a.localhost:$port/w.html | - | 1/1
+js=${counter/counter.js/counter-corp.js} => visitor 1 | http://a.localhost:$port/w.html | - | 1/1
+tab=http://b.localhost:$port/w.html => w - - | http://b.localhost:$port/w.html | - | 1/1
+js=${counter/counter.js/counter-corp.js} => visitor 1 | http://b.localhost:$port/w.html | - | 1/1
+tab=http://c.localhost:$port/w.html => w - - | http://c.localhost:$port/w.html | - | 1/1
+js=${counter/counter.js/counter-corp.js} => visitor 1 | http://c.localhost:$port/w.html | - | 1/1
+tab=http://d.localhost:$port/w.html => w - - | http://d.localhost:$port/w.html | - | 1/1
+js=${counter/counter.js/counter-corp.js} => visitor 1 | http://d.localhost:$port/w.html | - | 1/1
+hosts => visitor 1 | http://d.localhost:$port/w.html | - | 1/1 (worker hosts 4)
+tab=$web/w.html => w - - | web/w.html | - | 1/1
+js=$first => ready | web/w.html | - | 1/1
+reload => w - - | web/w.html | - | 1/1
+js=$second => waiting | web/w.html | - | 1/1
+crash => ~.* \(the page's process ended\)
+later!=3000 => wait
+open=$web/v.html => v - - | web/v.html | - | 2/2
+js=document.title='...'; fetch('/active-check').then(r => r.text()).then(t => { document.title=t; }) => second active | web/v.html | - | 2/2
+STEPS
+# The older window hosts the installation requested by the newer one. Another job of the same scope must settle.
+run installs-again <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=$first => ready | web/w.html | - | 1/1
+tab=$web/v.html => v - - | web/v.html | - | 1/1
+js=document.title='...'; navigator.serviceWorker.register('/waits.js').then(r => { document.title=r.installing.state; }) => installing | web/v.html | - | 1/1
+window=0 => ready | web/w.html | - | 1/1
+crash => ~.* \(the page's process ended\)
+window=1 => installing | web/v.html | - | 1/1
+js=document.title='...'; navigator.serviceWorker.register('/waits.js?again').then(r => { const w = r.installing; w.onstatechange = () => { if (w.state === 'installed') document.title='installed again'; }; w.postMessage('go'); }) => installed again | web/v.html | - | 1/1
 STEPS
 # The response is delivered after the worker has sent its message. The new page must be able to answer over the port.
 run greeted <<STEPS
@@ -683,6 +762,17 @@ cat > one/fills-cache.html <<'PAGE'
 const big = 'p'.repeat(1 << 20), most = 150;
 (async () => {
     const cache = await caches.open('fill');
+    if (location.search === '?vary') {
+        const save = n => cache.put('http://localhost/' + n, new Response('ok', { headers: {
+            Vary: Array.from({ length: n }, (_, i) => 'x-vary-' + i).join(',')
+        } }));
+        await save(256);
+        const answer = await save(257).then(() => 'kept', e => e.name);
+        const good = await (await cache.match('http://localhost/256')).text();
+        const extra = await cache.match('http://localhost/257');
+        document.title = `fills-cache: 256 ${good}, 257 ${answer}, ${extra ? 'present' : 'absent'}`;
+        return;
+    }
     const integrity = location.search === '?integrity';
     let kept = 0, title;
     try {
@@ -704,6 +794,24 @@ open=file://$one/fills-index.html => fills-index: small found, large QuotaExceed
 STEPS
 run fills-cache <<STEPS
 open=file://$one/fills-cache.html => ~fills-cache: QuotaExceededError at (?:[45]\d|6[0-3]) \| /one/fills-cache\.html \| /one/ \| 1/1
+STEPS
+cp one/fills-cache.html .
+run stores-vary <<STEPS
+open=$web/fills-cache.html?vary => fills-cache: 256 ok, 257 QuotaExceededError, absent | web/fills-cache.html?vary | - | 1/1
+js=document.title='...'; caches.open('drop').then(c => c.put('/key', new Response('drop'))).then(() => { document.title = 'saved'; }) => saved | web/fills-cache.html?vary | - | 1/1
+network => saved | web/fills-cache.html?vary | - | 1/1
+open=$web/w.html => w - - | web/w.html | - | 2/2
+js=document.title='...'; (async () => { const names = await caches.keys(), gone = await caches.delete('drop'); document.title = names.includes('drop') && gone && !(await caches.has('drop')) ? 'listed and deleted' : 'other'; })() => listed and deleted | web/w.html | - | 2/2
+js=document.title='...'; caches.open('fill').then(async c => { document.title = (await (await c.match('http://localhost/256')).text()) + ', ' + (await c.match('http://localhost/257') ? 'present' : 'absent'); }) => ok, absent | web/w.html | - | 2/2
+STEPS
+# Overlapping saves to one existing address all complete. The last response is one of the eight.
+run saves-together <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=document.title='...'; (async () => { const c = await caches.open('same'), save = s => c.put('/key', new Response(s)), values = Array.from({ length: 8 }, (_, i) => 'x'.repeat(i + 1)); await save('before'); await Promise.all(values.map(save)); document.title = values.includes(await (await c.match('/key')).text()) ? 'eight saved' : 'other'; })().catch(e => { document.title = e.name; }) => eight saved | web/w.html | - | 1/1
+js=document.title='...'; (async () => { const c = await caches.open('same'); const values = Array.from({ length: 8 }, (_, i) => 'y'.repeat(i + 1)), tasks = []; for (const v of values) { if (tasks.length === 4) tasks.push(c.delete('/key')); tasks.push(c.put('/key', new Response(v))); } await Promise.all(tasks); document.title = 'saved with delete'; })().catch(e => { document.title = e.name; }) => saved with delete | web/w.html | - | 1/1
+STEPS
+run fills-vary <<STEPS
+open=file://$one/fills-cache.html?vary => fills-cache: 256 ok, 257 QuotaExceededError, absent | /one/fills-cache.html?vary | /one/ | 1/1
 STEPS
 run fills-integrity <<STEPS
 open=file://$one/fills-cache.html?integrity => ~fills-cache: QuotaExceededError at (?:[45]\d|6[0-3]) \| /one/fills-cache\.html\?integrity \| /one/ \| 1/1

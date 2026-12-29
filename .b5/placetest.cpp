@@ -82,6 +82,7 @@ static_assert(!waitsForSharedHost(Shared { true, here, { { 1 } }, true }, pendin
 // Put behind the rule and its faulty copies by placetest.sh.
 #include "NavigationIdentifierPolicy.h"
 #include "OwnOrigin.h"
+#include "SizeInMemory.h"
 #include <WebCore/MessagePortChannelRegistry.h>
 #include <WebCore/PublicSuffixStore.h>
 #include <WebCore/RegistrableDomain.h>
@@ -133,6 +134,21 @@ static unsigned wrongSiteAnswers()
     check(store.topPrivatelyControlledDomain("a.co.uk.."_s).isEmpty(), "repeated final dots");
     check(store.domainWithoutPublicSuffix("x.a.co.uk."_s) == "x.a"_s, "labels before suffix");
     check(store.publicSuffix(URL { "https://x.a.co.uk./"_s }) == "co.uk."_s, "URL suffix");
+    return wrong;
+}
+
+static unsigned wrongVaryAnswers()
+{
+    HashMap<String, String> headers;
+    uint64_t expected = 0;
+    unsigned wrong = WebKit::sizeOfVaryHeaders(headers) != 0;
+    for (unsigned i = 0; i < 256; ++i) {
+        auto key = makeString("x-vary-"_s, i);
+        auto value = makeString("answer-"_s, i);
+        headers.add(key, value);
+        expected += WebKit::costOfEntry + key.sizeInBytes() + value.sizeInBytes();
+        wrong += WebKit::sizeOfVaryHeaders(headers) < expected;
+    }
     return wrong;
 }
 
@@ -407,6 +423,8 @@ int main()
     WTF::initializeMainThread();
     unsigned wrong = wrongSiteAnswers();
     printf("PLACE %s sites: %u wrong answers\n", wrong ? "RED" : "ok", wrong);
+    wrong = wrongVaryAnswers();
+    printf("PLACE %s vary: %u wrong answers\n", wrong ? "RED" : "ok", wrong);
     wrong = wrongPortAnswers();
     printf("PLACE %s ports: %u wrong answers\n", wrong ? "RED" : "ok", wrong);
     wrong = wrongWebsiteAnswers();
