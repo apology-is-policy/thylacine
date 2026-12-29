@@ -1,4 +1,5 @@
-// What the board's owner does with the firmware's answers (docs/BOARD-STORAGE-DESIGN.md section 11). No system call here.
+// What the board's owner does with the firmware's answers (docs/BOARD-STORAGE-DESIGN.md section 11). No system call here: those
+// are in machine.rs.
 //
 // Its word for the slot is good as long as it lives: the voltage and the clock that it was told once are asked for again, and
 // the first answer that does not fit ends it. The Warden ends the card's server then. So the word is taken back first and
@@ -9,6 +10,8 @@
 
 #[cfg(test)]
 extern crate std;
+#[cfg(feature = "driver")]
+pub mod machine;
 #[cfg(test)]
 mod tests;
 

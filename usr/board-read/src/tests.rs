@@ -202,7 +202,10 @@ fn a_right_card_is_read_and_said_to_be_right_at_the_very_end() {
     assert!(good);
     assert_eq!(w.log, ["start", "attach", "write 2", "open 2", "write 3", "open 3", "close"]);
     assert!(w.now >= w.closed.unwrap() + w.lingers);
-    assert_eq!(w.said.len(), 5);
+    assert_eq!(w.said.len(), 7);
+    let bytes: u64 = w.reads.iter().map(|&(p, at, n)| (n as u64).min((CARD.sectors[p] * 512).saturating_sub(at))).sum();
+    assert_eq!(w.said[3], std::format!("{bytes} bytes were compared, at both ends, the middle and places in between, and not the rest of the two partitions."));
+    assert!(w.said[2].contains(&std::format!(" {bytes} bytes so far, 0 wrong")) && w.said[4].contains("in the last line of the card's server"));
     // Both ends, and nothing beyond what was made: every bit of the greater partition's addresses is used.
     for (which, n) in CARD.sectors.into_iter().enumerate() {
         let of: Vec<_> = w.reads.iter().filter(|r| r.0 == which).map(|r| r.1).collect();
@@ -257,6 +260,18 @@ fn only_an_end_with_nought_behind_the_close_makes_it_count() {
         assert_eq!((said.as_str(), w.log.last()), (why, Some(&"close")));
     }
     assert!(run(Made { lingers: 59 * SECOND, ..made() }).0);
+}
+
+/// All its reads are right, and it even ends with 0.
+#[test]
+fn a_warden_that_ends_while_the_card_is_read_ends_the_reading() {
+    let last = run(made()).1.reads.len();
+    for n in [1, 2, 100, last] {
+        for with in [Some(0), Some(1), None] {
+            let (said, w) = void(Made { with, dies: Some(100 * SECOND), slow: Some(("read", n, 200 * SECOND)), ..made() });
+            assert_eq!((said.as_str(), w.reads.len(), w.log.last()), ("the Warden has ended while the card was read.", n, Some(&"close")));
+        }
+    }
 }
 
 #[test]
@@ -453,6 +468,11 @@ fn the_makers_card_reads_right_and_another_does_not() {
         let good = once(Some(line), &mut vec![0; 65536], &mut w);
         (good, w.said)
     };
+    let mut asked = String::new();
+    for (which, part) in PARTS.iter().enumerate() {
+        plan(&mine, which, |place, len| Some(asked += &std::format!("{part} {place} {len}\n")));
+    }
+    assert!(asked == std::fs::read_to_string(std::format!("{at}/places")).unwrap(), "the maker has another list of places");
     let (good, said) = read(mine, "card");
     assert!(good, "{said:?}");
     assert!(!read(card("other.line"), "card").0, "a card with another salt");

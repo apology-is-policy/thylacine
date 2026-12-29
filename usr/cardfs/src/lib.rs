@@ -5,7 +5,8 @@
 // is over.
 //
 // Twalkgetattr is refused, and that is load-bearing: a server that answers it is cached by the kernel, and
-// a disk out of the kernel's memory would live on when the card is gone.
+// a disk out of the kernel's memory would live on when the card is gone. The program that reads a card to compare
+// it (usr/board-read) would compare the kernel's memory.
 
 #![no_std]
 

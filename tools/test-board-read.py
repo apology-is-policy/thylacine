@@ -22,13 +22,13 @@ import hostc  # noqa: E402
 
 SOURCE = hostc.ROOT / "usr/board-read/src"
 MAKER = hostc.ROOT / "tools/board-read-card.py"
-TESTS = 17
+TESTS = 18
 # Written as a call, for that refuses a name that stands twice.
 FAULTS = dict(
     any_end_counts=("Seen::Ended(0) => {", "Seen::Ended(_) => {"),
-    does_not_wait_for_the_end=("until.next(w, ENDING));\n", "until.next(w, ENDING));\n    if true { return Some(()); }\n"),
+    does_not_wait_for_the_end=("until.next(w, ENDING));\n", "until.next(w, ENDING));\n    if true { return Some(bytes); }\n"),
     does_not_close=("    w.close();\n", ""),
-    closes_only_a_good_one=("    w.close();\n    read?;", "    read?;\n    w.close();"),
+    closes_only_a_good_one=("    w.close();\n    let bytes = read?;", "    let bytes = read?;\n    w.close();"),
     any_line_will_do=("&& said[..n] == wanted[..n]", ""),
     a_long_line=("n <= wanted.len() && ", "n <= 16 && "),
     a_cut_line=("Heard::End if wanted.is_empty() => true", "Heard::End if wanted.len() < 8 => true"),
@@ -37,7 +37,7 @@ FAULTS = dict(
     writes_are_fine=("if e != READ_ONLY", "if e == 0"),
     writes_are_not_tried=("if e != READ_ONLY", "if false"),
     any_size=("if has != Some(wanted)", "if has.is_none()"),
-    wrong_is_told_and_forgotten=("(wrong == 0).then_some(())\n}", "Some(())\n}"),
+    wrong_is_told_and_forgotten=("(wrong == 0).then_some(bytes)\n}", "Some(bytes)\n}"),
     looks_at_the_first_bytes=("(0..got.len()).find(", "(0..got.len().min(512)).find("),
     not_the_last_byte=("(0..got.len()).find(", "(0..got.len() - 1).find("),
     same_for_both_partitions=("self.salt.wrapping_add(PARTS[which] as u64)", "self.salt.wrapping_add(0 * which as u64)"),
@@ -49,6 +49,14 @@ FAULTS = dict(
     an_error_is_the_end=("                if n < 0 || ", "                let n = n.max(0);\n                if "),
     no_powers=("take_while(|&b| 1 << b < n)", "take_while(|&b| 1 << b < n.min(1 << 14))"),
     not_past_the_end=("        (end, 4096),\n        // Across", "        // Across"),
+    not_across_the_middle=("        (middle - 2048, 4096),\n", ""),
+    not_the_two_bytes_there=("        (middle - 1, 2),\n", ""),
+    not_the_last_byte_of_a_sector=("        (511, 1),\n", ""),
+    not_over_a_border=("        (511, 2),\n", ""),
+    not_inside_of_a_sector=("        (100, 1000),\n", ""),
+    not_three_sectors_and_a_bit=("        (7 * s + 13, 3 * SECTOR + 77),\n", ""),
+    no_scattered_ones=("for i in 0..64 {", "for i in 0..0 {"),
+    nothing_of_what_it_left_out=("            w.say(format_args!(\"{bytes} bytes were compared, at both ends, the middle and places in between, and not the rest of the two partitions.\"));\n", ""),
     another_place=("(7 * s + 13, 3 * SECTOR + 77)", "(5000 * s + 13, 3 * SECTOR + 77)"),
     other_scattered_ones=("card.word(which, u64::MAX, i)", "card.word(which, u64::MAX - 1, i)"),
     never_proven=("        if unproven && wrong == 0 {", "        if false {"),
@@ -61,8 +69,10 @@ FAULTS = dict(
     a_late_attach=("        timely!(w, until.look(w));\n        sizes(", "        sizes("),
     a_late_no=("        timely!(w, until.look(w));\n        if e", "        if e"),
     a_late_size=("        timely!(w, until.look(w));\n        if has", "        if has"),
-    a_late_read=("                timely!(w, until.look(w));\n                if n < 0", "                if n < 0"),
-    a_late_end=("                timely!(w, until.look(w));\n                return Some(());", "                return Some(());"),
+    a_late_read=("&mut room[..want]);\n                timely!(w, until.look(w));\n", "&mut room[..want]);\n"),
+    nobody_vouches_while_it_reads=("                let Seen::Runs = w.look() else { void!(w, \"the Warden has ended while the card was read.\") };\n", ""),
+    a_warden_that_ended_well_is_there=("let Seen::Runs = w.look() else {", "let (Seen::Runs | Seen::Ended(0)) = w.look() else {"),
+    a_late_end=("                timely!(w, until.look(w));\n                return Some(bytes);", "                return Some(bytes);"),
     no_time_to_end=("pub const ENDING: u64 = 60 * SECOND;", "pub const ENDING: u64 = 10 * SECOND;"),
     any_number=("digits.bytes().all(|b| b.is_ascii_digit()) && ", ""),
     any_salt=("salt.len() == 16 && ", ""),
@@ -94,8 +104,15 @@ def tests(src: pathlib.Path, exe: pathlib.Path, cards: pathlib.Path) -> tuple[in
     return -1, " ".join(re.findall(r"^test tests::(\w+) \.\.\. FAILED$", ran.stdout, re.M)) or f"rc {ran.returncode}"
 
 
+def the_maker():
+    spec = importlib.util.spec_from_file_location("maker", MAKER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def made(cards: pathlib.Path) -> None:
-    """A card of 4 GiB, nearly all of it holes; the line of another; and a copy of the first with one bit turned."""
+    """A card of 4 GiB, nearly all of it holes; the places that its maker takes to be read; the line of another; and a copy of the first with one bit turned."""
     cards.mkdir()
 
     def maker(card: str, line: str, *more: str) -> int:
@@ -107,6 +124,8 @@ def made(cards: pathlib.Path) -> None:
     # with an explicit size must have the same geometry.
     if any((cards / name).stat().st_size != 4096 * (1 << 20) for name in ("card", "other")):
         sys.exit("FAIL: the default and explicit cards must each be 4096 MiB")
+    salt, *sizes = (word.split("=")[1] for word in (cards / "card.line").read_text().split())
+    (cards / "places").write_text("".join(f"{part} {at} {n}\n" for part, size in zip((2, 3), sizes) for at, n in the_maker().places(int(salt, 16), part, int(size))))
     os.mkfifo(cards / "pipe")
     (cards / "long").write_bytes(b"x" * ((1 << 20) + 1))
     before = {p.name: p.stat().st_size for p in cards.iterdir()}
@@ -135,9 +154,7 @@ def made(cards: pathlib.Path) -> None:
 def replaced(there: pathlib.Path) -> None:
     """Somebody puts files of their own in the places of both while the card is made: they are left alone, whether it goes well or not."""
     there.mkdir()
-    spec = importlib.util.spec_from_file_location("maker", MAKER)
-    maker = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(maker)
+    maker = the_maker()
     names, right = [there / "card", there / "line"], maker.sectors
     for fails in (False, True):
         def meanwhile(*of):

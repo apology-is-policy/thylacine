@@ -71,6 +71,7 @@ impl fmt::Display for Error {
             Error::Command { index, status } if status & ERRORS == 0 => write!(f, "CMD{index} did not end in time"),
             Error::Command { index, status } => write!(f, "CMD{index} failed, the controller's status is {status:#010x}"),
             Error::Card { index: 13, answer } if answer & CARD_ERRORS == 0 => write!(f, "the card is not ready in time, its answer to CMD13 is {answer:#010x}"),
+            Error::Card { index: 55, answer } if answer & CARD_ERRORS == 0 => write!(f, "the card does not take CMD55 as what it is, its answer is {answer:#010x}"),
             Error::Card { index, answer } => write!(f, "the card answers CMD{index} with an error, {answer:#010x}"),
             Error::Gone => f.write_str("the card is gone"),
         }
@@ -140,6 +141,8 @@ const OUT_OF_RANGE: u32 = 1 << 31;
 const BESIDE_THE_BLOCKS: u32 = OUT_OF_RANGE | WIRE_ERRORS;
 const LOCKED: u32 = 1 << 25;
 const READY: u32 = 1 << 8;
+/// The next command is taken as one of an SD card's own.
+const APPLICATION: u32 = 1 << 5;
 const TRANSFER: u32 = 4; // the state in which it takes the next command
 const SENDING: u32 = 5;
 const RECEIVING: u32 = 6;
@@ -273,6 +276,8 @@ pub struct Card<R: Regs> {
     /// The end that holds just now, of the two.
     until: u64,
     took: u64,
+    /// How often a transfer was good only when it was done again, and what was wrong before that the last time.
+    repeated: Option<(u32, Error)>,
 }
 
 impl<R: Regs> Card<R> {
@@ -300,6 +305,7 @@ impl<R: Regs> Card<R> {
             back: 0,
             until: 0,
             took: 0,
+            repeated: None,
         };
         let end = c.r.now() + START;
         (c.over, c.back, c.until) = (end, end, end);
@@ -325,7 +331,7 @@ impl<R: Regs> Card<R> {
         self.identify()?;
         self.clock(25_000_000)?;
         let mut scr = [0u8; 8];
-        self.command(55, self.address, Answer::Status, Data::None)?;
+        self.next_is_its_own(self.address)?;
         self.command(51, 0, Answer::Status, Data::In(&mut scr, 8))?;
         if scr[3] & 4 != 0 && self.is_cached()? {
             return Err(Error::Unfit("the card's own cache is on, and what is written could be lost in it: the machine has to be switched off and on"));
@@ -372,6 +378,12 @@ impl<R: Regs> Card<R> {
     /// Nanoseconds that requests took since this was asked last.
     pub fn took(&mut self) -> u64 {
         core::mem::take(&mut self.took)
+    }
+
+    /// How many transfers were good only when they were done again, since the start and with it, and what was wrong with the
+    /// last of them. Good bytes say nothing of that: a wire that loses every tenth block brings them too.
+    pub fn repeated(&self) -> Option<(u32, Error)> {
+        self.repeated
     }
 
     #[cfg(any(test, feature = "model"))]
@@ -470,11 +482,17 @@ impl<R: Regs> Card<R> {
     fn tried(&mut self, reading: bool, mut what: impl FnMut(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
         let start = self.r.now();
         let mut left = TRIES;
+        let mut before = None;
         let done = loop {
             self.until = self.over;
             let r = what(self);
             self.until = self.back;
-            let Err(mut e) = r else { break r };
+            let Err(mut e) = r else {
+                if let Some(e) = before {
+                    self.repeated = Some((self.repeated.map_or(0, |r| r.0).saturating_add(1), e));
+                }
+                break r;
+            };
             left -= 1;
             let meanwhile = match self.recover() {
                 Ok(answer) => Error::Card { index: 13, answer },
@@ -488,6 +506,7 @@ impl<R: Regs> Card<R> {
             if left == 0 || self.r.now() >= self.over || (!reading && e.of_the_card()) {
                 break Err(e);
             }
+            before = Some(e);
         };
         self.took += self.r.now() - start;
         done
@@ -618,6 +637,15 @@ impl<R: Regs> Card<R> {
         Ok(())
     }
 
+    /// The same number is another command to a card that did not take this: 42 is its lock then.
+    fn next_is_its_own(&mut self, address: u32) -> Result<(), Error> {
+        let answer = self.command(55, address, Answer::Status, Data::None)?[0];
+        if answer & APPLICATION == 0 {
+            return Err(Error::Card { index: 55, answer });
+        }
+        Ok(())
+    }
+
     fn identify(&mut self) -> Result<(), Error> {
         let mut seen = false;
         for _ in 0..TRIES {
@@ -643,7 +671,7 @@ impl<R: Regs> Card<R> {
         let end = (self.r.now() + 2_000 * MS).min(self.until);
         let ocr = loop {
             let late = self.r.now() >= end;
-            self.command(55, 0, Answer::Status, Data::None)?;
+            self.next_is_its_own(0)?;
             let a = self.command(41, 0x40ff_8000, Answer::Plain, Data::None)?[0];
             if a >> 31 != 0 {
                 break a;
@@ -729,9 +757,9 @@ impl<R: Regs> Card<R> {
         self.read_once(0, &mut before)?;
         if four_lines {
             // First its pull-up on the third line goes, by which a slot sees that there is a card.
-            self.command(55, self.address, Answer::Status, Data::None)?;
+            self.next_is_its_own(self.address)?;
             self.command(42, 0, Answer::Status, Data::None)?;
-            self.command(55, self.address, Answer::Status, Data::None)?;
+            self.next_is_its_own(self.address)?;
             self.command(6, 2, Answer::Status, Data::None)?;
             self.control |= FOUR_LINES;
             self.put(CONTROL, self.control);

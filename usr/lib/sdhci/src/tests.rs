@@ -373,6 +373,63 @@ fn a_card_that_was_started_anew_is_gone_at_once() {
     assert!(c.regs().commands <= start + 3);
 }
 
+/// Without the card's word on CMD55 what comes behind it is another command: 42 a lock, and 6 a change of its functions.
+#[test]
+fn a_command_of_the_cards_own_waits_for_its_word() {
+    let mut m = model();
+    started(&mut m);
+    let places: Vec<usize> = (1..=m.seen.len()).filter(|n| m.seen[n - 1] == 55).collect();
+    let own: Vec<u8> = places.iter().map(|&n| m.seen[n]).collect();
+    assert_eq!(own, [41, 41, 41, 51, 42, 6]);
+    for n in places {
+        let mut m = model();
+        m.plan = vec![(n, Fault::LeavesOut(1 << 5))];
+        let mut c = started(&mut m);
+        assert!(matches!(c.held_back(), Some(Error::Card { index: 55, answer }) if answer & 1 << 5 == 0), "{n}: {:?}", c.held_back());
+        assert_eq!(c.regs().seen[n], 0, "{n}: it is started once more, and nothing else comes before that");
+    }
+    let mut m = model();
+    m.plan = vec![(3, Fault::LeavesOut(1 << 5)), (6, Fault::LeavesOut(1 << 5))];
+    let e = Card::start(&mut m, HOST, Slot::Mute, Pace::Best).err().unwrap();
+    assert_eq!(format!("{e}"), "the card does not take CMD55 as what it is, its answer is 0x00000100");
+    assert_eq!(m.seen, [0, 8, 55, 0, 8, 55]);
+}
+
+/// Good bytes that came only at the second or the third time are counted with what was wrong before, and nothing else is.
+#[test]
+fn what_is_good_only_when_it_is_done_again_is_counted() {
+    let start = to_start();
+    let run = |sectors: usize, write: bool, plan: &[(usize, Fault)]| {
+        let mut m = model();
+        m.plan = plan.iter().map(|&(n, f)| (start + n, f)).collect();
+        let mut c = started(&mut m);
+        let mut buf = vec![7; sectors * S];
+        let r = if write { c.write(5, &buf) } else { c.read(5, &mut buf) };
+        let told = c.repeated().map(|(n, e)| match e {
+            Error::Command { index, status } => (n, index, status >> 16),
+            e => panic!("{e:?}"),
+        });
+        (r.is_ok(), told)
+    };
+    let (none, spoiled) = (Fault::NoAnswer, Fault::AnswerSpoiled);
+    assert_eq!(run(1, false, &[]), (true, None));
+    assert_eq!(run(1, false, &[(1, none)]), (true, Some((1, 17, 1))));
+    assert_eq!(run(1, true, &[(1, none)]), (true, Some((1, 24, 1))));
+    // Twice wrong is one, and the last of the two is told.
+    assert_eq!(run(1, false, &[(1, spoiled), (5, none)]), (true, Some((1, 17, 1))));
+    assert_eq!(run(1, false, &[(1, none), (3, spoiled)]), (true, Some((1, 17, 2))));
+    // What never got good is an error, and not one of these.
+    assert_eq!(run(1, false, &[(1, none), (3, none), (5, none)]), (false, None));
+    // Each command of a long one is one.
+    assert_eq!(run(300, false, &[(1, none), (5, none)]), (true, Some((2, 18, 1))));
+    assert_eq!(run(300, false, &[(3, none)]), (true, Some((1, 18, 1))));
+    // The first sector of all is a read like any other.
+    let mut m = model();
+    m.plan = vec![(start - 1, none)];
+    let c = started(&mut m);
+    assert!(c.held_back().is_none() && matches!(c.repeated(), Some((1, Error::Command { index: 17, .. }))));
+}
+
 #[test]
 fn an_address_of_nobody_is_not_taken() {
     let mut m = model();

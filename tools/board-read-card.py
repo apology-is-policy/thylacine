@@ -75,7 +75,7 @@ def firmware(boot: pathlib.Path, most: int) -> bytes:
 
 
 def make(card: pathlib.Path, written: pathlib.Path, salt: int, mib: int, boot: pathlib.Path | None, first_mib: int, system_mib: int) -> str:
-    """The last partition ends with the card, so its highest sectors have the card's highest addresses."""
+    """The last partition ends with the image, so on a card of just that size its highest sectors have the card's highest addresses."""
     if mib < 1 or mib * MIB // SECTOR > 1 << 32:
         raise ValueError("a partition table counts 2 TiB of sectors")
     if first_mib < 1:
@@ -124,7 +124,8 @@ def main() -> int:
     p.add_argument("card", type=pathlib.Path)
     p.add_argument("written", type=pathlib.Path)
     p.add_argument("--mib", type=int, default=4096,
-                   help="the card's size (4096); QEMU wants a power of two, and makes one of 2048 or less a card of standard capacity, which the driver refuses")
+                   help="the image's size (4096). A real card wants its own, the MiB that /cardfs says at its start: on a larger one the highest bits of the address "
+                        "are never used, and nobody says so. QEMU wants a power of two, and makes one of 2048 or less a card of standard capacity, which the driver refuses")
     p.add_argument("--first-mib", type=int, default=64, help="the firmware's partition (64)")
     p.add_argument("--system-mib", type=int, default=96, help="partition 2; partition 3 has all the rest (96)")
     p.add_argument("--boot", type=pathlib.Path, help="the bytes of the firmware's partition")

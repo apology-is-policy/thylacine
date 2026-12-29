@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The board's owner (usr/board-owner), against a firmware and a Warden that are made up.
 
-The crate's own tests are the program here, over the real channel (usr/lib/vcmail) and the real record (usr/lib/emc1).
+The crate's own tests are the program here, over the real channel (usr/lib/vcmail) and the real record (usr/lib/emc1). So are those of
+the firmware that the emulated board's owner has (examples/qemu-owner), over the owner itself.
 --mutants plants faults in copies of the source, and each has to turn a test red. docs/BOARD-STORAGE-DESIGN.md section 11.
 
 Needs rustc. With all faults some seconds.
@@ -21,6 +22,7 @@ import hostc  # noqa: E402
 
 USR = hostc.ROOT / "usr"
 SOURCE = USR / "board-owner/src"
+MADE_UP = USR / "board-owner/examples/qemu-owner"
 # Written as a call, for that refuses a name that stands twice.
 FAULTS = dict(
     any_word=("        _ => None,\n    }\n}\n\n/// Where", "        _ => Some(Task::Record),\n    }\n}\n\n/// Where"),
@@ -74,6 +76,22 @@ FAULTS = dict(
     the_question_for_the_answer=("text[at + 2], Words(", "text[at + 1], Words("),
 )
 
+# In the firmware that is made up.
+FIRMWARE = dict(
+    any_length_of_time=("plain && *n <= 3600", "plain"),
+    a_sign_in_the_number=("filter(|n| plain && ", "filter(|n| "),
+    a_text_without_its_end=(".strip_suffix('\\0')?", ".trim_end_matches('\\0')"),
+    another_word_is_good=("            _ => return None,\n        };", "            _ => Then::High,\n        };"),
+    good_for_ever=("Some((n, then)) if self.good >= n => match", "Some((_, then)) if false => match"),
+    one_answer_too_many=("if self.good >= n =>", "if self.good > n =>"),
+    the_switch_stays=("Then::High => self.page[LEVEL] = 1,", "Then::High => {}"),
+    a_refusal_that_is_good=("self.page[1] = REFUSED;", "self.page[1] = DONE;"),
+    silence_that_answers=("Then::Silent => return,", "Then::Silent => {}"),
+    it_only_falls_silent=("Then::Stuck => self.time.stand_still(),", "Then::Stuck => return,"),
+    any_question_is_answered=(" || self.page != QUERY {", " {"),
+    a_slot_that_is_not_ours=("0x30041, 8, DONE | 8, 0, 0,", "0x30041, 8, DONE | 8, 0, 1,"),
+)
+
 
 def rustc(*args: str) -> None:
     made = subprocess.run(["rustc", "--edition", "2021", "-Awarnings", "-Cdebug-assertions=on", *args], text=True, capture_output=True)
@@ -82,8 +100,8 @@ def rustc(*args: str) -> None:
 
 
 def tests(src: pathlib.Path, exe: pathlib.Path, libs: pathlib.Path) -> tuple[int, str]:
-    """Compiles the crate with its tests and runs them. How many passed, or -1, and what was red."""
-    rustc("--test", str(src / "lib.rs"), "-L", str(libs), "--extern", "vcmail", "--extern", "emc1", "-o", str(exe))
+    """Compiles a file with its tests and runs them. How many passed, or -1, and what was red."""
+    rustc("--test", str(src), "-L", str(libs), "--extern", "vcmail", "--extern", "emc1", *(["--extern", "board_owner"] if src.name == "firmware.rs" else []), "-o", str(exe))
     try:
         ran = subprocess.run(["/bin/sh", "-c", 'ulimit -t 10; exec "$0" --test-threads=2', str(exe)], text=True, capture_output=True, timeout=hostc.PATIENCE)
     except subprocess.TimeoutExpired:
@@ -97,36 +115,45 @@ def tests(src: pathlib.Path, exe: pathlib.Path, libs: pathlib.Path) -> tuple[int
 
 def main() -> int:
     logs, mutants = hostc.arguments(__doc__, "rustc")
-    text = (SOURCE / "lib.rs").read_text()
-    if lost := [n for n, f in FAULTS.items() if any(text.count(old) != 1 for old in f[::2])]:
+    files = {SOURCE / "lib.rs": FAULTS, MADE_UP / "firmware.rs": FIRMWARE}
+    of = {name: file for file, faults in files.items() for name in faults}
+    text = {file: file.read_text() for file in files}
+    if len(of) != len(FAULTS) + len(FIRMWARE):
+        sys.exit("FAIL: a fault's name stands twice")
+    if lost := [n for file, faults in files.items() for n, f in faults.items() if any(text[file].count(old) != 1 for old in f[::2])]:
         print(f"FAIL: these faults do not find their text once: {lost}")
         return 1
     for lib in ("vcmail", "emc1"):
         rustc("--crate-type", "rlib", "--crate-name", lib, str(USR / "lib" / lib / "src/lib.rs"), "-o", str(logs / f"lib{lib}.rlib"))
-    passed, red = tests(SOURCE, logs / "board-owner", logs)
-    if passed < 10:
-        print(f"FAIL board-owner: {red or f'only {passed} tests ran'}")
-        return 1
+    rustc("--crate-type", "rlib", "--crate-name", "board_owner", str(SOURCE / "lib.rs"), "-L", str(logs), "--extern", "vcmail", "--extern", "emc1", "-o", str(logs / "libboard_owner.rlib"))
+    passed = 0
+    for file, least in zip(files, (11, 4)):
+        ran, red = tests(file, logs / file.stem, logs)
+        if ran < least:
+            print(f"FAIL {file.name}: {red or f'only {ran} tests ran'}")
+            return 1
+        passed += ran
 
     def plant(name: str) -> str:
-        shutil.copytree(SOURCE, logs / name)
-        planted = text
-        for old, new in zip(FAULTS[name][::2], FAULTS[name][1::2]):
+        file = of[name]
+        fault, planted = files[file][name], text[file]
+        shutil.copytree(file.parent, logs / name)
+        for old, new in zip(fault[::2], fault[1::2]):
             planted = planted.replace(old, new)
-        (logs / name / "lib.rs").write_text(planted)
-        return tests(logs / name, logs / f"{name}.exe", logs)[1]
+        (logs / name / file.name).write_text(planted)
+        return tests(logs / name / file.name, logs / f"{name}.exe", logs)[1]
 
     unseen = []
     if mutants:
         with concurrent.futures.ThreadPoolExecutor(min(4, os.cpu_count() or 1)) as pool:
-            for name, seen in zip(FAULTS, pool.map(plant, FAULTS)):
+            for name, seen in zip(of, pool.map(plant, of)):
                 print(f"{'seen' if seen else 'NOT SEEN'} {name}: {seen}", flush=True)
                 if not seen:
                     unseen.append(name)
     if unseen:
-        print(f"FAIL: {len(unseen)} of {len(FAULTS)} faults are not seen: {unseen}")
+        print(f"FAIL: {len(unseen)} of {len(of)} faults are not seen: {unseen}")
         return 1
-    print(f"PASS: {passed} tests" + (f", {len(FAULTS)} faults seen" if mutants else ""))
+    print(f"PASS: {passed} tests" + (f", {len(of)} faults seen" if mutants else ""))
     return 0
 
 

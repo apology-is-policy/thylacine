@@ -95,7 +95,8 @@ impl World for Machine {
         unsafe {
             self.session[0] = t_open(T_WALK_OPEN_FROM_ROOT, SERVER.as_ptr(), SERVER.len(), T_ORDWR);
             if self.session[0] >= 0 {
-                // Strict: the kernel keeps nothing of what it read, so each read is one of the card.
+                // Each read has to be one of the card. The kernel would keep pages of a strict session too, but only of a
+                // server that has answered Twalkgetattr, and /cardfs refuses that (usr/cardfs/src/lib.rs).
                 self.session[1] = t_attach_9p_srv(self.session[0], core::ptr::null(), 0, 0, 0);
             }
         }

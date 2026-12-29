@@ -6,7 +6,10 @@ parent: moc-userspace-boot-chain
 code:
   - usr/board-owner/src/main.rs
   - usr/board-owner/src/lib.rs
+  - usr/board-owner/src/machine.rs
   - usr/board-owner/src/tests.rs
+  - usr/board-owner/examples/qemu-owner/main.rs
+  - usr/board-owner/examples/qemu-owner/firmware.rs
   - usr/board-first/src/main.rs
   - usr/board-first/src/lib.rs
   - usr/board-first/src/tests.rs
@@ -42,7 +45,7 @@ The read rehearsal bypasses it. A physical comparison still needs independent sl
 
 - `record=3`: it asks once and says the four answers. When they are good it writes the 16 bytes of [[sub-emc1]] to descriptor 3, closes
   that, and says `READY`. It asks again each second, and at once for a `?` on stdin, which a good answer turns into `SAME`.
-- `ask-only`: it says the answers of a minute, those that are not good too, and vouches for nothing. This is the first start of the unit.
+- `ask-only`: it says the answers of a minute, those that are not good too, and vouches for nothing. This is meant for the first start of the unit.
 
 **Its word holds as long as its stdout is open.** An answer that does not fit, or none, closes stdout before a sentence goes to the
 console, since the console can make who writes to it wait. Then it ends, and nothing starts it again. The end of its stdin
@@ -58,6 +61,12 @@ that property, or with another number of cells, the program ends: there is no ad
 `usr/board-owner/src/lib.rs` makes no system call. `own` asks, then `look` or `hold` runs over a trait that is the Warden in a guest and a list
 of what happened in the tests. From `serve` on nothing is allocated and each page is there (`memory::have_own`): the machine's disks live no
 longer than this program.
+`machine.rs` is that Warden in a guest: the two pipes, the record, the console.
+
+`examples/qemu-owner` is the owner over a firmware that is made up, for the emulated board, whose own firmware does not know the slot. Everything above the
+mailbox's registers is the program that a board gets (`Channel`, `own`, `machine.rs`), so that the Warden's side and the loss of the word can be rehearsed. It takes no
+grant, says `QEMU ONLY`, and goes wrong as `/chosen/thylacine,owner-scenario` says: `good`, or so many good answers and then 1.8 V (`high-after=N`), a refusal
+(`refused-after=N`), silence (`silent-after=N`) or an owner that lives and does nothing (`stuck-after=N`). It has not run in a guest yet, and must be in no image for a board.
 
 `usr/board-first` is `/bin/joey` of the image that only asks, for the emulator and for the unit: it starts `/bin/warden` once, which is
 [[sub-warden]]'s `cm4-query` there, with `T_CAP_HW_CREATE` and nothing else, looks each 100 ms for its end, at most 90 s, says how it ended and stays. A
@@ -65,15 +74,17 @@ Warden that still runs is left alone: nothing else in the machine wants what it 
 Without a clock that can be read nothing is started, and a clock that stands still ends the wait: `sleep` reports no failure on one.
 
 `usr/board-read` is `/bin/joey` of the image that only reads a card. It starts `/bin/warden` once, waits for the whole line `STAYING`, the end of that
-output and a Warden that still lives, and attaches to `/srv/card` once, strictly, so that the kernel keeps nothing of what it reads. An open for writing
-has to answer EROFS. Then it reads both partitions at the places of `plan` and compares every byte: both ends, past the end, the middle, across the
+output and a Warden that still lives, and attaches to `/srv/card` once. That each read is one of the card, and not of the kernel's memory, rests on [[sub-cardfs]] refusing
+Twalkgetattr: the kernel keeps pages of a strict session too when the server has answered that. An open for writing has to answer EROFS. Then it reads both partitions at the places of `plan` and compares every byte: both ends, past the end, the middle, across the
 borders of sectors, a run of 1 MiB, 64 scattered sectors, and each sector whose number has one bit alone or all below it, where a lost bit of the address shows.
-A byte that is wrong on purpose has to be seen. It closes the whole session, which ends the server, and only a Warden that ends with 0 behind that makes the
-comparison count, for the owner is asked once more there. Any other end is said to be void. A read that never comes back leaves the machine without a verdict.
+A byte that is wrong on purpose has to be seen. Behind each read it looks whether the Warden still runs, since nobody asks the owner without it. It closes the whole session, which ends the server, and only a Warden that ends
+with 0 behind that makes the comparison count, for the owner is asked once more there. Before `THE CARD READS RIGHT.` it says how many bytes that were, some 1.1 MB of each partition,
+and that the last line of the card's server has to say whether a request was repeated: good bytes do not show that. Any other end is said to be void. A read that never comes back leaves the machine without a verdict.
 The whole run has one clock, which is looked at behind each call that may block and before anything is accepted. An answer that comes late is none, and a clock
 that shows 0, an earlier time or the same time twice voids the run, whatever it shows afterwards. The start has 60 s, the session with all reads 600 s, the end 60 s.
 `tools/board-read-card.py` makes the card's image and the line for `/board-read.card` in the RAM image (a salt and the two sizes). It has the pattern and the list of
-places for itself, writes those sectors alone, and never opens a device. It makes both files or none, and opens neither by name a second time.
+places for itself, writes those sectors alone, and never opens a device. It makes both files or none, and opens neither by name a second time. The two lists are compared by the test. An image that is smaller than the card leaves
+the highest bits of the address untried, and only its `--mib` says so.
 
 ## Data structures
 
@@ -118,6 +129,10 @@ not answered costs a second of one CPU, once, for the program ends with it.
 Look for a way to a record without a whole good answer; for a sentence before stdout is closed; for a `SAME` whose question began before
 its `?` was taken; for a page that is used again after `Error::Lost`; for anything allocated behind `have_own`.
 
+No host test runs `machine.rs` or a `main.rs`. That `take_back` closes both pipes shows in a guest whose owner loses its word. A reader whose `open_to_write` answered
+30 by itself, or whose `look` made an orderly end of a wait that failed, would pass a good rehearsal: that takes a run over a server that may write, and one with a Warden that ends badly.
+Neither was made yet. A `dma_rmb` that is missing behind the mailbox's answer shows nowhere but on a board, if at all.
+
 ## Seams
 
 None.
@@ -130,10 +145,10 @@ firmware that changes the clock between two questions is found late.
 
 ## Provenance
 
-`tools/test-board-owner.py --mutants`: 10 tests over the real channel and the real record, 41 planted faults.
+`tools/test-board-owner.py --mutants`: 11 tests over the real channel and the real record and four of the made-up firmware, 61 planted faults.
 `tools/test-board-first.py --mutants`: 7 tests of the first program, 17 planted faults. The image that only asks was started once on
 the emulated Pi 4 (2026-12-29, 3e7e6812f): 60 answers in 59 s, refused as not fitting, the Warden ended with 0, and the last line came. Never on a board.
-`tools/test-board-read.py --mutants`: 17 tests of the reader, one over a card of 4 GiB that the maker made, 45 planted faults.
+`tools/test-board-read.py --mutants`: 18 tests of the reader, one over a card of 4 GiB that the maker made, 55 planted faults.
 The maker test also checks the 4096 MiB default against the explicit size.
 On the emulated Pi 4 at `2377f7151` the reader accepted 234 locations and
 rejected a wrong salt and a flipped bit. See `docs/BOARD-CARD-WARDEN.md`

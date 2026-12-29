@@ -14,6 +14,20 @@ pub struct OnCard<R: Regs> {
     /// How long the slowest request took. It is told when one takes twice as long, and so not often.
     slowest: u64,
     slow: bool,
+    /// How many repeated transfers were told of. They are told again when there are twice as many.
+    repeated: u32,
+}
+
+/// Transfers that were good only when they were done again. There are none: that is said too, once, at the end.
+struct Repeated(Option<(u32, Error)>);
+
+impl fmt::Display for Repeated {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match &self.0 {
+            Some((n, why)) => write!(f, "{n} request(s) had to be repeated and were good then, the last one after this: {why}"),
+            None => f.write_str("no request had to be repeated"),
+        }
+    }
 }
 
 const SECOND: u64 = 1_000_000_000;
@@ -37,7 +51,7 @@ impl<R: Regs> OnCard<R> {
     /// The partitions of a card that has been started.
     pub fn new(card: Card<R>) -> Result<OnCard<R>, NoDisks> {
         let [system, pool] = partitions(card.first(), card.sectors()).map_err(NoDisks::Table)?;
-        Ok(OnCard { card, system: Disk::new(system, false), pool: Disk::new(pool, true), wrong: None, slowest: SECOND, slow: false })
+        Ok(OnCard { card, system: Disk::new(system, false), pool: Disk::new(pool, true), wrong: None, slowest: SECOND, slow: false, repeated: 0 })
     }
 
     /// The two disks of the card behind `r`, for reading alone if that is asked for: then no command that writes ever goes to it.
@@ -73,6 +87,16 @@ impl<R: Regs> OnCard<R> {
         if core::mem::take(&mut self.slow) {
             say(format_args!("a request took {} s", self.slowest / SECOND));
         }
+        let now = self.card.repeated();
+        if let Some((n, _)) = now.filter(|r| r.0 / 2 >= self.repeated) {
+            self.repeated = n;
+            say(format_args!("{}", Repeated(now)));
+        }
+    }
+
+    /// What is said when the client has gone. It is said each time, for a line that is missing cannot tell why.
+    pub fn at_the_end(&self, say: impl FnOnce(fmt::Arguments)) {
+        say(format_args!("{}", Repeated(self.card.repeated())))
     }
 
     fn disk(&self, which: Which) -> Disk {

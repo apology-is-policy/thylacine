@@ -151,6 +151,10 @@ FAULTS = dict(
     the_longer_of_two_ends=(CARD, "self.over = before.min(self.r.now().saturating_add(ns));", "self.over = self.r.now().saturating_add(ns);"),
     a_wait_that_outlives_its_request=(CARD, "let end = (self.r.now() + ns).min(self.until);", "let end = self.r.now() + ns;"),
     the_way_back_ends_with_the_request=(CARD, "            self.until = self.back;\n", ""),
+    nobody_counts_what_was_done_again=(CARD, "self.repeated = Some((self.repeated.map_or(0, |r| r.0).saturating_add(1), e));", ""),
+    every_try_is_counted=(CARD, "            before = Some(e);\n", "            before = Some(e);\n            self.repeated = Some((self.repeated.map_or(0, |r| r.0) + 1, e));\n"),
+    the_first_cause_is_told=(CARD, "            before = Some(e);\n", "            before = before.or(Some(e));\n"),
+    cmd55_is_taken_as_done=(CARD, "if answer & APPLICATION == 0 {", "if false {"),
     nobody_knows_how_long_it_took=(CARD, "        self.took += self.r.now() - start;\n", ""),
     how_long_it_took_is_told_twice=(CARD, "core::mem::take(&mut self.took)", "self.took"),
     the_start_counts_as_a_request=(CARD, "        c.took = 0;\n", ""),
@@ -232,7 +236,8 @@ FAULTS = dict(
     the_whole_reset_for_ten_times_as_long=(CARD, "self.wait(CLOCK, RESET_ALL, 0, 100 * MS)", "self.wait(CLOCK, RESET_ALL, 0, 1_000 * MS)"),
     the_clock_for_ten_times_as_long=(CARD, "self.wait(CLOCK, CLOCK_STABLE, CLOCK_STABLE, 150 * MS)", "self.wait(CLOCK, CLOCK_STABLE, CLOCK_STABLE, 1_500 * MS)"),
     a_reset_for_ten_times_as_long=(CARD, "self.wait(CLOCK, line, 0, 100 * MS)", "self.wait(CLOCK, line, 0, 1_000 * MS)"),
-    late_is_an_error_of_the_card=(CARD, "if answer & CARD_ERRORS == 0 => write!", "if false => write!"),
+    late_is_an_error_of_the_card=(CARD, "index: 13, answer } if answer & CARD_ERRORS == 0 => write!", "index: 13, answer } if false => write!"),
+    a_card_that_does_not_take_cmd55_has_an_error=(CARD, "index: 55, answer } if answer & CARD_ERRORS == 0 => write!", "index: 55, answer } if false => write!"),
     # One disk of the card.
     a_disk_that_is_read_only=(DISK, "if !self.writable {", "if false {"),
     a_write_past_the_disk=(DISK, "self.within(off, data.len()) != data.len()", "self.within(off, data.len()) == 0"),
@@ -305,6 +310,10 @@ FAULTS = dict(
     a_slow_card_is_told_of_each_time=(FILES, "(self.slowest, self.slow) = (took, true);", "self.slow = true;"),
     any_request_is_slow=(FILES, "slowest: SECOND, slow", "slowest: 0, slow"),
     it_is_slow_for_ever=(FILES, "if core::mem::take(&mut self.slow) {", "if self.slow {"),
+    what_was_repeated_is_told_each_time=(FILES, ".filter(|r| r.0 / 2 >= self.repeated)", ""),
+    what_was_repeated_is_not_told=(FILES, ".filter(|r| r.0 / 2 >= self.repeated)", ".filter(|_| false)"),
+    each_one_more_is_told=(FILES, "r.0 / 2 >= self.repeated", "r.0 > self.repeated"),
+    a_good_card_has_no_last_line=(FILES, 'f.write_str("no request had to be repeated")', "Ok(())"),
     it_is_said_twice=(FILES, "self.wrong.take()", "self.wrong"),
     # What the program is told, and the bytes both ways.
     any_voltage=(BOOT, 'if *volts != "emmc2-io-mv=3300"', 'if !volts.starts_with("emmc2-io-mv=")'),
@@ -374,7 +383,7 @@ def main() -> int:
     library("ninep", USR / "lib/ninep/src", logs)
     library("sdhci", DRIVER, logs)
     passed = 0
-    for src, least in ((DRIVER, 39), (SERVER, 20)):
+    for src, least in ((DRIVER, 41), (SERVER, 21)):
         ran, red = tests(src.parent.name, src, logs / src.parent.name, logs)
         if ran < least:
             print(f"FAIL {src.parent.name}: {red or f'only {ran} tests ran'}")

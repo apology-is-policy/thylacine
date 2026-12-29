@@ -115,7 +115,8 @@ puts the same version text on both: joey is to compare an identity for each plac
   is done again, three times in all. That goes for a write as well: the same blocks written twice are the same blocks, however many of them came over before. After that the request is
   answered with EIO. Every wait has an end, and a request has one too: after 30 s it is not waited for any longer and not tried again, however well each of its blocks comes and however many transfers it is made of. Then the
   card is brought back, for at most some seconds more. The start has an end as well: 8.5 s for both tries, for whoever waits for the server ends it after 10, and then nobody hears why. A card that is slow
-  is named on the console, when a request takes 2 s and then whenever one takes twice as long as any before.
+  is named on the console, when a request takes 2 s and then whenever one takes twice as long as any before. So is one that needs its second or third try: good bytes do not show that, so the tries that
+  helped are counted, and the console hears of the first, of each doubling, and of their number when the client goes, none too.
 - **The card says of itself that something went wrong** (its status has an error that is not about a command's checksum), in the answer to a write, at its end, in the status after it, or while
   it is brought back from another fault. A write is not tried again then, for the error can be about any sector, and a second write that goes well would hide it. It is answered with EIO. For a read
   the error is about that read, since whatever was before it was over and without one, and a read is tried again. What the card finds while it sends the data of a read stands in its next answer and nowhere else, so a read
@@ -244,14 +245,14 @@ is told that there is a card (the server posts `/srv/card` before its own READY,
 
 **The order on the unit**
 
-1. The owner alone, from RAM: it asks, and the console has the four answers as they came, those that it cannot use too. This build has neither the record nor a
-   grant of the controller in it, so the card is not touched whatever the firmware says.
+1. The owner alone, from RAM: it asks, and the console has the four answers as they came, those that it cannot use too. The program is the one of step 2,
+   but its Warden gives it no descriptor 3 and not the word `record=3`, and gives nobody the controller, so the card is not touched whatever the firmware says.
    The first program is `usr/board-first`: it starts the Warden once, says how it ended, and stays without a login.
 2. Reading alone, from RAM, both partitions, on a card made for this. The bytes to compare with are in the image: both ends of each partition, the middle, reads that
    begin and end inside of a sector, and data that differs from sector to sector and between the partitions, for the same wrong sector read twice agrees with
-   itself. One comparison is wrong on purpose and has to fail. The server is told `read-only`, so a write is refused and the log of commands has none. It serves the first program alone, and that
+   itself. One comparison is wrong on purpose and has to fail. The server is told `read-only`, so a write is refused (that no command that writes goes out is seen on the host, where each command is noted; a guest has no such list). It serves the first program alone, and that
    stays so: the reader is a first program made for this test, or a way through joey that opens the pool for reading and starts nothing from it (Astra, 1228).
-   When the owner ends, or a later sample leaves the pair, the owner exits, the Warden ends the reader, and the whole comparison is void, what was on its way too: the end of a
+   When the owner ends, or a later sample leaves the pair, the owner exits and the Warden ends the card's server and itself. The reader looks at the Warden behind each read, so the whole comparison is void, what was on its way too: the end of a
    process takes its rights and not the command that the card has already got. A result counts when the reader has ended and the owner was asked once more after it.
    The reader is `usr/board-read`, and `tools/board-read-card.py` makes its card. The image has a salt and the two sizes, from which any sector's bytes follow, in place of the bytes themselves.
 3. Only then a pool on a card that may be lost, and later the cuts of the power (section 9, step 6). Before that Stratum needs the timer that its design has and nobody built: it

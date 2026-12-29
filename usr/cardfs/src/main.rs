@@ -19,7 +19,7 @@
 use core::fmt;
 
 use cardfs::boot::{talk, told, End, Line, Pen, Reader, Said, Text};
-use cardfs::card::{NoDisks, OnCard};
+use cardfs::card::OnCard;
 use cardfs::{Server, MOST};
 use libdriver::driver::{map_mmio, run, Clock, Driver, DriverVa};
 use libdriver::resource::BoundResources;
@@ -173,7 +173,10 @@ impl Driver for CardServer {
             end
         });
         let done = match served {
-            Ok(End::Closed) => Ok(()),
+            Ok(End::Closed) => {
+                server.disks().at_the_end(|what| pen.end(what));
+                Ok(())
+            }
             Ok(End::Broken(why)) => {
                 pen.end(format_args!("{why}; both disks are gone until the machine starts again"));
                 Err(Error::Hardware)

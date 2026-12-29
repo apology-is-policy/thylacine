@@ -546,6 +546,29 @@ fn a_slow_card_is_told_of() {
     assert_eq!(read(900, 30), none);
 }
 
+/// The client gets good bytes and no word of what it took, so the console gets it: at the first, and then when they are twice as many.
+#[test]
+fn what_had_to_be_repeated_is_told() {
+    let mut m = model();
+    let mut c = Client::open(&mut m);
+    let end = |c: &mut Client| {
+        let mut said = std::string::String::new();
+        c.server.disks().at_the_end(|what| said = format!("{what}"));
+        said
+    };
+    assert_eq!(end(&mut c), "no request had to be repeated");
+    let line = |n: u32| format!("{n} request(s) had to be repeated and were good then, the last one after this: CMD17 failed, the controller's status is 0x00018000");
+    for (n, told_now) in [(1, true), (2, true), (3, false), (4, true), (5, false), (6, false), (7, false), (8, true)] {
+        let at = c.card().commands + 1;
+        c.card().plan = vec![(at, Fault::NoAnswer)];
+        assert_eq!(c.read(3, 0, 512).unwrap(), sector(POOL_AT.0));
+        assert_eq!(told(c.server.disks()), if told_now { vec![line(n)] } else { vec![] });
+        c.read(3, 0, 512).unwrap();
+        assert_eq!(told(c.server.disks()), [""; 0], "a good one after it");
+        assert_eq!(end(&mut c), line(n));
+    }
+}
+
 #[test]
 fn a_write_that_is_lost_is_told_for_good() {
     let mut m = model();

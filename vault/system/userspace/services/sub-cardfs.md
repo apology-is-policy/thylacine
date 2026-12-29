@@ -89,6 +89,7 @@ A start at its best that fails on the way is done once more from the reset on, w
 All of it together has one end (`START`, 8.5 s: both tries, every way back, and the first sector, which `Card::first` keeps for the
 partitions), for the Warden waits 10 s for READY and then ends the server without a reason. If the second start fails for want of time, what went wrong with the first is told. On the
 made-up card, which needs 1.9 s to get up there, no start takes longer than 8.6 s, with one kind of fault anywhere and with three at once.
+What comes behind a CMD55 is sent only when the card's answer says that it took that (`next_is_its_own`), as Linux does: without it CMD42 is the card's lock and CMD6 another switch.
 There is no way to 1.8 V in it: a card that is switched stays there until its power goes, and the slot's
 power cannot be cut on this board. For the same reason a card with extensions (CMD48) is asked whether somebody has left its
 cache on (`is_cached`), and 1.2 s are given to each of the two looks, for the standard allows the card a second. One that has the registers and does not give them may
@@ -113,6 +114,10 @@ says it:
   error may be about any sector and a second try that goes well would hide it. A
   read is, since whatever was before it was over and without one. What the card finds while it sends stands in its next answer, once: so a read ends with a CMD13 of its own, or that
   answer would be the next write's, and no flush would ever say yes again (round 54A, F1).
+
+**Good bytes do not say what they took**, so what was good only when it was done again is counted, with the last cause (`Card::repeated`). `OnCard::tell` says it at the first
+and each time the count has doubled, and `OnCard::at_the_end` always leaves a last line when the client goes, `no request had to be repeated` if there were none: a line that is
+missing says nothing. A wire that loses every tenth block brings right bytes too.
 
 So each answer is read before the lines are reset, also by a driver that comes late
 and finds an error of the data beside it (`failed`). Two things are excused (`excused`). A write that ends
@@ -179,6 +184,8 @@ withdrawal. Such an exit voids the RAM comparison.
 | the card says an error to a write | EIO, and EIO for each Tfsync from then on | the same |
 | the card takes no writes | EROFS for who opens the pool to write | that it does not, at the start |
 | the card is slow | nothing up to 30 s for one request, then EIO | how long one took: 2 s, and each time that it doubles |
+| a transfer is good only when it is done again | nothing | how many so far and the last cause: at the first, and each time that they double |
+| the client goes in order | nothing | how many were repeated, or that none was |
 | the card is gone | EIO for everything, for good | the same |
 | the client breaks the protocol | the connection ends, both disks with it | why, and that a restart is what helps |
 
@@ -217,7 +224,7 @@ beside a virtio disk is to be measured on QEMU (design, section 8).
 
 `tools/test-card.py` runs both crates' tests on the host: a controller and a card that
 are made up (`model.rs`), with each fault of the design's section 6 at each step.
-`--mutants` plants 234 faults in the driver and the server. That every page is there before `READY` has no test on the host.
+`--mutants` plants 298 faults in the driver and the server. That every page is there before `READY` has no test on the host.
 
 ## Provenance
 (generated -- incoming `touched` backlinks, newest first; never hand-written)

@@ -223,7 +223,11 @@ pub fn once(card: Option<Card>, room: &mut [u8], w: &mut impl World) -> bool {
         }
     };
     match good {
-        Some(()) => w.say(format_args!("THE CARD READS RIGHT.")),
+        Some(bytes) => {
+            w.say(format_args!("{bytes} bytes were compared, at both ends, the middle and places in between, and not the rest of the two partitions."));
+            w.say(format_args!("whether a request had to be repeated stands above, in the last line of the card's server. Without that line nobody knows."));
+            w.say(format_args!("THE CARD READS RIGHT."))
+        }
         None => w.say(format_args!("the comparison is VOID. It says nothing of the card.")),
     }
     // The Warden may still run, and print: so nothing is said about what comes.
@@ -231,7 +235,7 @@ pub fn once(card: Option<Card>, room: &mut [u8], w: &mut impl World) -> bool {
     good.is_some()
 }
 
-fn all(card: &Card, room: &mut [u8], w: &mut impl World) -> Option<()> {
+fn all(card: &Card, room: &mut [u8], w: &mut impl World) -> Option<u64> {
     let mut until = timely!(w, Until::new(w, STARTING));
     if !w.start() {
         void!(w, "the Warden cannot be started.");
@@ -247,13 +251,13 @@ fn all(card: &Card, room: &mut [u8], w: &mut impl World) -> Option<()> {
         compare(card, room, &mut until, w)
     })();
     w.close();
-    read?;
+    let bytes = read?;
     timely!(w, until.next(w, ENDING));
     loop {
         match w.look() {
             Seen::Ended(0) => {
                 timely!(w, until.look(w));
-                return Some(());
+                return Some(bytes);
             }
             Seen::Ended(n) => void!(w, "the Warden has ended with {n}."),
             Seen::Lost => void!(w, "nobody can say how the Warden ended."),
@@ -301,7 +305,8 @@ fn sizes(card: &Card, until: &mut Until, w: &mut impl World) -> Option<()> {
     Some(())
 }
 
-fn compare(card: &Card, room: &mut [u8], until: &mut Until, w: &mut impl World) -> Option<()> {
+/// How many bytes were compared, if none was wrong.
+fn compare(card: &Card, room: &mut [u8], until: &mut Until, w: &mut impl World) -> Option<u64> {
     let (mut places, mut bytes, mut wrong) = (0u32, 0u64, 0u32);
     for (which, part) in PARTS.iter().enumerate() {
         let size = card.sectors[which] * SECTOR as u64;
@@ -315,6 +320,8 @@ fn compare(card: &Card, room: &mut [u8], until: &mut Until, w: &mut impl World) 
                 let want = room.len().min((asked as u64 - done) as usize);
                 let n = w.read(which, at, &mut room[..want]);
                 timely!(w, until.look(w));
+                // Without it nobody asks the board's owner any more, and the card's server does not know.
+                let Seen::Runs = w.look() else { void!(w, "the Warden has ended while the card was read.") };
                 if n < 0 || n as usize > want || n as u64 > there - done {
                     void!(w, "partition {part}, byte {at}: {want} bytes asked for, answer {n}.");
                 }
@@ -357,5 +364,5 @@ fn compare(card: &Card, room: &mut [u8], until: &mut Until, w: &mut impl World) 
         }
         w.say(format_args!("partition {part} is through: {places} places, {bytes} bytes so far, {wrong} wrong reads."));
     }
-    (wrong == 0).then_some(())
+    (wrong == 0).then_some(bytes)
 }
