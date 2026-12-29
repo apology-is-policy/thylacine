@@ -23,6 +23,54 @@ needed the operator.
 
 ---
 
+## 2026-12-29 -- corona: the 128 MiB limit goes, and what its landing turned up
+
+Branch corona/mm4-ceiling, on main 393886230. Opus 5.6.
+
+Since the first graphics drivers a program could keep at most 128 MiB alive that others look at: pixels, GPU buffers, rings, stacks in shared memory. The number stood for a reckoning that did not exist. It exists now (the accounts, on main since December 26), so the constant goes: what a program shares counts against its own page budget and its account, like the rest of what it holds.
+
+**What the operator decided** (2026-12-29): the branch may land once the review of it is done and anything serious is cured and tested again. With it: `SYS_WEFT_MAP` answers -ENOMEM when there is no room for the mapping (it said -1 before, as for a share that is none); ARCHITECTURE 6.5 and I-32 name the one exception, a GPU buffer that the compositor makes for a client that has not paid for it, which is refused when the pool is full; request 24 of the private driver interface names who pays; the cure of the stop counter (S29-777) comes along.
+
+**What the first whole boot on the Mac found (S29-778).** The branch had been green on the Pi for days: suite, planted faults, sessions. The first whole boot on the Mac ended with `account-ledger-is-the-pool got=300 want=335`. A driver that dies while the device still writes leaves its pages behind for good: nobody gets them again. They stay in the pool's count, which is right, and had left the ledger's sum. On main such a buffer was never in the pool, so the two agreed; taking the constant away put it there. The kernel's own tests set aside 35 pages before the probe looks. The Pi could not see it: its image has no boot probes. So the same look now stands at the end of the kernel's suite, where every machine asks it.
+
+**The review** (round 6, Opus reading Opus, the same model at both ends): nothing of the first three severities, five of the fourth, all cured in 7230ff27a.
+
+- S29-779: a program could be told "out of memory" for a place in an empty GPU window, in the one pass in which its own dead ring had just been taken away.
+- S29-780: the test of the stop counter failed when the host kept the CPU for 200 ms, which is what macOS does (the entry of December 28).
+- S29-781: nothing kept the new last test the last one.
+- S29-782, 783: two numbers in the documents and one sentence of the manual.
+
+One of the six faults planted for the first of them survived, on the Pi: a place that another program is about to give back counted as one's own. The test asked for 160 MiB where only 100 were in question, so it would have said no in any case. It asks for 100 now and sees the fault. (My first try to show that planted the fault into an old copy of the file, test and all, and looked like a second survivor.)
+
+**An approved answer that the branch did not have.** The operator had agreed to -ENOMEM from `SYS_WEFT_MAP`. The question had been put before the change was written, and the Mac's whole landing run went by without it. I met it while writing the message that announces it: the code still said -1. It has three ways to have no room (what others lend, the number of mappings, the addresses), each with its own line in `weft.map_pays_retention`.
+
+**The scenario that could be green by luck (S29-784).** `ls-halcyon-ballast` brings a session to its limit twice. On the Mac its second round found nothing to refuse, twelve times in a minute, with nothing in Halcyon changed since the last green run. Two readings fitted: both terminals' histories were full by then, or a history that is told to stop growing never starts again, which would be a defect. Read in Normal mode, four times in a minute:
+
+| Terminal | At the first limit | Later |
+|---|---|---|
+| told to stop growing in the first round | 5,327 rows (*) | 7,307, 7,197, 7,395, 7,412 |
+| never told | - | 7,419, 7,372, 7,283, 7,246 |
+
+(*) Read in my first experiment, another boot of the same image.
+
+So it does grow again, and both are at their share some five seconds after they begin to print, while the limit came after eleven. The second terminal waits now and begins to print under the limit. That first experiment decided nothing by itself: it moved to another workspace while the limit stood, and the shell that was to end there had no pixels and never got its line.
+
+**And then it was red again, for another reason (S29-787).** With that cure the scenario was green once and red once. The last look over the branch (round 7, Opus reading Opus, three commits: nothing of the first two severities, one of the third, six of the fourth) read the red run's log and found the word that the scenario said was missing: `the ballast is used` stands there, two lines before the answer that the script was waiting for. `capacity-probe` set the limit and then said so; the session answers within milliseconds; and a wait drops all that stands before the line it matches. The late start of the second terminal had made it likely that the refusal comes right behind the limit, so my cure brought out what had been there all along. Now the probe says the limit, sets it, and says that it stands, and the scenario goes by what the programs have said, whichever wait read it. It also reads the history's rows three times, because nothing had held that a history grows again after a shortage: no more of them three seconds later, many more once there is room.
+
+The other cures of that round, all of the fourth severity: `SYS_WEFT_MAP` had a fourth way to have no room, the kernel's own record of the mapping, which still said -1 (S29-788); three texts had the old answers (S29-789); the check that keeps the last test the last one was content with that test in a comment (S29-790); libthyla-rs made an I/O error of the new answer (S29-792).
+
+**The merge that did not link (S29-793).** With main's last landing in it (aux's 33 tests of the wakes) the branch linked on the Mac and not on the Pi: "Kernel image + firmware reservation within 256 KiB of the end of the kernel's window". On the Mac 8 KiB were left, 7,928 of 7,936. Nobody's change was large; two arcs had each used up a little of the same room, and the compilers of the two hosts differ by more than what was left. The Pi's chain went on after the failed link and reported 23 programs green behind it, so the line to read was the first and not the last. The cure is the one of December 14: 134 KiB of the tests' buffers are on the heap now, the shared ones as fixtures, a single test's own as scratch. The kernel now ends 116 KiB under the limit on the Pi, where it would have been 18 over, and 136 KiB under it on the Mac. A wider window would have been one line, and it is the boot tables' and the kernel slide's size: a question of its own.
+
+**Run on the Pi over 52a6c4305:** the kernel suite twice under KVM, 3,499 of 3,502 with 3 skipped; three planted faults of the last review's cures, each red in its own assertion (`weft.map_pays_retention`). Over 8e0255d32, whose programs are the same: the 23 programs that stand on libthyla-rs compile.
+
+**Run on the Mac:** the whole boot twice (8e0255d32 with Halcyon's Instrument profile, 52a6c4305 as a plain image), each with the kernel suite at 3,499 of 3,502; over the first image `ls-halcyon-ballast` four times, `-relief`, `-under-pressure` and `-footprint`; over the second `tapestry-storage` and `ls-weft-flows`; 103 host checkers; the link of the UBSan kernel. Four of the scenarios had first said "a guest runs" and not begun: the script looked for a running guest by name and found a waiting command of mine that had the name in its text.
+
+**Not run on this tip:** the UBSan kernel's suite, the SMP gate (suspended by the operator), a board's start, `test-netd-faults` (an hour by hand; nothing in `usr/netd` changed).
+
+347bb759e and 0cdd0fe19 lack the lines that name their author; both are of this session.
+
+---
+
 ## 2026-12-29 (aux): a lost wake that turned no test red, and a lock from before the restart
 
 The Mac runner arc, station 11 (audit and gates), on main b3b125074. Opus 5.6.
