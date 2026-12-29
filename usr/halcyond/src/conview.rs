@@ -19,6 +19,8 @@ pub struct Reader {
     still: Transcript,
     /// The width the last frame laid text at.
     width: Cell<i32>,
+    /// What all this takes.
+    holds: usize,
 }
 
 /// Of a block by itself, what is asked for.
@@ -27,13 +29,17 @@ fn part(b: &Block, width: i32, sheet: &Sheet, gs: &mut GlyphSource, view: View, 
 }
 
 impl Reader {
-    /// Everything printed so far, with the caret where the shell's is.
-    pub fn new(t: &Transcript, query: &str, width: i32) -> Reader {
-        let still = t.still();
+    /// Everything printed so far, with the caret where the shell's is. None when there is
+    /// no memory for that but what a frame needs (`ballast`), as for a tile's.
+    pub fn new(t: &Transcript, query: &str, width: i32) -> Option<Reader> {
         let tail = pending_block(t.pending_line(), &t.open_block().styles);
+        let takes = core::mem::size_of::<Reader>() + Inspection::cost_of(t, 1) + tail.footprint();
+        crate::spare::vec::<u8>(2 * takes + t.marks_bytes())?;
+        let still = t.still();
         let mut i = Inspection::new(&still, tail, (0, 0, t.pending_col()));
         i.query = query.into();
-        Reader { i, still, width: Cell::new(width) }
+        let holds = i.cost(&still);
+        Some(Reader { i, still, width: Cell::new(width), holds })
     }
 
     /// A frame lays text at this width from here on.
@@ -46,12 +52,16 @@ impl Reader {
         &self.still
     }
 
-    /// What the history has dropped goes from the view too, and what that holds
-    /// beside the history counts against the same budget.
+    /// What the history has dropped goes from the view too.
+    pub fn follow(&mut self, live: &Transcript) {
+        self.still.drop_to(live.blocks_dropped());
+    }
+
+    /// The same of one that is shown, whose bytes count against the history's budget.
     pub fn keep_up(&mut self, live: &mut Transcript) {
-        self.still.drop_to(live.blocks_dropped());
-        live.set_held_beside(self.i.cost(&self.still));
-        self.still.drop_to(live.blocks_dropped());
+        self.follow(live);
+        live.set_held_beside(self.holds);
+        self.follow(live);
     }
 
     /// Both take another theme's colours.
@@ -192,7 +202,7 @@ mod tests {
     fn a_reader_reads_what_there_was_while_more_is_printed() {
         let (sheet, mut gs) = (daylight_sheet(100), GlyphSource::new_vendored(64));
         let mut live = told(&["aurora", "ndb"], 64);
-        let mut r = Reader::new(&live, "", W);
+        let mut r = Reader::new(&live, "", W).unwrap();
         r.keep_up(&mut live);
         let all = |r: &mut Reader| {
             r.i.select(&r.still, (0, 0), (r.i.row_count() - 1, 0), Unit::Line);
@@ -204,9 +214,9 @@ mod tests {
         live.feed(&said("late"));
         r.keep_up(&mut live);
         assert_eq!(all(&mut r), was);
-        assert_eq!(all(&mut Reader::new(&live, "", W)).matches("late").count(), 1, "the next one has it");
+        assert_eq!(all(&mut Reader::new(&live, "", W).unwrap()).matches("late").count(), 1, "the next one has it");
         // The caret begins where the shell's is, and keys move it in what is shown.
-        let mut r = Reader::new(&live, "find me", W);
+        let mut r = Reader::new(&live, "find me", W).unwrap();
         assert_eq!((r.i.caret().0, r.i.query.as_str()), (r.i.row_count() - 1, "find me"));
         for c in ['g', 'g'] {
             r.key((0, c as u32, 0, 1), 5, &sheet, &mut gs);
@@ -215,10 +225,26 @@ mod tests {
         assert_eq!(r.caret_line(&sheet, &mut gs).map(|l| l.0), Some(Part::Frozen(0)));
     }
 
+    /// The view of a press that nobody has seen lets go of what the history drops, and
+    /// costs none. Without memory for a view there is none.
+    #[test]
+    fn a_view_that_is_not_shown_follows_and_costs_nothing() {
+        let mut live = told(&["a", "b", "c", "d"], 64);
+        let mut r = Reader::new(&live, "", W).unwrap();
+        let had = live.frozen_blocks().len();
+        live.set_max_cost(live.stored_cost());
+        r.follow(&live);
+        assert_eq!(live.frozen_blocks().len(), had, "a click costs no history");
+        live.set_max_cost(live.stored_cost() / 2);
+        r.follow(&live);
+        assert!(live.blocks_dropped() > 0 && r.shown().blocks_dropped() == live.blocks_dropped());
+        assert!(crate::short::without_spare(|| Reader::new(&live, "", W)).is_none());
+    }
+
     #[test]
     fn what_the_history_drops_goes_from_the_view_and_the_copies_are_charged() {
         let mut live = told(&["a", "b", "c", "d"], 4);
-        let mut r = Reader::new(&live, "", W);
+        let mut r = Reader::new(&live, "", W).unwrap();
         r.keep_up(&mut live);
         let had = r.shown().frozen_blocks().len();
         for n in ["e", "f"] {
@@ -231,7 +257,7 @@ mod tests {
         // The copies count against the history's budget, and one that they alone fill
         // leaves the history its newest block.
         let mut live = told(&["a", "b", "c", "d"], 64);
-        let mut r = Reader::new(&live, "", W);
+        let mut r = Reader::new(&live, "", W).unwrap();
         let had = live.frozen_blocks().len();
         live.set_max_cost(live.stored_cost());
         assert_eq!(live.frozen_blocks().len(), had, "premise: the history alone has room");
@@ -248,7 +274,7 @@ mod tests {
         let (sheet, mut gs) = (daylight_sheet(100), GlyphSource::new_vendored(64));
         let live = told(&["aurora", "ndb"], 64);
         let mut f = frame(&live, 20, &sheet, &mut gs);
-        let mut r = Reader::new(&live, "", W);
+        let mut r = Reader::new(&live, "", W).unwrap();
         let keys = |r: &mut Reader, s: &str, gs: &mut GlyphSource| {
             for c in s.chars() {
                 r.key((0, c as u32, crate::input::held(c), 1), 5, &sheet, gs);
@@ -266,7 +292,7 @@ mod tests {
             }
             seen.push(String::from(&*refv));
             // A click there places the caret, and names it.
-            let (mut m, mut insp, mut media) = (Mouse::default(), Some(Reader::new(&live, "", W)), InlineCache::new(0));
+            let (mut m, mut insp, mut media) = (Mouse::default(), Some(Reader::new(&live, "", W).unwrap()), InlineCache::new(0));
             m.moved(at);
             let object = object_at(&live, insp.as_ref(), &f, at, W, &sheet, &mut gs);
             let mut s = Shown { frame: &mut f, h: 400, sheet: &sheet, media: &mut media };
@@ -286,7 +312,7 @@ mod tests {
     fn a_theme_reaches_what_both_show_and_copies_nothing() {
         let (old, new) = (libhalcyon::theme::daylight_palette(), vt::Palette { fg: 0xff12_3456, ..libhalcyon::theme::daylight_palette() });
         let mut live = told(&["aurora"], 64);
-        let mut r = Reader::new(&live, "", W);
+        let mut r = Reader::new(&live, "", W).unwrap();
         r.keep_up(&mut live);
         let cost = r.i.cost(r.shown());
         r.remap_palette(&mut live, old, new);

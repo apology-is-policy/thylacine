@@ -619,8 +619,12 @@ impl SessionTile {
     /// Whether `e` waits for the next frame, which is to show what came before
     /// it. A tile without pixels has no frame to wait for.
     fn waits(&self, e: &tapestry::Event) -> bool {
-        let Some(i) = self.tile.insp().filter(|_| self.drawable()) else {
+        if !self.drawable() {
             return false;
+        }
+        let Some(i) = self.tile.insp() else {
+            // A press behind the key that ended an inspection is on what comes then.
+            return e.kind == TEV_PTR_BTN && e.code == BTN_LEFT && e.value == 1 && self.turns.waits(Turn::Place);
         };
         self.turns.waits(match e.kind {
             TEV_SCROLL => Turn::Wheel,
@@ -646,6 +650,7 @@ impl SessionTile {
         self.dirty = true;
         // A key that still waits was meant for this mode, not for the program.
         self.turns = Turns::new();
+        self.turns.owes(Turn::Key);
         #[cfg(feature = "test-mode")]
         say!("halcyond: session tile leaf={} insert mode", self.leaf);
     }
@@ -654,6 +659,10 @@ impl SessionTile {
     fn begin(&mut self) {
         if self.tile.inspect() {
             self.dirty = true;
+            // A program's own screen has no history over it.
+            if self.tile.insp().is_some_and(|i| i.app) {
+                self.scroll_up = 0;
+            }
             self.say_normal();
         } else {
             self.note = Some(Note::NoMemory);
@@ -822,14 +831,14 @@ impl SessionTile {
     /// word, three times a line.
     fn press(&mut self, sheet: &Sheet, gs: &mut GlyphSource) {
         let (was, h) = (self.tile.insp().is_some(), self.surf_h());
-        self.tile.press(libthyla_rs::time::monotonic_ns(), h, sheet, gs);
+        self.tile.press(libthyla_rs::time::monotonic_ns(), h, &mut self.scroll_up, sheet, gs);
         self.moused(was);
     }
 
     /// Take a drag to where the pointer is.
     fn drag(&mut self, sheet: &Sheet, gs: &mut GlyphSource) {
         let (was, h) = (self.tile.insp().is_some(), self.surf_h());
-        if self.tile.drag(libthyla_rs::time::monotonic_ns(), h, sheet, gs) {
+        if self.tile.drag(libthyla_rs::time::monotonic_ns(), h, &mut self.scroll_up, sheet, gs) {
             self.moused(was);
         }
     }
@@ -838,7 +847,7 @@ impl SessionTile {
     /// the pointer, while the tile has a program to run a verb.
     fn release(&mut self, rules: &[Rule], sheet: &Sheet, gs: &mut GlyphSource) -> Option<MenuReq> {
         let (was, h, at) = (self.tile.insp().is_some(), self.surf_h(), self.tile.pointer_at()?);
-        let up = self.tile.release(libthyla_rs::time::monotonic_ns(), h, sheet, gs);
+        let up = self.tile.release(libthyla_rs::time::monotonic_ns(), h, &mut self.scroll_up, sheet, gs);
         self.moused(was);
         #[cfg(feature = "test-mode")]
         if let (Release::Selected, Some((a, b))) = (&up, self.tile.insp().and_then(|i| i.selection())) {
@@ -869,6 +878,7 @@ impl SessionTile {
             if object.is_some() { "menu" } else { "no run" }
         );
         let (run, ty, refv) = object?;
+        self.tile.opened_a_menu();
         let mut model = build_menu(rules, &ty, &refv);
         model.pointer = Pointer::Opener;
         Some(MenuReq { model, ax: at.0, ay: at.1, run })
@@ -2264,23 +2274,18 @@ pub fn run(home: Option<String>) -> i64 {
             match menus.service(&sheet, &mut gs) {
                 MenuEvent::Chosen(Action::Command(cmd)) => {
                     menus.close();
-                    // The program may have changed since the menu came up.
+                    // The program may have changed since the menu came up: one that has
+                    // the whole screen now would read the command as keys.
                     let t = menu_leaf.take().and_then(|l| tiles.get_mut(&l));
                     if let Some(t) = t.and_then(|t| t.runs_verbs().then_some(t)) {
                         say!("halcyond: menu ran: {}", cmd);
                         t.leave_normal();
-                        // A program that has taken the whole screen since the
-                        // menu came would read the command as keys.
-                        if t.tile.normal_screen_shown() {
-                            let mut bytes: Vec<u8> = b"\x05\x15".to_vec();
-                            bytes.extend_from_slice(cmd.as_bytes());
-                            bytes.push(b'\n');
-                            wire_out.clear();
-                            encode_input(&Input::Text(bytes), &mut wire_out);
-                            t.queue_key(&wire_out);
-                        } else {
-                            status.notify("A full-screen program runs there now; the command was not typed", true);
-                        }
+                        let mut bytes: Vec<u8> = b"\x05\x15".to_vec();
+                        bytes.extend_from_slice(cmd.as_bytes());
+                        bytes.push(b'\n');
+                        wire_out.clear();
+                        encode_input(&Input::Text(bytes), &mut wire_out);
+                        t.queue_key(&wire_out);
                     }
                 }
                 MenuEvent::Chosen(Action::Internal(act)) => {
@@ -2646,11 +2651,14 @@ pub fn run(home: Option<String>) -> i64 {
                                 // dead tile's text can still be read; every other
                                 // key drops there (its ut is gone).
                                 if t.tile.modal_key(e.code, e.rune, e.mods, e.value) {
+                                    let reads = t.tile.insp().is_some();
                                     if let Some(req) = t.normal_input(&e, &rules, &sheet, &mut gs, &mut places) {
                                         menu_req = Some((leaf, req));
                                     }
+                                    // The first frame of an inspection takes the caret to
+                                    // the view, as one behind a step of the wheel does.
                                     if t.dirty {
-                                        t.turns.owes(Turn::Key);
+                                        t.turns.owes(if reads { Turn::Key } else { Turn::Wheel });
                                     }
                                 } else if t.exit.is_some() {
                                 } else if let Some(kev) = map_key(e.code, e.rune, e.mods, e.value) {

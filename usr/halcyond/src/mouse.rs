@@ -118,6 +118,20 @@ impl<V: Reads> Mouse<V> {
         self.down = None;
     }
 
+    /// The view that a press froze, which nobody has seen: a drag begins in it.
+    pub fn unseen(&self) -> Option<&V> {
+        self.down.as_ref()?.2.as_ref()?.view.as_ref().map(|v| &v.0)
+    }
+
+    pub fn unseen_mut(&mut self) -> Option<&mut V> {
+        self.down.as_mut()?.2.as_mut()?.view.as_mut().map(|v| &mut v.0)
+    }
+
+    /// The last click opened a menu: the next press meets that, not the same place again.
+    pub fn opened_a_menu(&mut self) {
+        self.last = None;
+    }
+
     /// The left button went down on `object`, if on any. `freeze` makes a
     /// frozen view of what is shown, None without the memory for one.
     pub fn press(
@@ -231,10 +245,6 @@ impl<V: Reads> Mouse<V> {
         }
         if let (Some(i), Some(d)) = (insp.as_mut(), hold) {
             i.click(d.from);
-        }
-        // The next press meets the object's menu, not this place again.
-        if object.is_some() {
-            self.last = None;
         }
         Release::Click(object)
     }

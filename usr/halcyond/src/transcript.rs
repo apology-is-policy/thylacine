@@ -263,6 +263,8 @@ impl Item {
     }
 }
 
+/// One piece of a zone. Its lists have counts of their own: a still copy of the history
+/// shares them, and what changes no more than the fields beside them copies no list.
 #[derive(Clone)]
 pub struct Block {
     /// Stable identity for layout caching (survives freeze; never reused).
@@ -275,10 +277,10 @@ pub struct Block {
     /// H-3d: the command this OUTPUT block ran -- ut's `mark k=cmd`, the
     /// zone's first child (BEACON.md 12.2); None for a prompt / foreign
     /// block, or an output zone from a shell that does not mark.
-    pub cmd: Option<String>,
-    pub items: Vec<Item>,
-    pub styles: Vec<Style>,
-    pub objs: Vec<Obj>,
+    pub cmd: Option<Rc<str>>,
+    pub items: Rc<Vec<Item>>,
+    pub styles: Rc<Vec<Style>>,
+    pub objs: Rc<Vec<Obj>>,
     /// Approximate stored size, for the content budget.
     pub cost: usize,
     /// This block's OWN zone carried an annotation (an em / obj / hdr on a
@@ -317,9 +319,9 @@ impl Block {
             continuation: false,
             exit: None,
             cmd: None,
-            items: Vec::new(),
-            styles: Vec::new(),
-            objs: Vec::new(),
+            items: Rc::default(),
+            styles: Rc::default(),
+            objs: Rc::default(),
             cost: 0,
             annotated_own: false,
             from_cells: false,
@@ -333,12 +335,46 @@ impl Block {
     /// A block that is made to be laid and never kept: a line being written,
     /// the live screen.
     pub(crate) fn passing(kind: BlockKind, items: Vec<Item>, styles: Vec<Style>, objs: Vec<Obj>, annotated_own: bool) -> Block {
+        let (items, styles, objs) = (items.into(), styles.into(), objs.into());
         Block { items, styles, objs, annotated_own, ..Block::new(u64::MAX, kind) }
+    }
+
+    /// One that shares no list with this.
+    fn copy(&self) -> Block {
+        let mut b = self.clone();
+        b.own_lists();
+        b
+    }
+
+    /// The bytes of the lists that `these` says yes to, by how many blocks have one. An
+    /// object's texts are shared by every copy of it.
+    fn lists_bytes(&self, these: fn(usize) -> bool) -> usize {
+        fn of<T>(list: &Rc<Vec<T>>, these: fn(usize) -> bool, bytes: impl FnOnce() -> usize) -> usize {
+            if these(Rc::strong_count(list)) { SHARED_LIST + bytes() } else { 0 }
+        }
+        of(&self.items, these, || self.text_bytes())
+            + of(&self.styles, these, || core::mem::size_of_val(&self.styles[..]))
+            + of(&self.objs, these, || core::mem::size_of_val(&self.objs[..]))
+    }
+
+    /// Make the lists this block's own, to change them: the bytes that a still copy is left
+    /// alone with.
+    fn own_lists(&mut self) -> usize {
+        let theirs = self.lists_bytes(|n| n > 1);
+        Rc::make_mut(&mut self.items);
+        Rc::make_mut(&mut self.styles);
+        Rc::make_mut(&mut self.objs);
+        theirs
+    }
+
+    /// The bytes of a block without its lists.
+    fn marks_bytes(&self) -> usize {
+        MARKS + core::mem::size_of_val(&self.badges[..])
     }
 
     /// Every resolved colour that is one of `old`'s becomes `new`'s.
     pub fn remap_palette(&mut self, old: Palette, new: Palette) {
-        for st in self.styles.iter_mut() {
+        for st in Rc::make_mut(&mut self.styles).iter_mut() {
             st.fg = vt::remap_color(old, new, st.fg);
             st.bg = vt::remap_color(old, new, st.bg);
         }
@@ -347,6 +383,10 @@ impl Block {
     /// What a copy of the block takes: what the budget charges for an ended one,
     /// counted from what is in it.
     pub fn footprint(&self) -> usize {
+        BLOCK_OVERHEAD + core::mem::size_of_val(&self.styles[..]) + retained_cost(self) + self.text_bytes()
+    }
+
+    fn text_bytes(&self) -> usize {
         let text = |c: &[TCell]| core::mem::size_of_val(c);
         let items = self.items.iter().map(|it| match it {
             Item::Line(l) => ITEM_OVERHEAD + text(&l.cells),
@@ -361,7 +401,7 @@ impl Block {
             Item::Rule => ITEM_OVERHEAD,
             Item::Image { argb, .. } => ITEM_OVERHEAD + core::mem::size_of_val(&argb[..]),
         });
-        BLOCK_OVERHEAD + core::mem::size_of_val(&self.styles[..]) + retained_cost(self) + items.sum::<usize>()
+        items.sum()
     }
 
     /// The badge that the block's command earned: a failure's code.
@@ -380,7 +420,7 @@ impl Block {
         if let Some(i) = self.styles.iter().position(|st| *st == s) {
             return i as u16;
         }
-        self.styles.push(s);
+        Rc::make_mut(&mut self.styles).push(s);
         (self.styles.len() - 1) as u16
     }
 
@@ -906,33 +946,45 @@ fn place_tagged_line(
     (items.len() - 1, usize::MAX)
 }
 
+/// An ended block, and the bytes that a still copy of the history holds of it alone,
+/// because it has changed here since that was made.
+pub struct Ended {
+    block: Rc<Block>,
+    theirs: usize,
+}
+
 /// The ended blocks of a history, the oldest first. A reader of the history
 /// (`inspect`) may hold them too. An ended block still changes: rows leave the
-/// screen after their zone has ended, an exit comes late. Whoever changes one that
-/// a reader holds changes a copy of its own, and the reader keeps what it had.
+/// screen after their zone has ended, an exit comes late, a later part of the zone
+/// makes it a document. Whoever changes one that a reader holds changes a copy of its
+/// own, of the lists too only to change those, and the reader keeps what it had.
 #[derive(Default)]
-pub struct Blocks(VecDeque<Rc<Block>>);
+pub struct Blocks {
+    list: VecDeque<Ended>,
+    /// The `theirs` of them all.
+    theirs: usize,
+}
 
-type EachBlock<'a> = core::iter::Map<vec_deque::Iter<'a, Rc<Block>>, fn(&'a Rc<Block>) -> &'a Block>;
+type EachBlock<'a> = core::iter::Map<vec_deque::Iter<'a, Ended>, fn(&'a Ended) -> &'a Block>;
 
 impl Blocks {
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.list.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.list.is_empty()
     }
 
     pub fn iter(&self) -> EachBlock<'_> {
-        fn block(b: &Rc<Block>) -> &Block {
-            b
+        fn block(b: &Ended) -> &Block {
+            &b.block
         }
-        self.0.iter().map(block)
+        self.list.iter().map(block)
     }
 
     pub fn get(&self, at: usize) -> Option<&Block> {
-        self.0.get(at).map(|b| &**b)
+        self.list.get(at).map(|b| &*b.block)
     }
 
     pub fn front(&self) -> Option<&Block> {
@@ -940,30 +992,57 @@ impl Blocks {
     }
 
     pub fn back(&self) -> Option<&Block> {
-        self.0.back().map(|b| &**b)
+        self.list.back().map(|b| &*b.block)
     }
 
-    fn get_mut(&mut self, at: usize) -> Option<&mut Block> {
-        self.0.get_mut(at).map(Rc::make_mut)
+    /// The same blocks, for a still copy.
+    fn shared(&self) -> Blocks {
+        let list = self.list.iter().map(|b| Ended { block: b.block.clone(), theirs: 0 }).collect();
+        Blocks { list, theirs: 0 }
     }
 
-    fn back_mut(&mut self) -> Option<&mut Block> {
-        self.0.back_mut().map(Rc::make_mut)
+    /// The block at `at`, to change it: its lists too if `lists` says so.
+    fn own(&mut self, at: usize, lists: bool) -> Option<&mut Block> {
+        let b = self.list.get_mut(at)?;
+        let mut theirs = if Rc::strong_count(&b.block) > 1 { b.block.marks_bytes() } else { 0 };
+        let block = Rc::make_mut(&mut b.block);
+        if lists {
+            theirs += block.own_lists();
+        }
+        b.theirs += theirs;
+        self.theirs += theirs;
+        Some(block)
+    }
+
+    /// The bytes that `own` copies to change the lists of the block at `at`.
+    fn to_copy(&self, at: usize) -> usize {
+        let b = &self.list[at].block;
+        // One that is shared whole has its lists once.
+        if Rc::strong_count(b) > 1 { b.marks_bytes() + b.lists_bytes(|_| true) } else { b.lists_bytes(|n| n > 1) }
     }
 
     fn push_back(&mut self, b: Block) {
-        self.0.push_back(Rc::new(b));
+        self.list.push_back(Ended { block: Rc::new(b), theirs: 0 });
     }
 
     fn pop_front(&mut self) -> Option<Rc<Block>> {
-        self.0.pop_front()
+        let b = self.list.pop_front()?;
+        self.theirs -= b.theirs;
+        Some(b.block)
+    }
+
+    /// There is no still copy any more.
+    fn settle(&mut self) {
+        if core::mem::take(&mut self.theirs) > 0 {
+            self.list.iter_mut().for_each(|b| b.theirs = 0);
+        }
     }
 }
 
 impl core::ops::Index<usize> for Blocks {
     type Output = Block;
     fn index(&self, at: usize) -> &Block {
-        &self.0[at]
+        &self.list[at].block
     }
 }
 
@@ -1171,14 +1250,19 @@ pub const OPEN_BLOCK_MAX_COST: usize = 512 << 10;
 const ITEM_OVERHEAD: usize = core::mem::size_of::<Item>() + core::mem::size_of::<Line>() + 16;
 /// What a husk costs beyond its objects: the block itself. Never zero, so the
 /// byte budget bounds how many husks a tile keeps.
-const HUSK_OVERHEAD: usize = core::mem::size_of::<Block>();
+const HUSK_OVERHEAD: usize = core::mem::size_of::<Block>() + 3 * SHARED_LIST;
 /// The least that a list or a text with bytes of its own takes of the heap.
 const HEAP_BLOCK: usize = 32;
+/// What one of a block's lists takes beyond what is in it: itself with its two counts.
+const SHARED_LIST: usize = 48;
+/// What a block takes without its lists and badges: itself with its two counts.
+const MARKS: usize = core::mem::size_of::<Block>() + HEAP_BLOCK;
 /// What a block of the history costs beyond what is in it: itself with its two
-/// counts and its place in the list, the heap blocks of its items and its styles,
+/// counts and its place in the list, its lists, the heap blocks of its items and its styles,
 /// and the places that a list of styles is born with. A command that says one line
 /// has a block or two of its own.
-const BLOCK_OVERHEAD: usize = core::mem::size_of::<Block>() + 3 * HEAP_BLOCK + 3 * core::mem::size_of::<Style>();
+const BLOCK_OVERHEAD: usize =
+    core::mem::size_of::<Block>() + 3 * SHARED_LIST + 3 * HEAP_BLOCK + 3 * core::mem::size_of::<Style>();
 /// What an obj costs beyond its text: its slot in the block's table, and a
 /// heap block with two counts for each of its texts. Never zero, so a stream
 /// of bare `obj` frames cannot grow a table the budget does not see.
@@ -1323,10 +1407,15 @@ impl Transcript {
         if old == new {
             return;
         }
-        let map = |c: u32| vt::remap_color(old, new, c);
-        for b in self.frozen.0.iter_mut() {
-            Rc::make_mut(b).remap_palette(old, new);
+        for b in self.frozen.list.iter_mut() {
+            Rc::make_mut(&mut b.block).remap_palette(old, new);
         }
+        self.remap_the_rest(old, new);
+    }
+
+    /// `remap_palette` of all but the ended blocks.
+    fn remap_the_rest(&mut self, old: Palette, new: Palette) {
+        let map = |c: u32| vt::remap_color(old, new, c);
         self.open.remap_palette(old, new);
         // The half of a line that has left the screen has colours of its own.
         for c in self.scroll_pending.iter_mut() {
@@ -1345,9 +1434,9 @@ impl Transcript {
     pub fn still(&self) -> Transcript {
         let mut t = Transcript::with_caps(self.pal, usize::MAX, usize::MAX, self.max_lines_per_block);
         t.cells_mode = self.cells_mode;
-        t.frozen = Blocks(self.frozen.0.clone());
+        t.frozen = self.frozen.shared();
         t.parts = self.parts;
-        t.open = self.open.clone();
+        t.open = self.open.copy();
         (t.rows_dropped, t.blocks_dropped) = (self.rows_dropped, self.blocks_dropped);
         t.seq = self.seq;
         t
@@ -1360,7 +1449,14 @@ impl Transcript {
 
     /// The bytes that a still copy takes: its ended blocks are shared.
     pub fn still_bytes(&self) -> usize {
-        self.open.footprint() + self.frozen.0.len() * core::mem::size_of::<Rc<Block>>()
+        self.open.footprint() + self.frozen.len() * core::mem::size_of::<Ended>()
+    }
+
+    /// The bytes that the history copies at most, while a still copy has its ended blocks,
+    /// for all that changes no list of theirs: a zone of any length may become a document
+    /// with one frame.
+    pub fn marks_bytes(&self) -> usize {
+        self.frozen.iter().map(Block::marks_bytes).sum()
     }
 
     /// What `live_block` of `grid` takes at most, with the half of a line that has left
@@ -1375,29 +1471,56 @@ impl Transcript {
         cells().count() * (core::mem::size_of::<vt::Cell>() + core::mem::size_of::<TCell>()) + runs * run
     }
 
-    /// Of a still copy, the bytes that it alone holds: its open block, and the
-    /// ended ones that have gone or changed since where they came from.
-    pub fn own_bytes(&self) -> usize {
-        let own = self.frozen.0.iter().filter(|b| Rc::strong_count(b) == 1);
-        self.still_bytes() + own.map(|b| b.footprint()).sum::<usize>()
+    /// Of a still copy, the bytes of the ended blocks that it alone holds, counted from
+    /// what it has: what the history it is of has to have reckoned (`Ended::theirs`).
+    #[cfg(test)]
+    pub(crate) fn left_alone_with(&self) -> usize {
+        let of = |b: &Ended| match Rc::strong_count(&b.block) {
+            1 => b.block.marks_bytes() + b.block.lists_bytes(|n| n == 1),
+            _ => 0,
+        };
+        self.frozen.list.iter().map(of).sum()
+    }
+
+    /// The bytes that a still copy is alone with because of what has changed here.
+    #[cfg(test)]
+    pub(crate) fn theirs(&self) -> usize {
+        self.frozen.theirs
     }
 
     /// `remap_palette` of this transcript and of a still copy of it, which has
     /// let go of as many blocks. What the two share changes once and stays shared.
     pub fn remap_palette_with(&mut self, still: &mut Transcript, old: Palette, new: Palette) {
-        let none = Rc::new(Block::new(u64::MAX, BlockKind::Foreign));
-        let mut shared = Vec::new();
-        for (i, (its, b)) in still.frozen.0.iter_mut().zip(self.frozen.0.iter()).enumerate() {
-            if Rc::ptr_eq(its, b) {
-                *its = none.clone();
-                shared.push(i);
+        if old == new {
+            return;
+        }
+        let nothing = Rc::new(Block::new(u64::MAX, BlockKind::Foreign));
+        let mut theirs = still.frozen.list.iter_mut();
+        for b in self.frozen.list.iter_mut() {
+            let its = theirs.next();
+            let same = its.as_ref().is_some_and(|its| Rc::ptr_eq(&its.block, &b.block));
+            match its {
+                Some(its) if same => {
+                    its.block = nothing.clone();
+                    Rc::make_mut(&mut b.block).remap_palette(old, new);
+                    its.block = b.block.clone();
+                }
+                Some(its) => {
+                    let (its, b) = (Rc::make_mut(&mut its.block), Rc::make_mut(&mut b.block));
+                    if Rc::ptr_eq(&its.styles, &b.styles) {
+                        its.styles = nothing.styles.clone();
+                        b.remap_palette(old, new);
+                        its.styles = b.styles.clone();
+                    } else {
+                        its.remap_palette(old, new);
+                        b.remap_palette(old, new);
+                    }
+                }
+                None => Rc::make_mut(&mut b.block).remap_palette(old, new),
             }
         }
-        self.remap_palette(old, new);
-        still.remap_palette(old, new);
-        for i in shared {
-            still.frozen.0[i] = self.frozen.0[i].clone();
-        }
+        self.remap_the_rest(old, new);
+        still.remap_the_rest(old, new);
     }
 
     pub fn palette(&self) -> Palette {
@@ -1481,7 +1604,7 @@ impl Transcript {
         self.next_id += 1;
         let cost = argb.len() * core::mem::size_of::<u32>() + ITEM_OVERHEAD + BLOCK_OVERHEAD;
         let mut b = Block::new(id, BlockKind::Foreign);
-        b.items.push(Item::Image { w, h, argb });
+        b.items = Rc::new(alloc::vec![Item::Image { w, h, argb }]);
         b.cost = cost;
         self.stored_cost += cost;
         self.frozen.push_back(b);
@@ -1650,7 +1773,7 @@ impl Transcript {
                     // too, so eviction's `sub(dead.cost)` cannot drift the
                     // budget to zero (else max_cost never enforces).
                     self.stored_cost += bytes;
-                    self.open.objs.push(Obj { ty: ty.into(), refv: refv.into() });
+                    Rc::make_mut(&mut self.open.objs).push(Obj { ty: ty.into(), refv: refv.into() });
                     self.open.objs.len() as u16 // idx+1 encoding, <= u16::MAX
                 };
                 self.obj_push(idx);
@@ -1785,7 +1908,7 @@ impl Transcript {
                     self.open.cost += cost;
                     self.stored_cost += cost;
                     let starts = t.rows.iter().map(|r| plain_starts(r)).collect();
-                    self.open.items.push(Item::Table(TableModel {
+                    Rc::make_mut(&mut self.open.items).push(Item::Table(TableModel {
                         cols: t.cols,
                         hdr: t.hdr,
                         rows: t.rows,
@@ -1857,7 +1980,7 @@ impl Transcript {
                     }
                     self.open.cost += cost;
                     self.stored_cost += cost;
-                    self.open.items.push(Item::Pre(lines));
+                    Rc::make_mut(&mut self.open.items).push(Item::Pre(lines));
                     self.enforce_block_cap();
                 }
             }
@@ -1961,7 +2084,7 @@ impl Transcript {
                             // `sub(dead.cost)` drifts the byte budget to zero
                             // and max_cost never enforces again (F1).
                             self.stored_cost += t.len();
-                            self.open.cmd = Some(String::from(t));
+                            self.open.cmd = Some(t.into());
                         }
                     }
                 }
@@ -1982,13 +2105,15 @@ impl Transcript {
                         self.last_exit_code = code;
                         if self.open.kind != BlockKind::Foreign || self.open.has_content() || self.open_written {
                             self.open.exit = code;
-                        } else if let Some(last) = self.frozen.back_mut() {
+                        } else if let Some(n) = self.frozen.len().checked_sub(1) {
                             // Tolerate the pre-deviation-8 floating order:
                             // a mark right AFTER the output close lands on
                             // the block it completed, the last one that was
                             // open: not on an older one that is still there
                             // where that one left nothing.
+                            let last = &self.frozen[n];
                             if last.kind == BlockKind::Output && last.exit.is_none() && last.id + 1 == self.open.id {
+                                let last = self.block_at_mut(n);
                                 last.exit = code;
                                 last.rev = last.rev.wrapping_add(1);
                             }
@@ -2007,7 +2132,7 @@ impl Transcript {
                     return;
                 }
                 self.flush_line();
-                self.open.items.push(Item::Rule);
+                Rc::make_mut(&mut self.open.items).push(Item::Rule);
                 self.enforce_block_cap();
             }
             _ => {}
@@ -2052,7 +2177,7 @@ impl Transcript {
                     }
                     self.open.cost += cost;
                     self.stored_cost += cost;
-                    self.open.items.push(Item::Pre(lines));
+                    Rc::make_mut(&mut self.open.items).push(Item::Pre(lines));
                 }
                 self.pre_bytes = 0;
             }
@@ -2107,7 +2232,7 @@ impl Transcript {
             }
         }
         if keep {
-            b.items.shrink_to_fit();
+            Rc::make_mut(&mut b.items).shrink_to_fit();
             let cost = BLOCK_OVERHEAD + b.styles.len() * core::mem::size_of::<Style>();
             b.cost += cost;
             self.stored_cost += cost;
@@ -2127,9 +2252,14 @@ impl Transcript {
         self.hdr = 0;
     }
 
-    /// Whether what is stored, and held beside it, is over the byte budget.
+    /// The bytes that count against the budget: what is stored, and what a still copy holds
+    /// beside it.
+    pub fn counted(&self) -> usize {
+        self.stored_cost.saturating_add(self.held_beside).saturating_add(self.frozen.theirs)
+    }
+
     fn over_budget(&self) -> bool {
-        self.stored_cost.saturating_add(self.held_beside) > self.max_cost
+        self.counted() > self.max_cost
     }
 
     fn enforce_budget(&mut self) {
@@ -2198,7 +2328,7 @@ impl Transcript {
         self.husks.make_contiguous().sort_by_key(|h| h.block.id);
         // A zone's class is decided per zone: latch it before its items go.
         self.open.annotated_own = self.open.annotated();
-        self.open.items.clear();
+        self.open.items = Rc::default();
         self.open.badges.clear();
         self.open.rev = self.open.rev.wrapping_add(1);
         // The held half ends here: no later row joins a line it began.
@@ -2248,7 +2378,7 @@ impl Transcript {
                 .map(|c| styles.get(c.style as usize).map_or(0, |st| st.obj))
                 .filter(|&o| o != 0),
         );
-        for (i, o) in self.open.objs.iter_mut().enumerate() {
+        for (i, o) in Rc::make_mut(&mut self.open.objs).iter_mut().enumerate() {
             if !used.contains(&(i as u16 + 1)) {
                 *o = Obj::default();
             }
@@ -2274,10 +2404,19 @@ impl Transcript {
     }
 
     /// Count `bytes` that a reader holds beside the history against its budget from
-    /// now on; 0 when it has gone.
+    /// now on. What of the ended blocks its still copy comes to hold alone is counted as
+    /// that happens, and goes with the block here.
     pub fn set_held_beside(&mut self, bytes: usize) {
-        self.held_beside = bytes;
-        self.enforce_budget();
+        if bytes != self.held_beside {
+            self.held_beside = bytes;
+            self.enforce_budget();
+        }
+    }
+
+    /// There is no still copy any more: nothing is held beside the history.
+    pub fn nobody_reads(&mut self) {
+        self.held_beside = 0;
+        self.frozen.settle();
     }
 
     /// The rows that have left a tile's grid so far: scrolled into this
@@ -2450,7 +2589,7 @@ impl Transcript {
         let cost = cells.len() * core::mem::size_of::<TCell>() + ITEM_OVERHEAD;
         self.open.cost += cost;
         self.stored_cost += cost;
-        self.open.items.push(Item::Line(Line::framed(cells, self.aside)));
+        Rc::make_mut(&mut self.open.items).push(Item::Line(Line::framed(cells, self.aside)));
         self.enforce_block_cap();
     }
 
@@ -2766,7 +2905,7 @@ impl Transcript {
             let cost = ITEM_OVERHEAD;
             self.open.cost += cost;
             self.stored_cost += cost;
-            self.open.items.push(Item::Line(Line::framed(Vec::new(), self.aside)));
+            Rc::make_mut(&mut self.open.items).push(Item::Line(Line::framed(Vec::new(), self.aside)));
             self.enforce_block_cap();
             return;
         }
@@ -2878,17 +3017,24 @@ impl Transcript {
     /// So a block at its caps takes what was on the screen when its zone ended:
     /// rows with a tag, and empty ones, no more of them than a screen has. A
     /// zone-less block that was dropped at its freeze leaves its rows to the
-    /// next one.
+    /// next one, and so does a block that a reader has too, when there is no memory
+    /// to copy its lists for them (`spare`): that many bytes at once are not to be
+    /// had else, and the session would end for them.
     fn landing(&self, owner: Option<u64>, text: bool) -> usize {
         let n = self.frozen.len();
         if !self.open.items.is_empty() {
             return n;
         }
+        let has_room = |at: usize| match self.frozen.to_copy(at) {
+            0 => true,
+            bytes => crate::spare::vec::<u8>(bytes).is_some(),
+        };
         let mut at = self.frozen.iter().rposition(|b| !b.items.is_empty()).unwrap_or(0);
         while at < n
             && (self.frozen[at].id < owner.unwrap_or(0)
                 || self.block_at(at + 1).continuation
-                || (self.frozen[at].late >= SCREEN_ROWS_MOST || owner.is_none() && text) && self.at_its_caps(&self.frozen[at]))
+                || (self.frozen[at].late >= SCREEN_ROWS_MOST || owner.is_none() && text) && self.at_its_caps(&self.frozen[at])
+                || !has_room(at))
         {
             at += 1;
         }
@@ -2899,8 +3045,15 @@ impl Transcript {
         self.frozen.get(at).unwrap_or(&self.open)
     }
 
+    /// The block at `at`, to change what is beside its lists.
     fn block_at_mut(&mut self, at: usize) -> &mut Block {
-        self.frozen.get_mut(at).unwrap_or(&mut self.open)
+        self.frozen.own(at, false).unwrap_or(&mut self.open)
+    }
+
+    /// The block at `at`, for a row to land in it. That copies the lists that a still copy
+    /// has too: `landing` has asked for the memory.
+    fn block_for_a_row(&mut self, at: usize) -> &mut Block {
+        self.frozen.own(at, true).unwrap_or(&mut self.open)
     }
 
     /// Whether block `id` is a part of the zone that the block at `at` belongs
@@ -2989,7 +3142,7 @@ impl Transcript {
                 hdr: tag_style_hdr(tag.hdr),
             };
             annotated |= own && st.annotated();
-            let style = self.block_at_mut(at).intern(st);
+            let style = self.block_for_a_row(at).intern(st);
             cells.push(TCell { ch: c.ch, style, rest: vt::no_text(&raw, i) });
         }
         let mut cost = cells.len() * core::mem::size_of::<TCell>() + ITEM_OVERHEAD;
@@ -3013,18 +3166,19 @@ impl Transcript {
             foreign_class.unwrap_or(LineClass::Inherit)
         };
         let late = u32::from(at < self.frozen.len());
-        let b = self.block_at_mut(at);
+        let b = self.block_for_a_row(at);
         b.late = b.late.saturating_add(late);
         // A screen of rows at most lands in a block that is frozen: most blocks of
         // a tile get all they have like that, a line or two, and pay for no more.
+        let items = Rc::make_mut(&mut b.items);
         if late > 0 {
-            b.items.reserve_exact(1);
+            items.reserve_exact(1);
         }
         // The line lands at the end: a new item, or the last one grown (a pre
         // line, a table row).
-        let before = b.items.len();
+        let before = items.len();
         let (item, row) = place_tagged_line(
-            &mut b.items,
+            items,
             cells,
             &raw,
             shape,
@@ -3343,9 +3497,9 @@ impl Transcript {
             Some(o) => {
                 let bytes = OBJ_OVERHEAD + o.ty.len() + o.refv.len();
                 self.stored_cost += bytes;
-                let b = self.block_at_mut(at);
+                let b = self.block_for_a_row(at);
                 b.cost += bytes;
-                b.objs.push(o);
+                Rc::make_mut(&mut b.objs).push(o);
                 b.objs.len() as u16
             }
         };
@@ -5148,7 +5302,7 @@ mod tests {
             !t.open_block().items.is_empty(),
             "the endless line hard-split at least once"
         );
-        for it in &t.open_block().items {
+        for it in t.open_block().items.iter() {
             if let Item::Line(l) = it {
                 assert!(
                     l.cells.len() <= MAX_LINE_CELLS + 256,
@@ -6415,11 +6569,73 @@ mod tests {
             let same: Vec<bool> = now.iter().zip(&at).map(|(b, at)| core::ptr::eq(b, *at)).collect();
             assert_eq!(same, [true, true, !held], "held: {held}");
             if let Some(s) = still {
-                let list = 3 * core::mem::size_of::<Rc<Block>>();
-                let own = s.open_block().footprint() + s.frozen_blocks()[2].footprint() + list;
-                assert_eq!(s.own_bytes(), own, "the changed one is the reader's to pay for");
+                let its = &s.frozen_blocks()[2];
+                let own = its.marks_bytes() + its.lists_bytes(|_| true);
+                assert_eq!((c.t.theirs(), s.left_alone_with()), (own, own), "the changed one is the reader's to pay for");
+                c.t.nobody_reads();
+                assert_eq!(c.t.theirs(), 0);
             }
         }
+    }
+
+    /// An exit that comes late, and a frame that makes a zone a document, change no list of
+    /// a block: a reader keeps the marks, and the text is of both. A row takes a copy of
+    /// that, and goes on to the next block without the memory for one.
+    #[test]
+    fn a_mark_copies_no_text_and_a_row_asks_before_it_does() {
+        for room in [true, false] {
+            let mut c = Tc1b::new();
+            let z = c.zone();
+            let em = c.frame(&|b| wire::open(b, Op::Em, &[("class", "strong")]));
+            c.frame(&|b| wire::close(b, Op::Em));
+            c.row("c", z);
+            c.close();
+            let still = c.t.still();
+            let texts = |a: &Transcript, b: &Transcript| Rc::ptr_eq(&a.frozen_blocks()[0].items, &b.frozen_blocks()[0].items);
+            c.frame(&|b| wire::point(b, Op::Mark, &[("k", "exit"), ("code", "3")]));
+            assert_eq!((c.t.frozen_blocks()[0].exit, still.frozen_blocks()[0].exit), (Some(3), None), "premise");
+            assert!(texts(&c.t, &still), "one text");
+            assert_eq!(c.t.theirs(), still.frozen_blocks()[0].marks_bytes());
+            if room {
+                c.row("late", em);
+            } else {
+                crate::short::without_spare(|| c.row("late", em));
+            }
+            let (there, open) = (Tc1b::texts(&c.t.frozen_blocks()[0]), Tc1b::texts(c.t.open_block()));
+            let want: (&[&str], &[&str]) = if room { (&["c", "late"], &[]) } else { (&["c"], &["late"]) };
+            assert_eq!((there.as_slice(), open.as_slice()).0, want.0, "room: {room}");
+            assert_eq!(open, want.1, "room: {room}");
+            assert_eq!(texts(&c.t, &still), !room);
+            assert_eq!(Tc1b::texts(&still.frozen_blocks()[0]), ["c"], "the reader has what there was");
+            assert_eq!(c.t.theirs(), still.left_alone_with());
+            if !room {
+                assert_eq!(line_classes(c.t.open_block()), [LineClass::Doc], "with its own zone's class");
+            }
+        }
+    }
+
+    /// A block that goes takes along what a still copy had of it alone: the budget lets go
+    /// of no more than that makes necessary.
+    #[test]
+    fn what_goes_from_the_history_goes_from_the_account_with_its_copy() {
+        let mut c = Tc1b::new();
+        let mut last = 0;
+        for i in 0..8 {
+            last = c.zone();
+            c.row(&alloc::format!("row {i} {}", "x".repeat(300)), last);
+            c.close();
+        }
+        let mut still = c.t.still();
+        c.t.set_max_cost(usize::MAX);
+        for i in 0..8 {
+            c.t.block_for_a_row(i).rev += 1;
+        }
+        let (stored, theirs) = (c.t.stored_cost(), c.t.theirs());
+        assert!(theirs > stored / 2 && theirs == still.left_alone_with(), "premise: {theirs} of {stored}, zone {last}");
+        c.t.set_max_cost((stored + theirs) / 2);
+        still.drop_to(c.t.blocks_dropped());
+        assert!((4..=5).contains(&c.t.blocks_dropped()), "{} of 8 gone for half of the bytes", c.t.blocks_dropped());
+        assert_eq!(c.t.theirs(), still.left_alone_with());
     }
 
     /// A theme change reaches both, and copies nothing that they share; what has
@@ -6458,7 +6674,7 @@ mod tests {
         }
         assert!(c.t.frozen_blocks().iter().zip(at).all(|(b, at)| core::ptr::eq(b, at)), "in place");
 
-        let gone = Rc::downgrade(&c.t.frozen.0[0]);
+        let gone = Rc::downgrade(&c.t.frozen.list[0].block);
         c.t.set_max_cost(c.t.stored_cost() - 1);
         assert_eq!((c.t.blocks_dropped(), still.blocks_dropped()), (1, 0), "premise");
         assert!(gone.upgrade().is_some(), "the copy still has it");

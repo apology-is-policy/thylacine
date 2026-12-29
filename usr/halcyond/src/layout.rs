@@ -3520,7 +3520,7 @@ pub(crate) mod tests {
             for headed in [false, true] {
                 let part = |rows: &[Atom], id: u64, headed: bool| {
                     let mut b = Block { id, ..block_of(rows) };
-                    if let Some(Item::Table(t)) = b.items.last_mut() {
+                    if let Some(Item::Table(t)) = Rc::make_mut(&mut b.items).last_mut() {
                         t.cols = Vec::from(if headed { &b"lr"[..] } else { &b"ll"[..] });
                         t.hdr = headed;
                     }
@@ -3528,7 +3528,7 @@ pub(crate) mod tests {
                 };
                 let a = part(&[Row("a wide name", "1"), Row("b", "wide too")], 1, headed);
                 let mut b = part(&[Row("c", "2"), Row("d", "3")], 2, false);
-                if let Some(Item::Table(t)) = b.items.last_mut() {
+                if let Some(Item::Table(t)) = Rc::make_mut(&mut b.items).last_mut() {
                     t.cols = Vec::from(if headed { &b"lr"[..] } else { &b"ll"[..] });
                 }
                 let whole = part(&[Row("a wide name", "1"), Row("b", "wide too"), Row("c", "2"), Row("d", "3")], 3, headed);

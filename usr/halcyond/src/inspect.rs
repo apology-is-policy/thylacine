@@ -170,7 +170,13 @@ struct Home {
     caret: Pos,
     goal: Option<i32>,
     scroll: i32,
+    /// The view had still to go to the caret.
+    leads: bool,
+    shape: Option<Shape>,
 }
+
+/// How wide and how high all of a view is, and how much of that shows.
+pub type Shape = (i32, i32, i32);
 
 /// A search text being typed.
 struct Ask {
@@ -226,6 +232,10 @@ pub struct Inspection {
     leads: bool,
     /// The reader moved the view since it was shown.
     turned: bool,
+    /// No frame has shown it yet.
+    enters: bool,
+    /// How it was laid for the last frame.
+    shape: Option<Shape>,
 }
 
 /// One row's text.
@@ -386,6 +396,8 @@ impl Inspection {
             back_to: None,
             leads: false,
             turned: false,
+            enters: true,
+            shape: None,
         };
         for (n, b) in t.frozen_blocks().iter().enumerate() {
             push_rows(&mut i.rows, n, b);
@@ -397,6 +409,16 @@ impl Inspection {
         i.stand(t, (row, col));
         i.leads = false;
         i
+    }
+
+    /// What it is a view of was last shown `up` from its bottom.
+    pub fn begins(&mut self, up: i32) {
+        self.scroll = up;
+    }
+
+    /// How far from its bottom the view was when it was last shown.
+    pub fn up(&self) -> i32 {
+        self.scroll
     }
 
     /// How many of the transcript's frozen blocks are still in the view: that
@@ -532,9 +554,9 @@ impl Inspection {
     }
 
     /// The bytes this view and the still copy `t` hold beside the transcript
-    /// that goes on.
+    /// that goes on, before that changes.
     pub fn cost(&self, t: &Transcript) -> usize {
-        core::mem::size_of_val(&self.rows[..]) + self.tail.footprint() + t.own_bytes()
+        core::mem::size_of_val(&self.rows[..]) + self.tail.footprint() + t.still_bytes()
     }
 
     /// The tail follows the palette (a theme change), as the still copy does.
@@ -702,10 +724,12 @@ impl Inspection {
         }
     }
 
-    /// It was shown so.
-    pub fn shown(&mut self, up: i32) {
+    /// It was shown so, laid like this.
+    pub fn shown(&mut self, up: i32, shape: Shape) {
+        self.leads = self.leads(shape) && !core::mem::take(&mut self.turned);
         self.scroll = up;
-        self.leads &= !core::mem::take(&mut self.turned);
+        self.enters = false;
+        self.shape = Some(shape);
     }
 
     /// The reader moved the view. Of a caret that was moved too, the next frame
@@ -720,14 +744,18 @@ impl Inspection {
         if self.turned { up.saturating_sub(self.scroll) } else { 0 }
     }
 
-    /// Whether the view goes where the caret is.
-    pub fn leads(&self) -> bool {
-        self.leads
+    /// Whether the view goes where the caret is in a frame that is laid like this. If it is
+    /// laid otherwise than the last it does, unless the reader moves it with that: another
+    /// width, a lower tile or a picture that has gone moves nobody's caret, and no end of a
+    /// selection.
+    pub fn leads(&self, shape: Shape) -> bool {
+        self.leads || !self.turned && self.shape.is_some_and(|was| was != shape)
     }
 
-    /// Whether the caret goes where the view is (`come_along`).
+    /// Whether the caret goes where the view is (`come_along`): when the reader has moved
+    /// that, and where they begin to read in it.
     pub fn follows(&self) -> bool {
-        self.turned || !self.leads
+        self.turned || self.enters && !self.leads
     }
 
     /// The view is shown where the reader took it, `frame` as `pos_at` has it,
@@ -761,11 +789,11 @@ impl Inspection {
         if let Some(p) = self.pos_at(t, frame, (x, edge), sheet, gs, &mut lay) {
             self.stand(t, p);
             self.goal = Some(x);
-            // One that the edge cuts is not the first that shows, unless the next is
-            // behind the other edge.
+            // One that the edge cuts is not the first that shows, unless the other edge
+            // cuts the next.
             if let Some((_, shows)) = side(self, gs, &mut lay).filter(|w| w.0 == way) {
                 self.go_lines(t, -way, sheet, gs, &mut lay);
-                if shows > 0 && side(self, gs, &mut lay).is_some_and(|w| w.1 <= 0) {
+                if shows > 0 && side(self, gs, &mut lay).is_some_and(|w| w.0 != 0) {
                     self.stand(t, p);
                     self.goal = Some(x);
                 }
@@ -822,14 +850,14 @@ impl Inspection {
     }
 
     fn home(&self) -> Home {
-        Home { caret: self.caret, goal: self.goal, scroll: self.scroll }
+        Home { caret: self.caret, goal: self.goal, scroll: self.scroll, leads: self.leads, shape: self.shape }
     }
 
     fn go_home(&mut self, t: &Transcript, h: Home) {
         self.stand(t, h.caret);
         self.goal = h.goal;
         self.back_to = Some(h.scroll);
-        self.leads = false;
+        self.leads = h.leads || self.shape != h.shape;
     }
 
     /// A character typed while a search text is asked for.
@@ -1231,13 +1259,20 @@ impl Inspection {
     /// The object at the caret, else the first on its row: its first and last
     /// column there, its type and its ref.
     pub fn object<'a>(&'a self, t: &'a Transcript) -> Option<(usize, usize, &'a str, &'a str)> {
+        let first = || View { i: self, t }.runs(self.caret.0, 0, usize::MAX).next();
+        self.object_from(t, self.on_object(t).or_else(first)?)
+    }
+
+    /// A column of the object at the caret, if it is on one.
+    fn on_object(&self, t: &Transcript) -> Option<usize> {
+        let (from, to) = self.caret_cols(t);
+        (from..to).find(|&c| View { i: self, t }.obj((self.caret.0, c)) != 0)
+    }
+
+    /// The object that column `a` of the caret's row is of.
+    fn object_from<'a>(&'a self, t: &'a Transcript, mut a: usize) -> Option<(usize, usize, &'a str, &'a str)> {
         let v = View { i: self, t };
         let row = self.caret.0;
-        let (from, to) = self.caret_cols(t);
-        let mut a = match (from..to).find(|&c| v.obj((row, c)) != 0) {
-            Some(c) => c,
-            None => v.runs(row, 0, usize::MAX).next()?,
-        };
         let o = v.obj((row, a));
         while a > 0 && v.obj((row, a - 1)) == o {
             a -= 1;
@@ -1319,7 +1354,8 @@ impl Inspection {
         let (select, on_select) = DisplayMode::Visual.colors(&sheet.theme);
         let (block, on_block) = DisplayMode::Normal.colors(&sheet.theme);
         let caret = self.caret_cols(t);
-        let object = self.object(t).filter(|o| o.0 < caret.1 && caret.0 <= o.1);
+        let here = self.caret_part(t) == Some(part);
+        let object = self.on_object(t).filter(|_| here).and_then(|c| self.object_from(t, c));
         for i in 0..extent::lines(laid) {
             let (ly, lh) = extent::line_box(laid, i, sheet);
             if y + ly + lh <= 0 || y + ly >= h {
@@ -2129,7 +2165,8 @@ mod tests {
         let tail_h = layout_block(i.tail(), 400, sheet, &mut gs).height;
         let h = 150;
         i.click(&t, (100, 4));
-        assert!(i.leads(), "a caret that was moved");
+        let shape = (400, 150, whole.height + tail_h);
+        assert!(i.leads(shape), "a caret that was moved");
         i.toggle_select();
         let line = |r: usize| (whole.lines[r].y, whole.lines[r].h);
         let mut were = (0, 0);
@@ -2150,11 +2187,11 @@ mod tests {
                 were.1 += 1;
             }
             assert_eq!(i.selection(), Some(((100, 4).min(i.caret()), (100, 4).max(i.caret()))));
-            assert!(!i.leads(), "the view stays where it was taken");
+            assert!(!i.leads(shape), "the view stays where it was taken");
         }
         assert!(were.0 > 10 && were.1 > 10, "premise: {were:?}");
         i.go(&t, Motion::Left, 1);
-        assert!(i.leads());
+        assert!(i.leads(shape));
     }
 
     /// A line as high as the view or higher fills it, and no more is asked of the
@@ -2311,10 +2348,10 @@ mod tests {
             type_in(&mut i, &t, "ggjjvl$j", SLICE, 1);
             let (was, x) = (i.selection(), i.goal);
             assert!(was.is_some() && x.is_some(), "premise");
-            i.shown(77);
+            i.shown(77, (400, 300, 900));
             type_in(&mut i, &t, "/typed", SLICE, head);
             assert_eq!(i.caret() == (11, 2), head == 1, "premise: a preview, or none yet");
-            i.shown(0);
+            i.shown(0, (400, 300, 900));
             let mut up = 0;
             i.show(&t, &mut up);
             assert_eq!(up, 0, "nothing given back yet");

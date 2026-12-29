@@ -158,6 +158,23 @@ fn own_origin(troot: i64, own_pane: Option<u32>) -> (i32, i32) {
         .map_or((0, 0), |r| (r.0 as i32, r.1 as i32))
 }
 
+/// Begin to read, or say that there is no memory for it.
+fn read(t: &mut Transcript, query: &str, width: i32, mouse: &mut Mouse<Reader>, status: &mut statusset::StatusBar) -> Option<Reader> {
+    let r = Reader::new(t, query, width);
+    if r.is_some() {
+        mouse.let_go();
+        t.nobody_reads();
+    } else {
+        no_memory(status);
+    }
+    r
+}
+
+fn no_memory(status: &mut statusset::StatusBar) {
+    let (words, refusal) = Note::NoMemory.words();
+    status.notify(words, refusal);
+}
+
 /// H-3c: summon the verb menu for an obj at surface point (ax, ay) -- the
 /// run's display rect rides the say line for the witnesses. Surface coords
 /// become display coords through the console pane's content origin (the
@@ -679,9 +696,13 @@ pub extern "C" fn rs_main() -> i64 {
 
         // What the history dropped goes from a reader's view too. A search reads a
         // slice of it a pass, so that nothing else waits for all of it.
-        if let Some(r) = reader.as_mut() {
-            r.keep_up(&mut t);
-            dirty |= r.search();
+        match (reader.as_mut(), mouse.unseen_mut()) {
+            (Some(r), _) => {
+                r.keep_up(&mut t);
+                dirty |= r.search();
+            }
+            (None, Some(r)) => r.follow(&t),
+            (None, None) => t.nobody_reads(),
         }
 
         // (0c) Render when the transcript moved or the view is dirty
@@ -783,9 +804,10 @@ pub extern "C" fn rs_main() -> i64 {
             // The reader's caret drags the view (Helix: the view follows the
             // cursor): find its displayed line in the content and bring that
             // into view.
+            let shape = (widthi, viewh, total);
             if let Some(r) = reader.as_ref() {
                 r.laid_at(widthi);
-                if let Some((part, y, h)) = r.caret_line(&sheet, &mut gs).filter(|_| r.i.leads()) {
+                if let Some((part, y, h)) = r.caret_line(&sheet, &mut gs).filter(|_| r.i.leads(shape)) {
                     let top = match part {
                         Part::Frozen(n) => heights.get(n).map_or(0, |b| b.2),
                         Part::Open => open_rel,
@@ -878,7 +900,7 @@ pub extern "C" fn rs_main() -> i64 {
             }
 
             if let Some(r) = reader.as_mut() {
-                r.i.shown(scroll_up);
+                r.i.shown(scroll_up, shape);
             }
 
             let px = surf.pixels();
@@ -1154,10 +1176,10 @@ pub extern "C" fn rs_main() -> i64 {
                         if Some(id) == chrome.own_pane() {
                             if let Some(r) = reader.take() {
                                 query = r.i.query;
-                                t.set_held_beside(0);
                                 scroll_up = 0;
                             }
                             mouse.let_go();
+                            t.nobody_reads();
                             t.forget(&alloc::collections::BTreeSet::new());
                             // The last frame's geometry places what is gone.
                             frame.clear();
@@ -1171,8 +1193,7 @@ pub extern "C" fn rs_main() -> i64 {
                         if Some(id) != chrome.own_pane() {
                             say!("halcyond: inspect chord for pane {} -- not hosted here, dropped", id);
                         } else if reader.is_none() {
-                            reader = Some(Reader::new(&t, &query, lay_w));
-                            mouse.let_go();
+                            reader = read(&mut t, &query, lay_w, &mut mouse, &mut status);
                             dirty = true;
                         }
                     }
@@ -1210,7 +1231,9 @@ pub extern "C" fn rs_main() -> i64 {
                     query = r.i.query;
                 }
                 mouse.let_go();
-                t.set_held_beside(0);
+                t.nobody_reads();
+                // Where things were for the reader is not where they are.
+                frame.clear();
                 scroll_up = 0;
                 dirty = true;
                 // ^E ^U first (SA-8): ut's line editor takes them as
@@ -1540,7 +1563,8 @@ pub extern "C" fn rs_main() -> i64 {
                             if matches!(act, Act::Insert | Act::Paste) {
                                 query = r.i.query;
                                 mouse.let_go();
-                                t.set_held_beside(0);
+                                t.nobody_reads();
+                                frame.clear();
                                 scroll_up = 0;
                                 feed_drain(feed, &mut feed_pending, &mut feed_dropped, &mut feed_logged);
                             } else {
@@ -1566,8 +1590,7 @@ pub extern "C" fn rs_main() -> i64 {
                                 &mut drain_eof,
                                 &mut pending_exit,
                             );
-                            reader = Some(Reader::new(&t, &query, lay_w));
-                            mouse.let_go();
+                            reader = read(&mut t, &query, lay_w, &mut mouse, &mut status);
                             dirty = true;
                         } else {
                             keybuf.clear();
@@ -1599,12 +1622,19 @@ pub extern "C" fn rs_main() -> i64 {
                     };
                     let mut s = Shown { frame: &mut frame, h: h as i32, sheet: &sheet, media: &mut media };
                     let up = if e.value == 1 {
-                        mouse.press(now, object, &mut reader, || Some(Reader::new(&t, &query, lay_w)), &mut s, &mut gs);
+                        if reader.is_none() {
+                            mouse.let_go();
+                            t.nobody_reads();
+                        }
+                        mouse.press(now, object, &mut reader, || Reader::new(&t, &query, lay_w), &mut s, &mut gs);
                         Release::Nothing
                     } else {
                         mouse.release(now, &mut reader, &mut s, &mut gs)
                     };
                     dirty |= reader.is_some();
+                    if up == Release::NoMemory {
+                        no_memory(&mut status);
+                    }
                     if let Release::Click(object) = up {
                         // The receiver's witness: the compositor says
                         // nothing for a press it delivers to content, and
@@ -1613,6 +1643,7 @@ pub extern "C" fn rs_main() -> i64 {
                         #[cfg(feature = "test-mode")]
                         let opened = object.as_ref().map(|(_, ty, refv)| alloc::format!("{} {}", ty, refv));
                         if let Some((run, ty, refv)) = object {
+                            mouse.opened_a_menu();
                             summon(
                                 troot,
                                 chrome.own_pane(),

@@ -75,6 +75,8 @@ pub enum Clip {
 pub struct Reader {
     i: Inspection,
     still: Tile,
+    /// What this takes as it begins.
+    holds: usize,
 }
 
 impl Reader {
@@ -149,6 +151,9 @@ struct PaintedGrid {
 #[derive(Clone, Copy)]
 struct Painted {
     width: i32,
+    /// How high the view was, and how far from its end.
+    view: i32,
+    up: i32,
     /// The id of the block that was open.
     open: u64,
 }
@@ -158,7 +163,7 @@ const NEVER_LAID: i32 = 1 << 20;
 
 impl Default for Painted {
     fn default() -> Painted {
-        Painted { width: NEVER_LAID, open: 0 }
+        Painted { width: NEVER_LAID, view: 0, up: 0, open: 0 }
     }
 }
 
@@ -365,7 +370,7 @@ impl Tile {
     /// then is put into the new one as it lands (`inks`). A repaint is the
     /// caller's (`dirty`).
     pub fn set_palette(&mut self, old: Palette, new: Palette) {
-        self.mouse.let_go();
+        self.let_go();
         self.inks.turn(new);
         self.grid.remap_palette(old, new);
         self.keep_up();
@@ -498,6 +503,14 @@ impl Tile {
         })?
     }
 
+    /// What is read, or would be once the button that is down drags.
+    fn view_mut(&mut self) -> Option<&mut Reader> {
+        match self.reader.as_deref_mut() {
+            Some(r) => Some(r),
+            None => self.mouse.unseen_mut().map(|r| &mut **r),
+        }
+    }
+
     pub fn insp(&self) -> Option<&Inspection> {
         self.reader.as_ref().map(|r| &r.i)
     }
@@ -522,7 +535,9 @@ impl Tile {
         let mut t = Tile::with_budget(1, 1, self.scrollback.palette(), 0);
         t.scrollback = self.scrollback.still();
         t.fate = self.fate.clone();
-        (t.pinned, t.lane, t.painted) = (self.pinned, self.lane, self.painted);
+        // A page that rows have left flows again: those are over the tail here.
+        t.pinned = self.pinned && !self.rows_came;
+        (t.lane, t.painted) = (self.lane, self.painted);
         t.frame = self.frame.clone();
         (t.heights, t.heights_width) = (self.heights.clone(), self.heights_width);
         t.held = self.held.and_then(|was| {
@@ -538,19 +553,21 @@ impl Tile {
         t
     }
 
-    /// What a reader takes of the heap to begin with, and as much again for what
-    /// their first keys ask of it.
-    fn reader_cost(&self) -> usize {
+    /// What a reader takes of the heap to begin with, where the last frame has `spots`, and
+    /// as much again for what their first keys ask of it; and what the history copies when
+    /// all it has takes a mark.
+    fn reader_cost(&self, spots: usize) -> usize {
         let rows = self.grid.dims().1;
         let screen = self.scrollback.live_bytes(self.grid.cells()) + rows * core::mem::size_of::<Item>();
-        let places = self.heights.len() * core::mem::size_of::<Stand>() + self.frame.len() * core::mem::size_of::<(u64, i32, i32)>();
+        let places = self.heights.len() * core::mem::size_of::<Stand>() + spots * core::mem::size_of::<(u64, i32, i32)>();
         2 * (core::mem::size_of::<Reader>() + Inspection::cost_of(&self.scrollback, rows) + screen + places)
+            + self.scrollback.marks_bytes()
     }
 
     /// The view as it is, with a caret in it where the program's is. None when
     /// there is no memory for that but what a frame needs (`ballast`).
-    fn freeze(&self) -> Option<Box<Reader>> {
-        crate::spare::vec::<u8>(self.reader_cost())?;
+    fn freeze(&self, spots: usize) -> Option<Box<Reader>> {
+        crate::spare::vec::<u8>(self.reader_cost(spots))?;
         Some(self.copied())
     }
 
@@ -572,24 +589,26 @@ impl Tile {
         let mut i = Inspection::new(&still.scrollback, tail, at);
         i.query = self.query.clone();
         i.app = app;
-        Box::new(Reader { i, still })
+        i.begins(if app { 0 } else { self.painted.up });
+        let holds = i.cost(&still.scrollback) + still.heights.len() * core::mem::size_of::<Stand>();
+        Box::new(Reader { i, still, holds })
     }
 
     fn begin(&mut self, r: Box<Reader>) {
         // The tail that a click would look into is not shown any more.
         self.live_laid = None;
         self.reader = Some(r);
-        self.keep_up();
+        self.reckon();
     }
 
     /// Move through a frozen view from here on. Output goes on into the
     /// transcript. False when there is no memory for the view.
     pub fn inspect(&mut self) -> bool {
-        let Some(r) = self.freeze() else {
+        let Some(r) = self.freeze(self.frame.len()) else {
             return false;
         };
+        self.let_go();
         self.begin(r);
-        self.mouse.let_go();
         true
     }
 
@@ -598,30 +617,41 @@ impl Tile {
         if let Some(r) = self.reader.take() {
             self.query = r.i.query;
         }
-        self.scrollback.set_held_beside(0);
-        self.mouse.let_go();
+        self.let_go();
     }
 
-    /// What the history has dropped goes from the reader's view too, and what that
-    /// holds beside the history counts against the same budget.
+    /// What the history has dropped goes from the view too, also from one that a press has
+    /// frozen and nobody has seen.
     fn keep_up(&mut self) {
-        let Some(r) = self.reader.as_mut() else {
-            return;
-        };
-        if self.fate == crate::chrome::Fate::Disconnected {
-            r.still.fate = self.fate.clone();
+        let dropped = self.scrollback.blocks_dropped();
+        let gone = (self.fate == crate::chrome::Fate::Disconnected).then(|| self.fate.clone());
+        if let Some(r) = self.view_mut() {
+            if let Some(fate) = gone {
+                r.still.fate = fate;
+            }
+            r.still.scrollback.drop_to(dropped);
         }
-        r.still.scrollback.drop_to(self.scrollback.blocks_dropped());
-        let places = r.still.heights.len() * core::mem::size_of::<Stand>();
-        self.scrollback.set_held_beside(r.i.cost(&r.still.scrollback) + places);
-        r.still.scrollback.drop_to(self.scrollback.blocks_dropped());
+    }
+
+    /// Count what a view holds beside the history against the same budget: what it begins
+    /// with only if it is shown, for a click costs no history. What changes under it the
+    /// history counts itself.
+    fn reckon(&mut self) {
+        match &self.reader {
+            Some(r) => self.scrollback.set_held_beside(r.holds),
+            None if self.mouse.unseen().is_none() => self.scrollback.nobody_reads(),
+            None => {}
+        }
+        self.keep_up();
     }
 
     /// The mouse, over what the last frame showed, for as long as `f` takes;
-    /// `h` is the surface's height. A drag may have begun an inspection.
+    /// `h` is the surface's height, `up` how far the view is from its end. A drag may have
+    /// begun an inspection, and shows what the press was made on, there too.
     fn with_mouse<R>(
         &mut self,
         h: i32,
+        up: &mut i32,
         sheet: &Sheet,
         gs: &mut GlyphSource,
         f: impl FnOnce(&Tile, &mut Mouse<Box<Reader>>, &mut Option<Box<Reader>>, &mut Shown<'_>, &mut GlyphSource) -> R,
@@ -640,10 +670,14 @@ impl Tile {
                 if was {
                     self.reader = Some(r);
                 } else {
+                    *up = r.i.up();
                     self.begin(r);
                 }
             }
-            None => self.frame = frame,
+            None => {
+                self.frame = frame;
+                self.reckon();
+            }
         }
         r
     }
@@ -661,6 +695,12 @@ impl Tile {
     /// what it was on has gone.
     pub fn let_go(&mut self) {
         self.mouse.let_go();
+        self.reckon();
+    }
+
+    /// The last click opened a menu.
+    pub fn opened_a_menu(&mut self) {
+        self.mouse.opened_a_menu();
     }
 
     /// The surface has this size now.
@@ -671,15 +711,20 @@ impl Tile {
     }
 
     /// The left button went down there at `now`.
-    pub fn press(&mut self, now: u64, h: i32, sheet: &Sheet, gs: &mut GlyphSource) {
+    pub fn press(&mut self, now: u64, h: i32, up: &mut i32, sheet: &Sheet, gs: &mut GlyphSource) {
         let object = self.mouse.at().and_then(|(x, y)| self.object_at(x, y, sheet, gs));
-        self.with_mouse(h, sheet, gs, |t, m, reader, s, gs| m.press(now, object, reader, || t.freeze(), s, gs))
+        // The view of a press whose release was lost.
+        self.let_go();
+        self.with_mouse(h, up, sheet, gs, |t, m, reader, s, gs| {
+            let spots = s.frame.len();
+            m.press(now, object, reader, || t.freeze(spots), s, gs)
+        })
     }
 
     /// Take a drag to where the pointer is, or on past the view's edge.
     /// Whether that shows.
-    pub fn drag(&mut self, now: u64, h: i32, sheet: &Sheet, gs: &mut GlyphSource) -> bool {
-        self.with_mouse(h, sheet, gs, |_, m, reader, s, gs| m.drag(now, reader, s, gs))
+    pub fn drag(&mut self, now: u64, h: i32, up: &mut i32, sheet: &Sheet, gs: &mut GlyphSource) -> bool {
+        self.with_mouse(h, up, sheet, gs, |_, m, reader, s, gs| m.drag(now, reader, s, gs))
     }
 
     /// When a drag held at the view's edge goes on.
@@ -688,8 +733,8 @@ impl Tile {
     }
 
     /// The left button came up.
-    pub fn release(&mut self, now: u64, h: i32, sheet: &Sheet, gs: &mut GlyphSource) -> Release {
-        self.with_mouse(h, sheet, gs, |_, m, reader, s, gs| m.release(now, reader, s, gs))
+    pub fn release(&mut self, now: u64, h: i32, up: &mut i32, sheet: &Sheet, gs: &mut GlyphSource) -> Release {
+        self.with_mouse(h, up, sheet, gs, |_, m, reader, s, gs| m.release(now, reader, s, gs))
     }
 
     /// A key of the inspected transcript: what it asked for. The view's share
@@ -715,7 +760,7 @@ impl Tile {
     /// `alive`: its program runs.
     pub fn clip(&mut self, act: Act, clipboard: bool, alive: bool) -> Option<Clip> {
         let at_prompt = alive && self.at_prompt();
-        let Reader { i, still } = &mut **self.reader.as_mut()?;
+        let Reader { i, still, .. } = &mut **self.reader.as_mut()?;
         let why = match act {
             _ if !clipboard => Note::NoClipboard,
             Act::Yank => Note::SpaceY,
@@ -758,7 +803,11 @@ impl Tile {
     /// line for each of its rows, whatever it meant by them.
     fn app_tail(&self) -> (Block, Vec<(usize, usize, usize)>) {
         let (cols, rows) = (self.grid.dims().0, self.grid.content_rows());
-        self.scrollback.live_block(self.grid.cells(), cols, rows, &alloc::vec![false; rows], &SpanMap::new(), false)
+        let (mut b, prov) =
+            self.scrollback.live_block(self.grid.cells(), cols, rows, &alloc::vec![false; rows], &SpanMap::new(), false);
+        // No zone of the shell's has a row there, nor a badge.
+        (b.badges, b.first_zone) = (Vec::new(), None);
+        (b, prov)
     }
 
     /// The block at `index`, laid as the last render laid it: of it what `view`
@@ -931,7 +980,7 @@ impl Tile {
         if stop == self.stopped.is_some() {
             return;
         }
-        self.stopped = stop.then(|| (self.scrollback.stored_cost().max(STILL_MIN_COST), self.media.bytes()));
+        self.stopped = stop.then(|| (self.scrollback.counted().max(STILL_MIN_COST), self.media.bytes()));
         self.share_out();
     }
 
@@ -949,10 +998,10 @@ impl Tile {
         if self.media.set_limit(half.min(images)) { self.lay_anew(); }
     }
 
-    /// Every block is laid anew for its height, a reader's too.
+    /// Every block is laid anew for its height, those of a view too.
     fn lay_anew(&mut self) {
         self.heights.clear();
-        if let Some(r) = self.reader.as_mut() {
+        if let Some(r) = self.view_mut() {
             r.still.heights.clear();
         }
     }
@@ -1197,7 +1246,7 @@ impl Tile {
         if recut {
             self.scrollback.note_grid_recut();
         }
-        self.mouse.let_go();
+        self.let_go();
     }
 
     /// The grid shows the normal screen: the tile's mode, and the producer's
@@ -1506,7 +1555,7 @@ impl Tile {
             self.in_reader(|i, t| {
                 i.show(&t.scrollback, scroll_up);
                 let content_h = t.paint_frame(to, w, h, gs, sheet, scroll_up, Some(&mut *i));
-                i.shown(*scroll_up);
+                i.shown(*scroll_up, (t.painted.width, t.painted.view, content_h));
                 content_h
             })
             .unwrap_or(0)
@@ -1584,7 +1633,7 @@ impl Tile {
         });
         // The reader's caret drags the view where it went, and the wheel moves that on.
         let mut line = None;
-        if let Some(i) = reader.as_deref().filter(|i| i.leads()) {
+        if let Some(i) = reader.as_deref().filter(|i| i.leads((lay_w, viewh, content_h))) {
             let sb = &self.scrollback;
             let by = i.key_of(sb, i.caret_part(sb).unwrap_or(Part::Tail)).and_then(|key| match key {
                 GRID_KEY => Some(flow.total + tail_gap),
@@ -1774,6 +1823,8 @@ impl Tile {
         self.live_laid = reader.is_none().then_some((live_lb, prov, y));
         self.painted = Painted {
             width: lay_w,
+            view: viewh,
+            up: su,
             open: self.scrollback.open_block().id,
         };
         self.note_painted_grid();
@@ -1785,7 +1836,7 @@ impl Tile {
     /// HALCYON-SCALE 6) re-sizes every block at the same width, which the
     /// width key alone cannot see.
     pub fn invalidate_heights(&mut self) {
-        self.mouse.let_go();
+        self.let_go();
         self.lay_anew();
     }
 
@@ -2830,7 +2881,7 @@ mod tests {
                 let what = alloc::format!("{kind} under {:?}", sheet.flow);
                 let (plain, _) = draw(&mut t);
                 t.inspect();
-                let Reader { i, still } = &mut **t.reader.as_mut().unwrap();
+                let Reader { i, still, .. } = &mut **t.reader.as_mut().unwrap();
                 let row = if kind == "grid" { i.history_rows() + 1 } else { 0 };
                 assert_eq!(i.text(&still.scrollback, (row, 0), (row, 99)), "a row", "premise ({what})");
                 i.select(&still.scrollback, (row, 0), (row, 0), Unit::Line);
@@ -2926,7 +2977,7 @@ mod tests {
                     seam_step(&mut t, &mut p, &mut v, said.as_bytes());
                     let mut all = Vec::new();
                     for b in t.scrollback.frozen_blocks().iter().chain([t.scrollback.open_block()]) {
-                        for it in &b.items {
+                        for it in b.items.iter() {
                             let Item::Line(l) = it else { continue };
                             let ink = |s: u16| (b.styles[s as usize].fg, b.styles[s as usize].bg);
                             all.push(l.cells.iter().map(|c| (c.ch, ink(c.style))).collect::<Vec<_>>());
@@ -3641,7 +3692,7 @@ mod tests {
     /// The lines of a reader's view on the screen: the row of each, its top and its height.
     fn view_lines(t: &mut Tile, sheet: &Sheet, gs: &mut GlyphSource) -> Vec<(usize, i32, i32)> {
         let all = laid_view(t, sheet, gs);
-        let Reader { i, still } = &**t.reader.as_ref().unwrap();
+        let Reader { i, still, .. } = &**t.reader.as_ref().unwrap();
         let mut out = Vec::new();
         for (part, y, laid) in &all {
             for n in 0..crate::extent::lines(laid) {
@@ -3669,7 +3720,7 @@ mod tests {
 
     /// A reader's caret on the start of row `row`.
     fn go_row(t: &mut Tile, row: usize) {
-        let Reader { i, still } = &mut **t.reader.as_mut().expect("a reader");
+        let Reader { i, still, .. } = &mut **t.reader.as_mut().expect("a reader");
         i.go_row(&still.scrollback, row + 1);
     }
 
@@ -3733,13 +3784,15 @@ mod tests {
         for (what, bytes) in &said {
             for (cols, rows) in [(80, 24), (20, 4)] {
                 let mut d = Desk::new(&sheet, cols, rows, (900, 500), bytes.as_bytes());
-                let asked = d.t.reader_cost() as isize;
+                // The marks are the history's to copy, not the reader's.
+                let asked = (d.t.reader_cost(d.t.frame.len()) - d.t.scrollback.marks_bytes()) as isize;
                 let (r, most, _) = crate::short::peak(|| d.t.copied());
                 std::println!("{what}, {cols}x{rows}: {most} of {asked}, {} %", 100 * most / asked);
                 assert!(most > 0 && most <= asked / 2, "{what}, {cols}x{rows}: {most} of {asked}");
                 d.t.begin(r);
+                let (_, frame, _) = crate::short::peak(|| d.draw());
                 let (_, most, _) = crate::short::peak(|| d.keys("kkgg"));
-                assert!(most > 0, "premise: a frame and keys take memory, {what}");
+                assert!(frame > 0 && most <= frame.max(asked / 2) + asked / 2, "{what}, {cols}x{rows}: keys took {most}, a frame {frame}, of {asked}");
             }
         }
     }
@@ -3761,13 +3814,13 @@ mod tests {
                 let said = String::from("\x1b]1936;v1;zone;k=prompt\x1b\\$ ") + &seam_command("view", &(lines(0, 60) + &picture + &lines(60, 60 + behind)));
                 seam_step(&mut t, &mut p, &mut v, said.as_bytes());
                 t.inspect();
-                let Reader { i, still } = &**t.reader.as_ref().unwrap();
+                let Reader { i, still, .. } = &**t.reader.as_ref().unwrap();
                 let its = |r: &usize| i.text(&still.scrollback, (*r, 0), (*r, 99)).trim() == "caption";
                 let row = (0..i.row_count()).find(its).expect("the picture's row");
                 assert_eq!(row >= i.history_rows(), behind == 2, "premise: {at}");
                 for selected in [false, true] {
                     if selected {
-                        let Reader { i, still } = &mut **t.reader.as_mut().unwrap();
+                        let Reader { i, still, .. } = &mut **t.reader.as_mut().unwrap();
                         i.select(&still.scrollback, (row - 2, 0), (row, 0), Unit::Char);
                     } else {
                         go_row(&mut t, row);
@@ -3890,7 +3943,7 @@ mod tests {
             if n % 500 != 499 {
                 continue;
             }
-            for it in t.scrollback.frozen_blocks().iter().chain([t.scrollback.open_block()]).flat_map(|b| &b.items) {
+            for it in t.scrollback.frozen_blocks().iter().chain([t.scrollback.open_block()]).flat_map(|b| b.items.iter()) {
                 let Item::Table(m) = it else { panic!("premise: a table") };
                 for r in &m.rows {
                     let lens: Vec<usize> = r.iter().map(Vec::len).collect();
@@ -4140,7 +4193,7 @@ mod tests {
                     }
                     let on_it = a.t.grid.cursor().0 >= gone;
                     let begun = [&*a, &*b].map(|r| {
-                        let Reader { i, still } = *r.t.freeze().unwrap();
+                        let Reader { i, still, .. } = *r.t.freeze(0).unwrap();
                         (i.text(&still.scrollback, (0, 0), (usize::MAX, 0)), i.caret())
                     });
                     assert_eq!(begun[0].0, begun[1].0, "{at}: what a reader has");
@@ -4673,7 +4726,7 @@ mod tests {
                 // What the caret takes, by the way the frame has it.
                 let by = to - r.su;
                 {
-                    let Reader { i, still } = &mut **r.t.reader.as_mut().unwrap();
+                    let Reader { i, still, .. } = &mut **r.t.reader.as_mut().unwrap();
                     let frame: Vec<_> = still.frame.iter().map(|&(key, y, bh)| (key, y + by, bh)).collect();
                     let [mut lays, mut lines] = [0; 2];
                     let was = i.caret();
@@ -4833,11 +4886,10 @@ mod tests {
         assert!(above > 40 && below > 40 && within > 5, "premise: {above} {below} {within}");
     }
 
-    /// Of the view and the caret, the one that was moved last has its way when the tile gets
-    /// lower: after the wheel the view stands and the caret comes along, after a key the view
-    /// goes to the caret.
+    /// A tile that gets lower moves no caret and no end of a selection, whatever moved the
+    /// view last: the view goes to where the caret is.
     #[test]
-    fn a_lower_tile_shows_what_was_moved_last() {
+    fn a_lower_tile_shows_the_caret_where_it_was() {
         let (w, h) = (600usize, 300usize);
         for (n, sheet) in both_profiles().iter().enumerate() {
             let mut gs = GlyphSource::new_vendored(1024);
@@ -4861,10 +4913,64 @@ mod tests {
                 assert!(y > step, "premise, {at}: at {y}, under what will show");
                 let now = r.sees(r.su, (w, step as usize), &mut gs, sheet).0;
                 let caret = r.t.insp().unwrap().caret().0;
-                assert_eq!((now == top, caret == row), (by_wheel, !by_wheel), "{at}: the view from {top} to {now}, the caret on {caret}");
+                assert!(now != top && caret == row, "{at}: the view from {top} to {now}, the caret from {row} to {caret}");
                 let (y, lh) = caret_at(&mut r.t, sheet, &mut gs);
                 assert!(y >= 0 && y + lh <= step, "{at}: the caret at {y}, {lh} high");
             }
+        }
+    }
+
+    /// Where no line shows whole, a notch leaves the caret on one that shows, and there it and
+    /// the view stay in every frame after that.
+    #[test]
+    fn a_caret_between_two_that_are_cut_stays_on_one() {
+        let (w, h) = (264usize, 300usize);
+        let mut cut = 0;
+        for (n, sheet) in both_profiles().iter().flat_map(|s| [s, s]).enumerate() {
+            let mut gs = GlyphSource::new_vendored(1024);
+            let mut cart = Cartoon::new();
+            let mut t = view_high_things(sheet, n % 2 == 1, h);
+            t.inspect();
+            let top = t.render(&mut cart, w, h, &mut gs, sheet, &mut 0) - h as i32;
+            let (mut su, step) = (0, 3 * gs.mono_cell().1);
+            for by in [step, -step] {
+                while (0..=top).contains(&(su + by)) {
+                    wheel(&mut t, su, su + by);
+                    su += by;
+                    t.render(&mut cart, w, h, &mut gs, sheet, &mut su);
+                    let was = (su, t.insp().unwrap().caret());
+                    let (y, lh) = caret_at(&mut t, sheet, &mut gs);
+                    cut += (y < 0 || y + lh > h as i32) as i32;
+                    for _ in 0..3 {
+                        t.render(&mut cart, w, h, &mut gs, sheet, &mut su);
+                        assert_eq!((su, t.insp().unwrap().caret()), was, "profile {n}, by {by}");
+                    }
+                }
+            }
+        }
+        assert!(cut > 40, "premise: {cut}");
+    }
+
+    /// A search text that is given up before any frame has shown the inspection takes the view
+    /// back to where it stood; one asked for with a caret that no frame has shown yet, to that.
+    #[test]
+    fn a_search_given_up_at_once_goes_back_to_what_was_shown() {
+        let (w, h) = (600usize, 300usize);
+        for (n, sheet) in both_profiles().iter().enumerate() {
+            let mut gs = GlyphSource::new_vendored(1024);
+            let mut r = Seat::new(40, 8, sheet);
+            r.hears(&(0..300).map(|i| alloc::format!("{i}\r\n")).collect::<String>());
+            r.sees(0, (w, h), &mut gs, sheet);
+            let top = r.sees(1000, (w, h), &mut gs, sheet).0;
+            r.t.inspect();
+            press(&mut r.t, "/25\x1b", sheet, &mut gs);
+            assert_eq!(r.sees(r.su, (w, h), &mut gs, sheet).0, top, "profile {n}");
+            go_row(&mut r.t, 20);
+            press(&mut r.t, "/250\x1b", sheet, &mut gs);
+            r.sees(r.su, (w, h), &mut gs, sheet);
+            let (y, lh) = caret_at(&mut r.t, sheet, &mut gs);
+            assert_eq!(r.t.insp().unwrap().caret().0, 20, "profile {n}");
+            assert!(y >= 0 && y + lh <= h as i32, "profile {n}: the caret at {y}");
         }
     }
 
@@ -8121,7 +8227,7 @@ mod tests {
                 t.inspect();
                 go_row(&mut t, row);
                 if let Some(from) = from {
-                    let Reader { i, still } = &mut **t.reader.as_mut().unwrap();
+                    let Reader { i, still, .. } = &mut **t.reader.as_mut().unwrap();
                     i.select(&still.scrollback, (from, 0), (row, 3), Unit::Char);
                 }
             }
@@ -9286,8 +9392,8 @@ mod tests {
         /// The middle of the last `ch` of the text, as the last frame has it.
         fn spot(&mut self, ch: char) -> (i32, i32) {
             let (t, sheet, gs) = (&self.t, self.sheet, &mut self.gs);
-            let now = t.reader.is_none().then(|| t.freeze().unwrap());
-            let Reader { i, still } = &**now.as_ref().or(t.reader.as_ref()).unwrap();
+            let now = t.reader.is_none().then(|| t.freeze(0).unwrap());
+            let Reader { i, still, .. } = &**now.as_ref().or(t.reader.as_ref()).unwrap();
             let sb = &still.scrollback;
             let at = (0..i.row_count()).rev().find_map(|r| {
                 let col = i.text(sb, (r, 0), (r, 999)).chars().position(|c| c == ch)?;
@@ -9311,18 +9417,18 @@ mod tests {
 
         fn wait(&mut self, ms: u64) -> bool {
             self.now += ms * MS;
-            let went = self.t.drag(self.now, self.size.1 as i32, self.sheet, &mut self.gs);
+            let went = self.t.drag(self.now, self.size.1 as i32, &mut self.up, self.sheet, &mut self.gs);
             self.draw();
             went
         }
 
         fn down(&mut self) {
-            self.t.press(self.now, self.size.1 as i32, self.sheet, &mut self.gs);
+            self.t.press(self.now, self.size.1 as i32, &mut self.up, self.sheet, &mut self.gs);
             self.draw();
         }
 
         fn up(&mut self) -> Release {
-            let r = self.t.release(self.now, self.size.1 as i32, self.sheet, &mut self.gs);
+            let r = self.t.release(self.now, self.size.1 as i32, &mut self.up, self.sheet, &mut self.gs);
             self.draw();
             r
         }
@@ -9420,6 +9526,165 @@ mod tests {
             assert_eq!(d.click(n), Release::Click(None));
             assert!(d.t.insp().is_none() && d.draw() == was);
         }
+    }
+
+    /// The same in a view that was scrolled up, whatever moved it since: output moves the
+    /// history under it, and a key for the program takes it to the end.
+    #[test]
+    fn a_drag_begins_where_a_view_of_the_history_was() {
+        for sheet in sheets().iter() {
+            let went = |output: bool, typed: bool| {
+                let text: String = (0..60).map(|i| alloc::format!("line {i} abcdefgh\r\n")).collect();
+                let mut d = Desk::new(sheet, 30, 6, (400, 300), text.as_bytes());
+                d.up = 333;
+                d.draw();
+                let was = (d.up, d.draw());
+                d.t.pointer((90, 100));
+                d.down();
+                if output {
+                    d.print((60..90).map(|i| alloc::format!("line {i} abcdefgh\r\n")).collect::<String>().as_bytes());
+                    assert!(d.up > was.0, "premise: the live view goes on with its place");
+                }
+                if typed {
+                    d.up = 0;
+                    d.draw();
+                }
+                assert!(!output && !typed || d.draw() != was.1 || d.up != was.0, "premise");
+                let mut at = Vec::new();
+                for to in [(130, 160), (131, 161), (60, 30)] {
+                    d.go(to);
+                    at.push((d.up, d.picked().expect("a selection")));
+                }
+                assert_eq!(at[0].0, was.0, "{output} {typed}: it shows what was pressed on");
+                assert!(at[0].1.lines().count() > 1, "premise: {:?}", at[0].1);
+                at
+            };
+            let still = went(false, false);
+            for (output, typed) in [(true, false), (false, true), (true, true)] {
+                assert_eq!(went(output, typed), still, "{output} {typed}");
+            }
+        }
+    }
+
+    /// One frame makes a long zone a document. Under a reader, or a button that is down, that
+    /// copies the marks of its parts and none of the text, and the view keeps what they had.
+    #[test]
+    fn a_frame_under_a_view_copies_no_history() {
+        let sheet = &inst_sheet();
+        let z = |s: &str| alloc::format!("\x1b]1936;v1;{s}\x1b\\");
+        for button in [false, true] {
+            let text = z("zone;k=output") + &"a line of some length\r\n".repeat(20_000);
+            let mut d = Desk::new(sheet, 40, 6, (400, 300), text.as_bytes());
+            if button {
+                d.t.pointer((60, 100));
+                d.down();
+            } else {
+                d.t.inspect();
+            }
+            let all = |t: &Transcript, c: crate::transcript::LineClass| t.frozen_blocks().iter().all(|b| b.class() == c);
+            let (parts, text) = (d.t.scrollback.frozen_blocks().len(), d.t.scrollback.stored_cost());
+            assert!(parts > 60 && text > 1 << 20, "premise: {parts} parts of {text}");
+            let mut out = Vec::new();
+            d.p.feed(&mut d.v, z("em;class=strong").as_bytes(), &mut out);
+            let ((), most, _) = crate::short::peak(|| out.into_iter().for_each(|r| d.t.apply(r)));
+            let marks = d.t.scrollback.marks_bytes();
+            assert!(most as usize <= marks + (64 << 10) && marks < text / 8, "button {button}: {most} bytes, {marks} of marks");
+            assert_eq!(d.t.scrollback.blocks_dropped(), 0, "nor does it cost any");
+            assert!(all(&d.t.scrollback, crate::transcript::LineClass::Doc), "premise: they are a document");
+            assert!(all(&d.t.view_mut().unwrap().still.scrollback, crate::transcript::LineClass::Raw), "and were none");
+        }
+    }
+
+    /// What of the history a view comes to hold alone is reckoned as that happens, whatever is
+    /// said, and is what it holds. Nothing is, once it has gone.
+    #[test]
+    fn what_a_view_is_left_alone_with_is_reckoned_as_it_happens() {
+        let sheet = &inst_sheet();
+        let [mut copied, mut dropped] = [0; 2];
+        for seed in 1..=40u32 {
+            let mut rng = seed.wrapping_mul(0x9E37_79B9) | 1;
+            let mut next = |k: u32| {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                (rng >> 7) % k
+            };
+            let mut d = Desk::new(sheet, 40, 8, (300, 200), random_output(&mut next, 1, 20).as_bytes());
+            if seed % 4 < 2 {
+                d.t.set_content_budget(2 * d.t.scrollback.stored_cost() + (32 << 10));
+            }
+            if seed % 2 == 0 {
+                assert!(d.t.inspect());
+            } else {
+                d.t.pointer((60, 100));
+                d.down();
+            }
+            for _ in 0..30 {
+                let mut out = Vec::new();
+                d.p.feed(&mut d.v, random_output(&mut next, 1, 2).as_bytes(), &mut out);
+                for rec in out {
+                    d.t.apply(rec);
+                    let theirs = d.t.scrollback.theirs();
+                    let Some(r) = d.t.view_mut() else { panic!("premise: a view, seed {seed}") };
+                    assert_eq!(theirs, r.still.scrollback.left_alone_with(), "seed {seed}");
+                    copied += (theirs > 0) as i32;
+                }
+            }
+            dropped += d.t.scrollback.blocks_dropped();
+            d.t.let_go();
+            d.t.leave_inspection();
+            assert_eq!(d.t.scrollback.theirs(), 0);
+        }
+        assert!(copied > 100 && dropped > 100, "premise: {copied} {dropped}");
+    }
+
+    /// A view that nobody has seen lets go of what the budget drops, and is laid anew when a
+    /// picture has come.
+    #[test]
+    fn a_view_under_a_button_goes_on_with_the_history() {
+        let sheet = &inst_sheet();
+        let mut d = Desk::new(sheet, 40, 4, (400, 300), b"");
+        for i in 0..40 {
+            d.print(alloc::format!("\x1b]1936;v1;zone;k=output\x1b\\output {i}\r\n\x1b]1936;v1;/zone\x1b\\").as_bytes());
+        }
+        d.t.scrollback.set_max_cost(d.t.scrollback.stored_cost());
+        d.t.pointer((60, 280));
+        d.down();
+        for i in 0..20 {
+            d.print(alloc::format!("\x1b]1936;v1;zone;k=output\x1b\\more {i}\r\n\x1b]1936;v1;/zone\x1b\\").as_bytes());
+        }
+        let dropped = d.t.scrollback.blocks_dropped();
+        let its = &d.t.view_mut().expect("premise").still;
+        assert!(dropped > 10 && its.scrollback.blocks_dropped() == dropped, "{dropped}");
+        assert!(!its.heights.is_empty(), "premise");
+        assert!(d.t.place_image(1, 8, 8, vec![0xFF33_6699; 64]));
+        assert!(d.t.view_mut().unwrap().still.heights.is_empty());
+    }
+
+    /// What a reader holds is there already when the history is told to stop growing.
+    #[test]
+    fn a_history_that_stops_growing_under_a_reader_drops_nothing_for_that() {
+        let sheet = &inst_sheet();
+        let mut d = Desk::new(sheet, 40, 4, (400, 300), "a line\r\n".repeat(30_000).as_bytes());
+        d.t.inspect();
+        let blocks = d.t.scrollback.frozen_blocks().len();
+        assert!(blocks > 60 && d.t.scrollback.stored_cost() > STILL_MIN_COST, "premise: {blocks}");
+        d.t.stop_growing(true);
+        assert_eq!((d.t.scrollback.frozen_blocks().len(), d.t.scrollback.blocks_dropped()), (blocks, 0));
+    }
+
+    /// The screen of a full-screen program is that alone: no badge of a command that failed
+    /// before it stands under it.
+    #[test]
+    fn a_programs_screen_has_no_badge_of_the_shells() {
+        let sheet = &inst_sheet();
+        let z = |s: &str| alloc::format!("\x1b]1936;v1;{s}\x1b\\");
+        let failed = z("zone;k=output") + "no\r\n" + &z("mark;k=exit;code=1") + &z("/zone");
+        let mut d = Desk::new(sheet, 20, 6, (400, 300), (failed.clone() + &failed + "\x1b[?1049h\x1b[Happ").as_bytes());
+        assert!(!d.t.live_block().0.badges.is_empty(), "premise: the shell's screen has them");
+        d.t.inspect();
+        let tail = d.t.insp().unwrap().tail();
+        assert!(tail.badges.is_empty() && tail.first_zone.is_none(), "{:?}", tail.badges);
     }
 
     #[test]
@@ -9575,8 +9840,14 @@ mod tests {
             assert_eq!(d.click(y), Release::Click(there));
             assert!(d.t.insp().is_none(), "the keys stay the program's");
             // Its menu came between: a press after that is a first one.
+            d.t.opened_a_menu();
             d.down();
             assert_eq!(on(d.up()), "path /f/xyz");
+            // Where none came, as while a command runs, it is a second one.
+            d.down();
+            assert_eq!((d.up(), d.picked().unwrap().as_str()), (Release::Selected, "xyz"));
+            d.t.leave_inspection();
+            d.draw();
             // What was pressed on, not what has come there since.
             d.now += 1_000 * MS;
             d.down();
@@ -9970,7 +10241,7 @@ mod tests {
             d.keys("\x1b");
             let lines = view_lines(&mut d.t, sheet, &mut d.gs);
             let gs = &mut d.gs;
-            let Reader { i, still: t } = &**d.t.reader.as_ref().unwrap();
+            let Reader { i, still: t, .. } = &**d.t.reader.as_ref().unwrap();
             let block = |row: usize| i.place(&t.scrollback, row).unwrap().0;
             let mut gaps = 0;
             for l in lines.windows(2) {
@@ -9999,7 +10270,7 @@ mod tests {
             let mut d = Desk::new(sheet, 70, 6, (260, 700), body);
             d.keys("\x1b");
             let gs = &mut d.gs;
-            let Reader { i, still: t } = &**d.t.reader.as_ref().unwrap();
+            let Reader { i, still: t, .. } = &**d.t.reader.as_ref().unwrap();
             let sb = &t.scrollback;
             let mut seen = 0;
             for row in 0..i.row_count() {
@@ -10145,7 +10416,7 @@ mod tests {
             let text = alloc::format!("\x1b]1936;v1;zone;k=output\x1b\\{row}\r\n\x1b]1936;v1;/zone\x1b\\$");
             let (mut t, ..) = seam_tile(cols, 6, text.as_bytes());
             t.inspect();
-            let Reader { i, still } = &mut **t.reader.as_mut().unwrap();
+            let Reader { i, still, .. } = &mut **t.reader.as_mut().unwrap();
             let sb = &still.scrollback;
             i.go_row(sb, 1);
             for (m, want) in [(Motion::NextObject, ["/a", "/b", "/c"]), (Motion::PrevObject, ["/c", "/b", "/a"])] {
