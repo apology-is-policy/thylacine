@@ -879,6 +879,9 @@ pub enum View {
     Text,
     /// No line and no picture, but where every row lies (`LaidBlock::place_of`).
     Places,
+    /// The same of one row, of all of an item's for `usize::MAX`: a frame has no
+    /// memory for the places of a long block's.
+    Place(usize, usize),
 }
 
 impl View {
@@ -891,15 +894,25 @@ impl View {
         match self {
             View::Rows(top, bottom) => y < bottom && end > top,
             View::Text => true,
-            View::Places => false,
+            View::Places | View::Place(..) => false,
         }
+    }
+
+    /// The row whose place is kept, if that of row `row` of `item` is.
+    fn places(self, item: usize, row: usize) -> Option<(u32, u32)> {
+        let of = match self {
+            View::Places => row,
+            View::Place(i, r) if i == item && (r == usize::MAX || r == row) => r,
+            _ => return None,
+        };
+        (item != usize::MAX).then_some((item as u32, of as u32))
     }
 
     fn ends_below_its_top(self, end: i32) -> bool {
         match self {
             View::Rows(top, _) => end > top,
             View::Text => true,
-            View::Places => false,
+            View::Places | View::Place(..) => false,
         }
     }
 }
@@ -912,7 +925,7 @@ pub struct LaidBlock {
     pub kept: (i32, i32),
     /// Where the source row asked for lies, kept or not: y and height (`laid_line_for`).
     pub row: Option<(i32, i32)>,
-    /// Of `View::Places`, in the order of the rows.
+    /// Of `View::Places` and `View::Place`, in the order of the rows.
     places: Vec<Place>,
     /// The first line or picture that ends below the view's top, kept or not. An exit badge is neither.
     pub first: Option<Piece>,
@@ -939,7 +952,8 @@ struct Place {
 }
 
 impl LaidBlock {
-    /// What `row` is of a layout that was asked for this one, of a layout of `View::Places`.
+    /// What `row` is of a layout that was asked for this one, of a layout of `View::Places`
+    /// or of this one's `View::Place`.
     pub fn place_of(&self, item: usize, row: usize) -> Option<(i32, i32)> {
         let (item, all, row) = (item as u32, row == usize::MAX, row as u32);
         let from = self.places.partition_point(|p| p.item < item || p.item == item && !all && p.row < row);
@@ -1267,8 +1281,7 @@ impl<'a> LineBuilder<'a> {
             let top = self.row_at.map_or(y, |at| at.0);
             self.row_at = Some((top, end));
         }
-        if self.view == View::Places && item != usize::MAX {
-            let (item, row) = (item as u32, row as u32);
+        if let Some((item, row)) = self.view.places(item, row) {
             match self.places.last_mut().filter(|p| (p.item, p.row) == (item, row)) {
                 Some(p) => p.end = end,
                 None => self.places.push(Place { item, row, top: y, end }),
@@ -2757,7 +2770,7 @@ pub fn lay_again<'a>(b: &'a Block, width: i32, sheet: &'a Sheet, gs: &mut GlyphS
             (blobs, images, (top, end))
         }
         View::Text if lb.images.is_empty() => (Vec::new(), Vec::new(), (i32::MIN, i32::MAX)),
-        View::Text | View::Places => (Vec::new(), Vec::new(), (0, 0)),
+        View::Text | View::Places | View::Place(..) => (Vec::new(), Vec::new(), (0, 0)),
     };
     let laid = LaidBlock {
         height: lb.y(),
@@ -3505,7 +3518,7 @@ pub(crate) mod tests {
                             let (top, end) = match view {
                                 View::Rows(top, end) => (top, end),
                                 View::Text => (0, h),
-                                View::Places => (0, 0),
+                                View::Places | View::Place(..) => (0, 0),
                             };
                             let (got, want) = (seen(&v, top, end, 0), seen(&full, top, end, 0));
                             assert_eq!(got.0, want.0, "{at}, {view:?}");
@@ -3520,9 +3533,14 @@ pub(crate) mod tests {
                             for row in 0..=b.items[item].flat_rows() {
                                 let v = part(View::NONE, Some((item, row))).0;
                                 assert_eq!(places.place_of(item, row), v.row, "{at}, item {item}, row {row}: its place");
+                                let (one, left) = part(View::Place(item, row), Some((item, 0)));
+                                assert_eq!((one.place_of(item, row), one.height, &left), (v.row, h, &to), "{at}, item {item}, row {row}: its place alone");
+                                assert!(one.places.len() < 2 && one.row == part(View::NONE, Some((item, 0))).0.row, "{at}, item {item}, row {row}: beside another");
                             }
                             let (v, left) = part(View::NONE, Some((item, usize::MAX)));
                             assert_eq!(places.place_of(item, usize::MAX), v.row, "{at}, item {item}: its place");
+                            let all = part(View::Place(item, usize::MAX), None).0;
+                            assert!(all.place_of(item, usize::MAX) == v.row && all.places.len() < 2, "{at}, item {item}: its place alone");
                             assert_eq!((v.height, &left), (h, &to), "{at}, item {item}");
                             assert_eq!(v.row.is_none(), b.items[item].flat_rows() == 0, "{at}, item {item}: a row has its place");
                         }
