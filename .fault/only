@@ -1,0 +1,6 @@
+kernel/srvconn.c:io_nonblock:poll_wake_deferred:1
+kernel/srvconn.c:io_nonblock:wakeup:1
+kernel/srvconn.c:srvconn_client_recv_now:poll_wake_deferred:1
+kernel/srvconn.c:srvconn_server_send_blocking:poll_wake_deferred:1
+kernel/srvconn.c:srvconn_set_kernel_attached:poll_wake_deferred:1
+kernel/srvconn.c:srvconn_teardown:wakeup:3

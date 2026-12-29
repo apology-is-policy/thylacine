@@ -298,6 +298,7 @@ void cons_test_tx_disarm(void);          // as before cons_tx_arm, which ends it
 bool cons_test_tx_polled(void);          // a thread drains the ring, for no interrupt does
 u32  cons_test_tx_ring_capacity(void);
 u64  cons_test_tx_room_wait_ns(void);
+void cons_test_tx_room_wait_far(u64 ns);   // the writer's deadline; 0: the ordinary one
 #endif // KERNEL_TESTS
 
 // #95/#129: the INPUT-path counters. NULL args are skipped. Surfaced at
@@ -584,6 +585,7 @@ void cons_test_service_deferred(void);
 // walk). Direct-drive via cons_test_service_deferred bypasses the cond and is
 // never blocked by the hold. Production never sets it.
 void cons_test_mgr_hold(bool on);
+bool cons_test_mgr_rests(void);           // it sleeps and has nothing to do: only a wake makes it look
 // The episode transitions' wake (cons_episode_wake_all), and the first list it
 // walks: the walks it owes under g_proc_table_lock, observable.
 void cons_test_episode_wake_all(void);

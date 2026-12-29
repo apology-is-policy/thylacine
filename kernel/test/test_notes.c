@@ -2715,6 +2715,28 @@ void test_notes_direct_move_survives_a_full_ring(void) {
     dn_free(p);
 }
 
+// What the open of a notes fd moves from the words to the queue wakes the queue's list: a
+// peer may wait there in SYS_NOTE_WAIT for a note that was another thread's until now.
+void test_notes_direct_words_moved_wake_the_queue(void) {
+    struct Rendez r;
+    struct poll_waiter pw;
+    bool ready[2] = { false, false };
+    for (u32 leg = 0; leg < 2u; leg++) {        // leg 0 has nothing to move
+        struct Proc *p = dn_proc();
+        TEST_ASSERT(p != NULL, "proc_alloc succeeded");
+        if (leg) (void)proc_note_thread(p, DN_TID_A, NOTE_NAME_USR1, NULL);
+        rendez_init(&r);
+        poll_waiter_init(&pw, &r);
+        poll_waiter_list_register(&p->notes->poll_list, &pw);
+        notes_mark_self_managing(p);
+        ready[leg] = pw.ready;
+        poll_waiter_list_unregister(&pw);
+        dn_free(p);
+    }
+    TEST_ASSERT(!ready[0], "the open alone wakes nobody");
+    TEST_ASSERT(ready[1], "a note that it moves does");
+}
+
 // A consumed direct note goes back when its frame's push faults. If a peer opened the
 // note fd while it was out, nothing will ever read a word again, so it goes to the queue.
 void test_notes_direct_unconsume_after_the_mark_goes_to_the_queue(void) {
