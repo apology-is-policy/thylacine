@@ -38,7 +38,7 @@ design:
   - docs/COMPOSITOR-SUPERVISION.md section 3
   - docs/NET-SUPERVISION-DESIGN.md section 3
 created: 2026-08-04
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 ## The two writers for the card (2026-12-29)
 
@@ -125,7 +125,15 @@ diagnostic in all three orders. All 68 clean tests passed on ARM64
 Linux. The new test caught three wrong labels that the earlier
 suite accepted. During a trusted episode a Warden log can still fit
 in the shared 8 KiB buffer. Demonstrating a blocked log requires
-exhausting that space. See BOARD-CARD-WARDEN for the guest checks.
+exhausting that space.
+
+On 30 December Leda reported eight consecutive QEMU passes on one
+writable card with the tools at `8402d7026`. The pool passed after
+each start. Both panel loss cases filled the log before the fault.
+The notice arrived 0.2 s after the panel closed in each case.
+Following each of the six losses, neither server nor owner appeared
+in the two later process checks. See BOARD-CARD-WARDEN for timing
+and limits of the observations.
 
 This grants no hardware to the owner. Physical writable admission
 still needs a real owner, exclusive page grants and the evidence

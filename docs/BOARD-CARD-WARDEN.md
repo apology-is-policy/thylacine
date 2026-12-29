@@ -1,6 +1,6 @@
 # Warden and the CM4 card server
 
-29 December 2026. This is the broker part of
+30 December 2026. This is the broker part of
 [the board storage design](BOARD-STORAGE-DESIGN.md), sections 4, 6–8 and 11–12.
 The first broker changes build on Leda's card server at `37143511f`.
 The first QEMU boot through both disk services used `9047268ea`
@@ -795,9 +795,13 @@ active. A timeout imposed by the host or a run that ended before
 reaching the fault proves nothing. A host test alone cannot show what
 crossed fd 3 in a guest.
 
-For a second positive control use `late-after=2`. Later answers are
-good but take 2.5 seconds each. Require RIGHT through the fresh
-post-exit check. A slow answer is distinct from silence.
+For a second positive control use `late-after=2`. The first two
+observations are good and prompt. In the example owner from
+`0b0fb85fc` onwards, the first delayed answer is due after 2.2 s.
+For each subsequent answer the requested delay is the last measured
+duration plus 8 ms, capped at 2.9 s. Scheduling can make the observed
+time longer. Earlier runs used a fixed 2.5 s delay. Require RIGHT
+through the fresh post-exit check.
 
 For the Warden death case use `good` and add the empty property
 `thylacine,warden-dies;` under `/chosen`. Every other entry refuses this
@@ -1567,8 +1571,9 @@ The host suite passed 62 tests. The new cases run the example entry,
 the real grant, publication and supervisor code and the worker body.
 The host supplies the children, pipes, scheduling and clock. A wait
 yields to the worker without advancing the supervisor. Across 30
-simulated seconds with replies split over 2.5 seconds, questions
-started at 0, 2, 6.5, 11, 15.5, 20, 24.5 and 29 seconds. Shutdown
+simulated seconds with the host double splitting each reply over a
+fixed 2.5 seconds, questions started at 0, 2, 6.5, 11, 15.5, 20,
+24.5 and 29 seconds. Shutdown
 interrupts the last exchange. Missing and partial replies and a reply
 completed exactly at the deadline all withdrew at 10 seconds from
 the last proof. Idle EOF at handoff or 400 ms into the idle period
@@ -1726,11 +1731,47 @@ above belong to the previous test revision.
 
 Leda reported six successful QEMU starts with `ae966b6ac` in Yap
 1750. Late, high, silent, stuck, killed and last all passed their
-pool checks. The driver still needs to demonstrate a forced report
-during the panel, a loss with the panel open and measured bounds on
-the last write. Simply holding a panel open cannot establish that a
-log would block. The test needs evidence that the buffer was full.
-The guest rerun with these stronger checks is pending.
+pool checks. That run left three questions open. Would the owner
+have a new delay to report while the panel was open? Would a full
+console buffer delay withdrawal? How long could writes continue
+after the fault?
+
+### Eight starts on one writable QEMU card, 30 December 2026
+
+Leda reported eight passes in sequence on the same emulated Pi 4
+card using the tools at `8402d7026` (Yap 1790). The Warden sources
+and tests match `710d74eea`. The pool check passed after every start.
+The first start, `late`, kept writing during an open trusted panel.
+The driver checked that the 8 KiB log buffer filled and that the
+owner reported a longer delay after the panel closed. The six loss
+cases followed in the order below. The final start, `last`, checked
+recovery and shutdown.
+
+| Case | Last observed image write relative to fault | Disk loss notice |
+| --- | --- | --- |
+| `panel-stuck` | 6.3–7.8 s after | 0.2 s after panel closed |
+| `panel` | At most 0.8 s after | 0.2 s after panel closed |
+| `high` | 2.9 s before | Immediate |
+| `silent` | 3.0 s after | 3.0 s after fault |
+| `stuck` | 8.0 s after | 8.0 s after fault |
+| `killed` | 4.0 s before | Immediate |
+
+In `panel` the guest requested frequent saves. In `panel-stuck`
+the filesystem saved on its own schedule. Both ran with the log
+full. For each loss, checks of `/ctl/procs` at about 3 s and 20 s
+after the notice found neither `cardfs` nor `board-owner` running.
+These samples cannot prove a reap. Image timestamps and host receipt
+of the notice bound what the driver could observe. They cannot rule
+out a write between printing the notice and receiving it on the host.
+
+See [the storage design, section 12](BOARD-STORAGE-DESIGN.md) for
+the acceptance rule and the landing record. This is emulator
+evidence. On the uConsole, test the owner alone first. Next inspect
+the clock parents under Linux with `uconsole-followup.py --clocks`
+in `docs/uconsole-cm4-review/` on `codex/astra-uconsole` at
+`b4205c18b`, then test a read-only boot. These observations cannot
+establish reset or a clock bound by themselves. Physical writable
+admission remains disabled.
 
 ## Verification and remaining work
 
