@@ -38,6 +38,8 @@ def tree(out):
 # Each mutant must build and fail the named test. A syntax error, timeout
 # or unrelated test failure is not evidence that the regression was caught.
 MUTANTS = [
+    ('mislabel-closed-pipe', 'return Err(closed);', 'return Err("wrong board line");',
+     'owner::identify_the_closed_reply_pipe'),
     ('accept-emulator-tree', 'if t.prop(card::QEMU_READ)?.is_some()', 'if false',
      'owner::rehearsal_requires_its_own_tree'),
     ('allow-marker-data', 'if t.required(card::QEMU_READ)? != b""', 'if false',

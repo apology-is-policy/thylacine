@@ -93,17 +93,30 @@ impl Deadline {
     }
 }
 
+// A closed pipe can precede child exit. Report the missing reply
+// without claiming that the process is dead or attempting another read.
+enum Reply {
+    OwnerReady,
+    CardReady,
+    Same,
+}
+
 // One bounded read per readable poll, including HUP. Never read a second
 // time to finish a partial line. The owner's stdout is reused for SAME,
 // so accepting a prefix and discarding the remainder would lose framing.
 fn exchange(
     until: &mut Deadline,
     output: &mut File,
-    mut expected: &[u8],
+    reply: Reply,
     record: Option<(&mut File, u64)>,
     withdrawn: Option<&File>,
     mut live: impl FnMut() -> Result<()>,
 ) -> Result<Option<[&'static str; 3]>> {
+    let (mut expected, closed): (&[u8], _) = match reply {
+        Reply::OwnerReady => (b"READY\n", "owner closed stdout before READY"),
+        Reply::CardReady => (b"READY\n", "cardfs closed stdout before READY"),
+        Reply::Same => (b"SAME\n", "owner closed stdout before SAME"),
+    };
     let mut record = record;
     let mut receiver = emc1::Receiver::default();
     let mut words = None;
@@ -145,7 +158,10 @@ fn exchange(
                 let n = output
                     .read(&mut buf)
                     .map_err(|_| "cannot read board line")?;
-                if n == 0 || !expected.starts_with(&buf[..n]) {
+                if n == 0 {
+                    return Err(closed);
+                }
+                if !expected.starts_with(&buf[..n]) {
                     return Err("wrong board line");
                 }
                 expected = &expected[n..];
@@ -193,9 +209,14 @@ fn ask() -> Result<()> {
             .map_err(|_| "cannot start board diagnostic")?,
     );
     let mut stdout = owner.output()?;
-    exchange(&mut start, &mut stdout, b"READY\n", None, None, || {
-        owner.live()
-    })?;
+    exchange(
+        &mut start,
+        &mut stdout,
+        Reply::OwnerReady,
+        None,
+        None,
+        || owner.live(),
+    )?;
     let mut run = Deadline::new(75_000)?;
     while !owner.ended()? {
         let ms = run.left()?;
@@ -259,7 +280,7 @@ fn confirm(
         .ok_or("owner input closed")?
         .write_all(b"?")
         .map_err(|_| "cannot ask owner")?;
-    exchange(&mut until, output, b"SAME\n", None, None, || {
+    exchange(&mut until, output, Reply::Same, None, None, || {
         live()?;
         owner.live()
     })?;
@@ -302,7 +323,7 @@ fn compare() -> Result<()> {
     let words = exchange(
         &mut start,
         &mut output,
-        b"READY\n",
+        Reply::OwnerReady,
         Some((&mut reader, base)),
         None,
         || {
@@ -346,7 +367,7 @@ fn serve_read(
         exchange(
             &mut probe,
             &mut ready,
-            b"READY\n",
+            Reply::CardReady,
             None,
             Some(&**output),
             || {
@@ -360,7 +381,7 @@ fn serve_read(
             server.live()
         })?;
     } else {
-        exchange(&mut probe, &mut ready, b"READY\n", None, None, || {
+        exchange(&mut probe, &mut ready, Reply::CardReady, None, None, || {
             keeper.live()?;
             server.live()
         })?;

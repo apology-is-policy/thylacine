@@ -71,6 +71,12 @@ by EOF and successful service exit. A timed wait without clock progress
 voids the run. The first program must close its service connection and
 check Warden's own exit before accepting data.
 
+On a closed reply pipe identify the owner or cardfs and the expected
+READY or SAME. Incomplete lines followed by EOF fail just like immediate
+EOF. A malformed line remains a separate error. Neither path retries,
+publishes a partial result or infers child death from pipe closure.
+See `docs/BOARD-CARD-WARDEN.md` for the first QEMU comparison and controls.
+
 ## Required card storage (2026-12-28)
 
 The ordinary entry point refuses a card boot until a trusted board owner can

@@ -33,7 +33,8 @@ updated: 2026-12-29
 ## Purpose
 
 On the uConsole nobody but the firmware can say at which voltage the card's slot runs and how fast its controller is clocked.
-`/bin/board-owner` asks it, and the card's driver ([[sub-cardfs]]) starts only on its word (vote 44). It was not started on a machine yet.
+`/bin/board-owner` asks it, and the card's driver ([[sub-cardfs]]) starts only on its word (vote 44). The guest query exercised the owner alone.
+The read rehearsal bypasses it. A physical comparison still needs independent slot evidence.
 
 ## Contract
 
@@ -131,6 +132,10 @@ firmware that changes the clock between two questions is found late.
 `tools/test-board-owner.py --mutants`: 10 tests over the real channel and the real record, 41 planted faults.
 `tools/test-board-first.py --mutants`: 7 tests of the first program, 17 planted faults. The image that only asks was started once on
 the emulated Pi 4 (2026-12-29, 3e7e6812f): 60 answers in 59 s, refused as not fitting, the Warden ended with 0, and the last line came. Never on a board.
-`tools/test-board-read.py --mutants`: 17 tests of the reader, one over a card of 4 GiB that the maker made, 45 planted faults. Not started on a machine yet.
+`tools/test-board-read.py --mutants`: 17 tests of the reader, one over a card of 4 GiB that the maker made, 45 planted faults.
+The maker test also checks the 4096 MiB default against the explicit size.
+On the emulated Pi 4 at `2377f7151` the reader accepted 234 locations and
+rejected a wrong salt and a flipped bit. See `docs/BOARD-CARD-WARDEN.md`
+for both earlier failures and the limits of the rehearsal.
 `tools/test-mailbox.py --mutants`: the channel, 35 faults. QEMU's firmware does not know the measured rate and the selector, so in a guest
 the owner has to refuse.

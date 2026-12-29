@@ -44,7 +44,9 @@ It is three layers, and only the outermost makes a system call:
 | `usr/cardfs/src/main.rs` | the program: a libdriver driver that maps the registers, posts the service and says `READY` |
 
 So the same code runs over a made-up controller on the host, over QEMU's and over
-the board's. **It has run over the made-up one alone so far.**
+the board's. The host model and the emulated Pi have both run.
+The 4096 MiB QEMU comparison at `2377f7151` passed with a matching
+disk digest before and after the run. The physical board is untested.
 
 ## Contract
 
@@ -66,7 +68,7 @@ the board's. **It has run over the made-up one alone so far.**
   a new size, a creation, a removal, a truncation and `O_APPEND` are refused. The pool of a card that takes
   no writes opens for reading alone (EROFS). The mode is 0600 for both files, whatever can be written: it says who may open
   one, and the kernel answers EACCES out of it before the server is asked. Until 2026-12-29 a disk that takes no writes had 0400,
-  so its EROFS reached nobody; the first start of `board-read` on the emulated board showed it.
+  so its EROFS reached nobody; the first write-open probe on the emulated board showed it.
 - **`Twalkgetattr` gets ENOSYS.** The kernel caches a mount that answers it, and a
   disk out of the kernel's memory would live on when the card is gone.
 - **A Twrite is answered when the card has programmed the data.** The card's own cache is off, and a card that comes

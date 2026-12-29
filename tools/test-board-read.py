@@ -101,8 +101,12 @@ def made(cards: pathlib.Path) -> None:
     def maker(card: str, line: str, *more: str) -> int:
         return subprocess.run([sys.executable, "-B", str(MAKER), str(cards / card), str(cards / line), *more], capture_output=True, timeout=hostc.PATIENCE).returncode
 
-    if maker("card", "card.line", "--mib", "4096", "--system-mib", "8") or maker("other", "other.line", "--mib", "4096", "--system-mib", "8"):
+    if maker("card", "card.line", "--system-mib", "8") or maker("other", "other.line", "--mib", "4096", "--system-mib", "8"):
         sys.exit("FAIL: the maker makes no card")
+    # The default must reach the high-capacity path in QEMU. The control
+    # with an explicit size must have the same geometry.
+    if any((cards / name).stat().st_size != 4096 * (1 << 20) for name in ("card", "other")):
+        sys.exit("FAIL: the default and explicit cards must each be 4096 MiB")
     os.mkfifo(cards / "pipe")
     (cards / "long").write_bytes(b"x" * ((1 << 20) + 1))
     before = {p.name: p.stat().st_size for p in cards.iterdir()}

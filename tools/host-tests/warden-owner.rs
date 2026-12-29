@@ -264,6 +264,10 @@ pub(super) fn spawn(cmd: &Command) -> Result<Child, ()> {
                     stdout.push_back(data.to_vec());
                 }
             }
+            if mode() == "board-ask-eof" {
+                stdout.clear();
+                stdout.push_back(vec![]);
+            }
             if mode() == "board-junk" {
                 stdout.back_mut().unwrap().push(0);
             }
@@ -303,7 +307,15 @@ pub(super) fn spawn(cmd: &Command) -> Result<Child, ()> {
                 return Err(());
             }
             let stdout = r.pipes.entry(7).or_default();
-            stdout.push_back(b"READY\n".to_vec());
+            match mode() {
+                "board-sim-eof" => stdout.push_back(vec![]),
+                "board-probe-partial" => {
+                    stdout.push_back(b"REA".to_vec());
+                    stdout.push_back(vec![]);
+                }
+                "board-sim-wrong" => stdout.push_back(b"READY!\n".to_vec()),
+                _ => stdout.push_back(b"READY\n".to_vec()),
+            }
             if matches!(
                 mode(),
                 "board-probe-timeout"
@@ -715,4 +727,28 @@ fn a_stalled_clock_ends_startup() {
     assert_eq!((rc, r.published, r.stops), (1, true, vec![SERVER, KEY]));
     let (rc, r) = start(&ram(), "board-ask-frozen", 0, 0, false);
     assert_eq!((rc, r.published, r.stops), (1, false, vec![OWNER]));
+}
+
+#[test]
+fn identify_the_closed_reply_pipe() {
+    for (tree, case, message) in [
+        (ram(), "board-ask-eof", "owner closed stdout before READY"),
+        (
+            ram(),
+            "board-probe-partial",
+            "cardfs closed stdout before READY",
+        ),
+        (
+            simulation(),
+            "board-sim-eof",
+            "cardfs closed stdout before READY",
+        ),
+        (simulation(), "board-sim-wrong", "wrong board line"),
+        (ram(), "board-final", "owner closed stdout before SAME"),
+    ] {
+        let (rc, run) = start(&tree, case, 16, 6, false);
+        assert_eq!(rc, 1, "{case}");
+        assert_eq!(run.published, case == "board-final", "{case}");
+        assert!(event(|l| l.messages.ends_with(message)), "{case}");
+    }
 }

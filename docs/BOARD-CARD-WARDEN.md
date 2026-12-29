@@ -501,7 +501,16 @@ emulator has no `/bin/board-owner`. Use the explicit emulated slot
 and monitor check above with this disposable image. The read marker
 replaces the login fixture marker and both disk words. A good run
 requires the reader's final positive verdict after closing the entire
-session. No verdict is inconclusive.
+session. Treat a missing verdict as inconclusive. Check the image before
+and after the guest. Compare all bytes including the sparse regions, or
+hash the file length and every data extent with its offset and length.
+
+Use the 4096 MiB default above. The previous 256 MiB example failed
+before the first comparison. In this rehearsal QEMU 10.0.11 supplied a
+standard-capacity card, which the driver deliberately refuses. A small
+image can pass every archive check while still being unusable as a card.
+Recreate the fixture and its matching descriptor together. Rebuild both
+read archives after the cardfs fix at `2377f7151`.
 
 For offline packaging review only, `--cm4` instead of `--qemu` selects
 the physical entry and adds `/bin/board-owner`. Always give it a
@@ -543,7 +552,52 @@ Self-review traced the single-thread clock history across mailbox,
 poll and sleep, the absence of a shared speaker reference, and the
 whole-process exit. No grant, wire format or supervisor policy changes.
 
+### First read guest, 29 December
+
+Leda reported three starts on the Linux Pi in QEMU 10.0.11, raspi4b
+(Yap 1308). The emulator kernel came from `3e7e6812f`. The first
+failure was the 256 MiB card above. The second returned 13 (EACCES)
+on an attempted write open of partition 2. Mode 0400 let the kernel
+deny it before cardfs could return 30 (EROFS).
+
+With `2377f7151`, both disks advertise mode 0600 for the system
+principal. Self-review traced the refusal through the server. Tlopen
+checks writability before granting a fid its access mode. Twrite
+requires an open fid with write access. In this profile the controller
+also refuses writes after `only_read`. The system partition stays
+read-only even in the ordinary profile. Keep the exact EROFS check.
+
+The Mac build with Rust 1.97.1 reproduced a 781264-byte QEMU archive,
+SHA-256 `d3c9b7a9dfaf18d70398c10e6bb8be12ad408c37c74fc31d576f80d52c9ea8e8`.
+At 5.6 seconds the reader reported success after 234 locations and
+2242876 bytes across both partitions. The sparse image digest was
+unchanged. A different salt failed at partition 2 byte 0 and a flipped
+bit failed at byte 100. This tests the synthetic rate and voltage.
+It does not exercise the physical slot, owner handshake or firmware.
+
+An EOF used to produce the same message as malformed bytes. Warden
+now names the pipe and the reply still outstanding. A closed pipe need
+not mean an exited process. The failure and cleanup paths stay the same.
+
 ## Verification and remaining work
+
+* 29 December, rebuilt on ARM64 Linux with Rust and Cargo 1.98.1 over
+  `2377f7151` and the EOF diagnostics. The default 4096 MiB sparse
+  card with salt `0123456789abcdef` had partition lengths 196605 and
+  8058880 sectors. Both comparison archives contained its exact
+  41-byte descriptor, the same reader and drivers, and different
+  Wardens. Only the physical reader included the mailbox owner.
+  All three archives passed fresh `--check` builds and local digest
+  checks. The host passed 15 packaging tests, 37 Warden tests, 63
+  controller and cardfs tests and 17 reader tests. All 52 Warden
+  mutations compiled and failed the intended test, including the
+  old EOF diagnostic. No guest was run with these Linux artifacts.
+
+  | RAM archive | Bytes | SHA-256 |
+  | --- | ---: | --- |
+  | QEMU read | 789408 | `6f1c2a10c0625daa098c236e78c1ecf657d194d3d4bb5198aa049b804af82205` |
+  | Physical read, offline only | 951728 | `1630fd5ea6fdcd037a6aeb497aa2e43ccd0298ec1ab4018391cb04b7c97d3cbb` |
+  | Firmware query | 520876 | `4086672a79b85195f77b5dc4c97082f094e270de8c88d6adba7423e0354bec58` |
 
 * On 29 December Leda reported the first firmware-only guest at
   `3e7e6812f` (Yap 1302). The Mac used Rust and Cargo 1.97.1 and a
@@ -559,7 +613,8 @@ whole-process exit. No grant, wire format or supervisor policy changes.
   members, new-file publication and the line from the matching card.
   Eight query and seven reader packaging tests passed. On ARM64 Linux
   the paired clock changes and reader at `82cf48e03` passed 36 Warden
-  and 17 reader tests. A 256 MiB sparse fixture with salt
+  and 17 reader tests. These earlier read artifacts are superseded.
+  A 256 MiB sparse fixture with salt
   `0123456789abcdef` gave sector counts 196605 and 194560. A fresh
   build reproduced the QEMU archive, 789380 bytes, SHA-256
   `bd8bf295ad24c8a174b67b8eae2669e9dff82f8e6d2ddfece578f1f9a7fafc7b`.
