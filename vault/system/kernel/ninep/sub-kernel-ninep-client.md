@@ -27,7 +27,7 @@ hazards: [haz-shared-stream-desync, haz-single-waiter-rendez, haz-death-path-wak
 abis: []
 design: ["docs/ARCHITECTURE.md sections 21 + 21.10 to 21.13 + 8.8.1.1"]
 created: 2026-07-31
-updated: 2026-12-27
+updated: 2026-12-29
 ---
 ## The reclaim (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
@@ -356,12 +356,14 @@ them while the thread never runs) so the role lands on a runnable survivor, and
 skipping an rpc still `sending` (registered, but its thread is still getting a
 frame onto the wire: a flush(5) waiter that lacks room for its Tflush, or a private
 frame in its cursor's hands). A dying thread
-is never stop-parked: `client_stop_pending` asks `proc_stop_requested`, which
+is never stop-parked: `client_stop_pending` asks `thread_stop_requested`, which
 answers false once the group's exit message is published, so it does not park,
 and a park its group's death finds ends at once and clears the flag. Its op
 takes the role like any other: `client_wait` bounces the role on if the thread
 is dying outside its exit close, and a closer in its exit close keeps it and
-reads its own reply (DEBUG-FS-DESIGN 5g). The handoff sets `be_reader` as a
+reads its own reply (DEBUG-FS-DESIGN 5g). Nor is a thread with `stop_held` (dev9p's flusher of held writes, DEBUG-FS-DESIGN 5c.8): to every wait and loop
+of the client it is one that nobody stops, it may be the elected reader meanwhile, and it parks behind its op.
+The handoff sets `be_reader` as a
 pure advisory wake-hint (election
 is gated solely by `reader_active` under the lock, so two readers are
 impossible regardless of how many carry the hint). A sending thread sleeps on

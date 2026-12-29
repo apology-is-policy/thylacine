@@ -101,6 +101,52 @@ pub fn bind() -> Result<BoundResources, Error> {
     BoundResources::parse_descriptor(desc)
 }
 
+/// For the device thread of a driver that cannot function without
+/// deadlines. Acquire in probe, before touching the device. Share only
+/// within this thread so mailbox and owner waits see one clock history.
+pub struct Clock(core::cell::Cell<crate::clock::Progress>);
+
+// A spin can sample the virtual counter on consecutive iterations.
+// Order the sample after preceding instructions, including at startup.
+// This is instruction synchronization, not a DMA or device barrier.
+#[inline(always)]
+fn ordered_ns() -> u64 {
+    // SAFETY: ISB is available at EL0 on the AArch64 target and changes
+    // neither the stack nor condition flags. Keep the compiler barrier.
+    unsafe { core::arch::asm!("isb", options(nostack, preserves_flags)) }
+    libthyla_rs::time::monotonic_ns()
+}
+
+impl Clock {
+    pub fn start() -> Result<Self, Error> {
+        let progress = crate::clock::Progress::start(ordered_ns).ok_or(Error::Hardware)?;
+        Ok(Self(core::cell::Cell::new(progress)))
+    }
+
+    pub fn now(&self) -> u64 {
+        self.sample(false)
+    }
+
+    /// Call after a nonzero timed wait expired, never after early data.
+    pub fn after_timeout(&self) -> u64 {
+        self.sample(true)
+    }
+
+    fn sample(&self, waited: bool) -> u64 {
+        let now = ordered_ns();
+        let mut progress = self.0.get();
+        if !progress.accept(now, waited) {
+            // SAFETY: the hardware may already be active. A failed clock
+            // cannot be encoded in Regs::now or Mail::now. Withdraw every
+            // handle, including the owner's stdout, before any potentially
+            // blocking output. Do not retry or free in-flight DMA here.
+            unsafe { t_exit_group(EXIT_SERVE) }
+        }
+        self.0.set(progress);
+        now
+    }
+}
+
 /// The framework entry. A driver's `main` is just `libdriver::run::<MyDriver>()`.
 /// Never returns -- exits the Proc with a lifecycle status code.
 pub fn run<D: Driver>() -> ! {

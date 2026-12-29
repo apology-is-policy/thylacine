@@ -6,5 +6,6 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+emc1 = { path = "../lib/emc1" }
 libdriver = { path = "../lib/libdriver" }
 libthyla-rs = { path = "../lib/libthyla-rs" }

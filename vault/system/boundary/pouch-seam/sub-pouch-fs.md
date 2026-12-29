@@ -86,7 +86,9 @@ itself is the kernel suite's to pin. `downgrade`'s child, opening the file while
 the parent's write lock holds an append, sees the append, and the reader the
 conversion to a read lock admits reads it; `mapped-write`'s byte is on the
 server after the descriptor's last close, while the map is still held, and
-another open reads it.
+another open reads it. It says when more than 0.9 s lay between the write and the
+close: a second after the write the kernel sends the byte by itself, and the close is
+not shown then.
 
 ## utimensat sets times; chmod's refusal is EPERM (2026-10-22, 0063)
 

@@ -247,7 +247,8 @@ one. `dtb_bootargs_scan_count` and `dtb_bootargs_scan` are that word test
 alone, over bytes, so the kernel suite can prove it on strings it controls
 (`dtb.bootargs_whole_words`, which counts two instances, a longer word and an
 absent one). A word is
-delimited by spaces or tabs and never matched as a substring --
+delimited by blanks (`bootargs_blank`: space, tab, and the ends of a line, the set that
+joey and the Warden split the same line by) and never matched as a substring --
 `serial-sak=10` does not answer `serial-sak=1` -- and a NUL inside the property
 ends the string. Two readers rely on it: the serial SAK posture
 (`thylacine.serial-sak=1`, [[sub-kernel-cons]]) and the kernel tests that need a
@@ -255,6 +256,14 @@ virtio device, which ask whether the launcher declared it
 (`thylacine.virtio-net` and the rest, [[sub-substrate-kernel-suite]]). It reads
 only the root's child, for an authorization token must not be satisfiable by a
 nested node; since 2026-12-28 the boot's own reads of `/chosen` do the same.
+
+`dtb_bootargs_number` is the reader of a word with a number behind it, for the one word that the
+kernel and joey both act on (`thylacine.commit-interval=`, [[sub-kernel-ninep-dev9p]]). It is joey's
+rule, `bootarg_after` and `bootarg_number`, to the letter: the word stands once, the number is whole,
+below the limit, and the read ends at joey's 4095 bytes, NUL or not. Two rules that differ on one
+spelling would have one of the two save by the clock and the other not. `dtb.bootargs_number` has its
+table, and `tools/test-joey-disks.py` runs both functions, cut from their sources, over every line of
+up to five pieces out of eleven and over words at the end of the read.
 
 ## Data structures
 

@@ -131,6 +131,22 @@
 (*   BUGGY_SPAWNER_LATCH_RETURNS -- the birth wait returns on the           *)
 (*       spawner's latch, as await_child_release did before 5g: the spawn   *)
 (*       returns while its child is still loading (SpawnReturnsAfterBirth). *)
+(* A FLUSH UNDER A STOP (DEBUG-FS-DESIGN 5c.8). A Thread of Flushers may be *)
+(* inside a call that sends held bytes to the file's server, in one flush   *)
+(* after another. While it waits for the server ("flush") others wait for   *)
+(* the place it holds, so a stop does not park it there (Thread.stop_held): *)
+(* the stop's wake finds it, it looks, and it sleeps on, which is no step   *)
+(* here. A death ends the wait. Between two flushes ("step") it holds       *)
+(* nothing, and there the call parks for the stop. So the stop settles once *)
+(* the server has answered, and not before. Two knobs:                      *)
+(*   BUGGY_CALL_STEPS_PAST_STOP -- between two flushes the call looks for a *)
+(*       death alone, as spoor_rw_user did (audit round 56C, F1): the next  *)
+(*       flush puts the stop off again (EventuallyStopSettles).             *)
+(*   BUGGY_SERVER_SILENT        -- the server never answers. No fault of    *)
+(*       this kernel: it shows that the settling rests on the answer        *)
+(*       (EventuallyStopSettles), and debug_stop_flush_silent.cfg that      *)
+(*       every death does not.                                              *)
+(* With Flushers = {} neither state is reached.                             *)
 (* With HELD = FALSE every birth variable is constant and every birth       *)
 (* action disabled; the latch is not a birth variable. Adding               *)
 (* BUGGY_NO_DEATH_RECHECK gives the pre-5f model, the latch aside; without  *)
@@ -158,7 +174,10 @@ CONSTANTS
     BUGGY_LATCH_ENDS_STOP,          \* TRUE = a park ends its Thread on the latch
     BUGGY_SPAWNER_LATCH_RETURNS,    \* TRUE = the birth wait returns on the spawner's latch
     Spawned,                        \* the Threads a running Thread spawns later (thread-model C7)
-    BUGGY_SPAWN_AT_EL0              \* TRUE = a spawned Thread's first entry skips the tail
+    BUGGY_SPAWN_AT_EL0,             \* TRUE = a spawned Thread's first entry skips the tail
+    Flushers,                       \* the Threads whose calls send held bytes (DEBUG-FS-DESIGN 5c.8)
+    BUGGY_CALL_STEPS_PAST_STOP,     \* TRUE = a call looks for no stop between two of its flushes
+    BUGGY_SERVER_SILENT             \* TRUE = the file's server never answers
 
 ASSUME Cardinality(Threads) >= 1
 \* A held child has executed nothing, so it has made no Threads: only its head.
@@ -166,6 +185,7 @@ ASSUME HELD => Cardinality(Threads) = 1
 \* A spawn needs a running parent, so some Thread exists from the start.
 ASSUME Spawned \subseteq Threads /\ Threads \ Spawned # {}
 ASSUME HELD => Spawned = {}
+ASSUME Flushers \subseteq Threads /\ (HELD => Flushers = {})
 
 \* Wake sources that can target a parked ("stopped") Thread:
 \*   "start"   -- the debugger's `start` verb (resume_req)
@@ -187,6 +207,9 @@ Sources == {"start", "release", "death", "intr"}
 \*                 reach the tail on its own -- it needs a wake). A pre-existing
 \*                 sleeper is the multi-thread-stop hazard: the stop must drive it
 \*                 to the checkpoint, else the target never fully-stops.
+\*   "flush"    -- asleep for the server's answer to a flush, which puts a stop
+\*                 off (Flushers only)
+\*   "step"     -- in the same call, behind a flush and before the next one
 \* The birth path of a held child (HELD only):
 \*   "unborn"   -- the head Thread, still in exec_setup
 \*   "btail"    -- at the birth tail, about to mark itself parked (under the lock)
@@ -198,7 +221,7 @@ BirthPCs == {"unborn", "btail", "bloop", "bacq", "breg", "bstopped"}
 \*   "nascent"  -- a Thread of Spawned not yet created: on no list, so no stop
 \*                 waits for it and no death needs it
 PCs == {"el0", "tail", "acq", "reg", "obs_run", "obs_stop", "stopped", "dead", "sleep",
-        "nascent"}
+        "nascent", "flush", "step"}
        \cup BirthPCs
 
 HoldVals  == {"none", "unborn", "parked"}
@@ -487,6 +510,49 @@ StopWakesSleeper(t) ==
     /\ pc[t] = "sleep"
     /\ (gflag \/ (sflag /\ ~BUGGY_STOP_SKIPS_SLEEPER))
     /\ pc' = [pc EXCEPT ![t] = "tail"]
+    /\ UNCHANGED <<gflag, sflag, attached, dbg_live, detach_req,
+                   resume_req, release_req, exitkill, wlock, confirmed, fired>>
+    /\ UNCHANGED bvars
+
+(* A call that sends held bytes: enabled as EnterSleep is.                   *)
+EnterFlush(t) ==
+    /\ t \in Flushers
+    /\ pc[t] = "el0"
+    /\ ~sflag
+    /\ ~gflag
+    /\ pc' = [pc EXCEPT ![t] = "flush"]
+    /\ UNCHANGED <<gflag, sflag, attached, dbg_live, detach_req,
+                   resume_req, release_req, exitkill, wlock, confirmed, fired>>
+    /\ UNCHANGED bvars
+
+(* The wait's two ends: the server's answer, whether a stop stands or not, and *)
+(* a death. Fair, the first by assumption: nothing in the kernel makes a       *)
+(* server answer.                                                              *)
+FlushAnswered(t) ==
+    /\ pc[t] = "flush"
+    /\ ~BUGGY_SERVER_SILENT
+    /\ pc' = [pc EXCEPT ![t] = "step"]
+    /\ UNCHANGED <<gflag, sflag, attached, dbg_live, detach_req,
+                   resume_req, release_req, exitkill, wlock, confirmed, fired>>
+    /\ UNCHANGED bvars
+
+FlushDies(t) ==
+    /\ pc[t] = "flush"
+    /\ gflag
+    /\ pc' = [pc EXCEPT ![t] = "tail"]
+    /\ UNCHANGED <<gflag, sflag, attached, dbg_live, detach_req,
+                   resume_req, release_req, exitkill, wlock, confirmed, fired>>
+    /\ UNCHANGED bvars
+
+(* Between two flushes: the call is over, or a death or a stop ends its steps  *)
+(* (the nested park, abstracted as the tail's, as for a sleeper), or it goes   *)
+(* into the next flush.                                                        *)
+NextStep(t) ==
+    /\ pc[t] = "step"
+    /\ \/ pc' = [pc EXCEPT ![t] = "tail"]
+       \/ /\ ~gflag
+          /\ ~sflag \/ BUGGY_CALL_STEPS_PAST_STOP
+          /\ pc' = [pc EXCEPT ![t] = "flush"]
     /\ UNCHANGED <<gflag, sflag, attached, dbg_live, detach_req,
                    resume_req, release_req, exitkill, wlock, confirmed, fired>>
     /\ UNCHANGED bvars
@@ -944,6 +1010,10 @@ Next ==
     \/ \E t \in Threads : ResumeThread(t)
     \/ \E t \in Threads : EnterSleep(t)
     \/ \E t \in Threads : StopWakesSleeper(t)
+    \/ \E t \in Threads : EnterFlush(t)
+    \/ \E t \in Threads : FlushAnswered(t)
+    \/ \E t \in Threads : FlushDies(t)
+    \/ \E t \in Threads : NextStep(t)
     \/ \E t \in Threads : Confirm(t)
     \/ \E t \in Threads : \E s \in Sources : WakeFrom(t, s)
     \/ Attach
@@ -984,6 +1054,9 @@ Fairness ==
     /\ \A t \in Threads : WF_vars(ReEnterTail(t))
     /\ \A t \in Threads : WF_vars(ResumeThread(t))
     /\ \A t \in Threads : WF_vars(StopWakesSleeper(t))
+    /\ \A t \in Threads : WF_vars(FlushAnswered(t))
+    /\ \A t \in Threads : WF_vars(FlushDies(t))
+    /\ \A t \in Threads : WF_vars(NextStep(t))
     /\ \A t \in Threads : \A s \in Sources : WF_vars(WakeFrom(t, s))
     /\ WF_vars(ReleaseSlot)
     \* The birth path and the spawner's wait are mechanical too; the spawner's
@@ -1135,7 +1208,8 @@ EventuallyLaunchedDies ==
 (* Threads), and the debugger hangs on the halt forever -- the exact 8c-1         *)
 (* multi-thread-Go-target blocker (DELVE-PORT-DESIGN 17). Safety is untouched     *)
 (* (a sleeper is off-cpu, never confirmable, so NoEL0AfterStopped stays vacuous); *)
-(* this is purely the hang.                                                       *)
+(* this is purely the hang. A Thread in a flush settles when its server answers   *)
+(* (DEBUG-FS-DESIGN 5c.8).                                                        *)
 EventuallyStopSettles ==
     (sflag /\ attached) ~> ( \/ (\A t \in Threads : pc[t] \in {"stopped", "bstopped", "dead", "nascent"})
                              \/ ~sflag )

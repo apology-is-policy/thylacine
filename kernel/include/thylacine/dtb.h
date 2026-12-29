@@ -455,12 +455,19 @@ u32 dtb_bootargs_count(const char *token);
 #endif // KERNEL_TESTS
 bool dtb_bootargs_has_token(const char *token);
 
+// The whole number below `limit` behind `name`, which ends in '='. False without
+// such a word, with two of them, and with anything else behind the name. joey
+// reads the same words by the same rule (bootarg_after and bootarg_number);
+// tools/test-joey-disks.py runs both over the same lines.
+bool dtb_bootargs_number(const char *name, u32 limit, u32 *out);
+
 #ifdef KERNEL_TESTS
 // The word test both apply, over `len` bytes of a bootargs string: never a
 // substring (serial-sak=10 does not answer serial-sak=1), and a NUL ends the
 // string within `len`.
 u32 dtb_bootargs_scan_count(const u8 *args, u32 len, const char *token);
 bool dtb_bootargs_scan(const u8 *args, u32 len, const char *token);
+bool dtb_bootargs_scan_number(const u8 *args, u32 len, const char *name, u32 limit, u32 *out);
 #endif // KERNEL_TESTS
 
 #endif // THYLACINE_DTB_H
