@@ -47,6 +47,9 @@ Until this run Thylacine saved when somebody asked: a program that synced, a fil
   The workflow sent the checker's output through `tail`, which threw its exit status away, and my summary showed that line only when it was good. I called both runs good, and the Mac's build refused the commit in its third minute. The hooks have a form now that the check reads. The workflow
   goes red, and the summary names a check that failed.
 
+- *A trap at the door.* The new `joey` starts Stratum's server with an option that an older Stratum refuses, so whoever built this `main` from an older checkout would have got a machine that does not come up, and the checkout that all of us share is older. I saw it with Thylacine's push already typed. The build compares the options in `joey.c`
+  with those that the given Stratum reads now, before its first step, and names what is missing (89 cases, eight planted faults, all seen).
+
 **Scenarios that could have passed for the wrong reason.** `ls-power`, `ls-corvus-kept`, `ls-first-start` and `ls-nora-kept` each show that something is saved because somebody asked. With a clock that saves anyway they would be green without it. They run with the clock off now.
 
 **What was run.** Stratum: 50 planted faults, all seen, on five machines; of its CI's 33 jobs 32 are green, and the last, the thread sanitizer on macOS, never got a machine. The kernel: each of seven planted faults of the ager is seen. An eighth was not, and rightly: it was planted in the dead line above. The readers of the word: 54 faults, all seen. The version before the reviews went through the Mac whole, 54 minutes. The final version, ef3cb3cf4 with Stratum 7d8dee0e, went through it again: the suite 3457 of 3460, three skipped because that machine lacks what they ask for, as before.
