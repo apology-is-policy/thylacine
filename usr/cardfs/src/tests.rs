@@ -766,11 +766,14 @@ fn a_card_without_our_table_has_no_disks() {
 
 #[test]
 fn it_is_told_the_rate_and_the_voltage() {
+    use crate::boot::Told;
     let told = |words: &[&str]| crate::boot::told(&words.iter().map(|w| Some(*w)).collect::<Vec<_>>());
     let volts = "emmc2-io-mv=3300";
     for (rate, least, most) in [("emmc2-hz=200000-200000", 200_000, 200_000), ("emmc2-hz=71000000-140000000", 71_000_000, 140_000_000), ("emmc2-hz=1-4294967295", 1, u32::MAX)] {
-        assert_eq!(told(&[rate, volts]), Ok((Input { least, most }, false)));
-        assert_eq!(told(&[rate, volts, "read-only"]), Ok((Input { least, most }, true)));
+        let input = Input { least, most };
+        assert_eq!(told(&[rate, volts]), Ok(Told { input, read_only: false, notice: false }));
+        assert_eq!(told(&[rate, volts, "read-only"]), Ok(Told { input, read_only: true, notice: false }));
+        assert_eq!(told(&[rate, volts, "notice=3"]), Ok(Told { input, read_only: false, notice: true }));
     }
     for rate in ["", "emmc2-hz=", "emmc2-hz=-", "emmc2-hz=200000", "emmc2-hz=200000-", "emmc2-hz=-200000", "emmc2-hz=0-200000", "emmc2-hz=0200000-300000", "emmc2-hz=200000-0300000", "emmc2-hz=+200000-300000",
         "emmc2-hz=200000-+300000", "emmc2-hz= 200000-300000", "emmc2-hz=200000-300000 ", "emmc2-hz=200000--300000", "emmc2-hz=200000-300000-", "emmc2-hz=200000-300000-400000", "emmc2-hz=200_000-300_000",
@@ -779,13 +782,15 @@ fn it_is_told_the_rate_and_the_voltage() {
         assert!(told(&[rate, volts]).is_err(), "{rate}");
     }
     let rate = "emmc2-hz=100000000-100000000";
-    for word in ["", "read-write", "read-only ", "Read-only", volts, rate] {
+    for word in ["", "read-write", "read-only ", "Read-only", "notice", "notice=", "notice=4", "notice=3 ", "notice=03", "notice=3,4", volts, rate] {
         assert!(told(&[rate, volts, word]).is_err(), "{word}");
     }
     for v in ["", "emmc2-io-mv=1800", "emmc2-io-mv=3300 ", "emmc2-io-mv=03300", "emmc2-io-mv=", "3300", rate] {
         assert!(told(&[rate, v]).is_err(), "{v}");
     }
     assert!(told(&[]).is_err() && told(&[rate]).is_err() && told(&[volts]).is_err() && told(&[volts, rate]).is_err() && told(&[rate, volts, "read-only", "read-only"]).is_err());
+    // Nobody is told of a comparison, so the two do not go together.
+    assert!(told(&[rate, volts, "read-only", "notice=3"]).is_err() && told(&[rate, volts, "notice=3", "read-only"]).is_err());
     // A word that is no text.
     assert!([[Some(rate), None], [None, Some(volts)]].iter().all(|w| crate::boot::told(w).is_err()) && crate::boot::told(&[Some(rate), Some(volts), None]).is_err());
 }

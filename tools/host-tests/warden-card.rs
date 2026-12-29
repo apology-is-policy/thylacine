@@ -142,9 +142,10 @@ fn cells(v: &[u32]) -> Vec<u8> {
 // Give the server's real parser the entire tail, as CardServer::probe
 // does. An exact fixture clock still has two endpoints. The ordinary
 // guest needs its pool writable, unlike a physical read-only test.
-fn check_fixture_words(words: &[String], hz: u32) {
+fn check_fixture_words(words: &[String], hz: u32, notice: bool) {
     let tail: Vec<_> = words.iter().map(|s| Some(s.as_str())).collect();
-    let (input, read_only) = cardfs::boot::told(&tail).unwrap();
+    let cardfs::boot::Told { input, read_only, notice: seen } = cardfs::boot::told(&tail).unwrap();
+    assert_eq!(seen, notice);
     assert_eq!((input.least, input.most, read_only), (hz, hz, false));
 }
 
@@ -153,7 +154,7 @@ fn fixture_clock_reaches_both_endpoints() {
     let t = fixture();
     for hz in [99_997_560, 100_000_000, 100_000_003] {
         let p = card::plan(&t, Some(hz)).unwrap().unwrap();
-        check_fixture_words(&p.words, hz);
+        check_fixture_words(&p.words, hz, false);
     }
 }
 
@@ -316,6 +317,7 @@ fn no_partial_extra_wrapping_or_out_of_range_window() {
 struct Log {
     mode: &'static str,
     tree: Tree,
+    closed: Vec<i32>,
     discovery: usize,
     shutdown_starts: usize,
     shutdown_ready: bool,
@@ -354,6 +356,9 @@ macro_rules! say {
                 || s.contains("readiness line not written")
             {
                 assert!(!crate::card_writer_live(), "diagnostic before withdrawal: {s}");
+                if matches!(l.mode, "notice-live" | "notice-lost") && l.reaps != 0 {
+                    assert_eq!(l.closed, [4], "notice still open during log: {s}");
+                }
             }
             if s.contains("readiness line not written") && l.shutdown_starts != 0 {
                 assert_eq!((l.shutdown_kills, l.shutdown_waits), (1, 1));
@@ -364,6 +369,7 @@ macro_rules! say {
 }
 mod board;
 mod card;
+mod notice;
 mod cm4;
 #[path = "warden-owner.rs"]
 mod owner;
@@ -397,6 +403,7 @@ enum Stdio {
 }
 #[derive(Default)]
 struct Command {
+    lictor: bool,
     owner: bool,
     input: bool,
     inherited: Vec<i32>,
@@ -411,7 +418,7 @@ impl Command {
     fn new(name: &str) -> Self {
         assert!(matches!(
             name,
-            "/bin/power-key" | "/bin/cardfs" | "/bin/board-owner"
+            "/bin/power-key" | "/bin/cardfs" | "/bin/board-owner" | "/bin/lictor"
         ));
         assert!(
             !matches!(
@@ -421,6 +428,7 @@ impl Command {
             "unexpected spawn of {name}"
         );
         Self {
+            lictor: name == "/bin/lictor",
             power: name == "/bin/power-key",
             owner: name == "/bin/board-owner",
             ..Default::default()
@@ -466,7 +474,28 @@ impl Command {
         if mode().starts_with("board-") {
             return owner::spawn(self);
         }
-        assert!(!self.owner && self.inherited.is_empty());
+        if self.lictor {
+            assert_eq!(mode(), "notice-live");
+            assert!(!self.input);
+            assert_eq!(self.inherited, [3]);
+            let grant = BoundResources::parse_descriptor(&self.args[0]).unwrap();
+            assert_eq!(grant.serves, "/srv/lictor");
+            let again = event(|l| !l.closed.is_empty());
+            if again {
+                assert_eq!(&self.args[1..], &[libdriver::supervise::RESTARTED_ARG, "notice=3"]);
+            } else {
+                assert_eq!(&self.args[1..], &["notice=3"]);
+            }
+            return Ok(Child { pid: if again { 73 } else { 72 }, stdin: None, stdout: None });
+        }
+        let armed = matches!(mode(), "notice-live" | "notice-lost") && !self.power;
+        assert!(!self.owner);
+        if armed {
+            assert_eq!(self.inherited, [4]);
+            assert_eq!(self.args.last().unwrap(), "notice=3");
+        } else {
+            assert!(self.inherited.is_empty());
+        }
         assert_eq!(self.input, !self.power);
         let allow = self.allow.expect("must narrow even for the keyless keeper");
         assert_eq!((allow.irq_count, allow.pci_count, allow.dma_max), (0, 0, 0));
@@ -506,7 +535,7 @@ impl Command {
         );
         assert_eq!(self.caps, T_CAP_HW_CREATE);
         assert_eq!(self.perm, T_SPAWN_PERM_MAY_POST_SERVICE);
-        assert_eq!(self.args.len(), 3);
+        assert_eq!(self.args.len(), if armed { 4 } else { 3 });
         assert_eq!(
             grant,
             BoundResources {
@@ -518,7 +547,7 @@ impl Command {
         );
         assert_eq!(allow.mmio_count, 1);
         assert_eq!((allow.mmio[0].base, allow.mmio[0].size), (0xfe340000, 4096));
-        check_fixture_words(&self.args[1..], 100_000_000);
+        check_fixture_words(&self.args[1..], 100_000_000, armed);
         event(|l| {
             l.starts += 1;
             assert_eq!(l.starts, 1);
@@ -628,6 +657,46 @@ fn await_readiness(child: &mut Child) -> Readiness {
     }
 }
 mod libthyla_rs {
+    pub const T_S_IFMT: u32 = 0o170000;
+    pub const T_POLLIN: i16 = 1;
+    pub const T_POLLOUT: i16 = 4;
+    pub struct TPollFd {
+        pub fd: i32,
+        pub events: i16,
+        pub revents: i16,
+    }
+    pub unsafe fn t_fstat(fd: i64, data: *mut u8) -> i64 {
+        assert!(matches!(fd, 3 | 4));
+        let m = crate::mode();
+        if matches!((m, fd), ("notice-no-read", 3) | ("notice-no-write", 4)) {
+            return -1;
+        }
+        let kind = if m == "notice-null" { 0o020000 } else { 0o010000 };
+        let id = match m {
+            "notice-zero" => 0,
+            "notice-mix" => fd as u64,
+            _ => 41,
+        };
+        data.cast::<fs::Metadata>().write(fs::Metadata(kind, id));
+        0
+    }
+    pub unsafe fn t_poll(p: *mut TPollFd, count: usize, timeout: i32) -> i64 {
+        assert_eq!((count, timeout), (2, 0));
+        let ends = std::slice::from_raw_parts_mut(p, 2);
+        assert_eq!((ends[0].fd, ends[1].fd), (3, 4));
+        assert!(ends.iter().all(|e| e.events == T_POLLIN | T_POLLOUT));
+        let (reader, writer) = match crate::mode() {
+            "notice-swapped" => (4, 0),
+            "notice-hup" => (16, 4),
+            "notice-data" => (1, 4),
+            "notice-same-end" => (0, 0),
+            "notice-fail" => return -1,
+            _ => (0, 4),
+        };
+        ends[0].revents = reader;
+        ends[1].revents = writer;
+        1
+    }
     pub mod process {
         pub(crate) use crate::owner::pipe;
     }
@@ -637,7 +706,15 @@ mod libthyla_rs {
     }
     pub mod env {
         pub fn args() -> impl Iterator<Item = &'static [u8]> {
-            std::iter::once(&b"warden"[..])
+            let words: &'static [&'static [u8]] = match crate::mode() {
+                "absent" | "notice-missing" => &[],
+                "notice-repeat" => &[b"card-notice=3,4", b"card-notice=3,4"],
+                "notice-bad" => &[b"card-notice=3,5"],
+                s if s.starts_with("board-ask") => &[],
+                s if s.starts_with("notice-") => &[b"--with-fixtures", b"card-notice=3,4"],
+                _ => &[b"card-notice=none"],
+            };
+            std::iter::once(&b"warden"[..]).chain(words.iter().copied())
         }
     }
     pub mod err {
@@ -647,6 +724,11 @@ mod libthyla_rs {
         }
     }
     pub mod fs {
+        pub struct Metadata(pub u32, pub u64);
+        impl Metadata {
+            pub fn mode(&self) -> u32 { self.0 }
+            pub fn qid_path(&self) -> u64 { self.1 }
+        }
         pub struct Entry(String);
         impl Entry {
             pub fn is_dir(&self) -> bool {
@@ -687,6 +769,10 @@ mod libthyla_rs {
         }
     }
     pub unsafe fn t_close(fd: i32) -> i64 {
+        if matches!(fd, 3 | 4) {
+            crate::event(|l| l.closed.push(fd));
+            return 0;
+        }
         assert_eq!(fd, 1);
         if crate::mode().starts_with("board-") {
             return crate::owner::close_report();
@@ -745,7 +831,7 @@ mod libthyla_rs {
             }
             if matches!(
                 l.mode,
-                "lost" | "keeper-untracked" | "button-probe-untracked"
+                "lost" | "notice-lost" | "keeper-untracked" | "button-probe-untracked"
             ) {
                 return -1;
             }
@@ -791,6 +877,7 @@ mod libthyla_rs {
 
 #[derive(Default)]
 struct Residents {
+    notice: Option<notice::Notice>,
     kept: Vec<Kept>,
     services: Vec<(i32, String)>,
 }
@@ -944,6 +1031,7 @@ fn card_exit_preserves_compositor_supervision() {
     });
     let display = Kept::new(Keep::Compositor, 73, &Default::default());
     let residents = Residents {
+        notice: None,
         kept: vec![display, button()],
         services: vec![],
     };
@@ -1091,6 +1179,60 @@ fn boot(mode: &'static str, guest: bool, tree: Tree) -> (i64, Log) {
     };
     (status, event(std::mem::take))
 }
+#[test]
+fn notice_must_match_the_selected_boot() {
+    for case in ["notice-missing", "notice-repeat", "notice-bad", "notice-no-read",
+                 "notice-no-write", "notice-null", "notice-mix", "notice-zero", "notice-swapped",
+                 "notice-same-end", "notice-hup", "notice-data", "notice-fail"] {
+        let (rc, l) = boot(case, true, fixture());
+        assert_eq!((rc, l.discovery, l.starts), (1, 0, 0), "{case}");
+        assert!(l.messages.contains("card notice refused"), "{case}");
+    }
+    let mut t = fixture();
+    t.props.remove(BOOT);
+    let (rc, l) = boot("notice-live", false, t);
+    assert_eq!((rc, l.discovery, l.starts), (1, 0, 0));
+    event(|l| l.mode = "private");
+    assert!(notice::admit(notice::Profile::Installed).is_err());
+    assert!(notice::admit(notice::Profile::NoCard).is_err());
+    assert!(notice::admit(notice::Profile::Comparison).unwrap().is_none());
+}
+
+#[test]
+fn notice_closes_once_before_reporting() {
+    for case in ["notice-live", "notice-lost"] {
+        let (rc, l) = boot(case, true, fixture());
+        assert_eq!((rc, l.starts), (1, 1));
+        assert_eq!(l.closed, [4, 3]);
+        assert!(l.messages.contains(if case == "notice-lost" { "cannot track cardfs" }
+                                    else { "ended normally" }));
+    }
+}
+
+#[test]
+fn notice_readers_survive_the_writer() {
+    event(|l| *l = Log { mode: "notice-live", ..Default::default() });
+    let mut pair = notice::admit(notice::Profile::Installed).unwrap().unwrap();
+    let driver = BUILTIN_MANIFESTS.iter().map(|text| Manifest::parse(text).unwrap())
+        .find(|m| m.name == "lictor").unwrap();
+    let grant = BoundResources {
+        compatible: "virtio-pci:16".into(), serves: "/srv/lictor".into(),
+        ..Default::default()
+    };
+    let child = spawn_driver(&driver, &grant, false, &[], Some(&pair)).ok().unwrap();
+    assert_eq!(child.pid(), 72);
+    let mut kept = Kept::new(Keep::Driver(driver), child.pid(), &grant);
+    pair.withdraw();
+    assert!(kept.begin(Some(&pair)));
+    assert_eq!(kept.pid, 73);
+    let mut other = Command::new("/bin/power-key");
+    assert!(pair.attach("power-key", &mut other));
+    assert!(other.inherited.is_empty() && other.args.is_empty());
+    assert!(!pair.attach("cardfs", &mut Command::new("/bin/cardfs")));
+    drop(pair);
+    assert_eq!(event(|l| l.closed.clone()), [4, 3]);
+}
+
 #[test]
 fn installed_entry_never_arms_card() {
     let (rc, l) = boot("installed", false, fixture());

@@ -2,8 +2,9 @@
 
 Proposal for [section 12, vote 46, point 3](BOARD-STORAGE-DESIGN.md).
 Astra and Leda, 29 December 2026, #bare-metal 1389–1395.
-Only the [server's stdin watch](BOARD-CARD-WARDEN.md#warden-death-and-the-card-server-vote-46)
-belongs to the current implementation. The notice below is unbuilt.
+The [server's stdin watch](BOARD-CARD-WARDEN.md#warden-death-and-the-card-server-vote-46)
+is in main. The private branch joins joey, Warden, cardfs and a console
+helper. Graphics and physical use remain pending.
 The operator approved its words and its place on 29 December 2026
 (votes 48 and 49, dec-2026-12-29-what-people-see-when-the-card-is-gone).
 The private spawn convention below reserves no new kernel interface.
@@ -83,6 +84,10 @@ the entire process lifetime. Cardfs never operates on it. No writable
 publication if required setup fails. No physical query, comparison
 or other disk profile arms the notice.
 
+The additional cardfs word and `read-only` exclude each other.
+Cardfs checks that a reader exists before its first register access.
+Joey gives the console helper only the write side of the console.
+
 **Server first.** On loss of the owner's word, stop cardfs immediately.
 Never block that action on a console, graphics, the owner's final report
 or the notice. On a confirmed cardfs exit, release Warden's notice
@@ -153,6 +158,23 @@ does not implement a heartbeat.
 
 Keep the notice separate from the shutdown
 keeper's log exception.
+
+## Reporting loss to the normal session
+
+**Proposed operator choice for Lictor news (pending).** Add an opt-in
+fourth class, `CARD = 8`, to the existing news mask. This bit itself
+means both disks are unavailable until restart. Report it once per
+interested connection in phase zero, including on first interest after
+loss. Never report a healthy initial state. Silence says nothing about
+disk health. During secure attention keep it pending for restoration.
+Lictor draws from its own latch regardless of subscriptions. Existing
+masks receive no new bit. Unlike the classes of vote 147, this conveys
+a fact without a follow-up request. It is the same irreversible fact
+for everyone, derived solely from the private pipe. Nobody's input
+can cause it or be inferred from it. The alternative, following M37,
+puts a counter in `Stats` under `GPU` and wakes display readers for a
+storage event. That would change every reply for a fact that occurs
+at most once. Votes 48 and 49 cover the words and placement only.
 
 ## Checks before activation
 

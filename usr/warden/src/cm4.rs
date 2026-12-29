@@ -252,7 +252,7 @@ fn ask() -> Result<()> {
         b.grant.dma_max
     );
     let mut start = Deadline::new(READY_WAIT_MS)?;
-    let child = spawn_driver(&b.driver, &b.grant, false, &["ask-only".into()])
+    let child = spawn_driver(&b.driver, &b.grant, false, &["ask-only".into()], None)
         .map_err(|_| "cannot start board diagnostic")?;
     with_owner(child, |owner, stdout| {
         exchange(&mut start, stdout, Reply::OwnerReady, None, None, || {
@@ -274,6 +274,10 @@ fn ask() -> Result<()> {
 }
 
 pub fn ask_only() -> i64 {
+    if super::notice::admit(super::notice::Profile::NoCard).is_err() {
+        say!("warden: wrong private card notice profile");
+        return 1;
+    }
     match ask() {
         Ok(()) => 0,
         Err(why) => {
@@ -349,7 +353,7 @@ fn compare<const EMULATED_OWNER: bool>() -> Result<()> {
     // No ordinary binds, bus drivers or restarts in this RAM image.
     // Reverse drop order on failure stops the consumer before its owner.
     let (key, empty) = card::shutdown()?;
-    let mut keeper = Watch::new(start_required(&key, &empty, &[]).ok_or("no shutdown keeper")?);
+    let mut keeper = Watch::new(start_required(&key, &empty, &[], None).ok_or("no shutdown keeper")?);
     let (mut reader, writer) = libthyla_rs::process::pipe().map_err(|_| "cannot make EMC1 pipe")?;
     let mut cmd = driver_command(
         &provider.driver,
@@ -416,7 +420,7 @@ fn serve_read(
     let mut witness = witness;
     let mut probe = Deadline::new(READY_WAIT_MS)?;
     let mut server = Watch::new(
-        spawn_driver(&slot.driver, &slot.grant, false, &words)
+        spawn_driver(&slot.driver, &slot.grant, false, &words, None)
             .map_err(|_| "cannot start cardfs")?,
     );
     // Take stdout only. The server Watch retains the unique stdin
@@ -520,6 +524,10 @@ fn serve_read(
 /// For the dedicated RAM comparison client only. Neither installed
 /// Warden nor the diagnostic selects this path. No writable mode.
 pub fn read_only() -> i64 {
+    if super::notice::admit(super::notice::Profile::Comparison).is_err() {
+        say!("warden: wrong private card notice profile");
+        return 1;
+    }
     match compare::<false>() {
         Ok(()) => 0,
         Err(why) => {
@@ -532,6 +540,10 @@ pub fn read_only() -> i64 {
 /// Exercise the record, stdin challenges and withdrawal with a fake
 /// firmware transport. The actual owner example has no hardware.
 pub fn qemu_owner_read_only() -> i64 {
+    if super::notice::admit(super::notice::Profile::Comparison).is_err() {
+        say!("warden: wrong private card notice profile");
+        return 1;
+    }
     say!("warden: QEMU ONLY owner rehearsal");
     match compare::<true>() {
         Ok(()) => 0,
@@ -545,7 +557,7 @@ pub fn qemu_owner_read_only() -> i64 {
 fn rehearse() -> Result<()> {
     let slot = board::rehearsal(&Hardware)?;
     let (key, empty) = card::shutdown()?;
-    let mut keeper = Watch::new(start_required(&key, &empty, &[]).ok_or("no shutdown keeper")?);
+    let mut keeper = Watch::new(start_required(&key, &empty, &[], None).ok_or("no shutdown keeper")?);
     let words = [
         "emmc2-hz=100000000-100000000".into(),
         "emmc2-io-mv=3300".into(),
@@ -556,6 +568,10 @@ fn rehearse() -> Result<()> {
 
 /// For the emulator's comparison client alone. No mailbox or write access.
 pub fn qemu_read_only() -> i64 {
+    if super::notice::admit(super::notice::Profile::Comparison).is_err() {
+        say!("warden: wrong private card notice profile");
+        return 1;
+    }
     say!("warden: QEMU ONLY read rehearsal, synthetic 100 MHz and 3.3 V");
     match rehearse() {
         Ok(()) => 0,
