@@ -24,7 +24,7 @@ abis: [abi-t-stat, abi-handle-rights, abi-errno, abi-pty-interaction, abi-memory
 design:
   - "docs/ARCHITECTURE.md section 13"
 created: 2026-08-03
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -711,6 +711,12 @@ and is not something this kernel can load. It is never the answer for a read tha
 ([[sub-kernel-exec]]).
 
 ## Mechanism
+
+The ordinary userspace virtual counter fast path omits ISB by default.
+Counter values alone do not order adjacent speculative reads. The
+device clock in [[sub-libdriver-grant]] selects an ordered read in
+[[sub-libthyla-rs]]. Private board builds also select it for sleep.
+This introduces no new syscall or change to the shared time page.
 
 ### The number space is coherent, and that is verifiable
 

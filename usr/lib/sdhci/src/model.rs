@@ -1,11 +1,12 @@
 // A controller and a card that are made up. It ends the test when it is asked for something that the
 // standards do not allow, and it can be told to go wrong at any command.
 
-use crate::card::{Regs, SECTOR};
+use crate::card::{Input, Regs, SECTOR};
 use std::collections::BTreeMap;
 use std::vec::Vec;
 
 pub const HOST_HZ: u32 = 100_000_000;
+pub const HOST: Input = Input::exactly(HOST_HZ);
 const ADDRESS: u32 = 0xb368;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +25,8 @@ pub enum Fault {
     DataNever(u32),
     /// The card's answer has these bits as well.
     Says(u32),
+    /// It has not got these.
+    LeavesOut(u32),
     /// So does its answer at the end of several blocks, whoever sends the CMD12.
     SaysAtTheEnd(u32),
     /// It finds that while it sends the data of a read, and says so in its next answer after that.
@@ -422,8 +425,10 @@ impl Model {
             return;
         };
         for f in &self.faults {
-            if let Fault::Says(bits) = f {
-                a[0] |= bits;
+            match f {
+                Fault::Says(bits) => a[0] |= bits,
+                Fault::LeavesOut(bits) => a[0] &= !bits,
+                _ => {}
             }
         }
         let keep = self.regs[0x1c / 4];

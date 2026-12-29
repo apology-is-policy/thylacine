@@ -48,7 +48,6 @@
 
 #![no_std]
 
-mod card;
 
 extern crate alloc;
 
@@ -62,7 +61,7 @@ use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
 use libthyla_rs::process::{Child, Command, ExitStatus, Stdio};
 use libthyla_rs::time::{monotonic_ns, sleep, Duration};
 use libthyla_rs::{
-    T_CAP_CSPRNG_READ, T_CAP_HW_CREATE, T_CAP_POWER, T_CAP_TCB_DIAL, T_SPAWN_PERM_MAY_POST_SERVICE,
+    self, T_CAP_CSPRNG_READ, T_CAP_HW_CREATE, T_CAP_POWER, T_CAP_TCB_DIAL, T_SPAWN_PERM_MAY_POST_SERVICE,
 };
 
 use libdriver::driver::to_allowance;
@@ -85,6 +84,10 @@ macro_rules! say {
         let _ = libthyla_rs::t_putstr(&s);
     }};
 }
+
+mod board;
+mod card;
+pub mod cm4;
 
 /// The compiled-in bind database (v1.0). Each entry is a section-6 manifest; the
 /// driver's binary is `<manifest.name>` (resolved in the namespace by name). The
@@ -1296,6 +1299,15 @@ fn start_compositor(grant: &BoundResources) -> Option<i32> {
 /// inputs are recomputed each time (pure functions of the grant -- cheap; a restart
 /// re-confers cleanly). `again`: an earlier run of this driver crashed or was ended.
 fn spawn_driver(m: &Manifest, grant: &BoundResources, again: bool, words: &[String]) -> Result<Child, RunOutcome> {
+    driver_command(m, grant, again, words)?.spawn().map_err(|e| {
+        say!("warden: spawn {} failed {:?}", m.name, e);
+        RunOutcome::HardFail
+    })
+}
+
+// The CM4 owner also needs a private response pipe and, for the read
+// test, a parent-held input. Keep all authority and stdio defaults here.
+fn driver_command(m: &Manifest, grant: &BoundResources, again: bool, words: &[String]) -> Result<Command, RunOutcome> {
     let desc = match grant.to_descriptor() {
         Ok(d) => d,
         Err(e) => {
@@ -1382,10 +1394,7 @@ fn spawn_driver(m: &Manifest, grant: &BoundResources, again: bool, words: &[Stri
         .stdout(Stdio::Piped)
         .stderr(Stdio::File(nerr));
 
-    cmd.spawn().map_err(|e| {
-        say!("warden: spawn {} failed {:?}", m.name, e);
-        RunOutcome::HardFail
-    })
+    Ok(cmd)
 }
 
 /// One run attempt: start the driver and watch it declare itself. A `persistent`

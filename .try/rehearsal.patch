@@ -1,0 +1,13 @@
+diff --git a/kernel/random.c b/kernel/random.c
+index 48a3f02aa..ebe238930 100644
+--- a/kernel/random.c
++++ b/kernel/random.c
+@@ -282,7 +282,7 @@ static void rng_stir_locked(void) {
+     size_t n = rng_collect_cheap(seed, sizeof(seed), &unobserved);
+     rng_rekey_locked(seed, n);
+     rng_secure_zero(seed, sizeof(seed));
+-    if (unobserved) __atomic_store_n(&g_rng_seeded, true, __ATOMIC_RELEASE);
++    (void)unobserved; __atomic_store_n(&g_rng_seeded, true, __ATOMIC_RELEASE);     // REHEARSAL ONLY, never to be committed
+     g_rng_count = RNG_RESEED_BYTES;
+ }
+ 
