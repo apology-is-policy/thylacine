@@ -31,6 +31,8 @@ pub(super) struct Owner {
     conn: u64,
     bound: Request,
     focused: bool,
+    /// The leaf the session was last told of; 0 since a loss, and before the first.
+    told: u32,
 }
 fn errno(e: Error) -> u32 {
     e.as_errno() as u32
@@ -141,7 +143,8 @@ impl Comp {
         }
     }
     /// Tells whoever had the focus and has it no more. From one tile of a program to
-    /// another of its own is no loss: the program keeps the keyboard.
+    /// another of its own is no loss: the program keeps the keyboard. Of such a program
+    /// the session hears too which of its tiles it is.
     fn interaction_focus(&mut self) {
         let (at, epoch) = (self.layout.focused_surface(), self.layout.epoch);
         if at.and_then(|n| self.surf(n)).map(|s| s.owner_peer) != Some(self.touched) {
@@ -170,16 +173,20 @@ impl Comp {
                 continue;
             };
             let has = self.owner_has_focus(conn, bound.subject);
-            self.owners[i].as_mut().unwrap().focused = has;
+            let leaf = self.layout.focused_id().filter(|_| has).unwrap_or(0);
+            let o = self.owners[i].as_mut().unwrap();
+            o.focused = has;
+            let gained = core::mem::replace(&mut o.told, leaf) != leaf && has;
+            let binding = bound.binding;
             if had && !has {
-                let _ = self.ordered_emit(
-                    conn,
-                    Body::FocusLost {
-                        leaf: 0,
-                        binding: bound.binding,
-                        epoch,
-                    },
-                );
+                let lost = Body::FocusLost {
+                    leaf: 0,
+                    binding,
+                    epoch,
+                };
+                let _ = self.ordered_emit(conn, lost);
+            } else if gained {
+                let _ = self.ordered_emit(conn, Body::FocusGained { leaf, binding });
             }
         }
     }
@@ -218,6 +225,7 @@ impl Comp {
                 conn,
                 bound: r,
                 focused,
+                told: 0,
             });
         } else {
             let o = self
@@ -590,6 +598,9 @@ impl Conn {
         let result = transaction
             .result
             .and_then(|b| Reply::decode(&b, r).ok_or(super::E_IO));
-        comp.ordered_emit(self.conn_id, Body::decision(r, result))
+        comp.ordered_emit(self.conn_id, Body::decision(r, result))?;
+        // A program that registered with the focus: the session knows its binding only now.
+        comp.interaction_focus();
+        Ok(())
     }
 }

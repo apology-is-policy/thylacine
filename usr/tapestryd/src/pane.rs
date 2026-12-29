@@ -3905,6 +3905,11 @@ impl Layout {
         self.leaf_surface(self.focused)
     }
 
+    /// The focused leaf's public id.
+    pub fn focused_id(&self) -> Option<u32> {
+        self.id_of(self.focused)
+    }
+
     /// The layout text (the `layout` file read): one pane per line,
     /// depth-indented; `*` marks the focused leaf.
     pub fn render_text(&self) -> String {

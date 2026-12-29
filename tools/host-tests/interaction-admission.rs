@@ -187,6 +187,10 @@ impl Layout {
     fn focused_surface(&self) -> Option<usize> {
         self.focused
     }
+    /// Surface n stands in leaf 10 + n.
+    fn focused_id(&self) -> Option<u32> {
+        self.focused.map(|n| 10 + n as u32)
+    }
 }
 #[derive(Clone, Copy)]
 struct Surface {
@@ -620,6 +624,7 @@ fn an_owner_ends_with_its_last_tile_and_with_its_session() {
     c.others[0] = None;
     (c.layout.tiles, c.layout.focused) = (vec![2, 3], Some(2));
     c.interaction_sweep();
+    assert_eq!(heard(&mut c), Some(Body::FocusGained { leaf: 12, binding: r.binding }));
     assert_eq!(c.ordered_pop(3), Ok(None), "it has another tile, and the focus there");
     // The slot of its other surface now holds another process's.
     c.others[1] = c.others[2];
@@ -646,6 +651,7 @@ fn a_focus_that_the_layout_moves_itself_and_gives_back_is_told() {
     c.refocus(1);
     c.interaction_sweep();
     assert_eq!(heard(&mut c), Some(Body::FocusLost { leaf: 0, binding: r.binding, epoch }));
+    assert_eq!(heard(&mut c), Some(Body::FocusGained { leaf: 11, binding: r.binding }));
     c.interaction_touched(1);
     assert_eq!(check(&mut c, r), true, "it has the focus again");
 }
@@ -658,7 +664,9 @@ fn an_owner_loses_the_focus_when_the_last_of_its_tiles_does() {
     c.interaction_request(3, r).unwrap();
     focus(&mut c, Some(2));
     focus(&mut c, Some(2));
-    assert_eq!(c.ordered_pop(3), Ok(None), "from one of its tiles to another");
+    let gained = |leaf| Some(Body::FocusGained { leaf, binding: r.binding });
+    assert_eq!(heard(&mut c), gained(12));
+    assert_eq!(c.ordered_pop(3), Ok(None), "from one of its tiles to another is no loss");
     let lost = |epoch| Body::FocusLost { leaf: 0, binding: r.binding, epoch };
     focus(&mut c, Some(3));
     let away = c.layout.epoch;
@@ -667,6 +675,7 @@ fn an_owner_loses_the_focus_when_the_last_of_its_tiles_does() {
     assert_eq!(c.ordered_pop(3), Ok(None), "once");
     // Its tile closes under it: the surface is gone before the focus is looked at.
     focus(&mut c, Some(1));
+    assert_eq!(heard(&mut c), gained(11));
     c.others[0] = None;
     focus(&mut c, Some(0));
     let epoch = c.layout.epoch;
@@ -682,6 +691,38 @@ fn an_owner_loses_the_focus_when_the_last_of_its_tiles_does() {
     let away = c.layout.epoch;
     focus(&mut c, Some(2));
     assert_eq!(heard(&mut c), Some(lost(away)), "its focus was away in between");
+}
+/// As the session does it: by the stream it hears the answer from.
+#[test]
+fn the_session_hears_which_tile_of_a_program_has_the_focus() {
+    use interaction_events::Body;
+    let (mut c, r) = owners();
+    c.ordered_install(3).unwrap();
+    c.ordered_pop(3).unwrap();
+    let mut conn = Conn { conn_id: 3, fids: [Some(Fid { interaction: None })] };
+    conn.ordered_control(&mut c, 0, &r.encode()).unwrap();
+    let decided = |b: Option<Body>| matches!(b, Some(Body::Decision { result: Ok(_), .. }));
+    let gained = |leaf| Some(Body::FocusGained { leaf, binding: r.binding });
+    assert_eq!(decided(heard(&mut c)), true, "the binding first");
+    assert_eq!(heard(&mut c), gained(11), "it registered with the focus");
+    conn.ordered_control(&mut c, 0, &Request { op: Op::Check, request: 2, ..r }.encode()).unwrap();
+    assert_eq!(decided(heard(&mut c)), true);
+    assert_eq!(heard(&mut c), None, "told once");
+    // A second program registers without it, and gets it.
+    let other = Request { request: 3, ..by_owner(2, 50) };
+    conn.ordered_control(&mut c, 0, &other.encode()).unwrap();
+    assert_eq!(decided(heard(&mut c)), true);
+    assert_eq!(heard(&mut c), None, "it has not the focus");
+    focus(&mut c, Some(3));
+    let epoch = c.layout.epoch;
+    assert_eq!(heard(&mut c), Some(Body::FocusLost { leaf: 0, binding: r.binding, epoch }));
+    assert_eq!(heard(&mut c), Some(Body::FocusGained { leaf: 13, binding: other.binding }));
+    // The same tile again is a gain again. It may stand before the other one's loss.
+    focus(&mut c, Some(1));
+    let epoch = c.layout.epoch;
+    assert_eq!(heard(&mut c), gained(11));
+    assert_eq!(heard(&mut c), Some(Body::FocusLost { leaf: 0, binding: other.binding, epoch }));
+    assert_eq!(heard(&mut c), None);
 }
 #[test]
 fn an_owner_does_not_outlive_the_seat_or_its_stream() {

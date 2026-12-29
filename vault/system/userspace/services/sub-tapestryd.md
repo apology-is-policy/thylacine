@@ -278,7 +278,11 @@ owner only when it leaves the last of its tiles. It is the FIRST thing `reconcil
 before a pass can end early for want of a screen, and it runs before every request is
 decided. `focus_sync` at the tail of reconcile is for the clients' own focus events and
 has no part in it: it compares with a remembered surface that `retire` clears, so a tile
-that closed onto an empty pane used to leave no notice. A seat change, a failed journal
+that closed onto an empty pane used to leave no notice. Of an owner the session hears
+FocusGained too, with the leaf (`Owner.told` is the last it heard of), so that the bar
+can show the program's mode: when the focus comes, when it goes to another of the
+program's tiles, and behind the Decision of a BindOwner that was made with it, for
+which `ordered_control` looks at the focus once more. A seat change, a failed journal
 or the end of the stream drops every owner, for its registration is also its published
 context.
 The number (bit 63 set) says the kind before any table is looked at.

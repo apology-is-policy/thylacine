@@ -30,6 +30,11 @@ pub enum Body {
         op: Op,
         result: Result<Reply, u32>,
     },
+    /// Of a program with tiles of its own: the one that has the focus now.
+    FocusGained {
+        leaf: u32,
+        binding: u64,
+    },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Record {
@@ -72,6 +77,7 @@ impl Record {
                     Err(e) => [op as u64, e as u64, 0, 0, 0],
                 },
             ),
+            Body::FocusGained { leaf, binding } => (7, 0, leaf, binding, [0; 5]),
         };
         let mut b = [0; RECORD_BYTES];
         b[..4].copy_from_slice(b"HIO1");
@@ -111,7 +117,8 @@ impl Record {
         ];
         let route = leaf != 0 && binding != 0 && binding & OWNER == 0;
         // A program with a tile of its own: no leaf, and nothing of a terminal's.
-        let owner = leaf == 0 && binding & OWNER != 0 && binding != OWNER;
+        let program = binding & OWNER != 0 && binding != OWNER;
+        let owner = leaf == 0 && program;
         let body = match b[6] {
             1 if request == 0 && leaf == 0 && binding == 0 && w[0] != 0 && w[1..] == [0; 4] => {
                 Body::Ready(w[0])
@@ -172,6 +179,10 @@ impl Record {
                     result,
                 }
             }
+            // Which of its tiles: the one record of such a program that names a leaf.
+            7 if request == 0 && leaf != 0 && program && w == [0; 5] => {
+                Body::FocusGained { leaf, binding }
+            }
             _ => return None,
         };
         Some(Self { sequence, body })
@@ -186,6 +197,7 @@ impl Body {
             | Self::Terminal { leaf, binding, .. }
             | Self::Retired { leaf, binding }
             | Self::Decision { leaf, binding, .. } => (leaf, binding),
+            Self::FocusGained { binding, .. } => (0, binding),
         }
     }
     pub fn decision(r: Request, result: Result<Reply, u32>) -> Self {
@@ -205,12 +217,13 @@ pub const BINDINGS: usize = 33;
 const STATES: usize = 3;
 /// All that can be unread. One request is out at a time, so one decision at most stands in
 /// the journal, with a run of records before it and one after. In a run there are of a
-/// terminal a focus loss and its states, of a program a focus loss, and one Reset.
-pub const CAPACITY: usize = 2 * (BINDINGS * (1 + STATES + 1) + 1) + 2;
+/// terminal a focus loss and its states, of a program a loss and a gain, and one Reset.
+pub const CAPACITY: usize = 2 * (BINDINGS * (1 + STATES + 2) + 1) + 2;
 
 /// What the compositor has to say and nobody has read yet. A program can change the
 /// foreground job or the focus faster than the session reads, so records are merged where a
-/// reader ends the same: the first loss of the focus, the last foreground job, the end.
+/// reader ends the same: the first loss of the focus and the last gain, the last
+/// foreground job, the end.
 /// Never across a decision, which was made between what stands before and after it.
 /// Should it fill all the same, the whole history is poisoned and none of it hidden.
 pub struct Journal {
@@ -279,10 +292,19 @@ impl Journal {
         match body {
             Body::Ready(_) | Body::Decision { .. } => true,
             // Whatever it cancels is begun by a decision, and none stands in between.
-            Body::Reset | Body::FocusLost { .. } => !self
-                .entries
-                .range(run..)
-                .any(|b| its(b) && core::mem::discriminant(b) == core::mem::discriminant(&body)),
+            Body::Reset | Body::FocusLost { .. } => {
+                // What was gained before a loss is not there any more.
+                let gained = |b: &Body| its(b) && matches!(b, Body::FocusGained { .. });
+                self.remove(run, gained);
+                !self
+                    .entries
+                    .range(run..)
+                    .any(|b| its(b) && core::mem::discriminant(b) == core::mem::discriminant(&body))
+            }
+            Body::FocusGained { .. } => {
+                self.remove(run, |b| its(b) && matches!(b, Body::FocusGained { .. }));
+                true
+            }
             Body::Terminal { foreground, .. } => {
                 // A foreground job's number is never used again: the new one ends whatever
                 // stood under it. Under the SAME number a nomination that came and went has
@@ -382,7 +404,7 @@ impl Receiver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec::Vec;
+    use alloc::{vec, vec::Vec};
     fn lost(epoch: u64) -> Body {
         Body::FocusLost {
             leaf: 2,
@@ -453,6 +475,10 @@ mod tests {
                 binding: 3,
             },
             Body::Reset,
+            Body::FocusGained {
+                leaf: 2,
+                binding: OWNER | 3,
+            },
             Body::Decision {
                 leaf: 2,
                 binding: 3,
@@ -514,6 +540,15 @@ mod tests {
             epoch: 4
         }));
         assert!(taken(Body::Retired { leaf: 0, binding }));
+        assert_eq!(
+            taken(Body::FocusGained { leaf: 2, binding }),
+            true,
+            "it names a tile"
+        );
+        for (leaf, binding) in [(0, binding), (2, 3), (2, OWNER), (2, 0)] {
+            let gained = Body::FocusGained { leaf, binding };
+            assert_eq!(taken(gained), false, "{gained:?}");
+        }
         assert!(!taken(Body::Terminal {
             leaf: 0,
             binding,
@@ -644,6 +679,52 @@ mod tests {
         );
     }
     #[test]
+    fn of_a_program_s_focus_the_first_loss_and_the_last_gain_stay() {
+        let gain = |leaf, n| Body::FocusGained {
+            leaf,
+            binding: OWNER | n,
+        };
+        let loss = |epoch, n| Body::FocusLost {
+            leaf: 0,
+            binding: OWNER | n,
+            epoch,
+        };
+        for (told, stays) in [
+            (vec![gain(2, 1), gain(3, 1)], vec![gain(3, 1)]),
+            (vec![gain(2, 1), loss(5, 1)], vec![loss(5, 1)]),
+            (
+                vec![loss(5, 1), gain(2, 1), loss(6, 1), gain(3, 1)],
+                vec![loss(5, 1), gain(3, 1)],
+            ),
+            (vec![loss(5, 1), gain(2, 1), loss(6, 1)], vec![loss(5, 1)]),
+            // Another program's, and a terminal's that has the leaf's number.
+            (
+                vec![gain(2, 1), loss(5, 2), of(1, 6)],
+                vec![gain(2, 1), loss(5, 2), of(1, 6)],
+            ),
+            (vec![gain(2, 1), gain(2, 2)], vec![gain(2, 1), gain(2, 2)]),
+            (
+                vec![
+                    gain(2, 1),
+                    Body::Retired {
+                        leaf: 0,
+                        binding: OWNER | 1,
+                    },
+                ],
+                vec![Body::Retired {
+                    leaf: 0,
+                    binding: OWNER | 1,
+                }],
+            ),
+            (
+                vec![gain(2, 1), decided(1), loss(5, 1), gain(2, 1)],
+                vec![gain(2, 1), decided(1), loss(5, 1), gain(2, 1)],
+            ),
+        ] {
+            assert_eq!(unread(&told), stays, "{told:?}");
+        }
+    }
+    #[test]
     fn nothing_merges_across_a_decision() {
         let told = [
             of(3, 5),
@@ -675,7 +756,11 @@ mod tests {
         for run in 0..2 {
             for epoch in 1..100_000 {
                 let binding = 3 + some(BINDINGS as u64);
-                let body = match some(4) {
+                let body = match some(5) {
+                    3 => Body::FocusGained {
+                        leaf: 1 + some(BINDINGS as u64) as u32,
+                        binding: binding | OWNER,
+                    },
                     0 => of(binding, epoch),
                     1 => state(binding, epoch / 1000 + 1, some(5)),
                     2 => Body::Reset,

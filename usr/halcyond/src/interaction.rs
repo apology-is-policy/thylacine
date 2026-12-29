@@ -306,6 +306,8 @@ impl Interaction {
             Body::FocusLost { leaf, binding, .. }
             | Body::Terminal { leaf, binding, .. }
             | Body::Retired { leaf, binding } => (leaf, binding),
+            // The leaf it names is where the focus is; the registration has none.
+            Body::FocusGained { binding, .. } => (0, binding),
             Body::Reset => {
                 let normal = self.normal;
                 let done = self.seat(None);
@@ -326,7 +328,14 @@ impl Interaction {
             return Ok(None);
         };
         Ok(match body {
-            Body::FocusLost { epoch, .. } => self.focus_lost(route, epoch),
+            Body::FocusGained { leaf, .. } => {
+                self.controllers.own_focus(binding, Some(leaf));
+                None
+            }
+            Body::FocusLost { epoch, .. } => {
+                self.controllers.own_focus(binding, None);
+                self.focus_lost(route, epoch)
+            }
             Body::Terminal {
                 foreground,
                 subject,
@@ -800,6 +809,26 @@ mod tests {
         assert!(i.registered(peer(), s), "the registration stays");
     }
     #[test]
+    fn a_program_s_mode_comes_and_goes_with_the_focus_in_its_own_tile() {
+        use libhalcyon::interaction_events::Body;
+        let mut i = owner();
+        let gained = |leaf, binding| Body::FocusGained { leaf, binding };
+        let (bound, s) = register_own(&mut i);
+        i.report(peer(), s, 1, Mode::Insert, true, "").unwrap();
+        assert_eq!(i.modes().of_own(9), None, "it has not the focus");
+        i.observe(gained(9, bound.binding + 1)).unwrap();
+        assert_eq!(i.modes().of_own(9), None, "nobody registered that");
+        i.observe(gained(9, bound.binding)).unwrap();
+        assert_eq!(i.modes().of_own(9), Some((Mode::Insert, true)));
+        i.observe(gained(8, bound.binding)).unwrap();
+        assert_eq!((i.modes().of_own(9), i.modes().of_own(8)), (None, Some((Mode::Insert, true))));
+        i.observe(Body::FocusLost { leaf: 0, binding: bound.binding, epoch: 11 }).unwrap();
+        assert_eq!(i.modes().of_own(8), None);
+        i.observe(gained(8, bound.binding)).unwrap();
+        i.observe(Body::Reset).unwrap();
+        assert_eq!(i.modes().of_own(8), None, "after a trusted screen");
+    }
+    #[test]
     fn an_owner_s_end_takes_its_own_registration_and_no_later_one() {
         use libhalcyon::interaction_events::Body;
         let mut i = owner();
@@ -858,6 +887,7 @@ mod tests {
                 let mut i = owner();
                 let t = register(&mut i);
                 let (bound, o) = register_own(&mut i);
+                i.report(peer(), o, 1, Mode::Insert, false, "").unwrap();
                 copy(&mut i, t, b"text");
                 // One transfer at a time each: with a copy open, the other one reads.
                 let (s, reader) = if waits % 2 == 0 { (t, o) } else { (o, t) };
@@ -896,7 +926,8 @@ mod tests {
                 }
                 epoch += 1;
                 job += some(3) / 2;
-                let body = match some(20) {
+                let body = match some(24) {
+                    20..=23 => Body::FocusGained { leaf: 5 + some(2) as u32, binding: own },
                     0..=5 => Body::FocusLost { leaf: 2, binding: 4, epoch },
                     6..=11 => Body::FocusLost { leaf: 0, binding: own, epoch },
                     12..=16 => Body::Terminal { leaf: 2, binding: 4, foreground: job, subject: some(2) * 17 },
@@ -915,7 +946,7 @@ mod tests {
                 of_merged.extend(hear(&mut merged, &mut merged_hosts, q, r.body));
             }
             let rest = |i: &mut Interaction| {
-                (scopes.map(|s| i.registered(peer(), s)), i.busy(), i.write(peer(), s, staged, 0, b"half", 0))
+                (scopes.map(|s| i.registered(peer(), s)), i.busy(), i.modes(), i.write(peer(), s, staged, 0, b"half", 0))
             };
             assert_eq!(alloc::format!("{of_merged:?}"), alloc::format!("{of_told:?}"), "round {round}");
             assert_eq!(rest(&mut merged), rest(&mut told), "round {round}");

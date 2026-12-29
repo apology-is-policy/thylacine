@@ -227,9 +227,41 @@ fn flap() -> Result<()> {
     Ok(())
 }
 
+/// The bar shows what this program says of itself while a tile of its own has the focus:
+/// each time a line of the scenario's table, which names what the bar shows by then.
+fn modes() -> Result<()> {
+    let ring = EventRing::connect().map_err(|_| "compositor")?;
+    let terminal = focused(&ring)?;
+    let (_first, at_first) = tile(&ring)?;
+    let (_second, at_second) = tile(&ring)?;
+    focus(&ring, at_first)?;
+    let mut own = again()?;
+    let mut says = |own: &mut Client, sequence, mode, readonly| -> Result<()> {
+        own.call(Request::Mode {
+            scope: own.scope,
+            sequence,
+            mode,
+            readonly,
+            label: "own",
+        })?;
+        sleep(Duration::from_millis(900)).map_err(|_| "a pause")
+    };
+    says(&mut own, 1, Mode::Insert, false)?;
+    focus(&ring, terminal)?;
+    // Said behind the terminal's back, and shown when the focus is there again.
+    says(&mut own, 2, Mode::Visual, true)?;
+    focus(&ring, at_second)?;
+    sleep(Duration::from_millis(900)).map_err(|_| "a pause")?;
+    focus(&ring, at_first)?;
+    says(&mut own, 3, Mode::Normal, false)?;
+    own.call(Request::Unbind { scope: own.scope })?;
+    sleep(Duration::from_millis(900)).map_err(|_| "a pause")
+}
+
 pub fn test(mode: &str) -> Result<()> {
     match mode {
         "own" => {}
+        "own-modes" => return modes(),
         "own-storm" => return storm(),
         "own-flap" => return flap(),
         "own-child" => return child(),

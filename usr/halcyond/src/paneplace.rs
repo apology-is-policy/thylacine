@@ -1233,12 +1233,15 @@ impl PanePlaceServer {
         let _ = self.owner.wake();
         Ok(())
     }
-    /// The mode that the program in the foreground of pane `leaf` reports, and whether its
-    /// text is read only; None while none is registered there or it has not said.
+    /// The mode that the program in the foreground of pane `leaf` reports, or the program
+    /// whose own tile it is, and whether its text is read only; None while none is
+    /// registered there or it has not said.
     pub fn reported(&self, leaf: u32) -> Option<(libhalcyon::interaction_wire::Mode, bool)> {
         let m = self.owner.state().ok()?.mail.lock();
-        let incarnation = m.routes.leaf(leaf)?.incarnation;
-        m.modes.of(halcyond::controllers::RouteKey { leaf, incarnation })
+        match m.routes.leaf(leaf).map(|r| r.incarnation) {
+            Some(incarnation) => m.modes.of(halcyond::controllers::RouteKey { leaf, incarnation }),
+            None => m.modes.of_own(leaf),
+        }
     }
     pub fn runnable(&self) -> bool {
         self.owner

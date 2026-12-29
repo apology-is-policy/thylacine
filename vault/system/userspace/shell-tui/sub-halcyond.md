@@ -411,7 +411,11 @@ it puts `Controllers::modes` into the shared mailbox and notifies the session
 when the table is another than before. `PanePlaceServer::reported(leaf)` reads it
 by the pane's present incarnation. The words "read only" stand left of the chip,
 whose width does not change; the painters drop them where they have no room. A
-program with a tile of its own has no pane in the table, so its report is not shown.
+program with tiles of its own has no pane in the table. The compositor says which leaf
+has the focus and whose it is (FocusGained); `Controllers::own_focus` keeps that one
+pair and `modes` adds the report of the program it names (`Modes::of_own`).
+`reported(leaf)` asks there for a leaf that no route of the session's has, so the chip
+follows the layout as well as the notice, whichever comes first.
 No application identity/title or alternate-screen guess produces INS/CMD.
 The report's label is kept and not shown: a pane's program is named beside it
 already. Menus preserve the transcript base mode. The existing

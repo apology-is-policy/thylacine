@@ -62,12 +62,22 @@ impl ModeReport {
     }
 }
 /// What the programs in the terminals say of themselves, by pane, for a reader that knows
-/// which pane has the focus. No authority and no label.
+/// which pane has the focus; and the program with tiles of its own that has it, by its leaf.
+/// No authority and no label.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Modes([Option<(RouteKey, Mode, bool)>; MAX_CONTROLLERS as usize]);
+pub struct Modes {
+    panes: [Option<(RouteKey, Mode, bool)>; MAX_CONTROLLERS as usize],
+    own: Option<(u32, Mode, bool)>,
+}
 impl Modes {
+    /// In a leaf that is none of the session's terminals.
+    pub fn of_own(&self, leaf: u32) -> Option<(Mode, bool)> {
+        self.own
+            .filter(|own| own.0 == leaf)
+            .map(|(_, mode, readonly)| (mode, readonly))
+    }
     pub fn of(&self, pane: RouteKey) -> Option<(Mode, bool)> {
-        self.0
+        self.panes
             .iter()
             .flatten()
             .find(|(route, ..)| *route == pane)
@@ -89,6 +99,8 @@ pub struct Controllers {
     next: u64,
     last_publish: u64,
     entries: [Option<Entry>; MAX_CONTROLLERS as usize],
+    /// The leaf with the focus and the binding of the program whose own tile it is.
+    own_focus: Option<(u32, u64)>,
 }
 const _: () = assert!(core::mem::size_of::<Controllers>() <= 16 * 1024);
 
@@ -104,6 +116,7 @@ impl Controllers {
             next: 1,
             last_publish: 0,
             entries: [None; MAX_CONTROLLERS as usize],
+            own_focus: None,
         })
     }
     fn peer_valid(&self, p: Peer) -> bool {
@@ -309,13 +322,23 @@ impl Controllers {
             .find(|e| e.pending.is_none() && e.terminal.route == focused)
             .and_then(|e| e.report)
     }
-    /// Every pane's report. A program with a tile of its own has no pane here.
+    /// A program with tiles of its own has the focus in `leaf`, or has lost it.
+    pub fn own_focus(&mut self, binding: u64, leaf: Option<u32>) {
+        if leaf.is_some() || self.own_focus.is_some_and(|(_, had)| had == binding) {
+            self.own_focus = leaf.map(|leaf| (leaf, binding));
+        }
+    }
+    /// Every pane's report, and that of the program whose own tile has the focus.
     pub fn modes(&self) -> Modes {
         let mut out = Modes::default();
         let panes = self.entries.iter().flatten().map(|e| e.terminal.route);
-        for (slot, route) in out.0.iter_mut().zip(panes.filter(|r| r.leaf != 0)) {
+        for (slot, route) in out.panes.iter_mut().zip(panes.filter(|r| r.leaf != 0)) {
             *slot = self.mode(route).map(|r| (route, r.mode, r.readonly));
         }
+        out.own = self.own_focus.and_then(|(leaf, binding)| {
+            let r = self.mode(RouteKey::own(binding))?;
+            Some((leaf, r.mode, r.readonly))
+        });
         out
     }
     /// Only for the owner's trusted ordered notifications; never a wire query.
@@ -757,6 +780,43 @@ mod tests {
         assert_eq!(gone, [s]);
         let (again, _) = bind_own(&mut c, peer(), 5);
         assert!(again.binding > q.binding, "a number is used once");
+    }
+    #[test]
+    fn a_program_s_mode_is_at_its_own_tile_while_that_has_the_focus() {
+        let mut c = table();
+        let (r, s) = bind_own(&mut c, peer(), 1);
+        let second = Peer {
+            connection: 8,
+            stripes: 18,
+            ..peer()
+        };
+        let (r2, s2) = bind_own(&mut c, second, 2);
+        c.own_focus(r.binding, Some(4));
+        assert_eq!(c.modes().of_own(4), None, "it has not said");
+        c.report(peer(), s, 1, Mode::Visual, true, "").unwrap();
+        c.report(second, s2, 1, Mode::Insert, false, "").unwrap();
+        assert_eq!(c.modes().of_own(4), Some((Mode::Visual, true)));
+        assert_eq!(c.modes().of_own(5), None, "another leaf");
+        assert_eq!(
+            c.modes().of(RouteKey::own(r.binding)),
+            None,
+            "it has no pane"
+        );
+        // The next one's gain can come before the loss of the one before.
+        c.own_focus(r2.binding, Some(5));
+        c.own_focus(r.binding, None);
+        assert_eq!(c.modes().of_own(5), Some((Mode::Insert, false)));
+        assert_eq!(c.modes().of_own(4), None);
+        c.own_focus(r2.binding, None);
+        assert_eq!(c.modes(), Modes::default());
+        c.own_focus(r.binding, Some(6));
+        assert_eq!(
+            c.modes().of_own(6),
+            Some((Mode::Visual, true)),
+            "said once, kept"
+        );
+        c.route_gone(RouteKey::own(r.binding), |_| {});
+        assert_eq!(c.modes(), Modes::default());
     }
     #[test]
     fn an_owner_s_registration_asks_what_a_terminal_s_does() {

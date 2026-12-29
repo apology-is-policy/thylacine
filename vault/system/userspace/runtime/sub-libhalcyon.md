@@ -85,7 +85,8 @@ same messages, so the session compositor's rebuild after a compositor restart
 a journal and contiguous-sequence receiver. Sequence gaps, malformed records or
 journal overflow poison the history. Initial normal seat generation zero is valid; it
 is not absence of seat membership. `Journal::push` merges what is unread (the first
-FocusLost, the last foreground epoch, the end), never across a Decision, and
+FocusLost and the last FocusGained behind it, the last foreground epoch, the end),
+never across a Decision, and
 `CAPACITY` is derived from what that can leave, so no program can fill it; the room is
 reserved whole in `Journal::new`. `pop` gives the numbers. That a reader ends the same
 is shown by `a_merged_journal_tells_a_reader_no_less` in halcyond's interaction owner,
@@ -129,7 +130,9 @@ BindOwner = 5 is for a program with a tile of its own. Its binding is
 leaf, host PID or foreground; decode takes exactly that form, for BindOwner and
 Check alone, and refuses a terminal's number for BindOwner. On the ordered stream
 such a binding has FocusLost, Retired and Decision records with leaf 0, never a
-Terminal one, and a Decision's foreground is 0.
+Terminal one, and a Decision's foreground is 0. FocusGained (kind 7) is its alone and
+names the leaf that has the focus; `route` counts it to the binding with leaf 0, so a
+loss or the end takes it out of what is unread.
 
 
 ## Shared capacity
