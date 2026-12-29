@@ -4,7 +4,8 @@
 CARD is a new file: a partition table, a first partition for the firmware (empty, or the bytes of --boot), and two of ours. In
 those it writes the sectors that the program reads, each with bytes of its own, and leaves holes everywhere else: a wrong
 sector has the wrong bytes, whether it was written or not. WRITTEN is a new file with the one line that the RAM image takes
-as /board-read.card. Both are made or none. This never opens a device: who puts the image on a card names the card.
+as /board-read.card. Both are made or none, in
+directories that nobody else writes to. This never opens a device: who puts the image on a card names the card.
 """
 import argparse
 import os
@@ -13,6 +14,7 @@ import re
 import stat
 import struct
 import sys
+from typing import BinaryIO
 
 SECTOR, MIB, ALL = 512, 1 << 20, (1 << 64) - 1
 LEAST = 8192
@@ -88,31 +90,33 @@ def make(card: pathlib.Path, written: pathlib.Path, salt: int, mib: int, boot: p
     first = firmware(boot, first_mib * MIB) if boot else b""
     mine = []
     try:
-        # A name that is there already, or both names for one file, end here.
-        for path in (card, written):
-            path.open("xb").close()
-            mine.append(path)
-        fill(card, salt, mib, first, extents)
-        written.write_text(line)
+        # A name that is there already, or both names for one file, end here. No name is opened a second time.
+        with card.open("xb") as f:
+            mine.append((card, os.fstat(f.fileno())))
+            with written.open("xb") as g:
+                mine.append((written, os.fstat(g.fileno())))
+                fill(f, salt, mib, first, extents)
+                g.write(line.encode("ascii"))
     except BaseException:
-        for path in mine:
-            path.unlink()
+        for path, made in mine:
+            # A file that somebody put in its place meanwhile is theirs.
+            if os.path.lexists(path) and os.path.samestat(os.lstat(path), made):
+                path.unlink()
         raise
     return line
 
 
-def fill(card: pathlib.Path, salt: int, mib: int, boot: bytes, extents: list[tuple[int, int, int]]) -> None:
-    with card.open("r+b") as f:
-        f.truncate(mib * MIB)
-        f.write(table(extents))
-        f.seek(extents[0][1] * SECTOR)
-        f.write(boot)
-        for part, (_, first, count) in zip((2, 3), extents[1:]):
-            for number in sectors(salt, part, count):
-                f.seek((first + number) * SECTOR)
-                f.write(sector(salt, part, number))
-        f.flush()
-        os.fsync(f.fileno())
+def fill(f: BinaryIO, salt: int, mib: int, boot: bytes, extents: list[tuple[int, int, int]]) -> None:
+    f.truncate(mib * MIB)
+    f.write(table(extents))
+    f.seek(extents[0][1] * SECTOR)
+    f.write(boot)
+    for part, (_, first, count) in zip((2, 3), extents[1:]):
+        for number in sectors(salt, part, count):
+            f.seek((first + number) * SECTOR)
+            f.write(sector(salt, part, number))
+    f.flush()
+    os.fsync(f.fileno())
 
 
 def main() -> int:
