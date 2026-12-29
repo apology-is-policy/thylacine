@@ -158,9 +158,10 @@ impl Receiver {
         true
     }
 
-    /// Only the physical read test uses this pipe. Return the complete
-    /// suffix after the grant in one piece. Omitting its last word would
-    /// ask cardfs for a writable pool. QEMU has a separate launch path.
+    /// Always return the complete read-only suffix after the grant.
+    /// All RAM comparisons must pass it intact. Only the separate
+    /// qemu-owner-card rehearsal explicitly selects the two writable
+    /// arguments after checking this record and the login profile.
     pub fn finish(self, expected_pa: u64) -> Option<[&'static str; 3]> {
         if self.used != SIZE || expected_pa != u64::from(CONTROLLER) || self.bytes != record_bytes()
         {
