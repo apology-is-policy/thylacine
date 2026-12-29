@@ -717,11 +717,11 @@ impl Driver for Tapestryd {
                 let pressed = ev.value != 0;
                 let was_mod = self.mods.update(ev.code, pressed);
                 let mask = self.mods.mask();
-                if !was_mod && self.comp.chord_key(ev.code, ev.value, mask) {
+                if !was_mod && self.comp.chord_key(self.mods.chord(ev.code), ev.value, mask) {
                     continue;
                 }
                 let rune = if pressed {
-                    self.mods.rune(ev.code)
+                    self.mods.press(ev.code, ev.value == 2)
                 } else {
                     0
                 };

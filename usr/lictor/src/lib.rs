@@ -13,6 +13,7 @@ mod typography;
 
 pub mod skein;
 pub mod keymap;
+pub mod layout;
 pub mod batch;
 pub mod limits;
 pub mod texture;

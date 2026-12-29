@@ -227,7 +227,7 @@ impl Seat {
             let mut m = ep::Message::default();
             m.code = event.code as u32; m.value = event.value;
             if event.value == 1 {
-                if let Some(ch) = char::from_u32(self.mods.rune(event.code)) {
+                if let Some(ch) = char::from_u32(self.mods.press(event.code, false)) {
                     if ch != '\0' { m.length = ch.encode_utf8(&mut m.data[..4]).len() as u32; }
                 }
             }
