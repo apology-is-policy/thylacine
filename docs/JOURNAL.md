@@ -23,6 +23,25 @@ needed the operator.
 
 ---
 
+## 2026-12-29 -- corona: a kernel test that could lose to its host eight times in a row
+
+One boot of 162 on the Mac ended in the suite: `proc.cpu_ns_running_thread` found no window of
+three ticks without a switch in eight tries (S29-805). None of 122 on the Pi did. The test said
+nothing of what had broken them, so the first thing written was a measuring kernel: 10,000
+windows a boot. One was broken on a quiet Mac, seven beside four niced loops, each by a stop of
+2 to 31 ms that used the slice up, never two in a row.
+
+Two causes were ruled out. A thread that wakes on this CPU every millisecond breaks nothing: a
+wake displaces only a lower band, and a planted one showed it. Nor does the slice begin used:
+`sched()` grants it whole. What is left is a CPU that the host stopped again and again, or
+interrupts that took the time. The Mac's own log has a burst of Spotlight's indexing in that
+minute, and the whole suite of that boot has more waits that needed a second look (166) than any
+other (149 to 157). That fits the first and proves nothing.
+
+So the count is gone. The test looks for a second, in which a stop counts for 20 ms at most,
+like every other wait here, and prints what broke the windows when it was two or more. The cause
+of the boot of 18:42Z stays open; the next one will say it.
+
 ## 2026-12-29 -- Leda and Astra: what people are told when both disks go away
 
 On the uConsole the system and the files of its people lie on one SD card, behind one program. When that program ends, both disks are gone until the next start. Until now a line in the log said so, and nobody reads the log.
