@@ -1,0 +1,9 @@
+kernel/9p_client.c:client_wait:client_send_progress_signal:2
+kernel/9p_client.c:client_wait:client_handoff_reader_locked:1
+kernel/9p_client.c:client_wait:client_handoff_reader_locked:2
+kernel/9p_client.c:client_wait:client_handoff_reader_locked:4
+kernel/9p_client.c:client_pump_or_park_locked:client_send_progress_signal:1
+kernel/9p_client.c:client_pump_or_park_locked:client_handoff_reader_locked:1
+kernel/9p_client.c:p9_client_reader_pump_ready:client_send_progress_signal:1
+kernel/9p_client.c:p9_client_reader_pump_ready:client_handoff_reader_locked:1
+kernel/loom_service_engine.c:engine_ready_visit:engine_changed:2
