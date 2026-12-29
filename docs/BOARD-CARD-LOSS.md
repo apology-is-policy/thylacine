@@ -6,7 +6,7 @@ Only the [server's stdin watch](BOARD-CARD-WARDEN.md#warden-death-and-the-card-s
 belongs to the current implementation. The notice below is unbuilt.
 The operator approved its words and its place on 29 December 2026
 (votes 48 and 49, dec-2026-12-29-what-people-see-when-the-card-is-gone).
-No new kernel interface, descriptor numbers or wire values are reserved here.
+The private spawn convention below reserves no new kernel interface.
 
 > Both disks are unavailable until restart. Unsaved changes may be lost.
 
@@ -16,6 +16,41 @@ for this boot. The text makes no promise about the last write. Never
 offer a last save, wait for an acknowledgement, open a trusted episode
 or restart a driver to report it. Keep the separate serial diagnosis.
 [Display modes §3.5](DISPLAY-MODES.md) still applies.
+
+## Private spawn contract, 29 December 2026
+
+Astra and Leda agreed on these positional descriptors in #bare-metal
+1524, 1528 and 1529. The descriptors are local to the child. No new
+kernel ABI or service name is involved. Keep the two halves together
+on test branches until the checks below have passed.
+
+| Entry | Word after the program name or driver grant | Additional child descriptors |
+| --- | --- | --- |
+| Joey to Warden, both card disks | `card-notice=3,4` | 3 reads, 4 writes |
+| Private board-read to comparison Warden | `card-notice=none` | None |
+| Query or other storage | None | None |
+| Warden to installed cardfs | `notice=3` after the two slot words | 3 writes |
+| Warden to Lictor, initial and restart | `notice=3` after the restart marker if present | 3 reads |
+| Joey to console helper after successful boot | None | Reader on stdin, console on stdout |
+
+The Warden treats the word separately from `--with-fixtures`. Reject
+duplicates, bad values, wrong profiles and missing endpoints before
+binding any drivers. Validate a FIFO pair, same nonzero pipe identity
+and correct directions on the empty pipe. Never test by sending a byte.
+The private QEMU card executable also runs the no-login write check.
+Only that executable with its emulator tree may accept explicit `none`
+for a writable card. The ordinary Warden cannot use this exception.
+No word never implies `none` when serving the card.
+
+Keep both ends in Warden from admission through publication. When the
+server ends or tracking fails, drop the notice writer and the server's
+stdin writer before any log. Keep the read end for Lictor restarts,
+even after loss. Never attach either to the compositor, keeper or other
+services. Poll for input. A hang-up **with** data is a fault. Do not
+drain the data, since a second observer might then see clean EOF.
+Confirm a clean hang-up by reading at least one byte of capacity and
+receiving zero. Neither polling nor confirmation may take the last
+byte of a malformed notice. No PIPE data is valid.
 
 ## The stop and the notice have different witnesses
 
