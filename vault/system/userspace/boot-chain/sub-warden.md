@@ -12,6 +12,7 @@ code:
   - usr/warden/examples/cm4-query.rs
   - usr/warden/examples/cm4-read.rs
   - usr/warden/examples/qemu-read.rs
+  - usr/warden/examples/qemu-owner-read.rs
   - tools/host-tests/warden-owner.rs
   - usr/warden/examples/qemu-card.rs
   - tools/test-warden-card.py
@@ -67,8 +68,18 @@ timing, self-review and test limits see `docs/BOARD-CARD-WARDEN.md`.
 The `qemu-read` example alone requires the empty chosen property
 `thylacine,qemu-read`. It grants no mailbox and supplies a synthetic
 100 MHz and 3.3 V to the same read-only server. Keep this example out of
-physical archives. Neither comparison accepts login disk words or the
-login fixture marker. Both need a live keeper, exact STAYING followed
+physical archives.
+
+The separate `qemu-owner-read` entry alone accepts the empty
+`thylacine,qemu-owner` marker. Give its example owner an empty
+allowance, no capabilities, no posting permissions and the same record
+writer at fd 3. The owner reads its own scenario. All other entries
+refuse either the marker or the scenario. Reuse slot resolution, EMC1
+validation, the read-only profile and every liveness check. Neither
+example can be selected as fallback on failed physical discovery.
+
+All comparison entries reject login disk words and the login fixture
+marker. They need a live keeper, exact STAYING followed
 by EOF and successful service exit. A timed wait without clock progress
 voids the run. The first program must close its service connection and
 check Warden's own exit before accepting data.

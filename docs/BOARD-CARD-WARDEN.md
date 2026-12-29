@@ -496,7 +496,7 @@ sleep with a stalled clock also fails, even after publication. Adjacent
 data events may share a tick. This does not rescue a blocked syscall.
 The reader needs its own timeout and must discard data on any failure.
 
-### Package the two read profiles
+### Package the read profiles
 
 Use a trusted checkout and a private directory on a local filesystem.
 Under a build lease, run these commands from the root with new filenames.
@@ -514,7 +514,7 @@ Keep `written` with that card. Only the line containing its salt and
 sector counts enters the archive as `/board-read.card` with mode 0444.
 Link the dedicated `board-read` as `/bin/joey`, the chosen example as
 `/bin/warden` and include `/bin/power-key` and `/bin/cardfs`. The
-emulator has no `/bin/board-owner`. Use the explicit emulated slot
+`--qemu` profile omits `/bin/board-owner`. Use the explicit emulated slot
 and monitor check above with this disposable image. The read marker
 replaces the login fixture marker and both disk words. A good run
 requires the reader's final positive verdict after closing the entire
@@ -544,6 +544,45 @@ missing time accounting for attach and size probes. `82cf48e03`
 keeps one clock history and checks the return from each operation.
 The deadlines are 60 seconds to start, 600 for the session, 60 to end.
 A call that never returns can still leave the machine without a verdict.
+
+### Rehearse the owner protocol in QEMU only
+
+`--qemu-owner` is a separate build. It requires the `qemu-owner`
+example in the board-owner package and `qemu-owner-read` in the
+Warden package. If either example is missing, stop there. Never
+substitute a physical owner or change the chosen marker to force a run.
+
+```sh
+python3 -B tools/board-read-ramfs.py --qemu-owner written owner-test.cpio
+python3 -B tools/board-read-ramfs.py --qemu-owner --check written owner-test.cpio
+```
+
+Start from the same emulated CM4 slot and disposable 4 GiB image.
+Omit the login disk words, `thylacine,qemu-card` and `thylacine,qemu-read`.
+For a positive control put the following properties in `/chosen`.
+
+```dts
+thylacine,qemu-owner;
+thylacine,owner-scenario = "good";
+```
+
+The example owner reads the scenario itself. Give it only the standard
+streams, the private record writer and the descriptor for an empty
+grant. Both examples must announce `QEMU ONLY`. Keep the actual EMC1
+profile, translated slot check, queries and server lifetime. This
+exercises the pipe protocol without a mailbox or a DMA allocation for
+the owner. The controller still belongs exclusively to cardfs.
+
+Use one fresh guest per scenario. The agreed negative cases are
+`high-after=N`, `refused-after=N`, `silent-after=N` and `stuck-after=N`.
+N counts successful observations, decimal 0 to 3600. Pick a value
+that the test reaches before the final exchange. The first fault
+must void the comparison. If a server was started it must stop. In
+the stuck case insist on a live challenge while the server is still
+active. A timeout imposed by the host or a run that ended before
+reaching the fault proves nothing. Only the good control may deliver
+a positive verdict. These are acceptance criteria for the joint guest
+run. A host test alone cannot show what crossed fd 3 in a guest.
 
 ### Losing the monotonic clock
 
@@ -631,6 +670,19 @@ watch must stop it within the next polling step. The tests exercise
 software decisions and cannot demonstrate ordering on real hardware.
 
 ## Verification and remaining work
+
+* Review 57A on 29 December used Leda's `7b882e335` with the Warden
+  and clock changes through `a65aacdca` and the separate owner entry.
+  The Linux Pi ran 43 Warden tests and caught all 60 faults. Its
+  five clock and nine EMC1 tests caught eight and eleven faults
+  respectively. The two packaging suites ran eight tests each. The
+  ordinary Warden and all five examples linked for bare ARM64. The
+  owner rehearsal checks used the Warden with a host process double
+  and synthetic owner ELF markers. The paired owner example, guest
+  scenarios and physical boot remain separate verification steps.
+  Self-review checked descriptor 3, the final capability mask, no
+  service permission for the simulated owner, child retirement on
+  challenge failure and the distinct post-exit confirmation.
 
 * 29 December, rebuilt on ARM64 Linux with Rust and Cargo 1.98.1 over
   `2377f7151` and the EOF diagnostics. The default 4096 MiB sparse

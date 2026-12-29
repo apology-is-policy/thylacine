@@ -3,7 +3,7 @@
 
 WRITTEN is the small side file made by board-read-card.py, never the disk.
 Give a new output name. --check compares the whole file to a fresh build.
-The choice is mandatory. Neither image is a boot authorization. Keep the
+The choice is mandatory. No image is a boot authorization. Keep the
 physical one offline until BOARD-STORAGE-DESIGN section 11 is satisfied.
 """
 import argparse
@@ -33,6 +33,11 @@ PROFILES = {
         ("bin/board-owner", "board-owner", (b"board-owner:", b"record=3")),
         ("bin/warden", "examples/cm4-read", (b"STAYING\n", b"board-owner", b"record=3", b"read-only")),
     ),
+    "qemu-owner": COMMON + (
+        ("bin/board-owner", "examples/qemu-owner", (b"QEMU ONLY", b"record=3", b"owner-scenario")),
+        ("bin/warden", "examples/qemu-owner-read",
+         (b"STAYING\n", b"QEMU ONLY", b"board-owner", b"record=3", b"read-only")),
+    ),
     "qemu": COMMON + (
         ("bin/warden", "examples/qemu-read", (b"STAYING\n", b"QEMU ONLY", b"emmc2-hz=100000000-100000000", b"read-only")),
     ),
@@ -59,7 +64,10 @@ def link(target, profile):
     for _, artifact, _ in PROFILES[profile]:
         if not artifact.startswith("examples/"):
             packages.extend(("-p", artifact))
-    return ram.build(target, (packages + ["--bins"], ["-p", "warden", "--example", profile + "-read"]))
+    selections = [packages + ["--bins"], ["-p", "warden", "--example", profile + "-read"]]
+    if profile == "qemu-owner":
+        selections.append(["-p", "board-owner", "--example", "qemu-owner"])
+    return ram.build(target, selections)
 
 
 def archive(release, profile, line):
@@ -67,10 +75,12 @@ def archive(release, profile, line):
     mkcpio.emit_entry(out, "bin", b"", 0o040555)
     for name, artifact, required in PROFILES[profile]:
         data = ram.executable(release / artifact)
-        simulated = profile == "qemu" and name == "bin/warden"
+        simulated = profile != "cm4" and name in ("bin/warden", "bin/board-owner")
         if any(m not in data for m in required) or (b"QEMU ONLY" in data) != simulated:
             raise ValueError(f"wrong {profile} program for {name}")
-        if name == "bin/warden" and (b"ask-only" in data or (simulated and b"board-owner" in data)):
+        if name == "bin/warden" and (
+                b"ask-only" in data or (profile == "qemu" and b"board-owner" in data)
+                or (profile != "qemu" and b"emmc2-hz=100000000-100000000" in data)):
             raise ValueError("mixed Warden profiles")
         mkcpio.emit_entry(out, name, data, 0o100555)
     mkcpio.emit_entry(out, "board-read.card", line, 0o100444)
@@ -107,7 +117,7 @@ def main():
         if not args.check:
             ram.publish_new(args.file, expected, compare, ".board-read-")
         compare(args.file, expected)
-    label = "QEMU ONLY" if args.profile == "qemu" else "CM4 offline comparison"
+    label = "QEMU ONLY" if args.profile != "cm4" else "CM4 offline comparison"
     print(f"{label}  {args.file}  {len(expected)} bytes  sha256 {hashlib.sha256(expected).hexdigest()}")
 
 

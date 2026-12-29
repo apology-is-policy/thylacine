@@ -218,7 +218,7 @@ fn ram(t: &impl Tree) -> Result<()> {
 /// card binding, even if a controller is described and would validate.
 fn provider(t: &impl Tree) -> Result<(Binding, Links)> {
     ram(t)?;
-    if t.prop(card::QEMU_READ)?.is_some() {
+    if t.prop(card::QEMU_READ)?.is_some() || card::owner_fixture(t)? {
         return Err("emulator marker in a physical image");
     }
     provider_node(t, "/soc", b"simple-bus\0")?;
@@ -269,8 +269,41 @@ pub(super) fn comparison(t: &impl Tree) -> Result<(Binding, Binding)> {
 /// not evidence of which machine booted the image.
 pub(super) fn rehearsal(t: &impl Tree) -> Result<Binding> {
     ram(t)?;
-    if t.required(card::QEMU_READ)? != b"" {
+    if t.required(card::QEMU_READ)? != b"" || card::owner_fixture(t)? {
         return Err("bad read rehearsal marker");
     }
     slot(t, &Links::read(t)?)
+}
+
+/// Only the qemu-owner-read example uses this manifest. Its owner reads
+/// the scenario itself. Even a tree with a real mailbox gets no grant
+/// for that page here. Keep the actual slot checks and record validation.
+pub(super) fn owner_rehearsal(t: &impl Tree) -> Result<(Binding, Binding)> {
+    ram(t)?;
+    if t.required(card::QEMU_OWNER)? != b"" || t.prop(card::QEMU_READ)?.is_some() {
+        return Err("bad owner rehearsal marker");
+    }
+    let manifest = r#"
+driver "board-owner" {
+    abi = 1
+    binds = ["thylacine,qemu-owner"]
+    needs {
+        mmio = "none"
+        irq = "none"
+        dma = "none"
+    }
+    serves = "none"
+    lifecycle = persistent
+    restart = never
+}
+"#;
+    let node = DeviceNode::from_compatible(
+        "owner rehearsal",
+        NodeResources {
+            compatible: vec!["thylacine,qemu-owner".into()],
+            ..NodeResources::default()
+        },
+    );
+    let owner = bind(manifest, &node)?;
+    Ok((owner, slot(t, &Links::read(t)?)?))
 }

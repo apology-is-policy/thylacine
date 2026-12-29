@@ -118,7 +118,7 @@ impl Write for File {
             match mode() {
                 "board-broken" => return Err(()),
                 "board-silent" => {}
-                "board-stuck" if r.requests == 2 => {}
+                "board-stuck" | "board-fixture-stuck" if r.requests == 2 => {}
                 "board-wrong" => stdout.push_back(b"NO\n".to_vec()),
                 "board-final" if r.requests == 2 => stdout.push_back(vec![]),
                 _ => {
@@ -219,21 +219,34 @@ pub(super) fn spawn(cmd: &Command) -> Result<Child, ()> {
             assert!(!cmd.input && cmd.inherited.is_empty());
         } else if cmd.owner {
             child.pid = OWNER;
-            assert_eq!((cmd.caps, cmd.perm), (T_CAP_HW_CREATE, 0));
-            assert_eq!(
-                grant,
-                BoundResources {
-                    compatible: "brcm,bcm2835-mbox".into(),
-                    serves: SERVES_NONE.into(),
-                    mmio: vec![(0xfe00b880, 0x40)],
-                    dma_max: 4096,
-                    ..Default::default()
-                }
-            );
-            assert_eq!(
-                (a.mmio_count, a.mmio[0].base, a.mmio[0].size, a.dma_max),
-                (1, 0xfe00b000, 4096, 4096)
-            );
+            if mode().starts_with("board-fixture") {
+                assert_eq!((cmd.caps, cmd.perm), (0, 0));
+                assert_eq!((a.mmio_count, a.dma_max), (0, 0));
+                assert_eq!(
+                    grant,
+                    BoundResources {
+                        compatible: "thylacine,qemu-owner".into(),
+                        serves: SERVES_NONE.into(),
+                        ..Default::default()
+                    }
+                );
+            } else {
+                assert_eq!((cmd.caps, cmd.perm), (T_CAP_HW_CREATE, 0));
+                assert_eq!(
+                    grant,
+                    BoundResources {
+                        compatible: "brcm,bcm2835-mbox".into(),
+                        serves: SERVES_NONE.into(),
+                        mmio: vec![(0xfe00b880, 0x40)],
+                        dma_max: 4096,
+                        ..Default::default()
+                    }
+                );
+                assert_eq!(
+                    (a.mmio_count, a.mmio[0].base, a.mmio[0].size, a.dma_max),
+                    (1, 0xfe00b000, 4096, 4096)
+                );
+            }
             assert_eq!(cmd.args.len(), 2);
             if mode().starts_with("board-ask") {
                 assert!(r.launches.is_empty());
@@ -363,7 +376,10 @@ pub(super) fn check(pid: i32) -> Result<Option<ExitStatus>, ()> {
             (KEY, "board-watch-key") => r.published && r.sleeping,
             (SERVER, "board-long") => r.now >= 4_501_000_000,
             (SERVER, "board-mid-exit") => r.requests == 2 && r.pipes[&6].len() == 1,
-            (SERVER, "board-owner-exit" | "board-watch-key" | "board-stuck") => false,
+            (
+                SERVER,
+                "board-owner-exit" | "board-watch-key" | "board-stuck" | "board-fixture-stuck",
+            ) => false,
             (SERVER, _) => r.published && r.sleeping,
             _ => false,
         };
@@ -458,6 +474,8 @@ fn start(
         diagnostic::rs_main()
     } else if case.starts_with("board-sim") {
         rehearsal::rs_main()
+    } else if case.starts_with("board-fixture") {
+        owner_fixture::rs_main()
     } else {
         reader::rs_main()
     };
@@ -793,6 +811,61 @@ fn rehearsal_requires_its_own_tree() {
     }
     for bad in [ram(), fixture()] {
         let (rc, r) = start(&bad, "board-sim", 0, 0, false);
+        assert!(rc == 1 && r.launches.is_empty());
+    }
+}
+
+#[test]
+fn rehearsal_owner_gets_only_the_protocol() {
+    let mut t = ram();
+    t.props.insert(card::QEMU_OWNER.into(), vec![]);
+    t.props.insert(
+        "/chosen/thylacine,owner-scenario".into(),
+        b"good\0".to_vec(),
+    );
+    let (rc, r) = start(&t, "board-fixture", 5, 3, false);
+    assert_eq!(rc, 0);
+    assert_eq!(r.launches, [KEY, OWNER, SERVER]);
+    assert!(r.eof && r.published && r.closed);
+    assert_eq!(r.requests, 2);
+    assert_eq!(r.stops, [OWNER, KEY]);
+    assert!(event(|l| l.messages.contains("QEMU ONLY")));
+    let (rc, r) = start(&t, "board-fixture-stuck", 16, 6, false);
+    assert_eq!(rc, 1);
+    assert_eq!(r.stop_times[0], (SERVER, 7_001_000_000));
+    assert_eq!(r.stops, [SERVER, OWNER, KEY]);
+}
+
+#[test]
+fn owner_fixture_is_a_separate_ram_entry() {
+    for name in [card::QEMU_OWNER, "/chosen/thylacine,owner-scenario"] {
+        let mut t = ram();
+        t.props.insert(name.into(), vec![]);
+        assert!(board::diagnostic(&t).is_err());
+        assert!(board::comparison(&t).is_err());
+        assert!(card::plan(&t, None).is_err());
+        let mut sim = simulation();
+        sim.props.insert(name.into(), vec![]);
+        assert!(board::rehearsal(&sim).is_err());
+        let mut installed = fixture();
+        installed.props.insert(name.into(), vec![]);
+        assert!(card::plan(&installed, Some(100_000_000)).is_err());
+    }
+    for (field, bytes) in [
+        (card::QEMU_OWNER, vec![0]),
+        (SIM_MARK, vec![]),
+        (MARK, vec![]),
+        (BOOT, WORDS.to_vec()),
+        ("/aliases/mmc0", b"/another\0".to_vec()),
+    ] {
+        let mut bad = ram();
+        bad.props.insert(card::QEMU_OWNER.into(), vec![]);
+        bad.props.insert(field.into(), bytes);
+        let (rc, r) = start(&bad, "board-fixture", 0, 0, false);
+        assert!(rc == 1 && r.launches.is_empty(), "{field}");
+    }
+    for bad in [ram(), fixture(), simulation()] {
+        let (rc, r) = start(&bad, "board-fixture", 0, 0, false);
         assert!(rc == 1 && r.launches.is_empty());
     }
 }

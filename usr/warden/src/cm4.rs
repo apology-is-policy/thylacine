@@ -1,5 +1,5 @@
 //! Private RAM programs, never selected by Warden's installed entry.
-//! BOARD-STORAGE-DESIGN §11. The two comparison entries share a read-only
+//! BOARD-STORAGE-DESIGN §11. The comparison entries share a read-only
 //! server lifetime. The diagnostic cannot start cardfs.
 
 use super::libthyla_rs;
@@ -327,8 +327,14 @@ fn confirm(
     Ok(())
 }
 
-fn compare() -> Result<()> {
-    let (provider, slot) = board::comparison(&Hardware)?;
+fn compare<const EMULATED_OWNER: bool>() -> Result<()> {
+    // The calling example fixes the choice at link time. Never fall
+    // through from failed physical discovery to a simulated provider.
+    let (provider, slot) = if EMULATED_OWNER {
+        board::owner_rehearsal(&Hardware)?
+    } else {
+        board::comparison(&Hardware)?
+    };
     let &[(base, 0x100)] = slot.grant.mmio.as_slice() else {
         return Err("bad slot grant");
     };
@@ -345,12 +351,20 @@ fn compare() -> Result<()> {
         &["record=3".into()],
     )
     .map_err(|_| "cannot prepare owner")?;
-    say!(
-        "warden: board-owner record=3 mmio={:#x}+{:#x} page=0xfe00b000 dma-max={}",
-        provider.grant.mmio[0].0,
-        provider.grant.mmio[0].1,
-        provider.grant.dma_max
-    );
+    if EMULATED_OWNER {
+        // driver_command normally gives a driver hardware creation.
+        // Explicitly replace that mask before spawn. The manifest also
+        // confers an empty allowance and no service posting permission.
+        cmd.caps(0);
+        say!("warden: board-owner record=3 no hardware, DMA or driver rights");
+    } else {
+        say!(
+            "warden: board-owner record=3 mmio={:#x}+{:#x} page=0xfe00b000 dma-max={}",
+            provider.grant.mmio[0].0,
+            provider.grant.mmio[0].1,
+            provider.grant.dma_max
+        );
+    }
     cmd.stdin(Stdio::Piped).inherit_fd(writer.as_raw_fd());
     let mut start = Deadline::new(READY_WAIT_MS)?;
     let child = cmd.spawn().map_err(|_| "cannot start owner")?;
@@ -482,10 +496,23 @@ fn serve_read(
 /// For the dedicated RAM comparison client only. Neither installed
 /// Warden nor the diagnostic selects this path. No writable mode.
 pub fn read_only() -> i64 {
-    match compare() {
+    match compare::<false>() {
         Ok(()) => 0,
         Err(why) => {
             say!("warden: discard board comparison: {}", why);
+            1
+        }
+    }
+}
+
+/// Exercise the record, stdin challenges and withdrawal with a fake
+/// firmware transport. The actual owner example has no hardware.
+pub fn qemu_owner_read_only() -> i64 {
+    say!("warden: QEMU ONLY owner rehearsal");
+    match compare::<true>() {
+        Ok(()) => 0,
+        Err(why) => {
+            say!("warden: discard owner rehearsal: {}", why);
             1
         }
     }
