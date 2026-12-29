@@ -621,13 +621,21 @@ impl Device {
         let share = self.gpu.window_share();
         let room = self.room(|coming| self.objects.host_room(ctx, len.into(), coming)).admit()
             .and_then(|()| self.room(|coming| self.objects.window_room(ctx, len.into(), share, coming)).admit()
-                .map_err(|e| if e == Error::Later { self.no_place(ctx, len) } else { e }));
+                .map_err(|e| if e == Error::Later { self.over_share(ctx, len) } else { e }));
         if room == Err(Error::Later) { self.gpu.reap_hostmem_parked(); }
         room?;
         self.objects.reserve_window(self.owner, id, ctx, len.into()).map_err(Error::from)
     }
-    /// The answer to a program that is to have no place in the window now: to ask again, if one will
-    /// do that it gave back itself.
+    /// The answer to a program whose share is full only by what it gave back: to ask again, if the
+    /// window has a place for it then. Of what it gave back the place may be free already.
+    fn over_share(&self, ctx: u32, len: u32) -> Error {
+        let coming = self.coming();
+        let payer = self.objects.context_payer(ctx);
+        if self.gpu.window_would_fit(len, payer, |id| coming.binary_search(&id).is_ok()) { return Error::Later; }
+        Error::TooManyResources
+    }
+    /// The answer to a program for which the window has no place now: to ask again, if one will do
+    /// that it gave back itself.
     fn no_place(&self, ctx: u32, len: u32) -> Error {
         let coming = self.coming();
         let payer = self.objects.context_payer(ctx);

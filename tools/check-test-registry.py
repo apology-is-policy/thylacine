@@ -15,6 +15,9 @@ ran zero times from N-3a-1 (79076bb4e, 2026-09-06) until a census found it
   D. Every g_tests function has a definition this parser found -- so a
      definition written in a shape the pattern misses fails here instead of
      escaping A.
+  E. The test that looks at what all the others have left is the last entry.
+     Behind it a test could leave the pool and the accounts apart, and the
+     suite would be green (S29-778 was not seen because the look came early).
 
 --self-test plants each fault and its control.
 """
@@ -26,6 +29,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TESTS = ROOT / "kernel/test"
 RUNNERS = {"test_run_all"}
+LAST = "test_account_the_ledger_is_the_pool_at_the_end"
 DEF = re.compile(r"^(static\s+)?void\s+(test_\w+)\s*\(\s*void\s*\)\s*\{", re.M)
 DECL = re.compile(r"^\s*void\s+(test_\w+)\s*\(\s*void\s*\)\s*;", re.M)
 ENTRY = re.compile(r'\{\s*"([^"]+)"\s*,\s*(test_\w+)\s*,')
@@ -51,6 +55,8 @@ def problems(sources, registry, runner):
         out.append(f"g_tests names \"{n}\" twice")
     for f in sorted(listed - set(defined)):
         out.append(f"g_tests runs {f}, but no definition of it parses here")
+    if LAST in fns and fns[-1] != LAST:
+        out.append(f"g_tests runs {fns[-1]} behind {LAST}, which has to be the last")
     return out, len(entries)
 
 
@@ -60,6 +66,7 @@ def self_test():
             f'    {{ "{n}", {f}, false, NULL }},\n' for n, f in fns) + "};\n"
     src = "void test_a(void) {\n}\nstatic void test_h(void) {\n}\nvoid test_run_all(void) {\n}\n"
     reg = "void test_a(void);\n"
+    end = f"void {LAST}(void) {{\n}}\n"
     cases = [
         ("control", [src], reg, run(("x.a", "test_a")), 0),
         ("defined, not run", [src + "void test_b(void) {\n}\n"], reg, run(("x.a", "test_a")), 1),
@@ -69,6 +76,8 @@ def self_test():
          run(("x.a", "test_a"), ("x.a", "test_b")), 1),
         ("run, never parsed", [src], reg, run(("x.a", "test_a"), ("x.z", "test_z")), 1),
         ("brace on its own line", ["void test_a(void)\n{\n}\n"], reg, run(("x.a", "test_a")), 0),
+        ("the last one last", [src + end], reg, run(("x.a", "test_a"), ("x.e", LAST)), 0),
+        ("one behind the last", [src + end], reg, run(("x.e", LAST), ("x.a", "test_a")), 1),
     ]
     bad = 0
     for name, sources, registry, runner, want in cases:
@@ -89,6 +98,9 @@ def main(argv):
     found, n = problems(sources, registry, runner)
     # Guard the guard: a g_tests that parses as near-empty would pass B and C
     # vacuously and turn A into noise.
+    if LAST not in runner:
+        print(f"FAIL: g_tests has no {LAST}, so nothing looks at what the tests leave")
+        return 1
     if n < 1000:
         print(f"FAIL: g_tests parsed as {n} entries -- the entry format no longer "
               f"matches, so these checks would pass vacuously")

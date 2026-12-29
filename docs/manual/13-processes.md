@@ -248,12 +248,14 @@ cat /ctl/memory
 now. `reserved` is the pages taken before the allocator opened, for the kernel's
 image and boot structures. `reserve` is the share kept for the kernel and its
 services. `pool` is the rest, the pages every user process may hold together.
-`charged` is what they hold now. The headroom is `pool` minus `charged`.
+`charged` is what they hold now, and with it the pages of `left` below that came out
+of the pool, which nobody gets again. The headroom is `pool` minus `charged`.
 
 `ledger` is the same pages as the memory accounts count them, and it reads the same as
 `charged` unless pages are being allocated or freed at that moment. `unpaired` counts the
-times an account's charges and refunds failed to match, and it should stay at 0. Accounts
-limit nothing yet, so neither figure changes what a process may hold. `overrefund` counts
+times an account's charges and refunds failed to match, and it should stay at 0. Neither
+figure changes what a process may hold. What an account may hold is limited only if the
+program that made it has set a limit. `overrefund` counts
 the times a process's own page, mapping or page-table count was refunded more than it
 held. Such a count stops at 0 rather than going below it, and `overrefund` should read 0
 too.
@@ -281,7 +283,8 @@ for every process at once. When a process's charge would take the pool past its 
 kernel first reclaims the pages of cached file images that no process maps and
 then refuses: a program that asked for memory receives `ENOMEM`, and a program
 that touched a page it had reserved is terminated with a fault note. The kernel
-and its services are charged but never refused.
+and its services are charged but not refused, with one exception: a graphics buffer that
+the display's service makes for a program is refused as the program's own memory would be.
 
 A native program's heap asks for memory before it hands it out, so at exhaustion
 the program's request is refused. Most programs then stop with a message that

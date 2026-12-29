@@ -4189,6 +4189,9 @@ impl Gpu {
     pub fn window_worth_waiting(&self, len: u32, payer: u64, coming: impl Fn(u32) -> bool) -> bool {
         self.hostmem.as_ref().is_some_and(|w| w.worth_waiting(len.into(), payer, coming))
     }
+    pub fn window_would_fit(&self, len: u32, payer: u64, coming: impl Fn(u32) -> bool) -> bool {
+        self.hostmem.as_ref().is_some_and(|w| w.would_fit(len.into(), payer, coming))
+    }
 
     /// Whether `res_id` is a ring a program still maps.
     pub fn ring_parked(&self, res_id: u32) -> bool { self.hostmem_parked.iter().any(|p| p.ring.res_id == res_id) }

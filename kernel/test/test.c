@@ -5,7 +5,8 @@
 //   1. Writing a `void test_<name>(void)` function in some
 //      kernel/test/test_<subsystem>.c file.
 //   2. Adding a `{ "<name>", test_<name>, false, NULL }` entry to
-//      g_tests[] below, before the sentinel.
+//      g_tests[] below, before its last entry, which looks at what all
+//      the others have left (tools/check-test-registry.py holds it there).
 //   3. Declaring `void test_<name>(void)` in test_registry.h, which
 //      test.h includes -- so the definition is compiled against the
 //      declaration this registry calls through.
@@ -722,18 +723,23 @@ static void test_harness_a_time_without_a_tick_is_seen(void) {
     TEST_ASSERT(behind >= ms, "and by the tick that ends it");
 }
 
+static u64 g_stop_met_ms;       // what a test that looks for itself found, for say_a_stop
+
 // Ticks come while that time is worked out, some of them between its two reads. None may be taken
 // for a stop, least of all for one of 2^64 counts.
 static void test_harness_a_tick_beside_the_look_is_no_stop(void) {
-    const u64 ticks = timer_get_ticks(), from = timer_now_ns();
+    // By ticks and not by the clock: the host may have this CPU stopped for all of a time that is set.
+    struct test_limit s = test_limit(TEST_YIELD_BUDGET_NS);
+    const u64 ticks = timer_get_ticks();
     u64 most = 0;
-    while (timer_now_ns() - from < 200000000ull) {
+    while (timer_get_ticks() - ticks < 200u && test_limit_left(&s)) {
         for (u32 i = 0; i < 16u; i++) {
             const u64 ms = timer_longest_gap_ms_for_test();
             if (ms > most) most = ms;
         }
     }
-    TEST_ASSERT(timer_get_ticks() - ticks >= 20u, "premise: ticks came meanwhile");
+    g_stop_met_ms = most;       // the looks above have taken it from the runner
+    TEST_ASSERT(timer_get_ticks() - ticks >= 200u, "premise: ticks came meanwhile");
     TEST_ASSERT(most <= timer_now_ns() / 1000000ull, "no time without a tick is longer than the clock has run");
 }
 
@@ -6650,7 +6656,9 @@ static void check_accounts(bool excused) {
 static u32 g_stops_said;
 u64 g_test_yield_budget_ns = TEST_YIELD_BUDGET_NS;
 static void say_a_stop(void) {
-    const u64 ms = timer_longest_gap_ms_for_test();
+    u64 ms = timer_longest_gap_ms_for_test();
+    if (ms < g_stop_met_ms) ms = g_stop_met_ms;
+    g_stop_met_ms = 0;
     if (ms < TEST_STOP_SAID_MS) return;
     g_stops_said++;
     uart_puts("CPU0-STOOD(");

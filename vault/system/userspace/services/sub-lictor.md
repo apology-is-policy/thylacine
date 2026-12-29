@@ -862,18 +862,20 @@ window three quarters, with the same `Room`. A parked ring that the program stil
 (S29-708): nobody else can let go of it, and Mesa's client would ask for 35 seconds in the thread
 that has to unmap it. One that only lictor maps is (`ParkedRing::let_go`), and the request reaps it.
 The share is of bytes. Where they lie is `window.rs`'s: one list of places by offset, the lowest that fits, and each place with its
-resource and its payer. A program that leaves small places wherever it can spoils up to 853 MiB with its 192, so the Vulkan
-runs have a window of 4 GiB, which is whole behind that; one of 256 MiB is not, and there it can leave the others no long run
+resource and its payer. A program that leaves small places wherever it can spoils 1056 MiB with its 192 in the worst order
+found, so the Vulkan runs have a window of 4 GiB; one of 256 MiB is spoilt whole, and there it can leave the others no long run
 (S29-711). Two rules were tried and taken back: three quarters of a small window for each program (454ce7334; another's first
 places fell into the holes that the first had left, and it was then bound to them), and a part of the large one for each
 (830f63148; the size alone does as much).
 A program for which the window has no place is told
 the same two things (S29-715): `Later` while a place that it gave back itself is on its way
-and the request would fit with it (`Window::worth_waiting`, S29-742; asked at the share's door as well), and else `TooManyResources`, with
+and the request would fit with it (`Window::worth_waiting`, S29-742), and else `TooManyResources`, with
 nothing made. It was `Hardware`, which the client reads as an object that may be there. The compositor's own `E_AGAIN` for a context
 that retires (`warp_ids::window_comes_back`) knows no extents, so there a program may still wait for a place that will not do.
 `warp-prove window` asks a Venus host for the difference that the size makes: with 4 GiB another program has 120 MiB beside eight
-scattered places, with 256 MiB it has not. The two calls in `device.rs` that ask `worth_waiting` have no test of their own.
+scattered places, with 256 MiB it has not. At the share's door the question is another one, `Window::would_fit`:
+a ring's place is free at once and its bytes only at the next look, so the place may be back while the ledger still counts it, and
+a program was told that it is out of memory then (S29-779). The calls of the two in `device.rs` have no test of their own.
 `warp-prove ring-xproc` has the share on a Venus host, asked by the program that has it, beside what it
 still maps of a context that is gone (no room) and beside a context that `warp-keep` holds on its way out
 (ask again), and by another; the asker of its owed and busy retires is that other program, since the holder's own share

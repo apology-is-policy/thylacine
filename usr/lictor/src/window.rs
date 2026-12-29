@@ -1,8 +1,9 @@
 //! The device's host-visible window: where in it each resource's bytes lie, and for which program.
 //! It is addresses and no memory, so it is made far larger than what programs may hold in it
 //! (`hostmem=4G`). A program that leaves small places wherever it can spoils more than its share:
-//! up to 853 MiB with 192, in the worst order found. What lies behind that is whole. In a window of
-//! 256 MiB nothing does, and the others can be left without a long run (S29-711).
+//! 1056 MiB with 192 in four contexts, in the worst order found. Four programs with a context each,
+//! as many as the compositor serves, leave 375 MiB in one run, near two shares. A window of 256 MiB
+//! can be left without a long run (S29-711).
 use alloc::vec::Vec;
 
 const PAGE: u64 = 4096;
@@ -40,13 +41,16 @@ impl Window {
         self.places.insert(i, Place { at, size, payer, resource });
         Some(at)
     }
-    /// Whether `payer`, who has no place for `size` bytes now, is worth telling to ask again: it gave
-    /// back resources that `coming` names, and would have one without them. Nobody waits for
-    /// another's.
-    pub fn worth_waiting(&self, size: u64, payer: u64, coming: impl Fn(u32) -> bool) -> bool {
-        let gone = |p: &Place| p.payer == payer && coming(p.resource);
+    /// Whether `payer` has a place for `size` bytes once what it gave back is gone: the resources
+    /// that `coming` names. The place of one of them may be free here already.
+    pub fn would_fit(&self, size: u64, payer: u64, coming: impl Fn(u32) -> bool) -> bool {
         let Some(size) = pages(size) else { return false };
-        self.places.iter().any(&gone) && self.runs(gone).any(|(_, run)| run >= size)
+        self.runs(|p| p.payer == payer && coming(p.resource)).any(|(_, run)| run >= size)
+    }
+    /// The same for one who was just refused a place here: worth asking again only while a place of
+    /// its own is still to go. Nobody waits for another's.
+    pub fn worth_waiting(&self, size: u64, payer: u64, coming: impl Fn(u32) -> bool) -> bool {
+        self.places.iter().any(|p| p.payer == payer && coming(p.resource)) && self.would_fit(size, payer, coming)
     }
     /// Give back what `alloc(size, ..)` answered. False, with nothing changed, for anything else.
     pub fn free(&mut self, offset: u64, size: u64) -> bool {
@@ -160,6 +164,26 @@ mod tests {
                 assert!(w.free(o, size));
             }
         }
+    }
+    /// The device lets go of a ring's place at once and of its number at the next look, so the ledger
+    /// has the bytes a little longer than the window.
+    #[test]
+    fn a_place_that_is_back_before_its_bytes_is_waited_for() {
+        use crate::objects::{Kind, Objects, Room};
+        let (mut w, mut o) = (Window::new(256 * MIB), Objects::default());
+        o.reserve_context(1, 3, 7).unwrap();
+        o.reserve_window(1, 9, 3, 160 * MIB).unwrap();
+        let at = w.alloc(160 * MIB, 7, 9).unwrap();
+        o.retire(1, 9, Kind::Resource).unwrap();
+        assert!(w.free(at, 160 * MIB));
+        let nine = |id: u32| id == 9;
+        assert_eq!(o.window_room(3, 160 * MIB, SHARE, &nine), Room::Later, "its bytes are still counted");
+        assert!(w.would_fit(160 * MIB, 7, nine), "and there is a place: the next look has both");
+        assert!(!w.worth_waiting(160 * MIB, 7, nine), "one who was refused a place has none of its own to wait for");
+        // Control: others' places leave no such run, and then there is nothing to wait for.
+        w.alloc(100 * MIB, 8, 1).unwrap();
+        w.alloc(100 * MIB, 8, 2).unwrap();
+        assert!(!w.would_fit(160 * MIB, 7, |id| id == 9 || id == 1) && w.would_fit(56 * MIB, 7, nine));
     }
     #[test]
     fn waiting_is_for_a_place_of_ones_own_that_would_do() {
