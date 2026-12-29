@@ -321,10 +321,12 @@ struct Log {
     shutdown_ready: bool,
     shutdown_kills: usize,
     shutdown_waits: usize,
+    shutdown_try_waits: usize,
     shutdown_checks: usize,
     starts: usize,
     kills: usize,
     waits: usize,
+    card_try_waits: usize,
     reaps: usize,
     card_reaped: bool,
     now_ms: u64,
@@ -344,10 +346,20 @@ macro_rules! say {
         let s = format!($($a)*);
         // A console write can block. Inspect ownership at the call,
         // before the next drain or the end of the enclosing scope.
-        if s.starts_with("warden: cannot track cardfs pid=") && s.contains("Both disks") {
-            assert!(!crate::card_writer_live(), "diagnostic before withdrawal");
-        }
-        crate::event(|l| l.messages.push_str(&s));
+        crate::event(|l| {
+            if s.contains("up (READY) -> serving /srv/card") {
+                assert!(!l.line.is_empty() && crate::card_writer_live());
+            } else if s.contains("cardfs pid=")
+                || s.contains("shutdown keeper disappeared during card startup")
+                || s.contains("readiness line not written")
+            {
+                assert!(!crate::card_writer_live(), "diagnostic before withdrawal: {s}");
+            }
+            if s.contains("readiness line not written") && l.shutdown_starts != 0 {
+                assert_eq!((l.shutdown_kills, l.shutdown_waits), (1, 1));
+            }
+            l.messages.push_str(&s);
+        });
     }}
 }
 mod board;
@@ -545,12 +557,17 @@ impl Child {
             return owner::check(self.pid);
         }
         if self.pid == 90 {
+            event(|l| l.shutdown_try_waits += 1);
+            if mode() == "keeper-wait-error" {
+                return Err(());
+            }
             if mode() == "keeper-race" {
                 return Ok(Some(ExitStatus(0)));
             }
             event(|l| l.shutdown_ready = true);
             return Ok(None);
         }
+        event(|l| l.card_try_waits += 1);
         match mode() {
             "race" => Ok(Some(ExitStatus(7))),
             "untracked" => Err(()),
@@ -593,6 +610,7 @@ enum Readiness {
 fn await_readiness(child: &mut Child) -> Readiness {
     if child.pid == 90 {
         return match mode() {
+            "keeper-no-track" => Readiness::Untracked,
             "keeper-clean" => Readiness::Exited(ExitStatus(0)),
             "keeper-bad" => Readiness::Signalled("READY?".into()),
             "keeper-silent" => Readiness::Timeout,
@@ -869,9 +887,15 @@ fn no_ready_on_failure() {
         assert!(l.line.is_empty(), "{mode}");
         assert_eq!(l.reaps, 0, "{mode}");
         assert_eq!(l.starts, usize::from(mode != "null"), "{mode}");
-        let kill = !matches!(mode, "null" | "spawn" | "early" | "probe" | "race");
+        // The two untracked cases revoke by close alone. Their PIDs
+        // cannot safely be signalled or waited on again.
+        let kill = matches!(mode, "timeout" | "bad" | "kill" | "pipe");
         assert_eq!(l.kills, usize::from(kill), "{mode}");
         assert_eq!(l.waits, usize::from(kill && mode != "kill"), "{mode}");
+        // One nonblocking check at READY or after a failed kill. No
+        // check on lost readiness, and no retry on a lost READY check.
+        let check = matches!(mode, "kill" | "untracked" | "race" | "pipe");
+        assert_eq!(l.card_try_waits, usize::from(check), "{mode}");
     }
 }
 
@@ -1115,6 +1139,9 @@ fn card_boot_needs_a_keyless_keeper_if_no_button_is_ready() {
         assert_eq!(l.shutdown_checks, 1);
         assert_eq!(l.shutdown_starts, 1 + RESTART_LIMIT as usize);
         assert!(l.card_reaped && !card_writer_live());
+        assert!(l
+            .messages
+            .contains("cardfs pid=42 up (READY) -> serving /srv/card"));
         assert!(l.messages.contains("power-key gave up after"));
         assert!(l.messages.contains("cardfs pid=42 ended normally"));
     }
@@ -1141,12 +1168,16 @@ fn keeper_failure_prevents_card_boot() {
         "keeper-bad",
         "keeper-silent",
         "keeper-race",
+        "keeper-wait-error",
+        "keeper-no-track",
     ] {
         let (rc, l) = boot(mode, true, fixture());
         assert_eq!((rc, l.starts, l.shutdown_starts), (1, 0, 1), "{mode}");
         assert!(l.line.is_empty());
         let kill = usize::from(matches!(mode, "keeper-bad" | "keeper-silent"));
         assert_eq!((l.shutdown_kills, l.shutdown_waits), (kill, kill));
+        let check = matches!(mode, "keeper-race" | "keeper-wait-error");
+        assert_eq!(l.shutdown_try_waits, usize::from(check), "{mode}");
     }
 }
 #[test]

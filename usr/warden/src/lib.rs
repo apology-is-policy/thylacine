@@ -299,9 +299,7 @@ fn start_card(plan: &card::Plan) -> Option<Child> {
     let &[(pa, size)] = plan.grant.mmio.as_slice() else { return None };
     say!("warden: bind {} -> cardfs mmio={:#x}+{:#x} irq=none dma=none restart=never",
          plan.grant.compatible, pa, size);
-    let child = start_required(&plan.driver, &plan.grant, &plan.words)?;
-    say!("warden: cardfs pid={} up (READY) -> serving /srv/card", child.pid());
-    Some(child)
+    start_required(&plan.driver, &plan.grant, &plan.words)
 }
 
 // A clean one-shot exit counts as Up in ordinary device discovery. Here
@@ -310,25 +308,39 @@ fn start_required(driver: &Manifest, grant: &BoundResources, words: &[String]) -
     let mut child = spawn_driver(driver, grant, false, words).ok()?;
     let pid = child.pid();
     let name = &driver.name;
+    // Reporting can block. Stop a tracked child first. A failed wait
+    // leaves no safe PID to signal. Dropping the Child also closes the
+    // only writer to cardfs, even if the driver never reported READY.
     match await_readiness(&mut child) {
         Readiness::Exited(status) => {
+            drop(child);
             say!("warden: {} pid={} exited before READY (status {})", name, pid, status.raw());
-            return None; // already reaped
         }
         Readiness::Signalled(line) if line == "READY" => match child.try_wait() {
             Ok(None) => return Some(child),
             Ok(Some(status)) => {
+                drop(child);
                 say!("warden: {} pid={} exited at READY (status {})", name, pid, status.raw());
-                return None; // already reaped
             }
-            Err(_) => say!("warden: cannot check {} pid={} at READY", name, pid),
+            Err(_) => {
+                drop(child);
+                say!("warden: cannot check {} pid={} at READY", name, pid);
+            }
         },
-        Readiness::Signalled(_) => say!("warden: {} pid={} sent an invalid readiness line", name, pid),
-        Readiness::Timeout => say!("warden: {} pid={} timed out waiting for READY ({} ms budget)",
-                                   name, pid, libdriver::supervise::READY_WAIT_MS),
-        Readiness::Untracked => say!("warden: cannot track {} pid={} before READY", name, pid),
+        Readiness::Signalled(_) => {
+            stop_required(child);
+            say!("warden: {} pid={} sent an invalid readiness line", name, pid);
+        }
+        Readiness::Timeout => {
+            stop_required(child);
+            say!("warden: {} pid={} timed out waiting for READY ({} ms budget)",
+                 name, pid, libdriver::supervise::READY_WAIT_MS);
+        }
+        Readiness::Untracked => {
+            drop(child);
+            say!("warden: cannot track {} pid={} before READY", name, pid);
+        }
     }
-    stop_required(child);
     None
 }
 
@@ -598,7 +610,7 @@ fn finish_bind(mut residents: Residents, card: Option<card::Plan>) -> i64 {
     // Launch last. An earlier structural failure leaves no card service
     // or MMIO owner behind. Its PID is watched outside the restart set.
     let mut new_keeper = None;
-    let card_child = if let Some(plan) = card {
+    let mut card_child = if let Some(plan) = card {
         let Some((pid, started)) = require_shutdown(&mut residents) else {
             say!("warden: card boot requires a live shutdown keeper");
             return 1;
@@ -613,8 +625,8 @@ fn finish_bind(mut residents: Residents, card: Option<card::Plan>) -> i64 {
         // Probing the card can take seconds. Never publish after having
         // observed the keeper's death or lost track of it during the probe.
         if !keeper_alive(pid) {
-            say!("warden: shutdown keeper disappeared during card startup");
             stop_required(child);
+            say!("warden: shutdown keeper disappeared during card startup");
             return 1;
         }
         new_keeper = started;
@@ -643,17 +655,25 @@ fn finish_bind(mut residents: Residents, card: Option<card::Plan>) -> i64 {
     }
     line.push('\n');
     if libthyla_rs::io::stdout().write_all(line.as_bytes()).is_err() {
-        say!("warden: readiness line not written");
-        if let Some(child) = card_child {
+        let failed_card = card_child.is_some();
+        if let Some(child) = card_child.take() {
             stop_required(child);
             if let Some(keeper) = new_keeper {
                 stop_required(keeper);
             }
+        }
+        say!("warden: readiness line not written");
+        if failed_card {
             return 1;
         }
     }
     // SAFETY: closes the warden's own descriptor 1; nothing holds it.
     let _ = unsafe { libthyla_rs::t_close(1) };
+    // Publication is done, but this console wait still delays keep().
+    // Move it and keep's reports off this thread before it watches a slot owner.
+    if let Some(child) = &card_child {
+        say!("warden: cardfs pid={} up (READY) -> serving /srv/card", child.pid());
+    }
     keep(residents, card_child)
 }
 

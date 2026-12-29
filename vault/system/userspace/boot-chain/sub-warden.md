@@ -15,6 +15,7 @@ code:
   - usr/warden/examples/qemu-owner-read.rs
   - tools/host-tests/warden-owner.rs
   - usr/warden/examples/qemu-card.rs
+  - usr/warden/examples/qemu-silent-card.rs
   - tools/test-warden-card.py
   - tools/host-tests/warden-card.rs
   - usr/warden/Cargo.toml
@@ -183,6 +184,12 @@ Reparenting alone leaves the grant live. A stalled Warden can retain
 the writer. The separate post-stop warning in
 `docs/BOARD-CARD-LOSS.md` remains a proposal.
 
+For a negative test only, replace `bin/cardfs` in a private
+QEMU image with `qemu-silent-card`. It keeps the readiness pipe open,
+logs ticks through the kernel and never touches the slot. The ordinary
+Warden must time it out and joey must reject the boot. There is no
+runtime switch, manifest or installed path for this fixture.
+
 For the card server Warden supplies `emmc2-hz=<least>-<most>` and the
 signalling voltage. The host test passes all words after the grant
 to the real cardfs parser. The QEMU example must give the same input
@@ -193,7 +200,19 @@ both children for exit, then reports its own readiness (`STAYING` without
 a display). A failed card start or failed publication rolls back the new
 keeper. Only a zero result from the targeted nonblocking wait counts
 as live. On a keeper exit or wait error during the probe, Warden stops
-the card without signalling the unconfirmed keeper PID. Publication
+the card without signalling the unconfirmed keeper PID. A timeout or
+bad line from a tracked required service triggers termination before
+the diagnostic. On loss of tracking at readiness, release the Child
+without another wait or signal. That closes the server's stdin writer.
+The untracked keeper can outlive Warden and must never be replaced.
+On card start failure an inner diagnostic can delay return to the
+caller that rolls back a newly started keeper. That keeper holds
+no slot. On publication failure, Warden stops the server and rolls
+back only the keeper started here before logging.
+The success line follows publication to joey but still precedes the
+first supervision pass. Move it and the steady-state reports off
+the supervising thread before adding a slot owner there.
+This gives no progress bound for steady-state logging. Publication
 does not guarantee that either child survives. The card PID is watched outside
 the restart set. The sole client's existing partition files cannot follow a
 new server. On a card exit, `reap` retires that PID before any other wait

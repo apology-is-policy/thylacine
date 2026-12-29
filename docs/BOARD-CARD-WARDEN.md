@@ -126,12 +126,40 @@ the pool save and can lose acknowledged writes. The broker and
    sending `READY`. Look for `power-key pid=... up (READY) without a button`.
 4. Start `cardfs`. Look for `cardfs pid=... up (READY) -> serving /srv/card`.
    Both required starts need the exact readiness line and a live child.
-   Each has its own 10-second readiness budget. Check the shutdown PID
-   again after the card probe. A death or wait error stops the card and
-   fails the boot. On a failed card start or failed publication, retire
-   the keeper started here, leaving an existing button alone.
+   Each has its own 10-second readiness budget. The success log comes
+   after publication to joey. Check the shutdown PID again after the
+   card probe. A death or wait error stops the card and
+   fails the boot. On a failed card start or failed publication, try to
+   retire the keeper started here, leaving an existing button alone.
 5. Report `STAYING` to joey on a headless boot, or `READY` with a
    compositor. Neither new service appears on the list of names to reopen.
+
+A console write can block, even on a short line. Handle a failed
+child before reporting its readiness failure. A shutdown keeper
+started for cardfs is a separate case. If cardfs fails to start,
+command construction, spawn or the readiness check can print the
+reason before control returns to `finish_bind`. Until then a newly
+started shutdown keeper can stay alive. It has no slot grant. Warden
+attempts rollback on return, before the final boot failure line.
+Failed publication has a stronger ordering, described below.
+
+* A malformed line or timeout with a tracked child calls for termination.
+  Wait after a successful kill. If it fails, check once without blocking
+  and release the child. Never claim that a failed kill has stopped it.
+* A reported exit is already reaped. An untracked start or a failed
+  targeted wait at readiness leaves no safe PID to signal. In either
+  case release the child before logging. Cardfs loses the sole writer
+  to stdin. An untracked keeper has no such watch and may survive.
+  Fail startup and never grant a replacement.
+* When the keeper disappears during the probe, stop the server before
+  logging. When publication fails, stop the server and roll back only
+  the new keeper before logging. On success no diagnostic intervenes
+  between card readiness, the keeper check and the write to joey.
+
+These rules cover a known startup failure. A console write during normal
+service can still delay supervision. The installed entry has no physical
+owner yet. A future writable path must keep console waits off the
+owner-checking thread, including after publication.
 
 A liveness check only establishes a point in time. After publication the
 buttonless keeper uses the ordinary bounded restart budget, including
@@ -1242,11 +1270,212 @@ These observations apply to the RAM rehearsals. They do not establish
 recovery after a physical power cut, progress of a stalled supervisor,
 or the clock and signalling voltage at a cold CM4 handoff.
 
-**Outstanding.** The ordinary login path in this build can log
-before stopping a failed startup. Reorder that path before using a
-real owner for a writable pool. The supervising thread must also be
-able to check the slot while console output is held. A user-visible
-warning and recovery of a writable pool need separate tests.
+### Installed image, two starts from the same emulated card
+
+Leda's V-1B check passed both starts (10:40:44 to 11:12:00 UTC on
+29 December). The installed image used cardfs, Warden and power-key
+from the `3a17dd27f` write control. Both starts reached login. A line
+written without an explicit sync survived the orderly shutdown and
+was found after reboot. The card server held 172 pages both before
+and after a 40 MB read. This checks orderly shutdown on the emulator.
+The comparison says nothing about durability on sudden loss of power.
+
+The first start took 1149 seconds. It provisioned accounts on a fresh
+pool, including a new user in each of 20 login cycles. Leda measured
+10 to 13 seconds per creation. The next boot could reuse those users.
+Comparing that first start to a 737-second run on an existing pool
+confounds provisioning and login. The first Go build was also slower
+by about 30 to 40 seconds. An empty cache is a possible cause that
+has not been tested.
+
+### Separate Warden startup change on `3a17dd27f`
+
+The strengthened tests check the server's writer at the call that
+would print a diagnostic. They also check the readiness pipe, the
+shutdown keeper's identity and the kill and wait counts. Against
+the previous Warden, ten of the 53 tests failed. Seven reached the
+success message before joey's pipe had been written. Two reached the
+early exit message with a writer still held. An uncertain wait on
+the keeper led to a kill by PID.
+
+With the change, all 53 tests passed on ARM64 Linux. Each of 88
+planted faults compiled and failed its named test. The six new
+faults cover logging before timeout cleanup, keeper loss or
+publication rollback, and signalling an uncertain PID. The joey
+handshake test passed and caught 14 planted faults. The ordinary
+Warden and its examples linked for bare ARM64. The toolchain still
+warned about the existing `outline-atomics` setting.
+
+Self-review covered child ownership, loss of a PID, failed kills,
+reuse of a button driver, failure to publish and release of the
+only writer. Leda reviewed the startup diff and flagged the remaining
+risk of blocking console output during supervision. No guest result
+above includes the startup change. Before allowing writes on a real
+slot, keep the supervision thread out of the console, test loss and
+recovery with a live pool and resolve the warning display described
+in [BOARD-CARD-LOSS.md](BOARD-CARD-LOSS.md).
+
+### Review 59, ordinary Warden on the emulated card
+
+The follow-up to `181186dfb` leaves executable code alone. It records
+the shutdown keeper exception on a failed card start (F1) and the
+console wait between publication and the first supervision pass (F2).
+That wait is acceptable here only because the ordinary entry has no
+physical slot owner.
+
+For F3 the host double counts nonblocking child checks separately
+from blocking waits and the keeper liveness checks. The old double
+missed an extra check after loss of tracking and a retry after a
+failed check at READY. With the new double both faults failed their
+intended tests. A third fault reported success before writing the
+readiness line to joey. The keyless keeper test caught it at the
+diagnostic call.
+
+All 53 normal tests passed on ARM64 Linux. All 16 faults targeting
+the six affected startup tests were caught, including those three.
+The previous 88 and three additions give 91 distinct faults across
+the two runs. Only the focused set was rerun for review 59.
+
+The `qemu-card` Warden built from `181186dfb` matched the rebuild
+with the review comments byte for byte. It replaced only
+`bin/warden` in the checked `3a17dd27f` QEMU write control. The new
+ordinary Warden's one unordered read is at file offset `0x9044`.
+This image belongs only in the emulator.
+
+| Input | Bytes | SHA-256 |
+|---|---:|---|
+| Startup Warden | 309560 | `54c4c1cba1f513a26a6226d56adf418faa5d6e275d5c5c170128a3783229f5bd` |
+| QEMU write control with that Warden | 859552 | `8499790066ce14aa611e3d65aca5a79ec94a29d441767de59080cf962a63e615` |
+
+Leda checked both digests before the guest tests. Both passed on
+29 December from 11:25:11 to 11:37:21 UTC with kernel
+`d3fbaec4fa680119` in QEMU 10.0.11 (`raspi4b`).
+
+* In the 17-second write control the reader's close ended the server.
+  Warden reaped it with code zero, reported both disks closed until
+  restart and stayed resident.
+* The whole boot used the earlier installed image with just this
+  Warden substituted. It reached the shell in 706 seconds on the
+  previously used pool. Power-key came up at 169.4 seconds. The
+  server's success line and joey's resident line appeared at 169.6
+  seconds. Both pools were served and the boot check passed.
+
+The server message appeared first. Scheduling can let either process
+log first after the readiness write. The host test checks the actual
+pipe at the logging call. Neither successful guest start exercised
+the rejection paths.
+
+### A silent server on the installed login path
+
+Use only a private QEMU image with the tested startup Warden.
+Build the negative control from `usr/` after preparing the same
+vendored dependencies as for the Warden.
+
+```sh
+cargo build --release --locked --offline -p warden \
+  --features libthyla-rs/ordered-counter --example qemu-silent-card
+```
+
+Use the full login ramfs from the successful boot. Keep its original
+`bin/joey`. The small diagnostic archive has a reader under that name
+and cannot exercise login refusal. Replace only `bin/cardfs` with
+the built `examples/qemu-silent-card` executable. Check the names,
+permissions and all unchanged members against the successful run.
+Keep the fixture out of standard packers and off physical media.
+There is no runtime switch.
+The kernel still supplies the usual descriptors. This program never
+claims a register, posts a service or writes the readiness pipe.
+
+Require these events in order on the guest console.
+
+1. `QEMU ONLY silent-card: tick 0` and consecutive ticks about 500 ms
+   apart. Each tick goes directly to the kernel log. A missing line
+   or early exit cannot demonstrate a live but silent child.
+2. Warden's `cardfs pid=...` timeout with the full 10000 ms readiness
+   budget, about ten seconds after the first tick. Reject later ticks.
+3. `warden: required cardfs failed before readiness; cannot boot`.
+4. `joey: /warden FAILED (bind loop: discover -> grant -> spawn)`.
+   EOF before any bytes returns zero from `joey_read_ready_line`.
+   Joey then reaps the failed Warden. The other failure message about
+   a bad readiness line would indicate a different path.
+5. The kernel reports that `bin/joey` exited nonzero. A host timeout
+   or emulator stop alone cannot stand in for the guest failure.
+
+Reject the fixture's `failed` line, card success, a resident Warden,
+served pools or login. Console timing does not distinguish termination
+just before a diagnostic from termination just after it. The host
+tests check that order directly.
+
+**Build checks on 29 December.** The standalone example needed
+its own `ThylaAlloc` for the tick string. The first build lacked it
+and failed to link. The initial local substitution tool changed the
+case of two hex digits in the CPIO header. Preserving the original
+header except for the length made the byte comparison pass.
+Self-review checked the bounded sleep loop, separate log and
+readiness descriptors, lack of register access and isolation from
+all standard profiles.
+
+| Private test input | Bytes | SHA-256 |
+|---|---:|---|
+| Silent server | 108200 | `82f22d27a4fcd6bfad1101319f20c6a435b2421b4a7889c90ab2e412f4aaffc0` |
+| Diagnostic archive containing it | 769176 | `0eb4838555202e3f6274594dfb6dbcdd3f54bff9664c1a7f1adc3185db7c0582` |
+
+**Installed guest.** Leda ran the negative control on 29 December
+from 11:43:49 to 11:46:56 UTC with kernel `d3fbaec4fa680119` in
+QEMU 10.0.11 (`raspi4b`). The login image used the silent server
+above and the ordinary startup Warden (`54c4c1cba1f513a2`).
+
+| Guest seconds | Observation |
+|---:|---|
+| 169.8 to 179.8 | Ticks 0 through 20, no gaps |
+| 179.9 | Warden reported the 10000 ms readiness timeout |
+| 180.0 | Warden refused the boot, then joey reported the bind failure |
+| 180.0 | The kernel stopped with joey's nonzero exit (1) |
+
+There was no fixture error, successful server, resident Warden,
+served pool or login. The boot was refused while the server had
+remained silent on its readiness pipe. Tick 21 would have fallen
+at 180.3 seconds, after the machine stopped. The missing tick
+cannot prove the child was killed.
+
+### Combined Warden and card checks, 29 December
+
+The final local pair `b331ab159` includes the startup change and
+the isolated negative example. On ARM64 Linux with Rust 1.98.1 it
+passed all 271 focused host and packaging tests. The four standard
+packer outputs matched fresh builds. All 23 timer reads in those
+archives had an ISB immediately before them. The firmware query was
+identical to the `3a17dd27f` query. In each other archive only Warden
+changed. The silent server is absent from all five.
+
+| Input | Bytes | SHA-256 |
+|---|---:|---|
+| CM4 firmware query | 537100 | `c8a8be510970008606cc5442a0371f69e5e566ebf69670da283d2b3f1c2c1f7d` |
+| CM4 comparison, offline only | 986192 | `4deb2cdfed284c03a49ebd7461d97a318271de032b8a66289fdddd2f8763d9a6` |
+| QEMU comparison | 811856 | `ba6f5c696e6bddd8788c4392fd06d238baa789ddb8036b330d2e5eab65b0a125` |
+| QEMU owner and reader | 982696 | `e1c7a3fa5ebac0d2f38a34732a3eafd7869e0f9f8c2f92b1156c2da17ec8a48a` |
+| QEMU write control | 859552 | `c1b67167d01d77f9e594b455d7ce1bd756be918bb2e2531048ac87c26849e0ae` |
+
+The ordinary Warden in the separate write control has SHA-256
+`9e7c4d73b63a9c7a2ec3adf9a5ff65581c32442fbc459e7edf6786da6b3a9afe`.
+Its single unordered counter read is at `0x9044`. Unlike the four
+standard builds, this example uses an unremapped build directory.
+It differed from the one in the startup guest even in the code
+section. Changing the embedded path in a copy did not reproduce
+the earlier file. Rebuilding with just `--remap-path-prefix` from
+the new source root to the previous one reproduced the entire
+`54c4c1cba1f513a2` executable and the `8499790066ce14aa` write
+control byte for byte.
+
+Leda checked the four supplied archive hashes and ordinary Warden
+hash before starting the guests. All 15 checks passed in QEMU
+10.0.11 (`raspi4b`) with kernel `d3fbaec4fa680119` between 11:56
+and 12:00:38 UTC. Thirteen starts used an emulated card. Its bytes
+matched before and after the set. Before the reader closed its
+session, `warden-dies` found neither child and `unkept` found the
+old server. Silence was detected at 6.2 seconds in `silent-after=3`.
+The late answer in `late-after=2` was reported once at 2501 ms and
+the read succeeded. The CM4 comparison image stayed offline.
 
 ## Verification and remaining work
 
