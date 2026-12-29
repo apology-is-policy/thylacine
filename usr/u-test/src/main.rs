@@ -2920,7 +2920,7 @@ fn flow_eval_stmt() -> Result<(), i64> {
     }
 
     // Probe 14: implicit-fail in script mode -- a fn whose body
-    // contains a failing command (arith of 0) propagates Return up;
+    // contains a failing command (arith of 0) propagates Failed up;
     // statements after the failure don't run.
     {
         let mut env = Env::new();
@@ -2935,9 +2935,9 @@ fn flow_eval_stmt() -> Result<(), i64> {
                 return Err(1);
             }
         };
-        // The fn's Return normalized to Normal at the call site;
-        // top-level then sees status != 0 and propagates Return.
-        if !matches!(flow, StatementFlow::Return) {
+        // The fn's Failed normalized to Normal at the call site;
+        // top-level then sees status != 0 and propagates Failed.
+        if !matches!(flow, StatementFlow::Failed) {
             t_putstr("u-test: flow_eval_stmt: probe 14 script implicit-fail FAILED\n");
             return Err(1);
         }
