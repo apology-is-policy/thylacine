@@ -88,6 +88,14 @@ In the Mac app, a sheet shows the reason and offers **Press Power Button** and *
 
 `everything is saved, at the second try` means that the first request to save failed. If a file's record on the disk was damaged before, the last write to that file is lost. All other files are saved, and the machine switches off.
 
+### When the power is cut
+
+The system saves what programs write about 6 seconds after it was written. After a cut of the power, or an empty battery, the disk holds each file as it was shortly before the cut. Two files can be from moments up to a second apart. Later changes are lost: usually those of the last 6 seconds, and more if the disk was slow or refused a write. Text that a program still holds itself, such as an edit that has not been saved, is lost as well.
+
+A program that saves a file with a request to the disk, as the editor Nora does, has it on the disk when the save is reported.
+
+Shut the machine down before you remove its power where you can. A shutdown saves everything and reports it.
+
 ### On a machine without a power button
 
 On some boards the system cannot read the power button. There, `fshalt` is the only way to begin a shutdown, and the steps and lines are the same.
@@ -120,5 +128,7 @@ On a Raspberry Pi, `power: switching off` means that the kernel has asked the bo
 `fshalt` writes one word to that file and ends with its session. `power-key`, the power button's driver, carries the shutdown through. The system starts it, also on a board whose button it cannot read. It ends the sessions through the kernel, waits until every home directory is unmounted, asks the file server to write everything and stop, and then asks the firmware to switch off or restart the machine.
 
 Services of the system run until the machine is off. A service that keeps a file open without syncing it can lose its latest writes to that file.
+
+A change waits in two places before it reaches the disk. The kernel collects small writes at the end of a file and passes them to the file server after 1 second. The file server writes all changes to the disk together, 5 seconds after the oldest of them. The disk of an idle machine is not written to. The word `thylacine.commit-interval=S` on the kernel's command line sets the file server's time in seconds, up to 86400. With `0` neither place saves by the clock: a change then reaches the disk when a program syncs, when room is short, or at a shutdown.
 
 The machine can be switched off by software only where the firmware offers it. Elsewhere the console reports that everything is saved and that the machine can be switched off by hand.

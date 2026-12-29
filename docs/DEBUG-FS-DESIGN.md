@@ -1788,6 +1788,44 @@ lets the debugger choose, is §5h. Regressions: the focus-selection leg of
 `devproc.debug_stop_start_resume` (every arm) and the F-4 leg of `devproc.debug_regs` (read, write and an exited
 focus through the real regs path).
 
+### 5c.8 The one wait that a stop does not end (2026-12-28, LARDER-DESIGN 12.2)
+
+5c.2 parks a sleeper where it stands because a sleeper holds no lock. A thread that sends a file's held bytes to
+the server holds something else: the file's one flusher's place. Everybody who writes to the file or looks at it waits for
+that flush, and so may the session's closer, with every close and every timed save behind it. None of
+them belongs to the program that was stopped. Parked there with its Twrite in the air, a program under Ctrl-Z would hold
+them until somebody typed `fg`.
+
+So a stop waits for the flush. `Thread.stop_held` is set around the writes of one run and nothing else
+(`wb_flush_try_locked`), and `thread_stop_requested` answers no while it stands. Three places ask it: the stop detours of
+`sleep` and `tsleep`, and the 9P client's own park (`client_stop_pending`). The stop's wake finds the thread; it looks, and sleeps
+on. It parks at the first sleep behind the flush, or at its return to EL0. Linux does the same: it waits for writeback in a sleep that no
+signal ends, so a SIGSTOP takes effect behind it.
+
+**A call of many steps parks between two of them.** Behind a flush there need not be a sleep: a big write goes in steps, each may be
+held, and with no memory for a stage of 128 KiB each is 4 KiB. Every 64th fills the run and flushes it, the stop put off once more,
+up to 2 GiB. So the loop over the steps (`spoor_rw_user`) looks for a stop where it looks for a death, and parks there with nothing
+in hand but its reference to the file. Continued, it moves the rest: a program sees no short write for a Ctrl-Z.
+
+- **How long.** As long as the server takes to answer for one run, at most 256 KiB (12.2's cap); an operation of another open can land
+  the runs of several holders, and waits for each. A server that does not answer keeps the stop from settling. A `waitstop` waits that
+  long, and so does the write of `stop` itself, in a sleep that no caught note ends: only a kill ends it, the target's or the
+  debugger's. Any program can bring that about with a server of its own; it gains nothing that `SYS_SET_TRACEABLE(0)` does not give it
+  openly. A kill of the target ends the flush's waits at once (I-24), and the run stays held for the close to send.
+- **What it costs a debugger.** The debugger of a file server that has stopped it cannot stop that server's clients inside a flush
+  until it continues the server, or kills them.
+- **What it does not touch.** The predicate is about one thread. `proc_stop_requested` is unchanged, so the Proc counts as stopped only
+  when this thread has parked, and no debugger reads its registers before.
+- **The model.** 5c.2 rests on a stop that wakes every sleeper, and this is a sleeper that a stop does not move. `specs/debug_stop.tla` has it
+  by itself (`Flushers`: the states `flush` and `step`): the stop settles if the server answers (`debug_stop_flush`), a kill and all of the
+  safety need no answer (`debug_stop_flush_silent`), and a call that looks for no stop between two flushes never settles
+  (`debug_stop_buggy_call_steps_past_stop`).
+- **Cancelling the write instead** (Tflush, as a caught note does) was looked at and left: the wait for the Rflush holds the same place,
+  and it could not be stopped either.
+
+Witnesses: `rendez.a_held_stop_parks_no_sleep`, `p9_closer.a_stop_waits_for_the_flush`,
+`sys_prw.a_long_call_parks_for_a_stop`.
+
 ---
 
 ## 5d. EXITKILL — die-with-launcher (the launched-target death-release)
@@ -1939,7 +1977,9 @@ the masked re-run audit round 1 found; both retired by §5g). The stay-stopped
 rule (§5g) adds `tail_latch_erets` (the tail's park leaves on a latch -> NoLostStop),
 `latch_ends_stop` (a park ends its Thread on a latch ->
 ParkEndsOnlyInDeath) and `spawner_latch_returns` (the held spawn's birth wait
-returns on the spawner's latch -> SpawnReturnsAfterBirth). `specs/check-debug-stop.sh`
+returns on the spawner's latch -> SpawnReturnsAfterBirth). A flush under a stop (§5c.8) adds
+`call_steps_past_stop` (between two flushes a call looks for a death alone) and `server_silent` (no fault of the kernel:
+the server never answers), both -> EventuallyStopSettles. `specs/check-debug-stop.sh`
 runs every cfg and judges each buggy one by the name of the property TLC reports.
 
 The model pins the impl sites (the tail stop-leg, the delivery cascade, the

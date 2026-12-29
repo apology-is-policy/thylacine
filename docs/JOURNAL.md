@@ -23,6 +23,74 @@ needed the operator.
 
 ---
 
+## 2026-12-29 -- Leda: what a program has written is on the disk about six seconds later
+
+Until this run Thylacine saved when somebody asked: a program that synced, a file server that ran short of room, a shutdown. A program that wrote and never asked could lose everything since the start when the power went. The uConsole runs on a battery, so its power will go.
+
+**What the operator decided** (vote 45, 2026-12-28): about 6 seconds. One second at the most in the kernel, which holds the newest bytes of an open file, and five in Stratum, counted from the oldest change that is not saved. `thylacine.commit-interval=S` on the command line changes the five; 0 switches both clocks off.
+
+**How it is built.** The kernel has a thread, the ager. It sleeps until somebody begins to hold bytes, looks at each open file that holds some, and has the session's own closer send what is a second old. It never waits for a server itself. Stratum has a thread that commits when the oldest change is five seconds old and tries again, more and more slowly, when a commit fails.
+
+**The wrong turns.**
+
+- *Two readers of one word.* The kernel and the first program both read `thylacine.commit-interval`, and my first kernel half read it by a rule of its own. For some spellings one of them would have saved by the clock and the other not. They have one rule now, and a host test gives both functions the same lines.
+- *A model that did not exist.* The design said that the ager had the same model as the cache. I had not written one. `specs/wb_ager.tla` is it: 164,759 distinct states since the second review, and each of six wrong designs forgets a file.
+- *A run on the wrong commit.* The gate had refused a commit, I had not looked, and a run on GitHub's machines was testing the commit before it. Cancelled.
+- *A fault that was not planted.* A line that I added to a function made the text of one planted fault stale. The run said "NOT PLANTED" and was red for it, which is why that is a red.
+- *A second actor voids old proofs.* Until now the bytes that the kernel held for a file left only by something that somebody did to that file. The code relied on that in more places than I had looked at. The review found the worst one, below.
+- *A scenario on the wrong mount.* `ls-power-cut` wrote to the home. The kernel holds nothing back for a home, so the scenario would have passed without the ager. It uses a file of the system's too now, and another program has the pool saved in between, which shows where the line lay.
+- *And then on one where it could pass nowhere.* The rewritten scenario had a program create that file on the system's mount, and only the system creates one there, whatever right a program holds. The second review found it by reading; I had not typed the line at a guest. The image has three files for it now, and it writes over them.
+- *A finding that was none.* I took a line of my own for a defect, said so, and then saw that no path reaches it. The review said the same of the line: dead. It is gone, and so are the steps that the model had for it.
+- *A number that I had carried wrongly.* On GitHub's machines the suite has no programs to start, and I had been writing "101 red, normal". It is 73 that fail and 28 that are skipped, and the same ones on `main`.
+
+- *A red that I had read past.* The build follows each call in the kernel to add up the deepest stack. It could not follow the hooks by which the new tests run something at one exact moment, since I had put them into an array of plain pointers. GitHub's machines had said so in two runs.
+  The workflow sent the checker's output through `tail`, which threw its exit status away, and my summary showed that line only when it was good. I called both runs good, and the Mac's build refused the commit in its third minute. The hooks have a form now that the check reads. The workflow
+  goes red, and the summary names a check that failed.
+
+- *A trap at the door.* The new `joey` starts Stratum's server with an option that an older Stratum refuses, so whoever built this `main` from an older checkout would have got a machine that does not come up, and the checkout that all of us share is older. I saw it with Thylacine's push already typed. The build compares the options in `joey.c`
+  with those that the given Stratum reads now, before its first step, and names what is missing (89 cases, eight planted faults, all seen).
+
+**Scenarios that could have passed for the wrong reason.** `ls-power`, `ls-corvus-kept`, `ls-first-start` and `ls-nora-kept` each show that something is saved because somebody asked. With a clock that saves anyway they would be green without it. They run with the clock off now.
+
+**What was run.** Stratum: 50 planted faults, all seen, on five machines; of its CI's 33 jobs 32 are green, and the last, the thread sanitizer on macOS, never got a machine. The kernel: each of seven planted faults of the ager is seen. An eighth was not, and rightly: it was planted in the dead line above. The readers of the word: 54 faults, all seen. The version before the reviews went through the Mac whole, 54 minutes. The final version, ef3cb3cf4 with Stratum 7d8dee0e, went through it again: the suite 3457 of 3460, three skipped because that machine lacks what they ask for, as before.
+
+`ls-power-cut` cuts the power twice in one run. With both clocks off, 10 s after the last line was written, the start behind it finds the system's file empty (the server had been told to empty it, and the new line lay in the kernel still, although another program had the whole pool saved in between) and the home's file not there at all. With the clocks, and the same 10 s, all three files have their line: one written and closed, one that a program holds open in the home, one that a program holds open on the system's mount. `ls-power`, `ls-nora-kept`, `ls-corvus-kept` and `ls-ci` passed behind it, 44 minutes in all.
+
+The 20 host programs of the C library, which GitHub skips for want of its sources, passed on the Mac on the tree that lands.
+
+**The review.** Round 56A (Opus, the same family as the author): one finding of the second severity, two of the third, five of the fourth, none of the first, all accepted.
+
+- The serious one: a program asks how long its file is, the answer is made, the ager lands the bytes that the kernel held, and the look at those bytes comes too late. The program gets the old end, writes there, and overwrites its own last bytes. The look comes first now, and a stat by name asks again when something happened to the file in between.
+- Whoever waited for the ager's flush did so in a loop that never slept and that no signal could end. It sleeps now, and a signal ends it.
+- An append sent beside a flush of the same file could reach the server first. With a save between the two and a power cut behind it, zeros would stand where the older bytes belong. It waits now. The design said that an append never waits; it was written for descriptors that two threads share, and with the ager every slow writer would meet that case once a second.
+- While I wrote the tests I found the same order broken in a second place: an append for which the kernel had no room went through ahead of the bytes it continues. That is older than this work.
+
+Eleven kernel tests came with the cures. On GitHub's machines the suites gave the answers of `main`, and 22 of 23 planted faults were seen; the 23rd had not compiled, a mistake of its planting, and was run again with the next set.
+
+**Round 56B**, on the cures: none of the first two severities, two of the third, four of the fourth, all accepted.
+
+- The scenario above.
+- A program that was stopped (Ctrl-Z, a debugger) with its flush on the way kept its place as the file's one flusher until somebody continued it, and with it everybody who wrote to the file or looked at it, and the closer of its session. A stop waits for the flush now, as it does on Linux. Taking the request back instead was my first plan, and it does not work: the wait for the server's answer to that holds the same place.
+- Whoever waited for a flush looked again after 1, 2, 4 and up to 64 ms, so a wait could last twice the flush. They are woken now. A reader waits for the bytes that stood when it came and not for those that a busy writer adds meanwhile.
+- The ager queued a job beside a flush that was on its way already.
+- Two helpers of the scenarios let a failure line pass when it came in one read with the line that they waited for. They look at what stood in front of it now. The obvious cure, the failure's arm first, would have turned good runs red: some callers' failure pattern also fits the good line.
+
+Six kernel tests and 15 planted faults came with that. On GitHub's machines the suites at 1, 4 and 8 processors failed and skipped the same tests as `main`, and all 38 faults planted by then were seen, each by its own test.
+
+**Round 56C**, on these cures: nothing of the first three severities, three of the fourth, all cured.
+
+- One long write under pressure is many flushes, and a stop that waits for a flush waited for all of them, up to 2 GiB. The call parks between two pieces now, as it does for a signal.
+- Four of the cures had a half that no test and no planted fault saw. The tests hold those halves now, and nine more faults are planted in them.
+- Texts that said something else than the code. The model of a stop (`specs/debug_stop.tla`) knows flushes now, and what a stop does when the server is silent.
+
+The last set on GitHub is of the final version merged with `main` (b2927e0f1): 19 of 19 faults seen, the new tests green at 1, 4 and 8 processors, the lean build and the undefined-behaviour sanitizer clean, the check of the kernel's stack passed in each of the 14 builds that make it. Test by test the suites fail what `main` fails, 73 of 3460, for want of programs to start. The control of that comparison is the one of the run before, on the same commit of `main`: this time its machine could not fetch a key and built nothing. TLC: 25 of 25 configurations of the stop as claimed, and 35 of 35 of the terminal. All 97 host programs were judged on `main` and on this branch: the same 14 are red on both, because GitHub's machine lacks what they need. 13 of them run on the Mac; `netd-faults` is a run of its own.
+
+**What it costs.** Two waits that were not there. An append waits when a flush of the same file is on its way, or the later bytes could reach the disk without the earlier ones. A Ctrl-Z waits for one save that is on its way, at most 256 KiB of it.
+
+**What it does not cover.** A program's bytes that are still in the program: that is the program's own business. A disk that lies about what it has kept. And about six seconds are about six seconds: a commit that fails is tried again later, and later still.
+
+---
+
 ## 2026-12-29 -- aux: a theme picked while a program prints, and a review of the one flow
 
 **The theme.** A tile and its terminal are two processes. When a theme is picked, the rows that are on their way between them are in the old colours, and nothing on the wire says where the new ones begin. Five such rows stayed in the history on the test bench. halcyond reads it from the cells now: a colour that only the later palette has, or its plain cell. That is a guess, and the dossier names its gaps. A palette was also handed from one thread of the terminal to the other in pieces; it goes under a lock now, as the size did already.
