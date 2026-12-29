@@ -3896,7 +3896,10 @@ static u64 wb_sweep(u64 now) {
                 // counted with the job (p9_attached_closes_wait).
                 struct dev9p_priv *h = priv_of(due[k]);
                 if (lock_flush_give(h, due[k], /*release_locks=*/false,
-                                    /*staged=*/true) == 0) continue;
+                                    /*staged=*/true) == 0) {
+                    wb_test_window(DEV9P_WINDOW_GIVEN);
+                    continue;
+                }
                 // No memory, or a test's bare client: a second later again.
                 spin_lock(&h->wb_lock);
                 h->wb_aging = false;

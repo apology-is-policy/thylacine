@@ -455,6 +455,27 @@ static u32 wbc_sum(void) {
 
 // Another file of the session with WBC_LEN bytes held. The server gives every file one
 // number, so two of them need generations (rec.gens).
+// The session's receive: it sleeps, as a pipe's does, while the server holds its answers
+// back.
+static struct p9_transport_ops g_wbc_ops;
+static struct Rendez           g_wbc_answer;    // starts zeroed, as rendez_init leaves it
+static bool                    g_wbc_mute;
+
+static int wbc_answers(void *arg) {
+    (void)arg;
+    return __atomic_load_n(&g_wbc_mute, __ATOMIC_ACQUIRE) ? 0 : 1;
+}
+
+static int wbc_recv(void *ctx, u8 *buf, size_t cap) {
+    if (!wbc_answers(NULL) && sleep(&g_wbc_answer, wbc_answers, NULL) != SLEEP_OK) return -1;
+    return g_wbc_ops.recv(ctx, buf, cap);
+}
+
+static void wbc_mute(bool on) {
+    __atomic_store_n(&g_wbc_mute, on, __ATOMIC_RELEASE);
+    if (!on) (void)wakeup(&g_wbc_answer);
+}
+
 static struct Spoor *wbc_file(struct wbc *w) {
     struct Spoor *nc = spoor_clone(w->root);
     if (!nc) return NULL;
@@ -479,7 +500,10 @@ static bool wbc_open_as(struct wbc *w, bool gens) {
     g_wire_rec = &g_rec_a;
     g_wire_n   = 0;
     if (p9_mq_loopback_init(fx_mq_a(), rec_responder, &g_rec_a) != 0) return false;
-    w->a = closer_session(p9_mq_loopback_ops_for(fx_mq_a()));
+    g_wbc_ops = p9_mq_loopback_ops_for(fx_mq_a());
+    struct p9_transport_ops ops = g_wbc_ops;
+    ops.recv = wbc_recv;
+    w->a = closer_session(ops);
     if (!w->a) { p9_mq_loopback_destroy(fx_mq_a()); return false; }
     w->root = p9_attached_root_spoor(w->a);
     ((struct dev9p_priv *)w->root->aux)->attached_owner = w->a;
@@ -1037,6 +1061,46 @@ void test_p9_closer_an_old_runs_job_clunks_before_it_is_done(void) {
     TEST_EXPECT_EQ(rec.owed, 1ull, "while the job is still owed");
 }
 
+// A run queued, the open is the job's and the program's: the sweep keeps no reference. One
+// that it gave back later could be the last, and send the Tclunk where nobody counts it as
+// owed. Here both of the others are gone before the sweep goes on.
+static struct wbc *g_wbg;               // NULL: the hook has run
+static bool        g_wbg_over, g_wbg_clunked;
+
+static void wbg_others_go(void *arg) {
+    struct wbc *w = (struct wbc *)arg;
+    spoor_clunk(w->f);                         // the program's
+    TEST_YIELD_UNTIL_SOFT(closer_quiet());     // and the job's
+    g_wbg_over    = closer_quiet();
+    g_wbg_clunked = srv_clunked(&g_rec_a, w->fid);
+    g_wbg         = NULL;
+}
+
+void test_p9_closer_the_sweep_keeps_no_open(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct wbc w = {0};
+    bool opened = wbc_open(&w);
+    g_wbg      = &w;
+    g_wbg_over = g_wbg_clunked = false;
+    if (opened) {
+        dev9p_wb_test_window(DEV9P_WINDOW_GIVEN, wbg_others_go, &w);
+        (void)dev9p_wb_sweep_for_test(dev9p_wb_since_for_test(w.f) + DEV9P_WB_AGE_NS);
+        dev9p_wb_test_window(DEV9P_WINDOW_GIVEN, NULL, NULL);
+        if (g_wbg) spoor_clunk(w.f);
+        TEST_YIELD_UNTIL_SOFT(srv_clunked(&g_rec_a, w.fid) && closer_quiet());
+    }
+    struct srv_rec rec; rec_take(&rec);
+    wbc_end(&w);
+    TEST_YIELD_UNTIL_SOFT(closer_quiet());
+
+    TEST_ASSERT(opened, "a staged file on a closer session");
+    TEST_ASSERT(g_wbg == NULL, "premise: the sweep queued its run");
+    TEST_ASSERT(g_wbg_over, "premise: the job is over before the sweep goes on");
+    TEST_ASSERT(g_wbg_clunked, "and the open with it");
+    TEST_EXPECT_EQ((u64)rec.nwrite, 1ull, "the run was sent");
+    TEST_EXPECT_EQ((u64)rec.nclunk, 1ull, "and one Tclunk");
+}
+
 // A run that a program's own flush has in the air is on its way: the ager queues no job
 // beside it. A caught note can end that flush, so it looks again a second later.
 void test_p9_closer_an_old_run_in_the_air_is_not_queued(void) {
@@ -1121,7 +1185,8 @@ void test_p9_closer_a_flush_job_owes_one_run(void) {
 // A program that is stopped (^Z) with its flush in the air holds nobody up. The stop waits
 // for the flush, so the file's writer goes on when the server has answered; the program
 // parks behind it, with nothing in its hands, and its fsync ends well when it is continued.
-// 0: stopped while the flush waits for room. 1: with its Twrite sent.
+// 0: stopped while the flush waits for room. 1: with its Twrite sent, another thread the
+// session's reader. 2: the reader itself, asleep in the receive, which a stop unwinds.
 static struct test_dying g_wbs_peer;
 static int               g_wbs_rc;
 static long              g_wbs_got;
@@ -1149,8 +1214,6 @@ static bool wbs_stop_parked(const struct test_dying *d) {
     return v.present && v.state == THREAD_SLEEPING && v.on_debug_rendez;
 }
 
-static int wbs_never(void *arg) { (void)arg; return 0; }
-
 // *done: it ended by itself.
 static void wbs_finish(struct test_dying *d, bool *done) {
     TEST_YIELD_UNTIL_SOFT(test_dying_done(d));
@@ -1161,11 +1224,11 @@ static void wbs_finish(struct test_dying *d, bool *done) {
 }
 
 void test_p9_closer_a_stop_waits_for_the_flush(void) {
-    for (u32 i = 0; i < 2; i++) {
+    for (u32 i = 0; i < 3; i++) {
         TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
         struct wbc w = {0};
         bool opened = wbc_open(&w), started = false, waits = false, wrote = false, parked = false,
-             peer = false, synced = false;
+             peer = false, synced = false, woken = false, sleeps_on = false;
         u32  air = 0, seats = 1, held = 0;
         g_wbs_rc  = 1;
         g_wbs_got = 0;
@@ -1173,20 +1236,26 @@ void test_p9_closer_a_stop_waits_for_the_flush(void) {
             struct p9_client  *c = w.a->client;
             struct dev9p_priv *p = (struct dev9p_priv *)w.f->aux;
             g_t1_spoor = w.f;
-            if (i == 0) closer_stall(c);
-            else        hold_reader(c, true);
+            if (i == 0)      closer_stall(c);
+            else if (i == 1) hold_reader(c, true);
+            else             wbc_mute(true);
             started = test_dying_start(&g_wbc_thread, wbs_fsync, NULL, /*dead_now=*/false);
             TEST_YIELD_UNTIL_SOFT(!started || (test_dying_parked(&g_wbc_thread) &&
                                                (i ? wbc_nwrite() == 1u : closer_send_waits(c))));
             waits = started && test_dying_parked(&g_wbc_thread);
             air   = wbc_nwrite();
+            struct test_thread_view v = test_dying_view(&g_wbc_thread);
+            const u64 seen = v.nsched;
             if (started) wbs_stop(&g_wbc_thread, true);
-            struct Rendez r;
-            rendez_init(&r);
-            (void)tsleep(&r, wbs_never, NULL, timer_now_ns() + 20000000ull);   // it has seen it
+            TEST_YIELD_UNTIL_SOFT(!started || (test_dying_view(&g_wbc_thread).nsched != seen &&
+                                               test_dying_parked(&g_wbc_thread)));
+            v         = test_dying_view(&g_wbc_thread);
+            woken     = v.present && v.nsched != seen;
+            sleeps_on = v.present && v.state == THREAD_SLEEPING && !v.on_debug_rendez;
             peer = test_dying_start(&g_wbs_peer, wbs_append, NULL, /*dead_now=*/false);
             TEST_YIELD_UNTIL_SOFT(!peer || test_dying_parked(&g_wbs_peer) || test_dying_done(&g_wbs_peer));
-            wbc_unstall(&w);
+            if (i == 2) wbc_mute(false);
+            else        wbc_unstall(&w);
             if (peer) wbs_finish(&g_wbs_peer, &wrote);
             TEST_YIELD_UNTIL_SOFT(!started || wbs_stop_parked(&g_wbc_thread) || test_dying_done(&g_wbc_thread));
             parked = started && wbs_stop_parked(&g_wbc_thread);
@@ -1204,7 +1273,9 @@ void test_p9_closer_a_stop_waits_for_the_flush(void) {
 
         TEST_ASSERT(opened && started && peer, "a staged file, its program's fsync, and a writer");
         TEST_ASSERT(waits, "premise: the fsync's flush waits");
-        TEST_EXPECT_EQ((u64)air, (u64)i, i ? "with its Twrite sent" : "for room to send it");
+        TEST_EXPECT_EQ((u64)air, i ? 1ull : 0ull, i ? "with its Twrite sent" : "for room to send it");
+        TEST_ASSERT(woken, "premise: the stop wakes it");
+        TEST_ASSERT(sleeps_on, "and it sleeps on for its server");
         TEST_ASSERT(wrote, "the writer goes on, though the program is stopped");
         TEST_EXPECT_EQ((u64)g_wbs_got, 16ull, "with all it wrote");
         TEST_ASSERT(parked, "the stop parks the program behind its flush");

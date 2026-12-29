@@ -785,17 +785,18 @@ note at all, so the EINTR is for a leg under an open with OINTR or an F_SETLKW.
 
 **What a wait owes.** Runs are numbered from 1 (`wb_run`, moved in `wb_write_prepare` where one
 begins). `wb_flush_locked` is for who owes what was written before it came (an fsync, an
-observing leg, a closer's job): it waits for the run that stands, and one begun behind it is
+observing leg, a lock's release, a closer's job; a writer whose run is full, with nobody's in the air): it waits for the run that stands, and one begun behind it is
 nobody's debt, or a busy writer would hold a reader up for ever. `wb_flush_all_locked` is for who changes the
 file or who may write it (a write that goes through, a wstat, a changing leg, a Loom
 registration, the last descriptor's close): on 0 nothing is held and nothing in the air. Tests:
-`dev9p.wb_flush_wait_sleeps`, `.wb_flush_wait_owes_the_run_it_met`,
+`dev9p.wb_flush_wait_sleeps`, `.wb_flush_wait_owes_the_run_it_met` (each of these but the job and the full run),
 `.wb_flush_wait_ends_for_a_caught_note`.
 
 **A stop waits for a flush** (DEBUG-FS-DESIGN 5c.8). `wb_flush_try_locked` sets the thread's
 `stop_held` around `wb_write_run`, so a program under Ctrl-Z or a debugger parks behind its flush
 ([[sub-kernel-rendez]]): parked inside, it would keep the flusher's place, and with it the file's writers and
-readers and its session's closer (`p9_closer.a_stop_waits_for_the_flush`).
+readers and its session's closer (`p9_closer.a_stop_waits_for_the_flush`). A write of many steps can flush often, so
+its loop parks between two ([[sub-kernel-syscall-dispatch]]).
 
 A duplicate flush would be UNSOUND, not
 redundant: it completes while the first flusher's stale residual chunks
@@ -834,7 +835,7 @@ caught note may yet end that flush with the run kept. On a closer a flush ends i
 and `p9_attached_closes_owed` gives it nothing to wait for). A run begun meanwhile was passed over for the mark,
 so the job arms the ager when one stands as it clears `wb_aging`. A refusal
 latches on the holder and in the client's record as every flush's does. Tests:
-`p9_closer.an_old_run_lands`, `.an_old_run_is_queued_once`, `.old_runs_land_in_their_turn`,
+`p9_closer.an_old_run_lands`, `.the_sweep_keeps_no_open`, `.an_old_run_is_queued_once`, `.old_runs_land_in_their_turn`,
 `.old_runs_past_one_look_land`, `.an_old_run_without_a_job_is_tried_again`,
 `.a_run_behind_the_look_arms_the_ager`, `.an_old_run_in_the_air_is_not_queued`, `.a_flush_job_owes_one_run`,
 `.an_old_runs_job_clunks_before_it_is_done`; `.the_ager_lands_a_run_by_itself` runs the thread's own body

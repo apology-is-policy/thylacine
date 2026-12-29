@@ -727,6 +727,12 @@ input.)
 
 ## Tests
 
+The write-behind tests' session (`wbc_open`) has a receive that can be left asleep (`wbc_mute`): the loopback's
+own answers an empty ring with an end of file, so without that no test had an elected reader that sleeps, as every
+flusher on a quiet session is one (`p9_closer.a_stop_waits_for_the_flush`, its third round). `DEV9P_WINDOW_GIVEN`
+stands behind each run that the ager's sweep has queued: `p9_closer.the_sweep_keeps_no_open` ends the job and the
+program's open there, and finds the Tclunk sent before the sweep goes on.
+
 `kernel/test/test_9p_closer.c` (`p9_closer.*`, 2026-09-29, each seen red by a
 sabotage). The unlock legs (2026-11-06; for the wait for room, 2026-12-25):
 `unlock_waits_for_room`, `close_unlock_waits_for_room` and `closer_unlock_waits_for_room`. In

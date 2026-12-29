@@ -11802,15 +11802,35 @@ void test_dev9p_wb_dying_waiter_leaves_flush_wait(void) {
     TEST_EXPECT_EQ((u64)(s64)crc, 0ull, "and lost nothing");
 }
 
-// The rest of the same wait, an fsync's and an append's: a flush another thread has in
-// the air. It is one sleep, which the flush's end ends. The append is held then: beside
+// The rest of the same wait: a flush another thread has in the air. It is one sleep, which the flush's end ends. The append is held then: beside
 // the run on the wire, it could reach the server first.
 static u8  *g_wbf_chunk;
 static long g_wbf_rc;
 
-static void wbf_op(void *arg) {        // an fsync, an append, or a write inside the file
-    g_wbf_rc = arg ? dev9p.write(g_wbd_spoor, g_wbf_chunk + 256, 256, arg == (void *)1 ? 256 : 0)
-                   : (long)dev9p.fsync(g_wbd_spoor, 0);
+enum wbf_call {
+    WBF_FSYNC, WBF_APPEND, WBF_INSIDE,             // the holder's: a write inside the file
+    WBF_UNLOCK, WBF_TRUNCATE, WBF_RING, WBF_CLOSE,
+    WBF_PEER_FSYNC, WBF_PEER_WRITE,                // another open's, by its leg
+    WBF_CALLS
+};
+#define WBF_ARG(call) ((void *)(u64)(call))
+static struct Spoor *g_wbf_peer;       // that open
+
+static void wbf_op(void *arg) {
+    struct Spoor *f = g_wbd_spoor;
+    const u8     *b = g_wbf_chunk + 256;
+    switch ((enum wbf_call)(u64)arg) {
+    case WBF_FSYNC:      g_wbf_rc = dev9p.fsync(f, 0);                          break;
+    case WBF_APPEND:     g_wbf_rc = dev9p.write(f, b, 256, 256);                break;
+    case WBF_INSIDE:     g_wbf_rc = dev9p.write(f, b, 256, 0);                  break;
+    case WBF_UNLOCK:     g_wbf_rc = dev9p.lock_sync(f, DEV_LOCK_SYNC_RELEASE);  break;
+    case WBF_TRUNCATE:   g_wbf_rc = dev9p.wstat_native(f, T_WSTAT_SIZE, 0, 0, 0, 0, NULL); break;
+    case WBF_RING:       g_wbf_rc = dev9p_loom_register(f);                     break;
+    case WBF_CLOSE:      g_wbf_rc = dev9p.fd_close(f, true);                    break;
+    case WBF_PEER_FSYNC: g_wbf_rc = dev9p.fsync(g_wbf_peer, 0);                 break;
+    case WBF_PEER_WRITE: g_wbf_rc = dev9p.write(g_wbf_peer, b, 256, 0);         break;
+    case WBF_CALLS:      break;
+    }
 }
 
 static long wbf_noted(void *arg) { wbf_op(arg); return g_wbf_rc; }
@@ -11823,12 +11843,14 @@ static void wbf_peer_ends(void *arg) {
         dev9p_wb_test_flight(g_wbd_spoor, DEV9P_FLIGHT_GIVEN_UP);
 }
 
-static struct Spoor *wbf_begin(struct Spoor **root) {
+static struct Spoor *wbf_begin(struct Spoor **root, bool peer) {
+    g_wbf_peer  = NULL;
     g_wbf_chunk = wb_scratch();
     if (!g_wbf_chunk) return NULL;
     for (u32 i = 0; i < 512; i++) g_wbf_chunk[i] = wb_pat(i);
     struct Spoor *f = wb_make_created(root);
     if (!f) return NULL;
+    if (peer && !(g_wbf_peer = m23_peer(*root, 2 /*ORDWR*/))) return NULL;
     wb_wire_reset();
     g_twrite_pat_on = true;
     struct dev9p_priv *fp = dev9p_priv_of(f);
@@ -11843,11 +11865,12 @@ static struct Spoor *wbf_begin(struct Spoor **root) {
 void test_dev9p_wb_flush_wait_sleeps(void) {
     for (u32 i = 0; i < 2; i++) {
         struct Spoor *root = NULL;
-        struct Spoor *f = wbf_begin(&root);
+        struct Spoor *f = wbf_begin(&root, false);
         TEST_ASSERT(f != NULL, "a held run, and a flush of it in the air");
         struct dev9p_priv *fp = dev9p_priv_of(f);
         u64  s0 = dev9p_wb_flush_sleeps();
-        bool started = test_dying_start(&g_wbd_thread, wbf_op, i ? (void *)1 : NULL, /*dead_now=*/false);
+        bool started = test_dying_start(&g_wbd_thread, wbf_op, WBF_ARG(i ? WBF_APPEND : WBF_FSYNC),
+                                        /*dead_now=*/false);
         struct Rendez r;
         rendez_init(&r);
         if (started) TEST_YIELD_UNTIL_SOFT(dev9p_wb_flush_sleeps() > s0);
@@ -11889,15 +11912,27 @@ void test_dev9p_wb_flush_wait_sleeps(void) {
 }
 
 // The flush lands, and before the waiter runs the file's writer has the next one in the
-// air. An fsync owes what was written before it: it is over. A write inside the file has
-// to find nothing in the air, or a stale chunk could land upon it: it waits on.
+// air. A call that observes owes what was written before it: it is over. One that changes
+// the file has to find nothing in the air, or a stale chunk could land upon it: it waits
+// on. Both forms at each place that chooses one, and by a leg from another open.
 void test_dev9p_wb_flush_wait_owes_the_run_it_met(void) {
-    for (u32 i = 0; i < 2; i++) {
+    static const struct { bool all; u32 sent; const char *what; } want[WBF_CALLS] = {
+        [WBF_FSYNC]      = { false, 0, "an fsync" },
+        [WBF_INSIDE]     = { true,  1, "a write inside the file" },
+        [WBF_UNLOCK]     = { false, 0, "a lock's release" },
+        [WBF_TRUNCATE]   = { true,  0, "a truncate" },
+        [WBF_RING]       = { true,  0, "a ring's registration" },
+        [WBF_CLOSE]      = { true,  0, "the last descriptor's close" },
+        [WBF_PEER_FSYNC] = { false, 0, "another open's fsync" },
+        [WBF_PEER_WRITE] = { true,  1, "another open's write" },
+    };
+    for (u32 i = 0; i < WBF_CALLS; i++) {
+        if (!want[i].what) continue;              // an append: held, see above
         struct Spoor *root = NULL;
-        struct Spoor *f = wbf_begin(&root);
+        struct Spoor *f = wbf_begin(&root, i >= WBF_PEER_FSYNC);
         TEST_ASSERT(f != NULL, "a held run, and a flush of it in the air");
         u64  s0 = dev9p_wb_flush_sleeps();
-        bool started = test_dying_start(&g_wbd_thread, wbf_op, i ? (void *)2 : NULL, /*dead_now=*/false);
+        bool started = test_dying_start(&g_wbd_thread, wbf_op, WBF_ARG(i), /*dead_now=*/false);
         if (started) TEST_YIELD_UNTIL_SOFT(dev9p_wb_flush_sleeps() > s0);
         dev9p_wb_test_flight(f, DEV9P_FLIGHT_NEXT);
         if (started) TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_wbd_thread) || dev9p_wb_flush_sleeps() > s0 + 1);
@@ -11915,16 +11950,18 @@ void test_dev9p_wb_flush_wait_owes_the_run_it_met(void) {
             test_dying_reap(&g_wbd_thread);
         }
         u32 seen1 = g_twrite_seen;
-        int fcc   = d9_close(f);
-        wb_test_end(root);
+        int pcc   = g_wbf_peer ? d9_close(g_wbf_peer) : 0;
+        int fcc   = i == WBF_CLOSE ? spoor_clunk_rc(f) : d9_close(f);
+        m23_end(root);
 
         TEST_ASSERT(started, "a thread a death can reach");
-        TEST_EXPECT_EQ(slept, i ? 2ull : 1ull, "it waits for each flush it owes");
-        TEST_ASSERT(early == (i == 0), "and for no other");
+        TEST_EXPECT_EQ(slept, want[i].all ? 2ull : 1ull, want[i].what);
+        TEST_ASSERT(early == !want[i].all, "it waits for each flush it owes, and for no other");
         TEST_EXPECT_EQ((u64)seen0, 0ull, "with nothing sent beside one");
         TEST_ASSERT(done, "then it ends");
-        TEST_EXPECT_EQ((u64)g_wbf_rc, i ? 256ull : 0ull, "well");
-        TEST_EXPECT_EQ((u64)seen1, (u64)i, "the write goes to the server itself");
+        TEST_EXPECT_EQ((u64)g_wbf_rc, want[i].sent ? 256ull : 0ull, "well");
+        TEST_EXPECT_EQ((u64)seen1, (u64)want[i].sent, "a write goes to the server itself");
+        TEST_EXPECT_EQ((u64)(s64)pcc, 0ull, "the other open closes");
         TEST_EXPECT_EQ((u64)(s64)fcc, 0ull, "the close loses nothing");
     }
 }
@@ -11934,12 +11971,12 @@ void test_dev9p_wb_flush_wait_owes_the_run_it_met(void) {
 void test_dev9p_wb_flush_wait_ends_for_a_caught_note(void) {
     for (u32 i = 0; i < 2; i++) {
         struct Spoor *root = NULL;
-        struct Spoor *f = wbf_begin(&root);
+        struct Spoor *f = wbf_begin(&root, false);
         TEST_ASSERT(f != NULL, "a held run, and a flush of it in the air");
         struct dev9p_priv *fp = dev9p_priv_of(f);
         struct Proc *p = test_caught_proc(/*linux_pheno=*/true);
         struct test_caught_leg leg = test_caught_run(p, wbf_noted, NULL, wbf_peer_ends,
-                                                     i ? (void *)1 : NULL, false);
+                                                     WBF_ARG(i ? WBF_APPEND : WBF_FSYNC), false);
         u32 len  = fp->wb_len;
         u32 seen = g_twrite_seen;
         wbf_peer_ends(NULL);

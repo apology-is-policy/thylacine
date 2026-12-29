@@ -759,6 +759,8 @@ static void intr_job_stop_sleeper(struct Rendez *r) {
 // A thread that others wait for puts a stop off (Thread.stop_held): the stop's wake finds
 // it asleep and it sleeps on, in sleep() and in tsleep(), until what it waits for comes.
 // The first sleep behind that parks for the stop.
+// (tsleep with no deadline is sleep's loop, so the timed round has one, past every wait here.)
+#define HELD_FAR_NS (600ull * 1000000000ull)
 static volatile bool g_held_go;
 static bool          g_held_timed;
 static int held_cond(void *arg) { (void)arg; return g_held_go ? 1 : 0; }
@@ -767,7 +769,8 @@ static void held_consumer_entry(void) {
     current_thread()->stop_held = true;
     g_intr_run_cnt++;                            // -> 1
     g_intr_sleep_rc = g_held_timed
-        ? (tsleep(&g_intr_rendez, held_cond, NULL, 0) == TSLEEP_AWOKEN ? SLEEP_OK : SLEEP_INTR)
+        ? (tsleep(&g_intr_rendez, held_cond, NULL, timer_now_ns() + HELD_FAR_NS) == TSLEEP_AWOKEN
+               ? SLEEP_OK : SLEEP_INTR)
         : sleep(&g_intr_rendez, held_cond, NULL);
     current_thread()->stop_held = false;
     g_intr_run_cnt++;                            // -> 2

@@ -1422,6 +1422,10 @@ the handle up first), SYS_VECTOR_IO, and a guest's readv and writev (by way of
   whether its thread is to die, and gives way if its CPU was asked to reschedule
   (`sched_yield_if_asked`): nothing there has to sleep, and a syscall body is not
   preempted, so 2 GiB to `/dev/null` would hold the CPU for as long as the copies take.
+  A stop parks it there too, the rest undone, and it goes on when it is continued: a
+  Dev need not sleep, and the flush of a held write puts a stop off
+  (`thread_stop_requested`; DEBUG-FS-DESIGN 5c.8). It holds its reference to the file
+  and no stage.
 - One call moves 0x7ffff000 bytes at most, as on Linux, so none is without end.
 
 Until 2026-12-23 each call was one step, clamped to 128 KiB, and a vector ended at
@@ -1430,7 +1434,8 @@ its first short step: a writev of 8 KiB on a pipe stopped at 4, one of more than
 (B-3k audit R2K-1). Programs that take a short write for a full disk or a dead peer
 lost the rest. Tests: `vivarium.a_vector_is_one_transfer` (steps, offsets, cursor),
 `pipe.a_long_write_is_whole`, `sys_prw.no_room_for_the_stage`,
-`sys_prw.a_short_answer_goes_on`, `sys_prw.a_long_call_gives_way`.
+`sys_prw.a_short_answer_goes_on`, `sys_prw.a_long_call_gives_way`,
+`sys_prw.a_long_call_parks_for_a_stop`.
 
 (A call with both a dead
 descriptor and an unmapped buffer is EBADF, as on Linux; until 2026-12-23 the

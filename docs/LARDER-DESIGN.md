@@ -863,9 +863,10 @@ Fuchsia minfs writeback) all buffer client-side under close-to-open.
   list (`wb_waiters`) that whoever ends a flight wakes behind the unlock
   (`wb_unlock`), hooked before the lock is let go, so no end is missed (I-9).
   How much it waits for depends on what it owes. Runs are numbered (`wb_run`):
-  an fsync, an observing leg and a closer's job owe what was written before
-  they came, and wait for that run alone, however busy the writer behind it
-  is. A write that goes through, a wstat, a changing leg, a registration with
+  an fsync, an observing leg, a lock's release and a closer's job owe what was
+  written before they came, and wait for that run alone, however busy the writer
+  behind it is. (A writer whose run is full lands that one, with nobody's in the
+  air.) A write that goes through, a wstat, a changing leg, a registration with
   Loom and the last descriptor's close change what the file is or who may
   write it, and need nothing held and nothing in the air. The flusher
   may be a closer with the ager's job (12.7), so a program with one thread

@@ -373,6 +373,7 @@ enum dev9p_window {
     DEV9P_WINDOW_SWEEP,     // the ager, behind its look at every holder
     DEV9P_WINDOW_REPORT,    // an fsync of a plain file, between its leg and its loss report
     DEV9P_WINDOW_SERVE,     // an fstat, behind the Larder's answer
+    DEV9P_WINDOW_GIVEN,     // the ager, behind a run it queued
     DEV9P_WINDOWS
 };
 void dev9p_wb_test_window(enum dev9p_window w, void (*fn)(void *), void *arg);

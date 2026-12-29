@@ -4674,6 +4674,8 @@ struct test_case g_tests[] = {
                                        test_p9_closer_a_run_behind_the_look_arms_the_ager, false, NULL },
     { "p9_closer.an_old_runs_job_clunks_before_it_is_done",
                                        test_p9_closer_an_old_runs_job_clunks_before_it_is_done, false, NULL },
+    { "p9_closer.the_sweep_keeps_no_open",
+                                       test_p9_closer_the_sweep_keeps_no_open, false, NULL },
     { "p9_closer.an_old_run_in_the_air_is_not_queued",
                                        test_p9_closer_an_old_run_in_the_air_is_not_queued, false, NULL },
     { "p9_closer.a_flush_job_owes_one_run",
@@ -5157,6 +5159,7 @@ struct test_case g_tests[] = {
     { "sys_prw.no_room_for_the_stage",                  test_sys_prw_no_room_for_the_stage,                  false, NULL },
     { "sys_prw.a_short_answer_goes_on",                 test_sys_prw_a_short_answer_goes_on,                 false, NULL },
     { "sys_prw.a_long_call_gives_way",                  test_sys_prw_a_long_call_gives_way,                  false, NULL },
+    { "sys_prw.a_long_call_parks_for_a_stop",           test_sys_prw_a_long_call_parks_for_a_stop,           false, NULL },
     { "sys_pipe.dup_spoor_handle_acquires_ref",        test_sys_pipe_dup_spoor_handle_acquires_ref,        false, NULL },
     { "sys_pipe.full_table_publishes_nothing",         test_sys_pipe_full_table_publishes_nothing,         false, NULL },
     { "sys_pipe.ring_comes_out_of_the_pool",          test_sys_pipe_ring_comes_out_of_the_pool,          false, NULL },
@@ -6829,6 +6832,7 @@ void test_run_all(void) {
             if (wb_knobs & DEV9P_TEST_KNOB_BUFFER)        uart_puts("run-buffer,");
             static const char *const windows[DEV9P_WINDOWS] = {
                 "look-window,", "leg-window,", "sweep-window,", "report-window,", "serve-window,",
+                "given-window,",
             };
             for (u32 w = 0; w < DEV9P_WINDOWS; w++)
                 if (wb_knobs & (DEV9P_TEST_KNOB_WINDOW << w)) uart_puts(windows[w]);

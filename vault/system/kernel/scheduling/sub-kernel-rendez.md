@@ -202,7 +202,9 @@ the backref stays valid until it resumes.
   restart. Gated `r != &t->debug_rendez` so the nested park cannot
   recurse. `stop_held` puts the stop off to the first sleep behind it, for the one
   thread that others wait for while it waits: a flusher of held writes
-  ([[sub-kernel-ninep-dev9p]]; DEBUG-FS-DESIGN 5c.8; `rendez.a_held_stop_parks_no_sleep`).
+  ([[sub-kernel-ninep-dev9p]]; DEBUG-FS-DESIGN 5c.8; `rendez.a_held_stop_parks_no_sleep`, whose timed
+  round has a deadline, since `tsleep` without one is `sleep`'s loop and its detour). Where no sleep need
+  follow, the caller parks by itself ([[sub-kernel-syscall-dispatch]], the steps of a long transfer).
 - **The 9P client's unwind** (8c-3; ARCH 8.8.1.1). A sleep with
   `stop_unwinds` set does not park for a stop: the detour returns
   `SLEEP_INTR` and latches `stop_unwound`, and the client releases the
