@@ -355,6 +355,33 @@ memory when a test asks for that, and counts what a thread holds. It is a file, 
 sibling has to be given it in every checker that builds it (`tools/test-host-checkers.sh` runs them).
 Images with little memory left are asked for by `ls-halcyon-session-short`, in a session that login starts.
 
+## Which tile the header's x leaves (2026-12-29)
+
+`x` and the tile menu's Close act on every tile but the session's last
+(HALCYON-INSTRUMENT 6.5; the operator's vote: a pane goes with its only tile
+while others are open). `tiles::ends_the_session(tiles.keys(), id)` says which
+that is: the one terminal in the session's own map, the same map that
+`when_none_is_left` ends the session by. It is asked at the press, when the
+menu opens, and again when the running-close dialog resolves.
+
+The layout file cannot answer it. The console's leaf stays hosted behind the
+session, so the first workspace is listed with no tile of the session on it,
+and a rule "another workspace is live" let the x of the last tile on workspace 2
+log the person out. A program's own pane beside the last terminal is no
+reason to close that terminal either: it would go with the session. A program's
+own pane is not in the map, so its x always closes it.
+
+`count` (a tile's place in its stack) is still what the header shows, and what
+the console renderer goes by for its OWN tile, which leaves only out of a stack
+(`main.rs`; other panes on the console close by their x).
+Super+Shift+Q asks nothing of this: `pending_close`'s third field is false for
+it.
+
+Witnesses: `tiles::only_the_sessions_one_terminal_is_protected`, the menu's
+`the_tile_menu_offers_restart_and_close_by_state_and_skips_the_disabled`, and
+`ls-halcyon-manual` 8b (a pane's only tile closes) and 17c (the last tile on
+workspace 2, with workspace 1 listed, does not).
+
 ## Compositor gone: the console renderer re-attaches (December 15, M86 d)
 
 In renderer mode (main.rs) a `TapError::Gone` from the console surface's event
@@ -2832,7 +2859,7 @@ Stack arm lays out only the shown members and the Tab arm opens the first shown
 one ([[sub-tapestryd]], KT-1.5d-3 F2). halcyond read the same rows without the
 token. On a root row stacked by Super+S ([console, tour, shell]) `parse_tree`
 numbered the two shown tiles 02 and 03 of a stack of 3, so the last shown tile's
-close box -- which refuses only a stack of one (HALCYON-INSTRUMENT 6.5, FINAL
+close box -- which then refused only a stack of one (HALCYON-INSTRUMENT 6.5, FINAL
 TILE IS PROTECTED) -- closed it, and the session with it; and `reset_plan`
 planned a focus on the console leaf, which the compositor refuses, so RESET
 reported RESET REFUSED.

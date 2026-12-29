@@ -1826,6 +1826,12 @@ impl Layout {
     /// a stacked leaf's split-mode split acts on its STACK (HALCYON-INSTRUMENT
     /// 6.1, 2026-09-16) -- so no caller can nest a container inside one.
     pub fn split(&mut self, slot: usize, mode: Mode) -> Option<usize> {
+        self.split_for(slot, mode, true)
+    }
+
+    /// `split`; `takes_focus` false leaves the focus where it is, and every container open on the child
+    /// it was open on: the new leaf is there and nobody's keys go to it.
+    pub fn split_for(&mut self, slot: usize, mode: Mode, takes_focus: bool) -> Option<usize> {
         if !self.is_leaf(slot) {
             return None;
         }
@@ -1846,7 +1852,11 @@ impl Layout {
                 {
                     let at = children.iter().position(|&c| c == slot).unwrap_or(0);
                     children.insert(at + 1, new_leaf);
-                    *active = at + 1;
+                    if takes_focus {
+                        *active = at + 1;
+                    } else if *active > at {
+                        *active += 1; // the same child, one place on
+                    }
                 }
                 self.get_mut(new_leaf).unwrap().weight = share;
                 // Round 1 F2, the FLATTEN branch. `split` moves focus in TWO
@@ -1855,7 +1865,7 @@ impl Layout {
                 // went on one carve of two and the other was the one that
                 // shipped. Same reason as the nest branch: `host_for` places
                 // the next surface at `self.focused`.
-                if self.in_active_root(new_leaf) {
+                if takes_focus && self.in_active_root(new_leaf) {
                     self.set_focus(new_leaf);
                 }
                 self.epoch = self.epoch.saturating_add(1);
@@ -1872,7 +1882,7 @@ impl Layout {
             Kind::Container {
                 mode,
                 children: Vec::new(),
-                active: 1,
+                active: usize::from(takes_focus),
             },
         )?;
         let new_leaf = match self.alloc(Some(container), Kind::Leaf { surface: None }) {
@@ -1906,7 +1916,7 @@ impl Layout {
         // the active tree. Not cosmetic -- `host_for` places the next surface
         // at `self.focused`, so the next client would be hosted into an
         // invisible workspace and never seen.
-        if self.in_active_root(new_leaf) {
+        if takes_focus && self.in_active_root(new_leaf) {
             self.set_focus(new_leaf);
         }
         self.epoch = self.epoch.saturating_add(1);
@@ -2048,6 +2058,12 @@ impl Layout {
     /// conn + its per-surface conns) fills its own leaf as before. `conn` 0
     /// = the environment, never held off.
     pub fn host_for(&mut self, n: usize, conn: u64, peer: u64) -> Option<usize> {
+        self.host_with(n, conn, peer, true)
+    }
+
+    /// `host_for`, for a surface that may say it takes no focus (`create ... nofocus`): it stands beside the
+    /// focused tile, which keeps the keys. An empty leaf that has the focus still takes the surface, and keeps it.
+    pub fn host_with(&mut self, n: usize, conn: u64, peer: u64, takes_focus: bool) -> Option<usize> {
         let f = self.focused;
         let reserved_elsewhere = conn != 0
             && self.get(f).map_or(false, |p| {
@@ -2104,7 +2120,7 @@ impl Layout {
                 }
             }
         }
-        let leaf = self.split(f, mode)?;
+        let leaf = self.split_for(f, mode, takes_focus)?;
         if let Some(Kind::Leaf { surface }) = self.get_mut(leaf).map(|p| &mut p.kind) {
             *surface = Some(n);
         }
@@ -5255,6 +5271,62 @@ mod tests {
             "the ACTIVE workspace stays mutable -- a dormant overflow is not \
              the active tree's problem"
         );
+    }
+
+    /// The children of `slot`'s parent, and the one the parent is open on.
+    fn siblings(l: &Layout, slot: usize) -> (Vec<usize>, usize) {
+        match &l.get(l.get(slot).unwrap().parent.unwrap()).unwrap().kind {
+            Kind::Container { children, active, .. } => (children.clone(), children[*active]),
+            Kind::Leaf { .. } => panic!("a leaf has no children"),
+        }
+    }
+
+    /// A tool's surface, or a split of a tool's, that takes no focus: whichever way the tree grows, the keys go on
+    /// to the tile that had them, its container stays open on it, and nothing changes when the tool's part goes.
+    #[test]
+    fn a_quiet_surface_and_a_quiet_split_leave_the_keys_where_they_are() {
+        for (mode, profile, what) in [(Mode::SplitH, Profile::Legacy, "a row"), (Mode::Stacked, Profile::Instrument, "a stack")] {
+            let mut l = Layout::new();
+            l.recompute(r(0, 0, 1440, 900), 1, inst100(), profile);
+            let shell = l.host_for(1, 7, 7).expect("the shell's tile");
+            let beside = l.split(shell, mode).expect("a tile beside it");
+            assert_eq!(l.host_into(2, beside), Some(beside));
+            assert_eq!((l.focused, siblings(&l, shell).1), (beside, beside), "a split takes the focus");
+            assert!(l.focus(shell));
+
+            // Beside the focused tile, in its container and before the tile that was open or not.
+            let ph = l.host_with(3, 8, 8, false).expect("the tool's tile");
+            assert_eq!((l.focused, l.focused_surface()), (shell, Some(1)), "{what}: the shell keeps the keys");
+            assert_eq!(siblings(&l, shell).1, shell, "{what}: and is the one its container is open on");
+            assert_eq!(l.leaf_surface(ph), Some(3));
+
+            // The skeleton: a split of the other kind nests, one of the same kind joins, before the open child too.
+            let grown = l.split_for(ph, Mode::SplitV, false).expect("a leaf below it");
+            let more = l.split_for(grown, Mode::SplitH, false).expect("a leaf beside that");
+            assert!(l.get(more).is_some());
+            assert_eq!((l.focused, siblings(&l, shell).1), (shell, shell), "{what}");
+            l.close(ph);
+            assert_eq!((l.focused, siblings(&l, shell).1), (shell, shell), "{what}: the tool's tile went");
+        }
+    }
+
+    #[test]
+    fn a_quiet_split_before_the_open_child_leaves_it_open() {
+        let mut l = Layout::new();
+        l.recompute(r(0, 0, 1440, 900), 1, inst100(), Profile::Legacy);
+        let first = l.host_for(1, 7, 7).expect("a tile");
+        let open = l.host_for(2, 7, 7).expect("a second, which has the focus");
+        let new = l.split_for(first, Mode::SplitH, false).expect("a leaf between them");
+        assert_eq!(siblings(&l, open), (vec![first, new, open], open));
+        assert_eq!(l.focused, open);
+    }
+
+    #[test]
+    fn a_quiet_surface_takes_an_empty_leaf_that_has_the_focus() {
+        let mut l = Layout::new();
+        let root = l.root();
+        assert_eq!(l.host_with(1, 7, 7, false), Some(root));
+        assert_eq!((l.focused, l.leaf_surface(root)), (root, Some(1)));
     }
 
     /// The chrome bind's judgement (9.1; r1 A-F6): a session may decorate

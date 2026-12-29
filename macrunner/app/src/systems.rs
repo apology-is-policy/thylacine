@@ -290,6 +290,11 @@ impl Home {
         self.dir.join("folders")
     }
 
+    /// There while the person wants the Mac's own shortcuts sent to the guest (shortcuts).
+    pub fn shortcuts(&self) -> PathBuf {
+        self.dir.join("shortcuts")
+    }
+
     /// Where the system that the machine starts from is, or will be.
     pub fn system(&self) -> PathBuf {
         self.dir.join("system")
