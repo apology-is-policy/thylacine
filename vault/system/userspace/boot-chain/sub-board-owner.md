@@ -87,6 +87,10 @@ that shows 0, an earlier time or the same time twice voids the run, whatever it 
 places for itself, writes those sectors alone, and never opens a device. It makes both files or none, and opens neither by name a second time. The two lists are compared by the test. An image that is smaller than the card leaves
 the highest bits of the address untried, and only its `--mib` says so.
 
+Both programs write a line to the console in one call. They made one call for each piece of the format string once, and in the first start with a card that was taken out
+(`pulled`, 2026-12-29) the server's line landed in the middle of the reader's: `answer cardfs: the card is gone`, and `-5.` on a line of its own.
+`tools/check-console-lines.py` refuses that form in the whole tree.
+
 ## Data structures
 
 `QUERY`, 26 words with four tags, copied for each question; the answer comes back over it. `Channel` holds the registers, the page, the page's
