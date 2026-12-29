@@ -48,7 +48,7 @@ class Machine:
     def __init__(self, kind, card, faults, disk, now):
         self.now, self.kind, self.card, self.f, self.disk = now, kind, card, faults, disk
         self.due, self.order, self.out, self.typed, self.keys, self.wait, self.shut, self.calls = [], 0, b"", b"", [], 1.0, False, 0
-        self.front, self.saved = False, True; self.stop, self.right, self.reader, self.panel, self.kept, self.count, self.dir, self.second = False, b"", None, False, b"", 0, "?", "?"
+        self.front, self.saved, self.at_ctl = False, True, False; self.stop, self.right, self.reader, self.panel, self.kept, self.count, self.dir, self.second = False, b"", None, False, b"", 0, "?", "?"
 
     def power(self, scenario):
         self.began = self.now; m = re.fullmatch(r"(\w+)-(after|at)=(\d+)", scenario); self.plays = f"Some(({m[2].capitalize()}({m[3]}), {m[1].capitalize()}))" if m else "None"
@@ -119,7 +119,7 @@ class Machine:
                     yield 4
                     if self.f.get("no error"): self.front = False; return
                     yield from self.free()
-                    self.say(b"ut: > %s/a: open failed: I/O error\r\n" % self.dir.encode() + (PROMPT if self.front else b"")); self.front = False; return
+                    self.say(self.f.get("error", b"ut: > %s/a: open failed: I/O error\r\n" % self.dir.encode()) + (PROMPT if self.front else b"")); self.front = False; return
                 while self.panel and self.f.get("held"): yield 0.4
                 self.count += 1; self.disk[lines] = self.disk.get(lines, b"") + b"%d %d %d\r\n" % (k + 1, i, self.clock()); self.disk[second] += b"%d %d\r\n" % (k + 1, i)
                 self.saved = False
@@ -177,7 +177,9 @@ class Machine:
 
     def shell(self, line):
         """What one command says, and its status."""
-        if line.startswith(b"ps "): return self.f.get("ps", lambda b: b)(b"".join(l for l in PS.splitlines(True) if not (self.stop and any(b" %s " % w in l for w in (b"cardfs", b"board-owner", *[b"warden"] * (self.kind == "killed")))))), 0
+        if line == b"cd /ctl": self.at_ctl = True; return b"", 0
+        if line == b"cat procs" and not self.at_ctl: return b"cat: procs: no such file\r\n", 1
+        if line == b"cat procs": return self.f.get("ps", lambda b: b)(b"".join(l for l in PS.splitlines(True) if not (self.stop and any(b" %s " % w in l for w in (b"cardfs", b"board-owner", *[b"warden"] * (self.kind == "killed")))))), 0
         if line == b"date +%s": return b"%d\r\n" % self.f.get("date", lambda x: x)(self.clock()), 0
         if m := re.fullmatch(rb"cat (\S+)", line):
             p = m[1].decode()
@@ -358,31 +360,33 @@ CASES = [
     ("the owner speaks through the panel", "late", {"room": 0, "say": lambda b: b + TOOK % 2300 if b"imperium key: " in b else b}, "the owner's word came through the open panel"),
     ("stopped under the panel", "late", swap(b"CONFERRING", GONE + b"CONFERRING"), "warden: lost cardfs pid=12"),
     ("the sentence under the panel", "late", swap(b"Authority", WORDS + b"Authority"), "Both disks are unavailable"),
-    ("another server behind the panel", "late", {"ps": later(other)}, "the Warden named [12, 13], and ps has [99, 13"),
+    ("another server behind the panel", "late", {"ps": later(other)}, "the Warden named [12, 13], and /ctl/procs has [99, 13"),
     ("another notice behind the panel", "late", {"ps": later(lambda b: b.replace(b"17 ", b"18 "))}, "behind it [12, 13, 18]"),
     ("its owner ended under the panel", "late", swap(b"CONFERRING", ENDED % (b"child", 13) + b"CONFERRING"), "warden: child pid=13 exited"),
     ("a driver ended under the panel", "late", swap(b"CONFERRING", ENDED % (b"power-key", 5) + b"CONFERRING"), "warden: power-key pid=5 exited"),
     ("a clock that jumps under the panel", "late", {"date": later(lambda x: x + 20)}, "s are sure: the clocks"),
     ("a writer that hardly began", "late", {"stops": 5}, "the writer has written 5 lines"),
     ("a reason under the panel", "late", swap(b"CONFERRING", WHY["stuck"] + b"CONFERRING"), "warden: slot watch ended"),
-    ("another server than the Warden named, late", "late", {"ps": other}, "the Warden named [12, 13], and ps has [99, 13"),
+    ("another server than the Warden named, late", "late", {"ps": other}, "the Warden named [12, 13], and /ctl/procs has [99, 13"),
     # the loss
     ("the owner refuses at its start", "high", swap(b"warden: cardfs pid=12 up", b"board-owner: SD signalling or card reset state unverified. Card boot disabled.\r\nwarden: cardfs pid=12 up"), "board-owner: SD signalling"),
     ("a user without the right", "high", swap(b"CONFERRING IMPERIUM", b"nothing pending -- press Enter"), "no imperium for this user"),
     ("another scenario", "high", swap(b"High", b"Refused"), "the owner plays"), ("behind so many answers", "high", swap(b"At(", b"After("), "the owner plays"),
     ("a guest's clock that is behind", "high", {"slow clock": 7}, "ok"), ("a guest's clock that is behind, panel", "panel", {"slow clock": 7}, "ok"),
     ("a guest that goes wrong too late", "high", {"late by": 4}, "and by the guest's clock from"), ("a guest that goes wrong too early", "high", {"late by": -3}, "and by the guest's clock from"),
-    ("a server that is still there", "high", {"ps": later(lambda b: b + b"12    7    cardfs    ALIVE    3    172\r\n")}, "cardfs is alive 1 times in ps"),
-    ("another server", "killed", {"ps": later(lambda b: b + b"99    1    cardfs    ALIVE    3    172\r\n")}, "cardfs is alive 1 times in ps"),
-    ("an owner that is still there", "panel", {"ps": later(lambda b: b + b"13    7    board-owner    ALIVE    3    172\r\n")}, "board-owner is alive 1 times in ps"),
-    ("a Warden that is still there", "killed", {"ps": later(lambda b: b + b"7    1    warden    ALIVE    3    172\r\n")}, "warden is alive 1 times in ps"),
-    ("a Warden that is gone, too", "stuck", {"ps": later(lambda b: b.replace(b"warden    ALIVE", b"warden    ZOMBIE"))}, "warden is alive 0 times in ps"),
-    ("a ps that shows nobody", "killed", {"ps": later(lambda b: b"")}, "joey is alive 0 times in ps"),
+    ("a server that is still there", "high", {"ps": later(lambda b: b + b"12    7    cardfs    ALIVE    3    172\r\n")}, "cardfs is alive 1 times in /ctl/procs"),
+    ("another server", "killed", {"ps": later(lambda b: b + b"99    1    cardfs    ALIVE    3    172\r\n")}, "cardfs is alive 1 times in /ctl/procs"),
+    ("an owner that is still there", "panel", {"ps": later(lambda b: b + b"13    7    board-owner    ALIVE    3    172\r\n")}, "board-owner is alive 1 times in /ctl/procs"),
+    ("a Warden that is still there", "killed", {"ps": later(lambda b: b + b"7    1    warden    ALIVE    3    172\r\n")}, "warden is alive 1 times in /ctl/procs"),
+    ("a Warden that is gone, too", "stuck", {"ps": later(lambda b: b.replace(b"warden    ALIVE", b"warden    ZOMBIE"))}, "warden is alive 0 times in /ctl/procs"),
+    ("a list that has nobody", "killed", {"ps": later(lambda b: b"")}, "joey is alive 0 times in /ctl/procs"),
     ("a server that is started again", "high", swap(GONE, GONE + b"warden: cardfs pid=99 up (READY) -> serving /srv/card with board-owner pid=98\r\n"), "warden: cardfs pid=99 up"),
     ("a server that is started again, panel", "panel", swap(GONE, GONE + b"warden: cardfs pid=99 up (READY) -> serving /srv/card with board-owner pid=98\r\n"), "warden: cardfs pid=99 up"),
     ("a server that is started again later", "stuck", {"later": b"warden: cardfs pid=99 up (READY) -> serving /srv/card with board-owner pid=98\r\n"}, "warden: cardfs pid=99 up"),
     ("a Warden that crashes behind the loss", "stuck", swap(GONE, GONE + b"joey: DAEMON EXITED: warden pid=7 signal=11\r\n"), "warden pid=7 signal=11"),
     ("a server that says that it was not clean", "silent", swap(GONE, GONE + b"cardfs: NOT CLEAN: 3 requests\r\n"), "cardfs: NOT CLEAN"),
+    ("a writer that ends at the system's file", "high", {"error": b"ut: >> /var/lib/power-cut/early: open failed: I/O error\r\n"}, "ok"),
+    ("an I/O error of something else", "high", {"error": b"ut: >> /home/michael/.history: open failed: I/O error\r\n"}, "the writer did not end by an I/O error"),
     ("a writer that was dead", "panel", {"no error": 1}, "the writer did not end by an I/O error"), ("a writer that was dead, high", "high", {"no error": 1, "say": lambda b: b}, "the writer did not end by an I/O error"),
     ("joey behind a prompt", "killed", swap(KILLED, PROMPT + KILLED), "ok"),
     ("silence", "high", swap(WORDS, b""), "no the sentence"),
@@ -445,9 +449,9 @@ CASES = [
     ("joey says nothing", "killed", swap(KILLED, b""), "joey's line of the Warden's end is [], and it was 7"),
     ("joey names another", "killed", swap(b"warden pid=7 ", b"warden pid=8 "), "8)], and it was 7"),
     ("lost before the kill", "killed", swap(b"w 2 1\r\n", b"w 2 1\r\n" + GONE), "until restart (before the kill)"),
-    ("another server than the Warden named, high", "high", {"ps": other}, "the Warden named [12, 13], and ps has [99, 13"),
-    ("another server than the Warden named, killed", "killed", {"ps": other}, "the Warden named [12, 13], and ps has [99, 13"),
-    ("nobody holds the news", "high", {"ps": lambda b: b.replace(b"card-notice    ALIVE", b"card-notice    ZOMBIE")}, "card-notice is alive 0 times in ps"),
+    ("another server than the Warden named, high", "high", {"ps": other}, "the Warden named [12, 13], and /ctl/procs has [99, 13"),
+    ("another server than the Warden named, killed", "killed", {"ps": other}, "the Warden named [12, 13], and /ctl/procs has [99, 13"),
+    ("nobody holds the news", "high", {"ps": lambda b: b.replace(b"card-notice    ALIVE", b"card-notice    ZOMBIE")}, "card-notice is alive 0 times in /ctl/procs"),
     # under the panel
     ("a Warden that speaks before it stops", "panel", {"speaks first": 1}, "s behind the loss, while the panel was open"),
     ("a Warden that speaks before it stops, and gives up", "panel", {"speaks first": 1, "gives up": 8}, "s behind the loss, while the panel was open"),
@@ -463,8 +467,8 @@ CASES = [
     ("a step that is missing", "last", {"files": kept(), **swap(t.STEPS[2], b"shutdown: x")}, "the machine ended before shutdown: every session has ended"),
     ("nobody keeps the shutdown", "last", {"files": kept(), **swap(b"warden: power-key pid=5 up (READY) without a button\r\n", b"")}, "no the keeper of a shutdown"),
     ("no server at the start", "last", {"files": kept(), **swap(b"warden: cardfs pid=12 up", b"x")}, "no the card's server"), ("a Warden that does not stay", "last", {"files": kept(), **swap(b"joey: warden resident", b"x")}, "no a Warden that stays"),
-    ("another server than the Warden named, panel", "panel", {"ps": other}, "the Warden named [12, 13], and ps has [99, 13"),
-    ("nobody holds the news at the end", "last", {"files": kept(), "ps": lambda b: b.replace(b"card-notice    ALIVE", b"card-notice    ZOMBIE")}, "card-notice is alive 0 times in ps"),
+    ("another server than the Warden named, panel", "panel", {"ps": other}, "the Warden named [12, 13], and /ctl/procs has [99, 13"),
+    ("nobody holds the news at the end", "last", {"files": kept(), "ps": lambda b: b.replace(b"card-notice    ALIVE", b"card-notice    ZOMBIE")}, "card-notice is alive 0 times in /ctl/procs"),
     ("a writer that stands still for a while under the panel", "late", {"stalls": 60}, "the writer stood still under the panel"),
     ("a writer that gets slow under the panel", "late", {"slower": 7}, "the writer stood still under the panel"),
     ("nobody says why, panel-stuck", "panel-stuck", swap(WHY["panel-stuck"], b""), "why the Warden's look at the slot ended: []"),
@@ -605,8 +609,9 @@ FAULTS = [
     ("HEAD + rb\"warden: slot watch", "rb\"\\nwarden: slot watch"), ("HEAD + rb\"warden: \\S+ pid", "rb\"\\nwarden: child pid"), ("HEAD + rb\"joey: DAEMON", "rb\"\\njoey: DAEMON"), ("last > sentence", "last > sentence + 1"), ("c.all.index(b\"slot watch ended\") > ", "0 > "), ("(?: before SAME)?", ""), ("exited|reaped", "exited"),
     ("c.bad = LOST", "c.bad = re.compile(NEVER)"), ("(?:warden|cardfs|board-owner|joey: DAEMON EXITED): (?!\" + MAY", "(?:warden|cardfs|board-owner): (?!\" + MAY"), ("(?:warden|cardfs|board-owner|joey: DAEMON EXITED): (?!\" + MAY", "(?:warden|board-owner|joey: DAEMON EXITED): (?!\" + MAY"),
     ('gone=("cardfs", "board-owner", *', 'gone=("cardfs", *'), ('gone=("cardfs", "board-owner", *', 'gone=("board-owner", *'), ('"board-owner", *["warden"] * (case == "killed"))', '"board-owner")'), ('alive(c, "joey", *["warden"] * (case != "killed"), ', 'alive(c, "joey", '), ('alive(c, "joey", *["warden"] * (case != "killed"), ', 'alive(c, *["warden"] * (case != "killed"), '),
-    ('re.escape(rec["dir"].encode()) + rb"[^\\r\\n]*: I/O error"', 'rb"I/O error|"'), ('there(c, rec); line = begin(c, rec, False, None); lost', 'line = begin(c, rec, False, None); lost'), ('there(c, rec); elevated(c, "dac"', 'elevated(c, "dac"'), ('alive(c, "cardfs", "board-owner", "card-notice"); ending', 'ending'),
+    ('b"|".join(re.escape(x.encode()) for x in (rec["dir"], rec["second"]))', 'rb""'), ('for x in (rec["dir"], rec["second"])', 'for x in (rec["dir"],)'), ('for x in (rec["dir"], rec["second"])', 'for x in (rec["second"],)'), ('there(c, rec); line = begin(c, rec, False, None); lost', 'line = begin(c, rec, False, None); lost'), ('there(c, rec); elevated(c, "dac"', 'elevated(c, "dac"'), ('alive(c, "cardfs", "board-owner", "card-notice"); ending', 'ending'),
     ("not start < told[0][0] <", "not 0 < told[0][0] <"), ("< c.all.rfind(STEPS[-1])", "< len(c.all)"), ("over 4 line", "over \\d line"), ("for step in STEPS:", "for step in STEPS[-1:]:"),
+    ('    c.ask("cd /ctl")\n', ""),
     ("other += m[1] != b\"0\"", "other += 1"), ("never += 1; ", ""), ("len(told) != 1 or", "0 or"),
 ]
 

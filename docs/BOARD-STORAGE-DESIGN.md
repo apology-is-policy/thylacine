@@ -324,7 +324,7 @@ A start that did not pass stays in the chain, and the verdicts behind it say FAI
 
 The made-up firmware goes wrong at a second of the guest's clock that the judge has chosen, and says so. From there the time counts, not from when the owner has seen it. Under the panel nobody can say anything, and the clock alone tells when it was.
 
-Behind the sentence no byte reaches the card. The disk saves some five seconds apart, so a server that lived on for less than that might have had nothing to write. That it is gone, that its owner is gone and that nobody starts them again says the list of the processes, three seconds behind the sentence or as soon as the program in front has ended.
+Behind the sentence no byte reaches the card. The disk saves some five seconds apart, so a server that lived on for less than that might have had nothing to write. That it is gone, that its owner is gone and that nobody starts them again says the list of the processes (`/ctl/procs`), three seconds behind the sentence or as soon as the program in front has ended.
 
 The next start's guest reads what the ones before it have written: every line and every large file from more than ten seconds before the loss is there, whole and in order. Behind a loss under the panel it is all that is older than ten seconds and the time that the program takes for one line more, one or two seconds, or four behind a large file: nobody could say there how far it was.
 

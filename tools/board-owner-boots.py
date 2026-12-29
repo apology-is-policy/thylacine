@@ -31,7 +31,7 @@ one that did not pass stays there as FAILED: what it wrote is not looked at, but
 
 "No byte behind it" is the time of the image's last write against the time at which this program read the sentence: a write
 in the moment between the guest's print and that reading would not be seen. The disk saves some five seconds apart, so a server that lived on for
-less than that may have had nothing to write: that it is gone says `ps`, three seconds behind the sentence or when the writer in front has ended.
+less than that may have had nothing to write: that it is gone says /ctl/procs, three seconds behind the sentence or when the writer in front has ended.
 
 OUT/said, OUT/timed (seconds since the first instruction), OUT/qemu. The last line is
 "BOARD-OWNER PASS case kernel SUM archive SUM judge SUM behind CASES", "BOARD-OWNER FAIL case why" or "BOARD-OWNER DONE trial ...". The rule has been
@@ -165,11 +165,12 @@ def login(c, rec):
 
 
 def alive(c, *names, gone=()):
-    """The PID of each of these programs, from ps. Each has to be there once, and of those that are gone none."""
-    text = plain(c.ask("ps --color=never --beacon=never", 120)); pids = []
+    """The PID of each of these programs. Each has to be there once, and of those that are gone none.
+    The shell is in /ctl from its start: once the system's disk is gone nothing is found by a name from the root, and `ps` ends with an I/O error."""
+    text = plain(c.ask("cat procs", 120)); pids = []
     for name in (*names, *gone):
         rows = re.findall(rb"\n *(\d+) +\d+ +" + name.encode() + rb" +ALIVE ", text)
-        if len(rows) != (name not in gone): raise Fault(f"{name} is alive {len(rows)} times in ps")
+        if len(rows) != (name not in gone): raise Fault(f"{name} is alive {len(rows)} times in /ctl/procs")
         pids += map(int, rows)
     return pids
 
@@ -177,7 +178,7 @@ def alive(c, *names, gone=()):
 def there(c, rec, *more):
     """The PIDs of the card's server, its owner, the notice and `more`, and the first two are those that the Warden named."""
     pids = alive(c, "cardfs", "board-owner", "card-notice", *more)
-    if pids[:2] != rec["pids"]: raise Fault(f"the Warden named {rec['pids']}, and ps has {pids}")
+    if pids[:2] != rec["pids"]: raise Fault(f"the Warden named {rec['pids']}, and /ctl/procs has {pids}")
     return pids
 
 
@@ -380,7 +381,7 @@ def gone(c, rec, start, lost=None, panel=None):
     print(f"{case}: the cause at {cause:.1f} s, the last write to the card {last - cause:+.1f} s, the sentence {sentence - cause:+.1f} s, nobody alive at {asked - cause:+.1f} s; {len(w)} lines and {len(b)} big files said; the writes were {max(gaps, default=0):.1f} s apart at the most", flush=True)
     if sentence - cause > bound: raise Fault(f"the sentence came {sentence - cause:.1f} s behind the cause, and {bound} s are at once")
     if last > sentence: raise Fault(f"the card was written {last - sentence:.1f} s behind the sentence")
-    if not re.search(rb"[\r\n][^\r\n]*" + re.escape(rec["dir"].encode()) + rb"[^\r\n]*: I/O error", c.all[start:]): raise Fault("the writer did not end by an I/O error: it was dead before, or its disk is still there")
+    if not re.search(rb"[\r\n][^\r\n]*(?:" + b"|".join(re.escape(x.encode()) for x in (rec["dir"], rec["second"])) + rb")[^\r\n]*: I/O error", c.all[start:]): raise Fault("the writer did not end by an I/O error: it was dead before, or its disk is still there")
     rec["loss"], rec["sentence"], rec["lastwrite"] = first, sentence, last
     if panel:
         print(f"the panel: open for {panel['keyed'] - panel['opened']:.1f} s; lost from {lost[0] - panel['opened']:.1f} to {lost[1] - panel['opened']:.1f} s behind its opening, the last write to the card at {last - panel['opened']:.1f} s; {full(c, panel['at'])} bytes of the log were kept", flush=True)
@@ -457,6 +458,7 @@ def run(b, case, a, rec, chain):
 def whole(c, rec, chain):
     login(c, rec)
     if rec["case"] == "trial": return trial(c, rec)
+    c.ask("cd /ctl")
     for old in passed(chain): look(c, old)
     if rec["case"] == "late": return late(c, rec)
     if rec["case"] in ("killed", *STOPS): return (panel if rec["case"] in STOPS else killed)(c, rec)
