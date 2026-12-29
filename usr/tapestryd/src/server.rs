@@ -2099,6 +2099,8 @@ pub struct Comp {
     /// between the two rails); registration only PLACES the surface there
     /// and, like the bar, keeps the display off Direct.
     rail: Option<StatusState>,
+    /// Both disks are gone until the next boot. It only ever turns true.
+    disks_gone: bool,
     /// When the last rail there was went, on the monotonic clock.
     rail_went: Option<u64>,
     /// H-3c round F1: where each pressed KEY went -- packed (slot+1) |
@@ -2975,6 +2977,7 @@ impl Comp {
             fx_save_failed_said: false,
             status: None,
             rail: None,
+            disks_gone: false,
             rail_went: None,
             key_owner: [0; KEYCODE_SPAN],
             btn_owner: [0; BTNCODE_SPAN],
@@ -5202,31 +5205,36 @@ impl Comp {
         Some(top)
     }
 
-    /// The rectangle the pane tree is carved in: under legacy the display
-    /// at the origin less a registered status bar (`layout_h`); under
-    /// Instrument (HALCYON-INSTRUMENT 5.1) the space between the two rails,
-    /// which are always carved -- `rail_h` at the top, `status_h` at the
-    /// bottom -- even with nothing registered on them. A display too short
-    /// for both rails yields an empty area (nothing to carve; the rails
-    /// still paint what fits).
-    fn workspace_area(&self, dw: u32, dh: u32, layout_h: u32) -> Rect {
-        match self.bundle.profile {
-            libhalcyon::instrument::Profile::Legacy => Rect {
-                x: 0,
-                y: 0,
-                w: dw,
-                h: layout_h,
-            },
-            libhalcyon::instrument::Profile::Instrument => {
-                let top = self.metrics.rail_h.max(0) as u32;
-                let bottom = self.metrics.status_h.max(0) as u32;
-                Rect {
-                    x: 0,
-                    y: top.min(dh),
-                    w: dw,
-                    h: dh.saturating_sub(top).saturating_sub(bottom),
-                }
-            }
+    /// The rectangle the pane tree is carved in, and the strip over it that
+    /// says that both disks are gone (`pane::workspace`). The one place that
+    /// takes the strip's rows off, so the tree, a zoomed leaf and what the
+    /// pointer hits all leave it room.
+    fn workspace_area(&self) -> (Rect, Rect) {
+        let (dw, dh) = (self.gpu.width, self.gpu.height);
+        // H-3d: a registered status bar takes the bottom strip and the layout
+        // lives above it (a zoomed leaf too: the bar is the system's).
+        let layout_h = self.status_rect().map_or(dh, |bar| dh - bar.h);
+        pane::workspace(
+            self.bundle.profile,
+            dw,
+            dh,
+            layout_h,
+            self.metrics.rail_h.max(0) as u32,
+            self.metrics.status_h.max(0) as u32,
+            if self.disks_gone { card_notice::strip::rows(self.scale) } else { 0 },
+        )
+    }
+
+    /// Both disks are gone until the next boot (docs/BOARD-CARD-LOSS.md).
+    /// Told as often as anybody likes: only the first time counts, and
+    /// nothing takes it back.
+    pub fn disks_are_gone(&mut self) {
+        if !self.disks_gone {
+            self.disks_gone = true;
+            say!("tapestryd: both disks are gone: the strip goes up");
+            // A full repaint whatever moves: with a rail alone nothing would.
+            self.geom_sig = self.geom_sig.wrapping_add(1);
+            self.reconcile();
         }
     }
 
@@ -8544,6 +8552,18 @@ impl Comp {
             }
         }
         drop(fill);
+        // Last, over whatever the frame painted: what both disks' end leaves
+        // to be said. The one text here, and no text to the compositor: a
+        // picture for each scale (card_notice::strip).
+        let (_, strip) = self.workspace_area();
+        if !strip.is_empty() {
+            card_notice::strip::paint(self.scale, strip.w, strip.h, |x, y, color| {
+                // SAFETY: `workspace` keeps the strip inside the display,
+                // whose pixels the buffer holds.
+                unsafe { *px.add(((strip.y + y) as u64 * dw + (strip.x + x) as u64) as usize) = color }
+            });
+            painted.push(strip);
+        }
         painted
     }
 
@@ -8664,23 +8684,12 @@ impl Comp {
     fn reconcile(&mut self) {
         self.reap_orphan_chrome();
         let (dw, dh) = (self.gpu.width, self.gpu.height);
-        // H-3d: the carve -- a registered status bar takes the bottom strip
-        // and the layout lives above it (a zoomed leaf too: the bar is the
-        // system's, never a pane's). ONLY the layout: every other use of the
-        // height below (the Direct test, the scanout bind, the CONFIGURE
-        // offers, the reassert rect) is the DISPLAY's -- shadowing `dh` with
-        // the carved height bound the display at 1280x780 and the strip was
+        // The area is ONLY the layout's: every other use of the height below
+        // (the Direct test, the scanout bind, the CONFIGURE offers, the
+        // reassert rect) is the DISPLAY's -- shadowing `dh` with the carved
+        // height bound the display at 1280x780 and the bottom strip was
         // never scanned out (the lever's first pixel read).
-        let layout_h = match self.status_rect() {
-            Some(sr) => dh - sr.h,
-            None => dh,
-        };
-        // HALCYON-INSTRUMENT 5.1: under Instrument BOTH rails are carved
-        // whether or not anything is registered on them (the compositor
-        // fills `rail` under them from the carve on), and the layout lives
-        // between them. Under legacy the area is the display less a
-        // registered bar, at the origin -- the line above, unchanged.
-        let area = self.workspace_area(dw, dh, layout_h);
+        let (area, _) = self.workspace_area();
         // F2 (d-1b tiling completion): determine backgrounding from the TREE
         // BEFORE recompute so layout_pane can exclude a backgrounded leaf from
         // tiling. A leaf is backgrounded iff it hosts a NON-session surface AND
@@ -8867,7 +8876,11 @@ impl Comp {
         // H-3d: a status bar is a visible thing too (Off would hide it), and a
         // leaf above the carve is smaller than the display (Direct is a
         // display-sized weave): both arms need no bar.
+        // The strip of the lost disks is one as well: with nothing else to
+        // show the display is composed for it, unless it never showed
+        // anything of ours. Its rows keep a leaf off Direct by themselves.
         let want = if active_vis.is_empty()
+            && (!self.disks_gone || self.scanout == Scanout::Boot)
             && active_nleaves <= 1
             && self.menu.is_none()
             && self.status.is_none()

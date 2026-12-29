@@ -2106,6 +2106,7 @@ dependencies = [
 name = "tapestryd"
 version = "0.1.0"
 dependencies = [
+ "card-notice",
  "cartoon",
  "libdriver",
  "libhalcyon",

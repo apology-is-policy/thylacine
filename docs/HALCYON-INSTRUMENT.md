@@ -508,7 +508,8 @@ dispatches to the pre-profile legacy carve, untouched, or to
 `recompute_instrument`; the `area` is the compositor's
 (`Comp::workspace_area`: the display less a registered bar under legacy;
 the space between the two rails under Instrument, ALWAYS, whether or not
-anything is registered on them). Per pane: `rect` is the frame's box (a
+anything is registered on them; and since 2026-12-29 under both less one
+strip at its top while both disks are gone, BOARD-CARD-LOSS.md). Per pane: `rect` is the frame's box (a
 stacked or tabbed leaf's is its container's), `tagbar` the header — set
 for a collapsed tile too, which is not `visible` and whose `content` is
 ZERO (dormancy, §6.2 #5) — `content` the open body, `dividers` a split
