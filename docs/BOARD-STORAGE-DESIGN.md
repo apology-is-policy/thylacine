@@ -313,13 +313,14 @@ installed, no boot flag and no board's profile selects it, and that stays so unt
 | Start | What is done | What has to be |
 |---|---|---|
 | `late` | each answer takes 2.5 s and longer, and a trusted panel stands open for half a minute while a program writes | nothing is stopped, the program goes on writing under the panel, and what the owner had to say meanwhile comes behind it |
-| `high`, `silent` | the slot is switched, or the firmware falls silent, while a program writes | the sentence, once, within a second of the owner's word |
-| `stuck` | the owner stands still, and says so just before | the sentence within eleven seconds of that: two until the Warden asks again, eight that it waits, and one more |
+| `high` | the slot is switched while a program writes | the sentence, once, within a second of the switch |
+| `silent` | the firmware falls silent while a program writes | the sentence within five seconds of that: three are waited for an answer |
+| `stuck` | the owner stands still while a program writes | the sentence within eleven seconds of that: two until the Warden asks again, eight that it waits, and one more |
 | `panel` | the slot is switched while a trusted panel is open | the card is quiet for ten seconds before the person has typed a key, and the sentence comes within five seconds of the panel's end |
 | `killed` | the Warden is killed while a program writes | the sentence within two seconds of its end, and not a word of the Warden's |
 | `last` | a long read, and a shutdown | the slot's health in the last line, and the machine is off |
 
-Behind the sentence no byte reaches the card. The next start's guest reads what the ones before it have written: every line and every large file from more than ten seconds before the loss is there, whole and in order. And the pool of each start is looked at from
+The made-up firmware says when it goes wrong, and the time counts from there, not from when the owner has seen it; under the panel, where nobody can say anything, the scenario `unsaid-after` keeps silent. Behind the sentence no byte reaches the card. The next start's guest reads what the ones before it have written: every line and every large file from more than ten seconds before the loss is there, whole and in order. And the pool of each start is looked at from
 the host, with `tools/board-pool-check.py`: each block that is in use against its checksum, and each file to its end.
 
 *An open panel alone shows nothing.* The kernel keeps the first 8 KiB of the log while a panel is open and lets the writer go on (`cons_held_put`). So a Warden that speaks before it stops the server would come through as if it had stopped it first. `board-owner fill-log` of the

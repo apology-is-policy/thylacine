@@ -33,8 +33,10 @@ impl Time for Real<'_> {
         let _ = time::sleep(time::Duration::from_nanos(ns));
         self.0.after_timeout();
     }
+    fn tell(&mut self, what: &str) {
+        say(format_args!("QEMU ONLY: {what} from now on"));
+    }
     fn stand_still(&mut self) -> ! {
-        say(format_args!("QEMU ONLY: it stands still from now on"));
         loop {
             let _ = time::sleep(time::Duration::from_nanos(u32::MAX as u64));
         }
@@ -59,7 +61,7 @@ impl Driver for Rehearsal {
         }
         let mut room = [0; 64];
         let scenario = property("/hw/chosen/thylacine,owner-scenario", &mut room).and_then(|p| Scenario::read(p)).ok_or_else(|| {
-            say(format_args!("QEMU ONLY: /chosen/thylacine,owner-scenario wants good, or high-, refused-, silent-, stuck-, slow- or late-after=N"));
+            say(format_args!("QEMU ONLY: /chosen/thylacine,owner-scenario wants good, or high-, unsaid-, refused-, silent-, stuck-, slow- or late-after=N"));
             Error::BadField
         })?;
         Ok(Rehearsal { clock: Clock::start()?, scenario })

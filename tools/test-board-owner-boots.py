@@ -26,7 +26,8 @@ SHELL = b"\r\nThylacine textual shell\r\n" + PROMPT
 WORDS = b"\r\n" + t.WORDS + b"\r\n"
 GONE = b"warden: lost cardfs pid=12 code=Some(73) signal=None. Both disks unavailable until restart\r\n"
 SLOT = b"board-owner: the slot is not what it was, so the card's server has to end\r\n"
-STILL = b"board-owner: QEMU ONLY: it stands still from now on\r\n"
+TELLS = {k: b"board-owner: QEMU ONLY: %s from now on\r\n" % v for k, v in {"high": b"the slot is switched", "silent": b"no answer comes", "stuck": b"it stands still"}.items()}
+STILL = TELLS["stuck"]
 STDOUT = b"warden: slot watch ended (owner pid=13 exited): owner closed stdout before SAME\r\n"
 WHY = {"stuck": b"warden: slot watch ended (owner pid=13 stop requested): board deadline expired\r\n", "high": STDOUT, "silent": STDOUT, "panel": b"warden: slot watch ended (owner pid=13 stop requested): owner closed stdout\r\n"}
 KILLED = b"joey: DAEMON EXITED: warden pid=7 signal=9\r\n"
@@ -134,7 +135,8 @@ class Machine:
     def lose(self, after):
         yield after
         kind = self.kind
-        if kind == "stuck": yield from self.log(STILL); yield 8
+        if kind in TELLS: yield from self.log(TELLS[kind]); yield {"high": 0.01, "silent": 3, "stuck": 8}[kind]
+        yield self.f.get("unnoticed", 0)
         if self.f.get("speaks first"): yield from self.log(b"warden: the slot is lost, so the card's server is stopped now\r\n")
         yield self.f.get("goes on", 0.1)
         self.stop = True
@@ -235,7 +237,7 @@ class Qemu:
 
 def odd(q, kind, n, ramfs):
     """What is wrong with the machine that was asked for."""
-    chosen = {k[7:]: v for k, v in q.props.items()}; scenario = b"good\0" if kind not in t.PLAYS else b"%s-after=%d\0" % (b"high" if kind == "panel" else kind.encode(), n)
+    chosen = {k[7:]: v for k, v in q.props.items()}; scenario = b"good\0" if kind not in t.PLAYS else b"%s-after=%d\0" % (b"unsaid" if kind == "panel" else kind.encode(), n)
     want = {"linux,initrd-start": 0x10000000.to_bytes(4, "big"), "linux,initrd-end": (0x10000000 + ramfs.stat().st_size).to_bytes(4, "big"), "thylacine,qemu-card": b"",
             "bootargs": b"thylacine.smp thylacine.serial-sak=1 thylacine.system-disk=card/2 thylacine.pool-disk=card/3\0", **({} if kind == "trial" else {"thylacine,qemu-owner": b"", "thylacine,owner-scenario": scenario})}
     drives = [w for w in q.words if w.startswith("if=none")]
@@ -261,7 +263,7 @@ def begun(program, kind, faults, disk, chain, given, folder, now):
     text = told.getvalue(); last = (text.splitlines() or [""])[-1]; sums = [hashlib.sha256(x).hexdigest() for x in (KERNEL, ARCHIVE)]; after = chain.read_text() if chain.exists() else None; n = re.search(r", N (\d+) at", text)
     if isinstance(code, str): got = code
     elif last.startswith(f"BOARD-OWNER FAIL {kind} ") and code == 1: got = last[18 + len(kind):] if before == after else "a FAIL that is written down"
-    elif code != ("deaf" in faults) or last != (f"BOARD-OWNER PASS {kind} kernel {sums[0]} archive {sums[1]}" if kind != "trial" else last) or not n: got = f"a verdict that is none: {code} {last}"
+    elif code != ("deaf" in faults) or last != (f"BOARD-OWNER PASS {kind} kernel {sums[0]} archive {sums[1]} behind {' '.join(x['case'] for x in json.loads(before or '[]')) or 'nothing'}" if kind != "trial" else last) or not n: got = f"a verdict that is none: {code} {last}"
     elif why := odd(q, kind, int(n[1]), ramfs): got = why
     elif (json.loads(after or "[]")[:-1] != json.loads(before or "[]")) if kind not in ("first", "last", "trial") else after != before: got = "the file of the chain is not the one before and this start"
     else: got = "ok" if kind != "trial" else last
@@ -363,12 +365,21 @@ CASES = [
     ("an owner that is lost", "high", swap(b"13 exited)", b"13 failed or untracked)"), "why the Warden's look at the slot ended"),
     ("the reason of another owner", "stuck", swap(b"pid=13 stop", b"pid=5 stop"), "why the Warden's look at the slot ended"),
     ("a dead Warden's reason", "killed", swap(WORDS, WHY["stuck"] + WORDS), "why the Warden's look at the slot ended"),
-    ("the owner says nothing", "high", swap(SLOT, b""), "what ended the owner's word is said 0 times"),
-    ("it does not say that it stands still", "stuck", swap(STILL, b""), "what ended the owner's word is said 0 times"),
-    ("an owner that stands still, high", "high", swap(SLOT, STILL + SLOT), "and that it stands still 1 times"),
+    ("the owner says nothing", "high", swap(SLOT, b""), "the owner said 0 times"),
+    ("the owner says nothing, silent", "silent", swap(SLOT, b""), "the owner said 0 times"),
+    ("an owner that stands still, and has its say", "stuck", swap(GONE, SLOT + GONE), "the owner said 1 times"),
+    ("a dead Warden's owner has its say", "killed", swap(WORDS, SLOT + WORDS), "the owner said 1 times"),
+    ("nobody says that it goes wrong", "stuck", swap(STILL, b""), "the made-up firmware says that []"),
+    ("it goes wrong in another way", "high", swap(TELLS["high"], STILL), "the made-up firmware says that ['it stands still']"),
+    ("it goes wrong twice", "silent", swap(TELLS["silent"], TELLS["silent"] * 2), "the made-up firmware says that ['no answer comes', 'no answer comes']"),
+    ("it says so under the panel", "panel", swap(GONE, TELLS["high"] + GONE), "the made-up firmware says that ['the slot is switched']"),
+    ("it goes wrong and the Warden is dead", "killed", swap(WORDS, STILL + WORDS), "the made-up firmware says that ['it stands still']"),
+    ("an owner that sees it late", "high", {"unnoticed": 30}, "s behind the cause, and 1 s are at once"),
+    ("an owner that sees the silence late", "silent", {"unnoticed": 3}, "s behind the cause, and 5 s are at once"),
+    ("a Warden that ends beside the loss", "high", swap(GONE, GONE + KILLED), "joey's line of the Warden's end is"),
     # at once
-    ("a sentence that comes late", "high", {"notice": 3}, "the sentence came 3.0 s behind the cause, and 1 s are at once"),
-    ("a sentence that comes late, silent", "silent", {"notice": 3}, "the sentence came 3.0 s behind the cause, and 1 s are at once"),
+    ("a sentence that comes late", "high", {"notice": 3}, "the sentence came 3.1 s behind the cause, and 1 s are at once"),
+    ("a sentence that comes late, silent", "silent", {"notice": 3}, "the sentence came 6.1 s behind the cause, and 5 s are at once"),
     ("a sentence that comes late, stuck", "stuck", {"notice": 5}, "s behind the cause, and 11 s are at once"),
     ("a sentence that comes late, killed", "killed", {"notice": 3}, "the sentence came 3.0 s behind the cause, and 2 s are at once"),
     ("a server that goes on, killed", "killed", {"last write": 2.6, "notice": 1.9}, "the card was written 0.7 s behind the sentence"),
@@ -386,8 +397,8 @@ CASES = [
     ("a writer that nobody hears any more", "stuck", {"mute": 30}, "it had stopped by itself"),
     ("a number that is missing", "stuck", {"skips": 9}, "not one behind the other"),
     ("a dead Warden speaks", "killed", swap(WORDS, GONE + WORDS), "a Warden that is dead said"),
-    ("joey says nothing", "killed", swap(KILLED, b""), "what ended the owner's word is said 0 times"),
-    ("joey names another", "killed", swap(b"warden pid=7 ", b"warden pid=8 "), "joey's line of the Warden's end is [b'8']"),
+    ("joey says nothing", "killed", swap(KILLED, b""), "joey's line of the Warden's end is [], and it was 7"),
+    ("joey names another", "killed", swap(b"warden pid=7 ", b"warden pid=8 "), "8)], and it was 7"),
     ("lost before the kill", "killed", swap(b"w 2 1\r\n", b"w 2 1\r\n" + GONE), "until restart (before the kill)"),
     ("another server than the Warden named, high", "high", {"ps": other}, "the Warden named [12, 13], and ps has [99, 13"),
     ("another server than the Warden named, killed", "killed", {"ps": other}, "the Warden named [12, 13], and ps has [99, 13"),
@@ -401,8 +412,8 @@ CASES = [
     ("behind the shell's prompt", "panel", {"shell": 0, "fill": 341, "notice": 12.5}, "ok"),
     ("an owner that has its say", "panel", {"owner speaks": 1}, "ok"),
     ("an owner that has its say behind the shell's prompt", "panel", {"shell": 0, "owner speaks": 1, "fill": 341}, "ok"),
-    ("an owner that has its say twice", "panel", {"owner speaks": 1, "log": lambda b: b * 2 if b == SLOT else b}, "what ended the owner's word is said 2 times"),
-    ("nobody says why, panel", "panel", swap(WHY["panel"], b""), "what ended the owner's word is said 0 times"),
+    ("an owner that has its say twice", "panel", {"owner speaks": 1, "log": lambda b: b * 2 if b == SLOT else b}, "the owner said 2 times"),
+    ("nobody says why, panel", "panel", swap(WHY["panel"], b""), "the owner said 0 times"),
     ("a stop that takes a while, panel", "panel", {"goes on": 60}, "the card is written while the panel is open"),
     ("a write that puts the key off", "panel", {"last write": 5}, "ok"),
     ("a write behind the key", "panel", {"last write": 12}, "s behind the sentence"),
@@ -410,6 +421,7 @@ CASES = [
     ("lost before the panel", "panel", {"rate": 2.0}, "Both disks are unavailable"),
     ("no loss under the panel", "panel", {"rate": 1.0}, "the card is written while the panel is open"),
     ("too early, panel", "panel", {"N": 120}, "too early: the slot is lost"),
+    ("a stop that takes a while under the panel", "panel", {"goes on": 11}, "the card is written while the panel is open"),
     ("no sentence behind the panel", "panel", swap(WORDS, b""), "no the sentence"),
     ("a late sentence behind the panel", "panel", {"notice": 20}, "s behind the cause, and 5 s are at once"),
     ("the machine ends under the panel", "panel", {"ends": 1}, "the machine ended"),
@@ -496,7 +508,7 @@ ALL = [(name, [(kind, faults)], want) for name, kind, faults, want in CASES] + C
 # What is spoilt with --mutants beside each `raise Fault` alone: the text, what stands there then.
 FAULTS = [
     # the bounds
-    ('"silent": (SLOT, 1)', '"silent": (SLOT, 4)'), ('"high": (SLOT, 1)', '"high": (SLOT, 4)'), ('"stuck": (STILL, 11)', '"stuck": (STILL, 14)'), ('signal=9", 2)', 'signal=9", 4)'), ('"panel": (SLOT, 5)', '"panel": (SLOT, 12)'),
+    ('"no answer comes", 5)', '"no answer comes", 7)'), ('"the slot is switched", 1)', '"the slot is switched", 4)'), ('"it stands still", 11)', '"it stands still", 14)'), ('"killed": (None, 2)', '"killed": (None, 4)'), ('"panel": (None, 5)', '"panel": (None, 12)'),
     ("LIMIT, HOLD, QUIET, OLD = int(os.environ.get(\"LIMIT\", 900)), 30, 20, 10.0", "LIMIT, HOLD, QUIET, OLD = 100, 30, 3, 10.0"), ("30, 20, 10.0", "10, 20, 10.0"), ("30, 20, 10.0", "30, 20, 12.0"), ("30, 20, 10.0", "30, 20, 8.0"),
     ("WRITE, LOOK, RATE = 60,", "WRITE, LOOK, RATE = 5,"), ("n < KEPT - FILL", "n < KEPT - 2 * FILL"), ("KEPT, FILL, SOON, FULL = 8192, 24, 8, 15", "KEPT, FILL, SOON, FULL = 8192, 24, 8, 5"), ("KEPT, FILL, SOON, FULL = 8192,", "KEPT, FILL, SOON, FULL = 4096,"),
     ("rec[\"typed\"] > 5", "rec[\"typed\"] > 25"), ("c.now() - last < OLD + 1", "c.now() - last < 2"), ("c.now() - opened > 50", "c.now() - opened > 500"), ("due - 30 - c.now() < 25", "due - 30 - c.now() < 0"),
@@ -508,8 +520,11 @@ FAULTS = [
     ("rec[\"need\"], rec[\"last\"], rec[\"needbig\"], rec[\"lastbig\"] = old[-1], len(w)", "rec[\"need\"], rec[\"last\"], rec[\"needbig\"], rec[\"lastbig\"] = 1, len(w)"), ("nth(*rows[-1][:2]), 0, rows[-1][0] - 1, 0", "1, 0, 0, 0"),
     ("whole != list(range(1, needbig + 1))", "len(whole) > needbig"), ("rows[old[\"before\"]:]", "rows"), ("- old[\"bytes\"]", "- 0"), ("(k - 1) * 8 + i", "(k - 1) * 9 + i"), ("not 1 <= i <= 8", "not 1 <= i <= 9"), ("if k < 1 or", "if"),
     ("for old in chain: look(c, old)", "for old in chain[-1:]: look(c, old)"), ("for old in chain: look(c, old)", "for old in chain[:1]: look(c, old)"), ("pids[:2] != rec", "pids[1:2] != rec"), ("len(rows) != 1: raise Fault(f\"{name}", "len(rows) > 1: raise Fault(f\"{name}"),
-    ("(case == \"stuck\"): raise", "0 and 0: raise"), ("found := said_at(pattern)) != 1", "found := said_at(pattern)) < 0"), ("not (panel and not found and why)", "not panel"), ("not (panel and not found and why)", "not (panel and not found)"), ("not (panel and not found and why)", "not (not found and why)"), ("len(why) > (case != \"killed\")", "len(why) > 2"), ("(case == \"stuck\" and not why)", "0"), ("p == str(rec[\"pids\"][1])", "p"), ("ends not in ([], [b\"%d\" % rec[\"pids\"][1]])", "len(ends) > 1"),
-    ("ends != [b\"%d\" % rec[\"warden\"]]", "len(ends) != 1"), ("!= [b\"warden: lost cardfs pid=%d code=Some(73) signal=None. Both disks unavailable until restart\" % rec[\"pids\"][0]]", "== []"),
+    ("if [w for _, w in wrong] != [what] * (what is not None)", "if len(wrong) != (what is not None)"), ("if [w for _, w in wrong] != [what] * (what is not None)", "if what and not wrong"), ("(panel and not words and why)", "panel"), ("(panel and not words and why)", "(panel and not words)"),
+    ("len(words) != (case in (\"high\", \"silent\", \"panel\")) and", "len(words) > 1 and"), ("len(words) != (case in (\"high\", \"silent\", \"panel\")) and", "case in (\"high\", \"silent\", \"panel\") and len(words) != 1 and"),
+    ("[pid for _, pid in dead] != [rec.get(\"warden\")] * (case == \"killed\")", "len(dead) != (case == \"killed\")"), ("else wrong[0][0]; first", "else words[0] if words else wrong[0][0]; first"),
+    ("len(why) > (case != \"killed\")", "len(why) > 2"), ("(case == \"stuck\" and not why)", "0"), ("p == str(rec[\"pids\"][1])", "p"), ("ends not in ([], [b\"%d\" % rec[\"pids\"][1]])", "len(ends) > 1"),
+    ("!= [b\"warden: lost cardfs pid=%d code=Some(73) signal=None. Both disks unavailable until restart\" % rec[\"pids\"][0]]", "== []"),
     ("for x in (\"kernel\", \"archive\")", "for x in (\"archive\",)"), ("for x in (\"kernel\", \"archive\")", "for x in (\"kernel\",)"), ("rec[\"rate\"] = rec[\"n\"] / (first - rec[\"ready\"])", "rec[\"rate\"] = 3.0"),
     ("old.get(\"writes\", 0)", "0"), ("if kind not in (\"first\", \"last\"): a", "a"), ("if kind not in (\"first\", \"last\"): a[\"chain\"]", "if 0: a[\"chain\"]"), ("chain + [rec]", "[rec]"), ("(\",snapshot=on\" if kind == \"trial\" else \"\")", "\"\""), ("(\",snapshot=on\" if kind == \"trial\" else \"\")", "\",snapshot=on\""),
     # where it looks
