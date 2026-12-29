@@ -659,6 +659,9 @@ impl SessionTile {
     fn begin(&mut self) {
         if self.tile.inspect() {
             self.dirty = true;
+            // Its first frame takes the caret to the view, as one behind a step of the wheel
+            // does: a key waits for that.
+            self.turns.owes(Turn::Wheel);
             // A program's own screen has no history over it.
             if self.tile.insp().is_some_and(|i| i.app) {
                 self.scroll_up = 0;
@@ -794,14 +797,17 @@ impl SessionTile {
 
     /// Whether an event is about what the screen shows while the tile already
     /// holds part of the program's next frame: a press on the text, or the key
-    /// that begins an inspection of it. It waits as the paint does.
-    fn too_early(&self, e: &tapestry::Event) -> bool {
+    /// that begins an inspection of it. It waits as the paint does. So does one on a page
+    /// whose repaint is on its way.
+    fn too_early(&mut self, e: &tapestry::Event) -> bool {
         let about = match e.kind {
             TEV_PTR_BTN => e.code == BTN_LEFT && e.value == 1,
             TEV_KEY => self.tile.begins(e.code, e.rune, e.mods, e.value),
             _ => false,
         };
-        about && self.unsettled()
+        about
+            && (self.unsettled()
+                || self.exit.is_none() && self.drawable() && self.tile.page.holds(libthyla_rs::time::monotonic_ns()))
     }
 
     /// Whether the tile holds part of a frame that the screen does not show.
@@ -2655,10 +2661,8 @@ pub fn run(home: Option<String>) -> i64 {
                                     if let Some(req) = t.normal_input(&e, &rules, &sheet, &mut gs, &mut places) {
                                         menu_req = Some((leaf, req));
                                     }
-                                    // The first frame of an inspection takes the caret to
-                                    // the view, as one behind a step of the wheel does.
-                                    if t.dirty {
-                                        t.turns.owes(if reads { Turn::Key } else { Turn::Wheel });
+                                    if t.dirty && reads {
+                                        t.turns.owes(Turn::Key);
                                     }
                                 } else if t.exit.is_some() {
                                 } else if let Some(kev) = map_key(e.code, e.rune, e.mods, e.value) {
@@ -3522,6 +3526,9 @@ pub fn run(home: Option<String>) -> i64 {
             .filter_map(|t| t.tile.hold.due_ms(hold_now))
             .min();
         let timeout = libhalcyon::motion::fold_timeout(timeout, hold_due);
+        // A press that waits for a page's repaint is due then too.
+        let page_due = tiles.values().filter(|t| t.turns.keeps()).filter_map(|t| t.tile.page.due_ms(hold_now)).min();
+        let timeout = libhalcyon::motion::fold_timeout(timeout, page_due);
         // A terminal hung up is reaped soon after it exits; one to bind afresh
         // and a tile waiting for a pane have their times.
         let timeout = libhalcyon::motion::fold_timeout(

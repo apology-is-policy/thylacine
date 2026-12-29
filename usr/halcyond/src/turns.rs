@@ -47,6 +47,11 @@ impl<E> Turns<E> {
         self.kept.take()
     }
 
+    /// Whether an event waits.
+    pub fn keeps(&self) -> bool {
+        self.kept.is_some()
+    }
+
     /// Nothing more has come.
     pub fn all_read(&mut self) {
         self.waited = 0;

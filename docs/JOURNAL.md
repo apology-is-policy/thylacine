@@ -65,6 +65,10 @@ The two of the second severity have one origin. I had tested that a view keeps w
 
 Reading the cures once more before that, I found a view that would have moved by a part of a line whenever the budget let go of old text, in a tile too low to show a line whole: the height of the whole text told a new layout from an old one, and what is dropped changes it too.
 
+**What the planted faults said.** 41 of 44 were seen. One of the other three showed code that did nothing: the flag that sends the view to the caret stayed up until the wheel turned, and by then the caret was always in view. It holds for one frame now, as its opposite does. Two were tests that could not fail; one counted all blocks as "in view". The guest build found a type that only the console's program has to name.
+
+**Round 4, over the cures** (one reader, Opus reading Opus; none of the first three severities, seven of the fourth): it found 20 of 23 earlier findings cured and three cured in part, and one of my two hollow tests by itself. The edges: the `inspect` action let the next key act before its first frame; a press on a cleared page, between rows that leave it and its repaint, met another row than the screen showed, and waits now; a program that erases an empty screen under a view had a whole block read each time; a late row under a button cost history that no click may cost; the console's reader pinned its history while the compositor was gone.
+
 ## 2026-12-29 -- corona: somebody has to press a key before a window gets the clipboard
 
 Branch corona/own-clipboard, after the entry of December 28. Opus 5.6. The clipboard stays off by default.

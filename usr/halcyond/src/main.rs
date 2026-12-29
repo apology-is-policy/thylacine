@@ -34,7 +34,7 @@ use halcyond::layout::{
     cursor_pos, layout_block, pending_block, paint_block, sheet_for, LayoutCache, Sheet,
 };
 use halcyond::chrome::Described;
-use halcyond::conview::{object_at, Reader};
+use halcyond::conview::{self, object_at, Reader};
 use halcyond::menu::{build_menu, tile_menu, under_run, workspace_menu, Action, Menu};
 use halcyond::rail::{hints_from_chords, reset_plan, RailModel};
 use crate::chromeset::ChromeAction;
@@ -365,7 +365,7 @@ pub extern "C" fn rs_main() -> i64 {
     let mut rail = railset::RailBar::new(ring.clone());
     let mut hints: Vec<(alloc::string::String, alloc::string::String)> = Vec::new();
     let mut frame = Frame::new();
-    let mut mouse = Mouse::default();
+    let mut mouse: Mouse<Reader> = Mouse::default();
     let mut held = HeldKey::default();
 
     let mut gs = GlyphSource::new_vendored(512);
@@ -591,6 +591,9 @@ pub extern "C" fn rs_main() -> i64 {
                     let _ = unsafe { t_poll(fds.as_mut_ptr(), fds.len(), wait as i32) };
                 }
                 drain_console(drain, &mut t, &mut drainbuf, &mut drain_eof, &mut pending_exit);
+                // No release comes from the compositor that saw the press.
+                mouse.let_go();
+                conview::keep_up(reader.as_mut(), &mut mouse, &mut t);
                 if serve_places(&mut places, place_cap_for(gs.evict_pages()), &mut t, &mut placed_quiet) {
                     dirty = true;
                 }
@@ -608,7 +611,6 @@ pub extern "C" fn rs_main() -> i64 {
                             w = s.w as usize;
                             h = s.h as usize;
                             cache.clear();
-                            mouse.let_go();
                             report_winsize(consctl, w, h, &gs);
                             dirty = true;
                             relayout = true;
@@ -696,13 +698,9 @@ pub extern "C" fn rs_main() -> i64 {
 
         // What the history dropped goes from a reader's view too. A search reads a
         // slice of it a pass, so that nothing else waits for all of it.
-        match (reader.as_mut(), mouse.unseen_mut()) {
-            (Some(r), _) => {
-                r.keep_up(&mut t);
-                dirty |= r.search();
-            }
-            (None, Some(r)) => r.follow(&t),
-            (None, None) => t.nobody_reads(),
+        conview::keep_up(reader.as_mut(), &mut mouse, &mut t);
+        if let Some(r) = reader.as_mut() {
+            dirty |= r.search();
         }
 
         // (0c) Render when the transcript moved or the view is dirty

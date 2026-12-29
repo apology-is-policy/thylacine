@@ -2251,9 +2251,11 @@ impl Transcript {
     }
 
     /// The bytes that count against the budget: what is stored, and what a still copy holds
-    /// beside it.
+    /// beside it once somebody reads that (`set_held_beside`). One of a press that nobody has
+    /// seen costs no history, also when a late row makes it hold a block of its own.
     pub fn counted(&self) -> usize {
-        self.stored_cost.saturating_add(self.held_beside).saturating_add(self.frozen.theirs)
+        let beside = if self.held_beside > 0 { self.held_beside.saturating_add(self.frozen.theirs) } else { 0 };
+        self.stored_cost.saturating_add(beside)
     }
 
     fn over_budget(&self) -> bool {
@@ -2478,7 +2480,8 @@ impl Transcript {
     /// The screen was erased: what is written on it from here on is the open
     /// zone's or a later one's.
     pub fn note_screen_erased(&mut self) {
-        self.settle_badges(self.open.id, self.landing(None, false));
+        // A badge copies no list: nothing is asked for.
+        self.settle_badges(self.open.id, self.place_for(None, false, |_| true));
         self.above = self.open.id;
     }
 
@@ -3019,14 +3022,18 @@ impl Transcript {
     /// to copy its lists for them (`spare`): that many bytes at once are not to be
     /// had else, and the session would end for them.
     fn landing(&self, owner: Option<u64>, text: bool) -> usize {
+        self.place_for(owner, text, |at| match self.frozen.to_copy(at) {
+            0 => true,
+            bytes => crate::spare::vec::<u8>(bytes).is_some(),
+        })
+    }
+
+    /// `landing`, for what a block takes if `has_room`.
+    fn place_for(&self, owner: Option<u64>, text: bool, has_room: impl Fn(usize) -> bool) -> usize {
         let n = self.frozen.len();
         if !self.open.items.is_empty() {
             return n;
         }
-        let has_room = |at: usize| match self.frozen.to_copy(at) {
-            0 => true,
-            bytes => crate::spare::vec::<u8>(bytes).is_some(),
-        };
         let mut at = self.frozen.iter().rposition(|b| !b.items.is_empty()).unwrap_or(0);
         while at < n
             && (self.frozen[at].id < owner.unwrap_or(0)
@@ -6612,6 +6619,26 @@ mod tests {
         }
     }
 
+    /// A program can erase its screen as often as it likes. Under a view that reads no block
+    /// and asks for no memory, and a badge finds its place without any.
+    #[test]
+    fn an_erase_under_a_view_reads_no_block() {
+        let mut c = Tc1b::new();
+        let z = c.zone();
+        for i in 0..200 {
+            c.row(&alloc::format!("row {i}"), z);
+        }
+        c.close();
+        let still = c.t.still();
+        assert!(c.t.frozen.to_copy(0) > 8192, "premise");
+        let ((), most, _) = crate::short::peak(|| c.t.note_screen_erased());
+        assert!(most < 1024, "{most}");
+        c.t.loose.push_back((c.t.frozen_blocks()[0].id, 1));
+        crate::short::without_spare(|| c.t.note_screen_erased());
+        assert_eq!((c.t.frozen_blocks()[0].badges.len(), c.t.open_block().badges.len()), (1, 0));
+        assert_eq!(c.t.theirs(), still.left_alone_with());
+    }
+
     /// A block that goes takes along what a still copy had of it alone: the budget lets go
     /// of no more than that makes necessary.
     #[test]
@@ -6625,6 +6652,7 @@ mod tests {
         }
         let mut still = c.t.still();
         c.t.set_max_cost(usize::MAX);
+        c.t.set_held_beside(1);
         for i in 0..8 {
             c.t.block_for_a_row(i).rev += 1;
         }

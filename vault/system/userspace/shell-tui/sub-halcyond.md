@@ -1532,8 +1532,10 @@ budget that is full drops its oldest blocks for it. What an inspection begins wi
 `Reader::holds`, given to `set_held_beside` when it is shown. What it comes to hold of ended
 blocks is a running sum: `own` adds the bytes it copies to the block's `Ended::theirs`, and
 they go with the block, so a record costs no pass over the history. `left_alone_with` counts
-the same from the still copy, for the tests. `nobody_reads` ends both. `Tile::reckon` says
-which it is after every record, press and release. `keep_up` also drops from the view of a
+the same from the still copy, for the tests. `counted` has it only while somebody reads
+(`held_beside` is not 0), and `nobody_reads` ends both. `Tile::reckon` says which it is where a
+view begins, is let go of or nobody reads; the console's is `conview::keep_up`, once a pass, also
+while its compositor is gone. `keep_up` also drops from the view of a
 press that nobody has seen (`view_mut`), or a held button would pin what the budget lets go
 of. A change of colours goes over the two block by block (`remap_palette_with`): the still
 one lets go, the block is changed in place, and it is shared again, so nothing is copied.
@@ -1552,7 +1554,7 @@ either the caret goes with the view (`follows`: after the wheel, and in the firs
 inspection, whose view may have been turned back) or the view goes to the caret (`leads`:
 after a key, and when the text is laid in another `Shape` than the last frame's, so that a
 resize moves no caret and no end of a selection). What the budget drops changes no `Shape`
-(`Tile.shed`), or a program that prints would move the view of who reads. `shown` settles both.
+(`Tile.shed`), or a program that prints would move the view of who reads. Both hold for one frame: `shown` ends them.
 `Inspection::paint` draws over the laid text, one line at a time and only those in
 view: the selection's fill, then NOR's block or, while selecting, an outline of the
 moving end, then the ember mark under an object the caret is on. The colours are
@@ -1648,7 +1650,8 @@ back to where it was typed (`hush`), so what was pressed on stays under the poin
 the surface's first or last row of pixels a drag is `due` every 40 ms and goes on by
 displayed lines (`go_on`); the hosts fold `due` into their wait, and there is none
 once the text ends, so a held button at rest wakes nobody. A drag's view is charged to
-the budget when it is shown, not at the press: a click must not cost history. A key
+the budget when it is shown, not at the press: a click must not cost history, also when a late
+row makes the view hold a block alone meanwhile. A key
 that enters or leaves NOR, a resize, a theme change, another size of the surface
 (`Tile::surface`, told by `fit_to_surface`) and TEV_PTR_LEAVE let go of the press
 (`Tile::let_go`); the compositor sends the last before a release nobody made on the
@@ -1656,7 +1659,9 @@ tile ([[sub-tapestryd]], "A press holds the pointer"). A drag at the edge takes 
 step only when the last one is on the screen. While a program holds a synchronized
 frame, a left press or a key that begins an inspection is kept back with all that
 follows it (`SessionTile::too_early`, in the one slot of `Turns`), or the view would freeze a grid half
-drawn. A press right behind the key that ended an inspection waits a frame too: until that
+drawn. So is one on a cleared page that rows have left and whose repaint is on its way
+(`Tile.page`): the screen shows those rows where the grid has others by then. Both waits end
+after 150 ms. A press right behind the key that ended an inspection waits a frame too: until that
 the tile's hit map is of the last live frame, and the console's is empty. The `inspect` action comes by the rail and not by the tile's own events; it is
 kept as `SessionTile.asked` in the same way, and the tile's events wait behind it. A block that froze behind an image has a lower id than the image's, so the block
 under a press is looked for by its id and not by order.

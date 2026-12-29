@@ -9,7 +9,7 @@ use crate::input::Act;
 use crate::inspect::{Inspection, Part, Unit, Want, OPEN_KEY, TAIL_KEY};
 use crate::layout::{lay, pending_block, Edge, LaidBlock, Lead, Sheet, View};
 use crate::menu::{object_under, Placed};
-use crate::mouse::{Reads, Shown};
+use crate::mouse::{Mouse, Reads, Shown};
 use crate::raster::GlyphSource;
 use crate::transcript::{Block, Transcript};
 use textnav::Pos;
@@ -21,6 +21,16 @@ pub struct Reader {
     width: Cell<i32>,
     /// What all this takes.
     holds: usize,
+}
+
+/// What the history has dropped goes from the view that is read, or else from one that a
+/// press has frozen and nobody has seen. Only the first costs history. In every pass.
+pub fn keep_up(reader: Option<&mut Reader>, mouse: &mut Mouse<Reader>, live: &mut Transcript) {
+    match (reader, mouse.unseen_mut()) {
+        (Some(r), _) => r.keep_up(live),
+        (None, Some(r)) => r.follow(live),
+        (None, None) => live.nobody_reads(),
+    }
 }
 
 /// Of a block by itself, what is asked for.
@@ -229,15 +239,30 @@ mod tests {
     /// costs none. Without memory for a view there is none.
     #[test]
     fn a_view_that_is_not_shown_follows_and_costs_nothing() {
+        let (sheet, mut gs) = (daylight_sheet(100), GlyphSource::new_vendored(64));
         let mut live = told(&["a", "b", "c", "d"], 64);
-        let mut r = Reader::new(&live, "", W).unwrap();
+        let mut f = frame(&live, 20, &sheet, &mut gs);
+        let (mut m, mut insp, mut media) = (Mouse::default(), None, InlineCache::new(0));
+        m.moved((sheet.pad_x + 5, f[0].1 + f[0].2 / 4));
+        let mut s = Shown { frame: &mut f, h: 400, sheet: &sheet, media: &mut media };
+        m.press(0, None, &mut insp, || Reader::new(&live, "", W), &mut s, &mut gs);
+        assert!(insp.is_none() && m.unseen().is_some(), "premise");
         let had = live.frozen_blocks().len();
         live.set_max_cost(live.stored_cost());
-        r.follow(&live);
+        keep_up(None, &mut m, &mut live);
         assert_eq!(live.frozen_blocks().len(), had, "a click costs no history");
         live.set_max_cost(live.stored_cost() / 2);
-        r.follow(&live);
-        assert!(live.blocks_dropped() > 0 && r.shown().blocks_dropped() == live.blocks_dropped());
+        keep_up(None, &mut m, &mut live);
+        assert!(live.blocks_dropped() > 0, "premise");
+        assert_eq!(m.unseen().unwrap().shown().blocks_dropped(), live.blocks_dropped());
+        // One that is read does cost some, until nobody reads any more.
+        m.let_go();
+        let mut r = Reader::new(&live, "", W).unwrap();
+        live.set_max_cost(usize::MAX);
+        keep_up(Some(&mut r), &mut m, &mut live);
+        assert!(live.counted() > live.stored_cost());
+        keep_up(None, &mut m, &mut live);
+        assert_eq!(live.counted(), live.stored_cost());
         assert!(crate::short::without_spare(|| Reader::new(&live, "", W)).is_none());
     }
 

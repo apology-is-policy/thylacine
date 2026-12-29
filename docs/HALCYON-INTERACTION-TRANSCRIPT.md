@@ -211,7 +211,8 @@ As built (`usr/halcyond/src/mouse.rs`, `Tile::{pointer, press, drag, release}`):
   what the reader pressed on may have scrolled away before the press turns out to be a
   drag. A drag begins in the view of the press, and shows it again, as far from the end as
   it was; a click in INS drops it. It is charged to the tile's budget only when it is shown,
-  for a click must cost no history. What the budget drops meanwhile goes from it at once, or
+  for a click must cost no history; so is what of an ended block changes while the button is
+  down. What the budget drops meanwhile goes from it at once, or
   a button held down would keep all that the budget lets go of.
 - A press becomes a drag 4 logical pixels away from where it was made. Two presses within
   that distance and 500 ms follow each other, as on a divider. The second selects its word

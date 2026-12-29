@@ -285,6 +285,9 @@ pub struct Tile {
     pinned: bool,
     /// Rows have arrived since the producer last painted the screen.
     rows_came: bool,
+    /// Rows have left a cleared page and its repaint is on its way: another row is under the
+    /// pointer by then. A press waits for it, no longer than a paint for a program's frame.
+    pub page: vt::FrameHold,
     /// The frame being painted shows the grid whole (`paint_frame`).
     whole: bool,
     /// The producer acknowledged a resize: the CellDiff after the ack is its
@@ -419,6 +422,7 @@ impl Tile {
             bell: false,
             pinned: false,
             rows_came: false,
+            page: vt::FrameHold::default(),
             whole: false,
             resize_acked: false,
             screen_pending: false,
@@ -1112,11 +1116,15 @@ impl Tile {
                 // Output has filled the screen: the view flows again.
                 if core::mem::take(&mut self.rows_came) {
                     self.pinned = false;
+                    self.page = vt::FrameHold::default();
                 }
                 self.held_row_landed();
             }
             Record::ScrollOff { mut rows, wrapped } => {
                 self.rows_came = true;
+                if self.pinned {
+                    self.page.open();
+                }
                 // Rows are as wide as the producer's screen. At another width than
                 // the grid's a resize is on its way that the producer has not read,
                 // or whose reply was taken for a later one's: what they count is no
@@ -3438,6 +3446,7 @@ mod tests {
             bell: false,
             pinned: false,
             rows_came: false,
+            page: vt::FrameHold::default(),
             whole: false,
             resize_acked: false,
             screen_pending: false,
@@ -4559,9 +4568,35 @@ mod tests {
             assert!(r.t.pinned && r.t.rows_came, "premise: the repaint is on its way");
             assert!(r.t.inspect());
             r.sees(0, (480, 300), &mut gs, sheet);
-            let frame = &r.t.view_mut().unwrap().still.frame;
-            assert!(frame.len() > 1, "profile {n}: only the page is in view, {frame:?}");
+            let frame = &view(&r.t).frame;
+            let above = frame.iter().any(|&(key, y, bh)| key != GRID_KEY && bh > 0 && y >= 0);
+            assert!(above, "profile {n}: only the page is in view, {frame:?}");
         }
+    }
+
+    /// A press between the two waits for the repaint, and not for ever: on the screen the
+    /// page still has the rows that have left it.
+    #[test]
+    fn a_press_waits_for_a_page_that_rows_have_left() {
+        let sheet = &both_profiles()[0];
+        let mut r = Seat::new(40, 8, sheet);
+        let lines = |of: core::ops::Range<usize>| of.map(|i| alloc::format!("new {i}\r\n")).collect::<String>();
+        for cleared in [true, true, false] {
+            r.hears(&(String::from(if cleared { "old\r\n\x1b[2J\x1b[H" } else { "" }) + &lines(0..3)));
+            assert!(r.t.pinned == cleared && !r.t.page.holds(1), "premise");
+            let (mut out, mut came) = (Vec::new(), false);
+            r.p.feed(&mut r.v, lines(3..12).as_bytes(), &mut out);
+            for rec in out {
+                came |= matches!(rec, Record::ScrollOff { .. });
+                let shown = matches!(rec, Record::CellDiff { .. });
+                r.t.apply(rec);
+                assert_eq!(r.t.page.holds(1), cleared && came && !shown);
+                came &= !shown;
+            }
+        }
+        r.hears("\x1b[2J\x1b[H");
+        r.t.apply(Record::ScrollOff { rows: vec![], wrapped: vec![] });
+        assert!(r.t.page.holds(1) && !r.t.page.holds(1 + vt::SYNC_HOLD_NS) && !r.t.page.holds(2));
     }
 
     /// A program that says the same line over and over changes no cell. The rows that
@@ -4779,6 +4814,7 @@ mod tests {
                     let what = alloc::format!("profile {n}, step {k}: {was:?} to {:?}, {lays} blocks laid, {lines} lines kept", i.caret());
                     assert_ne!(i.caret(), was, "premise: {what}");
                     assert!((2..=12).contains(&lays) && lines < 200, "{what}");
+                    i.shown(r.su, still.painted.shape);
                 }
                 r.sees(to, (w, h), &mut gs, sheet);
                 assert_eq!(r.su, to, "premise");
@@ -4796,7 +4832,8 @@ mod tests {
     }
 
     /// A key that takes the caret out of the view moves that, and its frame lays no
-    /// block more often than a notch's does: what it shows once.
+    /// block more often than a notch's does: what it shows once. The next frame asks for
+    /// the caret's line no more.
     #[test]
     fn a_key_that_scrolls_lays_what_shows_once() {
         let (w, h) = (600usize, 300usize);
@@ -4824,6 +4861,9 @@ mod tests {
                 assert_eq!(view(&r.t).laid_last, want, "profile {n}, key {k}: from {was} to {}, held in {held}, shown {shown:?}", r.su);
                 moved += (r.su != was) as i32;
                 stood += (r.su == was) as i32;
+                let now = r.su;
+                r.sees(now, (w, h), &mut gs, sheet);
+                assert_eq!((r.su, view(&r.t).laid_last), (now, 1 + shown.len()), "profile {n}, behind key {k}");
             }
             assert!(moved > 300 && stood > 5, "premise: {moved} {stood}");
             // The wheel over the program, from there to the top and against it.
@@ -4981,7 +5021,11 @@ mod tests {
                     let was = (su, t.insp().unwrap().caret());
                     let (y, lh) = caret_at(&mut t, sheet, &mut gs);
                     cut += (y < 0 || y + lh > h as i32) as i32;
-                    for _ in 0..3 {
+                    for k in 0..4 {
+                        // Also under a step of the wheel that has no way to go.
+                        if k > 1 {
+                            t.view_moved();
+                        }
                         t.render(&mut cart, w, h, &mut gs, sheet, &mut su);
                         assert_eq!((su, t.insp().unwrap().caret()), was, "profile {n}, by {by}");
                     }
@@ -9278,10 +9322,11 @@ mod tests {
             assert_eq!(su, top);
             press(&mut t, "G", &sheet, &mut keys);
             assert_eq!(caret(&mut t, &mut su).1, viewh, "down no further than the last line needs");
-            // Scrolled away by anything else, the caret brings it back.
+            // The wheel takes the view as far as there is text, and the caret along.
             su = i32::MAX;
+            t.view_moved();
             caret(&mut t, &mut su);
-            assert!(su < top, "clamped, then followed: {su}");
+            assert!((top..i32::MAX).contains(&su), "clamped, and not brought back: {su}");
         }
     }
 
@@ -9731,11 +9776,11 @@ mod tests {
             d.print(alloc::format!("\x1b]1936;v1;zone;k=output\x1b\\more {i}\r\n\x1b]1936;v1;/zone\x1b\\").as_bytes());
         }
         let dropped = d.t.scrollback.blocks_dropped();
-        let its = &d.t.view_mut().expect("premise").still;
+        let its = &d.t.mouse.unseen().expect("premise").still;
         assert!(dropped > 10 && its.scrollback.blocks_dropped() == dropped, "{dropped}");
         assert!(!its.heights.is_empty(), "premise");
         assert!(d.t.place_image(1, 8, 8, vec![0xFF33_6699; 64]));
-        assert!(d.t.view_mut().unwrap().still.heights.is_empty());
+        assert!(d.t.mouse.unseen().unwrap().still.heights.is_empty());
     }
 
     /// What a reader holds is there already when the history is told to stop growing.
@@ -9785,6 +9830,28 @@ mod tests {
         d.go((c.0 + 20, c.1));
         assert!(d.t.scrollback.frozen_blocks().len() < blocks, "what is inspected does");
         assert_eq!(d.picked().unwrap(), "abc");
+    }
+
+    /// A row that lands late in a block makes the view under a button hold that block alone.
+    /// It is the history's to pay for when the view is shown.
+    #[test]
+    fn a_late_row_under_a_button_costs_no_history() {
+        let sheet = &inst_sheet();
+        let mut d = Desk::new(sheet, 40, 4, (400, 300), b"");
+        let zone = |said: &str| alloc::format!("\x1b]1936;v1;zone;k=output\x1b\\{said}\x1b]1936;v1;/zone\x1b\\");
+        for i in 0..40 {
+            d.print(zone(&alloc::format!("output {i}\r\n")).as_bytes());
+        }
+        d.print(zone(&(0..200).map(|i| alloc::format!("a long one {i}\r\n")).collect::<String>()).as_bytes());
+        let room = 4096;
+        d.t.scrollback.set_max_cost(d.t.scrollback.stored_cost() + room);
+        d.t.pointer((60, 200));
+        d.down();
+        d.print(b"x\r\ny\r\n");
+        assert!(d.t.scrollback.theirs() > 2 * room, "premise: {}", d.t.scrollback.theirs());
+        assert_eq!(d.t.scrollback.blocks_dropped(), 0);
+        d.go((160, 200));
+        assert!(d.t.insp().is_some() && d.t.scrollback.blocks_dropped() > 0, "what is inspected does");
     }
 
     #[test]
@@ -9924,7 +9991,7 @@ mod tests {
             assert_eq!(on(d.up()), "path /f/xyz");
             // Where none came, as while a command runs, it is a second one.
             d.down();
-            assert_eq!((d.up(), d.picked().unwrap().as_str()), (Release::Selected, "xyz"));
+            assert_eq!((d.up(), d.picked().as_deref()), (Release::Selected, Some("xyz")));
             d.t.leave_inspection();
             d.draw();
             // What was pressed on, not what has come there since.

@@ -229,9 +229,9 @@ pub struct Inspection {
     /// The scroll position as last shown, and one to go back to.
     scroll: i32,
     back_to: Option<i32>,
-    /// The view goes where the caret is; and else the caret goes where the view is.
+    /// The reader moved the caret since the view was shown.
     leads: bool,
-    /// The reader moved the view since it was shown.
+    /// The reader moved the view since then.
     turned: bool,
     /// No frame has shown it yet.
     enters: bool,
@@ -725,12 +725,12 @@ impl Inspection {
         }
     }
 
-    /// It was shown so, laid like this.
+    /// It was shown so, laid like this: the view has gone to the caret, or that to the view.
     pub fn shown(&mut self, up: i32, shape: Shape) {
-        self.leads = self.leads(shape) && !self.turned;
+        self.leads = false;
         self.turned = false;
-        self.scroll = up;
         self.enters = false;
+        self.scroll = up;
         self.shape = Some(shape);
     }
 
@@ -801,7 +801,6 @@ impl Inspection {
                 }
             }
         }
-        self.leads = false;
     }
 
     /// One KEY event: what it asked for. The view's share of that is done;
@@ -1357,7 +1356,7 @@ impl Inspection {
         let (block, on_block) = DisplayMode::Normal.colors(&sheet.theme);
         let caret = self.caret_cols(t);
         let here = self.caret_part(t) == Some(part);
-        let object = self.on_object(t).filter(|_| here).and_then(|c| self.object_from(t, c));
+        let object = here.then(|| self.on_object(t)).flatten().and_then(|c| self.object_from(t, c));
         for i in 0..extent::lines(laid) {
             let (ly, lh) = extent::line_box(laid, i, sheet);
             if y + ly + lh <= 0 || y + ly >= h {
@@ -2166,6 +2165,7 @@ mod tests {
         let key = i.key_of(&t, Part::Frozen(0)).unwrap();
         let tail_h = layout_block(i.tail(), 400, sheet, &mut gs).height;
         let h = 150;
+        assert!(i.follows(), "one who begins to read does so where the view is");
         i.click(&t, (100, 4));
         let shape = (400, 150, whole.height + tail_h);
         assert!(i.leads(shape), "a caret that was moved");
@@ -2177,6 +2177,7 @@ mod tests {
             let was = i.caret().0;
             i.view_moved();
             i.come_along(&t, &frame, (0, h), sheet, &mut gs, |w, gs| laid(w, 400, sheet, gs));
+            i.shown(whole.height + tail_h - h - top, shape);
             let shows = |r: usize| line(r).0 >= top && line(r).0 + line(r).1 <= top + h;
             let r = i.caret().0;
             assert!(shows(r), "row {r} in the view from {top}");
@@ -2189,7 +2190,7 @@ mod tests {
                 were.1 += 1;
             }
             assert_eq!(i.selection(), Some(((100, 4).min(i.caret()), (100, 4).max(i.caret()))));
-            assert!(!i.leads(shape), "the view stays where it was taken");
+            assert!(!i.leads(shape) && !i.follows(), "the view stays where it was taken, and the caret there");
         }
         assert!(were.0 > 10 && were.1 > 10, "premise: {were:?}");
         i.go(&t, Motion::Left, 1);
