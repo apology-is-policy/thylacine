@@ -11,6 +11,7 @@
 #include "../../mm/magazines.h"
 #include "../../arch/arm64/gic.h"    // drain_meets_live_owners: wake each owner's CPU
 #include "../../arch/arm64/uart.h"
+#include <thylacine/burrow.h>
 #include <thylacine/memaccount.h>
 #include <thylacine/dma_handle.h>
 #include <thylacine/page.h>
@@ -518,4 +519,65 @@ void test_phys_idle_memory_goes_for_a_block(void) {
     TEST_ASSERT(more_charged == 1u << STOCKED, "a refusal left its charge");
     TEST_ASSERT(tcb != NULL && tcb_given, "the TCB is refused while idle memory holds the block");
     TEST_ASSERT(k != NULL && given, "device memory is refused while idle memory holds the block");
+}
+
+// A block of 2 to the `order` pages with a mark of its own in each word, and how many of them
+// are there. In a block that was given back there is none, whoever has it by then.
+static u64 mark_of(size_t i) { return 0x4D41524B00000000ull | (u64)i; }
+static void mark(struct page *p, unsigned order) {
+    volatile u64 *w = pa_to_kva(page_to_pa(p));
+    for (size_t i = 0; i < ((size_t)PAGE_SIZE << order) / 8u; i++) w[i] = mark_of(i);
+}
+static size_t marks(struct page *p, unsigned order) {
+    const volatile u64 *w = pa_to_kva(page_to_pa(p));
+    size_t n = 0;
+    for (size_t i = 0; i < ((size_t)PAGE_SIZE << order) / 8u; i++) n += w[i] == mark_of(i);
+    return n;
+}
+
+// A page that is free holds nothing of whoever had it, by every way back there is.
+void test_phys_what_comes_back_is_wiped(void) {
+    static const struct { unsigned order; bool turns; } way[] = {
+        { 0, false }, { 1, false }, { 5, false }, { 0, true }, { 3, true }, { STOCKED, true },
+    };
+    const char *bad = NULL;
+    for (u32 i = 0; i < sizeof way / sizeof way[0] && !bad; i++) {
+        struct page *p = alloc_pages(way[i].order, 0);
+        if (!p) { bad = "fixture: a block"; break; }
+        mark(p, way[i].order);
+        const bool there = marks(p, way[i].order) == ((size_t)PAGE_SIZE << way[i].order) / 8u;
+        if (way[i].turns) free_pages_in_turns(p, way[i].order);
+        else              free_pages(p, way[i].order);
+        bad = !there ? "control: the marks are there while it is held" : marks(p, way[i].order) ? "a block keeps its marks" : NULL;
+    }
+    struct Burrow *v = burrow_create_anon(3u * PAGE_SIZE, true);
+    struct page *of_v = v ? v->pages : NULL;
+    if (of_v) { mark(of_v, 1); burrow_unref(v); }
+    int err = 0;
+    struct KObj_DMA *k = kobj_dma_create(4u * PAGE_SIZE, &err);
+    struct page *of_k = k ? k->blk[0].pages : NULL;
+    if (of_k) { mark(of_k, 2); kobj_dma_unref(k); }
+    TEST_ASSERT(bad == NULL, bad);
+    TEST_ASSERT(of_v && of_k, "fixture: a program's memory, and a device's");
+    TEST_EXPECT_EQ(marks(of_v, 1), 0u, "a program's memory keeps its marks");
+    TEST_EXPECT_EQ(marks(of_k, 2), 0u, "a device's memory keeps its marks");
+}
+
+// By the CPU's own means and by words alike: the pages asked for, whole, and none beside them.
+void test_phys_a_wipe_is_exact(void) {
+    const size_t page = PAGE_SIZE / 8u;
+    bool ok[2] = { false, false };
+    for (u32 words = 0; words < 2; words++) {
+        struct page *p = alloc_pages(2, 0);
+        if (!p) break;
+        mark(p, 2);
+        pages_wipe_for_test(p + 1, 2, words);
+        const u64 *w = pa_to_kva(page_to_pa(p));
+        size_t zero = 0;
+        for (size_t i = page; i < 3u * page; i++) zero += w[i] == 0;
+        ok[words] = marks(p, 2) == 2u * page && zero == 2u * page;
+        free_pages(p, 2);
+    }
+    TEST_ASSERT(ok[0], "two pages of four, by the CPU's own means");
+    TEST_ASSERT(ok[1], "two pages of four, by words");
 }
