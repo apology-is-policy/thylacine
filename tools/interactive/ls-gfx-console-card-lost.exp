@@ -17,7 +17,7 @@
 set ::env(THYLACINE_ACCEL) [expr {[info exists ::env(LS_CI_GFX_ACCEL)] ? $::env(LS_CI_GFX_ACCEL) : "hvf"}]
 foreach v {THYLACINE_SCALE THYLACINE_HIDPI THYLACINE_GPU_RES} { catch {unset ::env($v)} }
 # The gate image runs its probes between Lictor's start and the login.
-set loss_after 180
+set loss_after 120
 set ::env(THYLACINE_TEST_CARD_LOSS_AFTER) $loss_after
 source [file join [file dirname [info script]] lib.exp]
 set repo $lc_repo
