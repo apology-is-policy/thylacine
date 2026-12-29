@@ -8,19 +8,30 @@ fn write(path: PathBuf, w: usize, h: usize, pixels: Vec<u32>) {
     let rgb: Vec<u8> = pixels.into_iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, p as u8]).collect();
     file.write_all(&rgb).unwrap();
 }
-/// usage: render-preview <output directory> [WxH ...]
+/// usage: render-preview <output directory> [WxH | card-WxH ...]
+/// Prefix a size with card- for a pending prompt with the card warning.
 /// Each size given is the screen with nothing waiting, at every scale it
 /// fits at, as `empty-WxH@K.ppm`: what a screendump of a guest is put beside.
 fn main() {
     let out = PathBuf::from(std::env::args().nth(1).expect("output directory"));
     fs::create_dir_all(&out).unwrap();
     for size in std::env::args().skip(2) {
+        let card = size.starts_with("card-");
+        let size = size.strip_prefix("card-").unwrap_or(&size);
         let (w, h) = size.split_once('x').expect("a size is WxH");
         let (w, h): (usize, usize) = (w.parse().unwrap(), h.parse().unwrap());
         for k in (1..=render::MAX_SCALE).filter(|&k| render::fits_at(w as u32, h as u32, k)) {
             let mut pixels = vec![0; w * h];
-            render::render(&mut pixels, w as u32, h as u32, k, None, &Model::default(), 0).unwrap();
-            write(out.join(format!("empty-{w}x{h}@{k}.ppm")), w, h, pixels);
+            let mut model = Model::default();
+            if card {
+                model = Model { state: State::Pending, pid: 2471, principal: 1000, stripes: 1,
+                    caps: 1 << 13, term_ns: 0, request_deadline_ns: 1, propagating: true,
+                    user: b"operator".to_vec(), level: b"imperium".to_vec(), notice: Vec::new() };
+            }
+            render::render(&mut pixels, w as u32, h as u32, k, None, &model, 0).unwrap();
+            if card { render::card_strip(&mut pixels, w as u32, h as u32, k).unwrap(); }
+            let kind = if card { "card" } else { "empty" };
+            write(out.join(format!("{kind}-{w}x{h}@{k}.ppm")), w, h, pixels);
         }
     }
     for (name, w, h, caps, state) in [

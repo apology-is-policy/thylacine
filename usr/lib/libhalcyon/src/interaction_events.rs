@@ -212,13 +212,14 @@ impl Body {
 }
 /// Terminals, and as many programs with tiles of their own: one a pane, and one that is
 /// just being bound.
-pub const BINDINGS: usize = 33;
+pub const BINDINGS: usize = crate::layout::MAX_PANES + 1;
 /// The states of one foreground job that `push` keeps apart.
 const STATES: usize = 3;
 /// All that can be unread. One request is out at a time, so one decision at most stands in
 /// the journal, with a run of records before it and one after. In a run there are of a
-/// terminal a focus loss and its states, of a program a loss and a gain, and one Reset.
-pub const CAPACITY: usize = 2 * (BINDINGS * (1 + STATES + 2) + 1) + 2;
+/// terminal a focus loss, its states and its end, of a program a loss, a gain and its end,
+/// and one Reset.
+pub const CAPACITY: usize = 2 * (BINDINGS * (1 + STATES + 1 + 3) + 1) + 2;
 
 /// What the compositor has to say and nobody has read yet. A program can change the
 /// foreground job or the focus faster than the session reads, so records are merged where a
@@ -291,7 +292,8 @@ impl Journal {
         let its = |b: &Body| b.route() == body.route();
         match body {
             Body::Ready(_) | Body::Decision { .. } => true,
-            // Whatever it cancels is begun by a decision, and none stands in between.
+            // What it cancels was begun by a decision, and none stands in between; or the
+            // reader began it since, and that decision comes after both.
             Body::Reset | Body::FocusLost { .. } => {
                 // What was gained before a loss is not there any more.
                 let gained = |b: &Body| its(b) && matches!(b, Body::FocusGained { .. });
@@ -507,6 +509,46 @@ mod tests {
             assert_eq!(Record::decode(&b), None);
         }
     }
+    fn of(binding: u64, epoch: u64) -> Body {
+        Body::FocusLost {
+            leaf: 2,
+            binding,
+            epoch,
+        }
+    }
+    fn state(binding: u64, foreground: u64, subject: u64) -> Body {
+        Body::Terminal {
+            leaf: 2,
+            binding,
+            foreground,
+            subject,
+        }
+    }
+    fn end(binding: u64) -> Body {
+        Body::Retired { leaf: 2, binding }
+    }
+    fn decided(request: u64) -> Body {
+        Body::Decision {
+            leaf: 2,
+            binding: 3,
+            request,
+            op: Op::Check,
+            result: Err(1),
+        }
+    }
+    fn unread(told: &[Body]) -> Vec<Body> {
+        let mut j = Journal::new(1).unwrap();
+        for &b in told {
+            j.push(b).unwrap();
+        }
+        let mut receiver = Receiver::new();
+        let mut out = Vec::new();
+        while let Some(r) = j.pop().unwrap() {
+            out.push(receiver.accept(&r.encode()).expect("a gap").body);
+        }
+        assert_eq!(out.remove(0), Body::Ready(1));
+        out
+    }
     #[test]
     fn an_owner_has_no_leaf_no_terminal_record_and_no_foreground() {
         let binding = crate::interaction_control::owner_binding(7).unwrap();
@@ -579,46 +621,6 @@ mod tests {
                 "{op:?}: a terminal's"
             );
         }
-    }
-    fn of(binding: u64, epoch: u64) -> Body {
-        Body::FocusLost {
-            leaf: 2,
-            binding,
-            epoch,
-        }
-    }
-    fn state(binding: u64, foreground: u64, subject: u64) -> Body {
-        Body::Terminal {
-            leaf: 2,
-            binding,
-            foreground,
-            subject,
-        }
-    }
-    fn end(binding: u64) -> Body {
-        Body::Retired { leaf: 2, binding }
-    }
-    fn decided(request: u64) -> Body {
-        Body::Decision {
-            leaf: 2,
-            binding: 3,
-            request,
-            op: Op::Check,
-            result: Err(1),
-        }
-    }
-    fn unread(told: &[Body]) -> Vec<Body> {
-        let mut j = Journal::new(1).unwrap();
-        for &b in told {
-            j.push(b).unwrap();
-        }
-        let mut receiver = Receiver::new();
-        let mut out = Vec::new();
-        while let Some(r) = j.pop().unwrap() {
-            out.push(receiver.accept(&r.encode()).expect("a gap").body);
-        }
-        assert_eq!(out.remove(0), Body::Ready(1));
-        out
     }
     #[test]
     fn overflow_discards_history_and_never_recovers_in_place() {
@@ -756,19 +758,27 @@ mod tests {
         for run in 0..2 {
             for epoch in 1..100_000 {
                 let binding = 3 + some(BINDINGS as u64);
-                let body = match some(5) {
-                    3 => Body::FocusGained {
-                        leaf: 1 + some(BINDINGS as u64) as u32,
-                        binding: binding | OWNER,
-                    },
+                let owner = binding | OWNER;
+                let body = match some(8) {
                     0 => of(binding, epoch),
-                    1 => state(binding, epoch / 1000 + 1, some(5)),
+                    1 => state(binding, epoch / 5000 + 1, some(5)),
                     2 => Body::Reset,
-                    _ => Body::FocusLost {
+                    3 | 4 => Body::FocusGained {
+                        leaf: 1 + some(BINDINGS as u64) as u32,
+                        binding: owner,
+                    },
+                    5 => Body::FocusLost {
                         leaf: 0,
-                        binding: binding | OWNER,
+                        binding: owner,
                         epoch,
                     },
+                    // Rare, for an end takes out all that would pile up.
+                    6 if some(64) == 0 => end(binding),
+                    6 if some(64) == 0 => Body::Retired {
+                        leaf: 0,
+                        binding: owner,
+                    },
+                    _ => state(binding, epoch / 5000 + 1, 0),
                 };
                 assert_eq!(j.push(body), Ok(()), "{epoch}: {body:?}");
             }

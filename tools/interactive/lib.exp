@@ -754,6 +754,13 @@ proc lc_never {{arms ""}} {
         -re {devices: (?!the kernel leaves )[^\r\n]* leaves? [0-9]+ KiB behind} { lc_fail "a program's buffer was taken for one that a device may still go to: $expect_out(0,string)" }
         -re {joey: the system's disk: [^\r\n]*(?:not seen there|of that name)[\r\n]} { lc_fail "the start left something of the system's disk out of the tree: [string trim $expect_out(0,string)]" }
     }
+    # No machine of a scenario has its disks on a card, so nobody may say that they are gone, but where the scenario has
+    # the loss made up (card-lost.tcl). Nothing and 0 are off, as tools/run-vm.sh has it.
+    if {![info exists ::env(THYLACINE_TEST_CARD_LOSS_AFTER)] || $::env(THYLACINE_TEST_CARD_LOSS_AFTER) in {"" 0}} {
+        append all {
+            -re {tapestryd: both disks are gone|Both disks are unavailable} { lc_fail "a machine with both its disks says that they are gone: $expect_out(0,string)" }
+        }
+    }
     # joey goes on without a network. A guest that was given a device has lost its netd.
     if {![info exists ::env(THYLACINE_NO_NET)] || $::env(THYLACINE_NO_NET) ne "1"} {
         append all {

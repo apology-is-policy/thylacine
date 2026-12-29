@@ -236,6 +236,25 @@ impl Layout {
         Self { dense, ph, identity, identity_h, rows, term, notice }
     }
 }
+/// Votes 48 and 49. Restrict the canvas itself to the reserved twenty
+/// rows. No glyph can overwrite the rail or any part of the prompt.
+pub fn card_strip(pixels: &mut [u32], width: u32, height: u32, k: usize) -> Result<(), RenderError> {
+    if !fits_at(width, height, k) || pixels.len() != width as usize * height as usize {
+        return Err(RenderError::Geometry);
+    }
+    let stride = width as usize;
+    let text = card_notice::WORDS;
+    let advance = typography::width(Font::Label, text, 0);
+    let x = (stride / k).checked_sub(advance).ok_or(RenderError::Geometry)? / 2;
+    use card_notice::strip::{ABOVE, GROUND, INK, ROWS};
+    const _: () = assert!(ROWS == 20 && ABOVE == 2);
+    let band = &mut pixels[48 * k * stride..68 * k * stride];
+    band.fill(GROUND);
+    let mut c = Canvas { pixels: band, w: stride, h: ROWS as usize * k, k, #[cfg(test)] coarse: false };
+    c.text(x, ABOVE as usize, text, Font::Label, INK, 0);
+    Ok(())
+}
+
 /// A backdrop must already be an immutable private copy of a completed normal
 /// frame. No ordinary-client memory is sampled here.
 /// `width` and `height` are the raster's, and `k` its pixels to a layout
@@ -430,6 +449,25 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn card_strip_preserves_rail_prompt_and_mask_at_both_scales() {
+        for (width, height, k) in [(800, 720, 1), (1280, 720, 1), (1601, 1441, 2), (2560, 1440, 2)] {
+            let w = width as usize;
+            let mut p = alloc::vec![0; w * height as usize];
+            render(&mut p, width, height, k, None, &model(), 5).unwrap();
+            let original = p.clone();
+            card_strip(&mut p, width, height, k).unwrap();
+            let (top, bottom) = (48 * k * w, 68 * k * w);
+            assert!(p[..top] == original[..top] && p[bottom..] == original[bottom..]);
+            assert!(p[top..bottom].chunks_exact(w).all(|row| row[0] == 0xff4a2119 && row[w-1] == 0xff4a2119));
+            assert!(p[top..bottom].iter().any(|&v| v != 0xff4a2119));
+            assert!(p[top..top + 2*k*w].iter().all(|&v| v == 0xff4a2119));
+            let once = p.clone();
+            card_strip(&mut p, width, height, k).unwrap();
+            assert!(p == once);
+        }
+    }
+
     #[test]
     fn invalid_frame_never_partially_paints() {
         let mut pixels = alloc::vec![0x12345678; 800 * 600];

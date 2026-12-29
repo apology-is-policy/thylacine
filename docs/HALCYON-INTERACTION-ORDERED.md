@@ -74,20 +74,22 @@ the existing controller/Broker owner. Sequences start at one for Ready and never
 wrap or skip; duplicate, missing, malformed or stale records poison the client.
 No application can select a stream or manufacture its source metadata.
 
-Each subscribed connection has a journal whose room, for 400 records or about
-25 KiB, is reserved whole when the stream is selected; a stream that finds no room
+Each subscribed connection has a journal whose room, for 532 records or about
+33 KiB, is reserved whole when the stream is selected; a stream that finds no room
 is refused with ENOMEM. At most eight connections can have one, and only a declared
 session's does.
 
 Programs decide how fast the focus and the foreground job change, and the session
 reads one record a round trip, so records that nobody has read yet are merged
-(December 28; by reading, shells that run many short commands in a few panes could
-fill the 64 records the journal had, and a journal that is full ends the session).
-Merged is only what leaves a reader the same, and never across a Decision:
+(December 29: the journal had 64 records, and one tile that ran `cat` in a loop
+filled it in two seconds; a journal that is full ends the session). Merged is only
+what leaves a reader the same, and never across a Decision:
 
 - of one binding the first unread FocusLost stays and later ones add nothing. The
-  Broker keeps the earliest boundary, and whatever a loss cancels was begun by a
-  Decision;
+  Broker keeps the earliest boundary. What a loss cancels was begun by a Decision, or
+  by the reader itself since it read the first one: a copy it asks for between the two
+  goes on, where told one by one it would be cancelled, and the compositor, which judges
+  the focus after both, says whether it may;
 - of FocusGained the last one stays, and a loss takes it out: behind the first loss
   stands where the focus is now, if it came back;
 - a Terminal takes out the unread ones of its binding that have another foreground
@@ -97,9 +99,10 @@ Merged is only what leaves a reader the same, and never across a Decision:
 - Retired takes out what is unread of its binding, and a second Reset adds nothing.
 
 One request is out at a time, so one Decision at most is unread, with a run of
-records before it and one after. The room is what 33 terminals and 33 programs with
-tiles of their own can leave in two such runs, so no program can fill it. Sequence
-numbers are given as records are read; there is no gap.
+records before it and one after. The room is what 33 terminals (one a pane, and one
+that is just being bound) and 33 programs with tiles of their own can leave in two such
+runs, the end of each beside all that can stand of it; so no program can fill it.
+Sequence numbers are given as records are read; there is no gap.
 
 Each consumer retains one 80-byte read buffer and one 80-byte write buffer,
 page-rounded by Loom registration. One read and one write may be in flight,

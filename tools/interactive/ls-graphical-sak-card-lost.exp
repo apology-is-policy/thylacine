@@ -1,0 +1,76 @@
+#!/usr/bin/expect -f
+# ls-graphical-sak-card-lost -- the disks go while the trusted screen asks for a key.
+#
+# At two device pixels to a layout pixel (THYLACINE_HIDPI=1). A shell asks for an
+# imperium, the chord brings the trusted screen up, and half of the key is typed
+# when both disks are lost (card-lost.tcl: a loss that a test build makes up).
+# Read are the screen and what the machine says:
+#
+#   Lictor paints its strip on the prompt that stands: rows 96 to 135, every
+#   pixel, and from row 136 down not a pixel is another than before. Nothing is
+#   said on the serial line meanwhile, so the screen alone tells of the loss;
+#   the other half of the key is taken, and Corvus gives the imperium;
+#   back in the session the compositor hears of it, and its own strip stands
+#   under its rail, at row 68.
+#
+# That the compositor is told nothing while the trusted screen is up is no thing
+# that can be seen here: the console is held and its picture is covered. Lictor's
+# host tests hold the news back phase by phase.
+#
+# Requires a session image of the Instrument profile (ls-gfx-card-lost.exp).
+set ::env(THYLACINE_ACCEL) [expr {[info exists ::env(LS_CI_GFX_ACCEL)] ? $::env(LS_CI_GFX_ACCEL) : "hvf"}]
+set ::env(THYLACINE_SERIAL_SAK) 0
+set ::env(THYLACINE_HIDPI) 1
+foreach v {THYLACINE_SCALE THYLACINE_GPU_RES} { catch {unset ::env($v)} }
+set loss_after 120
+set ::env(THYLACINE_TEST_CARD_LOSS_AFTER) $loss_after
+source [file join [file dirname [info script]] lib.exp]
+set repo $lc_repo
+set qmp [lc_qmp_sock]
+set pct 200
+lc_require_image {SESSION}
+source [file join [file dirname [info script]] card-lost.tcl]
+
+start
+want {halcyond: status bar [^\r\n]*running false panes 2} "the welcome and a shell are ready"
+no_strip hidpi-before
+# Corvus holds a request for a minute and a prompt for another, so both begin near the loss.
+set timeout 1
+while {[clock seconds] < $started + $loss_after - 25} {
+    expect {
+        -ex $INJECTED { lc_fail "the loss came before its time" }
+        -re {EXTINCTION:} { lc_extinction_fail "before the request" }
+        timeout {}
+        eof { lc_fail "EOF before the request" }
+    }
+}
+type "imperium chown dac\n"
+after 1500
+key "ctrl+alt+f10"
+want {lictor: trusted scanout active} "the trusted screen is up"
+after 1500
+type "imperium-key-"
+after 1500
+no_strip hidpi-prompt
+set asked $repo/build/card-lost-hidpi-prompt.ppm
+
+set left [expr {$started + $loss_after - [clock seconds]}]
+if {$left < 1} { lc_fail "the prompt was ready $left s before the loss: too late to see it come" }
+strip_at hidpi-prompt-lost 96 4 [expr {$left + 20}]
+set n [differ_below $asked $repo/build/card-lost-hidpi-prompt-lost.ppm 136]
+if {$n != 0} { lc_fail "under the strip $n bytes of the prompt's picture are others than before the loss" }
+lc_pass "the strip stands on the trusted screen, and the prompt under it is untouched"
+
+type "michael-v1"
+after 1500
+# The control of the comparison above: each letter of the key is a mark on the prompt.
+if {[differ_below $asked [shot hidpi-prompt-typed] 136] == 0} { lc_fail "the prompt's picture does not change with what is typed, so nothing was compared" }
+key "ret"
+after 2200
+key "ret"
+want {corvus: imperium: CONFERRED to michael} "the key was taken whole, and the imperium is given"
+strip_goes_up "the compositor heard of it behind the episode"
+strip_at hidpi-session 68 0
+lc_vm_kill
+lc_pass "a loss under a standing prompt: the strip at once, the key taken, the session's strip behind it"
+exit 0

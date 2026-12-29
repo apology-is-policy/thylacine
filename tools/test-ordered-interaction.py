@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Actual ordered wire/journal/channel tests and named counterexamples."""
 from pathlib import Path
-import subprocess,tempfile
+import re,subprocess,tempfile
 root=Path(__file__).resolve().parent.parent
 modules={
  'interaction_control':'usr/lib/libhalcyon/src/interaction_control.rs',
@@ -10,6 +10,7 @@ modules={
  'ordered':'usr/lib/libtapestry/src/ordered.rs',
 }
 sources={k:(root/v).read_text() for k,v in modules.items()}
+limit=re.search(r'^pub const MAX_PANES: usize = .*?;',(root/'usr/lib/libhalcyon/src/layout.rs').read_text(),re.M).group()
 cases=[
  ('lost-local-rearm','ordered','self.selected && self.read.is_none() && self.record.is_none()','false','ordered::tests::local_rearm_and_retained_records_do_not_need_an_unrelated_wakeup'),
  ('blocked-decision-spins','ordered','!matches!(r.body, Body::Decision { .. })','true','ordered::tests::local_rearm_and_retained_records_do_not_need_an_unrelated_wakeup'),
@@ -28,7 +29,7 @@ cases=[
 with tempfile.TemporaryDirectory(prefix='hi-ordered-') as tmp:
  out=Path(tmp)
  def run(name,mutation=None,test=None):
-  wrapper='extern crate alloc;\nextern crate self as libhalcyon;\n'
+  wrapper='extern crate alloc;\nextern crate self as libhalcyon;\npub mod layout {'+limit+'}\n'
   for module,path in modules.items():
    if mutation and module==mutation[0]:
     before,after=mutation[1:];assert sources[module].count(before)==1,(name,'ambiguous source match')

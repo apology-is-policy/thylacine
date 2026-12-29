@@ -1,0 +1,24 @@
+[package]
+name = "card-notice"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# What a person is told when both disks on the card are gone (docs/BOARD-CARD-LOSS.md), and /bin/card-notice, which tells it
+# on the text console. The library is plain, so the host runs it: python3 tools/test-card-notice.py --logs NEWDIR
+[lib]
+name = "card_notice"
+path = "src/lib.rs"
+
+[[bin]]
+name = "card-notice"
+path = "src/main.rs"
+required-features = ["machine"]
+
+[features]
+default = ["machine"]
+machine = ["dep:libthyla-rs"]
+
+[dependencies]
+libthyla-rs = { path = "../lib/libthyla-rs", optional = true }

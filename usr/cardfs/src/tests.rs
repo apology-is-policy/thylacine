@@ -538,12 +538,36 @@ fn a_slow_card_is_told_of() {
     };
     assert_eq!(read(0, 200), none);
     assert_eq!(read(480, 4), none);
-    assert_eq!(read(510, 4), ["a request took 2 s"]);
+    assert_eq!(read(510, 4), ["a request took 2 s: to read 2048 bytes at 0 of the pool"]);
     assert_eq!(read(510, 4), none);
     assert_eq!(read(500, 7), none);
-    assert_eq!(read(500, 9), ["a request took 4 s"]);
-    assert_eq!(read(800, 30), ["a request took 24 s"]);
+    assert_eq!(read(500, 9), ["a request took 4 s: to read 4608 bytes at 0 of the pool"]);
+    assert_eq!(read(800, 30), ["a request took 24 s: to read 15360 bytes at 0 of the pool"]);
     assert_eq!(read(900, 30), none);
+}
+
+/// And the line says which it was: a machine that is slow at one place shows there.
+#[test]
+fn a_slow_request_is_named() {
+    for (at, want) in ["to read 2048 bytes at 4096 of the system's disk", "to write 2048 bytes at 1024 of the pool", "to finish what was written"].iter().enumerate() {
+        let mut m = model();
+        let mut c = Client::open(&mut m);
+        match at {
+            0 => {
+                c.card().block_ns = 510_000_000;
+                c.read(2, 4096, 2048).unwrap();
+            }
+            1 => {
+                c.card().block_ns = 510_000_000;
+                c.write(3, 1024, &[7; 2048]).unwrap();
+            }
+            _ => {
+                c.card().tidies(2_500_000_000);
+                c.fsync(3).unwrap();
+            }
+        }
+        assert_eq!(told(c.server.disks()), [format!("a request took 2 s: {want}")]);
+    }
 }
 
 /// The client gets good bytes and no word of what it took, so the console gets it: at the first, and then when they are twice as many.
@@ -766,11 +790,14 @@ fn a_card_without_our_table_has_no_disks() {
 
 #[test]
 fn it_is_told_the_rate_and_the_voltage() {
+    use crate::boot::Told;
     let told = |words: &[&str]| crate::boot::told(&words.iter().map(|w| Some(*w)).collect::<Vec<_>>());
     let volts = "emmc2-io-mv=3300";
     for (rate, least, most) in [("emmc2-hz=200000-200000", 200_000, 200_000), ("emmc2-hz=71000000-140000000", 71_000_000, 140_000_000), ("emmc2-hz=1-4294967295", 1, u32::MAX)] {
-        assert_eq!(told(&[rate, volts]), Ok((Input { least, most }, false)));
-        assert_eq!(told(&[rate, volts, "read-only"]), Ok((Input { least, most }, true)));
+        let input = Input { least, most };
+        assert_eq!(told(&[rate, volts]), Ok(Told { input, read_only: false, notice: false }));
+        assert_eq!(told(&[rate, volts, "read-only"]), Ok(Told { input, read_only: true, notice: false }));
+        assert_eq!(told(&[rate, volts, "notice=3"]), Ok(Told { input, read_only: false, notice: true }));
     }
     for rate in ["", "emmc2-hz=", "emmc2-hz=-", "emmc2-hz=200000", "emmc2-hz=200000-", "emmc2-hz=-200000", "emmc2-hz=0-200000", "emmc2-hz=0200000-300000", "emmc2-hz=200000-0300000", "emmc2-hz=+200000-300000",
         "emmc2-hz=200000-+300000", "emmc2-hz= 200000-300000", "emmc2-hz=200000-300000 ", "emmc2-hz=200000--300000", "emmc2-hz=200000-300000-", "emmc2-hz=200000-300000-400000", "emmc2-hz=200_000-300_000",
@@ -779,13 +806,15 @@ fn it_is_told_the_rate_and_the_voltage() {
         assert!(told(&[rate, volts]).is_err(), "{rate}");
     }
     let rate = "emmc2-hz=100000000-100000000";
-    for word in ["", "read-write", "read-only ", "Read-only", volts, rate] {
+    for word in ["", "read-write", "read-only ", "Read-only", "notice", "notice=", "notice=4", "notice=3 ", "notice=03", "notice=3,4", volts, rate] {
         assert!(told(&[rate, volts, word]).is_err(), "{word}");
     }
     for v in ["", "emmc2-io-mv=1800", "emmc2-io-mv=3300 ", "emmc2-io-mv=03300", "emmc2-io-mv=", "3300", rate] {
         assert!(told(&[rate, v]).is_err(), "{v}");
     }
     assert!(told(&[]).is_err() && told(&[rate]).is_err() && told(&[volts]).is_err() && told(&[volts, rate]).is_err() && told(&[rate, volts, "read-only", "read-only"]).is_err());
+    // Nobody is told of a comparison, so the two do not go together.
+    assert!(told(&[rate, volts, "read-only", "notice=3"]).is_err() && told(&[rate, volts, "notice=3", "read-only"]).is_err());
     // A word that is no text.
     assert!([[Some(rate), None], [None, Some(volts)]].iter().all(|w| crate::boot::told(w).is_err()) && crate::boot::told(&[Some(rate), Some(volts), None]).is_err());
 }
