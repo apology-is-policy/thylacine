@@ -926,6 +926,110 @@ into a hole. The nine runs reported matching digests under the earlier
 check. Neither check can exclude an intervening write followed by
 restoration. No physical card was exercised.
 
+### Review 57C, Linux builds on 29 December
+
+`af364d3cb` includes Leda's `a721b87b5`. These first builds exposed
+a console race during simulated card removal. For further rehearsal
+use the builds at `f1ed34b38` below.
+
+Each archive matched a second fresh link on ARM64 Linux with the
+57B toolchain. The descriptor, including the 4096 MiB fixture sizes,
+is unchanged. Only the query and two QEMU archives went to rehearsal.
+
+| RAM archive | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Firmware query | 531356 | `343623313d25bb7e2f5d59ac69adf47141400838900c1855ccba314eb1a14add` |
+| `--cm4` read | 968104 | `1a3860d5ad0c755e517911f105c0788e92347c565b0e06448ee4f99980a860bd` |
+| `--qemu` | 801152 | `5df1735f64215b3acc00c3bc1097db02651b9024fd73cfcb16e6691d0bc683c1` |
+| `--qemu-owner` | 964784 | `ca1e4124dc357926d9d3404ca0b61cbfef3ed02de2a0ef11f0cadc2742cd9334` |
+
+All four new Warden tests failed on the preceding code. The revised
+code passed 49 tests and caught all 71 individually planted faults
+in their named tests. In one fixture 260 skipped nodes preceded a
+working slot. Success stayed quiet. Removing its `compatible`
+gave 256 explanations and five omissions. Self-review checked that
+the cap only limits output, duplicate IDs retain both property names
+when present and the tested refusals happen before any driver
+launch or publication.
+
+The host passed 72 controller and cardfs tests, 18 reader tests and
+21 packaging tests. The revised packer rejected the cardfs from
+all three 57B read archives and repacked all three new archives
+byte for byte. The reader no longer carried either cardfs verdict.
+The query omitted cardfs. All twelve linked counter reads across the
+six driver copies immediately followed ISB. The ordinary Warden,
+board-owner and cardfs also linked.
+
+Leda ran QEMU 10.0.11 on `raspi4b` with the rehearsal kernel built
+from `ed36831a6` (SHA-256 prefix `d3fbaec4fa680119`). Astra checked
+the kernel digest, run summaries and serial logs. Six of the first
+nine starts passed. The two property refusals showed the expected
+bytes, then the harness accessed `.d` on a bytes value. Both passed
+when repeated with `.decode()`.
+
+Ejecting the emulated card after partition 2 caused the harness to
+time out after 90 seconds. The raw serial log preserved the cause.
+
+```text
+board-read: partition 3, byte 0: 4096 bytes asked for, answer cardfs: the card is gone
+-5.
+```
+
+The server reported one permanent failure and `NOT CLEAN`. The reader
+returned VOID, but the complete error line never appeared. A formatter
+made one system call per fragment. Leda changed both first programs
+to prepare each line and submit it in one call in `f1ed34b38`. This
+removes the gap between fragments. It cannot guarantee delivery
+through a stalled console.
+
+### Review 57C after the console fix
+
+At `f1ed34b38` on the same host, all four private archives matched a
+second link. Only `bin/joey` changed in each archive. The driver
+copies and all twelve counter sites were identical. The fifth archive
+is a negative control for QEMU only. Starting with the new `--qemu`
+archive, Leda's swap tool replaced only `bin/warden` with that
+revision's `qemu-card` example. Never use that archive on hardware.
+
+| RAM archive | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Firmware query | 529716 | `a7abe306d969880fed93644349e5a14c1adb86726ddc818edc542a265995bd4b` |
+| `--cm4` read | 970472 | `6f501e86911982f7b3d38ebc95fbd11df974bc5b028863e847af8e7b769ce2ae` |
+| `--qemu` | 803520 | `4623c2d3cabe5dc672793b5a91944efe1ceb6d0ddc98efcdd3e70ca9c9be390d` |
+| `--qemu-owner` | 967152 | `ddaecac6c3dcc3f7e1a66ea7d45bd3844f954e7de7e6675320c78b79443709eb` |
+| QEMU writable control | 851168 | `1d368310f06e1dd3e890af79e51f2227eea72499507f502f2c2c6e3c9e0b0036` |
+
+The ARM64 host passed 7 board-first tests, 18 reader tests, 21
+packaging tests and 13 console checker controls. The source check
+flagged both previous formatters when restored in a scratch copy.
+The corrected tree had no such match. This check recognizes the
+direct `write_str` pattern. It does not cover every way to split
+a line or resolve all variable test strings.
+
+Leda repeated all nine scenarios and added the writable control on
+the same emulated Pi and kernel. Astra checked the ten serial logs
+and the harness results. Only the two positive controls returned
+RIGHT. The eight starts with a card all reported matching before
+and after digests (prefix `ea5676638d9303af`).
+
+| Scenario | Result in the final run |
+| --- | --- |
+| `good` and `read` | Each compared 2,242,876 bytes. No repeats, four lines, 35 and 50 MHz ceilings respectively. |
+| `high-after=3` | EIO at byte 2033152 of partition 2, then VOID. No final server report. |
+| `slow-after=3` | EIO at byte 1967616 of partition 2. VOID preceded the owner's explanation. No final server report. |
+| `stuck-after=3` | Clean server report, Warden exited 1, VOID. |
+| `pulled` | The 4096-byte read at the start of partition 3 printed its complete `answer -5.` line. NOT CLEAN, one permanent failure, card gone, VOID. |
+| `mmc-off` | All nine bytes of the controller's disabled status appeared before the no-host error. No card server. VOID. |
+| `writes` | Partition 3 opened for writing. The reader refused it before comparing data. VOID. |
+| `query-phandle` | Both mailbox properties appeared with values `00000031` and `7ffffff1`. No owner launched. |
+| `query` | 60 answers in 59 seconds. Longest wait 87 µs. No usable clock measurement. Warden exited zero. |
+
+The withdrawal offsets depend on progress at the time of the
+challenge. Loss of the owner can stop the server before it reports,
+so a missing line leaves recovery history unknown. The `--cm4` read
+archive was only built and checked offline. The runs give no evidence
+about card reset, firmware timing or signalling on the uConsole.
+
 ## Verification and remaining work
 
 * Review 57A on 29 December used Leda's `7b882e335` with the Warden
