@@ -29,14 +29,21 @@ the example can turn the verified EMC1 profile into the two writable
 arguments. Check the exact record through EOF, READY and child liveness,
 watch the owner's stdout through the server probe, then demand a fresh
 SAME. The service is already posted during this probe. Joey may use it
-only after publication. A failed start must retire the server before
-the owner and roll back only a newly started, still tracked keeper.
+only after publication. On startup failure roll back the server first
+and withdraw Warden's notice writer. If the owner closed stdout to
+report refusal, give it up to one second to finish. While Warden
+still holds the read end and sees no hangup, skip that wait. Once
+the worker has taken the pipe the same one-second bound applies
+without a hangup test. Stop any still tracked owner and roll back
+only a newly started, still tracked keeper. Never signal a PID after
+losing its wait.
 
 Before publishing, transfer the server's only stdin writer and the two
 owner pipes to a dedicated Warden worker. There is no other thread that
 uses these files. The worker takes its state once, holds no lock while
 waiting and never logs or signals a PID. Carry the last verified
-reply time across handoff. If the next check is already due after
+reply time across handoff. Use ordered counter reads throughout the
+CM4 checks, even for adjacent timestamps. If the next check is due after
 worker startup, fail the start before publication. A console write, even one
 about some other driver, can park for the duration of a trusted episode.
 Check the owner's output while idle, ask again after two seconds, and
@@ -45,17 +52,34 @@ clock failure or cancellation closes the stop pipe before any report.
 Server exit then closes the independent notice. A process-wide Warden
 death closes its pipes without depending on user cleanup.
 
-The original thread alone reaps. Before any report, cancel the worker
-on either child's exit or loss of tracking. Never kill a reaped or
-uncertain PID. An owner that cannot answer can still be stopped by
-the reaper after the server ends. Only after confirmed server exit,
-allow up to one second for a tracked owner to finish its explanation.
-A stalled clock ends this grace. Loss of tracking forbids a signal.
-Keep the notice reader and supervise
-the other services without ever replacing the card. This is a progress
-bound on scheduled code with a working clock, not a watchdog for an
-unscheduled Warden. The owner has no hardware. The installed physical
-system would also need exclusion of competing peripheral grants.
+The original thread alone reaps. On either child's exit or loss of
+tracking it cancels and joins the worker before any diagnostic.
+After confirmed server exit, give the tracked owner up to one
+second to finish reporting. A stalled clock ends this grace. Keep
+the notice reader and supervise the other services without ever
+replacing the card.
+
+The worker closes the stop pipe before recording a failure reason.
+If it observed a failure, the reaper writes one line after joining
+and settling the owner, before its ordinary cardfs loss report.
+
+```text
+warden: slot watch ended (owner pid=N FATE): REASON
+```
+
+`exited` means reaped during the grace, even for a nonzero exit.
+`reaped` means the main wait already returned that owner. With
+`stop requested` Warden attempted termination after the grace.
+`untracked` means a wait failed and no signal was safe. Cancellation
+alone is quiet. The owner's separate explanation may arrive in either
+order. A failed worker shutdown or a failed constructor retaining
+worker state forces silent group exit. This example also withholds
+panic text so a console wait cannot prevent termination.
+
+These bounds depend on scheduling and a working clock. Closing the
+writer requests withdrawal. Confirm server death and recovery in a
+guest. The owner has no hardware. The installed physical system
+would also need exclusion of competing peripheral grants.
 
 ## Running the checks
 
@@ -1591,6 +1615,87 @@ These checks do not exercise native thread scheduling, a trusted
 panel, a loss notice on screen or a recovering filesystem. Section 12
 requires separate guest evidence during writes and on the next boot.
 Physical writable startup remains disabled.
+
+### Audit 61 follow-up, 29 December 2026
+
+Leda's review of `62a2d6490` identified the following work for Warden.
+These items concern the private QEMU example and shared CM4 checks.
+Physical writable admission remains closed.
+
+* F1. Adjacent reads of the raw virtual counter can appear reversed
+  under speculative execution. A healthy system could withdraw both
+  disks. There is no observed A72 failure. Require the ordered clock
+  API at every CM4 timestamp, independent of feature selection.
+* F2. Preserve a worker failure reason through termination. First close
+  the server stop writer. Only the reaper may log, after successful
+  join and retirement of the owner. Never wait for the console on
+  the worker or hold a lock over a diagnostic.
+* F3. A refused start could kill the owner before it explained the
+  refusal. After rolling back the server and withdrawing the notice,
+  use the reader's bounded report grace for a tracked owner that
+  hung up. Keep the existing limit of one second after handoff.
+* F4. Exercise backward clocks, logging during the watch, a failed
+  join and a second resident restarting under the watch. Rerun every
+  fault against the same final sources.
+* F5. Distinguish the guest watcher and its marker error in the text.
+  Record when startup permits a report and when it stops immediately.
+
+The changes above address F1 through F5 in the broker. The corresponding
+storage design and guest driver belong to Leda. Self-review found three
+more boundaries worth testing.
+
+* Worker construction can fail *after* thread creation. If its internal
+  join fails, the runtime keeps the state and stack alive. Keep one
+  reason reference in that state, even after the worker takes its
+  pipes. A constructor failure must return exclusive ownership before
+  Warden can lock the reason or write anything to the console. After
+  construction check shutdown explicitly, including during rollback.
+* A failed write of `?` can race an owner hangup after a quiet poll.
+  Check for hangup again on that error. Suppress only cancellation
+  observed in the receive loop. Do not lose a real failure if shutdown
+  follows it. A nonzero owner exit during the grace consumes the PID
+  just like a zero exit. Other probes still require successful exit.
+* The reaper settles the watch before logging a server exit. Check
+  that order on a simulated exit 73, including an owner that finished
+  reporting. Restarting a different resident must leave the stop
+  writer live. No changes to grants, inherited files, publication
+  or the guest-only selection rules.
+
+On ARM64 Linux with Rust 1.98.1 the ordinary Warden and seven examples
+linked offline for `aarch64-unknown-none`. Only `qemu-owner-card` carried
+the writable owner warning. Its SHA-256 for this build was
+`9a0b86a3ab7b2e8f2dcb01848e096511f0a8feb4e971ff5243d81abbcf5d3ed0`.
+Disassembly of `cm4-query`, `cm4-read` and `qemu-owner-card` shows
+`isb` immediately before `mrs ... cntvct_el0` in the ordered reader.
+Ordinary time reads elsewhere still use the standard path. The
+existing `outline-atomics` warning remains.
+
+The host suite passed 67 tests with simulated scheduling and time.
+The two disjoint mutation runs each passed the same 67 clean tests
+and caught 65 and 64 faults respectively. All 129 injections compiled
+and failed their designated test on this revision. The logs matched
+the ordered test lists and all 85 staged inputs matched the checkout
+byte for byte before and after the runs.
+
+Separate guest results from Leda (Yap 1728) used **the earlier `62a2d6490`**.
+Five starts passed, including a 30-second panel, high, silent and
+stuck cases. The sixth saw loss on Warden death but the checker
+missed the writer's first line after the prompt. Replay with a
+corrected parser passed. There was no post-kill pool check or
+seventh start. The last observed image modification preceded the
+notice in the loss cases. Host observation time cannot establish
+the exact guest print boundary.
+
+Cross-review of the guest checker at `387be0574` passed its 70 cases
+and rejected a duplicate or reordered watch reason. Additional
+simulations accepted `1 9` in place of `2 1` and an extra nonnumeric
+line with a NUL in a recovered file. Reported both to Leda in Yap
+1732. The guest runs showed no such corruption. Leda's `98e7a80a0`
+checks pair bounds and compares file sizes against the parsed lines.
+On the Pi all 77 cases passed. The extra replays rejected both file
+aliases, the console alias, the five extra bytes, an overwritten
+leading digit and duplicate or reordered reports. Review and the
+guest rerun with the revised broker remain outstanding.
 
 ## Verification and remaining work
 
