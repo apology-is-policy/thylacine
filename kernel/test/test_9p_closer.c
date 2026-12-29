@@ -10,6 +10,7 @@
 // closer come or go.
 
 #include "test.h"
+#include "test_ear.h"
 
 #include <thylacine/9p_attach.h>
 #include <thylacine/9p_client.h>
@@ -279,6 +280,7 @@ static void rec_take(struct srv_rec *out) {
 
 static struct Spoor      *g_t1_spoor;
 static struct test_dying  g_t1_dying;
+static struct test_ear    g_t1_ear;      // where an op waits for the closes before it
 
 static void t1_drop(void *arg) {
     (void)arg;
@@ -310,13 +312,18 @@ void test_p9_closer_dying_close_delivers_tclunk(void) {
     TEST_ASSERT(p9_session_fid_bound(&a->client->session, fid), "the walk bound its fid");
 
     g_t1_spoor = walked;
+    test_ear_on(&g_t1_ear, &a->closes_waiters);
     TEST_ASSERT(test_dying_start(&g_t1_dying, t1_drop, NULL, /*dead_now=*/true),
                 "a dying thread");
     TEST_YIELD_UNTIL(test_dying_done(&g_t1_dying));
     test_dying_reap(&g_t1_dying);
 
     TEST_YIELD_UNTIL(srv_clunked(&g_rec_a, fid));
+    // Such an op naps for a while at most, so a wake that is lost costs it only time.
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_t1_ear.pw.ready, __ATOMIC_ACQUIRE));
+    const bool told = test_ear_off(&g_t1_ear);
     TEST_YIELD_UNTIL(closer_quiet());
+    TEST_ASSERT(told, "the closer told those that wait for the close");
     struct p9_closer_stats st = closer_now();
     TEST_EXPECT_EQ(st.sent, base.sent + 1, "a closer sent the Tclunk");
     TEST_EXPECT_EQ(st.live_refusals, base.live_refusals, "no refusal line");

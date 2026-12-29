@@ -2509,10 +2509,11 @@ u32 burrow_image_strip(struct Burrow *v, u32 want) {
 //     data-fid open is serialized against flow teardown (the Weft-6 caller's
 //     obligation).
 //
-// Returns 0 on success; -1 on NULL inputs, a corrupted/inadmissible-type/
-// zero-size v, an over-budget client (proc_shared_map_charge -- R2-F3), W+X
-// prot (rejected by vma_alloc), VMA overlap, or VMA SLUB OOM. On failure no
-// mapping is installed, no budget is charged, and v's refcount is unchanged.
+// Returns 0 on success; -T_E_NOMEM where there is no room: an over-budget client
+// (proc_shared_map_charge -- R2-F3), one at its cap of VMAs, or SLUB OOM; -1 on
+// NULL inputs, a corrupted/inadmissible-type/zero-size v, W+X prot (rejected by
+// vma_alloc) or VMA overlap. On failure no mapping is installed, no budget is
+// charged, and v's refcount is unchanged.
 int burrow_share_into(struct Proc *dst, struct Burrow *v, u64 vaddr, u32 prot) {
     if (!dst || !v) return -1;
 
@@ -2558,7 +2559,7 @@ int burrow_share_into(struct Proc *dst, struct Burrow *v, u64 vaddr, u32 prot) {
     // precondition). v->size is always a page multiple, and bounded well
     // under u32 pages by BURROW_ATTACH_MAX / KOBJ_DMA_WEAVE_MAX_SIZE.
     u32 npages = (u32)(length / PAGE_SIZE);
-    if (!proc_shared_map_charge(dst, npages)) return -1;
+    if (!proc_shared_map_charge(dst, npages)) return -(int)T_E_NOMEM;
 
     // burrow_map takes the mapping_count ref (vma_alloc -> burrow_acquire_
     // mapping) that keeps v alive for dst from here on -- the cross-Proc #847
@@ -2568,9 +2569,10 @@ int burrow_share_into(struct Proc *dst, struct Burrow *v, u64 vaddr, u32 prot) {
     spin_lock(&v->lock);
     const bool went = v->payer_unmapped && v->charge_as_id == dst->as->id;
     spin_unlock(&v->lock);
-    if (burrow_map(dst, v, vaddr, length, prot) != 0) {
+    const int mapped = burrow_map(dst, v, vaddr, length, prot);
+    if (mapped != 0) {
         proc_shared_map_uncharge(dst, npages);
-        return -1;
+        return mapped;
     }
 
     // Flag the freshly-installed VMA so its teardown (burrow_unmap /
@@ -2629,7 +2631,7 @@ int burrow_map_waterhole(struct Proc *p, struct Burrow *v, u64 vaddr,
         vma_free(vma);
         return -(int)T_E_NOMEM;
     }
-    if (!addrspace_charge_waterhole_map(as, (u32)v->page_count, exempt)) {
+    if (!addrspace_charge_shared_map(as, (u32)v->page_count, exempt)) {
         vma_remove_in(as, vma);
         vma_free(vma);
         return -(int)T_E_NOMEM;

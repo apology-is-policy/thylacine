@@ -252,8 +252,8 @@ const MAX_SURFACES: usize = MAX_CONNS * MAX_SURFACES_PER_CONN + 2 * (2 * pane::M
 
 /// Warp-2c: the GPU-seam slot pools. ONE context per client (the I-45
 /// exposure bound, GPU-DESIGN section 8: no cross-context resource naming,
-/// one ctx per conn); BOs bounded per ctx (each is a kernel GPU-BO mint the
-/// client's shared-map budget also bounds -- this cap is the server's own
+/// one ctx per conn); BOs bounded per ctx (each is a kernel GPU-BO mint that the
+/// pool of programs' memory also bounds -- this cap is the server's own
 /// bookkeeping bound, not the resource authority).
 pub(crate) const MAX_WARP_CTXS: usize = lictor::limits::MAX_WARP_CTXS;
 /// Lifted 16 -> 128 at Warp-3 (st/mesa alone mints ~8 hw_res before the
@@ -379,11 +379,11 @@ const _: () = {
     assert!(WARP_CTX_FENCE_MAX >= 2);
 };
 /// Total live BO backing per context (audit F2). The per-BO kernel
-/// envelope is 64 MiB, and 16 BOs x 8 ctxs would let clients pin 8 GiB of
-/// contiguous kernel memory that NOTHING charges -- graceful-OOM, but I-32
-/// exists so a non-TCB Proc cannot get there, and here the allocation is
-/// laundered through the TCB driver. 64 MiB/ctx (512 MiB total worst case)
-/// covers a 4K RGBA render target with room over.
+/// envelope is 64 MiB, and 16 BOs x 8 ctxs would let clients pin 8 GiB. A
+/// client's voucher pays for its buffer, and without one the kernel asks the
+/// pool as for a program's memory, but charges this service and not the
+/// client: only this bound keeps one such client from the rest. 64 MiB/ctx
+/// (512 MiB total worst case) covers a 4K RGBA render target with room over.
 const WARP_CTX_BACKING_MAX: u64 = 64 * 1024 * 1024;
 
 /// W-4: the HOSTMEM-family budget (mems + imgs) -- split from the guest
@@ -398,18 +398,16 @@ const WARP_CTX_BACKING_MAX: u64 = 64 * 1024 * 1024;
 /// IMGS stop at the blob (create_presentable takes no window offset -- no
 /// map, no guest VA), so the window does NOT bound the img half and this
 /// constant is the imgs' only bound (behind the trusted host). Past the
-/// window the host refuses a MEM mint and the seam surfaces E_IO (the
-/// maybe-installed arm; the client resolves it by asking for a destroy,
-/// slot_reclaim in Mesa's warp_client.c), NOT the clean E_NOMEM this comment
-/// used to claim. So this cap is per-ctx FAIRNESS inside the window (one
-/// game cannot starve a second client's swapchain -- though the PARKED
-/// hostage bound widens with it: a dead ctx's maps can pin up to this
-/// many window bytes against every client's HOST_VISIBLE staging until
-/// the holder Proc dies, was 64 MiB -- round-7 F8, weighed + accepted),
-/// not the resource floor itself. 192 MiB = three quarters of the
-/// window: a real game's working set (vkQuake: ~35 MB fixed + 32 MiB
-/// texture heaps) with a second client's swapchain still admissible
-/// beside it.
+/// window lictor refuses a MEM mint with nothing made, and the seam answers
+/// E_NOMEM, or E_AGAIN while something the program gave back is still on its
+/// way (S29-715). So this cap is per-ctx FAIRNESS inside the window (one
+/// game cannot starve a second client's swapchain). What a program maps of
+/// a dead ctx still holds window bytes until it lets go or dies; lictor
+/// counts those in the program's share of the window, with all its live
+/// contexts (`Objects::window_room`). 192 MiB = three quarters of a
+/// window of 256 MiB: a real game's working set (vkQuake: ~35 MB fixed +
+/// 32 MiB texture heaps) with a second client's swapchain still admissible
+/// beside it. A window of 4 GiB has room behind any one program (`lictor::window`).
 const WARP_CTX_HOSTMEM_MAX: u64 = lictor::limits::CTX_HOSTMEM_MAX;
 
 /// V-3b-2 (WARP-V3-DESIGN 0.12): the byte cap on one venus SUBMIT_CMD stream
@@ -1899,6 +1897,9 @@ pub struct Comp {
     test_stall_aim: Option<(u64, StallAim)>,
     #[cfg(feature = "test-mode")]
     test_stall_left: u8,
+    /// The connection that said `warp-keep on`, and its context, which stays on its way out.
+    #[cfg(feature = "test-mode")]
+    test_kept: Option<(u64, u32)>,
     /// A health copy met a GPU stall and no copy has verified since.
     comp_health_unknown: bool,
     /// Health copies (the per-tick step or the attach-time copy) that met a
@@ -2363,6 +2364,8 @@ enum WarpDestroy {
 }
 struct WarpCtx {
     owner_conn: u64,
+    /// The program it is for (`lictor::texture::payer`), 0 for the compositor's own tests.
+    payer: u64,
     pub_id: u32,
     dev_ctx: u32,
     /// Its last texture or buffer was refused with `Later`, so the next asks for the room first.
@@ -2913,6 +2916,8 @@ impl Comp {
             test_stall_conv_aimed: false,
             #[cfg(feature = "test-mode")]
             test_stall_aim: None,
+            #[cfg(feature = "test-mode")]
+            test_kept: None,
             #[cfg(feature = "test-mode")]
             test_stall_left: TEST_STALL_SHOTS,
             comp_health_unknown: false,
@@ -4854,12 +4859,21 @@ impl Comp {
         })
     }
 
+    /// A handle to `size` bytes for a probe. `own`: only the compositor uses them, so they are a
+    /// weave, as its screens are. The system counts those and never refuses them, however much the
+    /// programs hold: without its probes the compositor would draw by CPU for the rest of its life.
+    /// The pages of a client's context are asked for as the client's own buffers are.
+    fn probe_pages(own: bool, size: u64) -> i64 {
+        let rights = T_RIGHT_READ | T_RIGHT_WRITE | T_RIGHT_MAP;
+        unsafe { if own { t_dma_create_weave(size, rights) } else { t_dma_create_gpu_bo(size, rights) } }
+    }
+
     /// One probe resource of `kind` (0 = slot: `resource_create_2d`, the
     /// Y_0_TOP QEMU stamps on every 2D create; 1 = BO: 3D flags 0; 2 =
     /// screen: 3D flags Y_0_TOP, CONV_ROWS rows), backed by a fresh page.
     fn conv_probe_res(&mut self, kind: u32) -> Option<(u32, i64, u64)> {
         let size = PAGE;
-        let fd = unsafe { t_dma_create_gpu_bo(size, T_RIGHT_READ | T_RIGHT_WRITE | T_RIGHT_MAP) };
+        let fd = Self::probe_pages(true, size);
         if fd < 0 {
             return None;
         }
@@ -6762,6 +6776,16 @@ impl Comp {
             Unmade::Spent => p9::E_STALE,
             Unmade::NoRoom => p9::E_NOMEM,
             Unmade::Failed => E_IO,
+        }
+    }
+
+    /// `export_errno` for a place in the window for `ctx_pub`: no room is E_AGAIN while another
+    /// context of the same program is to give its places back.
+    fn window_errno(&self, ctx_pub: u32, conn: u64, stalls: u32, mem_id: u64, e: Error) -> u32 {
+        let payer = self.wctx(ctx_pub, conn).map_or(0, |c| c.payer);
+        match self.export_errno(stalls, mem_id, e) {
+            p9::E_NOMEM if window_comes_back(&self.warp_ctxs, payer) => E_AGAIN,
+            errno => errno,
         }
     }
 
@@ -11854,6 +11878,14 @@ fn ctx_hostmem_backing(c: &WarpCtx) -> u64 {
     mem.saturating_add(img)
 }
 
+/// `warp_ids::window_comes_back` of the contexts there are.
+fn window_comes_back(ctxs: &[Option<WarpCtx>], payer: u64) -> bool {
+    let place = |c: &WarpCtx| {
+        c.mems.iter().any(|m| m.is_some()) || c.ring_slots.iter().flatten().any(|r| r.host3d.is_some())
+    };
+    tapestryd::warp_ids::window_comes_back(ctxs.iter().flatten().map(|c| (c.payer, c.retiring, place(c))), payer)
+}
+
 /// Whether `c` may be given `bytes` more of the hostmem window. What it destroyed is
 /// charged here no more. The broker still has it until no chain can reach it, and
 /// charges the context meanwhile (`lictor::objects::Objects::host_room`). Nothing at
@@ -12340,7 +12372,8 @@ impl Comp {
     /// the caller), roll the slot back if the device refuses. E_AGAIN when only
     /// a stall is in the way: of the create, or of a slot whose owed destroy it holds up,
     /// this connection's own from its last try or, with none free, anyone's.
-    fn wctx_mint(&mut self, conn: u64) -> Result<u32, u32> {
+    /// `payer`: the program behind `conn`, for its share of the device's window.
+    fn wctx_mint(&mut self, conn: u64, payer: u64) -> Result<u32, u32> {
         // Count RETIRING contexts too (round-3 F2): they are still this
         // conn's resources until they finish, and excluding them let one
         // connection mint-poison-destroy in a loop, burning a ctx slot
@@ -12436,6 +12469,7 @@ impl Comp {
         self.warp_ctx_slot_pub[slot] = pub_id;
         self.warp_ctxs[slot] = Some(WarpCtx {
             owner_conn: conn,
+            payer,
             pub_id,
             dev_ctx,
             venus_ctx: None,
@@ -12556,7 +12590,7 @@ impl Comp {
         size: u64,
         buffer: bool,
     ) -> Option<(u32, i64, u64)> {
-        let fd = unsafe { t_dma_create_gpu_bo(size, T_RIGHT_READ | T_RIGHT_WRITE | T_RIGHT_MAP) };
+        let fd = Self::probe_pages(dev_ctx == self.comp_ctx_id(), size);
         if fd < 0 {
             return None;
         }
@@ -13083,8 +13117,8 @@ impl Comp {
     /// The BO backing build (the ctl `create3d` verb): kernel GPU-BO mint
     /// -> map -> RESOURCE_CREATE_3D -> CTX_ATTACH -> ATTACH_BACKING, with
     /// reverse unwind on any failure. Size is the client's declared backing
-    /// length; the kernel envelope + the client's own shared-map budget
-    /// bound it -- the server checks only page alignment and non-zero.
+    /// length; the kernel envelope, the pool of programs' memory and the client's
+    /// page budget bound it -- the server checks only page alignment and non-zero.
     /// An `Err` leaves the mint record untouched HERE: the create3d
     /// ctl arm consumes it (#218), so every refusal family -- including the
     /// parse arms that never reach this function -- reclaims the slot at
@@ -13124,11 +13158,11 @@ impl Comp {
             );
             return Err(E_IO);
         }
-        // The backing is CLIENT-DECLARED, and nothing downstream charges
-        // it: the kernel mint is tapestryd's (TCB, I-32-exempt) and the
-        // per-Proc shared-map budget is charged only if the client ever
-        // MAPS it. So the seam owns the bound (audit F2 -- the old
-        // comment claimed the client's budget bounded this; it does not).
+        // The backing is CLIENT-DECLARED, and without a voucher nothing
+        // downstream charges the client for it: the kernel asks the pool,
+        // on tapestryd's account, and the shared-map budget is charged
+        // only if the client ever MAPS it. So the seam owns the bound
+        // (audit F2).
         // Two gates: the declared geometry must plausibly need this many
         // bytes (a 1x1 texture cannot ask for 64 MiB), and the ctx's
         // total live backing is capped.
@@ -13727,7 +13761,7 @@ impl Comp {
     fn wctx_venus_ensure(&mut self, ctx_pub: u32, conn: u64) -> Result<u32, u32> {
         // Ownership + liveness via wctx; the copy ends the borrow before the
         // mutable device call below.
-        let existing = self.wctx(ctx_pub, conn).ok_or(p9::E_NOENT)?.venus_ctx;
+        let (existing, payer) = self.wctx(ctx_pub, conn).map(|c| (c.venus_ctx, c.payer)).ok_or(p9::E_NOENT)?;
         if let Some(v) = existing {
             return Ok(v);
         }
@@ -13736,7 +13770,7 @@ impl Comp {
             return Err(if self.gpu.engine == Engine::Dead { E_IO } else { E_AGAIN });
         }
         let v = self.venus_ctx_id(slot);
-        if self.gpu.ctx_create_venus(v).is_err() {
+        if self.gpu.ctx_create_venus(v, payer).is_err() {
             // As in `wctx_mint`: the id is owed a destroy before it is tried again.
             if self.gpu.stalls != self.gpu.stalls_begun || self.gpu.engine == Engine::Dead {
                 self.warp_owe(slot, true);
@@ -13775,7 +13809,7 @@ impl Comp {
         let stalls = self.gpu.stalls;
         let hr = match self.gpu.mint_host3d_ring(res_id, venus_ctx, len, 0) {
             Ok(hr) => hr,
-            Err(e) => return Err(self.mint_errno(stalls, e)),
+            Err(e) => return Err(self.window_errno(ctx_pub, conn, stalls, 0, e)),
         };
         self.warp_ring_seq = self.warp_ring_seq.wrapping_add(1);
         if self.warp_ring_seq == 0 {
@@ -14320,7 +14354,7 @@ impl Comp {
         let stalls = self.gpu.stalls;
         let hr = match self.gpu.mint_host3d_ring(res_id, venus_ctx, len, mem_id) {
             Ok(hr) => hr,
-            Err(e) => return Err(self.export_errno(stalls, mem_id, e)),
+            Err(e) => return Err(self.window_errno(ctx_pub, conn, stalls, mem_id, e)),
         };
         // Disclosure floor (the alloc_weave rule): nothing says the host cleared
         // the memory behind a fresh blob, so it could carry a prior client's
@@ -15460,6 +15494,33 @@ impl Comp {
         Ok(())
     }
 
+    /// `on`: `conn`'s context, once it is told to go, stays on its way out until `off` or the
+    /// connection's end. One in the whole system.
+    #[cfg(feature = "test-mode")]
+    fn test_keep(&mut self, conn: u64, on: bool) -> Result<(), u32> {
+        match self.test_kept {
+            Some((whose, _)) if whose != conn => return Err(p9::E_AGAIN),
+            None if !on => return Err(p9::E_INVAL),
+            _ => {}
+        }
+        if on {
+            let pub_id = self.wctx_of_conn(conn).filter(|&p| self.wctx(p, conn).is_some());
+            self.test_kept = Some((conn, pub_id.ok_or(p9::E_INVAL)?));
+        } else {
+            self.test_kept = None;
+        }
+        Ok(())
+    }
+
+    /// Does `warp-keep` hold the context `pub_id` on its way out?
+    fn wctx_kept(&self, pub_id: u32) -> bool {
+        #[cfg(feature = "test-mode")]
+        let kept = self.test_kept.is_some_and(|(_, p)| p == pub_id);
+        #[cfg(not(feature = "test-mode"))]
+        let kept = { let _ = pub_id; false };
+        kept
+    }
+
     /// Aim the armed shot at `conn`'s create, destroy, BO free, BO build or withdrawal. The broker
     /// binds a shot to this connection's next request and spends it there,
     /// so none is left for another command.
@@ -15508,7 +15569,7 @@ impl Comp {
         // exists; the ctx is minted and finished entirely within this call,
         // before any client can resolve it, and its slot is freed on finish.
         const SELFTEST_CONN: u64 = u64::MAX;
-        let ctx_pub = match self.wctx_mint(SELFTEST_CONN) {
+        let ctx_pub = match self.wctx_mint(SELFTEST_CONN, 0) {
             Ok(p) => p,
             Err(_) => {
                 say!("tapestryd: warp host3d-ring skipped (no virgl ctx -- 2D device)");
@@ -15616,7 +15677,7 @@ impl Comp {
             return; // warp_host3d_selftest already reported no-blob
         }
         const SELFTEST_CONN: u64 = u64::MAX;
-        let ctx_pub = match self.wctx_mint(SELFTEST_CONN) {
+        let ctx_pub = match self.wctx_mint(SELFTEST_CONN, 0) {
             Ok(p) => p,
             Err(_) => return, // 2D device -- warp_host3d_selftest reported it
         };
@@ -15671,7 +15732,7 @@ impl Comp {
             return; // warp_host3d_selftest already reported no-blob
         }
         const SELFTEST_CONN: u64 = u64::MAX;
-        let ctx_pub = match self.wctx_mint(SELFTEST_CONN) {
+        let ctx_pub = match self.wctx_mint(SELFTEST_CONN, 0) {
             Ok(p) => p,
             Err(_) => return, // 2D device -- warp_host3d_selftest reported it
         };
@@ -15796,7 +15857,7 @@ impl Comp {
         // its subject. Snapshot and restore, so the only thing this proves
         // about the compositor is what its arms actually assert.
         let scanout_before = self.scanout;
-        let ctx_pub = match self.wctx_mint(SELFTEST_CONN) {
+        let ctx_pub = match self.wctx_mint(SELFTEST_CONN, 0) {
             Ok(p) => p,
             Err(_) => {
                 say!("tapestryd: warp presentable self-test skipped (no virgl ctx -- 2D device)");
@@ -16133,11 +16194,11 @@ impl Comp {
         if let Some(r) = evict_res {
             self.gl_evict_res(r);
         }
-        let (quiesced, poisoned) = match &self.warp_ctxs[slot] {
-            Some(c) => (c.fences_in_flight == 0, c.fence_poisoned),
+        let (ready, poisoned) = match &self.warp_ctxs[slot] {
+            Some(c) => (c.fences_in_flight == 0 && !self.wctx_kept(c.pub_id), c.fence_poisoned),
             None => return,
         };
-        if quiesced {
+        if ready {
             self.wctx_finish(slot, poisoned);
             return;
         }
@@ -16158,7 +16219,9 @@ impl Comp {
                 continue;
             }
             if ctx_retiring {
-                self.wctx_finish(i, poisoned);
+                if !self.warp_ctxs[i].as_ref().is_some_and(|c| self.wctx_kept(c.pub_id)) {
+                    self.wctx_finish(i, poisoned);
+                }
                 continue;
             }
             let (comp_ctx, dev_ctx) = (self.comp_ctx_id(), self.warp_ctxs[i].as_ref().unwrap().dev_ctx);
@@ -16275,6 +16338,10 @@ impl Comp {
         #[cfg(feature = "test-mode")]
         if self.test_stall_aim.is_some_and(|(c, _)| c == conn) {
             self.test_stall_aim = None;
+        }
+        #[cfg(feature = "test-mode")]
+        if self.test_kept.is_some_and(|(c, _)| c == conn) {
+            self.test_kept = None;
         }
         // The hold release lives in `wctx_retire` (round-8 F1), which this
         // calls -- one chokepoint rather than three that must agree.
@@ -17075,10 +17142,12 @@ impl Funding {
         (t_allocate_funded(self.conn as i32, kind, self.id, size, rights, &mut out), out)
     }
 
-    /// The memory of a GPU buffer: `fund` pays for it, and without one it is the compositor's own
-    /// cost. A refusal is the client's answer and the kernel's: `E_NOMEM` when the voucher has less
-    /// left than the buffer takes, for a client that draws on one voucher for many buffers makes
-    /// the next then; `E_INVAL` when the connection has no such voucher; `E_IO` for the rest.
+    /// The memory of a GPU buffer: `fund` pays for it. Without one it is on the compositor's
+    /// account, and the kernel asks the machine's pool for it as for a program's own memory. A
+    /// refusal is the client's answer and the kernel's: `E_NOMEM` when the voucher has less left
+    /// than the buffer takes, for a client that draws on one voucher for many buffers makes the
+    /// next then, and when there is no voucher and no room; `E_INVAL` when the connection has no
+    /// such voucher; `E_IO` for the rest.
     fn gpu_buffer(fund: Option<Funding>, size: u64) -> Result<i64, (u32, i64)> {
         let rights = T_RIGHT_READ | T_RIGHT_WRITE | T_RIGHT_MAP;
         let (rc, reason) = match fund {
@@ -17092,6 +17161,7 @@ impl Funding {
             0.. => Ok(rc),
             E_STALE => Err((p9::E_INVAL, rc)),
             _ if reason == REASON_ACCOUNT_LIMIT => Err((p9::E_NOMEM, rc)),
+            _ if fund.is_none() && rc == -i64::from(p9::E_NOMEM) => Err((p9::E_NOMEM, rc)),
             _ => Err((E_IO, rc)),
         }
     }
@@ -17905,7 +17975,7 @@ impl Conn {
                 return self.err(tag, p9::E_OPNOTSUPP);
             }
             let conn_id = self.conn_id;
-            let id = match comp.wctx_mint(conn_id) {
+            let id = match comp.wctx_mint(conn_id, lictor::texture::payer(self.peer_stripes)) {
                 Ok(id) => id,
                 Err(e) => return self.err(tag, e),
             };
@@ -19498,6 +19568,14 @@ impl Conn {
                     p9::build_rwrite(&mut self.out_buf, tag, a.count)
                 } else {
                     self.err(tag, p9::E_AGAIN)
+                };
+            }
+            if s == "warp-keep on" || s == "warp-keep off" {
+                // The caller's own context, and a connection has one, on its way out or not: what
+                // is kept is a place that the caller had, and it goes with the connection.
+                return match comp.test_keep(self.conn_id, s.ends_with(" on")) {
+                    Ok(()) => p9::build_rwrite(&mut self.out_buf, tag, a.count),
+                    Err(e) => self.err(tag, e),
                 };
             }
             // The whole engine stalls for that many ms, so no gate on the caller

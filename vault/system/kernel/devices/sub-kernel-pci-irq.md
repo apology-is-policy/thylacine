@@ -14,7 +14,7 @@ locks: [lock-pci-irq-domain, lock-rendez, lock-pci-config]
 abis: [abi-pci-irq]
 design: ["docs/PCI-INTERRUPTS-DESIGN.md"]
 created: 2026-09-17
-updated: 2026-12-25
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -35,7 +35,8 @@ for a faulted endpoint, POLLHUP for a revoked one (`pci_irq_ready_locked`, under
 spends no ticket and arms nothing. A ticket held back by `not_before` names that time
 (`poll_waiter_due`), because nothing signals when it falls due; WAIT sleeps to the same time. Every
 place that woke WAIT now calls `kobj_irq_wake`, which wakes the poll as well. Test: `pci.irq_poll`,
-and `pci.msix_failures` for the fault.
+`pci.irq_wakes_the_sleeper` for a WAIT without a near deadline (a dispatch, a refused arm), and
+`pci.msix_failures` for the fault.
 
 ## Mechanism
 

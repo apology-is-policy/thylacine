@@ -12,7 +12,7 @@ hazards: []
 abis: [abi-note-names]
 design: ["docs/ARCHITECTURE.md", "docs/ERRORS.md"]
 created: 2026-08-03
-updated: 2026-12-27
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -562,7 +562,9 @@ family's claim bit while the family is still caught and unclaimed, sets
 (`sched_kick_thread`: `IPI_RESCHED` to the CPU it runs on) if not. A pick that
 went stale is picked again up to `CAUGHT_REPICKS` (4) times, after which the walk
 wakes every unwinding sleeper and lets one claim. A native Proc's walk only
-kicks, since no native wait unwinds for a caught note. The pick decides who is
+kicks, since no native wait unwinds for a caught note
+(`notes.a_running_thread_is_kicked`: a fatal and a caught note, for all and for
+one thread, and one that goes to the queue). The pick decides who is
 interrupted or kicked, not who may deliver: any thread's tail still delivers a
 queued note whose family it has unmasked.
 

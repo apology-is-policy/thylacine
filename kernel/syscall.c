@@ -9482,6 +9482,16 @@ s64 sys_weft_share_for_proc(struct Proc *p, u64 ring_va, u64 ring_size_raw) {
     return (s64)share_id;
 }
 
+// Whether the pool has room for `v` as p's. A service is exempt from the pool's size, so what it
+// allocates for a client may have come out of the system's reserve, and its device memory is not in
+// the pool at all. A program that maps it keeps it when the service has let go of it, as often
+// as it asks: so the pool is asked here, as for the program's own memory. Then what programs keep
+// stays within the pool's size, whoever allocated it. A host window has no pages of ours.
+static bool weft_pool_has_room(const struct Proc *p, struct Burrow *v) {
+    if (proc_resource_exempt(p) || burrow_retainee(v).pages == 0u) return true;
+    return v->type == BURROW_TYPE_DMA ? kobj_dma_enter_pool(v->kobj_dma) : capacity_within_size();
+}
+
 // The claim-and-map half of SYS_WEFT_MAP (after Tweft returned a share_id).
 // Claims the share (consume-once -> the registration pin transfers to us), maps
 // the ring whole into the guest, records the binding. Returns the guest ring VA,
@@ -9502,7 +9512,7 @@ s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
         // the retire-vs-claim NoStaleMap gate: removal-before-free + this
         // live-registry lookup, tapestry_present.tla Map's wstate guard).
         struct weft_binding *winner = __atomic_load_n(&priv->weft, __ATOMIC_ACQUIRE);
-        if (winner) return (s64)winner->guest_va;
+        if (winner) return weft_binding_again(winner, p);
         return -1;
     }
 
@@ -9514,7 +9524,8 @@ s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
     // The mapping and the binding's pin are two ways to keep the memory, and neither ends
     // with the other: a claim for each. The sharer's ends when these stand.
     struct retain_hold *mapped = NULL, *pinned = NULL;
-    bool paid = kind >= 0 && retain_hold_new(burrow_retainee(v), p->account, &mapped) &&
+    bool paid = kind >= 0 && weft_pool_has_room(p, v) &&
+                retain_hold_new(burrow_retainee(v), p->account, &mapped) &&
                 retain_hold_new(burrow_retainee(v), p->account, &pinned);
     if (!paid) {
         weft_pin_drop(v);                // the sharer's pin, and only then its claim
@@ -9544,14 +9555,15 @@ s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
         weft_pin_drop(v);                // the claimed registration pin
         retain_hold_put(mapped);
         retain_hold_put(pinned);
-        return -1;
+        return -T_E_NOMEM;
     }
-    if (burrow_share_into(p, v, va, VMA_PROT_RW) != 0) {
+    const int shared = burrow_share_into(p, v, va, VMA_PROT_RW);
+    if (shared != 0) {
         spin_unlock(&p->as->lock);
         weft_pin_drop(v);
         retain_hold_put(mapped);
         retain_hold_put(pinned);
-        return -1;
+        return shared;
     }
     vma_retain_in(p->as, va, v, mapped);
     const int filled = burrow_fill(p, v, va, bsize);    // lets the lock go
@@ -9562,20 +9574,21 @@ s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
     // the Burrow's KVA + the netd-reported ring_entries. WEAVE: no view (the
     // §18.11 F10 framebuffer branch -- the map IS the deliverable; the kind
     // gate keeps every Tweftio consumer off it); record the mapping pid for
-    // the clunk-unmap. On OOM / invalid geometry / a non-weave Burrow, drop
-    // BOTH the guest mapping AND the pin. For a thread that is to die too: the
-    // space may live on, and no close would end a mapping that has no binding.
+    // the clunk-unmap. The geometry was judged with the kind, so all that can be
+    // refused here is the binding's own memory: drop BOTH the guest mapping AND
+    // the pin. For a thread that is to die too: the space may live on, and no
+    // close would end a mapping that has no binding.
     // A refused page table has taken the mapping out already, and its claim.
     struct weft_binding *b = filled != 0 ? NULL : weft_kind_maponly(kind)
         ? weft_binding_alloc_maponly(v, va, (u32)bsize, p->pid)
-        : weft_binding_alloc(v, va, (u32)bsize, ring_entries);
+        : weft_binding_alloc(v, va, (u32)bsize, ring_entries, (u32)p->pid);
     if (!b) {
         // The lock was free since the map: only if a sibling has not put its own there. After a
         // refused page table there is nothing of ours, and the same buffer there is a sibling's.
         if (filled != -(int)T_E_NOMEM) (void)burrow_unmap_made(p, v, va, bsize);
         burrow_unref(v);
         retain_hold_put(pinned);
-        return filled != 0 ? filled : -1;
+        return filled != 0 ? filled : -T_E_NOMEM;
     }
     b->hold = pinned;
 
@@ -9589,7 +9602,7 @@ s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         (void)burrow_unmap_made(p, v, va, bsize);
         weft_binding_release(b);         // unrefs b->burrow (the pin) + frees b
-        return (s64)expected->guest_va;  // expected == the winner's live binding
+        return weft_binding_again(expected, p);  // expected == the winner's live binding
     }
     // G-3 (R2-F3): a WEAVE binding enters the orphan reaper's registry so a
     // dead compositor's stale client mapping is force-reclaimed after the
@@ -9623,12 +9636,12 @@ s64 sys_weft_map_for_proc(struct Proc *p, hidx_t data_fd, u64 hint_va) {
     const rights_t both = RIGHT_READ | RIGHT_WRITE;
     if (proc_confined(p) && (dh.rights & both) != both) { handle_put(&dh); return -T_E_ACCES; }
 
-    // Idempotent fast path: already mapped -> return the cached VA (no Tweft).
+    // Idempotent fast path: already mapped -> where it is (no Tweft).
     struct weft_binding *existing = __atomic_load_n(&priv->weft, __ATOMIC_ACQUIRE);
     if (existing) {
-        u64 va = existing->guest_va;
+        s64 va = weft_binding_again(existing, p);
         handle_put(&dh);
-        return (s64)va;
+        return va;
     }
 
     // Resolve (client, fid F) + issue Tweft(F) -> Rweft(share_id) on the shared

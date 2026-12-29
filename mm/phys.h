@@ -114,6 +114,7 @@ paddr_t phys_ram_end(void);
 void capacity_init(void);           // right before the first Proc; until then only an exempt charge lands
 u32  capacity_pool_pages(void);     // free there, minus the reserve: the default budget and the hard max
 u32  capacity_pool_charged(void);   // user pages allocated and not yet freed, exempt included
+u64  capacity_pool_aside(void);     // of those, what pages_set_aside took off its account for good
 struct pressure;
 struct pressure *capacity_pressure(void);   // the pool's level; judged under the account tree's lock
 const u64 *capacity_pool_count(void);       // what capacity_pool_charged reads, for that judgement
@@ -191,7 +192,20 @@ void free_user_bytes(void *at, size_t bytes);
 // the count and returns it exactly once. false, with nothing charged, when the
 // pool refuses. Same calling context as alloc_user_pages.
 bool capacity_charge(u32 npages, bool exempt);
+// A program's charge if the pool has room as it is, for a caller that holds a lock: nothing is
+// reclaimed, and pressure_deliver is owed once the lock is dropped (account_tree_unlock calls it).
+bool capacity_charge_now(u32 npages);
+// One step of the reclaim toward a refused charge of `npages`, by a caller that holds no lock. There are
+// as many steps as the caches are large, so it offers the CPU after each. False when nothing was
+// left to give, or the thread is to die.
+bool capacity_reclaim_in_turn(u32 npages);
+// capacity_charge for a program and a caller that holds no lock: by those steps.
+bool capacity_charge_in_turns(u32 npages);
 void capacity_uncharge(u32 npages);
+// Whether the pool is within its size with all that is charged to it, after the same reclaim.
+// For a program that is about to keep pages which an exempt caller took: they are counted, and
+// may have come out of the reserve, where they cannot stay for a program. The caller holds no lock.
+bool capacity_within_size(void);
 
 // The reclaim step under pressure (B-1a' audit F8): when a NON-exempt
 // allocation would take the pool past its bound, alloc_user_pages calls the
@@ -230,7 +244,8 @@ struct page *alloc_pages(unsigned order, unsigned flags);
 struct page *alloc_pages_reclaiming(unsigned order, unsigned flags);
 void free_pages(struct page *p, unsigned order);
 // For pages of alloc_pages that nobody may have again, since a device could still write there: whoever
-// paid for them pays no longer, and they stay taken.
+// paid for them pays no longer, and they stay taken. Pages of the pool stay in its count, for it has
+// no room for others in their place.
 void pages_set_aside(struct page *p, unsigned order);
 // Zero the `n` pages from `p` on; every CPU reads zeroes when it returns. For a
 // caller that allocates without KP_ZERO to zero a large block in pieces.

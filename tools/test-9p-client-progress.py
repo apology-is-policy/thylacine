@@ -24,7 +24,7 @@ MUTANTS=[
  ('no-tx-mark',('    if (te->active && !te->sent) {','        rpc->sending = true;'), ('    if (false) {','        rpc->sending = false;'), "malformed or premature reply aborts once: a reply before its request's last byte"),
  ('stray-owner','(!owner || owner->sending)', '(owner && owner->sending)', 'malformed or premature reply aborts once: a reply on an idle tag in the table'),
  ('drop-past-table','        // only on the serial handshake path, never demuxed here.\n        client_mark_dead_locked(c, false);\n', '        // only on the serial handshake path, never demuxed here.\n', 'malformed or premature reply aborts once: a tag past the table'),
- ('no-cursor-mark','            if (p9_session_mark_sent(&c->session, p->sending->tag)) client_send_progress_signal(c);\n', '', 'RX progresses with blocked TX'),
+ ('no-cursor-mark','            (void)p9_session_mark_sent(&c->session, p->sending->tag);\n', '', 'RX progresses with blocked TX'),
  ('lost-terminal','            r->on_complete(r, async_status, NULL);', '            (void)async_status;', 'abort completes pending TX once'),
  ('double-terminal','            r->on_complete(r, async_status, NULL);', '            r->on_complete(r, async_status, NULL); r->on_complete(r, async_status, NULL);', 'abort completes pending TX once'),
  ('retain-tx-borrow','        c->progress->sending = NULL;', '        (void)c->progress;', 'abort detaches TX before retirement'),

@@ -118,7 +118,7 @@ const _: () = assert!(core::mem::size_of::<TimeSpec>() == 16);
 // stack slot), so a non-zero return is unreachable here -- map it to ZERO
 // defensively. tv_sec >= 0 (epoch or uptime); tv_nsec is clamped to [0, 1e9).
 fn read_clock(clk_id: u64) -> Duration {
-    let ns = read_clock_ns(clk_id);
+    let ns = read_clock_ns::<false>(clk_id);
     Duration::new(ns / 1_000_000_000, (ns % 1_000_000_000) as u32)
 }
 
@@ -126,8 +126,8 @@ fn read_clock(clk_id: u64) -> Duration {
 // ONE vDSO-first reader is the point of V-4c-3 SA-4: a consumer that wants
 // nanoseconds and reaches past this for `t_clock_gettime` silently opts out of
 // the #343 fast path, and nothing about the call site makes that visible.
-fn read_clock_ns(clk_id: u64) -> u64 {
-    if let Some(ns) = crate::vdso_now_ns(clk_id) {
+fn read_clock_ns<const ORDERED: bool>(clk_id: u64) -> u64 {
+    if let Some(ns) = crate::vdso_now_ns::<ORDERED>(clk_id) {
         return ns;
     }
     let mut ts = TimeSpec { tv_sec: 0, tv_nsec: 0 };
@@ -146,13 +146,19 @@ fn read_clock_ns(clk_id: u64) -> u64 {
 /// falls back to `SYS_CLOCK_GETTIME` on an older kernel. 0 if the clock is
 /// unreadable, matching `Instant`'s fail-soft posture.
 pub fn monotonic_ns() -> u64 {
-    read_clock_ns(T_CLOCK_MONOTONIC)
+    read_clock_ns::<false>(T_CLOCK_MONOTONIC)
+}
+
+/// As `monotonic_ns`, with an instruction barrier immediately before a
+/// userspace counter read. For closely spaced device deadline samples.
+pub fn ordered_monotonic_ns() -> u64 {
+    read_clock_ns::<true>(T_CLOCK_MONOTONIC)
 }
 
 /// Nanoseconds since the Unix epoch (`CLOCK_REALTIME`). Same fast path and same
 /// fail-soft 0 as [`monotonic_ns`].
 pub fn realtime_ns() -> u64 {
-    read_clock_ns(T_CLOCK_REALTIME)
+    read_clock_ns::<false>(T_CLOCK_REALTIME)
 }
 
 /// `(monotonic_ns, realtime_ns)` from a SINGLE clock sample.
@@ -171,7 +177,7 @@ pub fn monotonic_realtime_ns() -> (u64, u64) {
     if let Some(pair) = crate::vdso_now_pair_ns() {
         return pair;
     }
-    (read_clock_ns(T_CLOCK_MONOTONIC), read_clock_ns(T_CLOCK_REALTIME))
+    (read_clock_ns::<false>(T_CLOCK_MONOTONIC), read_clock_ns::<false>(T_CLOCK_REALTIME))
 }
 
 /// A monotonic timestamp (`CLOCK_MONOTONIC` -- nanoseconds since boot). Never

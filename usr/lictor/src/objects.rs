@@ -41,7 +41,7 @@ impl From<Error> for libdriver::Error {
 }
 
 #[derive(Clone, Copy)]
-struct Object { owner: u64, id: u32, kind: Kind, retiring: bool, serial: u64, born_in: u32, bytes: u64, payer: u64, texture: u64, program: bool }
+struct Object { owner: u64, id: u32, kind: Kind, retiring: bool, serial: u64, born_in: u32, bytes: u64, payer: u64, texture: u64, window: u64, program: bool }
 #[derive(Clone, Copy)]
 struct Attachment { owner: u64, ctx: u32, res: u32 }
 
@@ -84,6 +84,9 @@ impl Room {
     }
 }
 
+/// What a blob of `bytes` takes of the window.
+fn window_bytes(bytes: u64) -> u64 { bytes.saturating_add(4095) & !4095 }
+
 /// The start of the widest run of ids from 1 to `end` that `taken` leaves free.
 /// Not one past the highest: an id near `end` would leave its successors none.
 pub fn free_run(taken: &mut Vec<u32>, end: u32) -> u32 {
@@ -121,8 +124,36 @@ impl Objects {
         }
         let serial = self.next_serial.checked_add(1).ok_or(Error::Full)?;
         self.next_serial = serial;
-        self.entries.push(Object { owner, id, kind, retiring: false, serial, born_in: 0, bytes: 0, payer: 0, texture: 0, program });
+        self.entries.push(Object { owner, id, kind, retiring: false, serial, born_in: 0, bytes: 0, payer: 0, texture: 0, window: 0, program });
         Ok(self.entries.last_mut().unwrap())
+    }
+    /// A rendering context, and the program it is for (`texture::payer`; 0 is the compositor).
+    pub fn reserve_context(&mut self, owner: u64, id: u32, payer: u64) -> Result<(), Error> {
+        self.enter(owner, id, Kind::Context, false)?.payer = payer;
+        Ok(())
+    }
+    pub fn context_payer(&self, ctx: u32) -> u64 {
+        self.entries.iter().find(|o| o.id == ctx && o.kind == Kind::Context).map_or(0, |o| o.payer)
+    }
+    /// `reserve_in` for a blob that takes a place in the device's host-visible window. Its
+    /// context's program pays for the place until the entry is gone.
+    pub fn reserve_window(&mut self, owner: u64, id: u32, ctx: u32, bytes: u64) -> Result<(), Error> {
+        let payer = self.context_payer(ctx);
+        let o = self.enter(owner, id, Kind::Resource, true)?;
+        (o.born_in, o.bytes, o.payer, o.window) = (ctx, bytes, payer, window_bytes(bytes));
+        Ok(())
+    }
+    /// Whether the program that `ctx` is for may take `bytes` more of the window, of which
+    /// `share` is the most for one. All its contexts count, and those that are gone: a
+    /// program that still maps a blob keeps the blob's place, and `host_room` forgets that
+    /// blob with its context. `coming` as there.
+    pub fn window_room(&self, ctx: u32, bytes: u64, share: u64, coming: &dyn Fn(u32) -> bool) -> Room {
+        let payer = self.context_payer(ctx);
+        if payer == 0 { return Room::Yes; }
+        Room::of(|paid| {
+            self.entries.iter().filter(|o| o.payer == payer && !(paid && o.retiring && coming(o.id)))
+                .fold(window_bytes(bytes), |held, o| held.saturating_add(o.window)) <= share
+        })
     }
     /// A host blob of `bytes` is minted under a context, with or without a later attach.
     pub fn reserve_in(&mut self, owner: u64, id: u32, ctx: u32, bytes: u64) -> Result<(), Error> {
@@ -368,6 +399,48 @@ mod tests {
         assert_eq!(o.host_room(3, 160 * MIB + 1, &|_| true), Room::No, "too much with everything paid");
         o.retired(ticket).unwrap();
         assert_eq!(o.host_room(3, 192 * MIB, &|_| true), Room::Yes, "the entry is gone, and the charge with it");
+    }
+    #[test]
+    fn what_a_program_still_maps_of_a_gone_context_counts_in_its_share_of_the_window() {
+        const MIB: u64 = 1 << 20;
+        const SHARE: u64 = crate::limits::window_share(256 * MIB);
+        let mut o = Objects::default();
+        o.reserve_context(1, 3, 7).unwrap();
+        assert_eq!(o.window_room(3, SHARE, SHARE, &|_| true), Room::Yes, "nothing taken yet");
+        assert_eq!(o.window_room(3, SHARE + 1, SHARE, &|_| true), Room::No, "more than one program may have");
+        o.reserve_window(1, 7, 3, 160 * MIB).unwrap();
+        o.reserve_in(1, 8, 3, 32 * MIB).unwrap();
+        assert_eq!(o.window_room(3, 32 * MIB, SHARE, &|_| true), Room::Yes, "an image is not in the window");
+        o.reserve_context(1, 4, 7).unwrap();
+        assert_eq!(o.window_room(4, 64 * MIB, SHARE, &|_| true), Room::No, "a second context gives no second share");
+        // The program closes the first context and keeps its mapping of the 160.
+        let ring = o.retire(1, 7, Kind::Resource).unwrap();
+        let gone = o.retire(1, 3, Kind::Context).unwrap();
+        o.context_destroyed(1, 3).unwrap();
+        o.retired(gone).unwrap();
+        assert_eq!(o.host_room(4, 64 * MIB, &|_| true), Room::Yes, "the new context owes nothing of its own");
+        assert_eq!(o.window_room(4, 64 * MIB, SHARE, &|_| true), Room::Later, "and its program still has the 160");
+        assert_eq!(o.window_room(4, 64 * MIB, SHARE, &|_| false), Room::No, "nothing comes back");
+        assert_eq!(o.window_room(4, 32 * MIB, SHARE, &|_| false), Room::Yes, "beside it there is room for 32");
+        assert_eq!(o.window_room(4, 32 * MIB + 1, SHARE, &|_| false), Room::No, "and not for a byte more");
+        // A later compositor's, which has the ledger's entries but not its owner number.
+        o.reserve_context(2, 5, 7).unwrap();
+        assert_eq!(o.window_room(5, 64 * MIB, SHARE, &|_| true), Room::Later, "whoever made the ring");
+        o.reserve_context(2, 6, 8).unwrap();
+        assert_eq!(o.window_room(6, SHARE, SHARE, &|_| true), Room::Yes, "another program pays for none of it");
+        o.reserve_context(2, 9, 0).unwrap();
+        assert_eq!(o.window_room(9, 256 * MIB, SHARE, &|_| true), Room::Yes, "the compositor's own is never refused");
+        assert_eq!(o.texture_room(7, PROGRAM_TEXTURE_MAX, &|_| true), Room::Yes, "a place in the window is no texture");
+        o.reserve_window(2, 10, 6, 1).unwrap();
+        assert_eq!(o.window_room(6, SHARE - 4096, SHARE, &|_| true), Room::Yes, "a byte takes a page");
+        assert_eq!(o.window_room(6, SHARE - 4095, SHARE, &|_| true), Room::No, "and all of that page");
+        o.retired(ring).unwrap();
+        o.reserve_texture(2, 11, 7, MIB).unwrap();
+        o.reserve_window(2, 12, 4, MIB).unwrap();
+        o.retire(2, 11, Kind::Resource).unwrap();
+        let used = o.retire(2, 12, Kind::Resource).unwrap();
+        o.retired(used).unwrap();
+        assert_eq!(o.window_room(4, SHARE, SHARE, &|_| true), Room::Yes, "unmapped and freed, and the charge with it");
     }
     #[test]
     fn nobody_waits_for_a_free_that_was_given_up() {

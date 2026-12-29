@@ -24,6 +24,13 @@ pub fn waits_for_its_own(owed: &[bool], asker: &[Option<u64>], conn: u64) -> boo
     owed.iter().zip(asker).any(|(&o, &a)| o && a == Some(conn))
 }
 
+/// Whether `payer` has a context on its way out that still has a place in the device's window. The
+/// broker does not know that yet: it hears of the places when the context's last work is done.
+/// Each context is who pays for it, whether it retires, and whether it has such a place.
+pub fn window_comes_back(ctxs: impl IntoIterator<Item = (u64, bool, bool)>, payer: u64) -> bool {
+    payer != 0 && ctxs.into_iter().any(|(whose, retiring, place)| whose == payer && retiring && place)
+}
+
 /// The span one compositor's fixed device-context ids lie in: each is
 /// `ctx_base` and an offset below this.
 pub const CTX_BAND: u32 = 0x1000;
@@ -73,6 +80,18 @@ mod tests {
         assert!(!waits_for_its_own(&owed, &asker, 9), "its destroy has run");
         assert!(!waits_for_its_own(&owed, &asker, 1), "another client's slots are no reason");
         assert!(!waits_for_its_own(&[false; 4], &asker, 7));
+    }
+
+    #[test]
+    fn a_program_waits_for_the_window_only_beside_a_context_of_its_own_that_goes_with_a_place() {
+        let goes = (7, true, true);
+        assert!(window_comes_back([(7, false, true), goes], 7));
+        for beside in [(8, true, true), (7, false, true), (7, true, false)] {
+            assert!(!window_comes_back([beside], 7), "{beside:?} brings nothing back to it");
+            assert!(window_comes_back([beside, goes], 7));
+        }
+        assert!(!window_comes_back([(0, true, true)], 0), "the compositor's own are nobody's share");
+        assert!(!window_comes_back([], 7));
     }
 
     #[test]

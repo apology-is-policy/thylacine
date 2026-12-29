@@ -24,7 +24,7 @@ abis: [abi-t-stat, abi-handle-rights, abi-errno, abi-pty-interaction, abi-memory
 design:
   - "docs/ARCHITECTURE.md section 13"
 created: 2026-08-03
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -711,6 +711,12 @@ and is not something this kernel can load. It is never the answer for a read tha
 ([[sub-kernel-exec]]).
 
 ## Mechanism
+
+The ordinary userspace virtual counter fast path omits ISB by default.
+Counter values alone do not order adjacent speculative reads. The
+device clock in [[sub-libdriver-grant]] selects an ordered read in
+[[sub-libthyla-rs]]. Private board builds also select it for sleep.
+This introduces no new syscall or change to the shared time page.
 
 ### The number space is coherent, and that is verifiable
 
@@ -1730,7 +1736,7 @@ had at the first touch, which has nobody to answer: at an account's limit it end
 | Call | Before | Now |
 |---|---|---|
 | `SYS_BURROW_ATTACH` (37) | the pages charged; tables at the touch | both charged; -12 for either, -1 for the rest as before |
-| `SYS_WEFT_MAP` (82) | -1, or -12 for a refused claim | -12 for the tables too; the share is used up by it |
+| `SYS_WEFT_MAP` (82) | -1, or -12 for a refused claim | -12 for the tables too; the share is used up by it. Since 2026-12-29 -12 for all that is want of room: the page budget for what others share in, no VMA, no addresses, no memory for the binding (S29-699, S29-788). -1 is a share that is none |
 | `SYS_LOOM_SETUP`, both kinds | -12 for the ring's pages | the same, and for its tables |
 | `SYS_DMA_MAP`, `SYS_MMIO_MAP`, `SYS_PCI_MAP_BAR` and its range form, `SYS_BURROW_FROM_HOSTMEM` | -1 for every refusal | -12 for the tables, -1 for the rest |
 | `SYS_JIT_CREATE_SEALED` (127) | -12 for the pages | the same, and for the tables |

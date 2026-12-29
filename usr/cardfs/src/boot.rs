@@ -4,24 +4,30 @@ use core::cell::UnsafeCell;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use sdhci::{Input, Regs};
+
+use crate::card::OnCard;
 use crate::{Disks, Hangup, Server, MOST};
 
-/// The rate of the controller's input clock, out of the two words that stand behind the grant. Whoever starts
-/// the program has asked the board for both. A slot at 1.8 V cannot be served: the card in it stays there
-/// until its power goes.
-pub fn input_hz(words: &[Option<&str>]) -> Result<u32, &'static str> {
-    let [Some(rate), Some(volts)] = words else {
-        return Err("it wants the rate of the controller's clock and the voltage of its lines, and nothing else");
+/// What stands behind the grant: `emmc2-hz=LEAST-MOST`, what the controller's input clock lies between, and
+/// `emmc2-io-mv=3300`, the voltage of its lines. Whoever starts the program answers for both. A slot at 1.8 V cannot
+/// be served: the card in it stays there until its power goes. With `read-only` as a third word nothing is written.
+pub fn told(words: &[Option<&str>]) -> Result<(Input, bool), &'static str> {
+    let (rate, volts, read_only) = match words {
+        [Some(rate), Some(volts)] => (rate, volts, false),
+        [Some(rate), Some(volts), Some("read-only")] => (rate, volts, true),
+        _ => return Err("it wants the rate of the controller's clock and the voltage of its lines, then read-only or nothing"),
     };
     if *volts != "emmc2-io-mv=3300" {
         return Err("the card's lines are not known to be at 3.3 V: the machine has to be switched off and on");
     }
     let bad = "the rate of the controller's clock is not one";
-    let digits = rate.strip_prefix("emmc2-hz=").ok_or(bad)?;
-    if digits.starts_with('0') || !digits.bytes().all(|c| c.is_ascii_digit()) {
-        return Err(bad);
-    }
-    digits.parse().ok().filter(|hz| (200_000..=818_400_000).contains(hz)).ok_or(bad)
+    let hz = |digits: &str| match digits.starts_with('0') || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        true => Err(bad),
+        false => digits.parse::<u32>().map_err(|_| bad),
+    };
+    let (least, most) = rate.strip_prefix("emmc2-hz=").and_then(|both| both.split_once('-')).ok_or(bad)?;
+    Ok((Input { least: hz(least)?, most: hz(most)? }, read_only))
 }
 
 /// The client's end: bytes both ways, as many at a time as it likes.
@@ -79,11 +85,11 @@ pub fn talk<D: Disks>(server: &mut Server<D>, line: &mut impl Line, asked: &mut 
 /// A line for the console, made without the heap. What does not fit is cut.
 pub struct Text {
     at: usize,
-    buf: [u8; 240],
+    buf: [u8; 512],
 }
 
 impl Text {
-    const EMPTY: Text = Text { at: 0, buf: [0; 240] };
+    const EMPTY: Text = Text { at: 0, buf: [0; 512] };
 
     pub fn line(what: fmt::Arguments) -> Text {
         let mut t = Text::EMPTY;
@@ -162,6 +168,17 @@ impl Pen<'_> {
         self.0.left.store(n + 1, Ordering::Release);
         true
     }
+}
+
+/// The last line, by why nobody is served any more, and whether that was in order. The error is what the kernel said when it was
+/// asked for the client.
+pub fn last<R: Regs>(served: Result<End, i64>, disks: &OnCard<R>, pen: Pen) -> bool {
+    match &served {
+        Ok(End::Closed) => disks.at_the_end(|what| pen.end(what)),
+        Ok(End::Broken(why)) => pen.end(format_args!("{why}; both disks are gone until the machine starts again")),
+        Err(h) => pen.end(format_args!("nobody can be waited for: {h}")),
+    }
+    served == Ok(End::Closed)
 }
 
 pub struct Reader<'a>(&'a Said);

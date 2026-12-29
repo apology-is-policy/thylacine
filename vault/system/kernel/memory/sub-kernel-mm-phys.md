@@ -9,7 +9,7 @@ guarded-by: [inv-i32]
 validated-by: [gate-smp, spec-capacity, gate-magazines-tsan]
 locks: [lock-buddy-zone, lock-magazine-set]
 created: 2026-08-01
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 
 ## Shared-memory accounting review
@@ -49,6 +49,10 @@ table lists it as a trigger surface in its own right.
 - `pages_set_aside(p, order)` — for pages that nobody may have again, since a
   device could still go there: whoever paid for them pays no longer, and
   they stay taken. They are not zeroed and never come back.
+  A block of the user pool stays in the pool's count: the pool has no other
+  pages to put in their place (`devmem.its_pages_go_to_nobody_again`).
+  `capacity_pool_aside` counts these blocks, for the accounts have them no
+  longer and are still held against the pool ([[sub-kernel-accounts]]).
 - `alloc_pages_reclaiming(order, flags)` is the same for a caller that may have
   others' idle memory taken for it: when there is no such block the reclaim steps
   run, 512 pages asked at a time and 16 times at most, until there is one or they
@@ -73,6 +77,13 @@ table lists it as a trigger surface in its own right.
   `image_cache_reclaim`, at most 512 pages a step, then the Larder's
   `larder_reclaim`; two at most, and a third is an extinction at boot; the round-2
   close, below).
+- `capacity_within_size()` — whether the pool is within its size with everything charged to it, after the same reclaim.
+  `SYS_WEFT_MAP` asks it for a program that is about to keep pages an exempt caller took (S29-701).
+- `capacity_charge_in_turns(npages)` — a program's charge for a caller that holds no lock (`dma_handle.c`, and
+  `account_reserve` for a voucher, which may ask for as much as the pool: S29-719). It and
+  `capacity_within_size` offer the CPU after each step of the reclaim, which may give one page, and stop there for a thread
+  that is to die (`capacity_reclaim_in_turn`, S29-710; `weft.reclaim_stops_for_a_death`). `capacity_charge_now(npages)` is one try
+  that reclaims nothing, for a caller that holds the account tree's lock, whose release tells of the pressure.
 - `alloc_user_pages_spare(order, flags)` — the same for a cache that can do
   without: never exempt, and a refusal reclaims nothing, so the caller may hold a
   spinlock ([[sub-kernel-larder]], a user's session).

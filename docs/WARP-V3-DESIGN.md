@@ -186,7 +186,7 @@ build on. Three deltas, all in `usr/tapestryd/src/gpu.rs`:
   `shm_region(1)` at probe, and gains a first-fit **free-list**: a torn-down
   ring's offset is reclaimed, so a persistent daemon minting and retiring rings
   across client sessions does not exhaust the 256 MiB region (bump-only would).
-  (Since 2026-12-22 the allocator is Lictor's `extents.rs`, which joins a freed
+  (Since 2026-12-22 the allocator is Lictor's `window.rs`, which joins a freed
   extent to its neighbours: device memory shares the window with the rings, in
   every size up to 192 MiB, and without the joining it ended in pieces.)
 - **The lifecycle is a reusable pair.** `mint_host3d_ring(res_id, ctx_id, len)
@@ -419,8 +419,8 @@ because the image cache lives in the kernel. F2 needs the SAME check tapestryd-s
   reclaim is immediate. Otherwise PARK the whole ring on a reaper list (tapestryd
   keeps its VA mapped to re-query; the G-3 fence-reaper's park-and-reap shape),
   freeing when the last client reference drops. Correct, and **bounded**: a
-  malicious client pins at most its own I-32 page budget of offsets (it cannot
-  mint past its budget), never the whole region. This is `image.c`'s eviction
+  malicious client pins at most its program's share of the region, 192 MiB
+  (0.11.4), never the whole of it. This is `image.c`'s eviction
   check lifted to tapestryd -- which needs tapestryd to OBSERVE a kernel-computed
   count it cannot see today, via the `SYS_HOSTMEM_REFCOUNT` read-only syscall
   (0.11.3; it returns handle+mapping, not mapping alone -- the audit-F1 fix).
@@ -487,8 +487,8 @@ because the image cache lives in the kernel. F2 needs the SAME check tapestryd-s
    it into the pump would need a re-entrancy re-examination (audit F2). Mint is
    also where offset pressure arises, so reclaim happens exactly when the space is
    needed. A per-pass cap (`HOSTMEM_REAP_PER_PASS`) bounds the controlq teardowns
-   one mint issues. A parked extent whose client never unmaps is bounded by that
-   client's I-32 budget and is freed at the client's Proc death (address-space
+   one mint issues. A parked extent whose client never unmaps counts in that
+   client's share of the window and is freed at the client's Proc death (address-space
    teardown drops the mapping + releases the pin -> count 1).
 
 #### 0.11.4 Invariants, tests, and the split
@@ -497,8 +497,12 @@ because the image cache lives in the kernel. F2 needs the SAME check tapestryd-s
   matching the kernel Burrow's own lifetime -- the split is closed.
 - **I-37 / I-45**: an offset is never re-handed while a client maps its GPA, so no
   cross-context aliasing; the ring stays bounded to the ctx owner.
-- **I-32**: parked extents are charged to the pinning client's budget; the region
-  cannot be exhausted by one client past its cap.
+- **I-32**: one program has at most 192 MiB of the region, and three quarters of one under 256 MiB
+  (`limits::window_share`), in all its contexts, and a parked extent counts until it is
+  reclaimed, though its context is gone (`Objects::window_room`, 2026-12-28, S29-702).
+  Until then lictor charged the context alone, so an extent parked past its context's end
+  was on nobody. What bounded that was the kernel's 128 MiB of others' memory for each
+  address space, which MM-4 takes away.
 - **Tests (as-built)**: `weft.hostmem_share` -- the F1 binding-kind kernel leg
   (0.11.1), the `weft_binding_alloc_maponly` HOSTMEM arm returns a
   `WEFT_BIND_HOSTMEM` binding. `weft.hostmem_refcount` -- the `SYS_HOSTMEM_REFCOUNT`

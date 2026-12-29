@@ -17,6 +17,6 @@ pub mod model;
 #[cfg(test)]
 mod tests;
 
-pub use card::{Card, Error, Pace, Regs, Slot, SECTOR};
+pub use card::{Card, Error, Input, Pace, Regs, Slot, SECTOR};
 pub use disk::Disk;
 pub use table::{partitions, Extent, TableError};

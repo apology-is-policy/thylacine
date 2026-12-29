@@ -337,7 +337,8 @@ void test_spawn_env_child_gets_block(void) {
     struct Proc *self = current_thread()->proc;
     char mine[SE_RENDER_MAX], mine_after[SE_RENDER_MAX];
     char c_blk[SE_RENDER_MAX], c_inh[SE_RENDER_MAX], c_emp[SE_RENDER_MAX], c_dup[SE_RENDER_MAX];
-    static u8 f_blk[PAGE_SIZE], f_inh[PAGE_SIZE];   // off the kstack
+    u8 *f_blk = test_scratch(PAGE_SIZE), *f_inh = test_scratch(PAGE_SIZE);   // off the kstack
+    if (!f_blk || !f_inh) return;
     static const char mark_rec[] = "SE_SPAWNER=here";   // with its NUL
     u64 mark = se_spawner_mark(self);
     long ml = env_render_environ(self, 0, mine, SE_RENDER_MAX);

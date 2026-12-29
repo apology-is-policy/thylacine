@@ -19,7 +19,7 @@ a client could retain buffers after the allocating compositor crashed. Its
 comment budgets two large weave generations and calls the bound a DoS floor,
 not an accountant. addrspace_charge_shared_map enforces it atomically;
 burrow_share_into charges every incoming VMA and teardown refunds that VMA.
-The underlying physical pages are not newly allocated for each mapping.
+The underlying physical pages are not newly allocated for each mapping. Section 20 says what took its place.
 
 The newer B-1a capacity policy already gives ordinary unconfined address spaces
 a budget derived from RAM. mm/phys.c capacity_init sets the user pool to what is
@@ -492,8 +492,8 @@ Raw `alloc_pages`, outside the pool:
 
 | Site | Induced by | Proposed class |
 | --- | --- | --- |
-| `dma_create_body`, weave | Tapestry: each surface's create, reweave and resume, and each screen; a mode preflight, closed at once | ordinary, voucher-funded; a screen from the operating budget, section 5 |
-| `dma_create_body`, GPU BO | Tapestry: client BOs and guest-blob rings; two probes | ordinary, voucher-funded; a probe from the operating budget |
+| `dma_create_body`, weave | Tapestry: each surface's create, reweave and resume, each screen, and the pages the compositor probes the device with; a mode preflight, closed at once | ordinary, voucher-funded; a screen and a probe from the operating budget, section 5 |
+| `dma_create_body`, GPU BO | Tapestry: client BOs and guest-blob rings; the probe pages of a client's context | ordinary, voucher-funded; without a voucher the pool is asked as for a program (section 17) |
 | `dma_create_body`, plain: rings, event and packet pools | lictor, netd, nocturned, stratumd's virtio-blk (`bdev_thylacine.c`), at start-up; sizes fixed | critical device, each driver's operating account; no client can grow them |
 | `dma_create_body`, plain: lictor framebuffer | one per screen, w x h x 4 | display operating budget, section 5 |
 | `dma_create_body`, plain: lictor cursor | first cursor request, once, fixed size | display operating budget |
@@ -687,7 +687,9 @@ cannot steer a check, and a fault on the way out may leave a part-written record
 reads through a dump seal. Section 13 says only "the /proc gates". What a session holds
 is another user's business once sessions have accounts, so the stricter of the two
 postures was chosen, and it can be relaxed without breaking anything. It renders the same
-fill the call returns. `/ctl/memory` gains `ledger:` and `unpaired:`.
+fill the call returns. `/ctl/memory` gains `ledger:` and `unpaired:`. Pages of the pool that are set
+aside because a device may still write there (BOARD-MEMORY-DESIGN.md) are on no account; `ledger:` counts them
+all the same, since the pool does and nobody gets them again.
 
 **A wrong order is visible.** The ledger refunds the block's own order and the pool the
 caller's, on purpose: if both took the caller's, a block freed at the wrong order would
@@ -981,7 +983,8 @@ system's programs as well, since there is no root shortcut in the allocation pat
 
 A server holds every buffer it makes for its clients, so its own account keeps all of them. What
 bounds that is what the clients can allocate, by their vouchers or by the budget the server gives a
-client that sends none, and not the server's limit, which is there for the case that both fail. A service
+client that sends none, and not the server's limit, which is there for the case that both fail. That budget counts
+what the server still holds: a buffer it let go of and a client maps is the client's, and out of the pool (section 17). A service
 that is confined to less than its clients may allocate would refuse one client for what another
 holds. Nobody confines one today.
 
@@ -1116,7 +1119,9 @@ Then the pages leave the capacity pool, which has its own say (vote 65: a refusa
 and the pool): it reclaims first, and at its size it refuses everybody but the system. They are the
 pool's until they are given back, or until the block that took them is freed. A server runs as the
 system and its device memory comes out of the reserve, so without this a client could have the reserve
-spent for it, which section 7 forbids. What a server allocates without a voucher stays outside the pool.
+spent for it, which section 7 forbids. What a server allocates without a voucher is
+its own cost, and outside the pool, but for a GPU buffer, which is made for a client ("What a program
+keeps", below).
 While the pool reclaims, the reservation already stands on the chain. Another one under the same limit
 can be refused in that time for room that the first does not take in the end.
 
@@ -1189,9 +1194,34 @@ step: one voucher pays for two buffers and has nothing for a third or for a ring
 the price comes back when the buffer goes and not when the voucher does. It is red when the compositor ignores the
 voucher. Mesa pays only once its archives are built again: until then its lines come without the word.
 
+### What a program keeps comes out of the pool
+
+A service is exempt from the pool's size, and the device memory it allocates for itself is not in the
+pool at all. So what it makes for a client can come out of the reserve, and a client that maps it keeps
+it after the service has let go: a program could have a ring or a buffer made, map it, have the service give up its
+side, and ask again, until the reserve was gone. Where nobody set a limit on its account, the 128 MiB
+bound on a space's shared memory was all that stopped it, and only one process at a time (S29-701). Two rules since then:
+
+- **A GPU buffer is made for a client.** Without a voucher `SYS_DMA_CREATE_GPU_BO` asks the pool
+  as a program would, and its blocks are in the pool while they live. A program that maps none of its buffers
+  is held by that too. What the compositor makes for itself without a voucher is a weave, and stays outside:
+  its screens, and the pages it probes the device with. Those must be had whatever the programs hold, since a
+  compositor without its probes draws by CPU for the rest of its life (S29-706).
+- **A program's claim asks the pool.** `SYS_WEFT_MAP`, for a caller that is not exempt, needs the pool to
+  be within its size with the ring in it (`capacity_within_size`), after the reclaim that any allocation
+  has. A buffer from outside enters the pool then (`kobj_dma_enter_pool`), once. The refusal
+  is `-ENOMEM`, with nothing mapped and nothing charged, and a flow without a ring goes by copies. What a voucher paid for
+  is in the pool already and is not asked about again: a full pool does not take from a program what it set aside.
+
+So what programs hold, allocated by them or lent to them by `SYS_WEFT_MAP`, never passes the pool's size,
+however many of them there are. Two other ways hand memory on, and ask nothing: a waterhole or a hypha that
+an exempt service makes and a program then gets by `SYS_CLAIM` or at its birth. No service does that. The first
+that does needs the same question there. What a service itself still holds for clients is bounded by its own
+tables: netd has 256 flows of 256 KiB, nocturned 16 voices of 32 KiB (a ring of 20 in a block of 32). A host window has no pages of ours; section 20 says what bounds it.
+
 ### Owed
 
-The same for a GPU buffer and a ring, whose lines without a voucher are still tapestryd's own cost. It
+The same for a GPU buffer and a ring, whose lines without a voucher are still on tapestryd's account. It
 waits for the images: Mesa's archives are built (2026-12-25), and until a program's are the new ones its
 lines come without the word, so a refusal would take its rendering away. The test programs send some too.
 
@@ -1491,13 +1521,34 @@ The production gate, which needs guests, has less:
 | multiple users | `ls-session-account` has one session's account. joey's boot check has four logins at once, three users and one of them twice (`sessions_beside_each_other`): each on an account of its own, what a session holds and sets aside on that one alone, and a logout with all of it still held gives it back (run on the Pi, 2026-12-25). One seat shows one session, so no two of them meet at the compositor; two accounts do, in `ls-halcyon-relief`, where the probe's window opens while the session has no room |
 | retained old generations, resize, hide and reveal storms | `tapestry-storage`, `tile-follow`; a storm under a limit: `ls-halcyon-relief` changes the workspace forty times at once and reads the account before and after; `ls-halcyon-under-pressure` hides and shows a program that is not the session (both run on the Pi, 2026-12-26) |
 | multiple resolutions and the backend's limits | `ls-halcyon-relief` at 1280x800 and `ls-halcyon-under-pressure` at 1920x1080 read the account (both run on the Pi, 2026-12-26); the backend's limits: nothing |
-| the SAK under memory pressure | `ls-halcyon-under-pressure`: F10 while a tile waits at its session's limit, and with 24 MiB left in the machine, of which the key's check takes 16. The first ran on the Pi, 2026-12-26. The second passed there the same day on a kernel whose pool is what is free when the first program starts (corona/pool-free, S29-543, waiting for the operator). Without that the machine has less than its pool promises, and what `free 24` leaves is not there |
+| the SAK under memory pressure | `ls-halcyon-under-pressure`: F10 while a tile waits at its session's limit, and with 24 MiB left in the machine, of which the key's check takes 16. The first ran on the Pi, 2026-12-26. The second passed there the same day on a kernel whose pool is what is free when the first program starts (S29-543, on main since `bc5f00586`). Without that the machine has less than its pool promises, and what `free 24` leaves is not there |
 | a service that crashes and restarts | `ls-halcyon-session-rebuild` for the compositor, without a limit; `ls-halcyon-under-pressure` under one that no tile fits in, with the account read before and after (run on the Pi, 2026-12-26: 2 tiles have their pixels, 16 and 20 KiB more than before) |
 | idle and peak footprint over a long run | `ls-halcyon-footprint`: 30 rounds of a terminal opened, filled, given a picture, hidden, shown and ended, after five that fill the caches, then 120 s of rest. What the session has at rest, what it took at most, looked at ten times a second, and what the machine has free may not have moved past a bound between the first five rounds and the last five. Passed on the Pi, 2026-12-26, on two whole boots: 18.3 MiB at rest, 0 and 16 KiB more after 30 rounds; 33 and 45 MiB at most, and no more; the machine 4 and 16 KiB less; the kernel's part (276 KiB) and what is retained (12,552 KiB) the same to the KiB; nothing after 120 s of rest. The bounds are 64 KiB at rest, 512 at most, 256 for the machine, set from those runs. Longer runs by its two settings |
 
-What takes the constant's place is section 11's capacity-derived ceiling: the budget of shared-in mappings
-would be the address space's page budget, as a waterhole's mapping has it already
-(`addrspace_charge_waterhole_map`), beside the RETAIN limit of the account. Not written.
+**What took the constant's place** is section 11's capacity-derived ceiling: a space maps of others'
+memory what fits a second page budget, each mapping whole (`addrspace_charge_shared_map`), which was the
+rule for a waterhole's mapping already. The default budget is the pool. So the accounts' limits ask
+first where somebody set one, a program whose budget was narrowed is held to it for its windows too, which
+it was not before, and nobody is stopped at 128 MiB, which the third full window of a 2560x1664 display passed (48.75 MiB each). Memory of a device that a program maps is on this axis
+and on no account, as before. The constant had also kept one program from the whole of the
+GPU's host-visible window, 256 MiB, of which it kept what it mapped after its context was gone. That
+window is not the kernel's to share out, so lictor does it: three quarters of it at most for one program
+(GPU-DESIGN 4.5.15, S29-702).
+
+Kernel: `weft.shared_map_budget_cap` (at the budget a share is refused whole; past 128 MiB it is not),
+`waterhole.map_limit`, `waterhole.map_within_the_budget`. On the Pi the old constant put back, no bound at all, and each mapping asked
+for alone are each red in all three, and the system's own memory held to the budget in the last.
+
+`tapestry-storage` needs a map that is refused, for an offer that its program has to abort and for a size
+that has no room beside the old pixels, and had it from the constant. Its checks run in a program that was
+started with a budget of 32768 pages now, which refuses at the same place (S29-718).
+
+The scenarios that showed a session living within 128 MiB (`ls-halcyon-session-rebuild`,
+`ls-halcyon-hidden-storage`) pass now without having been near a limit. What they showed is asked at a
+real one, with room for one tile or for none: that a hidden tile's pixels go and come again, by
+`ls-halcyon-relief` (`change`, forty times at once in `storm`, with the account read before and after),
+and that every tile has its pixels after the compositor's restart, by `ls-halcyon-under-pressure` (`restart`).
+Still as it was: the files one process holds keep their own 128 MiB (`PROC_HELD_MAX_PAGES`).
 
 ## 21. The commit call, and a heap that can be refused
 

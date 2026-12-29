@@ -3097,9 +3097,10 @@ static bool proc_console_sak_from(struct Proc *seat, u64 generation) {
     // first, note second: a refused post (a Proc with no queue -- not a live
     // Proc, but the fail-safe costs one call) closes the episode again, because
     // an episode nobody was told about is a frozen console. The caught-note
-    // wake is the poster's duty under this lock (the interrupt path's
-    // discipline): a self-managing consumer blocked in an interruptible wait
-    // unwinds to read the note.
+    // wake is the poster's duty under this lock, as on the interrupt path. A
+    // consumer that reads its notes from a descriptor has been told by the post
+    // itself, and none of its waits unwinds for one: for it this is a kick of a
+    // thread that runs.
     if (!trusted_live)               why = "no trusted proc";
     else if (!cons_episode_armed())  why = "unarmed";
     else if (cons_episode_active())  why = "active";
@@ -4278,6 +4279,7 @@ int proc_note_thread(struct Proc *p, int tid, const char *name, struct Proc *sen
     // reader, and runs no handler: the note joins the queue. One that means a single
     // thread's wait says nothing there, and with no handler it is ignored.
     if (bit == (int)NOTE_BIT_THREADINT) return 0;
+    // An exec in between ends the marking, and the note then arms what any other would.
     int rc = notes_post(p, name, 0u, sender, false);
     if (rc == 0) {
         proc_interrupt_terminate_wake(p);
@@ -5972,7 +5974,7 @@ void thread_exit_self(void) {
         if (p->live_threads != 1)
             extinction("thread_exit: a peer appeared during the last-out close");
         thread_commit_exiting_locked(t);
-        notes_exit_drop_locked(t);
+        notes_exit_drop_locked(t);      // nobody is left to take a note over
         proc_threads_unlock(p, s);
         // The status read at the decision above (#91: a group claim carries the
         // REAL exit byte, so a phenotype exit_group(N) reaches the parent's wait

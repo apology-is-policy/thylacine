@@ -437,6 +437,9 @@ int pci_irq_complete(struct KObj_IRQ *k, u64 generation, u64 sequence) {
     }
     spin_unlock(&k->rendez.lock);
     spin_unlock_irqrestore(&domain_lock, ds);
+    // Nobody waits for this wake alone: a thread in WAIT over a delivered event goes on when it
+    // is due, which it is by now, and what revoked the function wakes all its endpoints behind
+    // that, pollers too (pci_quiesce).
     if (rc == -T_E_IO) fault_function(k->pci->pci);
     else if (rc == -T_E_CANCELED) kobj_irq_wake(k);
     return rc;

@@ -2710,7 +2710,7 @@ static inline long t_stat_path(const char *path, size_t path_len,
 // (a dev9p flow-data or tapestry weave fid) into the caller's address space
 // (Weft-6a; SYS_WEFT_MAP). The kernel issues the lazy Tweft on first use,
 // joins the server's share_id to the pinned Burrow, and maps it RW (never
-// executable). Returns the mapped VA (> 0) or -1. Idempotent per fid; the
+// executable). Returns the mapped VA (> 0), -ENOMEM (no room) or -1. Idempotent per fid; the
 // mapping drops at the fid's close (the weave-clunk-unmap contract) or the
 // Proc's reap.
 __attribute__((always_inline))

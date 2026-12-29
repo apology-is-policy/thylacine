@@ -1119,17 +1119,23 @@ void test_burrow_map_fixed_refuses_code_alias(void) {
 const char *test_comes_with_its_leaves(struct Proc *p, s64 (*call)(void *), void (*undo)(void *, u64),
                                        void *arg, u64 length, bool write) {
     struct AddrSpace *as = p->as;
-    const u32 budget = as->page_budget, paid = as->page_count, tables = as->pgtable_pages;
+    const u32 budget = as->page_budget, tables = as->pgtable_pages;
     const u32 maps = as->vma_count, lent = as->shared_map_pages;
+    u32 paid = as->page_count;
 #define UNCHANGED() (as->page_count == paid && as->pgtable_pages == tables && as->vma_count == maps && \
                      as->shared_map_pages == lent)
     s64 va = call(arg);
     if (va <= 0) return "the call, with room to spare";
     const u32 cost = as->page_count - paid, for_tables = as->pgtable_pages - tables;
+    const u32 beside = as->shared_map_pages;
     undo(arg, (u64)va);
     if (!UNCHANGED()) return "undone, it costs nothing";
     if (!for_tables) return "(premise) it has page tables of its own";
 
+    // What is lent to the space has to fit the same budget, counted apart. With as many pages of
+    // its own beforehand it does, and the page tables decide.
+    paid += beside;
+    as->page_count = paid;
     const char *error = NULL;
     for (u32 room = cost - for_tables; room <= cost && !error; room++) {
         as->page_budget = paid + room;
@@ -1143,6 +1149,7 @@ const char *test_comes_with_its_leaves(struct Proc *p, s64 (*call)(void *), void
     }
     as->page_budget = budget;
     if (!error && !UNCHANGED()) error = "nothing is left of it";
+    as->page_count -= beside;
 #undef UNCHANGED
     return error;
 }

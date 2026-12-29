@@ -250,6 +250,9 @@ void smp_boot_cpu_ipi_init(void);
 // IRQ-from-EL0 die-check (Linux kick_process). Called by proc_group_terminate;
 // the periodic preemption timer is the floor if an IPI is missed.
 void smp_resched_others(void);
+#ifdef KERNEL_TESTS
+u32 smp_resched_asked_for_test(void);   // the calls since it was asked last
+#endif
 
 // Enable preemptive scheduling on secondary CPUs (each arms its own per-CPU
 // generic timer). Called once from boot_main at the production transition,

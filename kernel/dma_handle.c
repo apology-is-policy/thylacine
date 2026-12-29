@@ -205,7 +205,7 @@ u64 kobj_dma_pa_at(const struct KObj_DMA *k, u64 byte_off) {
 // weave-AND-gpu_bo state (each mint sets exactly one bit, or neither).
 enum dma_subtype {
     DMA_SUBTYPE_PLAIN,
-    DMA_SUBTYPE_WEAVE,     // G-2: device-READ framebuffer class
+    DMA_SUBTYPE_WEAVE,     // G-2: framebuffer class, device-READ where shared
     DMA_SUBTYPE_GPU_BO,    // Warp-2: device-WRITTEN GPU buffer class
 };
 
@@ -324,6 +324,17 @@ static struct KObj_DMA *dma_create_body(size_t size, size_t max_size, enum dma_s
         kfree(k);
         return dma_refuse(err, -T_E_NOMEM);
     }
+    // The compositor makes a GPU buffer for a client, so without a voucher the pool is asked for it
+    // as for any program's memory: its maker is exempt, and the client would have the reserve. The
+    // rest that comes without a voucher is the maker's own, and outside the pool: a screen's pixels,
+    // and the pages the compositor probes the device with, which are weaves for that reason.
+    const bool pooled = subtype == DMA_SUBTYPE_GPU_BO && !funded;
+    if (pooled && !capacity_charge_in_turns((u32)unmarked)) {
+        account_refund(payer, CLASS_ALLOC, unmarked);
+        account_refused(payer);
+        kfree(k);
+        return dma_refuse(err, -T_E_NOMEM);
+    }
 
     // Allocate the backing runs. KP_ZERO so the driver sees zeroed memory
     // (matches the security expectation that DMA-reachable pages don't
@@ -360,12 +371,14 @@ static struct KObj_DMA *dma_create_body(size_t size, size_t max_size, enum dma_s
             // would strand up to 62 MiB in the buddy for the object's life --
             // and the object is never returned, so nothing would ever free it.
             dma_free_blocks(k, i);
+            if (pooled) capacity_uncharge((u32)unmarked);
             account_refund(payer, CLASS_ALLOC, unmarked);
             account_refused(payer);
             kfree(k);
             return dma_refuse(err, -T_E_NOMEM);
         }
         if (!funded) {
+            if (pooled) pages->flags |= PG_USER;
             account_sponsor_admitted(pages, payer);
             unmarked -= 1ull << order;
         }
@@ -421,6 +434,29 @@ struct KObj_DMA *kobj_dma_create_funded(size_t size, bool gpu_bo, int *err) {
     return gpu_bo
         ? dma_create_body(size, KOBJ_DMA_GPU_BO_MAX_SIZE, DMA_SUBTYPE_GPU_BO, true, err)
         : dma_create_body(size, KOBJ_DMA_WEAVE_MAX_SIZE, DMA_SUBTYPE_WEAVE, true, err);
+}
+
+// Whether k's blocks are in the pool, which they enter when it has the room now. All of them are in
+// it or none is, and what is in it stays there. A block that names no account yet is a voucher's, in
+// the call that allocates it (kobj_dma_spend): its pages are in the pool with the voucher. Charged and
+// marked in one hold of the lock, so of two claims one pays.
+static bool dma_pooled(struct KObj_DMA *k, u32 pages) {
+    irq_state_t irq = account_tree_lock();
+    const u32 had = __atomic_load_n(&k->blk[0].pages->flags, __ATOMIC_RELAXED);
+    const bool in = (had & PG_USER) || !(had & PG_SPONSORED);
+    const bool enters = !in && capacity_charge_now(pages);
+    for (u32 i = 0; enters && i < k->nblk; i++) account_block_pooled_locked(k->blk[i].pages);
+    account_tree_unlock(irq);
+    return in || enters;
+}
+
+bool kobj_dma_enter_pool(struct KObj_DMA *k) {
+    const u32 pages = (u32)kobj_dma_plan_pages(k->size);
+    while (!dma_pooled(k, pages)) {
+        // With nothing left to reclaim, another claim can have taken it in meanwhile.
+        if (!capacity_reclaim_in_turn(pages)) return dma_pooled(k, pages);
+    }
+    return true;
 }
 
 // dma_create_body's blocks: full ones, and a last one of its own order.

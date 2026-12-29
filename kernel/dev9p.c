@@ -3032,8 +3032,8 @@ static int dev9p_close(struct Spoor *c) {
 
     // Weft-6a-2: release the per-flow ring binding (if this data fd went
     // zero-copy). Drops the I-30 registration pin -> the #847 dual count frees
-    // the ring Burrow once the guest's mapping also drops (vma_drain at guest
-    // exit). LAST-ref runs here, so no concurrent reader can race the clear:
+    // the ring Burrow once the guest's mapping also drops (below, or with the
+    // guest's space). LAST-ref runs here, so no concurrent reader can race the clear:
     // EVERY reader of p->weft holds a Spoor ref while it reads -- the sync
     // paths (dev9p_weft_try_{write,read}) via sys_lookup_rw_handle's handle ref,
     // AND the Loom async path (loom_submit_payload) via the reg-handle table's
@@ -3056,9 +3056,9 @@ static int dev9p_close(struct Spoor *c) {
         // zero pages (vote M102: the clunk unmaps them as it would the buffer).
         weft_reap_unregister(wb);
         // G-2 (TAPESTRY.md §18.1 "the weave fid's clunk drops the client
-        // mapping"): a WEAVE binding additionally unmaps the client's mapping
+        // mapping"; a flow's ring as well): the close unmaps the client's mapping
         // at fid-clunk WHEN the closer is the mapping Proc AND the VMA at the
-        // recorded VA is still THIS weave's (the audit-F1 stale-VA guard --
+        // recorded VA is still THIS binding's (the audit-F1 stale-VA guard --
         // after an explicit detach, an unrelated fresh mapping at the same VA
         // must survive the close). Drops the mapping_count ref + uncharges the
         // shared-in budget (the SHARED_IN pairing inside burrow_unmap), so a
@@ -3066,8 +3066,9 @@ static int dev9p_close(struct Spoor *c) {
         // inherited-fd closer in a DIFFERENT Proc leaves the mapping to the
         // mapper's own vma_drain -- and the #926/#68 exit-close runs in the
         // dying Proc itself (RUNNING+ALIVE window, pid matches), so the
-        // common paths all unmap here. The RING kind keeps its audited
-        // vma_drain-at-exit lifetime untouched (the helper skips it).
+        // common paths all unmap here. A Loom ring that has the file registered
+        // keeps it open: its owner's close of that ring is the last then, or its
+        // SQPOLL kthread's, which leaves the mapping to the space.
         {
             struct Thread *ct = current_thread();
             struct AddrSpace *as = ct && ct->proc ? ct->proc->as : NULL;

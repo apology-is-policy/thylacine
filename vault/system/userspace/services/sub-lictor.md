@@ -14,7 +14,7 @@ code:
   - usr/lictor/src/backend/gpu/cursor.rs
   - usr/lictor/src/cursor_queue.rs
   - usr/lictor/src/eventq.rs
-  - usr/lictor/src/extents.rs
+  - usr/lictor/src/window.rs
   - usr/lictor/src/backend/import.rs
   - usr/lictor/src/backend/input.rs
   - usr/lictor/src/backend/intake.rs
@@ -117,7 +117,7 @@ pass's stand-down and the barrier that keeps a context that renders without paus
 holding it off. While a program still maps the object it is parked, and owed when that
 program lets go (`ParkedRing::clear`). `warp-prove ring-xproc` witnesses
 the debt paid, and paid beside such a context, on a Venus host. The window its offsets come
-from is `extents.rs`, first fit over free extents that join when freed.
+from is `window.rs`, first fit over the gaps between the places.
 
 When the gap begins, every chain still parked is released unpublished
 (`Gpu::release_parked_chains`). All are the dead compositor's, or an earlier one's. The
@@ -837,8 +837,8 @@ ledger entry is gone, those given back included. The answer is a `Room`: `Later`
 mint fits once what the context gave back is gone, which the client asks again for by the
 clock, and `No` (`TooManyResources`) when it does not. Nothing is made either way. A
 context that owes nothing is judged by the compositor's own budget alone. Only a free that
-is still to come counts as one: `Gpu::frees_coming` names them (a debt, a ring that waits for
-its last mapping or for the display, and what was freed since the ledger last heard), and it
+is still to come counts as one: `Gpu::frees_coming` names them (a debt, a ring that waits to be
+reaped or for the display, and what was freed since the ledger last heard), and it
 is asked only where the answer would be `Later`. An entry whose free was given up stays in
 the ledger for the life of the service, and nobody is told to wait for it. Nor for one that a
 poisoned chain can reach (`gpu_api::frees_that_come`): its free is not tried while the poison lasts,
@@ -849,6 +849,38 @@ whose context links are still owed counts as that debt does.
 client's memory object, while a chain of its context is parked. The client's driver sent the
 wait for the allocation as such a chain, and the create, a synchronous command, would pass
 it. Both answers say that nothing was sent; [[sub-tapestryd]] makes them `E_AGAIN`.
+
+A place in the device's host-visible window is charged to a program as well (S29-702,
+2026-12-28). `host_room` forgets an object with its context, and a ring that a program still
+maps keeps its extent after that: the kernel's bound on others' memory in one address space
+was all that stopped a program from collecting the whole window that way. `CtxCreateVenus`
+names the `payer` as `ResourceCreate3d` does, the context's entry keeps it, and
+`Objects::reserve_window` (`MintHost3dRing` alone takes an extent) puts it and the page-rounded
+size on the object. `Objects::window_room` adds up what the payer has, live or given back, in
+any context and under any compositor, and refuses past `limits::window_share`, 192 MiB and of a small
+window three quarters, with the same `Room`. A parked ring that the program still maps is no reason to wait
+(S29-708): nobody else can let go of it, and Mesa's client would ask for 35 seconds in the thread
+that has to unmap it. One that only lictor maps is (`ParkedRing::let_go`), and the request reaps it.
+The share is of bytes. Where they lie is `window.rs`'s: one list of places by offset, the lowest that fits, and each place with its
+resource and its payer. A program that leaves small places wherever it can spoils 1056 MiB with its 192 in the worst order
+found, so the Vulkan runs have a window of 4 GiB; one of 256 MiB is spoilt whole, and there it can leave the others no long run
+(S29-711). Two rules were tried and taken back: three quarters of a small window for each program (454ce7334; another's first
+places fell into the holes that the first had left, and it was then bound to them), and a part of the large one for each
+(830f63148; the size alone does as much).
+A program for which the window has no place is told
+the same two things (S29-715): `Later` while a place that it gave back itself is on its way
+and the request would fit with it (`Window::worth_waiting`, S29-742), and else `TooManyResources`, with
+nothing made. It was `Hardware`, which the client reads as an object that may be there. The compositor's own `E_AGAIN` for a context
+that retires (`warp_ids::window_comes_back`) knows no extents, so there a program may still wait for a place that will not do.
+`warp-prove window` asks a Venus host for the difference that the size makes: with 4 GiB another program has 120 MiB beside eight
+scattered places, with 256 MiB it has not. At the share's door the question is another one, `Window::would_fit`:
+a ring's place is free at once and its bytes only at the next look, so the place may be back while the ledger still counts it, and
+a program was told that it is out of memory then (S29-779). The calls of the two in `device.rs` have no test of their own.
+`warp-prove ring-xproc` has the share on a Venus host, asked by the program that has it, beside what it
+still maps of a context that is gone (no room) and beside a context that `warp-keep` holds on its way out
+(ask again), and by another; the asker of its owed and busy retires is that other program, since the holder's own share
+would refuse it whatever the window has free. The
+compositor's own contexts have payer 0 and are not refused.
 
 A virgl texture or buffer is charged too, to the program that asked for it (vote M117,
 2026-12-22). `ResourceCreate3d` names the `payer`: the peer process of the client's
