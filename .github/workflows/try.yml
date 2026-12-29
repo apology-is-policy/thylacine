@@ -1,0 +1,31 @@
+# THROWAWAY: not to land.
+name: leda-kernel
+on:
+  push:
+    branches: ['try/leda-**']
+permissions:
+  contents: read
+jobs:
+  hosts:
+    name: hosts-${{ matrix.t.name }}-${{ matrix.i }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy: {fail-fast: false, matrix: {i: [0, 1, 2], t: [{name: new, ref: ''}]}}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: here}
+      - uses: actions/checkout@v4
+        with: {path: tree, ref: '${{ matrix.t.ref }}'}
+      - run: |
+          for i in 1 2 3 4 5 6 7 8; do wget -qO key.asc --timeout=20 https://apt.llvm.org/llvm-snapshot.gpg.key || true; grep -q 'BEGIN PGP PUBLIC KEY' key.asc && break; echo "no key at try $i, $(wc -c < key.asc) bytes"; sleep 15; done; sudo cp key.asc /etc/apt/trusted.gpg.d/apt.llvm.org.asc
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update -qq && sudo apt-get install -y -qq clang-22 lld-22 llvm-22 libclang-rt-22-dev device-tree-compiler > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+          sudo sysctl -w vm.mmap_rnd_bits=28 || true; python3 here/.try/hosts.py tree logs ${{ matrix.i }} 3
+  card:
+    name: card-${{ matrix.i }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    strategy: {fail-fast: false, matrix: {i: [0, 1, 2, 3, 4, 5]}}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustc -V; python3 -B .try/cardpart.py ${{ matrix.i }} 6 "$RUNNER_TEMP/logs"
