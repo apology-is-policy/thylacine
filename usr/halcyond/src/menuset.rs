@@ -20,6 +20,7 @@ use alloc::string::String;
 
 use halcyond::dialog::{self, Dialog};
 use halcyond::help::{self, Help};
+use halcyond::input::MOD_SHIFT;
 use halcyond::layout::Sheet;
 use halcyond::menu::{item_window, menu_key, menu_list, menu_size, Action, Menu};
 use halcyond::picker::{self, Picker};
@@ -32,9 +33,6 @@ use tapestry::{
 
 /// evdev BTN_LEFT (the tapestry PTR_BTN `code`).
 const BTN_LEFT: u16 = 0x110;
-/// The tapestry event's Shift bit (keymap.rs MOD_SHIFT); a modal needs only
-/// Shift (for Shift+Tab). Local so the client keeps no compositor-crate dep.
-const MOD_SHIFT: u16 = 1 << 0;
 
 /// The display dims off the pane-tree session's `ctl` (`display W H`): the
 /// picker's height caps at H - 72, the dialog centres on W x H, and every
@@ -332,13 +330,13 @@ fn model_key(
     gs: &mut GlyphSource,
 ) -> Option<MenuEvent> {
     match m {
-        Model::Verbs(menu) => menu.key(menu_key(code, rune)).map(MenuEvent::Chosen),
-        Model::Picker(p) => p.key(picker::picker_key(code, rune)).map(MenuEvent::ThemeChosen),
+        Model::Verbs(menu) => menu.key(menu_key(code, rune, shift)).map(MenuEvent::Chosen),
+        Model::Picker(p) => p.key(picker::picker_key(code, rune, shift)).map(MenuEvent::ThemeChosen),
         Model::Dialog(d) => d.key(dialog::dialog_key(code, rune, shift)).map(MenuEvent::Dialog),
         // The reference's scroll keys need the surface to clamp against, so
         // they take the geometry the caller already holds.
         Model::Help(hp) => hp
-            .key(help::help_key(code, rune), w, h, sheet, gs)
+            .key(help::help_key(code, rune, shift), w, h, sheet, gs)
             .map(|()| MenuEvent::HelpClosed),
     }
 }
