@@ -38,6 +38,10 @@ pub trait Disks {
     fn write(&mut self, which: Which, off: u64, data: &[u8]) -> Result<(), ()>;
     /// Whether every write that was ever asked for is there.
     fn settle(&mut self) -> Result<(), ()>;
+    /// Whoever could write one of them has let it go.
+    fn let_go(&mut self);
+    /// Whether neither will ever be there again.
+    fn gone(&self) -> bool;
 }
 
 /// The longest message. It has the head of a Twrite and whole pages of data, and a client that fills it writes
@@ -309,7 +313,9 @@ impl<D: Disks> Server<D> {
 
     fn drop(&mut self, number: u32) -> Result<(), u32> {
         let f = self.fids.iter_mut().find(|f| f.is_some_and(|f| f.number == number)).ok_or(E_BADF)?;
-        *f = None;
+        if matches!(f.take(), Some(Fid { open: Some(1..), .. })) {
+            self.disks.let_go();
+        }
         Ok(())
     }
 }

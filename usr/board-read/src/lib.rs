@@ -18,6 +18,8 @@ pub const STARTING: u64 = 60 * SECOND;
 pub const READING: u64 = 600 * SECOND;
 /// The server's last answer, and the owner's.
 pub const ENDING: u64 = 60 * SECOND;
+/// Whoever had a part in the card ends with the Warden, whatever ended that. They get this many pauses, five seconds.
+pub const OUTLIVING: u32 = 50;
 
 pub const SECTOR: usize = 512;
 /// The partitions of the card, as its table numbers them.
@@ -89,7 +91,7 @@ fn mix(n: u64) -> u64 {
 pub enum Seen {
     Runs,
     Ended(i32),
-    /// The kernel does not say what became of it.
+    /// The kernel does not say what became of it, or it was never started.
     Lost,
 }
 
@@ -103,11 +105,14 @@ pub enum Heard {
 pub trait World {
     /// 0 from a clock that cannot be read.
     fn now(&mut self) -> u64;
+    /// A tenth of a second.
     fn pause(&mut self);
     fn say(&mut self, what: Arguments);
     /// Whether the Warden was started.
     fn start(&mut self) -> bool;
     fn look(&mut self) -> Seen;
+    /// How many of the card's server and the slot's owner live. None: the kernel does not say.
+    fn others(&mut self) -> Option<usize>;
     /// What the Warden has written, without waiting for it.
     fn hear(&mut self, into: &mut [u8]) -> Heard;
     /// One session with the card's server. It takes no other in its life.
@@ -215,8 +220,9 @@ pub fn plan(card: &Card, which: usize, mut each: impl FnMut(u64, usize) -> Optio
 /// `room` is what one read asks for at the most.
 pub fn once(card: Option<Card>, room: &mut [u8], w: &mut impl World) -> bool {
     w.say(format_args!("this machine runs from memory. The Warden is started once, the card is read and never written."));
+    let mut served = None;
     let good = match card {
-        Some(card) => all(&card, room, w),
+        Some(card) => all(&card, room, w, &mut served),
         None => {
             w.say(format_args!("the image does not say what is on the card."));
             None
@@ -230,12 +236,35 @@ pub fn once(card: Option<Card>, room: &mut [u8], w: &mut impl World) -> bool {
         }
         None => w.say(format_args!("the comparison is VOID. It says nothing of the card.")),
     }
+    alone(served, w);
     // The Warden may still run, and print: so nothing is said about what comes.
     w.say(format_args!("RAM diagnostic only. Nothing was started from the card. No login or retry."));
     good.is_some()
 }
 
-fn all(card: &Card, room: &mut [u8], w: &mut impl World) -> Option<u64> {
+/// Nobody may have the slot whom no Warden watches (section 12). It says nothing of the card, so it comes behind the verdict. The
+/// clock may be what was wrong, so the pauses are counted. `served` is how many there were while the card was served: a look that
+/// did not find the server then proves nothing now.
+fn alone(served: Option<usize>, w: &mut impl World) {
+    for _ in 0..OUTLIVING {
+        if !matches!(w.look(), Seen::Runs) {
+            match w.others() {
+                Some(1..) => {}
+                Some(0) if served != Some(0) => {
+                    return w.say(format_args!("neither the card's server nor the slot's owner runs. While the card was served, {} of the two did.", served.unwrap_or(0)))
+                }
+                _ => return w.say(format_args!("nobody can say whether the card's server still runs.")),
+            }
+        }
+        w.pause();
+    }
+    match w.look() {
+        Seen::Runs => w.say(format_args!("the Warden still runs.")),
+        _ => w.say(format_args!("THE CARD'S SERVER OR THE SLOT'S OWNER STILL RUNS, and no Warden does.")),
+    }
+}
+
+fn all(card: &Card, room: &mut [u8], w: &mut impl World, served: &mut Option<usize>) -> Option<u64> {
     let mut until = timely!(w, Until::new(w, STARTING));
     if !w.start() {
         void!(w, "the Warden cannot be started.");
@@ -246,6 +275,7 @@ fn all(card: &Card, room: &mut [u8], w: &mut impl World) -> Option<u64> {
         if !w.attach() {
             void!(w, "the card's server cannot be reached.");
         }
+        *served = Some(w.others().unwrap_or(0));
         timely!(w, until.look(w));
         sizes(card, &mut until, w)?;
         compare(card, room, &mut until, w)

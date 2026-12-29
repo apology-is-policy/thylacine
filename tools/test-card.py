@@ -325,11 +325,26 @@ FAULTS = dict(
     held_back_and_clean=(FILES, "if self.held_back.is_none() && self.failed.is_none() && self.repeated.is_none() {", "if self.failed.is_none() && self.repeated.is_none() {"),
     repeated_and_clean=(FILES, "if self.held_back.is_none() && self.failed.is_none() && self.repeated.is_none() {", "if self.held_back.is_none() && self.failed.is_none() {"),
     failed_and_clean=(FILES, "if self.held_back.is_none() && self.failed.is_none() && self.repeated.is_none() {", "if self.held_back.is_none() && self.repeated.is_none() {"),
+    the_pools_end_is_not_noticed=(WIRE, "            self.disks.let_go();\n", ""),
+    whoever_only_reads_lets_go=(WIRE, "Some(Fid { open: Some(1..), .. })", "Some(Fid { open: Some(_), .. })"),
+    whoever_only_walked_lets_go=(WIRE, "Some(Fid { open: Some(1..), .. })", "Some(Fid { open: None | Some(1..), .. })"),
+    a_fid_that_stays=(WIRE, "matches!(f.take(), Some(", "matches!(*f, Some("),
+    the_pools_end_is_told_before_it=(FILES, "        if self.let_go {\n", "        if true {\n"),
+    the_pools_end_is_not_told=(BOOT, "    disks.without_the_pool(|what| any |= pen.pool(what));\n", ""),
+    the_pools_end_waits_for_another=(BOOT, "any |= pen.pool(what)", "{ pen.pool(what); }"),
+    the_pools_end_is_told_each_time=(BOOT, "core::mem::take(&mut self.pool) &&", "self.pool &&"),
+    the_pools_end_wants_a_free_place=(BOOT, "|what| any |= pen.pool(what)", "|what| any |= pen.leave(what)"),
+    no_place_of_its_own_for_the_pools_end=(BOOT, "    texts: [UnsafeCell<Text>; SENTENCES + 2],", "    texts: [UnsafeCell<Text>; SENTENCES + 1],",
+                                           "[const { UnsafeCell::new(Text::EMPTY) }; SENTENCES + 2]", "[const { UnsafeCell::new(Text::EMPTY) }; SENTENCES + 1]"),
     that_it_failed_has_no_reason=(FILES, "        if let Some((n, why)) = &self.failed {", "        if let (Some((n, why)), true) = (&self.failed, false) {"),
     the_last_line_is_cut=(BOOT, "    buf: [u8; 512],", "    buf: [u8; 360],", "Text { at: 0, buf: [0; 512] }", "Text { at: 0, buf: [0; 360] }"),
     the_last_line_has_no_reason=(FILES, "        if let Some(why) = &self.held_back {", "        if let (Some(why), true) = (&self.held_back, false) {"),
     the_last_line_has_one_of_the_two=(FILES, '            Some(r) => write!(f, "; {}", Repeated(r)),', '            Some(_) if self.held_back.is_some() => Ok(()),\n            Some(r) => write!(f, "; {}", Repeated(r)),'),
-    an_orderly_end_says_nothing=(BOOT, "Ok(End::Closed) => disks.at_the_end(|what| pen.end(what)),", "Ok(End::Closed) => {}"),
+    an_orderly_end_says_nothing=(BOOT, "Ok(End::Closed | End::Gone) => disks", "Ok(End::Closed) => {}\n        Ok(End::Gone) => disks"),
+    a_card_that_is_gone_is_served_on=(BOOT, "            if server.disks().gone() {\n                return End::Gone;\n            }\n", ""),
+    a_card_that_is_gone_is_an_orderly_end=(BOOT, "                return End::Gone;\n", "                return End::Closed;\n"),
+    a_card_that_is_gone_has_no_last_line=(BOOT, "Ok(End::Closed | End::Gone) => disks", "Ok(End::Gone) => {}\n        Ok(End::Closed) => disks"),
+    a_card_that_failed_once_is_gone=(FILES, "        self.card.gone()\n", "        self.card.never_good().is_some()\n"),
     every_end_is_orderly=(BOOT, "    served == Ok(End::Closed)\n", "    true\n"),
     it_is_said_twice=(FILES, "self.wrong.take()", "self.wrong"),
     # What the program is told, and the bytes both ways.
@@ -351,13 +366,13 @@ FAULTS = dict(
     cut_off_and_content=(BOOT, "Ok(0) if have == 0 =>", "Ok(0) =>"),
     nothing_is_said=(BOOT, "            after(server.disks());\n", ""),
     a_word_before_the_answer=(BOOT, "            after(server.disks());\n", "", "            while !left.is_empty() {", "            after(server.disks());\n            while !left.is_empty() {"),
-    a_sentence_that_nobody_counts=(BOOT, "        self.0.left.store(n + 1, Ordering::Release);\n", ""),
-    sentences_without_end=(BOOT, "n < SENTENCES && self.put(", "self.put(n.min(SENTENCES), format_args!(\"\")) && self.put("),
-    the_last_place_is_taken=(BOOT, "n < SENTENCES && self.put(", "n <= SENTENCES && self.put("),
-    nobody_says_that_it_was_the_last=(BOOT, "if n == SENTENCES - 1 {", "if n == SENTENCES {"),
+    a_sentence_that_nobody_counts=(BOOT, "        self.said.left.store(n + 1, Ordering::Release);\n", ""),
+    sentences_without_end=(BOOT, "        if self.sentences == SENTENCES {\n            return false;\n        }\n", ""),
+    the_last_places_are_taken=(BOOT, "        if self.sentences == SENTENCES {\n", "        if self.sentences == SENTENCES + 1 {\n"),
+    nobody_says_that_it_was_the_last=(BOOT, "if self.sentences == SENTENCES { \" (no", "if self.sentences > SENTENCES { \" (no"),
     a_place_that_is_not_written_yet=(BOOT, "(i < self.0.left.load(Ordering::Acquire)).then", "(i <= self.0.left.load(Ordering::Acquire)).then"),
-    a_sentence_is_counted_first=(BOOT, "        unsafe { *self.0.texts[n].get() = Text::line(what) };\n        self.0.left.store(n + 1, Ordering::Release);\n",
-                                 "        self.0.left.store(n + 1, Ordering::Release);\n        unsafe { *self.0.texts[n].get() = Text::line(what) };\n"),
+    a_sentence_is_counted_first=(BOOT, "        unsafe { *self.said.texts[n].get() = Text::line(what) };\n        self.said.left.store(n + 1, Ordering::Release);\n",
+                                 "        self.said.left.store(n + 1, Ordering::Release);\n        unsafe { *self.said.texts[n].get() = Text::line(what) };\n"),
     a_line_without_an_end=(BOOT, "        t.buf[t.at] = b'\\n';\n", ""),
     a_line_longer_than_its_place=(BOOT, "if self.at < self.buf.len() - 1 {", "if self.at < self.buf.len() {"),
 )
@@ -400,7 +415,7 @@ def main() -> int:
     library("ninep", USR / "lib/ninep/src", logs)
     library("sdhci", DRIVER, logs)
     passed = 0
-    for src, least in ((DRIVER, 41), (SERVER, 21)):
+    for src, least in ((DRIVER, 41), (SERVER, 23)):
         ran, red = tests(src.parent.name, src, logs / src.parent.name, logs)
         if ran < least:
             print(f"FAIL {src.parent.name}: {red or f'only {ran} tests ran'}")

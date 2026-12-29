@@ -22,9 +22,20 @@ import hostc  # noqa: E402
 
 SOURCE = hostc.ROOT / "usr/board-read/src"
 MAKER = hostc.ROOT / "tools/board-read-card.py"
-TESTS = 18
+TESTS = 19
 # Written as a call, for that refuses a name that stands twice.
 FAULTS = dict(
+    nobody_looks_who_outlives_it=("    alone(served, w);\n", ""),
+    they_outlive_it_and_nobody_says_so=("                Some(1..) => {}\n", "                Some(1..) => return,\n"),
+    one_of_the_two_may_stay=("                Some(1..) => {}\n                Some(0) if", "                Some(2..) => {}\n                Some(0 | 1) if"),
+    a_look_that_never_saw_one=("Some(0) if served != Some(0) =>", "Some(0) =>"),
+    nobody_looked_while_it_served=("        *served = Some(w.others().unwrap_or(0));\n", ""),
+    a_look_that_failed_while_it_served=("Some(w.others().unwrap_or(0))", "w.others()"),
+    asked_while_the_warden_runs=("        if !matches!(w.look(), Seen::Runs) {\n            match w.others()", "        if true {\n            match w.others()"),
+    nobody_knows_and_all_is_well=("                Some(0) if served != Some(0) =>", "                None | Some(0) if served != Some(0) =>"),
+    waited_for_too_long=("pub const OUTLIVING: u32 = 50;", "pub const OUTLIVING: u32 = 70;"),
+    waited_for_too_short=("pub const OUTLIVING: u32 = 50;", "pub const OUTLIVING: u32 = 45;"),
+    a_warden_that_runs_is_taken_for_gone=("        Seen::Runs => w.say(format_args!(\"the Warden still runs.\")),\n", ""),
     any_end_counts=("Seen::Ended(0) => {", "Seen::Ended(_) => {"),
     does_not_wait_for_the_end=("until.next(w, ENDING));\n", "until.next(w, ENDING));\n    if true { return Some(bytes); }\n"),
     does_not_close=("    w.close();\n", ""),

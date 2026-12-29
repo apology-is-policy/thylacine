@@ -53,7 +53,7 @@ means that the Warden is gone, and it goes too.
 
 ## Mechanism
 
-`usr/lib/vcmail` is the channel: one question at a time in a page that both sides reach, one second for an answer and one last look at
+`usr/lib/vcmail` is the channel: one question at a time in a page that both sides reach, three seconds for an answer (vote 46) and one last look at
 its end. After a question without a good answer the page is the firmware's for good, and nothing is asked any more
 (`Error::Lost`). Where the firmware finds the page comes from the tree's `dma-ranges` for `soc` (`for_the_firmware`), and without
 that property, or with another number of cells, the program ends: there is no address to fall back on.
@@ -61,12 +61,15 @@ that property, or with another number of cells, the program ends: there is no ad
 `usr/board-owner/src/lib.rs` makes no system call. `own` asks, then `look` or `hold` runs over a trait that is the Warden in a guest and a list
 of what happened in the tests. From `serve` on nothing is allocated and each page is there (`memory::have_own`): the machine's disks live no
 longer than this program.
+Who vouches says of each answer that took longer than a tenth of a second and than any before it how long it was, behind the word to the Warden and never in front of it. The next question comes a
+second behind the last answer. Who only looks asks 60 times or for a minute, whichever ends first, and says how long that was: the Warden ends it after 75 s, and a firmware that takes seconds each time
+would never have come to the line that says so (found by Astra, #bare-metal 1386).
 `machine.rs` is that Warden in a guest: the two pipes, the record, the console.
 
 `examples/qemu-owner` is the owner over a firmware that is made up, for the emulated board, whose own firmware does not know the slot. Everything above the
 mailbox's registers is the program that a board gets (`Channel`, `own`, `machine.rs`), so that the Warden's side and the loss of the word can be rehearsed. It takes no
 grant, says `QEMU ONLY`, and goes wrong as `/chosen/thylacine,owner-scenario` says: `good`, or so many good answers and then 1.8 V (`high-after=N`), a refusal
-(`refused-after=N`), silence (`silent-after=N`), an owner that lives and does nothing (`stuck-after=N`), or 1.8 V and a console that holds the owner's reason back for half a second (`slow-after=N`, `Held`).
+(`refused-after=N`), silence (`silent-after=N`), an owner that lives and does nothing (`stuck-after=N`), or 1.8 V and a console that holds the owner's reason back for half a second (`slow-after=N`, `Held`). In `late-after=N` nothing is wrong: each later answer is good and takes 2.5 s.
 It must be in no image for a board.
 
 `usr/board-first` is `/bin/joey` of the image that only asks, for the emulator and for the unit: it starts `/bin/warden` once, which is
@@ -81,6 +84,9 @@ borders of sectors, a run of 1 MiB, 64 scattered sectors, and each sector whose 
 A byte that is wrong on purpose has to be seen. Behind each read it looks whether the Warden still runs, since nobody asks the owner without it. It closes the whole session, which ends the server, and only a Warden that ends
 with 0 behind that makes the comparison count, for the owner is asked once more there. Before `THE CARD READS RIGHT.` it says how many bytes that were, some 1.1 MB of each partition,
 and that the last line of the card's server has to say whether the card needed help for it: good bytes do not show that. Any other end is said to be void. A read that never comes back leaves the machine without a verdict.
+Behind the verdict it says whether anybody has the slot without a Warden (`alone`). It looks at the processes by name, `cardfs` and `board-owner`, once the Warden has ended, up to 50 times with a tenth of a second between, by count and not by the
+clock, for the clock may be what was wrong. It looks once while the card is served too, and says how many of the two it found then: a list that never had the server's name proves nothing by not having it later, and is said to say nothing.
+The keeper of a shutdown lives on and is not meant.
 The whole run has one clock, which is looked at behind each call that may block and before anything is accepted. An answer that comes late is none, and a clock
 that shows 0, an earlier time or the same time twice voids the run, whatever it shows afterwards. The start has 60 s, the session with all reads 600 s, the end 60 s.
 `tools/board-read-card.py` makes the card's image and the line for `/board-read.card` in the RAM image (a salt and the two sizes). It has the pattern and the list of
@@ -149,10 +155,10 @@ firmware that changes the clock between two questions is found late.
 
 ## Provenance
 
-`tools/test-board-owner.py --mutants`: 12 tests over the real channel and the real record and five of the made-up firmware, 70 planted faults.
+`tools/test-board-owner.py --mutants`: 15 tests over the real channel and the real record and six of the made-up firmware, 84 planted faults. The three seconds, the slow answers and `late-after=N` have not run in a guest.
 `tools/test-board-first.py --mutants`: 7 tests of the first program, 17 planted faults. The image that only asks was started once on
 the emulated Pi 4 (2026-12-29, 3e7e6812f): 60 answers in 59 s, refused as not fitting, the Warden ended with 0, and the last line came. Never on a board.
-`tools/test-board-read.py --mutants`: 18 tests of the reader, one over a card of 4 GiB that the maker made, 55 planted faults.
+`tools/test-board-read.py --mutants`: 19 tests of the reader, one over a card of 4 GiB that the maker made, 66 planted faults.
 The maker test also checks the 4096 MiB default against the explicit size.
 On the emulated Pi 4 at `2377f7151` the reader accepted 234 locations and
 rejected a wrong salt and a flipped bit. See `docs/BOARD-CARD-WARDEN.md`
