@@ -60,6 +60,8 @@ The app does not connect the guest to servers that listen only on the Mac's own 
 
 In the app the Mac's Command key is Super, and its Option key is Alt. Super+H, which opens a shell in a new pane of Halcyon, is Command-H, and Super+Shift+Q, which closes a tile, is Shift-Command-Q. While the app is in front and shows the guest, that shortcut does not log you out of the Mac, not even when a question of the app's has the keyboard. While one of the app's menus is open the keyboard is the Mac's, and the shortcut asks whether to log out. A chord counts once, however long its key is held.
 
+The guest reads the keyboard as one with the US layout, whatever layout the Mac uses. The number pad always types numbers, and Caps Lock has no effect.
+
 The app keeps three commands of its menus: Command-Q quits, Control-Command-F or Globe-F enters and leaves full screen, and Control-Command-G captures the pointer. A shortcut that you give one of its menu items in **System Settings** is the app's too. Command together with Control or Option goes to the Mac first, as in every app; Option-Command-Escape still opens the window to force an app to quit.
 
 macOS takes a few shortcuts before any app sees them, so they do not reach Halcyon:

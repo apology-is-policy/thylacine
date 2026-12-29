@@ -254,7 +254,7 @@ impl Driver for Lictor {
                             // The seat and the events in one reply: a client
                             // that asks the seat and then drains can have a
                             // whole episode between its two requests.
-                            let events = core::mem::take(&mut input.events);
+                            let events = input.events.take();
                             if let Some(t) = takes.get_mut(index as usize) { *t += 1; }
                             let reply: lictor::gpu_api::Drained = (self.seat.generation, self.seat.phase, events);
                             reply.put(&mut bytes); Ok(bytes)

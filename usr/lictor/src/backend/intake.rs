@@ -13,7 +13,7 @@
 use super::input::{InputDev, Report};
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use core::{
-    sync::atomic::{AtomicI64, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     time::Duration,
 };
 use libthyla_rs::{
@@ -24,8 +24,8 @@ pub const CAPACITY: usize = 4096;
 /// As many as the backend has input windows for (main.rs).
 pub const MAX_DEVICES: usize = 3;
 const _: () = assert!(MAX_DEVICES == crate::news::INPUTS, "each device has a news queue");
-/// How often a device whose interrupt has failed is read. An eventq of 64 overruns only
-/// past 16,000 reports a second at this cadence.
+/// How often a device is read whose interrupt has failed, or whose lamp waits. An eventq
+/// of 64 overruns only past 16,000 reports a second at this cadence.
 const DEAF_MS: i32 = 4;
 const STACK: u64 = 64 * 1024;
 
@@ -52,6 +52,10 @@ static QUEUE: Mutex<Queue> = Mutex::new(Queue {
 static ASKED: AtomicU64 = AtomicU64::new(0);
 static ANSWERED: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the keyboard's Caps Lock lamp is to be lit. Off until the first press, which a
+/// keyboard that outlived the last Lictor has to be told.
+static LAMP: AtomicBool = AtomicBool::new(false);
+
 /// The write end of the serve loop's wake pipe: a byte for each batch queued and for each
 /// sweep that answers an ask.
 static WAKE: AtomicI64 = AtomicI64::new(-1);
@@ -62,6 +66,8 @@ struct Reader {
     devices: Vec<InputDev>,
     batch: Vec<(u8, Entry)>,
     kicked: i64,
+    /// A keyboard has not read its last lamp yet, and cannot be told the next.
+    lamp_waits: bool,
 }
 
 /// A pipe with both ends nonblocking: a full one already wakes its reader, and a drain
@@ -106,6 +112,7 @@ pub fn start(devices: Vec<InputDev>) -> Result<i64, libdriver::Error> {
         devices,
         batch: Vec::with_capacity(2 * crate::eventq::DEPTH_MAX as usize),
         kicked,
+        lamp_waits: false,
     };
     let arg = Box::into_raw(Box::new(reader)) as u64;
     // SAFETY: `read` is a C-ABI function of one u64 that never returns; `arg` is the
@@ -141,6 +148,13 @@ pub fn ask() -> u64 {
     let asked = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
     ring(&KICK);
     asked
+}
+
+/// Light the keyboard's Caps Lock lamp, or put it out.
+pub fn lamp(on: bool) {
+    // Before the byte, so whoever drains the byte finds the state.
+    LAMP.store(on, Ordering::Release);
+    ring(&KICK);
 }
 
 /// The last ask answered. Read before `take`, it bounds what that take holds: every entry
@@ -187,6 +201,8 @@ impl Reader {
         // counted later leaves a byte.
         drain_wake(self.kicked);
         let asked = ASKED.load(Ordering::Acquire);
+        let lamp = LAMP.load(Ordering::Acquire);
+        self.lamp_waits = false;
         for (index, device) in self.devices.iter_mut().enumerate() {
             let batch = &mut self.batch;
             batch.clear();
@@ -197,6 +213,7 @@ impl Reader {
                 Ok(None) => false,
                 Err(()) => true,
             };
+            self.lamp_waits |= !device.lamp(lamp);
             if overran {
                 batch.push((index as u8, Entry::Overran));
             }
@@ -235,7 +252,8 @@ impl Reader {
                 entries += 1;
             }
         }
-        let timeout = if entries - 1 == self.devices.len() { -1 } else { DEAF_MS };
+        let clocked = self.lamp_waits || entries - 1 != self.devices.len();
+        let timeout = if clocked { DEAF_MS } else { -1 };
         // SAFETY: `entries` of the array's records are filled in.
         if unsafe { t_poll(poll.as_mut_ptr(), entries, timeout) } < 0 {
             // Nothing is known of any device, so all are read, on the clock.

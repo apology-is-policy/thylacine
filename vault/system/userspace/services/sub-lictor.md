@@ -1250,6 +1250,12 @@ Super+Shift+Q held closes one tile ([[sub-tapestryd]]; `ls-halcyon-login-close`)
 program has the repeats as such, and a letter that is held types with each (`ls-gfx`).
 After an overrun `held` says up for a key that is down, and its next repeat is a press.
 
+A key becomes a letter in one place, `keymap::resolve`, for the compositor and for the
+trusted screen: the US layout, with `<` and `>` on the key that an ISO keyboard has beside
+its left Shift. The number pad types numbers, with Shift too: nothing here knows a Num
+Lock. Caps Lock turns nothing: the statusq, which would light its lamp, is not set up, so
+nobody outside the guest could tell which state the guest is in.
+
 A failed seat is recoverable. The kernel has already cancelled the grant and
 scrubbed the key queue, so Lictor shows the failure notice for 1.5 s, waits
 for every key to come up, restores scanout 0 as the ordinary return does

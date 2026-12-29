@@ -16,6 +16,7 @@ pub const MOD_SUPER: u16 = 1 << 3;
 // these verbatim).
 const KEY_LEFTCTRL: u16 = 29;
 const KEY_LEFTSHIFT: u16 = 42;
+pub const KEY_CAPSLOCK: u16 = 58;
 const KEY_RIGHTSHIFT: u16 = 54;
 const KEY_LEFTALT: u16 = 56;
 const KEY_RIGHTCTRL: u16 = 97;
@@ -23,9 +24,15 @@ const KEY_RIGHTALT: u16 = 100;
 const KEY_LEFTMETA: u16 = 125;
 const KEY_RIGHTMETA: u16 = 126;
 
-/// The running modifier state.
+/// The keyboard's Caps Lock lamp, as an event (linux/input-event-codes.h). Whoever keeps the lock tells its state
+/// so: to the keyboard, and to the compositor.
+pub const EV_LED: u16 = 0x11;
+pub const LED_CAPSL: u16 = 1;
+
+/// The running modifier state, and Caps Lock, which is no held key.
 #[derive(Default)]
 pub struct Mods {
+    pub caps: bool,
     shift_l: bool,
     shift_r: bool,
     ctrl_l: bool,
@@ -52,6 +59,21 @@ impl Mods {
             _ => return false,
         }
         true
+    }
+
+    /// Every key is up, whatever was seen of it. The lock stays as it is.
+    pub fn release(&mut self) {
+        *self = Mods { caps: self.caps, ..Mods::default() };
+    }
+
+    /// What a press of the key types (0 = nothing). The lock makes a small letter a
+    /// capital, so with Shift it is one too, and it is no part of a shortcut: with
+    /// Alt or Super the letter is the one without it.
+    pub fn rune(&self, code: u16) -> u32 {
+        let mask = self.mask();
+        let rune = resolve(code, mask);
+        let turned = self.caps && mask & (MOD_ALT | MOD_SUPER) == 0;
+        if turned && (b'a' as u32..=b'z' as u32).contains(&rune) { rune - 0x20 } else { rune }
     }
 
     pub fn mask(&self) -> u16 {
@@ -136,6 +158,20 @@ pub fn resolve(code: u16, mods: u16) -> u32 {
         51 => sel(shift, b',', b'<'),
         52 => sel(shift, b'.', b'>'),
         53 => sel(shift, b'/', b'?'),
+        // The key that an ISO keyboard has beside its left Shift.
+        86 => sel(shift, b'<', b'>'),
+        // The number pad: always numbers, for nothing here knows a Num Lock.
+        71..=73 => (b'7' as u16 + code - 71) as u32,
+        75..=77 => (b'4' as u16 + code - 75) as u32,
+        79..=81 => (b'1' as u16 + code - 79) as u32,
+        82 => b'0' as u32,
+        83 => b'.' as u32,
+        55 => b'*' as u32,
+        74 => b'-' as u32,
+        78 => b'+' as u32,
+        98 => b'/' as u32,
+        117 => b'=' as u32,
+        96 => b'\r' as u32,
         // Whitespace + control runes.
         57 => b' ' as u32,
         28 => b'\r' as u32, // Enter
@@ -175,6 +211,65 @@ fn alpha(shift: bool, lower: u8) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every key that a full keyboard prints a letter or a sign on types it, and
+    /// no key has a letter that is not on it.
+    #[test]
+    fn a_key_types_what_is_on_it() {
+        let rows: [(u16, &str, &str); 6] = [
+            (2, "1234567890-=", "!@#$%^&*()_+"),
+            (16, "qwertyuiop[]\r", "QWERTYUIOP{}\r"),
+            (30, "asdfghjkl;'`", "ASDFGHJKL:\"~"),
+            (43, "\\zxcvbnm,./", "|ZXCVBNM<>?"),
+            (71, "789-456+1230.", "789-456+1230."),
+            (86, "<", ">"),
+        ];
+        let one = [(1, '\x1b'), (14, '\x08'), (15, '\t'), (55, '*'), (57, ' '), (96, '\r'), (98, '/'), (117, '=')];
+        for shift in [0, MOD_SHIFT] {
+            let mut want = [0u32; 256];
+            for (from, plain, shifted) in rows {
+                for (i, c) in (if shift == 0 { plain } else { shifted }).chars().enumerate() {
+                    want[from as usize + i] = c as u32;
+                }
+            }
+            for (code, c) in one {
+                want[code] = c as u32;
+            }
+            for code in 0..256u16 {
+                assert_eq!(resolve(code, shift), want[code as usize], "key {code}, shift {shift}");
+                assert_eq!(resolve(code, shift | MOD_ALT | MOD_SUPER), want[code as usize], "key {code} with Alt and Super");
+            }
+        }
+        assert_eq!([resolve(46, MOD_CTRL), resolve(46, MOD_CTRL | MOD_SHIFT), resolve(79, MOD_CTRL)], [3, 3, '1' as u32]);
+    }
+
+    /// The lock turns small letters and nothing else, and no key that is held.
+    #[test]
+    fn caps_lock_turns_letters_only() {
+        let held: [&[u16]; 7] = [
+            &[], &[KEY_LEFTSHIFT], &[KEY_RIGHTCTRL], &[KEY_LEFTALT], &[KEY_RIGHTMETA],
+            &[KEY_RIGHTSHIFT, KEY_LEFTCTRL], &[KEY_RIGHTSHIFT, KEY_RIGHTALT],
+        ];
+        let mut turned = 0;
+        for keys in held {
+            let (mut plain, mut locked) = (Mods::default(), Mods { caps: true, ..Mods::default() });
+            for &key in keys {
+                assert!(plain.update(key, true) && locked.update(key, true));
+            }
+            assert_eq!(plain.mask(), locked.mask(), "the lock is no modifier of a chord");
+            for code in 0..256 {
+                let (was, is) = (char::from_u32(plain.rune(code)).unwrap(), char::from_u32(locked.rune(code)).unwrap());
+                assert_eq!(plain.rune(code), resolve(code, plain.mask()));
+                let want = if keys.is_empty() { was.to_ascii_uppercase() } else { was };
+                assert_eq!(is, want, "key {code} with {keys:?}");
+                turned += usize::from(is != was);
+            }
+            locked.release();
+            assert_eq!((locked.mask(), locked.caps), (0, true), "the keys are up and the lock stays");
+        }
+        assert_eq!(turned, 26);
+        assert!(!Mods::default().update(KEY_CAPSLOCK, true), "it is not held as a modifier is");
+    }
 
     #[test]
     fn a_press_of_a_key_that_is_down_is_a_repeat() {
