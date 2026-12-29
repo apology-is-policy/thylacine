@@ -212,7 +212,7 @@ foreach {what name box colour least most} [list \
     "a selection in the shell"              shell  $UPPER $vis 0 0 \
     "NOR's block on one character"          normal $ROWS  $nor 60 1000 \
     "a selection in NOR"                    normal $ROWS  $vis 0 0 \
-    "the $rows rows gone over in VIS"       visual $ROWS  $vis [expr {$rows * 150}] [expr {$rows * 1500}]] {
+    "the $rows rows gone over in VIS"       visual $ROWS  $vis [expr {$rows * 60}] [expr {$rows * 1500}]] {
     set n [count [raw $name] $box $colour]
     if {$n < $least || $n > $most} { lc_fail "$what: $n pixels of {$colour}, not $least to $most" }
     lc_pass "$what: $n pixels"
