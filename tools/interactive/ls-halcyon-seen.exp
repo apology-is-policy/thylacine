@@ -131,8 +131,9 @@ lc_within 60 {
 want {halcyond: status bar [^\r\n]*running false panes 2} "the welcome and the shell" 60
 settle 2
 
-# The shell is the right tile of two. Its rows, and those of them above any prompt.
-set ROWS {660 80 1260 760}
+# The shell is the right tile of two. Its rows down to the last, where a search may leave the
+# caret, and those of them above any prompt.
+set ROWS {660 70 1260 772}
 set UPPER {660 80 1260 560}
 set X 900
 set Y 420
