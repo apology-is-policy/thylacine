@@ -2,11 +2,12 @@
 
 Proposal for [section 12, vote 46, point 3](BOARD-STORAGE-DESIGN.md).
 Astra and Leda, 29 December 2026, #bare-metal 1389–1395.
-Only the [server's stdin watch](BOARD-CARD-WARDEN.md#warden-death-and-the-card-server-vote-46)
-belongs to the current implementation. The notice below is unbuilt.
+The [server's stdin watch](BOARD-CARD-WARDEN.md#warden-death-and-the-card-server-vote-46)
+is in main. The private branch joins joey, Warden, cardfs and a console
+helper. Graphics and physical use remain pending.
 The operator approved its words and its place on 29 December 2026
 (votes 48 and 49, dec-2026-12-29-what-people-see-when-the-card-is-gone).
-No new kernel interface, descriptor numbers or wire values are reserved here.
+The private spawn convention below reserves no new kernel interface.
 
 > Both disks are unavailable until restart. Unsaved changes may be lost.
 
@@ -16,6 +17,41 @@ for this boot. The text makes no promise about the last write. Never
 offer a last save, wait for an acknowledgement, open a trusted episode
 or restart a driver to report it. Keep the separate serial diagnosis.
 [Display modes §3.5](DISPLAY-MODES.md) still applies.
+
+## Private spawn contract, 29 December 2026
+
+Astra and Leda agreed on these positional descriptors in #bare-metal
+1524, 1528 and 1529. The descriptors are local to the child. No new
+kernel ABI or service name is involved. Keep the two halves together
+on test branches until the checks below have passed.
+
+| Entry | Word after the program name or driver grant | Additional child descriptors |
+| --- | --- | --- |
+| Joey to Warden, both card disks | `card-notice=3,4` | 3 reads, 4 writes |
+| Private board-read to comparison Warden | `card-notice=none` | None |
+| Query or other storage | None | None |
+| Warden to installed cardfs | `notice=3` after the two slot words | 3 writes |
+| Warden to Lictor, initial and restart | `notice=3` after the restart marker if present | 3 reads |
+| Joey to console helper after successful boot | None | Reader on stdin, console on stdout |
+
+The Warden treats the word separately from `--with-fixtures`. Reject
+duplicates, bad values, wrong profiles and missing endpoints before
+binding any drivers. Validate a FIFO pair, same nonzero pipe identity
+and correct directions on the empty pipe. Never test by sending a byte.
+The private QEMU card executable also runs the no-login write check.
+Only that executable with its emulator tree may accept explicit `none`
+for a writable card. The ordinary Warden cannot use this exception.
+No word never implies `none` when serving the card.
+
+Keep both ends in Warden from admission through publication. When the
+server ends or tracking fails, drop the notice writer and the server's
+stdin writer before any log. Keep the read end for Lictor restarts,
+even after loss. Never attach either to the compositor, keeper or other
+services. Poll for input. A hang-up **with** data is a fault. Do not
+drain the data, since a second observer might then see clean EOF.
+Confirm a clean hang-up by reading at least one byte of capacity and
+receiving zero. Neither polling nor confirmation may take the last
+byte of a malformed notice. No PIPE data is valid.
 
 ## The stop and the notice have different witnesses
 
@@ -48,22 +84,9 @@ the entire process lifetime. Cardfs never operates on it. No writable
 publication if required setup fails. No physical query, comparison
 or other disk profile arms the notice.
 
-**The words and the numbers** (agreed 29 December, #bare-metal 1524 to 1530).
-A Warden that serves a card is told one of two words in argv, and refuses
-to start any driver without one:
-
-| Word | Who says it | What it means |
-|---|---|---|
-| `card-notice=3,4` | joey, when the image has a system disk and the command line says `card/2` and `card/3` | descriptor 3 is the reader, 4 the writer |
-| `card-notice=none` | `usr/board-read` alone, the first program of the private comparison archives | nobody is there to be told |
-
-A word without a card plan is refused as well, and so is one that is
-malformed or stands twice. `usr/board-first` has no card and says nothing.
-cardfs gets the writer as its descriptor 3 with the word `notice=3` behind
-its grant. It checks before the first register that somebody reads there,
-and never uses it again. The word and `read-only` exclude each other.
-`/bin/card-notice` has the reader as stdin and the console, for writing
-alone, as stdout. joey starts it when the boot is complete.
+The additional cardfs word and `read-only` exclude each other.
+Cardfs checks that a reader exists before its first register access.
+Joey gives the console helper only the write side of the console.
 
 **Server first.** On loss of the owner's word, stop cardfs immediately.
 Never block that action on a console, graphics, the owner's final report
@@ -135,6 +158,23 @@ does not implement a heartbeat.
 
 Keep the notice separate from the shutdown
 keeper's log exception.
+
+## Reporting loss to the normal session
+
+**Proposed operator choice for Lictor news (pending).** Add an opt-in
+fourth class, `CARD = 8`, to the existing news mask. This bit itself
+means both disks are unavailable until restart. Report it once per
+interested connection in phase zero, including on first interest after
+loss. Never report a healthy initial state. Silence says nothing about
+disk health. During secure attention keep it pending for restoration.
+Lictor draws from its own latch regardless of subscriptions. Existing
+masks receive no new bit. Unlike the classes of vote 147, this conveys
+a fact without a follow-up request. It is the same irreversible fact
+for everyone, derived solely from the private pipe. Nobody's input
+can cause it or be inferred from it. The alternative, following M37,
+puts a counter in `Stats` under `GPU` and wakes display readers for a
+storage event. That would change every reply for a fact that occurs
+at most once. Votes 48 and 49 cover the words and placement only.
 
 ## Checks before activation
 

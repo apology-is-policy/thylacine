@@ -96,7 +96,7 @@ MUTANTS = [
      'owner::rejected_phandles_show_the_property_and_bytes'),
     ('no-record-writer', '.inherit_fd(writer.as_raw_fd())', '', 'owner::two_pipes_both_orders'),
     ('writer-kept', 'drop(writer);', 'let _hold = writer;', 'owner::two_pipes_both_orders'),
-    ('pool-writable', '&slot.grant, false, &words)', '&slot.grant, false, &words[..2])',
+    ('pool-writable', '&slot.grant, false, &words, None)', '&slot.grant, false, &words[..2], None)',
      'owner::two_pipes_both_orders'),
     ('card-without-watch', 'if m.name == "cardfs" { Stdio::Piped }', 'if false { Stdio::Piped }',
      'owner::rehearsal_owner_gets_only_the_protocol'),
@@ -205,6 +205,16 @@ MUTANTS = [
     ('wrong-board', 's == b"raspberrypi,4-compute-module"', '!s.is_empty()', 'require_both_board_and_chip'),
     ('wrong-chip', 's == b"brcm,bcm2711"', '!s.is_empty()', 'require_both_board_and_chip'),
     ('short-line-cap', '64 * 1024', '4096', 'command_line_bounds_and_whole_words'),
+    ('notice-startup-retain', 'let withdraw = || {\n        if let Some(pair) = notice { pair.withdraw(); }',
+     'let withdraw = || {', 'notice_startup_rollback_precedes_diagnostics'),
+    ('notice-no-identity', 'if pipe_id(4) != Some(id)', 'if false', 'notice_must_match_the_selected_boot'),
+    ('notice-any-reader', 'ends[0].revents == 0', 'true', 'notice_must_match_the_selected_boot'),
+    ('notice-card-reader', 'cmd.arg("notice=3").inherit_fd(4)', 'cmd.arg("notice=3").inherit_fd(3)',
+     'notice_closes_once_before_reporting'),
+    ('notice-display-writer', 'cmd.arg("notice=3").inherit_fd(3)', 'cmd.arg("notice=3").inherit_fd(4)',
+     'notice_readers_survive_the_writer'),
+    ('notice-late-close', 'if let Some(pair) = notice { pair.withdraw(); }\n            *card_child = None;',
+     '*card_child = None;', 'notice_closes_once_before_reporting'),
     ('stale-pid', '*card_child = None;', '/* still watching the retired process */',
      'card_exit_preserves_compositor_supervision'),
     ('abandon-keepers', '*card_child = None;', '*card_child = None; return false;',
@@ -278,7 +288,7 @@ def main(work, mutants):
     functions += ['impl Kept {', *(extract(name, '    ') for name in
                                      ('new', 'begin', 'name', 'exit', 'ended')), '}']
     sources = {'broker.rs': '\n'.join(functions), 'card.rs': (WARDEN / 'card.rs').read_text()}
-    for file in ('board.rs', 'cm4.rs'):
+    for file in ('board.rs', 'cm4.rs', 'notice.rs'):
         sources[file] = (WARDEN / file).read_text()
     (work / 'warden-owner.rs').write_bytes((TOOLS / 'host-tests/warden-owner.rs').read_bytes())
     (work / 'test.rs').write_bytes((TOOLS / 'host-tests/warden-card.rs').read_bytes())
