@@ -26,24 +26,51 @@ fn text(on: &mut [u32], w: usize, k: usize, mut x: usize, y: usize) {
     }
 }
 
+// The trusted screen's strip (usr/lictor/src/render.rs, card_strip): its type centred in whole pixels of the layout.
+fn trusted(w: usize, k: usize) -> Vec<u32> {
+    let mut on = vec![strip::GROUND; w * strip::ROWS as usize * k];
+    let x = (w / k - typography::width(Font::Label, WORDS, 0)) / 2;
+    text(&mut on, w, k, x, strip::ABOVE as usize);
+    on
+}
+
+fn painted(pct: u16, w: usize) -> Vec<u32> {
+    let h = strip::rows(pct) as usize;
+    let mut on = vec![0u32; w * h];
+    strip::paint(pct, w as u32, h as u32, |x, y, c| on[y as usize * w + x as usize] = c);
+    on
+}
+
+/// A screen of `w` by 200 with `strip` from row `at` down, and the strip's own ground nowhere else.
+fn screen(name: &str, w: usize, at: usize, strip: &[u32]) {
+    let mut out = format!("P6\n{w} 200\n255\n").into_bytes();
+    for i in 0..w * 200 {
+        let c = if (at * w..at * w + strip.len()).contains(&i) { strip[i - at * w] } else { (i as u32 % 97) * 0x01_0203 };
+        out.extend([(c >> 16) as u8, (c >> 8) as u8, c as u8]);
+    }
+    std::fs::write(name, out).unwrap();
+}
+
 fn main() {
     let mut bad = 0;
-    for k in [1usize, 2] {
+    for (k, widths) in [(1usize, [800, 1280, 1281]), (2, [1600, 2560, 1603])] {
         let pct = 100 * k as u16;
-        let (w, h) = (strip::picture(pct).w as usize + 200 * k, strip::rows(pct) as usize);
-        let mut ours = vec![0u32; w * h];
-        strip::paint(pct, w as u32, h as u32, |x, y, c| ours[y as usize * w + x as usize] = c);
-        let mut theirs = vec![strip::GROUND; w * h];
-        // The box begins where the picture does, and two pixels of it are the room before the first letter.
-        let left = (w - strip::picture(pct).w as usize) / 2 + 2 * k;
-        assert_eq!(left % k, 0, "the sentence does not begin on a pixel of the layout");
-        text(&mut theirs, w, k, left / k, strip::ABOVE as usize);
-        let far = |a: u32, b: u32| [0, 8, 16, 24].iter().any(|s| ((a >> s) & 255).abs_diff((b >> s) & 255) > 1);
-        let near = ours.iter().zip(&theirs).filter(|(a, b)| a != b && !far(**a, **b)).count();
-        let other = ours.iter().zip(&theirs).filter(|(a, b)| far(**a, **b)).count();
-        let ink = theirs.iter().filter(|c| **c != strip::GROUND).count();
-        println!("at {pct}: {other} of {} pixels differ, {near} by one level, {ink} have ink", w * h);
-        if other != 0 || near > 4 || ink < 1500 * k { bad = 1; }
+        for w in widths {
+            let (ours, theirs) = (painted(pct, w), trusted(w, k));
+            let far = |a: u32, b: u32| [0, 8, 16, 24].iter().any(|s| ((a >> s) & 255).abs_diff((b >> s) & 255) > 1);
+            let near = ours.iter().zip(&theirs).filter(|(a, b)| a != b && !far(**a, **b)).count();
+            let other = ours.iter().zip(&theirs).filter(|(a, b)| far(**a, **b)).count();
+            let ink = theirs.iter().filter(|c| **c != strip::GROUND).count();
+            println!("at {pct}, {w} wide: {other} of {} pixels differ, {near} by one level, {ink} have ink", ours.len());
+            if ours.len() != theirs.len() || other != 0 || near > 4 || ink < 1500 * k { bad = 1; }
+        }
+    }
+    // Pictures of a screen for tools/interactive/gfx_notice.py to read, when a place for them is named.
+    if let Some(dir) = std::env::args().nth(1) {
+        for (pct, w) in [(100u16, 1280), (125, 1281), (150, 1920), (175, 2240), (200, 2560)] {
+            screen(&format!("{dir}/ours-{pct}.ppm"), w, 34, &painted(pct, w));
+        }
+        for k in [1usize, 2] { screen(&format!("{dir}/theirs-{}.ppm", 100 * k), 1280 * k, 48 * k, &trusted(1280 * k, k)); }
     }
     std::process::exit(bad);
 }

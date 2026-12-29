@@ -5231,10 +5231,11 @@ impl Comp {
     pub fn disks_are_gone(&mut self) {
         if !self.disks_gone {
             self.disks_gone = true;
-            say!("tapestryd: both disks are gone: the strip goes up");
             // A full repaint whatever moves: with a rail alone nothing would.
             self.geom_sig = self.geom_sig.wrapping_add(1);
             self.reconcile();
+            // Behind the frame: a console that takes nothing must not hold it.
+            say!("tapestryd: both disks are gone: the strip went up");
         }
     }
 

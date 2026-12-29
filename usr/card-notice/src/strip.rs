@@ -39,11 +39,13 @@ fn over(alpha: u8) -> u32 {
     [0, 8, 16].iter().fold(0xff00_0000, |to, s| to | ((((INK >> s) & 255) * a + ((GROUND >> s) & 255) * (255 - a) + 127) / 255) << s)
 }
 
-/// Every pixel of a strip that is `w` wide and `h` high at `pct`, once each. The sentence stands in the middle; of one that is
-/// too long the start is seen, and what does not fit below is cut.
+/// Every pixel of a strip that is `w` wide and `h` high at `pct`, once each. The sentence stands in the middle, on a whole
+/// pixel of the layout as the trusted screen's does; of one that is too long the start is seen, and what does not fit below
+/// is cut.
 pub fn paint(pct: u16, w: u32, h: u32, mut put: impl FnMut(u32, u32, u32)) {
     let p = picture(pct);
-    let (left, top) = (w.saturating_sub(p.w) / 2, px(ABOVE, pct));
+    let (middle, top) = (w.saturating_sub(p.w) / 2, px(ABOVE, pct));
+    let left = middle - middle % (p.pct as u32 / 100);
     for y in 0..h {
         for x in 0..w {
             let inside = (left..left + p.w).contains(&x) && (top..top + p.h).contains(&y);
