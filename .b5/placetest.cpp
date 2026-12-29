@@ -418,6 +418,91 @@ template<class Place> static unsigned wrongAnswers(bool isLoud)
     return wrong;
 }
 
+// How much a website keeps in memory. A slow count is remembered for ten times as long as it took, for a second at most.
+template<class Manager> static unsigned wrongQuotaAnswers(bool isLoud)
+{
+    unsigned wrong = 0;
+    auto check = [&](bool ok, const char* what) {
+        if (ok)
+            return;
+        ++wrong;
+        if (isLoud)
+            printf("PLACE wrong quota: %s\n", what);
+    };
+    struct Site {
+        uint64_t used;
+        Seconds takes;
+        unsigned counts { 0 };
+    };
+    static constexpr uint64_t quota = 1024 * 1024;
+    auto keep = [](Site& site, uint64_t most) {
+        return Manager::create({ most, 0, { }, { }, true }, [&site] {
+            ++site.counts;
+            if (site.takes)
+                WTF::sleep(site.takes);
+            return site.used;
+        });
+    };
+    {
+        Site site { quota - 10 * (costOfEntry + 1), 60_ms };
+        auto manager = keep(site, quota);
+        check(!manager->mayKeepInMemory(quota), "more than there is room for");
+        unsigned taken = 0;
+        for (unsigned i = 0; i < 12; ++i)
+            taken += manager->mayKeepInMemory(1);
+        check(taken == 10, "ten small ones fit, each with its cost");
+        check(site.counts == 1, "one count serves them all");
+        site.used = 0;
+        manager->memoryDecreased();
+        check(manager->mayKeepInMemory(1) && site.counts == 2, "a count when something has gone");
+    }
+    {
+        Site site { quota / 2, 40_ms };
+        auto manager = keep(site, quota);
+        manager->mayKeepInMemory(quota);
+        for (auto end = MonotonicTime::now() + 2500_ms; site.counts < 2 && MonotonicTime::now() < end; WTF::sleep(5_ms))
+            manager->mayKeepInMemory(1);
+        check(site.counts == 2, "a new count although somebody asks all the time");
+    }
+    {
+        Site site { quota / 2, 300_ms };
+        auto manager = keep(site, quota);
+        manager->mayKeepInMemory(quota);
+        check(manager->hasRecentCount(), "a slow count is remembered");
+        WTF::sleep(1200_ms);
+        check(!manager->hasRecentCount(), "for a second at most");
+    }
+    {
+        Site site { quota - 1000, 60_ms };
+        auto manager = keep(site, quota);
+        check(manager->availableIndexSpace() == 1000 - costOfEntry, "room for a list");
+        check(!manager->mayKeepInMemory(1000), "a list that is too long with its cost");
+        check(manager->mayKeepInMemory(1000 - costOfEntry), "a list that fits");
+        check(!manager->mayKeepInMemory(1) && site.counts == 1, "nothing beside it");
+    }
+    {
+        Site site { 0, 0_s };
+        auto manager = keep(site, 100 * quota);
+        for (unsigned i = 0; i < 200; ++i)
+            manager->mayKeepInMemory(1);
+        check(site.counts >= 3, "a count after some grants");
+    }
+    {
+        unsigned denied = 0, others = 0;
+        {
+            Ref<Manager> manager = Manager::create({ quota, 0, [](auto, uint64_t, uint64_t, uint64_t) { }, { }, false }, [] { return quota; });
+            for (unsigned i = 0; i < 3; ++i) {
+                manager->requestSpace(2 * quota, [&](typename Manager::Decision decision) {
+                    ++(decision == Manager::Decision::Deny ? denied : others);
+                });
+            }
+            check(!denied && !others, "three wait for the user's word");
+        }
+        check(denied == 3 && !others, "each of them has an answer when the site goes");
+    }
+    return wrong;
+}
+
 int main()
 {
     WTF::initializeMainThread();
@@ -435,6 +520,10 @@ int main()
     printf("PLACE %s 0 the rule: %u wrong answers\n", wrong ? "RED" : "ok", wrong);
 #define FAULT(n, what) wrong = wrongAnswers<Place##n::LocalPlace>(false); printf("PLACE %s %d %s: %u wrong answers\n", wrong ? "ok" : "RED", n, what, wrong);
     EACH(FAULT)
+    wrong = wrongQuotaAnswers<Quota0::OriginQuotaManager>(true);
+    printf("PLACE %s quota 0 the rule: %u wrong answers\n", wrong ? "RED" : "ok", wrong);
+#define QUOTA_FAULT(n, what) wrong = wrongQuotaAnswers<Quota##n::OriginQuotaManager>(false); printf("PLACE %s quota %d %s: %u wrong answers\n", wrong ? "ok" : "RED", n, what, wrong);
+    EACH_QUOTA(QUOTA_FAULT)
     return 0;
 }
 #endif

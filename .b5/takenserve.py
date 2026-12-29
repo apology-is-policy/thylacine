@@ -3,16 +3,18 @@
 #   /taken.html, /NAME.html   DIR/taken.html, DIR/plain.html     /none...  an answer without a page     /moved-N  sent on to /none and N letters
 #   /slow...                  the same, after 30 seconds         /moved-N-slow  sent on there
 #   /counted                  how often it was asked for, and whoever has the answer may keep it for ten minutes
+#   /filler                   one letter that may be kept as long
 #   /visit                    how often it was asked for         /once...html  a page the first time, then an answer without one, with "slow" in its name a late one
 #   /moved-N-late             sent on to /late and N letters
 #   /late...html              a page, after 0.6 seconds each time          /late-none  an answer without a page as late
 #   /over/NAME                sent on to /NAME of the other name that this server has          /NAME.js   a worker's script that does nothing but keep what it hears
 #   /waits.js                 a worker that is installed when it is told so, and takes the pages that are there
-#   /forget-cache?clear=...   four of them are answered at once     /v.html?after-worker  when /counter-corp.js has just been fetched
+#   /forget-cache?clear=...   four of them are answered at once     /v.html?after-worker=N  N ms after /counter-corp.js?N (1, 15, 40)
 #   /breaks.js                a classic worker script that does not parse (a same-origin worker whose parse error the maker's own process reports)
 #   everything else is one letter
 import http.server, os, socketserver, sys, threading, time
-visits = 0; counted = 0; batched = 0; pages = 0; asked = set(); four = threading.Barrier(4); script = threading.Event()
+visits = 0; counted = 0; batched = 0; pages = 0; asked = set(); four = threading.Barrier(4); scripts = {str(n): threading.Event() for n in (1, 15, 40)}
+starting = threading.Event(); proceed = threading.Event(); reads = threading.Event()
 class Answer(http.server.BaseHTTPRequestHandler):
     def do_POST(self): self.send_response(204); self.end_headers()
     def do_GET(self):
@@ -29,8 +31,9 @@ class Answer(http.server.BaseHTTPRequestHandler):
         if self.path.startswith('/forget-cache?clear='):
             try: four.wait(10)
             except threading.BrokenBarrierError: pass
-        # The next page comes when the worker's script has been there for a moment: its host is on the way then, and nobody waits for it any more.
-        if self.path == '/v.html?after-worker': script.wait(10); time.sleep(.03)
+        # The next page comes N milliseconds after the worker's script: its host is on the way then, and nobody waits for it any more.
+        moment = self.path.partition('?')[2].removeprefix('after-worker=')
+        if path == '/v.html' and moment in scripts: scripts[moment].wait(10); time.sleep(int(moment) / 1000)
         body = open(os.path.join(sys.argv[1], path[1:] if path in ('/taken.html', '/stores.html', '/writes.html', '/fills.html', '/room.html', '/fills-cache.html') else 'plain.html'), 'rb').read() if path.endswith('.html') else b'x'
         if path == '/sandbox.html': body = b'<!doctype html><title>sandbox</title>'
         if path == '/counted-page.html':
@@ -52,6 +55,20 @@ onmessage = event => event.waitUntil((async () => {
     const r = await registration.update();
     event.source.postMessage(r.installing ? 'updating' : 'unchanged');
 })());"""
+        elif path == '/start-worker.js':
+            body = b"importScripts('/startup-step.js');" if self.path.endswith('?start') else b""
+            body += b"oninstall = event => event.waitUntil(skipWaiting()); onactivate = event => event.waitUntil(clients.claim());"
+        elif path == '/startup-step.js':
+            starting.set()
+            body = b"// startup complete" if proceed.wait(12) else b"throw Error('startup timed out')"
+        elif path == '/startup-observed':
+            body = b'starting' if starting.wait(8) else b'no startup'
+        elif path == '/start-reads':
+            reads.set()
+        elif path == '/wait-for-reads':
+            body = b'reading' if reads.wait(8) else b'no reads'
+        elif path == '/startup-go':
+            proceed.set()
         elif path == '/first.js': body = b"onactivate = event => event.waitUntil(clients.claim());"
         elif path in ('/counter.js', '/counter-corp.js'):
             body = b"let count = 0; onconnect = event => event.ports[0].postMessage(++count)"
@@ -93,9 +110,9 @@ onmessage = event => event.waitUntil((async () => {
         if path == '/sandbox.html': self.send_header('Content-Security-Policy', 'sandbox allow-scripts')
         if path == '/counter-corp.js': self.send_header('Cross-Origin-Embedder-Policy', 'require-corp')
         if path == '/forget-cache': self.send_header('Clear-Site-Data', '"cache"')
-        self.send_header('Content-Type', 'text/html' if path.endswith('.html') else 'text/javascript' if path.endswith('.js') else 'text/plain'); self.send_header('Cache-Control', 'max-age=600' if path in ('/counted', '/batch-counted', '/counted-page.html') else 'no-store'); self.send_header('Access-Control-Allow-Origin', '*'); self.end_headers()
+        self.send_header('Content-Type', 'text/html' if path.endswith('.html') else 'text/javascript' if path.endswith('.js') else 'text/plain'); self.send_header('Cache-Control', 'max-age=600' if path in ('/counted', '/batch-counted', '/filler', '/counted-page.html') else 'no-store'); self.send_header('Access-Control-Allow-Origin', '*'); self.end_headers()
         if not isEmpty: self.wfile.write(body)
-        if path == '/counter-corp.js': self.wfile.flush(); script.set()
+        if path == '/counter-corp.js' and moment in scripts: self.wfile.flush(); scripts[moment].set()
     def log_message(self, form, *words): print(self.path[:80], file=sys.stderr, flush=True)
 class Server(socketserver.ThreadingTCPServer): allow_reuse_address = daemon_threads = True
 with Server(('127.0.0.1', 0), Answer) as server:

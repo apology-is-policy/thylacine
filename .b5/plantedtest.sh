@@ -11,7 +11,7 @@ bash "$here/takentest.sh" "$b" none > none.out 2>&1; grep -q '^TAKEN END 0 red$'
 [ -z "$walk" ] || { bash "$here/walktest.sh" "$walk" walk-none > walk-none.out 2>&1; grep -q '^WALK END 0 red$' walk-none.out; say $? "0 with no wall taken back: $(tail -n 1 walk-none.out)" walk-none.out; }
 python3 "$here/plant.py" --list > list; python3 "$here/plant.py" --reads > reads; [ -s list ] && [ -s reads ] || { red=1; echo "PLANTED RED plant.py: no list"; exit 1; }
 # readings NAME FILE: what the runs of that name read that turned red and were right with no wall taken back.
-readings() { awk -v n="$1" 'FNR == NR { if ($1 == "WALK" && $2 == "ok") right[$3 $4] = 1; next } /^WALK / { on = $2 == "RED" && $3 == n "," && ($3 $4) in right; next } on && sub(/^        is     /, "") { print; next } on && sub(/^      a process was told /, "told ") { print; next } on && /^      the browser dumped core$/ { sub(/^ */, ""); print }' walk-none.out "$2"; }
+readings() { awk -v n="$1" 'FNR == NR { if ($1 == "WALK" && $2 == "ok") right[$3 $4] = 1; next } /^WALK / { on = $2 == "RED" && $3 == n "," && ($3 $4) in right; next } on && sub(/^        is     /, "") { print; next } on && sub(/^      a process was told /, "told ") { print; next } on && /^      (the browser dumped core$|[0-9]+ separate bodies remain )/ { sub(/^ */, ""); print }' walk-none.out "$2"; }
 one() {
     read -r n deed what <<< "$1"; export WEBKIT_PLANTED=$n; [[ $deed != litter:* ]] || return 0
     case $deed in walk:*|still:*) [ -z "$walk" ] || bash "$here/walktest.sh" "$walk" "$n-${deed#*:}" "${deed#*:}";; *) bash "$here/takentest.sh" "$b" "$n-$deed" near "$deed";; esac > "$n-${deed#*:}.out" 2>&1
