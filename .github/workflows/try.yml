@@ -1,0 +1,25 @@
+# THROWAWAY: not to land. The first start of the unit with the files that go on its card, on a QEMU with the board's random number generator.
+name: leda-kernel
+on:
+  push:
+    branches: ['try/leda-**']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  start:
+    name: start1-${{ matrix.w }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy: {fail-fast: false, matrix: {w: [all, none]}}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: kernel, path: '${{ runner.temp }}/k', run-id: 52525420222, github-token: '${{ github.token }}'}
+      - uses: actions/download-artifact@v4
+        with: {name: q112, path: '${{ runner.temp }}', run-id: 52213717796, github-token: '${{ github.token }}'}
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq device-tree-compiler libpixman-1-0 libfdt1 libglib2.0-0t64 > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+          tar xzf "$RUNNER_TEMP/q112.tgz" -C "$RUNNER_TEMP"; export THYLACINE_QEMU="$RUNNER_TEMP/q112/bin/qemu-system-aarch64"; $THYLACINE_QEMU --version | head -n 1 | sed 's/^/SUMMARY /'
+          sha256sum "$RUNNER_TEMP/k/thylacine.bin" .try/query.cpio | sed 's/^/SUMMARY /'
+          rc=0; w=${{ matrix.w }}; [ $w = none ] || w=; python3 .try/ask4.py . .try/query.cpio out "$RUNNER_TEMP/k/thylacine.bin" $w > said 2>&1 || rc=$?; sed 's/^/SUMMARY /' said; echo "::group::serial"; cat -v out/serial; echo "::endgroup::"; cat out/qemu; exit $rc
