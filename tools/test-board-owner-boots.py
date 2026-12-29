@@ -9,7 +9,9 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("boots", ROOT / "tools/board-owner-boots.py")
 t = importlib.util.module_from_spec(spec); spec.loader.exec_module(t)
 
-SHELL = b"\r\nThylacine textual shell\r\n\x1b[1m$ \x1b[0m"
+# The prompt as an elevated ut draws it on the emulated Pi, byte for byte (2026-12-29).
+PROMPT = "\x1b[s\x1b[9999;9999H\x1b[6n\x1b[u\r\x1b[K\x1b[38;2;154;143;138m/home/michael\x1b[0m \x1b[38;2;200;168;130m\u2016[axe]#\x1b[0m \x1b[22C".encode()
+SHELL = b"\r\nThylacine textual shell\r\n" + PROMPT
 WORDS = b"\r\n" + t.WORDS + b"\r\n"
 GONE = b"warden: lost cardfs pid=12 code=Some(73) signal=None. Both disks unavailable until restart\r\n"
 SLOT = b"board-owner: the slot is not what it was, so the card's server has to end\r\n"
@@ -127,8 +129,8 @@ class Machine:
             elif c == b"\r": self.say(SHELL)
             elif c.startswith(b"imperium "): self.right = {b"dac": b"DAC_OVERRIDE", b"power": b"POWER", b"kill": b"KILL"}[c[9:-1]]; self.say(b"asked as pid 44\r\n")
             elif c.startswith(b"ut "):
-                self.say(c + b"\n"); self.start(self.write(self.rec["case"] != "late"))
-                if not c.endswith(b"&\r"): self.start(self.lose(self.f.get("after", 50)))
+                back = c.endswith(b"&\r"); self.say(c + b"\n" + (b"[1] 238\r\n" + PROMPT if back else b"")); self.start(self.write(self.rec["case"] != "late"))
+                if not back: self.start(self.lose(self.f.get("after", 50)))
             elif c.startswith(b"echo kill > /proc/7/ctl"): self.say(c + b"\n"); self.start(self.lose(0))
             elif c == b"fshalt\r":
                 self.stop = True
@@ -138,7 +140,7 @@ class Machine:
                 self.shut = not self.f.get("stays on"); return
             else:
                 *work, mark = c[:-1].split(b"; echo done-"); told, status = self.shell(b"; echo done-".join(work))
-                self.say(b"\x1b[2K" + c + b"\n" + told + b"\x1b[0mdone-" + mark.split()[0] + b" %d\r\n$ " % status)
+                self.say(b"\x1b[2K" + c + b"\n" + told + b"\x1b[0mdone-" + mark.split()[0] + b" %d\r\n" % status + PROMPT)
 
 
 OLD = {"case": "high", "dir": "/home/michael/own-high-1", "second": t.CUT + "/early", "before": 0, "need": 20, "last": 30, "needbig": 2, "lastbig": 3, "ready": 20.0, "shell": 60.0, "writes": 90.0}

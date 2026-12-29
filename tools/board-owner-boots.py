@@ -167,12 +167,13 @@ def begin(c, rec, says, second):
 
 
 def said(c, start, until):
-    """What the writer said before `until`, and when: ([(t, k, i)], [(t, k)])."""
+    """What the writer said before `until`, and when: ([(t, k, i)], [(t, k)]). From the background its line may stand right behind a prompt, whose last code moves the cursor."""
     w, b = [], []
     for t, at, text in c.lines:
         if at < start or t > until: continue
-        if m := re.search(rb"(?:^|\r|m)w (\d+) (\d+)\r*$", text): w.append((t, int(m[1]), int(m[2])))
-        elif m := re.search(rb"(?:^|\r|m)b (\d+)\r*$", text): b.append((t, int(m[1])))
+        text = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]|\r", b"\n", text).rstrip(b"\n").split(b"\n")[-1]
+        if m := re.fullmatch(rb"w (\d+) (\d+)", text): w.append((t, int(m[1]), int(m[2])))
+        elif m := re.fullmatch(rb"b (\d+)", text): b.append((t, int(m[1])))
     return w, b
 
 
