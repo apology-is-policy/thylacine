@@ -688,7 +688,9 @@ cannot steer a check, and a fault on the way out may leave a part-written record
 reads through a dump seal. Section 13 says only "the /proc gates". What a session holds
 is another user's business once sessions have accounts, so the stricter of the two
 postures was chosen, and it can be relaxed without breaking anything. It renders the same
-fill the call returns. `/ctl/memory` gains `ledger:` and `unpaired:`.
+fill the call returns. `/ctl/memory` gains `ledger:` and `unpaired:`. Pages of the pool that are set
+aside because a device may still write there (BOARD-MEMORY-DESIGN.md) are on no account; `ledger:` counts them
+all the same, since the pool does and nobody gets them again.
 
 **A wrong order is visible.** The ledger refunds the block's own order and the pool the
 caller's, on purpose: if both took the caller's, a block freed at the wrong order would

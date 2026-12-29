@@ -323,6 +323,15 @@ void test_account_ledger_reconciles_with_the_pool(void) {
     TEST_ASSERT(settled, "and they held still");
 }
 
+// The suite's last: what all the others have charged, freed and set aside is in both.
+void test_account_the_ledger_is_the_pool_at_the_end(void) {
+    u64 ledger = 0;
+    u32 pool = 0;
+    const bool settled = ledger_settled(&ledger, &pool);
+    TEST_EXPECT_EQ(ledger, (u64)pool, "a test has left the ledger and the pool apart");
+    TEST_ASSERT(settled, "and they held still");
+}
+
 // Counters agreeing with each other prove less than counters agreeing with the blocks.
 // Section 10's reconciliation: every sponsored block, rounded, is ALLOC and nothing else is;
 // every PG_USER block and every thread's pool pages are the pool and nothing else is.

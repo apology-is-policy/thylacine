@@ -9,7 +9,7 @@ guarded-by: [inv-i32]
 validated-by: [gate-smp, spec-capacity, gate-magazines-tsan]
 locks: [lock-buddy-zone, lock-magazine-set]
 created: 2026-08-01
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 
 ## Shared-memory accounting review
@@ -51,6 +51,8 @@ table lists it as a trigger surface in its own right.
   they stay taken. They are not zeroed and never come back.
   A block of the user pool stays in the pool's count: the pool has no other
   pages to put in their place (`devmem.its_pages_go_to_nobody_again`).
+  `capacity_pool_aside` counts these blocks, for the accounts have them no
+  longer and are still held against the pool ([[sub-kernel-accounts]]).
 - `alloc_pages_reclaiming(order, flags)` is the same for a caller that may have
   others' idle memory taken for it: when there is no such block the reclaim steps
   run, 512 pages asked at a time and 16 times at most, until there is one or they

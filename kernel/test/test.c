@@ -5635,6 +5635,7 @@ struct test_case g_tests[] = {
     { "stalk.path_calls_need_no_handle", test_stalk_path_calls_need_no_handle, false, NULL },
     { "stalk.path_calls_at_a_memory_limit", test_stalk_path_calls_at_a_memory_limit, false, NULL },
     { "stalk.path_too_long", test_stalk_path_too_long, false, NULL },
+    { "account.the_ledger_is_the_pool_at_the_end", test_account_the_ledger_is_the_pool_at_the_end, false, NULL },
     { NULL, NULL, false, NULL },          // sentinel
 };
 
