@@ -1971,6 +1971,9 @@ pub struct Comp {
     interaction_seat: Option<u64>,
     interactions: [Option<interaction::Binding>; pane::MAX_PANES],
     owners: [Option<interaction::Owner>; pane::MAX_PANES],
+    /// The program that has the focus and has been given a key press or a click since it
+    /// got it; 0 for none.
+    touched: u64,
     ordered: [Option<interaction::Feed>; MAX_CONNS],
     next_ordered: u64,
     screen: Option<Screen>,
@@ -2938,6 +2941,7 @@ impl Comp {
             interaction_seat: None,
             interactions: core::array::from_fn(|_| None),
             owners: core::array::from_fn(|_| None),
+            touched: 0,
             ordered: core::array::from_fn(|_| None),
             next_ordered: 1,
             screen: None,
@@ -10752,6 +10756,10 @@ impl Comp {
     }
 
     fn push_key(&mut self, n: usize, code: u16, value: u32, rune: u32, mods: u16) {
+        // A press, not a release or a repeat.
+        if value == 1 {
+            self.interaction_touched(n);
+        }
         let ev = Tevent {
             kind: TEV_KEY,
             code,
@@ -11262,6 +11270,9 @@ impl Comp {
     }
 
     fn push_btn(&mut self, n: usize, code: u16, pressed: bool, mods: u16) {
+        if pressed {
+            self.interaction_touched(n);
+        }
         let ev = Tevent {
             kind: TEV_PTR_BTN,
             code,

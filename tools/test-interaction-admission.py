@@ -42,6 +42,14 @@ server = (ROOT/'usr/tapestryd/src/server.rs').read_text()
 after = server[server.index('    fn reconcile(&mut self) {\n'):].split('\n')[1]
 assert after.strip() == 'self.interaction_sweep();', 'the focus is not followed where the layout changes'
 body = server[server.index('    fn reconcile(&mut self) {\n'):]; body = body[:body.index('\n    }\n')]
+# A press counts where it is handed to a surface, and nothing else does.
+for head, press in (('    fn push_key(', 'if value == 1 {'), ('    fn push_btn(', 'if pressed {')):
+    given = server[server.index(head):]; given = given[:given.index('\n    }\n')]
+    assert press+'\n            self.interaction_touched(n);' in given, head+': the press is not counted'
+assert server.count('self.interaction_touched(') == 2, 'something else counts as a press'
+main = (ROOT/'usr/tapestryd/src/main.rs').read_text()
+seat = main[main.index('    fn seat_read('):]; seat = seat[:seat.index('\n    }\n')]
+assert seat.count('self.comp.interaction_on_seat(seat.0);') == 2, 'a key can come before its seat is known'
 assert 'self.refocus(' in body and 'self.layout.focus(' not in body, 'reconcile moves the focus and tells nobody'
 a = server.index('    pub fn next_conn_id(')
 b = server.index('\n    }',a)+6
@@ -63,14 +71,20 @@ for name,old,new,selected in [
  ('host','if s.binder_pid != r.binder_pid {','if false {','only_declared_exact_surface_and_real_host'),
  ('focus','if self.layout.focused_surface() != Some(surface) {','if false {','background_and_wrong_context_never_reach_kernel_check'),
  ('failed-ack','b.context = None;\n            b.id.acknowledge','b.id.acknowledge','failed_replacement_revokes_old_context'),
- ('seat','if self.interaction_seat != Some(seat) {','if false {','seat_generation_change_between_loop_and_request_revokes_context'),
+ ('seat','if self.interaction_seat != Some(generation) {','if false {','seat_generation_change_between_loop_and_request_revokes_context'),
  ('surface','!= Some((b.surface, b.generation))','!= Some((b.surface, self.surface.gen))','surface_reuse_retires_watch_and_binding'),
  ('context','c.subject == r.subject && c.epoch < r.epoch','c.subject == r.subject','publish_generation_and_context_replay_refused'),
  ('owner-session','if conn == 0 || !self.session_declared(conn) {\n            return Err','if false {\n            return Err','an_owner_binds_only_with_a_tile_it_made_itself'),
  ('owner-tile','if !self.owner_has_tile(conn, r.subject) {','if false {','an_owner_binds_only_with_a_tile_it_made_itself'),
  ('owner-terminal',' && s.owner_conn != conn','','an_owner_binds_only_with_a_tile_it_made_itself'),
- ('owner-focus','if same != r || !focused {','if same != r {','an_owner_is_admitted_on_any_of_its_tiles_and_on_no_other'),
- ('owner-scope','if same != r || !focused {','if !focused {','an_owner_is_admitted_on_any_of_its_tiles_and_on_no_other'),
+ ('owner-scope','if same != r || ','if ','an_owner_is_admitted_on_any_of_its_tiles_and_on_no_other'),
+ ('owner-focus','|| !focused || ','|| ','a_press_in_a_terminal_of_the_session_is_no_owner_s'),
+ ('owner-untouched',' || self.touched != r.subject','','an_owner_is_admitted_only_after_a_press_since_it_got_the_focus'),
+ ('owner-touched-by-any','if focused != 0 && made_by(n) == focused {','if focused != 0 {','an_owner_is_admitted_only_after_a_press_since_it_got_the_focus'),
+ ('owner-touched-in-one-tile','if focused != 0 && made_by(n) == focused {','if self.layout.focused_surface() == Some(n) {','an_owner_is_admitted_only_after_a_press_since_it_got_the_focus'),
+ ('owner-touched-for-good','.map(|s| s.owner_peer) != Some(self.touched) {','.map(|s| s.owner_peer).is_none() && false {','an_owner_is_admitted_only_after_a_press_since_it_got_the_focus'),
+ ('owner-seat-each-time','if self.interaction_seat != Some(generation) {','if true {','a_press_does_not_outlive_the_seat'),
+ ('owner-touched-over-the-seat','self.touched = 0;\n        for b in','for b in','a_press_does_not_outlive_the_seat'),
  ('owner-generation','o.bound.controller >= r.controller','o.bound.controller > r.controller','a_later_registration_replaces_an_owner_s_and_an_earlier_one_is_refused'),
  ('owner-second','held(o) && o.bound.subject == r.subject','false','a_later_registration_replaces_an_owner_s_and_an_earlier_one_is_refused'),
  ('owner-forever','|| !self.owner_has_tile(o.conn, o.bound.subject)','','an_owner_ends_with_its_last_tile_and_with_its_session'),

@@ -264,7 +264,15 @@ process: the declared connection, the request and whether the program has the fo
 It is accepted while a surface with the subject's `owner_peer`, not made by the
 session's own connection, stands in the layout; a later one of the same process
 replaces it, and no controller generation is taken twice. An owner's Check wants
-the stored scope and one of the program's surfaces focused. `interaction_sweep` retires
+the stored scope, one of the program's surfaces focused, and a real press since the
+program got the focus. `Comp.touched` holds the stripes of the program that has both:
+`push_key` and `push_btn` set it for a press (no release, repeat, wheel or chord) in a
+surface of the program with the focus, `interaction_focus` clears it when another
+program's surface has the focus or none, and a trusted screen clears it. It is one
+field and the program's, not the registration's, since a program may first connect for
+the key it was just given. The loop names the seat (`interaction_on_seat`) before it
+hands out what a drain brought; were the seat learnt at the next request, that request
+would clear a press that came before it. `interaction_sweep` retires
 an owner without a tile, and tells terminals and owners of a focus they have lost, an
 owner only when it leaves the last of its tiles. It is the FIRST thing `reconcile` does,
 before a pass can end early for want of a screen, and it runs before every request is

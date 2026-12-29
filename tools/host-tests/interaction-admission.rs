@@ -213,6 +213,7 @@ struct Comp {
     interaction_seat: Option<u64>,
     interactions: [Option<interaction::Binding>; 2],
     owners: [Option<interaction::Owner>; 2],
+    touched: u64,
     ordered: [Option<interaction::Feed>; 2],
     next_ordered: u64,
 }
@@ -272,6 +273,7 @@ fn setup() -> (Comp, Request) {
             interaction_seat: None,
             interactions: [None, None],
             owners: [None, None],
+            touched: 0,
             ordered: [None,None],
             next_ordered: 1,
         },
@@ -502,7 +504,7 @@ fn reusable_fid_exact_replay_and_decode_gate() {
 }
 
 /// Process 40 has tiles 1 and 2, process 50 tile 3, and surface 4 of process 60 has
-/// none. The focus is on tile 1.
+/// none. The focus is on tile 1, and a key was pressed there.
 fn owners() -> (Comp, Request) {
     let (mut c, _) = setup();
     c.others = [40, 40, 50, 60]
@@ -510,6 +512,8 @@ fn owners() -> (Comp, Request) {
         .to_vec();
     c.layout.tiles = vec![1, 2, 3];
     c.layout.focused = Some(1);
+    c.interaction_on_seat(c.gpu.seat);
+    c.interaction_touched(1);
     (c, by_owner(1, 40))
 }
 fn by_owner(controller: u64, subject: u64) -> Request {
@@ -530,6 +534,11 @@ fn focus(c: &mut Comp, n: Option<usize>) {
     c.layout.focused = n;
     c.layout.epoch += 1;
     c.interaction_sweep();
+}
+/// The focus goes there, and somebody presses a key.
+fn used(c: &mut Comp, n: usize) {
+    focus(c, Some(n));
+    c.interaction_touched(n);
 }
 /// By a loss whose epoch no record can hold.
 fn poison(c: &mut Comp) {
@@ -561,9 +570,12 @@ fn an_owner_is_admitted_on_any_of_its_tiles_and_on_no_other() {
     for (at, first, second) in [(Some(1), true, false), (Some(2), true, false), (Some(3), false, true),
         (Some(0), false, false), (Some(4), false, false), (None, false, false)] {
         focus(&mut c, at);
+        if let Some(n) = at {
+            c.interaction_touched(n);
+        }
         assert_eq!((check(&mut c, r), check(&mut c, by_owner(2, 50))), (first, second), "{at:?}");
     }
-    focus(&mut c, Some(1));
+    used(&mut c, 1);
     for wrong in [
         Request { subject: 50, ..r },
         Request { context: 7, ..r },
@@ -634,6 +646,7 @@ fn a_focus_that_the_layout_moves_itself_and_gives_back_is_told() {
     c.refocus(1);
     c.interaction_sweep();
     assert_eq!(heard(&mut c), Some(Body::FocusLost { leaf: 0, binding: r.binding, epoch }));
+    c.interaction_touched(1);
     assert_eq!(check(&mut c, r), true, "it has the focus again");
 }
 #[test]
@@ -678,23 +691,96 @@ fn an_owner_does_not_outlive_the_seat_or_its_stream() {
     c.ordered_pop(3).unwrap();
     c.interaction_request(3, r).unwrap();
     c.gpu.seat += 1;
-    assert!(!check(&mut c, r));
+    c.interaction_on_seat(c.gpu.seat);
+    c.interaction_touched(1);
+    assert_eq!(check(&mut c, r), false, "the seat it was made on is over");
     assert_eq!(heard(&mut c), Some(Body::Reset));
     c.interaction_request(3, by_owner(2, 40)).unwrap();
     for _ in 0..1000 {
         focus(&mut c, None);
-        focus(&mut c, Some(1));
+        used(&mut c, 1);
     }
     assert_eq!(check(&mut c, by_owner(2, 40)), true, "no program can fill the journal");
     poison(&mut c);
     assert_eq!(c.ordered_pop(3), Err(E_IO), "a journal that failed");
-    assert!(!check(&mut c, by_owner(2, 40)));
+    c.interaction_touched(1);
+    assert_eq!(check(&mut c, by_owner(2, 40)), false, "its stream failed");
     c.ordered_remove(3);
     c.ordered_install(3).unwrap();
     let last = by_owner(3, 40);
     c.interaction_request(3, last).unwrap();
+    c.interaction_touched(1);
+    assert_eq!(check(&mut c, last), true, "control");
     c.ordered_remove(3);
-    assert!(!check(&mut c, last));
+    assert_eq!(check(&mut c, last), false, "its stream is gone");
+}
+
+#[test]
+fn an_owner_is_admitted_only_after_a_press_since_it_got_the_focus() {
+    let (mut c, r) = owners();
+    c.interaction_request(3, r).unwrap();
+    c.interaction_request(3, by_owner(2, 50)).unwrap();
+    assert_eq!(check(&mut c, r), true, "pressed before it was registered");
+    focus(&mut c, Some(2));
+    assert_eq!(check(&mut c, r), true, "in another tile of its own");
+    for away in [Some(3), Some(0), None] {
+        focus(&mut c, away);
+        focus(&mut c, Some(1));
+        assert_eq!(check(&mut c, r), false, "away on {away:?} and back");
+        c.interaction_touched(1);
+        assert_eq!(check(&mut c, r), true, "a press after {away:?}");
+    }
+    // Pressed on tiles of others while this one has the focus, and on none.
+    focus(&mut c, None);
+    for at in [0, 1, 3, 4] {
+        c.interaction_touched(at);
+    }
+    focus(&mut c, Some(1));
+    assert_eq!(check(&mut c, r), false, "pressed while nothing had the focus");
+    for at in [0, 3, 4, 9] {
+        c.interaction_touched(at);
+        assert_eq!(check(&mut c, r), false, "a press in {at}");
+    }
+    c.interaction_touched(2);
+    assert_eq!(check(&mut c, r), true, "in a tile of its own that has not the focus");
+    // What one program was given is not another's.
+    focus(&mut c, Some(3));
+    assert_eq!(check(&mut c, by_owner(2, 50)), false, "the press was the other program's");
+    used(&mut c, 3);
+    assert_eq!((check(&mut c, by_owner(2, 50)), check(&mut c, r)), (true, false));
+}
+/// The session's own tiles are its terminals', whoever registers.
+#[test]
+fn a_press_in_a_terminal_of_the_session_is_no_owner_s() {
+    let (mut c, _) = owners();
+    c.others[0].as_mut().unwrap().owner_peer = 77;
+    let r = by_owner(1, 77);
+    c.interaction_request(3, r).unwrap();
+    used(&mut c, 1);
+    assert_eq!(check(&mut c, r), true, "control: in the tile it made beside them");
+    used(&mut c, 0);
+    assert_eq!(check(&mut c, r), false);
+}
+#[test]
+fn a_press_does_not_outlive_the_seat() {
+    let (mut c, r) = owners();
+    c.interaction_request(3, r).unwrap();
+    assert_eq!(check(&mut c, r), true);
+    c.gpu.seat += 1;
+    assert_eq!(check(&mut c, r), false, "the registration went with the seat");
+    let next = by_owner(2, 40);
+    c.interaction_request(3, next).unwrap();
+    assert_eq!(check(&mut c, next), false, "and the press with it");
+    c.interaction_touched(1);
+    assert_eq!(check(&mut c, next), true);
+    // The seat is back, and a key comes before the session's first request.
+    c.gpu.seat += 1;
+    c.interaction_on_seat(c.gpu.seat);
+    c.interaction_touched(1);
+    c.interaction_on_seat(c.gpu.seat);
+    let last = by_owner(3, 40);
+    c.interaction_request(3, last).unwrap();
+    assert_eq!(check(&mut c, last), true, "a key of this seat");
 }
 
 #[test]

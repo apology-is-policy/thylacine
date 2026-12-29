@@ -67,6 +67,7 @@ impl Comp {
                 .flatten()
                 .any(|b| b.context.is_some());
         self.owners.fill_with(|| None);
+        self.touched = 0;
         for b in self.interactions.iter_mut().flatten() {
             b.context = None;
         }
@@ -74,6 +75,15 @@ impl Comp {
             for f in self.ordered.iter_mut().flatten() {
                 let _ = f.journal.push(Body::Reset);
             }
+        }
+    }
+    /// The normal seat is of this generation, and nothing of an earlier one stands. Asked
+    /// before a request is decided and before keys are handed out, so that a key that comes
+    /// before the first request of a seat is not taken for one of the seat before.
+    pub fn interaction_on_seat(&mut self, generation: u64) {
+        if self.interaction_seat != Some(generation) {
+            self.interaction_suspend();
+            self.interaction_seat = Some(generation);
         }
     }
     /// Called where the layout changes, before anything is drawn, and before a request is
@@ -115,6 +125,15 @@ impl Comp {
             .focused_surface()
             .is_some_and(|n| self.owns(conn, stripes, n))
     }
+    /// Surface `n` is handed a real key press or click. It speaks for the program that has
+    /// the focus, in any of its surfaces; whether it is registered yet does not matter.
+    pub(super) fn interaction_touched(&mut self, n: usize) {
+        let made_by = |n: usize| self.surf(n).map_or(0, |s| s.owner_peer);
+        let focused = self.layout.focused_surface().map_or(0, made_by);
+        if focused != 0 && made_by(n) == focused {
+            self.touched = focused;
+        }
+    }
     fn owner_retire(&mut self, i: usize) {
         if let Some(o) = self.owners[i].take() {
             let (leaf, binding) = (0, o.bound.binding);
@@ -125,6 +144,9 @@ impl Comp {
     /// another of its own is no loss: the program keeps the keyboard.
     fn interaction_focus(&mut self) {
         let (at, epoch) = (self.layout.focused_surface(), self.layout.epoch);
+        if at.and_then(|n| self.surf(n)).map(|s| s.owner_peer) != Some(self.touched) {
+            self.touched = 0;
+        }
         for i in 0..self.interactions.len() {
             let Some(b) = self.interactions[i].as_mut() else {
                 continue;
@@ -209,7 +231,7 @@ impl Comp {
                 request: r.request,
                 ..o.bound
             };
-            if same != r || !focused {
+            if same != r || !focused || self.touched != r.subject {
                 return Err(p9::E_PERM);
             }
         }
@@ -273,10 +295,7 @@ impl Comp {
         let (seat, phase) = self.gpu.seat_state().map_err(|_| p9::E_PERM)?;
         // The seat can change after the loop's initial sample. Never accept
         // a previous episode's context under a fresh generation.
-        if self.interaction_seat != Some(seat) {
-            self.interaction_suspend();
-            self.interaction_seat = Some(seat);
-        }
+        self.interaction_on_seat(seat);
         if phase != 0 || self.layout.epoch == u64::MAX {
             self.interaction_suspend();
             return Err(p9::E_PERM);
