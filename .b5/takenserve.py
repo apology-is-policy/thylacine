@@ -32,6 +32,20 @@ class Answer(http.server.BaseHTTPRequestHandler):
             body = b'<!doctype html><title>page %d</title>' % pages
         if path == '/breaks.js': body = b'@ will not parse @'
         elif path == '/waits.js': body = b"let go; const told = new Promise(done => { go = done; }); oninstall = event => event.waitUntil(told); onmessage = () => go(); onactivate = event => event.waitUntil(clients.claim());"
+        elif path == '/start-update':
+            asked.add(self.path)
+        elif path == '/updates.js':
+            if '/start-update?' + self.path.partition('?')[2] in asked:
+                body = b"""oninstall = event => event.waitUntil(new Promise(done => setTimeout(done, 17000)));
+onactivate = event => event.waitUntil(clients.claim());
+onfetch = event => { if (new URL(event.request.url).pathname === '/which-update') event.respondWith(new Response('second active')); };"""
+            else:
+                body = b"""onactivate = event => event.waitUntil(clients.claim());
+onmessage = event => event.waitUntil((async () => {
+    await fetch('/start-update' + location.search);
+    const r = await registration.update();
+    event.source.postMessage(r.installing ? 'updating' : 'unchanged');
+})());"""
         elif path == '/first.js': body = b"onactivate = event => event.waitUntil(clients.claim());"
         elif path in ('/counter.js', '/counter-corp.js'):
             body = b"let count = 0; onconnect = event => event.ports[0].postMessage(++count)"
@@ -60,6 +74,8 @@ class Answer(http.server.BaseHTTPRequestHandler):
     })());
 };"""
         elif path.endswith('.js'): body = b"onmessage = event => event.waitUntil(caches.open('heard').then(cache => cache.put('/heard', new Response(event.data))));"
+        if self.path == '/waits.js?continue':
+            body += b"oninstall = event => event.waitUntil(told.then(() => skipWaiting()));"
         if self.path == '/waits.js?second':
             body += b"onactivate = event => event.waitUntil(Promise.all([clients.claim(), caches.open('activation').then(c => c.put('/active-check', new Response('second active')))]));"
             body += b"onfetch = event => { if (new URL(event.request.url).pathname === '/active-check') event.respondWith(caches.match('/active-check')); };"
@@ -67,7 +83,7 @@ class Answer(http.server.BaseHTTPRequestHandler):
         if path == '/counted': counted += 1; body = b'%d' % counted
         if path == '/batch-counted': batched += 1; body = b'%d' % batched
         self.send_response(204 if isEmpty else 200)
-        if self.path == '/waits.js?alone': self.send_header('Cross-Origin-Embedder-Policy', 'require-corp')
+        if self.path == '/waits.js?alone' or path == '/updates.js': self.send_header('Cross-Origin-Embedder-Policy', 'require-corp')
         if path == '/sandbox.html': self.send_header('Content-Security-Policy', 'sandbox allow-scripts')
         if path == '/counter-corp.js': self.send_header('Cross-Origin-Embedder-Policy', 'require-corp')
         if path == '/forget-cache': self.send_header('Clear-Site-Data', '"cache"')
