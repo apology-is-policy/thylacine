@@ -1,0 +1,1 @@
+addrspace-lifetime burrow-ranges direct-map joey-disks loom-receipts loom-threads pci-msi-dtb pouch-net pouch-spawn-order ram-trees skip-verdict uart board-owner board-ram clipboard-admission host-bindings joey-warden loom-service-pool-table netd-faults pouch-env-init pouch-raw-open pouch-wait seat-control srv-registry-factory warp-image-gate mailbox

@@ -1,0 +1,24 @@
+[package]
+name = "board-read"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# /bin/joey of an image that only reads a card, from memory (docs/BOARD-STORAGE-DESIGN.md section 11, step 2).
+# It is in no other image. The library is plain, so the host runs it: python3 tools/test-board-read.py --logs NEWDIR
+[lib]
+name = "board_read"
+path = "src/lib.rs"
+
+[[bin]]
+name = "board-read"
+path = "src/main.rs"
+required-features = ["machine"]
+
+[features]
+default = ["machine"]
+machine = ["dep:libthyla-rs"]
+
+[dependencies]
+libthyla-rs = { path = "../lib/libthyla-rs", optional = true }

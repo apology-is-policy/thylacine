@@ -33,7 +33,7 @@ convention is the whole mapping; a module whose note is named otherwise
 reads as missing, which is the intended pressure.
 
 <!-- generated:begin -->
-**74 dossiered · 2 missing · 76 modules.**
+**75 dossiered · 2 missing · 77 modules.**
 
 | module | spec note | state |
 |---|---|---|
@@ -111,6 +111,7 @@ reads as missing, which is the intended pressure.
 | torpor_key.tla | [[spec-torpor-key]] | dossiered |
 | tsleep.tla | [[spec-tsleep]] | dossiered |
 | voucher.tla | [[spec-voucher]] | dossiered |
+| wb_ager.tla | [[spec-wb-ager]] | dossiered |
 | weft.tla | [[spec-weft]] | dossiered |
 | weft_readiness.tla | [[spec-weft-readiness]] | dossiered |
 <!-- generated:end -->
