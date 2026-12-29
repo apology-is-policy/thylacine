@@ -1,0 +1,5 @@
+kernel/sched.c:ready_on:sched_notify_idle_peer:1
+kernel/sched.c:sched_notify_idle_peer:gic_send_ipi:1
+kernel/sched.c:sched_tick:sched_notify_idle_peer:1
+kernel/sched.c:ready_on:sched_notify_cpu:1
+kernel/sched.c:sched_notify_cpu:gic_send_ipi:1
