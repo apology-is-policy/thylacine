@@ -399,6 +399,12 @@ state has been corrupted by someone else.
 - A caller that ignores `SLEEP_INTR` leaks whatever it was holding. The
   return is documented as ignorable *only* for callers with nothing to
   unwind.
+- **A lost wake can hide behind a deadline.** `cond` is asked once more when the
+  deadline fires, and a condition that is met then reports AWOKEN: right for the
+  caller, who cannot tell it from a wake. Where the deadline is the kernel's own
+  and short, a lost wake costs that time and nothing else. The test kernel counts
+  such sleeps (`sched_rescued_take_for_test`) and its runner says them
+  ([[sub-substrate-kernel-suite]]); a test of a wake sets the deadline far.
 - `tsleep`'s `deadline_ns` is absolute and the caller owns the overflow:
   a wrapped, now-past deadline times out at once, and a wrap to exactly 0
   reads as "no deadline".
