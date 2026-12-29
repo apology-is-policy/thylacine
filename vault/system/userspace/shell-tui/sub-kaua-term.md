@@ -267,7 +267,11 @@ input thread's key writes against the output thread's terminal replies (CPR,
 DSR, DA); a reply interleaved mid-keystroke would corrupt the app's stdin.
 Master reads are lock-free. `app_cursor` (the input thread's key-encoding mode) is benign by
 design: a late observation costs one frame and self-corrects. `resize` is held for a swap only; a
-room that is replaced before it was fetched is freed outside it. A
+room that is replaced before it was fetched is freed outside it. `palette` is held for a move of 18
+colours: a palette crosses whole, and of several posted the last counts. In 18 atomics with a flag
+behind them the output thread could read half of one and half of the next, and
+`Vt::set_palette`, which goes by the value of a colour, would have made one colour of two for
+good. No test holds this: the hand-over is in the program, not in the crate's library. A
 zero-count master write is back-pressure: what is refused is held, and the lock is
 let go between two offers. Only a reply with nothing held is written with 200 tries a
 millisecond apart under the lock (B-F8).

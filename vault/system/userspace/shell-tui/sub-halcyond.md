@@ -55,6 +55,7 @@ code:
   - usr/halcyond/src/railset.rs
   - usr/halcyond/src/outline.rs
   - usr/halcyond/src/indicator.rs
+  - usr/halcyond/src/inks.rs
   - usr/halcyond/src/placesrv.rs
   - usr/halcyond/src/paneplace.rs
   - usr/halcyond/src/inlinecache.rs
@@ -1639,6 +1640,22 @@ specifies.
   not reached). The CONSOLE seat has no user home, so it applies live and persists
   NOTHING, re-themes its own `Transcript` via `remap_palette`, and says
   `(console; not persisted)` / `NOT SAVED` rather than leaving the user to wonder.
+
+  **A host is behind for a while, and its rows are brought along** (`inks.rs`). A
+  cell carries colours, not their names. What a pts host writes between the pick and
+  its own `set_palette` is in the old ink: its repaint heals the screen, but a row
+  that has scrolled off by then stayed in the old colours for good. `Inks` keeps the
+  palettes that the host may still write in, in the order of the picks, and
+  `Tile::apply` puts each record's cells from the first of them into the present one.
+  It rests on two facts of `kaua-term`: the switch is one repaint of every plain cell
+  with nothing pending before it (`Producer::reemit`), so a record is in ONE palette;
+  and the host only ever goes forward, though it may pass over a pick (`downq` keeps
+  the last). There is no word on the wire that says "now". It is read from the cells:
+  a colour that the later palette has and the present front has not, or the later
+  one's plain cell. A program that paints exactly such a colour itself during that
+  moment makes the tile believe it too early, and rows stay as they came, as they all
+  did before. A theme with the same plain cell is not waited for, since its repaint
+  may be empty. At most eight palettes are kept: the one in use, and the last picks.
 
   **The registry read is a format-fuzz surface, and the preview set equals the
   committable set.** A dirent's stem must pass `is_gallery_id` before it is read,

@@ -29,9 +29,10 @@
 //     thread to resize its vt; Rebind -> a fresh interaction binding, announced
 //     on fd 1. What the pts refuses it holds and offers again (ptyhold::typed), and
 //     goes on listening.
-// The two directions share exactly two lock-free flags (DECCKM state + a pending
-// resize), benign-racy by terminal-mux convention: a mode/size flip observed one
-// key or frame late is cosmetic and self-corrects. Both write fd 1, each whole
+// The two directions share one lock-free flag (DECCKM state), benign-racy by
+// terminal-mux convention: a mode flip observed one key late is cosmetic and
+// self-corrects. A size and a palette cross whole, each under its lock, and the
+// last one posted counts. Both write fd 1, each whole
 // frame under its lock, because a quiet program leaves the output thread parked
 // in its master read and a rebind's announcement cannot wait for it.
 
@@ -125,8 +126,8 @@ struct Resize {
     room: Option<Room>,
 }
 
-// The state the two threads share. mfd + n are immutable after mint; the two
-// atomics + the write lock are the only mutable cross-thread state (file header).
+// The state the two threads share. mfd + n are immutable after mint; what changes
+// is one atomic of its own or stands behind a lock (file header).
 struct Shared {
     mfd: i64,
     n: u64,
@@ -138,11 +139,10 @@ struct Shared {
     // What the terminal's memory is enough for at first: cells and rows.
     room_for: (usize, usize),
     // HALCYON-INSTRUMENT 9.4 (I-7): a live theme change posted by the input
-    // thread; applied by the output thread (which owns the vt). 18 colours
-    // (bg, fg, the ANSI sixteen) + a flag, so a whole Palette crosses without
-    // a lock -- read only when the flag is set, which is set last.
-    palette_pending: AtomicBool,
-    pending_palette: [AtomicU32; 18],
+    // thread; applied by the output thread (which owns the vt). Under a lock: the
+    // next one may come while this one is read, and of two halves the vt would make
+    // colours that it cannot part again.
+    palette: Mutex<Option<vt::Palette>>,
     // What the master has not taken. Its lock serializes the master's TWO writers: the
     // output thread's terminal replies (CPR/DSR/DA) and the input thread's re-encoded
     // keys. Without it a reply written during a keystroke could interleave mid-sequence
@@ -290,16 +290,11 @@ fn resize_to(sh: &Shared, have: &mut (usize, usize), (cols, rows): (u16, u16)) -
 
 /// Apply a posted live theme change (I-7): re-theme the vt in place and
 /// re-emit the changed cells, so the seam's next diff carries the new
-/// colours. The flag is read with Acquire to pair the input thread's Release.
+/// colours. Of several that were posted the last one counts.
 fn apply_palette(sh: &Shared, vt: &mut Vt, prod: &mut Producer) {
-    if sh.palette_pending.swap(false, Ordering::Acquire) {
-        let bg = sh.pending_palette[0].load(Ordering::Relaxed);
-        let fg = sh.pending_palette[1].load(Ordering::Relaxed);
-        let mut ansi = [0u32; 16];
-        for (i, a) in ansi.iter_mut().enumerate() {
-            *a = sh.pending_palette[2 + i].load(Ordering::Relaxed);
-        }
-        vt.set_palette(vt::Palette { bg, fg, ansi });
+    let posted = sh.palette.lock().take();
+    if let Some(palette) = posted {
+        vt.set_palette(palette);
         prod.reemit(vt, &mut |b| write_up(sh, b));
     }
 }
@@ -352,16 +347,8 @@ extern "C" fn pump_in(arg: u64) {
                     // H-4d: a chosen verb's command line, as typed.
                     Ok(Input::Text(b)) => type_in(sh, &b),
                     // I-7: a live theme change -- post it to the output thread
-                    // (the vt is its). The flag is set LAST, after every
-                    // colour, so the reader never sees a half-written palette.
-                    Ok(Input::Palette(pal)) => {
-                        sh.pending_palette[0].store(pal.bg, Ordering::Relaxed);
-                        sh.pending_palette[1].store(pal.fg, Ordering::Relaxed);
-                        for (i, c) in pal.ansi.iter().enumerate() {
-                            sh.pending_palette[2 + i].store(*c, Ordering::Relaxed);
-                        }
-                        sh.palette_pending.store(true, Ordering::Release);
-                    }
+                    // (the vt is its).
+                    Ok(Input::Palette(pal)) => *sh.palette.lock() = Some(pal),
                     Ok(Input::Resize { cols, rows }) => {
                         let waits = wanted.is_some();
                         wanted = Some((cols, rows)).filter(|&size| !resize_to(sh, &mut have, size));
@@ -549,8 +536,7 @@ fn run() -> i64 {
         app_cursor: AtomicBool::new(false),
         resize: Mutex::new(Resize::default()),
         room_for,
-        palette_pending: AtomicBool::new(false),
-        pending_palette: core::array::from_fn(|_| AtomicU32::new(0)),
+        palette: Mutex::new(None),
         typed: Mutex::new(Typed::new()),
         up_write: WriteLock::new(),
         interaction: cmd.interaction,

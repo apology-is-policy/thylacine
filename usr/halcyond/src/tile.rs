@@ -28,6 +28,7 @@ use crate::grid::Grid;
 use crate::layout::{
     blank_line, caret_in_block, lay, lay_again, paint_ground, paint_over, Edge, LaidBlock, LaidLine, Lead, Piece, Sheet, View,
 };
+use crate::inks::Inks;
 use crate::menu::{hit_run, obj_of, run_rect};
 use crate::raster::{GlyphSource, FACE_BODY, FACE_MONO};
 use crate::transcript::{
@@ -158,6 +159,8 @@ struct Stand {
 
 pub struct Tile {
     pub grid: Grid,
+    /// The palette that the terminal's host writes in, while it is behind.
+    inks: Inks,
     pub media: crate::inlinecache::InlineCache,
     pub scrollback: Transcript,
     /// What history and images may take together, and what they took when they
@@ -265,9 +268,11 @@ impl Tile {
     /// their cell colours from `old` to `new` (`vt::remap_color`). The
     /// session ALSO tells the tile's pts host (`Input::Palette`), whose own
     /// re-emit will overwrite the live grid; this remap closes the window
-    /// until that arrives and is the console path's only re-theme. A repaint
-    /// is the caller's (`dirty`).
+    /// until that arrives, and what the host writes in the old palette until
+    /// then is put into the new one as it lands (`inks`). A repaint is the
+    /// caller's (`dirty`).
     pub fn set_palette(&mut self, old: Palette, new: Palette) {
+        self.inks.turn(new);
         self.grid.remap_palette(old, new);
         self.scrollback.remap_palette(old, new);
     }
@@ -293,6 +298,7 @@ impl Tile {
                 t.set_cells_mode(true);
                 t
             },
+            inks: Inks::new(pal),
             media: crate::inlinecache::InlineCache::new(max_cost / 2),
             allowance: max_cost,
             stopped: None,
@@ -626,11 +632,14 @@ impl Tile {
     pub fn apply(&mut self, rec: Record) {
         match rec {
             Record::CellDiff {
-                changed,
+                mut changed,
                 cursor,
                 wrapped,
                 top_continues,
             } => {
+                if self.inks.see(changed.iter().map(|(_, _, c)| c)) {
+                    self.inks.bring(changed.iter_mut().map(|(_, _, c)| c));
+                }
                 self.note_written(changed.iter().map(|(_, _, c)| c));
                 self.grid.apply_celldiff(&changed, cursor, &wrapped, top_continues);
                 self.screen_pending = false;
@@ -666,9 +675,12 @@ impl Tile {
                 self.scrollback.note_grid_moved();
                 self.held_row_landed();
             }
-            Record::ScrollOff { rows, wrapped } => {
+            Record::ScrollOff { mut rows, wrapped } => {
                 // Output has filled the screen: the view flows again.
                 self.pinned = false;
+                if self.inks.see(rows.iter().flatten()) {
+                    self.inks.bring(rows.iter_mut().flatten());
+                }
                 self.note_written(rows.iter().flatten());
                 self.scrollback
                     .push_scrolled_rows(&rows, &wrapped, &self.spans);
@@ -2855,6 +2867,61 @@ mod tests {
         }
     }
 
+    /// 9.4: a theme is picked while a program prints. What its terminal says before
+    /// it has heard of the theme looks as if it had heard at once, on the screen and
+    /// in the history, at every moment.
+    #[test]
+    fn a_row_of_the_old_theme_does_not_stay_in_the_history() {
+        let day = libhalcyon::theme::daylight_palette();
+        let picks = [vt::BONFIRE, day, vt::PARCHMENT];
+        // `heard`: after which of the program's words the host has the picks up to here.
+        let seen = |heard: &[(usize, usize)]| {
+            let mut v = vt::Vt::with_palette(20, 4, day);
+            v.set_capture_events(true);
+            let mut p = kaua_term::Producer::new(&v);
+            let mut t = Tile::new(20, 4, day);
+            seam_step(&mut t, &mut p, &mut v, b"one\r\n\x1b[31mtwo\x1b[m\r\nthree\r\n");
+            let mut moments = Vec::new();
+            for (n, pal) in picks.into_iter().enumerate() {
+                t.set_palette(if n == 0 { day } else { picks[n - 1] }, pal);
+                for word in 0..12 {
+                    if let Some(&(_, upto)) = heard.iter().find(|h| h.0 == n * 12 + word) {
+                        v.set_palette(picks[upto]);
+                        let mut out = Vec::new();
+                        p.reemit(&v, &mut |x| out.extend(kaua_term::records(x)));
+                        out.into_iter().for_each(|rec| t.apply(rec));
+                    }
+                    let said = std::format!("\x1b[{}m{n}.{word}\x1b[m \x1b[48;2;1;2;3m.\x1b[m\r\n", 30 + word);
+                    seam_step(&mut t, &mut p, &mut v, said.as_bytes());
+                    let mut all = Vec::new();
+                    for b in t.scrollback.frozen_blocks().iter().chain([t.scrollback.open_block()]) {
+                        for it in &b.items {
+                            let Item::Line(l) = it else { continue };
+                            let ink = |s: u16| (b.styles[s as usize].fg, b.styles[s as usize].bg);
+                            all.push(l.cells.iter().map(|c| (c.ch, ink(c.style))).collect::<Vec<_>>());
+                        }
+                    }
+                    for r in 0..t.grid.dims().1 {
+                        all.push(t.grid.row(r).iter().map(|c| (c.ch, (c.fg, c.bg))).collect());
+                    }
+                    moments.push(all);
+                }
+            }
+            moments
+        };
+        let at_once = seen(&[(0, 0), (12, 1), (24, 2)]);
+        assert!(at_once.len() == 36 && at_once[35].len() > 36, "{}", at_once[35].len());
+        for heard in [&[(5, 0), (17, 1), (35, 2)][..], &[(20, 1), (30, 2)], &[(14, 0), (28, 2)], &[(33, 2)]] {
+            let late = seen(heard);
+            for (n, (all, late)) in at_once.iter().zip(&late).enumerate() {
+                assert_eq!(all.len(), late.len());
+                for (l, (a, b)) in all.iter().zip(late).enumerate() {
+                    assert_eq!(a, b, "word {n}, line {l}, heard {heard:?}");
+                }
+            }
+        }
+    }
+
     /// What `said` comes to in the output zone of a tile, on the screen and once
     /// it has left it: the items, a table by its columns' spec and its rows.
     fn shown_and_kept(said: &str) -> [Vec<String>; 2] {
@@ -3231,6 +3298,7 @@ mod tests {
                 t.set_cells_mode(true);
                 t
             },
+            inks: Inks::new(libhalcyon::theme::daylight_palette()),
             media: crate::inlinecache::InlineCache::new(DEFAULT_MAX_COST / 2),
             allowance: 2 * DEFAULT_MAX_COST,
             stopped: None,

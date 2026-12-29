@@ -1649,7 +1649,8 @@ that happens to equal a palette entry is remapped too, the known cost —
 and the tile's pts host is told the new palette over the down wire
 (`Input::Palette`, a new record) and remaps its own screen the same way
 (`Vt::set_palette`, aurora's `set_theme` generalised), so the seam's next
-diff agrees with the tile's; a raw full-screen program's own truecolor
+diff agrees with the tile's, and what the host writes before it has heard is
+remapped as it arrives, so no row of the old ink stays in the history; a raw full-screen program's own truecolor
 pixels stay its own, reported by nothing since nothing can tell them
 apart. `/env/HALCYON_PALETTE` is re-published for FUTURE spawns; a
 RUNNING program is not reached (per-Proc `/env`; nora reads it at start
