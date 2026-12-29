@@ -5240,6 +5240,22 @@ build $(git -C "$REPO_ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknow
         echo "==> populate pool: /lib/aurora/osc-newline-attack baked (cfg-3 F1 regression fixture)"
     fi
 
+    # ls-power-cut writes to files of the system's own mount, the one whose held writes the kernel
+    # sends by the clock. Only the system creates a file there, so the scenario needs some that stand
+    # already and that no start reads or writes. They hold a line, so that an empty one was opened.
+    if [[ "$first_start" != ON ]]; then    # a test writes them
+        on_disk mkdir /var/lib/power-cut \
+            || { echo "==> populate pool: mkdir /var/lib/power-cut FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
+        local cut
+        for cut in early synced late; do
+            echo "nobody has written to $cut" | pool_write "/var/lib/power-cut/$cut" \
+                || { echo "==> populate pool: write /var/lib/power-cut/$cut FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
+        done
+        on_disk sync \
+            || { echo "==> populate pool: sync (power-cut) FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
+        echo "==> populate pool: /var/lib/power-cut baked (three files for ls-power-cut)"
+    fi
+
     # --- net-7c-2: bake the system root-cert bundle at the canonical path ---
     # /etc/ssl/certs/ca-certificates.crt (NET-DESIGN s9; the host-bake idiom,
     # like /lib/ndb/local). The native https tool + the tls crate read it at

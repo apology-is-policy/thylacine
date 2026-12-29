@@ -74,9 +74,11 @@
 //     and waits without running. It says WRITTEN once write() took the line, and
 //     REFUSED, with status 1, if it did not. Where the line is then depends on
 //     the mount: a home's server has it, and for a file of the system's the kernel
-//     holds it back until the close.
+//     holds it back until the close, or until it is a second old.
 //   * `debug-child stray <file>` starts the same in a session of its own, passes
 //     on what that one says, STRAY in the place of WRITTEN, and exits.
+//   * `debug-child synced <file>` (ls-power-cut.exp) writes the line, asks for the
+//     file to be saved, says SYNCED, and exits. The server saves all it has then.
 //
 // debug-probe guarantees termination (it writes the flags + `start`, or `killgrp`
 // on any failure path), so both loops are deliberately unbounded -- the parent
@@ -398,8 +400,9 @@ const DIRTY_PAYLOAD: &[u8] = b"staged by debug-child, flushed by its exit close\
 
 // Dirty mode (DEBUG-FS-DESIGN 5g, death wins in the exit close). A small write
 // to a file this fd created is held back by dev9p's write-behind for the close
-// to flush. The fd stays open and the child spins, so the file stays dirty
-// until the exit close. One byte on stdout says which: 'R' staged, 'E' not.
+// to flush. The fd stays open and the child spins, so the file stays dirty for the
+// exit close, if that comes within a second: the kernel saves it by itself then.
+// One byte on stdout says which: 'R' staged, 'E' not.
 fn dirty(ptr: *mut u64) -> ! {
     let staged = match File::create(DIRTY_PATH) {
         Ok(mut f) => {
@@ -499,6 +502,14 @@ fn unsynced(mark: &[u8]) -> ! {
     }
 }
 
+fn synced() -> ! {
+    let saved = File::create(path_operand())
+        .is_ok_and(|mut f| f.write_all(UNSYNCED_PAYLOAD).is_ok() && f.sync_all().is_ok());
+    tell(if saved { b"SYNCED\n" } else { b"REFUSED\n" });
+    // SAFETY: `!`-returning SVC.
+    unsafe { t_exits(if saved { 0 } else { 1 }) }
+}
+
 fn stray() -> ! {
     let null = || File::open("/dev/null").map(Stdio::File);
     let told = (|| {
@@ -575,6 +586,9 @@ pub extern "C" fn rs_main() -> i64 {
     }
     if libthyla_rs::env::args().operands().next() == Some(&b"unsynced"[..]) {
         unsynced(b"WRITTEN\n");
+    }
+    if libthyla_rs::env::args().operands().next() == Some(&b"synced"[..]) {
+        synced();
     }
     if libthyla_rs::env::args().operands().next() == Some(&b"stray"[..]) {
         stray();
