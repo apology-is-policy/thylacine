@@ -176,9 +176,12 @@ copy has to be the next value of the clipboard and not the first of a new count.
 `ls-halcyon-clipboard-uploads` needs the qualification service and an ordinary kernel. Two
 tiles run View without end, one image after another, so both of the service's places for
 uploads are in use; in a third tile ten texts are put on the clipboard and read back, and the
-tile's history of more than 100,000 bytes is copied. Its `until` counts the images of each
-tile while it waits, so the run says how much went on beside the clipboard. Neither of the
-two has run yet.
+tile's history of more than 100,000 bytes is copied. Halcyon says the 1st, 2nd, 4th, 8th..
+image of the session and no other (`paneroute.rs`, `Quiet`), so each tile's loop says a line
+of its own behind every View, one for a picture that the service took and another for any
+other end. `until` counts the first and fails at the second while it waits, so the run says
+how much went on beside the clipboard. Halcyon says the first image that a tile has no room
+for, and every wait of the scenario fails at that line.
 
 A bounded wait with a braced block goes through `lc_within`. `expect -timeout N {arms}`
 reads the block as one pattern and arms nothing, so it waits out its time and returns,
