@@ -42,6 +42,8 @@ The only entry for the diagnostic is the `cm4-query` example. It starts
 card binding, fd 3, login or restart runs in that profile. Its successful
 exit means that the observation ran to completion. The query cannot
 establish a reset card, settled signalling or maintained clock bounds.
+The owner samples up to 60 replies, starting no new iteration after
+a minute. Warden retains its separate 75-second limit after READY.
 
 `board.rs` validates the CM4 root, mailbox phandle and SoC translations.
 The grant exposes a 64-byte register window at 0xfe00b880 in a 4 KiB
@@ -58,8 +60,11 @@ with both children live inside a single deadline. Then grant cardfs its
 own page and the read-only profile. Monitor the owner's stdout through
 probe and service. A hangup revokes the record even when the owner is
 alive. A single question and fresh answer gate publication. Renew the
-check every two seconds of service with a five-second deadline, watching
-the keeper and server throughout. A clean server exit during a challenge
+check every two seconds of service, watching the keeper and server
+throughout. Vote 46 gives each SAME exchange one strict eight-second
+deadline, including publication and the last check. This leaves room
+for an outstanding firmware query and the fresh one, three seconds
+each. A partial reply never extends it. A clean server exit during a challenge
 still requires an additional answer after exit. The reader checks Warden
 after each read and withholds its verdict until the final exit check.
 Stop the consumer first on failure, never signal an uncertain PID and
@@ -78,6 +83,12 @@ writer at fd 3. The owner reads its own scenario. All other entries
 refuse either the marker or the scenario. Reuse slot resolution, EMC1
 validation, the read-only profile and every liveness check. Neither
 example can be selected as fallback on failed physical discovery.
+Only the owner rehearsal with the good scenario accepts an empty
+`thylacine,warden-dies` marker. It exits without unwinding after
+three seconds of published service with cardfs live. An earlier server exit
+invalidates the exercise. Require separate evidence of the server's
+exit from the orphan adopter. Its process listing excludes zombies
+and cannot certify reap.
 
 All comparison entries reject login disk words and the login fixture
 marker. They need a live keeper, exact STAYING followed
@@ -161,6 +172,16 @@ Both the synthetic node and its manifest take the identity from
 `libdriver::manifest::SHUTDOWN_KEEPER`. The driver's
 `power_key::without_a_button` checks the decoded grant. The host test
 executes that check on Warden's actual descriptor at each launch.
+
+Every cardfs launch uses a private pipe at stdin. The only writer
+belongs to the Warden's Child until reap, loss of tracking or Warden
+death. Keep it through other services' restarts. Never write, pass it
+on or keep a duplicate. On a failed wait release it before logging,
+even during a nonblocking drain. An empty poll preserves ownership.
+The watcher in [[sub-cardfs]] must terminate the group on loss.
+Reparenting alone leaves the grant live. A stalled Warden can retain
+the writer. The separate post-stop warning in
+`docs/BOARD-CARD-LOSS.md` remains a proposal.
 
 For the card server Warden supplies `emmc2-hz=<least>-<most>` and the
 signalling voltage. The host test passes all words after the grant
