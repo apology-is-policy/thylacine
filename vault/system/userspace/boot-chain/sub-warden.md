@@ -54,7 +54,10 @@ Keep the reader on 3 even after withdrawal. The initial Lictor and
 every restart receive only that end. Only cardfs gets the writer.
 The compositor and keeper get neither. The host checks substitute
 hardware and child processes. Receiving a descriptor alone does
-not draw a warning. See BOARD-CARD-LOSS for the remaining gates.
+not draw a warning. The harness exercises a fixture-enabled launch
+and a plain one, including keyless keeper retries. On ARM64 Linux
+all 57 tests passed and the six new notice faults were caught.
+See BOARD-CARD-LOSS for the remaining gates.
 
 ## Private CM4 runs from RAM (2026-12-29)
 

@@ -4,7 +4,9 @@ Proposal for [section 12, vote 46, point 3](BOARD-STORAGE-DESIGN.md).
 Astra and Leda, 29 December 2026, #bare-metal 1389–1395.
 The [server's stdin watch](BOARD-CARD-WARDEN.md#warden-death-and-the-card-server-vote-46)
 is in main. The private branch joins joey, Warden, cardfs and a console
-helper. Graphics and physical use remain pending.
+helper. Lictor now has the private reader, trusted warning strip and
+notification path. Normal-session layout, guest qualification and
+physical use remain separate.
 The operator approved its words and its place on 29 December 2026
 (votes 48 and 49, dec-2026-12-29-what-people-see-when-the-card-is-gone).
 The private spawn convention below reserves no new kernel interface.
@@ -176,7 +178,7 @@ puts a counter in `Stats` under `GPU` and wakes display readers for a
 storage event. That would change every reply for a fact that occurs
 at most once. Votes 48 and 49 cover the words and placement only.
 
-The client currently seeds all interests on startup and after an
+The client used to seed all interests on startup and after an
 interrupted or failed read. Only SEAT, INPUT and GPU can be seeded
 that way. A CARD bit can come only from an actual four-byte reply.
 If an interruption might have consumed that reply before the thread
@@ -185,6 +187,37 @@ own reader state recovers any outstanding loss. Preserve bits already
 published to the consumer. Once loss is known a new connection is
 unnecessary. Report a failed connection through the normal failure
 path. Never convert an error to disk loss.
+
+## Private verification, 29 December 2026
+
+Astra's first combined test revision was 80e52cf36. Leda's Mac run
+found two Warden test failures. The double handled only a power button
+when the fixture switch also bound the crash probe. A first Pi retry
+then exposed a second mismatch. The simulated board has no button,
+so a clean keeper exit uses the keyless restart policy. The harness
+now exercises both argument lists, accounts for the fixture binding
+and checks withdrawal across those restarts. Production Warden did
+not change to accommodate either test. A source sweep also found a
+stale injection for the read-only slot argument. All 97 injection
+sites now occur once. Only the six new Warden faults were run here.
+
+On the shared ARM64 Linux build host, all 57 Warden tests passed and
+each of the six new faults failed its named test. The bare-metal
+release checks passed for Warden, its examples and Lictor. All 215
+Lictor host library tests passed. These include startup and restart
+words, no read on data with hang-up, phase deferral, late subscriptions,
+interruption recovery and raster comparisons at both scales. The
+1280 by 720 fixture uses the real renderer and a made-up request.
+No guest, hardware, real pipe timing or live trusted episode is proved
+by those checks.
+
+Self-review traced pipe identity and direction, explicit child handles,
+pre-publication rollback, close before diagnostic, descriptor reuse,
+seat phase and visibility acknowledgement. Two omissions outside
+the harness mattered. Leda fixed the helper's post-pivot absolute
+path in 057f59da8. The news client must exclude the positive bit
+from both startup and error wakes. The independent audit, guest
+checks below and physical checks remain open.
 
 ## Checks before activation
 

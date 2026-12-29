@@ -15,6 +15,7 @@ backend = ["guest", "libdriver/driver", "dep:libhalcyon"]
 test-mode = []
 
 [dependencies]
+card-notice = { path = "../card-notice", default-features = false }
 libthyla-rs = { path = "../lib/libthyla-rs", optional = true }
 cornucopia = { path = "../lib/cornucopia" }
 libdriver = { path = "../lib/libdriver", default-features = false }

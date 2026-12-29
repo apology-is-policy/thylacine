@@ -1081,6 +1081,7 @@ dependencies = [
 name = "lictor"
 version = "0.1.0"
 dependencies = [
+ "card-notice",
  "cornucopia",
  "libdriver",
  "libhalcyon",

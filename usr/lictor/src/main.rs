@@ -100,12 +100,23 @@ struct Lictor {
     /// `/dev/seat`: readable while the kernel has news of the seat or of the
     /// compositor it designates that STATUS or CLIENT has not told.
     news: i64,
+    /// Present only on the two-disk card profile, until EOF or fault.
+    card_reader: bool,
 }
 impl Driver for Lictor {
     fn probe(resources: &BoundResources) -> Result<Self, Error> {
         let mut status = ep::Message::default();
         ep::call(ep::STATUS, &mut status).map_err(|_| Error::Hardware)?;
-        let restarted = env::args().get_str(2) == Some(libdriver::supervise::RESTARTED_ARG);
+        let (restarted, card_reader) = lictor::notice::launch(env::args().skip(2)).ok_or(Error::BadField)?;
+        if card_reader {
+            // Validate before opening a single device. Never accept an
+            // unrelated handle which happened to reuse a missing fd.
+            let mut stat = core::mem::MaybeUninit::<fs::Metadata>::uninit();
+            // SAFETY: fstat fills a complete repr(C) object on success.
+            if unsafe { t_fstat(3, stat.as_mut_ptr().cast()) } < 0 { return Err(Error::BadField); }
+            let stat = unsafe { stat.assume_init() };
+            if stat.mode() & T_S_IFMT != 0o010000 || stat.qid_path() == 0 { return Err(Error::BadField); }
+        }
         let mut gpu = Gpu::probe(0x0080_0000, 0x0150_0000, 0x0220_0000, 0x0151_0000, !restarted)?;
         let windows = [(0x00e0_0000, 0x0152_0000), (0x0160_0000, 0x0153_0000), (0x01c0_0000, 0x0154_0000)];
         // This QEMU backend qualifies one GPU and at most three input
@@ -144,7 +155,7 @@ impl Driver for Lictor {
         // The input devices go to their own thread, so a GPU wait here never leaves a
         // ring undrained. Last: nothing after it can fail the probe.
         let wake = intake::start(devices)?;
-        Ok(Self { device, screen, inputs, seat: Seat::default(), wake, news })
+        Ok(Self { device, screen, inputs, seat: Seat::default(), wake, news, card_reader })
     }
     fn serve(mut self, _resources: &BoundResources) -> Result<(), Error> {
         let srv = unsafe { t_open(T_WALK_OPEN_FROM_ROOT, b"/srv".as_ptr(), 4, T_OPATH) };
@@ -327,7 +338,7 @@ impl Driver for Lictor {
             let stats = Stats::from(&self.device.gpu);
             let mut facts = news::Facts { seat: (self.seat.generation, self.seat.phase),
                 engine: (stats.engine, stats.stalls), display: (stats.display_events, stats.restores_blank),
-                takes, ..news::Facts::default() };
+                card_lost: self.screen.card_lost(), takes, ..news::Facts::default() };
             for (ready, input) in facts.ready.iter_mut().zip(self.inputs.iter()) { *ready = !input.events.is_empty(); }
             (facts.ready[news::COMPLETIONS], facts.ready[news::VINDICATIONS]) = self.device.gpu.fence_news();
             for conn in &mut conns { conn.notify(&facts); }
@@ -338,6 +349,10 @@ impl Driver for Lictor {
             poll.push(TPollFd { fd: self.wake as i32, events: T_POLLIN, revents: 0 });
             let news_at = poll.len();
             poll.push(TPollFd { fd: self.news as i32, events: T_POLLIN, revents: 0 });
+            let card_at = poll.len();
+            if self.card_reader {
+                poll.push(TPollFd { fd: 3, events: T_POLLIN | T_POLLOUT, revents: 0 });
+            }
             // The next pass's pump takes the ticket, or finds the endpoint failed
             // and the engine with it.
             if let Some(fd) = self.device.gpu.irq_fd() { poll.push(TPollFd { fd, events: T_POLLIN, revents: 0 }); }
@@ -369,6 +384,22 @@ impl Driver for Lictor {
             }
             let result = unsafe { t_poll(poll.as_mut_ptr(), poll.len(), sleep_ms) };
             if result < 0 { lictor::backend::diagnostic(&alloc::format!("lictor: poll failed {}\n", result)); return Err(Error::Hardware); }
+            if self.card_reader && poll[card_at].revents != 0 {
+                // Both writers are reserved for life. Once both are gone
+                // the pipe cannot become live again, even across a restart.
+                let event = lictor::notice::sample(poll[card_at].revents, T_POLLHUP, || {
+                    // SAFETY: one writable byte, only on clean hang-up.
+                    unsafe { t_read(3, [0u8].as_mut_ptr(), 1) }
+                });
+                self.card_reader = false;
+                // SAFETY: the inherited slot is removed from future polls.
+                unsafe { t_close(3); }
+                if event == card_notice::Seen::Over {
+                    self.screen.lose_card();
+                } else {
+                    lictor::backend::diagnostic("lictor: broken card notice pipe\n");
+                }
+            }
             if poll[wake_at].revents & T_POLLIN != 0 { intake::drain_wake(self.wake); }
             if poll[news_at].revents & !T_POLLIN != 0 {
                 lictor::backend::diagnostic("lictor: the kernel took the seat's news away\n");

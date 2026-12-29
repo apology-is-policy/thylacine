@@ -333,6 +333,7 @@ struct Log {
     card_reaped: bool,
     now_ms: u64,
     compositor_starts: usize,
+    fixture_binds: usize,
     line: Vec<u8>,
     messages: String,
 }
@@ -711,7 +712,8 @@ mod libthyla_rs {
                 "notice-repeat" => &[b"card-notice=3,4", b"card-notice=3,4"],
                 "notice-bad" => &[b"card-notice=3,5"],
                 s if s.starts_with("board-ask") => &[],
-                s if s.starts_with("notice-") => &[b"--with-fixtures", b"card-notice=3,4"],
+                "notice-live" => &[b"--with-fixtures", b"card-notice=3,4"],
+                s if s.starts_with("notice-") => &[b"card-notice=3,4"],
                 _ => &[b"card-notice=none"],
             };
             std::iter::once(&b"warden"[..]).chain(words.iter().copied())
@@ -810,7 +812,7 @@ mod libthyla_rs {
                     _ => panic!("guard retained or PID reused after wait failure"),
                 };
             }
-            if matches!(l.mode, "keyless" | "no-button") {
+            if matches!(l.mode, "keyless" | "no-button" | "notice-live") {
                 // Both services are ready. The keeper ends cleanly.
                 // Force every restart attempt to fail. Warden must
                 // still own the card until that process ends.
@@ -1148,6 +1150,14 @@ fn run_virtio_mmio_source(_: (u64, u64), _: &[DeviceNode]) -> Vec<DeviceNode> {
     unreachable!()
 }
 fn supervise(m: &Manifest, g: &BoundResources, _: &str, r: &mut Residents) -> Disposition {
+    // The test manifest matches Warden's synthetic restart-test node.
+    // It is independent of the card. Do not invent a button for it.
+    if m.name == "crash-probe" {
+        assert_eq!(mode(), "notice-live");
+        assert!(g.mmio.is_empty());
+        event(|l| l.fixture_binds += 1);
+        return Disposition::Up;
+    }
     assert_eq!(m.name, "power-key");
     assert_eq!(g.compatible, "arm,pl061");
     let grant = BoundResources::parse_descriptor(&g.to_descriptor().unwrap()).unwrap();
@@ -1203,6 +1213,7 @@ fn notice_closes_once_before_reporting() {
     for case in ["notice-live", "notice-lost"] {
         let (rc, l) = boot(case, true, fixture());
         assert_eq!((rc, l.starts), (1, 1));
+        assert_eq!(l.fixture_binds, usize::from(case == "notice-live"));
         assert_eq!(l.closed, [4, 3]);
         assert!(l.messages.contains(if case == "notice-lost" { "cannot track cardfs" }
                                     else { "ended normally" }));
