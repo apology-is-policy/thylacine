@@ -25,9 +25,54 @@ pub fn sample(bits: i16, hup: i16, confirm: impl FnOnce() -> i64) -> Seen {
     }
 }
 
+/// Only compiled for the graphical guest fixture. A complete boot word,
+/// no real card reader and one bounded decimal delay are all required.
+#[cfg(feature = "test-mode")]
+pub fn test_delay(line: &[u8], armed: bool) -> Option<u64> {
+    if armed { return None; }
+    let mut found = None;
+    for word in line.split(|b| b.is_ascii_whitespace() || *b == 0) {
+        let Some(digits) = word.strip_prefix(b"thylacine.test-card-loss-after=") else { continue };
+        if found.is_some() || digits.is_empty() || digits.len() > 3 || digits[0] == b'0'
+            || !digits.iter().all(u8::is_ascii_digit) { return None; }
+        let seconds = digits.iter().fold(0u64, |n, &b| n * 10 + u64::from(b - b'0'));
+        if seconds > 300 { return None; }
+        found = Some(seconds * 1000);
+    }
+    found
+}
+
+/// Preserve a shorter wait (including zero). A parked loop must still
+/// come round at the deadline to close the test pipe's sole writer.
+#[cfg(feature = "test-mode")]
+pub fn test_wait(sleep: i32, now: u64, deadline: u64) -> i32 {
+    let left = deadline.saturating_sub(now).min(i32::MAX as u64) as i32;
+    if sleep < 0 { left } else { left.min(sleep) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "test-mode")]
+    #[test]
+    fn only_a_single_bounded_boot_word_on_a_cardless_guest() {
+        let valid = b"quiet thylacine.test-card-loss-after=15\0";
+        assert_eq!(test_delay(valid, false), Some(15_000));
+        assert_eq!(test_delay(valid, true), None);
+        assert_eq!(test_delay(b"thylacine.test-card-loss-after=300", false), Some(300_000));
+        for line in [&b""[..], b"xthylacine.test-card-loss-after=1", b"thylacine.test-card-loss-after=",
+                     b"thylacine.test-card-loss-after=0", b"thylacine.test-card-loss-after=01",
+                     b"thylacine.test-card-loss-after=301", b"thylacine.test-card-loss-after=10s",
+                     b"thylacine.test-card-loss-after=5 thylacine.test-card-loss-after=6"] {
+            assert_eq!(test_delay(line, false), None);
+        }
+        assert_eq!(test_wait(-1, 200, 300), 100);
+        assert_eq!(test_wait(0, 200, 300), 0);
+        assert_eq!(test_wait(15, 200, 300), 15);
+        assert_eq!(test_wait(150, 200, 300), 100);
+        assert_eq!(test_wait(-1, 301, 300), 0);
+    }
+
     #[test]
     fn only_a_positional_reader_after_the_optional_restart() {
         let start = |args: &[&[u8]]| launch(args.iter().copied());

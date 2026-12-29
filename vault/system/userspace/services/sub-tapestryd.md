@@ -2891,6 +2891,19 @@ bar N retired; the display returns`). The global `statusbar` file
 The halcyond-side chrome (`status.rs`/`statusset.rs`, OSC 7 + the cmd mark)
 and libutopia's `cwd_report`/`mark_cmd` are not vault-owned here.
 
+## The strip that says both disks are gone (2026-12-29, votes 49 and 50)
+
+`docs/BOARD-CARD-LOSS.md` has the design. `Comp::disks_gone` starts false and `disks_are_gone` turns it, once and for good; it forces a structural pass, for with a rail alone no pane would move and nothing would be
+painted. `pane::workspace` divides the display: the strip's rows come off the pane tree's area alone, directly under the top rail (Instrument) or at row 0 (Legacy), and `workspace_area` is the one place that asks
+it. So the tree, a zoomed leaf and `surface_at` all leave the strip room, and nothing the pointer hits is under it. `recompute_legacy` used to carve at the origin whatever its area said, and takes the whole
+rectangle now, as the Instrument carve does. With the disks there both answers are what they were.
+
+`paint_strips` paints it last, from `card_notice::strip` ([[sub-cardfs]]): a picture for each scale, so the compositor still has no font and no text. It is among the rects that a focus-only repaint pushes. The display is
+composed for it even with nothing else to show, except where it never showed anything of ours (`Scanout::Boot`); its rows keep a leaf off Direct by themselves. It is no surface: no owner, no bind, no event.
+
+Two host tests hold the division and the moved carve, over both profiles, tabs, stacks and zooms, with the pointer asked over every row of the strip; seven planted faults were each seen (2026-12-29, by hand). What
+calls `disks_are_gone` is Lictor's news (`Watch`), which is not there yet, and no guest has painted it.
+
 ## The #56 patchwork latch re-keyed on slot rotation (2026-09-05, the fullscreen-zoom fix)
 
 The operator's Cmd+F report (aux 0048), run to ground at `adt-zoom-r1`

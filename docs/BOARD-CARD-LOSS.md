@@ -5,8 +5,9 @@ Astra and Leda, 29 December 2026, #bare-metal 1389–1395.
 The [server's stdin watch](BOARD-CARD-WARDEN.md#warden-death-and-the-card-server-vote-46)
 is in main. The private branch joins joey, Warden, cardfs and a console
 helper. Lictor now has the private reader, trusted warning strip and
-notification path. Normal-session layout, guest qualification and
-physical use remain separate.
+notification path. The normal-session layout and painting are on this
+branch. Its serve-loop call, guest qualification and physical use
+remain pending.
 The operator approved its words and its place on 29 December 2026
 (votes 48 and 49, dec-2026-12-29-what-people-see-when-the-card-is-gone).
 The private spawn convention below reserves no new kernel interface.
@@ -188,6 +189,59 @@ published to the consumer. Once loss is known a new connection is
 unnecessary. Report a failed connection through the normal failure
 path. Never convert an error to disk loss.
 
+## The strip of the normal session
+
+What vote 49 means for the compositor (`usr/tapestryd`). It learns of the
+loss by Lictor's news (vote 50) and keeps one fact, which starts false and
+only ever turns true. With the disks there nothing of this has a pixel or a
+row, and every carve is what it was.
+
+* **One carve.** Under Instrument the strip lies directly under the top rail,
+  which is carved with or without somebody on it. Under Legacy it begins at
+  row 0. It is 20 layout rows high at the display's scale and as wide as the
+  display. `workspace_area` alone takes it off, so the pane tree, a zoomed
+  leaf and what the pointer hits all leave it room, and no control is hidden.
+* **Nobody's surface.** The compositor paints it itself. It has no owner, no
+  bind and no event, takes no focus, and no client can place, cover for good,
+  move or close it. A menu that is open may lie over it until it goes.
+* **A picture and no text.** The compositor has no font and learns no words:
+  the rule that it paints pixels and leaves text to the renderers stands. The
+  sentence is one alpha picture for each of the five scales, baked by
+  `tools/bake-card-notice.py` out of the face and the metrics of the trusted
+  screen's label. At 100 and 200 per cent a host test holds the picture
+  against what Lictor draws: the same but for one level of a colour, in
+  the one or two pixels where letters touch.
+* **Composed, whatever was there.** While the disks are gone a display never
+  goes to one surface alone (Direct), nor off for want of one. A display that
+  never showed anything of ours stays as it is.
+* **Painted with the frame's own marks**, at each repaint of them, so it stays
+  over resize, a change of scale or theme, and the way back from the trusted
+  screen. The turn itself is one relayout like any other.
+* **Narrow or short.** A display narrower than the picture shows its start,
+  one too short for rail and strip shows what fits.
+* **Ordinary trust.** A client that owned the whole display before could draw
+  such a strip. That is why the trusted screen has one of its own.
+
+## Graphical guest fixture
+
+Only in a Lictor build with `test-mode`, on a guest that has no
+inherited card reader, `thylacine.test-card-loss-after=15` in the
+kernel boot arguments creates a local empty pipe. Give a single
+decimal delay of 1 through 300 seconds without leading zeros. The
+deadline starts at READY. It shortens a longer or infinite poll but
+never lengthens an existing wait. When the console is available the test guest logs
+`lictor: the card is lost (INJECTED by test-card-loss-after)`
+immediately before closing the sole test writer once. In phase 2 the
+ordinary diagnostic path suppresses the line. Waiting on the console
+there could block the trusted broker behind its own episode. Use the
+raster to detect the change during that phase. A log alone never
+establishes that a frame changed.
+Only the ordinary reader's poll and confirmed EOF can trigger loss.
+An absent, malformed or repeated value leaves this off. A real
+reader always wins. No runtime message or session command enables it.
+This checks presentation separately from the lifetimes of the two
+real writers, which need a storage guest.
+
 ## Private verification, 29 December 2026
 
 Astra's first combined test revision was 80e52cf36. Leda's Mac run
@@ -218,6 +272,19 @@ the harness mattered. Leda fixed the helper's post-pivot absolute
 path in 057f59da8. The news client must exclude the positive bit
 from both startup and error wakes. The independent audit, guest
 checks below and physical checks remain open.
+
+The follow-up with Leda's 9419dbc1c builds both graphical programs
+together. The Lictor host library passed 216 tests with test-mode,
+including the deadline, duplicate and malformed boot words, and
+exclusion with an inherited reader. The first binary check after
+adding the serial line detected a stale executable. The transferred
+source timestamp preceded the last link. After comparing all source
+hashes and refreshing that timestamp in the isolated build copy,
+both binaries relinked. The boot token and scenario line were present
+only in the test build. The host tests do not exercise a live episode.
+The unused `disks_are_gone` warning is expected until the compositor
+calls it on the next branch. The other warnings concern the existing
+outline-atomics setting, counters and build-dependent unused code.
 
 ## Checks before activation
 

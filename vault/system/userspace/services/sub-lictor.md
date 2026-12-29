@@ -1170,6 +1170,14 @@ private model and mask count. This sends no VISIBLE acknowledgement.
 A new semantic frame follows its original path and includes the strip.
 The GPU stall guard preserves the debt until a successful paint.
 Neither the broker's clients nor text from the pipe can supply pixels.
+With test-mode alone, a single boot word and no actual card reader can
+arm a local empty pipe for the display guest. Close its writer once
+after 1 to 300 seconds from READY. The ordinary poll, confirmation and
+retirement logic applies. Suppress the test diagnostic as usual in
+phase 2 to avoid blocking on the console. Both builds linked on ARM64.
+Only the test binary contained the marker and the boot word. The 216
+host library tests include the reader and trusted strip. The real
+episode and interrupted-read recovery still need guest evidence.
 
 ### News (operator votes 147 and 50)
 

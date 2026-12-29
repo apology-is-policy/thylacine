@@ -246,10 +246,12 @@ pub fn card_strip(pixels: &mut [u32], width: u32, height: u32, k: usize) -> Resu
     let text = card_notice::WORDS;
     let advance = typography::width(Font::Label, text, 0);
     let x = (stride / k).checked_sub(advance).ok_or(RenderError::Geometry)? / 2;
+    use card_notice::strip::{ABOVE, GROUND, INK, ROWS};
+    const _: () = assert!(ROWS == 20 && ABOVE == 2);
     let band = &mut pixels[48 * k * stride..68 * k * stride];
-    band.fill(0xff4a2119);
-    let mut c = Canvas { pixels: band, w: stride, h: 20 * k, k, #[cfg(test)] coarse: false };
-    c.text(x, 2, text, Font::Label, INK, 0);
+    band.fill(GROUND);
+    let mut c = Canvas { pixels: band, w: stride, h: ROWS as usize * k, k, #[cfg(test)] coarse: false };
+    c.text(x, ABOVE as usize, text, Font::Label, INK, 0);
     Ok(())
 }
 

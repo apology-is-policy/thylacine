@@ -102,6 +102,8 @@ struct Lictor {
     news: i64,
     /// Present only on the two-disk card profile, until EOF or fault.
     card_reader: bool,
+    #[cfg(feature = "test-mode")]
+    loss_after_ms: Option<u64>,
 }
 impl Driver for Lictor {
     fn probe(resources: &BoundResources) -> Result<Self, Error> {
@@ -135,7 +137,7 @@ impl Driver for Lictor {
         #[cfg_attr(not(feature = "test-mode"), allow(unused_mut))]
         let mut device = Device::new(gpu, 0)?;
         #[cfg(feature = "test-mode")]
-        {
+        let loss_after_ms = {
             let mut buf = [0u8; 1024];
             let line = lictor::backend::bootargs(&mut buf);
             device.test_declare(lictor::gpu_api::bootarg_declared(line, lictor::gpu_api::TEST_LEVERS_WORD));
@@ -145,7 +147,8 @@ impl Driver for Lictor {
             device.test_declare_gap_late(lictor::gpu_api::bootarg_declared(line, lictor::gpu_api::TEST_GAP_LATE_WORD));
             device.test_declare_stall_for(lictor::gpu_api::bootarg_declared(line, lictor::gpu_api::TEST_STALL_FOR_WORD));
             intake::test::declare_deaf(lictor::gpu_api::bootarg_declared(line, lictor::gpu_api::TEST_DEAF_WORD));
-        }
+            lictor::notice::test_delay(line, card_reader)
+        };
         // SAFETY: a path literal and its length.
         let news = unsafe { t_open(T_WALK_OPEN_FROM_ROOT, b"/dev/seat".as_ptr(), 9, T_OREAD) };
         if news < 0 {
@@ -155,7 +158,8 @@ impl Driver for Lictor {
         // The input devices go to their own thread, so a GPU wait here never leaves a
         // ring undrained. Last: nothing after it can fail the probe.
         let wake = intake::start(devices)?;
-        Ok(Self { device, screen, inputs, seat: Seat::default(), wake, news, card_reader })
+        Ok(Self { device, screen, inputs, seat: Seat::default(), wake, news, card_reader,
+            #[cfg(feature = "test-mode")] loss_after_ms })
     }
     fn serve(mut self, _resources: &BoundResources) -> Result<(), Error> {
         let srv = unsafe { t_open(T_WALK_OPEN_FROM_ROOT, b"/srv".as_ptr(), 4, T_OPATH) };
@@ -168,9 +172,21 @@ impl Driver for Lictor {
         // line's text: present here, absent from a production build.
         #[cfg(feature = "test-mode")]
         lictor::backend::diagnostic("lictor: test levers compiled in (the test-mode feature; never in a production build)\n");
+        let mut reader = self.card_reader.then_some(3i64);
+        #[cfg(feature = "test-mode")]
+        let writer = if let Some(delay) = self.loss_after_ms {
+            // SAFETY: this test process owns both ends. No session
+            // command can arm it and the pipe carries no bytes.
+            let (r, w) = unsafe { t_pipe() };
+            if r < 0 { return Err(Error::Hardware); }
+            reader = Some(r);
+            Some((w, delay))
+        } else { None };
         // Narrowed hardware drivers are leaves. Warden starts the DMA-only
         // compositor after this readiness signal and stamps its kernel role.
         libthyla_rs::io::stdout().write_all(b"READY\n").map_err(|_| Error::Hardware)?;
+        #[cfg(feature = "test-mode")]
+        let mut shot = writer.map(|(w, delay)| (w, now_ms().saturating_add(delay)));
         let mut conns: Vec<Conn> = Vec::new();
         #[cfg(feature = "test-mode")]
         let mut witnessed_park = 0;
@@ -350,8 +366,8 @@ impl Driver for Lictor {
             let news_at = poll.len();
             poll.push(TPollFd { fd: self.news as i32, events: T_POLLIN, revents: 0 });
             let card_at = poll.len();
-            if self.card_reader {
-                poll.push(TPollFd { fd: 3, events: T_POLLIN | T_POLLOUT, revents: 0 });
+            if let Some(fd) = reader {
+                poll.push(TPollFd { fd: fd as i32, events: T_POLLIN | T_POLLOUT, revents: 0 });
             }
             // The next pass's pump takes the ticket, or finds the endpoint failed
             // and the engine with it.
@@ -374,6 +390,20 @@ impl Driver for Lictor {
                 levers: self.device.levers(),
             };
             let sleep_ms = left.sleep_ms();
+            #[cfg(feature = "test-mode")]
+            let sleep_ms = if let Some((w, deadline)) = shot {
+                let now = now_ms();
+                if now >= deadline {
+                    shot = None;
+                    lictor::backend::diagnostic("lictor: the card is lost (INJECTED by test-card-loss-after)\n");
+                    // SAFETY: this is the only owner of the test writer.
+                    // Only the ordinary poll and EOF check may set loss.
+                    if unsafe { t_close(w) } < 0 { return Err(Error::Hardware); }
+                    0
+                } else {
+                    lictor::notice::test_wait(sleep_ms, now, deadline)
+                }
+            } else { sleep_ms };
             // Said once, with a compositor served: a scenario's proof that the loop
             // does come to rest, where a reason that never ends would keep it at a pace.
             #[cfg(feature = "test-mode")]
@@ -384,16 +414,16 @@ impl Driver for Lictor {
             }
             let result = unsafe { t_poll(poll.as_mut_ptr(), poll.len(), sleep_ms) };
             if result < 0 { lictor::backend::diagnostic(&alloc::format!("lictor: poll failed {}\n", result)); return Err(Error::Hardware); }
-            if self.card_reader && poll[card_at].revents != 0 {
+            if let Some(fd) = reader.filter(|_| poll[card_at].revents != 0) {
                 // Both writers are reserved for life. Once both are gone
                 // the pipe cannot become live again, even across a restart.
                 let event = lictor::notice::sample(poll[card_at].revents, T_POLLHUP, || {
                     // SAFETY: one writable byte, only on clean hang-up.
-                    unsafe { t_read(3, [0u8].as_mut_ptr(), 1) }
+                    unsafe { t_read(fd, [0u8].as_mut_ptr(), 1) }
                 });
-                self.card_reader = false;
-                // SAFETY: the inherited slot is removed from future polls.
-                unsafe { t_close(3); }
+                reader = None;
+                // SAFETY: the reader is removed from future polls.
+                unsafe { t_close(fd); }
                 if event == card_notice::Seen::Over {
                     self.screen.lose_card();
                 } else {
