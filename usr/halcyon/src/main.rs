@@ -713,14 +713,15 @@ fn read_layout_file(home: &str, name: &str) -> Option<(String, String)> {
 
 /// The placeholder: a surface minted on the tool's session and created at
 /// focus, so the compositor's own placement (host(): split the focused
-/// leaf) hands the tool a leaf it owns. Destroyed once the skeleton stands.
+/// leaf) hands the tool a leaf it owns. It reads no keys: a `quiet` one leaves
+/// them where they are. Destroyed once the skeleton stands.
 struct Placeholder {
     ctl: i64,
     surface: u32,
 }
 
 impl Placeholder {
-    fn create(tap: &Tap) -> Option<Placeholder> {
+    fn create(tap: &Tap, quiet: &str) -> Option<Placeholder> {
         let ctl = tap.open_rel("surface/new", T_ORDWR);
         if ctl < 0 {
             eprintln!("halcyon: surface/new: {}", ctl);
@@ -743,7 +744,7 @@ impl Placeholder {
                 return None;
             }
         };
-        let mut cmd = format!("create {} {}", PLACEHOLDER_W, PLACEHOLDER_H);
+        let mut cmd = format!("create {} {}{}", PLACEHOLDER_W, PLACEHOLDER_H, quiet);
         let rc = tapestry::send_funded(ctl, PLACEHOLDER_W, PLACEHOLDER_H, &mut cmd);
         if rc < 0 {
             eprintln!("halcyon: placeholder create refused ({})", rc);
@@ -819,10 +820,13 @@ fn layout_restore(name: &str) -> i64 {
     // -- the environment's own (the console, or the session's shell), whose
     // saved position the built part is arranged around.
     let anchor_tile = tap.dump().and_then(|d| d.focused);
+    // A layout that was saved with the focus on the environment's tile (the welcome's shell) leaves it there the
+    // whole time: who types while it is built types into the shell, and not into a pane that nothing reads yet.
+    let quiet = if layout::active_is_env(&saved) { " nofocus" } else { "" };
 
     // 1. The placeholder lands beside the focused tile (the console): its
     //    leaf is the one tile this session may split.
-    let ph = match Placeholder::create(&tap) {
+    let ph = match Placeholder::create(&tap, quiet) {
         Some(p) => p,
         None => return 1,
     };
@@ -846,7 +850,7 @@ fn layout_restore(name: &str) -> i64 {
     //    where the tree grows (and the placeholder's later removal leaves
     //    exactly the tree -- skeleton::anchor_split picks the direction).
     let m0 = skeleton::anchor_split(&tree, outer);
-    let rc = tap.verb(&format!("split {} {}", l1, m0.verb()));
+    let rc = tap.verb(&format!("split {} {}{}", l1, m0.verb(), quiet));
     if rc < 0 {
         eprintln!("halcyon: split of the placeholder's pane refused ({})", rc);
         return 1;
@@ -871,7 +875,11 @@ fn layout_restore(name: &str) -> i64 {
 
     // 3. The skeleton, verb by verb, each result checked against the dump.
     let plan = skeleton::plan(&tree, Some(m0.mode()));
-    let leaf_ids = match build(&plan, anchor, prev, |cmd| tap.verb(cmd), || tap.dump()) {
+    let verb = |cmd: &str| match cmd.starts_with("split ") {
+        true => tap.verb(&format!("{}{}", cmd, quiet)),
+        false => tap.verb(cmd),
+    };
+    let leaf_ids = match build(&plan, anchor, prev, verb, || tap.dump()) {
         Ok(ids) => ids,
         Err(e) => {
             match e {

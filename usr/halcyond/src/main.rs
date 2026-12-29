@@ -1007,7 +1007,8 @@ pub extern "C" fn rs_main() -> i64 {
                         }
                     }
                     ChromeAction::Close { id, count } => {
-                        if count <= 1 {
+                        // The console's own tile is closed only out of a stack.
+                        if Some(id) == chrome.own_pane() && count <= 1 {
                             say!("halcyond: final tile is protected (pane {})", id);
                             status.notify("FINAL TILE IS PROTECTED", true);
                         } else if Some(id) == chrome.own_pane() && t.running() {
@@ -1036,7 +1037,7 @@ pub extern "C" fn rs_main() -> i64 {
                                 .map(|s| alloc::string::String::from(s.trim()))
                                 .unwrap_or_default()
                         };
-                        menus.open(tile_menu(id, &name, count, false), x, y, (x, y, 0, 0), &sheet, &mut gs);
+                        menus.open(tile_menu(id, &name, Some(id) != chrome.own_pane() || count > 1, false), x, y, (x, y, 0, 0), &sheet, &mut gs);
                     }
                     ChromeAction::OpenShell(_) => {}
                 }
@@ -1291,7 +1292,7 @@ pub extern "C" fn rs_main() -> i64 {
                                     .map_or(1, |x| x.count)
                             })
                             .unwrap_or(1);
-                        if count <= 1 {
+                        if Some(id) == chrome.own_pane() && count <= 1 {
                             say!("halcyond: final tile is protected (pane {})", id);
                             status.notify("FINAL TILE IS PROTECTED", true);
                         } else if chromeset::pane_verb(troot, id, "close") {
@@ -1407,7 +1408,7 @@ pub extern "C" fn rs_main() -> i64 {
                             // the dialog opened: the final-tile protection must
                             // hold against the CURRENT tree. Super+Q carries no
                             // such protection (6.5): it is the structural act.
-                            if protected && session::tile_count(troot, id) <= 1 {
+                            if protected && Some(id) == chrome.own_pane() && session::tile_count(troot, id) <= 1 {
                                 status.notify("FINAL TILE IS PROTECTED", true);
                             } else if chromeset::pane_verb(troot, id, "close") {
                                 relayout = true;

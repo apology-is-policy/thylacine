@@ -21,7 +21,7 @@ hazards: []
 abis: []
 design: ["docs/TAPESTRY.md"]
 created: 2026-08-04
-updated: 2026-12-26
+updated: 2026-12-29
 ---
 ## The re-attach's pace (December 15, M86 d)
 
@@ -377,7 +377,11 @@ Per surface: `pixels()` hands out the current draw slot as a mutable pixel
 slice. `present(rect)` (or `present_rects` / `present_hold`) pushes it,
 waits for that submission's completion, and rotates to the next slot.
 `handle_configure(ev)` absorbs the compositor's redraw and resize requests,
-returning whether the geometry changed.
+returning whether the geometry changed. `display_scale()` is the display's
+scale in percent, for a client that sizes its own text by it
+(HALCYON-SCALE 4): one read of the ring's global `ctl`, and 100 when that
+cannot be read or names none, so an older compositor reads as unscaled. It is
+asked, not told: a client asks at its start and at every configure.
 
 Per ring: `wait()` blocks until ANY surface on the ring has an event, then
 routes every reaped completion to its surface's queue; `poll()` reaps

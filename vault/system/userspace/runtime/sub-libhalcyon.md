@@ -1061,6 +1061,12 @@ same REFUSED notes), and nothing at all is legacy from the built-in tier. A
 profile tier that exists but cannot be read fails the restore (`read_theme`
 says why) rather than guessing a profile and building the wrong tree.
 
+**It builds beside a person who types.** When the layout was saved with the focus on the
+environment's own tile (`layout::active_is_env`; the welcome's shell), the tool's placeholder
+is created and every split made with `nofocus` ([[sub-tapestryd]]), so the shell has the keys
+from the login on. Otherwise the focus went to each new leaf in turn, and what was typed in
+the first second went to panes that no program read yet.
+
 ## The tool's help named a path ut does not expand (2026-09-29)
 
 `halcyon`'s usage text and the welcome tour named the user's files as

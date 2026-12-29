@@ -83,10 +83,27 @@ pub fn when_none_is_left(runs: bool, waits: bool, seen: Seen) -> Next {
     }
 }
 
+/// Whether `id` is the last tile of all, which `x` and the menu's Close leave
+/// (HALCYON-INSTRUMENT 6.5): the session's one terminal, on whatever workspace,
+/// so that closing it would end the session. `have`: the session's terminals. The
+/// layout cannot say it: the console's pane keeps its workspace alive without a
+/// tile, and a program's own pane beside the last terminal goes with the session.
+pub fn ends_the_session<'a>(mut have: impl Iterator<Item = &'a u32>, id: u32) -> bool {
+    have.next() == Some(&id) && have.next().is_none()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn only_the_sessions_one_terminal_is_protected() {
+        assert!(ends_the_session([3].iter(), 3));
+        assert!(!ends_the_session([3, 7].iter(), 3) && !ends_the_session([3, 7].iter(), 7));
+        assert!(!ends_the_session([3].iter(), 7), "a program's own pane");
+        assert!(!ends_the_session([].iter(), 3));
+    }
 
     #[test]
     fn the_layout_is_read_once_before_the_session_ends() {
