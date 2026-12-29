@@ -255,7 +255,9 @@ The bin's shared state: libthyla-rs's growable `ThylaAlloc` ([[sub-thyla-heap]];
 until B-1c a fixed 32 MiB `ThylaAllocN`, because the 4 MiB default could not hold
 one capped `ScrollOff` and its two serializations -- B-F4),
 `typed: Mutex<Typed>`, what the master has not taken ([[sub-ptyhold]]),
-`resize: Mutex<Resize>`, a size and the room for it, and a relaxed atomic, `app_cursor`. The input thread offers it
+`resize: Mutex<Resize>`, a size and the room for it, `palette: Mutex<Option<Palette>>`, the
+last one posted, and two atomics: `app_cursor`, relaxed, and `binding`, the identity that
+both threads swap (`rebind`, `unbind`). The input thread offers it
 again while it listens, so a resize or a `^C` behind a refused key is not held up. The
 output thread's replies go behind what is held; with nothing held they are written at
 once, with 200 tries, for the input thread may be asleep.

@@ -1650,9 +1650,12 @@ and the tile's pts host is told the new palette over the down wire
 (`Input::Palette`, a new record) and remaps its own screen the same way
 (`Vt::set_palette`, aurora's `set_theme` generalised), so the seam's next
 diff agrees with the tile's, and what the host writes before it has heard is
-remapped as it arrives, so no row of the old ink stays in the history; a raw full-screen program's own truecolor
+remapped as it arrives, so that no row of the old ink stays in the history
+(but for more than eight picks at once, and for a theme that differs from the
+last in its ANSI colours alone); a raw full-screen program's own truecolor
 pixels stay its own, reported by nothing since nothing can tell them
-apart. `/env/HALCYON_PALETTE` is re-published for FUTURE spawns; a
+apart — but for those that are a palette's, the known cost again, and here
+also a palette's that was picked and left while the host was behind. `/env/HALCYON_PALETTE` is re-published for FUTURE spawns; a
 RUNNING program is not reached (per-Proc `/env`; nora reads it at start
 only — §13). The rail's name and swatch, the headers, the footer and the
 placards repaint from the new sheet. Then, on the session seat, `$HOME/lib/

@@ -29,12 +29,13 @@
 //     thread to resize its vt; Rebind -> a fresh interaction binding, announced
 //     on fd 1. What the pts refuses it holds and offers again (ptyhold::typed), and
 //     goes on listening.
-// The two directions share one lock-free flag (DECCKM state), benign-racy by
+// The two directions share a lock-free flag (DECCKM state), benign-racy by
 // terminal-mux convention: a mode flip observed one key late is cosmetic and
-// self-corrects. A size and a palette cross whole, each under its lock, and the
-// last one posted counts. Both write fd 1, each whole
-// frame under its lock, because a quiet program leaves the output thread parked
-// in its master read and a rebind's announcement cannot wait for it.
+// self-corrects; and the binding's identity, which either swaps whole. A size and
+// a palette cross whole, each under its lock, and the last one posted counts. Both
+// write fd 1, each whole frame under its lock, because a quiet program leaves the
+// output thread parked in its master read and a rebind's announcement cannot wait
+// for it.
 
 #![no_std]
 #![no_main]

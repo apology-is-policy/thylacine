@@ -20,7 +20,7 @@
 // `Transcript::feed` the console path uses (14.11.4), so the format-fuzz surface
 // (parsing an untrusted per-tile stream) is one parser, audited once.
 
-use alloc::collections::{BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -135,6 +135,26 @@ fn first_piece(laid: &LaidBlock, y: i32, top: i32) -> Option<Piece> {
         let picture = laid.pictures.iter().copied().find(shows);
         line.into_iter().chain(picture).min_by_key(|p| p.y)
     })
+}
+
+/// The history and the live tail as one flow, laid for a view.
+struct Flow {
+    width: i32,
+    live: LaidBlock,
+    /// The tail's block, if a picture among its cells asks for them again.
+    live_b: Option<Block>,
+    /// A grid row -> (logical line, row in it, start column).
+    prov: Vec<(usize, usize, usize)>,
+    /// Where the history ends, and how far behind that the tail begins.
+    total: i32,
+    tail_gap: i32,
+    height: i32,
+}
+
+/// Of a flow, the blocks that were asked where their rows lie: by their keys.
+struct Seen<'a> {
+    flow: &'a Flow,
+    laid: BTreeMap<u64, LaidBlock>,
 }
 
 /// One block's place in the tile's flow.
@@ -919,6 +939,233 @@ impl Tile {
         repaint
     }
 
+    /// Lay the flow for a view `w` wide and `viewh` high, with `ended` more at
+    /// its end.
+    fn flow(&mut self, w: usize, viewh: i32, ended: i32, sheet: &Sheet, gs: &mut GlyphSource) -> Flow {
+        let widthi = w as i32;
+        // PL-4: the live grid renders PROPORTIONALLY as the normal-mode tail
+        // (HALCYON 14.13) -- its soft-wrapped rows joined into logical lines
+        // and re-wrapped at the tile width, replacing the fixed mono grid.
+        // Laid only through the content rows so a screen of trailing blanks
+        // below the prompt is not painted (the bottom-anchored view would else
+        // float the prompt mid-tile). `prov` maps a grid row -> (logical line,
+        // start col).
+        let (live_b, prov) = self.live_block();
+        // 7.7: the indicator's lane is reserved INSIDE the viewport on
+        // overflow, so the layout width follows the last frame's decision
+        // and a flip re-lays once, here. Stable, because narrowing never
+        // shortens wrapped content: what overflows at the full width
+        // overflows at the narrower one, and what fits at the narrower fits
+        // at the full. Nothing under legacy (the lane is 0).
+        let lane = crate::indicator::lane(sheet);
+        let mut passes = 0u8;
+        let (lay_w, live_lb, total, tail_gap, content_h) = loop {
+            passes += 1;
+            let lay_w = widthi - if self.lane { lane } else { 0 };
+            // The history and the tail are ONE flow, so that a row which leaves
+            // the screen keeps its place. After a clear the tail is a page of
+            // its own.
+            self.laid_last += self.sync_heights(lay_w, &live_b, sheet, gs);
+            // All its lines, for a click finds its cell among them, and no
+            // picture: one can be taller than the view.
+            let live_lb = self.lay_tail(&live_b, lay_w, sheet, gs, View::Text);
+            self.laid_last += 1;
+            self.laid_lines_last += live_lb.lines.len();
+            // The exact content height from the cached heights: the top
+            // padding, every block, the tail, and the bottom padding.
+            let total = self.heights.iter().fold(sheet.pad_top, |y, at| y + at.height);
+
+            // HALCYON 14.13: after a clear the live tail starts where a fresh
+            // tile's does -- under its own top padding, the history ending at
+            // the view's top edge with a full view reserved below it --
+            // whatever the typeface metrics. A tile with no history is laid
+            // that way already.
+            let pin = self.pinned && total > sheet.pad_top;
+            let tail_gap = if pin { sheet.pad_top } else { 0 };
+            let natural = total
+                + tail_gap
+                + live_lb.height
+                + ended
+                + sheet.pad_bottom;
+            let content_h = if pin {
+                natural.max(viewh + total)
+            } else {
+                natural
+            };
+            let overflow = content_h > viewh;
+            if lane == 0 {
+                // No indicator on this sheet (legacy, or a switch back to
+                // it): the flag clears so a later Instrument sheet decides
+                // afresh rather than inheriting a stale reservation.
+                self.lane = false;
+                break (lay_w, live_lb, total, tail_gap, content_h);
+            }
+            if overflow == self.lane {
+                break (lay_w, live_lb, total, tail_gap, content_h);
+            }
+            // BOUNDED (r2 B-F1): the loop rested on "narrowing never
+            // shortens", and a layout rule that was not monotone in the
+            // width spun it forever -- the renderer never presented again.
+            // When the two widths disagree the lane WINS: a reserved lane
+            // over content that fits paints no thumb and costs 8 px; an
+            // unreserved one over content that overflows hides the thumb.
+            // Pass 2 laid with the lane is final; pass 2 laid without it
+            // lays once more WITH it (pass 3), which is final by the same
+            // rule -- and the next frame starts from the lane, so the
+            // picture is stable across frames, never a per-frame flip.
+            if passes >= 2 {
+                if self.lane {
+                    break (lay_w, live_lb, total, tail_gap, content_h);
+                }
+                self.lane = true;
+                continue;
+            }
+            self.lane = overflow;
+        };
+        self.lane_passes = passes;
+        let live_b = (!live_lb.keeps(0, live_lb.height)).then_some(live_b);
+        Flow { width: lay_w, live: live_lb, live_b, prov, total, tail_gap, height: content_h }
+    }
+
+    /// Where a row is in the flow: its top and its height. None for one that
+    /// shows nothing.
+    fn span_of(&self, m: &Mark, flow: &Flow, sheet: &Sheet, gs: &mut GlyphSource) -> Option<(i32, i32)> {
+        if m.block == GRID_KEY {
+            let sp = live_row_spans(&flow.live, &flow.prov, m.item, self.grid.dims().0);
+            let (&(y0, _), &(y1, h1)) = (sp.first()?, sp.last()?);
+            return Some((flow.total + flow.tail_gap + y0, (y1 + h1) - y0));
+        }
+        let mut rel = sheet.pad_top;
+        for (key, b, at) in self.stands() {
+            if key == m.block {
+                let lb = self.lay_at(b, at, flow.width, sheet, gs, View::NONE, Some((m.item, m.row)));
+                return Some(match lb.row {
+                    Some((ly, lh)) => (rel + ly, lh),
+                    None => (rel, at.height.max(1)),
+                });
+            }
+            rel += at.height;
+        }
+        None
+    }
+
+    /// What stands over the view, and the last line of a program that ended.
+    fn ends(&self, sheet: &Sheet, gs: &mut GlyphSource) -> (i32, Option<(i32, i32)>) {
+        // HALCYON-INSTRUMENT 14.6, under the Instrument profile only (the
+        // legacy affordance is byte-identical): a DISCONNECTED tile's body
+        // is prepended a notice strip, so the view starts below it; an
+        // ENDED tile's content grows by its final line.
+        let inst = sheet.profile == libhalcyon::instrument::Profile::Instrument;
+        match self.fate {
+            crate::chrome::Fate::Disconnected if inst => (notice_strip_h(sheet, gs), None),
+            crate::chrome::Fate::Ended(code) if inst => (0, Some((code, ended_line_h(sheet, gs)))),
+            _ => (0, None),
+        }
+    }
+
+    /// The wheel took the view from `was` to `scroll_up`, and the cursor of a
+    /// Normal-mode selection goes with it: to stay on its row while that is in
+    /// view, or fills it, and else to go to the next one towards the view that
+    /// is. By a count of rows it would pull the view over a row that is higher
+    /// than the wheel's step. Between two such rows neither is in view: the view
+    /// goes to the end of the one before it goes to the other.
+    ///
+    /// A block is laid once here for all its rows, and none that is out of view
+    /// but those of the row that the cursor leaves and of the one it goes to.
+    #[allow(clippy::too_many_arguments)]
+    pub fn follow(
+        &mut self,
+        w: usize,
+        h: usize,
+        gs: &mut GlyphSource,
+        sheet: &Sheet,
+        was: i32,
+        scroll_up: &mut i32,
+        rows: &crate::select::Rows,
+        cursor: usize,
+    ) -> usize {
+        use core::cmp::Ordering;
+        if rows.is_empty() || !self.holds_normal_frame() {
+            return cursor;
+        }
+        // The last frame's tail: this one takes its room, as the paint's will.
+        self.live_laid = None;
+        let (top, ended) = self.ends(sheet, gs);
+        let viewh = h as i32 - top;
+        let flow = self.flow(w, viewh, ended.map_or(0, |(_, lh)| lh), sheet, gs);
+        *scroll_up = (*scroll_up).clamp(0, (flow.height - viewh).max(0));
+        let su = *scroll_up;
+        let mut seen = Seen { flow: &flow, laid: BTreeMap::new() };
+        let last = rows.len() - 1;
+        let cursor = cursor.min(last);
+        // The view nearest to that which has a row in it.
+        let near = |(y, h): (i32, i32)| bring_into_view(su, flow.height - y - h, h, viewh);
+        let edge = near(self.place_in(&mut seen, rows, cursor, None, sheet, gs));
+        // Whether the view would have to go up to a row, down to it, or neither.
+        let from = edge.cmp(&su);
+        // The rows are in the order of their places: the first one, or the last,
+        // of which that is not so.
+        let (mut out, mut end) = match from {
+            Ordering::Equal => return cursor,
+            Ordering::Less => (cursor, 0),
+            Ordering::Greater => (cursor, last),
+        };
+        let view = (flow.height - su - viewh, flow.height - su);
+        while out.abs_diff(end) > 1 {
+            let mid = out.midpoint(end);
+            if near(self.place_in(&mut seen, rows, mid, Some(view), sheet, gs)).cmp(&su) == from {
+                out = mid;
+            } else {
+                end = mid;
+            }
+        }
+        *scroll_up = near(self.place_in(&mut seen, rows, end, None, sheet, gs));
+        self.laid_last += seen.laid.len();
+        let over = |to: i32| to.abs_diff(was) > viewh.max(0) as u32;
+        if edge != was && over(*scroll_up) && !over(su) {
+            *scroll_up = edge;
+            return cursor;
+        }
+        end
+    }
+
+    /// Where flat row `i` is in the flow: its top and its height. With `view`,
+    /// its block's for a row of one that is out of it: on the same side.
+    fn place_in(&self, seen: &mut Seen, rows: &crate::select::Rows, i: usize, view: Option<(i32, i32)>, sheet: &Sheet,
+        gs: &mut GlyphSource) -> (i32, i32) {
+        let flow = seen.flow;
+        let tail = flow.total + flow.tail_gap;
+        let Some((fr, of)) = rows.get(&self.scrollback, i).and_then(|fr| Some((fr, block_key(&self.scrollback, fr)?))) else {
+            return (tail, 0);
+        };
+        if of == GRID_KEY {
+            let cols = self.grid.dims().0;
+            // A row of the screen behind its text is where that ends.
+            let ends = |(y, h): (i32, i32), at: usize| if at == fr.item { (tail + y, h) } else { (tail + y + h, 0) };
+            return (0..=fr.item)
+                .rev()
+                .find_map(|at| {
+                    let sp = live_row_spans(&flow.live, &flow.prov, at, cols);
+                    let (&(y0, _), &(y1, h1)) = (sp.first()?, sp.last()?);
+                    Some(ends((y0, y1 + h1 - y0), at))
+                })
+                .unwrap_or((tail, 0));
+        }
+        let mut rel = sheet.pad_top;
+        for (key, b, at) in self.stands() {
+            if key == of {
+                if view.is_some_and(|(top, end)| rel + at.height <= top || rel >= end) {
+                    return (rel, at.height);
+                }
+                let laid = seen.laid.entry(key).or_insert_with(|| self.lay_at(b, at, flow.width, sheet, gs, View::Places, None));
+                let (y, h) = laid.place_of(fr.item, fr.row).unwrap_or((0, at.height.max(1)));
+                return (rel + y, h);
+            }
+            rel += at.height;
+        }
+        (tail, 0)
+    }
+
     /// Paint the tile into `cart` (HALCYON.md 14.11.3). Returns the total
     /// content height in px (for scroll clamping by the caller).
     ///
@@ -1018,23 +1265,7 @@ impl Tile {
         self.laid_lines_last = 0;
         self.laid_items_last = 0;
         self.frame.clear();
-        // HALCYON-INSTRUMENT 14.6, under the Instrument profile only (the
-        // legacy affordance is byte-identical): a DISCONNECTED tile's body
-        // is prepended a notice strip, so the view starts below it; an
-        // ENDED tile's content grows by its final line.
-        let top = if inst && self.fate == crate::chrome::Fate::Disconnected {
-            notice_strip_h(sheet, gs)
-        } else {
-            0
-        };
-        let ended_line = if inst {
-            match self.fate {
-                crate::chrome::Fate::Ended(code) => Some((code, ended_line_h(sheet, gs))),
-                _ => None,
-            }
-        } else {
-            None
-        };
+        let (top, ended_line) = self.ends(sheet, gs);
 
         if !self.holds_normal_frame() {
             // The tail is the mono grid -- the app's last frame too, until the
@@ -1050,88 +1281,8 @@ impl Tile {
         let widthi = w as i32;
         let view_end = h as i32;
         let viewh = h as i32 - top;
-        // PL-4: the live grid renders PROPORTIONALLY as the normal-mode tail
-        // (HALCYON 14.13) -- its soft-wrapped rows joined into logical lines
-        // and re-wrapped at the tile width, replacing the fixed mono grid.
-        // Laid only through the content rows so a screen of trailing blanks
-        // below the prompt is not painted (the bottom-anchored view would else
-        // float the prompt mid-tile). `prov` maps a grid row -> (logical line,
-        // start col).
-        let (live_b, prov) = self.live_block();
-        // 7.7: the indicator's lane is reserved INSIDE the viewport on
-        // overflow, so the layout width follows the last frame's decision
-        // and a flip re-lays once, here. Stable, because narrowing never
-        // shortens wrapped content: what overflows at the full width
-        // overflows at the narrower one, and what fits at the narrower fits
-        // at the full. Nothing under legacy (the lane is 0).
-        let lane = crate::indicator::lane(sheet);
-        let mut passes = 0u8;
-        let (lay_w, live_lb, total, tail_gap, content_h) = loop {
-            passes += 1;
-            let lay_w = widthi - if self.lane { lane } else { 0 };
-            // The history and the tail are ONE flow, so that a row which leaves
-            // the screen keeps its place. After a clear the tail is a page of
-            // its own.
-            self.laid_last += self.sync_heights(lay_w, &live_b, sheet, gs);
-            // All its lines, for a click finds its cell among them, and no
-            // picture: one can be taller than the view.
-            let live_lb = self.lay_tail(&live_b, lay_w, sheet, gs, View::Text);
-            self.laid_last += 1;
-            self.laid_lines_last += live_lb.lines.len();
-            // The exact content height from the cached heights: the top
-            // padding, every block, the tail, and the bottom padding.
-            let total = self.heights.iter().fold(sheet.pad_top, |y, at| y + at.height);
-
-            // HALCYON 14.13: after a clear the live tail starts where a fresh
-            // tile's does -- under its own top padding, the history ending at
-            // the view's top edge with a full view reserved below it --
-            // whatever the typeface metrics. A tile with no history is laid
-            // that way already.
-            let pin = self.pinned && total > sheet.pad_top;
-            let tail_gap = if pin { sheet.pad_top } else { 0 };
-            let natural = total
-                + tail_gap
-                + live_lb.height
-                + ended_line.map_or(0, |(_, lh)| lh)
-                + sheet.pad_bottom;
-            let content_h = if pin {
-                natural.max(viewh + total)
-            } else {
-                natural
-            };
-            let overflow = content_h > viewh;
-            if lane == 0 {
-                // No indicator on this sheet (legacy, or a switch back to
-                // it): the flag clears so a later Instrument sheet decides
-                // afresh rather than inheriting a stale reservation.
-                self.lane = false;
-                break (lay_w, live_lb, total, tail_gap, content_h);
-            }
-            if overflow == self.lane {
-                break (lay_w, live_lb, total, tail_gap, content_h);
-            }
-            // BOUNDED (r2 B-F1): the loop rested on "narrowing never
-            // shortens", and a layout rule that was not monotone in the
-            // width spun it forever -- the renderer never presented again.
-            // When the two widths disagree the lane WINS: a reserved lane
-            // over content that fits paints no thumb and costs 8 px; an
-            // unreserved one over content that overflows hides the thumb.
-            // Pass 2 laid with the lane is final; pass 2 laid without it
-            // lays once more WITH it (pass 3), which is final by the same
-            // rule -- and the next frame starts from the lane, so the
-            // picture is stable across frames, never a per-frame flip.
-            if passes >= 2 {
-                if self.lane {
-                    break (lay_w, live_lb, total, tail_gap, content_h);
-                }
-                self.lane = true;
-                continue;
-            }
-            self.lane = overflow;
-        };
-        self.lane_passes = passes;
-        // Its cells are laid; only a picture among them asks for them again.
-        let live_b = (!live_lb.keeps(0, live_lb.height)).then_some(live_b);
+        let flow = self.flow(w, viewh, ended_line.map_or(0, |(_, lh)| lh), sheet, gs);
+        let (lay_w, total, tail_gap, content_h) = (flow.width, flow.total, flow.tail_gap, flow.height);
         let live_cols = self.grid.dims().0;
 
         // A reader in the history stays where they are (HALCYON-INSTRUMENT
@@ -1166,9 +1317,10 @@ impl Tile {
                     // One that left the grid and is held as half of a line
                     // goes on in the first row.
                     let g = nth.saturating_sub(self.scrollback.rows_left());
-                    let g = usize::try_from(g).unwrap_or(usize::MAX).min(prov.len().saturating_sub(1));
-                    prov.get(g)
-                        .and_then(|&(item, row, _)| piece_at(&live_lb, item, row, was.col))
+                    let g = usize::try_from(g).unwrap_or(usize::MAX).min(flow.prov.len().saturating_sub(1));
+                    flow.prov
+                        .get(g)
+                        .and_then(|&(item, row, _)| piece_at(&flow.live, item, row, was.col))
                         .map(|(y, h)| Some((total + tail_gap + y, h)))
                 }
                 Place::Row { .. } => None,
@@ -1186,31 +1338,13 @@ impl Tile {
         // The mark's row drags the view: locate its content-relative span
         // (from the cached heights) and adjust scroll_up so it is visible.
         if let Some(m) = mark {
-            let mut rel = sheet.pad_top;
-            let mut span: Option<(i32, i32)> = None;
-            for (key, b, at) in self.stands() {
-                if key == m.block {
-                    let lb = self.lay_at(b, at, lay_w, sheet, gs, View::NONE, Some((m.item, m.row)));
-                    span = Some(match lb.row {
-                        Some((ly, lh)) => (rel + ly, lh),
-                        None => (rel, at.height.max(1)),
-                    });
-                    break;
-                }
-                rel += at.height;
-            }
-            if span.is_none() && m.block == GRID_KEY {
-                let sp = live_row_spans(&live_lb, &prov, m.item, live_cols);
-                if let (Some(&(y0, _)), Some(&(y1, h1))) = (sp.first(), sp.last()) {
-                    span = Some((total + tail_gap + y0, (y1 + h1) - y0));
-                }
-            }
-            if let Some((r, lh)) = span {
+            if let Some((r, lh)) = self.span_of(&m, &flow, sheet, gs) {
                 *scroll_up = bring_into_view(*scroll_up, content_h - r - lh, lh, viewh);
             }
         }
         *scroll_up = (*scroll_up).clamp(0, (content_h - viewh).max(0));
         let su = *scroll_up;
+        let Flow { live: live_lb, live_b, prov, .. } = flow;
         let y0 = top
             + if content_h <= viewh {
                 0
@@ -1716,7 +1850,8 @@ fn live_row_spans(
             continue;
         }
         let shown = line.cols();
-        if shown.start < end && shown.end > start {
+        // A row with nothing in it has its line all the same.
+        if shown.start < end && shown.end > start || shown.is_empty() && shown.start == start {
             spans.push((line.y, line.h));
         }
     }
@@ -2922,6 +3057,47 @@ mod tests {
         }
     }
 
+    /// 9.4: a line of which half has left the screen when a theme is picked is of
+    /// one ink when it lands, whenever the terminal hears of the theme.
+    #[test]
+    fn half_a_line_is_not_left_in_the_old_theme() {
+        let (old, new) = (vt::BONFIRE, vt::PARCHMENT);
+        let has = |p: &vt::Palette, c: u32| c == p.fg || c == p.bg || p.ansi.contains(&c);
+        for at_once in [true, false] {
+            let mut v = vt::Vt::with_palette(20, 4, old);
+            v.set_capture_events(true);
+            let mut p = kaua_term::Producer::new(&v);
+            let mut t = Tile::new(20, 4, old);
+            let said = String::from("one\r\ntwo\r\n\x1b[31m") + &"word ".repeat(20);
+            seam_step(&mut t, &mut p, &mut v, said.as_bytes());
+            t.set_palette(old, new);
+            let hear = |t: &mut Tile, p: &mut kaua_term::Producer, v: &mut vt::Vt| {
+                v.set_palette(new);
+                let mut out = Vec::new();
+                p.reemit(v, &mut |x| out.extend(kaua_term::records(x)));
+                out.into_iter().for_each(|rec| t.apply(rec));
+            };
+            if at_once {
+                hear(&mut t, &mut p, &mut v);
+            }
+            seam_step(&mut t, &mut p, &mut v, b"end\x1b[m\r\n1\r\n2\r\n3\r\n4\r\n");
+            if !at_once {
+                hear(&mut t, &mut p, &mut v);
+            }
+            let b = t.scrollback.open_block();
+            let line = b.items.iter().find_map(|i| match i {
+                Item::Line(l) if l.cells.len() > 100 => Some(l),
+                _ => None,
+            });
+            let line = line.expect("premise: the long line is one line of the history");
+            for (n, c) in line.cells.iter().enumerate() {
+                let st = &b.styles[c.style as usize];
+                assert_eq!((st.fg, st.bg), (new.ansi[1], new.bg), "heard at once {at_once}: letter {n}");
+                assert!(!has(&old, st.fg) && !has(&old, st.bg), "premise: the themes share no colour here");
+            }
+        }
+    }
+
     /// What `said` comes to in the output zone of a tile, on the screen and once
     /// it has left it: the items, a table by its columns' spec and its rows.
     fn shown_and_kept(said: &str) -> [Vec<String>; 2] {
@@ -3626,9 +3802,14 @@ mod tests {
             ("a colour for each letter", String::new(), (0..90).map(|i| alloc::format!("\x1b[38;2;{i};0;0mx")).collect::<String>() + "\r\n"),
             ("short objects", String::new(), obj("p", "r").repeat(50) + "\r\n"),
             ("paths", String::new(), obj("path", "/usr/lib/x").repeat(50) + "\r\n"),
+            ("a zone for each line", String::new(), String::from("ab\r\n") + &z("/zone") + &z("zone;k=output")),
+            ("a zone for each line in colours", String::new(), String::from("\x1b[31ma\x1b[32mb\x1b[33mc\x1b[34md\x1b[35me\x1b[m\r\n") + &z("/zone") + &z("zone;k=output")),
+            ("a zone for each line behind a rule", String::new(), z("rule") + "ab\r\n" + &z("/zone") + &z("zone;k=output")),
+            ("a prompt, a command and its line", String::new(), z("/zone") + &z("zone;k=prompt") + "$ ls\r\n" + &z("/zone") + &z("zone;k=output") + &z("mark;k=cmd;text=ls") + "ab\r\n" + &z("mark;k=exit;code=1")),
+            ("zones that say nothing", String::new(), z("mark;k=exit;code=1") + &z("/zone") + &z("zone;k=output")),
         ];
         for (what, first, each) in shapes {
-            let (t, _, held) = crate::short::peak(|| {
+            let (mut t, _, held) = crate::short::peak(|| {
                 let mut v = vt::Vt::with_palette(100, 5, libhalcyon::theme::daylight_palette());
                 v.set_capture_events(true);
                 let mut p = kaua_term::Producer::new(&v);
@@ -3636,7 +3817,7 @@ mod tests {
                 t.set_content_budget(8 << 20);
                 seam_step(&mut t, &mut p, &mut v, (z("zone;k=output") + &first).as_bytes());
                 let each = each.repeat(40);
-                let fits = |t: &Tile| t.scrollback.rows_dropped() == 0;
+                let fits = |t: &Tile| t.scrollback.rows_dropped() == 0 && t.scrollback.frozen_blocks().len() < crate::transcript::DEFAULT_MAX_BLOCKS;
                 while fits(&t) && !(what.starts_with("text, ") && t.scrollback.stored_cost() > 7 << 19) {
                     seam_step(&mut t, &mut p, &mut v, each.as_bytes());
                 }
@@ -3648,9 +3829,236 @@ mod tests {
                 }
                 t
             });
-            let (charged, held) = (t.scrollback.stored_cost(), held as usize);
-            assert!(charged > 3 << 20 && charged <= t.scrollback.max_cost() + (256 << 10), "premise: {what}: {charged}");
-            assert!(held <= charged + charged / 8, "{what}: {held} bytes of the heap for {charged}");
+            let (charged, blocks) = (t.scrollback.stored_cost(), t.scrollback.frozen_blocks().len());
+            let full = charged > 3 << 20 || blocks == crate::transcript::DEFAULT_MAX_BLOCKS;
+            assert!(full && charged <= t.scrollback.max_cost() + (256 << 10), "premise: {what}: {charged}");
+            // What goes with the history was its own. The rest is a tile's that has none, and
+            // what that is charged.
+            let ((), _, gone) = crate::short::peak(|| t.scrollback.forget(&Default::default()));
+            let (history, rest) = ((-gone) as usize, held + gone);
+            assert!(history <= charged + charged / 8, "{what}: {history} bytes of the heap for {charged}");
+            // The styles of the zone that goes on are charged when it ends.
+            let styles = t.scrollback.open_block().styles.capacity() * core::mem::size_of::<crate::transcript::Style>();
+            let left = (t.scrollback.stored_cost() + styles) as isize;
+            assert!(rest < (256 << 10) + left, "{what}: {rest} beside the history, {left} charged");
+        }
+    }
+
+    /// A program may go on with one table for as long as it likes. An empty cell
+    /// keeps its column in every row of it, in the least history that a tile has.
+    #[test]
+    fn an_empty_cell_keeps_its_column_in_a_long_table() {
+        let z = |b: &str| alloc::format!("\x1b]1936;v1;{b}\x1b\\");
+        let cell = |s: &str| z("cell") + s + &z("/cell") + " ";
+        let mut v = vt::Vt::with_palette(60, 6, libhalcyon::theme::daylight_palette());
+        v.set_capture_events(true);
+        let mut p = kaua_term::Producer::new(&v);
+        let mut t = daylight_tile(60, 6);
+        t.set_content_budget(1 << 20);
+        seam_step(&mut t, &mut p, &mut v, (z("zone;k=output") + &z("table;cols=lll;hdr=1")).as_bytes());
+        let mut seen = 0;
+        for n in 0..6000 {
+            let row = z("row") + &cell(&alloc::format!("a{n}")) + &cell("") + &cell("c") + &z("/row") + "\r\n";
+            seam_step(&mut t, &mut p, &mut v, row.as_bytes());
+            if n % 500 != 499 {
+                continue;
+            }
+            for it in t.scrollback.frozen_blocks().iter().chain([t.scrollback.open_block()]).flat_map(|b| &b.items) {
+                let Item::Table(m) = it else { panic!("premise: a table") };
+                for r in &m.rows {
+                    let lens: Vec<usize> = r.iter().map(Vec::len).collect();
+                    assert!(lens.len() == 3 && lens[0] > 1 && lens[1..] == [0, 1], "after {n} rows: {lens:?}");
+                    seen += 1;
+                }
+            }
+        }
+        assert!(seen > 6000, "premise: {seen}");
+    }
+
+    /// A tile with what is higher than its view: a picture, a line, a `pre`, a
+    /// table; with empty rows on its screen, behind text and before it, and two
+    /// that are not shown. In one zone, or each in one of its own.
+    fn tall_things(sheet: &Sheet, zones: bool) -> Tile {
+        let z = |b: &str| alloc::format!("\x1b]1936;v1;{b}\x1b\\");
+        let lines = |a: usize, b: usize| (a..b).map(|i| alloc::format!("line {i}\r\n")).collect::<String>();
+        let picture = |i: u32| z(&alloc::format!("obj;type=inline-image;ref={i:032x}")) + "caption" + &z("/obj") + "\r\n";
+        let mut v = vt::Vt::with_palette(40, 8, sheet.theme.terminal);
+        v.set_capture_events(true);
+        let mut p = kaua_term::Producer::new(&v);
+        let mut t = Tile::new(40, 8, sheet.theme.terminal);
+        let cell = |i: usize| z("cell") + &alloc::format!("cell {i}") + &z("/cell") + " ";
+        let parts = [
+            lines(0, 9),
+            picture(1),
+            picture(2),
+            lines(9, 12),
+            "a long line ".repeat(90) + "\r\n\r\n",
+            picture(3),
+            z("pre") + &lines(12, 60) + &z("/pre"),
+            z("table;cols=lr") + &(0..40).map(|i| z("row") + &cell(i) + &cell(i * i) + &z("/row") + "\r\n").collect::<String>() + &z("/table"),
+            lines(60, 64),
+            picture(4),
+            String::from("\r\n\r\nend\r\n\r\n\r\n\x1b[2A"),
+        ];
+        let said = parts.join(&if zones { z("/zone") + &z("zone;k=output") } else { String::new() });
+        seam_step(&mut t, &mut p, &mut v, (z("zone;k=prompt") + "$ " + &seam_command("view", &said)).as_bytes());
+        for (i, h) in [(1, 900), (2, 700), (3, 60), (4, 900)] {
+            assert!(t.place_image(i, 64, h, vec![0xFF33_6699; 64 * h as usize]));
+        }
+        t
+    }
+
+    /// The wheel in Normal mode shows a reader all there is, up and down: the
+    /// view goes on by no less than a step, and every line and picture is in it.
+    #[test]
+    fn the_wheel_goes_over_nothing_in_normal_mode() {
+        let (w, h) = (264usize, 200usize);
+        for (n, sheet) in both_profiles().iter().flat_map(|s| [s, s]).enumerate() {
+            let mut gs = GlyphSource::new_vendored(1024);
+            let mut cart = Cartoon::new();
+            let mut t = tall_things(sheet, n % 2 == 1);
+            assert_eq!(t.scrollback.frozen_blocks().len() > 7, n % 2 == 1, "premise: each in a block of its own");
+            let step = 3 * gs.mono_cell().1;
+            let flat = Rows::of(&t.scrollback, t.grid.dims().1);
+            let mut sel = crate::select::Sel::at(flat.len() - 3, crate::select::Stamp::of(&t.scrollback, &flat));
+            let mut su = 0;
+            let top = t.render(&mut cart, w, h, &mut gs, sheet, &mut su, None) - h as i32;
+            assert!(top > 20 * h as i32 / 2, "premise: {top}");
+            for up in [true, false] {
+                let (mut notches, mut stayed, mut short) = (0, 0, 0);
+                // Of the whole flow, from its top: what was in view.
+                let mut seen = vec![false; top as usize + h];
+                let mut look = |su: i32| seen[(top - su) as usize..][..h].fill(true);
+                look(su);
+                while su != if up { top } else { 0 } {
+                    let was = su;
+                    su += if up { step } else { -step };
+                    let to = t.follow(w, h, &mut gs, sheet, was, &mut su, &flat, sel.cursor());
+                    let there = su;
+                    let stays = to == sel.cursor();
+                    stayed += stays as i32;
+                    sel.go(to);
+                    let mark = selection_mark(&t.scrollback, &flat, &sel);
+                    let content = t.render(&mut cart, w, h, &mut gs, sheet, &mut su, mark);
+                    assert_eq!(content - h as i32, top, "premise: nothing is said meanwhile");
+                    let at = alloc::format!("profile {n}, up {up}, from {was}: {su}, row {to}");
+                    assert_eq!(there, su, "the paint leaves the view: {at}");
+                    let gone = if up { su - was } else { was - su };
+                    let whole = gone >= step.min(if up { top - was } else { was });
+                    assert!(whole || stays && gone > 0, "the view was pulled back: {at}");
+                    short += !whole as i32;
+                    look(su);
+                    let banded = cart.ops.iter().any(|o| matches!(o, Op::Rect { x: 0, y, h: bh, color, .. } if *color == sheet.sel_bg && *y < h as i32 && y + *bh as i32 > 0));
+                    assert!(banded, "the cursor is in view: {at}");
+                    notches += 1;
+                }
+                assert!(notches > 60 && stayed > notches / 2 && short < 4, "premise: {notches} {stayed} {short}");
+                let flow = whole_flow(&t, t.painted.width, sheet, &mut gs);
+                let mut pieces = 0;
+                for ((_, laid), &(_, y, _)) in flow.iter().zip(t.frame.iter()) {
+                    let y = y + top - su;
+                    for (py, ph) in laid.lines.iter().map(|l| (l.y, l.h)).chain(laid.pictures.iter().map(|p| (p.y, p.h))) {
+                        let of = (y + py) as usize..(y + py + ph) as usize;
+                        assert!(seen[of.clone()].iter().all(|&s| s), "profile {n}, up {up}: {of:?} was never in view");
+                        pieces += 1;
+                    }
+                }
+                assert!(pieces > 60, "premise: {pieces}");
+            }
+        }
+    }
+
+    /// The view's edge keeps its place in a picture that gets another height, and
+    /// its distance to one that begins under it.
+    #[test]
+    fn an_edge_goes_with_the_height_of_the_picture_that_it_is_in() {
+        let held = |below: i32, tall: i32| Held { at: Place::Row { nth: 0, cut: 0 }, col: 0, below, y: 0, tall, scroll_up: 0 };
+        for (below, tall, h, want) in [(300, 900, 450, 150), (300, 900, 1800, 600), (-30, 900, 450, -30), (0, 900, 450, 0), (30, 0, 20, 20), (10, 0, 20, 10), (-30, 0, 20, -30)] {
+            assert_eq!(held(below, tall).edge(h), want, "{below} under the top of {tall}, now {h}");
+        }
+    }
+
+    /// What a notch of the wheel costs in Normal mode, where the cursor has to
+    /// be looked for, does not grow with the history: the blocks in view, the
+    /// one that the cursor was in, and the live screen.
+    #[test]
+    fn a_notch_of_the_wheel_lays_what_is_in_view() {
+        let z = |b: &str| alloc::format!("\x1b]1936;v1;{b}\x1b\\");
+        let (w, h) = (600usize, 300usize);
+        for (n, sheet) in both_profiles().iter().enumerate() {
+            let mut gs = GlyphSource::new_vendored(1024);
+            let mut cart = Cartoon::new();
+            let mut v = vt::Vt::with_palette(40, 8, sheet.theme.terminal);
+            v.set_capture_events(true);
+            let mut p = kaua_term::Producer::new(&v);
+            let mut t = Tile::new(40, 8, sheet.theme.terminal);
+            let said = (0..20_000).map(|i| alloc::format!("{i}\r\n")).collect::<String>();
+            seam_step(&mut t, &mut p, &mut v, (z("zone;k=output") + &said).as_bytes());
+            let blocks = t.scrollback.frozen_blocks().len();
+            assert!(blocks > 60, "premise: {blocks} blocks");
+            let flat = Rows::of(&t.scrollback, t.grid.dims().1);
+            let mut su = 0;
+            let top = t.render(&mut cart, w, h, &mut gs, sheet, &mut su, None) - h as i32;
+            let mut cursor = flat.len() - 3;
+            for (k, to) in [400, top / 2, top / 2 + 400, top / 2 - 5000, top, top - 400, 0].into_iter().enumerate() {
+                let (was, before) = (su, cursor);
+                su = to;
+                t.laid_last = 0;
+                cursor = t.follow(w, h, &mut gs, sheet, was, &mut su, &flat, cursor);
+                assert!(cursor != before && su.abs_diff(to) <= gs.mono_cell().1 as u32, "premise: profile {n}, step {k}: {before} to {cursor}, {to} to {su}");
+                assert!((2..=5).contains(&t.laid_last), "profile {n}, step {k}: {} of {blocks} blocks laid", t.laid_last);
+            }
+        }
+    }
+
+    /// Where the cursor goes with the wheel: nowhere from a row in view; else to
+    /// the next row towards the view of which a frame says that it is in view.
+    #[test]
+    fn the_cursor_follows_to_the_nearest_row_in_view() {
+        let (w, h) = (264usize, 200usize);
+        for (n, sheet) in both_profiles().iter().flat_map(|s| [s, s]).enumerate() {
+            let mut gs = GlyphSource::new_vendored(1024);
+            let mut cart = Cartoon::new();
+            let mut t = tall_things(sheet, n % 2 == 1);
+            assert_eq!(t.scrollback.frozen_blocks().len() > 7, n % 2 == 1, "premise: each in a block of its own");
+            let flat = Rows::of(&t.scrollback, t.grid.dims().1);
+            let top = t.render(&mut cart, w, h, &mut gs, sheet, &mut 0, None) - h as i32;
+            let (mut stayed, mut went, mut unseen) = (0, 0, 0);
+            for at in (0..top + 90).step_by(593).chain([sheet.pad_bottom + 1, 30, 60]) {
+                // Which way a row pulls the view; None of one that shows nothing.
+                let pull: Vec<Option<core::cmp::Ordering>> = (0..flat.len())
+                    .map(|i| {
+                        let mark = selection_mark(&t.scrollback, &flat, &crate::select::Sel::at(i, crate::select::Stamp::default()));
+                        let (mut su, want) = (at, at.min(top));
+                        t.render(&mut cart, w, h, &mut gs, sheet, &mut su, mark);
+                        let shows = cart.ops.iter().any(|o| matches!(o, Op::Rect { x: 0, color, .. } if *color == sheet.sel_bg));
+                        shows.then_some(su.cmp(&want))
+                    })
+                    .collect();
+                for c in (0..flat.len()).step_by(3).chain([flat.len() - 1]) {
+                    let mut su = at;
+                    let to = t.follow(w, h, &mut gs, sheet, i32::MIN / 2, &mut su, &flat, c);
+                    let what = alloc::format!("profile {n}, {at} up, from row {c} to {to}: {pull:?}");
+                    // A row that shows nothing is where the text ends.
+                    let behind = if at.min(top) > sheet.pad_bottom { core::cmp::Ordering::Less } else { core::cmp::Ordering::Equal };
+                    let from = pull[c].unwrap_or(behind);
+                    unseen += pull[c].is_none() as i32;
+                    if to == c {
+                        // There is none beyond the first row, nor beyond the last.
+                        let beyond = if c == 0 { core::cmp::Ordering::Less } else { core::cmp::Ordering::Greater };
+                        assert!(from == core::cmp::Ordering::Equal || from == beyond && (c == 0 || c == flat.len() - 1), "{what}");
+                        stayed += 1;
+                        continue;
+                    }
+                    assert!(from != core::cmp::Ordering::Equal, "{what}");
+                    assert_eq!(to < c, from == core::cmp::Ordering::Less, "{what}");
+                    let between = if to < c { to + 1..c } else { c + 1..to };
+                    assert!(between.into_iter().all(|i| pull[i].is_none_or(|p| p == from)), "{what}");
+                    assert!(pull[to].is_none_or(|p| p != from), "{what}");
+                    went += 1;
+                }
+            }
+            assert!(stayed > 5 && went > 100 && unseen > 5, "premise: {stayed} {went} {unseen}");
         }
     }
 

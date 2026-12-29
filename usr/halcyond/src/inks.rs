@@ -6,6 +6,10 @@
 // but nothing repaints a row that has left it. The host goes over with one repaint
 // of every cell, so all the cells of one record are in one palette. It may pass
 // over a palette when the next one is there already.
+//
+// A program that paints in a passed-over palette's colours while the host is
+// behind cannot be told from a host that writes in it: its colours are taken for
+// the theme's too, until the host's next repaint shows a plain cell.
 
 use alloc::vec::Vec;
 use vt::{remap_color, Cell, Palette};
@@ -128,6 +132,48 @@ mod tests {
         assert!(inks.behind.is_empty(), "it is where the tile is");
         // From here an old colour is a program's own.
         assert_eq!(landed(&mut inks, &a), row(&a));
+    }
+
+    /// Two themes may have a colour in common. A cell in it is of the first that
+    /// the host can have gone over to, and by its ground it may be of a later one.
+    #[test]
+    fn a_colour_that_two_themes_share_is_the_first_ones() {
+        let (a, mut b, c) = (pal(1), pal(2), pal(3));
+        b.ansi[1] = c.ansi[1];
+        let red = |p: &Palette| vec![Cell { ch: 'x', fg: c.ansi[1], bg: p.bg, attrs: 0, span: 0 }];
+        let land = |inks: &mut Inks, mut cells: Vec<Cell>| {
+            if inks.see(cells.iter()) {
+                inks.bring(cells.iter_mut());
+            }
+            cells
+        };
+        let mut inks = Inks::new(a);
+        inks.turn(b);
+        inks.turn(c);
+        assert_eq!(land(&mut inks, red(&b)), red(&c), "of the first, to be brought on");
+        assert_eq!(inks.behind.len(), 1);
+        assert_eq!(land(&mut inks, red(&c)), red(&c));
+        assert!(inks.behind.is_empty(), "the ground is the last one's");
+        // Both steps by one cell.
+        let mut inks = Inks::new(a);
+        inks.turn(b);
+        inks.turn(c);
+        assert_eq!(land(&mut inks, red(&c)), red(&c));
+        assert!(inks.behind.is_empty(), "past the first at once");
+    }
+
+    /// There and back again: a row in the first theme says nothing, for the host
+    /// may not have moved yet, and what it wrote on the way is still to come.
+    #[test]
+    fn a_theme_that_comes_back_is_not_known_by_its_plain_cell() {
+        let (a, b) = (pal(1), pal(2));
+        let mut inks = Inks::new(a);
+        inks.turn(b);
+        inks.turn(a);
+        assert_eq!(landed(&mut inks, &a), row(&a));
+        assert_eq!(landed(&mut inks, &b), row(&a), "written on the way");
+        assert_eq!(landed(&mut inks, &a), row(&a));
+        assert!(inks.behind.is_empty());
     }
 
     #[test]
