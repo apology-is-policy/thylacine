@@ -1184,9 +1184,11 @@ cells a step (42 px at 100 %, where a raw line is 16 px in legacy and 19 in
 Instrument), and only while `holds_normal_frame`; a key that goes to the program
 sets it to 0. In Normal mode the cursor follows before the next paint or key
 (`Tile::follow`): it stays on its row while that is in view, or fills it, and goes
-else to the nearest row that is, though not before the view has been at the end of a
-row that is higher than it. The layout says where the rows are; by a count of
-rows the cursor went past a picture, a `pre` or a long line in one step, and the
+else to the nearest row that is. Where that one is more than a view away, the view
+stops on the way, at the end of the last row before the next: a picture as high as the
+view, or higher, is wholly in it on neither side of a step. What of a line has left
+the screen has no row in the history yet, so it is the screen's first row's
+(`live_row_spans`). The layout says where the rows are; by a count of rows the cursor went past a picture, a `pre` or a long line in one step, and the
 view with it. A notch lays each block in view once for all its rows
 (`View::Places`, `LaidBlock::place_of`), and the one that the cursor leaves; a
 block out of view answers by its height, so the cost does not grow with the
