@@ -987,8 +987,8 @@ static void wb_note_through(struct dev9p_priv *p, u64 offset, u32 accepted) {
 
 // Asked for the size alone, the open that holds a run answers max(server view, the run's
 // end) and keeps it held: a program that seeks to the end before each write would lose
-// the write-behind otherwise. The times are the server's from before the run. Every
-// other stat, fstat through this open too, lands the run first (LARDER-DESIGN 12.6).
+// the write-behind otherwise. The times are the server's from before the run. fstat
+// through this open, and any stat through another, lands the run first (LARDER-DESIGN 12.6).
 //
 // The end is taken BEFORE the size is asked for, by the server or the Larder. The ager
 // can land the run at any moment (12.7): looked at behind the answer it may be gone,
@@ -1307,7 +1307,10 @@ static int wb_leg_wait(u64 *backoff) {
 // closer was waited out. Negative: the operation must not go on, the pin is
 // released, and a run this leg flushed stays held for the next flusher --
 // -T_E_INTR when this thread's caught note cancelled the flush (flush(5): never
-// applied) or ended a wait, -T_E_IO when a death reached this thread.
+// applied) or ended a wait, -T_E_IO when a death reached this thread, -T_E_NOSPC
+// when the server had no room and the wait for the closes that make some gave up
+// (room_try_again): past bytes that are held still, an answer would be from before
+// them, and a change would be undone by them later.
 //
 // A key with a generation matches one entry at most (wb_register refuses a
 // second name the first could be). A key without one (an open with no name, a
@@ -1377,12 +1380,14 @@ static int wb_holder_flush(struct p9_client *cl, struct dev9p_fkey k,
             struct dev9p_priv *h = hs[i];
             if (stop == 0) {
                 spin_lock(&h->wb_lock);
-                int rc = 0;
+                int rc  = 0;
+                u64 run = h->wb_run;
                 if (h->wb_len || h->wb_flushers)
                     rc = changing ? wb_flush_all_locked(h, path) : wb_flush_locked(h, path);
                 else if (h->wb_err && !e0[i])    rc = -(h->wb_err);   // refused since the look
                 if (rc != 0 && wb_note_cancelled(rc))                  stop = -T_E_INTR;
                 else if (rc != 0 && thread_die_pending(current_thread())) stop = -T_E_IO;
+                else if (rc != 0 && h->wb_len && (changing || h->wb_run == run)) stop = rc;
                 if (changing && stop == 0) {
                     h->wb_known = false;
                     wb_release_dead_locked(h);
@@ -1874,7 +1879,9 @@ static int stat_of(struct Spoor *c, struct t_stat *out, bool lands) {
     // + fstat redundancy, the Larder's biggest cheap win. Close-to-open coherent
     // via the own-write invalidation on the mutation paths below.
     u64 seq0 = 0;
-    u64 held_end = wb_held_end(p);
+    // Behind its own leg what is held is a write that runs beside this stat: with its
+    // bytes the size would go with a time from before them.
+    u64 held_end = lands ? 0 : wb_held_end(p);
     struct larder_who who = wb_who_of(p, c);
     if (cacheable && larder_attr_serve_who(l, key, &who, out, &seq0)) {
         wb_test_window(DEV9P_WINDOW_SERVE);

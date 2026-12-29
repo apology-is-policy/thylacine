@@ -2746,6 +2746,7 @@ void test_p9_closer_lock_ident_waits_for_room(void);
 void test_p9_closer_unlock_ends_when_its_session_dies(void);
 void test_p9_closer_refused_op_waits_for_the_closes_before_it(void);
 void test_p9_closer_refused_op_is_refused_in_the_end(void);
+void test_p9_closer_refused_leg_keeps_the_run(void);
 void test_p9_closer_refused_op_gets_itself_a_closer(void);
 void test_p9_closer_refused_op_outlasts_another_sessions_refusals(void);
 void test_p9_closer_refused_op_wait_ends_for_a_caught_note(void);

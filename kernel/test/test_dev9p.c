@@ -9173,7 +9173,7 @@ void test_dev9p_wb_nonappend_writethrough(void) {
     wb_test_end(root);
 }
 
-// fstat on the staging fd patches size = max(server view, the run's end) --
+// stat_native through the open that holds the run patches size = max(server view, its end) --
 // on BOTH the larder-serve and the wire-fetch stat paths.
 void test_dev9p_wb_fstat_staged_size(void) {
     struct Spoor *root = NULL;
@@ -9287,6 +9287,7 @@ void test_dev9p_wb_fstat_leaves_a_refusal_to_the_writer(void) {
     TEST_EXPECT_EQ((u64)w0, 512ull, "the write is held");
     TEST_EXPECT_EQ((u64)unasked, 0ull, "PREMISE: the server refused the run");
     TEST_EXPECT_EQ((u64)(s64)sr, 0ull, "the fstat answers");
+    TEST_EXPECT_EQ(st.size, 0ull, "with what the file has: none of the lost bytes");
     TEST_EXPECT_EQ((u64)left, 0ull, "nothing is held any more");
     TEST_EXPECT_EQ((u64)w1, (u64)(s64)-T_E_NOSPC, "the next write is told");
 }
@@ -12041,6 +12042,7 @@ enum wbf_call {
 };
 #define WBF_ARG(call) ((void *)(u64)(call))
 static struct Spoor *g_wbf_peer;       // that open
+static u64           g_wbf_size;       // what the fstat was told
 
 static void wbf_op(void *arg) {
     struct Spoor *f = g_wbd_spoor;
@@ -12053,7 +12055,7 @@ static void wbf_op(void *arg) {
     case WBF_TRUNCATE:   g_wbf_rc = dev9p.wstat_native(f, T_WSTAT_SIZE, 0, 0, 0, 0, NULL); break;
     case WBF_RING:       g_wbf_rc = dev9p_loom_register(f);                     break;
     case WBF_CLOSE:      g_wbf_rc = dev9p.fd_close(f, true);                    break;
-    case WBF_FSTAT:      { struct t_stat st; g_wbf_rc = dev9p.stat_landed(f, &st); break; }
+    case WBF_FSTAT:      { struct t_stat st = {0}; g_wbf_rc = dev9p.stat_landed(f, &st); g_wbf_size = st.size; break; }
     case WBF_PEER_FSYNC: g_wbf_rc = dev9p.fsync(g_wbf_peer, 0);                 break;
     case WBF_PEER_WRITE: g_wbf_rc = dev9p.write(g_wbf_peer, b, 256, 0);         break;
     case WBF_CALLS:      break;
@@ -12188,6 +12190,9 @@ void test_dev9p_wb_flush_wait_owes_the_run_it_met(void) {
         TEST_EXPECT_EQ((u64)seen0, 0ull, "with nothing sent beside one");
         TEST_ASSERT(done, "then it ends");
         TEST_EXPECT_EQ((u64)g_wbf_rc, want[i].sent ? 256ull : 0ull, "well");
+        // The run that began meanwhile is a write beside the fstat: its bytes are not in the
+        // size, or they would stand there with a time from before them.
+        if (i == WBF_FSTAT) TEST_EXPECT_EQ(g_wbf_size, 0x100ull, "the size is the server's own");
         TEST_EXPECT_EQ((u64)seen1, (u64)want[i].sent, "a write goes to the server itself");
         TEST_EXPECT_EQ((u64)(s64)pcc, 0ull, "the other open closes");
         TEST_EXPECT_EQ((u64)(s64)fcc, 0ull, "the close loses nothing");
@@ -12195,7 +12200,8 @@ void test_dev9p_wb_flush_wait_owes_the_run_it_met(void) {
 }
 
 // A caught note ends the wait: the call answers EINTR and has applied nothing, and the
-// run stays held.
+// run stays held. (An fstat from a program is no call that a note interrupts, native_note_class
+// and vivarium_intr_class: its row shows the leg alone.)
 void test_dev9p_wb_flush_wait_ends_for_a_caught_note(void) {
     static const enum wbf_call calls[] = { WBF_FSYNC, WBF_APPEND, WBF_FSTAT };
     for (u32 i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {

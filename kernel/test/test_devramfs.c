@@ -245,7 +245,7 @@ void test_devramfs_stat_native_system_owned(void) {
     spoor_unref(root);
 }
 
-// #100: spoor_stat_native (the wrapper behind SYS_FSTAT + the stat leaf-Spoor
+// #100: spoor_stat_native (what SYS_FSTAT comes to here + the stat leaf-Spoor
 // fallback) stamps t_stat.devno from the Spoor's per-instance device number
 // (Plan 9 Chan.dev), so (devno, qid.path) uniquely names a file across mount
 // sessions. Proven for the Dev's own value and a simulated session value.

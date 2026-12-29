@@ -1121,6 +1121,16 @@ thread: the run stays held for the next flusher. Either way the operation
 ends there: the fidless cached open fails the open with the leg's error and
 does not fall back to the normal open, whose leg would wait again.
 
+**A leg that cannot land the run.** The server may refuse a run for want of
+room while closes that would make some are owed; the flush waits for them
+(FID-LIFECYCLE-DESIGN 9), and that wait gives up when its session's close stands
+behind closers that all wait on silent servers and no memory is left for another.
+The run is held still then, with nothing latched. The leg answers `ENOSPC`, and
+the operation behind it does not happen: another open's change would be undone
+when the older bytes land, and an answer would be from before them. Until audit
+round 62 the leg reported such a run as landed. The refusal is the server's own;
+nothing is lost, and the operation can be tried again.
+
 **A stat by name asks again.** The walk-fused getattr (POUNCE) learns which
 file it reached only from the walk. When the leaf is a held file, the leg
 flushes and the stat asks again: the query form walks again, and the bind form
@@ -1129,7 +1139,8 @@ returns are those after the flush. It asks once more, not until nothing is
 held: bytes staged after the flush are concurrent with the stat.
 
 **A new mapping.** A file mapping's size probe is a stat through its
-descriptor, an observing leg, and the mapping keys its shared Image on the
+descriptor, an observing leg (through the holder it lands nothing: the paragraph
+after this one), and the mapping keys its shared Image on the
 version that probe fetched. Before 2026-11-16 the key was the version the
 descriptor was opened at, so a mapping made through a descriptor opened before
 another open's write found the Image from before the write, while a read on
@@ -1226,7 +1237,8 @@ orders. A strict client runs no leg at all: it never stages (12.3), and its
 `loose` flag is fixed at attach.
 The measured mix -- one writer per file, read after its close -- never meets a
 holder. A program that stats a file while another program writes it pays a
-flush per stat, as an NFS client's `getattr` writes dirty pages back first.
+flush per stat, as an NFS client's `getattr` writes dirty pages back first, and
+so does a program that asks fstat of a file between its own writes.
 
 **Spec.** `fs_cache.tla` names the opens (12.4). A write-through is two steps
 there, its leg and its land, and `fs_cache_buggy_unpinned.cfg` shows the race

@@ -4818,6 +4818,8 @@ struct test_case g_tests[] = {
                                        test_p9_closer_refused_op_waits_for_the_closes_before_it, false, NULL },
     { "p9_closer.refused_op_is_refused_in_the_end",
                                        test_p9_closer_refused_op_is_refused_in_the_end, false, NULL },
+    { "p9_closer.refused_leg_keeps_the_run",
+                                       test_p9_closer_refused_leg_keeps_the_run, false, NULL },
     { "p9_closer.refused_op_gets_itself_a_closer",
                                        test_p9_closer_refused_op_gets_itself_a_closer, false, NULL },
     { "p9_closer.refused_op_outlasts_another_sessions_refusals",

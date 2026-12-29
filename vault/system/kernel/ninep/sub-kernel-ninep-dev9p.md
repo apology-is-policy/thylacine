@@ -931,7 +931,9 @@ put in `*refused` when the caller asks, as is a refusal latched between the
 leg's look, which found the run held, and its flush, which found nothing left
 (round 6 F2a); or a run was waited out), `-T_E_INTR` (this thread's caught
 note cancelled the flush or ended the wait: `wb_note_cancelled`,
-`thread_caught_note_unwinds`) or `-T_E_IO` (a death). On a negative return
+`thread_caught_note_unwinds`), `-T_E_IO` (a death) or `-T_E_NOSPC` (the server had no room, and
+`p9_attached_closes_wait` gave up: the run is held still and nothing is latched, so another open's
+change must not pass it; round 62 F1, `p9_closer.refused_leg_keeps_the_run`). On a negative return
 the operation does not happen, its pin is released, and a run it flushed
 stays held. A server's own Rlerror(EINTR), with no caught note behind it, is
 a refusal like any other (R5b-F6). A refusal is latched, put in `*refused`
@@ -1466,7 +1468,8 @@ Legs: `dev9p.lock_close_order`, `dev9p.wb_last_close_with_holder`,
   mode/uid/gid is fail-closed for the A-3 enforcement, and `qid_type` maps
   through `qid_type_p9_to_kernel` including the QTPOLL carry-through).
 - SYS_FSTAT asks `stat_landed`: the run lands first, the open's own as well, so the times it tells are
-  those behind every write and stay until the next one (S29-806; `dev9p.wb_fstat_tells_the_time_behind_the_run`).
+  those behind every write and stay until the next one. What is held behind that leg is a write beside
+  the ask, and its bytes are left out of the size, for the time would be from before them (S29-806; `dev9p.wb_fstat_tells_the_time_behind_the_run`).
   A refused run is told to the holder's next write (`dev9p.wb_fstat_leaves_a_refusal_to_the_writer`).
 - `stat_native` through the holder reports the held run's end (`wb_held_end`) and leaves the run held, with
   the server's times from before it. It is for SEEK_END and for who wants the type or the owner.
