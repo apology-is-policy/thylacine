@@ -23,6 +23,29 @@ needed the operator.
 
 ---
 
+## 2026-12-29 (aux): the wheel while a program prints, and rows that were shown twice
+
+The Mac runner arc, station 11 (audit and gates), on main 7eec6ca07. Opus 5.6.
+
+**What came out.** A reader's view in Halcyon's Normal mode stays where it is while a program goes on, and a step of the wheel is a step from there. A row that leaves the screen is shown once: until now a frame could have it in the history and on the screen, in every mode. In Normal mode a key and a step of the wheel have a frame each.
+
+**Numbers.** Halcyon's terminal 752 tests, the producer 71. Random tests on GitHub: 800 sessions of the wheel, 600 of rows that leave, 600 of a step beside what lands, 300 of a step before the frame that shows the cursor, none red; the seven versions with an older rule are red. 220 planted faults, all found. In a guest the wheel's scenario passes, and those of a click on a menu, of a lost tile and of the instrument profile; over the programs before this each of its two new steps is red, at the step itself and with the session alive. A notch of the wheel on a full history of plain lines takes 2 to 5 ms and the paint behind it 2 to 5; in a history that is one table of 33,000 rows 0.17 s and 0.32 s, as before.
+
+**Wrong turns.**
+- The first cure of the wheel moved the view for an empty marked row, which the paint does not do. The cases written by hand were green. Two tiles, one with a frame for the step and one for the rows, one with a single frame for both, differed in some pixels on random input.
+- That cure was right and too dear: a step and the paint behind it each laid one block twice, 150 ms more in a table of 33,000 rows. The test that counts what a step lays did not count the lays that find the view's place. All are counted now.
+- The cured wheel failed in a guest by 12 px, and only there. The bench gave the tile whole pieces of output, a guest gives it single records and may paint between two of them. Rows that had left the screen were in the picture twice until the repaint came: a flicker that had been on main in every mode.
+- The test for that ran six seeds, all green. 300 more on GitHub had 57 red, of two causes that no case written by hand had: the wheel took the cursor to the empty rows below the text, and an emptied screen was one row shorter than the repaint shows it.
+- Of 196 planted faults five were seen by no test. Each has one now.
+- Two steps of the guest's scenario were green over the very programs whose faults they were written for. One took any way up for "the output is followed", 34 px for ten lines. The other listed with `ls`, which prints a row for each name, where the fault wants the one block of `ls -l` and a name at the view's edge. Both are red there now. A step of a scenario is run over the faulty programs before it is believed.
+- One planted fault was missed to the end and looked like dead code. It was not: a line can wrap onto a row of blanks, which has nothing in the picture, and no generator had made one.
+- The last review planted four faults more that no test saw. The two tiles were compared without a selection of several rows, so its bands were never looked at; an end of a selection was tried on the last row alone. A test that compares pictures says nothing of what no picture has.
+- It also put a jump and a step of the wheel into one frame, and the jump was undone. Each of the two was right alone. In a guest the step is made with a program that puts every paint off, for no hand is that quick twice.
+- That program put off one paint and no other: a second opening of an open frame opens nothing. The step was green over any code, and the next review said so before a guest had run it. The same review found the cure too dear for a key held beside a turning wheel: 18 seconds of events behind, then the end of the surface. Three frames in a row are waited for at most now.
+- The first red of a new step over the older programs was no witness: the whole session had ended. The step's own loop, one short command after the other at a prompt, filled the queue of notices between compositor and session in two seconds. That is a defect of its own on main (S29-768; the cure is Corona's and is not in this landing). The step runs a script now, which is one job, and each new step was tried in a run of its own.
+
+**What is not covered.** Under a scroll region over a status line the rows below it are left out for a frame, and while a new size is on its way to the program a line can stand twice. The older console renderer slides in Normal mode as before, and a pane of the lowest height shows no line of text over its margin (OPEN-BUGS, both).
+
 ## 2026-12-29 -- Leda and Astra: a card's slot that nobody vouches for any more
 
 A card that people's files are written to hangs on two words from the board's firmware: the clock and the voltage of its slot. A small program keeps asking and vouches. This run made the end of that: what happens when the word is gone, for whatever reason, silence included.
