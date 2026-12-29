@@ -7,26 +7,132 @@ code:
   - usr/warden/src/main.rs
   - usr/warden/src/lib.rs
   - usr/warden/src/card.rs
+  - usr/warden/src/board.rs
+  - usr/warden/src/cm4.rs
+  - usr/warden/examples/cm4-query.rs
+  - usr/warden/examples/cm4-read.rs
+  - usr/warden/examples/qemu-read.rs
+  - usr/warden/examples/qemu-owner-read.rs
+  - tools/host-tests/warden-owner.rs
   - usr/warden/examples/qemu-card.rs
   - tools/test-warden-card.py
   - tools/host-tests/warden-card.rs
   - usr/warden/Cargo.toml
 audit: hard
-guarded-by: [inv-i34]
+guarded-by: [inv-i34, inv-i15]
 validated-by: [prose, gate-smp]
 locks: []
 hazards: []
 abis: []
 design:
-  - docs/BOARD-STORAGE-DESIGN.md sections 4 and 6-8
+  - docs/BOARD-STORAGE-DESIGN.md sections 4, 6-8 and 11
+  - docs/BOARD-MEMORY-DESIGN.md section 20
   - docs/BOARD-CARD-WARDEN.md
   - docs/POWER-DESIGN.md section 7
   - docs/MENAGERIE.md sections 3-6
   - docs/COMPOSITOR-SUPERVISION.md section 3
   - docs/NET-SUPERVISION-DESIGN.md section 3
 created: 2026-08-04
-updated: 2026-12-28
+updated: 2026-12-29
 ---
+## Private CM4 runs from RAM (2026-12-29)
+
+The only entry for the diagnostic is the `cm4-query` example. It starts
+[[sub-board-owner]] alone with `ask-only`. No ordinary driver discovery,
+card binding, fd 3, login or restart runs in that profile. Its successful
+exit means that the observation ran to completion. The query cannot
+establish a reset card, settled signalling or maintained clock bounds.
+
+`board.rs` validates the CM4 root, mailbox phandle and SoC translations.
+The grant exposes a 64-byte register window at 0xfe00b880 in a 4 KiB
+page shared with VCHIQ and USB. Neither can receive that page here.
+The owner allocates one DMA page. The 4 KiB limit applies per object.
+The kernel sets aside the backing of a page whose address it told to
+this driver, including after a timeout or exit ([[inv-i15]]).
+
+Only the private `cm4-read` example calls the physical comparison entry.
+Check the slot, its clock and both supplies before spawning.
+Start the shutdown keeper, then the owner. Only it inherits the record
+writer at fd 3. Check [[sub-emc1]] through EOF and require exact readiness
+with both children live inside a single deadline. Then grant cardfs its
+own page and the read-only profile. Monitor the owner's stdout through
+probe and service. A hangup revokes the record even when the owner is
+alive. A single question and fresh answer gate publication. Renew the
+check every two seconds of service with a five-second deadline, watching
+the keeper and server throughout. A clean server exit during a challenge
+still requires an additional answer after exit. The reader checks Warden
+after each read and withholds its verdict until the final exit check.
+Stop the consumer first on failure, never signal an uncertain PID and
+never restart or reassign a grant. For
+timing, self-review and test limits see `docs/BOARD-CARD-WARDEN.md`.
+
+The `qemu-read` example alone requires the empty chosen property
+`thylacine,qemu-read`. It grants no mailbox and supplies a synthetic
+100 MHz and 3.3 V to the same read-only server. Keep this example out of
+physical archives.
+
+The separate `qemu-owner-read` entry alone accepts the empty
+`thylacine,qemu-owner` marker. Give its example owner an empty
+allowance, no capabilities, no posting permissions and the same record
+writer at fd 3. The owner reads its own scenario. All other entries
+refuse either the marker or the scenario. Reuse slot resolution, EMC1
+validation, the read-only profile and every liveness check. Neither
+example can be selected as fallback on failed physical discovery.
+
+All comparison entries reject login disk words and the login fixture
+marker. They need a live keeper, exact STAYING followed
+by EOF and successful service exit. A timed wait without clock progress
+voids the run. The first program must close its service connection and
+check Warden's own exit before accepting data.
+
+Report missing or malformed provider properties with the checked path,
+and wrong cells with their length and up to 32 bytes of hex (64 for
+`/soc/ranges`, enough for four complete translation rows). Include
+root identity and status, bus cell widths, SoC ranges and the mmc0
+alias. Check the physical slot base during translation while both
+properties are live. Report both ranges and reg on failure. Use the
+original bytes, never a second lookup or raw console text. Report
+the actual phandle names and values on each offending node. Preserve
+both name flags with the validated ID so a duplicate found after sorting
+can still be shown as the four original big-endian bytes.
+
+Skip disabled optional siblings silently on success. If the slot
+search ends with no host, distinguish missing and empty buses from
+rejected status and missing or different compatibility. Keep only the
+first 256 formatted explanations across buses and count omissions.
+The output bound must never truncate the search.
+
+After a failure unwind the server first. Only on owner stdout hangup, poll its tracked PID for up to one
+second to let its error report finish. Reaping or losing the PID removes
+it from cleanup. This cannot change failure into success or retry a grant.
+
+On a closed reply pipe identify the owner or cardfs and the expected
+READY or SAME. Incomplete lines followed by EOF fail just like immediate
+EOF. A malformed line remains a separate error. Neither path retries,
+publishes a partial result or infers child death from pipe closure.
+At `3476b4ca3` both QEMU controls passed. A late owner stall voided
+a byte-perfect comparison on Warden exit. Three other losses during
+service produced EIO first. The reader's separate check for Warden
+death after a read is covered by a host test. See the ten guest results
+in `docs/BOARD-CARD-WARDEN.md` and [[sub-board-owner]] for coverage
+and limits. No physical slot result follows from these runs.
+
+At `5a1bd7507` the query completed 60 observations on the emulated Pi.
+It had no slot grant and no usable firmware measurement. In two
+`slow-after=3` runs the reader lost the server before the owner gave
+its reason. A harness that searched for VOID after that reason missed
+the earlier verdict. Check the order of the failed read and explanation
+in the complete transcript. See the 57B results in
+`docs/BOARD-CARD-WARDEN.md` for hashes and the corrected replay.
+
+In review 57C, the disabled-slot and conflicting-mailbox controls
+at `f1ed34b38` printed the checked bytes in QEMU and stopped before
+launching the corresponding driver. Simulated card removal produced
+one complete read error and one permanent failure on normal client
+close. Owner loss can instead interrupt cardfs before its report.
+A clean report cannot replace Warden's final success. The serial
+regression and all ten results are in `docs/BOARD-CARD-WARDEN.md`.
+
 ## Required card storage (2026-12-28)
 
 The ordinary entry point refuses a card boot until a trusted board owner can
@@ -40,7 +146,7 @@ It passes one resolved grant to the descriptor and allowance builders
 ([[inv-i34]]). The descriptor names 256 bytes, the actual allowance one
 page wholly inside that range. Polling needs no IRQ or DMA. Only the server
 maps registers. The two words behind its descriptor describe the controller
-input rate ceiling and the signalling voltage.
+input rate bounds and the signalling voltage.
 
 After ordinary binds succeed a card boot requires a shutdown keeper
 ([[sub-shutdown]]). Reuse one live, ready power key. If none bound,
@@ -56,6 +162,11 @@ Both the synthetic node and its manifest take the identity from
 `power_key::without_a_button` checks the decoded grant. The host test
 executes that check on Warden's actual descriptor at each launch.
 
+For the card server Warden supplies `emmc2-hz=<least>-<most>` and the
+signalling voltage. The host test passes all words after the grant
+to the real cardfs parser. The QEMU example must give the same input
+rate at both ends and leave the pool writable. The physical
+read test in BOARD-STORAGE-DESIGN §11 requires `read-only` as well.
 Warden then waits for cardfs to post `/srv/card` and say `READY`, checks
 both children for exit, then reports its own readiness (`STAYING` without
 a display). A failed card start or failed publication rolls back the new
@@ -66,7 +177,10 @@ does not guarantee that either child survives. The card PID is watched outside
 the restart set. The sole client's existing partition files cannot follow a
 new server. On a card exit, `reap` retires that PID before any other wait
 or spawn, distinguishes clean shutdown from failure and drains the current
-round. The machine needs a restart to regain its disks. Warden continues
+round. The machine needs a restart to regain its disks. The message
+is a log line. Aurora's primary display suppresses it under `logserial 1`.
+Warden has no power keeper exception (DISPLAY-MODES section 3.5).
+Warden continues
 to supervise the compositor, network and power key on their existing
 budgets. The card boot's failure status survives PID reuse. Warden returns
 1 once nothing remains to keep. See `docs/BOARD-CARD-WARDEN.md` for the

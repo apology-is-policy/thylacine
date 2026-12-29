@@ -65,7 +65,7 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**861 owned · 33 unowned · 894 files (96% owned) · ~5758 unswept lines.**
+**879 owned · 33 unowned · 912 files (96% owned) · ~5758 unswept lines.**
 
 Excluded as harness and counted here rather than dropped: **108 files, ~56807 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
@@ -78,11 +78,14 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56807 li
 | usr/halcyond | 51 | 1 | 215 |
 | usr/libthyla-rs | 40 | 1 | 196 |
 | usr/corvus | 9 | 1 | 134 |
-| usr/lib | 144 | 1 | 72 |
+| usr/lib | 147 | 1 | 72 |
 | usr/bus-probe-child | 0 | 1 | 63 |
 | arch | 58 | 0 | 0 |
 | mm | 14 | 0 | 0 |
 | usr/aurora | 5 | 0 | 0 |
+| usr/board-first | 2 | 0 | 0 |
+| usr/board-owner | 5 | 0 | 0 |
+| usr/board-read | 2 | 0 | 0 |
 | usr/cardfs | 4 | 0 | 0 |
 | usr/coreutils | 69 | 0 | 0 |
 | usr/curl | 3 | 0 | 0 |
@@ -130,7 +133,7 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56807 li
 | usr/virtio-net-loop | 1 | 0 | 0 |
 | usr/virtio-serial | 4 | 0 | 0 |
 | usr/viv | 2 | 0 | 0 |
-| usr/warden | 4 | 0 | 0 |
+| usr/warden | 10 | 0 | 0 |
 | usr/warp-prove | 2 | 0 | 0 |
 
 ### Unowned, largest first
