@@ -292,7 +292,8 @@ there. What programs still hold is lost, an unsaved text among it.
 ever writes to. Whatever ends the Warden closes it, and a thread of the server's that does nothing else then ends the server, without a sentence: the console can make who writes to it wait. The pipe is asked for before the first
 register is touched, and without one there is no start; `/dev/null` is none. The owner has had the same rule from the beginning. A Warden that lives and hangs is not covered: nobody asks the owner then.
 
-**Before the first pool on the unit** (1, 2 and the pipe: the owner's and the server's halves are built, the Warden's come with them or none lands; 4 is built; 3 is not):
+**Before the first pool on the unit.** The four points below and the pipe are built. The Warden joins an owner with a card that may be written in `usr/warden/examples/qemu-owner-card` alone, for the emulated board. No entry that is
+installed, no boot flag and no board's profile selects it, and that stays so until all of it has been seen together ("How it is seen").
 
 1. *Silence is made rare.* The owner gives the firmware three seconds for an answer in place of one. Linux had one second as well, and a patch of May 2025 raises it to three, because the firmware took longer over a
    question about the display. The Warden waits eight for its `SAME`, since a question may be under way when it asks. The owner leaves a second between an answer and its next question, so a firmware that is busy is not pressed, and the look that
@@ -306,7 +307,7 @@ register is touched, and without one there is no start; `/dev/null` is none. The
    stratumd is the only one that writes, and ends at a shutdown, so the server says the same line when the pool's file is closed: `the pool's file is closed: no request had to be repeated, …`, or `NOT CLEAN` with what was counted. The line has
    a place of its own, however much was told before, and whoever carries the shutdown through leaves it a twentieth of a second before the power goes. Nobody waits for it: one that is missing says nothing, as ever.
 
-**How it is seen.** In a guest, with the made-up owner over a card that may be written: `high-after`, `silent-after`, `stuck-after` and a Warden that is killed, each while a program writes. And `late-after` with a trusted panel open for longer than the Warden waits: nothing may be stopped then. The server is gone within its
+**How it is seen.** In a guest, QEMU's Raspberry Pi 4 with the whole system on its card, `usr/warden/examples/qemu-owner-card` as the Warden and `usr/board-owner/examples/qemu-owner` as the owner, over a card that may be written. `tools/board-owner-boots.py` carries it out, each start behind the other over one card: `high-after`, `silent-after`, `stuck-after` and a Warden that is killed, each while a program writes. And `late-after` with a trusted panel open for longer than the Warden waits: nothing may be stopped then. The server is gone within its
 bound (the image that only reads says so of the server and of the owner, by looking at the processes, and before it lets go of the server itself, for that would end it too), the machine says so, and the next start has every line that was written more than ten seconds before, on a pool that mounts and checks clean. The sentence is looked for with a session on the screen, and with the
 secure attention screen open. On the unit the same, with the card that may be lost.
 

@@ -14,6 +14,7 @@ struct Run {
     launches: Vec<i32>,
     stops: Vec<i32>,
     stop_times: Vec<(i32, u64)>,
+    withdrawn: Option<u64>,
     reaped: Vec<i32>,
     pipes: BTreeMap<i32, VecDeque<Vec<u8>>>,
     writer_closed: bool,
@@ -27,12 +28,16 @@ struct Run {
     lines_first: bool,
     line_split: usize,
     polls: usize,
+    at_tick: usize,
+    previous_tick: u64,
 }
 impl Run {
     // When SA and then ME (or EOF) become visible, measured from the
     // same question. The second answer tests the post-exit boundary.
     fn fragment_due(&self) -> u64 {
         let last = match mode() {
+            "board-pool-deadline" if self.published => 8_000_000_000,
+            "board-pool-late" if self.published => 2_500_000_000,
             "board-partial-hup" => 3_200_000_000,
             "board-slow-same" | "board-late-same" if !self.published => 6_000_000_000,
             "board-slow-same" => 7_999_999_999,
@@ -40,7 +45,7 @@ impl Run {
             _ => return self.now,
         };
         let delay = if self.pipes[&6].len() == 2 {
-            3_000_000_000
+            if mode() == "board-pool-late" { 1_000_000_000 } else { 3_000_000_000 }
         } else {
             last
         };
@@ -52,11 +57,33 @@ fn step<T>(f: impl FnOnce(&mut Run) -> T) -> T {
     RUN.with(|r| f(&mut r.borrow_mut()))
 }
 
+// Fail exactly between adjacent observations, preserving the first
+// sample at that tick. A poll or syscall is not a prerequisite.
+pub(super) fn sample() -> u64 {
+    step(|r| {
+        if r.now != r.previous_tick {
+            r.at_tick = 0;
+            r.previous_tick = r.now;
+        }
+        r.at_tick += 1;
+        match (mode(), r.now, r.at_tick) {
+            ("board-pool-back-idle", 101_000_000, 2)
+            | ("board-pool-back-question", 2_001_000_000, 3) => r.now - 1,
+            _ => r.now,
+        }
+    })
+}
+
+pub(super) fn reverse_setup() {
+    step(|r| r.now -= 1);
+}
+
 pub(super) fn monotonic_ns() -> u64 {
     step(|r| r.now)
 }
 pub(super) fn sleep(delay: Duration) -> Result<(), ()> {
     step(|r| {
+        if mode() == "board-pool-frozen" { return; }
         if matches!(
             mode(),
             "board-ask-frozen" | "board-sim-stalled" | "board-report-stalled"
@@ -74,7 +101,7 @@ pub(super) fn sleep(delay: Duration) -> Result<(), ()> {
 
 pub(crate) fn pipe() -> Result<(File, File), ()> {
     assert_eq!(step(|r| r.launches.clone()), [KEY]);
-    Ok((File(vec![3]), File(vec![4])))
+    Ok((File(vec![8]), File(vec![9])))
 }
 impl File {
     pub(super) fn as_raw_fd(&self) -> i32 {
@@ -86,7 +113,7 @@ impl Drop for File {
         if self.0 == b"test card stdin writer" {
             assert!(CARD_WRITER.replace(false));
         }
-        if self.0 == [4] && mode().starts_with("board-") {
+        if self.0 == [9] && mode().starts_with("board-") {
             step(|r| r.writer_closed = true);
         }
     }
@@ -105,7 +132,7 @@ impl Read for File {
                 .unwrap()
                 .pop_front()
                 .expect("unpolled read");
-            if fd == 3 {
+            if fd == 8 {
                 assert!(r.writer_closed);
                 assert_eq!(buf.len(), 17);
                 if bytes.is_empty() {
@@ -131,7 +158,11 @@ impl Write for File {
     fn write_all(&mut self, buf: &[u8]) -> Result<(), ()> {
         assert_eq!((self.as_raw_fd(), buf), (5, &b"?"[..]));
         step(|r| {
-            assert_eq!(r.launches, [KEY, OWNER, SERVER]);
+            if mode() == "board-pool-restart" && r.published {
+                assert_eq!(r.launches, [KEY, OWNER, SERVER, 93]);
+            } else {
+                assert_eq!(r.launches, [KEY, OWNER, SERVER]);
+            }
             assert_eq!(r.published, r.requests != 0);
             r.questions.push((r.now, r.reaped.contains(&SERVER)));
             r.requests += 1;
@@ -139,18 +170,25 @@ impl Write for File {
             assert!(stdout.is_empty());
             match mode() {
                 "board-broken" => return Err(()),
+                "board-pool-race" if r.published => {
+                    stdout.push_back(vec![]);
+                    return Err(());
+                }
                 "board-silent" => {}
                 "board-partial-hup" => {
                     stdout.push_back(b"SA".to_vec());
                     stdout.push_back(vec![]);
                 }
                 "board-stuck" | "board-fixture-stuck" if r.requests == 2 => {}
-                "board-wrong" => stdout.push_back(b"NO\n".to_vec()),
+                "board-pool-partial" if r.published => stdout.push_back(b"SA".to_vec()),
+                "board-pool-stuck" | "board-pool-restart" if r.published => {}
+                "board-pool-wrong" if r.published => stdout.push_back(b"NO\n".to_vec()),
+                "board-wrong" | "board-pool-before" => stdout.push_back(b"NO\n".to_vec()),
                 "board-final" if r.requests == 2 => stdout.push_back(vec![]),
                 _ => {
                     stdout.push_back(b"SA".to_vec());
                     stdout.push_back(b"ME\n".to_vec());
-                    if mode() == "board-surplus" {
+                    if mode() == "board-surplus" || (mode() == "board-pool-surplus" && r.published) {
                         stdout.push_back(b"SAME\n".to_vec());
                     }
                 }
@@ -196,13 +234,13 @@ impl PollSet {
     pub fn poll(&mut self, timeout: PollTimeout) -> Result<std::vec::IntoIter<Event>, ()> {
         step(|r| {
             r.polls += 1;
-            assert!(r.polls < 240, "unbounded wait");
+            assert!(r.polls < if pool() { 600 } else { 240 }, "unbounded wait");
             let mut events = vec![];
             for &fd in &self.0 {
                 if r.pipes[&fd].is_empty() {
                     continue;
                 }
-                if self.0.len() == 2 && self.0.contains(&3) && ((fd == 3) == r.lines_first) {
+                if self.0.len() == 2 && self.0.contains(&8) && ((fd == 8) == r.lines_first) {
                     continue;
                 }
                 // A zero poll must not see a future fragment either.
@@ -219,16 +257,19 @@ impl PollSet {
                 }
                 events.push(Event {
                     fd,
-                    hup: fd == 3 || r.pipes[&fd].front().unwrap().is_empty(),
+                    hup: fd == 8 || r.pipes[&fd].front().unwrap().is_empty(),
                 });
             }
             if let PollTimeout::Millis(ms) = timeout {
                 assert!((1..=100).contains(&ms));
                 if events.is_empty() {
-                    if mode() != "board-sim-frozen" {
+                    if mode() != "board-sim-frozen" && !(r.published && mode() == "board-pool-frozen") {
                         r.now += ms as u64 * 1_000_000;
                     }
                     r.sleeping |= r.published;
+                    if mode() == "board-pool-idle" && r.published && r.now == 401_000_000 {
+                        r.pipes.get_mut(&6).unwrap().push_back(vec![]);
+                    }
                 }
                 if mode() == "board-late" {
                     r.now += 10_000_000_000;
@@ -250,14 +291,21 @@ pub(super) fn spawn(cmd: &Command) -> Result<Child, ()> {
     };
     step(|r| {
         if cmd.power {
-            assert!(r.launches.is_empty());
+            if mode() == "board-pool-restart" && r.published {
+                assert_eq!(r.reaped, [KEY]);
+                assert!(card_writer_live() && r.closed);
+                assert_eq!(cmd.args.len(), 1);
+                child.pid = 93;
+            } else {
+                assert!(r.launches.is_empty());
+            }
             assert_eq!((cmd.caps, cmd.perm), (T_CAP_POWER | T_CAP_TCB_DIAL, 0));
             assert_eq!(grant.compatible, SHUTDOWN_KEEPER);
             assert_eq!((a.mmio_count, a.dma_max), (0, 0));
             assert!(!cmd.input && cmd.inherited.is_empty());
         } else if cmd.owner {
             child.pid = OWNER;
-            if mode().starts_with("board-fixture") {
+            if mode().starts_with("board-fixture") || pool() {
                 assert_eq!((cmd.caps, cmd.perm), (0, 0));
                 assert_eq!((a.mmio_count, a.dma_max), (0, 0));
                 assert_eq!(
@@ -293,10 +341,10 @@ pub(super) fn spawn(cmd: &Command) -> Result<Child, ()> {
             } else {
                 assert_eq!(r.launches, [KEY]);
                 assert!(cmd.input && !r.writer_closed);
-                assert_eq!(cmd.inherited, [4]);
+                assert_eq!(cmd.inherited, [9]);
                 assert_eq!(cmd.args[1], "record=3");
                 child.stdin = Some(File(vec![5]));
-                let stream = r.pipes.entry(3).or_default();
+                let stream = r.pipes.entry(8).or_default();
                 for data in [&RECORD[..r.split], &RECORD[r.split..]] {
                     if !data.is_empty() {
                         stream.push_back(data.to_vec());
@@ -304,7 +352,7 @@ pub(super) fn spawn(cmd: &Command) -> Result<Child, ()> {
                 }
                 match mode() {
                     "board-extra" => stream.push_back(vec![0]),
-                    "board-bad-ceiling" => stream.front_mut().unwrap()[8] ^= 1,
+                    "board-bad-ceiling" | "board-pool-record" => stream.front_mut().unwrap()[8] ^= 1,
                     "board-short" => {
                         stream.front_mut().unwrap().pop();
                     }
@@ -323,7 +371,7 @@ pub(super) fn spawn(cmd: &Command) -> Result<Child, ()> {
                     stdout.push_back(data.to_vec());
                 }
             }
-            if mode() == "board-ask-eof" {
+            if matches!(mode(), "board-ask-eof" | "board-pool-refused") {
                 stdout.clear();
                 stdout.push_back(vec![]);
             }
@@ -342,9 +390,10 @@ pub(super) fn spawn(cmd: &Command) -> Result<Child, ()> {
             } else {
                 assert_eq!(r.launches, [KEY, OWNER]);
                 assert!(r.eof && r.pipes[&6].is_empty());
-                (71_000_000, 140_000_000, true)
+                (71_000_000, 140_000_000, !pool())
             };
-            assert!(cmd.input && cmd.inherited.is_empty());
+            assert!(cmd.input);
+            assert_eq!(cmd.inherited, if pool() { &[4][..] } else { &[] });
             assert_eq!(
                 (cmd.caps, cmd.perm),
                 (T_CAP_HW_CREATE, T_SPAWN_PERM_MAY_POST_SERVICE)
@@ -356,13 +405,13 @@ pub(super) fn spawn(cmd: &Command) -> Result<Child, ()> {
             );
             let tail: Vec<_> = cmd.args[1..].iter().map(|s| Some(s.as_str())).collect();
             let cardfs::boot::Told { input, read_only: ro, notice } = cardfs::boot::told(&tail).unwrap();
-            assert!(!notice);
+            assert_eq!(notice, pool());
             assert_eq!((input.least, input.most, ro), rate);
             child.pid = SERVER;
             child.stdout = Some(File(vec![7]));
             if matches!(
                 mode(),
-                "board-probe-hup" | "board-report" | "board-report-stalled"
+                "board-probe-hup" | "board-pool-probe" | "board-pool-report" | "board-report" | "board-report-stalled"
             ) {
                 r.pipes.get_mut(&6).unwrap().push_back(vec![]);
             }
@@ -406,6 +455,24 @@ pub(super) fn check(pid: i32) -> Result<Option<ExitStatus>, ()> {
             (OWNER, "board-ask" | "board-ask-eof") => r.sleeping,
             (OWNER, "board-report") => r.now >= 201_000_000,
             (OWNER, "board-ask-timeout") => false,
+            (OWNER, "board-pool-refused" | "board-pool-report") if r.now > 1_000_000 => {
+                assert!(!card_writer_live());
+                assert_eq!(event(|l| l.closed.clone()), [4]);
+                r.now >= 201_000_000
+            }
+            (OWNER, "board-pool-idle") if r.reaped.contains(&SERVER) => {
+                r.now >= 601_000_000
+            }
+            (OWNER, "board-pool-report-lost") if r.reaped.contains(&SERVER) => {
+                r.reaped.push(pid);
+                return Err(());
+            }
+            (OWNER, "board-pool-lost-owner") | (SERVER, "board-pool-lost-server")
+                if r.launches.contains(&SERVER) =>
+            {
+                r.reaped.push(pid);
+                return Err(());
+            }
             (OWNER, "board-dead") => r.eof,
             (OWNER, "board-lost") if r.eof => {
                 r.reaped.push(pid);
@@ -433,7 +500,8 @@ pub(super) fn check(pid: i32) -> Result<Option<ExitStatus>, ()> {
         r.reaped.push(pid);
         Ok(Some(ExitStatus(i32::from(matches!(
             mode(),
-            "board-server-error" | "board-sim-error" | "board-report"
+            // An owner that reports a withdrawal exits unsuccessfully.
+            "board-server-error" | "board-sim-error" | "board-report" | "board-pool-idle"
         )))))
     })
 }
@@ -461,11 +529,11 @@ pub(crate) fn publish() -> Result<(), ()> {
             assert_eq!(r.requests, 1);
             assert!(r.pipes[&6].is_empty());
         }
-        if matches!(mode(), "board-publish" | "board-sim-publish") {
+        if matches!(mode(), "board-publish" | "board-sim-publish" | "board-pool-publish") {
             return Err(());
         }
         r.published = true;
-        if mode() == "board-watch-hup" {
+        if matches!(mode(), "board-watch-hup" | "board-pool-hup") {
             r.pipes.get_mut(&6).unwrap().push_back(vec![]);
         }
         Ok(())
@@ -476,7 +544,7 @@ pub(crate) fn close_report() -> i64 {
     step(|r| {
         assert!(r.published && !r.closed);
         r.closed = true;
-        if mode() == "board-sim-close" {
+        if matches!(mode(), "board-sim-close" | "board-pool-close") {
             -1
         } else {
             0
@@ -1158,6 +1226,14 @@ fn owner_fixture_is_a_separate_ram_entry() {
 // Sample the syscall boundary. The harness will unwind after this point.
 // Only a guest can demonstrate the kernel's close and the watcher's exit.
 pub(crate) fn abrupt_exit(status: i64) -> ! {
+    if matches!(mode(), "board-pool-join" | "board-pool-join-start" | "board-pool-join-new") {
+        assert!(card_writer_live() && !event(|l| l.joined));
+        assert_eq!(step(|r| r.published), mode() == "board-pool-join");
+        if mode() == "board-pool-join-new" {
+            libthyla_rs::service_worker::discard();
+        }
+        std::panic::panic_any(("join", status));
+    }
     let now = step(|r| {
         assert!(r.published && r.closed && card_writer_live());
         assert!(r.reaped.is_empty() && r.stops.is_empty());
@@ -1272,4 +1348,290 @@ fn identify_the_closed_reply_pipe() {
         assert_eq!(run.published, case == "board-final", "{case}");
         assert!(event(|l| l.messages.ends_with(message)), "{case}");
     }
+}
+
+fn pool_tree() -> Tree {
+    let mut t = fixture();
+    t.props.insert(card::QEMU_OWNER.into(), vec![]);
+    t.props.insert(card::OWNER_SCENARIO.into(), b"good\0".to_vec());
+    t
+}
+
+fn pool() -> bool {
+    mode().starts_with("board-pool")
+}
+
+pub(super) fn delayed_setup() {
+    step(|r| r.now += 2_000_000_000);
+}
+
+pub(super) fn cancelled() -> bool {
+    mode() == "board-pool-late" && monotonic_ns() >= 30_001_000_000
+}
+
+// The supervisor makes no progress while the worker runs. An unrelated
+// exit gives it one trip round the drain loop before the slot is lost.
+pub(super) fn wait_pool(flags: i32, word: &mut i32) -> i64 {
+    let round = event(|l| {
+        assert_eq!(l.closed, [4]);
+        l.reaps += 1;
+        l.reaps
+    });
+    let round = if mode() == "board-pool-restart" {
+        assert!(round < 24, "no restart");
+        if round == 1 {
+            assert!(card_writer_live());
+            step(|r| r.reaped.push(KEY));
+            return i64::from(KEY);
+        }
+        if !event(|l| l.key_restarted) {
+            assert!(card_writer_live());
+            assert_ne!(flags & libthyla_rs::T_WAIT_WNOHANG, 0);
+            return 0;
+        }
+        if step(|r| r.reaped.contains(&SERVER)) {
+            assert!(!card_writer_live());
+            return -1;
+        }
+        2
+    } else { round };
+    if round == 1 {
+        assert_eq!(flags, libthyla_rs::T_WAIT_PACKED);
+        assert!(card_writer_live());
+        if mode() == "board-pool-untracked" { return -1; }
+        return 81;
+    }
+    if round > 2 {
+        assert!(!card_writer_live());
+        assert!(round <= 4);
+        return -1;
+    }
+    assert!(card_writer_live());
+    let pid = match mode() {
+        "board-pool-lost-draining" => return -1,
+        "board-pool-owner" => OWNER,
+        "board-pool-server" | "board-pool-report-lost" | "board-pool-join" => SERVER,
+        _ => {
+            libthyla_rs::service_worker::run(false);
+            assert!(!card_writer_live());
+            step(|r| r.withdrawn = Some(r.now));
+            *word = 73 << 8;
+            SERVER
+        }
+    };
+    step(|r| r.reaped.push(pid));
+    i64::from(pid)
+}
+
+fn run_pool(case: &'static str) -> Run {
+    let tree = pool_tree();
+    event(|l| *l = Log { tree, mode: case, ..Log::default() });
+    step(|r| *r = Run {
+        now: 1_000_000, split: 10, line_split: 3, ..Run::default()
+    });
+    assert_eq!(owner_pool::rs_main(), 1);
+    assert!(!card_writer_live(), "{case}");
+    let r = step(std::mem::take);
+    event(|l| {
+        assert_eq!(l.line, if r.published { &b"STAYING\n"[..] } else { &[] }, "{case}");
+        if case != "board-pool-none" {
+            assert_eq!(l.closed, [4, 3], "{case}: {}", l.messages);
+        }
+    });
+    r
+}
+
+#[test]
+fn pool_is_an_explicit_example() {
+    let t = pool_tree();
+    assert!(board::owner_pool(&t).is_ok());
+    assert!(board::owner_rehearsal(&t).is_err());
+    assert!(board::comparison(&t).is_err());
+    assert!(card::plan(&t, Some(100_000_000)).is_err());
+    assert!(card::plan(&t, None).is_err());
+    for name in [BOOT, MARK, card::QEMU_OWNER, card::OWNER_SCENARIO] {
+        let mut bad = t.clone();
+        bad.props.remove(name);
+        assert!(board::owner_pool(&bad).is_err(), "{name}");
+        bad.props.insert(name.into(), vec![0]);
+        assert!(board::owner_pool(&bad).is_err(), "{name}");
+    }
+    for name in [card::QEMU_READ, card::WARDEN_DIES] {
+        let mut bad = t.clone();
+        bad.props.insert(name.into(), vec![]);
+        assert!(board::owner_pool(&bad).is_err(), "{name}");
+    }
+    let mut long = [1; 65];
+    long[64] = 0;
+    for value in [&b"good"[..], b"good\0bad\0", &long] {
+        let mut bad = t.clone();
+        bad.props.insert(card::OWNER_SCENARIO.into(), value.to_vec());
+        assert!(board::owner_pool(&bad).is_err());
+    }
+    assert!(run_pool("board-pool-none").launches.is_empty());
+}
+
+#[test]
+fn pool_startup_unwinds_in_reverse() {
+    for (case, stopped) in [
+        ("board-pool-lost-owner", [SERVER, KEY]),
+        ("board-pool-lost-server", [OWNER, KEY]),
+        ("board-pool-lost-key", [SERVER, OWNER]),
+    ] {
+        let r = run_pool(case);
+        assert_eq!(r.launches, [KEY, OWNER, SERVER]);
+        assert!(!r.published && r.requests == 0, "{case}");
+        assert_eq!(r.stops, stopped, "{case}");
+    }
+    let r = run_pool("board-pool-record");
+    assert_eq!(r.launches, [KEY, OWNER]);
+    assert_eq!(r.stops, [OWNER, KEY]);
+    for case in ["board-pool-probe", "board-pool-before", "board-pool-worker",
+                 "board-pool-check", "board-pool-expired", "board-pool-publish", "board-pool-close"] {
+        let r = run_pool(case);
+        assert_eq!(r.launches, [KEY, OWNER, SERVER], "{case}");
+        assert_eq!(r.stops, [SERVER, OWNER, KEY], "{case}");
+        assert_eq!(r.reaped, r.stops, "{case}");
+        assert_eq!(r.published, case == "board-pool-close", "{case}");
+        assert_eq!(r.requests, usize::from(case != "board-pool-probe"), "{case}");
+    }
+}
+
+#[test]
+fn pool_reaps_before_diagnosis_without_stale_signals() {
+    for case in ["board-pool-server", "board-pool-owner", "board-pool-untracked",
+                 "board-pool-lost-draining", "board-pool-report-lost"] {
+        let r = run_pool(case);
+        assert!(r.closed && r.published);
+        assert_eq!(r.requests, 1);
+        assert_eq!(r.stops, if case == "board-pool-server" { &[OWNER][..] } else { &[] });
+    }
+}
+
+#[test]
+fn pool_fails_closed_during_a_blocked_wait() {
+    for (case, ms, requests) in [
+        ("board-pool-stuck", 10_000, 2),
+        ("board-pool-partial", 10_000, 2),
+        ("board-pool-deadline", 10_000, 2),
+        ("board-pool-wrong", 2_000, 2),
+        ("board-pool-race", 2_000, 2),
+        ("board-pool-surplus", 2_000, 2),
+        ("board-pool-hup", 0, 1),
+        ("board-pool-idle", 400, 1),
+        ("board-pool-frozen", 0, 1),
+    ] {
+        let r = run_pool(case);
+        assert!(r.closed && r.published);
+        assert_eq!(r.requests, requests, "{case}");
+        // The server can end immediately, even when the owner takes
+        // time to print its explanation or never answers at all.
+        assert_eq!(r.withdrawn, Some((ms + 1) * 1_000_000), "{case}");
+        match case {
+            "board-pool-idle" => {
+                assert!(r.stops.is_empty());
+                assert_eq!(r.reaped, [SERVER, OWNER]);
+                assert_eq!(r.now, 601_000_000);
+            }
+            "board-pool-frozen" => assert_eq!(r.stop_times, [(OWNER, 1_000_000)]),
+            _ => assert_eq!(r.stop_times, [(OWNER, (ms + 1001) * 1_000_000)], "{case}"),
+        }
+    }
+}
+
+#[test]
+fn pool_renews_through_thirty_seconds_of_silence_on_console() {
+    let r = run_pool("board-pool-late");
+    assert!(r.closed && r.published);
+    assert_eq!(r.withdrawn, Some(30_001_000_000));
+    assert!(!event(|l| l.messages.contains("slot watch ended")));
+    assert_eq!(r.questions, [0, 2000, 6500, 11000, 15500, 20000, 24500, 29000]
+        .map(|ms| ((ms + 1) * 1_000_000, false)));
+}
+
+#[test]
+fn pool_start_refusal_can_report_after_rollback() {
+    for case in ["board-pool-refused", "board-pool-report"] {
+        let r = run_pool(case);
+        assert!(!r.published && r.requests == 0);
+        assert_eq!(r.now, 201_000_000);
+        if case == "board-pool-refused" {
+            assert_eq!(r.launches, [KEY, OWNER]);
+            assert_eq!(r.reaped, [OWNER, KEY]);
+            assert_eq!(r.stops, [KEY]);
+        } else {
+            assert_eq!(r.launches, [KEY, OWNER, SERVER]);
+            assert_eq!(r.reaped, [SERVER, OWNER, KEY]);
+            assert_eq!(r.stop_times, [(SERVER, 1_000_000), (KEY, 201_000_000)]);
+        }
+    }
+    // Still holding stdout at rejection grants no reporting grace.
+    let open = run_pool("board-pool-before");
+    assert_eq!(open.now, 1_000_000);
+    let hung = run_pool("board-pool-probe");
+    assert_eq!(hung.stop_times, [(SERVER, 1_000_000), (OWNER, 1_001_000_000), (KEY, 1_001_000_000)]);
+}
+
+#[test]
+fn pool_describes_loss_only_after_join() {
+    for (case, reason) in [
+        ("board-pool-stuck", "board deadline expired"),
+        ("board-pool-wrong", "wrong board line"),
+        ("board-pool-idle", "owner closed stdout"),
+        ("board-pool-race", "owner closed stdout"),
+        ("board-pool-frozen", "owner watch clock stalled"),
+    ] {
+        run_pool(case);
+        let fate = if case == "board-pool-idle" { "exited" } else { "stop requested" };
+        let report = format!("warden: slot watch ended (owner pid={OWNER} {fate}): {reason}");
+        event(|l| {
+            assert!(l.joined && !l.in_worker);
+            assert_eq!(l.messages.matches("slot watch ended").count(), 1);
+            let (before, _) = l.messages.split_once("warden: lost cardfs pid=92 code=Some(73)").unwrap();
+            assert!(before.contains(&report), "{case}: {}", l.messages);
+        });
+    }
+}
+
+#[test]
+fn pool_join_failure_exits_without_console() {
+    for case in ["board-pool-join", "board-pool-join-start", "board-pool-join-new"] {
+        let exit = std::panic::catch_unwind(|| run_pool(case))
+            .err()
+            .expect("survived a failed join");
+        assert_eq!(exit.downcast_ref::<(&str, i64)>(), Some(&("join", 1)));
+        assert!(!card_writer_live());
+        event(|l| {
+            assert!(!l.joined);
+            assert!(!l.messages.contains("slot watch ended"));
+            assert!(!l.messages.contains("writable owner startup failed"));
+        });
+    }
+}
+
+#[test]
+fn pool_checks_adjacent_counter_samples() {
+    let bad = run_pool("board-pool-back-fresh");
+    assert!(!bad.published && bad.requests == 1);
+    assert!(event(|l| l.messages.contains("stale owner at handoff")));
+    for (case, tick, why) in [
+        ("board-pool-back-idle", 101_000_000, "owner watch clock reversed"),
+        ("board-pool-back-question", 2_001_000_000, "owner challenge clock reversed"),
+    ] {
+        let r = run_pool(case);
+        assert!(r.published && r.closed);
+        assert_eq!(r.requests, 1);
+        assert_eq!(r.withdrawn, Some(tick));
+        assert!(event(|l| l.messages.contains(why)));
+    }
+}
+
+#[test]
+fn pool_survives_another_resident_restarting() {
+    let r = run_pool("board-pool-restart");
+    assert!(r.published && r.closed && event(|l| l.key_restarted));
+    assert_eq!(r.launches, [KEY, OWNER, SERVER, 93]);
+    assert_eq!(r.reaped, [KEY, SERVER, OWNER]);
+    assert_eq!(r.requests, 2);
+    assert_eq!(r.withdrawn, Some(10_001_000_000));
 }

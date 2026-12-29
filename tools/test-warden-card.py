@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise Warden's QEMU, owner-only and RAM read profiles without a guest.
+"""Exercise Warden's writable, owner-only and RAM read profiles without a guest.
 
 The CM4 fixture is the kernel board tests' tree. The broker and cardfs parsers,
 grant resolution, descriptor codec and power-key probe decision are real.
@@ -38,6 +38,70 @@ def tree(out):
 # Each mutant must build and fail the named test. A syntax error, timeout
 # or unrelated test failure is not evidence that the regression was caught.
 MUTANTS = [
+    ('pool-unordered-clock', 'use libthyla_rs::time::ordered_monotonic_ns;',
+     'use libthyla_rs::time::monotonic_ns as ordered_monotonic_ns;',
+     'owner::pool_checks_adjacent_counter_samples'),
+    ('pool-backward-handoff', 'checked == 0 || now < checked ||', 'checked == 0 ||',
+     'owner::pool_checks_adjacent_counter_samples'),
+    ('pool-backward-idle', 'if now < last { return Err("owner watch clock reversed"); }',
+     '', 'owner::pool_checks_adjacent_counter_samples'),
+    ('pool-backward-challenge', 'if deadline.last < now {', 'if false {',
+     'owner::pool_checks_adjacent_counter_samples'),
+    ('pool-console-wait', 'drop(pipes.stop);', 'say!("waiting"); drop(pipes.stop);',
+     'owner::pool_describes_loss_only_after_join'),
+    ('pool-log-before-join', 'drop(worker);\n        let why',
+     'say!("slot watch ended"); drop(worker);\n        let why',
+     'owner::pool_describes_loss_only_after_join'),
+    ('pool-panic-console', 'libthyla_rs::last_words::withhold();', '',
+     'owner::pool_describes_loss_only_after_join'),
+    ('pool-discard-reason', '*state.reason.lock() = Some(why);', '',
+     'owner::pool_describes_loss_only_after_join'),
+    ('pool-mislabel-refusal', 'if owner.completion()?.is_some() {', 'if owner.ended()? {',
+     'owner::pool_describes_loss_only_after_join'),
+    ('pool-log-cancellation', 'if cancelled { return Ok(()); }', '',
+     'owner::pool_renews_through_thirty_seconds_of_silence_on_console'),
+    ('pool-miss-withdrawal', 'watch_on(ps, &pipes.output, PollTimeout::Zero)?;\n                return Err("cannot ask live owner");',
+     'return Err("cannot ask live owner");', 'owner::pool_describes_loss_only_after_join'),
+    ('pool-ignore-setup-leak', 'if Arc::get_mut(&mut pending.reason).is_none() {',
+     'if false {', 'owner::pool_join_failure_exits_without_console'),
+    ('pool-ignore-join', 'if self.0.shutdown().is_err() {',
+     'let _ = self.0.shutdown(); if false {', 'owner::pool_join_failure_exits_without_console'),
+    ('pool-deny-start-report', 'let _ = finish_report(&mut pending.owner, output);',
+     '', 'owner::pool_start_refusal_can_report_after_rollback'),
+    ('pool-retire-on-key-exit', 'if retired.is_some_and(|p| p != server_pid && p != owner_pid) {',
+     'if false {', 'owner::pool_survives_another_resident_restarting'),
+    ('pool-omit-card-marker', '|| !t.required("/chosen/thylacine,qemu-card")?.is_empty()',
+     '', 'owner::pool_is_an_explicit_example'),
+    ('pool-omit-owner-marker', '|| !t.required(card::QEMU_OWNER)?.is_empty()',
+     '', 'owner::pool_is_an_explicit_example'),
+    ('pool-mixed-read', '|| t.prop(card::QEMU_READ)?.is_some()\n        || t.prop(card::WARDEN_DIES)?.is_some()',
+     '|| t.prop(card::WARDEN_DIES)?.is_some()', 'owner::pool_is_an_explicit_example'),
+    ('pool-no-scenario', 'let scenario = t.required(card::OWNER_SCENARIO)?;',
+     'let scenario = b"good\\0".to_vec();', 'owner::pool_is_an_explicit_example'),
+    ('pool-read-only', 'let words = [String::from(hz), String::from(mv)];',
+     'let words = [String::from(hz), String::from(mv), String::from("read-only")];',
+     'owner::pool_startup_unwinds_in_reverse'),
+    ('pool-no-notice', 'false, &words, Some(pair)', 'false, &words, None',
+     'owner::pool_startup_unwinds_in_reverse'),
+    ('pool-unchecked-worker', 'worker.0.check().map_err(|_| "owner watch lost before publication")?;',
+     '', 'owner::pool_startup_unwinds_in_reverse'),
+    ('pool-no-handoff-bound', 'fresh(checked)?;', '', 'owner::pool_startup_unwinds_in_reverse'),
+    ('pool-wait-lost', 'retired(None);', '', 'owner::pool_reaps_before_diagnosis_without_stale_signals'),
+    ('pool-deny-report', 'let report = wait_for_report(&mut owner);', 'let report: Result<()> = Ok(());',
+     'owner::pool_fails_closed_during_a_blocked_wait'),
+    ('pool-leave-owner', 'if retired == Some(server_pid) {', 'if false {',
+     'owner::pool_reaps_before_diagnosis_without_stale_signals'),
+    ('pool-signal-reaped', 'if retired == Some(server_pid) {',
+     'if retired == Some(owner_pid) { stop_required(owner); "reaped" } else if retired == Some(server_pid) {',
+     'owner::pool_reaps_before_diagnosis_without_stale_signals'),
+    ('pool-slow-renewal', 'const RENEW_NS: u64 = 2_000 * MS;', 'const RENEW_NS: u64 = 3_000 * MS;',
+     'owner::pool_renews_through_thirty_seconds_of_silence_on_console'),
+    ('pool-short-reply', 'let mut deadline = Deadline::new(SAME_WAIT_MS)?;',
+     'let mut deadline = Deadline::new(2000)?;', 'owner::pool_renews_through_thirty_seconds_of_silence_on_console'),
+    ('pool-tolerate-stall', 'if last <= now { return Err("owner watch clock stalled"); }',
+     '', 'owner::pool_fails_closed_during_a_blocked_wait'),
+    ('pool-never-drop', 'drop(pipes.stop);', 'core::mem::forget(pipes.stop);',
+     'owner::pool_fails_closed_during_a_blocked_wait'),
     ('mislabel-closed-pipe', 'return Err(closed);', 'return Err("wrong board line");',
      'owner::identify_the_closed_reply_pipe'),
     ('accept-emulator-tree', 'if t.prop(card::QEMU_READ)?.is_some()', 'if false',
@@ -56,7 +120,8 @@ MUTANTS = [
      'owner::read_rehearsal_has_no_mailbox'),
     ('rehearsal-keeper-gone', 'None => keeper.live(),', 'None => Ok(()),',
      'owner::rehearsal_failure_is_final'),
-    ('rehearsal-no-close', 'if unsafe { libthyla_rs::t_close(1) } < 0', 'if false',
+    ('rehearsal-no-close', 'if unsafe { libthyla_rs::t_close(1) } < 0 {\n        return Err("cannot close publication pipe");',
+     'if false {\n        return Err("cannot close publication pipe");',
      'owner::read_rehearsal_has_no_mailbox'),
     ('clock-stalled-probe', 'if idle && until.last == before', 'if false',
      'owner::a_stalled_clock_ends_startup'),
@@ -95,7 +160,9 @@ MUTANTS = [
     ('wrong-duplicate-bytes', 'link.id.to_be_bytes()', 'link.id.to_le_bytes()',
      'owner::rejected_phandles_show_the_property_and_bytes'),
     ('no-record-writer', '.inherit_fd(writer.as_raw_fd())', '', 'owner::two_pipes_both_orders'),
-    ('writer-kept', 'drop(writer);', 'let _hold = writer;', 'owner::two_pipes_both_orders'),
+    # launch_owner returns before the first read. A local binding would
+    # now drop on return and leave no extra writer during the exchange.
+    ('writer-kept', 'drop(writer);', 'core::mem::forget(writer);', 'owner::two_pipes_both_orders'),
     ('pool-writable', '&slot.grant, false, &words, None)', '&slot.grant, false, &words[..2], None)',
      'owner::two_pipes_both_orders'),
     ('card-without-watch', 'if m.name == "cardfs" { Stdio::Piped }', 'if false { Stdio::Piped }',
@@ -118,9 +185,9 @@ MUTANTS = [
     ('wait-lost-ready', 'drop(child);\n                say!("warden: cannot check {}',
      'let _ = child.try_wait(); drop(child);\n                say!("warden: cannot check {}',
      'keeper_failure_prevents_card_boot'),
-    ('early-card-success', 'let published = libthyla_rs::io::stdout().write_all(line.as_bytes());',
+    ('early-card-success', 'if !publish(&mut residents) {',
      'if let Some(child) = &card_child { say!("warden: cardfs pid={} up (READY) -> serving /srv/card", child.pid()); }\n'
-     '    let published = libthyla_rs::io::stdout().write_all(line.as_bytes());',
+     '    if !publish(&mut residents) {',
      'card_boot_needs_a_keyless_keeper_if_no_button_is_ready'),
     ('report-before-keeper-stop', 'stop_required(child);\n            say!("warden: shutdown keeper disappeared during card startup");',
      'say!("warden: shutdown keeper disappeared during card startup"); stop_required(child);',
@@ -151,7 +218,7 @@ MUTANTS = [
     ('expired-reply', 'now >= self.end', 'now > self.end', 'owner::require_exact_record_and_live_owner'),
     ('premature-same', 'quiet(output)?;\n        keeper.live()?;', 'keeper.live()?;',
      'owner::require_exact_record_and_live_owner'),
-    ('no-post-probe-check', 'quiet(output)?;\n    owner', '/* no check */\n    owner',
+    ('no-post-probe-check', 'quiet(output)?;\n    owner\n        .child()', '/* no check */\n    owner\n        .child()',
      'owner::revoke_before_publication'),
     ('no-report', 'if result.is_err() && owner.0.is_some()', 'if false',
      'owner::withdrawal_allows_a_bounded_report'),
@@ -216,8 +283,8 @@ MUTANTS = [
     ('notice-early-close', 'let published = libthyla_rs::io::stdout().write_all(line.as_bytes());',
      'if let Some(pair) = &mut residents.notice { pair.withdraw(); }\n'
      '    let published = libthyla_rs::io::stdout().write_all(line.as_bytes());', 'notice_closes_once_before_reporting'),
-    ('notice-late-close', 'if let Some(pair) = &mut residents.notice { pair.withdraw(); }\n    if published.is_err() {',
-     'if published.is_err() {', 'notice_closes_once_before_reporting'),
+    ('notice-late-close', 'if let Some(pair) = &mut residents.notice { pair.withdraw(); }\n    published.is_ok()',
+     'published.is_ok()', 'notice_closes_once_before_reporting'),
     ('stale-pid', '*card_child = None;', '/* still watching the retired process */',
      'card_exit_preserves_compositor_supervision'),
     ('abandon-keepers', '*card_child = None;', '*card_child = None; return false;',
@@ -261,6 +328,7 @@ def main(work, mutants):
         entry('diagnostic', WARDEN.parent / 'examples/cm4-query.rs'),
         entry('reader', WARDEN.parent / 'examples/cm4-read.rs'),
         entry('rehearsal', WARDEN.parent / 'examples/qemu-read.rs'),
+        entry('owner_pool', WARDEN.parent / 'examples/qemu-owner-card.rs'),
         entry('owner_fixture', WARDEN.parent / 'examples/qemu-owner-read.rs'),
         entry('installed', WARDEN / 'main.rs'),
         entry('emulator', WARDEN.parent / 'examples/qemu-card.rs').replace(
@@ -269,7 +337,7 @@ def main(work, mutants):
         extract('run', 'pub '),
     ]
     functions += [extract(name) for name in (
-        'finish_bind', 'start_card', 'start_required', 'require_shutdown', 'keeper_alive',
+        'bind', 'publish', 'supervise_residents', 'finish_bind', 'start_card', 'start_required', 'require_shutdown', 'keeper_alive',
         'stop_required', 'spawn_driver', 'driver_command', 'keep', 'reap')]
     # Use Warden's own classification of a compositor exit and its real
     # restart budget. Only the new process and passage of time are simulated.
@@ -291,7 +359,7 @@ def main(work, mutants):
     functions += ['impl Kept {', *(extract(name, '    ') for name in
                                      ('new', 'begin', 'name', 'exit', 'ended')), '}']
     sources = {'broker.rs': '\n'.join(functions), 'card.rs': (WARDEN / 'card.rs').read_text()}
-    for file in ('board.rs', 'cm4.rs', 'notice.rs'):
+    for file in ('board.rs', 'cm4.rs', 'pool.rs', 'notice.rs'):
         sources[file] = (WARDEN / file).read_text()
     (work / 'warden-owner.rs').write_bytes((TOOLS / 'host-tests/warden-owner.rs').read_bytes())
     (work / 'test.rs').write_bytes((TOOLS / 'host-tests/warden-card.rs').read_bytes())

@@ -13,14 +13,14 @@ validated-by: [prose]
 locks: []
 hazards: []
 abis: []
-design: ["docs/BOARD-STORAGE-DESIGN.md section 11"]
+design: ["docs/BOARD-STORAGE-DESIGN.md sections 11-12"]
 created: 2026-12-28
 updated: 2026-12-29
 ---
 ## Purpose
 
 The board owner and [[sub-warden]] share the 104-byte property query
-and a 16-byte private reply for the RAM read test. No allocation, I/O
+and a 16-byte private reply for the RAM read test and owner rehearsals. No allocation, I/O
 or hardware grant is made here. Keep this crate independent of the
 mailbox transport and of [[sub-cardfs]].
 
@@ -41,8 +41,10 @@ need a new agreement. The receiver accepts one record on a fresh pipe
 only at EOF and rejects even a separately delivered trailing byte.
 Warden must also require READY and continued owner life. Never reuse
 bytes from a previous launch. The output includes the mandatory
-`read-only` argument. Only the emulator's separate login fixture
-has a writable pool.
+`read-only` argument for every RAM comparison. Only the separate
+`qemu-owner-card` example may explicitly select the two writable
+arguments from this result. Its owner is simulated. The record grants
+no authority to select a writable profile or admit physical writes.
 
 ## Mechanism
 

@@ -15,6 +15,8 @@ code:
   - tools/host-tests/joey-sysdisk.c
   - tools/test-joey-warden.py
   - tools/host-tests/joey-warden.c
+  - tools/test-joey-reaped.py
+  - tools/host-tests/joey-reaped.c
 audit: hard
 guarded-by: [inv-i28, inv-i45]
 validated-by: [prose, gate-smp, gate-interactive]
@@ -22,7 +24,7 @@ locks: []
 abis: []
 design: ["docs/reference/86-pouch-stratumd-boot.md (the 16c design section)"]
 created: 2026-08-02
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Session factory handoff
 
@@ -742,7 +744,10 @@ login waited for the home's server, and joey for login. A server's end is said w
 happens. An orphan's line would fall into the middle of what somebody works on, so the first 32
 are kept and said at the session's end, and the rest are counted.
 
-Each reap prints one line. A pid
+Each reap prints one line, in one console write: whoever watched the same server says so in
+the same moment. While it came in pieces, the emulated Pi's log had the Warden's words inside
+("DAEMON EXITED: warden: lost cardfs", 2026-12-29), which reads as if the Warden had ended.
+`tools/test-joey-reaped.py` runs the three functions over a made-up wait, with 16 planted faults. A pid
 in the daemon registry is labelled `DAEMON EXITED`, a registry that overflowed
 is labelled UNKNOWN, and anything else is an adopted orphan; the kernel's
 adoption line (`proc: orphan pid=... name=...`) names which Proc it was. The
