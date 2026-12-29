@@ -533,8 +533,10 @@ Use the 4096 MiB default above. The previous 256 MiB example failed
 before the first comparison. In this rehearsal QEMU 10.0.11 supplied a
 standard-capacity card, which the driver deliberately refuses. A small
 image can pass every archive check while still being unusable as a card.
-Recreate the fixture and its matching descriptor together. Rebuild both
-read archives after the cardfs fix at `2377f7151`.
+Recreate the fixture and its matching descriptor together. The 4096 MiB
+image exercises only the addresses it covers. Even a successful comparison
+on a larger card would leave the higher addresses untested. Rebuild the
+read archives with the retry-report check at `3476b4ca3` or later.
 
 For offline packaging review only, `--cm4` instead of `--qemu` selects
 the physical entry and adds `/bin/board-owner`. Always give it a
@@ -542,7 +544,7 @@ different output path. Never put the emulator binary on the unit.
 The packer checks each role and rejects QEMU warnings anywhere in a
 physical executable. `--check` compares the complete archive to a
 fresh build, including the comparison line. It does not inspect the
-disk. Neither profile modifies a boot partition or qualifies the
+disk. None of the profiles modifies a boot partition or qualifies the
 electrical conditions for a physical run.
 
 Review of Leda's `acfdba4d2` found a clock rollback hidden by taking
@@ -582,8 +584,9 @@ the owner. The controller still belongs exclusively to cardfs.
 
 Use one fresh guest per scenario. The agreed negative cases are
 `high-after=N`, `refused-after=N`, `silent-after=N` and `stuck-after=N`.
-N counts successful observations, decimal 0 to 3600. Pick a value
-that the test reaches before the final exchange. The first fault
+N counts successful observations, decimal 0 to 3600. Each challenge
+(`?`) also consumes an observation. Pick a value that the test
+reaches before the final exchange. The first fault
 must void the comparison. If a server was started it must stop. In
 the stuck case insist on a live challenge while the server is still
 active. A timeout imposed by the host or a run that ended before
@@ -676,6 +679,84 @@ after a further five seconds. Loss of the shutdown keeper during the
 watch must stop it within the next polling step. The tests exercise
 software decisions and cannot demonstrate ordering on real hardware.
 
+### Combined owner and reader in QEMU, 29 December
+
+Leda ran ten guests at `3476b4ca3` on the Linux Pi with QEMU 10.0.11
+and the kernel from `3e7e6812f` (Yap 1322). Each used the same 4096 MiB
+card with salt `0123456789abcdef`. The before and after card digests
+matched on every run. Only the two positive controls returned RIGHT.
+Each read 2,242,876 bytes and reported no repeated requests.
+
+| Guest | Observed result |
+| --- | --- |
+| `--qemu` | RIGHT with the synthetic clock and no owner. |
+| `--qemu-owner`, `good` | RIGHT through the record pipe and owner protocol. The clock bounds limited the card to 35 MHz. |
+| `high-after=0` | No record. Warden never started cardfs. |
+| `high-after=1` | Cardfs started. Owner stdout closed before SAME and Warden withheld the card. |
+| `stuck-after=1` | Cardfs started. The five-second challenge deadline expired before publication. |
+| `high-after=3` | The server stopped during comparison. The next read returned EIO and the result was VOID. |
+| `refused-after=3` | The server stopped during comparison. The next read returned EIO and the result was VOID. |
+| `silent-after=3` | The server stopped during comparison. The next read returned EIO and the result was VOID. |
+| `stuck-after=3` | Every byte matched. Warden exited with status 1 without a fresh SAME, so the reader returned VOID. |
+| Reader paired by hand with the `qemu-card` Warden | The pool opened for writing. The reader returned VOID before reading any bytes. |
+
+In the three EIO cases the read failed while Warden was stopping the
+server. The reader never observed Warden's death in its separate check
+after each read. The host test
+`a_warden_that_ends_while_the_card_is_read_ends_the_reading` covers
+that branch. The late stall proves that matching bytes alone cannot
+earn a positive verdict. The reported result does not locate the
+timeout in a periodic or final challenge. The host test
+`challenge_during_service_and_again_after_exit` distinguishes those
+paths. The digest compares final contents. It cannot rule out a write
+followed by restoration of the original bytes. The physical mailbox
+and slot remain untested.
+
+Leda built both guest archives on the Mac at `3476b4ca3` with rustc
+1.97.1 (`8bab26f4f`) and Cargo 1.97.1. Both matched fresh builds.
+Astra checked the two archive hashes and the corresponding build and
+`--check` logs against Leda's report (Yap 1325).
+
+| Guest archive | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `--qemu` | 787432 | `8b55d267cd83268480940c1549cbdc52008885355f5c7c34a361e2bcd13989b8` |
+| `--qemu-owner` | 955000 | `9a21e9e874deca3d8e4cc3b39a9566749c5f2417681ecaae96463e4fd38ef580` |
+
+### Offline builds of the combined revision, 29 December
+
+Astra built `65a005482` on ARM64 Linux with rustc 1.98.1
+(`48a229cea`) and Cargo 1.98.1 (`797e8a9bc`), targeting
+`aarch64-unknown-none`. The two commits used here have identical
+`usr` and `tools` trees. Only the dossiers changed after `3476b4ca3`.
+All four Linux archives matched fresh `--check` builds. These hashes
+identify offline builds. The guest runs above used the Mac builds.
+
+| Linux RAM archive | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Firmware query | 530964 | `fc0fb288dbcf960a18bc5adde15a2ea11add436ba10598619149b9ea8430aa2f` |
+| `--cm4` read | 966744 | `a718100a00a3c9cfda2671765d2323158f38448cc386175ec3a926a1aa6fa007` |
+| `--qemu` | 795472 | `44c313c770d972edf8786c07110ed282785f67cd17d4ebf597e58a8dff17f6aa` |
+| `--qemu-owner` | 963184 | `9e75b1ca19c139ea1c6f2d01df66afad62090cc5b6566276b358ded44cc5061b` |
+
+For each QEMU profile, re-encoding every newc member reproduced the
+original archive on each side. The two builds agreed on names, order,
+modes and the 41-byte `board-read.card` (196605 and 8058880 sectors).
+Only executable bodies differed. Their embedded compiler versions
+agreed with the two build reports. The host and compiler changed together,
+so these checks cannot isolate the cause to the compiler alone. Preserve
+the source revision, `rustc -Vv`, `cargo -V`, descriptor and packer output
+together when comparing a future build.
+
+The Linux query and CM4 read archives shared the physical owner. Only
+the latter included cardfs. The three read archives shared identical
+reader, cardfs, keeper and descriptor bytes. All four Wardens differed.
+The CM4 read build uses the 4096 MiB descriptor for packaging tests.
+Do not infer the physical card geometry or electrical state from it.
+
+On this revision the Linux Pi passed 8 query and 9 read packaging tests,
+18 reader tests, 15 owner and firmware tests, 43 Warden tests and 66
+controller and cardfs tests. This included both host cases named above.
+
 ## Verification and remaining work
 
 * Review 57A on 29 December used Leda's `7b882e335` with the Warden
@@ -685,8 +766,8 @@ software decisions and cannot demonstrate ordering on real hardware.
   respectively. The two packaging suites ran eight tests each. The
   ordinary Warden and all five examples linked for bare ARM64. The
   owner rehearsal checks used the Warden with a host process double
-  and synthetic owner ELF markers. The paired owner example, guest
-  scenarios and physical boot remain separate verification steps.
+  and synthetic owner ELF markers. See the combined guest runs above
+  for the subsequent end-to-end checks with the simulated owner.
   Self-review checked descriptor 3, the final capability mask, no
   service permission for the simulated owner, child retirement on
   challenge failure and the distinct post-exit confirmation.

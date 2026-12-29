@@ -60,9 +60,10 @@ probe and service. A hangup revokes the record even when the owner is
 alive. A single question and fresh answer gate publication. Renew the
 check every two seconds of service with a five-second deadline, watching
 the keeper and server throughout. A clean server exit during a challenge
-still requires an additional answer after exit. A dedicated first program must withhold
-its own result until then. Stop the consumer first on failure, never
-signal an uncertain PID and never restart or reassign a grant. For
+still requires an additional answer after exit. The reader checks Warden
+after each read and withholds its verdict until the final exit check.
+Stop the consumer first on failure, never signal an uncertain PID and
+never restart or reassign a grant. For
 timing, self-review and test limits see `docs/BOARD-CARD-WARDEN.md`.
 
 The `qemu-read` example alone requires the empty chosen property
@@ -95,7 +96,12 @@ On a closed reply pipe identify the owner or cardfs and the expected
 READY or SAME. Incomplete lines followed by EOF fail just like immediate
 EOF. A malformed line remains a separate error. Neither path retries,
 publishes a partial result or infers child death from pipe closure.
-See `docs/BOARD-CARD-WARDEN.md` for the first QEMU comparison and controls.
+At `3476b4ca3` both QEMU controls passed. A late owner stall voided
+a byte-perfect comparison on Warden exit. Three other losses during
+service produced EIO first. The reader's separate check for Warden
+death after a read is covered by a host test. See the ten guest results
+in `docs/BOARD-CARD-WARDEN.md` and [[sub-board-owner]] for coverage
+and limits. No physical slot result follows from these runs.
 
 ## Required card storage (2026-12-28)
 
