@@ -849,8 +849,9 @@ scroll offset). A tile's yank register lands with the pts clipboard work.
 **The wheel in a session tile (2026-12-28).** A step of the wheel, or of a
 touchpad, over a tile on the normal screen moves its view through the history
 by three cells of the terminal's grid (two to three lines of text), without
-entering Normal mode; in Normal mode the cursor goes with it, or the marked row
-would drag the view back. The view is then held by the first line of text in
+entering Normal mode; in Normal mode the cursor stays on its row while that is in
+view and else goes to the nearest row that is, or the marked row would drag the
+view back. The view is then held by the first line of text in
 it, or by a picture that is still in it where the line would be. That line
 stands while the program goes on, while a picture above it comes
 or goes, and, once it is a line of the history, when the tile gets another

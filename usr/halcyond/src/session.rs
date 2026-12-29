@@ -9,10 +9,11 @@
 // crash, or close is contained to that tile (14.11.10); the session logs out
 // when the last tile is gone.
 //
-// d-2 was the single-tile special case of this loop; d-3 generalizes it. The
-// pure create/drop diff lives in the host-tested `halcyond::tiles`; this
-// module is the I/O half of the 13.1 lib/bin split: connect, spawn, claim,
-// poll, ingest -- none of it host-buildable (guest syscalls + Surface).
+// d-2 was the single-tile special case of this loop; d-3 generalizes it.
+// Which panes get a new tile is worked out in the host-tested
+// `halcyond::tiles`; this module is the I/O half of the 13.1 lib/bin split:
+// connect, spawn, claim, poll, ingest -- none of it host-buildable (guest
+// syscalls + Surface).
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
@@ -346,6 +347,9 @@ struct SessionTile {
     /// The view's offset from the content bottom (pixels); the cursor drags
     /// it in Normal mode, Insert re-anchors at 0.
     scroll_up: i32,
+    /// The wheel moved the view in Normal mode, from here, and the cursor has yet
+    /// to follow.
+    wheeled: Option<i32>,
     /// The pointer's last surface position (a BTN event carries none).
     ptr: (i32, i32),
     /// None = live; Some(code) = the child is gone. Under the legacy
@@ -525,6 +529,7 @@ impl SessionTile {
             program: tile_name(tag, argv),
             trail_painted: String::new(),
             scroll_up: 0,
+            wheeled: None,
             ptr: (0, 0),
             exit: None,
             fate: Fate::Live,
@@ -621,25 +626,38 @@ impl SessionTile {
 
     /// The wheel over the tile (+1 = up): the view goes through the history
     /// and stays there until a key goes to the program. In Normal mode the
-    /// cursor goes with it, or it would pull the view back. A program that has
-    /// the whole screen shows no history.
+    /// cursor follows, or it would pull the view back. A program that has the
+    /// whole screen shows no history.
     fn wheel(&mut self, delta: i32, gs: &GlyphSource) {
         if !self.tile.holds_normal_frame() {
             return;
         }
         let rows = delta.saturating_mul(WHEEL_ROWS);
         let to = self.scroll_up.saturating_add(rows.saturating_mul(gs.mono_cell().1)).max(0);
-        if self.mode == Mode::Normal {
-            self.refresh_flat();
-            let n = self.flat.len();
-            if let Some(s) = self.sel.as_mut() {
-                s.mv(rows.saturating_neg(), n);
-            }
-        } else if to == self.scroll_up {
+        if to == self.scroll_up {
             return;
+        }
+        if self.mode == Mode::Normal {
+            self.wheeled.get_or_insert(self.scroll_up);
         }
         self.scroll_up = to;
         self.dirty = true;
+    }
+
+    /// The cursor goes where the wheel took the view. Before anything asks for
+    /// the cursor's row: a paint, a key.
+    fn follow_wheel(&mut self, gs: &mut GlyphSource, sheet: &Sheet) {
+        let Some(was) = self.wheeled.take().filter(|_| self.mode == Mode::Normal && self.sized) else {
+            return;
+        };
+        self.refresh_flat();
+        let (w, h) = (self.surf_w() as usize, self.surf_h() as usize);
+        if let Some(s) = self.sel.as_mut() {
+            let to = self.tile.follow(w, h, gs, sheet, was, &mut self.scroll_up, &self.flat, s.cursor());
+            if to != s.cursor() {
+                s.go(to);
+            }
+        }
     }
 
     /// Back to Insert: the prompt, re-anchored at the bottom.
@@ -697,6 +715,7 @@ impl SessionTile {
             }
             return None;
         }
+        self.follow_wheel(gs, sheet);
         self.refresh_flat();
         let (_, cell_h, _) = gs.mono_cell();
         let page_rows = ((self.surf_h() / cell_h) / 2).max(1);
@@ -999,6 +1018,7 @@ impl SessionTile {
         self.dirty = false;
         let (sw, sh) = (self.surf_w() as usize, self.surf_h() as usize);
         if self.mode == Mode::Normal {
+            self.follow_wheel(gs, sheet);
             self.refresh_flat();
         }
         let mark = self.mark();
@@ -1350,12 +1370,12 @@ fn pane_channel(places: &mut Option<PanePlaceServer>, leaf: u32) -> Option<Strin
     Some(p.place_address(token))
 }
 
-/// Bring the tile set in line with the layout: reap orphaned tiles (leaf
-/// gone), spawn tiles for new empty leaves we own (claim-gated). `closed` is
-/// the permanent respawn guard; `opened` holds the fresh panes the placard's
-/// Open shell asked to fill (`plan_tiles`); `not_ours` those that gave no claim.
-/// Returns the layout it read, the
-/// session's copy of the workspace on screen (vote M99).
+/// Bring the tile set in line with the layout: spawn tiles for new empty leaves
+/// we own (claim-gated). It ends none: only a tile's surface says that its pane
+/// is gone. `closed` is the permanent respawn guard; `opened` holds the fresh
+/// panes the placard's Open shell asked to fill (`plan_tiles`); `not_ours` those
+/// that gave no claim. Returns the layout it read, the session's copy of the
+/// workspace on screen (vote M99).
 fn reconcile(
     ring: &EventRing,
     troot: i64,
@@ -2626,7 +2646,12 @@ pub fn run(home: Option<String>) -> i64 {
                             }
                             e.kind
                         } {
-                            TEV_CLOSE => reap.push(leaf),
+                            // The end of its events may be right behind: a tile
+                            // that was closed is not one that lost its surface.
+                            TEV_CLOSE => {
+                                reap.push(leaf);
+                                break;
+                            }
                             TEV_STORAGE | TEV_CONFIGURE => {
                                 let size = e.kind == TEV_CONFIGURE;
                                 let took = t.take_offer(&e, geom, &mut wire_out);
@@ -2750,14 +2775,6 @@ pub fn run(home: Option<String>) -> i64 {
                 restart_req = None;
                 tile_actions.clear();
             }
-            for leaf in lost.into_iter().filter(|_| !gone) {
-                surface_lost(&mut tiles, &mut places, leaf);
-                if menu_leaf == Some(leaf) {
-                    menu_leaf = None;
-                }
-                waiting_due = 0;
-                relayout = true;
-            }
             for leaf in reap {
                 if let Some(t) = tiles.remove(&leaf) {
                     closed.insert(leaf);
@@ -2765,7 +2782,17 @@ pub fn run(home: Option<String>) -> i64 {
                         p.unregister_leaf(leaf);
                     }
                     dying.push(t.hang_up(libthyla_rs::time::monotonic_ns()));
+                    // The others share the history's budget without it.
+                    relayout = true;
                 }
+            }
+            for leaf in lost.into_iter().filter(|_| !gone) {
+                surface_lost(&mut tiles, &mut places, leaf);
+                if menu_leaf == Some(leaf) {
+                    menu_leaf = None;
+                }
+                waiting_due = 0;
+                relayout = true;
             }
             let seen = if gone { Seen::Nobody } else { Seen::Before };
             match when_none_is_left(!tiles.is_empty(), !opening(&relief).is_empty(), seen) {

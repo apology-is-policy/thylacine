@@ -55,6 +55,7 @@ code:
   - usr/halcyond/src/railset.rs
   - usr/halcyond/src/outline.rs
   - usr/halcyond/src/indicator.rs
+  - usr/halcyond/src/inks.rs
   - usr/halcyond/src/placesrv.rs
   - usr/halcyond/src/paneplace.rs
   - usr/halcyond/src/inlinecache.rs
@@ -971,8 +972,8 @@ discipline; (Normal) the selection state.
 `session::run` connects to `/srv/tapestry`, takes a fullscreen surface
 (`EventRing::connect_sqpoll` + `Surface::fullscreen_on` + first-present-before-
 wait), and hosts one [[sub-kaua-term]] + content Surface + `Tile` per compositor
-leaf, keyed by leaf id, reconciled off the `layout` file each relayout (the pure
-diff is `tiles::plan_tiles`, host-tested). The loop reconciles / renders / waits
+leaf, keyed by leaf id, reconciled off the `layout` file each relayout (which panes
+get a new one says `tiles::plan_tiles`, host-tested; none is ended there). The loop reconciles / renders / waits
 on ONE `poll { ring.poll_fd() | up_0..up_N }` / ingests each readable tile /
 routes input to the focused tile for free (tapestryd delivers `TEV_KEY` only to
 the focused surface) / resizes / contains a tile's death / logs out when the last
@@ -1195,8 +1196,16 @@ producer's state.
 A view that is scrolled up is held by its first line of text, or picture.
 `SessionTile::wheel` moves `scroll_up` (pixels above the end) by three grid
 cells a step (42 px at 100 %, where a raw line is 16 px in legacy and 19 in
-Instrument), in Normal mode the cursor as well, and only while
-`holds_normal_frame`; a key that goes to the program sets it to 0. Each paint
+Instrument), and only while `holds_normal_frame`; a key that goes to the program
+sets it to 0. In Normal mode the cursor follows before the next paint or key
+(`Tile::follow`): it stays on its row while that is in view, or fills it, and goes
+else to the nearest row that is, though not before the view has been at the end of a
+row that is higher than it. The layout says where the rows are; by a count of
+rows the cursor went past a picture, a `pre` or a long line in one step, and the
+view with it. A notch lays each block in view once for all its rows
+(`View::Places`, `LaidBlock::place_of`), and the one that the cursor leaves; a
+block out of view answers by its height, so the cost does not grow with the
+history. Each paint
 leaves `Tile::held`: which line is first in view (`Place`), the column that its
 laid piece begins at, how far below that piece's top the edge is, and the offset
 that was painted. A line that is shown as a picture is held as one: no line need
@@ -1346,8 +1355,7 @@ box, so lines within twice the largest type size of the view stay as well; rects
 kept, and `keeps(top, end)` is what a caller asks. A block goes over an edge to the next in the same way whatever is kept of it
 (`a_view_of_a_part_is_the_whole_part_cut_to_it`). `row` names a source row whose place is reported
 wherever it is (`LaidBlock.row`: the cursor's row drags the view by it) and whose lines stay whole (its underline and the verb menu's place
-are the union of a run's pieces); of a `pre`, one unit in a selection and as long as a block, the place alone. A picture is a row like any other here: the cursor goes to it and bands it. The view moves no further than the cursor's row needs, and freely inside a row that is higher than it (`tile::bring_into_view`). `LaidBlock.before` is where the text before that row's item
-ends, for a row that lays neither. `LaidBlock.first` is the first line or picture that ends below the view's top, kept or not, to hold the view by. A view that is scrolled up asks for the line that holds it (`Held`) by `row`, and with the rows that will show if the block
+are the union of a run's pieces); of a `pre`, one unit in a selection and as long as a block, the place alone. A picture is a row like any other here: the cursor goes to it and bands it. The view moves no further than the cursor's row needs, and freely inside a row that is higher than it (`tile::bring_into_view`). `LaidBlock.pictures` has the place of each picture. `LaidBlock.first` is the first line or picture that ends below the view's top, kept or not, to hold the view by. A view that is scrolled up asks for the line that holds it (`Held`) by `row`, and with the rows that will show if the block
 stands where it stood (`Held.y`), so that the paint can take the same layout; the `row` is cleared then, or the line would wear the cursor's band.
 Until 2026-12-28 there were two guesses, `Last` and `Likely`, for an open block whose height was not known before the paint, and with them the letting go of lines as
 the flow went on; the cache made them needless.
@@ -1654,6 +1662,27 @@ specifies.
   not reached). The CONSOLE seat has no user home, so it applies live and persists
   NOTHING, re-themes its own `Transcript` via `remap_palette`, and says
   `(console; not persisted)` / `NOT SAVED` rather than leaving the user to wonder.
+
+  **A host is behind for a while, and its rows are brought along** (`inks.rs`). A
+  cell carries colours, not their names. What a pts host writes between the pick and
+  its own `set_palette` is in the old ink: its repaint heals the screen, but a row
+  that has scrolled off by then stayed in the old colours for good. `Inks` keeps the
+  palettes that the host may still write in, in the order of the picks, and
+  `Tile::apply` puts each record's cells from the first of them into the present one.
+  It rests on two facts of `kaua-term`: the switch is one repaint of every plain cell
+  with nothing pending before it (`Producer::reemit`), so a record is in ONE palette;
+  and the host only ever goes forward, though it may pass over a pick (`downq` keeps
+  the last). There is no word on the wire that says "now". It is read from the cells:
+  a colour that the later palette has and the present front has not, or the later
+  one's plain cell. A program that paints exactly such a colour itself while the host
+  is behind makes the tile believe it too early, and rows stay as they came, as they all
+  did before. If the palette with that colour is one that the host passed over, the
+  program's colours are taken for it, and are put into the present theme's until a plain
+  cell comes: a full-screen program that paints all its cells may show none before it
+  ends. Of the themes that the picker offers, carbon's text is such a colour for a `nora` that was started
+  under it. The half of a line that has left the screen (`Transcript::scroll_pending`)
+  is mapped at the pick, as the grid is. A theme with the same plain cell is not waited for, since its repaint
+  may be empty. At most eight palettes are kept: the one in use, and the last picks.
 
   **The registry read is a format-fuzz surface, and the preview set equals the
   committable set.** A dirent's stem must pass `is_gallery_id` before it is read,
@@ -1983,8 +2012,7 @@ each raster to the tile it came from. `paneplace.rs` (the syscall shell) +
   caption in the tile's text stream selects the raster at its ordered position. A token whose tile closed between
   walk and completion resolves to nothing at completion -> the raster is DROPPED
   (the pane is gone), never misrouted. `unregister_leaf` drops a closed tile's
-  route at every reap site (reconcile drop, the surface-event reap, the ingest
-  reap).
+  route at every reap site (the surface-event reap, the ingest reap).
 - **The DoS floor.** `MAX_CONNS` = 2 bounds concurrent transfers (a third
   `view` WAITS); the per-image cap is `place_limits(..).new`: the same heap residual
   as the console DIVIDED by `MAX_CONNS`, or less when the account has not the room, so the aggregate in-flight
@@ -2090,9 +2118,12 @@ anchors are the H-2 / H-3b / H-3c / H-3d / KT-1 trigger rows +
   profile matrix against an expectation written from 14.6 directly.
 - **Budgets bound memory against any input**: block eviction + stored cost
   (`ITEM_OVERHEAD` per line, `CELL_OVERHEAD` per cell of a table's row,
-  `OBJ_OVERHEAD` per object: a cell of one letter takes 72 bytes of the heap, and
-  a history takes no more than an eighth above its charge,
-  `a_history_takes_no_more_than_it_is_charged`) + a per-block line cap + `OPEN_BLOCK_MAX_COST`; in
+  `OBJ_OVERHEAD` per object, `BLOCK_OVERHEAD` per block of the history: a cell of
+  one letter takes 72 bytes of the heap, a block that says one line some 350, and
+  most of a shell's blocks do. A history takes no more than an eighth above its charge,
+  `a_history_takes_no_more_than_it_is_charged`). Rows land in a tile's block after its
+  freeze, so its list of items grows by one place at a time there. A tile keeps nothing of an open table's
+  cells but the column (`TableCap::col`): its rows are on the grid) + a per-block line cap + `OPEN_BLOCK_MAX_COST`; in
   the session one `SESSION_SCROLLBACK_BUDGET` shared by tile count, evicting AT
   ONCE.
 - **The place channel validates before it allocates** (I-47, format-fuzz class).
@@ -2555,6 +2586,10 @@ the other order). And the claim is established now: in tapestryd a pane ends by 
 `close` verb, which sends `TEV_CLOSE` to every surface it unhosts, by `retire`, which
 ends the surface's events, or empty (`session_departed`, the reap of a principal's
 empty leaves). So `reconcile` ends no tile. Its surface says what became of it.
+A close ends the reading of that surface's events: when the end of the stream comes in the
+same turn, the tile was closed and has not lost its surface. One case stays the other way
+round: a surface whose queue is full of events that may not be dropped is retired by its
+close, unread, and the tile comes back in a new pane.
 
 **The bar's witness, same chunk.** `statusset`'s painted say carries the two
 workspace numbers, and -- the part that matters -- they were added to the
