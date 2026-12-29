@@ -18,14 +18,37 @@ pub struct OnCard<R: Regs> {
     repeated: u32,
 }
 
-/// Transfers that were good only when they were done again. There are none: that is said too, once, at the end.
-struct Repeated(Option<(u32, Error)>);
+/// What was good only with help.
+struct Repeated((u32, Error));
 
 impl fmt::Display for Repeated {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match &self.0 {
-            Some((n, why)) => write!(f, "{n} request(s) had to be repeated and were good then, the last one after this: {why}"),
-            None => f.write_str("no request had to be repeated"),
+        let (n, why) = &self.0;
+        write!(f, "{n} request(s) had to be repeated or ended from here and were good then, the last one after this: {why}")
+    }
+}
+
+/// The last line. Whoever wants to know whether the slot's lines are good reads this one alone, so all that speaks against them
+/// is in it, and the words of the good one stand in no other.
+struct Whole {
+    pace: (u32, u32),
+    held_back: Option<Error>,
+    repeated: Option<(u32, Error)>,
+}
+
+impl fmt::Display for Whole {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let (khz, lines) = (self.pace.0.div_ceil(1000), self.pace.1);
+        if self.held_back.is_none() && self.repeated.is_none() {
+            return write!(f, "no request had to be repeated, at {khz} kHz at most over {lines} line(s)");
+        }
+        write!(f, "NOT CLEAN, at {khz} kHz at most over {lines} line(s)")?;
+        if let Some(why) = &self.held_back {
+            write!(f, "; held back for this: {why}")?;
+        }
+        match self.repeated {
+            Some(r) => write!(f, "; {}", Repeated(r)),
+            None => Ok(()),
         }
     }
 }
@@ -88,15 +111,15 @@ impl<R: Regs> OnCard<R> {
             say(format_args!("a request took {} s", self.slowest / SECOND));
         }
         let now = self.card.repeated();
-        if let Some((n, _)) = now.filter(|r| r.0 / 2 >= self.repeated) {
-            self.repeated = n;
+        if let Some(now) = now.filter(|r| r.0 / 2 >= self.repeated) {
+            self.repeated = now.0;
             say(format_args!("{}", Repeated(now)));
         }
     }
 
     /// What is said when the client has gone. It is said each time, for a line that is missing cannot tell why.
     pub fn at_the_end(&self, say: impl FnOnce(fmt::Arguments)) {
-        say(format_args!("{}", Repeated(self.card.repeated())))
+        say(format_args!("{}", Whole { pace: self.card.pace(), held_back: self.card.held_back(), repeated: self.card.repeated() }))
     }
 
     fn disk(&self, which: Which) -> Disk {

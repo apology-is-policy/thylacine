@@ -4,8 +4,9 @@ use core::cell::UnsafeCell;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use sdhci::Input;
+use sdhci::{Input, Regs};
 
+use crate::card::OnCard;
 use crate::{Disks, Hangup, Server, MOST};
 
 /// What stands behind the grant: `emmc2-hz=LEAST-MOST`, what the controller's input clock lies between, and
@@ -84,11 +85,11 @@ pub fn talk<D: Disks>(server: &mut Server<D>, line: &mut impl Line, asked: &mut 
 /// A line for the console, made without the heap. What does not fit is cut.
 pub struct Text {
     at: usize,
-    buf: [u8; 240],
+    buf: [u8; 360],
 }
 
 impl Text {
-    const EMPTY: Text = Text { at: 0, buf: [0; 240] };
+    const EMPTY: Text = Text { at: 0, buf: [0; 360] };
 
     pub fn line(what: fmt::Arguments) -> Text {
         let mut t = Text::EMPTY;
@@ -167,6 +168,17 @@ impl Pen<'_> {
         self.0.left.store(n + 1, Ordering::Release);
         true
     }
+}
+
+/// The last line, by why nobody is served any more, and whether that was in order. The error is what the kernel said when it was
+/// asked for the client.
+pub fn last<R: Regs>(served: Result<End, i64>, disks: &OnCard<R>, pen: Pen) -> bool {
+    match &served {
+        Ok(End::Closed) => disks.at_the_end(|what| pen.end(what)),
+        Ok(End::Broken(why)) => pen.end(format_args!("{why}; both disks are gone until the machine starts again")),
+        Err(h) => pen.end(format_args!("nobody can be waited for: {h}")),
+    }
+    served == Ok(End::Closed)
 }
 
 pub struct Reader<'a>(&'a Said);

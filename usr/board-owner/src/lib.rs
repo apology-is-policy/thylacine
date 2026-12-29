@@ -163,6 +163,7 @@ fn look<M: Mail, W: World>(first: [u32; QUERY.len()], mail: &mut Channel<M>, w: 
         return false;
     }
     let (mut before, mut least, mut most, mut looks) = (first, first[RATE], first[RATE], 1);
+    let mut longest = mail.took();
     let mut next = w.now();
     while looks < LOOKS {
         next += SECOND;
@@ -181,6 +182,7 @@ fn look<M: Mail, W: World>(first: [u32; QUERY.len()], mail: &mut Channel<M>, w: 
             }
         };
         looks += 1;
+        longest = longest.max(mail.took());
         (least, most) = (least.min(text[RATE]), most.max(text[RATE]));
         let rate = core::mem::replace(&mut text[RATE], before[RATE]);
         if text != before {
@@ -190,7 +192,7 @@ fn look<M: Mail, W: World>(first: [u32; QUERY.len()], mail: &mut Channel<M>, w: 
             tell(w, &text);
         }
     }
-    w.say(format_args!("{looks} answers in {} s; the rate was between {least} and {most} Hz", LOOKS - 1));
+    w.say(format_args!("{looks} answers in {} s; the rate was between {least} and {most} Hz, and the firmware took {} us at the longest", LOOKS - 1, longest.div_ceil(1000)));
     true
 }
 

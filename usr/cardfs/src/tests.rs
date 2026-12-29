@@ -556,8 +556,8 @@ fn what_had_to_be_repeated_is_told() {
         c.server.disks().at_the_end(|what| said = format!("{what}"));
         said
     };
-    assert_eq!(end(&mut c), "no request had to be repeated");
-    let line = |n: u32| format!("{n} request(s) had to be repeated and were good then, the last one after this: CMD17 failed, the controller's status is 0x00018000");
+    assert_eq!(end(&mut c), "no request had to be repeated, at 50000 kHz at most over 4 line(s)");
+    let line = |n: u32| format!("{n} request(s) had to be repeated or ended from here and were good then, the last one after this: CMD17 failed, the controller's status is 0x00018000");
     for (n, told_now) in [(1, true), (2, true), (3, false), (4, true), (5, false), (6, false), (7, false), (8, true)] {
         let at = c.card().commands + 1;
         c.card().plan = vec![(at, Fault::NoAnswer)];
@@ -565,7 +565,50 @@ fn what_had_to_be_repeated_is_told() {
         assert_eq!(told(c.server.disks()), if told_now { vec![line(n)] } else { vec![] });
         c.read(3, 0, 512).unwrap();
         assert_eq!(told(c.server.disks()), [""; 0], "a good one after it");
-        assert_eq!(end(&mut c), line(n));
+        assert_eq!(end(&mut c), format!("NOT CLEAN, at 50000 kHz at most over 4 line(s); {}", line(n)));
+    }
+}
+
+/// Whoever looks for one line looks for the last one. A card that runs on one line because the others are broken brings the
+/// right bytes too, and without one repeated request.
+#[test]
+fn a_card_that_is_held_back_is_not_clean() {
+    let mut m = model();
+    m.broken_line = true;
+    let mut c = Client::open(&mut m);
+    let held = "NOT CLEAN, at 25000 kHz at most over 1 line(s); held back for this: CMD17 failed, the controller's status is 0x00208000";
+    let end = |c: &mut Client| {
+        let mut said = std::string::String::new();
+        c.server.disks().at_the_end(|what| said = format!("{what}"));
+        said
+    };
+    assert_eq!(c.read(3, 0, 512).unwrap(), sector(POOL_AT.0));
+    assert_eq!(end(&mut c), held);
+    let at = c.card().commands + 1;
+    c.card().plan = vec![(at, Fault::NoAnswer)];
+    c.read(3, 0, 512).unwrap();
+    let both = end(&mut c);
+    assert_eq!(both, format!("{held}; 1 request(s) had to be repeated or ended from here and were good then, the last one after this: CMD17 failed, the controller's status is 0x00018000"));
+    assert!(!both.contains("no request had to be repeated"));
+    let line = crate::boot::Text::line(format_args!("{both}"));
+    assert!(line.as_str().ends_with("0x00018000\n"), "it fits");
+}
+
+/// The end of the program, by why there is nobody any more.
+#[test]
+fn the_last_line_is_there_whatever_ended_it() {
+    use crate::boot::{last, End, Said};
+    let mut m = model();
+    let mut c = Client::open(&mut m);
+    for (served, good, want) in [
+        (Ok(End::Closed), true, "cardfs: no request had to be repeated, at 50000 kHz at most over 4 line(s)\n"),
+        (Ok(End::Broken("a reason")), false, "cardfs: a reason; both disks are gone until the machine starts again\n"),
+        (Err(-4), false, "cardfs: nobody can be waited for: -4\n"),
+    ] {
+        let mut said = Said::new();
+        let (pen, reader) = said.split();
+        assert_eq!(last(served, c.server.disks(), pen), good);
+        assert_eq!((reader.get(0), reader.get(1)), (Some(want), None));
     }
 }
 
@@ -797,7 +840,7 @@ fn every_sentence_has_its_place() {
     let (pen, reader) = said.split();
     pen.end(format_args!("{}\u{e4}", "x".repeat(500)));
     let line = reader.get(0).unwrap();
-    assert!(line.len() == 240 && line.starts_with("cardfs: xxx") && line.ends_with("x\n"));
+    assert!(line.len() == 360 && line.starts_with("cardfs: xxx") && line.ends_with("x\n"));
     assert_eq!(Text::line(format_args!("gr\u{fc}n")).as_str(), "cardfs: grn\n");
 }
 

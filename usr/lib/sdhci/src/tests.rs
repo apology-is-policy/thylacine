@@ -430,6 +430,33 @@ fn what_is_good_only_when_it_is_done_again_is_counted() {
     assert!(c.held_back().is_none() && matches!(c.repeated(), Some((1, Error::Command { index: 17, .. }))));
 }
 
+/// The blocks are good, and yet the wire is not: a read that the controller did not end, one behind which the card tells of a
+/// spoiled command, and a first question that nobody heard. Each is one. A CMD12 too many, or a look past the end, is none.
+#[test]
+fn what_was_good_with_help_is_counted() {
+    let start = to_start();
+    for (f, want) in [
+        (Fault::SendsOn, Some("the controller's CMD12 did not get to the card, which went on sending")),
+        (Fault::SaysAfterwards(1 << 23), Some("the card answers CMD13 with an error, 0x00800900")),
+        (Fault::SaysAfterwards(1 << 22), None),
+        (Fault::SaysAfterwards(1 << 31), None),
+    ] {
+        let mut m = model();
+        m.plan = vec![(start + 1, f)];
+        let mut c = started(&mut m);
+        for _ in 0..2 {
+            c.read(5, &mut [0; 4 * S]).unwrap();
+            assert_eq!(c.repeated().map(|(n, e)| (n, format!("{e}"))), want.map(|w| (1, w.into())), "{f:?}");
+        }
+    }
+    for lost in [&[2][..], &[2, 4]] {
+        let mut m = model();
+        m.plan = lost.iter().map(|&n| (n, Fault::NoAnswer)).collect();
+        let c = started(&mut m);
+        assert!(c.held_back().is_none() && matches!(c.repeated(), Some((1, Error::Command { index: 8, .. }))), "{lost:?}: {:?}", c.repeated());
+    }
+}
+
 #[test]
 fn an_address_of_nobody_is_not_taken() {
     let mut m = model();

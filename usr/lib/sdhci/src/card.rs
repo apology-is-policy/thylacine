@@ -135,6 +135,7 @@ const CARD_ERRORS: u32 = 0xfdf9_a008;
 /// COM_CRC_ERROR (23) and ILLEGAL_COMMAND (22): the last command came with a wrong checksum, or did not fit, as a CMD12
 /// does not when the transfer is over already. Nothing of it was done, so these are the wire's and not the card's.
 const WIRE_ERRORS: u32 = 3 << 22;
+const COM_CRC_ERROR: u32 = 1 << 23;
 const OUT_OF_RANGE: u32 = 1 << 31;
 /// What the card may say after a read though every block has come and is good: that it looked past its last sector before it was
 /// stopped, and that the controller's own CMD12 did not fit any more.
@@ -276,7 +277,7 @@ pub struct Card<R: Regs> {
     /// The end that holds just now, of the two.
     until: u64,
     took: u64,
-    /// How often a transfer was good only when it was done again, and what was wrong before that the last time.
+    /// How often something was good only with help from here, and what was wrong before that the last time.
     repeated: Option<(u32, Error)>,
 }
 
@@ -380,10 +381,16 @@ impl<R: Regs> Card<R> {
         core::mem::take(&mut self.took)
     }
 
-    /// How many transfers were good only when they were done again, since the start and with it, and what was wrong with the
-    /// last of them. Good bytes say nothing of that: a wire that loses every tenth block brings them too.
+    /// How often something was good only with help from here, since the start and with it, and what was wrong the last time: a
+    /// transfer that was done again, a card that was asked once more whether it is there, a read that the controller had not
+    /// ended, and one behind which the card tells of a spoiled command. Good bytes say nothing of that: a wire that loses every
+    /// tenth block brings them too. A card that was started once more, and is held back since, is not among them: `held_back`.
     pub fn repeated(&self) -> Option<(u32, Error)> {
         self.repeated
+    }
+
+    fn count(&mut self, e: Error) {
+        self.repeated = Some((self.repeated.map_or(0, |r| r.0).saturating_add(1), e));
     }
 
     #[cfg(any(test, feature = "model"))]
@@ -489,7 +496,7 @@ impl<R: Regs> Card<R> {
             self.until = self.back;
             let Err(mut e) = r else {
                 if let Some(e) = before {
-                    self.repeated = Some((self.repeated.map_or(0, |r| r.0).saturating_add(1), e));
+                    self.count(e);
                 }
                 break r;
             };
@@ -545,10 +552,18 @@ impl<R: Regs> Card<R> {
     /// millisecond never got the controller's CMD12, and gets one from here.
     fn ready(&mut self, ns: u64) -> Result<(), Error> {
         let start = self.r.now();
+        let mut helped = None;
         loop {
             let now = self.r.now();
             let a = self.command(13, self.address, Answer::Status, Data::None)?[0];
+            // It is excused behind a read, for the blocks are good. The wire is not.
+            if a & COM_CRC_ERROR != 0 {
+                helped = Some(Error::Card { index: 13, answer: a });
+            }
             if a & READY != 0 && state(a) == TRANSFER {
+                if let Some(e) = helped {
+                    self.count(e);
+                }
                 return Ok(());
             }
             let ns = if (TRANSFER..=PROGRAMMING).contains(&state(a)) { ns } else { AT_ONCE };
@@ -556,6 +571,7 @@ impl<R: Regs> Card<R> {
                 return Err(Error::Card { index: 13, answer: a });
             }
             if state(a) == SENDING && now >= start + MS {
+                helped = Some(Error::Controller("the controller's CMD12 did not get to the card, which went on sending"));
                 match self.command(12, 0, Answer::Busy, Data::None) {
                     Err(e) if e.of_the_card() => return Err(e),
                     // Where the card stands now it says itself.
@@ -647,7 +663,7 @@ impl<R: Regs> Card<R> {
     }
 
     fn identify(&mut self) -> Result<(), Error> {
-        let mut seen = false;
+        let (mut seen, mut lost) = (false, None);
         for _ in 0..TRIES {
             self.command(0, 0, Answer::None, Data::None)?;
             self.r.pause(MS);
@@ -657,7 +673,7 @@ impl<R: Regs> Card<R> {
                     break;
                 }
                 Ok(_) => return Err(Error::Unfit("the card does not run at 3.3 V")),
-                Err(_) => {}
+                Err(e) => lost = Some(e),
             }
         }
         if !seen {
@@ -666,6 +682,9 @@ impl<R: Regs> Card<R> {
                 Ok(_) => Err(Error::Unfit("a card of the first version (2 GB at most)")),
                 Err(_) => Err(Error::NoCard),
             };
+        }
+        if let Some(e) = lost {
+            self.count(e);
         }
         // It starts itself up while it is asked. 2.7 to 3.6 V, large cards welcome, and no word of 1.8 V.
         let end = (self.r.now() + 2_000 * MS).min(self.until);

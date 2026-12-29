@@ -74,12 +74,18 @@ pub struct Channel<M> {
     page: u32,
     words: usize,
     lost: bool,
+    took: u64,
 }
 
 impl<M: Mail> Channel<M> {
     /// `page` is the address that the firmware uses, which is not the CPU's. `words` is how long the page is.
     pub fn new(m: M, page: u32, words: usize) -> Result<Channel<M>, Error> {
-        if page & 0xf != 0 { Err(Error::Argument) } else { Ok(Channel { m, page, words, lost: false }) }
+        if page & 0xf != 0 { Err(Error::Argument) } else { Ok(Channel { m, page, words, lost: false, took: 0 }) }
+    }
+
+    /// How many nanoseconds the last answer that came was waited for, whatever it said.
+    pub fn took(&self) -> u64 {
+        self.took
     }
 
     /// `text` is a whole question, with its length in bytes at the front, and has the answer afterwards: the page as it came back,
@@ -114,11 +120,13 @@ impl<M: Mail> Channel<M> {
         self.m.handed_over();
         self.lost = true; // until it is answered
         self.m.set(TO, self.page | PROPERTY);
-        let end = self.m.now() + ANSWER;
+        let asked = self.m.now();
         loop {
-            let late = self.m.now() >= end;
+            let now = self.m.now();
+            let late = now >= asked + ANSWER;
             if !self.nothing(FROM_STATUS, EMPTY)? {
                 if self.m.get(FROM) == self.page | PROPERTY {
+                    self.took = now - asked;
                     break;
                 }
             } else if !late {
@@ -130,14 +138,14 @@ impl<M: Mail> Channel<M> {
         }
         self.m.taken_back();
         // The page is looked at once: what is judged is what is handed on.
-        let asked = text[0];
+        let length = text[0];
         for (at, word) in text.iter_mut().enumerate() {
             *word = self.m.load(at);
         }
         if text[1] != DONE {
             return Err(Error::Refused(text[1]));
         }
-        if text[0] != asked {
+        if text[0] != length {
             return Err(Error::Length(text[0]));
         }
         self.lost = false;

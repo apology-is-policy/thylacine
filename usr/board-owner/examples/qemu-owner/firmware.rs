@@ -2,7 +2,8 @@
 //
 // It stands behind the registers of the mailbox, so the channel (usr/lib/vcmail) and all of the owner above it are the real ones.
 
-use emc1::QUERY;
+use board_owner::{Event, World};
+use emc1::{QUERY, SIZE};
 use vcmail::Mail;
 
 const WORDS: usize = QUERY.len();
@@ -40,9 +41,11 @@ pub enum Then {
     Silent,
     /// The owner itself stands still, and lives.
     Stuck,
+    /// The slot is switched as with `High`, and the console makes the owner wait for its first sentence.
+    Slow,
 }
 
-/// `good`, or `high-after=N`, `refused-after=N`, `silent-after=N`, `stuck-after=N`: so many good answers and then that, N up to 3600.
+/// `good`, or `high-after=N`, `refused-after=N`, `silent-after=N`, `stuck-after=N`, `slow-after=N`: so many good answers and then that, N up to 3600.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Scenario(pub Option<(u32, Then)>);
 
@@ -59,11 +62,48 @@ impl Scenario {
             "refused" => Then::Refused,
             "silent" => Then::Silent,
             "stuck" => Then::Stuck,
+            "slow" => Then::Slow,
             _ => return None,
         };
         let plain = n.bytes().all(|c| c.is_ascii_digit()) && (n == "0" || !n.starts_with('0'));
         let n = n.parse().ok().filter(|n| plain && *n <= 3600)?;
         Some(Scenario(Some((n, then))))
+    }
+}
+
+/// A Warden's side whose console holds the first sentence behind the end of the word back until `wait` is over. An owner that only
+/// ended would look the same to the Warden as one that takes its word back first: here the two differ by that time.
+pub struct Held<W, F> {
+    pub warden: W,
+    pub wait: Option<F>,
+    pub back: bool,
+}
+
+impl<W: World, F: FnOnce()> World for Held<W, F> {
+    fn now(&mut self) -> u64 {
+        self.warden.now()
+    }
+    fn wait(&mut self, until: u64) -> Event {
+        self.warden.wait(until)
+    }
+    fn record(&mut self, bytes: &[u8; SIZE]) -> bool {
+        self.warden.record(bytes)
+    }
+    fn ready(&mut self) -> bool {
+        self.warden.ready()
+    }
+    fn same(&mut self) -> bool {
+        self.warden.same()
+    }
+    fn take_back(&mut self) {
+        self.back = true;
+        self.warden.take_back()
+    }
+    fn say(&mut self, what: core::fmt::Arguments) {
+        if let Some(wait) = self.wait.take_if(|_| self.back) {
+            wait();
+        }
+        self.warden.say(what)
     }
 }
 
@@ -110,7 +150,7 @@ impl<T: Time> Mail for MadeUp<T> {
         self.page = GOOD;
         match self.scenario.0 {
             Some((n, then)) if self.good >= n => match then {
-                Then::High => self.page[LEVEL] = 1,
+                Then::High | Then::Slow => self.page[LEVEL] = 1,
                 Then::Refused => {
                     self.page = QUERY;
                     self.page[1] = REFUSED;
@@ -141,7 +181,8 @@ impl<T: Time> Mail for MadeUp<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use board_owner::{own, Event, Task, World};
+    use board_owner::{own, Task};
+    use std::cell::RefCell;
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use vcmail::{Channel, Error};
 
@@ -206,7 +247,7 @@ mod tests {
     #[test]
     fn a_scenario_is_one_word_or_none() {
         assert_eq!(Scenario::read(b"good\0"), Some(Scenario(None)));
-        for (text, n, then) in [("high-after=0\0", 0, Then::High), ("refused-after=7\0", 7, Then::Refused), ("silent-after=60\0", 60, Then::Silent), ("stuck-after=3600\0", 3600, Then::Stuck)] {
+        for (text, n, then) in [("high-after=0\0", 0, Then::High), ("refused-after=7\0", 7, Then::Refused), ("silent-after=60\0", 60, Then::Silent), ("stuck-after=3600\0", 3600, Then::Stuck), ("slow-after=3\0", 3, Then::Slow)] {
             assert_eq!(Scenario::read(text.as_bytes()), Some(Scenario(Some((n, then)))));
         }
         for text in ["", "\0", "good", "good\0\0", "Good\0", "good \0", "high\0", "high-after=\0", "high-after=3601\0", "high-after=-1\0", "high-after=+1\0", "high-after=01\0", "low-after=1\0", "high-after=1 good\0", "high-after=99999999999\0"] {
@@ -221,7 +262,7 @@ mod tests {
         let mut w = Warden { asks: 500, ..Warden::default() };
         assert!(own(Task::Record, &mut channel(Scenario(None)), &mut w));
         assert_eq!((w.wrote.len(), &w.wrote[..3], w.wrote.last().unwrap().as_str()), (502, &["record".into(), "READY".into(), "SAME".into()][..], "SAME"));
-        for then in [Then::High, Then::Refused, Then::Silent] {
+        for then in [Then::High, Then::Refused, Then::Silent, Then::Slow] {
             for n in [0, 1, 2, 9] {
                 let mut w = Warden { asks: 500, ..Warden::default() };
                 assert!(!own(Task::Record, &mut channel(Scenario(Some((n, then)))), &mut w));
@@ -236,6 +277,49 @@ mod tests {
         }
     }
 
+    /// The first sentence behind the word's end waits, once, and no other.
+    #[test]
+    fn a_console_that_makes_it_wait() {
+        struct Told<'a>(Warden, &'a RefCell<Vec<&'static str>>);
+        impl World for Told<'_> {
+            fn now(&mut self) -> u64 {
+                self.0.now()
+            }
+            fn wait(&mut self, until: u64) -> Event {
+                self.0.wait(until)
+            }
+            fn record(&mut self, bytes: &[u8; SIZE]) -> bool {
+                assert_eq!(&bytes[..4], b"EMC1");
+                self.1.borrow_mut().push("record");
+                true
+            }
+            fn ready(&mut self) -> bool {
+                self.1.borrow_mut().push("READY");
+                true
+            }
+            fn same(&mut self) -> bool {
+                self.1.borrow_mut().push("SAME");
+                true
+            }
+            fn take_back(&mut self) {
+                self.1.borrow_mut().push("back");
+            }
+            fn say(&mut self, _: core::fmt::Arguments) {
+                self.1.borrow_mut().push("said");
+            }
+        }
+        for (slow, want) in [
+            (true, &["said", "said", "said", "said", "record", "READY", "SAME", "back", "waited", "said", "said", "said", "said", "said"][..]),
+            (false, &["said", "said", "said", "said", "record", "READY", "SAME", "back", "said", "said", "said", "said", "said"]),
+        ] {
+            let list = RefCell::new(vec![]);
+            let wait = slow.then_some(|| list.borrow_mut().push("waited"));
+            let mut w = Held { warden: Told(Warden { asks: 9, ..Warden::default() }, &list), wait, back: false };
+            assert!(!own(Task::Record, &mut channel(Scenario(Some((2, Then::Slow)))), &mut w));
+            assert_eq!(*list.borrow(), want);
+        }
+    }
+
     #[test]
     fn another_question_gets_no_answer() {
         let mut other = QUERY;
@@ -247,7 +331,7 @@ mod tests {
     fn it_goes_wrong_in_the_way_that_was_asked_for() {
         for n in [0, 3] {
             let mut last = vec![];
-            for then in [Then::High, Then::Refused, Then::Silent, Then::Stuck] {
+            for then in [Then::High, Then::Slow, Then::Refused, Then::Silent, Then::Stuck] {
                 let mut c = channel(Scenario(Some((n, then))));
                 for _ in 0..n {
                     let mut text = QUERY;
@@ -256,7 +340,7 @@ mod tests {
                 let mut text = QUERY;
                 last.push((catch_unwind(AssertUnwindSafe(|| c.ask(&mut text))).ok(), text[1], text[LEVEL]));
             }
-            assert_eq!(last, [(Some(Ok(())), DONE, 1), (Some(Err(Error::Refused(REFUSED))), REFUSED, 0), (Some(Err(Error::Silent)), 0, 0), (None, 0, 0)]);
+            assert_eq!(last, [(Some(Ok(())), DONE, 1), (Some(Ok(())), DONE, 1), (Some(Err(Error::Refused(REFUSED))), REFUSED, 0), (Some(Err(Error::Silent)), 0, 0), (None, 0, 0)]);
         }
     }
 }

@@ -225,7 +225,7 @@ pub fn once(card: Option<Card>, room: &mut [u8], w: &mut impl World) -> bool {
     match good {
         Some(bytes) => {
             w.say(format_args!("{bytes} bytes were compared, at both ends, the middle and places in between, and not the rest of the two partitions."));
-            w.say(format_args!("whether a request had to be repeated stands above, in the last line of the card's server. Without that line nobody knows."));
+            w.say(format_args!("whether the card needed help for that stands above, in the last line of its server: NOT CLEAN, or no request had to be repeated. Without that line nobody knows."));
             w.say(format_args!("THE CARD READS RIGHT."))
         }
         None => w.say(format_args!("the comparison is VOID. It says nothing of the card.")),
