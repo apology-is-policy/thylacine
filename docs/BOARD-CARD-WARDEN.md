@@ -488,7 +488,7 @@ The regular sparse file is disposable. Nothing here flashes a device.
 ```sh
 python3 -B tools/test-board-query-ramfs.py
 python3 -B tools/test-board-read-ramfs.py
-python3 -B tools/board-read-card.py card.img written --mib 256
+python3 -B tools/board-read-card.py card.img written --mib 4096
 python3 -B tools/board-read-ramfs.py --qemu written read-qemu.cpio
 python3 -B tools/board-read-ramfs.py --qemu --check written read-qemu.cpio
 ```

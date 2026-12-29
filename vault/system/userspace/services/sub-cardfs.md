@@ -64,7 +64,9 @@ the board's. **It has run over the made-up one alone so far.**
 - **Two files**, `2` (the system's, for reading) and `3` (the pool's), each open once
   at a time. They begin and end where their partitions do. A write past the end is refused whole;
   a new size, a creation, a removal, a truncation and `O_APPEND` are refused. The pool of a card that takes
-  no writes opens for reading alone (EROFS).
+  no writes opens for reading alone (EROFS). The mode is 0600 for both files, whatever can be written: it says who may open
+  one, and the kernel answers EACCES out of it before the server is asked. Until 2026-12-29 a disk that takes no writes had 0400,
+  so its EROFS reached nobody; the first start of `board-read` on the emulated board showed it.
 - **`Twalkgetattr` gets ENOSYS.** The kernel caches a mount that answers it, and a
   disk out of the kernel's memory would live on when the card is gone.
 - **A Twrite is answered when the card has programmed the data.** The card's own cache is off, and a card that comes

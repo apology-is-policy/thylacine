@@ -123,7 +123,8 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("card", type=pathlib.Path)
     p.add_argument("written", type=pathlib.Path)
-    p.add_argument("--mib", type=int, default=2048, help="the card's size; QEMU wants a power of two (2048)")
+    p.add_argument("--mib", type=int, default=4096,
+                   help="the card's size (4096); QEMU wants a power of two, and makes one of 2048 or less a card of standard capacity, which the driver refuses")
     p.add_argument("--first-mib", type=int, default=64, help="the firmware's partition (64)")
     p.add_argument("--system-mib", type=int, default=96, help="partition 2; partition 3 has all the rest (96)")
     p.add_argument("--boot", type=pathlib.Path, help="the bytes of the firmware's partition")

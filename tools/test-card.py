@@ -286,7 +286,7 @@ FAULTS = dict(
     two_who_use_it=(WIRE, "o.node == f.node && o.open.is_some()", "false"),
     read_without_the_right=(WIRE, "Some(access)) if access != but", "Some(_)) if true || but == 9"),
     synced_and_not_open=(WIRE, "f.node == Node::Root || f.open.is_none()", "f.node == Node::Root"),
-    the_system_looks_writable=(WIRE, "if self.disks.writable(w) { 0o100600 } else { 0o100400 }", "if self.disks.writable(w) { 0o100600 } else { 0o100600 }"),
+    the_mode_answers_for_the_disk=(WIRE, "(0o100600, self.disks.bytes(w))", "(if self.disks.writable(w) { 0o100600 } else { 0o100400 }, self.disks.bytes(w))"),
     # Bytes.
     past_the_end_of_the_file=(WIRE, "end > self.disks.bytes(which)", "false"),
     an_offset_that_wraps_around=(WIRE, "a.offset.checked_add(a.data.len() as u64).is_none_or(|end| end > self.disks.bytes(which))", "a.offset.wrapping_add(a.data.len() as u64) > self.disks.bytes(which)"),

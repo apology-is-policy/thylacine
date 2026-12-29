@@ -149,7 +149,9 @@ impl<D: Disks> Server<D> {
                 let node = self.fid(parse_tgetattr(msg).map_err(proto)?)?.node;
                 let (mode, size) = match node {
                     Node::Root => (0o040500, 0),
-                    Node::Disk(w) => (if self.disks.writable(w) { 0o100600 } else { 0o100400 }, self.disks.bytes(w)),
+                    // Who may open it, and not whether it can be written: the kernel answers EACCES out of the
+                    // mode, and a disk that takes no writes answers EROFS at its open.
+                    Node::Disk(w) => (0o100600, self.disks.bytes(w)),
                 };
                 let a = Attr {
                     valid: P9_GETATTR_BASIC,

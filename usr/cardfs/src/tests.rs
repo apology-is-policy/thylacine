@@ -226,7 +226,7 @@ fn there_are_two_files_and_nothing_else() {
     assert_eq!(c.walk(9, 10, &[]), Err(E_BADF));
     assert_eq!(c.walk(1, 1, &["2"]), walked(&[qid(0, 2)]), "in place");
     assert_eq!(c.attr(0), Ok((0o040500, 0xffff_fffe, 0xffff_fffe, 0)));
-    assert_eq!(c.attr(1), Ok((0o100400, 0xffff_fffe, 0xffff_fffe, SYSTEM_AT.1 * 512)));
+    assert_eq!(c.attr(1), Ok((0o100600, 0xffff_fffe, 0xffff_fffe, SYSTEM_AT.1 * 512)), "who may open it, not whether it takes a write");
     assert_eq!(c.attr(3), Ok((0o100600, 0xffff_fffe, 0xffff_fffe, POOL_AT.1 * 512)));
     c.lopen(2, 0).unwrap();
     assert_eq!(c.walk(2, 9, &[]), Err(E_INVAL), "an open one is not walked from");
@@ -495,8 +495,8 @@ fn a_card_that_takes_no_writes_has_no_pool() {
         assert_eq!(all[1..].len(), (how != 0) as usize);
         assert!(all[1..].iter().all(|s| s.starts_with("nothing is written to the card")));
         c.walk(0, 3, &["3"]).unwrap();
-        let mode = if how == 0 { 0o100600 } else { 0o100400 };
-        assert_eq!(c.attr(3).unwrap().0, mode);
+        // With another mode the kernel would refuse the open itself, with EACCES, and nobody would hear why.
+        assert_eq!(c.attr(3).unwrap().0, 0o100600);
         for access in [1, 2] {
             assert_eq!(c.lopen(3, access).map(|_| ()), if how == 0 { Ok(()) } else { Err(E_ROFS) });
             c.clunk(3).unwrap();
@@ -510,7 +510,7 @@ fn a_card_that_takes_no_writes_has_no_pool() {
         let mut m = model();
         let mut c = Client::over(Server::new(OnCard::start(&mut m, HOST, read_only).unwrap()));
         c.walk(0, 3, &["3"]).unwrap();
-        assert_eq!(c.attr(3).unwrap().0, if read_only { 0o100400 } else { 0o100600 });
+        assert_eq!(c.attr(3).unwrap().0, 0o100600);
         assert_eq!(c.lopen(3, 2).map(|_| ()), if read_only { Err(E_ROFS) } else { Ok(()) });
     }
     // The clock is said as what it is at the most, in whole kHz.
