@@ -147,6 +147,16 @@ the compositor, network and shutdown service. It can restart those services
 under their usual policies. It never restarts the card server. The final
 exit status on a card boot remains 1 when no service needs supervision.
 
+**Open issue for a portable system.** Warden reports card loss with
+`t_putstr` through `SYS_PUTS` and `cons_log_write`. When Aurora selects
+`logserial 1` on the primary display, only the serial log receives that
+line. The power keeper's shutdown exception does not cover Warden
+(`DISPLAY-MODES.md` section 3.5). Keep the serial transcript for these
+trials. A writable system needs a visible, bounded warning after the
+server stops, including a way to report the loss of Warden itself.
+Test with a live graphical session and during secure attention. Never
+delay revocation for the display or infer visibility from the log.
+
 ## Round 53 review and guest checks
 
 * **F2.** The missing keeper on the CM4 led to the startup contract
@@ -380,7 +390,13 @@ image. The owner understands both modes. Only the diagnostic Warden
 selects its mode here. The output is checked for builder paths, exact
 bytes and member modes before publication without replacement.
 `--check` compares with a fresh build using the same sources and
-toolchain. The printed SHA-256 identifies the bytes for later comparison.
+toolchain. Save the version lines from `rustc -Vv` and `cargo -V` with
+the source revision, packer output and printed SHA-256.
+
+On the day of a trial, run `--check` again on the actual archive against
+the reviewed sources and toolchain. For a read profile, use the same
+profile and the `written` file paired with that card. Stop on any
+difference. Historical digests below identify experiments only.
 
 The first program grants Warden only `HW_CREATE`, with the inherited
 ability to narrow the child grant. Its three streams point to
@@ -394,8 +410,12 @@ The diagnostic Warden
 starts only `/bin/board-owner` with `ask-only`, null input and no fourth
 descriptor. It does not resolve or grant a slot. Allow 10 seconds for
 `READY\n`, then 75 seconds for a clean exit. The owner prints the first
-four answers, changes and a summary on the console. An exit of zero
-means the observation completed. A missing measurement or a selector
+four answers, changes and a summary on the serial log. Save the longest
+of the sixty waits in microseconds (rounded up). It is the interval
+from after sending to the start of the poll that sees the matching
+reply. It can include scheduling delays and excludes the initial wait
+for mailbox space. The 59 seconds in the report is the nominal spacing
+of the sixty samples. An exit of zero means the observation completed. A missing measurement or a selector
 at 1.8 V can be useful diagnostic output. Neither permits card access.
 
 Warden follows the firmware's mailbox phandle, checks the low DMA alias
@@ -410,12 +430,14 @@ The owner allocates one object. Once told to this driver, its address
 stays set aside on final release even if firmware could still write it
 (BOARD-MEMORY-DESIGN section 20).
 
-On refusal, keep the first Warden line naming the failing property.
-A missing provider property names its path under `/hw`. For wrong cells
-the line gives the length and first 32 bytes in hex, enough for even
-the two DMA ranges. Compare those bytes with the tree passed to this
-boot. The Linux tree is a reference, especially for wiring. Its phandle
-numbers need not match.
+On refusal, keep all Warden lines naming the failing properties under
+`/hw`. A missing provider property has only a path. A mismatch shows
+the length and up to 32 bytes in hex from the check itself. The one
+exception is `/soc/ranges`, up to 64 bytes. This covers all three
+16-byte rows in the scan. For a rejected slot translation keep both the bus
+`ranges` and the controller `reg` lines. Compare with the tree passed
+to this boot. The Linux tree is a wiring reference. Its phandle numbers
+need not match.
 
 ### Then compare without writing
 
@@ -510,12 +532,26 @@ python3 -B tools/board-read-ramfs.py --qemu written read-qemu.cpio
 python3 -B tools/board-read-ramfs.py --qemu --check written read-qemu.cpio
 ```
 
-Every read profile requires the retry report in the cardfs executable.
-Keep the final cardfs line with the reader verdict. A clean run says
-`cardfs: no request had to be repeated`. If any requests needed another
-attempt, record their count and the last cause even when the bytes
-ultimately matched. A missing line leaves retry behavior unknown.
-The packaging check cannot show that the code ran or the bus was stable.
+Keep the full cardfs report with the reader verdict. RIGHT means the
+tested bytes matched under the required supervision. A separate question
+is whether the slot needed recovery. Require the revised round 57B report
+before drawing that conclusion. Save the reported clock ceiling and
+line count. A clean final line looks like this (the numbers can vary).
+
+```text
+cardfs: no request had to be repeated, at 50000 kHz at most over 4 line(s)
+```
+
+A line starting `cardfs: NOT CLEAN, at` records fallback or recovery
+even with RIGHT. Save the reason for falling back to one data line at
+25 MHz, the recovery count and the last cause when present. The count
+includes repeated transfers, recovered CMD8 loss, driver-issued stops
+(CMD12) and command CRC errors after reads. Several symptoms can count
+as one recovery. A missing or incomplete report leaves this unknown.
+
+Earlier builds could print the no-retries message after fallback or
+recovery. Every read packer now checks both message bodies in cardfs.
+These markers cannot prove the report ran or qualify the bus for writes.
 
 Keep `written` with that card. Only the line containing its salt and
 sector counts enters the archive as `/board-read.card` with mode 0444.
@@ -536,7 +572,7 @@ image can pass every archive check while still being unusable as a card.
 Recreate the fixture and its matching descriptor together. The 4096 MiB
 image exercises only the addresses it covers. Even a successful comparison
 on a larger card would leave the higher addresses untested. Rebuild the
-read archives with the retry-report check at `3476b4ca3` or later.
+read archives from the reviewed sources with the revised cardfs report.
 
 For offline packaging review only, `--cm4` instead of `--qemu` selects
 the physical entry and adds `/bin/board-owner`. Always give it a
@@ -583,7 +619,11 @@ exercises the pipe protocol without a mailbox or a DMA allocation for
 the owner. The controller still belongs exclusively to cardfs.
 
 Use one fresh guest per scenario. The agreed negative cases are
-`high-after=N`, `refused-after=N`, `silent-after=N` and `stuck-after=N`.
+`high-after=N`, `refused-after=N`, `silent-after=N`, `slow-after=N` and
+`stuck-after=N`. For `slow-after`, the owner sees 1.8 V and delays its
+explanation by 500 ms. Require the reader's failure before that
+explanation. Otherwise the transcript cannot distinguish withdrawal
+before the message from withdrawal on process exit.
 N counts successful observations, decimal 0 to 3600. Each challenge
 (`?`) also consumes an observation. Pick a value that the test
 reaches before the final exchange. The first fault
@@ -602,11 +642,19 @@ samples before the first mapping. Only these drivers opt in. A single
 check at driver entry missed both the mailbox spin and the controller
 pause if time failed later.
 
-The device clock executes an AArch64 ISB before sampling, from the
-first startup read through the last spin. The ordinary userspace fast
-path leaves ordering to its caller. The concern is speculative execution
-of adjacent reads. No rollback has been observed on the unit. This
-change has no bearing on memory ordering for MMIO or DMA.
+The device clock uses `ordered_monotonic_ns` from the first startup
+read through the last spin. The userspace fast path emits ISB and
+`MRS Xt, CNTVCT_EL0` together. The board builds also enable
+`libthyla-rs/ordered-counter` for other readers such as sleep. Ordinary
+builds keep the lighter path outside the device clock. The fallback
+syscall and the rules for MMIO and DMA are unchanged.
+
+Each packer checks every linked cardfs and board-owner, including the
+emulated owner. In allocated executable sections it requires at least
+one counter read in the file and an ISB immediately before each read
+in the same section. Read-only data shares the executable segment and
+does not count. This catches accidental instruction changes. It cannot
+establish control flow or clock progress on the unit.
 
 A regular sample may equal the previous one at most 2^20 times in a
 row. That is a bound on iterations, never an estimate of elapsed time.
@@ -680,6 +728,10 @@ watch must stop it within the next polling step. The tests exercise
 software decisions and cannot demonstrate ordering on real hardware.
 
 ### Combined owner and reader in QEMU, 29 December
+
+The Mac and Linux tables in this section and the next are historical.
+These builds predate the linked counter check and the revised cardfs
+report. Their final line covered repeated transfers only.
 
 Leda ran ten guests at `3476b4ca3` on the Linux Pi with QEMU 10.0.11
 and the kernel from `3e7e6812f` (Yap 1322). Each used the same 4096 MiB
@@ -783,6 +835,11 @@ controller and cardfs tests. This included both host cases named above.
   controller and cardfs tests and 17 reader tests. All 52 Warden
   mutations compiled and failed the intended test, including the
   old EOF diagnostic. No guest was run with these Linux artifacts.
+
+  **All three archives below are superseded.** The firmware query and
+  physical read predate the fix for discarded refused firmware pages
+  (57A F1). The QEMU read has no firmware owner. Neither reader has
+  the revised recovery report. Do not select any of them for a trial.
 
   | RAM archive | Bytes | SHA-256 |
   | --- | ---: | --- |

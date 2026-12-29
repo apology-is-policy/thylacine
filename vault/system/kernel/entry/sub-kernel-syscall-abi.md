@@ -712,9 +712,10 @@ and is not something this kernel can load. It is never the answer for a read tha
 
 ## Mechanism
 
-The userspace virtual counter fast path omits ISB. Counter values alone
-do not establish instruction ordering for adjacent speculative reads.
-The device clock in [[sub-libdriver-grant]] orders each sample locally.
+The ordinary userspace virtual counter fast path omits ISB by default.
+Counter values alone do not order adjacent speculative reads. The
+device clock in [[sub-libdriver-grant]] selects an ordered read in
+[[sub-libthyla-rs]]. Private board builds also select it for sleep.
 This introduces no new syscall or change to the shared time page.
 
 ### The number space is coherent, and that is verifiable

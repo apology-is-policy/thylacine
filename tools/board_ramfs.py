@@ -23,11 +23,16 @@ TARGET = "aarch64-unknown-none"
 def build(target, selections):
     """Use the workspace linker script and build.sh's path remapping."""
     subprocess.run([sys.executable, "-B", TOOLS / "patch-crates.py"], check=True, cwd=ROOT)
+    # Preserve the final digest line for scripts. Log compiler versions
+    # from Cargo's working directory, including any rustup override.
+    for version in ([os.environ.get("RUSTC", "rustc"), "-Vv"], ["cargo", "-V"]):
+        subprocess.run(version, check=True, cwd=ROOT / "usr")
     maps = [f"--remap-path-prefix={src}={dest}"
             for base, dest in ((Path.home(), "/build"), (ROOT, "/thylacine"))
             for src in (base, base.resolve())]
     command = ["cargo", "build", "--locked", "--offline", "--release", "--jobs", "1",
                "--target", TARGET, "--target-dir", target,
+               "--features", "libthyla-rs/ordered-counter",
                "--config", f"target.{TARGET}.rustflags={json.dumps(maps)}"]
     for selection in selections:
         subprocess.run(command + selection, cwd=ROOT / "usr", check=True)
@@ -43,6 +48,38 @@ def executable(path):
             or struct.unpack_from("<HHI", data, 16) != (2, 183, 1)):
         raise ValueError(f"{path} is not an AArch64 executable")
     return data
+
+
+def check_counter(data, name):
+    """Check linked A64 instructions in a trusted, freshly built driver.
+
+    Our RX segment also holds rodata. Inspect only allocated executable
+    sections, starting a fresh instruction history at each section. This
+    checks encoding and adjacency, not control flow or clock behavior.
+    """
+    table, = struct.unpack_from("<Q", data, 40)
+    stride, count = struct.unpack_from("<HH", data, 58)
+    if table < 64 or stride != 64 or not count or table + count * stride > len(data):
+        raise ValueError(f"{name}: missing or invalid section table")
+    reads = 0
+    for pos in range(table, table + count * stride, stride):
+        kind, flags, address, offset, size = struct.unpack_from("<IQQQQ", data, pos + 4)
+        if not flags & 4:  # SHF_EXECINSTR
+            continue
+        if (kind != 1 or not flags & 2 or (address | offset | size) & 3
+                or offset < 64 or offset + size > len(data)):
+            raise ValueError(f"{name}: invalid executable section")
+        previous = None
+        for i in range(offset, offset + size, 4):
+            word, = struct.unpack_from("<I", data, i)
+            # MRS Xt, CNTVCT_EL0. The destination occupies bits [4:0].
+            if word & 0xffffffe0 == 0xd53be040:
+                if previous != 0xd5033fdf:  # ISB SY
+                    raise ValueError(f"{name}: CNTVCT_EL0 without ISB at file offset {i:#x}")
+                reads += 1
+            previous = word
+    if not reads:
+        raise ValueError(f"{name}: no CNTVCT_EL0 instruction")
 
 
 def check(path, expected, members):

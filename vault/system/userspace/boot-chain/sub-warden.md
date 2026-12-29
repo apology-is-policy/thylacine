@@ -86,8 +86,13 @@ voids the run. The first program must close its service connection and
 check Warden's own exit before accepting data.
 
 Report missing or malformed provider properties with the checked path,
-and wrong cells with their length and up to 32 bytes of hex. Never emit
-raw property data to the console. After a failure unwind the server
+and wrong cells with their length and up to 32 bytes of hex (64 for
+`/soc/ranges`, enough for four complete translation rows). Include
+root identity and status, bus cell widths, SoC ranges and the mmc0
+alias. Check the physical slot base during translation while both
+properties are live. Report both ranges and reg on failure. Use the
+original bytes, never a second lookup or raw console text. Keep
+skipping disabled optional siblings. After a failure unwind the server
 first. Only on owner stdout hangup, poll its tracked PID for up to one
 second to let its error report finish. Reaping or losing the PID removes
 it from cleanup. This cannot change failure into success or retry a grant.
@@ -147,7 +152,10 @@ does not guarantee that either child survives. The card PID is watched outside
 the restart set. The sole client's existing partition files cannot follow a
 new server. On a card exit, `reap` retires that PID before any other wait
 or spawn, distinguishes clean shutdown from failure and drains the current
-round. The machine needs a restart to regain its disks. Warden continues
+round. The machine needs a restart to regain its disks. The message
+is a log line. Aurora's primary display suppresses it under `logserial 1`.
+Warden has no power keeper exception (DISPLAY-MODES section 3.5).
+Warden continues
 to supervise the compositor, network and power key on their existing
 budgets. The card boot's failure status survives PID reuse. Warden returns
 1 once nothing remains to keep. See `docs/BOARD-CARD-WARDEN.md` for the

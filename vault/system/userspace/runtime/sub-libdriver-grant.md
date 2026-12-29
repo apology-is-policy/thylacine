@@ -77,10 +77,12 @@ that expire must advance it. The pure `clock::Progress` bounds equal
 samples during a spin and excludes zero, rollback and the last hour
 of the counter to leave room for deadline arithmetic.
 
-Order each counter sample with ISB, including both startup samples.
+Use [[sub-libthyla-rs]]'s `ordered_monotonic_ns` for each counter
+sample, including both startup samples. Keep ISB at the read itself.
 Do not infer ordering from elapsed instructions or extend this guarantee
 to device accesses. `tools/test-board-guards.py --mutants` checks the pure
-progress decisions. Inspect linked instructions separately.
+progress decisions. The board packers check linked instructions in
+both drivers independently of those tests.
 
 Failure at acquisition returns Hardware. A later bad sample exits the
 whole driver with EXIT_SERVE, even inside controller setup. No message,

@@ -2,7 +2,7 @@
 //! Neither calls the ordinary discovery loop. The other occupants of
 //! the mailbox page (including VCHIQ and USB) must never be granted it,
 //! even before the owner starts or after it exits.
-use super::card::{self, Result, Tree};
+use super::card::{self, mismatch, Result, Tree};
 use alloc::{format, string::String, vec, vec::Vec};
 use libdriver::{resolve, BoundResources, DeviceNode, Manifest, NodeResources};
 
@@ -32,21 +32,9 @@ fn bind(manifest: &str, node: &DeviceNode) -> Result<Binding> {
     Ok(Binding { driver, grant })
 }
 
-// Print only fixed or component-checked paths and a bounded hex prefix.
-// Device tree bytes can contain control characters. The largest expected
-// cell vector is the eight-word DMA translation.
-fn mismatch(path: &str, raw: &[u8]) {
-    say!(
-        "warden: /hw{} has {} bytes, starts {:02x?}",
-        path,
-        raw.len(),
-        &raw[..raw.len().min(32)]
-    );
-}
-
 fn provider_node(t: &impl Tree, node: &str, compat: &[u8]) -> Result<()> {
-    if !t.enabled(node)? {
-        say!("warden: disabled /hw{}/status", node);
+    if let Some(raw) = t.rejected_status(node)? {
+        mismatch(&format!("{node}/status"), &raw);
         return Err("disabled CM4 provider");
     }
     let path = format!("{node}/compatible");
@@ -148,8 +136,14 @@ fn property_window(t: &impl Tree) -> Result<(u64, u64)> {
         mismatch("/soc/mailbox@7e00b880/reg", &reg);
         return Err("wrong mailbox registers");
     }
-    let page = at & !4095;
     let raw = t.required("/soc/ranges")?;
+    mailbox_base(&raw, at)
+        .map(|base| (base, size))
+        .inspect_err(|_| mismatch("/soc/ranges", &raw))
+}
+
+fn mailbox_base(raw: &[u8], at: u64) -> Result<u64> {
+    let page = at & !4095;
     let mut found = None;
     const BAD: &str = "bad mailbox translation in /hw/soc/ranges";
     if raw.len() % 16 != 0 {
@@ -173,15 +167,11 @@ fn property_window(t: &impl Tree) -> Result<(u64, u64)> {
     if base != 0xfe00b880 {
         return Err(BAD);
     }
-    Ok((base, size))
+    Ok(base)
 }
 
 fn slot(t: &impl Tree, links: &Links) -> Result<Binding> {
-    let host = card::discover(t)?;
-    if host.resources.reg != [(u64::from(emc1::CONTROLLER), 0x100)] {
-        say!("warden: check /hw{}/reg and its bus ranges", host.label);
-        return Err("wrong CM4 slot");
-    }
+    let host = card::discover(t, Some(u64::from(emc1::CONTROLLER)))?;
     let clock = links.id(t, "/soc/cprman@7e101000", b"brcm,bcm2711-cprman\0")?;
     cells(t, "/soc/cprman@7e101000/reg", &[0x7e101000, 0x2000])?;
     cells(t, "/soc/cprman@7e101000/#clock-cells", &[1])?;
