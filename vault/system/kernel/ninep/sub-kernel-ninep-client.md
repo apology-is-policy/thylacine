@@ -980,7 +980,8 @@ The discipline lives in [[lock-9p-client-c-lock]]; load-bearing here:
   waiter parked in place re-slept on resume without re-electing, after a
   departing reader had skipped it as stopped.
 - A handoff that leaves the role free and undesignated wakes
-  `role_waiters_list`, as does the session's death. Its hooks are registered
+  `role_waiters_list`, as does the session's death
+  (`9p_client.death_tells_the_role_waiters`). Its hooks are registered
   under `c->lock` against a `reader_active` sample taken there, and every
   release of the role runs the handoff under `c->lock`: register-then-observe.
   A hook on a FREE role goes on the transport's readiness list instead, filed
@@ -1132,7 +1133,14 @@ this surface):
   not store it for its owner: a stored reply's tag is freed by no frame, so a
   waiter that reads for it sleeps on until unrelated
   traffic comes, and a stopped owner would hold it (OPEN-BUGS 2026-09-30 11:01Z, the
-  #349 root; ARCH 21.11 part 4).
+  #349 root; ARCH 21.11 part 4). One word a frame is enough, and it is the
+  reader's: behind the demux, in the same hold of `c->lock`, for whatever the frame
+  gave back. A private session owes none, since an op that would have to wait for a
+  tag, a fid slot or room is refused there. Tests:
+  `9p_client.a_reader_that_leaves_tells_who_waits`,
+  `9p_client.a_pump_that_leaves_tells_who_waits`, and for the role itself
+  `9p_client.a_named_reader_that_leaves_names_another`: an op that was named reader
+  while it died, was stopped or took a note names the next.
 - **The flush(5) arm** (2026-09-30): a reply on a flushing owner's tag must be
   applied BEFORE any later frame (the Rflush frees the tag); the owner may
   never touch its tag's registration after DONE or `flushed` (the tag may already

@@ -23,6 +23,7 @@
 #include <thylacine/errno.h>
 #include <thylacine/mmio_handle.h>
 #include <thylacine/poll.h>
+#include <thylacine/sched.h>
 static bool irq_test_name(const char *a, const char *b) {
     while (*a && *a == *b) { a++; b++; }
     return *a == *b;
@@ -433,4 +434,43 @@ void test_irqfwd_detached_dispatch(void) {
     u64 detached = kobj_irq_total_fires();
     TEST_ASSERT(count == 1 && live == before + 1, "live callback resolved its registered owner");
     TEST_ASSERT(detached == live, "late callback after free observes an empty owner slot");
+}
+
+// A thread asleep in the wait goes on when the interrupt fires, long before its own time limit.
+static struct KObj_IRQ *g_iw_irq;
+static volatile u32     g_iw_count;
+static volatile bool    g_iw_exited;
+
+static void iw_entry(void) {
+    g_iw_count = kobj_irq_wait_timed(g_iw_irq, TEST_FAR_NS);
+    test_kthread_park_terminal(&g_iw_exited);
+}
+
+static bool iw_parked(const struct Thread *t) {
+    irq_state_t s = spin_lock_irqsave(&g_iw_irq->rendez.lock);
+    const bool parked = g_iw_irq->rendez.waiter == t;
+    spin_unlock_irqrestore(&g_iw_irq->rendez.lock, s);
+    return parked;
+}
+
+void test_irqfwd_a_fire_wakes_the_sleeper(void) {
+    g_iw_irq = kobj_irq_create(IPI_IRQFWD_TEST, NULL);
+    TEST_ASSERT(g_iw_irq != NULL, "create OK");
+    g_iw_count  = 99;
+    g_iw_exited = false;
+    struct Thread *t = test_kthread_create(iw_entry);
+    if (!t) kobj_irq_destroy(g_iw_irq);
+    TEST_ASSERT(t != NULL, "a waiter");
+    ready(t);
+    TEST_YIELD_UNTIL_SOFT(iw_parked(t));
+    const bool parked = iw_parked(t);
+    const bool sent   = gic_send_ipi(smp_cpu_idx_self(), IPI_IRQFWD_TEST);
+    TEST_YIELD_UNTIL_SOFT(g_iw_exited);
+    const bool woke = g_iw_exited;
+    if (!woke) wakeup(&g_iw_irq->rendez);
+    if (!test_kthread_join_free(t, &g_iw_exited)) return;      // it still sleeps on the object
+    kobj_irq_destroy(g_iw_irq);
+    TEST_ASSERT(parked && sent, "the waiter sleeps, and the interrupt is sent");
+    TEST_ASSERT(woke, "the fire wakes it");
+    TEST_EXPECT_EQ(g_iw_count, 1u, "with its count");
 }

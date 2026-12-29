@@ -9,7 +9,7 @@ guarded-by: [inv-i8, inv-i17, inv-i21, inv-i44, inv-i48]
 validated-by: [spec-scheduler, spec-sched-slice, spec-sched-alpha, spec-thread-reap, gate-smp]
 locks: [lock-runq]
 created: 2026-08-01
-updated: 2026-12-27
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -82,7 +82,9 @@ machinery around it.
   wake use it, [[sub-kernel-notes]]). The reads of `on_cpu` and `last_cpu`
   are unlocked: a stale one costs a spurious IPI or a missed one, and a busy
   CPU is never tickless, so the tick bounds a missed one. Gated with the
-  placement notify: never self, and off in the in-kernel tests.
+  placement notify: never self, and off in the in-kernel tests, which count
+  what is asked for instead (`sched_kick_watch_for_test`;
+  `notes.a_running_thread_is_kicked`).
 - **A plain spinlock may never be held across `sched()`.** This is
   checked, not documented: `sched()` extincts on `prev->preempt_count != 0`
   and names the outermost acquire site.

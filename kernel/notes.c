@@ -2828,7 +2828,7 @@ again:
         notes_frame_end(p);
         notes_tail_unconsume_locked(p, t, direct, &popped);
         spin_unlock(&q->lock);
-        proc_wake_or_owe(&q->owed);
+        proc_wake_or_owe(&q->owed);     // a direct note comes to the queue where a peer opens the fd just now
         return false;
     }
 
@@ -2843,7 +2843,7 @@ again:
     if (pushed < NOTE_NAME_MAX) {
         notes_tail_unconsume_locked(p, t, direct, &popped);
         spin_unlock(&q->lock);
-        proc_wake_or_owe(&q->owed);
+        proc_wake_or_owe(&q->owed);     // as above
         return false;
     }
 

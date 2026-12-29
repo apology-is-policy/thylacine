@@ -9,7 +9,7 @@ guarded-by: [inv-i21, inv-i18, inv-i8, inv-i9, inv-i48]
 validated-by: [spec-sched-alpha, spec-sched-oncpu, spec-sched-tickless, spec-sched-rebalance, spec-sched-ctxsw, spec-thread-reap, gate-smp]
 locks: [lock-runq]
 created: 2026-08-01
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -431,6 +431,10 @@ re-entrancy guard is recorded here and nowhere in a Mechanism section
   order (modelled per-(src,dst) queues in [[spec-scheduler]]).
 - **[[inv-i8]]** — the cross-CPU half of "eventually runs": stealing,
   push placement, the busy-side kick, and the backstop between them.
+- The in-kernel tests run with `g_sched_notify_enabled` off, so none of them would miss
+  one of these kicks: the backstop bounds the loss, and the model has the rule. A step that asks all
+  CPUs to look (`smp_resched_others`: a job stop, a death, an exec's claim) is counted instead
+  (`smp_resched_asked_for_test`).
 - **[[inv-i9]]** — the idle arm-race: no work-arrival is lost between
   announcing idle and parking.
 - **[[inv-i48]]** — thread reclamation. A user thread is freed by the
