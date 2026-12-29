@@ -177,9 +177,18 @@ At `5a1bd7507`, with the cures of round 57B, `good`, `--qemu`, `high-after=3`, `
 | `slow-after=3` | the reader's failure and `VOID` at 3.1 s, the owner's reason at 3.6 s: the word is taken back before the console lets the owner speak. In `high-after=3` the reason stands in front |
 | the image that only asks | 60 answers in 59 s, 61 us at the longest, refused as not fitting, the Warden ended with 0 |
 
-The reader names that line by how it begins, `cardfs:`, and says none of its words itself, so whoever looks for them in a log finds the server's line alone
-(round 57C, F2; not started yet with that).
-The line that begins with `NOT CLEAN` never came in a guest: the emulator's card needs no help. The host tests of [[sub-cardfs]] hold it alone.
+At `f1ed34b38`, with the cures of round 57C and both programs' lines in one call, ten starts on 2026-12-29 (archives built on Linux, the kernel of `ed36831a6`, the card's bytes the same before
+and after each of the eight with one). `good`, `--qemu`, `high-after=3`, `slow-after=3`, `stuck-after=3`, the server that may write and the image that only asks came out as above. New there:
+
+| What was done | What came of it |
+|---|---|
+| the card is taken out when partition 2 is through (`eject` in QEMU) | the next read answers -5, the server's last line is `NOT CLEAN, ...; 1 request(s) failed for good, the last one with this: the card is gone`, void |
+| the controller's `status` is `disabled` | the property with its bytes, `no enabled EMMC2 host`, no server, void |
+| the mailbox has a `phandle` and a `linux,phandle` that differ (the image that only asks) | both with their bytes, no owner, the Warden ends with a failure |
+
+When the owner is lost (`high-after`, `slow-after`) the server's last line does not come: the Warden ends it at once. So such a void says nothing of the slot's health either.
+The reader names that line by how it begins, `cardfs:`, and says none of its words itself, so whoever looks for them in a log finds the server's line alone.
+A request that needed help never came in a guest: the emulator's card needs none. The host tests of [[sub-cardfs]] hold that part of the line alone.
 
 `tools/test-mailbox.py --mutants`: the channel, 9 tests, 38 planted faults. QEMU's firmware does not know the measured rate and the selector, so in a guest
 the owner has to refuse.
