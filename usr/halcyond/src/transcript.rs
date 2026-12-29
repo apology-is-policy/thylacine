@@ -523,6 +523,17 @@ impl SpanMap {
         };
     }
 
+    /// Text was written behind frame `at` and before the next one: a rule ended there, whatever was
+    /// noted since, up to `last`. The frames of a line may arrive before its cells.
+    pub fn end_rule(&mut self, at: u32, last: u32) {
+        for serial in (at..last).map(|s| s + 1).take(self.ring.len()) {
+            let slot = &mut self.ring[serial as usize % SPAN_MAP_ENTRIES];
+            if slot.serial == serial {
+                slot.em &= !TAG_RULE;
+            }
+        }
+    }
+
     /// Every `(block, obj)` a live serial resolves to -- all a cell on the
     /// grid, or on the screen the producer holds behind an alt screen, can
     /// name (obj 0: the block alone, for its class). What a forget keeps.
@@ -3260,6 +3271,11 @@ impl Transcript {
     /// followed by an inline open: no op can tell whether text was written.)
     pub fn end_rule(&mut self) {
         self.rule_pending = false;
+    }
+
+    /// The serial of the last frame.
+    pub fn last_serial(&self) -> u32 {
+        self.cur_serial
     }
 
     /// What the blocks are charged, summed anew: `stored_cost` says the same.
