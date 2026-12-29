@@ -8,8 +8,10 @@ helper. Lictor has the private reader, the trusted strip and the news,
 and the compositor hears of it and has a strip of its own. Both strips
 were read off a guest's screen with a made-up loss. On the emulated
 Pi 4 the real writers were held through two starts and a shutdown, and
-with the server killed the console had the sentence 0.2 s later. Any
-physical use remains separate.
+with the server killed the console had the sentence 0.2 s later, with
+the card pulled out 1.7 s later, each time once. A Warden with a
+spoilt word for the notice started no driver. These runs had the
+Warden that kept its writer. Any physical use remains separate.
 The operator approved its words and its place on 29 December 2026
 (votes 48 and 49, dec-2026-12-29-what-people-see-when-the-card-is-gone).
 The private spawn convention below reserves no new kernel interface.
