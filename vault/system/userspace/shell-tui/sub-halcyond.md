@@ -46,6 +46,7 @@ code:
   - usr/halcyond/src/session_init.rs
   - usr/halcyond/src/tile.rs
   - usr/halcyond/src/tiles.rs
+  - usr/halcyond/src/turns.rs
   - usr/halcyond/src/grid.rs
   - usr/halcyond/src/downq.rs
   - usr/halcyond/src/picker.rs
@@ -1026,8 +1027,12 @@ way. The producer now reports the erase as `Control::ScreenErased`, after the
 erased rows (an ordinary `ScrollOff`, so the history keeps them) and the blank
 (a `CellDiff`). `apply_control` sets the tile's `pinned` latch on it in NORMAL
 mode only -- an erase claimed on the alt screen is ignored, whatever the
-untrusted producer says -- and any `ScrollOff` clears it, because output has
-filled the screen; a `Mode` flip leaves it, so `clear`, then an editor, then back
+untrusted producer says -- and the repaint behind any `ScrollOff` clears it, because
+output has filled the screen. Until that repaint a view at the end shows the page as
+it was painted (`whole`), or what the clear took away would be back for a frame. Not in
+Normal mode: there the page is without the rows that left for that frame, for its cursor
+counts the rows that are here. A
+`Mode` flip leaves the latch, so `clear`, then an editor, then back
 still shows the pinned screen. While pinned, and only when there is history,
 `render` puts a `pad_top` gap between the history and the tail and floors the
 content height at `viewh + total` INSIDE the lane loop, so the overflow decision
@@ -1118,10 +1123,10 @@ re-flatten, so a budget eviction moved the selection onto other rows, and yank
 and Enter acted on those. `Sel` now keeps a `select::Stamp` of the list it
 indexes: the transcript's `rows_dropped` (front drops, budget evictions and
 forgets alike, counted by `Item::flat_rows`, the one row rule `select::Rows`
-counts by), `rows_left`, `rewraps` and `repaints` (below), and how many leading rows
+counts by), `first_row()`, `rewraps` and `repaints` (below), and how many leading rows
 were the transcript's. `Sel::rebase` moves a transcript row up by the front
-drops. A live-grid row follows its text. It moves up one per row the grid has
-SHOWN leaving, and one that left is found through the transcript's record of
+drops. A live-grid row follows its text. It moves up one per row that has left the
+screen, and one that left is found through the transcript's record of
 the lines scroll-off completed (`ScrollLine { end, added }`, a ring of
 `SCROLL_LINES_MAX` = 1024). `Transcript::scrolled_row` counts back from the end
 to the history row its line joined (`ScrolledRow::History`: both halves of a
@@ -1135,15 +1140,40 @@ arrives through such a line.
 The count is two counters. `rows_scrolled()` is the live count: the rows
 `push_scrolled_rows` took off the grid, plus `rows_shed`, the rows the mirror's
 own reflow dropped at a resize that have not arrived yet (a ScrollOff consumes
-`rows_shed` before it raises the count). `rows_left` is the published count the
-stamp reads: `note_grid_moved` sets it to `rows_scrolled()` at the end of every
-CellDiff, and `note_grid_shed` moves it at the mirror's reflow. A ScrollOff and
-its repaint can straddle reads, and the session paints between them, so rows
-alone move no end until the repaint shows them gone. A shed of n adds n to
+`rows_shed` before it raises the count). `rows_left` is the number of the grid's
+first row: `note_grid_moved` sets it to `rows_scrolled()` at the end of every
+CellDiff, and `note_grid_shed` moves it at the mirror's reflow.
+
+A ScrollOff and its repaint can straddle reads, and the session paints between them.
+The grid still has the rows then that the history has already. **The screen begins
+behind them**: `rows_here()` = `rows_scrolled()` - `rows_left` of the grid's top rows
+are left out wherever the screen is spoken of (`Tile::over`): the tail that is laid,
+the flat list's trailing rows, a mark's row, a run's key, the painted grid that a click
+goes back through, the caret, which has no place while its row has left. So each row is
+shown once, and its number, which the stamp reads and a held view is held by, is
+`first_row()` + its place on the screen, before the repaint and after it: the arrival
+moves the ends, the repaint nothing. Until 2026-12-29 the grid was shown whole until the
+repaint: n rows stood in the flow twice for a frame, and in Normal mode the cursor's row,
+n rows further down then, drew the view after it. A screen of which every row has left
+has one empty row, in the list and in the tail (`Tile::shown_rows`), as its repaint
+shows it, and the fragment that is held goes on there. The fragment is the head of
+the screen's first row whenever every row before that has arrived
+(`reaches_screen`), whatever the last repaint said of a row that is gone. The producer
+sends a repaint behind every ScrollOff ([[sub-kaua-term]]), also when no cell changed.
+A row that arrives at another width than the grid's is no row of it, and opens the
+re-cut window below; and a width change takes the rows that are here off the grid
+before it cuts it anew. A scroll region over a status line is the one screen this gets
+wrong for a frame: with more rows gone than the region has, the rows below it are left
+out as well until the repaint. And while a new size is on its way to the producer and its
+repaint back a line can stand twice: at another width, where no row that arrives is one
+of the grid's (the re-cut window), and at another height, when a repaint of the old one was
+under way and puts back rows that the mirror had dropped and counted.
+
+A shed of n adds n to
 `rows_left` but only n - min(n, k) to `rows_shed`, where k = `rows_scrolled()` -
 `rows_left` counts the rows that arrived ahead of their repaint (the grid's top
-k rows, here already). So `rows_shed` > 0 implies k = 0, and every grid end's
-`rows_left` + g is its text's number in the ring. The producer answers each
+k rows, here already). So `rows_shed` > 0 implies k = 0, and every end's
+`first_row()` + g is its text's number in the ring. The producer answers each
 resize it applies with a `WinsizeAck` and then a full repaint
 ([[sub-kaua-term]]). That acknowledged repaint at the grid's dims settles the
 mirror's guess (`settle_grid_shed`: kaua-term coalesces resizes and can be ahead
@@ -1155,7 +1185,7 @@ the grid ends keep their places, a run goes at the grid's first repaint
 (`repaints`; every repaint in the window bumps `seq`), and the settle restarts
 the ends at the prompt. An acknowledged reply at another width opens the window
 again, because the ack names no resize. `Tile::resize_selected` slides the grid
-ends with their rows at a height change (by the `rows_left` delta), restarts at
+ends with their rows at a height change (by the `first_row()` delta), restarts at
 the prompt those on rows it slid past or cut off, and restarts all of them at a
 width change. A selection whose row went moves to the oldest row left; a grid
 end that left the grid drops its run.
@@ -1184,7 +1214,10 @@ cells a step (42 px at 100 %, where a raw line is 16 px in legacy and 19 in
 Instrument), and only while `holds_normal_frame`; a key that goes to the program
 sets it to 0. In Normal mode the cursor follows before the next paint or key
 (`Tile::follow`): it stays on its row while that is in view, or fills it, and goes
-else to the nearest row that is. Where that one is more than a view away, the view
+else to the nearest row that is. The rows of the screen below its text are in the
+list and not in the picture, and the wheel takes the cursor to none of them. In a view
+lower than the margin under the text and its last line together the wheel therefore
+stops over the margin, where that line is in view. Where the nearest row is more than a view away, the view
 stops on the way, at the end of the last row before the next: a picture as high as the
 view, or higher, is wholly in it on neither side of a step. What of a line has left
 the screen has no row in the history yet, so it is the screen's first row's
@@ -1206,8 +1239,37 @@ remembered, an older one is taken for the oldest of them), and
 `Tile::held_row_landed` asks as rows arrive. The number means something only
 within one cut (`rewraps`, even): over a re-cut the view keeps its distance from
 the end. A line that is gone (`LineAt::GONE`, an evicted block) takes the view
-to the oldest row. A paint with a mark (Normal mode) neither uses nor leaves a
-hold: there the marked row places the view.
+to the oldest row, and a step made since is made from there. `Tile::held_at` is
+the one reckoning of all this.
+
+Normal mode holds its view the same way, and the marked row then moves it no
+further than it takes to be in view. The rows that land between a step of the
+wheel and the paint have moved the end that `scroll_up` counts from, so
+`Tile::follow` asks `held_at` first: the step counts from where a frame would have
+the view without it, the marked row included. So a step and what lands may share
+a frame, and it is the same picture as a frame for each. A wheel that took the
+view to the end leaves it at the end. The block laid to find the held line is
+laid for where the step takes it, and painted too if it has the rows in view;
+`span_of` says where a marked row in another block is. With that row in the same
+block it is laid for the two places alone (`View::Place`) and not painted, and
+`LaidBlock::place_of` says where both are. In `follow` it is laid
+for the places of its rows, for the cursor is often in the same block: a table of
+a thousand rows is dear to lay.
+
+A key that moves the cursor and a step of the wheel do not share a frame (`turns.rs`,
+`SessionTile::waits`). The view goes to the cursor in the paint, so a step behind such a key
+would count from where the view was: near the end that was the end, and the jump was undone.
+Enter asks the last frame where a run is, and `follow` has let go of that frame's tail. So the
+event that comes behind one of the other kind is kept, with all behind it, until the frame
+is painted; Enter waits for either. A frame is never far: the loop paints a dirty tile before it
+sleeps, or at the bound of a synchronized frame. A tile without pixels has none, and there
+nothing waits.
+
+Three frames in a row are waited for at most (`IN_A_ROW`), then all that has come is taken
+at once: a held key beside a turning wheel is a change of kind for each event, and behind
+paints that are put off (150 ms) the queue of the surface would fill, which ends it. Leaving
+Normal mode drops the key that waits, or a program that took the whole screen meanwhile
+would get it.
 
 Known: Escape after scrolling starts at the prompt, and pasted text does not
 take the view back.
