@@ -235,7 +235,7 @@ beside a virtio disk is to be measured on QEMU (design, section 8).
 
 `tools/test-card.py` runs both crates' tests on the host: a controller and a card that
 are made up (`model.rs`), with each fault of the design's section 6 at each step.
-`--mutants` plants 331 faults in the driver and the server. That every page is there before `READY` has no test on the host, and neither has the thread that waits for the Warden: a guest has to show both. The second was seen on the emulated Pi 4 at 4eb60e01e ([[sub-board-owner]]), with a server that has no such thread as the control. A guest is also what told that a build did not start at all, for a call that the kernel refuses (101e9af86).
+`--mutants` plants 331 faults in the driver and the server. That every page is there before `READY` has no test on the host, and neither has the thread that waits for the Warden: a guest has to show both. The second was seen on the emulated Pi 4 with the packer's archives of 3a17dd27f ([[sub-board-owner]]), with a server that has no such thread as the control. A guest is also what told that a build did not start at all, for a call that the kernel refuses (101e9af86).
 
 ## Provenance
 (generated -- incoming `touched` backlinks, newest first; never hand-written)
