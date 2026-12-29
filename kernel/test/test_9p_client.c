@@ -6133,7 +6133,10 @@ void test_9p_client_async_send_eagain_keeps_session_alive(void) {
 // hold it, while the op share keeps room for the ops a thread waits on. The submit
 // itself reads what is there first (refused_submit_reads_first), unless another
 // thread is reading.
-static struct test_async_op g_pool_ops[TP_POOL];
+static struct test_async_op *pool_ops(void) {
+    static void *slot;
+    return test_fixture(&slot, TP_POOL * sizeof(struct test_async_op));
+}
 static u32                  g_pool_fids[TP_POOL + 1];
 
 static void test_async_record(struct p9_rpc *rpc, int status,
@@ -6165,11 +6168,11 @@ void test_9p_client_async_full_tag_pool_is_eagain(void) {
                        0, "walk binds a fid (sync; drains its own reply)");
     }
     for (u32 i = 0; i < N; i++) {
-        g_pool_ops[i].loom            = NULL;
-        g_pool_ops[i].last_result     = 0x7fffffff;
-        g_pool_ops[i].completed       = false;
-        g_pool_ops[i].rpc.on_complete = test_async_record;
-        TEST_EXPECT_EQ(p9_client_submit_async(fx_client(), &g_pool_ops[i].rpc,
+        pool_ops()[i].loom            = NULL;
+        pool_ops()[i].last_result     = 0x7fffffff;
+        pool_ops()[i].completed       = false;
+        pool_ops()[i].rpc.on_complete = test_async_record;
+        TEST_EXPECT_EQ(p9_client_submit_async(fx_client(), &pool_ops()[i].rpc,
                                               test_build_clunk, &g_pool_fids[i]),
                        0, "an async clunk goes out; its reply stays unpumped");
     }
@@ -6205,7 +6208,7 @@ void test_9p_client_async_full_tag_pool_is_eagain(void) {
         TEST_EXPECT_EQ(p9_client_reader_pump_ready(fx_client()), 1, "drain a staged reply");
     u32 ok = 0;
     for (u32 i = 0; i < N; i++)
-        if (g_pool_ops[i].completed && g_pool_ops[i].last_result == 0) ok++;
+        if (pool_ops()[i].completed && pool_ops()[i].last_result == 0) ok++;
     TEST_EXPECT_EQ((u64)ok, (u64)N, "every pool op completed with success");
     TEST_ASSERT(g_async_op.completed, "the resubmitted op completed");
     TEST_EXPECT_EQ((u64)(s64)g_async_op.last_result, (u64)0, "with success");
@@ -9939,7 +9942,7 @@ static void mw_run(void *arg) {
     while (!__atomic_load_n(&g_mw.go, __ATOMIC_ACQUIRE)) sched();
     if (g_mw.leg.ask) {
         static u32 root;
-        struct test_async_op *op = &g_pool_ops[0];
+        struct test_async_op *op = &pool_ops()[0];
         op->loom            = NULL;
         op->rpc.on_complete = test_async_record;
         op->rpc.no_wait     = false;
@@ -10102,7 +10105,7 @@ void test_9p_client_async_growth_under_a_limit(void) {
         if (step == 2u) { asked = a->refused - told; p9_client_async_prepare(fx_client()); }
         u32 last = step == 0u ? QUARTER : step == 3u ? n + QUARTER - 2u : n;
         for (;; n++) {
-            struct test_async_op *op = &g_pool_ops[n];
+            struct test_async_op *op = &pool_ops()[n];
             op->loom            = NULL;
             op->last_result     = 0x7fffffff;
             op->completed       = false;
@@ -10116,7 +10119,7 @@ void test_9p_client_async_growth_under_a_limit(void) {
         if (rc[step] == 0) n++;
         used[step] = account_used(a, CLASS_ALLOC);
     }
-    for (u32 i = 0; i < n; i++) p9_client_abandon_async(fx_client(), &g_pool_ops[i].rpc);
+    for (u32 i = 0; i < n; i++) p9_client_abandon_async(fx_client(), &pool_ops()[i].rpc);
     bool dead = fx_client()->dead;
     dy_client_close();
     u64 left = account_used(a, CLASS_ALLOC);
@@ -10292,7 +10295,7 @@ void test_9p_client_refused_submit_reads_first(void) {
     int rc[2] = { 1, 1 };
     bool read[2] = { false, false };
     for (u32 i = 0; i < HALF + 2u; i++) {
-        struct test_async_op *op = &g_pool_ops[i];
+        struct test_async_op *op = &pool_ops()[i];
         op->loom            = NULL;
         op->last_result     = 0x7fffffff;
         op->completed       = false;
@@ -10303,13 +10306,13 @@ void test_9p_client_refused_submit_reads_first(void) {
         op->rpc.awaited     = op->rpc.no_wait = false;
         if (i < HALF) { sent += e == 0 ? 1u : 0u; continue; }
         rc[i - HALF]   = e;
-        read[i - HALF] = g_pool_ops[0].completed;
+        read[i - HALF] = pool_ops()[0].completed;
     }
     capacity_pool_unpark_for_test(park);
     u32 chunks = fx_client()->session.n_chunks;
     while (p9_client_reader_pump_ready(fx_client()) == P9_PUMP_PROGRESS) { }
     for (u32 i = 0; i < HALF + 2u; i++)
-        if (i != HALF && g_pool_ops[i].completed && g_pool_ops[i].last_result == 0) answered++;
+        if (i != HALF && pool_ops()[i].completed && pool_ops()[i].last_result == 0) answered++;
     bool dead = fx_client()->dead;
     dy_client_close();
     TEST_EXPECT_EQ(sent, (u32)HALF, "premise: ops hold half of the tags, each with its answer unread");
@@ -10336,7 +10339,7 @@ void test_9p_client_parked_ops_in_a_full_pool(void) {
     u32 root = 0, sent = 0, fid = P9_NOFID;
     int rc[2];
     for (u32 i = 0; i < PARKED + 2u; i++) {
-        struct test_async_op *op = i < PARKED ? &g_pool_ops[i] : &more[i - PARKED];
+        struct test_async_op *op = i < PARKED ? &pool_ops()[i] : &more[i - PARKED];
         op->loom            = NULL;
         op->last_result     = 0x7fffffff;
         op->completed       = false;
@@ -10354,7 +10357,7 @@ void test_9p_client_parked_ops_in_a_full_pool(void) {
     p9_client_abandon_async(fx_client(), &more[1].rpc);
     bool freed = p9_client_reader_pump_ready(fx_client()) == 1;      // its Rflush
     u32 after = fx_client()->session.n_async;
-    for (u32 i = 0; i < PARKED; i++) p9_client_abandon_async(fx_client(), &g_pool_ops[i].rpc);
+    for (u32 i = 0; i < PARKED; i++) p9_client_abandon_async(fx_client(), &pool_ops()[i].rpc);
     p9_client_abandon_async(fx_client(), &more[0].rpc);
     bool dead = fx_client()->dead;
     dy_client_close();
@@ -10370,14 +10373,15 @@ void test_9p_client_parked_ops_in_a_full_pool(void) {
 // alone; what the pool has to reclaim for it is reclaimed before, by p9_client_async_prepare.
 void test_9p_client_async_growth_under_a_lock(void) {
     static struct larder cache;
-    static u8 bytes[LARDER_PAGE_SIZE];
+    u8 *bytes = test_scratch(LARDER_PAGE_SIZE);
+    if (!bytes) return;
     enum { QUARTER = P9_TAG_CHUNK / 4 };
     TEST_EXPECT_EQ(dy_client_open(), 0, "client over mq");
     p9_session_use_pool(&fx_client()->session, NULL, NULL, 0);
     larder_init(&cache);
     larder_use_pool(&cache);
     for (u64 i = 0; i < 16; i++)
-        larder_page_install(&cache, larder_gen_snapshot(&cache), 7, i, 1, bytes, sizeof(bytes));
+        larder_page_install(&cache, larder_gen_snapshot(&cache), 7, i, 1, bytes, LARDER_PAGE_SIZE);
     (void)image_cache_evict_idle_for_test();
     u32 cached = cache.page_bufs, park = capacity_pool_pages() - capacity_pool_charged();
     capacity_pool_park_for_test(park);
@@ -10391,7 +10395,7 @@ void test_9p_client_async_growth_under_a_lock(void) {
             p9_client_async_prepare(fx_client());
             given = kept - cache.page_bufs;
         }
-        struct test_async_op *op = &g_pool_ops[i];
+        struct test_async_op *op = &pool_ops()[i];
         op->loom            = NULL;
         op->last_result     = 0x7fffffff;
         op->completed       = false;
@@ -10404,7 +10408,7 @@ void test_9p_client_async_growth_under_a_lock(void) {
         op->rpc.no_wait     = false;
     }
     capacity_pool_unpark_for_test(park);
-    for (u32 i = 0; i <= QUARTER + 1u; i++) p9_client_abandon_async(fx_client(), &g_pool_ops[i].rpc);
+    for (u32 i = 0; i <= QUARTER + 1u; i++) p9_client_abandon_async(fx_client(), &pool_ops()[i].rpc);
     dy_client_close();
     larder_destroy(&cache);
     TEST_EXPECT_EQ(cached, 16u, "control: somebody caches pages, and the pool has no other");
@@ -10483,11 +10487,11 @@ void test_9p_client_async_share_leaves_sync_tags(void) {
     u32 fid = 0;
     u32 sent = 0;
     for (u32 i = 0; i < 4; i++) {
-        g_pool_ops[i].loom            = NULL;
-        g_pool_ops[i].last_result     = 0x7fffffff;
-        g_pool_ops[i].completed       = false;
-        g_pool_ops[i].rpc.on_complete = test_async_record;
-        if (p9_client_submit_async(fx_client(), &g_pool_ops[i].rpc,
+        pool_ops()[i].loom            = NULL;
+        pool_ops()[i].last_result     = 0x7fffffff;
+        pool_ops()[i].completed       = false;
+        pool_ops()[i].rpc.on_complete = test_async_record;
+        if (p9_client_submit_async(fx_client(), &pool_ops()[i].rpc,
                                    test_build_getattr, &fid) == 0) sent++;
     }
     bool share_full = !p9_session_async_room(&fx_client()->session, P9_GROW_RECLAIM);
@@ -10502,7 +10506,7 @@ void test_9p_client_async_share_leaves_sync_tags(void) {
     u32  wfid         = P9_NOFID;
     u32  walked       = dy_bind(&wfid);
     u64  during       = p9_session_inflight(&fx_client()->session);
-    for (u32 i = 0; i < sent; i++) p9_client_abandon_async(fx_client(), &g_pool_ops[i].rpc);
+    for (u32 i = 0; i < sent; i++) p9_client_abandon_async(fx_client(), &pool_ops()[i].rpc);
     u32 rflushes = 0;
     while (p9_client_reader_pump_ready(fx_client()) == 1) rflushes++;
     u64 end   = p9_session_inflight(&fx_client()->session);

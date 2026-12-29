@@ -4447,16 +4447,19 @@ void test_cons_episode_freezes_nonattached_writer(void) {
 // default modes add none.
 
 #define EPL_TEXT_MAX 9216u
-static u8            g_epl_text[EPL_TEXT_MAX];
+static u8 *epl_text(void) {
+    static void *slot;
+    return test_fixture(&slot, EPL_TEXT_MAX);
+}
 static u8            g_epl_seen[1024];
 static long          g_epl_len[3];
 static volatile long g_epl_ret[3];
 static volatile int  g_epl_done;
 static volatile bool g_epl_exited;
 
-// Up to three lines, one behind the other in g_epl_text.
+// Up to three lines, one behind the other in epl_text().
 static void epl_writer_entry(void) {
-    const u8 *from = g_epl_text;
+    const u8 *from = epl_text();
     for (int i = 0; i < 3 && g_epl_len[i] > 0; i++) {
         g_epl_ret[i] = cons_log_write(from, g_epl_len[i]);
         from += g_epl_len[i];
@@ -4478,14 +4481,14 @@ static struct Thread *epl_start(long a, long b, long c) {
 // A text whose bytes tell where they stand, a line end every `line`.
 static void epl_fill(u32 n, u32 line) {
     for (u32 i = 0; i < n && i < EPL_TEXT_MAX; i++)
-        g_epl_text[i] = (i % line == line - 1u) ? (u8)'\n' : (u8)('a' + (i / 7u + i) % 26u);
+        epl_text()[i] = (i % line == line - 1u) ? (u8)'\n' : (u8)('a' + (i / 7u + i) % 26u);
 }
 
 // The capture holds exactly the first `n` bytes of the text, behind `skip` others.
 static bool epl_seen(u32 skip, u32 n) {
     if (cons_test_echo_captured(g_epl_seen, sizeof g_epl_seen) != skip + n) return false;
     for (u32 i = 0; i < n; i++)
-        if (g_epl_seen[skip + i] != g_epl_text[i]) return false;
+        if (g_epl_seen[skip + i] != epl_text()[i]) return false;
     return true;
 }
 
@@ -4597,7 +4600,7 @@ void test_cons_episode_keeps_log_lines(void) {
                                           (last[0] == (u8)'\n' && last[1] == (u8)'!')))
                                                       err = "who waited comes after them, uncut";
         else for (u32 i = 0; i < 20u && !err; i++)
-            if (g_epl_seen[1u + i] != g_epl_text[i])  err = "the lines come in their order, before the writer behind them";
+            if (g_epl_seen[1u + i] != epl_text()[i])  err = "the lines come in their order, before the writer behind them";
     }
     epl_let_go(err);
     bool joined = !w || test_kthread_join_free(w, &g_epl_exited);
@@ -4677,7 +4680,7 @@ void test_cons_episode_cuts_no_log_line(void) {
     const char *err = NULL;
     cons_test_echo_capture(true);
     cons_test_set_window_hook(epl_open_once);
-    long cut = cons_output_write(g_epl_text, 600);
+    long cut = cons_output_write(epl_text(), 600);
     if (!cons_episode_active())          err = "the episode opened inside the write";
     else if (cut != 512 || !epl_seen(0u, 512u)) err = "a descriptor's write ends short at the chunk";
     else if (cons_test_held() != 0u)     err = "and nothing of it is kept";

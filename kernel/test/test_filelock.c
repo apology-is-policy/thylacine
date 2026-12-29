@@ -36,7 +36,10 @@ struct lk_rec {
     bool          live;
 };
 
-static struct lk_rec  g_lk[LK_MAXREC];
+static struct lk_rec *lk_recs(void) {
+    static void *slot;
+    return test_fixture(&slot, LK_MAXREC * sizeof(struct lk_rec));
+}
 static u32            g_lk_seq;            // bumps on every fake op
 static u32            g_lk_calls;          // .lock calls
 static u32            g_lk_agains;         // answer this many takes EAGAIN first
@@ -85,7 +88,7 @@ static struct { struct Spoor *s; u32 gen; } g_lk_gens[8];
 static struct Dev g_lk_dev;
 
 static void lk_reset(void) {
-    for (u32 i = 0; i < LK_MAXREC; i++) g_lk[i].live = false;
+    for (u32 i = 0; i < LK_MAXREC; i++) lk_recs()[i].live = false;
     g_lk_seq = g_lk_calls = g_lk_agains = g_lk_mints = g_lk_owner_closes = 0;
     g_lk_mint_fail = 0;
     g_lk_last_spoor = NULL;
@@ -137,15 +140,15 @@ static bool lk_overlap(u64 s1, u64 e1, u64 s2, u64 e2) { return s1 < e2 && s2 < 
 
 static void lk_drop_owner(struct Spoor *owner, u64 path, u64 s, u64 e) {
     for (u32 i = 0; i < LK_MAXREC; i++)
-        if (g_lk[i].live && g_lk[i].owner == owner && g_lk[i].path == path &&
-            lk_overlap(g_lk[i].start, g_lk[i].end, s, e))
-            g_lk[i].live = false;
+        if (lk_recs()[i].live && lk_recs()[i].owner == owner && lk_recs()[i].path == path &&
+            lk_overlap(lk_recs()[i].start, lk_recs()[i].end, s, e))
+            lk_recs()[i].live = false;
 }
 
 static u32 lk_held_on(u64 path) {
     u32 n = 0;
     for (u32 i = 0; i < LK_MAXREC; i++)
-        if (g_lk[i].live && g_lk[i].path == path) n++;
+        if (lk_recs()[i].live && lk_recs()[i].path == path) n++;
     return n;
 }
 
@@ -177,7 +180,7 @@ static int lk_lock(struct Spoor *c, u32 type, u64 start, u64 len,
     g_lk_last_test  = test != NULL;
     if (test) {
         for (u32 i = 0; i < LK_MAXREC; i++) {
-            struct lk_rec *r = &g_lk[i];
+            struct lk_rec *r = &lk_recs()[i];
             if (r->live && r->path == c->qid.path && r->owner != c &&
                 lk_overlap(r->start, r->end, start, end) &&
                 (r->type == SYS_FILE_LOCK_WR || type == SYS_FILE_LOCK_WR)) {
@@ -204,7 +207,7 @@ static int lk_lock(struct Spoor *c, u32 type, u64 start, u64 len,
         return -T_E_AGAIN;
     }
     for (u32 i = 0; i < LK_MAXREC; i++) {
-        struct lk_rec *r = &g_lk[i];
+        struct lk_rec *r = &lk_recs()[i];
         if (r->live && r->path == c->qid.path && r->owner != c &&
             lk_overlap(r->start, r->end, start, end) &&
             (r->type == SYS_FILE_LOCK_WR || type == SYS_FILE_LOCK_WR))
@@ -212,8 +215,8 @@ static int lk_lock(struct Spoor *c, u32 type, u64 start, u64 len,
     }
     lk_drop_owner(c, c->qid.path, start, end);
     for (u32 i = 0; i < LK_MAXREC; i++) {
-        if (g_lk[i].live) continue;
-        g_lk[i] = (struct lk_rec){ c, c->qid.path, type, start, end, true };
+        if (lk_recs()[i].live) continue;
+        lk_recs()[i] = (struct lk_rec){ c, c->qid.path, type, start, end, true };
         return 0;
     }
     return -T_E_NOLCK;
@@ -267,7 +270,7 @@ static int lk_sync(struct Spoor *c, u32 how) {
 
 static bool lk_held(struct Spoor *c) {
     for (u32 i = 0; i < LK_MAXREC; i++)
-        if (g_lk[i].live && g_lk[i].owner == c) return true;
+        if (lk_recs()[i].live && lk_recs()[i].owner == c) return true;
     return false;
 }
 
@@ -280,7 +283,7 @@ static int lk_fd_close(struct Spoor *c, bool heard) {
     g_lk_fd_close_intr = current_thread()->note_interruptible;
     if (lk_held(c)) g_lk_held_close_seq = g_lk_seq;
     for (u32 i = 0; i < LK_MAXREC; i++)
-        if (g_lk[i].live && g_lk[i].owner == c) g_lk[i].live = false;
+        if (lk_recs()[i].live && lk_recs()[i].owner == c) lk_recs()[i].live = false;
     return 0;
 }
 
@@ -292,7 +295,7 @@ static int lk_close(struct Spoor *c) {
     if (c->aux == &g_lk_owner_tag) g_lk_owner_closes++;
     if (c == g_lk_stale) g_lk_stale = NULL;
     for (u32 i = 0; i < LK_MAXREC; i++)
-        if (g_lk[i].live && g_lk[i].owner == c) g_lk[i].live = false;
+        if (lk_recs()[i].live && lk_recs()[i].owner == c) lk_recs()[i].live = false;
     c->aux = NULL;
     return 0;
 }

@@ -3202,7 +3202,8 @@ static void npm_room_taken(void) {
 }
 
 void test_dev9p_poll_in_a_full_pool(void) {
-    static u8 bytes[LARDER_PAGE_SIZE];
+    u8 *bytes = test_scratch(LARDER_PAGE_SIZE);
+    if (!bytes) return;
     struct np_fixture *f = np_setup();
     TEST_ASSERT(f != NULL, "fixture");
     p9_session_use_pool(&fx_np_client()->session, NULL, NULL, 0);
@@ -3225,7 +3226,7 @@ void test_dev9p_poll_in_a_full_pool(void) {
     larder_init(&g_npm_cache);
     larder_use_pool(&g_npm_cache);
     for (u64 i = 0; i < NPM_CACHED; i++)
-        larder_page_install(&g_npm_cache, larder_gen_snapshot(&g_npm_cache), 7, i, 1, bytes, sizeof(bytes));
+        larder_page_install(&g_npm_cache, larder_gen_snapshot(&g_npm_cache), 7, i, 1, bytes, LARDER_PAGE_SIZE);
     u32 cached = g_npm_cache.page_bufs;
     g_npm_parked = 0;
     npm_fill_the_pool();

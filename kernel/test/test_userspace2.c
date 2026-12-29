@@ -43,13 +43,18 @@ static const u32 g_program[] = {
 };
 
 #define ELF_BLOB_SIZE 8192
-static _Alignas(struct Elf64_Ehdr) u8 g_blob[ELF_BLOB_SIZE];
+// A child that outlives a failed assertion still reads it; aligned to 16.
+static u8 *elf_blob(void) {
+    static void *slot;
+    return test_fixture(&slot, ELF_BLOB_SIZE);
+}
+_Static_assert(_Alignof(struct Elf64_Ehdr) <= 16, "a fixture is aligned for the header");
 #define SEG_VADDR 0x10000ull
 
 static size_t build_blob(void) {
-    for (size_t i = 0; i < ELF_BLOB_SIZE; i++) g_blob[i] = 0;
+    for (size_t i = 0; i < ELF_BLOB_SIZE; i++) elf_blob()[i] = 0;
 
-    struct Elf64_Ehdr *eh = (struct Elf64_Ehdr *)g_blob;
+    struct Elf64_Ehdr *eh = (struct Elf64_Ehdr *)elf_blob();
     eh->e_ident[EI_MAG0]    = ELFMAG0;
     eh->e_ident[EI_MAG1]    = ELFMAG1;
     eh->e_ident[EI_MAG2]    = ELFMAG2;
@@ -67,7 +72,7 @@ static size_t build_blob(void) {
     eh->e_phentsize = sizeof(struct Elf64_Phdr);
     eh->e_phnum     = 1;
 
-    struct Elf64_Phdr *ph = (struct Elf64_Phdr *)(g_blob + eh->e_phoff);
+    struct Elf64_Phdr *ph = (struct Elf64_Phdr *)(elf_blob() + eh->e_phoff);
     ph[0].p_type   = PT_LOAD;
     ph[0].p_flags  = PF_R | PF_X;
     ph[0].p_offset = (u64)PAGE_SIZE;
@@ -77,7 +82,7 @@ static size_t build_blob(void) {
     ph[0].p_memsz  = (u64)PAGE_SIZE;
     ph[0].p_align  = (u64)PAGE_SIZE;
 
-    u32 *code = (u32 *)(g_blob + PAGE_SIZE);
+    u32 *code = (u32 *)(elf_blob() + PAGE_SIZE);
     for (size_t i = 0; i < sizeof(g_program) / sizeof(u32); i++) {
         code[i] = g_program[i];
     }
@@ -151,7 +156,7 @@ static void exec_thunk(void *arg) {
 static void run_one_iteration(int iteration) {
     // Static: a child that outlives a failed assertion here still reads them.
     static struct exec_args args;
-    args.blob      = g_blob;
+    args.blob      = elf_blob();
     args.size      = build_blob();
     args.iteration = iteration;
 
