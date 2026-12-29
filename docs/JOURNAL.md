@@ -23,6 +23,70 @@ needed the operator.
 
 ---
 
+## 2026-12-29 -- Leda and Astra: a card that is only read, before one that is written
+
+The uConsole's card slot ran at 1.8 V under its Linux, nobody here can take the power from the card, and the driver may not touch it before somebody has said that the lines stand at 3.3 V and what the clock is. So the first two starts of the unit write nothing and run from memory: one asks the firmware and touches no
+card, the other reads a card that was made for it and compares. This run made the programs for both and rehearsed them on the emulated Pi 4.
+
+**What the operator decided** (vote 44, 2026-12-28): a small program of its own asks the firmware, and the card's server runs only as long as that one lives and gets the same answer.
+
+**Who made what.** Leda: the owner of the slot (`usr/board-owner`), the channel to the firmware (`usr/lib/vcmail`), the two first programs (`usr/board-first`, `usr/board-read`), the card's driver and server, the maker of the card. Astra: the Warden's half, the drivers' clock, the record between the two (`usr/lib/emc1`),
+the packers, the evidence log.
+
+**The wrong turns.**
+
+- *A refusal that would have told nothing.* For one question of four that the firmware does not serve it marks the whole page as refused. The channel threw the page away then, and with it the three good answers and the name of the bad one. The first start of the unit exists to read just that. Review 57A found it.
+- *Good bytes that hid a bad wire.* The driver does a transfer again when it failed on the way, and nobody heard of it. A slot that loses every tenth block would have read right. The server counts and says it now. The second review found the same hole one level up: a card that had to fall back to one line and half the clock
+  still ended with "no request had to be repeated". The last line has all of it now and begins with NOT CLEAN.
+- *Whose end it was.* The owner takes its word back first and says why afterwards, because a console can make a writer wait. Ten starts had shown nothing of that: an owner that just ends looks the same. There is a scenario now in which the console does make it wait.
+- *A command that was believed too early.* The same number is one command to a card that has taken CMD55 and another to one that has not: 42 is its lock then. The driver looks at the bit that says so, as Linux does.
+- *A test tool that was red and nobody knew.* I changed the channel in 7b882e335 and did not run its own tool, whose planted faults had lost their text. I met it when I changed the channel again; GitHub's run of all host programs said the same some minutes later.
+- *A sentence cut in half.* The last rehearsal took the card out in the middle of the reading. The card's server said it right, and in the middle of the reader's line: `answer cardfs: the card is gone`, and `-5.` below it. The two first programs wrote each piece
+  of a format string in a call of its own, and the kernel keeps only one call whole. On the unit that log is all there is to judge by. Astra and I found it at the same time, in the same serial log. The checker of the console's lines refuses the form now, in the whole tree.
+- *Three red starts that were mine.* A typo in my script (`.d` for `.decode()`) stood behind the place where each of the three new starts had already shown what it should. I had checked that the file parses and had not run it.
+- *No image could be made of the branch.* `/bin/board-owner` is in the build's list of programs since its first day and had no line in the list of what goes into an image for people, so a build stops after five seconds. Nobody had made one: the first starts take their programs
+  from cargo, and none of the checkers that I run before a commit asks that question. The build for the landing said it. The list has its line, and my checkers ask now.
+- *Two files of 4 GiB.* I fetched the logs of the rehearsal with a copy of the whole folder, sparse card images and all. Stopped and removed.
+
+**What was run.** On the emulated Pi 4 (QEMU 10.0.11, `raspi4b`), at 5a1bd7507 with both halves of the last cures, archives built on Linux:
+
+| Start | What came of it |
+|---|---|
+| `good`, and no owner | every byte that was compared is right (2,242,876), no request had to be repeated |
+| `high-after=3` (twice), `silent-after=3` | the card's server ends in the middle of the reading: void |
+| `slow-after=3` (twice) | void at 3.1 s, the owner's reason at 3.6 s |
+| `stuck-after=3` | every byte right, and nobody vouched at the end: void |
+| a server that may write | void, and nothing was read |
+| the image that only asks | 60 answers in 59 s; it refuses the slot, as it has to there |
+
+Then ten starts again at f1ed34b38, with the cures of the last review and a kernel of the merge that lands (built on GitHub, with the save by the clock in it). Seven of them were the starts of the table without `silent-after`, and came out the same. New:
+
+| Start | What came of it |
+|---|---|
+| the card is taken out in the middle | the read answers -5, the server says `NOT CLEAN, ...; 1 request(s) failed for good, the last one with this: the card is gone`, void |
+| the controller is switched off in the tree | named with its bytes, no server started, void |
+| the mailbox has two names that differ | both named with their bytes, no owner started |
+
+The card had the same bytes before and after each start with one, nine of the first series and eight of the last. The image that only asks has 529,716 bytes at f1ed34b38, SHA-256 `a7abe306...a995bd4b`; docs/BOARD-CARD-WARDEN.md has all the others.
+
+*And one with a card that is written*, which I nearly left out: all of today's starts only read, and the driver and the server had changed since the card landed the day before. The whole system with both disks on the card, the server and the Warden of f1ed34b38,
+two starts of twelve minutes with a shutdown between them: the login, 40 MB read, a line that was never synced and was there in the second start, the machine off by itself, the container's refusal without a network. The server had 168 pages before and after the reading.
+
+On GitHub's machines all 315 planted faults of the card's driver and server are seen, seven of them for the last cure. Of the 104 host programs 70 are green there and 14 red, the same 14 as on `main`, for want of what that machine lacks; 20 need the C library's sources and are skipped.
+
+On the Mac, the merge that lands (b97da8004, with main 085e8e77f and Stratum 7d8dee0e): one ci image, the 13 host programs that GitHub cannot judge, the kernel's suite (3457 of 3460, three skipped by design), and `ls-ci` over it, all green.
+The twenty that want the C library's sources ran on the Mac at the save's landing some hours before; nothing of theirs has changed.
+
+*Beside it:* `ut` typed at the console's shell drew a prompt and was gone without a word, and the next line went to the first shell. It says now that its input had ended. `ls-ci` types it.
+
+*Two mistakes in the judge.* My script wanted the owner's reason in front of the verdict and called the first good `slow-after` red. And its checksum of the card took any error of a read for the end of the data, so it could have passed a card that was written. Astra found both. The strict form gives the same number for the card of all these starts, and it sees one flipped bit, and zeros written into a hole.
+
+**The reviews.** 57A: none of the first two severities, two of the third, eight of the fourth. 57B, on the cures: one of the third, five of the fourth. 57C, on those: one of the third, two of the fourth. All cured before any of this starts on a board. None of the three rounds found a way to a write, to 1.8 V, or to "the card reads right" over bytes that were not.
+
+The line that two of the rounds came back to is the last one of the card's server, which a person will read on the unit to learn whether the slot is good. First it was silent about a card that runs held back at one line. Then it was silent about a request that never got good at all: only what was good *with help* had been counted. It is counted now at the one place by which every transfer leaves the driver, not at each cause.
+
+**What it does not show.** No board has started any of it. The emulator's firmware does not know the slot, so the good answers of the rehearsal are made up. Why the clock should stay between its bounds has no reason yet but a sample. What a pool that is written does when the owner ends is not decided.
+
 ## 2026-12-29 -- aux: Caps Lock, the number pad, and a machine that could not be opened again
 
 **What did not work.** Caps Lock did nothing, the number pad typed nothing, and neither did the key beside the left Shift of an ISO keyboard. The operator had asked for keyboard layouts; these three need none and came to light when the table of keys was read for the design (which waits for answers).
