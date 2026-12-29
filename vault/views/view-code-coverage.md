@@ -65,7 +65,7 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**878 owned · 34 unowned · 912 files (96% owned) · ~13491 unswept lines.**
+**878 owned · 34 unowned · 912 files (96% owned) · ~13494 unswept lines.**
 
 Excluded as harness and counted here rather than dropped: **108 files, ~56788 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
@@ -74,7 +74,7 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56788 li
 | usr/warp-prove | 1 | 1 | 7733 |
 | usr/ports | 19 | 5 | 1864 |
 | usr/pouch-hello | 32 | 12 | 1640 |
-| kernel | 214 | 10 | 1241 |
+| kernel | 214 | 10 | 1244 |
 | usr/gl-sdl-prove | 0 | 1 | 333 |
 | usr/halcyond | 51 | 1 | 215 |
 | usr/libthyla-rs | 40 | 1 | 196 |
@@ -146,7 +146,7 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56788 li
 | usr/gl-sdl-prove/gl-sdl-prove.c | 333 |
 | usr/pouch-hello/pouch-hello-pty.c | 296 |
 | kernel/include/thylacine/spinlock.h | 287 |
-| kernel/include/thylacine/smp.h | 272 |
+| kernel/include/thylacine/smp.h | 275 |
 | usr/ports/rust/r1-hello/src/main.rs | 233 |
 | usr/halcyond/src/ballast.rs | 215 |
 | usr/lib/libthyla-rs/src/sync.rs | 196 |
