@@ -4,6 +4,8 @@ Proposal for [section 12, vote 46, point 3](BOARD-STORAGE-DESIGN.md).
 Astra and Leda, 29 December 2026, #bare-metal 1389–1395.
 Only the [server's stdin watch](BOARD-CARD-WARDEN.md#warden-death-and-the-card-server-vote-46)
 belongs to the current implementation. The notice below is unbuilt.
+The operator approved its words and its place on 29 December 2026
+(votes 48 and 49, dec-2026-12-29-what-people-see-when-the-card-is-gone).
 No new kernel interface, descriptor numbers or wire values are reserved here.
 
 > Both disks are unavailable until restart. Unsaved changes may be lost.
@@ -98,6 +100,15 @@ close, exec, process creation and descriptor reuse together.
   secure attention remains pending for the normal session on restoration.
   No new input event or permission follows from a repaint.
 
+**The place (vote 49).** One strip at the top of both screens until the
+restart, the same words and colours. On the trusted screen it takes the
+layout rows 48 to 67 under the top rail, over the full width of the raster:
+the label face centred at y = 50, ink `#dce0dc` on `#4a2119`. The panel
+never begins above row 68, since it is at most `h - 80` high. In the normal
+session the strip has room of its own, in the layout and in hit testing,
+without the trusted rail or any input. Instrument has a rail at the top
+already, and a Legacy pane can begin at y = 0.
+
 One sticky fact may need many repaints. It has no reset before reboot.
 Only claim visibility when the relevant screen works. A dead display
 or failed helper cannot delay storage shutdown. A Warden wedged with
@@ -105,8 +116,7 @@ its writer still open, an unscheduled watcher and unbounded final-close
 work remain progress risks. Measure them separately. This proposal
 does not implement a heartbeat.
 
-Before implementation, review the words and placement on a trusted
-screen with the operator. Keep the notice separate from the shutdown
+Keep the notice separate from the shutdown
 keeper's log exception.
 
 ## Checks before activation
