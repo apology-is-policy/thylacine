@@ -30,29 +30,48 @@ const GOOD: [u32; WORDS] = [
     0,
 ];
 
-/// What becomes of it behind so many good answers.
+/// From when on it is not good any more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum When {
+    /// Behind so many good answers.
+    After(u32),
+    /// From this second of the clock on, which counts since the machine was started. Whoever knows that clock knows when, and nobody has
+    /// to say it.
+    At(u32),
+}
+
+/// What becomes of it then.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Then {
     /// The slot is switched to 1.8 V.
     High,
+    /// The same, and nobody says so: under a trusted panel whoever says something may have to wait.
+    Unsaid,
     /// The firmware does not serve the question any more.
     Refused,
     /// No answer comes.
     Silent,
     /// The owner itself stands still, and lives.
     Stuck,
+    /// The same, and nobody says so.
+    Still,
     /// The slot is switched as with `High`, and the console makes the owner wait for its first sentence.
     Slow,
-    /// Each answer is good and takes `LATE`.
+    /// Each answer is good and takes `LATE`, and `LONGER` more than the one before took.
     Late,
 }
 
-/// Near to the longest that the channel waits, and more than half of what the Warden gives an owner.
-const LATE: u64 = 2_500_000_000;
+/// Far on the way to the three seconds that the channel waits.
+const LATE: u64 = 2_200_000_000;
+/// So the owner has a new longest answer each time and says so each time, also while the console makes who writes to it wait.
+const LONGER: u64 = 8_000_000;
+const LONGEST: u64 = 2_900_000_000;
+const SECOND: u64 = 1_000_000_000;
 
-/// `good`, or `high-after=N`, `refused-after=N`, `silent-after=N`, `stuck-after=N`, `slow-after=N`, `late-after=N`: so many good answers and then that, N up to 3600.
+/// `good`, or one of `high`, `unsaid`, `refused`, `silent`, `stuck`, `still`, `slow` and `late` with `-after=N`, so many good answers and then that, or
+/// with `-at=N`, good answers up to that second. N is up to 3600.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Scenario(pub Option<(u32, Then)>);
+pub struct Scenario(pub Option<(When, Then)>);
 
 impl Scenario {
     /// A string of the device tree, with its end.
@@ -61,19 +80,24 @@ impl Scenario {
         if text == "good" {
             return Some(Scenario(None));
         }
-        let (what, n) = text.split_once("-after=")?;
+        let ((what, n), when) = match text.split_once("-after=") {
+            Some(parts) => (parts, When::After as fn(u32) -> When),
+            None => (text.split_once("-at=")?, When::At as fn(u32) -> When),
+        };
         let then = match what {
             "high" => Then::High,
+            "unsaid" => Then::Unsaid,
             "refused" => Then::Refused,
             "silent" => Then::Silent,
             "stuck" => Then::Stuck,
+            "still" => Then::Still,
             "slow" => Then::Slow,
             "late" => Then::Late,
             _ => return None,
         };
         let plain = n.bytes().all(|c| c.is_ascii_digit()) && (n == "0" || !n.starts_with('0'));
         let n = n.parse().ok().filter(|n| plain && *n <= 3600)?;
-        Some(Scenario(Some((n, then))))
+        Some(Scenario(Some((when(n), then))))
     }
 }
 
@@ -119,6 +143,8 @@ impl<W: World, F: FnOnce()> World for Held<W, F> {
 pub trait Time {
     fn now(&mut self) -> u64;
     fn pause(&mut self, ns: u64);
+    /// What is wrong from now on, once and before it is: from there it is measured how soon it is found out.
+    fn tell(&mut self, what: &str);
     /// Never comes back.
     fn stand_still(&mut self) -> !;
 }
@@ -130,8 +156,12 @@ pub struct MadeUp<T> {
     good: u32,
     page: [u32; WORDS],
     mail: Option<u32>,
-    /// When that mail is there.
+    /// When it was asked for a late answer, and when that mail is there.
+    asked: Option<u64>,
     due: u64,
+    /// How long the next late answer takes.
+    late: u64,
+    told: bool,
 }
 
 impl<T> MadeUp<T> {
@@ -139,14 +169,32 @@ impl<T> MadeUp<T> {
     pub const WORDS: usize = WORDS;
 
     pub fn new(scenario: Scenario, time: T) -> MadeUp<T> {
-        MadeUp { time, scenario, good: 0, page: [0; WORDS], mail: None, due: 0 }
+        MadeUp { time, scenario, good: 0, page: [0; WORDS], mail: None, asked: None, due: 0, late: LATE, told: false }
+    }
+}
+
+impl<T: Time> MadeUp<T> {
+    /// What it does with the next question, if that is not to answer it well and at once.
+    fn then(&mut self) -> Option<Then> {
+        let (when, then) = self.scenario.0?;
+        let now = match when {
+            When::After(n) => self.good >= n,
+            When::At(second) => self.time.now() >= second as u64 * SECOND,
+        };
+        now.then_some(then)
     }
 }
 
 impl<T: Time> Mail for MadeUp<T> {
     fn get(&mut self, at: u32) -> u32 {
         match at {
-            FROM => self.mail.take().unwrap_or(0),
+            FROM => {
+                // From what it really took: a machine that stood still meanwhile would leave the owner without a longest answer for long.
+                if let Some(asked) = self.asked.take() {
+                    self.late = LONGEST.min(self.time.now() - asked + LONGER);
+                }
+                self.mail.take().unwrap_or(0)
+            }
             FROM_STATUS if self.mail.is_none() || self.time.now() < self.due => EMPTY,
             FROM_STATUS => 1,
             TO_STATUS => EMPTY,
@@ -159,18 +207,32 @@ impl<T: Time> Mail for MadeUp<T> {
             return;
         }
         self.page = GOOD;
-        match self.scenario.0 {
-            Some((n, then)) if self.good >= n => match then {
-                Then::High | Then::Slow => self.page[LEVEL] = 1,
-                Then::Refused => {
-                    self.page = QUERY;
-                    self.page[1] = REFUSED;
-                }
-                Then::Silent => return,
-                Then::Stuck => self.time.stand_still(),
-                Then::Late => self.due = self.time.now() + LATE,
-            },
-            _ => self.good += 1,
+        let then = self.then();
+        let what = match then {
+            Some(Then::High | Then::Slow) => Some("the slot is switched"),
+            Some(Then::Refused) => Some("the question is refused"),
+            Some(Then::Silent) => Some("no answer comes"),
+            Some(Then::Stuck) => Some("it stands still"),
+            Some(Then::Unsaid | Then::Still | Then::Late) | None => None,
+        };
+        if let (false, Some(what)) = (self.told, what) {
+            self.told = true;
+            self.time.tell(what);
+        }
+        match then {
+            Some(Then::High | Then::Unsaid | Then::Slow) => self.page[LEVEL] = 1,
+            Some(Then::Refused) => {
+                self.page = QUERY;
+                self.page[1] = REFUSED;
+            }
+            Some(Then::Silent) => return,
+            Some(Then::Stuck | Then::Still) => self.time.stand_still(),
+            Some(Then::Late) => {
+                let now = self.time.now();
+                self.asked = Some(now);
+                self.due = now + self.late;
+            }
+            None => self.good += 1,
         }
         self.mail = Some(value);
     }
@@ -198,16 +260,18 @@ mod tests {
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use vcmail::{Channel, Error};
 
-    const SECOND: u64 = 1_000_000_000;
-
-    struct Made(u64);
+    /// The clock, what was told, and how long the machine stands still in the next pause.
+    struct Made(u64, Vec<String>, u64);
 
     impl Time for Made {
         fn now(&mut self) -> u64 {
             self.0
         }
         fn pause(&mut self, ns: u64) {
-            self.0 += ns;
+            self.0 += ns + std::mem::take(&mut self.2);
+        }
+        fn tell(&mut self, what: &str) {
+            self.1.push(what.into());
         }
         fn stand_still(&mut self) -> ! {
             panic!("it stands still")
@@ -215,7 +279,7 @@ mod tests {
     }
 
     fn channel(scenario: Scenario) -> Channel<MadeUp<Made>> {
-        Channel::new(MadeUp::new(scenario, Made(0)), PAGE, WORDS).unwrap()
+        Channel::new(MadeUp::new(scenario, Made(0, vec![], 0)), PAGE, WORDS).unwrap()
     }
 
     /// The Warden: it wants the word each second, and goes after so many.
@@ -263,10 +327,11 @@ mod tests {
     #[test]
     fn a_scenario_is_one_word_or_none() {
         assert_eq!(Scenario::read(b"good\0"), Some(Scenario(None)));
-        for (text, n, then) in [("high-after=0\0", 0, Then::High), ("refused-after=7\0", 7, Then::Refused), ("silent-after=60\0", 60, Then::Silent), ("stuck-after=3600\0", 3600, Then::Stuck), ("slow-after=3\0", 3, Then::Slow), ("late-after=2\0", 2, Then::Late)] {
-            assert_eq!(Scenario::read(text.as_bytes()), Some(Scenario(Some((n, then)))));
+        for (text, n, then) in [("high", 0, Then::High), ("unsaid", 5, Then::Unsaid), ("refused", 7, Then::Refused), ("silent", 60, Then::Silent), ("stuck", 3600, Then::Stuck), ("still", 9, Then::Still), ("slow", 3, Then::Slow), ("late", 2, Then::Late)] {
+            assert_eq!(Scenario::read(format!("{text}-after={n}\0").as_bytes()), Some(Scenario(Some((When::After(n), then)))));
+            assert_eq!(Scenario::read(format!("{text}-at={n}\0").as_bytes()), Some(Scenario(Some((When::At(n), then)))));
         }
-        for text in ["", "\0", "good", "good\0\0", "Good\0", "good \0", "high\0", "high-after=\0", "high-after=3601\0", "high-after=-1\0", "high-after=+1\0", "high-after=01\0", "low-after=1\0", "high-after=1 good\0", "high-after=99999999999\0"] {
+        for text in ["", "\0", "good", "good\0\0", "Good\0", "good \0", "high\0", "high-after=\0", "high-after=3601\0", "high-after=-1\0", "high-after=+1\0", "high-after=01\0", "low-after=1\0", "high-at\0", "high-at=\0", "high-at=3601\0", "low-at=1\0", "high-at-after=1\0", "high-after=1 good\0", "high-after=99999999999\0"] {
             assert_eq!(Scenario::read(text.as_bytes()), None, "{text:?}");
         }
         assert_eq!(Scenario::read(b"good\xff\0"), None);
@@ -278,10 +343,10 @@ mod tests {
         let mut w = Warden { asks: 500, ..Warden::default() };
         assert!(own(Task::Record, &mut channel(Scenario(None)), &mut w));
         assert_eq!((w.wrote.len(), &w.wrote[..3], w.wrote.last().unwrap().as_str()), (502, &["record".into(), "READY".into(), "SAME".into()][..], "SAME"));
-        for then in [Then::High, Then::Refused, Then::Silent, Then::Slow] {
+        for then in [Then::High, Then::Unsaid, Then::Refused, Then::Silent, Then::Slow] {
             for n in [0, 1, 2, 9] {
                 let mut w = Warden { asks: 500, ..Warden::default() };
-                assert!(!own(Task::Record, &mut channel(Scenario(Some((n, then)))), &mut w));
+                assert!(!own(Task::Record, &mut channel(Scenario(Some((When::After(n), then)))), &mut w));
                 let mut want = vec![];
                 if n > 0 {
                     want.extend(["record", "READY"]);
@@ -293,17 +358,54 @@ mod tests {
         }
     }
 
-    /// It is late and right, so it is vouched for; and each takes that long, not only the first of them.
+    /// It is late and right, so it is vouched for; and each takes longer than the one before, as far as the channel waits.
     #[test]
     fn a_firmware_that_takes_its_time() {
-        let mut w = Warden { asks: 50, ..Warden::default() };
-        assert!(own(Task::Record, &mut channel(Scenario(Some((3, Then::Late)))), &mut w));
-        assert_eq!((w.wrote.len(), w.wrote.last().unwrap().as_str(), &w.slowest[..]), (52, "SAME", &[2_500][..]));
-        let mut c = channel(Scenario(Some((1, Then::Late))));
-        for late in [false, true, true] {
+        let mut w = Warden { asks: 100, ..Warden::default() };
+        assert!(own(Task::Record, &mut channel(Scenario(Some((When::After(3), Then::Late)))), &mut w));
+        let grown: Vec<u64> = (0..=87).map(|n| 2_200 + 8 * n).chain([2_900]).collect();
+        assert_eq!((w.wrote.len(), w.wrote.last().unwrap().as_str(), w.slowest), (102, "SAME", grown));
+        let mut c = channel(Scenario(Some((When::After(1), Then::Late))));
+        for late in [0, 2_200, 2_208, 2_216] {
             let mut text = QUERY;
             assert_eq!((c.ask(&mut text), text), (Ok(()), GOOD));
-            assert_eq!(c.took() / 1_000_000, if late { 2_500 } else { 0 });
+            assert_eq!(c.took() / 1_000_000, late);
+        }
+    }
+
+    /// One answer of a machine that stood still, and the next one is longer again: the owner is not left without something to say.
+    #[test]
+    fn a_machine_that_stands_still_for_a_while() {
+        let mut firmware = MadeUp::new(Scenario(Some((When::After(0), Then::Late))), Made(0, vec![], 0));
+        let mut took = vec![];
+        for stands in [0, 0, 226_000_000, 0, 0, 9 * SECOND, 0] {
+            firmware.page = QUERY;
+            firmware.set(TO, PAGE | 8);
+            let asked = firmware.time.0;
+            firmware.time.2 = stands;
+            while firmware.get(FROM_STATUS) == EMPTY {
+                firmware.pause(1_000_000);
+            }
+            assert_eq!(firmware.get(FROM), PAGE | 8);
+            took.push((firmware.time.0 - asked) / 1_000_000);
+        }
+        // The pause that the machine stood still in was over before the answer was there, but for the one of nine seconds.
+        assert_eq!(took, [2_200, 2_208, 2_216, 2_224, 2_232, 9_001, 2_900]);
+    }
+
+    /// Good up to that second of the clock, however many answers that were, and wrong from it on.
+    #[test]
+    fn it_goes_wrong_by_the_clock() {
+        for (then, level) in [(Then::Unsaid, 1), (Then::High, 1), (Then::Late, 0)] {
+            let mut firmware = MadeUp::new(Scenario(Some((When::At(3), then))), Made(0, vec![], 0));
+            for (now, wrong) in [(0, false), (1, false), (SECOND, false), (2 * SECOND, false), (3 * SECOND - 1, false), (3 * SECOND, true), (4 * SECOND, true)] {
+                firmware.time.0 = now;
+                firmware.page = QUERY;
+                firmware.set(TO, PAGE | 8);
+                assert_eq!((firmware.page[LEVEL], firmware.asked), (if wrong { level } else { 0 }, (wrong && then == Then::Late).then_some(now)), "{then:?} at {now}");
+                firmware.get(FROM);
+            }
+            assert_eq!((firmware.good, firmware.time.1.len()), (5, (then == Then::High) as usize));
         }
     }
 
@@ -346,7 +448,7 @@ mod tests {
             let list = RefCell::new(vec![]);
             let wait = slow.then_some(|| list.borrow_mut().push("waited"));
             let mut w = Held { warden: Told(Warden { asks: 9, ..Warden::default() }, &list), wait, back: false };
-            assert!(!own(Task::Record, &mut channel(Scenario(Some((2, Then::Slow)))), &mut w));
+            assert!(!own(Task::Record, &mut channel(Scenario(Some((When::After(2), Then::Slow)))), &mut w));
             assert_eq!(*list.borrow(), want);
         }
     }
@@ -358,12 +460,33 @@ mod tests {
         assert_eq!(channel(Scenario(None)).ask(&mut other), Err(Error::Silent));
     }
 
+    /// Once, and not before the answer that is wrong.
+    #[test]
+    fn it_says_when_it_goes_wrong() {
+        for (then, what) in [(Then::High, "the slot is switched"), (Then::Slow, "the slot is switched"), (Then::Refused, "the question is refused"), (Then::Silent, "no answer comes"), (Then::Stuck, "it stands still")] {
+            let mut firmware = MadeUp::new(Scenario(Some((When::After(2), then))), Made(0, vec![], 0));
+            let mut told = vec![];
+            for _ in 0..4 {
+                firmware.page = QUERY;
+                let _ = catch_unwind(AssertUnwindSafe(|| firmware.set(TO, PAGE | 8)));
+                told.push(firmware.time.1.len());
+            }
+            assert_eq!((&told[..], &firmware.time.1[..]), (&[0, 0, 1, 1][..], &[what.to_string()][..]), "{then:?}");
+        }
+        for then in [Then::Unsaid, Then::Still, Then::Late] {
+            let mut firmware = MadeUp::new(Scenario(Some((When::After(0), then))), Made(0, vec![], 0));
+            firmware.page = QUERY;
+            let _ = catch_unwind(AssertUnwindSafe(|| firmware.set(TO, PAGE | 8)));
+            assert!(firmware.time.1.is_empty());
+        }
+    }
+
     #[test]
     fn it_goes_wrong_in_the_way_that_was_asked_for() {
         for n in [0, 3] {
             let mut last = vec![];
-            for then in [Then::High, Then::Slow, Then::Refused, Then::Silent, Then::Stuck] {
-                let mut c = channel(Scenario(Some((n, then))));
+            for then in [Then::High, Then::Unsaid, Then::Slow, Then::Refused, Then::Silent, Then::Stuck, Then::Still] {
+                let mut c = channel(Scenario(Some((When::After(n), then))));
                 for _ in 0..n {
                     let mut text = QUERY;
                     assert_eq!((c.ask(&mut text), text), (Ok(()), GOOD));
@@ -371,7 +494,7 @@ mod tests {
                 let mut text = QUERY;
                 last.push((catch_unwind(AssertUnwindSafe(|| c.ask(&mut text))).ok(), text[1], text[LEVEL]));
             }
-            assert_eq!(last, [(Some(Ok(())), DONE, 1), (Some(Ok(())), DONE, 1), (Some(Err(Error::Refused(REFUSED))), REFUSED, 0), (Some(Err(Error::Silent)), 0, 0), (None, 0, 0)]);
+            assert_eq!(last, [(Some(Ok(())), DONE, 1), (Some(Ok(())), DONE, 1), (Some(Ok(())), DONE, 1), (Some(Err(Error::Refused(REFUSED))), REFUSED, 0), (Some(Err(Error::Silent)), 0, 0), (None, 0, 0), (None, 0, 0)]);
         }
     }
 }
