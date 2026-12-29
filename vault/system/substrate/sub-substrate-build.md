@@ -13,6 +13,11 @@ code:
   - tools/build.sh
   - tools/patch-crates.py
   - tools/mkcpio.py
+  - tools/board-query-ramfs.py
+  - tools/test-board-query-ramfs.py
+  - tools/board_ramfs.py
+  - tools/board-read-ramfs.py
+  - tools/test-board-read-ramfs.py
   - tools/mkdisk.py
   - tools/build-config.sh
   - tools/build-manifest.toml
@@ -48,10 +53,54 @@ guarded-by: []
 validated-by: [prose, gate-smp]
 locks: []
 abis: []
-design: ["docs/TOOLING.md"]
+design: ["docs/TOOLING.md", "docs/BOARD-CARD-WARDEN.md"]
 created: 2026-08-01
 updated: 2026-12-29
 ---
+## CM4 firmware diagnostic from RAM (2026-12-29)
+
+The firmware query and all three read profiles use `tools/board_ramfs.py`
+for isolated Cargo builds, ELF checks and checked publication to a new
+name. The front ends separately fix the programs and expected members.
+Save the reported Rust and Cargo versions for the fresh comparison on
+the day of a trial. The private builds enable the ordered-counter feature
+of [[sub-libthyla-rs]]. In each linked board-owner and cardfs, require
+a CNTVCT_EL0 read and an adjacent preceding ISB for every such read.
+Inspect aligned words in allocated executable ELF sections, resetting at
+each section boundary. The executable segment includes data. A byte
+search across the segment would mistake that data for instructions.
+The check assumes trusted compiler output and checks no control flow.
+`tools/board-read-ramfs.py` requires one profile. All use
+[[sub-board-owner]]'s board-read as joey, a private [[sub-warden]]
+example, cardfs, power-key and the matching salt and sizes in a
+read-only board-read.card. Require the no-retries, NOT CLEAN and
+permanent failure messages in cardfs itself for all three profiles.
+The first two alone can miss a request that ended in error. Text in
+the reader cannot qualify a server. Verify the source revision and
+check the full report at runtime even when every byte matched.
+Only `--cm4` includes the physical owner.
+`--qemu` omits it. `--qemu-owner` builds the simulated owner's example
+separately and requires QEMU warnings in both example binaries. Reject
+QEMU warnings in every physical executable. Do not select
+an image from existing artifacts. Neither tool probes or writes a disk.
+
+`tools/board-query-ramfs.py` builds an isolated initrd for the first
+run of [[sub-board-owner]]. Use the same RAM contents for the emulator
+and the physical unit. A fresh, offline Cargo build selects three
+artifacts. `board-first` becomes `bin/joey`, [[sub-warden]]'s
+`cm4-query` becomes `bin/warden` and `board-owner` retains its name
+under `bin`. Only PID 1 starts Warden. The diagnostic has no login,
+card server, keys or writable disk. No ordinary image is modified.
+
+`mkcpio` emits the directory first and the three files with read and
+execute permissions. The builder checks role markers and rejects
+links, a wrong ELF target, unexpected members and builder paths.
+The exact bytes are read back before linking the temporary file at a
+new destination. Existing paths are never replaced. Rebuilding with
+`--check` must reproduce the whole file, including the trailer.
+This assumes a trusted build and filesystem. See
+`docs/BOARD-CARD-WARDEN.md` for the test command and proof limits.
+
 ## The fid cap check (2026-12-15)
 
 `tools/check-fid-cap.py`, run in the kernel build's textual checks after the device-access

@@ -1,0 +1,1 @@
+board-first board-read board-query-ramfs board-read-ramfs

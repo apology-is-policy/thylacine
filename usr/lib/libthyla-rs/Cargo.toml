@@ -13,6 +13,9 @@ path = "src/lib.rs"
 # reservations for small blocks, a reservation of its own for a large one. This
 # crate supplies its three kernel calls.
 [features]
+# Private board archives require an adjacent ISB at every counter read,
+# including reads shared with sleep. Ordinary builds keep the fast path.
+ordered-counter = []
 # Explicit native qualification image only; never enabled by default.
 poll-worker-test = []
 # A crate's tests on a development machine: every syscall answers ENOSYS. The
