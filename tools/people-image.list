@@ -29,6 +29,9 @@ in bin/ptyhost
 in bin/diorama
 in bin/imperium
 in bin/power-key
+in bin/cardfs
+in bin/card-notice
+in bin/board-owner
 in bin/fshalt
 in bin/ut
 in lib/libc.so
@@ -251,6 +254,7 @@ out /lib/shcompat/                 # for the busybox of /vivarium
 out /test-large.png
 out /test.jpg
 out /test.png
+out /var/lib/power-cut/             # what ls-power-cut writes to
 out /vivarium/
 
 # Measurements.

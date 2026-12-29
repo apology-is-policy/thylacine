@@ -30,14 +30,13 @@
 // (the outer session died), the input pump ends the whole host
 // (`t_exit_group`) and the same master-close teardown follows.
 //
-// Two pump threads: the pty DATA endpoints (master + slave)
-// are non-QTPOLL (reads park server-side), so the natural shape here is one
-// thread per direction. The main thread runs master->fd1 (it ends
-// deterministically at the child's exit); the spawned thread runs fd0->master
-// and is unwound by the process-exit group cascade (#809) when the main thread
-// finishes. (item 10 added a SEPARATE per-pts /dev/pts/<n>ready QTPOLL file for
-// a native SLAVE poller (ut) to block on; the master + the data files stay
-// non-QTPOLL, so ptyhost's blocking-pump model is unchanged.)
+// Two pump threads: the master is non-QTPOLL (its read parks server-side), so
+// the natural shape here is one thread per direction. The main thread runs
+// master->fd1 (it ends deterministically at the child's exit); the spawned
+// thread runs fd0->master and is unwound by the process-exit group cascade
+// (#809) when the main thread finishes. That one waits for its input and for
+// the next offer in one poll, on the outer terminal or, where that is a pts,
+// on its readiness file.
 
 #![no_std]
 #![no_main]
@@ -73,7 +72,7 @@ extern "C" fn pump_in(arg: u64) {
     let mfd = arg as i64;
     let mut buf = [0u8; 512];
     let mut typed = Typed::new();
-    // The outer terminal may be a pts, whose data file cannot be polled.
+    // As every kaua program asks a pts: a readiness file of its own, not the data file.
     let ready = kaua::source::pts_ready_fd();
     let mut outer = PollSet::new();
     outer.add_raw(ready.as_ref().map_or(0, |r| r.raw()), PollEvents::READ);

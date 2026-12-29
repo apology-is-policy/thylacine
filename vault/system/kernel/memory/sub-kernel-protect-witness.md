@@ -19,7 +19,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md"]
 created: 2026-09-23
-updated: 2026-12-26
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -50,6 +50,11 @@ touches a reservation to within 16 pages of the limit. The first ends there with
 account and under the new one, and `capacity-probe account-debug` attaches to one of them, four times. It
 may from the upper account to both, and from the new one to its own; from there to the upper one it is
 `-EACCES`.
+
+It has modes that no boot runs, for the scenarios of a session at its limit: `under`, `session`, `hold`, `talk`, and `image`, which sends one image
+to its terminal's place channel for each line that it reads, as large as the channel says, and says what became of it.
+A line `free N` there holds the machine's memory, all but N MiB, as `under` does. Its scenario is `ls-halcyon-session-short`: it needs a session that login
+started, for only login lets one post its place service.
 
 ## Contract
 
@@ -236,8 +241,14 @@ control -- a fresh reserve lands at the first base again -- is unchanged.
 `capacity-probe under <program> [argument...]` makes a child account, runs the program in it and takes its limit from
 lines on its own input, which has to be a terminal: ut gives a program that it runs from the console an input that has
 ended, so the scenarios start it as `ptyhost /bin/capacity-probe under ...`. `room N` sets the allocation class's limit
-N MiB above what is taken now, `room -N` below it, `room all` lifts it. `window` opens a window of the probe's own, whose pixels are on no account below, and `no window`
-closes it. `free N` leaves the machine's pool N MiB and less than one more: the probe gives back what it held, reserves as much as
+N MiB above what is taken now, `room -N` below it, `room all` lifts it. It says the limit before it sets it and says that it
+`stands` after: a scenario's wait drops what is before the line it looks for, and the session answers to a limit within
+milliseconds, so with one word after the deed that answer could be lost (S29-787, 2026-12-29). `window` opens a window of the probe's own, whose pixels are on no account below, and `no window`
+closes it. `free N` leaves the machine's pool N MiB and less than one more. The probe gives back what it held. Then it has the kernel's caches given
+back, the images of programs that nobody runs and the pages of files: they count as taken, and go to whoever would be refused, so a pool
+that is full by its count can still have many MiB for the next who asks (S29-746: 85 MiB after a boot and a login, and a
+session's heap that was to be refused grew by six). It asks for a commit of all that its address space may ever have, which is
+refused with nothing charged once the caches are empty. Then it reserves as much as
 the headroom of its own account, which has no limit, and touches it a page at a time, never more than half of what is
 still to take before it looks again. So it does not matter in what blocks the memory is free (S29-539: it took blocks of
 1 MiB and more until 2026-12-26, and after a whole boot 208 MiB were left that had none). It says what is left and the

@@ -117,6 +117,7 @@ pub mod jit;
 #[cfg_attr(feature = "host-test", allow(dead_code))]
 pub mod last_words;
 pub mod loom;
+pub mod memory;
 pub mod mycelium;
 pub mod net;
 pub use ninep;
@@ -219,6 +220,7 @@ pub const T_SYS_OFFER: u64            = 144;
 pub const T_SYS_CLAIM: u64            = 145;
 pub const T_SYS_VECTOR_IO: u64        = 146;
 pub const T_SYS_SRV_PEER_CHILD: u64   = 147;
+pub const T_SYS_BURROW_COMMIT: u64    = 148;  // charge and map every missing page now, all or none
 pub const T_SYS_BURROW_MAP_FILE: u64  = 126;
 /// SYS_BURROW_MAP_FILE: the file's own memory, which only a waterhole has.
 pub const T_BURROW_MAP_SHARED: u64    = 2;
@@ -1618,7 +1620,7 @@ pub unsafe fn t_dma_create_gpu_bo(size: u64, rights: u32) -> i64 {
 // the underlying PA. `vaddr` must be page-aligned (4 KiB); `prot` must be
 // non-zero, only R/W bits set (EXEC rejected per W^X), no W-without-R.
 //
-// THREE returns, and conflating the two negative ones leaks memory:
+// Conflating -2 with the other negative returns leaks memory:
 //   >= 0  the buffer's PA (fits in 40 bits at v1.0). Embed it in device-
 //         visible descriptors (VirtIO virtqueue rings, etc.).
 //   -2    T_DMA_MAP_PA_SCATTERED -- THE MAPPING SUCCEEDED. The object is a
@@ -1626,6 +1628,13 @@ pub unsafe fn t_dma_create_gpu_bo(size: u64, rights: u32) -> i64 {
 //         invented. The VA is live and YOURS: t_burrow_detach it if you give
 //         up. Call t_dma_segments for the backing list.
 //   -1    validation failure. Nothing is installed; nothing to release.
+//   other an -errno, and nothing is installed either. -T_E_NOMEM also when
+//         the kernel may tell no more addresses (SYS_DMA_MAP in the kernel's
+//         syscall.h).
+//
+// On a board that keeps a part of its memory for devices, a weave or a GPU BO
+// is told no address at all: -2 whatever its size, and t_dma_segments refuses.
+// No device of that board can be sent there.
 //
 // Which objects scatter: weaves and GPU BOs above SKEIN_BLOCK (2 MiB). Plain
 // t_dma_create is always contiguous, so a virtio driver cannot see -2 -- but
@@ -1685,9 +1694,11 @@ const _: () = assert!(core::mem::offset_of!(TDmaSeg, len) == 8);
 // t_dma_segments — read a KObj_DMA's backing segment list (SYS_DMA_SEGMENTS).
 //
 // Fills `out` with the object's contiguous runs in ascending buffer order and
-// returns the count; -1 on failure. REFUSES rather than truncating when the
-// object has more runs than `out` holds, so a short buffer is an error you see
-// instead of a partial backing you attach and believe whole.
+// returns the count; -1 on failure, or -T_E_NOMEM as t_dma_map says it. REFUSES
+// rather than truncating when the object has more runs than `out` holds, so a
+// short buffer is an error you see instead of a partial backing you attach and
+// believe whole. Refuses a weave or a GPU BO on a board that keeps a part of its
+// memory for devices.
 //
 // Same gate as t_dma_map (CAP_HW_CREATE + a RIGHT_MAP handle): it discloses
 // the same thing -- where your own buffer physically lives.
@@ -3026,9 +3037,10 @@ pub unsafe fn t_cap_grant_imperium(
     x0
 }
 
-// t_burrow_attach — request `length` bytes of anonymous, demand-zero,
+// t_burrow_attach — request `length` bytes of anonymous, zeroed,
 // read-write memory and have the kernel install it in the calling
-// Proc's address space. Returns the page-aligned base user-VA on
+// Proc's address space. Every page is allocated and charged by the call
+// (so t_burrow_commit refuses such a range: it is for lazy memory). Returns the page-aligned base user-VA on
 // success (always >= EXEC_USER_BURROW_BASE = 0x0000_0001_0000_0000),
 // -1 on:
 //   - length == 0 or length > BURROW_ATTACH_MAX (= 256 MiB)
@@ -3036,8 +3048,8 @@ pub unsafe fn t_cap_grant_imperium(
 //   - burrow_create_anon / burrow_map OOM
 //
 // The kernel rounds `length` up to a page (4 KiB) and chooses the
-// virtual address (first-fit in EXEC_USER_BURROW_BASE..TOP). Pages
-// install on demand via the user-fault path.
+// virtual address (first-fit in EXEC_USER_BURROW_BASE..TOP). Only the
+// page-table entries come on demand, via the user-fault path.
 //
 // Tier-1 native memory primitive (ARCHITECTURE.md §6.5). Backs
 // libthyla-rs's t::alloc global heap (U-2b).
@@ -3130,6 +3142,24 @@ pub unsafe fn t_burrow_decommit(vaddr: u64, length: u64) -> i64 {
         inlateout("x0") x0,
         in("x1") length,
         in("x8") T_SYS_BURROW_DECOMMIT,
+        options(nostack)
+    );
+    x0
+}
+
+// t_burrow_commit -- memory before it is touched (ARCH 6.5 "Commit"): every page of
+// [vaddr, vaddr + length) that is not there is charged, zeroed and mapped, all or none. 0,
+// or -errno: -ENOMEM when a limit or the machine has no room (nothing changed), -EINVAL for
+// a hole or for anything but lazy memory that may be written. After a 0 no touch of the
+// range ends the program for want of memory, until it is decommitted, protected or forked.
+#[inline(always)]
+pub unsafe fn t_burrow_commit(vaddr: u64, length: u64) -> i64 {
+    let mut x0: i64 = vaddr as i64;
+    asm!(
+        svc!(),
+        inlateout("x0") x0,
+        in("x1") length,
+        in("x8") T_SYS_BURROW_COMMIT,
         options(nostack)
     );
     x0
@@ -3611,7 +3641,8 @@ pub unsafe fn t_execve(path: &[u8], argv_data: &[u8], argc: u64) -> i64 {
 }
 
 // t_weft_map -- lazily map a /net data fd's per-flow ring into this Proc; returns
-// the guest ring VA, or -1. Idempotent (a second call returns the cached VA).
+// the guest ring VA, -ENOMEM (no room) or -1. Idempotent (a second call returns the same VA, while
+// the mapping is there). The mapping goes with the last close of the file.
 // `hint_va` is reserved (v1.0 ignores it). The guest side of the Weft dataplane
 // (Weft-6a-2): on the first call the kernel issues Tweft on the fd's 9P client
 // and shares netd's ring in.
@@ -4185,7 +4216,9 @@ pub unsafe fn t_wait_pid(status_out: *mut i32) -> i64 {
 // `dmb ishld` is the LoadLoad barrier scoped to the Inner Shareable
 // domain — the minimum sufficient for guest-CPU-vs-guest-CPU ordering of
 // Normal-WB memory backing the virtqueue. Matches what Linux's
-// `virtio_rmb()` compiles to on AArch64.
+// `virtio_rmb()` compiles to on AArch64. So it is right only for a device
+// that a hypervisor plays: that one is another CPU. A device of a board
+// goes to memory from outside that domain: dma_rmb and dma_wmb below.
 //
 // Today on QEMU TCG (in-order execution) this is a no-op in practice,
 // but emitting it preserves correctness on real ARM cores (the v1.0
@@ -4194,6 +4227,25 @@ pub unsafe fn t_wait_pid(status_out: *mut i32) -> i64 {
 #[inline(always)]
 pub fn virtio_rmb() {
     unsafe { asm!("dmb ishld", options(nostack, preserves_flags)) }
+}
+
+// The same for a device of a board that goes to memory by itself. It stands
+// outside the CPUs' inner shareable domain, and a buffer that is not cacheable
+// is outer shareable, so an `ish` barrier need not order anything for it.
+// Linux's names, and what they compile to there.
+//
+// dma_rmb: after the device has said that it is done (a register, or an owner
+// bit in the buffer) and before what it has written is read.
+#[inline(always)]
+pub fn dma_rmb() {
+    unsafe { asm!("dmb oshld", options(nostack, preserves_flags)) }
+}
+
+// dma_wmb: after a buffer or a descriptor is written and before the write that
+// lets the device at it, be that an owner bit or a register.
+#[inline(always)]
+pub fn dma_wmb() {
+    unsafe { asm!("dmb oshst", options(nostack, preserves_flags)) }
 }
 
 // =============================================================================
@@ -4369,6 +4421,14 @@ mod host_test_symbols {
     extern "C" fn __thyla_rfork_spawn() -> i64 {
         -38
     }
+    #[no_mangle]
+    static __thyla_image_start: u8 = 0;
+    #[no_mangle]
+    static __thyla_image_end: u8 = 0;
+    #[no_mangle]
+    static __thyla_data_start: u8 = 0;
+    #[no_mangle]
+    static __thyla_data_end: u8 = 0;
 }
 
 #[no_mangle]
@@ -4414,6 +4474,7 @@ const AT_NULL_TAG: usize = 0;
 const AT_HWCAP_TAG: usize = 16; // standard SysV AT_HWCAP (CF-4 A)
 const AT_VDSO_CLOCK_TAG: usize = 0x5654;
 const AT_STACK_BASE_TAG: usize = 0x5342;
+const AT_STACK_SIZE_TAG: usize = 0x5353;
 const VDSO_CLOCK_MAGIC: u64 = 0x5644534f4c4b3031; // "VDSOLK01"
 const VDSO_CLOCK_VERSION: u64 = 1;
 
@@ -4433,6 +4494,7 @@ struct VdsoClock {
 static RT_VDSO_CLOCK: AtomicPtr<VdsoClock> = AtomicPtr::new(core::ptr::null_mut());
 
 static RT_STACK_BASE: AtomicUsize = AtomicUsize::new(0);
+static RT_STACK_SIZE: AtomicUsize = AtomicUsize::new(0);
 
 /// The lowest usable address of the initial thread's stack, as exec mapped it, or 0 where
 /// no exec said so (a host test). A peer thread runs on another stack.
@@ -4440,10 +4502,15 @@ pub fn stack_base() -> usize {
     RT_STACK_BASE.load(Ordering::Acquire)
 }
 
+/// The size of the initial thread's stack, or 0 where no exec said so.
+pub fn stack_size() -> usize {
+    RT_STACK_SIZE.load(Ordering::Acquire)
+}
+
 // Walk the auxv (after argv + envp on the initial stack -- the _start frame
 // gives argc + &argv[0]) once, servicing every tag we care about: AT_VDSO_CLOCK
 // (validate magic/version/freq and cache the page), AT_HWCAP (publish
-// FEAT_LSE to the outline-atomics helpers) and AT_STACK_BASE. One walk, because the auxv is short
+// FEAT_LSE to the outline-atomics helpers), AT_STACK_BASE and AT_STACK_SIZE. One walk, because the auxv is short
 // and a second pass would cost another cache-cold stride for no benefit.
 unsafe fn capture_auxv(argc: usize, argv: *const *const u8) {
     if argv.is_null() {
@@ -4475,6 +4542,7 @@ unsafe fn capture_auxv(argc: usize, argv: *const *const u8) {
             }
             AT_HWCAP_TAG => publish_have_lse_atomics(*a.add(1)),
             AT_STACK_BASE_TAG => RT_STACK_BASE.store(*a.add(1), Ordering::Release),
+            AT_STACK_SIZE_TAG => RT_STACK_SIZE.store(*a.add(1), Ordering::Release),
             _ => {}
         }
         a = a.add(2);
@@ -4553,17 +4621,22 @@ pub fn have_lse_atomics() -> bool {
 }
 
 #[inline(always)]
-fn read_cntvct() -> u64 {
+fn read_cntvct<const ORDERED: bool>() -> u64 {
     let cnt: u64;
     // SAFETY: CNTVCT_EL0 is EL0-readable (the kernel sets CNTKCTL_EL1.EL0VCTEN);
-    // a pure register read, no memory/stack effects. No ISB before the MRS:
-    // CNTVCT is architecturally monotonic, so a few-cycle speculative skew stays
-    // monotonic across calls separated by real work (the FreeBSD getCntxct +
-    // Go-fork precedent). The kernel's own read_cntvct_el0 ISBs; this relaxation
-    // is the deliberate userspace fast-path choice (vDSO audit F3).
+    // ISB is permitted at EL0. Both instructions preserve stack and flags.
+    // Counter monotonicity alone does not order speculative reads. Keep
+    // the pair in one asm block for device clocks. The board packers
+    // extend that rule to shared sleep paths and check the linked pair.
+    // Neither instruction substitutes for MMIO or DMA synchronization.
     unsafe {
-        core::arch::asm!("mrs {c}, cntvct_el0", c = out(reg) cnt,
-                         options(nomem, nostack, preserves_flags));
+        if ORDERED || cfg!(feature = "ordered-counter") {
+            core::arch::asm!("isb", "mrs {c}, cntvct_el0", c = out(reg) cnt,
+                             options(nostack, preserves_flags));
+        } else {
+            core::arch::asm!("mrs {c}, cntvct_el0", c = out(reg) cnt,
+                             options(nomem, nostack, preserves_flags));
+        }
     }
     cnt
 }
@@ -4573,7 +4646,7 @@ fn read_cntvct() -> u64 {
 /// Replicates the kernel's timer_now_ns() split form (no u64 overflow), so the
 /// value is bit-identical to SYS_CLOCK_GETTIME at the same instant.
 #[inline]
-pub(crate) fn vdso_now_ns(clk_id: u64) -> Option<u64> {
+pub(crate) fn vdso_now_ns<const ORDERED: bool>(clk_id: u64) -> Option<u64> {
     let pg = RT_VDSO_CLOCK.load(Ordering::Acquire);
     if pg.is_null() {
         return None;
@@ -4583,7 +4656,7 @@ pub(crate) fn vdso_now_ns(clk_id: u64) -> Option<u64> {
     // kernel's atomic settime update is observed, never cached).
     unsafe {
         let freq = (*pg).freq;
-        let cnt = read_cntvct();
+        let cnt = read_cntvct::<ORDERED>();
         let mono = (cnt / freq) * 1_000_000_000 + (cnt % freq) * 1_000_000_000 / freq;
         if clk_id == T_CLOCK_REALTIME {
             Some(mono.wrapping_add(core::ptr::read_volatile(&(*pg).wall_offset_ns)))
@@ -4613,7 +4686,7 @@ pub(crate) fn vdso_now_pair_ns() -> Option<(u64, u64)> {
     // settime update is observed rather than cached.
     unsafe {
         let freq = (*pg).freq;
-        let cnt = read_cntvct();
+        let cnt = read_cntvct::<false>();
         let mono = (cnt / freq) * 1_000_000_000 + (cnt % freq) * 1_000_000_000 / freq;
         let real = mono.wrapping_add(core::ptr::read_volatile(&(*pg).wall_offset_ns));
         Some((mono, real))
@@ -4637,7 +4710,7 @@ fn panic(info: &PanicInfo) -> ! {
     }
     let (file, line) = info.location().map_or(("?", 0), |l| (l.file(), l.line()));
     let name = env::args().next().unwrap_or(b"?");
-    let said = last_words::Line::new(name, file, line, info.message().as_str());
+    let said = last_words::Line::new(name, file, line, info.message().as_str(), alloc::refused());
     let said = said.bytes();
     // SAFETY: SVC wrappers over the live line.
     unsafe {

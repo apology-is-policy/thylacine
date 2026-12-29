@@ -129,6 +129,13 @@ while. Text input is withheld until the tile has repainted.
 When memory runs short, Halcyon gives up what it can draw again, such as its
 stored letter shapes, before anything is refused. Nothing changes on the screen.
 
+If memory runs out all the same, Halcyon keeps running on a reserve that it set
+aside when it started. The status bar says `Memory is short; history stops
+growing until some is free`. Until then each tile's history keeps its present
+size: the oldest lines go as new ones come, and nothing on the screen is lost.
+End a program or close a tile to make room. Halcyon sets a new reserve aside by
+itself, and the histories grow again.
+
 A new terminal is opened only if there is memory for its display. If none
 comes back within about a second, the status bar says so and the empty pane
 closes.
@@ -221,7 +228,8 @@ marker appears on the row of the shell's prompt, and the keyboard now moves
 the marker instead of typing into the shell. `k` or the up arrow moves up a
 line, `u` or Page Up moves up half the tile's height, and `g` or Home moves to
 the oldest line; `j`, `d`, `G` and their counterparts move down. The view
-follows the marker. `i` returns to the prompt and to typing.
+follows the marker. `i` returns to the prompt and to typing. The letters are the
+same with Caps Lock on; `G` takes Shift.
 
 `v` starts a selection at the marker, which then extends the selection as it
 moves; `v` again, or Escape, ends it. A selection cannot be copied in a
@@ -229,7 +237,12 @@ session tile: `y` only ends it, and `p` returns to typing without pasting.
 
 Escape enters Normal mode only while the tile shows its ordinary screen. A
 full-screen program receives Escape itself, and a tile that switches to such a
-program leaves Normal mode. The mouse wheel does not scroll a tile's history.
+program leaves Normal mode.
+
+The mouse wheel, or two fingers on a touchpad, scrolls the history of the tile
+under the pointer without Normal mode. The first line in view stays where it is
+while the shell prints more below it. A key typed into the shell returns the view
+to the prompt. In a full-screen program the wheel does nothing.
 
 ### Read the mode indicator
 
@@ -262,8 +275,14 @@ Programs that write Beacon mark some of what they print as objects: a file
 name printed by `ls` is a path object, for example. In Normal mode, `w` and `b`
 move the marker to the next and the previous object, and Enter opens a menu of
 commands for the selected object; a left click on an object opens the same
-menu. Choosing a command types it into the tile's shell, in place of anything
-partly typed there, and runs it on exactly the object the menu names.
+menu. With no object selected, Enter takes the first one on the marker's row.
+In two cases it only selects that object, and pressing Enter again opens the
+menu. The first is a listing such as the output of `ls -l` once it has scrolled
+off the screen: there it is one row, which can be longer than the tile. The
+second is a selection that you lost because new output moved its row. Choosing
+a command types it into the tile's shell, in place of anything partly typed
+there, and runs it on exactly the object the menu names. In a full-screen
+program there are no objects to click.
 
 | Object | Commands |
 |---|---|
@@ -272,9 +291,10 @@ partly typed there, and runs it on exactly the object the menu names.
 | A URL | `fetch` (with `wget`) |
 | A saved layout | `restore`, `save`, `delete` |
 
-In a menu, the arrow keys or `j` and `k` move the selection, Enter chooses,
-and Escape closes the menu without running anything. The commands come from
-the file `/lib/beacon/verbs`.
+In a menu, a left click chooses a command. The arrow keys or `j` and `k` move
+the selection, and Enter chooses it. Escape, or a click outside the menu,
+closes the menu without running anything. The commands come from the file
+`/lib/beacon/verbs`.
 
 ### Clear the screen and delete a tile's history
 

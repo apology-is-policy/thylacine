@@ -230,6 +230,7 @@ struct cons_input {
     u32         feed_gone;
     u64         feed_kept_sum;
     u32         line_modes_left;
+    u32         inputs_forgotten;   // cons_forget_input_locked
 
     // #95: set by any drop site, drained by console_mgr, which emits ONE loud
     // line in process context (the intr/sak/pollwake deferred-relay pattern --
@@ -584,6 +585,19 @@ static struct cons_tx g_cons_tx = {
 // Single-waiter by construction -- see the header comment.
 static struct Rendez g_cons_tx_room = RENDEZ_INIT;
 
+#ifdef KERNEL_TESTS
+static u64 g_cons_tx_room_wait_ns = CONS_TX_ROOM_WAIT_NS;
+static u64 cons_tx_room_wait_ns(void) { return __atomic_load_n(&g_cons_tx_room_wait_ns, __ATOMIC_RELAXED); }
+
+// A sleep asks its condition once more at its deadline, so a writer whose wake was lost would go on
+// 20 ms later all the same. A test that asks for the wake sets the deadline far; 0 is the ordinary one.
+void cons_test_tx_room_wait_far(u64 ns) {
+    __atomic_store_n(&g_cons_tx_room_wait_ns, ns ? ns : CONS_TX_ROOM_WAIT_NS, __ATOMIC_RELAXED);
+}
+#else
+static u64 cons_tx_room_wait_ns(void) { return CONS_TX_ROOM_WAIT_NS; }
+#endif
+
 // #75-audit F6: count + writing (and kept) are written under g_cons_tx.lock but read
 // LOCKLESSLY in the tsleep conds (cons_tx_has_room / cons_tx_role_free) and the
 // test hook -- a mixed atomic/non-atomic access to one object is a C11 data race
@@ -633,7 +647,63 @@ void cons_tx_drain_from_irq(void) {
     if (freed) wakeup(&g_cons_tx_room);
 }
 
-// Arm the IRQ-driven path. Until this runs (pre-GIC boot), every byte takes the
+// For a console that no interrupt reaches: what one would do, by the clock. The direct path, which
+// waits at the wire byte for byte and under its caller's locks, is the boot's alone. An AUX UART's
+// 8 places make 4000 characters a second of it.
+#define CONS_TX_POLL_NS (2ull * 1000ull * 1000ull)
+static struct Rendez g_cons_tx_poll      = RENDEZ_INIT;     // the ring is empty
+static struct Rendez g_cons_tx_poll_tick = RENDEZ_INIT;     // something stays in it, and nobody ends this one early
+static bool g_cons_tx_polled;
+
+static int cons_tx_never(void *arg) {
+    (void)arg;
+    return 0;
+}
+
+#ifdef KERNEL_TESTS
+bool cons_test_tx_polled(void) { return __atomic_load_n(&g_cons_tx_polled, __ATOMIC_RELAXED); }
+
+bool cons_test_tx_poll_rests(void) {
+    const irq_state_t s = spin_lock_irqsave(&g_cons_tx_poll.lock);
+    const bool rests = g_cons_tx_poll.waiter != NULL;
+    spin_unlock_irqrestore(&g_cons_tx_poll.lock, s);
+    return rests;
+}
+
+static bool g_cons_tx_poll_ends;
+static bool cons_tx_poll_ends(void) { return __atomic_load_n(&g_cons_tx_poll_ends, __ATOMIC_ACQUIRE); }
+void cons_test_tx_poll_ends(bool on) {
+    __atomic_store_n(&g_cons_tx_poll_ends, on, __ATOMIC_RELEASE);
+    if (on) wakeup(&g_cons_tx_poll);
+}
+#else
+static bool cons_tx_poll_ends(void) { return false; }
+#endif
+
+static int cons_tx_not_empty(void *arg) {
+    (void)arg;
+    return tx_count_load() != 0u || cons_tx_poll_ends();
+}
+
+// An empty ring needs no clock. The ring's lock, which the first drain takes, is what makes a
+// byte that somebody leaves before that seen here, and the flag seen by whoever leaves one later.
+void cons_tx_poll_main(void) {
+    __atomic_store_n(&g_cons_tx_polled, true, __ATOMIC_RELAXED);
+    while (!cons_tx_poll_ends()) {
+        cons_tx_drain_from_irq();
+        if (tx_count_load() != 0u) (void)tsleep(&g_cons_tx_poll_tick, cons_tx_never, NULL, timer_now_ns() + CONS_TX_POLL_NS);
+        else (void)tsleep(&g_cons_tx_poll, cons_tx_not_empty, NULL, 0);
+    }
+    __atomic_store_n(&g_cons_tx_polled, false, __ATOMIC_RELAXED);
+}
+
+// By everybody who has sent what the wire took and may have left bytes behind, with the ring's lock
+// given back. Where there is an interrupt it was turned on for them.
+static void cons_tx_poll_wake(void) {
+    if (__atomic_load_n(&g_cons_tx_polled, __ATOMIC_RELAXED) && tx_count_load() != 0u) wakeup(&g_cons_tx_poll);
+}
+
+// Arm the ring. Until this runs (pre-GIC boot), every byte takes the
 // direct bounded uart_putc. The ring is empty at arm time, so the transition cannot reorder.
 void cons_tx_arm(void) {
     irq_state_t s = spin_lock_irqsave(&g_cons_tx.lock);
@@ -772,14 +842,18 @@ static bool cons_tx_drain_until(bool (*reached)(void *), void *arg) {
         const bool unread = g_cons_tx.unread;
         spin_unlock_irqrestore(&g_cons_tx.lock, s);
         if (gone != before) wakeup(&g_cons_tx_room);   // as cons_tx_drain_from_irq does
-        if (done) return true;
-        if (over || unread) return false;
+        if (done || over || unread) {
+            cons_tx_poll_wake();                 // whoever left what stays here has told it, or does so next
+            return done;
+        }
         (void)uart_tx_drain_sync();          // FIFO full -> wait it out, then drain more
         sched_loop_offer(SCHED_LOOP_STRIDE - 1u);
     }
 }
 
+// What goes in is printed, whether the wire ever takes it or not: it is in the record from here.
 static void cons_tx_put_locked(const u8 *b, u32 n) {
+    uart_keep(b, n);
     for (u32 i = 0; i < n; i++) {
         g_cons_tx.ring[g_cons_tx.tail] = b[i];
         g_cons_tx.tail = (g_cons_tx.tail + 1u) & (CONS_TX_RING_SIZE - 1u);
@@ -824,6 +898,7 @@ static u32 cons_tx_push_bulk(const u8 *b, u32 n, bool all_or_nothing) {
     u32 take = (n <= room) ? n : room;
     if (all_or_nothing && take != n) {
         g_cons_tx.dropped += n;
+        uart_keep(b, n);
         spin_unlock_irqrestore(&g_cons_tx.lock, s);
         return 0u;
     }
@@ -855,6 +930,7 @@ static void cons_tx_kick(void) {
     irq_state_t s = spin_lock_irqsave(&g_cons_tx.lock);
     if (g_cons_tx.armed) cons_tx_drain_locked();
     spin_unlock_irqrestore(&g_cons_tx.lock, s);
+    cons_tx_poll_wake();
 }
 
 static void cons_tx_count_drop(void) {
@@ -1142,7 +1218,7 @@ static u32 cons_serial_push_wait(const u8 *b, u32 n, bool *intr) {
         cons_tx_kick();
         cons_tx_count_room_wait();
         int ts = tsleep_noteintr(&g_cons_tx_room, cons_tx_has_room, NULL,
-                                 timer_now_ns() + CONS_TX_ROOM_WAIT_NS);
+                                 timer_now_ns() + cons_tx_room_wait_ns());
         if (ts == TSLEEP_INTR) break;                       // #811 death -> short write
         if (ts == TSLEEP_NOTEINTR) {                        // caught note -> short write
             *intr = true;
@@ -1353,6 +1429,27 @@ static void cons_tx_keep(u32 more, u32 less, u32 dropped) {
     spin_unlock_irqrestore(&g_cons_tx.lock, s);
 }
 
+// The window between a lockless episode check and the locked apply it
+// guards. A test runs a function there -- an episode opening inside the
+// window -- to prove the apply asks again under g_cons.lock. Between two chunks
+// of a write as well, where an episode may cut it, and between a line's last look at the
+// wire and its kick, where the wire may empty the ring. Compiled out of production: no
+// indirect-call slot on a path every renderer drives.
+#ifdef KERNEL_TESTS
+static void (*g_cons_test_window)(void);
+
+void cons_test_set_window_hook(void (*fn)(void)) {
+    __atomic_store_n(&g_cons_test_window, fn, __ATOMIC_RELEASE);
+}
+
+static inline void cons_test_window(void) {
+    void (*fn)(void) = __atomic_load_n(&g_cons_test_window, __ATOMIC_ACQUIRE);
+    if (fn) fn();
+}
+#else
+static inline void cons_test_window(void) {}
+#endif
+
 // A program that writes on is parked for room, and takes each byte of it as soon as the ring
 // has sent one, and so does the echo of what is typed: without what is kept the line would
 // never fit. The writer is woken when that is given back, since the kick can have emptied the
@@ -1366,8 +1463,10 @@ void cons_diag_line_say(struct cons_diag_line *l) {
     cons_diag_line_end(l);
     cons_tx_keep(l->len, 0u, 0u);
     const bool in = cons_tx_drain_until(tx_has_taken, l);
+    cons_test_window();
     cons_tx_keep(0u, l->len, in ? 0u : l->len);
     if (in) cons_tx_kick();
+    else uart_keep(l->buf, l->len);
     wakeup(&g_cons_tx_room);
     cons_diag_line_empty(l);
 }
@@ -1628,6 +1727,7 @@ static bool cons_rx_take_locked(u8 byte, bool is_break, u32 marks,
 // byte the trusted reader sees.
 struct cons_feed_at {
     u32  at;        // the byte's place in its write
+    u32  forgotten; // g_cons.inputs_forgotten when the write began
     u32  again;     // so many at the front were offered before (cons_feed_again)
     bool line;      // a refusal's answer: it was a line mode's,
     u32  modes;     //   and so many had been left by then
@@ -1763,6 +1863,7 @@ static void cons_forget_input_locked(void) {
     g_cons.side_head = 0u;
     g_cons.side_count = 0u;
     g_cons.feed_kept = 0u;
+    g_cons.inputs_forgotten++;
 }
 
 // A mode write that clears ICANON. An end of input that nobody has read goes with the
@@ -1843,6 +1944,13 @@ static int cons_mgr_pending(void *arg) {
 void cons_test_mgr_hold(bool on) {
     __atomic_store_n(&g_cons_mgr_hold, on, __ATOMIC_RELEASE);
     if (!on) wakeup(&g_cons_mgr_rendez);   // release re-arms the mgr
+}
+
+bool cons_test_mgr_rests(void) {
+    const irq_state_t s = spin_lock_irqsave(&g_cons_mgr_rendez.lock);
+    const bool rests = g_cons_mgr_rendez.waiter != NULL && !cons_mgr_pending(NULL);
+    spin_unlock_irqrestore(&g_cons_mgr_rendez.lock, s);
+    return rests;
 }
 #endif
 
@@ -2223,6 +2331,14 @@ u32 cons_test_release_owned_state(void) {
         cons_episode_disarm();
         (void)cons_episode_end();
     }
+    if (__atomic_load_n(&g_cons_test_window, __ATOMIC_ACQUIRE)) {
+        owned |= CONS_TEST_OWNED_WINDOW;
+        cons_test_set_window_hook(NULL);
+    }
+    if (cons_tx_room_wait_ns() != CONS_TX_ROOM_WAIT_NS) {
+        owned |= CONS_TEST_OWNED_ROOM_FAR;
+        cons_test_tx_room_wait_far(0u);
+    }
 
     return owned;
 }
@@ -2345,26 +2461,6 @@ static bool cons_caller_frozen(void) {
     if (!t || !t->proc) return false;
     return !proc_is_console_attached(t->proc);
 }
-
-// The window between a lockless episode check and the locked apply it
-// guards. A test runs a function there -- an episode opening inside the
-// window -- to prove the apply asks again under g_cons.lock. Between two chunks
-// of a write as well, where an episode may cut it. Compiled out of production: no
-// indirect-call slot on a path every renderer drives.
-#ifdef KERNEL_TESTS
-static void (*g_cons_test_window)(void);
-
-void cons_test_set_window_hook(void (*fn)(void)) {
-    __atomic_store_n(&g_cons_test_window, fn, __ATOMIC_RELEASE);
-}
-
-static inline void cons_test_window(void) {
-    void (*fn)(void) = __atomic_load_n(&g_cons_test_window, __ATOMIC_ACQUIRE);
-    if (fn) fn();
-}
-#else
-static inline void cons_test_window(void) {}
-#endif
 
 // A writer waits for the kept log lines as well: nothing it writes overtakes them.
 static bool cons_writer_frozen(void) {
@@ -3149,15 +3245,18 @@ static u64 cons_feed_sum(const u8 *b, u32 n) {
     for (u32 i = 0; i < n; i++) sum = (sum ^ b[i]) * 0x100000001b3ull;
     return sum;
 }
-static u32 cons_feed_again(const u8 *b, long n) {
+static u32 cons_feed_again(const u8 *b, long n, u32 *forgotten) {
     irq_state_t s = spin_lock_irqsave(&g_cons.lock);
     u32 kept = g_cons.feed_kept;
     u64 sum  = g_cons.feed_kept_sum;
+    *forgotten = g_cons.inputs_forgotten;
     spin_unlock_irqrestore(&g_cons.lock, s);
     return kept != 0u && (long)kept <= n && cons_feed_sum(b, kept) == sum ? kept : 0u;
 }
 // The `n` bytes at `b` of a write are left. All that a line mode refused are kept, and
-// else what is left of what was kept.
+// else what is left of what was kept. Nothing, if a SAK fell into the write: what was
+// typed before that is forgotten here too, and a renderer that is refused in an episode
+// drops what it holds.
 static void cons_feed_keep(const u8 *b, u32 n, const struct cons_feed_at *f) {
     if (!f->line) n = f->again > f->at ? f->again - f->at : 0u;
     if (n > CONS_FEED_KEPT) n = CONS_FEED_KEPT;
@@ -3168,6 +3267,7 @@ static void cons_feed_keep(const u8 *b, u32 n, const struct cons_feed_at *f) {
     irq_state_t s = spin_lock_irqsave(&g_cons.lock);
     u32 gone = f->again && g_cons.feed_gone > f->at ? g_cons.feed_gone - f->at : 0u;
     if (!f->line || f->modes != g_cons.line_modes_left || gone > n) gone = n;
+    if (f->forgotten != g_cons.inputs_forgotten) n = gone = 0u;
     g_cons.feed_kept     = n;
     g_cons.feed_gone     = gone;
     g_cons.feed_kept_sum = sum;
@@ -3222,7 +3322,8 @@ long cons_feed_write(const void *buf, long n) {
     if (!buf || n < 0) return -1;
     if (cons_episode_active_load()) return -1;
     const u8 *bytes = (const u8 *)buf;
-    struct cons_feed_at f = { .again = cons_feed_again(bytes, n) };
+    struct cons_feed_at f = { 0 };
+    f.again = cons_feed_again(bytes, n, &f.forgotten);
     long i = 0;
     for (; i < n; i++) {
         if (cons_episode_active_load()) break;

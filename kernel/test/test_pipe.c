@@ -63,6 +63,7 @@
 //     at the second close: no Image entry kept an end.
 
 #include "test.h"
+#include "test_ear.h"
 
 #include <thylacine/9p_client.h>
 #include <thylacine/9p_session.h>
@@ -224,8 +225,8 @@ static long wl_write(void *arg) {
 }
 static void wl_drain(void *arg) {
     (void)arg;
-    const u64 end = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-    while (g_wl_got < WL_LEN && timer_now_ns() < end) {
+    struct test_limit end = test_limit(TEST_YIELD_BUDGET_NS);
+    while (g_wl_got < WL_LEN && test_limit_left(&end)) {
         long n = pipe_read_now(g_wl_rd, wl_buf()->in + g_wl_got, (long)(WL_LEN - g_wl_got));
         if (n > 0) g_wl_got += (u32)n;
         else       sched();
@@ -391,6 +392,22 @@ void test_pipe_cnbframe_atomic_nonblocking(void) {
         "CNBFRAME: a read-closed pipe -> -T_E_PIPE");
 
     spoor_clunk(wr);
+}
+
+// A frame written whole tells who polls the other end.
+void test_pipe_a_frame_tells_the_reader(void) {
+    struct Spoor *rd = NULL, *wr = NULL;
+    TEST_EXPECT_EQ(pipe_create(&rd, &wr), 0, "create");
+    wr->flag |= CNBFRAME;
+    static const u8 frame[7] = { 7, 0, 0, 0, 0, 0, 0 };
+    struct test_ear ear;
+    const short before = rd->dev->poll(rd, POLLIN, test_ear_new(&ear));
+    const long  put    = dev_write(wr, frame, (long)sizeof frame);
+    const bool  told   = test_ear_off(&ear);
+    spoor_clunk(wr);
+    spoor_clunk(rd);
+    TEST_ASSERT((before & POLLIN) == 0 && put == (long)sizeof frame, "a frame into an empty pipe");
+    TEST_ASSERT(told, "the poller hears of it");
 }
 
 // The hangup a dead 9P session gives its tx pipe (ARCH 21.10, "A death hangs

@@ -41,13 +41,6 @@ NUMBERS = [
      'leave room for the pipe that wakes the loop in a poll() that needs no memory: a longer one may be refused'),
     ("a semaphore's queue in bytes", r'queueSize = (\d+);', 'hypha.h', r'#define HYPHA_QUEUE_MIN\s+\((\d+)u \* 1024u\)',
      lambda ours, kernel: ours == kernel * 1024, 'be the smallest that there is, given in KiB'),
-    ('the call mount', r'mountCall = (\d+);', 'syscall.h', r'SYS_MOUNT\s*= (\d+),', *EQUAL),
-    ('the call chroot', r'chrootCall = (\d+);', 'syscall.h', r'SYS_CHROOT\s*= (\d+),', *EQUAL),
-    ('the call unlink', r'unlinkCall = (\d+);', 'syscall.h', r'SYS_UNLINK\s*= (\d+),', *EQUAL),
-    ('the call open', r'openCall = (\d+);', 'syscall.h', r'SYS_OPEN\s*= (\d+),', *EQUAL),
-    ("unlink's flag for a directory", r'anEmptyDirectory = (0x[0-9a-f]+);', 'syscall.h', r'#define SYS_UNLINK_REMOVEDIR\s+(0x[0-9a-f]+u)', *EQUAL),
-    ("open's flag for a file that nobody reads", r'notOpen = (0x[0-9a-f]+);', 'syscall.h', r'#define SYS_WALK_OPEN_OPATH\s+(0x[0-9a-f]+u)', *EQUAL),
-    ("open's flag for a link itself", r'notWhereItLeads = (0x[0-9a-f]+);', 'syscall.h', r'#define SYS_WALK_OPEN_NOFOLLOW\s+(0x[0-9a-f]+u)', *EQUAL),
 ]
 # What these two could be: WebKit gives up at them, so it should have what the kernel gives.
 COULD_BE = {'the files that wait to be sent': lambda kernel: kernel // 2, 'what one run loop waits for': lambda kernel: kernel - 1}
@@ -58,7 +51,7 @@ def only(what, where, pattern, text):
     if len(found) != 1:
         sys.exit('check-webkit-numbers: %s: %d places in %s, not one (%s)' % (what, len(found), where, pattern))
     one, _, shift = found[0].partition(' << ')
-    return int(one.rstrip('u'), 0) << int(shift or 0)
+    return int(one.rstrip('u')) << int(shift or 0)
 
 
 def main():

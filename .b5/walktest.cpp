@@ -6,6 +6,8 @@
 //   restore      the history that the page has is given to it again
 //   anew         the same in a new window, as the next browser begins with it
 //   crash        the page's process ends
+//   tab=ADDRESS  open an independent window in the same pool and select it
+//   hosts        count the pool's worker-only processes
 //   forget       no page is kept any more as it stood
 //   holds        the page's process goes on when the page is left, as it does when its site has a second window
 //   js=SCRIPT    the user does something on the page
@@ -87,6 +89,7 @@ struct Walk {
     std::optional<WebCore::ProcessIdentifier> marked;
     bool asksMarked { false };
     bool asksWorkers { false };
+    bool asksHosts { false };
     // Since the step began.
     std::string happened;
     std::vector<std::string> said;
@@ -172,6 +175,12 @@ void wait()
     }
     if (std::exchange(walk.asksMarked, false))
         happened(walk.marked == page().legacyMainFrameProcess().coreProcessIdentifier() ? "the process of before" : "another process");
+    if (std::exchange(walk.asksHosts, false)) {
+        unsigned count = 0;
+        for (Ref process : page().configuration().processPool().processes())
+            count += process->isForWorkers();
+        happened("worker hosts " + std::to_string(count));
+    }
     if (std::exchange(walk.asksWorkers, false)) {
         unsigned count = 0;
         for (Ref process : page().configuration().processPool().processes()) {
@@ -269,7 +278,16 @@ void takeStep()
         });
     } else if (word == "choose")
         walk.chosen = what;
-    else if (word == "windows") {
+    else if (word == "hosts")
+        walk.asksHosts = true;
+    else if (word == "tab") {
+        if (walk.pages.empty())
+            walk.pages.push_back(walk.page);
+        walk.opened.push_back(WTF::move(walk.view));
+        makeView();
+        walk.pages.push_back(walk.page);
+        open(what);
+    } else if (word == "windows") {
         walk.takesWindows = true;
         walk.pages = { walk.page };
     } else if (word == "window") {
@@ -287,6 +305,8 @@ void takeStep()
         page().websiteDataStore().terminateNetworkProcess(); // the next one knows only what it is told
     else if (word == "worker")
         sendByWorker(what);
+    else if (word == "granted")
+        happened(page().legacyMainFrameProcess().hasGoneTo(URL { String::fromUTF8(what.c_str()) }) ? "granted" : "not granted");
     else {
         printf("WALK %s: no such step\n", step.c_str());
         return WKRunLoopStopMain();

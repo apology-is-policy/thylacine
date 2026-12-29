@@ -96,7 +96,7 @@ static void jit_drop_proc(struct Proc *p) {
     test_proc_free_drained(p);
 }
 
-static u64 jit_walk_l3(paddr_t pgtable_root, u64 vaddr) {
+u64 test_user_leaf(paddr_t pgtable_root, u64 vaddr) {
     u32 idx0 = (u32)((vaddr >> 39) & 0x1ff);
     u32 idx1 = (u32)((vaddr >> 30) & 0x1ff);
     u32 idx2 = (u32)((vaddr >> 21) & 0x1ff);
@@ -229,8 +229,8 @@ void test_jit_dual_alias_pte_wx_clean(void) {
     jit_fault_in(p, reg.writer_va, /*is_write=*/true);
     jit_fault_in(p, reg.exec_va,   /*is_write=*/false);
 
-    u64 pte_w = jit_walk_l3(p->as->pgtable_root, reg.writer_va);
-    u64 pte_x = jit_walk_l3(p->as->pgtable_root, reg.exec_va);
+    u64 pte_w = test_user_leaf(p->as->pgtable_root, reg.writer_va);
+    u64 pte_x = test_user_leaf(p->as->pgtable_root, reg.exec_va);
     TEST_ASSERT(pte_w != 0, "writer L3 PTE installed");
     TEST_ASSERT(pte_x != 0, "exec L3 PTE installed");
 
@@ -273,8 +273,8 @@ void test_jit_dual_alias_pte_wx_clean(void) {
     // other maps the same one.
     jit_fault_in(p, reg.exec_va + ONE_PAGE,   /*is_write=*/false);
     jit_fault_in(p, reg.writer_va + ONE_PAGE, /*is_write=*/true);
-    u64 pte_w2 = jit_walk_l3(p->as->pgtable_root, reg.writer_va + ONE_PAGE);
-    u64 pte_x2 = jit_walk_l3(p->as->pgtable_root, reg.exec_va + ONE_PAGE);
+    u64 pte_w2 = test_user_leaf(p->as->pgtable_root, reg.writer_va + ONE_PAGE);
+    u64 pte_x2 = test_user_leaf(p->as->pgtable_root, reg.exec_va + ONE_PAGE);
     TEST_EXPECT_EQ(pte_w2 & PTE_PA_MASK, pte_x2 & PTE_PA_MASK,
         "page 2: aliases still map one physical page");
     TEST_ASSERT((pte_w2 & BIT_UXN) != 0, "page 2: writer still non-executable");
@@ -353,7 +353,7 @@ void test_jit_max_region_is_a_reservation(void) {
     TEST_EXPECT_EQ(jit_pages(p), fp, "the charge is that footprint");
     TEST_EXPECT_EQ(jit_pool(p), pool0 + fp,
         "and the pool paid for exactly it: two pages and their nodes");
-    TEST_EXPECT_EQ(jit_walk_l3(p->as->pgtable_root, reg.exec_va + last) & PTE_PA_MASK,
+    TEST_EXPECT_EQ(test_user_leaf(p->as->pgtable_root, reg.exec_va + last) & PTE_PA_MASK,
                    page_to_pa(jit_slot(b, (size_t)(last / ONE_PAGE))),
         "the exec alias of the last page maps the committed page");
 
@@ -379,7 +379,7 @@ void test_jit_decommit_refuses_code(void) {
     struct Burrow *b = vma_lookup(p, reg.writer_va)->burrow;
     jit_fault_in(p, reg.writer_va, /*is_write=*/true);
     jit_fault_in(p, reg.exec_va,   /*is_write=*/false);
-    u64 pte_x = jit_walk_l3(p->as->pgtable_root, reg.exec_va);
+    u64 pte_x = test_user_leaf(p->as->pgtable_root, reg.exec_va);
     TEST_ASSERT(pte_x != 0, "the exec alias maps the page");
     u32 charged = jit_pages(p);
 
@@ -388,9 +388,9 @@ void test_jit_decommit_refuses_code(void) {
     TEST_EXPECT_EQ(burrow_decommit(p, reg.exec_va, ONE_PAGE), -(int)T_E_INVAL,
         "and through the exec alias");
     TEST_EXPECT_EQ(burrow_lazy_resident_count(b), 1u, "the page is still committed");
-    TEST_EXPECT_EQ(jit_walk_l3(p->as->pgtable_root, reg.exec_va), pte_x,
+    TEST_EXPECT_EQ(test_user_leaf(p->as->pgtable_root, reg.exec_va), pte_x,
         "the exec leaf is untouched");
-    TEST_ASSERT(jit_walk_l3(p->as->pgtable_root, reg.writer_va) != 0,
+    TEST_ASSERT(test_user_leaf(p->as->pgtable_root, reg.writer_va) != 0,
         "the writer leaf is untouched");
     TEST_EXPECT_EQ(jit_pages(p), charged, "and nothing was refunded");
 
@@ -637,7 +637,7 @@ void test_jit_write_through_writer_visible_at_exec(void) {
     struct Vma *x = vma_lookup(p, reg.exec_va);
     TEST_ASSERT(x != NULL && x->burrow == w->burrow, "exec VMA shares the Burrow");
     jit_fault_in(p, reg.exec_va, /*is_write=*/false);
-    u32 *kva_x = (u32 *)pa_to_kva(jit_walk_l3(p->as->pgtable_root, reg.exec_va) & PTE_PA_MASK);
+    u32 *kva_x = (u32 *)pa_to_kva(test_user_leaf(p->as->pgtable_root, reg.exec_va) & PTE_PA_MASK);
     TEST_EXPECT_EQ(kva_x[0], 0xd65f03c0u,
         "bytes written through the writer alias are visible under the exec alias");
 
@@ -750,7 +750,7 @@ void test_jit_fetch_admission(void) {
     TEST_EXPECT_EQ(jit_pages(p), burrow_lazy_footprint(b), "and charged once");
     TEST_EXPECT_EQ(__atomic_load_n(&g_icache_sync_calls_for_test, __ATOMIC_RELAXED), c0 + 1,
         "and invalidated before the leaf");
-    u64 pte_x = jit_walk_l3(p->as->pgtable_root, reg.exec_va);
+    u64 pte_x = test_user_leaf(p->as->pgtable_root, reg.exec_va);
     TEST_ASSERT(pte_x != 0 && (pte_x & BIT_UXN) == 0, "the fetch installed an executable leaf");
     TEST_EXPECT_EQ(pte_x & PTE_PA_MASK, page_to_pa(jit_slot(b, 0)),
         "over the committed page");
@@ -759,7 +759,7 @@ void test_jit_fetch_admission(void) {
     // committed now, and the fetch is still refused.
     TEST_EXPECT_EQ(jit_fetch(p, reg.writer_va), FAULT_UNHANDLED_USER,
         "a fetch through the writer alias of a committed page is refused");
-    TEST_EXPECT_EQ(jit_walk_l3(p->as->pgtable_root, reg.writer_va), 0ull,
+    TEST_EXPECT_EQ(test_user_leaf(p->as->pgtable_root, reg.writer_va), 0ull,
         "and installs no writer leaf");
 
     TEST_EXPECT_EQ(sys_jit_destroy_for_proc(p, reg.writer_va), 0, "cleanup");
@@ -813,13 +813,17 @@ static enum fault_result jit_data(struct Proc *p, u64 vaddr, bool is_write) {
 
 // bti c; movz x0, #42; ret -- and a pattern after it, to a length that ends
 // inside the second page.
-static u8 g_sealed_src[4096 + 100];
+#define SEALED_SRC_SIZE (4096u + 100u)
+static u8 *sealed_src(void) {
+    static void *slot;
+    return test_fixture(&slot, SEALED_SRC_SIZE);
+}
 
 static void sealed_src_fill(void) {
     static const u32 code[3] = { 0xd503245fu, 0xd2800540u, 0xd65f03c0u };
-    for (u32 i = 0; i < sizeof g_sealed_src; i++) g_sealed_src[i] = (u8)(i * 7u + 3u);
+    for (u32 i = 0; i < SEALED_SRC_SIZE; i++) sealed_src()[i] = (u8)(i * 7u + 3u);
     for (u32 i = 0; i < 3; i++)
-        for (u32 k = 0; k < 4; k++) g_sealed_src[i * 4u + k] = (u8)(code[i] >> (8u * k));
+        for (u32 k = 0; k < 4; k++) sealed_src()[i * 4u + k] = (u8)(code[i] >> (8u * k));
 }
 
 void test_jit_sealed_region(void) {
@@ -829,7 +833,7 @@ void test_jit_sealed_region(void) {
     u64 s0 = __atomic_load_n(&g_icache_sync_calls_for_test, __ATOMIC_RELAXED);
 
     u64 xva = 0;
-    TEST_EXPECT_EQ(sys_jit_create_sealed_region(p, g_sealed_src, 0, sizeof g_sealed_src, &xva),
+    TEST_EXPECT_EQ(sys_jit_create_sealed_region(p, sealed_src(), 0, SEALED_SRC_SIZE, &xva),
         0, "a sealed create with CAP_JIT succeeds");
     TEST_ASSERT(xva != 0 && (xva & (ONE_PAGE - 1)) == 0, "it returns a page-aligned VA");
     TEST_ASSERT(xva >= EXEC_USER_BURROW_BASE && xva + 2 * ONE_PAGE <= EXEC_USER_BURROW_TOP,
@@ -851,8 +855,8 @@ void test_jit_sealed_region(void) {
     const u8 *k0 = (const u8 *)pa_to_kva(page_to_pa(jit_slot(b, 0)));
     const u8 *k1 = (const u8 *)pa_to_kva(page_to_pa(jit_slot(b, 1)));
     bool same = true, zero = true;
-    for (u32 i = 0; i < ONE_PAGE; i++) if (k0[i] != g_sealed_src[i]) same = false;
-    for (u32 i = 0; i < 100; i++) if (k1[i] != g_sealed_src[ONE_PAGE + i]) same = false;
+    for (u32 i = 0; i < ONE_PAGE; i++) if (k0[i] != sealed_src()[i]) same = false;
+    for (u32 i = 0; i < 100; i++) if (k1[i] != sealed_src()[ONE_PAGE + i]) same = false;
     for (u32 i = 100; i < ONE_PAGE; i++) if (k1[i] != 0) zero = false;
     TEST_ASSERT(same, "the pages hold the source bytes");
     TEST_ASSERT(zero, "the tail past the length is zero (UDF #0)");
@@ -861,7 +865,7 @@ void test_jit_sealed_region(void) {
     TEST_EXPECT_EQ(jit_fetch(p, xva), FAULT_HANDLED, "a fetch is admitted");
     TEST_EXPECT_EQ(__atomic_load_n(&g_icache_sync_calls_for_test, __ATOMIC_RELAXED) - s0, 2ull,
         "and needs no sync: the page was published before it was mapped");
-    u64 pte = jit_walk_l3(p->as->pgtable_root, xva);
+    u64 pte = test_user_leaf(p->as->pgtable_root, xva);
     TEST_EXPECT_EQ(pte & BIT_AP_FIELD, BIT_AP_RO_EL1, "the leaf is AP=10: no EL0 load or store");
     TEST_ASSERT((pte & BIT_UXN) == 0, "UXN clear: EL0 may fetch");
     TEST_ASSERT((pte & BIT_PXN) != 0, "PXN set: EL1 never fetches it");
@@ -870,12 +874,17 @@ void test_jit_sealed_region(void) {
     TEST_ASSERT(!mmu_user_pte_admits(p->as, xva, false, false), "and not a load");
     TEST_ASSERT(!mmu_user_pte_admits(p->as, xva, true, false), "nor a store");
 
+    TEST_ASSERT(mmu_user_pte_admits(p->as, xva + ONE_PAGE, false, true), "the other page's leaf came with it");
+
     // ... and may neither load nor store it, through a leaf or without one.
+    spin_lock(&p->as->lock);
+    (void)mmu_uninstall_user_range(p->as, xva + ONE_PAGE, xva + 2 * ONE_PAGE);
+    spin_unlock(&p->as->lock);
     TEST_EXPECT_EQ(jit_data(p, xva, false), FAULT_UNHANDLED_USER, "a load is refused");
     TEST_EXPECT_EQ(jit_data(p, xva, true), FAULT_UNHANDLED_USER, "a store is refused");
     TEST_EXPECT_EQ(jit_data(p, xva + ONE_PAGE, false), FAULT_UNHANDLED_USER,
         "a load of the page with no leaf is refused");
-    TEST_EXPECT_EQ(jit_walk_l3(p->as->pgtable_root, xva + ONE_PAGE), 0ull,
+    TEST_EXPECT_EQ(test_user_leaf(p->as->pgtable_root, xva + ONE_PAGE), 0ull,
         "and maps nothing");
 
     // The debugger's reader refuses it too (I-39 reads through a leaf).
@@ -902,7 +911,7 @@ void test_jit_exec_alias_stays_readable(void) {
         "create succeeds");
     jit_fault_in(p, reg.writer_va, /*is_write=*/true);
     jit_fault_in(p, reg.exec_va,   /*is_write=*/false);
-    TEST_EXPECT_EQ(jit_walk_l3(p->as->pgtable_root, reg.exec_va) & BIT_AP_FIELD, BIT_AP_RO_ANY,
+    TEST_EXPECT_EQ(test_user_leaf(p->as->pgtable_root, reg.exec_va) & BIT_AP_FIELD, BIT_AP_RO_ANY,
         "the exec alias of a pair is AP=11: EL0 reads it");
     TEST_ASSERT(mmu_user_pte_admits(p->as, reg.exec_va, false, false), "admits() takes a load");
     u8 got[4] = { 0, 0, 0, 0 };
@@ -918,9 +927,9 @@ void test_jit_sealed_rejects(void) {
 
     struct Proc *q = jit_make_proc(/*with_cap=*/false);
     TEST_ASSERT(q != NULL, "proc_alloc failed");
-    TEST_EXPECT_EQ(sys_jit_create_sealed_region(q, g_sealed_src, 0, 12, &xva), -T_E_ACCES,
+    TEST_EXPECT_EQ(sys_jit_create_sealed_region(q, sealed_src(), 0, 12, &xva), -T_E_ACCES,
         "no CAP_JIT: refused");
-    TEST_EXPECT_EQ(sys_jit_create_sealed_region(q, g_sealed_src, 0, 0, &xva), -T_E_ACCES,
+    TEST_EXPECT_EQ(sys_jit_create_sealed_region(q, sealed_src(), 0, 0, &xva), -T_E_ACCES,
         "the cap is judged before the length");
     TEST_ASSERT(q->as->vmas == NULL, "a refused create maps nothing");
     TEST_EXPECT_EQ(jit_pages(q), 0u, "and charges nothing");
@@ -928,13 +937,13 @@ void test_jit_sealed_rejects(void) {
 
     struct Proc *p = jit_make_proc(/*with_cap=*/true);
     TEST_ASSERT(p != NULL, "proc_alloc failed");
-    TEST_EXPECT_EQ(sys_jit_create_sealed_region(p, g_sealed_src, 0, 0, &xva), -T_E_INVAL,
+    TEST_EXPECT_EQ(sys_jit_create_sealed_region(p, sealed_src(), 0, 0, &xva), -T_E_INVAL,
         "length 0");
-    TEST_EXPECT_EQ(sys_jit_create_sealed_region(p, g_sealed_src, 0, (u64)JIT_SEALED_MAX + 1u,
+    TEST_EXPECT_EQ(sys_jit_create_sealed_region(p, sealed_src(), 0, (u64)JIT_SEALED_MAX + 1u,
                                                 &xva), -T_E_INVAL, "length over JIT_SEALED_MAX");
     TEST_EXPECT_EQ(sys_jit_create_sealed_region(p, NULL, 0, 12, &xva), -T_E_INVAL,
         "no source");
-    TEST_EXPECT_EQ(sys_jit_create_sealed_region(p, g_sealed_src, EXEC_USER_BURROW_BASE, 12,
+    TEST_EXPECT_EQ(sys_jit_create_sealed_region(p, sealed_src(), EXEC_USER_BURROW_BASE, 12,
                                                 &xva), -T_E_INVAL, "two sources");
     TEST_ASSERT(p->as->vmas == NULL, "the refusals map nothing");
     TEST_EXPECT_EQ(jit_pages(p), 0u, "and charge nothing");
@@ -959,7 +968,7 @@ void test_jit_placement_not_first_fit(void) {
                 reg.exec_va >= EXEC_USER_BURROW_BASE && reg.exec_va + JIT_LEN <= EXEC_USER_BURROW_TOP,
         "both inside the burrow window");
     u64 xva = 0;
-    TEST_EXPECT_EQ(sys_jit_create_sealed_region(p, g_sealed_src, 0, 12, &xva), 0, "sealed create");
+    TEST_EXPECT_EQ(sys_jit_create_sealed_region(p, sealed_src(), 0, 12, &xva), 0, "sealed create");
     TEST_ASSERT(xva != EXEC_USER_BURROW_BASE, "the sealed alias is not at the window's base either");
     TEST_EXPECT_EQ(sys_jit_destroy_for_proc(p, xva), 0, "cleanup (sealed)");
     TEST_EXPECT_EQ(sys_jit_destroy_for_proc(p, reg.writer_va), 0, "cleanup (pair)");
@@ -1018,9 +1027,10 @@ void test_jit_sealed_fill_failure_refunds(void) {
     if (premise) {
         c0    = __atomic_load_n(&p->as->page_count, __ATOMIC_ACQUIRE);
         pool0 = jit_pool(p);
+        const u32 mem0 = jit_pages(p);
         rc1 = sys_jit_create_sealed_region(p, src, 0, len, &xva);
         struct Vma *v = rc1 == 0 ? vma_lookup(p, xva) : NULL;
-        fp = __atomic_load_n(&p->as->page_count, __ATOMIC_ACQUIRE) - c0;
+        fp = jit_pages(p) - mem0;
         footprint = v ? burrow_lazy_footprint(v->burrow) : 0;
         rcd = rc1 == 0 ? sys_jit_destroy_for_proc(p, xva) : -1;
         after_destroy = __atomic_load_n(&p->as->page_count, __ATOMIC_ACQUIRE);
@@ -1156,9 +1166,9 @@ static struct ss_hold ss_measure_hold(unsigned cpu0) {
     for (u32 k = 1; k <= 10 && !h.ok; k++) {
         u64 req_t = gic_barrier_requests(cpu0);
         __atomic_store_n(&g_ss_hold_req, k, __ATOMIC_RELEASE);
-        u64 start = timer_now_ns();
+        struct test_limit start = test_limit(TEST_YIELD_BUDGET_NS);
         while (__atomic_load_n(&g_ss_hold_ack, __ATOMIC_ACQUIRE) != k)
-            if (timer_now_ns() - start > 2000000000ull) return h;
+            if (!test_limit_left(&start)) return h;
         u64 until = __atomic_load_n(&g_ss_hold_until, __ATOMIC_RELAXED);
         // Begun too late, the call could return after the deadline without
         // waiting; let the hold lapse and take another.
@@ -1202,13 +1212,13 @@ void test_jit_space_sync_targets(void) {
     }
 
     bool up = forked == np;
-    u64 start = timer_now_ns();
+    struct test_limit start = test_limit(TEST_YIELD_BUDGET_NS);
     while (up) {
         bool all = true;
         for (unsigned i = 0; i < np; i++)
             if (!__atomic_load_n(&g_ss_cpu[i], __ATOMIC_ACQUIRE)) all = false;
         if (all) break;
-        if (timer_now_ns() - start > 2000000000ull) { up = false; break; }
+        if (!test_limit_left(&start)) { up = false; break; }
         (void)sched_yield_hint();
     }
 
@@ -1237,9 +1247,9 @@ void test_jit_space_sync_targets(void) {
     for (unsigned i = 0; i < forked; i++) {
         int status = -1;
         int r = 0;
-        u64 t0 = timer_now_ns();
+        struct test_limit t0 = test_limit(TEST_YIELD_BUDGET_NS);
         while ((r = wait_pid_for(pid[i], WAIT_WNOHANG, &status)) == 0 &&
-               timer_now_ns() - t0 < 2000000000ull)
+               test_limit_left(&t0))
             (void)sched_yield_hint();
         if (r == pid[i] && status == 0) reaped++;
     }

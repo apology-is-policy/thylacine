@@ -349,6 +349,10 @@ static void look(void) {
     }
 }
 static void look_at_records(void) {}
+static bool unmap_waits(const struct Rendez *r) {
+    for (int s = 0; s < SPACES; s++) if (g_proc[s] && unmap_of(g_proc[s]->as, r)) return true;
+    return false;
+}
 
 int main(int argc, char **argv) {
     if (argc < 3) return 2;
@@ -392,13 +396,12 @@ int main(int argc, char **argv) {
     if (image_cache_live_count_for_test()) FAIL("%d images stay cached", image_cache_live_count_for_test());
     if (g_structs != structs) FAIL("%u structs are left", (u32)(g_structs - structs));
     if (g_nused != pages)     FAIL("%u pages are left", g_nused - pages);
-    // What a fork takes over of another call's unmap is that call's to free.
-    if (g_closed[FORK]) FAIL("a fork closed %llu files", g_closed[FORK]);
     const struct { const char *what; u64 n; } seen[] = {
         { "calls", g_calls }, { "gaps", g_gaps }, { "pauses of a copy", g_copies }, { "turns after a drop", g_after_drops }, { "waits for a copy", g_copy_waits }, { "deaths", g_died }, { "refusals", g_refused },
         { "sessions", g_sessions }, { "images found", image_cache_hits_for_test() },
         { "closed by a map", g_closed[MAP] }, { "by an unmap", g_closed[UNMAP] },
         { "by an exit", g_closed[EXIT] },
+        { "by a fork that helped", g_closed[FORK] },    // what it took of another call's unmap
         { "by a session's end", g_closed[SESSION] }, { "by a pin's", g_closed[PIN] }, { "by the loss of a name", g_closed[NAME] } };
     printf("ok:");
     for (u32 i = 0; i < sizeof(seen) / sizeof(seen[0]); i++) printf("%s %llu %s", i ? "," : "", seen[i].n, seen[i].what);

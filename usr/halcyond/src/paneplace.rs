@@ -30,7 +30,7 @@
 // the clipboard broker. The UI exchanges bounded route/budget metadata and
 // moved image results; it never lends a Surface or protocol state to the owner.
 // The DoS floor: MAX_CONNS bounds concurrent transfers; the per-image cap
-// (`max_pixels`, the heap residual DIVIDED by MAX_CONNS -- set each loop by the
+// (`limits.new`, the heap residual DIVIDED by MAX_CONNS -- set each loop by the
 // compositor) bounds a single transfer AND, times MAX_CONNS, the aggregate
 // in-flight; the per-pane stored quota (live placements + total raster bytes)
 // is the tile's bounded ID-keyed raster cache. Text and rasters each get half
@@ -49,7 +49,7 @@ use halcyond::application::{Application, Context as AppContext, WriteResult};
 use halcyond::controllers::Peer;
 use halcyond::servicepool::{Pool, Connection, CONNECTION_SLOTS};
 use libhalcyon::interaction_wire::Failure;
-use halcyond::inlineaccum::{AccumStep, PlaceAccum};
+use halcyond::inlineaccum::{AccumStep, ImageLimits, PlaceAccum};
 use halcyond::paneroute::{self, Node, Quiet, Route, Routes};
 use libthyla_rs::ninep as p9;
 use libthyla_rs::{
@@ -73,14 +73,15 @@ const S_IFDIR: u32 = 0o040000;
 const S_IFREG: u32 = 0o100000;
 
 /// The per-image pixel cap CEILING -- deliberately BELOW `inlinewire::MAX_PIXELS`
-/// (16 Mpx). The effective cap is DYNAMIC (`max_pixels`, set each loop by the
+/// (16 Mpx). The effective cap is DYNAMIC (`limits.new`, set each loop by the
 /// compositor from the heap residual divided by MAX_CONNS): it never exceeds
-/// this ceiling and never drops below `PLACE_MIN_PIXELS`. Mirrors the console
+/// this ceiling, and is `PLACE_MIN_PIXELS` or more, or 0 while there is no memory
+/// for an image (`ImageLimits::of`). Mirrors the console
 /// spike's ceiling; a source raster over the effective cap is refused (view
 /// falls back to a report), and a bigger image is `gallery`'s (uncapped) job.
 pub const PLACE_MAX_PIXELS_HARD: u64 = 1024 * 1024;
-/// The per-image FLOOR -- the effective cap never drops below this even under
-/// heap pressure, so a small image (a 256x256 icon) always displays.
+/// The per-image FLOOR -- the working budget's share never drops below this, so a
+/// small image (a 256x256 icon) displays whenever the memory account has room for it.
 pub const PLACE_MIN_PIXELS: u64 = 64 * 1024;
 
 fn qid_of(node: Node) -> p9::Qid {
@@ -151,7 +152,7 @@ enum Disp {
 /// residual ceiling. Bundled so it threads as one argument.
 #[derive(Copy, Clone)]
 struct Budget {
-    max_pixels: u64,
+    limits: ImageLimits,
     others_reserved: usize,
     residual_bytes: u64,
     completion_slots: usize,
@@ -271,7 +272,7 @@ impl Handler for Reply<'_> {
             (
                 m.routes,
                 Budget {
-                    max_pixels: m.max_pixels,
+                    limits: m.limits,
                     others_reserved: self.other_accums
                         + m.completed
                             .iter()
@@ -481,7 +482,7 @@ impl Protocol {
             p9::P9_TATTACH => self.h_attach(tmsg, tag),
             p9::P9_TWALK => self.h_walk(tmsg, tag, routes, diag),
             p9::P9_TLOPEN => self.h_lopen(tmsg, tag, routes),
-            p9::P9_TREAD => self.h_read(tmsg, tag, budget.max_pixels, routes),
+            p9::P9_TREAD => self.h_read(tmsg, tag, budget.limits.new, routes),
             p9::P9_TWRITE => self.h_write(tmsg, tag, out, routes, budget, diag),
             p9::P9_TGETATTR => self.h_getattr(tmsg, tag, routes),
             p9::P9_TCLUNK => self.h_clunk(tmsg, tag),
@@ -816,7 +817,7 @@ impl Protocol {
         // a reused fid. Keeping an accumulator object cannot bypass admission
         // for the next image after an earlier completion moved into the queue.
         let current_peak = (self.reserved() as u64).saturating_mul(2);
-        let next_peak = budget.max_pixels.saturating_mul(8).max(current_peak);
+        let next_peak = budget.limits.new.saturating_mul(8).max(current_peak);
         if (budget.others_reserved as u64).saturating_add(next_peak) > budget.residual_bytes {
             self.accum = None;
             return self.err(tag, p9::E_NOMEM);
@@ -825,12 +826,7 @@ impl Protocol {
         // while one is in flight is refused (bounds the held partials).
         match &mut self.accum {
             Some((afid, _)) if *afid != a.fid => return self.err(tag, p9::E_BUSY),
-            Some((_, acc)) => {
-                // A continuation, or a next image on a reused fid: refresh the
-                // cap so the NEXT header parse uses the current display-scaled
-                // cap, not the one captured when this accum was created (F2).
-                acc.set_max_pixels(budget.max_pixels);
-            }
+            Some(_) => {}
             None => {
                 // A new transfer: admit it only if the buffers OTHER connections
                 // already reserved, plus this transfer's worst-case peak, fit
@@ -839,15 +835,18 @@ impl Protocol {
                 // (larger) cap, so two transfers cannot combine to over-commit
                 // the compositor heap. Fail clean (the client falls back to a
                 // report), never OOM.
-                let new_peak = budget.max_pixels.saturating_mul(8);
+                let new_peak = budget.limits.new.saturating_mul(8);
                 if (budget.others_reserved as u64).saturating_add(new_peak) > budget.residual_bytes
                 {
                     return self.err(tag, p9::E_NOMEM);
                 }
-                self.accum = Some((a.fid, PlaceAccum::new(budget.max_pixels)));
+                self.accum = Some((a.fid, PlaceAccum::new(budget.limits.new)));
             }
         }
         let acc = &mut self.accum.as_mut().unwrap().1;
+        // The limits of now for a continuation too, or a next image on a reused fid: its header
+        // is held to them, not to those of when this accum was created (F2).
+        acc.set_limits(budget.limits);
         match acc.write(a.offset, a.data) {
             AccumStep::More => p9::build_rwrite(&mut self.out_buf, tag, a.count),
             AccumStep::Done { id, w, h, argb } => {
@@ -857,11 +856,9 @@ impl Protocol {
                 // misrouted. The accumulator stays bound to the fid for a
                 // subsequent image on the same connection (inlineaccum's
                 // multi-image path), freed on clunk/teardown.
-                // A split can reduce the live quota after the first header.
-                // Reject before the success reply if this completed raster no
-                // longer fits; an id-less legacy upload cannot be ordered in a
-                // session transcript at all (the console path still accepts it).
-                if id == 0 || u64::from(w) * u64::from(h) > budget.max_pixels {
+                // An id-less legacy upload cannot be ordered in a session
+                // transcript at all (the console path still accepts it).
+                if id == 0 {
                     return self.err(tag, p9::E_INVAL);
                 }
                 if let Some(route) = f.route.filter(|r| r.token == token && routes.current(*r)) {
@@ -886,6 +883,10 @@ impl Protocol {
                 // partial and refuse. The client's transfer is spent.
                 self.accum = None;
                 self.err(tag, p9::E_INVAL)
+            }
+            AccumStep::NoMemory => {
+                self.accum = None;
+                self.err(tag, p9::E_NOMEM)
             }
         }
     }
@@ -975,7 +976,7 @@ struct Mailbox {
     #[cfg(feature="test-mode")]
     bound_count: u64,
     revision: u64,
-    max_pixels: u64,
+    limits: ImageLimits,
     residual: u64,
     completed: [Option<PaneCompletedImage>; MAX_CONNS],
     failed: bool,
@@ -1041,7 +1042,7 @@ impl PanePlaceServer {
                 #[cfg(feature="test-mode")]
                 bound_count: 0,
                 revision: 0,
-                max_pixels: PLACE_MAX_PIXELS_HARD,
+                limits: ImageLimits { new: PLACE_MAX_PIXELS_HARD, kept: PLACE_MAX_PIXELS_HARD },
                 residual: PLACE_MAX_PIXELS_HARD * 8 * MAX_CONNS as u64,
                 completed: core::array::from_fn(|_| None),
                 failed: false,
@@ -1172,15 +1173,15 @@ impl PanePlaceServer {
         }
         self.owner.wake().is_ok()
     }
-    pub fn set_budget(&mut self, per_image: u64, residual: u64) {
+    /// The pixels an image may have, and the `residual` bytes for all that are under way.
+    pub fn set_budget(&mut self, limits: ImageLimits, residual: u64) {
         let Ok(shared) = self.owner.state() else {
             return;
         };
         let mut m = shared.mail.lock();
-        let max = per_image.clamp(PLACE_MIN_PIXELS, PLACE_MAX_PIXELS_HARD);
-        let residual = residual.max(max * 8);
-        let changed = m.max_pixels != max || m.residual != residual;
-        m.max_pixels = max;
+        let residual = residual.max(limits.new * 8);
+        let changed = m.limits != limits || m.residual != residual;
+        m.limits = limits;
         m.residual = residual;
         drop(m);
         if changed {

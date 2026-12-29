@@ -3264,6 +3264,31 @@ then is out of memory. Only a debt that will be paid is worth waiting for: a fre
 device refused for good was given up, its entry stays, and it counts as held; so does one that
 a poisoned chain can reach, for as long as the poison (`Gpu::frees_coming`, `frees_that_come`).
 
+**The window has a share for each program too** (2026-12-28, S29-702). A ring, or device
+memory that the CPU may map, takes a place in the device's host-visible window,
+and the place is taken for as long as a program maps it, though its context is
+gone. The charge above ends with the context. So lictor also charges the program: at most
+192 MiB, as one context, and of a window under 256 MiB three quarters (`limits::window_share`), in all its contexts and whatever it
+still maps of earlier ones, under this compositor or one before it (`Objects::window_room`).
+`CtxCreateVenus` names the payer, the peer process of the connection as for the textures
+below. The answers are the same: `E_AGAIN` while something that the program gave back is on
+its way out, which the client asks again for by the clock, for 35 seconds at most, and else out
+of memory. What the program itself still maps is not on its way out, since nobody else can let
+go of it. A context of the program's that waits for its last job is, and the compositor says so,
+because Lictor hears of it only then.
+
+**And a window far larger than a share** (2026-12-28, S29-711). A share of bytes says nothing of where they lie: a program that
+leaves small places all over a window of 256 MiB leaves the others no long run. But the window is addresses only. QEMU has no
+memory behind `hostmem=`, and the kernel places a large one above 4 GiB (Warp-2a). With 192 MiB one program spoils
+1056 MiB in four contexts, in the worst order of requests found (880 in one). Four programs with a context each, as many as the
+compositor serves, spoil 3720 MiB together and leave 375 in one run, near two shares. So the Vulkan runs have a window of 4 GiB
+(`tools/warp/`; ring-xproc keeps 256 MiB, for its legs need the contention). The size is all of the cure. A rule for the next place
+in a small window bound the victims and not the one who scatters, and a part of the large window for each program, which
+stood here for a day, held no more than the size alone and could refuse a program that was by itself. In a window of 256 MiB, which any
+QEMU command line can still ask for, S29-711 is as it was. A place that is refused is worth waiting for only if the program gave
+one back itself that would do (`Window::worth_waiting`, S29-742). One whose share is full only by what it gave back is told to
+ask again if the window has a place then, whether or not the place of what it gave back is free already (`would_fit`, S29-779).
+
 **A program's textures have a share of the host's memory** (operator vote M117,
 2026-12-22). A client declares the guest backing of a virgl resource, and Mesa declares
 one page for a texture that it never reads back, so the 64 MiB guest cap says nothing of
@@ -3548,6 +3573,12 @@ Realization: a new kernel-minted kind alongside `weave`, admitted by the same
 by the same reaper. **ABI addition — user signoff required** (the G-2 precedent:
 the weave subtype was signed off before it was built).
 
+The weave's argument is about a mapping that a client has. A page that only the
+compositor maps needs none, whatever the device writes to it, so the compositor's
+own screens and probes are weaves (2026-12-28, S29-706). The kernel treats the two
+kinds alike but for one thing: a GPU buffer is made for a client, and without a
+voucher the pool is asked for it as for a program's memory.
+
 ### 6.2 Host-visible memory mapping (Venus only)
 
 Venus's `HOST_VISIBLE` memory is a subrange of a **PCI BAR** mapped into the
@@ -3618,7 +3649,8 @@ signed off:
   `SYS_WEFT_SHARE` with an MMIO mode (a second meaning on a stable ABI, ages
   badly). **I-45**: the map reaches only the BAR subrange the server names from
   its own claim, and the client's cacheable RW mapping conveys zero hardware
-  authority (§2.1). **I-32**: the client's `shared_map_pages` axis.
+  authority (§2.1). **I-32**: the client's `shared_map_pages` axis bounds one address
+  space, and the program's share of the window (4.5.15) all that it takes.
 
 - **Cache attribute: honor NORMAL_NC / write-combining in V-2** (the user chose
   full host-attribute honoring over the minimal WB-only start). **Correction,
@@ -3682,16 +3714,15 @@ thread that answers the secure key.
 **One object may be as large as a context's whole budget.** Lictor refuses a
 larger one (`limits::CTX_HOSTMEM_MAX`, 192 MiB, which is the compositor's
 per-context budget too), and the window's allocator bounds what is mapped at
-once. It joins a freed extent to its neighbours (`extents.rs`), so a window that
+once. It joins a freed extent to its neighbours (`window.rs`), so a window that
 holds nothing is one piece again, whatever sizes it held. What one program may map
-is bounded lower, by the shared-in pages a Proc may hold
-(`PROC_SHARED_MAP_MAX_PAGES`, 128 MiB). The broker's first bound for a ring, 1 MiB, also met device memory, which
+is bounded by its page budget, each mapping counted whole. The broker's first bound for a ring, 1 MiB, also met device memory, which
 is minted the same way, and refused every allocation above it.
 
 **The host requirement chain, MEASURED on thyla-pi 2026-08-18 (Warp-6 V-0), not
 derived.** QEMU 10.0.11 refuses `venus=on` and `venus=on,blob=on` alike, and
 **names the requirement itself**: `venus requires enabled blob and hostmem
-options`. Only `venus=on,blob=on,hostmem=256M` realises. So hostmem is not a
+options`. Only `venus=on,blob=on,hostmem=256M` realises (or a larger one: 4G, measured 2026-12-28, 4.5.15). So hostmem is not a
 late refinement of the Venus chunk — **the device will not come up without it**,
 which fixes V-2's position in the ladder rather than leaving it to judgement.
 `max_hostmem` defaults to 256 MiB.

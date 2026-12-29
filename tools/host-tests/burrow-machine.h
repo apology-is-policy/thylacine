@@ -3,7 +3,9 @@
 // nothing that sleeps. For burrow-ranges.c, burrow-files.c and user-tables.c, which add what
 // a file is to them, and look_at_records(), called wherever the CPU is offered with no lock
 // held. REAL_TABLES: the page tables are the kernel's own; table_page_freed() and hold_ends() are told.
-// WINDOWS: the file has device buffers of its own.
+// WINDOWS: the file has device buffers of its own. COMMITS: it has the fault arm for a commit, and
+// what that asks of the tables; without it no test here commits. BLOCKS: block_gone() is told of
+// each struct before it is freed.
 #pragma once
 
 #include <thylacine/types.h>
@@ -51,7 +53,7 @@ static u32 rnd(u32 n) {
 
 // ---- What a hold of the lock did ------------------------------------------------------
 
-enum { LEAVES, FREED, STRUCTS, PASSED, COSTS };
+enum { LEAVES, FREED, STRUCTS, PASSED, PUT, COSTS };
 static int  g_locks;
 static bool g_no_struct;                // refused in this hold
 static bool g_wait_owed;                // leaves were cleared, and nobody has waited for the CPUs yet
@@ -138,12 +140,18 @@ static int waits_for_a_copy(const char *what) {
     return SLEEP_INTR;
 }
 u64 timer_now_ns(void) { return g_now; }
+#ifdef COMMITS
+static bool held_beneath(void);         // by a call that this one runs inside, which goes on only after it
+#else
+static bool held_beneath(void) { return false; }
+#endif
 int tsleep(struct Rendez *r, int (*cond)(void *), void *arg, u64 until) {
     (void)r;
     if (cond(arg)) FAIL("a fork is called, and nobody has ended a copy");
     if (!until) return waits_for_a_copy("for its turn") == SLEEP_INTR ? TSLEEP_INTR : TSLEEP_AWOKEN;
     if (g_locks) FAIL("a sleep under a lock");
     if (until <= g_now) FAIL("a sleep that is over before it begins");
+    if (held_beneath()) return waits_for_a_copy("for a call that holds copies off") == SLEEP_INTR ? TSLEEP_INTR : TSLEEP_AWOKEN;
     g_now = until;
     if (!g_held) {
         g_rests++;
@@ -154,12 +162,33 @@ int tsleep(struct Rendez *r, int (*cond)(void *), void *arg, u64 until) {
     }
     return TSLEEP_TIMEDOUT;
 }
-int  wakeup(struct Rendez *r) { (void)r; FAIL("a fork waits for a turn that another gives back"); return 0; }
+// What a helper's end wakes is an unmap, and nobody else.
+static bool unmap_waits(const struct Rendez *r);
+__attribute__((unused)) static bool unmap_of(const struct AddrSpace *as, const struct Rendez *r) {
+    const struct vma_gone *g = as->leaving;
+    while (g && &g->unhelped != r) g = g->next;
+    return g != NULL;
+}
+int  wakeup(struct Rendez *r) {
+    if (!unmap_waits(r)) FAIL("a fork waits for a turn that another gives back");
+    return 0;
+}
 int  poll_block_brief_locked(struct poll_waiter_list *l, spin_lock_t *lock) { (void)l; spin_unlock(lock); return waits_for_a_copy("for its end"); }
 void poll_waiter_list_init(struct poll_waiter_list *l) { (void)l; }
 void poll_waiter_list_wake(struct poll_waiter_list *l) { (void)l; }
 int  proc_stop_sleeper_park(struct Thread *t) { (void)t; FAIL("nobody is stopped here"); return SLEEP_INTR; }
 bool sched_yield_hint(void) { FAIL("nobody waits awake here"); return false; }
+
+// One thread: a call that waits for one below it on this stack would wait for ever. So it is
+// told what a thread that is to die is told, and counted.
+static u64 g_let_go;
+int sleep_brief(struct Rendez *r, int (*cond)(void *), void *arg) {
+    (void)r;
+    if (g_locks) FAIL("a sleep under a lock");
+    if (cond(arg)) return SLEEP_OK;
+    g_let_go++;
+    return SLEEP_INTR;
+}
 
 struct sched_body sched_body_begin(void) { return (struct sched_body){ 0 }; }
 void sched_body_end(struct sched_body was) { (void)was; }
@@ -224,6 +253,38 @@ void free_pages(struct page *p, unsigned order) {
     if (g_data[at]) cost(FREED);
     g_data[at] = false;
 }
+// What a commit pays for ahead: `n` pages in one step, and then each as it is fetched.
+static u64 g_paid;                      // paid for, and not fetched yet
+static u64 g_payments, g_fetched;
+static u64 g_short, g_heard;             // pages the machine did not have, and who heard of it
+u64 phys_total_pages(void)    { return PAGES; }
+u64 phys_free_pages(void)     { return PAGES - g_nused; }
+u32 capacity_pool_pages(void) { return PAGES; }
+int user_pages_pay(struct MemoryAccount *a, u32 n, bool exempt) {
+    (void)a; (void)exempt;
+    if (g_locks) FAIL("a payment under a lock");
+    if (g_fail_pages && rnd(g_fail_pages / 20u) == 0) return -(int)T_E_NOMEM;
+    g_payments++;
+    g_paid += n;
+    return 0;
+}
+void user_pages_unpay(struct MemoryAccount *a, u32 n) {
+    (void)a;
+    if (g_paid < n) FAIL("%u pages go back, and %llu are paid for", n, g_paid);
+    g_paid -= n;
+}
+struct page *alloc_user_page_paid(struct MemoryAccount *a, unsigned flags) {
+    (void)a;
+    if (g_locks) FAIL("a commit fetches a page under a lock");
+    if (!g_paid) FAIL("a commit fetches a page that it has not paid for");
+    struct page *pg = alloc_user_pages(0, flags, false);
+    if (!pg) { g_short++; return NULL; }
+    g_paid--;
+    g_fetched++;
+    return pg;
+}
+void account_refused(struct MemoryAccount *a) { (void)a; g_heard++; }
+
 void pages_zero(struct page *p, size_t n) {
     for (size_t k = 0; k < n; k++) fill(p + k, 0);
 }
@@ -234,6 +295,10 @@ void cow_page_set_sole(struct page *p) {
 void cow_page_get(struct page *p) {
     if (!p->cow_share) FAIL("a share of a page that nobody holds");
     p->cow_share++;
+}
+bool cow_page_break_is_sole(struct page *p) {
+    if (!p->cow_share) FAIL("a page that nobody holds is asked for its holders");
+    return p->cow_share == 1;
 }
 bool cow_page_put(struct page *p) {
     if (!p->cow_share) FAIL("a share put twice");
@@ -265,8 +330,14 @@ static struct object *object_of(const void *p) {
     return (struct object *)((u8 *)(uintptr_t)p - __builtin_offsetof(struct object, words));
 }
 struct kmem_cache *kmem_cache_of(const void *p) { return object_of(p)->cache; }
+#ifdef BLOCKS
+static void block_gone(const void *p);
+#else
+static void block_gone(const void *p) { (void)p; }
+#endif
 void kmem_cache_free(struct kmem_cache *c, void *p) {
     if (kmem_cache_of(p) != c) FAIL("a struct goes back to another cache than its own");
+    block_gone(p);
     g_structs--;
     cost(STRUCTS);
     free(object_of(p));
@@ -324,6 +395,7 @@ void extinction(const char *why) { FAIL("extinction: %s", why); }
 
 #define NOT_REACHED(name) void name(void) { FAIL(#name " was called"); }
 #ifndef WINDOWS
+NOT_REACHED(kobj_dma_pa_at)
 NOT_REACHED(kobj_dma_ref)
 NOT_REACHED(kobj_dma_retainee)
 NOT_REACHED(kobj_dma_unref)
@@ -334,12 +406,21 @@ NOT_REACHED(kobj_pci_bar_mmio)
 NOT_REACHED(kobj_pci_ref)
 NOT_REACHED(kobj_pci_unref)
 NOT_REACHED(kobj_pci_user_range)
+#ifndef COMMITS
+NOT_REACHED(userland_put_in)
+#ifndef REAL_TABLES
+bool mmu_user_pte_admits(struct AddrSpace *as, u64 va, bool write, bool exec) { FAIL("no test here commits"); }
+u32  mmu_tables_lacking(const struct AddrSpace *as, u64 va, u64 prev)         { FAIL("no test here commits"); }
+#endif
+#endif
 
 #ifndef REAL_TABLES
+#ifndef COMMITS
 int mmu_install_user_run(struct AddrSpace *as, bool exempt, u64 vaddr,
                          const paddr_t *pa, u32 n, u32 prot, u32 mair_idx) {
     FAIL("mmu_install_user_run was called");
 }
+#endif
 paddr_t proc_pgtable_create(void)                { return 0x1000; }
 void    proc_pgtable_destroy(paddr_t root)       { (void)root; }
 #endif

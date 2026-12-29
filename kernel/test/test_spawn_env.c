@@ -46,7 +46,7 @@
 #include "../../arch/arm64/uaccess.h"
 #include "../../mm/slub.h"          // kmalloc: the over-long value
 
-#define SE_BUDGET_NS (6ull * 1000ull * 1000ull * 1000ull)
+#define SE_BUDGET_NS TEST_FAR_NS
 #define SE_RENDER_MAX 512
 
 static struct Proc *semk(void) { return proc_alloc(); }
@@ -307,19 +307,19 @@ static int se_release_and_reap(int pid) {
         proc_debug_resume(c);
         proc_table_lock_release(s);
     }
-    u64 deadline = timer_now_ns() + SE_BUDGET_NS;
+    struct test_limit deadline = test_limit(SE_BUDGET_NS);
     for (int killed = 0;;) {
         int st = -1;
         int r = wait_pid_for(pid, WAIT_WNOHANG, &st);
         if (r != 0) return r;
-        if (timer_now_ns() >= deadline) {
+        if (!test_limit_left(&deadline)) {
             if (killed) return 0;
             killed = 1;
             c = proc_find_by_pid(pid);
             irq_state_t s = proc_table_lock_acquire();
             if (c && c->state == PROC_STATE_ALIVE) proc_group_terminate(c, NOTE_SIG_KILL, "killed");
             proc_table_lock_release(s);
-            deadline = timer_now_ns() + SE_BUDGET_NS;
+            deadline = test_limit(SE_BUDGET_NS);
         }
         sched();
     }
@@ -337,7 +337,8 @@ void test_spawn_env_child_gets_block(void) {
     struct Proc *self = current_thread()->proc;
     char mine[SE_RENDER_MAX], mine_after[SE_RENDER_MAX];
     char c_blk[SE_RENDER_MAX], c_inh[SE_RENDER_MAX], c_emp[SE_RENDER_MAX], c_dup[SE_RENDER_MAX];
-    static u8 f_blk[PAGE_SIZE], f_inh[PAGE_SIZE];   // off the kstack
+    u8 *f_blk = test_scratch(PAGE_SIZE), *f_inh = test_scratch(PAGE_SIZE);   // off the kstack
+    if (!f_blk || !f_inh) return;
     static const char mark_rec[] = "SE_SPAWNER=here";   // with its NUL
     u64 mark = se_spawner_mark(self);
     long ml = env_render_environ(self, 0, mine, SE_RENDER_MAX);
@@ -650,9 +651,9 @@ void test_spawn_env_one_image_at_a_time(void) {
     struct Thread *t = rooted && g_oi.va ? thread_create(p, oi_first) : NULL;
     const int tid = t ? t->tid : 0;
     if (t) ready(t);
-    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+    struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
     while (t && !(__atomic_load_n(&g_oi.builds, __ATOMIC_ACQUIRE) && test_thread_sleeping(p, tid)) &&
-           timer_now_ns() < dl)
+           test_limit_left(&dl))
         sched();
     const bool building = t && __atomic_load_n(&g_oi.inside, __ATOMIC_ACQUIRE) == 1u;
     struct test_caught_leg leg = test_caught_run(building ? p : NULL, oi_exec, NULL, oi_let_go, NULL, false);

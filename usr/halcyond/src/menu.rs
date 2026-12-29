@@ -14,6 +14,7 @@
 // anti-clickjack corollary: the text said one thing, the ref says another,
 // the user sees the ref -- then the verbs the table offers for the type.
 
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -21,17 +22,10 @@ use beacon::verbs::{expand, is_internal, rules_for, Rule};
 use cartoon::{Cartoon, Op};
 
 use crate::chrome::NAME_PX;
-use crate::layout::{LaidBlock, Sheet};
+use crate::layout::{run_width, LaidBlock, Sheet};
 use crate::raster::{GlyphSource, FACE_BODY, FACE_MONO};
-use crate::select::FlatRow;
+use crate::select::{FlatRow, Rows, Sel};
 use crate::transcript::{Block, Item, TCell, Transcript};
-
-/// One obj run on a row: the obj index (idx+1) and the run's text.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct ObjRun {
-    pub obj: u16,
-    pub text: String,
-}
 
 fn block_of(t: &Transcript, block: usize) -> Option<&Block> {
     if block == usize::MAX {
@@ -41,117 +35,125 @@ fn block_of(t: &Transcript, block: usize) -> Option<&Block> {
     }
 }
 
-fn push_cells(b: &Block, cells: &[TCell], runs: &mut Vec<ObjRun>, cur: &mut Option<ObjRun>) {
-    for c in cells {
-        let obj = b.styles.get(c.style as usize).map_or(0, |s| s.obj);
-        match cur {
-            Some(r) if r.obj == obj => r.text.push(c.ch),
-            _ => {
-                if let Some(r) = cur.take() {
-                    runs.push(r);
-                }
-                if obj != 0 {
-                    let mut text = String::new();
-                    text.push(c.ch);
-                    *cur = Some(ObjRun { obj, text });
-                }
-            }
-        }
-    }
+fn obj_in(b: &Block, c: &TCell) -> u16 {
+    b.styles.get(c.style as usize).map_or(0, |s| s.obj)
 }
 
-/// The obj runs of one flat row, in cell order (a table row's cells are
-/// walked in order; the plain realization's padding carries no obj).
-pub fn runs_on_row(t: &Transcript, fr: FlatRow) -> Vec<ObjRun> {
-    let mut runs = Vec::new();
-    let b = match block_of(t, fr.block) {
-        Some(b) => b,
-        None => return runs,
-    };
-    let mut cur: Option<ObjRun> = None;
-    match b.items.get(fr.item) {
-        Some(Item::Line(l)) => push_cells(b, &l.cells, &mut runs, &mut cur),
-        Some(Item::Table(tb)) => {
-            if let Some(row) = tb.rows.get(fr.row) {
-                for cell in row.iter() {
-                    push_cells(b, cell, &mut runs, &mut cur);
-                    if let Some(r) = cur.take() {
-                        runs.push(r);
-                    }
-                }
+/// The obj runs of one flat row, each by its obj index, in cell order (a table
+/// row's cells are walked in order; the plain realization's padding carries no
+/// obj). A `pre` is one row, so they are those of all its lines, and one that
+/// goes on in the next line is one run (unless its rows left the grid after
+/// its block had closed: each brought a copy of the object along). So is one
+/// that goes on after another inside it: each is met once, where it begins.
+pub fn runs_on_row(t: &Transcript, fr: FlatRow) -> Vec<u16> {
+    let (mut runs, mut met) = (Vec::new(), BTreeSet::new());
+    let Some(b) = block_of(t, fr.block) else { return runs };
+    let mut push = |cells: &[TCell]| {
+        for obj in cells.iter().map(|c| obj_in(b, c)) {
+            if obj != 0 && runs.last() != Some(&obj) && met.insert(obj) {
+                runs.push(obj);
             }
         }
+    };
+    match b.items.get(fr.item) {
+        Some(Item::Line(l)) => push(&l.cells),
+        Some(Item::Table(tb)) => tb.rows.get(fr.row).into_iter().flatten().for_each(|cell| push(cell)),
+        Some(Item::Pre(lines)) => lines.iter().for_each(|l| push(&l.cells)),
         _ => {}
     }
-    if let Some(r) = cur.take() {
-        runs.push(r);
-    }
     runs
+}
+
+/// Where the laid lines of the run `obj` on the row `fr` say that they come
+/// from: the row, and in a `pre` the first of its lines that has the run.
+pub fn run_line(t: &Transcript, fr: FlatRow, obj: u16) -> FlatRow {
+    let item = block_of(t, fr.block).and_then(|b| Some((b, b.items.get(fr.item)?)));
+    let Some((b, Item::Pre(lines))) = item else { return fr };
+    let line = lines.iter().position(|l| l.cells.iter().any(|c| obj_in(b, c) == obj));
+    FlatRow { row: line.unwrap_or(fr.row), ..fr }
+}
+
+/// The run that Enter is for on the cursor's row `fr`: the selected one, else
+/// the row's first. `true` when its menu may open now. A `pre` is one row of many
+/// lines, so its first run may be out of sight; and a selection that lost its run
+/// had marked another. Nothing said that the key would be for this one then: it
+/// is only selected, and the next Enter opens the menu.
+pub fn run_to_act(
+    t: &Transcript,
+    fr: FlatRow,
+    sel: &Sel,
+    runs: impl FnOnce() -> Vec<u16>,
+) -> Option<(u16, bool)> {
+    if let Some(obj) = sel.run() {
+        return Some((obj, true));
+    }
+    let pre = matches!(block_of(t, fr.block).and_then(|b| b.items.get(fr.item)), Some(Item::Pre(_)));
+    runs().first().map(|&obj| (obj, !pre && !sel.lost_its_run()))
+}
+
+/// Where the menu of a run opens that shows `h` high at `y`: under it, and on the
+/// surface also when the key came before the frame that brings the run into view.
+pub fn under_run(y: i32, h: i32, surf_h: i32) -> i32 {
+    y.saturating_add(h).clamp(0, surf_h.max(0))
 }
 
 /// The (type, resolved ref) of obj index `obj` in `block`.
 pub fn obj_of(t: &Transcript, block: usize, obj: u16) -> Option<(&str, &str)> {
     let b = block_of(t, block)?;
     let o = b.objs.get((obj as usize).checked_sub(1)?)?;
-    Some((o.ty.as_str(), o.refv.as_str()))
+    Some((&*o.ty, &*o.refv))
 }
 
 /// Step the run selection: from (cursor row, selected run or none) to the
 /// next (`forward`) or previous run, crossing rows. None = no run that way.
 pub fn step_run(
     t: &Transcript,
-    flat: &[FlatRow],
+    rows: &Rows,
     cursor: usize,
     cur: Option<u16>,
     forward: bool,
 ) -> Option<(usize, u16)> {
-    step_run_with(flat, cursor, cur, forward, |fr| runs_on_row(t, fr))
+    step_run_with(t, rows, cursor, cur, forward, |fr| runs_on_row(t, fr))
 }
 
 /// `step_run` over any row source: `runs` gives a row's obj runs (a tile's
 /// grid rows have theirs in the cell spans, not the transcript -- H-4d).
 pub fn step_run_with(
-    flat: &[FlatRow],
+    t: &Transcript,
+    rows: &Rows,
     cursor: usize,
     cur: Option<u16>,
     forward: bool,
-    runs: impl Fn(FlatRow) -> Vec<ObjRun>,
+    runs: impl Fn(FlatRow) -> Vec<u16>,
 ) -> Option<(usize, u16)> {
-    if flat.is_empty() {
-        return None;
-    }
-    let cursor = cursor.min(flat.len() - 1);
+    let mut row = cursor.min(rows.len().checked_sub(1)?);
+    let mut fr = rows.get(t, row)?;
     // Within the cursor row first.
-    let here = runs(flat[cursor]);
-    let at = cur.and_then(|o| here.iter().position(|r| r.obj == o));
+    let here = runs(fr);
+    let at = cur.and_then(|o| here.iter().position(|&r| r == o));
     let next_here = match (at, forward) {
         (Some(i), true) => here.get(i + 1),
         (Some(i), false) => i.checked_sub(1).and_then(|j| here.get(j)),
         (None, true) => here.first(),
         (None, false) => None,
     };
-    if let Some(r) = next_here {
-        return Some((cursor, r.obj));
+    if let Some(&obj) = next_here {
+        return Some((row, obj));
     }
     // Then the following rows, in the step direction.
-    if forward {
-        for row in cursor + 1..flat.len() {
-            if let Some(r) = runs(flat[row]).first() {
-                return Some((row, r.obj));
-            }
-        }
-    } else {
-        for row in (0..cursor).rev() {
-            if let Some(r) = runs(flat[row]).last() {
-                return Some((row, r.obj));
-            }
+    loop {
+        fr = rows.next_to(t, fr, forward)?;
+        row = if forward { row + 1 } else { row - 1 };
+        let runs = runs(fr);
+        if let Some(&obj) = if forward { runs.first() } else { runs.last() } {
+            return Some((row, obj));
         }
     }
-    None
 }
 
 /// The run's pixel rect within a laid block (block-relative): the union of
-/// its segs across the (possibly wrapped) lines of its item/row. None when
+/// its segs across the (possibly wrapped) lines of its item/row. One that is
+/// right of the tile has no seg: it is at the edge, without a width. None when
 /// the run laid nothing (evicted / clipped away).
 pub fn run_rect(
     laid: &LaidBlock,
@@ -160,12 +162,16 @@ pub fn run_rect(
     obj: u16,
 ) -> Option<(i32, i32, i32, i32)> {
     let mut acc: Option<(i32, i32, i32, i32)> = None; // x0, y0, x1, y1
+    let mut cut = None;
     for line in laid.lines.iter() {
         if line.src_item != item || line.src_row != row {
             continue;
         }
+        if line.cut.from < line.cut.to {
+            cut = Some((line.cut.x, line.y, line.cut.x, line.y + line.h));
+        }
         for seg in line.segs.iter() {
-            if seg.obj != obj || seg.refs.is_empty() {
+            if seg.obj != obj || seg.is_empty() {
                 continue;
             }
             let (x0, y0, x1, y1) = (seg.x, line.y, seg.x_end, line.y + line.h);
@@ -175,7 +181,7 @@ pub fn run_rect(
             });
         }
     }
-    acc.map(|(x0, y0, x1, y1)| (x0, y0, x1 - x0, y1 - y0))
+    acc.or(cut).map(|(x0, y0, x1, y1)| (x0, y0, x1 - x0, y1 - y0))
 }
 
 /// Hit-test a block-relative point against a laid block: the obj run under
@@ -234,6 +240,40 @@ pub struct Menu {
     pub refv: String,
     pub items: Vec<MenuItem>,
     pub sel: usize,
+    /// The first item in view when the list was last painted (`item_window`).
+    pub top: usize,
+    pub pointer: Pointer,
+}
+
+/// Whether the pointer has an effect in a card yet: a menu, the theme picker, a
+/// dialog. One can open under it, and the second press of a double click, or a
+/// tremor of the hand, would choose or select what nobody looked at.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pointer {
+    /// Not seen yet: it is held at the first place that it is seen at.
+    Unseen,
+    /// It opened the menu: it is where the menu was asked for (`Menu::place`).
+    Opener,
+    /// No effect until it has been farther than HOLD_SLOP from this point.
+    Held(i32, i32),
+    Free,
+}
+
+/// How far the hand may drift between the presses of a double click, logical.
+/// The compositor's own measure for one is 4 px of the display.
+pub(crate) const HOLD_SLOP: i32 = 8;
+
+impl Pointer {
+    /// The pointer is at (x, y) of the card: whether it has an effect there.
+    pub fn moved_to(&mut self, (x, y): (i32, i32), sheet: &Sheet) -> bool {
+        let slop = sheet.ipx(HOLD_SLOP);
+        match *self {
+            Pointer::Held(x0, y0) if (x - x0).abs().max((y - y0).abs()) > slop => *self = Pointer::Free,
+            Pointer::Unseen | Pointer::Opener => *self = Pointer::Held(x, y),
+            Pointer::Held(..) | Pointer::Free => {}
+        }
+        *self == Pointer::Free
+    }
 }
 
 /// Build the menu for an obj from the verb table. A ref that cannot be
@@ -253,6 +293,8 @@ pub fn build_menu(rules: &[Rule], ty: &str, refv: &str) -> Menu {
         refv: String::from(refv),
         items,
         sel: 0,
+        top: 0,
+        pointer: Pointer::Unseen,
     }
 }
 
@@ -288,6 +330,8 @@ pub fn tile_menu(id: u32, name: &str, count: u32, retained: bool) -> Menu {
         refv: String::from(name),
         items,
         sel,
+        top: 0,
+        pointer: Pointer::Unseen,
     }
 }
 
@@ -318,6 +362,8 @@ pub fn workspace_menu(numbers: &[u8], active: u8) -> Menu {
         refv: String::new(),
         sel: (active as usize).min(items.len() - 1),
         items,
+        top: 0,
+        pointer: Pointer::Unseen,
     }
 }
 
@@ -333,8 +379,8 @@ pub enum MenuKey {
 }
 
 /// Map a KEY press on the menu surface (rune-first, then evdev code).
-pub fn menu_key(code: u16, rune: u32) -> MenuKey {
-    match rune {
+pub fn menu_key(code: u16, rune: u32, shift: bool) -> MenuKey {
+    match crate::input::command_rune(rune, shift) {
         0x6b => MenuKey::Up,           // k
         0x6a => MenuKey::Down,         // j
         0x0d | 0x0a => MenuKey::Enter, // Enter
@@ -365,6 +411,49 @@ impl Menu {
                 .saturating_add(delta.unsigned_abs() as usize)
                 .min(last)
         };
+    }
+
+    /// The pointer is at (x, y) of the w x h surface: an enabled item under it
+    /// is selected (14.2). True when that changed the selection.
+    pub fn point(&mut self, (x, y): (i32, i32), w: u32, h: u32, sheet: &Sheet, gs: &GlyphSource) -> bool {
+        if !self.pointer.moved_to((x, y), sheet) {
+            return false;
+        }
+        match item_at(self, x, y, w, h, sheet, gs) {
+            Some(i) if i != self.sel && self.items.get(i).is_some_and(|it| it.enabled) => {
+                self.sel = i;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The primary button went down at (x, y): the action of the item there,
+    /// unless that is disabled or the pointer is held.
+    pub fn press(&mut self, (x, y): (i32, i32), w: u32, h: u32, sheet: &Sheet, gs: &GlyphSource) -> Option<Action> {
+        if self.pointer != Pointer::Free {
+            return None;
+        }
+        let i = item_at(self, x, y, w, h, sheet, gs)?;
+        self.items.get(i).filter(|it| it.enabled)?;
+        self.sel = i;
+        self.key(MenuKey::Enter)
+    }
+
+    /// Where on the display the menu is placed that was asked for at `at`, for
+    /// an object whose top is `obj_y`. The compositor pushes it into the
+    /// display; where the pointer is in it after that, it is held.
+    pub fn place(&mut self, at: (u32, u32), obj_y: u32, (w, h): (u32, u32), display: (u32, u32), sheet: &Sheet) -> (u32, u32) {
+        let to = (at.0, place_y(at.1, h, obj_y, display.1, sheet));
+        if self.pointer == Pointer::Opener {
+            // As the compositor routes a pointer to a menu: from its corner,
+            // and one beside it to its edge.
+            let within = |p: u32, corner: u32, size: u32, all: u32| {
+                p.saturating_sub(corner.min(all.saturating_sub(size))).min(size.saturating_sub(1)) as i32
+            };
+            self.pointer = Pointer::Held(within(at.0, to.0, w, display.0), within(at.1, to.1, h, display.1));
+        }
+        to
     }
 
     /// Apply a key: Up/Down move the selection (clamped), skipping
@@ -425,6 +514,8 @@ impl Menu {
 pub const MENU_PAD_X: i32 = 8;
 pub const MENU_PAD_Y: i32 = 4;
 pub const MENU_MAX_W: i32 = 640;
+/// 14.2: between an object and the menu above it.
+const MENU_GAP: i32 = 4;
 const ROW_PAD: i32 = 4;
 const NO_VERBS: &str = "no verbs";
 
@@ -432,7 +523,7 @@ fn body_width(gs: &mut GlyphSource, sheet: &Sheet, s: &str) -> i32 {
     // The sub-pixel pen's width, so the menu measures what it paints
     // (HALCYON-TYPE 4.3; `push_body` shapes with the same call).
     let px = sheet.px(NAME_PX);
-    gs.shape_run(FACE_BODY, px, s.chars()).1
+    run_width(gs, FACE_BODY, px, s.chars())
 }
 
 fn mono_width(gs: &GlyphSource, s: &str) -> i32 {
@@ -514,7 +605,8 @@ pub fn menu_size(m: &Menu, sheet: &Sheet, gs: &mut GlyphSource, max_h: u32) -> (
 }
 
 /// How many item rows fit under the title row and its rule in `h`, and the
-/// first item shown so the selection stays inside them.
+/// first item shown: the one shown last time, moved only as far as the
+/// selection needs, so that the list stands still under the pointer.
 pub fn item_window(m: &Menu, h: u32, sheet: &Sheet, gs: &GlyphSource) -> (usize, usize) {
     let rh = row_h(gs, sheet).max(1);
     let pad_y = if sheet.profile == libhalcyon::instrument::Profile::Instrument {
@@ -523,8 +615,59 @@ pub fn item_window(m: &Menu, h: u32, sheet: &Sheet, gs: &GlyphSource) -> (usize,
         sheet.ipx(MENU_PAD_Y)
     };
     let fit = ((h as i32 - 2 * pad_y - sheet.hairline - title_h(gs, sheet)) / rh).max(1) as usize;
-    let first = if m.sel >= fit { m.sel + 1 - fit } else { 0 };
+    let last = m.items.len().saturating_sub(fit);
+    let first = m.top.min(last).min(m.sel).max((m.sel + 1).saturating_sub(fit));
     (first, fit)
+}
+
+/// The item rows in view from item `first` on: each item and the top of its
+/// row, below the rule that separates it. The painters draw from it and the
+/// pointer is looked up in it.
+fn item_rows(m: &Menu, first: usize, h: u32, sheet: &Sheet, gs: &GlyphSource) -> Vec<(usize, i32)> {
+    let pad = if sheet.profile == libhalcyon::instrument::Profile::Instrument {
+        INST_PAD
+    } else {
+        MENU_PAD_Y
+    };
+    let mut y = sheet.ipx(pad) + title_h(gs, sheet) + sheet.hairline;
+    let (_, fit) = item_window(m, h, sheet, gs);
+    let mut out = Vec::new();
+    for (i, it) in m.items.iter().enumerate().skip(first).take(fit) {
+        if it.separator_before && i > first {
+            y += sep_h(sheet);
+        }
+        out.push((i, y));
+        y += row_h(gs, sheet);
+    }
+    out
+}
+
+/// The item whose row was painted at (x, y) of the w x h surface: the keyboard
+/// or the wheel may have moved the selection, and with it the window, since.
+pub fn item_at(m: &Menu, x: i32, y: i32, w: u32, h: u32, sheet: &Sheet, gs: &GlyphSource) -> Option<usize> {
+    let side = if sheet.profile == libhalcyon::instrument::Profile::Instrument {
+        sheet.ipx(INST_PAD)
+    } else {
+        sheet.hairline
+    };
+    if x < side || x >= w as i32 - side || y >= h as i32 - sheet.hairline {
+        return None;
+    }
+    let rh = row_h(gs, sheet);
+    let rows = item_rows(m, m.top, h, sheet, gs);
+    rows.into_iter().find(|&(_, top)| (top..top + rh).contains(&y)).map(|(i, _)| i)
+}
+
+/// The top of a menu `h` tall that was asked for at `y`, for an object whose
+/// top is `obj_y`: there when it fits, else above the object (14.2). Pushed up
+/// from the display's end it would cover the pointer that opened it. Where
+/// neither fits it is left to the compositor, which does push it up.
+fn place_y(y: u32, h: u32, obj_y: u32, display_h: u32, sheet: &Sheet) -> u32 {
+    if y.saturating_add(h) <= display_h {
+        return y;
+    }
+    let gap = sheet.ipx(MENU_GAP).max(0) as u32;
+    obj_y.checked_sub(h.saturating_add(gap)).unwrap_or(y)
 }
 
 /// 14.2: the Instrument menu's surface size -- the widest of the title and
@@ -535,14 +678,14 @@ fn menu_size_inst(m: &Menu, sheet: &Sheet, gs: &mut GlyphSource, max_h: u32) -> 
     let tpx = sheet.px(INST_TITLE_PX);
     let ipx = sheet.px(INST_ITEM_PX);
     let (title_face, item_face) = (sheet.face_medium, sheet.face_body);
-    let mut w = gs.shape_run(title_face, tpx, m.ty.chars()).1
+    let mut w = run_width(gs, title_face, tpx, m.ty.chars())
         + sheet.ipx(INST_PAD_X)
-        + gs.shape_run(title_face, tpx, m.refv.chars()).1;
+        + run_width(gs, title_face, tpx, m.refv.chars());
     if m.items.is_empty() {
-        w = w.max(gs.shape_run(item_face, ipx, NO_VERBS.chars()).1);
+        w = w.max(run_width(gs, item_face, ipx, NO_VERBS.chars()));
     }
     for it in m.items.iter() {
-        w = w.max(gs.shape_run(item_face, ipx, it.label.chars()).1);
+        w = w.max(run_width(gs, item_face, ipx, it.label.chars()));
     }
     let w = (w + 2 * sheet.ipx(INST_PAD_X) + 2 * sheet.ipx(INST_PAD))
         .clamp(sheet.ipx(INST_MIN_W), sheet.ipx(INST_MAX_W))
@@ -671,8 +814,8 @@ pub fn menu_list(m: &Menu, w: u32, h: u32, sheet: &Sheet, gs: &mut GlyphSource) 
         );
         return cart;
     }
-    let (first, fit) = item_window(m, h, sheet, gs);
-    for (i, it) in m.items.iter().enumerate().skip(first).take(fit) {
+    for (i, y) in item_rows(m, item_window(m, h, sheet, gs).0, h, sheet, gs) {
+        let it = &m.items[i];
         if i == m.sel {
             cart.ops.push(Op::Rect {
                 x: hair,
@@ -695,7 +838,6 @@ pub fn menu_list(m: &Menu, w: u32, h: u32, sheet: &Sheet, gs: &mut GlyphSource) 
             ink,
             &it.label,
         );
-        y += rh;
     }
     cart
 }
@@ -780,19 +922,20 @@ fn menu_list_inst(m: &Menu, w: u32, h: u32, sheet: &Sheet, gs: &mut GlyphSource)
         }
         return cart;
     }
-    let (first, fit) = item_window(m, h, sheet, gs);
-    for (idx, it) in m.items.iter().enumerate().skip(first).take(fit) {
+    let rows = item_rows(m, item_window(m, h, sheet, gs).0, h, sheet, gs);
+    let first = rows.first().map_or(0, |r| r.0);
+    for (idx, y) in rows {
+        let it = &m.items[idx];
         if it.separator_before && idx > first {
             let margin = sheet.ipx(INST_SEP_MARGIN);
             let inset = sheet.ipx(INST_SEP_INSET);
             cart.ops.push(Op::Rect {
                 x: pad + inset,
-                y: y + margin,
+                y: y - sep_h(sheet) + margin,
                 w: (wi - 2 * pad - 2 * inset).max(0) as u32,
                 h: hu,
                 color: i.separator,
             });
-            y += sep_h(sheet);
         }
         if idx == m.sel && it.enabled {
             cart.ops.push(Op::Rect {
@@ -816,7 +959,6 @@ fn menu_list_inst(m: &Menu, w: u32, h: u32, sheet: &Sheet, gs: &mut GlyphSource)
             let ink = if it.enabled { i.text } else { i.dim };
             cart.push_glyphs(gen, pad + pad_x, base, ink, &refs);
         }
-        y += rh;
     }
     cart
 }
@@ -825,11 +967,11 @@ fn menu_list_inst(m: &Menu, w: u32, h: u32, sheet: &Sheet, gs: &mut GlyphSource)
 mod tests {
     use super::*;
     use crate::layout::{daylight_sheet, layout_block};
+    use crate::select::Stamp;
 
     fn sheet() -> Sheet {
         daylight_sheet(100)
     }
-    use crate::select::flatten;
     use beacon::verbs::parse;
     use beacon::wire::{self, Op as BOp};
 
@@ -873,31 +1015,29 @@ mod tests {
     #[test]
     fn runs_are_per_obj_index_in_cell_order() {
         let t = corpus();
-        let flat = flatten(&t);
+        let flat = Rows::of(&t, 0);
         // rows: "$ ls /lib", "aurora  ndb", "plain line", the table row.
-        assert_eq!(flat.len(), 4, "{:?}", flat);
-        let r = runs_on_row(&t, flat[1]);
+        assert_eq!(flat.len(), 4);
+        let r = runs_on_row(&t, flat.get(&t, 1).unwrap());
         assert_eq!(r.len(), 2);
-        assert_eq!(r[0].text, "aurora");
-        assert_eq!(r[1].text, "ndb");
-        assert_ne!(r[0].obj, r[1].obj, "an obj index is minted per frame");
+        assert_ne!(r[0], r[1], "an obj index is minted per frame");
         assert_eq!(
-            obj_of(&t, flat[1].block, r[0].obj),
+            obj_of(&t, flat.get(&t, 1).unwrap().block, r[0]),
             Some(("path", "/lib/aurora"))
         );
         assert_eq!(
-            obj_of(&t, flat[1].block, r[1].obj),
+            obj_of(&t, flat.get(&t, 1).unwrap().block, r[1]),
             Some(("path", "/lib/ndb"))
         );
         assert!(
-            runs_on_row(&t, flat[2]).is_empty(),
+            runs_on_row(&t, flat.get(&t, 2).unwrap()).is_empty(),
             "a plain line has no runs"
         );
-        let tr = runs_on_row(&t, flat[3]);
+        let tr = runs_on_row(&t, flat.get(&t, 3).unwrap());
         assert_eq!(tr.len(), 1, "the table row's obj cell is one run");
-        assert_eq!(obj_of(&t, flat[3].block, tr[0].obj), Some(("pid", "42")));
+        assert_eq!(obj_of(&t, flat.get(&t, 3).unwrap().block, tr[0]), Some(("pid", "42")));
         assert_eq!(
-            obj_of(&t, flat[3].block, 0),
+            obj_of(&t, flat.get(&t, 3).unwrap().block, 0),
             None,
             "0 is the no-obj sentinel"
         );
@@ -906,7 +1046,7 @@ mod tests {
     #[test]
     fn stepping_crosses_rows_both_ways() {
         let t = corpus();
-        let flat = flatten(&t);
+        let flat = Rows::of(&t, 0);
         let (r1, a) =
             step_run(&t, &flat, 0, None, true).expect("first run forward from the prompt row");
         assert_eq!(r1, 1);
@@ -941,28 +1081,259 @@ mod tests {
     #[test]
     fn run_rect_and_hit_agree_on_the_laid_geometry() {
         let t = corpus();
-        let flat = flatten(&t);
-        let b = &t.frozen_blocks()[flat[1].block];
+        let flat = Rows::of(&t, 0);
+        let b = &t.frozen_blocks()[flat.get(&t, 1).unwrap().block];
         let sheet = daylight_sheet(100);
         let mut gs = GlyphSource::new_vendored(64);
         let laid = layout_block(b, 800, &sheet, &mut gs);
-        let runs = runs_on_row(&t, flat[1]);
+        let runs = runs_on_row(&t, flat.get(&t, 1).unwrap());
         let (x, y, w, h) =
-            run_rect(&laid, flat[1].item, flat[1].row, runs[1].obj).expect("ndb laid");
+            run_rect(&laid, flat.get(&t, 1).unwrap().item, flat.get(&t, 1).unwrap().row, runs[1]).expect("ndb laid");
         assert!(w > 0 && h > 0);
         let hit = hit_run(&laid, x + w / 2, y + h / 2);
         assert_eq!(
             hit,
-            Some((flat[1].item, flat[1].row, runs[1].obj)),
+            Some((flat.get(&t, 1).unwrap().item, flat.get(&t, 1).unwrap().row, runs[1])),
             "the rect's centre hits its own run"
         );
-        let (ax, _, aw, _) = run_rect(&laid, flat[1].item, flat[1].row, runs[0].obj).unwrap();
+        let (ax, _, aw, _) = run_rect(&laid, flat.get(&t, 1).unwrap().item, flat.get(&t, 1).unwrap().row, runs[0]).unwrap();
         assert!(ax + aw <= x, "aurora lies left of ndb");
         assert_eq!(
             hit_run(&laid, x - 1, y + h / 2),
             None,
             "the padding between runs hits nothing"
         );
+    }
+
+    /// A `pre` is one row of the selection, and each object in it is met on the line it is on.
+    #[test]
+    fn the_objects_in_a_pre_are_stepped_and_placed_line_by_line() {
+        let mut t = Transcript::new(libhalcyon::theme::daylight_palette());
+        let mut b = Vec::new();
+        let obj = |b: &mut Vec<u8>, text: &str| {
+            wire::open(b, BOp::Obj, &[("type", "path"), ("ref", text)]);
+            b.extend_from_slice(text.as_bytes());
+            wire::close(b, BOp::Obj);
+        };
+        wire::open(&mut b, BOp::Zone, &[("k", "output")]);
+        b.extend_from_slice(b"before\n");
+        wire::open(&mut b, BOp::Pre, &[]);
+        b.extend_from_slice(b"+-- none\n| ");
+        obj(&mut b, "one");
+        b.extend_from_slice(b"  ");
+        obj(&mut b, "two");
+        b.extend_from_slice(b"\n| ");
+        b.extend_from_slice("far ".repeat(60).as_bytes());
+        obj(&mut b, "three");
+        b.extend_from_slice(b"\n");
+        wire::close(&mut b, BOp::Pre);
+        b.extend_from_slice(b"after ");
+        obj(&mut b, "four");
+        b.extend_from_slice(b"\n");
+        wire::close(&mut b, BOp::Zone);
+        t.feed(&b);
+        let flat = Rows::of(&t, 0);
+        let pre = (0..flat.len()).find(|&i| {
+            let fr = flat.get(&t, i).unwrap();
+            matches!(block_of(&t, fr.block).unwrap().items[fr.item], Item::Pre(_))
+        });
+        let pre = pre.expect("premise: the `pre` is a row");
+        let named = |at: (usize, u16)| obj_of(&t, flat.get(&t, at.0).unwrap().block, at.1).unwrap().1;
+        for forward in [true, false] {
+            let (mut at, mut met) = ((if forward { 0 } else { flat.len() - 1 }, None), Vec::new());
+            while let Some((row, o)) = step_run(&t, &flat, at.0, at.1, forward) {
+                met.push((row, named((row, o))));
+                at = (row, Some(o));
+            }
+            let mut all = alloc::vec![(pre, "one"), (pre, "two"), (pre, "three"), (pre + 1, "four")];
+            if !forward {
+                all.pop();
+                all.reverse();
+            }
+            assert_eq!(met, all, "forward: {forward}");
+        }
+        let mut gs = GlyphSource::new_vendored(64);
+        let fr = flat.get(&t, pre).unwrap();
+        let laid = layout_block(block_of(&t, fr.block).unwrap(), 400, &sheet(), &mut gs);
+        let line_y = |li: usize| laid.lines.iter().find(|l| (l.src_item, l.src_row) == (fr.item, li)).unwrap().y;
+        let mut x_before = 0;
+        for (o, line) in runs_on_row(&t, fr).into_iter().zip([1, 1, 2]) {
+            let at = run_line(&t, fr, o);
+            assert_eq!((at.block, at.item, at.row), (fr.block, fr.item, line));
+            let (x, y, w, h) = run_rect(&laid, at.item, at.row, o).expect("it has a place");
+            assert_eq!(y, line_y(line));
+            if line == 1 {
+                assert!(x > x_before && w > 0);
+                assert_eq!(hit_run(&laid, x + w / 2, y + h / 2), Some((at.item, at.row, o)), "the mouse finds the same run");
+                x_before = x;
+            } else {
+                assert_eq!((x, w), (400, 0), "right of the tile: at its edge");
+            }
+        }
+        let other = flat.get(&t, pre + 1).unwrap();
+        assert_eq!(run_line(&t, other, runs_on_row(&t, other)[0]), other, "a run elsewhere is on its row");
+        // Enter opens the menu of a run that is marked, or on a row of its own.
+        let act = |fr: FlatRow, cur| {
+            let mut sel = Sel::at(0, Stamp::default());
+            sel.obj = cur;
+            run_to_act(&t, fr, &sel, || runs_on_row(&t, fr))
+        };
+        let (in_pre, after) = (runs_on_row(&t, fr), runs_on_row(&t, other));
+        assert_eq!(act(fr, None), Some((in_pre[0], false)), "the first run of a `pre` is marked before it is acted on");
+        assert_eq!(act(fr, Some(in_pre[1])), Some((in_pre[1], true)));
+        assert_eq!(act(other, None), Some((after[0], true)));
+        assert_eq!(act(flat.get(&t, 0).unwrap(), None), None, "no run on the row");
+    }
+
+    /// The list takes a marked run away: Enter marks the first of the row that the cursor is on
+    /// now, whatever the row, and the next one opens its menu. A row that was gone to is chosen.
+    #[test]
+    fn enter_after_a_lost_run_marks_before_it_acts() {
+        let mut t = Transcript::new(libhalcyon::theme::daylight_palette());
+        let mut b = Vec::new();
+        wire::open(&mut b, BOp::Zone, &[("k", "output")]);
+        for r in ["one", "two"] {
+            wire::open(&mut b, BOp::Obj, &[("type", "path"), ("ref", r)]);
+            b.extend_from_slice(r.as_bytes());
+            wire::close(&mut b, BOp::Obj);
+            b.extend_from_slice(b" ");
+        }
+        b.extend_from_slice(b"\n");
+        wire::close(&mut b, BOp::Zone);
+        t.feed(&b);
+        let flat = Rows::of(&t, 0);
+        let row = (0..flat.len()).find(|&i| runs_on_row(&t, flat.get(&t, i).unwrap()).len() == 2).expect("premise: two on a row");
+        let fr = flat.get(&t, row).unwrap();
+        let runs = runs_on_row(&t, fr);
+        let act = |sel: &Sel| run_to_act(&t, fr, sel, || runs_on_row(&t, fr));
+        let mut sel = Sel::at(row, Stamp::default());
+        assert_eq!(act(&sel), Some((runs[0], true)), "nothing was marked: the row's first");
+        sel.pick(flat.len() + 3, runs[1]);
+        assert_eq!(act(&sel), Some((runs[1], true)));
+        sel.clamp(flat.len());
+        assert_eq!(act(&sel), Some((runs[0], false)), "not the one that was marked");
+        sel.pick(row, runs[0]);
+        assert_eq!(act(&sel), Some((runs[0], true)));
+        sel.pick(flat.len() + 3, runs[1]);
+        sel.clamp(flat.len());
+        sel.go(row);
+        assert_eq!(act(&sel), Some((runs[0], true)), "the row is chosen anew");
+    }
+
+    #[test]
+    fn a_menu_opens_on_the_surface() {
+        assert_eq!(under_run(40, 20, 800), 60, "under its run");
+        assert_eq!((under_run(-900, 20, 800), under_run(790, 20, 800), under_run(5000, 20, 800)), (0, 800, 800));
+        assert_eq!((under_run(i32::MAX, 20, 800), under_run(5, 5, -1)), (800, 0));
+    }
+
+    /// An object inside another splits its cells in two. Stepping meets each once and goes on.
+    #[test]
+    fn an_object_inside_another_does_not_hold_the_step() {
+        let mut t = Transcript::new(libhalcyon::theme::daylight_palette());
+        let mut b = Vec::new();
+        let open = |b: &mut Vec<u8>, r: &str| wire::open(b, BOp::Obj, &[("type", "path"), ("ref", r)]);
+        wire::open(&mut b, BOp::Zone, &[("k", "output")]);
+        open(&mut b, "outer");
+        b.extend_from_slice(b"a ");
+        open(&mut b, "inner");
+        b.extend_from_slice(b"b");
+        wire::close(&mut b, BOp::Obj);
+        b.extend_from_slice(b" c");
+        wire::close(&mut b, BOp::Obj);
+        b.extend_from_slice(b"\n");
+        open(&mut b, "next");
+        b.extend_from_slice(b"d");
+        wire::close(&mut b, BOp::Obj);
+        b.extend_from_slice(b"\n");
+        wire::close(&mut b, BOp::Zone);
+        t.feed(&b);
+        let flat = Rows::of(&t, 0);
+        for (forward, all) in [(true, ["outer", "inner", "next"]), (false, ["next", "inner", "outer"])] {
+            let end = flat.len() - 1;
+            let mut at = if forward { (0, None) } else { (end, Some(runs_on_row(&t, flat.get(&t, end).unwrap())[0])) };
+            let mut met = Vec::new();
+            if let (row, Some(o)) = at {
+                met.push(obj_of(&t, flat.get(&t, row).unwrap().block, o).unwrap().1);
+            }
+            while let (true, Some((row, o))) = (met.len() < 9, step_run(&t, &flat, at.0, at.1, forward)) {
+                met.push(obj_of(&t, flat.get(&t, row).unwrap().block, o).unwrap().1);
+                at = (row, Some(o));
+            }
+            assert_eq!(met, all, "forward: {forward}");
+        }
+    }
+
+    /// The cursor can be on an object that is right of the tile: it is at the edge, on its own row.
+    #[test]
+    fn an_object_right_of_the_tile_is_at_its_edge() {
+        let mut t = Transcript::new(libhalcyon::theme::daylight_palette());
+        let mut b = Vec::new();
+        wire::open(&mut b, BOp::Zone, &[("k", "output")]);
+        wire::open(&mut b, BOp::Table, &[("cols", "ll")]);
+        for first in ["short", "a much longer cell, which keeps the second column away from the first"] {
+            wire::open(&mut b, BOp::Row, &[]);
+            wire::open(&mut b, BOp::Cell, &[]);
+            b.extend_from_slice(first.as_bytes());
+            wire::close(&mut b, BOp::Cell);
+            wire::open(&mut b, BOp::Cell, &[]);
+            wire::open(&mut b, BOp::Obj, &[("type", "path"), ("ref", first)]);
+            b.extend_from_slice(b"there");
+            wire::close(&mut b, BOp::Obj);
+            wire::close(&mut b, BOp::Cell);
+            wire::close(&mut b, BOp::Row);
+            b.extend_from_slice(b"\n");
+        }
+        wire::close(&mut b, BOp::Table);
+        wire::close(&mut b, BOp::Zone);
+        t.feed(&b);
+        let flat = Rows::of(&t, 0);
+        let mut gs = GlyphSource::new_vendored(64);
+        for (i, width) in [(0, 200), (1, 200), (0, 900), (1, 900)] {
+            let fr = flat.get(&t, i).unwrap();
+            let run = runs_on_row(&t, fr)[0];
+            let laid = layout_block(&t.frozen_blocks()[fr.block], width, &sheet(), &mut gs);
+            let (x, y, w, h) = run_rect(&laid, fr.item, fr.row, run).expect("it has a place");
+            let line = laid.lines.iter().find(|l| (l.src_item, l.src_row) == (fr.item, fr.row)).unwrap();
+            assert_eq!((y, h), (line.y, line.h));
+            assert!(if width == 200 { (x, w) == (200, 0) } else { x + w < 900 && w > 0 }, "row {i} of {width}: {x}, {w}");
+            assert_eq!(run_rect(&laid, fr.item, fr.row + 7, run), None, "a row that is not there has none");
+        }
+    }
+
+    /// A menu, a dialog and the help are measured without a glyph of them in the store, so one that is
+    /// full does not make them narrow.
+    #[test]
+    fn a_full_store_does_not_change_what_a_surface_measures() {
+        use crate::{dialog, help};
+        let instrument = crate::layout::sheet_for(
+            &libhalcyon::instrument::Bundle::builtin(libhalcyon::instrument::Profile::Instrument),
+            100,
+            crate::layout::TEST_DISPLAY_W,
+        );
+        let menu = tile_menu(7, "renderer.rs", 3, true);
+        let h = help::Help::from_chords("super+h split-h\nsuper+t picker\n");
+        crate::short::without_spare(|| {
+            for s in [sheet(), instrument] {
+                let sizes = |full: bool| {
+                    let mut gs = GlyphSource::new_vendored(512);
+                    while full && !gs.crowded() {
+                        let cp = 0x4E00 + gs.packer.store.glyphs.len() as u32;
+                        let _ = gs.glyph(FACE_BODY, 64.0, char::from_u32(cp).unwrap());
+                    }
+                    let held = gs.packer.store.glyphs.len();
+                    let d = dialog::Dialog::close_running("transcript", "a program with a long name");
+                    let all = [
+                        menu_size(&menu, &s, &mut gs, 900),
+                        dialog::dialog_size(&d, &s, 1440, 900, &mut gs),
+                        help::help_size(&h, &s, 1440, 900, &mut gs),
+                    ];
+                    assert_eq!(gs.packer.store.glyphs.len(), held, "nothing is packed to measure");
+                    all
+                };
+                assert_eq!(sizes(true), sizes(false));
+            }
+        });
     }
 
     #[test]
@@ -997,16 +1368,16 @@ mod tests {
     fn keys_move_clamped_and_enter_chooses() {
         let rules = parse("path ls ls {}\npath cat cat {}\n", false);
         let mut m = build_menu(&rules, "path", "/x");
-        assert_eq!(m.key(menu_key(0, 0x6b)), None);
+        assert_eq!(m.key(menu_key(0, 0x6b, false)), None);
         assert_eq!(m.sel, 0, "up at the top stays");
-        m.key(menu_key(108, 0));
-        m.key(menu_key(108, 0));
+        m.key(menu_key(108, 0, false));
+        m.key(menu_key(108, 0, false));
         assert_eq!(m.sel, 1, "down clamps at the last item");
         assert_eq!(
-            m.key(menu_key(28, 0x0d)),
+            m.key(menu_key(28, 0x0d, false)),
             Some(Action::Command(String::from("cat '/x'")))
         );
-        assert_eq!(menu_key(30, 0x61), MenuKey::None);
+        assert_eq!(menu_key(30, 0x61, false), MenuKey::None);
         let mut empty = build_menu(&rules, "pid", "1");
         assert_eq!(empty.key(MenuKey::Enter), None);
     }
@@ -1173,8 +1544,8 @@ mod tests {
         assert_eq!(m3.key(MenuKey::Enter), None);
         assert_eq!(m3.key(MenuKey::Down), None);
         assert_eq!(m3.sel, 0);
-        assert_eq!(menu_key(102, 0), MenuKey::Home);
-        assert_eq!(menu_key(107, 0), MenuKey::End);
+        assert_eq!(menu_key(102, 0, false), MenuKey::Home);
+        assert_eq!(menu_key(107, 0, false), MenuKey::End);
     }
 
     /// 14.2 on Carbon: the Instrument menu's geometry and inks -- `pane`
@@ -1228,5 +1599,179 @@ mod tests {
         assert!(matches!(lc.ops[0], Op::Clear { color } if color == ls.theme.raised), "the legacy ground");
         let (lw, lh) = menu_size(&m, &ls, &mut gs, 900);
         assert!(lw < 224 || lh < 154, "the legacy size is the legacy size");
+    }
+
+    fn instrument() -> Sheet {
+        instrument_at(100)
+    }
+
+    fn instrument_at(scale: u16) -> Sheet {
+        crate::layout::sheet_for(
+            &libhalcyon::instrument::Bundle::builtin(libhalcyon::instrument::Profile::Instrument),
+            scale,
+            crate::layout::TEST_DISPLAY_W,
+        )
+    }
+
+    /// The rows of the surface where the pointer finds item `i`.
+    fn found(m: &Menu, i: usize, w: u32, h: u32, s: &Sheet, gs: &GlyphSource) -> Vec<i32> {
+        (-5..h as i32 + 5).filter(|&y| item_at(m, w as i32 / 2, y, w, h, s, gs) == Some(i)).collect()
+    }
+
+    #[test]
+    fn the_pointer_finds_an_item_where_it_is_painted() {
+        for (s, band, side) in [(sheet(), 0xFFCE_C4B6u32, 1), (instrument(), 0xFF19_1C1D, 4)] {
+            let mut gs = GlyphSource::new_vendored(64);
+            // Two rows apart by a separator, and a list with more than fits.
+            let mut apart = tile_menu(7, "ut", 3, true);
+            apart.items[2].enabled = true;
+            apart.items[3].enabled = true;
+            let many = workspace_menu(&[1, 2, 3, 4, 5, 6, 7, 8, 9], 0);
+            for (mut m, cap) in [(apart, 900), (many, 150)] {
+                let (w, h) = menu_size(&m, &s, &mut gs, cap);
+                let mut seen = 0;
+                for i in 0..m.items.len() {
+                    m.sel = i;
+                    m.top = item_window(&m, h, &s, &gs).0;
+                    let c = menu_list(&m, w, h, &s, &mut gs);
+                    let painted: Vec<(i32, i32)> = c
+                        .ops
+                        .iter()
+                        .filter_map(|o| match *o {
+                            Op::Rect { y, h, color, .. } if color == band => Some((y, y + h as i32)),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(painted.len(), 1, "premise: one band");
+                    let want: Vec<i32> = (painted[0].0..painted[0].1).collect();
+                    assert_eq!(found(&m, i, w, h, &s, &gs), want, "item {i} of {}", m.ty);
+                    seen += 1;
+                    let y = want[0] + 1;
+                    for (x, hit) in [(side - 1, None), (side, Some(i)), (w as i32 - side - 1, Some(i)), (w as i32 - side, None)] {
+                        assert_eq!(item_at(&m, x, y, w, h, &s, &gs), hit, "x {x}");
+                    }
+                }
+                assert_eq!(seen, m.items.len());
+            }
+        }
+    }
+
+    /// A menu as a paint leaves it, with a pointer that is free in it.
+    fn painted(mut m: Menu, cap: u32, s: &Sheet, gs: &mut GlyphSource) -> (Menu, u32, u32) {
+        let (w, h) = menu_size(&m, s, gs, cap);
+        m.top = item_window(&m, h, s, gs).0;
+        m.pointer = Pointer::Free;
+        (m, w, h)
+    }
+
+    #[test]
+    fn the_pointer_selects_and_its_press_chooses() {
+        for s in [sheet(), instrument()] {
+            let mut gs = GlyphSource::new_vendored(64);
+            let (mut m, w, h) = painted(tile_menu(7, "ut", 3, true), 900, &s, &mut gs);
+            let at: Vec<(i32, i32)> = (0..4).map(|i| (w as i32 / 2, found(&m, i, w, h, &s, &gs)[0])).collect();
+            let title = (w as i32 / 2, s.ipx(MENU_PAD_Y));
+            assert_eq!((m.point(at[1], w, h, &s, &gs), m.sel), (true, 1));
+            assert!(!m.point(at[1], w, h, &s, &gs), "no news, no repaint");
+            assert!(!m.point(title, w, h, &s, &gs) && m.sel == 1, "beside the rows nothing changes");
+            assert!(!m.point(at[2], w, h, &s, &gs) && m.sel == 1, "a disabled item is not selected");
+            for beside in [at[2], title, (w as i32 / 2, h as i32 - 1)] {
+                assert_eq!((m.press(beside, w, h, &s, &gs), m.sel), (None, 1), "{beside:?}");
+            }
+            // The item under the pointer, whichever the keyboard had selected.
+            assert_eq!(m.press(at[0], w, h, &s, &gs), Some(Action::Internal(String::from("tile restart 7"))));
+        }
+    }
+
+    #[test]
+    fn a_list_stands_still_under_the_pointer() {
+        let (s, mut gs) = (instrument(), GlyphSource::new_vendored(64));
+        let (mut m, w, h) = painted(workspace_menu(&[1, 2, 3, 4, 5, 6, 7, 8, 9], 8), 150, &s, &mut gs);
+        let (top, fit) = item_window(&m, h, &s, &gs);
+        assert!(top > 0 && fit > 1, "premise: the list is scrolled to its end");
+        let y = found(&m, top, w, h, &s, &gs)[0];
+        assert!(m.point((50, y), w, h, &s, &gs));
+        assert_eq!((m.sel, item_window(&m, h, &s, &gs).0), (top, top));
+        assert_eq!(item_at(&m, 50, y, w, h, &s, &gs), Some(top), "the same item is there");
+        // The wheel and a press before the next paint: what was seen is chosen.
+        m.wheel(3);
+        assert!(item_window(&m, h, &s, &gs).0 < top, "premise: the next paint scrolls it");
+        assert_eq!(m.press((50, y), w, h, &s, &gs), Some(m.items[top].action.clone()));
+        m.key(MenuKey::Up);
+        assert_eq!(item_window(&m, h, &s, &gs).0, top - 1, "the keyboard scrolls it by one");
+    }
+
+    /// Every place on two small displays where an object can be clicked twice.
+    #[test]
+    fn a_double_click_on_an_object_chooses_nothing() {
+        for (scale, display) in [(100, (1280, 800)), (150, (1280, 720)), (200, (1280, 800))] {
+            for s in [crate::layout::daylight_sheet(scale), instrument_at(scale)] {
+                let mut gs = GlyphSource::new_vendored(64);
+                let (m, w, h) = painted(build_menu(&parse(include_str!("../../lib/beacon/verbs.default"), false), "path", "/lib/x"), display.1, &s, &mut gs);
+                let first = found(&m, 0, w, h, &s, &gs)[0];
+                let tall = s.ipx(16) as u32;
+                let mut over_an_item = 0;
+                let far = s.ipx(HOLD_SLOP);
+                for y in (0..display.1 - tall).step_by(7) {
+                    for x in [0, 300, display.0 - w / 2, display.0 - 1] {
+                        let mut m = m.clone();
+                        m.pointer = Pointer::Opener;
+                        let at = (x, y + tall / 2);
+                        let to = m.place(at, y, (w, h), display, &s);
+                        // The compositor's part: the rect, and the pointer in it.
+                        let corner = (to.0.min(display.0 - w), to.1.min(display.1 - h));
+                        let route = |p: (i32, i32)| {
+                            ((p.0 - corner.0 as i32).clamp(0, w as i32 - 1), (p.1 - corner.1 as i32).clamp(0, h as i32 - 1))
+                        };
+                        let pointer = (at.0 as i32, at.1 as i32);
+                        assert_eq!(m.pointer, Pointer::Held(route(pointer).0, route(pointer).1));
+                        for (dx, dy) in [(0, 0), (4, 0), (far, 0), (0, 3), (0, -3), (-far, far), (far, -far)] {
+                            let mut m = m.clone();
+                            let drift = route((pointer.0 + dx, pointer.1 + dy));
+                            over_an_item += item_at(&m, drift.0, drift.1, w, h, &s, &gs).is_some() as i32;
+                            assert!(!m.point(drift, w, h, &s, &gs), "{scale} %, {at:?}, drift {dx},{dy}");
+                            assert_eq!((m.press(drift, w, h, &s, &gs), m.sel), (None, 0), "{scale} %, {at:?}, drift {dx},{dy}");
+                        }
+                        // The hand goes to the first item and chooses it, unless it is there.
+                        let go = (w as i32 / 2, first + 1);
+                        let (hx, hy) = route(pointer);
+                        if (go.0 - hx).abs().max((go.1 - hy).abs()) > s.ipx(HOLD_SLOP) {
+                            m.point(go, w, h, &s, &gs);
+                            assert_eq!(m.press(go, w, h, &s, &gs), Some(m.items[0].action.clone()));
+                        }
+                    }
+                }
+                let fits_somewhere = s.profile != libhalcyon::instrument::Profile::Instrument || scale == 100;
+                assert_eq!(over_an_item == 0, fits_somewhere, "premise at {scale} %: {over_an_item}");
+            }
+        }
+    }
+
+    /// A menu that the keyboard opened does not know where the pointer rests.
+    #[test]
+    fn a_tremor_does_not_take_the_choice_from_the_keyboard() {
+        let (s, mut gs) = (instrument(), GlyphSource::new_vendored(64));
+        let (mut m, w, h) = painted(tile_menu(7, "ut", 3, true), 900, &s, &mut gs);
+        m.pointer = tile_menu(7, "ut", 3, true).pointer;
+        assert_eq!(m.place((40, 50), 40, (w, h), (1280, 800), &s), (40, 50));
+        let y = found(&m, 1, w, h, &s, &gs)[4];
+        assert_eq!(m.press((60, y), w, h, &s, &gs), None, "a press where nobody has seen the pointer");
+        for (dx, dy) in [(0, 0), (1, 0), (0, 1), (8, -3), (-8, 8), (0, 0)] {
+            assert!(!m.point((60 + dx, y + dy), w, h, &s, &gs) && m.sel == 0, "{dx},{dy}");
+            assert_eq!(m.press((60 + dx, y + dy), w, h, &s, &gs), None);
+        }
+        assert!(m.point((69, y), w, h, &s, &gs), "nine away: the hand is moving it");
+        assert!(!m.point((60, y), w, h, &s, &gs) && m.sel == 1, "and it stays free");
+        assert_eq!(m.press((60, y), w, h, &s, &gs), Some(Action::Internal(String::from("tile close 7"))));
+    }
+
+    #[test]
+    fn a_menu_that_does_not_fit_below_goes_above_its_object() {
+        let s = sheet();
+        assert_eq!(place_y(700, 100, 690, 800, &s), 700, "just fits");
+        assert_eq!(place_y(701, 100, 690, 800, &s), 690 - 4 - 100);
+        assert_eq!(place_y(701, 100, 104, 800, &s), 0);
+        assert_eq!(place_y(701, 100, 103, 800, &s), 701, "no room above either: the compositor's");
+        assert_eq!(place_y(5, 100, 0, u32::MAX, &s), 5, "a display of unknown size");
     }
 }

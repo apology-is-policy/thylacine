@@ -11,6 +11,8 @@
 //                               declares `org.thylacine.phenotype: linux`.
 //                               Issues ONLY Linux aarch64 numbers, and moves
 //                               real bytes through them.
+//   `viv-pheno-probe linux-offline` — the same without the legs that need a
+//                               socket, in a vivarium that is granted no /net.
 //
 // WHY THIS BINARY TALKS IN RAW `svc` AND EXITS BY HAND. A PHENO_LINUX Proc has
 // no native ABI left: every libthyla-rs call would be fed to the translation
@@ -179,6 +181,20 @@ const CLOCK_PROCESS_CPUTIME_ID: u64 = 2;   // no Thylacine clock -> EINVAL leg
 // A wall clock seeded from the RTC is past this (2023-11-14); a 1970 epoch (the
 // ENOSYS-with-no-write failure mode) is far below it. The threshold IS the leg.
 const WALL_CLOCK_FLOOR_SEC: u64 = 1_700_000_000;
+
+/// Whether `[seconds, rest]`, `rest` of them to a second, is the wall clock: a date, or on a machine without a
+/// clock chip the time since the start (ARCH 22.6), which lies between two readings of MONOTONIC around it.
+fn is_wall_clock(at: [u64; 2], rest: u64, before: [u64; 2], after: [u64; 2]) -> bool {
+    // The readings around it are in nanoseconds, and are cut off as it was.
+    let cut = |m: [u64; 2]| [m[0], m[1] / (1_000_000_000 / rest)];
+    at[1] < rest && (at[0] >= WALL_CLOCK_FLOOR_SEC || (at != [0, 0] && cut(before) <= at && at <= cut(after)))
+}
+
+fn monotonic_now() -> [u64; 2] {
+    let mut m = [0u64; 2];
+    let _ = unsafe { svc3(NR_CLOCK_GETTIME, CLOCK_MONOTONIC, m.as_mut_ptr() as u64, 0) };
+    m
+}
 
 // ---------------------------------------------------------------------------
 // The V-6c signal handler, its trampoline, and the evidence it leaves behind.
@@ -566,6 +582,7 @@ const MADV_WILLNEED: u64 = 3;
 const MADV_DONTNEED: u64 = 4;
 const MADV_FREE: u64 = 8;
 const MADV_DONTFORK: u64 = 10;
+const MADV_POPULATE_WRITE: u64 = 23;
 
 const AT_FDCWD: u64 = (-100i64) as u64;
 const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
@@ -1192,7 +1209,8 @@ unsafe fn stamp_disarm(rep: i64) {
 }
 
 /// The linux-mode body: raw Linux numbers only, no allocation, never returns.
-unsafe fn run_linux() -> ! {
+/// Without `net` the container has no /net, and what needs a socket stays out.
+unsafe fn run_linux(net: bool) -> ! {
     // The report channel comes FIRST, because a verdict we cannot deliver is
     // not a verdict. joey truncated this file to a sentinel before the run, so
     // "still the sentinel" is itself a readable outcome (the probe died before
@@ -1448,6 +1466,23 @@ unsafe fn run_linux() -> ! {
     bw.write_volatile(0x5a);
     leg!(rep, svc3(NR_MADVISE, bw as u64, 4096, MADV_DONTNEED) == NEG_ENOSYS, b"L23s\n");
     leg!(rep, bw.read_volatile() == 0x5a, b"L23t\n");
+    // POPULATE_WRITE is the commit (ARCH 6.5): the pages are there afterwards, zeroed, and one that
+    // was written keeps its bytes. It is not confined to the window. A hole is Linux's ENOMEM, and a
+    // mapping that may not be written EINVAL. A kernel that did nothing and answered 0 would pass
+    // every leg but tg and ti; that the pages are there is commit.linux_populate's to show.
+    let pw = svc6(NR_MMAP, 0, 4 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON,
+                  (-1i64) as u64, 0);
+    leg!(rep, pw > 0 && !(-4095..0).contains(&pw), b"L23ta\n");
+    ((pw + 4096) as *mut u64).write_volatile(0xDEAD_BEEF);
+    leg!(rep, svc3(NR_MADVISE, pw as u64, 4 * 4096, MADV_POPULATE_WRITE) == 0, b"L23tb\n");
+    leg!(rep, ((pw + 4096) as *const u64).read_volatile() == 0xDEAD_BEEF, b"L23tc\n");
+    leg!(rep, ((pw + 3 * 4096) as *const u64).read_volatile() == 0, b"L23td\n");
+    leg!(rep, svc3(NR_MADVISE, bw as u64, 4096, MADV_POPULATE_WRITE) == 0, b"L23te\n");
+    leg!(rep, bw.read_volatile() == 0x5a, b"L23tf\n");
+    leg!(rep, svc3(NR_MADVISE, 0x50000000, 4096, MADV_POPULATE_WRITE) == NEG_ENOMEM, b"L23tg\n");
+    leg!(rep, svc3(NR_MPROTECT, pw as u64, 4096, PROT_READ) == 0, b"L23th\n");
+    leg!(rep, svc3(NR_MADVISE, pw as u64, 4 * 4096, MADV_POPULATE_WRITE) == NEG_EINVAL, b"L23ti\n");
+    let _ = svc3(NR_MUNMAP, pw as u64, 4 * 4096, 0);
     let _ = svc3(NR_MUNMAP, n as u64, 4096, 0);
 
     // Shared anonymous memory (votes 117 + 119, VIVARIUM 6.21): MAP_SHARED|
@@ -2172,8 +2207,8 @@ unsafe fn run_linux() -> ! {
     let _ = svc4(NR_RT_SIGPROCMASK, SIG_BLOCK, &set as *const u64 as u64, 0, 8);
 
     // --- V-5a: sockets -----------------------------------------------------
-    // The container's manifest grants /net, so these run against the LIVE netd
-    // through the guest's own territory -- which is the point: a translated
+    // With `net` the container's manifest grants /net, so these run against the LIVE
+    // netd through the guest's own territory -- which is the point: a translated
     // socket call reaches exactly what this Proc could reach by opening /net
     // by hand (I-43), and nothing more.
 
@@ -2190,32 +2225,7 @@ unsafe fn run_linux() -> ! {
         svc3(NR_SOCKET, AF_INET, SOCK_SEQPACKET, 0) == -EPROTONOSUPPORT,
         b"L40\n"
     );
-    // N-1a: SOCK_NONBLOCK/SOCK_CLOEXEC are ADMITTED now (musl's DNS socket asks
-    // for both). The flags are applied to the ctl fd -- a nonblock socket gets
-    // EAGAIN, an un-cloexec'd one leaks across exec -- rather than refused.
-    // socket() with them succeeds; close the fd so the leg leaks nothing.
-    let nbfd = svc3(NR_SOCKET, AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
-    leg!(rep, nbfd >= 0, b"L41\n");
-    if nbfd >= 0 {
-        svc3(NR_CLOSE, nbfd as u64, 0, 0);
-    }
-
-    // A real UDP socket. UDP is the deterministic choice: netd's udp_connect
-    // binds a local port and records the remote with NO handshake, so this
-    // proves the whole path without needing a peer or a live network.
-    let sfd = svc3(NR_SOCKET, AF_INET, SOCK_DGRAM, 0);
-    leg!(rep, sfd >= 0, b"L42\n");
-
-    // The fd currently denotes the connection's `ctl` file. Record its qid.
-    let mut cst = core::mem::zeroed::<LinuxStat>();
-    leg!(
-        rep,
-        svc3(NR_FSTAT, sfd as u64, &mut cst as *mut LinuxStat as u64, 0) == 0,
-        b"L43\n"
-    );
-    let ctl_ino = cst.st_ino;
-
-    // connect() to 127.0.0.1:9 (discard). sockaddr_in: family LE, port NETWORK
+    // 127.0.0.1:9 (discard), for connect(). sockaddr_in: family LE, port NETWORK
     // order, then the four address octets.
     let sa: [u8; 16] = [
         AF_INET as u8, 0, // sin_family
@@ -2223,266 +2233,376 @@ unsafe fn run_linux() -> ! {
         127, 0, 0, 1, // sin_addr
         0, 0, 0, 0, 0, 0, 0, 0,
     ];
-    leg!(
-        rep,
-        svc3(NR_CONNECT, sfd as u64, sa.as_ptr() as u64, sa.len() as u64) == 0,
-        b"L44\n"
-    );
-
-    // THE FD IDENTITY CHANGE, observed. The same fd number now denotes the
-    // connection's `data` file -- a DIFFERENT object with a different qid. This
-    // is the mechanism the whole design rests on: after this point read/write
-    // on this fd are untranslated T1 rows on an ordinary Spoor.
-    let mut dst = core::mem::zeroed::<LinuxStat>();
-    leg!(
-        rep,
-        svc3(NR_FSTAT, sfd as u64, &mut dst as *mut LinuxStat as u64, 0) == 0,
-        b"L45\n"
-    );
-    leg!(rep, dst.st_ino != ctl_ino, b"L46\n");
-
-    // A second connect is EISCONN, which means the socktab state advanced --
-    // not merely that the fd changed.
-    leg!(
-        rep,
-        svc3(NR_CONNECT, sfd as u64, sa.as_ptr() as u64, sa.len() as u64) == -EISCONN,
-        b"L47\n"
-    );
-
-    // connect() on an fd that is not a socket is ENOTSOCK, not a dial written
-    // to some unrelated file.
-    leg!(
-        rep,
-        svc3(NR_CONNECT, rep as u64, sa.as_ptr() as u64, sa.len() as u64) == -ENOTSOCK,
-        b"L48\n"
-    );
-
-    // THE CLOSE HOOK, live. Close the socket, then confirm the fd index no
-    // longer resolves to a socket. Without the hook the entry would survive,
-    // and a later connect() on whatever reused this index would dial a
-    // stranger's connection. EBADF, not ENOTSOCK: the socket arms split the
-    // two the way Linux does (a closed fd fails the fd lookup first), and the
-    // split keeps the discrimination -- the row is consulted BEFORE the fd
-    // liveness, so a surviving stale row would make connect proceed, never
-    // answer EBADF.
-    leg!(rep, svc3(NR_CLOSE, sfd as u64, 0, 0) == 0, b"L49\n");
-    leg!(
-        rep,
-        svc3(NR_CONNECT, sfd as u64, sa.as_ptr() as u64, sa.len() as u64) == -EBADF,
-        b"L50\n"
-    );
-
-    // And the table recycles: a fresh socket still works after the close.
-    let sfd2 = svc3(NR_SOCKET, AF_INET, SOCK_DGRAM, 0);
-    leg!(rep, sfd2 >= 0, b"L51\n");
-    leg!(rep, svc3(NR_CLOSE, sfd2 as u64, 0, 0) == 0, b"L52\n");
-
-    // --- V-5b: the server path ---------------------------------------------
-    // THE WHOLE ROUND-TRIP RUNS IN THIS ONE SINGLE-THREADED PROCESS, which is
-    // not a shortcut but the only shape available: a PHENO_LINUX Proc cannot
-    // spawn a peer THREAD (the clone row admits the fork and vfork shapes only,
-    // never CLONE_THREAD -- #158; and it CAN fork since L-6a, which this comment
-    // used to deny). A forked child would be a separate Proc with its own
-    // socktab, so it could not serve as the peer this leg would need. It works
-    // because TCP establishes in netd's STACK, not in accept(): the client's
-    // connect() completes the handshake against the announced listener, and
-    // the server's accept() then finds the connection already waiting. That is
-    // exactly what a listen backlog is.
-
-    // The refusals first, none of which touch /net.
-    leg!(rep, svc3(NR_BIND, rep as u64, 0, 0) == -ENOTSOCK, b"L53\n");
-    leg!(rep, svc3(NR_LISTEN, rep as u64, 1, 0) == -ENOTSOCK, b"L54\n");
-    leg!(rep, svc3(NR_ACCEPT, rep as u64, 0, 0) == -ENOTSOCK, b"L55\n");
-
-    // A UDP socket cannot listen: netd's walk has no `listen` file outside
-    // /net/tcp, and ctl_announce refuses a non-TCP slot outright.
-    let ufd = svc3(NR_SOCKET, AF_INET, SOCK_DGRAM, 0);
-    leg!(rep, ufd >= 0, b"L56\n");
-    leg!(rep, svc3(NR_LISTEN, ufd as u64, 1, 0) == -EOPNOTSUPP, b"L57\n");
-    leg!(rep, svc3(NR_CLOSE, ufd as u64, 0, 0) == 0, b"L58\n");
-
-    // The server. bind() is REMEMBERED, not written -- netd has no bind verb,
-    // so nothing has reached it yet at this point.
-    let srv = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
-    leg!(rep, srv >= 0, b"L59\n");
-
-    // An unbound TCP socket cannot listen either: Linux would auto-bind an
-    // ephemeral port, netd's announce parser rejects port 0, and inventing one
-    // would be a translation the guest did not ask for. So it DECLINES.
-    leg!(rep, svc3(NR_LISTEN, srv as u64, 1, 0) == -EOPNOTSUPP, b"L60\n");
-
-    // 127.0.0.1:7789. The address must be EXPLICIT loopback, not INADDR_ANY:
-    // netd migrates an explicitly-announced 127.x listener onto its loopback
-    // stack, while a `*` listener stays on the NIC and never sees this
-    // connect. The wildcard/concrete split in the announce builder is what
-    // makes that reachable.
-    let srv_sa: [u8; 16] = [
-        AF_INET as u8, 0, // sin_family
-        0x1E, 0x6D, // sin_port = 7789, network order
-        127, 0, 0, 1, // sin_addr
-        0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    leg!(
-        rep,
-        svc3(NR_BIND, srv as u64, srv_sa.as_ptr() as u64, srv_sa.len() as u64) == 0,
-        b"L61\n"
-    );
-
-    // accept() before listen() is EINVAL -- and, critically, does NOT block.
-    leg!(rep, svc3(NR_ACCEPT, srv as u64, 0, 0) == -22, b"L62\n");
-
-    leg!(rep, svc3(NR_LISTEN, srv as u64, 1, 0) == 0, b"L63\n");
-    // A repeat listen() is a POSIX success, not an error.
-    leg!(rep, svc3(NR_LISTEN, srv as u64, 5, 0) == 0, b"L64\n");
-
-    // accept4 with flags is REFUSED for the same reason socket() refuses
-    // SOCK_NONBLOCK: a guest that asked for a non-blocking accepted socket and
-    // got a blocking one blocks where it expected EAGAIN.
-    leg!(
-        rep,
-        svc4(NR_ACCEPT4, srv as u64, 0, 0, SOCK_NONBLOCK) == -22,
-        b"L65\n"
-    );
-
-    // The client. A CONSTRAINED bind before connect() must be DECLINED rather
-    // than silently ignored: netd's dial verb carries only the remote endpoint,
-    // so honouring a source port is impossible and pretending to would be the
-    // mistranslation the argument domain forbids.
-    let cbad = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
-    leg!(rep, cbad >= 0, b"L66\n");
-    let cb_sa: [u8; 16] = [AF_INET as u8, 0, 0x30, 0x39, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    leg!(
-        rep,
-        svc3(NR_BIND, cbad as u64, cb_sa.as_ptr() as u64, cb_sa.len() as u64) == 0,
-        b"L67\n"
-    );
-    leg!(
-        rep,
-        svc3(NR_CONNECT, cbad as u64, srv_sa.as_ptr() as u64, srv_sa.len() as u64)
-            == -EOPNOTSUPP,
-        b"L68\n"
-    );
-    leg!(rep, svc3(NR_CLOSE, cbad as u64, 0, 0) == 0, b"L69\n");
-
-    // The real client. This connect completes the handshake against the
-    // listener, so the server's accept below has a connection waiting.
-    let cli = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
-    leg!(rep, cli >= 0, b"L70\n");
-    leg!(
-        rep,
-        svc3(NR_CONNECT, cli as u64, srv_sa.as_ptr() as u64, srv_sa.len() as u64) == 0,
-        b"L71\n"
-    );
-
-    // THE ACCEPT. Returns a NEW fd -- unlike connect, which swaps in place --
-    // and fills the peer address as a value-result parameter.
-    let mut peer: [u8; 16] = [0xAA; 16];
-    // NOT 16. addrlen is value-result, so seeding it with the answer would make
-    // the "plen == 16" leg below satisfiable by a kernel that never writes it.
-    // 0xFFFF is a large-enough capacity for the full copy AND a value only the
-    // kernel can turn into 16.
-    let mut plen: u32 = 0xFFFF;
-    let afd = svc3(
-        NR_ACCEPT,
-        srv as u64,
-        peer.as_mut_ptr() as u64,
-        &mut plen as *mut u32 as u64,
-    );
-    leg!(rep, afd >= 0, b"L72\n");
-    leg!(rep, afd != srv && afd != cli, b"L73\n");
-    // The peer address was written: AF_INET, and the loopback address the
-    // client dialled from. Its PORT is ephemeral, so only the family and
-    // address are asserted -- asserting a port netd chose would be asserting
-    // netd's allocator, not this translation.
-    leg!(rep, plen == 16, b"L74\n");
-    leg!(rep, peer[0] == AF_INET as u8 && peer[1] == 0, b"L75\n");
-    leg!(
-        rep,
-        peer[4] == 127 && peer[5] == 0 && peer[6] == 0 && peer[7] == 1,
-        b"L76\n"
-    );
-
-    // THE BYTES CROSS. Both fds now denote `data` files, so these are
-    // untranslated T1 read/write -- which is the point of the whole design:
-    // once a socket is connected, the hot path has no socket code in it.
-    let msg = b"v5b";
-    leg!(
-        rep,
-        svc3(NR_WRITE, cli as u64, msg.as_ptr() as u64, msg.len() as u64) == 3,
-        b"L77\n"
-    );
-    let mut got = [0u8; 8];
-    let n = svc3(NR_READ, afd as u64, got.as_mut_ptr() as u64, got.len() as u64);
-    leg!(rep, n == 3, b"L78\n");
-    leg!(rep, got[0] == b'v' && got[1] == b'5' && got[2] == b'b', b"L79\n");
-
-    // And back the other way, so the accepted fd is proven writable too.
-    let msg2 = b"ok";
-    leg!(
-        rep,
-        svc3(NR_WRITE, afd as u64, msg2.as_ptr() as u64, msg2.len() as u64) == 2,
-        b"L80\n"
-    );
-    let mut got2 = [0u8; 8];
-    let n2 = svc3(NR_READ, cli as u64, got2.as_mut_ptr() as u64, got2.len() as u64);
-    leg!(rep, n2 == 2, b"L81\n");
-    leg!(rep, got2[0] == b'o' && got2[1] == b'k', b"L82\n");
-
-    // --- the socktab across images (operator-voted A, 2026-08-18: COPY at
-    // fork, ALIAS on dup/dup3/F_DUPFD; VIVARIUM 5.5.2) ------------------------
-    // fork -> the CHILD serves the accepted connection. `afd` is a socket to
-    // the child only if fork COPIED its row: listen() on a tracked CONNECTED
-    // fd answers EINVAL (L83's idiom below), on an untracked one ENOTSOCK --
-    // and read/write cannot tell the two apart (T1 rows on a real Spoor),
-    // which is why the listen probe is the discriminator. The child then
-    // writes on it and the parent reads the bytes off `cli`: the
-    // accept-then-fork server shape, end to end. The child's exit status is
-    // the verdict; its own table dies with it.
-    let fk2 = svc6(NR_CLONE, SIGCHLD, 0, 0, 0, 0, 0);
-    if fk2 == 0 {
-        let tracked = svc3(NR_LISTEN, afd as u64, 1, 0) == -22;
-        let m3 = b"fk";
-        let wrote = svc3(NR_WRITE, afd as u64, m3.as_ptr() as u64, m3.len() as u64) == 2;
-        linux_exit(if tracked && wrote { 0 } else { 1 })
-    }
-    leg!(rep, fk2 > 0, b"L257\n");
-    let mut fst: i32 = -1;
-    leg!(
-        rep,
-        wait4_r(fk2 as u64, &mut fst as *mut i32 as u64, 0) == fk2
-            && (fst & 0x7f) == 0 && ((fst >> 8) & 0xff) == 0,
-        b"L258\n"
-    );
-    let mut got3 = [0u8; 8];
-    leg!(
-        rep,
-        svc3(NR_READ, cli as u64, got3.as_mut_ptr() as u64, got3.len() as u64) == 2
-            && got3[0] == b'f' && got3[1] == b'k',
-        b"L259\n"
-    );
-    // The parent's own row survived the child's exit: the child's table was
-    // its own copy, so its death dropped ITS rows, not ours.
-    leg!(rep, svc3(NR_LISTEN, afd as u64, 1, 0) == -22, b"L260\n");
-
-    // dup(): the alias is a tracked socket; closing it leaves the original
-    // (each alias carries its own row, so the close hook drops only its own).
     const NR_DUP: u64 = 23;
-    let d1 = svc3(NR_DUP, afd as u64, 0, 0);
-    leg!(rep, d1 >= 0 && d1 != afd, b"L261\n");
-    leg!(rep, svc3(NR_LISTEN, d1 as u64, 1, 0) == -22, b"L262\n");
-    leg!(rep, svc3(NR_CLOSE, d1 as u64, 0, 0) == 0, b"L263\n");
-    leg!(rep, svc3(NR_LISTEN, afd as u64, 1, 0) == -22, b"L264\n");
-    // dup3(): the inetd idiom, dup2(connfd, N) onto a fixed number (29: above
-    // every fd this probe holds).
-    leg!(rep, svc3(NR_DUP3, afd as u64, 29, 0) == 29, b"L265\n");
-    leg!(rep, svc3(NR_LISTEN, 29, 1, 0) == -22, b"L266\n");
-    leg!(rep, svc3(NR_CLOSE, 29, 0, 0) == 0, b"L267\n");
-    // F_DUPFD: the same rule through fcntl.
-    let d3 = svc3(NR_FCNTL, afd as u64, F_DUPFD, 30);
-    leg!(rep, d3 >= 30, b"L268\n");
-    leg!(rep, svc3(NR_LISTEN, d3 as u64, 1, 0) == -22, b"L269\n");
-    leg!(rep, svc3(NR_CLOSE, d3 as u64, 0, 0) == 0, b"L270\n");
-    leg!(rep, svc3(NR_LISTEN, afd as u64, 1, 0) == -22, b"L271\n");
+    const F_GETFL: u64 = 3;
+    if net {
+        // N-1a: SOCK_NONBLOCK/SOCK_CLOEXEC are ADMITTED now (musl's DNS socket asks
+        // for both). The flags are applied to the ctl fd -- a nonblock socket gets
+        // EAGAIN, an un-cloexec'd one leaks across exec -- rather than refused.
+        // socket() with them succeeds; close the fd so the leg leaks nothing.
+        let nbfd = svc3(NR_SOCKET, AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        leg!(rep, nbfd >= 0, b"L41\n");
+        if nbfd >= 0 {
+            svc3(NR_CLOSE, nbfd as u64, 0, 0);
+        }
+
+        // A real UDP socket. UDP is the deterministic choice: netd's udp_connect
+        // binds a local port and records the remote with NO handshake, so this
+        // proves the whole path without needing a peer or a live network.
+        let sfd = svc3(NR_SOCKET, AF_INET, SOCK_DGRAM, 0);
+        leg!(rep, sfd >= 0, b"L42\n");
+
+        // The fd currently denotes the connection's `ctl` file. Record its qid.
+        let mut cst = core::mem::zeroed::<LinuxStat>();
+        leg!(
+            rep,
+            svc3(NR_FSTAT, sfd as u64, &mut cst as *mut LinuxStat as u64, 0) == 0,
+            b"L43\n"
+        );
+        let ctl_ino = cst.st_ino;
+
+        leg!(
+            rep,
+            svc3(NR_CONNECT, sfd as u64, sa.as_ptr() as u64, sa.len() as u64) == 0,
+            b"L44\n"
+        );
+
+        // THE FD IDENTITY CHANGE, observed. The same fd number now denotes the
+        // connection's `data` file -- a DIFFERENT object with a different qid. This
+        // is the mechanism the whole design rests on: after this point read/write
+        // on this fd are untranslated T1 rows on an ordinary Spoor.
+        let mut dst = core::mem::zeroed::<LinuxStat>();
+        leg!(
+            rep,
+            svc3(NR_FSTAT, sfd as u64, &mut dst as *mut LinuxStat as u64, 0) == 0,
+            b"L45\n"
+        );
+        leg!(rep, dst.st_ino != ctl_ino, b"L46\n");
+
+        // A second connect is EISCONN, which means the socktab state advanced --
+        // not merely that the fd changed.
+        leg!(
+            rep,
+            svc3(NR_CONNECT, sfd as u64, sa.as_ptr() as u64, sa.len() as u64) == -EISCONN,
+            b"L47\n"
+        );
+
+        // connect() on an fd that is not a socket is ENOTSOCK, not a dial written
+        // to some unrelated file.
+        leg!(
+            rep,
+            svc3(NR_CONNECT, rep as u64, sa.as_ptr() as u64, sa.len() as u64) == -ENOTSOCK,
+            b"L48\n"
+        );
+
+        // THE CLOSE HOOK, live. Close the socket, then confirm the fd index no
+        // longer resolves to a socket. Without the hook the entry would survive,
+        // and a later connect() on whatever reused this index would dial a
+        // stranger's connection. EBADF, not ENOTSOCK: the socket arms split the
+        // two the way Linux does (a closed fd fails the fd lookup first), and the
+        // split keeps the discrimination -- the row is consulted BEFORE the fd
+        // liveness, so a surviving stale row would make connect proceed, never
+        // answer EBADF.
+        leg!(rep, svc3(NR_CLOSE, sfd as u64, 0, 0) == 0, b"L49\n");
+        leg!(
+            rep,
+            svc3(NR_CONNECT, sfd as u64, sa.as_ptr() as u64, sa.len() as u64) == -EBADF,
+            b"L50\n"
+        );
+
+        // And the table recycles: a fresh socket still works after the close.
+        let sfd2 = svc3(NR_SOCKET, AF_INET, SOCK_DGRAM, 0);
+        leg!(rep, sfd2 >= 0, b"L51\n");
+        leg!(rep, svc3(NR_CLOSE, sfd2 as u64, 0, 0) == 0, b"L52\n");
+
+        // --- V-5b: the server path ---------------------------------------------
+        // THE WHOLE ROUND-TRIP RUNS IN THIS ONE SINGLE-THREADED PROCESS, which is
+        // not a shortcut but the only shape available: a PHENO_LINUX Proc cannot
+        // spawn a peer THREAD (the clone row admits the fork and vfork shapes only,
+        // never CLONE_THREAD -- #158; and it CAN fork since L-6a, which this comment
+        // used to deny). A forked child would be a separate Proc with its own
+        // socktab, so it could not serve as the peer this leg would need. It works
+        // because TCP establishes in netd's STACK, not in accept(): the client's
+        // connect() completes the handshake against the announced listener, and
+        // the server's accept() then finds the connection already waiting. That is
+        // exactly what a listen backlog is.
+
+        // The refusals first, none of which touch /net.
+        leg!(rep, svc3(NR_BIND, rep as u64, 0, 0) == -ENOTSOCK, b"L53\n");
+        leg!(rep, svc3(NR_LISTEN, rep as u64, 1, 0) == -ENOTSOCK, b"L54\n");
+        leg!(rep, svc3(NR_ACCEPT, rep as u64, 0, 0) == -ENOTSOCK, b"L55\n");
+
+        // A UDP socket cannot listen: netd's walk has no `listen` file outside
+        // /net/tcp, and ctl_announce refuses a non-TCP slot outright.
+        let ufd = svc3(NR_SOCKET, AF_INET, SOCK_DGRAM, 0);
+        leg!(rep, ufd >= 0, b"L56\n");
+        leg!(rep, svc3(NR_LISTEN, ufd as u64, 1, 0) == -EOPNOTSUPP, b"L57\n");
+        leg!(rep, svc3(NR_CLOSE, ufd as u64, 0, 0) == 0, b"L58\n");
+
+        // The server. bind() is REMEMBERED, not written -- netd has no bind verb,
+        // so nothing has reached it yet at this point.
+        let srv = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
+        leg!(rep, srv >= 0, b"L59\n");
+
+        // An unbound TCP socket cannot listen either: Linux would auto-bind an
+        // ephemeral port, netd's announce parser rejects port 0, and inventing one
+        // would be a translation the guest did not ask for. So it DECLINES.
+        leg!(rep, svc3(NR_LISTEN, srv as u64, 1, 0) == -EOPNOTSUPP, b"L60\n");
+
+        // 127.0.0.1:7789. The address must be EXPLICIT loopback, not INADDR_ANY:
+        // netd migrates an explicitly-announced 127.x listener onto its loopback
+        // stack, while a `*` listener stays on the NIC and never sees this
+        // connect. The wildcard/concrete split in the announce builder is what
+        // makes that reachable.
+        let srv_sa: [u8; 16] = [
+            AF_INET as u8, 0, // sin_family
+            0x1E, 0x6D, // sin_port = 7789, network order
+            127, 0, 0, 1, // sin_addr
+            0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        leg!(
+            rep,
+            svc3(NR_BIND, srv as u64, srv_sa.as_ptr() as u64, srv_sa.len() as u64) == 0,
+            b"L61\n"
+        );
+
+        // accept() before listen() is EINVAL -- and, critically, does NOT block.
+        leg!(rep, svc3(NR_ACCEPT, srv as u64, 0, 0) == -22, b"L62\n");
+
+        leg!(rep, svc3(NR_LISTEN, srv as u64, 1, 0) == 0, b"L63\n");
+        // A repeat listen() is a POSIX success, not an error.
+        leg!(rep, svc3(NR_LISTEN, srv as u64, 5, 0) == 0, b"L64\n");
+
+        // accept4 with flags is REFUSED for the same reason socket() refuses
+        // SOCK_NONBLOCK: a guest that asked for a non-blocking accepted socket and
+        // got a blocking one blocks where it expected EAGAIN.
+        leg!(
+            rep,
+            svc4(NR_ACCEPT4, srv as u64, 0, 0, SOCK_NONBLOCK) == -22,
+            b"L65\n"
+        );
+
+        // The client. A CONSTRAINED bind before connect() must be DECLINED rather
+        // than silently ignored: netd's dial verb carries only the remote endpoint,
+        // so honouring a source port is impossible and pretending to would be the
+        // mistranslation the argument domain forbids.
+        let cbad = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
+        leg!(rep, cbad >= 0, b"L66\n");
+        let cb_sa: [u8; 16] = [AF_INET as u8, 0, 0x30, 0x39, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        leg!(
+            rep,
+            svc3(NR_BIND, cbad as u64, cb_sa.as_ptr() as u64, cb_sa.len() as u64) == 0,
+            b"L67\n"
+        );
+        leg!(
+            rep,
+            svc3(NR_CONNECT, cbad as u64, srv_sa.as_ptr() as u64, srv_sa.len() as u64)
+                == -EOPNOTSUPP,
+            b"L68\n"
+        );
+        leg!(rep, svc3(NR_CLOSE, cbad as u64, 0, 0) == 0, b"L69\n");
+
+        // The real client. This connect completes the handshake against the
+        // listener, so the server's accept below has a connection waiting.
+        let cli = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
+        leg!(rep, cli >= 0, b"L70\n");
+        leg!(
+            rep,
+            svc3(NR_CONNECT, cli as u64, srv_sa.as_ptr() as u64, srv_sa.len() as u64) == 0,
+            b"L71\n"
+        );
+
+        // THE ACCEPT. Returns a NEW fd -- unlike connect, which swaps in place --
+        // and fills the peer address as a value-result parameter.
+        let mut peer: [u8; 16] = [0xAA; 16];
+        // NOT 16. addrlen is value-result, so seeding it with the answer would make
+        // the "plen == 16" leg below satisfiable by a kernel that never writes it.
+        // 0xFFFF is a large-enough capacity for the full copy AND a value only the
+        // kernel can turn into 16.
+        let mut plen: u32 = 0xFFFF;
+        let afd = svc3(
+            NR_ACCEPT,
+            srv as u64,
+            peer.as_mut_ptr() as u64,
+            &mut plen as *mut u32 as u64,
+        );
+        leg!(rep, afd >= 0, b"L72\n");
+        leg!(rep, afd != srv && afd != cli, b"L73\n");
+        // The peer address was written: AF_INET, and the loopback address the
+        // client dialled from. Its PORT is ephemeral, so only the family and
+        // address are asserted -- asserting a port netd chose would be asserting
+        // netd's allocator, not this translation.
+        leg!(rep, plen == 16, b"L74\n");
+        leg!(rep, peer[0] == AF_INET as u8 && peer[1] == 0, b"L75\n");
+        leg!(
+            rep,
+            peer[4] == 127 && peer[5] == 0 && peer[6] == 0 && peer[7] == 1,
+            b"L76\n"
+        );
+
+        // THE BYTES CROSS. Both fds now denote `data` files, so these are
+        // untranslated T1 read/write -- which is the point of the whole design:
+        // once a socket is connected, the hot path has no socket code in it.
+        let msg = b"v5b";
+        leg!(
+            rep,
+            svc3(NR_WRITE, cli as u64, msg.as_ptr() as u64, msg.len() as u64) == 3,
+            b"L77\n"
+        );
+        let mut got = [0u8; 8];
+        let n = svc3(NR_READ, afd as u64, got.as_mut_ptr() as u64, got.len() as u64);
+        leg!(rep, n == 3, b"L78\n");
+        leg!(rep, got[0] == b'v' && got[1] == b'5' && got[2] == b'b', b"L79\n");
+
+        // And back the other way, so the accepted fd is proven writable too.
+        let msg2 = b"ok";
+        leg!(
+            rep,
+            svc3(NR_WRITE, afd as u64, msg2.as_ptr() as u64, msg2.len() as u64) == 2,
+            b"L80\n"
+        );
+        let mut got2 = [0u8; 8];
+        let n2 = svc3(NR_READ, cli as u64, got2.as_mut_ptr() as u64, got2.len() as u64);
+        leg!(rep, n2 == 2, b"L81\n");
+        leg!(rep, got2[0] == b'o' && got2[1] == b'k', b"L82\n");
+
+        // --- the socktab across images (operator-voted A, 2026-08-18: COPY at
+        // fork, ALIAS on dup/dup3/F_DUPFD; VIVARIUM 5.5.2) ------------------------
+        // fork -> the CHILD serves the accepted connection. `afd` is a socket to
+        // the child only if fork COPIED its row: listen() on a tracked CONNECTED
+        // fd answers EINVAL (L83's idiom below), on an untracked one ENOTSOCK --
+        // and read/write cannot tell the two apart (T1 rows on a real Spoor),
+        // which is why the listen probe is the discriminator. The child then
+        // writes on it and the parent reads the bytes off `cli`: the
+        // accept-then-fork server shape, end to end. The child's exit status is
+        // the verdict; its own table dies with it.
+        let fk2 = svc6(NR_CLONE, SIGCHLD, 0, 0, 0, 0, 0);
+        if fk2 == 0 {
+            let tracked = svc3(NR_LISTEN, afd as u64, 1, 0) == -22;
+            let m3 = b"fk";
+            let wrote = svc3(NR_WRITE, afd as u64, m3.as_ptr() as u64, m3.len() as u64) == 2;
+            linux_exit(if tracked && wrote { 0 } else { 1 })
+        }
+        leg!(rep, fk2 > 0, b"L257\n");
+        let mut fst: i32 = -1;
+        leg!(
+            rep,
+            wait4_r(fk2 as u64, &mut fst as *mut i32 as u64, 0) == fk2
+                && (fst & 0x7f) == 0 && ((fst >> 8) & 0xff) == 0,
+            b"L258\n"
+        );
+        let mut got3 = [0u8; 8];
+        leg!(
+            rep,
+            svc3(NR_READ, cli as u64, got3.as_mut_ptr() as u64, got3.len() as u64) == 2
+                && got3[0] == b'f' && got3[1] == b'k',
+            b"L259\n"
+        );
+        // The parent's own row survived the child's exit: the child's table was
+        // its own copy, so its death dropped ITS rows, not ours.
+        leg!(rep, svc3(NR_LISTEN, afd as u64, 1, 0) == -22, b"L260\n");
+
+        // dup(): the alias is a tracked socket; closing it leaves the original
+        // (each alias carries its own row, so the close hook drops only its own).
+        let d1 = svc3(NR_DUP, afd as u64, 0, 0);
+        leg!(rep, d1 >= 0 && d1 != afd, b"L261\n");
+        leg!(rep, svc3(NR_LISTEN, d1 as u64, 1, 0) == -22, b"L262\n");
+        leg!(rep, svc3(NR_CLOSE, d1 as u64, 0, 0) == 0, b"L263\n");
+        leg!(rep, svc3(NR_LISTEN, afd as u64, 1, 0) == -22, b"L264\n");
+        // dup3(): the inetd idiom, dup2(connfd, N) onto a fixed number (29: above
+        // every fd this probe holds).
+        leg!(rep, svc3(NR_DUP3, afd as u64, 29, 0) == 29, b"L265\n");
+        leg!(rep, svc3(NR_LISTEN, 29, 1, 0) == -22, b"L266\n");
+        leg!(rep, svc3(NR_CLOSE, 29, 0, 0) == 0, b"L267\n");
+        // F_DUPFD: the same rule through fcntl.
+        let d3 = svc3(NR_FCNTL, afd as u64, F_DUPFD, 30);
+        leg!(rep, d3 >= 30, b"L268\n");
+        leg!(rep, svc3(NR_LISTEN, d3 as u64, 1, 0) == -22, b"L269\n");
+        leg!(rep, svc3(NR_CLOSE, d3 as u64, 0, 0) == 0, b"L270\n");
+        leg!(rep, svc3(NR_LISTEN, afd as u64, 1, 0) == -22, b"L271\n");
+
+        // The accepted fd IS a tracked socket, in CONNECTED state. EINVAL (a
+        // connected socket cannot listen) rather than ENOTSOCK (no entry at all)
+        // is what distinguishes the two -- and it is the ONLY leg that would catch
+        // accept() forgetting to claim its socktab entry, since read/write on the
+        // returned fd work either way (they are untranslated T1 rows on a real
+        // Spoor, indifferent to whether the socket table knows about it).
+        leg!(rep, svc3(NR_LISTEN, afd as u64, 1, 0) == -22, b"L83\n");
+
+        // The listener SURVIVED the accept -- netd re-armed N with a fresh socket
+        // during the swap, so it is still ANNOUNCED. If accept had consumed the
+        // listener, a server could accept exactly one connection ever.
+        leg!(rep, svc3(NR_LISTEN, srv as u64, 1, 0) == 0, b"L84\n");
+
+        // ...and prove it by ACCEPTING A SECOND CONNECTION, which is the claim
+        // `listen() == 0` only gestures at: that asserts the socktab state, this
+        // asserts netd actually re-armed the listening socket.
+        let cli2 = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
+        leg!(rep, cli2 >= 0, b"L85\n");
+        leg!(
+            rep,
+            svc3(NR_CONNECT, cli2 as u64, srv_sa.as_ptr() as u64, srv_sa.len() as u64) == 0,
+            b"L86\n"
+        );
+
+        // A SHORT addrlen, to pin the value-result truncation: the address is
+        // clipped to the caller's buffer, but *addrlen reports the FULL size, so a
+        // Linux caller can tell it was truncated. Byte 8 must stay untouched.
+        let mut peer2: [u8; 16] = [0xBB; 16];
+        let mut plen2: u32 = 8;
+        let afd2 = svc3(
+            NR_ACCEPT,
+            srv as u64,
+            peer2.as_mut_ptr() as u64,
+            &mut plen2 as *mut u32 as u64,
+        );
+        leg!(rep, afd2 >= 0, b"L87\n");
+        leg!(rep, plen2 == 16, b"L88\n");
+        leg!(rep, peer2[0] == AF_INET as u8 && peer2[4] == 127, b"L89\n");
+        leg!(rep, peer2[8] == 0xBB, b"L90\n");
+        leg!(rep, svc3(NR_CLOSE, afd2 as u64, 0, 0) == 0, b"L91\n");
+        leg!(rep, svc3(NR_CLOSE, cli2 as u64, 0, 0) == 0, b"L92\n");
+
+        leg!(rep, svc3(NR_CLOSE, afd as u64, 0, 0) == 0, b"L93\n");
+        leg!(rep, svc3(NR_CLOSE, cli as u64, 0, 0) == 0, b"L94\n");
+        leg!(rep, svc3(NR_CLOSE, srv as u64, 0, 0) == 0, b"L95\n");
+        // The close hook covers the accepted fd too: its socktab entry was claimed
+        // by accept(), so it must be released by close() like any other. Paired
+        // with L83, this brackets the entry's whole life: EINVAL while open,
+        // EBADF once closed (a surviving stale row would answer EINVAL again --
+        // the row is consulted before the fd liveness -- so EBADF is the drop).
+        leg!(rep, svc3(NR_LISTEN, afd as u64, 1, 0) == -EBADF, b"L96\n");
+    } else {
+        // No /net: socket() says so, which is also what shows that this container has none,
+        // and a file is still no socket.
+        leg!(
+            rep,
+            svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0) == NEG_ENOENT
+                && svc3(NR_SOCKET, AF_INET, SOCK_DGRAM, 0) == NEG_ENOENT,
+            b"L377\n"
+        );
+        leg!(
+            rep,
+            svc3(NR_CONNECT, rep as u64, sa.as_ptr() as u64, sa.len() as u64) == -ENOTSOCK
+                && svc3(NR_BIND, rep as u64, 0, 0) == -ENOTSOCK
+                && svc3(NR_LISTEN, rep as u64, 1, 0) == -ENOTSOCK
+                && svc3(NR_ACCEPT, rep as u64, 0, 0) == -ENOTSOCK,
+            b"L378\n"
+        );
+        // A second number for a file has the file's mode, and once it is closed the calls for
+        // sockets say that there is no such descriptor, not that it is no socket.
+        let d = svc3(NR_DUP, rep as u64, 0, 0);
+        leg!(
+            rep,
+            d >= 0
+                && d != rep
+                && svc3(NR_FCNTL, d as u64, F_GETFL, 0) == O_WRONLY as i64
+                && svc3(NR_CLOSE, d as u64, 0, 0) == 0
+                && svc3(NR_CONNECT, d as u64, sa.as_ptr() as u64, sa.len() as u64) == -EBADF
+                && svc3(NR_LISTEN, d as u64, 1, 0) == -EBADF,
+            b"L379\n"
+        );
+    }
 
     // --- two readers blocked on ONE empty pipe (the shared-Spoor sleeper) ---
     // Every pipe end a fork or dup hands out is the SAME kernel object, so
@@ -2529,58 +2649,6 @@ unsafe fn run_linux() -> ! {
         );
     }
     leg!(rep, svc3(NR_CLOSE, prd, 0, 0) == 0, b"L277\n");
-
-    // The accepted fd IS a tracked socket, in CONNECTED state. EINVAL (a
-    // connected socket cannot listen) rather than ENOTSOCK (no entry at all)
-    // is what distinguishes the two -- and it is the ONLY leg that would catch
-    // accept() forgetting to claim its socktab entry, since read/write on the
-    // returned fd work either way (they are untranslated T1 rows on a real
-    // Spoor, indifferent to whether the socket table knows about it).
-    leg!(rep, svc3(NR_LISTEN, afd as u64, 1, 0) == -22, b"L83\n");
-
-    // The listener SURVIVED the accept -- netd re-armed N with a fresh socket
-    // during the swap, so it is still ANNOUNCED. If accept had consumed the
-    // listener, a server could accept exactly one connection ever.
-    leg!(rep, svc3(NR_LISTEN, srv as u64, 1, 0) == 0, b"L84\n");
-
-    // ...and prove it by ACCEPTING A SECOND CONNECTION, which is the claim
-    // `listen() == 0` only gestures at: that asserts the socktab state, this
-    // asserts netd actually re-armed the listening socket.
-    let cli2 = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
-    leg!(rep, cli2 >= 0, b"L85\n");
-    leg!(
-        rep,
-        svc3(NR_CONNECT, cli2 as u64, srv_sa.as_ptr() as u64, srv_sa.len() as u64) == 0,
-        b"L86\n"
-    );
-
-    // A SHORT addrlen, to pin the value-result truncation: the address is
-    // clipped to the caller's buffer, but *addrlen reports the FULL size, so a
-    // Linux caller can tell it was truncated. Byte 8 must stay untouched.
-    let mut peer2: [u8; 16] = [0xBB; 16];
-    let mut plen2: u32 = 8;
-    let afd2 = svc3(
-        NR_ACCEPT,
-        srv as u64,
-        peer2.as_mut_ptr() as u64,
-        &mut plen2 as *mut u32 as u64,
-    );
-    leg!(rep, afd2 >= 0, b"L87\n");
-    leg!(rep, plen2 == 16, b"L88\n");
-    leg!(rep, peer2[0] == AF_INET as u8 && peer2[4] == 127, b"L89\n");
-    leg!(rep, peer2[8] == 0xBB, b"L90\n");
-    leg!(rep, svc3(NR_CLOSE, afd2 as u64, 0, 0) == 0, b"L91\n");
-    leg!(rep, svc3(NR_CLOSE, cli2 as u64, 0, 0) == 0, b"L92\n");
-
-    leg!(rep, svc3(NR_CLOSE, afd as u64, 0, 0) == 0, b"L93\n");
-    leg!(rep, svc3(NR_CLOSE, cli as u64, 0, 0) == 0, b"L94\n");
-    leg!(rep, svc3(NR_CLOSE, srv as u64, 0, 0) == 0, b"L95\n");
-    // The close hook covers the accepted fd too: its socktab entry was claimed
-    // by accept(), so it must be released by close() like any other. Paired
-    // with L83, this brackets the entry's whole life: EINVAL while open,
-    // EBADF once closed (a surviving stale row would answer EINVAL again --
-    // the row is consulted before the fd liveness -- so EBADF is the drop).
-    leg!(rep, svc3(NR_LISTEN, afd as u64, 1, 0) == -EBADF, b"L96\n");
 
     // --- V-5c: readiness ----------------------------------------------------
     // A Linux `struct pollfd` -- and the native one is byte-identical, which is
@@ -2662,128 +2730,130 @@ unsafe fn run_linux() -> ! {
     // be holding a readiness-file fd where it wrote a socket.
     leg!(rep, i64::from(pfd[0].fd) == rep, b"L103\n");
 
-    // Now the real thing: a fresh server + client pair, polled at both ends.
-    let srv3 = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
-    leg!(rep, srv3 >= 0, b"L104\n");
-    // A DIFFERENT port from the V-5b pair above (7789): those listeners are
-    // closed by now, but netd's announce would refuse a live collision, and a
-    // port clash would read as a poll bug rather than the setup error it is.
-    let srv3_sa: [u8; 16] = [
-        AF_INET as u8, 0, // sin_family
-        0x1E, 0x6C, // sin_port = 7788, network order
-        127, 0, 0, 1, // sin_addr
-        0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    leg!(
-        rep,
-        svc3(NR_BIND, srv3 as u64, srv3_sa.as_ptr() as u64, srv3_sa.len() as u64) == 0,
-        b"L105\n"
-    );
-    leg!(rep, svc3(NR_LISTEN, srv3 as u64, 1, 0) == 0, b"L106\n");
+    if net {
+        // Now the real thing: a fresh server + client pair, polled at both ends.
+        let srv3 = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
+        leg!(rep, srv3 >= 0, b"L104\n");
+        // A DIFFERENT port from the V-5b pair above (7789): those listeners are
+        // closed by now, but netd's announce would refuse a live collision, and a
+        // port clash would read as a poll bug rather than the setup error it is.
+        let srv3_sa: [u8; 16] = [
+            AF_INET as u8, 0, // sin_family
+            0x1E, 0x6C, // sin_port = 7788, network order
+            127, 0, 0, 1, // sin_addr
+            0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        leg!(
+            rep,
+            svc3(NR_BIND, srv3 as u64, srv3_sa.as_ptr() as u64, srv3_sa.len() as u64) == 0,
+            b"L105\n"
+        );
+        leg!(rep, svc3(NR_LISTEN, srv3 as u64, 1, 0) == 0, b"L106\n");
 
-    // THE #220 LEG, half one: an announced listener with NO call pending must
-    // NOT report POLLIN. If it did, a select()-loop server would spin calling
-    // accept() on nothing.
-    //
-    // ON ITS OWN THIS LEG PROVES NOTHING -- a kernel that never reported
-    // readiness for anything would pass it. It is meaningful only PAIRED with
-    // L110 below, which shows the same fd DOES report POLLIN once a call
-    // arrives: together they say the signal fires when it should and not when
-    // it should not. (A real timeout, not zero: a zero-timeout call is answered
-    // by netd's snapshot alone, and only a call that waits also shows that no
-    // arm wakes it with a false "ready".)
-    let ts_200ms: [i64; 2] = [0, 200_000_000];
-    pfd[0] = PollFd { fd: srv3 as i32, events: POLLIN, revents: 0 };
-    leg!(
-        rep,
-        svc6(NR_PPOLL, pfd.as_mut_ptr() as u64, 1, ts_200ms.as_ptr() as u64, 0, 8, 0) == 0,
-        b"L107\n"
-    );
+        // THE #220 LEG, half one: an announced listener with NO call pending must
+        // NOT report POLLIN. If it did, a select()-loop server would spin calling
+        // accept() on nothing.
+        //
+        // ON ITS OWN THIS LEG PROVES NOTHING -- a kernel that never reported
+        // readiness for anything would pass it. It is meaningful only PAIRED with
+        // L110 below, which shows the same fd DOES report POLLIN once a call
+        // arrives: together they say the signal fires when it should and not when
+        // it should not. (A real timeout, not zero: a zero-timeout call is answered
+        // by netd's snapshot alone, and only a call that waits also shows that no
+        // arm wakes it with a false "ready".)
+        let ts_200ms: [i64; 2] = [0, 200_000_000];
+        pfd[0] = PollFd { fd: srv3 as i32, events: POLLIN, revents: 0 };
+        leg!(
+            rep,
+            svc6(NR_PPOLL, pfd.as_mut_ptr() as u64, 1, ts_200ms.as_ptr() as u64, 0, 8, 0) == 0,
+            b"L107\n"
+        );
 
-    let cli3 = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
-    leg!(rep, cli3 >= 0, b"L108\n");
-    leg!(
-        rep,
-        svc3(NR_CONNECT, cli3 as u64, srv3_sa.as_ptr() as u64, srv3_sa.len() as u64) == 0,
-        b"L109\n"
-    );
+        let cli3 = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
+        leg!(rep, cli3 >= 0, b"L108\n");
+        leg!(
+            rep,
+            svc3(NR_CONNECT, cli3 as u64, srv3_sa.as_ptr() as u64, srv3_sa.len() as u64) == 0,
+            b"L109\n"
+        );
 
-    // THE #220 LEG, half two, and the reason this chunk touches netd at all.
-    // POSIX defines POLLIN on a listener as "a connection is pending -- accept
-    // will not block". netd computed readiness from can_recv(), which is false
-    // for a listening socket in EVERY state, so this returned 0 forever while a
-    // real client sat connected. A server that polls before accepting -- the
-    // whole point of poll -- could never learn it had a caller.
-    let ts_2s: [i64; 2] = [2, 0];
-    pfd[0] = PollFd { fd: srv3 as i32, events: POLLIN, revents: 0 };
-    leg!(
-        rep,
-        svc6(NR_PPOLL, pfd.as_mut_ptr() as u64, 1, ts_2s.as_ptr() as u64, 0, 8, 0) == 1,
-        b"L110\n"
-    );
-    leg!(rep, pfd[0].revents & POLLIN != 0, b"L111\n");
+        // THE #220 LEG, half two, and the reason this chunk touches netd at all.
+        // POSIX defines POLLIN on a listener as "a connection is pending -- accept
+        // will not block". netd computed readiness from can_recv(), which is false
+        // for a listening socket in EVERY state, so this returned 0 forever while a
+        // real client sat connected. A server that polls before accepting -- the
+        // whole point of poll -- could never learn it had a caller.
+        let ts_2s: [i64; 2] = [2, 0];
+        pfd[0] = PollFd { fd: srv3 as i32, events: POLLIN, revents: 0 };
+        leg!(
+            rep,
+            svc6(NR_PPOLL, pfd.as_mut_ptr() as u64, 1, ts_2s.as_ptr() as u64, 0, 8, 0) == 1,
+            b"L110\n"
+        );
+        leg!(rep, pfd[0].revents & POLLIN != 0, b"L111\n");
 
-    let afd3 = svc3(NR_ACCEPT, srv3 as u64, 0, 0);
-    leg!(rep, afd3 >= 0, b"L112\n");
+        let afd3 = svc3(NR_ACCEPT, srv3 as u64, 0, 0);
+        leg!(rep, afd3 >= 0, b"L112\n");
 
-    // POLLOUT FIRST, and the order is the point: an accepted socket is writable
-    // at once, so this establishes that readiness for THIS fd is being answered
-    // truthfully before anything below asks it to stay silent.
-    //
-    // It also pins the zero-timeout answer (task #98). The kernel asks netd for
-    // a readiness snapshot, which netd answers at once, and decides only after
-    // the answer is in, so a zero-timeout scan of a plainly writable socket
-    // reports it writable although the call never waits. Answer that scan from
-    // anything but the snapshot -- as the kernel did before, from a cache the
-    // freshly opened `ready` fd did not have -- and this leg fails.
-    pfd[0] = PollFd { fd: afd3 as i32, events: POLLOUT, revents: 0 };
-    leg!(
-        rep,
-        svc6(NR_PPOLL, pfd.as_mut_ptr() as u64, 1, ts_zero.as_ptr() as u64, 0, 8, 0) == 1,
-        b"L113\n"
-    );
-    leg!(rep, pfd[0].revents & POLLOUT != 0, b"L114\n");
+        // POLLOUT FIRST, and the order is the point: an accepted socket is writable
+        // at once, so this establishes that readiness for THIS fd is being answered
+        // truthfully before anything below asks it to stay silent.
+        //
+        // It also pins the zero-timeout answer (task #98). The kernel asks netd for
+        // a readiness snapshot, which netd answers at once, and decides only after
+        // the answer is in, so a zero-timeout scan of a plainly writable socket
+        // reports it writable although the call never waits. Answer that scan from
+        // anything but the snapshot -- as the kernel did before, from a cache the
+        // freshly opened `ready` fd did not have -- and this leg fails.
+        pfd[0] = PollFd { fd: afd3 as i32, events: POLLOUT, revents: 0 };
+        leg!(
+            rep,
+            svc6(NR_PPOLL, pfd.as_mut_ptr() as u64, 1, ts_zero.as_ptr() as u64, 0, 8, 0) == 1,
+            b"L113\n"
+        );
+        leg!(rep, pfd[0].revents & POLLOUT != 0, b"L114\n");
 
-    // NOW the silence means something. A connected socket with an empty receive
-    // buffer must TIME OUT on POLLIN -- and this is THE leg that proves the
-    // readiness-file translation, because the socket's own fd names
-    // /net/tcp/N/data, an ordinary dev9p file, and an ordinary file is
-    // ALWAYS-READY. Without the swap to the QTPOLL `ready` sibling this would
-    // return 1 immediately and every poll-driven read would spin.
-    let ts_100ms: [i64; 2] = [0, 100_000_000];
-    pfd[0] = PollFd { fd: afd3 as i32, events: POLLIN, revents: 0 };
-    leg!(
-        rep,
-        svc6(NR_PPOLL, pfd.as_mut_ptr() as u64, 1, ts_100ms.as_ptr() as u64, 0, 8, 0) == 0,
-        b"L115\n"
-    );
-    leg!(rep, pfd[0].revents == 0, b"L116\n");
+        // NOW the silence means something. A connected socket with an empty receive
+        // buffer must TIME OUT on POLLIN -- and this is THE leg that proves the
+        // readiness-file translation, because the socket's own fd names
+        // /net/tcp/N/data, an ordinary dev9p file, and an ordinary file is
+        // ALWAYS-READY. Without the swap to the QTPOLL `ready` sibling this would
+        // return 1 immediately and every poll-driven read would spin.
+        let ts_100ms: [i64; 2] = [0, 100_000_000];
+        pfd[0] = PollFd { fd: afd3 as i32, events: POLLIN, revents: 0 };
+        leg!(
+            rep,
+            svc6(NR_PPOLL, pfd.as_mut_ptr() as u64, 1, ts_100ms.as_ptr() as u64, 0, 8, 0) == 0,
+            b"L115\n"
+        );
+        leg!(rep, pfd[0].revents == 0, b"L116\n");
 
-    // And once the peer sends, POLLIN arrives -- through the DEFERRED path,
-    // since the bytes are not there when the poll parks.
-    leg!(
-        rep,
-        svc3(NR_WRITE, cli3 as u64, b"hi".as_ptr() as u64, 2) == 2,
-        b"L117\n"
-    );
-    pfd[0] = PollFd { fd: afd3 as i32, events: POLLIN, revents: 0 };
-    leg!(
-        rep,
-        svc6(NR_PPOLL, pfd.as_mut_ptr() as u64, 1, ts_2s.as_ptr() as u64, 0, 8, 0) == 1,
-        b"L118\n"
-    );
-    leg!(rep, pfd[0].revents & POLLIN != 0, b"L119\n");
-    let mut got3 = [0u8; 8];
-    leg!(
-        rep,
-        svc3(NR_READ, afd3 as u64, got3.as_mut_ptr() as u64, got3.len() as u64) == 2,
-        b"L120\n"
-    );
-    leg!(rep, got3[0] == b'h' && got3[1] == b'i', b"L121\n");
+        // And once the peer sends, POLLIN arrives -- through the DEFERRED path,
+        // since the bytes are not there when the poll parks.
+        leg!(
+            rep,
+            svc3(NR_WRITE, cli3 as u64, b"hi".as_ptr() as u64, 2) == 2,
+            b"L117\n"
+        );
+        pfd[0] = PollFd { fd: afd3 as i32, events: POLLIN, revents: 0 };
+        leg!(
+            rep,
+            svc6(NR_PPOLL, pfd.as_mut_ptr() as u64, 1, ts_2s.as_ptr() as u64, 0, 8, 0) == 1,
+            b"L118\n"
+        );
+        leg!(rep, pfd[0].revents & POLLIN != 0, b"L119\n");
+        let mut got3 = [0u8; 8];
+        leg!(
+            rep,
+            svc3(NR_READ, afd3 as u64, got3.as_mut_ptr() as u64, got3.len() as u64) == 2,
+            b"L120\n"
+        );
+        leg!(rep, got3[0] == b'h' && got3[1] == b'i', b"L121\n");
 
-    leg!(rep, svc3(NR_CLOSE, afd3 as u64, 0, 0) == 0, b"L122\n");
-    leg!(rep, svc3(NR_CLOSE, cli3 as u64, 0, 0) == 0, b"L123\n");
-    leg!(rep, svc3(NR_CLOSE, srv3 as u64, 0, 0) == 0, b"L124\n");
+        leg!(rep, svc3(NR_CLOSE, afd3 as u64, 0, 0) == 0, b"L122\n");
+        leg!(rep, svc3(NR_CLOSE, cli3 as u64, 0, 0) == 0, b"L123\n");
+        leg!(rep, svc3(NR_CLOSE, srv3 as u64, 0, 0) == 0, b"L124\n");
+    }
 
     // --- V-5c-2: pselect6, the fd_set reshape -------------------------------
     // Three 1024-bit bitmaps in, one pollfd array out, three bitmaps back. The
@@ -2920,74 +2990,76 @@ unsafe fn run_linux() -> ! {
         b"L134\n"
     );
 
-    // --- V-5d SA-2: pselect6 over a REAL SOCKET -----------------------------
-    // Every leg above uses `rep`, an ordinary file -- which is never translated,
-    // so `opened[i]` stays -1 and the fd in the pollfd array is never rewritten.
-    // That makes all of them blind to the restore in viv_poll_translated, and
-    // L103 above (which claims to test it) blind for the same reason: it also
-    // polls a regular file. Delete the restore loop and the whole gate stays
-    // green -- which is why these legs exist.
-    //
-    // A socket fd IS translated: the kernel opens the connection's `ready`
-    // sibling and polls THAT. For ppoll the substitution is invisible (only
-    // `revents` is written back), but pselect6 uses the pollfd's fd as the BIT
-    // INDEX, so an unrestored array reports the READINESS handle's number as
-    // the ready fd -- a number the guest never opened.
-    let psock = svc3(NR_SOCKET, AF_INET, SOCK_DGRAM, 0);
-    leg!(rep, psock >= 0, b"L135\n");
-    leg!(
-        rep,
-        svc3(NR_CONNECT, psock as u64, sa.as_ptr() as u64, sa.len() as u64) == 0,
-        b"L136\n"
-    );
-
-    // A real timeout, though zero would now do: the leg is about the restored
-    // fd numbers, and L113 already owns the zero-timeout answer (task #98).
     let ts_200: [i64; 2] = [0, 200_000_000];
-    wrset = [0; 16];
-    wrset[(psock as usize) / 64] = 1u64 << ((psock as usize) % 64);
-    leg!(
-        rep,
-        svc6(
-            NR_PSELECT6,
-            (psock + 1) as u64,
-            0,
-            wrset.as_mut_ptr() as u64,
-            0,
-            ts_200.as_ptr() as u64,
-            0,
-        ) == 1,
-        b"L137\n"
-    );
-    // THE RESTORE PROOF. The bit that came back must be the SOCKET's, not the
-    // readiness handle's.
-    leg!(
-        rep,
-        wrset[(psock as usize) / 64] & (1u64 << ((psock as usize) % 64)) != 0,
-        b"L138\n"
-    );
+    if net {
+        // --- V-5d SA-2: pselect6 over a REAL SOCKET -----------------------------
+        // Every leg above uses `rep`, an ordinary file -- which is never translated,
+        // so `opened[i]` stays -1 and the fd in the pollfd array is never rewritten.
+        // That makes all of them blind to the restore in viv_poll_translated, and
+        // L103 above (which claims to test it) blind for the same reason: it also
+        // polls a regular file. Delete the restore loop and the whole gate stays
+        // green -- which is why these legs exist.
+        //
+        // A socket fd IS translated: the kernel opens the connection's `ready`
+        // sibling and polls THAT. For ppoll the substitution is invisible (only
+        // `revents` is written back), but pselect6 uses the pollfd's fd as the BIT
+        // INDEX, so an unrestored array reports the READINESS handle's number as
+        // the ready fd -- a number the guest never opened.
+        let psock = svc3(NR_SOCKET, AF_INET, SOCK_DGRAM, 0);
+        leg!(rep, psock >= 0, b"L135\n");
+        leg!(
+            rep,
+            svc3(NR_CONNECT, psock as u64, sa.as_ptr() as u64, sa.len() as u64) == 0,
+            b"L136\n"
+        );
 
-    // THE OVERWRITE PROOF, which L129 could not give: a bit set GOING IN for an
-    // fd that does not become ready must come home CLEAR. A connected UDP socket
-    // with nothing sent to it is writable but not readable, so asking about the
-    // read side alone is a wait that times out -- and the bit must be gone.
-    rdset = [0; 16];
-    rdset[(psock as usize) / 64] = 1u64 << ((psock as usize) % 64);
-    leg!(
-        rep,
-        svc6(
-            NR_PSELECT6,
-            (psock + 1) as u64,
-            rdset.as_mut_ptr() as u64,
-            0,
-            0,
-            ts_200.as_ptr() as u64,
-            0,
-        ) == 0,
-        b"L139\n"
-    );
-    leg!(rep, rdset.iter().all(|w| *w == 0), b"L140\n");
-    leg!(rep, svc3(NR_CLOSE, psock as u64, 0, 0) == 0, b"L141\n");
+        // A real timeout, though zero would now do: the leg is about the restored
+        // fd numbers, and L113 already owns the zero-timeout answer (task #98).
+        wrset = [0; 16];
+        wrset[(psock as usize) / 64] = 1u64 << ((psock as usize) % 64);
+        leg!(
+            rep,
+            svc6(
+                NR_PSELECT6,
+                (psock + 1) as u64,
+                0,
+                wrset.as_mut_ptr() as u64,
+                0,
+                ts_200.as_ptr() as u64,
+                0,
+            ) == 1,
+            b"L137\n"
+        );
+        // THE RESTORE PROOF. The bit that came back must be the SOCKET's, not the
+        // readiness handle's.
+        leg!(
+            rep,
+            wrset[(psock as usize) / 64] & (1u64 << ((psock as usize) % 64)) != 0,
+            b"L138\n"
+        );
+
+        // THE OVERWRITE PROOF, which L129 could not give: a bit set GOING IN for an
+        // fd that does not become ready must come home CLEAR. A connected UDP socket
+        // with nothing sent to it is writable but not readable, so asking about the
+        // read side alone is a wait that times out -- and the bit must be gone.
+        rdset = [0; 16];
+        rdset[(psock as usize) / 64] = 1u64 << ((psock as usize) % 64);
+        leg!(
+            rep,
+            svc6(
+                NR_PSELECT6,
+                (psock + 1) as u64,
+                rdset.as_mut_ptr() as u64,
+                0,
+                0,
+                ts_200.as_ptr() as u64,
+                0,
+            ) == 0,
+            b"L139\n"
+        );
+        leg!(rep, rdset.iter().all(|w| *w == 0), b"L140\n");
+        leg!(rep, svc3(NR_CLOSE, psock as u64, 0, 0) == 0, b"L141\n");
+    }
 
     // --- V-5d SA-3: a bit ABOVE nfds is cleared too -------------------------
     // Linux copies FDS_BYTES(n) bytes back out of a buffer it zeroed, so a bit
@@ -3078,88 +3150,90 @@ unsafe fn run_linux() -> ! {
         b"L147\n"
     );
 
-    // --- V-5d F2: a failed accept must not keep the connection --------------
-    // By the time accept writes the peer address it has fully committed: the
-    // accepted fd is open, its socktab entry is claimed, and netd's connection
-    // is live and held by that fd ALONE. A bare EFAULT there hands the guest
-    // three resources and tells it nothing -- the fd number was the return
-    // value it just lost -- so they are reclaimable only by Proc death. netd's
-    // slot pool is shared across every /net client on the box, which is what
-    // lifts this above a self-inflicted leak.
-    //
-    // MEASURING IT NEEDS A RUN OF fds, NOT ONE. accept internally opens listen,
-    // remote and data and closes two of them, so a single probe fd lands on the
-    // same number whether or not the third leaked. Comparing a RUN taken before
-    // against the same run taken after is independent of that internal
-    // ordering: a leak anywhere in the low range shifts the tail.
-    let srv4 = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
-    leg!(rep, srv4 >= 0, b"L148\n");
-    let srv4_sa: [u8; 16] = [
-        AF_INET as u8, 0, // sin_family
-        0x1E, 0x6E, // sin_port = 7790, network order
-        127, 0, 0, 1, // sin_addr
-        0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    leg!(
-        rep,
-        svc3(NR_BIND, srv4 as u64, srv4_sa.as_ptr() as u64, srv4_sa.len() as u64) == 0,
-        b"L149\n"
-    );
-    leg!(rep, svc3(NR_LISTEN, srv4 as u64, 1, 0) == 0, b"L150\n");
+    if net {
+        // --- V-5d F2: a failed accept must not keep the connection --------------
+        // By the time accept writes the peer address it has fully committed: the
+        // accepted fd is open, its socktab entry is claimed, and netd's connection
+        // is live and held by that fd ALONE. A bare EFAULT there hands the guest
+        // three resources and tells it nothing -- the fd number was the return
+        // value it just lost -- so they are reclaimable only by Proc death. netd's
+        // slot pool is shared across every /net client on the box, which is what
+        // lifts this above a self-inflicted leak.
+        //
+        // MEASURING IT NEEDS A RUN OF fds, NOT ONE. accept internally opens listen,
+        // remote and data and closes two of them, so a single probe fd lands on the
+        // same number whether or not the third leaked. Comparing a RUN taken before
+        // against the same run taken after is independent of that internal
+        // ordering: a leak anywhere in the low range shifts the tail.
+        let srv4 = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
+        leg!(rep, srv4 >= 0, b"L148\n");
+        let srv4_sa: [u8; 16] = [
+            AF_INET as u8, 0, // sin_family
+            0x1E, 0x6E, // sin_port = 7790, network order
+            127, 0, 0, 1, // sin_addr
+            0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        leg!(
+            rep,
+            svc3(NR_BIND, srv4 as u64, srv4_sa.as_ptr() as u64, srv4_sa.len() as u64) == 0,
+            b"L149\n"
+        );
+        leg!(rep, svc3(NR_LISTEN, srv4 as u64, 1, 0) == 0, b"L150\n");
 
-    // THE CLIENT COMES FIRST, and the ordering is the whole measurement. Taking
-    // `before` while cli4 did not yet exist would compare a landscape without
-    // the client against one with it -- the two runs would differ by one fd for
-    // a reason that has nothing to do with a leak, and the leg would fail
-    // against correct code. (It did, on the first run of this probe.)
-    let cli4 = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
-    leg!(
-        rep,
-        cli4 >= 0
-            && svc3(NR_CONNECT, cli4 as u64, srv4_sa.as_ptr() as u64, srv4_sa.len() as u64)
-                == 0,
-        b"L151\n"
-    );
+        // THE CLIENT COMES FIRST, and the ordering is the whole measurement. Taking
+        // `before` while cli4 did not yet exist would compare a landscape without
+        // the client against one with it -- the two runs would differ by one fd for
+        // a reason that has nothing to do with a leak, and the leg would fail
+        // against correct code. (It did, on the first run of this probe.)
+        let cli4 = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
+        leg!(
+            rep,
+            cli4 >= 0
+                && svc3(NR_CONNECT, cli4 as u64, srv4_sa.as_ptr() as u64, srv4_sa.len() as u64)
+                    == 0,
+            b"L151\n"
+        );
 
-    let mut before = [0i64; 3];
-    for k in 0..3 {
-        before[k] = svc3(NR_SOCKET, AF_INET, SOCK_DGRAM, 0);
-    }
-    for k in 0..3 {
-        svc3(NR_CLOSE, before[k] as u64, 0, 0);
-    }
-    leg!(rep, before[0] >= 0 && before[1] >= 0 && before[2] >= 0, b"L152\n");
+        let mut before = [0i64; 3];
+        for k in 0..3 {
+            before[k] = svc3(NR_SOCKET, AF_INET, SOCK_DGRAM, 0);
+        }
+        for k in 0..3 {
+            svc3(NR_CLOSE, before[k] as u64, 0, 0);
+        }
+        leg!(rep, before[0] >= 0 && before[1] >= 0 && before[2] >= 0, b"L152\n");
 
-    // A call is pending, so accept commits -- and then fails on the address
-    // write-back, because addrlen names an address that cannot be read. That is
-    // the FIRST of the four arms, reached before anything is written.
-    let mut peer_sa = [0u8; 16];
-    leg!(
-        rep,
-        svc4(
-            NR_ACCEPT4,
-            srv4 as u64,
-            peer_sa.as_mut_ptr() as u64,
-            1, /* an unreadable addrlen pointer */
-            0,
-        ) == -14, /* EFAULT */
-        b"L153\n"
-    );
+        // A call is pending, so accept commits -- and then fails on the address
+        // write-back, because addrlen names an address that cannot be read. That is
+        // the FIRST of the four arms, reached before anything is written.
+        let mut peer_sa = [0u8; 16];
+        leg!(
+            rep,
+            svc4(
+                NR_ACCEPT4,
+                srv4 as u64,
+                peer_sa.as_mut_ptr() as u64,
+                1, /* an unreadable addrlen pointer */
+                0,
+            ) == -14, /* EFAULT */
+            b"L153\n"
+        );
 
-    let mut after = [0i64; 3];
-    for k in 0..3 {
-        after[k] = svc3(NR_SOCKET, AF_INET, SOCK_DGRAM, 0);
+        let mut after = [0i64; 3];
+        for k in 0..3 {
+            after[k] = svc3(NR_SOCKET, AF_INET, SOCK_DGRAM, 0);
+        }
+        leg!(
+            rep,
+            after[0] == before[0] && after[1] == before[1] && after[2] == before[2],
+            b"L154\n"
+        );
+        for k in 0..3 {
+            svc3(NR_CLOSE, after[k] as u64, 0, 0);
+        }
+        svc3(NR_CLOSE, cli4 as u64, 0, 0);
+        svc3(NR_CLOSE, srv4 as u64, 0, 0);
     }
-    leg!(
-        rep,
-        after[0] == before[0] && after[1] == before[1] && after[2] == before[2],
-        b"L154\n"
-    );
-    for k in 0..3 {
-        svc3(NR_CLOSE, after[k] as u64, 0, 0);
-    }
-    svc3(NR_CLOSE, cli4 as u64, 0, 0);
-    svc3(NR_CLOSE, srv4 as u64, 0, 0);
 
     // --- L155-L162 (LINEAGE L-3d): clone ------------------------------------
     //
@@ -3426,350 +3500,351 @@ unsafe fn run_linux() -> ! {
         b"L169d\n"
     );
 
-    // --- L278-L285 (NP-5): a peer thread's poll puts nothing in the fd table --
-    //
-    // ppoll polls a /net socket through its readiness file. Until NP-5 that file
-    // was a TRANSIENT fd in the guest's own table for the whole wait, closed BY
-    // NUMBER when the poll ended -- so while one thread polled, another thread's
-    // fresh fd was not the lowest free number, and an fd the other thread put at
-    // the transient's number was closed by the kernel under it. Now the poll
-    // takes a readiness Spoor held outside the table. A peer thread blocks in
-    // ppoll on a listener while this thread checks both properties; a
-    // connection then wakes the poll, proving it waited on the real readiness.
-    let lsn = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
-    leg!(rep, lsn >= 0, b"L278\n");
-    let lsn_sa: [u8; 16] = [
-        AF_INET as u8, 0, // sin_family
-        0x1E, 0x6F, // sin_port = 7791, network order
-        127, 0, 0, 1, // sin_addr
-        0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    leg!(
-        rep,
-        svc3(NR_BIND, lsn as u64, lsn_sa.as_ptr() as u64, lsn_sa.len() as u64) == 0
-            && svc3(NR_LISTEN, lsn as u64, 1, 0) == 0,
-        b"L279\n"
-    );
-    // The lowest free number, measured rather than assumed: F_DUPFD from 0
-    // takes it, and the close gives it back.
-    let lowest = svc3(NR_FCNTL, rep as u64, F_DUPFD, 0);
-    leg!(rep, lowest >= 0 && svc3(NR_CLOSE, lowest as u64, 0, 0) == 0, b"L280\n");
-
-    NP5_POLL_FD.store(lsn as u32, Ordering::SeqCst);
-    NP5_ENTERED.store(0, Ordering::SeqCst);
-    NP5_RESULT.store(NP5_UNSET, Ordering::SeqCst);
-    NP5_REVENTS.store(0, Ordering::SeqCst);
-    CTID_WORD.store(CTID_ARMED, Ordering::SeqCst);
-    let np5_stack = core::ptr::addr_of!(THREAD_STACK) as u64 + (16 * 1024);
-    let np5_tls = core::ptr::addr_of!(THREAD_TLS_AREA) as u64;
-    let poller = __viv_clone_thread(
-        np5_poller_main,
-        np5_stack,
-        CLONE_FLAGS_THREAD,
-        0,
-        core::ptr::addr_of!(PTID_WORD) as u64,
-        np5_tls,
-        core::ptr::addr_of!(CTID_WORD) as u64,
-    );
-    leg!(
-        rep,
-        poller > 0 && futex_wait_until_ne(core::ptr::addr_of!(NP5_ENTERED), 0, 8),
-        b"L281\n"
-    );
-    // Let the poller reach its wait. The zero-fd ppoll is a served sleep.
-    let ts_300ms: [i64; 2] = [0, 300_000_000];
-    let _ = svc6(NR_PPOLL, 0, 0, ts_300ms.as_ptr() as u64, 0, 8, 0);
-
-    // While it waits, this thread's next fd is the lowest free number...
-    let d = svc3(NR_FCNTL, rep as u64, F_DUPFD, 0);
-    let lowest_free = d == lowest;
-    // ...and a copy this thread puts AT that number stays this thread's.
-    let placed = svc3(NR_DUP3, rep as u64, lowest as u64, 0) == lowest;
-
-    // Wake the poll: a pending connection makes the listener readable.
-    let cli = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
-    let dialed = cli >= 0
-        && svc3(NR_CONNECT, cli as u64, lsn_sa.as_ptr() as u64, lsn_sa.len() as u64) == 0;
-    let conn_ns = mono_ns().wrapping_sub(NP5_ENTER_NS.load(Ordering::SeqCst));
-    let joined = futex_wait_until_ne(core::ptr::addr_of!(CTID_WORD), CTID_ARMED, 8)
-        && CTID_WORD.load(Ordering::SeqCst) == 0;
-
-    // The kernel did not close it when the poll ended (the by-number close).
-    leg!(rep, placed && svc3(NR_FCNTL, lowest as u64, F_GETFD, 0) >= 0, b"L282\n");
-    leg!(rep, lowest_free, b"L283\n");
-    leg!(rep, dialed && joined, b"L284\n");
-    // The poll saw the connection: 1 ready, POLLIN.
-    let np5_r = NP5_RESULT.load(Ordering::SeqCst) as i64;
-    let np5_ev = NP5_REVENTS.load(Ordering::SeqCst);
-    if !(np5_r == 1 && np5_ev & (POLLIN as u16 as u32) != 0) {
-        let mut mk = [0u8; 160];
-        let mut k = put_bytes(&mut mk, 0, b"L285 r=");
-        k = put_dec(&mut mk, k, np5_r);
-        k = put_bytes(&mut mk, k, b" ev=");
-        k = put_dec(&mut mk, k, np5_ev as i64);
-        k = put_bytes(&mut mk, k, b" wait_ms=");
-        k = put_dec(&mut mk, k, (NP5_WAIT_NS.load(Ordering::SeqCst) / 1_000_000) as i64);
-        k = put_bytes(&mut mk, k, b" conn_ms=");
-        k = put_dec(&mut mk, k, (conn_ns / 1_000_000) as i64);
-        k = put_bytes(&mut mk, k, b" sigs=");
-        k = put_dec(&mut mk, k, NP5_SIGS.load(Ordering::SeqCst) as i64);
-        k = put_bytes(&mut mk, k, b" signo=");
-        k = put_dec(&mut mk, k, sig_signo() as i64);
-        k = put_bytes(&mut mk, k, b" intrs=");
-        k = put_dec(&mut mk, k, NP5_INTRS.load(Ordering::SeqCst) as i64);
-        k = put_bytes(&mut mk, k, b"\n");
-        leg!(rep, false, &mk[..k]);
-    }
-    if d >= 0 && d != lowest {
-        svc3(NR_CLOSE, d as u64, 0, 0);
-    }
-    svc3(NR_CLOSE, lowest as u64, 0, 0);
-    svc3(NR_CLOSE, cli as u64, 0, 0);
-    svc3(NR_CLOSE, lsn as u64, 0, 0);
-
-    // --- L286-L290 (NP-5c): a nonblocking socket's mode reaches netd --------
-    //
-    // O_NONBLOCK on a /net socket has two homes: the fd's own flag, which
-    // F_GETFL reports, and netd's mode for the connection, which decides
-    // whether an empty read parks or answers EAGAIN. Until NP-5c only the first
-    // was set, so a nonblocking read of an empty socket BLOCKED, and recvmsg
-    // turned the 0 of a genuine end of stream into EAGAIN -- a closed peer read
-    // as "try again" forever. The end-of-stream leg runs first: on a kernel
-    // without the fix it fails cleanly, where an empty read would hang.
-    const F_GETFL: u64 = 3;
     const F_SETFL: u64 = 4;
-    const EAGAIN: i64 = 11;
     const NR_SENDTO: u64 = 206;
     const NR_RECVMSG: u64 = 212;
-    let lsn3 = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
-    let c3 = svc3(NR_SOCKET, AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
-    let lsn3_sa: [u8; 16] = [
-        AF_INET as u8, 0, // sin_family
-        0x1E, 0x71, // sin_port = 7793, network order
-        127, 0, 0, 1, // sin_addr
-        0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    leg!(
-        rep,
-        lsn3 >= 0
-            && c3 >= 0
-            && svc3(NR_BIND, lsn3 as u64, lsn3_sa.as_ptr() as u64, lsn3_sa.len() as u64) == 0
-            && svc3(NR_LISTEN, lsn3 as u64, 1, 0) == 0
-            && svc3(NR_CONNECT, c3 as u64, lsn3_sa.as_ptr() as u64, lsn3_sa.len() as u64) == 0,
-        b"L286\n"
-    );
-    // The server end hangs up at once; the poll waits for its FIN to land.
-    let a3 = svc3(NR_ACCEPT, lsn3 as u64, 0, 0);
-    leg!(rep, a3 >= 0 && svc3(NR_CLOSE, a3 as u64, 0, 0) == 0, b"L287\n");
-    let mut p3 = [PollFd { fd: c3 as i32, events: POLLIN, revents: 0 }];
-    let ts_2s: [i64; 2] = [2, 0];
-    let polled = svc6(NR_PPOLL, p3.as_mut_ptr() as u64, 1, ts_2s.as_ptr() as u64, 0, 8, 0);
-    // One buffer + msghdr for every recvmsg below (aarch64 layout: name,
-    // namelen + pad, iov, iovlen, control, controllen, flags + pad).
-    let mut rbuf = [0u8; 16];
-    let iov: [u64; 2] = [rbuf.as_mut_ptr() as u64, rbuf.len() as u64];
-    let mut mh: [u64; 7] = [0, 0, iov.as_ptr() as u64, 1, 0, 0, 0];
-    // End of stream on a NONBLOCKING socket reads 0, exactly as on a blocking one.
-    leg!(
-        rep,
-        polled == 1 && svc3(NR_RECVMSG, c3 as u64, mh.as_mut_ptr() as u64, 0) == 0,
-        b"L288\n"
-    );
-    svc3(NR_CLOSE, c3 as u64, 0, 0);
-    svc3(NR_CLOSE, lsn3 as u64, 0, 0);
+    if net {
+        // --- L278-L285 (NP-5): a peer thread's poll puts nothing in the fd table --
+        //
+        // ppoll polls a /net socket through its readiness file. Until NP-5 that file
+        // was a TRANSIENT fd in the guest's own table for the whole wait, closed BY
+        // NUMBER when the poll ended -- so while one thread polled, another thread's
+        // fresh fd was not the lowest free number, and an fd the other thread put at
+        // the transient's number was closed by the kernel under it. Now the poll
+        // takes a readiness Spoor held outside the table. A peer thread blocks in
+        // ppoll on a listener while this thread checks both properties; a
+        // connection then wakes the poll, proving it waited on the real readiness.
+        let lsn = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
+        leg!(rep, lsn >= 0, b"L278\n");
+        let lsn_sa: [u8; 16] = [
+            AF_INET as u8, 0, // sin_family
+            0x1E, 0x6F, // sin_port = 7791, network order
+            127, 0, 0, 1, // sin_addr
+            0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        leg!(
+            rep,
+            svc3(NR_BIND, lsn as u64, lsn_sa.as_ptr() as u64, lsn_sa.len() as u64) == 0
+                && svc3(NR_LISTEN, lsn as u64, 1, 0) == 0,
+            b"L279\n"
+        );
+        // The lowest free number, measured rather than assumed: F_DUPFD from 0
+        // takes it, and the close gives it back.
+        let lowest = svc3(NR_FCNTL, rep as u64, F_DUPFD, 0);
+        leg!(rep, lowest >= 0 && svc3(NR_CLOSE, lowest as u64, 0, 0) == 0, b"L280\n");
 
-    // An EMPTY nonblocking socket answers EAGAIN, whether it was born
-    // nonblocking (socket's SOCK_NONBLOCK) or made so later (F_SETFL). A fresh
-    // UDP socket has no connection to read until a sendto dials one; port 9
-    // (discard) never answers, so the socket stays empty.
-    let discard_sa: [u8; 16] = [
-        AF_INET as u8, 0, // sin_family
-        0, 9, // sin_port = 9 (discard), network order
-        127, 0, 0, 1, // sin_addr
-        0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    let u = svc3(NR_SOCKET, AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
-    let b = svc3(NR_SOCKET, AF_INET, SOCK_DGRAM, 0);
-    leg!(
-        rep,
-        u >= 0
-            && b >= 0
-            && svc3(NR_FCNTL, u as u64, F_GETFL, 0) & (O_NONBLOCK as i64) != 0
-            && svc3(NR_FCNTL, b as u64, F_GETFL, 0) & (O_NONBLOCK as i64) == 0
-            && svc3(NR_FCNTL, b as u64, F_SETFL, O_NONBLOCK) == 0
-            && svc3(NR_FCNTL, b as u64, F_GETFL, 0) & (O_NONBLOCK as i64) != 0,
-        b"L289\n"
-    );
-    leg!(
-        rep,
-        svc6(NR_SENDTO, u as u64, b"np5".as_ptr() as u64, 3, 0,
-             discard_sa.as_ptr() as u64, discard_sa.len() as u64) == 3
-            && svc3(NR_RECVMSG, u as u64, mh.as_mut_ptr() as u64, 0) == -EAGAIN
-            && svc6(NR_SENDTO, b as u64, b"np5".as_ptr() as u64, 3, 0,
-                    discard_sa.as_ptr() as u64, discard_sa.len() as u64) == 3
-            && svc3(NR_RECVMSG, b as u64, mh.as_mut_ptr() as u64, 0) == -EAGAIN,
-        b"L290\n"
-    );
+        NP5_POLL_FD.store(lsn as u32, Ordering::SeqCst);
+        NP5_ENTERED.store(0, Ordering::SeqCst);
+        NP5_RESULT.store(NP5_UNSET, Ordering::SeqCst);
+        NP5_REVENTS.store(0, Ordering::SeqCst);
+        CTID_WORD.store(CTID_ARMED, Ordering::SeqCst);
+        let np5_stack = core::ptr::addr_of!(THREAD_STACK) as u64 + (16 * 1024);
+        let np5_tls = core::ptr::addr_of!(THREAD_TLS_AREA) as u64;
+        let poller = __viv_clone_thread(
+            np5_poller_main,
+            np5_stack,
+            CLONE_FLAGS_THREAD,
+            0,
+            core::ptr::addr_of!(PTID_WORD) as u64,
+            np5_tls,
+            core::ptr::addr_of!(CTID_WORD) as u64,
+        );
+        leg!(
+            rep,
+            poller > 0 && futex_wait_until_ne(core::ptr::addr_of!(NP5_ENTERED), 0, 8),
+            b"L281\n"
+        );
+        // Let the poller reach its wait. The zero-fd ppoll is a served sleep.
+        let ts_300ms: [i64; 2] = [0, 300_000_000];
+        let _ = svc6(NR_PPOLL, 0, 0, ts_300ms.as_ptr() as u64, 0, 8, 0);
 
-    // --- L291-L296 (NP-5b): datagrams, a dial and a mode change mint no fd ---
-    //
-    // The same class as L278-L285 in the other socket arms: UDP sendto and
-    // recvmsg on an unconnected socket each opened the connection's data file
-    // as a transient fd across their RPCs, and connect() parked the data file on
-    // a temporary fd before moving it into the socket. Now each is a Spoor
-    // outside the table, as is the ctl file F_SETFL writes netd's mode through
-    // (NP-5c). A peer thread takes the lowest free number over and over while
-    // this thread sends, receives, sets the mode and dials; none of those calls
-    // allocates a number, so every one of the peer's copies must land on the
-    // same number. (A leak of this class shows up as a copy that lands higher,
-    // whenever the peer runs inside one of those RPCs.)
-    let lsn2 = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
-    let cli2 = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
-    leg!(rep, lsn2 >= 0 && cli2 >= 0, b"L291\n");
-    let lsn2_sa: [u8; 16] = [
-        AF_INET as u8, 0, // sin_family
-        0x1E, 0x70, // sin_port = 7792, network order
-        127, 0, 0, 1, // sin_addr
-        0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    leg!(
-        rep,
-        svc3(NR_BIND, lsn2 as u64, lsn2_sa.as_ptr() as u64, lsn2_sa.len() as u64) == 0
-            && svc3(NR_LISTEN, lsn2 as u64, 1, 0) == 0,
-        b"L292\n"
-    );
-    let lowest2 = svc3(NR_FCNTL, rep as u64, F_DUPFD, 0);
-    leg!(rep, lowest2 >= 0 && svc3(NR_CLOSE, lowest2 as u64, 0, 0) == 0, b"L293\n");
+        // While it waits, this thread's next fd is the lowest free number...
+        let d = svc3(NR_FCNTL, rep as u64, F_DUPFD, 0);
+        let lowest_free = d == lowest;
+        // ...and a copy this thread puts AT that number stays this thread's.
+        let placed = svc3(NR_DUP3, rep as u64, lowest as u64, 0) == lowest;
 
-    NP5_STORM_REP.store(rep as u32, Ordering::SeqCst);
-    NP5_STORM_EXPECT.store(lowest2 as u64, Ordering::SeqCst);
-    NP5_STORM_STOP.store(0, Ordering::SeqCst);
-    NP5_STORM_BAD.store(0, Ordering::SeqCst);
-    NP5_STORM_ITERS.store(0, Ordering::SeqCst);
-    CTID_WORD.store(CTID_ARMED, Ordering::SeqCst);
-    let storm = __viv_clone_thread(
-        np5_storm_main,
-        np5_stack,
-        CLONE_FLAGS_THREAD,
-        0,
-        core::ptr::addr_of!(PTID_WORD) as u64,
-        np5_tls,
-        core::ptr::addr_of!(CTID_WORD) as u64,
-    );
-    // Wait (bounded) until the storm is running.
-    let ts_10ms: [i64; 2] = [0, 10_000_000];
-    let mut waits = 0u32;
-    while storm > 0 && NP5_STORM_ITERS.load(Ordering::SeqCst) == 0 && waits < 200 {
-        let _ = svc6(NR_PPOLL, 0, 0, ts_10ms.as_ptr() as u64, 0, 8, 0);
-        waits += 1;
-    }
+        // Wake the poll: a pending connection makes the listener readable.
+        let cli = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
+        let dialed = cli >= 0
+            && svc3(NR_CONNECT, cli as u64, lsn_sa.as_ptr() as u64, lsn_sa.len() as u64) == 0;
+        let conn_ns = mono_ns().wrapping_sub(NP5_ENTER_NS.load(Ordering::SeqCst));
+        let joined = futex_wait_until_ne(core::ptr::addr_of!(CTID_WORD), CTID_ARMED, 8)
+            && CTID_WORD.load(Ordering::SeqCst) == 0;
 
-    let mut calls_ok = true;
-    let mut i = 0;
-    while i < 32 {
-        if svc6(NR_SENDTO, u as u64, b"np5".as_ptr() as u64, 3, 0,
-                discard_sa.as_ptr() as u64, discard_sa.len() as u64) != 3 {
-            calls_ok = false;
+        // The kernel did not close it when the poll ended (the by-number close).
+        leg!(rep, placed && svc3(NR_FCNTL, lowest as u64, F_GETFD, 0) >= 0, b"L282\n");
+        leg!(rep, lowest_free, b"L283\n");
+        leg!(rep, dialed && joined, b"L284\n");
+        // The poll saw the connection: 1 ready, POLLIN.
+        let np5_r = NP5_RESULT.load(Ordering::SeqCst) as i64;
+        let np5_ev = NP5_REVENTS.load(Ordering::SeqCst);
+        if !(np5_r == 1 && np5_ev & (POLLIN as u16 as u32) != 0) {
+            let mut mk = [0u8; 160];
+            let mut k = put_bytes(&mut mk, 0, b"L285 r=");
+            k = put_dec(&mut mk, k, np5_r);
+            k = put_bytes(&mut mk, k, b" ev=");
+            k = put_dec(&mut mk, k, np5_ev as i64);
+            k = put_bytes(&mut mk, k, b" wait_ms=");
+            k = put_dec(&mut mk, k, (NP5_WAIT_NS.load(Ordering::SeqCst) / 1_000_000) as i64);
+            k = put_bytes(&mut mk, k, b" conn_ms=");
+            k = put_dec(&mut mk, k, (conn_ns / 1_000_000) as i64);
+            k = put_bytes(&mut mk, k, b" sigs=");
+            k = put_dec(&mut mk, k, NP5_SIGS.load(Ordering::SeqCst) as i64);
+            k = put_bytes(&mut mk, k, b" signo=");
+            k = put_dec(&mut mk, k, sig_signo() as i64);
+            k = put_bytes(&mut mk, k, b" intrs=");
+            k = put_dec(&mut mk, k, NP5_INTRS.load(Ordering::SeqCst) as i64);
+            k = put_bytes(&mut mk, k, b"\n");
+            leg!(rep, false, &mk[..k]);
         }
-        mh[0] = 0;
-        mh[1] = 0;
-        if svc3(NR_RECVMSG, u as u64, mh.as_mut_ptr() as u64, 0) != -EAGAIN {
-            calls_ok = false;
+        if d >= 0 && d != lowest {
+            svc3(NR_CLOSE, d as u64, 0, 0);
         }
-        if svc3(NR_FCNTL, u as u64, F_SETFL, O_NONBLOCK) != 0 {
-            calls_ok = false;
-        }
-        i += 1;
-    }
-    let dialed2 = svc3(NR_CONNECT, cli2 as u64, lsn2_sa.as_ptr() as u64, lsn2_sa.len() as u64) == 0;
-    NP5_STORM_STOP.store(1, Ordering::SeqCst);
-    let joined2 = futex_wait_until_ne(core::ptr::addr_of!(CTID_WORD), CTID_ARMED, 8)
-        && CTID_WORD.load(Ordering::SeqCst) == 0;
+        svc3(NR_CLOSE, lowest as u64, 0, 0);
+        svc3(NR_CLOSE, cli as u64, 0, 0);
+        svc3(NR_CLOSE, lsn as u64, 0, 0);
 
-    leg!(rep, storm > 0 && joined2 && NP5_STORM_ITERS.load(Ordering::SeqCst) > 0, b"L294\n");
-    leg!(rep, calls_ok && dialed2, b"L295\n");
-    leg!(rep, NP5_STORM_BAD.load(Ordering::SeqCst) == 0, b"L296\n");
-    svc3(NR_CLOSE, cli2 as u64, 0, 0);
-    svc3(NR_CLOSE, lsn2 as u64, 0, 0);
-    svc3(NR_CLOSE, b as u64, 0, 0);
-    svc3(NR_CLOSE, u as u64, 0, 0);
+        // --- L286-L290 (NP-5c): a nonblocking socket's mode reaches netd --------
+        //
+        // O_NONBLOCK on a /net socket has two homes: the fd's own flag, which
+        // F_GETFL reports, and netd's mode for the connection, which decides
+        // whether an empty read parks or answers EAGAIN. Until NP-5c only the first
+        // was set, so a nonblocking read of an empty socket BLOCKED, and recvmsg
+        // turned the 0 of a genuine end of stream into EAGAIN -- a closed peer read
+        // as "try again" forever. The end-of-stream leg runs first: on a kernel
+        // without the fix it fails cleanly, where an empty read would hang.
+        const EAGAIN: i64 = 11;
+        let lsn3 = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
+        let c3 = svc3(NR_SOCKET, AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        let lsn3_sa: [u8; 16] = [
+            AF_INET as u8, 0, // sin_family
+            0x1E, 0x71, // sin_port = 7793, network order
+            127, 0, 0, 1, // sin_addr
+            0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        leg!(
+            rep,
+            lsn3 >= 0
+                && c3 >= 0
+                && svc3(NR_BIND, lsn3 as u64, lsn3_sa.as_ptr() as u64, lsn3_sa.len() as u64) == 0
+                && svc3(NR_LISTEN, lsn3 as u64, 1, 0) == 0
+                && svc3(NR_CONNECT, c3 as u64, lsn3_sa.as_ptr() as u64, lsn3_sa.len() as u64) == 0,
+            b"L286\n"
+        );
+        // The server end hangs up at once; the poll waits for its FIN to land.
+        let a3 = svc3(NR_ACCEPT, lsn3 as u64, 0, 0);
+        leg!(rep, a3 >= 0 && svc3(NR_CLOSE, a3 as u64, 0, 0) == 0, b"L287\n");
+        let mut p3 = [PollFd { fd: c3 as i32, events: POLLIN, revents: 0 }];
+        let ts_2s: [i64; 2] = [2, 0];
+        let polled = svc6(NR_PPOLL, p3.as_mut_ptr() as u64, 1, ts_2s.as_ptr() as u64, 0, 8, 0);
+        // One buffer + msghdr for every recvmsg below (aarch64 layout: name,
+        // namelen + pad, iov, iovlen, control, controllen, flags + pad).
+        let mut rbuf = [0u8; 16];
+        let iov: [u64; 2] = [rbuf.as_mut_ptr() as u64, rbuf.len() as u64];
+        let mut mh: [u64; 7] = [0, 0, iov.as_ptr() as u64, 1, 0, 0, 0];
+        // End of stream on a NONBLOCKING socket reads 0, exactly as on a blocking one.
+        leg!(
+            rep,
+            polled == 1 && svc3(NR_RECVMSG, c3 as u64, mh.as_mut_ptr() as u64, 0) == 0,
+            b"L288\n"
+        );
+        svc3(NR_CLOSE, c3 as u64, 0, 0);
+        svc3(NR_CLOSE, lsn3 as u64, 0, 0);
 
-    // --- L297-L300 (NP-5): a disabled slot, and one readiness fid per socket --
-    //
-    // ppoll drops a caller-disabled entry (fd -1) before polling, so a socket
-    // behind one moves down a slot, and its readiness file must move with it: a
-    // socket polled by its own fd reads as always ready (it names an ordinary
-    // /net file). An idle listener behind a -1 must wait out the timeout (L297),
-    // and once a call is pending it must answer at ITS index (L298). Then the
-    // listener's dups, a full table of them polled at once: each answers (L300).
-    // L299 checks that the table is full. That they share one readiness file at
-    // netd is the kernel test vivarium's to show: netd has room for one each.
-    const EMFILE: i64 = 24;
-    let lsn4 = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
-    let lsn4_sa: [u8; 16] = [
-        AF_INET as u8, 0, // sin_family
-        0x1E, 0x72, // sin_port = 7794, network order
-        127, 0, 0, 1, // sin_addr
-        0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    let up4 = lsn4 >= 0
-        && svc3(NR_BIND, lsn4 as u64, lsn4_sa.as_ptr() as u64, lsn4_sa.len() as u64) == 0
-        && svc3(NR_LISTEN, lsn4 as u64, 1, 0) == 0;
-    let mut p4 = [
-        PollFd { fd: -1, events: POLLIN, revents: 0 },
-        PollFd { fd: lsn4 as i32, events: POLLIN, revents: 0 },
-    ];
-    let ts_200ms: [i64; 2] = [0, 200_000_000];
-    let idle4 = svc6(NR_PPOLL, p4.as_mut_ptr() as u64, 2, ts_200ms.as_ptr() as u64, 0, 8, 0);
-    leg!(rep, up4 && idle4 == 0 && p4[0].revents == 0 && p4[1].revents == 0, b"L297\n");
-    let cli4 = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
-    let dialed4 = cli4 >= 0
-        && svc3(NR_CONNECT, cli4 as u64, lsn4_sa.as_ptr() as u64, lsn4_sa.len() as u64) == 0;
-    p4[1].revents = 0;
-    let woke4 = svc6(NR_PPOLL, p4.as_mut_ptr() as u64, 2, ts_2s.as_ptr() as u64, 0, 8, 0);
-    leg!(
-        rep,
-        dialed4 && woke4 == 1 && p4[0].revents == 0 && p4[1].revents == POLLIN,
-        b"L298\n"
-    );
-    let mut dups4 = [-1i64; 62];
-    let mut ndup4 = 0usize;
-    while ndup4 < 62 {
-        let d = svc3(NR_DUP, lsn4 as u64, 0, 0);
-        if d < 0 {
-            break;
+        // An EMPTY nonblocking socket answers EAGAIN, whether it was born
+        // nonblocking (socket's SOCK_NONBLOCK) or made so later (F_SETFL). A fresh
+        // UDP socket has no connection to read until a sendto dials one; port 9
+        // (discard) never answers, so the socket stays empty.
+        let discard_sa: [u8; 16] = [
+            AF_INET as u8, 0, // sin_family
+            0, 9, // sin_port = 9 (discard), network order
+            127, 0, 0, 1, // sin_addr
+            0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let u = svc3(NR_SOCKET, AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+        let b = svc3(NR_SOCKET, AF_INET, SOCK_DGRAM, 0);
+        leg!(
+            rep,
+            u >= 0
+                && b >= 0
+                && svc3(NR_FCNTL, u as u64, F_GETFL, 0) & (O_NONBLOCK as i64) != 0
+                && svc3(NR_FCNTL, b as u64, F_GETFL, 0) & (O_NONBLOCK as i64) == 0
+                && svc3(NR_FCNTL, b as u64, F_SETFL, O_NONBLOCK) == 0
+                && svc3(NR_FCNTL, b as u64, F_GETFL, 0) & (O_NONBLOCK as i64) != 0,
+            b"L289\n"
+        );
+        leg!(
+            rep,
+            svc6(NR_SENDTO, u as u64, b"np5".as_ptr() as u64, 3, 0,
+                 discard_sa.as_ptr() as u64, discard_sa.len() as u64) == 3
+                && svc3(NR_RECVMSG, u as u64, mh.as_mut_ptr() as u64, 0) == -EAGAIN
+                && svc6(NR_SENDTO, b as u64, b"np5".as_ptr() as u64, 3, 0,
+                        discard_sa.as_ptr() as u64, discard_sa.len() as u64) == 3
+                && svc3(NR_RECVMSG, b as u64, mh.as_mut_ptr() as u64, 0) == -EAGAIN,
+            b"L290\n"
+        );
+
+        // --- L291-L296 (NP-5b): datagrams, a dial and a mode change mint no fd ---
+        //
+        // The same class as L278-L285 in the other socket arms: UDP sendto and
+        // recvmsg on an unconnected socket each opened the connection's data file
+        // as a transient fd across their RPCs, and connect() parked the data file on
+        // a temporary fd before moving it into the socket. Now each is a Spoor
+        // outside the table, as is the ctl file F_SETFL writes netd's mode through
+        // (NP-5c). A peer thread takes the lowest free number over and over while
+        // this thread sends, receives, sets the mode and dials; none of those calls
+        // allocates a number, so every one of the peer's copies must land on the
+        // same number. (A leak of this class shows up as a copy that lands higher,
+        // whenever the peer runs inside one of those RPCs.)
+        let lsn2 = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
+        let cli2 = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
+        leg!(rep, lsn2 >= 0 && cli2 >= 0, b"L291\n");
+        let lsn2_sa: [u8; 16] = [
+            AF_INET as u8, 0, // sin_family
+            0x1E, 0x70, // sin_port = 7792, network order
+            127, 0, 0, 1, // sin_addr
+            0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        leg!(
+            rep,
+            svc3(NR_BIND, lsn2 as u64, lsn2_sa.as_ptr() as u64, lsn2_sa.len() as u64) == 0
+                && svc3(NR_LISTEN, lsn2 as u64, 1, 0) == 0,
+            b"L292\n"
+        );
+        let lowest2 = svc3(NR_FCNTL, rep as u64, F_DUPFD, 0);
+        leg!(rep, lowest2 >= 0 && svc3(NR_CLOSE, lowest2 as u64, 0, 0) == 0, b"L293\n");
+
+        NP5_STORM_REP.store(rep as u32, Ordering::SeqCst);
+        NP5_STORM_EXPECT.store(lowest2 as u64, Ordering::SeqCst);
+        NP5_STORM_STOP.store(0, Ordering::SeqCst);
+        NP5_STORM_BAD.store(0, Ordering::SeqCst);
+        NP5_STORM_ITERS.store(0, Ordering::SeqCst);
+        CTID_WORD.store(CTID_ARMED, Ordering::SeqCst);
+        let storm = __viv_clone_thread(
+            np5_storm_main,
+            np5_stack,
+            CLONE_FLAGS_THREAD,
+            0,
+            core::ptr::addr_of!(PTID_WORD) as u64,
+            np5_tls,
+            core::ptr::addr_of!(CTID_WORD) as u64,
+        );
+        // Wait (bounded) until the storm is running.
+        let ts_10ms: [i64; 2] = [0, 10_000_000];
+        let mut waits = 0u32;
+        while storm > 0 && NP5_STORM_ITERS.load(Ordering::SeqCst) == 0 && waits < 200 {
+            let _ = svc6(NR_PPOLL, 0, 0, ts_10ms.as_ptr() as u64, 0, 8, 0);
+            waits += 1;
         }
-        dups4[ndup4] = d;
-        ndup4 += 1;
-    }
-    leg!(rep, ndup4 == 62 && svc3(NR_DUP, lsn4 as u64, 0, 0) == -EMFILE, b"L299\n");
-    let mut p63 = [PollFd { fd: lsn4 as i32, events: POLLIN, revents: 0 }; 63];
-    let mut k = 0usize;
-    while k < 62 {
-        p63[k + 1].fd = dups4[k] as i32;
-        k += 1;
-    }
-    let all63 = svc6(NR_PPOLL, p63.as_mut_ptr() as u64, 63, ts_2s.as_ptr() as u64, 0, 8, 0);
-    let mut each_in = true;
-    k = 0;
-    while k < 63 {
-        if p63[k].revents != POLLIN {
-            each_in = false;
+
+        let mut calls_ok = true;
+        let mut i = 0;
+        while i < 32 {
+            if svc6(NR_SENDTO, u as u64, b"np5".as_ptr() as u64, 3, 0,
+                    discard_sa.as_ptr() as u64, discard_sa.len() as u64) != 3 {
+                calls_ok = false;
+            }
+            mh[0] = 0;
+            mh[1] = 0;
+            if svc3(NR_RECVMSG, u as u64, mh.as_mut_ptr() as u64, 0) != -EAGAIN {
+                calls_ok = false;
+            }
+            if svc3(NR_FCNTL, u as u64, F_SETFL, O_NONBLOCK) != 0 {
+                calls_ok = false;
+            }
+            i += 1;
         }
-        k += 1;
+        let dialed2 = svc3(NR_CONNECT, cli2 as u64, lsn2_sa.as_ptr() as u64, lsn2_sa.len() as u64) == 0;
+        NP5_STORM_STOP.store(1, Ordering::SeqCst);
+        let joined2 = futex_wait_until_ne(core::ptr::addr_of!(CTID_WORD), CTID_ARMED, 8)
+            && CTID_WORD.load(Ordering::SeqCst) == 0;
+
+        leg!(rep, storm > 0 && joined2 && NP5_STORM_ITERS.load(Ordering::SeqCst) > 0, b"L294\n");
+        leg!(rep, calls_ok && dialed2, b"L295\n");
+        leg!(rep, NP5_STORM_BAD.load(Ordering::SeqCst) == 0, b"L296\n");
+        svc3(NR_CLOSE, cli2 as u64, 0, 0);
+        svc3(NR_CLOSE, lsn2 as u64, 0, 0);
+        svc3(NR_CLOSE, b as u64, 0, 0);
+        svc3(NR_CLOSE, u as u64, 0, 0);
+
+        // --- L297-L300 (NP-5): a disabled slot, and one readiness fid per socket --
+        //
+        // ppoll drops a caller-disabled entry (fd -1) before polling, so a socket
+        // behind one moves down a slot, and its readiness file must move with it: a
+        // socket polled by its own fd reads as always ready (it names an ordinary
+        // /net file). An idle listener behind a -1 must wait out the timeout (L297),
+        // and once a call is pending it must answer at ITS index (L298). Then the
+        // listener's dups, a full table of them polled at once: each answers (L300).
+        // L299 checks that the table is full. That they share one readiness file at
+        // netd is the kernel test vivarium's to show: netd has room for one each.
+        const EMFILE: i64 = 24;
+        let lsn4 = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
+        let lsn4_sa: [u8; 16] = [
+            AF_INET as u8, 0, // sin_family
+            0x1E, 0x72, // sin_port = 7794, network order
+            127, 0, 0, 1, // sin_addr
+            0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let up4 = lsn4 >= 0
+            && svc3(NR_BIND, lsn4 as u64, lsn4_sa.as_ptr() as u64, lsn4_sa.len() as u64) == 0
+            && svc3(NR_LISTEN, lsn4 as u64, 1, 0) == 0;
+        let mut p4 = [
+            PollFd { fd: -1, events: POLLIN, revents: 0 },
+            PollFd { fd: lsn4 as i32, events: POLLIN, revents: 0 },
+        ];
+        let ts_200ms: [i64; 2] = [0, 200_000_000];
+        let idle4 = svc6(NR_PPOLL, p4.as_mut_ptr() as u64, 2, ts_200ms.as_ptr() as u64, 0, 8, 0);
+        leg!(rep, up4 && idle4 == 0 && p4[0].revents == 0 && p4[1].revents == 0, b"L297\n");
+        let cli4 = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
+        let dialed4 = cli4 >= 0
+            && svc3(NR_CONNECT, cli4 as u64, lsn4_sa.as_ptr() as u64, lsn4_sa.len() as u64) == 0;
+        p4[1].revents = 0;
+        let woke4 = svc6(NR_PPOLL, p4.as_mut_ptr() as u64, 2, ts_2s.as_ptr() as u64, 0, 8, 0);
+        leg!(
+            rep,
+            dialed4 && woke4 == 1 && p4[0].revents == 0 && p4[1].revents == POLLIN,
+            b"L298\n"
+        );
+        let mut dups4 = [-1i64; 62];
+        let mut ndup4 = 0usize;
+        while ndup4 < 62 {
+            let d = svc3(NR_DUP, lsn4 as u64, 0, 0);
+            if d < 0 {
+                break;
+            }
+            dups4[ndup4] = d;
+            ndup4 += 1;
+        }
+        leg!(rep, ndup4 == 62 && svc3(NR_DUP, lsn4 as u64, 0, 0) == -EMFILE, b"L299\n");
+        let mut p63 = [PollFd { fd: lsn4 as i32, events: POLLIN, revents: 0 }; 63];
+        let mut k = 0usize;
+        while k < 62 {
+            p63[k + 1].fd = dups4[k] as i32;
+            k += 1;
+        }
+        let all63 = svc6(NR_PPOLL, p63.as_mut_ptr() as u64, 63, ts_2s.as_ptr() as u64, 0, 8, 0);
+        let mut each_in = true;
+        k = 0;
+        while k < 63 {
+            if p63[k].revents != POLLIN {
+                each_in = false;
+            }
+            k += 1;
+        }
+        leg!(rep, all63 == 63 && each_in, b"L300\n");
+        k = 0;
+        while k < ndup4 {
+            svc3(NR_CLOSE, dups4[k] as u64, 0, 0);
+            k += 1;
+        }
+        let a4 = svc3(NR_ACCEPT, lsn4 as u64, 0, 0);
+        if a4 >= 0 {
+            svc3(NR_CLOSE, a4 as u64, 0, 0);
+        }
+        svc3(NR_CLOSE, cli4 as u64, 0, 0);
+        svc3(NR_CLOSE, lsn4 as u64, 0, 0);
     }
-    leg!(rep, all63 == 63 && each_in, b"L300\n");
-    k = 0;
-    while k < ndup4 {
-        svc3(NR_CLOSE, dups4[k] as u64, 0, 0);
-        k += 1;
-    }
-    let a4 = svc3(NR_ACCEPT, lsn4 as u64, 0, 0);
-    if a4 >= 0 {
-        svc3(NR_CLOSE, a4 as u64, 0, 0);
-    }
-    svc3(NR_CLOSE, cli4 as u64, 0, 0);
-    svc3(NR_CLOSE, lsn4 as u64, 0, 0);
 
     // --- L300b-L300h: a vector is one transfer -------------------------------
     //
@@ -3890,102 +3965,105 @@ unsafe fn run_linux() -> ! {
     svc3(NR_CLOSE, nul as u64, 0, 0);
     svc3(NR_MUNMAP, big as u64, BIG_LEN, 0);
 
-    let vs_ctl = svc4(NR_OPENAT, AT_FDCWD, b"/net/udp/clone\0".as_ptr() as u64, 2, 0);
-    let mut path = *b"/net/udp/\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
-    let mut num = [0u8; 8];
-    let got = svc3(NR_READ, vs_ctl as u64, num.as_mut_ptr() as u64, num.len() as u64);
-    let mut at = 9;
-    for &c in num.iter().take(if got > 0 { got as usize } else { 0 }) {
-        if c.is_ascii_digit() {
-            path[at] = c;
-            at += 1;
+    if net {
+        let ts_2s: [i64; 2] = [2, 0];
+        let vs_ctl = svc4(NR_OPENAT, AT_FDCWD, b"/net/udp/clone\0".as_ptr() as u64, 2, 0);
+        let mut path = *b"/net/udp/\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+        let mut num = [0u8; 8];
+        let got = svc3(NR_READ, vs_ctl as u64, num.as_mut_ptr() as u64, num.len() as u64);
+        let mut at = 9;
+        for &c in num.iter().take(if got > 0 { got as usize } else { 0 }) {
+            if c.is_ascii_digit() {
+                path[at] = c;
+                at += 1;
+            }
         }
-    }
-    path[at..at + 5].copy_from_slice(b"/data");
-    let verb = b"announce 127.0.0.1!7795";
-    let vs = if svc3(NR_WRITE, vs_ctl as u64, verb.as_ptr() as u64, verb.len() as u64) > 0 {
-        svc4(NR_OPENAT, AT_FDCWD, path.as_ptr() as u64, 2, 0)
-    } else {
-        -1
-    };
-    leg!(rep, vs_ctl >= 0 && at > 9 && vs >= 0, b"L300c\n");
-    let vs_sa: [u8; 16] = [
-        AF_INET as u8, 0, // sin_family
-        0x1E, 0x73, // sin_port = 7795, network order
-        127, 0, 0, 1, // sin_addr
-        0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    let mut dg = [0u8; HDR + 64];
-    let mut ps = [PollFd { fd: vs as i32, events: POLLIN, revents: 0 }];
+        path[at..at + 5].copy_from_slice(b"/data");
+        let verb = b"announce 127.0.0.1!7795";
+        let vs = if svc3(NR_WRITE, vs_ctl as u64, verb.as_ptr() as u64, verb.len() as u64) > 0 {
+            svc4(NR_OPENAT, AT_FDCWD, path.as_ptr() as u64, 2, 0)
+        } else {
+            -1
+        };
+        leg!(rep, vs_ctl >= 0 && at > 9 && vs >= 0, b"L300c\n");
+        let vs_sa: [u8; 16] = [
+            AF_INET as u8, 0, // sin_family
+            0x1E, 0x73, // sin_port = 7795, network order
+            127, 0, 0, 1, // sin_addr
+            0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let mut dg = [0u8; HDR + 64];
+        let mut ps = [PollFd { fd: vs as i32, events: POLLIN, revents: 0 }];
 
-    // One vector of three entries, one of them empty: one datagram.
-    let du = svc3(NR_SOCKET, AF_INET, SOCK_DGRAM, 0);
-    let out_iov: [u64; 6] = [b"one ".as_ptr() as u64, 4, 0, 0, b"datagram".as_ptr() as u64, 8];
-    leg!(
-        rep,
-        du >= 0
-            && svc3(NR_CONNECT, du as u64, vs_sa.as_ptr() as u64, vs_sa.len() as u64) == 0
-            && svc3(NR_WRITEV, du as u64, out_iov.as_ptr() as u64, 3) == 12
-            && svc6(NR_PPOLL, ps.as_mut_ptr() as u64, 1, ts_2s.as_ptr() as u64, 0, 8, 0) == 1
-            && svc4(NR_PREAD64, vs as u64, dg.as_mut_ptr() as u64, dg.len() as u64, DATA_ADDR)
-                == HDR as i64 + 12
-            && dg[HDR..HDR + 12] == *b"one datagram",
-        b"L300d\n"
-    );
-    svc3(NR_CLOSE, du as u64, 0, 0);
+        // One vector of three entries, one of them empty: one datagram.
+        let du = svc3(NR_SOCKET, AF_INET, SOCK_DGRAM, 0);
+        let out_iov: [u64; 6] = [b"one ".as_ptr() as u64, 4, 0, 0, b"datagram".as_ptr() as u64, 8];
+        leg!(
+            rep,
+            du >= 0
+                && svc3(NR_CONNECT, du as u64, vs_sa.as_ptr() as u64, vs_sa.len() as u64) == 0
+                && svc3(NR_WRITEV, du as u64, out_iov.as_ptr() as u64, 3) == 12
+                && svc6(NR_PPOLL, ps.as_mut_ptr() as u64, 1, ts_2s.as_ptr() as u64, 0, 8, 0) == 1
+                && svc4(NR_PREAD64, vs as u64, dg.as_mut_ptr() as u64, dg.len() as u64, DATA_ADDR)
+                    == HDR as i64 + 12
+                && dg[HDR..HDR + 12] == *b"one datagram",
+            b"L300d\n"
+        );
+        svc3(NR_CLOSE, du as u64, 0, 0);
 
-    // An unconnected socket asks; the answers are 40 bytes and 14, the room is 14.
-    let du = svc3(NR_SOCKET, AF_INET, SOCK_DGRAM, 0);
-    ps[0].revents = 0;
-    leg!(
-        rep,
-        du >= 0
-            && svc6(NR_SENDTO, du as u64, b"ask".as_ptr() as u64, 3, 0,
-                    vs_sa.as_ptr() as u64, vs_sa.len() as u64) == 3
-            && svc6(NR_PPOLL, ps.as_mut_ptr() as u64, 1, ts_2s.as_ptr() as u64, 0, 8, 0) == 1
-            && svc4(NR_PREAD64, vs as u64, dg.as_mut_ptr() as u64, dg.len() as u64, DATA_ADDR)
-                == HDR as i64 + 3,
-        b"L300e\n"
-    );
-    let mut i = 0;
-    while i < 40 {
-        dg[HDR + i] = 0x40 + i as u8;
-        i += 1;
+        // An unconnected socket asks; the answers are 40 bytes and 14, the room is 14.
+        let du = svc3(NR_SOCKET, AF_INET, SOCK_DGRAM, 0);
+        ps[0].revents = 0;
+        leg!(
+            rep,
+            du >= 0
+                && svc6(NR_SENDTO, du as u64, b"ask".as_ptr() as u64, 3, 0,
+                        vs_sa.as_ptr() as u64, vs_sa.len() as u64) == 3
+                && svc6(NR_PPOLL, ps.as_mut_ptr() as u64, 1, ts_2s.as_ptr() as u64, 0, 8, 0) == 1
+                && svc4(NR_PREAD64, vs as u64, dg.as_mut_ptr() as u64, dg.len() as u64, DATA_ADDR)
+                    == HDR as i64 + 3,
+            b"L300e\n"
+        );
+        let mut i = 0;
+        while i < 40 {
+            dg[HDR + i] = 0x40 + i as u8;
+            i += 1;
+        }
+        leg!(
+            rep,
+            svc4(NR_PWRITE64, vs as u64, dg.as_ptr() as u64, HDR as u64 + 40, DATA_ADDR)
+                == HDR as i64 + 40
+                && svc4(NR_PWRITE64, vs as u64, dg.as_ptr() as u64, HDR as u64 + 14, DATA_ADDR)
+                    == HDR as i64 + 14,
+            b"L300f\n"
+        );
+        let mut from = [0u8; 16];
+        let in_iov: [u64; 6] =
+            [v1.as_mut_ptr() as u64, 4, 0, 0, v2.as_mut_ptr() as u64, 10];
+        let mut pd = [PollFd { fd: du as i32, events: POLLIN, revents: 0 }];
+        let mut k = 0;
+        while k < 2 {
+            let mut mv: [u64; 7] = [from.as_mut_ptr() as u64, 16, in_iov.as_ptr() as u64, 3, 0, 9, 0x7777];
+            from = [0; 16];
+            v2 = [0; 40];
+            pd[0].revents = 0;
+            let ok = svc6(NR_PPOLL, pd.as_mut_ptr() as u64, 1, ts_2s.as_ptr() as u64, 0, 8, 0) == 1
+                && svc3(NR_RECVMSG, du as u64, mv.as_mut_ptr() as u64, 0) == 14
+                && v1 == [0x40, 0x41, 0x42, 0x43]
+                && v2[0] == 0x44
+                && v2[9] == 0x4D
+                && v2[10] == 0
+                && from == vs_sa
+                && mv[1] as u32 == 16
+                && mv[5] == 0
+                && mv[6] as u32 as u64 == if k == 0 { MSG_TRUNC } else { 0 };
+            leg!(rep, ok, if k == 0 { b"L300g\n" } else { b"L300h\n" });
+            k += 1;
+        }
+        svc3(NR_CLOSE, du as u64, 0, 0);
+        svc3(NR_CLOSE, vs as u64, 0, 0);
+        svc3(NR_CLOSE, vs_ctl as u64, 0, 0);
     }
-    leg!(
-        rep,
-        svc4(NR_PWRITE64, vs as u64, dg.as_ptr() as u64, HDR as u64 + 40, DATA_ADDR)
-            == HDR as i64 + 40
-            && svc4(NR_PWRITE64, vs as u64, dg.as_ptr() as u64, HDR as u64 + 14, DATA_ADDR)
-                == HDR as i64 + 14,
-        b"L300f\n"
-    );
-    let mut from = [0u8; 16];
-    let in_iov: [u64; 6] =
-        [v1.as_mut_ptr() as u64, 4, 0, 0, v2.as_mut_ptr() as u64, 10];
-    let mut pd = [PollFd { fd: du as i32, events: POLLIN, revents: 0 }];
-    let mut k = 0;
-    while k < 2 {
-        let mut mv: [u64; 7] = [from.as_mut_ptr() as u64, 16, in_iov.as_ptr() as u64, 3, 0, 9, 0x7777];
-        from = [0; 16];
-        v2 = [0; 40];
-        pd[0].revents = 0;
-        let ok = svc6(NR_PPOLL, pd.as_mut_ptr() as u64, 1, ts_2s.as_ptr() as u64, 0, 8, 0) == 1
-            && svc3(NR_RECVMSG, du as u64, mv.as_mut_ptr() as u64, 0) == 14
-            && v1 == [0x40, 0x41, 0x42, 0x43]
-            && v2[0] == 0x44
-            && v2[9] == 0x4D
-            && v2[10] == 0
-            && from == vs_sa
-            && mv[1] as u32 == 16
-            && mv[5] == 0
-            && mv[6] as u32 as u64 == if k == 0 { MSG_TRUNC } else { 0 };
-        leg!(rep, ok, if k == 0 { b"L300g\n" } else { b"L300h\n" });
-        k += 1;
-    }
-    svc3(NR_CLOSE, du as u64, 0, 0);
-    svc3(NR_CLOSE, vs as u64, 0, 0);
-    svc3(NR_CLOSE, vs_ctl as u64, 0, 0);
 
     // --- L170-L176 (LINEAGE L-6b): wait4 -------------------------------------
     //
@@ -4441,39 +4519,41 @@ unsafe fn run_linux() -> ! {
     // onto 33 is a live non-socket, so listen(33) is ENOTSOCK -- the answer
     // Linux gives for a file fd, and proof that a non-socket source mints no
     // row on the number it lands on.
-    let sd = svc3(NR_SOCKET, AF_INET, SOCK_DGRAM, 0);
-    leg!(
-        rep,
-        sd >= 0 && svc3(NR_DUP3, sd as u64, 33, 0) == 33
-            && svc3(NR_LISTEN, 33, 1, 0) == -EOPNOTSUPP
-            && svc3(NR_LISTEN, sd as u64, 1, 0) == -EOPNOTSUPP
-            && svc3(NR_CLOSE, 33, 0, 0) == 0
-            && svc3(NR_LISTEN, sd as u64, 1, 0) == -EOPNOTSUPP
-            && svc3(NR_FCNTL, 33, F_GETFD, 0) == -EBADF
-            && svc3(NR_LISTEN, 33, 1, 0) == -EBADF
-            && svc3(NR_DUP3, rep as u64, 33, 0) == 33
-            && svc3(NR_LISTEN, 33, 1, 0) == -ENOTSOCK
-            && svc3(NR_CLOSE, 33, 0, 0) == 0,
-        b"L198\n"
-    );
+    if net {
+        let sd = svc3(NR_SOCKET, AF_INET, SOCK_DGRAM, 0);
+        leg!(
+            rep,
+            sd >= 0 && svc3(NR_DUP3, sd as u64, 33, 0) == 33
+                && svc3(NR_LISTEN, 33, 1, 0) == -EOPNOTSUPP
+                && svc3(NR_LISTEN, sd as u64, 1, 0) == -EOPNOTSUPP
+                && svc3(NR_CLOSE, 33, 0, 0) == 0
+                && svc3(NR_LISTEN, sd as u64, 1, 0) == -EOPNOTSUPP
+                && svc3(NR_FCNTL, 33, F_GETFD, 0) == -EBADF
+                && svc3(NR_LISTEN, 33, 1, 0) == -EBADF
+                && svc3(NR_DUP3, rep as u64, 33, 0) == 33
+                && svc3(NR_LISTEN, 33, 1, 0) == -ENOTSOCK
+                && svc3(NR_CLOSE, 33, 0, 0) == 0,
+            b"L198\n"
+        );
 
-    // THE fd-FREEING OBLIGATION, from the guest side, and the reason it cannot
-    // be a unit test: dup3 CLOSES its target, so a socktab entry keyed on that
-    // number must not outlive it. Overwrite the socket fd with the pipe's read
-    // end, then bind() the number. With the drop, viv_sock_bind finds no entry
-    // and answers ENOTSOCK. WITHOUT it, bind finds the stale FRESH entry and
-    // SUCCEEDS -- stamping an address onto a connection the fd no longer names.
-    let mut sa: [u8; 16] = [0; 16];
-    sa[0] = 2; // AF_INET, little-endian u16
-    sa[2] = 0x1f;
-    sa[3] = 0x90; // port 8080, network order
-    leg!(
-        rep,
-        svc3(NR_DUP3, pfd[0] as u64, sd as u64, 0) == sd
-            && svc3(NR_BIND, sd as u64, sa.as_ptr() as u64, 16) == -ENOTSOCK,
-        b"L199\n"
-    );
-    let _ = svc3(NR_CLOSE, sd as u64, 0, 0);
+        // THE fd-FREEING OBLIGATION, from the guest side, and the reason it cannot
+        // be a unit test: dup3 CLOSES its target, so a socktab entry keyed on that
+        // number must not outlive it. Overwrite the socket fd with the pipe's read
+        // end, then bind() the number. With the drop, viv_sock_bind finds no entry
+        // and answers ENOTSOCK. WITHOUT it, bind finds the stale FRESH entry and
+        // SUCCEEDS -- stamping an address onto a connection the fd no longer names.
+        let mut sa: [u8; 16] = [0; 16];
+        sa[0] = 2; // AF_INET, little-endian u16
+        sa[2] = 0x1f;
+        sa[3] = 0x90; // port 8080, network order
+        leg!(
+            rep,
+            svc3(NR_DUP3, pfd[0] as u64, sd as u64, 0) == sd
+                && svc3(NR_BIND, sd as u64, sa.as_ptr() as u64, 16) == -ENOTSOCK,
+            b"L199\n"
+        );
+        let _ = svc3(NR_CLOSE, sd as u64, 0, 0);
+    }
     let _ = svc3(NR_CLOSE, pfd[0] as u64, 0, 0);
     let _ = svc3(NR_CLOSE, pfd[1] as u64, 0, 0);
 
@@ -4584,13 +4664,9 @@ unsafe fn run_linux() -> ! {
         // The 1970 epoch that a no-write ENOSYS leaves behind is far below the
         // floor, and tv_nsec must be a real sub-second remainder.
         let mut rt = [0u64; 2];
-        leg!(
-            rep,
-            svc3(NR_CLOCK_GETTIME, CLOCK_REALTIME, rt.as_mut_ptr() as u64, 0) == 0
-                && rt[0] >= WALL_CLOCK_FLOOR_SEC
-                && rt[1] < 1_000_000_000,
-            b"L249\n"
-        );
+        let before = monotonic_now();
+        let rc = svc3(NR_CLOCK_GETTIME, CLOCK_REALTIME, rt.as_mut_ptr() as u64, 0);
+        leg!(rep, rc == 0 && is_wall_clock(rt, 1_000_000_000, before, monotonic_now()), b"L249\n");
 
         // L250: MONOTONIC is sane and never runs backward across two reads.
         let mut m0 = [0u64; 2];
@@ -4606,13 +4682,9 @@ unsafe fn run_linux() -> ! {
         // 1e6 is the conversion's signature -- a shell that wrote nanoseconds
         // would overflow it -- and the seconds track a real wall clock.
         let mut tv = [0u64; 2];
-        leg!(
-            rep,
-            svc3(NR_GETTIMEOFDAY, tv.as_mut_ptr() as u64, 0, 0) == 0
-                && tv[0] >= WALL_CLOCK_FLOOR_SEC
-                && tv[1] < 1_000_000,
-            b"L251\n"
-        );
+        let before = monotonic_now();
+        let rc = svc3(NR_GETTIMEOFDAY, tv.as_mut_ptr() as u64, 0, 0);
+        leg!(rep, rc == 0 && is_wall_clock(tv, 1_000_000, before, monotonic_now()), b"L251\n");
 
         // L252: the validated writeback rejects a bad pointer with EFAULT on
         // BOTH calls -- never a silent write into unmapped space, never a crash.
@@ -4640,7 +4712,7 @@ unsafe fn run_linux() -> ! {
     // openat(), newfstatat() and a regular file's read() fail with EINTR, and
     // NP-5's SMP gate caught socket() doing it in 3 boots of 50.
     //
-    // Two halves, one variable apart. The POSITIVE control comes first: a
+    // Two halves, one variable apart. The POSITIVE control comes first, with `net`: a
     // blocking read on a socket (a slow file) MUST return EINTR when a child's
     // SIGCHLD lands mid-wait. It proves the handler is live and the note does
     // interrupt, so the negative half cannot pass merely because no note came.
@@ -4660,79 +4732,81 @@ unsafe fn run_linux() -> ! {
         b"L302\n"
     );
 
-    let isa: [u8; 16] = [
-        AF_INET as u8, 0, // sin_family
-        0x1E, 0x73, // sin_port = 7795, network order
-        127, 0, 0, 1, // sin_addr
-        0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    let ils = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
-    leg!(
-        rep,
-        ils >= 0
-            && svc3(NR_BIND, ils as u64, isa.as_ptr() as u64, isa.len() as u64) == 0
-            && svc3(NR_LISTEN, ils as u64, 1, 0) == 0,
-        b"L303\n"
-    );
-    let ics = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
-    leg!(
-        rep,
-        ics >= 0 && svc3(NR_CONNECT, ics as u64, isa.as_ptr() as u64, isa.len() as u64) == 0,
-        b"L303b\n"
-    );
-    let iss = svc3(NR_ACCEPT, ils as u64, 0, 0);
-    leg!(rep, iss >= 0, b"L303c\n");
+    if net {
+        let isa: [u8; 16] = [
+            AF_INET as u8, 0, // sin_family
+            0x1E, 0x73, // sin_port = 7795, network order
+            127, 0, 0, 1, // sin_addr
+            0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let ils = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
+        leg!(
+            rep,
+            ils >= 0
+                && svc3(NR_BIND, ils as u64, isa.as_ptr() as u64, isa.len() as u64) == 0
+                && svc3(NR_LISTEN, ils as u64, 1, 0) == 0,
+            b"L303\n"
+        );
+        let ics = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
+        leg!(
+            rep,
+            ics >= 0 && svc3(NR_CONNECT, ics as u64, isa.as_ptr() as u64, isa.len() as u64) == 0,
+            b"L303b\n"
+        );
+        let iss = svc3(NR_ACCEPT, ils as u64, 0, 0);
+        leg!(rep, iss >= 0, b"L303c\n");
 
-    // A read the note failed to interrupt would block forever, so a rescuer
-    // child writes one byte into the connection after 10 s: a broken kernel
-    // then FAILS L305 instead of hanging the probe. A passing run stands the
-    // rescuer down through a pipe the moment the read returns.
-    let mut irp: [i32; 2] = [-1, -1];
-    leg!(rep, svc3(NR_PIPE2, irp.as_mut_ptr() as u64, 0, 0) == 0, b"L304\n");
-    let fired_pre = sig_fired();
-    let rescuer = svc6(NR_CLONE, SIGCHLD, 0, 0, 0, 0, 0);
-    if rescuer == 0 {
-        let _ = svc3(NR_CLOSE, irp[1] as u64, 0, 0);
-        let mut pfd = [PollFd { fd: irp[0], events: POLLIN, revents: 0 }];
-        let ts: [i64; 2] = [10, 0];
-        if svc4(NR_PPOLL, pfd.as_mut_ptr() as u64, 1, ts.as_ptr() as u64, 0) == 0 {
-            let x = b"x";
-            let _ = svc3(NR_WRITE, ics as u64, x.as_ptr() as u64, 1);
+        // A read the note failed to interrupt would block forever, so a rescuer
+        // child writes one byte into the connection after 10 s: a broken kernel
+        // then FAILS L305 instead of hanging the probe. A passing run stands the
+        // rescuer down through a pipe the moment the read returns.
+        let mut irp: [i32; 2] = [-1, -1];
+        leg!(rep, svc3(NR_PIPE2, irp.as_mut_ptr() as u64, 0, 0) == 0, b"L304\n");
+        let fired_pre = sig_fired();
+        let rescuer = svc6(NR_CLONE, SIGCHLD, 0, 0, 0, 0, 0);
+        if rescuer == 0 {
+            let _ = svc3(NR_CLOSE, irp[1] as u64, 0, 0);
+            let mut pfd = [PollFd { fd: irp[0], events: POLLIN, revents: 0 }];
+            let ts: [i64; 2] = [10, 0];
+            if svc4(NR_PPOLL, pfd.as_mut_ptr() as u64, 1, ts.as_ptr() as u64, 0) == 0 {
+                let x = b"x";
+                let _ = svc3(NR_WRITE, ics as u64, x.as_ptr() as u64, 1);
+            }
+            linux_exit(0)
         }
-        linux_exit(0)
-    }
-    // The interrupter: its exit is the SIGCHLD. One second is far longer than
-    // the few instructions between this fork and the read below.
-    let interrupter = svc6(NR_CLONE, SIGCHLD, 0, 0, 0, 0, 0);
-    if interrupter == 0 {
-        let ts: [i64; 2] = [1, 0];
-        let _ = svc4(NR_PPOLL, 0, 0, ts.as_ptr() as u64, 0);
-        linux_exit(0)
-    }
-    let fired0 = sig_fired();
-    let mut one = [0u8; 4];
-    let n = svc3(NR_READ, iss as u64, one.as_mut_ptr() as u64, 1);
-    let k = b"k";
-    let _ = svc3(NR_WRITE, irp[1] as u64, k.as_ptr() as u64, 1);
-    leg!(rep, rescuer > 0 && interrupter > 0, b"L304b\n");
-    // The slow read WAS interrupted. On failure the marker names what the read
-    // returned (d data = the rescue, z EOF, a EAGAIN, b EBADF, n another error)
-    // and whether the handler ran before the read began (E) or not (L).
-    let nc = match n { 1 => b'd', 0 => b'z', -11 => b'a', -9 => b'b', _ if n < 0 => b'n', _ => b'p' };
-    let rc = if fired0 > fired_pre { b'E' } else { b'L' }; // the handler ran Early, before the read
-    let l305 = [b'L', b'3', b'0', b'5', nc, rc, b'\n'];
-    leg!(rep, n == NEG_EINTR, &l305);
-    leg!(rep, sig_fired() > fired0, b"L305b\n"); // and the handler ran
-    for kid in [rescuer, interrupter] {
-        let mut ws: i32 = -1;
-        let mut r = NEG_EINTR;
-        while r == NEG_EINTR {
-            r = svc4(NR_WAIT4, kid as u64, &mut ws as *mut i32 as u64, 0, 0);
+        // The interrupter: its exit is the SIGCHLD. One second is far longer than
+        // the few instructions between this fork and the read below.
+        let interrupter = svc6(NR_CLONE, SIGCHLD, 0, 0, 0, 0, 0);
+        if interrupter == 0 {
+            let ts: [i64; 2] = [1, 0];
+            let _ = svc4(NR_PPOLL, 0, 0, ts.as_ptr() as u64, 0);
+            linux_exit(0)
         }
-        leg!(rep, r == kid && (ws & 0x7f) == 0 && ((ws >> 8) & 0xff) == 0, b"L306\n");
-    }
-    for fd in [iss, ics, ils, irp[0] as i64, irp[1] as i64] {
-        let _ = svc3(NR_CLOSE, fd as u64, 0, 0);
+        let fired0 = sig_fired();
+        let mut one = [0u8; 4];
+        let n = svc3(NR_READ, iss as u64, one.as_mut_ptr() as u64, 1);
+        let k = b"k";
+        let _ = svc3(NR_WRITE, irp[1] as u64, k.as_ptr() as u64, 1);
+        leg!(rep, rescuer > 0 && interrupter > 0, b"L304b\n");
+        // The slow read WAS interrupted. On failure the marker names what the read
+        // returned (d data = the rescue, z EOF, a EAGAIN, b EBADF, n another error)
+        // and whether the handler ran before the read began (E) or not (L).
+        let nc = match n { 1 => b'd', 0 => b'z', -11 => b'a', -9 => b'b', _ if n < 0 => b'n', _ => b'p' };
+        let rc = if fired0 > fired_pre { b'E' } else { b'L' }; // the handler ran Early, before the read
+        let l305 = [b'L', b'3', b'0', b'5', nc, rc, b'\n'];
+        leg!(rep, n == NEG_EINTR, &l305);
+        leg!(rep, sig_fired() > fired0, b"L305b\n"); // and the handler ran
+        for kid in [rescuer, interrupter] {
+            let mut ws: i32 = -1;
+            let mut r = NEG_EINTR;
+            while r == NEG_EINTR {
+                r = svc4(NR_WAIT4, kid as u64, &mut ws as *mut i32 as u64, 0, 0);
+            }
+            leg!(rep, r == kid && (ws & 0x7f) == 0 && ((ws >> 8) & 0xff) == 0, b"L306\n");
+        }
+        for fd in [iss, ics, ils, irp[0] as i64, irp[1] as i64] {
+            let _ = svc3(NR_CLOSE, fd as u64, 0, 0);
+        }
     }
 
     // The negative half. Each call in the loop is a 9P round trip (netd, or
@@ -4759,11 +4833,13 @@ unsafe fn run_linux() -> ! {
     let mut nst = core::mem::zeroed::<LinuxStat>();
     let mut buf = [0u8; 64];
     while left > 0 && iters < 100_000 {
-        let s = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
-        if s < 0 {
-            if bad == 0 { bad = 1; }
-        } else {
-            let _ = svc3(NR_CLOSE, s as u64, 0, 0);
+        if net {
+            let s = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
+            if s < 0 {
+                if bad == 0 { bad = 1; }
+            } else {
+                let _ = svc3(NR_CLOSE, s as u64, 0, 0);
+            }
         }
         let fd = svc4(NR_OPENAT, AT_FDCWD, SELF_PATH.as_ptr() as u64, O_RDONLY, 0);
         if fd < 0 {
@@ -6453,38 +6529,40 @@ unsafe fn run_linux() -> ! {
     let _ = svc3(NR_CLOSE, nv_pipe[1] as u64, 0, 0);
     leg!(rep, nv_n == 0, &nv_mk[..nv_n]);
 
-    // L371: a socket's first poll opens its readiness file, one RPC to netd, with the note
-    // the mask opened already pending. The note may end that open's wait, and the socket is
-    // not at fault: the call owes EINTR, never POLLNVAL or EBADF. Two listeners, because
-    // the readiness file is cached after a first poll.
-    nv_n = 0;
-    for (sel, port) in [(false, 0xA0u8), (true, 0xA1u8)] {
-        let s = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
-        // sin_port = 7840 and 7841, in network order: past the other listeners'.
-        let sa: [u8; 16] = [AF_INET as u8, 0, 0x1E, port, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
-        if s < 0 || svc3(NR_BIND, s as u64, sa.as_ptr() as u64, sa.len() as u64) != 0
-            || svc3(NR_LISTEN, s as u64, 1, 0) != 0
-        {
-            nv_n = put_bytes(&mut nv_mk, 0, b"L371 setup\n");
-            break;
+    if net {
+        // L371: a socket's first poll opens its readiness file, one RPC to netd, with the note
+        // the mask opened already pending. The note may end that open's wait, and the socket is
+        // not at fault: the call owes EINTR, never POLLNVAL or EBADF. Two listeners, because
+        // the readiness file is cached after a first poll.
+        nv_n = 0;
+        for (sel, port) in [(false, 0xA0u8), (true, 0xA1u8)] {
+            let s = svc3(NR_SOCKET, AF_INET, SOCK_STREAM, 0);
+            // sin_port = 7840 and 7841, in network order: past the other listeners'.
+            let sa: [u8; 16] = [AF_INET as u8, 0, 0x1E, port, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+            if s < 0 || svc3(NR_BIND, s as u64, sa.as_ptr() as u64, sa.len() as u64) != 0
+                || svc3(NR_LISTEN, s as u64, 1, 0) != 0
+            {
+                nv_n = put_bytes(&mut nv_mk, 0, b"L371 setup\n");
+                break;
+            }
+            let r0 = svc3(NR_TKILL, kf_tid as u64, SIGUSR1, 0);
+            let before = nw_runs();
+            let (r1, _) = nv_wait(sel, s as i32, nv_two_s.as_ptr(), &nv_open);
+            let runs = nw_runs();
+            let back = nv_mask();
+            let _ = svc3(NR_CLOSE, s as u64, 0, 0);
+            if !(r0 == 0 && r1 == NW_EINTR && runs == before + 1 && back == nw_held) && nv_n == 0 {
+                nv_n = put_bytes(&mut nv_mk, 0, b"L371 sel=");
+                nv_n = put_dec(&mut nv_mk, nv_n, sel as i64);
+                nv_n = put_bytes(&mut nv_mk, nv_n, b" r=");
+                nv_n = put_dec(&mut nv_mk, nv_n, r1);
+                nv_n = put_bytes(&mut nv_mk, nv_n, b" runs=");
+                nv_n = put_dec(&mut nv_mk, nv_n, (runs - before) as i64);
+                nv_n = put_bytes(&mut nv_mk, nv_n, b"\n");
+            }
         }
-        let r0 = svc3(NR_TKILL, kf_tid as u64, SIGUSR1, 0);
-        let before = nw_runs();
-        let (r1, _) = nv_wait(sel, s as i32, nv_two_s.as_ptr(), &nv_open);
-        let runs = nw_runs();
-        let back = nv_mask();
-        let _ = svc3(NR_CLOSE, s as u64, 0, 0);
-        if !(r0 == 0 && r1 == NW_EINTR && runs == before + 1 && back == nw_held) && nv_n == 0 {
-            nv_n = put_bytes(&mut nv_mk, 0, b"L371 sel=");
-            nv_n = put_dec(&mut nv_mk, nv_n, sel as i64);
-            nv_n = put_bytes(&mut nv_mk, nv_n, b" r=");
-            nv_n = put_dec(&mut nv_mk, nv_n, r1);
-            nv_n = put_bytes(&mut nv_mk, nv_n, b" runs=");
-            nv_n = put_dec(&mut nv_mk, nv_n, (runs - before) as i64);
-            nv_n = put_bytes(&mut nv_mk, nv_n, b"\n");
-        }
+        leg!(rep, nv_n == 0, &nv_mk[..nv_n]);
     }
-    leg!(rep, nv_n == 0, &nv_mk[..nv_n]);
 
     // L372: a note only the call's mask holds, arriving during a sleep with no fds. The
     // caller's mask is back before the tail, so the handler runs at this return: the read
@@ -6927,7 +7005,10 @@ unsafe fn run_linux_wide() -> ! {
 pub extern "C" fn rs_main() -> i64 {
     let mode: &[u8] = env::args().nth(1).unwrap_or(&[]);
     if mode == b"linux".as_slice() {
-        unsafe { run_linux() }
+        unsafe { run_linux(true) }
+    }
+    if mode == b"linux-offline".as_slice() {
+        unsafe { run_linux(false) }
     }
     if mode == b"linux-loc".as_slice() {
         unsafe { run_linux_loc() }
@@ -6953,6 +7034,6 @@ pub extern "C" fn rs_main() -> i64 {
     if mode == b"native".as_slice() {
         return run_native();
     }
-    t_putstr("viv-pheno-probe: usage: viv-pheno-probe native|linux\n");
+    t_putstr("viv-pheno-probe: usage: viv-pheno-probe native|linux|linux-offline\n");
     2
 }

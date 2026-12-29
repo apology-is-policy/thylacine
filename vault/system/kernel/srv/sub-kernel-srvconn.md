@@ -12,7 +12,7 @@ hazards: [haz-single-waiter-rendez, haz-death-path-wake]
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-26
+updated: 2026-12-29
 ---
 ## Admission (October 1, D7)
 
@@ -694,6 +694,10 @@ cape (`cape`).)
 
 ## Tests
 
+Each move of a byte tells the other side's pollers and its blocked reader or writer
+(`srvconn.each_move_tells_the_pollers`, `srvconn.a_try_wakes_a_blocked_reader`), and a writer on a
+full c2s ring ends with the connection (`srvconn.what_ends_a_clients_write`).
+
 The poll contract's tests live with the real `sys_poll_for_proc` in
 `kernel/test/test_poll.c`: `poll.devsrv_client_row` (every bit of the
 client row against the server row on one connection, incl. the defect
@@ -704,14 +708,15 @@ and wakes on the reply), `poll.devsrv_server_pollout_wakes_on_client_drain`,
 `poll.devsrv_client_kernel_attached_pollnval`,
 `poll.timeout_survives_a_busy_list`.
 
-`kernel/test/test_srvconn.c` — 16 `srvconn.*` cases (roster verified
-against `kernel/test/test.c`, 2026-12-07): `create_destroy` · `roundtrip` ·
+`kernel/test/test_srvconn.c` — 17 `srvconn.*` cases (roster verified
+against `kernel/test/test.c`, 2026-12-28): `create_destroy` · `roundtrip` ·
 `nonblocking_backpressure` · `ring_capacity` · `recv_blocks_then_wakes` ·
 `server_send_blocks_then_drain_wakes` (#348; non-vacuous — pre-fix
 returned 0, no park) · `recv_deadline_timeout` · `teardown_eofs` ·
 `teardown_wakes_blocked` (revert-probed against the teardown wake) ·
 `bulk_ring_class` (CF-3 B; carries the freeb-wedge big-frame regression)
-· `client_send_blocking_backpressure` · `client_send_blocking_poll_edge`
+· `client_send_blocking_backpressure` · `a_blocking_read_wakes_a_blocked_client`
+· `client_send_blocking_poll_edge`
 (the F1 regression — a poller parked on the empty ring must wake WHILE
 the >cap send is in flight) · `role_park_second_writer` (A-then-B frame
 atomicity) · `role_park_second_reader` ·

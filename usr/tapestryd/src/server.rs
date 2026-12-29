@@ -105,16 +105,16 @@ use libthyla_rs::account::{AccountOutcome, FUND_GPU_BO, FUND_WEAVE, REASON_ACCOU
 use libthyla_rs::ninep as p9;
 use libthyla_rs::time::Instant;
 use libthyla_rs::{
-    t_allocate_funded, t_burrow_attach, t_burrow_detach, t_close, t_dma_create_gpu_bo, t_dma_create_weave, t_dma_map, t_dma_segments,
-    t_hostmem_refcount, t_srv_peer, t_weft_share, t_weft_unshare, TDmaSeg, TSrvPeerInfo,
+    t_allocate_funded, t_burrow_attach, t_burrow_detach, t_close, t_dma_create_gpu_bo, t_dma_create_weave, t_dma_map,
+    t_hostmem_refcount, t_srv_peer, t_weft_share, t_weft_unshare, TSrvPeerInfo,
     T_DMA_MAP_PA_SCATTERED, T_GID_SYSTEM, T_PRINCIPAL_INVALID, T_PRINCIPAL_NONE,
     T_PRINCIPAL_SYSTEM, T_PROT_READ, T_PROT_WRITE, T_RIGHT_MAP, T_RIGHT_READ, T_RIGHT_WRITE,
     T_SRV_PEER_FLAG_CONSOLE_OWNER, T_SRV_PEER_FLAG_CONSOLE_RENDERER,
 };
-use tapestryd::skein::{self, Seg};
 use tapestryd::bound::Bound;
 use tapestryd::motion::AbsBase;
 use tapestryd::owed::{Debt, Owed, Push};
+use tapestryd::pointer::{add_steps, Unread};
 use tapestryd::va::VaWindow;
 
 /// Present-pressure window for the idle throttle (#164): two adjacent
@@ -252,8 +252,8 @@ const MAX_SURFACES: usize = MAX_CONNS * MAX_SURFACES_PER_CONN + 2 * (2 * pane::M
 
 /// Warp-2c: the GPU-seam slot pools. ONE context per client (the I-45
 /// exposure bound, GPU-DESIGN section 8: no cross-context resource naming,
-/// one ctx per conn); BOs bounded per ctx (each is a kernel GPU-BO mint the
-/// client's shared-map budget also bounds -- this cap is the server's own
+/// one ctx per conn); BOs bounded per ctx (each is a kernel GPU-BO mint that the
+/// pool of programs' memory also bounds -- this cap is the server's own
 /// bookkeeping bound, not the resource authority).
 pub(crate) const MAX_WARP_CTXS: usize = lictor::limits::MAX_WARP_CTXS;
 /// Lifted 16 -> 128 at Warp-3 (st/mesa alone mints ~8 hw_res before the
@@ -367,6 +367,9 @@ const WARP_WATCH_MS: u64 = 30_000;
 /// How long the pointer waits to try the backend again after a refusal. A refusal
 /// costs the backend nothing: it answers from its lane's state.
 const CURSOR_RETRY_MS: u128 = 250;
+
+/// How long after there was no memory for a screen it is asked for again.
+const SCREEN_AGAIN_MS: u128 = 1000;
 const _: () = {
     // Round-6 F2: the share is a DIVISION, so it silently degenerates.
     // At FENCED_SLOTS = 1 the cap is 0 and `fences_in_flight >= 0` is
@@ -379,11 +382,11 @@ const _: () = {
     assert!(WARP_CTX_FENCE_MAX >= 2);
 };
 /// Total live BO backing per context (audit F2). The per-BO kernel
-/// envelope is 64 MiB, and 16 BOs x 8 ctxs would let clients pin 8 GiB of
-/// contiguous kernel memory that NOTHING charges -- graceful-OOM, but I-32
-/// exists so a non-TCB Proc cannot get there, and here the allocation is
-/// laundered through the TCB driver. 64 MiB/ctx (512 MiB total worst case)
-/// covers a 4K RGBA render target with room over.
+/// envelope is 64 MiB, and 16 BOs x 8 ctxs would let clients pin 8 GiB. A
+/// client's voucher pays for its buffer, and without one the kernel asks the
+/// pool as for a program's memory, but charges this service and not the
+/// client: only this bound keeps one such client from the rest. 64 MiB/ctx
+/// (512 MiB total worst case) covers a 4K RGBA render target with room over.
 const WARP_CTX_BACKING_MAX: u64 = 64 * 1024 * 1024;
 
 /// W-4: the HOSTMEM-family budget (mems + imgs) -- split from the guest
@@ -398,18 +401,16 @@ const WARP_CTX_BACKING_MAX: u64 = 64 * 1024 * 1024;
 /// IMGS stop at the blob (create_presentable takes no window offset -- no
 /// map, no guest VA), so the window does NOT bound the img half and this
 /// constant is the imgs' only bound (behind the trusted host). Past the
-/// window the host refuses a MEM mint and the seam surfaces E_IO (the
-/// maybe-installed arm; the client resolves it by asking for a destroy,
-/// slot_reclaim in Mesa's warp_client.c), NOT the clean E_NOMEM this comment
-/// used to claim. So this cap is per-ctx FAIRNESS inside the window (one
-/// game cannot starve a second client's swapchain -- though the PARKED
-/// hostage bound widens with it: a dead ctx's maps can pin up to this
-/// many window bytes against every client's HOST_VISIBLE staging until
-/// the holder Proc dies, was 64 MiB -- round-7 F8, weighed + accepted),
-/// not the resource floor itself. 192 MiB = three quarters of the
-/// window: a real game's working set (vkQuake: ~35 MB fixed + 32 MiB
-/// texture heaps) with a second client's swapchain still admissible
-/// beside it.
+/// window lictor refuses a MEM mint with nothing made, and the seam answers
+/// E_NOMEM, or E_AGAIN while something the program gave back is still on its
+/// way (S29-715). So this cap is per-ctx FAIRNESS inside the window (one
+/// game cannot starve a second client's swapchain). What a program maps of
+/// a dead ctx still holds window bytes until it lets go or dies; lictor
+/// counts those in the program's share of the window, with all its live
+/// contexts (`Objects::window_room`). 192 MiB = three quarters of a
+/// window of 256 MiB: a real game's working set (vkQuake: ~35 MB fixed +
+/// 32 MiB texture heaps) with a second client's swapchain still admissible
+/// beside it. A window of 4 GiB has room behind any one program (`lictor::window`).
 const WARP_CTX_HOSTMEM_MAX: u64 = lictor::limits::CTX_HOSTMEM_MAX;
 
 /// V-3b-2 (WARP-V3-DESIGN 0.12): the byte cap on one venus SUBMIT_CMD stream
@@ -428,12 +429,6 @@ const _: () = assert!(WARP_SUBMIT_MAX >= SRV_MSIZE_USIZE);
 /// The widest plausible bytes-per-pixel for the geometry sanity check
 /// (RGBA32F is 16); the host owns real format validity per section 2.1.
 const WARP_BO_MAX_BPP: u64 = 16;
-
-/// WEAVE-SKEIN: the most backing runs a weave can have -- the kernel's
-/// KOBJ_DMA_MAX_BLOCKS, i.e. the 64 MiB weave envelope at 2 MiB granularity.
-/// The virtio-gpu REQ region holds 78 mem entries, so a full-envelope weave
-/// uses 32 of them and no transport change is required.
-const WEAVE_MAX_SEGS: usize = 32;
 
 /// R2-F4: the bounded per-surface event queue. FRAME coalesces; a
 /// non-droppable overflow wedges the surface.
@@ -502,15 +497,6 @@ const PROBE_MARK: u32 = 0x5741_5250; // "WARP"
 /// The seed XOR base. The per-verify token mixes the sequence in, so
 /// "unchanged" cannot be satisfied by a value a PREVIOUS verify left.
 const PROBE_TOKEN_BASE: u32 = 0x2444_3040;
-
-/// How a `map_dma` failed: `Unmapped` leaves nothing at the address (the map
-/// was refused, or its detach succeeded), `Stranded` means a detach the kernel
-/// refused left the mapping in place.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MapFail {
-    Unmapped,
-    Stranded,
-}
 
 /// The weave-mapping VA window in tapestryd's own AS: every DMA object the
 /// compositor maps (weave generations, the screen, GPU BOs, rings, probe
@@ -1914,6 +1900,9 @@ pub struct Comp {
     test_stall_aim: Option<(u64, StallAim)>,
     #[cfg(feature = "test-mode")]
     test_stall_left: u8,
+    /// The connection that said `warp-keep on`, and its context, which stays on its way out.
+    #[cfg(feature = "test-mode")]
+    test_kept: Option<(u64, u32)>,
     /// A health copy met a GPU stall and no copy has verified since.
     comp_health_unknown: bool,
     /// Health copies (the per-tick step or the attach-time copy) that met a
@@ -1921,6 +1910,9 @@ pub struct Comp {
     comp_health_stalls: u32,
     /// A latch asked for a structural repaint; `frame_tick` performs it.
     comp_repaint_pending: bool,
+    /// When there was no memory for a screen that something has to be
+    /// composed on. Until there is one the display shows what it did.
+    screen_owed: Option<Instant>,
     /// The tick the compositor context's health was last attended to: at
     /// most ONE health step per tick, run after the first GPU-composed
     /// present of that tick (`comp_health_tick`).
@@ -2113,6 +2105,10 @@ pub struct Comp {
     /// between the two rails); registration only PLACES the surface there
     /// and, like the bar, keeps the display off Direct.
     rail: Option<StatusState>,
+    /// Both disks are gone until the next boot. It only ever turns true.
+    disks_gone: bool,
+    /// The log has the line that the strip is up.
+    strip_said: bool,
     /// When the last rail there was went, on the monotonic clock.
     rail_went: Option<u64>,
     /// H-3c round F1: where each pressed KEY went -- packed (slot+1) |
@@ -2374,6 +2370,8 @@ enum WarpDestroy {
 }
 struct WarpCtx {
     owner_conn: u64,
+    /// The program it is for (`lictor::texture::payer`), 0 for the compositor's own tests.
+    payer: u64,
     pub_id: u32,
     dev_ctx: u32,
     /// Its last texture or buffer was refused with `Later`, so the next asks for the room first.
@@ -2925,10 +2923,13 @@ impl Comp {
             #[cfg(feature = "test-mode")]
             test_stall_aim: None,
             #[cfg(feature = "test-mode")]
+            test_kept: None,
+            #[cfg(feature = "test-mode")]
             test_stall_left: TEST_STALL_SHOTS,
             comp_health_unknown: false,
             comp_health_stalls: 0,
             comp_repaint_pending: false,
+            screen_owed: None,
             comp_verify_tick: u64::MAX,
             comp_verify_pending: false,
             comp_verify_issue_tick: u64::MAX,
@@ -2985,6 +2986,8 @@ impl Comp {
             fx_save_failed_said: false,
             status: None,
             rail: None,
+            disks_gone: false,
+            strip_said: false,
             rail_went: None,
             key_owner: [0; KEYCODE_SPAN],
             btn_owner: [0; BTNCODE_SPAN],
@@ -3165,67 +3168,6 @@ impl Comp {
         self.res_seq
     }
 
-    /// WEAVE-SKEIN: map ANY kernel DMA object and read its backing SEGMENT
-    /// LIST. Weaves and GPU BOs both, since both scatter above SKEIN_BLOCK.
-    ///
-    /// ONE path for contiguous and scattered objects, and THE ONLY PLACE that
-    /// knows about T_DMA_MAP_PA_SCATTERED. t_dma_map's PA return is
-    /// deliberately discarded: the segment list is authoritative for both
-    /// shapes, so there is no branch here that only a large object takes and
-    /// that therefore rots. A 1280x800 triple-buffered weave is already 6
-    /// blocks, so the scattered path is the ordinary one, not the exotic one.
-    ///
-    /// Every caller goes through here rather than calling t_dma_map itself,
-    /// because the `-2` unwind differs from the `-1` one in the way that
-    /// matters: -1 leaves nothing to release, -2 leaves a LIVE MAPPING. A site
-    /// that treats them alike leaks a VMA, and one that also rewinds a VA
-    /// bump-allocator hands the same address out twice.
-    ///
-    /// CONTRACT ON None: nothing is installed. If the map succeeded and the
-    /// segment read then failed, this detaches the VA before returning, so
-    /// every caller's existing "close the handle" unwind stays correct and
-    /// complete.
-    fn map_dma(handle: i64, va: u64, size: u64, out: &mut [Seg]) -> Result<usize, MapFail> {
-        let rc = unsafe { t_dma_map(handle, va, T_PROT_READ | T_PROT_WRITE) };
-        // A skein has no single PA, so the kernel refuses to invent one rather
-        // than returning the first block's -- which a caller would embed in a
-        // device descriptor and the device would then walk off the end of.
-        // T_DMA_MAP_PA_SCATTERED means THE MAPPING SUCCEEDED and the VA is
-        // ours; only a genuinely failed map leaves nothing to detach.
-        if rc < 0 && rc != T_DMA_MAP_PA_SCATTERED {
-            return Err(MapFail::Unmapped);
-        }
-
-        let mut raw = [TDmaSeg::default(); WEAVE_MAX_SEGS];
-        let n = unsafe { t_dma_segments(handle, &mut raw) };
-        // The kernel REFUSES rather than truncating when the object has more
-        // runs than the buffer holds, so a positive n is a complete list.
-        if n <= 0 || (n as usize) > out.len() {
-            // Named, because the two ways to get here have very different
-            // causes and the failure is otherwise a silent E_NOMEM: a kernel
-            // KOBJ_DMA_MAX_BLOCKS raise past WEAVE_MAX_SEGS shows up ONLY as
-            // the second arm, and nothing links the two constants.
-            say!(
-                "tapestryd: t_dma_segments({}) -> {} (cap {})",
-                size,
-                n,
-                out.len()
-            );
-            return Err(if Self::detach_or_say(va, size, "segments") {
-                MapFail::Unmapped
-            } else {
-                MapFail::Stranded
-            });
-        }
-        for i in 0..n as usize {
-            out[i] = Seg {
-                pa: raw[i].pa,
-                len: raw[i].len,
-            };
-        }
-        Ok(n as usize)
-    }
-
     /// Detach a mapping and SAY when the kernel refuses: a refused detach
     /// leaves the object's pages mapped -- and, through the mapping, allocated
     /// -- for the life of the process. Every one of these calls discarded its
@@ -3265,15 +3207,11 @@ impl Comp {
     }
 
     /// Map DMA object `handle` at an address the window chooses. `None` leaves
-    /// nothing mapped and the window as it was, except for a range stranded by
-    /// a refused detach, which stays out of circulation.
-    fn map_in_window(
-        &mut self,
-        handle: i64,
-        size: u64,
-        what: &str,
-        out: &mut [Seg],
-    ) -> Option<(u64, usize)> {
+    /// nothing mapped and the window as it was. Where the object lies in memory
+    /// is not asked: lictor imports it and is told for itself (backend/import.rs).
+    /// So T_DMA_MAP_PA_SCATTERED, which says that there is no one address to
+    /// tell, is a mapping like any other.
+    fn map_in_window(&mut self, handle: i64, size: u64, what: &str) -> Option<u64> {
         let va = match self.va.alloc(size) {
             Some(va) => va,
             None => {
@@ -3287,14 +3225,13 @@ impl Comp {
                 return None;
             }
         };
-        match Self::map_dma(handle, va, size, out) {
-            Ok(n) => Some((va, n)),
-            Err(MapFail::Unmapped) => {
-                let _ = self.va.free(va, size);
-                None
-            }
-            Err(MapFail::Stranded) => None,
+        let rc = unsafe { t_dma_map(handle, va, T_PROT_READ | T_PROT_WRITE) };
+        if rc < 0 && rc != T_DMA_MAP_PA_SCATTERED {
+            say!("tapestryd: t_dma_map for {} ({} bytes) -> {}", what, size, rc);
+            let _ = self.va.free(va, size);
+            return None;
         }
+        Some(va)
     }
 
     /// Allocate one weave GENERATION: DMA chunk + map + zero + one 2D
@@ -3328,9 +3265,8 @@ impl Comp {
             // A number that names no voucher of this connection's is a line that is wrong.
             return Err(if handle == E_STALE { p9::E_INVAL } else { p9::E_NOMEM });
         }
-        let mut segs = [Seg::default(); WEAVE_MAX_SEGS];
-        let (va, nsegs) = match self.map_in_window(handle, size, "weave", &mut segs) {
-            Some(m) => m,
+        let va = match self.map_in_window(handle, size, "weave") {
+            Some(va) => va,
             None => {
                 unsafe { t_close(handle) };
                 return Err(p9::E_NOMEM);
@@ -3345,26 +3281,12 @@ impl Comp {
         // ONE RESOURCE PER SLOT (4.5.8), each backed by its own slot rather
         // than by the whole weave -- that is what makes slot <-> resource 1:1.
         //
-        // WEAVE-SKEIN: the slot's backing is now the weave's segment list
-        // SLICED to that slot's byte range, because a slot boundary does not
-        // land on a block boundary (a 2560x1664 slot is 16.25 MiB against
-        // 2 MiB blocks). This replaces `pa + i*slot_stride`, which was only
-        // ever correct because the weave was one contiguous span.
+        // Lictor cuts the weave's list of pieces to the slot's bytes, for a slot
+        // does not end where a piece does.
         let mut res_ids = [0u32; WEAVE_SLOTS as usize];
         for i in 0..WEAVE_SLOTS as usize {
             let res = self.next_res_id();
-            let mut slot_segs = [Seg::default(); WEAVE_MAX_SEGS];
-            let nslot = match skein::subrange(
-                &segs[..nsegs],
-                (i as u64) * slot_stride,
-                slot_stride,
-                &mut slot_segs,
-            ) {
-                Ok(k) => k,
-                Err(_) => 0,   // handled by the rollback below, like any step
-            };
-            let ok = nslot > 0
-                && self.gpu.resource_create_2d(res, w, h).is_ok()
+            let ok = self.gpu.resource_create_2d(res, w, h).is_ok()
                 && self
                     .gpu
                     .attach_backing(res, va, size, (i as u64) * slot_stride, slot_stride)
@@ -4944,18 +4866,26 @@ impl Comp {
         })
     }
 
+    /// A handle to `size` bytes for a probe. `own`: only the compositor uses them, so they are a
+    /// weave, as its screens are. The system counts those and never refuses them, however much the
+    /// programs hold: without its probes the compositor would draw by CPU for the rest of its life.
+    /// The pages of a client's context are asked for as the client's own buffers are.
+    fn probe_pages(own: bool, size: u64) -> i64 {
+        let rights = T_RIGHT_READ | T_RIGHT_WRITE | T_RIGHT_MAP;
+        unsafe { if own { t_dma_create_weave(size, rights) } else { t_dma_create_gpu_bo(size, rights) } }
+    }
+
     /// One probe resource of `kind` (0 = slot: `resource_create_2d`, the
     /// Y_0_TOP QEMU stamps on every 2D create; 1 = BO: 3D flags 0; 2 =
     /// screen: 3D flags Y_0_TOP, CONV_ROWS rows), backed by a fresh page.
     fn conv_probe_res(&mut self, kind: u32) -> Option<(u32, i64, u64)> {
         let size = PAGE;
-        let fd = unsafe { t_dma_create_gpu_bo(size, T_RIGHT_READ | T_RIGHT_WRITE | T_RIGHT_MAP) };
+        let fd = Self::probe_pages(true, size);
         if fd < 0 {
             return None;
         }
-        let mut segs = [Seg::default(); WEAVE_MAX_SEGS];
-        let (va, nsegs) = match self.map_in_window(fd, size, "conv probe", &mut segs) {
-            Some(m) => m,
+        let va = match self.map_in_window(fd, size, "conv probe") {
+            Some(va) => va,
             None => {
                 unsafe { t_close(fd) };
                 return None;
@@ -5285,31 +5215,42 @@ impl Comp {
         Some(top)
     }
 
-    /// The rectangle the pane tree is carved in: under legacy the display
-    /// at the origin less a registered status bar (`layout_h`); under
-    /// Instrument (HALCYON-INSTRUMENT 5.1) the space between the two rails,
-    /// which are always carved -- `rail_h` at the top, `status_h` at the
-    /// bottom -- even with nothing registered on them. A display too short
-    /// for both rails yields an empty area (nothing to carve; the rails
-    /// still paint what fits).
-    fn workspace_area(&self, dw: u32, dh: u32, layout_h: u32) -> Rect {
-        match self.bundle.profile {
-            libhalcyon::instrument::Profile::Legacy => Rect {
-                x: 0,
-                y: 0,
-                w: dw,
-                h: layout_h,
-            },
-            libhalcyon::instrument::Profile::Instrument => {
-                let top = self.metrics.rail_h.max(0) as u32;
-                let bottom = self.metrics.status_h.max(0) as u32;
-                Rect {
-                    x: 0,
-                    y: top.min(dh),
-                    w: dw,
-                    h: dh.saturating_sub(top).saturating_sub(bottom),
-                }
-            }
+    /// The rectangle the pane tree is carved in, and the strip over it that
+    /// says that both disks are gone (`pane::workspace`). The one place that
+    /// takes the strip's rows off, so the tree, a zoomed leaf and what the
+    /// pointer hits all leave it room.
+    fn workspace_area(&self) -> (Rect, Rect) {
+        let (dw, dh) = (self.gpu.width, self.gpu.height);
+        // H-3d: a registered status bar takes the bottom strip and the layout
+        // lives above it (a zoomed leaf too: the bar is the system's).
+        let layout_h = self.status_rect().map_or(dh, |bar| dh - bar.h);
+        pane::workspace(
+            self.bundle.profile,
+            dw,
+            dh,
+            layout_h,
+            self.metrics.rail_h.max(0) as u32,
+            self.metrics.status_h.max(0) as u32,
+            if self.disks_gone { card_notice::strip::rows(self.scale) } else { 0 },
+        )
+    }
+
+    /// Both disks are gone until the next boot (docs/BOARD-CARD-LOSS.md).
+    /// Told as often as anybody likes: only the first time counts, and
+    /// nothing takes it back.
+    pub fn disks_are_gone(&mut self) {
+        if !self.disks_gone {
+            self.disks_gone = true;
+            // A full repaint whatever moves: with a rail alone nothing would.
+            self.geom_sig = self.geom_sig.wrapping_add(1);
+            self.reconcile();
+        }
+        // Not before it is there, which can be later: with no memory for a
+        // screen, or nothing on the display yet. And behind the frame: a
+        // console that takes nothing must not hold it.
+        if !self.strip_said && self.scanout == Scanout::Composed {
+            self.strip_said = true;
+            say!("tapestryd: both disks are gone: the strip went up");
         }
     }
 
@@ -6374,9 +6315,8 @@ impl Comp {
         }
         // WEAVE-SKEIN: the screen is a weave too (1280x800x4 is 3.9 MiB, so it
         // scatters at the default geometry, not only at large ones).
-        let mut segs = [Seg::default(); WEAVE_MAX_SEGS];
-        let (va, nsegs) = match self.map_in_window(handle, size, "screen", &mut segs) {
-            Some(m) => m,
+        let va = match self.map_in_window(handle, size, "screen") {
+            Some(va) => va,
             None => {
                 unsafe { t_close(handle) };
                 return None;
@@ -6854,6 +6794,16 @@ impl Comp {
             Unmade::Spent => p9::E_STALE,
             Unmade::NoRoom => p9::E_NOMEM,
             Unmade::Failed => E_IO,
+        }
+    }
+
+    /// `export_errno` for a place in the window for `ctx_pub`: no room is E_AGAIN while another
+    /// context of the same program is to give its places back.
+    fn window_errno(&self, ctx_pub: u32, conn: u64, stalls: u32, mem_id: u64, e: Error) -> u32 {
+        let payer = self.wctx(ctx_pub, conn).map_or(0, |c| c.payer);
+        match self.export_errno(stalls, mem_id, e) {
+            p9::E_NOMEM if window_comes_back(&self.warp_ctxs, payer) => E_AGAIN,
+            errno => errno,
         }
     }
 
@@ -8618,6 +8568,18 @@ impl Comp {
             }
         }
         drop(fill);
+        // Last, over whatever the frame painted: what both disks' end leaves
+        // to be said. The one text here, and no text to the compositor: a
+        // picture for each scale (card_notice::strip).
+        let (_, strip) = self.workspace_area();
+        if !strip.is_empty() {
+            card_notice::strip::paint(self.scale, strip.w, strip.h, |x, y, color| {
+                // SAFETY: `workspace` keeps the strip inside the display,
+                // whose pixels the buffer holds.
+                unsafe { *px.add(((strip.y + y) as u64 * dw + (strip.x + x) as u64) as usize) = color }
+            });
+            painted.push(strip);
+        }
         painted
     }
 
@@ -8738,23 +8700,12 @@ impl Comp {
     fn reconcile(&mut self) {
         self.reap_orphan_chrome();
         let (dw, dh) = (self.gpu.width, self.gpu.height);
-        // H-3d: the carve -- a registered status bar takes the bottom strip
-        // and the layout lives above it (a zoomed leaf too: the bar is the
-        // system's, never a pane's). ONLY the layout: every other use of the
-        // height below (the Direct test, the scanout bind, the CONFIGURE
-        // offers, the reassert rect) is the DISPLAY's -- shadowing `dh` with
-        // the carved height bound the display at 1280x780 and the strip was
+        // The area is ONLY the layout's: every other use of the height below
+        // (the Direct test, the scanout bind, the CONFIGURE offers, the
+        // reassert rect) is the DISPLAY's -- shadowing `dh` with the carved
+        // height bound the display at 1280x780 and the bottom strip was
         // never scanned out (the lever's first pixel read).
-        let layout_h = match self.status_rect() {
-            Some(sr) => dh - sr.h,
-            None => dh,
-        };
-        // HALCYON-INSTRUMENT 5.1: under Instrument BOTH rails are carved
-        // whether or not anything is registered on them (the compositor
-        // fills `rail` under them from the carve on), and the layout lives
-        // between them. Under legacy the area is the display less a
-        // registered bar, at the origin -- the line above, unchanged.
-        let area = self.workspace_area(dw, dh, layout_h);
+        let (area, _) = self.workspace_area();
         // F2 (d-1b tiling completion): determine backgrounding from the TREE
         // BEFORE recompute so layout_pane can exclude a backgrounded leaf from
         // tiling. A leaf is backgrounded iff it hosts a NON-session surface AND
@@ -8936,50 +8887,25 @@ impl Comp {
             );
         }
 
-        // H-3c round F2: a placed menu is a visible thing with nothing under
-        // it too -- Off would leave an invisible grab.
-        // H-3d: a status bar is a visible thing too (Off would hide it), and a
-        // leaf above the carve is smaller than the display (Direct is a
-        // display-sized weave): both arms need no bar.
-        let want = if active_vis.is_empty()
-            && active_nleaves <= 1
-            && self.menu.is_none()
-            && self.status.is_none()
-            && self.rail.is_none()
-        {
-            match self.scanout {
-                Scanout::Boot => Scanout::Boot,
-                _ => Scanout::Off,
-            }
-        } else if active_vis.len() == 1
-            && active_nleaves == 1
-            && self.menu.is_none()
-            && self.status.is_none()
-            && self.rail.is_none()
-        {
-            // H-3c: a placed menu is a second visible thing -- it composes
-            // over the leaf, so Direct is off while one is up.
-            let n = active_vis[0].1;
-            // Direct shows the surface at the display origin, so the layout
-            // must agree: a lone foreground leaf beside a zero-rect
-            // backgrounded one is borderless (recompute counts foreground
-            // leaves), and this conjunct is the guard that it stayed so.
-            let full = self.surf(n).is_some_and(|s| s.w == dw && s.h == dh
-                && (!s.storage.enabled() || s.storage.phase() == tapestryd::storage::Phase::Resident))
-                && active_vis[0].2
-                    == (Rect {
-                        x: 0,
-                        y: 0,
-                        w: dw,
-                        h: dh,
-                    });
-            if full {
-                Scanout::Direct(n)
-            } else {
-                Scanout::Composed
-            }
-        } else {
-            Scanout::Composed
+        // Direct shows the surface at the display origin, so the layout must
+        // agree: a lone foreground leaf beside a zero-rect backgrounded one is
+        // borderless (recompute counts foreground leaves), and this is the
+        // guard that it stayed so.
+        let fills = active_vis.first().is_some_and(|&(_, n, rect)| {
+            rect == (Rect { x: 0, y: 0, w: dw, h: dh })
+                && self.surf(n).is_some_and(|s| {
+                    s.w == dw && s.h == dh
+                        && (!s.storage.enabled() || s.storage.phase() == tapestryd::storage::Phase::Resident)
+                })
+        });
+        let over = self.menu.is_some() || self.status.is_some() || self.rail.is_some();
+        // A display that never showed anything of ours stays as it is.
+        let boot = self.scanout == Scanout::Boot;
+        let want = match pane::show(active_vis.len(), active_nleaves, over, self.disks_gone && !boot, fills) {
+            pane::Show::Nothing if boot => Scanout::Boot,
+            pane::Show::Nothing => Scanout::Off,
+            pane::Show::Alone => Scanout::Direct(active_vis[0].1),
+            pane::Show::Composed => Scanout::Composed,
         };
 
         match want {
@@ -9052,8 +8978,12 @@ impl Comp {
                 }
                 self.pending_direct = None;
                 if !self.ensure_screen() {
-                    return; // degraded: keep the current scanout; retried
+                    // Degraded: the current scanout stays, and `frame_tick`
+                    // asks again. Nothing else has to happen before then.
+                    self.screen_owed = Some(Instant::now());
+                    return;
                 }
+                self.screen_owed = None;
                 let entering = self.scanout != Scanout::Composed;
                 let sig = self.calc_geom_sig();
                 // A scale change is structural whatever the geometry did
@@ -10480,6 +10410,21 @@ impl Comp {
                 return true;
             }
         }
+        if ev.kind == TEV_SCROLL {
+            // Steps of the wheel are ADDITIVE too, and none may be dropped:
+            // unread ones sum, on every surface, past the moves that came
+            // between. A flick over a client that is not reading would
+            // otherwise fill the queue and take its surface away, and the wheel
+            // would dismiss a menu whose owner is frozen.
+            let unread = s.events.iter_mut().map(|e| match e.kind {
+                TEV_SCROLL => Unread::Steps(&mut e.value, e.mods),
+                _ if e.coalescible() => Unread::Passing,
+                _ => Unread::Other,
+            });
+            if add_steps(unread, (ev.value, ev.mods)) {
+                return true;
+            }
+        }
         if ev.kind == TEV_STORAGE {
             // Latest state replaces an unread offer; ctl validates delivered
             // old tokens too. No queue growth under repeated visibility flips.
@@ -10636,8 +10581,10 @@ impl Comp {
         // fan can wedge-retire a surface, and retiring the surface whose
         // present is mid-dispatch would leave that dispatch holding a
         // record that is gone.
-        if self.comp_repaint_pending {
+        let again = |since: Instant| since.elapsed().as_millis() >= SCREEN_AGAIN_MS;
+        if self.comp_repaint_pending || self.screen_owed.is_some_and(again) {
             self.comp_repaint_pending = false;
+            self.screen_owed = None;
             self.geom_sig = self.geom_sig.wrapping_add(1);
             self.reconcile();
         }
@@ -11229,6 +11176,16 @@ impl Comp {
                     }
                     return;
                 }
+                // Nobody can aim at a card that the display does not show:
+                // its owner has not presented yet, or a stall keeps it back.
+                if pressed && (self.menu_card_shown(&m).is_empty() || self.owed.owes_at(m.rect)) {
+                    self.btn_owner[bi] = OWNER_SWALLOWED;
+                    #[cfg(feature = "test-mode")]
+                    {
+                        say!("tapestryd: press in menu {} swallowed: it is not on the display", m.n);
+                    }
+                    return;
+                }
                 Some(m.n)
             }
             None => {
@@ -11338,7 +11295,7 @@ impl Comp {
     }
 
     /// Wheel scroll (signed delta) at the current pointer position.
-    /// Non-droppable (discrete steps; losing one skips content).
+    /// Non-droppable (losing a step skips content); unread steps sum.
     pub fn ptr_scroll(&mut self, delta: i32, mods: u16) {
         // 9.2: the capture takes the wheel too (nothing under a moving
         // boundary may scroll by it).
@@ -11346,23 +11303,6 @@ impl Comp {
             return;
         }
         if let Some((n, _, _)) = self.ptr_route(self.ptr_x, self.ptr_y) {
-            // The H-3c round F4: wheel deltas to the placed MENU sum at the
-            // back of its queue (the REL discipline): its owner reads the
-            // delta (the list scrolls by it), and a frozen owner's queue
-            // must not wedge under a scroll storm -- the wedge would be a
-            // dismiss, but by the wrong mechanism and past the WEDGED
-            // control. Content surfaces keep the discrete-step class.
-            if self.menu.map_or(false, |m| m.n == n) {
-                let t = self.tick;
-                if let Some(s) = self.surf_mut(n) {
-                    if let Some(e) = s.events.back_mut().filter(|e| e.kind == TEV_SCROLL) {
-                        e.value = (e.value as i32).saturating_add(delta) as u32;
-                        e.mods = mods;
-                        e.tick = t;
-                        return;
-                    }
-                }
-            }
             let ev = Tevent {
                 kind: TEV_SCROLL,
                 code: 0,
@@ -11920,6 +11860,14 @@ fn ctx_hostmem_backing(c: &WarpCtx) -> u64 {
     mem.saturating_add(img)
 }
 
+/// `warp_ids::window_comes_back` of the contexts there are.
+fn window_comes_back(ctxs: &[Option<WarpCtx>], payer: u64) -> bool {
+    let place = |c: &WarpCtx| {
+        c.mems.iter().any(|m| m.is_some()) || c.ring_slots.iter().flatten().any(|r| r.host3d.is_some())
+    };
+    tapestryd::warp_ids::window_comes_back(ctxs.iter().flatten().map(|c| (c.payer, c.retiring, place(c))), payer)
+}
+
 /// Whether `c` may be given `bytes` more of the hostmem window. What it destroyed is
 /// charged here no more. The broker still has it until no chain can reach it, and
 /// charges the context meanwhile (`lictor::objects::Objects::host_room`). Nothing at
@@ -12406,7 +12354,8 @@ impl Comp {
     /// the caller), roll the slot back if the device refuses. E_AGAIN when only
     /// a stall is in the way: of the create, or of a slot whose owed destroy it holds up,
     /// this connection's own from its last try or, with none free, anyone's.
-    fn wctx_mint(&mut self, conn: u64) -> Result<u32, u32> {
+    /// `payer`: the program behind `conn`, for its share of the device's window.
+    fn wctx_mint(&mut self, conn: u64, payer: u64) -> Result<u32, u32> {
         // Count RETIRING contexts too (round-3 F2): they are still this
         // conn's resources until they finish, and excluding them let one
         // connection mint-poison-destroy in a loop, burning a ctx slot
@@ -12502,6 +12451,7 @@ impl Comp {
         self.warp_ctx_slot_pub[slot] = pub_id;
         self.warp_ctxs[slot] = Some(WarpCtx {
             owner_conn: conn,
+            payer,
             pub_id,
             dev_ctx,
             venus_ctx: None,
@@ -12622,13 +12572,12 @@ impl Comp {
         size: u64,
         buffer: bool,
     ) -> Option<(u32, i64, u64)> {
-        let fd = unsafe { t_dma_create_gpu_bo(size, T_RIGHT_READ | T_RIGHT_WRITE | T_RIGHT_MAP) };
+        let fd = Self::probe_pages(dev_ctx == self.comp_ctx_id(), size);
         if fd < 0 {
             return None;
         }
-        let mut segs = [Seg::default(); WEAVE_MAX_SEGS];
-        let (va, nsegs) = match self.map_in_window(fd, size, "warp probe", &mut segs) {
-            Some(m) => m,
+        let va = match self.map_in_window(fd, size, "warp probe") {
+            Some(va) => va,
             None => {
                 unsafe { t_close(fd) };
                 return None;
@@ -13150,8 +13099,8 @@ impl Comp {
     /// The BO backing build (the ctl `create3d` verb): kernel GPU-BO mint
     /// -> map -> RESOURCE_CREATE_3D -> CTX_ATTACH -> ATTACH_BACKING, with
     /// reverse unwind on any failure. Size is the client's declared backing
-    /// length; the kernel envelope + the client's own shared-map budget
-    /// bound it -- the server checks only page alignment and non-zero.
+    /// length; the kernel envelope, the pool of programs' memory and the client's
+    /// page budget bound it -- the server checks only page alignment and non-zero.
     /// An `Err` leaves the mint record untouched HERE: the create3d
     /// ctl arm consumes it (#218), so every refusal family -- including the
     /// parse arms that never reach this function -- reclaims the slot at
@@ -13191,11 +13140,11 @@ impl Comp {
             );
             return Err(E_IO);
         }
-        // The backing is CLIENT-DECLARED, and nothing downstream charges
-        // it: the kernel mint is tapestryd's (TCB, I-32-exempt) and the
-        // per-Proc shared-map budget is charged only if the client ever
-        // MAPS it. So the seam owns the bound (audit F2 -- the old
-        // comment claimed the client's budget bounded this; it does not).
+        // The backing is CLIENT-DECLARED, and without a voucher nothing
+        // downstream charges the client for it: the kernel asks the pool,
+        // on tapestryd's account, and the shared-map budget is charged
+        // only if the client ever MAPS it. So the seam owns the bound
+        // (audit F2).
         // Two gates: the declared geometry must plausibly need this many
         // bytes (a 1x1 texture cannot ask for 64 MiB), and the ctx's
         // total live backing is capped.
@@ -13428,11 +13377,7 @@ impl Comp {
                 return Err(errno);
             }
         };
-        let mut segs = [Seg::default(); WEAVE_MAX_SEGS];
-        let (va, nsegs) = self
-            .map_in_window(fd, size, "warp bo", &mut segs)
-            .unwrap_or((0, 0));
-        if nsegs == 0 {
+        let Some(va) = self.map_in_window(fd, size, "warp bo") else {
             unsafe { t_close(fd) };
             self.wbo_diag_once(
                 ctx_pub,
@@ -13447,7 +13392,7 @@ impl Comp {
                 size,
             );
             return Err(E_IO);
-        }
+        };
 
         // Every failure arm from here unwinds the DEVICE state in reverse
         // AND both halves of the guest backing: `t_burrow_detach` before
@@ -13798,7 +13743,7 @@ impl Comp {
     fn wctx_venus_ensure(&mut self, ctx_pub: u32, conn: u64) -> Result<u32, u32> {
         // Ownership + liveness via wctx; the copy ends the borrow before the
         // mutable device call below.
-        let existing = self.wctx(ctx_pub, conn).ok_or(p9::E_NOENT)?.venus_ctx;
+        let (existing, payer) = self.wctx(ctx_pub, conn).map(|c| (c.venus_ctx, c.payer)).ok_or(p9::E_NOENT)?;
         if let Some(v) = existing {
             return Ok(v);
         }
@@ -13807,7 +13752,7 @@ impl Comp {
             return Err(if self.gpu.engine == Engine::Dead { E_IO } else { E_AGAIN });
         }
         let v = self.venus_ctx_id(slot);
-        if self.gpu.ctx_create_venus(v).is_err() {
+        if self.gpu.ctx_create_venus(v, payer).is_err() {
             // As in `wctx_mint`: the id is owed a destroy before it is tried again.
             if self.gpu.stalls != self.gpu.stalls_begun || self.gpu.engine == Engine::Dead {
                 self.warp_owe(slot, true);
@@ -13846,7 +13791,7 @@ impl Comp {
         let stalls = self.gpu.stalls;
         let hr = match self.gpu.mint_host3d_ring(res_id, venus_ctx, len, 0) {
             Ok(hr) => hr,
-            Err(e) => return Err(self.mint_errno(stalls, e)),
+            Err(e) => return Err(self.window_errno(ctx_pub, conn, stalls, 0, e)),
         };
         self.warp_ring_seq = self.warp_ring_seq.wrapping_add(1);
         if self.warp_ring_seq == 0 {
@@ -13939,31 +13884,15 @@ impl Comp {
             return Err(E_AGAIN);
         }
         let fd = Funding::gpu_buffer(fund, bytes).map_err(|(e, _)| if e == E_IO { p9::E_NOMEM } else { e })?;
-        // A ring is capped at WARP_RING_MAX (1 MiB), which a _Static_assert-
-        // equivalent bound keeps under SKEIN_BLOCK, so it is single-block by
-        // construction -- which is what the blob path below REQUIRES, since
-        // RESOURCE_CREATE_BLOB carries one mem entry. Going through map_dma
-        // anyway means this site never has to know that.
-        let mut segs = [Seg::default(); WEAVE_MAX_SEGS];
-        let (va, nsegs) = match self.map_in_window(fd, bytes, "warp ring", &mut segs) {
-            Some(m) => m,
+        // At most WARP_RING_MAX (1 MiB), under SKEIN_BLOCK, so it is in one piece, as
+        // RESOURCE_CREATE_BLOB wants it. Lictor refuses any other.
+        let va = match self.map_in_window(fd, bytes, "warp ring") {
+            Some(va) => va,
             None => {
                 unsafe { t_close(fd) };
                 return Err(p9::E_NOMEM);
             }
         };
-        if nsegs != 1 {
-            // Fail closed: create_ring_blob emits a single mem entry, so a
-            // scattered ring would be given a PARTIAL backing the device reads
-            // past. Unreachable while WARP_RING_MAX <= SKEIN_BLOCK; asserted
-            // rather than assumed, because the two constants live in different
-            // repositories and nothing links them.
-            say!("tapestryd: ring backing scattered ({} segs) -- refusing", nsegs);
-            Self::window_unmap(&mut self.va, va, bytes, "warp ring");
-            unsafe { t_close(fd) };
-            return Err(p9::E_NOMEM);
-        }
-        let pa = segs[0].pa as i64;
         // Zero the control header; the host starts idle (the guest kicks on
         // its first submit). Release-ordered so a client that maps and polls
         // immediately observes the initialized header.
@@ -14407,7 +14336,7 @@ impl Comp {
         let stalls = self.gpu.stalls;
         let hr = match self.gpu.mint_host3d_ring(res_id, venus_ctx, len, mem_id) {
             Ok(hr) => hr,
-            Err(e) => return Err(self.export_errno(stalls, mem_id, e)),
+            Err(e) => return Err(self.window_errno(ctx_pub, conn, stalls, mem_id, e)),
         };
         // Disclosure floor (the alloc_weave rule): nothing says the host cleared
         // the memory behind a fresh blob, so it could carry a prior client's
@@ -15547,6 +15476,33 @@ impl Comp {
         Ok(())
     }
 
+    /// `on`: `conn`'s context, once it is told to go, stays on its way out until `off` or the
+    /// connection's end. One in the whole system.
+    #[cfg(feature = "test-mode")]
+    fn test_keep(&mut self, conn: u64, on: bool) -> Result<(), u32> {
+        match self.test_kept {
+            Some((whose, _)) if whose != conn => return Err(p9::E_AGAIN),
+            None if !on => return Err(p9::E_INVAL),
+            _ => {}
+        }
+        if on {
+            let pub_id = self.wctx_of_conn(conn).filter(|&p| self.wctx(p, conn).is_some());
+            self.test_kept = Some((conn, pub_id.ok_or(p9::E_INVAL)?));
+        } else {
+            self.test_kept = None;
+        }
+        Ok(())
+    }
+
+    /// Does `warp-keep` hold the context `pub_id` on its way out?
+    fn wctx_kept(&self, pub_id: u32) -> bool {
+        #[cfg(feature = "test-mode")]
+        let kept = self.test_kept.is_some_and(|(_, p)| p == pub_id);
+        #[cfg(not(feature = "test-mode"))]
+        let kept = { let _ = pub_id; false };
+        kept
+    }
+
     /// Aim the armed shot at `conn`'s create, destroy, BO free, BO build or withdrawal. The broker
     /// binds a shot to this connection's next request and spends it there,
     /// so none is left for another command.
@@ -15595,7 +15551,7 @@ impl Comp {
         // exists; the ctx is minted and finished entirely within this call,
         // before any client can resolve it, and its slot is freed on finish.
         const SELFTEST_CONN: u64 = u64::MAX;
-        let ctx_pub = match self.wctx_mint(SELFTEST_CONN) {
+        let ctx_pub = match self.wctx_mint(SELFTEST_CONN, 0) {
             Ok(p) => p,
             Err(_) => {
                 say!("tapestryd: warp host3d-ring skipped (no virgl ctx -- 2D device)");
@@ -15703,7 +15659,7 @@ impl Comp {
             return; // warp_host3d_selftest already reported no-blob
         }
         const SELFTEST_CONN: u64 = u64::MAX;
-        let ctx_pub = match self.wctx_mint(SELFTEST_CONN) {
+        let ctx_pub = match self.wctx_mint(SELFTEST_CONN, 0) {
             Ok(p) => p,
             Err(_) => return, // 2D device -- warp_host3d_selftest reported it
         };
@@ -15758,7 +15714,7 @@ impl Comp {
             return; // warp_host3d_selftest already reported no-blob
         }
         const SELFTEST_CONN: u64 = u64::MAX;
-        let ctx_pub = match self.wctx_mint(SELFTEST_CONN) {
+        let ctx_pub = match self.wctx_mint(SELFTEST_CONN, 0) {
             Ok(p) => p,
             Err(_) => return, // 2D device -- warp_host3d_selftest reported it
         };
@@ -15883,7 +15839,7 @@ impl Comp {
         // its subject. Snapshot and restore, so the only thing this proves
         // about the compositor is what its arms actually assert.
         let scanout_before = self.scanout;
-        let ctx_pub = match self.wctx_mint(SELFTEST_CONN) {
+        let ctx_pub = match self.wctx_mint(SELFTEST_CONN, 0) {
             Ok(p) => p,
             Err(_) => {
                 say!("tapestryd: warp presentable self-test skipped (no virgl ctx -- 2D device)");
@@ -16220,11 +16176,11 @@ impl Comp {
         if let Some(r) = evict_res {
             self.gl_evict_res(r);
         }
-        let (quiesced, poisoned) = match &self.warp_ctxs[slot] {
-            Some(c) => (c.fences_in_flight == 0, c.fence_poisoned),
+        let (ready, poisoned) = match &self.warp_ctxs[slot] {
+            Some(c) => (c.fences_in_flight == 0 && !self.wctx_kept(c.pub_id), c.fence_poisoned),
             None => return,
         };
-        if quiesced {
+        if ready {
             self.wctx_finish(slot, poisoned);
             return;
         }
@@ -16245,7 +16201,9 @@ impl Comp {
                 continue;
             }
             if ctx_retiring {
-                self.wctx_finish(i, poisoned);
+                if !self.warp_ctxs[i].as_ref().is_some_and(|c| self.wctx_kept(c.pub_id)) {
+                    self.wctx_finish(i, poisoned);
+                }
                 continue;
             }
             let (comp_ctx, dev_ctx) = (self.comp_ctx_id(), self.warp_ctxs[i].as_ref().unwrap().dev_ctx);
@@ -16362,6 +16320,10 @@ impl Comp {
         #[cfg(feature = "test-mode")]
         if self.test_stall_aim.is_some_and(|(c, _)| c == conn) {
             self.test_stall_aim = None;
+        }
+        #[cfg(feature = "test-mode")]
+        if self.test_kept.is_some_and(|(c, _)| c == conn) {
+            self.test_kept = None;
         }
         // The hold release lives in `wctx_retire` (round-8 F1), which this
         // calls -- one chokepoint rather than three that must agree.
@@ -17162,10 +17124,12 @@ impl Funding {
         (t_allocate_funded(self.conn as i32, kind, self.id, size, rights, &mut out), out)
     }
 
-    /// The memory of a GPU buffer: `fund` pays for it, and without one it is the compositor's own
-    /// cost. A refusal is the client's answer and the kernel's: `E_NOMEM` when the voucher has less
-    /// left than the buffer takes, for a client that draws on one voucher for many buffers makes
-    /// the next then; `E_INVAL` when the connection has no such voucher; `E_IO` for the rest.
+    /// The memory of a GPU buffer: `fund` pays for it. Without one it is on the compositor's
+    /// account, and the kernel asks the machine's pool for it as for a program's own memory. A
+    /// refusal is the client's answer and the kernel's: `E_NOMEM` when the voucher has less left
+    /// than the buffer takes, for a client that draws on one voucher for many buffers makes the
+    /// next then, and when there is no voucher and no room; `E_INVAL` when the connection has no
+    /// such voucher; `E_IO` for the rest.
     fn gpu_buffer(fund: Option<Funding>, size: u64) -> Result<i64, (u32, i64)> {
         let rights = T_RIGHT_READ | T_RIGHT_WRITE | T_RIGHT_MAP;
         let (rc, reason) = match fund {
@@ -17179,6 +17143,7 @@ impl Funding {
             0.. => Ok(rc),
             E_STALE => Err((p9::E_INVAL, rc)),
             _ if reason == REASON_ACCOUNT_LIMIT => Err((p9::E_NOMEM, rc)),
+            _ if fund.is_none() && rc == -i64::from(p9::E_NOMEM) => Err((p9::E_NOMEM, rc)),
             _ => Err((E_IO, rc)),
         }
     }
@@ -17992,7 +17957,7 @@ impl Conn {
                 return self.err(tag, p9::E_OPNOTSUPP);
             }
             let conn_id = self.conn_id;
-            let id = match comp.wctx_mint(conn_id) {
+            let id = match comp.wctx_mint(conn_id, lictor::texture::payer(self.peer_stripes)) {
                 Ok(id) => id,
                 Err(e) => return self.err(tag, e),
             };
@@ -19585,6 +19550,14 @@ impl Conn {
                     p9::build_rwrite(&mut self.out_buf, tag, a.count)
                 } else {
                     self.err(tag, p9::E_AGAIN)
+                };
+            }
+            if s == "warp-keep on" || s == "warp-keep off" {
+                // The caller's own context, and a connection has one, on its way out or not: what
+                // is kept is a place that the caller had, and it goes with the connection.
+                return match comp.test_keep(self.conn_id, s.ends_with(" on")) {
+                    Ok(()) => p9::build_rwrite(&mut self.out_buf, tag, a.count),
+                    Err(e) => self.err(tag, e),
                 };
             }
             // The whole engine stalls for that many ms, so no gate on the caller

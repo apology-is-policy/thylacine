@@ -14,7 +14,7 @@ hazards: []
 abis: []
 design: ["docs/AURORA.md", "docs/HALCYON.md section 13.4", "docs/HALCYON.md section 14.3", "docs/KAUA-TERM.md", "docs/UTOPIA-VISUAL.md section 1", "docs/AURORA-CONFIG.md"]
 created: 2026-09-05
-updated: 2026-12-25
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -193,6 +193,23 @@ the next smaller size pushed the shell's lines into the history to keep the wron
 The empty slot is a choice of ours: xterm keeps what an earlier program saved on its alt screen, and
 here a restore on a fresh one goes home.
 
+**A resize cuts the main screen anew.** `reflow` is one function for two callers, `Vt::resize`
+and halcyond's mirror of the grid, which must agree cell for cell. The rows that autowrap joined
+(`wrapped`) are one logical line again, each line is laid at the new width, and the cursor keeps
+its cell. When the result is higher than the screen, the window slides down just far enough to
+keep the cursor's line to its end, and never past the cursor's own row; the rows above it go out as
+`Boundary::Scroll`, so a consumer's history has them. The end of the line can lie below the
+cursor: after a carriage return the cursor stands at the start of the line's last row, and in a
+command line under edit it stands anywhere. Until 2026-12-28 the window kept the cursor's row
+only, and a narrower screen lost what the line had behind it: neither the screen nor the history
+showed the last letters. Two losses remain and are meant. A line with more rows behind the cursor
+than the screen can hold loses the last of them, since the cursor has to stay on its cell. Lines of
+their own below the cursor's are cut off by a lower screen: a program that put them there moves the
+cursor itself, and paints again at its `tty:winch`. The cursor keeps its letter, not its column: a resize that
+falls between a carriage return and its line feed, behind a line longer than a row, lets the next
+line begin in the middle of a row (OPEN-BUGS 2026-12-28; the mirror cannot tell such a cursor from
+one that an editor moved there).
+
 **Boundary capture is off by default.** With `set_capture_events(false)` --
 the console renderer's state -- the leaf handlers push nothing and every path
 is byte- and allocation-identical to before the KT-1 machinery existed. The
@@ -200,6 +217,17 @@ kaua-term turns it on so `feed_until` yields the ordered seam stream: a
 `Scroll` carries the row leaving the top into the transcript, `AltEnter`/
 `AltLeave` carry the outgoing/restored buffer so the consumer flushes its
 pending diff against the right grid, `Bell` and `Osc` delimit Beacon zones.
+The buffer is a copy, as large as the screen. A consumer that is through with a boundary's cells hands
+them back (`give_back`), and the next boundary is handed out in the same memory. The cells of the rows that a
+byte scrolls off wait in one flat buffer, `gone`, and are copied into that memory one row at a time.
+
+**A `Room` is all of that, had before it is needed.** Under capture a terminal needs four screens (the two it has, `gone`, the
+spare one), their row flags, and a queue of boundaries. `Room::take(cells, rows)` asks for them with `try_reserve_exact` and is none
+if a part is refused; `in_room` makes a terminal in it, `move_to` moves one to a larger room. A resize within it asks for nothing:
+`resize_into` cuts each screen anew into the spare memory, which then changes places with it, and hands the rows that leave to
+its caller; `resize` queues them. `reflow` goes over the rows twice, first for the place of the cursor and then for the
+cells, and holds nothing between. 6,000 random runs gave the same boundaries, screens and flags as the version that
+allocated (2026-12-26). kaua-term lives in such a room ([[sub-kaua-term]]); aurora's console has none and keeps no spare screen.
 
 **The main screen's wrap flags, whichever screen shows (TC-1b).**
 `main_wrapped()` returns the main screen's soft-wrap flags on either screen:
@@ -243,6 +271,22 @@ the fragment it holds before the next row leaves; coalesced into one
 `ScrollOff`, the two rows used to glue. Inside an ED 2/3 or RIS byte the erased
 rows are pushed BEFORE the restart, so row 0's continuation reaches the
 fragment before it is ended (round-2 F4).
+
+**A screen erased from the start of a row begins a line there (2026-12-28).** ED 0
+from column 0 goes through `restart_row`: for row 0 that is `restart_top`, for any
+other it clears `wrapped` of the row ABOVE, turns that row's blanks behind its
+text into cells that nothing was written to (default ink, no span), and marks the
+row. A shell's prompt depends on it ([[sub-utopia-interactive]]): it reaches a
+fresh row by going round the edge with blanks. In a tagged zone each of those has
+the zone's serial, so without the second step the reflow and a tile would keep
+them as text, and the line above the prompt would have an empty row below it.
+The price: an editor that erases the screen from the start of a continuation row,
+and writes only that row again, has its line cut in two; and blanks that a
+command itself wrote at the end of an unfinished line go with the shell's
+(`printf 'Name:   '` is kept as `Name:`). EL does not do this (row
+0 excepted, where it always did), nor does a glyph written at column 0 after a
+`\r`. On a screen of one row the text has scrolled off before the erase, blanks
+and all.
 
 **AltLeave carries the main screen as it stood (round-2 F1).** The boundary
 holds the restored main's cells, wrap flags, cursor and top flag at the leave,
@@ -306,8 +350,9 @@ than by a kernel check:
   cosmetic + session-scoped, and control bytes are rejected before a value is
   ever re-parsed.
 - **A glyph occupies exactly its columns** -- one for narrow, two for wide
-  (left marked `ATTR_WIDE`, right a pen-carrying blank), zero for combining;
-  the grid can never desync from the cursor.
+  (left marked `ATTR_WIDE`, right a pen-carrying blank), zero for combining
+  (`is_combining`, which Halcyon's layout asks too: there such a mark is laid over the
+  letter before it); the grid can never desync from the cursor.
 - **Capture-off is byte-identical to the pre-KT-1 machine** -- the property
   that lets the console renderer share the crate at zero behavioural cost.
 
@@ -431,8 +476,8 @@ beyond the two grid buffers and the (empty, on that path) queues.
 
 - **Currency (2026-09-28): this dossier was brought current for TC-1, TC-1b and FL-1 only.**
   The vt's changes between 2026-09-05 and 2026-09-22 (about 1200 lines: the
-  PL-3/PL-4 soft-wrap flags, `top_continues`, the reflowing resize, the palette
-  seam) are not yet described here. Dating this edit stopped `quaestor stale`
+  PL-3/PL-4 soft-wrap flags, `top_continues`, the palette seam) are not yet described
+  here; the reflowing resize is, since 2026-12-28. Dating this edit stopped `quaestor stale`
   from flagging the dossier, so the debt is recorded here instead.
 
 ## Provenance

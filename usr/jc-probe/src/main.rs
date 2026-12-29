@@ -325,6 +325,8 @@ const DIRTY_PAYLOAD: &[u8] = b"staged by debug-child, flushed by its exit close\
 /// FAIL well inside the watchdog.
 const KILLST_TRIES: u32 = 400;
 const KILLST_POLL: Duration = Duration::from_millis(25);
+/// Less than the second for which the kernel holds a write back.
+const HELD_FOR: Duration = Duration::from_millis(900);
 
 fn ctl_write(pid: i32, verb: &[u8]) -> bool {
     match OpenOptions::new().write(true).open(&format!("/proc/{}/ctl", pid)) {
@@ -354,6 +356,7 @@ fn file_holds(path: &str, want: &[u8]) -> bool {
 /// then ends and reaps the child, so it never strands it.
 fn killstop() -> i64 {
     let _ = fs::remove_file(DIRTY_PATH);
+    let began = Instant::now(); // no write of the child's is older
     let mut child = match Command::new("/bin/debug-child")
         .arg("dirty")
         .stdin(Stdio::Piped)
@@ -435,6 +438,15 @@ fn killstop() -> i64 {
         return 13;
     }
     drop(child);
+    // The kernel saves a held write by itself when it is a second old, and then the
+    // exit close had nothing to flush and nothing to park for.
+    let took = began.elapsed();
+    if took >= HELD_FOR {
+        t_putstr(&format!(
+            "jc-probe: killst took {} ms, so the exit close's flush is not shown\n",
+            took.as_millis()
+        ));
+    }
 
     // The flush ran: the kill did not cost the child its accepted write, and a
     // stat of the file shows its size.

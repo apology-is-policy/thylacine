@@ -40,7 +40,7 @@ hazards: []
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md section 13", "docs/HALCYON-VISUAL.md", "docs/HALCYON-INSTRUMENT.md", "docs/AURORA-CONFIG.md"]
 created: 2026-09-05
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 ## `fund` -- who pays for a surface's pixels (2026-12-24)
 
@@ -50,7 +50,7 @@ alike, and the ctl word `fund=<16 hex digits>` (`push`, `parse`, and `tail` for 
 it). `funded_bytes` is what the weave takes of an account, as the kernel plans an object (`kobj_dma_plan_pages`): blocks of
 2 MiB and a last one of a power of two in pages. `Figures` is what an account query says of pixels: taken, and the room. `Leaves` is what a
 surface's pixels leave of the room a program keeps, by what the surface is (`of`, and `need` with what they take). `Keep` is that room:
-`own` for the heap, a byte for each pixel of the display and 2 MiB at the least, and `card`, the pixels of the dialog that asks whether a window may be closed
+`own` for the heap, what a frame takes of it (`frame_bytes`, halcyond's ballast too: three bytes for two pixels of the display, 2 MiB at the least), and `card`, the pixels of the dialog that asks whether a window may be closed
 (`CARD`, 480 by 256 logical pixels), which grow with the scale (`Keep::on`). A window leaves the larger of the two, a quarter of `own`, and the page tables that map
 its own pixels (`table_bytes`, at most); a card a quarter of `own`; a bar nothing, one pixel nothing. So the dialog fits after every window that was granted
 (`a_card_fits_after_every_grant_to_a_window`: six displays, five scales), and halcyond's

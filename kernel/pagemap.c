@@ -140,8 +140,51 @@ static void as_node_uncharge(void *ctx, u32 n) {
 int pagemap_install(struct pagemap *pm, spin_lock_t *lock, size_t idx,
                     struct page *pg, struct AddrSpace *as, bool exempt,
                     struct page **out_winner) {
-    struct pagemap_payer ap = { as_node_charge, as_node_uncharge, as };
+    struct pagemap_payer ap = { as_node_charge, as_node_uncharge, as, NULL };
     return pagemap_install_paid(pm, lock, idx, pg, as ? &ap : NULL, exempt, out_winner);
+}
+
+int pagemap_install_from(struct pagemap *pm, spin_lock_t *lock, size_t idx,
+                         struct page *pg, struct user_stock *stock,
+                         struct page **out_winner) {
+    struct pagemap_payer sp = { .stock = stock };
+    return pagemap_install_paid(pm, lock, idx, pg, &sp, false, out_winner);
+}
+
+u32 pagemap_lacks(const struct pagemap *pm, size_t idx, size_t prev) {
+    if (pm->depth == 0 || idx >= pm->count) return 0;
+    const u32 missing = path_missing(pm, idx);
+    // The k-th node from the leaf up covers 512^(k+1) slots.
+    for (u32 k = 0; k < missing && prev != SIZE_MAX; k++) {
+        const u32 shift = PAGEMAP_NODE_SHIFT * (k + 1u);
+        if (idx >> shift == prev >> shift) return k;
+    }
+    return missing;
+}
+
+// One node on `payer`'s account, whose charge is made already, unless it has a stock.
+static struct page *node_from(const struct pagemap *pm, const struct pagemap_payer *payer,
+                              bool exempt) {
+    if (!payer || !payer->stock) return node_alloc(pm->node_sponsor, exempt);
+    struct page *pg = user_stock_take(payer->stock, true);
+    if (pg) pg->refcount = 0;
+    return pg;
+}
+
+// The nodes left in `pool`, given back with their charge.
+static void nodes_back(struct page **pool, u32 pool_n, const struct pagemap_payer *payer) {
+    u32 left = 0;
+    for (u32 i = 0; i < pool_n; i++) {
+        if (!pool[i]) continue;
+        if (payer && payer->stock) {
+            user_stock_put(payer->stock, pool[i], true);
+        } else {
+            free_pages(pool[i], 0);
+            left++;
+        }
+        pool[i] = NULL;
+    }
+    if (left && payer) payer->uncharge(payer->ctx, left);
 }
 
 int pagemap_install_paid(struct pagemap *pm, spin_lock_t *lock, size_t idx,
@@ -189,28 +232,24 @@ int pagemap_install_paid(struct pagemap *pm, spin_lock_t *lock, size_t idx,
                 rc = 0;
             }
             spin_unlock(lock);
-            // Leftovers: a racer built part of the path first. Return them,
-            // with their charge.
-            u32 left = 0;
-            for (u32 i = 0; i < pool_n; i++)
-                if (pool[i]) { free_pages(pool[i], 0); pool[i] = NULL; left++; }
-            if (left && payer) payer->uncharge(payer->ctx, left);
+            nodes_back(pool, pool_n, payer);    // a racer built part of the path first
             return rc;
         }
         spin_unlock(lock);
 
         // Allocate the shortfall, charged FIRST so a cap hit allocates nothing.
         u32 need = missing - pool_n;
-        if (payer && !payer->charge(payer->ctx, need, exempt)) goto fail;
+        const bool pays = payer && !payer->stock;
+        if (pays && !payer->charge(payer->ctx, need, exempt)) goto fail;
         u32 got = 0;
         while (got < need) {
-            struct page *np = node_alloc(pm->node_sponsor, exempt);
+            struct page *np = node_from(pm, payer, exempt);
             if (!np) break;
             pool[pool_n++] = np;
             got++;
         }
         if (got < need) {
-            if (payer) payer->uncharge(payer->ctx, need - got);   // the part never allocated
+            if (pays) payer->uncharge(payer->ctx, need - got);   // the part never allocated
             goto fail;
         }
 #ifdef KERNEL_TESTS
@@ -220,11 +259,8 @@ int pagemap_install_paid(struct pagemap *pm, spin_lock_t *lock, size_t idx,
 #endif
     }
 
-fail:;
-    u32 left = 0;
-    for (u32 i = 0; i < pool_n; i++)
-        if (pool[i]) { free_pages(pool[i], 0); pool[i] = NULL; left++; }
-    if (left && payer) payer->uncharge(payer->ctx, left);
+fail:
+    nodes_back(pool, pool_n, payer);
     return -1;
 }
 

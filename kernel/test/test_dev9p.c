@@ -8,6 +8,7 @@
 // composition.
 
 #include "test.h"
+#include "test_ear.h"
 
 #include <thylacine/9p_client.h>
 #include <thylacine/9p_session.h>
@@ -60,13 +61,23 @@ static struct p9_loopback g_loopback;
 // Sized to the fixture's negotiated msize (8192): a 9P endpoint's recv/resp
 // buffers must hold a full msize frame (the task-#44 big-file Rread is the
 // first reply that actually needs it -- the "hello"-era 4096 was under-msize).
-static u8 g_recv_buf[8192];
-static u8 g_loopback_resp[8192];
+#define DEV9P_FRAME 8192u
+static u8 *fx_recv_buf(void) {
+    static void *slot;
+    return test_fixture(&slot, DEV9P_FRAME);
+}
+static u8 *fx_loopback_resp(void) {
+    static void *slot;
+    return test_fixture(&slot, DEV9P_FRAME);
+}
 // The FIFO for a server whose answers wait unread: a death abandons an op with its
 // reply unread and flushes it, and the single-slot loopback refuses that Tflush
 // (no real transport does) and so latches the session dead.
-static struct p9_mq_loopback g_mq;
-static bool                  g_on_mq;
+static struct p9_mq_loopback *fx_mq(void) {
+    static void *slot;
+    return test_fixture(&slot, sizeof(struct p9_mq_loopback));
+}
+static bool g_on_mq;
 
 // A-2a: capture the Tsetattr fields dev9p_wstat_native put on the wire so a
 // test can assert the T_WSTAT_* -> P9_SETATTR_* mask + values reached it.
@@ -216,6 +227,9 @@ static u64  g_m24_event_path;
 // Round 10 F4: an event naming this path, raised once while the next Tgetattr is on
 // the wire (a change landing during a plain walk's ask).
 static u64  g_ga_event_path;
+static struct dev9p_priv *g_ga_lands;    // its run lands while the next Tgetattr is answered
+static bool g_ga_forgets;                // and its anchor goes with it
+static void run_lands(struct dev9p_priv *p, bool forgets);
 // The qid.version an Rgetattr and an Rlopen report (0: the canonical 0).
 static u32  g_ga_vers;
 static u32  g_tlopen_vers;
@@ -312,6 +326,8 @@ static void server_says_the_usual(void) {
     g_ga_fail_ecode = 0;
     g_ga_kill_proc = NULL;
     g_ga_event_path = 0;
+    g_ga_lands = NULL;
+    g_ga_forgets = false;
     g_ga_vers = 0;
     g_tfsync_fail_ecode = 0;
     g_m24_probe = false;
@@ -729,6 +745,10 @@ static int dev9p_responder(void *ctx, const u8 *req, size_t req_len,
             g_ga_event_path = 0;
             larder_attr_invalidate(&fx_client()->larder, ep);
         }
+        if (g_ga_lands) {
+            run_lands(g_ga_lands, g_ga_forgets);
+            g_ga_lands = NULL;
+        }
         if (req_len >= P9_HDR_LEN + 4) g_tgetattr_fid = le32_at(req + 7);
         if (req_len >= P9_HDR_LEN + 4 + 8) g_tgetattr_mask = le64_at(req + 11);
         if (g_ga_fail_ecode) {
@@ -967,15 +987,15 @@ static struct Spoor *open_client_and_root(bool fifo) {
     g_on_mq = fifo;
     struct p9_transport_ops ops;
     if (fifo) {
-        if (p9_mq_loopback_init(&g_mq, dev9p_fifo_responder, NULL) != 0) return NULL;
-        ops = p9_mq_loopback_ops_for(&g_mq);
+        if (p9_mq_loopback_init(fx_mq(), dev9p_fifo_responder, NULL) != 0) return NULL;
+        ops = p9_mq_loopback_ops_for(fx_mq());
     } else {
-        if (p9_loopback_init(&g_loopback, g_loopback_resp, sizeof(g_loopback_resp),
+        if (p9_loopback_init(&g_loopback, fx_loopback_resp(), DEV9P_FRAME,
                                 dev9p_responder, NULL) != 0) return NULL;
         ops = p9_loopback_ops_for(&g_loopback);
     }
     if (p9_client_init(fx_client(), /*root_fid=*/0, 8192, ops,
-                          g_recv_buf, sizeof(g_recv_buf)) != 0) return NULL;
+                          fx_recv_buf(), DEV9P_FRAME) != 0) return NULL;
     const u8 uname[] = {'r','o','o','t'};
     const u8 aname[] = {'/'};
     if (p9_client_handshake(fx_client(), uname, sizeof(uname),
@@ -991,7 +1011,7 @@ static struct Spoor *make_open_client_and_root(void) {
 static void teardown(struct Spoor *root) {
     spoor_clunk(root);
     p9_client_destroy(fx_client());
-    if (g_on_mq) p9_mq_loopback_destroy(&g_mq);
+    if (g_on_mq) p9_mq_loopback_destroy(fx_mq());
     else         p9_loopback_destroy(&g_loopback);
     g_on_mq = false;
 }
@@ -1193,13 +1213,13 @@ static int dev9p_io_error_responder(void *ctx, const u8 *req, size_t req_len,
 // A failed write may have landed, so it drops what the Larder said of the file.
 void test_dev9p_write_failure_drops_larder(void) {
     g_io_error_ecode = 0;
-    TEST_ASSERT(p9_loopback_init(&g_loopback, g_loopback_resp,
-                                  sizeof(g_loopback_resp),
+    TEST_ASSERT(p9_loopback_init(&g_loopback, fx_loopback_resp(),
+                                  DEV9P_FRAME,
                                   dev9p_io_error_responder, NULL) == 0,
                  "loopback init (error responder)");
     TEST_ASSERT(p9_client_init(fx_client(), /*root_fid=*/0, 8192,
                                 p9_loopback_ops_for(&g_loopback),
-                                g_recv_buf, sizeof(g_recv_buf)) == 0,
+                                fx_recv_buf(), DEV9P_FRAME) == 0,
                  "client init");
     const u8 uname[] = {'r','o','o','t'};
     const u8 aname[] = {'/'};
@@ -1240,13 +1260,13 @@ void test_dev9p_write_failure_drops_larder(void) {
 
 void test_dev9p_write_read_propagate_errno(void) {
     g_io_error_ecode = 0;
-    TEST_ASSERT(p9_loopback_init(&g_loopback, g_loopback_resp,
-                                  sizeof(g_loopback_resp),
+    TEST_ASSERT(p9_loopback_init(&g_loopback, fx_loopback_resp(),
+                                  DEV9P_FRAME,
                                   dev9p_io_error_responder, NULL) == 0,
                  "loopback init (error responder)");
     TEST_ASSERT(p9_client_init(fx_client(), /*root_fid=*/0, 8192,
                                 p9_loopback_ops_for(&g_loopback),
-                                g_recv_buf, sizeof(g_recv_buf)) == 0,
+                                fx_recv_buf(), DEV9P_FRAME) == 0,
                  "client init");
     const u8 uname[] = {'r','o','o','t'};
     const u8 aname[] = {'/'};
@@ -2315,17 +2335,23 @@ static struct p9_client *fx_client_b(void) {
 }
 
 static struct p9_loopback g_loopback_b;
-static u8 g_recv_buf_b[8192];
-static u8 g_loopback_resp_b[8192];
+static u8 *fx_recv_buf_b(void) {
+    static void *slot;
+    return test_fixture(&slot, DEV9P_FRAME);
+}
+static u8 *fx_loopback_resp_b(void) {
+    static void *slot;
+    return test_fixture(&slot, DEV9P_FRAME);
+}
 
 static struct Spoor *open_session_b(void) {
     // A red test returned before its close: its session is still up.
     if (fx_client_b()->magic == P9_CLIENT_MAGIC) p9_client_destroy(fx_client_b());
     if (g_loopback_b.magic == P9_LOOPBACK_MAGIC) p9_loopback_destroy(&g_loopback_b);
-    if (p9_loopback_init(&g_loopback_b, g_loopback_resp_b, sizeof(g_loopback_resp_b),
+    if (p9_loopback_init(&g_loopback_b, fx_loopback_resp_b(), DEV9P_FRAME,
                          dev9p_responder, NULL) != 0) return NULL;
     if (p9_client_init(fx_client_b(), /*root_fid=*/0, 8192, p9_loopback_ops_for(&g_loopback_b),
-                       g_recv_buf_b, sizeof(g_recv_buf_b)) != 0) return NULL;
+                       fx_recv_buf_b(), DEV9P_FRAME) != 0) return NULL;
     const u8 uname[] = {'r','o','o','t'};
     const u8 aname[] = {'/'};
     if (p9_client_handshake(fx_client_b(), uname, sizeof(uname), aname, sizeof(aname), 0) != 0)
@@ -2572,8 +2598,14 @@ static struct p9_client *fx_np_client(void) {
     return test_fixture(&fx_np_client_slot, sizeof(struct p9_client));
 }
 
-static struct p9_mq_loopback g_np_mq;
-static u8                    g_np_recv_buf[8192];
+static struct p9_mq_loopback *fx_np_mq(void) {
+    static void *slot;
+    return test_fixture(&slot, sizeof(struct p9_mq_loopback));
+}
+static u8 *fx_np_recv_buf(void) {
+    static void *slot;
+    return test_fixture(&slot, DEV9P_FRAME);
+}
 
 // The scripted server. The file's readiness is `g_np_level`, or `g_np_rise_level`
 // once it has answered `g_np_rise_after` snapshots (0 = never). A snapshot is answered at
@@ -2664,6 +2696,20 @@ int test_p9_handshake_reply(const u8 *req, size_t req_len, u8 type, u16 tag,
     return (int)total;
 }
 
+// A server that is silent: it takes a Tflush and a Tclunk, and answers when np_speak lets it.
+static bool g_np_silent;
+static u32  g_np_owed_n;
+static struct { u8 type; u16 tag; } g_np_owed[8];
+
+static int np_end_reply(u8 *resp, size_t cap, u8 type, u16 tag) {
+    if (!g_np_silent || g_np_owed_n == sizeof g_np_owed / sizeof g_np_owed[0])
+        return test_p9_header_reply(resp, cap, type, tag);
+    g_np_owed[g_np_owed_n].type = type;
+    g_np_owed[g_np_owed_n].tag  = tag;
+    g_np_owed_n++;
+    return 0;
+}
+
 // Runs inside mq_send under the mq lock, so it may set the ring's eagain budget.
 static int np_responder(void *ctx, const u8 *req, size_t req_len,
                         u8 *resp, size_t resp_cap) {
@@ -2684,7 +2730,7 @@ static int np_responder(void *ctx, const u8 *req, size_t req_len,
             g_np_snap_tag = tag;
             if (g_np_hung) return 0;
             // A responder runs under mq->lock: the store is the locked one.
-            if (g_np_eagain_after_snap) g_np_mq.eagain_budget = g_np_eagain_after_snap;
+            if (g_np_eagain_after_snap) fx_np_mq()->eagain_budget = g_np_eagain_after_snap;
             return np_rread(resp, resp_cap, tag, rv);
         }
         g_np_arms++;
@@ -2697,13 +2743,13 @@ static int np_responder(void *ctx, const u8 *req, size_t req_len,
         g_np_flush_seq = g_np_seq;
         if (req_len >= P9_HDR_LEN + 2)
             g_np_flush_oldtag = (u16)(req[7] | ((u16)req[8] << 8));
-        return test_p9_header_reply(resp, resp_cap, P9_RFLUSH, tag);
+        return np_end_reply(resp, resp_cap, P9_RFLUSH, tag);
     }
     if (type == P9_TCLUNK) {
         g_np_clunks++;
         if (req_len >= P9_HDR_LEN + 4 && le32_at(req + 7) == g_np_ready_fid)
             g_np_ready_clunked = true;
-        return test_p9_header_reply(resp, resp_cap, P9_RCLUNK, tag);
+        return np_end_reply(resp, resp_cap, P9_RCLUNK, tag);
     }
     return -1;
 }
@@ -2722,7 +2768,22 @@ static void mq_inject_rread(struct p9_mq_loopback *mq, u16 tag, u16 revents) {
 }
 
 static void np_inject_rread(u16 tag, u16 revents) {
-    mq_inject_rread(&g_np_mq, tag, revents);
+    mq_inject_rread(fx_np_mq(), tag, revents);
+}
+
+static void np_speak(void) {
+    struct p9_mq_loopback *mq = fx_np_mq();
+    spin_lock(&mq->lock);
+    g_np_silent = false;
+    for (u32 i = 0; i < g_np_owed_n; i++) {
+        u8 frame[P9_HDR_LEN];
+        (void)test_p9_header_reply(frame, sizeof frame, g_np_owed[i].type, g_np_owed[i].tag);
+        for (u32 b = 0; b < sizeof frame; b++) mq->ring[mq->tail + b] = frame[b];
+        mq->tail += (u32)sizeof frame;
+    }
+    g_np_owed_n = 0;
+    spin_unlock(&mq->lock);
+    poll_waiter_list_wake(&mq->ready_list);
 }
 
 // The one message-queue fixture, and everything a test hangs on it, live in
@@ -2766,7 +2827,7 @@ static struct np_fixture *np_setup(void) {
     *f = (struct np_fixture){0};
     g_np_live = true;               // from here the teardown owns what is set up
     g_np_level = 0; g_np_rise_level = 0; g_np_rise_after = 0; g_np_hung = false;
-    g_np_eagain_after_snap = 0;
+    g_np_eagain_after_snap = 0; g_np_silent = false; g_np_owed_n = 0;
     g_np_snaps = 0; g_np_arms = 0; g_np_flushes = 0; g_np_clunks = 0; g_np_bad_offsets = 0;
     g_np_seq = 0; g_np_arm_seq = 0; g_np_flush_seq = 0;
     g_np_snap_tag = 0; g_np_arm_tag = 0; g_np_flush_oldtag = 0xffff;
@@ -2777,10 +2838,10 @@ static struct np_fixture *np_setup(void) {
     }
     f->ops0 = dev9p_poll_op_count_for_test();
 
-    if (p9_mq_loopback_init(&g_np_mq, np_responder, NULL) != 0) return NULL;
+    if (p9_mq_loopback_init(fx_np_mq(), np_responder, NULL) != 0) return NULL;
     f->mq_up = true;
-    if (p9_client_init(fx_np_client(), /*root_fid=*/0, 8192, p9_mq_loopback_ops_for(&g_np_mq),
-                       g_np_recv_buf, sizeof(g_np_recv_buf)) != 0) return NULL;
+    if (p9_client_init(fx_np_client(), /*root_fid=*/0, 8192, p9_mq_loopback_ops_for(fx_np_mq()),
+                       fx_np_recv_buf(), DEV9P_FRAME) != 0) return NULL;
     f->client_up = true;
     const u8 uname[] = {'r','o','o','t'};
     const u8 aname[] = {'/'};
@@ -2814,7 +2875,7 @@ static struct np_fixture *np_setup(void) {
 // a client freed under a thread still using it.
 static void np_teardown(struct np_fixture *f) {
     g_np_eagain_after_snap = 0;
-    p9_mq_loopback_set_eagain_budget(&g_np_mq, 0);
+    p9_mq_loopback_set_eagain_budget(fx_np_mq(), 0);
     for (int i = 0; i < NP_HOOKS; i++) poll_waiter_list_unregister(&f->pw[i]);
     if (f->poller) {
         if (!test_kthread_join_free(f->poller, &g_np_poll_exited)) return;
@@ -2841,7 +2902,7 @@ static void np_teardown(struct np_fixture *f) {
         f->client_up = false;
     }
     if (f->mq_up) {
-        p9_mq_loopback_destroy(&g_np_mq);
+        p9_mq_loopback_destroy(fx_np_mq());
         f->mq_up = false;
     }
     g_np_live = false;
@@ -3082,10 +3143,10 @@ void test_dev9p_poll_snapshot_shortage_is_resent(void) {
     TEST_ASSERT(f != NULL, "fixture");
     g_np_level = POLLOUT;
     u64 fs0 = poll_total_snap_failsafes();
-    p9_mq_loopback_set_eagain_budget(&g_np_mq, 1);  // the snapshot's first send meets a full ring
+    p9_mq_loopback_set_eagain_budget(fx_np_mq(), 1);  // the snapshot's first send meets a full ring
     struct pollfd pfd = { .fd = f->fd, .events = POLLOUT, .revents = 0 };
     s64 r = sys_poll_for_proc(f->proc, &pfd, 1, 0);
-    TEST_EXPECT_EQ((u64)p9_mq_loopback_eagain_budget(&g_np_mq), (u64)0, "the full ring was met");
+    TEST_EXPECT_EQ((u64)p9_mq_loopback_eagain_budget(fx_np_mq()), (u64)0, "the full ring was met");
     TEST_EXPECT_EQ(r, 1L, "resent, and answered ready");
     TEST_EXPECT_EQ((s64)pfd.revents, (s64)POLLOUT, "revents POLLOUT");
     TEST_EXPECT_EQ((u64)g_np_snaps, (u64)1, "the server saw the resend, not the refused send");
@@ -3141,7 +3202,8 @@ static void npm_room_taken(void) {
 }
 
 void test_dev9p_poll_in_a_full_pool(void) {
-    static u8 bytes[LARDER_PAGE_SIZE];
+    u8 *bytes = test_scratch(LARDER_PAGE_SIZE);
+    if (!bytes) return;
     struct np_fixture *f = np_setup();
     TEST_ASSERT(f != NULL, "fixture");
     p9_session_use_pool(&fx_np_client()->session, NULL, NULL, 0);
@@ -3164,7 +3226,7 @@ void test_dev9p_poll_in_a_full_pool(void) {
     larder_init(&g_npm_cache);
     larder_use_pool(&g_npm_cache);
     for (u64 i = 0; i < NPM_CACHED; i++)
-        larder_page_install(&g_npm_cache, larder_gen_snapshot(&g_npm_cache), 7, i, 1, bytes, sizeof(bytes));
+        larder_page_install(&g_npm_cache, larder_gen_snapshot(&g_npm_cache), 7, i, 1, bytes, LARDER_PAGE_SIZE);
     u32 cached = g_npm_cache.page_bufs;
     g_npm_parked = 0;
     npm_fill_the_pool();
@@ -3275,7 +3337,7 @@ void test_dev9p_poll_death_in_the_settle(void) {
 static void np_poll_entry(void) {
     struct pollfd pfd = { .fd = g_np_poll_fd, .events = POLLIN, .revents = 0 };
     u64 t0 = timer_now_ns();
-    s64 r = sys_poll_for_proc(g_np_poll_proc, &pfd, 1, 2000);
+    s64 r = sys_poll_for_proc(g_np_poll_proc, &pfd, 1, TEST_FAR_MS);
     g_np_poll_took    = timer_now_ns() - t0;
     g_np_poll_revents = pfd.revents;
     __atomic_store_n(&g_np_poll_result, r, __ATOMIC_RELEASE);
@@ -3300,7 +3362,7 @@ void test_dev9p_poll_arm_wakes_the_parked_poller(void) {
 
     TEST_EXPECT_EQ(g_np_poll_result, 1L, "the woken poller reports the socket ready");
     TEST_EXPECT_EQ((s64)g_np_poll_revents, (s64)POLLIN, "revents POLLIN");
-    TEST_ASSERT(g_np_poll_took < 1000ull * 1000ull * 1000ull,
+    TEST_ASSERT(g_np_poll_took < TEST_YIELD_BUDGET_NS,
                 "woken by the arm, not by the deadline");
     TEST_EXPECT_EQ((u64)g_np_snaps, (u64)2, "the verdict came from a fresh snapshot");
     np_teardown(f);
@@ -3322,7 +3384,7 @@ void test_dev9p_poll_retry_timer_is_a_wake(void) {
     u64 retries0 = poll_total_arm_retries();
     u64 fs0      = poll_total_snap_failsafes();
     struct pollfd pfd = { .fd = f->fd, .events = POLLIN, .revents = 0 };
-    s64 r = sys_poll_for_proc(f->proc, &pfd, 1, 10000);
+    s64 r = sys_poll_for_proc(f->proc, &pfd, 1, TEST_FAR_MS);
     TEST_EXPECT_EQ(r, 1L, "the retry woke a pass that found the socket ready");
     TEST_EXPECT_EQ((s64)pfd.revents, (s64)POLLIN, "revents POLLIN");
     TEST_EXPECT_EQ((u64)g_np_snaps, (u64)5, "four looks found nothing, the fifth the socket");
@@ -3351,10 +3413,10 @@ void test_dev9p_poll_widen_keeps_the_old_arm_until_replaced(void) {
 
     // The widen meets a full ring. Two refusals, so that a flush sent before
     // the replacement would be refused too rather than take the only one.
-    p9_mq_loopback_set_eagain_budget(&g_np_mq, 2);
+    p9_mq_loopback_set_eagain_budget(fx_np_mq(), 2);
     TEST_EXPECT_EQ((s64)dev9p_poll_arm(f->ready, (short)POLLOUT, pw3), 0L,
                    "a widen that meets a full ring is uncovered");
-    p9_mq_loopback_set_eagain_budget(&g_np_mq, 0);
+    p9_mq_loopback_set_eagain_budget(fx_np_mq(), 0);
     np_inject_rread(first, POLLIN);         // the server answers the old arm
     TEST_YIELD_UNTIL(pw1->ready && pw2->ready);   // its pollers were still covered
     TEST_EXPECT_EQ((u64)g_np_flushes, (u64)0, "and the old arm was kept, not flushed");
@@ -3445,6 +3507,100 @@ void test_dev9p_poll_gc_flushes_with_the_unlink(void) {
                 "the collector had flushed the arm in the step that unlinked it");
     dev9p_poll_test_gc(DEV9P_POLL_GC_RUN);
     np_teardown(f);
+}
+
+// The answer to its snapshot ends a poll's wait, not the bound of that wait.
+void test_dev9p_poll_an_answer_ends_the_settle(void) {
+    struct np_fixture *f = np_setup();
+    TEST_ASSERT(f != NULL, "fixture");
+    g_np_hung = true;
+    poll_test_set_snap_bound_ns(NP_NO_BOUND_NS);
+    g_np_poll_proc = f->proc; g_np_poll_fd = f->fd;
+    g_np_poll_result = -999; g_np_poll_exited = false;
+    struct Thread *t = thread_create(f->proc, np_dying_entry);
+    TEST_ASSERT(t != NULL, "thread_create");
+    int tid = t->tid;
+    ready(t);
+    TEST_YIELD_UNTIL_SOFT(g_np_snaps == 1 && test_thread_sleeping(f->proc, tid));
+    const bool waits = g_np_snaps == 1 && test_thread_sleeping(f->proc, tid);
+    np_inject_rread(g_np_snap_tag, POLLIN);
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_np_poll_result, __ATOMIC_ACQUIRE) != -999);
+    const s64 result = __atomic_load_n(&g_np_poll_result, __ATOMIC_ACQUIRE);
+
+    if (result == -999) {                         // ended by a death, so that it can be joined
+        __atomic_store_n(&f->proc->group_exit_msg, "killed", __ATOMIC_RELEASE);
+        test_thread_wake(f->proc, tid, false);
+    }
+    test_thread_join_last(f->proc, &g_np_poll_exited);
+    poll_test_set_snap_bound_ns(0);
+    if (!test_proc_threads_freed(f->proc)) f->proc = NULL;    // its thread may still run: left standing
+    np_teardown(f);
+    TEST_ASSERT(waits, "premise: the poll waits for the server's answer");
+    TEST_EXPECT_EQ(result, 1L, "the answer ends the wait");
+}
+
+// The kthread hears of what others do to the reads it serves: another reader took an arm's answer
+// off the wire, a snapshot was released, a file closed with its arm out. No frame comes that would
+// wake it besides, and its clean-up timer is off (DEV9P_POLL_GC_SKIP).
+static bool np_kthread_on_client(void) {
+    return __atomic_load_n(&fx_np_client()->poll_hook.place, __ATOMIC_ACQUIRE) == P9_HOOK_READY &&
+           dev9p_poll_parked_for_test();
+}
+
+void test_dev9p_poll_kthread_hears_of_others(void) {
+    struct np_fixture *f = np_setup();
+    TEST_ASSERT(f != NULL, "fixture");
+    struct p9_mq_loopback *mq = fx_np_mq();
+    dev9p_poll_test_gc(DEV9P_POLL_GC_SKIP);
+
+    // Told to nobody: its reader has it already.
+    const int armed = dev9p_poll_arm(f->ready, (short)POLLIN, &f->pw[0]);
+    TEST_YIELD_UNTIL_SOFT(np_kthread_on_client());
+    const bool on_arm = np_kthread_on_client();
+    u8 frame[P9_HDR_LEN + 8];
+    const int n = np_rread(frame, sizeof frame, g_np_arm_tag, POLLIN);
+    spin_lock(&mq->lock);
+    for (int i = 0; i < n; i++) mq->ring[mq->tail + (u32)i] = frame[i];
+    mq->tail += (u32)n;
+    spin_unlock(&mq->lock);
+    const int pumped = p9_client_reader_pump_ready(fx_np_client());
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&f->pw[0].ready, __ATOMIC_ACQUIRE));
+    const bool told = __atomic_load_n(&f->pw[0].ready, __ATOMIC_ACQUIRE);
+    poll_waiter_list_unregister(&f->pw[0]);
+
+    // One leg after the other: what the server owes comes at its end, and wakes the kthread anyway.
+    g_np_hung   = true;
+    g_np_silent = true;
+    struct poll_snap s = { .rendez = &f->r[1] };
+    dev9p_poll_snapshot(f->ready, (short)POLLIN, &s);
+    TEST_YIELD_UNTIL_SOFT(np_kthread_on_client());
+    const bool on_snap = np_kthread_on_client();
+    dev9p_poll_snapshot_release(f->ready, &s);
+    TEST_YIELD_UNTIL_SOFT(!np_kthread_on_client());
+    const bool off_snap = !np_kthread_on_client();
+    np_speak();
+    TEST_YIELD_UNTIL_SOFT(!np_kthread_on_client());
+
+    g_np_silent = true;
+    const int again = dev9p_poll_arm(f->ready, (short)POLLIN, &f->pw[2]);
+    TEST_YIELD_UNTIL_SOFT(np_kthread_on_client());
+    const bool on_close = np_kthread_on_client();
+    poll_waiter_list_unregister(&f->pw[2]);
+    const s64 closed = handle_close(f->proc, f->fd);
+    TEST_YIELD_UNTIL_SOFT(!np_kthread_on_client());
+    const bool off_close = !np_kthread_on_client();
+    np_speak();
+    TEST_YIELD_UNTIL_SOFT(!np_kthread_on_client());
+    dev9p_poll_test_gc(DEV9P_POLL_GC_RUN);
+    np_teardown(f);
+
+    TEST_ASSERT(armed == 1 && on_arm, "an arm is out and the kthread sleeps over its session");
+    TEST_EXPECT_EQ(pumped, (int)P9_PUMP_PROGRESS, "another reader takes the answer");
+    TEST_ASSERT(told, "the poller hears of it");
+    TEST_ASSERT(on_snap, "a snapshot is out and the kthread sleeps over its session");
+    TEST_ASSERT(off_snap, "released, the kthread lets the session go");
+    TEST_ASSERT(again == 1 && on_close && closed == 0, "a file closes with its arm out");
+    TEST_ASSERT(off_close, "the kthread lets that session go too");
 }
 
 // The kthread reads for every client with a read out. Seventeen arms are held,
@@ -5844,6 +6000,62 @@ void test_dev9p_m23_stat_by_name_lands_and_asks_again(void) {
     TEST_EXPECT_EQ((u64)(s64)fcc, 0ull, "the holder closes, nothing lost");
 }
 
+// A run that lands between a stat by name's answer and its look for a holder: the look
+// finds nothing held, and the answer is from before. It asks again, as it does behind a
+// run it landed itself. The control: nothing landed, and one ask is enough.
+static void m23_run_lands(void *arg) { run_lands((struct dev9p_priv *)arg, false); }
+
+void test_dev9p_m23_stat_by_name_while_the_run_lands(void) {
+    u8 *chunk = m23_chunk();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    struct Spoor *root = NULL;
+    struct Spoor *f = wb_make_created(&root);
+    TEST_ASSERT(f != NULL, "create");
+    struct dev9p_priv *fp = dev9p_priv_of(f);
+    g_wga_path_base = M23_PATH;
+    const char  *names[1] = { "wbfile" };
+    const size_t lens[1]  = { 6 };
+    struct t_stat sts[DEV_WALK_ATTRS_MAX];
+    u32  asks[4] = {0}, left[4] = {0};
+    long held[4] = {0};
+    bool ok[4] = {0}, armed[4] = {0};
+    wb_wire_reset();
+    // 0: the wire's answer. 1: the Larder's, which 0's second ask filled. 2: the bind
+    // form's. 3: the Larder's again, with nothing held.
+    for (u32 i = 0; i < 4; i++) {
+        u64 at  = 256u * i;
+        held[i] = i < 3 ? dev9p.write(f, chunk + at, 256, (s64)at) : 256;
+        if (i < 3) dev9p_wb_test_window(DEV9P_WINDOW_LOOK, m23_run_lands, fp);
+        struct Spoor *nc = i == 2 ? spoor_clone(root) : NULL;
+        u32 w0 = g_wga_seen;
+        struct Walkqid *q = dev9p.walk_attrs(root, nc, names, lens, 1, sts);
+        asks[i]  = g_wga_seen - w0;
+        ok[i]    = q && q->nqid == 1 && sts[0].qid_path == M23_PATH;
+        armed[i] = dev9p_wb_test_release_knobs() != 0;
+        left[i]  = fp->wb_len;
+        bool bound = nc && q && q->spoor == nc;
+        if (q) walkqid_free(q);
+        if (bound) spoor_clunk(nc);
+        else if (nc) { nc->aux = NULL; spoor_unref(nc); }   // unbound: it shares root's priv
+    }
+    u32 seen = g_twrite_seen;
+    int fcc  = d9_close(f);
+    m23_end(root);
+
+    for (u32 i = 0; i < 4; i++) {
+        TEST_EXPECT_EQ((u64)held[i], 256ull, "the holder's write is held");
+        TEST_ASSERT(ok[i], "the stat by name reaches the file");
+        TEST_ASSERT(!armed[i], "premise: the run landed before the look");
+        TEST_EXPECT_EQ((u64)left[i], 0ull, "so nothing is held behind it");
+    }
+    TEST_EXPECT_EQ((u64)asks[0], 2ull, "the wire's answer is from before: asked again");
+    TEST_EXPECT_EQ((u64)asks[1], 1ull, "and the Larder's: the server is asked");
+    TEST_EXPECT_EQ((u64)asks[2], 2ull, "and the bind form's");
+    TEST_EXPECT_EQ((u64)asks[3], 0ull, "CONTROL: with nothing landed the Larder's answer stands");
+    TEST_EXPECT_EQ((u64)seen, 0ull, "no leg sent anything");
+    TEST_EXPECT_EQ((u64)(s64)fcc, 0ull, "the holder closes");
+}
+
 // A write through a peer lands the holder's older run first, then goes through;
 // the holder stops staging, so its next write goes through too.
 void test_dev9p_m23_peer_write_lands_the_run_first(void) {
@@ -6310,6 +6522,7 @@ void test_dev9p_m23_leg_wait_sleeps(void) {
     wb_wire_reset();
     u64 w0 = dev9p_wb_leg_waits();
     u64 s0 = dev9p_wb_leg_sleeps();
+    u64 t0 = timer_now_ns();
     dev9p_wb_test_job(fx_client(), M23_PATH, true);
     g_m23_spoor = o;
     g_m23_rc    = 0;
@@ -6319,6 +6532,8 @@ void test_dev9p_m23_leg_wait_sleeps(void) {
     rendez_init(&r);
     if (started) (void)tsleep(&r, m23_never, NULL, timer_now_ns() + 50000000ull);
     u64 w1 = dev9p_wb_leg_waits();
+    // Seven sleeps that double from 1 ms, then one in 64 ms, for the time that went by.
+    u64 most = 8 + (timer_now_ns() - t0) / 64000000ull;
     bool done_early = started && test_dying_done(&g_m23_thread);
     dev9p_wb_test_job(fx_client(), M23_PATH, false);
     bool done = false;
@@ -6339,7 +6554,7 @@ void test_dev9p_m23_leg_wait_sleeps(void) {
     TEST_ASSERT(o != NULL, "a peer");
     TEST_ASSERT(started, "a death-reachable peer thread");
     TEST_ASSERT(w1 - w0 >= 1, "its read waits for the run");
-    TEST_ASSERT(w1 - w0 <= 12, "sleeping between looks: a yield looks thousands of times in 50 ms");
+    TEST_ASSERT(w1 - w0 <= most, "sleeping between looks: a yield looks thousands of times in 50 ms");
     TEST_ASSERT(!done_early, "and does not read meanwhile");
     TEST_ASSERT(done, "it reads once the run is gone");
     TEST_EXPECT_EQ(s2 - s0, w2 - w0, "every look slept");
@@ -7616,9 +7831,9 @@ void test_dev9p_m35_unnamed_leg_takes_no_named_refusal(void) {
         wb_wire_reset();
         long w0 = f1 ? dev9p.write(f1, chunk, 256, 0) : -1;
         g_twrite_fail_ecode = T_E_IO;
-        dev9p_wb_test_report_window(m35_evict, NULL);
+        dev9p_wb_test_window(DEV9P_WINDOW_REPORT, m35_evict, NULL);
         int fo = o ? dev9p.fsync(o, 0) : 1;
-        dev9p_wb_test_report_window(NULL, NULL);
+        dev9p_wb_test_window(DEV9P_WINDOW_REPORT, NULL, NULL);
         g_twrite_fail_ecode = 0;
         u32 seen = g_twrite_seen;
         int oc = o ? d9_close(o) : -1;
@@ -8628,9 +8843,9 @@ static void win_leg(u32 ecode, bool evict, int *fo, int *fq, int *fh, u32 *seen)
     g_win_holder = f;
     g_win_rc     = 1;
     g_win_evict  = evict;
-    dev9p_wb_test_leg_window(win_holder_fsync, NULL);
+    dev9p_wb_test_window(DEV9P_WINDOW_LEG, win_holder_fsync, NULL);
     if (o) *fo = dev9p.fsync(o, 0);
-    dev9p_wb_test_leg_window(NULL, NULL);
+    dev9p_wb_test_window(DEV9P_WINDOW_LEG, NULL, NULL);
     g_win_evict = false;
     g_twrite_fail_ecode = 0;
     if (q) *fq = dev9p.fsync(q, 0);
@@ -8685,9 +8900,9 @@ static void outlive_leg(bool evict, int *fo, int *fq) {
     wb_wire_reset();
     (void)dev9p.write(f, chunk, 256, 0);
     g_twrite_fail_ecode = 28;   // ENOSPC
-    if (evict) dev9p_wb_test_report_window(outlive_evict, NULL);
+    if (evict) dev9p_wb_test_window(DEV9P_WINDOW_REPORT, outlive_evict, NULL);
     if (o) *fo = dev9p.fsync(o, 0);
-    dev9p_wb_test_report_window(NULL, NULL);
+    dev9p_wb_test_window(DEV9P_WINDOW_REPORT, NULL, NULL);
     g_twrite_fail_ecode = 0;
     if (q) *fq = dev9p.fsync(q, 0);
     if (o) (void)d9_close(o);
@@ -8975,6 +9190,57 @@ void test_dev9p_wb_fstat_staged_size(void) {
     wb_test_end(root);
 }
 
+// What another thread's flush leaves when its Rwrite has come: the attr dropped, then
+// the run retired. The bytes are the server's.
+static void run_lands(struct dev9p_priv *p, bool forgets) {
+    larder_attr_invalidate(&p->client->larder, p->wb_spoor->qid.path);
+    if (!p->wb_flushers) dev9p_wb_test_flight(p->wb_spoor, DEV9P_FLIGHT_BEGINS);
+    dev9p_wb_test_flight(p->wb_spoor, DEV9P_FLIGHT_LANDS);
+    if (!forgets) return;
+    spin_lock(&p->wb_lock);
+    p->wb_known = false;
+    spin_unlock(&p->wb_lock);
+}
+
+// A run that lands while its own program asks how long the file is: the answer was made
+// before, so it lacks the run, and the look at the run comes too late if it comes
+// behind. A program that seeks to such an end writes over its own last bytes.
+void test_dev9p_wb_fstat_while_the_run_lands(void) {
+    // 0: nothing lands. 1, 2: during the server's answer. 3: behind the Larder's.
+    for (u32 i = 0; i < 4; i++) {
+        struct Spoor *root = NULL;
+        struct Spoor *f = wb_make_created(&root);
+        TEST_ASSERT(f != NULL, "create");
+        u8 *chunk = wb_scratch();
+        TEST_ASSERT(chunk != NULL, "scratch");
+        for (u32 k = 0; k < 1536; k++) chunk[k] = wb_pat(k);
+        long w0 = dev9p.write(f, chunk, 1536, 0);
+        struct t_stat st = {0};
+        if (i == 3) {
+            (void)dev9p.stat_native(f, &st);         // fills the Larder
+            dev9p_wb_test_window(DEV9P_WINDOW_SERVE, m23_run_lands, dev9p_priv_of(f));
+        } else if (i) {
+            g_ga_lands   = dev9p_priv_of(f);
+            g_ga_forgets = i == 2;
+        }
+        u32 ga0 = g_tgetattr_seen;
+        int  sr   = dev9p.stat_native(f, &st);
+        u32  ga   = g_tgetattr_seen - ga0;
+        bool late = g_ga_lands != NULL || dev9p_wb_test_release_knobs() != 0;
+        g_ga_lands = NULL;
+        u32 left  = dev9p_priv_of(f)->wb_len;
+        (void)d9_close(f);
+        wb_test_end(root);
+
+        TEST_EXPECT_EQ((u64)w0, 1536ull, "the write is held");
+        TEST_EXPECT_EQ((u64)(s64)sr, 0ull, "the fstat answers");
+        TEST_EXPECT_EQ((u64)ga, i == 3 ? 0ull : 1ull, "from the server, or the Larder");
+        TEST_ASSERT(!late, "premise: the run landed during the ask");
+        TEST_EXPECT_EQ((u64)left, i ? 0ull : 1536ull, "and is held no more (CONTROL: is held still)");
+        TEST_EXPECT_EQ(st.size, 1536ull, "with every byte write() took");
+    }
+}
+
 // Reaching DEV9P_WB_CAP flushes the whole run inline and staging continues;
 // every payload byte that crosses the wire matches the written pattern, and
 // close drains the tail. The msize-clamped flush chunks are the CF-3 short-
@@ -9038,6 +9304,50 @@ void test_dev9p_wb_budget_fallback(void) {
     wb_test_end(root);
 }
 
+// With no budget to hold more, or no memory, an append goes through behind the run it
+// continues: before it, it would leave zeros in the run's place until the run came.
+static void budget_keeps_the_order_body(bool memory) {
+    struct Spoor *root = NULL;
+    struct Spoor *f = wb_make_created(&root);
+    TEST_ASSERT(f != NULL, "create");
+    u8 *chunk = wb_scratch();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    for (u32 i = 0; i < 5096; i++) chunk[i] = wb_pat(i);
+    wb_wire_reset();
+    g_twrite_pat_on = true;
+    long w0   = dev9p.write(f, chunk, 4096, 0);      // all of the first buffer
+    u32  seen = g_twrite_seen;
+    u64  used = dev9p_wb_budget_used();
+    if (memory) (void)dev9p_wb_fail_buffers_for_test(1);
+    else        dev9p_wb_budget_bias_for_test((s64)DEV9P_WB_BUDGET);
+    long w1   = dev9p.write(f, chunk + 4096, 1000, 4096);
+    u32  left = memory ? dev9p_wb_fail_buffers_for_test(0) : 0;
+    if (!memory) dev9p_wb_budget_bias_for_test(-(s64)DEV9P_WB_BUDGET);
+    u64  used1 = dev9p_wb_budget_used();
+    u32  n    = g_twrite_log_n;
+    u64  o0   = g_twrite_off_log[0], ol = n ? g_twrite_off_log[n - 1] : 0;
+    u64  sent = g_twrite_total;
+    bool pat  = g_twrite_pat_ok;
+    int  fcc  = d9_close(f);
+    u64  all  = g_twrite_total;
+    wb_test_end(root);
+
+    TEST_EXPECT_EQ((u64)w0, 4096ull, "a run that fills its buffer");
+    TEST_EXPECT_EQ((u64)seen, 0ull, "is held");
+    TEST_EXPECT_EQ((u64)left, 0ull, "premise: the append wanted a buffer");
+    TEST_EXPECT_EQ((u64)w1, 1000ull, "an append that finds no budget or no memory succeeds");
+    TEST_ASSERT(used1 <= used, "and is charged nothing");
+    TEST_ASSERT(n >= 2, "and more than one Twrite went out");
+    TEST_EXPECT_EQ(o0, 0ull, "the run's first");
+    TEST_EXPECT_EQ(ol, 4096ull, "the append's last");
+    TEST_EXPECT_EQ(sent, 5096ull, "every byte once");
+    TEST_ASSERT(pat, "as written");
+    TEST_EXPECT_EQ((u64)(s64)fcc, 0ull, "the close loses nothing");
+    TEST_EXPECT_EQ(all, 5096ull, "and has nothing left to send");
+}
+
+void test_dev9p_wb_budget_keeps_the_order(void) { budget_keeps_the_order_body(false); }
+void test_dev9p_wb_no_memory_keeps_the_order(void) { budget_keeps_the_order_body(true); }
 
 // ---- G1 (term-4) write-populate: the flush installs OWN pages ----------
 // The landed run's pages serve WITHOUT the cvers gate (fs_cache.tla
@@ -11590,18 +11900,14 @@ void test_dev9p_wb_dying_waiter_leaves_flush_wait(void) {
     struct dev9p_priv *fp = dev9p_priv_of(f);
     wb_wire_reset();
     long st = dev9p.write(f, chunk, 256, 0);
-    spin_lock(&fp->wb_lock);
-    fp->wb_flushers++;             // a peer's flush, parked on its server
-    spin_unlock(&fp->wb_lock);
+    dev9p_wb_test_flight(f, DEV9P_FLIGHT_BEGINS);     // a peer's, parked on its server
     g_wbd_spoor = f;
     g_wbd_rc    = 0;
     bool started = test_dying_start(&g_wbd_thread, wbd_fsync, NULL, /*dead_now=*/true);
     if (started) TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_wbd_thread));
     bool left = started && test_dying_done(&g_wbd_thread);
-    spin_lock(&fp->wb_lock);
-    fp->wb_flushers--;             // that flush retires, for a waiter that stayed
+    dev9p_wb_test_flight(f, DEV9P_FLIGHT_GIVEN_UP);   // it ends, for a waiter that stayed
     u32 kept = fp->wb_len;
-    spin_unlock(&fp->wb_lock);
     if (started) {
         TEST_YIELD_UNTIL(test_dying_done(&g_wbd_thread));
         test_dying_reap(&g_wbd_thread);
@@ -11619,6 +11925,203 @@ void test_dev9p_wb_dying_waiter_leaves_flush_wait(void) {
     TEST_EXPECT_EQ((u64)seen0, 0ull, "nothing went on the wire");
     TEST_EXPECT_EQ((u64)seen1, 1ull, "the last close landed it");
     TEST_EXPECT_EQ((u64)(s64)crc, 0ull, "and lost nothing");
+}
+
+// The rest of the same wait: a flush another thread has in the air. It is one sleep, which the flush's end ends. The append is held then: beside
+// the run on the wire, it could reach the server first.
+static u8  *g_wbf_chunk;
+static long g_wbf_rc;
+
+enum wbf_call {
+    WBF_FSYNC, WBF_APPEND, WBF_INSIDE,             // the holder's: a write inside the file
+    WBF_UNLOCK, WBF_TRUNCATE, WBF_RING, WBF_CLOSE,
+    WBF_PEER_FSYNC, WBF_PEER_WRITE,                // another open's, by its leg
+    WBF_CALLS
+};
+#define WBF_ARG(call) ((void *)(u64)(call))
+static struct Spoor *g_wbf_peer;       // that open
+
+static void wbf_op(void *arg) {
+    struct Spoor *f = g_wbd_spoor;
+    const u8     *b = g_wbf_chunk + 256;
+    switch ((enum wbf_call)(u64)arg) {
+    case WBF_FSYNC:      g_wbf_rc = dev9p.fsync(f, 0);                          break;
+    case WBF_APPEND:     g_wbf_rc = dev9p.write(f, b, 256, 256);                break;
+    case WBF_INSIDE:     g_wbf_rc = dev9p.write(f, b, 256, 0);                  break;
+    case WBF_UNLOCK:     g_wbf_rc = dev9p.lock_sync(f, DEV_LOCK_SYNC_RELEASE);  break;
+    case WBF_TRUNCATE:   g_wbf_rc = dev9p.wstat_native(f, T_WSTAT_SIZE, 0, 0, 0, 0, NULL); break;
+    case WBF_RING:       g_wbf_rc = dev9p_loom_register(f);                     break;
+    case WBF_CLOSE:      g_wbf_rc = dev9p.fd_close(f, true);                    break;
+    case WBF_PEER_FSYNC: g_wbf_rc = dev9p.fsync(g_wbf_peer, 0);                 break;
+    case WBF_PEER_WRITE: g_wbf_rc = dev9p.write(g_wbf_peer, b, 256, 0);         break;
+    case WBF_CALLS:      break;
+    }
+}
+
+static long wbf_noted(void *arg) { wbf_op(arg); return g_wbf_rc; }
+
+static bool g_wbf_there;               // the peer's flush is in the air
+
+static void wbf_peer_ends(void *arg) {
+    (void)arg;
+    if (__atomic_exchange_n(&g_wbf_there, false, __ATOMIC_ACQ_REL))
+        dev9p_wb_test_flight(g_wbd_spoor, DEV9P_FLIGHT_GIVEN_UP);
+}
+
+static struct Spoor *wbf_begin(struct Spoor **root, bool peer) {
+    g_wbf_peer  = NULL;
+    g_wbf_chunk = wb_scratch();
+    if (!g_wbf_chunk) return NULL;
+    for (u32 i = 0; i < 512; i++) g_wbf_chunk[i] = wb_pat(i);
+    struct Spoor *f = wb_make_created(root);
+    if (!f) return NULL;
+    if (peer && !(g_wbf_peer = m23_peer(*root, 2 /*ORDWR*/))) return NULL;
+    wb_wire_reset();
+    g_twrite_pat_on = true;
+    struct dev9p_priv *fp = dev9p_priv_of(f);
+    bool held = dev9p.write(f, g_wbf_chunk, 256, 0) == 256 && fp->wb_len == 256;
+    dev9p_wb_test_flight(f, DEV9P_FLIGHT_BEGINS);
+    g_wbf_there = true;
+    g_wbd_spoor = f;
+    g_wbf_rc    = 1;
+    return held ? f : NULL;            // a fixture that fails here is not torn down
+}
+
+void test_dev9p_wb_flush_wait_sleeps(void) {
+    for (u32 i = 0; i < 2; i++) {
+        struct Spoor *root = NULL;
+        struct Spoor *f = wbf_begin(&root, false);
+        TEST_ASSERT(f != NULL, "a held run, and a flush of it in the air");
+        struct dev9p_priv *fp = dev9p_priv_of(f);
+        u64  s0 = dev9p_wb_flush_sleeps();
+        bool started = test_dying_start(&g_wbd_thread, wbf_op, WBF_ARG(i ? WBF_APPEND : WBF_FSYNC),
+                                        /*dead_now=*/false);
+        struct Rendez r;
+        rendez_init(&r);
+        if (started) TEST_YIELD_UNTIL_SOFT(dev9p_wb_flush_sleeps() > s0);
+        if (started) (void)tsleep(&r, m23_never, NULL, timer_now_ns() + 50000000ull);
+        u64  s1    = dev9p_wb_flush_sleeps();
+        bool early = started && test_dying_done(&g_wbd_thread);
+        u32  seen0 = g_twrite_seen;
+        run_lands(fp, false);
+        g_wbf_there = false;
+        bool done = false;
+        if (started) {
+            TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_wbd_thread));
+            done = test_dying_done(&g_wbd_thread);
+            if (!done) test_dying_kill(&g_wbd_thread);
+            TEST_YIELD_UNTIL(test_dying_done(&g_wbd_thread));
+            test_dying_reap(&g_wbd_thread);
+        }
+        u32 seen1 = g_twrite_seen;
+        u32 len   = fp->wb_len;
+        u64 off   = fp->wb_off;
+        int fcc   = d9_close(f);
+        u32 seen2 = g_twrite_seen;
+        bool pat  = g_twrite_pat_ok;
+        wb_test_end(root);
+
+        TEST_ASSERT(started, "a thread a death can reach");
+        TEST_EXPECT_EQ(s1 - s0, 1ull, "its call waits for the flush, in one sleep");
+        TEST_ASSERT(!early, "for as long as it takes");
+        TEST_EXPECT_EQ((u64)seen0, 0ull, "with nothing sent beside it");
+        TEST_ASSERT(done, "and no longer");
+        TEST_EXPECT_EQ((u64)g_wbf_rc, i ? 256ull : 0ull, "the call succeeds");
+        TEST_EXPECT_EQ((u64)seen1, 0ull, "nothing is left to send: the append is held");
+        TEST_EXPECT_EQ((u64)len, i ? 256ull : 0ull, "as a run");
+        if (i) TEST_EXPECT_EQ(off, 256ull, "of its own");
+        TEST_EXPECT_EQ((u64)seen2, i ? 1ull : 0ull, "which the close lands");
+        TEST_ASSERT(pat, "as written");
+        TEST_EXPECT_EQ((u64)(s64)fcc, 0ull, "with nothing lost");
+    }
+}
+
+// The flush lands, and before the waiter runs the file's writer has the next one in the
+// air. A call that observes owes what was written before it: it is over. One that changes
+// the file has to find nothing in the air, or a stale chunk could land upon it: it waits
+// on. Both forms at each place that chooses one, and by a leg from another open.
+void test_dev9p_wb_flush_wait_owes_the_run_it_met(void) {
+    static const struct { bool all; u32 sent; const char *what; } want[WBF_CALLS] = {
+        [WBF_FSYNC]      = { false, 0, "an fsync" },
+        [WBF_INSIDE]     = { true,  1, "a write inside the file" },
+        [WBF_UNLOCK]     = { false, 0, "a lock's release" },
+        [WBF_TRUNCATE]   = { true,  0, "a truncate" },
+        [WBF_RING]       = { true,  0, "a ring's registration" },
+        [WBF_CLOSE]      = { true,  0, "the last descriptor's close" },
+        [WBF_PEER_FSYNC] = { false, 0, "another open's fsync" },
+        [WBF_PEER_WRITE] = { true,  1, "another open's write" },
+    };
+    for (u32 i = 0; i < WBF_CALLS; i++) {
+        if (!want[i].what) continue;              // an append: held, see above
+        struct Spoor *root = NULL;
+        struct Spoor *f = wbf_begin(&root, i >= WBF_PEER_FSYNC);
+        TEST_ASSERT(f != NULL, "a held run, and a flush of it in the air");
+        u64  s0 = dev9p_wb_flush_sleeps();
+        bool started = test_dying_start(&g_wbd_thread, wbf_op, WBF_ARG(i), /*dead_now=*/false);
+        if (started) TEST_YIELD_UNTIL_SOFT(dev9p_wb_flush_sleeps() > s0);
+        dev9p_wb_test_flight(f, DEV9P_FLIGHT_NEXT);
+        if (started) TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_wbd_thread) || dev9p_wb_flush_sleeps() > s0 + 1);
+        u64  slept = dev9p_wb_flush_sleeps() - s0;
+        bool early = started && test_dying_done(&g_wbd_thread);
+        u32  seen0 = g_twrite_seen;
+        dev9p_wb_test_flight(f, DEV9P_FLIGHT_LANDS);
+        g_wbf_there = false;
+        bool done = false;
+        if (started) {
+            TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_wbd_thread));
+            done = test_dying_done(&g_wbd_thread);
+            if (!done) test_dying_kill(&g_wbd_thread);
+            TEST_YIELD_UNTIL(test_dying_done(&g_wbd_thread));
+            test_dying_reap(&g_wbd_thread);
+        }
+        u32 seen1 = g_twrite_seen;
+        int pcc   = g_wbf_peer ? d9_close(g_wbf_peer) : 0;
+        int fcc   = i == WBF_CLOSE ? spoor_clunk_rc(f) : d9_close(f);
+        m23_end(root);
+
+        TEST_ASSERT(started, "a thread a death can reach");
+        TEST_EXPECT_EQ(slept, want[i].all ? 2ull : 1ull, want[i].what);
+        TEST_ASSERT(early == !want[i].all, "it waits for each flush it owes, and for no other");
+        TEST_EXPECT_EQ((u64)seen0, 0ull, "with nothing sent beside one");
+        TEST_ASSERT(done, "then it ends");
+        TEST_EXPECT_EQ((u64)g_wbf_rc, want[i].sent ? 256ull : 0ull, "well");
+        TEST_EXPECT_EQ((u64)seen1, (u64)want[i].sent, "a write goes to the server itself");
+        TEST_EXPECT_EQ((u64)(s64)pcc, 0ull, "the other open closes");
+        TEST_EXPECT_EQ((u64)(s64)fcc, 0ull, "the close loses nothing");
+    }
+}
+
+// A caught note ends the wait: the call answers EINTR and has applied nothing, and the
+// run stays held.
+void test_dev9p_wb_flush_wait_ends_for_a_caught_note(void) {
+    for (u32 i = 0; i < 2; i++) {
+        struct Spoor *root = NULL;
+        struct Spoor *f = wbf_begin(&root, false);
+        TEST_ASSERT(f != NULL, "a held run, and a flush of it in the air");
+        struct dev9p_priv *fp = dev9p_priv_of(f);
+        struct Proc *p = test_caught_proc(/*linux_pheno=*/true);
+        struct test_caught_leg leg = test_caught_run(p, wbf_noted, NULL, wbf_peer_ends,
+                                                     WBF_ARG(i ? WBF_APPEND : WBF_FSYNC), false);
+        u32 len  = fp->wb_len;
+        u32 seen = g_twrite_seen;
+        wbf_peer_ends(NULL);
+        if (p) test_caught_proc_free(p, &leg);
+        TEST_ASSERT(!leg.stranded, "the call came back");
+        int  fcc   = d9_close(f);
+        u64  total = g_twrite_total;
+        bool pat   = g_twrite_pat_ok;
+        wb_test_end(root);
+
+        TEST_ASSERT(p != NULL, "a Linux Proc");
+        TEST_ASSERT(leg.parked, "the call waits for the flush");
+        TEST_ASSERT(leg.posted && leg.on_post, "the note ends the wait");
+        TEST_EXPECT_EQ((u64)leg.rc, (u64)(s64)-T_E_INTR, "with EINTR");
+        TEST_EXPECT_EQ((u64)len, 256ull, "the run is held as it was");
+        TEST_EXPECT_EQ((u64)seen, 0ull, "and nothing was sent");
+        TEST_EXPECT_EQ((u64)(s64)fcc, 0ull, "the close loses nothing");
+        TEST_EXPECT_EQ(total, 256ull, "and lands the run alone");
+        TEST_ASSERT(pat, "as written");
+    }
 }
 
 void test_dev9p_lock_close_releases(void) {

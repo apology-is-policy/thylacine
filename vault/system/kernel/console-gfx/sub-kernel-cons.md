@@ -20,7 +20,7 @@ design:
   - "docs/TAPESTRY.md section 18.7 (the renderer drain/feed)"
   - "docs/LIFE-SUPPORT.md LS-8"
 created: 2026-08-02
-updated: 2026-12-27
+updated: 2026-12-29
 ---
 ## Graphical attention and serial posture
 
@@ -88,7 +88,7 @@ episode: `cons_held_put` copies the line, whole or not at all, into `g_cons_held
 the lock the episode's flag flips under), and the call returns its length. After the episode the kthread `cons_held_main` takes the writer role and
 writes the ring in chunks that end after a line (`cons_held_stage`). Every writer that is not attached waits until the ring is empty
 (`cons_writer_frozen`, `cons_writer_clear`), so no later word stands before an earlier line. The thread is woken only while something is
-kept (`cons_held_due`), and the kernel suite's runner waits between two tests until it sleeps again (`test_wait_for_own_threads`), because tests
+kept (`cons_held_due`), and the kernel suite's runner waits between two tests until it sleeps again (`test_own_threads_rest`), because tests
 assert that nothing is runnable. Four cases beside the plain one:
 
 - A line without room waits as a write does; a shorter one behind it may still be kept.
@@ -142,6 +142,9 @@ line mode refused, if a ^D is among it; a write that begins with those bytes is 
 again. The mode write that leaves the line mode marks them gone (`feed_gone`), and a ^D
 among those is taken and nothing is left of it. A refusal is judged against the count of
 line modes left (`line_modes_left`), so a mode write between it and the note is not missed.
+In the same way it is judged against the count of inputs forgotten: a SAK that falls into the
+offer leaves no note, or the user's next ^D would be taken for the one the renderer dropped
+(S29-590; `cons.episode_forgets_what_the_feed_kept`).
 A renderer that has dropped the rest
 sends other bytes, and they are what they are (`cons.eof_refused_of_the_feed`). No copy is
 kept: two texts with one sum would cost one ^D.
@@ -306,7 +309,7 @@ The kernel-emitter bracket has two deliberate edges:
 
   **Except before the MMU (2026-10-27).** With stage 1 off every data access is
   Device memory, where the lock's exclusive need not complete: measured, an
-  extinction in `build_page_tables` printed nothing on HVF or on thyla-pi's KVM.
+  extinction while the first tables were built printed nothing on HVF or on thyla-pi's KVM.
   `cons_tx_claim_for_dump` therefore returns at once when `extinction_mmu_off()`
   says so: only the boot CPU runs then and nothing has been staged, so there is
   nothing to serialize against. Asked in the claim itself, it covers both
@@ -905,9 +908,28 @@ each push and for the writer's wait: `tx_room`). An echo or another diagnostic l
 then, as on a full ring: at the pace of a paste, echoes would take each byte that comes free.
 The line goes in under the hold of the lock that saw the room, whole. It is never written past
 the ring: when two seconds did not make the room it is dropped and counted in `dropped`, as
-any other. Only before the ring is armed does it go to the wire itself. The witnesses are
+any other. **The record in memory has it all the same** ([[sub-kernel-uart]], `uart_keep`), like every unit that goes
+into the ring and every whole unit that the ring refuses; `cons.ring_and_record` holds both. Only before the ring is armed does it go to the wire itself. The witnesses are
 `cons.line_waits_for_its_room` and `cons.line_on_a_wire_that_stands`.
 
 The loop wakes the parked writer after a drain that moved bytes, as the interrupt does.
-`cons_tx_kick` does not. A writer that was asleep then would sleep on to its own deadline of
-20 ms. No test shows either.
+`cons_tx_kick` does not. A writer whose wake is lost sleeps on to its own deadline of 20 ms, looks
+once more and goes on ([[sub-kernel-rendez]]), so such a loss costs time and shows in no result.
+The tests of the two wakes therefore set that deadline far (`cons_test_tx_room_wait_far`):
+`cons.tx_room_wait_and_deadline` for the interrupt's, `cons.tx_flush_wakes_the_writer` for the loop's.
+
+**What else is told, and by whom it is seen.** Everything that is said goes out by itself: an echo, a write,
+a line, the lines kept through an episode, a write longer than the ring (`cons.what_is_said_goes_out`, on a
+wire that counts what it takes, `uart_test_tx_sunk`). A line that makes room wakes the writer who waits for
+it (`cons.line_gives_a_writer_its_room`), a Ctrl-C and a drain wake the manager (`cons.manager_is_woken`;
+`cons_test_mgr_rests` says when it sleeps), a byte and the close wake a parked drain reader
+(`cons.drain_reader_is_woken`). The reader's slot goes on to the next reader when it is let go and when an
+episode takes it from its holder (`cons.slot_goes_to_the_next_reader`).
+
+**A console without an interrupt.** `cons_tx_poll_main`, a kernel thread that `boot_main` starts where the
+UART has no line, takes the ring to the wire: every 2 ms while something stays in it, and asleep without a
+clock over an empty one. Whoever may have left a byte there wakes it (`cons_tx_poll_wake`, out of
+`cons_tx_kick`), and nothing else would, so a loss of that wake is a console that stands until the next
+one is given. QEMU's `virt` has the interrupt and never runs the thread; `cons.a_byte_left_wakes_the_clock`
+asks on every machine, and lends it a thread where none runs. The same call at the end of `cons_tx_drain_until` repeats what the one who
+left the bytes has said or says next.

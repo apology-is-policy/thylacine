@@ -24,6 +24,7 @@
 #include "gic.h"
 
 #include <stdint.h>
+#include <thylacine/dtb.h>
 #include <thylacine/extinction.h>
 #include <thylacine/poll.h>     // the wall-clock step list
 #include <thylacine/sched.h>
@@ -31,11 +32,6 @@
 #include <thylacine/types.h>
 #include <thylacine/vdso.h>     // vdso_publish_wall (mirror the wall offset)
 #include <thylacine/visibility.h>
-
-// Compile-time sanity: PPI 11 → INTID 27 (architectural per ARMv8 ARM
-// D11.2.4). Catches a regression to GIC_PPI_TO_INTID's offset.
-_Static_assert(TIMER_INTID_EL1_VIRT == 27,
-               "TIMER_INTID_EL1_VIRT must be 27 (PPI 11 + offset 16)");
 
 // ---------------------------------------------------------------------------
 // CNT* system-register accessors.
@@ -80,6 +76,7 @@ static inline void write_cntv_ctl_el0(u64 v) {
 // API-surface guarantee is what callers should be able to rely on.
 // ---------------------------------------------------------------------------
 
+static u32 g_intid;           // write-once before SMP, as the next
 static u64 g_freq;            // CNTFRQ_EL0 in Hz, cached at init (write-once before SMP)
 // freq / hz reload count. Write-once on the boot CPU in timer_init, BEFORE any
 // secondary arms its timer -- the smp_init bring-up barrier + the release/acquire
@@ -102,8 +99,12 @@ static volatile u64 g_ticks;
 // the public clamp contract for timer_arm_oneshot_cnt -- see the rationale
 // there.
 
+u32 timer_intid(void) { return g_intid; }
+
 bool timer_init(u32 hz) {
     if (hz == 0) return false;
+    if (!dtb_timer_ppi(gic_node(), &g_intid))
+        extinction("timer_init: the device tree does not name the virtual timer's interrupt");
 
     g_freq = read_cntfrq_el0();
     if (g_freq == 0) {
@@ -187,6 +188,25 @@ void timer_arm_oneshot_cnt(u64 target_cnt) {
 // IRQ handler.
 // ---------------------------------------------------------------------------
 
+#ifdef KERNEL_TESTS
+// The counter at CPU 0's last tick, and the longest it has gone without one since it was asked.
+static u64 g_tick_at_for_test, g_tick_gap_for_test;
+// The tick first and then the counter: a tick that comes between the two reads would otherwise lie
+// ahead of the time it is taken from.
+static u64 tick_gap_now(void) {
+    const u64 was = __atomic_load_n(&g_tick_at_for_test, __ATOMIC_ACQUIRE);
+    const u64 now = read_cntvct_el0();
+    const u64 most = __atomic_load_n(&g_tick_gap_for_test, __ATOMIC_RELAXED);
+    const u64 gap = was && now > was ? now - was : 0;
+    return gap > most ? gap : most;
+}
+u64 timer_longest_gap_ms_for_test(void) {
+    const u64 gap = tick_gap_now();
+    __atomic_store_n(&g_tick_gap_for_test, 0u, __ATOMIC_RELAXED);
+    return g_freq ? gap * 1000ull / g_freq : 0;
+}
+#endif
+
 void timer_irq_handler(u32 intid, void *arg) {
     (void)intid;
     (void)arg;
@@ -200,6 +220,12 @@ void timer_irq_handler(u32 intid, void *arg) {
     // only the boot CPU increments it, preserving the pre-#810 timebase
     // and avoiding a multi-writer read-modify-write data race.
     if (smp_cpu_idx_self() == 0) g_ticks++;
+#ifdef KERNEL_TESTS
+    if (smp_cpu_idx_self() == 0) {
+        __atomic_store_n(&g_tick_gap_for_test, tick_gap_now(), __ATOMIC_RELAXED);
+        __atomic_store_n(&g_tick_at_for_test, read_cntvct_el0(), __ATOMIC_RELEASE);
+    }
+#endif
 
     // P2-Bc: scheduler tick. Charges current for what it ran; sets
     // need_resched if its slice is over so preempt_check_irq triggers a
@@ -416,8 +442,9 @@ void timer_busy_wait_ticks(u64 n) {
 }
 
 // CNTKCTL_EL1: EL0PCTEN (bit 0) gates EL0 reads of CNTPCT_EL0; EL0VCTEN
-// (bit 1) gates CNTVCT_EL0; without its bit an EL0 counter read traps to
-// EL1 (EC=0x18). Reset value undefined.
+// (bit 1) gates CNTVCT_EL0. Reset value undefined, so the whole register is
+// written: of its other bits, EL0VTEN would give every program the timer that
+// is this kernel's tick, to stop it.
 // We enable BOTH: the kernel timebase is now the virtual counter (the
 // virtual timer is hypervisor-safe -- see the file header), so userspace
 // should read CNTVCT_EL0 (EL0VCTEN); EL0PCTEN stays set too since the
@@ -428,7 +455,5 @@ void timer_busy_wait_ticks(u64 n) {
 #define CNTKCTL_EL0VCTEN  (1ull << 1)
 
 void timer_enable_el0_counter_access(void) {
-    // Written whole: its reset value is unknown, and EL0VTEN (bit 8) left in it gives every
-    // program the timer that is this CPU's tick.
     __asm__ __volatile__("msr cntkctl_el1, %0\nisb\n" :: "r"(CNTKCTL_EL0PCTEN | CNTKCTL_EL0VCTEN));
 }

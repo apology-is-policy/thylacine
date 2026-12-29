@@ -508,7 +508,8 @@ dispatches to the pre-profile legacy carve, untouched, or to
 `recompute_instrument`; the `area` is the compositor's
 (`Comp::workspace_area`: the display less a registered bar under legacy;
 the space between the two rails under Instrument, ALWAYS, whether or not
-anything is registered on them). Per pane: `rect` is the frame's box (a
+anything is registered on them; and since 2026-12-29 under both less one
+strip at its top while both disks are gone, BOARD-CARD-LOSS.md). Per pane: `rect` is the frame's box (a
 stacked or tabbed leaf's is its container's), `tagbar` the header — set
 for a collapsed tile too, which is not `visible` and whose `content` is
 ZERO (dormancy, §6.2 #5) — `content` the open body, `dividers` a split
@@ -1098,9 +1099,11 @@ and a `pre` cap at 720 (each block); H2, H3, a table, a rule and raw
 output run the width. The `pre` never wraps and — the cartoon has no clip
 — is CUT at its box's inner edge (the kit scrolls it; §7.7's horizontal
 twin is not built). The kit's `ul` / `li` and doc-path have no Beacon
-element and no producer. The block boundary is an integer (each block's
-flow rounds once at its end: ±0.5 px against one continuous flow, within
-the pin). Host witnesses: the golden's rows, the paragraph break, the cap,
+element and no producer. On the console path the block boundary is an
+integer (each block's flow rounds once at its end: ±0.5 px against one
+continuous flow, within the pin). In a session tile the flow goes on over the
+boundary, its fraction included, since 2026-12-28; until then the line above
+held for a prompt and raw output only (HALCYON.md, "One flow"). Host witnesses: the golden's rows, the paragraph break, the cap,
 the inks, the italic; the gate's document leg (`ls-halcyon-instrument`:
 the terminal view, the code block's ground and rule, the thumb).
 
@@ -1185,7 +1188,9 @@ monotone again for that cause; the bound is the guarantee. The scroll model is t
 pixels above the tail): while the reader is in history an append keeps
 their distance from the tail, so the thumb never reports the end until
 they return — that distance is the "retained anchor" here; a top-anchored
-history is a scroll-model change beyond this slice. The horizontal twin
+history is a scroll-model change beyond this slice (a session tile's view
+has been held at its top since 2026-12-28, HALCYON.md, "The wheel in a
+session tile"; the console path's has not). The horizontal twin
 for a wide `pre` is not built (the block is cut at its box). The gate
 reads the thumb's three columns, the columns either side and the lane's
 top.
@@ -1561,7 +1566,10 @@ are §7.3's; DARK FIELD / TERMINAL STUDIES / LIGHT FIELD in the mockup's
 order, 13 counted from the gallery (the registry decides the count; the
 gallery ships 13). Opening focuses the current theme and applies nothing;
 arrows wrap, Home/End jump, Enter or Space commits, Escape and click-away
-dismiss without change; the toggle regains focus after.
+dismiss without change; the toggle regains focus after. Hover selects and a
+press commits the theme under the pointer (the pointer's rule is §14.2's); the
+list scrolls no further than the selection needs, so it stands still under the
+hand.
 
 A commit is the existing **visual transaction**: the session stages the
 bundle (parse both files, derive the opaques, validate), pushes it over
@@ -1642,9 +1650,13 @@ that happens to equal a palette entry is remapped too, the known cost —
 and the tile's pts host is told the new palette over the down wire
 (`Input::Palette`, a new record) and remaps its own screen the same way
 (`Vt::set_palette`, aurora's `set_theme` generalised), so the seam's next
-diff agrees with the tile's; a raw full-screen program's own truecolor
+diff agrees with the tile's, and what the host writes before it has heard is
+remapped as it arrives, so that no row of the old ink stays in the history
+(but for more than eight picks at once, and for a theme that differs from the
+last in its ANSI colours alone); a raw full-screen program's own truecolor
 pixels stay its own, reported by nothing since nothing can tell them
-apart. `/env/HALCYON_PALETTE` is re-published for FUTURE spawns; a
+apart — but for those that are a palette's, the known cost again, and here
+also a palette's that was picked and left while the host was behind. `/env/HALCYON_PALETTE` is re-published for FUTURE spawns; a
 RUNNING program is not reached (per-Proc `/env`; nora reads it at start
 only — §13). The rail's name and swatch, the headers, the footer and the
 placards repaint from the new sheet. Then, on the session seat, `$HOME/lib/
@@ -2561,6 +2573,25 @@ title row is Sans 500 and the items Sans 400 (the sheet's `face_medium` /
 `face_body`). Not yet: the anchoring rules (the placement clamps to the
 display as H-3c's did), the shadow (§10), the scroll indicator (§7.7), the
 hint column (no `MenuItem` carries a hint yet).
+
+**The pointer (2026-12-28).** Hover selects an enabled item and a primary
+press chooses the one under the pointer, in this menu, the header's (§14.9)
+and the workspace list (§14.1); until then only the keyboard could. Painter
+and pointer read one row list (`menu::item_rows`), and a list that scrolls
+stands still while the selection moves inside it. A menu that does not fit
+below its object goes above it by 4: clamped, it would cover the pointer that
+opened it. Where neither fits it does cover it. So the pointer has no effect in
+a menu until it has been more than 8 (logical) away from where it was when the
+menu opened, or, for a menu from the keyboard, from where it was first seen
+(`menu::Pointer`): the second press of a double click runs no verb, and a tremor
+of the hand does not take the choice from the keyboard. A press counts for the
+list as it was last painted. The compositor swallows a press in a card that the
+display does not show yet, or not as it is. The theme picker (§9.4) and the
+dialogs (§14.5) hold the pointer by the same rule: a dialog opens in the middle
+of the display, where the hand may be that pressed `Close` in a menu, and a
+double click there is no answer to the question. The keyboard reference does
+not: its one control runs nothing. Still not the rule above: a menu
+opened by a click begins at the pointer and not at the object's left.
 
 ### 14.3 Directory, command and running marks (H-3d's status feed; the rails of §8)
 

@@ -13,9 +13,10 @@ mod typography;
 
 pub mod skein;
 pub mod keymap;
+pub mod batch;
 pub mod limits;
 pub mod texture;
-pub mod extents;
+pub mod window;
 pub mod quiescence;
 pub mod fence;
 pub mod cursor_queue;
@@ -25,6 +26,7 @@ pub mod backend;
 pub mod gpu_api;
 pub mod framing;
 pub mod news;
+pub mod notice;
 pub mod rest;
 pub mod gap;
 #[cfg(feature = "guest")]

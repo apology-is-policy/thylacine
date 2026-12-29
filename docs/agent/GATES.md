@@ -49,6 +49,12 @@ tools/build.sh all
 
 # Run tests against a fresh QEMU VM
 tools/test.sh
+# On a Mac that is short of memory, macOS can hold a vCPU at a store for seconds: the suite then
+# prints CPU0-STOOD(<n> ms), or a test runs out of time (docs/MAC-RUNNER.md, "A vCPU that macOS
+# holds"). Homebrew's QEMU does nothing about it. Ours ends it in some tenths of a second, and
+# tells of each with `-trace hvf_vcpu_held`. It has HVF only, and shares no folder. The one that
+# macrunner/helper/build.sh makes will do; a copy to keep is on the shared Mac:
+THYLACINE_QEMU=~/projects/aux-gate/qemu-thylacine/qemu-system-aarch64 THYLACINE_NO_SHARE=1 tools/test.sh
 
 # SMP soundness gate (single boots lie -- multi-boot or it didn't happen).
 # Builds default + UBSan kernels, multi-boots smp4/smp8 x default/UBSan N>=10,
@@ -81,6 +87,20 @@ tools/test-smp-classify.sh
 # recursive_kernel_fault emitting nothing at all -- hid for about a month.
 tools/test-fault.sh                 # every variant     (or: make test-fault)
 tools/test-fault.sh canary_smash    # one variant       (-v for log dumps)
+
+# The entry, the console and the CPUs on boards that QEMU's `virt` is not: 41 short boots, each with
+# a changed device tree and its own x0 and pc, set through the debugger's port. It is what
+# shows that a kernel without a console it may use stays off every other UART, that the
+# image and the tree can lie elsewhere, and that a refused board or CPU says why. What was printed
+# is read from the guest's memory. Run it after a change to start.S, early.c, firstmap.c,
+# console_tree.c, uart.c, ramtree.c or smp.c's start of the CPUs. A kernel without the
+# suite and with no file system beside it takes a few seconds for each. Not a
+# tools/test-*.py: the host checkers' gate would start its guests.
+tools/board-boots.py --logs <new dir>                 # all, one guest at a time
+tools/board-boots.py --logs <new dir> --only no_console --seconds 900   # with the suite in the kernel
+THYLACINE_EL2=1 THYLACINE_CPU=cortex-a72 THYLACINE_GIC=2 tools/board-boots.py --logs <new dir>
+tools/board-boots.py --logs <new dir> --only pi4 pi4_as_the_uconsole    # QEMU 11.2 or later, and dtc;
+#                                                       with 9 to 11.1 add --no-generator
 
 # verify-kaslr multi-boots and PASSes iff the slide varies across N: ROADMAP
 # section 4.2's exit criterion for I-16, and that invariant's ONLY runtime
@@ -132,7 +152,7 @@ python3 -I tools/test-loom-threads.py --logs <dir> --seconds 60 --mutants     # 
 python3 -I tools/test-loom-ops.py --logs <dir> --rings 5000 --mutants
 
 # Warp-6 V-0 (the Venus gate). `warp-host.sh venus` boots the remote GL host
-# TWICE -- once with `venus=on,blob=on,hostmem=256M` and once WITHOUT -- and
+# TWICE -- once with `venus=on,blob=on,hostmem=4G` and once WITHOUT -- and
 # passes only if capset id=4 (VENUS) is present in the first and ABSENT in the
 # second. The control leg is not a bonus: a one-directional check is satisfied
 # by a host that advertises the capset unconditionally. venus needs blob AND

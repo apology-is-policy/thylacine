@@ -17,7 +17,7 @@ design:
   - "docs/NET-THROUGHPUT.md"
   - "docs/reference/125-weft.md"
 created: 2026-08-02
-updated: 2026-12-26
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -49,6 +49,25 @@ Three calls, and none of them hands a shared object to anyone:
   share's registration pin (`weft_share_release_owner`, from
   `proc_exit_last_out`) after the handle close has quiesced its devices, since
   a pin can be a DMA Burrow's last reference ([[sub-kernel-death]]).
+- **Give back** — a share whose asker died before the server's answer came. The 9P client
+  reads its identifier from the late Rweft and a closer calls
+  `weft_share_give_back(id, server_stripes)`: the claim of a map, with nothing mapped. The
+  sharer's charge ends with it where its own mapping has gone
+  (`proc_page_refund_space`). Until 2026-12-27 nobody took such a share back before its
+  server ended, and 64 of them left none for a window or a flow. Witnesses:
+  `weft.share_given_back`, `p9_closer.late_share_goes_back`,
+  `9p_client.late_weft_share_to_sink`.
+- **A sharer that unmaps first** — it may unmap the block while the share is on offer, and the
+  claimed pin is then what its charge hangs on (`Burrow.payer_unmapped`). A claim that is
+  refused drops the pin by `weft_pin_drop`, which refunds the space that paid; once a guest has
+  the block mapped, `weft_sharer_settle` does (`burrow_shared_charged`), for from then on the
+  guest is counted for it, also when the sharer is its own guest (`burrow_share_into` keeps the
+  mark that a mapping of the payer's would clear). So no binding's pin and no reaper's drop ever
+  carries a charge. What a registration held goes the same way (`share_let_go`): the space
+  that paid is found by its number, for the owner may have left it by an exec.
+  Until 2026-12-27 those drops told nobody, and the sharer paid for the block to its own end.
+  Witnesses: `weft.sharer_unmaps_first`, `weft.owner_left_the_space`,
+  `devsrv.seat_import_gates`.
 - **Import** (Lictor's seat import, 2026-09-22) — a trusted broker claims an
   identifier only if its registrant's stripes match the peer the broker's accepted
   connection names. The seat-import syscall checks the seat service and its
@@ -160,11 +179,14 @@ device treats the region as *data* — pixels in, pixels out — rather than as
 instructions to execute.
 
 The claim path re-derives the kind from the type and cross-checks it against the
-server's declared geometry — a ring must declare descriptor slots, and **every**
+server's declared geometry — a ring must declare a count of slots whose ring fits
+the region (`weft_ring_view_of`, the same layout the binding keeps), and **every**
 map-only kind must declare none (framebuffer, graphics buffer, and the hostmem
 ring alike), since none has a descriptor ring and a declared geometry over one is
 a contradiction. A server whose declaration contradicts its own registered region
-fails closed and is never mapped.
+fails closed and is never mapped. Until 2026-12-29 a ring of a count that fits none
+was mapped, found out at the binding and taken out again; since it is refused here, a
+binding that cannot be made says one thing only, that there is no memory for it.
 
 **The two *DMA* device kinds are read by test order, in two places here**, and the
 ordering is unambiguous only because the allocator cannot mint a region that is
@@ -185,8 +207,9 @@ the fid drops it. So a region that a server registered but the kernel never
 claimed cannot leak: either a claim takes ownership, or the server's death
 sweeps it.
 
-The client's *mapping* is a separate reference, owned by its address space and
-reclaimed when it exits. The region frees when both reach zero, in either order.
+The client's *mapping* is a separate reference. The file's last close takes it out
+when the Proc that mapped it makes that close, and else it goes with the address space
+that it is in. The region frees when both reach zero, in either order.
 The refcount lock is per-region rather than per-Proc, so it serializes the two
 Procs' teardown races exactly as it already serialized two threads' — which is
 the whole cross-Proc proof, and the reason the substrate needed almost no new
@@ -257,6 +280,28 @@ A close that comes after its Proc has left its address space, from one of the la
 of a dying Proc ([[sub-kernel-death]]), unmaps nothing: the mapping went with the space
 (`weft_binding_clunk_unmap`). The reaper reads the same NULL as "teardown owns it".
 
+### What is unmapped without the program's asking goes in pieces too
+
+A framebuffer or a GPU buffer may have 16,384 leaves. A detach by the program takes them out
+`SCHED_LOOP_STRIDE` a hold of the space's lock ([[sub-kernel-burrow]]); since 2026-12-27 (S29-660) so does what
+Weft unmaps by itself: the fid's close, the two undos of a map (`weft_map_claimed`: no binding, or a sibling's map on
+the same fd came first) and the reaper. The first three are `burrow_unmap_made`: the leaves in pieces, then the
+mapping in one hold, and in each hold it is looked at again whether this buffer's whole mapping is still there. The
+thread may be one that is to die: it goes on to the end.
+
+The reaper takes a mapping with the registry's lock held, so it lets the leaves go before that
+(`weft_reap_leaves_ahead`): a sweep first collects the long ones that are due, with a pin on each space, lets the
+registry go, and has their leaves out by `burrow_made_leaves_ahead`. A close may end the binding meanwhile. So nothing
+of the binding is read again, the buffer's address is compared and not followed, and copies of the space are held
+off, for by then the client's own memory may be there. A space that a death path walks is left alone from
+that hold on. The batch that follows decides everything anew, and finds the last piece and what the client has
+touched since. The reaper is a thread of the kernel's, which gives the CPU away between two pieces only as in the
+body of a call (`sched_body_begin`, S29-670).
+
+Witness: `weft.what_it_unmaps_goes_in_pieces`, 600 pages: closed, lost to a sibling's map, reaped, refilled; a client
+that puts memory of its own there between two pieces keeps it with every leaf; and a space quiesced between two
+pieces keeps the rest.
+
 ### The orphan reaper
 
 If the compositor serving a framebuffer dies, a client's mapping keeps the pixel
@@ -292,7 +337,8 @@ touch; `weft.reap_refill_retries_when_short` the shortfall (the VMA slab refused
 on test).
 
 The reaper parks indefinitely on an empty registry rather than ticking, so an
-idle machine has no periodic wakeup.
+idle machine has no periodic wakeup. Only the registration of a first binding
+ends that rest (`weft.reap_a_first_binding_wakes_the_reaper`).
 
 The kernel test suite runs beside the live reaper thread, which sweeps on the
 real clock once a second from a real registration's wake until the registry
@@ -304,7 +350,8 @@ thread's `weft_reap_sweep`, and its registration wakes nothing; only
 `weft_reap_sweep_for_test` sweeps it. `weft.reap_live_sweep_leaves_test_bindings`
 drives the thread's own sweep against a dead test binding. The other half --
 the test sweep never touches a real binding -- holds by the same comparison
-and has no witness: no real binding exists while the suite runs.
+and has no witness: the one real binding of the suite, the one that wakes the
+reaper, is gone when its test ends, a moment later.
 
 Its liveness test reads the session's dead latch, which only an *active* receive
 path sets. So the guarantee is narrower than it looks: it reclaims a client whose
@@ -351,11 +398,12 @@ threads of one guest mapping the same fid each build a binding from a distinct
 identifier; exactly one wins, and the loser tears its own down and returns the
 winner's address.
 
-**The reaper meets no fork.** It takes the space's lock plainly, under the registry's, where it could not
+**A batch of the reaper meets no fork.** It takes the space's lock plainly, under the registry's, where it could not
 wait for a fork's copy ([[sub-kernel-addrspace]], `addrspace_lock_change`). It never has to: what it unmaps or refills is lent
 memory (`VMA_FLAG_SHARED_IN`), and no copy of a space begins while `shared_map_pages` counts any. After a
 refill the zero pages are the client's ordinary memory, and the sweep has let the binding go; the close that unmaps them holds
-copies off.
+copies off. The leaves that `weft_reap_leaves_ahead` takes down before the batches are another matter: by then the client's own memory
+may lie there, so it drops the registry's lock and holds copies off itself.
 
 **The reaper's order** is registry lock, then the process table, then the
 target's address-space lock -- but never the space's lock under the table lock.
@@ -425,7 +473,11 @@ recorded as a claim this area upholds rather than one it owns.
 **[[inv-i32]]** — the client's cross-Proc pin is charged to a dedicated per-Proc
 budget. The pages are the *sharer's* commitment, so the client's ordinary page
 count is untouched; this separate axis is what bounds a client's pin, including
-across a sharer crash.
+across a sharer crash. A client past it hears `-T_E_NOMEM`, as one does that has
+no VMA or no addresses left, or whose binding the kernel has no memory for
+(S29-699, S29-788, 2026-12-29; it was -1, the answer for a share that is none):
+`weft.map_pays_retention` refuses a map in each of these ways, and each allocation
+of the call in turn, and looks that neither side pays.
 
 **And the sharer's own charge had nothing settling it at all.** The daemon
 detaches its ring when a flow closes — every closed zero-copy flow — while the
@@ -567,3 +619,52 @@ graphical programs rely on it: libtapestry, SDL, Mesa and Lictor open the map fi
 the call asks nobody for the write right. Of a confined Proc it asks for both rights (`-T_E_ACCES`),
 because to such a Proc a file is no more than its rights ([[dec-2026-12-22-b4-same-file-again]]). Witness, both ways:
 `9p_srvconn_transport.weft_map_of_a_confined`.
+
+## What a program maps comes out of the pool (2026-12-28, S29-701)
+
+`weft_map_claimed` asks `weft_pool_has_room` before the retention claims. The sharers are exempt from the pool's size, so a
+ring may have come out of the system's reserve, and the program that maps it keeps it when the sharer has let go. For a caller
+that is not exempt the pool has to be within its size with the ring counted (`capacity_within_size`); a DMA buffer that is
+outside the pool enters it (`kobj_dma_enter_pool`, [[sub-kernel-hwcap]]), and one that a voucher paid for is there. The refusal is `-T_E_NOMEM` and uses the
+share up. `weft.nothing_from_the_reserve` has both kinds one page short, one page short with something to reclaim, with
+room, and for an exempt caller, and a buffer that is in the pool already mapped once more with not a page left there.
+`weft.enters_the_pool_once` has a weave of two blocks, and a second claim of it that comes while the first looks for room.
+`weft.unmapped_before_its_entry` (S29-700) has the sibling that unmaps a ring between the
+look of `SYS_WEFT_SHARE` and the entry in the table.
+
+## A mapped region needs no memory at the touch (2026-12-27, S29-650)
+
+`weft_map_claimed` puts the whole region's last-level entries in before it binds anything
+([[sub-kernel-burrow]], `burrow_fill`). The client used to pay for the page tables at its first touch, and a
+compositor's client whose account was full ended there, inside its own drawing code, though the map had
+answered well. Now the map answers `-T_E_NOMEM`. The order is share into the space, hand the mapping its claim
+(`vma_retain_in`), fill, bind. So a refused fill takes the mapping out with its claim, and the caller drops the
+registration's pin and the claim kept for the binding; the share is used up, as with every other refusal after the claim.
+It does not look for the mapping any more after such a refusal (S29-662): the address is free from then on, and the same buffer there is one
+that a sibling thread was given in the meantime (`weft.refused_map_leaves_a_siblings`).
+
+A thread that is killed between two pieces of the leaves takes the mapping out as well (S29-654). A space that a child shares
+(`RFPROC|RFMEM`) lives on, and a mapping that no binding names is found by no close and by no reaper: the sharer's pages
+would be held, and counted against the client, until that space ends.
+
+A refused fill leaves `shared_out` set on the sharer's Burrow, as a share that has ended does: the mark is never cleared. What it
+decides is only when the sharer's charge is given back, at its detach and not at its last claim's drop (S29-653).
+
+A flow's ring goes with its file, as a window does (S29-703, 2026-12-28): the last close of the file unmaps it
+(`weft_binding_clunk_unmap`) when the Proc that mapped it makes that close. Until then a program that opened many
+flows one after another kept 256 KiB of each, mapped and counted against it, until it ended, and could not be
+forked by copy, which lent memory refuses ([[sub-kernel-addrspace]]). A Loom ring that has the
+file registered keeps the file open, so the later of the two closes unmaps. Where another Proc's thread closes last,
+or an SQPOLL ring's kthread, the mapping stays until the client detaches it or ends.
+
+A further `SYS_WEFT_MAP` on the file answers where the mapping is (`weft_binding_again`), and -1 to a caller that does not
+have it: one that unmapped it, one that has the file by descent, one that runs another program since. The recorded address
+alone would name nothing there, or other memory of the caller's. Witness: `weft.goes_with_its_file`,
+`9p_srvconn_transport.weft_maps_the_servers_share` and, through `dev9p_close` itself, by the Proc that
+mapped it and by another, `9p_srvconn_transport.weft_goes_with_the_close`. With netd's own flows, in a guest:
+`ls-weft-flows`, where `net-echo` maps a ring twice through one file.
+
+Witness: `weft.map_comes_with_its_leaves`, over a compositor's window, a GPU buffer and a flow's ring: with every
+shortfall of page tables the map is refused, neither side pays, and nothing is bound; with exactly enough, every
+page can be written at once. `weft.map_killed_between_the_leaves` kills the caller after the first 256 of 600 pages: nothing is
+bound, mapped or paid for.

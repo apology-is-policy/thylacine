@@ -14,18 +14,21 @@ code:
   - usr/lictor/src/backend/gpu/cursor.rs
   - usr/lictor/src/cursor_queue.rs
   - usr/lictor/src/eventq.rs
-  - usr/lictor/src/extents.rs
+  - usr/lictor/src/window.rs
   - usr/lictor/src/backend/import.rs
   - usr/lictor/src/backend/input.rs
   - usr/lictor/src/backend/intake.rs
   - usr/lictor/src/backend/mod.rs
   - usr/lictor/src/backend/screen.rs
   - usr/lictor/src/backend/seat.rs
+  - tools/test-lictor-card.py
+  - tools/host-tests/lictor-card.rs
   - usr/lictor/src/backend/server.rs
   - usr/lictor/src/endpoint.rs
   - usr/lictor/src/fence.rs
   - usr/lictor/src/framing.rs
   - usr/lictor/src/gpu_api.rs
+  - usr/lictor/src/batch.rs
   - usr/lictor/src/keymap.rs
   - usr/lictor/src/lib.rs
   - usr/lictor/src/texture.rs
@@ -33,6 +36,7 @@ code:
   - usr/lictor/src/main.rs
   - usr/lictor/src/model.rs
   - usr/lictor/src/news.rs
+  - usr/lictor/src/notice.rs
   - usr/lictor/src/objects.rs
   - usr/lictor/src/proxy/gpu.rs
   - usr/lictor/src/proxy/hostmem.rs
@@ -73,9 +77,9 @@ validated-by: [prose]
 locks: []
 hazards: [haz-driver-panic-dos]
 abis: [abi-trusted-seat, abi-native-nonblock]
-design: ["docs/GRAPHICAL-SAK-OWNERSHIP.md", "docs/GRAPHICAL-SAK-PORTABILITY.md", "docs/HALCYON-TRUSTED-EPISODE.md", "docs/COMPOSITOR-SUPERVISION.md"]
+design: ["docs/BOARD-CARD-LOSS.md", "docs/GRAPHICAL-SAK-OWNERSHIP.md", "docs/GRAPHICAL-SAK-PORTABILITY.md", "docs/HALCYON-TRUSTED-EPISODE.md", "docs/COMPOSITOR-SUPERVISION.md"]
 created: 2026-09-18
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## A gone compositor is retired, then the next admitted (2026-12-15; COMPOSITOR-SUPERVISION.md section 4)
 
@@ -116,7 +120,7 @@ pass's stand-down and the barrier that keeps a context that renders without paus
 holding it off. While a program still maps the object it is parked, and owed when that
 program lets go (`ParkedRing::clear`). `warp-prove ring-xproc` witnesses
 the debt paid, and paid beside such a context, on a Venus host. The window its offsets come
-from is `extents.rs`, first fit over free extents that join when freed.
+from is `window.rs`, first fit over the gaps between the places.
 
 When the gap begins, every chain still parked is released unpublished
 (`Gpu::release_parked_chains`). All are the dead compositor's, or an earlier one's. The
@@ -836,8 +840,8 @@ ledger entry is gone, those given back included. The answer is a `Room`: `Later`
 mint fits once what the context gave back is gone, which the client asks again for by the
 clock, and `No` (`TooManyResources`) when it does not. Nothing is made either way. A
 context that owes nothing is judged by the compositor's own budget alone. Only a free that
-is still to come counts as one: `Gpu::frees_coming` names them (a debt, a ring that waits for
-its last mapping or for the display, and what was freed since the ledger last heard), and it
+is still to come counts as one: `Gpu::frees_coming` names them (a debt, a ring that waits to be
+reaped or for the display, and what was freed since the ledger last heard), and it
 is asked only where the answer would be `Later`. An entry whose free was given up stays in
 the ledger for the life of the service, and nobody is told to wait for it. Nor for one that a
 poisoned chain can reach (`gpu_api::frees_that_come`): its free is not tried while the poison lasts,
@@ -848,6 +852,38 @@ whose context links are still owed counts as that debt does.
 client's memory object, while a chain of its context is parked. The client's driver sent the
 wait for the allocation as such a chain, and the create, a synchronous command, would pass
 it. Both answers say that nothing was sent; [[sub-tapestryd]] makes them `E_AGAIN`.
+
+A place in the device's host-visible window is charged to a program as well (S29-702,
+2026-12-28). `host_room` forgets an object with its context, and a ring that a program still
+maps keeps its extent after that: the kernel's bound on others' memory in one address space
+was all that stopped a program from collecting the whole window that way. `CtxCreateVenus`
+names the `payer` as `ResourceCreate3d` does, the context's entry keeps it, and
+`Objects::reserve_window` (`MintHost3dRing` alone takes an extent) puts it and the page-rounded
+size on the object. `Objects::window_room` adds up what the payer has, live or given back, in
+any context and under any compositor, and refuses past `limits::window_share`, 192 MiB and of a small
+window three quarters, with the same `Room`. A parked ring that the program still maps is no reason to wait
+(S29-708): nobody else can let go of it, and Mesa's client would ask for 35 seconds in the thread
+that has to unmap it. One that only lictor maps is (`ParkedRing::let_go`), and the request reaps it.
+The share is of bytes. Where they lie is `window.rs`'s: one list of places by offset, the lowest that fits, and each place with its
+resource and its payer. A program that leaves small places wherever it can spoils 1056 MiB with its 192 in the worst order
+found, so the Vulkan runs have a window of 4 GiB; one of 256 MiB is spoilt whole, and there it can leave the others no long run
+(S29-711). Two rules were tried and taken back: three quarters of a small window for each program (454ce7334; another's first
+places fell into the holes that the first had left, and it was then bound to them), and a part of the large one for each
+(830f63148; the size alone does as much).
+A program for which the window has no place is told
+the same two things (S29-715): `Later` while a place that it gave back itself is on its way
+and the request would fit with it (`Window::worth_waiting`, S29-742), and else `TooManyResources`, with
+nothing made. It was `Hardware`, which the client reads as an object that may be there. The compositor's own `E_AGAIN` for a context
+that retires (`warp_ids::window_comes_back`) knows no extents, so there a program may still wait for a place that will not do.
+`warp-prove window` asks a Venus host for the difference that the size makes: with 4 GiB another program has 120 MiB beside eight
+scattered places, with 256 MiB it has not. At the share's door the question is another one, `Window::would_fit`:
+a ring's place is free at once and its bytes only at the next look, so the place may be back while the ledger still counts it, and
+a program was told that it is out of memory then (S29-779). The calls of the two in `device.rs` have no test of their own.
+`warp-prove ring-xproc` has the share on a Venus host, asked by the program that has it, beside what it
+still maps of a context that is gone (no room) and beside a context that `warp-keep` holds on its way out
+(ask again), and by another; the asker of its owed and busy retires is that other program, since the holder's own share
+would refuse it whatever the window has free. The
+compositor's own contexts have payer 0 and are not refused.
 
 A virgl texture or buffer is charged too, to the program that asked for it (vote M117,
 2026-12-22). `ResourceCreate3d` names the `payer`: the peer process of the client's
@@ -1119,12 +1155,46 @@ the retirement shots, `tools/warp-host.sh composed-stall` (the GL host) for
 the first three stall shots, and `tools/interactive/ls-display-stall.exp` for
 the display's.
 
-### News (operator vote 147, 2026-11-18)
+### Private card reader and trusted strip (votes 48–50, 2026-12-29)
+
+On the test branch [[sub-warden]] passes Lictor a dedicated reader on
+the initial launch and on restart. Validate the argument order and FIFO
+before device discovery. Only hang-up alone followed by a zero-byte
+result on a one-byte read means loss. Retire the poll slot after the
+first event, including a fault. Never consume a byte on readable HUP.
+The console helper and a later Lictor can still see the same evidence.
+
+The screen remembers loss across resizes and seat changes. A private
+frame gets the fixed words from card-notice in layout rows 48 through
+67, with a slice limiting all raster writes. When the current prompt
+was already visible, only phase 2 may repaint it from the acknowledged
+private model and mask count. This sends no VISIBLE acknowledgement.
+A new semantic frame follows its original path and includes the strip.
+The GPU stall guard preserves the debt until a successful paint.
+A refusal without a stall fails the current generation. The host
+test in `tools/test-lictor-card.py` runs the exclusive arm and screen
+paint with scripted transfer and flush results, raster markers and a
+record of episode calls. It checks deferral, retry, failure and a
+superseding prompt. It does not measure real device progress.
+Neither the broker's clients nor text from the pipe can supply pixels.
+With test-mode alone, a single boot word and no actual card reader can
+arm a local empty pipe for the display guest. Close its writer once
+after 1 to 300 seconds from READY. The ordinary poll, confirmation and
+retirement logic applies. Suppress the test diagnostic as usual in
+phase 2 to avoid blocking on the console. Both builds linked on ARM64.
+Only the test binary contained the marker and the boot word. The 216
+host library tests include the reader and trusted strip. The guest
+on c1c3b6564 showed an injected loss on an open prompt at 200 per
+cent. The four exclusive repaint tests caught eight planted faults
+on the host. A real storage loss with a blocked console and a stalled
+upload, and interrupted-read recovery, still need guest evidence.
+
+### News (operator votes 147 and 50)
 
 The compositor asks the broker only when an answer has changed. `news` (path 3,
 read-only) answers a Tread whose offset is an interest mask -- SEAT 1, INPUT 2,
-GPU 4; zero or any other bit is refused, as is a count under 4 -- once a class in
-it has news, with a u32 LE of the classes; until then the read parks. One read
+GPU 4 and CARD 8. Zero, an unknown bit or a count under 4 is refused. When a class in
+it has news, return a u32 LE of the classes. Until then the read parks. One read
 parks per connection; Tflush of its tag and Tclunk of its fid drop it.
 `Conn::notify` answers at the end of every serve pass, after that pass's requests,
 from `news::Facts`: the seat pair, the engine's state and stall count, the
@@ -1144,7 +1214,7 @@ where they execute: InputDrain in its arm, TakeCompletions and TakeVindications
 when `Device::execute` returns Ok. No queue is news while the seat is not normal,
 only one in a normal seat being reported (`reportable`): the fence takes are parked
 then, and a fence retired mid-episode would say when; the input takes are admitted,
-but the seat queues nothing while the phase is not 0. It is news after. Every bit is a function of state an admitted request
+but the seat queues nothing while the phase is not 0. It is news after. Each of the original three bits is a function of state an admitted request
 already answers at the same point, so news tells the compositor nothing a
 request could not, and nothing about input pressed at a trusted screen, which the
 seat removes from the queue within the pass (I-27). Counting arrivals instead
@@ -1154,9 +1224,14 @@ The client half is `proxy::news::Watch`: a connection of its own, a raw thread
 parked in `t_pread(news, interest)` that ORs the classes into an atomic and writes
 one byte to a nonblocking pipe; the consumer polls the pipe and `take()` empties
 it before swapping the bits, so a byte left always stands for bits a later take
-finds. Every class is pending at start, so the first take reads every answer
-once. EINTR makes every class pending again (the answer may be lost with the
-read); any other failure sets `failed()` with every class, and the thread ends.
+finds. Only queryable classes are pending at start and on read failure.
+CARD is the one irreversible fact common to everyone. No input can cause
+it or be read from it. Only a complete reply can set it, once per interested
+connection, in phase zero. A late subscription still gets it. The watcher
+publishes a sticky flag before waking the consumer. EINTR might consume
+the one reply before receipt, so the sole thread closes and renews the
+connection if interested and still uninformed. A failed renewal or other
+read failure sets `failed()` and ends the thread.
 A pollable (QTPOLL) file was not used: the poll core samples a remote file with
 a synchronous round trip on every pass of every poll, which would cost the
 compositor one per serve pass. `rpc_client` reads a reply that fits one read in
@@ -1249,6 +1324,32 @@ passphrase takes back one letter. The compositor acts on a chord's press alone, 
 Super+Shift+Q held closes one tile ([[sub-tapestryd]]; `ls-halcyon-login-close`). A
 program has the repeats as such, and a letter that is held types with each (`ls-gfx`).
 After an overrun `held` says up for a key that is down, and its next repeat is a press.
+
+A key becomes a letter in one place, `keymap::resolve`, for the compositor and for the
+trusted screen: the US layout, with `<` and `>` on the key that an ISO keyboard has beside
+its left Shift. The number pad types numbers, with Shift too: nothing here knows a Num
+Lock.
+
+Caps Lock is kept in one place, the seat's `Mods::caps`, which a press of the key turns, at
+a trusted screen too. `Mods::rune` makes a small letter a capital by it, so that Shift gives
+a capital as well (Plan 9's rule, and the Mac's), and leaves a letter with Alt or Super
+alone: the lock is no bit of the mask and no part of a shortcut. `Mods::release`, which the
+seat's return and a loss of events call, lets go of the keys and not of the lock. The
+compositor folds the held keys itself and cannot fold this one, for the press may have been
+made at a trusted screen or its event lost. So `batch.rs` puts the lock's state, as the
+event EV_LED/LED_CAPSL, before the first key of each batch and again where it changes, and
+the compositor takes it from there. A batch takes no EV_LED from a device: a keyboard may
+send its lamps back as events, and those are not the lock's word.
+
+The state goes to the keyboard as its lamp. `intake::lamp` leaves it for the input thread,
+which owns the devices, and a sweep tells each device that has lamps (`InputDev::lamp`), at
+the first sweep too: a lamp that the last Lictor lit goes out. Once Caps Lock's has been told
+Num Lock's is lit, and stays so, for the number pad always types numbers. The statusq has one
+descriptor in use, in the eventq's page. The next state waits until the device has read the
+last, and the thread then sweeps on its clock, after 4 ms and each time twice as long, up to
+about a second. A device without that queue types as before.
+Whoever has a lock of their own outside goes by the lamp: the Mac's app presses the key when
+the two differ, and knows by Num Lock's that this system says so at all ([[sub-macrunner-app]]).
 
 A failed seat is recoverable. The kernel has already cancelled the grant and
 scrubbed the key queue, so Lictor shows the failure notice for 1.5 s, waits
@@ -1466,7 +1567,8 @@ HTML's sample request. Numeric UID and eligibility level remain visible.
 glyphs in each of eight fixed faces, baked once for each scale the screen is
 drawn at: 328151 bytes at one, 1310276 at two. No TTF parsing, theme read,
 user atlas or GPU text renderer enters the trusted path. The host example
-`render-preview` uses the same rasterizer but is not an authorization channel.
+`render-preview` uses the same rasterizer. `card-1280x720` draws a fixture
+with the warning and a pending prompt. It grants no authority.
 Normal OS builds require no Python font tooling.
 
 Layout measures the actual baked glyph advances before painting. It chooses a

@@ -23,7 +23,7 @@ design:
   - "docs/ARCHITECTURE.md section 13"
   - "docs/VIRTIO-PCI-DESIGN.md"
 created: 2026-08-02
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 ## A refused create says why (2026-12-14, operator votes M84, M89, M90)
 
@@ -33,7 +33,7 @@ with an object, the convention of `srv_domain_create`. An MMIO claim answers
 -T_E_INVAL for a bad, out-of-bound or RAM range, -T_E_BUSY for an overlap
 (the kernel's reserved ranges are claims), -T_E_NOSPC for a full table and
 -T_E_NOMEM for OOM. A DMA mint answers -T_E_INVAL for a size of 0 or past its
-envelope and -T_E_NOMEM when its struct or a block's pages fail. A PCI claim
+envelope and -T_E_NOMEM when its struct or a block's pages fail, or when the memory for devices is used up ([[sub-kernel-devmem]]). A PCI claim
 answers -T_E_NODEV for no such function, -T_E_BUSY for a claimed one,
 -T_E_NOSPC for a full claim table or a used-up BAR window, -T_E_NOMEM for OOM
 or a control mapping that fails, and -T_E_IO for a function that fails its
@@ -112,6 +112,25 @@ Buffers are zeroed on allocation, for two reasons that are stated separately: so
 driver bug cannot leak a previous user's bytes through descriptor padding, and so
 a client's first view of a shared surface cannot be another surface's stale
 pixels.
+
+Where a board keeps memory for its devices, a plain buffer comes from there
+(`dma_create_uncached`, [[sub-kernel-devmem]]) and the cursors of that region are the partition. It is one
+piece, not cacheable, in no account, and `kobj_dma_retainee` gives it no pages. A surface or a GPU's
+buffer stays ordinary memory, and the calls that tell an address tell none for it on such a board: a device that is sent
+there might not reach it.
+
+**Some buffers never go back to the allocator** (`aside`, 2026-12-28). `kobj_dma_tell` marks a buffer, of whatever kind, before an address
+of it is told to a program (`SYS_DMA_MAP`, `SYS_DMA_SEGMENTS`): all of the region, and elsewhere when that program's device is one that the kernel cannot stop
+(`allowance_outlived`, [[sub-kernel-allowance]]). The last reference then sets the pages aside (`pages_set_aside`)
+and counts them under the name of the first that was told. Every way out of a program ends in `kobj_dma_free_internal`, so
+there is one place for it. Whether there is an address to tell is asked before (`kobj_dma_has_address`): a surface or a GPU's buffer has none where devices have a part of the memory to
+themselves, and none for a program without registers. `SYS_DMA_MAP` tells last, behind all that can fail, and takes its mapping back when the
+mark is refused. The mark is made at the telling because at the end there may be nobody left to ask, and because before it no device can know the place. Elsewhere than in the region
+the mark is refused past 64 MiB ([[sub-kernel-devmem]]), and the call then answers `-T_E_NOMEM`.
+
+**Registers that go stop their device** (audit round 50). The last reference to a register range resets the virtio transports in it before the claim
+ends (`kobj_mmio_free_internal`). Until then a driver that gave its registers back and lived on had an armed device that neither walk of a
+dying Proc could find.
 
 **A bus function is claimed by identity, and delegates.** The claim table here
 holds bus/device/function triples rather than addresses; the register windows the
@@ -231,7 +250,7 @@ client's BAR keeps answering. Full MEM-decode disable is deferred to the last
 unreference, once the last hostmem Burrow (hence the last client mapping) is
 gone.
 
-**Who pays (MM-1, MM-2 step (f)).** `dma_create_body` charges the caller's account for the whole order of every buddy block, outside the capacity pool, and `free_pages` refunds each. It asks for all of them at once (`account_admit` with `kobj_dma_plan_pages`), before the first is allocated and zeroed, and a limit on the account refuses the object with ENOMEM ([[sub-kernel-accounts]]). Idle program images and cached files give their pages back before a block is refused (`alloc_pages_reclaiming`, [[sub-kernel-mm-phys]]). A block that cannot be had gives back what no block carries yet. A limit can also refuse the handle, which is a claim on the buffer ([[sub-kernel-retention]]), and the caller then still has the buffer. A weave or a GPU buffer that a voucher pays for is made without a sponsor (`kobj_dma_create_funded`), and `kobj_dma_spend` puts its blocks on the payer once the handle stands ([[sub-kernel-voucher]]). `kobj_dma_plan_pages` says beforehand what an object will take; `dma_map.plan_is_what_an_object_takes` holds it to `dma_create_body`'s blocks.
+**Who pays (MM-1, MM-2 step (f)).** `dma_create_body` charges the caller's account for the whole order of every buddy block, outside the capacity pool, and `free_pages` refunds each. A GPU buffer without a voucher is in the pool all the same, asked as for a program (S29-701, `skein.gpu_buffer_asks_the_pool`), because it is made for a client. What the compositor makes for itself is a weave (S29-706). `kobj_dma_enter_pool` puts any other object there before a program maps it (SYS_WEFT_MAP), every block and once: it is charged and marked in one hold of the account tree's lock, and the reclaim runs between two tries, with no lock held (`weft.enters_the_pool_once`). A block that names no account yet is a voucher's, in the call that allocates it, and its pages are in the pool with the voucher. Both charges offer the CPU between two steps of the reclaim (`capacity_reclaim_in_turn`, [[sub-kernel-mm-phys]]). `dma_create_body` asks the account for all of them at once (`account_admit` with `kobj_dma_plan_pages`), before the first is allocated and zeroed, and a limit on the account refuses the object with ENOMEM ([[sub-kernel-accounts]]). Idle program images and cached files give their pages back before a block is refused (`alloc_pages_reclaiming`, [[sub-kernel-mm-phys]]). A block that cannot be had gives back what no block carries yet. A limit can also refuse the handle, which is a claim on the buffer ([[sub-kernel-retention]]), and the caller then still has the buffer. A weave or a GPU buffer that a voucher pays for is made without a sponsor (`kobj_dma_create_funded`), and `kobj_dma_spend` puts its blocks on the payer once the handle stands ([[sub-kernel-voucher]]). `kobj_dma_plan_pages` says beforehand what an object will take; `dma_map.plan_is_what_an_object_takes` holds it to `dma_create_body`'s blocks.
 
 **And who keeps it (MM-2).** The maker pays for the blocks; whoever can keep them alive also has a
 claim on the object, `KObj_DMA.retain` ([[sub-kernel-retention]]): each handle, the maker's own
@@ -368,6 +387,8 @@ function is one-shot at driver startup.
   consumer elsewhere disambiguates them by test order, so adding a class as
   another boolean, or a buffer that is legitimately two classes, silently
   re-kinds it there.
+- `uncached` is a plain buffer's alone; `aside` may be any kind's. A piece of the region that reached
+  `dma_free_blocks` would put pages into the buddy that it never had.
 - The capability walk must stay bounded and must keep validating regions against
   the decoded size — it is the only device-controlled structure in the area.
 - The buffer allocator's rounding is computed by a **local copy** of the page-order
@@ -457,14 +478,28 @@ Electrical quiescence and shared-INTx endpoints are implemented and pass boot
 and Instrument regressions. MSI-X delivery and the full interrupt verification
 matrix remain unfinished. Layout, alias and function-retention tests pass.
 
-Kernel MMIO reservation includes GICv2m and ITS frames, even when unreferenced
-by PCI or disabled. They are held twice, since neither reader is enough by itself: as the reader of MSI
-controllers finds them (`dtb_msi_controller_n`, which follows every `ranges` but passes over a node that lacks a
-property), and since 2026-12-28 by their kind (`arm,gic-v3-its`, `arm,gic-v2m-frame`), which follows no `ranges`. A driver
-that had one could send any interrupt. Overlapping kernel regions are merged as
+Since 2026-12-28 the reservation has all registers of every node of a kind that the kernel drives,
+those that are off as well (`reserve_compat`): before, a driver could claim a GICv2's two virtual
+interfaces, since the kernel does not use them. `mmio_handle.kernel_holds_every_frame` asks each
+frame's first page and last. A tuple that the tree does not place is held by nobody, and a line of
+the boot says so ("not held, for the device tree does not place them"): a node on a bus without
+`ranges` is such a one, and no error. The interrupt controller in use never comes that far, since
+[[sub-kernel-gic]] refuses it. The kernel's own mappings of such registers go through
+`kobj_mmio_map_kernel`, which refuses what the CPU cannot reach and what shares a page with memory.
+All of them do: the transports, the root complex, the MSI controllers, and a PCI function's common
+registers and MSI-X table, neither of which need begin a page. Those two are mapped at the
+function's first claim, on whatever CPU that runs, so the window has a lock ([[sub-kernel-mmu]]).
+Kernel MMIO reservation includes DTB-translated GICv2m and ITS frames, even
+when unreferenced by PCI or disabled, or when their node lacks what an MSI controller's has to say:
+they are held by their kind, as all others are. Overlapping kernel regions are merged as
 a union; overlap alone is not full coverage. Overflow and non-kernel collisions
 fail closed. The guest regression covers extending tails, transitive unions and
 rejection without losing prior protection.
+
+**What a Raspberry Pi adds to them (2026-12-28).** The AUX UART and the block that has its switch
+([[sub-kernel-uart]]), the random number generator, and the power block, whose holder could end the machine
+without `CAP_POWER` ([[sub-kernel-power]]), and the block beside the CPUs (`brcm,bcm2836-l1-intc`),
+which divides the counter that they all tell the time by.
 
 ## Quiescent PCI claims and config serialization (2026-09-17)
 
@@ -482,9 +517,6 @@ exclusive KObj_MMIO claims at that placement. An unexpected geometry change
 fails; live PCI mappings/endpoints still retain the old function claim and
 prevent reassignment. This bounds aperture consumption across driver restarts
 and supplies stable addresses for kernel-owned MSI routing/reset mappings.
-They are made by `kobj_mmio_map_kernel` (2026-12-28), which takes registers inside a page and refuses a page of
-memory; before, a function whose block did not begin a page stopped the machine at the first claim
-(`pci.control_blocks_inside_a_page`).
 
 
 Kernel common-register and MSI-X table mappings are cached in the function's

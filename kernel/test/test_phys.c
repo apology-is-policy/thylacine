@@ -128,8 +128,8 @@ static void free_on_a_peer(struct Thread *t, struct page *p) {
     g_stock_page = p;
     ready_on(cpu, t);
     (void)gic_send_ipi(cpu, IPI_RESCHED);
-    const u64 from = timer_now_ns();
-    while (!__atomic_load_n(&g_stock_freed, __ATOMIC_ACQUIRE) && timer_now_ns() - from < 5000000000ull) {}
+    struct test_limit from = test_limit(TEST_YIELD_BUDGET_NS);
+    while (!__atomic_load_n(&g_stock_freed, __ATOMIC_ACQUIRE) && test_limit_left(&from)) {}
 }
 
 // With `peer`, a thread not yet started, the last page is given back on another CPU.
@@ -277,7 +277,7 @@ void test_phys_big_blocks_are_never_parked(void) {
 #define DMO_OWNERS 3
 #define DMO_HOLD   24       // past MAGAZINE_SIZE: refill and drain-on-full both run
 #define DMO_ITERS  4000u    // an owner's floor
-#define DMO_HELD_NS 5000000000ull   // an owner never released ends this long after its first run, and the counts fail the test
+#define DMO_HELD_NS TEST_YIELD_BUDGET_NS   // an owner never released ends this long after its first run, and the counts fail the test
 #define DMO_BESIDE 64u
 #define DMO_IDLE   0xffffffffu
 

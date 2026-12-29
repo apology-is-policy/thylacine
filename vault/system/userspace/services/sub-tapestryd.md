@@ -3,7 +3,7 @@ id: sub-tapestryd
 type: sub
 title: "tapestryd — the compositor: the weave lifecycle, the present engine, and the retire ordering"
 parent: moc-userspace
-code: [usr/ports/mesa/test/memory-spent.c, usr/ports/mesa/test/ring-index.c, usr/tapestryd/src/epoch.rs, usr/tapestryd/src/pointer.rs, usr/tapestryd/src/display_stall.rs, usr/tapestryd/src/owed.rs, tools/interactive/ls-halcyon-login-close.exp, tools/interactive/ls-gfx-console-close.exp, tools/interactive/ls-halcyon-scale-fitted.exp, tools/interactive/ls-display-follow-declared.exp, tools/interactive/ls-display-follow.exp, tools/interactive/rfb_resize.py, usr/tapestryd/src/storage.rs, usr/kaua-term-probe/src/storage.rs, usr/kaua-term-probe/src/fund.rs, usr/warp-prove/src/fund.rs, tools/warp/warp-fund.exp, tools/host-tests/warp-client.c, tools/test-warp-client.py, tools/interactive/tapestry-storage.exp, usr/kaua-term-probe/src/seat_control.rs, usr/kaua-term-probe/src/admission.rs, tools/interactive/interaction-seat.exp, usr/tapestryd/src/seat_coordinator.rs, usr/tapestryd/src/interaction.rs, usr/tapestryd/src/server.rs, usr/tapestryd/src/gpu.rs, usr/tapestryd/src/pane.rs, usr/tapestryd/src/va.rs, usr/tapestryd/src/input.rs, usr/tapestryd/src/main.rs, usr/tapestryd/src/chords.rs, usr/tapestryd/src/keymap.rs, usr/tapestryd/Cargo.toml, usr/tapestryd/src/motion.rs, usr/tapestryd/src/bound.rs, usr/tapestryd/src/lib.rs, usr/tapestryd/src/frame_clock.rs, usr/tapestryd/src/warp_ids.rs]
+code: [usr/ports/mesa/test/memory-spent.c, usr/ports/mesa/test/ring-index.c, usr/tapestryd/src/epoch.rs, usr/tapestryd/src/pointer.rs, usr/tapestryd/src/display_stall.rs, usr/tapestryd/src/owed.rs, tools/interactive/ls-halcyon-login-close.exp, tools/interactive/ls-gfx-console-close.exp, tools/interactive/ls-halcyon-scale-fitted.exp, tools/interactive/ls-display-follow-declared.exp, tools/interactive/ls-display-follow.exp, tools/interactive/rfb_resize.py, usr/tapestryd/src/storage.rs, usr/kaua-term-probe/src/storage.rs, usr/kaua-term-probe/src/fund.rs, usr/warp-prove/src/fund.rs, usr/warp-prove/src/main.rs, tools/warp/warp-fund.exp, tools/host-tests/warp-client.c, tools/test-warp-client.py, tools/interactive/tapestry-storage.exp, usr/kaua-term-probe/src/seat_control.rs, usr/kaua-term-probe/src/admission.rs, tools/interactive/interaction-seat.exp, usr/tapestryd/src/seat_coordinator.rs, usr/tapestryd/src/interaction.rs, usr/tapestryd/src/server.rs, usr/tapestryd/src/gpu.rs, usr/tapestryd/src/pane.rs, usr/tapestryd/src/va.rs, usr/tapestryd/src/input.rs, usr/tapestryd/src/main.rs, usr/tapestryd/src/chords.rs, usr/tapestryd/src/keymap.rs, usr/tapestryd/Cargo.toml, usr/tapestryd/src/motion.rs, usr/tapestryd/src/bound.rs, usr/tapestryd/src/lib.rs, usr/tapestryd/src/frame_clock.rs, usr/tapestryd/src/warp_ids.rs]
 audit: hard
 guarded-by: [inv-i40, inv-i5, inv-i34, inv-i1, inv-i45, inv-i9]
 validated-by: [spec-tapestry-storage, spec-tapestry-present, prose, gate-smp]
@@ -12,13 +12,13 @@ hazards: [haz-driver-panic-dos]
 abis: []
 design: ["docs/TAPESTRY.md", "docs/AURORA-CONFIG.md"]
 created: 2026-08-02
-updated: 2026-12-26
+updated: 2026-12-29
 ---
 ## The serve loop asks Lictor only on news (November 18, operator vote 147)
 
 Lictor tells the compositor when one of its answers changed (`/srv/lictor/news`,
 sub-lictor "News"), and the serve loop asks only then. A `lictor::proxy::news::Watch`
-for SEAT, INPUT and GPU is one more descriptor in the poll, after the
+for SEAT, INPUT, GPU and CARD is one more descriptor in the poll, after the
 interaction watches (`interaction_ready` finds its own by descriptor; the static
 bound counts it). Each pass ORs `take()` into `pending`: SeatState only on SEAT;
 the three input drains only on INPUT (an empty drain did nothing anyway); on GPU,
@@ -181,13 +181,15 @@ has already for a redraw request and acknowledges nothing. One offer for each si
 
 Witnesses: the host tests `a_resume_at_another_size_is_offered_again_after_the_new_one` and
 `hiding_ends_the_wait_for_a_size`, `a_pane_that_comes_back_to_the_size_the_client_has_is_offered_again`, nine planted faults, each red; in the guest `tapestry-storage`, whose storage probe and
-`sdl-probe` read their own account beside each step. A resume whose voucher is too small is `E_NOMEM`, ends its
+`sdl-probe` read their own account beside each step. The storage probe starts its checks in a program with a budget of
+32768 pages (`storage::start`), so that the maps that they need refused are (S29-718). A resume whose voucher is too small is `E_NOMEM`, ends its
 offer as any resume that got no pixels, and the next reveal has another (`fund::short_resume`).
 
 **A GPU buffer's guest memory** (`wbo_create`) and a guest ring's (`wring_mint`) take the word too, at the end of
 their lines (GPU-DESIGN 4.1), and `Funding::gpu_buffer` allocates for both. One voucher may pay for many
 buffers, so a refusal for the voucher is told apart: `E_NOMEM` when it has less left than the buffer
-takes, and `E_IO` for whatever else the kernel refuses a buffer, as before (`E_NOMEM` for a ring). The
+takes, and `E_IO` for whatever else the kernel refuses such a buffer (`E_NOMEM` for a ring). Without a voucher
+the kernel asks the machine's pool, and no room there is `E_NOMEM` (S29-701, S29-721). The
 device having no room for the resource is `E_NOMEM` as well, as it was (`mint_errno`). A refusal for the voucher is counted and named once per context as the others are
 (`WDIAG_VOUCHER`), and uses up the buffer's record. A create that the device refuses after the allocation
 has spent the voucher; the pages go back to the client's account and not to the voucher. A `host3d` ring
@@ -946,7 +948,8 @@ open `bo/new` and write a geometry → `Tweft` the BO's `map` fid and
 completions. A `create3d` names the client's process to Lictor as the payer of the
 host memory (`lictor::texture::payer`). Past that program's share it is refused as
 `E_NOMEM` with nothing made (vote M117; [[sub-lictor]]), and the global `ctl` shows the
-share, the whole and the peaks (`tex-share` to `tex-peak-all`). A `ctx/new`, a
+share, the whole and the peaks (`tex-share` to `tex-peak-all`). The context's venus half names
+the same payer (`WarpCtx::payer`), for the program's share of the device's host-visible window. A `ctx/new`, a
 `create3d`, a ring, device memory or a presentable that a stall kept from the device is
 `E_AGAIN` (`Comp::mint_errno`): nothing is installed, no refusal is counted, and the
 client asks again by the clock, from `bo/new` for a `create3d`, whose record is used up
@@ -955,7 +958,10 @@ either way. Device memory or a presentable that names a memory object (`mem_id` 
 create uses up the one export the host gives that object, so its client allocates the memory
 anew. Mesa then frees the spent object behind a round trip on the virtqueue, since the late
 create still names it (`usr/ports/mesa/test/memory-spent.py`). `lictor::gpu_api::unmade` decides all of these and is tested on the host; the broker's
-`Later`, for a request it held back for the client's own work, is `E_AGAIN` in each. A
+`Later`, for a request it held back for the client's own work, is `E_AGAIN` in each. So is no
+room in the window while another context of the same program waits for its last job
+(`Comp::window_errno`, `warp_ids::window_comes_back`, which the host tests; S29-708): the broker hears of
+that context's places when the job is done. A
 context whose last `create3d` was told `Later` asks for the room first (`WarpCtx::asks_room`,
 `TextureRoom`), before the backing is made: it asks many times, and a
 backing is a DMA buffer that would be made and thrown away each time. While the engine stands stalled no backing is made for a `create3d` or a ring in guest
@@ -1306,12 +1312,12 @@ libthyla-rs — V-2 built the syscall but left the wrapper to V-3.
 V-3b-1b's guest-map was a one-shot probe. V-3b-1c-1 makes it a reusable ENGINE —
 the substrate the client-claimable Model B ring (V-3b-1c-2) and the venus-stream
 forward (V-3b-2) build on. The window's offsets come from a persistent
-`Gpu.hostmem: Option<Extents>` (sized once from `shm_region(1)`; lictor's
-`extents.rs`), **first fit over a sorted list of free extents**: `drop_host3d_ring`
+`Gpu.hostmem: Option<Window>` (sized once from `shm_region(1)`; lictor's
+`window.rs`), **first fit over the gaps in a sorted list of places**: `drop_host3d_ring`
 gives a retired ring's offset back, and a freed extent joins its neighbours, so a
 persistent daemon that mints and retires rings and device memory of every size ends
-with one free extent again. The list's room for a free is taken at the mint, so a
-free never needs memory; an extent that is free already is refused.
+with one free extent again. A free takes a place off the list, so it never needs memory;
+one that is not there, with that size, is refused.
 
 The engine is Lictor's since the device moved there ([[sub-lictor]]); what follows
 describes it at its source. The compositor holds a `HostObject`, a resource id and a
@@ -1415,7 +1421,11 @@ honest within that delay, however busy the ctx is kept; the readback leg's
 TAKEN, BUSY, APART and LIFT arms witness it. The test-mode
 `warp-defer-frees on|off` has the broker pass over the owed frees and retires that
 the device ctx the caller's streams go to can reach (the broker bounds the arms),
-which the BUSY, APART and LIFT arms and `ring-xproc`'s second owed retire use. The test-mode bo ctl verb `stall-repay` aims one stall shot at
+which the BUSY, APART and LIFT arms and `ring-xproc`'s second owed retire use. The test-mode
+`warp-keep on|off` has the caller's own context stay on its way out once it is told to go, with no work of its under way,
+until `off` or the connection's end (`Comp::wctx_kept`; one in the whole system, and `on` needs a live context): `warp-hold`
+cannot, because a retire ends the hold first. `ring-xproc` asks beside such a context for more than its program's share of
+the window (S29-717). The test-mode bo ctl verb `stall-repay` aims one stall shot at
 the broker's next repeat of that BO's free, should it be owed (the broker bounds
 the shots, twelve a boot, each gone in two seconds), which the YIELD, APART and
 LIFT arms use. The test-mode `warp-stall-create`, `warp-stall-destroy`,
@@ -1815,7 +1825,13 @@ the unmap, and the resource unref each unwind what preceded them.
 queued per surface, its tick refreshed in place (a back-of-queue-only
 check let interleaved KEY/FRAME streams accumulate, the G-3 F3 fix).
 Relative pointer motion coalesces by **summation**, not replacement,
-because replacing deltas loses motion. `CONFIGURE` coalesces wholesale —
+because replacing deltas loses motion. Steps of the wheel sum too, while the
+modifiers are the same (`pointer::add_steps`), into the last unread ones that
+only droppable events follow -- a hand turns the wheel and shifts the mouse at
+once, and steps between moves would each stay an event of their own -- on
+every surface: a touchpad sends 60 to 120 a second, and as events of their own
+128 of them over a client that was not reading wedged its surface; for a tile of
+halcyond that ends the session. `CONFIGURE` coalesces wholesale —
 only the latest serial matters. On overflow with a non-droppable event
 pending, one coalescible entry is evicted; if there is nothing
 coalescible the client is dead or stalled and the surface **wedges**
@@ -2804,7 +2820,9 @@ E_PERM; clamp; replace; forces Composed; redraw CONFIGURE) and `menu dismiss`.
 
 **THE GRAB.** `key_event` (Esc press = compositor dismiss + swallow the
 release/repeats), `ptr_route` (MOVE/SCROLL menu-relative), `ptr_btn` (press
-outside = click-away: dismiss, press AND release swallowed; the no-menu arm =
+outside = click-away: dismiss, press AND release swallowed; a press inside a card
+that has no frame yet, or whose place on the display a stall still owes
+(`Owed::owes_at`), is swallowed as well, for nobody can aim at it; the no-menu arm =
 click-to-focus on a focusable unfocused hosted leaf, press passed through),
 `chord_key` (dismiss before `chord_action`). The swallow bookkeeping is the
 audit-close restructure: `Comp.menu_swallow_btn` is GONE, replaced by
@@ -2872,6 +2890,26 @@ bar N retired; the display returns`). The global `statusbar` file
 (`P_STATUSBAR` = 6; walk/readdir/read) reports "x y w h", zeros with no bar.
 The halcyond-side chrome (`status.rs`/`statusset.rs`, OSC 7 + the cmd mark)
 and libutopia's `cwd_report`/`mark_cmd` are not vault-owned here.
+
+## The strip that says both disks are gone (2026-12-29, votes 49 and 50)
+
+`docs/BOARD-CARD-LOSS.md` has the design. `Comp::disks_gone` starts false and `disks_are_gone` turns it, once and for good; it forces a structural pass, for with a rail alone no pane would move and nothing would be
+painted. `pane::workspace` divides the display: the strip's rows come off the pane tree's area alone, directly under the top rail (Instrument) or at row 0 (Legacy), and `workspace_area` is the one place that asks
+it. So the tree, a zoomed leaf and `surface_at` all leave the strip room, and nothing the pointer hits is under it. `recompute_legacy` used to carve at the origin whatever its area said, and takes the whole
+rectangle now, as the Instrument carve does. With the disks there both answers are what they were.
+
+`paint_strips` paints it last, from `card_notice::strip` ([[sub-cardfs]]): a picture for each scale, so the compositor still has no font and no text. It is among the rects that a focus-only repaint pushes. The display is
+composed for it even with nothing else to show, except where it never showed anything of ours (`Scanout::Boot`); its rows keep a leaf off Direct by themselves. It is no surface: no owner, no bind, no event.
+
+What a display shows, nothing, one surface alone or everything composed, is `pane::show`, from how many surfaces and leaves there are, whether a menu, a bar or a rail is up, the strip, and whether the one surface covers the
+display; `reconcile` only asks it. Its host test goes over every case, and seven planted faults were each seen (2026-12-29, by hand). To compose for the first time takes a screen, 3.9 MiB at 1280 by 800, and there may be no
+memory for it. Then the display stays as it is, `screen_owed` keeps the time, and `frame_tick` makes a whole pass again after a second (`SCREEN_AGAIN_MS`), for a menu or a bar as for the strip. Until round 60 nothing came back to it before the next change of the layout. In a guest (2026-12-29, 8091b71da): with a compositor that finds no memory three times the strip comes behind the third refusal, with one that does not ask again it never does, and `ls-gfx-console-card-lost` is red for that.
+
+Two host tests hold the division and the moved carve, over both profiles, tabs, stacks and zooms, with the pointer asked over every row of the strip; seven planted faults were each seen (2026-12-29, by hand).
+
+`disks_are_gone` is called from the serve loop, behind the reading of the seat and only in the normal phase, when `Watch::card_lost` says so ([[sub-lictor]], `news::CARD`). The fact is the watch's and not the
+pending bit's, for it is told once. The compositor says one line of it, when the display is composed and behind the repaint, since a console may hold its writer. Three scenarios read the pixels, `ls-gfx-card-lost`, `ls-graphical-sak-card-lost` and `ls-gfx-console-card-lost`,
+with a loss that a test build of Lictor makes up. All three passed on the Mac on 29 December 2026 (b26863f80): no pixel of the session's or the console's strips off, one and two of the trusted screen's by one level of a colour.
 
 ## The #56 patchwork latch re-keyed on slot rotation (2026-09-05, the fullscreen-zoom fix)
 
@@ -3634,7 +3672,7 @@ owns, and it is a deliberate deviation from the source's spread rather than an
 oversight.
 
 **The DECISION lives in `pane.rs`, not here.** `server.rs` is not in this
-crate's lib (the lib is `chords` / `keymap` / `pane` / `skein`), so a rule
+crate's lib (the lib is `chords` / `keymap` / `pane`), so a rule
 decided in `paint_track` would have no host witness at all -- the same trap
 that left `chords.rs`'s four tests dormant for the crate's life. So
 `pane::track_glow` is a pure verdict over scalars, in the shape
@@ -3716,7 +3754,7 @@ vsync, which is a frame model tapestryd deliberately does not have.
 
 **`bars_around` moved here from `server.rs`** and gained its first host
 witnesses in the process: it had lived as an associated fn in the bin for its
-whole life, where tapestryd's lib -- `chords`/`keymap`/`pane`/`skein` -- could
+whole life, where tapestryd's lib -- `chords`/`keymap`/`pane` -- could
 not reach it. `menu_push_allowed` is built on it rather than beside it, and
 its two existing callers (the floor under a cropped client, the heal under a
 dismissed menu) now have witnesses they never had.
@@ -4083,10 +4121,11 @@ had never taken effect for the same reason.
 **The compositor side.**
 - `detach_or_say` checks every detach and says a refusal ("its pages stay
   mapped"). A silent `t_burrow_detach` is what hid this.
-- `map_dma` distinguishes `MapFail::Unmapped` (nothing at the address) from
-  `MapFail::Stranded` (a detach the kernel refused).
-- `map_in_window` takes an address from `Comp.va` and gives it back only when
-  nothing was left mapped there.
+- `map_in_window` takes an address from `Comp.va` and gives it back when the map
+  is refused. It does not ask where the object lies (2026-12-28): lictor imports
+  it and is told for itself, and on a board whose devices reach only a part of
+  the memory nobody is told where a surface lies. So the segment list, its
+  slices per slot and the detach behind a list that failed are gone from here.
 - `window_unmap(win, va, size, what)` frees the range only after a successful
   detach. A refused range stays out of circulation, since handing it out again
   would steer the next map into a refusal.
@@ -4416,7 +4455,9 @@ path (OPEN-BUGS 2026-10-29T10:39Z).
 Bring-up gets the same reading through `stall_retried`. Each of these steps
 runs once and used to fail for the boot:
 - the compositor context's create (`ensure_comp_ctx`);
-- the comp-attach witness pair and the comp-health pair;
+- the comp-attach witness pair and the comp-health pair, whose pages, like those of the
+  convention probe, are weaves (`Comp::probe_pages`, S29-706): as GPU buffers a full pool
+  refused them, and the compositor drew by CPU for the rest of its life;
 - the blit-convention probe build, its seed transfer and each convention
   attempt (`conv_attempt`). Each attempt runs on a throwaway context, and an id
   is spent only by a create that made a context or that a stall may have made
@@ -4577,6 +4618,15 @@ drain is read at a phase that is not 0, and the rule's `Episode` arm and
 so the scenario's positions never come with the reading of the return, and a
 pass that handed a drain's events on before reading its seat would pass it
 too (round R3 F5; the scenario's header says so).
+
+Caps Lock is Lictor's to keep and the compositor's to be told (2026-12-29): its key may be
+pressed at a trusted screen, whose keys no drain brings. A batch says the lock's state as an
+event, `EV_LED`/`LED_CAPSL`, before its first key and where it changes (sub-lictor), and the
+pass takes it into `Mods::caps` in the stream's order; the key itself is handed on like any
+other and turns nothing here. `Mods::rune` makes the letter of it, for a press and a repeat.
+The seat's return and a `SYN_DROPPED` let go of the keys (`Mods::release`) and leave the lock,
+which the next batch says again. The leg in `ls-gfx.exp` types letters, a sign, Shift with a
+letter and the number pad around two presses of the key.
 
 A drain the broker does not answer is said once (`tapestryd: the broker did
 not answer the keyboard's drain; its input is not read`); the compositor

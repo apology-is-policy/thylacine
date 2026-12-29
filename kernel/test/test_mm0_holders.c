@@ -13,8 +13,9 @@
 //     after the sharer walks away, a client's mapping keeps the backing charged to
 //     the pool and to nobody's page_count.
 //   mm0.today_dma_bypasses_the_pool
-//     all three DMA kinds take raw pages; anonymous backing one variable away does
-//     not, so a pool that stopped moving cannot pass this.
+//     driver memory and a window's buffers take raw pages. Anonymous backing does
+//     not, and neither does a GPU buffer, which is a client's, so a pool that
+//     stopped moving cannot pass this.
 
 #include "test.h"
 
@@ -126,6 +127,7 @@ void test_mm0_today_orphan_pin_charges_no_proc(void) {
     // The charge record is keyed by pid and proc_alloc stamps 0.
     sharer->pid = 90021;
     client->pid = 90022;
+    TEST_ASSERT(test_tables_first(sharer), "page tables for what follows");
     u32 base = pages_of(sharer->as);
     u32 cbase = pages_of(client->as);
     u32 pool0 = capacity_pool_charged();
@@ -167,18 +169,25 @@ void test_mm0_today_dma_bypasses_the_pool(void) {
     burrow_unref(anon);
     TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "the control returns");
 
-    struct KObj_DMA *k[3] = {
+    struct KObj_DMA *k[2] = {
         kobj_dma_create(OBJECT_PAGES * P, NULL),
         kobj_dma_create_weave(OBJECT_PAGES * P, NULL),
-        kobj_dma_create_gpu_bo(OBJECT_PAGES * P, NULL),
     };
-    for (u32 i = 0; i < 3; i++) {
+    for (u32 i = 0; i < 2; i++) {
         TEST_ASSERT(k[i] != NULL, "a DMA object");
         TEST_ASSERT(k[i]->blk[0].pages != NULL, "with backing");
         TEST_EXPECT_EQ(k[i]->blk[0].pages->flags & PG_USER, 0u, "its head page is not a user page");
     }
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "and the pool did not see any of them");
-    for (u32 i = 0; i < 3; i++)
+    TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "and the pool did not see either of them");
+    for (u32 i = 0; i < 2; i++)
         kobj_dma_unref(k[i]);
     TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "nor their end");
+
+    // The one kind that does not: a GPU buffer is a client's, whoever makes it.
+    struct KObj_DMA *bo = kobj_dma_create_gpu_bo(OBJECT_PAGES * P, NULL);
+    TEST_ASSERT(bo != NULL && bo->blk[0].pages != NULL, "a GPU buffer with backing");
+    TEST_EXPECT_EQ(bo->blk[0].pages->flags & PG_USER, PG_USER, "its head page is a user page");
+    TEST_EXPECT_EQ(capacity_pool_charged(), pool0 + OBJECT_PAGES, "the pool holds a GPU buffer");
+    kobj_dma_unref(bo);
+    TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "and has it back at its end");
 }

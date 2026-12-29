@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-26
+updated: 2026-12-29
 ---
 ## The closer's queue and the reclaim (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
@@ -39,7 +39,12 @@ An op that may need room asks before it is sent. When the server answers ENOSPC,
 `p9_attached_closes_wait(a, n)` sleeps until entry n is done with, and the op is sent once more
 (FID-LIFECYCLE-DESIGN section 9; the callers are dev9p's). The waiters sleep on
 `closes_waiters`, each on a Rendez of its own. A waiter files its hook and then reads the count;
-`closer_serve` moves the count and then walks the list, holding the entry's reference (I-9).
+`closer_serve` moves the count and then walks the list, holding the entry's reference (I-9;
+`p9_closer.dying_close_delivers_tclunk` listens there, since a waiter that is not told goes on at the
+end of its nap).
+A job lets go (`release`) before its entry is counted: its reference can be the open's last, and then
+the file's Tclunk goes out there, ahead of the op that waits for the room it gives back
+(`p9_closer.an_old_runs_job_clunks_before_it_is_done`).
 A death ends the wait with `-T_E_IO`, a caught note with `-T_E_INTR`.
 
 The entry may stand behind closers that all wait on servers which never answer, their last
@@ -510,6 +515,18 @@ the kick arrived before the retiree's switch.
   allocation and the Proc table lock under `c->lock`): with every closer busy
   and the last spawn failed, its entry waits for the next hand-off or for a
   closer to finish.
+- The share sink (`attached_share_sink`, installed beside it) has the same rules, and allocates
+  nothing: `struct p9_late_shares` is made with the session, a list of as many identifiers as the
+  registry has entries, each once (a server may have one share for many askers, as netd has for a
+  flow: S29-697), and one closer entry (`own`) that is queued while the list has any and is
+  never freed by a closer. That entry may be queued again as soon as its run is over, so `closer_serve`
+  reads its `own` and `job`, which nobody writes after it is made, before the job lets go, and nothing
+  of it behind that. The closer gives them back (`late_shares_run`,
+  `weft_share_give_back`, [[sub-kernel-weft]]), for the claim takes the process table's lock and the
+  last hold on a block frees it. With the list full the share stays the server's. The end of the
+  machine does not wait for these: they are not in `jobs_left`. (An entry and a job for each
+  answer let a server that repeats itself, its closer held up, take the kernel's memory: S29-688,
+  audit round 23, before it landed.)
 - If a spare cannot be spawned in three attempts (memory is short), the
   queued sessions wait for a closer to finish or for the next hand-off's
   spawn; nothing is lost. Test knobs: `p9_closer_fail_spawns_for_test(n)` and
@@ -711,6 +728,12 @@ then withdrew the attacher's cape flag, leaving the conn's mark the only
 input.)
 
 ## Tests
+
+The write-behind tests' session (`wbc_open`) has a receive that can be left asleep (`wbc_mute`): the loopback's
+own answers an empty ring with an end of file, so without that no test had an elected reader that sleeps, as every
+flusher on a quiet session is one (`p9_closer.a_stop_waits_for_the_flush`, its third round). `DEV9P_WINDOW_GIVEN`
+stands behind each run that the ager's sweep has queued: `p9_closer.the_sweep_keeps_no_open` ends the job and the
+program's open there, and finds the Tclunk sent before the sweep goes on.
 
 `kernel/test/test_9p_closer.c` (`p9_closer.*`, 2026-09-29, each seen red by a
 sabotage). The unlock legs (2026-11-06; for the wait for room, 2026-12-25):

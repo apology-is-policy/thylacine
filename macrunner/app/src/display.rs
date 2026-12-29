@@ -8,11 +8,12 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 use zbus::Fd;
 
+use crate::caps::Caps;
 use crate::saved::Free;
 use crate::surfaces::{Found, Frame, Surfaces};
 
@@ -256,6 +257,7 @@ pub struct Display {
     pub input: mpsc::Sender<Input>,
     synced: mpsc::Receiver<()>,
     last_words: mpsc::Receiver<Option<String>>,
+    pub caps: Caps,
     _ends: Ends,
 }
 // This side of the connections to QEMU. Closed as they go out of use, whatever QEMU does with its
@@ -823,7 +825,8 @@ fn member<'a>(line: &'a str, name: &str) -> Option<&'a str> {
 // the order they came. Of its own accord it says what happens to the machine, as often as the
 // guest makes it happen, and what is not read it keeps without a bound. So a thread reads all of
 // it from the first line to the end: the answers are for whoever asked, and of the rest it keeps
-// why the machine is ending, and says when it is paused and when it runs again.
+// why the machine is ending and how often it was reset, and says when it is paused and when it
+// runs again.
 #[derive(Debug)]
 struct Monitor {
     w: UnixStream,
@@ -833,6 +836,8 @@ struct Monitor {
     ending: Arc<(Mutex<Ending>, Condvar)>,
     // The reader has it, and nothing is answered once that has ended.
     paused: Weak<Mutex<Paused>>,
+    // How often QEMU said that the machine was reset, by its guest or from outside.
+    resets: Arc<AtomicU32>,
 }
 impl Drop for Monitor {
     fn drop(&mut self) {
@@ -857,6 +862,7 @@ fn listen(
     ending: &(Mutex<Ending>, Condvar),
     paused: Arc<Mutex<Paused>>,
     runs: mpsc::Sender<Input>,
+    resets: &AtomicU32,
 ) {
     let mut r = BufReader::new(r);
     let mut line = String::new();
@@ -869,6 +875,9 @@ fn listen(
             match member(&line, "event") {
                 Some("SHUTDOWN") => {
                     ending.0.lock().unwrap().why = member(&line, "reason").map(String::from)
+                }
+                Some("RESET") => {
+                    resets.fetch_add(1, Ordering::Relaxed);
                 }
                 Some("BLOCK_IO_ERROR") if member(&line, "action") == Some("stop") => {
                     trouble = Some(member(&line, "reason").unwrap_or("no reason given").into())
@@ -899,14 +908,17 @@ impl Monitor {
         let kept = ending.clone();
         let told = Arc::new(Mutex::new(paused));
         let paused = Arc::downgrade(&told);
+        let resets: Arc<AtomicU32> = Arc::default();
+        let counted = resets.clone();
         std::thread::Builder::new()
             .name("monitor".into())
-            .spawn(move || listen(r, tx, &kept, told, runs))?;
+            .spawn(move || listen(r, tx, &kept, told, runs, &counted))?;
         Ok(Monitor {
             w,
             answers,
             ending,
             paused,
+            resets,
         })
     }
 
@@ -1568,13 +1580,25 @@ fn attach_qmp(
     Ok((ours, Hands::new(monitor, to_screen, bound)))
 }
 
+// QEMU's keyboard, whose lamps it keeps up to date. A QEMU without one is as good for everything else.
+async fn keyboard(conn: &zbus::Connection) -> zbus::Result<zbus::Proxy<'static>> {
+    zbus::proxy::Builder::new(conn)
+        .destination("org.qemu")
+        .path(CONSOLE)
+        .interface("org.qemu.Display1.Keyboard")
+        .cache_properties(zbus::proxy::CacheProperties::Yes)
+        .build()
+        .await
+}
+
 // QEMU calls back on a connection of its own, which it is given `theirs` of.
+type Served = (zbus::Connection, zbus::Connection, Option<zbus::Proxy<'static>>);
 async fn serve(
     sock: UnixStream,
     (ours, theirs): (UnixStream, UnixStream),
     state: Arc<State>,
     surfaces: Option<SurfaceListener>,
-) -> zbus::Result<(zbus::Connection, zbus::Connection)> {
+) -> zbus::Result<Served> {
     let conn = zbus::connection::Builder::unix_stream(sock)
         .p2p()
         .build()
@@ -1596,7 +1620,12 @@ async fn serve(
     if let Some(surfaces) = surfaces {
         listener = listener.serve_at(LISTENER, surfaces);
     }
-    Ok((conn, listener.build().await?))
+    let listener = listener.build().await?;
+    let keyboard = keyboard(&conn).await;
+    if let Err(why) = &keyboard {
+        eprintln!("input: QEMU does not say whether Caps Lock is on ({why})");
+    }
+    Ok((conn, listener, keyboard.ok()))
 }
 
 // Gives surfaces back to QEMU for as long as it is there to take them.
@@ -1782,15 +1811,15 @@ fn connect_by(qemu: Qemu, deadline: Instant) -> Result<Display, Box<dyn std::err
         surfaces,
         back,
     });
-    let (tx, rx) = mpsc::channel::<Result<(zbus::Connection, zbus::Connection), String>>();
+    let (tx, rx) = mpsc::channel::<Result<Served, String>>();
     std::thread::Builder::new()
         .name("display".into())
         .spawn(move || {
             zbus::block_on(async move {
                 match serve(sock, listener, state, surfaces).await {
                     // It is served until either side closes it.
-                    Ok((conn, lconn)) => {
-                        tx.send(Ok((conn, lconn.clone()))).ok();
+                    Ok((conn, lconn, keyboard)) => {
+                        tx.send(Ok((conn, lconn.clone(), keyboard))).ok();
                         lconn.closed().await;
                         // This one cannot be given back any more, which ends the thread that
                         // would. It has the connection, and that has the last frame.
@@ -1802,7 +1831,7 @@ fn connect_by(qemu: Qemu, deadline: Instant) -> Result<Display, Box<dyn std::err
                 }
             })
         })?;
-    let (conn, lconn) = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+    let (conn, lconn, keyboard) = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(r) => r?,
         Err(_) => return Err("QEMU did not answer on its display connection".into()),
     };
@@ -1812,6 +1841,7 @@ fn connect_by(qemu: Qemu, deadline: Instant) -> Result<Display, Box<dyn std::err
         .spawn(move || give_back(lconn, given_back))?;
     let (stx, synced) = mpsc::channel::<()>();
     let (ltx, last_words) = mpsc::channel();
+    let caps = Caps::new(keyboard, hands.monitor.resets.clone());
     std::thread::Builder::new()
         .name("input".into())
         .spawn(move || {
@@ -1826,6 +1856,7 @@ fn connect_by(qemu: Qemu, deadline: Instant) -> Result<Display, Box<dyn std::err
         input: itx,
         synced,
         last_words,
+        caps,
         _ends: ends,
     })
 }
@@ -1843,6 +1874,7 @@ impl Display {
             input,
             synced,
             last_words: mpsc::channel().1,
+            caps: Caps::default(),
             _ends: Ends(Vec::new()),
         };
         (display, sent)
@@ -2203,6 +2235,7 @@ mod tests {
             input,
             synced,
             last_words: mpsc::channel().1,
+            caps: Caps::default(),
             _ends: Ends(Vec::new()),
         };
         let sent = Arc::new(Mutex::new(Vec::new()));
@@ -3705,6 +3738,54 @@ mod tests {
             side = side.serve_at(CONSOLE, console);
         }
         zbus::block_on(side.build()).unwrap()
+    }
+
+    struct Keyboard(u32);
+    #[zbus::interface(name = "org.qemu.Display1.Keyboard")]
+    impl Keyboard {
+        #[zbus(property)]
+        fn modifiers(&self) -> u32 {
+            self.0
+        }
+    }
+
+    #[test]
+    fn the_guests_caps_lock_is_what_qemu_says_it_is() {
+        for lit in [false, true] {
+            let (qemu, its_monitor, its_display) = ours();
+            let says = its_monitor.try_clone().unwrap();
+            let asked = obliging(its_monitor);
+            let calls = Calls::default();
+            let console = Console(calls.clone());
+            let qemus = std::thread::spawn(move || {
+                let side = zbus::connection::Builder::unix_stream(its_display)
+                    .server(zbus::Guid::generate())
+                    .p2p()
+                    .serve_at(CONSOLE, console)
+                    .serve_at(CONSOLE, Keyboard(if lit { 7 } else { 3 }));
+                zbus::block_on(side.build()).unwrap()
+            });
+            let display = connect(qemu).unwrap();
+            let qemus = qemus.join().unwrap();
+            // What it was before there was a window, with the other lamps on.
+            assert_eq!(display.caps.lamp(), Some(lit));
+            assert_eq!((display.caps.differs(lit), display.caps.differs(!lit)), (false, true));
+            for (lamps, lock) in [(6, Some(true)), (2, Some(false)), (7, Some(true)), (1, None), (3, Some(false)), (4, None)] {
+                zbus::block_on(async {
+                    let keyboard = qemus.object_server().interface::<_, Keyboard>(CONSOLE).await.unwrap();
+                    keyboard.get_mut().await.0 = lamps;
+                    keyboard.get().await.modifiers_changed(keyboard.signal_emitter()).await.unwrap();
+                });
+                until("the lamp is seen", || display.caps.lamp() == lock);
+            }
+            // The machine is started anew.
+            assert_eq!(display.caps.resets(), 0);
+            (&says).write_all(RESET.as_bytes()).unwrap();
+            until("the reset is heard", || display.caps.resets() == 1);
+            drop(says);
+            drop(display);
+            drop(asked);
+        }
     }
 
     fn until(what: &str, mut done: impl FnMut() -> bool) {

@@ -598,12 +598,12 @@ dataplane arc the user committed.
     `ring_va → netd's backing ANON Burrow`, validates ANON + size + **RW-only (W^X, like
     `SYS_BURROW_ATTACH`)**, takes the **I-30 pin** (`burrow_ref`), mints a kernel-scoped
     `share_id`, and returns it; netd embeds `share_id` + geometry in `Rweft`.
-  - **`SYS_WEFT_MAP(data_fd, hint_va) → ring_va / -1`** (guest-side, syscall 82). The native
+  - **`SYS_WEFT_MAP(data_fd, hint_va) → ring_va / -1 / -ENOMEM (no room)`** (guest-side, syscall 82). The native
     client calls it lazily, on the first large transfer: resolve `data_fd → (client, F)` via
     `dev9p_client_fid`; if unbound, issue `Tweft(F)` → `Rweft(share_id, geom)`; join
     `share_id → the pinned Burrow`; `burrow_share_into(guest, burrow, hint_va, RW)`; record
     the binding in the data Spoor's `dev9p_priv`; return `ring_va` (idempotent — a second call
-    returns the cached VA). **The `share_id` is a name, not a secret, and the claim asks who
+    returns the same VA, and -1 to a caller that has the mapping no more or never had it). **The `share_id` is a name, not a secret, and the claim asks who
     offered it (2026-12-22).** Ids are small and sequential, and any program can be the 9P
     server that answers a `Tweft`, over two pipes of its own (`SYS_ATTACH_9P`). So the kernel
     claims a share only for the Proc that made it: a `/srv` session carries its poster's
@@ -615,7 +615,10 @@ dataplane arc the user committed.
     serves itself needs none, it can count.
   - **Teardown / lifetime:** `share_id` is a transient kernel token, consumed exactly once at
     the kernel's `SYS_WEFT_MAP` completion, GC'd (netd-pin released) if the guest dies before
-    mapping. The binding lives in `dev9p_priv`; the data-fid clunk (`dev9p_close`) drops
+    mapping: the kernel's 9P client gives back the share that a late `Rweft` names
+    (`weft_share_give_back`, on a closer), and netd takes back at the flow's end what nobody
+    claimed (`SYS_WEFT_UNSHARE`), for an answer that never came. The registry has 64 entries
+    for the whole system, the compositor's windows among them. The binding lives in `dev9p_priv`; the data-fid clunk (`dev9p_close`) drops
     **both** #847 refs (the guest mapping + netd's registration pin) → the ring Burrow freed
     (I-7). This *is* the `ShareBoundedByFlow` / `NoStaleShareAccess` realization.
   - **Going live here:** the descriptor ring (Weft-3), the readiness ring's park/wake (Weft-4
@@ -639,7 +642,8 @@ dataplane arc the user committed.
     143` since #371 -- born 134/135). **Weft-6a-2 LANDED** — the `share_id` registry in `kernel/weft.c` + `SYS_WEFT_SHARE
     = 81` / `SYS_WEFT_MAP = 82` + the `dev9p_priv->weft` binding + the `dev9p_close` teardown +
     the `proc.c` owner-death GC. The registration pin is held by the binding; the guest mapping
-    is reclaimed by `vma_drain` (the Loom-ring precedent), so `dev9p_close` drops only the pin.
+    is reclaimed by `vma_drain` (the Loom-ring precedent), so `dev9p_close` drops only the pin
+    (since 2026-12-28 the close unmaps the ring too when the Proc that mapped it makes it, S29-703).
     5 kernel tests; `weft.tla` unchanged (the `share_id` correlation is the `Init`/`Teardown`
     plumbing the model abstracts — the impl-against-existing-spec posture). The full live
     `SYS_WEFT_MAP` E2E (a real `Tweft` to netd's handler) is owed to Weft-6b/6c; the

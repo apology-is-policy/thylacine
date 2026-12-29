@@ -34,10 +34,10 @@
 
 #include <thylacine/types.h>
 
-// Architectural INTID for the EL1 virtual timer (PPI 11). The virtual
-// timer is accessible at EL1 on every substrate (the physical timer is
-// hypervisor-reserved under HVF -- see the file header).
-#define TIMER_INTID_EL1_VIRT  GIC_PPI_TO_INTID(11)   /* = 27 */
+// The INTID of the EL1 virtual timer, which every CPU has for itself: the device tree's. The
+// virtual timer is accessible at EL1 on every substrate (the physical timer is
+// hypervisor-reserved under HVF -- see the file header). 0 before timer_init.
+u32 timer_intid(void);
 
 // CNTV_TVAL_EL0 is a 32-bit signed down-counter (ARMv8 ARM D11.2.4); the IRQ
 // fires when it crosses 0. A reload (the periodic g_reload AND the tickless
@@ -54,8 +54,9 @@
 // for `hz` Hz, then arms the boot CPU's timer via timer_arm_this_cpu()
 // (CNTV_TVAL_EL0 + CNTV_CTL_EL0 = ENABLE, !IMASK). Secondaries arm their
 // own banked timer (timer_arm_this_cpu) at the production transition; #810.
-// Caller follows with gic_attach(TIMER_INTID_EL1_VIRT, ...) and
-// gic_enable_irq(TIMER_INTID_EL1_VIRT) to route the IRQ through.
+// Caller follows with gic_attach(timer_intid(), ...) and
+// gic_enable_irq(timer_intid()) to route the IRQ through.
+// A device tree that does not name the timer's interrupt stops the boot.
 //
 // `hz` must be > 0 and < CNTFRQ_EL0; typical 1000 Hz gives 1 ms ticks.
 // Returns false if hz is out of range.
@@ -101,6 +102,10 @@ void timer_irq_handler(u32 intid, void *arg);
 // Read the current tick count (incremented once per timer fire).
 // Returns 0 before timer_init runs.
 u64 timer_get_ticks(void);
+#ifdef KERNEL_TESTS
+// CPU 0 only: the longest it has gone without a tick since the last call, up to now.
+u64 timer_longest_gap_ms_for_test(void);
+#endif
 
 // Read CNTVCT_EL0 (the virtual architectural counter; not affected by
 // ticks). Useful for fine-grained delta measurements; coarse ticks come

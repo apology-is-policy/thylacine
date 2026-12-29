@@ -1,7 +1,7 @@
 //! Physical input and the kernel-bound episode pump. This remains independent
 //! of normal compositor RPC progress: a parked GPU request cannot stall SAK.
-use alloc::{collections::VecDeque, vec::Vec};
-use crate::{endpoint as ep, keymap::{self, Mods}, model::{Model, State}};
+use alloc::collections::VecDeque;
+use crate::{batch::Batch, endpoint as ep, keymap::{self, Mods}, model::{Model, State}};
 use super::{device::{Device, Restored, Unrestored}, screen::Screen, input::{InputDev, RawInputEvent, Report, EV_KEY}, intake::{self, Entry}};
 #[cfg(feature = "test-mode")]
 use super::device::SeatShot;
@@ -13,13 +13,13 @@ pub struct Input {
     /// EV_ABS, EV_REL, and the X and Y maxima.
     pub info: (bool, bool, u32, u32),
     pub keyboard: bool,
-    pub events: Vec<(u16, u16, u32)>,
+    pub events: Batch,
     held: [bool; 768],
 }
 impl Input {
     pub fn new(device: &InputDev) -> Self {
         let info = (device.supports_abs(), device.supports_rel(), device.abs_max(0), device.abs_max(1));
-        Self { info, keyboard: !info.0 && !info.1, events: Vec::new(), held: [false; 768] }
+        Self { info, keyboard: !info.0 && !info.1, events: Batch::default(), held: [false; 768] }
     }
 }
 #[derive(Default)]
@@ -163,9 +163,7 @@ impl Seat {
         if let Some(until) = self.tail_until {
             let mut kept_back = 0;
             for input in inputs.iter_mut() {
-                let before = input.events.len();
-                input.events.retain(|event| *event == (0, 3, 0));
-                kept_back += before - input.events.len();
+                kept_back += input.events.withhold();
             }
             if kept_back != 0 {
                 super::diagnostic(&alloc::format!(
@@ -177,8 +175,7 @@ impl Seat {
         // that a release it was owed is gone.
         if self.phase != 0 || lost {
             for input in inputs {
-                input.events.clear();
-                if lost && !self.withheld { input.events.push((0, 3, 0)); }
+                if lost && !self.withheld { input.events.lose(); } else { input.events.clear(); }
             }
         }
     }
@@ -223,10 +220,14 @@ impl Seat {
         }
         if input.keyboard && event.etype == EV_KEY && event.code < 256 {
             self.mods.update(event.code, event.value != 0);
+            if event.code == keymap::KEY_CAPSLOCK && event.value == 1 {
+                self.mods.caps = !self.mods.caps;
+                intake::lamp(self.mods.caps);
+            }
             let mut m = ep::Message::default();
             m.code = event.code as u32; m.value = event.value;
             if event.value == 1 {
-                if let Some(ch) = char::from_u32(keymap::resolve(event.code, self.mods.mask())) {
+                if let Some(ch) = char::from_u32(self.mods.rune(event.code)) {
                     if ch != '\0' { m.length = ch.encode_utf8(&mut m.data[..4]).len() as u32; }
                 }
             }
@@ -238,12 +239,8 @@ impl Seat {
                 super::diagnostic("lictor: input withheld from the compositor (display lost in a trusted episode)\n");
             }
         } else if self.phase == 0 {
-            if input.events.len() < 256 { input.events.push((event.etype, event.code, event.value)); }
-            else {
-                // Losing a release could stick a key. Drop the batch
-                // and report SYN_DROPPED, which forces an input reset.
-                input.events.clear(); input.events.push((0, 3, 0));
-            }
+            let caps = (input.keyboard && event.etype == EV_KEY).then_some(self.mods.caps);
+            input.events.give((event.etype, event.code, event.value), caps);
         }
     }
     // SeatState serves this pair, so a reply is taken whole: a recovery moves the
@@ -445,7 +442,7 @@ impl Seat {
                     if shot == Some(SeatShot::StallHeld) { device.gpu.test_latch_now(true); }
                 }
                 if released && self.quiescence.ready(self.generation) {
-                    self.mods = Mods::default();
+                    self.mods.release();
                     if ep::call(ep::ACK, &mut m).is_err() { self.fail("quiescence acknowledgement"); }
                     // ACK intentionally doesn't return a status envelope. Read
                     // it on the next pass; no local guess enables secret input.
@@ -479,6 +476,14 @@ impl Seat {
                     let masked = m.code;
                     if ep::call(ep::VISIBLE, &mut m).is_err() { self.fail("visibility acknowledgement"); return; }
                     self.model = model; self.sequence = m.sequence; self.masked = masked;
+                } else if screen.strip_due() && !device.gpu.stall_pending() {
+                    // The last acknowledged prompt is still current. Repaint
+                    // only from our private model. This cannot acknowledge a
+                    // new frame, release a key, or advance the episode.
+                    if screen.paint(&mut device.gpu, &self.model, self.masked as usize, None).is_err()
+                        && !device.gpu.stall_pending() {
+                        self.fail("private frame repaint");
+                    }
                 }
             }
             3 => {
@@ -530,7 +535,7 @@ impl Seat {
                 // The trusted scanout is down; restoration stays owed until
                 // the kernel acknowledges it.
                 self.active = None;
-                self.mods = Mods::default(); self.model = Model::default(); self.masked = 0;
+                self.mods.release(); self.model = Model::default(); self.masked = 0;
                 #[cfg(feature = "test-mode")]
                 let refused = core::mem::take(&mut self.test_refuse_restored);
                 #[cfg(not(feature = "test-mode"))]
@@ -608,7 +613,7 @@ impl Seat {
                     self.active = None;
                     self.displaced = false;
                 }
-                self.mods = Mods::default(); self.model = Model::default(); self.masked = 0;
+                self.mods.release(); self.model = Model::default(); self.masked = 0;
                 if ep::call(ep::RESTORED, &mut m).is_ok() {
                     self.adopt(&m); self.failed_since = None;
                     self.drain_episode_tail(inputs);

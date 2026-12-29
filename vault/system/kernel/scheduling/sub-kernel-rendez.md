@@ -9,7 +9,7 @@ guarded-by: [inv-i9, inv-i8]
 validated-by: [spec-scheduler, spec-tsleep, spec-death-wake, gate-smp]
 locks: [lock-wait, lock-timerwait, lock-rendez]
 created: 2026-08-01
-updated: 2026-12-14
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -101,7 +101,8 @@ that are not obvious.
   no return until the stop lifts; a `child_exit` is its control, one variable
   away ([[sub-kernel-notes]]).
 - `sleep_brief(r, cond, arg)` (2026-12-26) is for a wait that nothing but CPUs bounds: the wait
-  for a fork's copy ([[sub-kernel-addrspace]]), through `poll_block_brief_locked`. It publishes
+  for a fork's copy ([[sub-kernel-addrspace]]), through `poll_block_brief_locked`, and an unmap's
+  for whoever still frees a piece of what it took ([[sub-kernel-burrow]]). It publishes
   no kind, so to the pick of a caught note the thread is in no wait: it may be designated and
   keeps what it is designated for. Published as a wait that holds, it made a sibling's `poll`
   end with `-T_E_INTR` in its place (audit round 41, F1). And only a death that is decided ends
@@ -191,14 +192,19 @@ the backref stays valid until it resumes.
 **Two detours**, both inside the loop, both before registration:
 
 - **The stop detour** (8c-2). If a stop is pending from either owner —
-  the debugger or job control, via `proc_stop_requested`: the
+  the debugger or job control, via `thread_stop_requested` (proc.c: the thread is no
+  kernel thread, has no `stop_held`, and `proc_stop_requested`: the
   `debug | job` disjunction, which reads false in a dying group, so the
   last thread's exit close (which reads no death, `exit_close_active`)
-  never parks for a stop group death did not clear — the sleeper parks on its own
+  never parks for a stop group death did not clear) — the sleeper parks on its own
   `debug_rendez` until both clear, then re-loops and re-checks the
   *original* condition. The syscall re-blocks in place: no unwind, no
   restart. Gated `r != &t->debug_rendez` so the nested park cannot
-  recurse, and gated on `t->proc` so a kernel thread is skipped.
+  recurse. `stop_held` puts the stop off to the first sleep behind it, for the one
+  thread that others wait for while it waits: a flusher of held writes
+  ([[sub-kernel-ninep-dev9p]]; DEBUG-FS-DESIGN 5c.8; `rendez.a_held_stop_parks_no_sleep`, whose timed
+  round has a deadline, since `tsleep` without one is `sleep`'s loop and its detour). Where no sleep need
+  follow, the caller parks by itself ([[sub-kernel-syscall-dispatch]], the steps of a long transfer).
 - **The 9P client's unwind** (8c-3; ARCH 8.8.1.1). A sleep with
   `stop_unwinds` set does not park for a stop: the detour returns
   `SLEEP_INTR` and latches `stop_unwound`, and the client releases the
@@ -393,6 +399,14 @@ state has been corrupted by someone else.
 - A caller that ignores `SLEEP_INTR` leaks whatever it was holding. The
   return is documented as ignorable *only* for callers with nothing to
   unwind.
+- **A lost wake can hide behind a deadline.** `cond` is asked once more when the
+  deadline fires, and a condition that is met then reports AWOKEN: right for the
+  caller, who cannot tell it from a wake. Where the deadline is the kernel's own
+  and short, a lost wake costs that time and nothing else. The test kernel counts
+  such sleeps (`sched_rescued_take_for_test`) and its runner says them
+  ([[sub-substrate-kernel-suite]]); a test of a wake sets the deadline far. A walk
+  of a wait list that is lost is not among them: the walk itself sets the flag
+  that the sleeper's condition reads, so that sleep reports a timeout.
 - `tsleep`'s `deadline_ns` is absolute and the caller owns the overflow:
   a wrapped, now-past deadline times out at once, and a wrap to exactly 0
   reads as "no deadline".

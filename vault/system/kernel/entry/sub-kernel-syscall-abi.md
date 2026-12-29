@@ -24,7 +24,7 @@ abis: [abi-t-stat, abi-handle-rights, abi-errno, abi-pty-interaction, abi-memory
 design:
   - "docs/ARCHITECTURE.md section 13"
 created: 2026-08-03
-updated: 2026-12-26
+updated: 2026-12-29
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -42,6 +42,15 @@ each tests `< 0`. libthyla-rs reads
 ENODEV as `Error::Other(19)`; it has no variant for it. The kernel `syscall.h`,
 libt and libthyla-rs doc comments and ERRORS.md's rows say the answers. The
 mechanism: [[sub-kernel-syscall-dispatch]].
+
+## A plain DMA buffer on a board whose devices do not reach all memory (2026-12-28)
+
+SYS_DMA_CREATE (6) keeps its arguments and its answers. On such a board the buffer comes from the
+devices' own memory ([[sub-kernel-devmem]]): not cacheable, given out once, 4 MiB in one piece for a
+Proc whose allowance is as large, and -T_E_NOMEM when that memory is used up. SYS_DMA_MAP (7)
+answers SYS_DMA_MAP_PA_SCATTERED, and 112 -1, for a surface or a GPU's buffer there, and on every board for a caller whose allowance has no registers (the compositor). On every board both can answer -T_E_NOMEM, to a driver whose
+device the kernel may be unable to stop, when 64 MiB have gone that way. A program without registers counts as one for a plain buffer, and not for a surface or a GPU's buffer. The comment at
+number 6 in `syscall.h` is what a driver's author reads.
 
 ## The hardware creates answer EACCES for a refused authority (2026-12-14, operator vote M83)
 
@@ -587,6 +596,15 @@ descriptor, then the count, then the lengths of all entries, then the memory the
 [[sub-kernel-syscall-dispatch]]'s "Staging". libt and libthyla-rs have `t_vector_io`; Pouch's readv, writev, preadv, pwritev and socket
 calls are on it (0085).
 
+**The commit (2026-12-26, `dec-2026-12-26-heap-commit`).** `SYS_BURROW_COMMIT` = 148: `vaddr` (x0, page-aligned), `length`
+(x1, rounded up to a page). 0: every page of the range is there and charged, and no touch of it can
+be refused until the program changes the range itself. `-T_E_INVAL`: a zero or absurd length, an
+unaligned address, a hole, or anything but plain lazy memory that may be written. `-T_E_NOMEM`: a limit or the
+machine has no room, and only that. `-T_E_IO`: the thread is to die. Unlike the decommit it answers an errno and is
+not confined to the burrow window. libthyla-rs has `t_burrow_commit`; its heap and its `memory` module use it
+([[sub-libthyla-rs]]). `SYS__NATIVE_TOP` is 149 and `VIV_NATIVE_CEILING` 148; 147 is held for
+`SYS_SRV_PEER_CHILD`.
+
 **Offer and claim (2026-12-22, B-4 vote 5).** `SYS_OFFER` = 144: `end`, an array of
 `struct t_offer_file` (`fd`, `rights`; 8 bytes), `count` 1 to 256, `flags` 0; answers a positive
 number. `SYS_CLAIM` = 145: `end`, `number`, an array of `struct t_claim_file` (`kinds`, `rights`,
@@ -693,6 +711,12 @@ and is not something this kernel can load. It is never the answer for a read tha
 ([[sub-kernel-exec]]).
 
 ## Mechanism
+
+The ordinary userspace virtual counter fast path omits ISB by default.
+Counter values alone do not order adjacent speculative reads. The
+device clock in [[sub-libdriver-grant]] selects an ordered read in
+[[sub-libthyla-rs]]. Private board builds also select it for sleep.
+This introduces no new syscall or change to the shared time page.
 
 ### The number space is coherent, and that is verifiable
 
@@ -1220,10 +1244,7 @@ directory fd opened before the swap can. Both refuse a non-directory with the
 flat -1 -- `SYS_CHROOT` newly (a bad pivot used to wedge resolution until the
 caller pivoted back; with the shed it would strip the table for good) -- and
 `SYS_PIVOT_ROOT` also refuses a caller with no current root, which is
-`SYS_CHROOT`'s to install. Since 2026-12-26 both take a directory that is open
-for reading as well as an `O_PATH` one: the root is the same directory, not
-opened. Before, the call answered 0 and a 9P server refused every lookup from
-that root. The `SYS_PWRITE` O_APPEND note changed with pouch
+`SYS_CHROOT`'s to install. The `SYS_PWRITE` O_APPEND note changed with pouch
 0040: ports pass the kernel's `OAPPEND` omode bit instead of emulating append
 with one seek at open.
 
@@ -1704,3 +1725,27 @@ None is a syscall: no number, native word or Linux row was added, and the
 native `SYS_BURROW_RESERVE` / `SYS_BURROW_DECOMMIT` keep their words and their
 -1 returns. Shared anonymous memory is reachable from the Linux phenotype only
 ([[sub-kernel-syscall-dispatch]], [[sub-kernel-vivarium]]).
+
+## Memory that is there comes with its page tables (2026-12-27)
+
+No number, record or argument changed. Every call that hands out memory which is there when it returns
+now puts every last-level entry in before it does, or answers `-T_E_NOMEM` (-12) with nothing mapped
+and nothing charged ([[sub-kernel-burrow]], `burrow_fill`; ARCH 6.5). Until then the page tables were
+had at the first touch, which has nobody to answer: at an account's limit it ended the program.
+
+| Call | Before | Now |
+|---|---|---|
+| `SYS_BURROW_ATTACH` (37) | the pages charged; tables at the touch | both charged; -12 for either, -1 for the rest as before |
+| `SYS_WEFT_MAP` (82) | -1, or -12 for a refused claim | -12 for the tables too; the share is used up by it. Since 2026-12-29 -12 for all that is want of room: the page budget for what others share in, no VMA, no addresses, no memory for the binding (S29-699, S29-788). -1 is a share that is none |
+| `SYS_LOOM_SETUP`, both kinds | -12 for the ring's pages | the same, and for its tables |
+| `SYS_DMA_MAP`, `SYS_MMIO_MAP`, `SYS_PCI_MAP_BAR` and its range form, `SYS_BURROW_FROM_HOSTMEM` | -1 for every refusal | -12 for the tables, -1 for the rest |
+| `SYS_JIT_CREATE_SEALED` (127) | -12 for the pages | the same, and for the tables |
+| `SYS_BURROW_MAP_FILE` (126), a writable window at a fixed address, and the phenotype's `mmap` of that shape | -12 for the copy's pages, what was there kept | the same; and -12 for its tables, when what was there has gone |
+
+A caller that tests `rc < 0` is unaffected. What a call costs is now the whole cost: a program that
+compares its account before and after an attach sees up to three pages of tables more. Lazy memory, a
+file's read-only mapping and a region that a JIT fills by writing keep their tables at the touch, because their pages
+come there too; `SYS_BURROW_COMMIT` (148) is how such memory is had beforehand. Two handlers,
+`sys_mmio_map_handler` and `sys_burrow_from_hostmem_handler`, are visible to the kernel's tests for
+`mmio_map.comes_with_its_leaves`; the other witnesses are `sys_burrow.memory_comes_with_its_leaves`,
+`weft.map_comes_with_its_leaves` and `long_loops.file_copy_has_its_leaves`.

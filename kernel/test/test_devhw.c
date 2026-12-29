@@ -232,11 +232,13 @@ void test_devhw_stat_native(void) {
 // enumeration yields the same entries in the same order with strictly-
 // increasing non-zero cookies.
 void test_devhw_readdir_cookie_contract(void) {
+    enum { BIG = 4096 };
+    u8 *big = test_scratch(BIG);
+    if (!big) return;
     struct Spoor *root = devhw.attach("");
 
     // Single-call enumeration into a generous buffer.
-    static u8 big[4096];
-    long total = devhw.readdir(root, big, sizeof(big), 0);
+    long total = devhw.readdir(root, big, BIG, 0);
     TEST_ASSERT(total > 0, "root readdir is non-empty");
 
     // Count full entries + find the largest entry (so the chunk buffer can
@@ -357,10 +359,12 @@ void test_devhw_synth_pci_child(void) {
 // A record's type byte (offset 21) is the entry's d_type, as its qid type in
 // byte 0 says: DT_DIR (4) for a node, DT_REG (8) for a property.
 void test_devhw_readdir_type_byte(void) {
+    enum { BUF = 4096 };
+    u8 *buf = test_scratch(BUF);
+    if (!buf) return;
     struct Spoor *root = devhw.attach("");
     TEST_ASSERT(root != NULL, "attach /hw root");
-    static u8 buf[4096];
-    long total = devhw.readdir(root, buf, sizeof(buf), 0);
+    long total = devhw.readdir(root, buf, BUF, 0);
     TEST_ASSERT(total > 0, "root readdir is non-empty");
     int dirs = 0, files = 0, wrong = 0;
     long pos = 0;

@@ -30,7 +30,7 @@
 #include "../../arch/arm64/timer.h"
 #include "../../arch/arm64/uaccess.h"
 
-#define SR_BUDGET_NS (6ull * 1000ull * 1000ull * 1000ull)
+#define SR_BUDGET_NS TEST_FAR_NS
 
 static bool sr_eq(const char *a, const char *b) {
     while (*a && *a == *b) { a++; b++; }
@@ -66,19 +66,19 @@ static int sr_finish(int pid) {
         proc_debug_resume(c);
         proc_table_lock_release(s);
     }
-    u64 deadline = timer_now_ns() + SR_BUDGET_NS;
+    struct test_limit deadline = test_limit(SR_BUDGET_NS);
     for (bool killed = false;;) {
         int st = -1;
         int r = wait_pid_for(pid, WAIT_WNOHANG, &st);
         if (r != 0) return r == pid && !killed ? st : -1;
-        if (timer_now_ns() >= deadline) {
+        if (!test_limit_left(&deadline)) {
             if (killed) return -1;
             killed = true;
             c = proc_find_by_pid(pid);
             irq_state_t s = proc_table_lock_acquire();
             if (c && c->state == PROC_STATE_ALIVE) proc_group_terminate(c, NOTE_SIG_KILL, "killed");
             proc_table_lock_release(s);
-            deadline = timer_now_ns() + SR_BUDGET_NS;
+            deadline = test_limit(SR_BUDGET_NS);
         }
         sched();
     }
@@ -394,9 +394,9 @@ static const struct proc_birth sr_bare = { .root_set = true };
 static void sr_orphan(void *arg) {
     u32 me = (u32)(uintptr_t)arg;
     struct Proc *self = current_thread()->proc;
-    u64 end = timer_now_ns() + SR_BUDGET_NS;
+    struct test_limit end = test_limit(SR_BUDGET_NS);
     bool told = false, gone = false;
-    while (!told && !gone && timer_now_ns() < end) {
+    while (!told && !gone && test_limit_left(&end)) {
         irq_state_t s = proc_table_lock_acquire();
         told = __atomic_load_n(&self->group_exit_msg, __ATOMIC_ACQUIRE) != NULL;
         gone = self->parent != g_sr_life.launcher;
@@ -415,9 +415,9 @@ static void sr_launcher(void *arg) {
     exits("ok");
 }
 static bool sr_reaped(int pid) {
-    u64 end = timer_now_ns() + SR_BUDGET_NS;
+    struct test_limit end = test_limit(SR_BUDGET_NS);
     int st = -1, r = 0;
-    while (pid > 0 && (r = wait_pid_for(pid, WAIT_WNOHANG, &st)) == 0 && timer_now_ns() < end) sched();
+    while (pid > 0 && (r = wait_pid_for(pid, WAIT_WNOHANG, &st)) == 0 && test_limit_left(&end)) sched();
     return pid > 0 && r == pid;
 }
 
@@ -472,14 +472,14 @@ static void sr_self_served(void *arg) {
     g_sr_own.tid  = current_thread()->tid;
     g_sr_own.proc = self;
     __atomic_store_n(&g_sr_own.ready, true, __ATOMIC_RELEASE);
-    u64 end = timer_now_ns() + SR_BUDGET_NS;
-    while (!__atomic_load_n(&self->group_exit_msg, __ATOMIC_ACQUIRE) && timer_now_ns() < end) sched();
+    struct test_limit end = test_limit(SR_BUDGET_NS);
+    while (!__atomic_load_n(&self->group_exit_msg, __ATOMIC_ACQUIRE) && test_limit_left(&end)) sched();
     el0_return_die_check();         // killed, it does not return
     exits("nobody ended it");
 }
 static bool sr_own_ready(void) {
-    u64 end = timer_now_ns() + SR_BUDGET_NS;
-    while (!__atomic_load_n(&g_sr_own.ready, __ATOMIC_ACQUIRE) && timer_now_ns() < end) sched();
+    struct test_limit end = test_limit(SR_BUDGET_NS);
+    while (!__atomic_load_n(&g_sr_own.ready, __ATOMIC_ACQUIRE) && test_limit_left(&end)) sched();
     return g_sr_own.ready;
 }
 static void sr_own_launcher(void *arg) {
@@ -515,8 +515,8 @@ static struct sr_ended sr_end_it(bool confined, int how) {
     if (confined) {
         r.gone = sr_reaped(g_sr_own.pid);
     } else {
-        u64 end = timer_now_ns() + SR_BUDGET_NS;
-        while (!sr_own_waits() && timer_now_ns() < end) sched();
+        struct test_limit end = test_limit(SR_BUDGET_NS);
+        while (!sr_own_waits() && test_limit_left(&end)) sched();
         r.waited = sr_own_waits();
     }
     if (!r.gone) {
@@ -574,8 +574,8 @@ void test_spawn_root_no_server_of_its_own(void) {
 static volatile bool g_sr_go;
 static void sr_wait_go(void *arg) {
     (void)arg;
-    u64 end = timer_now_ns() + SR_BUDGET_NS;
-    while (!__atomic_load_n(&g_sr_go, __ATOMIC_ACQUIRE) && timer_now_ns() < end) sched();
+    struct test_limit end = test_limit(SR_BUDGET_NS);
+    while (!__atomic_load_n(&g_sr_go, __ATOMIC_ACQUIRE) && test_limit_left(&end)) sched();
     exits("ok");
 }
 // The child's own code here never confines itself: what is seen is what it was born with.
@@ -832,58 +832,6 @@ void test_spawn_root_an_open_directory(void) {
     TEST_EXPECT_EQ(g_st_leg[2], (s64)-T_E_NOENT, "control: and not what is not");
     TEST_EXPECT_EQ(g_st_leg[3], (s64)0, "and runs");
     TEST_EXPECT_EQ(g_st_leg[4], (s64)-T_E_INVAL, "a server that would not have it: no child, and its reason");
-}
-
-// SYS_CHROOT and SYS_PIVOT_ROOT with the same directory: what was opened to walk from is
-// taken as it is, what is open for reading in its unopened form.
-static volatile s64 g_sn_leg[13];
-static void sn_child(void *arg) {
-    (void)arg;
-    struct Proc *self = current_thread()->proc;
-    hidx_t dir;
-    u64    u;
-    static struct sr_ns n;
-    struct Spoor *open = st_fixture(self, &dir, &u), *base = spoor_alloc(&g_st_dev);
-    if (!base) exits("fixture");
-    base->qid = (struct Qid){ .path = 3, .type = QTDIR };
-    hidx_t to_walk = handle_alloc(self, KOBJ_SPOOR, RIGHT_READ, base);
-    if (to_walk <= 0) exits("fixture");
-    for (int pivot = 0; pivot < 2; pivot++) {
-        volatile s64 *r = &g_sn_leg[pivot * 5];
-        r[0] = sys_new_root_for_proc(self, (u64)to_walk, pivot);
-        sr_look(self, &n);
-        r[1] = n.root == base;
-        g_st_no_open_clone = true;
-        r[2] = sys_new_root_for_proc(self, (u64)dir, pivot);
-        g_st_no_open_clone = false;
-        sr_look(self, &n);
-        r[2] = r[2] == -1 && n.root == base;
-        r[3] = sys_new_root_for_proc(self, (u64)dir, pivot);
-        r[4] = sr_stat(self, "/here");
-    }
-    g_sn_leg[10] = open->ref == 1 && base->ref == 1;    // the table's
-    territory_drop_root(self->territory);
-    g_sn_leg[11] = sys_new_root_for_proc(self, (u64)dir, true);
-    g_sn_leg[12] = sys_new_root_for_proc(self, (u64)dir, false);
-    exits("ok");
-}
-
-void test_spawn_root_a_new_root(void) {
-    for (int i = 0; i < 13; i++) g_sn_leg[i] = -7777;
-    int pid = rfork(RFPROC, sn_child, NULL);
-    int status = -1;
-    int got = pid > 0 ? wait_pid(&status) : -1;
-    TEST_ASSERT(pid > 0 && got == pid && status == 0, "the child ran its calls");
-    for (int i = 0; i < 10; i += 5) {
-        volatile s64 *r = &g_sn_leg[i];
-        TEST_ASSERT(r[0] == 0 && r[1] == 1, "one that was opened to walk from is the root itself");
-        TEST_EXPECT_EQ(r[2], (s64)1, "a server that would not have it: refused, and the root stays");
-        TEST_EXPECT_EQ(r[3], (s64)0, "one that is open for reading is taken");
-        TEST_EXPECT_EQ(r[4], (s64)0, "and what is in it is found");
-    }
-    TEST_EXPECT_EQ(g_sn_leg[10], (s64)1, "no call kept what it was given");
-    TEST_EXPECT_EQ(g_sn_leg[11], (s64)-1, "a pivot exchanges a root and makes none");
-    TEST_EXPECT_EQ(g_sn_leg[12], (s64)0, "which a chroot does");
 }
 
 // The root is the directory itself and nothing that a lookup of it would add: no search

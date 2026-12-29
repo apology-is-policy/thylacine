@@ -529,7 +529,10 @@ interrupt slot currently holds **thirty-one** of its thirty-two instructions.
   failing. Nor is a parity or ECC error on the access (DFSC 0x18): what a
   memory error should cost is undecided, and no machine the suite boots raises
   one. A device that reports its refusal asynchronously, as an SError, still
-  ends the machine from either level; that belongs to the bare-metal work.
+  ends the machine from either level. In the kernel an SError is masked, so one from the boot came up at the first
+  program's first instruction, as if that had made it. `exception_bus_error_look` (2026-12-28) reads `ISR_EL1.A` behind each step of
+  the boot that touches a device for the first time, on the CPU that did, and ends the boot with the step's name; the
+  fault variant `bus_error` has one waiting from the start.
   Witnesses that need no cooperating machine:
   `uaccess.bus_route_takes_only_the_access_abort` (the predicate over every
   fault status) and `uaccess.bus_abort_resumes_at_the_fixup` (the handler,

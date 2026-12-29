@@ -178,12 +178,14 @@ struct KObj_DMA {
     // ONLY when this bit is set, so a device-command region (virtqueue,
     // descriptor table — allocated via plain SYS_DMA_CREATE) is structurally
     // unshareable exactly as MMIO is. The bit conveys no hardware authority of
-    // its own: a weave is pinned Normal-WB RAM the device only DMA-reads
-    // (pixels); what it changes is share-ADMISSIBILITY, not device reach.
+    // its own: a weave is pinned Normal-WB RAM, and one that is shared the
+    // device only DMA-reads (pixels). Its owner keeps to that: the compositor
+    // has the device write into weaves of its own, and shares none of those.
+    // What the bit changes is share-ADMISSIBILITY, not device reach.
     bool          weave;
     // Warp-2 (GPU-DESIGN.md §6.1): the KERNEL-MINTED GPU-BO subtype bit — the
     // second share-admissible kind, with a DIFFERENT safety argument than the
-    // weave's. A weave is device-READ only (pixels out); a GPU BO is
+    // weave's. A shared weave is device-READ only (pixels out); a GPU BO is
     // device-WRITTEN (a render target, a readback destination), which breaks
     // the weave's "device-passive" argument. The GPU-BO argument is §2.1's:
     // what the GPU may write is bounded by the GPU's own address translation,
@@ -192,6 +194,13 @@ struct KObj_DMA {
     // kobj_dma_create_gpu_bo (SYS_DMA_CREATE_GPU_BO); create-immutable;
     // mutually exclusive with `weave` by construction (each mint sets one).
     bool          gpu_bo;
+    // mm/devmem.h. `uncached`, set when a plain buffer is made: its pages are the devices' own
+    // memory, in no account, and not cacheable in any map. `aside`, set once and for good by
+    // kobj_dma_tell: a device may still go to it when nobody holds it any more, so the pages go to
+    // nobody again; `told` is who was the first that could send one there.
+    bool          uncached;
+    bool          aside;
+    char          told[32];
     struct retain_unit *retain;   // the claims of whoever can keep it alive (retain.h)
 };
 
@@ -217,6 +226,24 @@ void kobj_dma_init(void);
 // pinned (held by struct KObj_DMA's reference) until the last unref
 // drops the refcount to zero.
 struct KObj_DMA *kobj_dma_create(size_t size, int *err);
+
+// SYS_DMA_CREATE's: the same for a driver. Where the board's devices have memory of their own
+// (devmem_rules) it comes from there, and a Proc with an allowance of its own may have DEVMEM_FRAME bytes, exactly,
+// in one piece: -T_E_NOMEM when that memory is used up or was not to be had at all.
+struct Proc;
+struct KObj_DMA *kobj_dma_create_for(struct Proc *maker, size_t size, int *err);
+
+// Whether `k` has an address for `to` at all. A plain buffer has. A surface or a GPU's buffer has none where
+// devices have a part of the memory to themselves, for there it lies anywhere, and a device that is sent to it may
+// end up elsewhere. And none for a program without any registers: another program's device goes to it, by
+// SYS_SEAT_IMPORT, and that program is told for itself.
+bool kobj_dma_has_address(const struct KObj_DMA *k, struct Proc *to);
+
+// Asked before `to` learns where any of `k` lies, by every call that tells it. From then on a device
+// may go there, and when the kernel may be unable to stop that device (always for the devices' own memory,
+// elsewhere by allowance_outlived) the pages go to nobody again once `k` ends, of whatever kind it is.
+// False: it is not to be told, for as many bytes as DEVICES_SIZE have gone this way or are about to.
+bool kobj_dma_tell(struct KObj_DMA *k, struct Proc *to);
 
 // G-2: mint a WEAVE-subtype KObj_DMA (TAPESTRY.md §18.1; the SYS_DMA_CREATE_WEAVE
 // body). Identical to kobj_dma_create except: the size envelope is
@@ -265,11 +292,17 @@ void kobj_dma_ref(struct KObj_DMA *k);
 // NULL-safe.
 void kobj_dma_unref(struct KObj_DMA *k);
 
-// What a holder keeps alive: every page the buddy gave, rounding included.
+// What a holder keeps alive: every page the buddy gave, rounding included. Of the devices' own memory nothing.
 struct retainee kobj_dma_retainee(struct KObj_DMA *k);
 
 // The pages an object of `size` bytes takes, that rounding included, before there is one.
 u64 kobj_dma_plan_pages(u64 size);
+
+// Before a program keeps a buffer that a service allocated: one from outside the pool enters it,
+// asked as for the program's own memory. False, with nothing changed, when the pool has no room.
+// One that is in the pool already (a voucher paid, or a GPU buffer) is not asked about again.
+// The caller holds a reference and no spinlock.
+bool kobj_dma_enter_pool(struct KObj_DMA *k);
 // A weave or a GPU buffer whose pages nobody has been charged for: the caller has drawn
 // kobj_dma_plan_pages(size) from a voucher, and either spends them on it, after which nothing
 // is owed, or drops it.

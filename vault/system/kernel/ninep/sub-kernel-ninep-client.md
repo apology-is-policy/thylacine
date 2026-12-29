@@ -27,7 +27,7 @@ hazards: [haz-shared-stream-desync, haz-single-waiter-rendez, haz-death-path-wak
 abis: []
 design: ["docs/ARCHITECTURE.md sections 21 + 21.10 to 21.13 + 8.8.1.1"]
 created: 2026-07-31
-updated: 2026-12-27
+updated: 2026-12-29
 ---
 ## The reclaim (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
@@ -356,12 +356,14 @@ them while the thread never runs) so the role lands on a runnable survivor, and
 skipping an rpc still `sending` (registered, but its thread is still getting a
 frame onto the wire: a flush(5) waiter that lacks room for its Tflush, or a private
 frame in its cursor's hands). A dying thread
-is never stop-parked: `client_stop_pending` asks `proc_stop_requested`, which
+is never stop-parked: `client_stop_pending` asks `thread_stop_requested`, which
 answers false once the group's exit message is published, so it does not park,
 and a park its group's death finds ends at once and clears the flag. Its op
 takes the role like any other: `client_wait` bounces the role on if the thread
 is dying outside its exit close, and a closer in its exit close keeps it and
-reads its own reply (DEBUG-FS-DESIGN 5g). The handoff sets `be_reader` as a
+reads its own reply (DEBUG-FS-DESIGN 5g). Nor is a thread with `stop_held` (dev9p's flusher of held writes, DEBUG-FS-DESIGN 5c.8): to every wait and loop
+of the client it is one that nobody stops, it may be the elected reader meanwhile, and it parks behind its op.
+The handoff sets `be_reader` as a
 pure advisory wake-hint (election
 is gated solely by `reader_active` under the lock, so two readers are
 impossible regardless of how many carry the hint). A sending thread sleeps on
@@ -546,7 +548,12 @@ abandoned WALK's late reply binds its new fid (the session's
 `honour_late_walk`, or the normal arm for an abandoned tag); the demux hands
 that fid to the orphan sink, only when the dispatch succeeded (`client_orphan_fid_locked`: `orphan_handed`, or
 `orphan_kept` when there is no sink or it cannot take the fid, and the fid
-then dies with the session). The `9p: op abandoned` line says which of
+then dies with the session). A late Rweft names a share that nobody will claim: the same arm hands its
+identifier to the share sink (`p9_client_set_share_sink`, `client_orphan_share_locked`:
+`shares_handed`, or `shares_kept`, and then it is the server's until it takes it back
+itself; one of a session is said on the console, and `share_told` says that the line had room there:
+`9p_client.kept_share_is_told_once`). A session whose server the kernel does not
+know, as a pair of pipes, has none. The `9p: op abandoned` line says which of
 `flush sent` / `flush rolled back` / `flush send failed` / `no flush staged`
 happened; before 2026-09-29 a rolled-back flush read "flush sent".
 The flush sends are EAGAIN-aware WITHOUT pumping (a dying thread must not
@@ -812,7 +819,7 @@ three by-design flows as camouflage.
 |---|---|
 | `demux_orphan_clunk` | `p9_client_clunk_async` never registers an owner, so **every** async Rclunk is ownerless — constant background; so is a Tclunk whose owner died or abandoned it. Classified from the session's tag table (the entry `p9_session_entry(tag)`: `active && kind == P9_TCLUNK`), so an Rlerror answering a clunk counts here, and an Rclunk on any other tag falls to the residue |
 | `demux_orphan_flush` | the #845 abandon path sends its Tflush ownerless, so every abandon's Rflush lands here — death-driven. Classified from the session's tag table (the entry `p9_session_entry(tag)`: `active && kind == P9_TFLUSH`): an Rflush on any other tag falls to the residue |
-| `demux_orphan_late` | an abandoned op's late ORIGINAL reply, classified from the session's tag table (the entry `p9_session_entry(tag)`: `active && (awaiting_flush \|\| abandoned)`) under the same `c->lock`; a walk's bind goes to the orphan sink |
+| `demux_orphan_late` | an abandoned op's late ORIGINAL reply, classified from the session's tag table (the entry `p9_session_entry(tag)`: `active && (awaiting_flush \|\| abandoned)`) under the same `c->lock`; a walk's bind goes to the orphan sink, an Rweft's share to the share sink |
 | `demux_orphan` | **the residue** — a frame no living mechanism accounts for |
 
 The three named flows dispatch against a tag in flight
@@ -973,7 +980,8 @@ The discipline lives in [[lock-9p-client-c-lock]]; load-bearing here:
   waiter parked in place re-slept on resume without re-electing, after a
   departing reader had skipped it as stopped.
 - A handoff that leaves the role free and undesignated wakes
-  `role_waiters_list`, as does the session's death. Its hooks are registered
+  `role_waiters_list`, as does the session's death
+  (`9p_client.death_tells_the_role_waiters`). Its hooks are registered
   under `c->lock` against a `reader_active` sample taken there, and every
   release of the role runs the handoff under `c->lock`: register-then-observe.
   A hook on a FREE role goes on the transport's readiness list instead, filed
@@ -1125,7 +1133,14 @@ this surface):
   not store it for its owner: a stored reply's tag is freed by no frame, so a
   waiter that reads for it sleeps on until unrelated
   traffic comes, and a stopped owner would hold it (OPEN-BUGS 2026-09-30 11:01Z, the
-  #349 root; ARCH 21.11 part 4).
+  #349 root; ARCH 21.11 part 4). One word a frame is enough, and it is the
+  reader's: behind the demux, in the same hold of `c->lock`, for whatever the frame
+  gave back. A private session owes none, since an op that would have to wait for a
+  tag, a fid slot or room is refused there. Tests:
+  `9p_client.a_reader_that_leaves_tells_who_waits`,
+  `9p_client.a_pump_that_leaves_tells_who_waits`, and for the role itself
+  `9p_client.a_named_reader_that_leaves_names_another`: an op that was named reader
+  while it died, was stopped or took a note names the next.
 - **The flush(5) arm** (2026-09-30): a reply on a flushing owner's tag must be
   applied BEFORE any later frame (the Rflush frees the tag); the owner may
   never touch its tag's registration after DONE or `flushed` (the tag may already

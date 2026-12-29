@@ -111,6 +111,7 @@ void test_dtb_seeds_wiped(void) {
 // table exists regardless of which PCI devices are plugged).
 void test_dtb_pci_intx_route(void) {
     TEST_ASSERT(dtb_is_ready(), "DTB must be initialized post-phys_init");
+    if (!test_board_has(test_on_virt(), "QEMU's own PCI bridge")) return;
 
     // QEMU virt's gpex routes INTx to GIC SPIs 3..6 (= INTID 35..38) by the
     // standard swizzle  INTID = 35 + (((dev % 4) + pin - 1) % 4).  The
@@ -142,6 +143,7 @@ void test_dtb_pci_intx_route(void) {
 
 void test_dtb_pci_intid_is_level(void) {
     TEST_ASSERT(dtb_is_ready(), "DTB must be initialized post-phys_init");
+    if (!test_board_has(test_on_virt(), "QEMU's own PCI bridge")) return;
 
     // F-A1 / I-15: QEMU virt declares the PCIe INTx lines (GIC INTID 35..38,
     // the full swizzle set from test_dtb_pci_intx_route) as LEVEL-triggered in
@@ -171,6 +173,7 @@ void test_dtb_pci_intid_is_level(void) {
 // assigns BARs from). QEMU virt: base 0x10000000, ~768 MiB.
 void test_dtb_pci_mem_window(void) {
     TEST_ASSERT(dtb_is_ready(), "DTB must be initialized post-phys_init");
+    if (!test_board_has(test_on_virt(), "QEMU's own PCI bridge")) return;
 
     u64 base = 0, size = 0;
     bool ok = dtb_pci_mem_window(&base, &size);
@@ -205,7 +208,7 @@ void test_dtb_pci_mem_window64(void) {
     TEST_ASSERT(dtb_is_ready(), "DTB must be initialized post-phys_init");
 
     u64 b32 = 0, s32 = 0;
-    TEST_ASSERT(dtb_pci_mem_window(&b32, &s32), "32-bit window must be found");
+    if (!test_board_has(dtb_pci_mem_window(&b32, &s32), "a 32-bit PCI window")) return;
     TEST_ASSERT(s32 < 0x100000000ull,
                 "the 32-bit window cannot hold a 4 GiB BAR (the #166 premise)");
 
@@ -325,4 +328,29 @@ void test_dtb_bootargs_whole_words(void) {
     TEST_ASSERT(!scan(line, n, ""), "an empty token matches nothing");
     TEST_ASSERT(!scan(NULL, 4, net) && !scan(line, n, NULL), "absent arguments match nothing");
     TEST_ASSERT(!scan("   \t ", 5, net) && !scan(line, 0, "a"), "blank or empty bootargs match nothing");
+
+    static const char ended[] = "x\nthylacine.serial-sak=1\r\n";
+    TEST_ASSERT(scan(ended, sizeof(ended) - 1, sak), "the end of a line is no part of the word before it");
+}
+
+// A number on the command line, by the rule that joey reads it by.
+void test_dtb_bootargs_number(void) {
+    static const char name[] = "commit-interval=";
+    static const struct { const char *line; bool is; u32 gives; } rows[] = {
+        { "commit-interval=0", true, 0 }, { "commit-interval=00", true, 0 }, { "a commit-interval=5 b", true, 5 },
+        { "a\tcommit-interval=86400\n", true, 86400 }, { "commit-interval=007", true, 7 },
+        { "commit-interval=86401", false, 0 }, { "commit-interval=99999999999999999999", false, 0 },
+        { "commit-interval=", false, 0 }, { "commit-interval= 0", false, 0 }, { "commit-interval=0x0", false, 0 },
+        { "commit-interval=0,", false, 0 }, { "commit-interval=-1", false, 0 }, { "commit-interval=+0", false, 0 },
+        { "commit-interval=0 commit-interval=0", false, 0 }, { "commit-interval=0 commit-interval=x", false, 0 },
+        { "x.commit-interval=0", false, 0 }, { "x.commit-interval=9 commit-interval=0", true, 0 },
+        { "commit-interval", false, 0 }, { "", false, 0 },
+    };
+    for (u32 i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        u32 len = 0, got = 77;
+        while (rows[i].line[len]) len++;
+        bool is = dtb_bootargs_scan_number((const u8 *)rows[i].line, len, name, 86401u, &got);
+        TEST_ASSERT(is == rows[i].is, rows[i].line);
+        TEST_EXPECT_EQ(got, is ? rows[i].gives : 77u, rows[i].line);
+    }
 }

@@ -452,6 +452,36 @@ static const char *loom_setup_identity_fixture_run(void) {
 
 // The same rollback for a private ring. The default image refuses the held
 // setup as it refuses every private one.
+#ifdef LOOM_PRIVATE_QUALIFICATION
+// A private ring comes with its leaves (ARCH 6.5). It retires on a thread of its own, which
+// is what gives its pages back: each step waits for that.
+struct private_ring { struct Proc *p; struct loom_params kp; hidx_t fd; };
+static s64 private_ring_call(void *arg) {
+    struct private_ring *m = arg;
+    int rc = loom_private_setup_for_proc(m->p, 2, LOOM_SETUP_PRIVATE_SERVICE, &m->kp, &m->fd);
+    if (rc) (void)lp_settled();
+    return rc ? rc : (s64)m->kp.ring_va;
+}
+static void private_ring_undo(void *arg, u64 va) {
+    struct private_ring *m = arg;
+    (void)handle_close(m->p, m->fd);
+    (void)sys_burrow_detach_for_proc(m->p, va, m->kp.ring_size);
+    (void)lp_settled();
+}
+static const char *private_ring_leaves(void) {
+    struct private_ring m = { .p = test_proc_make() };
+    if (!m.p) return "a Proc for a private ring";
+    proc_test_link(m.p);
+    const s64 va = private_ring_call(&m);
+    if (va > 0) private_ring_undo(&m, (u64)va);
+    const char *error = va <= 0 ? "a private ring"
+        : test_comes_with_its_leaves(m.p, private_ring_call, private_ring_undo, &m, m.kp.ring_size, true);
+    proc_test_unlink(m.p);
+    test_proc_drop(m.p);
+    return error;
+}
+#endif
+
 static const char *loom_private_setup_identity_fixture_run(void) {
     struct loom_params kp = { 0 };
     hidx_t fd = -1;
@@ -506,6 +536,6 @@ static const char *loom_private_setup_identity_fixture_run(void) {
     BR(kept_va, "the private rollback spares a region mapped at the ring's VA");
     BR(retired && settled == base && !rings, "the rolled-back private ring retires and settles");
 #undef BR
-    return error;
+    return error ? error : private_ring_leaves();
 #endif
 }

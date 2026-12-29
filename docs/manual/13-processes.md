@@ -27,6 +27,10 @@ creator's charge is at its limit is stopped with an allocation failure. When
 the creator exits or runs `exec`, the next process to touch a new page of that
 memory takes over the whole charge.
 
+Memory that other processes lend to a process, such as the pixels of its windows,
+is counted apart from its charge and may be as large as its budget. A process
+started with a small budget can therefore be refused a window.
+
 ## In Practice
 
 ### Start a program
@@ -244,15 +248,33 @@ cat /ctl/memory
 now. `reserved` is the pages taken before the allocator opened, for the kernel's
 image and boot structures. `reserve` is the share kept for the kernel and its
 services. `pool` is the rest, the pages every user process may hold together.
-`charged` is what they hold now. The headroom is `pool` minus `charged`.
+`charged` is what they hold now, and with it the pages of `left` below that came out
+of the pool, which nobody gets again. The headroom is `pool` minus `charged`.
 
 `ledger` is the same pages as the memory accounts count them, and it reads the same as
 `charged` unless pages are being allocated or freed at that moment. `unpaired` counts the
-times an account's charges and refunds failed to match, and it should stay at 0. Accounts
-limit nothing yet, so neither figure changes what a process may hold. `overrefund` counts
+times an account's charges and refunds failed to match, and it should stay at 0. Neither
+figure changes what a process may hold. What an account may hold is limited only if the
+program that made it has set a limit. `overrefund` counts
 the times a process's own page, mapping or page-table count was refunded more than it
 held. Such a count stops at 0 rather than going below it, and `overrefund` should read 0
 too.
+
+On some boards the devices reach only a part of the memory. The kernel keeps 64 MiB of that
+part for the buffers of drivers, and `/ctl/memory` ends with three more lines. `devices` is
+the pages kept. `given` is the pages handed to drivers since the machine started. `left` is
+the pages whose holder is gone and that the kernel will not hand out again, because a device
+may still use them.
+
+Once a driver has learned where a buffer lies, the kernel never hands its pages to a second
+driver, because it cannot stop such a device. A driver that is restarted therefore takes new pages each time. A driver that finds
+no room receives `ENOMEM`, and restarting the machine makes the whole region free again.
+When a driver ends, the console names it and the size it leaves behind.
+
+On a machine without such a region the three lines appear only after a driver whose device the
+kernel cannot stop has learned where a buffer lies. `devices` then reads 0, and `given` counts
+the pages of all such buffers, those in use and those left behind. Once `given` reaches 16384
+pages, the kernel tells such a driver no further address and answers `ENOMEM`.
 
 ### Judge the headroom
 
@@ -261,14 +283,19 @@ for every process at once. When a process's charge would take the pool past its 
 kernel first reclaims the pages of cached file images that no process maps and
 then refuses: a program that asked for memory receives `ENOMEM`, and a program
 that touched a page it had reserved is terminated with a fault note. The kernel
-and its services are charged but never refused.
+and its services are charged but not refused, with one exception: a graphics buffer that
+the display's service makes for a program is refused as the program's own memory would be.
 
-A native program reserves its heap as address space and is charged for each page
-when it first touches that page, so at exhaustion a native program is usually
-terminated at a page rather than refused. The process terminated is the one
-whose touch found the pool full, which need not be the process that filled it,
-because the kernel does not choose which process to end. Its parent sees exit
-status 1, and the console line that reports the fault gives its process ID.
+A native program's heap asks for memory before it hands it out, so at exhaustion
+the program's request is refused. Most programs then stop with a message that
+names the size they asked for, and exit with status 1; a program that is written
+for it goes on. A page that is not the heap's, such as the next page of a
+growing stack, is charged when the program first touches it, and so is all
+memory of a program ported from another system. At such a page the program is
+terminated. The process terminated is the one whose touch found the pool full,
+which need not be the process that filled it, because the kernel does not choose
+which process to end. Its parent sees exit status 1, and the console line that
+reports the fault gives its process ID.
 
 ## Technical Details
 

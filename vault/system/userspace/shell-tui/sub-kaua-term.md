@@ -5,6 +5,7 @@ title: "kaua-term — the crash-isolated per-tile terminal and its record stream
 parent: moc-userspace-shell-tui
 code:
   - usr/kaua-term/src/cmdline.rs
+  - usr/kaua-term/src/key.rs
   - usr/kaua-term/src/lib.rs
   - usr/kaua-term/src/wire.rs
   - usr/kaua-term/src/main.rs
@@ -17,7 +18,7 @@ hazards: []
 abis: []
 design: ["docs/KAUA-TERM.md"]
 created: 2026-09-05
-updated: 2026-12-25
+updated: 2026-12-29
 ---
 ## Sealed terminal binding (October 1)
 
@@ -67,17 +68,20 @@ topology Y + the FEED-CELLS seam B).
 
 The library (`lib.rs` + `wire.rs`, host-buildable) is a pure event model:
 
-- `Producer::feed(vt, bytes, out)` turns a chunk of app output into `Record`s,
-  applying each byte's cell effect through the vt and emitting `CellDiff` /
-  `ScrollOff` / `Mode` / `Control` in the order the terminal produced them.
-- `Producer::feed_into(vt, bytes, out, sink)` is the same, but SHIPS through
-  `sink` whenever the cells held in `out` reach the bound — the form the bin
-  must use for bulk output.
-- `Producer::resized(vt, out)` resyncs the shadow screen after a geometry
-  change and emits `Control::WinsizeAck`, then the full diff: the ack tells
+- A `Producer` turns a chunk of app output into records, applying each byte's cell
+  effect through the vt and emitting `CellDiff` / `ScrollOff` / `Mode` / `Control`
+  in the order the terminal produced them. It keeps no record: each is encoded as a
+  frame, straight from the cells, where it waits to be written.
+- `Producer::feed_into(vt, bytes, write)` hands whole frames to `write`, in order, all
+  of a chunk's before it returns. The bin uses it. `feed(vt, bytes, out)` is the same for a
+  test: it decodes those frames into `Record`s, as `records(frames)` does.
+- `Producer::resize(vt, cols, rows, write)` resizes the vt and ships the rows that
+  left it, `Control::WinsizeAck`, then the whole screen: the ack tells
   halcyond this repaint is a resize's, which settles its own reflow's guess
-  (TC-1b; before it the record was defined, encoded and decoded, and never
-  sent).
+  (TC-1b). `reemit(vt, write)` ships a palette change.
+- `Room::take(cells, rows)` is a terminal's memory, or none if the system refuses a part;
+  `terminal(cols, rows, palette, room)` is a vt and its producer in it, and
+  `Producer::move_to(vt, room)` moves them to a larger one.
 - `wire::encode_record` / `parse_record` are the framed codec up (records) and
   `encode_input` / `FrameDecoder` down, with `MAX_FRAME` = 4 MiB the decoder's
   hard bound and `MAX_TITLE` = 256 the parse-time title cap. The DOWN channel
@@ -116,7 +120,11 @@ a bell, an OSC, an alt-screen enter/leave — having applied the byte's cell
 effect. The producer flushes a pending `CellDiff` before acting on each
 boundary, so the ORDER between records is guaranteed: a Beacon zone frame lands
 between exactly the cells it separates, a scrolled row precedes the screen that
-no longer holds it. Consecutive scrolls coalesce into one `ScrollOff`.
+no longer holds it. Consecutive scrolls coalesce into one `ScrollOff`. A `CellDiff`
+follows every `ScrollOff`, or a run of them, also when no cell, cursor or flag is
+another than before (`scrolled`; a program that says one line over and over): until it
+comes the consumer takes the rows that left for the first ones of its grid
+([[sub-halcyond]]), and without it the screen would lose them for good.
 
 **A whole-screen erase is three records, in an order the tile depends on
 (TC-1, HALCYON 14.13).** The vt hands the erased screen over as ordinary `Scroll`
@@ -154,19 +162,17 @@ The number of rows a chunk yields is the VT's to decide, not the chunk's size:
 ~30K rows (tens of MiB of cells) before a single byte is written. Two bounds
 close this, and both had to be found the hard way (rounds 2-3):
 
-- `scroll_cap()` = `min(MAX_FRAME/2, SCROLL_ACC_BYTES = 256 KiB) / per_row`,
-  where a row costs `cols * size_of::<Cell>()` — the in-memory `Cell`, not the
-  wire cell (B-F1/F2), so the cap bounds the actual heap the accumulated rows
-  occupy. It bounds ONE `ScrollOff` so it fits the consumer's 4 MiB decoder AND
-  the producer's own heap (a record is held as cells, serialized, then framed —
-  three copies).
-- `feed_into`'s sink ships (serialize + write + clear `out`) whenever
-  `cells_in(out)` — ScrollOff rows PLUS CellDiff entries — reaches
-  `SCROLL_ACC_BYTES`, checked after EVERY boundary. The check must count every
-  record class that scales with the screen: alt-screen enter/leave each push a
-  FULL screen diff, and eight bytes of `?1049h`/`?1049l` per toggle made a
-  4 KiB read 512 screens (45 MiB at 128x36) until round 3 F1 folded them into
-  the same trigger. A bound on one class is not a bound.
+- `scroll_cap()` = `SCROLL_ACC_BYTES` (256 KiB) `/ per_row`,
+  where a row costs `cols * size_of::<Cell>()` — the in-memory `Cell`, larger than the
+  wire cell (B-F1/F2). It bounds ONE `ScrollOff` so it fits the consumer's 4 MiB decoder AND
+  the producer's own buffer.
+- Before a long frame begins (a `ScrollOff`, a diff, a whole screen), `ship` writes what
+  waits if that is `SHIP_BYTES` = 64 KiB or more. So `out` never holds more than
+  `out_bytes(cells, rows)`: 64 KiB, the longest frame, and a few controls. It counts bytes,
+  so every record class is in it: alt-screen enter/leave each send a
+  FULL screen, and eight bytes of `?1049h`/`?1049l` per toggle made a
+  4 KiB read 512 screens (45 MiB at 128x36) while the bound was one on rows
+  (round 3 F1). A bound on one class is not a bound.
 
 **The alt screen against a one-grid consumer.** The consumer keeps ONE grid,
 so an alt-screen enter must push a full CellDiff of blank rows (to overwrite
@@ -180,12 +186,51 @@ row sent with the alt's flags showed broken in two (TC-1b round 8).
 
 **Resize ordering vs a SIGWINCH repaint.** `apply_resize` runs BEFORE and AFTER
 the parked master read (B-F6: the bytes that read returns are usually the app's
-SIGWINCH repaint at the NEW size). It first drains the vt's pending boundaries
-through `Producer::drain_pending` — ROWS ONLY, no screen diff, because the
-shadow still holds the old geometry and a diff against it would address the new
-cells at the old pitch whenever the cell count is unchanged (round 3 F3:
-80x24 -> 96x20) — so a shrink's scrolled-off rows precede the resized screen's
-full diff in one emit, then `resized` resyncs the shadow.
+SIGWINCH repaint at the NEW size). `Producer::resize` sends the rows that a shrink scrolls off first, with no
+diff of the screen before them: the shadow still has the old geometry, and a diff against it would address the
+new cells at the old pitch whenever the cell count is unchanged (round 3 F3: 80x24 -> 96x20). Then the
+ack, then the whole screen, all in one emit.
+
+**A terminal's memory is fixed, and had before the program starts (S29-619).** At its account's limit a page that is refused
+ends a process, and this one is a terminal with everything in it. So nothing that a program prints may need one. All
+that depends on the terminal's size is in a `Room`:
+
+| buffer | size |
+|---|---|
+| the vt's two screens, the rows on their way out, one screen to spare | four screens of 20-byte cells, and their row flags |
+| the producer's shadow | one screen |
+| `out`, the frames that wait | 64 KiB, the longest frame, 4 KiB |
+
+That is about 0.7 MiB at 120x36 and 2.1 MiB at 240x70. `Room::take` asks for each part with `try_reserve_exact`, so a
+refusal is an answer and nothing stays held. A resize within the cells and rows of the room cuts each screen anew into the
+spare one ([[sub-lib-vt]]) and takes nothing. What is left are small blocks that come and go: a reply, a Beacon frame, the
+frame that the listening thread reads. For those `take` holds 128 KiB while it takes the rest and then gives them to the heap.
+
+`main` takes the room, reserves the input thread's stack and commits it (memory that is not lazy cannot be committed: S29-626), and calls `memory::have_own` for 64 KiB of its own stack, the
+variables and the program's own pages. If any part is refused, the terminal says that memory is short, with its pid and in one
+write that asks for none (`say_short`), and starts all the same, on what it has; it ends if it is refused more.
+
+**A larger size is had first (S29-620).** The input thread hears of a new size. If the room is too small, it takes a larger one, and only
+then posts both and sets the winsize; the output thread moves in before it resizes. While there is no memory for it, the terminal and
+its programs keep the size they have, halcyond drops the cells outside the tile, the user is told on the console, and it is tried again
+every half second. A room never shrinks: a pane that was split can have its size back.
+
+A rehearsal of the costliest output on a scratch terminal came first (179c4fada) and is gone: it relied on what the heap
+happens to keep, and round 15 found output that it had not rehearsed.
+
+**One table says what a key is to a program (`key.rs`).** `map_key` turns the
+compositor's key event (evdev code, composed rune, modifiers) into a `KeyEvent`;
+`encode_key` makes the bytes. A rune holds its Shift and Ctrl already and keeps
+Alt only where a parser reads ESC before it as Alt. A key without a rune (the
+arrows, Home, End, the page keys, Insert, Delete, F1 to F12) carries all three,
+named in its own sequence; Shift+Tab is `BackTab`. halcyond sends the `KeyEvent`
+down to a tile's terminal, which knows DECCKM. The console renderers, halcyond's
+and [[sub-aurora]], write `key_bytes` to `/dev/consfeed`: the same bytes, with the
+cursor keys always in their normal form. Until 2026-12-28 there were three such
+tables, and none of them knew a function key. The consoles' two knew no modifier:
+Alt with a letter typed the letter there and is ESC and the letter now, as in a
+tile. A line that the kernel edits (a login name, a passphrase, `cat`) takes such
+bytes as text; login says so when it refuses one.
 
 ## Data structures
 
@@ -199,6 +244,12 @@ order of allocation (0 osc1936, 1 bell, 2 title, 3 exit, 4 winsize_ack, 5 osc7,
 6 screen_erased, 7 sync_begin, 8 sync_end).
 `Producer` holds a shadow screen (`cols x rows` cells) it diffs against; a
 `Scroll` never shifts it, because the tile's grid changes only by CellDiff.
+A CellDiff goes out when a cell, the cursor, the top flag or a wrap flag
+(`last_wrapped`) is not what was last emitted. The wrap flags were taken to
+change only with a cell of their own row; an erase of the screen from the start
+of a row ([[sub-lib-vt]]) clears the flag of the row above and may change no cell.
+The flags last sent are part of the terminal's `Room`, one a row, so keeping them asks
+the system for nothing while a program prints.
 
 `wire`: length-prefixed frames; `FrameDecoder` compacts its buffer and yields
 `Err(TooLarge)` on a declared length past `MAX_FRAME` (an unrecoverable stream
@@ -207,8 +258,10 @@ desync). `MAX_FRAME` = 4 MiB, `MAX_TITLE` = 256.
 The bin's shared state: libthyla-rs's growable `ThylaAlloc` ([[sub-thyla-heap]];
 until B-1c a fixed 32 MiB `ThylaAllocN`, because the 4 MiB default could not hold
 one capped `ScrollOff` and its two serializations -- B-F4),
-`typed: Mutex<Typed>`, what the master has not taken ([[sub-ptyhold]]), and two
-relaxed atomics — `app_cursor` and `pending_resize`. The input thread offers it
+`typed: Mutex<Typed>`, what the master has not taken ([[sub-ptyhold]]),
+`resize: Mutex<Resize>`, a size and the room for it, `palette: Mutex<Option<Palette>>`, the
+last one posted, and two atomics: `app_cursor`, relaxed, and `binding`, the identity that
+both threads swap (`rebind`, `unbind`). The input thread offers it
 again while it listens, so a resize or a `^C` behind a refused key is not held up. The
 output thread's replies go behind what is held; with nothing held they are written at
 once, with 200 tries, for the input thread may be asleep.
@@ -218,9 +271,13 @@ once, with 200 tries, for the input thread may be asleep.
 Two threads, a lock for each direction. The lock of `typed` serializes the
 input thread's key writes against the output thread's terminal replies (CPR,
 DSR, DA); a reply interleaved mid-keystroke would corrupt the app's stdin.
-Master reads are lock-free. The two atomics are benign by design: `app_cursor`
-(the input thread's key-encoding mode) and `pending_resize` (posted by input,
-applied on output) — a late observation costs one frame and self-corrects. A
+Master reads are lock-free. `app_cursor` (the input thread's key-encoding mode) is benign by
+design: a late observation costs one frame and self-corrects. `resize` is held for a swap only; a
+room that is replaced before it was fetched is freed outside it. `palette` is held for a move of 18
+colours: a palette crosses whole, and of several posted the last counts. In 18 atomics with a flag
+behind them the output thread could read half of one and half of the next, and
+`Vt::set_palette`, which goes by the value of a colour, would have made one colour of two for
+good. No test holds this: the hand-over is in the program, not in the crate's library. A
 zero-count master write is back-pressure: what is refused is held, and the lock is
 let go between two offers. Only a reply with nothing held is written with 200 tries a
 millisecond apart under the lock (B-F8).
@@ -256,11 +313,9 @@ tile shows the status rather than a dead grid.
 
 ## Performance
 
-The heap grows with the working set and gives it back. The three-copies cost of a record (cells
--> serialized -> framed) is what `scroll_cap` and the sink budget are sized
-against. The steady state is a `CellDiff` per boundary batch plus coalesced
-`ScrollOff`s; the sink bounds the transient working set to `SCROLL_ACC_BYTES`
-plus one capped record regardless of how much the app dumps at once.
+A record is encoded once, where it waits, and a diff compares the screen with the shadow once. The steady state is a
+`CellDiff` per boundary batch plus coalesced `ScrollOff`s; what waits is bounded by `out_bytes` regardless of how much the
+app dumps at once.
 
 ## Prosecution
 
@@ -274,18 +329,20 @@ plus one capped record regardless of how much the app dumps at once.
   past `MAX_TITLE` is truncated at parse. State the bytes.
 - **The bounds against a pathological app.** `ESC [ N S` (N rows per few
   bytes) and `?1049h`/`?1049l` toggles (a full screen per eight bytes) are the
-  amplifiers; `feed_into`'s sink must trigger on `cells_in` after EVERY
-  boundary, counting BOTH ScrollOff rows and CellDiff entries, or a 4 KiB read
-  piles tens of MiB before the first write.
+  amplifiers; what waits must be written before EVERY long frame begins, a
+  ScrollOff and a CellDiff alike, or a 4 KiB read piles tens of MiB.
+- **A buffer that is not in the `Room`.** Whatever grows with the terminal's size and is asked for while a program
+  prints ends the terminal at its account's limit. The host test names the size at which the heap asked.
 - **The alt screen vs a one-grid consumer.** Enter and leave each ship a full
   diff; a missing one leaves the alt's frame bleeding through the restored
   main or vice versa. The enter's pre-swap diff must carry `main_wrapped()`:
   with `wrapped()` the shell's last frame shows its soft-wrapped rows split
   until the blank lands (`alt_enter_carries_the_main_wrap`).
-- **The resize ordering.** `drain_pending` (rows only) must precede `resized`
-  (the full diff), or an equal-cell-count resize diffs the new cells at the old
-  pitch. The producer's shadow-length mismatch guard is a silent resync — a
-  belt only; the bin's call order never diffs across a geometry change.
+- **The resize ordering.** `Producer::resize` sends rows only until the ack, then the
+  whole screen, or an equal-cell-count resize diffs the new cells at the old
+  pitch. The producer's shadow-length mismatch guard is a silent resync — a belt only.
+- **A size before its memory.** The input thread must have the larger `Room` before it posts the size and sets the
+  winsize, and what it believes the terminal has (`have`) must be what every room it posted holds.
 - **The master-write lock.** The two writers (keys, terminal replies) must not
   interleave a single write; the back-pressure nap is held under the lock, so
   the CPR latency bound is the reason the nap is bounded.
@@ -309,8 +366,8 @@ plus one capped record regardless of how much the app dumps at once.
 - **fd 2 is inherited by the untrusted parser** (B-F11, OPEN): the parser process
   shares the parent's stderr rather than a null sink. `Stdio::Null` was missing in
   libthyla-rs until 2026-12-25 and works now; its use here is still owed.
-- **The encode-straight-into-`out` refactor** (one fewer copy per record) is
-  open; the bounds above hold without it.
+- **A terminal made larger at its account's limit** (S29-620): the new screens and longer lists are asked for
+  then, and a refusal ends the process.
 
 ## Caveats
 
@@ -318,13 +375,13 @@ plus one capped record regardless of how much the app dumps at once.
   in time. Whether the input thread has given its clipboard binding back before that (`unbind`), and with which
   status the process ends, no test asks; the process's end retires the binding in any case.
 
-- **`feed` accumulates the whole chunk's records; only the bin may use the
-  accumulating form through a shipping sink.** A new caller that feeds bulk
-  output through `feed` (not `feed_into`) re-opens the round-2 B2-F4 flood.
+- **`feed` decodes a whole chunk's records into a list; it is for tests.** A new caller that feeds bulk
+  output through it (not `feed_into`) re-opens the round-2 B2-F4 flood.
 - **The producer's shadow is `cols x rows` cells**; a length mismatch in
-  `emit_celldiff` resyncs silently. It is a guard only — the bin's call order
-  (`drain_pending` without a diff, then `resized`) never diffs across a
+  `changes` resyncs silently. It is a guard only: `resize` never diffs across a
   geometry change, equal cell counts included.
+- **`AltLeave` carries its row flags in a copy, a byte a row, that is not in the `Room`.** It comes out of the 128 KiB
+  for small blocks, which a terminal of tens of thousands of rows would exceed. No pane is that high.
 - **Currency (2026-09-28): this dossier was brought current for TC-1, TC-1b and FL-1 only.**
   The lib and wire changes between 2026-09-06 and 2026-09-22 (the PL-3/PL-4
   soft-wrap flags, `top_continues`, the OSC 7 report, the palette input) are
@@ -346,15 +403,18 @@ Malformed). FL-1 added `a_synchronized_frame_brackets_exactly_the_cells_written_
 `a_synchronized_frame_is_control_subtags_7_and_8_with_no_payload`. They pin: the codec round-trips + the malformed/oversize/truncated
 frames; the producer's boundary order; `bulk_scroll_splits_into_bounded_
 scrolloffs`; the alt-screen full diffs;
-`feed_into_ships_each_capped_scrolloff_so_a_chunk_never_piles_them_up` (the
-sink never holds more than the bound plus one capped record; the sink-less
-control accumulates everything — the one-variable pair);
-`feed_into_ships_alt_screen_full_diffs_too` (256 toggle pairs in one chunk);
 `a_shrink_ships_its_scrolled_off_rows_before_the_full_celldiff`;
 `an_equal_count_resize_ships_no_stale_geometry_diff` (exactly [ScrollOff,
-WinsizeAck, CellDiff(full)]; the ack comes between the rows and the repaint). The bin's use of the sink and the resize call order are
+WinsizeAck, CellDiff(full)]; the ack comes between the rows and the repaint). The bin's two threads are
 guest-only. In-guest: `ls-gfx-session` (the tile spawn, the ingest, the
 caps-probe, the zoom survival, the lone-tile and 1264/1280 geometry legs).
+
+The fixed memory has these (2026-12-26). They run on the guest's own heap ([[sub-thyla-heap]], a dev-dependency) in place of
+the test program's, for that thread, over a backend that counts and can refuse. `a_terminal_in_its_room_asks_the_system_for_nothing_more`: at
+fifteen sizes from 1x1 to 548x154, output of every kind, sizes within the room and other colours commit nothing, and the small blocks stay
+under three quarters of what is kept for them; without a room the same output does commit. `a_larger_size_is_had_first_and_then_moved_to` compares
+what is shipped with a terminal that has no room. `a_room_that_is_refused_in_part_is_not_held` refuses after each 64 KiB.
+`what_a_chunk_yields_is_written_as_it_forms` bounds each write. Twelve planted faults turn them red.
 
 ## Provenance
 (generated -- incoming `touched` backlinks, newest first; never hand-written)

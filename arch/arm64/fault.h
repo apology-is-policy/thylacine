@@ -159,6 +159,13 @@ enum fault_result arch_fault_handle(const struct fault_info *fi);
 
 struct Proc;
 struct page;
+struct Vma;
+struct user_stock;
+
+// Put the page at `vaddr` of `vma` in, as a write of the program's would, with whatever
+// that takes from `stock` (burrow_commit). `vma` is plain lazy memory that may be written,
+// and the caller holds p->as->lock. False: the stock is short, and nothing was put in.
+bool userland_put_in(struct Proc *p, struct Vma *vma, u64 vaddr, struct user_stock *stock);
 
 enum fault_result userland_demand_page(struct Proc *p,
                                        const struct fault_info *fi);
@@ -186,5 +193,12 @@ extern void (*g_file_mint_probe_for_test)(struct Proc *p, struct Burrow *v);
 // Every I-cache sync of a filled FILE page (the single and the cluster fill).
 extern u64 g_file_fill_syncs_for_test;
 #endif
+
+#ifdef KERNEL_TESTS
+// What a kernel fault at the address is called: the guard that it lies in, NULL outside of
+// all of them, and whether it is in the image.
+const char *stack_guard_overflow_msg(u64 addr);
+bool addr_is_kernel_image(u64 addr);
+#endif // KERNEL_TESTS
 
 #endif // THYLACINE_ARCH_ARM64_FAULT_H

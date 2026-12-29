@@ -8,6 +8,7 @@ code:
   - usr/lib/libdriver/src/manifest.rs
   - usr/lib/libdriver/src/resource.rs
   - usr/lib/libdriver/src/driver.rs
+  - usr/lib/libdriver/src/clock.rs
 audit: hard
 guarded-by: [inv-i34]
 validated-by: [prose, gate-smp]
@@ -16,7 +17,7 @@ hazards: []
 abis: []
 design: ["docs/MENAGERIE.md section 6"]
 created: 2026-08-03
-updated: 2026-12-25
+updated: 2026-12-29
 area: userspace
 ---
 ## A refused probe (2026-12-15; COMPOSITOR-SUPERVISION.md section 3)
@@ -66,6 +67,28 @@ Externally: `Manifest::parse` is total (any input yields a `Manifest` or
 does not have; the codec round-trips exactly; and `run::<D>()` never returns.
 
 ## Mechanism
+
+### A clock for the device thread (2026-12-29)
+
+`driver::Clock` is opt-in. The CM4 owner and card server require an
+advancing monotonic clock before their first mapping. A clock acquired
+in probe has one history on the device thread. Positive timed waits
+that expire must advance it. The pure `clock::Progress` bounds equal
+samples during a spin and excludes zero, rollback and the last hour
+of the counter to leave room for deadline arithmetic.
+
+Use [[sub-libthyla-rs]]'s `ordered_monotonic_ns` for each counter
+sample, including both startup samples. Keep ISB at the read itself.
+Do not infer ordering from elapsed instructions or extend this guarantee
+to device accesses. `tools/test-board-guards.py --mutants` checks the pure
+progress decisions. The board packers check linked instructions in
+both drivers independently of those tests.
+
+Failure at acquisition returns Hardware. A later bad sample exits the
+whole driver with EXIT_SERVE, even inside controller setup. No message,
+allocation or attempt to resume a partly issued operation comes first.
+This changes neither the grant nor drivers that do not request the clock.
+See `docs/BOARD-CARD-WARDEN.md` for the two callers and tests.
 
 ### The intersection: the manifest selects, the node supplies
 
@@ -131,7 +154,7 @@ closed on both). See [[sub-warden]] for the name→bit resolution and the I-2 ch
 
 ### Which standing drivers are kept
 
-`serves = "none"` says that the driver posts no service. Two questions are asked of a manifest
+`serves = "none"` says that the driver posts no service. `SHUTDOWN_KEEPER` is a name under which the warden itself starts a driver, for no device and with an empty grant ([[sub-shutdown]]). Two questions are asked of a manifest
 in one place each: `serves_a_name`, by which the warden gives the right to post, and `is_kept`:
 persistent, a restart policy other than `never`, and either no name or `clients = reopen`. That
 word (`reopen`; the default is `lost`) says that whoever mounted the name opens it again. Any

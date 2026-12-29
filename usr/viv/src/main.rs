@@ -106,6 +106,17 @@ fn open_from_root(path: &str, omode: u32) -> i64 {
     unsafe { t_open(T_WALK_OPEN_FROM_ROOT, path.as_ptr(), path.len(), omode) }
 }
 
+/// The device that an open file lies on (`struct t_stat`'s devno).
+fn device_of(fd: i64) -> Option<u64> {
+    let mut st = [0u64; 11];
+    (unsafe { t_fstat(fd, st.as_mut_ptr().cast()) } == 0).then_some(st[10])
+}
+
+/// Whether `net` is a tree of its own, and not a directory of a disk that `beside` lie on.
+fn mounted_apart(net: i64, beside: &[i64]) -> bool {
+    device_of(net).is_some_and(|net| beside.iter().all(|&fd| device_of(fd).is_some_and(|d| d != net)))
+}
+
 /// Read a whole file, bounded. None on open failure, over-bound, or any read
 /// error.
 fn read_file_bounded(path: &str, cap: usize) -> Option<Vec<u8>> {
@@ -686,6 +697,13 @@ fn run(bundle: &str, stdio_born: bool, notes: Option<&Notes>) -> Result<i64, Str
         if fd < 0 {
             fail!("manifest grants /net but /net is unreachable");
         }
+        // A start without a network leaves the directory of an earlier one.
+        let top = open_from_root("/", T_OPATH);
+        let apart = mounted_apart(fd, &[top, rootfs]);
+        let _ = unsafe { t_close(top) };
+        if !apart {
+            fail!("manifest grants /net but no network is mounted there");
+        }
         fd
     } else {
         -1
@@ -695,6 +713,20 @@ fn run(bundle: &str, stdio_born: bool, notes: Option<&Notes>) -> Result<i64, Str
         Ok(t) => t,
         Err(e) => fail!(e),
     };
+    // What is bound MNOEXEC. That rule goes by device: a source on the rootfs's own disk, a bare
+    // directory under a name whose tree is not mounted, would take exec from the entrypoint too.
+    let mut noexec: Vec<(&str, i64)> = Vec::new();
+    noexec.extend([("/proc", dio_proc), ("/sys", dio_sys), ("/env", env_dev)]);
+    noexec.extend(dev_leaves.iter().copied().zip(leaf_fds));
+    if net_root >= 0 {
+        noexec.push(("/net", net_root));
+    }
+    if let Some(t) = tty {
+        noexec.push(("/dev/tty", t));
+    }
+    if let Some((path, _)) = noexec.iter().find(|(_, fd)| !mounted_apart(*fd, &[rootfs])) {
+        fail!(format!("{path} here is a directory of the container's own disk, and no tree of its own"));
+    }
 
     // --- enter the container world -----------------------------------------
     if unsafe { t_chroot(rootfs) } != 0 {
@@ -705,20 +737,8 @@ fn run(bundle: &str, stdio_born: bool, notes: Option<&Notes>) -> Result<i64, Str
     // The recipe mounts (docs/VIVARIUM.md section 7.2). Every target is a
     // bake-provided anchor inside the rootfs; a missing anchor is a bundle
     // defect and fails the run closed.
-    let noexec = T_MREPL | T_MNOEXEC;
     let mut binds: Vec<(&str, i64, u32)> = Vec::new();
-    binds.push(("/proc", dio_proc, noexec));
-    binds.push(("/sys", dio_sys, noexec));
-    binds.push(("/env", env_dev, noexec));
-    for (i, path) in dev_leaves.iter().enumerate() {
-        binds.push((path, leaf_fds[i], noexec));
-    }
-    if net_root >= 0 {
-        binds.push(("/net", net_root, noexec));
-    }
-    if let Some(t) = tty {
-        binds.push(("/dev/tty", t, noexec));
-    }
+    binds.extend(noexec.iter().map(|&(path, fd)| (path, fd, T_MREPL | T_MNOEXEC)));
     if let Some(t) = tmp {
         binds.push(("/tmp", t, T_MREPL));
     }

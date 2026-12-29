@@ -61,6 +61,7 @@
 #include "../arch/arm64/timer.h"   // timer_now_ns (A-4a legate valid_until expiry)
 #include "../arch/arm64/uaccess.h"
 #include "../arch/arm64/uart.h"
+#include "../mm/devmem.h"
 #include "../mm/phys.h"           // B-1a': capacity_pool_pages (the default budget)
 #include "../mm/slub.h"
 #include <thylacine/addrspace.h>
@@ -612,16 +613,10 @@ static struct Proc *proc_alloc_id(struct AddrSpace *share, u32 page_budget, int 
 // re-checked under p->threads_lock at the swap). Returns the device count
 // for the regression tests.
 //
-// RESIDUAL (round-3 F1, trust-envelope): a driver that FULLY releases its
-// KObj_MMIO claim (SYS_BURROW_DETACH + close the fd) while the device is still
-// armed is invisible to BOTH walks. SYS_BURROW_DETACH reaches an MMIO map
-// wherever the driver placed it (ARCH 6.5's identity rule), so no placement
-// hides this; what bounds it is the envelope -- it is a malicious/buggy
-// CAP_HW_CREATE driver (the v1.0 envelope: kproc grants CAP_HW_CREATE only to
-// trusted drivers; stratumd maps-and-holds), the same posture as the
-// mmio_handle.c rng-slot residual. The structural close is a per-device
-// KObj_VIRTIO_DEV that resets at owner-death OR last-claim-drop (device-session
-// model; R3-F8, P5+), which closes this residual by construction.
+// A driver that has released its KObj_MMIO claim (SYS_BURROW_DETACH + close the
+// fd) while the device is still armed is in neither walk. Its device was stopped
+// then: kobj_mmio_free_internal resets what lies in the range before the claim
+// ends.
 //
 // The last addrspace_unref also runs walk (b), before its drain, and exec runs
 // walk (a) when its drop of the space it leaves is the last (proc_exec_replace).
@@ -872,6 +867,7 @@ void proc_free(struct Proc *p) {
     // exit precedes reap).
     handle_table_free(p->handles);
     p->handles = NULL;
+    devmem_say();               // what a driver has left behind, in one line
 
     // P6-pouch-signals-impl: release the note queue. Must run AFTER
     // handle_table_free so any devnotes_close fires before the queue is
@@ -1454,6 +1450,14 @@ void proc_page_refund(struct Proc *p, u64 as_id, u32 npages) {
     if (!p) return;
     irq_state_t s = proc_table_lock_acquire();
     if (p->as && p->as->id == as_id) addrspace_uncharge_pages(p->as, npages);
+    proc_table_lock_release(s);
+}
+
+void proc_page_refund_space(u64 as_id, u32 npages) {
+    irq_state_t s = proc_table_lock_acquire();
+    struct Proc *q = kproc();
+    while (q && !(q->as && q->as->id == as_id)) q = proc_walk_next(kproc(), q);
+    if (q) addrspace_uncharge_pages(q->as, npages);
     proc_table_lock_release(s);
 }
 
@@ -3093,9 +3097,10 @@ static bool proc_console_sak_from(struct Proc *seat, u64 generation) {
     // first, note second: a refused post (a Proc with no queue -- not a live
     // Proc, but the fail-safe costs one call) closes the episode again, because
     // an episode nobody was told about is a frozen console. The caught-note
-    // wake is the poster's duty under this lock (the interrupt path's
-    // discipline): a self-managing consumer blocked in an interruptible wait
-    // unwinds to read the note.
+    // wake is the poster's duty under this lock, as on the interrupt path. A
+    // consumer that reads its notes from a descriptor has been told by the post
+    // itself, and none of its waits unwinds for one: for it this is a kick of a
+    // thread that runs.
     if (!trusted_live)               why = "no trusted proc";
     else if (!cons_episode_armed())  why = "unarmed";
     else if (cons_episode_active())  why = "active";
@@ -4274,6 +4279,7 @@ int proc_note_thread(struct Proc *p, int tid, const char *name, struct Proc *sen
     // reader, and runs no handler: the note joins the queue. One that means a single
     // thread's wait says nothing there, and with no handler it is ignored.
     if (bit == (int)NOTE_BIT_THREADINT) return 0;
+    // An exec in between ends the marking, and the note then arms what any other would.
     int rc = notes_post(p, name, 0u, sender, false);
     if (rc == 0) {
         proc_interrupt_terminate_wake(p);
@@ -5676,8 +5682,8 @@ void proc_vouchers_end(struct Proc *p) {
 // (`close`); then the weft shares the kernel never claimed go with their I-30
 // pins (weft.tla ShareBoundedByFlow). The weft release follows the close, whose
 // first step quiesces the Proc's devices, because a pin can be a DMA or hostmem
-// Burrow's last reference (RW-7 R3-F1). The registries take only their own leaf
-// locks, so this runs with no lock held.
+// Burrow's last reference (RW-7 R3-F1). The registries take their own leaf locks and,
+// for a refund, the process table's, so this runs with no lock held.
 static void proc_exit_last_out(struct Proc *p, bool close) {
     srv_proc_exit_notify(p);
     if (close) {
@@ -5968,7 +5974,7 @@ void thread_exit_self(void) {
         if (p->live_threads != 1)
             extinction("thread_exit: a peer appeared during the last-out close");
         thread_commit_exiting_locked(t);
-        notes_exit_drop_locked(t);
+        notes_exit_drop_locked(t);      // nobody is left to take a note over
         proc_threads_unlock(p, s);
         // The status read at the decision above (#91: a group claim carries the
         // REAL exit byte, so a phenotype exit_group(N) reaches the parent's wait
@@ -6905,6 +6911,10 @@ void el0_birth_park(struct exception_context *ctx) {
     // resumed, and meets the note in the notes leg that follows this park
     // (DEBUG-FS-DESIGN 4.2, 5g).
     el0_stop_park(ctx, t, p, birth_park_wake_cond);
+}
+
+bool thread_stop_requested(const struct Thread *t) {
+    return t->proc && !t->stop_held && proc_stop_requested(t->proc);
 }
 
 // 8c-2 stop-of-a-sleeper (DEBUG-FS-DESIGN 5c.2): the nested stop park a

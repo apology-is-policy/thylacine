@@ -10,6 +10,7 @@ pinned-by:
   - "kernel/cons.c (cons_kernel_writer_begin/end -- the DELIVERY half)"
   - "docs/TOOLING.md §10"
 mirrors:
+  - "tools/board-boots.py (EXTINCTION: and the success line -- how a boot on a changed board ends)"
   - "tools/interactive/ls-halcyon-modes.exp (EXTINCTION: only — modal status and focus witness)"
   - "tools/interactive/ls-halcyon-hidden-storage.exp"
   - "tools/interactive/tapestry-storage.exp (EXTINCTION: only -- an SDL program and the storage probe, and who pays for their pixels)"
@@ -28,6 +29,7 @@ mirrors:
   - "tools/interactive/ls-display-follow-edid.exp (EXTINCTION: only)"
   - "tools/interactive/ls-display-stall.exp (EXTINCTION: only)"
   - "tools/interactive/ls-halcyon-session-media.exp"
+  - "tools/interactive/ls-halcyon-session-short.exp (EXTINCTION: only)"
   - "tools/interactive/ls-graphical-sak.exp"
   - "tools/interactive/ls-graphical-sak-states.exp"
   - "tools/interactive/ls-graphical-sak-recover.exp"
@@ -51,6 +53,9 @@ mirrors:
   - "tools/interactive/ls-graphical-sak-dead.exp (EXTINCTION: only -- the dead-engine seat witness)"
   - "tools/interactive/ls-graphical-sak-chained.exp (EXTINCTION: only -- two takeover waits in series, ended by the bound from the chord)"
   - "tools/interactive/ls-graphical-sak-blank.exp (EXTINCTION: only -- a restore that gives the compositor's frame up, told to the compositor)"
+  - "tools/interactive/card-lost.tcl (EXTINCTION: only -- what ls-gfx-card-lost, ls-gfx-console-card-lost and ls-graphical-sak-card-lost share)"
+  - "tools/interactive/ls-gfx-card-lost.exp (EXTINCTION: only -- the normal session's strip for two lost disks)"
+  - "tools/interactive/ls-graphical-sak-card-lost.exp (EXTINCTION: only -- the disks lost under a standing prompt)"
   - "tools/interactive/ls-gpu-sever.exp (EXTINCTION: only -- a latched gpu client ends the compositor's loop)"
   - "tools/interactive/ls-gpu-sever-boot.exp (EXTINCTION: only -- a compositor that dies under joey's boot check)"
   - "tools/interactive/ls-gpu-gap-late.exp (EXTINCTION: only -- a device that answers every command between two compositors late)"
@@ -63,15 +68,21 @@ mirrors:
   - "tools/interactive/gpu-stall.tcl (EXTINCTION: only -- a display device that answers nothing for seconds)"
   - "tools/interactive/ls-halcyon-session-stall.exp (EXTINCTION: only -- the same in a graphical session)"
   - "tools/interactive/ut-errors.exp (EXTINCTION: only -- ut's line for a command that is not started)"
+  - "tools/interactive/ls-last-line.exp (EXTINCTION: only -- a command's last line without a line break)"
+  - "tools/interactive/ls-halcyon-wheel.exp (EXTINCTION: only -- the wheel in a tile)"
+  - "tools/interactive/ls-halcyon-menu-click.exp (EXTINCTION: only -- a click in an object's menu)"
+  - "tools/interactive/ls-halcyon-tile-lost.exp (EXTINCTION: only -- a tile whose surface was taken)"
   - "tools/interactive/net-again.exp (EXTINCTION: only -- the network service is killed and comes back)"
   - "tools/interactive/net-again-boot.exp (EXTINCTION: only -- the same before the network is mounted)"
   - "tools/interactive/net-reset.exp (EXTINCTION: only -- nc and tcpproxy against a peer that answers and resets)"
   - "tools/interactive/net-refused.exp (EXTINCTION: only -- what a user may not set, and a fetch or a ping whose output nobody takes)"
+  - "tools/interactive/ls-weft-flows.exp (EXTINCTION: only -- a flow's ring in a user's programs, over the guest's own loopback)"
   - "tools/interactive/ls-gfx-mode.exp (EXTINCTION: only -- a session's shell may not set the display's mode)"
   - "tools/interactive/ls-nora-kept.exp (EXTINCTION: only -- files the editor cannot read or save)"
   - "tools/interactive/nora-size.exp (EXTINCTION: only -- the terminal's answer to the editor's question for its size, and keys held down)"
   - "tools/interactive/nora-tile.exp (EXTINCTION: only -- the editor in a tile that is resized)"
   - "tools/interactive/tile-follow.exp (EXTINCTION: only -- prowl and quarry in a tile that is resized, and behind the shell)"
+  - "tools/interactive/ls-halcyon-ballast.exp (EXTINCTION: only -- a graphical session whose memory account has a limit)"
   - "tools/interactive/ls-halcyon-relief.exp (EXTINCTION: only -- a graphical session whose memory account has a limit)"
   - "tools/interactive/ls-halcyon-footprint.exp (EXTINCTION: only -- what a session takes over a long run)"
   - "tools/interactive/ls-halcyon-under-pressure.exp (EXTINCTION: only -- a compositor's restart and the trusted path with little memory)"
@@ -84,6 +95,7 @@ mirrors:
   - "tools/interactive/ls-system-disk.exp (EXTINCTION: only -- the system's files on a disk of their own, behind the host owner's)"
   - "tools/interactive/ls-system-disk-no.exp (joey exited non-zero -- a start with the wrong system disk)"
   - "tools/interactive/ls-power.exp (EXTINCTION: only -- the machine switching itself off, and a press during the start)"
+  - "tools/interactive/ls-power-cut.exp (EXTINCTION: only -- what was written is there after a cut of the power)"
   - "tools/interactive/ls-power-session.exp (EXTINCTION: only -- the machine switching itself off under a graphical session)"
   - "tools/warp/warp-pair-restart.exp (EXTINCTION: only -- a display broker started after one that was ended)"
   - "tools/interactive/ls-mac-line.exp (EXTINCTION: only -- the line to the Mac, /srv/mac, against a fake app)"
@@ -145,7 +157,6 @@ mirrors:
   - "tools/interactive/ls-gfx-session.exp"
   - "tools/interactive/ls-halcyon-instrument.exp"
   - "tools/interactive/ls-halcyon-session-instrument.exp"
-  - "tools/interactive/ls-halcyon-session-boosty.exp (EXTINCTION: only -- the browser's window in a session tile)"
   - "tools/interactive/ls-gfx-session-image.exp"
   - "tools/interactive/ls-halcyon.exp"
   - "tools/interactive/pty-4.exp"
@@ -165,6 +176,7 @@ mirrors:
   - "tools/interactive/ls-gfx-dosbox-input.exp"
   - "tools/interactive/ls-gfx-dosbox-tombraider.exp"
   - "tools/interactive/ls-gfx-throttle.exp"
+  - "tools/interactive/ls-gfx-windows.exp"
   - "tools/interactive/im1-sak-lever.exp"
   - "tools/interactive/im3-lex-curiata.exp"
   - "tools/interactive/ls-serial-sak-typeahead.exp"
@@ -185,7 +197,7 @@ literal-mentions:
   - "tools/interactive/go8d.exp (a prose note)"
   - "tools/check-console-lines.py (exempts the base line by its text; a reword only drops the exemption, and the check then fails)"
 created: 2026-08-01
-updated: 2026-12-28
+updated: 2026-12-26
 ---
 ## The surface
 
@@ -228,7 +240,7 @@ guard, not by `extinction()`), and, since 2026-10-14, `EXTINCTION: peer chatter:
 this banner must reach the wire whole` (`extinction_peer_chatter`, which
 `whole_line_for` matches as an entire line, so a banner torn by a peer's
 console byte fails it), and, since 2026-10-26, `EXTINCTION: CSPRNG unseeded:
-neither RNDR nor a virtio-mmio virtio-rng gave the boot reseed entropy;
+no source gave the boot reseed entropy;
 refusing to start userspace` (`no_entropy`, printed by `kernel/main.c`'s vote-18 refusal
 on a launch with no strong entropy source), and, since 2026-10-27, `EXTINCTION:
 unhandled kernel alignment fault` (`vbar_pre_reloc` and `vbar_pre_mmu`, printed by

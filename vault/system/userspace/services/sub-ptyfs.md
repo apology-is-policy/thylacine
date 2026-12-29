@@ -364,8 +364,11 @@ The global FRAME coalescing that a compositor needs has no analogue here
   shared kernel mount arrives as SYSTEM.
 - **A ^D goes with the line mode it was typed in, also from its writer's hands.** What a
   line mode refuses comes again in the next write, for our hosts hold it ([[sub-ptyhold]]).
-  If a `^D` is among it, `Pts.refused` keeps its length (at most 4096) and a sum, and the
-  next write that begins with those bytes is that offer. Leaving the line mode marks them
+  If a `^D` is among it, `Pts.refused` keeps its length and a sum, and the next write that
+  begins with those bytes is that offer. A host holds more than 4096 bytes while its program
+  may still read, and cuts to 4096 when it takes it for deaf, so the sum of the first 4096 is
+  kept beside: until 2026-12-26 only those were remembered, and a `^D` behind them became a key
+  (S29-589). Leaving the line mode marks them
   `gone`: a `^D` among those is dropped, at the raw prompt and in the next job's line mode
   too (S29-575). A bare count was wrong (S29-573), for a writer may drop what was refused
   and send other bytes. One that drops a lone `^D` and sends another loses that one key.

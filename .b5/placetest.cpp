@@ -1,6 +1,304 @@
+// These questions also compile alone with -std=c++20 -fsyntax-only and Shared/thylacine on the include path.
+#include "WorkerOwnership.h"
+
+namespace WorkerOwnershipTests {
+
+using namespace WebKit::WorkerOwnership;
+
+struct Worker {
+    unsigned identifier;
+    constexpr unsigned webProcessIdentifier() const { return identifier; }
+};
+
+struct Load {
+    Worker requester;
+    constexpr const Worker& connectionToWebProcess() const { return requester; }
+};
+
+constexpr Worker owner { 7 };
+constexpr const Worker* disconnected = nullptr;
+static_assert(mayUseNavigationPreload(&owner, Load { { 7 } }));
+static_assert(!mayUseNavigationPreload(&owner, Load { { 8 } }));
+static_assert(!mayUseNavigationPreload(disconnected, Load { { 7 } }));
+
+struct Domain {
+    unsigned value;
+    constexpr bool isEmpty() const { return !value; }
+    constexpr bool operator==(const Domain&) const = default;
+};
+
+struct Site {
+    Domain name;
+    constexpr Domain domain() const { return name; }
+};
+
+struct Process {
+    bool local;
+    bool committed;
+    struct Grants { Site second[2]; } grants;
+    constexpr const Grants& allowedFirstPartiesForCookiesData() const { return grants; }
+    constexpr bool hasCommittedAnyProvisionalLoads() const { return committed; }
+    constexpr const Process& localPlace() const { return *this; }
+    constexpr bool isGiven() const { return local; }
+};
+
+constexpr Domain here { 1 }, elsewhere { 2 }, empty { 0 };
+constexpr Process process(bool local, bool committed, Domain first, Domain second)
+{
+    return { local, committed, { { Site { first }, Site { second } } } };
+}
+
+constexpr auto oneSite = process(false, true, here, empty);
+static_assert(mayRunWorkersOfSite(oneSite, here));
+static_assert(!mayRunWorkersOfSite(oneSite, elsewhere));
+static_assert(!mayRunWorkersOfSite(process(true, true, here, empty), here));
+static_assert(!mayRunWorkersOfSite(process(false, true, here, elsewhere), here));
+static_assert(!mayRunWorkersOfSite(process(false, true, elsewhere, here), here));
+static_assert(mayRunWorkersOfSite(process(false, false, empty, empty), here));
+static_assert(!mayRunWorkersOfSite(process(false, true, empty, empty), here));
+static_assert(!mayRunWorkersOfSite(process(false, false, elsewhere, empty), here));
+
+struct Key { Domain first; unsigned second; };
+struct Shared {
+    bool fetched;
+    Domain domain;
+    struct Result { struct Policy { unsigned value; } crossOriginEmbedderPolicy; } result;
+    bool connected;
+    constexpr bool didFinishFetching() const { return fetched; }
+    constexpr Domain topRegistrableDomain() const { return domain; }
+    constexpr const Result& fetchResult() const { return result; }
+    constexpr bool contextConnection() const { return connected; }
+};
+constexpr Key pending { here, 1 };
+static_assert(waitsForSharedHost(Shared { true, here, { { 1 } }, false }, pending));
+static_assert(!waitsForSharedHost(Shared { false, here, { { 1 } }, false }, pending));
+static_assert(!waitsForSharedHost(Shared { true, elsewhere, { { 1 } }, false }, pending));
+static_assert(!waitsForSharedHost(Shared { true, here, { { 2 } }, false }, pending));
+static_assert(!waitsForSharedHost(Shared { true, here, { { 1 } }, true }, pending));
+
+} // namespace WorkerOwnershipTests
+
+#ifdef EACH
 // Put behind the rule and its faulty copies by placetest.sh.
+#include "NavigationIdentifierPolicy.h"
+#include "OwnOrigin.h"
+#include "SizeInMemory.h"
+#include <WebCore/MessagePortChannelRegistry.h>
+#include <WebCore/PublicSuffixStore.h>
+#include <WebCore/RegistrableDomain.h>
+#include <array>
 #include <cstdio>
 #include <wtf/MainThread.h>
+
+static unsigned wrongSiteAnswers()
+{
+    using namespace WebCore;
+    unsigned wrong = 0;
+    auto check = [&](bool ok, const char* name) {
+        if (!ok) {
+            printf("PLACE wrong site: %s\n", name);
+            ++wrong;
+        }
+    };
+    auto site = [&](const char* host, const char* expected) {
+        URL url { makeString("https://"_s, String::fromUTF8(host), '/') };
+        RegistrableDomain result { url };
+        check(url.isValid() && url.host() == String::fromUTF8(host) && result.string() == String::fromUTF8(expected), host);
+        return result;
+    };
+    check(site("example.com.", "example.com.") == site("a.example.com.", "example.com."), "com siblings with dot");
+    check(site("example.com", "example.com") == site("a.example.com", "example.com"), "com siblings");
+    auto a = site("a.co.uk.", "a.co.uk.");
+    auto plain = site("a.co.uk", "a.co.uk");
+    check(a != site("b.co.uk.", "b.co.uk."), "co.uk siblings with dot");
+    check(plain != site("b.co.uk", "b.co.uk"), "co.uk siblings");
+    check(a == site("x.a.co.uk.", "a.co.uk."), "co.uk child with dot");
+    check(plain == site("x.a.co.uk", "a.co.uk"), "co.uk child");
+    check(a != site("co.uk.", "co.uk."), "public suffix with dot");
+    check(plain != site("co.uk", "co.uk"), "public suffix");
+    check(a != plain, "different final dots");
+    check(site("a.github.io.", "a.github.io.") != site("b.github.io.", "b.github.io."), "private suffix with dot");
+    check(site("a.github.io", "a.github.io") != site("b.github.io", "b.github.io"), "private suffix");
+    check(site("localhost.", "localhost.") != site("localhost", "localhost"), "localhost");
+
+    auto& store = PublicSuffixStore::singleton();
+    check(store.isPublicSuffix("co.uk."_s) && store.isPublicSuffix("co.uk"_s), "direct suffix");
+    check(store.isPublicSuffix(".co.uk."_s) && store.isPublicSuffix(".co.uk"_s), "cookie domain");
+    check(!store.isPublicSuffix("a.co.uk."_s) && !store.isPublicSuffix(".a.co.uk."_s), "registrable domain");
+    check(store.topPrivatelyControlledDomain("co.uk."_s).isEmpty(), "bare suffix");
+    check(store.topPrivatelyControlledDomain(".a.co.uk."_s) == "a.co.uk."_s, "cookie site");
+    check(store.topPrivatelyControlledDomain("127.0.0.1"_s) == "127.0.0.1"_s, "IPv4");
+    check(store.topPrivatelyControlledDomain("::1"_s) == "::1"_s, "IPv6 literal");
+    site("[::1]", "[::1]");
+    check(store.topPrivatelyControlledDomain("."_s).isEmpty() && store.topPrivatelyControlledDomain("..."_s).isEmpty(), "only dots");
+    check(store.topPrivatelyControlledDomain("a.co.uk.."_s).isEmpty(), "repeated final dots");
+    check(store.domainWithoutPublicSuffix("x.a.co.uk."_s) == "x.a"_s, "labels before suffix");
+    check(store.publicSuffix(URL { "https://x.a.co.uk./"_s }) == "co.uk."_s, "URL suffix");
+    return wrong;
+}
+
+static unsigned wrongVaryAnswers()
+{
+    HashMap<String, String> headers;
+    uint64_t expected = 0;
+    unsigned wrong = WebKit::sizeOfVaryHeaders(headers) != 0;
+    for (unsigned i = 0; i < 256; ++i) {
+        auto key = makeString("x-vary-"_s, i);
+        auto value = makeString("answer-"_s, i);
+        headers.add(key, value);
+        expected += WebKit::costOfEntry + key.sizeInBytes() + value.sizeInBytes();
+        wrong += WebKit::sizeOfVaryHeaders(headers) < expected;
+    }
+    return wrong;
+}
+
+static unsigned wrongPortAnswers()
+{
+    using namespace WebCore;
+    unsigned wrong = 0;
+    auto check = [&](bool ok, const char* name) {
+        if (!ok) {
+            printf("PLACE wrong port: %s\n", name);
+            ++wrong;
+        }
+    };
+    MessagePortChannelRegistry registry;
+    ProcessIdentifier sender { 1 }, destination { 2 };
+    MessagePortIdentifier a { sender, PortIdentifier { 1 } };
+    MessagePortIdentifier b { sender, PortIdentifier { 2 } };
+    MessagePortIdentifier unseen { sender, PortIdentifier { 3 } };
+    std::array pair { TransferredMessagePort { a, b } };
+    std::array unknown { TransferredMessagePort { unseen, b } };
+
+    registry.didCreateMessagePortChannel(a, b);
+    check(!registry.mayHandOver(pair, sender), "still held");
+    registry.didDisentangleMessagePort(a);
+    registry.recordPendingTransferOrigin(a, sender);
+    check(registry.mayHandOver(pair, sender), "released");
+    registry.recordPendingTransferDestination(a, destination);
+    check(!registry.claimPendingTransferDestination(a, sender), "other recipient");
+    check(registry.claimPendingTransferDestination(a, destination), "intended recipient");
+    check(!registry.claimPendingTransferDestination(a, destination), "already claimed");
+    registry.didEntangleLocalToRemote(a, b, destination);
+
+    check(registry.mayHandOver(unknown, sender), "unknown port has no sender claim");
+    registry.recordPendingTransferDestination(unseen, destination);
+    check(!registry.claimPendingTransferDestination(unseen, destination), "unknown port has no destination");
+    registry.didDisentangleMessagePort(b);
+    registry.recordPendingTransferOrigin(b, sender);
+    std::array twice { TransferredMessagePort { b, a }, TransferredMessagePort { b, a } };
+    check(!registry.mayHandOver(twice, sender), "twice in one message");
+    registry.recordPendingTransferDestination(b, destination);
+    registry.didCloseMessagePort(a);
+    registry.didCloseMessagePort(b);
+    check(!registry.existingChannelContainingPort(b), "last endpoint closed");
+    check(!registry.claimPendingTransferDestination(b, destination), "retired destination");
+    registry.recordPendingTransferDestination(b, destination);
+    check(!registry.claimPendingTransferDestination(b, destination), "closed channel");
+    return wrong;
+}
+
+static unsigned wrongWebsiteAnswers()
+{
+    unsigned wrong = 0;
+    auto check = [&](const char* protocol, const char* host, std::optional<uint16_t> port, bool expected) {
+        WebCore::SecurityOriginData origin { String::fromUTF8(protocol), String::fromUTF8(host), port };
+        if (WebKit::isWebsite(origin) != expected) {
+            printf("PLACE wrong website: %s %s port %u\n", protocol, host, static_cast<unsigned>(port.value_or(0)));
+            ++wrong;
+        }
+    };
+    for (auto host : { "example.com", "sub.example.com", "localhost", "127.0.0.1", "[::1]", "xn--bcher-kva.example", "example.com." }) {
+        check("http", host, std::nullopt, true);
+        check("https", host, 8443, true);
+    }
+    check("http", "example.com", 80, false);
+    check("https", "example.com", 443, false);
+    check("file", "process 1", std::nullopt, false);
+    check("ftp", "example.com", std::nullopt, false);
+    for (auto host : { "", "Example.com", "a b", "a/b", "a?b", "a#b", "a@b", "a:42", "a%62" })
+        check("https", host, std::nullopt, false);
+    return wrong;
+}
+
+namespace NavigationIdentifierTests {
+
+// Keep WebCore's URL parsing and comparison. Only the objects that would need a live page are stand-ins.
+struct Request {
+    URL address;
+    const URL& url() const { return address; }
+};
+
+struct Navigation {
+    Request request;
+    bool fromBrowser { true };
+    bool history { false };
+    bool reload { false };
+    bool alreadyAsked { false };
+    const Request& currentRequest() const { return request; }
+    bool isFromAPIClientRequest() const { return fromBrowser; }
+    bool targetItem() const { return history; }
+    bool reloadItem() const { return reload; }
+    bool lastNavigationAction() const { return alreadyAsked; }
+};
+
+struct Action {
+    Request request;
+    struct Response {
+        bool present;
+        bool isNull() const { return !present; }
+    } redirectResponse;
+};
+
+static unsigned wrongAnswers()
+{
+    auto request = [](const char* text) { return Request { URL { String::fromUTF8(text) } }; };
+    Navigation browser { request("http://localhost/one") };
+    Navigation secure { request("https://localhost/one") };
+    Navigation local { request("file:///one") };
+    auto page = browser, history = browser, reload = browser, later = browser;
+    page.fromBrowser = false;
+    history.history = true;
+    reload.reload = true;
+    later.alreadyAsked = true;
+
+    Action same { request("http://localhost/two"), { false } };
+    Action upgrade { request("https://localhost/two"), { false } };
+    Action other { request("https://127.0.0.1/two"), { false } };
+    Action redirect { other.request, { true } };
+    Action sameRedirect { same.request, { true } };
+
+    unsigned wrong = 0;
+    auto check = [&](const char* name, bool drop, const Navigation* navigation, const Action& action) {
+        if (WebKit::shouldDropNavigationID(navigation, action) != drop) {
+            printf("PLACE wrong: %s should %s the navigation ID\n", name, drop ? "drop" : "keep");
+            ++wrong;
+        }
+    };
+    check("no navigation", false, nullptr, other);
+    check("same domain", false, &browser, same);
+    check("HTTP to HTTPS", false, &browser, upgrade);
+    check("different domain", true, &browser, other);
+    check("different domain from HTTPS", true, &secure, other);
+    check("another question without a redirect", true, &later, other);
+    check("early redirect", true, &browser, redirect);
+    check("redirect after the first question", false, &later, redirect);
+    check("early same-site redirect", true, &browser, sameRedirect);
+    check("later same-site redirect", false, &later, sameRedirect);
+    check("page request", false, &page, other);
+    check("history item", false, &history, other);
+    check("reload", false, &reload, other);
+    check("local file", false, &local, other);
+    Navigation sibling { request("https://a.example.com/") };
+    Navigation suffix { request("https://github.io/") };
+    Navigation tenant { request("https://a.github.io/") };
+    check("sibling hosts", false, &sibling, { request("https://b.example.com/"), { false } });
+    check("public suffix to tenant", true, &suffix, { tenant.request, { false } });
+    check("tenant to public suffix", true, &tenant, { suffix.request, { false } });
+    return wrong;
+}
+
+} // namespace NavigationIdentifierTests
 
 template<class Place> static unsigned wrongAnswers(bool isLoud)
 {
@@ -123,9 +421,20 @@ template<class Place> static unsigned wrongAnswers(bool isLoud)
 int main()
 {
     WTF::initializeMainThread();
-    unsigned wrong = wrongAnswers<Place0::LocalPlace>(true);
+    unsigned wrong = wrongSiteAnswers();
+    printf("PLACE %s sites: %u wrong answers\n", wrong ? "RED" : "ok", wrong);
+    wrong = wrongVaryAnswers();
+    printf("PLACE %s vary: %u wrong answers\n", wrong ? "RED" : "ok", wrong);
+    wrong = wrongPortAnswers();
+    printf("PLACE %s ports: %u wrong answers\n", wrong ? "RED" : "ok", wrong);
+    wrong = wrongWebsiteAnswers();
+    printf("PLACE %s websites: %u wrong answers\n", wrong ? "RED" : "ok", wrong);
+    wrong = NavigationIdentifierTests::wrongAnswers();
+    printf("PLACE %s navigation: %u wrong answers\n", wrong ? "RED" : "ok", wrong);
+    wrong = wrongAnswers<Place0::LocalPlace>(true);
     printf("PLACE %s 0 the rule: %u wrong answers\n", wrong ? "RED" : "ok", wrong);
 #define FAULT(n, what) wrong = wrongAnswers<Place##n::LocalPlace>(false); printf("PLACE %s %d %s: %u wrong answers\n", wrong ? "ok" : "RED", n, what, wrong);
     EACH(FAULT)
     return 0;
 }
+#endif

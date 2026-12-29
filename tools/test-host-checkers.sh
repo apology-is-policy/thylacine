@@ -11,13 +11,16 @@
 # stopped compiling on its own) with no failure anywhere. One command that runs
 # them all is what a change to any of those sources needs.
 #
-# Modes come from each checker's own argparse: --mutants and --sanitize are
-# passed when it takes them, --logs always gets a fresh directory, and so does
-# a positional `output`; a positional `musl` is the tree build.sh applied the
+# Modes come from each checker's own argparse, or from tools/hostc.py's:
+# --mutants and --sanitize are passed when it takes them, --logs always gets a
+# fresh directory, and so does a positional `output`; a positional `musl` is the tree build.sh applied the
 # Pouch series to (THYLA_POUCH_MUSL overrides it; missing is FAIL, never a pass).
 # -E -s and not -I, since a checker imports its sibling (pouch_seam). A checker's
 # exit status is its verdict; exit 3 is a sanitizer-tooling stop
 # (tools/host-sanitizer-cc.py), reported as TOOLING and still a failure here.
+# A table of planted faults that wants a set and a work directory is no checker:
+# a run of all of them names it BY HAND, with its command, and counts it neither
+# way. Any other checker whose arguments this script cannot give fails.
 #
 # Usage: tools/test-host-checkers.sh [--logs DIR] [CHECKER...]
 #   CHECKER: a name such as test-magazines; default every tools/test-*.py.
@@ -28,16 +31,29 @@ names=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --logs) logs="$2"; shift 2 ;;
-        -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
         *) names+=("${1%.py}"); shift ;;
     esac
 done
 [[ -n "$logs" ]] || logs="$REPO_ROOT/build/host-checkers/$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$logs"
+by_hand() {
+    case "$1" in
+        test-netd-faults) echo "tools/test-netd-faults.py netd|pouch|dgram WORKDIR; test-pouch-net plants one of each kind" ;;
+        *) return 1 ;;
+    esac
+}
 if [[ ${#names[@]} -eq 0 ]]; then
-    for f in "$REPO_ROOT"/tools/test-*.py; do names+=("$(basename "$f" .py)"); done
+    for f in "$REPO_ROOT"/tools/test-*.py; do
+        n="$(basename "$f" .py)"
+        if how="$(by_hand "$n")"; then printf '%-8s %-32s %s\n' "BY HAND" "$n" "$how"; else names+=("$n"); fi
+    done
 fi
 [[ ${#names[@]} -gt 0 ]] || { echo "test-host-checkers: no checkers found" >&2; exit 2; }
+
+# A checker that is killed leaves the program that it was running, and a planted fault may never end: one took three
+# cores for three hours. An hour of the CPU's time, of all threads together, is more than any one process here needs.
+ulimit -t 3600
 
 fails=0
 for n in "${names[@]}"; do
@@ -47,6 +63,8 @@ for n in "${names[@]}"; do
     grep -qE "['\"]--logs['\"]" "$f" && args+=(--logs "$logs/$n")
     grep -qE "['\"]--mutants['\"]" "$f" && args+=(--mutants)
     grep -qE "['\"]--sanitize['\"]" "$f" && args+=(--sanitize)
+    # Whoever calls hostc.arguments() has --logs and --mutants from there, and neither stands in its own text.
+    grep -q 'hostc\.arguments(' "$f" && args+=(--logs "$logs/$n" --mutants)
     positional=()
     grep -qE "add_argument\(['\"]musl['\"]" "$f" && positional+=("${THYLA_POUCH_MUSL:-$REPO_ROOT/build/pouch/musl-src}")
     grep -qE "add_argument\(['\"]output['\"]" "$f" && positional+=("$logs/$n.work")

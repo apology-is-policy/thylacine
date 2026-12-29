@@ -2,10 +2,7 @@
 // magazines together, performs DTB-driven bootstrap, and exposes the
 // public allocation API per ARCHITECTURE.md §6.3.
 //
-// At P1-D, kpage_alloc returns a void* that's a cast load PA — TTBR0
-// identity-maps the low 4 GiB so the kernel can deference it directly.
-// Phase 2 will introduce the kernel direct map at 0xFFFF_0000_*; the
-// API stays the same, but kpage_alloc will return a high-VA pointer.
+// kpage_alloc returns an address in the direct map (arch/arm64/directmap.h).
 
 #ifndef THYLACINE_MM_PHYS_H
 #define THYLACINE_MM_PHYS_H
@@ -13,39 +10,45 @@
 #include <thylacine/page.h>
 #include <thylacine/types.h>
 
-// Bring up the physical allocator. Reads the DTB-discovered RAM
-// range, computes reservations (low-firmware area, kernel image,
-// struct page array, DTB blob), initializes the single zone, and
-// pushes the free regions onto the buddy. Then initializes
-// magazines.
-//
-// Returns true on success; false if the DTB isn't ready or something
-// in the layout doesn't fit.
+#include "rammap.h"
+#include "ramtree.h"
+
+// Ask the device tree what memory the board has and who has what of it already
+// (ramtree.h). After dtb_init, once, with the MMU off. When it answers false the boot must
+// not go on, and *f says why.
+bool phys_discover(const struct ram_boot *b, struct ram_fault *f);
+// Whether this board's devices have memory of their own, in phys_map()->devices (ramtree.h).
+enum ram_devices phys_devices(void);
+#ifdef KERNEL_TESTS
+enum ram_devices phys_devices_for_test(enum ram_devices d);     // answers so from now on; returns what it was
+#endif
+
+// What it found. Read only.
+const struct ram_map *phys_map(void);
+
+// Bring up the physical allocator on that map: place the page frames, give the free runs
+// to the buddy, reset the magazines. Returns true; whatever does not fit extincts.
 bool phys_init(void);
 
 // Diagnostic accessors used by the boot banner.
-#define DIRECTMAP_USABLE_RAM_MAX (8ull << 30)   // what the direct map reaches: 8 GiB
-
-u64 phys_total_pages(void);     // total pages in the zone
+u64 phys_total_pages(void);     // pages of RAM in use, over all banks
 u64 phys_free_pages(void);      // free pages, the buddy's and what the CPUs keep in stock
 u64 phys_reserved_pages(void);  // total - free, computed at init
 
-// True iff `pa` lies in the zone: the RAM the buddy allocator manages,
-// reservations included. Every page the allocator hands out is in it and has a
-// writable direct-map alias; a device's registers are outside it and have no
-// alias at all.
+// True iff `pa` lies in RAM that is in use and that firmware lets us map, reservations
+// included. Every page the allocator hands out is such a one and has a writable
+// direct-map alias; a device's registers are not and have no alias at all.
 bool phys_pa_is_ram(paddr_t pa);
 
-// True iff [pa, pa + size) shares a byte with the memory bank the DTB names:
-// the zone, and what the direct map's cap left out above it. The caller has
-// shown the range does not wrap.
+// True iff [pa, pa + size) shares a byte with any RAM, also what is not in use, or with
+// anything that is held: no device has its registers there. A range that wraps does.
 bool phys_range_touches_ram(paddr_t pa, u64 size);
 
 #ifdef KERNEL_TESTS
-// Buddy zone bounds [base, end) after the direct-map 8 GiB-reach cap.
+// The pages that have a frame, [base, end): from the first bank to the last page in use.
 // NULL args are skipped. Used by the direct-map sweep test.
 void phys_zone_bounds(paddr_t *base, paddr_t *end);
-// The end of the memory bank before the cap (== the zone's end under 8 GiB).
+// The end of the last bank, in use or not.
 paddr_t phys_ram_end(void);
 #endif // KERNEL_TESTS
 
@@ -111,6 +114,7 @@ paddr_t phys_ram_end(void);
 void capacity_init(void);           // right before the first Proc; until then only an exempt charge lands
 u32  capacity_pool_pages(void);     // free there, minus the reserve: the default budget and the hard max
 u32  capacity_pool_charged(void);   // user pages allocated and not yet freed, exempt included
+u64  capacity_pool_aside(void);     // of those, what pages_set_aside took off its account for good
 struct pressure;
 struct pressure *capacity_pressure(void);   // the pool's level; judged under the account tree's lock
 const u64 *capacity_pool_count(void);       // what capacity_pool_charged reads, for that judgement
@@ -131,6 +135,46 @@ struct page *alloc_user_pages_for(struct MemoryAccount *sponsor, unsigned order,
 // asked: where one is set, on `sponsor` or above it, there is nothing to have.
 struct page *alloc_user_pages_spare(struct MemoryAccount *sponsor, unsigned order, unsigned flags);
 
+// Single pages for a caller that must have all of them or none: `n` are asked of the
+// sponsor's limits and of the pool in one step, and then taken one by one. Refused, nobody
+// was charged, not even while the pool reclaimed (but for a moment, when others took the room
+// between the look and the charge). A page taken is
+// the sponsor's like any other, and free_pages returns its charge; what was paid for and is
+// not taken goes back by user_pages_unpay. `flags` as alloc_pages'. NULL: the machine has no
+// page, and that one stays paid for.
+// The caller holds no lock: between two steps of the reclaim the CPU is offered. 0, -T_E_NOMEM,
+// or -T_E_IO for a thread that is to die.
+int user_pages_pay(struct MemoryAccount *sponsor, u32 n, bool exempt);
+void user_pages_unpay(struct MemoryAccount *sponsor, u32 n);
+struct page *alloc_user_page_paid(struct MemoryAccount *sponsor, unsigned flags);
+
+// Such pages, zeroed, on their way into an address space (burrow_commit). One thread's: it
+// lies on that thread's stack and is handed to whoever takes a page for it. `own` is a page
+// that the space pays for, one that it did not map before, a node of a map or a table. The
+// copy of a page that a fork shares is not: the space's count has the shared one already.
+struct user_stock {
+    struct page *head;      // linked by page->next
+    u32          pages;     // on the list
+    u32          charged;   // charged to the space for pages that are not in it yet
+};
+
+static inline struct page *user_stock_take(struct user_stock *s, bool own) {
+    struct page *pg = s->head;
+    if (!pg || (own && s->charged == 0)) return NULL;
+    s->head = pg->next;
+    pg->next = NULL;
+    s->pages--;
+    if (own) s->charged--;
+    return pg;
+}
+
+static inline void user_stock_put(struct user_stock *s, struct page *pg, bool own) {
+    pg->next = s->head;
+    s->head = pg;
+    s->pages++;
+    if (own) s->charged++;
+}
+
 // Kernel data that a user pays for: `bytes` rounded up to 2^n pages of the pool, on
 // `sponsor`. The first for a caller that may hold a spinlock: NULL where a limit is set, as
 // above. The second asks the limits, and its caller holds no lock that account_admit's may
@@ -148,13 +192,27 @@ void free_user_bytes(void *at, size_t bytes);
 // the count and returns it exactly once. false, with nothing charged, when the
 // pool refuses. Same calling context as alloc_user_pages.
 bool capacity_charge(u32 npages, bool exempt);
+// A program's charge if the pool has room as it is, for a caller that holds a lock: nothing is
+// reclaimed, and pressure_deliver is owed once the lock is dropped (account_tree_unlock calls it).
+bool capacity_charge_now(u32 npages);
+// One step of the reclaim toward a refused charge of `npages`, by a caller that holds no lock. There are
+// as many steps as the caches are large, so it offers the CPU after each. False when nothing was
+// left to give, or the thread is to die.
+bool capacity_reclaim_in_turn(u32 npages);
+// capacity_charge for a program and a caller that holds no lock: by those steps.
+bool capacity_charge_in_turns(u32 npages);
 void capacity_uncharge(u32 npages);
+// Whether the pool is within its size with all that is charged to it, after the same reclaim.
+// For a program that is about to keep pages which an exempt caller took: they are counted, and
+// may have come out of the reserve, where they cannot stay for a program. The caller holds no lock.
+bool capacity_within_size(void);
 
 // The reclaim step under pressure (B-1a' audit F8): when a NON-exempt
 // allocation would take the pool past its bound, alloc_user_pages calls the
 // registered functions, in the order they were added, with the pages still
-// missing, and retries the charge if they freed any; it gives up (NULL) when
-// nothing was reclaimable. The Image cache adds image_cache_reclaim at init,
+// missing, until one has freed some, and retries the charge; it gives up (NULL) when
+// nothing was reclaimable. A function may free less than was asked for, and is asked
+// again before the next one is. The Image cache adds image_cache_reclaim at init,
 // then the Larder larder_reclaim. Runs in
 // the allocating context, under whatever that holds (as->lock for a fault):
 // the function must take no lock an allocator's caller can hold,
@@ -185,6 +243,10 @@ struct page *alloc_pages(unsigned order, unsigned flags);
 // calling context as alloc_user_pages; with KP_NOWAIT it is alloc_pages.
 struct page *alloc_pages_reclaiming(unsigned order, unsigned flags);
 void free_pages(struct page *p, unsigned order);
+// For pages of alloc_pages that nobody may have again, since a device could still write there: whoever
+// paid for them pays no longer, and they stay taken. Pages of the pool stay in its count, for it has
+// no room for others in their place.
+void pages_set_aside(struct page *p, unsigned order);
 // Zero the `n` pages from `p` on; every CPU reads zeroes when it returns. For a
 // caller that allocates without KP_ZERO to zero a large block in pieces.
 void pages_zero(struct page *p, size_t n);

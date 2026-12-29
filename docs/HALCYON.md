@@ -846,6 +846,62 @@ buffer instead of running into it; one record so the bounded down-queue
 drops it whole). The view follows the cursor (the marked row drags the
 scroll offset). A tile's yank register lands with the pts clipboard work.
 
+**The wheel in a session tile (2026-12-28).** A step of the wheel, or of a
+touchpad, over a tile on the normal screen moves its view through the history
+by three cells of the terminal's grid (two to three lines of text), without
+entering Normal mode; in Normal mode the cursor stays on its row while that is in
+view and else goes to the nearest row that is, or the marked row would drag the
+view back. The view is then held by the first line of text in
+it, or by a picture that is still in it where the line would be. That line
+stands while the program goes on, while a picture above it comes
+or goes, and, once it is a line of the history, when the tile gets another
+width; a picture higher than the view keeps the same place of it at the view's
+edge, whatever size it is given; a row of the live grid is cut anew then, and the view keeps its distance
+from the end. A row of the live grid is followed into the history, into
+whichever block it lands, and is shown once: the screen begins behind
+the rows that the history has already. (While a new size is on its way to the program
+and its repaint back, a line can stand twice.) Nothing below it
+moves because rows leave the screen or a command ends ("One flow", below). A
+line that leaves the history takes the view to the oldest row, and the wheel goes
+on from there. In Normal mode the view is held the same way, and a step counts from
+where it stands, whatever has landed since the last frame. A run that is selected stays so
+while its line is in view, and is let go when the wheel takes the view past it. The keys
+of Normal mode and the wheel have a frame each: what comes behind the other waits until
+that is shown, and goes on from there (three frames in a row at most, for a key that is
+held while the wheel turns). The tail is
+followed again once the
+view is back at it: a key for the program takes it there, and in Normal mode a key that
+takes the cursor to the last line of text, until that line is at the top of the view. A program that
+has the whole screen gets nothing: a tile sends it no wheel.
+
+**One flow (2026-12-28).** A tile keeps its history and its live screen apart
+(§14.11.1) and lays them as one: a row that leaves the screen moves nothing, in
+either profile. Between two blocks stands what would stand there inside one: the
+larger of two margins, nothing within a paragraph or an output; an island, a
+`pre`, an aside and a table go on across the edge; the fraction of a pixel is
+carried. So:
+
+- A row lands in the block of its own zone, though that zone may have ended
+  while the row was still on the screen. A command's output is one piece.
+- A zone has one class. The first frame of structure makes the whole zone a
+  document, in the history as on the screen. A `rule` that no line has followed
+  yet does it for the zone that begins behind it, and for text without a zone:
+  it stands over their first line.
+- A failed command's exit stands once, under the last row of its output, on the
+  screen as in the history. If Super+K takes its rows, it stays as long as one
+  of them is on the screen.
+- A table's columns take the widest cell of all its rows, those still on the
+  screen included. Only where the block caps cut a very long table does a part
+  not know what the later parts hold.
+- A zone's rows are kept in blocks of 256 lines, cut only behind a plain line,
+  because each row that lands has its block laid again. An empty line is not
+  known to be plain (it may be one of a `pre`), so an output of nothing else
+  grows a block to its caps (4,096 lines) before the next one begins.
+
+What the user sees still moves when the text does: a program that rewrites its
+screen, or a table that gets a wider row. The console renderer lays its blocks
+apart, as before.
+
 **Menus (H-3c — THE GATE).** ONE ephemeral `Role::Chrome` surface, summoned by
 halcyond via the gated global-ctl verb `menu place <x> <y> <w> <h>` /
 `menu dismiss` (names provisional; the default-deny gate). Compositor-placed at
@@ -1397,6 +1453,7 @@ pollable (§14.11.7 / §14.11.7a). The record set:
   zone-frame must land at the exact point between the cells it separates), so the
   producer **flushes a pending `CellDiff` before every `Control`/`Mode`/`ScrollOff`
   and at end-of-input-chunk**, never coalescing a frame across a zone boundary.
+  (As built, a `ScrollOff` has none before it: the note of 2026-12-29 in 14.11.2.)
   halcyond replays the stream in order; the block model is exact (a scroll-off after
   a zone-open lands in the new zone). Within a `CellDiff` the cells are position-keyed,
   so only the *boundary* order is load-bearing.
@@ -1804,7 +1861,7 @@ the transcript's blocks are finalized history.
 | Up record | Applied to |
 |---|---|
 | `CellDiff{changed, cursor}` | the live grid (position-keyed cell writes + cursor) |
-| `ScrollOff{rows}` | append rows to the current history block (a new block if a zone just opened) |
+| `ScrollOff{rows}` | append each row to the history block of its own zone ("One flow", §13.6; until 2026-12-28 to the block that was open) |
 | `Control(Osc1936Raw)` | fed to `beacon::wire::parse` -> the zone/block cut + span state (exactly as `Transcript::feed` does today, `transcript.rs:407`) |
 | `Control(Bell)` | the bell affordance (visual/log; no kernel bell) |
 | `Control(Title)` | the tile's OSC-0/2 title |
@@ -1816,6 +1873,11 @@ The ORDER is load-bearing and already guaranteed by the producer (a pending
 CellDiff is flushed before every ScrollOff/Control/Mode) -- so a zone frame lands
 at the exact point between the cells it separates, and a scroll-off after a
 zone-open lands in the new zone.
+
+*As built (noted 2026-12-29):* no CellDiff goes out before a ScrollOff. The rows of a
+boundary go first and one CellDiff follows them, now also when no cell changed. The two
+can straddle reads, and the grid still has the rows then that the history has already;
+the tile's screen begins behind them, so each row is shown once.
 
 **14.11.3 The render composition.**
 
@@ -1903,9 +1965,10 @@ dropped moves to the oldest row that remains, its object cleared. A tile's
 live-grid rows follow their text too. The transcript counts the rows scrolled
 off the grid and remembers, for each line a scroll-off completed, how many
 rows it added. A grid row that stays moves up one per row scrolled, counted
-at the producer's repaint that shows the rows gone and not when they arrive:
-the two records can straddle reads, and a paint between them put the selection
-on another line's text, where the band and Enter acted. One that
+as the rows arrive. They and the producer's repaint that shows them gone can
+straddle reads, and between the two the screen begins behind the rows that have
+arrived (2026-12-29; until then it was shown whole, and a paint there had those
+rows twice, for which the view of a Normal mode moved). One that
 left is found in the history row its line joined (both halves of a
 soft-wrapped line land on that one row, and a clear that moves the screen into
 the history takes the selection with it), or on the grid's first row, where its
@@ -2051,7 +2114,11 @@ correct-by-construction).
 **focused** tile only: it filters its own chrome chords first (menu, split, zoom,
 focus-move -- the existing `input.rs` path), then encodes the remaining KeyEvent as
 `Key{KeyEvent}` down the focused tile's pipe; the kaua-term xterm-encodes it
-(honoring DECCKM) to the pts. Focus is the compositor's `l.focused` / the `*` in
+(honoring DECCKM) to the pts. A key without a rune (arrows, Home, End, page,
+Insert, Delete, F1 to F12) keeps Shift, Ctrl and Alt, which the encoding names in
+the sequence's own parameter; Shift+Tab is `BackTab`, a key of its own (both since
+2026-12-28: before, the function keys reached no program). The table is
+`kaua_term::key`, and the console renderers use it too. Focus is the compositor's `l.focused` / the `*` in
 the layout (`chrome.rs`), already parsed.
 
 **14.11.10 Teardown + the trust boundary.** The kaua-term is the crash-isolated
@@ -2381,7 +2448,7 @@ clean.
 - **The rule.** After a whole-screen erase on the normal screen, the tile's view
   pins the live tail's top to the view's top: the rest of the view is the cleared
   screen, and the history stays above it, reachable by scrolling up. The pin holds
-  until the next `ScrollOff` (output filled the screen, a program scrolled it up
+  until the repaint behind the next `ScrollOff` (output filled the screen, a program scrolled it up
   with SU or a scroll region whose top is row 0, or a shrink of the tile pushed
   rows off), and then the ordinary bottom-anchored flow resumes. While pinned, the
   history ends exactly at the view's top edge and the tail sits under its own top

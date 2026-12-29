@@ -35,7 +35,7 @@
 
 struct spawn_allowance;
 
-#define SC_BUDGET_NS (6ull * 1000ull * 1000ull * 1000ull)
+#define SC_BUDGET_NS TEST_FAR_NS
 
 static u32 sc_len(const char *s) {
     u32 n = 0;
@@ -76,19 +76,19 @@ static int sc_release_and_reap(int pid) {
         proc_debug_resume(c);
         proc_table_lock_release(s);
     }
-    u64 deadline = timer_now_ns() + SC_BUDGET_NS;
+    struct test_limit deadline = test_limit(SC_BUDGET_NS);
     for (int killed = 0;;) {
         int st = -1;
         int r = wait_pid_for(pid, WAIT_WNOHANG, &st);
         if (r != 0) return r;
-        if (timer_now_ns() >= deadline) {
+        if (!test_limit_left(&deadline)) {
             if (killed) return 0;
             killed = 1;
             c = proc_find_by_pid(pid);
             irq_state_t s = proc_table_lock_acquire();
             if (c && c->state == PROC_STATE_ALIVE) proc_group_terminate(c, NOTE_SIG_KILL, "killed");
             proc_table_lock_release(s);
-            deadline = timer_now_ns() + SC_BUDGET_NS;
+            deadline = test_limit(SC_BUDGET_NS);
         }
         sched();
     }

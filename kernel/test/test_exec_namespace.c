@@ -456,13 +456,13 @@ void test_map_file_native_arms(void) {
         u64 b = (u64)base;
         text = sys_burrow_map_file_for_proc(p, (u64)fd[1], PAGE_SIZE, PAGE_SIZE,
                                             R | X, BURROW_MAP_FIXED, b + PAGE_SIZE);
-        u32 before = p->as->page_count;
+        u32 before = p->as->page_count - p->as->pgtable_pages;
         data = sys_burrow_map_file_for_proc(p, (u64)fd[2], 2 * PAGE_SIZE, PAGE_SIZE,
                                             R | W, BURROW_MAP_FIXED, b + 2 * PAGE_SIZE);
-        u32 mid = p->as->page_count;
+        u32 mid = p->as->page_count - p->as->pgtable_pages;
         tail = sys_burrow_map_file_for_proc(p, (u64)-1, 0, PAGE_SIZE,
                                             R | W, BURROW_MAP_FIXED, b + 3 * PAGE_SIZE);
-        u32 after = p->as->page_count;
+        u32 after = p->as->page_count - p->as->pgtable_pages;
         charged_data = (s64)mid - (s64)before;
         charged_tail = (s64)after - (s64)mid;
         spin_lock(&p->as->lock);

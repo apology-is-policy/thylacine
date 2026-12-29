@@ -13,6 +13,11 @@ code:
   - tools/build.sh
   - tools/patch-crates.py
   - tools/mkcpio.py
+  - tools/board-query-ramfs.py
+  - tools/test-board-query-ramfs.py
+  - tools/board_ramfs.py
+  - tools/board-read-ramfs.py
+  - tools/test-board-read-ramfs.py
   - tools/mkdisk.py
   - tools/build-config.sh
   - tools/build-manifest.toml
@@ -52,10 +57,54 @@ guarded-by: []
 validated-by: [prose, gate-smp]
 locks: []
 abis: []
-design: ["docs/TOOLING.md"]
+design: ["docs/TOOLING.md", "docs/BOARD-CARD-WARDEN.md"]
 created: 2026-08-01
-updated: 2026-12-27
+updated: 2026-12-29
 ---
+## CM4 firmware diagnostic from RAM (2026-12-29)
+
+The firmware query and all three read profiles use `tools/board_ramfs.py`
+for isolated Cargo builds, ELF checks and checked publication to a new
+name. The front ends separately fix the programs and expected members.
+Save the reported Rust and Cargo versions for the fresh comparison on
+the day of a trial. The private builds enable the ordered-counter feature
+of [[sub-libthyla-rs]]. In each linked board-owner and cardfs, require
+a CNTVCT_EL0 read and an adjacent preceding ISB for every such read.
+Inspect aligned words in allocated executable ELF sections, resetting at
+each section boundary. The executable segment includes data. A byte
+search across the segment would mistake that data for instructions.
+The check assumes trusted compiler output and checks no control flow.
+`tools/board-read-ramfs.py` requires one profile. All use
+[[sub-board-owner]]'s board-read as joey, a private [[sub-warden]]
+example, cardfs, power-key and the matching salt and sizes in a
+read-only board-read.card. Require the no-retries, NOT CLEAN and
+permanent failure messages in cardfs itself for all three profiles.
+The first two alone can miss a request that ended in error. Text in
+the reader cannot qualify a server. Verify the source revision and
+check the full report at runtime even when every byte matched.
+Only `--cm4` includes the physical owner.
+`--qemu` omits it. `--qemu-owner` builds the simulated owner's example
+separately and requires QEMU warnings in both example binaries. Reject
+QEMU warnings in every physical executable. Do not select
+an image from existing artifacts. Neither tool probes or writes a disk.
+
+`tools/board-query-ramfs.py` builds an isolated initrd for the first
+run of [[sub-board-owner]]. Use the same RAM contents for the emulator
+and the physical unit. A fresh, offline Cargo build selects three
+artifacts. `board-first` becomes `bin/joey`, [[sub-warden]]'s
+`cm4-query` becomes `bin/warden` and `board-owner` retains its name
+under `bin`. Only PID 1 starts Warden. The diagnostic has no login,
+card server, keys or writable disk. No ordinary image is modified.
+
+`mkcpio` emits the directory first and the three files with read and
+execute permissions. The builder checks role markers and rejects
+links, a wrong ELF target, unexpected members and builder paths.
+The exact bytes are read back before linking the temporary file at a
+new destination. Existing paths are never replaced. Rebuilding with
+`--check` must reproduce the whole file, including the trailer.
+This assumes a trusted build and filesystem. See
+`docs/BOARD-CARD-WARDEN.md` for the test command and proof limits.
+
 ## The fid cap check (2026-12-15)
 
 `tools/check-fid-cap.py`, run in the kernel build's textual checks after the device-access
@@ -393,7 +442,10 @@ no `stratumd` target: building it fails with a CMake error that names no fix.
 So it is refused first, with the `git -C <checkout> pull --ff-only` that brings
 it up to date (local changes put away first) or an up-to-date `STRATUM_SRC` as
 the way out; so is a source that is not Stratum's tree, cannot be read, is not a
-directory, or is not there, each said as such. `kernel`, `all` and `stratumd`
+directory, or is not there, each said as such. A Stratum that is too old for this tree's `joey` is refused too: `stratumd` ends at an option that it
+does not know, so such an image would build and never come up. The options that are looked for are those that stand in `joey.c` between the first name of a
+`stratumd` and the last sentence of the boot's, so a new one is asked for as soon as it is written there; the refusal names those that are missing, and a `joey.c`
+that shows none is refused as well. `kernel`, `all` and `stratumd`
 refuse before any step runs, so no kernel, userspace or sysroot work (a sysroot
 rebuild empties `build/pouch`) is spent on a build that cannot finish;
 `build_stratumd` and `build_stratum_host_tools` refuse again on their own paths,
@@ -849,8 +901,8 @@ pane's limit). `configs/ci.config` selects a serial shell for existing
 interactive scenarios; the default profile starts the Halcyon session.
 Use an explicit `HALCYON_SESSION=y` override for graphical session gates.
 
-Every bake's pool also carries the symlink prover's fixture at
-`/lib/pouch-links` (B-3f', 2026-10-20): the files `target` and `sub/leaf` and
+The pool of a developer's image, and not of one for people (`tools/people-image.list`), also carries `/var/lib/power-cut`, three files that
+`ls-power-cut` writes to, and the symlink prover's fixture at `/lib/pouch-links` (B-3f', 2026-10-20): the files `target` and `sub/leaf` and
 real links of each shape the prover reads -- `live -> target`,
 `dead -> nosuch`, `dir -> sub`, `abs -> /lib/pouch-links/target`,
 `loop -> loop` and `chain -> live` -- the dangling `long`, whose target is
@@ -964,7 +1016,7 @@ device gate is `tools/interactive/ls-jsc.exp` (SKIPs with 77 when nothing is
 staged).
 
 **The engine: `tools/build.sh webkit`.** `build_webkit` makes WebCore, WebKit2 and
-`boosty` (`PORT=Thylacine`, [[sub-webkit]], [[sub-boosty]]) out of the same checkout as `jsc`. `pagepaint` in the stage is a link to it.
+`pagepaint` (`PORT=Thylacine`, [[sub-webkit]]) out of the same checkout as `jsc`.
 No kernel build calls it: it is hours of work on a small machine, so a kernel build with
 `CHUNK_WEBKIT` makes `jsc` and bakes the engine only if it finds it staged.
 
@@ -982,11 +1034,11 @@ No kernel build calls it: it is hours of work on a small machine, so a kernel bu
   With `--host` alone autoconf starts the first program that it links to find out whether
   it crosses. macOS cannot start one of Thylacine's; an ARM Linux can, and it never ends.
 - *The program.* `webkit_program_ok NAME OUT` asks a linked program for the shape and the
-  fences described above, for `jsc` and `boosty` alike;
+  fences described above, for `jsc` and `pagepaint` alike;
   `tools/test-webkit-program.py` runs it over programs made to break each rule.
-- *A program from another machine.* The stage carries `boosty.made-of` and `jsc.made-of`,
-  one line each (`webkit_made_of PROGRAM`): the pin; a sum over the port's series, the JIT
-  thunk's headers and, for the browser, `usr/boosty` with the display's C client; one over the C library, which is musl, the compiler runtime, Pouch's series
+- *A program from another machine.* The stage carries `pagepaint.made-of` and `jsc.made-of`,
+  one line each (`webkit_made_of PROGRAM`): the pin; a sum over the port's series and the JIT
+  thunk's headers; one over the C library, which is musl, the compiler runtime, Pouch's series
   with its order, and the system call headers; one over the compiler's base, its series, the
   cross files and the C compiler's wrappers; one over the pinned sums, the series and the
   vendored sources of every library that is linked in; one over the recipes that make them
@@ -1538,6 +1590,14 @@ cannot read fails instead of escaping). `test_devcap_clearance_audio_graph`
 ran zero times for 51 days that way; the check fails the tree just before its
 registration (a3144a8c5^) on exactly that test.
 
+An entry counts only where it runs: within the braces of `g_tests`, outside comments,
+before the `{ NULL` that ends the loop. A second one of those, anything behind it and any
+line of the preprocessor among the entries fail the build. The look at what all tests have
+left, `account.the_ledger_is_the_pool_at_the_end`, has to be the last entry. Until
+2026-12-29 the check read the file's bare text, and passed with that entry in a comment,
+under `#if 0` or behind the end (S29-790).
+
+`pheno-offline` is a copy of the pheno bundle without the grant of `/net`, for a machine without a network.
 The pheno bundle supplies `pheno-notelf` and `pheno-empty`, 0755, for viv-pheno-probe's L369 and L370.
 `pheno-badinterp` is a one-`PT_INTERP` header naming `/pheno-notelf`, for L373. `pheno-wx` is one W+X `PT_LOAD`, for L374. The ramfs carries `/bin/exec-notelf` and `/bin/exec-empty` for `execve.interpreter_says_why` and `/bin/exec-wx` for `execve.policy_refusal_says_eacces`: the kernel tests run before the bundle is mounted, so a bundle file cannot serve them.
 

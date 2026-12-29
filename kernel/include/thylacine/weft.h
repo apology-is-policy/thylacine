@@ -337,9 +337,9 @@ u32 weft_notif_result_flags(const struct weft_notif *n);
 // SYS_WEFT_SHARE takes it so the ring Burrow survives the netd<->kernel
 // correlation window even if netd drops its own mapping; the claim TRANSFERS it
 // to a weft_binding; dev9p_close drops it. The guest's ring MAPPING
-// (mapping_count) is owned by the guest VMA and reclaimed by vma_drain at guest
-// exit (the Loom-ring precedent, kernel/loom.c::loom_free) -- NOT by the binding
-// release. The #847 dual refcount frees the ring when BOTH reach 0, in any order
+// (mapping_count) goes at that close when the Proc that mapped it makes it, and
+// otherwise with its space (vma_drain) -- never by the binding's release.
+// The #847 dual refcount frees the ring when BOTH reach 0, in any order
 // (weft.tla ShareBoundedByFlow).
 // =============================================================================
 
@@ -395,10 +395,9 @@ static inline bool weft_kind_refills(int kind) {
 // (transferred from the registry at claim); a weak record of the guest VA for
 // the idempotent SYS_WEFT_MAP return. Allocated by weft_binding_alloc /
 // weft_binding_alloc_maponly at SYS_WEFT_MAP; released (pin dropped + struct
-// freed) by weft_binding_release at dev9p_close -- which for a WEAVE binding
-// additionally unmaps the client mapping when the closer IS the mapping Proc
-// (§18.1 "the weave fid's clunk drops the client mapping"; the RING mapping
-// keeps its audited vma_drain-at-exit lifetime).
+// freed) by weft_binding_release at dev9p_close -- which before that unmaps the
+// client's mapping when the closer IS the mapping Proc (§18.1 "the weave fid's
+// clunk drops the client mapping"; a flow's ring has no use without its file either).
 struct weft_binding {
     struct Burrow *burrow;     // the ring / weave / buffer, or the zero Burrow a reaper
                                // refill put in its place; the binding's pin is held HERE
@@ -408,9 +407,9 @@ struct weft_binding {
     u32            ring_size;  // mapped byte length (== burrow size; diagnostics)
     u32            kind;       // enum weft_bind_kind (claim-time, immutable)
     // The Proc that holds the mapping (the SYS_WEFT_MAP caller), for the
-    // WEAVE clunk-unmap: dev9p_close unmaps only when the closing Proc's pid
+    // clunk-unmap: dev9p_close unmaps only when the closing Proc's pid
     // matches (an inherited-fd closer in another Proc leaves the mapping to
-    // the mapper's own vma_drain -- the ring precedent). Sound as a bare pid:
+    // the mapper's own vma_drain). Sound as a bare pid:
     // pids are drawn once from the id space and never reused (proc_id_alloc,
     // the proc.c precedent), so a matched pid IS the mapping Proc.
     u32            map_pid;
@@ -431,10 +430,11 @@ struct weft_binding {
     // the externally-owned test path). Both are BORROWED, valid while the
     // binding is registered: the owning dev9p_priv holds the att ref /
     // client lifetime, and it unregisters before releasing either. RING
-    // bindings never register (their audited vma_drain lifetime stands).
+    // bindings never register: theirs goes at the file's close or with the space.
     struct weft_binding      *reap_next;
     u64                       orphan_since_ns;
     u64                       reap_pass;    // the last sweep that looked at it
+    u64                       ahead_pass;   // the last that took its leaves ahead, or had no need to
     const struct p9_attached *sess_att;
     const struct p9_client   *sess_cl;
 #ifdef KERNEL_TESTS
@@ -443,6 +443,9 @@ struct weft_binding {
     bool                      reap_test_only;
 #endif
 };
+
+// The registry's entries, for every server together.
+#define WEFT_MAX_SHARES 64u
 
 // Register a per-flow ring `v` (netd's backing ANON Burrow) owned by `owner`
 // (the registering netd Proc, for owner-death GC). Takes the I-30 registration
@@ -476,6 +479,18 @@ struct Burrow *weft_share_claim_from(u64 share_id, u64 owner_stripes,
 struct Burrow *weft_share_claim_offered(u64 share_id, u64 server_stripes,
                                         struct retain_claim *sharer);
 
+// Give back a share that a session's server named to nobody: whoever asked for it died
+// before the answer came. The claim of weft_share_claim_offered and its locks; nothing when
+// the id is claimed, disarmed or not that server's to offer. The sharer's charge ends here
+// if its own mapping has gone. The last hold of the block frees it: hold no lock.
+void weft_share_give_back(u64 share_id, u64 server_stripes);
+
+// The sharer may unmap its memory before anybody comes for the share. Drops a claimed pin of
+// such a share: what the sharer pays goes back to its space, if no guest has it mapped.
+void weft_pin_drop(struct Burrow *v);
+// The same when a guest has mapped it: the guest is counted for it now.
+void weft_sharer_settle(struct Burrow *v);
+
 // GC every UN-claimed share owned by `owner` (drops each registration pin). The
 // share_outlives_flow backstop: a netd that registered a ring but died before
 // the kernel claimed it must not leak the pinned ring Burrow. Called by every
@@ -500,8 +515,9 @@ int weft_share_unregister(struct Proc *owner, u64 share_id);
 // G-2: the claim-time kind decision (pure; used by SYS_WEFT_MAP's claim path +
 // unit-testable in isolation). Derives the binding kind from the KERNEL-MINTED
 // Burrow type -- the single source of truth -- and CROSS-CHECKS the server's
-// declared geometry: an ANON ring must declare ring_entries != 0 (the layout
-// validates the exact value later); a DMA weave / gpu_bo must declare
+// declared geometry: an ANON ring must declare a count of entries whose ring
+// fits it (weft_ring_layout), so that after this decision nothing but memory is
+// left to refuse a map; a DMA weave / gpu_bo must declare
 // ring_entries == 0 (neither has a descriptor ring). Returns WEFT_BIND_RING /
 // WEFT_BIND_WEAVE / WEFT_BIND_GPU_BO,
 // or -1 on a type/declaration mismatch or an inadmissible type (the caller
@@ -515,10 +531,12 @@ int weft_claimed_kind(const struct Burrow *v, u32 ring_entries);
 // view (geometry) from the Burrow's contiguous KVA + `ring_entries` (the
 // netd-reported descriptor-slot count from Rweft). ANON Burrows only (the ring
 // view derives from the ANON contiguity guarantee). Returns NULL on OOM OR on
-// an invalid geometry (the caller then drops the pin + the guest mapping
-// itself). The binding is stored in the data Spoor's dev9p_priv.
+// an invalid geometry, which weft_claimed_kind has refused already on the claim
+// path (the caller then drops the pin + the guest mapping itself). `map_pid` is the mapping Proc, for the clunk-unmap. The binding is
+// stored in the data Spoor's dev9p_priv.
 struct weft_binding *weft_binding_alloc(struct Burrow *burrow, u64 guest_va,
-                                        u32 ring_size, u32 ring_entries);
+                                        u32 ring_size, u32 ring_entries,
+                                        u32 map_pid);
 
 // G-2 (+Warp-2): allocate a MAP-ONLY weft_binding (the §18.11 F10 framebuffer
 // map branch; the gpu_bo kind rides the same shape) -- no ring view, no
@@ -545,19 +563,25 @@ int weft_binding_validate_rw(const struct weft_binding *b, u64 ubuf_va,
                              u32 len, u32 *out_off);
 
 // Release a data-fd's ring binding at dev9p_close: drop the registration pin
-// (burrow_unref) + free the binding struct. Does NOT touch the guest's ring
-// mapping (vma_drain owns it, the Loom-ring precedent). NULL-safe.
+// (burrow_unref) + free the binding struct. Does NOT touch the guest's
+// mapping (weft_binding_clunk_unmap, or the space's end). NULL-safe.
 void weft_binding_release(struct weft_binding *b);
 
-// G-2 (§18.1 ClunkMap; the G-2 audit F1 close): the WEAVE clunk-unmap --
-// drop `closer`'s mapping of the weave at fid-close, iff (a) the binding is
-// WEAVE-kind, (b) `closer` IS the mapping Proc (pid match; the monotonic-u32
-// identity), and (c) the VMA at the recorded guest_va is STILL backed by this
-// weave's Burrow (the F1 guard: after an explicit SYS_BURROW_DETACH, an
+// The answer of a further SYS_WEFT_MAP on a file that has a binding: where the mapping is, or -1
+// for a caller that has none. The recorded address alone would name nothing, or other memory, to a
+// Proc that unmapped it, that has the file by descent, or that runs another program since. Takes the
+// reaper's lock and p's space's; the caller's Spoor reference keeps `wb`.
+s64 weft_binding_again(struct weft_binding *wb, struct Proc *p);
+
+// G-2 (§18.1 ClunkMap; the G-2 audit F1 close): the clunk-unmap -- drop
+// `closer`'s mapping of the ring, weave or buffer at fid-close, iff (a) `closer`
+// IS the mapping Proc (pid match; the monotonic-u32 identity), and (b) the VMA
+// at the recorded guest_va is STILL backed by the binding's
+// Burrow (the F1 guard: after an explicit SYS_BURROW_DETACH, an
 // unrelated fresh mapping can land at the same VA -- it must survive the
 // close untouched). Takes closer->as->lock; the unmap uncharges the shared-in
 // budget via the SHARED_IN pairing. Returns 0 (unmapped) or -1 (skipped --
-// wrong kind / wrong Proc / no live weave mapping at the VA). Called by
+// wrong Proc / no live mapping of it at the VA). Called by
 // dev9p_close BEFORE weft_binding_release; unit-driven directly (the closer
 // param exists so a test drives it against a synthetic Proc).
 int weft_binding_clunk_unmap(struct weft_binding *wb, struct Proc *closer);
@@ -654,6 +678,9 @@ int  weft_reap_sweep_for_test(u64 now_ns);
 // Runs `fn` between a sweep's find and its unmap (NULL clears it), where an
 // exec's address-space swap can land.
 void weft_reap_test_set_window_hook(void (*fn)(void));
+
+// The kthread waits for a first binding: asleep, and with no deadline.
+bool weft_reaper_rests_for_test(void);
 
 // The runner's, after a test: drops the shares and the reaper's test bindings that the test
 // left, and answers how many. A full share table refuses every later one.

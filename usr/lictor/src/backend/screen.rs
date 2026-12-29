@@ -59,6 +59,8 @@ pub struct Screen {
     scale: usize,
     pixels: usize,
     active: bool,
+    card_lost: bool,
+    strip_due: bool,
     raster: Raster,
     /// The platform's `thylacine.scale`, read once: a command line does not
     /// change.
@@ -138,6 +140,7 @@ impl Screen {
         let bytes = pixels.checked_mul(4).ok_or(Error::Hardware)?;
         let raster = Raster::new((bytes + 4095) & !4095)?;
         let mut screen = Self { width, height, scale, pixels, active: false, raster, declared,
+            card_lost: false, strip_due: false,
             image: 0, spare_owed: false, field: false, upload: Upload::Not, follow: Follow::new(), segments: Vec::new(), _backing: Vec::new(),
             #[cfg(feature = "test-mode")] test_stall_after_exclusion: false,
             #[cfg(feature = "test-mode")] test_hold_after_exclusion: false,
@@ -270,6 +273,12 @@ impl Screen {
         let _ = self.release_spare(gpu);
         Ok(())
     }
+    pub fn card_lost(&self) -> bool { self.card_lost }
+    pub fn lose_card(&mut self) {
+        self.card_lost = true;
+        self.strip_due = self.active;
+    }
+    pub fn strip_due(&self) -> bool { self.strip_due }
     pub fn paint(&mut self, gpu: &mut Gpu, model: &Model, masked: usize,
                  backdrop: Option<&[u32]>) -> Result<(), Error> {
         #[cfg(feature = "test-mode")]
@@ -279,6 +288,9 @@ impl Screen {
         let next = self.raster.pixels(self.pixels);
         render::render(next, self.width, self.height, self.scale, backdrop, model, masked)
             .map_err(|_| Error::BadField)?;
+        if self.card_lost {
+            render::card_strip(next, self.width, self.height, self.scale).map_err(|_| Error::BadField)?;
+        }
         // Outside an episode the image may be the neutral field's, and nothing
         // of an episode's may reach a scanned image before the exclusion
         // `activate` makes: the field goes first, by that same exclusion.
@@ -292,6 +304,7 @@ impl Screen {
         self.upload = Upload::Not;
         gpu.transfer(image, 0, 0, 0, self.width, self.height)?;
         if self.active { gpu.flush(image, 0, 0, self.width, self.height)?; }
+        self.strip_due = false;
         Ok(())
     }
     pub fn activate(&mut self, gpu: &mut Gpu) -> Result<(), Error> {

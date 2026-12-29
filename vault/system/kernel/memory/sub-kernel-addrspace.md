@@ -13,13 +13,14 @@ created: 2026-08-06
 updated: 2026-12-26
 ---
 
-## Shared retention design review
+## The shared-in axis
 
-addrspace_charge_shared_map still enforces PROC_SHARED_MAP_MAX_PAGES per
-address space; it is separate from the capacity-derived private-page budget.
-The approved replacement is docs/SHARED-MEMORY-ACCOUNTING.md, reviewed with the
-async prerequisite in docs/ASYNC-MEMORY-DESIGN-REVIEW.md. No replacement account,
-pressure API or relaxed mapping admission is implemented by those drafts.
+`addrspace_charge_shared_map` bounds what a space maps of others' memory by its `page_budget`, a second
+one beside the pages of its own, and counts each mapping whole. Until MM-4 it had a constant, 128 MiB,
+which stood in for an account: now who made the memory and who holds it pay for it
+([[sub-kernel-accounts]], [[sub-kernel-retention]]; docs/SHARED-MEMORY-ACCOUNTING.md section 20). The
+default budget is the whole pool, so of an ordinary program the accounts' limits ask first, where
+somebody set one, and this axis binds a program whose budget was narrowed.
 
 ## Purpose
 
@@ -586,6 +587,9 @@ The counter CAS loops are uncontended in the common case. The COW lock is
 held for a single compare; contention exists only between concurrent
 breaks.
 
+`addrspace_table_from_stock` counts a page table in `pgtable_pages` and leaves `page_count` alone: the table is one of a
+commit's pages, whose charge the space made before (2026-12-26, [[sub-kernel-mm-phys]]).
+
 ## Prosecution
 
 What a change must re-establish:
@@ -687,15 +691,11 @@ What a change must re-establish:
 - **`proc_page_charge` — the wrapper the header calls "what ordinary code
   calls" — takes no lock.** So most real charge sites do not satisfy the
   stated precondition, correctly.
-- **The three counter axes are not three per-space caps.** `page_count` is
-  bounded by the per-space `page_budget`; `vma_count` and
-  `shared_map_pages` are bounded by the *global* `PROC_VMA_MAX` and
-  `PROC_SHARED_MAP_MAX_PAGES` constants. Only the page axis got shape (A), and
-  on the shared-in axis a waterhole's mapping alone, which must also fit the
-  space's `page_budget` (`addrspace_charge_waterhole_map`, B-4 audit round 1:
-  a Proc can make that memory itself, map it and close it),
-  so a reader who generalises "the cap lives beside the count" to all
-  three will not find the other two.
+- **The three counter axes are not three caps of one kind.** `page_count` and
+  `shared_map_pages` each fit the per-space `page_budget`, side by side: a
+  space may have the one full and the other too. `vma_count` is bounded by the
+  *global* `PROC_VMA_MAX`, so a reader who generalises "the cap lives beside
+  the count" to all three will not find that one.
 - **`addrspace_ref_count` is answerable only by a caller that can argue no
   new reference can appear.** A dying Proc can argue that; a live one
   cannot. Using it to decide whether a concurrent sharer may appear is a

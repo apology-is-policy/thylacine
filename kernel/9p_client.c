@@ -473,20 +473,31 @@ static void client_orphan_fid_locked(struct p9_client *c, u32 fid, bool exempt) 
         c->orphan_kept++;
 }
 
-// Demux one received frame (in c->transport.recv_buf, `len` bytes) to its owner.
-// c->lock HELD. An OWNED frame is applied HERE (ARCH 21.11 part 4): a sync
-// owner's is applied into its `out` and `into`, an async
-// owner's dispatched and handed to on_complete. An OWNERLESS frame is
-// dispatched-and-discarded HERE. For an abandoned op (the
-// owning Proc died + unwound, #845) this is either the late original reply --
-// p9_session_dispatch_rmsg consumes it WITHOUT freeing the tag, which stays
-// reserved (awaiting_flush) until its Rflush -- or the Rflush itself, which
-// frees both the flush tag and the abandoned oldtag. dispatch_rmsg routes both
-// cases. An op whose owner still waits on its flush (a caught note, flush(5))
-// keeps its registration: its original reply is applied on arrival, and an Rflush
-// that comes first is handed to it. A malformed header, out-of-range tag,
-// oversize frame, or a reply on a tag whose frame has not reached the wire is a
-// protocol violation -> mark dead.
+// Said once for a session: the server is at fault, or the session is going. Apart, as
+// say_ownerless is. False: the console had no room, and nothing was said.
+static bool __attribute__((noinline)) say_share_kept(u64 share_id) {
+    u8 bytes[96];
+    struct cons_diag_line l;
+    cons_diag_line_init(&l, bytes, sizeof bytes);
+    cons_diag_line_puts(&l, "9p: a late share stays with its server, id=");
+    cons_diag_line_putdec(&l, share_id);
+    cons_diag_line_puts(&l, "\n");
+    return cons_diag_line_emit_serial(&l);
+}
+
+// A share the server made for an op whose owner is gone. The registry has one entry for
+// it, of the few there are for the whole system, and the server may never hear that nobody
+// came. c->lock HELD; the sink does not sleep.
+static void client_orphan_share_locked(struct p9_client *c, u64 share_id) {
+    if (share_id == 0 || c->server_stripes == 0) return;    // nobody's server has no share
+    if (c->share_sink && c->share_sink(c->share_sink_arg, share_id) == 0) {
+        c->shares_handed++;
+        return;
+    }
+    c->shares_kept++;
+    if (!c->share_told) c->share_told = say_share_kept(share_id);
+}
+
 // The dispatch of a reply nobody owns, to a tag in flight. One that fails left
 // the tag and its slot held, so the session fails closed, as it does for an
 // owned reply.
@@ -552,7 +563,6 @@ static void client_apply_reply_locked(struct p9_client *c, struct p9_rpc *rpc, s
     } else {
         rpc->apply_rc = p9_session_dispatch_rmsg(&c->session, c->transport.recv_buf,
                                                  len, rpc->out);
-        client_send_progress_signal(c);   // the tag is free
     }
     if (rpc->apply_rc == 0) client_fill_into_locked(rpc);
     if (rpc->apply_rc < 0) client_mark_dead_locked(c, false);
@@ -573,6 +583,23 @@ static bool __attribute__((noinline)) say_ownerless(u32 tag, u32 type, u64 orpha
     return cons_diag_line_emit_serial(&l);
 }
 
+// Demux one received frame (in c->transport.recv_buf, `len` bytes) to its owner.
+// c->lock HELD. An OWNED frame is applied HERE (ARCH 21.11 part 4): a sync
+// owner's is applied into its `out` and `into`, an async
+// owner's dispatched and handed to on_complete. An OWNERLESS frame is
+// dispatched-and-discarded HERE. For an abandoned op (the
+// owning Proc died + unwound, #845) this is either the late original reply --
+// p9_session_dispatch_rmsg consumes it WITHOUT freeing the tag, which stays
+// reserved (awaiting_flush) until its Rflush -- or the Rflush itself, which
+// frees both the flush tag and the abandoned oldtag. dispatch_rmsg routes both
+// cases. An op whose owner still waits on its flush (a caught note, flush(5))
+// keeps its registration: its original reply is applied on arrival, and an Rflush
+// that comes first is handed to it. A malformed header, out-of-range tag,
+// oversize frame, or a reply on a tag whose frame has not reached the wire is a
+// protocol violation -> mark dead.
+// The frame may give a tag, a fid slot or room back: whoever read it says so behind
+// this call, in the same hold (client_send_progress_signal). A private session need
+// not: every op that could wait for one of them is refused there.
 static void demux_frame_locked(struct p9_client *c, size_t len) {
     u32 size; u8 type; u16 tag;
     c->frames_rx++;                // #210: every frame that reached the demux
@@ -692,7 +719,8 @@ static void demux_frame_locked(struct p9_client *c, size_t len) {
         // (`abandoned`: no Tflush could be staged or sent) is the same flow,
         // and its late reply is what frees the tag. Session state read under c->lock (every session
         // mutation on this client runs lock-held). A late walk reply binds its
-        // new fid (flush(5)), which goes to the closer. An awaiting_flush tag
+        // new fid (flush(5)), which goes to the closer; so does the share that a
+        // late Rweft names. An awaiting_flush tag
         // absorbs any reply; only an abandoned op's can fail, and one that
         // fails bound nothing and may not have filled in the result.
         c->demux_orphan_late++;
@@ -701,8 +729,10 @@ static void demux_frame_locked(struct p9_client *c, size_t len) {
         // one is coming, finds nothing more to do.
         bool forget = te->mutates;
         te->mutates = false;
-        if (ownerless_dispatch_locked(c, len, &discard) == 0)
+        if (ownerless_dispatch_locked(c, len, &discard) == 0) {
             client_orphan_fid_locked(c, discard.bound_new_fid, discard.bound_exempt);
+            client_orphan_share_locked(c, discard.weft_geom.share_id);
+        }
         if (forget) larder_forget_all(&c->larder);
     } else {
         // #210: the ownerless discard is no longer silent. With all three
@@ -737,7 +767,7 @@ static void demux_frame_locked(struct p9_client *c, size_t len) {
 // stopped either, so a closer in its exit close keeps the reader role and its
 // flush gets its reply.
 static bool client_stop_pending(struct Thread *t) {
-    return t && t->proc && proc_stop_requested(t->proc);
+    return t && thread_stop_requested(t);
 }
 
 // Has a stop of the caller's Proc come since the caller cleared its thread's
@@ -970,6 +1000,9 @@ static int client_wait(struct p9_client *c, struct p9_rpc *rpc) {
             int sr = rpc->noted ? sleep(&rpc->rendez, rpc_wait_cond, rpc)
                                 : sleep_noteintr(&rpc->rendez, rpc_wait_cond, rpc);
             if (t) { t->stop_unwinds = false; t->stop_unwound = false; }
+#ifdef KERNEL_TESTS
+            if (sr != SLEEP_OK && c->left_wait_for_test) c->left_wait_for_test(c);
+#endif
             client_lock(c);
             if (sr == SLEEP_NOTEINTR && !rpc->done && !rpc->dead) {
                 if (rpc->be_reader) {
@@ -1949,7 +1982,8 @@ int p9_client_progress_step(struct p9_client *c, u64 now_ns) {
         // which of the two meets it first is a race, and both must answer the same.
         if (rc == P9_TRANSPORT_HUNGUP) rc = 1;
         else if (rc > 0) {
-            if (p9_session_mark_sent(&c->session, p->sending->tag)) client_send_progress_signal(c);
+            // A slot is owed a reply now, and nobody waits for one on a private session.
+            (void)p9_session_mark_sent(&c->session, p->sending->tag);
             p->sending->sending = false;
             p->sending = NULL;
         }
@@ -2220,6 +2254,11 @@ static int p9_client_init_storage(struct p9_client *c,
     c->orphan_sink_arg = NULL;
     c->orphan_handed   = 0;
     c->orphan_kept     = 0;
+    c->share_sink      = NULL;
+    c->share_sink_arg  = NULL;
+    c->shares_handed   = 0;
+    c->shares_kept     = 0;
+    c->share_told      = false;
     c->out_buf     = c->out_buf_inline;
     c->out_buf_cap = P9_CLIENT_OUT_BUF_MAX;
     c->out_buf_owned = false;
@@ -2242,6 +2281,9 @@ static int p9_client_init_storage(struct p9_client *c,
     c->dead           = false;
     c->devgone        = false;
     c->rx_got         = 0;
+#ifdef KERNEL_TESTS
+    c->left_wait_for_test = NULL;
+#endif
     c->frames_rx          = 0;     // #210 demux counters (explicit for the
     c->demux_owned        = 0;     // destroy->init recycled-client shape,
     c->demux_orphan       = 0;     // same reason as the cache-mode flags)
@@ -3321,6 +3363,15 @@ void p9_client_set_orphan_sink(struct p9_client *c, p9_orphan_sink_fn fn,
     client_lock(c);
     c->orphan_sink     = fn;
     c->orphan_sink_arg = arg;
+    client_unlock(c);
+}
+
+void p9_client_set_share_sink(struct p9_client *c, p9_share_sink_fn fn, void *arg) {
+    if (!c) return;
+    if (c->magic != P9_CLIENT_MAGIC) return;
+    client_lock(c);
+    c->share_sink     = fn;
+    c->share_sink_arg = arg;
     client_unlock(c);
 }
 

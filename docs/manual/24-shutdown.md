@@ -81,26 +81,66 @@ Press the button. The machine makes another attempt to save and switches off. If
 | `the file server does not answer:` and an error | The file server could not be asked to save. |
 | `the file server has not answered in 30 s` | The save is still in progress or the disk hangs. The machine switches off by itself when the save completes. Press the button only to switch off without it. |
 | `the file server has ended without an answer; what it had not saved is lost` | The file server stopped before it had saved, or the button's driver was started anew and did not hear that it had. In the first case, what was written since the last successful save is lost, and no other attempt can save it. Press the button to switch off. |
+| `no file server is running; if there was one, what it had not saved is lost` | The button's driver was started anew while the machine was running, and found no file server. It cannot tell whether there was one before. Press the button to switch off. |
 | `the sessions could not be ended:` and an error | The shutdown has not begun to save. Press the button to try again. |
 
 In the Mac app, a sheet shows the reason and offers **Press Power Button** and **Power Off**. **Power Off** cuts the power at once.
 
 `everything is saved, at the second try` means that the first request to save failed. If a file's record on the disk was damaged before, the last write to that file is lost. All other files are saved, and the machine switches off.
 
+### When the power is cut
+
+The system saves what programs write about 6 seconds after it was written. After a cut of the power, or an empty battery, the disk holds each file as it was shortly before the cut. Two files can be from moments up to a second apart. Later changes are lost: usually those of the last 6 seconds, and more if the disk was slow or refused a write. Text that a program still holds itself, such as an edit that has not been saved, is lost as well.
+
+A program that saves a file with a request to the disk, as the editor Nora does, has it on the disk when the save is reported.
+
+Shut the machine down before you remove its power where you can. A shutdown saves everything and reports it.
+
+### When both disks are unavailable
+
+On a board that has the system and the users' files on one SD card, a single program serves both disks. If that program ends, or the card is removed, the system can reach neither disk until the next start. The console then shows:
+
+```
+Both disks are unavailable until restart. Unsaved changes may be lost.
+```
+
+On a graphical display the same sentence stands in a dark red strip at the top of the screen, in the session and on the screen of secure attention. The strip stays until the machine is started again.
+
+Files on the card can no longer be opened or saved, and a shutdown has no disk to save to. Remove the power, check that the card is seated, and start the machine again. The card then holds each file as it does after a cut of the power.
+
+### On a machine without a power button
+
+On some boards the system cannot read the power button. There, `fshalt` is the only way to begin a shutdown, and the steps and lines are the same.
+
+If the file server cannot save, nobody can press a button to agree to a loss. The machine then stays on and makes another attempt by itself, after one minute at first and later after up to an hour:
+
+```
+shutdown: the file server did not save: I/O error; the machine stays on
+shutdown: it is tried again in 60 s; whoever cuts the power before loses what is not saved
+```
+
+The line about the power is repeated while the file server takes its time. Cut the power only if you accept that loss.
+
+The machine switches off without a save only if no attempt can save anything more: the file server has ended, or it says that it `can save nothing more`. The second is what a refused write to an SD card leads to. The console says a minute before that the machine switches off.
+
+On a Raspberry Pi, `power: switching off` means that the kernel has asked the board to halt. A halted board can stay powered. Wait for `everything is saved`, `the file server has stopped` and `power: switching off`, then check that the power is off before you remove the card.
+
 ### Errors from `fshalt`
 
 | Message | Cause and response |
 | --- | --- |
 | `permission denied: run it under` `imperium power` | The shell does not have the right to end the machine. Run the command in a shell opened by `imperium power`. |
-| `the power button's driver is not running, so nothing would switch this machine off` | The command has ended nothing. Save your work and log out, then switch the machine off from outside. |
+| `power-key is not running, so nothing would switch this machine off` | The command has ended nothing. Save your work and log out, then switch the machine off from outside. |
 | `the machine is still starting; try again when it is up` | The start is not over. The command has ended nothing. |
 
 ## Technical Details
 
 `/ctl/power` holds the state of the machine: `starting`, `open`, `closing off` or `closing reboot`, the last two with the number of homes, programs and files that are still being closed. Every user can read it. Writing it requires `CAP_POWER`, or the host owner's authority.
 
-`fshalt` writes one word to that file and ends with its session. The power button's driver, which the system starts, carries the shutdown through. It ends the sessions through the kernel, waits until every home directory is unmounted, asks the file server to write everything and stop, and then asks the firmware to switch off or restart the machine.
+`fshalt` writes one word to that file and ends with its session. `power-key`, the power button's driver, carries the shutdown through. The system starts it, also on a board whose button it cannot read. It ends the sessions through the kernel, waits until every home directory is unmounted, asks the file server to write everything and stop, and then asks the firmware to switch off or restart the machine.
 
 Services of the system run until the machine is off. A service that keeps a file open without syncing it can lose its latest writes to that file.
+
+A change waits in two places before it reaches the disk. The kernel collects small writes at the end of a file and passes them to the file server after 1 second. The file server writes all changes to the disk together, 5 seconds after the oldest of them. The disk of an idle machine is not written to. The word `thylacine.commit-interval=S` on the kernel's command line sets the file server's time in seconds, up to 86400. With `0` neither place saves by the clock: a change then reaches the disk when a program syncs, when room is short, or at a shutdown.
 
 The machine can be switched off by software only where the firmware offers it. Elsewhere the console reports that everything is saved and that the machine can be switched off by hand.

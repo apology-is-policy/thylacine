@@ -3,13 +3,13 @@ id: sub-kernel-burrow
 type: sub
 parent: moc-kernel-memory
 title: "The Burrow — a memory object with two refcounts and nine backings"
-code: ["kernel/burrow.c", "kernel/include/thylacine/burrow.h", "kernel/test/test_burrow.c", "kernel/test/test_shared_anon.c", "kernel/test/test_long_loops.c"]
+code: ["kernel/burrow.c", "kernel/include/thylacine/burrow.h", "kernel/test/test_burrow.c", "kernel/test/test_shared_anon.c", "kernel/test/test_long_loops.c", "kernel/test/test_commit.c"]
 audit: hard
 guarded-by: [inv-i7, inv-i32, inv-i44]
 validated-by: [spec-burrow, spec-cow, spec-capacity, spec-payer, gate-smp]
 locks: [lock-burrow]
 created: 2026-08-02
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -74,6 +74,8 @@ space's lock let go between them (the caller holds no lock), and since
 B-1b speaking errno (`-T_E_NOMEM` for a hole, `-T_E_INVAL` for a mapping the
 release cannot apply to) for the phenotype `madvise` row and the Pouch wrapper
 -- the native `SYS_BURROW_DECOMMIT` still flattens to -1;
+`burrow_commit(p, vaddr, length)` is its twin (2026-12-26): every page of the range that is not
+there is charged, zeroed and mapped, all of them or none (below, "The commit");
 `burrow_dontneed(p, vaddr, length)` (2026-11-14, the phenotype's
 `MADV_DONTNEED`) is the same core, `advise_release`, with shared
 ranges admitted: over an ANON_SHARED mapping it only uninstalls this space's
@@ -500,14 +502,53 @@ survivor by the private images and shared anonymous Burrows it maps.
 sparse pagemap with every page installed at creation, nodes charged to the pool alone, no
 payer. `burrow_create_waterhole` asks `sched_loop_pause` after each page ([[sub-kernel-sched]]),
 so its caller holds no lock, and answers NULL to a thread that is to die. `burrow_map_waterhole` is its only way into a space: it inserts the VMA, marks it
-`VMA_FLAG_SHARED_IN` and charges the whole object (`addrspace_charge_waterhole_map`).
-`burrow_fill_waterhole` then puts every leaf in before the call returns, 256 a hold and 128 to a
-wait (`mmu_install_user_run`, [[sub-kernel-mmu]]), so nothing is charged or allocated at a
-touch. Each hold looks the mapping up again and takes its pages and its rights from what it
+`VMA_FLAG_SHARED_IN` and charges the whole object (`addrspace_charge_shared_map`).
+`burrow_fill` then puts every leaf in before the call returns, as for any memory that is there
+(below).
+
+### Memory that is there has its leaves
+
+A call that hands out memory which is there when it returns owes its caller the page tables too
+(ARCH 6.5; S29-650): had at the first touch, they are refused at the first touch, and that ends the
+program. `burrow_fill(p, v, vaddr, length)` is called in the hold that made the mapping and lets the
+lock go. Its callers are the attach, `map_shared_for_proc`, `weft_map_claimed`, both Loom setups, the DMA,
+MMIO, BAR and host-memory maps, and the sealed code region. `burrow_pages_there` answers where a page is
+and with which MAIR index it is mapped, for these types; the fault path asks the same function, so a leaf
+that a protect or an unmap took out comes back as it was. Lazy memory, read-only files and a code region that
+fills as it is written are not its business, nor is what exec maps.
+
+A file's writable private copy is lazy memory whose pages are all there (`mmap_eager_copy`), and it owes its tables like the
+others (S29-651: a loader at its limit was ended by its first store into a library's data). `burrow_fill_private` has them by
+`burrow_commit` and not by `burrow_fill`: such memory may be forked between two holds, which shares its pages, and a leaf put in
+after that has to copy the page and not to name it. It runs once what the copy replaced has gone, for it may wait for that. Refused, the
+copy goes the way it would after an unmap, in pieces, and its pages and nodes are refunded by that though the caller still has its
+reference; so the caller's own unwind is for a copy that was never mapped. The commit is told whose memory it is to put in (`commit(p, of, ..)`), and passes
+over what a sibling has unmapped, protected or put there since: that came after the call, and the other pages have their tables all the same (S29-663).
+
+It works 256 leaves a hold and 128 to a wait (`mmu_install_user_run`, [[sub-kernel-mmu]]). Each hold goes over what is left of `v` in its piece of the range and takes the pages and the rights from what it
 finds: the lock was free, and a sibling that guesses the address may have unmapped it
-(the rest is left out, and the call answers as if that had come after it) or put another
-mapping there. A page table that is refused takes the mapping back out by the ordinary unmap,
-if it is still there (`long_loops.map_a_waterhole`). `futex_id` names it and an ANON_SHARED Burrow to a
+(the rest is left out, and the call answers as if that had come after it), cut it with a protect (each piece gets the leaves that it may have) or put another
+mapping there. A fork in between is refused, as for any memory that is mapped here. A thread that is to die is told so (`-T_E_IO`) and the mapping stands with the leaves so far:
+the space may live on, and the next unmap finds it. Only `weft_map_claimed` has to take its own out ([[sub-kernel-weft]]). The caller keeps its reference to the Burrow meanwhile, so the address of `v` names it for certain, and the
+attach's drop of it settles the charge, for it can be the last. That may be the payer's last hold and not the block's: if a sibling forks meanwhile the child maps the block too, and if another unmaps it here,
+neither that unmap, for the handle is held, nor the handle's drop, for the child has a mapping, used to settle, and the space paid until its end (S29-673). `payer_unmapped`, set by the payer's last unmap that could not settle and taken back by a new mapping of the payer's (one that was lent to it is a guest's, and leaves it: S29-690), has the last handle do it, or, if the block is first shared out after that, the one who shares it (`burrow_shared_charged`, [[sub-kernel-weft]]). A
+ring's pin is never beside a fork's mapping: a ring registers a block that may be written and marks it (`written_past`), and `clone_one_vma` shares neither. Witness: `burrow.settled_by_the_last_handle`, and `tools/test-burrow-ranges.py`, which found it. A page table that is refused in the first hold takes the mapping back out
+in the same hold (`made_goes`), before a sibling has seen it; that is all there is for a sealed code region, one piece at most, which a range detach would not take. Later it goes piece by piece, whatever a sibling's protect has
+cut it into (`made_rest_goes`; until S29-663 only the whole one was looked for, so a cut one stayed, paid for, behind a call that had said `-T_E_NOMEM`), and a thread that is to die goes on to the end of it (`long_loops.map_a_waterhole`).
+The pieces may be as many as the pages, with a sibling's own memory between them. So a hold looks at `SCHED_LOOP_STRIDE` mappings side by side, all of `v` or none of it, takes a
+piece of their leaves out or the mappings themselves (`range_goes`), and gives the CPU away behind that; one mapping a turn walked the list six times for each and paused nowhere (S29-668). A
+private copy's pages may be a long unmap, so a hold that finds something to take first waits for those of others (`burrow_leaving_finish`) and looks again, for the lock was free; only there a thread that is to die ends early: `-T_E_IO`, and
+only while something is left, which then stands as after any such end. With nothing left the answer is `-T_E_NOMEM`, at once (S29-676: a turn more, which waited first, could tell a dying caller that its mapping stood, and Weft then took a
+sibling's of the same buffer). What is the call's is asked of each mapping (`made_piece`): one of `v`, and, of a kind that neither an unmap nor a protect cuts (`VMA_FLAG_SHARED_IN`: lent memory, a waterhole), exactly the call's extent. Until
+S29-677 any mapping of `v` that touched the range went whole, also more of the same waterhole that a sibling had mapped there.
+Witness: `long_loops.file_copy_has_its_leaves`, a copy of 600 pages in 600 pieces, refused: 256 of them a hold.
+
+What the kernel unmaps without the program's asking goes the same way (S29-660): `burrow_unmap_made(p, v, vaddr, length)` takes out
+the mapping of `v` that is exactly there, its leaves in pieces first (`burrow_made_leaves_ahead`), and neither looks whether the
+thread is to die, for nobody would come back for the rest. It waits for no other unmap either: what it takes in its
+last hold is one mapping. [[sub-kernel-weft]] is its only user.
+
+`futex_id` names a waterhole and an ANON_SHARED Burrow to a
 futex ([[sub-kernel-torpor]]): a counter's next value, set while the creator's reference is
 the only one, never used again. It is not `shared_out`'s, which is set on a Burrow in use.
 
@@ -591,19 +632,23 @@ its own refs.
 
 Its preconditions are the caller's to satisfy and are not checked: hold the
 destination's address-space lock, and guarantee the Burrow stays live across the
-call.
+call. Where the destination has no room (its budget for what others share in, its
+cap of VMAs, no memory for the VMA) it answers `-T_E_NOMEM`, and -1 for a share
+that cannot be (S29-699).
 
 **It is no longer anon-only**, and the widening is the worked example of this
 note's own prosecution rule being honoured rather than bypassed. Admissible
 now: `BURROW_TYPE_ANON`, or a DMA Burrow whose hardware object carries one of
 two **kernel-minted, create-immutable, mutually-exclusive** subtype bits —
-`weave` (device-passive: pinned Normal-WB RAM the device only DMA-*reads*,
-pixels outbound) or `gpu_bo` (device-*written*: a render target or readback
+`weave` (device-passive where it is shared: pinned Normal-WB RAM the device
+only DMA-*reads*, pixels outbound) or `gpu_bo` (device-*written*: a render target or readback
 destination). Plain DMA and MMIO remain structurally unshareable.
 
 The two bits are not one relaxation with two names; **their safety arguments
 differ and each lives on its own field.** The weave's is that the device only
-reads. The GPU BO's is that what the device may *write* is bounded by GPU-side
+reads one that is shared. The kernel does not see to that, its owner does: the
+compositor has the device write into weaves of its own, the readback probes'
+pages (S29-706), and shares none of those. The GPU BO's is that what the device may *write* is bounded by GPU-side
 address translation that only the trusted device owner programs — a claim about
 hardware the kernel does not itself enforce, which is why it is a distinct bit
 carrying a distinct argument rather than a widened `weave`. Neither conveys
@@ -1057,7 +1102,10 @@ phenotype's `munmap`, for a range of any length. It has three steps.
    counting for 256 and so does a leaf table with no leaf. A hold waits for the other CPUs once,
    for the leaves of all its mappings. Nobody sees that: a touch puts a leaf back, and the
    next step takes what it finds. Only leaves that a fault brings back go this way
-   (`leaves_return`). Lent memory's do since 2026-12-26: a fault finds the page where it is. A
+   (`leaves_return`), which is any memory's but code's. Lent memory's go since 2026-12-26 and a device window's since
+   2026-12-27, when a window began to have all of its leaves from the call on, up to 49,152 of them (S29-655), also for a
+   window that its driver placed below the kernel's own (`sys_burrow_detach_for_proc`): the window
+   itself still ends in one hold (`may_leave`), for its claim has to be free when the call returns. A
    table that this empties goes back to the pool, and a touch may need one again, as it does in
    the program's own memory. Not so for a waterhole, whose touch never needs memory, not even
    after an unmap that was refused: `leaves_go_in` leaves it one leaf in each table that serves
@@ -1083,15 +1131,24 @@ phenotype's `munmap`, for a range of any length. It has three steps.
    A mapping past that leaves the list with what it holds.
 3. *What left is given back* (`burrow_gone_end`), a piece at a time. `struct vma_gone` is on
    the call's stack and linked in `AddrSpace.leaving` until it is empty, and the call does
-   not return before. Another call that helps (`burrow_leaving_finish`) takes pieces, under the lock,
-   but what is dead after one it leaves in `gone->dead` for the unmap's own call, which frees it.
+   not return before. Another call that helps (`burrow_leaving_finish`) takes a piece under the lock
+   and frees what died of it after the unlock, into a `struct vma_dead` of its own. Until that is
+   free its `struct vma_help` stands in `gone->helps`, and the unmap's call sleeps on
+   `gone->unhelped` until there is none.
 
 So a refused call changes nothing, a sibling finds the range mapped whole or not at all,
 and when the call returns every page that nothing else holds is free: the space's budget, the
-account and the pool have it back. Until 2026-12-26 a helper freed what it had taken, so an unmap
-could return first, and a program at its account's limit be refused the memory it had just given
-back (audit round 10 B, F2; `long_loops.help_frees_nothing`, and on the host a sleeping unmap
-that ends inside its helper). A thread that is to die ends the
+account and the pool have it back. Until 2026-12-26 a helper freed what it had taken and nobody
+waited for it, so an unmap could return first, and a program at its account's limit be refused the
+memory it had just given back (audit round 10 B, F2). For some hours after that a helper freed
+nothing, which left all of it to one thread (below). Now it frees and is waited for
+(`long_loops.the_unmap_waits_for_its_helper`, and on the host a sleeping unmap that ends inside its
+helper). A thread whose death is decided does not wait. It clears `of` in each help and leaves, for a
+helper always frees what it holds, and one that finds `of` empty touches the unmap's stack no more
+(`long_loops.a_dying_unmap_does_not_wait`). The wait is as long as one piece takes to free. That
+includes no server's answer: a file's last close sends its clunk and goes (`dev9p_close`). So it is
+a brief one (`sleep_brief`, [[sub-kernel-rendez]]): a note that a handler may still take does not
+end it. The helpers may end in any order. A thread that is to die ends the
 call in the first step only, with nothing unmapped (`long_loops.dying_unmap`). The first form (2026-12-25, never on
 `main`) unmapped piece by piece, and what a sibling mapped meanwhile could have it refused
 after its first piece (audit round 28, F2).
@@ -1101,10 +1158,15 @@ list. That is why a long unmap finishes the others' first. It then takes its own
 same hold, so at most one call at a time has more than a piece still to give back, and a
 space has at most `PROC_VMA_MAX` mappings, as many again that leave, and 256 for each
 short unmap (`long_loops.one_leaves_at_a_time`). Before that rule each thread in an unmap
-could hold 65,280 of them, counted nowhere (audit round 29, F2). The rule counts mappings. The
-Burrows they leave dead wait for the unmap's own call, whoever helped, and the next long unmap may
-start meanwhile, so for those the scheduler is the bound and no rule (leda's reading of the
-landing, 2026-12-26, S29-581). Two calls that give back at
+could hold 65,280 of them, counted nowhere (audit round 29, F2). What the mappings leave dead, the
+Burrows and the claims, has the same bound: who releases a piece frees it before it takes another,
+so a thread holds the records of 256 mappings (`long_loops.help_frees_what_it_takes`), and those of
+what its own hold took whole: a driver's own device windows, for which there is no such bound. Lent memory leaves
+in pieces as the rest does (`may_leave` in `vma.c`).
+While helpers left the dead to the unmap's call, that could wait for its CPU with as many as it had
+mappings, and the next long unmap start beside it; and a waterhole's mappings did not leave at all,
+so one call was owed a claim for each of 32,768 (leda's reading of the landing, 2026-12-26,
+S29-581; `long_loops.waterholes_leave`). Two calls that give back at
 once are two entries in `AddrSpace.leaving`, and either may end first
 (`long_loops.the_older_ends_first`).
 
@@ -1133,7 +1195,7 @@ Tests: `long_loops.detach`, `.detach_pieces`, `.kinds_that_leave`, `.dying_file_
 of the list is one per piece, `protect.range_walk_is_linear`. `tools/test-burrow-ranges.py` runs this file with
 `vma.c`, `pagemap.c` and `addrspace.c` on the host at every build: random calls against a
 shadow of every address, more of them at each pause, among them an unmap that falls asleep
-between its hold and its end, and alone never more than 256 leaves
+between its hold and its end, and a commit of memory (below), and alone never more than 256 leaves
 or 256 pages in one hold. A hold that ends before its wait for the other CPUs is an error, and so
 is the end of the last hold on copies that wakes no fork. Each run ends with an unmap of 400
 mappings and a device window behind them, which may not leave with the others. A piece that ends with fewer leaves must have used up the steps
@@ -1185,6 +1247,70 @@ dossier, which is the point of ownership.
 
 `burrow_map_in` answers `-T_E_NOMEM` for a Vma the slab refused and for the VMA cap, and `-1` for an argument the caller got wrong or an overlap. Exec reads that `-1` as the image's fault, and a shell runs a file at fault as a script.
 
+## The commit (2026-12-26, `dec-2026-12-26-heap-commit`, S29-518)
+
+`burrow_commit` is behind `SYS_BURROW_COMMIT` (148) and the phenotype's `MADV_POPULATE_WRITE`. A lazy page is
+charged at its first touch, and a touch that a limit refuses ends the program; a commit asks
+beforehand. ARCH 6.5 "Commit" is the contract and SHARED-MEMORY-ACCOUNTING 21 the design. The
+caller holds no lock.
+
+1. *Look* (`commit_admits_in`, `stock_whole`). The range has to be covered without a hole by plain lazy
+   mappings that may be written (`commit_admits`: what a decommit admits, and `VMA_PROT_WRITE`), wherever they lie,
+   else `-T_E_INVAL`. `lack_in` then counts what it lacks, 256 pages at a time with the lock free in
+   between: `pages` of the pool, and of these `charged`, which the space pays for. The two differ by
+   the copies of pages that a fork shares, since `page_count` has the shared page already. A node of the
+   map or a page table is counted with the first page under it (`pagemap_lacks`,
+   `mmu_tables_lacking`, each asked about the page before), so the sum is exact and not a bound. A range can go from
+   one Burrow to another and back into the first, whose node must not be counted again. So the slot looked at last lies on the
+   Burrow itself (`count_slot`, under the `as->lock` of the one space that maps it), with the number of the count that put it
+   there (`count_run`); a count begins with a number nobody had (`lack_none`), so marks of an earlier one, or of
+   a sibling's in between, say nothing.
+2. *Pay and fetch* (`stock_more`). Has the space's budget room for `charged` (`addrspace_has_room`)? Then the account and the
+   pool are asked and charged for `pages` (`user_pages_pay`), and the space last. So a refusal has charged nobody,
+   not even while the pool reclaimed; only when somebody takes the room between a look and its charge does something go back.
+   Then the pages, zeroed, with no lock held, onto a
+   `struct user_stock` ([[sub-kernel-mm-phys]]) that lies on the call's stack. When the pool has room and the machine has
+   no page, the account is told here. A request for more than
+   the pool has is refused before anybody is asked, so no account is told of a shortage. Nothing is asked for
+   nothing: a space over a budget that came later commits what it has already.
+3. *Put in* (`put_piece_in`). 256 pages in one hold of `as->lock`, each through `userland_put_in`, which is the
+   demand-zero fault arm with the stock as the place its pages come from ([[sub-kernel-fault]]). There is
+   no second copy of the install, the copy-on-write break or the table walk. In the same hold and before it, the piece is
+   counted again: a sibling may have decommitted something since, or forked, which makes a page that
+   was there one to copy, and the call then pays for the
+   difference first. So the stock never runs out inside a hold. A fork that is copying the space is waited
+   for wherever the lock is taken (`addrspace_lock_change`: at the beginning, at the end of
+   `stock_more` and in `burrow_piece_pause`): a leaf put in during a copy would let the parent
+   write to a page that the child has ([[sub-kernel-addrspace]]).
+4. *Give back* (`stock_back`). What a sibling's own touches made unnecessary leaves the stock, and its charges
+   with it.
+
+There is no undo, because a page belongs to the program once it is mapped: a sibling may have
+written to it. So `-T_E_NOMEM` from the first payment means that nothing changed, and one from a top-up in the
+middle leaves in what the stock had covered. A thread that is to die stops between two pieces with
+`-T_E_IO`. What a sibling unmaps or protects meanwhile is passed over.
+
+The stock is a parameter all the way down and never a field of the address space: the fill of a sealed
+code region installs without `as->lock`, and would have taken pages from another thread's stock.
+
+A sibling's first touch of a page while a commit of the same pages is under way at the limit is refused, for the
+call holds what that page needs. The heap gives nobody a page before its call is over.
+
+Tests: `commit.*` (nine) and `long_loops.commit`. `commit.costs_what_the_touches_do` compares the count with what a
+twin program pays by touching, over 24 random ranges that cross the seam of a mapping or the end of a table, eight of them
+through a third mapping and back;
+`commit.beside_a_sibling` runs one that touches, gives back, unmaps, protects or forks; `fork_copy.who_waits` and
+`fork_copy.a_commit_that_has_paid` have a commit begin during a copy, and a copy during a payment, and `fork_copy.a_commit_in_the_middle` that one which begins during a copy
+asks for no page before it has ended; `commit.looks_for_room_a_step_at_a_time` has the reclaim give
+little and often. The model is
+`specs/capacity.tla` with `capacity_commit.cfg` and three buggy configurations ([[spec-capacity]]).
+`tools/test-burrow-ranges.py` has these among its random calls too (S29-669): an eager block with its leaves, a private copy with its own, page tables
+that are refused anywhere, siblings that cut, unmap and map between two pieces, and lent memory that the kernel takes back; each piece has its leaves when
+the lock goes, and refused, nothing that the call made is left and everything of a sibling's is. One of the siblings makes a private copy that is refused
+while the unmap beneath it still gives back (`refused_beside`), for that undo has to wait for a long one and then look again.
+`tools/test-burrow-ranges.py` has a commit among its random calls: it must put in all of a plain range and refuse any
+other, hold no more than it put in when nobody else ran, in one payment, and leave no moment's charge on the space when it is refused.
+
 ## The lazy bias and the extension (2026-10-19, B-3e vote 2)
 
 ARCH 6.5's merge ([[sub-kernel-vma]]) grows an `ANON_LAZY` Burrow under a
@@ -1234,5 +1360,5 @@ removed VMA one piece of a Burrow that outlives it, and a later extension over
 those offsets would extinct: a user-triggerable extinction. The unmap now
 releases a plain `ANON_LAZY` mapping's slots before the remove, as the range
 detach does, and those five unmaps go through an identity check
-([[sub-kernel-syscall-dispatch]]'s `unmap_if_still_ours`). Witness:
+(today `burrow_unmap_made`'s and `sys_loom_ring_detach`'s own). Witness:
 `anon_merge.unmap_releases_lazy_slots` (OPEN-BUGS 20:36Z).

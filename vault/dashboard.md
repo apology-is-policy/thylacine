@@ -15,6 +15,7 @@ Generated — do not edit between the markers (`quaestor render`).
 |---|---|---|
 | [[arc-arch81]] | active | 1 |
 | [[arc-astra-halcyon-followup]] | active | 4 |
+| [[arc-bare-metal]] | active | 4 |
 | [[arc-boosty]] | active | 5 |
 | [[arc-clade]] | active | 7 |
 | [[arc-corvus-srv]] | active | 3 |
@@ -42,7 +43,7 @@ Generated — do not edit between the markers (`quaestor render`).
 | [[arc-vivarium]] | active | 2 |
 | [[arc-weft]] | active | 4 |
 
-## Open seams: 68
+## Open seams: 66
 
 - [[seam-242-selftest-nonfatal]] (sub-netd-nic)
 - [[seam-350-async-eagain]] (sub-kernel-ninep-client)
@@ -63,7 +64,6 @@ Generated — do not edit between the markers (`quaestor render`).
 - [[seam-cwg-parenthetical-refuted]] (sub-kernel-boot-sequence)
 - [[seam-death-cascade-smp-harness]] (sub-kernel-death)
 - [[seam-dirent-type-is-qid-type]] (sub-kernel-devproc)
-- [[seam-dtb-blob-internally-trusted]] (sub-kernel-dtb)
 - [[seam-eevdf-math]] (sub-kernel-sched)
 - [[seam-exiting-tails-never-sleep]] (sub-kernel-death)
 - [[seam-expect-channel-close]] (sub-substrate-interactive)
@@ -83,7 +83,6 @@ Generated — do not edit between the markers (`quaestor render`).
 - [[seam-legate-member-sweep-race]] (sub-kernel-proc)
 - [[seam-loom-rearm-needs-blocking-enter]] (sub-kernel-loom)
 - [[seam-loom-sqpoll-p3s]] (sub-kernel-loom, sub-kernel-poll)
-- [[seam-mm-directmap-cap-absolute]] (sub-kernel-mm-phys)
 - [[seam-mount-graph-unmodeled]] (sub-kernel-territory)
 - [[seam-native-exec-drops-sig-ign]] (sub-kernel-notes, sub-pouch-signal)
 - [[seam-nuname-trust-stamp]] (sub-kernel-syscall-dispatch, sub-kernel-ninep-attach)
@@ -115,12 +114,12 @@ Generated — do not edit between the markers (`quaestor render`).
 
 ## Recent changes
 
-- 2026-12-28 [[chg-2026-12-28-a-held-key-is-a-repeat]] — A press of a key that is down goes on as a repeat, so a held chord acts once
-- 2026-12-28 [[chg-2026-12-28-a-removed-programs-file-is-let-go]] — The image cache lets go of a file that lost its name
-- 2026-12-28 [[chg-2026-12-28-an-hour-with-the-mac-app]] — A key with Command is the guest's before it is macOS's, and a test uses the Mac app for an hour
-- 2026-12-28 [[chg-2026-12-28-the-hour-starts-with-full-caches]] — The hour with the Mac app starts with full caches
-- 2026-12-27 [[chg-2026-12-27-a-copy-ends-the-clipboards-wait]] — What another Mac program copies ends the wait after a clipboard question that was given up
-- 2026-12-27 [[chg-2026-12-27-an-update-of-a-persons-system]] — A newer Mac app brings its system into the person's, and there is a way back
-- 2026-12-27 [[chg-2026-12-27-every-version-leaves-a-disk-behind]] — Every version for people leaves a used disk behind, and later builds start on it
-- 2026-12-27 [[chg-2026-12-27-the-clipboard-has-processes-of-its-own]] — The Mac app uses the clipboard in two processes apart from itself
+- 2026-12-29 [[chg-2026-12-29-a-lost-wake-is-seen]] — A wake that is lost turns a test red
+- 2026-12-29 [[chg-2026-12-29-a-theme-picked-while-a-program-prints]] — A theme picked while a program prints is whole
+- 2026-12-29 [[chg-2026-12-29-caps-lock-and-the-number-pad]] — Caps Lock, the number pad and the ISO key
+- 2026-12-29 [[chg-2026-12-29-caps-lock-over-a-restart]] — Caps Lock over a restart of the machine
+- 2026-12-29 [[chg-2026-12-29-the-guests-caps-lock-is-the-macs]] — The guest's Caps Lock is the Mac's
+- 2026-12-29 [[chg-2026-12-29-the-hour-fills-in-small-pieces]] — The hour's test fills the caches in small pieces
+- 2026-12-29 [[chg-2026-12-29-the-hour-test-says-whose-time-it-was]] — The hour test says whose time it was
+- 2026-12-29 [[chg-2026-12-29-the-wheel-in-a-low-tile]] — In Normal mode the wheel passes over nothing in a low tile
 <!-- generated:end -->

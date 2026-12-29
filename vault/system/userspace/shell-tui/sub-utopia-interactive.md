@@ -23,7 +23,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-03
-updated: 2026-12-26
+updated: 2026-12-29
 area: userspace
 ---
 ## Graphical elevation banner
@@ -125,6 +125,29 @@ witness: it resizes a tile under nora and types a line that wraps once nora has 
 file has no size, and the answer from the start stands. F3 with a modifier has the shape of that answer
 and is not taken for one ([[sub-kaua]]).
 
+**A prompt begins on a row of its own (2026-12-28).** The prompt erases the row it begins on, so the last
+line of a command that ended without a line break was gone as soon as it was written: `cat` of a file of one
+such line showed nothing. `fresh_row` writes `ESC[m`, `ESC[?7h`, a row's width of blanks and `\r` after a
+command, after a note's handler, before the report of a job that ended or stopped, and before a session's
+first prompt. The prompt erases from there; before a report ut writes that `ESC[J` itself, for it is what
+makes the blanks no text ([[sub-lib-vt]]). From the middle of a
+row that ends at the start of the next one; from column 0 it ends where it began. The shell cannot ask for
+the column: children write to the terminal themselves. zsh does the same, with a sign at the end of the
+unfinished line; there is none here, since it would be copied with the text. The blanks lie inside the output
+zone, before the exit mark.
+
+They are written where a grid with a right edge shows them: not to a file or a pipe (`set_on_terminal`), and
+not on a console that draws zones, whose screen is halcyond's transcript: it has no edge to go round, and ends
+the line with the zone. The line is still lost where the width is unknown (a serial console that gave no size)
+or over 4096, where the terminal is wider than the shell takes it to be, with the cursor on the last row below
+a scroll region that a program left, and behind an escape sequence that a program did not finish. A terminal
+that is narrower gets an empty row before each prompt instead; that lasts where the width came from the
+terminal's one answer at the start and the window was made smaller since.
+
+The host tests put a command's text and the prompt after it on a [[sub-lib-vt]] screen; `ls-last-line.exp` is
+the image's own shell, at two widths; halcyond's `a_last_line_without_a_line_break_is_a_line_of_the_output`
+holds what a tile keeps of it.
+
 **Degradation is the house style.** Every optional facility — completion, history,
 the pts dance, the consctl mode-set, `$home` — fails to *absent*, never to fatal.
 A missing home leaves history in memory; a failed `/bin` scan leaves builtins and
@@ -140,11 +163,14 @@ shell. The evaluator's foreground input passthrough prevents the waiting parent
 from discarding bytes intended for the trusted corvus episode.
 
 
-**The byte pipeline.** `ParserState` is a four-state machine — `Ground`, `Escape`,
-`Csi`, `Utf8`. Alt-P (`ESC p`) yields `EditorAction::PasteWanted`; it changes nothing and holds no clipboard (AS-4e, vote 52). `Repl` keeps the wish and an edit counter, and `usr/utopia/shell/src/clip_host.rs` opens one private ring per paste, reads `HALCYON_INTERACTION` then, and drops the ring when the answer comes or the edit ends. `Repl::feed_announcing` tells the binary a line was accepted before it runs, so a foreground command never holds a ring its loop cannot pump. `LineEditor::paste_text` lands text at the cursor whole or not at all: past `MAX_BUFFER_LEN`, with a tab or control character (`render` echoes the buffer as it is), or without memory for it, it refuses and `Repl::notice` says so above the prompt. A line feed stays in the buffer and nothing submits. Witness: `ls-ut-paste`, which passed (313 s) on a ci image with private rings in the whole-fleet run of 2026-11-13 at 7da0341f4. Ground maps C0 controls to emacs bindings (`Ctrl-A/E/B/F/K/U/W/Y/D`,
+**The byte pipeline.** `ParserState` is a five-state machine: `Ground`, `Escape`,
+`Csi`, `Ss3`, `Utf8`. Alt-P (`ESC p`) yields `EditorAction::PasteWanted`; it changes nothing and holds no clipboard (AS-4e, vote 52). `Repl` keeps the wish and an edit counter, and `usr/utopia/shell/src/clip_host.rs` opens one private ring per paste, reads `HALCYON_INTERACTION` then, and drops the ring when the answer comes or the edit ends. `Repl::feed_announcing` tells the binary a line was accepted before it runs, so a foreground command never holds a ring its loop cannot pump. `LineEditor::paste_text` lands text at the cursor whole or not at all: past `MAX_BUFFER_LEN`, with a tab or control character (`render` echoes the buffer as it is), or without memory for it, it refuses and `Repl::notice` says so above the prompt. A line feed stays in the buffer and nothing submits. Witness: `ls-ut-paste`, which passed (313 s) on a ci image with private rings in the whole-fleet run of 2026-11-13 at 7da0341f4. Ground maps C0 controls to emacs bindings (`Ctrl-A/E/B/F/K/U/W/Y/D`,
 `Ctrl-C`, `Ctrl-L`, `Ctrl-R`, Tab) and enters `Escape` on ESC or `Utf8` on a
 multi-byte leading byte. CSI collects up to four numeric parameters and dispatches
-on the final byte (arrows, Home/End, Delete via `CSI 3~`). A stray ESC aborts to
+on the final byte (arrows, Home/End, Delete via `CSI 3~`). `Ss3` (ESC `O`) takes one byte more: the same
+arrows from a terminal in application mode, and F1 to F4, which mean nothing here. Until 2026-12-28 the
+state was missing and F1 typed a `P`. A control byte ends either sequence and does what it does in
+Ground: Enter after a lone `ESC O` or `ESC [` accepts the line. A stray ESC aborts to
 Ground; an invalid UTF-8 continuation drops the sequence rather than inserting
 garbage. Because a paste arrives byte-at-a-time, the UTF-8 state is what lets a
 multi-byte character be inserted as one `char` rather than four broken ones.
@@ -194,7 +220,8 @@ for the next token and a directory can be drilled with a second Tab. The source,
 not the engine, supplies what every match shares (`extension`), already spelled
 for the line; the engine applies it, and when there is none it enters the
 zsh-style cycling menu — apply candidate 0, emit `MenuShow`, and the editor's
-own render paints a one-line strip below the block (below). Tab cycles, Enter
+own render paints a one-line strip below the block (below). Tab cycles, Shift+Tab
+(`CSI Z`) goes back and is a Tab where no menu is, Enter
 finalizes without submitting, any other key dismisses and is re-dispatched.
 
 **The directory read is injected, not called (2026-09-23).** The source reads
@@ -554,7 +581,11 @@ buffer cap returns `NoChange` rather than truncating. A history append failure i
 ignored entirely — append-only, so a torn write loses at most the trailing line.
 
 The two paths that *do* end the session are Ctrl-D on an empty buffer (exit with
-the last command's status) and a read returning EOF or an error.
+the last command's status) and a read returning EOF or an error. When that is the
+very first read of a shell with a live stdout, the shell says so (`ut: the input ended
+before anything was typed, so this shell ends`): what the console's shell starts gets an
+input that has ended, so a second `ut` there draws a prompt and is gone, and the next line
+typed goes to the first one.
 
 ## Performance
 

@@ -3,7 +3,7 @@ id: sub-kernel-mmu
 type: sub
 parent: moc-kernel-memory
 title: "The MMU — page tables, the PTE encoders, and the aliases that keep W^X true"
-code: [arch/arm64/mmu.c, arch/arm64/mmu.h, kernel/test/test_mmu.c]
+code: [arch/arm64/mmu.c, arch/arm64/mmu.h, arch/arm64/pte.h, arch/arm64/directmap.c, arch/arm64/directmap.h, arch/arm64/firstmap.c, arch/arm64/firstmap.h, tools/test-direct-map.py, tools/host-tests/direct-map.c, tools/test-first-map.py, tools/host-tests/first-map.c, kernel/test/test_mmu.c, kernel/test/test_directmap.c]
 audit: hard
 guarded-by: [inv-i12, inv-i13, inv-i16, inv-i31, inv-i32, inv-i39]
 validated-by: [prose, gate-smp]
@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md", "docs/PORTABILITY.md"]
 created: 2026-08-03
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -30,29 +30,37 @@ Grouped by what they are for, since the file is long:
 
 | group | entry points |
 |---|---|
-| bring-up | `mmu_enable`, `mmu_program_this_cpu`, `mmu_retire_ttbr0_identity` |
-| kernel views | `mmu_map_mmio`, `pa_to_kva` / `kva_to_pa` (in `page.h`) |
+| bring-up | `mmu_build_first`, `mmu_program_this_cpu`, `mmu_retire_ttbr0_identity` |
+| kernel views | `mmu_map_ram`, `mmu_map_mmio`, `pa_to_kva` / `kva_to_pa` (in `page.h`) |
 | kernel stack range | `mmu_kstack_map`, `mmu_kstack_unmap` |
 | per-Proc tables | `proc_pgtable_create` / `_destroy`, `mmu_install_user_pte[_attr](as, exempt, ..)` (1 on an identical leaf), `mmu_replace_user_pte_attr` (the COW break's in-place leaf replace), `mmu_user_pte_admits` (the fault path's resolved-by-a-peer probe), `mmu_uninstall_user_range(as, ..)` (returns the leaves cleared), `mmu_clear_user_range` with `mmu_clear_end` (the same with the wait and some tables left for later) -- the tables charged and reclaimed since B-1a' (below) |
 | self-modification | `mmu_patch_text`, `arch_icache_sync_range` |
 | cross-Proc | `mmu_cross_proc_read` / `_write` |
-| W^X | none: the leaf encoders check every value through `pte_violates_wxe` (static in production; the tests' declaration is under `KERNEL_TESTS`) |
+| W^X | none: the leaf encoders check every value through `pte_violates_wxe` (`pte.h`) |
 
 ## Mechanism
 
 **Three kernel views of memory, one user view.**
 
 `TTBR1` (high addresses) carries the kernel: the image at a KASLR-slid address,
-a **direct map** giving every physical page a fixed kernel address by linear
+a **direct map** giving every page of RAM in use a fixed kernel address by linear
 offset, and a **vmalloc** range where device registers get page-grain mappings
 discovered from the device tree. `TTBR0` (low addresses) carries whichever
 Proc is running.
 
-The boot identity map is **retired** once nothing needs it — the serial port has
-moved to vmalloc, the device tree to a direct-map buffer, the stacks to the
-direct map. Retiring it means a stray "use a physical address as a virtual one"
-bug faults loudly instead of quietly working. The root tables stay valid with
-their second level emptied, so the register never points at physical zero.
+**The first map of low addresses** (`firstmap.c`, 2026-12-28) is what the MMU is turned on with: the
+pages of the image and of the firmware's device tree at their own addresses, the tree read only,
+and nothing else. Until then it was the low 4 GiB in blocks, devices and what a board has no
+memory at included, all of it open to a CPU that reads ahead. Its upper tables come from a pool of
+seven by need; by the lengths of the image and the tree there can be no more. The image's own
+tables are the ones that the high mapping has. A tree in one of the image's 2 MiB gets a copy of
+that table for the low map alone, or its pages would appear in the kernel's high window.
+`tools/test-first-map.py` walks the tables of 20,000 random boards on the host.
+
+It is **retired** once nothing needs it — the device tree has moved to a direct-map buffer, the
+stacks to the direct map, and the console never was in it. Retiring it means a stray "use a
+physical address as a virtual one" bug faults loudly instead of quietly working. The root is
+emptied and stays in place, so the register never points at physical zero.
 
 A kernel thread runs on that emptied root, on ASID 0, and the switch reads ASID 0
 as "this thread holds no V state". The root's address was captured before the MMU
@@ -70,17 +78,17 @@ instruction fetch ignores AP), so a refactor that made kernel text writable, or
 any kernel memory executable at EL0, fails the build rather than the boot.
 
 **And every leaf is checked as it is built** (operator vote 22, 2026-10-27).
-Four encoders build every leaf descriptor in the file -- `make_block_pte_l1`
+Four encoders build every leaf descriptor there is -- `make_block_pte_l1`
 and `make_block_pte_l2` (kernel blocks), `make_page_pte_l3` (kernel pages) and
-`make_user_pte_l3` -- and each returns its value through `pte_wxe_checked`,
+`make_user_pte_l3` (a user's; the other three are in `pte.h`) -- and each returns its value through `pte_wxe_checked`,
 which asks `pte_violates_wxe` (writable, AP bit 7 clear, with `PXN` or `UXN`
 clear) and extincts with `PTE violates W^X at install (kernel L1 block)`,
 `(kernel L2 block)`, `(kernel page)` or `(user page)` before any table can hold
 the value. For a kernel leaf the compiler does the checking: every kernel caller
 passes a constant composite, so a clean one folds the check away (neither shipped
 kernel contains the kernel bodies) and one edited past its asserts folds to an
-unconditional extinction at its first use, in `build_page_tables` with the MMU
-off (Caveats). For a user leaf, whose prot is a run-time value, the check runs
+unconditional extinction at its first use, in `mmu_build_first` with the MMU
+off (Caveats) or in the direct map's. For a user leaf, whose prot is a run-time value, the check runs
 every time. It is the backstop, not the gate:
 the composites are clean by the asserts, and a user `WRITE|EXEC` never reaches
 the encoder (`vma_alloc` refuses the VMA, and both install entries refuse the
@@ -135,9 +143,40 @@ whole pages of the direct map, which meant demoting large blocks, a break-before
 while a peer walks the same tables. #808 closed that by page-mapping the whole allocator
 zone at boot, at a cost of 0.2% of RAM and all of the direct map's TLB reach. Stacks now
 live in a range of their own, so neither the toggles nor the page map has a reason to
-exist. Since 2026-11-03 the zone keeps the blocks `build_page_tables` gave it, and only
-the kernel's window, which carries the image's own permissions, is page-mapped
-(`directmap.stays_in_blocks`). The race went with the transition it needed.
+exist. Since 2026-11-03 the zone keeps the blocks it was given, and the race went with the
+transition it needed.
+
+**The direct map is the board's map of memory** (`directmap.c`, 2026-12-28). It has every
+page of RAM in use that firmware lets us map, and no other address: the CPU may read ahead
+in whatever is Normal memory, so a block that reaches past a bank's end is an access to a
+device waiting to happen. Until then GiB 1 to 8 were mapped whole, which is right for a
+QEMU guest and for no board. An entry is a block of 1 GiB or 2 MiB where memory fills it,
+and a table where the memory has an edge or the kernel lies. The image's pages take their
+rights from the image's own table: read only where that is, absent at its guards, never
+executable, so a write to `.text` has no way round I-12 and no second list of sections or
+guards can drift.
+
+`mmu_map_ram` builds it, once, when [[sub-kernel-mm-phys]] has the map and before the
+first page is given out. The tables are counted first, lie in the lowest free run and are
+held from then on; the 36 KiB (68 in a sanitizer's kernel) that the image had for them are
+gone. They are written through two scratch pages of the vmalloc range, one for each level,
+since nothing else maps them yet: what a slot had before is broken and invalidated before
+it has the next, or a table would be written over the one before it
+(`directmap.scratch_page_changes_hands`). The first level is linked into the root last, so no walk finds a table
+that is not whole.
+
+The file that works all this out knows no register, so `tools/test-direct-map.py` walks its
+tables on the host: 10,000 random boards, every run of pages, its rights and where it leads
+against what the ranges alone say, and no table where a block would do. In the guest
+`directmap.is_the_map` asks the hardware's translation the same, and
+`directmap.image_is_alike_in_both` compares the image's two mappings page by page.
+
+The region for devices ([[sub-kernel-devmem]]) is in it as blocks of 2 MiB that are Normal and not cacheable
+(`PTE_KERN_RW_NC_BLOCK`), and a GiB that has a part of it is a table. It begins and ends at 4 MiB, so no
+block has both kinds, and it is there from the first table on: no leaf changes its attribute later.
+
+**The image's own mapping ends with the image.** The rest of its window was mapped as well,
+which gave memory of the allocator a second, writable address.
 
 **Unmapping and the invalidate.** Clearing a user PTE is not enough; the stale
 translation must be flushed. The range clear (`mmu_uninstall_user_range`) goes from leaf table
@@ -153,9 +192,9 @@ only fired under particular allocation patterns.
 
 ## Data structures
 
-Static tables in BSS for the kernel's own maps: two roots, a level-1 direct map
-of block descriptors, and the page-grain tables covering the image and the
-vmalloc range. Per-Proc trees are allocated from the buddy, zeroed, and freed by
+Static tables in BSS for the kernel's own maps: two roots, the first level of the
+direct map, and the page-grain tables covering the image and the vmalloc range. The
+rest of the direct map's tables come from memory at boot. Per-Proc trees are allocated from the buddy, zeroed, and freed by
 a recursive walk that frees **only translation-table pages** — leaf pages belong
 to the VMA layer and are freed through the Burrow's refcounts.
 
@@ -272,10 +311,16 @@ the kernel reserved for its own devices, so a holder of the broad hardware
 allowance could claim a window over the kernel image; that leaf was in the
 zone, and a copy through the image's read-only alias took a permission fault.
 
+**`TCR_EL1.E0PD1`** is set where `ID_AA64MMFR2_EL1.E0PD` says that there is one (2026-12-28): a program's look at the upper
+half faults then in a time that does not say whether something is mapped there, which would give it the kernel's slide
+([[inv-i16]]). A Cortex-A72 has no such bit.
+
+**`mmu_first_map_stands`** says whether a low address can still be the kernel's own; [[sub-kernel-fault]] asks it before it
+gives a fault there a name of the kernel's.
+
 **The window that devices are mapped in** has a lock since 2026-12-28 (`g_vmalloc_lock`, a leaf): a claim of a PCI function
-maps registers while the machine runs, and two CPUs that did so at once could be given one place.
-`directmap.two_cpus_map_at_once` holds the lock while another CPU comes to map, which has to wait, and then has the two map in
-step and looks what is at each address. Nothing is ever given back.
+maps registers while the machine runs, and two CPUs that did so at once could be given one place. The boot takes none before the
+MMU is on. `directmap.two_cpus_map_at_once` holds the lock while another CPU comes to map, which has to wait, and then has the two map in step and looks what is at each address. Nothing is ever given back.
 
 **`mmu_pa_bits`** is the number of physical address bits a translation may
 output: the CPU's implemented size (`ID_AA64MMFR0_EL1.PARange`), capped at the
@@ -387,9 +432,8 @@ Two more, both about arguments rather than code:
   blocks, from clean composites -- and now
   call `make_block_pte_l1` / `make_block_pte_l2`. Nothing but review stops a
   fourth.
-- The direct map reaches 8 GiB. More physical memory than that needs the map
-  extended first; the allocator is capped to match, and the cap is enforced
-  where the coupling lives rather than assumed.
+- The direct map reaches 512 GiB, one table of the first level
+  (`DIRECTMAP_REACH`). RAM above that is left out of use, by the map itself.
 - Batched invalidation for large unmaps.
 
 ## Caveats
@@ -409,7 +453,7 @@ chain in [[inv-i12]].
 stage 1 translation off every data access is Device-nGnRnE, and an exclusive
 pair to Device memory is IMPLEMENTATION DEFINED. `extinction()` used to claim
 the console with one (`ldaxr`/`stlxr` on `.bss`), and every console byte passed
-another, so `build_page_tables`' own extinctions, and a composite edited past
+another, so the first tables' own extinctions, and a composite edited past
 its asserts (whose folded extinction runs there first), hung with no
 `EXTINCTION:` line. Measured: the `extinction_mmu_off` fault variant printed
 nothing under HVF on Apple silicon and under KVM on thyla-pi's Cortex-A72, where
@@ -471,6 +515,18 @@ whole ASID would not promise for the kernel's `vaae1` forms.
 
 Tests: `waterhole.no_stale_page`, `waterhole.map_waits_by_the_run`, which counts the waits made
 on one thread.
+
+## A table that is paid for already (2026-12-26, S29-518)
+
+`mmu_install_user_pte_attr` and `mmu_replace_user_pte_attr` take a `struct user_stock *` after the space
+([[sub-kernel-mm-phys]]): a commit's pages, or NULL for every other caller. With a stock
+`user_table_alloc` takes the table from it, where it lies charged, and only counts it
+(`addrspace_table_from_stock`). An empty stock is a refusal like an empty pool's. The run
+(`mmu_install_user_run`) and `mmu_install_user_pte` pass NULL.
+
+`mmu_tables_lacking(as, vaddr, prev)` is how many tables an install at `vaddr` would add, less those that one at
+`prev` would have added too (`~0` for none before it). Summed over a run of pages, each asked with the one before
+it, that is what the run adds. It reads the tree and changes nothing; the caller holds `as->lock`.
 
 ## User page tables are charged and reclaimed (2026-09-23; B-1a' audit F1)
 
@@ -716,8 +772,8 @@ descriptor, and every composite with and without its execute-never bits.
 (`kernel`, `block`, `gib`, `user`), have that encoder build a writable and
 executable leaf, and pass only on its extinction body. `alternatives.*` covers the patcher (every patchable site applied, and the
 patched instructions computing correctly). The guards and the direct map are
-proven by boot: a stack overflow is caught and named, and the zone is asserted to
-stay in blocks. `test_kstack.c` covers the kernel stack range.
+proven by boot: a stack overflow is caught and named, and the two `directmap.*` tests
+above ask the hardware. `test_kstack.c` covers the kernel stack range.
 
 ## Referenced by
 

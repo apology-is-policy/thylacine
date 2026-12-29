@@ -24,7 +24,7 @@ use alloc::vec::Vec;
 use cartoon::{Cartoon, Op};
 use libhalcyon::theme::Argb;
 
-use crate::layout::Sheet;
+use crate::layout::{run_width, Sheet};
 use crate::raster::GlyphSource;
 
 /// The card's width (the kit's `.help-card`), logical px.
@@ -245,8 +245,8 @@ pub enum HelpKey {
 /// Map a key press (rune first, then evdev code) to a reference key: Enter
 /// and Space dismiss like the close control, the arrows and j/k scroll,
 /// Home/End jump. Escape is the compositor's.
-pub fn help_key(code: u16, rune: u32) -> HelpKey {
-    match rune {
+pub fn help_key(code: u16, rune: u32, shift: bool) -> HelpKey {
+    match crate::input::command_rune(rune, shift) {
         0x0d | 0x0a | 0x20 => return HelpKey::Close,
         0x6b => return HelpKey::Up,   // k
         0x6a => return HelpKey::Down, // j
@@ -357,7 +357,7 @@ fn wrap(gs: &mut GlyphSource, face: u8, px: f32, text: &str, width: i32) -> Vec<
                 c.push_str(word);
                 c
             };
-            let (_, w) = gs.shape_run(face, px, cand.chars());
+            let w = run_width(gs, face, px, cand.chars());
             if w > width && !cur.is_empty() {
                 lines.push(core::mem::take(&mut cur));
                 cur = String::from(word);
@@ -823,15 +823,15 @@ super+0 scale-reset
 
     #[test]
     fn enter_space_and_the_movers_map_but_escape_does_not() {
-        assert_eq!(help_key(28, 0), HelpKey::Close);
-        assert_eq!(help_key(57, 0), HelpKey::Close);
-        assert_eq!(help_key(0, 0x20), HelpKey::Close);
-        assert_eq!(help_key(0, 0x0d), HelpKey::Close);
-        assert_eq!(help_key(103, 0), HelpKey::Up);
-        assert_eq!(help_key(108, 0), HelpKey::Down);
-        assert_eq!(help_key(0, 0x6a), HelpKey::Down);
-        assert_eq!(help_key(0, 0x6b), HelpKey::Up);
+        assert_eq!(help_key(28, 0, false), HelpKey::Close);
+        assert_eq!(help_key(57, 0, false), HelpKey::Close);
+        assert_eq!(help_key(0, 0x20, false), HelpKey::Close);
+        assert_eq!(help_key(0, 0x0d, false), HelpKey::Close);
+        assert_eq!(help_key(103, 0, false), HelpKey::Up);
+        assert_eq!(help_key(108, 0, false), HelpKey::Down);
+        assert_eq!(help_key(0, 0x6a, false), HelpKey::Down);
+        assert_eq!(help_key(0, 0x6b, false), HelpKey::Up);
         // Escape (code 1) is the compositor's dismiss and never routes here.
-        assert_eq!(help_key(1, 0x1b), HelpKey::None);
+        assert_eq!(help_key(1, 0x1b, false), HelpKey::None);
     }
 }

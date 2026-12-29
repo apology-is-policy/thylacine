@@ -583,12 +583,13 @@ void test_larder_page_gen_guard(void) {
 // (seq0 captured before the decision, checked under the snapshot's lock
 // hold) fails the snapshot closed on ANY intervening invalidate.
 void test_larder_pages_snapshot_gen_witness(void) {
+    u8 *snap = test_scratch(LARDER_PAGE_SIZE);
+    if (!snap) return;
     larder_reset();
     fill_pattern(g_pgsrc, LARDER_PAGE_SIZE, 0x5A);
     // A fully-covered one-page file (qid 7, cvers 5).
     larder_page_install(&g_larder, larder_gen_snapshot(&g_larder), 7, 0, 5,
                         g_pgsrc, LARDER_PAGE_SIZE);
-    static u8 snap[LARDER_PAGE_SIZE];
 
     // Fresh witness -> the snapshot serves.
     u64 seq_ok = larder_gen_snapshot(&g_larder);

@@ -1152,7 +1152,7 @@ void test_mycelium_one_winner(void) {
             ? rfork(RFPROC, my_racer, NULL) : -1;
 
     u32 mine = 0, freed = 0, lost = 0, odd = 0, i = 0;
-    u64 deadline = timer_now_ns() + 20ull * 1000 * 1000 * 1000;
+    struct test_limit deadline = test_limit(TEST_YIELD_BUDGET_NS);
     for (; pid > 0 && i < MY_ROUNDS; i++) {
         s64 n = my_offer_n(a, g_my_race.ea, w, MY_R, 2);
         if (n <= 0) { odd++; break; }
@@ -1173,7 +1173,7 @@ void test_mycelium_one_winner(void) {
             rc = 1;                             // it does not say who was first
         }
         while (__atomic_load_n(&g_my_race_done, __ATOMIC_ACQUIRE) != i + 1 &&
-               timer_now_ns() < deadline) sched();
+               test_limit_left(&deadline)) sched();
         if (__atomic_load_n(&g_my_race_done, __ATOMIC_ACQUIRE) != i + 1) { lost++; break; }
         bool theirs = g_my_race_wins == won + 1;
         if (rc == 1) {

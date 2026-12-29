@@ -516,6 +516,14 @@ pub extern "C" fn rs_main() -> i64 {
         return texture_one();
     }
 
+    // The other program of the legs about the GPU's window.
+    if libthyla_rs::env::args().get_str(1) == Some("window-asker") {
+        return window_asker();
+    }
+    if libthyla_rs::env::args().get_str(1) == Some("window") {
+        return window_scatter();
+    }
+
     // W-3c-1: the presentable ABI over the wire (walk/write/read/destroy/
     // re-register). Venus-gated like ring-host3d; the shape gate runs even on
     // the SKIP path, since it needs no venus.
@@ -1864,28 +1872,275 @@ fn ring_xproc_prove() -> i64 {
     // === Phase 4: a retire beside the program's own running job ===
     let (took, freed) = xproc_busy_retire();
 
-    // === Phase 5: the host memory one program's textures may take ===
+    // === Phase 5: what one program may take of the window ===
+    let gone = xproc_window_share();
+
+    // === Phase 6: the host memory one program's textures may take ===
     let fit = xproc_texture_share();
 
-    // === Phase 6: memory a stall meets ===
+    // === Phase 7: memory a stall meets ===
     let again = xproc_spent_memory();
     unsafe { t_close(root) };
     t_putstr(&format!(
-        "WARP-RING-XPROC PASS (park-on-mapped-retire + park-held-under-refcount + reclaim-on-release + cross-conn ring isolation + owed retire paid after {} ms, and beside a live context after {} ms + a busy context's destroy answered in {} ms, its memory back {} ms after the job + a program's share of texture memory: {} of {} MiB and no more + memory a stall met is told apart, and given {} ms later)\n",
-        back, busy, took, freed, fit, TEXTURE_BYTES >> 20, again
+        "WARP-RING-XPROC PASS (park-on-mapped-retire + park-held-under-refcount + reclaim-on-release + cross-conn ring isolation + owed retire paid after {} ms, and beside a live context after {} ms + a busy context's destroy answered in {} ms, its memory back {} ms after the job + a program's share of the window, what it maps of a gone context too, and a retiring one's back after {} ms + a program's share of texture memory: {} of {} MiB and no more + memory a stall met is told apart, and given {} ms later)\n",
+        back, busy, took, freed, gone, fit, TEXTURE_BYTES >> 20, again
     ));
     0
 }
 
+/// Another program that asks for room in the window (`window_asker`), a request at a time.
+/// This one could not tell what it wants to know: with an object of its own that is still
+/// to go it is refused by its share, whatever the window has free.
+struct Asker(libthyla_rs::process::Child);
+impl Asker {
+    fn start() -> Self {
+        use libthyla_rs::process::{Command, Stdio};
+        let child = Command::new("/bin/warp-prove").arg("window-asker").stdin(Stdio::Piped).stdout(Stdio::Piped).spawn();
+        let mut asker = Self(child.unwrap_or_else(|_| ring_xproc_fail("no other program could be started")));
+        if asker.answer() != 0 {
+            ring_xproc_fail("the other program has no context");
+        }
+        asker
+    }
+    /// The next line of the other program: 0, or what the broker refused it with.
+    fn answer(&mut self) -> i64 {
+        use libthyla_rs::io::Read;
+        let mut line = String::new();
+        let mut b = [0u8; 1];
+        while let Some(Ok(1)) = self.0.stdout.as_mut().map(|f| f.read(&mut b)) {
+            if b[0] == b'\n' {
+                return line.parse().unwrap_or_else(|_| ring_xproc_fail(&format!("the other program said `{}`", line)));
+            }
+            line.push(b[0] as char);
+        }
+        ring_xproc_fail("the other program is gone")
+    }
+    fn ask(&mut self, request: &str) -> i64 {
+        use libthyla_rs::io::Write;
+        if !matches!(self.0.stdin.as_mut().map(|f| f.write_all(request.as_bytes())), Some(Ok(()))) {
+            ring_xproc_fail("the other program does not listen");
+        }
+        self.answer()
+    }
+    /// Whether the window had room. Any other refusal is none of what the legs look for. The
+    /// device's own stall passes.
+    fn mint(&mut self, handle: u32, mib: u64) -> bool {
+        const PROMPT_MS: u64 = 1000;
+        let t = libthyla_rs::time::Instant::now();
+        loop {
+            match self.ask(&format!("mint {} {}\n", handle, mib)) {
+                0 => return true,
+                -12 => return false,
+                -11 if (t.elapsed().as_millis() as u64) < PROMPT_MS => xproc_sleep_ms(20),
+                rc => ring_xproc_fail(&format!("{} MiB for the other program answered {}", mib, rc)),
+            }
+        }
+    }
+    fn destroy(&mut self, handle: u32) -> bool { self.ask(&format!("destroy {} 0\n", handle)) == 0 }
+    fn end(mut self) {
+        drop(self.0.stdin.take());
+        if !matches!(self.0.wait(), Ok(s) if s.success()) {
+            ring_xproc_fail("the other program did not end well");
+        }
+    }
+}
+
+/// The program behind `Asker`: a context of its own, and each line of its input a request,
+/// `mint HANDLE MIB` or `destroy HANDLE 0`, that one line answers.
+fn window_asker() -> i64 {
+    let conn = warp_connect("window-asker");
+    let answer = |rc: i64| {
+        let s = format!("{}\n", rc);
+        unsafe { t_write(1, s.as_ptr(), s.len()) == s.len() as i64 }
+    };
+    let Some(ctx) = try_mint_ctx(conn) else {
+        answer(1);
+        return 1;
+    };
+    let mut up = answer(0);
+    let mut line = String::new();
+    let mut b = [0u8; 1];
+    while up && unsafe { t_read(0, b.as_mut_ptr(), 1) } == 1 {
+        if b[0] != b'\n' {
+            line.push(b[0] as char);
+            continue;
+        }
+        let mut word = line.split(' ');
+        let (verb, handle) = (word.next(), word.next().and_then(parse_u32_prefix));
+        let (Some(handle), Some(mib)) = (handle, word.next().and_then(parse_u32_prefix)) else {
+            return 1;
+        };
+        up = answer(match verb {
+            Some("mint") => mem_mint(conn, ctx, handle, mib.into()).err().unwrap_or(0),
+            Some("destroy") => mem_destroy(conn, ctx, handle).err().unwrap_or(0),
+            _ => return 1,
+        });
+        line.clear();
+    }
+    warp_close(conn);
+    0
+}
+
+/// `mib` MiB of the window for `ctx`, asked for once.
+fn mem_mint(conn: i64, ctx: u32, handle: u32, mib: u64) -> Result<(), i64> {
+    write_try(conn, &format!("ctx/{}/mem/new", ctx), format!("{} {} 0", mib << 20, handle).as_bytes())
+}
+fn mem_destroy(conn: i64, ctx: u32, handle: u32) -> Result<(), i64> {
+    write_try(conn, &format!("ctx/{}/mem/{}/ctl", ctx, handle), b"destroy")
+}
+
+/// What another program can have beside one that has left eight places of a megabyte with 20 MiB
+/// free before each. In a window of 256 MiB that leaves no run of 120 MiB. One of 4 GiB is whole
+/// behind them.
+fn window_scatter() -> i64 {
+    const OTHERS: u64 = 120;
+    let say = |what: &str| -> ! { ring_xproc_fail(&format!("window: {}", what)) };
+    let conn = warp_connect("window");
+    let Some(ctx) = try_mint_ctx(conn) else { say("no context, a Venus device is needed") };
+    // The device's own stall is EAGAIN, and passes; so does a place that is on its way back.
+    let had = |handle: u32, mib: u64| {
+        let t = libthyla_rs::time::Instant::now();
+        loop {
+            match mem_mint(conn, ctx, handle, mib) {
+                Ok(()) => break,
+                Err(-11) if t.elapsed().as_millis() < 5000 => xproc_sleep_ms(20),
+                Err(rc) => say(&format!("{} MiB for the first program answered {}", mib, rc)),
+            }
+        }
+    };
+    let gone = |handle: u32| if mem_destroy(conn, ctx, handle).is_err() { say("a destroy was refused") };
+    let mut other = Asker::start();
+    for i in 0..8 {
+        had(2 * i, 20);
+        had(2 * i + 1, 1);
+    }
+    for i in 0..8 { gone(2 * i); }
+    // The holes are free: the first program has them once more.
+    for i in 0..8 { had(2 * i, 20); }
+    for i in 0..8 { gone(2 * i); }
+    let beside = other.mint(0, OTHERS);
+    if beside && !other.destroy(0) { say("the other program's destroy was refused"); }
+    for i in 0..8 { gone(2 * i + 1); }
+    // Control: with nothing in the way there is room for it in a window of any size. A stall can keep
+    // one of the eight a while, and the other program is not told to wait for them.
+    let t = libthyla_rs::time::Instant::now();
+    while !other.mint(1, OTHERS) {
+        if t.elapsed().as_millis() > 10000 { say("the other program was refused with the window empty"); }
+        xproc_sleep_ms(50);
+    }
+    if !other.destroy(1) { say("the other program's destroy was refused"); }
+    other.end();
+    warp_close(conn);
+    t_putstr(&format!("WARP-WINDOW DONE: another program had {} MiB beside eight scattered places: {}\n", OTHERS, if beside { "yes" } else { "no" }));
+    0
+}
+
+/// One program may take 192 MiB of the window, in all its contexts and with what it
+/// still maps of those that are gone. Nobody but the program can give such a mapping back,
+/// so it is told that there is no room (ENOMEM), and not to ask again. Beside a context that is
+/// on its way out it is told to ask again (EAGAIN). A context is there for as long as its last
+/// job runs, and the compositor's `warp-keep` holds one there with none. Another program has room
+/// meanwhile. Returns how long after that context the second's memory was to be had, in ms.
+fn xproc_window_share() -> u64 {
+    const PROMPT_MS: u64 = 1000;
+    const WAIT_MS: u64 = 5000;
+    let say = |what: &str| -> ! { ring_xproc_fail(&format!("window share: {}", what)) };
+    let ctx_on = |conn: i64| {
+        try_mint_ctx(conn).unwrap_or_else(|| say("no context"))
+    };
+    let (first, second) = (warp_connect("window-share"), warp_connect("window-share second"));
+    let mut other = Asker::start();
+    let b = ctx_on(second);
+    // Asked again for as long as it is told to.
+    let had = |what: &str| -> u64 {
+        let t = libthyla_rs::time::Instant::now();
+        loop {
+            match mem_mint(second, b, 0, 100) {
+                Ok(()) => break,
+                Err(-11) if (t.elapsed().as_millis() as u64) < WAIT_MS => xproc_sleep_ms(20),
+                Err(rc) => say(&format!("{} 100 MiB answered {}", what, rc)),
+            }
+        }
+        let ms = t.elapsed().as_millis() as u64;
+        if mem_destroy(second, b, 0).is_err() {
+            say("a destroy was refused");
+        }
+        ms
+    };
+    // The device's own stall is EAGAIN too, and passes.
+    let refused = |rc: i64, what: &str| {
+        let t = libthyla_rs::time::Instant::now();
+        loop {
+            match mem_mint(second, b, 0, 100) {
+                Err(got) if got == rc => break,
+                Err(-11) if (t.elapsed().as_millis() as u64) < PROMPT_MS => xproc_sleep_ms(20),
+                r => say(&format!("100 MiB beside {} answered {:?}, not {}", what, r, rc)),
+            }
+        }
+    };
+
+    // A mapping that outlives its context.
+    let a = ctx_on(first);
+    if mem_mint(first, a, 0, 100).is_err() {
+        say("the first object was refused");
+    }
+    let p = format!("ctx/{}/mem/0/map", a);
+    let map = unsafe { t_open(first, p.as_ptr(), p.len(), T_OREAD) };
+    if map < 0 || unsafe { t_weft_map(map as u64, 0) } < 0 {
+        say("the first object is not mapped");
+    }
+    if !write_ctl(first, &format!("ctx/{}/ctl", a), "destroy") {
+        say("the first context's destroy was refused");
+    }
+    refused(-12, "what the program still maps");
+    if mem_mint(second, b, 1, 64).is_err() {
+        say("control: 64 MiB beside those 100 are within the share");
+    }
+    if !other.mint(0, 64) {
+        say("another program was refused beside one that has its share");
+    }
+    if !other.destroy(0) || mem_destroy(second, b, 1).is_err() {
+        say("a destroy was refused");
+    }
+    unsafe { t_close(map) };
+    had("with the mapping given back");
+
+    // A context on its way out.
+    let a = ctx_on(first);
+    if mem_mint(first, a, 0, 100).is_err() {
+        say("the retiring context's object was refused");
+    }
+    if !write_ctl(first, "ctl", "warp-keep on") {
+        say("`warp-keep on` refused");
+    }
+    if !write_ctl(first, &format!("ctx/{}/ctl", a), "destroy") {
+        say("the kept context's destroy was refused");
+    }
+    refused(-11, "a context on its way out");
+    if mem_mint(second, b, 1, 1).is_err() {
+        say("control: nothing at all is made beside a context on its way out");
+    }
+    if !write_ctl(first, "ctl", "warp-keep off") {
+        say("`warp-keep off` refused");
+    }
+    let gone = had("after the kept context");
+    if mem_destroy(second, b, 1).is_err() {
+        say("the last destroy was refused");
+    }
+    other.end();
+    warp_close(second);
+    warp_close(first);
+    gone
+}
+
 /// A host object's retire that a poisoned chain stands in the way of is a debt of the
-/// broker's (GPU-DESIGN 4.5.15). Read from outside: the holder's object and the asker's
-/// do not fit the window together, so the asker gets its own only once the holder's is
-/// gone, and nobody asks for that again. The second time the holder's context is live
+/// broker's (GPU-DESIGN 4.5.15). Read from outside: the holder's object and another
+/// program's do not fit the window together, so the asker gets its own only once the holder's
+/// is gone, and nobody asks for that again. The second time the holder's context is live
 /// again and submits before the debt is paid: its chain waits behind the debt, or the
 /// debt would wait for as long as the holder rendered. Returns how long the asker
 /// waited each time, in ms.
 fn xproc_owed_retire() -> [u64; 2] {
-    const MIB: u64 = 1 << 20;
     // vkEnumerateInstanceVersion with no reply asked for: the command, its flags, and
     // a pointer that is not null.
     const NOTHING: [u32; 4] = [137, 0, 1, 0];
@@ -1895,12 +2150,8 @@ fn xproc_owed_retire() -> [u64; 2] {
             .unwrap_or_else(|| ring_xproc_fail("owed retire: no context"))
     };
     let holder = warp_connect("owed-retire holder");
-    let asker = warp_connect("owed-retire asker");
-    let (h, a) = (ctx_on(holder), ctx_on(asker));
-    let mint = |conn: i64, ctx: u32, handle: u32, mib: u64| {
-        write_ctl(conn, &format!("ctx/{}/mem/new", ctx), &format!("{} {} 0", mib * MIB, handle))
-    };
-    let destroy = |conn: i64, ctx: u32, handle: u32| write_ctl(conn, &format!("ctx/{}/mem/{}/ctl", ctx, handle), "destroy");
+    let h = ctx_on(holder);
+    let mut asker = Asker::start();
     let lever = |verb: &str| {
         if !write_ctl(holder, "ctl", verb) {
             ring_xproc_fail(&format!("owed retire: `{}` refused", verb));
@@ -1926,7 +2177,7 @@ fn xproc_owed_retire() -> [u64; 2] {
     let mut waited = [0u64; 2];
     for (leg, ms) in waited.iter_mut().enumerate() {
         let live = leg == 1;
-        if !mint(holder, h, 0, 160) {
+        if mem_mint(holder, h, 0, 160).is_err() {
             ring_xproc_fail("owed retire: the holder's object was refused");
         }
         lever("warp-hold on");
@@ -1935,22 +2186,22 @@ fn xproc_owed_retire() -> [u64; 2] {
         if poisoned() != 1 {
             ring_xproc_fail("owed retire: the held chain did not poison the holder's context");
         }
-        if !destroy(holder, h, 0) {
+        if mem_destroy(holder, h, 0).is_err() {
             ring_xproc_fail("owed retire: the holder's destroy was refused");
         }
         // What it destroys now stays in the window uncharged, so it is given no more.
         // The leg's first mint and the asker's below are the controls.
-        if mint(holder, h, 1, 1) {
+        if mem_mint(holder, h, 1, 1).is_ok() {
             ring_xproc_fail("owed retire: a poisoned context was given a new object");
         }
         if live {
             lever("warp-defer-frees on");
         }
-        // Another client's small object is made: only room is short.
-        if !mint(asker, a, 1, 1) {
+        // The other program's small object is made: only room is short, and not its share.
+        if !asker.mint(1, 1) {
             ring_xproc_fail("owed retire: control: beside the held chain no object of any size is made");
         }
-        if mint(asker, a, 0, 128) {
+        if asker.mint(0, 128) {
             ring_xproc_fail("owed retire: the object went while a chain could reach it, or the window holds both");
         }
         lever("warp-hold off");
@@ -1967,7 +2218,7 @@ fn xproc_owed_retire() -> [u64; 2] {
             lever("warp-defer-frees off");
         }
         let t = libthyla_rs::time::Instant::now();
-        while !mint(asker, a, 0, 128) {
+        while !asker.mint(0, 128) {
             if t.elapsed().as_millis() as u64 >= WAIT_MS {
                 ring_xproc_fail(if live {
                     "owed retire: a context that goes on submitting kept the debt from being paid"
@@ -1981,11 +2232,11 @@ fn xproc_owed_retire() -> [u64; 2] {
         if live {
             lever("warp-hold off");
         }
-        if !destroy(asker, a, 0) || !destroy(asker, a, 1) {
+        if !asker.destroy(0) || !asker.destroy(1) {
             ring_xproc_fail("owed retire: the asker's destroy was refused");
         }
     }
-    warp_close(asker);
+    asker.end();
     warp_close(holder);
     waited
 }
@@ -2080,7 +2331,6 @@ fn xproc_spent_memory() -> u64 {
 /// needs the room is made once the job has ended. Returns how long the destroy took,
 /// and how long after the job the room came back, in ms.
 fn xproc_busy_retire() -> (u64, u64) {
-    const MIB: u64 = 1 << 20;
     // As in `xproc_owed_retire`: a command that does nothing.
     const NOTHING: [u32; 4] = [137, 0, 1, 0];
     // The held chain is abandoned after 30 s; a destroy that waited would take as long.
@@ -2090,13 +2340,9 @@ fn xproc_busy_retire() -> (u64, u64) {
     let ctx_on = |conn: i64| {
         try_mint_ctx(conn).unwrap_or_else(|| say("no context"))
     };
-    let (holder, asker) = (warp_connect("busy-retire holder"), warp_connect("busy-retire asker"));
-    let (h, a) = (ctx_on(holder), ctx_on(asker));
-    let mint_try = |conn: i64, ctx: u32, handle: u32, mib: u64| {
-        write_try(conn, &format!("ctx/{}/mem/new", ctx), format!("{} {} 0", mib * MIB, handle).as_bytes())
-    };
-    let mint = |conn: i64, ctx: u32, handle: u32, mib: u64| mint_try(conn, ctx, handle, mib).is_ok();
-    let destroy = |conn: i64, ctx: u32, handle: u32| write_ctl(conn, &format!("ctx/{}/mem/{}/ctl", ctx, handle), "destroy");
+    let holder = warp_connect("busy-retire holder");
+    let h = ctx_on(holder);
+    let mut asker = Asker::start();
     // Of a memory object that no chain ever makes: the host refuses it, once it is asked.
     let named = |kind: &str| {
         let verb = match kind {
@@ -2111,7 +2357,7 @@ fn xproc_busy_retire() -> (u64, u64) {
             say(&format!("the holder's submit was refused ({})", e));
         }
     };
-    if !mint(holder, h, 0, 160) {
+    if mem_mint(holder, h, 0, 160).is_err() {
         say("the holder's object was refused");
     }
     if !write_ctl(holder, "ctl", "warp-hold on") {
@@ -2119,19 +2365,19 @@ fn xproc_busy_retire() -> (u64, u64) {
     }
     submit();
     let t = libthyla_rs::time::Instant::now();
-    if !destroy(holder, h, 0) {
+    if mem_destroy(holder, h, 0).is_err() {
         say("the destroy was refused");
     }
     let took = t.elapsed().as_millis() as u64;
     if took > PROMPT_MS {
         say(&format!("the destroy waited {} ms for the program's own job", took));
     }
-    match mint_try(holder, h, 1, 64) {
+    match mem_mint(holder, h, 1, 64) {
         Err(-11) => {}
         Ok(()) => say("a context was given more than its budget while it owed what it gave back"),
         Err(e) => say(&format!("64 MiB beside what is coming back answered {}, not EAGAIN", e)),
     }
-    if !mint(holder, h, 1, 16) {
+    if mem_mint(holder, h, 1, 16).is_err() {
         say("control: a context within its budget was refused");
     }
     submit();
@@ -2141,17 +2387,17 @@ fn xproc_busy_retire() -> (u64, u64) {
             r => say(&format!("{} of an object that a waiting chain may make answered {:?}, not EAGAIN", kind, r)),
         }
     }
-    if !mint(holder, h, 2, 1) {
+    if mem_mint(holder, h, 2, 1).is_err() {
         say("control: memory that names no object had to wait too");
     }
-    if mint(asker, a, 0, 128) {
+    if asker.mint(0, 128) {
         say("the object went while the job could reach it, or the window holds both");
     }
     if !write_ctl(holder, "ctl", "warp-hold off") {
         say("`warp-hold off` refused");
     }
     let t = libthyla_rs::time::Instant::now();
-    while !mint(asker, a, 0, 128) {
+    while !asker.mint(0, 128) {
         if t.elapsed().as_millis() as u64 >= WAIT_MS {
             say("the room never came back after the job");
         }
@@ -2169,10 +2415,10 @@ fn xproc_busy_retire() -> (u64, u64) {
             }
         }
     }
-    if !destroy(asker, a, 0) || !destroy(holder, h, 1) || !destroy(holder, h, 2) {
+    if !asker.destroy(0) || mem_destroy(holder, h, 1).is_err() || mem_destroy(holder, h, 2).is_err() {
         say("the last destroys were refused");
     }
-    warp_close(asker);
+    asker.end();
     warp_close(holder);
     (took, freed)
 }

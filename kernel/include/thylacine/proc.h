@@ -198,22 +198,14 @@ u32 proc_thread_budget_hard_max(void); // = capacity_pool_pages() / THREAD_POOL_
 // both under p->as->lock; TCB-exempt. 65536 * sizeof(struct Vma) (64 B) = 4 MiB of
 // Vma slab for the mappings a space has (7.5 MiB if every one is a struct KeyedVma with a
 // struct Stake of its own), and as much again while one long unmap gives back what it took, which
-// this does not count, nor the dead Burrows that a call has not freed yet (burrow_unmap_ahead).
+// this does not count (burrow_unmap_ahead).
 #define PROC_VMA_MAX    65536u
-// PROC_SHARED_MAP_MAX_PAGES -- cross-Proc shared-in mappings (G-2; the I-32
-// FIFTH axis; TAPESTRY.md §18.12 R2-F3). burrow_share_into maps ANOTHER Proc's
-// memory (a netd flow ring, a tapestryd weave) into this one: those pages are
-// charged to the SHARER's own budget (netd's SYS_BURROW_ATTACH page_count /
-// tapestryd's DMA pool), NOT the client's page_count -- so without this axis a
-// client's shared-in footprint is unbounded AND (the R2-F3 crash leg) a client
-// mapping pins a crashed compositor's DMA pages charged to nothing live. 128 MiB
-// = room for two live weave generations of a large surface (≤ 2 x 64 MiB across
-// a reweave) + a full complement of flow rings; a DoS floor, not an accountant.
-// Charged in burrow_share_into / uncharged at the SHARED_IN-flagged VMA's
-// teardown (burrow_unmap / vma_drain), all under p->as->lock; TCB-exempt. A waterhole's
-// mapping is on this axis too, and only while the total also fits the page_budget
-// (addrspace_charge_waterhole_map).
-#define PROC_SHARED_MAP_MAX_PAGES  32768u   // 128 MiB at 4-KiB pages
+// The pages of other Procs' memory that one address space maps (AddrSpace.shared_map_pages; the
+// I-32 FIFTH axis; TAPESTRY.md 18.12 R2-F3) have no constant of their own: they fit a second
+// page_budget beside the space's own pages, each mapping counted whole. What the memory costs is
+// on the accounts of who made it and who holds it, and out of the pool, not the reserve
+// (docs/SHARED-MEMORY-ACCOUNTING.md 17); a host window costs no memory of ours. This bounds what
+// one space maps for a program whose budget somebody narrowed. TCB-exempt.
 // PROC_HELD_MAX_PAGES -- the memory of the files a Proc's handle table names
 // (Dev.held: the ends of hyphae), or its page_budget if that is smaller
 // (proc_held_limit; BROWSER-IPC-DESIGN section 9). Apart from the axis above, so
@@ -1886,6 +1878,8 @@ void proc_page_uncharge(struct Proc *p, u32 npages);
 // space beside it: `npages` back to `p`'s space if that is the one named `as_id`, which
 // paid them, and to nobody if it is not. Takes g_proc_table_lock.
 void proc_page_refund(struct Proc *p, u64 as_id, u32 npages);
+// The same for a caller that knows no Proc of the space: to the space `as_id`, if one has it.
+void proc_page_refund_space(u64 as_id, u32 npages);
 
 #ifdef KERNEL_TESTS
 // proc_vma_charge / proc_vma_uncharge -- the live-VMA counter (I-32 FOURTH axis;
@@ -1904,8 +1898,8 @@ void proc_vma_uncharge(struct Proc *p);
 //   (burrow_share_into's precondition -- the same domain as the flagged-VMA
 //   teardown sites), so the check + charge is atomic against sibling shares and
 //   the cap is EXACT. charge returns true (and adds npages) if the Proc is
-//   exempt OR the new total fits PROC_SHARED_MAP_MAX_PAGES; false (charging
-//   nothing) on exceed/overflow (the share fails clean, -1 -- the flow stays
+//   exempt OR the new total fits the space's page_budget; false (charging
+//   nothing) on exceed/overflow (the share fails clean, -ENOMEM -- the flow stays
 //   byte-copy / the surface map fails, never a box event). uncharge
 //   clamp-subtracts (never underflows past 0).
 bool proc_shared_map_charge(struct Proc *p, u32 npages);
@@ -2584,6 +2578,10 @@ static inline bool proc_stop_requested(const struct Proc *p) {
              PROC_FLAG_TERMINATE_COMMITTED) &&
            __atomic_load_n(&p->exec_task, __ATOMIC_ACQUIRE) == NULL;
 }
+
+// May a stop end or park this thread's wait? What the sleeps' stop detours and the 9P client
+// ask: a kernel thread is never stopped, and stop_held puts a stop off (thread.h).
+bool thread_stop_requested(const struct Thread *t);
 
 // proc_job_stop_pgrp: the SYS_TTY_SIGNAL TSTP fan-out -- deliver the
 // job-control suspend to every ALIVE member of `pgid` under ONE

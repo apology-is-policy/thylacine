@@ -658,7 +658,7 @@ build_kernel() {
         build_jsc
         webkit_stage_fits
         # An engine paints text, and the library tests that stage the fonts too may not be asked for.
-        [[ ! -e "$BUILD_DIR/webkit/stage/boosty" ]] || build_font_runtime
+        [[ ! -e "$BUILD_DIR/webkit/stage/pagepaint" ]] || build_font_runtime
     fi
     # Boosty B-3: the browser libraries' compiled upstream tests and their data
     # (-> /var/icu_tests in the pool; ls-libs runs them). DEFAULT-OFF: ~200 MiB
@@ -925,7 +925,7 @@ EOF
     # P4-Ia2: copy any built Rust-side userspace binaries from
     # build/usr-rs/<target>/release/. Same curation discipline.
     # Binary name = crate's [[bin]] name = directory under usr/.
-    local usr_rs_bins=( "hello-rs" "mmio-probe" "irq-probe" "virtio-blk-probe" "virtio-blk-rw" "virtio-net-probe" "virtio-net-arp" "virtio-net-loop" "netdev-driver" "netd" "nocturned" "virtio-serial" "power-key" "fshalt" "founding" "mac-line-probe" "newns" "nocturne-probe" "nocturne-vol" "nocturne-vol-probe" "nocturne-tap-probe" "nocturne-capture-probe" "ring-voice-probe" "lictor" "tapestryd" "tapestry-demo" "tapestry-battery" "aurora" "halcyon" "halcyond" "view" "view-decode" "gallery" "manual" "lantern" "warden" "menagerie-probe" "crash-probe" "virtio-mmio-source" "virtio-input" "virtio-gpu" "irq-bench" "corvus" "ptyfs" "pty-probe" "diorama" "diorama-probe" "viv" "viv-probe" "viv-pheno-probe" "ptyhost" "jc-probe" "susp-mask-child" "alloc-smoke" "protect-probe" "protect-guard-child" "bus-probe-child" "capacity-probe" "srvfull-probe" "heap-probe" "burrow-torture" "u-test" "u-redir-test" "u-builtin-test" "u-readdir-test" "u-glob-test" "u-subst-test" "u-repl-test" "u-6-test" "u-job-test" "u-7-test" "argv-smoke" "exec-probe" "fork-probe" "mycelium-probe" "coreutil-smoke" "fs-mut-smoke" "symlink-probe" "echo" "cat" "wc" "head" "tail" "true" "false" "seq" "sort" "uniq" "tr" "cut" "grep" "ls" "ps" "stat" "chmod" "clear" "mkdir" "rmdir" "rm" "touch" "cp" "mv" "tee" "basename" "dirname" "pwd" "sleep" "hexdump" "cmp" "yes" "realpath" "which" "env" "uname" "ns" "pelt" "qid" "realm" "ipconfig" "netstat" "nslookup" "ping" "nc" "dial" "con" "tcpproxy" "id" "whoami" "date" "aurora-push" "pipe-src" "pipe-sink" "legate-prover" "imperium-probe" "imperium" "jit-prover" "login" "ut" "nora" "prowl" "quarry" "loom-smoke" "loom-stress" "loom-bench" "loom-fixture" "loom-native-probe" "loom-death-probe" "debug-child" "debug-probe" "stack-child" "stack-probe" "hwbp-verify" "parley-echo" "parley-probe" "lsp-probe" "ambush-probe" "dap-probe" "cpubench" "fsbench" "net-echo" "netperf" "tlsperf" "sntp" "tls-smoke" "https" "curl" "wget" "httpd" "nettest" "weft-bench" "warp-prove" "haul" "kaua-term" "kaua-term-probe" "caps-probe" )
+    local usr_rs_bins=( "hello-rs" "mmio-probe" "irq-probe" "virtio-blk-probe" "virtio-blk-rw" "virtio-net-probe" "virtio-net-arp" "virtio-net-loop" "netdev-driver" "netd" "nocturned" "virtio-serial" "power-key" "cardfs" "card-notice" "board-owner" "fshalt" "founding" "mac-line-probe" "newns" "nocturne-probe" "nocturne-vol" "nocturne-vol-probe" "nocturne-tap-probe" "nocturne-capture-probe" "ring-voice-probe" "lictor" "tapestryd" "tapestry-demo" "tapestry-battery" "aurora" "halcyon" "halcyond" "view" "view-decode" "gallery" "manual" "lantern" "warden" "menagerie-probe" "crash-probe" "virtio-mmio-source" "virtio-input" "virtio-gpu" "irq-bench" "corvus" "ptyfs" "pty-probe" "diorama" "diorama-probe" "viv" "viv-probe" "viv-pheno-probe" "ptyhost" "jc-probe" "susp-mask-child" "alloc-smoke" "protect-probe" "protect-guard-child" "bus-probe-child" "capacity-probe" "srvfull-probe" "heap-probe" "burrow-torture" "u-test" "u-redir-test" "u-builtin-test" "u-readdir-test" "u-glob-test" "u-subst-test" "u-repl-test" "u-6-test" "u-job-test" "u-7-test" "argv-smoke" "exec-probe" "fork-probe" "mycelium-probe" "coreutil-smoke" "fs-mut-smoke" "symlink-probe" "echo" "cat" "wc" "head" "tail" "true" "false" "seq" "sort" "uniq" "tr" "cut" "grep" "ls" "ps" "stat" "chmod" "clear" "mkdir" "rmdir" "rm" "touch" "cp" "mv" "tee" "basename" "dirname" "pwd" "sleep" "hexdump" "cmp" "yes" "realpath" "which" "env" "uname" "ns" "pelt" "qid" "realm" "ipconfig" "netstat" "nslookup" "ping" "nc" "dial" "con" "tcpproxy" "id" "whoami" "date" "aurora-push" "pipe-src" "pipe-sink" "legate-prover" "imperium-probe" "imperium" "jit-prover" "login" "ut" "nora" "prowl" "quarry" "loom-smoke" "loom-stress" "loom-bench" "loom-fixture" "loom-native-probe" "loom-death-probe" "debug-child" "debug-probe" "stack-child" "stack-probe" "hwbp-verify" "parley-echo" "parley-probe" "lsp-probe" "ambush-probe" "dap-probe" "cpubench" "fsbench" "net-echo" "netperf" "tlsperf" "sntp" "tls-smoke" "https" "curl" "wget" "httpd" "nettest" "weft-bench" "warp-prove" "haul" "kaua-term" "kaua-term-probe" "caps-probe" )
     local rs_release="$USR_RS_BUILD/$USR_RS_TARGET/release"
     for bin in "${usr_rs_bins[@]}"; do
         local src="$rs_release/$bin"
@@ -1915,6 +1915,25 @@ VIVEOF
 }
 VIVEOF
         echo "==> viv bundles: pheno bundle staged at $hb"
+        # Its twin without the grant of /net: for a machine that has no network, where
+        # what needs no socket is still to be seen. A copy, for a container writes in its rootfs.
+        cp -Rp "$hb" "$hb-offline"
+        cat > "$hb-offline/config.json" <<'VIVEOF'
+{
+    "ociVersion": "1.0.2",
+    "root": { "path": "rootfs", "readonly": false },
+    "process": {
+        "args": ["/bin/viv-pheno-probe", "linux-offline"],
+        "env": [],
+        "cwd": "/"
+    },
+    "annotations": {
+        "org.thylacine.phenotype": "linux",
+        "org.thylacine.sigpipe-selftest": "yes"
+    }
+}
+VIVEOF
+        echo "==> viv bundles: pheno-offline bundle staged at $hb-offline"
     else
         echo "==> viv bundles: viv-pheno-probe not built -- pheno bundle skipped" >&2
     fi
@@ -4105,7 +4124,7 @@ pool_data_stage() {
         webkit)     d="$BUILD_DIR/webkit/stage"
                     [[ "${THYLACINE_BAKE_WEBKIT:-0}" == "1" && -f "$d/jsc" ]] ;;
         fonts)      d="$BUILD_DIR/pouch/fonts/stage"    # fontconfig's runtime and faces, for its two users
-                    [[ "${THYLACINE_BAKE_LIBS:-0}" == "1" || ( "${THYLACINE_BAKE_WEBKIT:-0}" == "1" && -f "$BUILD_DIR/webkit/stage/boosty" ) ]] \
+                    [[ "${THYLACINE_BAKE_LIBS:-0}" == "1" || ( "${THYLACINE_BAKE_WEBKIT:-0}" == "1" && -f "$BUILD_DIR/webkit/stage/pagepaint" ) ]] \
                         && [[ -x "$d/usr/bin/fc-match" ]] ;;
         vivarium)   d="$BUILD_DIR/vivarium"    # test containers, for the boot probes and the gates
                     [[ "$first_start" != ON && -d "$d/probe/rootfs" ]] ;;
@@ -4207,13 +4226,17 @@ build_stratum_pool_fixture() {
         # within stratum-mkfs's parse_hex64 bound.
         mkfs_seed="0x$(od -An -N8 -tx8 /dev/urandom | tr -d ' \n')"
     fi
+    # A seed gives a pool its identity, so the system's disk has another one.
+    local seed_digits="${mkfs_seed#0[xX]}" system_seed
+    [[ "$seed_digits" =~ ^[0-9a-fA-F]{1,16}$ ]] || { echo "==> THYLACINE_MKFS_SEED=$mkfs_seed is no number of up to 16 hexadecimal digits" >&2; exit 2; }
+    system_seed="$(printf '0x%016x' $(( 16#$seed_digits ^ 1 )))"
     # The image's own choice, never the build machine's: mkfs's default asks the
     # processor it runs on, and the pool is read on another one.
     local mkfs_cipher="${THYLACINE_MKFS_CIPHER:-aegis256}"
     # A person's own has the one that the Mac app gives it (docs/SYSTEM-DISK-DESIGN.md 7.2).
     local own_cipher="$mkfs_cipher"
     [[ "$first_start" != ON ]] || own_cipher=xchacha20-siv
-    echo "==> stratum pool fixture: cipher=$own_cipher, seed=$mkfs_seed (set THYLACINE_MKFS_SEED=<hex64> to pin, THYLACINE_MKFS_PRESERVE=1 to reuse existing files)"
+    echo "==> stratum pool fixture: cipher=$own_cipher, seed=$mkfs_seed, the system disk's $system_seed (set THYLACINE_MKFS_SEED=<hex64> to pin, THYLACINE_MKFS_PRESERVE=1 to reuse existing files)"
 
     # Reproducible regenerate: blow away existing files so stratum-mkfs
     # doesn't reuse the previous keyfile (which would otherwise mismatch
@@ -4360,12 +4383,12 @@ build_stratum_pool_fixture() {
     echo "==> generating stratum pool fixture ($pool_img, system.key, size=$pool_size)"
     # Two pools with a key each: the system's is the same for everybody, the other one is to become its owner's.
     make_pool() {
-        "$mkfs_bin" "$1" --size "$2" --keyfile "$3" --seed "$mkfs_seed" --cipher "$4" \
+        "$mkfs_bin" "$1" --size "$2" --keyfile "$3" --cipher "$4" --seed "$5" \
             --root-uid "$bake_owner" --root-gid "$bake_owner" > "$fixtures/mkfs.log" 2>&1 && [[ -f "$1" && -f "$3" ]] \
             || { echo "==> stratum-mkfs made no ${1##*/} with its key:" >&2; cat "$fixtures/mkfs.log" >&2; return 1; }
     }
-    make_pool "$pool_img" "$pool_size" "$keyfile" "$own_cipher" || exit 2
-    make_pool "$system_img" "$system_size" "$system_key" "$mkfs_cipher" || exit 2
+    make_pool "$pool_img" "$pool_size" "$keyfile" "$own_cipher" "$mkfs_seed" || exit 2
+    make_pool "$system_img" "$system_size" "$system_key" "$mkfs_cipher" "$system_seed" || exit 2
     echo "==> stratum pool fixture: $(wc -c < "$system_img" | tr -d ' ') bytes ($system_img, size=$system_size)"
     echo "==> stratum pool fixture: $(wc -c < "$pool_img" | tr -d ' ') bytes ($pool_img), $(wc -c < "$keyfile" | tr -d ' ') bytes ($keyfile)"
     ledger "pool.img + system.key: REGENERATED (fresh random key, seed=$mkfs_seed, cipher=$own_cipher, the system disk's $mkfs_cipher) -- the ramfs MUST be re-baked so /bin/system.key matches"
@@ -5314,6 +5337,22 @@ build $(git -C "$REPO_ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknow
         echo "==> populate pool: /lib/aurora/osc-newline-attack baked (cfg-3 F1 regression fixture)"
     fi
 
+    # ls-power-cut writes to files of the system's own mount, the one whose held writes the kernel
+    # sends by the clock. Only the system creates a file there, so the scenario needs some that stand
+    # already and that no start reads or writes. They hold a line, so that an empty one was opened.
+    if [[ "$first_start" != ON ]]; then    # a test writes them
+        on_disk mkdir /var/lib/power-cut \
+            || { echo "==> populate pool: mkdir /var/lib/power-cut FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
+        local cut
+        for cut in early synced late; do
+            echo "nobody has written to $cut" | pool_write "/var/lib/power-cut/$cut" \
+                || { echo "==> populate pool: write /var/lib/power-cut/$cut FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
+        done
+        on_disk sync \
+            || { echo "==> populate pool: sync (power-cut) FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
+        echo "==> populate pool: /var/lib/power-cut baked (three files for ls-power-cut)"
+    fi
+
     # --- net-7c-2: bake the system root-cert bundle at the canonical path ---
     # /etc/ssl/certs/ca-certificates.crt (NET-DESIGN s9; the host-bake idiom,
     # like /lib/ndb/local). The native https tool + the tls crate read it at
@@ -5471,17 +5510,15 @@ DBXCONF /lib/dosbox-x/dosbox-x.conf"
 WEBKIT /webkit/jsc
 SUNSPIDER /webkit/sunspider/run.js"
     fi
-    if [[ "${THYLACINE_BAKE_WEBKIT:-0}" == "1" && -f "$vp_webkit/boosty" ]]; then
+    if [[ "${THYLACINE_BAKE_WEBKIT:-0}" == "1" && -f "$vp_webkit/pagepaint" ]]; then
         bake_want="$bake_want
-BOOSTY /webkit/boosty
 PAGEPAINT /webkit/pagepaint
 PAGETEST /webkit/tests/page.html
 PAGELOOP /webkit/tests/loop.html
 PAGEREACH /webkit/tests/reach.html
 PAGEKEEP /webkit/tests/keep.html
 PAGEWORK /webkit/tests/keepworker.js
-PAGEHOLD /webkit/tests/hold.html
-WINDOWPAGE /webkit/tests/window.html"
+PAGEHOLD /webkit/tests/hold.html"
     fi
     if [[ "${THYLACINE_BAKE_LIBS:-0}" == "1" && -x "$vp_libtests/var/icu_tests/bin/intltest" ]]; then
         bake_want="$bake_want
@@ -9360,7 +9397,7 @@ build_nogl() {
     ledger "nogl (Khronos' headers; an EGL without a display): BUILT"
 }
 
-# What /webkit/PROGRAM (boosty or jsc) is made of, one line each. The program is hours of
+# What /webkit/PROGRAM (pagepaint or jsc) is made of, one line each. The program is hours of
 # work on a small machine and may come from another one, so its stage carries this and the bake
 # compares: a program of another port, by another compiler, or over another C library, OpenSSL
 # or curl than this tree's is no part of an image. The stage adds the program's own sum: the
@@ -9369,15 +9406,14 @@ build_nogl() {
 # sum stands in the sysroot's record and not here.
 webkit_made_of() {
     local fns pins base recipes port pouch compiler libraries lib
-    local -a libs=() trees=() ours=( usr/ports/webkit/patches usr/lib/thylajit )
+    local -a libs=() trees=()
     case "$1" in
         jsc)       fns="build_icu webkit_build_dir build_jsc"
                    pins="$ICU_SHA256"
                    libs=( icu ) ;;
-        boosty)    fns="cmake_lib meson_tool meson_lib build_zlib build_icu build_libpng build_libjpeg build_libwebp build_libxml2 build_freetype_nohb build_harfbuzz build_freetype build_fontconfig build_sqlite build_openssl build_libpsl build_curl build_nogl webkit_build_dir build_webkit"
+        pagepaint) fns="cmake_lib meson_tool meson_lib build_zlib build_icu build_libpng build_libjpeg build_libwebp build_libxml2 build_freetype_nohb build_harfbuzz build_freetype build_fontconfig build_sqlite build_openssl build_libpsl build_curl build_nogl webkit_build_dir build_webkit"
                    pins="$ICU_SHA256 $PNG_SHA256 $JPEG_SHA256 $WEBP_SHA256 $XML_SHA256 $FT_SHA256 $HB_SHA256 $FC_SHA256 $SQLITE_SHA256 $OPENSSL_SHA256 $PSL_SHA256 $CURL_SHA256"
                    libs=( icu libpng libjpeg-turbo libwebp libxml2 freetype harfbuzz fontconfig sqlite openssl libpsl curl )
-                   ours+=( usr/boosty usr/ports/sdl2/thylacine/thyla_tap.c usr/ports/sdl2/thylacine/thyla_tap.h )
                    trees=( usr/ports/webkit/nogl third_party/khronos-headers third_party/zlib ) ;;
         *)         echo "==> webkit_made_of: no program $1" >&2; exit 1 ;;
     esac
@@ -9387,7 +9423,7 @@ webkit_made_of() {
     done
     recipes="$(recipe_text $fns)" || exit 1
     base="$(fork_llvm_base)" \
-        && port="$(files_sum "${ours[@]}")" \
+        && port="$(files_sum usr/ports/webkit/patches usr/lib/thylajit)" \
         && pouch="$(files_sum third_party/musl third_party/compiler-rt third_party/mesa-gl-headers usr/lib/pouch usr/lib/libt/include/thyla)" \
         && compiler="$(files_sum usr/ports/llvm/patches cmake/Toolchain-aarch64-pouch.cmake cmake/Toolchain-aarch64-pouch-cxx.cmake cmake/Platform tools/pouch-clang tools/pouch-ld)" \
         && libraries="$([[ ${#trees[@]} -eq 0 ]] || files_sum "${trees[@]}")" \
@@ -9426,31 +9462,24 @@ webkit_staged() {
 # (a kernel build makes jsc, never the engine: `tools/build.sh webkit` does).
 webkit_stage_fits() {
     local stage="$BUILD_DIR/webkit/stage"
-    if [[ ! -e "$stage/boosty" ]]; then
-        ledger "webkit (the engine): NOT STAGED -- 'tools/build.sh webkit' makes /webkit/boosty"
+    if [[ ! -e "$stage/pagepaint" ]]; then
+        ledger "webkit (the engine): NOT STAGED -- 'tools/build.sh webkit' makes /webkit/pagepaint"
         return 0
     fi
-    webkit_staged boosty \
+    webkit_staged pagepaint \
         || { echo "    build it again ('tools/build.sh webkit'), or take it out of the stage" >&2; exit 1; }
-    # Under this name it paints a page without a window (usr/boosty/main.cpp).
-    ln -sfn boosty "$stage/pagepaint"
     # The pages it is tried on are no part of it: this tree's, at every bake.
     rm -rf "${stage:?}/tests"
     mkdir -p "$stage/tests"
     local page
-    for page in "$REPO_ROOT"/usr/ports/webkit/tests/* "$REPO_ROOT"/usr/ports/webkit/tests/linux/{window,second}.html; do
+    for page in "$REPO_ROOT"/usr/ports/webkit/tests/*; do
         [[ ! -f "$page" ]] || cp "$page" "$stage/tests/"
     done
-    # Empty places: the root of the network's process, and where the browser shows the user's
-    # store under the name that it has in there (WebKit's Shared/thylacine/ProcessStart.h).
-    rm -rf "${stage:?}/network" "${stage:?}/store"
-    mkdir -p "$stage"/network/{net,etc/ssl/certs,tmp,webkit/store} "$stage/store"
-    ledger "webkit (the engine): STAGED -> $stage/boosty (baked at /webkit/boosty)"
+    ledger "webkit (the engine): STAGED -> $stage/pagepaint (baked at /webkit/pagepaint)"
 }
 
-# WebCore, WebKit2 and the browser over them (usr/boosty), PORT=Thylacine: static archives all
-# the way, one program for every role (docs/BROWSER-DESIGN.md 4.2). The one that paints a page
-# without a window is a role too: the tests try the program that a user has.
+# WebCore, WebKit2 and the program that paints a page without a display, PORT=Thylacine:
+# static archives all the way, one program for every role (docs/BROWSER-DESIGN.md 4.2).
 build_webkit() {
     local sysroot="$BUILD_DIR/sysroot"
     local fork="${LLVMFORK:-$HOME/projects/llvm-thylacine}"
@@ -9460,7 +9489,7 @@ build_webkit() {
     local jobs; jobs="$(webkit_jobs)"
     local tool why lib made roots=""
 
-    made="$(webkit_made_of boosty)" || exit 1
+    made="$(webkit_made_of pagepaint)" || exit 1
     [[ -x "$fork/build/bin/clang++" ]] \
         || { echo "==> webkit: fork clang++ not found under $fork/build (build the LLVM fork)" >&2; exit 1; }
     why="$(fork_compiler_ok "$fork")" \
@@ -9486,7 +9515,7 @@ build_webkit() {
         roots="$roots;$BUILD_DIR/pouch/$lib/stage"
     done
 
-    echo "==> building WebKit $WEBKIT_PIN (PORT=Thylacine: WebCore, WebKit2, boosty; static, -j$jobs)"
+    echo "==> building WebKit $WEBKIT_PIN (PORT=Thylacine: WebCore, WebKit2, pagepaint; static, -j$jobs)"
     mkdir -p "$stage"
     webkit_build_dir "$bdir" "$made"
     # Half of the stages are installed under /usr, the others under /, and the platform file
@@ -9498,19 +9527,18 @@ build_webkit() {
         -DTHYLACINE_EXTRA_INCLUDES="$REPO_ROOT/usr/lib/thylajit" \
         "-DCMAKE_PREFIX_PATH=/;/usr" -DICU_ROOT="$BUILD_DIR/pouch/icu/stage" -DCMAKE_BUILD_TYPE=Release \
         -DPORT=Thylacine -DDEVELOPER_MODE=OFF -DENABLE_WEBKIT=ON -DENABLE_TOOLS=ON \
-        -DBOOSTY_DIR="$REPO_ROOT/usr/boosty" \
         ${WEBKIT_CMAKE_ARGS:+$WEBKIT_CMAKE_ARGS} \
         > "$bdir/configure.log" 2>&1 \
         || { echo "==> webkit: cmake configure failed -- see $bdir/configure.log" >&2; tail -20 "$bdir/configure.log" >&2; exit 1; }
-    local out="$bdir/bin/boosty"
+    local out="$bdir/bin/pagepaint"
     rm -f "$out"   # libc.a is not a ninja input: force the relink
-    ninja -C "$bdir" -j"$jobs" ${WEBKIT_KEEP_GOING:+-k 0} Boosty > "$bdir/build.log" 2>&1 \
+    ninja -C "$bdir" -j"$jobs" ${WEBKIT_KEEP_GOING:+-k 0} PagePaint > "$bdir/build.log" 2>&1 \
         || { echo "==> webkit: build failed -- see $bdir/build.log" >&2; tail -30 "$bdir/build.log" >&2; exit 1; }
     webkit_program_ok webkit "$out"
-    rm -f "$stage/boosty.made-of"
-    "$LLVM_PREFIX/bin/llvm-strip" -o "$stage/boosty" "$out"
-    webkit_stage_record boosty "$made"
-    ledger "webkit (WebCore, WebKit2, PORT=Thylacine): BUILT -> $stage/boosty ($(wc -c < "$stage/boosty" | tr -d ' ') bytes stripped; baked at /webkit/boosty)"
+    rm -f "$stage/pagepaint.made-of"
+    "$LLVM_PREFIX/bin/llvm-strip" -o "$stage/pagepaint" "$out"
+    webkit_stage_record pagepaint "$made"
+    ledger "webkit (WebCore, WebKit2, PORT=Thylacine): BUILT -> $stage/pagepaint ($(wc -c < "$stage/pagepaint" | tr -d ' ') bytes stripped; baked at /webkit/pagepaint)"
 }
 
 build_clade() {

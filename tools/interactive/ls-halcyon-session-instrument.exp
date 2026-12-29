@@ -35,6 +35,9 @@
 #             header offers Restart first, and Enter restarts it in the same
 #             leaf (`tile B restarted`); Super+Q then closes B structurally
 #             (the 9.3 delta recorded at I-3).
+#   objects : Normal mode walks the objects of an `ls -l` in the history, one
+#             row with an object on each line; Enter on it marks one, and the
+#             next Enter opens that one's menu on a line the tile shows.
 #   list    : the mark opens the workspace list (14.1) as a 14.2 menu on the
 #             session's seat; Esc dismisses it.
 #   logout  : Super+Q twice more empties the session -> `session logout` ->
@@ -550,6 +553,46 @@ expect {
     timeout { lc_fail "the footer never showed EXIT 0 after sleep" }
     eof     { lc_fail "qemu exited after sleep" }
 }
+
+# --- Keys without a rune (14.11.9), on the way to `false` and back -------------
+# A program in the tile reads F5, Shift+Tab and Ctrl+Right, and writes down what
+# it got; the shell takes F1 in the middle of a word and types nothing for it.
+htype "cat > keys\n"
+expect {
+    -re "halcyond: status bar \\d+ painted \[^\\r\\n\]*running true panes $N" {}
+    -re {EXTINCTION:} { lc_extinction_fail "extinction as cat started" }
+    timeout { lc_fail "the footer never showed RUNNING for cat" }
+    eof     { lc_fail "qemu exited as cat started" }
+}
+foreach k {f5 shift+tab ctrl+right} { hkey $k }
+htype "\n"
+hkey "ctrl+d"
+expect {
+    -re "halcyond: status bar \\d+ painted \[^\\r\\n\]*running false panes $N" {}
+    -re {EXTINCTION:} { lc_extinction_fail "extinction as cat read keys" }
+    timeout { lc_fail "cat did not end at the end of its input" }
+    eof     { lc_fail "qemu exited as cat read keys" }
+}
+htype "fal"
+hkey "f1"
+htype "se\n"
+expect {
+    -re "halcyond: status bar \\d+ painted \[^\\r\\n\]*condition Err \[^\\r\\n\]*exit (\\d+) \[^\\r\\n\]*running false panes $N" {
+        if {$expect_out(1,string) ne "1"} { lc_fail "F1 typed something into the shell's line: exit $expect_out(1,string), not false's 1" }
+    }
+    -re {EXTINCTION:} { lc_extinction_fail "extinction at F1" }
+    timeout { lc_fail "the footer never showed an exit for the word with F1 in it" }
+    eof     { lc_fail "qemu exited at F1" }
+}
+htype "hexdump keys | grep '1b 5b 31 35 7e 1b 5b 5a  1b 5b 31 3b 35 43 0a'\n"
+expect {
+    -re "halcyond: status bar \\d+ painted \[^\\r\\n\]*condition Ok \[^\\r\\n\]*exit 0 \[^\\r\\n\]*running false panes $N" {}
+    -re {EXTINCTION:} { lc_extinction_fail "extinction at the search for the keys" }
+    timeout { lc_fail "the program in the tile did not read F5, Shift+Tab and Ctrl+Right" }
+    eof     { lc_fail "qemu exited at the search for the keys" }
+}
+lc_pass "session-instrument: a program in a tile reads F5, Shift+Tab and Ctrl+Right, and F1 types nothing into the shell's line (14.11.9)"
+
 htype "false\n"
 expect {
     -re "halcyond: status bar \\d+ painted \[^\\r\\n\]*condition Err \[^\\r\\n\]*exit 1 \[^\\r\\n\]*running false panes $N" {}
@@ -699,6 +742,91 @@ for {set i 0} {$i < 12} {incr i} {
 }
 if {$v ne $ground} { lc_fail "after Esc the sample rect read {$v}, not the ground {$ground} it read before the reference" }
 lc_pass "session-instrument: a DIALOG dims the whole display ({$ground} -> {$dimmed}), the scene behind it keeps drawing (the footer changed as a job ended under it), and Esc puts the ground back (section 10 as revised 2026-09-16)"
+
+# --- Normal mode in a listing of the history --------------------------------
+# `ls -l` writes one code block with an object on each line, and a block is one
+# row of the history. From the top `w` marks its first entry and then the next
+# one, on the same row. Off the run and back nothing in it is marked: Enter
+# marks the first entry again and opens no menu, and the next Enter opens the
+# menu of that one, on a line that the tile shows.
+set timeout 60
+htype "ls -l /bin; sleep 2\n"
+expect {
+    -re "halcyond: status bar \\d+ painted \[^\\r\\n\]*running true panes $N" {}
+    -re {EXTINCTION:} { lc_extinction_fail "extinction during the listing" }
+    timeout { lc_fail "the footer never showed RUNNING for the listing" }
+    eof     { lc_fail "qemu exited during the listing" }
+}
+expect {
+    -re "halcyond: status bar \\d+ painted \[^\\r\\n\]*condition Ok \[^\\r\\n\]*exit 0 \[^\\r\\n\]*running false panes $N" {}
+    -re {EXTINCTION:} { lc_extinction_fail "extinction after the listing" }
+    timeout { lc_fail "the footer never showed EXIT 0 after the listing" }
+    eof     { lc_fail "qemu exited after the listing" }
+}
+hkey "esc"
+expect {
+    -re "halcyond: session tile leaf=$A history (\\d+) rows\[\\r\\n\]" {}
+    timeout { lc_fail "Esc did not enter Normal mode in tile $A" }
+    eof     { lc_fail "EOF waiting for Normal mode" }
+}
+if {$expect_out(1,string) < 2} { lc_fail "the listing left $expect_out(1,string) rows of history: no block to walk" }
+proc marked_run {what} {
+    global A
+    expect {
+        -re "halcyond: session tile leaf=$A run -> row (\\d+) obj (\\d+)\[\\r\\n\]" {
+            return [list $expect_out(1,string) $expect_out(2,string)]
+        }
+        -re "halcyond: session tile leaf=$A no run \[^\\r\\n\]*" { lc_fail "$what: $expect_out(0,string)" }
+        timeout { lc_fail "$what: no run was marked" }
+        eof     { lc_fail "$what: EOF" }
+    }
+}
+hkey "g"
+hkey "w"
+lassign [marked_run "the first object of the history"] row1 obj1
+hkey "w"
+lassign [marked_run "the next object"] row2 obj2
+if {$row1 == 0 || $row2 != $row1 || $obj2 == $obj1} {
+    lc_fail "`w` went from row $row1 object $obj1 to row $row2 object $obj2, not along one block below the prompt"
+}
+hkey "k"
+hkey "j"
+hkey "ret"
+expect {
+    -re "halcyond: session tile leaf=$A selects obj (\\d+)\[\\r\\n\]" {
+        if {$expect_out(1,string) != $obj1} { lc_fail "Enter marked object $expect_out(1,string), not the block's first, $obj1" }
+    }
+    -re {halcyond: menu (\d+) placed[^\r\n]*} { lc_fail "Enter opened a menu for an object that was not marked: $expect_out(0,string)" }
+    timeout { lc_fail "Enter on the block marked nothing" }
+    eof     { lc_fail "EOF waiting for Enter to mark an object" }
+}
+hkey "ret"
+expect {
+    -re {halcyond: menu (\d+) placed at (\d+) (\d+) \((\d+)x(\d+)\) for path (/bin/\S+) run at (\d+) (\d+) (\d+) (\d+)[\r\n]} {
+        set mref $expect_out(6,string); set rx $expect_out(7,string)
+        set ry $expect_out(8,string); set rh $expect_out(10,string)
+    }
+    -re {halcyond: menu (surface failed|place refused)[^\r\n]*} { lc_fail "the menu was refused: $expect_out(0,string)" }
+    timeout { lc_fail "the second Enter opened no menu" }
+    eof     { lc_fail "EOF waiting for the menu" }
+}
+lassign [header_of $A] ax ay aw ah
+if {$rx < $ax || $rx >= $ax + $aw || $ry < $ay + $ah || $ry + $rh > $H} {
+    lc_fail "the menu's object is at $rx,$ry + $rh, outside tile $A (x $ax + $aw, below [expr {$ay + $ah}])"
+}
+hkey "esc"
+expect {
+    -re {tapestryd: menu \d+ dismissed \(esc\)} {}
+    timeout { lc_fail "Esc did not dismiss the object's menu" }
+    eof     { lc_fail "EOF waiting for the object's menu to go" }
+}
+hkey "i"
+expect {
+    -re "halcyond: session tile leaf=$A insert mode" {}
+    timeout { lc_fail "`i` did not return tile $A to typing" }
+    eof     { lc_fail "EOF waiting for Insert" }
+}
+lc_pass "session-instrument: Normal mode walks the objects of a listing in the history, and Enter marks one before it opens its menu ($mref)"
 
 # --- I-7b (9.5 / 14.5): Super+Q ASKS while a job runs; Cancel keeps both -------
 # The chord is no longer the compositor's act: it is DELIVERED to the rail's

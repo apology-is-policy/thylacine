@@ -1,0 +1,319 @@
+# A disk for a board: the SD card
+
+2026-12-28 (leda), approved by the operator the same day (section 10). Steps 1 to 5 of section 9 are built: the card's driver (`usr/lib/sdhci`), the card's
+server (`usr/cardfs`), joey's two words and two files, and stratumd's `--device-fd`. On QEMU's Raspberry Pi 4 the machine starts from a card (section 8). No real card and no real
+controller has been driven.
+
+The first board is ClockworkPi's uConsole with a Compute Module 4 (docs/BOARD-MEMORY-DESIGN.md). The facts about it come from Astra's review of
+that machine. This is the design for S1 to S3 of its storage part.
+
+## 1. What is missing
+
+The firmware loads the kernel and the ramfs from the card by itself, so a board starts without a driver of ours. Then joey wants two disks: the
+system's, which is read only, and the pool with everybody's files (docs/SYSTEM-DISK-DESIGN.md). Without them there is no login.
+
+On QEMU each stratumd drives a virtio disk of its own, inside its process (Stratum, `src/block/bdev_thylacine.c`). A card is one device with one set
+of registers and one interrupt, and both disks lie on it. Two processes cannot both drive it.
+
+## 2. One process has the card, and each disk is a file of it
+
+The card belongs to one program, the card server. It is a driver like any other: the Warden starts it when the device tree has a card controller,
+with that controller's registers, its interrupt and a bounded amount of memory for devices, and nothing else (I-34). It serves the partitions as
+files over 9P, as Plan 9's `sd(3)` does and as docs/MENAGERIE.md section 6 has it for drivers (`/dev/mmc0`).
+
+A stratumd is given one of these files, open, when it is born. It reads and writes it with `pread`, `pwrite` and `fsync`. For that Stratum needs no new
+client: its file backend (`src/block/posix.c`) does this already, for images on Linux and on the Mac, and it can take a file that somebody else has opened
+(`claimed_fd`). It is left out of our build because our C library had no positioned I/O when it was written. It has now. What has to change there: the
+backend is chosen for a file that was open at birth and never falls back to a path; a descriptor that is no regular file, has another size than
+the partition, the wrong access mode or `O_APPEND` is refused before anything is read; and `fcntl`, `fstat`, short transfers, EINTR and the last sector beyond 4 GiB are tried on Thylacine.
+
+So there is **no new protocol between the two**. What crosses is 9P2000.L as every file server here speaks it: Tread, Twrite, Tfsync, Tgetattr. A long transfer goes in pieces of at most one
+message, and the kernel's client cuts it at the message's size. So the server names a size that holds a Twrite's head and whole pages (124 KiB of data). With a round number each piece would end
+inside a sector, which is then read first and written twice.
+
+**The kernel must not cache these files.** It begins to when a server answers one Twalkgetattr, on any mount (`dev9p.c`, the `cacheable` latch), and then it would read on from its
+memory after the card is gone. So the server answers that extension ENOSYS, as netd does. A test reads a sector, ends the server, and reads the same sector again: it has to fail.
+
+What was looked at instead:
+
+| Way | Why not |
+|---|---|
+| A block protocol of our own over a private channel | It would have offset, length, data, flush, size and errors. 9P has all of them, and its client in the kernel has been reviewed many times. Ours would be new on both sides |
+| Rings in shared memory (Loom, Weft) | They save copies. A card in this slot moves at most 25 MB/s at 3.3 V (50 MHz, four lines), so there is nothing to save yet. It can come later behind the same files, when a measurement asks for it |
+| A card driver inside stratumd, one pool for everything | One server, but the system's files and the people's would be in one pool again, which SYSTEM-DISK-DESIGN has just ended, and a program that parses a file system would hold the device |
+| Two drivers that take turns | One queue, one reset, one interrupt: each would have to undo what the other one left |
+
+It costs two more switches for each request. Section 8 says how that is measured.
+
+## 3. Who may open what
+
+- joey connects to the server once, before the root is there, opens the two files and hands each of them to its stratumd at birth (I-4). Then it drops
+  the connection's root, the connection, and its own two handles; each stratumd is born with one file and not with the other's. The server asks the kernel who its client is and takes
+  only the first program (pid 1), once. The name stays in `/srv` as long as the server lives, and whoever opens it later waits five seconds for nobody.
+  It is posted as a byte service (`DMSRVBYTE`): joey attaches to it itself, and the server's reads wait for the next bytes. The kernel's 9P kind attaches at the open and its reads do not wait.
+- joey looks at both before it starts either: the two words, the table, the ramfs's version. The system's stratumd starts first, and the pool's when the system disk has been
+  compared, on every machine: a pool that has a server is written to (it notes who has it open), and beside a system disk that is refused it may be somebody else's. A test with an old system disk and a good pool wants not one write.
+- The system's file is opened for reading alone. The kernel refuses a write through that handle, whatever the stratumd that has it does (I-6). `--read-only`
+  stays as well, but nothing rests on it. The server refuses writes to that partition too, and on both files every change of size, every creation and every truncation.
+- Each file is open once at a time. A write that would reach past its end is refused whole.
+- A stratumd on a board gets no `CAP_HW_CREATE` and names no device. That is less than it has on QEMU today.
+- The server knows two names, `2` and `3`, and does not list them. The firmware's partition has none, so nothing here can write what the board starts from. Updating it is a design of its own.
+- A card that takes no writes (it can say so of itself, and worn cards do) has a pool that nobody can open for writing: EROFS at the open, and a sentence at the start.
+- The server is trusted. It sees the whole card, the firmware's partition with it, and as long as the pool's key lies in the boot files there, it could read the pool. What it cannot do is change
+  a block of a pool without Stratum noticing (I-14). A key that does not lie beside its pool is INSTALLER section 7's matter.
+
+Each file begins at its partition's first byte and ends at its last. An offset or a length that leaves it is refused before a command goes to the card, with the
+sums done so that they cannot wrap. A partition table whose entries overlap, or leave the card, is refused as a whole.
+
+## 4. Which file is which
+
+Whoever makes the machine says so on the kernel's command line, as today:
+
+    thylacine.system-disk=card/2 thylacine.pool-disk=card/3
+
+A plain number goes on to mean a virtio slot. There is no guessing: one word without the other, one of each kind, the two swapped, two words that name one file, or a file that is not there
+end the start with a sentence. So does a pool without a system disk: the older arrangement, everything in the pool, is not looked for on a card.
+
+A word that names no place at all (`3x`, `sd/3`, nothing) ends the start too, on every machine: taken for a missing word, it would have the pool searched for from the highest slot down.
+
+Joey and the Warden read the same line, and must see the same words in it: the one starts the server that the other then needs. A word is what lies between blanks (space,
+tab, line feed, form feed, carriage return, NUL), so `xthylacine.system-disk=card/2` is not one of the two; and a disk that is named twice, a slot or a place on a card, ends the start, also
+when both say the same.
+
+The table has one form, agreed with Astra for the test images:
+
+| Entry | What | Type | |
+|---|---|---|---|
+| 1 | the firmware's files, FAT32 with LBA | 0x0c | checked, not served |
+| 2 | system | 0x39 | served, never written |
+| 3 | personal | 0x39 | served |
+| 4 | empty | all 16 bytes zero | |
+
+In this order on the card too, without overlap, all within the card. Anything else is refused as a whole. The place says which is which. **What is in the partitions has to say it as well.** Each of the two has a key
+of its own in the ramfs, so two disks that are swapped do not open. The build gives each a seed of its own too, and with it an identity. What nobody notices yet is both disks and both keys swapped, since a developer's image
+puts the same version text on both: joey is to compare an identity for each place, once Stratum says it to whoever is attached.
+
+## 5. When a write is on the card
+
+- The server answers a Twrite when the card has taken the data **and** has finished programming it: the busy line is released and the card's status says
+  that it is ready and has no error. So nothing that was answered is still on its way, and after the last answer the power may go.
+- A card may have a cache of its own (SD 6.0, eMMC). It is off until a host turns it on, and we do not. So a Tfsync has nothing to flush. It asks for the card's
+  status and answers with that. But the slot keeps its power when the machine starts anew, and Linux turns the cache on, so it may be on when we come. A card that has the registers for it (CMD48,
+  function code 2, byte 260) is therefore asked at the start, and one whose cache is on is not taken: the machine has to be switched off and on, and says so. One that says that it has those registers and does not
+  give them may have it on, and is not taken either; Linux does the same.
+- What the card really does with its promise cannot be seen from here. Some cards lie. That wants power cuts on a card that may be lost (section 8).
+- Writes are not ordered between two flushes, and Stratum does not count on it. A flush speaks for every write that was answered before it was asked for; the server does one thing after the other,
+  so there is no other kind.
+- **A write that failed is not forgotten.** From then on Tfsync fails until the machine starts anew, and so it does after a Tfsync that failed. A card tells of an error once, and a later flush that
+  succeeds would cover it.
+- Stratum writes lengths that are no multiple of 512 bytes, for an extent has its tag at the end. The server reads the last sector, puts the new bytes in and writes it
+  back, and the first one as well where a request begins inside it: 9P cuts long requests where it likes. It has one queue, so nobody comes in between. `bdev_thylacine.c` does the same today, and it once was a bug there: the rest of the sector was zeroed.
+
+## 6. What goes wrong
+
+- **A command fails on its way**: no answer, a wrong checksum, a block that never comes. The controller is reset, the card is asked where it stands, and when it is ready the same
+  is done again, three times in all. That goes for a write as well: the same blocks written twice are the same blocks, however many of them came over before. After that the request is
+  answered with EIO. Every wait has an end, and a request has one too: after 30 s it is not waited for any longer and not tried again, however well each of its blocks comes and however many transfers it is made of. Then the
+  card is brought back, for at most some seconds more. The start has an end as well: 8.5 s for both tries, for whoever waits for the server ends it after 10, and then nobody hears why. A card that is slow
+  is named on the console, when a request takes 2 s and then whenever one takes twice as long as any before. So is one that needs its second or third try: good bytes do not show that, so what was
+  good only with help is counted (a try that was done again, a read that the controller had not ended, a spoiled command behind good blocks), and the console hears of the first, of each doubling, and when the client goes of all of it in one line:
+  the pace, whether the card is held back at one line and 25 MHz, how many requests never got good, and how many did only with help. That line begins with `NOT CLEAN`, or says `no request had to be repeated` when there was nothing of the kind.
+- **The card says of itself that something went wrong** (its status has an error that is not about a command's checksum), in the answer to a write, at its end, in the status after it, or while
+  it is brought back from another fault. A write is not tried again then, for the error can be about any sector, and a second write that goes well would hide it. It is answered with EIO. For a read
+  the error is about that read, since whatever was before it was over and without one, and a read is tried again. What the card finds while it sends the data of a read stands in its next answer and nowhere else, so a read
+  asks for the status as well before it is over. Otherwise an error of a read would be taken for the next write's, and no flush would say yes from then on.
+- **Whose word it is.** Bits 22 (ILLEGAL_COMMAND) and 23 (COM_CRC_ERROR) of the card's status are the wire's: the command was not taken, so nothing of it was done. All other errors in it are the card's.
+  A card says an error once, so each of its answers is read before the controller is reset, also when the driver comes late and finds the answer together with an error of the data. An answer that
+  the controller calls spoiled is not believed. What stood in it nobody knows; the whole write is done again then and asked about again, and more than that cannot be done.
+- **The end of a long write** is a CMD12 that the driver sends itself, for what went wrong with one of the blocks stands in the answer to that and nowhere else. A long read is ended by the controller,
+  asked or not, and the standard names the place where the answer to that is kept. Nobody has seen yet that this chip keeps it there, so nothing rests on it: what the card found it says in its next answer.
+- **A read whose blocks have all come is good**, whatever the card says about the end of it. If it is still sending after a millisecond, the controller's CMD12 never came to it, and it gets one from the driver.
+  If it says that a CMD12 did not fit (bits 22 and 23), the controller had sent one too many. If it looked past its last sector (OUT_OF_RANGE), it has sent what was asked for before. None of the three is about the
+  blocks, and a chip that did one of them each time would otherwise leave no read of more than one sector. What the card found in the data (bits 19 to 21 and the others) is an error.
+  The status is asked for while the controller's own CMD12 may still be on its way. OpenBSD does the same after every read on this controller (`sdhc.c`, `sdmmc_mem.c`), so it is expected to go well; the first long
+  read on the board shows it.
+- **A card that looks past its last sector** says OUT_OF_RANGE at the end of a long transfer that ends there. The range was checked before, so at the end of such a write, and only there, it is no error.
+  A single sector is not told to stop, so there it is one.
+- **A request is called off** (Tflush, because its thread was killed). What has gone to the card is finished first. The answer to the Tflush comes after that, so the tag is not used again before.
+- **The card is taken out, or stops answering.** The request under way gets EIO, and the server ends behind that answer, so every later one fails too, for good. A card that is put in later is not taken for the old one,
+  even in the same slot: it has not been started, and does not answer. Where the controller sees its slot, the card counts as taken out from the moment it says so, even when the same
+  moment brings the end of a transfer, and nothing is asked of whatever is there after that. The device tree says whether it sees it (`broken-cd`); a line that means nothing is not listened to. The driver knows both kinds; the
+  server takes every slot for one that does not see, until the Warden has a word for the other. On the uConsole the slot hangs on a supply that cannot be switched, so there is no last resort by cutting its power either.
+  Neither disk comes back, so the server does not go on as if they could: whoever asked gets the answer, the console gets why and the last line, and the server ends with an error. From there it is the next point.
+- **The server dies.** Both files are dead and so are both pools. It is not started again behind their backs: the Warden names it in the log, the machine says what
+  happened, and a restart is what helps. Stratum never overwrites what it has committed, so what was synced is there afterwards. Starting it again under a
+  living system is a later step, and wants the clients' side first.
+- **Memory.** After it says READY the server allocates nothing, and nothing of it is still to come: the kernel gives a program its pages when they are touched first, so it has all of them before
+  (`memory::have_own`: its code, its buffers and its stack; the other thread is made with its whole stack). Without room for them it says so and does not start. Its program lies in the ramfs. So it never waits for the disk that it serves, and does not end on the day on which memory is short.
+
+## 7. The controller
+
+The CM4's `brcm,bcm2711-emmc2` is an SDHCI controller of version 3 with peculiarities. Only facts are taken from the Linux drivers, no code.
+
+- Registers are written 32 bits at a time. The block size and count and the transfer mode are held back and written together with the command.
+- Its input clock is CPRMAN's channel 51, which the firmware has set up. The board's service (Astra's) reads the rate and hands it to the server when it is started, for clocks, supplies and
+  the mailbox are not the server's. It changes none of them. For identification 200 to 400 kHz: at 100 kHz this chip can hang.
+- 3.3 V only, no switch to 1.8 V (CMD11) and no UHS modes. The slot's power cannot be cut here, so a card that has been switched stays at 1.8 V until the machine is
+  without power. The board's service reads the voltage line too. If it says 1.8 V, or its state cannot be known, the server does not start, and the machine says that it needs a cold start. A rate below 200 kHz or above what the divider can bring down is refused before anything is written to the controller.
+- Four data lines if the card has them (it says so in its SCR), and High Speed at 50 MHz if CMD6 offers it. If a start with them fails on the way, or the first sector then reads
+  otherwise, all is started once more with one line at 25 MHz, and the server says what went wrong. Slow is better than no disk.
+- First by polling and one block at a time. Then the interrupt, many blocks with CMD23 or CMD12, and ADMA2 out of the memory for devices. Each step has to give
+  the same bytes as the one before it.
+- Its interrupt line, 158, is shared with the controller of the WiFi. Until section 21 of BOARD-MEMORY-DESIGN is built, the server has the line and the other
+  controller's interrupts stay off.
+- An eMMC module instead of a card is another start sequence and eight lines. It is left out until there is such a machine.
+
+The driver is a library without any system call: it is given registers, a clock and buffers. So the same code runs in the host tests, on QEMU and on the board.
+
+## 8. How it is seen without a board
+
+1. **On the host**: a card and a controller that are made up, with every fault of section 6 at every step: no answer, a wrong checksum, an error in the middle of many
+   blocks, busy for ever, a card that goes away, a status that lies. Planted faults in the driver have to turn it red.
+2. **QEMU's `raspi4b`** has the controller at its place, but its card slot is not wired to it: `-drive if=sd` puts the card on the first controller (0xfe300000) or on the
+   old host, as the GPIO says, and never on this one (QEMU 11.1.3, `hw/gpio/bcm2838_gpio.c`). The first start seen, on 2026-12-28, ended with "no card answers", and that was
+   true. The card is given to the controller by name: `-drive if=none,id=card,format=raw,file=...` and `-device sd-card,drive=card,bus=/generic-sdhci/sd-bus` (both controllers
+   have that name, and the one made last is found; seen in the state registers of QEMU 10.0.11, bit 16). With the uConsole's own tree this is the whole way: firmware's memory map, Warden, card server, two stratumds, login.
+   It has no HVF: a start takes about 11 minutes to the login on a Raspberry Pi 400. Seen there on 2026-12-28 with two starts from one card: the login, 40,000,000 bytes read in 9 s, an
+   orderly end with the power off 1.8 s after the request, and in the second start a line that the first had written and never synced.
+3. **QEMU's `virt`** takes `-device sdhci-pci -device sd-card`: the same registers behind PCI, and fast on the Mac. The Warden sees only virtio functions
+   today, so this asks for a second kind of PCI function in `/hw/pci`. It is worth it if step 2 proves too slow to work with.
+4. **Measured there**: a login and a build with the pool on a virtio disk directly, and on a file of the server. That is the price of the two switches.
+
+Only the board shows: real cards and their timing, the caches, the power, and whether synced data survives a cut.
+
+## 9. Order
+
+1. Stratum: the file backend in our build, and an argument that names a file which was open at birth. Seen on QEMU with a pool that lies in a file.
+2. The driver's library and its host tests.
+3. The card server, its manifest, the partition table, 9P.
+4. joey: the two words, one connection, two files, stratumds without hardware.
+5. A login on the emulated Pi, with a card image by Astra's tool.
+6. The board: first reading alone, with both ends of each partition compared with hashes from the Mac. Then writing on a card that may be lost. Then cuts of the power.
+
+## 10. What the operator decided (2026-12-28)
+
+- Vote 41, the way as a whole: one server for the card, two files, no new protocol. The names `/srv/card` and `card/<n>` on the command line.
+  Refused with it: the driver inside stratumd.
+- Vote 42: when the card's server dies, the machine says so and wants a restart (section 6), until a later design does better. Refused: to design
+  the recovery first.
+
+## 11. Who vouches for the slot (voted 2026-12-28, dec-2026-12-28-who-vouches-for-the-slot; with Astra, #bare-metal 1214 to 1223; her review: docs/BOARD-CARD-OWNER-REVIEW.md in 349fbe9a0)
+
+The card's driver may not touch a real slot before somebody has said two things about it: its signals are at 3.3 V, and its input clock lies between two
+known bounds. The registers for neither belong to the card's server. A program of its own asks the firmware, the **board's owner**, and the Warden
+starts it before the server.
+
+**What is known of the unit.** Under its Linux the slot ran at 1.8 V, and the firmware measured 99,997,560 Hz where Linux said 100,000,003. The published
+boards join the card's supply to the system's 3.3 V, and the switch for the slot (`SD_PWR_ON`) is not connected: nobody here can take the power from the card.
+
+**The clock.** A sample is no bound, so the profile of the unit pins a pair, L = 71,000,000 and U = 140,000,000 Hz, that the owner and the server both know. The owner
+refuses a sample outside of it. The driver divides by an even number d for which every input of the pair is right in the slow phase: 200,000 d <= L and
+U <= 400,000 d. For this pair that is 350. It refuses a pair that has no such d. The pair leaves a factor of 1.4 to either side of the sample, far more than a crystal and a PLL
+drift. What it does not hold off is a firmware that sets the clock anew while the card is used. The owner asks again while it lives, which finds that
+late and proves nothing about the time between. A checksum makes a wrong byte unlikely and does not exclude it. So the bounds want a reason of their own,
+and **this is a prerequisite that is not met yet**. What there is:
+
+- The mailbox belongs to the owner alone, so nothing in Thylacine asks the firmware for another rate.
+- The firmware scales its core clock by itself, 200 to 500 MHz on this chip. `core_freq_fixed=1` in `config.txt` ends that, and is documented to keep "any
+  peripherals that use the core clock" at one speed (Raspberry Pi's documentation, *Overclocking options*).
+- That says nothing yet of the slot's clock, which has a source and a divider of its own (Astra, 1225). Which source, and whether it is one with the core's, the unit's
+  own Linux can say: a reading of both clocks, their parents and rates, before the first start with a card.
+- The core clock is a danger of its own. Linux's driver for this controller (`sdhci-iproc.c`, `sdhci_iproc_bcm2711_get_min_clock`) knows that it hangs "when the difference between
+  the core clock and the bus clock is too great", seen with an empty slot, a card's bus at 100 kHz and the core at 500 MHz *or more*. Its cure is a bus of 200 kHz at the least, which is
+  where this driver's floor comes from; the floor is needed at 500 MHz already. For the first starts the core stays at 500 besides: no `hdmi_enable_4kp60`,
+  which makes it 550, and no `core_freq` or `gpu_freq` above it.
+
+What it changes in the driver: `Card::start` takes both bounds; the time between two writes in the slow phase comes from the 200 kHz floor, 20 us, since a
+rate computed from U would make it too short (Astra, 1215). The server is told both, `emmc2-hz=71000000-140000000`, and prints the card's rate with "at most",
+rounded up to the next kHz. A clock that is known, as QEMU's, is both bounds: there is no second form. A last word, `read-only`, keeps every command that writes from the card.
+
+**The voltage.** Anything but a selector that is an output, not inverted, and low is refused, and so is every answer that is not whole. A low selector says
+where the switch stands now and nothing about the card. That the firmware has just read the kernel from it speaks for 3.3 V, and is written down as an
+observation: the firmware may have moved the switch afterwards. The sentence is *SD signalling or card reset state unverified. Card boot disabled.*
+It says nothing of buttons, for none of them is known to take the slot's power away.
+
+**The owner.** It holds the page of the mailbox (0xfe00b000, which the second window of the USB controller shares, and no other driver gets) and one page of the memory for devices.
+It asks Astra's four questions in one text, by `usr/lib/vcmail`: one at a time, three seconds for an answer (section 12), and after a question without a good answer the page is the firmware's
+and nothing is asked any more. A good answer goes to the Warden as one record of 16 bytes over a pipe that it was born with (`EMC1`, the controller's address, U,
+3300), then the end of the file, then READY. It lives on as long as the server does. It is not started again; when it is gone, the server is stopped.
+It is `/bin/board-owner` (`usr/board-owner`), with one word behind its grant: `ask-only` for the first start of the unit, which says the answers of a minute and
+has nothing to vouch with, or `record=3`. It asks again a second behind each answer, and at once for a `?` on its stdin, which it answers with `SAME`: so the Warden's last look
+is an answer that is newer than the look, and not only a process that is still there (with Astra, 1264 to 1270). The end of its stdout takes its word back, before
+any sentence: a console can make who writes to it wait.
+
+**The Warden's half** is Astra's: the shutdown keeper first, then the owner, then the server. One deadline covers the owner's two pipes: the record, its end, READY, and an owner that
+still lives. The server has a time of its own after that (its start alone may take 8.5 s), and the owner is looked at all through it and once more before joey
+is told that there is a card (the server posts `/srv/card` before its own READY, Astra, 1228). The record is compared with the grant, the server's two words are made from it, and no other leaf ever gets the mailbox's page, not even after the owner's end.
+
+**The order on the unit**
+
+1. The owner alone, from RAM: it asks, and the console has the four answers as they came, those that it cannot use too. The program is the one of step 2,
+   but its Warden gives it no descriptor 3 and not the word `record=3`, and gives nobody the controller, so the card is not touched whatever the firmware says.
+   The first program is `usr/board-first`: it starts the Warden once, says how it ended, and stays without a login.
+2. Reading alone, from RAM, both partitions, on a card made for this. The bytes to compare with are in the image: both ends of each partition, the middle, reads that
+   begin and end inside of a sector, and data that differs from sector to sector and between the partitions, for the same wrong sector read twice agrees with
+   itself. One comparison is wrong on purpose and has to fail. The server is told `read-only`, so a write is refused (that no command that writes goes out is seen on the host, where each command is noted; a guest has no such list). It serves the first program alone, and that
+   stays so: the reader is a first program made for this test, or a way through joey that opens the pool for reading and starts nothing from it (Astra, 1228).
+   When the owner ends, or a later sample leaves the pair, the owner exits and the Warden ends the card's server and itself. The reader looks at the Warden behind each read, so the whole comparison is void, what was on its way too: the end of a
+   process takes its rights and not the command that the card has already got. A result counts when the reader has ended and the owner was asked once more after it.
+   The reader is `usr/board-read`, and `tools/board-read-card.py` makes its card. The image has a salt and the two sizes, from which any sector's bytes follow, in place of the bytes themselves.
+3. Only then a pool on a card that may be lost, and later the cuts of the power (section 9, step 6). What the owner's end means there is section 12. The save by the clock that this step
+   waited for is there (vote 45, main 7321b7d21): what was written more than about six seconds before a cut is on the card.
+
+**A card that cannot be at 1.8 V** would take one unknown out of step 2: an SDHC card of the older kind (SD 2.0, 4 to 32 GB, without the UHS mark), for 1.8 V came
+with SD 3.0. Its own register says it (SD_SPEC 2, SD_SPEC3 clear). The slot's voltage, its settling and the clock have to be shown for it all the same. The unit's own
+card is no such card: it ran at 1.8 V there.
+
+**Tests.** `tools/test-mailbox.py` has the channel over a made-up firmware. QEMU's firmware knows the state of the clock, and leaves the measured rate and both
+questions about the selector without an answer (QEMU 10.0), so there the owner has to refuse: that is its test in a guest. A good answer comes from a
+made-up firmware, on the host and in a guest (`usr/board-owner/examples/qemu-owner`). None has been seen on the unit yet.
+
+**Open.** The reason for the clock's bounds (above).
+
+## 12. The owner ends while the pool is written (voted 2026-12-29, dec-2026-12-29-stop-at-once-when-nobody-vouches; with Astra, #bare-metal 1333, 1334, 1338)
+
+A comparison that loses its owner is void and is done again. With a pool there are people's files behind the card's server: what the last commit does not cover is gone when it is stopped, and so is
+everything that is open.
+
+| What is seen | What is known about the slot |
+|---|---|
+| The firmware answers with another answer: the selector stands elsewhere, or the clock is outside of the bounds | It is wrong, now |
+| No answer in time, or none that can be read. The owner dies, or does not answer the Warden. The Warden dies | Nothing. The last good answer was seconds ago |
+
+The two cannot be told apart for certain: the owner can die before it writes that something is wrong, and the Warden before it hands it on. What is left is silence in both cases.
+
+**The rule: at once, in every case.** When the owner's word is gone, for whatever reason, the card's server is stopped. Both disks are gone, the machine says so and wants a restart (vote 42).
+Nothing is written to a slot that nobody vouches for, and nobody has to work out who may write for how long.
+
+**What it costs.** Less than a power cut: the card keeps its power and finishes what it has taken, and Stratum overwrites nothing that it has committed. What was written more than about six seconds before is
+there. What programs still hold is lost, an unsaved text among it.
+
+**The Warden's own death.** Its children live on without it, and the server would write to a slot that nobody watches. So the server is born with a pipe as its stdin whose other end the Warden alone holds, and that nobody
+ever writes to. Whatever ends the Warden closes it, and a thread of the server's that does nothing else then ends the server, without a sentence: the console can make who writes to it wait. The pipe is asked for before the first
+register is touched, and without one there is no start; `/dev/null` is none. The owner has had the same rule from the beginning. A Warden that lives and hangs is not covered: nobody asks the owner then.
+
+**Before the first pool on the unit** (1, 2 and the pipe: the owner's and the server's halves are built, the Warden's come with them or none lands; 4 is built; 3 is not):
+
+1. *Silence is made rare.* The owner gives the firmware three seconds for an answer in place of one. Linux had one second as well, and a patch of May 2025 raises it to three, because the firmware took longer over a
+   question about the display. The Warden waits eight for its `SAME`, since a question may be under way when it asks. The owner leaves a second between an answer and its next question, so a firmware that is busy is not pressed, and the look that
+   only asks ends by the clock, a minute after its first answer, for the Warden ends it after 75 s.
+2. *Silence is measured.* The longest answer so far, from a tenth of a second on, is named on the console each time that it grows. A thread of the owner's that vouches for nothing says it: while the word stands, the one that gives it writes to no console, for an open
+   trusted panel would hold it there past the Warden's eight seconds. The image that only asks says the longest of its sixty already.
+3. *The sentence is seen.* What the Warden says of a lost card goes to the log, and with a session on the screen the log goes to the serial line alone (DISPLAY-MODES 3.5). So this one sentence gets a way
+   of its own to the person: fixed words, sent once, after the server is stopped, and never waited for. No exception for the Warden's log as a whole, and none of the shutdown keeper's rights. The death of the
+   Warden itself is a case of its own, since it cannot report that.
+4. *The slot's health is told at a shutdown.* The last line of the card's server never came there, because its client does not go before the power does (seen 2026-12-29): the system's disk stays open to the end. The pool does not. Its
+   stratumd is the only one that writes, and ends at a shutdown, so the server says the same line when the pool's file is closed: `the pool's file is closed: no request had to be repeated, …`, or `NOT CLEAN` with what was counted. The line has
+   a place of its own, however much was told before, and whoever carries the shutdown through leaves it a twentieth of a second before the power goes. Nobody waits for it: one that is missing says nothing, as ever.
+
+**How it is seen.** In a guest, with the made-up owner over a card that may be written: `high-after`, `silent-after`, `stuck-after` and a Warden that is killed, each while a program writes. And `late-after` with a trusted panel open for longer than the Warden waits: nothing may be stopped then. The server is gone within its
+bound (the image that only reads says so of the server and of the owner, by looking at the processes, and before it lets go of the server itself, for that would end it too), the machine says so, and the next start has every line that was written more than ten seconds before, on a pool that mounts and checks clean. The sentence is looked for with a session on the screen, and with the
+secure attention screen open. On the unit the same, with the card that may be lost.
+
+**What was refused**
+
+| Way | Why not |
+|---|---|
+| Save first, then stop, when the owner is only silent | It would keep the open work, and writes on the strength of an answer that gets older. To be sound it needs a bound that the card's server keeps by itself before each command, counted from the last good answer; a shutdown with an end; an answer for a keeper that is dead too. A mechanism with a model of its own. It takes nothing back, so it can come when point 2 shows that silence happens |
+| Say so and go on until somebody switches off | Nothing is lost at that moment, but the card is written for hours with nobody who knows its clock, against vote 44 |
+| Start the owner again | It would ask over a page that the firmware may still write to |

@@ -3,7 +3,7 @@
 // A limit that somebody set refuses what would go past it: a program's own allocation
 // (account_admit), what is set aside for a voucher (account_reserve) and a claim on memory
 // that others allocated (retain.h). A chain on which nobody set one is charged by atomics
-// and with no lock. PROC_SHARED_MAP_MAX_PAGES and the capacity pool decide beside it.
+// and with no lock. An address space's page budget and the capacity pool decide beside it.
 #ifndef THYLACINE_MEMACCOUNT_H
 #define THYLACINE_MEMACCOUNT_H
 
@@ -110,6 +110,9 @@ void account_refund(struct MemoryAccount *a, unsigned cls, u64 pages);
 bool account_admit(struct MemoryAccount *a, unsigned cls, u64 pages);
 // The same for a caller that can do without: a refusal is told to nobody.
 bool account_admit_quiet(struct MemoryAccount *a, unsigned cls, u64 pages);
+// Whether the first would admit it now. Nothing is charged; a limit's refusal is told like the
+// first's. For a caller with something slow to do before it charges.
+bool account_has_room(struct MemoryAccount *a, unsigned cls, u64 pages);
 // The same for a caller that may hold any spinlock, below which no limit can be asked: false,
 // with nothing charged, where one is set or announced, on `a` or above it. Takes no lock.
 bool account_admit_unlimited(struct MemoryAccount *a, unsigned cls, u64 pages);
@@ -165,7 +168,8 @@ bool account_rec_hdr_ok(u64 op, u64 rec_size, const struct account_rec_hdr *h);
 u64 account_unpaired(void);
 void account_count_unpaired(void);
 // What of the ledger the capacity pool should also read: the two share a unit and
-// differ only by the sponsored blocks outside the pool, so this equals
+// differ only by the sponsored blocks outside the pool and by the pool's pages that are
+// set aside and on no account, which this counts too. So it equals
 // capacity_pool_charged except while a block is landing or leaving.
 u64 account_pool_share(void);
 
@@ -179,6 +183,9 @@ void account_sponsor_admitted(struct page *head, struct MemoryAccount *a);
 // hold of the tree lock, so that no query and no admission counts them twice or not at all.
 // The pool has counted them since they were set aside, so the block is the pool's from here on.
 void account_sponsor_reserved(struct page *head, struct MemoryAccount *a);
+// A sponsored block from outside the pool is the pool's from here on, whose charge the caller has
+// taken for it. Under the tree lock, and the caller keeps the block from being freed.
+void account_block_pooled_locked(struct page *head);
 void account_release_block(struct page *head, unsigned order);
 
 #ifdef KERNEL_TESTS
@@ -190,6 +197,9 @@ void account_unpaired_rewind_for_test(u64 count);
 // takes it after every test, and any at all fails that test.
 u32 account_unnamed_take_for_test(void);
 u64 account_used(const struct MemoryAccount *a, unsigned cls);
+// Pages on the ledger that no pool pays for, a driver's DMA; and as if there were so many more.
+u64 account_unpooled(void);
+void account_unpool_for_test(s64 pages);
 u64 account_reserved_for_test(const struct MemoryAccount *a, unsigned cls);
 // Calls `fn` once, in the next account_admit on `a` that sees no limit, before it charges.
 void account_admit_hook_for_test(struct MemoryAccount *a, void (*fn)(struct MemoryAccount *a));

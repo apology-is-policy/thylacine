@@ -52,15 +52,18 @@
 #include "../../arch/arm64/hwfeat.h"   // g_hw_features.linux_hwcap (AT_HWCAP)
 
 #define ELF_BLOB_SIZE 16384   // 4 pages: headers + 3 one-page segments (#45)
-// 8-byte aligned per elf_load's R5-G F61 alignment precondition. We use
-// 16-byte alignment for safety (struct Elf64_Ehdr alignment fits inside).
-static _Alignas(struct Elf64_Ehdr) u8 g_elf_blob[ELF_BLOB_SIZE];
+// elf_load wants 8-byte alignment (R5-G F61); a fixture has 16.
+static u8 *exec_blob(void) {
+    static void *slot;
+    return test_fixture(&slot, ELF_BLOB_SIZE);
+}
+_Static_assert(_Alignof(struct Elf64_Ehdr) <= 16, "a fixture is aligned for the header");
 
 static void zero_blob(void) {
-    for (size_t i = 0; i < ELF_BLOB_SIZE; i++) g_elf_blob[i] = 0;
+    for (size_t i = 0; i < ELF_BLOB_SIZE; i++) exec_blob()[i] = 0;
 }
 
-// Build a minimal ELF in g_elf_blob with `n_loads` PT_LOAD segments.
+// Build a minimal ELF in exec_blob() with `n_loads` PT_LOAD segments.
 // Each segment's flags come from `flags[i]`; vaddr starts at 0x10000
 // and steps by 0x10000 (each segment is one page = 0x1000 memsz with
 // generous spacing). file_offset packs the segments after the headers
@@ -69,13 +72,13 @@ static void zero_blob(void) {
 // `filesz_bytes`: each segment's filesz; pass the same value for all.
 //                 Bytes [file_offset .. file_offset + filesz_bytes)
 //                 of the blob are written by the caller (via
-//                 g_elf_blob[file_offset + i]) before exec_setup runs.
+//                 exec_blob()[file_offset + i]) before exec_setup runs.
 //
 // Returns total blob size.
 static size_t build_elf(const u32 *flags, int n_loads, u64 filesz_bytes) {
     zero_blob();
 
-    struct Elf64_Ehdr *eh = (struct Elf64_Ehdr *)g_elf_blob;
+    struct Elf64_Ehdr *eh = (struct Elf64_Ehdr *)exec_blob();
 
     eh->e_ident[EI_MAG0]    = ELFMAG0;
     eh->e_ident[EI_MAG1]    = ELFMAG1;
@@ -100,7 +103,7 @@ static size_t build_elf(const u32 *flags, int n_loads, u64 filesz_bytes) {
     eh->e_shnum     = 0;
     eh->e_shstrndx  = 0;
 
-    struct Elf64_Phdr *ph = (struct Elf64_Phdr *)(g_elf_blob + eh->e_phoff);
+    struct Elf64_Phdr *ph = (struct Elf64_Phdr *)(exec_blob() + eh->e_phoff);
 
     // Page-align each segment's file_offset. Pack them at PAGE_SIZE
     // intervals starting at PAGE_SIZE (so headers occupy [0, PAGE_SIZE)).
@@ -130,7 +133,7 @@ static size_t build_elf_phdrs_loaded(void) {
     // Ehdr (64) + one Phdr (56) = 120 bytes. (build_elf packs segment 0
     // at file_offset PAGE_SIZE, which does NOT cover the phdrs.)
     struct Elf64_Phdr *ph = (struct Elf64_Phdr *)
-        (g_elf_blob + sizeof(struct Elf64_Ehdr));
+        (exec_blob() + sizeof(struct Elf64_Ehdr));
     ph[0].p_offset = 0;
     ph[0].p_filesz = 512;
     return size;
@@ -140,7 +143,7 @@ static size_t build_elf_phdrs_loaded(void) {
 // =============================================================================
 // #45 / REVENANT 4.6: the from_spoor PT_LOAD dispatch.
 //
-// A stub Dev serving file bytes straight from g_elf_blob, so
+// A stub Dev serving file bytes straight from exec_blob(), so
 // exec_setup_from_spoor runs against a synthetic "file" with no FS. Proves the
 // generalized gate: NON-WRITABLE segments (R+X text AND R-only rodata) route
 // file-backed through the Image cache; writable data stays eager anon
@@ -162,7 +165,7 @@ static long blob_dev_read(struct Spoor *c, void *buf, long n, s64 off) {
     size_t avail = g_blob_dev_size - (size_t)off;
     size_t want  = (size_t)n < avail ? (size_t)n : avail;
     u8 *b = (u8 *)buf;
-    for (size_t i = 0; i < want; i++) b[i] = g_elf_blob[(size_t)off + i];
+    for (size_t i = 0; i < want; i++) b[i] = exec_blob()[(size_t)off + i];
     return (long)want;
 }
 
@@ -216,7 +219,7 @@ void test_exec_from_spoor_rodata_dispatch(void) {
     // Recognizable bytes in the RW data segment (proves the eager copy still
     // reads through the Dev). The FILE segments are not faulted here -- their
     // content path is demand_page.file_rodata_prot / file_smoke.
-    for (size_t i = 0; i < 0x20; i++) g_elf_blob[0x3000 + i] = (u8)(0xE0 + i);
+    for (size_t i = 0; i < 0x20; i++) exec_blob()[0x3000 + i] = (u8)(0xE0 + i);
     g_blob_dev_size = size;
 
     u64 creates0 = image_cache_creates_for_test();
@@ -286,8 +289,8 @@ void test_exec_unaligned_stays_off_image_cache(void) {
     u32 flags[2] = { PF_R | PF_X, PF_R };
     size_t size = build_elf(flags, 2, /*filesz=*/0x100);
 
-    struct Elf64_Ehdr *eh = (struct Elf64_Ehdr *)g_elf_blob;
-    struct Elf64_Phdr *ph = (struct Elf64_Phdr *)(g_elf_blob + eh->e_phoff);
+    struct Elf64_Ehdr *eh = (struct Elf64_Ehdr *)exec_blob();
+    struct Elf64_Phdr *ph = (struct Elf64_Phdr *)(exec_blob() + eh->e_phoff);
     ph[1].p_vaddr  += 0x2e0;
     ph[1].p_paddr   = ph[1].p_vaddr;
     ph[1].p_offset += 0x2e0;
@@ -339,7 +342,7 @@ void test_exec_from_spoor_aliased_window_distinct(void) {
     // Repoint seg1's file_offset onto seg0's window (the alias). build_elf packs
     // seg1 at file 0x2000; make it 0x1000 == seg0. The blob at 0x1000 backs both.
     struct Elf64_Phdr *ph = (struct Elf64_Phdr *)
-        (g_elf_blob + sizeof(struct Elf64_Ehdr));
+        (exec_blob() + sizeof(struct Elf64_Ehdr));
     ph[1].p_offset = ph[0].p_offset;    // == 0x1000; same (file_offset, size)
     g_blob_dev_size = size;
 
@@ -381,7 +384,7 @@ void test_exec_vma_refused_says_enomem(void) {
         TEST_ASSERT(p != NULL, "proc_alloc");
         u64 entry = 0, sp = 0;
         kmem_cache_test_refuse("vma", skip);
-        int rc = exec_setup(p, g_elf_blob, size, &entry, &sp);
+        int rc = exec_setup(p, exec_blob(), size, &entry, &sp);
         bool fired = kmem_cache_test_refused();
         drop_proc(p);
         if (!fired) {
@@ -440,7 +443,7 @@ void test_exec_setup_smoke(void) {
     size_t size = build_elf(flags, 1, /*filesz=*/0);
 
     u64 entry = 0, sp = 0;
-    int rc = exec_setup(p, g_elf_blob, size, &entry, &sp);
+    int rc = exec_setup(p, exec_blob(), size, &entry, &sp);
     TEST_EXPECT_EQ(rc, 0, "exec_setup smoke should succeed");
     TEST_EXPECT_EQ(entry, (u64)0x10000,            "entry == ELF e_entry");
     TEST_EXPECT_EQ(sp,    EXEC_USER_STACK_TOP - EXEC_INIT_STACK_SIZE,
@@ -470,11 +473,11 @@ void test_exec_setup_segment_data_copied(void) {
     // Write recognizable bytes into the segment payload.
     // Segment file_offset = PAGE_SIZE.
     for (size_t i = 0; i < 256; i++) {
-        g_elf_blob[PAGE_SIZE + i] = (u8)(i ^ 0x5A);
+        exec_blob()[PAGE_SIZE + i] = (u8)(i ^ 0x5A);
     }
 
     u64 entry = 0, sp = 0;
-    int rc = exec_setup(p, g_elf_blob, size, &entry, &sp);
+    int rc = exec_setup(p, exec_blob(), size, &entry, &sp);
     TEST_EXPECT_EQ(rc, 0, "exec_setup with data");
 
     // Verify the bytes are now in the segment's BURROW via vma_lookup
@@ -507,7 +510,7 @@ void test_exec_setup_constraints(void) {
     u64 entry, sp;
 
     // NULL Proc.
-    TEST_EXPECT_EQ(exec_setup(NULL, g_elf_blob, size, &entry, &sp), -1,
+    TEST_EXPECT_EQ(exec_setup(NULL, exec_blob(), size, &entry, &sp), -1,
         "NULL Proc rejected");
 
     // NULL blob.
@@ -515,14 +518,14 @@ void test_exec_setup_constraints(void) {
         "NULL blob rejected");
 
     // NULL out params.
-    TEST_EXPECT_EQ(exec_setup(p, g_elf_blob, size, NULL, &sp), -1,
+    TEST_EXPECT_EQ(exec_setup(p, exec_blob(), size, NULL, &sp), -1,
         "NULL entry_out rejected");
-    TEST_EXPECT_EQ(exec_setup(p, g_elf_blob, size, &entry, NULL), -1,
+    TEST_EXPECT_EQ(exec_setup(p, exec_blob(), size, &entry, NULL), -1,
         "NULL sp_out rejected");
 
     // Bad ELF — surface ELF_LOAD_BAD_MAGIC as -1.
-    g_elf_blob[0] = 0;     // corrupt magic
-    TEST_EXPECT_EQ(exec_setup(p, g_elf_blob, size, &entry, &sp), -1,
+    exec_blob()[0] = 0;     // corrupt magic
+    TEST_EXPECT_EQ(exec_setup(p, exec_blob(), size, &entry, &sp), -1,
         "bad ELF magic surfaces as -1");
 
     // #149 REPLACED the unaligned-vaddr reject that used to live here: an
@@ -532,9 +535,9 @@ void test_exec_setup_constraints(void) {
     // refuses it.
     size = build_elf(flags, 1, /*filesz=*/0);
     struct Elf64_Phdr *ph = (struct Elf64_Phdr *)
-        (g_elf_blob + sizeof(struct Elf64_Ehdr));
+        (exec_blob() + sizeof(struct Elf64_Ehdr));
     ph[0].p_memsz = 0;
-    TEST_EXPECT_EQ(exec_setup(p, g_elf_blob, size, &entry, &sp), -1,
+    TEST_EXPECT_EQ(exec_setup(p, exec_blob(), size, &entry, &sp), -1,
         "degenerate PT_LOAD (memsz 0) rejected");
 
     drop_proc(p);
@@ -561,20 +564,20 @@ void test_exec_unaligned_segment_loads(void) {
     u32 flags[1] = { PF_R | PF_X };
     size_t size = build_elf(flags, 1, /*filesz=*/256);
 
-    struct Elf64_Ehdr *eh = (struct Elf64_Ehdr *)g_elf_blob;
-    struct Elf64_Phdr *ph = (struct Elf64_Phdr *)(g_elf_blob + eh->e_phoff);
+    struct Elf64_Ehdr *eh = (struct Elf64_Ehdr *)exec_blob();
+    struct Elf64_Phdr *ph = (struct Elf64_Phdr *)(exec_blob() + eh->e_phoff);
     ph[0].p_vaddr  += lead;              // 0x10000 -> 0x102e0
     ph[0].p_paddr   = ph[0].p_vaddr;
     ph[0].p_offset += lead;              // congruent, as ELF requires
     eh->e_entry     = ph[0].p_vaddr;     // entry must stay inside the segment
 
     for (size_t i = 0; i < 256; i++)                       // the segment's bytes
-        g_elf_blob[PAGE_SIZE + lead + i] = (u8)(i ^ 0x5A);
+        exec_blob()[PAGE_SIZE + lead + i] = (u8)(i ^ 0x5A);
     for (size_t i = 0; i < lead; i++)                      // the poison
-        g_elf_blob[PAGE_SIZE + i] = 0xAB;
+        exec_blob()[PAGE_SIZE + i] = 0xAB;
 
     u64 entry = 0, sp = 0;
-    TEST_EXPECT_EQ(exec_setup(p, g_elf_blob, size, &entry, &sp), 0,
+    TEST_EXPECT_EQ(exec_setup(p, exec_blob(), size, &entry, &sp), 0,
         "an unaligned PT_LOAD vaddr loads (#149)");
     TEST_EXPECT_EQ(entry, ph[0].p_vaddr, "entry is the unaligned vaddr");
 
@@ -608,20 +611,20 @@ void test_exec_unaligned_lazy_segment_loads(void) {
     u32 flags[1] = { PF_R | PF_W };      // writable -> sparse
     size_t size = build_elf(flags, 1, /*filesz=*/256);
 
-    struct Elf64_Ehdr *eh = (struct Elf64_Ehdr *)g_elf_blob;
-    struct Elf64_Phdr *ph = (struct Elf64_Phdr *)(g_elf_blob + eh->e_phoff);
+    struct Elf64_Ehdr *eh = (struct Elf64_Ehdr *)exec_blob();
+    struct Elf64_Phdr *ph = (struct Elf64_Phdr *)(exec_blob() + eh->e_phoff);
     ph[0].p_vaddr  += lead;
     ph[0].p_paddr   = ph[0].p_vaddr;
     ph[0].p_offset += lead;
     eh->e_entry     = ph[0].p_vaddr;
 
     for (size_t i = 0; i < 256; i++)
-        g_elf_blob[PAGE_SIZE + lead + i] = (u8)(i ^ 0x33);
+        exec_blob()[PAGE_SIZE + lead + i] = (u8)(i ^ 0x33);
     for (size_t i = 0; i < lead; i++)
-        g_elf_blob[PAGE_SIZE + i] = 0xCD;                  // the poison
+        exec_blob()[PAGE_SIZE + i] = 0xCD;                  // the poison
 
     u64 entry = 0, sp = 0;
-    TEST_EXPECT_EQ(exec_setup(p, g_elf_blob, size, &entry, &sp), 0,
+    TEST_EXPECT_EQ(exec_setup(p, exec_blob(), size, &entry, &sp), 0,
         "an unaligned WRITABLE PT_LOAD loads (the busybox shape)");
 
     struct Vma *vma = vma_lookup(p, 0x10000ull);
@@ -655,13 +658,13 @@ void test_exec_shared_page_segments_refused(void) {
     u32 flags[2] = { PF_R | PF_X, PF_R | PF_W };
     size_t size = build_elf(flags, 2, /*filesz=*/0x100);
 
-    struct Elf64_Ehdr *eh = (struct Elf64_Ehdr *)g_elf_blob;
-    struct Elf64_Phdr *ph = (struct Elf64_Phdr *)(g_elf_blob + eh->e_phoff);
+    struct Elf64_Ehdr *eh = (struct Elf64_Ehdr *)exec_blob();
+    struct Elf64_Phdr *ph = (struct Elf64_Phdr *)(exec_blob() + eh->e_phoff);
     ph[1].p_vaddr = ph[0].p_vaddr + 0x800;    // same page as segment 0
     ph[1].p_paddr = ph[1].p_vaddr;
 
     u64 entry = 0, sp = 0;
-    TEST_EXPECT_EQ(exec_setup(p, g_elf_blob, size, &entry, &sp), -1,
+    TEST_EXPECT_EQ(exec_setup(p, exec_blob(), size, &entry, &sp), -1,
         "two PT_LOADs sharing a page are refused (I-12)");
 
     drop_proc(p);
@@ -676,7 +679,7 @@ void test_exec_setup_multi_segment(void) {
     size_t size = build_elf(flags, 3, /*filesz=*/0);
 
     u64 entry, sp;
-    int rc = exec_setup(p, g_elf_blob, size, &entry, &sp);
+    int rc = exec_setup(p, exec_blob(), size, &entry, &sp);
     TEST_EXPECT_EQ(rc, 0, "exec_setup multi-segment");
 
     struct Vma *text_vma   = vma_lookup(p, 0x10000ull);
@@ -698,6 +701,7 @@ void test_exec_setup_multi_segment(void) {
 }
 
 void test_exec_setup_lifecycle_round_trip(void) {
+    zero_blob();   // made before the pages are counted
     u64 free_before = test_free_pages_settled();
 
     struct Proc *p = make_proc();
@@ -707,7 +711,7 @@ void test_exec_setup_lifecycle_round_trip(void) {
     size_t size = build_elf(flags, 2, /*filesz=*/0);
 
     u64 entry, sp;
-    int rc = exec_setup(p, g_elf_blob, size, &entry, &sp);
+    int rc = exec_setup(p, exec_blob(), size, &entry, &sp);
     TEST_EXPECT_EQ(rc, 0, "exec_setup round-trip");
 
     drop_proc(p);
@@ -733,7 +737,7 @@ void test_exec_user_stack_guard(void) {
     size_t size = build_elf(flags, 1, /*filesz=*/0);
 
     u64 entry = 0, sp = 0;
-    int rc = exec_setup(p, g_elf_blob, size, &entry, &sp);
+    int rc = exec_setup(p, exec_blob(), size, &entry, &sp);
     TEST_EXPECT_EQ(rc, 0, "exec_setup should succeed");
 
     // The guard VMA sits at [GUARD_BASE, STACK_BASE).
@@ -786,7 +790,7 @@ void test_exec_setup_auxv(void) {
 
     size_t size = build_elf_phdrs_loaded();
     u64 entry = 0, sp = 0;
-    int rc = exec_setup(p, g_elf_blob, size, &entry, &sp);
+    int rc = exec_setup(p, exec_blob(), size, &entry, &sp);
     TEST_EXPECT_EQ(rc, 0, "exec_setup (phdrs-loaded ELF) should succeed");
 
     // sp sits EXEC_INIT_STACK_SIZE below the stack top and is 16-aligned.
@@ -876,7 +880,7 @@ void test_exec_at_random_refusal_fails_exec(void) {
     size_t size = build_elf_phdrs_loaded();
     u64 entry = 0, sp = 0;
     exec_random_refuse_for_test(true);
-    int rc = exec_setup(p, g_elf_blob, size, &entry, &sp);
+    int rc = exec_setup(p, exec_blob(), size, &entry, &sp);
     exec_random_refuse_for_test(false);
 
     // Read what the asserts need, then release the Proc, so a red here is one
@@ -895,7 +899,7 @@ void test_exec_at_random_refusal_fails_exec(void) {
     // One variable away: the hook released, the same exec succeeds.
     struct Proc *q = make_proc();
     TEST_ASSERT(q != NULL, "proc_alloc (control)");
-    int served = exec_setup(q, g_elf_blob, size, &entry, &sp);
+    int served = exec_setup(q, exec_blob(), size, &entry, &sp);
     drop_proc(q);
     TEST_EXPECT_EQ(served, 0, "the same exec succeeds once the draw is served");
     TEST_ASSERT(sp != 0, "the served exec hands back a stack pointer");
@@ -926,7 +930,7 @@ void test_exec_setup_env_frame(void) {
 
     size_t size = build_elf_phdrs_loaded();
     u64 entry = 0, sp = 0;
-    TEST_EXPECT_EQ(exec_setup(p, g_elf_blob, size, &entry, &sp), 0,
+    TEST_EXPECT_EQ(exec_setup(p, exec_blob(), size, &entry, &sp), 0,
         "exec_setup with a populated /env");
 
     // The frame GREW by exactly the envp vector plus its strings: two pointers
@@ -1040,7 +1044,7 @@ void test_exec_stage_env_bounds(void) {
     // silently handing the new image a truncated environment.
     size_t size = build_elf_phdrs_loaded();
     u64 entry = 0, sp = 0;
-    TEST_EXPECT_EQ(exec_setup(p, g_elf_blob, size, &entry, &sp), -1,
+    TEST_EXPECT_EQ(exec_setup(p, exec_blob(), size, &entry, &sp), -1,
         "exec refuses rather than truncating the environment");
 
     drop_proc(p);
@@ -1058,7 +1062,7 @@ void test_exec_setup_auxv_no_phdr_segment(void) {
     u32 flags[1] = { PF_R | PF_X };
     size_t size = build_elf(flags, 1, /*filesz=*/0);
     u64 entry = 0, sp = 0;
-    int rc = exec_setup(p, g_elf_blob, size, &entry, &sp);
+    int rc = exec_setup(p, exec_blob(), size, &entry, &sp);
     TEST_EXPECT_EQ(rc, 0, "exec_setup should succeed");
 
     struct Vma *sv = vma_lookup(p, EXEC_USER_STACK_BASE);
@@ -1118,11 +1122,11 @@ void test_exec_setup_bss_tail_icache_synced(void) {
     u32 flags[1] = { PF_R | PF_X };
     size_t size = build_elf(flags, 1, /*filesz=*/0x40);
     struct Elf64_Phdr *ph = (struct Elf64_Phdr *)
-        (g_elf_blob + sizeof(struct Elf64_Ehdr));
+        (exec_blob() + sizeof(struct Elf64_Ehdr));
     ph[0].p_memsz = 0x2000;
 
     u64 entry = 0, sp = 0;
-    int rc = exec_setup(p, g_elf_blob, size, &entry, &sp);
+    int rc = exec_setup(p, exec_blob(), size, &entry, &sp);
     TEST_EXPECT_EQ(rc, 0, "exec_setup (PF_X with memsz > filesz)");
 
     struct Vma *seg = vma_lookup(p, 0x10000ull);
@@ -1181,7 +1185,7 @@ void test_exec_from_spoor_bss_only_text_icache_synced(void) {
     u32 flags[1] = { PF_R | PF_X };
     size_t size = build_elf(flags, 1, /*filesz=*/0);
     struct Elf64_Phdr *ph = (struct Elf64_Phdr *)
-        (g_elf_blob + sizeof(struct Elf64_Ehdr));
+        (exec_blob() + sizeof(struct Elf64_Ehdr));
     ph[0].p_memsz = 0x2000;
     g_blob_dev_size = size;
 
@@ -1280,7 +1284,7 @@ void test_execve_load_refuses_nomem_on_the_frame(void) {
     (void)image_cache_evict_idle_for_test();      // nothing idle for the reclaim to strip
     u32 flags[2] = { PF_R | PF_X, PF_R | PF_W };
     size_t size = build_elf(flags, 2, /*filesz=*/0x1000);
-    struct Elf64_Phdr *ph = (struct Elf64_Phdr *)(g_elf_blob + sizeof(struct Elf64_Ehdr));
+    struct Elf64_Phdr *ph = (struct Elf64_Phdr *)(exec_blob() + sizeof(struct Elf64_Ehdr));
     ph[1].p_filesz = 0;               // the RW segment: no populated head, nothing to allocate
     g_blob_dev_size = size;
 
@@ -1411,8 +1415,8 @@ void test_execve_failed_load_leaves_target_drainable(void) {
     size_t size = build_elf(flags, 2, /*filesz=*/0x1000);
     {
         // Point the second phdr into the FIRST segment's page (0x10000).
-        struct Elf64_Ehdr *eh = (struct Elf64_Ehdr *)g_elf_blob;
-        struct Elf64_Phdr *ph = (struct Elf64_Phdr *)(g_elf_blob + eh->e_phoff);
+        struct Elf64_Ehdr *eh = (struct Elf64_Ehdr *)exec_blob();
+        struct Elf64_Phdr *ph = (struct Elf64_Phdr *)(exec_blob() + eh->e_phoff);
         ph[1].p_vaddr = ph[0].p_vaddr + 0x800;
         ph[1].p_paddr = ph[1].p_vaddr;
     }
@@ -1490,7 +1494,7 @@ static size_t nx_good(void) {
 
 static size_t nx_text(size_t len) {
     zero_blob();
-    for (size_t i = 0; i < len; i++) g_elf_blob[i] = 'x';
+    for (size_t i = 0; i < len; i++) exec_blob()[i] = 'x';
     g_blob_dev_size = len;
     return len;
 }
@@ -1505,7 +1509,7 @@ void test_execve_load_says_a_file_is_no_image(void) {
     int text = nx_load(NULL, nx_text(4096), NULL, 0, NULL, 0, 0);
 
     size_t size = nx_good();
-    ((struct Elf64_Ehdr *)g_elf_blob)->e_machine = 62;
+    ((struct Elf64_Ehdr *)exec_blob())->e_machine = 62;
     int machine = nx_load(NULL, size, NULL, 0, NULL, 0, 0);
 
     size = nx_good();
@@ -1515,7 +1519,7 @@ void test_execve_load_says_a_file_is_no_image(void) {
     int short_read = nx_load(NULL, size, NULL, 0, NULL, 0, 0);
 
     size = nx_good();
-    ((struct Elf64_Phdr *)(g_elf_blob + sizeof(struct Elf64_Ehdr)))[1].p_vaddr =
+    ((struct Elf64_Phdr *)(exec_blob() + sizeof(struct Elf64_Ehdr)))[1].p_vaddr =
         EXEC_USER_STACK_TOP - PAGE_SIZE;
     int over_stack = nx_load(NULL, size, NULL, 0, NULL, 0, 0);
 
@@ -1549,7 +1553,7 @@ void test_execve_load_keeps_a_read_failure(void) {
     int control = nx_load(NULL, size, NULL, 0, NULL, 0, 0);
     // Text with a page of bss cannot be shared, so the other eager arm reads it.
     size = nx_good();
-    struct Elf64_Phdr *text = (struct Elf64_Phdr *)(g_elf_blob + sizeof(struct Elf64_Ehdr));
+    struct Elf64_Phdr *text = (struct Elf64_Phdr *)(exec_blob() + sizeof(struct Elf64_Ehdr));
     text[0].p_filesz = 0x800;
     text[0].p_memsz  = 0x2000;
     int text_control = nx_load(NULL, size, NULL, 0, NULL, 0, 0);
@@ -1573,13 +1577,13 @@ void test_execve_image_check_answers_for_the_parent(void) {
     int text = nx_check(nx_text(4096));
     int script = nx_check(nx_text(8));
     size = nx_good();
-    ((struct Elf64_Ehdr *)g_elf_blob)->e_machine = 62;
+    ((struct Elf64_Ehdr *)exec_blob())->e_machine = 62;
     int machine = nx_check(size);
     size = nx_good();
-    ((struct Elf64_Phdr *)(g_elf_blob + sizeof(struct Elf64_Ehdr)))[1].p_type = PT_INTERP;
+    ((struct Elf64_Phdr *)(exec_blob() + sizeof(struct Elf64_Ehdr)))[1].p_type = PT_INTERP;
     int dynamic = nx_check(size);
     size = nx_good();
-    ((struct Elf64_Phdr *)(g_elf_blob + sizeof(struct Elf64_Ehdr)))[1].p_type = PT_DYNAMIC;
+    ((struct Elf64_Phdr *)(exec_blob() + sizeof(struct Elf64_Ehdr)))[1].p_type = PT_DYNAMIC;
     int fixed_dynamic = nx_check(size);
     size = nx_good();
     g_blob_read_fail_rc = -(long)T_E_IO;
@@ -1602,10 +1606,10 @@ static size_t nx_dynamic(const char *path) {
     size_t off = sizeof(struct Elf64_Ehdr) + 2u * sizeof(struct Elf64_Phdr);
     size_t len = 0;
     while (path[len]) {
-        g_elf_blob[off + len] = (u8)path[len];
+        exec_blob()[off + len] = (u8)path[len];
         len++;
     }
-    struct Elf64_Phdr *ph = (struct Elf64_Phdr *)(g_elf_blob + sizeof(struct Elf64_Ehdr));
+    struct Elf64_Phdr *ph = (struct Elf64_Phdr *)(exec_blob() + sizeof(struct Elf64_Ehdr));
     ph[1].p_type   = PT_INTERP;
     ph[1].p_flags  = PF_R;
     ph[1].p_offset = off;
@@ -1684,7 +1688,7 @@ static int ut_load(u32 pages, size_t filesz, size_t there, u32 budget, u32 *paid
     static u64 s_qid;
     u32 flags[1] = { PF_R | PF_X };
     size_t size = build_elf(flags, 1, filesz);
-    ((struct Elf64_Phdr *)(g_elf_blob + sizeof(struct Elf64_Ehdr)))->p_memsz =
+    ((struct Elf64_Phdr *)(exec_blob() + sizeof(struct Elf64_Ehdr)))->p_memsz =
         pages ? (u64)pages * PAGE_SIZE : filesz;
     g_blob_dev_size = there ? there : size;
     *paid = *kid = 0xffffffffu;
@@ -1762,11 +1766,11 @@ void test_exec_a_segment_taken_whole_is_charged(void) {
     TEST_EXPECT_EQ(g_ut_back, block, "and gets it back once");
     u32 rx[1] = { PF_R | PF_X };
     size_t size = build_elf(rx, 1, 0x40);       // the same, loaded from memory
-    ((struct Elf64_Phdr *)(g_elf_blob + sizeof(struct Elf64_Ehdr)))->p_memsz = UT_PAGES * PAGE_SIZE;
+    ((struct Elf64_Phdr *)(exec_blob() + sizeof(struct Elf64_Ehdr)))->p_memsz = UT_PAGES * PAGE_SIZE;
     struct Proc *p = make_proc();
     TEST_ASSERT(p != NULL, "proc_alloc");
     u64 entry = 0, sp = 0;
-    int r3 = exec_setup(p, g_elf_blob, size, &entry, &sp);
+    int r3 = exec_setup(p, exec_blob(), size, &entry, &sp);
     const u32 back3 = r3 == 0 ? ut_back(p->as, 0, UT_PAGES) : 0;
     drop_proc(p);
     TEST_ASSERT(r3 == 0, "the image loads from memory");
@@ -1878,7 +1882,7 @@ void test_execve_load_says_nomem_on_a_refused_vma(void) {
 // no image. Each leg is one field from a control that loads, and the program's and the
 // interpreter's read alike.
 void test_execve_policy_refusal_says_eacces(void) {
-    struct Elf64_Phdr *ph = (struct Elf64_Phdr *)(g_elf_blob + sizeof(struct Elf64_Ehdr));
+    struct Elf64_Phdr *ph = (struct Elf64_Phdr *)(exec_blob() + sizeof(struct Elf64_Ehdr));
 
     size_t size = nx_good();
     ph[1].p_flags = PF_R | PF_W | PF_X;
@@ -1923,14 +1927,14 @@ void test_exec_setup_says_nomem_on_a_refused_vma(void) {
     struct Proc *p = make_proc();
     TEST_ASSERT(p != NULL, "proc_alloc");
     vma_refuse_alloc_for_test(true);
-    int refused = exec_setup(p, g_elf_blob, size, &entry, &sp);
+    int refused = exec_setup(p, exec_blob(), size, &entry, &sp);
     vma_refuse_alloc_for_test(false);
     drop_proc(p);
     TEST_EXPECT_EQ(refused, -(int)T_E_NOMEM, "no Vma for a segment: ENOMEM, not the flat -1");
 
     struct Proc *q = make_proc();
     TEST_ASSERT(q != NULL, "proc_alloc");
-    int ok = exec_setup(q, g_elf_blob, size, &entry, &sp);
+    int ok = exec_setup(q, exec_blob(), size, &entry, &sp);
     drop_proc(q);
     TEST_EXPECT_EQ(ok, 0, "CONTROL: with the slab open, the same image loads");
 }
@@ -1968,15 +1972,15 @@ void test_exec_native_rejects_dynamic_linux(void) {
     // it).
     u32 flags[2] = { PF_R | PF_X, PF_R };
     size_t size = build_elf(flags, 2, /*filesz=*/0x1000);
-    struct Elf64_Ehdr *eh = (struct Elf64_Ehdr *)g_elf_blob;
-    struct Elf64_Phdr *ph = (struct Elf64_Phdr *)(g_elf_blob + eh->e_phoff);
+    struct Elf64_Ehdr *eh = (struct Elf64_Ehdr *)exec_blob();
+    struct Elf64_Phdr *ph = (struct Elf64_Phdr *)(exec_blob() + eh->e_phoff);
 
     static const char kInterp[] = "/lib/ld-musl-aarch64.so.1";
     ph[1].p_type   = PT_INTERP;
     ph[1].p_flags  = PF_R;
     // p_offset was set to PAGE_SIZE*2 by build_elf; write the interp there.
     for (size_t i = 0; i < sizeof(kInterp); i++)
-        g_elf_blob[ph[1].p_offset + i] = (u8)kInterp[i];
+        exec_blob()[ph[1].p_offset + i] = (u8)kInterp[i];
     ph[1].p_filesz = sizeof(kInterp);   // includes the NUL
     ph[1].p_memsz  = 0;                  // PT_INTERP is not loaded
 
@@ -2025,13 +2029,13 @@ void test_exec_load_failure_leaves_phenotype(void) {
 
     u32 flags[2] = { PF_R | PF_X, PF_R };
     size_t size = build_elf(flags, 2, /*filesz=*/0x1000);
-    struct Elf64_Ehdr *eh = (struct Elf64_Ehdr *)g_elf_blob;
-    struct Elf64_Phdr *ph = (struct Elf64_Phdr *)(g_elf_blob + eh->e_phoff);
+    struct Elf64_Ehdr *eh = (struct Elf64_Ehdr *)exec_blob();
+    struct Elf64_Phdr *ph = (struct Elf64_Phdr *)(exec_blob() + eh->e_phoff);
     static const char kInterp[] = "/lib/ld-musl-aarch64.so.1";
     ph[1].p_type   = PT_INTERP;
     ph[1].p_flags  = PF_R;
     for (size_t i = 0; i < sizeof(kInterp); i++)
-        g_elf_blob[ph[1].p_offset + i] = (u8)kInterp[i];
+        exec_blob()[ph[1].p_offset + i] = (u8)kInterp[i];
     ph[1].p_filesz = sizeof(kInterp);
     ph[1].p_memsz  = 0;
     g_blob_dev_size = size;
@@ -2170,13 +2174,13 @@ void test_exec_interp_dispatch_every_phenotype(void) {
 
     u32 flags[2] = { PF_R | PF_X, PF_R };
     size_t size = build_elf(flags, 2, /*filesz=*/0x1000);
-    struct Elf64_Ehdr *eh = (struct Elf64_Ehdr *)g_elf_blob;
-    struct Elf64_Phdr *ph = (struct Elf64_Phdr *)(g_elf_blob + eh->e_phoff);
+    struct Elf64_Ehdr *eh = (struct Elf64_Ehdr *)exec_blob();
+    struct Elf64_Phdr *ph = (struct Elf64_Phdr *)(exec_blob() + eh->e_phoff);
     static const char kInterp[] = "/bin/hello";
     ph[1].p_type   = PT_INTERP;
     ph[1].p_flags  = PF_R;
     for (size_t i = 0; i < sizeof(kInterp); i++)
-        g_elf_blob[ph[1].p_offset + i] = (u8)kInterp[i];
+        exec_blob()[ph[1].p_offset + i] = (u8)kInterp[i];
     ph[1].p_filesz = sizeof(kInterp);
     ph[1].p_memsz  = 0;
     g_blob_dev_size = size;
@@ -2238,14 +2242,14 @@ void test_exec_writable_segment_is_sparse(void) {
     // One RW segment: 64 bytes of file data behind 4 MiB of memsz.
     u32 flags[1] = { PF_R | PF_W };
     size_t size = build_elf(flags, 1, /*filesz=*/64);
-    struct Elf64_Ehdr *eh = (struct Elf64_Ehdr *)g_elf_blob;
-    struct Elf64_Phdr *ph = (struct Elf64_Phdr *)(g_elf_blob + eh->e_phoff);
+    struct Elf64_Ehdr *eh = (struct Elf64_Ehdr *)exec_blob();
+    struct Elf64_Phdr *ph = (struct Elf64_Phdr *)(exec_blob() + eh->e_phoff);
     const u64 memsz = 4ull * 1024 * 1024;
     ph[0].p_memsz = memsz;
-    for (size_t i = 0; i < 64; i++) g_elf_blob[PAGE_SIZE + i] = (u8)(i ^ 0xA5);
+    for (size_t i = 0; i < 64; i++) exec_blob()[PAGE_SIZE + i] = (u8)(i ^ 0xA5);
 
     u64 entry = 0, sp = 0;
-    TEST_EXPECT_EQ(exec_setup(p, g_elf_blob, size, &entry, &sp), 0,
+    TEST_EXPECT_EQ(exec_setup(p, exec_blob(), size, &entry, &sp), 0,
         "exec_setup with a large-bss writable segment");
 
     struct Vma *vma = vma_lookup(p, 0x10000ull);
@@ -2299,7 +2303,7 @@ void test_exec_stack_is_sparse(void) {
     u32 flags[1] = { PF_R | PF_X };
     size_t size = build_elf(flags, 1, /*filesz=*/16);
     u64 entry = 0, sp = 0;
-    TEST_EXPECT_EQ(exec_setup(p, g_elf_blob, size, &entry, &sp), 0, "exec_setup");
+    TEST_EXPECT_EQ(exec_setup(p, exec_blob(), size, &entry, &sp), 0, "exec_setup");
 
     struct Vma *sv = vma_lookup(p, EXEC_USER_STACK_BASE);
     TEST_ASSERT(sv != NULL && sv->burrow != NULL, "stack VMA + Burrow");

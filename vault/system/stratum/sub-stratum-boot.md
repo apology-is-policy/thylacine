@@ -9,6 +9,8 @@ code:
   - tools/host-tests/joey-owner.c
   - tools/test-joey-sessions.py
   - tools/host-tests/joey-sessions.c
+  - tools/test-joey-disks.py
+  - tools/host-tests/joey-disks.c
   - tools/test-joey-sysdisk.py
   - tools/host-tests/joey-sysdisk.c
   - tools/test-joey-warden.py
@@ -20,7 +22,7 @@ locks: []
 abis: []
 design: ["docs/reference/86-pouch-stratumd-boot.md (the 16c design section)"]
 created: 2026-08-02
-updated: 2026-12-27
+updated: 2026-12-28
 ---
 ## Session factory handoff
 
@@ -352,10 +354,47 @@ console only if the boot ends while joey still owns the console: the settle
 
 **The system's files come from a second stratumd, when the initrd says that there is one.**
 `/bin/system-disk.version` is that word (`sysdisk_wanted`; `docs/SYSTEM-DISK-DESIGN.md`). joey takes the
-slots of both disks from the command line, `thylacine.pool-disk` and `thylacine.system-disk`, starts
-`stratumd /dev/virtio-blk/<slot> --listen /srv/system-fs --keyfile /bin/system-disk.key --read-only` beside
-the pool's, and each has a drainer of its own (`struct sd_daemon`). Without the pool's word it starts
+slots of both disks from the command line, `thylacine.pool-disk` and `thylacine.system-disk` (`disks_find`), and starts
+`stratumd /dev/virtio-blk/<slot> --listen /srv/system-fs --keyfile /bin/system-disk.key --read-only`. When that
+disk has been compared with the initrd (below) the pool's stratumd is started, and not before: it writes to its pool
+as soon as it has it. Each has a drainer of its own (`struct sd_daemon`). Without the pool's word joey starts
 neither: the driver's search for a pool could end at the system's disk and take it from its server.
+
+All of that up to the pool's stratumd is `disks_start`, which `tools/test-joey-disks.py` cuts out and runs with a made-up attach and comparison.
+A word that names no place (`3x`, `sd/3`, nothing behind the sign) ends the start on every image: taken for a missing one, it would let the
+driver search from the highest slot down and serve what it finds for writing.
+
+**The pool is saved by the clock** (POWER-DESIGN 10, vote 45, 2026-12-28): its stratumd gets `--commit-interval S`. `save_after` takes S from
+`thylacine.commit-interval=` on the command line, 5 without that word; a word that is no number up to 86400, or stands there twice, is said and leaves 5; 0 is never,
+and joey says that too. The system's disk is read only and gets no such argument. The kernel reads the same word by the same rule
+([[sub-kernel-dtb]]), and with 0 holds what it holds until somebody asks; the host test compares the two readers.
+
+**On a card both disks lie behind one program** (`docs/BOARD-STORAGE-DESIGN.md`), and the words are
+`thylacine.system-disk=card/2 thylacine.pool-disk=card/3`: these two places and no others, both words, in an image that has the system's
+disk. Anything else ends the start with a sentence, a word like `card/x` too, which is never taken for a missing one.
+`bootarg_after` finds only whole words, between the same blanks as the Warden's, which reads the line too and starts the card's server; a disk
+that is named twice ends the start (`BOOTARG_TWICE`), two slots as well. A name that does not end in `=`, a lever of the probes
+(`bootarg_has`), is a word of its own or it is not there; twice is there.
+`card_open` connects to `/srv/card` once, opens `2` for reading alone and `3` for both, and drops the connection. `sd_start` then
+gives a stratumd its one file as descriptor 3 (`--device-fd 3`), without `CAP_HW_CREATE`, and closes joey's own. The mount of the card is
+not LOOSE, and its server keeps the kernel from caching it. `tools/test-joey-disks.py` runs these functions over a made-up card server and a
+made-up spawn: what is said, and what each stratumd is born with. In a guest it ran first on 2026-12-28, on QEMU's Raspberry Pi: both stratumds
+came up from the card, and the ladder ran with its root there.
+
+**Who hears that the card is gone** (`docs/BOARD-CARD-LOSS.md`, votes 48 and 49). Where the image has a system's disk and the two words are `card/2` and
+`card/3` (`disks_on_card`), `warden_start` makes one pipe more, gives the Warden its reader as descriptor 3 and its writer as 4 with the word
+`card-notice=3,4`, and closes joey's writer behind the spawn: held here, the end would never come. Behind the boot, with the console open, `card_notice_start` starts, once the console's renderer listens, since it says its sentence only once,
+`/bin/card-notice` (by its path: behind the pivot joey stands in `/`, and the initial RAM image is the first at `/bin`, so no page of it has to come from a disk that is gone) with that reader, and with a copy of the console that can only be written (`t_dup`), for what is typed is not for it. When it does not start, a line says so and the machine goes on. A loss before
+that is joey's own failed boot. `tools/test-joey-disks.py` runs both functions too, in both shapes of the build. On QEMU's Raspberry Pi 4 (2026-12-29) the program was there from the login to the shutdown and said nothing, and with the card's server killed the sentence stood on the console 0.2 s later, once.
+
+**A machine without a network device** has no netd, no `/net`, and goes on. Of the ladder's rungs the ones that need `/net` stand inside its mount;
+`/go-net` stands behind it and is fatal, so such a machine did not start. It is left out now where warden's ready line names no netd
+(`netd_kept`), under a state of its own, `net=NO-NETD`: there is no such device, or its driver never came up, and joey cannot tell which. Where netd
+was there and is gone, the rung runs and ends the start, as before. The container of the git-https rung, where it is baked, is granted `/net` and stays out with it. The V-1b container's place takes its twin,
+`/vivarium/pheno-offline`: no grant, and the same probe as `linux-offline`, which leaves out the legs that need a socket and wants `socket()` to
+fail (L377). A guest with a network runs the twin in `viv-run.exp` alone, from a copy in the user's home: in the pool its report file is SYSTEM's and 0644. The suite's guest has a device, so `tools/check-arc-gates.sh` fails on that
+state and names the reason (its cases GS), and `tools/test.sh` and every wait of the scenarios (`lc_never`) fail on joey's line `/srv/net absent`, which every build
+shape prints.
 
 What goes where is found out on the two bare trees, before the pivot and before the first mount: a walk
 through the namespace would cross into what is mounted by then. `sysdisk_plan` starts from the system's top
@@ -748,7 +787,7 @@ X-search.
 
 The capability grant is where the hardware-authority chain starts: joey
 holds `CAP_HW_CREATE` and confers it on its two file servers and the warden. A file server can claim the
-one page that its disk's slot is in. `CAP_CSPRNG_READ`
+one page that its disk's slot is in. One whose disk is on a card gets none of it, only the open file. `CAP_CSPRNG_READ`
 is needed because libsodium's `sodium_init` reaches `getrandom` before the
 mount can proceed.
 
@@ -831,7 +870,7 @@ event-driven; no timing constant appears in this path.
 ## Caveats
 
 - **The V-1b phenotype leg reports through a file, and joey prints what it
-  holds.** joey stamps `/vivarium/pheno/rootfs/pheno-scratch` with `??` before
+  holds.** joey stamps `/vivarium/pheno/rootfs/pheno-scratch` (the twin's own, where that one runs) with `??` before
   it runs the container (the pool is PRESERVEd, so a stale `OK` would pass a
   broken run), waits for it, and reads the report back from outside: `OK`
   passes, anything else is printed as the failure's marker. The buffer was 8

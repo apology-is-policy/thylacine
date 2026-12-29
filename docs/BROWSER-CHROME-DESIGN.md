@@ -20,172 +20,26 @@ Exit of B-6: a page over TLS from the network in a tile; the page's process prov
 | Process | Born with | Can name | Holds |
 |---|---|---|---|
 | **browser** (`boosty`, one) | the user's namespace | as any program of the user | the tile, the profile's lock, the only copy of what a page may keep |
-| **network** (one) | **no root**, and four or five open directories | `/net`, `/etc/ssl/certs`, its own `/tmp`, the user's `lib/webkit` | cookies, https promises, cache, databases |
+| **network** (one) | `SPAWN_EXT_ROOT` = a prepared directory | `/net`, `/etc/ssl/certs`, `/dev/null`, its own `lib/webkit` | cookies, https promises, cache, databases |
 | **page** (one a tab; a new one when the tab goes to another site: WebKit's own rule, on by default) | **no root**, and one open directory: the fonts | the fonts | `CAP_JIT` if it was granted; channels to the two others |
 
-Both are born without a root and keep the six refusals of such a birth for good (BROWSER-IPC-DESIGN 10.2): no child process, no code from a file, no
-system console, no file-server session, no terminal, and an end with the browser. The network's process makes itself a root (`ProcessStart.h`): an empty
-tree, `/webkit/network`, that was handed to it, and in its places there `/net`, the certificates, a directory for temporary files and the user's store.
-Nothing is filtered, the rest does not exist. The first plan was a root that the browser builds and gives at birth (`SPAWN_EXT_ROOT`): less code in the
-child, but then it may start processes, write on the console and outlive the browser. Why a child may be trusted to do it: before the first byte
-from outside, and what it was not handed it cannot reach either way.
-
-- Paths. The browser tells the network's process where each store lies, so the same path has to mean the same to both: `/webkit/store`, where the browser
-  shows the user's `$HOME/lib/webkit/kept` in its own namespace. A program that keeps nothing says so first (`keepNothing`), for no directory can be handed over later.
-- Temporary files lie in `lib/webkit/tmp`, which the browser empties when it starts; without a store in a directory of their own under `/tmp`.
-- What the browser opens, makes or deletes by name lies in no directory that the network's process has. That process can put a link in the place of a name, and the
-  browser, which has all of its user's names, would follow it. So `lib/webkit` holds four: `lock` and `own` (the browser's: the databases that it opens and empties
-  itself), `kept` and `tmp` (handed over). In `tmp` the browser deletes what it finds and follows nothing, and only when no process of the engine lives any more.
-- The end. A browser waits for its network's process, five seconds at most (`endEngine`): that one writes what it still has when its channel closes, and would be
-  killed with the browser.
-
-**What they say.** A child that is given no other files gets its parent's three standard ones, and a browser that was started from a shell has the user's
-terminal there, opened for reading and writing. A process without a root may do both with it (BROWSER-IPC-DESIGN 10): read the next password typed at the
-shell, or write a false question for it. So neither child holds it. Their input is `/dev/null`; their words go into a pipe, and a thread of the browser shows them: line by line,
-each cut to 400 characters of printable ASCII, behind the name and number of the process that said it, and no more than 256 KB from one process.
+The browser builds the network's root with binds in a namespace of its own and hands over the directory; nothing is filtered, the rest does not exist.
 
 ### 2.1 The fonts of a process without a root
 
 A child without a root may take a directory it was handed as its root (`SYS_CHROOT` asks for the read right only), and keeps all six refusals.
-The directory is `/lib/font` on the system disk, which is read-only for everybody, so "given whole" gives nothing. It is handed over at birth,
-as descriptor 5: a directory cannot be offered on a channel (BROWSER-IPC-DESIGN 6.3). Which font stands for "monospace" is written in
-fontconfig's files (`/etc/fonts`, the user's own), and the page's process can open none of them: the browser reads those that its fontconfig
-names and sends their text in the page's start message (`WebProcessCreationParameters::fontRules`); the page's process gives it to fontconfig
-from memory and then the fonts one by one, for fontconfig shortens `/` to an empty name and never looks into a root. Limit: fonts in another directory (`~/.fonts`) are not seen by pages.
-
+The directory is `/lib/font` on the system disk, which is read-only for everybody, so "given whole" gives nothing. fontconfig gets its
+configuration from memory (`FcConfigParseAndLoadFromMemory`) with `/` as its one directory, not from `/etc/fonts`.
 Measured on Linux (2026-12-26, two of the port's test pages): the page's process opens fontconfig's files and the fonts, `/etc/localtime` (the time
-zone, by ICU and libc) and `/dev/urandom`; no page data, no cache, no home but fontconfig's own places. To repeat on the device. What it can no
-longer look up, it is given or asks the kernel for by a call:
-
-| What | How |
-|---|---|
-| the environment (`/env` is a directory, so it has none) | words `NAME=VALUE` behind its arguments: `LANG`, `LC_*`, `TZ`, `JSC_*`, and no other of its user's |
-| the time zone, when `TZ` is not set | the browser's, as `TZ` |
-| the number of processors (`/ctl/sched`) | a word, `WTF_numberOfProcessorCores` |
-| the machine's memory (`/ctl/memory`) | nothing: the engine then counts with 512 MB, which is the page's allowance (section 4) |
-| random numbers | `getentropy` |
+zone, by ICU and libc) and `/dev/urandom`; no page data, no cache, no home but fontconfig's own places. So beside the fonts it needs the time zone told by the
+browser (one word in its start message) and random numbers without a path (Pouch: look which way WTF takes on Thylacine). To repeat on the device.
 
 ### 2.2 `file:` pages
 
-WebKit has the network's process read `file:`, with its user's rights and for whichever page's process asks. It is told which paths each of them may name
-(`AllowFileAccessFromWebProcess`: beside and below a local page, and what the user chose), and asks that of Blobs alone: for a `file:` address, and for a
-file in a form's body, it relies on a sandbox that only Apple's ports have. So on every other port a page's process that was taken over reads any
-file of its user, or sends it away in a form.
-
-Here the network's process has no name for the user's files, and **the browser reads local pages** (`LocalFileReader`): a handler for `file:` under WebKit's own
-rule for programs' schemes, without what makes such a scheme special.
-
-**Whose files it reads is a rule of our own** (`LocalPlace`). WebKit has several lists of the addresses that a page's process may name: the directories of the pages it was told
-to load, the items of the tab's history, what the tab showed before. Elsewhere they are a second wall behind a sandbox, and they are generous; the first
-plan here asked them, and a process that was taken over could write itself into two of them (review of 2026-12-26). They stay what they are, a rule for
-the addresses in messages, and give nothing. Instead:
-
-- A page's process has one place or none: the directory of the first local page that the browser has it show, with what lies below. It never changes to another.
-- Only the browser gives it: when the user types or opens a local address, when a command names one, and on the way back in the history. The leave is for one load
-  and its very address. It serves once, and the next load, whatever it is, ends it: a website that comes after it in the tab cannot send the user back to that page.
-- A place is as wide as the page's that was asked for. When the browser itself asks, a process whose place is another one is not used, also when that place would hold the
-  page; nor is one whose first page could not be loaded. A link to a page below stays in the process, as wide as it is.
-- A Blob's address proves nothing: it says what the process wrote that made it. A process that has a place shows a Blob only when it asks for its own, or had it
-  before. Any other gets a new process without a place.
-- A process that has run a website never gets one, and one that has a place never runs a website. A tab that goes from the one to the other, or from a local page in one
-  directory to one in another, gets a new process.
-- The place is never "/". A page that lies in the root itself has itself alone.
-- Whatever a page asks for (a file, a way, a new tab, an item of the history) is compared with this place. A question for anything else gets no answer, and nobody is ended for a
-  link that leads nowhere. A page that says it already shows such a file, or begins to load it, is ended: no honest one does.
-- Nothing under `$HOME/lib/webkit` is read for any page.
-
-**An item of the tab's history belongs to one process** (`WebBackForwardListItem`): to the one that made it, or that the browser has chosen since to show it. The list lies in
-the browser, but what stands in it was written by the pages' processes, each about any item that it could number. That was enough to put a website's words into a local
-page's process: as an address, as a number that makes two pages one document, or as a Blob (second review, 2026-12-26). So where a local page is on either side:
-
-- Only the process that an item belongs to changes it, goes to it by a message, clears its frames or gives them other numbers.
-- Every other one hears the item's number and nothing more: not where it leads, not what stood in the forms there, nor what the page kept with it. When a page asks for
-  the way back, the browser puts the address in itself. The same holds for a local address that the user types while a website is open: the website's process is asked
-  whether its page may be left, and hears no address.
-- The number of an item, and of each frame in it, is given once. With one number for two items the browser would look at the one and hand out the other (third review, 2026-12-27).
-- A process never shows an item that belongs to another. The browser gives it to the process that it chooses, and that one loads the address as a page of its own.
-  When the load comes to nothing the item goes back as it was, whatever was written meanwhile. Between two websites, what its former page wrote after it was given away is in it; beside a local page nothing is written into an item that was given away.
-- The numbers of loads can be guessed, and every process says what became of "its" load. So a process is heard only about a load of its own, in its own main frame, and not
-  about one whose item is closed to it. What it says of any other counts as said without a number (fourth review, 2026-12-28).
-- A page that puts itself in the place of another one (`location.replace`) gets that one's item and nothing that stood in it. Its own state is what it writes first, the frames
-  of the page before are gone with that, and the other addresses of that page stay with the process they belong to.
-- The page's own item is what travels, never a frame's: a frame of a local page may be a website.
-- When a tab goes from a local page to another process, or comes from one, what the old page still wanted of the history is dropped, and no page takes the place of one that
-  it was not told of.
-
-**What a page keeps goes by its origin, and all local pages have one: `file://`.** Upstream opens local storage, databases and caches to them
-(`NeedsStorageAccessFromFileURLsQuirk`), so any page on the disk could read what a page in another directory had kept, and a website's process that names that origin could too.
-Here what a page keeps that is no website's belongs to its process: session and local storage, databases, caches, locks and channels to other pages work, they lie in memory
-(64 MB at most, see below), and they are gone with the process. Nothing of it is written to the disk. A website's frame in a local page is kept likewise. What this costs: two tabs with
-pages of one directory do not see each other's stores, and a local page that wants to remember something for the next day has no place for it.
-
-**What lies in memory has one limit for each page's site.** The engine's quota was made for the disk: it asks how large the files are, finds none for what lies in memory, and grants
-the whole amount again. So a page could fill the network's process, which serves every page. Now 64 MB are the limit for all that is kept in memory below one page's site, its frames'
-stores included: local and session storage, databases and caches, counted by their real size with something added for each entry. It holds for local pages, and for websites when a browser
-keeps nothing (`--private`, or a second browser of the same user). A website that keeps its things on the disk has the disk's quota, and its session storage, which never goes there, has this one.
-Not counted are Blobs, and how many origins there are.
-
-**Whose stores a process may open** is asked by site, and an old policy had made that question empty. The C interface of WebKit begins with an old policy for storage: a website in a
-frame uses what it keeps as a page of its own, and while that policy holds, the network's process asks nobody whose local storage it opens, so every page's process could read every
-website's. Boosty has the modern policy, in which such a frame keeps its things apart for each page around it, and the question is asked whatever the policy says. A
-frame gives the process around it no right to its site: a process has the sites that its tabs have gone to.
-
-So it matters who decides which process goes where. WebKit asks the address that a page has, and for a step in the history the process that showed the entry last, and both are what
-a process has written: a page that called itself another website's, or wrote that one's address into its own entry and went back, had that website's page brought into its own
-process. And one that was sent on by a server on its way (a redirect) had the rights of both sites from then on. Now **a process is for one website**, the first that the browser sends it to:
-
-- Another website gets another process, also where a server sends the load on. That costs the start of a process for each redirect to another site.
-- What a process says of an address that it was not sent to is not believed: the browser shows `about:blank` in that place. Nobody is ended for it, because an honest page does it too: a frame
-  of another site may write into a window that it has opened. Only a page that says it has come from such an address ends its process.
-- Pages that hold each other's window (`window.open`, `opener`) have to stay in one process as long as the engine has no frames in processes of their own. They are the exception, and what it costs has to be said
-  plainly: a process that was taken over and may open a window can bring any website into it, and gets what that one keeps. An address that the user types parts such windows.
-- A window that another page opens hears the address of its opener only when its own process may know it: a website does not learn the path of the local page that opened it.
-
-**Service workers are for websites alone.** They run in a process without a page, and the engine chose that process by a number which the page's process had sent along. A local page's process that ran a website's worker
-would have had both. Now the browser takes only a process that is for that one website, or a new one. A worker's registration below a local page, also by a website in a frame there, is refused with an
-error that the page hears. And whatever a process says of a worker (its script, what it answers, that it is done) counts only for the workers of its own site: before, a page's process could hand in the script of
-another website's worker, which would have been kept.
-
-**What a request carries is asked about before it is read.** A form's body can name a Blob, and the network's process puts the Blob's bytes in its place. It asks now, before that, whether the Blob may go to where the
-request goes; a load that names another one's fails.
-
-**Two things a page's process is told without asking.** WebKit shares one table of visited addresses with every page's process, as hashes of 32 bits, and a process that holds a hash can try
-any path against it. The browser takes no address into it from a process that has a place; that process remembers its own, so links between local pages change their colour while it lives. And upstream
-sends every page's process the directories of the media cache and of the media keys, with a salt that never changes: they lie below the user's home, so each website would know the user's name, and
-that it is the same user as on another site. Here they are empty; a page's process opens no file. **What stays open:** a website's process that is taken over can try the addresses of other WEBSITES in
-that table, and learns which its user has visited. Boosty's tabs have a table each, so a visit in one tab colours no link in another, and a process
-learns of its own tab at most.
-
-Between two websites the history is as upstream has it. The addresses that a page gives itself (`pushState`) are one document and go along together.
-
-The path is made plain before it is asked about and opened ("%2F.." is a separator to the file system and none to the address's parser). Regular files only, 256 MB at
-most (16 MB while a page waits for the answer), read on a thread of its own. Every question has a weight, its address and what comes with it, also one that will be
-refused: while 16 MB are under way to a process nothing more is read for it, and a process with more than 64 MB of waiting questions is ended. The network's process refuses every `file:` address, makes no Blob of a file
-that the browser did not name, and refuses a form's file likewise (`NetworkConnectionToWebProcess::namesOnlyAllowedFiles`). Chosen files the browser keeps in mind for a page's process and tells with each connection between the two: upstream
-says it once, and a process that has no connection yet, or a new network's process after a crash, knows nothing of it.
-
-What the browser clears away under `tmp` and in `/tmp` it reaches through the open directory, name by name, and it follows no link: the network's process of a browser that
-was killed may still be writing there. This takes two seconds at most, for the window waits; the next browser goes on with it.
-
-`usr/ports/webkit/tests/linux/takentest.sh` asks as a taken-over process would. `walktest.sh` has a browser without a window whose user goes back and forth, reloads, restores and
-loses pages, between honest pages and with websites that were taken over; after each step it says what the address line shows and whose files may be read. A second engine
-writes down each message to a website's process that names a local file. `plant.py` takes each wall
-back to show that the question would be seen to succeed. `placetest.sh` asks `LocalPlace` directly, with a table of addresses.
-
-Limits, known and kept:
-
-- A website in a frame of a local page runs in that page's process, so it shares the place: WebKit swaps processes for a tab, not for a frame. One reason
-  more to open a saved page from a directory of its own.
-- A website that opens a window and keeps a hold on it (`window.open` with an opener) shares its process with whatever that window shows next, and so does a frame with the page
-  around it. Whoever takes that process over reads both. Only a process for each site would end that; WebKit has the beginnings of it, switched off.
-- A page can load parts of itself from any website, with the cookies that this website lets go along. That its scripts cannot read the answer is up to the page's own process.
-- A page that lies directly in the user's home has the home as its place.
-- A link from a local page out of its directory does nothing. The user can type the address.
-- A symbolic link beside a local page is followed wherever it leads: whoever made it could have copied the file.
-- A website's process learns that something lies beside it in the tab's history, and how many steps it is away.
-
-Seams for B-6e: a file to send must be a copy under the store, for the network's process can open no other; `File.lastModified` of a chosen file is unknown to the page's process; a
-local file that the engine cannot show must not become a download (the browser copies it itself); one slow file server holds up all local pages (one reading thread).
+Today the network's process reads `file:` for ANY page's process, so a page that was taken over reads `cookies.db` of every site. With the root of section 2 it
+could still name its own files. Rule: the network's process answers `file:` only from a directory HANDED to it for one page: the browser opens the
+local page's directory, offers the handle on the channel (WebKit has the place for it: `SandboxExtension::Handle`, empty on every port but Apple's), and
+the network's process reads below that handle, for the page's process it was given for. No path crosses. Everything else is refused before curl.
 
 ## 3. The JIT for a page that can name nothing
 
@@ -202,20 +56,12 @@ write on the console, outlive the browser); and no JIT in pages (25 times slower
 processes from a warm one and closes the sandbox behind the start; Safari's web process has a JIT entitlement by signature. Both trust the
 child's start-up code for a moment; this way does not.
 
-How the page's process learns of it: descriptor 4 is the reading end of a pipe. The browser asks corvus on a thread of its own, for the window must not
-wait for corvus, over a connection it opens for one question and closes (corvus has few places, and who holds the connection speaks for the browser), and
-writes one byte: it may compile, or not. The page's process waits for the byte before JavaScriptCore starts, five seconds at most; without a yes the
-interpreters run. A page's setting "no JIT for this site" (the address line's menu) = the browser does not ask, and says no.
+A page's setting "no JIT for this site" (the address line's menu) = the browser does not ask: the pool stays empty, the interpreters run.
 
 ## 4. What one tab may take
 
 - WebKit ends the BROWSER when it cannot make a thread, a semaphore or a channel. So limits stand before that and are ours: no more than **24 page processes**
   (tabs in the background beyond it are put to sleep: their process ends, the address and the scroll position stay, a click loads again).
-  The same happens, one tab a second, while less than an eighth is left of the memory that the user's programs or the machine may use.
-- A tab that its user has written into, or that holds a file they chose, is never put to sleep: the engine brings back what stands in the plain fields of a form and nothing else.
-  One that is loading is spared for half a minute and then no longer.
-- Workers whose site has no page that could run them get processes of their own, of which no tab says anything. Four at most, with a quarter of a page's budget each: all of them together
-  are one page. A place stays taken for ten seconds after its process has ended, or a worker that ends its process each time would have new ones without end. Who comes fifth waits.
 - WebKit keeps processes of pages that were left, for the way back (`WebProcessCache`, back/forward cache). Both count, and go first.
 - A page's process has a page budget of its own at birth (accounts, corona's landing). Past it `malloc` answers NULL, the process ends, the tab says so and offers
   to load again. The browser and the network's process are outside of it. Size: section 8 has the measurement.
@@ -233,43 +79,25 @@ C++ over Pouch, for it links the engine's UI half; text and boxes with the engin
   Not taken: a list at the side (about 200 px of a tile that is often half a screen), and one page a tile with Halcyon's stack as the
   tab bar (32 px a page);
 - type and colours from Halcyon's theme document, IBM Plex Sans, no colour of its own; focus and mode as Nora's roles say;
-- the address line shows the site's name in full ink and the rest dimmed, never a scheme that is not there, and international names as Punycode when the engine's
-  rule finds letters in them that can be taken for others. What the user asked for is dimmed as a whole until it is there, and as long as it is not, the page
-  that is still seen gets no key and no click: the line and the keys always mean the same page;
-- a page is left when its user wants to leave it. It is not asked: a load that it puts an end to begins again, a page that keeps on doing so or does not
-  answer loses its process. (An answer to "do you really want to leave?", `beforeunload`, will be the user's, B-6e.) The last tab stays, as an empty one, when its own page closes it;
-- each step back or forward counts from the one before, also when that one's page has not come yet. Back and then Forward is no step at all: the page that is there was never
-  left, and keeps everything that it has;
-- a page without an address (`about:blank`) says who wrote it, by the engine's word;
-- words that are no address go to a search engine only when the user has named one, `search https://example.org/?q=%s` in `~/lib/boosty` (operator vote 242).
-  Until then nothing is sent anywhere, and a sentence says how to name one;
+- the address line shows the site's name in full ink and the rest dimmed, never a scheme that is not there, and international names as Punycode when they mix scripts;
 - `<select>`, context menu, find, dialogs (`alert`, `confirm`, `prompt`, the login question), "send the form again?", certificate refusals: drawn by the browser
   inside its own tile and ABOVE the page's rectangle, so that a page cannot draw one that crosses the line;
 - one persistent store, private windows with ephemeral ones; the second browser of a user says at the top that it keeps nothing.
 
-Keys first (Halcyon's rule): everything has a key, the pointer is the second way. The browser's own keys, which no page sees: Ctrl+L or F6 the address line,
-Ctrl+T a new tab, Ctrl+W closes one, Ctrl+Tab and Ctrl+PageDown the next, with Shift or Ctrl+PageUp the one before, Ctrl+1 to 8 by number and Ctrl+9 the last,
-Ctrl+R or F5 again, Alt+Left and Alt+Right back and forward, Ctrl with plus, minus and 0 the size, and Escape while something loads.
+Keys first (Halcyon's rule): everything has a key, the pointer is the second way.
 
 ## 6. Clipboard, downloads, text
 
 - The pasteboard is the browser's memory and any page's process may read it unasked. It moves to Halcyon's clipboard (corona's arc): a page reads only what the user
   pastes into it, writes only after the user's click or key.
-- Downloads: the network's process writes under its own directory, and the BROWSER moves the finished file to where its user said, or to a cleaned name in
-  `$HOME/downloads`. (Not a file that the browser opened: what a 9P server serves crosses on no channel.)
-- Four files of one tab wait at most, for a server or for an answer. A server may take its time, so nothing but the tab's end takes those places back.
+- Downloads: the network's process writes to a file the BROWSER opened (offer and claim), named by the user or by a cleaned name in `$HOME/downloads`.
 - Uploads: the browser opens the chosen file and hands the page a copy, not the user's file.
 
 ## 7. Proof
 
-1. Deny paths, asked from INSIDE (a refused attempt is the only witness): `/bin/mycelium-probe` stands in the engine's place (`pagepaint --program`), so the
-   engine's own launcher starts it as a page's and as the network's process. It asks for `/`, `/net`, `/srv/corvus`, `/proc/1`, `/home`, `/dev/cons`, `/env`,
-   a program, a child process, a session with a file server of its own, the system's console, and for memory to compile in before the grant; it lists the
-   descriptors it was born with; then it takes the fonts as its root and asks all of it again. The same program from the shell is the control and has to
-   reach everything (`ls-webkit`). A role inside the engine was the first plan: a test's code in every browser, for no more than this shows.
-2. The network's process, by the same program: born with its directories and no name; then it makes itself the root as the engine does and has `/`, `/net`, the
-   certificates and a temporary file, and none of the rest. On a Linux host both processes make themselves such a root in a user namespace (`LinuxStandIns.cpp`), so every
-   page test of the port runs in it.
+1. Deny paths, asked from INSIDE a page's process by a probe role of the same program (a refused attempt is the only witness): `/net`, `/srv/corvus`, `/proc/1`, `$HOME`, `/dev/cons`,
+   a child process, a session with a server of its own, code from the fonts; and the same probe in an ordinary child, which reaches all of them.
+2. The network's process: `$HOME/.ssh` and `/srv` are not there; `file:` for a page it was not told of is refused; the cookies' file through `file:` is refused.
 3. A page that eats memory ends alone. A page that sends a thousand dialogs ends alone. The 25th page puts the oldest to sleep.
 4. TLS from the network in a tile, a wrong certificate refused with words, over the test server and one public site.
 5. The picture against the headless one: the page's rectangle in the tile is `WKPagePaint`'s, pixel for pixel.
@@ -278,11 +106,11 @@ Ctrl+R or F5 again, Alt+Left and Alt+Right back and forward, Ctrl with plus, min
 
 | Step | What | Needs |
 |---|---|---|
-| B-6a | the page's opens measured; fonts from a handed directory; `file:` only where the browser said | device |
+| B-6a | the page's opens measured; fonts from a handed directory; `file:` by handle | device |
 | B-6b | the window over thyla_tap with one tab: paint, pointer, keys, address line | corona's landing |
 | B-6c | roots of the two children, the grant by name, the probe role | kernel + corvus, audit |
 | B-6d | tabs, sleeping ones, budgets, memory pressure | accounts on main |
-| B-6e | dialogs, menus, find, downloads, clipboard, drag and drop | corona's clipboard |
+| B-6e | dialogs, menus, find, downloads, clipboard | corona's clipboard |
 | B-6f | audit over all, manual section | |
 
 Measurement of a page's memory (Linux on ARM, 1280 x 900, the highest use until the picture was written, 2026-12-26). "Own" = memory of the

@@ -157,9 +157,10 @@ impl Grid {
     /// Apply a CellDiff: position-keyed writes (out-of-bounds dropped) then the
     /// cursor. Intra-batch order is irrelevant -- each entry is a full cell at a
     /// position, so a later write to the same cell simply wins (as it would on a
-    /// real screen). The producer guarantees a CellDiff is flushed before every
-    /// ScrollOff / Control / Mode, so the grid is coherent at every record
-    /// boundary.
+    /// real screen). The producer sends one behind the ScrollOffs of a boundary
+    /// and before every Control / Mode, so the grid is the producer's screen at
+    /// each of these; behind a ScrollOff it still has the rows that left
+    /// (`Transcript::rows_here`).
     pub fn apply_celldiff(
         &mut self,
         changed: &[(u16, u16, Cell)],
@@ -185,6 +186,22 @@ impl Grid {
         self.top_continues = top_continues;
     }
 
+    /// The first `n` rows go and the others move up. `on`: the last of them goes
+    /// on in the first that stays.
+    pub fn drop_top(&mut self, n: usize, on: bool) {
+        let n = n.min(self.rows);
+        if n == 0 {
+            return;
+        }
+        let (blank, stay) = (self.blank(), (self.rows - n) * self.cols);
+        self.cells.copy_within(n * self.cols.., 0);
+        self.cells[stay..].fill(blank);
+        self.wrapped.copy_within(n.., 0);
+        self.wrapped[self.rows - n..].fill(false);
+        self.cursor.0 = self.cursor.0.saturating_sub(n as u16);
+        self.top_continues = on;
+    }
+
     /// Resize to new dims (halcyond drives this on a tile relayout; the tile
     /// then repaints with a full CellDiff), so the frame between the resize
     /// and that repaint does not flash. With `reflow` (the normal screen) the
@@ -201,8 +218,15 @@ impl Grid {
     /// dropped off the top (0 without it): they have left the grid, but no
     /// ScrollOff has carried them yet.
     pub fn resize(&mut self, cols: usize, rows: usize, reflow: bool) -> usize {
+        // As the producer: the same size cuts nothing.
+        if (cols, rows) == (self.cols, self.rows) {
+            return 0;
+        }
         if reflow && cols > 0 && rows > 0 {
-            let (cr, cc, cv) = self.cursor();
+            let (cr, _, cv) = self.cursor();
+            // Behind the last column it is due to wrap, and in a line that goes
+            // on it is the next row's first cell then: one row further down.
+            let cc = (self.cursor.1 as usize).min(self.cols);
             let rf = vt::reflow(
                 &self.cells,
                 &self.wrapped,
@@ -218,7 +242,7 @@ impl Grid {
             self.wrapped = rf.wrapped;
             self.cols = cols;
             self.rows = rows;
-            self.cursor = (rf.cursor.1 as u16, rf.cursor.0.min(cols - 1) as u16, cv);
+            self.cursor = (rf.cursor.1 as u16, rf.cursor.0 as u16, cv);
             self.top_continues = rf.scrolled.is_empty() && rf.top_continues;
             return rf.scrolled.len();
         }
@@ -254,6 +278,7 @@ impl Grid {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::String;
 
     fn c(ch: char) -> Cell {
         Cell {
@@ -401,24 +426,72 @@ mod tests {
         // One algorithm, two runners: whatever the producer's vt makes of a
         // resize, the mirror makes of the same screen -- cells, flags and
         // cursor -- so the frame before the repaint IS the repaint.
-        let mut v = vt::Vt::new(40, 6);
-        v.feed(b"Super+H / Super+V split, Super+F zooms; halcyon layout save <name> keeps an arrangement\r\nls\r\n");
-        let mut g = Grid::new(40, 6, v.pal.fg, v.pal.bg);
-        let all: Vec<(u16, u16, Cell)> = v
-            .cells
-            .iter()
-            .enumerate()
-            .map(|(i, c)| ((i / 40) as u16, (i % 40) as u16, *c))
-            .collect();
-        g.apply_celldiff(&all, (v.cy as u16, v.cx as u16, true), v.wrapped(), false);
-        for &(w, h) in &[(17usize, 6usize), (100, 3), (9, 30), (40, 6)] {
-            v.resize(w, h);
-            g.resize(w, h, true);
-            assert_eq!(g.cells(), &v.cells[..], "{w}x{h}");
-            assert_eq!(g.wrapped(), v.wrapped(), "{w}x{h}");
-            assert_eq!(g.cursor().0, v.cy, "{w}x{h}");
-            assert_eq!(g.cursor().1, v.cx.min(w - 1), "{w}x{h}");
+        for end in ["\r\nls\r\n", "\r", "\x1b[A"] {
+            let mut v = vt::Vt::new(40, 6);
+            v.feed(b"Super+H / Super+V split, Super+F zooms; halcyon layout save <name> keeps an arrangement");
+            v.feed(end.as_bytes());
+            let mut g = Grid::new(40, 6, v.pal.fg, v.pal.bg);
+            let all: Vec<(u16, u16, Cell)> = v
+                .cells
+                .iter()
+                .enumerate()
+                .map(|(i, c)| ((i / 40) as u16, (i % 40) as u16, *c))
+                .collect();
+            g.apply_celldiff(&all, (v.cy as u16, v.cx as u16, true), v.wrapped(), false);
+            for &(w, h) in &[(17usize, 6usize), (100, 3), (9, 30), (40, 6)] {
+                v.resize(w, h);
+                g.resize(w, h, true);
+                assert_eq!(g.cells(), &v.cells[..], "{w}x{h}");
+                assert_eq!(g.wrapped(), v.wrapped(), "{w}x{h}");
+                assert_eq!(g.cursor().0, v.cy, "{w}x{h}");
+                assert_eq!(g.cursor().1, v.cx.min(w - 1), "{w}x{h}");
+            }
         }
+    }
+
+    /// The same for screens that a program left in any state: the cursor in the
+    /// middle of a line, before its end, or due to wrap.
+    #[test]
+    fn the_mirror_slides_as_many_rows_as_the_producer() {
+        let mut rng = 1u32;
+        let mut next = |k: u32| {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            (rng >> 7) % k
+        };
+        let (mut slid, mut due) = (0, 0);
+        for n in 0..4000 {
+            let (mut w, mut h) = (2 + next(9) as usize, 1 + next(5) as usize);
+            let mut v = vt::Vt::new(w, h);
+            for _ in 0..1 + next(6) {
+                let said = match next(6) {
+                    0 | 1 => "abcdefgh".repeat(1 + next(4) as usize),
+                    2 => String::from("\r\n"),
+                    3 => String::from("\r"),
+                    4 => alloc::format!("\x1b[{}A", 1 + next(4)),
+                    _ => alloc::format!("x\u{6f22}{}", "y".repeat(next(9) as usize)),
+                };
+                v.feed(said.as_bytes());
+            }
+            let mut g = Grid::new(w, h, v.pal.fg, v.pal.bg);
+            let all: Vec<(u16, u16, Cell)> = v.cells.iter().enumerate().map(|(i, c)| ((i / w) as u16, (i % w) as u16, *c)).collect();
+            g.apply_celldiff(&all, (v.cy as u16, v.cx as u16, true), v.wrapped(), v.top_continues());
+            // Twice, as when the hand drags on before the repaint comes.
+            for _ in 0..2 {
+                let (nw, nh) = (1 + next(12) as usize, 1 + next(5) as usize);
+                let want = vt::reflow(&v.cells, v.wrapped(), w, h, (v.cx, v.cy), v.top_continues(), nw, nh, g.blank()).scrolled.len();
+                let want = if (nw, nh) == (w, h) { 0 } else { want };
+                due += i32::from(v.cx == w && v.wrapped()[v.cy]);
+                slid += i32::from(want > 0);
+                v.resize(nw, nh);
+                assert_eq!(g.resize(nw, nh, true), want, "{n}: {w}x{h} to {nw}x{nh}");
+                assert_eq!((g.cells(), g.wrapped()), (&v.cells[..], v.wrapped()), "{n}: {w}x{h} to {nw}x{nh}");
+                assert_eq!(g.cursor(), (v.cy, v.cx.min(nw - 1), true), "{n}: {w}x{h} to {nw}x{nh}");
+                (w, h) = (nw, nh);
+            }
+        }
+        assert!(slid > 1000 && due > 20, "premise: {slid} slid, {due} were due to wrap in a line");
     }
 
     #[test]

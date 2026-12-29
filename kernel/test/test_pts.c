@@ -43,6 +43,7 @@
 // handle table + the service flag).
 
 #include "test.h"
+#include "test_ear.h"
 
 #include <thylacine/devsrv.h>
 #include <thylacine/dev.h>
@@ -72,6 +73,8 @@ static void pts_test_interaction_boundaries(void);
 static void pts_test_interaction_lifecycle(void);
 static void pts_test_interaction_ownership(void);
 static void pts_test_interaction_capacity(void);
+static long pti_test_read(struct Proc *p, struct Spoor *sp, void *out, long n);
+static short pti_test_poll(struct Proc *p, struct Spoor *sp, struct poll_waiter *pw);
 
 
 static struct SrvConn *pts_make_conn(struct Proc *owner) {
@@ -289,11 +292,27 @@ void test_pts_full_registry_torn_conn_gc(void) {
     TEST_EXPECT_EQ(pts_mint(srv, cn, 2000), -T_E_AGAIN,
         "a full registry with every conn live rejects");
 
+    // Somebody watches who has the terminal that is about to go.
+    proc_test_link(srv);
+    proc_seal(srv, PROC_FLAG_NOTRACE | PROC_FLAG_NODUMP);
+    struct pts_interaction_call c = { .pts_id = (u64)ids[0], .observer_stripes = proc_stripes(kproc()) };
+    const s64 bid = proc_pts_interaction(srv, PTY_INTERACTION_BIND, &c);
+    s64 error;
+    struct Spoor *watch = bid > 0 ? pts_interaction_watch(kproc(), (u64)bid, &error) : NULL;
+    TEST_ASSERT(watch != NULL, "the terminal is watched");
+    struct t_pty_interaction_state state;
+    TEST_EXPECT_EQ(pti_test_read(kproc(), watch, &state, sizeof(state)), (long)sizeof(state), "its first state is read");
+    struct test_ear ear;
+    const short before = pti_test_poll(kproc(), watch, test_ear_new(&ear));
+
     // The dead-server signature: the conn tears down (#841 server-endpoint
     // teardown). The next mint reclaims exactly the torn entry.
     srvconn_teardown(cn_dying);
     s64 id_new = pts_mint(srv, cn, 2000);
+    const bool told = test_ear_off(&ear);
     TEST_ASSERT(id_new > 0, "the torn-conn entry is reclaimed for the mint");
+    TEST_EXPECT_EQ(pti_test_poll(kproc(), watch, NULL), POLLHUP, "whose watch has ended");
+    spoor_clunk(watch);
     TEST_EXPECT_EQ(pts_resolve_conn_qid(cn_dying, 1000, NULL), -T_E_NOENT,
         "the reclaimed entry's old binding is gone");
     TEST_EXPECT_EQ(pts_free(srv, (u64)ids[0]), -T_E_INVAL,
@@ -304,7 +323,9 @@ void test_pts_full_registry_torn_conn_gc(void) {
     TEST_EXPECT_EQ(pts_free(srv, (u64)id_new), 0, "cleanup free (reclaimed)");
     srvconn_unref(cn_dying);
     pts_drop_conn(cn);
-    pts_drop_proc(srv);
+    pts_drop_linked(srv);
+    TEST_EXPECT_EQ(before, 0, "nothing new before the mint");
+    TEST_ASSERT(told, "the mint that took the terminal told its watcher");
 }
 
 // ---------------------------------------------------------------------------
@@ -1044,7 +1065,8 @@ struct pti_lifecycle_fixture {
     struct Proc *observer;
     struct Spoor *watch;
     s64 binding_id, after_exec;
-    bool do_exec;
+    bool do_exec, by_thread;
+    volatile bool listened;   // the watcher's hook is on
 };
 
 static void pti_lifecycle_child(void *arg) {
@@ -1059,8 +1081,10 @@ static void pti_lifecycle_child(void *arg) {
     s64 error;
     // Kernel fixture opens the observer role on its behalf; no native API can
     // name another Proc this way. The read below runs as the actual observer.
-    f->watch = pts_interaction_watch(f->observer, c.binding_id, &error);
+    __atomic_store_n(&f->watch, pts_interaction_watch(f->observer, c.binding_id, &error), __ATOMIC_RELEASE);
     if (!f->watch) exits("HI1 watch failed");
+    TEST_YIELD_UNTIL_PROC(__atomic_load_n(&f->listened, __ATOMIC_ACQUIRE));
+    if (f->by_thread) thread_exit_self();
     if (f->do_exec) {
         struct AddrSpace *next = addrspace_alloc(1024);
         if (!next) exits("HI1 image allocation failed");
@@ -1081,16 +1105,30 @@ static void pts_test_interaction_lifecycle(void) {
     TEST_ASSERT(cn, "HI1 lifecycle connection");
     s64 id = pts_mint(host, cn, 920);
     TEST_ASSERT(id > 0, "HI1 lifecycle terminal");
-    for (unsigned mode = 0; mode < 2; ++mode) {
+    bool all_told = true;
+    for (unsigned mode = 0; mode < 3; ++mode) {   // exits, an exec, the last thread's own exit
         struct pti_lifecycle_fixture f = { .pts_id = (u64)id, .observer = observer,
-            .do_exec = mode != 0, .after_exec = 123 };
+            .do_exec = mode == 1, .by_thread = mode == 2, .after_exec = 123 };
         int child = rfork(RFPROC, pti_lifecycle_child, &f);
         TEST_ASSERT(child > 0, "HI1 lifecycle rfork");
+        struct test_ear ear;
+        struct t_pty_interaction_state first;
+        long got = 0;
+        TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&f.watch, __ATOMIC_ACQUIRE) != NULL);
+        const bool listens = f.watch != NULL;
+        if (listens) {
+            got = pti_test_read(observer, f.watch, &first, sizeof(first));
+            (void)pti_test_poll(observer, f.watch, test_ear_new(&ear));
+        }
+        __atomic_store_n(&f.listened, true, __ATOMIC_RELEASE);
+        if (listens) TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&ear.pw.ready, __ATOMIC_ACQUIRE));
+        all_told = listens && test_ear_off(&ear) && all_told;
         int status = -1;
         TEST_EXPECT_EQ(wait_pid_for(child, 0, &status), child, "HI1 lifecycle reap");
         TEST_EXPECT_EQ(status, 0, "HI1 lifecycle child completed");
         TEST_ASSERT(f.watch, "HI1 lifecycle watch retained");
-        if (mode) TEST_EXPECT_EQ(f.after_exec, -T_E_NOENT, "HI1 exec retires before child exits");
+        TEST_EXPECT_EQ(got, (long)sizeof(first), "HI1 lifecycle first state read");
+        if (f.do_exec) TEST_EXPECT_EQ(f.after_exec, -T_E_NOENT, "HI1 exec retires before child exits");
         struct t_pty_interaction_state state;
         TEST_EXPECT_EQ(pti_test_poll(observer, f.watch, NULL), POLLHUP, "HI1 actual lifecycle HUP");
         TEST_EXPECT_EQ(pti_test_read(observer, f.watch, &state, sizeof(state)), 0, "HI1 actual lifecycle EOF");
@@ -1103,6 +1141,7 @@ static void pts_test_interaction_lifecycle(void) {
     }
     TEST_EXPECT_EQ(pts_free(host, (u64)id), 0, "HI1 lifecycle terminal cleanup");
     pts_drop_conn(cn); pts_drop_linked(host);
+    TEST_ASSERT(all_told, "HI1 lifecycle watcher told");
 }
 
 // Native front over real dev9p/SrvConn objects. Only the qid assignment is a
@@ -1334,8 +1373,8 @@ static void pts_test_interaction_retirement_race(void) {
         // Rebinding races the writer's post-unlock wake. Busy is allowed only
         // until retirement has actually committed; there is no sleep in a lock.
         s64 replacement = -T_E_BUSY;
-        u64 deadline = timer_now_ns() + TEST_YIELD_BUDGET_NS;
-        while (replacement == -T_E_BUSY && timer_now_ns() < deadline) {
+        struct test_limit deadline = test_limit(TEST_YIELD_BUDGET_NS);
+        while (replacement == -T_E_BUSY && test_limit_left(&deadline)) {
             replacement = proc_pts_interaction(host, PTY_INTERACTION_BIND, &c);
             if (replacement == -T_E_BUSY) sched();
         }

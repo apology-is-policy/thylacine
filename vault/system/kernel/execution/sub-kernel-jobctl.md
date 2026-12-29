@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/PTY-DESIGN.md section 4"]
 created: 2026-08-03
-updated: 2026-12-26
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -487,7 +487,9 @@ continue in the background stops it again, one in front lets the read go on, and
 parked. The group of 21 in the wait word is `proc.wait_pid_for_report_not_reap`'s.
 
 `proc.job_stop_owner_algebra` is the composition — the two flags and the four
-combinations of stop and resume. `proc.job_stop_park_report_cont_live` and
+combinations of stop and resume. `proc.job_steps_tell_the_waiters` holds the
+wakes: a stop and a continue each tell the parent's `child_waiters`, a continue
+the member's own too. `proc.job_stop_park_report_cont_live` and
 `proc.wait_pid_for_report_not_reap` / `proc.wait_pid_syscall_untraced_flag`
 cover the latches; the report test's last leg gives a dying child both latches
 and it reports neither, where the same child alive reports its continue. `proc.job_stop_preserves_torpor_wait` is the

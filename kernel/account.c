@@ -263,6 +263,10 @@ static u64 class_limit_bytes(unsigned cls) {
     return (u64)capacity_pool_pages() << PAGE_SHIFT;
 }
 
+// Pages on the ledger that the pool did not pay for.
+VISIBLE_IF_KERNEL_TESTS
+u64 account_unpooled(void) { return __atomic_load_n(&g_account_unpooled, __ATOMIC_RELAXED); }
+
 // The caller holds the tree lock.
 static u64 own_limit(const struct MemoryAccount *a, unsigned cls) {
     return a->limit[cls] == ACCOUNT_LIMIT_NONE ? class_limit_bytes(cls) : a->limit[cls];
@@ -427,6 +431,11 @@ static u64 look(struct MemoryAccount *a, struct tightest *t) {
         reads |= read_at(up, cls);
         heard += changes(&up->pressure[cls]);       // after the judgement, which can raise it
         u64 limit = own_limit(up, cls), pages = account_used(up, cls) + up->reserved[cls];
+        // With no limit it is the pool that bounds, and a driver's DMA is on the ledger and not in the pool.
+        if (cls == CLASS_ALLOC && reaches_pool(up, cls)) {
+            const u64 unpooled = account_unpooled();
+            pages = pages > unpooled ? pages - unpooled : 0u;
+        }
         u64 used = pages << PAGE_SHIFT, room = limit > used ? limit - used : 0u;
         u32 level = up->pressure[cls].level;
         t->each[cls] = room;
@@ -651,6 +660,7 @@ bool account_admit_unlimited(struct MemoryAccount *a, unsigned cls, u64 pages) {
     }
     __atomic_store_n(n, *n + 1u, __ATOMIC_RELEASE); // the charge before the count
     spin_preempt_dec();
+    // Where no limit is no level can change: what this delivers another has told.
     if (unlimited) pressure_deliver();
     return unlimited;
 }
@@ -672,6 +682,14 @@ bool account_admit(struct MemoryAccount *a, unsigned cls, u64 pages) {
 
 bool account_admit_quiet(struct MemoryAccount *a, unsigned cls, u64 pages) {
     return admit(a, cls, pages, true);
+}
+
+bool account_has_room(struct MemoryAccount *a, unsigned cls, u64 pages) {
+    if (!account_limited(a, cls)) return true;
+    irq_state_t s = account_tree_lock();
+    const bool room = chain_fits(a, cls, pages);
+    account_tree_unlock(s);
+    return room;
 }
 
 // After what is set aside on `a` and above it has changed. The caller holds the tree lock.
@@ -701,7 +719,8 @@ bool account_reserve(struct MemoryAccount *a, unsigned cls, u64 pages, bool exem
     // The pool last and with no lock held: a charge that finds it full reclaims first, which a
     // request past somebody's limit should not set off. More than the whole pool is nobody's.
     if (!room || cls != CLASS_ALLOC) return room;
-    if (pages <= capacity_pool_pages() && capacity_charge((u32)pages, exempt)) return true;
+    if (pages <= capacity_pool_pages() &&
+        (exempt ? capacity_charge((u32)pages, true) : capacity_charge_in_turns((u32)pages))) return true;
     s = account_tree_lock();
     unreserve(a, cls, pages);
     judge_chain(a, cls);
@@ -733,6 +752,9 @@ u64 account_reserved_for_test(const struct MemoryAccount *a, unsigned cls) {
     account_tree_unlock(s);
     return pages;
 }
+void account_unpool_for_test(s64 pages) {
+    __atomic_fetch_add(&g_account_unpooled, (u64)pages, __ATOMIC_RELAXED);
+}
 void account_unpaired_rewind_for_test(u64 count) {
     __atomic_store_n(&g_account_unpaired, count, __ATOMIC_RELAXED);
 }
@@ -742,12 +764,12 @@ void account_unpaired_rewind_for_test(u64 count) {
 // unpooled the larger of the two for this one reading.
 u64 account_pool_share(void) {
     u64 alloc = account_used(&g_account_root, CLASS_ALLOC);
-    u64 unpooled = __atomic_load_n(&g_account_unpooled, __ATOMIC_RELAXED);
+    u64 unpooled = account_unpooled();
     irq_state_t s = account_tree_lock();
     u64 reserved = g_account_root.reserved[CLASS_ALLOC];
     account_tree_unlock(s);
     return (alloc > unpooled ? alloc - unpooled : 0u) + reserved +
-           account_used(&g_account_root, CLASS_META);
+           account_used(&g_account_root, CLASS_META) + capacity_pool_aside();
 }
 
 // The block's record, once its pages are on the account.
@@ -772,6 +794,11 @@ void account_sponsor_reserved(struct page *head, struct MemoryAccount *a) {
     account_tree_unlock(s);
     head->flags |= PG_USER;
     sponsor_mark(head, a, pages);
+}
+
+void account_block_pooled_locked(struct page *head) {
+    __atomic_fetch_sub(&g_account_unpooled, 1ull << head->order, __ATOMIC_RELAXED);
+    head->flags |= PG_USER;
 }
 
 // The caller's order is only compared. The block's own is what was charged, and the pool

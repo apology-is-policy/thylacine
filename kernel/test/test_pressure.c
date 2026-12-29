@@ -94,6 +94,7 @@ void test_pressure_thresholds_are_where_the_level_changes(void) {
                    "the largest limit there is does not wrap");
     TEST_EXPECT_EQ(pressure_level(~0ull >> PAGE_SHIFT, ~0ull >> PAGE_SHIFT, ACCOUNT_NORMAL),
                    (u32)ACCOUNT_CRITICAL, "nor when it is full");
+    pressure_deliver();     // what a judgement told is owed to the teller, also of a record of ours
 }
 
 void test_pressure_a_level_is_left_later_than_it_is_entered(void) {
@@ -314,7 +315,7 @@ static void poll_for_ever(void *arg) {
     __atomic_store_n(&g_presult, r, __ATOMIC_RELEASE);
 }
 
-#define POLL_MS 1000      // far more than any of these polls takes
+#define POLL_MS TEST_FAR_MS   // far more than any of these polls takes
 
 void test_pressure_poll_says_what_is_unread(void) {
     struct Proc *p = proc_alloc();
@@ -333,7 +334,7 @@ void test_pressure_poll_says_what_is_unread(void) {
     TEST_EXPECT_EQ(sys_poll_for_proc(p, q, 1, 0), 0L, "once read, there is not");
     account_charge(a, CLASS_ALLOC, TO_WARNING);
     s64 up = sys_poll_for_proc(p, q, 1, POLL_MS);
-    bool waited = timer_now_ns() - at >= PRESSURE_WALK_GAP_NS;
+    const u64 took = timer_now_ns() - at;
     s64 still = sys_poll_for_proc(p, q, 1, 0);
     q[0].events = POLLOUT;
     s64 unasked = sys_poll_for_proc(p, q, 1, 0);
@@ -341,9 +342,10 @@ void test_pressure_poll_says_what_is_unread(void) {
     account_seen(&a->control, gen(a));
     s64 read = sys_poll_for_proc(p, q, 1, 0);
     account_refund(a, CLASS_ALLOC, TO_WARNING);
-    s64 down = sys_poll_for_proc(p, q, 1, POLL_MS);
+    s64 down = took < TEST_YIELD_BUDGET_NS ? sys_poll_for_proc(p, q, 1, POLL_MS) : 0;
     TEST_EXPECT_EQ(up, 1L, "a level that rose is ready");
-    TEST_ASSERT(waited, "once the last read is old enough");
+    TEST_ASSERT(took >= PRESSURE_WALK_GAP_NS, "once the last read is old enough");
+    TEST_ASSERT(took < TEST_YIELD_BUDGET_NS, "and not when the poll ends");
     TEST_EXPECT_EQ(still, 1L, "and stays so until it is read");
     TEST_EXPECT_EQ(unasked, 0L, "whoever did not ask is not told");
     TEST_EXPECT_EQ(read, 0L, "then it is not");
@@ -354,9 +356,8 @@ void test_pressure_poll_says_what_is_unread(void) {
 }
 
 // A program that is refused without end does not keep the one that watches it from sleeping: each
-// turn of poll and read takes as long as the teller rests. Nor does it sleep past that. Without the
-// time that the poll names, every turn would last until the poll's own end; a host that stands still
-// for a while makes one turn long, and not all of them.
+// turn of poll and read takes as long as the teller rests. Nor does it sleep past that: without the
+// time that the poll names, a turn would last until the poll's own end.
 #define REST_TURNS 5u
 void test_pressure_a_watcher_rests_between_two_reads(void) {
     struct Proc *p = proc_alloc();
@@ -366,20 +367,21 @@ void test_pressure_a_watcher_rests_between_two_reads(void) {
     hidx_t h = handle_alloc_cloexec(p, KOBJ_ACCOUNT, RIGHT_READ | RIGHT_WRITE, a, true);
     TEST_ASSERT(h >= 0, "its handle");
     struct pollfd q[1] = { { .fd = h, .events = POLLIN } };
-    u32 heard = 0, short_turns = 0;
+    u32 heard = 0;
+    bool slept_past = false;
     u64 t0 = timer_now_ns(), at = t0;
     account_seen(&a->control, gen(a));
-    for (u32 i = 0; i < REST_TURNS; i++) {
+    for (u32 i = 0; i < REST_TURNS && !slept_past; i++) {
         account_refused(a);
         if (sys_poll_for_proc(p, q, 1, POLL_MS) == 1) heard++;
         account_seen(&a->control, gen(a));
         u64 now = timer_now_ns();
-        if (now - at < POLL_MS * 1000000ull / 2u) short_turns++;
+        slept_past = now - at >= TEST_YIELD_BUDGET_NS;
         at = now;
     }
+    TEST_ASSERT(!slept_past, "it does not sleep until its poll ends");
     TEST_EXPECT_EQ(heard, REST_TURNS, "it hears of each refusal");
     TEST_ASSERT(at - t0 >= REST_TURNS * PRESSURE_WALK_GAP_NS, "and sleeps between any two");
-    TEST_ASSERT(short_turns != 0u, "and not until its poll ends");
     account_unref(a);
     p->state = PROC_STATE_ZOMBIE;
     proc_free(p);
@@ -556,9 +558,21 @@ void test_pressure_a_program_watches_its_own_account(void) {
 
 // What ends a poll that has no end. Each is done once the poller is asleep and the teller too: what
 // this did before is told by then, and wakes nobody in the cause's place. Undone after.
-enum { BY_CHARGE, BY_REFUND, BY_RESERVE, BY_REFUSAL, BY_POOL_REFUSAL, BY_LIMIT, BY_FIRST_LIMIT, BY_POOL, BY_POOL_BACK, CAUSES };
+enum { BY_CHARGE, BY_REFUND, BY_RESERVE, BY_REFUSAL, BY_POOL_REFUSAL, BY_LIMIT, BY_FIRST_LIMIT, BY_POOL, BY_POOL_BACK,
+       BY_UNPAIRED, CAUSES };
 static bool cause(struct MemoryAccount *a, u32 which, u32 pool_room, bool undo) {
+    static u64 above;
     switch (which) {
+    case BY_UNPAIRED:                   // the account above has nothing left to give back
+        if (undo) {
+            account_charge(a->parent, CLASS_ALLOC, above - 1u);
+            account_charge(a, CLASS_ALLOC, 1);
+        } else {
+            above = account_used(a->parent, CLASS_ALLOC);
+            account_refund(a->parent, CLASS_ALLOC, above);
+            account_refund(a, CLASS_ALLOC, 1);
+        }
+        return true;
     case BY_CHARGE:
         if (undo) account_refund(a, CLASS_ALLOC, 1);
         else      account_charge(a, CLASS_ALLOC, 1);
@@ -593,8 +607,11 @@ static bool cause(struct MemoryAccount *a, u32 which, u32 pool_room, bool undo) 
 void test_pressure_a_change_ends_a_poll_that_has_no_end(void) {
     const char *error = NULL;
     struct Proc *p = proc_alloc();
-    struct MemoryAccount *a = account_child(account_root());
+    struct MemoryAccount *up = account_child(account_root());
+    struct MemoryAccount *a = up ? account_child(up) : NULL;
+    account_unref(up);                  // `a` keeps it
     TEST_ASSERT(p != NULL && a != NULL, "a Proc and an account");
+    const u64 unpaired = account_unpaired();
     account_ref(a);
     g_pp = p;
     g_ph = handle_alloc_cloexec(p, KOBJ_ACCOUNT, RIGHT_READ | RIGHT_WRITE, a, true);
@@ -602,11 +619,12 @@ void test_pressure_a_change_ends_a_poll_that_has_no_end(void) {
     for (u32 which = 0; which < CAUSES && !error; which++) {
         unsigned cls = which == BY_RESERVE ? CLASS_DEVICE : CLASS_ALLOC;
         bool open = which == BY_FIRST_LIMIT || which == BY_POOL || which == BY_POOL_BACK;
-        u64 held = open ? 0u : which == BY_REFUND ? FROM_WARNING + 1u : TO_WARNING - 1u;
+        const bool falls = which == BY_REFUND || which == BY_UNPAIRED;
+        u64 held = open ? 0u : falls ? FROM_WARNING + 1u : TO_WARNING - 1u;
         // All but a little, which the poller's own thread may need.
         u32 room = capacity_pool_pages() - capacity_pool_charged() - 256u;
         TEST_ASSERT(limit(a, cls, open ? ACCOUNT_LIMIT_NONE : LIM), "the limit, or none");
-        if (which == BY_REFUND) {       // up to WARNING, and back to where one page less leaves it
+        if (falls) {                    // up to WARNING, and back to where one page less leaves it
             account_charge(a, cls, 1);
             account_charge(a, cls, held);
             (void)ask(a);
@@ -636,6 +654,7 @@ void test_pressure_a_change_ends_a_poll_that_has_no_end(void) {
                 "a lower limit ends it",
                 "a limit that comes ends it",
                 "a full pool ends it", "and a pool with room again ends it",
+                "a refund that stops halfway ends it",
             };
             error = missed[which];
         }
@@ -646,10 +665,13 @@ void test_pressure_a_change_ends_a_poll_that_has_no_end(void) {
             TEST_ASSERT(false, error);      // the sweep's, with the fixture it may still read
         }
     }
+    const u64 past_zero = account_unpaired() - unpaired;
+    account_unpaired_rewind_for_test(unpaired);
     account_unref(a);
     p->state = PROC_STATE_ZOMBIE;
     proc_free(p);
     TEST_ASSERT(error == NULL, error);
+    TEST_EXPECT_EQ(past_zero, 1ull, "one refund went past zero, on purpose");
 }
 
 // Something that never settles costs those who watch a bounded number of looks.

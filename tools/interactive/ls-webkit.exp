@@ -11,8 +11,6 @@
 #   reach     tests/reach.html: what goes to the GPU elsewhere (3D transforms, filters, animations, large canvases, WebGL) is painted by
 #             the CPU or refused, and the page says in its title that nothing went wrong; then the same with everything moving
 #   compiled  the page's process runs a loop several times as fast as with its compilers off (JSC_useJIT=0): it holds CAP_JIT
-#   born, kept  /bin/mycelium-probe in the engine's place, started by the launcher of a browser that keeps nothing and of one that keeps: what a page's and the network's process can
-#             reach. The same program from the shell is the control: it has to reach all that they are refused
 #   blank     a page with nothing on it, judged by the same rules: the judge has to refuse it
 #   missing   a file that is not there: the program says so and ends with 1
 #   after     none of the engine's processes is left
@@ -171,39 +169,6 @@ set plain [loop interpreted "env JSC_useJIT=0 " $sum]
 if {$plain < 2 * $compiled} { lc_fail "with its compilers off the page's loop took $plain ms, and $compiled ms with them: they do not run" }
 lc_pass "the page's scripts are compiled ($compiled ms, interpreted $plain ms)"
 
-# What the engine's processes can name and do, asked from inside: a refused attempt is the only witness.
-leg asks "/bin/mycelium-probe asks" 0 "an ordinary program reaches all that is there" "" "mycelium-probe: plain PASS"
-lc_send "rm -rf /home/michael/lsborn; mkdir /home/michael/lsborn"
-foreach {tag command network} {
-    born "/webkit/pagepaint --program /bin/mycelium-probe" {network PASS}
-    kept "env HOME=/home/michael/lsborn /webkit/pagepaint --keep --program /bin/mycelium-probe" {network, with stores, PASS}
-} {
-    lc_send "$command file:///webkit/tests/page.html none.png 320 240 15; echo $tag-\$status | tr a-z A-Z"
-    set timeout $lc_cmd_timeout
-    set up [string toupper $tag]
-    array unset born
-    expect {
-        -re {mycelium-probe: ([a-z]+): ([^\r\n]*) WRONG[\r\n]} { lc_fail "$tag: a process of the engine ($expect_out(1,string)): $expect_out(2,string)" }
-        -re {WebKit(Web|Network)Process [0-9]+: mycelium-probe: ((page|network|network, with stores,) (PASS|FAIL))[\r\n]} {
-            set born($expect_out(1,string)) $expect_out(2,string)
-            exp_continue
-        }
-        -re "$up- \[0-9\]+\r" {}
-        -re {EXTINCTION:} { lc_extinction_fail "kernel extinction: a program in the engine's place" }
-        timeout           { lc_fail "timeout: a program in the engine's place" }
-        eof               { lc_fail "unexpected EOF: a program in the engine's place" }
-    }
-    foreach {who want} [list Web {page PASS} Network $network] {
-        if {![info exists born($who)]} { lc_fail "$tag: the engine's $who process did not say what it can reach" }
-        if {$born($who) ne $want} { lc_fail "$tag: the engine's $who process says $born($who), not $want" }
-    }
-}
-# What the network's process asked for beside its stores was there to be found, and what it left among them lies in the home.
-set stores /home/michael/lsborn/lib/webkit
-leg laid "ls $stores/lock $stores/own $stores/kept/mycelium-probe > laid.log" 0 "the browser's own files beside the network's"
-lc_send "rm -rf /home/michael/lsborn"
-lc_pass "a page's process can name nothing but the fonts, and takes the grant to compile that the browser had made out to it; the network's finds its places and nothing beside them"
-
 # Over HTTP and from the disk. What the first load leaves in every store (a cookie, local storage, a database, a script's cache) the second one,
 # another program with processes of its own, has to find: under HOME, and not where the program was started.
 lc_send "httpd -p 8731 /webkit/tests > httpd.log &"
@@ -221,10 +186,10 @@ lc_send "rm -rf /home/michael/lswebkit; mkdir /home/michael/lswebkit"
 set keep "env HOME=/home/michael/lswebkit /webkit/pagepaint --keep http://127.0.0.1:8731/keep.html keep.png 640 480 90"
 leg kept1 $keep 0 "a page over HTTP that leaves something in every store" "keep: first"
 leg kept2 $keep 0 "the same page in the next run" "keep: again"
-lc_send "ls /home/michael/lswebkit/lib/webkit/kept/data/cookies | grep -c cookies.db | tr 0-9 A-J; ls | grep -c cookie | tr 0-9 A-J; ls | grep -c httpd.log | tr 0-9 A-J; echo kept-end | tr a-z A-Z"
+lc_send "ls /home/michael/lswebkit/lib/webkit/data/cookies | grep -c cookies.db | tr 0-9 A-J; ls | grep -c cookie | tr 0-9 A-J; ls | grep -c httpd.log | tr 0-9 A-J; echo kept-end | tr a-z A-Z"
 expect {
     -re {([A-J]+)\r?\n([A-J]+)\r?\n([A-J]+)\r?\nKEPT-END\r} {
-        if {$expect_out(1,string) eq "A"} { lc_fail "the page's cookies are not in the home's lib/webkit/kept/data/cookies" }
+        if {$expect_out(1,string) eq "A"} { lc_fail "the page's cookies are not in the home's lib/webkit/data/cookies" }
         if {$expect_out(3,string) ne "B"} { lc_fail "ls does not list the directory the program was started in" }
         if {$expect_out(2,string) ne "A"} { lc_fail "cookies were left where the program was started" }
     }

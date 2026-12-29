@@ -708,6 +708,9 @@ case "$accel" in
     kvm) cpu="${THYLACINE_CPU:-host}"; gicv="${THYLACINE_GIC:-host}" ;;
     *)   cpu="${THYLACINE_CPU:-max}";  gicv="${THYLACINE_GIC:-3}" ;;
 esac
+# THYLACINE_EL2=1 (tcg) enters the kernel at EL2, as the firmware of a board does.
+el2_opt=""
+[[ "${THYLACINE_EL2:-}" != 1 ]] || el2_opt=",virtualization=on"
 # Explicit controller-absence fixture: preserve QEMU's default unless requested.
 # With GICv3 and ITS off, drivers must fall back to function-bound shared INTx.
 its_machine_opt=""
@@ -758,6 +761,11 @@ fi
 # this OFF would be dead on arrival. Same convention as THYLACINE_NO_NET.
 if [[ "${THYLACINE_NOSTORM:-0}" == "1" ]]; then
     append_tokens+=("thylacine.nostorm")
+fi
+# How many seconds a change waits at most before the pool is saved (docs/POWER-DESIGN.md 10);
+# 0 is never by the clock. Emitted only when set, so the guest has its own 5 else.
+if [[ -n "${THYLACINE_COMMIT_INTERVAL:-}" ]]; then
+    append_tokens+=("thylacine.commit-interval=${THYLACINE_COMMIT_INTERVAL}")
 fi
 # N-2a-2 (docs/NOCTURNE.md section 6.5): run the SDL audio backend witness
 # (/sdl-audio-probe) INSTEAD of the N-1 nocturne-probe, so the wav capture is a
@@ -827,6 +835,12 @@ fi
 # by default.
 if [[ "${THYLACINE_TEST_LATCH_RESTORE:-0}" == "1" ]]; then
     append_tokens+=("thylacine.test-latch-restore")
+fi
+# Test lever (ls-gfx-card-lost and two more): a test-mode Lictor with no card's
+# notice makes itself one and ends it THYLACINE_TEST_CARD_LOSS_AFTER seconds (1 to 300) behind
+# its start, as if both disks were gone. Gated off by default.
+if [[ "${THYLACINE_TEST_CARD_LOSS_AFTER:-0}" != "0" ]]; then
+    append_tokens+=("thylacine.test-card-loss-after=${THYLACINE_TEST_CARD_LOSS_AFTER}")
 fi
 # Test lever (ls-gpu-stall): a test-mode Lictor stalls its engine for as long as
 # `warp-prove stall MS` asks. Gated off by default.
@@ -1092,7 +1106,7 @@ fi
 exec "$QEMU" \
     -global virtio-mmio.force-legacy=false \
     ${accel_flags[@]+"${accel_flags[@]}"} \
-    -machine "virt,gic-version=$gicv$machine_accel$its_machine_opt" \
+    -machine "virt,gic-version=$gicv$machine_accel$its_machine_opt$el2_opt" \
     -cpu "$cpu" \
     -smp "$cpus" \
     -m "$mem_mib" \

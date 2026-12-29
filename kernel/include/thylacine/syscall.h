@@ -68,7 +68,8 @@ enum {
     // handle (x0), vaddr (x1), prot (x2). The Burrow + VMA carry the
     // KObj_MMIO ref so the mapping lifetime is bound to the proc's
     // address space (proc exit → VMA tear-down → burrow_release_mapping
-    // → final unref of the kobj_mmio).
+    // → final unref of the kobj_mmio). 0; -T_E_NOMEM when a page table is
+    // refused, with nothing mapped (ARCH 6.5); -1 for the rest.
     SYS_MMIO_MAP    = 5,    // arg: handle (x0), vaddr (x1), prot (x2)
     // P4-Ic5b1b: DMA-buffer allocation + mapping. Caller must hold
     // CAP_HW_CREATE. Distinct from MMIO at the syscall level because
@@ -80,12 +81,40 @@ enum {
     // handle. The PA is stable for the handle's lifetime; the kernel
     // doesn't migrate the pages.
     //
+    // On a board whose devices do not reach all of its memory, or do not see the
+    // CPU's caches, the buffer comes from a part of it that is kept for them:
+    //   - It is not cacheable. There is no cache to clean, exclusive and atomic
+    //     instructions have no defined effect in it, and a barrier still has to
+    //     order the writes before the one that starts the device: of the outer
+    //     shareable domain (`dmb oshst`), for an inner one does not reach it.
+    //   - Once its address was told (SYS_DMA_MAP, SYS_DMA_SEGMENTS) its pages go to
+    //     nobody again before the machine starts anew, also when the driver closes
+    //     the handle itself. A driver makes its buffers once and keeps them.
+    //     -T_E_NOMEM: that part is used up, or the board has none.
+    //   - 4 MiB in one piece, exactly, are to be had by a Proc whose own
+    //     allowance is as large: a frame of a panel.
+    //   - The address is the CPU's. What the device has to be told is another one
+    //     where its bus has `dma-ranges`; the driver works it out from there.
+    //
     // SYS_DMA_MAP installs a user-VA mapping for an existing KOBJ_DMA
     // handle and returns the underlying PA so the driver can embed it
     // into device-visible descriptors (VirtIO virtqueue rings etc.).
-    // Returns a non-negative PA on success; -1 on failure. PA fits in
+    // Returns a non-negative PA on success; -T_E_NOMEM when a page table
+    // is refused, with nothing mapped; -1 on any other failure. PA fits in
     // 40 bits (IPS bound at v1.0) so the sign bit is never set for a
-    // valid PA; negative return is unambiguously an error.
+    // valid PA; a negative return is an error, but for SYS_DMA_MAP_PA_SCATTERED.
+    //
+    // An address is told once and for good. A driver whose device the kernel may be
+    // unable to stop (an allowance with anything but virtio slots and PCI functions in
+    // it, or with no registers at all) has the pages of any buffer whose address it was
+    // told until the machine starts anew, on every board. A weave or a GPU BO has no
+    // address for a program without registers: SYS_DMA_MAP maps it and answers
+    // SYS_DMA_MAP_PA_SCATTERED, SYS_DMA_SEGMENTS -1. Another program's device goes to it by
+    // SYS_SEAT_IMPORT, and that one is told. Where no part of the memory is kept for devices,
+    // 64 MiB may go this way; after that such a driver is told no address: SYS_DMA_MAP
+    // answers -T_E_NOMEM and has mapped nothing, and so does SYS_DMA_SEGMENTS. A buffer in
+    // several pieces has no one address to tell, so that one is still mapped
+    // (SYS_DMA_MAP_PA_SCATTERED), and its list is refused.
     SYS_DMA_CREATE  = 6,    // arg: size (x0), rights (x1)
     SYS_DMA_MAP     = 7,    // arg: handle (x0), vaddr (x1), prot (x2)
 
@@ -615,9 +644,7 @@ enum {
     // subsequent SYS_CHROOT replaces it (spoor_clunk on the displaced
     // root) OR until Territory destruction (proc_free → territory_unref
     // → spoor_clunk on root_spoor). Idempotent: SYS_CHROOT to the same
-    // Spoor returns 0 without bumping refcount. A directory that is open for
-    // reading serves as well as one opened to walk from (O_PATH): the root is
-    // then the same directory, not opened.
+    // Spoor returns 0 without bumping refcount.
     //
     // A real swap also REMOVES mount entries: every entry whose mount point
     // lies in a device instance unreachable from the new root is dropped under
@@ -628,7 +655,6 @@ enum {
     // Returns 0 on success, -1 (flat; no errno) on:
     //   - spoor_fd not KOBJ_SPOOR / out-of-range / missing RIGHT_READ
     //   - spoor_fd is not a DIRECTORY (QTDIR)
-    //   - spoor_fd is open, and its server refuses a copy of it
     //   - the caller has no Territory (kernel invariant; structurally
     //     impossible for a userspace Proc, defense-in-depth)
     //
@@ -666,13 +692,15 @@ enum {
     // burrow_unref discipline: the installed VMA's mapping_count keeps
     // the Burrow alive, handle_count is 0 (no handle — Tier 1). Pages
     // are eagerly allocated by burrow_create_anon (power-of-2 page
-    // rounding); PTEs install on demand via the user-fault path.
+    // rounding), and every leaf is in when the call returns: no touch
+    // needs memory (ARCH 6.5).
     //
     // Returns the page-aligned base VA (≥ EXEC_USER_BURROW_BASE, so
-    // never negative) on success, -1 on:
+    // never negative) on success, -T_E_NOMEM when the pages or the page
+    // tables are refused, with nothing mapped or charged, -1 on:
     //   - length == 0 or length > BURROW_ATTACH_MAX
     //   - no free range of the rounded length in the burrow window
-    //   - burrow_create_anon / burrow_map OOM
+    //   - burrow_map OOM
     SYS_BURROW_ATTACH = 37,  // arg: length (x0)
 
     // P6-pouch-mem: SYS_BURROW_DETACH(vaddr, length) → 0 / -1
@@ -1241,8 +1269,6 @@ enum {
     // Returns: 0 on success, -1 (flat; no errno) on:
     //   - new_root_fd not KOBJ_SPOOR / out-of-range / missing RIGHT_READ
     //   - new_root_fd is not a DIRECTORY (QTDIR)
-    //   - new_root_fd is open, and its server refuses a copy of it (an open
-    //     directory serves as SYS_CHROOT's does)
     //   - the caller has NO CURRENT ROOT (pivot exchanges a root; the initial
     //     root is SYS_CHROOT's to install)
     //   - caller has no Territory (kernel invariant -- structurally
@@ -1688,7 +1714,7 @@ enum {
     //   for a function that fails its setup; -T_E_NOMEM for OOM.
     SYS_PCI_CLAIM = 76,    // arg: virtio_device_id | nth<<32 (x0)
 
-    // SYS_PCI_MAP_BAR(handle, vaddr, bar_index, prot) -> 0 / -1  (pci-1c)
+    // SYS_PCI_MAP_BAR(handle, vaddr, bar_index, prot) -> 0 / -T_E_NOMEM / -1  (pci-1c)
     //   Install a user-VA mapping at `vaddr` for BAR `bar_index` of a KOBJ_PCI
     //   handle. `prot` is bounded by the handle rights (R|W|MAP); EXEC is
     //   rejected (device memory is not executable) and W-without-R is rejected
@@ -1697,7 +1723,7 @@ enum {
     //   the offsets SYS_PCI_INFO reports. Requires RIGHT_MAP + CAP_HW_CREATE.
     //   Returns -1 on: bad handle / wrong kind / missing RIGHT_MAP / out-of-range
     //   or absent BAR / prot exceeds rights / EXEC / prot == 0 / W-without-R /
-    //   OOM / VMA overlap.
+    //   OOM / VMA overlap; -T_E_NOMEM when a page table is refused (ARCH 6.5).
     SYS_PCI_MAP_BAR = 77,  // arg: handle (x0), vaddr (x1), bar_index (x2), prot (x3)
 
     // SYS_PCI_INFO(handle, info_va) -> 0 / -1  (pci-1c)
@@ -1760,12 +1786,19 @@ enum {
     //   that serves the session made the share or, as the seat's compositor,
     //   passes on the seat service's), burrow_share_into's
     //   the ring, and records the binding in the data Spoor's dev9p_priv.
-    //   Idempotent (a second call returns the cached ring_va without a second
-    //   Tweft). hint_va is reserved (v1.0 ignores it; the kernel picks the VA in
+    //   Idempotent (a second call returns the same ring_va without a second
+    //   Tweft, and -1 to a caller that has the mapping no more, or whose address
+    //   space never had it). The mapping ends with the last close of the file, when the
+    //   Proc that mapped it makes that close, and else with its space. hint_va is reserved (v1.0 ignores it; the kernel picks the VA in
     //   the burrow-attach window). -1 on: bad fd / not a dev9p file / Tweft
     //   failure (e.g. a server with no Tweft handler) / a bad share_id / a share
-    //   that is not the server's to offer / OOM. The mapping can be written; no
-    //   right is asked for, except of a confined Proc: -T_E_ACCES without the write right.
+    //   that is not the server's to offer; -T_E_NOMEM when the caller has no room: its
+    //   account or the pool refuses the claim or a page table, what others share in would
+    //   pass its page budget, it has no VMA or no addresses left, or the kernel has no
+    //   memory for its record of the mapping. The share is used up then. Every leaf is in
+    //   when the call returns, so no touch needs memory (ARCH 6.5).
+    //   The mapping can be written; no right is asked for, except of a confined Proc:
+    //   -T_E_ACCES without the write right.
     SYS_WEFT_MAP = 82,     // arg: data_fd (x0), hint_va (x1)
 
     // Overcommit / I-32 (ARCH section 6.5 "The overcommit model"). A DEDICATED
@@ -2033,7 +2066,8 @@ enum {
     //   via plain SYS_DMA_CREATE) stays as structurally unshareable as MMIO:
     //   admissibility is minted at allocation by the KERNEL, never asserted
     //   by the creator afterward. A weave conveys no hardware authority --
-    //   pinned Normal-WB RAM the device only DMA-reads (pixels).
+    //   pinned Normal-WB RAM, and one that is shared the device only DMA-reads
+    //   (pixels): its owner shares none that it has the device write.
     SYS_DMA_CREATE_WEAVE = 99,   // arg: size (x0), rights (x1)
 
     // SYS_WEFT_UNSHARE(share_id) -> 0 / -1  (G-2; TAPESTRY.md §18.11 F3 +
@@ -2309,7 +2343,8 @@ enum {
     //   GPU translation -- and is recorded on KObj_DMA.gpu_bo.
     SYS_DMA_CREATE_GPU_BO = 106,   // arg: size (x0), rights (x1)
     // SYS_BURROW_FROM_HOSTMEM(pci_handle, shmid, offset, length, cache_policy)
-    //   -> mapped VA / -1  (Warp-6 V-2; GPU-DESIGN.md §6.2.1). Mints a Burrow
+    //   -> mapped VA / -T_E_NOMEM (a page table refused) / -1  (Warp-6 V-2;
+    //   GPU-DESIGN.md §6.2.1). Mints a Burrow
     //   over a subrange of a PCI hostmem BAR (host-visible shared memory,
     //   VIRTIO_PCI_CAP_SHARED_MEMORY_CFG / cfg_type=8) owned by the caller's
     //   pci_handle claim, and maps it into the caller's burrow-attach window at
@@ -2474,12 +2509,15 @@ enum {
     // discloses the same thing: where the caller's own buffer physically
     // lives. REFUSES when count > max_entries rather than truncating -- a
     // short list would be attached as a whole backing and read past its end.
+    // -T_E_NOMEM as SYS_DMA_MAP. On a board that keeps a part of its memory for
+    // devices the list of a surface or of a GPU's buffer is refused: such an object
+    // lies anywhere, and a device that is sent there may end up elsewhere.
     // 110 and 111 implement SYS_CONSOLE_EPISODE and SYS_CAP_GRANT_IMPERIUM.
     // Do not fill them: both numbers already have consumers on a live branch,
     // and duplicate enum values are legal C -- a second minting would compile
     // silently on both sides and surface as two dispatch cases colliding.
     SYS_DMA_SEGMENTS = 112,  // arg: handle(x0) buf_va(x1) max_entries(x2)
-    SYS_PCI_MAP_WINDOW = 113, // h, va, bar, prot, offset, length (page aligned)
+    SYS_PCI_MAP_WINDOW = 113, // h, va, bar, prot, offset, length (page aligned); answers as SYS_PCI_MAP_BAR
     SYS_PCI_WINDOWS = 114,    // h, out records, capacity; returns count, never truncates
 
     SYS_PCI_IRQ_CREATE = 115,
@@ -2554,7 +2592,11 @@ enum {
     //   a CODE alias or a cut shared-in mapping refuses, as munmap does) -- an
     //   R or R|X file window through the Image cache, an RW file window as an
     //   eager private copy (I-36: there is no writable file mapping), and fd -1
-    //   an anonymous demand-zero window (none, R or RW). Executable file bytes
+    //   an anonymous demand-zero window (none, R or RW). The private copy comes
+    //   with its page tables, so no store into it asks for memory. -ENOMEM for
+    //   its pages leaves the window as it was; -ENOMEM for its tables leaves it
+    //   empty: what it held has gone, as POSIX lets a refused MAP_FIXED do.
+    //   Executable file bytes
     //   need a may_back_exec Dev on a mount not marked MNOEXEC (-EACCES, the
     //   vouching; the cores' EPERM is the Linux phenotype's, and returned
     //   natively -T_E_PERM would decode as EIO, errno.h). Refused before any lookup: W|X, X on the anonymous window,
@@ -2573,7 +2615,7 @@ enum {
     //   (-EACCES); X is refused (-EACCES), as is a range past the waterhole's last
     //   page, one that has no size yet, W without R, and BURROW_MAP_FIXED or an addr
     //   (-EINVAL). The page tables are built and the whole object is counted against
-    //   the 128 MiB of shared memory one address space may map, for each mapping
+    //   the shared memory one address space may map, its page budget, for each mapping
     //   (-ENOMEM, nothing mapped), so no touch of it can fail. The mapping stays as
     //   made: SYS_BURROW_PROTECT refuses it and SYS_BURROW_DETACH takes it whole. It
     //   outlives the handle. A fork is refused while one is mapped.
@@ -3060,6 +3102,16 @@ enum {
     //               (nobody's, somebody else's and a dead one are one answer)
     SYS_SRV_PEER_CHILD = 147,
 
+    // SYS_BURROW_COMMIT(vaddr, length) -> 0 / -errno. The twin of SYS_BURROW_DECOMMIT
+    //   (operator vote 2026-12-26; ARCH 6.5 "Commit"): every page of the range that is not
+    //   there is charged, zeroed and mapped now, all or none, so no touch of the range can
+    //   be refused afterwards until the program changes it. `length` is rounded up to a
+    //   page. The range is plain lazy memory that the caller may write, anywhere in its
+    //   space. -EINVAL: the shape, a hole, any other mapping. -ENOMEM: a limit, the pool or
+    //   the machine has no room; nothing has changed, unless another thread gave back
+    //   memory of the range meanwhile, and then what is in stays.
+    SYS_BURROW_COMMIT = 148,  // arg: vaddr (x0), length (x1)
+
     // NOT A SYSCALL. One past the highest assigned number, so that
     // VIV_NATIVE_CEILING can be pinned to a value the compiler recomputes
     // rather than to a symbol a person must remember to re-point.
@@ -3209,6 +3261,9 @@ _Static_assert(__builtin_offsetof(struct t_file_lock, pid)   == 24, "t_file_lock
 // is correct: code written against a single PA cannot drive a scattered
 // buffer, and failing beats programming a device to run off the end of the
 // first block. Callers that can, call SYS_DMA_SEGMENTS.
+//
+// Also the answer for a surface or a GPU's buffer of any size on a board that keeps a
+// part of its memory for devices: there it is all that is said, and SYS_DMA_SEGMENTS refuses.
 #define SYS_DMA_MAP_PA_SCATTERED  ((s64)-2)
 
 // WEAVE-SKEIN: one entry of SYS_DMA_SEGMENTS' output -- a physically-
@@ -4840,6 +4895,7 @@ s64 sys_burrow_attach_lazy_for_proc(struct Proc *p, u64 length_raw);
 s64 sys_burrow_decommit_core(struct Proc *p, u64 vaddr_raw, u64 length_raw);
 s64 sys_burrow_dontneed_core(struct Proc *p, u64 vaddr_raw, u64 length_raw);
 s64 sys_burrow_decommit_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw);
+s64 sys_burrow_commit_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw);
 s64 sys_burrow_map_file_for_proc(struct Proc *p, u64 fd_raw, u64 offset,
                                  u64 length_raw, u64 prot_raw, u64 flags_raw,
                                  u64 addr_raw);
@@ -4854,7 +4910,7 @@ hidx_t sys_console_open_for_proc(struct Proc *p);
 s64 sys_dir_landed_name(struct Proc *p, const char *path, u64 len,
                         char *joined, u32 joined_cap,
                         char *name, u32 name_cap);
-s64 sys_dma_segments_handler(u64 hraw, u64 buf_va, u64 max_entries);
+s64 sys_dma_segments_for_proc(struct Proc *p, u64 hraw, u64 buf_va, u64 max_entries);
 __attribute__((noreturn)) void sys_exit_group_for_test(u64 status);
 s64 sys_getgid_handler(u64 a0, u64 a1, u64 a2, u64 a3);
 s64 sys_getpid_handler(u64 a0, u64 a1, u64 a2, u64 a3);
@@ -4877,7 +4933,6 @@ s64 sys_mmap_fixed_anon_for_proc(struct Proc *p, u64 addr, u64 length_raw,
                                  u32 pr);
 s64 sys_mmap_fixed_file_for_proc(struct Proc *p, u64 addr, u64 fd_raw,
                                  u64 length_raw, u32 pr, u64 offset);
-int sys_new_root_for_proc(struct Proc *p, u64 fd_raw, bool pivot);
 int sys_mount_for_proc(struct Proc *p, hidx_t source_fd,
                        struct Spoor *mountpoint, u32 flags);
 s64 sys_munmap_range_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw);
@@ -4892,6 +4947,8 @@ s64 sys_open_finish_for_test(struct Proc *p, const char *kpath, u64 klen,
 s64 sys_pci_claim_handler(u64 virtio_device_id, u64 a1);
 s64 sys_pci_info_handler(u64 hraw, u64 info_va);
 s64 sys_pci_map_bar_handler(u64 hraw, u64 vaddr, u64 bar_index, u64 prot_raw);
+s64 sys_mmio_map_handler(u64 hraw, u64 vaddr, u64 prot_raw);
+s64 sys_burrow_from_hostmem_handler(u64 pci_hraw, u64 shmid, u64 offset, u64 length, u64 cache_policy);
 s64 sys_dma_map_for_proc(struct Proc *p, u64 hraw, u64 vaddr, u64 prot_raw);
 s64 sys_hypha_for_proc(struct Proc *p, u64 flags, u64 queue_bytes, hidx_t out[2]);
 s64 sys_waterhole_for_proc(struct Proc *p, u64 size, u64 flags);

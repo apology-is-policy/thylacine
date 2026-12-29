@@ -7,7 +7,7 @@ from pathlib import Path
 import argparse,importlib.util,os,shlex,subprocess,tempfile,re
 ROOT=Path(__file__).resolve().parent.parent
 spec=importlib.util.spec_from_file_location('host_sanitizer_cc',ROOT/'tools/host-sanitizer-cc.py');sanitizer_cc=importlib.util.module_from_spec(spec);spec.loader.exec_module(sanitizer_cc)
-NAMES=['client_lock','client_unlock','client_grow_asking','map_error','client_copy','client_owner','client_register','client_unregister','client_death_status_locked','client_mark_dead_locked','client_send_progress_signal','client_frame_pushed_locked','client_orphan_fid_locked','ownerless_dispatch_locked','client_fill_into_locked','client_apply_reply_locked','demux_frame_locked','p9_client_async_error','client_frame_cap','p9_client_submit_async','p9_client_progress_bind','p9_client_progress_abort','p9_client_progress_step','p9_client_init_storage','p9_client_init','p9_client_init_preallocated','p9_client_destroy','client_frame_most','client_room_seen_locked','client_await_frame_locked','client_await_send_locked','client_run_into','p9_client_handshake','p9_client_read_most','client_read','p9_client_read']
+NAMES=['client_lock','client_unlock','client_grow_asking','map_error','client_copy','client_owner','client_register','client_unregister','client_death_status_locked','client_mark_dead_locked','client_send_progress_signal','client_frame_pushed_locked','client_orphan_fid_locked','client_orphan_share_locked','ownerless_dispatch_locked','client_fill_into_locked','client_apply_reply_locked','demux_frame_locked','p9_client_async_error','client_frame_cap','p9_client_submit_async','p9_client_progress_bind','p9_client_progress_abort','p9_client_progress_step','p9_client_init_storage','p9_client_init','p9_client_init_preallocated','p9_client_destroy','client_frame_most','client_room_seen_locked','client_await_frame_locked','client_await_send_locked','client_run_into','p9_client_handshake','p9_client_read_most','client_read','p9_client_read']
 # What those functions take from the file beside each other.
 MACROS=['P9_FRAME_FIXED','P9_MEMORY_ASK_NS']
 MUTANTS=[
@@ -24,7 +24,7 @@ MUTANTS=[
  ('no-tx-mark',('    if (te->active && !te->sent) {','        rpc->sending = true;'), ('    if (false) {','        rpc->sending = false;'), "malformed or premature reply aborts once: a reply before its request's last byte"),
  ('stray-owner','(!owner || owner->sending)', '(owner && owner->sending)', 'malformed or premature reply aborts once: a reply on an idle tag in the table'),
  ('drop-past-table','        // only on the serial handshake path, never demuxed here.\n        client_mark_dead_locked(c, false);\n', '        // only on the serial handshake path, never demuxed here.\n', 'malformed or premature reply aborts once: a tag past the table'),
- ('no-cursor-mark','            if (p9_session_mark_sent(&c->session, p->sending->tag)) client_send_progress_signal(c);\n', '', 'RX progresses with blocked TX'),
+ ('no-cursor-mark','            (void)p9_session_mark_sent(&c->session, p->sending->tag);\n', '', 'RX progresses with blocked TX'),
  ('lost-terminal','            r->on_complete(r, async_status, NULL);', '            (void)async_status;', 'abort completes pending TX once'),
  ('double-terminal','            r->on_complete(r, async_status, NULL);', '            r->on_complete(r, async_status, NULL); r->on_complete(r, async_status, NULL);', 'abort completes pending TX once'),
  ('retain-tx-borrow','        c->progress->sending = NULL;', '        (void)c->progress;', 'abort detaches TX before retirement'),

@@ -21,8 +21,8 @@
 
 extern crate alloc;
 
+use alloc::collections::VecDeque;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 
 // Bonfire (UTOPIA-VISUAL.md section 1). The 16-color map derives from the
@@ -294,12 +294,14 @@ fn is_wide(cp: u32) -> bool {
             || (0x20000..=0x3FFFD).contains(&cp)) // CJK Ext B..G
 }
 
+/// Whether `c` is a mark that is drawn over the letter before it, and has no cell of its own.
+pub fn is_combining(c: char) -> bool {
+    in_ranges(c as u32, COMBINING)
+}
+
 fn char_width(c: char) -> usize {
     let cp = c as u32;
-    if cp == 0 {
-        return 0;
-    }
-    if in_ranges(cp, COMBINING) {
+    if cp == 0 || is_combining(c) {
         return 0;
     }
     if is_wide(cp) {
@@ -673,9 +675,11 @@ pub struct Reflowed {
 /// logical cell (the deferred-wrap state included; a cursor parked on a
 /// final row's padding keeps its distance past the content, clamped to
 /// the row). Cursor-anchored like a scroll: when the re-cut content no
-/// longer fits above the cursor, the window slides down just enough to
-/// keep the cursor row, and the rows it slides past are returned as
-/// `scrolled` (a consumer's history); rows below the window are dropped.
+/// longer fits, the window slides down just enough to keep the cursor's
+/// line to its end, which lies below the cursor after a carriage return or
+/// in a command line under edit, but never past the cursor's own row. The
+/// rows it slides past are returned as `scrolled` (a consumer's history);
+/// rows below the window are dropped.
 /// No history reflow -- the consumer's transcript owns history and
 /// re-wraps it itself. Shared by `Vt::resize` and halcyond's grid mirror,
 /// which must agree with the producer cell for cell.
@@ -691,117 +695,148 @@ pub fn reflow(
     nrows: usize,
     blank: Cell,
 ) -> Reflowed {
-    debug_assert!(ncols >= 1 && nrows >= 1, "a grid has at least one cell");
-    let (cx, cy) = cursor;
-    // Never-written padding: a blank in the default ink with no pen and no
-    // span (a typed space in a tagged tile carries its serial; an SGR bg
-    // alone does not make a cell content).
-    let is_pad = |c: &Cell| c.ch == ' ' && c.attrs == 0 && c.span == 0 && c.fg == blank.fg;
-    // A wide glyph's continuation half: the blank put_char writes after it.
-    let is_cont = |c: &Cell| c.ch == ' ' && c.attrs & ATTR_WIDE == 0;
-    let mut out: Vec<Cell> = Vec::with_capacity(cells.len().max(ncols * nrows));
-    let mut out_wrapped: Vec<bool> = Vec::with_capacity(rows.max(nrows));
-    let mut cur: Option<(usize, usize)> = None;
-    let mut r = 0;
-    while r < rows {
-        let mut r_end = r;
-        while r_end + 1 < rows && wrapped.get(r_end).copied().unwrap_or(false) {
-            r_end += 1;
+    let (mut to, mut flags, mut scrolled) = (Vec::new(), Vec::new(), Vec::new());
+    let old = Grid { cells, wrapped, cols, rows };
+    let (cursor, top_continues) =
+        old.reflow_to(cursor, top_continues, (ncols, nrows), blank, &mut to, &mut flags, &mut |row, w| scrolled.push((row.to_vec(), w)));
+    Reflowed { cells: to, wrapped: flags, cursor, scrolled, top_continues }
+}
+
+/// Where `Grid::recut` lays its rows, from the first to the last.
+trait Rows {
+    fn cell(&mut self, row: usize, col: usize, c: Cell);
+    /// `row` is whole; `wrapped`: its line goes on in the next.
+    fn end(&mut self, row: usize, wrapped: bool);
+}
+
+/// Nowhere: how many rows there are, and where the cursor comes to lie.
+impl Rows for () {
+    fn cell(&mut self, _: usize, _: usize, _: Cell) {}
+    fn end(&mut self, _: usize, _: bool) {}
+}
+
+/// The rows from `first` on, as many as `flags` has; those before it go to `gone`, which reads them out of
+/// the window's own first row, for nothing else is in it yet.
+struct Window<'a> {
+    cells: &'a mut [Cell],
+    flags: &'a mut [bool],
+    cols: usize,
+    first: usize,
+    last_gone: bool,
+    gone: &'a mut dyn FnMut(&[Cell], bool),
+}
+
+impl Rows for Window<'_> {
+    fn cell(&mut self, row: usize, col: usize, c: Cell) {
+        let at = row.saturating_sub(self.first);
+        if at < self.flags.len() {
+            self.cells[at * self.cols + col] = c;
         }
-        let mut content: Vec<Cell> = Vec::with_capacity((r_end - r + 1) * cols);
-        for rr in r..=r_end {
-            content.extend_from_slice(&cells[rr * cols..(rr + 1) * cols]);
+    }
+    fn end(&mut self, row: usize, wrapped: bool) {
+        if row < self.first {
+            (self.gone)(&self.cells[..self.cols], wrapped);
+            self.last_gone = wrapped;
+        } else if row - self.first < self.flags.len() {
+            self.flags[row - self.first] = wrapped;
         }
-        let cur_o = if cy >= r && cy <= r_end {
-            Some((cy - r) * cols + cx)
-        } else {
-            None
-        };
-        // Only the final row carries padding: a wrapped row filled to its
-        // last column (or its wide pad, kept).
-        let mut len = content.len();
-        while len > (r_end - r) * cols && is_pad(&content[len - 1]) {
-            len -= 1;
-        }
-        content.truncate(len);
-        let mut row: Vec<Cell> = Vec::with_capacity(ncols);
-        let mut pos: Vec<(usize, usize)> = Vec::with_capacity(len);
-        let mut i = 0;
-        while i < len {
-            let c = content[i];
-            let has_cont = i + 1 < len && is_cont(&content[i + 1]);
-            let wide = c.attrs & ATTR_WIDE != 0 && has_cont;
-            let w = if wide && ncols >= 2 { 2 } else { 1 };
-            if row.len() + w > ncols {
-                while row.len() < ncols {
-                    row.push(blank);
-                }
-                out.append(&mut row);
-                out_wrapped.push(true);
+    }
+}
+
+/// A screen to be cut anew.
+struct Grid<'a> {
+    cells: &'a [Cell],
+    wrapped: &'a [bool],
+    cols: usize,
+    rows: usize,
+}
+
+impl Grid<'_> {
+    /// `reflow` into `to` and `flags`: they need no memory where their capacity is enough, and nothing else does.
+    /// The new cursor and top flag.
+    #[allow(clippy::too_many_arguments)]
+    fn reflow_to(
+        &self,
+        cursor: (usize, usize),
+        top_continues: bool,
+        (ncols, nrows): (usize, usize),
+        blank: Cell,
+        to: &mut Vec<Cell>,
+        flags: &mut Vec<bool>,
+        gone: &mut dyn FnMut(&[Cell], bool),
+    ) -> ((usize, usize), bool) {
+        debug_assert!(ncols >= 1 && nrows >= 1, "a grid has at least one cell");
+        refill(to, ncols * nrows, blank);
+        refill(flags, nrows, false);
+        let ((row, col), end) = self.recut(cursor, ncols, blank, &mut ());
+        let first = (end + 1).saturating_sub(nrows).min(row);
+        let mut w = Window { cells: to, flags, cols: ncols, first, last_gone: top_continues, gone };
+        self.recut(cursor, ncols, blank, &mut w);
+        ((col, row - first), w.last_gone)
+    }
+
+    /// Every logical line cut at `ncols`: the row and column where the cursor comes to lie, and the last row of
+    /// its line.
+    fn recut(&self, (cx, cy): (usize, usize), ncols: usize, blank: Cell, to: &mut impl Rows) -> ((usize, usize), usize) {
+        let (cols, rows) = (self.cols, self.rows);
+        // Never-written padding: a blank in the default ink with no pen and no
+        // span (a typed space in a tagged tile carries its serial; an SGR bg
+        // alone does not make a cell content).
+        let is_pad = |c: &Cell| c.ch == ' ' && c.attrs == 0 && c.span == 0 && c.fg == blank.fg;
+        // A wide glyph's continuation half: the blank put_char writes after it.
+        let is_cont = |c: &Cell| c.ch == ' ' && c.attrs & ATTR_WIDE == 0;
+        let (mut row, mut cur, mut end) = (0, (0, 0), 0);
+        let mut r = 0;
+        while r < rows {
+            let mut r_end = r;
+            while r_end + 1 < rows && self.wrapped.get(r_end).copied().unwrap_or(false) {
+                r_end += 1;
             }
-            pos.push((out_wrapped.len(), row.len()));
-            row.push(c);
-            if wide {
-                if ncols >= 2 {
-                    pos.push((out_wrapped.len(), row.len()));
-                    row.push(content[i + 1]);
-                } else {
-                    // Single-width in a one-column grid: put_char writes no
-                    // continuation there, so none is kept.
-                    pos.push((out_wrapped.len(), row.len() - 1));
-                }
-                i += 2;
-            } else {
-                i += 1;
+            let line = &self.cells[r * cols..(r_end + 1) * cols];
+            let cur_o = (cy >= r && cy <= r_end).then(|| (cy - r) * cols + cx);
+            // Only the final row carries padding: a wrapped row filled to its
+            // last column (or its wide pad, kept).
+            let mut len = line.len();
+            while len > (r_end - r) * cols && is_pad(&line[len - 1]) {
+                len -= 1;
             }
+            let (mut i, mut col) = (0, 0);
+            while i < len {
+                let wide = line[i].attrs & ATTR_WIDE != 0 && i + 1 < len && is_cont(&line[i + 1]);
+                // Single-width in a one-column grid: put_char writes no
+                // continuation there, so none is kept.
+                let w = if wide && ncols >= 2 { 2 } else { 1 };
+                if col + w > ncols {
+                    (col..ncols).for_each(|c| to.cell(row, c, blank));
+                    to.end(row, true);
+                    (row, col) = (row + 1, 0);
+                }
+                let read = if wide { 2 } else { 1 };
+                if let Some(o) = cur_o.filter(|o| (i..i + read).contains(o)) {
+                    cur = (row, col + (o - i).min(w - 1));
+                }
+                (0..w).for_each(|k| to.cell(row, col + k, line[i + k]));
+                (i, col) = (i + read, col + w);
+            }
+            if let Some(o) = cur_o.filter(|&o| o >= len) {
+                cur = (row, if o == len { col } else { (col + (o - len)).min(ncols - 1) });
+            }
+            (col..ncols).for_each(|c| to.cell(row, c, blank));
+            to.end(row, false);
+            if cur_o.is_some() {
+                end = row;
+            }
+            row += 1;
+            r = r_end + 1;
         }
-        if let Some(o) = cur_o {
-            let last = out_wrapped.len();
-            let end = row.len();
-            cur = Some(if o < len {
-                pos[o]
-            } else if o == len {
-                (last, end)
-            } else {
-                (last, (end + (o - len)).min(ncols - 1))
-            });
-        }
-        while row.len() < ncols {
-            row.push(blank);
-        }
-        out.append(&mut row);
-        out_wrapped.push(false);
-        r = r_end + 1;
+        (cur, end)
     }
-    let (cr, cc) = cur.unwrap_or((0, 0));
-    let shift = if cr >= nrows { cr + 1 - nrows } else { 0 };
-    let scrolled: Vec<(Vec<Cell>, bool)> = (0..shift)
-        .map(|i| (out[i * ncols..(i + 1) * ncols].to_vec(), out_wrapped[i]))
-        .collect();
-    let top_continues = if shift > 0 {
-        out_wrapped[shift - 1]
-    } else {
-        top_continues
-    };
-    let total = out_wrapped.len();
-    let mut cells_out: Vec<Cell> = Vec::with_capacity(ncols * nrows);
-    let mut wrapped_out: Vec<bool> = Vec::with_capacity(nrows);
-    for i in shift..shift + nrows {
-        if i < total {
-            cells_out.extend_from_slice(&out[i * ncols..(i + 1) * ncols]);
-            wrapped_out.push(out_wrapped[i]);
-        } else {
-            cells_out.extend(core::iter::repeat_n(blank, ncols));
-            wrapped_out.push(false);
-        }
-    }
-    Reflowed {
-        cells: cells_out,
-        wrapped: wrapped_out,
-        cursor: (cc, cr - shift),
-        scrolled,
-        top_continues,
-    }
+}
+
+/// `n` times `x` in `v`, in the memory it has where that is enough.
+fn refill<T: Clone>(v: &mut Vec<T>, n: usize, x: T) {
+    v.clear();
+    v.resize(n, x);
 }
 
 /// The alt screen at a new geometry: a top-left crop shifted down by
@@ -818,10 +853,12 @@ fn crop(
     ncols: usize,
     nrows: usize,
     blank: Cell,
-) -> (Vec<Cell>, Vec<bool>) {
+    out: &mut Vec<Cell>,
+    out_wrapped: &mut Vec<bool>,
+) {
     let ccols = cols.min(ncols);
-    let mut out = vec![blank; ncols * nrows];
-    let mut out_wrapped = vec![false; nrows];
+    refill(out, ncols * nrows, blank);
+    refill(out_wrapped, nrows, false);
     for r in 0..nrows {
         let or = r + shift;
         if or >= rows {
@@ -830,7 +867,6 @@ fn crop(
         out_wrapped[r] = wrapped.get(or).copied().unwrap_or(false);
         out[r * ncols..r * ncols + ccols].copy_from_slice(&cells[or * cols..or * cols + ccols]);
     }
-    (out, out_wrapped)
 }
 
 /// The SGR pen: the fg/bg/attrs state one `CSI ... m` sequence mutates.
@@ -1188,7 +1224,8 @@ pub struct Vt {
     // cursor hit the right margin and the next glyph wrapped to y+1), so a
     // consumer can rejoin y and y+1 into one logical line. Set ONLY in
     // `put_char` (never on an explicit LF/IND); cleared when a col-0 glyph
-    // restarts the row or the row is blanked/erased; mirrors `cells` on every
+    // restarts the row, the row is blanked/erased, or the screen is erased from
+    // the start of the row below it; mirrors `cells` on every
     // scroll / resize / IL / DL. `alt_wrapped` isolates the alt buffer so an
     // alt-screen autowrap never corrupts the main buffer's flags (and keeps
     // the vec length == rows across the alt swap).
@@ -1212,9 +1249,16 @@ pub struct Vt {
     capture_events: bool,
     // Boundaries queued by the current byte, drained one per feed_until return.
     // A single byte can queue several (a bulk SU scroll pushes up to `rows`
-    // rows off the top -- bounded by scroll_region_up's n.min(band)); the OSC
-    // payload cap (256) and per-row cell clones bound the rest.
-    pending: Vec<Boundary>,
+    // rows off the top -- bounded by scroll_region_up's n.min(band)), but no
+    // more rows than the screen has, and `EVENTS` beside them.
+    pending: VecDeque<Due>,
+    // The cells of the rows in `pending`, one after the other, and how many of them have been handed out.
+    gone: Vec<Cell>,
+    gone_at: usize,
+    // What the last boundary with cells carried them in, once the consumer has given it back; a resize
+    // cuts the screens anew into it and `spare_flags`.
+    spare: Vec<Cell>,
+    spare_flags: Vec<bool>,
     // KT-1.3 DECCKM (?1, application cursor keys), set by the app's OUTPUT stream
     // and read by the kaua-term's DOWN-channel key re-encoder to emit SS3 arrows
     // instead of CSI. It only steers key encoding, never the cell grid, so the
@@ -1231,6 +1275,43 @@ pub struct Vt {
     sync_frames: u32,
 }
 
+/// A boundary that waits for the consumer.
+#[derive(Clone, Debug)]
+enum Due {
+    /// A `Scroll`: so many cells of `gone`, and the wrap flag.
+    Row(usize, bool),
+    Event(Boundary),
+}
+
+/// More than one byte queues beside rows: a reset on the alt screen leaves it, restarts the top, erases, and
+/// closes a frame.
+const EVENTS: usize = 8;
+
+/// The memory of a terminal under capture, had before it needs it. With it neither output nor a resize
+/// within its size asks for more than small blocks that are soon given back.
+#[derive(Default)]
+pub struct Room {
+    screens: [Vec<Cell>; 4],
+    flags: [Vec<bool>; 4],
+    pending: VecDeque<Due>,
+}
+
+impl Room {
+    /// For every size of at most `cells` cells in at most `rows` rows. None, and nothing is held, when the
+    /// system refuses a part.
+    pub fn take(cells: usize, rows: usize) -> Option<Room> {
+        let mut room = Room::default();
+        for v in &mut room.screens {
+            v.try_reserve_exact(cells).ok()?;
+        }
+        for v in &mut room.flags {
+            v.try_reserve_exact(rows).ok()?;
+        }
+        room.pending.try_reserve_exact(rows + EVENTS).ok()?;
+        Some(room)
+    }
+}
+
 impl Vt {
     pub fn new(cols: usize, rows: usize) -> Vt {
         Vt::with_palette(cols, rows, BONFIRE)
@@ -1242,18 +1323,30 @@ impl Vt {
     /// COMPOSITOR's theme (HALCYON.md 14.6/14.12) -- the seam ships resolved
     /// RGB, so the palette is applied at the producer, not re-mapped downstream.
     pub fn with_palette(cols: usize, rows: usize, pal: Palette) -> Vt {
+        Vt::in_room(cols, rows, pal, Room::default())
+    }
+
+    /// Like `with_palette`, in memory that is there already.
+    pub fn in_room(cols: usize, rows: usize, pal: Palette, room: Room) -> Vt {
         // The parser assumes cols >= 1 && rows >= 1 (scroll_bot = rows-1, cursor
         // clamps, cy*cols+cx indexing). resize() guards this; new() must too, so
         // compositor-supplied zero geometry cannot underflow at birth (F2). A
         // shared crate -- kaua-term constructs a Vt per tile.
         let cols = cols.max(1);
         let rows = rows.max(1);
+        let Room { screens: [mut cells, mut alt_cells, spare, gone], flags: [mut wrapped, mut alt_wrapped, mut dirty, spare_flags], pending } = room;
+        for screen in [&mut cells, &mut alt_cells] {
+            refill(screen, cols * rows, Cell::blank(pal.fg, pal.bg));
+        }
+        refill(&mut wrapped, rows, false);
+        refill(&mut alt_wrapped, rows, false);
+        refill(&mut dirty, rows, true);
         Vt {
             cols,
             rows,
             pal,
-            cells: vec![Cell::blank(pal.fg, pal.bg); cols * rows],
-            alt_cells: vec![Cell::blank(pal.fg, pal.bg); cols * rows],
+            cells,
+            alt_cells,
             on_alt: false,
             cx: 0,
             cy: 0,
@@ -1284,12 +1377,16 @@ impl Vt {
             osc_over: false,
             utf_acc: 0,
             utf_rem: 0,
-            dirty: vec![true; rows],
-            wrapped: vec![false; rows],
-            alt_wrapped: vec![false; rows],
+            dirty,
+            wrapped,
+            alt_wrapped,
             top_continues: false,
             capture_events: false,
-            pending: Vec::new(),
+            pending,
+            gone,
+            gone_at: 0,
+            spare,
+            spare_flags,
             app_cursor: false,
             sync: false,
             sync_frames: 0,
@@ -1338,6 +1435,59 @@ impl Vt {
         self.pending.clear();
     }
 
+    /// The consumer is through with the cells of a boundary: the next one is handed out in their memory.
+    pub fn give_back(&mut self, cells: Vec<Cell>) {
+        self.spare = cells;
+    }
+
+    /// Move into `room`, which is at least as large as what this terminal has: it may be given larger sizes then.
+    pub fn move_to(&mut self, room: Room) {
+        fn to<T: Clone>(old: &mut Vec<T>, mut new: Vec<T>) {
+            new.extend_from_slice(old);
+            *old = new;
+        }
+        let Room { screens: [cells, alt_cells, spare, gone], flags: [wrapped, alt_wrapped, dirty, spare_flags], mut pending } = room;
+        to(&mut self.cells, cells);
+        to(&mut self.alt_cells, alt_cells);
+        to(&mut self.gone, gone);
+        to(&mut self.wrapped, wrapped);
+        to(&mut self.alt_wrapped, alt_wrapped);
+        to(&mut self.dirty, dirty);
+        (self.spare, self.spare_flags) = (spare, spare_flags);
+        pending.append(&mut self.pending);
+        self.pending = pending;
+    }
+
+    fn push(&mut self, b: Boundary) {
+        self.pending.push_back(Due::Event(b));
+    }
+
+    /// The oldest boundary that waits. A row's cells are read out of `gone` only now.
+    fn next_pending(&mut self) -> Option<Boundary> {
+        match self.pending.pop_front()? {
+            Due::Event(b) => Some(b),
+            Due::Row(len, wrapped) => {
+                let mut row = core::mem::take(&mut self.spare);
+                row.clear();
+                row.extend_from_slice(&self.gone[self.gone_at..self.gone_at + len]);
+                self.gone_at += len;
+                Some(Boundary::Scroll(row, wrapped))
+            }
+        }
+    }
+
+    /// Nothing waits, so nobody reads the rows any more.
+    fn forget_gone(&mut self) {
+        self.gone.clear();
+        self.gone_at = 0;
+    }
+
+    /// Row `r` leaves the screen for the consumer's history.
+    fn push_row(&mut self, r: usize, wrapped: bool) {
+        self.gone.extend_from_slice(&self.cells[r * self.cols..(r + 1) * self.cols]);
+        self.pending.push_back(Due::Row(self.cols, wrapped));
+    }
+
     /// The ACTIVE buffer's per-row soft-wrap flags (`wrapped[y]` == the flag
     /// documented on the field: row y ended by autowrap). Alt-swapped, so this
     /// is the alt buffer's flags on the alt screen and the main's on the normal
@@ -1376,10 +1526,37 @@ impl Vt {
     fn restart_top(&mut self) {
         if !self.on_alt {
             if self.top_continues && self.capture_events {
-                self.pending.push(Boundary::TopRestart);
+                self.push(Boundary::TopRestart);
             }
             self.top_continues = false;
         }
+    }
+
+    /// The screen erased from the cursor's row on, its first cell included: a
+    /// line of its own begins here, whatever the row above ran into it. A
+    /// shell's prompt relies on it. It goes round the edge with blanks after a
+    /// command that stopped in the middle of a row; those that stay behind
+    /// the text are cells that nothing was written to.
+    fn restart_row(&mut self) {
+        if self.cy == 0 {
+            self.restart_top();
+            return;
+        }
+        let above = self.cy - 1;
+        if !self.wrapped[above] {
+            return;
+        }
+        self.wrapped[above] = false;
+        let blank = Cell::blank(self.pal.fg, self.pal.bg);
+        let row = &mut self.cells[above * self.cols..(above + 1) * self.cols];
+        for i in (0..row.len()).rev() {
+            let half = i > 0 && row[i - 1].attrs & ATTR_WIDE != 0;
+            if half || (Cell { span: 0, ..row[i] }) != blank {
+                break;
+            }
+            row[i] = blank;
+        }
+        self.mark(above);
     }
 
     /// Resumable feed for the event-capture consumer (KT-1). Processes bytes
@@ -1391,26 +1568,23 @@ impl Vt {
     /// cell-diff before acting on each returned boundary (the Beacon-zone
     /// ordering the seam requires).
     pub fn feed_until(&mut self, bytes: &[u8], pos: &mut usize) -> Option<Boundary> {
-        if !self.pending.is_empty() {
-            return Some(self.pending.remove(0));
-        }
-        while *pos < bytes.len() {
-            let b = bytes[*pos];
+        loop {
+            if let Some(b) = self.next_pending() {
+                return Some(b);
+            }
+            self.forget_gone();
+            let b = *bytes.get(*pos)?;
             *pos += 1;
             self.byte(b);
-            if !self.pending.is_empty() {
-                return Some(self.pending.remove(0));
-            }
         }
-        None
     }
 
     /// #55 (AURORA.md section 4): the reweave grid resize. Content-preserving
     /// and CURSOR-ANCHORED. The MAIN screen REFLOWS (`reflow`): every logical
     /// line is re-cut at the new width, so a column change never crops a
     /// soft-wrapped row (and never hands a consumer that rejoins rows a line
-    /// with its middle cut out); on a row shrink the window slides down just
-    /// enough to keep the cursor row (the prompt), and the rows it slides
+    /// with its middle cut out); on a shrink the window slides down just
+    /// enough to keep the cursor's line (the prompt), and the rows it slides
     /// past are scrolled off, not lost -- under capture each becomes a
     /// Scroll boundary so a consumer's scrollback keeps them (xterm's
     /// behaviour on a shrink), whichever screen is showing. The main screen
@@ -1421,74 +1595,69 @@ impl Vt {
     /// No history reflow: the consumer's transcript owns history. Every row
     /// is marked dirty.
     pub fn resize(&mut self, ncols: usize, nrows: usize) {
+        if self.pending.is_empty() {
+            self.forget_gone();
+        }
+        let (mut gone, mut pending) = (core::mem::take(&mut self.gone), core::mem::take(&mut self.pending));
+        self.resize_into(ncols, nrows, &mut |row, w| {
+            gone.extend_from_slice(row);
+            pending.push_back(Due::Row(row.len(), w));
+        });
+        (self.gone, self.pending) = (gone, pending);
+    }
+
+    /// `resize`, which hands `gone` each row that leaves for the history instead of queueing it. Within the
+    /// size of the room this terminal is in it needs no memory.
+    pub fn resize_into(&mut self, ncols: usize, nrows: usize, gone: &mut dyn FnMut(&[Cell], bool)) {
         if (ncols == self.cols && nrows == self.rows) || ncols == 0 || nrows == 0 {
             return;
         }
         let blank = Cell::blank(self.pal.fg, self.pal.bg);
-        let (main_cells, main_wrapped, main_cursor) = if self.on_alt {
-            (&self.alt_cells, &self.alt_wrapped, self.main_saved.0)
+        let capture = self.capture_events;
+        let (mut to, mut flags) = (core::mem::take(&mut self.spare), core::mem::take(&mut self.spare_flags));
+        // Each screen is cut into the spare memory, and what it leaves is the next one's.
+        let (main, main_wrapped, main_cursor) = if self.on_alt {
+            (&mut self.alt_cells, &mut self.alt_wrapped, self.main_saved.0)
         } else {
-            (&self.cells, &self.wrapped, (self.cx, self.cy))
+            (&mut self.cells, &mut self.wrapped, (self.cx, self.cy))
         };
-        let rf = reflow(
-            main_cells,
-            main_wrapped,
-            self.cols,
-            self.rows,
-            main_cursor,
-            self.top_continues,
-            ncols,
-            nrows,
-            blank,
-        );
-        if self.capture_events {
-            for (row, w) in rf.scrolled {
-                self.pending.push(Boundary::Scroll(row, w));
-            }
+        let old = Grid { cells: main, wrapped: main_wrapped, cols: self.cols, rows: self.rows };
+        let (cursor, top_continues) =
+            old.reflow_to(main_cursor, self.top_continues, (ncols, nrows), blank, &mut to, &mut flags, &mut |row, w| {
+                if capture {
+                    gone(row, w);
+                }
+            });
+        core::mem::swap(main, &mut to);
+        core::mem::swap(main_wrapped, &mut flags);
+        let (alt, alt_wrapped, alt_shift) = if self.on_alt {
+            (&mut self.cells, &mut self.wrapped, (self.cy + 1).saturating_sub(nrows))
+        } else {
+            (&mut self.alt_cells, &mut self.alt_wrapped, 0)
+        };
+        crop(alt, alt_wrapped, self.cols, self.rows, alt_shift, ncols, nrows, blank, &mut to, &mut flags);
+        core::mem::swap(alt, &mut to);
+        core::mem::swap(alt_wrapped, &mut flags);
+        if capture {
+            (self.spare, self.spare_flags) = (to, flags);
         }
-        let (alt_cells, alt_wrapped, alt_shift) = if self.on_alt {
-            let shift = if self.cy >= nrows { self.cy + 1 - nrows } else { 0 };
-            (&self.cells, &self.wrapped, shift)
-        } else {
-            (&self.alt_cells, &self.alt_wrapped, 0)
-        };
-        let (alt, alt_w) = crop(
-            alt_cells,
-            alt_wrapped,
-            self.cols,
-            self.rows,
-            alt_shift,
-            ncols,
-            nrows,
-            blank,
-        );
         if self.on_alt {
-            self.cells = alt;
-            self.wrapped = alt_w;
-            self.alt_cells = rf.cells;
-            self.alt_wrapped = rf.wrapped;
             // The main cursor, restored at alt-leave (which clamps).
-            self.main_saved.0 = rf.cursor;
+            self.main_saved.0 = cursor;
             self.cy = self.cy.saturating_sub(alt_shift).min(nrows - 1);
-            if self.cx >= ncols {
-                self.cx = ncols - 1;
-            }
+            self.cx = self.cx.min(ncols - 1);
         } else {
-            self.cells = rf.cells;
-            self.wrapped = rf.wrapped;
-            self.alt_cells = alt;
-            self.alt_wrapped = alt_w;
-            (self.cx, self.cy) = rf.cursor;
+            (self.cx, self.cy) = cursor;
         }
         // DECSC's slot clamps (xterm): a saved position is not a cell.
         self.saved = (self.saved.0.min(ncols - 1), self.saved.1.min(nrows - 1));
-        self.top_continues = rf.top_continues;
+        self.top_continues = top_continues;
         self.cols = ncols;
         self.rows = nrows;
         // DECSTBM resets to the full screen on resize (xterm parity).
         self.scroll_top = 0;
         self.scroll_bot = nrows - 1;
-        self.dirty = vec![true; nrows];
+        refill(&mut self.dirty, nrows, true);
     }
 
     #[inline]
@@ -1513,6 +1682,7 @@ impl Vt {
         // capture, so this is a no-op on the console path).
         if !self.pending.is_empty() {
             self.pending.clear();
+            self.forget_gone();
         }
     }
 
@@ -1603,7 +1773,7 @@ impl Vt {
             }
             0x07 => {
                 if self.capture_events {
-                    self.pending.push(Boundary::Bell);
+                    self.push(Boundary::Bell);
                 }
             } // BEL
             _ => {} // other C0 + DEL: drop
@@ -1887,7 +2057,7 @@ impl Vt {
             self.sync_frames = self.sync_frames.wrapping_add(1);
         }
         if self.capture_events {
-            self.pending.push(Boundary::Sync(on));
+            self.push(Boundary::Sync(on));
         }
     }
 
@@ -1961,11 +2131,14 @@ impl Vt {
             // is the freshly-blanked alt); on leave the restored main is in cells.
             // The consumer flushes its pending diff against the carried buffer,
             // then resets its shadow (blank alt on enter / restored main on leave).
-            self.pending.push(if enter {
-                Boundary::AltEnter(self.alt_cells.clone(), self.main_saved.0)
+            let mut copy = core::mem::take(&mut self.spare);
+            copy.clear();
+            copy.extend_from_slice(if enter { &self.alt_cells } else { &self.cells });
+            self.push(if enter {
+                Boundary::AltEnter(copy, self.main_saved.0)
             } else {
                 Boundary::AltLeave {
-                    cells: self.cells.clone(),
+                    cells: copy,
                     wrapped: self.wrapped.clone(),
                     cursor: (self.cx, self.cy),
                     top_continues: self.top_continues,
@@ -2105,8 +2278,7 @@ impl Vt {
         // it. A DECSTBM region (top != 0) discards its top line, and the alt
         // screen has no scrollback -- neither surfaces a Scroll boundary.
         if self.capture_events && !self.on_alt && top == 0 {
-            self.pending
-                .push(Boundary::Scroll(self.cells[0..cols].to_vec(), self.wrapped[0]));
+            self.push_row(0, self.wrapped[0]);
         }
         // The leaving row's continuation (if any) is now row 0.
         if !self.on_alt && top == 0 {
@@ -2182,9 +2354,12 @@ impl Vt {
         if whole {
             self.screen_to_history();
         }
-        // An erase that reaches row 0's first cell restarts row 0.
-        if mode != 0 || cur == 0 {
+        // An erase that reaches a row's first cell restarts that row. ED 1 and
+        // the clears reach row 0's, and take the marks of the rows below it.
+        if mode != 0 {
             self.restart_top();
+        } else if cx == 0 {
+            self.restart_row();
         }
         match mode {
             0 => {
@@ -2245,17 +2420,14 @@ impl Vt {
         };
         for r in 0..=last {
             let w = r < last && self.wrapped[r];
-            self.pending.push(Boundary::Scroll(
-                self.cells[r * cols..(r + 1) * cols].to_vec(),
-                w,
-            ));
+            self.push_row(r, w);
         }
     }
 
     /// After the blank that `screen_to_history` preceded.
     fn note_screen_erased(&mut self) {
         if self.capture_events && !self.on_alt {
-            self.pending.push(Boundary::ScreenErased);
+            self.push(Boundary::ScreenErased);
         }
     }
 
@@ -2454,7 +2626,7 @@ impl Vt {
             } else {
                 0
             };
-            self.pending.push(Boundary::Osc {
+            self.push(Boundary::Osc {
                 serial,
                 body: self.osc_buf.clone(),
             });
@@ -2522,6 +2694,8 @@ fn xterm256(pal: &Palette, n: u8) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
     #[test]
     fn a_row_holds_a_word_only_in_adjacent_cells() {
         use super::*;
@@ -2730,9 +2904,7 @@ mod tests {
             feed(&mut vt, b"\x1b[?1049h\x1b[?7l\x1b[8;5H");
             feed(&mut vt, save);
             let scrolled = |vt: &mut Vt| {
-                core::mem::take(&mut vt.pending)
-                    .iter()
-                    .any(|b| matches!(b, Boundary::Scroll(..)))
+                core::mem::take(&mut vt.pending).iter().any(|b| matches!(b, Due::Row(..)))
             };
             for rows in [6, 4] {
                 vt.resize(10, rows);
@@ -3308,6 +3480,63 @@ mod tests {
         feed(&mut vt, b"abcde\x1b[2K");
         assert!(vt.wrapped[0], "premise: row 0 still reads as continued");
         assert_eq!(erase_trace(&drive(&mut vt, b"\x1b[2J")), ["abcd", "ERASED"]);
+    }
+
+    #[test]
+    fn a_screen_erased_from_a_rows_first_cell_starts_a_line_there() {
+        // "abcd" runs into row 1's "ef"; the row above it is no part of this.
+        // EL is for an editor that writes the row again: it stays the rest.
+        for (erase, whole) in [
+            (&b"\r\x1b[J"[..], true),
+            (b"\x1b[D\x1b[J", false),
+            (b"\r\x1b[K", false),
+            (b"\x1b[2K", false),
+        ] {
+            let mut vt = Vt::new(4, 4);
+            feed(&mut vt, b"0123abcdef");
+            assert_eq!(vt.wrapped[..3], [true, true, false], "premise");
+            feed(&mut vt, erase);
+            assert_eq!(vt.wrapped[..3], [true, !whole, false], "{:?}", String::from_utf8_lossy(erase));
+            let above: String = vt.cells[4..8].iter().map(|c| c.ch).collect();
+            assert_eq!(above, "abcd", "the row above keeps its cells");
+        }
+        // On the alternate screen it is that screen's rows.
+        let mut vt = Vt::new(4, 4);
+        feed(&mut vt, b"abcdef\x1b[?1049h\x1b[Habcdef\r\x1b[J");
+        assert!(!vt.wrapped()[0] && vt.main_wrapped()[0]);
+    }
+
+    #[test]
+    fn blanks_that_went_round_the_edge_are_no_text() {
+        // What a prompt does to a line without a line break, in a tagged zone.
+        let zone = "\x1b]1936;v1;zone;k=output\x1b\\";
+        let after = |said: &str, cols: usize| {
+            let mut vt = Vt::new(cols, 4);
+            vt.set_capture_events(true);
+            drive(&mut vt, alloc::format!("{zone}{said}{}\r", " ".repeat(cols)).as_bytes());
+            vt.dirty.fill(false);
+            vt
+        };
+        let mut vt = after("a b", 8);
+        assert!(vt.wrapped[0] && vt.cells[3..8].iter().all(|c| c.span != 0), "premise");
+        drive(&mut vt, b"\x1b[J");
+        let blank = Cell::blank(vt.pal.fg, vt.pal.bg);
+        assert!(vt.cells[3..].iter().all(|c| *c == blank));
+        assert!(vt.cells[..3].iter().all(|c| c.span != 0), "a blank inside the text is text");
+        assert!(vt.dirty[0], "the row above is painted again");
+        // So a narrower screen has no row for them.
+        vt.resize(4, 4);
+        let rows: Vec<String> = vt.cells.chunks(4).map(|r| r.iter().map(|c| c.ch).collect()).collect();
+        assert_eq!(rows, ["a b ", "    ", "    ", "    "]);
+        assert_eq!(vt.cy, 1);
+        // The second half of a wide glyph is no blank, nor is a painted one.
+        let mut vt = after("ab\u{4e16}", 4);
+        assert!(vt.cells[2].attrs & ATTR_WIDE != 0 && vt.wrapped[0], "premise");
+        drive(&mut vt, b"\x1b[J");
+        assert!(vt.cells[3].span != 0 && !vt.wrapped[0]);
+        let mut vt = after("ab\x1b[41m \x1b[m", 4);
+        drive(&mut vt, b"\x1b[J");
+        assert!(vt.cells[2].span != 0 && vt.cells[3] == blank);
     }
 
     #[test]
@@ -4053,6 +4282,40 @@ keeps an arrangement, and $HOME/lib/halcyon.rc runs at every login (an empty one
         assert!(vt.cells[3].attrs & ATTR_WIDE != 0, "the left half keeps its width mark");
         assert!(vt.wrapped()[0] && !vt.wrapped()[1]);
         assert_eq!((vt.cx, vt.cy), (3, 1), "deferred at the end of the full row");
+    }
+
+    #[test]
+    fn a_shrink_keeps_the_end_of_the_cursors_line() {
+        // A carriage return leaves the cursor at the start of the line's last
+        // row; cut narrower, the line ends below the cursor.
+        let mut vt = Vt::new(10, 3);
+        vt.set_capture_events(true);
+        feed(&mut vt, b"one\r\nabcdefghijklmno\r");
+        assert_eq!((vt.cx, vt.cy), (0, 2));
+        vt.resize(4, 3);
+        // one | abcd | efgh | ijkl | mno: the cursor is on 'k'.
+        assert_eq!(lines_of(&vt), alloc::vec!["efghijklmno"], "to its last letter");
+        assert_eq!((vt.cx, vt.cy), (2, 1), "on the same cell");
+        assert_eq!(drive(&mut vt, b"").len(), 2, "what it slid past is history");
+        assert!(vt.top_continues());
+        // The same for a command line whose cursor went back to its start, in
+        // a screen that loses rows only.
+        let mut vt = Vt::new(4, 4);
+        feed(&mut vt, b"a\r\n$ abcdefgh\x1b[2A\x1b[3G");
+        assert_eq!((vt.cx, vt.cy), (2, 1));
+        vt.resize(4, 3);
+        assert_eq!(lines_of(&vt), alloc::vec!["$ abcdefgh"]);
+        assert_eq!((vt.cx, vt.cy), (2, 0));
+        // The cursor's row is never given up for the rows below it.
+        vt.resize(4, 2);
+        assert_eq!(lines_of(&vt), alloc::vec!["$ abcdef"]);
+        assert_eq!((vt.cx, vt.cy), (2, 0));
+        // Lines of their own below the cursor's move nothing.
+        let mut vt = Vt::new(4, 4);
+        feed(&mut vt, b"a\r\nb\r\nc\r\nd\x1b[2A");
+        vt.resize(4, 2);
+        assert_eq!(lines_of(&vt), alloc::vec!["a", "b"]);
+        assert_eq!((vt.cx, vt.cy), (1, 1));
     }
 
     #[test]

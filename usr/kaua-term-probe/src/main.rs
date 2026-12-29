@@ -38,6 +38,8 @@ mod storage;
 mod fund;
 #[path = "../../halcyond/src/clipboard.rs"]
 mod clipboard;
+#[path = "../../halcyond/src/spare.rs"]
+mod spare;
 #[path = "../../halcyond/src/clipbroker.rs"]
 mod clipbroker;
 #[path = "../../halcyond/src/controllers.rs"]
@@ -194,7 +196,8 @@ pub extern "C" fn rs_main() -> i64 {
         if arg == b"--readiness-failure-server" { return readiness_qualification::failure_server(); }
         if arg == b"--service-owner" { return service_owner::run(); }
         if arg == b"--readiness" { return readiness::run(); }
-        if arg == b"--storage" { return storage::run(); }
+        if arg == b"--storage" { return storage::start(); }
+        if arg == b"--storage-within" { return storage::run(); }
         if arg == b"--clipboard" { return clipboard_client::run(); }
         if arg == b"--stopped-nora" { return stopped_nora::run(); }
         if arg == b"--nora-tile" { return nora_tile::run(); }

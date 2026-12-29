@@ -531,3 +531,16 @@ spacer between its two GiB maps, which would otherwise merge into one Burrow.
 Witnesses of the growth: `pagemap.grow_keeps_every_page` (every shape, each
 page's contents read back after it) and `anon_merge.growth_crosses_every_shape`
 ([[sub-kernel-vma]]).
+
+## Nodes that are paid for already (2026-12-26, S29-518)
+
+A `struct pagemap_payer` may have a `stock` instead of the two charge functions: the nodes then come from a
+commit's pages ([[sub-kernel-burrow]], "The commit"), which have their charges, and one that a racer made
+unnecessary goes back there with its charge. `pagemap_install_from` is the install in that form. The
+occupancy count of a node from a stock is set to 0 as an allocated one's is.
+
+`pagemap_lacks(pm, idx, prev)` is how many nodes an install at `idx` would add, less those that one at `prev` would
+have added too (`SIZE_MAX` for none before it). The sum over a run of slots that only goes up is what the run adds; the caller keeps
+the last slot for each map (`struct Burrow.count_slot`), since a range may leave a map and come back. That sum is what
+`commit.costs_what_the_touches_do` holds against a program that touches the same pages. The caller holds the
+map's lock.

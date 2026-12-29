@@ -751,7 +751,21 @@ proc lc_never {{arms ""}} {
     set all {
         -re {login: logout: the home is still in use after} { lc_fail "something held the home past the logout, and login ended its server" }
         -re {devsrv: no place for the service [^\r\n]*[\r\n]} { lc_fail "the kernel's table of services is full: [string trim $expect_out(0,string)]" }
+        -re {devices: (?!the kernel leaves )[^\r\n]* leaves? [0-9]+ KiB behind} { lc_fail "a program's buffer was taken for one that a device may still go to: $expect_out(0,string)" }
         -re {joey: the system's disk: [^\r\n]*(?:not seen there|of that name)[\r\n]} { lc_fail "the start left something of the system's disk out of the tree: [string trim $expect_out(0,string)]" }
+    }
+    # No machine of a scenario has its disks on a card, so nobody may say that they are gone, but where the scenario has
+    # the loss made up (card-lost.tcl). Nothing and 0 are off, as tools/run-vm.sh has it.
+    if {![info exists ::env(THYLACINE_TEST_CARD_LOSS_AFTER)] || $::env(THYLACINE_TEST_CARD_LOSS_AFTER) in {"" 0}} {
+        append all {
+            -re {tapestryd: both disks are gone|Both disks are unavailable} { lc_fail "a machine with both its disks says that they are gone: $expect_out(0,string)" }
+        }
+    }
+    # joey goes on without a network. A guest that was given a device has lost its netd.
+    if {![info exists ::env(THYLACINE_NO_NET)] || $::env(THYLACINE_NO_NET) ne "1"} {
+        append all {
+            -ex "joey: net-2c-1 /srv/net absent" { lc_fail "the guest has a network device, and no netd serves it" }
+        }
     }
     uplevel 1 [list expect_before "$all$arms"]
 }
@@ -1120,19 +1134,33 @@ proc lc_console_is_light {phase} {
     lc_fail "the console has not the theme parchment ($phase)"
 }
 
+# What an `-ex` match found in front of the text that it waited for.
+proc lc_before {buffer wanted} {
+    return [string range $buffer 0 end-[string length $wanted]]
+}
+
 # Like lc_run_expect, but a line matching `failpat` fails the scenario
 # IMMEDIATELY instead of waiting out the timeout. For provers that print
 # their own FAIL line and return to the prompt: without a fail arm their
 # red path reports only via the timeout arm (#218 close F2 -- the warp
 # battery's red latency was the full lc_cmd_timeout). Keying a RED verdict
 # on the failure string is the safe direction of #186: a spurious match
-# turns a pass into a fail, never the reverse.
+# turns a pass into a fail, never the reverse. Whichever comes first in the
+# output decides, also when one read has both: expect takes the first arm
+# that matches anywhere, so the arm of the wanted line looks at what stood
+# in front of it. (Not the failure's arm first: some callers' `failpat` is a
+# wider form of the wanted line, or a line that a good run prints behind it.)
 proc lc_run_expect_hardfail {cmd expected failpat} {
     global lc_cmd_timeout timeout
     lc_send $cmd
     set timeout $lc_cmd_timeout
     expect {
-        -ex $expected     { lc_step "saw: output-of: $cmd" }
+        -ex $expected     {
+            if {[string first $failpat [lc_before $expect_out(buffer) $expected]] >= 0} {
+                lc_fail "hard-fail line \[$failpat\] during 'output-of: $cmd', in front of what it waits for"
+            }
+            lc_step "saw: output-of: $cmd"
+        }
         -ex $failpat      { lc_fail "hard-fail line \[$failpat\] during 'output-of: $cmd'" }
         -re {EXTINCTION:} { lc_extinction_fail "kernel extinction during 'output-of: $cmd'" }
         timeout           { lc_fail "timeout (${lc_cmd_timeout}s) waiting for \[$expected\] during 'output-of: $cmd'" }
@@ -1150,7 +1178,12 @@ proc lc_run_expect_hardfail_re {cmd expected failre} {
     lc_send $cmd
     set timeout $lc_cmd_timeout
     expect {
-        -ex $expected     { lc_step "saw: output-of: $cmd" }
+        -ex $expected     {
+            if {[regexp -- $failre [lc_before $expect_out(buffer) $expected] bad]} {
+                lc_fail "hard-fail line \[$bad\] during 'output-of: $cmd', in front of what it waits for"
+            }
+            lc_step "saw: output-of: $cmd"
+        }
         -re $failre       { lc_fail "hard-fail line \[$expect_out(0,string)\] during 'output-of: $cmd'" }
         -re {EXTINCTION:} { lc_extinction_fail "kernel extinction during 'output-of: $cmd'" }
         timeout           { lc_fail "timeout (${lc_cmd_timeout}s) waiting for \[$expected\] during 'output-of: $cmd'" }
@@ -1263,6 +1296,29 @@ proc lc_disk {what args} {
     }
     lc_step "the disk: $what"
     return $said
+}
+
+# Machines that save when a program or the shutdown asks, and not by the clock (docs/POWER-DESIGN.md 10): a scenario that
+# shows such a save would else pass without it. THYLACINE_COMMIT_INTERVAL=5 around the scenario runs it as a user's machine is.
+proc lc_saves_when_asked {} {
+    if {![info exists ::env(THYLACINE_COMMIT_INTERVAL)]} { set ::env(THYLACINE_COMMIT_INTERVAL) 0 }
+    lc_step "the pool is saved by the clock: $::env(THYLACINE_COMMIT_INTERVAL) s, 0 is never"
+}
+
+# A shell that holds what `rights` ask for: the request, the SAK, the panel, the key.
+proc lc_elevate {rights shown} {
+    lc_send "imperium $rights"
+    lc_expect "as pid" "the request is posted"
+    lc_raw_send "\001b" "the SAK"
+    lc_expect "cons: SAK (episode)" "the trusted path opens"
+    lc_expect "CONFERRING IMPERIUM" "the panel"
+    foreach name $shown { lc_expect $name "the panel names $name" }
+    lc_expect "imperium key: " "the key prompt"
+    lc_raw_send "imperium-key-michael-v1\r" "the fixture key"
+    lc_expect "Authority conferred to the requesting process." "the verdict"
+    lc_raw_send "\r" "Enter closes the panel"
+    lc_expect "imperium: conferred" "the grant is redeemed"
+    lc_expect "Thylacine textual shell" "the elevated shell"
 }
 
 # End the machine as a power cut does: at once, and nothing that is not saved is on the disk. The

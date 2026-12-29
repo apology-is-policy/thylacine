@@ -14,8 +14,15 @@
 
 extern crate alloc;
 
+#[cfg(test)]
+extern crate std;
+
+#[cfg(test)]
+mod short;
+
 pub mod apprecord;
 pub mod application;
+pub mod ballast;
 pub mod chrome;
 pub mod clipboard;
 pub mod clipbroker;
@@ -26,6 +33,7 @@ pub mod downq;
 pub mod grid;
 pub mod help;
 pub mod indicator;
+mod inks;
 pub mod inlineaccum;
 pub mod inlinecache;
 pub mod input;
@@ -45,12 +53,14 @@ pub mod paneroute;
 pub mod raster;
 pub mod select;
 pub mod session_init;
+pub mod spare;
 pub mod servicewire;
 pub mod servicepool;
 pub mod status;
 pub mod tile;
 pub mod tiles;
 pub mod transcript;
+pub mod turns;
 pub mod viewtest;
 
 /// Whether a user of this name can have a service `halcyon-<name>`: what corvus lets a new user be

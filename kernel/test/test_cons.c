@@ -59,7 +59,21 @@ static void cons_settle_mgr(void);
 // where uart_rx_init never set it -- the bug that made the console silently
 // never receive a keystroke (interactive login impossible). uart_rx_init ran
 // during boot; this reads the real PL011 CR directly.
+//
+// A board whose console we cannot drive has no such register: its output goes to memory.
 void test_uart_rx_path_enabled(void) {
+    // The harness has just printed this test's name, and nothing else prints here.
+    static const char said[] = "path_enabled ... ";
+    const struct uart_kept *const log = uart_kept();
+    const uint64_t before = log->written;
+    TEST_ASSERT(before >= sizeof(said) - 1u, "something was printed before");
+    for (u32 i = 0; i < sizeof(said) - 1u; i++)
+        TEST_ASSERT(log->text[(before - (sizeof(said) - 1u) + i) % UART_KEPT] == said[i], "what is printed is kept, wire or none");
+    if (!uart_present()) {
+        TEST_ASSERT(!uart_rx_path_enabled(), "no console, no RX path");
+        TEST_ASSERT(uart_tx_try_putc(' '), "without a console a byte is taken");
+        return;
+    }
     TEST_ASSERT(uart_rx_path_enabled(), "PL011 RX path live (CR.UARTEN|RXE)");
 }
 
@@ -122,7 +136,8 @@ static void cbr_consumer_entry(void) {
 // its SLEEPING assert, and cons.poll_deferred_wake (registered later) then
 // failed "buffered data: POLLIN not ready on re-sample" in the SAME boot -- one
 // leak, two red tests.
-static const char *cons_blocking_read_dance(struct Thread *consumer, u8 key, long want) {
+// With `by_mode` the key is a piece of a line, and a mode write hands it to the reader.
+static const char *cons_blocking_read_dance(struct Thread *consumer, u8 key, bool by_mode, long want) {
     // SMP (#20/#28 spin-until): ready() may place the consumer on a PEER CPU, so
     // ONE sched() does not guarantee it has both run AND completed its park --
     // the observed failure had ran == 1 (it ran) with state != SLEEPING (not yet
@@ -139,6 +154,10 @@ static const char *cons_blocking_read_dance(struct Thread *consumer, u8 key, lon
     // which is a scheduling transient, not a correctness difference (#28's
     // relax-to-the-real-invariant rule).
     cons_rx_input(key, false);
+    if (by_mode) {
+        if (consumer->state != THREAD_SLEEPING)            return "a piece of a line wakes nobody";
+        if (cons_set_mode_cmd("-icanon", 7, true) != 7L)   return "-icanon accepted";
+    }
     if (consumer->state == THREAD_SLEEPING)
         return "consumer still SLEEPING after cons_rx_input (lost wakeup)";
 
@@ -150,7 +169,7 @@ static const char *cons_blocking_read_dance(struct Thread *consumer, u8 key, lon
     return NULL;
 }
 
-static void cons_blocking_read(u32 mode, u8 key, long want) {
+static void cons_blocking_read(u32 mode, u8 key, bool by_mode, long want) {
     cons_test_reset();
     cons_test_set_termios(mode);
     g_cbr_ran = 0; g_cbr_ret = -1; g_cbr_byte = -1; g_cbr_exited = false;
@@ -160,7 +179,7 @@ static void cons_blocking_read(u32 mode, u8 key, long want) {
     TEST_ASSERT(consumer != NULL, "thread_create(consumer)");
     ready(consumer);
 
-    const char *err = cons_blocking_read_dance(consumer, key, want);
+    const char *err = cons_blocking_read_dance(consumer, key, by_mode, want);
 
     // Release BEFORE joining: test_kthread_join_free spins UNBOUNDED on the
     // terminal-park flag, so joining a consumer still parked in devcons_read
@@ -177,12 +196,17 @@ static void cons_blocking_read(u32 mode, u8 key, long want) {
 }
 
 void test_cons_blocking_read_wakeup(void) {
-    cons_blocking_read(CONS_TERMIOS_DEFAULT, (u8)'q', 1L);
+    cons_blocking_read(CONS_TERMIOS_DEFAULT, (u8)'q', false, 1L);
+}
+
+// A mode write that ends line mode hands the reader what was typed of the line, and wakes it.
+void test_cons_a_mode_write_wakes_a_reader(void) {
+    cons_blocking_read(CONS_ICANON, (u8)'q', true, 1L);
 }
 
 // ^D on an empty line ends the read of a sleeper, with nothing.
 void test_cons_eof_wakes_a_reader(void) {
-    cons_blocking_read(CONS_ICANON, CONS_EOF, 0L);
+    cons_blocking_read(CONS_ICANON, CONS_EOF, false, 0L);
 }
 
 void test_cons_ring_fill_drain(void) {
@@ -805,7 +829,10 @@ void test_cons_serial_silent_sak_restores(void) {
 
 // More than the console's TX ring holds.
 #define TXW_FILL_MAX 9216u
-static u8 g_txw_fill[TXW_FILL_MAX];
+static u8 *fx_txw_fill(void) {
+    static void *slot;
+    return test_fixture(&slot, TXW_FILL_MAX);
+}
 
 // What one write brought to each of the two media.
 struct media { u32 serial, screen; };
@@ -934,9 +961,9 @@ void test_cons_line_waits_for_its_room(void) {
     cons_diag_line_init(&l, bytes, sizeof bytes);
     cons_test_reset();
     (void)cons_kernel_flush();
-    for (u32 i = 0; i < TXW_FILL_MAX; i++) g_txw_fill[i] = (u8)' ';
+    for (u32 i = 0; i < TXW_FILL_MAX; i++) fx_txw_fill()[i] = (u8)' ';
     uart_test_tx_stall(true);
-    const long filled = cons_output_write(g_txw_fill, (long)cap);
+    const long filled = cons_output_write(fx_txw_fill(), (long)cap);
 
     uart_test_tx_sink(40u, NULL);
     const u32 dropped = cons_test_tx_dropped();
@@ -945,12 +972,12 @@ void test_cons_line_waits_for_its_room(void) {
     const u32 lost_read = cons_test_tx_dropped() - dropped, read = cons_test_tx_ring_count();
     cons_test_tx_ring_free(read - (n < read ? n : read), false);
     const u32 got = cons_test_tx_ring_peek(tail, sizeof tail);
-    const long again = cons_output_write(g_txw_fill, (long)(cap - got));
+    const long again = cons_output_write(fx_txw_fill(), (long)(cap - got));
     const u32 refilled = cons_test_tx_ring_count();
     cons_test_tx_ring_free(cap, true);
 
     // The role is there for the whole of the ring, also for what is pushed while it is waited for.
-    (void)cons_output_write(g_txw_fill, 200);
+    (void)cons_output_write(fx_txw_fill(), 200);
     g_lines_behind = 4u;
     uart_test_tx_sink(40u, push_a_line_behind);
     const bool held = cons_kernel_writer_begin();
@@ -1000,9 +1027,110 @@ static u32 say_a_line(const char *text, u32 *waits) {
 }
 
 static u32 say_in_a_full_ring(const char *text, u32 a_wait, void (*behind)(void), u32 *waits) {
-    (void)cons_output_write(g_txw_fill, (long)(cons_test_tx_ring_capacity() - cons_test_tx_ring_count()));
+    (void)cons_output_write(fx_txw_fill(), (long)(cons_test_tx_ring_capacity() - cons_test_tx_ring_count()));
     uart_test_tx_sink(a_wait, behind);
     return say_a_line(text, waits);
+}
+
+// The record has a line as it goes into the ring, once, and one that the full ring refuses.
+void test_cons_ring_and_record(void) {
+    static const char text[] = "cons: a line for the record\n";
+    const u32 cap = cons_test_tx_ring_capacity(), n = sizeof text;
+    const struct uart_kept *const log = uart_kept();
+    u8 bytes[64];
+    struct cons_diag_line l;
+    cons_diag_line_init(&l, bytes, sizeof bytes);
+    cons_test_reset();
+    (void)cons_kernel_flush();
+    const u64 before = log->written;
+    cons_diag_line_puts(&l, text);
+    const bool said = cons_diag_line_emit_serial(&l);
+    (void)cons_kernel_flush();
+    const u64 grown = log->written - before;
+    u32 same = 0;
+    while (same + 2u < n && log->text[(before + same) % UART_KEPT] == text[same]) same++;
+
+    for (u32 i = 0; i < TXW_FILL_MAX; i++) fx_txw_fill()[i] = (u8)' ';
+    uart_test_tx_stall(true);
+    u32 aside = uart_test_kept_aside();
+    const long filled = cons_output_write(fx_txw_fill(), (long)cap);
+    const u32 full = uart_test_kept_aside() - aside;
+    aside = uart_test_kept_aside();
+    cons_diag_line_puts(&l, text);
+    const bool refused = !cons_diag_line_emit_serial(&l);
+    const u32 kept = uart_test_kept_aside() - aside;
+    uart_test_tx_stall(false);
+    cons_test_tx_ring_free(cap, true);
+    cons_test_reset();
+
+    TEST_ASSERT(said && grown == n && same == n - 2u, "what goes into the ring is in the record, once");
+    TEST_ASSERT(filled == (long)cap && full == cap, "all that the ring took");
+    TEST_ASSERT(refused && kept == n, "and a line for which it had no room");
+}
+
+static int ring_is_empty(void *arg) {
+    (void)arg;
+    return cons_test_tx_ring_count() == 0u;
+}
+
+// A console without an interrupt has a thread that empties the ring. The wait's own condition is
+// asked again as it ends, so it needs nobody to wake it.
+void test_cons_ring_empties_by_the_clock(void) {
+    static struct Rendez r = RENDEZ_INIT;
+    cons_test_reset();
+    (void)cons_kernel_flush();
+    uart_test_tx_stall(true);
+    const long said = cons_output_write((const u8 *)"\r", 1);
+    const u32 there = cons_test_tx_ring_count();
+    uart_test_tx_stall(false);
+    if (cons_test_tx_polled())
+        for (u32 i = 0; i < 50u && !ring_is_empty(NULL); i++) (void)tsleep(&r, ring_is_empty, NULL, timer_now_ns() + 20000000ull);
+    else
+        cons_tx_drain_from_irq();
+    const u32 left = cons_test_tx_ring_count();
+    cons_test_tx_ring_free(1u, true);
+    cons_test_reset();
+    TEST_ASSERT(said == 1 && there == 1u, "a byte is in the ring, and no interrupt is on for it");
+    TEST_EXPECT_EQ(left, 0u, "it goes out all the same");
+}
+
+// Over an empty ring that thread sleeps without a clock: whoever leaves a byte there wakes it. A
+// console with an interrupt has no such thread and is lent one.
+static struct test_dying g_tx_poller;
+
+static void tx_polls(void *arg) {
+    (void)arg;
+    cons_tx_poll_main();
+}
+
+void test_cons_a_byte_left_wakes_the_clock(void) {
+    const u32 cap = cons_test_tx_ring_capacity();
+    const bool own = cons_test_tx_polled();
+    cons_test_reset();
+    (void)cons_kernel_flush();
+    uart_test_tx_stall(true);
+    bool rested = false;
+    if (own || test_dying_start(&g_tx_poller, tx_polls, NULL, /*dead_now=*/false)) {
+        TEST_YIELD_UNTIL_SOFT(cons_test_tx_poll_rests());
+        rested = cons_test_tx_poll_rests();
+    }
+    const long said = cons_output_write(" ", 1);
+    const u32 there = cons_test_tx_ring_count();
+    uart_test_tx_takes(cap);
+    if (rested) TEST_YIELD_UNTIL_SOFT(cons_test_tx_ring_count() == 0u);
+    const u32 left = cons_test_tx_ring_count();
+    uart_test_tx_stall(false);
+    cons_test_tx_ring_free(cap, true);
+    if (g_tx_poller.proc) {
+        cons_test_tx_poll_ends(true);
+        TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_tx_poller));
+        cons_test_tx_poll_ends(false);
+        test_dying_reap(&g_tx_poller);
+    }
+    cons_settle_mgr();
+    TEST_ASSERT(rested, "the thread sleeps over an empty ring");
+    TEST_ASSERT(said == 1L && there == 1u, "a byte stays in the ring, and no interrupt is on for it");
+    TEST_EXPECT_EQ(left, 0u, "the thread takes it to the wire, which goes on");
 }
 
 // The same on a wire that stands for a while, one on which what is typed is echoed all the time,
@@ -1013,7 +1141,7 @@ void test_cons_line_on_a_wire_that_stands(void) {
     u8 tail[sizeof text];
     cons_test_reset();
     (void)cons_kernel_flush();
-    for (u32 i = 0; i < TXW_FILL_MAX; i++) g_txw_fill[i] = (u8)' ';
+    for (u32 i = 0; i < TXW_FILL_MAX; i++) fx_txw_fill()[i] = (u8)' ';
     uart_test_tx_stall(true);
     cons_test_tx_ring_free(cap, true);
 
@@ -1041,9 +1169,10 @@ void test_cons_line_on_a_wire_that_stands(void) {
 
     u32 last_waits, unread_waits, known_waits;
     const u32 last = say_in_a_full_ring(text, 1u, stand_from_now_on, &last_waits);
+    const u32 aside = uart_test_kept_aside();
     u32 lost = say_a_line(text, &unread_waits);
     lost += say_a_line(text, &known_waits);
-    const u32 untouched = cons_test_tx_ring_count();
+    const u32 untouched = cons_test_tx_ring_count(), kept = uart_test_kept_aside() - aside;
     // It goes on: four bytes leave in the interrupt, which is not enough for the line.
     uart_test_tx_sink(4u, NULL);
     (void)uart_tx_drain_sync();
@@ -1067,6 +1196,7 @@ void test_cons_line_on_a_wire_that_stands(void) {
     TEST_ASSERT(last == n && last_waits != 0u, "a wire that stops loses it, and it is counted");
     TEST_ASSERT(unread_waits != 0u && known_waits == 0u, "one from which nothing went in a whole wait is not waited for again");
     TEST_ASSERT(lost == 2u * n && untouched == cap - 1u, "the lines are all that is lost");
+    TEST_EXPECT_EQ(kept, 2u * n, "and they are in the record");
     TEST_EXPECT_EQ(goes_on, 0u, "until something goes");
     TEST_ASSERT(stays == 0u, "without a ring a line goes to the wire itself");
 }
@@ -1095,8 +1225,8 @@ void test_cons_log_of_the_keeper(void) {
     // The ring is filled with no renderer there, so none of that is in the drain.
     cons_drain_close();
     uart_test_tx_stall(true);
-    for (u32 i = 0; i < TXW_FILL_MAX; i++) g_txw_fill[i] = (u8)' ';
-    (void)cons_output_write(g_txw_fill, (long)(cap + 64u));
+    for (u32 i = 0; i < TXW_FILL_MAX; i++) fx_txw_fill()[i] = (u8)' ';
+    (void)cons_output_write(fx_txw_fill(), (long)(cap + 64u));
     const u32 full = cons_test_tx_ring_count();
     opened |= cons_drain_open();
     // First as it is before the renderer silences the line, and after a BREAK on it.
@@ -2936,7 +3066,8 @@ void test_cons_drain_overflow_drops_oldest(void) {
     TEST_EXPECT_EQ(cons_test_drain_count(), 8192u, "count stays at capacity");
 
     // Drain fully: the LAST 3 bytes must be the newest ("XYZ").
-    static u8 big[8192];
+    u8 *big = test_scratch(8192);
+    TEST_ASSERT(big, "a buffer");
     long total = 0;
     while (total < 8192) {
         long r = cons_drain_read(big + total, 8192 - total);
@@ -3179,7 +3310,10 @@ void test_cons_tx_role_serializes_writers(void) {
 //       TSLEEP_TIMEDOUT arm outright instead hangs the boot here, which is the
 //       same property observed the other way round.
 //   (B) drop the `if (freed) wakeup(...)` from cons_tx_drain_from_irq -> the
-//       parked writer is never woken, times out, and returns 0 instead of 1.
+//       parked writer is never woken, and the wait for it runs out. That needs
+//       the writer's own deadline to be later: at it a sleep looks once more,
+//       finds the room, and goes on as if it had been woken.
+//       The same from cons_tx_drain_until, for tx_flush_wakes_the_writer.
 
 static volatile u32  g_txw_ran;
 static volatile long g_txw_ret;
@@ -3194,6 +3328,103 @@ static void txw_writer(void *arg) {
     g_txw_ran++;
     g_txw_ret = cons_output_write(" ", 1);   // SPACE: see the filler note below
     g_txw_ran++;
+}
+
+static void txw_fill_with_spaces(void) {
+    for (u32 i = 0; i < TXW_FILL_MAX; i++) fx_txw_fill()[i] = (u8)' ';
+}
+
+static bool txw_interrupt(void) {
+    cons_tx_drain_from_irq();
+    return true;
+}
+
+// Part (B), for each of the two drains that free room. Lifting the stall arms no interrupt, so
+// `drain` is the only one that can wake the writer.
+static void txw_woken_by(u32 cap, bool (*drain)(void)) {
+    g_txw_ran = 0;
+    g_txw_ret = -999;
+
+    // Part (A) asserts only AFTER its unstall, and this does the same --
+    // it records into locals across the stalled window and asserts once the
+    // stall is lifted. This is deliberate: TEST_ASSERT returns from the test on
+    // failure, so an assertion INSIDE the window would leave the console TX ring
+    // permanently stalled, and every later test that writes real console bytes
+    // would then block 20 ms per byte against a ring that can never drain --
+    // turning a clean FAIL into a mystery timeout. A test's failure mode must
+    // not destroy the diagnosis (#74/#85/#87 are all that bug in other clothes).
+    uart_test_tx_stall(true);
+    cons_test_tx_room_wait_far(TEST_FAR_NS);
+
+    // Fill to exactly full from this thread: every push fits, so this never
+    // parks and the role is released before the contender starts.
+    long b_filled   = cons_output_write(fx_txw_fill(), (long)cap);
+    u32  b_cnt_full = cons_test_tx_ring_count();
+    u32  waits0     = cons_test_tx_room_waits();
+
+    bool w = test_dying_start(&g_txw_slot, txw_writer, NULL, /*dead_now=*/false);
+    u32 b_waits = waits0, b_ran_parked = 0, b_cnt_parked = 0;
+    u32 b_freed = 0, b_cnt_left = 0, b_ran_silent = 0;
+    bool b_asleep = false;
+    if (w) {
+        // Wait for the PARK ITSELF, not for a proxy: "it ran and has not
+        // finished" is none, and neither is the count of the waits, which is
+        // raised before the sleep. A writer that still stands between the two
+        // finds the room below by itself.
+        TEST_YIELD_UNTIL_SOFT((cons_test_tx_room_waits() != waits0 && test_dying_parked(&g_txw_slot)) ||
+                              g_txw_ran >= 2u);
+        b_asleep     = test_dying_parked(&g_txw_slot);
+        b_waits      = cons_test_tx_room_waits();
+        b_ran_parked = g_txw_ran;
+        b_cnt_parked = cons_test_tx_ring_count();
+
+        // Now make the wake come from PRODUCTION, not from this test. Silently
+        // discard all but two bytes (wake=false, so the writer stays parked
+        // even though the ring has room -- tsleep re-checks its cond only on a
+        // wake); the real drain below then moves those two and
+        // delivers the wake under test. Two bytes is also all the filler that
+        // ever reaches the console from this test.
+        b_freed      = cons_test_tx_ring_free(cap - 2u, false);
+        b_cnt_left   = cons_test_tx_ring_count();
+        b_ran_silent = g_txw_ran;
+    }
+
+    uart_test_tx_stall(false);
+
+    // The drain runs before the assertions so the parked writer always gets its
+    // wake and completes -- otherwise a failing assertion here would strand it
+    // and the join below would have nothing to join.
+    bool b_drained  = false;
+    u32  b_ran_done = 0;
+    long b_ret      = -999;
+    if (w) {
+        b_drained  = drain();
+        TEST_YIELD_UNTIL_SOFT(g_txw_ran >= 2u);
+        b_ran_done = g_txw_ran;
+        b_ret      = g_txw_ret;
+    }
+    cons_test_tx_room_wait_far(0u);
+    cons_test_tx_ring_free(cap, true);
+    u32 b_cnt_end = cons_test_tx_ring_count();
+
+    TEST_ASSERT(w, "start the contender");
+    TEST_EXPECT_EQ((u32)b_filled, cap, "ring filled to capacity without parking");
+    TEST_EXPECT_EQ(b_cnt_full, cap, "ring full");
+    TEST_ASSERT(b_waits > waits0 && b_asleep, "the contender PARKED on the room-wait");
+    TEST_EXPECT_EQ(b_ran_parked, 1u, "parked writer has not completed");
+    TEST_EXPECT_EQ(b_cnt_parked, cap, "ring still full while parked");
+    TEST_EXPECT_EQ(b_freed, cap - 2u, "silently freed all but two bytes");
+    TEST_EXPECT_EQ(b_cnt_left, 2u, "two bytes left to drain");
+    TEST_EXPECT_EQ(b_ran_silent, 1u, "a silent free does NOT wake the writer");
+    TEST_ASSERT(b_drained, "the two bytes went out");
+    TEST_EXPECT_EQ(b_ran_done, 2u, "writer woke and completed");
+    TEST_EXPECT_EQ(b_ret, 1L,
+                   "the parked byte was written");
+    TEST_EXPECT_EQ(b_cnt_end, 0u, "filler discarded");
+
+    TEST_YIELD_UNTIL(test_dying_done(&g_txw_slot));
+    test_dying_reap(&g_txw_slot);
+    cons_settle_mgr();
 }
 
 void test_cons_tx_room_wait_and_deadline(void) {
@@ -3215,7 +3446,7 @@ void test_cons_tx_room_wait_and_deadline(void) {
     // survives lands in the boot log next to this test's own PASS line. Spaces
     // are invisible there; '.' produced a "..PASS" that reads like corruption
     // in a log whose trustworthiness is the whole reason this test exists.
-    for (u32 i = 0; i < TXW_FILL_MAX; i++) g_txw_fill[i] = (u8)' ';
+    txw_fill_with_spaces();
 
     cons_test_tx_ring_free(cap, true);
     TEST_EXPECT_EQ(cons_test_tx_ring_count(), 0u, "ring empty before the test");
@@ -3224,7 +3455,7 @@ void test_cons_tx_room_wait_and_deadline(void) {
     u32 dropped0 = cons_test_tx_dropped();
     uart_test_tx_stall(true);
     u64 t0      = timer_now_ns();
-    long ret    = cons_output_write(g_txw_fill, (long)(cap + 64u));
+    long ret    = cons_output_write(fx_txw_fill(), (long)(cap + 64u));
     u64 elapsed = timer_now_ns() - t0;
     uart_test_tx_stall(false);
 
@@ -3252,84 +3483,17 @@ void test_cons_tx_room_wait_and_deadline(void) {
                    "filler discarded -- no test padding reached the console");
 
     // --- (B) the room-wait I-9 wake -----------------------------------------
-    g_txw_ran = 0;
-    g_txw_ret = -999;
+    txw_woken_by(cap, txw_interrupt);
+}
 
-    // Part (A) asserted only AFTER its unstall, and part (B) does the same --
-    // it records into locals across the stalled window and asserts once the
-    // stall is lifted. This is deliberate: TEST_ASSERT returns from the test on
-    // failure, so an assertion INSIDE the window would leave the console TX ring
-    // permanently stalled, and every later test that writes real console bytes
-    // would then block 20 ms per byte against a ring that can never drain --
-    // turning a clean FAIL into a mystery timeout. A test's failure mode must
-    // not destroy the diagnosis (#74/#85/#87 are all that bug in other clothes).
-    uart_test_tx_stall(true);
-
-    // Fill to exactly full from this thread: every push fits, so this never
-    // parks and the role is released before the contender starts.
-    long b_filled   = cons_output_write(g_txw_fill, (long)cap);
-    u32  b_cnt_full = cons_test_tx_ring_count();
-    u32  waits0     = cons_test_tx_room_waits();
-
-    bool w = test_dying_start(&g_txw_slot, txw_writer, NULL, /*dead_now=*/false);
-    u32 b_waits = waits0, b_ran_parked = 0, b_cnt_parked = 0;
-    u32 b_freed = 0, b_cnt_left = 0, b_ran_silent = 0;
-    if (w) {
-        // Wait for the PARK ITSELF, not for a proxy. Inferring the park from
-        // "it ran and has not finished" would be both timing-dependent and
-        // vacuous if we freed a slot before the writer reached the wait. The
-        // loop exits the moment it parks, keeping us well inside the deadline.
-        TEST_YIELD_UNTIL_SOFT(cons_test_tx_room_waits() != waits0 ||
-                              g_txw_ran >= 2u);
-        b_waits      = cons_test_tx_room_waits();
-        b_ran_parked = g_txw_ran;
-        b_cnt_parked = cons_test_tx_ring_count();
-
-        // Now make the wake come from PRODUCTION, not from this test. Silently
-        // discard all but two bytes (wake=false, so the writer stays parked
-        // even though the ring has room -- tsleep re-checks its cond only on a
-        // wake); the real cons_tx_drain_from_irq below then moves those two and
-        // delivers the wake under test. Two bytes is also all the filler that
-        // ever reaches the console from this test.
-        b_freed      = cons_test_tx_ring_free(cap - 2u, false);
-        b_cnt_left   = cons_test_tx_ring_count();
-        b_ran_silent = g_txw_ran;
-    }
-
-    uart_test_tx_stall(false);
-
-    // The drain runs before the assertions so the parked writer always gets its
-    // wake and completes -- otherwise a failing assertion here would strand it
-    // and the join below would have nothing to join.
-    u32  b_ran_done = 0;
-    long b_ret      = -999;
-    if (w) {
-        cons_tx_drain_from_irq();
-        TEST_YIELD_UNTIL_SOFT(g_txw_ran >= 2u);
-        b_ran_done = g_txw_ran;
-        b_ret      = g_txw_ret;
-    }
+// The kernel's own flush frees room as well, and owes the parked writer the same wake.
+void test_cons_tx_flush_wakes_the_writer(void) {
+    const u32 cap = cons_test_tx_ring_capacity();
+    TEST_ASSERT(cap + 64u <= TXW_FILL_MAX, "filler must exceed the ring -- grow TXW_FILL_MAX");
+    TEST_ASSERT(cons_test_tx_armed(), "TX ring must be armed or this test is vacuous");
+    txw_fill_with_spaces();
     cons_test_tx_ring_free(cap, true);
-    u32 b_cnt_end = cons_test_tx_ring_count();
-
-    TEST_ASSERT(w, "start the contender");
-    TEST_EXPECT_EQ((u32)b_filled, cap, "ring filled to capacity without parking");
-    TEST_EXPECT_EQ(b_cnt_full, cap, "ring full");
-    TEST_ASSERT(b_waits > waits0, "the contender PARKED on the room-wait");
-    TEST_EXPECT_EQ(b_ran_parked, 1u, "parked writer has not completed");
-    TEST_EXPECT_EQ(b_cnt_parked, cap, "ring still full while parked");
-    TEST_EXPECT_EQ(b_freed, cap - 2u, "silently freed all but two bytes");
-    TEST_EXPECT_EQ(b_cnt_left, 2u, "two bytes left to drain");
-    TEST_EXPECT_EQ(b_ran_silent, 1u, "a silent free does NOT wake the writer");
-    TEST_EXPECT_EQ(b_ran_done, 2u, "writer woke and completed");
-    TEST_EXPECT_EQ(b_ret, 1L,
-                   "the parked byte was written -- a LOST wake in "
-                   "cons_tx_drain_from_irq would instead time out and return 0");
-    TEST_EXPECT_EQ(b_cnt_end, 0u, "filler discarded");
-
-    TEST_YIELD_UNTIL(test_dying_done(&g_txw_slot));
-    test_dying_reap(&g_txw_slot);
-    cons_settle_mgr();
+    txw_woken_by(cap, cons_kernel_flush);
 }
 
 // ---------------------------------------------------------------------------
@@ -3518,8 +3682,15 @@ static bool tud_bytes_eq(const u8 *a, const u8 *b, u32 n) {
     return true;
 }
 
-static u8 g_tu_filler[8192];
-static u8 g_tu_peek[8192];
+#define TU_BUF 8192u
+static u8 *fx_tu_filler(void) {
+    static void *slot;
+    return test_fixture(&slot, TU_BUF);
+}
+static u8 *fx_tu_peek(void) {
+    static void *slot;
+    return test_fixture(&slot, TU_BUF);
+}
 
 void test_cons_tx_unit_diag_line_atomic(void) {
     static const u8 want[] =
@@ -3527,8 +3698,8 @@ void test_cons_tx_unit_diag_line_atomic(void) {
     const u32 wl  = (u32)(sizeof(want) - 1u);
     const u32 cap = cons_test_tx_ring_capacity();
     TEST_ASSERT(cons_test_tx_armed(), "TX ring must be armed or this test is vacuous");
-    TEST_ASSERT(cap <= sizeof(g_tu_filler), "filler must cover the ring -- grow g_tu_filler");
-    for (u32 i = 0; i < sizeof(g_tu_filler); i++) g_tu_filler[i] = (u8)' ';
+    TEST_ASSERT(cap <= TU_BUF, "filler must cover the ring -- grow TU_BUF");
+    for (u32 i = 0; i < TU_BUF; i++) fx_tu_filler()[i] = (u8)' ';
 
     u8 bytes[CONS_DIAG_LINE_MAX];
     struct cons_diag_line l;
@@ -3543,31 +3714,31 @@ void test_cons_tx_unit_diag_line_atomic(void) {
     u32 d0 = cons_test_tx_dropped();
     cons_diag_line_emit(&l);
     u32  a_cnt = cons_test_tx_ring_count();
-    u32  a_got = cons_test_tx_ring_peek(g_tu_peek, sizeof(g_tu_peek));
-    bool a_eq  = (a_got == wl) && tud_bytes_eq(g_tu_peek, want, wl);
+    u32  a_got = cons_test_tx_ring_peek(fx_tu_peek(), TU_BUF);
+    bool a_eq  = (a_got == wl) && tud_bytes_eq(fx_tu_peek(), want, wl);
     u32  a_drop = cons_test_tx_dropped();
     cons_test_tx_ring_free(cap, true);
 
     // (b) room = wl - 1: dropped WHOLE. Fill with a role write that fits
     // exactly (no park), then emit.
-    long b_fill   = cons_output_write(g_tu_filler, (long)(cap - (wl - 1u)));
+    long b_fill   = cons_output_write(fx_tu_filler(), (long)(cap - (wl - 1u)));
     u32  b_before = cons_test_tx_ring_count();
     tud_build(&l, bytes, sizeof(bytes));
     cons_diag_line_emit(&l);
     u32  b_after = cons_test_tx_ring_count();
     u32  b_drop  = cons_test_tx_dropped();
-    u32  b_got   = cons_test_tx_ring_peek(g_tu_peek, sizeof(g_tu_peek));
+    u32  b_got   = cons_test_tx_ring_peek(fx_tu_peek(), TU_BUF);
     bool b_only_filler = true;
-    for (u32 i = 0; i < b_got; i++) if (g_tu_peek[i] != (u8)' ') { b_only_filler = false; break; }
+    for (u32 i = 0; i < b_got; i++) if (fx_tu_peek()[i] != (u8)' ') { b_only_filler = false; break; }
     cons_test_tx_ring_free(cap, true);
 
     // (c) room = wl exactly: lands whole; the tail of the ring is the line.
-    long c_fill = cons_output_write(g_tu_filler, (long)(cap - wl));
+    long c_fill = cons_output_write(fx_tu_filler(), (long)(cap - wl));
     tud_build(&l, bytes, sizeof(bytes));
     cons_diag_line_emit(&l);
     u32  c_after = cons_test_tx_ring_count();
-    u32  c_got   = cons_test_tx_ring_peek(g_tu_peek, sizeof(g_tu_peek));
-    bool c_tail  = (c_got == cap) && tud_bytes_eq(g_tu_peek + (cap - wl), want, wl);
+    u32  c_got   = cons_test_tx_ring_peek(fx_tu_peek(), TU_BUF);
+    bool c_tail  = (c_got == cap) && tud_bytes_eq(fx_tu_peek() + (cap - wl), want, wl);
     u32  c_drop  = cons_test_tx_dropped();
     cons_test_tx_ring_free(cap, true);
     u32 end_cnt = cons_test_tx_ring_count();
@@ -3612,14 +3783,14 @@ void test_cons_diag_line_small_buffer(void) {
             cons_diag_line_init(&l, bytes, size);
             cons_diag_line_puts(&l, text);
             bool landed = cons_diag_line_emit(&l);
-            u32  got    = cons_test_tx_ring_peek(g_tu_peek, sizeof(g_tu_peek));
+            u32  got    = cons_test_tx_ring_peek(fx_tu_peek(), TU_BUF);
             for (u32 i = size; i < sizeof(bytes); i++) if (bytes[i] != 0xa5u) bad_guard++;
             if (!landed) bad_landed++;
             if (got > size || got > full || (size > 2u && got < 3u)) bad_len++;
             if (size >= full + 2u && got != full) bad_len++;
-            if (got != 0u && (g_tu_peek[got - 1u] != (u8)'\n' || g_tu_peek[got - 2u] != (u8)'\r')) bad_end++;
+            if (got != 0u && (fx_tu_peek()[got - 1u] != (u8)'\n' || fx_tu_peek()[got - 2u] != (u8)'\r')) bad_end++;
             for (u32 i = 0; i < got && i < 12u && i + 2u < got; i++)
-                if (g_tu_peek[i] != (u8)('a' + (char)i)) bad_text++;
+                if (fx_tu_peek()[i] != (u8)('a' + (char)i)) bad_text++;
         }
     }
     cons_test_tx_ring_free(cap, true);
@@ -3646,7 +3817,7 @@ void test_cons_diag_line_small_buffer(void) {
 void test_cons_tx_unit_echo_atomic(void) {
     const u32 cap = cons_test_tx_ring_capacity();
     TEST_ASSERT(cons_test_tx_armed(), "TX ring must be armed or this test is vacuous");
-    for (u32 i = 0; i < sizeof(g_tu_filler); i++) g_tu_filler[i] = (u8)' ';
+    for (u32 i = 0; i < TU_BUF; i++) fx_tu_filler()[i] = (u8)' ';
 
     cons_test_reset();
     cons_test_echo_capture(false);
@@ -3655,16 +3826,16 @@ void test_cons_tx_unit_echo_atomic(void) {
     cons_test_tx_ring_free(cap, true);
 
     // Positive control: room = 4 -> 'a' echoes (1), the erase unit (3) fits.
-    (void)cons_output_write(g_tu_filler, (long)(cap - 4u));
+    (void)cons_output_write(fx_tu_filler(), (long)(cap - 4u));
     u32 d0 = cons_test_tx_dropped();
     (void)cons_rx_input((u8)'a', false);
     u32 p_after_a = cons_test_tx_ring_count();
     (void)cons_rx_input(0x7fu, false);
     u32 p_after_del = cons_test_tx_ring_count();
-    u32 p_got = cons_test_tx_ring_peek(g_tu_peek, sizeof(g_tu_peek));
-    bool p_tail = (p_got == cap) && g_tu_peek[cap - 4u] == (u8)'a'
-                  && g_tu_peek[cap - 3u] == (u8)'\b' && g_tu_peek[cap - 2u] == (u8)' '
-                  && g_tu_peek[cap - 1u] == (u8)'\b';
+    u32 p_got = cons_test_tx_ring_peek(fx_tu_peek(), TU_BUF);
+    bool p_tail = (p_got == cap) && fx_tu_peek()[cap - 4u] == (u8)'a'
+                  && fx_tu_peek()[cap - 3u] == (u8)'\b' && fx_tu_peek()[cap - 2u] == (u8)' '
+                  && fx_tu_peek()[cap - 1u] == (u8)'\b';
     u32 p_drop = cons_test_tx_dropped();
     cons_test_tx_ring_free(cap, true);
     cons_test_reset();                                   // line[] back to empty
@@ -3672,13 +3843,13 @@ void test_cons_tx_unit_echo_atomic(void) {
 
     // The leg: room = 3 -> 'a' echoes (room 2), the 3-byte erase unit does NOT
     // fit -> dropped WHOLE.
-    (void)cons_output_write(g_tu_filler, (long)(cap - 3u));
+    (void)cons_output_write(fx_tu_filler(), (long)(cap - 3u));
     (void)cons_rx_input((u8)'a', false);
     u32 n_after_a = cons_test_tx_ring_count();
     (void)cons_rx_input(0x7fu, false);
     u32 n_after_del = cons_test_tx_ring_count();
-    u32 n_got = cons_test_tx_ring_peek(g_tu_peek, sizeof(g_tu_peek));
-    bool n_tail = (n_got == cap - 2u) && g_tu_peek[cap - 3u] == (u8)'a';
+    u32 n_got = cons_test_tx_ring_peek(fx_tu_peek(), TU_BUF);
+    bool n_tail = (n_got == cap - 2u) && fx_tu_peek()[cap - 3u] == (u8)'a';
     u32 n_drop = cons_test_tx_dropped();
     cons_test_tx_ring_free(cap, true);
     u32 end_cnt = cons_test_tx_ring_count();
@@ -3799,7 +3970,7 @@ void test_cons_tx_unit_smp_no_tear(void) {
     u32 a_done = g_tus_a_done, b_done = g_tus_b_done, overlap = g_tus_overlap;
 
     u32 cnt  = cons_test_tx_ring_count();
-    u32 got  = cons_test_tx_ring_peek(g_tu_peek, sizeof(g_tu_peek));
+    u32 got  = cons_test_tx_ring_peek(fx_tu_peek(), TU_BUF);
     u32 drop = cons_test_tx_dropped();
     cons_test_tx_ring_free(cap, true);
     u32 end_cnt = cons_test_tx_ring_count();
@@ -3810,7 +3981,7 @@ void test_cons_tx_unit_smp_no_tear(void) {
     u32 frames = got / TUS_UNIT;
     u32 next_a = 0, next_b = 0, torn = 0;
     for (u32 f = 0; f < frames; f++) {
-        const u8 *u = g_tu_peek + f * TUS_UNIT;
+        const u8 *u = fx_tu_peek() + f * TUS_UNIT;
         u8 want[TUS_UNIT];
         bool ok = false;
         if (u[0] == (u8)'D') {
@@ -3904,11 +4075,11 @@ void test_cons_ring_claim_core_bounded_when_held(void) {
     spin_unlock(&l);
 
     TEST_ASSERT(!got, "a held lock must NOT be claimed -- the miss is the caller's cue to emit unserialized");
-    // The bound is 20 ms wall clock with an iteration backstop; 5 s is the
+    // The bound is 20 ms wall clock with an iteration backstop; this is the
     // generous ceiling that says "it returned because of the bound", not "it
     // returned because the host was fast". Returning at all is the load-bearing
     // half: an unbounded spin here never reaches this line.
-    TEST_ASSERT(dt < 5000000000ull, "the miss must return within its bound (measured >= 5 s)");
+    TEST_ASSERT(dt < TEST_YIELD_BUDGET_NS, "the miss must return within its bound");
 }
 
 void test_cons_ring_unclaimed_on_clean_boot(void) {
@@ -4021,11 +4192,21 @@ void test_cons_episode_requires_arm(void) {
 // Armed: the SAK opens the episode -- RAW forced (ICANON/ECHO/ISIG/ICRNL off,
 // ONLCR kept), the `sak` note posted to the trusted Proc, the owner unseated
 // and saved. And the POST gate: userspace cannot fake the note.
+// The trusted Proc reads its notes from a descriptor, and a thread of it runs.
 void test_cons_episode_begins_on_sak(void) {
     struct ep_fixture f;
     TEST_ASSERT(ep_setup(&f, true, true), "fixture (armed, owner)");
+    static struct Thread runs;                 // BSS-zeroed
+    runs.magic = THREAD_MAGIC;
+    runs.proc  = f.trusted;
+    runs.state = THREAD_RUNNING;
+    f.trusted->threads = &runs;
+    notes_mark_self_managing(f.trusted);
     cons_test_set_termios(CONS_TERMIOS_ALL);   // all five on: each forced-off flag observable, ONLCR's survival too
+    (void)sched_kick_watch_for_test(&runs);
     cons_test_sak_dispatch();
+    const u32 kicks = sched_kick_watch_for_test(NULL);
+    f.trusted->threads = NULL;
     const char *err = NULL;
     u32 tio = cons_test_termios();
     if (!cons_episode_active())                                          err = "armed: the SAK opened an episode";
@@ -4033,6 +4214,7 @@ void test_cons_episode_begins_on_sak(void) {
                                                                          err = "BEGIN forced RAW (ICANON/ECHO/ISIG/ICRNL off)";
     else if ((tio & CONS_ONLCR) == 0u)                                   err = "BEGIN keeps ONLCR (output translation is not input trust)";
     else if (f.trusted->notes->count != 1u)                              err = "exactly one `sak` note posted to the trusted Proc";
+    else if (kicks != 1u)                                                err = "a thread of the trusted Proc that runs is kicked";
     else if (proc_test_console_owner_pre_sak() != f.owner)               err = "the unseated owner saved for END";
     else if (proc_test_console_owner() != NULL)                          err = "the owner is NULL during the episode";
     if (!err) {
@@ -4265,16 +4447,19 @@ void test_cons_episode_freezes_nonattached_writer(void) {
 // default modes add none.
 
 #define EPL_TEXT_MAX 9216u
-static u8            g_epl_text[EPL_TEXT_MAX];
+static u8 *epl_text(void) {
+    static void *slot;
+    return test_fixture(&slot, EPL_TEXT_MAX);
+}
 static u8            g_epl_seen[1024];
 static long          g_epl_len[3];
 static volatile long g_epl_ret[3];
 static volatile int  g_epl_done;
 static volatile bool g_epl_exited;
 
-// Up to three lines, one behind the other in g_epl_text.
+// Up to three lines, one behind the other in epl_text().
 static void epl_writer_entry(void) {
-    const u8 *from = g_epl_text;
+    const u8 *from = epl_text();
     for (int i = 0; i < 3 && g_epl_len[i] > 0; i++) {
         g_epl_ret[i] = cons_log_write(from, g_epl_len[i]);
         from += g_epl_len[i];
@@ -4296,14 +4481,14 @@ static struct Thread *epl_start(long a, long b, long c) {
 // A text whose bytes tell where they stand, a line end every `line`.
 static void epl_fill(u32 n, u32 line) {
     for (u32 i = 0; i < n && i < EPL_TEXT_MAX; i++)
-        g_epl_text[i] = (i % line == line - 1u) ? (u8)'\n' : (u8)('a' + (i / 7u + i) % 26u);
+        epl_text()[i] = (i % line == line - 1u) ? (u8)'\n' : (u8)('a' + (i / 7u + i) % 26u);
 }
 
 // The capture holds exactly the first `n` bytes of the text, behind `skip` others.
 static bool epl_seen(u32 skip, u32 n) {
     if (cons_test_echo_captured(g_epl_seen, sizeof g_epl_seen) != skip + n) return false;
     for (u32 i = 0; i < n; i++)
-        if (g_epl_seen[skip + i] != g_epl_text[i]) return false;
+        if (g_epl_seen[skip + i] != epl_text()[i]) return false;
     return true;
 }
 
@@ -4415,7 +4600,7 @@ void test_cons_episode_keeps_log_lines(void) {
                                           (last[0] == (u8)'\n' && last[1] == (u8)'!')))
                                                       err = "who waited comes after them, uncut";
         else for (u32 i = 0; i < 20u && !err; i++)
-            if (g_epl_seen[1u + i] != g_epl_text[i])  err = "the lines come in their order, before the writer behind them";
+            if (g_epl_seen[1u + i] != epl_text()[i])  err = "the lines come in their order, before the writer behind them";
     }
     epl_let_go(err);
     bool joined = !w || test_kthread_join_free(w, &g_epl_exited);
@@ -4495,7 +4680,7 @@ void test_cons_episode_cuts_no_log_line(void) {
     const char *err = NULL;
     cons_test_echo_capture(true);
     cons_test_set_window_hook(epl_open_once);
-    long cut = cons_output_write(g_epl_text, 600);
+    long cut = cons_output_write(epl_text(), 600);
     if (!cons_episode_active())          err = "the episode opened inside the write";
     else if (cut != 512 || !epl_seen(0u, 512u)) err = "a descriptor's write ends short at the chunk";
     else if (cons_test_held() != 0u)     err = "and nothing of it is kept";
@@ -5204,6 +5389,49 @@ void test_cons_episode_feed_straddling_begin(void) {
     cons_test_set_window_hook(NULL);
     ep_teardown(&f);
     TEST_ASSERT(err == NULL, err ? err : "feed straddling BEGIN");
+}
+
+// A renderer offers a ^D again that a full ring refuses, and a SAK falls into the offer. The
+// renderer is refused then and drops it. The next ^D is the user's, at a job in the same line
+// mode, and ends that job's input: once, and with the first press. The control has no SAK: the
+// offer is known again, and a mode write between takes it away.
+void test_cons_episode_forgets_what_the_feed_kept(void) {
+    static const u8 end[] = { CONS_EOF };
+    static u8 buf[1024];
+    struct ep_fixture f;
+    TEST_ASSERT(ep_setup(&f, false, true), "fixture (armed)");
+    const char *err = NULL;
+    for (u32 sak = 0; sak < 2 && !err; sak++) {
+        cons_test_reset();                              // which disarms it too
+        if (proc_console_episode(f.trusted, SYS_CONSOLE_EPISODE_ARM) != 0)
+                                                        { err = "premise: armed for each round"; break; }
+        cons_test_set_termios(0u);
+        while (cons_rx_input((u8)'.', false)) { }
+        cons_test_set_termios(CONS_ICANON);
+        g_window_sak = false;
+        if (cons_feed_write(end, 1) != 0L)              { err = "premise: a full ring refuses the ^D"; break; }
+        cons_test_set_window_hook(window_open_episode);
+        g_window_sak = sak != 0;
+        long again = cons_feed_write(end, 1);
+        cons_test_set_window_hook(NULL);
+        if (again != 0L || g_window_sak)                { err = "premise: and the offer again, whatever falls into it"; break; }
+        if (sak) {
+            if (!cons_episode_active() || cons_feed_write(end, 1) != -1L)
+                                                        { err = "premise: an episode refuses the renderer"; break; }
+            (void)cons_episode_end();
+        } else {
+            (void)cons_try_drain(buf, (long)sizeof(buf));
+            (void)cons_set_mode_cmd("-icanon", 7, true);
+            (void)cons_set_mode_cmd("+icanon", 7, true);
+        }
+        long took = cons_feed_write(end, 1);
+        long got  = cons_try_drain(buf, (long)sizeof(buf));
+        if (took != 1L)                                 err = "with room the ^D is taken";
+        else if (sak && got != 0L)                      err = "after the episode a ^D ends the input, with the first press";
+        else if (!sak && got != -1L)                    err = "control: one that its line mode refused goes with that";
+    }
+    ep_teardown(&f);
+    TEST_ASSERT(err == NULL, err ? err : "a SAK inside an offer");
 }
 
 // A SAK repeated during an open episode must not replace the saved pre-SAK
@@ -6062,6 +6290,366 @@ void test_cons_caught_note_ends_slot_wait(void) {
     TEST_ASSERT(still_held, "the slot stayed its holder's: the interrupted waiter never took it");
 }
 
+// ---------------------------------------------------------------------------
+// Who wakes whom on the console: each wake here is the only one that its waiter gets.
+// ---------------------------------------------------------------------------
+
+// Whoever puts bytes into the ring also starts them on their way. The step that offers them to
+// the wire is the one that turns the interrupt on for the rest, so without it they lie there
+// until somebody else speaks. The wire is the test's: it takes what it is offered, and nothing
+// else empties the ring.
+static long g_said;
+
+static void said_echo(void) {
+    cons_test_set_termios(CONS_ECHO);
+    g_said = cons_rx_input((u8)' ', false) ? 1 : 0;
+    cons_test_set_termios(CONS_TERMIOS_DEFAULT);
+}
+static void said_write(void) { g_said = cons_output_write(" ", 1); }
+// The ring is full before the end of it.
+static void said_long(void) {
+    g_said = cons_output_write(fx_txw_fill(), (long)cons_test_tx_ring_capacity() + 1);
+}
+static void said_line(void) {
+    u8 bytes[8];
+    struct cons_diag_line l;
+    cons_diag_line_init(&l, bytes, sizeof bytes);
+    cons_diag_line_puts(&l, " ");
+    g_said = cons_diag_line_emit(&l) ? 1 : 0;
+}
+static void said_surely(void) {
+    u8 bytes[8];
+    struct cons_diag_line l;
+    cons_diag_line_init(&l, bytes, sizeof bytes);
+    cons_diag_line_puts(&l, " ");
+    cons_diag_line_say(&l);
+    g_said = 1;
+}
+static struct Proc *g_said_trusted;
+// Written only when the episode has said its own END, whose kick would take the byte along.
+static void said_kept(void) {
+    cons_test_held_hold(true);
+    cons_test_sak_dispatch();
+    g_said = cons_log_write(" ", 1);
+    if (cons_test_held() != 1u) g_said = -1;
+    (void)proc_console_episode(g_said_trusted, SYS_CONSOLE_EPISODE_END);
+    uart_test_tx_sink(0u, NULL);               // counts from here
+    cons_test_held_hold(false);
+    TEST_YIELD_UNTIL_SOFT(cons_test_held() == 0u && cons_test_held_rests());
+}
+
+void test_cons_what_is_said_goes_out(void) {
+    static const struct { void (*say)(void); const char *who; } by[] = {
+        { said_echo,   "the echo of a key" },
+        { said_write,  "a write" },
+        { said_long,   "a write longer than the ring" },
+        { said_line,   "a kernel line" },
+        { said_surely, "a kernel line that waits for room" },
+        { said_kept,   "a log line kept through an episode" },
+    };
+    enum { N = sizeof by / sizeof by[0] };
+    const u32 cap = cons_test_tx_ring_capacity();
+    long said[N];
+    u32  left[N], sunk[N];
+    u8   last[UART_TEST_TX_SUNK];
+    struct ep_fixture f;
+    TEST_ASSERT(ep_setup(&f, false, true), "fixture (armed)");
+    g_said_trusted = f.trusted;
+    txw_fill_with_spaces();
+    (void)cons_kernel_flush();
+    for (u32 i = 0; i < N; i++) {
+        uart_test_tx_stall(true);
+        uart_test_tx_sink(0u, NULL);
+        uart_test_tx_takes(cap * 2u);
+        g_said = -99;
+        by[i].say();
+        said[i] = g_said;
+        left[i] = cons_test_tx_ring_count();
+        sunk[i] = uart_test_tx_sunk(last, sizeof last);
+        uart_test_tx_stall(false);
+        cons_test_tx_ring_free(cap, true);
+    }
+    g_said_trusted = NULL;
+    ep_teardown(&f);
+    cons_settle_mgr();
+    for (u32 i = 0; i < N; i++) {
+        const long want = by[i].say == said_long ? (long)cap + 1 : 1;
+        TEST_ASSERT(said[i] == want, by[i].who);
+        TEST_ASSERT(left[i] == 0u, by[i].who);
+        TEST_ASSERT(sunk[i] == (want == 1 ? 1u : (u32)sizeof last), by[i].who);
+    }
+}
+
+// cons_diag_line_say keeps room for its line, and a writer that comes meanwhile waits for what
+// is kept. When the line is in, its kick can empty the ring: no interrupt follows, and the
+// wake that is left for the writer is that of `say` itself.
+static u32  g_room_waits_before;
+static bool g_room_writer_waits;
+
+static void room_wire_goes_on(void) {
+    cons_test_set_window_hook(NULL);
+    uart_test_tx_takes(cons_test_tx_ring_capacity() * 2u);
+}
+
+static void room_writer_comes(void) {
+    uart_test_tx_sink(1u, NULL);               // once: the line has its room now
+    if (!test_dying_start(&g_txw_slot, txw_writer, NULL, /*dead_now=*/false)) return;
+    TEST_YIELD_UNTIL_SOFT(cons_test_tx_room_waits() != g_room_waits_before &&
+                          test_dying_parked(&g_txw_slot));
+    g_room_writer_waits = cons_test_tx_room_waits() != g_room_waits_before && g_txw_ran == 1u;
+}
+
+void test_cons_line_gives_a_writer_its_room(void) {
+    static const char text[] = "cons: a line";
+    const u32 cap = cons_test_tx_ring_capacity(), n = sizeof text - 1u;
+    u8 bytes[32];
+    struct cons_diag_line l;
+    cons_diag_line_init(&l, bytes, sizeof bytes);
+    cons_test_reset();
+    (void)cons_kernel_flush();
+    txw_fill_with_spaces();
+    g_txw_ran = 0;
+    g_txw_ret = -999;
+    g_room_writer_waits = false;
+    uart_test_tx_stall(true);
+    cons_test_tx_room_wait_far(TEST_FAR_NS);
+    const long filled = cons_output_write(fx_txw_fill(), (long)(cap - n + 1u));
+    g_room_waits_before = cons_test_tx_room_waits();
+    uart_test_tx_sink(1u, room_writer_comes);
+    cons_test_set_window_hook(room_wire_goes_on);
+    cons_diag_line_puts(&l, text);
+    cons_diag_line_say(&l);
+    cons_test_set_window_hook(NULL);
+    const bool came = g_txw_ran != 0u;
+    if (came) TEST_YIELD_UNTIL_SOFT(g_txw_ran >= 2u);
+    const u32  ran = g_txw_ran;
+    const long ret = g_txw_ret;
+    const u32 left = cons_test_tx_ring_count();
+    uart_test_tx_stall(false);
+    cons_test_tx_room_wait_far(0u);
+    cons_test_tx_ring_free(cap, true);
+    if (g_txw_slot.proc) {
+        TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_txw_slot));
+        test_dying_reap(&g_txw_slot);
+    }
+    cons_settle_mgr();
+
+    TEST_EXPECT_EQ(filled, (long)(cap - n + 1u), "the ring is a byte short of the line's room");
+    TEST_ASSERT(came && g_room_writer_waits, "a writer comes and waits for what is kept");
+    TEST_EXPECT_EQ(ran, 2u, "the line is in and the ring empty: the writer goes on");
+    TEST_EXPECT_EQ(ret, 1L, "with its byte");
+    TEST_EXPECT_EQ(left, 0u, "and all is out");
+}
+
+// The manager sleeps, and who leaves it something to do wakes it: a Ctrl-C from the line, one
+// that the renderer's feed holds behind a refused line, the drain's first byte, whose
+// pollers the producer must not walk, a serial BREAK, and a Ctrl-C read while the input
+// waits in the side queue. None of these calls its service by hand.
+void test_cons_manager_is_woken(void) {
+    static const u8 behind[] = { 'x', '\n', 0x03u };
+    bool rested[5], raised[5], served[5];
+
+    cons_test_reset();
+    TEST_YIELD_UNTIL_SOFT(cons_test_mgr_rests());
+    rested[0] = cons_test_mgr_rests();
+    raised[0] = cons_rx_input(0x03u, false);
+    TEST_YIELD_UNTIL_SOFT(!cons_test_intr_pending());
+    served[0] = !cons_test_intr_pending();
+
+    cons_test_reset();
+    while (cons_rx_input((u8)0xAAu, false)) { }
+    cons_test_set_termios(CONS_ICANON | CONS_ISIG);
+    TEST_YIELD_UNTIL_SOFT(cons_test_mgr_rests());
+    rested[1] = cons_test_mgr_rests();
+    raised[1] = cons_feed_write(behind, (long)sizeof behind) == (long)sizeof behind;
+    TEST_YIELD_UNTIL_SOFT(!cons_test_intr_pending());
+    served[1] = !cons_test_intr_pending();
+
+    cons_test_reset();
+    cons_test_echo_capture(true);
+    const int opened = cons_drain_open();
+    struct Rendez r;
+    struct poll_waiter pw;
+    rendez_init(&r);
+    poll_waiter_init(&pw, &r);
+    const bool nothing = (cons_drain_poll(POLLIN, &pw) & POLLIN) == 0;
+    TEST_YIELD_UNTIL_SOFT(cons_test_mgr_rests());
+    rested[2] = cons_test_mgr_rests();
+    raised[2] = opened == 0 && nothing && cons_output_write("k", 1) == 1L;
+    TEST_YIELD_UNTIL_SOFT(pw.ready);
+    served[2] = pw.ready;
+    poll_waiter_list_unregister(&pw);
+    if (opened == 0) cons_drain_close();
+
+    cons_test_reset();
+    TEST_YIELD_UNTIL_SOFT(cons_test_mgr_rests());
+    rested[3] = cons_test_mgr_rests();
+    raised[3] = cons_rx_input(0x00u, true);
+    TEST_YIELD_UNTIL_SOFT(!cons_test_sak_pending());
+    served[3] = !cons_test_sak_pending();
+
+    cons_test_reset();
+    cons_test_set_termios(CONS_ISIG);
+    for (u32 n = 0; cons_test_side_count() == 0u && n < 4096u; n++) cons_rx_receive((u8)0xAAu, false);
+    TEST_YIELD_UNTIL_SOFT(cons_test_mgr_rests());
+    rested[4] = cons_test_mgr_rests();
+    raised[4] = cons_test_side_count() != 0u;
+    cons_rx_receive(0x03u, false);
+    TEST_YIELD_UNTIL_SOFT(!cons_test_intr_pending());
+    served[4] = !cons_test_intr_pending();
+    cons_settle_mgr();
+
+    for (u32 i = 0; i < 5u; i++) {
+        static const char *const who[5] = { "a Ctrl-C from the line", "a Ctrl-C behind a refused line",
+                                            "the drain's first byte", "a serial BREAK",
+                                            "a Ctrl-C into the side queue" };
+        TEST_ASSERT(rested[i] && raised[i], who[i]);
+        TEST_ASSERT(served[i], who[i]);
+    }
+}
+
+// The renderer's read of the drain sleeps: a byte ends it, and so does the drain's close, which
+// tells its pollers besides.
+static struct test_dying g_drain_reader;
+static volatile long g_drain_got;
+static volatile u8   g_drain_byte;
+
+static void drain_reads(void *arg) {
+    (void)arg;
+    u8 b = 0;
+    const long got = cons_drain_read(&b, 1);
+    g_drain_byte = b;
+    g_drain_got  = got;
+}
+
+static bool drain_reader_sleeps(void) {
+    g_drain_got  = -99;
+    g_drain_byte = 0;
+    if (!test_dying_start(&g_drain_reader, drain_reads, NULL, false)) return false;
+    TEST_YIELD_UNTIL_SOFT(test_dying_parked(&g_drain_reader));
+    return test_dying_parked(&g_drain_reader) && g_drain_got == -99;
+}
+
+static void drain_reader_ends(void) {
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_drain_reader));
+}
+
+static void drain_reader_gone(void) {
+    if (!g_drain_reader.proc) return;
+    if (!test_dying_done(&g_drain_reader)) {
+        test_dying_kill(&g_drain_reader);
+        drain_reader_ends();
+    }
+    test_dying_reap(&g_drain_reader);
+}
+
+void test_cons_drain_reader_is_woken(void) {
+    cons_test_reset();
+    cons_test_echo_capture(true);
+    const int opened = cons_drain_open();
+    const bool slept = opened == 0 && drain_reader_sleeps();
+    if (slept) {
+        (void)cons_output_write("k", 1);
+        drain_reader_ends();
+    }
+    const long got  = g_drain_got;
+    const u8   byte = g_drain_byte;
+    drain_reader_gone();
+
+    struct Rendez r;
+    struct poll_waiter pw;
+    rendez_init(&r);
+    poll_waiter_init(&pw, &r);
+    const bool again = opened == 0 && drain_reader_sleeps();
+    // The manager has served the first byte's edge, or its walk could be the one that is seen.
+    TEST_YIELD_UNTIL_SOFT(cons_test_mgr_rests());
+    const bool nothing = (cons_drain_poll(POLLIN, &pw) & POLLIN) == 0;
+    const bool before = pw.ready;
+    if (opened == 0) cons_drain_close();
+    const bool told = pw.ready;
+    poll_waiter_list_unregister(&pw);
+    if (again) drain_reader_ends();
+    const long end = g_drain_got;
+    drain_reader_gone();
+    cons_settle_mgr();
+
+    TEST_ASSERT(slept && got == 1L && byte == (u8)'k', "a byte ends the read");
+    TEST_ASSERT(again && nothing && !before, "a second read sleeps, and its poller has nothing");
+    TEST_ASSERT(told, "the close tells the poller");
+    TEST_EXPECT_EQ(end, 0L, "and ends the read with the end of the file");
+}
+
+// Who has the reader's slot gives it to the one that waits for it: when its own read ends, and
+// when an episode takes the console from it.
+static struct test_dying g_slot_reader[2];
+static volatile long g_slot_got[2];
+static volatile u8   g_slot_key[2];
+
+static void slot_reads(void *arg) {
+    const u32 i = (u32)(uintptr_t)arg;
+    u8 b = 0;
+    proc_mark_console_attached(current_thread()->proc);     // or an episode would hold it back
+    const long got = devcons.read(NULL, &b, 1, 0);
+    g_slot_key[i] = b;
+    g_slot_got[i] = got;
+}
+
+static bool slot_reader_sleeps(u32 i) {
+    g_slot_got[i] = -99;
+    g_slot_key[i] = 0;
+    if (!test_dying_start(&g_slot_reader[i], slot_reads, (void *)(uintptr_t)i, false)) return false;
+    TEST_YIELD_UNTIL_SOFT(test_dying_parked(&g_slot_reader[i]));
+    return test_dying_parked(&g_slot_reader[i]) && cons_test_reader_busy() && g_slot_got[i] == -99;
+}
+
+static bool slot_reads_key(u32 i, u8 key) {
+    (void)cons_rx_input(key, false);
+    TEST_YIELD_UNTIL_SOFT(g_slot_got[i] != -99);
+    return g_slot_got[i] == 1L && g_slot_key[i] == key;
+}
+
+static const char *slot_passes_on(bool vacated) {
+    cons_test_sak_dispatch();
+    if (!cons_episode_active())                         return "episode open";
+    if (!slot_reader_sleeps(0u))                        return "a reader has the slot";
+    if (!slot_reader_sleeps(1u))                        return "and a second one waits for it";
+    if (!vacated)
+        return !slot_reads_key(0u, (u8)'a') ? "the first has its key"
+             : !slot_reads_key(1u, (u8)'b') ? "the second has the slot when the first is done" : NULL;
+    // The episode's start wakes them all, and a second one that looks after the first has gone
+    // finds the slot free. So the first goes only when both sleep again: the key sends it away.
+    TEST_YIELD_UNTIL_SOFT(test_dying_parked(&g_slot_reader[0]) && test_dying_parked(&g_slot_reader[1]));
+    if (!test_dying_parked(&g_slot_reader[0]) || !test_dying_parked(&g_slot_reader[1]) ||
+        !cons_test_reader_busy())                       return "both sleep";
+    proc_revoke_console_attached(g_slot_reader[0].proc);
+    if (!slot_reads_key(1u, (u8)'k'))                   return "the second has the slot, and the key";
+    TEST_YIELD_UNTIL_SOFT(cons_test_episode_parked() == 1u);
+    return cons_test_episode_parked() != 1u ? "and the first waits for the episode's end" : NULL;
+}
+
+void test_cons_slot_goes_to_the_next_reader(void) {
+    const char *err = NULL;
+    for (u32 leg = 0; leg < 2u && !err; leg++) {
+        struct ep_fixture f;
+        TEST_ASSERT(ep_setup(&f, false, true), "fixture (armed)");
+        err = slot_passes_on(leg != 0u);
+        (void)cons_episode_end();
+        for (u32 i = 0; i < 2u; i++) {
+            struct test_dying *d = &g_slot_reader[i];
+            if (!d->proc) continue;
+            if (!test_dying_done(d)) {
+                test_dying_kill(d);
+                TEST_YIELD_UNTIL_SOFT(test_dying_done(d));
+            }
+            proc_revoke_console_attached(d->proc);
+            test_dying_reap(d);
+        }
+        ep_teardown(&f);
+    }
+    cons_settle_mgr();
+    TEST_ASSERT(err == NULL, err ? err : "the slot");
+}
+
 static long ccw_write1(void *arg) {
     (void)arg;
     return cons_output_write(" ", 1);
@@ -6134,14 +6722,14 @@ void test_cons_caught_note_ends_room_wait(void) {
     const u32 cap = cons_test_tx_ring_capacity();
     TEST_ASSERT(cap + 64u <= TXW_FILL_MAX, "filler must exceed the ring -- grow TXW_FILL_MAX");
     TEST_ASSERT(cons_test_tx_armed(), "TX ring must be armed or this test is vacuous");
-    for (u32 i = 0; i < TXW_FILL_MAX; i++) g_txw_fill[i] = (u8)' ';
+    for (u32 i = 0; i < TXW_FILL_MAX; i++) fx_txw_fill()[i] = (u8)' ';
     cons_test_tx_ring_free(cap, true);
 
     // A full ring: the one byte waits for room and the note ends the wait.
     struct Proc *p1 = test_caught_proc(true);
     u32 drops0 = cons_test_tx_dropped();
     uart_test_tx_stall(true);
-    long fill1  = cons_output_write(g_txw_fill, (long)cap);
+    long fill1  = cons_output_write(fx_txw_fill(), (long)cap);
     u32  waits1 = cons_test_tx_room_waits();
     struct test_caught_leg full = test_caught_run(fill1 == (long)cap ? p1 : NULL, ccw_write1,
                                                   NULL, NULL, NULL, true);
@@ -6155,7 +6743,7 @@ void test_cons_caught_note_ends_room_wait(void) {
     // for the second, and the write returns the count.
     struct Proc *p2 = test_caught_proc(true);
     uart_test_tx_stall(true);
-    long fill2  = cons_output_write(g_txw_fill, (long)(cap - 1u));
+    long fill2  = cons_output_write(fx_txw_fill(), (long)(cap - 1u));
     u32  waits2 = cons_test_tx_room_waits();
     struct test_caught_leg part = test_caught_run(fill2 == (long)(cap - 1u) ? p2 : NULL,
                                                   ccw_write2, NULL, NULL, NULL, true);
@@ -6192,13 +6780,13 @@ void test_cons_short_write_mirrors_what_went_out(void) {
     TEST_ASSERT(cap + 64u <= TXW_FILL_MAX, "filler must exceed the ring -- grow TXW_FILL_MAX");
     TEST_ASSERT(cons_test_tx_armed(), "TX ring must be armed or this test is vacuous");
     TEST_ASSERT(!cons_test_serial_silent(), "serial must be loud, or the drain takes all");
-    for (u32 i = 0; i < TXW_FILL_MAX; i++) g_txw_fill[i] = (u8)' ';
+    for (u32 i = 0; i < TXW_FILL_MAX; i++) fx_txw_fill()[i] = (u8)' ';
     cons_test_tx_ring_free(cap, true);
 
     // A caught note, nothing out.
     struct Proc *p1 = test_caught_proc(true);
     uart_test_tx_stall(true);
-    long fill1 = cons_output_write(g_txw_fill, (long)cap);
+    long fill1 = cons_output_write(fx_txw_fill(), (long)cap);
     int  arm1  = cons_drain_open();
     u32  d1a   = cons_test_drain_count();
     struct test_caught_leg full = test_caught_run(fill1 == (long)cap && arm1 == 0 ? p1 : NULL,
@@ -6212,7 +6800,7 @@ void test_cons_short_write_mirrors_what_went_out(void) {
     // A caught note, one byte out.
     struct Proc *p2 = test_caught_proc(true);
     uart_test_tx_stall(true);
-    long fill2 = cons_output_write(g_txw_fill, (long)(cap - 1u));
+    long fill2 = cons_output_write(fx_txw_fill(), (long)(cap - 1u));
     int  arm2  = cons_drain_open();
     u32  d2a   = cons_test_drain_count();
     struct test_caught_leg part = test_caught_run(fill2 == (long)(cap - 1u) && arm2 == 0 ? p2 : NULL,
@@ -6225,7 +6813,7 @@ void test_cons_short_write_mirrors_what_went_out(void) {
 
     // The #67 deadline, one byte out: this thread writes, and no note is posted.
     uart_test_tx_stall(true);
-    long fill3 = cons_output_write(g_txw_fill, (long)(cap - 1u));
+    long fill3 = cons_output_write(fx_txw_fill(), (long)(cap - 1u));
     int  arm3  = cons_drain_open();
     u32  d3a   = cons_test_drain_count();
     long rc3   = cons_output_write("  ", 2);
@@ -6273,7 +6861,7 @@ void test_cons_congested_write_whole_in_drain(void) {
     TEST_ASSERT(cap + 64u <= TXW_FILL_MAX, "filler must exceed the ring -- grow TXW_FILL_MAX");
     TEST_ASSERT(cons_test_tx_armed(), "TX ring must be armed or this test is vacuous");
     TEST_ASSERT(!cons_test_serial_silent(), "serial must be loud, or the drain takes all");
-    for (u32 i = 0; i < TXW_FILL_MAX; i++) g_txw_fill[i] = (u8)' ';
+    for (u32 i = 0; i < TXW_FILL_MAX; i++) fx_txw_fill()[i] = (u8)' ';
     cons_test_tx_ring_free(cap, true);
     g_cdw_ran = 0u;
     g_cdw_ret = -999;
@@ -6285,7 +6873,7 @@ void test_cons_congested_write_whole_in_drain(void) {
     cons_diag_line_puts(&l, "q\n");
 
     uart_test_tx_stall(true);
-    long fill   = cons_output_write(g_txw_fill, (long)(cap - 2u));
+    long fill   = cons_output_write(fx_txw_fill(), (long)(cap - 2u));
     int  arm    = cons_drain_open();
     u32  waits0 = cons_test_tx_room_waits();
     struct Thread *w = (fill == (long)(cap - 2u) && arm == 0)
@@ -6374,7 +6962,7 @@ void test_cons_caught_note_frozen_retry_waits(void) {
 // every later writer shares and none re-initialises over a live one, so there
 // is no release.
 bool test_cons_owns_thread(const struct test_dying *d) {
-    return d == &g_txw_slot;
+    return d == &g_txw_slot || d == &g_tx_poller || d == &g_drain_reader || d == &g_slot_reader[0] || d == &g_slot_reader[1];
 }
 
 // /dev/seat's readiness: what the service was not told yet, whoever changed it, and
@@ -6442,8 +7030,12 @@ void test_cons_graphical_seat_poll(void) {
     SEAT_CHECK(proc_seat_op(service, SEAT_CLIENT, &m) == 0 && m.sequence == 0 &&
                proc_seat_poll(service, POLLIN, NULL) == 0, "told, it is none");
 
-    // What the service did itself and was answered is no news; the deadline it set is due.
+    // What the service did itself and was answered is no news; the deadline it set is due, and
+    // a poll that sleeps already, on another thread, is told to look for it.
+    SEAT_CHECK(seat_test_flagged(service, &pw, &k) && k.due_ns == 0, "a poll with no deadline yet");
     SEAT_CHECK(seat_test_chord(service, &generation) && seat_test_told(service, SEAT_QUIESCING), "the chord");
+    SEAT_CHECK(pw.ready, "is told that there is one now");
+    poll_waiter_list_unregister(&pw);
     SEAT_CHECK(seat_test_flagged(service, &pw, &k) && k.due_ns == proc_test_seat_deadline(NULL),
                "the takeover's deadline falls due");
     poll_waiter_list_unregister(&pw);
@@ -6473,9 +7065,19 @@ void test_cons_graphical_seat_poll(void) {
     SEAT_CHECK(proc_seat_poll(service, POLLIN, NULL) == POLLIN, "an expired phase is news before anybody asks");
     SEAT_CHECK(seat_test_told(service, SEAT_FAILED), "the status applies it");
     SEAT_CHECK(seat_test_flagged(service, &pw, &k) && k.due_ns == 0, "a failed seat has no deadline");
-    poll_waiter_list_unregister(&pw);
     SEAT_CHECK(seat_test_recover(service, generation) && proc_seat_poll(service, POLLIN, NULL) == 0,
                "recovered and answered");
+    SEAT_CHECK(pw.ready, "and a poll that sleeps already looks again");
+    poll_waiter_list_unregister(&pw);
+
+    // Corvus asks behind the deadline: that fails the seat, and the service hears of it.
+    SEAT_CHECK(seat_test_chord(service, &generation) && seat_test_told(service, SEAT_QUIESCING), "a second chord");
+    SEAT_CHECK(seat_test_flagged(service, &pw, &k), "quiet before its deadline");
+    proc_test_seat_expire();
+    seat_zero(&m, sizeof(m));
+    (void)proc_seat_op(f.trusted, SEAT_QUERY, &m);
+    SEAT_CHECK(seat_test_news(service, &pw), "a phase that somebody else ends is news");
+    SEAT_CHECK(seat_test_told(service, SEAT_FAILED) && seat_test_recover(service, generation), "told, and recovered");
 cleanup:
     poll_waiter_list_unregister(&pw);
     if (pid > 0) { __atomic_store_n(&g_epd_state, 2, __ATOMIC_RELEASE); (void)epd_reap(pid); }

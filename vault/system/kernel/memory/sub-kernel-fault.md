@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md", "docs/EXEC-LOAD-DESIGN.md"]
 created: 2026-08-03
-updated: 2026-12-25
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -69,6 +69,12 @@ boot-CPU idle stack, current thread's kstack — four distinct messages, because
 wild stack pointer landing in the wrong guard reads as an overflow of a stack
 that provably could not have overflowed, and that ambiguity cost a debugging
 session.
+
+*A low address has a kernel name only while the first map stands* (`in_first_map`, 2026-12-28).
+Until the last CPU is up the image is mapped at its own place in memory too, and a fault there is
+the guard's or the image's. Later such an address is a program's or a NULL with an offset; on a
+board with memory from 0 on the image lies at 0x80000, where these fall, and they were called a
+stack overflow or a W^X violation. `fault.low_addresses_are_not_the_kernels` holds it.
 
 *A wild CPU index is clamped to 0 rather than skipped*, so the guard stays live
 under exactly the corruption it exists for instead of disabling itself.
@@ -291,7 +297,7 @@ now.
 | anonymous | contiguous chunk; offset arithmetic | the ordinary case |
 | **code** | *identical to lazy-anonymous* (B-2a; identical to anonymous before) | I-42/JIT: two aliases of one region, each installing at **its own** VMA prot; the commit invalidates the I-cache over the new page first. A sealed region (B-2b) has one alias, EXEC alone, and its pages are resident from creation: step 2 refuses a load or store of it, and a fetch hits the resident page and installs an execute-only leaf with no sync |
 | MMIO | device PA + offset, device attributes | |
-| DMA | every page resolved through `kobj_dma_pa_at` (a weave is a SKEIN of blocks since 2026-09-09; `Burrow.pa` is 0 for a DMA Burrow, deliberately), cacheable | coherent on this platform's transports |
+| DMA | every page resolved through `kobj_dma_pa_at` (a weave is a SKEIN of blocks since 2026-09-09; `Burrow.pa` is 0 for a DMA Burrow, deliberately), cacheable, or `NORMAL_NC` for a buffer from the memory that a board keeps for its devices (`KObj_DMA.uncached`, [[sub-kernel-devmem]]) | coherent on the virtio transports; that region's devices do not see the caches |
 | **HOSTMEM** | PCI BAR PA + offset, **host-dictated** MAIR attr | Warp-6 V-2: a hostmem subrange; `kobj_pci` non-NULL is the liveness guard |
 | file-backed | sparse per-slot pages in the pagemap, demand-read | the arm that sleeps; a cached image's nodes are uncharged (`as = NULL`), a private image's go through its payer record with its pages (vote 124); each LEAF it installs is charged to the holder unless the mapping is the payer's (`addrspace_charge_file`; the round-2 close) |
 | lazy-anonymous | allocate + zero + install-once under the lock; the map's nodes charged and allocated by the install outside `v->lock` | no backing read, so no slow path |
@@ -619,8 +625,10 @@ the payer one page while it sleeps, under a three-page window: it lands),
 
 ### Shared anonymous memory: the payer pays the mint, a sharer pays its leaf (2026-11-14; operator votes 117 + 119)
 
-A waterhole has no arm: its leaves are all there from the map to the unmap
-([[sub-kernel-waterhole]]), so the peer probe answers whatever the prot admits.
+An eager block, a device's window, a DMA buffer, host memory and a waterhole share one arm, which asks
+`burrow_pages_there` ([[sub-kernel-burrow]]) for the page and its attribute. Their leaves are there from the map on
+(`burrow_fill`), so the peer probe answers whatever the prot admits, and what reaches the arm is a page that exec mapped
+or a leaf that a protect or an unmap took out.
 
 The `BURROW_TYPE_ANON_SHARED` arm is demand-zero like lazy-anonymous and runs
 entirely under the held `as->lock` (no slow path), with three differences.
@@ -719,6 +727,15 @@ there. `protect.file_pagein_racing_protect_bails_{single,cluster}` interpose
 the protect from inside the stub `dev->read` (the same stand-in the #190
 geometry-shift pair uses) and assert no PTE, the slot resident, and a raise
 back to R resolving with no second read.
+
+## A touch whose page is paid for (2026-12-26, S29-518)
+
+The arms are `demand_vma_locked(p, vma, fi, freq, stock)`; `demand_page_locked` looks the mapping up and calls it with no
+stock. A commit ([[sub-kernel-burrow]]) calls it through `userland_put_in(p, vma, vaddr, stock)`, as a
+write to that page. The three places that take a page for the space then take it from the stock: the page of a
+demand-zero touch or the copy of a shared one (`touch_page_new`), a node of the map, a page
+table. A page that a sibling made unnecessary goes back with `touch_page_back`, and must still be zero. A page
+taken from a stock is charged nowhere, for it has its charges already.
 
 ## Error paths
 

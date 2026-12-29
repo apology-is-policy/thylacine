@@ -19,13 +19,13 @@ code:
   - tools/interactive/serial-listen.py
   - tools/interactive/test-serial-bridge.py
   - tools/interactive/ls-halcyon-session-instrument.exp
-  - tools/interactive/ls-halcyon-session-boosty.exp
   - tools/interactive/ls-halcyon-clipboard.exp
   - tools/interactive/ls-halcyon-clipboard-async.exp
   - tools/interactive/ls-nora-stopped-copy.exp
   - tools/interactive/ls-ut-paste.exp
   - tools/interactive/ls-halcyon-paste-flow.exp
   - tools/interactive/ls-halcyon-session-media.exp
+  - tools/interactive/ls-halcyon-session-short.exp
   - tools/interactive/ls-halcyon-session-dosbox.exp
   - tools/interactive/ls-halcyon-session-route.exp
   - tools/interactive/pci-net-load.exp
@@ -50,6 +50,7 @@ code:
   - tools/interactive/ls-gfx-quake.exp
   - tools/interactive/ls-gfx-session-image.exp
   - tools/interactive/ls-gfx-throttle.exp
+  - tools/interactive/ls-gfx-windows.exp
   - tools/interactive/manual.exp
   - tools/interactive/ls-gfx-gl.exp
   - tools/interactive/ls-gfx-panes.exp
@@ -66,7 +67,7 @@ locks: []
 abis: []
 design: ["docs/LIFE-SUPPORT.md"]
 created: 2026-08-01
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -171,6 +172,11 @@ qualify a thirty-two-controller/multiple-session allocation guarantee.
   fails some, so a pass after a failed attempt keeps rc 0 but prints
   `LS-CI: UNEXPLAINED` and the scenario's name after the verdict, on both exits.
   Each failed attempt's evidence stays in `ls-ci-<name>.attempt<N>.{log,steps}`.
+- An attempt whose scenario passed fails all the same when the console says that a program's buffer was lost
+  (`devices: NAME leaves N KiB behind`, [[sub-substrate-gates]]).
+- `ls-gfx-windows` opens and closes a small window and ten of the whole display, 117 MiB in turn, and compares `/ctl/memory` before and after: what is
+  free has come back, and `given` has not grown. A first form wanted no such line at all, and was red on a good kernel: the kernel's own tests leave some pages behind on
+  purpose. The small one matters, for a large one is in several pieces and has no one address that `SYS_DMA_MAP` could tell.
 - A needle reads one console write. The kernel keeps one write whole against other
   writers and promises nothing between two, so a needle across two can miss when
   another process's line lands inside. `tools/check-console-lines.py`, run by
@@ -178,6 +184,8 @@ qualify a thirty-two-controller/multiple-session allocation guarantee.
   passes an argument on to expect, or through a variable set to a literal, and its
   last line counts the ones it cannot read. It does not see a line whose text is all
   variable with its newline written separately, nor a writer helper it does not name.
+  It also refuses each `fmt::Write` whose `write_str` is a `t_putstr`, wherever that
+  stands: such a one writes every line in the pieces of its format string.
 - `sak_glass.py` takes the trusted screen's ground colour from Lictor's `render.rs`, by
   the text of `BG`'s declaration. `build.sh` runs it without a capture, so a declaration
   it cannot find fails the build and not the four scenarios that read the glass.
@@ -531,8 +539,13 @@ build's own host file server and runs `stratum-fs` commands on it, as the system
 scenario takes the image from `THYLACINE_POOL_IMG`, its slot's own copy, never the baked one. It cuts
 the power with QEMU's own quit key and waits for the end of the file: `lc_vm_kill` ends only a machine
 behind the serial bridge, and a second machine must not start on a disk the first still has. What a
-guest's shell writes is not on the disk until something syncs (the file server saves on request
-only), so it saves a file with `mv` between two file servers before the cut. The tool refuses an
+guest's shell writes is on the disk about 6 seconds later, and before that only when something syncs,
+so it saves a file with `mv` between two file servers before the cut. A scenario that cuts the power to
+see that a program has synced switches the clock off (`lc_saves_when_asked`, which sets
+`THYLACINE_COMMIT_INTERVAL` to 0 for `run-vm.sh`; a value from outside stands): `ls-corvus-kept`,
+`ls-first-start`, `ls-nora-kept`, and `ls-power` for the shutdown's own save. `ls-power-cut` shows the clock, the kernel's and the file
+server's apart. Only the system creates a file on its own mount (`dev9p_create_admits`: an imperium gives a right and changes no
+principal), so it writes to three files that the bake puts in `/var/lib/power-cut`. `lc_elevate` gives a scenario a shell that holds what it asks for. The tool refuses an
 image that a machine has open: it asks for an fcntl lock itself, since QEMU's lock and the file
 server's do not see each other on Linux, and `qemu-img info` does not refuse on macOS. The lock lasts
 as long as the script or its server does, and is gone when the script returns. The library
@@ -542,7 +555,8 @@ has the four steps for any scenario: `lc_pool`, `lc_disk`, `lc_cut_power` and `l
 All lanes read one `system.img` (`lc_system_disk`), since no machine can write to it. `ls-system-disk` gives the pool
 a file of the host owner's in a directory of the system's, takes it away again, and holds the disk's sum after three
 starts against the one before. `ls-system-disk-no` starts without that disk, without the pool, with a disk of zeros and
-with one of another build: each start has to say its line and end. It needs no login, so any image will do.
+with one of another build: each start has to say its line and end, and to leave the pool's file as it was. The last start is a
+good one, which does write to the pool: the look at the file's time can see that. It needs no login, so any image will do.
 
 `ls-lean-accounts` is for an image without the start's probes and skips on any other.
 `tools/check-production.sh --all` bakes one, runs it, and takes only its PASS for a pass: a default
@@ -675,6 +689,13 @@ per full gate ≈ 3 s against a run measured in tens of minutes.
      The loop now waits for all three; the 6 s bound and the three distinct
      failure messages are unchanged, so a prompt that never completes still
      fails by name.
+     Which line came first is state too: `expect` takes the first arm that
+     matches anywhere in what one read brought, so `lc_run_expect_hardfail`
+     and its `_re` form look in front of the line that they wait for before
+     they pass (`lc_before`, 2026-12-29). A failure line printed first had
+     passed whenever both came in one read. A caller's failure pattern may
+     still be a wider form of the wanted line, or one that a good run prints
+     behind it.
   3. **On a console-renderer image the transcript mirrors the console, so the
      gate may COUNT rows but never assume them.** Every daemon witness is a
      transcript row (kernel #76 routes `SYS_PUTS` to the bound renderer). The
@@ -862,6 +883,18 @@ manual output for visual review. `gfx_media.py` counts strongly coloured pixels
 while excluding the neutral/amber chrome. This gate is being verified; capture
 creation alone is not a claim of correct manual layout.
 
+`ls-halcyon-session-short` sends images while the machine has little memory left. Only a session that login starts has the
+channel for images, so no account of its own can hold such a session: `capacity-probe image`, which sends them, holds the machine's
+memory as well, all but what a line `free N` leaves. It asks that an image as large as there is room for is taken, that with no
+memory left, the session's ballast gone, the program is told `ENOMEM` at the first byte, and that an image is taken again
+afterwards. That a session without its ballast takes none whatever the room is, only a host test shows (`ImageLimits::of`).
+Its terminals open while there is memory, so one that ends or says that it lacks some fails the scenario; `ls-halcyon-ballast`
+lets only those end that said so when they began, by the pid that `kaua-term` and halcyond both name (S29-632). What it lets grow under
+the limit is the history of a terminal that is empty then: one that has printed for five seconds is at its tile's share and
+asks for nothing, so there is nothing to refuse (S29-784). It goes by what the programs have said, whichever wait read the
+line, for the session's word can stand before the one that is waited for (S29-787). And it counts that history's rows three
+times: at the limit, three seconds later, when there may be no more, and with the limit gone, when there have to be.
+
 `pci-net-load` drives the existing netperf NIC workload against a bounded
 loopback peer: 200 immediate and delayed round trips, 40 connections, and an
 8 MiB sink transfer. The host independently verifies all payload bytes and EOF;
@@ -880,28 +913,6 @@ The fixture must use the explicit CI image (`HALCYON_SESSION=n`): automatic
 Halcyon login consumes the serial session and invalidates these serial-driving
 scenarios. The updated harness comment removes the obsolete Linux-only server
 restriction. Native Haul tests also pass 53/53 including live server interop.
-
-## The browser's window in a tile
-
-`ls-halcyon-session-boosty` starts `/webkit/boosty` from a session's shell over
-`/webkit/tests/window.html`, a page whose title says what reached it. The
-session's status line prints the title of the tile in front, so the page answers
-through the serial log. The scenario checks the size after a zoom, typed text in
-a field that was clicked, a followed link, Alt+Left, a page from the guest's own
-`httpd`, a port where nobody listens, and the end: status 0 and no process of
-the engine left. `eats.html` takes 16 MB after 16 MB and says so in its title;
-its process has to end between 64 and 512 MB, the browser goes on, and a tab
-without a page goes by its address again, which is how the log shows the end.
-The second page, as `pagepaint` paints it in the guest at the tile's size, has
-to be what the tile showed, pixel for pixel (`boosty-same.py`). For TLS the host runs `boosty-peer.py`, whose certificate comes
-from an authority made for the run. The browser refuses it first, which the
-server hears as the alert `UNKNOWN_CA` and no request; then the shell binds a
-directory with that authority over `/etc/ssl/certs`, and the same address shows
-its page. `boosty-look.py` finds the page in a screendump by the colour
-of its ground, which gives the clicks their origin and shows that the page fills
-the tile. It needs an image with the browser, the session and the Instrument
-profile, and skips on any other; `WINDOWPAGE` in the pool's contents is its
-lever. The scenario has not run in a guest yet.
 
 ## Per-attempt pool fallback and readiness witness
 

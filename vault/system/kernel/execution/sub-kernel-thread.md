@@ -9,7 +9,7 @@ guarded-by: [inv-i21, inv-i31, inv-i32, inv-i44, inv-i48]
 validated-by: [gate-smp, spec-thread-reap]
 locks: [lock-proc-threads, lock-proc-table]
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -113,6 +113,9 @@ pages, contiguous only in that address space, with `ctx.sp` starting at the top.
 so the release reads the pages back from the PTEs. A frame bound for the guard is
 caught at the 0x200 vector ([[sub-kernel-exception]]), which is why the span is twice
 the stack and aligned to itself: one bit tells the halves apart.
+
+**The range's size follows the RAM that is used**, `RAM_USED_MAX` (8 GiB, `mm/rammap.h`),
+and not the reach of the direct map: RAM runs out before slots do, and an assertion says so.
 
 **Slots.** `g_kstack_slots` holds a bit per span and a `u64` per L3 table's worth of
 stacks (64), taken lowest first under `g_kstack_lock`, so the tables in use follow the
@@ -295,7 +298,10 @@ terminal ([[sub-kernel-jobctl]]): the resume sets it under `threads_lock` before
 asks; since 2026-12-25
 `stop_gives_up` (a `u8` of three values, the last byte of that hole): a stop ends the
 handshake its thread is in instead of parking it there, for the one who opens a service's
-name for everybody that waits ([[sub-kernel-ninep-attach]]); and since
+name for everybody that waits ([[sub-kernel-ninep-attach]]); since 2026-12-28
+`stop_held` (a `bool`, the last byte beside `note_holds_copies`): a stop waits for what the thread does while
+it stands, so none of its sleeps parks or unwinds for one ([[sub-kernel-rendez]]); only a flush of held
+writes sets it, with save and restore ([[sub-kernel-ninep-dev9p]]); and since
 2026-09-30 `note_claim` (a u16 since 2026-11-02, beside `last_cpu`, when `usr2` took a
 bit no byte holds, as `note_target` and `note_direct` did in place), the caught-note
 families this thread has claimed, which

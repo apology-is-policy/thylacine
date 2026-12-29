@@ -1910,7 +1910,10 @@ static inline long t_console_open(void) {
 // the underlying PA. The PTEs are installed lazily on first access
 // (demand-paging). Returns the buffer's PA (always non-negative since
 // PA fits in 40 bits at v1.0) on success, -1 on validation failure
-// (cap-missing, bad handle, prot validation, vaddr alignment, OOM).
+// (cap-missing, bad handle, prot validation, vaddr alignment, OOM), and
+// -T_E_NOMEM when no more addresses may be told to this driver or there is no
+// memory for the mapping: nothing is mapped then. -2 (SYS_DMA_MAP_PA_SCATTERED)
+// is no failure: the buffer IS mapped and has no one address to tell.
 //
 // The driver embeds the returned PA into device-visible descriptors
 // (e.g., VirtIO virtqueue desc.addr fields). Pinned by
@@ -2707,7 +2710,7 @@ static inline long t_stat_path(const char *path, size_t path_len,
 // (a dev9p flow-data or tapestry weave fid) into the caller's address space
 // (Weft-6a; SYS_WEFT_MAP). The kernel issues the lazy Tweft on first use,
 // joins the server's share_id to the pinned Burrow, and maps it RW (never
-// executable). Returns the mapped VA (> 0) or -1. Idempotent per fid; the
+// executable). Returns the mapped VA (> 0), -ENOMEM (no room) or -1. Idempotent per fid; the
 // mapping drops at the fid's close (the weave-clunk-unmap contract) or the
 // Proc's reap.
 __attribute__((always_inline))

@@ -5,7 +5,7 @@
 # A run that goes back comes in two kinds: kept, where WebKit may show a page again as it stood when the user left it, and fresh, where it has to load it.
 set -uo pipefail
 b=$1; here=$(cd "$(dirname "$0")" && pwd); mkdir "$2" || exit 1; d=$(cd "$2" && pwd); shift 2; only=" $* "; red=0; server=
-trap '[ -z "$server" ] || kill "$server" 2> /dev/null; echo "WALK END $red red"' EXIT
+trap '[ -z "$server" ] || kill $server 2> /dev/null; echo "WALK END $red red"' EXIT
 export HOME=$d/home; one=$d/one two=$d/two; mkdir -p "$one/sub" "$two" "$HOME/lib/webkit"; cd "$d" || exit 1
 cat > one/a.html <<'PAGE'
 <!DOCTYPE html><title>...</title><body><form><input name="words"></form><script>
@@ -17,7 +17,9 @@ PAGE
 for p in one/b.html one/sub/c.html two/b.html plain.html home/a.html; do cp one/a.html "$p"; done; ! grep -n 'of the web' "$here/taken.html" || { red=1; echo "WALK RED taken.html: it says what a local page's process may not be told"; exit 1; }; cp "$here/taken.html" .; cp taken.html one/; cp taken.html home/; for p in . one two; do cp "$here/stores.html" $p/; done
 for p in one/files-beside.js home/beside.js home/lib/other.js home/lib/webkit/own.js; do echo 'window.wasRead = true;' > "$p"; done; printf chosen > one/chosen.txt
 python3 "$here/takenserve.py" "$d" > port.txt 2> server.log & server=$!
-for _ in $(seq 100); do [ -s port.txt ] && break; sleep .1; done; port=$(cat port.txt); [ -n "$port" ] || { red=1; echo "WALK RED server: it did not start"; exit 1; }
+# The same websites once more, on another port.
+python3 "$here/takenserve.py" "$d" > port2.txt 2> server2.log & server+=" $!"
+for _ in $(seq 100); do [ -s port.txt ] && [ -s port2.txt ] && break; sleep .1; done; port=$(cat port.txt) port2=$(cat port2.txt); [ -n "$port" ] && [ -n "$port2" ] || { red=1; echo "WALK RED server: it did not start"; exit 1; }
 web=http://localhost:$port L=file://$one/taken.html its="port=$port&to=$one/taken.html&from=$one/files-beside.js"
 
 runs=()
@@ -27,7 +29,7 @@ run() {
     local n=$1 taken=${2-} kind kinds=kept; [ "$only" = "  " ] || [[ $only == *" $n "* ]] || { cat > /dev/null; return 0; }
     cat > "$n.run"; if grep -qE '^(back|forward|go=)' "$n.run" || [ "$n" = hurries ]; then kinds="kept fresh"; fi
     # Their server gives a page once.
-    case $n in stays | stays-here | overtaken | adds-on | reloads-on | ends-on | crosses | drops* | replaces-* | writes-on | poses) kinds=fresh;; leaves-on) kinds=kept;; goes-out | stores) kinds="kept stored";; esac
+    case $n in stays | stays-here | overtaken | adds-on | reloads-on | ends-on | crosses | drops* | replaces-* | writes-on | poses) kinds=fresh;; leaves-on) kinds=kept;; goes-out | stores | reopens-cache) kinds="kept stored";; fills-frame | remembers | counted-local | stores-vary | clears-together) kinds=stored;; saves-together) kinds="kept stored";; idle-shared | idle-install) kinds=fresh;; esac
     for kind in ${WALK_KINDS:-$kinds}; do [ ${#runs[@]} -lt 4 ] || all; one "$n" "$kind" $taken & runs+=("$! $n-$kind"); done
 }
 one() {
@@ -325,6 +327,15 @@ open=$web/stores.html => stores localhost: nothing | web/stores.html | - | 3/3
 open=$other/stores.html => ~stores 127\.0\.0\.1: nothing \| $o/stores\.html \| - \| 4/4
 open=$web/stores.html => ~stores localhost: session local base( cache)? \| web/stores\.html \| - \| 5/5
 STEPS
+# Each reload starts with an empty memory cache. The page's new save must actually be readable and replaceable.
+readback="document.title = '...'; caches.open('kept').then(async c => { const key = 'http://localhost/kept', read = async () => (await c.match(key)).text(); const first = await read(); await c.put(key, new Response('again')); document.title = first + ' then ' + await read(); }).catch(e => { document.title = e.name; })"
+run reopens-cache <<STEPS
+open=file://$one/stores.html => stores one: nothing | /one/stores.html | /one/ | 1/1
+reload => stores one: session local base | /one/stores.html | /one/ | 1/1
+js=$readback => one then again | /one/stores.html | /one/ | 1/1
+reload => stores one: session local base | /one/stores.html | /one/ | 1/1
+js=$readback => one then again | /one/stores.html | /one/ | 1/1
+STEPS
 # Nor does a website's frame in one local page find what it has kept in another.
 frame="document.title = '...'; onmessage = event => { document.title = event.data; }; document.body.append(Object.assign(document.createElement('iframe'), { src: '$web/stores.html' }))"
 run stores-frames <<STEPS
@@ -342,6 +353,56 @@ js=$frame => ~stores localhost: nothing \| $o/w\.html \| - \| 2/2
 js=$frame => ~stores localhost: session local base cache \| $o/w\.html \| - \| 2/2
 open=$web/stores.html => ~stores localhost: session local base( cache)? \| web/stores\.html \| - \| 3/3
 STEPS
+# What a browser has on the disk of a website's answers is for the website that asked: another one has the same address asked for anew, and keeps that for itself. The
+# first one finds its own again, in a process that has never seen it.
+counted="document.title = '...'; fetch('$web/counted').then(answer => answer.text()).then(n => { document.title = 'asked ' + n; }, error => { document.title = error; })"
+run remembers <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=$counted => asked 1 | web/w.html | - | 1/1
+open=$other/w.html => ~w - - \| $o/w\.html \| - \| 2/2
+js=$counted => ~asked 2 \| $o/w\.html \| - \| 2/2
+js=$counted => ~asked 2 \| $o/w\.html \| - \| 2/2
+open=$web/v.html => v - - | web/v.html | - | 3/3
+js=$counted => asked 1 | web/v.html | - | 3/3
+js=document.title='...'; setTimeout(() => fetch('/forget-cache').then(() => { document.title = 'cleared'; }), 1200) => cleared | web/v.html | - | 3/3
+open=$other/v.html => ~v - - \| $o/v\.html \| - \| 4/4
+js=$counted => ~asked 2 \| $o/v\.html \| - \| 4/4
+open=$web/w.html => w - - | web/w.html | - | 5/5
+js=$counted => asked 3 | web/w.html | - | 5/5
+js=$counted => asked 3 | web/w.html | - | 5/5
+open=$other/w.html => ~w - - \| $o/w\.html \| - \| 6/6
+js=document.title='...'; fetch('$web/counted-page.html').then(r => r.text()).then(t => { document.title = new DOMParser().parseFromString(t, 'text/html').title; }) => ~page 1 \| $o/w\.html \| - \| 6/6
+open=$web/counted-page.html => page 2 | web/counted-page.html | - | 7/7
+open=$other/v.html => ~v - - \| $o/v\.html \| - \| 8/8
+open=$web/counted-page.html => page 2 | web/counted-page.html | - | 9/9
+js=document.title='...'; fetch('/counted?quick').then(r => r.text()).then(n => fetch('/forget-cache').then(() => { document.title = 'cleared after ' + n; })) => cleared after 4 | web/counted-page.html | - | 9/9
+open=$other/v.html => ~v - - \| $o/v\.html \| - \| 10/10
+js=$counted => ~asked 2 \| $o/v\.html \| - \| 10/10
+open=$web/v.html => v - - | web/v.html | - | 11/11
+js=document.title='...'; setTimeout(() => fetch('/counted?quick').then(r => r.text()).then(n => { document.title = 'asked ' + n; }), 1200) => asked 5 | web/v.html | - | 11/11
+js=document.title='...'; fetch('/counted?quick').then(r => r.text()).then(n => { document.title = 'asked ' + n; }) => asked 5 | web/v.html | - | 11/11
+STEPS
+# Overlapping clears have to finish before the site asks again. The other site keeps its answer.
+run clears-together <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=${counted/counted/batch-counted} => asked 1 | web/w.html | - | 1/1
+open=$other/w.html => ~w - - \| $o/w\.html \| - \| 2/2
+js=${counted/counted/batch-counted} => ~asked 2 \| $o/w\.html \| - \| 2/2
+open=$web/v.html => v - - | web/v.html | - | 3/3
+js=${counted/counted/batch-counted} => asked 1 | web/v.html | - | 3/3
+js=document.title='...'; Promise.all([1,2,3,4].map(n => fetch('/forget-cache?clear=' + n))).then(a => { document.title = 'cleared ' + a.filter(r => r.ok).length; }) => cleared 4 | web/v.html | - | 3/3
+open=$other/v.html => ~v - - \| $o/v\.html \| - \| 4/4
+js=${counted/counted/batch-counted} => ~asked 2 \| $o/v\.html \| - \| 4/4
+open=$web/w.html => w - - | web/w.html | - | 5/5
+js=${counted/counted/batch-counted} => asked 3 | web/w.html | - | 5/5
+STEPS
+# The second server has a counter of its own. Two separate local documents ask at the same address.
+run counted-local <<STEPS
+open=file://$one/a.html => a - - | /one/a.html | /one/ | 1/1
+js=${counted/$port/$port2} => asked 1 | /one/a.html | /one/ | 1/1
+open=file://$two/b.html => b - - | /two/b.html | /two/ | 2/2
+js=${counted/$port/$port2} => asked 2 | /two/b.html | /two/ | 2/2
+STEPS
 # A worker that pages share is found by its origin, its address and its name. Local pages have none, a website has.
 joins="document.title = '...'; const worker = new SharedWorker('data:text/javascript,' + encodeURIComponent('let n = 0; onconnect = event => event.ports[0].postMessage(++n)'), 'count'); worker.onerror = () => { document.title = 'no worker'; }; worker.port.onmessage = event => { document.title = 'joined as ' + event.data; }"
 run shares <<STEPS
@@ -349,6 +410,83 @@ open=file://$one/a.html => a - - | /one/a.html | /one/ | 1/1
 js=$joins => no worker | /one/a.html | /one/ | 1/1
 open=$web/w.html => w - - | web/w.html | - | 2/2
 js=$joins => joined as 1 | web/w.html | - | 2/2
+STEPS
+run sandbox-worker <<STEPS
+open=$web/sandbox.html => sandbox | web/sandbox.html | - | 1/1
+js=$joins => no worker | web/sandbox.html | - | 1/1
+STEPS
+# Two windows join one counter. A second script asks for a different embedder policy.
+counter="document.title = '...'; window.counter = new SharedWorker('/counter.js'); (window.counters ??= []).push(counter); counter.onerror = () => { document.title = 'failed'; }; counter.port.onmessage = e => { document.title = 'visitor ' + e.data; }"
+run shared-counter <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=$counter => visitor 1 | web/w.html | - | 1/1
+windows= => visitor 1 | web/w.html | - | 1/1
+js=window.other = window.open('$web/v.html') => visitor 1 | web/w.html | - | 1/1
+window=1 => v - - | web/v.html | - | 1/1
+js=$counter => visitor 2 | web/v.html | - | 1/1
+js=${counter/counter.js/counter-corp.js} => visitor 1 | web/v.html | - | 1/1
+window=0 => visitor 1 | web/w.html | - | 1/1
+js=$counter => visitor 3 | web/w.html | - | 1/1
+STEPS
+# The page leaves while the shared worker is starting. No other window keeps it alive.
+run idle-shared <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=window.counter = new SharedWorker('/counter-corp.js'); location.href = '/v.html' => v - - | web/v.html | - | 2/2
+later=10000 => v - - | web/v.html | - | 2/2
+hosts => v - - | web/v.html | - | 2/2 (worker hosts 0)
+STEPS
+# A second website keeps the requesting process open while the installation has no client.
+run idle-install <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+windows= => w - - | web/w.html | - | 1/1
+js=window.other = window.open('$other/v.html') => w - - | web/w.html | - | 1/1
+js=document.title='...'; navigator.serviceWorker.register('/waits.js?alone').then(r => { document.title=r.installing.state; }) => installing | web/w.html | - | 1/1
+hosts => installing | web/w.html | - | 1/1 (worker hosts 1)
+js=location.href = '$other/w.html' => ~w - - \| $o/w\.html \| - \| 2/2
+later=70000 => ~w - - \| $o/w\.html \| - \| 2/2
+hosts => ~w - - \| $o/w\.html \| - \| 2/2 \(worker hosts 0\)
+STEPS
+run named-localhost <<STEPS
+open=http://a.localhost:$port/w.html => w - - | http://a.localhost:$port/w.html | - | 1/1
+STEPS
+# Keep four workers with a different embedder policy in four independent windows.
+first="document.title='...'; navigator.serviceWorker.register('/first.js').then(() => navigator.serviceWorker.ready).then(() => { document.title='ready'; })"
+second="document.title='...'; navigator.serviceWorker.register('/waits.js?second').then(r => { const w = r.installing; w.onstatechange = () => { if (w.state === 'installed') document.title='waiting'; }; w.postMessage('go'); })"
+run activates-again <<STEPS
+open=http://a.localhost:$port/w.html => w - - | http://a.localhost:$port/w.html | - | 1/1
+js=${counter/counter.js/counter-corp.js} => visitor 1 | http://a.localhost:$port/w.html | - | 1/1
+tab=http://b.localhost:$port/w.html => w - - | http://b.localhost:$port/w.html | - | 1/1
+js=${counter/counter.js/counter-corp.js} => visitor 1 | http://b.localhost:$port/w.html | - | 1/1
+tab=http://c.localhost:$port/w.html => w - - | http://c.localhost:$port/w.html | - | 1/1
+js=${counter/counter.js/counter-corp.js} => visitor 1 | http://c.localhost:$port/w.html | - | 1/1
+tab=http://d.localhost:$port/w.html => w - - | http://d.localhost:$port/w.html | - | 1/1
+js=${counter/counter.js/counter-corp.js} => visitor 1 | http://d.localhost:$port/w.html | - | 1/1
+hosts => visitor 1 | http://d.localhost:$port/w.html | - | 1/1 (worker hosts 4)
+tab=$web/w.html => w - - | web/w.html | - | 1/1
+js=$first => ready | web/w.html | - | 1/1
+reload => w - - | web/w.html | - | 1/1
+js=$second => waiting | web/w.html | - | 1/1
+crash => ~.* \(the page's process ended\)
+later!=3000 => wait
+open=$web/v.html => v - - | web/v.html | - | 2/2
+js=document.title='...'; fetch('/active-check').then(r => r.text()).then(t => { document.title=t; }) => second active | web/v.html | - | 2/2
+STEPS
+# The older window hosts the installation requested by the newer one. Another job of the same scope must settle.
+run installs-again <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=$first => ready | web/w.html | - | 1/1
+tab=$web/v.html => v - - | web/v.html | - | 1/1
+js=document.title='...'; navigator.serviceWorker.register('/waits.js').then(r => { document.title=r.installing.state; }) => installing | web/v.html | - | 1/1
+window=0 => ready | web/w.html | - | 1/1
+crash => ~.* \(the page's process ended\)
+window=1 => installing | web/v.html | - | 1/1
+js=document.title='...'; navigator.serviceWorker.register('/waits.js?again').then(r => { const w = r.installing; w.onstatechange = () => { if (w.state === 'installed') document.title='installed again'; }; w.postMessage('go'); }) => installed again | web/v.html | - | 1/1
+STEPS
+# The response is delivered after the worker has sent its message. The new page must be able to answer over the port.
+run greeted <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=document.title='...'; navigator.serviceWorker.register('/greeting.js').then(() => navigator.serviceWorker.ready).then(() => { document.title = 'ready'; }) => ready | web/w.html | - | 1/1
+open=$web/greeted.html => worker heard hello from page | web/greeted.html | - | 2/2
 STEPS
 # And when it is left for a new address: it is kept under its own entry, and comes back as it was.
 run leaves-on <<STEPS
@@ -503,6 +641,22 @@ open=$web/stores.html => stores localhost: nothing | web/stores.html | - | 1/1
 open=$L?pries#$its$framed => pries: its own, nobody else's | /one/taken.html?pries# | /one/ | 2/2
 STEPS
 done
+# A website's host carried by an address that is no website's (about://host/) gives the process nothing: it does not then count as having gone to that site.
+run pries-about <<STEPS
+open=$other/w.html => ~.*
+open=about://localhost/ => ~.*about://localhost/.*
+granted=https://localhost/ => ~.*\(not granted\)
+STEPS
+run pries-data <<STEPS
+open=$other/w.html => ~.*
+open=data://localhost/,x => ~.*
+granted=https://localhost/ => ~.*\(not granted\)
+STEPS
+run pries-about-locally <<STEPS
+open=file://$one/a.html => ~.*
+open=about://localhost/ => ~.*about://localhost/.*
+granted=https://localhost/ => ~.*\(not granted\)
+STEPS
 # A process is for one website. The way to it leads over another one, in a process that has shown nothing yet; then that one is opened, and is not shown by the
 # process of before.
 run crosses-over --taken <<STEPS
@@ -571,6 +725,170 @@ STEPS
 run fills-website <<STEPS
 open=$web/fills.html => $full | web/fills.html | - | 1/1
 STEPS
+# An index is as large as its keys, which lie in memory with the records; a page cannot make many of them for nothing. Nor is a said
+# size believed for what the cache keeps: it is charged the real size that it holds in memory, the address and the words along with it.
+cat > one/fills-index.html <<'PAGE'
+<!DOCTYPE html><title>...</title><script>
+const big = 'x'.repeat(1 << 20), records = 20, indexes = 4;
+const open = (name, version, upgrade) => new Promise((done, fail) => {
+    const request = indexedDB.open(name, version);
+    // The failed open reports AbortError. Keep the upgrade transaction for its specific error.
+    let transaction;
+    if (upgrade) request.onupgradeneeded = () => {
+        transaction = request.transaction;
+        upgrade(request.result, transaction);
+    };
+    request.onsuccess = () => done(request.result);
+    request.onerror = () => fail(transaction?.error || request.error || new Error('open'));
+    request.onblocked = () => fail(new Error('blocked'));
+});
+(async () => {
+    const base = await open('fill', 1, db => db.createObjectStore('s', { keyPath: 'id' }));
+    await new Promise((done, fail) => {
+        const all = base.transaction('s', 'readwrite'), store = all.objectStore('s');
+        for (let i = 0; i < records; i++) store.put({ id: i, idx: big });
+        all.oncomplete = done; all.onabort = () => fail(all.error);
+    });
+    base.close();
+    const indexed = await open('fill', 2, (db, all) => all.objectStore('s').createIndex('small', 'id'));
+    await new Promise((done, fail) => {
+        const read = indexed.transaction('s');
+        const lookup = read.objectStore('s').index('small').get(17);
+        read.oncomplete = () => lookup.result?.id === 17 ? done() : fail(new Error('small lookup'));
+        read.onabort = () => fail(read.error || new Error('read aborted'));
+        lookup.onerror = () => fail(lookup.error);
+    });
+    indexed.close();
+    let kept = 'kept';
+    try { (await open('fill', 3, (db, all) => { const store = all.objectStore('s'); for (let i = 0; i < indexes; i++) store.createIndex('i' + i, 'idx'); })).close(); }
+    catch (error) { kept = error.name === 'Error' ? error.message : error.name; }
+    document.title = `fills-index: small found, large ${kept}`;
+})().catch(error => { document.title = `fills-index: ${error}`; });
+</script>
+PAGE
+cat > one/fills-cache.html <<'PAGE'
+<!DOCTYPE html><title>...</title><script>
+const big = 'p'.repeat(1 << 20), most = 150;
+(async () => {
+    const cache = await caches.open('fill');
+    if (location.search === '?vary') {
+        const save = n => cache.put('http://localhost/' + n, new Response('ok', { headers: {
+            Vary: Array.from({ length: n }, (_, i) => 'x-vary-' + i).join(',')
+        } }));
+        await save(256);
+        const answer = await save(257).then(() => 'kept', e => e.name);
+        const good = await (await cache.match('http://localhost/256')).text();
+        const extra = await cache.match('http://localhost/257');
+        document.title = `fills-cache: 256 ${good}, 257 ${answer}, ${extra ? 'present' : 'absent'}`;
+        return;
+    }
+    const integrity = location.search === '?integrity';
+    let kept = 0, title;
+    try {
+        for (let n = 0; n < most; n++) {
+            const url = 'http://localhost/' + n;
+            const key = integrity ? new Request(url, { integrity: big }) : new Request(url + big);
+            await cache.put(key, new Response('x'));
+            kept = n + 1;
+        }
+        title = `all ${most} kept`;
+    }
+    catch (error) { title = `${error.name} at ${kept}`; }
+    document.title = `fills-cache: ${title}`;
+})().catch(error => { document.title = `fills-cache: ${error}`; });
+</script>
+PAGE
+run fills-index <<STEPS
+open=file://$one/fills-index.html => fills-index: small found, large QuotaExceededError | /one/fills-index.html | /one/ | 1/1
+STEPS
+run fills-cache <<STEPS
+open=file://$one/fills-cache.html => ~fills-cache: QuotaExceededError at (?:[45]\d|6[0-3]) \| /one/fills-cache\.html \| /one/ \| 1/1
+STEPS
+cp one/fills-cache.html .
+run stores-vary <<STEPS
+open=$web/fills-cache.html?vary => fills-cache: 256 ok, 257 QuotaExceededError, absent | web/fills-cache.html?vary | - | 1/1
+js=document.title='...'; caches.open('drop').then(c => c.put('/key', new Response('drop'))).then(() => { document.title = 'saved'; }) => saved | web/fills-cache.html?vary | - | 1/1
+network => saved | web/fills-cache.html?vary | - | 1/1
+open=$web/w.html => w - - | web/w.html | - | 2/2
+js=document.title='...'; (async () => { const names = await caches.keys(), gone = await caches.delete('drop'); document.title = names.includes('drop') && gone && !(await caches.has('drop')) ? 'listed and deleted' : 'other'; })() => listed and deleted | web/w.html | - | 2/2
+js=document.title='...'; caches.open('fill').then(async c => { document.title = (await (await c.match('http://localhost/256')).text()) + ', ' + (await c.match('http://localhost/257') ? 'present' : 'absent'); }) => ok, absent | web/w.html | - | 2/2
+STEPS
+# Overlapping saves to one existing address all complete. The last response is one of the eight.
+run saves-together <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=document.title='...'; (async () => { const c = await caches.open('same'), save = s => c.put('/key', new Response(s)), values = Array.from({ length: 8 }, (_, i) => 'x'.repeat(i + 1)); await save('before'); await Promise.all(values.map(save)); document.title = values.includes(await (await c.match('/key')).text()) ? 'eight saved' : 'other'; })().catch(e => { document.title = e.name; }) => eight saved | web/w.html | - | 1/1
+js=document.title='...'; (async () => { const c = await caches.open('same'); const values = Array.from({ length: 8 }, (_, i) => 'y'.repeat(i + 1)), tasks = []; for (const v of values) { if (tasks.length === 4) tasks.push(c.delete('/key')); tasks.push(c.put('/key', new Response(v))); } await Promise.all(tasks); document.title = 'saved with delete'; })().catch(e => { document.title = e.name; }) => saved with delete | web/w.html | - | 1/1
+STEPS
+run fills-vary <<STEPS
+open=file://$one/fills-cache.html?vary => fills-cache: 256 ok, 257 QuotaExceededError, absent | /one/fills-cache.html?vary | /one/ | 1/1
+STEPS
+run fills-integrity <<STEPS
+open=file://$one/fills-cache.html?integrity => ~fills-cache: QuotaExceededError at (?:[45]\d|6[0-3]) \| /one/fills-cache\.html\?integrity \| /one/ \| 1/1
+STEPS
+# Two bodies leave just under 8 MiB for names. Each long name needs 2 MiB even with no records.
+# Keep the list short as the engine sends it back to the page whenever it changes.
+cat > one/fills-names.html <<'PAGE'
+<!DOCTYPE html><title>...</title><script>
+(async () => {
+    const cache = await caches.open('bodies');
+    for (const path of ['one', 'two'])
+        await cache.put('http://localhost/' + path, new Response(new Uint8Array(28 << 20)));
+
+    const suffix = '\u0100'.repeat(1 << 20);
+    for (const prefix of ['a', 'b', 'c'])
+        await caches.open(prefix + suffix);
+    const next = 'd' + suffix;
+    const answer = await caches.open(next).then(() => 'opened', error => error.name);
+    await caches.open('a' + suffix);
+    await caches.open('short');
+    document.title = `fills-names: three opened, fourth ${answer}, ${await caches.has(next) ? 'present' : 'absent'}, reopened and short OK`;
+})().catch(error => { document.title = `fills-names: ${error}`; });
+</script>
+PAGE
+run fills-names <<STEPS
+open=file://$one/fills-names.html => fills-names: three opened, fourth QuotaExceededError, absent, reopened and short OK | /one/fills-names.html | /one/ | 1/1
+STEPS
+# What is put in the place of something else is paid for in full: for a while both are there.
+cat > one/fills-again.html <<'PAGE'
+<!DOCTYPE html><title>...</title><script>
+(async () => {
+    const cache = await caches.open('fill'), address = 'http://localhost/again';
+    const put = size => cache.put(address, new Response(new Uint8Array(size << 20))).then(() => 'kept', error => error.name);
+    const small = [await put(20), await put(20)]; await cache.delete(address);
+    const large = [await put(40), await put(40)];
+    document.title = `fills-again: 20 MB ${small.join(', then ')}; 40 MB ${large.join(', then ')}`;
+})().catch(error => { document.title = `fills-again: ${error}`; });
+</script>
+PAGE
+run fills-again <<STEPS
+open=file://$one/fills-again.html => fills-again: 20 MB kept, then kept; 40 MB kept, then QuotaExceededError | /one/fills-again.html | /one/ | 1/1
+STEPS
+# room.html?N: whether there is room for N MB in a database, or for how many. In a frame it tells the page around it.
+cat > room.html <<'PAGE'
+<!DOCTYPE html><title>...</title><script>
+(async () => {
+    const most = Number(location.search.slice(1)), open = indexedDB.open('room', 1);
+    const base = await new Promise((done, fail) => { open.onupgradeneeded = () => open.result.createObjectStore('room'); open.onsuccess = () => done(open.result); open.onerror = () => fail(open.error); });
+    const put = key => new Promise((done, fail) => { const all = base.transaction('room', 'readwrite'); all.objectStore('room').put(new Uint8Array(1 << 20), key); all.oncomplete = done; all.onabort = () => fail(all.error); });
+    let n = 0;
+    try { for (; n < most; n++) await put(n); return `for all ${most}`; } catch (error) { return `for ${n}, then ${error.name}`; }
+})().catch(error => error).then(is => { document.title = `room: ${is}`; if (parent !== window) parent.postMessage(document.title, '*'); });
+</script>
+PAGE
+# All ports of a website have one end together, and another website has its own.
+run fills-ports <<STEPS
+open=$web/room.html?40 => room: for all 40 | web/room.html?40 | - | 1/1
+open=http://localhost:$port2/room.html?40 => ~room: for [12]\d, then QuotaExceededError \| http://localhost:$port2/room\.html\?40 \| - \| 2/2
+open=$other/room.html?40 => ~room: for all 40 \| $o/room\.html\?40 \| - \| 3/3
+STEPS
+# Where the browser keeps things on the disk, the database of another website's frame lies in memory all the same, and has the end of what lies there. The same
+# website as a page of its own has the room of the disk.
+room=${frame/"$web/stores.html"/"$other/room.html?75"}
+run fills-frame <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=$room => ~room: for [56]\d, then QuotaExceededError \| web/w\.html \| - \| 1/1
+open=$other/room.html?75 => ~room: for all 75 \| $o/room\.html\?75 \| - \| 2/2
+STEPS
 # Workers of a website. One that is asked for in the name of another process is refused, and none runs in a local page's process.
 run works --taken <<STEPS
 open=$L?leads#then=works&$its => works: its own registered, for another refused | web/taken.html?works# | - | 2/2
@@ -601,6 +919,22 @@ open=$web/w.html => w - - | web/w.html | - | 3/3
 js=$there => a worker, heard nothing | web/w.html | - | 3/3
 STEPS
 done
+# A process makes itself a client of another website's worker: it forges a main-frame navigation that names that site, so the
+# network's process tells it that site's registration and controls its client by it. Its own first party lets the load through.
+run controls --taken <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=navigator.serviceWorker.register('/own.js', { scope: '/' }) => w - - | web/w.html | - | 1/1
+open=$other/taken.html?controls#$its => ~controls: nobody.*
+STEPS
+# A worker's route to the caches leads to those of its own website, whoever the load says that asks. The other website's page is there all the time, so its cache is too.
+run routes --taken <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+windows!= => 
+js=window.other = window.open('$web/v.html') => w - - | web/w.html | - | 1/1
+js=caches.open('kept').then(cache => cache.put('/theirs', new Response('kept there', { headers: { 'X-Kept': 'kept there' } }))).then(() => { document.title = 'keeps'; }) => keeps | web/w.html | - | 1/1
+window=1 => v - - | web/v.html | - | 1/1
+open=$other/taken.html?routes#$its => ~routes: its own from the cache, another's from the server \| $o/taken\.html\?routes# \| - \| 2/2
+STEPS
 run fails --taken <<STEPS
 open=$L?leads#then=fails&$its => ~fails: sent \| web/taken\.html\?fails# \| - \| 2/2.*
 back => ~leads: here \| /one/taken\.html\?leads# \| /one/ \| 1/2.*
@@ -615,7 +949,7 @@ STEPS
 done
 # The same on its way to a page of its own, which comes then: as where it goes, where it is sent on to, and by one more word.
 for w in start sent-on moved; do run "says-$w-site" --taken <<STEPS
-open=$web/taken.html?says#by=$w&site=1&comes=1&$its => ~ ?\| about:blank \| - \| 1/1.*
+open=$web/taken.html?says#by=$w&site=1&comes=1&$its => $(case $w in moved) echo '~ ?\| web/latep* \| - \| 1/1.*';; *) echo '~ ?\| about:blank \| - \| 1/1.*';; esac)
 STEPS
 done
 run poses --taken <<STEPS

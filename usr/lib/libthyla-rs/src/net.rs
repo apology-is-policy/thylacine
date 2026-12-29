@@ -742,7 +742,8 @@ struct Inflight {
 /// A weft flow is self-sufficient after `open`: the Loom handle registration takes
 /// its own I-30 pin on the data fid, so push/pop keep working even if the
 /// originating `TcpStream` is dropped (the kernel keeps the flow + ring alive until
-/// the Loom registrations drop with the `WeftFlow`). Small/control transfers should
+/// the Loom registrations drop with the `WeftFlow`). The ring's mapping goes with the
+/// file: at the drop of the later of the two. Small/control transfers should
 /// stay on `TcpStream::read`/`write` (the §4.8 hybrid threshold); weft is for bulk.
 pub struct WeftFlow {
     ring: Ring,                 // the Loom SQ/CQ driving the async Tweftio ops
@@ -772,13 +773,13 @@ impl WeftFlow {
     /// `open` over a raw `/net` data fd (the internal path; `open` is the public
     /// entry over a `TcpStream`). The fd must be an open `/net/<proto>/N/data` fid.
     fn open_fd(data_fd: i32) -> Result<WeftFlow> {
-        // Map the per-flow ring. SYS_WEFT_MAP returns ring_va (> 0) or -1; the first
+        // Map the per-flow ring. SYS_WEFT_MAP returns ring_va (> 0), -ENOMEM (no room) or -1; the first
         // call issues Tweft(F) on the shared /net dev9p client, netd allocates +
         // registers the ring and answers Rweft(share_id, geom), the kernel claims
         // the share + maps it into this Proc. Idempotent on the same fd.
         let rc = unsafe { t_weft_map(data_fd as u64, 0) };
         if rc <= 0 {
-            return Err(Error::Io);
+            return Err(if rc == -i64::from(Error::NoMemory.as_errno()) { Error::NoMemory } else { Error::Io });
         }
         let ring_va = rc as u64;
         // The geometry mirror netd wrote at grant (magic-validated). ring_size =

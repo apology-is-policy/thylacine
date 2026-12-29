@@ -421,7 +421,7 @@ Weft already shares an anonymous Burrow across Procs through a consume-once
 share id delivered over a 9P session -- which is precisely the I-4 positive
 path -- but `SYS_WEFT_SHARE` is gated to the driver tier. The design question
 is whether the browser's need is served by (i) generalising that gate under
-the existing `PROC_SHARED_MAP_MAX_PAGES` bound, or (ii) building Mycelium
+the existing bound on shared-in pages, or (ii) building Mycelium
 proper. Either way it is its own design document, read against the Weft-7
 audit that added the gate, and it is scripture. Both engines isolate the
 platform half cleanly (`Platform/IPC` + `SharedMemory` in WebKit; a fourth

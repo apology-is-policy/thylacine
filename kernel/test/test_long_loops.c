@@ -21,6 +21,7 @@
 #include <thylacine/handle.h>
 #include <thylacine/image.h>
 #include <thylacine/memaccount.h>
+#include <thylacine/mmio_handle.h>
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
 #include <thylacine/retain.h>
@@ -437,6 +438,18 @@ void test_long_loops_decommit(void) {
     TEST_ASSERT(err == NULL, err);
 }
 
+static bool ll_commit(struct Proc *self, size_t pages) {
+    s64 va = sys_burrow_attach_lazy_for_proc(self, pages * PAGE_SIZE);
+    bool made = va > 0 && sys_burrow_commit_for_proc(self, (u64)va, pages * PAGE_SIZE) == 0;
+    ll_live_on(self);
+    return va > 0 && sys_burrow_detach_for_proc(self, (u64)va, pages * PAGE_SIZE) == 0 && made;
+}
+void test_long_loops_commit(void) {
+    static const struct ll_case c = { ll_commit, false };
+    const char *err = ll_judge(&c);
+    TEST_ASSERT(err == NULL, err);
+}
+
 void test_long_loops_detach(void) {
     static const struct ll_case c = { ll_detach, true };
     const char *err = ll_judge(&c);
@@ -665,14 +678,18 @@ static void *ll_small(u32 burrows) {
 
 // A payer's end takes its name off each record, under a lock that every mint takes. The
 // Burrows outlive it, for somebody holds each.
-static struct Burrow *g_ll_owed[664];
+#define LL_OWED 664u
+static struct Burrow **ll_owed(void) {
+    static void *slot;
+    return test_fixture(&slot, LL_OWED * sizeof(struct Burrow *));
+}
 static u32            g_ll_nowed;
 static void *ll_payer(u32 records) {
     struct Proc *p = proc_alloc();
     for (; p && records > 0; records--) {
         struct Burrow *b = burrow_create_anon_shared(PAGE_SIZE, p->as, true);
         if (!b) { ll_space_free(p); return NULL; }
-        g_ll_owed[g_ll_nowed++] = b;
+        ll_owed()[g_ll_nowed++] = b;
     }
     return p;
 }
@@ -718,10 +735,10 @@ void test_long_loops_records_lapse(void) {
     g_ll_nowed = 0;
     const char *err = ll_judge_end(&(struct ll_end){ ll_payer, ll_space_end, 64, 600 });
     u32 named = 0;
-    for (u32 i = 0; i < g_ll_nowed; i++) named += burrow_payer_for_test(g_ll_owed[i]) != NULL;
-    for (u32 i = 0; i < g_ll_nowed && !named; i++) burrow_unref(g_ll_owed[i]);
+    for (u32 i = 0; i < g_ll_nowed; i++) named += burrow_payer_for_test(ll_owed()[i]) != NULL;
+    for (u32 i = 0; i < g_ll_nowed && !named; i++) burrow_unref(ll_owed()[i]);
     TEST_ASSERT(err == NULL, err);
-    TEST_ASSERT(g_ll_nowed == 664 && named == 0, "no record names either payer any more");
+    TEST_ASSERT(g_ll_nowed == LL_OWED && named == 0, "no record names either payer any more");
 }
 
 static u32          g_ll_pauses;     // between pieces, with the range as it was
@@ -969,9 +986,8 @@ void test_long_loops_one_leaves_at_a_time(void) {
     TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
 }
 
-// A fork finishes what another's unmap has still to give back, and frees nothing of it: that
-// is left to the unmap, which does not return before. Freed by the fork, the last of it could
-// still count at a limit when the program of the unmap asks for as much again.
+// A fork finishes what another's unmap has still to give back, and frees what dies of it: left
+// to the unmap, it would be as much as that had mappings, and another long unmap may begin.
 static u64 g_ll_live, g_ll_kept;
 static void ll_help_at_a_gap(u64 at) {
     if (at || g_ll_did) return;
@@ -984,7 +1000,7 @@ static void ll_help_at_a_gap(u64 at) {
     g_ll_made = left ? -1 : 0;
     g_ll_kept = burrow_total_created() - burrow_total_destroyed() - g_ll_live;
 }
-void test_long_loops_help_frees_nothing(void) {
+void test_long_loops_help_frees_what_it_takes(void) {
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "proc_alloc");
     g_ll_live   = burrow_total_created() - burrow_total_destroyed();
@@ -996,8 +1012,128 @@ void test_long_loops_help_frees_nothing(void) {
     const u64 after = burrow_total_created() - burrow_total_destroyed() - g_ll_live;
     ll_space_free(p);
     TEST_ASSERT(va && rc == 0 && g_ll_made == 0, "fixture: a fork takes over the last of 600 mappings");
-    TEST_EXPECT_EQ(g_ll_kept, 88ull, "their Burrows are the unmap's to free");
-    TEST_EXPECT_EQ(after, 0ull, "and it has when it returns");
+    TEST_EXPECT_EQ(g_ll_kept, 0ull, "and leaves none of their Burrows to the unmap");
+    TEST_EXPECT_EQ(after, 0ull, "nothing is left");
+}
+
+// An unmap whose last piece another call has taken: it ends when that one has freed it, and
+// not before, for its program may ask for as much again. One that is to die does not wait,
+// and its helpers end without it. The piece is held here, in the place of three helpers, of
+// which the middle one ends first and the last to come ends last.
+static u32 g_ll_devices, g_ll_shared, g_ll_counted;     // the last: pages the space counts as lent, then
+static void ll_who_leaves_at_a_gap(u64 at);
+static struct vma_gone g_ll_helped;
+static struct Proc    *g_ll_owner;
+static u32             g_ll_ended;
+static bool            g_ll_exited;
+static u64             g_ll_at_end;
+static void ll_owner(void *arg) {
+    burrow_gone_end((struct AddrSpace *)arg, &g_ll_helped);
+    g_ll_at_end = burrow_total_created() - burrow_total_destroyed();
+    __atomic_store_n(&g_ll_ended, 1u, __ATOMIC_RELEASE);
+    test_thread_park_terminal(&g_ll_exited);
+}
+static bool ll_owner_ended(void) { return __atomic_load_n(&g_ll_ended, __ATOMIC_ACQUIRE) != 0; }
+static const char *ll_helped_unmap(struct Proc *p, bool dies) {
+    struct AddrSpace *as = p->as;
+    const u64 live = burrow_total_created() - burrow_total_destroyed();
+    const u64 va   = ll_many(p, 400);
+    struct vma_dead dead = { 0 };
+    struct vma_help help[3];
+    if (!va) return "fixture: 400 mappings";
+    spin_lock(&as->lock);
+    const int rc = vma_unmap_in(as, true, p, va, 400 * PAGE_SIZE, &g_ll_helped);
+    if (rc == 0) vma_leaving_piece_in(as, &g_ll_helped, &dead);
+    for (u32 i = 0; i < 3; i++) vma_help_begin_in(&g_ll_helped, &help[i]);
+    const bool all = rc == 0 && !g_ll_helped.leaving && dead.burrows;
+    spin_unlock(&as->lock);
+    g_ll_ended  = 0;
+    g_ll_exited = false;
+    g_ll_at_end = 0;
+    struct Thread *t = thread_create_with_arg(g_ll_owner, ll_owner, as);
+    const int tid = t ? t->tid : 0;
+    if (t) ready(t);
+    TEST_YIELD_UNTIL_SOFT(test_thread_sleeping(g_ll_owner, tid) || ll_owner_ended());
+    const bool waits = t && test_thread_sleeping(g_ll_owner, tid) && !ll_owner_ended();
+    if (dies) {
+        __atomic_store_n(&g_ll_owner->group_exit_msg, "killed", __ATOMIC_RELEASE);
+        (void)wakeup(&g_ll_helped.unhelped);
+        TEST_YIELD_UNTIL_SOFT(ll_owner_ended());
+    }
+    const bool early = ll_owner_ended();
+    u32 let_go = 0;
+    for (u32 i = 0; i < 3; i++) let_go += help[i].of == NULL;
+    if (early) g_ll_helped = (struct vma_gone){ 0 };    // its stack is another call's
+    vma_dead_finish(&dead);
+    bool each = true;
+    for (u32 i = 0; i < 3; i++) {
+        static const u8 order[3] = { 1, 0, 2 };
+        each = each && (dies || (t && test_thread_sleeping(g_ll_owner, tid)));
+        spin_lock(&as->lock);
+        vma_help_end_in(&help[order[i]]);
+        spin_unlock(&as->lock);
+    }
+    TEST_YIELD_UNTIL_SOFT(ll_owner_ended());
+    const bool back = ll_owner_ended();
+    if (t && !back) {                                   // or the join below never ends
+        spin_lock(&as->lock);
+        vma_help_forget_in(&g_ll_helped);
+        (void)wakeup(&g_ll_helped.unhelped);
+        spin_unlock(&as->lock);
+        TEST_YIELD_UNTIL_SOFT(ll_owner_ended());
+    }
+    if (t) test_thread_join_reaped(g_ll_owner, tid, &g_ll_exited);
+    __atomic_store_n(&g_ll_owner->group_exit_msg, NULL, __ATOMIC_RELEASE);
+    if (!all || !t)        return "fixture: an unmap of 400 mappings, and helpers with the last 144";
+    if (!waits)            return "the unmap waits for its helper";
+    if (early != dies)     return dies ? "one that is to die does not" : "until that has freed its piece";
+    if (let_go != (dies ? 3u : 0u)) return "and its helpers know it";
+    if (!each)             return "it waits for each of its helpers";
+    if (!back)             return "and comes back when the last has ended";
+    if (!dies && g_ll_at_end != live) return "all of it is free when it returns";
+    if (as->leaving || burrow_total_created() - burrow_total_destroyed() != live) return "nothing is left";
+    return NULL;
+}
+static void ll_helped_case(bool dies) {
+    struct Proc *p = proc_alloc();
+    g_ll_owner     = proc_alloc();
+    const char *err = p && g_ll_owner ? ll_helped_unmap(p, dies) : "proc_alloc";
+    if (p) ll_space_free(p);
+    if (g_ll_owner) ll_space_free(g_ll_owner);
+    g_ll_owner = NULL;
+    TEST_ASSERT(err == NULL, err);
+}
+void test_long_loops_the_unmap_waits_for_its_helper(void) { ll_helped_case(false); }
+void test_long_loops_a_dying_unmap_does_not_wait(void)    { ll_helped_case(true); }
+
+// A waterhole is mapped as often as its program likes, and each mapping has a claim: they
+// leave as other memory does, so no hold and no thread has all of them at once.
+void test_long_loops_waterholes_leave(void) {
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    const u64 live = burrow_total_created() - burrow_total_destroyed();
+    struct test_retained was = test_retained_now();
+    s64 h  = sys_waterhole_for_proc(p, PAGE_SIZE, 0), va = 0;
+    bool ok = h >= 0;
+    for (u32 i = 0; ok && i < 600; i++) {
+        s64 at = sys_burrow_map_file_for_proc(p, (u64)h, 0, PAGE_SIZE, BURROW_PROT_READ, BURROW_MAP_SHARED, 0);
+        if (i == 0) va = at;
+        ok = at > 0 && at == va + (s64)(i * PAGE_SIZE);
+    }
+    ok = h >= 0 && handle_close(p, (hidx_t)h) == 0 && ok;
+    const u32 counted = p->as->shared_map_pages;
+    g_ll_devices = g_ll_shared = g_ll_counted = 0;
+    g_ll_beside  = ll_who_leaves_at_a_gap;
+    s64 rc = ok ? ll_counted_detach(p, (u64)va, 600 * PAGE_SIZE) : -1;
+    const u32 gaps = g_ll_gaps, left = p->as->shared_map_pages;
+    ll_space_free(p);
+    TEST_ASSERT(ok && counted == 600, "fixture: a page mapped 600 times");
+    TEST_ASSERT(rc == 0 && left == 0, "all of it is unmapped");
+    TEST_EXPECT_EQ(gaps, 2u, "256 go in the hold and the rest in two pieces");
+    TEST_EXPECT_EQ(g_ll_shared, 88u, "the last of them seen after the first piece");
+    TEST_EXPECT_EQ(g_ll_counted, 88u, "and counted while they are held");
+    TEST_ASSERT(test_retained_same(&was), "every claim is settled");
+    TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
 }
 
 // Two calls give back at once and the one that began first ends first: only its own entry
@@ -1031,13 +1167,14 @@ void test_long_loops_the_older_ends_first(void) {
 // A device's window may not: its claim is free when the call returns, whatever came first.
 // What leaves last goes back first, and the look comes after a piece: 300 mappings behind the
 // two have them still there if they left too.
-static u32 g_ll_devices, g_ll_shared;
 static void ll_who_leaves_at_a_gap(u64 at) {
     if (at) return;
     for (struct vma_gone *g = g_ll_p->as->leaving; g; g = g->next)
         for (struct Vma *v = g->leaving; v; v = v->next) {
             g_ll_devices += v->burrow && v->burrow->type == BURROW_TYPE_DMA;
-            g_ll_shared  += (v->flags & VMA_FLAG_SHARED_IN) != 0 && g_ll_p->as->shared_map_pages == 1;
+            if (!(v->flags & VMA_FLAG_SHARED_IN)) continue;
+            g_ll_shared++;
+            g_ll_counted = g_ll_p->as->shared_map_pages;
         }
 }
 void test_long_loops_kinds_that_leave(void) {
@@ -1072,7 +1209,7 @@ void test_long_loops_kinds_that_leave(void) {
     if (theirs) burrow_unref(theirs);
     ok = ok && p->as->shared_map_pages == 1 && ll_many(p, 300) == at + 19 * PAGE_SIZE;
     const u32 then = ll_data(p);
-    g_ll_devices = g_ll_shared = 0;
+    g_ll_devices = g_ll_shared = g_ll_counted = 0;
     g_ll_beside  = ll_who_leaves_at_a_gap;
     s64 rc = ok ? ll_counted_detach(p, va, 619 * PAGE_SIZE) : -1;
     const u32 gaps = g_ll_gaps, after = ll_data(p);
@@ -1081,7 +1218,8 @@ void test_long_loops_kinds_that_leave(void) {
     TEST_ASSERT(ok && then >= paid + 12, "fixture: a block, shared memory, a guard, a file, a window and a share between 300 mappings and 300");
     TEST_ASSERT(rc == 0 && gaps == 2 && none, "256 go in the hold, the rest in two pieces");
     TEST_EXPECT_EQ(g_ll_devices, 0u, "but the window in the hold");
-    TEST_EXPECT_EQ(g_ll_shared, 1u, "what another Proc lent leaves as the others do, counted while it is held");
+    TEST_EXPECT_EQ(g_ll_shared, 1u, "what another Proc lent leaves as the others do");
+    TEST_EXPECT_EQ(g_ll_counted, 1u, "and is counted while it is held");
     TEST_EXPECT_EQ(after, paid, "and every page they cost is back");
     TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
 }
@@ -1296,18 +1434,22 @@ void test_long_loops_a_run_leaves(void) {
 
 // The map of a waterhole puts its leaves in a piece a hold. Between two of them a sibling that
 // guesses the address touches the mapping, or unmaps it, or puts another there, or memory of
-// its own; and one whose tables are refused half way goes, but not what stands in its place by then.
-enum ll_guess { LL_TOUCHES, LL_UNMAPS, LL_SWAPS, LL_OWN, LL_REFUSED, LL_REFUSED_SWAPS, LL_GUESSES };
+// its own; and one whose tables are refused half way goes, but not what stands in its place by
+// then, be it another waterhole or more of the same.
+enum ll_guess { LL_TOUCHES, LL_UNMAPS, LL_SWAPS, LL_OWN, LL_REFUSED, LL_REFUSED_SWAPS, LL_REFUSED_GROWS, LL_GUESSES };
 #define LL_HOLE_PAGES 1024u
+#define LL_HOLE_MORE  100u
 static enum ll_guess g_ll_guess;
-static hidx_t        g_ll_other;
+static hidx_t        g_ll_hole, g_ll_other;
 static u32           g_ll_calls;
-static s64 ll_map_hole(struct Proc *p, hidx_t h, u64 prot) {
-    return sys_burrow_map_file_for_proc(p, (u64)h, 0, LL_HOLE_PAGES * PAGE_SIZE, prot, BURROW_MAP_SHARED, 0);
+static s64 ll_map_hole(struct Proc *p, hidx_t h, u32 pages, u64 prot) {
+    return sys_burrow_map_file_for_proc(p, (u64)h, 0, pages * PAGE_SIZE, prot, BURROW_MAP_SHARED, 0);
 }
 static bool ll_swap_hole(void) {
+    const bool grows = g_ll_guess == LL_REFUSED_GROWS;
     return sys_burrow_detach_for_proc(g_ll_p, g_ll_lo, LL_HOLE_PAGES * PAGE_SIZE) == 0 &&
-           ll_map_hole(g_ll_p, g_ll_other, BURROW_PROT_READ) == (s64)g_ll_lo;
+           ll_map_hole(g_ll_p, grows ? g_ll_hole : g_ll_other, LL_HOLE_PAGES + (grows ? LL_HOLE_MORE : 0u),
+                       BURROW_PROT_READ) == (s64)g_ll_lo;
 }
 static void ll_guess_the_address(struct AddrSpace *as, u64 at) {
     if (g_ll_did) return;                // the pauses of what this does itself
@@ -1316,7 +1458,8 @@ static void ll_guess_the_address(struct AddrSpace *as, u64 at) {
     const u64 far  = g_ll_lo + 1000 * PAGE_SIZE;
     if (g_ll_calls == 1) {
         g_ll_clean = at == g_ll_lo + 256 * PAGE_SIZE && mmu_user_pte_admits(as, at - PAGE_SIZE, true, false) &&
-                     !mmu_user_pte_admits(as, at, false, false) && as->shared_map_pages == LL_HOLE_PAGES;
+                     !mmu_user_pte_admits(as, at, false, false) &&
+                     as->shared_map_pages == LL_HOLE_PAGES + LL_HOLE_MORE;      // the whole of it, if a part is mapped
         g_ll_did   = true;
         switch (g_ll_guess) {
         case LL_TOUCHES: g_ll_made = ll_access(g_ll_p, far, true) && mmu_user_pte_admits(as, far, true, false) ? 0 : -1; break;
@@ -1327,9 +1470,9 @@ static void ll_guess_the_address(struct AddrSpace *as, u64 at) {
         default:         g_ll_made = 0; as->page_budget = as->page_count; break;
         }
         g_ll_did = false;
-    } else if (g_ll_guess == LL_REFUSED_SWAPS && g_ll_calls == 3) {
+    } else if (g_ll_guess >= LL_REFUSED_SWAPS && g_ll_calls == 3) {
         g_ll_did        = true;          // the refused one's leaves are on their way out
-        as->page_budget = full + LL_HOLE_PAGES + 100;   // the whole of a waterhole must fit
+        as->page_budget = full + LL_HOLE_PAGES + 2u * LL_HOLE_MORE;   // the whole of a waterhole must fit
         g_ll_made       = ll_swap_hole() ? 0 : -1;
     }
 }
@@ -1344,7 +1487,7 @@ void test_long_loops_map_a_waterhole(void) {
     u32 made = 0, first = 0, beside = 0, answered = 0, right = 0;
     for (g_ll_guess = LL_TOUCHES; g_ll_guess < LL_GUESSES; g_ll_guess++) {
         struct Proc *p = ll_borrower();
-        const s64 h = p ? sys_waterhole_for_proc(p, LL_HOLE_PAGES * PAGE_SIZE, 0) : -1;
+        const s64 h = p ? sys_waterhole_for_proc(p, (LL_HOLE_PAGES + LL_HOLE_MORE) * PAGE_SIZE, 0) : -1;
         const s64 o = p ? sys_waterhole_for_proc(p, LL_HOLE_PAGES * PAGE_SIZE, 0) : -1;
         if (h >= 0 && o >= 0) {
             made++;
@@ -1352,17 +1495,18 @@ void test_long_loops_map_a_waterhole(void) {
             const u32 budget = as->page_budget;
             g_ll_p     = p;
             g_ll_lo    = EXEC_USER_BURROW_BASE;
+            g_ll_hole  = (hidx_t)h;
             g_ll_other = (hidx_t)o;
             g_ll_calls = 0;
             g_ll_did   = g_ll_clean = false;
             g_ll_made  = -1;
             burrow_piece_pause_hook_for_test(ll_guess_the_address);
-            const s64 rc = ll_map_hole(p, (hidx_t)h, BURROW_PROT_READ | BURROW_PROT_WRITE);
+            const s64 rc = ll_map_hole(p, (hidx_t)h, LL_HOLE_PAGES, BURROW_PROT_READ | BURROW_PROT_WRITE);
             burrow_piece_pause_hook_for_test(NULL);
             as->page_budget = budget;
             const struct Vma *v = vma_lookup(p, g_ll_lo);
             const u32 r = ll_leaves(as, false), w = ll_leaves(as, true);
-            const bool refused = g_ll_guess == LL_REFUSED || g_ll_guess == LL_REFUSED_SWAPS;
+            const bool refused = g_ll_guess >= LL_REFUSED;
             const bool swapped = g_ll_guess == LL_SWAPS   || g_ll_guess == LL_REFUSED_SWAPS;
             first    += g_ll_clean;
             beside   += g_ll_made == 0;
@@ -1372,6 +1516,9 @@ void test_long_loops_map_a_waterhole(void) {
             else if (swapped)            // a leaf that the refused one's unmap took comes back
                 right += v && w == 0 && as->vma_count == 1 && as->shared_map_pages == LL_HOLE_PAGES &&
                          (refused ? ll_access(p, g_ll_lo + 1000 * PAGE_SIZE, false) : r == LL_HOLE_PAGES);
+            else if (g_ll_guess == LL_REFUSED_GROWS)
+                right += v && v->vaddr_end == g_ll_lo + (LL_HOLE_PAGES + LL_HOLE_MORE) * PAGE_SIZE && r == LL_HOLE_PAGES &&
+                         w == 0 && as->vma_count == 1 && as->shared_map_pages == LL_HOLE_PAGES + LL_HOLE_MORE;
             else if (g_ll_guess == LL_OWN)       // nothing is put into it
                 right += v && v->burrow->type == BURROW_TYPE_ANON_LAZY && r == 0 && as->shared_map_pages == 0;
             else
@@ -1379,7 +1526,7 @@ void test_long_loops_map_a_waterhole(void) {
         }
         if (p) ll_space_free(p);
     }
-    TEST_EXPECT_EQ(made, (u32)LL_GUESSES, "fixture: two waterholes of 1024 pages each time");
+    TEST_EXPECT_EQ(made, (u32)LL_GUESSES, "fixture: two waterholes of 1024 pages or more each time");
     TEST_EXPECT_EQ(first, (u32)LL_GUESSES, "at the first pause a quarter of the leaves is in, and all is counted");
     TEST_EXPECT_EQ(beside, (u32)LL_GUESSES, "a sibling touches it, unmaps it, and maps another there");
     TEST_EXPECT_EQ(answered, (u32)LL_GUESSES, "the address, or ENOMEM for a table that is refused");
@@ -2207,9 +2354,139 @@ void test_long_loops_map_file_over(void) {
     proc_free(p);
     TEST_ASSERT(ok, "fixture: a file, and 600 touched pages to map it over");
     TEST_EXPECT_EQ(at, va, "it is mapped there");
-    TEST_ASSERT(pauses == 2 && gaps == 3, "what was there went in pieces");
+    TEST_ASSERT(pauses == 2 + 4 && gaps == 3, "what was there went in pieces, and the copy's leaves come so, counted first");
     TEST_EXPECT_EQ((u32)last, 0x5Au, "the file's bytes are there");
     TEST_EXPECT_EQ(after, before, "and are all that is paid for");
+    TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
+}
+
+// The copy has its page tables from the call on, one of a page and one of three pieces: a
+// loader's first store into a library's data asks for nothing. Short of one it is not made.
+struct ll_copied { struct Proc *p; u64 length; };
+static s64 ll_copied_call(void *arg) {
+    const struct ll_copied *m = arg;
+    return ll_map_file_fixed(m->p, EXEC_USER_BURROW_BASE, m->length);
+}
+static void ll_copied_undo(void *arg, u64 va) {
+    const struct ll_copied *m = arg;
+    (void)sys_burrow_detach_for_proc(m->p, va, m->length);
+}
+// While what was there goes, a sibling unmaps what has come.
+static void ll_unmaps_the_new(u64 at) {
+    if (at || g_ll_did) return;
+    g_ll_did  = true;
+    g_ll_made = sys_burrow_detach_for_proc(g_ll_p, g_ll_lo, g_ll_hi - g_ll_lo);
+}
+// A sibling makes one page of the copy read-only, as soon as it is there or between two pieces
+// of what its leaves cost, and may take the last room with that.
+static struct Burrow *g_ll_was;
+static bool g_ll_early, g_ll_short, g_ll_many;
+static u32  g_ll_maps, g_ll_most;                    // the most that went between two gaps since the cut
+static void ll_cuts_the_new(u64 at) {
+    const struct Vma *v = vma_lookup(g_ll_p, g_ll_lo);
+    const u32 maps = g_ll_p->as->vma_count;
+    if (g_ll_did && g_ll_maps > maps + g_ll_most) g_ll_most = g_ll_maps - maps;
+    g_ll_maps = maps;
+    if (g_ll_did || !v || v->burrow == g_ll_was || (at == 0) != g_ll_early) return;
+    g_ll_did  = true;
+    g_ll_made = burrow_protect(g_ll_p, g_ll_lo + 300 * PAGE_SIZE, PAGE_SIZE, VMA_PROT_READ, false);
+    for (u32 i = 0; g_ll_many && i < 600 && g_ll_made == 0; i += 2)
+        g_ll_made = burrow_protect(g_ll_p, g_ll_lo + i * PAGE_SIZE, PAGE_SIZE, VMA_PROT_READ, false);
+    g_ll_gaps = 0;                       // ll_count_pause goes on from here
+    g_ll_maps = g_ll_p->as->vma_count;
+    if (g_ll_short) g_ll_p->as->page_budget = g_ll_p->as->page_count;
+}
+static const char *ll_copy_cut(struct Proc *p, u32 how) {
+    struct AddrSpace *as = p->as;
+    const u32 paid = as->page_count, budget = as->page_budget;
+    const u64 length = 600 * PAGE_SIZE;
+    const s64 va = sys_burrow_attach_lazy_for_proc(p, length);
+    if (va <= 0 || !ll_touch(p, (u64)va, 600, PAGE_SIZE)) return "fixture: 600 touched pages";
+    g_ll_was    = vma_lookup(p, (u64)va)->burrow;
+    g_ll_early  = how == 0;
+    g_ll_short  = how >= 2;
+    g_ll_many   = how == 3;
+    g_ll_most   = 0;
+    g_ll_beside = ll_cuts_the_new;
+    const s64 at = ll_counted(ll_map_file_fixed, p, (u64)va, length);
+    as->page_budget = budget;
+    if (!g_ll_did || g_ll_made != 0) return "(premise) a sibling cuts the copy";
+    if (g_ll_short) return at != -(s64)T_E_NOMEM ? "short of its tables it is refused"
+                         : as->vmas || as->page_count != paid ? "and goes in all of its pieces"
+                         : g_ll_many && (g_ll_most != SCHED_LOOP_STRIDE || g_ll_gaps > 20) ? "256 of them a hold" : NULL;
+    if (at != va) return "it is mapped";
+    for (u32 i = 0; i < 600; i++)
+        if (mmu_user_pte_admits(as, (u64)va + i * PAGE_SIZE, true, false) != (i != 300))
+            return "each page that may be written to has its leaf";
+    return sys_burrow_detach_for_proc(p, (u64)va, length) || as->page_count != paid ? "and all goes" : NULL;
+}
+void test_long_loops_file_copy_has_its_leaves(void) {
+    const u64 live = burrow_total_created() - burrow_total_destroyed();
+    struct Proc *p = ll_borrower();
+    TEST_ASSERT(p != NULL, "a user's Proc");
+    p->territory = territory_alloc();
+    struct Spoor *f = spoor_alloc(&g_ll_dev);
+    const char *of[2] = { "(premise) a file", "(premise) a file" };
+    g_ll_size = LL_DATA + 600 * (s64)PAGE_SIZE;
+    g_ll_fd   = p->territory && f ? handle_alloc(p, KOBJ_SPOOR, RIGHT_READ, f) : -1;
+    for (u32 i = 0; i < 2 && g_ll_fd >= 0; i++) {
+        struct ll_copied m = { p, i ? 600 * PAGE_SIZE : PAGE_SIZE };
+        of[i] = test_comes_with_its_leaves(p, ll_copied_call, ll_copied_undo, &m, m.length, true);
+    }
+    const u32 paid = p->as->page_count;
+    const s64 va = sys_burrow_attach_lazy_for_proc(p, 600 * PAGE_SIZE);
+    const bool ok = g_ll_fd >= 0 && va > 0 && ll_touch(p, (u64)va, 600, PAGE_SIZE);
+    g_ll_beside = ll_unmaps_the_new;
+    const s64 at = ok ? ll_counted(ll_map_file_fixed, p, (u64)va, 600 * PAGE_SIZE) : -1;
+    const bool did = g_ll_did && g_ll_made == 0, none = !p->as->vmas && p->as->page_count == paid;
+    const char *cut[4];
+    for (u32 i = 0; i < 4; i++) cut[i] = ok && none ? ll_copy_cut(p, i) : NULL;
+    p->state = PROC_STATE_ZOMBIE;
+    proc_free(p);
+    TEST_ASSERT(!of[0], of[0]);
+    TEST_ASSERT(!of[1], of[1]);
+    TEST_ASSERT(ok && did, "fixture: a sibling unmaps the copy as soon as it is there");
+    TEST_ASSERT(at == va && none, "the call answers as if that had come after it, and nothing is paid for");
+    for (u32 i = 0; i < 4; i++) TEST_ASSERT(!cut[i], cut[i]);
+    TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
+}
+
+// A device's window has all of its leaves from the call on, so an unmap takes them out in
+// pieces, as those of any memory, wherever its driver has placed it. The window itself goes
+// whole: its claim is free on return.
+void test_long_loops_windows_leaves_go_in_pieces(void) {
+    const u64 live = burrow_total_created() - burrow_total_destroyed();
+    const u64 length = 600 * PAGE_SIZE;
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    struct KObj_MMIO *regs = kobj_mmio_create(0xF00070000ull, length, NULL);
+    struct KObj_DMA *weave = kobj_dma_create_weave(length, NULL);
+    struct Burrow *of[2] = { regs ? burrow_create_mmio(regs) : NULL, weave ? burrow_create_dma(weave) : NULL };
+    bool made[4] = { false }, clean[4] = { false };
+    u32 pauses[4] = { 0 }, gaps[4] = { 0 };
+    for (u32 i = 0; i < 4; i++) {
+        struct Burrow *b = of[i % 2];
+        const u64 va = i < 2 ? EXEC_USER_BURROW_BASE : 0x40000000ull;   // below what the kernel hands out
+        if (!b) continue;
+        spin_lock(&p->as->lock);
+        made[i] = burrow_map(p, b, va, length, VMA_PROT_RW) == 0;
+        if (made[i]) made[i] = burrow_fill(p, b, va, length) == 0;
+        else         spin_unlock(&p->as->lock);
+        made[i] = made[i] && mmu_user_pte_admits(p->as, va + length - PAGE_SIZE, true, false) &&
+                  ll_counted_detach(p, va, length) == 0;
+        pauses[i] = g_ll_pauses, gaps[i] = g_ll_gaps;
+        clean[i]  = g_ll_clean && !p->as->vmas && !mmu_user_pte_admits(p->as, va, true, false) &&
+                    !mmu_user_pte_admits(p->as, va + length - PAGE_SIZE, true, false);
+    }
+    for (u32 i = 0; i < 2; i++) if (of[i]) burrow_unref(of[i]);
+    if (regs)  kobj_mmio_unref(regs);
+    if (weave) kobj_dma_unref(weave);
+    ll_space_free(p);
+    for (u32 i = 0; i < 4; i++) {
+        TEST_ASSERT(made[i], "fixture: 600 pages of a device, mapped with their leaves and unmapped");
+        TEST_EXPECT_EQ(pauses[i], 2u, "two pieces of them go ahead");
+        TEST_ASSERT(gaps[i] == 0 && clean[i], "and the window with the rest in one hold");
+    }
     TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
 }
 

@@ -51,7 +51,7 @@ other reference to the Spoor is counted nowhere. The file drops its one handle r
 there; a mapping keeps its own, counted by the shared-in limit, and a read or write in
 flight has one for its length.
 
-**Every leaf before the call returns** (`burrow_fill_waterhole`), 256 in a hold of `as->lock`:
+**Every leaf before the call returns** (`burrow_fill`, [[sub-kernel-burrow]]), 256 in a hold of `as->lock`:
 `mmu_install_user_run` writes 128 and waits for the other CPUs once ([[sub-kernel-mmu]]). The
 mapping is in the space from the first hold on, and the program learns the address when the
 last leaf is in. The unmap goes in pieces too ([[sub-kernel-burrow]]), and one that is refused after its first pieces, or whose thread is to
@@ -80,9 +80,9 @@ that must check what it reads copies first (document 8).
 ## Invariants enforced
 
 [[inv-i7]]: the dual count of the Burrow. [[inv-i32]]: a holder pays for the whole, once
-(the held count); a mapper for the whole, for each mapping (`vma_shared_in_pages`), up to 128 MiB
-or the space's own page budget (`addrspace_charge_waterhole_map`): a process can make the memory,
-map it and close it, so the count of what it holds does not bound what it has mapped. Page
+(the held count); a mapper for the whole, for each mapping (`vma_shared_in_pages`), within the
+space's page budget (`addrspace_charge_shared_map`): a process can make the memory, map it and
+close it, so the count of what it holds does not bound what it has mapped. Page
 tables are the space's own pages. The pagemap's nodes, one page in 512, are the pool's alone.
 [[inv-i12]]: no path maps it X; `.may_back_mapping` and `.may_back_exec` stay unset.
 

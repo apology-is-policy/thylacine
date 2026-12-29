@@ -1,0 +1,87 @@
+// QEMU ONLY. An owner of the board over a firmware that is made up, so that the emulated board can go the whole way of a card that
+// is vouched for, and lose the word in the middle of it. It says of no slot that it is safe. Never in an image for a board.
+//
+// Everything above the mailbox's registers is /bin/board-owner's own. It gets no hardware, and ends when it is given some.
+
+#![no_std]
+#![no_main]
+
+mod firmware;
+
+use board_owner::machine::{property, say, Warden, DEEP};
+use board_owner::{own, task, Task};
+use firmware::{Held, MadeUp, Scenario, Then, Time, PAGE};
+use libdriver::driver::{run, Clock, Driver};
+use libdriver::resource::BoundResources;
+use libdriver::Error;
+use libthyla_rs::{env, memory, time};
+use vcmail::Channel;
+
+#[global_allocator]
+static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
+
+struct Real<'a>(&'a Clock);
+
+impl Time for Real<'_> {
+    fn now(&mut self) -> u64 {
+        self.0.now()
+    }
+    fn pause(&mut self, ns: u64) {
+        let _ = time::sleep(time::Duration::from_nanos(ns));
+        self.0.after_timeout();
+    }
+    fn stand_still(&mut self) -> ! {
+        loop {
+            let _ = time::sleep(time::Duration::from_nanos(u32::MAX as u64));
+        }
+    }
+}
+
+struct Rehearsal {
+    clock: Clock,
+    scenario: Scenario,
+}
+
+impl Driver for Rehearsal {
+    fn probe(res: &BoundResources) -> Result<Self, Error> {
+        if !res.mmio.is_empty() || !res.irq.is_empty() || res.dma_max != 0 || res.pci.is_some() {
+            say(format_args!("QEMU ONLY, and it has a grant: this is a board, or a wrong Warden"));
+            return Err(Error::BadField);
+        }
+        let args = env::args();
+        if args.len() != 3 || task(&[args.get_str(2)]) != Some(Task::Record) {
+            say(format_args!("QEMU ONLY: one word is wanted behind the grant, record=3"));
+            return Err(Error::BadField);
+        }
+        let mut room = [0; 64];
+        let scenario = property("/hw/chosen/thylacine,owner-scenario", &mut room).and_then(|p| Scenario::read(p)).ok_or_else(|| {
+            say(format_args!("QEMU ONLY: /chosen/thylacine,owner-scenario wants good, or high-, refused-, silent-, stuck-, slow- or late-after=N"));
+            Error::BadField
+        })?;
+        Ok(Rehearsal { clock: Clock::start()?, scenario })
+    }
+
+    fn serve(self, _res: &BoundResources) -> Result<(), Error> {
+        let Rehearsal { clock, scenario } = self;
+        let warden = Warden::new(Task::Record, &clock).ok_or(Error::Hardware)?;
+        if !memory::have_own(DEEP, 0) {
+            say(format_args!("no room for the memory that this program needs"));
+            return Err(Error::Hardware);
+        }
+        say(format_args!("QEMU ONLY: the firmware is made up, {scenario:?}"));
+        let firmware = MadeUp::new(scenario, Real(&clock));
+        let mut mail = Channel::new(firmware, PAGE, MadeUp::<Real>::WORDS).map_err(|_| Error::Hardware)?;
+        // The Warden gives an owner a second for its sentences once it has taken its word back.
+        let wait = || {
+            let _ = time::sleep(time::Duration::from_nanos(500_000_000));
+        };
+        let slow = matches!(scenario.0, Some((_, Then::Slow)));
+        let mut warden = Held { warden, wait: slow.then_some(wait), back: false };
+        if own(Task::Record, &mut mail, &mut warden) { Ok(()) } else { Err(Error::Hardware) }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rs_main() -> i64 {
+    run::<Rehearsal>()
+}

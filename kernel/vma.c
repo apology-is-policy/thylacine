@@ -873,7 +873,28 @@ int vma_unmap_in(struct AddrSpace *as, bool exempt, struct Proc *payer,
     return detach_in(as, exempt, payer, vaddr, length, 0, false, out);
 }
 
-void vma_leaving_piece_in(struct AddrSpace *as, struct vma_gone *gone) {
+void vma_help_begin_in(struct vma_gone *gone, struct vma_help *help) {
+    *help = (struct vma_help){ .of = gone, .next = gone->helps, .at = &gone->helps };
+    if (help->next) help->next->at = &help->next;
+    __atomic_store_n(&gone->helps, help, __ATOMIC_RELEASE);
+}
+
+void vma_help_end_in(struct vma_help *help) {
+    struct vma_gone *gone = help->of;
+    if (!gone) return;
+    if (*help->at != help) extinction("vma_help_end_in: a help its unmap does not know");
+    if (help->next) help->next->at = help->at;
+    __atomic_store_n(help->at, help->next, __ATOMIC_RELEASE);
+    help->of = NULL;
+    if (!gone->helps) (void)wakeup(&gone->unhelped);
+}
+
+void vma_help_forget_in(struct vma_gone *gone) {
+    for (struct vma_help *h = gone->helps; h; h = h->next) h->of = NULL;
+    __atomic_store_n(&gone->helps, NULL, __ATOMIC_RELEASE);
+}
+
+void vma_leaving_piece_in(struct AddrSpace *as, struct vma_gone *gone, struct vma_dead *dead) {
     size_t left = SCHED_LOOP_STRIDE;
     for (struct Vma *v; left > 0 && (v = gone->leaving) != NULL; ) {
         if (v->magic != VMA_MAGIC) extinction("vma_leaving_piece_in: corrupted mapping");
@@ -892,7 +913,7 @@ void vma_leaving_piece_in(struct AddrSpace *as, struct vma_gone *gone) {
         }
         gone->leaving = v->next;
         v->next = v->prev = NULL;
-        vma_go_in(as, gone->settles, v, &gone->dead);
+        vma_go_in(as, gone->settles, v, dead);
     }
 }
 

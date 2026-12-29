@@ -16,6 +16,8 @@ impl InlineCache {
         Self { images: BTreeMap::new(), order: VecDeque::new(), bytes: 0, limit }
     }
     pub fn max_pixels(&self) -> u64 { (self.limit / 4) as u64 }
+    /// What the images held take.
+    pub fn bytes(&self) -> usize { self.bytes }
     fn evict(&mut self) {
         if let Some(id) = self.order.pop_front() {
             if let Some(r) = self.images.remove(&id) { self.bytes -= r.argb.len() * 4; }
@@ -100,15 +102,16 @@ mod tests {
         use crate::transcript::{BlockKind, Line, Obj, Style, TCell};
         let mut cache = InlineCache::new(4);
         assert!(cache.insert(1, 1, 1, alloc::vec![0xffff0000]));
-        let mut b = Block {
-            id: 1, kind: BlockKind::Output, continuation: false, exit: None,
-            cmd: None, items: alloc::vec![], cost: 0, annotated_own: true,
-            styles: alloc::vec![
+        let mut b = Block::passing(
+            BlockKind::Output,
+            alloc::vec![],
+            alloc::vec![
                 Style { fg: 0, bg: 0, attrs: 0, em: 0, obj: 1, hdr: 0 },
                 Style { fg: 0, bg: 0, attrs: 0, em: 0, obj: 0, hdr: 0 },
             ],
-            objs: alloc::vec![Obj { ty: "inline-image".into(), refv: "00000000000000000000000000000001".into() }],
-        };
+            alloc::vec![Obj { ty: "inline-image".into(), refv: "00000000000000000000000000000001".into() }],
+            true,
+        );
         let mut caption = Item::Line(Line::plain(alloc::vec![TCell { ch: 'x', style: 0 }]));
         let (id, r) = cache.resolve(&b, &caption).unwrap();
         assert_eq!((id, r.argb[0]), (1, 0xffff0000));

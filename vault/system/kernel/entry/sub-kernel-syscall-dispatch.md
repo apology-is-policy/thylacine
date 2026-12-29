@@ -25,7 +25,7 @@ design:
   - "docs/VIVARIUM.md"
   - "docs/LINEAGE.md"
 created: 2026-08-03
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -47,7 +47,8 @@ where it answered the flat -1. `kobj_mmio_create`, `kobj_irq_create`, the three
 - EIO: a PCI function that fails its setup -- an undecodable BAR, a malformed
   capability list, a transport that does not reset, an MSI-X table that does
   not read back (M90).
-- ENOMEM: an allocation that fails, a failed control mapping included.
+- ENOMEM: an allocation that fails, a failed control mapping included; for a plain DMA buffer also the
+  devices' own memory, used up or not to be had ([[sub-kernel-devmem]]).
 
 `SYS_SEAT_IMPORT` checks its role first: a Proc that is not the seat service
 answers EACCES, as a missing `CAP_HW_CREATE` does; a handle that is not its
@@ -455,7 +456,10 @@ the clunk -- the clunk frees the Dev-private struct holding the cause.
 **Imperium entry points (2026-09-17).** Dispatch 110 validates and executes
 the trusted-reader console-episode operation; 111 marshals the propagating
 clearance grant, preserving its kernel cap-subset and flag checks. DMA_SEGMENTS
-remains dispatch 112. Haul posting uses the existing WALK_CREATE devsrv branch,
+remains dispatch 112. On a board that keeps memory for its devices it answers -1 for a surface or a GPU's buffer, and
+SYS_DMA_MAP answers SYS_DMA_MAP_PA_SCATTERED for one: no device may be sent there. A caller whose allowance has no registers gets the same answers on any board (`kobj_dma_has_address` decides for both calls). Both ask `kobj_dma_tell` before they
+tell an address ([[sub-kernel-hwcap]]) and answer -T_E_NOMEM when it refuses. The map asks last, behind all that can fail, and then takes its
+mapping back: a call that fails has told nobody anything. Haul posting uses the existing WALK_CREATE devsrv branch,
 not a new syscall; its authorization and bounded reservation live in
 [[sub-kernel-devsrv]].
 
@@ -1418,6 +1422,10 @@ the handle up first), SYS_VECTOR_IO, and a guest's readv and writev (by way of
   whether its thread is to die, and gives way if its CPU was asked to reschedule
   (`sched_yield_if_asked`): nothing there has to sleep, and a syscall body is not
   preempted, so 2 GiB to `/dev/null` would hold the CPU for as long as the copies take.
+  A stop parks it there too, the rest undone, and it goes on when it is continued: a
+  Dev need not sleep, and the flush of a held write puts a stop off
+  (`thread_stop_requested`; DEBUG-FS-DESIGN 5c.8). It holds its reference to the file
+  and no stage.
 - One call moves 0x7ffff000 bytes at most, as on Linux, so none is without end.
 
 Until 2026-12-23 each call was one step, clamped to 128 KiB, and a vector ended at
@@ -1426,7 +1434,8 @@ its first short step: a writev of 8 KiB on a pipe stopped at 4, one of more than
 (B-3k audit R2K-1). Programs that take a short write for a full disk or a dead peer
 lost the rest. Tests: `vivarium.a_vector_is_one_transfer` (steps, offsets, cursor),
 `pipe.a_long_write_is_whole`, `sys_prw.no_room_for_the_stage`,
-`sys_prw.a_short_answer_goes_on`, `sys_prw.a_long_call_gives_way`.
+`sys_prw.a_short_answer_goes_on`, `sys_prw.a_long_call_gives_way`,
+`sys_prw.a_long_call_parks_for_a_stop`.
 
 (A call with both a dead
 descriptor and an unmapped buffer is EBADF, as on Linux; until 2026-12-23 the
@@ -2178,7 +2187,8 @@ the eager record claimed and refunded iff the drop freed the pages or the
 region lives on only in another Proc (#130/#131), a whole shared-in mapping
 refunding its shared-in budget, a CODE alias anywhere refused (I-42), a CUT
 shared-in mapping refused, a middle cut refused at `PROC_VMA_MAX` -- is the
-core's ([[sub-kernel-vma]]), and the identity rule is unchanged: outside the
+core's ([[sub-kernel-vma]]). Such a map's leaves go ahead in pieces as others' do (`burrow_unmap_ahead`, since
+2026-12-27), between two looks at what is there. The identity rule is unchanged: outside the
 window only the exact geometry of a DMA / MMIO map, whole. Any length up to
 the window: `detach_in_window` bounds it by `BURROW_RESERVE_MAX`, which is the
 window since B-1a' (`_Static_assert(BURROW_RESERVE_MAX == EXEC_USER_BURROW_TOP
@@ -2210,7 +2220,9 @@ mapping in, and what it held given back after it (`burrow_unmap_ahead`,
 `burrow_map_fixed`, `burrow_gone_end`). A writable file arm that
 fails after its copy gives back the copy's footprint, pages and pagemap nodes
 (`mmap_eager_unwind`; `demand_page.eager_copy_charge_pairing` asks it of a
-run with nodes and of one without).
+run with nodes and of one without). Once it is mapped the copy has its page tables put in as well
+(2026-12-27, `burrow_fill_private`); refused those, it goes again by an unmap, which gives the footprint
+back by itself, and the window is left empty.
 
 **The other window bounds.** `sys_burrow_attach_lazy_for_proc` and
 `sys_burrow_reserve_for_proc` admit any length up to the window: a lazy
@@ -2760,11 +2772,6 @@ dma_map, dma_segments, pci_info, burrow_from_hostmem), weft_map, mount,
 attach_9p and attach_9p_srv, srv_accept and srv_peer, the tty pair,
 walk_create and the create form of open. Those rest on the static check.
 
-**The two root calls.** `SYS_CHROOT` and `SYS_PIVOT_ROOT` are one body,
-`sys_new_root_for_proc(p, fd, pivot)`, over `sys_lookup_root_source`: the read
-right, a directory, and for one that is open its unopened form
-([[sub-kernel-territory]]).
-
 **Width audit round 1 append (2026-10-14).** `sys_lookup_root_source` (chroot,
 pivot_root) and `sys_resolve_dir_wr` (unlink, both rename directories) cast a
 raw fd down unchecked; both now take `sys_hidx_arg`. The width checker had
@@ -2897,9 +2904,9 @@ path and are never served by an extension; the anonymous arm drops its handle
 in the same hold on success, and a later kernel-placed reservation may extend
 the mapping like any lazy mapping in the window.
 
-`unmap_if_still_ours(p, b, va, len)` guards the five unmaps that re-take
-`as->lock` after dropping it since their own map -- the Loom ring setup's three
-failure paths and weft map's failure and CAS-loser paths. It unmaps only while
+Five unmaps re-take `as->lock` after dropping it since their own map: the Loom ring
+setup's three failure paths (`sys_loom_ring_detach`) and weft map's failure and CAS-loser
+paths (`burrow_unmap_made`, [[sub-kernel-burrow]]). Each unmaps only while
 the VMA at `va` is still the Burrow this call mapped, over exactly that range:
 the identity check the weft clunk already made (G-2 audit F1). Without it a
 sibling thread could swap its own lazy mapping in at the VA and have it

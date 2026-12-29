@@ -58,6 +58,7 @@
 #include <thylacine/syscall.h>
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
+#include <thylacine/vma.h>
 #include <thylacine/weft.h>
 #include "../../arch/arm64/uart.h"
 #include "../../arch/arm64/timer.h"
@@ -755,7 +756,11 @@ static struct p9_client *fx_sc_client(void) {
     return test_fixture(&fx_sc_client_slot, sizeof(struct p9_client));
 }
 
-static u8                  g_sc_recv_buf[8192];
+#define SC_FRAME 8192u
+static u8 *fx_sc_recv_buf(void) {
+    static void *slot;
+    return test_fixture(&slot, SC_FRAME);
+}
 static struct sc_async_op  g_sc_async;
 
 static void sc_async_on_complete(struct p9_rpc *rpc, int status,
@@ -808,7 +813,7 @@ static int sc_open_handshaked(struct SrvConn *cn,
     if (sc_stage_reply(cn, P9_TATTACH, 0) != 0)         return -1;
 
     if (p9_client_init(fx_sc_client(), /*root_fid=*/0, /*msize=*/8192, *out_ops,
-                       g_sc_recv_buf, sizeof(g_sc_recv_buf)) != 0)
+                       fx_sc_recv_buf(), SC_FRAME) != 0)
         return -1;
     const u8 uname[] = { 'r','o','o','t' };
     const u8 aname[] = { '/' };
@@ -1165,7 +1170,7 @@ static void mf_premise_evidence(const struct mf_rig *r) {
 // or -1 if none arrives within the yield budget.
 static int mf_take_request(struct SrvConn *cn, u8 *buf, size_t cap) {
     size_t got = 0, want = P9_HDR_LEN;
-    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+    struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
     while (got < want) {
         long n = srvconn_server_recv(cn, buf + got, (long)(want - got));
         if (n < 0) return -1;
@@ -1177,7 +1182,7 @@ static int mf_take_request(struct SrvConn *cn, u8 *buf, size_t cap) {
             want = size;
         }
         if (got < want) {
-            if (timer_now_ns() >= dl) return -1;
+            if (!test_limit_left(&dl)) return -1;
             sched();
         }
     }
@@ -1591,7 +1596,7 @@ static long bp_read_some(const struct bp_rig *r, u8 *buf, long n) {
 // yield budget with no whole frame.
 static int bp_take_request(const struct bp_rig *r, u8 *buf, size_t cap) {
     size_t got = 0, want = P9_HDR_LEN;
-    u64 dl = timer_now_ns() + TEST_YIELD_BUDGET_NS;
+    struct test_limit dl = test_limit(TEST_YIELD_BUDGET_NS);
     while (got < want) {
         long n = bp_read_some(r, buf + got, (long)(want - got));
         if (n < 0) return -1;
@@ -1603,7 +1608,7 @@ static int bp_take_request(const struct bp_rig *r, u8 *buf, size_t cap) {
             want = size;
         }
         if (got < want) {
-            if (timer_now_ns() >= dl) return -1;
+            if (!test_limit_left(&dl)) return -1;
             sched();
         }
     }
@@ -1681,7 +1686,7 @@ static bool bp_pipe_open(struct bp_rig *r) {
         bp_reply(r, resp, rl);
     }
     if (p9_client_init(fx_sc_client(), /*root_fid=*/0, BP_PIPE_MSIZE, r->ops,
-                       g_sc_recv_buf, sizeof(g_sc_recv_buf)) != 0)
+                       fx_sc_recv_buf(), SC_FRAME) != 0)
         return false;
     r->inited = true;
     const u8 uname[] = { 'r','o','o','t' };
@@ -1752,13 +1757,13 @@ static bool bp_premise(const struct bp_rig *r) {
 static void bp_teardown(struct bp_rig *r) {
     if (r->open) {
         for (u32 i = g_bp_nanswered; i < g_bp_nheld; i++) bp_answer(r, g_bp_held[i]);
-        u64 dl = timer_now_ns() + 2ull * TEST_YIELD_BUDGET_NS;
+        struct test_limit dl = test_limit(2ull * TEST_YIELD_BUDGET_NS);
         for (;;) {
             bool async_done = true;
             for (u32 i = 0; i < r->nasync; i++)
                 if (!g_bp_async[i].done) async_done = false;
             if (g_bp_returned == r->nthreads && async_done) break;
-            if (timer_now_ns() >= dl) break;
+            if (!test_limit_left(&dl)) break;
             if (bp_c2s_has(r)) {
                 int len = bp_take_request(r, g_bp_req, SRVCONN_MSIZE);
                 if (len >= (int)P9_HDR_LEN) bp_answer(r, g_bp_req);
@@ -2445,17 +2450,25 @@ enum wc_seat {
     WC_SERVER_UNSEATED,      // the sharer is the service, of another compositor
 };
 
+enum wc_end {
+    WC_UNMAPS,               // the client unmaps it, asks again, and closes the file
+    WC_CLOSES,               // it closes the file
+    WC_ANOTHER_CLOSES,       // another Proc makes the last close
+};
+
 struct wc_seen {
     bool ready;              // a live share's id was in the session's Rweft
     s64  va, again;          // SYS_WEFT_MAP, and again if it mapped
+    s64  after;              // and when the client has unmapped it
     int  pins;               // the share's Burrow after the first
     bool kept;               // the sharer's own claim still finds it
+    bool stands;             // the client has it still, with the file closed
     bool freed;
 };
 
-static struct wc_seen wc_map_as(bool server_shares, enum wc_seat seat, rights_t rights,
-                                bool confined) {
-    struct wc_seen r = { false, 0, 0, 0, false, false };
+static struct wc_seen wc_map_until(bool server_shares, enum wc_seat seat, rights_t rights,
+                                   bool confined, enum wc_end end) {
+    struct wc_seen r = { false, 0, 0, 0, 0, false, false, false };
     srv_registry_reset();
     proc_test_seat_reset();
     struct Proc *server = NULL, *client = NULL;
@@ -2489,13 +2502,23 @@ static struct wc_seen wc_map_as(bool server_shares, enum wc_seat seat, rights_t 
             r.va = sys_weft_map_for_proc(client, (hidx_t)root_h, 0);
             r.pins = burrow_handle_count(v);
             if (r.va > 0) r.again = sys_weft_map_for_proc(client, (hidx_t)root_h, 0);
+            if (r.va > 0 && end == WC_UNMAPS && sys_burrow_detach_for_proc(client, (u64)r.va, PAGE_SIZE) == 0)
+                r.after = sys_weft_map_for_proc(client, (hidx_t)root_h, 0);
         }
         struct Burrow *left = weft_share_claim_from(geom.share_id, proc_stripes(sharer), NULL);
         r.kept = left == v;
         if (left) burrow_unref(left);
         srvconn_teardown(cn);          // the root's Tclunk then fails fast
-        if (root_h >= 0) handle_close(client, (hidx_t)root_h);
-        else if (root) spoor_clunk(root);
+        if (root_h >= 0 && end == WC_CLOSES) {
+            struct test_lent l = test_lend(client);
+            handle_close(client, (hidx_t)root_h);
+            test_back(l);
+        } else if (root_h >= 0) {
+            handle_close(client, (hidx_t)root_h);
+        } else if (root) {
+            spoor_clunk(root);
+        }
+        r.stands = r.va > 0 && vma_lookup(client, (u64)r.va) != NULL;
     }
     proc_test_seat_reset();
     if (cn) cleanup_byte_mode_pair(server, client, conn_h);
@@ -2504,6 +2527,11 @@ static struct wc_seen wc_map_as(bool server_shares, enum wc_seat seat, rights_t 
     if (v) burrow_unref(v);
     r.freed = burrow_total_destroyed() == freed0 + 1;
     return r;
+}
+
+static struct wc_seen wc_map_as(bool server_shares, enum wc_seat seat, rights_t rights,
+                                bool confined) {
+    return wc_map_until(server_shares, seat, rights, confined, WC_UNMAPS);
 }
 
 static struct wc_seen wc_map(bool server_shares, enum wc_seat seat) {
@@ -2517,6 +2545,7 @@ static struct wc_seen wc_map(bool server_shares, enum wc_seat seat) {
     TEST_ASSERT(w_.ready, "premise, a live share is offered: " what);            \
     TEST_ASSERT(w_.va > 0, "maps: " what);                                       \
     TEST_EXPECT_EQ(w_.again, w_.va, "a second call answers the same address: " what); \
+    TEST_EXPECT_EQ(w_.after, -1, "and none when it is unmapped: " what);         \
     TEST_EXPECT_EQ(w_.pins, 2, "the binding holds the share's pin: " what);      \
     TEST_ASSERT(!w_.kept, "the claim consumed the share: " what);                \
     TEST_ASSERT(w_.freed, "nothing is left of it: " what);                       \
@@ -2550,6 +2579,18 @@ void test_9p_srvconn_transport_weft_map_of_a_confined(void) {
                     "opened for writing, to a confined one");
     WC_MAPS(wc_map_as(true, WC_NO_SEAT, RIGHT_READ | RIGHT_WRITE, true),
             "opened for both, to a confined one");
+}
+
+// The last close of the file takes the mapping out when the Proc that mapped it makes that close.
+// Another's leaves it to the space it is in.
+void test_9p_srvconn_transport_weft_goes_with_the_close(void) {
+    for (u32 another = 0; another < 2u; another++) {
+        struct wc_seen w = wc_map_until(true, WC_NO_SEAT, RIGHT_READ | RIGHT_WRITE, false,
+                                        another ? WC_ANOTHER_CLOSES : WC_CLOSES);
+        TEST_ASSERT(w.ready && w.va > 0 && w.again == w.va, "premise, a file of a live share, mapped");
+        TEST_EXPECT_EQ(w.stands, another != 0u, "it is mapped after the close only if another Proc's was the last");
+        TEST_ASSERT(w.freed, "and nothing is left of it with the space gone");
+    }
 }
 
 // =============================================================================
@@ -2746,7 +2787,7 @@ void test_9p_srvconn_transport_second_attach_refused(void) {
 // deadline is ended by the test's teardown, which answers the same -EIO, so
 // the verdict is that the attach returned before that rescue.
 #define HS_ROOM_LEFT  8u    // c2s's room once the Tversion is in: under a Tattach
-#define HS_SLACK_NS   (2ull * 1000ull * 1000ull * 1000ull)
+#define HS_SLACK_NS   TEST_YIELD_BUDGET_NS
 
 static struct SrvConn *volatile g_hs_cn;
 static struct Proc    *volatile g_hs_who;
@@ -2819,8 +2860,8 @@ void test_9p_srvconn_transport_handshake_room_wait_ends_at_the_deadline(void) {
                    poll_waiter_list_count_for_test(&cn->room_list) == 1u;
     bool on_its_own = false;
     if (waiting) {
-        u64 rescue_at = g_hs_t0 + SRVCONN_HANDSHAKE_DEADLINE_NS + HS_SLACK_NS;
-        while (__atomic_load_n(&g_hs_ran, __ATOMIC_ACQUIRE) < 2u && timer_now_ns() < rescue_at)
+        struct test_limit rescue_at = test_limit(SRVCONN_HANDSHAKE_DEADLINE_NS + HS_SLACK_NS);
+        while (__atomic_load_n(&g_hs_ran, __ATOMIC_ACQUIRE) < 2u && test_limit_left(&rescue_at))
             sched();
         on_its_own = __atomic_load_n(&g_hs_ran, __ATOMIC_ACQUIRE) >= 2u;
     }
@@ -2873,7 +2914,7 @@ void test_9p_srvconn_transport_handshake_early_rattach_is_no_attach(void) {
                    sc_stage_reply(cn, P9_TVERSION, P9_NOTAG) == 0 &&
                    sc_stage_reply(cn, P9_TATTACH, 0) == 0;
     struct Thread *t = NULL;
-    u64 rescue_at = timer_now_ns() + SRVCONN_HANDSHAKE_DEADLINE_NS + HS_SLACK_NS;
+    struct test_limit rescue_at = test_limit(SRVCONN_HANDSHAKE_DEADLINE_NS + HS_SLACK_NS);
     if (premise) {
         g_hs_cn  = cn;
         g_hs_who = who;
@@ -2882,7 +2923,7 @@ void test_9p_srvconn_transport_handshake_early_rattach_is_no_attach(void) {
     }
     bool on_its_own = false;
     if (t) {
-        while (__atomic_load_n(&g_hs_ran, __ATOMIC_ACQUIRE) < 2u && timer_now_ns() < rescue_at)
+        while (__atomic_load_n(&g_hs_ran, __ATOMIC_ACQUIRE) < 2u && test_limit_left(&rescue_at))
             sched();
         on_its_own = __atomic_load_n(&g_hs_ran, __ATOMIC_ACQUIRE) >= 2u;
     }
@@ -3136,12 +3177,12 @@ static bool sd_asked_and_heard(struct sd_rig *r) {
 // the ring is empty.
 static bool sd_by_hand(struct sd_rig *r, u32 n) {
     u8  b[256];
-    u64 until = timer_now_ns() + 5000000000ull;
+    struct test_limit until = test_limit(TEST_YIELD_BUDGET_NS);
     for (u32 got = 0; n ? got < n : !sd_done() || r->cn->s2c.count != 0;) {
         u32  ask = n && n - got < sizeof(b) ? n - got : (u32)sizeof(b);
         long k   = srvconn_client_recv_now(r->cn, b, (long)ask);
         if (k > 0)                               got += (u32)k;
-        else if (n || timer_now_ns() > until)    return false;
+        else if (n || !test_limit_left(&until))    return false;
         else                                     sched();
     }
     return true;
@@ -3478,9 +3519,9 @@ void test_9p_srvconn_transport_byte_conn_is_never_starved(void) {
     if (premise) {
         TEST_YIELD_UNTIL_SOFT(r.cn->s2c.count == r.cn->s2c.cap);
         full = r.cn->s2c.count == r.cn->s2c.cap;
-        u64 until = timer_now_ns() + 20ull * SRVCONN_STARVED_GRACE_NS;
+        struct test_limit until = test_limit(20ull * SRVCONN_STARVED_GRACE_NS);
         marked = false;
-        while (timer_now_ns() < until) {
+        while (test_limit_left(&until)) {
             if (srvconn_server_starved(r.cn)) marked = true;
             sched();
         }

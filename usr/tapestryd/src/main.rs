@@ -406,7 +406,7 @@ impl Tapestryd {
             Reading::Standing => true,
             Reading::Resumed => {
                 self.comp.interaction_suspend();
-                self.mods = Mods::default();
+                self.mods.release();
                 self.comp.seat_resumed();
                 *pending |= news::INPUT | news::GPU;
                 #[cfg(feature = "test-mode")]
@@ -664,6 +664,12 @@ impl Driver for Tapestryd {
                 watch.wait();
                 continue;
             }
+            // Vote 50: told once and for good, and never while an episode is
+            // on. The watch keeps the fact, so it is asked and not the bit.
+            if watch.card_lost() {
+                pending &= !news::CARD;
+                self.comp.disks_are_gone();
+            }
             let drain_input = pending & news::INPUT != 0;
             pending &= !news::INPUT;
             // The keyboard's events come with the seat they are of. With no
@@ -700,7 +706,10 @@ impl Driver for Tapestryd {
                 if ev.etype == EV_SYN && ev.code == pointer::SYN_DROPPED {
                     #[cfg(feature = "test-mode")]
                     say!("tapestryd: input reset (SYN_DROPPED)");
-                    self.mods = Mods::default(); self.comp.seat_resumed(); continue;
+                    self.mods.release(); self.comp.seat_resumed(); continue;
+                }
+                if ev.etype == keymap::EV_LED && ev.code == keymap::LED_CAPSL {
+                    self.mods.caps = ev.value != 0;
                 }
                 if ev.etype != EV_KEY {
                     continue; // EV_SYN separators etc.
@@ -712,7 +721,7 @@ impl Driver for Tapestryd {
                     continue;
                 }
                 let rune = if pressed {
-                    keymap::resolve(ev.code, mask)
+                    self.mods.rune(ev.code)
                 } else {
                     0
                 };

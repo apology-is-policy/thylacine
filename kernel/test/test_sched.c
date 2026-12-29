@@ -232,8 +232,11 @@ void test_sched_preemption_smoke(void) {
     TEST_ASSERT(ta != NULL, "thread_create(ta) failed");
     TEST_ASSERT(tb != NULL, "thread_create(tb) failed");
 
+    // Both at once: where a tick ends boot's slice between the two, ta has a turn before tb is there.
+    const irq_state_t masked = spin_lock_irqsave(NULL);
     ready(ta);
     ready(tb);
+    spin_unlock_irqrestore(NULL, masked);
     TEST_EXPECT_EQ(sched_runnable_count(), 2u,
         "two threads ready'd into the run tree");
 
@@ -465,17 +468,26 @@ static void notify_test_thread(void) {
     // Unreachable -- EXITING is never re-dispatched.
 }
 
-// scheduler.notify_idle_peer_smoke — verify that with notify enabled,
-// ready() of a thread on boot wakes an idle secondary via IPI_RESCHED.
-// The IPI hits the secondary, the secondary's wfi exits, the secondary's
-// post-wfi sched picks try_steal, the secondary steals our thread.
+// Work that is made ready here reaches a peer that is parked in WFI by a kick, IPI_RESCHED:
+// the peer's wfi exits and its sched() takes the work. There are three:
+//   - ready() places a thread on an idle peer and kicks that (sched_notify_cpu);
+//   - ready_on() queues it on this CPU, and an idle peer may steal it
+//     (sched_notify_idle_peer, R5-H F78);
+//   - the tick of a CPU that has more than it runs looks for one again
+//     (sched_notify_idle_peer, TI-4c).
+// Each is asked with the others out of the way, for any of them would hide that one is lost.
 //
-// Observable: g_ipi_resched_count[secondary] increments by ≥ 1 across
-// the ready call.
-//
-// Closes the load-bearing piece of R5-H F78. Without sched_set_notify_
-// enabled(true), ready() doesn't IPI; with it, ready() does.
-void test_sched_notify_idle_peer_smoke(void) {
+// Observable: g_ipi_resched_count[secondary] goes up. The gate is off while the suite
+// runs, and nothing else wakes a parked secondary then.
+enum kick { KICK_PLACED, KICK_QUEUED, KICK_TICK };
+
+static bool a_peer_was_kicked(const u64 *before) {
+    for (unsigned c = 1; c < DTB_MAX_CPUS; c++)
+        if (g_ipi_resched_count[c] > before[c]) return true;
+    return false;
+}
+
+static void an_idle_peer_is_kicked(enum kick by, const char *lost) {
     if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
         return;
 
@@ -513,38 +525,37 @@ void test_sched_notify_idle_peer_smoke(void) {
         ipi_before[i] = g_ipi_resched_count[i];
     }
 
-    // Toggle notify on for this test only — boot enables it permanently
-    // before /init, but the test framework runs with it OFF.
-    sched_set_notify_enabled(true);
-
-    // Create + ready a thread. ready() will fire notify_idle_peer
-    // and hit one secondary with IPI_RESCHED.
     g_notify_test_ran = 0;
     struct Thread *t = test_kthread_create(notify_test_thread);
     TEST_ASSERT(t != NULL, "thread_create failed");
-    ready(t);
+
+    if (by == KICK_PLACED) {
+        sched_set_notify_enabled(true);
+        ready(t);
+    } else {
+        // Without a tick here in between, which would look for a peer too.
+        irq_state_t s = spin_lock_irqsave(NULL);
+        sched_set_notify_enabled(by == KICK_QUEUED);
+        ready_on(smp_cpu_idx_self(), t);
+        u64 until = timer_now_ns() + 1000ull * 1000ull * 1000ull;   // spent only on a miss
+        while (by == KICK_QUEUED && !a_peer_was_kicked(ipi_before) && timer_now_ns() < until) { }
+        sched_set_notify_enabled(by == KICK_TICK);
+        spin_unlock_irqrestore(NULL, s);
+    }
 
     // Wait for delivery the same way: spin until a secondary's IPI count
     // moves, rather than sampling once after a fixed 5 ticks. Same budget,
     // same reasoning -- an IPI that needs > 200 ms to land is a real defect,
     // whereas one that needs > 5 ms is just a loaded host.
     const int DELIVER_BUDGET_TICKS = 200;
-    bool any_secondary_received = false;
-    for (int i = 0; i < DELIVER_BUDGET_TICKS && !any_secondary_received; i++) {
-        for (unsigned c = 1; c < DTB_MAX_CPUS; c++) {
-            if (g_ipi_resched_count[c] > ipi_before[c]) {
-                any_secondary_received = true;
-                break;
-            }
-        }
-        if (!any_secondary_received) timer_busy_wait_ticks(1);
+    bool any_secondary_received = a_peer_was_kicked(ipi_before);
+    for (int i = 0; i < DELIVER_BUDGET_TICKS && !any_secondary_received && by != KICK_QUEUED; i++) {
+        timer_busy_wait_ticks(1);
+        any_secondary_received = a_peer_was_kicked(ipi_before);
     }
 
     // Restore notify state for subsequent tests (UP-like assumption).
     sched_set_notify_enabled(false);
-
-    TEST_ASSERT(any_secondary_received,
-        "at least one secondary received IPI_RESCHED via notify_idle_peer");
 
     // Cleanup: wait for the thread's TERMINAL, not for the IPI.
     //
@@ -577,13 +588,12 @@ void test_sched_notify_idle_peer_smoke(void) {
     // on_cpu spin then absorbs the residual EXITING-but-still-on_cpu window,
     // which is the part it IS designed to absorb.
     //
-    // Budget expiry is a genuine signal, not a tolerated miss: TI-4b push
-    // placement makes "the secondary runs it" deterministic (notify_test_thread
-    // documents this -- the "still RUNNABLE" branch the old comment allowed for
-    // is stale pull-era reasoning), so 200 ms without a terminal means something
-    // is actually wrong. It reports under its OWN message so a cleanup-precondition
-    // failure is never mistaken for an IPI failure -- and a failed assert is a
-    // far better outcome here than the extinction it replaces.
+    // Budget expiry is a genuine signal, not a tolerated miss: the thread runs on
+    // the peer that was kicked or, if none was, here when this one's slice ends, so
+    // 200 ms without a terminal means something is actually wrong. It reports under
+    // its OWN message so a cleanup-precondition failure is never mistaken for an IPI
+    // failure -- and a failed assert is a far better outcome here than the
+    // extinction it replaces.
     const int TERMINAL_BUDGET_TICKS = 200;
     // EXITING, not "not RUNNING": a preemption between the thread's count and
     // its masked retire puts it back in a run tree, readied and not exited,
@@ -604,17 +614,32 @@ void test_sched_notify_idle_peer_smoke(void) {
     // RUNNING, and thread_free extincts on precisely the condition being
     // reported -- turning a diagnosable test failure back into the kstack-UAF
     // guard we are here to avoid. The cost is one leaked kthread on an already-
-    // failing boot (a failed test fails the suite, which fails the boot), and it
-    // matches the deliver-wait assert above, which has always left t behind on
-    // its own failure path.
-    TEST_ASSERT(ran,
-        "readied thread never ran -- no secondary stole it, so the free "
-        "precondition cannot be established");
+    // failing boot (a failed test fails the suite, which fails the boot).
+    // One that was placed on a parked peer stays there if the kick was lost.
+    TEST_ASSERT(ran, any_secondary_received
+        ? "readied thread never ran on the peer that was kicked, so the free "
+          "precondition cannot be established"
+        : lost);
     TEST_ASSERT(exited,
         "readied thread ran but never exited within budget "
         "(the free precondition, not the IPI itself)");
 
     thread_free(t);
+
+    // Said last: one that is queued here runs here at the end of a slice.
+    TEST_ASSERT(any_secondary_received, lost);
+}
+
+void test_sched_notify_idle_peer_smoke(void) {
+    an_idle_peer_is_kicked(KICK_PLACED, "ready() kicks the idle peer that it places a thread on");
+}
+
+void test_sched_ready_here_kicks_an_idle_peer(void) {
+    an_idle_peer_is_kicked(KICK_QUEUED, "ready_on() kicks an idle peer for a thread it queues here");
+}
+
+void test_sched_tick_kicks_an_idle_peer(void) {
+    an_idle_peer_is_kicked(KICK_TICK, "the tick of a CPU with more than it runs kicks an idle peer");
 }
 
 // scheduler.notify_disabled_no_ipi — when notify is disabled (default

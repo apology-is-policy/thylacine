@@ -23,14 +23,16 @@ use crate::{Control, Record, ScreenMode};
 /// this is unrecoverable desync -> tear down the tile. Sized to hold a
 /// full-screen CellDiff for a generous tile (a 17-byte entry per cell); the
 /// ring transport (KT-1.4b) may pin it to the registered buffer size.
+pub const MAX_FRAME: usize = 4 * 1024 * 1024;
+
 /// The longest title a record may carry (matches the vt's OSC 0/2 cap).
 pub const MAX_TITLE: usize = 256;
 
-pub const MAX_FRAME: usize = 4 * 1024 * 1024;
-
-// One serialized CellDiff/ScrollOff entry is >= this many bytes (row u16 + col
-// u16 + one Cell = 2 + 2 + CELL_BYTES). Used only to cap a decode pre-allocation so a
-// hostile count cannot force a huge Vec before the byte under-run is caught.
+/// The tag and the payload's length.
+const FRAME_HEADER: usize = 1 + 4;
+// One serialized CellDiff entry is this many bytes (row u16 + col u16 + one Cell). It
+// caps a decode pre-allocation, so a hostile count cannot force a huge Vec before the byte
+// under-run is caught, and says how long a screen's frame can be.
 const MIN_CELL_ENTRY: usize = 2 + 2 + CELL_BYTES;
 const CELL_BYTES: usize = 4 + 4 + 4 + 1 + 4; // ch:u32 fg:u32 bg:u32 attrs:u8 span:u32
 
@@ -100,162 +102,201 @@ fn put_u32(o: &mut Vec<u8>, v: u32) {
     o.extend_from_slice(&v.to_le_bytes());
 }
 fn put_cell(o: &mut Vec<u8>, c: &Cell) {
-    put_u32(o, c.ch as u32);
-    put_u32(o, c.fg);
-    put_u32(o, c.bg);
-    o.push(c.attrs);
-    put_u32(o, c.span);
+    let mut b = [0u8; CELL_BYTES];
+    b[..4].copy_from_slice(&(c.ch as u32).to_le_bytes());
+    b[4..8].copy_from_slice(&c.fg.to_le_bytes());
+    b[8..12].copy_from_slice(&c.bg.to_le_bytes());
+    b[12] = c.attrs;
+    b[13..].copy_from_slice(&c.span.to_le_bytes());
+    o.extend_from_slice(&b);
 }
-fn frame(tag: u8, payload: &[u8], out: &mut Vec<u8>) {
-    out.push(tag);
-    put_u32(out, payload.len() as u32);
-    out.extend_from_slice(payload);
+/// A frame begins at the end of `out`: where that is. Its payload follows, onto `out` itself, so that a
+/// large record is not held twice.
+fn begin(out: &mut Vec<u8>) -> usize {
+    out.extend_from_slice(&[0; FRAME_HEADER]);
+    out.len() - FRAME_HEADER
+}
+/// The frame that began at `at` ends here: its tag, and the length of what was written since.
+fn end(out: &mut [u8], at: usize, tag: u8) {
+    let len = (out.len() - at - FRAME_HEADER) as u32;
+    out[at] = tag;
+    out[at + 1..at + FRAME_HEADER].copy_from_slice(&len.to_le_bytes());
+}
+
+/// The longest frame of a screen of so many cells in so many rows.
+pub fn longest_screen(cells: usize, rows: usize) -> usize {
+    FRAME_HEADER + 5 + 4 + cells * MIN_CELL_ENTRY + 4 + rows + 1
+}
+
+/// A CellDiff begins at the end of `out`. Its cells follow with `put_change`, then `end_cells`.
+pub(crate) fn begin_cells(out: &mut Vec<u8>, cursor: (u16, u16, bool)) -> usize {
+    let at = begin(out);
+    put_u16(out, cursor.0);
+    put_u16(out, cursor.1);
+    out.push(cursor.2 as u8);
+    put_u32(out, 0);
+    at
+}
+pub(crate) fn put_change(out: &mut Vec<u8>, row: u16, col: u16, cell: &Cell) {
+    put_u16(out, row);
+    put_u16(out, col);
+    put_cell(out, cell);
+}
+/// It has `n` cells.
+pub(crate) fn end_cells(out: &mut Vec<u8>, at: usize, n: u32, wrapped: &[bool], top_continues: bool) {
+    let count = at + FRAME_HEADER + 5;
+    out[count..count + 4].copy_from_slice(&n.to_le_bytes());
+    // PL-4: the grid's per-row soft-wrap snapshot -- length-prefixed, one
+    // byte per row -- after the sparse cell changes.
+    put_u32(out, wrapped.len() as u32);
+    out.extend(wrapped.iter().map(|&w| w as u8));
+    // The flag for the row above row 0, after the per-row snapshot;
+    // optional on decode (a frame that stops here reads false).
+    out.push(top_continues as u8);
+    end(out, at, T_CELLDIFF);
+}
+
+/// A ScrollOff begins at the end of `out`. Its rows follow with `put_row`, then `end_rows`.
+pub(crate) fn begin_rows(out: &mut Vec<u8>) -> usize {
+    let at = begin(out);
+    put_u32(out, 0);
+    at
+}
+pub(crate) fn put_row(out: &mut Vec<u8>, row: &[Cell], wrapped: bool) {
+    put_u32(out, row.len() as u32);
+    for c in row {
+        put_cell(out, c);
+    }
+    // PL-3b: the row's soft-wrap flag rides right after its cells, so
+    // decode reconstructs `wrapped` aligned to `rows` from the frame
+    // alone -- a desynced length can never mis-shift the flags.
+    out.push(wrapped as u8);
+}
+/// It has `n` rows.
+pub(crate) fn end_rows(out: &mut [u8], at: usize, n: u32) {
+    out[at + FRAME_HEADER..at + FRAME_HEADER + 4].copy_from_slice(&n.to_le_bytes());
+    end(out, at, T_SCROLLOFF);
 }
 
 /// Serialize one up-record onto `out` (framed).
 pub fn encode_record(rec: &Record, out: &mut Vec<u8>) {
-    let mut p = Vec::new();
+    if let Record::CellDiff { changed, cursor, wrapped, top_continues } = rec {
+        let at = begin_cells(out, *cursor);
+        for (r, c, cell) in changed {
+            put_change(out, *r, *c, cell);
+        }
+        return end_cells(out, at, changed.len() as u32, wrapped, *top_continues);
+    }
+    if let Record::ScrollOff { rows, wrapped } = rec {
+        let at = begin_rows(out);
+        for (i, row) in rows.iter().enumerate() {
+            put_row(out, row, *wrapped.get(i).unwrap_or(&false));
+        }
+        return end_rows(out, at, rows.len() as u32);
+    }
+    let at = begin(out);
     let tag = match rec {
-        Record::CellDiff {
-            changed,
-            cursor,
-            wrapped,
-            top_continues,
-        } => {
-            put_u16(&mut p, cursor.0);
-            put_u16(&mut p, cursor.1);
-            p.push(cursor.2 as u8);
-            put_u32(&mut p, changed.len() as u32);
-            for (r, c, cell) in changed {
-                put_u16(&mut p, *r);
-                put_u16(&mut p, *c);
-                put_cell(&mut p, cell);
-            }
-            // PL-4: the grid's per-row soft-wrap snapshot -- length-prefixed, one
-            // byte per row -- after the sparse cell changes.
-            put_u32(&mut p, wrapped.len() as u32);
-            for &w in wrapped {
-                p.push(w as u8);
-            }
-            // The flag for the row above row 0, after the per-row snapshot;
-            // optional on decode (a frame that stops here reads false).
-            p.push(*top_continues as u8);
-            T_CELLDIFF
-        }
-        Record::ScrollOff { rows, wrapped } => {
-            put_u32(&mut p, rows.len() as u32);
-            for (i, row) in rows.iter().enumerate() {
-                put_u32(&mut p, row.len() as u32);
-                for c in row {
-                    put_cell(&mut p, c);
-                }
-                // PL-3b: the row's soft-wrap flag rides right after its cells, so
-                // decode reconstructs `wrapped` aligned to `rows` from the frame
-                // alone -- a desynced length can never mis-shift the flags.
-                p.push(*wrapped.get(i).unwrap_or(&false) as u8);
-            }
-            T_SCROLLOFF
-        }
+        Record::CellDiff { .. } | Record::ScrollOff { .. } => return,
         Record::Control(c) => {
             match c {
                 Control::Osc1936Raw { serial, frame } => {
-                    p.push(C_OSC1936);
-                    put_u32(&mut p, *serial);
-                    put_u32(&mut p, frame.len() as u32);
-                    p.extend_from_slice(frame);
+                    out.push(C_OSC1936);
+                    put_u32(out, *serial);
+                    put_u32(out, frame.len() as u32);
+                    out.extend_from_slice(frame);
                 }
-                Control::Bell => p.push(C_BELL),
+                Control::Bell => out.push(C_BELL),
                 Control::Title(s) => {
-                    p.push(C_TITLE);
-                    put_u32(&mut p, s.len() as u32);
-                    p.extend_from_slice(s.as_bytes());
+                    out.push(C_TITLE);
+                    put_u32(out, s.len() as u32);
+                    out.extend_from_slice(s.as_bytes());
                 }
                 Control::Exit(code) => {
-                    p.push(C_EXIT);
-                    put_u32(&mut p, *code as u32);
+                    out.push(C_EXIT);
+                    put_u32(out, *code as u32);
                 }
-                Control::WinsizeAck => p.push(C_WINSIZE_ACK),
+                Control::WinsizeAck => out.push(C_WINSIZE_ACK),
                 Control::Osc7Raw(body) => {
-                    p.push(C_OSC7);
-                    put_u32(&mut p, body.len() as u32);
-                    p.extend_from_slice(body);
+                    out.push(C_OSC7);
+                    put_u32(out, body.len() as u32);
+                    out.extend_from_slice(body);
                 }
-                Control::ScreenErased => p.push(C_SCREEN_ERASED),
-                Control::SyncBegin => p.push(C_SYNC_BEGIN),
-                Control::SyncEnd => p.push(C_SYNC_END),
+                Control::ScreenErased => out.push(C_SCREEN_ERASED),
+                Control::SyncBegin => out.push(C_SYNC_BEGIN),
+                Control::SyncEnd => out.push(C_SYNC_END),
                 Control::TerminalBinding(id) => {
-                    p.push(C_TERMINAL_BINDING);
-                    put_u32(&mut p, 1);
-                    put_u32(&mut p, 0);
-                    p.extend_from_slice(&id.to_le_bytes());
+                    out.push(C_TERMINAL_BINDING);
+                    put_u32(out, 1);
+                    put_u32(out, 0);
+                    out.extend_from_slice(&id.to_le_bytes());
                 }
             }
             T_CONTROL
         }
         Record::Mode(m) => {
-            p.push(match m {
+            out.push(match m {
                 ScreenMode::Normal => 0,
                 ScreenMode::AltScreen => 1,
             });
             T_MODE
         }
     };
-    frame(tag, &p, out);
+    end(out, at, tag);
 }
 
 /// Serialize one down-record onto `out` (framed).
 pub fn encode_input(inp: &Input, out: &mut Vec<u8>) {
-    let mut p = Vec::new();
+    let at = begin(out);
     let tag = match inp {
         Input::Key(ev) => {
             match ev.code {
                 KeyCode::Char(c) => {
-                    p.push(0);
-                    put_u32(&mut p, c as u32);
+                    out.push(0);
+                    put_u32(out, c as u32);
                 }
-                KeyCode::Enter => p.push(1),
-                KeyCode::Esc => p.push(2),
-                KeyCode::Backspace => p.push(3),
-                KeyCode::Tab => p.push(4),
-                KeyCode::BackTab => p.push(5),
-                KeyCode::Left => p.push(6),
-                KeyCode::Right => p.push(7),
-                KeyCode::Up => p.push(8),
-                KeyCode::Down => p.push(9),
-                KeyCode::Home => p.push(10),
-                KeyCode::End => p.push(11),
-                KeyCode::PageUp => p.push(12),
-                KeyCode::PageDown => p.push(13),
-                KeyCode::Delete => p.push(14),
-                KeyCode::Insert => p.push(15),
+                KeyCode::Enter => out.push(1),
+                KeyCode::Esc => out.push(2),
+                KeyCode::Backspace => out.push(3),
+                KeyCode::Tab => out.push(4),
+                KeyCode::BackTab => out.push(5),
+                KeyCode::Left => out.push(6),
+                KeyCode::Right => out.push(7),
+                KeyCode::Up => out.push(8),
+                KeyCode::Down => out.push(9),
+                KeyCode::Home => out.push(10),
+                KeyCode::End => out.push(11),
+                KeyCode::PageUp => out.push(12),
+                KeyCode::PageDown => out.push(13),
+                KeyCode::Delete => out.push(14),
+                KeyCode::Insert => out.push(15),
                 KeyCode::F(n) => {
-                    p.push(16);
-                    p.push(n);
+                    out.push(16);
+                    out.push(n);
                 }
             }
-            p.push(ev.mods.bits());
+            out.push(ev.mods.bits());
             T_KEY
         }
         Input::Text(b) => {
-            p.extend_from_slice(b);
+            out.extend_from_slice(b);
             T_TEXT
         }
         Input::Palette(pal) => {
-            put_u32(&mut p, pal.bg);
-            put_u32(&mut p, pal.fg);
+            put_u32(out, pal.bg);
+            put_u32(out, pal.fg);
             for c in pal.ansi {
-                put_u32(&mut p, c);
+                put_u32(out, c);
             }
             T_PALETTE
         }
         Input::Resize { cols, rows } => {
-            put_u16(&mut p, *cols);
-            put_u16(&mut p, *rows);
+            put_u16(out, *cols);
+            put_u16(out, *rows);
             T_RESIZE
         }
         Input::Rebind => T_REBIND,
     };
-    frame(tag, &p, out);
+    end(out, at, tag);
 }
 
 // ---- decode ----

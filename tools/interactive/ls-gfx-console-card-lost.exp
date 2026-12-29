@@ -1,0 +1,55 @@
+#!/usr/bin/expect -f
+# ls-gfx-console-card-lost -- a console that has the display to itself says that
+# both disks are gone.
+#
+# Without a Halcyon session the console's renderer is alone on the display, which
+# shows its picture and nothing else. For the strip the compositor has to make a
+# screen of its own at the moment of the loss, compose the console into it and give
+# the console 20 rows less. ls-gfx-card-lost begins where all of that is there
+# already. The loss is made up (card-lost.tcl), and what is read is the screen:
+#
+#   before it nothing of a strip is there;
+#   behind it the strip is at row 0, whole;
+#   the console under it goes on: a command changes the picture under the strip
+#   and not the strip.
+#
+# Requires the gate image: tools/build.sh kernel --config ci
+set ::env(THYLACINE_ACCEL) [expr {[info exists ::env(LS_CI_GFX_ACCEL)] ? $::env(LS_CI_GFX_ACCEL) : "hvf"}]
+foreach v {THYLACINE_SCALE THYLACINE_HIDPI THYLACINE_GPU_RES} { catch {unset ::env($v)} }
+# The gate image runs its probes between Lictor's start and the login.
+set loss_after 120
+set ::env(THYLACINE_TEST_CARD_LOSS_AFTER) $loss_after
+source [file join [file dirname [info script]] lib.exp]
+set repo $lc_repo
+set qmp [lc_qmp_sock]
+set pct 100
+lc_require_image {shell}
+source [file join [file dirname [info script]] card-lost.tcl]
+set transcript /tmp/ls-gfx-console-card-lost-[pid].log
+catch {file delete -force $transcript}
+log_file -a $transcript
+
+lc_boot
+want {lictor: broker posted[\r\n]} "Lictor starts" $lc_boot_timeout
+set started [clock seconds]
+# Well before the loss, which would be blamed for a console that never comes.
+want {tapestryd: scanout direct [0-9]+ [^\r\n]*[\r\n]} "the console has the display to itself" [expr {$loss_after * 3 / 4}]
+lc_login michael correct-horse-battery-staple-v1
+lc_step "the shell took [expr {[clock seconds] - $started}] of the $loss_after s"
+no_strip console-before
+
+loss
+strip_goes_up "the compositor heard of it"
+strip_at console 0 0
+set before $repo/build/card-lost-console.ppm
+lc_run_expect "cat /ctl/power" "open"
+after 1500
+strip_at console-goes-on 0 0
+if {[differ_below $before $repo/build/card-lost-console-goes-on.ppm 20] == 0} { lc_fail "the console under the strip shows nothing of the command" }
+lc_pass "the strip came to a display that one surface had, and the console goes on under it"
+
+log_file
+told_once $transcript
+lc_vm_kill
+lc_pass "a console alone on the display: the strip at its top for two lost disks"
+exit 0
