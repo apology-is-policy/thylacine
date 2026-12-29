@@ -23,6 +23,56 @@ needed the operator.
 
 ---
 
+## 2026-12-29 -- Leda and Astra: may Thylacine write to a real card? The rehearsal, and who judges the judge
+
+On the uConsole nobody but the firmware can say how the card's slot is wired and clocked. So a program asks it all the time, and when its word is gone the card's server is stopped at once. Before a real card is written to, that rule has to be seen on the emulated Raspberry Pi 4 with the whole system on a card.
+
+**Who made what.** Astra: the Warden that joins the owner and the card's server, and their stop. Leda: the made-up owner, the starts and the program that judges them, the pool's check.
+
+**What the operator decided.** In `ut` a `try` stops at the first command that fails (vote 51). Astra's uConsole work may go to public test branches of ours (vote 52).
+
+**What was found.**
+
+- *`try` looked at the last command alone.* Seen when the rehearsal's own writer went on past a failure. It stops at once now; a real shell on the emulated Pi did what each of ten lines wants.
+- *A Warden that gave no reason.* Astra's says why its look at the slot ended, once, and behind the server's end.
+- *The judge was too kind.* Round 61B (Opus xhigh) found nothing in the Warden and three ways past my program: nobody spoke under the open panel, no start lost the slot under one, and "at once" was a word without a number. A server that wrote on for 80 seconds would have passed.
+- *And the cure that the round proposed was not enough.* The kernel keeps the first 8 KiB of the log while a panel is open and lets the writer go on. A Warden that speaks before it acts is not held by an open panel at all. The rehearsal fills these 8 KiB first and has to see that they were full.
+
+**The wrong turns.**
+
+- *All 132 planted faults were seen at the first try.* That was too good. One case remembered the run before it and was red over any program, a sound one too. With that cured nine faults were seen by nobody, and each of them showed a case that was missing. Unspoilt copies run along now and have to stay green.
+- *A control that found nothing.* Three blocks of a pool spoilt by hand, and the check said that it was good. It was right: two were holes and the third was not in use. The control picks blocks that hold something now, and six of eight are found.
+- *A chain over an archive that was not there.* Two empty sums are equal. The start refuses a missing file now.
+- *A pattern for a prompt from memory.* The real one ends in a movement of the cursor. The test has the real bytes now.
+- *A build in somebody else's quiet hour.* 87 small compilations of a host test on the Mac while aux took a measurement. A test that compiles is a build.
+- *The new case failed at its first real start, and the judge was wrong.* It wanted a last word from the owner. Under a full log the Warden ends the owner before that word is out. The Warden's reason stands for it now.
+- *Counted from the wrong moment.* "At once" ran from the owner's own word, so an owner that saw the switch a minute late would have been in time. The made-up firmware says what goes wrong at the moment it does, and the time runs from there.
+- *A second try looked like a first.* A start that failed left no trace in the chain. It stays there as FAILED now, and each verdict behind it says so.
+- *A key before the loss.* A writer that stopped by itself made the card quiet early, the key was typed, the panel closed, and only then the slot was lost: a PASS that had shown nothing of a loss under a panel.
+- *"Each file to its end" was too much.* The pool's check counted 1123 files behind every start, though each start writes new ones. The homes are datasets with keys of their own and look empty from the host. I corrected the sentence and it was still wrong: "their blocks are checked" stood in it, and Stratum's scrub counts what it has no key for as verified. An entry of 2026-11-05 in our list of open bugs said so. Of the homes the check says nothing; the next guest reads them.
+- *Reckoned where it could have been known.* Under the open panel the judge worked out from the rate of the answers when the slot was lost, up to five seconds off. A Warden that waits eight seconds for the console before it stops the server passed (round 61C). The made-up firmware goes wrong at a second of the guest's own clock now, one that the judge has chosen.
+- *It never asked who was left.* The disk saves five seconds apart, so a server that lives on for a while has nothing to write and leaves no trace on the card. It asks now.
+- *And asked in a way that cannot work.* I had seen that `echo` runs behind a loss and took it for granted that `ps` does. It starts, since the programs are on the RAM disk too, and ends with "ps: /proc: I/O error": no name is found from a root that is gone. The first whole chain with that question stopped at its second start, and the system was right. A shell that has stood in `/ctl` since before the loss reads the same list with `cat procs`.
+- *A test machine that was better than the real one.* It wrote at every line. The real one's slowness hid what the judge could not see, and the test could not show it.
+- *A clock test in which three answers came in three seconds.* The planted fault that counts answers for seconds was not seen, on GitHub, at the first run.
+- *A pattern for bad lines that met a good one.* "No program of the Warden's may end" was a cure of round 61B. joey's boot tests have a program that crashes on purpose, so the start `first` could not pass any more, on a system without a fault. Nobody had started it since. The recording of the good one lay there, and round 61D read it. The judge's two patterns went over the texts of all 20 recorded starts then: no false line, and a planted one found in each.
+- *Five seconds that I did not say.* The design named the image that only reads as the witness for "at once". That image gives the server five seconds to end. I had named the witness and not read what it allows.
+- *Two and a half seconds that nobody would have seen.* A Warden that waits for the console, but not for long, passed: the clock was read in whole seconds and the disk saves five seconds apart (round 61D). The clock is read at six places in a second now, a small program has the card written twice a second under the panel, and each start says itself how long a server would have to write on to be seen. On the emulated Pi that is 3.1 seconds.
+- *A helper that did the work of what was to be seen.* The program that has the card written all the time ran in both starts under a panel, and each of its saves is one of the whole disk. Whether the disk saves by its own clock while a panel is open was shown by no start any more, and I had written that `late` shows it. `late` ends with a shutdown, which saves everything (round 61E). The program runs in one of the two starts now.
+- *A line that has to begin a line.* The chain R12 stopped at `panel-stuck`: the judge did not find the Warden's reason, and it stood there, in the middle of `imperium: conferred -- `, which `imperium` writes in three pieces. The recording of an earlier start had shown the same line torn, by another program's words. What the log's programs say is counted now wherever it stands. The reviewer of round 61F found the cause from the judge's code and that recording alone, before I had told them.
+
+**The reviews.** Six rounds, all by Opus xhigh: another family than Astra's half, the same as mine. In the system they found one thing of the third severity and four small ones: the Warden read the clock without its barrier, and one tick backwards counted as the loss of the owner, which takes both disks (round 61; Astra cured it in ae966b6ac). The rounds 61B to 61F found nothing in the Warden and eleven of that severity in my judge: 3, 5, 2, 1 and none. The last one closed clean with two small ones.
+
+**What was run.** The chain R13 on the emulated Pi: eight starts over one card, eight PASS, none FAILED, each pool GOOD (the times are in `docs/BOARD-STORAGE-DESIGN.md` 12). A start from an empty disk with joey's boot tests passed alone afterwards.
+
+Its own test, without a guest: 290 cases with a made-up machine, and all 218 faults planted in the judge are found (GitHub, 8402d7026). Over the join with main 42ca7201c (31712de3a) all 109 host programs went to GitHub's machines: 75 green, 20 skipped for want of the C library, 14 red that are red over main as well, for want of a Mac or of a tool there. On the Mac, 8402d7026 with a ci image: the suite 3499 of 3502 with three skipped, `ls-ci`, `ls-5`, `ut-errors` and `ls-gfx-console-card-lost`; with a session image `ls-gfx-card-lost` and `ls-graphical-sak-card-lost`, their screens compared with the baked picture. Of the 34 host programs that GitHub cannot run 33 are green there; `netd-faults` was not run, for it plants faults in the network server and nothing of that changed.
+
+**Found beside it.** A program that asks for a file's times through the descriptor it has just written to gets the new size and the old time, until the kernel's held bytes go to the file server. That is a flaw of the kernel's own on main (S29-806), it is not cured here, and it is Leda's next piece.
+
+**Open.** The slow requests of the entry below (3 to 27 seconds, in two starts of 28 and 29 December): one start across the Pi's daily job is still owed. One came in this chain: a write of 124 KiB took 2 seconds in its first start, which followed a copy of 440 MB to the same microSD. That fits a busy card of the host and does not show it.
+
+**What is not covered.** The kernel of the rehearsal is built to do without a random number generator, which this QEMU does not have, and its firmware is made up: neither ever goes on a real card. What the unit's own firmware says while its card is written nobody has seen. A server that writes on for less than some three seconds behind a loss under a panel is not seen, only that it is gone. The encrypted homes are read by the next start's guest, not by the check from the host. A loss with a session on the screen is shown on the Mac's guest with a loss that is made up there.
+
 ## 2026-12-29 -- Leda and Astra: what people are told when both disks go away
 
 On the uConsole the system and the files of its people lie on one SD card, behind one program. When that program ends, both disks are gone until the next start. Until now a line in the log said so, and nobody reads the log.

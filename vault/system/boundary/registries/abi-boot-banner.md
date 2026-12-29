@@ -11,6 +11,7 @@ pinned-by:
   - "docs/TOOLING.md §10"
 mirrors:
   - "tools/board-boots.py (EXTINCTION: and the success line -- how a boot on a changed board ends)"
+  - "tools/board-owner-boots.py (EXTINCTION: only -- an extinction is a fault in every start over a written card)"
   - "tools/interactive/ls-halcyon-modes.exp (EXTINCTION: only — modal status and focus witness)"
   - "tools/interactive/ls-halcyon-hidden-storage.exp"
   - "tools/interactive/tapestry-storage.exp (EXTINCTION: only -- an SDL program and the storage probe, and who pays for their pixels)"
@@ -196,6 +197,7 @@ literals:
 literal-scan:
   - "tools"
 literal-mentions:
+  - "tools/test-board-owner-boots.py (a made-up machine says it to tools/board-owner-boots.py)"
   - "tools/warp-host.sh (a usage comment)"
   - "tools/interactive/go8d.exp (a prose note)"
   - "tools/check-console-lines.py (exempts the base line by its text; a reword only drops the exemption, and the check then fails)"

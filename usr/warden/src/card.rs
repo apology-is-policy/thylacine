@@ -359,7 +359,7 @@ pub(super) fn discover(t: &impl Tree, expected_base: Option<u64>) -> Result<Devi
 /// nor a command-line option can enable the fixture on the normal binary.
 pub fn plan(t: &impl Tree, qemu_hz: Option<u32>) -> Result<Option<Plan>> {
     if t.prop(QEMU_READ)?.is_some() || owner_fixture(t)? {
-        return Err("wrong image for the read rehearsal");
+        return Err("wrong Warden image for the QEMU read or owner rehearsal");
     }
     let args = t.prop("/chosen/bootargs")?.unwrap_or_default();
     if !selected(&args)? {

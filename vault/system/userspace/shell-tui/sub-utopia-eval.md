@@ -28,7 +28,7 @@ abis: []
 design:
   - "docs/UTOPIA-SHELL-DESIGN.md sections 5-10"
 created: 2026-08-03
-updated: 2026-12-26
+updated: 2026-12-29
 ---
 ## October 1 spawn and foreground recheck
 
@@ -139,7 +139,7 @@ Six public entry points, all over `&mut Env`:
 
 - `eval_script(env, &Script)` / `eval_block(env, &[Statement])` — walk a parsed
   program or a statement sequence, returning a `StatementFlow`
-  (`Normal` / `Return` / `Break` / `Continue`).
+  (`Normal` / `Return` / `Failed` / `Break` / `Continue`).
 - `eval_statement(env, &Statement)` — one statement.
 - `eval_expr(env, &Expr)` — the expression walker, over `&Env`.
 - `eval_source(env, &str)` — parse and evaluate in one call.
@@ -232,11 +232,32 @@ file.
 
 ### Implicit-fail is a mode, not a flag on the command
 
-In script mode outside a `try`, a non-zero `$status` after a statement converts
-the block's flow to `Return`, so the failure propagates out of the enclosing
-function or script. Interactive mode suppresses it; the `?` postfix forces it
-regardless of mode. This is `set -e`'s intent with the modes made explicit
-rather than global.
+In script mode, and in the body of a `try` in either mode, a non-zero `$status`
+after a statement converts the block's flow to `Failed`, so the failure ends the
+enclosing `try`, function or script. Interactive mode suppresses it elsewhere;
+the `?` postfix forces it regardless of mode. This is `set -e`'s intent with the
+modes made explicit rather than global.
+
+### A `try` ends at its first failure
+
+`Env.in_try` holds while the body runs, whatever it calls included, so a
+function called in there ends at its own first failure even at the prompt
+([[dec-2026-12-29-try-stops-at-the-first-failure]], scripture 7.7). `Failed` is a
+flow apart from `Return`: `eval_try` runs the `catch` for `Failed` and for an eval
+error alone, and lets a `return`, a `break`, a `continue` and an `exit` through
+with whatever `$status` they carry. A function's call turns `Failed` into `Normal`
+as it does with `Return`, and the block it stands in asks again whether that ends
+it; so `f || g` runs `g`. An error met while an interrupt is pending is not caught.
+Behind the body `in_try` is what it was before, so a failure in the `catch` belongs
+to the outer `try`, if there is one.
+
+A note's handler that `mask note` lets run in the middle of a `try` is evaluated
+with `in_try` off, and `$status` is put back behind it, there and at the prompt.
+
+Until 2026-12-29 the body ran on behind a failure and the `$status` it ended with
+decided, so `try { cmp a b; echo same } catch { echo differs }` said "same" of any
+two files, a `return 3` in a `try` ran the `catch`, and so did an `exit 3`. The host
+tests are `a_try_ends_at_its_first_failure` and the four behind it.
 
 ### `$status` is read before it is settled
 
@@ -258,13 +279,14 @@ register before expanding, and what a statement reports is settled afterwards:
   may exit with the value already in the register.
 - **A body that runs nothing** succeeds: an empty function, an `eval` or
   `source` whose text holds no statement (`eval_source_as_command`), and an
-  empty `try` body, which therefore never runs its `catch`. `if`, `while`,
+  empty `try` body, which therefore never runs its `catch`, and an empty
+  `catch`, which lets the failure pass. `if`, `while`,
   `for` and `case` already reported 0 when they ran nothing. The REPL calls the
   plain `eval_source`, so an empty line leaves `$status` alone.
-- **A `try` is judged by the `$status` its body left**, whatever flow left it:
-  in `while (1) { try { ask; break } catch { pause } }` a failed `ask` reaches
-  the `break`, the catch runs in its place and the loop goes round; the first
-  success leaves it (`a_wait_loop_goes_round_until_its_question_succeeds`).
+- **A `catch` starts from the failure's `$status`**, so `catch { echo $status }`
+  says it. In `while (1) { try { ask; break } catch { pause } }` a failed `ask`
+  never reaches the `break`, and the first success leaves the loop
+  (`a_wait_loop_goes_round_until_its_question_succeeds`).
 
 From 2026-06-08 (`e9e0aa92`, command substitution) to 2026-09-16 the order was
 the other way round in `eval_command`, `eval_let` and `eval_assign`: each reset
@@ -548,7 +570,7 @@ next page.
   pids and is Done only when all of them are reaped, and stopped as soon as one is.
   Specs climb while jobs
   coexist and reset to 1 when the table drains.
-- **`StatementFlow`** — the four-way control-flow result the block walker
+- **`StatementFlow`** — the five-way control-flow result the block walker
   interprets.
 - **`EvalErrorKind`** — ten variants, each carrying the span of the offending
   expression.
