@@ -18,6 +18,8 @@ pub const STARTING: u64 = 60 * SECOND;
 pub const READING: u64 = 600 * SECOND;
 /// The server's last answer, and the owner's.
 pub const ENDING: u64 = 60 * SECOND;
+/// Whoever had a part in the card ends with the Warden, whatever ended that. They get this many pauses, five seconds.
+pub const OUTLIVING: u32 = 50;
 
 pub const SECTOR: usize = 512;
 /// The partitions of the card, as its table numbers them.
@@ -89,7 +91,7 @@ fn mix(n: u64) -> u64 {
 pub enum Seen {
     Runs,
     Ended(i32),
-    /// The kernel does not say what became of it.
+    /// The kernel does not say what became of it, or it was never started.
     Lost,
 }
 
@@ -103,11 +105,14 @@ pub enum Heard {
 pub trait World {
     /// 0 from a clock that cannot be read.
     fn now(&mut self) -> u64;
+    /// A tenth of a second.
     fn pause(&mut self);
     fn say(&mut self, what: Arguments);
     /// Whether the Warden was started.
     fn start(&mut self) -> bool;
     fn look(&mut self) -> Seen;
+    /// Whether the card's server or the slot's owner still lives. None: the kernel does not say.
+    fn others(&mut self) -> Option<bool>;
     /// What the Warden has written, without waiting for it.
     fn hear(&mut self, into: &mut [u8]) -> Heard;
     /// One session with the card's server. It takes no other in its life.
@@ -230,9 +235,29 @@ pub fn once(card: Option<Card>, room: &mut [u8], w: &mut impl World) -> bool {
         }
         None => w.say(format_args!("the comparison is VOID. It says nothing of the card.")),
     }
+    alone(w);
     // The Warden may still run, and print: so nothing is said about what comes.
     w.say(format_args!("RAM diagnostic only. Nothing was started from the card. No login or retry."));
     good.is_some()
+}
+
+/// Nobody may have the slot whom no Warden watches (section 12). It says nothing of the card, so it comes behind the verdict. The
+/// clock may be what was wrong, so the pauses are counted.
+fn alone(w: &mut impl World) {
+    for _ in 0..OUTLIVING {
+        if !matches!(w.look(), Seen::Runs) {
+            match w.others() {
+                Some(true) => {}
+                Some(false) => return w.say(format_args!("neither the card's server nor the slot's owner runs.")),
+                None => return w.say(format_args!("nobody can say whether the card's server still runs.")),
+            }
+        }
+        w.pause();
+    }
+    match w.look() {
+        Seen::Runs => w.say(format_args!("the Warden still runs.")),
+        _ => w.say(format_args!("THE CARD'S SERVER OR THE SLOT'S OWNER STILL RUNS, and no Warden does.")),
+    }
 }
 
 fn all(card: &Card, room: &mut [u8], w: &mut impl World) -> Option<u64> {

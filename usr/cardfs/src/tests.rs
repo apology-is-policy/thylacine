@@ -629,8 +629,8 @@ fn the_last_line_has_room_for_all_of_it() {
     use crate::{boot::Text, card::Whole};
     let long = sdhci::Error::Controller("the controller's CMD12 did not get to the card, which went on sending");
     let all = Whole { pace: (u32::MAX, 4), held_back: Some(long), failed: Some((u32::MAX, long)), repeated: Some((u32::MAX, long)) };
-    let line = Text::line(format_args!("{all}"));
-    assert_eq!(line.as_str(), format!("cardfs: {all}\n"));
+    let line = Text::line(format_args!("the pool's file is closed: {all}"));
+    assert_eq!(line.as_str(), format!("cardfs: the pool's file is closed: {all}\n"));
 }
 
 /// The end of the program, by why there is nobody any more.
@@ -641,6 +641,7 @@ fn the_last_line_is_there_whatever_ended_it() {
     let mut c = Client::open(&mut m);
     for (served, good, want) in [
         (Ok(End::Closed), true, "cardfs: no request had to be repeated, at 50000 kHz at most over 4 line(s)\n"),
+        (Ok(End::Gone), false, "cardfs: no request had to be repeated, at 50000 kHz at most over 4 line(s)\n"),
         (Ok(End::Broken("a reason")), false, "cardfs: a reason; both disks are gone until the machine starts again\n"),
         (Err(-4), false, "cardfs: nobody can be waited for: -4\n"),
     ] {
@@ -649,6 +650,61 @@ fn the_last_line_is_there_whatever_ended_it() {
         assert_eq!(last(served, c.server.disks(), pen), good);
         assert_eq!((reader.get(0), reader.get(1)), (Some(want), None));
     }
+}
+
+/// A machine that runs from the card never lets the system's disk go. What the card took is told when the pool is let go, behind the
+/// last write, by whoever could write it, once, and however much was told before.
+#[test]
+fn the_pools_end_is_told() {
+    use crate::boot::{behind, Said, SENTENCES};
+    const CLEAN: &str = "cardfs: the pool's file is closed: no request had to be repeated, at 50000 kHz at most over 4 line(s)\n";
+    for full in [false, true] {
+        let mut m = model();
+        let mut c = Client::open(&mut m);
+        let mut said = Said::new();
+        let (mut pen, reader) = said.split();
+        for i in 0..if full { SENTENCES } else { 0 } {
+            assert!(pen.leave(format_args!("number {i}")));
+        }
+        let at = if full { SENTENCES } else { 0 };
+        c.write(3, 0, &[1; 1024]).unwrap();
+        c.fsync(3).unwrap();
+        c.walk(0, 9, &["3"]).unwrap();
+        c.clunk(9).unwrap();
+        c.clunk(2).unwrap();
+        assert!(!behind(c.server.disks(), &mut pen), "a walk to it, and the system's own file");
+        c.clunk(3).unwrap();
+        assert!(behind(c.server.disks(), &mut pen));
+        assert_eq!((reader.get(at), reader.get(at + 1)), (Some(CLEAN), None));
+        for access in [0, 2] {
+            c.walk(0, 3, &["3"]).unwrap();
+            c.lopen(3, access).unwrap();
+            c.clunk(3).unwrap();
+            assert!(!behind(c.server.disks(), &mut pen), "it is told once");
+        }
+        pen.end(format_args!("the end"));
+        assert_eq!((reader.get(at + 1), reader.get(at + 2)), (Some("cardfs: the end\n"), None));
+    }
+    // Whoever only reads it says nothing of it, a removal lets go as well, and what went wrong on the way is in the one line.
+    let mut m = model();
+    let mut c = Client::ready(&mut m);
+    let mut said = Said::new();
+    let (mut pen, reader) = said.split();
+    c.walk(0, 3, &["3"]).unwrap();
+    c.lopen(3, 0).unwrap();
+    c.clunk(3).unwrap();
+    assert!(!behind(c.server.disks(), &mut pen));
+    c.walk(0, 3, &["3"]).unwrap();
+    c.lopen(3, 1).unwrap();
+    let at = c.card().commands + 1;
+    c.card().plan = vec![(at, Fault::Says(1 << 19))];
+    assert_eq!(c.write(3, 4096, &[1; 1024]), Err(E_IO));
+    assert!(behind(c.server.disks(), &mut pen));
+    assert!(matches!(c.ask(TREMOVE, &[&3u32.to_le_bytes()]), Err(E_PERM)));
+    assert!(behind(c.server.disks(), &mut pen));
+    let why = "the card answers CMD25 with an error, 0x00080900";
+    assert_eq!(reader.get(0), Some(&format!("cardfs: {why}\n")[..]));
+    assert_eq!(reader.get(1), Some(&format!("cardfs: the pool's file is closed: NOT CLEAN, at 50000 kHz at most over 4 line(s); 1 request(s) failed for good, the last one with this: {why}\n")[..]));
 }
 
 #[test]
@@ -796,6 +852,64 @@ fn the_bytes_come_in_any_pieces() {
     assert_eq!(end(&talk[1], 9, false), End::Broken("a request before the version"));
 }
 
+/// Neither disk comes back after that, so it does not go on as if they could: the answer, why, the last line, and the end.
+#[test]
+fn a_card_that_is_gone_ends_the_server() {
+    use crate::boot::{behind, last, talk, Said};
+    let fid = |n: u32| n.to_le_bytes();
+    let read = message(P9_TREAD, 4, &[&fid(2), &0u64.to_le_bytes(), &512u32.to_le_bytes()]);
+    let start = [
+        message(P9_TVERSION, 0xffff, &[&8192u32.to_le_bytes(), &text("9P2000.L")]),
+        message(P9_TATTACH, 1, &[&fid(0), &P9_NOFID.to_le_bytes(), &text("system"), &text(""), &fid(0)]),
+        message(P9_TWALK, 2, &[&fid(0), &fid(2), &1u16.to_le_bytes(), &text("2")]),
+        message(P9_TLOPEN, 3, &[&fid(2), &fid(0)]),
+    ]
+    .concat();
+    let run = |gone: bool, piece: usize| {
+        let mut m = model();
+        let all = [&start[..], &read, &read, &read].concat();
+        let mut line = Pieces { brings: &all, piece, takes: usize::MAX, got: vec![], breaks: false };
+        let mut disks = OnCard::new(Card::start(&mut m, HOST, Slot::Mute, Pace::Best).unwrap()).unwrap();
+        disks.card().regs().present = !gone;
+        let mut server = Server::new(disks);
+        let (mut asked, mut answer) = (vec![0; MOST].into_boxed_slice(), vec![0; MOST].into_boxed_slice());
+        let mut said = Said::new();
+        let (mut pen, reader) = said.split();
+        let end = talk(&mut server, &mut line, (&mut asked[..]).try_into().unwrap(), (&mut answer[..]).try_into().unwrap(), |d| {
+            behind(d, &mut pen);
+        });
+        let good = last(Ok(end), server.disks(), pen);
+        let lines: Vec<_> = (0..).map_while(|i| reader.get(i)).map(std::string::String::from).collect();
+        let mut kinds = vec![];
+        let mut at = 0;
+        while at < line.got.len() {
+            kinds.push(line.got[at + 4]);
+            at += u32::from_le_bytes(line.got[at..at + 4].try_into().unwrap()) as usize;
+        }
+        (good, lines, kinds)
+    };
+    let begun = [P9_TVERSION + 1, P9_TATTACH + 1, P9_TWALK + 1, P9_TLOPEN + 1];
+    for piece in [usize::MAX, 9] {
+        let (good, lines, kinds) = run(true, piece);
+        assert!(!good, "the Warden and whoever asks hear of it");
+        assert_eq!(lines, ["cardfs: the card is gone\n", "cardfs: NOT CLEAN, at 50000 kHz at most over 4 line(s); 1 request(s) failed for good, the last one with this: the card is gone\n"]);
+        assert_eq!(kinds, [&begun[..], &[P9_RLERROR]].concat(), "the one who asked has an answer, and nobody else gets one");
+        let (good, lines, kinds) = run(false, piece);
+        assert_eq!((good, lines.len()), (true, 1));
+        assert_eq!(kinds, [&begun[..], &[P9_TREAD + 1; 3]].concat());
+    }
+    // It says so of itself, whoever serves it: a card that fails one request is still there.
+    let mut m = model();
+    let mut c = Client::open(&mut m);
+    let at = c.card().commands;
+    c.card().plan = vec![(at + 1, Fault::NoAnswer), (at + 3, Fault::NoAnswer), (at + 5, Fault::NoAnswer)];
+    assert_eq!(c.read(3, 0, 512), Err(E_IO));
+    assert!(!c.server.disks().gone());
+    c.card().present = false;
+    assert_eq!(c.read(3, 0, 512), Err(E_IO));
+    assert!(c.server.disks().gone());
+}
+
 /// What goes wrong on the card is told once for each request that it spoils.
 #[test]
 fn what_went_wrong_is_told() {
@@ -818,7 +932,8 @@ fn what_went_wrong_is_told() {
     };
     let (none, before) = told(&all[..4], vec![]);
     assert_eq!((none, told(&all, vec![]).0), (0, 0));
-    assert_eq!(told(&all, (1..60).map(|i| (before + i, Fault::NoAnswer)).collect()).0, 2);
+    // Three tries for each of the two, and the card is there behind each of them.
+    assert_eq!(told(&all, (0..6).map(|i| (before + 1 + 2 * i, Fault::NoAnswer)).collect()).0, 2);
     let sentences = [
         (NoDisks::Card(Error::NoCard), "no card answers"),
         (NoDisks::Card(Error::ReadOnly), "a write to what can only be read"),

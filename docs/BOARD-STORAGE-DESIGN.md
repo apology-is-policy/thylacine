@@ -139,6 +139,7 @@ puts the same version text on both: joey is to compare an identity for each plac
   even in the same slot: it has not been started, and does not answer. Where the controller sees its slot, the card counts as taken out from the moment it says so, even when the same
   moment brings the end of a transfer, and nothing is asked of whatever is there after that. The device tree says whether it sees it (`broken-cd`); a line that means nothing is not listened to. The driver knows both kinds; the
   server takes every slot for one that does not see, until the Warden has a word for the other. On the uConsole the slot hangs on a supply that cannot be switched, so there is no last resort by cutting its power either.
+  Neither disk comes back, so the server does not go on as if they could: whoever asked gets the answer, the console gets why and the last line, and the server ends with an error. From there it is the next point.
 - **The server dies.** Both files are dead and so are both pools. It is not started again behind their backs: the Warden names it in the log, the machine says what
   happened, and a restart is what helps. Stratum never overwrites what it has committed, so what was synced is there afterwards. Starting it again under a
   living system is a later step, and wants the clients' side first.
@@ -287,7 +288,11 @@ Nothing is written to a slot that nobody vouches for, and nobody has to work out
 **What it costs.** Less than a power cut: the card keeps its power and finishes what it has taken, and Stratum overwrites nothing that it has committed. What was written more than about six seconds before is
 there. What programs still hold is lost, an unsaved text among it.
 
-**Before the first pool on the unit** (1 and 2: the owner's half is built, the Warden's eight seconds come with it or neither lands; 3 and 4 are not built):
+**The Warden's own death.** Its children live on without it, and the server would write to a slot that nobody watches. So the server is born with a pipe as its stdin whose other end the Warden alone holds, and that nobody
+ever writes to. Whatever ends the Warden closes it, and a thread of the server's that does nothing else then ends the server, without a sentence: the console can make who writes to it wait. The pipe is asked for before the first
+register is touched, and without one there is no start; `/dev/null` is none. The owner has had the same rule from the beginning. A Warden that lives and hangs is not covered: nobody asks the owner then.
+
+**Before the first pool on the unit** (1, 2 and the pipe: the owner's and the server's halves are built, the Warden's come with them or none lands; 4 is built; 3 is not):
 
 1. *Silence is made rare.* The owner gives the firmware three seconds for an answer in place of one. Linux had one second as well, and a patch of May 2025 raises it to three, because the firmware took longer over a
    question about the display. The Warden waits eight for its `SAME`, since a question may be under way when it asks. The owner leaves a second between an answer and its next question, so a firmware that is busy is not pressed, and the look that
@@ -296,10 +301,12 @@ there. What programs still hold is lost, an unsaved text among it.
 3. *The sentence is seen.* What the Warden says of a lost card goes to the log, and with a session on the screen the log goes to the serial line alone (DISPLAY-MODES 3.5). So this one sentence gets a way
    of its own to the person: fixed words, sent once, after the server is stopped, and never waited for. No exception for the Warden's log as a whole, and none of the shutdown keeper's rights. The death of the
    Warden itself is a case of its own, since it cannot report that.
-4. *The slot's health is told at a shutdown.* The last line of the card's server never comes there, because its client does not go before the power does (seen 2026-12-29).
+4. *The slot's health is told at a shutdown.* The last line of the card's server never came there, because its client does not go before the power does (seen 2026-12-29): the system's disk stays open to the end. The pool does not. Its
+   stratumd is the only one that writes, and ends at a shutdown, so the server says the same line when the pool's file is closed: `the pool's file is closed: no request had to be repeated, …`, or `NOT CLEAN` with what was counted. The line has
+   a place of its own, however much was told before, and whoever carries the shutdown through leaves it a twentieth of a second before the power goes. Nobody waits for it: one that is missing says nothing, as ever.
 
 **How it is seen.** In a guest, with the made-up owner over a card that may be written: `high-after`, `silent-after`, `stuck-after` and a Warden that is killed, each while a program writes. The server is gone within its
-bound, the machine says so, and the next start has every line that was written more than ten seconds before, on a pool that mounts and checks clean. The sentence is looked for with a session on the screen, and with the
+bound (the image that only reads says so of the server and of the owner, by looking at the processes), the machine says so, and the next start has every line that was written more than ten seconds before, on a pool that mounts and checks clean. The sentence is looked for with a session on the screen, and with the
 secure attention screen open. On the unit the same, with the card that may be lost.
 
 **What was refused**

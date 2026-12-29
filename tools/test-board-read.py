@@ -22,9 +22,17 @@ import hostc  # noqa: E402
 
 SOURCE = hostc.ROOT / "usr/board-read/src"
 MAKER = hostc.ROOT / "tools/board-read-card.py"
-TESTS = 18
+TESTS = 19
 # Written as a call, for that refuses a name that stands twice.
 FAULTS = dict(
+    nobody_looks_who_outlives_it=("    alone(w);\n", ""),
+    they_outlive_it_and_nobody_says_so=("                Some(true) => {}\n", "                Some(true) => return,\n"),
+    asked_while_the_warden_runs=("        if !matches!(w.look(), Seen::Runs) {\n            match w.others()", "        if true {\n            match w.others()"),
+    nobody_knows_and_all_is_well=("None => return w.say(format_args!(\"nobody can say whether", "None if false => return w.say(format_args!(\"nobody can say whether",
+                                  "                Some(false) => return w.say(", "                None | Some(false) => return w.say("),
+    waited_for_too_long=("pub const OUTLIVING: u32 = 50;", "pub const OUTLIVING: u32 = 70;"),
+    waited_for_too_short=("pub const OUTLIVING: u32 = 50;", "pub const OUTLIVING: u32 = 45;"),
+    a_warden_that_runs_is_taken_for_gone=("        Seen::Runs => w.say(format_args!(\"the Warden still runs.\")),\n", ""),
     any_end_counts=("Seen::Ended(0) => {", "Seen::Ended(_) => {"),
     does_not_wait_for_the_end=("until.next(w, ENDING));\n", "until.next(w, ENDING));\n    if true { return Some(bytes); }\n"),
     does_not_close=("    w.close();\n", ""),

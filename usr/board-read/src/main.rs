@@ -13,6 +13,7 @@ use libthyla_rs::fs::File;
 use libthyla_rs::io::Read as _;
 use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
 use libthyla_rs::process::{Child, Command, Stdio};
+use libthyla_rs::procs::{self, State};
 use libthyla_rs::time::{monotonic_ns, sleep, Duration};
 use libthyla_rs::{
     t_attach_9p_srv, t_close, t_fstat, t_open, t_pread, t_putstr, t_walk_open, T_CAP_HW_CREATE, T_CAP_POWER, T_CAP_TCB_DIAL, T_OREAD, T_ORDWR,
@@ -68,6 +69,10 @@ impl World for Machine {
             Some(Ok(Some(status))) => Seen::Ended(status.raw()),
             _ => Seen::Lost,
         }
+    }
+    fn others(&mut self) -> Option<bool> {
+        let all = procs::list().ok()?;
+        Some(all.iter().any(|p| p.state != State::Zombie && matches!(&p.name[..], "cardfs" | "board-owner")))
     }
     fn hear(&mut self, into: &mut [u8]) -> Heard {
         let Some(output) = self.output.as_mut() else { return Heard::Broken };
