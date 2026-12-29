@@ -1206,8 +1206,18 @@ remembered, an older one is taken for the oldest of them), and
 `Tile::held_row_landed` asks as rows arrive. The number means something only
 within one cut (`rewraps`, even): over a re-cut the view keeps its distance from
 the end. A line that is gone (`LineAt::GONE`, an evicted block) takes the view
-to the oldest row. A paint with a mark (Normal mode) neither uses nor leaves a
-hold: there the marked row places the view.
+to the oldest row, and a step made since is made from there. `Tile::held_at` is
+the one reckoning of all this.
+
+Normal mode holds its view the same way, and the marked row then moves it no
+further than it takes to be in view. The rows that land between a step of the
+wheel and the paint have moved the end that `scroll_up` counts from, so
+`Tile::follow` asks `held_at` first: the step counts from where a frame would have
+the view without it, the marked row included. So a step and what lands may share
+a frame, and it is the same picture as a frame for each. A wheel that took the
+view to the end leaves it at the end. The block laid to find the held line is
+painted too if it has the rows in view; `span_of` says where the marked row is in
+it, for its band.
 
 Known: Escape after scrolling starts at the prompt, and pasted text does not
 take the view back.
