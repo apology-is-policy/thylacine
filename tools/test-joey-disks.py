@@ -68,6 +68,22 @@ MUTANTS = [
     ("the-kernel-has-another-limit", "if (v >= limit) return false;", "if (v > limit) return false;", BOTH),
     ("the-kernel-finds-it-inside", "        if (i > 0 && !bootargs_blank(args[i - 1])) continue;\n", "", BOTH),
     ("any-length", "tail_len > 256 || ", "", "more arguments than there is room for"),
+    ("news-without-an-image", "return sysdisk_wanted() && disk_at(sys_word", "return disk_at(sys_word", "no news of a card without the image:"),
+    ("news-of-the-pool-alone", "== DISK_CARD + CARD_SYSTEM\n", ">= -9\n", "thylacine.pool-disk=card/3:"),
+    ("news-of-the-system-alone", "sizeof(pool_word) - 1) == DISK_CARD + CARD_POOL;", "sizeof(pool_word) - 1) >= -9;", "thylacine.system-disk=card/2:"),
+    ("the-news-is-not-named", ".argc          = wd_argc + on_card", ".argc          = wd_argc", "news of a card:"),
+    ("the-news-is-cut-off", "on_card ? sizeof(wd_argv) : ", "", "news of a card:"),
+    ("the-news-is-always-named", "wd_len    = on_card ? sizeof(wd_argv) : sizeof(wd_argv) - sizeof(\"card-notice=3,4\")", "wd_len    = sizeof(wd_argv)", "no news of a card without the image:"),
+    ("the-news-is-not-given", ".fd_count      = on_card ? 5 : 3", ".fd_count      = 3", "news of a card:"),
+    ("the-ends-are-swapped", "(unsigned int)g_card_notice, (unsigned int)card_wr };", "(unsigned int)card_wr, (unsigned int)g_card_notice };", "news of a card:"),
+    ("joey-keeps-a-writer", "    if (card_wr >= 0) (void)t_close(card_wr);\n", "", "news of a card:"),
+    ("the-helper-can-read-the-keyboard", "t_dup(console, T_RIGHT_WRITE)", "t_dup(console, 1)", "news of a card:"),
+    ("the-helper-has-the-console-itself", "(unsigned int)g_card_notice, (unsigned int)out,", "(unsigned int)g_card_notice, (unsigned int)console,", "news of a card:"),
+    ("a-helper-for-every-boot", "    if (g_card_notice < 0) return;\n", "", "no news of a card without the image:"),
+    ("the-reader-is-kept", "    (void)t_close(g_card_notice);\n", "", "news of a card:"),
+    ("the-reader-is-named-on", "    g_card_notice = -1;\n    if (pid", "    if (pid", "news of a card:"),
+    ("no-word-of-a-helper-that-fails", "    else t_putstr(\"joey: card-notice did not", "    else if (0) t_putstr(\"joey: card-notice did not", "a helper that does not start:"),
+    ("a-warden-without-its-news", "    if (on_card && t_pipe(&g_card_notice, &card_wr) < 0) {", "    if (on_card && t_pipe(&g_card_notice, &card_wr) < 0 && 0) {", "no pipe for the news:"),
 ]
 def cut(text, a, b):
     assert text.count(a) == 1 and text.count(b) >= 1, (a, text.count(a), text.count(b))
@@ -95,13 +111,13 @@ def main():
                 if its is k: k = k.replace(old, new)
                 else: s = s.replace(old, new)
             c = Path(tmp) / (name + ".c"); c.write_text(template.replace("/* ACTUAL_DISKS */", s).replace("/* ACTUAL_KERNEL */", k)); exe = c.with_suffix("")
-            cmd = [cc, "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", str(c), "-o", str(exe)] + extra + shlex.split(os.environ.get("CFLAGS", ""))
+            cmd = [cc, "-DTHYLA_BOOT_PROBES=" + str(int(name == "clean-with-probes")), "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", str(c), "-o", str(exe)] + extra + shlex.split(os.environ.get("CFLAGS", ""))
             if a.sanitize: cmd += sanitizer_cc.SANITIZE
             sanitizer_cc.build(cmd, a.logs / (name + "-build.log"))
             r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15); (a.logs / (name + ".log")).write_text(r.stdout + r.stderr)
             sanitizer_cc.check(name, r, want)
             return "PASS " + name + (": " + want if want else "")
-        print(one(("clean", None, None, None)), flush=True)
+        for name in ("clean", "clean-with-probes"): print(one((name, None, None, None)), flush=True)
         with ThreadPoolExecutor(4) as four:
             for line in four.map(one, MUTANTS if a.mutants else []): print(line, flush=True)
 if __name__ == "__main__": main()

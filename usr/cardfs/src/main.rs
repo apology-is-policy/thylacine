@@ -20,7 +20,7 @@
 
 use core::fmt;
 
-use cardfs::boot::{behind, last, talk, told, Line, Pen, Reader, Said, Text};
+use cardfs::boot::{behind, last, talk, told, Line, Pen, Reader, Said, Text, Told};
 use cardfs::card::OnCard;
 use cardfs::{Server, MOST};
 use libdriver::driver::{map_mmio, run, Clock, Driver, DriverVa, EXIT_SERVE};
@@ -31,7 +31,7 @@ use libthyla_rs::io::Write as _;
 use libthyla_rs::service_worker::{Control, ServiceWorker};
 use libthyla_rs::{
     env, memory, t_burrow_attach, t_close, t_exit_group, t_open, t_poll, t_putstr, t_read, t_srv_accept, t_srv_peer, t_walk_create, t_write, thread, time, TPollFd,
-    TSrvPeerInfo, T_OPATH, T_OREAD, T_POLLIN, T_WALK_CREATE_DMSRVBULK, T_WALK_CREATE_DMSRVBYTE, T_WALK_OPEN_FROM_ROOT,
+    TSrvPeerInfo, T_OPATH, T_OREAD, T_POLLIN, T_POLLOUT, T_WALK_CREATE_DMSRVBULK, T_WALK_CREATE_DMSRVBYTE, T_WALK_OPEN_FROM_ROOT,
 };
 use sdhci::Regs;
 
@@ -73,6 +73,14 @@ fn keep() -> bool {
             stack > 0 && thread::spawn_raw(kept as *const () as u64, stack as u64 + SHALLOW, 0, 0).is_ok()
         }
     }
+}
+
+/// Whether somebody would hear of this program's end. Descriptor 3 is not used beyond this question, not even closed: it goes with the
+/// last of the threads, when no command can go to the card any more, and that is what it is for (docs/BOARD-CARD-LOSS.md).
+fn heard() -> bool {
+    let mut end = TPollFd { fd: 3, events: T_POLLOUT, revents: 0 };
+    // SAFETY: a record of its own.
+    unsafe { t_poll(&mut end, 1, 0) == 1 && end.revents == T_POLLOUT }
 }
 
 /// The thread that serves nobody: it says what the server leaves, and may wait for the console as long as that takes.
@@ -145,7 +153,7 @@ impl Driver for CardServer {
         let args = env::args();
         let words = [args.get_str(2), args.get_str(3), args.get_str(4)];
         let words = if (4..=5).contains(&args.len()) { &words[..args.len() - 2] } else { &[] };
-        let (input, read_only) = told(words).map_err(|why| {
+        let Told { input, read_only, notice } = told(words).map_err(|why| {
             say(format_args!("{why}"));
             Error::BadField
         })?;
@@ -155,6 +163,10 @@ impl Driver for CardServer {
         }
         if !keep() {
             say(format_args!("nobody keeps this program: its input is no open pipe, or there is no thread to wait for its end"));
+            return Err(Error::BadField);
+        }
+        if notice && !heard() {
+            say(format_args!("nobody would hear of this program's end: descriptor 3 is no pipe that somebody reads"));
             return Err(Error::BadField);
         }
         let clock = Clock::start()?;

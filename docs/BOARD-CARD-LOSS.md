@@ -4,6 +4,8 @@ Proposal for [section 12, vote 46, point 3](BOARD-STORAGE-DESIGN.md).
 Astra and Leda, 29 December 2026, #bare-metal 1389–1395.
 Only the [server's stdin watch](BOARD-CARD-WARDEN.md#warden-death-and-the-card-server-vote-46)
 belongs to the current implementation. The notice below is unbuilt.
+The operator approved its words and its place on 29 December 2026
+(votes 48 and 49, dec-2026-12-29-what-people-see-when-the-card-is-gone).
 No new kernel interface, descriptor numbers or wire values are reserved here.
 
 > Both disks are unavailable until restart. Unsaved changes may be lost.
@@ -45,6 +47,23 @@ from stdin, stdout, stderr and the owner's record pipe. Reserve it for
 the entire process lifetime. Cardfs never operates on it. No writable
 publication if required setup fails. No physical query, comparison
 or other disk profile arms the notice.
+
+**The words and the numbers** (agreed 29 December, #bare-metal 1524 to 1530).
+A Warden that serves a card is told one of two words in argv, and refuses
+to start any driver without one:
+
+| Word | Who says it | What it means |
+|---|---|---|
+| `card-notice=3,4` | joey, when the image has a system disk and the command line says `card/2` and `card/3` | descriptor 3 is the reader, 4 the writer |
+| `card-notice=none` | `usr/board-read` alone, the first program of the private comparison archives | nobody is there to be told |
+
+A word without a card plan is refused as well, and so is one that is
+malformed or stands twice. `usr/board-first` has no card and says nothing.
+cardfs gets the writer as its descriptor 3 with the word `notice=3` behind
+its grant. It checks before the first register that somebody reads there,
+and never uses it again. The word and `read-only` exclude each other.
+`/bin/card-notice` has the reader as stdin and the console, for writing
+alone, as stdout. joey starts it when the boot is complete.
 
 **Server first.** On loss of the owner's word, stop cardfs immediately.
 Never block that action on a console, graphics, the owner's final report
@@ -98,6 +117,15 @@ close, exec, process creation and descriptor reuse together.
   secure attention remains pending for the normal session on restoration.
   No new input event or permission follows from a repaint.
 
+**The place (vote 49).** One strip at the top of both screens until the
+restart, the same words and colours. On the trusted screen it takes the
+layout rows 48 to 67 under the top rail, over the full width of the raster:
+the label face centred at y = 50, ink `#dce0dc` on `#4a2119`. The panel
+never begins above row 68, since it is at most `h - 80` high. In the normal
+session the strip has room of its own, in the layout and in hit testing,
+without the trusted rail or any input. Instrument has a rail at the top
+already, and a Legacy pane can begin at y = 0.
+
 One sticky fact may need many repaints. It has no reset before reboot.
 Only claim visibility when the relevant screen works. A dead display
 or failed helper cannot delay storage shutdown. A Warden wedged with
@@ -105,8 +133,7 @@ its writer still open, an unscheduled watcher and unbounded final-close
 work remain progress risks. Measure them separately. This proposal
 does not implement a heartbeat.
 
-Before implementation, review the words and placement on a trusted
-screen with the operator. Keep the notice separate from the shutdown
+Keep the notice separate from the shutdown
 keeper's log exception.
 
 ## Checks before activation
