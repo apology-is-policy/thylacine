@@ -279,6 +279,8 @@ pub struct Card<R: Regs> {
     took: u64,
     /// How often something was good only with help from here, and what was wrong before that the last time.
     repeated: Option<(u32, Error)>,
+    /// How many requests came to nothing after every try, and what was wrong with the last of them.
+    never_good: Option<(u32, Error)>,
 }
 
 impl<R: Regs> Card<R> {
@@ -307,6 +309,7 @@ impl<R: Regs> Card<R> {
             until: 0,
             took: 0,
             repeated: None,
+            never_good: None,
         };
         let end = c.r.now() + START;
         (c.over, c.back, c.until) = (end, end, end);
@@ -387,6 +390,12 @@ impl<R: Regs> Card<R> {
     /// tenth block brings them too. A card that was started once more, and is held back since, is not among them: `held_back`.
     pub fn repeated(&self) -> Option<(u32, Error)> {
         self.repeated
+    }
+
+    /// How many requests never got good, whatever was tried, and what was wrong with the last of them. None of them is among
+    /// `repeated`. One that is refused before the card is asked, for its place or since the card is gone already, is not one.
+    pub fn never_good(&self) -> Option<(u32, Error)> {
+        self.never_good
     }
 
     fn count(&mut self, e: Error) {
@@ -516,6 +525,9 @@ impl<R: Regs> Card<R> {
             before = Some(e);
         };
         self.took += self.r.now() - start;
+        if let Err(e) = done {
+            self.never_good = Some((self.never_good.map_or(0, |f| f.0).saturating_add(1), e));
+        }
         done
     }
 

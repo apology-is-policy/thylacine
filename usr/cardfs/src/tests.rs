@@ -594,6 +594,45 @@ fn a_card_that_is_held_back_is_not_clean() {
     assert!(line.as_str().ends_with("0x00018000\n"), "it fits");
 }
 
+/// A client that hears of an error and goes in order gets the last line too, and a card that failed is no clean one, though
+/// nothing was good only with help.
+#[test]
+fn a_card_that_failed_is_not_clean() {
+    use crate::boot::{last, End, Said};
+    let end = |c: &mut Client| {
+        let mut said = Said::new();
+        let (pen, reader) = said.split();
+        assert!(last(Ok(End::Closed), c.server.disks(), pen));
+        std::string::String::from(reader.get(0).unwrap())
+    };
+    let mut m = model();
+    let mut c = Client::open(&mut m);
+    let at = c.card().commands;
+    c.card().plan = vec![(at + 1, Fault::NoAnswer), (at + 3, Fault::NoAnswer), (at + 5, Fault::NoAnswer)];
+    assert_eq!(c.read(3, 0, 512), Err(E_IO));
+    let failed = "cardfs: NOT CLEAN, at 50000 kHz at most over 4 line(s); 1 request(s) failed for good, the last one with this: CMD17 failed, the controller's status is 0x00018000";
+    assert_eq!(end(&mut c), format!("{failed}\n"));
+    // One that was good at the second try, behind it: both are said.
+    let at = c.card().commands + 1;
+    c.card().plan = vec![(at, Fault::NoAnswer)];
+    c.read(3, 0, 512).unwrap();
+    assert_eq!(end(&mut c), format!("{failed}; 1 request(s) had to be repeated or ended from here and were good then, the last one after this: CMD17 failed, the controller's status is 0x00018000\n"));
+    let at = c.card().commands + 1;
+    c.card().plan = vec![(at, Fault::Deselected)];
+    assert_eq!(c.read(3, 0, 512), Err(E_IO));
+    assert!(end(&mut c).contains("; 2 request(s) failed for good, the last one with this: the card is gone; 1 request(s)"));
+}
+
+/// The longest that it can get: each number at its end, and the longest sentence of the driver in each place.
+#[test]
+fn the_last_line_has_room_for_all_of_it() {
+    use crate::{boot::Text, card::Whole};
+    let long = sdhci::Error::Controller("the controller's CMD12 did not get to the card, which went on sending");
+    let all = Whole { pace: (u32::MAX, 4), held_back: Some(long), failed: Some((u32::MAX, long)), repeated: Some((u32::MAX, long)) };
+    let line = Text::line(format_args!("{all}"));
+    assert_eq!(line.as_str(), format!("cardfs: {all}\n"));
+}
+
 /// The end of the program, by why there is nobody any more.
 #[test]
 fn the_last_line_is_there_whatever_ended_it() {
@@ -838,9 +877,9 @@ fn every_sentence_has_its_place() {
     // The end alone, and a line that is too long: it is cut, and is still a line.
     let mut said = Said::new();
     let (pen, reader) = said.split();
-    pen.end(format_args!("{}\u{e4}", "x".repeat(500)));
+    pen.end(format_args!("{}\u{e4}", "x".repeat(600)));
     let line = reader.get(0).unwrap();
-    assert!(line.len() == 360 && line.starts_with("cardfs: xxx") && line.ends_with("x\n"));
+    assert!(line.len() == 512 && line.starts_with("cardfs: xxx") && line.ends_with("x\n"));
     assert_eq!(Text::line(format_args!("gr\u{fc}n")).as_str(), "cardfs: grn\n");
 }
 

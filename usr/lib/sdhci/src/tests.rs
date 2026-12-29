@@ -418,7 +418,7 @@ fn what_is_good_only_when_it_is_done_again_is_counted() {
     // Twice wrong is one, and the last of the two is told.
     assert_eq!(run(1, false, &[(1, spoiled), (5, none)]), (true, Some((1, 17, 1))));
     assert_eq!(run(1, false, &[(1, none), (3, spoiled)]), (true, Some((1, 17, 2))));
-    // What never got good is an error, and not one of these.
+    // What never got good is an error, and not one of these: `what_never_got_good_is_counted`.
     assert_eq!(run(1, false, &[(1, none), (3, none), (5, none)]), (false, None));
     // Each command of a long one is one.
     assert_eq!(run(300, false, &[(1, none), (5, none)]), (true, Some((2, 18, 1))));
@@ -428,6 +428,40 @@ fn what_is_good_only_when_it_is_done_again_is_counted() {
     m.plan = vec![(start - 1, none)];
     let c = started(&mut m);
     assert!(c.held_back().is_none() && matches!(c.repeated(), Some((1, Error::Command { index: 17, .. }))));
+}
+
+/// A request that came to nothing leaves a trace of its own, whatever it came to nothing by. One that never went to the card
+/// leaves none.
+#[test]
+fn what_never_got_good_is_counted() {
+    let none = Fault::NoAnswer;
+    let mut m = model();
+    let mut c = started(&mut m);
+    let mut buf = vec![0; S];
+    assert_eq!(c.never_good(), None);
+    for (n, write) in [(1, false), (2, false), (3, true)] {
+        let at = c.regs().commands;
+        c.regs().plan = vec![(at + 1, none), (at + 3, none), (at + 5, none)];
+        assert!(if write { c.write(5, &buf) } else { c.read(5, &mut buf) }.is_err());
+        let index = if write { 24 } else { 17 };
+        assert!(matches!(c.never_good(), Some((k, Error::Command { index: i, .. })) if k == n && i == index), "{:?}", c.never_good());
+        assert_eq!(c.repeated(), None);
+    }
+    // A good one does not take it back, and one past the end is the asker's mistake.
+    c.read(5, &mut buf).unwrap();
+    let end = c.sectors();
+    assert_eq!(c.read(end, &mut buf), Err(Error::Argument));
+    assert!(matches!(c.never_good(), Some((3, _))));
+
+    let mut m = model();
+    let mut c = started(&mut m);
+    let at = c.regs().commands + 1;
+    c.regs().plan = vec![(at, Fault::Deselected)];
+    assert_eq!(c.read(5, &mut buf), Err(Error::Gone));
+    assert_eq!((c.never_good(), c.repeated()), (Some((1, Error::Gone)), None));
+    // It is known to be gone, so nobody asked it.
+    assert_eq!(c.read(5, &mut buf), Err(Error::Gone));
+    assert_eq!(c.never_good(), Some((1, Error::Gone)));
 }
 
 /// The blocks are good, and yet the wire is not: a read that the controller did not end, one behind which the card tells of a

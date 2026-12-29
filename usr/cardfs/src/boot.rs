@@ -85,11 +85,11 @@ pub fn talk<D: Disks>(server: &mut Server<D>, line: &mut impl Line, asked: &mut 
 /// A line for the console, made without the heap. What does not fit is cut.
 pub struct Text {
     at: usize,
-    buf: [u8; 360],
+    buf: [u8; 512],
 }
 
 impl Text {
-    const EMPTY: Text = Text { at: 0, buf: [0; 360] };
+    const EMPTY: Text = Text { at: 0, buf: [0; 512] };
 
     pub fn line(what: fmt::Arguments) -> Text {
         let mut t = Text::EMPTY;

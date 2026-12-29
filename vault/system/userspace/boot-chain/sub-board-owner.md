@@ -173,6 +173,8 @@ At `5a1bd7507`, with the cures of round 57B, `good`, `--qemu`, `high-after=3`, `
 | `slow-after=3` | the reader's failure and `VOID` at 3.1 s, the owner's reason at 3.6 s: the word is taken back before the console lets the owner speak. In `high-after=3` the reason stands in front |
 | the image that only asks | 60 answers in 59 s, 61 us at the longest, refused as not fitting, the Warden ended with 0 |
 
+The reader names that line by how it begins, `cardfs:`, and says none of its words itself, so whoever looks for them in a log finds the server's line alone
+(round 57C, F2; not started yet with that).
 The line that begins with `NOT CLEAN` never came in a guest: the emulator's card needs no help. The host tests of [[sub-cardfs]] hold it alone.
 
 `tools/test-mailbox.py --mutants`: the channel, 9 tests, 38 planted faults. QEMU's firmware does not know the measured rate and the selector, so in a guest
