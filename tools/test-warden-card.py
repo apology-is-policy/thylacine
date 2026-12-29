@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise Warden's CM4 grant, command, readiness and exit handling without a guest.
+"""Exercise Warden's QEMU, owner-only and RAM read profiles without a guest.
 
 The CM4 fixture is the kernel board tests' tree. The broker and cardfs parsers,
 grant resolution, descriptor codec and power-key probe decision are real.
@@ -38,6 +38,69 @@ def tree(out):
 # Each mutant must build and fail the named test. A syntax error, timeout
 # or unrelated test failure is not evidence that the regression was caught.
 MUTANTS = [
+    ('mislabel-closed-pipe', 'return Err(closed);', 'return Err("wrong board line");',
+     'owner::identify_the_closed_reply_pipe'),
+    ('accept-emulator-tree', 'if t.prop(card::QEMU_READ)?.is_some()', 'if false',
+     'owner::rehearsal_requires_its_own_tree'),
+    ('owner-keeps-hardware-cap', 'cmd.caps(0);', '/* default */',
+     'owner::rehearsal_owner_gets_only_the_protocol'),
+    ('owner-marker-payload', 'if t.required(card::QEMU_OWNER)? != b""', 'if false',
+     'owner::owner_fixture_is_a_separate_ram_entry'),
+    ('allow-fake-owner-physical', 'if t.prop(card::QEMU_READ)?.is_some() || card::owner_fixture(t)?',
+     'if t.prop(card::QEMU_READ)?.is_some()', 'owner::owner_fixture_is_a_separate_ram_entry'),
+    ('allow-marker-data', 'if t.required(card::QEMU_READ)? != b""', 'if false',
+     'owner::rehearsal_requires_its_own_tree'),
+    ('rehearsal-no-rate', '"emmc2-hz=100000000-100000000".into()', '"emmc2-hz=71000000-140000000".into()',
+     'owner::read_rehearsal_has_no_mailbox'),
+    ('rehearsal-write', '"read-only".into()', '"writable".into()',
+     'owner::read_rehearsal_has_no_mailbox'),
+    ('rehearsal-keeper-gone', 'None => keeper.live(),', 'None => Ok(()),',
+     'owner::rehearsal_failure_is_final'),
+    ('rehearsal-no-close', 'if unsafe { libthyla_rs::t_close(1) } < 0', 'if false',
+     'owner::read_rehearsal_has_no_mailbox'),
+    ('clock-stalled-probe', 'if idle && until.last == before', 'if false',
+     'owner::a_stalled_clock_ends_startup'),
+    ('clock-stalled-watch', 'if now <= last {', 'if false {',
+     'owner::a_stalled_clock_ends_startup'),
+    ('clock-stalled-query', 'if run.last == before', 'if false',
+     'owner::a_stalled_clock_ends_startup'),
+    ('mailbox-too-much-dma', 'dma = "pool: 4096"', 'dma = "pool: 8192"',
+     'owner::diagnostic_cannot_launch_card'),
+    ('duplicate-provider', 'links.windows(2).find(|p| p[0].0 == p[1].0)',
+     'links.windows(2).find(|_| false)',
+     'owner::scope_of_the_board_grants'),
+    ('wrong-soc-page', 'if base != 0xfe00b880', 'if false',
+     'owner::scope_of_the_board_grants'),
+    ('wrong-clock-source', '&[clock, 51]', '&[clock, 52]', 'owner::two_pipes_both_orders'),
+    ('redirected-slot', 'if host.resources.reg !=', 'if false && host.resources.reg !=',
+     'owner::only_the_verified_slot'),
+    ('no-record-writer', '.inherit_fd(writer.as_raw_fd())', '', 'owner::two_pipes_both_orders'),
+    ('writer-kept', 'drop(writer);', 'let _hold = writer;', 'owner::two_pipes_both_orders'),
+    ('pool-writable', '&slot.grant, false, &words)', '&slot.grant, false, &words[..2])',
+     'owner::two_pipes_both_orders'),
+    ('expired-reply', 'now >= self.end', 'now > self.end', 'owner::require_exact_record_and_live_owner'),
+    ('premature-same', 'quiet(output)?;\n        keeper.live()?;', 'keeper.live()?;',
+     'owner::require_exact_record_and_live_owner'),
+    ('no-post-probe-check', 'quiet(output)?;\n    owner', '/* no check */\n    owner',
+     'owner::revoke_before_publication'),
+    ('no-report', 'if result.is_err() && owner.0.is_some()', 'if false',
+     'owner::withdrawal_allows_a_bounded_report'),
+    ('short-report', 'Deadline::new(1_000)?', 'Deadline::new(100)?',
+     'owner::closing_stdout_revokes_a_live_owner'),
+    ('no-cell-bytes', 'mismatch(path, &raw);', '/* lost diagnostic */',
+     'owner::bad_providers_identify_the_property_before_launch'),
+    ('miss-probe-hup', 'Some(&**output),', 'None,',
+     'owner::closing_stdout_revokes_a_live_owner'),
+    ('miss-watch-hup', 'watch_output(output, PollTimeout::Millis(READY_POLL_MS))?;',
+     'sleep(Duration::from_millis(100)).unwrap();', 'owner::closing_stdout_revokes_a_live_owner'),
+    ('no-live-challenge', 'if last - checked >= 2_000 * MS', 'if false',
+     'owner::challenge_during_service_and_again_after_exit'),
+    ('miss-keeper-in-watch', '&& !server.ended()? {\n        keeper.live()?;',
+     '&& !server.ended()? {', 'owner::keeper_loss_during_watch_stops_the_server'),
+    ('ignore-final-answer', 'confirm(owner, output, || keeper.live())', 'Ok(())',
+     'owner::loss_voids_the_comparison'),
+    ('accept-owner-death', 'if self.ended()? {', 'if false {',
+     'owner::require_exact_record_and_live_owner'),
     ('wrong-keeper-identity', 'let allow = to_allowance(grant);',
      'let desc = desc.replace(libdriver::manifest::SHUTDOWN_KEEPER, "wrong,keeper"); let allow = to_allowance(grant);',
      'card_boot_needs_a_keyless_keeper_if_no_button_is_ready'),
@@ -55,6 +118,9 @@ MUTANTS = [
      'keeper_death_during_probe_stops_card'),
     ('abandoned-keeper', 'if let Some(keeper) = started {', 'if let Some(keeper) = None::<Child> {',
      'rollback_only_the_keeper_created_here'),
+    ('old-rate-word', 'emmc2-hz={hz}-{hz}', 'emmc2-hz={hz}', 'fixture_clock_reaches_both_endpoints'),
+    ('wrong-lower-bound', 'emmc2-hz={hz}-{hz}', 'emmc2-hz=71000000-{hz}', 'fixture_clock_reaches_both_endpoints'),
+    ('wrong-upper-bound', 'emmc2-hz={hz}-{hz}', 'emmc2-hz={hz}-140000000', 'fixture_clock_reaches_both_endpoints'),
     ('installed-clock', 'warden::run(None)', 'warden::run(Some(100_000_000))', 'installed_entry_never_arms_card'),
     ('ignore-plan', 'say!("warden: card boot refused: {}", why);\n            return 1;',
      'let _ = why; None', 'plan_refusal_precedes_discovery'),
@@ -85,7 +151,7 @@ def main(work, mutants):
         subprocess.run([os.environ.get('RUSTC', 'rustc'), '--edition=2021', '-Cdebug-assertions=on',
                         '-L', work, *args], check=True, cwd=work)
 
-    for name in ('libdriver', 'sdhci', 'ninep', 'cardfs'):
+    for name in ('libdriver', 'sdhci', 'ninep', 'cardfs', 'emc1'):
         base = USR if name == 'cardfs' else USR / 'lib'
         deps = ['--extern', 'sdhci', '--extern', 'ninep'] if name == 'cardfs' else []
         compile_rust('--crate-type=rlib', '--crate-name', name, base / name / 'src/lib.rs', *deps)
@@ -100,7 +166,7 @@ def main(work, mutants):
         closing = '\n' + ('    ' if indent == '    ' else '') + '}'
         return broker[start:broker.index(closing, start) + len(closing)]
 
-    # Compile both real entry functions as distinct modules, leaving off
+    # Compile the real entry functions as distinct modules, leaving off
     # crate attributes and the C ABI off so assertions inside the host
     # doubles unwind into the test runner instead of aborting the process.
     def entry(module, path):
@@ -109,6 +175,10 @@ def main(work, mutants):
         return 'mod ' + module + ' { use crate as warden; ' + body + '\n}'
 
     functions = [
+        entry('diagnostic', WARDEN.parent / 'examples/cm4-query.rs'),
+        entry('reader', WARDEN.parent / 'examples/cm4-read.rs'),
+        entry('rehearsal', WARDEN.parent / 'examples/qemu-read.rs'),
+        entry('owner_fixture', WARDEN.parent / 'examples/qemu-owner-read.rs'),
         entry('installed', WARDEN / 'main.rs'),
         entry('emulator', WARDEN.parent / 'examples/qemu-card.rs').replace(
             'libthyla_rs::t_putstr', 'crate::libthyla_rs::t_putstr'),
@@ -117,7 +187,7 @@ def main(work, mutants):
     ]
     functions += [extract(name) for name in (
         'finish_bind', 'start_card', 'start_required', 'require_shutdown', 'keeper_alive',
-        'stop_required', 'spawn_driver', 'keep', 'reap')]
+        'stop_required', 'spawn_driver', 'driver_command', 'keep', 'reap')]
     # Use Warden's own classification of a compositor exit and its real
     # restart budget. Only the new process and passage of time are simulated.
     driver = (USR / 'lib/libdriver/src/driver.rs').read_text()
@@ -138,6 +208,9 @@ def main(work, mutants):
     functions += ['impl Kept {', *(extract(name, '    ') for name in
                                      ('new', 'begin', 'name', 'exit', 'ended')), '}']
     sources = {'broker.rs': '\n'.join(functions), 'card.rs': (WARDEN / 'card.rs').read_text()}
+    for file in ('board.rs', 'cm4.rs'):
+        sources[file] = (WARDEN / file).read_text()
+    (work / 'warden-owner.rs').write_bytes((TOOLS / 'host-tests/warden-owner.rs').read_bytes())
     (work / 'test.rs').write_bytes((TOOLS / 'host-tests/warden-card.rs').read_bytes())
     tree(work / 'hw')
 
@@ -145,7 +218,7 @@ def main(work, mutants):
         for path, code in files.items():
             (work / path).write_text(code)
         compile_rust('--test', 'test.rs', '--extern', 'libdriver', '--extern', 'cardfs',
-                     '--extern', 'power_key', '-o', 'check')
+                     '--extern', 'power_key', '--extern', 'emc1', '-o', 'check')
 
     build(sources)
     subprocess.run([work / 'check'], cwd=work, check=True, timeout=30)

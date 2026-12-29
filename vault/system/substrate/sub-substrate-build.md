@@ -13,6 +13,11 @@ code:
   - tools/build.sh
   - tools/patch-crates.py
   - tools/mkcpio.py
+  - tools/board-query-ramfs.py
+  - tools/test-board-query-ramfs.py
+  - tools/board_ramfs.py
+  - tools/board-read-ramfs.py
+  - tools/test-board-read-ramfs.py
   - tools/mkdisk.py
   - tools/build-config.sh
   - tools/build-manifest.toml
@@ -48,10 +53,44 @@ guarded-by: []
 validated-by: [prose, gate-smp]
 locks: []
 abis: []
-design: ["docs/TOOLING.md"]
+design: ["docs/TOOLING.md", "docs/BOARD-CARD-WARDEN.md"]
 created: 2026-08-01
-updated: 2026-12-27
+updated: 2026-12-29
 ---
+## CM4 firmware diagnostic from RAM (2026-12-29)
+
+The firmware query and all three read profiles use `tools/board_ramfs.py`
+for isolated Cargo builds, ELF checks and checked publication to a new
+name. The front ends separately fix the programs and expected members.
+`tools/board-read-ramfs.py` requires one profile. All use
+[[sub-board-owner]]'s board-read as joey, a private [[sub-warden]]
+example, cardfs, power-key and the matching salt and sizes in a
+read-only board-read.card. Require the no-retries message body in
+cardfs itself for all three profiles, so an older server cannot silently
+omit evidence of marginal reads. Check the actual final line at runtime.
+Only `--cm4` includes the physical owner.
+`--qemu` omits it. `--qemu-owner` builds the simulated owner's example
+separately and requires QEMU warnings in both example binaries. Reject
+QEMU warnings in every physical executable. Do not select
+an image from existing artifacts. Neither tool probes or writes a disk.
+
+`tools/board-query-ramfs.py` builds an isolated initrd for the first
+run of [[sub-board-owner]]. Use the same RAM contents for the emulator
+and the physical unit. A fresh, offline Cargo build selects three
+artifacts. `board-first` becomes `bin/joey`, [[sub-warden]]'s
+`cm4-query` becomes `bin/warden` and `board-owner` retains its name
+under `bin`. Only PID 1 starts Warden. The diagnostic has no login,
+card server, keys or writable disk. No ordinary image is modified.
+
+`mkcpio` emits the directory first and the three files with read and
+execute permissions. The builder checks role markers and rejects
+links, a wrong ELF target, unexpected members and builder paths.
+The exact bytes are read back before linking the temporary file at a
+new destination. Existing paths are never replaced. Rebuilding with
+`--check` must reproduce the whole file, including the trailer.
+This assumes a trusted build and filesystem. See
+`docs/BOARD-CARD-WARDEN.md` for the test command and proof limits.
+
 ## The fid cap check (2026-12-15)
 
 `tools/check-fid-cap.py`, run in the kernel build's textual checks after the device-access

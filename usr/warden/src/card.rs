@@ -9,8 +9,15 @@ extern crate alloc;
 use self::alloc::{format, string::String, vec, vec::Vec};
 use libdriver::{resolve, BoundResources, DeviceNode, Manifest, NodeResources};
 
+pub(super) const QEMU_OWNER: &str = "/chosen/thylacine,qemu-owner";
+
+pub(super) fn owner_fixture(t: &impl Tree) -> Result<bool> {
+    Ok(t.prop(QEMU_OWNER)?.is_some() || t.prop("/chosen/thylacine,owner-scenario")?.is_some())
+}
+
+pub(super) const QEMU_READ: &str = "/chosen/thylacine,qemu-read";
 pub const COMPAT: &str = "brcm,bcm2711-emmc2";
-const MANIFEST: &str = r#"
+pub(super) const MANIFEST: &str = r#"
 driver "cardfs" {
     abi = 1
     binds = ["brcm,bcm2711-emmc2"]
@@ -81,7 +88,17 @@ pub trait Tree {
     fn dirs(&self, path: &str) -> Result<Vec<String>>;
 
     fn required(&self, path: &str) -> Result<Vec<u8>> {
-        self.prop(path)?.ok_or("missing device tree property")
+        match self.prop(path) {
+            Ok(Some(bytes)) => Ok(bytes),
+            Ok(None) => {
+                say!("warden: missing /hw{}", path);
+                Err("missing device tree property")
+            }
+            Err(why) => {
+                say!("warden: cannot read /hw{}", path);
+                Err(why)
+            }
+        }
     }
 
     fn enabled(&self, node: &str) -> Result<bool> {
@@ -92,9 +109,12 @@ pub trait Tree {
     }
 
     fn widths(&self, node: &str) -> Result<()> {
-        if self.required(&format!("{node}/#address-cells"))? != 2u32.to_be_bytes()
-            || self.required(&format!("{node}/#size-cells"))? != 1u32.to_be_bytes()
-        {
+        if self.required(&format!("{node}/#address-cells"))? != 2u32.to_be_bytes() {
+            say!("warden: wrong /hw{}/#address-cells", node);
+            return Err("unsupported address or size cells");
+        }
+        if self.required(&format!("{node}/#size-cells"))? != 1u32.to_be_bytes() {
+            say!("warden: wrong /hw{}/#size-cells", node);
             return Err("unsupported address or size cells");
         }
         Ok(())
@@ -109,7 +129,7 @@ pub struct Plan {
 
 // Only the agreed pair selects card storage. Reject mixed or duplicate
 // assignments before spawning any driver. Numeric slots remain joey's.
-fn selected(raw: &[u8]) -> Result<bool> {
+pub(super) fn selected(raw: &[u8]) -> Result<bool> {
     let line = raw.strip_suffix(&[0]).unwrap_or(raw);
     let mut system = None;
     let mut pool = None;
@@ -164,7 +184,7 @@ fn translate(range: &[u8], reg: &[u8]) -> Result<(u64, u64)> {
     Ok((cpu, size))
 }
 
-fn component(name: &str) -> Result<()> {
+pub(super) fn component(name: &str) -> Result<()> {
     if name.is_empty()
         || name == "."
         || name == ".."
@@ -177,7 +197,7 @@ fn component(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn discover(t: &impl Tree) -> Result<DeviceNode> {
+pub(super) fn board(t: &impl Tree) -> Result<()> {
     let root = t.required("/compatible")?;
     if !root
         .split(|&v| v == 0)
@@ -186,9 +206,14 @@ fn discover(t: &impl Tree) -> Result<DeviceNode> {
         || root.last() != Some(&0)
         || !t.enabled("")?
     {
+        say!("warden: check /hw/compatible and /hw/status");
         return Err("expected an enabled BCM2711 CM4");
     }
-    t.widths("")?;
+    t.widths("")
+}
+
+pub(super) fn discover(t: &impl Tree) -> Result<DeviceNode> {
+    board(t)?;
     let mut host = None;
     for parent in t.dirs("")? {
         if !matches!(parent.split('@').next(), Some("emmc2bus" | "emmc2-bus")) {
@@ -200,6 +225,7 @@ fn discover(t: &impl Tree) -> Result<DeviceNode> {
             continue;
         }
         if t.required(&format!("{bus}/compatible"))? != b"simple-bus\0" {
+            say!("warden: wrong /hw{}/compatible", bus);
             return Err("expected an EMMC2 simple bus");
         }
         t.widths(&bus)?;
@@ -216,13 +242,15 @@ fn discover(t: &impl Tree) -> Result<DeviceNode> {
             if host.is_some() {
                 return Err("multiple enabled EMMC2 hosts");
             }
-            let window = translate(&ranges, &t.required(&format!("{path}/reg"))?)?;
+            let window = translate(&ranges, &t.required(&format!("{path}/reg"))?)
+                .inspect_err(|_| say!("warden: check /hw{}/ranges and /hw{}/reg", bus, path))?;
             host = Some((path, window));
         }
     }
     let (path, window) = host.ok_or("no enabled EMMC2 host")?;
     // Compare the alias as bytes. Never use an alias as a path to open.
     if t.required("/aliases/mmc0")? != format!("{path}\0").as_bytes() {
+        say!("warden: /hw/aliases/mmc0 does not name {}", path);
         return Err("mmc0 does not identify this controller");
     }
     Ok(DeviceNode::from_compatible(
@@ -238,6 +266,9 @@ fn discover(t: &impl Tree) -> Result<DeviceNode> {
 /// The example executable alone supplies a clock. Neither a DT marker
 /// nor a command-line option can enable the fixture on the normal binary.
 pub fn plan(t: &impl Tree, qemu_hz: Option<u32>) -> Result<Option<Plan>> {
+    if t.prop(QEMU_READ)?.is_some() || owner_fixture(t)? {
+        return Err("wrong image for the read rehearsal");
+    }
     let args = t.prop("/chosen/bootargs")?.unwrap_or_default();
     if !selected(&args)? {
         return if qemu_hz.is_some() {
@@ -256,6 +287,6 @@ pub fn plan(t: &impl Tree, qemu_hz: Option<u32>) -> Result<Option<Plan>> {
     Ok(Some(Plan {
         driver,
         grant,
-        words: [format!("emmc2-hz={hz}"), "emmc2-io-mv=3300".into()],
+        words: [format!("emmc2-hz={hz}-{hz}"), "emmc2-io-mv=3300".into()],
     }))
 }

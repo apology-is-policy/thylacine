@@ -71,6 +71,7 @@ impl fmt::Display for Error {
             Error::Command { index, status } if status & ERRORS == 0 => write!(f, "CMD{index} did not end in time"),
             Error::Command { index, status } => write!(f, "CMD{index} failed, the controller's status is {status:#010x}"),
             Error::Card { index: 13, answer } if answer & CARD_ERRORS == 0 => write!(f, "the card is not ready in time, its answer to CMD13 is {answer:#010x}"),
+            Error::Card { index: 55, answer } if answer & CARD_ERRORS == 0 => write!(f, "the card does not take CMD55 as what it is, its answer is {answer:#010x}"),
             Error::Card { index, answer } => write!(f, "the card answers CMD{index} with an error, {answer:#010x}"),
             Error::Gone => f.write_str("the card is gone"),
         }
@@ -140,6 +141,8 @@ const OUT_OF_RANGE: u32 = 1 << 31;
 const BESIDE_THE_BLOCKS: u32 = OUT_OF_RANGE | WIRE_ERRORS;
 const LOCKED: u32 = 1 << 25;
 const READY: u32 = 1 << 8;
+/// The next command is taken as one of an SD card's own.
+const APPLICATION: u32 = 1 << 5;
 const TRANSFER: u32 = 4; // the state in which it takes the next command
 const SENDING: u32 = 5;
 const RECEIVING: u32 = 6;
@@ -150,8 +153,11 @@ const MS: u64 = 1_000_000;
 /// The clock for a card that nobody knows yet. The BCM2711's controller can hang at 100 kHz.
 const SLOWEST: u32 = 200_000;
 const SLOW: u32 = 400_000;
-/// Divided by the largest divider there is it is just slow enough.
-const FASTEST_INPUT: u32 = 2 * 1023 * SLOW;
+/// Half of the largest divider there is.
+const MOST_HALVES: u32 = 1023;
+/// Between two writes to the controller's registers while the card's clock is slow, or off: four of its rounds, as Linux
+/// has it. From the slowest that it can be, for nobody knows its rate, only what it lies between.
+const APART: u64 = 4 * 1_000_000_000 / SLOWEST as u64;
 /// For the controller to say that a command is over. At the slowest clock that is a millisecond, and it says so itself
 /// when no answer comes: this is for one that says nothing.
 const ANSWER_TIME: u64 = 250 * MS;
@@ -209,6 +215,31 @@ pub enum Pace {
     Best,
 }
 
+/// What the controller's input clock lies between, in Hz, for as long as the card is used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Input {
+    pub least: u32,
+    pub most: u32,
+}
+
+impl Input {
+    pub const fn exactly(hz: u32) -> Input {
+        Input { least: hz, most: hz }
+    }
+
+    /// Half of the smallest divider that keeps the card's clock at `hz` or below. 0 leaves the input as it is.
+    fn halves(self, hz: u32) -> u32 {
+        if self.most <= hz { 0 } else { self.most.div_ceil(2 * hz) }
+    }
+
+    /// Whether one divider makes a clock for a card that nobody knows yet out of every rate between the two. A larger one than
+    /// the smallest only makes the lower end worse.
+    fn is_fit(self) -> bool {
+        let halves = self.halves(SLOW);
+        self.least <= self.most && halves <= MOST_HALVES && self.least as u64 >= SLOWEST as u64 * (2 * halves as u64).max(1)
+    }
+}
+
 /// What the controller knows of its slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
@@ -220,8 +251,9 @@ pub enum Slot {
 
 pub struct Card<R: Regs> {
     r: R,
-    input_hz: u32,
-    hz: u32,
+    input: Input,
+    /// What the card's clock lies between. 0 when it is off.
+    hz: (u32, u32),
     control: u32,
     address: u32,
     sectors: u64,
@@ -244,20 +276,21 @@ pub struct Card<R: Regs> {
     /// The end that holds just now, of the two.
     until: u64,
     took: u64,
+    /// How often a transfer was good only when it was done again, and what was wrong before that the last time.
+    repeated: Option<(u32, Error)>,
 }
 
 impl<R: Regs> Card<R> {
-    /// Takes the controller over from whoever had it, and the card as well. `input_hz` is the rate of the
-    /// controller's input clock, or a little more: a rate that was measured may lie below the true one, and the
-    /// card would be driven above its limit by as much.
-    pub fn start(r: R, input_hz: u32, slot: Slot, pace: Pace) -> Result<Card<R>, Error> {
-        if !(SLOWEST..=FASTEST_INPUT).contains(&input_hz) {
-            return Err(Error::Unfit("the controller's input clock cannot be right"));
+    /// Takes the controller over from whoever had it, and the card as well. A clock above `input.most` drives the card
+    /// faster than it bears, and one below `input.least` may hang the controller: whoever calls this answers for both.
+    pub fn start(r: R, input: Input, slot: Slot, pace: Pace) -> Result<Card<R>, Error> {
+        if !input.is_fit() {
+            return Err(Error::Unfit("no divider fits all that the controller's input clock may be"));
         }
         let mut c = Card {
             r,
-            input_hz,
-            hz: 0,
+            input,
+            hz: (0, 0),
             control: 0,
             address: 0,
             sectors: 0,
@@ -272,6 +305,7 @@ impl<R: Regs> Card<R> {
             back: 0,
             until: 0,
             took: 0,
+            repeated: None,
         };
         let end = c.r.now() + START;
         (c.over, c.back, c.until) = (end, end, end);
@@ -297,7 +331,7 @@ impl<R: Regs> Card<R> {
         self.identify()?;
         self.clock(25_000_000)?;
         let mut scr = [0u8; 8];
-        self.command(55, self.address, Answer::Status, Data::None)?;
+        self.next_is_its_own(self.address)?;
         self.command(51, 0, Answer::Status, Data::In(&mut scr, 8))?;
         if scr[3] & 4 != 0 && self.is_cached()? {
             return Err(Error::Unfit("the card's own cache is on, and what is written could be lost in it: the machine has to be switched off and on"));
@@ -322,13 +356,18 @@ impl<R: Regs> Card<R> {
         self.read_only
     }
 
+    /// From here on nothing is written to it, whatever it says of itself.
+    pub fn only_read(&mut self) {
+        self.read_only = true;
+    }
+
     pub fn gone(&self) -> bool {
         self.gone
     }
 
-    /// The card's clock, in Hz, and over how many lines.
+    /// The card's clock at the most, in Hz, and over how many lines.
     pub fn pace(&self) -> (u32, u32) {
-        (self.hz, if self.control & FOUR_LINES != 0 { 4 } else { 1 })
+        (self.hz.1, if self.control & FOUR_LINES != 0 { 4 } else { 1 })
     }
 
     /// What went wrong when it was taken as fast as it can be, if it is `Careful` for that.
@@ -339,6 +378,12 @@ impl<R: Regs> Card<R> {
     /// Nanoseconds that requests took since this was asked last.
     pub fn took(&mut self) -> u64 {
         core::mem::take(&mut self.took)
+    }
+
+    /// How many transfers were good only when they were done again, since the start and with it, and what was wrong with the
+    /// last of them. Good bytes say nothing of that: a wire that loses every tenth block brings them too.
+    pub fn repeated(&self) -> Option<(u32, Error)> {
+        self.repeated
     }
 
     #[cfg(any(test, feature = "model"))]
@@ -437,11 +482,17 @@ impl<R: Regs> Card<R> {
     fn tried(&mut self, reading: bool, mut what: impl FnMut(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
         let start = self.r.now();
         let mut left = TRIES;
+        let mut before = None;
         let done = loop {
             self.until = self.over;
             let r = what(self);
             self.until = self.back;
-            let Err(mut e) = r else { break r };
+            let Err(mut e) = r else {
+                if let Some(e) = before {
+                    self.repeated = Some((self.repeated.map_or(0, |r| r.0).saturating_add(1), e));
+                }
+                break r;
+            };
             left -= 1;
             let meanwhile = match self.recover() {
                 Ok(answer) => Error::Card { index: 13, answer },
@@ -455,6 +506,7 @@ impl<R: Regs> Card<R> {
             if left == 0 || self.r.now() >= self.over || (!reading && e.of_the_card()) {
                 break Err(e);
             }
+            before = Some(e);
         };
         self.took += self.r.now() - start;
         done
@@ -557,7 +609,7 @@ impl<R: Regs> Card<R> {
         if self.r.get(VERSION) >> 16 & 0xff < 2 {
             return Err(Error::Unfit("the controller is older than version 3 of the standard"));
         }
-        self.hz = 0; // and off from here
+        self.hz = (0, 0); // and off from here
         self.put(CLOCK, RESET_ALL);
         self.wait(CLOCK, RESET_ALL, 0, 100 * MS).map_err(|_| Error::Controller("it does not end its reset"))?;
         self.put(CONTROL, POWER_3V3);
@@ -572,15 +624,25 @@ impl<R: Regs> Card<R> {
 
     /// Sets the card's clock to at most `hz`. Not while a command is on its way.
     fn clock(&mut self, hz: u32) -> Result<(), Error> {
-        let half = if self.input_hz <= hz { 0 } else { self.input_hz.div_ceil(2 * hz) };
+        let half = self.input.halves(hz);
         let bits = TIMEOUT_LONGEST | (half & 0xff) << 8 | (half >> 8) << 6;
         let before = self.r.get(CLOCK) & 0x00ff_ffff;
-        self.hz = 0; // it is off now
+        self.hz = (0, 0); // it is off now
         self.put(CLOCK, before & !CLOCK_TO_CARD);
         self.put(CLOCK, bits | CLOCK_RUNS);
         self.wait(CLOCK, CLOCK_STABLE, CLOCK_STABLE, 150 * MS).map_err(|_| Error::Controller("its clock does not settle"))?;
         self.put(CLOCK, bits | CLOCK_RUNS | CLOCK_TO_CARD);
-        self.hz = if half == 0 { self.input_hz } else { self.input_hz / (2 * half) };
+        let divider = (2 * half).max(1);
+        self.hz = (self.input.least / divider, self.input.most.div_ceil(divider));
+        Ok(())
+    }
+
+    /// The same number is another command to a card that did not take this: 42 is its lock then.
+    fn next_is_its_own(&mut self, address: u32) -> Result<(), Error> {
+        let answer = self.command(55, address, Answer::Status, Data::None)?[0];
+        if answer & APPLICATION == 0 {
+            return Err(Error::Card { index: 55, answer });
+        }
         Ok(())
     }
 
@@ -609,7 +671,7 @@ impl<R: Regs> Card<R> {
         let end = (self.r.now() + 2_000 * MS).min(self.until);
         let ocr = loop {
             let late = self.r.now() >= end;
-            self.command(55, 0, Answer::Status, Data::None)?;
+            self.next_is_its_own(0)?;
             let a = self.command(41, 0x40ff_8000, Answer::Plain, Data::None)?[0];
             if a >> 31 != 0 {
                 break a;
@@ -695,9 +757,9 @@ impl<R: Regs> Card<R> {
         self.read_once(0, &mut before)?;
         if four_lines {
             // First its pull-up on the third line goes, by which a slot sees that there is a card.
-            self.command(55, self.address, Answer::Status, Data::None)?;
+            self.next_is_its_own(self.address)?;
             self.command(42, 0, Answer::Status, Data::None)?;
-            self.command(55, self.address, Answer::Status, Data::None)?;
+            self.next_is_its_own(self.address)?;
             self.command(6, 2, Answer::Status, Data::None)?;
             self.control |= FOUR_LINES;
             self.put(CONTROL, self.control);
@@ -877,9 +939,8 @@ impl<R: Regs> Card<R> {
 
     fn put(&mut self, at: u32, value: u32) {
         self.r.set(at, value);
-        if self.hz <= SLOW {
-            let round = 1_000_000_000 / self.hz.max(SLOW / 2) as u64;
-            self.r.pause(4 * round);
+        if self.hz.0 <= SLOW {
+            self.r.pause(APART);
         }
     }
 }

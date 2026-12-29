@@ -6,7 +6,7 @@
 // disks and hands them on, and they live as long as its connection does.
 //
 // Two words stand behind the grant, from whoever knows the board: the rate of the controller's input clock
-// and the voltage of the card's lines (boot::input_hz).
+// and the voltage of the card's lines (boot::told).
 //
 // From READY on nothing is allocated here, and every page of it is there: this program serves the disk that memory
 // may have to be got from (`memory::have_own`, and the other thread is made with its whole stack).
@@ -18,10 +18,10 @@
 
 use core::fmt;
 
-use cardfs::boot::{input_hz, talk, End, Line, Pen, Reader, Said, Text};
-use cardfs::card::{NoDisks, OnCard};
+use cardfs::boot::{talk, told, End, Line, Pen, Reader, Said, Text};
+use cardfs::card::OnCard;
 use cardfs::{Server, MOST};
-use libdriver::driver::{map_mmio, run, Driver, DriverVa};
+use libdriver::driver::{map_mmio, run, Clock, Driver, DriverVa};
 use libdriver::resource::BoundResources;
 use libdriver::Error;
 use libthyla_rs::hardware::Mmio;
@@ -31,7 +31,7 @@ use libthyla_rs::{
     env, memory, t_close, t_open, t_poll, t_putstr, t_read, t_srv_accept, t_srv_peer, t_walk_create, t_write, time, TPollFd, TSrvPeerInfo, T_OPATH, T_OREAD, T_POLLIN,
     T_WALK_CREATE_DMSRVBULK, T_WALK_CREATE_DMSRVBYTE, T_WALK_OPEN_FROM_ROOT,
 };
-use sdhci::{Card, Pace, Regs, Slot};
+use sdhci::Regs;
 
 #[global_allocator]
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
@@ -67,6 +67,7 @@ fn speak(said: &Reader<'static>, control: &Control) -> Result<(), libthyla_rs::e
 }
 
 struct Window {
+    clock: Clock,
     mmio: Mmio,
     /// Where the controller starts in the pages that are mapped.
     at: usize,
@@ -80,13 +81,14 @@ impl Regs for Window {
         self.mmio.write_u32(self.at + at as usize, value)
     }
     fn now(&mut self) -> u64 {
-        time::monotonic_ns()
+        self.clock.now()
     }
     fn pause(&mut self, ns: u64) {
         let end = self.now().saturating_add(ns);
         // The kernel's own clock goes round once a millisecond.
         if ns >= 1_000_000 {
             let _ = time::sleep(time::Duration::from_nanos(ns));
+            self.clock.after_timeout();
         }
         while self.now() < end {
             core::hint::spin_loop();
@@ -112,9 +114,9 @@ struct CardServer(OnCard<Window>);
 impl Driver for CardServer {
     fn probe(res: &BoundResources) -> Result<Self, Error> {
         let args = env::args();
-        let words = [args.get_str(2), args.get_str(3)];
-        let words = if args.len() == 4 { &words[..] } else { &[] };
-        let hz = input_hz(words).map_err(|why| {
+        let words = [args.get_str(2), args.get_str(3), args.get_str(4)];
+        let words = if (4..=5).contains(&args.len()) { &words[..args.len() - 2] } else { &[] };
+        let (input, read_only) = told(words).map_err(|why| {
             say(format_args!("{why}"));
             Error::BadField
         })?;
@@ -122,10 +124,10 @@ impl Driver for CardServer {
         if len < 0x100 {
             return Err(Error::NoSuchResource);
         }
+        let clock = Clock::start()?;
         let mmio = map_mmio(res, 0, &mut DriverVa::new())?;
-        let window = Window { mmio, at: (base & 0xfff) as usize };
-        let disks = Card::start(window, hz, Slot::Mute, Pace::Best).map_err(NoDisks::Card).and_then(OnCard::new);
-        let disks = disks.map_err(|why| {
+        let window = Window { clock, mmio, at: (base & 0xfff) as usize };
+        let disks = OnCard::start(window, input, read_only).map_err(|why| {
             say(format_args!("the controller at {base:#x}: {why}"));
             Error::Hardware
         })?;
@@ -171,7 +173,10 @@ impl Driver for CardServer {
             end
         });
         let done = match served {
-            Ok(End::Closed) => Ok(()),
+            Ok(End::Closed) => {
+                server.disks().at_the_end(|what| pen.end(what));
+                Ok(())
+            }
             Ok(End::Broken(why)) => {
                 pen.end(format_args!("{why}; both disks are gone until the machine starts again"));
                 Err(Error::Hardware)
