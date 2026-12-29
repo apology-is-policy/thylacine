@@ -75,6 +75,12 @@
 #            go: the release is QEMU's to refuse, and comes up in the guest as soon as the machine runs.
 # The legs do not look at what is drawn. The window opens five times more, for three seconds each and five
 # for the last.
+#   caps     the guest's Caps Lock is the Mac's before each key. The script's hand says with each event whether the
+#            Mac's lock is on, and the tester lights the keyboard's lamp in a guest's place. The key is pressed
+#            for a lamp that was lit before the app came, and one that went out by itself; it is pressed once for
+#            each turn of the Mac's lock, however late the lamp follows; and no key is pressed when they agree.
+#   caps-saved  the lamp is lit, the machine is saved to a file and loaded by another QEMU, and the app still finds
+#            it lit. Only with THYLACINE_QEMU, for it takes a patch of ours (../qemu-patches/0031).
 #
 # Then the capture legs, one on each of those two machines: the captured pointer as a person would
 # use it (view.rs, scripted_capture), except that the window is not key, so the Mac's own pointer
@@ -115,6 +121,7 @@
 # The size and capture legs need a screen with room for a window of 1280x800 points.
 #
 #   macrunner/app/test/headless.sh       exit 0 pass, 1 fail, 77 skipped (not macOS, or no D-Bus display)
+#   macrunner/app/test/headless.sh caps  the two Caps Lock legs alone
 #   macrunner/app/test/headless.sh real  one leg of its own, with real keys (real_leg below); 77 anywhere but on GitHub's Macs
 #   THYLACINE_QEMU=<qemu-system-aarch64>  the QEMU to attach to (default: the one on PATH)
 #   THYLACINE_MAC_APP=<binary>            the app (default: target/release/thylacine-mac of this crate)
@@ -190,7 +197,7 @@ PY
 
 # start_qemu <leg> [the tablet's options [QEMU's own options]]: in the leg's directory, the machine the
 # header describes, its input devices up. With no options the tablet is bound to the display. -S leaves
-# the machine stopped; its devices are brought up all the same.
+# the machine stopped; its devices are brought up all the same. With loaded=1 they are left as they were saved.
 start_qemu() {
     local tablet=${2-,display=gpu0,head=0} more=${3-}
     rm -f q.sock q2.sock t.sock trace.log qemu.out up.out mice.out
@@ -202,6 +209,7 @@ start_qemu() {
     qp=$!
     local i; for i in $(seq 50); do [ -S q.sock ] && [ -S t.sock ] && break; sleep 0.1; done
     [ -S q.sock ] && [ -S t.sock ] || { echo "$1: FAIL: QEMU gave no QMP and qtest sockets ($(head -1 qemu.out))"; quit_qemu; return 1; }
+    [ -z "${loaded:-}" ] || return 0
     python3 -I "$here/as_input_guest.py" t.sock up > up.out 2>&1
     [ "$(tr '\n' ';' < up.out)" = 'input[0] is the keyboard;input[1] is the tablet;input[2] is the mouse;' ] \
         || { echo "$1: FAIL: the input devices did not come up as a guest's do ($(tail -1 up.out))"; quit_qemu; return 1; }
@@ -507,6 +515,73 @@ hold_leg() {
         echo "$name: FAIL: the key did not come up as the machine ran ($(tail -1 hand.out)); got: $got"; rc=1
     fi
     [ "$(grep -c '^input: ' app.out)" = 1 ] || { echo "$name: FAIL: QEMU refused more than the release: $(grep '^input: ' app.out)"; rc=1; }
+    return $rc
+}
+
+# caps_hand: the Mac's keyboard and the guest's lamp, each step once the one before has reached QEMU.
+caps_hand() {
+    comes() { local i; for i in $(seq 100); do [ "$(grep -c 'key qcode a, down 0' trace.log)" = "$1" ] && return; sleep 0.05; done; echo "no key $1"; return 1; }
+    lamp() { python3 -I "$here/as_input_guest.py" t.sock lamp "$1"; }
+    exec 3> script
+    # The guest's is on, and the Mac's is not; then the Mac's is turned on, and at once off and on.
+    printf 'down 0 0\nup 0 0\n' >&3; comes 1 || return
+    printf 'flags 39 10000\nflags 39 0\ndown 0 0\nup 0 0\nflags 39 10000\ndown 0 10000\nup 0 10000\n' >&3; comes 3 || return
+    # The lamp is still lit, and right, long after.
+    sleep 2.5; printf 'down 0 10000\nup 0 10000\n' >&3; comes 4 || return
+    # A guest that has started anew.
+    lamp 0 || return; sleep 0.5; printf 'down 0 10000\nup 0 10000\n' >&3; comes 5 || return
+    lamp 1 || return; sleep 2.5; printf 'down 0 10000\nup 0 10000\n' >&3; comes 6 || return
+    exec 3>&-; echo done
+}
+caps_leg() {
+    local name=caps
+    local d=$repo/build/macrunner-app-test/$name
+    mkdir -p "$d" && cd "$d" || return 1
+    rm -f app.out hand.out script; mkfifo script
+    start_qemu "$name" && python3 -I "$here/as_input_guest.py" t.sock lamp 1 || { quit_qemu; return 1; }
+    caps_hand > hand.out 2>&1 &
+    local hand=$!
+    run_app 20 -- --exit-after 11 --script script; local arc=$?
+    kill $hand 2>/dev/null; wait $hand 2>/dev/null; quit_qemu
+    local rc=0 got a='a down;a up;' c='caps_lock down;caps_lock up;'
+    [ "$arc" -eq 0 ] || { echo "$name: FAIL: the app exited $arc ($(tail -1 app.out))"; rc=1; }
+    got=$(seen 640 480)
+    if [ "$(tail -1 hand.out)" = done ] && [ "$got" = "$c$a$c$c$a$c$a$a$c$a$a" ]; then
+        echo "$name: the guest's Caps Lock was the Mac's at each key, and its key was pressed only where they differed"
+    else
+        echo "$name: FAIL: input differs ($(tail -1 hand.out))"; echo "  got:  $got"; echo "  want: $c$a$c$c$a$c$a$a$c$a$a"; rc=1
+    fi
+    said_of_qemu "$name" || rc=1
+    return $rc
+}
+
+# caps_saved_leg: the same question to a QEMU that has loaded the machine.
+caps_saved_leg() {
+    local name=caps-saved
+    [ -n "${THYLACINE_QEMU:-}" ] || { echo "$name: SKIP: a QEMU of the app's own is needed (THYLACINE_QEMU)"; return 0; }
+    local d=$repo/build/macrunner-app-test/$name i
+    mkdir -p "$d" && cd "$d" || return 1
+    rm -f app.out script state; mkfifo script
+    start_qemu "$name" && python3 -I "$here/as_input_guest.py" t.sock lamp 1 || { quit_qemu; return 1; }
+    qmp '{"execute": "stop"}' "{\"execute\": \"migrate\", \"arguments\": {\"uri\": \"file:$d/state\"}}" > save.out 2>&1
+    for i in $(seq 100); do qmp '{"execute": "query-migrate"}' > saved.out 2>&1; grep -q '"status": "completed"' saved.out && break; sleep 0.1; done
+    quit_qemu
+    grep -q '"status": "completed"' saved.out || { echo "$name: FAIL: the machine was not saved ($(cat save.out saved.out | tail -1 | cut -c1-300))"; return 1; }
+    loaded=1 start_qemu "$name" ,display=gpu0,head=0 "-incoming file:$d/state" || return 1
+    qmp '{"execute": "cont"}' > cont.out 2>&1
+    ( printf 'down 0 10000\nup 0 10000\ndown 1 0\nup 1 0\n' > script ) &
+    local hand=$!
+    run_app 20 -- --exit-after 3 --script script; local arc=$?
+    kill $hand 2>/dev/null; wait $hand 2>/dev/null; quit_qemu
+    local rc=0 got want_saved='a down;a up;caps_lock down;caps_lock up;s down;s up;'
+    [ "$arc" -eq 0 ] || { echo "$name: FAIL: the app exited $arc ($(tail -1 app.out))"; rc=1; }
+    got=$(seen 640 480)
+    if [ "$got" = "$want_saved" ]; then
+        echo "$name: a machine that was saved with Caps Lock on has it on"
+    else
+        echo "$name: FAIL: input differs"; echo "  got:  $got"; echo "  want: $want_saved"; rc=1
+    fi
+    rm -f state
     return $rc
 }
 
@@ -840,6 +915,7 @@ real_leg() {
 }
 
 if [ "${1:-}" = real ]; then real_leg; exit; fi
+if [ "${1:-}" = caps ]; then caps_leg; rc=$?; caps_saved_leg || rc=1; exit $rc; fi
 rc=0
 pixels="mapped";          leg map || rc=1
 pixels="in the messages"; leg in-band THYLACINE_NO_MAP=1 || rc=1
@@ -854,6 +930,8 @@ bar_leg bar-unbound "" \
 click_leg || rc=1
 stopped_leg || rc=1
 hold_leg || rc=1
+caps_leg || rc=1
+caps_saved_leg || rc=1
 # After the mouse's events: the press and the notch made before the give-back, with no place; the
 # press's release with one; a click; and the click after the window moved.
 capture_leg capture ,display=gpu0,head=0 \

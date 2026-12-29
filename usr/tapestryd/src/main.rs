@@ -406,7 +406,7 @@ impl Tapestryd {
             Reading::Standing => true,
             Reading::Resumed => {
                 self.comp.interaction_suspend();
-                self.mods = Mods::default();
+                self.mods.release();
                 self.comp.seat_resumed();
                 *pending |= news::INPUT | news::GPU;
                 #[cfg(feature = "test-mode")]
@@ -700,7 +700,10 @@ impl Driver for Tapestryd {
                 if ev.etype == EV_SYN && ev.code == pointer::SYN_DROPPED {
                     #[cfg(feature = "test-mode")]
                     say!("tapestryd: input reset (SYN_DROPPED)");
-                    self.mods = Mods::default(); self.comp.seat_resumed(); continue;
+                    self.mods.release(); self.comp.seat_resumed(); continue;
+                }
+                if ev.etype == keymap::EV_LED && ev.code == keymap::LED_CAPSL {
+                    self.mods.caps = ev.value != 0;
                 }
                 if ev.etype != EV_KEY {
                     continue; // EV_SYN separators etc.
@@ -712,7 +715,7 @@ impl Driver for Tapestryd {
                     continue;
                 }
                 let rune = if pressed {
-                    keymap::resolve(ev.code, mask)
+                    self.mods.rune(ev.code)
                 } else {
                     0
                 };

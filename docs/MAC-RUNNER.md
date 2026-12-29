@@ -1215,7 +1215,7 @@ in-kernel GICv3 + vGIC save/restore + nested + SME are upstream (D1-D3), so the 
 starts small. Patch queue (git branch `thylacine/11.1`, one patch per file-topic,
 `git format-patch` into `macrunner/qemu-patches/`, rebased per stable point release).
 
-As built (2026-12-25), 30 patches:
+As built (2026-12-29), 31 patches:
 
 - `0001` `ui/dbus.c`: `-display dbus,p2p=on,fd=N`, item 6 below.
 - `0002` `system/main-xpc.c`, the program `qemu-xpc-aarch64`: QEMU as an XPC service (4.1).
@@ -1269,6 +1269,8 @@ As built (2026-12-25), 30 patches:
 - `0030` `hw/virtio/virtio-bus.c`: a stop of a device's ioeventfds does nothing within another stop of
   them. The first hands on what is pending, and a guest whose ring lies on the device's own registers
   could end QEMU by an assert there, also while its machine was being saved.
+- `0031` `hw/input/virtio-input.c` and `virtio-input-hid.c`: a saved machine has its keyboard's lamps. The
+  app keeps the guest's Caps Lock as the Mac's by them, and after a load they were all out.
 
 virglrenderer (upstream's main at a pinned commit: 1.3.0 lacks bounds checks made since) has
 twenty, `macrunner/virgl-patches`: six of UTM's, by their authors, for a host with OpenGL ES

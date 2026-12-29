@@ -13,6 +13,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 use zbus::Fd;
 
+use crate::caps::Caps;
 use crate::saved::Free;
 use crate::surfaces::{Found, Frame, Surfaces};
 
@@ -256,6 +257,7 @@ pub struct Display {
     pub input: mpsc::Sender<Input>,
     synced: mpsc::Receiver<()>,
     last_words: mpsc::Receiver<Option<String>>,
+    pub caps: Caps,
     _ends: Ends,
 }
 // This side of the connections to QEMU. Closed as they go out of use, whatever QEMU does with its
@@ -1568,13 +1570,25 @@ fn attach_qmp(
     Ok((ours, Hands::new(monitor, to_screen, bound)))
 }
 
+// QEMU's keyboard, whose lamps it keeps up to date. A QEMU without one is as good for everything else.
+async fn keyboard(conn: &zbus::Connection) -> zbus::Result<zbus::Proxy<'static>> {
+    zbus::proxy::Builder::new(conn)
+        .destination("org.qemu")
+        .path(CONSOLE)
+        .interface("org.qemu.Display1.Keyboard")
+        .cache_properties(zbus::proxy::CacheProperties::Yes)
+        .build()
+        .await
+}
+
 // QEMU calls back on a connection of its own, which it is given `theirs` of.
+type Served = (zbus::Connection, zbus::Connection, Option<zbus::Proxy<'static>>);
 async fn serve(
     sock: UnixStream,
     (ours, theirs): (UnixStream, UnixStream),
     state: Arc<State>,
     surfaces: Option<SurfaceListener>,
-) -> zbus::Result<(zbus::Connection, zbus::Connection)> {
+) -> zbus::Result<Served> {
     let conn = zbus::connection::Builder::unix_stream(sock)
         .p2p()
         .build()
@@ -1596,7 +1610,12 @@ async fn serve(
     if let Some(surfaces) = surfaces {
         listener = listener.serve_at(LISTENER, surfaces);
     }
-    Ok((conn, listener.build().await?))
+    let listener = listener.build().await?;
+    let keyboard = keyboard(&conn).await;
+    if let Err(why) = &keyboard {
+        eprintln!("input: QEMU does not say whether Caps Lock is on ({why})");
+    }
+    Ok((conn, listener, keyboard.ok()))
 }
 
 // Gives surfaces back to QEMU for as long as it is there to take them.
@@ -1782,15 +1801,15 @@ fn connect_by(qemu: Qemu, deadline: Instant) -> Result<Display, Box<dyn std::err
         surfaces,
         back,
     });
-    let (tx, rx) = mpsc::channel::<Result<(zbus::Connection, zbus::Connection), String>>();
+    let (tx, rx) = mpsc::channel::<Result<Served, String>>();
     std::thread::Builder::new()
         .name("display".into())
         .spawn(move || {
             zbus::block_on(async move {
                 match serve(sock, listener, state, surfaces).await {
                     // It is served until either side closes it.
-                    Ok((conn, lconn)) => {
-                        tx.send(Ok((conn, lconn.clone()))).ok();
+                    Ok((conn, lconn, keyboard)) => {
+                        tx.send(Ok((conn, lconn.clone(), keyboard))).ok();
                         lconn.closed().await;
                         // This one cannot be given back any more, which ends the thread that
                         // would. It has the connection, and that has the last frame.
@@ -1802,7 +1821,7 @@ fn connect_by(qemu: Qemu, deadline: Instant) -> Result<Display, Box<dyn std::err
                 }
             })
         })?;
-    let (conn, lconn) = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+    let (conn, lconn, keyboard) = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(r) => r?,
         Err(_) => return Err("QEMU did not answer on its display connection".into()),
     };
@@ -1826,6 +1845,7 @@ fn connect_by(qemu: Qemu, deadline: Instant) -> Result<Display, Box<dyn std::err
         input: itx,
         synced,
         last_words,
+        caps: Caps::new(keyboard),
         _ends: ends,
     })
 }
@@ -1843,6 +1863,7 @@ impl Display {
             input,
             synced,
             last_words: mpsc::channel().1,
+            caps: Caps::default(),
             _ends: Ends(Vec::new()),
         };
         (display, sent)
@@ -2203,6 +2224,7 @@ mod tests {
             input,
             synced,
             last_words: mpsc::channel().1,
+            caps: Caps::default(),
             _ends: Ends(Vec::new()),
         };
         let sent = Arc::new(Mutex::new(Vec::new()));
@@ -3705,6 +3727,48 @@ mod tests {
             side = side.serve_at(CONSOLE, console);
         }
         zbus::block_on(side.build()).unwrap()
+    }
+
+    struct Keyboard(u32);
+    #[zbus::interface(name = "org.qemu.Display1.Keyboard")]
+    impl Keyboard {
+        #[zbus(property)]
+        fn modifiers(&self) -> u32 {
+            self.0
+        }
+    }
+
+    #[test]
+    fn the_guests_caps_lock_is_what_qemu_says_it_is() {
+        for lit in [false, true] {
+            let (qemu, its_monitor, its_display) = ours();
+            let asked = obliging(its_monitor);
+            let calls = Calls::default();
+            let console = Console(calls.clone());
+            let qemus = std::thread::spawn(move || {
+                let side = zbus::connection::Builder::unix_stream(its_display)
+                    .server(zbus::Guid::generate())
+                    .p2p()
+                    .serve_at(CONSOLE, console)
+                    .serve_at(CONSOLE, Keyboard(if lit { 7 } else { 3 }));
+                zbus::block_on(side.build()).unwrap()
+            });
+            let display = connect(qemu).unwrap();
+            let qemus = qemus.join().unwrap();
+            // What it was before there was a window, with the other two lamps on.
+            assert_eq!(display.caps.lamp(), Some(lit));
+            assert_eq!((display.caps.differs(lit), display.caps.differs(!lit)), (false, true));
+            for lamps in [4, 0, 6, 1] {
+                zbus::block_on(async {
+                    let keyboard = qemus.object_server().interface::<_, Keyboard>(CONSOLE).await.unwrap();
+                    keyboard.get_mut().await.0 = lamps;
+                    keyboard.get().await.modifiers_changed(keyboard.signal_emitter()).await.unwrap();
+                });
+                until("the lamp is seen", || display.caps.lamp() == Some(lamps & 4 != 0));
+            }
+            drop(display);
+            drop(asked);
+        }
     }
 
     fn until(what: &str, mut done: impl FnMut() -> bool) {
