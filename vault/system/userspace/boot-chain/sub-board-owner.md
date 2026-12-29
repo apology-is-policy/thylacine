@@ -72,7 +72,7 @@ comparison count, for the owner is asked once more there. Any other end is said 
 The whole run has one clock, which is looked at behind each call that may block and before anything is accepted. An answer that comes late is none, and a clock
 that shows 0, an earlier time or the same time twice voids the run, whatever it shows afterwards. The start has 60 s, the session with all reads 600 s, the end 60 s.
 `tools/board-read-card.py` makes the card's image and the line for `/board-read.card` in the RAM image (a salt and the two sizes). It has the pattern and the list of
-places for itself, writes those sectors alone, and never opens a device. It makes both files or none.
+places for itself, writes those sectors alone, and never opens a device. It makes both files or none, and opens neither by name a second time.
 
 ## Data structures
 
@@ -122,7 +122,8 @@ firmware that changes the clock between two questions is found late.
 ## Provenance
 
 `tools/test-board-owner.py --mutants`: 10 tests over the real channel and the real record, 41 planted faults.
-`tools/test-board-first.py --mutants`: 7 tests of the first program, 17 planted faults. It was not started on a machine yet.
+`tools/test-board-first.py --mutants`: 7 tests of the first program, 17 planted faults. The image that only asks was started once on
+the emulated Pi 4 (2026-12-29, 3e7e6812f): 60 answers in 59 s, refused as not fitting, the Warden ended with 0, and the last line came. Never on a board.
 `tools/test-board-read.py --mutants`: 17 tests of the reader, one over a card of 4 GiB that the maker made, 45 planted faults. Not started on a machine yet.
 `tools/test-mailbox.py --mutants`: the channel, 35 faults. QEMU's firmware does not know the measured rate and the selector, so in a guest
 the owner has to refuse.

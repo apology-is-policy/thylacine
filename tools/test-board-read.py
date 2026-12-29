@@ -9,6 +9,7 @@ Needs rustc. With all faults under a minute.
 from __future__ import annotations
 
 import concurrent.futures
+import importlib.util
 import os
 import pathlib
 import re
@@ -127,6 +128,35 @@ def made(cards: pathlib.Path) -> None:
         f.write(bytes([last ^ 1]))
 
 
+def replaced(there: pathlib.Path) -> None:
+    """Somebody puts files of their own in the places of both while the card is made: they are left alone, whether it goes well or not."""
+    there.mkdir()
+    spec = importlib.util.spec_from_file_location("maker", MAKER)
+    maker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(maker)
+    names, right = [there / "card", there / "line"], maker.sectors
+    for fails in (False, True):
+        def meanwhile(*of):
+            if of[1] == 3:
+                for path in names:
+                    path.unlink()
+                    path.write_text("another's")
+                if fails:
+                    raise OSError("no room")
+            return right(*of)
+
+        maker.sectors = meanwhile
+        try:
+            maker.make(*names, 1, 128, None, 1, 8)
+            failed = False
+        except OSError:
+            failed = True
+        if failed != fails or [path.read_text() for path in names] != ["another's"] * 2:
+            sys.exit("FAIL: the maker writes to a file that is not its own, or removes one")
+        for path in names:
+            path.unlink()
+
+
 def main() -> int:
     logs, mutants = hostc.arguments(__doc__, "rustc")
     text = (SOURCE / "lib.rs").read_text()
@@ -135,6 +165,7 @@ def main() -> int:
         return 1
     cards = logs / "cards"
     made(cards)
+    replaced(logs / "replaced")
     passed, red = tests(SOURCE, logs / "board-read", cards)
     if passed != TESTS:
         print(f"FAIL board-read: {red or f'{passed} tests ran, and {TESTS} are here'}")
