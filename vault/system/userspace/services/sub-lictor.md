@@ -21,6 +21,8 @@ code:
   - usr/lictor/src/backend/mod.rs
   - usr/lictor/src/backend/screen.rs
   - usr/lictor/src/backend/seat.rs
+  - tools/test-lictor-card.py
+  - tools/host-tests/lictor-card.rs
   - usr/lictor/src/backend/server.rs
   - usr/lictor/src/endpoint.rs
   - usr/lictor/src/fence.rs
@@ -1169,6 +1171,11 @@ was already visible, only phase 2 may repaint it from the acknowledged
 private model and mask count. This sends no VISIBLE acknowledgement.
 A new semantic frame follows its original path and includes the strip.
 The GPU stall guard preserves the debt until a successful paint.
+A refusal without a stall fails the current generation. The host
+test in `tools/test-lictor-card.py` runs the exclusive arm and screen
+paint with scripted transfer and flush results, raster markers and a
+record of episode calls. It checks deferral, retry, failure and a
+superseding prompt. It does not measure real device progress.
 Neither the broker's clients nor text from the pipe can supply pixels.
 With test-mode alone, a single boot word and no actual card reader can
 arm a local empty pipe for the display guest. Close its writer once
@@ -1176,8 +1183,11 @@ after 1 to 300 seconds from READY. The ordinary poll, confirmation and
 retirement logic applies. Suppress the test diagnostic as usual in
 phase 2 to avoid blocking on the console. Both builds linked on ARM64.
 Only the test binary contained the marker and the boot word. The 216
-host library tests include the reader and trusted strip. The real
-episode and interrupted-read recovery still need guest evidence.
+host library tests include the reader and trusted strip. The guest
+on c1c3b6564 showed an injected loss on an open prompt at 200 per
+cent. The four exclusive repaint tests caught eight planted faults
+on the host. A real storage loss with a blocked console and a stalled
+upload, and interrupted-read recovery, still need guest evidence.
 
 ### News (operator votes 147 and 50)
 

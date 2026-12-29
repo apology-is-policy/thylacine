@@ -6,8 +6,8 @@ The [server's stdin watch](BOARD-CARD-WARDEN.md#warden-death-and-the-card-server
 is in main. The private branch joins joey, Warden, cardfs and a console
 helper. Lictor has the private reader, the trusted strip and the news,
 and the compositor hears of it and has a strip of its own. Both strips
-were read off a guest's screen with a made-up loss. The two real writers
-on the emulated Pi 4, and any physical use, remain separate.
+were read off a guest's screen with a made-up loss. Storage tests on
+the emulated Pi 4 and any physical use remain separate.
 The operator approved its words and its place on 29 December 2026
 (votes 48 and 49, dec-2026-12-29-what-people-see-when-the-card-is-gone).
 The private spawn convention below reserves no new kernel interface.
@@ -46,12 +46,14 @@ Only that executable with its emulator tree may accept explicit `none`
 for a writable card. The ordinary Warden cannot use this exception.
 No word never implies `none` when serving the card.
 
-Keep both ends in Warden from admission through publication. When the
-server ends or tracking fails, drop the notice writer and the server's
-stdin writer before any log. Keep the read end for Lictor restarts,
-even after loss. Never attach either to the compositor, keeper or other
-services. Poll for input. A hang-up **with** data is a fault. Do not
-drain the data, since a second observer might then see clean EOF.
+Keep both ends in Warden through the readiness write. Immediately
+after that call, on success or error, close descriptor 4 before closing
+stdout or logging. Earlier startup failures also withdraw it on rollback.
+Keep descriptor 3 for Lictor restarts, even after loss. Never attach
+either end to the compositor, keeper or other services.
+
+Poll for input. A hang-up **with** data is a fault. Do not drain
+the data, since a second observer might then see clean EOF.
 Confirm a clean hang-up by reading at least one byte of capacity and
 receiving zero. Neither polling nor confirmation may take the last
 byte of a malformed notice. No PIPE data is valid.
@@ -61,7 +63,7 @@ byte of a malformed notice. No PIPE data is valid.
 | Pipe | Who holds the writer during service | What its end means |
 |---|---|---|
 | Server stdin | Warden alone | Stop the whole cardfs process now |
-| Notice | Warden and cardfs, one reference each | Both writers are closed and cardfs can issue no further commands |
+| Notice | Cardfs alone | The last server thread can issue no further commands |
 
 Neither pipe carries data. A process holding either writer must never
 pass it to another service, make a spare copy or execute another image
@@ -93,19 +95,22 @@ Joey gives the console helper only the write side of the console.
 
 **Server first.** On loss of the owner's word, stop cardfs immediately.
 Never block that action on a console, graphics, the owner's final report
-or the notice. On a confirmed cardfs exit, release Warden's notice
-writer before logging or waiting again. This includes an unexpected
-exit zero. A permanent controller failure must also end the server.
-If tracking fails, release both Warden writers without ever signalling
-an uncertain PID. Cardfs still holds the notice until its own exit.
+or the notice. In service, the last cardfs thread closes the notice
+even if Warden is already blocked reporting some other child's exit.
+This includes an unexpected exit zero. A permanent controller failure
+must also end the server. On a confirmed exit or loss of tracking,
+Warden drops the stdin writer before logging. Never signal an uncertain
+PID. A live cardfs still holds the notice until its own exit.
 Closing the pool file at shutdown while the server is alive does not
 announce loss. Power off with the server running needs no special token.
 
 **Warden first.** Warden's death alone leaves persistent drivers alive.
-It closes its two writers in either order. The stdin watch ends the
-server. A notice cannot arise from Warden's death alone while cardfs
-retains its copy. Conversely a cardfs exit before Warden's final close
-cannot discard the event. No adoption or PID lookup is needed.
+Warden's exit closes the stdin writer. The stdin watch ends the
+server, which closes the notice. During startup Warden may still own
+both writers and close them in either order. A notice cannot arise
+from Warden's death alone while cardfs retains its copy. A cardfs
+exit before publication cannot discard the event. No adoption or PID
+lookup is needed.
 
 This argument depends on trusted code holding the reserved descriptor
 through process termination. The last thread closes handles in
@@ -134,6 +139,9 @@ close, exec, process creation and descriptor reuse together.
   tapestryd paint a persistent line on the next normal frame and keep
   it across resize and repaint. That presentation has ordinary session
   trust. Its acknowledgements and lifetime cannot gate revocation.
+  If the compositor has already given up, the neutral field stays
+  blank until another session paints or secure attention brings up
+  the trusted screen. The loss remains latched.
 * **Trusted seat.** Lictor alone paints a reserved label from its local
   latch, including an already visible prompt. Do not copy compositor
   pixels or accept wording from the client. Never obscure the trusted
@@ -141,7 +149,11 @@ close, exec, process creation and descriptor reuse together.
   quiescence, visibility checks, input ownership and restoration. During
   transitions defer drawing to the next permitted frame. A change during
   secure attention remains pending for the normal session on restoration.
-  No new input event or permission follows from a repaint.
+  No new input event or permission follows from a repaint. A pending
+  GPU stall defers the work. A stall during transfer or flush leaves
+  the repaint due. A refusal without a stall fails the episode. Only
+  a successful paint clears the debt. A newer prompt takes priority
+  and follows the ordinary visibility protocol with the strip included.
 
 **The place (vote 49).** One strip at the top of both screens until the
 restart, the same words and colours. On the trusted screen it takes the
@@ -154,10 +166,11 @@ already, and a Legacy pane can begin at y = 0.
 
 One sticky fact may need many repaints. It has no reset before reboot.
 Only claim visibility when the relevant screen works. A dead display
-or failed helper cannot delay storage shutdown. A Warden wedged with
-its writer still open, an unscheduled watcher and unbounded final-close
-work remain progress risks. Measure them separately. This proposal
-does not implement a heartbeat.
+or failed helper cannot delay storage shutdown. A Warden wedged before
+publication can still hold up the notice. In service, a stalled Warden
+can delay a stop requested through stdin, but cannot delay notice of a
+server that has exited. An unscheduled watcher and unbounded final-close
+work remain progress risks. This proposal does not implement a heartbeat.
 
 Keep the notice separate from the shutdown
 keeper's log exception.
@@ -240,8 +253,8 @@ establishes that a frame changed.
 Only the ordinary reader's poll and confirmed EOF can trigger loss.
 An absent, malformed or repeated value leaves this off. A real
 reader always wins. No runtime message or session command enables it.
-This checks presentation separately from the lifetimes of the two
-real writers, which need a storage guest.
+This checks presentation separately from the handoff of the notice
+writer and the independent stop pipe, which need a storage guest.
 
 `THYLACINE_TEST_CARD_LOSS_AFTER=N` in `tools/run-vm.sh` puts the word
 there for two scenarios on an Instrument session image. Both compare
@@ -294,8 +307,8 @@ pre-publication rollback, close before diagnostic, descriptor reuse,
 seat phase and visibility acknowledgement. Two omissions outside
 the harness mattered. Leda fixed the helper's post-pivot absolute
 path in 057f59da8. The news client must exclude the positive bit
-from both startup and error wakes. The independent audit, guest
-checks below and physical checks remain open.
+from both startup and error wakes. At that checkpoint the independent
+audit, guest checks and physical checks were still open.
 
 The follow-up with Leda's 9419dbc1c builds both graphical programs
 together. The Lictor host library passed 216 tests with test-mode,
@@ -310,6 +323,40 @@ The compositor has called `disks_are_gone` since 4474a6e10. The
 warnings that are left concern the existing
 outline-atomics setting, counters and build-dependent unused code.
 
+### Warden and Lictor after audit 60
+
+Leda reported six P3 findings on e2836e5d9 and none higher. This
+follow-up covers F4 and F5c. With an exclusive episode open, the
+8192-byte held log in `kernel/cons.c` can fill. A Warden already
+waiting there may never reap cardfs during that prompt. Its copy
+of the notice writer used to keep the warning back as well.
+
+Self-review traced the readiness call, rollback, stdout close, first
+diagnostic, lost waits and restarts. Only the notice writer moves.
+The stop writer remains with the tracked child and a restart still
+gets just the reader. The stronger host check failed on e2836e5d9
+at the stdout close with 4 still open. On the fix, all 57 tests in
+`tools/test-warden-card.py --mutants` passed and all 98 faults failed
+their named test, including early withdrawal and retention.
+
+`tools/test-lictor-card.py --mutants` passed four tests and caught all
+eight planted faults. The first test build exposed a private wrapper
+in the harness. Only that wrapper needed wider visibility. The test
+runs the exclusive arm of `Seat::step`, its failure transition and
+`Screen::paint` with scripted device results. It checks pending and
+mid-upload stalls, a single successful retry, refusal at transfer or
+flush, the original private mask and a superseding frame. Only the
+superseding frame sends VISIBLE. Refusal sends FAIL for the current
+generation. The test uses markers in place of real pixels.
+
+On the Mac, all 216 Lictor library tests passed. An initial ARM64
+check incorrectly selected the host-only preview, which needs std.
+Checked separately, the host preview and bare-metal release checks
+for Warden, its six examples and both Lictor configurations passed.
+The prior screen scenarios used injected loss. No guest or physical
+card was run for this change. The blocked-console case below still
+needs an end-to-end run.
+
 ## Checks before activation
 
 1. Trace the actual descriptor table at each spawn, including later
@@ -318,7 +365,9 @@ outline-atomics setting, counters and build-dependent unused code.
    and an early cardfs close to show that the ordering checks fail.
 2. While writing, change the answer, silence the owner, stall it, kill
    Warden, kill cardfs and withdraw the card, in separate runs. Stop in
-   both orders and together. Hold one writer past the other's death.
+   both orders and together. During startup hold each notice writer
+   past the other process's death. In service block Warden on another
+   child's log with the console held, then end cardfs during a prompt.
    Verify no early notice, no further slot issue after stop, real child
    termination, exactly one transition and no dependence on reporting.
    Include failed waits, PID reuse and shutdown with the server alive.
