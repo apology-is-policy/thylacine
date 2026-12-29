@@ -15,7 +15,7 @@
 #           that began without all its memory may end; the others and the session stand.
 #   back:   with the limit gone there is a ballast again within seconds, if there is none yet (a workspace that is
 #           hidden gives its pixels back), a terminal opens, and a command in it runs.
-#   again:  a program prints in that terminal, the limit comes down a second time, and it is all the same.
+#   again:  the limit comes down a second time, a program begins to print in that terminal, and it is all the same.
 #
 # Needs an image with the Instrument profile, whose login starts the shell:
 # THYLACINE_HALCYON_PROFILE=instrument tools/build.sh kernel --config ci.
@@ -181,7 +181,9 @@ typed "capacity-probe session\n"
 says "a command after the shortage" 20 "capacity-probe: session account=*"
 lc_pass "with the limit gone there is a ballast again, and a new terminal works"
 
-typed "capacity-probe talk 600\n"
+# It is silent until the limit is there. A history that has reached its tile's share asks for no more memory,
+# and a fast machine prints that much in the ten seconds after which the user is told again.
+typed "capacity-probe talk 600 14\n"
 after 11000
 used "the second time"
 says "the second time" 10 "halcyond: status notice \"Memory is short;*"
