@@ -61,6 +61,9 @@
 #include "../../mm/slub.h"          // test_caught: the sigtab proc_free frees
 #include "../../arch/arm64/uaccess.h"   // a caller's memory, by its own rights
 #include "../../arch/arm64/mmu.h"       // the kernel's user-half root
+#include "../../arch/arm64/halls.h"        // the name of a rescued sleep's condition
+#include "../../arch/arm64/halls_symtab.h"
+#include "../../arch/arm64/kaslr.h"
 
 // ---------------------------------------------------------------------------
 // Terminal park + reap for in-kernel test kthreads (#108/#109).
@@ -1361,6 +1364,7 @@ struct test_case g_tests[] = {
     { "rendez.caught_wake_tty_cont",   test_rendez_caught_wake_tty_cont,   false, NULL },
     { "rendez.caught_wake_orphan_hup_cont",
                                        test_rendez_caught_wake_orphan_hup_cont, false, NULL },
+    { "rendez.each_post_wakes",        test_rendez_each_post_wakes,        false, NULL },
     { "rendez.caught_note_one_unwind", test_rendez_caught_note_one_unwind, false, NULL },
     { "rendez.caught_note_tail_discards_and_releases", test_rendez_caught_note_tail_discards_and_releases, false, NULL },
     { "rendez.restart_undone_on_refused_frame", test_rendez_restart_undone_on_refused_frame, false, NULL },
@@ -1440,6 +1444,7 @@ struct test_case g_tests[] = {
                                                                            false, NULL },
     { "proc.rfork_basic_smoke",        test_proc_rfork_basic_smoke,        false, NULL },
     { "proc.rfork_exits_status",       test_proc_rfork_exits_status,       false, NULL },
+    { "proc.exec_turn_is_handed_on", test_proc_exec_turn_is_handed_on, false, NULL },
     { "proc.rfork_stress_1000",        test_proc_rfork_stress_1000,        false, NULL },
     { "proc.cascading_rfork_wait_smoke",
                                        test_proc_cascading_rfork_wait_smoke,
@@ -2491,6 +2496,7 @@ struct test_case g_tests[] = {
     { "loom.link_binds_the_next_sqe",      test_loom_link_binds_the_next_sqe, false, NULL },
     { "loom.chain_costs_its_length",       test_loom_chain_costs_its_length, false, NULL },
     { "loom.chain_moves_under_a_look",     test_loom_chain_moves_under_a_look, false, NULL },
+    { "loom.a_held_sqe_tells_the_sleepers", test_loom_a_held_sqe_tells_the_sleepers, false, NULL },
     { "loom.drain_waits_for_admitting",   test_loom_drain_waits_for_admitting,  false, NULL },
     { "loom.cq_waiter_wake",             test_loom_cq_waiter_wake,             false, NULL },
     { "loom.poll",                       test_loom_poll,                       false, NULL },
@@ -2626,6 +2632,7 @@ struct test_case g_tests[] = {
     { "notes.direct_fallback_records_its_sender", test_notes_direct_fallback_records_its_sender, false, NULL },
     { "notes.direct_move_survives_a_full_ring", test_notes_direct_move_survives_a_full_ring, false, NULL },
     { "notes.direct_unconsume_after_the_mark_goes_to_the_queue", test_notes_direct_unconsume_after_the_mark_goes_to_the_queue, false, NULL },
+    { "notes.direct_words_moved_wake_the_queue", test_notes_direct_words_moved_wake_the_queue, false, NULL },
     { "notes.usr_notes_die_apart", test_notes_usr_notes_die_apart, false, NULL },
     { "notes.family_past_the_first_byte", test_notes_family_past_the_first_byte, false, NULL },
     { "notes.every_direct_family_fits_past_a_full_ring", test_notes_every_direct_family_fits_past_a_full_ring, false, NULL },
@@ -2659,6 +2666,8 @@ struct test_case g_tests[] = {
     { "notewait.suspend_in_a_handler", test_notewait_suspend_in_a_handler, false, NULL },
     { "notewait.suspend_handler_installed_late", test_notewait_suspend_handler_installed_late, false, NULL },
     { "notewait.take_sleeps_until_posted", test_notewait_take_sleeps_until_posted, false, NULL },
+    { "notewait.untake_wakes_another_taker", test_notewait_untake_wakes_another_taker, false, NULL },
+    { "notewait.a_coalesced_note_ends_a_wait", test_notewait_a_coalesced_note_ends_a_wait, false, NULL },
     { "notewait.take_wakes_for_its_word", test_notewait_take_wakes_for_its_word, false, NULL },
     { "notewait.take_times_out", test_notewait_take_times_out, false, NULL },
     { "notewait.take_unwinds_for_another_note", test_notewait_take_unwinds_for_another_note, false, NULL },
@@ -2865,9 +2874,15 @@ struct test_case g_tests[] = {
     { "cons.tx_role_serializes_writers", test_cons_tx_role_serializes_writers, false, NULL },
     { "cons.kernel_writer_bracket",    test_cons_kernel_writer_bracket,    false, NULL },
     { "cons.tx_room_wait_and_deadline", test_cons_tx_room_wait_and_deadline, false, NULL },
+    { "cons.tx_flush_wakes_the_writer", test_cons_tx_flush_wakes_the_writer, false, NULL },
     { "cons.caught_note_ends_read",        test_cons_caught_note_ends_read,        false, NULL },
     { "cons.caught_note_ends_frozen_read", test_cons_caught_note_ends_frozen_read, false, NULL },
     { "cons.caught_note_ends_slot_wait",   test_cons_caught_note_ends_slot_wait,   false, NULL },
+    { "cons.what_is_said_goes_out", test_cons_what_is_said_goes_out, false, NULL },
+    { "cons.line_gives_a_writer_its_room", test_cons_line_gives_a_writer_its_room, false, NULL },
+    { "cons.manager_is_woken", test_cons_manager_is_woken, false, NULL },
+    { "cons.drain_reader_is_woken", test_cons_drain_reader_is_woken, false, NULL },
+    { "cons.slot_goes_to_the_next_reader", test_cons_slot_goes_to_the_next_reader, false, NULL },
     { "cons.caught_note_ends_write_waits", test_cons_caught_note_ends_write_waits, false, NULL },
     { "cons.caught_note_ends_room_wait",   test_cons_caught_note_ends_room_wait,   false, NULL },
     { "cons.short_write_mirrors_what_went_out", test_cons_short_write_mirrors_what_went_out, false, NULL },
@@ -3412,6 +3427,9 @@ struct test_case g_tests[] = {
                                                                            false, NULL },
     { "srvconn.recv_deadline_timeout",
                                        test_srvconn_recv_deadline_timeout, false, NULL },
+    { "srvconn.each_move_tells_the_pollers", test_srvconn_each_move_tells_the_pollers, false, NULL },
+    { "srvconn.what_ends_a_clients_write", test_srvconn_what_ends_a_clients_write, false, NULL },
+    { "srvconn.a_try_wakes_a_blocked_reader", test_srvconn_a_try_wakes_a_blocked_reader, false, NULL },
     { "srvconn.teardown_eofs",         test_srvconn_teardown_eofs,         false, NULL },
     { "srvconn.teardown_wakes_blocked",
                                        test_srvconn_teardown_wakes_blocked,
@@ -3565,6 +3583,7 @@ struct test_case g_tests[] = {
                                        test_irqfwd_collapses_concurrent_fires, false, NULL },
     { "irqfwd.second_waiter_refused",  test_irqfwd_second_waiter_refused,  false, NULL },
     { "irqfwd.detached_dispatch", test_irqfwd_detached_dispatch, false, NULL },
+    { "irqfwd.a_fire_wakes_the_sleeper", test_irqfwd_a_fire_wakes_the_sleeper, false, NULL },
     { "irqfwd.level_mask_ack",         test_irqfwd_level_mask_ack,         false, NULL },
     { "irqfwd.level_line_opens_over_nothing",
                                        test_irqfwd_level_line_opens_over_nothing, false, NULL },
@@ -3595,6 +3614,7 @@ struct test_case g_tests[] = {
     { "pci.intx_recovery", test_pci_intx_recovery, false, NULL },
     { "pci.intx_close_dispatch", test_pci_intx_close_dispatch, false, NULL },
     { "pci.irq_poll", test_pci_irq_poll, false, NULL },
+    { "pci.irq_wakes_the_sleeper", test_pci_irq_wakes_the_sleeper, false, NULL },
     { "pci.shared_irq_tickets",        test_pci_irq_shared_tickets,        false, NULL },
     { "pci.msix_windows",             test_pci_msix_windows,             false, NULL },
     { "pci.walk_caps_shm",             test_pci_walk_caps_shm,             false, NULL },
@@ -4229,6 +4249,8 @@ struct test_case g_tests[] = {
                                        test_9p_client_loom_enter_partial_set_rescans, false, NULL },
     { "9p_client.loom_sqpoll_parks_on_a_held_role",
                                        test_9p_client_loom_sqpoll_parks_on_a_held_role, false, NULL },
+    { "9p_client.loom_each_step_tells_the_sleepers", test_9p_client_loom_each_step_tells_the_sleepers, false, NULL },
+    { "9p_client.death_tells_the_role_waiters", test_9p_client_death_tells_the_role_waiters, false, NULL },
     { "9p_client.loom_enter_sees_a_sibling_submit",
                                        test_9p_client_loom_enter_sees_a_sibling_submit, false, NULL },
     { "9p_client.pump_ready_never_waits_inside_a_frame",
@@ -4361,6 +4383,8 @@ struct test_case g_tests[] = {
     { "dev9p.poll_cancel_at_close",    test_dev9p_poll_cancel_at_close,    false, NULL },
     { "dev9p.poll_gc_flushes_with_the_unlink", test_dev9p_poll_gc_flushes_with_the_unlink, false, NULL },
     { "dev9p.poll_reads_every_client", test_dev9p_poll_reads_every_client, false, NULL },
+    { "dev9p.poll_an_answer_ends_the_settle", test_dev9p_poll_an_answer_ends_the_settle, false, NULL },
+    { "dev9p.poll_kthread_hears_of_others", test_dev9p_poll_kthread_hears_of_others, false, NULL },
     { "dev9p.rename",                  test_dev9p_rename,                  false, NULL },
     { "dev9p.rename_two_sessions",     test_dev9p_rename_two_sessions,     false, NULL },
     { "dev9p.rename_in_dirs_two_devs", test_dev9p_rename_in_dirs_two_devs, false, NULL },
@@ -4864,6 +4888,7 @@ struct test_case g_tests[] = {
     { "pipe.transport_reads_now_without_sleeping",          test_pipe_transport_reads_now_without_sleeping,          false, NULL },
     { "pipe.pump_treats_a_closed_transport_as_dead",        test_pipe_pump_treats_a_closed_transport_as_dead,        false, NULL },
     { "pipe.cnbframe_atomic_nonblocking",                   test_pipe_cnbframe_atomic_nonblocking,                   false, NULL },
+    { "pipe.a_frame_tells_the_reader", test_pipe_a_frame_tells_the_reader, false, NULL },
     { "pipe.hangup_write_ends_the_stream",                  test_pipe_hangup_write_ends_the_stream,                  false, NULL },
     { "pipe.cnbframe_refusal_posts_no_note",                test_pipe_cnbframe_refusal_posts_no_note,                false, NULL },
     { "pipe.attach_9p_admits_pipes_only",                   test_pipe_attach_9p_admits_pipes_only,                   false, NULL },
@@ -6647,6 +6672,21 @@ static void say_a_long_test(u64 begun_ns) {
         test_fail("it took as long as the timeout of a call that something else has to end (see TOOK)");
 }
 
+// A timed sleep whose deadline found its condition met: a wake was lost, or its waker came just then.
+// The second is no fault, so this is said and not judged; a test of a wake sets the deadline far.
+static void say_a_rescue(void) {
+    int (*cond)(void *arg);
+    const u32 n = sched_rescued_take_for_test(&cond);
+    if (!n) return;
+    u64 at = 0;
+    const char *name = halls_symbolize(halls_link_addr((u64)(uintptr_t)cond, kaslr_get_offset()), &at);
+    uart_puts("RESCUED(");
+    uart_putdec(n);
+    uart_puts(" ");
+    uart_puts(name ? name : "?");
+    uart_puts(") ");
+}
+
 void test_run_all(void) {
     // Legacy console transition tests require the serial recovery posture.
     // Select it explicitly for the fixture; the real boot policy is restored
@@ -6689,6 +6729,7 @@ void test_run_all(void) {
         current_test->fn();
         say_a_stop();
         say_a_long_test(begun);
+        say_a_rescue();
 
         // A lock first, since what follows may sleep, which ends the boot under one. An assertion
         // between a lock and its unlock leaves it held, and every demand fault is refused from there on.

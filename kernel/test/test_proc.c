@@ -2882,3 +2882,38 @@ void test_proc_kill_forces_final_close(void) {
     TEST_ASSERT(d_closing, "a first kill that finds the final close under way forces it");
     TEST_ASSERT(!e_hangup, "a hangup that finds it does not");
 }
+
+// The threads of a Proc build an image one at a time: who waits for the turn has it when it is
+// given back, and nothing else would tell it.
+static volatile u32  g_turn_step;
+static volatile bool g_turn_exited;
+
+static void turn_entry(void) {
+    g_turn_step = 1u;
+    if (proc_exec_turn_take(kproc()) == 0) {
+        g_turn_step = 2u;
+        proc_exec_turn_give(kproc());
+    }
+    test_kthread_park_terminal(&g_turn_exited);
+}
+
+void test_proc_exec_turn_is_handed_on(void) {
+    TEST_EXPECT_EQ(proc_exec_turn_take(kproc()), 0, "the turn is free");
+    g_turn_step   = 0u;
+    g_turn_exited = false;
+    struct Thread *t = test_kthread_create(turn_entry);
+    if (!t) proc_exec_turn_give(kproc());
+    TEST_ASSERT(t != NULL, "a second thread");
+    ready(t);
+    TEST_YIELD_UNTIL_SOFT(g_turn_step == 1u && !poll_waiter_list_empty(&kproc()->exec_waiters) &&
+                          __atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING);
+    const bool waits = g_turn_step == 1u && !poll_waiter_list_empty(&kproc()->exec_waiters) &&
+                       __atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING;
+    proc_exec_turn_give(kproc());
+    TEST_YIELD_UNTIL_SOFT(g_turn_exited);
+    const bool had = g_turn_exited && g_turn_step == 2u;
+    if (!g_turn_exited) poll_waiter_list_wake(&kproc()->exec_waiters);
+    if (!test_kthread_join_free(t, &g_turn_exited)) return;
+    TEST_ASSERT(waits, "it sleeps while the turn is taken");
+    TEST_ASSERT(had, "given back, the turn is its own");
+}
