@@ -105,6 +105,9 @@ impl<W: World, F: FnOnce()> World for Held<W, F> {
         self.back = true;
         self.warden.take_back()
     }
+    fn slowest(&mut self, ms: u64) {
+        self.warden.slowest(ms)
+    }
     fn say(&mut self, what: core::fmt::Arguments) {
         if let Some(wait) = self.wait.take_if(|_| self.back) {
             wait();
@@ -221,6 +224,7 @@ mod tests {
         now: u64,
         asks: u32,
         wrote: Vec<String>,
+        slowest: Vec<u64>,
     }
 
     impl World for Warden {
@@ -249,6 +253,9 @@ mod tests {
         }
         fn take_back(&mut self) {
             self.wrote.push("back".into());
+        }
+        fn slowest(&mut self, ms: u64) {
+            self.slowest.push(ms);
         }
         fn say(&mut self, _: core::fmt::Arguments) {}
     }
@@ -291,7 +298,7 @@ mod tests {
     fn a_firmware_that_takes_its_time() {
         let mut w = Warden { asks: 50, ..Warden::default() };
         assert!(own(Task::Record, &mut channel(Scenario(Some((3, Then::Late)))), &mut w));
-        assert_eq!((w.wrote.len(), w.wrote.last().unwrap().as_str()), (52, "SAME"));
+        assert_eq!((w.wrote.len(), w.wrote.last().unwrap().as_str(), &w.slowest[..]), (52, "SAME", &[2_500][..]));
         let mut c = channel(Scenario(Some((1, Then::Late))));
         for late in [false, true, true] {
             let mut text = QUERY;
@@ -327,6 +334,7 @@ mod tests {
             fn take_back(&mut self) {
                 self.1.borrow_mut().push("back");
             }
+            fn slowest(&mut self, _: u64) {}
             fn say(&mut self, _: core::fmt::Arguments) {
                 self.1.borrow_mut().push("said");
             }

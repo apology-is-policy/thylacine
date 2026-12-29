@@ -8,7 +8,7 @@ extern crate alloc;
 
 use core::fmt;
 
-use board_read::{once, Card, Heard, Seen, World, PARTS, SECOND};
+use board_read::{once, Card, Heard, Others, Seen, World, PARTS, SECOND};
 use libthyla_rs::fs::File;
 use libthyla_rs::io::Read as _;
 use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
@@ -70,9 +70,10 @@ impl World for Machine {
             _ => Seen::Lost,
         }
     }
-    fn others(&mut self) -> Option<usize> {
+    fn others(&mut self) -> Option<Others> {
         let all = procs::list().ok()?;
-        Some(all.iter().filter(|p| p.state != State::Zombie && matches!(&p.name[..], "cardfs" | "board-owner")).count())
+        let lives = |name: &str| all.iter().any(|p| p.state != State::Zombie && p.name == name);
+        Some(Others { server: lives("cardfs"), owner: lives("board-owner") })
     }
     fn hear(&mut self, into: &mut [u8]) -> Heard {
         let Some(output) = self.output.as_mut() else { return Heard::Broken };

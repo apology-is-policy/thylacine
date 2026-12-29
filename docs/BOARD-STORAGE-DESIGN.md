@@ -135,7 +135,7 @@ puts the same version text on both: joey is to compare an identity for each plac
 - **A card that looks past its last sector** says OUT_OF_RANGE at the end of a long transfer that ends there. The range was checked before, so at the end of such a write, and only there, it is no error.
   A single sector is not told to stop, so there it is one.
 - **A request is called off** (Tflush, because its thread was killed). What has gone to the card is finished first. The answer to the Tflush comes after that, so the tag is not used again before.
-- **The card is taken out, or stops answering.** From then on every request gets EIO, for good. A card that is put in later is not taken for the old one,
+- **The card is taken out, or stops answering.** The request under way gets EIO, and the server ends behind that answer, so every later one fails too, for good. A card that is put in later is not taken for the old one,
   even in the same slot: it has not been started, and does not answer. Where the controller sees its slot, the card counts as taken out from the moment it says so, even when the same
   moment brings the end of a transfer, and nothing is asked of whatever is there after that. The device tree says whether it sees it (`broken-cd`); a line that means nothing is not listened to. The driver knows both kinds; the
   server takes every slot for one that does not see, until the Warden has a word for the other. On the uConsole the slot hangs on a supply that cannot be switched, so there is no last resort by cutting its power either.
@@ -297,7 +297,8 @@ register is touched, and without one there is no start; `/dev/null` is none. The
 1. *Silence is made rare.* The owner gives the firmware three seconds for an answer in place of one. Linux had one second as well, and a patch of May 2025 raises it to three, because the firmware took longer over a
    question about the display. The Warden waits eight for its `SAME`, since a question may be under way when it asks. The owner leaves a second between an answer and its next question, so a firmware that is busy is not pressed, and the look that
    only asks ends by the clock, a minute after its first answer, for the Warden ends it after 75 s.
-2. *Silence is measured.* The owner of a written pool names on the console each answer that took longer than any before, from a tenth of a second on. The image that only asks says the longest of its sixty already.
+2. *Silence is measured.* Each answer that took longer than any before, from a tenth of a second on, is named on the console. A thread of the owner's that vouches for nothing says it: while the word stands, the one that gives it writes to no console, for an open
+   trusted panel would hold it there past the Warden's eight seconds. The image that only asks says the longest of its sixty already.
 3. *The sentence is seen.* What the Warden says of a lost card goes to the log, and with a session on the screen the log goes to the serial line alone (DISPLAY-MODES 3.5). So this one sentence gets a way
    of its own to the person: fixed words, sent once, after the server is stopped, and never waited for. No exception for the Warden's log as a whole, and none of the shutdown keeper's rights. The death of the
    Warden itself is a case of its own, since it cannot report that.
@@ -306,7 +307,7 @@ register is touched, and without one there is no start; `/dev/null` is none. The
    a place of its own, however much was told before, and whoever carries the shutdown through leaves it a twentieth of a second before the power goes. Nobody waits for it: one that is missing says nothing, as ever.
 
 **How it is seen.** In a guest, with the made-up owner over a card that may be written: `high-after`, `silent-after`, `stuck-after` and a Warden that is killed, each while a program writes. The server is gone within its
-bound (the image that only reads says so of the server and of the owner, by looking at the processes), the machine says so, and the next start has every line that was written more than ten seconds before, on a pool that mounts and checks clean. The sentence is looked for with a session on the screen, and with the
+bound (the image that only reads says so of the server and of the owner, by looking at the processes, and before it lets go of the server itself, for that would end it too), the machine says so, and the next start has every line that was written more than ten seconds before, on a pool that mounts and checks clean. The sentence is looked for with a session on the screen, and with the
 secure attention screen open. On the unit the same, with the card that may be lost.
 
 **What was refused**

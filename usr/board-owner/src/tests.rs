@@ -80,6 +80,8 @@ struct Warden {
     deaf: &'static str,
     /// Wakes for nothing before each wait's end.
     early: u32,
+    /// Its word stands: the Warden may ask, and a console may not let go.
+    stands: bool,
     done: Vec<String>,
 }
 
@@ -124,6 +126,7 @@ impl World for Warden {
     }
     fn record(&mut self, bytes: &[u8; 16]) -> bool {
         assert_eq!(bytes, b"EMC1\0\0\x34\xfe\0\x3b\x58\x08\xe4\x0c\0\0");
+        self.stands = true;
         self.takes("record")
     }
     fn ready(&mut self) -> bool {
@@ -133,9 +136,14 @@ impl World for Warden {
         self.takes("SAME")
     }
     fn take_back(&mut self) {
+        self.stands = false;
         self.done.push("back".into());
     }
+    fn slowest(&mut self, ms: u64) {
+        self.done.push(format!("{ms} ms"));
+    }
     fn say(&mut self, what: fmt::Arguments) {
+        assert!(!self.stands, "it says {what} while its word stands");
         self.done.push(format!(":{what}"));
     }
 }
@@ -308,19 +316,19 @@ fn the_longest_answer_is_told() {
     }
 }
 
-/// Who vouches names an answer that took longer than a tenth of a second and than any before it, behind the word to the Warden.
+/// Who vouches gives away how long an answer took that was longer than a tenth of a second and than any before it, behind the word to the
+/// Warden, and says nothing itself.
 #[test]
 fn a_slower_answer_than_any_before_is_told() {
     let firmware = Firmware { slow: [150_000, 90_000, 110_000, 149_000, 2_000_000, 1_900_000].map(|us| us * 1_000).to_vec(), ..made(vec![Some(good(100_000_000))]) };
     let mut w = Warden { asks: [1, 2, 3, 4, 5, 6, 7].map(|s| s * SECOND / 2).into(), gone: Some(9 * SECOND), ..Warden::default() };
     assert!(own(Task::Record, &mut Channel::new(firmware, PAGE, 1024).unwrap(), &mut w));
-    let told = |ms| format!(":the firmware took {ms} ms for an answer, longer than for any before");
-    assert_eq!(w.done[4..], ["record", "READY", &told(150), "SAME", "SAME", "SAME", "SAME", &told(2000), "SAME", "SAME", "SAME"]);
+    assert_eq!(w.done[4..], ["record", "READY", "150 ms", "SAME", "SAME", "SAME", "SAME", "2000 ms", "SAME", "SAME", "SAME"]);
     // A tenth is not slow.
     let firmware = Firmware { slow: vec![99_000_000; 9], ..made(vec![Some(good(100_000_000))]) };
     let mut w = Warden { gone: Some(5 * SECOND), ..Warden::default() };
     assert!(own(Task::Record, &mut Channel::new(firmware, PAGE, 1024).unwrap(), &mut w));
-    assert_eq!(w.said().len(), 4);
+    assert_eq!((w.said().len(), &w.acts()[..]), (4, &["record", "READY"][..]));
 }
 
 /// One clock for both sides.
@@ -371,6 +379,7 @@ impl World for Tied<(Vec<(u64, u64)>, String)> {
         true
     }
     fn take_back(&mut self) {}
+    fn slowest(&mut self, _: u64) {}
     fn say(&mut self, what: fmt::Arguments) {
         self.1.1 = format!("{what}");
     }

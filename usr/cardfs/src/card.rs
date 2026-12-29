@@ -30,8 +30,8 @@ impl fmt::Display for Repeated {
     }
 }
 
-/// The last line. Whoever wants to know whether the slot's lines are good reads this one alone, so all that speaks against them
-/// is in it, and the words of the good one stand in no other.
+/// The last line, and behind the pool's end the same for the time until then. Whoever wants to know whether the slot's lines are good
+/// reads the last of them alone, so all that speaks against them is in it, and the words of the good one stand nowhere else.
 pub(crate) struct Whole {
     pub(crate) pace: (u32, u32),
     pub(crate) held_back: Option<Error>,

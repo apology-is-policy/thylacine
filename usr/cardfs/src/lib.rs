@@ -129,6 +129,9 @@ impl<D: Disks> Server<D> {
         match kind {
             P9_TVERSION => {
                 let a = parse_tversion(msg).map_err(proto)?;
+                if self.fids.iter().flatten().any(|f| matches!(f.open, Some(1..))) {
+                    self.disks.let_go();
+                }
                 self.fids = [None; 16];
                 let msize = agreed(a.msize as usize);
                 if a.version != b"9P2000.L" || msize == 0 {

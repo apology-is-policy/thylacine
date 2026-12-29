@@ -78,7 +78,7 @@ disk digest before and after the run, and again at `3476b4ca3`, with an input cl
   the machine says that it wants a restart
   ([[dec-2026-12-28-one-program-has-the-card]]).
 - **It dies with its Warden** ([[dec-2026-12-29-stop-at-once-when-nobody-vouches]]). Its stdin is a pipe whose other end the Warden alone holds, and nobody writes to it. `keep` asks before a register is touched that there is nothing to
-  hear on it, so `/dev/null`, a pipe that is closed and a byte are no start; then a thread reads there (`kept`), and whatever comes ends the process, by `t_exit_group`. That thread says nothing and shares nothing. It is
+  hear on it, so `/dev/null`, a pipe that is closed and a byte are no start; then a thread reads there (`kept`), on a stack whose pages are all there before it starts, and whatever comes ends the process, by `t_exit_group`. That thread says nothing and shares nothing. It is
   not the one that speaks, which may wait a minute for the console.
 - **It ends when the card is gone** (`End::Gone`): the answer to whoever asked, why, the last line, and an exit with an error.
 
@@ -121,7 +121,7 @@ says it:
 
 **Good bytes do not say what they took**, so what was good only with help is counted, with the last cause (`Card::repeated`): a try that was done again, a first CMD8 that nobody heard, a read that got its CMD12 from
 the driver, and COM_CRC_ERROR behind good blocks. A request that comes to nothing after every try is counted beside that (`Card::never_good`), at the one place that each of them leaves by (`tried`). `OnCard::tell` says it at the first and each time the count has doubled. `boot::last` always leaves a last line when the client goes (`Whole`): the pace, and either
-`no request had to be repeated` or `NOT CLEAN` with why the card is held back and what was counted, both kinds. The first of the two is said of nothing else, for whoever looks for a clean run looks for that line alone. One
+`no request had to be repeated` or `NOT CLEAN` with why the card is held back and what was counted, both kinds. The first of the two is said of nothing else, for whoever looks for a clean run looks for the last such line. The line at the pool's end has the same words and speaks for the time until then, so a last one behind it may still say `NOT CLEAN`. One
 that is missing says nothing. A wire that loses every tenth block brings right bytes too, and so does a card that runs on one line because the others are broken (round 57B, F1). And a client that
 hears of an error may go in order as well: without the second count a card that had failed three times running was told of as a clean one (57C, F1).
 On a machine that runs from the card the client does not go before the power does, so that line never comes there (seen on the emulated Pi, 2026-12-29). So the same words come when a file that was open for writing is let go, which only the pool's can be, by
@@ -235,7 +235,7 @@ beside a virtio disk is to be measured on QEMU (design, section 8).
 
 `tools/test-card.py` runs both crates' tests on the host: a controller and a card that
 are made up (`model.rs`), with each fault of the design's section 6 at each step.
-`--mutants` plants 329 faults in the driver and the server. That every page is there before `READY` has no test on the host, and neither has the thread that waits for the Warden: a guest has to show both.
+`--mutants` plants 331 faults in the driver and the server. That every page is there before `READY` has no test on the host, and neither has the thread that waits for the Warden: a guest has to show both.
 
 ## Provenance
 (generated -- incoming `touched` backlinks, newest first; never hand-written)

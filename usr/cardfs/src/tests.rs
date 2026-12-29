@@ -705,6 +705,22 @@ fn the_pools_end_is_told() {
     let why = "the card answers CMD25 with an error, 0x00080900";
     assert_eq!(reader.get(0), Some(&format!("cardfs: {why}\n")[..]));
     assert_eq!(reader.get(1), Some(&format!("cardfs: the pool's file is closed: NOT CLEAN, at 50000 kHz at most over 4 line(s); 1 request(s) failed for good, the last one with this: {why}\n")[..]));
+    // A new session lets go of all that the old one had.
+    let mut m = model();
+    let mut c = Client::ready(&mut m);
+    let mut said = Said::new();
+    let (mut pen, reader) = said.split();
+    c.walk(0, 2, &["2"]).unwrap();
+    c.lopen(2, 0).unwrap();
+    c.version(8192, "9P2000.L");
+    assert!(!behind(c.server.disks(), &mut pen), "it had the system's file alone");
+    c.attach(0).unwrap();
+    c.walk(0, 3, &["3"]).unwrap();
+    c.lopen(3, 2).unwrap();
+    assert!(!behind(c.server.disks(), &mut pen));
+    c.version(8192, "9P2000.L");
+    assert!(behind(c.server.disks(), &mut pen));
+    assert_eq!((reader.get(0), reader.get(1)), (Some(CLEAN), None));
 }
 
 #[test]

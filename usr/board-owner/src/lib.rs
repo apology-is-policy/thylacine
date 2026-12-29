@@ -82,6 +82,9 @@ pub trait World {
     fn same(&mut self) -> bool;
     /// The end of stdout, which takes the word for the slot back. Never waits.
     fn take_back(&mut self);
+    /// The longest answer so far, in milliseconds, for somebody else to say. Never waits.
+    fn slowest(&mut self, ms: u64);
+    /// A console can make who writes to it wait, so nothing is said while the word stands.
     fn say(&mut self, what: fmt::Arguments);
 }
 
@@ -217,13 +220,12 @@ fn hold<M: Mail, W: World>(first: [u32; QUERY.len()], mail: &mut Channel<M>, w: 
     }
     let mut longest = SLOW;
     loop {
-        // Behind the answer to the Warden, for a console can make who writes to it wait. The next question comes a whole second after
-        // that, so a firmware that is busy is not pressed.
         let took = mail.took();
         if took > longest {
             longest = took;
-            w.say(format_args!("the firmware took {} ms for an answer, longer than for any before", took.div_ceil(1_000_000)));
+            w.slowest(took.div_ceil(1_000_000));
         }
+        // A whole second behind the answer, so a firmware that is busy is not pressed.
         let next = w.now() + SECOND;
         let event = loop {
             let event = w.wait(next);

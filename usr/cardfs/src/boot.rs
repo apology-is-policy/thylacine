@@ -121,7 +121,7 @@ impl fmt::Write for Text {
     }
 }
 
-/// So many sentences while it serves, and then no more: a card that is gone fails every request.
+/// So many sentences while it serves, and then no more: a card that is bad may give a new one with every request.
 pub const SENTENCES: usize = 32;
 
 /// What there is to say once both disks hang on this program. The console may take no line for as long as somebody

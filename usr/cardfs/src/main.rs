@@ -30,7 +30,7 @@ use libthyla_rs::hardware::Mmio;
 use libthyla_rs::io::Write as _;
 use libthyla_rs::service_worker::{Control, ServiceWorker};
 use libthyla_rs::{
-    env, memory, t_burrow_attach, t_close, t_exit_group, t_open, t_poll, t_putstr, t_read, t_srv_accept, t_srv_peer, t_walk_create, t_write, thread, time, TPollFd,
+    env, memory, t_burrow_attach, t_burrow_commit, t_close, t_exit_group, t_open, t_poll, t_putstr, t_read, t_srv_accept, t_srv_peer, t_walk_create, t_write, thread, time, TPollFd,
     TSrvPeerInfo, T_OPATH, T_OREAD, T_POLLIN, T_WALK_CREATE_DMSRVBULK, T_WALK_CREATE_DMSRVBYTE, T_WALK_OPEN_FROM_ROOT,
 };
 use sdhci::Regs;
@@ -69,7 +69,7 @@ fn keep() -> bool {
         // Anything to hear now is an end, or no such pipe.
         t_poll(&mut input, 1, 0) == 0 && {
             let stack = t_burrow_attach(SHALLOW);
-            stack > 0 && thread::spawn_raw(kept as *const () as u64, stack as u64 + SHALLOW, 0, 0).is_ok()
+            stack > 0 && t_burrow_commit(stack as u64, SHALLOW) == 0 && thread::spawn_raw(kept as *const () as u64, stack as u64 + SHALLOW, 0, 0).is_ok()
         }
     }
 }

@@ -75,7 +75,8 @@ impl Driver for Rehearsal {
             let _ = time::sleep(time::Duration::from_nanos(500_000_000));
         };
         let slow = matches!(scenario.0, Some((_, Then::Slow)));
-        let mut warden = Held { warden: Warden(Task::Record, &clock), wait: slow.then_some(wait), back: false };
+        let warden = Warden::new(Task::Record, &clock).ok_or(Error::Hardware)?;
+        let mut warden = Held { warden, wait: slow.then_some(wait), back: false };
         if own(Task::Record, &mut mail, &mut warden) { Ok(()) } else { Err(Error::Hardware) }
     }
 }
