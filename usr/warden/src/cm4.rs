@@ -15,6 +15,12 @@ use libdriver::supervise::READY_WAIT_MS;
 type Result<T> = core::result::Result<T, &'static str>;
 const MS: u64 = 1_000_000;
 
+// A periodic firmware query may already be in flight when we send '?'.
+// Allow three seconds for it and three for the fresh query, plus margin.
+// One deadline covers both and every reply fragment. EOF still revokes
+// immediately, even during the first query (BOARD-STORAGE-DESIGN §12).
+const SAME_WAIT_MS: u64 = 8_000;
+
 // Own each child until reaped. There is no any-child wait here. On a
 // wait error the PID may no longer be ours, so never signal it again.
 struct Watch(Option<Child>);
@@ -305,7 +311,7 @@ fn confirm(
     output: &mut File,
     mut live: impl FnMut() -> Result<()>,
 ) -> Result<()> {
-    let mut until = Deadline::new(5000)?;
+    let mut until = Deadline::new(SAME_WAIT_MS)?;
     owner.live()?;
     live()?;
     quiet(output)?;
@@ -330,10 +336,11 @@ fn confirm(
 fn compare<const EMULATED_OWNER: bool>() -> Result<()> {
     // The calling example fixes the choice at link time. Never fall
     // through from failed physical discovery to a simulated provider.
-    let (provider, slot) = if EMULATED_OWNER {
+    let (provider, slot, die) = if EMULATED_OWNER {
         board::owner_rehearsal(&Hardware)?
     } else {
-        board::comparison(&Hardware)?
+        let (owner, slot) = board::comparison(&Hardware)?;
+        (owner, slot, false)
     };
     let &[(base, 0x100)] = slot.grant.mmio.as_slice() else {
         return Err("bad slot grant");
@@ -392,7 +399,7 @@ fn compare<const EMULATED_OWNER: bool>() -> Result<()> {
         keeper.live()?;
         owner.live()?;
         start.left()?;
-        serve_read(&mut keeper, &slot, words, Some((owner, output)))
+        serve_read(&mut keeper, &slot, words, Some((owner, output)), die)
     })
 }
 
@@ -404,6 +411,7 @@ fn serve_read(
     slot: &board::Binding,
     words: [String; 3],
     witness: Option<(&mut Watch, &mut File)>,
+    die: bool,
 ) -> Result<()> {
     let mut witness = witness;
     let mut probe = Deadline::new(READY_WAIT_MS)?;
@@ -411,6 +419,8 @@ fn serve_read(
         spawn_driver(&slot.driver, &slot.grant, false, &words)
             .map_err(|_| "cannot start cardfs")?,
     );
+    // Take stdout only. The server Watch retains the unique stdin
+    // writer until we have reaped cardfs or lost track of it.
     let mut ready = server.output()?;
     // cardfs posts before READY. The PID 1 comparison program must wait
     // for STAYING before opening it and withhold its result until exit.
@@ -449,12 +459,23 @@ fn serve_read(
     if unsafe { libthyla_rs::t_close(1) } < 0 {
         return Err("cannot close publication pipe");
     }
+    let published = monotonic_ns();
+    if published < last {
+        return Err("card publication lost its clock");
+    }
     let mut checked = last;
+    last = published;
     while server.0.is_some() && !server.ended()? {
         keeper.live()?;
+        if die && last - published >= 3_000 * MS {
+            // Only the owner rehearsal with a healthy fixture. Exit with
+            // cardfs live, bypassing Watch::drop and every explicit kill.
+            // SAFETY: this ends our own process and does not return.
+            unsafe { libthyla_rs::t_exit_group(1) }
+        }
         if let Some((owner, output)) = &mut witness {
             // An open pipe is not progress. Challenge even an idle server's
-            // owner, with one outstanding byte and the same five-second
+            // owner, with one outstanding byte and the same eight-second
             // bound as at publication. Reap an exit during the exchange.
             // A clean exit still needs a new, post-exit observation below.
             if last - checked >= 2_000 * MS {
@@ -484,6 +505,9 @@ fn serve_read(
             return Err("card watch clock stalled");
         }
         last = now;
+    }
+    if die {
+        return Err("cardfs ended before the planned Warden exit");
     }
     // A clean server exit proves only that the client disconnected.
     // PID 1 must additionally have verified the bytes it received.
@@ -527,7 +551,7 @@ fn rehearse() -> Result<()> {
         "emmc2-io-mv=3300".into(),
         "read-only".into(),
     ];
-    serve_read(&mut keeper, &slot, words, None)
+    serve_read(&mut keeper, &slot, words, None, false)
 }
 
 /// For the emulator's comparison client alone. No mailbox or write access.

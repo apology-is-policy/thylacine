@@ -148,12 +148,12 @@ fn one_after_the_other() {
 }
 
 #[test]
-fn an_answer_may_take_a_second_and_a_look() {
+fn an_answer_may_take_three_seconds_and_a_look() {
     // The third is there at the last look, which begins behind the second.
-    for (ns, want) in [(1, Ok(())), (999_000_000, Ok(())), (1_000_005_000, Ok(())), (1_001_000_000, Err(Error::Silent))] {
+    for (ns, want) in [(1, Ok(())), (2_999_000_000, Ok(())), (3_000_005_000, Ok(())), (3_001_000_000, Err(Error::Silent))] {
         let mut m = Made::new(Whim::Late(ns));
         assert_eq!(ask(&mut m).0, want, "{ns}");
-        assert!(m.now < 1_200_000_000);
+        assert!(m.now < 3_200_000_000);
     }
 }
 
@@ -200,7 +200,7 @@ fn after_a_question_without_an_answer_none_is_asked() {
         assert_eq!(text, there, "{whim:?}");
         assert_eq!(c.ask(&mut text), Err(Error::Lost), "{whim:?}");
         assert_eq!((m.asked, m.trespass), (1, 0), "{whim:?}");
-        assert!(m.now < 1_200_000_000, "{whim:?}");
+        assert!(m.now < 3_200_000_000, "{whim:?}");
     }
 }
 

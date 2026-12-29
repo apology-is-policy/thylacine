@@ -20,8 +20,13 @@ use emc1::{Observation, SlotState, CONTROLLER, PROFILE, QUERY, SIZE};
 use vcmail::{Channel, Mail};
 
 const SECOND: u64 = 1_000_000_000;
-/// How often it asks when it only looks.
+/// How often it asks when it only looks, and how long at most: the Warden ends it after 75 s, and a firmware that takes seconds each
+/// time would never come to the line that says so.
 const LOOKS: u32 = 60;
+const MINUTE: u64 = 60 * SECOND;
+/// Who vouches gives away how long an answer took that was longer than this and than any before it, for somebody else to say: a firmware that is silent for
+/// too long ends the word, so it should be known how near it comes to that.
+const SLOW: u64 = SECOND / 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Task {
@@ -77,6 +82,9 @@ pub trait World {
     fn same(&mut self) -> bool;
     /// The end of stdout, which takes the word for the slot back. Never waits.
     fn take_back(&mut self);
+    /// The longest answer so far, in milliseconds, for somebody else to say. Never waits.
+    fn slowest(&mut self, ms: u64);
+    /// A console can make who writes to it wait, so nothing is said while the word stands.
     fn say(&mut self, what: fmt::Arguments);
 }
 
@@ -164,9 +172,9 @@ fn look<M: Mail, W: World>(first: [u32; QUERY.len()], mail: &mut Channel<M>, w: 
     }
     let (mut before, mut least, mut most, mut looks) = (first, first[RATE], first[RATE], 1);
     let mut longest = mail.took();
-    let mut next = w.now();
-    while looks < LOOKS {
-        next += SECOND;
+    let began = w.now();
+    while looks < LOOKS && w.now() - began < MINUTE {
+        let next = w.now() + SECOND;
         // Nobody asks and nobody is waited for: there is no input here.
         while w.now() < next {
             w.wait(next);
@@ -192,7 +200,8 @@ fn look<M: Mail, W: World>(first: [u32; QUERY.len()], mail: &mut Channel<M>, w: 
             tell(w, &text);
         }
     }
-    w.say(format_args!("{looks} answers in {} s; the rate was between {least} and {most} Hz, and the firmware took {} us at the longest", LOOKS - 1, longest.div_ceil(1000)));
+    let seconds = (w.now() - began) / SECOND;
+    w.say(format_args!("{looks} answers in {seconds} s; the rate was between {least} and {most} Hz, and the firmware took {} us at the longest", longest.div_ceil(1000)));
     true
 }
 
@@ -209,16 +218,24 @@ fn hold<M: Mail, W: World>(first: [u32; QUERY.len()], mail: &mut Channel<M>, w: 
         w.say(format_args!("the record is not taken. {UNVERIFIED}"));
         return false;
     }
-    let mut next = w.now() + SECOND;
+    let mut longest = SLOW;
     loop {
-        let event = w.wait(next);
+        let took = mail.took();
+        if took > longest {
+            longest = took;
+            w.slowest(took.div_ceil(1_000_000));
+        }
+        // A whole second behind the answer, so a firmware that is busy is not pressed.
+        let next = w.now() + SECOND;
+        let event = loop {
+            let event = w.wait(next);
+            if event != Event::Time || w.now() >= next {
+                break event;
+            }
+        };
         if event == Event::Gone {
             return true;
         }
-        if event == Event::Time && w.now() < next {
-            continue;
-        }
-        next = w.now() + SECOND;
         let answer = ask(mail);
         if !answer.as_ref().is_ok_and(|text| vouch(text) == Some(record)) {
             w.take_back();

@@ -299,9 +299,7 @@ fn start_card(plan: &card::Plan) -> Option<Child> {
     let &[(pa, size)] = plan.grant.mmio.as_slice() else { return None };
     say!("warden: bind {} -> cardfs mmio={:#x}+{:#x} irq=none dma=none restart=never",
          plan.grant.compatible, pa, size);
-    let child = start_required(&plan.driver, &plan.grant, &plan.words)?;
-    say!("warden: cardfs pid={} up (READY) -> serving /srv/card", child.pid());
-    Some(child)
+    start_required(&plan.driver, &plan.grant, &plan.words)
 }
 
 // A clean one-shot exit counts as Up in ordinary device discovery. Here
@@ -310,25 +308,39 @@ fn start_required(driver: &Manifest, grant: &BoundResources, words: &[String]) -
     let mut child = spawn_driver(driver, grant, false, words).ok()?;
     let pid = child.pid();
     let name = &driver.name;
+    // Reporting can block. Stop a tracked child first. A failed wait
+    // leaves no safe PID to signal. Dropping the Child also closes the
+    // only writer to cardfs, even if the driver never reported READY.
     match await_readiness(&mut child) {
         Readiness::Exited(status) => {
+            drop(child);
             say!("warden: {} pid={} exited before READY (status {})", name, pid, status.raw());
-            return None; // already reaped
         }
         Readiness::Signalled(line) if line == "READY" => match child.try_wait() {
             Ok(None) => return Some(child),
             Ok(Some(status)) => {
+                drop(child);
                 say!("warden: {} pid={} exited at READY (status {})", name, pid, status.raw());
-                return None; // already reaped
             }
-            Err(_) => say!("warden: cannot check {} pid={} at READY", name, pid),
+            Err(_) => {
+                drop(child);
+                say!("warden: cannot check {} pid={} at READY", name, pid);
+            }
         },
-        Readiness::Signalled(_) => say!("warden: {} pid={} sent an invalid readiness line", name, pid),
-        Readiness::Timeout => say!("warden: {} pid={} timed out waiting for READY ({} ms budget)",
-                                   name, pid, libdriver::supervise::READY_WAIT_MS),
-        Readiness::Untracked => say!("warden: cannot track {} pid={} before READY", name, pid),
+        Readiness::Signalled(_) => {
+            stop_required(child);
+            say!("warden: {} pid={} sent an invalid readiness line", name, pid);
+        }
+        Readiness::Timeout => {
+            stop_required(child);
+            say!("warden: {} pid={} timed out waiting for READY ({} ms budget)",
+                 name, pid, libdriver::supervise::READY_WAIT_MS);
+        }
+        Readiness::Untracked => {
+            drop(child);
+            say!("warden: cannot track {} pid={} before READY", name, pid);
+        }
     }
-    stop_required(child);
     None
 }
 
@@ -598,7 +610,7 @@ fn finish_bind(mut residents: Residents, card: Option<card::Plan>) -> i64 {
     // Launch last. An earlier structural failure leaves no card service
     // or MMIO owner behind. Its PID is watched outside the restart set.
     let mut new_keeper = None;
-    let card_child = if let Some(plan) = card {
+    let mut card_child = if let Some(plan) = card {
         let Some((pid, started)) = require_shutdown(&mut residents) else {
             say!("warden: card boot requires a live shutdown keeper");
             return 1;
@@ -613,8 +625,8 @@ fn finish_bind(mut residents: Residents, card: Option<card::Plan>) -> i64 {
         // Probing the card can take seconds. Never publish after having
         // observed the keeper's death or lost track of it during the probe.
         if !keeper_alive(pid) {
-            say!("warden: shutdown keeper disappeared during card startup");
             stop_required(child);
+            say!("warden: shutdown keeper disappeared during card startup");
             return 1;
         }
         new_keeper = started;
@@ -622,8 +634,7 @@ fn finish_bind(mut residents: Residents, card: Option<card::Plan>) -> i64 {
     } else {
         None
     };
-    let card_pid = card_child.as_ref().map(Child::pid);
-    if residents.kept.is_empty() && card_pid.is_none() {
+    if residents.kept.is_empty() && card_child.is_none() {
         return 0;
     }
     // joey waits for this line, not for the warden's exit, and reads from it
@@ -644,18 +655,26 @@ fn finish_bind(mut residents: Residents, card: Option<card::Plan>) -> i64 {
     }
     line.push('\n');
     if libthyla_rs::io::stdout().write_all(line.as_bytes()).is_err() {
-        say!("warden: readiness line not written");
-        if let Some(child) = card_child {
+        let failed_card = card_child.is_some();
+        if let Some(child) = card_child.take() {
             stop_required(child);
             if let Some(keeper) = new_keeper {
                 stop_required(keeper);
             }
+        }
+        say!("warden: readiness line not written");
+        if failed_card {
             return 1;
         }
     }
     // SAFETY: closes the warden's own descriptor 1; nothing holds it.
     let _ = unsafe { libthyla_rs::t_close(1) };
-    keep(residents, card_pid)
+    // Publication is done, but this console wait still delays keep().
+    // Move it and keep's reports off this thread before it watches a slot owner.
+    if let Some(child) = &card_child {
+        say!("warden: cardfs pid={} up (READY) -> serving /srv/card", child.pid());
+    }
+    keep(residents, card_child)
 }
 
 const PAGE: u64 = 0x1000;
@@ -1112,21 +1131,21 @@ impl Kept {
 /// all, so an end is reaped whatever another waits for. The other services left running
 /// are the warden's children too: one that exits is reaped here and named, and none is
 /// restarted. Returns the warden's exit status once there is nothing to keep.
-fn keep(residents: Residents, mut card_pid: Option<i32>) -> i64 {
+fn keep(residents: Residents, mut card_child: Option<Child>) -> i64 {
+    // The Child owns the sole writer to cardfs stdin. Never write to it
+    // or pass it to a restarted service. Losing Warden closes it even if
+    // no user code unwinds. Keep it through other children's restarts.
     // A card boot cannot outlive this server. Remember that verdict even
     // after retiring its PID, without abandoning the display or power key.
-    let card_required = card_pid.is_some();
+    let card_required = card_child.is_some();
     let Residents { mut kept, services } = residents;
-    while !kept.is_empty() || card_pid.is_some() {
+    while !kept.is_empty() || card_child.is_some() {
         let now = now_ms();
         let idle = kept.iter().filter_map(|k| k.watch.idle_ms(now)).min();
         if let Some(ms) = idle {
             listen(&mut kept, ms.min(READY_POLL_MS as u64) as u32);
         }
-        if !reap(&mut kept, &services, &mut card_pid, idle.is_none()) {
-            if let Some(pid) = card_pid {
-                say!("warden: cannot track cardfs pid={}. Both disks unavailable until restart", pid);
-            }
+        if !reap(&mut kept, &services, &mut card_child, idle.is_none()) {
             break;
         }
         kept.retain_mut(|k| match k.watch.due(now_ms()) {
@@ -1171,7 +1190,7 @@ fn listen(kept: &mut [Kept], ms: u32) {
 /// Reaps every child that has ended; `wait`: waits for one where none has. False:
 /// a blocking wait found no child. A card exit consumes just its own
 /// PID. Drain the rest of the ready children in the same round.
-fn reap(kept: &mut Vec<Kept>, services: &[(i32, String)], card_pid: &mut Option<i32>, mut wait: bool) -> bool {
+fn reap(kept: &mut Vec<Kept>, services: &[(i32, String)], card_child: &mut Option<Child>, mut wait: bool) -> bool {
     loop {
         let mut word: i32 = 0;
         let hang = if wait { 0 } else { libthyla_rs::T_WAIT_WNOHANG };
@@ -1180,6 +1199,16 @@ fn reap(kept: &mut Vec<Kept>, services: &[(i32, String)], card_pid: &mut Option<
             libthyla_rs::t_wait_pid_for(-1, libthyla_rs::T_WAIT_PACKED | hang, &mut word)
         };
         if got <= 0 {
+            if got == 0 && !wait {
+                return true;
+            }
+            // Lost track. Close the writer before any console wait. The
+            // PID is uncertain, so neither signal it nor claim a reap.
+            if let Some(child) = card_child.take() {
+                let pid = child.pid();
+                drop(child);
+                say!("warden: cannot track cardfs pid={}. Both disks unavailable until restart", pid);
+            }
             if wait {
                 say!("warden: no child left to keep (wait {}); exiting", got);
             }
@@ -1196,8 +1225,8 @@ fn reap(kept: &mut Vec<Kept>, services: &[(i32, String)], card_pid: &mut Option<
         } else {
             None
         };
-        if *card_pid == Some(got as i32) {
-            *card_pid = None;
+        if card_child.as_ref().map(Child::pid) == Some(got as i32) {
+            *card_child = None;
             if code == Some(0) {
                 say!("warden: cardfs pid={} ended normally (code 0). Both disks closed until restart", got);
             } else {
@@ -1371,8 +1400,10 @@ fn driver_command(m: &Manifest, grant: &BoundResources, again: bool, words: &[St
         cmd.perm(T_SPAWN_PERM_MAY_POST_SERVICE | seat);
     }
     // Never Command's default Stdio::Inherit: the warden's own stdout is joey's
-    // readiness pipe, which no driver may write. stdin +
-    // stderr are /dev/null; stdout is a PIPE: a driver writes one readiness line
+    // readiness pipe, which no driver may write. stderr is /dev/null.
+    // stdin defaults to /dev/null except for the cardfs death watch
+    // and the owner's explicit challenge pipe. stdout is a PIPE.
+    // A driver writes one readiness line
     // ("READY") to it once it is up (the section-5 "serves its file" readiness
     // analog), so the warden can tell a long-lived service from a one-shot
     // proof.
@@ -1390,9 +1421,10 @@ fn driver_command(m: &Manifest, grant: &BoundResources, again: bool, words: &[St
         say!("warden: /dev/null open failed; cannot spawn {}", m.name);
         return Err(RunOutcome::HardFail);
     };
-    cmd.stdin(Stdio::File(nin))
-        .stdout(Stdio::Piped)
-        .stderr(Stdio::File(nerr));
+    // Both the installed bind and the private comparisons reach this
+    // point. The kernel passes only the read end at fd 0 to cardfs.
+    let input = if m.name == "cardfs" { Stdio::Piped } else { Stdio::File(nin) };
+    cmd.stdin(input).stdout(Stdio::Piped).stderr(Stdio::File(nerr));
 
     Ok(cmd)
 }

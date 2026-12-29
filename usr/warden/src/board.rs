@@ -294,13 +294,20 @@ pub(super) fn rehearsal(t: &impl Tree) -> Result<Binding> {
 }
 
 /// Only the qemu-owner-read example uses this manifest. Its owner reads
-/// the scenario itself. Even a tree with a real mailbox gets no grant
+/// the firmware scenario itself. Even a tree with a real mailbox gets no grant
 /// for that page here. Keep the actual slot checks and record validation.
-pub(super) fn owner_rehearsal(t: &impl Tree) -> Result<(Binding, Binding)> {
+pub(super) fn owner_rehearsal(t: &impl Tree) -> Result<(Binding, Binding, bool)> {
     ram(t)?;
     if t.required(card::QEMU_OWNER)? != b"" || t.prop(card::QEMU_READ)?.is_some() {
         return Err("bad owner rehearsal marker");
     }
+    // Inject at most one failure. Reject payloads and mixed scenarios
+    // before launching anything, even the shutdown keeper.
+    let die = match t.checked_prop(card::WARDEN_DIES)? {
+        None => false,
+        Some(v) if v.is_empty() && t.required(card::OWNER_SCENARIO)? == b"good\0" => true,
+        Some(_) => return Err("bad Warden death rehearsal"),
+    };
     let manifest = r#"
 driver "board-owner" {
     abi = 1
@@ -323,5 +330,5 @@ driver "board-owner" {
         },
     );
     let owner = bind(manifest, &node)?;
-    Ok((owner, slot(t, &Links::read(t)?)?))
+    Ok((owner, slot(t, &Links::read(t)?)?, die))
 }

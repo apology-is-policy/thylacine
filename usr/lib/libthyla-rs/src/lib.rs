@@ -3037,9 +3037,10 @@ pub unsafe fn t_cap_grant_imperium(
     x0
 }
 
-// t_burrow_attach — request `length` bytes of anonymous, demand-zero,
+// t_burrow_attach — request `length` bytes of anonymous, zeroed,
 // read-write memory and have the kernel install it in the calling
-// Proc's address space. Returns the page-aligned base user-VA on
+// Proc's address space. Every page is allocated and charged by the call
+// (so t_burrow_commit refuses such a range: it is for lazy memory). Returns the page-aligned base user-VA on
 // success (always >= EXEC_USER_BURROW_BASE = 0x0000_0001_0000_0000),
 // -1 on:
 //   - length == 0 or length > BURROW_ATTACH_MAX (= 256 MiB)
@@ -3047,8 +3048,8 @@ pub unsafe fn t_cap_grant_imperium(
 //   - burrow_create_anon / burrow_map OOM
 //
 // The kernel rounds `length` up to a page (4 KiB) and chooses the
-// virtual address (first-fit in EXEC_USER_BURROW_BASE..TOP). Pages
-// install on demand via the user-fault path.
+// virtual address (first-fit in EXEC_USER_BURROW_BASE..TOP). Only the
+// page-table entries come on demand, via the user-fault path.
 //
 // Tier-1 native memory primitive (ARCHITECTURE.md §6.5). Backs
 // libthyla-rs's t::alloc global heap (U-2b).
