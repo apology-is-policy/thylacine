@@ -334,6 +334,33 @@ the line would pass its 64 KiB limit, or when the text has a tab or control
 character. Pressing Enter or Ctrl-C before the text arrives cancels the paste.
 Ctrl-Y still brings back the last text you cut in that shell.
 
+### Copy and paste in Nora
+
+Nora has a register of its own beside the session clipboard. Press `v` to start a
+selection and extend it with the movement keys. `y` then copies the selection into
+the register, `d` cuts it into the register, and `p` pastes the register. The
+register belongs to that one editor and ends with it, and these keys leave the
+session clipboard as it is.
+
+To take text to another tile, press Space and then `y`: the selection goes to the
+session clipboard, and Nora's status line shows `copied to the clipboard`. The text
+can be pasted elsewhere after Nora has ended, until you log out. Space and then `p`
+pastes the session clipboard at the cursor, whichever program put it there, and a
+single `u` takes the whole paste back.
+
+You can go on editing while a paste is on its way. The text goes into the buffer
+that asked for it; when Nora shows another buffer by then, nothing is pasted, and
+the status line says so. A copy or a paste that fails also leaves the buffer and
+the register as they were, and the status line names the reason:
+
+| Message | What to do |
+|---|---|
+| `no session clipboard here` | The session has no clipboard, or Nora runs outside a graphical session. `y` and `p` still work within the editor. |
+| `nothing selected to copy` | Select the text with `v` first. |
+| `clipboard: too large to copy` | Select less: a copy takes at most 1 MiB. |
+| `clipboard: that selection is not plain text` | Leave out the control characters. Tabs and line ends are accepted. |
+| `clipboard: the copy may or may not have landed` | The connection ended before the answer came. Copy the text again. |
+
 ### Open a menu on an object
 
 Programs that write Beacon mark some of what they print as objects: a file
