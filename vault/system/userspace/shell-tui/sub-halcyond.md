@@ -304,7 +304,7 @@ restarts the compositor under such a limit: every surface of the dead one is dro
 (`session_gone`), so with room for no tile the session comes back whole and none waits. It also presses F10 while a tile waits, and
 with 24 MiB left in the machine. `ls-halcyon-footprint.exp` sets no limit: it uses the session for 30 rounds and leaves it alone for
 two minutes, and holds what the session has at rest, what it took at most and what the machine has free in the first five rounds
-against the last five. The three share `under-limit.tcl`. On the Pi, on whole boots (2026-12-26), the first two passed; the last leg of the second,
+against the last five. The three share `under-limit.tcl`, whose `room` leaves in the buffer all that the session says once the limit is there. On the Pi, on whole boots (2026-12-26), the first two passed; the last leg of the second,
 F10 with 24 MiB left, needs a kernel whose pool is what is free (S29-543, corona/pool-free). All three passed there with that kernel,
 with the first's leg `placard` and the second's leg `dark`, which are red with the programs from before their cures. The third's 30 rounds left the session
 0 and 16 KiB more at rest in two runs, and what the kernel holds for it was the same to the KiB.

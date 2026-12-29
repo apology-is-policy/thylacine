@@ -179,11 +179,14 @@ device treats the region as *data* — pixels in, pixels out — rather than as
 instructions to execute.
 
 The claim path re-derives the kind from the type and cross-checks it against the
-server's declared geometry — a ring must declare descriptor slots, and **every**
+server's declared geometry — a ring must declare a count of slots whose ring fits
+the region (`weft_ring_view_of`, the same layout the binding keeps), and **every**
 map-only kind must declare none (framebuffer, graphics buffer, and the hostmem
 ring alike), since none has a descriptor ring and a declared geometry over one is
 a contradiction. A server whose declaration contradicts its own registered region
-fails closed and is never mapped.
+fails closed and is never mapped. Until 2026-12-29 a ring of a count that fits none
+was mapped, found out at the binding and taken out again; since it is refused here, a
+binding that cannot be made says one thing only, that there is no memory for it.
 
 **The two *DMA* device kinds are read by test order, in two places here**, and the
 ordering is unambiguous only because the allocator cannot mint a region that is
@@ -462,9 +465,10 @@ recorded as a claim this area upholds rather than one it owns.
 budget. The pages are the *sharer's* commitment, so the client's ordinary page
 count is untouched; this separate axis is what bounds a client's pin, including
 across a sharer crash. A client past it hears `-T_E_NOMEM`, as one does that has
-no VMA or no addresses left (S29-699, 2026-12-29; it was -1, the answer for a
-share that is none): `weft.map_pays_retention` refuses a map in each of the three
-ways and looks that neither side pays.
+no VMA or no addresses left, or whose binding the kernel has no memory for
+(S29-699, S29-788, 2026-12-29; it was -1, the answer for a share that is none):
+`weft.map_pays_retention` refuses a map in each of these ways, and each allocation
+of the call in turn, and looks that neither side pays.
 
 **And the sharer's own charge had nothing settling it at all.** The daemon
 detaches its ring when a flow closes — every closed zero-copy flow — while the

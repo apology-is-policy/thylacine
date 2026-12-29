@@ -1555,15 +1555,17 @@ static const char *map_retention(const struct share_pay *f, struct dev9p_priv *p
     MR(id && kept(f->maker) == 2u, "a weave, shared");
     struct Burrow *v = vma_lookup(s, WEFT_TEST_VA)->burrow;
 
-    // Each allocation of the client's two claims, refused in turn. The share is consumed.
+    // Each allocation refused in turn: of the client's two claims, the mapping's own, and the
+    // binding's, the only one of kmalloc's, when all else stands. The share is consumed.
     static const struct { const char *name; u32 skip; } step[] = {
         { "retain_hold", 0 }, { "retain_unit", 0 }, { "retain_member", 0 }, { "retain_member", 1 },
         { "retain_hold", 1 }, { "retain_unit", 1 }, { "retain_member", 2 }, { "retain_member", 3 },
+        { "vma", 0 }, { "kmalloc", 0 },
     };
     for (unsigned i = 0; i < sizeof(step) / sizeof(step[0]); i++) {
         kmem_cache_test_refuse(step[i].name, step[i].skip);
         s64 no = weft_map_claimed(c, priv, id, 0, 0);
-        MR(kmem_cache_test_refused() && no == -T_E_NOMEM, "a map whose claim is refused is not made");
+        MR(kmem_cache_test_refused() && no == -T_E_NOMEM, "a map that is refused memory says so, and is not made");
         MR(!priv->weft && burrow_handle_count(v) == 0 && burrow_mapping_count(v) == 1 &&
            kept(f->maker) == 0u && kept(f->taker) == 0u, "and nobody pays for it");
         MR(weft_map_claimed(c, priv, id, 0, 0) == -1, "nor is there a second map on one share");
@@ -1592,8 +1594,7 @@ static const char *map_retention(const struct share_pay *f, struct dev9p_priv *p
            c->as->shared_map_pages == count && c->as->vma_count == maps, no_room[way]);
     }
 
-    // Plain memory is shared as a ring. One whose geometry is none is mapped before that is
-    // known, so its mapping goes again, and both claims with it.
+    // Plain memory is shared as a ring. One whose geometry is none is no share, and is not mapped.
     struct Burrow *page = burrow_create_anon(PAGE_SIZE, false);
     u64 ring = page ? weft_share_register(s, page) : 0;
     if (page) burrow_unref(page);

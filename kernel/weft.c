@@ -440,6 +440,14 @@ int weft_share_unregister(struct Proc *owner, u64 share_id) {
     return 0;
 }
 
+// A ring's geometry over `size` bytes of `v`. An ANON Burrow's pages are physically contiguous
+// (alloc_pages), so the ring is one direct-map span; a lazy one has no pages and is no ring.
+static int weft_ring_view_of(const struct Burrow *v, size_t size, u32 ring_entries,
+                             struct weft_ring_view *rv) {
+    if (!v->pages) return -1;
+    return weft_ring_layout((u8 *)pa_to_kva(page_to_pa(v->pages)), size, ring_entries, rv);
+}
+
 int weft_claimed_kind(const struct Burrow *v, u32 ring_entries) {
     if (!v) return -1;
     // The kernel-minted Burrow type is the single source of truth; the
@@ -447,8 +455,10 @@ int weft_claimed_kind(const struct Burrow *v, u32 ring_entries) {
     // the subtype bits are create-immutable -- lock-free reads are coherent.
     // Both map-only kinds (weave / gpu_bo) demand entries == 0: neither has a
     // descriptor ring, and a declared geometry over one is a contradiction.
-    if (v->type == BURROW_TYPE_ANON)
-        return (ring_entries != 0u) ? WEFT_BIND_RING : -1;
+    if (v->type == BURROW_TYPE_ANON) {
+        struct weft_ring_view rv;
+        return weft_ring_view_of(v, v->size, ring_entries, &rv) == 0 ? WEFT_BIND_RING : -1;
+    }
     if (v->type == BURROW_TYPE_DMA && v->kobj_dma != NULL && v->kobj_dma->weave)
         return (ring_entries == 0u) ? WEFT_BIND_WEAVE : -1;
     if (v->type == BURROW_TYPE_DMA && v->kobj_dma != NULL && v->kobj_dma->gpu_bo)
@@ -493,16 +503,11 @@ void weft_share_release_owner(struct Proc *owner) {
 struct weft_binding *weft_binding_alloc(struct Burrow *burrow, u64 guest_va,
                                         u32 ring_size, u32 ring_entries,
                                         u32 map_pid) {
-    if (!burrow || burrow->pages == NULL) return NULL;
-    if (burrow->type != BURROW_TYPE_ANON) return NULL;   // G-2: rings are ANON
-    // Compute the kernel-private ring view from the Burrow's contiguous KVA.
-    // BURROW_TYPE_ANON pages are physically contiguous (alloc_pages), so the
-    // ring is one direct-map span; weft_ring_layout validates ring_entries +
-    // the [hdr][ready][desc][payload] geometry against ring_size.
-    u8 *base = (u8 *)pa_to_kva(page_to_pa(burrow->pages));
+    if (!burrow || burrow->type != BURROW_TYPE_ANON) return NULL;   // G-2: rings are ANON
+    // The kernel-private view. weft_ring_layout validates ring_entries + the
+    // [hdr][ready][desc][payload] geometry against ring_size.
     struct weft_ring_view rv;
-    if (weft_ring_layout(base, (size_t)ring_size, ring_entries, &rv) != 0)
-        return NULL;
+    if (weft_ring_view_of(burrow, ring_size, ring_entries, &rv) != 0) return NULL;
 
     struct weft_binding *b = kmalloc(sizeof(*b), KP_ZERO);
     if (!b) return NULL;

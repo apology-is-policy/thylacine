@@ -9574,9 +9574,10 @@ s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
     // the Burrow's KVA + the netd-reported ring_entries. WEAVE: no view (the
     // §18.11 F10 framebuffer branch -- the map IS the deliverable; the kind
     // gate keeps every Tweftio consumer off it); record the mapping pid for
-    // the clunk-unmap. On OOM / invalid geometry / a non-weave Burrow, drop
-    // BOTH the guest mapping AND the pin. For a thread that is to die too: the
-    // space may live on, and no close would end a mapping that has no binding.
+    // the clunk-unmap. The geometry was judged with the kind, so all that can be
+    // refused here is the binding's own memory: drop BOTH the guest mapping AND
+    // the pin. For a thread that is to die too: the space may live on, and no
+    // close would end a mapping that has no binding.
     // A refused page table has taken the mapping out already, and its claim.
     struct weft_binding *b = filled != 0 ? NULL : weft_kind_maponly(kind)
         ? weft_binding_alloc_maponly(v, va, (u32)bsize, p->pid)
@@ -9587,7 +9588,7 @@ s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
         if (filled != -(int)T_E_NOMEM) (void)burrow_unmap_made(p, v, va, bsize);
         burrow_unref(v);
         retain_hold_put(pinned);
-        return filled != 0 ? filled : -1;
+        return filled != 0 ? filled : -T_E_NOMEM;
     }
     b->hold = pinned;
 

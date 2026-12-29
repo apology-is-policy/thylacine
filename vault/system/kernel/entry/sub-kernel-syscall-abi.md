@@ -1736,7 +1736,7 @@ had at the first touch, which has nobody to answer: at an account's limit it end
 | Call | Before | Now |
 |---|---|---|
 | `SYS_BURROW_ATTACH` (37) | the pages charged; tables at the touch | both charged; -12 for either, -1 for the rest as before |
-| `SYS_WEFT_MAP` (82) | -1, or -12 for a refused claim | -12 for the tables too; the share is used up by it |
+| `SYS_WEFT_MAP` (82) | -1, or -12 for a refused claim | -12 for the tables too; the share is used up by it. Since 2026-12-29 -12 for all that is want of room: the page budget for what others share in, no VMA, no addresses, no memory for the binding (S29-699, S29-788). -1 is a share that is none |
 | `SYS_LOOM_SETUP`, both kinds | -12 for the ring's pages | the same, and for its tables |
 | `SYS_DMA_MAP`, `SYS_MMIO_MAP`, `SYS_PCI_MAP_BAR` and its range form, `SYS_BURROW_FROM_HOSTMEM` | -1 for every refusal | -12 for the tables, -1 for the rest |
 | `SYS_JIT_CREATE_SEALED` (127) | -12 for the pages | the same, and for the tables |

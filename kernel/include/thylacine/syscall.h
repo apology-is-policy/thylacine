@@ -1794,8 +1794,9 @@ enum {
     //   failure (e.g. a server with no Tweft handler) / a bad share_id / a share
     //   that is not the server's to offer; -T_E_NOMEM when the caller has no room: its
     //   account or the pool refuses the claim or a page table, what others share in would
-    //   pass its page budget, or it has no VMA or no addresses left. The share is used up
-    //   then. Every leaf is in when the call returns, so no touch needs memory (ARCH 6.5).
+    //   pass its page budget, it has no VMA or no addresses left, or the kernel has no
+    //   memory for its record of the mapping. The share is used up then. Every leaf is in
+    //   when the call returns, so no touch needs memory (ARCH 6.5).
     //   The mapping can be written; no right is asked for, except of a confined Proc:
     //   -T_E_ACCES without the write right.
     SYS_WEFT_MAP = 82,     // arg: data_fd (x0), hint_va (x1)

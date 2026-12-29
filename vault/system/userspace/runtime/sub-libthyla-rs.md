@@ -1229,6 +1229,8 @@ error: wait preserves inflight on those errors, and neither getter can create a
 reference until the matching terminal CQE is consumed. Ordinary successful
 push/wait/pop use is unchanged apart from explicit Result handling. The separate
 Weft readiness header retains its atomic protocol.
+`WeftFlow::open` answers `NoMemory` where the kernel has no room for the ring's
+mapping, and `Io` where there is no ring to be had (S29-792, 2026-12-29).
 
 Actual Loom module compile-fail tests require unsafe registration and reject
 range alias/drop misuse. Actual Weft getters/wait are exercised with controlled

@@ -1899,7 +1899,7 @@ void proc_vma_uncharge(struct Proc *p);
 //   teardown sites), so the check + charge is atomic against sibling shares and
 //   the cap is EXACT. charge returns true (and adds npages) if the Proc is
 //   exempt OR the new total fits the space's page_budget; false (charging
-//   nothing) on exceed/overflow (the share fails clean, -1 -- the flow stays
+//   nothing) on exceed/overflow (the share fails clean, -ENOMEM -- the flow stays
 //   byte-copy / the surface map fails, never a box event). uncharge
 //   clamp-subtracts (never underflows past 0).
 bool proc_shared_map_charge(struct Proc *p, u32 npages);
