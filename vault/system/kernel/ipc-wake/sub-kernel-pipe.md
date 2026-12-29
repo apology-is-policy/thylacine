@@ -9,7 +9,7 @@ guarded-by: [inv-i9]
 validated-by: [spec-pipe, gate-smp]
 locks: [lock-pipe-ring, lock-poll-list]
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -166,6 +166,8 @@ is_read_end}`. Diagnostics: `pipe_total_allocated/freed` (ring-level; tests buil
 
 ## Concurrency
 
+- **A `CNBFRAME` write tells the pollers** of the read end as every other write does
+  (`pipe.a_frame_tells_the_reader`).
 - **`pipe_frame_fits(write_end, need, pw)`** (vote M65, 2026-12-02): the 9P
   transport's room sample for a pipe-backed mount's tx. Under `r->lock` it
   answers whether a whole frame of `need` bytes fits (`PIPE_BUF_SIZE - count

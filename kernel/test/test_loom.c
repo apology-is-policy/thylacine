@@ -19,6 +19,7 @@
 // spec's `reg`) + teardown (the spec's Teardown action) substrate.
 
 #include "test.h"
+#include "test_ear.h"
 
 #include <thylacine/9p_client.h>
 #include <thylacine/9p_transport_loopback.h>
@@ -144,8 +145,12 @@ static const char *loom_request_owner_fixture(void) {
     __atomic_store_n(&h->cq_head,1,__ATOMIC_RELEASE);
     struct loom_service_buffer_receipt *receipts=(void *)(l->ring_kva+l->receipt_off);
     receipts[0].lease=999;
-    RO(!loom_private_post_terminal(l,ref) && l->cq_tail==3 && h->cq_tail==3,
-       "committed success survives close with private CQ geometry");
+    struct test_ear ear;
+    test_ear_on(&ear,&l->cq_waiters);
+    rc=loom_private_post_terminal(l,ref);
+    const bool told=test_ear_off(&ear);
+    RO(!rc && l->cq_tail==3 && h->cq_tail==3,"committed success survives close with private CQ geometry");
+    RO(told,"the terminal wakes the consumer");
     struct loom_cqe *cq=(void *)(l->ring_kva+l->cqe_off);
     RO(cq[0].user_data==77 && cq[0].result==9 && !cq[0].flags && !receipts[0].lease,
        "terminal CQE exact and old receipt cleared");
@@ -3377,7 +3382,12 @@ static const char *loom_connect_cases(struct Loom *l, struct Proc *creator,
         LC(loom_private_protocol_release_unused(p)==-T_E_BUSY,"CONNECT bound owner cannot bypass cleanup");
         LC(loom_private_connect_prepare(l,scope,targets[0],88,1000,1,&duplicate)==-T_E_BUSY && !duplicate,
            "CONNECT duplicate destination refused");
-        LC(!loom_private_connect_publish(p,2),"CONNECT locked admission publishes");
+        struct test_ear ear;
+        test_ear_on(&ear,&p->admission.service->poll_list);
+        const int published=loom_private_connect_publish(p,2);
+        const bool told=test_ear_off(&ear);
+        LC(!published,"CONNECT locked admission publishes");
+        LC(told,"CONNECT tells the service's pollers");
         struct SrvService *svc=srv_lookup_in(reg,mode==1?"large":"small",5);
         LC(srv_backlog_depth(svc)==1 && !p->admission.conn->c2s.count &&
            l->service_nodes->nodes[scope.slot].state==LOOM_SERVICE_ADMITTED,
@@ -4153,8 +4163,13 @@ static const char *loom_operation_storage_case(struct Loom *l,struct Proc *creat
            "frontend native handshake exact copied completion");
         sq[1]=(struct loom_sqe){.opcode=LOOM_OP_SERVICE_CONNECT,.flags=LOOM_SQE_LINK,.user_data=902};
         indices[1]=1;__atomic_store_n(&h->sq_tail,2,__ATOMIC_RELEASE);
-        OS(loom_private_submit(l,creator,1)==1 && l->cq_tail==2 && cq[1].user_data==902 && cq[1].result==-T_E_INVAL,
+        struct test_ear ear;
+        test_ear_on(&ear,&l->cq_waiters);
+        const int refused=loom_private_submit(l,creator,1);
+        const bool told=test_ear_off(&ear);
+        OS(refused==1 && l->cq_tail==2 && cq[1].user_data==902 && cq[1].result==-T_E_INVAL,
            "frontend malformed shape returns one native CQ refusal");
+        OS(told,"the refusal wakes the consumer");
         u64 epoch=l->service_engine->change;
         __atomic_store_n(&h->cq_head,l->cq_tail,__ATOMIC_RELEASE);
         OS(loom_private_submit(l,creator,0)==0 && l->service_engine->change!=epoch,
@@ -4308,7 +4323,11 @@ static const char *loom_operation_storage_case(struct Loom *l,struct Proc *creat
     spin_unlock(&l->lock);
     OS(root_borrow && wire==op->protocol->client.session.root_fid,
        "root source borrow retains actual attached mapping");
+    struct test_ear ear;
+    test_ear_on(&ear,&l->cq_waiters);
     loom_handle_closed(l);
+    const bool told=test_ear_off(&ear);
+    OS(told,"the close tells who polls the ring");
     OS(loom_close_wait_state(l,LCLOSE_PARKED),"operation storage close parks on physical owner");
     OS(creator->as->page_count==baseline+2 && l->service_requests.records[op->request.index].owners==1 &&
        l->service_engine->entries[scope.slot].pins==1,
@@ -5392,4 +5411,31 @@ void test_loom_private_native_isolation(void) {
         const char *error=loom_protocol_fixture(kind);
         TEST_ASSERT(!error,error);
     }
+}
+
+// An SQE that has to wait for its turn posts nothing, and a sleeper hears of it all the same: it
+// may be the one that sends it on. An op in flight, which is not there, holds the DRAIN back.
+void test_loom_a_held_sqe_tells_the_sleepers(void) {
+    struct Loom *l = loom_create(4, 4, false);
+    TEST_ASSERT(l != NULL, "loom_create");
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    struct test_ear ear;
+    spin_lock(&l->lock);
+    l->async_inflight = 1;
+    spin_unlock(&l->lock);
+    loom_stage_sqe(l, 0, LOOM_OP_NOP, LOOM_SQE_DRAIN, 0, 0, 0x0DF5u);
+    __atomic_store_n(&h->sq_tail, 1u, __ATOMIC_RELEASE);
+    test_ear_on(&ear, &l->cq_waiters);
+    const int  took = loom_enter(l, 1, 0, LOOM_ENTER_NONBLOCK);
+    const bool told = test_ear_off(&ear);
+    const u32  held = l->cq_tail;
+    spin_lock(&l->lock);
+    l->async_inflight = 0;
+    spin_unlock(&l->lock);
+    (void)loom_enter(l, 0, 0, LOOM_ENTER_NONBLOCK);
+    const u32 ended = l->cq_tail;
+    loom_unref(l);
+    TEST_ASSERT(took == 1 && held == 0, "the SQE is taken and held");
+    TEST_ASSERT(told, "a sleeper hears of it");
+    TEST_EXPECT_EQ(ended, 1u, "control: with nothing in flight it goes");
 }

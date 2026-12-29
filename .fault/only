@@ -1,0 +1,2 @@
+kernel/cons.c:cons_tx_kick:cons_tx_poll_wake:1
+kernel/cons.c:cons_tx_poll_wake:wakeup:1

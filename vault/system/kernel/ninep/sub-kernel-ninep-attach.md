@@ -39,7 +39,9 @@ An op that may need room asks before it is sent. When the server answers ENOSPC,
 `p9_attached_closes_wait(a, n)` sleeps until entry n is done with, and the op is sent once more
 (FID-LIFECYCLE-DESIGN section 9; the callers are dev9p's). The waiters sleep on
 `closes_waiters`, each on a Rendez of its own. A waiter files its hook and then reads the count;
-`closer_serve` moves the count and then walks the list, holding the entry's reference (I-9).
+`closer_serve` moves the count and then walks the list, holding the entry's reference (I-9;
+`p9_closer.dying_close_delivers_tclunk` listens there, since a waiter that is not told goes on at the
+end of its nap).
 A job lets go (`release`) before its entry is counted: its reference can be the open's last, and then
 the file's Tclunk goes out there, ahead of the op that waits for the room it gives back
 (`p9_closer.an_old_runs_job_clunks_before_it_is_done`).

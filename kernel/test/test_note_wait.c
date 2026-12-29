@@ -753,6 +753,71 @@ void test_notewait_take_wakes_for_its_word(void) {
     TEST_ASSERT(nw_name_is(&g_nw_note, NOTE_NAME_USR1), "the note");
 }
 
+// A note that its taker gives back wakes who came to take one meanwhile: that wait looked
+// while the note was out. child_exit arms no latch, so the queue's list alone can tell it.
+void test_notewait_untake_wakes_another_taker(void) {
+    TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree must be empty at test entry");
+    struct Proc *p = nw_proc(false);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    nw_fake_on(p);
+    struct Note n;
+    int d = 0;
+    bool took = notes_post(p, NOTE_NAME_CHILD_EXIT, 42u, NULL, true) == 0 &&
+                notes_wait_take(&g_nw_fake, NW_CHILD, 0, &n, &d) == 0;
+    nw_reset(NW_CHILD, NW_CHILD, true, -1);
+    struct nw_run r;
+    bool started = nw_start(&r, p);
+    bool blocked = started && took && nw_until_blocked(&r);
+    if (blocked) notes_wait_untake(&g_nw_fake, d, &n);
+    bool done = blocked && nw_until_done();
+    u32 left = nw_queued(p);
+    g_nw_fake.proc = NULL;
+    nw_finish(&r);
+
+    TEST_ASSERT(started && blocked, "the second taker waits: the first has the note");
+    TEST_ASSERT(done, "given back, it wakes the second");
+    TEST_EXPECT_EQ(g_nw_rc, 0ll, "which takes it");
+    TEST_EXPECT_EQ(g_nw_note.arg, 42u, "the same note");
+    TEST_EXPECT_EQ(left, 0u, "once");
+}
+
+// A post that finds the queue near full writes over the note of its name, and wakes the
+// list all the same. The wait is a handler's own, whose thread no other wake may choose:
+// it looked while nobody caught the note, and a handler has come since.
+void test_notewait_a_coalesced_note_ends_a_wait(void) {
+    TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree must be empty at test entry");
+    struct Proc *p = nw_proc(true);
+    TEST_ASSERT(p != NULL, "proc_alloc");
+    TEST_EXPECT_EQ(sys_note_dispose_for_proc(p, NOTE_NAME_USR2, NOTE_DISP_CAUGHT, 0), 0ll, "row");
+    u32 filled = 0;
+    while (filled < NOTE_COALESCE_THRESHOLD &&
+           notes_post(p, NOTE_NAME_CHILD_EXIT, filled, NULL, true) == 0) filled++;
+    nw_reset(NW_CHILD | NW_USR2, NW_USR2, false, -1);
+    g_nw_in_handler = true;
+    struct nw_run r;
+    bool started = nw_start(&r, p);
+    bool blocked = started && nw_until_blocked(&r);
+    s64  row  = -1;
+    bool rode = false;
+    if (blocked) {
+        row = sys_note_dispose_for_proc(p, NOTE_NAME_CHILD_EXIT, NOTE_DISP_CAUGHT, 0);
+        for (u32 i = 0; i < 16u; i++) sched();
+        rode = g_nw_done == 0 && test_thread_sleeping(p, r.tid);
+        (void)notes_post(p, NOTE_NAME_CHILD_EXIT, 99u, NULL, true);
+    }
+    bool done = blocked && nw_until_done();
+    u32 left = nw_queued(p);
+    nw_finish(&r);
+
+    TEST_EXPECT_EQ(filled, NOTE_COALESCE_THRESHOLD, "the queue is near full");
+    TEST_ASSERT(started && blocked, "the wait stands over notes nobody catches");
+    TEST_EXPECT_EQ(row, 0ll, "a peer's handler");
+    TEST_ASSERT(rode, "an old note does not end it");
+    TEST_ASSERT(done, "the next one does");
+    TEST_EXPECT_EQ(g_nw_rc, NW_EINTR, "EINTR");
+    TEST_EXPECT_EQ(left, NOTE_COALESCE_THRESHOLD, "and took no slot of its own");
+}
+
 void test_notewait_take_times_out(void) {
     TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree must be empty at test entry");
     struct Proc *p = nw_proc(true);

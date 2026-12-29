@@ -155,6 +155,7 @@ void test_rendez_caught_wake_child_exit(void);
 void test_rendez_caught_wake_tty_susp(void);
 void test_rendez_caught_wake_tty_cont(void);
 void test_rendez_caught_wake_orphan_hup_cont(void);
+void test_rendez_each_post_wakes(void);
 void test_rendez_caught_note_one_unwind(void);
 void test_rendez_caught_note_tail_discards_and_releases(void);
 void test_rendez_restart_undone_on_refused_frame(void);
@@ -205,6 +206,7 @@ void test_smp_secondary_stack_guard_layout(void);
 void test_smp_push_onto_unarmed_secondary_arms_first(void);
 void test_proc_rfork_basic_smoke(void);
 void test_proc_rfork_exits_status(void);
+void test_proc_exec_turn_is_handed_on(void);
 void test_proc_rfork_stress_1000(void);
 void test_proc_cascading_rfork_wait_smoke(void);
 void test_proc_cascading_rfork_stress(void);
@@ -287,6 +289,7 @@ void test_proc_wait_packed_signalled(void);        // gcpark-b
 void test_proc_group_claim_decides_signal(void);    // gcpark-b
 void test_proc_wait_pid_syscall_packed_flag(void);  // gcpark-b
 void test_proc_job_stop_owner_algebra(void);
+void test_proc_job_steps_tell_the_waiters(void);
 void test_proc_job_stop_park_report_cont_live(void);
 void test_proc_job_stop_recycle(void);
 void test_proc_job_stop_preserves_torpor_wait(void);
@@ -495,6 +498,7 @@ void test_weft_reap_orphan_reclaimed(void);
 void test_weft_reap_live_session_untouched(void);
 void test_weft_reap_close_unregisters(void);
 void test_weft_reap_live_sweep_leaves_test_bindings(void);
+void test_weft_reap_a_first_binding_wakes_the_reaper(void);
 void test_weft_reap_refills_a_gpu_buffer(void);
 void test_weft_reap_refills_a_hostmem_range(void);
 void test_weft_reap_refill_at_cap_faults(void);
@@ -967,6 +971,7 @@ void test_loom_enter_takes_no_more_than_offered(void);
 void test_loom_link_binds_the_next_sqe(void);
 void test_loom_chain_costs_its_length(void);
 void test_loom_chain_moves_under_a_look(void);
+void test_loom_a_held_sqe_tells_the_sleepers(void);
 void test_loom_drain_waits_for_admitting(void);
 void test_loom_cq_waiter_wake(void);
 void test_loom_poll(void);
@@ -1084,6 +1089,8 @@ void test_notewait_suspend_handler_installed_late(void); // no handler when the 
 void test_notewait_suspend_bad_sp_keeps_eintr(void); // the tail refuses it: no re-issue
 void test_notewait_suspend_in_a_handler(void); // no nesting: the wait ends, the note waits
 void test_notewait_take_sleeps_until_posted(void); // the queue's hook wakes a masked taker
+void test_notewait_untake_wakes_another_taker(void); // a note given back is a post
+void test_notewait_a_coalesced_note_ends_a_wait(void); // no slot of its own, the same wake
 void test_notewait_take_wakes_for_its_word(void); // so does a note at the thread
 void test_notewait_take_times_out(void); // EAGAIN at the deadline
 void test_notewait_take_unwinds_for_another_note(void); // a handler owed ends the wait
@@ -1144,10 +1151,12 @@ void test_notes_direct_post_gates(void);
 void test_notes_direct_ignored_and_discarded(void);
 void test_notes_direct_candidate_discarded_delivers_nothing(void);
 void test_notes_direct_die_predicate(void);
+void test_notes_a_running_thread_is_kicked(void);
 void test_notes_direct_deliverable_takes_no_claim(void);
 void test_notes_direct_fallback_records_its_sender(void);
 void test_notes_direct_move_survives_a_full_ring(void);
 void test_notes_direct_unconsume_after_the_mark_goes_to_the_queue(void);
+void test_notes_direct_words_moved_wake_the_queue(void);
 void test_notes_usr_notes_die_apart(void);
 void test_notes_family_past_the_first_byte(void);
 void test_notes_every_direct_family_fits_past_a_full_ring(void);
@@ -1358,9 +1367,15 @@ void test_cons_blocking_read_wakeup(void);
 void test_cons_tx_role_serializes_writers(void);
 void test_cons_kernel_writer_bracket(void);              // #152
 void test_cons_tx_room_wait_and_deadline(void);
+void test_cons_tx_flush_wakes_the_writer(void);
 void test_cons_caught_note_ends_read(void);
 void test_cons_caught_note_ends_frozen_read(void);
 void test_cons_caught_note_ends_slot_wait(void);
+void test_cons_what_is_said_goes_out(void);
+void test_cons_line_gives_a_writer_its_room(void);
+void test_cons_manager_is_woken(void);
+void test_cons_drain_reader_is_woken(void);
+void test_cons_slot_goes_to_the_next_reader(void);
 void test_cons_caught_note_ends_write_waits(void);
 void test_cons_caught_note_ends_room_wait(void);
 void test_cons_short_write_mirrors_what_went_out(void);
@@ -1391,6 +1406,7 @@ void test_cons_line_waits_for_its_room(void);
 void test_cons_line_on_a_wire_that_stands(void);
 void test_cons_ring_and_record(void);
 void test_cons_ring_empties_by_the_clock(void);
+void test_cons_a_byte_left_wakes_the_clock(void);
 void test_cons_sys_puts_is_the_log(void);
 void test_cons_rx_side_sak_and_intr_behind_full_ring(void);
 void test_cons_rx_side_cooked_intr_in_order(void);
@@ -1972,6 +1988,9 @@ void test_srvconn_ring_capacity(void);
 void test_srvconn_nonblocking_backpressure(void);
 void test_srvconn_recv_blocks_then_wakes(void);
 void test_srvconn_recv_deadline_timeout(void);
+void test_srvconn_each_move_tells_the_pollers(void);
+void test_srvconn_what_ends_a_clients_write(void);
+void test_srvconn_a_try_wakes_a_blocked_reader(void);
 void test_srvconn_teardown_eofs(void);
 void test_srvconn_teardown_wakes_blocked(void);
 void test_srvconn_server_send_blocks_then_drain_wakes(void);
@@ -2066,6 +2085,7 @@ void test_irqfwd_wait_wakes_on_sgi(void);
 void test_irqfwd_collapses_concurrent_fires(void);
 void test_irqfwd_second_waiter_refused(void);
 void test_irqfwd_detached_dispatch(void);
+void test_irqfwd_a_fire_wakes_the_sleeper(void);
 void test_irqfwd_level_mask_ack(void);
 void test_irqfwd_level_line_opens_over_nothing(void);
 void test_irqfwd_wait_timeout(void);
@@ -2088,6 +2108,7 @@ void test_pci_irq_shared_tickets(void);
 void test_pci_intx_recovery(void);
 void test_pci_intx_close_dispatch(void);
 void test_pci_irq_poll(void);
+void test_pci_irq_wakes_the_sleeper(void);
 void test_pci_msi_allocator(void);
 void test_pci_restart_placement(void);
 void test_pci_msix_rng(void);
@@ -2412,6 +2433,8 @@ void test_9p_client_loom_enter_wakes_when_role_frees(void);
 void test_9p_client_loom_enter_reads_every_client(void);
 void test_9p_client_loom_enter_partial_set_rescans(void);
 void test_9p_client_loom_sqpoll_parks_on_a_held_role(void);
+void test_9p_client_loom_each_step_tells_the_sleepers(void);
+void test_9p_client_death_tells_the_role_waiters(void);
 void test_9p_client_loom_enter_sees_a_sibling_submit(void);
 void test_9p_client_pump_ready_never_waits_inside_a_frame(void);
 void test_9p_client_frame_for_nobody_is_told_four_times(void);
@@ -2542,6 +2565,8 @@ bool test_tsleep_owns_thread(const struct test_dying *d);
 bool test_9p_client_release_knobs(void);
 void test_dev9p_poll_gc_flushes_with_the_unlink(void);
 void test_dev9p_poll_reads_every_client(void);
+void test_dev9p_poll_an_answer_ends_the_settle(void);
+void test_dev9p_poll_kthread_hears_of_others(void);
 void test_dev9p_rename(void);
 void test_dev9p_rename_two_sessions(void);
 void test_dev9p_rename_in_dirs_two_devs(void);
@@ -2803,6 +2828,7 @@ void test_pipe_close_one_end_keeps_other_alive(void);
 void test_pipe_close_both_ends_frees_ring(void);
 void test_pipe_compose_with_spoor_transport(void);
 void test_pipe_cnbframe_atomic_nonblocking(void);
+void test_pipe_a_frame_tells_the_reader(void);
 void test_pipe_hangup_write_ends_the_stream(void);
 void test_pipe_cnbframe_refusal_posts_no_note(void);
 void test_pipe_tx_with_no_reader_is_a_gone_peer(void);

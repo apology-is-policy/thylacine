@@ -2498,6 +2498,42 @@ void test_notes_direct_candidate_discarded_delivers_nothing(void) {
     dn_free(p);
 }
 
+// A thread that runs meets a note at its next interrupt, and a kick makes that now, where the
+// tick would let it wait. The suite sends no such IPI: what is seen here is that one is asked for.
+void test_notes_a_running_thread_is_kicked(void) {
+    enum { ALL_FATAL, ALL_CAUGHT, ONE_FATAL, ONE_CAUGHT, ONE_QUEUED, LEGS };
+    static const char *const what[LEGS] = {
+        "a note that ends the Proc kicks its threads",
+        "a caught note kicks the thread that is to take it",
+        "a fatal note for one thread kicks that one",
+        "a caught note for one thread kicks that one",
+        "so does one that the Proc reads from its descriptor",
+    };
+    int rc[LEGS];
+    u32 kicks[LEGS];
+    for (u32 leg = 0; leg < LEGS; leg++) {
+        struct Proc *p = dn_proc();
+        TEST_ASSERT(p != NULL, "proc_alloc succeeded");
+        if (leg == ALL_CAUGHT || leg == ONE_CAUGHT) p->handler_va = DN_HANDLER_VA;
+        if (leg == ONE_QUEUED) notes_mark_self_managing(p);
+        g_dn_b.note_mask = NOTE_MASK_SUPPORTED;     // so that a caught note has one taker
+        (void)sched_kick_watch_for_test(&g_dn_a);
+        if (leg >= ONE_FATAL) {
+            rc[leg] = proc_note_thread(p, DN_TID_A, NOTE_NAME_TERM, NULL);
+        } else {
+            rc[leg] = notes_post(p, NOTE_NAME_INTERRUPT, 0u, NULL, true);
+            proc_interrupt_terminate_wake(p);
+            proc_caught_note_wake(p);
+        }
+        kicks[leg] = sched_kick_watch_for_test(NULL);
+        dn_free(p);
+    }
+    for (u32 leg = 0; leg < LEGS; leg++) {
+        TEST_EXPECT_EQ(rc[leg], 0, "the post is taken");
+        TEST_EXPECT_EQ(kicks[leg], 1u, what[leg]);
+    }
+}
+
 // A note whose default ends the Proc, read at the moment of asking, for this thread.
 void test_notes_direct_die_predicate(void) {
     struct Proc *p = dn_proc();
@@ -2713,6 +2749,28 @@ void test_notes_direct_move_survives_a_full_ring(void) {
     TEST_ASSERT(dn_same_name(n.name, NOTE_NAME_TERM), "named term");
     TEST_EXPECT_EQ(p->notes->count, 0u, "drained again");
     dn_free(p);
+}
+
+// What the open of a notes fd moves from the words to the queue wakes the queue's list: a
+// peer may wait there in SYS_NOTE_WAIT for a note that was another thread's until now.
+void test_notes_direct_words_moved_wake_the_queue(void) {
+    struct Rendez r;
+    struct poll_waiter pw;
+    bool ready[2] = { false, false };
+    for (u32 leg = 0; leg < 2u; leg++) {        // leg 0 has nothing to move
+        struct Proc *p = dn_proc();
+        TEST_ASSERT(p != NULL, "proc_alloc succeeded");
+        if (leg) (void)proc_note_thread(p, DN_TID_A, NOTE_NAME_USR1, NULL);
+        rendez_init(&r);
+        poll_waiter_init(&pw, &r);
+        poll_waiter_list_register(&p->notes->poll_list, &pw);
+        notes_mark_self_managing(p);
+        ready[leg] = pw.ready;
+        poll_waiter_list_unregister(&pw);
+        dn_free(p);
+    }
+    TEST_ASSERT(!ready[0], "the open alone wakes nobody");
+    TEST_ASSERT(ready[1], "a note that it moves does");
 }
 
 // A consumed direct note goes back when its frame's push faults. If a peer opened the

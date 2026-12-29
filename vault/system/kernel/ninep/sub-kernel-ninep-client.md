@@ -980,7 +980,8 @@ The discipline lives in [[lock-9p-client-c-lock]]; load-bearing here:
   waiter parked in place re-slept on resume without re-electing, after a
   departing reader had skipped it as stopped.
 - A handoff that leaves the role free and undesignated wakes
-  `role_waiters_list`, as does the session's death. Its hooks are registered
+  `role_waiters_list`, as does the session's death
+  (`9p_client.death_tells_the_role_waiters`). Its hooks are registered
   under `c->lock` against a `reader_active` sample taken there, and every
   release of the role runs the handoff under `c->lock`: register-then-observe.
   A hook on a FREE role goes on the transport's readiness list instead, filed
