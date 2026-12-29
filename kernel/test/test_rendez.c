@@ -756,6 +756,70 @@ static void intr_job_stop_sleeper(struct Rendez *r) {
     (void)wakeup(r);
 }
 
+// A thread that others wait for puts a stop off (Thread.stop_held): the stop's wake finds
+// it asleep and it sleeps on, in sleep() and in tsleep(), until what it waits for comes.
+// The first sleep behind that parks for the stop.
+// (tsleep with no deadline is sleep's loop, so the timed round has one, past every wait here.)
+#define HELD_FAR_NS (600ull * 1000000000ull)
+static volatile bool g_held_go;
+static bool          g_held_timed;
+static int held_cond(void *arg) { (void)arg; return g_held_go ? 1 : 0; }
+
+static void held_consumer_entry(void) {
+    current_thread()->stop_held = true;
+    g_intr_run_cnt++;                            // -> 1
+    g_intr_sleep_rc = g_held_timed
+        ? (tsleep(&g_intr_rendez, held_cond, NULL, timer_now_ns() + HELD_FAR_NS) == TSLEEP_AWOKEN
+               ? SLEEP_OK : SLEEP_INTR)
+        : sleep(&g_intr_rendez, held_cond, NULL);
+    current_thread()->stop_held = false;
+    g_intr_run_cnt++;                            // -> 2
+    (void)sleep(&g_intr_rendez, death_cond_false, NULL);
+    test_thread_park_terminal(&g_intr_exited);
+}
+
+void test_rendez_a_held_stop_parks_no_sleep(void) {
+    for (u32 i = 0; i < 2; i++) {
+        g_intr_run_cnt  = 0;
+        g_intr_sleep_rc = 0x7fffffff;
+        g_intr_exited   = false;
+        g_intr_unhooked = false;
+        g_held_go       = false;
+        g_held_timed    = i != 0;
+        rendez_init(&g_intr_rendez);
+        g_intr_proc = proc_alloc();
+        TEST_ASSERT(g_intr_proc != NULL, "proc_alloc failed");
+        struct Thread *consumer = thread_create(g_intr_proc, held_consumer_entry);
+        TEST_ASSERT(consumer != NULL, "thread_create(consumer) failed");
+        int ctid = consumer->tid;
+        ready(consumer);
+        TEST_YIELD_UNTIL_SOFT(intr_consumer_parked_on(ctid, &g_intr_rendez));
+        bool slept = intr_consumer_parked_on(ctid, &g_intr_rendez);
+        u64  since = intr_stamp(ctid);
+
+        intr_job_stop_sleeper(&g_intr_rendez);
+        TEST_YIELD_UNTIL_SOFT(intr_stamp(ctid) != since &&
+                              (intr_consumer_parked_on(ctid, &g_intr_rendez) || intr_consumer_stop_parked(ctid)));
+        bool woken   = intr_stamp(ctid) != since;
+        bool reslept = g_intr_run_cnt == 1u && intr_consumer_parked_on(ctid, &g_intr_rendez);
+        g_held_go = true;
+        (void)wakeup(&g_intr_rendez);
+        TEST_YIELD_UNTIL_SOFT(g_intr_run_cnt >= 2u && intr_consumer_stop_parked(ctid));
+        u32  ran    = g_intr_run_cnt;
+        bool parked = intr_consumer_stop_parked(ctid);
+        __atomic_store_n(&g_intr_proc->job_stop_req, 0, __ATOMIC_RELEASE);
+        test_thread_wake(g_intr_proc, ctid, true);
+        intr_consumer_kill_reap(ctid);
+
+        TEST_ASSERT(slept, "premise: the thread sleeps");
+        TEST_ASSERT(woken, "premise: the stop woke it");
+        TEST_ASSERT(reslept, "it sleeps on for what it waits for");
+        TEST_EXPECT_EQ(ran, 2u, "which ends the sleep, though the stop stands");
+        TEST_EXPECT_EQ(g_intr_sleep_rc, SLEEP_OK, "as if there were none");
+        TEST_ASSERT(parked, "and the next sleep parks for it");
+    }
+}
+
 // The nested stop park (DEBUG-FS-DESIGN 5c.2): a thread asleep in an ordinary
 // sleep is stopped and detours to park on its own debug_rendez. A latch lands:
 // the thread stays stopped. Once the stop clears, the ordinary sleep re-checks,

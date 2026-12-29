@@ -65,9 +65,9 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**875 owned · 34 unowned · 909 files (96% owned) · ~13491 unswept lines.**
+**877 owned · 34 unowned · 911 files (96% owned) · ~13491 unswept lines.**
 
-Excluded as harness and counted here rather than dropped: **108 files, ~56762 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
+Excluded as harness and counted here rather than dropped: **108 files, ~56788 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
 | area | owned | unowned | unswept lines |
 |---|---:|---:|---:|
@@ -76,7 +76,7 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56762 li
 | usr/pouch-hello | 32 | 12 | 1640 |
 | kernel | 214 | 10 | 1241 |
 | usr/gl-sdl-prove | 0 | 1 | 333 |
-| usr/halcyond | 50 | 1 | 215 |
+| usr/halcyond | 51 | 1 | 215 |
 | usr/libthyla-rs | 40 | 1 | 196 |
 | usr/corvus | 9 | 1 | 134 |
 | usr/lib | 147 | 1 | 72 |
@@ -100,7 +100,7 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56762 li
 | usr/https | 1 | 0 | 0 |
 | usr/imperium | 1 | 0 | 0 |
 | usr/joey | 1 | 0 | 0 |
-| usr/kaua-term | 4 | 0 | 0 |
+| usr/kaua-term | 5 | 0 | 0 |
 | usr/lantern | 4 | 0 | 0 |
 | usr/lictor | 40 | 0 | 0 |
 | usr/login | 1 | 0 | 0 |

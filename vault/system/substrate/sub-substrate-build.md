@@ -857,8 +857,8 @@ pane's limit). `configs/ci.config` selects a serial shell for existing
 interactive scenarios; the default profile starts the Halcyon session.
 Use an explicit `HALCYON_SESSION=y` override for graphical session gates.
 
-Every bake's pool also carries the symlink prover's fixture at
-`/lib/pouch-links` (B-3f', 2026-10-20): the files `target` and `sub/leaf` and
+The pool of a developer's image, and not of one for people (`tools/people-image.list`), also carries `/var/lib/power-cut`, three files that
+`ls-power-cut` writes to, and the symlink prover's fixture at `/lib/pouch-links` (B-3f', 2026-10-20): the files `target` and `sub/leaf` and
 real links of each shape the prover reads -- `live -> target`,
 `dead -> nosuch`, `dir -> sub`, `abs -> /lib/pouch-links/target`,
 `loop -> loop` and `chain -> live` -- the dangling `long`, whose target is

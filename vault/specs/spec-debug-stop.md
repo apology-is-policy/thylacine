@@ -7,6 +7,8 @@ pins: [inv-i39, inv-i9, inv-i24]
 cfgs:
   - "debug_stop.cfg -- clean: Safety (TypeOk + NoLostStop + NoEL0AfterStopped + ExactlyOnceResume + StopImpliesOwned + NoEL0WhileHeld + SpawnReturnsAfterBirth) + EventuallyAllDead + EventuallyResumed + EventuallyLaunchedDies + EventuallyStopSettles + NoEretIntoDeath + ParkEndsOnlyInDeath (the birth ones vacuous without HELD)"
   - "debug_stop_held.cfg -- clean, the birth hold: the above + EventuallyHoldResolved + BirthWaitReleases + HoldMonotone"
+  - "debug_stop_flush.cfg -- clean, a Thread that sends held bytes: the wait for the server puts a stop off, and the call parks between two flushes; every property of debug_stop.cfg"
+  - "debug_stop_flush_silent.cfg -- clean, the same with a server that never answers: the above without EventuallyStopSettles"
   - "debug_stop_buggy_park_before_die.cfg -- the stop checked before the die-check: DeathWinsOverStop broken"
   - "debug_stop_buggy_lost_stop.cfg -- NoLostStop violated"
   - "debug_stop_buggy_double_wake.cfg -- ExactlyOnceResume violated"
@@ -24,9 +26,11 @@ cfgs:
   - "debug_stop_buggy_tail_latch_erets.cfg -- NoLostStop violated: an interrupt latched at the tail's park returns it, and a confirmed-stopped Thread runs"
   - "debug_stop_buggy_latch_ends_stop.cfg -- ParkEndsOnlyInDeath violated: the park ends a Thread for a latched interrupt (the pre-5g birth rule)"
   - "debug_stop_buggy_spawner_latch_returns.cfg -- SpawnReturnsAfterBirth violated: the spawner's own interrupt returns its birth wait before the child is born"
-gate: "any change to the stop/park/resume protocol, the attach-slot lifetime, the tail ordering of the die-check against the stop-check, the birth park, the hold's writers, the held spawn's wait, or the death-only park sleep"
+  - "debug_stop_buggy_call_steps_past_stop.cfg -- EventuallyStopSettles violated: between two flushes the call looks for a death alone"
+  - "debug_stop_buggy_server_silent.cfg -- EventuallyStopSettles violated: no fault of the kernel, the settling rests on the server's answer"
+gate: "any change to the stop/park/resume protocol, whoever sets a thread's stop_held, the attach-slot lifetime, the tail ordering of the die-check against the stop-check, the birth park, the hold's writers, the held spawn's wait, or the death-only park sleep"
 created: 2026-08-02
-updated: 2026-10-06
+updated: 2026-12-29
 ---
 ## Abstraction
 
@@ -176,10 +180,24 @@ with a detach could set the flag *after* the detach's resume cleared it — park
 a target with no debugger left to release it. The fix routes every fire through
 the gated path; the cfg pins it.
 
+## A flush under a stop (2026-12-29)
+
+A stop wakes every sleeper and drives it to its park, but for one: a Thread that
+sends a file's held bytes keeps the flusher's place, others wait for that, and so it sleeps on until
+its server has answered (DEBUG-FS-DESIGN 5c.8; [[sub-kernel-ninep-dev9p]]). Until audit round 56C the model had
+no such Thread, and the design said that none was needed. `Flushers` are the Threads that may be in one:
+`flush` is the wait, which a stop does not move and a death ends, and `step` the moment between two flushes of
+one call, where nothing is held and the call parks.
+
+The answer's fairness is an assumption about the server, so the model has it both ways. With it, every
+property of the clean cfg holds. Without it, a stop never settles, and everything else holds, a kill first of
+all. The fourth cfg is the defect that the round found in the code: a call that looks for no stop between two
+flushes puts it off with each.
+
 ## Note on the cfg count
 
-The tree carries 19 cfgs, two clean and seventeen buggy, and scripture counts
-the same (DEBUG-FS-DESIGN section 6, ARCHITECTURE's spec table, 2026-09-30).
+The tree carries 25 cfgs, five clean and twenty buggy, as `specs/SPEC-TO-CODE.md` counts them
+(2026-12-29).
 The earlier drift ran the other way: section 6 listed six buggy cfgs while the
 tree carried seven, because `exitkill_ignored` landed without the list being
 re-derived. Each count in `specs/SPEC-TO-CODE.md` is a single-worker TLC run,

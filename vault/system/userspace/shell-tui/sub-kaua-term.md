@@ -5,6 +5,7 @@ title: "kaua-term — the crash-isolated per-tile terminal and its record stream
 parent: moc-userspace-shell-tui
 code:
   - usr/kaua-term/src/cmdline.rs
+  - usr/kaua-term/src/key.rs
   - usr/kaua-term/src/lib.rs
   - usr/kaua-term/src/wire.rs
   - usr/kaua-term/src/main.rs
@@ -213,6 +214,20 @@ every half second. A room never shrinks: a pane that was split can have its size
 A rehearsal of the costliest output on a scratch terminal came first (179c4fada) and is gone: it relied on what the heap
 happens to keep, and round 15 found output that it had not rehearsed.
 
+**One table says what a key is to a program (`key.rs`).** `map_key` turns the
+compositor's key event (evdev code, composed rune, modifiers) into a `KeyEvent`;
+`encode_key` makes the bytes. A rune holds its Shift and Ctrl already and keeps
+Alt only where a parser reads ESC before it as Alt. A key without a rune (the
+arrows, Home, End, the page keys, Insert, Delete, F1 to F12) carries all three,
+named in its own sequence; Shift+Tab is `BackTab`. halcyond sends the `KeyEvent`
+down to a tile's terminal, which knows DECCKM. The console renderers, halcyond's
+and [[sub-aurora]], write `key_bytes` to `/dev/consfeed`: the same bytes, with the
+cursor keys always in their normal form. Until 2026-12-28 there were three such
+tables, and none of them knew a function key. The consoles' two knew no modifier:
+Alt with a letter typed the letter there and is ESC and the letter now, as in a
+tile. A line that the kernel edits (a login name, a passphrase, `cat`) takes such
+bytes as text; login says so when it refuses one.
+
 ## Data structures
 
 `Record` = `CellDiff { changed: Vec<(u16,u16,Cell)>, cursor, wrapped,
@@ -240,7 +255,9 @@ The bin's shared state: libthyla-rs's growable `ThylaAlloc` ([[sub-thyla-heap]];
 until B-1c a fixed 32 MiB `ThylaAllocN`, because the 4 MiB default could not hold
 one capped `ScrollOff` and its two serializations -- B-F4),
 `typed: Mutex<Typed>`, what the master has not taken ([[sub-ptyhold]]),
-`resize: Mutex<Resize>`, a size and the room for it, and a relaxed atomic, `app_cursor`. The input thread offers it
+`resize: Mutex<Resize>`, a size and the room for it, `palette: Mutex<Option<Palette>>`, the
+last one posted, and two atomics: `app_cursor`, relaxed, and `binding`, the identity that
+both threads swap (`rebind`, `unbind`). The input thread offers it
 again while it listens, so a resize or a `^C` behind a refused key is not held up. The
 output thread's replies go behind what is held; with nothing held they are written at
 once, with 200 tries, for the input thread may be asleep.
@@ -252,7 +269,11 @@ input thread's key writes against the output thread's terminal replies (CPR,
 DSR, DA); a reply interleaved mid-keystroke would corrupt the app's stdin.
 Master reads are lock-free. `app_cursor` (the input thread's key-encoding mode) is benign by
 design: a late observation costs one frame and self-corrects. `resize` is held for a swap only; a
-room that is replaced before it was fetched is freed outside it. A
+room that is replaced before it was fetched is freed outside it. `palette` is held for a move of 18
+colours: a palette crosses whole, and of several posted the last counts. In 18 atomics with a flag
+behind them the output thread could read half of one and half of the next, and
+`Vt::set_palette`, which goes by the value of a colour, would have made one colour of two for
+good. No test holds this: the hand-over is in the program, not in the crate's library. A
 zero-count master write is back-pressure: what is refused is held, and the lock is
 let go between two offers. Only a reply with nothing held is written with 200 tries a
 millisecond apart under the lock (B-F8).

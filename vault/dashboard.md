@@ -114,12 +114,12 @@ Generated — do not edit between the markers (`quaestor render`).
 
 ## Recent changes
 
+- 2026-12-29 [[chg-2026-12-29-a-theme-picked-while-a-program-prints]] — A theme picked while a program prints is whole
+- 2026-12-29 [[chg-2026-12-29-the-hour-test-says-whose-time-it-was]] — The hour test says whose time it was
+- 2026-12-29 [[chg-2026-12-29-what-a-review-found-in-the-one-flow]] — What a review found in the one flow and the themes
 - 2026-12-28 [[chg-2026-12-28-a-held-key-is-a-repeat]] — A press of a key that is down goes on as a repeat, so a held chord acts once
 - 2026-12-28 [[chg-2026-12-28-a-last-line-without-a-line-break-is-seen]] — A command's last line without a line break is seen
+- 2026-12-28 [[chg-2026-12-28-a-narrower-screen-keeps-the-cursor-s-line]] — A narrower screen keeps the end of the cursor's line
 - 2026-12-28 [[chg-2026-12-28-a-raspberry-pi-under-the-kernel]] — What a Raspberry Pi 4 needs and QEMU's virt has not: random numbers, CPUs, a second kind of console, an end
 - 2026-12-28 [[chg-2026-12-28-a-removed-programs-file-is-let-go]] — The image cache lets go of a file that lost its name
-- 2026-12-28 [[chg-2026-12-28-an-hour-with-the-mac-app]] — A key with Command is the guest's before it is macOS's, and a test uses the Mac app for an hour
-- 2026-12-28 [[chg-2026-12-28-one-reader-of-the-tree]] — One reader of the device tree, and a tree that is checked whole
-- 2026-12-28 [[chg-2026-12-28-the-boot-stands-on-the-boards-own-tree]] — The first map, the entry and every device by the board's own tree
-- 2026-12-28 [[chg-2026-12-28-the-direct-map-is-the-map-of-memory]] — One map of a board's memory, and a direct map that is made from it
 <!-- generated:end -->

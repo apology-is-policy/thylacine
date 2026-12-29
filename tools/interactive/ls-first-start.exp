@@ -31,6 +31,7 @@ set ::env(THYLACINE_ACCEL) hvf
 source [file join [file dirname [info script]] lib.exp]
 
 lc_require_image {noowner}
+lc_saves_when_asked
 
 # The longest name that is taken, with every kind of character: the kernel holds the names of the
 # user's services to a length, and a name that is too long for one founds a system nobody can use.

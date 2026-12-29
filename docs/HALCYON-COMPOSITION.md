@@ -96,7 +96,7 @@ correct, not a mistake to fix — see HALCYON-VISUAL.md §7's rationale before
 | Any `hdr` → the content under it | 2px (the heading's own bottom margin) |
 | Prose paragraph → prose paragraph | 2px each side (4px total gap) by default |
 | → `rule` (`<hr>`, BEACON.md §3) | 8px top, 8px bottom |
-| Block → block (`.hal-block`) | 6px |
+| Block → block (`.hal-block`) | 6px; in a session tile only behind a failed command's exit (HALCYON.md, "One flow") |
 | Two-column list (e.g. a loaded-systems table) | 4–6px block margin; 28px gap between columns; 3px gap between rows |
 
 **Tightening a related pair.** Two lines that read as one unit — a title's

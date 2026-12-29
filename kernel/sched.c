@@ -2328,7 +2328,7 @@ static int sleep_common(struct Rendez *r, int (*cond)(void *arg), void *arg,
         // then unwinds for it if this wait is one that does, and a death-only
         // wait leaves it for its caller's tail (DEBUG-FS-DESIGN 5g).
         // specs/debug_stop.tla StopWakesSleeper; pty_stop.tla stopOwners.
-        if (r != &t->debug_rendez && t->proc && proc_stop_requested(t->proc)) {
+        if (r != &t->debug_rendez && thread_stop_requested(t)) {
             // 8c-3 (#89; DEBUG-FS-DESIGN 5c.6): the elected 9P reader sets
             // stop_unwinds for its whole blocking recv. A stop must NOT park it in
             // place here -- it holds reader_active, and a parked reader freezes
@@ -2580,7 +2580,7 @@ static int tsleep_common(struct Rendez *r, int (*cond)(void *arg), void *arg,
         // debugger-freeze / Ctrl-Z-freeze semantics; a timed wait timing out is a
         // legal outcome). Same I-9 register-then-observe + DEATH-WINS +
         // no-recursion reasoning as sleep()'s detour.
-        if (r != &t->debug_rendez && t->proc && proc_stop_requested(t->proc)) {
+        if (r != &t->debug_rendez && thread_stop_requested(t)) {
             // 8c-3 (#89): the tsleep twin of sleep()'s stop_unwinds branch. The
             // 9P reader's recv (srvconn_client_recv) is a deadline-bounded tsleep;
             // when stop_unwinds is set, UNWIND at any byte (return TSLEEP_INTR, which
