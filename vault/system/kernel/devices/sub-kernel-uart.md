@@ -19,7 +19,7 @@ design:
   - "docs/ARCHITECTURE.md section 23.5"
   - "docs/TRUSTED-PATH.md"
 created: 2026-09-06
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -337,7 +337,8 @@ loop masks or unmasks.
   drain (`uart_tx_try_putc` + the cons TX ring) is the buffered path that did
   land.
 - **The test hooks** (`uart_test_tx_stall`, `uart_test_tx_sink` for a wire that takes some
-  bytes in each wait or stands, `uart_selftest_tx_bounded`) live in the production file for
+  bytes in each wait or stands, `uart_test_tx_takes` for how many a stalled one still takes, `uart_test_tx_sunk` for what it has taken,
+  `uart_selftest_tx_bounded`) live in the production file for
   access to the static base and PL011 offsets — the same precedent as other test-only hooks in
   production files. An extinction holds the ring's lock for good, so the sink is off under one.
 

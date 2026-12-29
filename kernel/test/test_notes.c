@@ -26,6 +26,7 @@
 //   notes.peek_does_not_pop           — peek leaves count unchanged
 
 #include "test.h"
+#include "test_ear.h"
 
 #include <thylacine/dev.h>
 #include <thylacine/notes.h>
@@ -2498,6 +2499,42 @@ void test_notes_direct_candidate_discarded_delivers_nothing(void) {
     dn_free(p);
 }
 
+// A thread that runs meets a note at its next interrupt, and a kick makes that now, where the
+// tick would let it wait. The suite sends no such IPI: what is seen here is that one is asked for.
+void test_notes_a_running_thread_is_kicked(void) {
+    enum { ALL_FATAL, ALL_CAUGHT, ONE_FATAL, ONE_CAUGHT, ONE_QUEUED, LEGS };
+    static const char *const what[LEGS] = {
+        "a note that ends the Proc kicks its threads",
+        "a caught note kicks the thread that is to take it",
+        "a fatal note for one thread kicks that one",
+        "a caught note for one thread kicks that one",
+        "so does one that the Proc reads from its descriptor",
+    };
+    int rc[LEGS];
+    u32 kicks[LEGS];
+    for (u32 leg = 0; leg < LEGS; leg++) {
+        struct Proc *p = dn_proc();
+        TEST_ASSERT(p != NULL, "proc_alloc succeeded");
+        if (leg == ALL_CAUGHT || leg == ONE_CAUGHT) p->handler_va = DN_HANDLER_VA;
+        if (leg == ONE_QUEUED) notes_mark_self_managing(p);
+        g_dn_b.note_mask = NOTE_MASK_SUPPORTED;     // so that a caught note has one taker
+        (void)sched_kick_watch_for_test(&g_dn_a);
+        if (leg >= ONE_FATAL) {
+            rc[leg] = proc_note_thread(p, DN_TID_A, NOTE_NAME_TERM, NULL);
+        } else {
+            rc[leg] = notes_post(p, NOTE_NAME_INTERRUPT, 0u, NULL, true);
+            proc_interrupt_terminate_wake(p);
+            proc_caught_note_wake(p);
+        }
+        kicks[leg] = sched_kick_watch_for_test(NULL);
+        dn_free(p);
+    }
+    for (u32 leg = 0; leg < LEGS; leg++) {
+        TEST_EXPECT_EQ(rc[leg], 0, "the post is taken");
+        TEST_EXPECT_EQ(kicks[leg], 1u, what[leg]);
+    }
+}
+
 // A note whose default ends the Proc, read at the moment of asking, for this thread.
 void test_notes_direct_die_predicate(void) {
     struct Proc *p = dn_proc();
@@ -2715,6 +2752,28 @@ void test_notes_direct_move_survives_a_full_ring(void) {
     dn_free(p);
 }
 
+// What the open of a notes fd moves from the words to the queue wakes the queue's list: a
+// peer may wait there in SYS_NOTE_WAIT for a note that was another thread's until now.
+void test_notes_direct_words_moved_wake_the_queue(void) {
+    struct Rendez r;
+    struct poll_waiter pw;
+    bool ready[2] = { false, false };
+    for (u32 leg = 0; leg < 2u; leg++) {        // leg 0 has nothing to move
+        struct Proc *p = dn_proc();
+        TEST_ASSERT(p != NULL, "proc_alloc succeeded");
+        if (leg) (void)proc_note_thread(p, DN_TID_A, NOTE_NAME_USR1, NULL);
+        rendez_init(&r);
+        poll_waiter_init(&pw, &r);
+        poll_waiter_list_register(&p->notes->poll_list, &pw);
+        notes_mark_self_managing(p);
+        ready[leg] = pw.ready;
+        poll_waiter_list_unregister(&pw);
+        dn_free(p);
+    }
+    TEST_ASSERT(!ready[0], "the open alone wakes nobody");
+    TEST_ASSERT(ready[1], "a note that it moves does");
+}
+
 // A consumed direct note goes back when its frame's push faults. If a peer opened the
 // note fd while it was out, nothing will ever read a word again, so it goes to the queue.
 void test_notes_direct_unconsume_after_the_mark_goes_to_the_queue(void) {
@@ -2740,6 +2799,50 @@ void test_notes_direct_unconsume_after_the_mark_goes_to_the_queue(void) {
     TEST_EXPECT_EQ(dn_word(&g_dn_a), 0u, "after the mark no word holds it");
     TEST_EXPECT_EQ(ndflt_note_count(p, NOTE_NAME_TERM), 1u, "the queue does");
     dn_free(p);
+}
+
+// The same through the tail itself, which owes the queue's list a wake for it: the open has set
+// its mark and not yet looked at the words, so it will find nothing to move, and a peer that
+// waits for the note in SYS_NOTE_WAIT hears of it from nobody else. Both places where a frame
+// is refused: no room under the sp, and a push that faults.
+static struct { bool told; u32 word, queued; } g_pb[2];
+
+static void pb_entry(void *arg) {
+    const u32 leg = (u32)(u64)arg;
+    struct Thread *t = current_thread();
+    struct Proc *p = t->proc;
+    notes_set_handler(p, 0x1000ull);
+    if (proc_note_thread(p, t->tid, NOTE_NAME_USR1, NULL) != 0) exits_code(9, "setup");
+    g_pb[leg].word = __atomic_load_n(&t->note_direct, __ATOMIC_ACQUIRE);
+    proc_mark_self_managing_notes(p);
+    struct exception_context ctx;
+    for (size_t k = 0; k < sizeof(ctx); k++) ((u8 *)&ctx)[k] = 0;
+    ctx.sp = leg ? 0x100000ull : NOTE_NAME_MAX;         // nothing is mapped there
+    struct test_ear ear;
+    test_ear_on(&ear, &p->notes->poll_list);
+    irq_state_t s = spin_lock_irqsave(NULL);            // the tail runs masked (#713)
+    notes_deliver_at_el0_return(&ctx);
+    spin_unlock_irqrestore(NULL, s);
+    g_pb[leg].told   = test_ear_off(&ear);
+    g_pb[leg].queued = p->notes->count;
+    exits_code(7, "lived");
+}
+
+void test_notes_a_put_back_tells_the_queue(void) {
+    int st[2] = { -1, -1 };
+    for (u32 leg = 0; leg < 2u; leg++) {
+        g_pb[leg].told = false;
+        g_pb[leg].word = g_pb[leg].queued = 0;
+        const int pid = rfork(RFPROC, pb_entry, (void *)(u64)leg);
+        if (pid > 0) (void)wait_pid_for(pid, WAIT_PACKED, &st[leg]);
+    }
+    for (u32 leg = 0; leg < 2u; leg++) {
+        TEST_EXPECT_EQ(st[leg], (int)WAIT_STATUS_EXITED(7), "the thread goes on");
+        TEST_EXPECT_EQ(g_pb[leg].word, 1u << (u32)NOTE_BIT_USR1, "the note was on its word");
+        TEST_EXPECT_EQ(g_pb[leg].queued, 1u, "and is in the queue behind the refused frame");
+        TEST_ASSERT(g_pb[leg].told, leg ? "a push that faults: the queue's waiters are told"
+                                        : "no room for the frame: the queue's waiters are told");
+    }
 }
 
 // The user-defined notes: each terminates by default and records its own signal, on

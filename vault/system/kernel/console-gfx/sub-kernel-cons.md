@@ -20,7 +20,7 @@ design:
   - "docs/TAPESTRY.md section 18.7 (the renderer drain/feed)"
   - "docs/LIFE-SUPPORT.md LS-8"
 created: 2026-08-02
-updated: 2026-12-27
+updated: 2026-12-29
 ---
 ## Graphical attention and serial posture
 
@@ -913,5 +913,23 @@ into the ring and every whole unit that the ring refuses; `cons.ring_and_record`
 `cons.line_waits_for_its_room` and `cons.line_on_a_wire_that_stands`.
 
 The loop wakes the parked writer after a drain that moved bytes, as the interrupt does.
-`cons_tx_kick` does not. A writer that was asleep then would sleep on to its own deadline of
-20 ms. No test shows either.
+`cons_tx_kick` does not. A writer whose wake is lost sleeps on to its own deadline of 20 ms, looks
+once more and goes on ([[sub-kernel-rendez]]), so such a loss costs time and shows in no result.
+The tests of the two wakes therefore set that deadline far (`cons_test_tx_room_wait_far`):
+`cons.tx_room_wait_and_deadline` for the interrupt's, `cons.tx_flush_wakes_the_writer` for the loop's.
+
+**What else is told, and by whom it is seen.** Everything that is said goes out by itself: an echo, a write,
+a line, the lines kept through an episode, a write longer than the ring (`cons.what_is_said_goes_out`, on a
+wire that counts what it takes, `uart_test_tx_sunk`). A line that makes room wakes the writer who waits for
+it (`cons.line_gives_a_writer_its_room`), a Ctrl-C and a drain wake the manager (`cons.manager_is_woken`;
+`cons_test_mgr_rests` says when it sleeps), a byte and the close wake a parked drain reader
+(`cons.drain_reader_is_woken`). The reader's slot goes on to the next reader when it is let go and when an
+episode takes it from its holder (`cons.slot_goes_to_the_next_reader`).
+
+**A console without an interrupt.** `cons_tx_poll_main`, a kernel thread that `boot_main` starts where the
+UART has no line, takes the ring to the wire: every 2 ms while something stays in it, and asleep without a
+clock over an empty one. Whoever may have left a byte there wakes it (`cons_tx_poll_wake`, out of
+`cons_tx_kick`), and nothing else would, so a loss of that wake is a console that stands until the next
+one is given. QEMU's `virt` has the interrupt and never runs the thread; `cons.a_byte_left_wakes_the_clock`
+lends it one, on every machine. The same call at the end of `cons_tx_drain_until` repeats what the one who
+left the bytes has said or says next.

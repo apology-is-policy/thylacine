@@ -1,0 +1,8 @@
+kernel/notes.c:notes_tail_pass:proc_wake_or_owe:2
+kernel/notes.c:notes_tail_pass:proc_wake_or_owe:3
+kernel/cons.c:cons_drain_close:poll_waiter_list_wake:1
+kernel/cons.c:cons_drain_close:wakeup:1
+kernel/cons.c:cons_drain_tap_bulk:wakeup:1
+kernel/cons.c:cons_drain_tap_bulk:wakeup:2
+kernel/cons.c:cons_tx_drain_from_irq:wakeup:1
+kernel/cons.c:cons_tx_drain_until:wakeup:1
