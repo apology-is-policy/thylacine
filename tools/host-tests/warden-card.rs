@@ -356,7 +356,7 @@ macro_rules! say {
                 || s.contains("readiness line not written")
             {
                 assert!(!crate::card_writer_live(), "diagnostic before withdrawal: {s}");
-                if matches!(l.mode, "notice-live" | "notice-lost") && l.reaps != 0 {
+                if l.mode.starts_with("notice-") {
                     assert_eq!(l.closed, [4], "notice still open during log: {s}");
                 }
             }
@@ -488,7 +488,7 @@ impl Command {
             }
             return Ok(Child { pid: if again { 73 } else { 72 }, stdin: None, stdout: None });
         }
-        let armed = matches!(mode(), "notice-live" | "notice-lost") && !self.power;
+        let armed = mode().starts_with("notice-") && !self.power;
         assert!(!self.owner);
         if armed {
             assert_eq!(self.inherited, [4]);
@@ -599,7 +599,7 @@ impl Child {
         event(|l| l.card_try_waits += 1);
         match mode() {
             "race" => Ok(Some(ExitStatus(7))),
-            "untracked" => Err(()),
+            "untracked" | "notice-untracked" => Err(()),
             _ => Ok(None),
         }
     }
@@ -648,11 +648,11 @@ fn await_readiness(child: &mut Child) -> Readiness {
     }
     assert!(event(|l| l.line.is_empty()));
     match mode() {
-        "early" => Readiness::Exited(ExitStatus(0)),
+        "early" | "notice-early" => Readiness::Exited(ExitStatus(0)),
         "probe" => Readiness::Exited(ExitStatus(19)),
         "bad" => Readiness::Signalled("READY extra".into()),
         "timeout" | "kill" => Readiness::Timeout,
-        "gone" => Readiness::Untracked,
+        "gone" | "notice-gone" => Readiness::Untracked,
         _ => Readiness::Signalled("READY".into()),
     }
 }
@@ -760,7 +760,7 @@ mod libthyla_rs {
                 if crate::mode().starts_with("board-") {
                     crate::owner::publish()?;
                 }
-                if crate::mode() == "pipe" {
+                if matches!(crate::mode(), "pipe" | "notice-pipe") {
                     return Err(());
                 }
                 crate::event(|l| l.line.extend(data));
@@ -787,7 +787,7 @@ mod libthyla_rs {
                 match l.mode {
                     "button-dead" => 90,
                     "button-untracked" => -1,
-                    "keeper-lost" if l.starts > 0 => 90,
+                    "keeper-lost" | "notice-keeper" if l.starts > 0 => 90,
                     "keeper-untracked" | "button-probe-untracked" if l.starts > 0 => -1,
                     _ => 0,
                 }
@@ -1206,6 +1206,16 @@ fn notice_closes_once_before_reporting() {
         assert_eq!(l.closed, [4, 3]);
         assert!(l.messages.contains(if case == "notice-lost" { "cannot track cardfs" }
                                     else { "ended normally" }));
+    }
+}
+
+#[test]
+fn notice_startup_rollback_precedes_diagnostics() {
+    for case in ["notice-early", "notice-gone", "notice-untracked", "notice-keeper", "notice-pipe"] {
+        let (rc, l) = boot(case, true, fixture());
+        assert_eq!((rc, l.starts, l.reaps), (1, 1, 0), "{case}");
+        assert_eq!(l.closed, [4, 3], "{case}");
+        assert_eq!(l.kills, usize::from(matches!(case, "notice-keeper" | "notice-pipe")), "{case}");
     }
 }
 

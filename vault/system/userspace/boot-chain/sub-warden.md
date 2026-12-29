@@ -45,7 +45,8 @@ pair by identity and direction. The Warden alone holds the stdin
 writer for [[sub-cardfs]]. On a boot with both disks on the card,
 the two processes also hold a notice writer each. Neither ever
 writes. An exit of cardfs or loss of tracking retires both Warden
-writers before the diagnostic can block. Retire descriptor 4 just
+writers before the diagnostic can block. Do this even if startup sees
+the exit first or rolls back before the readiness line. Retire descriptor 4 just
 once, even if a later open reuses that slot. Never signal an uncertain
 PID. A live server still holds its own notice writer until exit.
 

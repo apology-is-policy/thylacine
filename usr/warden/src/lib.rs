@@ -296,7 +296,7 @@ impl card::Tree for Hardware {
 
 /// A card is required storage. Neither a clean early exit nor exhaustion
 /// of a retry budget constitutes success. This child is never restarted.
-fn start_card(plan: &card::Plan, notice: Option<&notice::Notice>) -> Option<Child> {
+fn start_card(plan: &card::Plan, notice: Option<&mut notice::Notice>) -> Option<Child> {
     let &[(pa, size)] = plan.grant.mmio.as_slice() else { return None };
     say!("warden: bind {} -> cardfs mmio={:#x}+{:#x} irq=none dma=none restart=never",
          plan.grant.compatible, pa, size);
@@ -306,8 +306,13 @@ fn start_card(plan: &card::Plan, notice: Option<&notice::Notice>) -> Option<Chil
 // A clean one-shot exit counts as Up in ordinary device discovery. Here
 // both services have to remain alive, so use the stricter handshake.
 fn start_required(driver: &Manifest, grant: &BoundResources, words: &[String],
-                  notice: Option<&notice::Notice>) -> Option<Child> {
-    let mut child = spawn_driver(driver, grant, false, words, notice).ok()?;
+                  notice: Option<&mut notice::Notice>) -> Option<Child> {
+    let mut child = spawn_driver(driver, grant, false, words, notice.as_deref()).ok()?;
+    // The startup observer may see a death or a lost PID before the
+    // supervisor takes over. Retire our notice writer here as well.
+    let withdraw = || {
+        if let Some(pair) = notice { pair.withdraw(); }
+    };
     let pid = child.pid();
     let name = &driver.name;
     // Reporting can block. Stop a tracked child first. A failed wait
@@ -315,30 +320,36 @@ fn start_required(driver: &Manifest, grant: &BoundResources, words: &[String],
     // only writer to cardfs, even if the driver never reported READY.
     match await_readiness(&mut child) {
         Readiness::Exited(status) => {
+            withdraw();
             drop(child);
             say!("warden: {} pid={} exited before READY (status {})", name, pid, status.raw());
         }
         Readiness::Signalled(line) if line == "READY" => match child.try_wait() {
             Ok(None) => return Some(child),
             Ok(Some(status)) => {
+                withdraw();
                 drop(child);
                 say!("warden: {} pid={} exited at READY (status {})", name, pid, status.raw());
             }
             Err(_) => {
+                withdraw();
                 drop(child);
                 say!("warden: cannot check {} pid={} at READY", name, pid);
             }
         },
         Readiness::Signalled(_) => {
+            withdraw();
             stop_required(child);
             say!("warden: {} pid={} sent an invalid readiness line", name, pid);
         }
         Readiness::Timeout => {
+            withdraw();
             stop_required(child);
             say!("warden: {} pid={} timed out waiting for READY ({} ms budget)",
                  name, pid, libdriver::supervise::READY_WAIT_MS);
         }
         Readiness::Untracked => {
+            withdraw();
             drop(child);
             say!("warden: cannot track {} pid={} before READY", name, pid);
         }
@@ -631,7 +642,7 @@ fn finish_bind(mut residents: Residents, card: Option<card::Plan>) -> i64 {
             say!("warden: card boot requires a live shutdown keeper");
             return 1;
         };
-        let Some(child) = start_card(&plan, residents.notice.as_ref()) else {
+        let Some(child) = start_card(&plan, residents.notice.as_mut()) else {
             if let Some(keeper) = started {
                 stop_required(keeper);
             }
@@ -641,6 +652,7 @@ fn finish_bind(mut residents: Residents, card: Option<card::Plan>) -> i64 {
         // Probing the card can take seconds. Never publish after having
         // observed the keeper's death or lost track of it during the probe.
         if !keeper_alive(pid) {
+            if let Some(pair) = &mut residents.notice { pair.withdraw(); }
             stop_required(child);
             say!("warden: shutdown keeper disappeared during card startup");
             return 1;
@@ -673,6 +685,7 @@ fn finish_bind(mut residents: Residents, card: Option<card::Plan>) -> i64 {
     if libthyla_rs::io::stdout().write_all(line.as_bytes()).is_err() {
         let failed_card = card_child.is_some();
         if let Some(child) = card_child.take() {
+            if let Some(pair) = &mut residents.notice { pair.withdraw(); }
             stop_required(child);
             if let Some(keeper) = new_keeper {
                 stop_required(keeper);

@@ -107,12 +107,16 @@ static long t_dup(long h, unsigned long rights) {
     if (h < 0 || !handle[h] || strcmp(handle[h], "console")) return -9;
     return give(rights == T_RIGHT_WRITE ? "console:write" : "console:?");
 }
+static int pivoted;
 static long t_spawn_full_argv(const struct t_sys_spawn_args *a) {
     const char *argv = (const char *)a->argv_data_va;
     const unsigned int *fd = (const unsigned int *)a->fd_list_va;
     unsigned int words = 0;
     const struct joey_service_record *rec = (const struct joey_service_record *)a;
-    const int helper = a->name_len == 11 && !memcmp((const char *)a->name_va, "card-notice", 11);
+    /* Behind the pivot joey stands in "/": what is in /bin has no other name than its path there, and before it none is asked for by path. */
+    const int by_path = a->name_len > 5 && !memcmp((const char *)a->name_va, "/bin/", 5);
+    if (by_path != pivoted) { say("spawn of a program that is not found\n"); return -2; }
+    const int helper = a->name_len == 16 && !memcmp((const char *)a->name_va, "/bin/card-notice", 16);
     const int warden = a->name_len == 6 && !memcmp((const char *)a->name_va, "warden", 6);
     if (helper) {
         if (a->perm_flags || a->ext_flags || a->cap_mask) bad = 1;
@@ -214,7 +218,9 @@ static void news(const char *name, int image, const char *words, const char *ref
         (void)t_close(rd);
         long console = give("console");
         if (refused && *refused == '-') fails = refused + 1;
+        pivoted = 1;
         card_notice_start(console);
+        pivoted = 0;
         if (g_card_notice != -1) say("the reader is still named\n");
         say("holds");
         for (int i = 0; i < HANDLES; i++) if (handle[i]) say(" %s", handle[i]);

@@ -205,6 +205,8 @@ MUTANTS = [
     ('wrong-board', 's == b"raspberrypi,4-compute-module"', '!s.is_empty()', 'require_both_board_and_chip'),
     ('wrong-chip', 's == b"brcm,bcm2711"', '!s.is_empty()', 'require_both_board_and_chip'),
     ('short-line-cap', '64 * 1024', '4096', 'command_line_bounds_and_whole_words'),
+    ('notice-startup-retain', 'let withdraw = || {\n        if let Some(pair) = notice { pair.withdraw(); }',
+     'let withdraw = || {', 'notice_startup_rollback_precedes_diagnostics'),
     ('notice-no-identity', 'if pipe_id(4) != Some(id)', 'if false', 'notice_must_match_the_selected_boot'),
     ('notice-any-reader', 'ends[0].revents == 0', 'true', 'notice_must_match_the_selected_boot'),
     ('notice-card-reader', 'cmd.arg("notice=3").inherit_fd(4)', 'cmd.arg("notice=3").inherit_fd(3)',
