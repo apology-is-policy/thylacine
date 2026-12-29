@@ -27,6 +27,7 @@ code:
   - tools/interactive/ls-halcyon-transcript.exp
   - tools/interactive/ls-halcyon-seen.exp
   - tools/interactive/ls-halcyon-field.exp
+  - tools/interactive/ls-halcyon-both-ways.exp
   - tools/interactive/ls-gfx-direct-pointer.exp
   - tools/interactive/gfx_differ.py
   - tools/interactive/ls-halcyon-clipboard-restart.exp
@@ -151,6 +152,15 @@ ink that was not there before. The field prints its mode, its caret and how ofte
 pressed on it, never what it holds: a copy out of it says that, and shows with the next paste
 that the refusals changed nothing. A line then goes from the shell's text into the field, over
 a selection, and back into `ut`'s line.
+
+`ls-halcyon-both-ways` boots that bake too and goes through the first workflow of
+HALCYON-INTERACTION section 12. Its text is sixty `i`, an `x` and sixteen `m` a row, and
+`grep` marks the `x`, so the block is laid as a document, in proportional type: a drag of a
+hundred pixels takes about 27 of the one letter and 8 of the other, where a grid would give
+as many of both. The selection has to be painted between the two places of the pointer and
+not beside them. The characters go to Nora, where one undo takes every pixel back, and
+Nora's own copy, with a letter more, goes into `ut`'s line. The rows of `seq` that
+`ls-halcyon-transcript` and `ls-halcyon-seen` select are laid on a grid.
 
 `ls-gfx-direct-pointer` boots the gate image, where no status bar keeps the display from one
 surface. It wants the pointer over the console alone, then zooms the battery's `--cursor-demo`
