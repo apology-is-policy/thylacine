@@ -55,8 +55,8 @@ use libthyla_rs::{
 };
 use render::{render_rows, Metrics};
 use tapestry::{
-    FirstConnect, PresentWatch, Reattach, Rect, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE,
-    TEV_FRAME, TEV_KEY,
+    EventRing, FirstConnect, PresentWatch, Reattach, Rect, Surface, TapError, TEV_CLOSE,
+    TEV_CONFIGURE, TEV_FRAME, TEV_KEY,
 };
 use vt::Vt;
 
@@ -75,7 +75,7 @@ const BLINK_FRAMES: u64 = 30; // cursor phase flip every half second at 60 Hz
 // past any burst a human or a paste can produce before the reader returns.
 // (Hoisted out of `main` at #135 so the policy selftest can name it.)
 const FEED_PENDING_MAX: usize = 4096;
-// #135: how long a pass naps when input is HELD and the compositor has no event
+// #135: how long a pass waits when input is HELD and the compositor has no event
 // for us. It bounds only the delivery latency of already-refused keystrokes, so
 // anything imperceptible will do; 50 ms sits just under tapestryd's own IDLE_HZ
 // period (67 ms) and costs 20 wakes/s for exactly as long as the console is
@@ -447,7 +447,7 @@ pub extern "C" fn rs_main() -> i64 {
     // The compositor may be between two incarnations (COMPOSITOR-SUPERVISION 6).
     // Console output waits in the drain ring, which keeps the newest.
     let mut surf = loop {
-        match Surface::fullscreen() {
+        match console_surface() {
             Ok(s) => break s,
             Err(e) => {
                 if wait_first(&mut patience, &mut said, &e).is_none() {
@@ -650,45 +650,38 @@ pub extern "C" fn rs_main() -> i64 {
         // (1) The next event, then drain the locally-queued backlog
         // non-blockingly. With nothing held this BLOCKS (the normal path: no
         // timer, no wakes, the whole point of an event-driven loop). With input
-        // held it polls and naps instead, because tapestryd pages only
+        // held the wait has a limit, because tapestryd pages only
         // visible_hosted() surfaces and a tab-backgrounded aurora would
-        // otherwise block here forever with the user's keystrokes in hand.
+        // otherwise block here forever with the user's keystrokes in hand. An
+        // event ends it early: F10, a resize and a close do not wait for the
+        // console's reader.
         //
         // Still not the retry SPIN the note at (0) forbids: one write attempt
-        // per pass is unchanged, and a nap yields the CPU. What is bounded here
-        // is the PASS RATE, not the per-pass effort.
+        // per pass is unchanged, and the wait yields the CPU. What is bounded
+        // here is the PASS RATE, not the per-pass effort.
         //
         // `None` is a legal outcome -- the drain and render passes below run on
         // their own terms, so a pass with no event is a normal short pass, not
         // a reason to `continue` past them.
         let mut ev = match &mut console {
-            Console::Up(surf) if wait_is_bounded(feed_pending.len()) => match surf.poll_event() {
-                Ok(next) => {
-                    if next.is_none() {
-                        let _ = sleep(Duration::from_millis(FEED_RETRY_MS));
+            Console::Up(surf) => {
+                let next = if wait_is_bounded(feed_pending.len()) {
+                    surf.wait_event_for(FEED_RETRY_MS as u32)
+                } else {
+                    surf.wait_event().map(Some)
+                };
+                match next {
+                    Ok(e) => e,
+                    Err(TapError::Gone) => {
+                        console = console_gone();
+                        continue 'pass;
                     }
-                    next
+                    Err(_) => {
+                        say!("aurora: event stream ended; exiting");
+                        return 1;
+                    }
                 }
-                Err(TapError::Gone) => {
-                    console = console_gone();
-                    continue 'pass;
-                }
-                Err(_) => {
-                    say!("aurora: event stream ended; exiting");
-                    return 1;
-                }
-            },
-            Console::Up(surf) => match surf.wait_event() {
-                Ok(e) => Some(e),
-                Err(TapError::Gone) => {
-                    console = console_gone();
-                    continue 'pass;
-                }
-                Err(_) => {
-                    say!("aurora: event stream ended; exiting");
-                    return 1;
-                }
-            },
+            }
             // No compositor: the console keeps draining, so no program
             // blocks on a full pipe. Wait for its output or the next try.
             Console::Down(pace) => {
@@ -1257,6 +1250,12 @@ enum Console {
     Down(Reattach),
 }
 
+/// The console's surface, on a ring that the kernel's poll thread reads for: a
+/// wait with a limit (held input) sees an event only on such a ring.
+fn console_surface() -> Result<Surface, TapError> {
+    Surface::fullscreen_on(&EventRing::connect_sqpoll()?)
+}
+
 /// The compositor died. The surface goes at once, before the kernel's orphan
 /// reaper takes its mapping, and a re-attach begins on the keeper's pace.
 fn console_gone() -> Console {
@@ -1278,7 +1277,7 @@ fn reattach(settings: &osd::Settings) -> Result<Surface, TapError> {
             Err(e) => say!("aurora: re-attach mode push ({}x{}) refused {:?}", mw, mh, e),
         }
     }
-    let surf = Surface::fullscreen()?;
+    let surf = console_surface()?;
     surf.frame(true)?;
     push_compositor_tier(&surf, settings);
     Ok(surf)

@@ -23,6 +23,30 @@ needed the operator.
 
 ---
 
+## 2026-12-29 -- corona: text selection meets one flow and the wheel
+
+Branch corona/hi3-port. Opus 5.6. The branch of December 24 and 25 (corona/transcript-text, 28 commits), in which Normal mode reads a transcript character by character, moved over what main has got since: history and screen laid as one flow, a wheel that holds the view by its first line, an account that a session can exhaust. The clipboard stays off by default.
+
+**What did not survive the move.** In December the frozen view rested on one sentence: an ended block never changes. On main it does. A row that leaves the screen lands in its own zone's block, also when that has ended; a badge comes late; a structure frame makes a whole zone a document. The first cure I wrote down was a list of the blocks that can still change, to be copied at entry. It is gone: every new cure in the transcript would have to know of that list. Now the blocks are shared behind counts, and whoever changes one gets a copy of its own if a reader holds it.
+
+**The view is a still copy of the tile.** I had half of a second renderer planned for the reader, with heights and a walk of its own. The tile already has all of that, so the reader gets a tile: the same functions lay, paint, hold and hit it. That took the selection's whole bookkeeping with it, about 45 tests among it, which had followed rows over the live grid.
+
+**The wheel and the caret.** Main's wheel took the row cursor along; the caret goes the same way, character by character. A key and a notch that meet in one frame both count.
+
+**Two things a user will see:** G in Normal mode no longer follows what is printed later, since the view is still; and an object's menu opens when the button comes up, not when it goes down, so that a drag can begin on an object.
+
+**Found on the way.** The console renderer kept a block's layout by its width and its theme and not by its change (S29-796): an exit badge that came late was not shown. Aurora, holding input that the console refuses, asked for events on a ring where only a blocking wait fetches them (S29-795): F10, a resize and a close waited until the program read. Both by reading; the second has a scenario now, `ls-gfx-held-input`.
+
+**An inspection without memory is refused.** The copies are asked for whole before anything is copied, and the bar says so. In December the first allocation that failed would have ended the session.
+
+**What the tests said.** The first run of the merged code left 27 of 839 tests red, the second 10 of 840. Faults of the port, all corrected: a resize no longer ended a press of the mouse; a key before the first frame met a width of 0, where each letter is a line; the columns cut off at the tile's edge came before letters that reach past it; a point between two lines asked only the nearest block, while on main blocks stand directly against each other; a key's frame laid the held block twice; an object right of the tile had its place off the tile; and in a tile as low as the wheel's step the caret went to a line behind the other edge. The rest were tests that spoke December's language: capitals without Shift, rows where a caret goes by lines, a comparison of what is painted where the question is what is seen. One of them had never measured what it said: the peak it compared with the memory asked for was the block of the asking itself.
+
+**What only a session showed.** The programs type-checked and 839 host tests were green, and in a session on the Pi the wheel did nothing. I first wrote that down as the Pi's own fault, since no log of that machine had a moving pointer; the menu scenario passed there whole, by eleven presses of the mouse, and with the programs from before the port the wheel turned. In resolving the event loop I had left out the arm that gives a wheel step to the tile. The compiler had said so at each of four checks (method `wheel` is never used), among 112 warnings of which I read the number. The check now fails on code of the session program that nobody uses and main does not have. The same guest showed that two scenarios still typed `b` for the last object, which is a word back now, and that three of them wait for two programs' lines in one order (S29-797).
+
+**An inspection asked for less than it took.** With the asking and the copying measured apart, a line of 4,000 letters that had half left the screen took twice what was asked for. What the tail takes is counted from its cells now: twice each cell, and for each change of colour or frame a style, an object and a table's cell.
+
+**Checked so far.** halcyond's 839 host tests; a type check of the 23 programs that depend on it, with no unused code that main does not have; in a session on the Pi, on the kernel of corona/spare-pages, the scenarios ls-halcyon-wheel and ls-halcyon-menu-click whole. Of 27 planted faults the tests caught 19. Eight got past them and are owed a test or a reason: the wheel's share of a drag, the caret that leads for ever, a search that goes home without the wheel's part, the uncounted half line and styles, a still copy that forgets its place, dropped history that is still shown, and a late badge in the console's cache. Not run: the scenarios on the Mac, a review of the port.
+
 ## 2026-12-29 -- corona: somebody has to press a key before a window gets the clipboard
 
 Branch corona/own-clipboard, after the entry of December 28. Opus 5.6. The clipboard stays off by default.
@@ -3068,6 +3092,36 @@ The Mac runner arc, station 6, on main 44056536c. Opus 5.6. What the reviews of 
 **Evidence.** The tree of the six commits on HVF guests: kernel suite 2908/2908, `ls-3b`, `ls-gfx-restore`, `ls-corvus-kept` (nine boots), `ls-first-start`, all rc 0. Planted faults: six on guests and 22 in host tests, each red where it should be; the old `corvus` is red at boot 9. The source checkers 18/18. No full gate, and no image was baked: the disk is under the build's floor, so the changed programs and kernel stood beside an image that was there.
 
 **What "fixed" does not cover.** The window between corvus's save and the phrase on the screen. A program of an earlier session at the console, on a guest. A tag that the compositor refuses to read.
+
+## 2026-12-25 (corona, 02:30Z-09:00Z): a letter and its mark, and text selection seen in a real session
+
+Branch corona/transcript-text (HI-3), now with main 44056536c merged (19d2ad5c7). Opus 5.6.
+
+- **An accent was lost between the program and the reader (S29-445).** macOS spells a name with an accent as a
+  letter and a mark after it. A cell of the terminal holds one character, and the mark was dropped: the name was
+  shown and copied without its accents. ee44a96d6 folds the mark into the letter where Unicode has one
+  character for the two (903 pairs, generated). Beside it a Korean syllable in parts took a column for each part
+  (S29-473); it is put together by arithmetic now. **Half of S29-445 stays open**: a mark that has no such
+  character is still dropped. Carrying it changes the record between a tile's terminal and halcyond.
+- **The proof typed ASCII only.** The scenario types over QMP, which knows no accent. d7144150b lets the probe
+  print any byte into its tile, one a write, so the letter and its mark arrive apart.
+- **The merge first, then the run.** Waiting for the Mac, I merged main, so one turn covered both. Each side had
+  cured a defect that the other's text of nora still listed; both notes went.
+- **Green: `ls-halcyon`, 49 checks, and `ls-halcyon-transcript`, all nine legs.** The second had never got past
+  its login. Today it took three runs, and what stopped the first two was the scenario (S29-477). It read the
+  first answer of a search that answers at every key, so "7" stood for "75" and a right double click was called
+  wrong. It waited for a tile to close that the instrument profile keeps on purpose. And a place meant for the
+  reader's tile lay in its neighbour's.
+- **Two of these a run had not shown yet.** Mending the search I saw that a wrapped search finds the oldest copy of
+  a number that several legs print; a scripted guest with two copies then showed that my cure held only from
+  the end of the history. The misplaced click was found by reading the leg that had failed for something else.
+- **The image was baked once for the last two runs.** The scenario is no part of it, so W/q52b.sh repeats a scenario
+  alone, and refuses a commit that changes what the image holds.
+
+Open: three questions for the operator (section 10 of HALCYON-INTERACTION-TRANSCRIPT.md); marks without a
+character of their own; no fault was planted in a guest, only on the host. The clipboard stays nondefault.
+
+---
 
 ## 2026-12-25 (aux): a copied system gets its owner
 

@@ -439,7 +439,8 @@ The client's rules, each from a rule above it:
   not judged (HALCYON-INTERACTION 12), by `ls-halcyon-paste-latency`: halcyond's test builds
   say one line per typing burst (the first output after a key, a lower bound under a backlog;
   the settle from the last key to the present after the last output; each tile frame's render
-  and present; the loop's longest busy stretch) and, while idle, why the loop woke; the probe reads
+  and present; the loop's longest busy stretch), before it one that says where the slowest
+  sample's and the slowest frame's time went, and, while idle, why the loop woke; the probe reads
   dispatches of each process and thread the session user may read over a silent window. It runs
   on the paste image and on a control image without the interaction work, for a before and an
   after, and fails only on a record that is missing or does not add up. Its runs found an idle

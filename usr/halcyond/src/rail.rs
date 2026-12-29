@@ -872,6 +872,14 @@ pub fn footer_list(
     let mode_w = mode_text_w + 2 * mode_pad;
     let mode_x = panes_x - sm - mode_w;
     slots.mode = (mode_x, mode_w);
+    // Last, over whatever a bar too narrow for all of it put there.
+    let paint_mode = |cart: &mut Cartoon| {
+        if mode_x >= 0 && ch > 2 * hair {
+            let (fill, ink) = m.mode.colors(&sheet.theme);
+            rect(cart, mode_x, oy + hair, mode_w, ch - 2 * hair, fill);
+            push(cart, gen, mode_x + (mode_w - mode_run.width) / 2, base, ink, &mode_run);
+        }
+    };
 
     // --- Left: the condition, or the notice ---------------------------------------
     let gb = sheet.ipx(GLYPH_BOX);
@@ -887,8 +895,35 @@ pub fn footer_list(
             right_start = at;
         }
     }
-    let (label, label_ink) = match &m.notice {
-        Some((text, refusal)) => (text.to_uppercase(), if *refusal { i.error } else { i.amber }),
+    let hgap = sheet.ipx(HINT_GAP);
+    let notice = m.notice.as_ref().map(|(text, refusal)| {
+        (text.to_uppercase(), if *refusal { i.error } else { i.amber })
+    });
+    // A search being asked for: its sign in the glyph's place, its text with
+    // a bar after it, and the notice beside that; no hints.
+    if let Some(q) = &m.query {
+        let sign = tracked(gs, mono, mono_px, "/");
+        push(&mut cart, gen, (gx + (gb - sign.width) / 2).max(0), base, i.secondary, &sign);
+        let said = notice.as_ref().map(|(text, ink)| (tracked(gs, mono, mono_px, text), *ink));
+        let bar = sheet.mark_w;
+        let room = right_start - hgap - label_x - bar - said.as_ref().map_or(0, |(r, _)| hgap + r.width);
+        let text = crate::status::tail_that_fits(q, |s| width_of(gs, mono, mono_px, s) <= room);
+        let run = tracked(gs, mono, mono_px, &text);
+        push(&mut cart, gen, label_x, base, i.text, &run);
+        let mut x = label_x + run.width;
+        let bh = sheet.ipx(SEP_H);
+        rect(&mut cart, x, oy + centre(ch, bh), bar, bh, sheet.accent);
+        x += bar;
+        if let Some((r, ink)) = said {
+            push(&mut cart, gen, x + hgap, base, ink, &r);
+            x += hgap + r.width;
+        }
+        slots.cond = (gx, x - gx);
+        paint_mode(&mut cart);
+        return (cart, slots);
+    }
+    let (label, label_ink) = match notice {
+        Some(n) => n,
         None => {
             match footer_state(m) {
                 FooterState::Ready => ring(&mut cart, gx, gy, gb, gb, hair, i.secondary),
@@ -956,7 +991,6 @@ pub fn footer_list(
             }
         }
     }
-    let hgap = sheet.ipx(HINT_GAP);
     let centre_w = spans.iter().map(|s| s.run.width).sum::<i32>()
         + hgap * spans.len().saturating_sub(1) as i32;
 
@@ -984,11 +1018,7 @@ pub fn footer_list(
             x += s.run.width + hgap;
         }
     }
-    if mode_x >= 0 && ch > 2 * hair {
-        let (fill, ink) = m.mode.colors(&sheet.theme);
-        rect(&mut cart, mode_x, oy + hair, mode_w, ch - 2 * hair, fill);
-        push(&mut cart, gen, mode_x + (mode_w - mode_run.width) / 2, base, ink, &mode_run);
-    }
+    paint_mode(&mut cart);
     (cart, slots)
 }
 
@@ -1663,6 +1693,39 @@ mod tests {
         assert_eq!(l.chars().count(), "RUNNING \u{b7} ".chars().count() + CMD_MAX);
         assert!(!l.contains('\u{1b}'));
         assert_eq!(sanitise_cmd("a\tb"), "A B");
+    }
+
+    #[test]
+    fn a_query_takes_the_label_slot_with_the_notice_beside_it() {
+        let s = carbon();
+        let mut gs = GlyphSource::new_vendored(64);
+        let mut m = footer_model();
+        m.query = Some(String::from("Make x"));
+        let (c, sl) = footer_list(&m, 1440, 25, &s, &mut gs);
+        let g = runs(&c);
+        assert!(g.iter().any(|x| x.0 < 24 && x.2 == CARBON_SECONDARY && x.3 == 1), "the sign");
+        let q = *g.iter().find(|x| x.0 == 24).expect("the text at the label's place");
+        assert_eq!((q.2, q.3), (s.inst.text, 6), "as it was typed");
+        let bars = |c: &Cartoon| rects(c).into_iter().filter(|r| r.4 == s.accent).map(|r| (r.0, r.1, r.2 as i32)).collect::<Vec<_>>();
+        let bar = bars(&c)[0];
+        assert_eq!((sl.ctx, sl.cond.0 + sl.cond.1), ((0, 0), bar.0 + bar.2), "no hints");
+        assert!(bar.0 > 24 + 6 * 5 && bar.2 == s.mark_w);
+        m.notice = Some((String::from("No match"), true));
+        let (c, sl) = footer_list(&m, 1440, 25, &s, &mut gs);
+        assert_eq!(bars(&c)[0], bar, "the text stays where it was");
+        let n = *runs(&c).iter().find(|x| x.2 == CARBON_ERROR).expect("the notice");
+        assert!(n.0 > bar.0 + bar.2 && n.3 == 8);
+        // A long one gives way from its start, and to all that is right of it.
+        m.query = Some("ab ".repeat(1000));
+        for w in [500, 800, 1440] {
+            let (c, sl) = footer_list(&m, w, 25, &s, &mut gs);
+            assert!(runs(&c).iter().any(|x| x.2 == CARBON_ERROR && x.3 == 8), "the notice, whole");
+            assert!(sl.cond.0 + sl.cond.1 + s.ipx(HINT_GAP) <= sl.mode.0, "{w}: {sl:?}");
+        }
+        assert!(sl.cond.1 > 0);
+        for w in 0..200 {
+            footer_list(&m, w, 25, &s, &mut gs);
+        }
     }
 
     /// 8.3: at 800 wide the hints hide and the label still fits; a label

@@ -108,7 +108,7 @@ after 2000
 capture manual-gallery
 # Normal transcript selection gives a stable start-of-history review image.
 key "esc"
-key "g"
+key "g g"
 capture manual-history
 key "i"
 # The catalogue exercises the reader's Beacon table in the real pane.

@@ -31,6 +31,9 @@ pub const REL_X: u16 = 0;
 pub const REL_Y: u16 = 1;
 pub const REL_WHEEL: u16 = 8;
 pub const BTN_LEFT: u16 = 0x110;
+/// A button's value while it goes down; 0 is up, and 2 is evdev's repeat,
+/// which is no edge.
+const DOWN: u32 = 1;
 
 /// What a stream asks of the compositor, in its order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,9 +85,9 @@ impl Tablet {
                         act(Ptr::Dropped);
                     }
                 }
-                EV_KEY if code >= BTN_LEFT => {
+                EV_KEY if code >= BTN_LEFT && value <= DOWN => {
                     self.commit(&mut moved, &mut act);
-                    act(Ptr::Button(code, value != 0));
+                    act(Ptr::Button(code, value == DOWN));
                 }
                 EV_REL if code == REL_WHEEL => {
                     self.commit(&mut moved, &mut act);
@@ -128,9 +131,9 @@ where
                     act(Ptr::Dropped);
                 }
             }
-            EV_KEY if code >= BTN_LEFT => {
+            EV_KEY if code >= BTN_LEFT && value <= DOWN => {
                 commit(&mut dx, &mut dy, &mut act);
-                act(Ptr::Button(code, value != 0));
+                act(Ptr::Button(code, value == DOWN));
             }
             EV_REL if code == REL_WHEEL => {
                 commit(&mut dx, &mut dy, &mut act);
@@ -167,6 +170,70 @@ pub fn add_steps<'a>(unread: impl DoubleEndedIterator<Item = Unread<'a>>, (more,
             true
         }
         _ => false,
+    }
+}
+
+/// What an event queued for a surface is to one that needs its room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Queued {
+    /// Lost without harm: a frame's tick, relative motion.
+    Spare,
+    /// The pointer's place on the surface.
+    Place,
+    /// Acts at the place told last, and carries none: a button,
+    Press,
+    /// and a step of the wheel, for which another place on the same surface
+    /// does.
+    Step,
+    /// Everything else, which must arrive.
+    Kept,
+}
+
+/// Where a full queue finds room for one more event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Room {
+    /// The event at this index goes.
+    At(usize),
+    /// The new event itself goes.
+    Refuse,
+    /// Nothing may go.
+    Full,
+}
+
+/// Room for `next` in the full `queue` (oldest first). A place goes when a
+/// newer one stands before anything acts, so a button never acts at a place
+/// its surface was not told; the newest place stays too, since what acts next
+/// may bring none. Then the oldest event that is lost without harm goes, then
+/// the oldest place that only the wheel acts at, so that motion between the
+/// wheel's steps costs a slow surface nothing. Then `next`, if it is of the
+/// droppable kinds: the place is told again with the next motion, and before
+/// every press.
+pub fn room<I>(queue: I, next: Queued) -> Room
+where
+    I: IntoIterator<Item = Queued>,
+{
+    let (mut place, mut spare, mut stepped) = (None, None, None);
+    let mut steps = false;
+    for (i, e) in queue.into_iter().map(Some).chain([None]).enumerate() {
+        match e.unwrap_or(next) {
+            Queued::Place => {
+                match place {
+                    Some(old) if !steps => return Room::At(old),
+                    old => stepped = stepped.or(old),
+                }
+                place = Some(i);
+                steps = false;
+            }
+            Queued::Press => place = None,
+            Queued::Step => steps = true,
+            Queued::Spare if e.is_some() => spare = spare.or(Some(i)),
+            Queued::Spare | Queued::Kept => {}
+        }
+    }
+    match spare.or(stepped) {
+        Some(i) => Room::At(i),
+        None if matches!(next, Queued::Place | Queued::Spare) => Room::Refuse,
+        None => Room::Full,
     }
 }
 
@@ -286,5 +353,107 @@ mod tests {
         assert_eq!(place(16384, 32767, 1281), 640);
         assert_eq!(place(5, 0, 1280), 0);
         assert_eq!(place(5, 10, 0), 0);
+    }
+
+    #[test]
+    fn a_buttons_repeat_is_no_edge() {
+        let mut t = Tablet::new();
+        let repeat = [(EV_KEY, BTN_LEFT, 1), (EV_KEY, BTN_LEFT, 2), (EV_KEY, BTN_LEFT, 0)];
+        let edges = [Ptr::Button(BTN_LEFT, true), Ptr::Button(BTN_LEFT, false)];
+        assert_eq!(tablet(&mut t, &repeat), edges);
+        assert_eq!(mouse_of(&repeat), edges);
+    }
+
+    /// The place each acting event of `q` acts at, the wheel's only with
+    /// `steps`, and the place told last.
+    fn places(q: &[(Queued, usize)], steps: bool) -> (Vec<(usize, Option<usize>)>, Option<usize>) {
+        let (mut at, mut acts) = (None, Vec::new());
+        for &(e, id) in q {
+            match e {
+                Queued::Place => at = Some(id),
+                Queued::Press => acts.push((id, at)),
+                Queued::Step if steps => acts.push((id, at)),
+                _ => {}
+            }
+        }
+        (acts, at)
+    }
+
+    #[test]
+    fn a_full_queue_never_moves_a_press() {
+        use Queued::*;
+        const KINDS: [Queued; 5] = [Spare, Place, Press, Step, Kept];
+        let mut seen = [0usize; 4];
+        for len in 0..=6u32 {
+            for n in 0..KINDS.len().pow(len + 1) {
+                let all: Vec<(Queued, usize)> =
+                    (0..=len).map(|i| (KINDS[n / KINDS.len().pow(i) % KINDS.len()], i as usize)).collect();
+                let (next, q) = all.split_last().unwrap();
+                let without = |i: usize| {
+                    let mut v = all.clone();
+                    v.remove(i);
+                    v
+                };
+                // What may go: nothing acts elsewhere, or the wheel alone
+                // does, and the place told last is the same.
+                let may = |i: usize, steps: bool| match all[i].0 {
+                    Spare | Place => places(&without(i), steps) == places(&all, steps),
+                    Press | Step | Kept => false,
+                };
+                let any = |steps| (0..q.len()).any(|i| may(i, steps));
+                match room(q.iter().map(|e| e.0), next.0) {
+                    Room::At(i) => {
+                        seen[usize::from(!any(true))] += 1;
+                        assert!(i < q.len() && may(i, any(true)), "{all:?}: {i} went");
+                    }
+                    Room::Refuse => {
+                        seen[2] += 1;
+                        assert!(matches!(next.0, Spare | Place), "{all:?}");
+                        assert!(!any(false), "{all:?}: there was room");
+                    }
+                    Room::Full => {
+                        seen[3] += 1;
+                        assert!(matches!(next.0, Press | Step | Kept), "{all:?}");
+                        assert!(!any(false), "{all:?}: there was room");
+                    }
+                }
+            }
+        }
+        assert!(seen.iter().all(|&n| n > 100), "{seen:?}");
+    }
+
+    #[test]
+    fn a_motion_burst_leaves_the_press_its_own_place() {
+        use Queued::*;
+        // The queue the audit's client had: its press, then motion.
+        let q = [Place, Press, Place, Place, Place, Place];
+        assert_eq!(room(q.iter().copied(), Place), Room::At(2));
+        assert_eq!(room([Place, Press, Place, Spare], Press), Room::At(3));
+        assert_eq!(room([Place, Press, Place, Press], Place), Room::Refuse);
+        assert_eq!(room([Place, Press, Kept, Place], Kept), Room::Full);
+    }
+
+    #[test]
+    fn motion_between_the_wheels_steps_costs_a_slow_surface_nothing() {
+        const CAP: usize = 128;
+        for between in 0..5 {
+            let mut q = Vec::new();
+            let mut steps = 0;
+            'full: loop {
+                for e in core::iter::repeat_n(Queued::Place, between).chain([Queued::Step]) {
+                    if q.len() == CAP {
+                        match room(q.iter().copied(), e) {
+                            Room::At(i) => drop(q.remove(i)),
+                            Room::Refuse => continue,
+                            Room::Full => break 'full,
+                        }
+                    }
+                    q.push(e);
+                }
+                steps += 1;
+            }
+            // One place stays, the newest.
+            assert_eq!(steps, CAP - usize::from(between > 0), "{between} between two");
+        }
     }
 }

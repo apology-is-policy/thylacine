@@ -18,7 +18,7 @@ hazards: []
 abis: []
 design: ["docs/AURORA.md", "docs/AURORA-CONFIG.md", "docs/HALCYON.md section 14.3"]
 created: 2026-08-04
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Compositor gone: the console re-attaches (December 15, M86 d)
 
@@ -94,11 +94,14 @@ them, since 2026-12-28.
 
 ## Mechanism
 
-**The loop blocks on the compositor's event stream, and that is
-load-bearing rather than stylistic.** A non-polling async ring's
-completions are pumped by the thread blocked in the submit call, so a
-loop that never blocks never pumps and no event ever materializes — the
-frame clock went silent under a poll-only loop, measured. Each wake
+**The loop blocks on the compositor's event stream, on a ring that the
+kernel's poll thread reads for** (`EventRing::connect_sqpoll`, since
+2026-12-29). On an ordinary ring only a thread blocked in the submit call
+fetches events, so a loop that polls gets none — the frame clock went
+silent under a poll-only loop, measured. Until then aurora had an ordinary
+ring and polled it, with a nap, whenever it held input: F10, a resize, a
+focus and a close then waited until something was drawn or the console's
+reader took the input (S29-795, `ls-gfx-held-input`). Each wake
 handles its event, drains the rest, services the console drain
 non-blockingly with a bounded per-pass budget, then renders and presents.
 
@@ -127,7 +130,8 @@ since unarmed it would render output only when a key arrived), so a
 backgrounded aurora receives nothing at
 all and an untimed block parks the user's keystrokes until they come
 back, whereupon the bytes land in whatever the shell is doing *then*. So
-the wait is bounded exactly when the queue is non-empty. The rejected
+the wait is bounded exactly when the queue is non-empty; an event ends it
+early (`Surface::wait_event_for`). The rejected
 alternative is recorded: discarding held input on unfocus would also throw
 away input that was about to be delivered correctly, since focus loss also
 fires while the surface stays visible.
@@ -258,6 +262,8 @@ did not reach.
 - **A held-input queue and a bounded wait move together.** Either alone is
   a defect: an unbounded queue is unbounded memory, and an unbounded wait
   parks the queue forever on a hidden surface.
+- **The surface's ring is a polled one.** On another a wait with a limit
+  brings no event: the console looks dead while a program does not read.
 - **One write attempt per pass, never a retry loop.** The console reader
   may legitimately have stopped.
 - **The over-bound report stays latched.** Diagnostics route through the

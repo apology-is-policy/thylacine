@@ -1869,8 +1869,14 @@ every surface: a touchpad sends 60 to 120 a second, and as events of their own
 128 of them over a client that was not reading wedged its surface; for a tile of
 halcyond that ends the session. `CONFIGURE` coalesces wholesale —
 only the latest serial matters. On overflow with a non-droppable event
-pending, one coalescible entry is evicted; if there is nothing
-coalescible the client is dead or stalled and the surface **wedges**
+pending, `pointer::room` says which entry goes: a MOVE that a newer one
+follows before any button or wheel step, else the oldest FRAME or REL, else
+the oldest MOVE that only the wheel acts at. A MOVE that a button acts at
+stays, and so does the newest one: a press was delivered without its place
+when its own MOVE was the oldest entry (S29-437). Holding the wheel's MOVEs
+back too would let motion halve the wheel steps a slow client survives
+(S29-450). A droppable event that finds no room is itself dropped. If nothing may go
+for a control event the client is dead or stalled and the surface **wedges**
 (force-retire and close). It never blocks and never drops a control
 event for a live client.
 
@@ -2855,7 +2861,8 @@ E_NOENT -> owned by the caller's PROCESS via `owner_peer == peer_stripes`
 E_PERM; clamp; replace; forces Composed; redraw CONFIGURE) and `menu dismiss`.
 
 **THE GRAB.** `key_event` (Esc press = compositor dismiss + swallow the
-release/repeats), `ptr_route` (MOVE/SCROLL menu-relative), `ptr_btn` (press
+release/repeats), `ptr_route` (MOVE/SCROLL menu-relative; then the surface that
+holds the pointer, "A press holds the pointer" below), `ptr_btn` (press
 outside = click-away: dismiss, press AND release swallowed; a press inside a card
 that has no frame yet, or whose place on the display a stall still owes
 (`Owed::owes_at`), is swallowed as well, for nobody can aim at it; the no-menu arm =
@@ -3109,8 +3116,11 @@ history ([[sub-halcyond]]). Unlike the close there is no fallback on a false:
 the compositor holds no transcript, and nothing but this chord may delete one.
 So with no rail (the legacy profile, or a seat whose rail is not up) the chord
 is said (`tapestryd: chord history: no rail`) and dropped. `deliver_chord`'s
-name match is now exact: 1 picker, 2 help, 3 close, 4 history, anything else
-`unknown`. There is deliberately no verb: a program able to write one could
+name match is now exact: 1 picker, 2 help, 3 close, 4 history, 5 inspect,
+anything else `unknown`. `ChordAction::Inspect` (`inspect`, 2026-12-24) goes the
+same way as history and has no default key: the environment's own is
+Ctrl+Shift+Escape, which reaches the tile as an ordinary key. There is
+deliberately no verb for the history: a program able to write one could
 delete the record, which HALCYON 14.13 forbids.
 
 Ground truth: `usr/tapestryd/src/chords.rs` (the action, its name both ways,
@@ -4704,3 +4714,45 @@ tablet position on each side of an episode (OPEN-BUGS 2026-11-12). The mode's
 rule has its host test only: `mode W H` is the renderer's to say, so the
 battery cannot change the mode, and the line of `ptr_move` that hands the
 base the mode is read and compiled, not run against a change of mode.
+
+## A press holds the pointer (2026-12-24)
+
+The hosted surface that took a press receives the motion, the wheel and every further
+press until its buttons are up (`ptr_held`, first in `ptr_route` after a placed menu,
+and in `ptr_btn` before the divider tracks and click-to-focus). Before this a drag that
+left its pane was told nothing, and the pane it entered was told of motion it had no
+part in. There is no state of its own: `btn_owner` already says where each button's
+press went, so whatever ends that record (the release, a retired slot, the
+SYN_DROPPED sweep, an episode's end) ends the hold with it. `Layout::content_of`
+says where the holder shows; a hidden one holds nothing, so switching tabs under a held
+button leaves the pointer live, and `holds_sync`, asked at each frame tick, ends its
+press. The chrome strips never
+hold: a header's hover and its `x` are judged on places inside it, and a clamped place
+would light the `x` for a pointer far away. A track under a held pointer does not light
+(`hover_update`), and is looked at again when the button is up.
+
+`libhalcyon::place::surface_point` turns the display point into the surface's, for a
+point on it and for one on any side of it, which counts as the nearest on its edge. So
+no client is handed a place outside its surface, and none is told how far away the
+pointer is.
+
+**Every press is preceded by its place** (OPEN-BUGS S29-428). `TEV_PTR_BTN` carries
+none, and a client paired it with the last `TEV_PTR_MOVE` it had heard. A pane that came
+under a resting pointer, because its neighbour closed or a tab was switched, had heard
+none, or an old one: halcyond tested the press against a point where the pointer was
+not. `ptr_btn` now sends the crossing and a MOVE before each press it delivers, a
+menu's and a header's too.
+
+**A release nobody made is told as one** (`btn_let_go`, the one place a record in
+`btn_owner` ends). The holder hears `TEV_PTR_LEAVE` and then the release, when the
+release is made up (`buttons_dropped`: SYN_DROPPED, a trusted episode's end) or when its
+surface has no place on the screen (`surface_target`), as after a change of workspace
+under a held button. That is not left until the button comes up: a drag held at the
+edge of a tile went on there unseen (S29-453), so `holds_sync` makes the release and
+marks the button swallowed, and its own release goes nowhere. halcyond ends the press on the LEAVE, so the release opens no menu
+and selects nothing. The LEAVE used to go to chrome alone; every other client in the
+tree (aurora, gallery, the SDL port) passes over a kind it does not know. A press of a
+button that is on record as down means its release was lost: the old holder is let go of
+in the same way, and the press goes to what is under the pointer, where it used to go to
+the holder. evdev's repeat value (2) is not an edge and is not read as one
+(`pointer.rs`).

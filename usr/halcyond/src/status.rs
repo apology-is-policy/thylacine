@@ -85,6 +85,10 @@ pub struct StatusModel {
     /// PROTECTED`; the live model returns when it expires (the bin's
     /// timer, `StatusBar::notify`).
     pub notice: Option<(String, bool)>,
+    /// The text a search is being asked for: it takes the footer's label
+    /// slot, the legacy bar's context slot, a bar after its end. Any notice
+    /// is shown beside it.
+    pub query: Option<String>,
     /// HALCYON-INSTRUMENT 8.2: a command is running in the focused tile
     /// now (the transcript's open block has a cmd mark and no exit) -- the
     /// footer's RUNNING state; the legacy bar ignores it.
@@ -114,12 +118,47 @@ impl StatusModel {
             hour: 0,
             minute: 0,
             notice: None,
+            query: None,
             running: false,
             pane_count: 1,
             host: None,
             hints: Vec::new(),
         }
     }
+
+    /// The mode of the focused tile's inspection, if it has one, or else what
+    /// the program there reports; and the search text it takes. What there is to
+    /// say of that stays while it holds, over a passing notice.
+    pub fn set_inspection(
+        &mut self,
+        i: Option<&crate::inspect::Inspection>,
+        reported: Option<(libhalcyon::interaction_wire::Mode, bool)>,
+    ) {
+        (self.mode, self.readonly) = crate::modeview::DisplayMode::terminal(i.map(|i| i.mode()), reported);
+        self.query = None;
+        if let Some((text, note)) = i.and_then(|i| i.asking()) {
+            self.query = Some(text.into());
+            if let Some((words, refusal)) = note.map(|n| n.words()) {
+                self.notice = Some((words.into(), refusal));
+            }
+        }
+    }
+}
+
+/// The most of a query's end a bar tries to show, in characters.
+const QUERY_SHOWN: usize = 256;
+
+/// `text` cut from its start to what `fits`, with an ellipsis: whoever types
+/// it reads its end.
+pub(crate) fn tail_that_fits(text: &str, mut fits: impl FnMut(&str) -> bool) -> String {
+    if text.chars().nth(QUERY_SHOWN).is_none() && fits(text) {
+        return String::from(text);
+    }
+    let from = |i: usize| alloc::format!("\u{2026}{}", &text[i..]);
+    let mut cuts: Vec<usize> = text.char_indices().rev().take(QUERY_SHOWN).map(|c| c.0).collect();
+    cuts.reverse();
+    let n = cuts.partition_point(|&i| !fits(&from(i)));
+    cuts.get(n).map_or(String::new(), |&i| from(i))
 }
 
 /// The context slot's text: the parts joined by the middle dot, empties
@@ -385,7 +424,19 @@ pub fn status_list(
     }
     let avail = right - pad - span_x;
     slots.ctx = (span_x, avail.max(0));
-    if avail > 0 {
+    if let Some(q) = m.query.as_ref().filter(|_| avail > sheet.mark_w) {
+        let text = tail_that_fits(&alloc::format!("/{q}"), |s| shape(gs, px, s).width <= avail - sheet.mark_w);
+        let run = shape(gs, px, &text);
+        cart.push_glyphs(gen, span_x, baseline, d.status_fg, &run.refs);
+        cart.ops.push(Op::Rect {
+            x: span_x + run.width,
+            y: baseline - asc,
+            w: sheet.mark_w as u32,
+            h: (asc + desc) as u32,
+            color: d.status_fg,
+        });
+        slots.ctx_ink = (span_x, run.width + sheet.mark_w);
+    } else if avail > 0 {
         let text = context_text(&m.name, &m.cwd, &m.cmd);
         let mut run = shape(gs, px, &text);
         if run.width <= avail {
@@ -450,6 +501,7 @@ mod tests {
             hour: 14,
             minute: 22,
             notice: None,
+            query: None,
             running: false,
             pane_count: 1,
             host: None,
@@ -762,5 +814,79 @@ mod tests {
         m.notice = None;
         let (c, _) = status_list(&m, 800, 20, &sheet(), &mut gs);
         assert!(inks(&c).iter().any(|r| r.0 == DAYLIGHT.ember && r.1 == 4), "the `\u{22a2} ok` label is back");
+    }
+
+    #[test]
+    fn an_inspection_sets_the_mode_and_a_search_text_covers_a_passing_notice() {
+        use crate::modeview::DisplayMode::*;
+        let mut t = crate::tile::Tile::new(20, 4, libhalcyon::theme::daylight_palette());
+        let s = sheet();
+        let mut gs = GlyphSource::new_vendored(64);
+        let passing = Some((String::from("LAYOUT RESET"), false));
+        let mut told = |keys: &str| {
+            for c in keys.chars() {
+                t.inspect_key((0, c as u32, 0, 1), 5, &s, &mut gs);
+                t.search();
+            }
+            let mut m = model();
+            m.query = Some(String::from("another tile's"));
+            m.notice = passing.clone();
+            m.set_inspection(t.insp(), None);
+            if keys.is_empty() {
+                t.inspect();
+            }
+            (m.mode, m.query, m.notice)
+        };
+        assert_eq!(told(""), (Application, None, passing.clone()), "nobody guesses an application's");
+        assert_eq!(told("h"), (Normal, None, passing.clone()));
+        assert_eq!(told("v"), (Visual, None, passing.clone()));
+        assert_eq!(told("/"), (Command, Some(String::new()), passing.clone()));
+        assert_eq!(told("q"), (Command, Some(String::from("q")), Some((String::from("NO MATCH"), true))));
+        assert_eq!(told("\x1b"), (Visual, None, passing.clone()));
+    }
+
+    #[test]
+    fn a_long_query_is_shown_by_its_end() {
+        for n in [0, 1, 5, 9, 10, 11, 255, 256, 257, 4096] {
+            let text: String = (0..n).map(|i| char::from(b'a' + (i % 26) as u8)).chain(['\u{e9}']).collect();
+            let n = n + 1;
+            for room in [0, 1, 2, 10, 300] {
+                let got = tail_that_fits(&text, |s| s.chars().count() <= room);
+                if n <= room.min(QUERY_SHOWN) {
+                    assert_eq!(got, text);
+                } else if room < 2 {
+                    assert_eq!(got, "", "{n} in {room}");
+                } else {
+                    let tail = got.strip_prefix('\u{2026}').expect("cut");
+                    assert!(text.ends_with(tail));
+                    assert_eq!(tail.chars().count(), (room - 1).min(QUERY_SHOWN), "{n} in {room}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_query_takes_the_context_slot_and_leaves_the_notice_its_own() {
+        let mut gs = GlyphSource::new_vendored(64);
+        let s = sheet();
+        let mut m = model();
+        let (_, was) = status_list(&m, 800, 20, &s, &mut gs);
+        m.query = Some(String::from("make"));
+        m.notice = Some((String::from("No match"), true));
+        let (c, slots) = status_list(&m, 800, 20, &s, &mut gs);
+        let q = *runs(&c).iter().find(|r| r.0 == was.ctx.0).expect("at the slot's start");
+        assert_eq!((q.1, q.2), (DAYLIGHT.status_fg, 5), "the sign and the text");
+        assert!(c.ops.iter().any(|o| matches!(*o, Op::Rect { x, w, color, .. }
+            if x == q.0 + q.3 && w == s.mark_w as u32 && color == DAYLIGHT.status_fg)), "a bar after it");
+        assert_eq!(slots.ctx_ink, (q.0, q.3 + s.mark_w));
+        assert!(runs(&c).iter().any(|r| r.1 == DAYLIGHT.cinnabar.key && r.2 == 8), "and what it says of it");
+        m.query = Some("make ".repeat(200));
+        let (c, slots) = status_list(&m, 800, 20, &s, &mut gs);
+        let q = *runs(&c).iter().find(|r| r.0 == was.ctx.0).expect("still there");
+        assert!(q.2 > 20 && q.3 + s.mark_w <= slots.ctx.1, "{q:?} of {:?}", slots.ctx);
+        // No room at all.
+        for w in 0..200 {
+            status_list(&m, w, 20, &s, &mut gs);
+        }
     }
 }

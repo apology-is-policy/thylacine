@@ -72,6 +72,7 @@ fn legacy_same(a: &StatusModel, b: &StatusModel) -> bool {
             hour,
             minute,
             notice,
+            query,
             running: _,
             pane_count: _,
             host: _,
@@ -94,7 +95,8 @@ fn legacy_same(a: &StatusModel, b: &StatusModel) -> bool {
             *exit_code,
             *hour,
             *minute,
-            notice.clone(),
+            // (Twelve fields is the most a tuple compares.)
+            (notice.clone(), query.clone()),
         )
     };
     key(a) == key(b)

@@ -222,6 +222,15 @@ impl Interaction {
         let r = self.broker.commit(a, target, transfer, expected, now)?;
         Ok(self.start(r, None, Kind::Clipboard, now))
     }
+    /// What the user copied out of a tile's transcript. The session took the
+    /// key itself, and the compositor gives a key only to the focused tile of
+    /// the normal seat: that is its admission, so no CHECK is asked and focus
+    /// that moved since does not matter. The seat does: nothing is copied from
+    /// when a trusted episode is known here until it has ended. An
+    /// application's commit still being decided loses to this one.
+    pub fn put(&mut self, data: alloc::vec::Vec<u8>) -> Result<u64, Failure> {
+        self.broker.put(data)
+    }
     /// Apply all observed invalidations before calling. `fresh` is required for
     /// publication; it is freshly sampled kernel metadata, not a cached Hello.
     pub fn complete(
@@ -551,6 +560,7 @@ impl Interaction {
 mod tests {
     use super::*;
     use crate::clipbroker::{Outcome, ADMISSION_MS};
+    use alloc::vec::Vec;
     fn peer() -> Peer {
         Peer {
             connection: 7,
@@ -630,6 +640,58 @@ mod tests {
                 ..
             }))
         ));
+    }
+    fn read(i: &mut Interaction, s: Scope) -> (u64, Vec<u8>) {
+        let q = i.get(peer(), s, target(), 0).unwrap();
+        read_reply(i, s, q)
+    }
+    fn read_reply(i: &mut Interaction, s: Scope, q: Request) -> (u64, Vec<u8>) {
+        let Some(Completion::Clipboard(Completed { result: Ok(Outcome::Clipboard(c)), .. })) = finish(i, q, 10)
+        else {
+            panic!()
+        };
+        let bytes = i.read(peer(), s, c.transfer, 0, 64, 0).unwrap().to_vec();
+        i.cancel_transfer(peer(), s, c.transfer).unwrap();
+        (c.generation, bytes)
+    }
+    #[test]
+    fn the_sessions_own_copy_needs_the_normal_seat_and_no_check() {
+        let mut i = Interaction::new(1, 1000).unwrap();
+        assert_eq!(i.put(b"early".to_vec()), Err(Failure::Denied), "before the seat is known");
+        i.seat(Some(2));
+        assert_eq!(i.put(b"one".to_vec()), Ok(1));
+        assert!(i.request().is_none() && i.deadline().is_none(), "nothing is asked of the compositor");
+        let s = register(&mut i);
+        assert_eq!(read(&mut i, s), (1, b"one".to_vec()));
+        i.seat(None);
+        assert_eq!(i.put(b"during".to_vec()), Err(Failure::Denied), "a trusted episode");
+        i.seat(Some(3));
+        assert_eq!(i.generation(), 1);
+        assert_eq!(i.put(b"after".to_vec()), Ok(2));
+        i.transport_closed(0);
+        assert_eq!(i.put(b"closed".to_vec()), Err(Failure::Denied));
+        assert_eq!(i.generation(), 2);
+    }
+    #[test]
+    fn the_sessions_own_copy_goes_before_what_an_application_waits_for() {
+        let mut i = owner();
+        let s = register(&mut i);
+        copy(&mut i, s, b"old");
+        // A paste being admitted has its value already.
+        let q = i.get(peer(), s, target(), 0).unwrap();
+        assert_eq!(i.put(b"user".to_vec()), Ok(2));
+        assert_eq!(read_reply(&mut i, s, q), (1, b"old".to_vec()));
+        // A copy being admitted was made over a value that is gone.
+        let id = stage(&mut i, s, b"app");
+        let q = i.commit(peer(), s, target(), id, 2, 0).unwrap();
+        assert_eq!(i.put(b"again".to_vec()), Ok(3));
+        assert!(matches!(
+            finish(&mut i, q, 10),
+            Some(Completion::Clipboard(Completed { result: Err(Failure::Conflict), .. }))
+        ));
+        assert_eq!(read(&mut i, s), (3, b"again".to_vec()));
+        copy(&mut i, s, b"app");
+        assert_eq!(read(&mut i, s), (4, b"app".to_vec()));
     }
     #[test]
     fn observed_registration_uses_kernel_nomination_and_fresh_completion_peer() {

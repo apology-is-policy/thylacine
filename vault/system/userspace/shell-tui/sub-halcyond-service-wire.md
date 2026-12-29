@@ -16,7 +16,7 @@ hazards: []
 abis: []
 design: ["docs/HALCYON-INTERACTION.md", "docs/HALCYON-INTERACTION-READINESS.md"]
 created: 2026-09-25
-updated: 2026-12-01
+updated: 2026-12-24
 ---
 ## Purpose
 
@@ -32,7 +32,9 @@ all-fid record allowance, negotiates 8 KiB frames and grows output lazily. Exact
 park tickets map to native9P tags; cross-fid synchronous cancellation can progress
 while one admission is parked. Pool accounting releases only after descriptor
 close; earliest deadlines bound otherwise-idle polls. WORKING_RESERVE separately
-reserves 7.375 MiB payload/protocol plus 512 KiB metadata/mapping slack; stack/guard
+reserves 7.375 MiB payload/protocol, 3 MiB for the texts a tile's copies have on the
+way from the UI (`COPY_IN_TRANSIT`: the service puts one, one waits, one is made) and
+512 KiB metadata/mapping slack; stack/guard
 are charged by the session. Full all-slot pressure evidence remains HI1-R24.
 
 ## Contract

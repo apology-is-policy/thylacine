@@ -50,6 +50,8 @@ vt = { path = "../lib/vt" }
 cartoon = { path = "../lib/cartoon" }
 libhalcyon = { path = "../lib/libhalcyon" }
 beacon = { path = "../lib/beacon" }
+# What a word is, shared with nora (HALCYON-INTERACTION-TRANSCRIPT section 4).
+textnav = { path = "../lib/textnav" }
 # The inline-media place-request wire (I-47), shared with `view` (the writer).
 # Pure no_std, zero deps -- safe for both the lib (the host-tested `inlineaccum`
 # accumulator) and the bin (`placesrv`, the /srv/halcyon 9P server).
@@ -58,6 +60,8 @@ inlinewire = { path = "../lib/inlinewire" }
 # process, whose libthyla-rs dep does not host-compile -- so the halcyond lib
 # host tests keep building). KT-1.5.
 kaua-term = { path = "../kaua-term", default-features = false }
+# The key that pastes at ut's prompt goes down a tile's channel as a kaua KeyEvent.
+kaua = { path = "../lib/kaua", default-features = false }
 # The system mono FACE: since HALCYON-TYPE TY-4 the subset outline, not the
 # baked atlases -- one rasterizer for every tier, so a mono cell carries the
 # theme's smoothing stroke like the prose beside it. The bakes stay in the

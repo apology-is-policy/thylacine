@@ -27,12 +27,11 @@ impl DisplayMode {
 
     /// Of the focused terminal, and whether the program in it says that its text is read only.
     /// The terminal's own inspection comes before what that program reports.
-    pub fn terminal(inspecting: bool, selecting: bool, reported: Option<(Mode, bool)>) -> (Self, bool) {
-        match (inspecting, selecting, reported) {
-            (true, true, _) => (Self::Visual, false),
-            (true, false, _) => (Self::Normal, false),
-            (false, _, None) => (Self::Application, false),
-            (false, _, Some((mode, readonly))) => (match mode {
+    pub fn terminal(inspection: Option<Self>, reported: Option<(Mode, bool)>) -> (Self, bool) {
+        match (inspection, reported) {
+            (Some(mode), _) => (mode, false),
+            (None, None) => (Self::Application, false),
+            (None, Some((mode, readonly))) => (match mode {
                 Mode::Insert => Self::Insert,
                 Mode::Normal => Self::Normal,
                 Mode::Visual => Self::Visual,
@@ -64,16 +63,16 @@ mod tests {
     use super::*;
     #[test]
     fn a_terminal_shows_what_its_program_reports_and_guesses_nothing() {
-        let shown = |i, s, r| DisplayMode::terminal(i, s, r);
-        assert_eq!(shown(false, false, None), (DisplayMode::Application, false));
-        assert_eq!(shown(false, true, None), (DisplayMode::Application, false));
+        let shown = DisplayMode::terminal;
+        assert_eq!(shown(None, None), (DisplayMode::Application, false));
         for (mode, label) in [(Mode::Insert, "INS"), (Mode::Normal, "NOR"), (Mode::Visual, "VIS"),
             (Mode::Command, "CMD"), (Mode::Application, "APP")] {
             for readonly in [false, true] {
-                let (m, r) = shown(false, false, Some((mode, readonly)));
+                let (m, r) = shown(None, Some((mode, readonly)));
                 assert_eq!((m.label(), r), (label, readonly));
-                assert_eq!(shown(true, false, Some((mode, readonly))), (DisplayMode::Normal, false));
-                assert_eq!(shown(true, true, Some((mode, readonly))), (DisplayMode::Visual, false));
+                for own in [DisplayMode::Normal, DisplayMode::Visual, DisplayMode::Command] {
+                    assert_eq!(shown(Some(own), Some((mode, readonly))), (own, false));
+                }
             }
         }
     }

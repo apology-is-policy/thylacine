@@ -24,6 +24,7 @@ code:
   - tools/interactive/ls-nora-stopped-copy.exp
   - tools/interactive/ls-ut-paste.exp
   - tools/interactive/ls-halcyon-paste-flow.exp
+  - tools/interactive/ls-halcyon-transcript.exp
   - tools/interactive/ls-halcyon-session-media.exp
   - tools/interactive/ls-halcyon-session-short.exp
   - tools/interactive/ls-halcyon-session-dosbox.exp
@@ -117,6 +118,17 @@ probe's `--paste-flow` verbs read the result over a blocking connection and from
 files. Nora's alt-screen line, its `nora: clipboard` lines and its exit line are the
 syncs: the mode chip does not follow an application yet.
 
+`ls-halcyon-transcript` boots the same bake. It reads, selects, searches and copies
+`seq`'s output with the keyboard and the mouse, so the row a selection names says what
+the copied text must be, and the probe's `same` verb compares that with the clipboard
+over a connection of its own. QMP types ASCII only, so the probe's `say` verb prints the
+rest: it writes its text into the tile a byte a write, any byte given as `%x` and two hex
+digits. One leg prints a letter with a combining accent and a Korean syllable in three
+parts, and wants them found and copied as two characters. A search is live and says a row
+for each key of its text, so `look_for` awaits one answer a key, and `row_of` goes on to the
+newest match (`G`, the search, `N`), for legs print the same numbers again. It ran green on
+2026-12-25.
+
 A bounded wait with a braced block goes through `lc_within`. `expect -timeout N {arms}`
 reads the block as one pattern and arms nothing, so it waits out its time and returns,
 whatever arrived. `tools/check-expect-forms.py` refuses that form on every build.
@@ -203,6 +215,12 @@ session, and propagates the exit code.
 **`global spawn_id` in any proc that spawns.** `spawn` writes `spawn_id` in
 the *current* scope; without the declaration in `lc_boot` the spawn is
 proc-local and every later proc reports a spurious immediate EOF.
+
+**Two programs' lines have no order.** A wait drops all that came before the line it
+matches, so a second wait for a line that was said first waits out its time. One
+alternation takes both, as `lc_console_login` does for the console renderer's start and
+the login prompt: with the boot probes in the image the console is up first, without
+them the prompt is there first.
 
 **Match command OUTPUT, never typed input.** The `ut` line editor redraws
 the prompt on every keystroke via cursor positioning, so the typed line

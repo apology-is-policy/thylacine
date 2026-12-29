@@ -1540,6 +1540,13 @@ only the close arm reads that answer. Since 2026-11-13 neither happens for a
 pane that hosts a system surface: the compositor refuses the chord (9.5's
 amendment).
 
+**Widened for HI-3 (2026-12-24).** `code` 5 is the INSPECT chord (the
+`inspect` action; HALCYON-INTERACTION section 3), delivered as the history
+chord is, with the FOCUSED PANE's id and no fallback: the owner freezes the
+text of the tile it hosts under that id for reading. It has no default key,
+because the environment's own is Ctrl+Shift+Escape, which a table under
+Super cannot name; a config line gives it one.
+
 **Widened at TC-1b (2026-09-25).** `code` 4 is the HISTORY chord
 (`Super+K`, the `history` action; HALCYON §14.13), the user's deletion of
 a tile's record. Like the close it carries the FOCUSED PANE's id, and the

@@ -6,15 +6,14 @@
 //
 // AN OBJ RUN is the cells of one transcript row that share one obj index
 // (`Style.obj`, idx+1 into the block's obj table). An index is minted per
-// `obj` frame and never shared, so the index IS the run's identity and the
-// selection can name a run by (row, index) alone. `w`/`b` step runs across
-// rows; Enter opens the menu for the selected run; a click on a run's
+// `obj` frame and never shared, so the index IS the run's identity. Enter
+// opens the menu for the object at the caret (`inspect`); a click on a run's
 // glyphs opens the same menu (the last frame's laid geometry is the hit
 // map). The menu shows the obj's TYPE and its RESOLVED ref first -- the
 // anti-clickjack corollary: the text said one thing, the ref says another,
 // the user sees the ref -- then the verbs the table offers for the type.
 
-use alloc::collections::BTreeSet;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -22,139 +21,32 @@ use beacon::verbs::{expand, is_internal, rules_for, Rule};
 use cartoon::{Cartoon, Op};
 
 use crate::chrome::NAME_PX;
-use crate::layout::{run_width, LaidBlock, Sheet};
+use crate::layout::{run_width, LaidBlock, Sheet, View};
 use crate::raster::{GlyphSource, FACE_BODY, FACE_MONO};
-use crate::select::{FlatRow, Rows, Sel};
-use crate::transcript::{Block, Item, TCell, Transcript};
+use crate::transcript::Block;
 
-fn block_of(t: &Transcript, block: usize) -> Option<&Block> {
-    if block == usize::MAX {
-        Some(t.open_block())
-    } else {
-        t.frozen_blocks().get(block)
-    }
-}
+/// An object on the screen: its box, its type and its resolved ref.
+pub type Placed = ((i32, i32, i32, i32), Rc<str>, Rc<str>);
 
-fn obj_in(b: &Block, c: &TCell) -> u16 {
-    b.styles.get(c.style as usize).map_or(0, |s| s.obj)
-}
-
-/// The obj runs of one flat row, each by its obj index, in cell order (a table
-/// row's cells are walked in order; the plain realization's padding carries no
-/// obj). A `pre` is one row, so they are those of all its lines, and one that
-/// goes on in the next line is one run (unless its rows left the grid after
-/// its block had closed: each brought a copy of the object along). So is one
-/// that goes on after another inside it: each is met once, where it begins.
-pub fn runs_on_row(t: &Transcript, fr: FlatRow) -> Vec<u16> {
-    let (mut runs, mut met) = (Vec::new(), BTreeSet::new());
-    let Some(b) = block_of(t, fr.block) else { return runs };
-    let mut push = |cells: &[TCell]| {
-        for obj in cells.iter().map(|c| obj_in(b, c)) {
-            if obj != 0 && runs.last() != Some(&obj) && met.insert(obj) {
-                runs.push(obj);
-            }
-        }
-    };
-    match b.items.get(fr.item) {
-        Some(Item::Line(l)) => push(&l.cells),
-        Some(Item::Table(tb)) => tb.rows.get(fr.row).into_iter().flatten().for_each(|cell| push(cell)),
-        Some(Item::Pre(lines)) => lines.iter().for_each(|l| push(&l.cells)),
-        _ => {}
-    }
-    runs
-}
-
-/// Where the laid lines of the run `obj` on the row `fr` say that they come
-/// from: the row, and in a `pre` the first of its lines that has the run.
-pub fn run_line(t: &Transcript, fr: FlatRow, obj: u16) -> FlatRow {
-    let item = block_of(t, fr.block).and_then(|b| Some((b, b.items.get(fr.item)?)));
-    let Some((b, Item::Pre(lines))) = item else { return fr };
-    let line = lines.iter().position(|l| l.cells.iter().any(|c| obj_in(b, c) == obj));
-    FlatRow { row: line.unwrap_or(fr.row), ..fr }
-}
-
-/// The run that Enter is for on the cursor's row `fr`: the selected one, else
-/// the row's first. `true` when its menu may open now. A `pre` is one row of many
-/// lines, so its first run may be out of sight; and a selection that lost its run
-/// had marked another. Nothing said that the key would be for this one then: it
-/// is only selected, and the next Enter opens the menu.
-pub fn run_to_act(
-    t: &Transcript,
-    fr: FlatRow,
-    sel: &Sel,
-    runs: impl FnOnce() -> Vec<u16>,
-) -> Option<(u16, bool)> {
-    if let Some(obj) = sel.run() {
-        return Some((obj, true));
-    }
-    let pre = matches!(block_of(t, fr.block).and_then(|b| b.items.get(fr.item)), Some(Item::Pre(_)));
-    runs().first().map(|&obj| (obj, !pre && !sel.lost_its_run()))
-}
-
-/// Where the menu of a run opens that shows `h` high at `y`: under it, and on the
-/// surface also when the key came before the frame that brings the run into view.
+/// Where the menu of an object opens that shows `h` high at `y`: under it, and on
+/// the surface also when the key came before the frame that brings it into view.
 pub fn under_run(y: i32, h: i32, surf_h: i32) -> i32 {
     y.saturating_add(h).clamp(0, surf_h.max(0))
 }
 
-/// The (type, resolved ref) of obj index `obj` in `block`.
-pub fn obj_of(t: &Transcript, block: usize, obj: u16) -> Option<(&str, &str)> {
-    let b = block_of(t, block)?;
-    let o = b.objs.get((obj as usize).checked_sub(1)?)?;
-    Some((&*o.ty, &*o.refv))
-}
-
-/// Step the run selection: from (cursor row, selected run or none) to the
-/// next (`forward`) or previous run, crossing rows. None = no run that way.
-pub fn step_run(
-    t: &Transcript,
-    rows: &Rows,
-    cursor: usize,
-    cur: Option<u16>,
-    forward: bool,
-) -> Option<(usize, u16)> {
-    step_run_with(t, rows, cursor, cur, forward, |fr| runs_on_row(t, fr))
-}
-
-/// `step_run` over any row source: `runs` gives a row's obj runs (a tile's
-/// grid rows have theirs in the cell spans, not the transcript -- H-4d).
-pub fn step_run_with(
-    t: &Transcript,
-    rows: &Rows,
-    cursor: usize,
-    cur: Option<u16>,
-    forward: bool,
-    runs: impl Fn(FlatRow) -> Vec<u16>,
-) -> Option<(usize, u16)> {
-    let mut row = cursor.min(rows.len().checked_sub(1)?);
-    let mut fr = rows.get(t, row)?;
-    // Within the cursor row first.
-    let here = runs(fr);
-    let at = cur.and_then(|o| here.iter().position(|&r| r == o));
-    let next_here = match (at, forward) {
-        (Some(i), true) => here.get(i + 1),
-        (Some(i), false) => i.checked_sub(1).and_then(|j| here.get(j)),
-        (None, true) => here.first(),
-        (None, false) => None,
-    };
-    if let Some(&obj) = next_here {
-        return Some((row, obj));
-    }
-    // Then the following rows, in the step direction.
-    loop {
-        fr = rows.next_to(t, fr, forward)?;
-        row = if forward { row + 1 } else { row - 1 };
-        let runs = runs(fr);
-        if let Some(&obj) = if forward { runs.first() } else { runs.last() } {
-            return Some((row, obj));
-        }
-    }
+/// The object under a point of `b`, which `lay` lays as it is shown: of it a
+/// view and the row asked for. All is relative to the block.
+pub fn object_under(b: &Block, (x, y): (i32, i32), mut lay: impl FnMut(View, Option<(usize, usize)>) -> LaidBlock) -> Option<Placed> {
+    let (item, row, o) = hit_run(&lay(View::Rows(y, y + 1), None), x, y)?;
+    let obj = b.objs.get((o as usize).checked_sub(1)?)?;
+    // All of the run: it can go on below or above the line that was hit.
+    let laid = lay(View::NONE, Some((item, row)));
+    Some((run_rect(&laid, item, row, o)?, obj.ty.clone(), obj.refv.clone()))
 }
 
 /// The run's pixel rect within a laid block (block-relative): the union of
-/// its segs across the (possibly wrapped) lines of its item/row. One that is
-/// right of the tile has no seg: it is at the edge, without a width. None when
-/// the run laid nothing (evicted / clipped away).
+/// its segs across the (possibly wrapped) lines of its item/row. None when
+/// the run laid nothing (evicted / right of the tile).
 pub fn run_rect(
     laid: &LaidBlock,
     item: usize,
@@ -162,13 +54,9 @@ pub fn run_rect(
     obj: u16,
 ) -> Option<(i32, i32, i32, i32)> {
     let mut acc: Option<(i32, i32, i32, i32)> = None; // x0, y0, x1, y1
-    let mut cut = None;
     for line in laid.lines.iter() {
         if line.src_item != item || line.src_row != row {
             continue;
-        }
-        if line.cut.from < line.cut.to {
-            cut = Some((line.cut.x, line.y, line.cut.x, line.y + line.h));
         }
         for seg in line.segs.iter() {
             if seg.obj != obj || seg.is_empty() {
@@ -181,7 +69,7 @@ pub fn run_rect(
             });
         }
     }
-    acc.or(cut).map(|(x0, y0, x1, y1)| (x0, y0, x1 - x0, y1 - y0))
+    acc.map(|(x0, y0, x1, y1)| (x0, y0, x1 - x0, y1 - y0))
 }
 
 /// Hit-test a block-relative point against a laid block: the obj run under
@@ -967,11 +855,11 @@ fn menu_list_inst(m: &Menu, w: u32, h: u32, sheet: &Sheet, gs: &mut GlyphSource)
 mod tests {
     use super::*;
     use crate::layout::{daylight_sheet, layout_block};
-    use crate::select::Stamp;
 
     fn sheet() -> Sheet {
         daylight_sheet(100)
     }
+    use crate::transcript::Transcript;
     use beacon::verbs::parse;
     use beacon::wire::{self, Op as BOp};
 
@@ -1013,101 +901,60 @@ mod tests {
     }
 
     #[test]
-    fn runs_are_per_obj_index_in_cell_order() {
-        let t = corpus();
-        let flat = Rows::of(&t, 0);
-        // rows: "$ ls /lib", "aurora  ndb", "plain line", the table row.
-        assert_eq!(flat.len(), 4);
-        let r = runs_on_row(&t, flat.get(&t, 1).unwrap());
-        assert_eq!(r.len(), 2);
-        assert_ne!(r[0], r[1], "an obj index is minted per frame");
-        assert_eq!(
-            obj_of(&t, flat.get(&t, 1).unwrap().block, r[0]),
-            Some(("path", "/lib/aurora"))
-        );
-        assert_eq!(
-            obj_of(&t, flat.get(&t, 1).unwrap().block, r[1]),
-            Some(("path", "/lib/ndb"))
-        );
-        assert!(
-            runs_on_row(&t, flat.get(&t, 2).unwrap()).is_empty(),
-            "a plain line has no runs"
-        );
-        let tr = runs_on_row(&t, flat.get(&t, 3).unwrap());
-        assert_eq!(tr.len(), 1, "the table row's obj cell is one run");
-        assert_eq!(obj_of(&t, flat.get(&t, 3).unwrap().block, tr[0]), Some(("pid", "42")));
-        assert_eq!(
-            obj_of(&t, flat.get(&t, 3).unwrap().block, 0),
-            None,
-            "0 is the no-obj sentinel"
-        );
-    }
-
-    #[test]
-    fn stepping_crosses_rows_both_ways() {
-        let t = corpus();
-        let flat = Rows::of(&t, 0);
-        let (r1, a) =
-            step_run(&t, &flat, 0, None, true).expect("first run forward from the prompt row");
-        assert_eq!(r1, 1);
-        let (r2, b) = step_run(&t, &flat, r1, Some(a), true).unwrap();
-        assert_eq!((r2, b == a), (1, false), "the second run on the same row");
-        let (r3, c) = step_run(&t, &flat, r2, Some(b), true).unwrap();
-        assert_eq!(r3, 3, "then the table row's run, skipping the plain line");
-        assert_eq!(
-            step_run(&t, &flat, r3, Some(c), true),
-            None,
-            "nothing past the last run"
-        );
-        assert_eq!(
-            step_run(&t, &flat, r3, Some(c), false),
-            Some((1, b)),
-            "back lands on the LAST run of the previous obj row"
-        );
-        assert_eq!(step_run(&t, &flat, 1, Some(b), false), Some((1, a)));
-        assert_eq!(step_run(&t, &flat, 1, Some(a), false), None);
-        assert_eq!(
-            step_run(&t, &flat, 3, None, false),
-            Some((1, b)),
-            "no run selected: back skips the row and lands on the previous obj row's last run"
-        );
-        assert_eq!(
-            step_run(&t, &flat, 2, None, true),
-            Some((3, c)),
-            "forward from a plain row finds the next obj row"
-        );
-    }
-
-    #[test]
     fn run_rect_and_hit_agree_on_the_laid_geometry() {
         let t = corpus();
-        let flat = Rows::of(&t, 0);
-        let b = &t.frozen_blocks()[flat.get(&t, 1).unwrap().block];
-        let sheet = daylight_sheet(100);
-        let mut gs = GlyphSource::new_vendored(64);
-        let laid = layout_block(b, 800, &sheet, &mut gs);
-        let runs = runs_on_row(&t, flat.get(&t, 1).unwrap());
-        let (x, y, w, h) =
-            run_rect(&laid, flat.get(&t, 1).unwrap().item, flat.get(&t, 1).unwrap().row, runs[1]).expect("ndb laid");
+        let b = &t.frozen_blocks()[1];
+        let refs: Vec<&str> = b.objs.iter().map(|o| &*o.refv).collect();
+        assert_eq!(refs, ["/lib/aurora", "/lib/ndb", "42"], "one index per frame");
+        let laid = layout_block(b, 800, &daylight_sheet(100), &mut GlyphSource::new_vendored(64));
+        let line = laid.lines[0].src_row;
+        let (x, y, w, h) = run_rect(&laid, 0, line, 2).expect("ndb laid");
         assert!(w > 0 && h > 0);
         let hit = hit_run(&laid, x + w / 2, y + h / 2);
-        assert_eq!(
-            hit,
-            Some((flat.get(&t, 1).unwrap().item, flat.get(&t, 1).unwrap().row, runs[1])),
-            "the rect's centre hits its own run"
-        );
-        let (ax, _, aw, _) = run_rect(&laid, flat.get(&t, 1).unwrap().item, flat.get(&t, 1).unwrap().row, runs[0]).unwrap();
+        assert_eq!(hit, Some((0, line, 2)), "the rect's centre hits its own run");
+        let (ax, _, aw, _) = run_rect(&laid, 0, line, 1).unwrap();
         assert!(ax + aw <= x, "aurora lies left of ndb");
         assert_eq!(
             hit_run(&laid, x - 1, y + h / 2),
             None,
             "the padding between runs hits nothing"
         );
+        // A table's row is part of what a hit names.
+        let row = laid.lines.iter().find(|l| l.segs.iter().any(|s| s.obj == 3)).expect("the table row");
+        let (x, y, w, h) = run_rect(&laid, row.src_item, row.src_row, 3).expect("42 laid");
+        assert_eq!(hit_run(&laid, x + w / 2, y + h / 2), Some((2, 0, 3)));
+        assert_eq!(run_rect(&laid, 2, 1, 3), None, "no such row");
     }
 
-    /// A `pre` is one row of the selection, and each object in it is met on the line it is on.
     #[test]
-    fn the_objects_in_a_pre_are_stepped_and_placed_line_by_line() {
+    fn an_object_over_two_lines_is_boxed_on_the_one_that_was_hit() {
+        let mut t = Transcript::new(libhalcyon::theme::daylight_palette());
+        let mut buf = Vec::new();
+        wire::open(&mut buf, BOp::Zone, &[("k", "output")]);
+        wire::open(&mut buf, BOp::Obj, &[("type", "path"), ("ref", "/two")]);
+        buf.extend_from_slice(b"first\nsecond");
+        wire::close(&mut buf, BOp::Obj);
+        buf.extend_from_slice(b"\n");
+        wire::close(&mut buf, BOp::Zone);
+        t.feed(&buf);
+        let b = &t.frozen_blocks()[0];
+        let laid = layout_block(b, 800, &sheet(), &mut GlyphSource::new_vendored(64));
+        assert_eq!(laid.lines.len(), 2, "premise");
+        for l in &laid.lines {
+            let at = (l.segs[0].x, l.y + l.h / 2);
+            let ((x, y, w, h), _, refv) = object_under(b, at, |view, row| {
+                crate::layout::layout_view(b, 800, &sheet(), &mut GlyphSource::new_vendored(64), None, view, row)
+            })
+            .expect("on it");
+            assert_eq!((x, y, x + w, h), (l.segs[0].x, l.y, l.segs[0].x_end, l.h));
+            assert_eq!(&*refv, "/two");
+        }
+    }
+
+    /// An object in a `pre` is where the line that has it is, and one that is right of the tile
+    /// is nowhere for the mouse.
+    #[test]
+    fn the_objects_in_a_pre_are_placed_line_by_line() {
         let mut t = Transcript::new(libhalcyon::theme::daylight_palette());
         let mut b = Vec::new();
         let obj = |b: &mut Vec<u8>, text: &str| {
@@ -1132,92 +979,21 @@ mod tests {
         b.extend_from_slice(b"\n");
         wire::close(&mut b, BOp::Zone);
         t.feed(&b);
-        let flat = Rows::of(&t, 0);
-        let pre = (0..flat.len()).find(|&i| {
-            let fr = flat.get(&t, i).unwrap();
-            matches!(block_of(&t, fr.block).unwrap().items[fr.item], Item::Pre(_))
-        });
-        let pre = pre.expect("premise: the `pre` is a row");
-        let named = |at: (usize, u16)| obj_of(&t, flat.get(&t, at.0).unwrap().block, at.1).unwrap().1;
-        for forward in [true, false] {
-            let (mut at, mut met) = ((if forward { 0 } else { flat.len() - 1 }, None), Vec::new());
-            while let Some((row, o)) = step_run(&t, &flat, at.0, at.1, forward) {
-                met.push((row, named((row, o))));
-                at = (row, Some(o));
-            }
-            let mut all = alloc::vec![(pre, "one"), (pre, "two"), (pre, "three"), (pre + 1, "four")];
-            if !forward {
-                all.pop();
-                all.reverse();
-            }
-            assert_eq!(met, all, "forward: {forward}");
-        }
+        let b = &t.frozen_blocks()[0];
+        assert!(matches!(b.items[1], crate::transcript::Item::Pre(_)), "premise");
         let mut gs = GlyphSource::new_vendored(64);
-        let fr = flat.get(&t, pre).unwrap();
-        let laid = layout_block(block_of(&t, fr.block).unwrap(), 400, &sheet(), &mut gs);
-        let line_y = |li: usize| laid.lines.iter().find(|l| (l.src_item, l.src_row) == (fr.item, li)).unwrap().y;
+        let laid = layout_block(b, 400, &sheet(), &mut gs);
         let mut x_before = 0;
-        for (o, line) in runs_on_row(&t, fr).into_iter().zip([1, 1, 2]) {
-            let at = run_line(&t, fr, o);
-            assert_eq!((at.block, at.item, at.row), (fr.block, fr.item, line));
-            let (x, y, w, h) = run_rect(&laid, at.item, at.row, o).expect("it has a place");
-            assert_eq!(y, line_y(line));
-            if line == 1 {
-                assert!(x > x_before && w > 0);
-                assert_eq!(hit_run(&laid, x + w / 2, y + h / 2), Some((at.item, at.row, o)), "the mouse finds the same run");
-                x_before = x;
-            } else {
-                assert_eq!((x, w), (400, 0), "right of the tile: at its edge");
-            }
+        assert!((1..3).all(|line| run_rect(&laid, 1, line, 3).is_none()), "right of the tile");
+        for (o, line) in [(1, 1), (2, 1)] {
+            let (x, y, w, h) = run_rect(&laid, 1, line, o).expect("it has a place");
+            let its = laid.lines.iter().find(|l| (l.src_item, l.src_row) == (1, line)).unwrap();
+            assert_eq!((y, h), (its.y, its.h));
+            assert_eq!(run_rect(&laid, 1, 3 - line, o), None, "and none on the other line");
+            assert!(x > x_before && w > 0);
+            assert_eq!(hit_run(&laid, x + w / 2, y + h / 2), Some((1, line, o)), "the mouse finds the same run");
+            x_before = x;
         }
-        let other = flat.get(&t, pre + 1).unwrap();
-        assert_eq!(run_line(&t, other, runs_on_row(&t, other)[0]), other, "a run elsewhere is on its row");
-        // Enter opens the menu of a run that is marked, or on a row of its own.
-        let act = |fr: FlatRow, cur| {
-            let mut sel = Sel::at(0, Stamp::default());
-            sel.obj = cur;
-            run_to_act(&t, fr, &sel, || runs_on_row(&t, fr))
-        };
-        let (in_pre, after) = (runs_on_row(&t, fr), runs_on_row(&t, other));
-        assert_eq!(act(fr, None), Some((in_pre[0], false)), "the first run of a `pre` is marked before it is acted on");
-        assert_eq!(act(fr, Some(in_pre[1])), Some((in_pre[1], true)));
-        assert_eq!(act(other, None), Some((after[0], true)));
-        assert_eq!(act(flat.get(&t, 0).unwrap(), None), None, "no run on the row");
-    }
-
-    /// The list takes a marked run away: Enter marks the first of the row that the cursor is on
-    /// now, whatever the row, and the next one opens its menu. A row that was gone to is chosen.
-    #[test]
-    fn enter_after_a_lost_run_marks_before_it_acts() {
-        let mut t = Transcript::new(libhalcyon::theme::daylight_palette());
-        let mut b = Vec::new();
-        wire::open(&mut b, BOp::Zone, &[("k", "output")]);
-        for r in ["one", "two"] {
-            wire::open(&mut b, BOp::Obj, &[("type", "path"), ("ref", r)]);
-            b.extend_from_slice(r.as_bytes());
-            wire::close(&mut b, BOp::Obj);
-            b.extend_from_slice(b" ");
-        }
-        b.extend_from_slice(b"\n");
-        wire::close(&mut b, BOp::Zone);
-        t.feed(&b);
-        let flat = Rows::of(&t, 0);
-        let row = (0..flat.len()).find(|&i| runs_on_row(&t, flat.get(&t, i).unwrap()).len() == 2).expect("premise: two on a row");
-        let fr = flat.get(&t, row).unwrap();
-        let runs = runs_on_row(&t, fr);
-        let act = |sel: &Sel| run_to_act(&t, fr, sel, || runs_on_row(&t, fr));
-        let mut sel = Sel::at(row, Stamp::default());
-        assert_eq!(act(&sel), Some((runs[0], true)), "nothing was marked: the row's first");
-        sel.pick(flat.len() + 3, runs[1]);
-        assert_eq!(act(&sel), Some((runs[1], true)));
-        sel.clamp(flat.len());
-        assert_eq!(act(&sel), Some((runs[0], false)), "not the one that was marked");
-        sel.pick(row, runs[0]);
-        assert_eq!(act(&sel), Some((runs[0], true)));
-        sel.pick(flat.len() + 3, runs[1]);
-        sel.clamp(flat.len());
-        sel.go(row);
-        assert_eq!(act(&sel), Some((runs[0], true)), "the row is chosen anew");
     }
 
     #[test]
@@ -1225,80 +1001,6 @@ mod tests {
         assert_eq!(under_run(40, 20, 800), 60, "under its run");
         assert_eq!((under_run(-900, 20, 800), under_run(790, 20, 800), under_run(5000, 20, 800)), (0, 800, 800));
         assert_eq!((under_run(i32::MAX, 20, 800), under_run(5, 5, -1)), (800, 0));
-    }
-
-    /// An object inside another splits its cells in two. Stepping meets each once and goes on.
-    #[test]
-    fn an_object_inside_another_does_not_hold_the_step() {
-        let mut t = Transcript::new(libhalcyon::theme::daylight_palette());
-        let mut b = Vec::new();
-        let open = |b: &mut Vec<u8>, r: &str| wire::open(b, BOp::Obj, &[("type", "path"), ("ref", r)]);
-        wire::open(&mut b, BOp::Zone, &[("k", "output")]);
-        open(&mut b, "outer");
-        b.extend_from_slice(b"a ");
-        open(&mut b, "inner");
-        b.extend_from_slice(b"b");
-        wire::close(&mut b, BOp::Obj);
-        b.extend_from_slice(b" c");
-        wire::close(&mut b, BOp::Obj);
-        b.extend_from_slice(b"\n");
-        open(&mut b, "next");
-        b.extend_from_slice(b"d");
-        wire::close(&mut b, BOp::Obj);
-        b.extend_from_slice(b"\n");
-        wire::close(&mut b, BOp::Zone);
-        t.feed(&b);
-        let flat = Rows::of(&t, 0);
-        for (forward, all) in [(true, ["outer", "inner", "next"]), (false, ["next", "inner", "outer"])] {
-            let end = flat.len() - 1;
-            let mut at = if forward { (0, None) } else { (end, Some(runs_on_row(&t, flat.get(&t, end).unwrap())[0])) };
-            let mut met = Vec::new();
-            if let (row, Some(o)) = at {
-                met.push(obj_of(&t, flat.get(&t, row).unwrap().block, o).unwrap().1);
-            }
-            while let (true, Some((row, o))) = (met.len() < 9, step_run(&t, &flat, at.0, at.1, forward)) {
-                met.push(obj_of(&t, flat.get(&t, row).unwrap().block, o).unwrap().1);
-                at = (row, Some(o));
-            }
-            assert_eq!(met, all, "forward: {forward}");
-        }
-    }
-
-    /// The cursor can be on an object that is right of the tile: it is at the edge, on its own row.
-    #[test]
-    fn an_object_right_of_the_tile_is_at_its_edge() {
-        let mut t = Transcript::new(libhalcyon::theme::daylight_palette());
-        let mut b = Vec::new();
-        wire::open(&mut b, BOp::Zone, &[("k", "output")]);
-        wire::open(&mut b, BOp::Table, &[("cols", "ll")]);
-        for first in ["short", "a much longer cell, which keeps the second column away from the first"] {
-            wire::open(&mut b, BOp::Row, &[]);
-            wire::open(&mut b, BOp::Cell, &[]);
-            b.extend_from_slice(first.as_bytes());
-            wire::close(&mut b, BOp::Cell);
-            wire::open(&mut b, BOp::Cell, &[]);
-            wire::open(&mut b, BOp::Obj, &[("type", "path"), ("ref", first)]);
-            b.extend_from_slice(b"there");
-            wire::close(&mut b, BOp::Obj);
-            wire::close(&mut b, BOp::Cell);
-            wire::close(&mut b, BOp::Row);
-            b.extend_from_slice(b"\n");
-        }
-        wire::close(&mut b, BOp::Table);
-        wire::close(&mut b, BOp::Zone);
-        t.feed(&b);
-        let flat = Rows::of(&t, 0);
-        let mut gs = GlyphSource::new_vendored(64);
-        for (i, width) in [(0, 200), (1, 200), (0, 900), (1, 900)] {
-            let fr = flat.get(&t, i).unwrap();
-            let run = runs_on_row(&t, fr)[0];
-            let laid = layout_block(&t.frozen_blocks()[fr.block], width, &sheet(), &mut gs);
-            let (x, y, w, h) = run_rect(&laid, fr.item, fr.row, run).expect("it has a place");
-            let line = laid.lines.iter().find(|l| (l.src_item, l.src_row) == (fr.item, fr.row)).unwrap();
-            assert_eq!((y, h), (line.y, line.h));
-            assert!(if width == 200 { (x, w) == (200, 0) } else { x + w < 900 && w > 0 }, "row {i} of {width}: {x}, {w}");
-            assert_eq!(run_rect(&laid, fr.item, fr.row + 7, run), None, "a row that is not there has none");
-        }
     }
 
     /// A menu, a dialog and the help are measured without a glyph of them in the store, so one that is

@@ -767,11 +767,13 @@ dependencies = [
  "cornucopia",
  "corvus",
  "inlinewire",
+ "kaua",
  "kaua-term",
  "libhalcyon",
  "libtapestry",
  "libthyla-rs",
  "skrifa",
+ "textnav",
  "vt",
  "zeno",
 ]
@@ -1344,6 +1346,7 @@ dependencies = [
  "libhalcyon",
  "libthyla-rs",
  "parley",
+ "textnav",
  "vt",
 ]
 
@@ -2104,6 +2107,13 @@ dependencies = [
  "libhalcyon",
  "libthyla-rs",
  "lictor",
+]
+
+[[package]]
+name = "textnav"
+version = "0.1.0"
+dependencies = [
+ "vt",
 ]
 
 [[package]]

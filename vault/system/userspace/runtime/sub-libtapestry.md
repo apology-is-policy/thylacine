@@ -21,7 +21,7 @@ hazards: []
 abis: []
 design: ["docs/TAPESTRY.md"]
 created: 2026-08-04
-updated: 2026-12-26
+updated: 2026-12-29
 ---
 ## The re-attach's pace (December 15, M86 d)
 
@@ -184,8 +184,9 @@ pacing client arms it; a re-created surface must arm again. Intent is a
 separate axis (the clock's rate, not delivery). So `EventRing::wait` and
 `Surface::wait_event` are bounded only by events now: FRAME ticks count only
 while some surface on the ring is armed and visible. A client that wants a
-bounded wait arms FRAME or keeps its own timer (halcyond folds its own
-deadlines into one poll; the battery arms A and B).
+bounded wait arms FRAME, or takes a polled ring and gives `poll(2)` its limit
+(halcyond folds its own deadlines into one poll, aurora uses
+`Surface::wait_event_for`; the battery arms A and B).
 
 `EventRing::take_stranded` (round 48 F1): any surface's poll reaps the whole
 ring into every slot's queue, so a later pump can file an event for a surface
@@ -631,8 +632,9 @@ SETUP_SQPOLL)` sets up a kthread-driven ring: the kernel poll-thread drives
 the session's reader and posts completions asynchronously, so the ring fd
 (`poll_fd`) becomes pollable and a multiplexing client can wait in one
 `poll(2)` over the ring plus its other streams instead of blocking in `wait`.
-Any 9P transport may back an SQPOLL ring (LOOM.md 8.6). halcyond's unified poll uses this; aurora's
-single-surface blocking `wait` does not.
+Any 9P transport may back an SQPOLL ring (LOOM.md 8.6). halcyond's unified poll uses this, and
+aurora since 2026-12-29: `Surface::wait_event_for(ms)` waits for one surface's event and no longer
+than `ms`, which works on such a ring only (aurora's held input, [[sub-aurora]]).
 
 ## Caveats
 

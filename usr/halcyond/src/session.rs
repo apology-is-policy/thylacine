@@ -24,19 +24,18 @@ use beacon::verbs::{parse as parse_verbs, Rule};
 use halcyond::ballast::{self, Ballast};
 use halcyond::chrome::{abbrev_home, body_of_placard, parse_leaves_all, parse_rect, tile_name};
 use halcyond::downq::DownQueue;
-use halcyond::input::{normal_key, Mode, NormalAct, MOD_SHIFT};
-use halcyond::layout::{sheet_for, Sheet, View};
+use halcyond::input::{paste_key, Act};
+#[cfg(feature = "test-mode")]
+use halcyond::inspect::Motion;
+use halcyond::inspect::Note;
+use halcyond::layout::{sheet_for, Sheet};
 use kaua_term::key::map_key;
-use halcyond::menu::{
-    build_menu, obj_of, run_line, run_rect, run_to_act, runs_on_row, step_run_with, under_run,
-    Action, Menu, Pointer,
-};
+use halcyond::menu::{build_menu, under_run, Action, Menu, Pointer};
+use halcyond::mouse::Release;
 use halcyond::paneroute::Quiet;
 use halcyond::raster::GlyphSource;
-use halcyond::select::{FlatRow, Rows, Sel, Stamp, GRID_BLOCK};
 use halcyond::session_init;
-use halcyond::tile::Tile;
-use halcyond::tile::{selection_bands, selection_mark, Bands, Mark, GRID_KEY};
+use halcyond::tile::{Clip, Tile};
 use halcyond::tiles::{plan_tiles, when_none_is_left, Next, Seen};
 use halcyond::turns::{Turn, Turns};
 use kaua_term::wire::{encode_input, parse_record, FrameDecoder, Input};
@@ -56,7 +55,7 @@ use tapestry::offers;
 use tapestry::relief::{Answer, News, Relief, Watch};
 use tapestry::{
     DisplayInfo, EventRing, PresentWatch, Reattach, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE,
-    TEV_FOCUS, TEV_KEY, TEV_LAYOUT, TEV_PTR_BTN, TEV_PTR_MOVE, TEV_SCROLL, TEV_STORAGE,
+    TEV_FOCUS, TEV_KEY, TEV_LAYOUT, TEV_PTR_BTN, TEV_PTR_LEAVE, TEV_PTR_MOVE, TEV_SCROLL, TEV_STORAGE,
 };
 use halcyond::rebinds::{Rebinds, Step};
 use halcyond::relayout::{self, Copies};
@@ -94,6 +93,11 @@ macro_rules! say {
         s.push('\n');
         let _ = libthyla_rs::t_putstr(&s);
     }};
+}
+
+/// Whether a key asks for the menu of what is at the caret.
+fn opens(e: &tapestry::Event) -> bool {
+    e.value == 1 && matches!(e.rune, 0x0a | 0x0d)
 }
 
 const CONNECT_TRIES: u32 = 200;
@@ -336,25 +340,21 @@ struct SessionTile {
     lat_out: bool,
     #[cfg(feature = "test-mode")]
     lat_took: bool,
-    /// H-4d: the Helix-modal transcript mode (HALCYON.md 4): Esc leaves
-    /// Insert for Normal, where the cursor walks the rows and `w`/`b` walk
-    /// the obj runs; Enter opens the run's verb menu; `i` returns.
-    mode: Mode,
-    /// The flat row list + the cursor, live only in Normal mode (rebuilt
-    /// when the transcript moved: `flat_seq` vs `scrollback.seq`).
-    flat: Rows,
-    flat_seq: u64,
-    sel: Option<Sel>,
-    /// The view's offset from the content bottom (pixels); the cursor drags
-    /// it in Normal mode, Insert re-anchors at 0.
-    scroll_up: i32,
-    /// The wheel moved the view in Normal mode, from here, and the cursor has yet
-    /// to follow.
-    wheeled: Option<i32>,
-    /// Whose turn it is in Normal mode, and the event that waits for the next frame.
+    /// The stamped key's leg marks so far, and when this tile's last render
+    /// finished its pixels (test builds).
+    #[cfg(feature = "test-mode")]
+    lat_legs: halcyond::latency::Legs,
+    /// Whose turn it is in an inspection, and the event that waits: for the next
+    /// frame there (`waits`), or for the program's to be shown whole (`too_early`).
     turns: Turns<tapestry::Event>,
-    /// The pointer's last surface position (a BTN event carries none).
-    ptr: (i32, i32),
+    /// The `inspect` action came while the program held its frame. It is
+    /// carried out, and the tile's events go on, when that is shown.
+    asked: bool,
+    /// What the bar is to say of the tile, inspected or not.
+    note: Option<Note>,
+    /// The view's offset from the content bottom (pixels); the caret of an
+    /// inspected transcript drags it, and leaving that re-anchors it at 0.
+    scroll_up: i32,
     /// None = live; Some(code) = the child is gone. Under the legacy
     /// profile a clean exit closes the leaf immediately (reaped there) and
     /// anything else keeps the tile as a frozen affordance (14.11.10) --
@@ -525,16 +525,14 @@ impl SessionTile {
             lat_out: false,
             #[cfg(feature = "test-mode")]
             lat_took: false,
-            mode: Mode::Insert,
-            flat: Rows::default(),
-            flat_seq: u64::MAX,
-            sel: None,
+            #[cfg(feature = "test-mode")]
+            lat_legs: halcyond::latency::Legs::default(),
             program: tile_name(tag, argv),
             trail_painted: String::new(),
-            scroll_up: 0,
-            wheeled: None,
             turns: Turns::new(),
-            ptr: (0, 0),
+            asked: false,
+            note: None,
+            scroll_up: 0,
             exit: None,
             fate: Fate::Live,
             argv: argv.to_vec(),
@@ -593,47 +591,13 @@ impl SessionTile {
         self.sized && self.surf.as_ref().is_some_and(|s| s.is_ready())
     }
 
-    /// The Normal-mode cursor as `Tile::render` paints it.
-    fn mark(&self) -> Option<Mark> {
-        match (self.mode, self.sel.as_ref()) {
-            (Mode::Normal, Some(s)) => selection_mark(&self.tile.scrollback, &self.flat, s),
-            _ => None,
-        }
-    }
-
-    /// The rows of an anchored Normal-mode selection, banded like the
-    /// cursor's (HALCYON 4: the selection shows as it extends).
-    fn bands(&self) -> Option<Bands> {
-        match (self.mode, self.sel.as_ref()) {
-            (Mode::Normal, Some(s)) => selection_bands(&self.tile.scrollback, &self.flat, s),
-            _ => None,
-        }
-    }
-
-    /// Keep the flat row list current: new output moves the rows, and the
-    /// budget or a forget drops some from the front. The live grid's rows
-    /// trail the transcript's (14.11.5).
-    fn refresh_flat(&mut self) {
-        self.tile
-            .refresh_selected(&mut self.flat, &mut self.flat_seq, self.sel.as_mut());
-    }
-
-    /// A row's obj runs: the transcript's for its rows, the cell spans' for
-    /// a live-grid row.
-    fn runs_for(&self, fr: FlatRow) -> Vec<u16> {
-        if fr.block == GRID_BLOCK {
-            self.tile.grid_runs(fr.item)
-        } else {
-            runs_on_row(&self.tile.scrollback, fr)
-        }
-    }
-
     /// The wheel over the tile (+1 = up): the view goes through the history
-    /// and stays there until a key goes to the program. In Normal mode the
-    /// cursor follows, or it would pull the view back. A program that has the
-    /// whole screen shows no history.
+    /// and stays there until a key goes to the program. The caret of an inspection
+    /// goes along, or it would pull the view back. A program that has the whole
+    /// screen shows no history.
     fn wheel(&mut self, delta: i32, gs: &GlyphSource) {
-        if !self.tile.holds_normal_frame() {
+        let reads = self.tile.insp().is_some();
+        if !reads && !self.tile.holds_normal_frame() {
             return;
         }
         let rows = delta.saturating_mul(WHEEL_ROWS);
@@ -641,71 +605,43 @@ impl SessionTile {
         if to == self.scroll_up {
             return;
         }
-        if self.mode == Mode::Normal {
-            self.wheeled.get_or_insert(self.scroll_up);
+        if reads {
+            self.tile.view_moved();
             self.turns.owes(Turn::Wheel);
         }
         if self.scroll_up == 0 {
-            self.tile.let_go();
+            self.tile.at_the_end();
         }
         self.scroll_up = to;
         self.dirty = true;
     }
 
     /// Whether `e` waits for the next frame, which is to show what came before
-    /// it: then it is kept, and read again behind that. A tile without pixels has
-    /// no frame to wait for.
-    fn waits(&mut self, e: &tapestry::Event) -> bool {
-        if self.mode != Mode::Normal || !self.drawable() {
+    /// it. A tile without pixels has no frame to wait for.
+    fn waits(&self, e: &tapestry::Event) -> bool {
+        let Some(i) = self.tile.insp().filter(|_| self.drawable()) else {
             return false;
-        }
-        let turn = match e.kind {
+        };
+        self.turns.waits(match e.kind {
             TEV_SCROLL => Turn::Wheel,
-            TEV_KEY if normal_key(e.code, e.rune, e.mods & MOD_SHIFT != 0) == NormalAct::Act => Turn::Place,
+            TEV_KEY if opens(e) && i.asking().is_none() => Turn::Place,
             TEV_KEY => Turn::Key,
             _ => return false,
-        };
-        let waits = self.turns.waits(turn);
-        if waits {
-            self.turns.keep(*e);
-        }
-        waits
+        })
     }
 
-    /// The surface is gone, and with it what came on it and still waits.
+    /// The surface is gone, and with it what came on it and still waits. No
+    /// release comes from the compositor that saw the press.
     fn drop_surface(&mut self) {
         self.surf = None;
         self.turns = Turns::new();
+        self.asked = false;
+        self.tile.let_go();
     }
 
-    /// The cursor goes where the wheel took the view. Before anything asks for
-    /// the cursor's row: a paint, a key.
-    fn follow_wheel(&mut self, gs: &mut GlyphSource, sheet: &Sheet) {
-        let Some(was) = self.wheeled.take().filter(|_| self.mode == Mode::Normal && self.sized) else {
-            return;
-        };
-        self.refresh_flat();
-        let (w, h) = (self.surf_w() as usize, self.surf_h() as usize);
-        if let Some(s) = self.sel.as_mut() {
-            let run = s.run().and_then(|_| selection_mark(&self.tile.scrollback, &self.flat, s));
-            if let Some(to) = self.tile.follow(w, h, gs, sheet, was, &mut self.scroll_up, &self.flat, s.cursor(), run) {
-                s.go(to);
-            }
-        }
-    }
-
-    /// Behind a key that moved the cursor.
-    fn cursor_went(&mut self) {
-        if self.sel.as_ref().is_some_and(|s| self.tile.at_the_end(&self.flat, s.cursor())) {
-            self.scroll_up = 0;
-        }
-        self.dirty = true;
-    }
-
-    /// Back to Insert: the prompt, re-anchored at the bottom.
+    /// Back to the live prompt, re-anchored at the bottom.
     fn leave_normal(&mut self) {
-        self.mode = Mode::Insert;
-        self.sel = None;
+        self.tile.leave_inspection();
         self.scroll_up = 0;
         self.dirty = true;
         // A key that still waits was meant for this mode, not for the program.
@@ -714,261 +650,228 @@ impl SessionTile {
         say!("halcyond: session tile leaf={} insert mode", self.leaf);
     }
 
-    /// A KEY in Normal mode, or the Esc that enters it (the caller gates on
-    /// the VT being in its normal screen -- a full-screen app owns Esc).
-    /// Some(req) = Enter on an obj run: the verb menu to summon.
+    /// Begin an inspection, or say that there is no memory for one.
+    fn begin(&mut self) {
+        if self.tile.inspect() {
+            self.dirty = true;
+            self.say_normal();
+        } else {
+            self.note = Some(Note::NoMemory);
+        }
+    }
+
+    /// Say that an inspection began, and over what (test builds).
+    fn say_normal(&self) {
+        #[cfg(feature = "test-mode")]
+        if let Some(i) = self.tile.insp() {
+            say!(
+                "halcyond: session tile leaf={} normal mode ({} rows)",
+                self.leaf,
+                i.row_count()
+            );
+            // The history's share of those rows: what Super+K deletes
+            // (the rest is the live grid, which it never touches).
+            let (cols, rows) = self.tile.grid.dims();
+            say!(
+                "halcyond: session tile leaf={} history {} rows over a {}x{} grid",
+                self.leaf,
+                i.history_rows(),
+                cols,
+                rows
+            );
+        }
+    }
+
+    /// A key of the transcript (`Tile::modal_key`), the Esc that begins its
+    /// inspection among them. The menu it opens, if it does.
     fn normal_input(
         &mut self,
         e: &tapestry::Event,
         rules: &[Rule],
         sheet: &Sheet,
         gs: &mut GlyphSource,
+        places: &mut Option<PanePlaceServer>,
     ) -> Option<MenuReq> {
-        if self.mode == Mode::Insert {
-            // Esc enters Normal (the Helix-modal boundary); the cursor
-            // starts on the newest row.
-            if e.rune == 0x1b && e.value == 1 {
-                self.mode = Mode::Normal;
-                self.flat_seq = u64::MAX;
-                self.refresh_flat();
-                // The cursor starts on the screen's cursor row -- the prompt --
-                // not the screen's last (usually blank) row.
-                let n = self.flat.len();
-                let cursor = (self.flat.hist() + self.tile.cursor_row()).min(n.saturating_sub(1));
-                self.sel = Some(Sel::at(
-                    cursor,
-                    Stamp::of(&self.tile.scrollback, &self.flat),
-                ));
-                self.dirty = true;
-                #[cfg(feature = "test-mode")]
-                say!(
-                    "halcyond: session tile leaf={} normal mode ({} rows)",
-                    self.leaf,
-                    self.flat.len()
-                );
-                // The history's share of those rows: what Super+K deletes
-                // (the rest is the live grid, which it never touches).
-                #[cfg(feature = "test-mode")]
-                say!(
-                    "halcyond: session tile leaf={} history {} rows",
-                    self.leaf,
-                    self.flat.hist()
-                );
+        if self.tile.insp().is_none() {
+            // The key that ended an inspection may still be down.
+            if e.value == 1 {
+                self.begin();
             }
             return None;
         }
-        self.follow_wheel(gs, sheet);
-        self.refresh_flat();
+        self.dirty = true;
         let (_, cell_h, _) = gs.mono_cell();
-        let page_rows = ((self.surf_h() / cell_h) / 2).max(1);
-        let act = normal_key(e.code, e.rune, e.mods & MOD_SHIFT != 0);
-        let n = self.flat.len();
+        let half = ((self.surf_h() / cell_h) / 2).max(1);
+        let act = self
+            .tile
+            .inspect_key((e.code, e.rune, e.mods, e.value), half, sheet, gs);
         match act {
-            NormalAct::ScrollLines(k) => {
-                if let Some(s) = self.sel.as_mut() {
-                    s.mv(-k, n);
-                }
-                self.cursor_went();
-            }
-            NormalAct::ScrollHalfPage(k) => {
-                if let Some(s) = self.sel.as_mut() {
-                    s.mv(-k * page_rows, n);
-                }
-                self.cursor_went();
-            }
-            NormalAct::Top => {
-                if let Some(s) = self.sel.as_mut() {
-                    s.go(0);
-                }
-                self.dirty = true;
-            }
-            NormalAct::Bottom => {
-                if let Some(s) = self.sel.as_mut() {
-                    s.go(n.saturating_sub(1));
-                }
-                self.cursor_went();
-            }
-            NormalAct::ToggleSelect if e.value == 1 => {
-                if let Some(s) = self.sel.as_mut() {
-                    s.toggle_anchor();
-                }
-                self.dirty = true;
-            }
-            NormalAct::Collapse => {
-                if let Some(s) = self.sel.as_mut() {
-                    s.collapse();
-                }
-                self.dirty = true;
-            }
-            // The yank register is the console renderer's; a tile pastes
-            // nothing (`p`) and `y` only collapses the selection. A tile's
-            // register lands with the pts clipboard work (KT-4).
-            NormalAct::ToInsert | NormalAct::Paste => self.leave_normal(),
-            NormalAct::Yank => {
-                if let Some(s) = self.sel.as_mut() {
-                    s.collapse();
-                }
-                self.dirty = true;
-            }
-            NormalAct::NextRun | NormalAct::PrevRun => {
-                let fwd = act == NormalAct::NextRun;
-                let stepped = self.sel.as_ref().map(|s| {
-                    (
-                        s.cursor(),
-                        step_run_with(&self.tile.scrollback, &self.flat, s.cursor(), s.run(), fwd, |fr| self.runs_for(fr)),
-                    )
-                });
-                if let (Some(s), Some((from, stepped))) = (self.sel.as_mut(), stepped) {
-                    match stepped {
-                        Some((row, obj)) => {
-                            s.pick(row, obj);
-                            s.collapse();
-                            #[cfg(feature = "test-mode")]
-                            say!(
-                                "halcyond: session tile leaf={} run -> row {} obj {}",
-                                self.leaf,
-                                row,
-                                obj
-                            );
-                        }
-                        None => {
-                            #[cfg(feature = "test-mode")]
-                            say!(
-                                "halcyond: session tile leaf={} no run {} from row {}",
-                                self.leaf,
-                                if fwd { "forward" } else { "back" },
-                                from
-                            );
+            Act::Insert => self.leave_normal(),
+            Act::Yank | Act::Paste | Act::ClipCopy | Act::ClipPaste => {
+                let clipboard = places.as_ref().is_some_and(|p| p.has_clipboard());
+                match self.tile.clip(act, clipboard, self.exit.is_none()) {
+                    Some(Clip::Copy(text)) => {
+                        #[cfg(feature = "test-mode")]
+                        say!("halcyond: session tile leaf={} copy of {} bytes", self.leaf, text.len());
+                        if !places.as_mut().is_some_and(|p| p.copy(text)) {
+                            if let Some(i) = self.tile.insp_mut() {
+                                i.taken(false);
+                                i.say(Note::NotCopied);
+                            }
                         }
                     }
+                    Some(Clip::Paste) => {
+                        self.leave_normal();
+                        let mut rec = Vec::new();
+                        encode_input(&Input::Key(paste_key()), &mut rec);
+                        let taken = self.queue_key(&rec);
+                        #[cfg(feature = "test-mode")]
+                        say!("halcyond: session tile leaf={} paste key {}", self.leaf, if taken { "sent" } else { "dropped" });
+                        #[cfg(not(feature = "test-mode"))]
+                        let _ = taken;
+                    }
+                    None => {}
                 }
-                self.dirty = true;
             }
-            NormalAct::Act if e.value == 1 => {
-                // The verb menu for the run that `run_to_act` names, anchored
-                // under it as the last frame laid it.
-                let at = self
-                    .sel
-                    .as_ref()
-                    .and_then(|s| self.flat.get(&self.tile.scrollback, s.cursor()).map(|fr| (fr, s)));
-                let (fr, sel) = match at {
-                    Some(v) => v,
-                    None => {
-                        #[cfg(feature = "test-mode")]
-                        say!(
-                            "halcyond: session tile leaf={} act: no cursor row",
-                            self.leaf
-                        );
-                        return None;
-                    }
-                };
-                let to_act = run_to_act(&self.tile.scrollback, fr, sel, || self.runs_for(fr));
-                let (obj, open) = match to_act {
-                    Some(v) => v,
-                    None => {
-                        #[cfg(feature = "test-mode")]
-                        say!(
-                            "halcyond: session tile leaf={} act: no obj run on row {}",
-                            self.leaf,
-                            self.sel.as_ref().map_or(0, |s| s.cursor())
-                        );
-                        return None;
-                    }
-                };
-                if let Some(s) = self.sel.as_mut() {
-                    s.pick(s.cursor(), obj);
+            Act::Open => match self.tile.object_at_caret(sheet, gs) {
+                Some(_) if !self.runs_verbs() => {}
+                Some((run, ty, refv)) => {
+                    return Some(MenuReq {
+                        model: build_menu(rules, &ty, &refv),
+                        ax: run.0,
+                        ay: under_run(run.1, run.3, self.surf_h()),
+                        run,
+                    });
                 }
-                self.dirty = true;
-                if !open {
+                None => {
                     #[cfg(feature = "test-mode")]
-                    say!("halcyond: session tile leaf={} selects obj {}", self.leaf, obj);
-                    return None;
+                    say!("halcyond: session tile leaf={} act: no object on the caret's row", self.leaf);
                 }
-                // Where the run sits in the last frame, and what it presents:
-                // a grid row from the cells + the frame's grid origin, a
-                // transcript row from its laid block.
-                let placed: Option<((i32, i32, i32, i32), (String, String))> =
-                    if fr.block == GRID_BLOCK {
-                        // PL-4b: the live grid tail is proportional, so the
-                        // run's rect comes from the cached layout
-                        // (grid_run_rect), tail-relative, lifted by the GRID_KEY
-                        // frame y -- the click path's twin (both summon the same
-                        // GRID_KEY menu). The old mono c0*cw / row*ch anchored a
-                        // KEYBOARD-summoned menu at the wrong x on the tail.
-                        let gy = self
-                            .tile
-                            .frame
-                            .iter()
-                            .find(|f| f.0 == GRID_KEY)
-                            .map(|f| f.1);
-                        let rect = self.tile.grid_run_rect(fr.item, obj);
-                        let o = self
-                            .tile
-                            .grid_run_obj(fr.item, obj)
-                            .map(|(t, r)| (String::from(t), String::from(r)));
-                        match (gy, rect, o) {
-                            (Some(gy), Some((rx, ry, rw, rh)), Some(o)) => {
-                                Some(((rx, gy + ry, rw, rh), o))
-                            }
-                            _ => None,
-                        }
-                    } else {
-                        let by = self
-                            .tile
-                            .key_painted(fr.block)
-                            .and_then(|k| self.tile.frame.iter().find(|f| f.0 == k).map(|f| f.1));
-                        let at = run_line(&self.tile.scrollback, fr, obj);
-                        let rect = self
-                            .tile
-                            .lay_painted(fr.block, sheet, gs, View::NONE, Some((at.item, at.row)))
-                            .and_then(|l| run_rect(&l, at.item, at.row, obj));
-                        let o = obj_of(&self.tile.scrollback, fr.block, obj)
-                            .map(|(t, r)| (String::from(t), String::from(r)));
-                        match (by, rect, o) {
-                            (Some(by), Some((rx, ry, rw, rh)), Some(o)) => {
-                                Some(((rx, by + ry, rw, rh), o))
-                            }
-                            _ => None,
-                        }
-                    };
-                let ((rx, ry, rw, rh), (ty, refv)) = match placed {
-                    Some(v) => v,
-                    None => {
-                        #[cfg(feature = "test-mode")]
-                        say!(
-                            "halcyond: session tile leaf={} act: obj {} unplaced",
+            },
+            #[cfg(feature = "test-mode")]
+            Act::Move(Motion::NextObject | Motion::PrevObject, _) => {
+                if let Some((i, sb)) = self.tile.reads() {
+                    let begins = i.on_objects_start(sb);
+                    match i.object(sb).filter(|_| begins) {
+                        Some((_, _, ty, refv)) => say!(
+                            "halcyond: session tile leaf={} object -> row {} {} {}",
                             self.leaf,
-                            obj
-                        );
-                        return None;
+                            i.caret().0,
+                            ty,
+                            refv
+                        ),
+                        None => say!(
+                            "halcyond: session tile leaf={} no object that way from row {}",
+                            self.leaf,
+                            i.caret().0
+                        ),
                     }
-                };
-                let model = build_menu(rules, &ty, &refv);
-                return Some(MenuReq {
-                    model,
-                    ax: rx,
-                    ay: under_run(ry, rh, self.surf_h()),
-                    run: (rx, ry, rw, rh),
-                });
+                }
             }
-            // An autorepeat of a one-shot is not another press.
-            NormalAct::None | NormalAct::Act | NormalAct::ToggleSelect => {}
+            _ => {}
         }
         None
     }
 
-    /// A left press at the pointer: the obj run under it -- as the last
-    /// frame laid it -- gets its verb menu at the pointer.
-    fn click(&mut self, rules: &[Rule], sheet: &Sheet, gs: &mut GlyphSource) -> Option<MenuReq> {
-        let (rect, (ty, refv)) = self.tile.object_at(self.ptr.0, self.ptr.1, sheet, gs)?;
-        let mut model = build_menu(rules, ty, refv);
+    /// Whether an object's verb can be run here: it is typed for the reader,
+    /// and only a prompt may take it. The bar says so when none is there.
+    fn runs_verbs(&mut self) -> bool {
+        let runs = self.exit.is_none() && self.tile.at_prompt();
+        if !runs {
+            self.note = Some(Note::NoRun);
+        }
+        runs
+    }
+
+    /// Whether an event is about what the screen shows while the tile already
+    /// holds part of the program's next frame: a press on the text, or the key
+    /// that begins an inspection of it. It waits as the paint does.
+    fn too_early(&self, e: &tapestry::Event) -> bool {
+        let about = match e.kind {
+            TEV_PTR_BTN => e.code == BTN_LEFT && e.value == 1,
+            TEV_KEY => self.tile.begins(e.code, e.rune, e.mods, e.value),
+            _ => false,
+        };
+        about && self.unsettled()
+    }
+
+    /// Whether the tile holds part of a frame that the screen does not show.
+    fn unsettled(&self) -> bool {
+        self.exit.is_none() && self.drawable() && self.tile.waits()
+    }
+
+    /// The `inspect` action, now or as soon as there is a whole frame.
+    fn asked(&mut self) {
+        self.asked = self.unsettled();
+        if !self.asked && self.tile.insp().is_none() {
+            self.begin();
+        }
+    }
+
+    /// The mouse did something to the tile; `was` it inspected before that.
+    fn moused(&mut self, was: bool) {
+        if self.tile.insp().is_some() {
+            self.dirty = true;
+            if !was {
+                self.say_normal();
+            }
+        }
+    }
+
+    /// The left button went down at the pointer: twice there it selects a
+    /// word, three times a line.
+    fn press(&mut self, sheet: &Sheet, gs: &mut GlyphSource) {
+        let (was, h) = (self.tile.insp().is_some(), self.surf_h());
+        self.tile.press(libthyla_rs::time::monotonic_ns(), h, sheet, gs);
+        self.moused(was);
+    }
+
+    /// Take a drag to where the pointer is.
+    fn drag(&mut self, sheet: &Sheet, gs: &mut GlyphSource) {
+        let (was, h) = (self.tile.insp().is_some(), self.surf_h());
+        if self.tile.drag(libthyla_rs::time::monotonic_ns(), h, sheet, gs) {
+            self.moused(was);
+        }
+    }
+
+    /// The left button came up. A click on an object opens its verb menu at
+    /// the pointer, while the tile has a program to run a verb.
+    fn release(&mut self, rules: &[Rule], sheet: &Sheet, gs: &mut GlyphSource) -> Option<MenuReq> {
+        let (was, h, at) = (self.tile.insp().is_some(), self.surf_h(), self.tile.pointer_at()?);
+        let up = self.tile.release(libthyla_rs::time::monotonic_ns(), h, sheet, gs);
+        self.moused(was);
+        #[cfg(feature = "test-mode")]
+        if let (Release::Selected, Some((a, b))) = (&up, self.tile.insp().and_then(|i| i.selection())) {
+            say!(
+                "halcyond: session tile leaf={} selected row {} column {} to row {} column {}",
+                self.leaf,
+                a.0,
+                a.1,
+                b.0,
+                b.1
+            );
+        }
+        let object = match up {
+            Release::Click(object) => object,
+            Release::NoMemory => {
+                self.note = Some(Note::NoMemory);
+                return None;
+            }
+            Release::Selected | Release::Nothing => return None,
+        };
+        let object = object.filter(|_| self.runs_verbs());
+        // The receiver's witness (the compositor says nothing for a press it
+        // delivers to content).
+        #[cfg(feature = "test-mode")]
+        say!(
+            "halcyond: tile {} click -> {}",
+            self.leaf,
+            if object.is_some() { "menu" } else { "no run" }
+        );
+        let (run, ty, refv) = object?;
+        let mut model = build_menu(rules, &ty, &refv);
         model.pointer = Pointer::Opener;
-        Some(MenuReq {
-            model,
-            ax: self.ptr.0,
-            ay: self.ptr.1,
-            run: rect,
-        })
+        Some(MenuReq { model, ax: at.0, ay: at.1, run })
     }
 
     /// Re-derive the grid from the surface at `geom`'s cell -- a CONFIGURE,
@@ -979,22 +882,13 @@ impl SessionTile {
         if self.surf.is_none() || !self.sized {
             return;
         }
+        self.tile.surface((self.surf_w(), self.surf_h()));
         let nc = ((self.surf_w() / geom.cell_w).max(1)) as u16;
         let nr = ((self.surf_h() / geom.cell_h).max(1)) as u16;
         if (nc != self.cols || nr != self.rows) && self.exit.is_none() {
             self.cols = nc;
             self.rows = nr;
-            if self.mode == Mode::Normal {
-                self.tile.resize_selected(
-                    nc as usize,
-                    nr as usize,
-                    &mut self.flat,
-                    &mut self.flat_seq,
-                    self.sel.as_mut(),
-                );
-            } else {
-                self.tile.resize(nc as usize, nr as usize);
-            }
+            self.tile.resize(nc as usize, nr as usize);
             wire_out.clear();
             encode_input(&Input::Resize { cols: nc, rows: nr }, wire_out);
             self.queue_resize(wire_out);
@@ -1060,18 +954,15 @@ impl SessionTile {
         self.dirty = false;
         self.turns.painted();
         let (sw, sh) = (self.surf_w() as usize, self.surf_h() as usize);
-        if self.mode == Mode::Normal {
-            self.follow_wheel(gs, sheet);
-            self.refresh_flat();
-        }
-        let mark = self.mark();
-        let bands = self.bands();
         let Some(surf) = self.surf.as_mut() else {
             return Ok(());
         };
         let mut to = cartoon::Canvas::onto(cart, surf.pixels(), sw);
-        self.tile
-            .render_selected(&mut to, sw, sh, gs, sheet, &mut self.scroll_up, mark, bands.as_ref());
+        self.tile.render_onto(&mut to, sw, sh, gs, sheet, &mut self.scroll_up);
+        #[cfg(feature = "test-mode")]
+        {
+            self.lat_legs.rendered = libthyla_rs::time::monotonic_ns();
+        }
         let presented = surf.present(None);
         if presented.is_err() {
             // A dropped frame, never death (#31); re-render next pass.
@@ -1156,7 +1047,6 @@ impl SessionTile {
                             }
                             continue;
                         }
-                        let alt_enter = matches!(rec, Record::Mode(ScreenMode::AltScreen));
                         #[cfg(feature = "test-mode")]
                         match &rec {
                             Record::Mode(ScreenMode::AltScreen) => {
@@ -1168,14 +1058,6 @@ impl SessionTile {
                             _ => {}
                         }
                         self.tile.apply(rec);
-                        // A program entering the alt screen takes every key
-                        // (the modal gate keys on the tile's screen mode), so
-                        // the transcript's Normal mode could only linger to
-                        // resume, with a stale selection, when the app leaves
-                        // -- leave it now (the H-arc round-1 audit, B-F5).
-                        if alt_enter && self.mode == Mode::Normal {
-                            self.leave_normal();
-                        }
                         self.dirty = true;
                     }
                     // A malformed record from the untrusted parser: desync.
@@ -2358,6 +2240,18 @@ pub fn run(home: Option<String>) -> i64 {
         // Whether the caret blinks this pass: the wait below folds its step,
         // and nothing blinks while the compositor is gone.
         let mut motion = false;
+        // A search reads a slice of the history a pass, so that nothing else
+        // waits for all of it.
+        for t in tiles.values_mut() {
+            if t.tile.search() {
+                t.dirty = true;
+                #[cfg(feature = "test-mode")]
+                if let Some(i) = t.tile.insp() {
+                    let (row, col) = i.caret();
+                    say!("halcyond: session tile leaf={} search ended at row {} column {}", t.leaf, row, col);
+                }
+            }
+        }
         if down.is_none() {
             // (0b) H-4d: the menu. A choice closes it from this side and types
             // the expanded command into the tile it was opened over (the tag
@@ -2370,8 +2264,10 @@ pub fn run(home: Option<String>) -> i64 {
             match menus.service(&sheet, &mut gs) {
                 MenuEvent::Chosen(Action::Command(cmd)) => {
                     menus.close();
-                    say!("halcyond: menu ran: {}", cmd);
-                    if let Some(t) = menu_leaf.take().and_then(|l| tiles.get_mut(&l)) {
+                    // The program may have changed since the menu came up.
+                    let t = menu_leaf.take().and_then(|l| tiles.get_mut(&l));
+                    if let Some(t) = t.and_then(|t| t.runs_verbs().then_some(t)) {
+                        say!("halcyond: menu ran: {}", cmd);
                         t.leave_normal();
                         // A program that has taken the whole screen since the
                         // menu came would read the command as keys.
@@ -2605,7 +2501,7 @@ pub fn run(home: Option<String>) -> i64 {
                 if !t.drawable() { continue; }
                 // HALCYON 14.3: an open synchronized frame holds this tile's
                 // paint, and only this tile's; a gone child's never waits.
-                if t.dirty && t.exit.is_none() && t.tile.hold.holds(now_ns) {
+                if t.dirty && t.exit.is_none() && t.tile.holds(now_ns) {
                     continue;
                 }
                 let was_dirty = t.dirty;
@@ -2620,19 +2516,23 @@ pub fn run(home: Option<String>) -> i64 {
                 if !was_dirty {
                     continue;
                 }
+                if let Some((words, refusal)) = t.tile.insp_mut().and_then(|i| i.take_note()).map(|n| n.words()) {
+                    status.notify(words, refusal);
+                }
                 #[cfg(feature = "test-mode")]
                 if ok {
                     let now = libthyla_rs::time::monotonic_ns();
                     if !lat.is_open() {
                         idle.presented();
                     }
-                    lat.frame(frame_start, now);
+                    lat.frame(frame_start, t.lat_legs.rendered, now);
                     if t.lat_out {
                         lat.output_presented(now);
                         t.lat_out = false;
                     }
                     if t.lat_key_ns != 0 && t.lat_echoed {
-                        lat.answered(t.lat_key_ns, now);
+                        t.lat_legs.frame = frame_start;
+                        lat.answered(t.lat_key_ns, t.lat_legs, now);
                         t.lat_key_ns = 0;
                         t.lat_echoed = false;
                     }
@@ -2679,10 +2579,25 @@ pub fn run(home: Option<String>) -> i64 {
             let mut lost: Vec<u32> = Vec::new();
             let mut menu_req: Option<(u32, MenuReq)> = None;
             for (&leaf, t) in tiles.iter_mut() {
+                if t.asked {
+                    t.asked();
+                }
                 loop {
-                    let Some(surf) = t.surf.as_mut() else { break };
-                    match t.turns.next().map_or_else(|| surf.poll_event(), |e| Ok(Some(e))) {
-                        Ok(Some(e)) if t.waits(&e) => break,
+                    // The keys typed behind a search begin where it ends, and
+                    // those behind the `inspect` action are the reader's.
+                    if t.asked || t.tile.insp().is_some_and(|i| i.keeps_keys_waiting()) {
+                        break;
+                    }
+                    let next = match (t.turns.next(), t.surf.as_mut()) {
+                        (Some(e), _) => Ok(Some(e)),
+                        (None, Some(surf)) => surf.poll_event(),
+                        (None, None) => break,
+                    };
+                    if let Some(e) = next.as_ref().ok().and_then(|e| *e).filter(|e| t.too_early(e) || t.waits(e)) {
+                        t.turns.keep(e);
+                        break;
+                    }
+                    match next {
                         Ok(Some(e)) => match {
                             #[cfg(feature = "test-mode")]
                             if !lat.is_open() {
@@ -2719,23 +2634,25 @@ pub fn run(home: Option<String>) -> i64 {
                                 }
                                 relief.came(leaf, Ask::Offer(e), answer, libthyla_rs::time::monotonic_ns());
                             }
-                            // A dead tile's keys drop (its ut is gone); a live
-                            // tile only ever sees KEY when focused (compositor
+                            // A tile only ever sees KEY when focused (compositor
                             // routing), so this is the focus-routed input path.
-                            TEV_KEY if t.exit.is_none() && t.ready() => {
-                                // H-4d: on the VT's normal screen, Esc enters the
-                                // transcript's Normal mode and Normal keeps every
+                            TEV_KEY if t.ready() => {
+                                // H-4d: on the VT's normal screen, Esc begins an
+                                // inspection of the transcript, which keeps every
                                 // key (the Helix-modal boundary, HALCYON.md 4); a
                                 // full-screen app (the alt screen) owns Esc, until
-                                // the normal screen's repaint is on the grid.
-                                let modal = t.tile.modal_key(t.mode == Mode::Normal, e.rune, e.value);
-                                if modal {
-                                    if let Some(req) = t.normal_input(&e, &rules, &sheet, &mut gs) {
+                                // the normal screen's repaint is on the grid, and
+                                // Ctrl+Shift+Esc begins one over either. A
+                                // dead tile's text can still be read; every other
+                                // key drops there (its ut is gone).
+                                if t.tile.modal_key(e.code, e.rune, e.mods, e.value) {
+                                    if let Some(req) = t.normal_input(&e, &rules, &sheet, &mut gs, &mut places) {
                                         menu_req = Some((leaf, req));
                                     }
                                     if t.dirty {
                                         t.turns.owes(Turn::Key);
                                     }
+                                } else if t.exit.is_some() {
                                 } else if let Some(kev) = map_key(e.code, e.rune, e.mods, e.value) {
                                     wire_out.clear();
                                     encode_input(&Input::Key(kev), &mut wire_out);
@@ -2752,6 +2669,7 @@ pub fn run(home: Option<String>) -> i64 {
                                         if stamped {
                                             t.lat_key_ns = now;
                                             t.lat_echoed = false;
+                                            t.lat_legs = Default::default();
                                         }
                                         t.lat_took = true;
                                         lat.key(now, stamped);
@@ -2762,31 +2680,22 @@ pub fn run(home: Option<String>) -> i64 {
                                     let _ = taken;
                                 }
                             }
-                            TEV_PTR_MOVE => {
-                                t.ptr = (
-                                    (e.value >> 16) as u16 as i32,
-                                    (e.value & 0xffff) as u16 as i32,
-                                );
-                            }
+                            TEV_PTR_MOVE => t.tile.pointer((
+                                (e.value >> 16) as u16 as i32,
+                                (e.value & 0xffff) as u16 as i32,
+                            )),
+                            // Its release, if one comes, is not the reader's.
+                            TEV_PTR_LEAVE => t.tile.let_go(),
                             TEV_SCROLL if t.ready() => t.wheel(e.value as i32, &gs),
-                            // H-4d click-a-path (HALCYON.md 5/6): a left press on
-                            // an obj run's glyphs opens its verb menu at the
-                            // pointer (the compositor focused the tile on the
-                            // press; the menu grabs input while placed).
-                            TEV_PTR_BTN if t.exit.is_none() && t.ready() => {
-                                if e.code == BTN_LEFT && e.value == 1 {
-                                    let req = t.click(&rules, &sheet, &mut gs);
-                                    // The receiver's witness (the compositor says
-                                    // nothing for a press it delivers to content).
-                                    #[cfg(feature = "test-mode")]
-                                    say!(
-                                        "halcyond: tile {} click -> {}",
-                                        leaf,
-                                        if req.is_some() { "menu" } else { "no run" }
-                                    );
-                                    if let Some(req) = req {
-                                        menu_req = Some((leaf, req));
-                                    }
+                            // The compositor focused the tile on the press.
+                            TEV_PTR_BTN if e.code == BTN_LEFT && e.value == 1 => {
+                                if t.ready() {
+                                    t.press(&sheet, &mut gs);
+                                }
+                            }
+                            TEV_PTR_BTN if e.code == BTN_LEFT => {
+                                if let Some(req) = t.release(&rules, &sheet, &mut gs) {
+                                    menu_req = Some((leaf, req));
                                 }
                             }
                             // A focus move may follow a split of an EMPTY leaf
@@ -2812,6 +2721,16 @@ pub fn run(home: Option<String>) -> i64 {
                             break;
                         }
                     }
+                }
+                // Once for all the motion of the pass, and on time past an
+                // edge; not into a search that has yet to say where it ends,
+                // and no further than the reader has been shown.
+                let waits = t.tile.insp().is_some_and(|i| i.keeps_keys_waiting());
+                if t.drawable() && !waits && !(t.dirty && t.tile.drag_due().is_some()) {
+                    t.drag(&sheet, &mut gs);
+                }
+                if let Some((words, refusal)) = t.note.take().map(|n| n.words()) {
+                    status.notify(words, refusal);
                 }
             }
             if gone {
@@ -3287,11 +3206,7 @@ pub fn run(home: Option<String>) -> i64 {
                 let reported = focused_leaf.and_then(|leaf| places.as_ref()?.reported(leaf));
                 // A leaf without a terminal of the session's has only what is reported there.
                 let tile = focused_leaf.and_then(|leaf| tiles.get(&leaf));
-                (sm.mode, sm.readonly) = halcyond::modeview::DisplayMode::terminal(
-                    tile.map_or(false, |t| t.mode == Mode::Normal),
-                    tile.and_then(|t| t.sel.as_ref()).map_or(false, |s| s.extends()),
-                    reported,
-                );
+                sm.set_inspection(tile.and_then(|t| t.tile.insp()), reported);
                 status.refresh(&sm, &sheet, &mut gs);
                 // HALCYON-INSTRUMENT 8.1: the top rail -- the focused tile's
                 // directory and name, the theme in force, the minute; its
@@ -3428,6 +3343,9 @@ pub fn run(home: Option<String>) -> i64 {
                             // so there is nobody else to hand it to.
                             match tiles.get_mut(&id) {
                                 Some(t) => {
+                                    if t.tile.insp().is_some() {
+                                        t.leave_normal();
+                                    }
                                     t.tile.forget_history();
                                     t.dirty = true;
                                     freed = true;
@@ -3439,6 +3357,10 @@ pub fn run(home: Option<String>) -> i64 {
                                 ),
                             }
                         }
+                        railset::RailAction::Inspect(id) => match tiles.get_mut(&id) {
+                            Some(t) => t.asked(),
+                            None => say!("halcyond: inspect chord for pane {} -- no tile here, dropped", id),
+                        },
                         railset::RailAction::Workspaces { x, y } => {
                             let wm = workspace_menu(&ws_list, ws_pos);
                             if menus.open(wm, x, y, (x, y, 0, 0), &sheet, &mut gs) {
@@ -3470,7 +3392,7 @@ pub fn run(home: Option<String>) -> i64 {
             // spin without ever reading the frame's close (14.3).
             if tiles
                 .values()
-                .any(|t| t.drawable() && t.dirty && !(t.exit.is_none() && t.tile.hold.waiting()))
+                .any(|t| t.drawable() && t.dirty && !(t.exit.is_none() && t.tile.waits()))
             {
                 continue;
             }
@@ -3548,7 +3470,10 @@ pub fn run(home: Option<String>) -> i64 {
             }
         }
         let nfds = fds.len();
-        let timeout = if places.as_ref().is_some_and(|p| p.runnable()) {
+        let searching = tiles.values().any(|t| t.tile.insp().is_some_and(|i| i.searching()));
+        let timeout = if searching {
+            0 // The next slice.
+        } else if places.as_ref().is_some_and(|p| p.runnable()) {
             0 // Buffered complete service frames need no new descriptor edge.
         } else if init.is_some() {
             INIT_REAP_POLL_MS
@@ -3607,6 +3532,7 @@ pub fn run(home: Option<String>) -> i64 {
             ballast.deadline(!libthyla_rs::alloc::ballast_used(), hold_now),
             // What (3a) and the chrome changed is reconciled in the next pass.
             (relayout && down.is_none()).then_some(hold_now),
+            tiles.values().filter(|t| t.drawable() && !t.dirty).filter_map(|t| t.tile.drag_due()).min(),
         ];
         let timeout = libhalcyon::motion::fold_timeout(
             timeout,
@@ -3627,8 +3553,9 @@ pub fn run(home: Option<String>) -> i64 {
         let timeout = {
             let now = libthyla_rs::time::monotonic_ns();
             let queued = tiles.values().filter(|t| t.lat_took && !t.down.is_empty()).count() as u32;
-            if let Some(line) = lat.end(now, queued) {
-                say!("{}", line);
+            if let Some(burst) = lat.end(now, queued) {
+                // One write: no other program's line falls between the two.
+                say!("{}\n{}", burst.split, burst.line);
                 if let Some(line) = idle_line.take() {
                     say!("{}", line);
                 }
@@ -3702,6 +3629,10 @@ pub fn run(home: Option<String>) -> i64 {
         for t in tiles.values_mut() {
             if t.exit.is_none() && !t.down.is_empty() {
                 t.drain_down();
+                #[cfg(feature = "test-mode")]
+                if t.lat_key_ns != 0 && t.lat_legs.written == 0 && t.down.is_empty() {
+                    t.lat_legs.written = libthyla_rs::time::monotonic_ns();
+                }
             }
         }
 
@@ -3721,6 +3652,15 @@ pub fn run(home: Option<String>) -> i64 {
                 say!("halcyond: media readiness failed: {:?}; ending session", error);
                 logout = Some(1);
                 break;
+            }
+            if let Some(done) = p.take_copied() {
+                for t in tiles.values_mut() {
+                    t.dirty |= t.tile.insp_mut().is_some_and(|i| i.taken(done.is_ok()));
+                }
+                #[cfg(feature = "test-mode")]
+                say!("halcyond: session clipboard {:?}", done);
+                let (words, refusal) = Note::of_copy(done).words();
+                status.notify(words, refusal);
             }
             for img in p.take_completed() {
                 if let Some(t) = tiles.get_mut(&img.leaf) {
@@ -3756,6 +3696,9 @@ pub fn run(home: Option<String>) -> i64 {
                     #[cfg(feature = "test-mode")]
                     {
                         if t.lat_key_ns != 0 {
+                            if !t.lat_echoed {
+                                t.lat_legs.echoed = libthyla_rs::time::monotonic_ns();
+                            }
                             t.lat_echoed = true;
                         }
                         if lat.is_open() && t.lat_took {

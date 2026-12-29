@@ -103,7 +103,7 @@ after 1000
 
 # The menu of the last path in the listing, and its first rule.
 key esc
-type "b"
+type {[o}
 after 700
 key ret
 lc_within 30 {

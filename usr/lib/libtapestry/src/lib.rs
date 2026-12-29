@@ -67,8 +67,8 @@ use libthyla_rs::loom::{RegisteredBuffer, Ring, Sqe, ENTER_GETEVENTS, SETUP_SQPO
 #[cfg(feature = "guest")]
 use libthyla_rs::{
     account::ACCOUNT_SELF,
-    t_close, t_open, t_read, t_voucher_close, t_voucher_create, t_weft_map, t_write, T_ORDWR,
-    T_OREAD, T_OWRITE, T_WALK_OPEN_FROM_ROOT,
+    t_close, t_open, t_poll, t_read, t_voucher_close, t_voucher_create, t_weft_map, t_write,
+    TPollFd, T_ORDWR, T_OREAD, T_OWRITE, T_POLLIN, T_WALK_OPEN_FROM_ROOT,
 };
 
 pub mod admission;
@@ -1471,6 +1471,21 @@ impl Surface {
             self.ring.wait()?;
         }
     }
+
+    /// The next event, or `None` when `ms` pass without one. For a surface on
+    /// an `EventRing::connect_sqpoll` ring: on another nothing fetches events
+    /// while this waits.
+    pub fn wait_event_for(&mut self, ms: u32) -> Result<Option<Event>, TapError> {
+        if let Some(e) = self.poll_event()? {
+            return Ok(Some(e));
+        }
+        let mut p = TPollFd { fd: self.ring.poll_fd(), events: T_POLLIN, revents: 0 };
+        // SAFETY: one record of this frame's own.
+        if unsafe { t_poll(&mut p, 1, ms.min(i32::MAX as u32) as i32) } < 0 {
+            return Err(self.ring.verdict(TapError::Protocol));
+        }
+        self.poll_event()
+    }
 }
 
 #[cfg(feature = "guest")]
@@ -1714,7 +1729,7 @@ impl EventRing {
 
     /// A ring over a session root fd the caller opened; the ring owns it
     /// from here (closed with the ring). Non-SQPOLL (the client's own
-    /// blocking `wait` drives the reader -- aurora's discipline).
+    /// blocking `wait` drives the reader).
     pub fn adopt(root: i64) -> Result<EventRing, TapError> {
         Self::adopt_flags(root, 0)
     }

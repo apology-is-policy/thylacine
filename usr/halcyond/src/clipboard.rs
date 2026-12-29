@@ -286,16 +286,34 @@ impl Clipboard {
     /// Matching live focus success only; no allocation or text scan after admission.
     pub fn publish(&mut self, ticket: CommitTicket, now: u64) -> Result<u64, Failure> {
         let i = self.write_index(ticket.owner, ticket.id, now)?;
-        if self.pending_commit != Some(ticket.id)
-            || ticket.next.checked_sub(1) != Some(self.generation)
-        {
+        if self.pending_commit != Some(ticket.id) {
             return Err(Failure::Gone);
+        }
+        // `put` came first: this copy was made over a value that is gone.
+        if ticket.next.checked_sub(1) != Some(self.generation) {
+            self.remove_write(i);
+            return Err(Failure::Conflict);
         }
         let w = self.writes[i].take().unwrap();
         self.pending_commit = None;
         self.current = w.data;
         self.generation = ticket.next;
         Ok(self.generation)
+    }
+    /// Make `data` the value, for the session itself: no peer asked, so there
+    /// is nobody to admit and nothing to stage. Refused, it changes nothing.
+    pub fn put(&mut self, data: Vec<u8>) -> Result<u64, Failure> {
+        if data.len() > MAX_TEXT {
+            return Err(Failure::TooLarge);
+        }
+        if data.capacity() > MAX_TEXT {
+            return Err(Failure::NoMemory);
+        }
+        clipboard_text(&data).map_err(|_| Failure::Invalid)?;
+        let next = self.generation.checked_add(1).ok_or(Failure::Busy)?;
+        self.current = Rc::new(data);
+        self.generation = next;
+        Ok(next)
     }
     pub fn reject_commit(&mut self, ticket: CommitTicket) {
         let _ = self.cancel(ticket.owner, ticket.id);
@@ -520,6 +538,46 @@ mod tests {
         c.publish(t, 0).unwrap();
         assert_eq!(c.generation(), 2);
         assert_eq!(c.cancel(owner(1), a), Ok(false));
+    }
+    #[test]
+    fn the_sessions_own_copy_is_whole_or_nothing_and_leaves_readers_theirs() {
+        let mut c = clipboard();
+        copy(&mut c, owner(1), b"old", 0);
+        let s = get(&mut c, owner(2), 0);
+        let max = vec![b'x'; MAX_TEXT];
+        for (bad, why) in [
+            (vec![b'x'; MAX_TEXT + 1], Failure::TooLarge),
+            (b"a\0".to_vec(), Failure::Invalid),
+            (b"a\r\n".to_vec(), Failure::Invalid),
+            (b"\xff".to_vec(), Failure::Invalid),
+        ] {
+            assert_eq!(c.put(bad), Err(why));
+        }
+        let mut roomy = Vec::with_capacity(MAX_TEXT + 1);
+        roomy.push(b'x');
+        assert_eq!(c.put(roomy), Err(Failure::NoMemory), "more memory than a value may hold");
+        assert_eq!((c.generation(), c.payload_reservation()), (1, 6), "nothing changed");
+        assert_eq!(c.put(max), Ok(2));
+        assert_eq!(c.read(owner(2), s.transfer, 0, 16, 0).unwrap(), b"old");
+        c.cancel(owner(2), s.transfer).unwrap();
+        let s = get(&mut c, owner(2), 0);
+        assert_eq!((s.generation, s.length), (2, MAX_TEXT));
+        c.generation = u64::MAX;
+        assert_eq!(c.put(b"x".to_vec()), Err(Failure::Busy), "generations never repeat");
+        assert_eq!(c.current.len(), MAX_TEXT);
+    }
+    #[test]
+    fn a_commit_overtaken_by_the_sessions_copy_conflicts_and_holds_nothing_back() {
+        let mut c = clipboard();
+        let id = c.begin_admitted(owner(1), 3, 0).unwrap();
+        c.write(owner(1), id, 0, b"app", 0).unwrap();
+        let t = c.prepare_commit(owner(1), id, 0, 0).unwrap();
+        assert_eq!(c.put(b"user".to_vec()), Ok(1));
+        assert_eq!(c.publish(t, 0), Err(Failure::Conflict));
+        assert_eq!((c.generation(), c.payload_reservation()), (1, 4), "its staging is gone");
+        // Neither that owner nor another waits for it to expire.
+        assert_eq!(copy(&mut c, owner(1), b"next", 0), 2);
+        assert_eq!(copy(&mut c, owner(2), b"then", 0), 3);
     }
     #[test]
     fn owner_connection_epoch_and_session_are_not_interchangeable() {
