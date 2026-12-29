@@ -7,6 +7,8 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod strip;
+
 /// The same on the text console, in the normal session and on the trusted screen.
 pub const WORDS: &str = "Both disks are unavailable until restart. Unsaved changes may be lost.";
 
