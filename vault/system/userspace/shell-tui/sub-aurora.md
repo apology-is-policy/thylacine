@@ -180,6 +180,18 @@ are that crate's.
 font-size change swaps both together — a stale atlas beside new dimensions
 would blit the wrong-size alpha slice.
 
+**The cell follows the display's scale (HALCYON-SCALE 6; operator, 2026-12-29).**
+`font-size` is the size at 100%. `advance_at(font, pct, w, h)` gives the largest baked
+advance (`cornucopia::Atlas::scaled`) that is not over the product, rounded half up, and
+leaves 80 columns and 24 rows; where none does, `font-size` itself, whether it fits or
+not. The scale is read from the compositor's `ctl` at the start, after a lost surface, and
+at every CONFIGURE: the compositor sends one to each surface when the scale changes. A
+CONFIGURE of the same size with another cell takes the reweave's way: the grid is derived
+anew, the `Vt` resized, the winsize written. `font` in the loop is the setting that the grid
+is drawn by; a size of the overlay's that the display refuses goes back to it, and never to
+the drawn cell, which would be saved as the setting. Held by
+`the_cells_follow_the_displays_scale_as_long_as_80_by_24_stay`.
+
 `Settings` spans three tiers that behave differently: renderer-local
 (theme, cursor, font — applied directly), compositor (mode, chords, gaps —
 pushed through a gated control channel), and the overlay's own state.

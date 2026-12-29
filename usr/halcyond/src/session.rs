@@ -37,7 +37,7 @@ use halcyond::select::{FlatRow, Rows, Sel, Stamp, GRID_BLOCK};
 use halcyond::session_init;
 use halcyond::tile::Tile;
 use halcyond::tile::{selection_bands, selection_mark, Bands, Mark, GRID_KEY};
-use halcyond::tiles::{plan_tiles, when_none_is_left, Next, Seen};
+use halcyond::tiles::{ends_the_session, plan_tiles, when_none_is_left, Next, Seen};
 use halcyond::turns::{Turn, Turns};
 use kaua_term::wire::{encode_input, parse_record, FrameDecoder, Input};
 use kaua_term::{Record, ScreenMode};
@@ -232,8 +232,7 @@ fn tile_verb(act: &str) -> Option<(&str, u32)> {
 }
 
 /// The size of the stack holding leaf `id`, off the layout (1 for a stack
-/// of one; the final-tile rule's input when a menu choice, not a header
-/// press, asks for a close).
+/// of one).
 pub(crate) fn tile_count(troot: i64, id: u32) -> u32 {
     read_file(troot, "layout")
         .map(|l| {
@@ -2521,14 +2520,14 @@ pub fn run(home: Option<String>) -> i64 {
                         }
                         "close" => {
                             if let Some((id, _, protected)) = pending_close.take() {
-                                // Re-derive the count at resolution, not the snapshot
-                                // taken when the dialog opened: the final-tile
-                                // protection must hold against the CURRENT tree.
+                                // Asked again at resolution, not the answer of when the
+                                // dialog opened: the final-tile
+                                // protection must hold against the CURRENT tiles.
                                 // Super+Q carries no such protection (6.5): it is
                                 // the structural act, and the only reading under
                                 // which a pane holding a RETAINED tile can be
                                 // removed at all.
-                                if protected && tile_count(troot, id) <= 1 {
+                                if protected && ends_the_session(tiles.keys(), id) {
                                     status.notify("FINAL TILE IS PROTECTED", true);
                                 } else {
                                     layout_verb(troot, &format!("close {}", id));
@@ -3118,8 +3117,9 @@ pub fn run(home: Option<String>) -> i64 {
                 // session's authority (the compositor judges every write; a
                 // refused one is a no-op here). Focus expands the tile (the
                 // container's `active` follows focus); `x` closes it through
-                // the tile's existing lifecycle unless it is its stack's final
-                // tile, which is protected (the status notice says so);
+                // the tile's existing lifecycle, and the pane goes with its
+                // only one, unless it is the last tile of all, which is
+                // protected (the status notice says so);
                 // a secondary press summons the tile menu; the placard's
                 // action re-admits a closed empty leaf to the spawn plan.
                 tile_actions.extend(chrome.take_actions());
@@ -3130,7 +3130,7 @@ pub fn run(home: Option<String>) -> i64 {
                             relayout = true;
                         }
                         ChromeAction::Close { id, count } => {
-                            if count <= 1 {
+                            if ends_the_session(tiles.keys(), id) {
                                 say!("halcyond: final tile is protected (pane {})", id);
                                 status.notify("FINAL TILE IS PROTECTED", true);
                             } else if tiles.get(&id).is_some_and(|t| t.tile.running()) {
@@ -3158,12 +3158,12 @@ pub fn run(home: Option<String>) -> i64 {
                                 relayout = true;
                             }
                         }
-                        ChromeAction::Menu { id, count, x, y } => {
+                        ChromeAction::Menu { id, x, y, .. } => {
                             let (name, retained) = tiles
                                 .get(&id)
                                 .map(|t| (t.program.clone(), t.fate != Fate::Live))
                                 .unwrap_or_default();
-                            if menus.open(tile_menu(id, &name, count, retained), x, y, (x, y, 0, 0), &sheet, &mut gs) {
+                            if menus.open(tile_menu(id, &name, !ends_the_session(tiles.keys(), id), retained), x, y, (x, y, 0, 0), &sheet, &mut gs) {
                                 menu_leaf = None;
                             }
                         }

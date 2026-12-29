@@ -149,11 +149,11 @@ the tile and ends the command. Tab, Left and Right move between the two
 buttons, Enter or Space chooses, and Escape cancels.
 
 The `×` in a tile's header and Close in its header menu close the tile the same
-way, asking the same question over a running command. The `×` refuses to close
-a pane's only tile, which is reported as `FINAL TILE IS PROTECTED` on the
-bottom rail, and the menu's Close is unavailable for such a tile. Super+Shift+Q
-has no such restriction, which is how a pane's last tile, and finally the
-session, is closed.
+way, asking the same question over a running command. A pane goes when its only
+tile closes. The `×` refuses to close the last tile of the session, which is
+reported as `FINAL TILE IS PROTECTED` on the bottom rail, and the menu's Close is
+unavailable for it. Super+Shift+Q has no such restriction, and closing the last
+tile with it ends the session.
 
 The question is asked through the top rail. If the session's memory limit
 leaves no room for that rail, the bottom rail reports `NO MEMORY FOR THE TOP BAR`.

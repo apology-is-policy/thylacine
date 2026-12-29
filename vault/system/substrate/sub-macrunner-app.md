@@ -11,6 +11,7 @@ code:
   - macrunner/app/src/surfaces.rs
   - macrunner/app/src/keymap.rs
   - macrunner/app/src/caps.rs
+  - macrunner/app/src/shortcuts.rs
   - macrunner/app/src/script.rs
   - macrunner/app/test/hour.py
   - macrunner/app/test/headless.sh
@@ -675,6 +676,19 @@ guest has them, and the person who was closing tiles is not asked to log out. Wi
 Control or Option as well a key goes the way AppKit has for it, which keeps
 Lock Screen and Force Quit macOS's. What macOS takes before any app hears of
 it, Command-Tab, Command-Space and Shift-Command-3 to 5, does not come this way.
+
+**The Mac's own shortcuts** (`shortcuts.rs`). View > Send Mac Shortcuts to Thylacine, off
+at first, has macOS leave those alone, and then they come as every other key does. The
+call for it is private (`CGSSetGlobalHotKeyOperatingMode`; SDL makes it too): it is looked
+up by name, and where macOS has none the item is grey. What it sets holds for the WHOLE
+Mac and not for the app in front (measured: with it in force and Finder in front,
+Command-Space does nothing at all). So `Shortcuts` asks macOS only while the switch is on
+AND the window has the keys: `windowDidBecomeKey:`, `windowDidResignKey:` and the switch
+itself end in `settle`, which calls only where the answer changes, and remembers what
+macOS agreed to, so a refusal is tried again at the next change. An app that is killed
+needs no clean-up: macOS has its shortcuts back by itself (measured). The choice is an
+empty file, `shortcuts`, beside `folders`; one that cannot be kept holds for this run, and
+the person is told so.
 
 **A menu.** While a menu is open AppKit gives the key events to the menu, the
 releases with them, and the window stays the key window throughout. So the

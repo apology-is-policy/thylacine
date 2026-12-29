@@ -819,7 +819,7 @@ impl Surface {
             None => return fail(&[ctl], TapError::Protocol),
         };
 
-        // create W H [role=chrome bind=<pane-id> | role=menu | role=status | role=rail | claim=<tok>]
+        // create W H [role=chrome bind=<pane-id> | role=menu | role=status | role=rail | claim=<tok>], and by hand: [nofocus]
         let mut cmd = alloc::string::String::new();
         let _ = core::fmt::write(&mut cmd, format_args!("create {} {}", w, h));
         match mint {
@@ -1312,6 +1312,11 @@ impl Surface {
     /// arms it; a re-created surface must arm again.
     pub fn frame(&self, on: bool) -> Result<(), TapError> {
         self.surface_ctl(if on { "frame on" } else { "frame off" })
+    }
+
+    /// The display's scale in percent (`EventRing::display_scale`).
+    pub fn display_scale(&self) -> u16 {
+        self.ring.display_scale()
     }
 
     /// cfg-3: write one global-ctl command on THIS connection. The
