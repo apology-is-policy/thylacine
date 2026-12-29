@@ -1,0 +1,24 @@
+# THROWAWAY: not to land.
+name: leda-netd
+on:
+  push:
+    branches: ['try/leda-**']
+permissions:
+  contents: read
+jobs:
+  faults:
+    name: ${{ matrix.g.s }}-${{ matrix.g.i }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        g: [{s: netd, i: 0, n: 14}, {s: netd, i: 1, n: 14}, {s: netd, i: 2, n: 14}, {s: netd, i: 3, n: 14}, {s: netd, i: 4, n: 14}, {s: netd, i: 5, n: 14}, {s: netd, i: 6, n: 14},
+            {s: netd, i: 7, n: 14}, {s: netd, i: 8, n: 14}, {s: netd, i: 9, n: 14}, {s: netd, i: 10, n: 14}, {s: netd, i: 11, n: 14}, {s: netd, i: 12, n: 14}, {s: netd, i: 13, n: 14},
+            {s: dgram, i: 0, n: 3}, {s: dgram, i: 1, n: 3}, {s: dgram, i: 2, n: 3}]
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          rc=0; python3 tools/test-netd-faults.py ${{ matrix.g.s }} "$RUNNER_TEMP/w" --lane ${{ matrix.g.i }}/${{ matrix.g.n }} > out 2>&1 || rc=$?
+          cat out; grep -vE '^(red |unchanged)' out | grep -E '^(GREEN|\?\?|COMPILE)' | sed 's/^/FAIL /' || true
+          echo "SUMMARY ${{ matrix.g.s }} lane ${{ matrix.g.i }} rc=$rc: $(tail -n 1 out)"; exit $rc
