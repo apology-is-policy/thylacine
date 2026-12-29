@@ -26,6 +26,7 @@ code:
   - usr/lictor/src/fence.rs
   - usr/lictor/src/framing.rs
   - usr/lictor/src/gpu_api.rs
+  - usr/lictor/src/batch.rs
   - usr/lictor/src/keymap.rs
   - usr/lictor/src/lib.rs
   - usr/lictor/src/texture.rs
@@ -75,7 +76,7 @@ hazards: [haz-driver-panic-dos]
 abis: [abi-trusted-seat, abi-native-nonblock]
 design: ["docs/GRAPHICAL-SAK-OWNERSHIP.md", "docs/GRAPHICAL-SAK-PORTABILITY.md", "docs/HALCYON-TRUSTED-EPISODE.md", "docs/COMPOSITOR-SUPERVISION.md"]
 created: 2026-09-18
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## A gone compositor is retired, then the next admitted (2026-12-15; COMPOSITOR-SUPERVISION.md section 4)
 
@@ -1249,6 +1250,32 @@ passphrase takes back one letter. The compositor acts on a chord's press alone, 
 Super+Shift+Q held closes one tile ([[sub-tapestryd]]; `ls-halcyon-login-close`). A
 program has the repeats as such, and a letter that is held types with each (`ls-gfx`).
 After an overrun `held` says up for a key that is down, and its next repeat is a press.
+
+A key becomes a letter in one place, `keymap::resolve`, for the compositor and for the
+trusted screen: the US layout, with `<` and `>` on the key that an ISO keyboard has beside
+its left Shift. The number pad types numbers, with Shift too: nothing here knows a Num
+Lock.
+
+Caps Lock is kept in one place, the seat's `Mods::caps`, which a press of the key turns, at
+a trusted screen too. `Mods::rune` makes a small letter a capital by it, so that Shift gives
+a capital as well (Plan 9's rule, and the Mac's), and leaves a letter with Alt or Super
+alone: the lock is no bit of the mask and no part of a shortcut. `Mods::release`, which the
+seat's return and a loss of events call, lets go of the keys and not of the lock. The
+compositor folds the held keys itself and cannot fold this one, for the press may have been
+made at a trusted screen or its event lost. So `batch.rs` puts the lock's state, as the
+event EV_LED/LED_CAPSL, before the first key of each batch and again where it changes, and
+the compositor takes it from there. A batch takes no EV_LED from a device: a keyboard may
+send its lamps back as events, and those are not the lock's word.
+
+The state goes to the keyboard as its lamp. `intake::lamp` leaves it for the input thread,
+which owns the devices, and a sweep tells each device that has lamps (`InputDev::lamp`), at
+the first sweep too: a lamp that the last Lictor lit goes out. Once Caps Lock's has been told
+Num Lock's is lit, and stays so, for the number pad always types numbers. The statusq has one
+descriptor in use, in the eventq's page. The next state waits until the device has read the
+last, and the thread then sweeps on its clock, after 4 ms and each time twice as long, up to
+about a second. A device without that queue types as before.
+Whoever has a lock of their own outside goes by the lamp: the Mac's app presses the key when
+the two differ, and knows by Num Lock's that this system says so at all ([[sub-macrunner-app]]).
 
 A failed seat is recoverable. The kernel has already cancelled the grant and
 scrubbed the key queue, so Lictor shows the failure notice for 1.5 s, waits

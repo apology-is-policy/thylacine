@@ -73,7 +73,7 @@ hazards: [haz-budget-stored-not-derived]
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md", "docs/BEACON.md", "docs/KAUA-TERM.md", "docs/HALCYON-INSTRUMENT.md"]
 created: 2026-09-05
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## The session re-attaches after a compositor restart (December 15, votes M99 and M100, M86 d2)
 
@@ -1461,7 +1461,9 @@ says otherwise.
 A session tile spawns its `kaua-term` with `--beacon rich`, so the shell it hosts
 emits the frames the SpanMap reads. Beyond hosting, the tile carries a modal
 interaction of its own. `Mode` is `Insert` (keys flow to the pts) or `Normal` (a
-selection state): Esc enters Normal, but only when the VT is on its normal screen
+selection state). A letter there is a command and goes by the key: `input::command_rune` takes
+Caps Lock off again before the four tables (Normal mode, menu, theme picker, key reference)
+read it, and only Shift makes `G` of `g`. Esc enters Normal, but only when the VT is on its normal screen
 -- a full-screen app owns Esc -- and a `Record::Mode(AltScreen)` (the app switching
 TO full-screen) leaves Normal on the spot (B-F5), so a selection cannot outlive the
 screen it was made on. Since s7 F3, that same ingest point -- where `Record::Mode`
