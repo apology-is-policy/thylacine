@@ -19,7 +19,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md"]
 created: 2026-09-23
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -241,7 +241,9 @@ control -- a fresh reserve lands at the first base again -- is unchanged.
 `capacity-probe under <program> [argument...]` makes a child account, runs the program in it and takes its limit from
 lines on its own input, which has to be a terminal: ut gives a program that it runs from the console an input that has
 ended, so the scenarios start it as `ptyhost /bin/capacity-probe under ...`. `room N` sets the allocation class's limit
-N MiB above what is taken now, `room -N` below it, `room all` lifts it. `window` opens a window of the probe's own, whose pixels are on no account below, and `no window`
+N MiB above what is taken now, `room -N` below it, `room all` lifts it. It says the limit before it sets it and says that it
+`stands` after: a scenario's wait drops what is before the line it looks for, and the session answers to a limit within
+milliseconds, so with one word after the deed that answer could be lost (S29-787, 2026-12-29). `window` opens a window of the probe's own, whose pixels are on no account below, and `no window`
 closes it. `free N` leaves the machine's pool N MiB and less than one more. The probe gives back what it held. Then it reserves as much as
 the headroom of its own account, which has no limit, and touches it a page at a time, never more than half of what is
 still to take before it looks again. The headroom counts what the kernel's caches would give up as free (S29-747). While it

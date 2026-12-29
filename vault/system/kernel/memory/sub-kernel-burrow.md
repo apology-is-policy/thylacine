@@ -9,7 +9,7 @@ guarded-by: [inv-i7, inv-i32, inv-i44]
 validated-by: [spec-burrow, spec-cow, spec-capacity, spec-payer, gate-smp]
 locks: [lock-burrow]
 created: 2026-08-02
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -632,7 +632,9 @@ its own refs.
 
 Its preconditions are the caller's to satisfy and are not checked: hold the
 destination's address-space lock, and guarantee the Burrow stays live across the
-call.
+call. Where the destination has no room (its budget for what others share in, its
+cap of VMAs, no memory for the VMA) it answers `-T_E_NOMEM`, and -1 for a share
+that cannot be (S29-699).
 
 **It is no longer anon-only**, and the widening is the worked example of this
 note's own prosecution rule being honoured rather than bypassed. Admissible

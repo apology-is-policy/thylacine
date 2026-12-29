@@ -9,7 +9,7 @@ guarded-by: [inv-i21, inv-i18, inv-i8, inv-i9, inv-i48]
 validated-by: [spec-sched-alpha, spec-sched-oncpu, spec-sched-tickless, spec-sched-rebalance, spec-sched-ctxsw, spec-thread-reap, gate-smp]
 locks: [lock-runq]
 created: 2026-08-01
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -431,6 +431,17 @@ re-entrancy guard is recorded here and nowhere in a Mechanism section
   order (modelled per-(src,dst) queues in [[spec-scheduler]]).
 - **[[inv-i8]]** — the cross-CPU half of "eventually runs": stealing,
   push placement, the busy-side kick, and the backstop between them.
+- The suite runs with `g_sched_notify_enabled` off, and puts it on for a step where a test asks for a
+  kick. The three that bring work to a parked peer are each asked with the others out of the way:
+  the placement's (`scheduler.notify_idle_peer_smoke`), that of a thread queued here
+  (`scheduler.ready_here_kicks_an_idle_peer`) and the tick's (`scheduler.tick_kicks_an_idle_peer`).
+  Two have no test: `sched_kick_thread`'s, which is counted where it is asked for
+  (`sched_kick_watch_for_test`), and `tsleep_common`'s to CPU 0 for an earlier deadline. The tick and
+  the backstop bound their loss, and the model has the rule. The broadcast of
+  `smp_enable_secondary_preemption` only makes sooner what the first IPI does that a secondary
+  takes: that arms its tick. A step that asks all
+  CPUs to look (`smp_resched_others`: a job stop, a death, an exec's claim) is counted instead
+  (`smp_resched_asked_for_test`).
 - **[[inv-i9]]** — the idle arm-race: no work-arrival is lost between
   announcing idle and parking.
 - **[[inv-i48]]** — thread reclamation. A user thread is freed by the

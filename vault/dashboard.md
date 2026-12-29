@@ -114,12 +114,12 @@ Generated — do not edit between the markers (`quaestor render`).
 
 ## Recent changes
 
+- 2026-12-29 [[chg-2026-12-29-a-lost-wake-is-seen]] — A wake that is lost turns a test red
 - 2026-12-29 [[chg-2026-12-29-a-theme-picked-while-a-program-prints]] — A theme picked while a program prints is whole
 - 2026-12-29 [[chg-2026-12-29-caps-lock-and-the-number-pad]] — Caps Lock, the number pad and the ISO key
+- 2026-12-29 [[chg-2026-12-29-caps-lock-over-a-restart]] — Caps Lock over a restart of the machine
 - 2026-12-29 [[chg-2026-12-29-the-guests-caps-lock-is-the-macs]] — The guest's Caps Lock is the Mac's
+- 2026-12-29 [[chg-2026-12-29-the-hour-fills-in-small-pieces]] — The hour's test fills the caches in small pieces
 - 2026-12-29 [[chg-2026-12-29-the-hour-test-says-whose-time-it-was]] — The hour test says whose time it was
 - 2026-12-29 [[chg-2026-12-29-the-wheel-in-a-low-tile]] — In Normal mode the wheel passes over nothing in a low tile
-- 2026-12-29 [[chg-2026-12-29-what-a-review-found-in-the-one-flow]] — What a review found in the one flow and the themes
-- 2026-12-28 [[chg-2026-12-28-a-held-key-is-a-repeat]] — A press of a key that is down goes on as a repeat, so a held chord acts once
-- 2026-12-28 [[chg-2026-12-28-a-last-line-without-a-line-break-is-seen]] — A command's last line without a line break is seen
 <!-- generated:end -->

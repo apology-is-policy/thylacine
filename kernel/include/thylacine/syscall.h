@@ -1792,11 +1792,13 @@ enum {
     //   Proc that mapped it makes that close, and else with its space. hint_va is reserved (v1.0 ignores it; the kernel picks the VA in
     //   the burrow-attach window). -1 on: bad fd / not a dev9p file / Tweft
     //   failure (e.g. a server with no Tweft handler) / a bad share_id / a share
-    //   that is not the server's to offer / OOM; -T_E_NOMEM when the caller's account
-    //   refuses the claim or a page table, and the share is then used up. Every leaf is in
-    //   when the call returns, so no touch needs memory (ARCH 6.5). The mapping can be
-    //   written; no right is asked for, except of a confined Proc: -T_E_ACCES without the
-    //   write right.
+    //   that is not the server's to offer; -T_E_NOMEM when the caller has no room: its
+    //   account or the pool refuses the claim or a page table, what others share in would
+    //   pass its page budget, it has no VMA or no addresses left, or the kernel has no
+    //   memory for its record of the mapping. The share is used up then. Every leaf is in
+    //   when the call returns, so no touch needs memory (ARCH 6.5).
+    //   The mapping can be written; no right is asked for, except of a confined Proc:
+    //   -T_E_ACCES without the write right.
     SYS_WEFT_MAP = 82,     // arg: data_fd (x0), hint_va (x1)
 
     // Overcommit / I-32 (ARCH section 6.5 "The overcommit model"). A DEDICATED

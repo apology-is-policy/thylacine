@@ -3279,13 +3279,15 @@ because Lictor hears of it only then.
 
 **And a window far larger than a share** (2026-12-28, S29-711). A share of bytes says nothing of where they lie: a program that
 leaves small places all over a window of 256 MiB leaves the others no long run. But the window is addresses only. QEMU has no
-memory behind `hostmem=`, and the kernel places a large one above 4 GiB (Warp-2a). With 192 MiB one program spoils 853 MiB
-at most, in the worst order of requests found, and what lies behind that is whole. So the Vulkan runs have a window of 4 GiB
+memory behind `hostmem=`, and the kernel places a large one above 4 GiB (Warp-2a). With 192 MiB one program spoils
+1056 MiB in four contexts, in the worst order of requests found (880 in one). Four programs with a context each, as many as the
+compositor serves, spoil 3720 MiB together and leave 375 in one run, near two shares. So the Vulkan runs have a window of 4 GiB
 (`tools/warp/`; ring-xproc keeps 256 MiB, for its legs need the contention). The size is all of the cure. A rule for the next place
 in a small window bound the victims and not the one who scatters, and a part of the large window for each program, which
 stood here for a day, held no more than the size alone and could refuse a program that was by itself. In a window of 256 MiB, which any
 QEMU command line can still ask for, S29-711 is as it was. A place that is refused is worth waiting for only if the program gave
-one back itself that would do (`Window::worth_waiting`, S29-742).
+one back itself that would do (`Window::worth_waiting`, S29-742). One whose share is full only by what it gave back is told to
+ask again if the window has a place then, whether or not the place of what it gave back is free already (`would_fit`, S29-779).
 
 **A program's textures have a share of the host's memory** (operator vote M117,
 2026-12-22). A client declares the guest backing of a virgl resource, and Mesa declares

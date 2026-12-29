@@ -773,13 +773,13 @@ impl WeftFlow {
     /// `open` over a raw `/net` data fd (the internal path; `open` is the public
     /// entry over a `TcpStream`). The fd must be an open `/net/<proto>/N/data` fid.
     fn open_fd(data_fd: i32) -> Result<WeftFlow> {
-        // Map the per-flow ring. SYS_WEFT_MAP returns ring_va (> 0) or -1; the first
+        // Map the per-flow ring. SYS_WEFT_MAP returns ring_va (> 0), -ENOMEM (no room) or -1; the first
         // call issues Tweft(F) on the shared /net dev9p client, netd allocates +
         // registers the ring and answers Rweft(share_id, geom), the kernel claims
         // the share + maps it into this Proc. Idempotent on the same fd.
         let rc = unsafe { t_weft_map(data_fd as u64, 0) };
         if rc <= 0 {
-            return Err(Error::Io);
+            return Err(if rc == -i64::from(Error::NoMemory.as_errno()) { Error::NoMemory } else { Error::Io });
         }
         let ring_va = rc as u64;
         // The geometry mirror netd wrote at grant (magic-validated). ring_size =

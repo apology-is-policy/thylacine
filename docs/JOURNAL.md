@@ -23,6 +23,139 @@ needed the operator.
 
 ---
 
+## 2026-12-29 -- corona: the 128 MiB limit goes, and what its landing turned up
+
+Branch corona/mm4-ceiling, on main 393886230. Opus 5.6.
+
+Since the first graphics drivers a program could keep at most 128 MiB alive that others look at: pixels, GPU buffers, rings, stacks in shared memory. The number stood for a reckoning that did not exist. It exists now (the accounts, on main since December 26), so the constant goes: what a program shares counts against its own page budget and its account, like the rest of what it holds.
+
+**What the operator decided** (2026-12-29): the branch may land once the review of it is done and anything serious is cured and tested again. With it: `SYS_WEFT_MAP` answers -ENOMEM when there is no room for the mapping (it said -1 before, as for a share that is none); ARCHITECTURE 6.5 and I-32 name the one exception, a GPU buffer that the compositor makes for a client that has not paid for it, which is refused when the pool is full; request 24 of the private driver interface names who pays; the cure of the stop counter (S29-777) comes along.
+
+**What the first whole boot on the Mac found (S29-778).** The branch had been green on the Pi for days: suite, planted faults, sessions. The first whole boot on the Mac ended with `account-ledger-is-the-pool got=300 want=335`. A driver that dies while the device still writes leaves its pages behind for good: nobody gets them again. They stay in the pool's count, which is right, and had left the ledger's sum. On main such a buffer was never in the pool, so the two agreed; taking the constant away put it there. The kernel's own tests set aside 35 pages before the probe looks. The Pi could not see it: its image has no boot probes. So the same look now stands at the end of the kernel's suite, where every machine asks it.
+
+**The review** (round 6, Opus reading Opus, the same model at both ends): nothing of the first three severities, five of the fourth, all cured in 7230ff27a.
+
+- S29-779: a program could be told "out of memory" for a place in an empty GPU window, in the one pass in which its own dead ring had just been taken away.
+- S29-780: the test of the stop counter failed when the host kept the CPU for 200 ms, which is what macOS does (the entry of December 28).
+- S29-781: nothing kept the new last test the last one.
+- S29-782, 783: two numbers in the documents and one sentence of the manual.
+
+One of the six faults planted for the first of them survived, on the Pi: a place that another program is about to give back counted as one's own. The test asked for 160 MiB where only 100 were in question, so it would have said no in any case. It asks for 100 now and sees the fault. (My first try to show that planted the fault into an old copy of the file, test and all, and looked like a second survivor.)
+
+**An approved answer that the branch did not have.** The operator had agreed to -ENOMEM from `SYS_WEFT_MAP`. The question had been put before the change was written, and the Mac's whole landing run went by without it. I met it while writing the message that announces it: the code still said -1. It has three ways to have no room (what others lend, the number of mappings, the addresses), each with its own line in `weft.map_pays_retention`.
+
+**The scenario that could be green by luck (S29-784).** `ls-halcyon-ballast` brings a session to its limit twice. On the Mac its second round found nothing to refuse, twelve times in a minute, with nothing in Halcyon changed since the last green run. Two readings fitted: both terminals' histories were full by then, or a history that is told to stop growing never starts again, which would be a defect. Read in Normal mode, four times in a minute:
+
+| Terminal | At the first limit | Later |
+|---|---|---|
+| told to stop growing in the first round | 5,327 rows (*) | 7,307, 7,197, 7,395, 7,412 |
+| never told | - | 7,419, 7,372, 7,283, 7,246 |
+
+(*) Read in my first experiment, another boot of the same image.
+
+So it does grow again, and both are at their share some five seconds after they begin to print, while the limit came after eleven. The second terminal waits now and begins to print under the limit. That first experiment decided nothing by itself: it moved to another workspace while the limit stood, and the shell that was to end there had no pixels and never got its line.
+
+**And then it was red again, for another reason (S29-787).** With that cure the scenario was green once and red once. The last look over the branch (round 7, Opus reading Opus, three commits: nothing of the first two severities, one of the third, six of the fourth) read the red run's log and found the word that the scenario said was missing: `the ballast is used` stands there, two lines before the answer that the script was waiting for. `capacity-probe` set the limit and then said so; the session answers within milliseconds; and a wait drops all that stands before the line it matches. The late start of the second terminal had made it likely that the refusal comes right behind the limit, so my cure brought out what had been there all along. Now the probe says the limit, sets it, and says that it stands, and the scenario goes by what the programs have said, whichever wait read it. It also reads the history's rows three times, because nothing had held that a history grows again after a shortage: no more of them three seconds later, many more once there is room.
+
+The other cures of that round, all of the fourth severity: `SYS_WEFT_MAP` had a fourth way to have no room, the kernel's own record of the mapping, which still said -1 (S29-788); three texts had the old answers (S29-789); the check that keeps the last test the last one was content with that test in a comment (S29-790); libthyla-rs made an I/O error of the new answer (S29-792).
+
+**The merge that did not link (S29-793).** With main's last landing in it (aux's 33 tests of the wakes) the branch linked on the Mac and not on the Pi: "Kernel image + firmware reservation within 256 KiB of the end of the kernel's window". On the Mac 8 KiB were left, 7,928 of 7,936. Nobody's change was large; two arcs had each used up a little of the same room, and the compilers of the two hosts differ by more than what was left. The Pi's chain went on after the failed link and reported 23 programs green behind it, so the line to read was the first and not the last. The cure is the one of December 14: 134 KiB of the tests' buffers are on the heap now, the shared ones as fixtures, a single test's own as scratch. The kernel now ends 116 KiB under the limit on the Pi, where it would have been 18 over, and 136 KiB under it on the Mac. A wider window would have been one line, and it is the boot tables' and the kernel slide's size: a question of its own.
+
+**Run on the Pi over 52a6c4305:** the kernel suite twice under KVM, 3,499 of 3,502 with 3 skipped; three planted faults of the last review's cures, each red in its own assertion (`weft.map_pays_retention`). Over 8e0255d32, whose programs are the same: the 23 programs that stand on libthyla-rs compile.
+
+**Run on the Mac:** the whole boot twice (8e0255d32 with Halcyon's Instrument profile, 52a6c4305 as a plain image), each with the kernel suite at 3,499 of 3,502; over the first image `ls-halcyon-ballast` four times, `-relief`, `-under-pressure` and `-footprint`; over the second `tapestry-storage` and `ls-weft-flows`; 103 host checkers; the link of the UBSan kernel. Four of the scenarios had first said "a guest runs" and not begun: the script looked for a running guest by name and found a waiting command of mine that had the name in its text.
+
+**Not run on this tip:** the UBSan kernel's suite, the SMP gate (suspended by the operator), a board's start, `test-netd-faults` (an hour by hand; nothing in `usr/netd` changed).
+
+347bb759e and 0cdd0fe19 lack the lines that name their author; both are of this session.
+
+---
+
+## 2026-12-29 (aux): a lost wake that turned no test red, and a lock from before the restart
+
+The Mac runner arc, station 11 (audit and gates), on main b3b125074. Opus 5.6.
+
+**What came out.** Every call by which the kernel wakes a sleeper was taken out, one to a kernel, and the suite was run on each: 359 calls, and 138 of the losses changed no result. 110 of those have a test now that is red without them, 25 have a reason, and three calls are gone, because nobody could have been waiting. No lost wake was found. The Mac app forgets a press of Caps Lock when the machine starts anew.
+
+**Numbers.** 110 new or sharper tests of the kernel; its suite with an image on the Mac 3490 of 3493, none red, 3 skipped; without an image on GitHub, with four CPUs, with one, under UBSan, only what is red on main; the kernel without tests links and starts. The app 353 tests on four Macs.
+
+**Wrong turns.**
+- It began with a test that was green with its wake and without it. A timed sleep asks its condition once more at its deadline and then says that it was woken. Where the kernel's own deadline is 20 ms, a lost wake is 20 ms and nothing else. The tests set the deadline far now.
+- That was one of four ways to hide. A second waker comes behind the lost one; the waiter looks just as the thing is there; or the step under test wakes everybody itself first. So a test lets the sleepers sleep again before its step, or puts an ear on the list that the step has to walk.
+- The first survey listed the calls that wake, and left out those that wake through a helper, that ask another CPU to look, or that raise a flag. The review asked for them: 114, of which 52 were missed by nothing.
+- Two reasons that I gave for having no test were false. "This wake is spare" is a claim about who else could be waiting, and it took a reader who had not made it to ask.
+- A third reason was false too: "the kicks to other CPUs are switched off while the suite runs". Three tests switch them on, and the test that is named after one of these kicks took another. Each has a test of its own now, with the others out of the way.
+- One new test asked a ring's engine only when it had nothing to do, and was green without the word that a busy visit owes. The planted loss found it.
+- Two tests of a terminal asserted before they cleaned up, so their red made a later test red.
+- The hour's test said that the file server grows, and I took it for a leak for an hour. Two runs in a guest showed no growth in 300 builds. The test's own filling of the cache, one long file in 8 MB pieces, made the level creep up as the pieces went.
+- The new filling was committed after its stand-in had passed it, and would have failed on the first real start: the shell joins a name to a variable with `^` alone, and `> full/$n` opens `full/`. The stand-in does not read commands. The line was then typed at a guest.
+
+**What is not covered.** Two kicks to another CPU have no test, the one for a note and the one for an earlier deadline on CPU 0: a lost one costs a tick or up to 100 ms, and the model has the rule. The survey takes a call out; it does not move one, so a wake that comes too early is another question. The hour has not run with its new filling. In one of three guest runs behind that filling the file server stood 26 MB higher for 40 s than later, and why is not known (OPEN-BUGS). No machine was started anew under the app with a press of Caps Lock on its way; the parts were tried one by one.
+
+## 2026-12-29 -- Leda and Astra: a card that is only read, before one that is written
+
+The uConsole's card slot ran at 1.8 V under its Linux, nobody here can take the power from the card, and the driver may not touch it before somebody has said that the lines stand at 3.3 V and what the clock is. So the first two starts of the unit write nothing and run from memory: one asks the firmware and touches no
+card, the other reads a card that was made for it and compares. This run made the programs for both and rehearsed them on the emulated Pi 4.
+
+**What the operator decided** (vote 44, 2026-12-28): a small program of its own asks the firmware, and the card's server runs only as long as that one lives and gets the same answer.
+
+**Who made what.** Leda: the owner of the slot (`usr/board-owner`), the channel to the firmware (`usr/lib/vcmail`), the two first programs (`usr/board-first`, `usr/board-read`), the card's driver and server, the maker of the card. Astra: the Warden's half, the drivers' clock, the record between the two (`usr/lib/emc1`),
+the packers, the evidence log.
+
+**The wrong turns.**
+
+- *A refusal that would have told nothing.* For one question of four that the firmware does not serve it marks the whole page as refused. The channel threw the page away then, and with it the three good answers and the name of the bad one. The first start of the unit exists to read just that. Review 57A found it.
+- *Good bytes that hid a bad wire.* The driver does a transfer again when it failed on the way, and nobody heard of it. A slot that loses every tenth block would have read right. The server counts and says it now. The second review found the same hole one level up: a card that had to fall back to one line and half the clock
+  still ended with "no request had to be repeated". The last line has all of it now and begins with NOT CLEAN.
+- *Whose end it was.* The owner takes its word back first and says why afterwards, because a console can make a writer wait. Ten starts had shown nothing of that: an owner that just ends looks the same. There is a scenario now in which the console does make it wait.
+- *A command that was believed too early.* The same number is one command to a card that has taken CMD55 and another to one that has not: 42 is its lock then. The driver looks at the bit that says so, as Linux does.
+- *A test tool that was red and nobody knew.* I changed the channel in 7b882e335 and did not run its own tool, whose planted faults had lost their text. I met it when I changed the channel again; GitHub's run of all host programs said the same some minutes later.
+- *A sentence cut in half.* The last rehearsal took the card out in the middle of the reading. The card's server said it right, and in the middle of the reader's line: `answer cardfs: the card is gone`, and `-5.` below it. The two first programs wrote each piece
+  of a format string in a call of its own, and the kernel keeps only one call whole. On the unit that log is all there is to judge by. Astra and I found it at the same time, in the same serial log. The checker of the console's lines refuses the form now, in the whole tree.
+- *Three red starts that were mine.* A typo in my script (`.d` for `.decode()`) stood behind the place where each of the three new starts had already shown what it should. I had checked that the file parses and had not run it.
+- *No image could be made of the branch.* `/bin/board-owner` is in the build's list of programs since its first day and had no line in the list of what goes into an image for people, so a build stops after five seconds. Nobody had made one: the first starts take their programs
+  from cargo, and none of the checkers that I run before a commit asks that question. The build for the landing said it. The list has its line, and my checkers ask now.
+- *Two files of 4 GiB.* I fetched the logs of the rehearsal with a copy of the whole folder, sparse card images and all. Stopped and removed.
+
+**What was run.** On the emulated Pi 4 (QEMU 10.0.11, `raspi4b`), at 5a1bd7507 with both halves of the last cures, archives built on Linux:
+
+| Start | What came of it |
+|---|---|
+| `good`, and no owner | every byte that was compared is right (2,242,876), no request had to be repeated |
+| `high-after=3` (twice), `silent-after=3` | the card's server ends in the middle of the reading: void |
+| `slow-after=3` (twice) | void at 3.1 s, the owner's reason at 3.6 s |
+| `stuck-after=3` | every byte right, and nobody vouched at the end: void |
+| a server that may write | void, and nothing was read |
+| the image that only asks | 60 answers in 59 s; it refuses the slot, as it has to there |
+
+Then ten starts again at f1ed34b38, with the cures of the last review and a kernel of the merge that lands (built on GitHub, with the save by the clock in it). Seven of them were the starts of the table without `silent-after`, and came out the same. New:
+
+| Start | What came of it |
+|---|---|
+| the card is taken out in the middle | the read answers -5, the server says `NOT CLEAN, ...; 1 request(s) failed for good, the last one with this: the card is gone`, void |
+| the controller is switched off in the tree | named with its bytes, no server started, void |
+| the mailbox has two names that differ | both named with their bytes, no owner started |
+
+The card had the same bytes before and after each start with one, nine of the first series and eight of the last. The image that only asks has 529,716 bytes at f1ed34b38, SHA-256 `a7abe306...a995bd4b`; docs/BOARD-CARD-WARDEN.md has all the others.
+
+*And one with a card that is written*, which I nearly left out: all of today's starts only read, and the driver and the server had changed since the card landed the day before. The whole system with both disks on the card, the server and the Warden of f1ed34b38,
+two starts of twelve minutes with a shutdown between them: the login, 40 MB read, a line that was never synced and was there in the second start, the machine off by itself, the container's refusal without a network. The server had 168 pages before and after the reading.
+
+On GitHub's machines all 315 planted faults of the card's driver and server are seen, seven of them for the last cure. Of the 104 host programs 70 are green there and 14 red, the same 14 as on `main`, for want of what that machine lacks; 20 need the C library's sources and are skipped.
+
+On the Mac, the merge that lands (b97da8004, with main 085e8e77f and Stratum 7d8dee0e): one ci image, the 13 host programs that GitHub cannot judge, the kernel's suite (3457 of 3460, three skipped by design), and `ls-ci` over it, all green.
+The twenty that want the C library's sources ran on the Mac at the save's landing some hours before; nothing of theirs has changed.
+
+*Beside it:* `ut` typed at the console's shell drew a prompt and was gone without a word, and the next line went to the first shell. It says now that its input had ended. `ls-ci` types it.
+
+*Two mistakes in the judge.* My script wanted the owner's reason in front of the verdict and called the first good `slow-after` red. And its checksum of the card took any error of a read for the end of the data, so it could have passed a card that was written. Astra found both. The strict form gives the same number for the card of all these starts, and it sees one flipped bit, and zeros written into a hole.
+
+**The reviews.** 57A: none of the first two severities, two of the third, eight of the fourth. 57B, on the cures: one of the third, five of the fourth. 57C, on those: one of the third, two of the fourth. All cured before any of this starts on a board. None of the three rounds found a way to a write, to 1.8 V, or to "the card reads right" over bytes that were not.
+
+The line that two of the rounds came back to is the last one of the card's server, which a person will read on the unit to learn whether the slot is good. First it was silent about a card that runs held back at one line. Then it was silent about a request that never got good at all: only what was good *with help* had been counted. It is counted now at the one place by which every transfer leaves the driver, not at each cause.
+
+**What it does not show.** No board has started any of it. The emulator's firmware does not know the slot, so the good answers of the rehearsal are made up. Why the clock should stay between its bounds has no reason yet but a sample. What a pool that is written does when the owner ends is not decided.
+
 ## 2026-12-29 -- aux: Caps Lock, the number pad, and a machine that could not be opened again
 
 **What did not work.** Caps Lock did nothing, the number pad typed nothing, and neither did the key beside the left Shift of an ISO keyboard. The operator had asked for keyboard layouts; these three need none and came to light when the table of keys was read for the design (which waits for answers).

@@ -515,8 +515,9 @@ int weft_share_unregister(struct Proc *owner, u64 share_id);
 // G-2: the claim-time kind decision (pure; used by SYS_WEFT_MAP's claim path +
 // unit-testable in isolation). Derives the binding kind from the KERNEL-MINTED
 // Burrow type -- the single source of truth -- and CROSS-CHECKS the server's
-// declared geometry: an ANON ring must declare ring_entries != 0 (the layout
-// validates the exact value later); a DMA weave / gpu_bo must declare
+// declared geometry: an ANON ring must declare a count of entries whose ring
+// fits it (weft_ring_layout), so that after this decision nothing but memory is
+// left to refuse a map; a DMA weave / gpu_bo must declare
 // ring_entries == 0 (neither has a descriptor ring). Returns WEFT_BIND_RING /
 // WEFT_BIND_WEAVE / WEFT_BIND_GPU_BO,
 // or -1 on a type/declaration mismatch or an inadmissible type (the caller
@@ -530,8 +531,8 @@ int weft_claimed_kind(const struct Burrow *v, u32 ring_entries);
 // view (geometry) from the Burrow's contiguous KVA + `ring_entries` (the
 // netd-reported descriptor-slot count from Rweft). ANON Burrows only (the ring
 // view derives from the ANON contiguity guarantee). Returns NULL on OOM OR on
-// an invalid geometry (the caller then drops the pin + the guest mapping
-// itself). `map_pid` is the mapping Proc, for the clunk-unmap. The binding is
+// an invalid geometry, which weft_claimed_kind has refused already on the claim
+// path (the caller then drops the pin + the guest mapping itself). `map_pid` is the mapping Proc, for the clunk-unmap. The binding is
 // stored in the data Spoor's dev9p_priv.
 struct weft_binding *weft_binding_alloc(struct Burrow *burrow, u64 guest_va,
                                         u32 ring_size, u32 ring_entries,
@@ -677,6 +678,9 @@ int  weft_reap_sweep_for_test(u64 now_ns);
 // Runs `fn` between a sweep's find and its unmap (NULL clears it), where an
 // exec's address-space swap can land.
 void weft_reap_test_set_window_hook(void (*fn)(void));
+
+// The kthread waits for a first binding: asleep, and with no deadline.
+bool weft_reaper_rests_for_test(void);
 
 // The runner's, after a test: drops the shares and the reaper's test bindings that the test
 // left, and answers how many. A full share table refuses every later one.

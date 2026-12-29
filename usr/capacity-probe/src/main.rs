@@ -612,7 +612,9 @@ fn account_debug_legs(h: u32, made: u64) -> i64 {
 }
 
 // What the account may allocate from now on, by a line `room N`: N MiB above what it has taken,
-// or below it for a negative N, and `room all` for no limit.
+// or below it for a negative N, and `room all` for no limit. It is said before it is done and once
+// more after: what a program of the account says of its new limit is behind the first line, so who
+// waits for that one loses nothing (S29-787).
 fn set_room(h: u32, made: u64, line: &[u8]) -> bool {
     let Some(room) = line.strip_prefix(b"room ") else { return false };
     let Some(taken) = taken_of(h, made) else { return false };
@@ -625,14 +627,12 @@ fn set_room(h: u32, made: u64, line: &[u8]) -> bool {
     let Some(limit) = limit else { return false };
     let mut limits = [ACCOUNT_LIMIT_NONE; ACCOUNT_CLASSES];
     limits[CLASS_ALLOC as usize] = limit;
+    let line = core::str::from_utf8(line).unwrap_or("?");
+    t_putstr(&alloc::format!("capacity-probe: under {}: {} KiB taken\n", line, taken >> 10));
     if t_account_set_limits(h as i32, made, &limits) != 0 {
         return false;
     }
-    t_putstr(&alloc::format!(
-        "capacity-probe: under {}: {} KiB taken\n",
-        core::str::from_utf8(line).unwrap_or("?"),
-        taken >> 10
-    ));
+    t_putstr(&alloc::format!("capacity-probe: under {} stands\n", line));
     true
 }
 

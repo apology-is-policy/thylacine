@@ -7,6 +7,9 @@ process's line land inside it. A needle spanning a piece boundary then misses on
 that boot and the gate reports the wrong failure. This has happened: q-seat7's
 "typing did not reach the shell" was a witness line split by a status-bar line.
 
+A fmt::Write whose write_str is a t_putstr is refused wherever it stands: it writes
+every line in the pieces of its format string, and no needle is needed to say so.
+
 Run with no arguments to check the tree (rc 1 on a hit) or --self-test for the
 checker's own controls. --root DIR checks another tree.
 
@@ -44,6 +47,7 @@ EXEMPT = {
     "HALLS: KASLR offset ": "the KASLR needles want the boot line, which comes first",
     "boot-wc: parks=": "cpu-gate's needle reads /ctl/sched's wc: line, not this boot-log one",
 }
+FRAGMENTS = re.compile(r"\bfn\s+write_str\s*\([^)]*\)[^{;]*\{\s*(?:let\s+_\s*=\s*)?(?:\w+::)*t_putstr\s*\(")
 VAR = None
 WILD = "\0"
 WILD_RE = r"[^\n]*"
@@ -392,6 +396,11 @@ def printed_whole(needle, whole):
     return False
 
 
+def fragments(text):
+    """Where a fmt::Write hands its text straight to the console: one call for each piece of a format string."""
+    return [text.count("\n", 0, m.start()) + 1 for m in FRAGMENTS.finditer(text)]
+
+
 def exempt(template):
     first = template[0][0]
     return first is not VAR and first in EXEMPT
@@ -414,11 +423,12 @@ def scenario_files(root):
 
 
 def check(root):
-    tpl, literals = [], []
+    tpl, literals, pieces = [], [], []
     for path in source_files(root):
         with open(path, errors="replace") as fh:
             text = strip_comments(fh.read())
         literals.extend(unescape(m.group(1)) for m in STRING.finditer(text))
+        pieces.extend((os.path.relpath(path, root), ln) for ln in fragments(text))
         if "put" in text:
             for t in templates(text):
                 tpl.append((os.path.relpath(path, root), t, "".join(p for p, _ in t if p is not VAR)))
@@ -446,7 +456,7 @@ def check(root):
             if c >= MIN_LITERAL and c == top and not exempt(t):
                 shown = "".join("<var>" if p is VAR else p for p, _ in t).strip()
                 hits.append((path, t[0][1], shown, scen, ln, n))
-    return len(tpl), len(ndl), unread, hits
+    return len(tpl), len(ndl), unread, hits, pieces
 
 
 def self_test():
@@ -519,7 +529,12 @@ foreach v {not read} { expect -ex $v }
     if not best[0] > best[1] > 0:
         print(f"self-test FAIL: the fitting line must outscore one that only starts alike: {best}")
         bad += 1
-    print("self-test:", "FAIL" if bad else f"PASS ({len(cases) + 7} controls)")
+    given = [fragments("struct C;\nimpl fmt::Write for C {\n    fn write_str(&mut self, s: &str) -> fmt::Result {\n        " + body + "\n        Ok(())\n    }\n}\n")
+             for body in ("let _ = t_putstr(s);", "libthyla_rs::t_putstr(s);", "self.line.push_str(s);", "self.flush(); t_putstr(s);")]
+    if given != [[3], [3], [], []]:  # the last one is the form that is not read
+        print(f"self-test FAIL: a fmt::Write over the console {given!r}")
+        bad += 1
+    print("self-test:", "FAIL" if bad else f"PASS ({len(cases) + 8} controls)")
     return 1 if bad else 0
 
 
@@ -530,14 +545,16 @@ def main():
     args = ap.parse_args()
     if args.self_test:
         return self_test()
-    n_tpl, n_ndl, unread, hits = check(args.root)
+    n_tpl, n_ndl, unread, hits, pieces = check(args.root)
     if n_tpl == 0 or n_ndl == 0:
         print(f"check-console-lines: FAIL: found {n_tpl} lines and {n_ndl} needles, so it checked nothing")
         return 2
     for path, line, shown, scen, ln, n in hits:
         print(f"{path}:{line}: {shown[:70]!r}\n    read whole by {scen}:{ln} {n.replace(WILD, '<any>')[:80]!r}")
+    for path, line in pieces:
+        print(f"{path}:{line}: this fmt::Write makes one console call for each piece of a format string")
     print(f"check-console-lines: {n_tpl} lines written in pieces, {n_ndl} needles, {len(hits)} spanning; {unread} variable needles not read")
-    if hits:
+    if hits or pieces:
         print("Write each such line in one console call; two calls can have another process's line between them.")
         return 1
     return 0

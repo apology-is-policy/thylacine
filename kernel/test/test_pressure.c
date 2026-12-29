@@ -559,9 +559,21 @@ void test_pressure_a_program_watches_its_own_account(void) {
 
 // What ends a poll that has no end. Each is done once the poller is asleep and the teller too: what
 // this did before is told by then, and wakes nobody in the cause's place. Undone after.
-enum { BY_CHARGE, BY_REFUND, BY_RESERVE, BY_REFUSAL, BY_POOL_REFUSAL, BY_LIMIT, BY_FIRST_LIMIT, BY_POOL, BY_POOL_BACK, CAUSES };
+enum { BY_CHARGE, BY_REFUND, BY_RESERVE, BY_REFUSAL, BY_POOL_REFUSAL, BY_LIMIT, BY_FIRST_LIMIT, BY_POOL, BY_POOL_BACK,
+       BY_UNPAIRED, CAUSES };
 static bool cause(struct MemoryAccount *a, u32 which, u32 pool_room, bool undo) {
+    static u64 above;
     switch (which) {
+    case BY_UNPAIRED:                   // the account above has nothing left to give back
+        if (undo) {
+            account_charge(a->parent, CLASS_ALLOC, above - 1u);
+            account_charge(a, CLASS_ALLOC, 1);
+        } else {
+            above = account_used(a->parent, CLASS_ALLOC);
+            account_refund(a->parent, CLASS_ALLOC, above);
+            account_refund(a, CLASS_ALLOC, 1);
+        }
+        return true;
     case BY_CHARGE:
         if (undo) account_refund(a, CLASS_ALLOC, 1);
         else      account_charge(a, CLASS_ALLOC, 1);
@@ -596,8 +608,11 @@ static bool cause(struct MemoryAccount *a, u32 which, u32 pool_room, bool undo) 
 void test_pressure_a_change_ends_a_poll_that_has_no_end(void) {
     const char *error = NULL;
     struct Proc *p = proc_alloc();
-    struct MemoryAccount *a = account_child(account_root());
+    struct MemoryAccount *up = account_child(account_root());
+    struct MemoryAccount *a = up ? account_child(up) : NULL;
+    account_unref(up);                  // `a` keeps it
     TEST_ASSERT(p != NULL && a != NULL, "a Proc and an account");
+    const u64 unpaired = account_unpaired();
     account_ref(a);
     g_pp = p;
     g_ph = handle_alloc_cloexec(p, KOBJ_ACCOUNT, RIGHT_READ | RIGHT_WRITE, a, true);
@@ -605,11 +620,12 @@ void test_pressure_a_change_ends_a_poll_that_has_no_end(void) {
     for (u32 which = 0; which < CAUSES && !error; which++) {
         unsigned cls = which == BY_RESERVE ? CLASS_DEVICE : CLASS_ALLOC;
         bool open = which == BY_FIRST_LIMIT || which == BY_POOL || which == BY_POOL_BACK;
-        u64 held = open ? 0u : which == BY_REFUND ? FROM_WARNING + 1u : TO_WARNING - 1u;
+        const bool falls = which == BY_REFUND || which == BY_UNPAIRED;
+        u64 held = open ? 0u : falls ? FROM_WARNING + 1u : TO_WARNING - 1u;
         // All but a little, which the poller's own thread may need.
         u32 room = capacity_pool_pages() - capacity_pool_charged() - 256u;
         TEST_ASSERT(limit(a, cls, open ? ACCOUNT_LIMIT_NONE : LIM), "the limit, or none");
-        if (which == BY_REFUND) {       // up to WARNING, and back to where one page less leaves it
+        if (falls) {                    // up to WARNING, and back to where one page less leaves it
             account_charge(a, cls, 1);
             account_charge(a, cls, held);
             (void)ask(a);
@@ -639,6 +655,7 @@ void test_pressure_a_change_ends_a_poll_that_has_no_end(void) {
                 "a lower limit ends it",
                 "a limit that comes ends it",
                 "a full pool ends it", "and a pool with room again ends it",
+                "a refund that stops halfway ends it",
             };
             error = missed[which];
         }
@@ -649,10 +666,13 @@ void test_pressure_a_change_ends_a_poll_that_has_no_end(void) {
             TEST_ASSERT(false, error);      // the sweep's, with the fixture it may still read
         }
     }
+    const u64 past_zero = account_unpaired() - unpaired;
+    account_unpaired_rewind_for_test(unpaired);
     account_unref(a);
     p->state = PROC_STATE_ZOMBIE;
     proc_free(p);
     TEST_ASSERT(error == NULL, error);
+    TEST_EXPECT_EQ(past_zero, 1ull, "one refund went past zero, on purpose");
 }
 
 // Something that never settles costs those who watch a bounded number of looks.

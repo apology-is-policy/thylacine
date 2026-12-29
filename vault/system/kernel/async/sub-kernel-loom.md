@@ -89,7 +89,7 @@ design:
   - "docs/LOOM.md"
   - "docs/reference/107-loom.md"
 created: 2026-08-02
-updated: 2026-12-26
+updated: 2026-12-29
 ---
 ## The walk's number and class (FT-3a1, 2026-12-15; ARCH 21.12 parts 4 and 6)
 
@@ -852,6 +852,18 @@ field offsets — size alone would let a same-size field reorder shift the layou
 the userspace mirror reads.
 
 ## Concurrency
+
+**What a sleeper on the ring is told.** Not only a CQE: an op that went in flight, one that is HELD
+and a chain entry given back each walk `cq_waiters`, because a sleeper
+may be the one that has to pump or to submit next. The tests listen on the list at each of these
+(`loom.a_held_sqe_tells_the_sleepers`, `9p_client.loom_each_step_tells_the_sleepers`), and the private
+ring's own tests at its terminals, refusals, receipts, connections and close. The walk at the flood
+budget is spare: a sleeper has hooked the clients too, and hears of a role given back.
+The closer of a private ring is told by `loom_private_close_changed`; a prepared operation's
+last hold on its protocol entry tells it through `loom_engine_put`. A visit of the engine that did
+something always tells it at the end, behind the entry that it may have collected; before that a step
+of a handshake or of an operation has told it, and the pin given back does while a close or a sweep
+waits. A turn of the frontend tells it once, itself.
 
 **The CQ wait-list walk is a WAIT-owned deferred record** (the poll chunk,
 2026-10-28, [[chg-2026-10-28-poll-hook-walks]]): every `cq_waiters` walk is `poll_wake_deferred(&l->cq_owed)`.

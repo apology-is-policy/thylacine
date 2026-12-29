@@ -329,8 +329,9 @@ fn until(r: &EventRing, s: &mut Surface, why: &'static str, done: impl Fn(&Surfa
 fn map_until_refused(r: &EventRing, s: &Surface, held: &mut Vec<File>) -> Result {
     for _ in 0..256 {
         let f = open(r, &format!("surface/{}/weave", s.id), T_OREAD as u32)?;
-        if unsafe { t_weft_map(f.as_raw_fd() as u64, 0) } <= 0 {
-            return Ok(());
+        let va = unsafe { t_weft_map(f.as_raw_fd() as u64, 0) };
+        if va <= 0 {
+            return check(va == fund::ENOMEM, "a map past this program's budget is refused as no room");
         }
         held.push(f);
     }

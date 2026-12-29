@@ -296,8 +296,11 @@ u32  cons_test_tx_room_waits(void);
 bool cons_test_tx_armed(void);
 void cons_test_tx_disarm(void);          // as before cons_tx_arm, which ends it
 bool cons_test_tx_polled(void);          // a thread drains the ring, for no interrupt does
+bool cons_test_tx_poll_rests(void);      // it sleeps over an empty ring, without a clock
+void cons_test_tx_poll_ends(bool on);    // cons_tx_poll_main returns: for one that a test has lent
 u32  cons_test_tx_ring_capacity(void);
 u64  cons_test_tx_room_wait_ns(void);
+void cons_test_tx_room_wait_far(u64 ns);   // the writer's deadline; 0: the ordinary one
 #endif // KERNEL_TESTS
 
 // #95/#129: the INPUT-path counters. NULL args are skipped. Surfaced at
@@ -584,6 +587,7 @@ void cons_test_service_deferred(void);
 // walk). Direct-drive via cons_test_service_deferred bypasses the cond and is
 // never blocked by the hold. Production never sets it.
 void cons_test_mgr_hold(bool on);
+bool cons_test_mgr_rests(void);           // it sleeps and has nothing to do: only a wake makes it look
 // The episode transitions' wake (cons_episode_wake_all), and the first list it
 // walks: the walks it owes under g_proc_table_lock, observable.
 void cons_test_episode_wake_all(void);
@@ -646,6 +650,8 @@ bool cons_test_drain_pollwake_pending(void);
 // the login prompt); armed, a real BREAK would open one behind a synthetic,
 // by then freed, authority.
 #define CONS_TEST_OWNED_EPISODE       (1u << 6)
+#define CONS_TEST_OWNED_WINDOW        (1u << 7)   // the hook runs in every later write
+#define CONS_TEST_OWNED_ROOM_FAR      (1u << 8)   // a writer's lost wake costs a minute
 #ifdef KERNEL_TESTS
 u32  cons_test_release_owned_state(void);
 #endif // KERNEL_TESTS

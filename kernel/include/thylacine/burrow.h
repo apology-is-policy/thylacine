@@ -1258,9 +1258,10 @@ struct retainee burrow_retainee(struct Burrow *v);
 // mapping is out of scope; I-5 analysis owed). prot is RW (W+X rejected by
 // vma_alloc, I-12).
 //
-// Returns 0 on success; -1 on NULL inputs, a corrupted/non-ANON `v`, W+X prot,
-// VMA overlap, or SLUB OOM. On failure no mapping is installed and v's
-// refcount is unchanged.
+// Returns 0 on success; -T_E_NOMEM where there is no room (dst's budget for what
+// others share in, its cap of VMAs, SLUB OOM); -1 on NULL inputs, a
+// corrupted/non-ANON `v`, W+X prot or VMA overlap. On failure no mapping is
+// installed and v's refcount is unchanged.
 //
 // PRECONDITIONS (see kernel/burrow.c for the cross-Proc #847 proof + lock
 // order): the caller MUST hold `dst->as->lock` (a dst->vmas mutator, the same

@@ -512,6 +512,9 @@ struct p9_client {
     u32                  total_errors;
 #ifdef KERNEL_TESTS
     size_t               room_asked;       // what the wait before this build asked for
+    // Called by the thread of an op that a death, a stop or a note took out of its wait
+    // for the reader, before it takes the lock again: the role may still be given to it.
+    void               (*left_wait_for_test)(struct p9_client *c);
 #endif
 };
 

@@ -9,6 +9,7 @@
 // error-propagation through Rlerror.
 
 #include "test.h"
+#include "test_ear.h"
 
 #include <thylacine/9p_attach.h>
 #include <thylacine/9p_client.h>
@@ -6132,7 +6133,10 @@ void test_9p_client_async_send_eagain_keeps_session_alive(void) {
 // hold it, while the op share keeps room for the ops a thread waits on. The submit
 // itself reads what is there first (refused_submit_reads_first), unless another
 // thread is reading.
-static struct test_async_op g_pool_ops[TP_POOL];
+static struct test_async_op *pool_ops(void) {
+    static void *slot;
+    return test_fixture(&slot, TP_POOL * sizeof(struct test_async_op));
+}
 static u32                  g_pool_fids[TP_POOL + 1];
 
 static void test_async_record(struct p9_rpc *rpc, int status,
@@ -6164,11 +6168,11 @@ void test_9p_client_async_full_tag_pool_is_eagain(void) {
                        0, "walk binds a fid (sync; drains its own reply)");
     }
     for (u32 i = 0; i < N; i++) {
-        g_pool_ops[i].loom            = NULL;
-        g_pool_ops[i].last_result     = 0x7fffffff;
-        g_pool_ops[i].completed       = false;
-        g_pool_ops[i].rpc.on_complete = test_async_record;
-        TEST_EXPECT_EQ(p9_client_submit_async(fx_client(), &g_pool_ops[i].rpc,
+        pool_ops()[i].loom            = NULL;
+        pool_ops()[i].last_result     = 0x7fffffff;
+        pool_ops()[i].completed       = false;
+        pool_ops()[i].rpc.on_complete = test_async_record;
+        TEST_EXPECT_EQ(p9_client_submit_async(fx_client(), &pool_ops()[i].rpc,
                                               test_build_clunk, &g_pool_fids[i]),
                        0, "an async clunk goes out; its reply stays unpumped");
     }
@@ -6204,7 +6208,7 @@ void test_9p_client_async_full_tag_pool_is_eagain(void) {
         TEST_EXPECT_EQ(p9_client_reader_pump_ready(fx_client()), 1, "drain a staged reply");
     u32 ok = 0;
     for (u32 i = 0; i < N; i++)
-        if (g_pool_ops[i].completed && g_pool_ops[i].last_result == 0) ok++;
+        if (pool_ops()[i].completed && pool_ops()[i].last_result == 0) ok++;
     TEST_EXPECT_EQ((u64)ok, (u64)N, "every pool op completed with success");
     TEST_ASSERT(g_async_op.completed, "the resubmitted op completed");
     TEST_EXPECT_EQ((u64)(s64)g_async_op.last_result, (u64)0, "with success");
@@ -9673,6 +9677,80 @@ void test_9p_client_loom_sqpoll_parks_on_a_held_role(void) {
                 "the kthread's stack fits with an IRQ on top");
 }
 
+// What an op does for a ring tells the ring's sleepers, also where no completion comes of it: it
+// goes in flight, it completes, and with the chain's last entry gone nothing more can.
+static bool lts_answer(void) {
+    const u8 rfsync[7] = { 7, 0, 0, 0, (u8)P9_RFSYNC, (u8)g_rec_last_tag, (u8)(g_rec_last_tag >> 8) };
+    dy_inject(rfsync, 7u);
+    return p9_client_reader_pump_ready(fx_client()) == P9_PUMP_PROGRESS;
+}
+
+void test_9p_client_loom_each_step_tells_the_sleepers(void) {
+    TEST_EXPECT_EQ(dy_client_open(), 0, "client over mq");
+    struct Spoor *sp = dev9p_attach_client(fx_client(), 0);
+    struct Loom *l = sp ? loom_create(8, 16, false) : NULL;
+    rights_t rt = RIGHT_READ | RIGHT_WRITE;
+    const bool up = l && loom_register_handles(l, &sp, &rt, 1) == 0;
+    bool sent = false, went = false, came = false, over = false, read1 = false, read2 = false;
+    u32  tail[4] = { 99, 99, 99, 99 };
+    if (up) {
+        struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+        struct loom_sqe *sqes = (struct loom_sqe *)(l->ring_kva + l->sqe_off);
+        struct test_ear ear;
+        g_rec_hold = P9_TFSYNC;                     // the server answers by hand
+        cl_stage_sqe(l, 0, LOOM_OP_FSYNC, 0, 0, 0x5353535353535353ULL);
+        __atomic_store_n(&h->sq_tail, 1u, __ATOMIC_RELEASE);
+        test_ear_on(&ear, &l->cq_waiters);
+        sent    = loom_enter(l, 1, 0, LOOM_ENTER_NONBLOCK) == 1;
+        went    = test_ear_off(&ear);
+        tail[0] = l->cq_tail;
+
+        test_ear_on(&ear, &l->cq_waiters);
+        read1   = lts_answer();
+        came    = test_ear_off(&ear);
+        tail[1] = l->cq_tail;
+
+        cl_stage_sqe(l, 1, LOOM_OP_FSYNC, 0, 0, 0x5454545454545454ULL);
+        sqes[1].flags = LOOM_SQE_DRAIN;
+        __atomic_store_n(&h->sq_tail, 2u, __ATOMIC_RELEASE);
+        (void)loom_enter(l, 1, 0, LOOM_ENTER_NONBLOCK);
+        read2   = lts_answer();
+        tail[2] = l->cq_tail;
+        test_ear_on(&ear, &l->cq_waiters);
+        (void)loom_enter(l, 0, 0, LOOM_ENTER_NONBLOCK);
+        over    = test_ear_off(&ear);
+        tail[3] = l->cq_tail;
+    }
+    if (l) loom_unref(l);
+    dy_client_close();
+
+    TEST_ASSERT(up && sent, "an FSYNC ring over the mq client");
+    TEST_ASSERT(tail[0] == 0 && went, "an op in flight has posted nothing, and a sleeper hears of it");
+    TEST_ASSERT(read1 && tail[1] == 1 && came, "its completion is told");
+    TEST_ASSERT(read2 && tail[2] == 2, "control: a DRAIN op completes in the chain");
+    TEST_ASSERT(tail[3] == 2 && over, "its entry given back posts nothing, and is told");
+}
+
+// A session that dies tells who waits for its reader's role, which nobody will hand on now.
+void test_9p_client_death_tells_the_role_waiters(void) {
+    TEST_EXPECT_EQ(dy_client_open(), 0, "client over mq");
+    struct Rendez r;
+    struct p9_reader_hook hook;
+    rendez_init(&r);
+    poll_waiter_init(&hook.pw, &r);
+    hook.place = P9_HOOK_NONE;
+    dy_hold_reader(true);
+    const int  slept  = p9_client_reader_hook(fx_client(), &hook);
+    const bool queued = hook.place == P9_HOOK_ROLE && !hook.pw.ready;
+    p9_client_mark_devgone(fx_client());
+    const bool told = __atomic_load_n(&hook.pw.ready, __ATOMIC_ACQUIRE);
+    p9_client_reader_unhook(fx_client(), &hook);
+    dy_hold_reader(false);
+    dy_client_close();
+    TEST_ASSERT(slept != 0 && queued, "the role is held: the hook waits for it");
+    TEST_ASSERT(told, "the session's death tells it");
+}
+
 // The op threads the runner's sweep may find still running after their test:
 // each sleeps in fx_client() or fx_client2(), or in a Loom ENTER over them, all of
 // which this suite's release frees after the sweep has reaped it
@@ -9864,7 +9942,7 @@ static void mw_run(void *arg) {
     while (!__atomic_load_n(&g_mw.go, __ATOMIC_ACQUIRE)) sched();
     if (g_mw.leg.ask) {
         static u32 root;
-        struct test_async_op *op = &g_pool_ops[0];
+        struct test_async_op *op = &pool_ops()[0];
         op->loom            = NULL;
         op->rpc.on_complete = test_async_record;
         op->rpc.no_wait     = false;
@@ -10027,7 +10105,7 @@ void test_9p_client_async_growth_under_a_limit(void) {
         if (step == 2u) { asked = a->refused - told; p9_client_async_prepare(fx_client()); }
         u32 last = step == 0u ? QUARTER : step == 3u ? n + QUARTER - 2u : n;
         for (;; n++) {
-            struct test_async_op *op = &g_pool_ops[n];
+            struct test_async_op *op = &pool_ops()[n];
             op->loom            = NULL;
             op->last_result     = 0x7fffffff;
             op->completed       = false;
@@ -10041,7 +10119,7 @@ void test_9p_client_async_growth_under_a_limit(void) {
         if (rc[step] == 0) n++;
         used[step] = account_used(a, CLASS_ALLOC);
     }
-    for (u32 i = 0; i < n; i++) p9_client_abandon_async(fx_client(), &g_pool_ops[i].rpc);
+    for (u32 i = 0; i < n; i++) p9_client_abandon_async(fx_client(), &pool_ops()[i].rpc);
     bool dead = fx_client()->dead;
     dy_client_close();
     u64 left = account_used(a, CLASS_ALLOC);
@@ -10217,7 +10295,7 @@ void test_9p_client_refused_submit_reads_first(void) {
     int rc[2] = { 1, 1 };
     bool read[2] = { false, false };
     for (u32 i = 0; i < HALF + 2u; i++) {
-        struct test_async_op *op = &g_pool_ops[i];
+        struct test_async_op *op = &pool_ops()[i];
         op->loom            = NULL;
         op->last_result     = 0x7fffffff;
         op->completed       = false;
@@ -10228,13 +10306,13 @@ void test_9p_client_refused_submit_reads_first(void) {
         op->rpc.awaited     = op->rpc.no_wait = false;
         if (i < HALF) { sent += e == 0 ? 1u : 0u; continue; }
         rc[i - HALF]   = e;
-        read[i - HALF] = g_pool_ops[0].completed;
+        read[i - HALF] = pool_ops()[0].completed;
     }
     capacity_pool_unpark_for_test(park);
     u32 chunks = fx_client()->session.n_chunks;
     while (p9_client_reader_pump_ready(fx_client()) == P9_PUMP_PROGRESS) { }
     for (u32 i = 0; i < HALF + 2u; i++)
-        if (i != HALF && g_pool_ops[i].completed && g_pool_ops[i].last_result == 0) answered++;
+        if (i != HALF && pool_ops()[i].completed && pool_ops()[i].last_result == 0) answered++;
     bool dead = fx_client()->dead;
     dy_client_close();
     TEST_EXPECT_EQ(sent, (u32)HALF, "premise: ops hold half of the tags, each with its answer unread");
@@ -10261,7 +10339,7 @@ void test_9p_client_parked_ops_in_a_full_pool(void) {
     u32 root = 0, sent = 0, fid = P9_NOFID;
     int rc[2];
     for (u32 i = 0; i < PARKED + 2u; i++) {
-        struct test_async_op *op = i < PARKED ? &g_pool_ops[i] : &more[i - PARKED];
+        struct test_async_op *op = i < PARKED ? &pool_ops()[i] : &more[i - PARKED];
         op->loom            = NULL;
         op->last_result     = 0x7fffffff;
         op->completed       = false;
@@ -10279,7 +10357,7 @@ void test_9p_client_parked_ops_in_a_full_pool(void) {
     p9_client_abandon_async(fx_client(), &more[1].rpc);
     bool freed = p9_client_reader_pump_ready(fx_client()) == 1;      // its Rflush
     u32 after = fx_client()->session.n_async;
-    for (u32 i = 0; i < PARKED; i++) p9_client_abandon_async(fx_client(), &g_pool_ops[i].rpc);
+    for (u32 i = 0; i < PARKED; i++) p9_client_abandon_async(fx_client(), &pool_ops()[i].rpc);
     p9_client_abandon_async(fx_client(), &more[0].rpc);
     bool dead = fx_client()->dead;
     dy_client_close();
@@ -10295,14 +10373,15 @@ void test_9p_client_parked_ops_in_a_full_pool(void) {
 // alone; what the pool has to reclaim for it is reclaimed before, by p9_client_async_prepare.
 void test_9p_client_async_growth_under_a_lock(void) {
     static struct larder cache;
-    static u8 bytes[LARDER_PAGE_SIZE];
+    u8 *bytes = test_scratch(LARDER_PAGE_SIZE);
+    if (!bytes) return;
     enum { QUARTER = P9_TAG_CHUNK / 4 };
     TEST_EXPECT_EQ(dy_client_open(), 0, "client over mq");
     p9_session_use_pool(&fx_client()->session, NULL, NULL, 0);
     larder_init(&cache);
     larder_use_pool(&cache);
     for (u64 i = 0; i < 16; i++)
-        larder_page_install(&cache, larder_gen_snapshot(&cache), 7, i, 1, bytes, sizeof(bytes));
+        larder_page_install(&cache, larder_gen_snapshot(&cache), 7, i, 1, bytes, LARDER_PAGE_SIZE);
     (void)image_cache_evict_idle_for_test();
     u32 cached = cache.page_bufs, park = capacity_pool_pages() - capacity_pool_charged();
     capacity_pool_park_for_test(park);
@@ -10316,7 +10395,7 @@ void test_9p_client_async_growth_under_a_lock(void) {
             p9_client_async_prepare(fx_client());
             given = kept - cache.page_bufs;
         }
-        struct test_async_op *op = &g_pool_ops[i];
+        struct test_async_op *op = &pool_ops()[i];
         op->loom            = NULL;
         op->last_result     = 0x7fffffff;
         op->completed       = false;
@@ -10329,7 +10408,7 @@ void test_9p_client_async_growth_under_a_lock(void) {
         op->rpc.no_wait     = false;
     }
     capacity_pool_unpark_for_test(park);
-    for (u32 i = 0; i <= QUARTER + 1u; i++) p9_client_abandon_async(fx_client(), &g_pool_ops[i].rpc);
+    for (u32 i = 0; i <= QUARTER + 1u; i++) p9_client_abandon_async(fx_client(), &pool_ops()[i].rpc);
     dy_client_close();
     larder_destroy(&cache);
     TEST_EXPECT_EQ(cached, 16u, "control: somebody caches pages, and the pool has no other");
@@ -10408,11 +10487,11 @@ void test_9p_client_async_share_leaves_sync_tags(void) {
     u32 fid = 0;
     u32 sent = 0;
     for (u32 i = 0; i < 4; i++) {
-        g_pool_ops[i].loom            = NULL;
-        g_pool_ops[i].last_result     = 0x7fffffff;
-        g_pool_ops[i].completed       = false;
-        g_pool_ops[i].rpc.on_complete = test_async_record;
-        if (p9_client_submit_async(fx_client(), &g_pool_ops[i].rpc,
+        pool_ops()[i].loom            = NULL;
+        pool_ops()[i].last_result     = 0x7fffffff;
+        pool_ops()[i].completed       = false;
+        pool_ops()[i].rpc.on_complete = test_async_record;
+        if (p9_client_submit_async(fx_client(), &pool_ops()[i].rpc,
                                    test_build_getattr, &fid) == 0) sent++;
     }
     bool share_full = !p9_session_async_room(&fx_client()->session, P9_GROW_RECLAIM);
@@ -10427,7 +10506,7 @@ void test_9p_client_async_share_leaves_sync_tags(void) {
     u32  wfid         = P9_NOFID;
     u32  walked       = dy_bind(&wfid);
     u64  during       = p9_session_inflight(&fx_client()->session);
-    for (u32 i = 0; i < sent; i++) p9_client_abandon_async(fx_client(), &g_pool_ops[i].rpc);
+    for (u32 i = 0; i < sent; i++) p9_client_abandon_async(fx_client(), &pool_ops()[i].rpc);
     u32 rflushes = 0;
     while (p9_client_reader_pump_ready(fx_client()) == 1) rflushes++;
     u64 end   = p9_session_inflight(&fx_client()->session);
@@ -11272,4 +11351,239 @@ void test_9p_client_full_fid_reclaim_no_repeat(void) {
     TEST_ASSERT(bound1, "control: the slot it took is bound");
     TEST_EXPECT_EQ(left, 0ull, "nothing left parked");
     TEST_ASSERT(live, "the session lives");
+}
+
+// =============================================================================
+// Who leaves the reader's role, or is named for it and leaves, tells who waits. Nobody
+// else would: with no reader there is no frame, and a frame is what ends the others' waits.
+// =============================================================================
+
+// The departing reader names an op whose thread a death, a stop or a note has just taken out
+// of its wait: that thread is awake, holds no lock and has not looked at the role yet.
+static struct { u32 times; int named; bool die; } g_late;
+static void late_name(struct p9_client *c) {
+    if (__atomic_fetch_add(&g_late.times, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+    p9_client_handoff_reader(c);
+    g_late.named = dy_designated_tag();
+    if (g_late.die) test_dying_kill(&g_dy);
+}
+
+enum late_way { LATE_DIES, LATE_STOPS, LATE_NOTED, LATE_WAYS };
+struct late_seen {
+    bool both, stopped, x_killed, d_killed, dead;
+    int  d_tag, named, x_rc, d_rc;
+    u32  times;
+    u64  left;
+};
+static struct late_seen late_leg(enum late_way way) {
+    struct late_seen r = { .d_tag = -1, .named = -1 };
+    u32 fid[2] = { P9_NOFID, P9_NOFID };
+    if (dy_client_open() != 0) return r;
+    if (dy_bind(&fid[0]) + dy_bind(&fid[1]) != 2u) { dy_client_close(); return r; }
+    g_late.times = 0;
+    g_late.named = -1;
+    g_late.die   = way == LATE_NOTED;     // so that it does not read for its Rflush itself
+    dy_hold_reader(true);
+    const bool d = dy_launch(DY_READ, fid[0], /*dying=*/false, /*noted=*/way == LATE_NOTED);
+    TEST_YIELD_UNTIL_SOFT(!d || (test_dying_parked(&g_dy) && rec_count(P9_TREAD) == 1u));
+    r.d_tag = dy_registered_tag_above(-1);
+    const bool x = d && dyx_start(fid[1]);
+    TEST_YIELD_UNTIL_SOFT(!x || (test_dying_parked(&g_dyx) && rec_count(P9_TREAD) == 2u));
+    r.both = x && test_dying_parked(&g_dy) && test_dying_parked(&g_dyx) &&
+             !test_dying_done(&g_dy) && !test_dying_done(&g_dyx);
+    fx_client()->left_wait_for_test = late_name;
+    dy_hold_reader(false);
+    if (r.both) {
+        if (way == LATE_DIES)       test_dying_kill(&g_dy);
+        else if (way == LATE_STOPS) dy_stop(&g_dy, /*job=*/false);
+        else                        dy_post_child_exit(g_dy.proc);
+    }
+    if (x) dy_finish_of(&g_dyx, &r.x_killed);
+    r.x_rc = g_dyxop.rc;
+    if (way == LATE_STOPS && r.both) {
+        TEST_YIELD_UNTIL_SOFT(dy_stop_parked(&g_dy) || test_dying_done(&g_dy));
+        r.stopped = dy_stop_parked(&g_dy);
+        dy_resume(&g_dy, /*job=*/false);
+    }
+    if (d) dy_finish(&r.d_killed);
+    r.d_rc  = g_dyop.rc;
+    r.named = g_late.named;
+    r.times = g_late.times;
+    while (p9_client_reader_pump_ready(fx_client()) == P9_PUMP_PROGRESS) { }
+    r.dead = fx_client()->dead;
+    r.left = p9_session_inflight(&fx_client()->session);
+    dy_client_close();
+    return r;
+}
+
+void test_9p_client_a_named_reader_that_leaves_names_another(void) {
+    static const char *const why[LATE_WAYS] = {
+        "the one that dies names the next, which reads its own reply",
+        "the one that is stopped names the next, which reads its own reply meanwhile",
+        "the one that takes a note names the next, which reads its own reply",
+    };
+    for (u32 i = 0; i < LATE_WAYS; i++) {
+        struct late_seen r = late_leg((enum late_way)i);
+        TEST_ASSERT(r.both, "premise: both ops wait behind the held reader");
+        TEST_ASSERT(r.times != 0u, "premise: one of them left its wait");
+        TEST_ASSERT(r.d_tag >= 0 && r.named == r.d_tag, "premise: and was named for the role as it left");
+        TEST_ASSERT(!r.x_killed && r.x_rc == 5, why[i]);
+        TEST_EXPECT_EQ((u64)r.times, 1ull, "and only one of them left");
+        TEST_ASSERT(r.stopped == (i == LATE_STOPS), "premise: only the stopped one is parked for a stop");
+        TEST_ASSERT(!r.d_killed, "the one that left has ended by itself");
+        TEST_EXPECT_EQ((u64)(s64)r.d_rc, i == LATE_STOPS ? 5ull : (u64)(s64)-P9_E_IO,
+                       "with its reply when it goes on, and with none when it dies");
+        TEST_ASSERT(!r.dead, "the session stays live");
+        TEST_EXPECT_EQ(r.left, 0ull, "every tag freed");
+    }
+}
+
+// The mq's recv answers an empty queue with an EOF. This one waits, as a connection's does:
+// a thread can have the role with nothing to read yet.
+static u32 g_mq_recv_waits;
+static int mq_reply_is_there(void *arg) { return ((struct poll_waiter *)arg)->ready; }
+static int mq_recv_waits(void *ctx, u8 *dst, size_t cap) {
+    const struct p9_transport_ops *ops = &fx_client()->transport.ops;
+    for (;;) {
+        int n = ops->recv_now(ctx, dst, cap);
+        if (n != P9_TRANSPORT_EAGAIN) return n;
+        struct Rendez      r;
+        struct poll_waiter pw;
+        rendez_init(&r);
+        poll_waiter_init(&pw, &r);
+        int ts = TSLEEP_AWOKEN;
+        if (!ops->recv_ready(ctx, &pw)) {
+            __atomic_fetch_add(&g_mq_recv_waits, 1u, __ATOMIC_ACQ_REL);
+            ts = tsleep(&r, mq_reply_is_there, &pw, 0);
+        }
+        poll_waiter_list_unregister(&pw);
+        if (ts != TSLEEP_AWOKEN) return -1;
+    }
+}
+
+// The server answers a Tread it has kept, with five bytes.
+static void dy_inject_rread(int tag) {
+    const u8 f[16] = { 16, 0, 0, 0, (u8)P9_RREAD, (u8)tag, (u8)((u32)tag >> 8), 5, 0, 0, 0,
+                       'l', 'a', 't', 'e', '!' };
+    dy_inject(f, sizeof f);
+}
+
+// The holder has the role and no frame: an op in its recv, or, with `pump`, a sender that
+// wants a tag and reads for it. Beside it waits an op whose reply the server keeps, or, with
+// `sender`, one that wants a tag too. The holder is killed.
+struct leaves_leg { bool pump, sender; };
+struct leaves_seen { bool ready, left, took, h_killed, x_killed, dead; int h_rc, x_rc; };
+static struct leaves_seen leaves_run(struct leaves_leg leg) {
+    struct leaves_seen r = { .h_rc = 0 };
+    u32 fid[2] = { P9_NOFID, P9_NOFID };
+    u16 tags[TP_POOL];
+    u32 filled = 0;
+    if (dy_client_open() != 0) return r;
+    if (dy_bind(&fid[0]) + dy_bind(&fid[1]) != 2u) { dy_client_close(); return r; }
+    struct p9_client *c = fx_client();
+    g_mq_recv_waits = 0;
+    c->transport.ops.recv = mq_recv_waits;
+    g_rec_hold = P9_TREAD;
+    bool x = false;
+    if (!leg.sender) {
+        dy_hold_reader(true);
+        x = dyx_start(fid[1]);
+        TEST_YIELD_UNTIL_SOFT(!x || (test_dying_parked(&g_dyx) && rec_count(P9_TREAD) == 1u));
+        dy_hold_reader(false);
+    }
+    if (leg.pump) filled = dy_fill_pool(leg.sender ? TP_POOL : TP_POOL - 1u, tags);
+    const bool h = dy_start(DY_READ, fid[0], /*dying=*/false);
+    TEST_YIELD_UNTIL_SOFT(!h || test_dying_done(&g_dy) ||
+                          (test_dying_parked(&g_dy) && c->reader_active &&
+                           (leg.pump || __atomic_load_n(&g_mq_recv_waits, __ATOMIC_ACQUIRE) == 1u)));
+    if (leg.sender) {
+        if (!leg.pump) filled = dy_fill_pool(TP_POOL - 1u, tags);
+        const u32 before = c->send_waiters;
+        x = h && dyx_start(fid[1]);
+        TEST_YIELD_UNTIL_SOFT(!x || test_dying_done(&g_dyx) ||
+                              (test_dying_parked(&g_dyx) && c->send_waiters == before + 1u));
+    }
+    const u32 asked = (leg.pump ? 0u : 1u) + (leg.sender ? 0u : 1u);
+    r.ready = h && x && test_dying_parked(&g_dy) && test_dying_parked(&g_dyx) && c->reader_active &&
+              rec_count(P9_TREAD) == asked && c->send_waiters == (leg.pump ? 1u : 0u) + (leg.sender ? 1u : 0u);
+    if (h) test_dying_kill(&g_dy);
+    TEST_YIELD_UNTIL_SOFT(!h || test_dying_done(&g_dy));
+    r.left = h && test_dying_done(&g_dy);
+    // The role is free, and nothing has come: whoever has it now was told.
+    TEST_YIELD_UNTIL_SOFT(!r.ready || (c->reader_active && test_dying_parked(&g_dyx)));
+    r.took = r.ready && r.left && c->reader_active && !test_dying_done(&g_dyx);
+    if (r.took && leg.sender) {
+        dy_unfill_pool(filled, tags);
+        filled = 0;
+        struct p9_walk_hold hold;                       // held and given back, it signals
+        if (p9_client_walk_hold(c, &hold) == 0) p9_client_walk_unhold(c, &hold);
+        TEST_YIELD_UNTIL_SOFT(rec_count(P9_TREAD) == asked + 1u || test_dying_done(&g_dyx));
+    }
+    if (r.took) dy_inject_rread(leg.sender ? (int)g_rec_last_tag : dy_registered_tag_above(-1));
+    if (x) dy_finish_of(&g_dyx, &r.x_killed);
+    if (h) dy_finish(&r.h_killed);
+    r.h_rc = g_dyop.rc;
+    r.x_rc = g_dyxop.rc;
+    r.dead = c->dead;
+    dy_unfill_pool(filled, tags);
+    dy_client_close();
+    return r;
+}
+
+void test_9p_client_a_reader_that_leaves_tells_who_waits(void) {
+    static const struct { struct leaves_leg leg; const char *why; } legs[4] = {
+        { { .pump = false, .sender = false }, "an op's thread that dies in its recv names the next op" },
+        { { .pump = false, .sender = true },  "and wakes a sender, which reads for itself" },
+        { { .pump = true,  .sender = false }, "a sender that dies as it reads for a tag names the next op" },
+        { { .pump = true,  .sender = true },  "and wakes another sender" },
+    };
+    for (u32 i = 0; i < 4u; i++) {
+        struct leaves_seen r = leaves_run(legs[i].leg);
+        TEST_ASSERT(r.ready, "premise: one holds the role with nothing to read, and one waits");
+        TEST_ASSERT(r.left, "premise: the holder is killed and leaves");
+        TEST_ASSERT(r.took, legs[i].why);
+        TEST_ASSERT(!r.x_killed && r.x_rc == 5, "and reads its own reply when it comes");
+        TEST_ASSERT(!r.h_killed && r.h_rc == -P9_E_IO, "the one that died answers -EIO");
+        TEST_ASSERT(!r.dead, "the session stays live");
+    }
+}
+
+// A waiter's pump (a ring's, a poll's) reads one frame and leaves: the async op's reply. An op
+// that waited behind it is named, and a sender that wanted a tag takes the one the reply gave back.
+void test_9p_client_a_pump_that_leaves_tells_who_waits(void) {
+    for (u32 sender = 0; sender < 2u; sender++) {
+        TEST_EXPECT_EQ(dy_client_open(), 0, "client over mq");
+        struct p9_client *c = fx_client();
+        u32 fid[2] = { P9_NOFID, P9_NOFID };
+        TEST_EXPECT_EQ(dy_bind(&fid[0]) + dy_bind(&fid[1]), 2u, "walks bind two fids");
+        g_pump_rpc.on_complete = pump_async_on_complete;
+        g_pump_async_completed = false;
+        const int sub = p9_client_submit_async(c, &g_pump_rpc, test_build_getattr, &fid[0]);
+        u16 tags[TP_POOL];
+        const u32 filled = sender ? dy_fill_pool(TP_POOL - 1u, tags) : 0u;
+        dy_hold_reader(true);
+        const bool x = dyx_start(fid[1]);
+        TEST_YIELD_UNTIL_SOFT(!x || test_dying_done(&g_dyx) ||
+                              (test_dying_parked(&g_dyx) &&
+                               (sender ? c->send_waiters == 1u : rec_count(P9_TREAD) == 1u)));
+        const bool waits = x && test_dying_parked(&g_dyx) && !test_dying_done(&g_dyx) &&
+                           rec_count(P9_TREAD) == (sender ? 0u : 1u);
+        dy_hold_reader(false);
+        const int  pumped   = p9_client_reader_pump_ready(c);
+        const bool answered = g_pump_async_completed;
+        bool killed = false;
+        if (x) dy_finish_of(&g_dyx, &killed);
+        const int  rc   = g_dyxop.rc;
+        const bool dead = c->dead;
+        dy_unfill_pool(filled, tags);
+        const u64 left = p9_session_inflight(&c->session);
+        dy_client_close();
+        TEST_EXPECT_EQ(sub, 0, "premise: an async op goes out");
+        TEST_ASSERT(waits, "premise: a read waits, for its reply or for a tag");
+        TEST_ASSERT(pumped == P9_PUMP_PROGRESS && answered, "premise: the pump reads the async op's reply");
+        TEST_ASSERT(!killed && rc == 5, sender ? "the pump that left woke the sender, which had its tag"
+                                               : "the pump that left named the op, which read its reply");
+        TEST_ASSERT(!dead, "the session stays live");
+        TEST_EXPECT_EQ(left, 0ull, "every tag freed");
+    }
 }
