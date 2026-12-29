@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 use zbus::Fd;
@@ -825,7 +825,8 @@ fn member<'a>(line: &'a str, name: &str) -> Option<&'a str> {
 // the order they came. Of its own accord it says what happens to the machine, as often as the
 // guest makes it happen, and what is not read it keeps without a bound. So a thread reads all of
 // it from the first line to the end: the answers are for whoever asked, and of the rest it keeps
-// why the machine is ending, and says when it is paused and when it runs again.
+// why the machine is ending and how often it was reset, and says when it is paused and when it
+// runs again.
 #[derive(Debug)]
 struct Monitor {
     w: UnixStream,
@@ -835,6 +836,8 @@ struct Monitor {
     ending: Arc<(Mutex<Ending>, Condvar)>,
     // The reader has it, and nothing is answered once that has ended.
     paused: Weak<Mutex<Paused>>,
+    // How often QEMU said that the machine was reset, by its guest or from outside.
+    resets: Arc<AtomicU32>,
 }
 impl Drop for Monitor {
     fn drop(&mut self) {
@@ -859,6 +862,7 @@ fn listen(
     ending: &(Mutex<Ending>, Condvar),
     paused: Arc<Mutex<Paused>>,
     runs: mpsc::Sender<Input>,
+    resets: &AtomicU32,
 ) {
     let mut r = BufReader::new(r);
     let mut line = String::new();
@@ -871,6 +875,9 @@ fn listen(
             match member(&line, "event") {
                 Some("SHUTDOWN") => {
                     ending.0.lock().unwrap().why = member(&line, "reason").map(String::from)
+                }
+                Some("RESET") => {
+                    resets.fetch_add(1, Ordering::Relaxed);
                 }
                 Some("BLOCK_IO_ERROR") if member(&line, "action") == Some("stop") => {
                     trouble = Some(member(&line, "reason").unwrap_or("no reason given").into())
@@ -901,14 +908,17 @@ impl Monitor {
         let kept = ending.clone();
         let told = Arc::new(Mutex::new(paused));
         let paused = Arc::downgrade(&told);
+        let resets: Arc<AtomicU32> = Arc::default();
+        let counted = resets.clone();
         std::thread::Builder::new()
             .name("monitor".into())
-            .spawn(move || listen(r, tx, &kept, told, runs))?;
+            .spawn(move || listen(r, tx, &kept, told, runs, &counted))?;
         Ok(Monitor {
             w,
             answers,
             ending,
             paused,
+            resets,
         })
     }
 
@@ -1831,6 +1841,7 @@ fn connect_by(qemu: Qemu, deadline: Instant) -> Result<Display, Box<dyn std::err
         .spawn(move || give_back(lconn, given_back))?;
     let (stx, synced) = mpsc::channel::<()>();
     let (ltx, last_words) = mpsc::channel();
+    let caps = Caps::new(keyboard, hands.monitor.resets.clone());
     std::thread::Builder::new()
         .name("input".into())
         .spawn(move || {
@@ -1845,7 +1856,7 @@ fn connect_by(qemu: Qemu, deadline: Instant) -> Result<Display, Box<dyn std::err
         input: itx,
         synced,
         last_words,
-        caps: Caps::new(keyboard),
+        caps,
         _ends: ends,
     })
 }
@@ -3742,6 +3753,7 @@ mod tests {
     fn the_guests_caps_lock_is_what_qemu_says_it_is() {
         for lit in [false, true] {
             let (qemu, its_monitor, its_display) = ours();
+            let says = its_monitor.try_clone().unwrap();
             let asked = obliging(its_monitor);
             let calls = Calls::default();
             let console = Console(calls.clone());
@@ -3766,6 +3778,11 @@ mod tests {
                 });
                 until("the lamp is seen", || display.caps.lamp() == lock);
             }
+            // The machine is started anew.
+            assert_eq!(display.caps.resets(), 0);
+            (&says).write_all(RESET.as_bytes()).unwrap();
+            until("the reset is heard", || display.caps.resets() == 1);
+            drop(says);
             drop(display);
             drop(asked);
         }

@@ -23,6 +23,27 @@ needed the operator.
 
 ---
 
+## 2026-12-29 (aux): a lost wake that turned no test red, and a lock from before the restart
+
+The Mac runner arc, station 11 (audit and gates), on main b3b125074. Opus 5.6.
+
+**What came out.** Every call by which the kernel wakes a sleeper was taken out, one to a kernel, and the suite was run on each: 359 calls, and 138 of the losses changed no result. 110 of those have a test now that is red without them, 25 have a reason, and three calls are gone, because nobody could have been waiting. No lost wake was found. The Mac app forgets a press of Caps Lock when the machine starts anew.
+
+**Numbers.** 110 new or sharper tests of the kernel; its suite with an image on the Mac 3490 of 3493, none red, 3 skipped; without an image on GitHub, with four CPUs, with one, under UBSan, only what is red on main; the kernel without tests links and starts. The app 353 tests on four Macs.
+
+**Wrong turns.**
+- It began with a test that was green with its wake and without it. A timed sleep asks its condition once more at its deadline and then says that it was woken. Where the kernel's own deadline is 20 ms, a lost wake is 20 ms and nothing else. The tests set the deadline far now.
+- That was one of four ways to hide. A second waker comes behind the lost one; the waiter looks just as the thing is there; or the step under test wakes everybody itself first. So a test lets the sleepers sleep again before its step, or puts an ear on the list that the step has to walk.
+- The first survey listed the calls that wake, and left out those that wake through a helper, that ask another CPU to look, or that raise a flag. The review asked for them: 114, of which 52 were missed by nothing.
+- Two reasons that I gave for having no test were false. "This wake is spare" is a claim about who else could be waiting, and it took a reader who had not made it to ask.
+- A third reason was false too: "the kicks to other CPUs are switched off while the suite runs". Three tests switch them on, and the test that is named after one of these kicks took another. Each has a test of its own now, with the others out of the way.
+- One new test asked a ring's engine only when it had nothing to do, and was green without the word that a busy visit owes. The planted loss found it.
+- Two tests of a terminal asserted before they cleaned up, so their red made a later test red.
+- The hour's test said that the file server grows, and I took it for a leak for an hour. Two runs in a guest showed no growth in 300 builds. The test's own filling of the cache, one long file in 8 MB pieces, made the level creep up as the pieces went.
+- The new filling was committed after its stand-in had passed it, and would have failed on the first real start: the shell joins a name to a variable with `^` alone, and `> full/$n` opens `full/`. The stand-in does not read commands. The line was then typed at a guest.
+
+**What is not covered.** Two kicks to another CPU have no test, the one for a note and the one for an earlier deadline on CPU 0: a lost one costs a tick or up to 100 ms, and the model has the rule. The survey takes a call out; it does not move one, so a wake that comes too early is another question. The hour has not run with its new filling. In one of three guest runs behind that filling the file server stood 26 MB higher for 40 s than later, and why is not known (OPEN-BUGS). No machine was started anew under the app with a press of Caps Lock on its way; the parts were tried one by one.
+
 ## 2026-12-29 -- Leda and Astra: a card that is only read, before one that is written
 
 The uConsole's card slot ran at 1.8 V under its Linux, nobody here can take the power from the card, and the driver may not touch it before somebody has said that the lines stand at 3.3 V and what the clock is. So the first two starts of the unit write nothing and run from memory: one asks the firmware and touches no

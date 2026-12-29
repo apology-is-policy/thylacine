@@ -12,7 +12,7 @@ hazards: []
 abis: [abi-pty-interaction]
 design: ["docs/PTY-DESIGN.md section 3"]
 created: 2026-08-03
-updated: 2026-12-25
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -424,7 +424,10 @@ may hold any number of hooks, and that lock masks IRQs ([[spec-poll-owed]]).
 bindings to wake in the caller's `struct pts_wakes` -- pool slot indices, at most
 one per slot per call, 68 bytes on the exit and exec frames -- each holding its
 wake pin, and every holder (`proc_pts_interaction`, `setsid`, `setpgid`, the two
-zombie paths, the exec swap, the fork's publication) runs `pts_interaction_wake` after its release. Test
+zombie paths, the exec swap, the fork's publication) runs `pts_interaction_wake` after its release.
+A mint that takes over a dead server's entry wakes that entry's watcher the same way. The watcher is told
+at an exit by `exits`, by an exec and by the last thread's own exit (`pts.teardown_hup_cont`'s
+lifecycle part), and at such a mint (`pts.full_registry_torn_conn_gc`). Test
 `pts.interaction_wakes_after_the_table_lock` puts 33 hooks on one binding and
 records at the walk's batch boundaries that the table lock is free and IRQs are
 on, for an APP ACK and for a nominated member's `setsid`

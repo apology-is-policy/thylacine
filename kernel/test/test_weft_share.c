@@ -1365,8 +1365,8 @@ void test_weft_reap_close_unregisters(void) {
 // late -- and the test's own sweep, one call away, stamps and reclaims the same
 // binding (the positive control). The live sweeps here run on the test's clock
 // over the real partition too; that is safe only because no real binding exists
-// during the suite (the one real register is SYS_WEFT_MAP's, and userspace starts
-// after the suite).
+// while they run (the real registers are SYS_WEFT_MAP's, and userspace starts
+// after the suite, and that of the test that wakes the reaper, gone when it ends).
 void test_weft_reap_live_sweep_leaves_test_bindings(void) {
     struct Proc *server = make_proc();
     struct Proc *client = make_proc();
@@ -1404,6 +1404,37 @@ void test_weft_reap_live_sweep_leaves_test_bindings(void) {
     proc_test_unlink(client);
     drop_proc(server);
     drop_proc(client);
+}
+
+// While there is no binding the kthread sleeps without a deadline: only the registration of the
+// first one sets it going. This is a real one, over a session that lives, so the kthread's own
+// sweep, a second later at the soonest, would leave it alone.
+void test_weft_reap_a_first_binding_wakes_the_reaper(void) {
+    struct Proc *server = make_proc();
+    struct Proc *client = make_proc();
+    TEST_ASSERT(server != NULL && client != NULL, "proc_alloc failed");
+    struct Burrow *v = NULL;
+    struct weft_binding *b = NULL;
+    reap_fixture(server, client, &v, &b);
+    TEST_ASSERT(b != NULL, "fixture built");
+    proc_test_link(client);
+    reap_fake_session_init(true);
+
+    TEST_YIELD_UNTIL_SOFT(weft_reaper_rests_for_test());
+    const bool rested = weft_reaper_rests_for_test();
+    weft_reap_register(b, NULL, fx_reap_fake_client());
+    TEST_YIELD_UNTIL_SOFT(!weft_reaper_rests_for_test());
+    const bool woke = !weft_reaper_rests_for_test();
+    weft_reap_unregister(b);
+
+    TEST_EXPECT_EQ(weft_binding_clunk_unmap(b, client), 0, "close unmaps");
+    weft_binding_release(b);
+    vma_drain(server);
+    proc_test_unlink(client);
+    drop_proc(server);
+    drop_proc(client);
+    TEST_ASSERT(rested, "with nothing registered the reaper rests");
+    TEST_ASSERT(woke, "the first binding wakes it");
 }
 
 // =============================================================================

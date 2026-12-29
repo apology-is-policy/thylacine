@@ -1007,6 +1007,14 @@ u32 weft_test_release(void) {
     return n;
 }
 
+bool weft_reaper_rests_for_test(void) {
+    const irq_state_t s = spin_lock_irqsave(&g_weft_reap_rendez.lock);
+    const struct Thread *t = g_weft_reap_rendez.waiter;
+    const bool rests = t != NULL && __atomic_load_n(&t->timer_base_cpu, __ATOMIC_RELAXED) == 0;
+    spin_unlock_irqrestore(&g_weft_reap_rendez.lock, s);
+    return rests;
+}
+
 bool weft_test_release_hook(void) {
     bool set = __atomic_load_n(&g_weft_reap_test_window, __ATOMIC_ACQUIRE) != NULL;
     weft_reap_test_set_window_hook(NULL);

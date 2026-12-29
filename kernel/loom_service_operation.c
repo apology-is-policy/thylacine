@@ -56,8 +56,7 @@ static void operation_unreserve(struct Loom *l,struct loom_request_ref r) {
 }
 static void operation_put(struct Loom *l,struct loom_service_ref s,
                            struct loom_service_protocol *p) {
-    if (loom_engine_put(l,s,p)) extinction("operation lost protocol entry pin");
-    loom_private_close_changed(l);
+    if (loom_engine_put(l,s,p)) extinction("operation lost protocol entry pin"); // it tells the closer too
     loom_unref(l); // retained creator image and Loom are last
 }
 struct loom_service_operation *loom_private_clunk_storage_new(struct Loom *l,bool exempt) {
