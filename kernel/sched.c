@@ -2512,6 +2512,26 @@ int sleep_brief(struct Rendez *r, int (*cond)(void *arg), void *arg) {
 // item 11 (ARCH §8.8.3): the shared core of tsleep() and tsleep_noteintr().
 // `caught_ok` enables the caught-note unwind (TSLEEP_NOTEINTR); see
 // sleep_common's contract.
+#ifdef KERNEL_TESTS
+// Sleeps that their deadline ended with the condition met: the waker did not come, or was about to.
+// The caller cannot tell them from sleeps that were woken, so a lost wake costs time and nothing else.
+static u32 g_tsleep_rescued;
+static int (*g_tsleep_rescued_cond)(void *arg);
+
+u32 sched_rescued_take_for_test(int (**cond)(void *arg)) {
+    *cond = __atomic_load_n(&g_tsleep_rescued_cond, __ATOMIC_RELAXED);
+    return __atomic_exchange_n(&g_tsleep_rescued, 0u, __ATOMIC_RELAXED);
+}
+
+static void tsleep_met(const struct Thread *t, int (*cond)(void *arg)) {
+    if (!t->sleep_timedout) return;
+    __atomic_store_n(&g_tsleep_rescued_cond, cond, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_tsleep_rescued, 1u, __ATOMIC_RELAXED);
+}
+#else
+static inline void tsleep_met(const struct Thread *t, int (*cond)(void *arg)) { (void)t; (void)cond; }
+#endif
+
 static int tsleep_common(struct Rendez *r, int (*cond)(void *arg), void *arg,
                          u64 deadline_ns, bool caught_ok) {
     if (!r)    extinction("tsleep(NULL rendez)");
@@ -2559,7 +2579,7 @@ static int tsleep_common(struct Rendez *r, int (*cond)(void *arg), void *arg,
     for (;;) {
         // cond has precedence — tsleep.tla's correct Commit checks cond first,
         // so a wait satisfied at (or past) the deadline still reports AWOKEN.
-        if (cond(arg)) { ret = TSLEEP_AWOKEN; break; }
+        if (cond(arg)) { tsleep_met(t, cond); ret = TSLEEP_AWOKEN; break; }
 
         // Timed out: the tick scan flagged us (sleep_timedout), or the deadline
         // already lay in the past at this (re-)evaluation.

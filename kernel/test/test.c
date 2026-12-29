@@ -61,6 +61,9 @@
 #include "../../mm/slub.h"          // test_caught: the sigtab proc_free frees
 #include "../../arch/arm64/uaccess.h"   // a caller's memory, by its own rights
 #include "../../arch/arm64/mmu.h"       // the kernel's user-half root
+#include "../../arch/arm64/halls.h"        // the name of a rescued sleep's condition
+#include "../../arch/arm64/halls_symtab.h"
+#include "../../arch/arm64/kaslr.h"
 
 // ---------------------------------------------------------------------------
 // Terminal park + reap for in-kernel test kthreads (#108/#109).
@@ -2865,6 +2868,7 @@ struct test_case g_tests[] = {
     { "cons.tx_role_serializes_writers", test_cons_tx_role_serializes_writers, false, NULL },
     { "cons.kernel_writer_bracket",    test_cons_kernel_writer_bracket,    false, NULL },
     { "cons.tx_room_wait_and_deadline", test_cons_tx_room_wait_and_deadline, false, NULL },
+    { "cons.tx_flush_wakes_the_writer", test_cons_tx_flush_wakes_the_writer, false, NULL },
     { "cons.caught_note_ends_read",        test_cons_caught_note_ends_read,        false, NULL },
     { "cons.caught_note_ends_frozen_read", test_cons_caught_note_ends_frozen_read, false, NULL },
     { "cons.caught_note_ends_slot_wait",   test_cons_caught_note_ends_slot_wait,   false, NULL },
@@ -6647,6 +6651,21 @@ static void say_a_long_test(u64 begun_ns) {
         test_fail("it took as long as the timeout of a call that something else has to end (see TOOK)");
 }
 
+// A timed sleep whose deadline found its condition met: a wake was lost, or its waker was just about to
+// come. The second is no fault, so this is said and not judged; a test of a wake sets the deadline far.
+static void say_a_rescue(void) {
+    int (*cond)(void *arg);
+    const u32 n = sched_rescued_take_for_test(&cond);
+    if (!n) return;
+    u64 at = 0;
+    const char *name = halls_symbolize(halls_link_addr((u64)(uintptr_t)cond, kaslr_get_offset()), &at);
+    uart_puts("RESCUED(");
+    uart_putdec(n);
+    uart_puts(" ");
+    uart_puts(name ? name : "?");
+    uart_puts(") ");
+}
+
 void test_run_all(void) {
     // Legacy console transition tests require the serial recovery posture.
     // Select it explicitly for the fixture; the real boot policy is restored
@@ -6689,6 +6708,7 @@ void test_run_all(void) {
         current_test->fn();
         say_a_stop();
         say_a_long_test(begun);
+        say_a_rescue();
 
         // A lock first, since what follows may sleep, which ends the boot under one. An assertion
         // between a lock and its unlock leaves it held, and every demand fault is refused from there on.
