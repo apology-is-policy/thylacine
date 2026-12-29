@@ -112,6 +112,7 @@ paddr_t phys_ram_end(void) {
 static u32 g_user_pool_pages;
 static u32 g_user_reserve_pages;
 static u64 g_user_pool_charged;      // never more than 32 bits can say (pool_charge)
+static u64 g_user_pool_aside;        // of those, what was set aside: on no account
 // The pool's own level (thylacine/pressure.h), judged by account.c for whoever reads the pool.
 static struct pressure g_user_pool_pressure;
 
@@ -135,6 +136,7 @@ u32 capacity_reserve_pages(void) { return g_user_reserve_pages; }
 u32 capacity_pool_charged(void)  {
     return (u32)__atomic_load_n(&g_user_pool_charged, __ATOMIC_SEQ_CST);
 }
+u64 capacity_pool_aside(void) { return __atomic_load_n(&g_user_pool_aside, __ATOMIC_RELAXED); }
 const u64 *capacity_pool_count(void) { return &g_user_pool_charged; }
 struct pressure *capacity_pressure(void) { return &g_user_pool_pressure; }
 
@@ -467,6 +469,7 @@ void free_pages(struct page *p, unsigned order) {
 }
 
 void pages_set_aside(struct page *p, unsigned order) {
+    if (p->flags & PG_USER) __atomic_fetch_add(&g_user_pool_aside, 1ull << order, __ATOMIC_RELAXED);
     if (p->flags & PG_SPONSORED) account_release_block(p, order);
 }
 

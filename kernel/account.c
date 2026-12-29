@@ -768,7 +768,7 @@ u64 account_pool_share(void) {
     u64 reserved = g_account_root.reserved[CLASS_ALLOC];
     account_tree_unlock(s);
     return (alloc > unpooled ? alloc - unpooled : 0u) + reserved +
-           account_used(&g_account_root, CLASS_META);
+           account_used(&g_account_root, CLASS_META) + capacity_pool_aside();
 }
 
 // The block's record, once its pages are on the account.

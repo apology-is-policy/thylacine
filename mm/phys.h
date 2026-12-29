@@ -114,6 +114,7 @@ paddr_t phys_ram_end(void);
 void capacity_init(void);           // right before the first Proc; until then only an exempt charge lands
 u32  capacity_pool_pages(void);     // free there, minus the reserve: the default budget and the hard max
 u32  capacity_pool_charged(void);   // user pages allocated and not yet freed, exempt included
+u64  capacity_pool_aside(void);     // of those, what pages_set_aside took off its account for good
 struct pressure;
 struct pressure *capacity_pressure(void);   // the pool's level; judged under the account tree's lock
 const u64 *capacity_pool_count(void);       // what capacity_pool_charged reads, for that judgement

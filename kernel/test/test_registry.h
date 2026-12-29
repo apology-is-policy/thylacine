@@ -800,6 +800,7 @@ void test_account_fork_keeps_the_account(void);
 void test_account_dma_charges_whole_blocks_outside_the_pool(void);
 void test_account_thread_charges_meta_to_its_payer(void);
 void test_account_ledger_reconciles_with_the_pool(void);
+void test_account_the_ledger_is_the_pool_at_the_end(void);
 void test_account_blocks_that_exist_are_the_ledger(void);
 void test_account_wrong_order_release_is_counted(void);
 void test_account_grown_node_has_the_maps_sponsor(void);

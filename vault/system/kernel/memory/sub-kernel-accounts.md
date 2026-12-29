@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/SHARED-MEMORY-ACCOUNTING.md"]
 created: 2026-11-03
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -30,11 +30,15 @@ section 14 is the as-built statement; sections 3 and 4 are the design it serves.
   none until its handle stands, inside the one call that makes it. The memory that a board keeps for its
   devices is in no block and on no account ([[sub-kernel-devmem]]): nobody who paid for a piece could ever be
   paid back. On such a board the tests here ask a surface (`test_paid_buffer`). Pages that are set aside,
-  since a device may still write there, leave their account and stay taken.
+  since a device may still write there, leave their account and stay taken; those of the pool are
+  counted by `capacity_pool_aside`.
 - A charge is the whole block, including the buddy's rounding.
 - `account_pool_share()` equals `capacity_pool_charged()` except while a block is landing
-  or leaving. `account.ledger_reconciles_with_the_pool` checks that at three instants, and
-  `capacity-probe` checks it on the live machine, where every class of page is held.
+  or leaving. `account.ledger_reconciles_with_the_pool` checks that at three instants,
+  `account.the_ledger_is_the_pool_at_the_end` after all other tests, and
+  `capacity-probe` on the live machine, where every class of page is held. Pages of the pool that are
+  set aside are on no account and in the pool for good, so the share has them added. Without that the two
+  stayed apart from the first such buffer on (S29-778), and only the probe saw it.
 - ALLOC is the sponsored blocks that exist, and the pool is the PG_USER blocks plus thread
   pages: `account.blocks_that_exist_are_the_ledger` walks the frames to say so.
 - A block freed at the wrong order refunds its own order to the ledger and the caller's to

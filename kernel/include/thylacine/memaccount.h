@@ -168,7 +168,8 @@ bool account_rec_hdr_ok(u64 op, u64 rec_size, const struct account_rec_hdr *h);
 u64 account_unpaired(void);
 void account_count_unpaired(void);
 // What of the ledger the capacity pool should also read: the two share a unit and
-// differ only by the sponsored blocks outside the pool, so this equals
+// differ only by the sponsored blocks outside the pool and by the pool's pages that are
+// set aside and on no account, which this counts too. So it equals
 // capacity_pool_charged except while a block is landing or leaving.
 u64 account_pool_share(void);
 
