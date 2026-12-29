@@ -53,7 +53,7 @@ mirrors:
   - "tools/interactive/ls-graphical-sak-dead.exp (EXTINCTION: only -- the dead-engine seat witness)"
   - "tools/interactive/ls-graphical-sak-chained.exp (EXTINCTION: only -- two takeover waits in series, ended by the bound from the chord)"
   - "tools/interactive/ls-graphical-sak-blank.exp (EXTINCTION: only -- a restore that gives the compositor's frame up, told to the compositor)"
-  - "tools/interactive/card-lost.tcl (EXTINCTION: only -- what ls-gfx-card-lost and ls-graphical-sak-card-lost share)"
+  - "tools/interactive/card-lost.tcl (EXTINCTION: only -- what ls-gfx-card-lost, ls-gfx-console-card-lost and ls-graphical-sak-card-lost share)"
   - "tools/interactive/ls-gfx-card-lost.exp (EXTINCTION: only -- the normal session's strip for two lost disks)"
   - "tools/interactive/ls-graphical-sak-card-lost.exp (EXTINCTION: only -- the disks lost under a standing prompt)"
   - "tools/interactive/ls-gpu-sever.exp (EXTINCTION: only -- a latched gpu client ends the compositor's loop)"

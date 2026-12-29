@@ -31,23 +31,6 @@ set pct 200
 lc_require_image {SESSION}
 source [file join [file dirname [info script]] card-lost.tcl]
 
-# How many bytes of two dumps differ from row `row` down.
-proc differ_below {a b row} {
-    if {[catch {exec python3 -I -c {
-import re, sys
-def rows(path, row):
-    d = open(path, 'rb').read()
-    m = re.match(rb'P6\s+(\d+)\s+(\d+)\s+255\s', d)
-    w, h = int(m[1]), int(m[2])
-    px = d[m.end():]
-    assert (w, h) == (2560, 1600) and len(px) == w * h * 3, (w, h, len(px))
-    return px[row * w * 3:]
-a, b = (rows(p, int(sys.argv[3])) for p in sys.argv[1:3])
-print(sum(x != y for x, y in zip(a, b)))
-} $a $b $row} out]} { lc_fail "the two screens could not be compared: $out" }
-    return $out
-}
-
 start
 want {halcyond: status bar [^\r\n]*running false panes 2} "the welcome and a shell are ready"
 no_strip hidpi-before

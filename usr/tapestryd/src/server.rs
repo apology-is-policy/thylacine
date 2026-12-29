@@ -367,6 +367,9 @@ const WARP_WATCH_MS: u64 = 30_000;
 /// How long the pointer waits to try the backend again after a refusal. A refusal
 /// costs the backend nothing: it answers from its lane's state.
 const CURSOR_RETRY_MS: u128 = 250;
+
+/// How long after there was no memory for a screen it is asked for again.
+const SCREEN_AGAIN_MS: u128 = 1000;
 const _: () = {
     // Round-6 F2: the share is a DIVISION, so it silently degenerates.
     // At FENCED_SLOTS = 1 the cap is 0 and `fences_in_flight >= 0` is
@@ -1907,6 +1910,9 @@ pub struct Comp {
     comp_health_stalls: u32,
     /// A latch asked for a structural repaint; `frame_tick` performs it.
     comp_repaint_pending: bool,
+    /// When there was no memory for a screen that something has to be
+    /// composed on. Until there is one the display shows what it did.
+    screen_owed: Option<Instant>,
     /// The tick the compositor context's health was last attended to: at
     /// most ONE health step per tick, run after the first GPU-composed
     /// present of that tick (`comp_health_tick`).
@@ -2101,6 +2107,8 @@ pub struct Comp {
     rail: Option<StatusState>,
     /// Both disks are gone until the next boot. It only ever turns true.
     disks_gone: bool,
+    /// The log has the line that the strip is up.
+    strip_said: bool,
     /// When the last rail there was went, on the monotonic clock.
     rail_went: Option<u64>,
     /// H-3c round F1: where each pressed KEY went -- packed (slot+1) |
@@ -2921,6 +2929,7 @@ impl Comp {
             comp_health_unknown: false,
             comp_health_stalls: 0,
             comp_repaint_pending: false,
+            screen_owed: None,
             comp_verify_tick: u64::MAX,
             comp_verify_pending: false,
             comp_verify_issue_tick: u64::MAX,
@@ -2978,6 +2987,7 @@ impl Comp {
             status: None,
             rail: None,
             disks_gone: false,
+            strip_said: false,
             rail_went: None,
             key_owner: [0; KEYCODE_SPAN],
             btn_owner: [0; BTNCODE_SPAN],
@@ -5234,7 +5244,12 @@ impl Comp {
             // A full repaint whatever moves: with a rail alone nothing would.
             self.geom_sig = self.geom_sig.wrapping_add(1);
             self.reconcile();
-            // Behind the frame: a console that takes nothing must not hold it.
+        }
+        // Not before it is there, which can be later: with no memory for a
+        // screen, or nothing on the display yet. And behind the frame: a
+        // console that takes nothing must not hold it.
+        if !self.strip_said && self.scanout == Scanout::Composed {
+            self.strip_said = true;
             say!("tapestryd: both disks are gone: the strip went up");
         }
     }
@@ -8872,54 +8887,25 @@ impl Comp {
             );
         }
 
-        // H-3c round F2: a placed menu is a visible thing with nothing under
-        // it too -- Off would leave an invisible grab.
-        // H-3d: a status bar is a visible thing too (Off would hide it), and a
-        // leaf above the carve is smaller than the display (Direct is a
-        // display-sized weave): both arms need no bar.
-        // The strip of the lost disks is one as well: with nothing else to
-        // show the display is composed for it, unless it never showed
-        // anything of ours. Its rows keep a leaf off Direct by themselves.
-        let want = if active_vis.is_empty()
-            && (!self.disks_gone || self.scanout == Scanout::Boot)
-            && active_nleaves <= 1
-            && self.menu.is_none()
-            && self.status.is_none()
-            && self.rail.is_none()
-        {
-            match self.scanout {
-                Scanout::Boot => Scanout::Boot,
-                _ => Scanout::Off,
-            }
-        } else if active_vis.len() == 1
-            && active_nleaves == 1
-            && self.menu.is_none()
-            && self.status.is_none()
-            && self.rail.is_none()
-        {
-            // H-3c: a placed menu is a second visible thing -- it composes
-            // over the leaf, so Direct is off while one is up.
-            let n = active_vis[0].1;
-            // Direct shows the surface at the display origin, so the layout
-            // must agree: a lone foreground leaf beside a zero-rect
-            // backgrounded one is borderless (recompute counts foreground
-            // leaves), and this conjunct is the guard that it stayed so.
-            let full = self.surf(n).is_some_and(|s| s.w == dw && s.h == dh
-                && (!s.storage.enabled() || s.storage.phase() == tapestryd::storage::Phase::Resident))
-                && active_vis[0].2
-                    == (Rect {
-                        x: 0,
-                        y: 0,
-                        w: dw,
-                        h: dh,
-                    });
-            if full {
-                Scanout::Direct(n)
-            } else {
-                Scanout::Composed
-            }
-        } else {
-            Scanout::Composed
+        // Direct shows the surface at the display origin, so the layout must
+        // agree: a lone foreground leaf beside a zero-rect backgrounded one is
+        // borderless (recompute counts foreground leaves), and this is the
+        // guard that it stayed so.
+        let fills = active_vis.first().is_some_and(|&(_, n, rect)| {
+            rect == (Rect { x: 0, y: 0, w: dw, h: dh })
+                && self.surf(n).is_some_and(|s| {
+                    s.w == dw && s.h == dh
+                        && (!s.storage.enabled() || s.storage.phase() == tapestryd::storage::Phase::Resident)
+                })
+        });
+        let over = self.menu.is_some() || self.status.is_some() || self.rail.is_some();
+        // A display that never showed anything of ours stays as it is.
+        let boot = self.scanout == Scanout::Boot;
+        let want = match pane::show(active_vis.len(), active_nleaves, over, self.disks_gone && !boot, fills) {
+            pane::Show::Nothing if boot => Scanout::Boot,
+            pane::Show::Nothing => Scanout::Off,
+            pane::Show::Alone => Scanout::Direct(active_vis[0].1),
+            pane::Show::Composed => Scanout::Composed,
         };
 
         match want {
@@ -8992,8 +8978,12 @@ impl Comp {
                 }
                 self.pending_direct = None;
                 if !self.ensure_screen() {
-                    return; // degraded: keep the current scanout; retried
+                    // Degraded: the current scanout stays, and `frame_tick`
+                    // asks again. Nothing else has to happen before then.
+                    self.screen_owed = Some(Instant::now());
+                    return;
                 }
+                self.screen_owed = None;
                 let entering = self.scanout != Scanout::Composed;
                 let sig = self.calc_geom_sig();
                 // A scale change is structural whatever the geometry did
@@ -10591,8 +10581,10 @@ impl Comp {
         // fan can wedge-retire a surface, and retiring the surface whose
         // present is mid-dispatch would leave that dispatch holding a
         // record that is gone.
-        if self.comp_repaint_pending {
+        let again = |since: Instant| since.elapsed().as_millis() >= SCREEN_AGAIN_MS;
+        if self.comp_repaint_pending || self.screen_owed.is_some_and(again) {
             self.comp_repaint_pending = false;
+            self.screen_owed = None;
             self.geom_sig = self.geom_sig.wrapping_add(1);
             self.reconcile();
         }

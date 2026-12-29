@@ -1,6 +1,6 @@
-# tools/interactive/card-lost.tcl -- what the two scenarios about the strip that
-# says both disks are gone share (ls-gfx-card-lost.exp, ls-graphical-sak-card-lost.exp;
-# docs/BOARD-CARD-LOSS.md).
+# tools/interactive/card-lost.tcl -- what the scenarios about the strip that says
+# both disks are gone share (ls-gfx-card-lost.exp, ls-gfx-console-card-lost.exp,
+# ls-graphical-sak-card-lost.exp; docs/BOARD-CARD-LOSS.md).
 #
 # Not a scenario: tools/test-interactive.sh runs every *.exp in this directory, and
 # this is not one. tools/check-expect-forms.py reads it with them. Sourced after
@@ -127,4 +127,37 @@ proc loss {} {
         timeout { lc_fail "no loss within $loss_after s and a minute of Lictor's start: is this a build with the test levers?" }
         eof { lc_fail "EOF waiting for the loss" }
     }
+}
+# How many bytes of two dumps differ from row `row` down.
+proc differ_below {a b row} {
+    set size [expr {$::pct == 200 ? {2560 1600} : {1280 800}}]
+    if {[catch {exec python3 -I -c {
+import re, sys
+def rows(path, row):
+    d = open(path, 'rb').read()
+    m = re.match(rb'P6\s+(\d+)\s+(\d+)\s+255\s', d)
+    w, h = int(m[1]), int(m[2])
+    px = d[m.end():]
+    assert len(px) == w * h * 3 and row < h, (w, h, len(px))
+    return (w, h), px[row * w * 3:]
+(of, a), (at, b) = (rows(p, int(sys.argv[3])) for p in sys.argv[1:3])
+assert of == at == (int(sys.argv[4]), int(sys.argv[5])), (of, at)
+print(sum(x != y for x, y in zip(a, b)))
+} $a $b $row {*}$size} out]} { lc_fail "the two screens could not be compared: $out" }
+    return $out
+}
+# The whole transcript has the loss once and the strip's line once. Each may stand
+# behind a prompt.
+proc told_once {transcript} {
+    global INJECTED STRIP_UP
+    set f [open $transcript rb]
+    set said [read $f]
+    close $f
+    foreach {line what} [list $INJECTED "the loss" $STRIP_UP "the strip"] {
+        set n [regexp -all -- "[string map {( \\( ) \\)} $line]\[\\r\\n\]" $said]
+        if {$n != 1} { lc_fail "$what was told $n times" }
+    }
+    if {[regexp {lictor: (?:seat failed|broken card notice)[^\r\n]*} $said bad]} { lc_fail $bad }
+    catch {file delete -force $transcript}
+    lc_pass "the loss was told once, and the strip went up once"
 }

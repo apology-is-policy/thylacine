@@ -82,16 +82,7 @@ strip_at legacy-split 0 0
 lc_pass "a session of the Legacy profile has it at the top of the screen"
 
 log_file
-set f [open $transcript rb]
-set said [read $f]
-close $f
-foreach {line what} [list $INJECTED "the loss" $STRIP_UP "the strip"] {
-    set n [regexp -all -- "\[\\r\\n\][string map {( \\( ) \\)} $line]\[\\r\\n\]" $said]
-    if {$n != 1} { lc_fail "$what was told $n times" }
-}
-if {[regexp {lictor: (?:seat failed|broken card notice)[^\r\n]*} $said bad]} { lc_fail $bad }
-catch {file delete -force $transcript}
-lc_pass "the loss was told once, and the strip went up once"
+told_once $transcript
 lc_vm_kill
 lc_pass "the normal session's strip for two lost disks: both profiles, a zoom, the trusted screen and back"
 exit 0

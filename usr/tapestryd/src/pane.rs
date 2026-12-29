@@ -376,6 +376,30 @@ pub fn workspace(profile: Profile, dw: u32, dh: u32, layout_h: u32, rail_h: u32,
     (Rect { x: 0, y: top + strip, w: dw, h: room - strip }, Rect { x: 0, y: top, w: dw, h: strip })
 }
 
+/// What a display shows of ours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Show {
+    Nothing,
+    /// The one surface there is, scanned out itself.
+    Alone,
+    /// Whatever there is, composed into the screen.
+    Composed,
+}
+
+/// `shown` surfaces are visible in `leaves` leaves, those of the background
+/// not counted. `over`: a menu, a status bar or a rail is there, which is
+/// something to show with nothing under it too, and which a surface alone
+/// would hide. `strip`: the display says that both disks are gone, and is
+/// composed for that alone. `fills`: the first of the surfaces covers the
+/// display from its origin; under the strip none does (`workspace`).
+pub fn show(shown: usize, leaves: usize, over: bool, strip: bool, fills: bool) -> Show {
+    match shown {
+        0 if leaves <= 1 && !over && !strip => Show::Nothing,
+        1 if leaves == 1 && !over && fills => Show::Alone,
+        _ => Show::Composed,
+    }
+}
+
 /// `r` grown by `by` on every side, clipped to a `disp_w` x `disp_h`
 /// display; `Rect::ZERO` when nothing of it lies on the display.
 pub fn grow_clamped(r: Rect, by: u32, disp_w: u32, disp_h: u32) -> Rect {
@@ -5331,6 +5355,36 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// The display goes to one surface only where that hides nothing, and off
+    /// only where there is nothing to show; the strip is something to show.
+    #[test]
+    fn a_display_is_composed_wherever_something_would_be_hidden() {
+        for shown in 0..4 {
+            for leaves in shown..5 {
+                for bits in 0..8 {
+                    let (over, strip, fills) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+                    let want = if over || leaves > 1 {
+                        Show::Composed
+                    } else if shown == 0 {
+                        if strip { Show::Composed } else { Show::Nothing }
+                    } else if fills {
+                        Show::Alone
+                    } else {
+                        Show::Composed
+                    };
+                    assert_eq!(show(shown, leaves, over, strip, fills), want, "{shown} of {leaves}, over {over}, strip {strip}, fills {fills}");
+                }
+            }
+        }
+        // What `fills` is asked of: with the strip up no area is the display.
+        for (dw, dh) in [(1280, 800), (2560, 1600), (320, 200)] {
+            for profile in [Profile::Legacy, Profile::Instrument] {
+                assert_ne!(workspace(profile, dw, dh, dh, 0, 0, 20).0, r(0, 0, dw, dh));
+                assert_eq!(workspace(profile, dw, dh, dh, 0, 0, 0).0, r(0, 0, dw, dh));
             }
         }
     }

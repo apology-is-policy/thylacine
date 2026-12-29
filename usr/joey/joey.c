@@ -169,16 +169,17 @@ static long joey_spawn_service(const char *name, size_t name_len,
 // adopted orphan, or one of joey's OWN boot servers dying (the most significant
 // event a session can witness). An earlier audit (F3) made the wording neutral
 // BECAUSE joey could not tell them apart. It can: joey knows every pid it
-// spawned. Recording the six it never waits for -- corvus, stratumd, ptyfs,
-// diorama, aurora, and the warden once it says it stays to keep the compositor;
-// every other joey child is reaped by-pid at its spawn site -- lets the reaper
-// name the daemon instead of hedging.
+// spawned. Recording those it never waits for lets the reaper name the daemon
+// instead of hedging: corvus, a stratumd for each disk, ptyfs, diorama, the
+// console's renderer, the warden once it says it stays to keep something, and
+// card-notice, which ends by design once it has said its sentence. Every other
+// joey child is reaped by-pid at its spawn site.
 //
 // Fail-SAFE direction matters: a miss must never downgrade "a server died" to
 // "routine hygiene", so a full table latches `g_joey_daemon_overflow` and the
-// reaper then reports UNKNOWN rather than assuming orphan. Bump the max when a
-// sixth daemon lands (the overflow line says so out loud).
-#define JOEY_DAEMON_MAX 8
+// reaper then reports UNKNOWN rather than assuming orphan, and the boot's log says
+// that it is full. A machine with both disks on a card has eight.
+#define JOEY_DAEMON_MAX 16
 static struct { long pid; const char *name; } g_joey_daemons[JOEY_DAEMON_MAX];
 static unsigned int g_joey_daemon_count;
 static int          g_joey_daemon_overflow;
@@ -7873,8 +7874,8 @@ static int disks_on_card(void) {
 //
 // The news is the end of a pipe that nobody writes to. The Warden and the card's server hold its writers, so with the last of
 // them no command can go to the card any more. Joey makes the pipe, hands both ends to the Warden, and lets its own writer
-// go at once: held here, the end would never come. Its reader is /bin/card-notice's when the boot is over; a loss before that ends the
-// boot, and joey says so itself.
+// go at once: held here, the end would never come. Its reader is /bin/card-notice's when the boot is over. A loss that the boot meets
+// ends it, and joey says so itself; one that it does not meet any more waits in the pipe, whose end stays.
 static long g_card_notice = -1;
 
 // `console` can be read as well, and what is typed is not for this program.
@@ -7896,7 +7897,11 @@ static void card_notice_start(long console) {
     if (null >= 0) (void)t_close(null);
     (void)t_close(g_card_notice);
     g_card_notice = -1;
-    if (pid > 0) joey_daemon_record(pid, name);
+    if (pid > 0) {
+        joey_daemon_record(pid, name);
+        // The line that lists them all is out by now.
+        if (g_joey_daemon_overflow) t_putstr("joey: the daemon registry is full with card-notice: bump JOEY_DAEMON_MAX\n");
+    }
     // The disks are there, and a machine that works is worth more than this sentence.
     else t_putstr("joey: card-notice did not start: the console will not say it when the card's disks go\n");
 }
@@ -15504,7 +15509,7 @@ static int joey_main(void) {
 
     // #80: dump the daemon registry before the banner. The reaper's ability to
     // say "DAEMON EXITED" instead of "adopted orphan" is only as complete as
-    // this table, and the failure mode of a SIXTH daemon landing without a
+    // this table, and the failure mode of another daemon landing without a
     // joey_daemon_record() call is silent (its death would read as routine
     // orphan hygiene). Printing the contents makes that gap visible in every
     // boot log rather than discoverable only at the moment it misleads -- the
@@ -15597,8 +15602,9 @@ static int joey_main(void) {
             t_putstr("joey: t_console_open FAILED -- persisting without a login console\n");
         for (;;) { int st = 0; (void)t_wait_pid(&st); }
     }
-    card_notice_start(console_fd);
     wait_for_the_renderer();
+    // It says its sentence once, so not before the console is on a screen too. The end of its pipe waits.
+    card_notice_start(console_fd);
     session_getty_loop(console_fd, consctl_fd);
     return 1;   // unreachable -- session_getty_loop never returns
 }

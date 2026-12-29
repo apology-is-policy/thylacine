@@ -200,7 +200,9 @@ row, and every carve is what it was.
   which is carved with or without somebody on it. Under Legacy it begins at
   row 0. It is 20 layout rows high at the display's scale and as wide as the
   display. `workspace_area` alone takes it off, so the pane tree, a zoomed
-  leaf and what the pointer hits all leave it room, and no control is hidden.
+  leaf and what the pointer hits all leave it room, and no control lies under
+  it. A tree that was at its smallest before is up to those 20 rows too tall
+  now, and the lowest tile loses them at its foot.
 * **Nobody's surface.** The compositor paints it itself. It has no owner, no
   bind and no event, takes no focus, and no client can place, cover for good,
   move or close it. A menu that is open may lie over it until it goes.
@@ -214,7 +216,10 @@ row, and every carve is what it was.
   sentence begins on a whole pixel of the layout, as there.
 * **Composed, whatever was there.** While the disks are gone a display never
   goes to one surface alone (Direct), nor off for want of one. A display that
-  never showed anything of ours stays as it is.
+  never showed anything of ours stays as it is. Where one surface had the
+  display, the compositor needs a screen of its own for the first time. With
+  no memory for one the display stays as it was, and it is asked for again
+  every second. The log has the strip's line when the strip is there.
 * **Painted with the frame's own marks**, at each repaint of them, so it stays
   over resize, a change of scale or theme, and the way back from the trusted
   screen. The turn itself is one relayout like any other.
@@ -244,10 +249,10 @@ This checks presentation separately from the lifetimes of the two
 real writers, which need a storage guest.
 
 `THYLACINE_TEST_CARD_LOSS_AFTER=N` in `tools/run-vm.sh` puts the word
-there for two scenarios on an Instrument session image. Both compare
-every pixel of the strip with the baked picture
-(`tools/interactive/gfx_notice.py`), and both first look at the same
-screen without a loss.
+there for three scenarios. Each compares every pixel of the strip with
+the baked picture (`tools/interactive/gfx_notice.py`), and each first
+looks at the same screen without a loss. The first two want a session
+image of the Instrument profile, the third the gate image.
 
 * `ls-gfx-card-lost`, at 100 per cent: the loss in a running session. The
   strip at row 34, over a zoomed tile too, Lictor's at row 48, the
@@ -257,12 +262,22 @@ screen without a loss.
   has half of a key. Lictor's strip at row 96, not a byte of the picture
   under it another than before, the key taken whole and the imperium
   given, then the session's strip at row 68.
+* `ls-gfx-console-card-lost`, at 100 per cent: the loss while the text
+  console has the display to itself, which is then composed for the first
+  time. The strip at row 0, and a command that changes the picture under
+  it and not the strip.
 
 That the compositor is told nothing during an episode cannot be seen in a
 guest: the console is held and its picture is covered. Lictor's host tests
 hold the news back in each phase. In every other scenario `lc_never`
 (`tools/interactive/lib.exp`) refuses both sentences.
-Both passed on the Mac on 29 December 2026 (c1c3b6564, one session image):
+
+No guest has the whole chain. The Mac's machine has no card, and the
+emulated Pi 4 has no display that Lictor drives. So the Warden handing its
+reader to a Lictor that runs, at the start and at a restart, is held by
+host tests alone until there is a picture on the board.
+
+The first two passed on the Mac on 29 December 2026 (c1c3b6564, one session image):
 no pixel of the session's strips off, one and two of the trusted screen's by
 one level of a colour. The session stood 50 s behind Lictor's start.
 

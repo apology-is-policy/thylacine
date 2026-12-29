@@ -134,6 +134,7 @@ static long t_spawn_full_argv(const struct t_sys_spawn_args *a) {
     say("%s%s\n", a->cap_mask & T_CAP_CSPRNG_READ ? ", random" : "", a->cap_mask & T_CAP_HW_CREATE ? ", hardware" : "");
     return fails && !strcmp(fails, "spawn") ? -12 : 40;
 }
+static int g_joey_daemon_overflow;
 static void joey_daemon_record(long pid, const char *who) { say("  is %s\n", who); if (pid != 40) bad = 1; }
 static void joey_put_line(const char *const *parts, size_t count) { for (size_t i = 0; i < count; i++) say("%s", parts[i]); }
 static const char *itoa_dec(long v, char *b, size_t n) { snprintf(b, n, "%ld", v); return b; }
@@ -207,7 +208,7 @@ static void run(const char *name, int image, const char *words, const char *refu
 
 /* The start of the Warden, and what joey has then; and the console's helper behind the boot. */
 static void news(const char *name, int image, const char *words, const char *refused, long pid, const char *want) {
-    memset(handle, 0, sizeof(handle)); said[0] = 0; line = words; wanted = image; fails = refused; pipes = 0; g_card_notice = -1;
+    memset(handle, 0, sizeof(handle)); said[0] = 0; line = words; wanted = image; fails = refused; pipes = 0; g_card_notice = -1; g_joey_daemon_overflow = refused && !strcmp(refused, "-full");
     long rd = -1, is = warden_start(&rd);
     if (is != pid) { bad = 1; fprintf(stderr, "FAIL %s: the Warden is %ld and not %ld\n", name, is, pid); }
     if (is > 0) {
@@ -351,6 +352,7 @@ int main(void) {
     news("no pipe for the Warden", 1, good, "in", -2, "joey: warden readiness pipe FAILED\n");
     news("no pipe for the news", 1, good, "news-in", -2, "joey: the pipe that tells of the card's end FAILED\n");
     news("a Warden that does not start", 1, good, "spawn", -12, WARDEN(" card-notice=3,4", " news news-in"));
+    news("a table with no place for the helper", 1, good, "-full", 40, ARMED HELPER "  is card-notice\njoey: the daemon registry is full with card-notice: bump JOEY_DAEMON_MAX\nholds console\n");
     news("a helper that does not start", 1, good, "-spawn", 40, ARMED HELPER UNTOLD);
     news("a helper without a console", 1, good, "-console:write", 40, ARMED UNTOLD);
     news("a helper without its third", 1, good, "-null:write", 40, ARMED UNTOLD);

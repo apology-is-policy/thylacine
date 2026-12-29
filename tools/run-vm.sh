@@ -836,7 +836,7 @@ fi
 if [[ "${THYLACINE_TEST_LATCH_RESTORE:-0}" == "1" ]]; then
     append_tokens+=("thylacine.test-latch-restore")
 fi
-# Test lever (ls-gfx-card-lost, ls-graphical-sak-card-lost): a test-mode Lictor with no card's
+# Test lever (ls-gfx-card-lost and two more): a test-mode Lictor with no card's
 # notice makes itself one and ends it THYLACINE_TEST_CARD_LOSS_AFTER seconds (1 to 300) behind
 # its start, as if both disks were gone. Gated off by default.
 if [[ "${THYLACINE_TEST_CARD_LOSS_AFTER:-0}" != "0" ]]; then
