@@ -53,6 +53,8 @@ libhalcyon = { path = "../lib/libhalcyon" }
 # sabotage. Pure no_std, zero dependencies, so the host-buildable lib stays
 # host-buildable.
 cartoon = { path = "../lib/cartoon" }
+# The strip that says that both disks are gone: a picture, so there is still no font and no text here.
+card-notice = { path = "../card-notice", default-features = false }
 libdriver = { path = "../lib/libdriver", optional = true }
 libthyla-rs = { path = "../lib/libthyla-rs", optional = true }
 lictor = { path = "../lictor", default-features = false }

@@ -10,6 +10,7 @@ mod abi;
 pub mod interaction_control;
 #[path = "../../usr/lib/libhalcyon/src/interaction_events.rs"]
 pub mod interaction_events;
+pub mod layout { pub const MAX_PANES: usize = 32; }
 const E_IO:u32=5;
 pub use abi::TPtyInteractionState;
 use interaction_control::{Op, Reply, Request};
@@ -854,6 +855,7 @@ fn ordered_producer_replays_decision_without_repeating_kernel_authority() {
     let q=Request{op:Op::Check,request:3,..p};conn.ordered_control(&mut c,0,&q.encode()).unwrap();
     let lost=heard(&mut c);assert_eq!(matches!(lost,Some(Body::FocusLost{epoch:10,..})),true,"{lost:?}");
     let decision=c.ordered_pop(3).unwrap().unwrap();
+    assert!(matches!(decision.body,Body::Decision{..}));
     let checks=K.with(|k|k.borrow().checks);conn.ordered_control(&mut c,0,&q.encode()).unwrap();
     assert_eq!(c.ordered_pop(3).unwrap().unwrap().body,decision.body);
     assert_eq!(K.with(|k|k.borrow().checks),checks);
@@ -879,7 +881,7 @@ fn ordered_overflow_retires_context_and_reopen_cannot_revive_it() {
     let (mut c,p)=active();c.ordered_install(3).unwrap();
     let first=c.ordered_pop(3).unwrap().unwrap();
     for _ in 0..1000 {focus(&mut c,None);focus(&mut c,Some(0));}
-    assert!(check(&mut c,p));poison(&mut c);
+    assert!(check(&mut c,p),"no program can fill the journal");poison(&mut c);
     assert_eq!(c.ordered_pop(3),Err(E_IO));
     assert!(!check(&mut c,p));
     c.ordered_remove(3);c.ordered_install(3).unwrap();

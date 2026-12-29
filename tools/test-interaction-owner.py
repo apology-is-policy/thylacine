@@ -103,8 +103,10 @@ cases = [
      'self.remove(run, |b| its(b) && matches!(b, Body::FocusGained { .. }));\n                true',
      '!self.entries.range(run..).any(|b| its(b) && matches!(b, Body::FocusGained { .. }))',
      'a_merged_journal_tells_a_reader_no_less'),
-    ('journal-without-room-for-gains', 'interaction_events', '(1 + STATES + 2)', '(1 + STATES + 1)',
+    ('journal-without-room-for-gains', 'interaction_events', '(1 + STATES + 1 + 3)', '(1 + STATES + 1 + 2)',
      'interaction_events::tests::no_storm_fills_the_journal'),
+    ('journal-mixes-terminals', 'interaction_events', 'let its = |b: &Body| b.route() == body.route();',
+     'let its = |_: &Body| true;', 'a_merged_journal_says_nothing_of_another_terminal'),
     ('late-host-retirement', 'interaction', 'self.route_gone(route);', '',
      'host_unbind_retires_locally_even_when_transport_refuses'),
 ]

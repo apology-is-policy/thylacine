@@ -2,13 +2,15 @@
 //! heard. A read of the broker's `news` file parks until one has, so the
 //! compositor asks only when an answer would differ (operator vote 147).
 //!
-//! Every fact is one the client may already ask for, read at the end of a pass,
+//! The original three classes can be queried at the end of a pass,
 //! where the requests of that pass were answered: the seat pair (`SeatState`),
 //! the engine's state and stall count, the display's event count and the
 //! restores that ended blank (the `Stats` every reply carries), and per
 //! queue whether a take would return something (`InputDrain`, `TakeCompletions`,
-//! `TakeVindications`). News therefore tells the client
-//! nothing a request could not, and nothing about input the seat kept back: an
+//! `TakeVindications`). CARD (vote 50) alone conveys a fact directly. It
+//! is irreversible for this boot, common to everyone, and comes only from
+//! a private pipe. Nobody's input can cause it or be read from it. Keep it
+//! pending through an episode. No class reveals withheld input: an
 //! event pressed at a trusted screen is gone from the queue before the pass ends.
 //! No queue is news during an episode, only one in a normal seat being reported:
 //! the fence takes are parked then, and a late fence retired mid-episode would
@@ -23,7 +25,19 @@ pub const SEAT: u32 = 1;
 pub const INPUT: u32 = 2;
 /// The fence lists, the engine's state, or the display's counts.
 pub const GPU: u32 = 4;
-pub const ALL: u32 = SEAT | INPUT | GPU;
+/// Both disks on the card are unavailable until restart. Positive only.
+pub const CARD: u32 = 8;
+pub const ALL: u32 = SEAT | INPUT | GPU | CARD;
+
+/// A synthetic wake requests a fresh look at queryable state. It cannot
+/// assert the one fact that cannot be queried.
+pub fn refresh(mask: u32) -> u32 { mask & (SEAT | INPUT | GPU) }
+
+/// An interrupted read may have lost the sole CARD reply after the server
+/// recorded delivery. Only a fresh connection gets a fresh Heard.
+pub fn renew_after_interrupt(mask: u32, heard_card: bool) -> bool {
+    mask & CARD != 0 && !heard_card
+}
 use crate::gpu_api::Engine;
 
 /// Input devices with a queue of their own (`backend::intake::MAX_DEVICES`).
@@ -36,6 +50,8 @@ pub const QUEUES: usize = INPUTS + 2;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Facts {
     pub seat: (u64, u32),
+    /// From Lictor's private reader alone. Never cleared in this boot.
+    pub card_lost: bool,
     /// The engine's state and its stall count, which change between requests.
     pub engine: (Engine, u32),
     /// The display's event count and the restores that ended blank: `Stats`
@@ -51,6 +67,7 @@ pub struct Facts {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Heard {
     seat: Option<(u64, u32)>,
+    card_told: bool,
     engine: Option<(Engine, u32)>,
     display: Option<(u32, u32)>,
     takes: [Option<u64>; QUEUES],
@@ -69,6 +86,9 @@ impl Heard {
     /// The classes of `interest` with news for this reader.
     pub fn pending(&self, facts: &Facts, interest: u32) -> u32 {
         let mut bits = 0;
+        if interest & CARD != 0 && facts.card_lost && facts.seat.1 == 0 && !self.card_told {
+            bits |= CARD;
+        }
         if interest & SEAT != 0 && self.seat != Some(facts.seat) {
             bits |= SEAT;
         }
@@ -85,6 +105,9 @@ impl Heard {
     /// The reader has been told `bits`. Only a queue that was reported is
     /// marked: marking any other would silence it before any take.
     pub fn told(&mut self, facts: &Facts, bits: u32) {
+        if bits & CARD != 0 && facts.card_lost && facts.seat.1 == 0 {
+            self.card_told = true;
+        }
         if bits & SEAT != 0 {
             self.seat = Some(facts.seat);
         }
@@ -126,7 +149,7 @@ mod tests {
         f.ready[1] = true;
         f.ready[VINDICATIONS] = true;
         let h = Heard::default();
-        assert_eq!(h.pending(&f, ALL), ALL);
+        assert_eq!(h.pending(&f, ALL), SEAT | GPU | INPUT);
         assert_eq!(h.pending(&f, SEAT), SEAT);
         assert_eq!(h.pending(&f, INPUT | GPU), INPUT | GPU);
         f.ready = [false; QUEUES];
@@ -262,9 +285,63 @@ mod tests {
     }
 
     #[test]
+    fn only_a_real_loss_can_wake_each_interested_reader_once() {
+        let mut f = facts();
+        let mut h = settled(&f);
+        assert_eq!(h.pending(&f, CARD), 0);
+        h.told(&f, ALL);
+        f.card_lost = true;
+        assert_eq!(h.pending(&f, SEAT | INPUT | GPU), 0);
+        assert_eq!(h.pending(&f, ALL), CARD);
+        h.told(&f, GPU);
+        assert_eq!(h.pending(&f, CARD), CARD);
+        h.told(&f, CARD);
+        assert_eq!(h.pending(&f, ALL), 0);
+        f.seat = (2, 0);
+        assert_eq!(h.pending(&f, CARD), 0);
+        assert_eq!(Heard::default().pending(&f, ALL), SEAT | GPU | CARD);
+    }
+
+    #[test]
+    fn card_delivery_waits_for_restoration() {
+        let mut f = facts();
+        f.card_lost = true;
+        let mut h = Heard::default();
+        for phase in [1, 2, 3, 4, u32::MAX] {
+            f.seat.1 = phase;
+            assert_eq!(h.pending(&f, ALL) & CARD, 0);
+            h.told(&f, ALL);
+        }
+        f.seat.1 = 0;
+        assert_eq!(h.pending(&f, ALL), SEAT | CARD);
+        h.told(&f, SEAT | CARD);
+        assert_eq!(h.pending(&f, ALL), 0);
+    }
+
+    #[test]
+    fn interruption_recovers_a_lost_reply_without_inventing_one() {
+        assert_eq!(refresh(ALL), SEAT | INPUT | GPU);
+        assert_eq!(refresh(CARD), 0);
+        assert!(!renew_after_interrupt(SEAT | GPU | INPUT, false));
+        assert!(!renew_after_interrupt(ALL, true));
+        for lost in [false, true] {
+            let f = Facts { card_lost: lost, ..facts() };
+            let mut reader = Heard::default();
+            let sent = reader.pending(&f, ALL);
+            reader.told(&f, sent); // interrupted after notify, before receipt
+            assert_eq!(reader.pending(&f, ALL), 0);
+            assert!(renew_after_interrupt(ALL, false));
+            let recovered = Heard::default().pending(&f, ALL);
+            assert_eq!(recovered & CARD != 0, lost);
+        }
+    }
+
+    #[test]
     fn interest_names_a_class_and_refuses_everything_else() {
         assert_eq!(interest(0), None);
-        assert_eq!(interest(8), None);
+        assert_eq!(interest(8), Some(CARD));
+        assert_eq!(interest(16), None);
+        assert_eq!(interest(17), None);
         assert_eq!(interest(1 << 40), None);
         assert_eq!(interest(SEAT as u64), Some(SEAT));
         assert_eq!(interest(ALL as u64), Some(ALL));

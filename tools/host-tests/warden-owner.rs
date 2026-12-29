@@ -355,7 +355,8 @@ pub(super) fn spawn(cmd: &Command) -> Result<Child, ()> {
                 (1, 0xfe340000, 4096, 0)
             );
             let tail: Vec<_> = cmd.args[1..].iter().map(|s| Some(s.as_str())).collect();
-            let (input, ro) = cardfs::boot::told(&tail).unwrap();
+            let cardfs::boot::Told { input, read_only: ro, notice } = cardfs::boot::told(&tail).unwrap();
+            assert!(!notice);
             assert_eq!((input.least, input.most, ro), rate);
             child.pid = SERVER;
             child.stdout = Some(File(vec![7]));

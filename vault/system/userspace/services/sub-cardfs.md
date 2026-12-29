@@ -16,13 +16,22 @@ code:
   - usr/lib/sdhci/src/model.rs
   - usr/lib/sdhci/src/tests.rs
   - tools/test-card.py
+  - usr/card-notice/src/main.rs
+  - usr/card-notice/src/lib.rs
+  - usr/card-notice/src/tests.rs
+  - usr/card-notice/src/strip.rs
+  - usr/card-notice/src/words.rs
+  - usr/card-notice/src/words.bin
+  - tools/bake-card-notice.py
+  - tools/host-tests/card-notice-type.rs
+  - tools/test-card-notice.py
 audit: hard
 guarded-by: [inv-i34, inv-i5]
 validated-by: [prose]
 locks: []
 hazards: []
 abis: []
-design: ["docs/BOARD-STORAGE-DESIGN.md"]
+design: ["docs/BOARD-STORAGE-DESIGN.md", "docs/BOARD-CARD-LOSS.md"]
 created: 2026-12-28
 updated: 2026-12-29
 ---
@@ -80,6 +89,10 @@ disk digest before and after the run, and again at `3476b4ca3`, with an input cl
 - **It dies with its Warden** ([[dec-2026-12-29-stop-at-once-when-nobody-vouches]]). Its stdin is a pipe whose other end the Warden alone holds, and nobody writes to it. `keep` asks before a register is touched that there is nothing to
   hear on it, so `/dev/null`, a pipe that is closed and a byte are no start; then a thread reads there (`kept`), on a stack whose pages are all there before it starts, and whatever comes ends the process, by `t_exit_group`. That thread says nothing and shares nothing. It is
   not the one that speaks, which may wait a minute for the console.
+- **People hear of its end** ([[dec-2026-12-29-what-people-see-when-the-card-is-gone]], `docs/BOARD-CARD-LOSS.md`). With the word `notice=3` its descriptor 3 is the end of a pipe that somebody
+  reads. `heard` asks for that before a register is touched, and nothing here uses it again, not even to close it: it goes with the last thread, when no command can go to the card any more. The Warden has the only other
+  writer, and closes it right behind its readiness line. The word does not go together with `read-only`. `/bin/card-notice` is what joey starts at the pipe's other end for the text console ([[sub-stratum-boot]]): it waits for a hang-up without anything to
+  read, asks once more by a read that has to give 0, writes the voted sentence in one call and ends. A byte, an error or a descriptor that is no pipe is a line in the log and never the sentence. The sentence is `card_notice::WORDS`.
 - **It ends when the card is gone** (`End::Gone`): the answer to whoever asked, why, the last line, and an exit with an error.
 
 ## Mechanism
@@ -191,12 +204,13 @@ withdrawal. Such an exit voids the RAM comparison.
 | a command fails on its way three times | EIO | the card's sentence, 32 of them at most |
 | the card says an error to a write | EIO, and EIO for each Tfsync from then on | the same |
 | the card takes no writes | EROFS for who opens the pool to write | that it does not, at the start |
-| the card is slow | nothing up to 30 s for one request, then EIO | how long one took: 2 s, and each time that it doubles |
+| the card is slow | nothing up to 30 s for one request, then EIO | how long one took, and which: read or write, how much, where on which disk; at 2 s, and each time that it doubles |
 | a transfer is good only when it is done again | nothing | how many so far and the last cause: at the first, and each time that they double |
 | the client goes in order | nothing | how many were repeated, or that none was |
 | the card is gone | EIO, and then a connection that has ended | that it is, and the last line |
 | the Warden ends | a connection that has ended | nothing: nobody may wait for the console then |
 | nobody holds the other end of its stdin | nobody at `/srv/card` | a sentence, and no `READY` |
+| `notice=3`, and descriptor 3 is no pipe that somebody reads | nobody at `/srv/card` | a sentence, and no `READY` |
 | the pool's file is closed | nothing | the last line's words, behind `the pool's file is closed: ` |
 | the client breaks the protocol | the connection ends, both disks with it | why, and that a restart is what helps |
 
@@ -235,7 +249,14 @@ beside a virtio disk is to be measured on QEMU (design, section 8).
 
 `tools/test-card.py` runs both crates' tests on the host: a controller and a card that
 are made up (`model.rs`), with each fault of the design's section 6 at each step.
-`--mutants` plants 331 faults in the driver and the server. That every page is there before `READY` has no test on the host, and neither has the thread that waits for the Warden: a guest has to show both. The second was seen on the emulated Pi 4 with the packer's archives of b331ab159 ([[sub-board-owner]]), with a server that has no such thread as the control. A guest is also what told that a build did not start at all, for a call that the kernel refuses (101e9af86).
+`--mutants` plants 338 faults in the driver and the server. That every page is there before `READY` has no test on the host, and neither has the thread that waits for the Warden: a guest has to show both. The second was seen on the emulated Pi 4 with the packer's archives of b331ab159 ([[sub-board-owner]]), with a server that has no such thread as the control. A guest is also what told that a build did not start at all, for a call that the kernel refuses (101e9af86).
+
+`tools/test-card-notice.py`: nine tests and 28 planted faults, over a pipe that is made up and a strip in memory. It also holds `tools/interactive/gfx_notice.py`, with which two scenarios read a guest's screen, against the painter. In a guest (QEMU's Raspberry Pi 4, 2026-12-29, 82820d8ef): with descriptor 3 held through two starts, a long read and `fshalt` the sentence never came, with this program killed it came 0.2 s later, once, and with the card pulled out 1.7 s later, once: that is this program's own way out, behind the last request that failed for good. The Warden of those runs kept a writer; with the one that lets go behind its readiness line the kill gave the same (b26863f80).
+
+**The strip for a screen** (`usr/card-notice/src/strip.rs`). Whoever paints it needs no font: the sentence is one alpha picture for each of a display's five scales, 77 KB, baked by
+`tools/bake-card-notice.py` out of the face, size, box and whole advances of the trusted screen's label ([[sub-lictor]]). `strip::paint` gives every pixel of a strip once, the sentence in the middle, of one
+that is too long the start. It begins on a whole pixel of the layout, as the trusted screen's does. The test tool draws the same sentence with Lictor's own `typography.rs` and compares: at 100 and 200 per cent no pixel is further off than one level of a colour, which happens in
+one and two pixels, where letters touch and Lictor rounds twice. The baker needs fonttools and is run by hand; `--check` says whether what is there is what it bakes, and the words it was baked for are a test.
 
 ## Provenance
 (generated -- incoming `touched` backlinks, newest first; never hand-written)

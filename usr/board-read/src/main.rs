@@ -57,7 +57,8 @@ impl World for Machine {
     }
     fn start(&mut self) -> bool {
         let mut warden = Command::new("/bin/warden");
-        warden.stdin(Stdio::Null).stdout(Stdio::Piped).stderr(Stdio::Null);
+        // There is nobody to tell of the card's end here: this program looks at the Warden behind each read.
+        warden.arg("card-notice=none").stdin(Stdio::Null).stdout(Stdio::Piped).stderr(Stdio::Null);
         warden.caps(T_CAP_HW_CREATE | T_CAP_POWER | T_CAP_TCB_DIAL).perm(T_SPAWN_PERM_MAY_POST_SERVICE);
         self.warden = warden.spawn().ok();
         self.output = self.warden.as_mut().and_then(|w| w.stdout.take());

@@ -1440,6 +1440,131 @@ mod tests {
         i.observe(Body::Reset).unwrap();
         assert_eq!(i.publish(terminal(), peer(), 0), Err(Failure::Denied));
     }
+    /// The same of two terminals with a program in each: what is told of one says nothing of
+    /// the other.
+    #[test]
+    fn a_merged_journal_says_nothing_of_another_terminal() {
+        use crate::{hostbindings::{Bindings, Desired, Host}, paneroute::Routes};
+        use libhalcyon::interaction_events::{Body, Journal};
+        // The reader is two: this owner, and the terminals' hosts beside it.
+        let at = [terminal(), Terminal { route: RouteKey { leaf: 3, incarnation: 3 }, binding: 9, ..terminal() }];
+        let by = [peer(), Peer { connection: 27, stripes: 19, ..peer() }];
+        let mut routes = Routes::empty();
+        let mut desired = Desired::empty();
+        let route = [0, 1].map(|n| {
+            assert!(routes.insert(123 + n as u128, at[n].route.leaf));
+            let route = *routes.get(&(123 + n as u128)).unwrap();
+            assert!(desired.announce(&routes, Host { route, pid: 11 + n as u32, binding: at[n].binding }));
+            route
+        });
+        let hosts = || {
+            let mut b = Bindings::new();
+            for _ in 0..2 {
+                let action = b.plan(&desired, Some(2)).unwrap();
+                let n = usize::from(action.host.binding == at[1].binding);
+                let key = RouteKey { leaf: at[n].route.leaf, incarnation: route[n].incarnation };
+                let q = owner().control(Op::Bind, key, 11 + n as u32, at[n].binding, 0).unwrap();
+                assert!(b.started(action, q, 2));
+                b.terminal_state(at[n].route.leaf, at[n].binding, 5);
+                assert!(b.complete(q, Ok(())));
+            }
+            b
+        };
+        let mut seed = 1u64;
+        let mut some = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let to = |n: usize| Target { connection: by[n].connection, ..target() };
+        for round in 0..5000 {
+            let (waits, whose) = (some(3), some(2) as usize);
+            let start = || {
+                let mut i = owner();
+                let s = [0, 1].map(|n| {
+                    let q = i.publish(at[n], by[n], 0).unwrap();
+                    match i.complete(q, Some(by[n]), Ok(receipt(q, 10)), 0).unwrap() {
+                        Completion::Published { result: Ok(s), .. } => s,
+                        other => panic!("{other:?}"),
+                    }
+                });
+                copy(&mut i, s[0], b"text");
+                let staged = [0, 1].map(|n| {
+                    if waits == 0 && n == whose {
+                        return 0;
+                    }
+                    let q = i.begin(by[n], s[n], to(n), 4, 0).unwrap();
+                    let begun = i.complete(q, Some(by[n]), Ok(receipt(q, 10)), 0);
+                    let Some(Completion::Clipboard(Completed { result: Ok(Outcome::Begun(id)), .. })) = begun else {
+                        panic!("{begun:?}")
+                    };
+                    assert_eq!(i.write(by[n], s[n], id, 0, b"half", 0), Ok(4));
+                    id
+                });
+                let n = whose;
+                let q = match waits {
+                    0 => Some(i.get(by[n], s[n], to(n), 0).unwrap()),
+                    1 => Some(i.commit(by[n], s[n], to(n), staged[n], i.generation(), 0).unwrap()),
+                    _ => None,
+                };
+                (i, q, s, staged)
+            };
+            let hear = |i: &mut Interaction, b: &mut Bindings, q: Option<Request>, body: Body| match body {
+                Body::Decision { result, .. } => i.complete(q.unwrap(), Some(by[whose]), Ok(result.unwrap()), 0),
+                body => {
+                    match body {
+                        Body::Retired { leaf, binding } => b.retired(leaf, binding),
+                        Body::Terminal { leaf, binding, foreground, .. } => b.terminal_state(leaf, binding, foreground),
+                        _ => {}
+                    }
+                    i.observe(body).unwrap().map(Completion::Clipboard)
+                }
+            };
+            let (mut told_hosts, mut merged_hosts) = (hosts(), hosts());
+            let (mut told, q, s, staged) = start();
+            let mut merged = start().0;
+            let mut journal = Journal::new(1).unwrap();
+            journal.pop().unwrap();
+            let (mut of_told, mut of_merged) = (alloc::vec::Vec::new(), alloc::vec::Vec::new());
+            let (mut epoch, mut job) = (10, [5; 2]);
+            let (count, decided) = (some(20), some(20));
+            for k in 0..=count {
+                if let Some(q) = q.filter(|_| k == decided.min(count)) {
+                    let body = Body::decision(q, Ok(receipt(q, epoch)));
+                    of_told.extend(hear(&mut told, &mut told_hosts, Some(q), body));
+                    journal.push(body).unwrap();
+                }
+                epoch += 1;
+                let n = some(2) as usize;
+                let (leaf, binding) = (at[n].route.leaf, at[n].binding);
+                job[n] += some(3) / 2;
+                let body = match some(16) {
+                    0..=6 => Body::FocusLost { leaf, binding, epoch },
+                    7..=13 => Body::Terminal { leaf, binding, foreground: job[n], subject: some(2) * by[n].stripes },
+                    14 => Body::Retired { leaf, binding },
+                    _ => Body::Reset,
+                };
+                of_told.extend(hear(&mut told, &mut told_hosts, q, body));
+                journal.push(body).unwrap();
+                if some(3) == 0 {
+                    let r = journal.pop().unwrap().unwrap();
+                    of_merged.extend(hear(&mut merged, &mut merged_hosts, q, r.body));
+                }
+            }
+            while let Some(r) = journal.pop().unwrap() {
+                of_merged.extend(hear(&mut merged, &mut merged_hosts, q, r.body));
+            }
+            let rest = |i: &mut Interaction| {
+                let each = [0, 1].map(|n| (i.registered(by[n], s[n]), i.write(by[n], s[n], staged[n], 0, b"half", 0)));
+                (each, i.busy())
+            };
+            assert_eq!(alloc::format!("{of_merged:?}"), alloc::format!("{of_told:?}"), "round {round}");
+            assert_eq!(rest(&mut merged), rest(&mut told), "round {round}");
+            let seen = |b: &Bindings| [0, 1].map(|n| b.observed(&desired, route[n]));
+            assert_eq!(seen(&merged_hosts), seen(&told_hosts), "round {round}");
+        }
+    }
     #[test]
     fn explicit_unbind_cancels_the_real_broker_and_retains_slot() {
         let mut i = owner();
