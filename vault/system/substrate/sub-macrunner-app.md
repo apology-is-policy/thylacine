@@ -145,7 +145,10 @@ between. It starts its own QEMU, hidden in the app's bundle
   2026-12-29 does not: there the presses are counted, one for each turn of the
   Mac's lock. The lamp is part of a saved machine by our
   QEMU's patch 0031. Without it a guest that was saved with its lock on would
-  have it turned the wrong way round.
+  have it turned the wrong way round. The monitor's reader counts the machine's
+  resets (QEMU's `RESET` event), and a press from before the last one counts for
+  nothing: a guest that hung while somebody typed, and was started anew, has its
+  lock off, and with the last press's 32 seconds its first letters were small.
 - **The pointer** is absolute: the scanout pixel under the Mac's pointer. It
   goes to the guest through the monitor (`input-send-event`) and not through
   the display connection, as the value a tablet's axis has for that pixel on a
