@@ -10142,22 +10142,23 @@ index 3c650b3..c147b25 100644
  
  void WebProcessPool::platformInvalidateContext()
 diff --git a/Source/WebKit/WebProcess/Cache/WebCacheStorageConnection.cpp b/Source/WebKit/WebProcess/Cache/WebCacheStorageConnection.cpp
-index 66e20a0..67efac4 100644
+index 66e20a0..c80124b 100644
 --- a/Source/WebKit/WebProcess/Cache/WebCacheStorageConnection.cpp
 +++ b/Source/WebKit/WebProcess/Cache/WebCacheStorageConnection.cpp
-@@ -32,6 +32,11 @@
+@@ -32,6 +32,12 @@
  #include "NetworkStorageManagerMessages.h"
  #include "WebCacheStorageProvider.h"
  #include "WebProcess.h"
 +#if PLATFORM(THYLACINE)
 +#include "SizeInMemory.h"
++#include <WebCore/CacheQueryOptions.h>
 +#include <wtf/CheckedArithmetic.h>
 +#include <wtf/RunLoop.h>
 +#endif
  #include <wtf/MainThread.h>
  #include <wtf/NativePromise.h>
  
-@@ -88,14 +93,107 @@ auto WebCacheStorageConnection::retrieveRecords(WebCore::DOMCacheIdentifier cach
+@@ -88,14 +94,107 @@ auto WebCacheStorageConnection::retrieveRecords(WebCore::DOMCacheIdentifier cach
      return connection()->sendWithPromisedReply<PromiseConverter>(Messages::NetworkStorageManager::CacheStorageRetrieveRecords { cacheIdentifier, options });
  }
  
@@ -10265,7 +10266,7 @@ index 66e20a0..67efac4 100644
  }
  
  void WebCacheStorageConnection::reference(WebCore::DOMCacheIdentifier cacheIdentifier)
-@@ -143,11 +241,28 @@ void WebCacheStorageConnection::updateQuotaBasedOnSpaceUsage(const WebCore::Clie
+@@ -143,11 +242,28 @@ void WebCacheStorageConnection::updateQuotaBasedOnSpaceUsage(const WebCore::Clie
  
  void WebCacheStorageConnection::networkProcessConnectionClosed()
  {
