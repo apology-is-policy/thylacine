@@ -132,6 +132,8 @@ uint32_t uart_test_kept_aside(void);     // bytes that uart_keep only counted, f
 #define UART_TEST_TX_SUNK 64u
 void uart_test_tx_sink(uint32_t a_wait, void (*behind)(void));
 uint32_t uart_test_tx_sunk(uint8_t *out, uint32_t n);
+// Under a stall: the wire takes the next `n` bytes as they are offered, and no interrupt asks for more.
+void uart_test_tx_takes(uint32_t n);
 #endif // KERNEL_TESTS
 
 // #75. Bounded wait for the TX FIFO and the shift register to drain to the wire. The extinction /

@@ -1,0 +1,5 @@
+kernel/cons.c:cons_diag_line_push:cons_tx_kick:1
+kernel/cons.c:cons_emit_bulk:cons_tx_kick:1
+kernel/cons.c:cons_held_write:cons_tx_kick:1
+kernel/cons.c:cons_input_read:poll_waiter_list_wake:1
+kernel/cons.c:cons_serial_push_wait:cons_tx_kick:1
