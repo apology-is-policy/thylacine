@@ -34,7 +34,17 @@ const stores = {
         },
     },
     blob: {
-        read: async () => { const db = await opened(); const found = await asked(db.transaction("words").objectStore("words").get(2)); db.close(); return found && whole(await found.text()); },
+        // Each reading asks the file for its time twice, and it has to be the same. Read once, a page would often not notice that it is not.
+        read: async () => {
+            const db = await opened();
+            let found, said;
+            for (let i = 0; i < 20; ++i) {
+                found = await asked(db.transaction("words").objectStore("words").get(2));
+                if (!found || (said = whole(await found.text())) != word) break;
+            }
+            db.close();
+            return found && said == word ? whole(await found.text()) : said;
+        },
         write: async () => {
             const db = await opened(), t = db.transaction("words", "readwrite");
             t.objectStore("words").put(new Blob([much]), 2);

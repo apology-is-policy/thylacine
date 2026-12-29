@@ -44,7 +44,7 @@ hazards: []
 abis: []
 design: [docs/BROWSER-DESIGN.md, docs/BROWSER-IPC-DESIGN.md]
 created: 2026-09-21
-updated: 2026-12-26
+updated: 2026-12-30
 ---
 ## Purpose
 
@@ -126,6 +126,9 @@ series; `tools/forage.sh webkit` gathers the source and the ICU tarball, and
   does not know take the wall clock, which stands still for every timer after
   somebody set it back, and one processor. A process that sees no `/ctl/sched`
   counts one still; `WTF_numberOfProcessorCores` in its environment says otherwise.
+- A file's modification time (`FileSystem::fileModificationTime`) is the whole second that holds
+  it, converted by `file_clock::to_sys` and rounded down. No clock is read for it, so two readings of
+  one file agree: a stored Blob is refused when they do not.
 - `Thread::suspend` is fatal on Thylacine rather than silently wrong, and
   since gcpark no collector path reaches it: the conservative scan reads the
   stack image a thread parks when it releases heap access (see Mechanism).

@@ -1,6 +1,6 @@
-From 093461a35bc786ca774a000ff6ba878b6ec7b936 Mon Sep 17 00:00:00 2001
+From 95e8fde90fb79518f01efb14c02ed288afb66bba Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
-Date: Sun, 27 Dec 2026 23:33:33 +0100
+Date: Wed, 30 Dec 2026 00:13:40 +0100
 Subject: [PATCH 09/12] thylacine: B-5 the port's options and its platform
  files
 
@@ -31,6 +31,9 @@ A file's dates (fileTimes) had an answer on systems that WTF knows and none on
 others, and a function without a return runs into the next one: the disk cache
 asks it at every hit. Such a function is an error of the build now.
 
+A file's modification time is the whole second that holds it, reckoned without
+a clock, so two readings of one file agree.
+
 mapToFile writes the file, looks at every result and maps it privately. A shared
 map that is written through, which it was filled by, is refused here.
 
@@ -39,13 +42,13 @@ Claude-Session: https://claude.ai/code/session_01HME8mR2s63TQywrLkT6Hro
 ---
  .../Preferences/UnifiedWebPreferences.yaml    |   8 +-
  Source/WTF/wtf/CurrentTime.cpp                |  10 +-
- Source/WTF/wtf/FileSystem.cpp                 |  40 +++++-
+ Source/WTF/wtf/FileSystem.cpp                 |  45 +++++-
  Source/WTF/wtf/NumberOfCores.cpp              |   4 +-
  Source/WTF/wtf/PlatformThylacine.cmake        |  52 +++++++
  Source/WTF/wtf/PlatformUse.h                  |   2 +-
  Source/cmake/OptionsThylacine.cmake           | 128 ++++++++++++++++++
  Source/cmake/WebKitCommon.cmake               |   1 +
- 8 files changed, 231 insertions(+), 14 deletions(-)
+ 8 files changed, 236 insertions(+), 14 deletions(-)
  create mode 100644 Source/WTF/wtf/PlatformThylacine.cmake
  create mode 100644 Source/cmake/OptionsThylacine.cmake
 
@@ -115,10 +118,24 @@ index f4b97e5614..c1acbade00 100644
      static double lastTime = 0;
      double currentTimeNow = currentTime();
 diff --git a/Source/WTF/wtf/FileSystem.cpp b/Source/WTF/wtf/FileSystem.cpp
-index 7771695d64..498610135d 100644
+index 7771695d64..2137cc334e 100644
 --- a/Source/WTF/wtf/FileSystem.cpp
 +++ b/Source/WTF/wtf/FileSystem.cpp
-@@ -386,6 +386,35 @@ void finalizeMappedFileData(MappedFileData& mappedFileData, size_t bytesSize)
+@@ -153,8 +153,13 @@ typename std::time_t toTimeT(FileTimeType fileTime)
+ 
+ static WallTime toWallTime(std::filesystem::file_time_type fileTime)
+ {
++#if PLATFORM(THYLACINE)
++    // Keep stat's whole second, including before the epoch, without sampling either clock.
++    return WallTime::fromRawSeconds(std::chrono::floor<std::chrono::seconds>(std::chrono::file_clock::to_sys(fileTime)).time_since_epoch().count());
++#else
+     // FIXME: Use std::chrono::file_clock::to_sys() once we can use C++20.
+     return WallTime::fromRawSeconds(toTimeT(fileTime));
++#endif
+ }
+ 
+ #endif // HAVE(STD_FILESYSTEM) || HAVE(STD_EXPERIMENTAL_FILESYSTEM)
+@@ -386,6 +391,35 @@ void finalizeMappedFileData(MappedFileData& mappedFileData, size_t bytesSize)
  #endif
  }
  
@@ -154,7 +171,7 @@ index 7771695d64..498610135d 100644
  MappedFileData mapToFile(const String& path, size_t bytesSize, NOESCAPE const Function<void(const Function<bool(std::span<const uint8_t>)>&)>& apply, FileHandle* outputHandle)
  {
      auto mappedFile = createMappedFileData(path, bytesSize, outputHandle);
-@@ -403,6 +432,7 @@ MappedFileData mapToFile(const String& path, size_t bytesSize, NOESCAPE const Fu
+@@ -403,6 +437,7 @@ MappedFileData mapToFile(const String& path, size_t bytesSize, NOESCAPE const Fu
  
      return mappedFile;
  }
@@ -162,7 +179,7 @@ index 7771695d64..498610135d 100644
  
  static Salt makeSalt()
  {
-@@ -837,17 +867,15 @@ String pathByAppendingComponents(StringView path, std::span<const StringView> co
+@@ -837,17 +872,15 @@ String pathByAppendingComponents(StringView path, std::span<const StringView> co
  String createTemporaryDirectory()
  {
      std::error_code ec;

@@ -14,6 +14,7 @@
 //   later=MS     nothing, for so long; also while a page is on its way
 //   choose=PATH  the file that is given when the page asks for one, from now on
 //   worker=ADDRESS  the network's process says that a service worker sends the page there      workers=  whether one runs in a local page's process
+//   threads      mark the network process thread count, then check its growth on the next call
 // With ! behind it (open!=ADDRESS) the next step does not wait until the page is at rest: loaded, and its title does not end with "...".
 // One line per step: "WALK number: title | address | place, - without one | which item of how many"; what happened meanwhile stands behind it, and
 // what other titles there were. A browser that holds much more than it did before the step says so.
@@ -90,6 +91,8 @@ struct Walk {
     bool asksMarked { false };
     bool asksWorkers { false };
     bool asksHosts { false };
+    long networkPID { 0 };
+    long initialThreads { 0 };
     // Since the step began.
     std::string happened;
     std::vector<std::string> said;
@@ -118,6 +121,34 @@ WebKit::WebPageProxy& page()
 void happened(const std::string& what)
 {
     walk.happened += " (" + what + ")";
+}
+
+void checkNetworkThreads()
+{
+    long pid = page().websiteDataStore().networkProcess().processID();
+    auto path = "/proc/" + std::to_string(pid) + "/status";
+    long count = 0;
+    if (auto* file = fopen(path.c_str(), "r")) {
+        char line[256];
+        while (fgets(line, sizeof(line), file)) {
+            if (sscanf(line, "Threads: %ld", &count) == 1)
+                break;
+        }
+        fclose(file);
+    }
+    printf("NETWORK %ld threads %ld\n", pid, count);
+    if (pid <= 0 || count <= 0)
+        return happened("no network thread count");
+    if (!walk.initialThreads) {
+        walk.networkPID = pid;
+        walk.initialThreads = count;
+        return happened("network threads marked");
+    }
+    if (walk.networkPID != pid)
+        return happened("another network process");
+    if (count > walk.initialThreads + 8)
+        return happened("network threads increased by " + std::to_string(count - walk.initialThreads));
+    happened("network threads bounded");
 }
 
 // What this process holds, in MB, and no file stands behind.
@@ -278,6 +309,8 @@ void takeStep()
         });
     } else if (word == "choose")
         walk.chosen = what;
+    else if (word == "threads")
+        checkNetworkThreads();
     else if (word == "hosts")
         walk.asksHosts = true;
     else if (word == "tab") {

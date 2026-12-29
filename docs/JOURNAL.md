@@ -76,6 +76,32 @@ The Mac runner arc, station 11 (audit and gates), on main 7eec6ca07. Opus 5.6.
 
 **What is not covered.** Under a scroll region over a status line the rows below it are left out for a frame, and while a new size is on its way to the program a line can stand twice. The older console renderer slides in Normal mode as before, and a pane of the lowest height shows no line of text over its margin (OPEN-BUGS, both).
 
+## 2026-12-29 -- corona: one tile could end the session
+
+Branch corona/journal-room, on main 7eec6ca07. Opus 5.6.
+
+**What happened.** aux saw the graphical session end without a word while a tile ran `while (1) { cat open }`, and measured it: one tile, two seconds, `journal holds 64`, `overflows at 64`, `the lane ends`, `login: session ended (code 1)` (S29-768). The compositor tells Halcyon of every change of a tile's foreground job, 64 such records fit, and Halcyon reads one a round trip. A full queue is poisoned on purpose, for a lost record could hide that somebody has lost the focus, and Halcyon's owner thread then ends the process on purpose, for only its end answers for what it owes the seat. Both are right. That a program could fill the queue was not.
+
+**What I had got wrong.** I found this on December 28 by reading, measured it on the Pi with the clipboard switched on, cured it on the clipboard's branch, and wrote "not live on main: without the switch no terminal is bound". That was an inference from the switch's name. The binding is in every build; only the clipboard's half is behind the switch, and my own logs of ordinary sessions said `service-owner terminal bindings=2`. The operator had been told the same. It stood a day longer on main for it.
+
+**The cure.** Records that nobody has read yet are merged where a reader ends the same, never across a decision, and the queue's room is what that can leave at most. A test has two readers hear 5,000 random runs, merged and one by one; they end the same. It is the clipboard branch's code without that branch's programs with a tile of their own.
+
+**In a guest, on the Pi (KVM), an ordinary session image without the clipboard's switch.** A tile runs fifty short commands and a mark, again and again, for 90 seconds, while the focus moves.
+
+| Programs | Tiles | Outcome |
+|---|---|---|
+| this branch | 4 | the session goes on: 274,500 commands, 244,160 records merged |
+| this branch | 1 | the session goes on: 145,800 commands, 9,344 records merged |
+| main 7eec6ca07 | 1 | `login: session ended (code 1)` after 18.7 s and 30,950 commands |
+
+**Two wrong turns in the tests.** My first version of the test that a storm never fills the queue ended terminals so often that an end always cleared what piled up, and a planted fault (states without a bound) went through it. Ends are rare in it now. And two tests of the admission checker stated the old contract, that 65 unread losses poison the queue; they were red, rightly, and say the new one now: a thousand do not, and the first is told.
+
+**Read and run by somebody else.** aux read the merge rule against both ends and found no case where a reader ends wrong, and ran the commit on the Mac (HVF, `while (1) { cat x }`): one tile and three tiles outlive 90 seconds with 8,192 and 211,904 records merged; the old programs end after 14.2 seconds with one tile, and at once with three. Two small things came of it: the number of terminals was a literal 33 and is the number of panes and one now, and a sentence about what a loss cancels left out a copy that the reader begins between two losses. aux also said that my equivalence test had one terminal only. It has two, with a program in each.
+
+**Checkers, on the Pi:** test-ordered-interaction, test-interaction-owner and test-interaction-admission are green, each with its planted faults red. Not run: the kernel suite and the boot gates, for nothing under kernel/ is touched.
+
+**Not done.** The queue is still poisoned if it ever fills, and the session then still ends; no program can bring that about any more. This landing is not the clipboard: that stays off, on its own branch.
+
 ## 2026-12-29 -- Leda and Astra: a card's slot that nobody vouches for any more
 
 A card that people's files are written to hangs on two words from the board's firmware: the clock and the voltage of its slot. A small program keeps asking and vouches. This run made the end of that: what happens when the word is gone, for whatever reason, silence included.
