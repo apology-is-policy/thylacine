@@ -115,11 +115,11 @@ Generated — do not edit between the markers (`quaestor render`).
 ## Recent changes
 
 - 2026-12-29 [[chg-2026-12-29-a-theme-picked-while-a-program-prints]] — A theme picked while a program prints is whole
+- 2026-12-29 [[chg-2026-12-29-caps-lock-and-the-number-pad]] — Caps Lock, the number pad and the ISO key
+- 2026-12-29 [[chg-2026-12-29-the-guests-caps-lock-is-the-macs]] — The guest's Caps Lock is the Mac's
 - 2026-12-29 [[chg-2026-12-29-the-hour-test-says-whose-time-it-was]] — The hour test says whose time it was
+- 2026-12-29 [[chg-2026-12-29-the-wheel-in-a-low-tile]] — In Normal mode the wheel passes over nothing in a low tile
 - 2026-12-29 [[chg-2026-12-29-what-a-review-found-in-the-one-flow]] — What a review found in the one flow and the themes
 - 2026-12-28 [[chg-2026-12-28-a-held-key-is-a-repeat]] — A press of a key that is down goes on as a repeat, so a held chord acts once
 - 2026-12-28 [[chg-2026-12-28-a-last-line-without-a-line-break-is-seen]] — A command's last line without a line break is seen
-- 2026-12-28 [[chg-2026-12-28-a-narrower-screen-keeps-the-cursor-s-line]] — A narrower screen keeps the end of the cursor's line
-- 2026-12-28 [[chg-2026-12-28-a-raspberry-pi-under-the-kernel]] — What a Raspberry Pi 4 needs and QEMU's virt has not: random numbers, CPUs, a second kind of console, an end
-- 2026-12-28 [[chg-2026-12-28-a-removed-programs-file-is-let-go]] — The image cache lets go of a file that lost its name
 <!-- generated:end -->
