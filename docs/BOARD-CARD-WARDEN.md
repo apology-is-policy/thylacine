@@ -479,6 +479,46 @@ sleep with a stalled clock also fails, even after publication. Adjacent
 data events may share a tick. This does not rescue a blocked syscall.
 The reader needs its own timeout and must discard data on any failure.
 
+### Package the two read profiles
+
+Use a trusted checkout and a private directory on a local filesystem.
+Under a build lease, run these commands from the root with new filenames.
+The regular sparse file is disposable. Nothing here flashes a device.
+
+```sh
+python3 -B tools/test-board-query-ramfs.py
+python3 -B tools/test-board-read-ramfs.py
+python3 -B tools/board-read-card.py card.img written --mib 256
+python3 -B tools/board-read-ramfs.py --qemu written read-qemu.cpio
+python3 -B tools/board-read-ramfs.py --qemu --check written read-qemu.cpio
+```
+
+Keep `written` with that card. Only the line containing its salt and
+sector counts enters the archive as `/board-read.card` with mode 0444.
+Link the dedicated `board-read` as `/bin/joey`, the chosen example as
+`/bin/warden` and include `/bin/power-key` and `/bin/cardfs`. The
+emulator has no `/bin/board-owner`. Use the explicit emulated slot
+and monitor check above with this disposable image. The read marker
+replaces the login fixture marker and both disk words. A good run
+requires the reader's final positive verdict after closing the entire
+session. No verdict is inconclusive.
+
+For offline packaging review only, `--cm4` instead of `--qemu` selects
+the physical entry and adds `/bin/board-owner`. Always give it a
+different output path. Never put the emulator binary on the unit.
+The packer checks each role and rejects QEMU warnings anywhere in a
+physical executable. `--check` compares the complete archive to a
+fresh build, including the comparison line. It does not inspect the
+disk. Neither profile modifies a boot partition or qualifies the
+electrical conditions for a physical run.
+
+Review of Leda's `acfdba4d2` found a clock rollback hidden by taking
+the maximum, a deadline gap on the last read and child exit, and
+missing time accounting for attach and size probes. `82cf48e03`
+keeps one clock history and checks the return from each operation.
+The deadlines are 60 seconds to start, 600 for the session, 60 to end.
+A call that never returns can still leave the machine without a verdict.
+
 ### Losing the monotonic clock
 
 The board owner's mailbox and request loop use one checked clock. The
@@ -505,6 +545,28 @@ whole-process exit. No grant, wire format or supervisor policy changes.
 
 ## Verification and remaining work
 
+* On 29 December Leda reported the first firmware-only guest at
+  `3e7e6812f` (Yap 1302). The Mac used Rust and Cargo 1.97.1 and a
+  kernel patched for the emulator. The query image was 512420 bytes,
+  SHA-256 `182ea9feee1a47828a8a47a448bde95c79e772b31317b82d4bd024246b6a84f0`.
+  It rebuilt identically. The emulated firmware answered 60 times in
+  59 seconds but supplied no measurement or selector values. The owner
+  declined to vouch for a card. The kernel retained one DMA page, the
+  Warden exited zero and PID 1 reported no disk, login or retry. This
+  is one guest diagnostic before the driver clock change. It says
+  nothing about real firmware or the card data path.
+* Self-review checked mandatory mode selection, ELF roles, exact
+  members, new-file publication and the line from the matching card.
+  Eight query and seven reader packaging tests passed. On ARM64 Linux
+  the paired clock changes and reader at `82cf48e03` passed 36 Warden
+  and 17 reader tests. A 256 MiB sparse fixture with salt
+  `0123456789abcdef` gave sector counts 196605 and 194560. A fresh
+  build reproduced the QEMU archive, 789380 bytes, SHA-256
+  `bd8bf295ad24c8a174b67b8eae2669e9dff82f8e6d2ddfece578f1f9a7fafc7b`.
+  The guarded query rebuilt identically at 520876 bytes, SHA-256
+  `556e97c9a1577995137cd9432a16d01a4d7f74b40e5a79824709e6303104b5cd`.
+  Compiler versions and source revisions matter when comparing images.
+  These Linux builds used Rust and Cargo 1.98.1.
 * On 29 December ARM64 Linux passed 111 libdriver tests with defaults
   disabled, including five tests of time progress, and ten owner
   tests. Eight temporary clock mutations compiled and failed the

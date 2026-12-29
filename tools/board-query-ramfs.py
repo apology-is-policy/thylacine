@@ -8,21 +8,16 @@ See docs/BOARD-CARD-WARDEN.md. This never builds the ordinary RAM image.
 import argparse
 import hashlib
 import io
-import json
 import os
 from pathlib import Path
-import stat
-import struct
 import subprocess
 import sys
 import tempfile
 
-TOOLS = Path(__file__).resolve().parent
-ROOT = TOOLS.parent
-sys.path.insert(0, str(TOOLS))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mkcpio  # noqa: E402
+from board_ramfs import ROOT, build as build_programs, check, executable, publish_new  # noqa: E402
 
-TARGET = "aarch64-unknown-none"
 # The names on the right are Cargo artifacts in this invocation's fresh
 # target directory. In particular, never glob a directory, stage an
 # existing bin/ tree, or fall back to the installed warden.
@@ -34,30 +29,16 @@ PROGRAMS = (
 
 
 def link(target):
-    """Use the workspace linker script and build.sh's path remapping."""
-    subprocess.run([sys.executable, "-B", TOOLS / "patch-crates.py"], check=True, cwd=ROOT)
-    maps = [f"--remap-path-prefix={src}={dest}"
-            for base, dest in ((Path.home(), "/build"), (ROOT, "/thylacine"))
-            for src in (base, base.resolve())]
-    command = ["cargo", "build", "--locked", "--offline", "--release", "--jobs", "1",
-               "--target", TARGET, "--target-dir", target,
-               "--config", f"target.{TARGET}.rustflags={json.dumps(maps)}"]
     # A --bin selection on the workspace would also find the ordinary
     # warden. Give the example its own invocation.
-    for selection in (["-p", "board-first", "-p", "board-owner", "--bins"],
-                      ["-p", "warden", "--example", "cm4-query"]):
-        subprocess.run(command + selection, cwd=ROOT / "usr", check=True)
-    return target / TARGET / "release"
+    return build_programs(target, (
+        ["-p", "board-first", "-p", "board-owner", "--bins"],
+        ["-p", "warden", "--example", "cm4-query"],
+    ))
 
 
 def read_program(path, name):
-    """Catch packaging mistakes. Cargo and the selected sources are trusted."""
-    if not stat.S_ISREG(path.lstat().st_mode):
-        raise ValueError(f"{path} must be a regular file")
-    data = path.read_bytes()
-    if (len(data) < 64 or data[:7] != b"\x7fELF\x02\x01\x01"
-            or struct.unpack_from("<HHI", data, 16) != (2, 183, 1)):
-        raise ValueError(f"{path} is not an AArch64 executable")
+    data = executable(path)
     # Only the query Warden may run in this image. The owner itself
     # understands both modes. Its argv, supplied by Warden, selects one.
     markers = {"bin/joey": (b"board-first:", b"/bin/warden"),
@@ -80,31 +61,12 @@ def archive(release):
 
 
 def verify(path, expected):
-    # Comparing a map of name -> mode alone misses a duplicate, a different
-    # executable under the same name, and material beyond the trailer.
-    info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_size != len(expected):
-        raise ValueError(f"{path} is not a regular file of the expected length")
-    data = path.read_bytes()
-    if data != expected:
-        raise ValueError(f"{path} differs from the diagnostic build")
-    names, _ = mkcpio.parse(data)
-    if names != {"bin": 0o040555, "bin/board-owner": 0o100555,
-                 "bin/joey": 0o100555, "bin/warden": 0o100555}:
-        raise ValueError("wrong diagnostic archive members or permissions")
+    check(path, expected, {"bin": 0o040555, "bin/board-owner": 0o100555,
+                           "bin/joey": 0o100555, "bin/warden": 0o100555})
 
 
 def publish(path, expected):
-    # A hard link publishes the checked file without replacing an earlier
-    # image, following a destination link or opening any device for write.
-    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".board-query-") as f:
-        f.write(expected)
-        f.flush()
-        verify(Path(f.name), expected)
-        subprocess.run([sys.executable, "-B", TOOLS / "check-builder-paths.py",
-                        "--forbid", Path.home(), "--forbid", Path.home().resolve(),
-                        "--forbid", ROOT, f.name], check=True)
-        os.link(f.name, path)
+    publish_new(path, expected, verify, ".board-query-")
 
 
 def main():

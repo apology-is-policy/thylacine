@@ -15,6 +15,9 @@ code:
   - tools/mkcpio.py
   - tools/board-query-ramfs.py
   - tools/test-board-query-ramfs.py
+  - tools/board_ramfs.py
+  - tools/board-read-ramfs.py
+  - tools/test-board-read-ramfs.py
   - tools/mkdisk.py
   - tools/build-config.sh
   - tools/build-manifest.toml
@@ -55,6 +58,16 @@ created: 2026-08-01
 updated: 2026-12-29
 ---
 ## CM4 firmware diagnostic from RAM (2026-12-29)
+
+The firmware query and both read profiles use `tools/board_ramfs.py`
+for isolated Cargo builds, ELF checks and checked publication to a new
+name. The front ends separately fix the programs and expected members.
+`tools/board-read-ramfs.py` requires exactly one of `--cm4` and
+`--qemu`. Both use [[sub-board-owner]]'s board-read as joey, a private
+[[sub-warden]] example, cardfs, power-key and the matching salt and sizes
+in a read-only board-read.card. The physical build alone includes the
+owner. Reject QEMU warnings in every physical executable. Do not select
+an image from existing artifacts. Neither tool probes or writes a disk.
 
 `tools/board-query-ramfs.py` builds an isolated initrd for the first
 run of [[sub-board-owner]]. Use the same RAM contents for the emulator
