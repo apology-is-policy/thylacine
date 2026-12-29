@@ -109,8 +109,8 @@ tools/board-boots.py --logs <new dir> --only pi4 pi4_as_the_uconsole    # QEMU 1
 # minutes a start on the Pi, twenty for `first`. Run it before an image that may write to a real card. Its own test needs no guest:
 # tools/test-board-owner-boots.py.
 tools/board-owner-boots.py TREE RAMFS <new dir> CARD CHAIN.json first       # then late high panel silent stuck panel-stuck killed last
-# Behind each start, on the host that has build/host-stratum: is the data of every file whole, and does every folder and file outside the
-# homes read to its end? With the word `control` it spoils eight blocks of its copy first, and has to say POOL BAD. Its own test needs no
+# Behind each start, on the host that has build/host-stratum: is every folder and every file whole outside the encrypted homes? Of
+# these it says nothing. With the word `control` it spoils eight blocks of its copy first, and has to say POOL BAD. Its own test needs no
 # card: tools/test-board-pool-check.py.
 tools/board-pool-check.py CARD RAMFS <new dir> [control]
 

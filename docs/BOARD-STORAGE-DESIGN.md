@@ -328,7 +328,7 @@ Behind the sentence no byte reaches the card. The disk saves some five seconds a
 
 The next start's guest reads what the ones before it have written: every line and every large file from more than ten seconds before the loss is there, whole and in order. Behind a loss under the panel it is all that is older than ten seconds and the time that the program takes for one line more, one or two seconds, or four behind a large file: nobody could say there how far it was.
 
-And the pool of each start is looked at from the host, with `tools/board-pool-check.py`. The scrub reads the data of every file against its checksum; the blocks of the pool's own tables it only counts. So every folder and every file outside the encrypted homes is read to its end as well. The homes' tables are read by the next start's guest.
+And the pool of each start is looked at from the host, with `tools/board-pool-check.py`. The scrub checks the data of each file that it has the key for; the pool's own tables and the encrypted homes it only counts. So every folder and every file outside the homes is read to its end as well. Of the homes that check says nothing: what the starts before have written there the next start's guest reads.
 
 *An open panel alone shows nothing.* The kernel keeps the first 8 KiB of the log while a panel is open and lets the writer go on (`cons_held_put`). So a Warden that speaks before it stops the server would come through as if it had stopped it first. `board-owner fill-log` of the
 example fills these 8 KiB, and `late`, `panel` and `panel-stuck` count only when it is seen that they were full.

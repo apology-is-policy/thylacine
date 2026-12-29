@@ -4,11 +4,13 @@
 usage: tools/board-pool-check.py CARD ARCHIVE OUT [control]
 
 CARD has the pool as partition 3; one that is called part.img is that partition alone. It is only read. OUT, a new directory, gets a
-copy with its holes. Stratum's scrub goes over the copy first (tools/board-pool-scrub.c, built here): it reads the data of every file
-against its checksum. The blocks of the pool's own tables it only counts: these are read, each against its checksum, by who walks through them.
+copy with its holes. Stratum's scrub goes over the copy first (tools/board-pool-scrub.c, built here): it reads the data of each file that it
+has the key for, and checks it. The blocks of the pool's own tables it only counts: these are checked by who walks through them.
 So Stratum's own server opens the copy then, with the key that ARCHIVE, the board's first RAM disk, has for it, and every folder is listed to its end and
-every file read to its end. The people's homes are not among these: each has a key of its own and looks empty from here. Their
-data is in the scrub, and their tables and what is in their files the guest of the next start has to look at.
+every file read to its end.
+
+Of the people's homes this says nothing. Each has a key of its own, looks empty from here, and the scrub counts its blocks without a look at
+them. What was written there the guest of the next start has to read.
 
 control: eight blocks of the copy are spoilt first, spread over those that have bytes in them, and the last line has to be "POOL BAD the
 scrub". Not each of them has to be found: some may hold what is no longer in use.
@@ -91,7 +93,7 @@ def read(pool, key, out):
                     elif kind == b"-":
                         got = ask("read", path); files += 1
                         if got.returncode: broken.append((path, got))
-            print(f"{files} files read", flush=True)
+            print(f"{files} files read, none of a home", flush=True)
             if broken: bad(f"{len(broken)} files or folders do not read: " + "; ".join(f"{p.decode(errors='replace')}: {r.stderr.decode(errors='replace').strip()[:80]}" for p, r in broken[:4]))
             if not files: bad("no file was read")
             return files
