@@ -125,7 +125,7 @@ the driver, and COM_CRC_ERROR behind good blocks. A request that comes to nothin
 that is missing says nothing. A wire that loses every tenth block brings right bytes too, and so does a card that runs on one line because the others are broken (round 57B, F1). And a client that
 hears of an error may go in order as well: without the second count a card that had failed three times running was told of as a clean one (57C, F1).
 On a machine that runs from the card the client does not go before the power does, so that line never comes there (seen on the emulated Pi, 2026-12-29). So the same words come when a file that was open for writing is let go, which only the pool's can be, by
-a clunk or a removal: `the pool's file is closed: `, and then the line. The pool's stratumd is the only one that writes and ends at every shutdown. It is said once.
+a clunk, a removal or a new session's Tversion: `the pool's file is closed: `, and then the line. The pool's stratumd is the only one that writes and ends at every shutdown. It is said once.
 
 So each answer is read before the lines are reset, also by a driver that comes late
 and finds an error of the data beside it (`failed`). Two things are excused (`excused`). A write that ends

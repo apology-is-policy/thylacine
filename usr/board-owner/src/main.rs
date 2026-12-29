@@ -102,6 +102,11 @@ impl Driver for Owner {
     }
 
     fn serve(self, _res: &BoundResources) -> Result<(), Error> {
+        let Owner { task, clock, registers, at, page, theirs } = self;
+        let mut warden = Warden::new(task, &clock).ok_or_else(|| {
+            say(format_args!("no thread for what there will be to say"));
+            Error::Hardware
+        })?;
         // From here on nothing is allocated and every page is there: the card's server lives no longer than this program.
         if !memory::have_own(DEEP, 0) {
             say(format_args!("no room for the memory that this program needs"));
@@ -109,13 +114,8 @@ impl Driver for Owner {
         }
         // The channel and the request loop alternate on this thread. A
         // rollback between them must be visible to the next reader.
-        let Owner { task, clock, registers, at, page, theirs } = self;
         let io = Box { registers, at, page, clock: &clock };
         let mut mail = Channel::new(io, theirs, PAGE / 4).map_err(|_| Error::Hardware)?;
-        let mut warden = Warden::new(task, &clock).ok_or_else(|| {
-            say(format_args!("no thread for what there will be to say"));
-            Error::Hardware
-        })?;
         let good = own(task, &mut mail, &mut warden);
         if good { Ok(()) } else { Err(Error::Hardware) }
     }

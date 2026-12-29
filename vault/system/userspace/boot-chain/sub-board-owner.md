@@ -59,7 +59,7 @@ its end. After a question without a good answer the page is the firmware's for g
 that property, or with another number of cells, the program ends: there is no address to fall back on.
 
 `usr/board-owner/src/lib.rs` makes no system call. `own` asks, then `look` or `hold` runs over a trait that is the Warden in a guest and a list
-of what happened in the tests. From `serve` on nothing is allocated and each page is there (`memory::have_own`): the machine's disks live no
+of what happened in the tests. Before `own` begins, the second thread is made and then each page is there (`memory::have_own`), and nothing is allocated any more: the machine's disks live no
 longer than this program.
 While its word stands, who vouches says nothing: a trusted panel holds the console for as long as somebody leaves it open, the Warden's next `?` would find nobody, and a healthy server would be stopped (round 58, F1). Of each answer that took longer than a tenth of a
 second and than any before it, it gives the number away (`slowest`), and a thread that vouches for nothing says it (`tell` in `machine.rs`, a [[sub-libthyla-rs]] `ServiceWorker`). Nobody waits for that thread, at the end of the program neither. The next question comes a
@@ -85,8 +85,8 @@ borders of sectors, a run of 1 MiB, 64 scattered sectors, and each sector whose 
 A byte that is wrong on purpose has to be seen. Behind each read it looks whether the Warden still runs, since nobody asks the owner without it. It closes the whole session, which ends the server, and only a Warden that ends
 with 0 behind that makes the comparison count, for the owner is asked once more there. Before `THE CARD READS RIGHT.` it says how many bytes that were, some 1.1 MB of each partition,
 and that the last line of the card's server has to say whether the card needed help for it: good bytes do not show that. Any other end is said to be void. A read that never comes back leaves the machine without a verdict.
-Behind the verdict it says whether anybody has the slot without a Warden (`alone`). It looks at the processes by name, `cardfs` and `board-owner`, once the Warden has ended (`left`), up to 50 times with a tenth of a second between, by count and not by the
-clock, for the clock may be what was wrong. The close alone ends the server, with the pipe or without it, so a reading that went wrong looks before it closes, up to five seconds long, and the sentence then says `That was seen before the session was closed.` (round 58, F2; that the Warden's end may be seen a moment later than the server's is Astra's, #bare-metal 1421).
+Behind the verdict it says whether anybody has the slot without a Warden (`alone`). It looks at the processes by name, `cardfs` and `board-owner`, once the Warden has ended (`left`; that is waited for as long), up to 50 times with a tenth of a second between, by count and not by the
+clock, for the clock may be what was wrong. The close alone ends the server, with the pipe or without it, so a reading that went wrong looks before it closes, up to five seconds long for the Warden and then as long for the others, and the sentence then says `That was seen before the session was closed.` (round 58, F2; that the Warden's end may be seen a moment later than the server's is Astra's, #bare-metal 1421).
 A reading that was right is void too when the Warden has ended before the close. It looks once while the card is served too, and says which of the two it saw then: a list that never
 had the server's name proves nothing by not having it later, and is said to say nothing, and so is one that was read where no card was served.
 The keeper of a shutdown lives on and is not meant.
@@ -111,7 +111,7 @@ address for the firmware and `lost`. The record is 16 bytes ([[sub-emc1]]). Noth
 
 ## Concurrency
 
-One thread. It waits in `poll` on its stdin for a second at most. The page is touched by one side at a time: `handed_over` is a write barrier before the
+The thread that vouches, and with a record one that speaks: they share a number (`SLOWEST`) and the worker's pipe, and the first never waits for the second. The first waits in `poll` on its stdin for a second at most. The page is touched by one side at a time: `handed_over` is a write barrier before the
 register that starts the question, `taken_back` a read barrier after the one that ends it.
 
 ## Invariants enforced
@@ -147,7 +147,7 @@ not answered costs three seconds of one CPU, once, for the program ends with it.
 Look for a way to a record without a whole good answer; for a sentence before stdout is closed; for a `SAME` whose question began before
 its `?` was taken; for a page that is used again after `Error::Lost`; for anything allocated behind `have_own`.
 
-No host test runs `machine.rs` or a `main.rs`. What a good rehearsal cannot show of them, the bad ones do (below): that `open_to_write` does not
+No host test runs `machine.rs` or a `main.rs`. That `slowest` in `machine.rs` waits for no console has no witness yet: a rehearsal's console is always free. The test of a written pool has it, with a trusted panel open longer than the Warden waits (BOARD-STORAGE-DESIGN 12). What else a good rehearsal cannot show of them, the bad ones do (below): that `open_to_write` does not
 answer 30 by itself, and that `look` hands on how the Warden ended. That `take_back` closes the pipes shows in `slow-after=N` alone: an owner that only ends closes them too, and its reason stands in front of the reader's failure then, not behind it. A `dma_rmb` that is missing behind the mailbox's answer shows nowhere but on a board, if at all.
 
 ## Seams
@@ -166,7 +166,7 @@ firmware that changes the clock between two questions is found late.
 `warden-dies`: the Warden ends in the middle of partition 3, the read under way fails with -5, and neither of the two is left. The same over the card's server of f1ed34b38, which knows no pipe: it reads on, the reader finds it for the whole of its five seconds and says so.
 `tools/test-board-first.py --mutants`: 7 tests of the first program, 17 planted faults. The image that only asks was started once on
 the emulated Pi 4 (2026-12-29, 3e7e6812f): 60 answers in 59 s, refused as not fitting, the Warden ended with 0, and the last line came. Never on a board.
-`tools/test-board-read.py --mutants`: 20 tests of the reader, one over a card of 4 GiB that the maker made, 76 planted faults.
+`tools/test-board-read.py --mutants`: 20 tests of the reader, one over a card of 4 GiB that the maker made, 77 planted faults.
 The maker test also checks the 4096 MiB default against the explicit size.
 On the emulated Pi 4 at `2377f7151` the reader accepted 234 locations and
 rejected a wrong salt and a flipped bit. See `docs/BOARD-CARD-WARDEN.md`

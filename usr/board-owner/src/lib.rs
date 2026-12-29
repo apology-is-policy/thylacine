@@ -24,7 +24,7 @@ const SECOND: u64 = 1_000_000_000;
 /// time would never come to the line that says so.
 const LOOKS: u32 = 60;
 const MINUTE: u64 = 60 * SECOND;
-/// Who vouches says of each answer that took longer than this, and than any before it, how long that was: a firmware that is silent for
+/// Who vouches gives away how long an answer took that was longer than this and than any before it, for somebody else to say: a firmware that is silent for
 /// too long ends the word, so it should be known how near it comes to that.
 const SLOW: u64 = SECOND / 10;
 

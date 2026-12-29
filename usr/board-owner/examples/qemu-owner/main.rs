@@ -62,11 +62,12 @@ impl Driver for Rehearsal {
     }
 
     fn serve(self, _res: &BoundResources) -> Result<(), Error> {
+        let Rehearsal { clock, scenario } = self;
+        let warden = Warden::new(Task::Record, &clock).ok_or(Error::Hardware)?;
         if !memory::have_own(DEEP, 0) {
             say(format_args!("no room for the memory that this program needs"));
             return Err(Error::Hardware);
         }
-        let Rehearsal { clock, scenario } = self;
         say(format_args!("QEMU ONLY: the firmware is made up, {scenario:?}"));
         let firmware = MadeUp::new(scenario, Real(&clock));
         let mut mail = Channel::new(firmware, PAGE, MadeUp::<Real>::WORDS).map_err(|_| Error::Hardware)?;
@@ -75,7 +76,6 @@ impl Driver for Rehearsal {
             let _ = time::sleep(time::Duration::from_nanos(500_000_000));
         };
         let slow = matches!(scenario.0, Some((_, Then::Slow)));
-        let warden = Warden::new(Task::Record, &clock).ok_or(Error::Hardware)?;
         let mut warden = Held { warden, wait: slow.then_some(wait), back: false };
         if own(Task::Record, &mut mail, &mut warden) { Ok(()) } else { Err(Error::Hardware) }
     }

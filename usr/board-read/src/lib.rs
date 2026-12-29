@@ -265,22 +265,25 @@ enum Left {
     Watched,
 }
 
-/// Who is left without a Warden, once everybody had the time to end. The clock may be what was wrong, so the pauses are counted.
+/// Who is left without a Warden. That one has five seconds to end, and then the others have as long. The clock may be what was wrong, so
+/// the pauses are counted.
 fn left(w: &mut impl World) -> Left {
-    for _ in 0..OUTLIVING {
-        if !matches!(w.look(), Seen::Runs) {
-            match w.others() {
-                None => return Left::Unknown,
-                Some(Others { server: false, owner: false }) => return Left::Nobody,
-                Some(_) => {}
-            }
+    let mut pauses = 0;
+    while matches!(w.look(), Seen::Runs) {
+        if pauses == OUTLIVING {
+            return Left::Watched;
         }
+        pauses += 1;
         w.pause();
     }
-    match w.look() {
-        Seen::Runs => Left::Watched,
-        _ => Left::Somebody,
+    for _ in 0..OUTLIVING {
+        match w.others() {
+            None => return Left::Unknown,
+            Some(Others { server: false, owner: false }) => return Left::Nobody,
+            Some(_) => w.pause(),
+        }
     }
+    Left::Somebody
 }
 
 /// Nobody may have the slot whom no Warden watches (section 12). It says nothing of the card, so it comes behind the verdict.

@@ -138,7 +138,8 @@ impl World for Made {
             _ => false,
         };
         self.over = over;
-        if over { self.with.map_or(Seen::Lost, Seen::Ended) } else { Seen::Runs }
+        // The kernel tells an end once.
+        if over { self.with.take().map_or(Seen::Lost, Seen::Ended) } else { Seen::Runs }
     }
     fn others(&mut self) -> Option<Others> {
         if self.closed.is_none() && self.log.last() == Some(&"attach") {
@@ -342,6 +343,9 @@ fn nobody_outlives_the_warden() {
     // One that ends a while after the verdict is waited for too.
     let (_, w) = void(Made { sizes: [0; 2], lingers: 3 * SECOND, ..made() });
     assert_eq!((w.asked, &w.said[w.said.len() - 2][..]), (1, ALONE));
+    // At the last look it still ran, and then the others are looked for as long as ever.
+    let (_, w) = void(Made { sizes: [0; 2], lingers: 4_950_000_000, others: |n| if n < 40 { BOTH } else { NONE }, ..made() });
+    assert_eq!((w.asked, &w.said[w.said.len() - 2][..]), (40, ALONE));
     let (_, w) = void(Made { sizes: [0; 2], lingers: 6 * SECOND, ..made() });
     assert_eq!((w.asked, &w.said[w.said.len() - 2][..]), (0, STILL));
 }

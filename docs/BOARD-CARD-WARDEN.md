@@ -1132,8 +1132,8 @@ separate. No physical slot, display or battery test is implied.
 **Outstanding.** In these inputs the owner can block logging a slow answer,
 causing a healthy slot to lose confirmation. The reader can close its
 session before checking survivors (F1 and F2). Rehearse the negative
-control above and repeat with Leda's separate corrections in
-`8ea51cf86`. The ordinary
+control above and repeat with Leda's separate corrections, from
+`4eb60e01e` on (cardfs of `8ea51cf86` itself does not start). The ordinary
 login path can log before stopping a failed startup. Reorder that path
 before using a real owner for a writable pool. A live stalled Warden,
 the user-visible warning, real guest death and recovery, cold slot
