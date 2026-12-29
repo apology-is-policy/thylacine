@@ -660,6 +660,7 @@ bool account_admit_unlimited(struct MemoryAccount *a, unsigned cls, u64 pages) {
     }
     __atomic_store_n(n, *n + 1u, __ATOMIC_RELEASE); // the charge before the count
     spin_preempt_dec();
+    // Where no limit is no level can change: what this delivers another has told.
     if (unlimited) pressure_deliver();
     return unlimited;
 }

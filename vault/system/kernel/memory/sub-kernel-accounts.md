@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/SHARED-MEMORY-ACCOUNTING.md"]
 created: 2026-11-03
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -187,7 +187,8 @@ preemption off and this CPU's count in `g_admitting` odd, it looks for a limit (
 charges. `account_set_limits` announces a class's first limit in `bounded`, drops the lock, waits until no CPU
 is still in a charge that it was in at the announcement (`await_admitting`), and only then sets it. A full
 fence on each side orders count against announcement. Whoever takes an announcement away counts it in
-`withdrawn`, and the waiter announces again (`account.a_late_limit_counts_what_was_on_its_way`). Until
+`withdrawn`, and the waiter announces again (`account.a_late_limit_counts_what_was_on_its_way`). So a charge
+without a limit changes no level, and the word that it passes on is another's. Until
 2026-12-25 a late charge was taken back instead, and could refuse another that fitted. A refund takes no
 lock: it can only make room. Two programs with an account each under one limited parent, drawing on its room in all
 three ways from two CPUs, is `account.siblings_share_one_limit`.

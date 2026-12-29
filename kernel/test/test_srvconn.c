@@ -1387,6 +1387,122 @@ void test_srvconn_nonblocking_backpressure(void) {
     test_srvconn_private_progress();
 }
 
+// ---------------------------------------------------------------------------
+// Who moves bytes tells who polls, and who sleeps, whichever way the bytes are moved.
+// ---------------------------------------------------------------------------
+
+static bool sc_tells_pollers(struct SrvConn *cn, long (*move)(struct SrvConn *cn)) {
+    struct Rendez r;
+    struct poll_waiter pw;
+    rendez_init(&r);
+    poll_waiter_init(&pw, &r);
+    (void)srvconn_poll(cn, false, POLLIN | POLLOUT, &pw);
+    const bool early = pw.ready;
+    const long moved = move(cn);
+    const bool told = pw.ready;
+    poll_waiter_list_unregister(&pw);
+    return !early && moved == 4L && told;
+}
+
+static long sc_server_tries(struct SrvConn *cn)  { return srvconn_io_nonblock(cn, true, true, g_sc_chunk, 4); }
+static long sc_client_tries(struct SrvConn *cn)  { return srvconn_io_nonblock(cn, false, false, g_sc_chunk, 4); }
+static long sc_server_sends(struct SrvConn *cn)  { return srvconn_server_send_blocking(cn, g_sc_chunk, 4); }
+static long sc_client_looks(struct SrvConn *cn)  { return srvconn_client_recv_now(cn, g_sc_chunk, 4); }
+
+void test_srvconn_each_move_tells_the_pollers(void) {
+    struct SrvConn *cn = srvconn_create(0xABABu, 112, PRINCIPAL_INVALID, false, 0, PRINCIPAL_INVALID, SRVCONN_MSIZE);
+    TEST_ASSERT(cn != NULL, "srvconn_create");
+    const bool put_try  = sc_tells_pollers(cn, sc_server_tries);
+    const bool got_try  = sc_tells_pollers(cn, sc_client_tries);
+    const bool put_send = sc_tells_pollers(cn, sc_server_sends);
+    const bool got_now  = sc_tells_pollers(cn, sc_client_looks);
+    srvconn_teardown(cn);
+    srvconn_unref(cn);
+
+    TEST_ASSERT(put_try, "a write that does not wait");
+    TEST_ASSERT(got_try, "a read that does not wait");
+    TEST_ASSERT(put_send, "a server's write");
+    TEST_ASSERT(got_now, "the kernel client's look");
+}
+
+// A client asleep in its write on a full ring, with `role` behind another writer of its end.
+static bool sc_client_waits(struct SrvConn *cn, bool role) {
+    g_rp_conn = cn;
+    g_cs_ran  = 0;
+    g_cs_ret  = -999;
+    fill_pattern(g_cs_payload, sizeof g_cs_payload, 0x5b);
+    if (role) {
+        spin_lock(&cn->c2s.lock); cn->c2s.writing = true; spin_unlock(&cn->c2s.lock);
+    } else {
+        while (srvconn_client_send(cn, g_sc_chunk, (long)sizeof g_sc_chunk) > 0) { }
+    }
+    if (!test_dying_start(&g_srv_slot[0], cs_send_producer, NULL, /*dead_now=*/false)) return false;
+    TEST_YIELD_UNTIL_SOFT(g_cs_ran >= 1u && test_dying_parked(&g_srv_slot[0]));
+    return g_cs_ran == 1u && test_dying_parked(&g_srv_slot[0]) &&
+           role != test_dying_is(&g_srv_slot[0], cn->c2s.wrendez.waiter);
+}
+
+// Ended by its kill where nothing woke it, so that a red leaves neither thread nor connection.
+static bool sc_client_ended(struct SrvConn *cn, long *ret) {
+    TEST_YIELD_UNTIL_SOFT(g_cs_ran >= 2u);
+    const bool woke = g_cs_ran >= 2u;
+    *ret = g_cs_ret;
+    if (g_srv_slot[0].proc && !woke) test_dying_kill(&g_srv_slot[0]);
+    if (g_srv_slot[0].proc && !srv_reap(0)) return false;
+    spin_lock(&cn->c2s.lock); cn->c2s.writing = false; spin_unlock(&cn->c2s.lock);
+    srvconn_teardown(cn);
+    srvconn_unref(cn);
+    return woke;
+}
+
+// Three that wake a client's write: a server's read that does not wait makes room; the end of the
+// connection; and the kernel's taking of it, also for a write that is queued behind one which keeps
+// its turn, as a stopped thread does.
+void test_srvconn_what_ends_a_clients_write(void) {
+    bool waits[3], woke[3];
+    long ret[3], got = 0;
+    bool taken = false;
+    for (u32 leg = 0; leg < 3u; leg++) {
+        struct SrvConn *cn = srvconn_create(0xACACu, 113, PRINCIPAL_INVALID, false, 0, PRINCIPAL_INVALID, SRVCONN_MSIZE);
+        TEST_ASSERT(cn != NULL, "srvconn_create");
+        waits[leg] = sc_client_waits(cn, leg == 2u);
+        if (waits[leg] && leg == 0u) got = srvconn_io_nonblock(cn, true, false, g_sc_chunk, (long)sizeof g_cs_payload);
+        if (waits[leg] && leg == 1u) srvconn_teardown(cn);
+        if (waits[leg] && leg == 2u) taken = srvconn_set_kernel_attached(cn);
+        woke[leg] = sc_client_ended(cn, &ret[leg]);
+    }
+    TEST_ASSERT(waits[0] && waits[1] && waits[2], "each write waits");
+    TEST_ASSERT(got > 0 && woke[0], "a read that does not wait makes room and says so");
+    TEST_ASSERT(woke[1], "the end of the connection wakes a writer");
+    TEST_EXPECT_EQ(ret[1], -1L, "with nothing written");
+    TEST_ASSERT(taken && woke[2], "the kernel's client wakes one that is queued");
+    TEST_EXPECT_EQ(ret[2], -1L, "with nothing written");
+}
+
+// And a client's read, by a server's write that does not wait.
+void test_srvconn_a_try_wakes_a_blocked_reader(void) {
+    struct SrvConn *cn = srvconn_create(0xADADu, 114, PRINCIPAL_INVALID, false, 0, PRINCIPAL_INVALID, SRVCONN_MSIZE);
+    TEST_ASSERT(cn != NULL, "srvconn_create");
+    g_sc_conn = cn;
+    g_sc_ran  = 0;
+    g_sc_ret  = -999;
+    const bool started = test_dying_start(&g_srv_slot[0], sc_recv_consumer, NULL, /*dead_now=*/false);
+    if (started) TEST_YIELD_UNTIL_SOFT(g_sc_ran >= 1u && test_dying_parked(&g_srv_slot[0]));
+    const bool parked = started && test_dying_parked(&g_srv_slot[0]);
+    const long put = parked ? srvconn_io_nonblock(cn, true, true, g_sc_chunk, 4) : 0;
+    if (parked) TEST_YIELD_UNTIL_SOFT(g_sc_ran >= 2u);
+    const bool woke = g_sc_ran >= 2u;
+    const long got  = g_sc_ret;
+    if (started && !woke) test_dying_kill(&g_srv_slot[0]);
+    const bool reaped = !started || srv_reap(0);
+    if (reaped) { srvconn_teardown(cn); srvconn_unref(cn); }
+
+    TEST_ASSERT(parked && put == 4L, "the reader sleeps and the server's four bytes go in");
+    TEST_ASSERT(woke, "they wake it");
+    TEST_EXPECT_EQ(got, 4L, "and it has them");
+    TEST_ASSERT(reaped, "the helper returned and was reaped");
+}
+
 // The runner's claim on this suite's slots: a helper a failed test left is
 // killed and reaped by its sweep. What it used is its test's own conn, never a
 // later test's, so there is no release: a failed test's conn is leaked.
