@@ -475,6 +475,14 @@ void  kpage_free(void *p);
 
 Flags: `KP_ZERO` (zero on alloc), `KP_NOWAIT` (return NULL instead of wait).
 
+**What is free holds nothing** (operator vote 2026-12-29). `free_pages` wipes a block, whoever had it, `kmem_cache_free` wipes an
+object, and a dead thread's kernel stack is poisoned as it comes back. So what a program, a call or a cache of files held in memory
+goes when they do, also for one who reads the machine's memory from outside: a debugger on the host, a saved machine. An allocation
+still zeroes what it promises zeroed, for a block that was never given out is as the board left it. A large block is wiped in pieces,
+with the CPU offered between two (section 8.12), and nobody frees more than a few pages under a spin lock. Outside of this: the stack
+of a thread that lives, an object in use, a board's memory for its devices, and pages that are set aside because a device may still
+write there.
+
 No flag says "memory that a device can reach": such memory is not in this allocator at all, see below. (`KP_DMA` and
 `KP_COMPLETE` stood here until 2026-12-28; nothing read them.)
 

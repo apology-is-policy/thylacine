@@ -308,19 +308,22 @@ struct Burrow *image_lookup_or_create_at(struct Spoor *spoor, u64 file_offset,
 // until `want` pages are freed or no idle image holds a page -- each pick
 // strips only what is still wanted (B-1a' audit F14), so a refused allocation
 // costs the cache its own size and an image stripped in part yields the rest
-// on the next pick. At most IMAGE_RECLAIM_STEP pages go in one call, for they go
-// under the cache's lock; who wants more asks again. The entry stays cached, and
+// on the next pick. At most IMAGE_RECLAIM_STEP pages go in one call, as many as
+// are ever wiped without an offer of the CPU; who wants more asks again. They are
+// taken off under the cache's lock, which every start of a program needs, and freed
+// behind it. The entry stays cached, and
 // empty once every page has gone; the next mapper pages it in again (the Plan 9
 // imagereclaim shape: the Image outlives its pages). Returns the pages freed. Runs in the
 // allocating context under whatever that holds (as->lock for a
-// fault); takes g_image_lock -> v->lock -> the buddy, never the cache's own
+// fault); takes g_image_lock -> v->lock, never the cache's own
 // allocation path, and allocates nothing.
-#define IMAGE_RECLAIM_STEP 512u
+#define IMAGE_RECLAIM_STEP SCHED_LOOP_STRIDE
 static u32 image_cache_reclaim(u32 want) {
-    u32 freed = 0;
+    struct page *leaving = NULL;
+    u32 taken = 0;
     if (want > IMAGE_RECLAIM_STEP) want = IMAGE_RECLAIM_STEP;
     spin_lock(&g_image_lock);
-    while (freed < want) {
+    while (taken < want) {
         // The least recently used IDLE entry that still holds pages. An idle
         // entry ({1,0}) gets no user under g_image_lock -- the file header's
         // eviction proof: a mapper must pass through this lock first, and neither
@@ -337,11 +340,17 @@ static u32 image_cache_reclaim(u32 want) {
             if (g_image[i].lru < best) { best = g_image[i].lru; victim = i; }
         }
         if (victim < 0) break;
-        freed += burrow_image_strip(g_image[victim].burrow, want - freed);
+        taken += burrow_image_strip(g_image[victim].burrow, want - taken, &leaving);
     }
-    if (freed) { g_image_reclaims++; g_image_reclaimed_pages += freed; }
+    if (taken) { g_image_reclaims++; g_image_reclaimed_pages += taken; }
     spin_unlock(&g_image_lock);
-    return freed;
+    while (leaving) {
+        struct page *pg = leaving;
+        leaving  = pg->next;
+        pg->next = NULL;
+        free_pages(pg, 0);
+    }
+    return taken;
 }
 
 // A few at a time, so the stack holds no table-sized array: each batch's victims

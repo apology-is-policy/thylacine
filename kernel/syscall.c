@@ -7679,9 +7679,9 @@ s64 sys_burrow_attach_for_proc(struct Proc *p, u64 length_raw) {
     const bool lives = addrspace_lock_change(p->as);
     if (!lives) spin_lock(&p->as->lock);    // to give the charge back
     if (!b || !lives) {
-        if (b) burrow_unref(b);
         proc_page_uncharge(p, npages);
         spin_unlock(&p->as->lock);
+        if (b) burrow_unref(b);         // wipes all of it: never under the lock
         return -T_E_NOMEM;              // the pool refused: the cap's verdict (audit F10)
     }
 
@@ -7691,9 +7691,9 @@ s64 sys_burrow_attach_for_proc(struct Proc *p, u64 length_raw) {
     u64 vaddr;
     if (vma_find_gap(p, length, EXEC_USER_BURROW_BASE,
                      EXEC_USER_BURROW_TOP, &vaddr) != 0) {
-        burrow_unref(b);
         proc_page_uncharge(p, npages);
         spin_unlock(&p->as->lock);
+        burrow_unref(b);
         return -1;
     }
 
@@ -7704,9 +7704,9 @@ s64 sys_burrow_attach_for_proc(struct Proc *p, u64 length_raw) {
     // burrow_map failure the construction handle is the only reference;
     // burrow_unref frees the Burrow (mapping_count still 0).
     if (burrow_map(p, b, vaddr, length, VMA_PROT_RW) != 0) {
-        burrow_unref(b);
         proc_page_uncharge(p, npages);
         spin_unlock(&p->as->lock);
+        burrow_unref(b);
         return -1;
     }
     // #131/#132: stamp the payer BEFORE dropping the construction handle, so
