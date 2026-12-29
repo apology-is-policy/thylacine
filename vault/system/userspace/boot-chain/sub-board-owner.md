@@ -85,7 +85,8 @@ A byte that is wrong on purpose has to be seen. Behind each read it looks whethe
 with 0 behind that makes the comparison count, for the owner is asked once more there. Before `THE CARD READS RIGHT.` it says how many bytes that were, some 1.1 MB of each partition,
 and that the last line of the card's server has to say whether the card needed help for it: good bytes do not show that. Any other end is said to be void. A read that never comes back leaves the machine without a verdict.
 Behind the verdict it says whether anybody has the slot without a Warden (`alone`). It looks at the processes by name, `cardfs` and `board-owner`, once the Warden has ended, up to 50 times with a tenth of a second between, by count and not by the
-clock, for the clock may be what was wrong. The keeper of a shutdown lives on and is not meant.
+clock, for the clock may be what was wrong. It looks once while the card is served too, and says how many of the two it found then: a list that never had the server's name proves nothing by not having it later, and is said to say nothing.
+The keeper of a shutdown lives on and is not meant.
 The whole run has one clock, which is looked at behind each call that may block and before anything is accepted. An answer that comes late is none, and a clock
 that shows 0, an earlier time or the same time twice voids the run, whatever it shows afterwards. The start has 60 s, the session with all reads 600 s, the end 60 s.
 `tools/board-read-card.py` makes the card's image and the line for `/board-read.card` in the RAM image (a salt and the two sizes). It has the pattern and the list of
@@ -157,7 +158,7 @@ firmware that changes the clock between two questions is found late.
 `tools/test-board-owner.py --mutants`: 15 tests over the real channel and the real record and six of the made-up firmware, 84 planted faults. The three seconds, the slow answers and `late-after=N` have not run in a guest.
 `tools/test-board-first.py --mutants`: 7 tests of the first program, 17 planted faults. The image that only asks was started once on
 the emulated Pi 4 (2026-12-29, 3e7e6812f): 60 answers in 59 s, refused as not fitting, the Warden ended with 0, and the last line came. Never on a board.
-`tools/test-board-read.py --mutants`: 19 tests of the reader, one over a card of 4 GiB that the maker made, 62 planted faults.
+`tools/test-board-read.py --mutants`: 19 tests of the reader, one over a card of 4 GiB that the maker made, 66 planted faults.
 The maker test also checks the 4096 MiB default against the explicit size.
 On the emulated Pi 4 at `2377f7151` the reader accepted 234 locations and
 rejected a wrong salt and a flipped bit. See `docs/BOARD-CARD-WARDEN.md`

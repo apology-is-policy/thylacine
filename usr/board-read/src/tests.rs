@@ -23,8 +23,8 @@ struct Made {
     dies: Option<u64>,
     lingers: u64,
     with: Option<i32>,
-    /// Whether its two others live, by how often that was asked.
-    others: fn(usize) -> Option<bool>,
+    /// How many of its two others live, by how often that was asked behind its end, and 0 for while the card is served.
+    others: fn(usize) -> Option<usize>,
     over: bool,
     asked: usize,
     serves: bool,
@@ -63,7 +63,7 @@ fn made() -> Made {
         dies: None,
         lingers: 2 * SECOND,
         with: Some(0),
-        others: |_| Some(false),
+        others: |n| Some(if n == 0 { 2 } else { 0 }),
         over: false,
         asked: 0,
         serves: true,
@@ -134,7 +134,10 @@ impl World for Made {
         self.over = over;
         if over { self.with.map_or(Seen::Lost, Seen::Ended) } else { Seen::Runs }
     }
-    fn others(&mut self) -> Option<bool> {
+    fn others(&mut self) -> Option<usize> {
+        if self.closed.is_none() && self.log.last() == Some(&"attach") {
+            return (self.others)(0);
+        }
         assert!(self.over, "with the Warden there they may well live");
         self.asked += 1;
         (self.others)(self.asked)
@@ -195,7 +198,9 @@ impl World for Made {
 
 const RIGHT: &str = "THE CARD READS RIGHT.";
 const VOID: &str = "the comparison is VOID. It says nothing of the card.";
-const ALONE: &str = "neither the card's server nor the slot's owner runs.";
+const ALONE: &str = "neither the card's server nor the slot's owner runs. While the card was served, 2 of the two did.";
+const NEVER: &str = "neither the card's server nor the slot's owner runs. While the card was served, 0 of the two did.";
+const UNKNOWN: &str = "nobody can say whether the card's server still runs.";
 const STILL: &str = "the Warden still runs.";
 const LAST: &str = "RAM diagnostic only. Nothing was started from the card. No login or retry.";
 
@@ -203,8 +208,8 @@ fn run(mut w: Made) -> (bool, Made) {
     let good = once(Some(CARD), &mut vec![0; 65536], &mut w);
     let end = w.said[w.said.len() - 3..].to_vec();
     assert_eq!((&end[0][..], &end[2][..]), (if good { RIGHT } else { VOID }, LAST));
-    if (w.others)(1) == Some(false) {
-        assert_eq!(end[1], if w.over { ALONE } else { STILL });
+    if (w.others)(1) == Some(0) && (w.others)(0) == Some(2) {
+        assert_eq!(end[1], if !w.over { STILL } else if w.closed.is_some() && w.serves { ALONE } else { NEVER });
     }
     assert_eq!(w.said.iter().filter(|s| s.contains("RIGHT")).count(), good as usize);
     (good, w)
@@ -290,11 +295,16 @@ fn only_an_end_with_nought_behind_the_close_makes_it_count() {
 #[test]
 fn nobody_outlives_the_warden() {
     const LIVES: &str = "THE CARD'S SERVER OR THE SLOT'S OWNER STILL RUNS, and no Warden does.";
-    let ends: [(fn(usize) -> Option<bool>, &str, usize); 4] = [
-        (|n| Some(n < 40), ALONE, 40),
-        (|_| Some(true), LIVES, 50),
-        (|_| None, "nobody can say whether the card's server still runs.", 1),
-        (|n| if n < 3 { Some(true) } else { None }, "nobody can say whether the card's server still runs.", 3),
+    let ends: [(fn(usize) -> Option<usize>, &str, usize); 8] = [
+        (|n| Some(if n < 40 { 2 } else { 0 }), ALONE, 40),
+        (|n| Some(if n == 0 { 1 } else { 0 }), "neither the card's server nor the slot's owner runs. While the card was served, 1 of the two did.", 1),
+        (|_| Some(2), LIVES, 50),
+        (|_| Some(1), LIVES, 50),
+        (|n| if n == 0 { Some(2) } else { None }, UNKNOWN, 1),
+        (|n| if n < 3 { Some(1) } else { None }, UNKNOWN, 3),
+        // The server was there and not seen: so it is not seen now either, and that is no proof.
+        (|_| Some(0), UNKNOWN, 1),
+        (|n| if n == 0 { None } else { Some(0) }, UNKNOWN, 1),
     ];
     let mut last = 0;
     for (others, line, asked) in ends {
@@ -307,7 +317,7 @@ fn nobody_outlives_the_warden() {
             }
         }
     }
-    assert!((39 + 50 + 2..39 + 50 + 2 + 4).contains(&last), "{last} pauses");
+    assert!((39 + 2 * 50 + 2..39 + 2 * 50 + 2 + 8).contains(&last), "{last} pauses");
     // One that ends a while after the verdict is waited for too.
     let (_, w) = void(Made { sizes: [0; 2], lingers: 3 * SECOND, ..made() });
     assert_eq!((w.asked, &w.said[w.said.len() - 2][..]), (1, ALONE));
@@ -488,7 +498,7 @@ fn the_makers_line_is_whole_or_nothing() {
     }
     let mut w = made();
     assert!(!once(None, &mut [0; 4096], &mut w));
-    assert_eq!((w.log.len(), &w.said[1..]), (0, &["the image does not say what is on the card.".into(), VOID.into(), ALONE.into(), LAST.into()][..]));
+    assert_eq!((w.log.len(), &w.said[1..]), (0, &["the image does not say what is on the card.".into(), VOID.into(), NEVER.into(), LAST.into()][..]));
 }
 
 #[test]

@@ -70,9 +70,9 @@ impl World for Machine {
             _ => Seen::Lost,
         }
     }
-    fn others(&mut self) -> Option<bool> {
+    fn others(&mut self) -> Option<usize> {
         let all = procs::list().ok()?;
-        Some(all.iter().any(|p| p.state != State::Zombie && matches!(&p.name[..], "cardfs" | "board-owner")))
+        Some(all.iter().filter(|p| p.state != State::Zombie && matches!(&p.name[..], "cardfs" | "board-owner")).count())
     }
     fn hear(&mut self, into: &mut [u8]) -> Heard {
         let Some(output) = self.output.as_mut() else { return Heard::Broken };
