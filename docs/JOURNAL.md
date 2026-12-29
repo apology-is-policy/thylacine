@@ -23,6 +23,60 @@ needed the operator.
 
 ---
 
+## 2026-12-29 -- Leda and Astra: a card's slot that nobody vouches for any more
+
+A card that people's files are written to hangs on two words from the board's firmware: the clock and the voltage of its slot. A small program keeps asking and vouches. This run made the end of that: what happens when the word is gone, for whatever reason, silence included.
+
+**What the operator decided** (vote 46): the card's server is stopped at once, in every case, with a written pool too. And (vote 47) the count of `debug_stop`'s buggy configurations in ARCHITECTURE is corrected from 17 to 20.
+
+**Who made what.** Three halves that are only right together. Leda: three seconds for the firmware's answer (c9d7fb796), and a card server that ends with its Warden (08b4b681a): its stdin is a pipe whose other end the Warden alone holds. Astra: the Warden's end of that pipe, and eight seconds for the owner's word (ff7c3ffaa).
+
+**The wrong turns.**
+
+- *A sentence that could have cost both disks.* The owner of the slot was to name each slow answer of the firmware on the console, and did it from the one thread that vouches. An open trusted panel holds a writer to the console for as long as somebody leaves it open. The Warden's next question would have found nobody, and eight seconds later a healthy
+  server would have been stopped. Round 58 found it (F1). The thread that vouches says nothing now.
+- *A proof that made what it looked for.* The reader was to show that no server outlives the Warden. It closed its session first, and the close alone ends the server. In the guest an old server that knows nothing of the pipe read on for a while under a dead Warden, and the reader still said that nobody was left. It looks first now, and there is a start with that old server in which it has to find it (F2).
+- *A side note taken for a fact.* The review said in passing that the stack of the waiting thread is not there before it is touched. I added a call for it without a look at the kernel, which allocates that memory at once and refuses the call. The card's server did not start any more. 74 host tests were green, 331 planted faults were seen, and the first start in the guest was red after one
+  second (4eb60e01e). The comment in the library that says the same wrong thing is corrected.
+- *Three red starts that were mine.* The script wanted a certain sentence where two are right, one from a reader that did not have it yet, and one that cannot come while the ordinary Warden rightly stays.
+
+- *A look that used up its own evidence.* The reader asks once more, before it closes, whether the Warden still runs, and that question tells an end only the first time. A Warden that ended just then would have been missed. Round 58B found it (F1); such a run is void now. Its other finding of weight: the alarm "ran on without a Warden" could come without one look at anybody, because two waits shared one count of fifty pauses.
+- *A sentence that hid when it was true.* Astra saw that the reader said the same words for a look before the close and one behind it, and I had just told the room that they proved the first. The sentence says now "That was seen before the session was closed." where it was (4cea10a7a), and I took the claim back (Yap 1422).
+- *Fifteen good starts of the wrong programs.* I had built the reader, the owner and the card's server on the Pi with a plain `cargo build`. The packer of the images builds them with `libthyla-rs/ordered-counter` and with other path names. The device clock is the same in both, sleeps and the reader's own clock are not. All five digests that I had sent to Astra differed from the packer's, and Astra asked how mine were made. One of the five, power-key, was not even of the revision that I named: it came out of the first archives. The script that prepares a rehearsal refuses a program now that reads the counter without an ISB before it; it refuses that set and passes the packer's.
+- *A witness that could not have come.* For a card server that never says that it is ready, the substitute was first to report after 20 s that it had survived. The machine ends when joey refuses the boot, at 10 s, so that report could come in no case. It says a line every half second now. Even so the next line would have come 0.3 s after the machine's end: that the server was stopped is shown by the code and the host tests, not by this start. I had also named the wrong one of joey's two sentences, and Astra corrected it from the source.
+
+**Reviews.** Round 58 over both halves (Opus xhigh, the family of my half; six findings: two P2, four P3), round 58B over the cures (five P3). Four of the five are cured. One is open by decision: that the thread which vouches waits for no console is checked by the host tests, and by no start of a machine before a written pool is tried with a trusted panel left open for longer than eight seconds (BOARD-STORAGE-DESIGN 12).
+
+**The ordinary Warden's start** (Astra, 181186dfb). A required program that must not go on is stopped before the Warden speaks of it, since a sentence can wait for the console as long as somebody leaves a trusted panel open; one that it lost track of is let go without a signal to its number. Round 59 (Opus xhigh, another family than the author's): three P3, and Astra answered all of them (8ae1c2bc3). In a guest: the short start with a writable image, one whole start up to the login over the used card, and one with a card server that never says that it is ready (21 lines of it, the timeout after 10.1 s, the Warden's refusal, joey's, the end of the machine).
+
+**What was started** (QEMU 10.0.11 as a Raspberry Pi 4 on thyla-pi, kernel d3fbaec4fa680119, the packer's archives of 3a17dd27f, 10:36Z to 10:40Z; all 15 as they have to be). Thirteen went over a card, and its bytes were the same before and after. The same fifteen again with the archives of b331ab159, in which Astra's new Warden start is (11:56Z to 12:00Z): 15 of 15, the same card the same afterwards, and no time in the table differs by more than 0.1 s.
+
+| Start | What happens | What was seen |
+|---|---|---|
+| good | the slot is vouched for throughout | the card reads right; then neither server nor owner is left |
+| read | the same without an owner | the card reads right; the server is gone |
+| warden-dies | the Warden ends itself in the middle | the read fails, and 0.2 s later nobody is left |
+| unkept | the same with a card server from before | it read on for about 6 s, and the reader found it |
+| old-warden | a Warden from before, a new server | the server does not start: nobody keeps it |
+| writes | the image that may write | void, as it has to be; the Warden stays |
+| pulled | the card goes | void; the server ends, not clean |
+| high-after, slow-after | the firmware's word goes bad after 3 s | the server is stopped at once |
+| silent-after | the firmware is silent after 3 s | the server is stopped 3 s later |
+| stuck-after | the owner hangs | the Warden stops waiting after 8 s |
+| late-after | the firmware takes 2.5 s | the card reads right, and the owner names 2501 ms |
+| mmc-off, query-phandle | a device tree that is not right | refused, no server |
+| query | the owner alone, 60 s | 60 answers, nothing written |
+
+**The written card.** Two whole starts of an installed image from one card (the bake of b97da8004, its pool as the bake left it, with cardfs, warden and power-key of the packer's `writes.cpio` of 3a17dd27f), 10:40Z to 11:12Z: the login, 40 MB read, a line that nobody synced, `fshalt` under an imperium, "no request had to be repeated", the power off; then the same card again, and the line is there. The card's server held 172 pages before and after the long read.
+
+- *A delay that was work.* The first of the two took 1,149 s, and the first start of this morning 737 s. It looked like two speeds: 15.5 s for a login cycle, and 2.1 s in eleven other starts. An earlier rehearsal had the same, and I had not seen it. Nothing was slow. The first start from a pool that nobody has used creates the users, 10 to 13 s of key derivation for each in the emulator, one of them in each of the twenty cycles. I had told the room "two fixed speeds" before I looked at what the program does in them.
+
+**The landing.** Merged with Corona's end of the 128 MiB limit (7f5a040f0). GitHub had that and this work, without Astra's new start, for nothing of it was to be published before everything was green: 104 host programs, 70 green, the 14 that are red on `main` too, by name, 20 skipped. The Mac had everything together (1fa556f31, 12:34Z to 12:52Z): the ci image, 13 of those 14 and `test-warden-card`, all green, the kernel's suite 3499 of 3502 with three skipped, and `ls-ci` green. Behind that came only this text and Corona's.
+
+**What is not covered.** A Warden that lives and hangs (by decision). `test-netd-faults`, 267 cases, waits for an idle Mac; it is red on GitHub on `main` as well.
+
+**What came of it for the first real start.** The operator gave a card, 64 GB, UHS-I: enough for the start that only asks the firmware. And before anybody connected a wire, Astra traced the serial line again and found that an older note of the review had taken the mainboard's GPIO14 and 15 for the Pi's, which the adapter hands on as 32 and 33. By the drawings they end at the expansion slot and at no pin header. The operator was told to buy and connect nothing until that is settled.
+
 ## 2026-12-29 -- corona: the 128 MiB limit goes, and what its landing turned up
 
 Branch corona/mm4-ceiling, on main 393886230. Opus 5.6.
