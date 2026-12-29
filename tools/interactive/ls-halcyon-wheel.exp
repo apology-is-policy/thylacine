@@ -229,10 +229,46 @@ key i
 shot left
 is end left 0 "and Insert mode is at the prompt again"
 
-# A program goes on while the reader is `up` steps in the history. That the first
-# picture was taken before it did is read from the bar and not from a clock: a
-# pause that was too short is tried again, twice as long.
-proc meanwhile {up said rows what} {
+# A listing is one row of many lines for the cursor, and with a name of it selected
+# the frame asks for that line alone. The name is twelve lines over the end, and is in
+# view all the time.
+typed "ls /bin\n"
+lc_within 60 {
+    -re {halcyond: status bar \d+ painted [^\r\n]*ls /bin"[^\r\n]*running false panes[^\r\n]*[\r\n]} {
+    }
+    -re {EXTINCTION:} {
+        lc_extinction_fail "the listing"
+    }
+    timeout {
+        lc_fail "the listing did not end"
+    }
+    eof {
+        lc_fail "EOF: the listing"
+    }
+}
+after 1500
+key esc
+shot listed
+key "b b b b b b b b b b b b"
+shot named
+if {[moved listed named] eq "0"} {
+    lc_fail "premise: no name is selected"
+}
+wheel up 1
+shot named1
+is named named1 $step "with a name of a listing selected a step up is one step"
+wheel up 1
+shot named2
+is named1 named2 $step "and so is the next"
+wheel down 1
+shot named3
+is named2 named3 [expr {-$step}] "and one down"
+key i
+
+# A program goes on after the first picture. That this was taken before it did is read
+# from the bar and not from a clock: a pause that was too short is tried again, twice as
+# long. In the pause `do` is done, in Normal mode if `normal`.
+proc paused {said normal do} {
     for {set pause 8} {1} {set pause [expr {2 * $pause}]} {
         if {$pause > 64} {
             lc_fail "premise: the program was never slower than two pictures"
@@ -240,7 +276,12 @@ proc meanwhile {up said rows what} {
         typed "sleep $pause; $said\n"
         running true "the pause begins"
         after 900
-        wheel up $up
+        if {$normal} {
+            key esc
+        }
+        foreach act $do {
+            {*}$act
+        }
         shot before
         set early 0
         lc_within 1 {
@@ -253,12 +294,29 @@ proc meanwhile {up said rows what} {
         if {!$early} {
             break
         }
+        if {$normal} {
+            key i
+        }
     }
     running false "the program is over"
     after 1500
     shot after
+}
+# The view of a reader who is `up` steps in the history stands.
+proc meanwhile {up said rows what {normal 0}} {
+    paused $said $normal [list [list wheel up $up]]
     is before after 0 $what $rows
 }
+
+# From the top of the history back to its end by a key: there the view follows again.
+paused "seq 261 270" 1 {{key g} {key shift+g}}
+set went [moved before after]
+if {![string is integer -strict $went] || $went >= 0} {
+    lc_fail "G goes to the end and what is said then is not followed: the text moved by $went"
+}
+lc_pass "G in Normal mode follows what is said from then on"
+key i
+
 meanwhile 5 "seq 201 230" 680 "what is said meanwhile does not move the view"
 wheel down 40
 shot tail
@@ -266,6 +324,11 @@ if {[moved before tail] eq "0"} {
     lc_fail "premise: nothing was said below the view"
 }
 lc_pass "and it is there at the end"
+meanwhile 5 "seq 231 260" 680 "nor does it in Normal mode" 1
+wheel up 1
+shot further
+is after further $step "and a step from there is one step"
+key i
 
 # After short commands, and one step from the end, the rows in view are still the
 # screen's own. They go into the history as more is said, each command into a
