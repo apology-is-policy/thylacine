@@ -2828,7 +2828,7 @@ again:
         notes_frame_end(p);
         notes_tail_unconsume_locked(p, t, direct, &popped);
         spin_unlock(&q->lock);
-        proc_wake_or_owe(&q->owed);
+        proc_wake_or_owe(&q->owed);     // as behind every put-back; here nobody saw it gone
         return false;
     }
 
@@ -2843,7 +2843,7 @@ again:
     if (pushed < NOTE_NAME_MAX) {
         notes_tail_unconsume_locked(p, t, direct, &popped);
         spin_unlock(&q->lock);
-        proc_wake_or_owe(&q->owed);
+        proc_wake_or_owe(&q->owed);     // the same
         return false;
     }
 

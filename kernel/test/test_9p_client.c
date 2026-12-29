@@ -9,6 +9,7 @@
 // error-propagation through Rlerror.
 
 #include "test.h"
+#include "test_ear.h"
 
 #include <thylacine/9p_attach.h>
 #include <thylacine/9p_client.h>
@@ -9668,6 +9669,80 @@ void test_9p_client_loom_sqpoll_parks_on_a_held_role(void) {
     TEST_EXPECT_EQ((u64)res, (u64)0, "fsync success");
     TEST_ASSERT(kdepth > 0u && kdepth + LOOM_KSTACK_IRQ <= THREAD_KSTACK_SIZE,
                 "the kthread's stack fits with an IRQ on top");
+}
+
+// What an op does for a ring tells the ring's sleepers, also where no completion comes of it: it
+// goes in flight, it completes, and with the chain's last entry gone nothing more can.
+static bool lts_answer(void) {
+    const u8 rfsync[7] = { 7, 0, 0, 0, (u8)P9_RFSYNC, (u8)g_rec_last_tag, (u8)(g_rec_last_tag >> 8) };
+    dy_inject(rfsync, 7u);
+    return p9_client_reader_pump_ready(fx_client()) == P9_PUMP_PROGRESS;
+}
+
+void test_9p_client_loom_each_step_tells_the_sleepers(void) {
+    TEST_EXPECT_EQ(dy_client_open(), 0, "client over mq");
+    struct Spoor *sp = dev9p_attach_client(fx_client(), 0);
+    struct Loom *l = sp ? loom_create(8, 16, false) : NULL;
+    rights_t rt = RIGHT_READ | RIGHT_WRITE;
+    const bool up = l && loom_register_handles(l, &sp, &rt, 1) == 0;
+    bool sent = false, went = false, came = false, over = false, read1 = false, read2 = false;
+    u32  tail[4] = { 99, 99, 99, 99 };
+    if (up) {
+        struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+        struct loom_sqe *sqes = (struct loom_sqe *)(l->ring_kva + l->sqe_off);
+        struct test_ear ear;
+        g_rec_hold = P9_TFSYNC;                     // the server answers by hand
+        cl_stage_sqe(l, 0, LOOM_OP_FSYNC, 0, 0, 0x5353535353535353ULL);
+        __atomic_store_n(&h->sq_tail, 1u, __ATOMIC_RELEASE);
+        test_ear_on(&ear, &l->cq_waiters);
+        sent    = loom_enter(l, 1, 0, LOOM_ENTER_NONBLOCK) == 1;
+        went    = test_ear_off(&ear);
+        tail[0] = l->cq_tail;
+
+        test_ear_on(&ear, &l->cq_waiters);
+        read1   = lts_answer();
+        came    = test_ear_off(&ear);
+        tail[1] = l->cq_tail;
+
+        cl_stage_sqe(l, 1, LOOM_OP_FSYNC, 0, 0, 0x5454545454545454ULL);
+        sqes[1].flags = LOOM_SQE_DRAIN;
+        __atomic_store_n(&h->sq_tail, 2u, __ATOMIC_RELEASE);
+        (void)loom_enter(l, 1, 0, LOOM_ENTER_NONBLOCK);
+        read2   = lts_answer();
+        tail[2] = l->cq_tail;
+        test_ear_on(&ear, &l->cq_waiters);
+        (void)loom_enter(l, 0, 0, LOOM_ENTER_NONBLOCK);
+        over    = test_ear_off(&ear);
+        tail[3] = l->cq_tail;
+    }
+    if (l) loom_unref(l);
+    dy_client_close();
+
+    TEST_ASSERT(up && sent, "an FSYNC ring over the mq client");
+    TEST_ASSERT(tail[0] == 0 && went, "an op in flight has posted nothing, and a sleeper hears of it");
+    TEST_ASSERT(read1 && tail[1] == 1 && came, "its completion is told");
+    TEST_ASSERT(read2 && tail[2] == 2, "control: a DRAIN op completes in the chain");
+    TEST_ASSERT(tail[3] == 2 && over, "its entry given back posts nothing, and is told");
+}
+
+// A session that dies tells who waits for its reader's role, which nobody will hand on now.
+void test_9p_client_death_tells_the_role_waiters(void) {
+    TEST_EXPECT_EQ(dy_client_open(), 0, "client over mq");
+    struct Rendez r;
+    struct p9_reader_hook hook;
+    rendez_init(&r);
+    poll_waiter_init(&hook.pw, &r);
+    hook.place = P9_HOOK_NONE;
+    dy_hold_reader(true);
+    const int  slept  = p9_client_reader_hook(fx_client(), &hook);
+    const bool queued = hook.place == P9_HOOK_ROLE && !hook.pw.ready;
+    p9_client_mark_devgone(fx_client());
+    const bool told = __atomic_load_n(&hook.pw.ready, __ATOMIC_ACQUIRE);
+    p9_client_reader_unhook(fx_client(), &hook);
+    dy_hold_reader(false);
+    dy_client_close();
+    TEST_ASSERT(slept != 0 && queued, "the role is held: the hook waits for it");
+    TEST_ASSERT(told, "the session's death tells it");
 }
 
 // The op threads the runner's sweep may find still running after their test:

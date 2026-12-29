@@ -33,6 +33,7 @@
 // wired (post-P2-Db; tracked as an open follow-up).
 
 #include "test.h"
+#include "test_ear.h"
 
 #include "../../arch/arm64/exception.h"  // PTY-4: struct exception_context + syscall_dispatch
 #include <thylacine/cons.h>       // #126: the drain-tap hooks the orphan-diag routing test uses
@@ -650,12 +651,10 @@ fail:
 //   deterministic by polling B to ZOMBIE before releasing A -- no timing
 //   dependence.
 //
-//   Coverage boundary: this does NOT place init BLOCKED in wait_pid at the
-//   instant of adoption (where the wakeup is what releases it) -- that needs
-//   init to already hold an alive child. A lost wake there surfaces as a
-//   reap-hang caught by the boot timeout; the wake is the same child_waiters
-//   primitive every exits() uses (no-lost-wake argument at the g_proc_table_-
-//   lock header). Left as a reasoned residual.
+//   init is not BLOCKED in wait_pid at the instant of adoption, where the wakeup
+//   is what releases it: that needs init to already hold an alive child. An ear
+//   on init's child_waiters stands there instead. A's own exit wakes A's parent,
+//   which is the boot thread's Proc and not init, so only the adoption is heard.
 // =============================================================================
 
 static volatile u32 g_otz_go;          // boot → init_sim may reap + exit
@@ -719,11 +718,17 @@ void test_proc_orphan_reparent_zombie_to_init(void) {
 
     // B is ZOMBIE; release A. A exits → proc_reparent_children moves the
     // ZOMBIE B to init_sim (the adopted_zombie path).
+    struct test_ear ear;
+    test_ear_on(&ear, &init_sim->child_waiters);
     __atomic_store_n(&g_otz_a_go, 1u, __ATOMIC_RELEASE);
 
     int st = -1;
     int r = wait_pid_for(parent_pid, 0, &st);
+    // The walk of the list comes after the hold that made A a zombie.
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&ear.pw.ready, __ATOMIC_ACQUIRE));
+    const bool told = test_ear_off(&ear);
     OTI_CHECK(r == parent_pid, "reap the orphaning parent by pid");
+    OTI_CHECK(told, "the adoption of a zombie told init's waiters");
 
     // B is now a ZOMBIE child of init_sim, still unreaped (init_sim gated).
     OTI_CHECK(b->parent == init_sim,
@@ -1847,6 +1852,41 @@ void test_proc_job_stop_owner_algebra(void) {
     legate_drop_linked(p);
 }
 
+// A stop and a continue each tell whoever waits for the child, and a continue also whoever
+// waits in the child itself: a held spawn there asks again. The live test below cannot see one
+// that is lost, since its parent finds the report when it comes to look.
+void test_proc_job_steps_tell_the_waiters(void) {
+    struct Proc *par = proc_alloc(), *m = proc_alloc();
+    TEST_ASSERT(par != NULL && m != NULL, "proc_alloc");
+    m->sid  = (u32)par->pid;              // the parent anchors its group, as above
+    m->pgid = (u32)m->pid;
+    static struct Thread th;              // zeroed, as above
+    th.magic = THREAD_MAGIC;
+    m->threads = &th;
+    proc_test_link(par);
+    proc_test_link_child(par, m);
+
+    struct test_ear outside, inside;
+    test_ear_on(&outside, &par->child_waiters);
+    const int  stopped   = proc_job_stop_pgrp(m->pgid);
+    const bool stop_told = test_ear_off(&outside);
+    test_ear_on(&outside, &par->child_waiters);
+    test_ear_on(&inside, &m->child_waiters);
+    const int  went_on   = proc_job_cont_pgrp(m->pgid);
+    const bool cont_told = test_ear_off(&outside), own_told = test_ear_off(&inside);
+    const bool reported  = m->cont_report_pending;
+
+    m->threads = NULL;
+    legate_drop_linked(m);
+    legate_drop_linked(par);
+    TEST_EXPECT_EQ(stopped, 1, "the member is stopped");
+    TEST_ASSERT(stop_told, "the stop tells the parent's waiters");
+    TEST_EXPECT_EQ(went_on, 1, "the member goes on");
+    TEST_ASSERT(reported, "its continue is there to be reported");
+    TEST_ASSERT(cont_told, "the continue tells the parent's waiters");
+    TEST_ASSERT(own_told, "and those that wait in the member");
+}
+
 // The live end-to-end: a REAL child blocked in a tsleep gets job-stopped
 // (the deliver cascade wakes it -> the sleep detour parks it on its own
 // debug_rendez -- the 8c-2 machinery driven by the JOB owner), the parent's
@@ -2881,4 +2921,39 @@ void test_proc_kill_forces_final_close(void) {
     TEST_ASSERT(!c_wrap, "a second termination through the wrapper never forces");
     TEST_ASSERT(d_closing, "a first kill that finds the final close under way forces it");
     TEST_ASSERT(!e_hangup, "a hangup that finds it does not");
+}
+
+// The threads of a Proc build an image one at a time: who waits for the turn has it when it is
+// given back, and nothing else would tell it.
+static volatile u32  g_turn_step;
+static volatile bool g_turn_exited;
+
+static void turn_entry(void) {
+    g_turn_step = 1u;
+    if (proc_exec_turn_take(kproc()) == 0) {
+        g_turn_step = 2u;
+        proc_exec_turn_give(kproc());
+    }
+    test_kthread_park_terminal(&g_turn_exited);
+}
+
+void test_proc_exec_turn_is_handed_on(void) {
+    TEST_EXPECT_EQ(proc_exec_turn_take(kproc()), 0, "the turn is free");
+    g_turn_step   = 0u;
+    g_turn_exited = false;
+    struct Thread *t = test_kthread_create(turn_entry);
+    if (!t) proc_exec_turn_give(kproc());
+    TEST_ASSERT(t != NULL, "a second thread");
+    ready(t);
+    TEST_YIELD_UNTIL_SOFT(g_turn_step == 1u && !poll_waiter_list_empty(&kproc()->exec_waiters) &&
+                          __atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING);
+    const bool waits = g_turn_step == 1u && !poll_waiter_list_empty(&kproc()->exec_waiters) &&
+                       __atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING;
+    proc_exec_turn_give(kproc());
+    TEST_YIELD_UNTIL_SOFT(g_turn_exited);
+    const bool had = g_turn_exited && g_turn_step == 2u;
+    if (!g_turn_exited) poll_waiter_list_wake(&kproc()->exec_waiters);
+    if (!test_kthread_join_free(t, &g_turn_exited)) return;
+    TEST_ASSERT(waits, "it sleeps while the turn is taken");
+    TEST_ASSERT(had, "given back, the turn is its own");
 }

@@ -191,6 +191,8 @@ void sched_mark_tick_armed(void);
 // Undo it on this secondary (its timer base must be empty); read it for any CPU.
 void sched_test_clear_tick_armed(void);
 bool sched_test_tick_armed(unsigned cpu);
+// Timed sleeps since the last call that their deadline ended with the condition met, and the last one's condition.
+u32 sched_rescued_take_for_test(int (**cond)(void *arg));
 #endif // KERNEL_TESTS
 void sched_idle_park(bool tickless);
 
@@ -209,6 +211,10 @@ void sched_set_notify_enabled(bool enabled);
 // for it (Linux's kick_process). Unlocked reads; the tick bounds a miss. Gated
 // by the notify toggle above, so the in-kernel tests send nothing.
 void sched_kick_thread(struct Thread *t);
+#ifdef KERNEL_TESTS
+// Watch `t` (NULL ends it); how often a kick was asked for the one watched until now.
+u32 sched_kick_watch_for_test(struct Thread *t);
+#endif
 
 // Yield the CPU.
 //

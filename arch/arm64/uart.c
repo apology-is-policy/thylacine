@@ -432,6 +432,7 @@ void uart_test_tx_stall(bool on) {
         __atomic_store_n(&g_uart_tx_test_stalled, false, __ATOMIC_RELAXED);
         g_uart_tx_sink = 0;
         g_uart_tx_sink_behind = 0;
+        __atomic_store_n(&g_uart_tx_sink_room, 0u, __ATOMIC_RELAXED);
     }
 }
 
@@ -446,6 +447,10 @@ void uart_test_tx_sink(uint32_t a_wait, void (*behind)(void)) {
     __atomic_store_n(&g_uart_tx_sunk, 0u, __ATOMIC_RELAXED);
     g_uart_tx_sink_behind = behind;
     g_uart_tx_sink = a_wait;
+}
+
+void uart_test_tx_takes(uint32_t n) {
+    __atomic_store_n(&g_uart_tx_sink_room, n, __ATOMIC_RELAXED);
 }
 
 uint32_t uart_test_tx_sunk(uint8_t *out, uint32_t n) {
