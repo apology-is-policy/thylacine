@@ -71,6 +71,13 @@ by EOF and successful service exit. A timed wait without clock progress
 voids the run. The first program must close its service connection and
 check Warden's own exit before accepting data.
 
+Report missing or malformed provider properties with the checked path,
+and wrong cells with their length and up to 32 bytes of hex. Never emit
+raw property data to the console. After a failure unwind the server
+first. Only on owner stdout hangup, poll its tracked PID for up to one
+second to let its error report finish. Reaping or losing the PID removes
+it from cleanup. This cannot change failure into success or retry a grant.
+
 On a closed reply pipe identify the owner or cardfs and the expected
 READY or SAME. Incomplete lines followed by EOF fail just like immediate
 EOF. A malformed line remains a separate error. Neither path retries,

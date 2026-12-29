@@ -48,8 +48,6 @@
 
 #![no_std]
 
-mod board;
-mod card;
 
 extern crate alloc;
 
@@ -87,6 +85,8 @@ macro_rules! say {
     }};
 }
 
+mod board;
+mod card;
 pub mod cm4;
 
 /// The compiled-in bind database (v1.0). Each entry is a section-6 manifest; the

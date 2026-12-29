@@ -32,6 +32,32 @@ fn bind(manifest: &str, node: &DeviceNode) -> Result<Binding> {
     Ok(Binding { driver, grant })
 }
 
+// Print only fixed or component-checked paths and a bounded hex prefix.
+// Device tree bytes can contain control characters. The largest expected
+// cell vector is the eight-word DMA translation.
+fn mismatch(path: &str, raw: &[u8]) {
+    say!(
+        "warden: /hw{} has {} bytes, starts {:02x?}",
+        path,
+        raw.len(),
+        &raw[..raw.len().min(32)]
+    );
+}
+
+fn provider_node(t: &impl Tree, node: &str, compat: &[u8]) -> Result<()> {
+    if !t.enabled(node)? {
+        say!("warden: disabled /hw{}/status", node);
+        return Err("disabled CM4 provider");
+    }
+    let path = format!("{node}/compatible");
+    let raw = t.required(&path)?;
+    if raw != compat {
+        mismatch(&path, &raw);
+        return Err("wrong CM4 provider");
+    }
+    Ok(())
+}
+
 fn cells(t: &impl Tree, path: &str, expected: &[u32]) -> Result<()> {
     let raw = t.required(path)?;
     if raw.len() != expected.len() * 4
@@ -40,6 +66,7 @@ fn cells(t: &impl Tree, path: &str, expected: &[u32]) -> Result<()> {
             .zip(expected)
             .all(|(a, b)| a == b.to_be_bytes())
     {
+        mismatch(path, &raw);
         return Err("wrong CM4 provider cells");
     }
     Ok(())
@@ -59,11 +86,16 @@ impl Links {
             let a = t.prop(&format!("{path}/phandle"))?;
             let b = t.prop(&format!("{path}/linux,phandle"))?;
             if a.is_some() && b.is_some() && a != b {
+                say!("warden: conflicting phandles at /hw{}", path);
                 return Err("conflicting phandles");
             }
             if let Some(raw) = a.or(b) {
-                let id = u32::from_be_bytes(raw.try_into().map_err(|_| "bad phandle")?);
+                let id = u32::from_be_bytes(raw.try_into().map_err(|_| {
+                    say!("warden: bad phandle at /hw{}", path);
+                    "bad phandle"
+                })?);
                 if id == 0 || id == u32::MAX {
+                    say!("warden: reserved phandle at /hw{}", path);
                     return Err("reserved phandle");
                 }
                 links.push((id, path.clone()));
@@ -78,21 +110,27 @@ impl Links {
             }
         }
         links.sort_unstable_by_key(|e| e.0);
-        if links.windows(2).any(|p| p[0].0 == p[1].0) {
+        if let Some(pair) = links.windows(2).find(|p| p[0].0 == p[1].0) {
+            say!(
+                "warden: duplicate phandle at /hw{} and /hw{}",
+                pair[0].1,
+                pair[1].1
+            );
             return Err("ambiguous CM4 provider");
         }
         Ok(Self(links))
     }
 
     fn id(&self, t: &impl Tree, node: &str, compat: &[u8]) -> Result<u32> {
-        if !t.enabled(node)? || t.required(&format!("{node}/compatible"))? != compat {
-            return Err("wrong or disabled CM4 provider");
-        }
+        provider_node(t, node, compat)?;
         self.0
             .iter()
             .find(|e| e.1 == node)
             .map(|e| e.0)
-            .ok_or("no CM4 provider phandle")
+            .ok_or_else(|| {
+                say!("warden: no phandle for /hw{}", node);
+                "no CM4 provider phandle"
+            })
     }
 }
 
@@ -101,17 +139,19 @@ impl Links {
 fn property_window(t: &impl Tree) -> Result<(u64, u64)> {
     let reg = t.required("/soc/mailbox@7e00b880/reg")?;
     if reg.len() != 8 {
+        mismatch("/soc/mailbox@7e00b880/reg", &reg);
         return Err("bad mailbox register tuple");
     }
     let at = u32::from_be_bytes(reg[..4].try_into().unwrap()) as u64;
     let size = u32::from_be_bytes(reg[4..].try_into().unwrap()) as u64;
     if (at, size) != (0x7e00b880, 0x40) {
+        mismatch("/soc/mailbox@7e00b880/reg", &reg);
         return Err("wrong mailbox registers");
     }
     let page = at & !4095;
     let raw = t.required("/soc/ranges")?;
     let mut found = None;
-    const BAD: &str = "bad mailbox translation";
+    const BAD: &str = "bad mailbox translation in /hw/soc/ranges";
     if raw.len() % 16 != 0 {
         return Err(BAD);
     }
@@ -139,6 +179,7 @@ fn property_window(t: &impl Tree) -> Result<(u64, u64)> {
 fn slot(t: &impl Tree, links: &Links) -> Result<Binding> {
     let host = card::discover(t)?;
     if host.resources.reg != [(u64::from(emc1::CONTROLLER), 0x100)] {
+        say!("warden: check /hw{}/reg and its bus ranges", host.label);
         return Err("wrong CM4 slot");
     }
     let clock = links.id(t, "/soc/cprman@7e101000", b"brcm,bcm2711-cprman\0")?;
@@ -180,13 +221,12 @@ fn provider(t: &impl Tree) -> Result<(Binding, Links)> {
     if t.prop(card::QEMU_READ)?.is_some() {
         return Err("emulator marker in a physical image");
     }
-    if !t.enabled("/soc")?
-        || t.required("/soc/compatible")? != b"simple-bus\0"
-        || !t.enabled("/soc/firmware")?
-        || t.required("/soc/firmware/compatible")? != b"raspberrypi,bcm2835-firmware\0simple-mfd\0"
-    {
-        return Err("wrong CM4 firmware bus");
-    }
+    provider_node(t, "/soc", b"simple-bus\0")?;
+    provider_node(
+        t,
+        "/soc/firmware",
+        b"raspberrypi,bcm2835-firmware\0simple-mfd\0",
+    )?;
     cells(t, "/soc/#address-cells", &[1])?;
     cells(t, "/soc/#size-cells", &[1])?;
     // The owner uses only the low RAM alias. Accept the measured layout

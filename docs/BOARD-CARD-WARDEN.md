@@ -410,6 +410,13 @@ The owner allocates one object. Once told to this driver, its address
 stays set aside on final release even if firmware could still write it
 (BOARD-MEMORY-DESIGN section 20).
 
+On refusal, keep the first Warden line naming the failing property.
+A missing provider property names its path under `/hw`. For wrong cells
+the line gives the length and first 32 bytes in hex, enough for even
+the two DMA ranges. Compare those bytes with the tree passed to this
+boot. The Linux tree is a reference, especially for wiring. Its phandle
+numbers need not match.
+
 ### Then compare without writing
 
 Build the `cm4-read` example for the physical comparison only. It calls
@@ -454,7 +461,11 @@ the keeper and grants it POWER and TCB_DIAL with empty hardware rights.
 
 Targeted waits retire exited PIDs. A wait error drops the uncertain PID
 from cleanup. Unwinding attempts to stop the server before the owner and
-the keeper. A failed kill can leave a child alive. Never grant a replacement
+the keeper. If the owner hung up before explaining its refusal, stop
+the card server immediately and give the owner up to a second to finish.
+Check only its PID and only while tracked. A stalled clock cuts that
+wait short. No grace applies to an open pipe or a successful run. This
+cannot guarantee delivery to a blocked console. A failed kill can leave a child alive. Never grant a replacement
 or continue to another trial within that boot. The watch detects loss
 after the fact and cannot prove stability between samples.
 
@@ -578,6 +589,18 @@ It does not exercise the physical slot, owner handshake or firmware.
 An EOF used to produce the same message as malformed bytes. Warden
 now names the pipe and the reply still outstanding. A closed pipe need
 not mean an exited process. The failure and cleanup paths stay the same.
+
+### Review 57A, first diagnostic
+
+In the Warden host transcript a withdrawn owner may exit with an error
+200 ms after the server stops. A silent process with the same hangup
+is stopped at one second. Both runs fail. A clock stall and an EOF
+before readiness are separate cases. The expired-reply assertion first
+counted the new zero-time hangup check as another wait. It now checks
+the poll count and elapsed time. The failed run and its correction are
+host evidence only. The provider tests remove and corrupt each additional
+clock, supply and bus property before any launch. They also check the
+hex limit with a 4096-byte property containing escape characters.
 
 ## Verification and remaining work
 

@@ -82,7 +82,17 @@ pub trait Tree {
     fn dirs(&self, path: &str) -> Result<Vec<String>>;
 
     fn required(&self, path: &str) -> Result<Vec<u8>> {
-        self.prop(path)?.ok_or("missing device tree property")
+        match self.prop(path) {
+            Ok(Some(bytes)) => Ok(bytes),
+            Ok(None) => {
+                say!("warden: missing /hw{}", path);
+                Err("missing device tree property")
+            }
+            Err(why) => {
+                say!("warden: cannot read /hw{}", path);
+                Err(why)
+            }
+        }
     }
 
     fn enabled(&self, node: &str) -> Result<bool> {
@@ -93,9 +103,12 @@ pub trait Tree {
     }
 
     fn widths(&self, node: &str) -> Result<()> {
-        if self.required(&format!("{node}/#address-cells"))? != 2u32.to_be_bytes()
-            || self.required(&format!("{node}/#size-cells"))? != 1u32.to_be_bytes()
-        {
+        if self.required(&format!("{node}/#address-cells"))? != 2u32.to_be_bytes() {
+            say!("warden: wrong /hw{}/#address-cells", node);
+            return Err("unsupported address or size cells");
+        }
+        if self.required(&format!("{node}/#size-cells"))? != 1u32.to_be_bytes() {
+            say!("warden: wrong /hw{}/#size-cells", node);
             return Err("unsupported address or size cells");
         }
         Ok(())
@@ -187,6 +200,7 @@ pub(super) fn board(t: &impl Tree) -> Result<()> {
         || root.last() != Some(&0)
         || !t.enabled("")?
     {
+        say!("warden: check /hw/compatible and /hw/status");
         return Err("expected an enabled BCM2711 CM4");
     }
     t.widths("")
@@ -205,6 +219,7 @@ pub(super) fn discover(t: &impl Tree) -> Result<DeviceNode> {
             continue;
         }
         if t.required(&format!("{bus}/compatible"))? != b"simple-bus\0" {
+            say!("warden: wrong /hw{}/compatible", bus);
             return Err("expected an EMMC2 simple bus");
         }
         t.widths(&bus)?;
@@ -221,13 +236,15 @@ pub(super) fn discover(t: &impl Tree) -> Result<DeviceNode> {
             if host.is_some() {
                 return Err("multiple enabled EMMC2 hosts");
             }
-            let window = translate(&ranges, &t.required(&format!("{path}/reg"))?)?;
+            let window = translate(&ranges, &t.required(&format!("{path}/reg"))?)
+                .inspect_err(|_| say!("warden: check /hw{}/ranges and /hw{}/reg", bus, path))?;
             host = Some((path, window));
         }
     }
     let (path, window) = host.ok_or("no enabled EMMC2 host")?;
     // Compare the alias as bytes. Never use an alias as a path to open.
     if t.required("/aliases/mmc0")? != format!("{path}\0").as_bytes() {
+        say!("warden: /hw/aliases/mmc0 does not name {}", path);
         return Err("mmc0 does not identify this controller");
     }
     Ok(DeviceNode::from_compatible(

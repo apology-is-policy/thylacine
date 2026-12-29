@@ -1,7 +1,5 @@
 // Host doubles for tools/test-warden-card.py. Each test has its own transcript.
 extern crate alloc;
-mod board;
-mod card;
 
 use libdriver::manifest::{SERVES_NONE, SHUTDOWN_KEEPER};
 use libdriver::resource;
@@ -343,6 +341,8 @@ fn mode() -> &'static str {
 macro_rules! say {
     ($($a:tt)*) => {{ let s = format!($($a)*); crate::event(|l| l.messages.push_str(&s)); }}
 }
+mod board;
+mod card;
 mod cm4;
 #[path = "warden-owner.rs"]
 mod owner;

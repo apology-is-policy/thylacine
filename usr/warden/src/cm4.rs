@@ -193,6 +193,48 @@ fn exchange(
     }
 }
 
+// A record owner withdraws stdout before explaining a refusal on the
+// console. The card server lives inside run, so its stop always precedes
+// this grace period. A hung-up pipe stays hung up even after reading EOF.
+// Never signal a PID that ended or whose targeted wait failed.
+fn with_owner(child: Child, run: impl FnOnce(&mut Watch, &mut File) -> Result<()>) -> Result<()> {
+    let mut owner = Watch::new(child);
+    let mut output = owner.output()?;
+    let result = run(&mut owner, &mut output);
+    if result.is_err() && owner.0.is_some() {
+        let _ = finish_report(&mut owner, &output);
+    }
+    result
+}
+
+fn finish_report(owner: &mut Watch, output: &File) -> Result<()> {
+    let mut ps = PollSet::with_capacity(1);
+    ps.add(output, PollEvents::READ);
+    if !ps
+        .poll(PollTimeout::Zero)
+        .map_err(|_| "cannot check withdrawal")?
+        .any(|e| e.is_hup())
+    {
+        return Ok(());
+    }
+    let mut until = Deadline::new(1_000)?;
+    // Bound attempts as well as time, even on repeated early wakeups.
+    for _ in 0..1_000u32.div_ceil(READY_POLL_MS) {
+        if owner.ended()? {
+            return Ok(());
+        }
+        let ms = until.left()?;
+        sleep(Duration::from_millis(u64::from(ms))).map_err(|_| "owner wait failed")?;
+        let now = monotonic_ns();
+        if now <= until.last {
+            return Err("owner wait clock stalled");
+        }
+        until.last = now;
+    }
+    owner.ended()?;
+    Ok(())
+}
+
 // The first diagnostic has neither an inherited descriptor nor a card
 // grant. READY means the diagnostic began. Only its exit ends the run.
 fn ask() -> Result<()> {
@@ -204,31 +246,25 @@ fn ask() -> Result<()> {
         b.grant.dma_max
     );
     let mut start = Deadline::new(READY_WAIT_MS)?;
-    let mut owner = Watch::new(
-        spawn_driver(&b.driver, &b.grant, false, &["ask-only".into()])
-            .map_err(|_| "cannot start board diagnostic")?,
-    );
-    let mut stdout = owner.output()?;
-    exchange(
-        &mut start,
-        &mut stdout,
-        Reply::OwnerReady,
-        None,
-        None,
-        || owner.live(),
-    )?;
-    let mut run = Deadline::new(75_000)?;
-    while !owner.ended()? {
-        let ms = run.left()?;
-        let before = run.last;
-        sleep(Duration::from_millis(u64::from(ms))).map_err(|_| "diagnostic wait failed")?;
-        run.left()?;
-        if run.last == before {
-            return Err("diagnostic clock stalled");
+    let child = spawn_driver(&b.driver, &b.grant, false, &["ask-only".into()])
+        .map_err(|_| "cannot start board diagnostic")?;
+    with_owner(child, |owner, stdout| {
+        exchange(&mut start, stdout, Reply::OwnerReady, None, None, || {
+            owner.live()
+        })?;
+        let mut run = Deadline::new(75_000)?;
+        while !owner.ended()? {
+            let ms = run.left()?;
+            let before = run.last;
+            sleep(Duration::from_millis(u64::from(ms))).map_err(|_| "diagnostic wait failed")?;
+            run.left()?;
+            if run.last == before {
+                return Err("diagnostic clock stalled");
+            }
         }
-    }
-    run.left()?;
-    Ok(())
+        run.left()?;
+        Ok(())
+    })
 }
 
 pub fn ask_only() -> i64 {
@@ -317,32 +353,33 @@ fn compare() -> Result<()> {
     );
     cmd.stdin(Stdio::Piped).inherit_fd(writer.as_raw_fd());
     let mut start = Deadline::new(READY_WAIT_MS)?;
-    let mut owner = Watch::new(cmd.spawn().map_err(|_| "cannot start owner")?);
+    let child = cmd.spawn().map_err(|_| "cannot start owner")?;
     drop(writer);
-    let mut output = owner.output()?;
-    let words = exchange(
-        &mut start,
-        &mut output,
-        Reply::OwnerReady,
-        Some((&mut reader, base)),
-        None,
-        || {
-            keeper.live()?;
-            owner.live()
-        },
-    )?
-    .ok_or("no owner record")?
-    .map(String::from);
-    drop(reader);
-    say!(
-        "warden: cardfs mmio={:#x}+0x100 irq=none dma=none restart=never read-only",
-        base
-    );
-    quiet(&output)?;
-    keeper.live()?;
-    owner.live()?;
-    start.left()?;
-    serve_read(&mut keeper, &slot, words, Some((&mut owner, &mut output)))
+    with_owner(child, |owner, output| {
+        let words = exchange(
+            &mut start,
+            output,
+            Reply::OwnerReady,
+            Some((&mut reader, base)),
+            None,
+            || {
+                keeper.live()?;
+                owner.live()
+            },
+        )?
+        .ok_or("no owner record")?
+        .map(String::from);
+        drop(reader);
+        say!(
+            "warden: cardfs mmio={:#x}+0x100 irq=none dma=none restart=never read-only",
+            base
+        );
+        quiet(output)?;
+        keeper.live()?;
+        owner.live()?;
+        start.left()?;
+        serve_read(&mut keeper, &slot, words, Some((owner, output)))
+    })
 }
 
 // Only the separate rehearsal entry can supply the synthetic rate.

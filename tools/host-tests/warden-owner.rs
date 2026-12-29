@@ -13,6 +13,7 @@ struct Run {
     now: u64,
     launches: Vec<i32>,
     stops: Vec<i32>,
+    stop_times: Vec<(i32, u64)>,
     reaped: Vec<i32>,
     pipes: BTreeMap<i32, VecDeque<Vec<u8>>>,
     writer_closed: bool,
@@ -36,7 +37,10 @@ pub(super) fn monotonic_ns() -> u64 {
 }
 pub(super) fn sleep(delay: Duration) -> Result<(), ()> {
     step(|r| {
-        if matches!(mode(), "board-ask-frozen" | "board-sim-stalled") {
+        if matches!(
+            mode(),
+            "board-ask-frozen" | "board-sim-stalled" | "board-report-stalled"
+        ) {
             assert!(!r.sleeping, "continued sleeping on a frozen clock");
             r.sleeping = true;
             return;
@@ -84,6 +88,10 @@ impl Read for File {
                 if bytes.is_empty() {
                     r.eof = true;
                 }
+            }
+            if fd == 6 && bytes.is_empty() {
+                // Pipe hangup remains observable even after EOF was read.
+                r.pipes.get_mut(&6).unwrap().push_front(vec![]);
             }
             if fd == 7 && mode() == "board-unsolicited" {
                 r.pipes.get_mut(&6).unwrap().push_back(b"SAME\n".to_vec());
@@ -300,7 +308,10 @@ pub(super) fn spawn(cmd: &Command) -> Result<Child, ()> {
             assert_eq!((input.least, input.most, ro), rate);
             child.pid = SERVER;
             child.stdout = Some(File(vec![7]));
-            if mode() == "board-probe-hup" {
+            if matches!(
+                mode(),
+                "board-probe-hup" | "board-report" | "board-report-stalled"
+            ) {
                 r.pipes.get_mut(&6).unwrap().push_back(vec![]);
             }
             if mode() == "board-server-spawn" {
@@ -336,7 +347,8 @@ pub(super) fn check(pid: i32) -> Result<Option<ExitStatus>, ()> {
     step(|r| {
         assert!(!r.reaped.contains(&pid));
         let exit = match (pid, mode()) {
-            (OWNER, "board-ask") => r.sleeping,
+            (OWNER, "board-ask" | "board-ask-eof") => r.sleeping,
+            (OWNER, "board-report") => r.now >= 201_000_000,
             (OWNER, "board-ask-timeout") => false,
             (OWNER, "board-dead") => r.eof,
             (OWNER, "board-lost") if r.eof => {
@@ -358,7 +370,7 @@ pub(super) fn check(pid: i32) -> Result<Option<ExitStatus>, ()> {
         r.reaped.push(pid);
         Ok(Some(ExitStatus(i32::from(matches!(
             mode(),
-            "board-server-error" | "board-sim-error"
+            "board-server-error" | "board-sim-error" | "board-report"
         )))))
     })
 }
@@ -366,6 +378,7 @@ pub(super) fn kill(pid: i32) -> Result<(), ()> {
     step(|r| {
         assert!(!r.reaped.contains(&pid));
         r.stops.push(pid);
+        r.stop_times.push((pid, r.now));
         Ok(())
     })
 }
@@ -509,7 +522,9 @@ fn require_exact_record_and_live_owner() {
         assert!(!r.launches.contains(&SERVER) && !r.published, "{case}");
         assert!(r.writer_closed, "{case}");
         if case == "board-late" {
-            assert_eq!(r.polls, 1);
+            // One expired timed poll and the zero-time HUP check on failure.
+            assert_eq!(r.polls, 2);
+            assert_eq!(r.now, 10_001_000_000);
         }
     }
 }
@@ -550,9 +565,27 @@ fn closing_stdout_revokes_a_live_owner() {
         let (rc, r) = start(&ram(), case, 16, 6, true);
         assert_eq!(rc, 1, "{case}");
         assert_eq!(r.published, case == "board-watch-hup");
-        assert_eq!(r.now, 1_000_000, "{case}");
+        assert_eq!(r.stop_times[0], (SERVER, 1_000_000), "{case}");
+        assert_eq!(r.stop_times[1], (OWNER, 1_001_000_000), "{case}");
         assert_eq!(r.stops, [SERVER, OWNER, KEY], "{case}");
     }
+}
+
+#[test]
+fn withdrawal_allows_a_bounded_report() {
+    let (rc, r) = start(&ram(), "board-report", 16, 6, true);
+    assert_eq!(rc, 1);
+    assert!(!r.published);
+    assert_eq!(r.stop_times, [(SERVER, 1_000_000), (KEY, 201_000_000)]);
+    assert_eq!(r.reaped, [SERVER, OWNER, KEY]);
+    let (rc, r) = start(&ram(), "board-report-stalled", 16, 6, true);
+    assert_eq!(rc, 1);
+    assert!(r.sleeping);
+    assert_eq!(r.stops, [SERVER, OWNER, KEY]);
+    let (rc, r) = start(&ram(), "board-ask-eof", 16, 6, true);
+    assert_eq!(rc, 1);
+    assert_eq!(r.reaped, [OWNER]);
+    assert!(r.stops.is_empty());
 }
 
 #[test]
@@ -616,6 +649,44 @@ fn scope_of_the_board_grants() {
         let (rc, r) = start(&bad, "board-bad", 16, 6, false);
         assert!(rc == 1 && r.launches.is_empty(), "{field}");
     }
+}
+
+#[test]
+fn bad_providers_identify_the_property_before_launch() {
+    let t = ram();
+    for field in [
+        "/soc/compatible",
+        "/soc/#size-cells",
+        "/soc/firmware/compatible",
+        "/soc/cprman@7e101000/reg",
+        "/soc/cprman@7e101000/#clock-cells",
+        "/sd_vcc_reg/enable-active-high",
+        "/sd_vcc_reg/regulator-min-microvolt",
+        "/sd_vcc_reg/regulator-max-microvolt",
+        "/sd_io_1v8_reg/regulator-min-microvolt",
+        "/sd_io_1v8_reg/regulator-max-microvolt",
+    ] {
+        let mut bad = t.clone();
+        assert!(bad.props.remove(field).is_some());
+        let (rc, r) = start(&bad, "board-bad", 16, 6, false);
+        assert!(rc == 1 && r.launches.is_empty(), "{field}");
+        assert!(event(|l| l.messages.contains(field)), "{field}");
+        bad.props.insert(field.into(), vec![0xde, 0xad, 0xbe, 0xef]);
+        let (rc, r) = start(&bad, "board-bad", 16, 6, false);
+        assert!(rc == 1 && r.launches.is_empty(), "{field}");
+        assert!(
+            event(|l| l.messages.contains(field) && l.messages.contains("[de, ad, be, ef]")),
+            "{field}"
+        );
+    }
+    let mut bad = t;
+    bad.props.insert("/soc/#size-cells".into(), vec![27; 4096]);
+    assert_eq!(start(&bad, "board-bad", 16, 6, false).0, 1);
+    event(|l| {
+        assert!(l.messages.contains("4096 bytes"));
+        assert!(!l.messages.contains('\x1b'));
+        assert_eq!(l.messages.matches("1b").count(), 32);
+    });
 }
 
 #[test]
