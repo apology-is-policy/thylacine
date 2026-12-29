@@ -1,5 +1,5 @@
-# tools/stratum-src.sh -- where Stratum's source tree is, whether it is the tree, and
-# whether a build dir is its.
+# tools/stratum-src.sh -- where Stratum's source tree is, whether it is the tree and one
+# that this tree can start, and whether a build dir is its.
 #
 # Stratum's tree is at the root of its repository. A checkout from before it moved there
 # has it under v2/ and the old prototype's tree at the root, which configures but has no
@@ -18,10 +18,41 @@ stratum_src_dir() {
     printf '%s\n' "$HOME/projects/stratum"
 }
 
+# The options that /bin/joey starts stratumd with, one a line: those in its strings between
+# the first name of a stratumd and the last sentence of the boot's.
+stratumd_options() {
+    sed -n '/"stratumd\\0/,/stratumd-boot t_spawn_full_argv FAILED/p' "$STRATUM_JOEY" 2>/dev/null |
+        sed 's://.*::' | grep -oE -- '--[a-z][a-z-]*' | sort -u
+}
+STRATUM_JOEY="${STRATUM_JOEY:-$(dirname "${BASH_SOURCE[0]}")/../usr/joey/joey.c}"
+
+# True when the stratumd of SOURCE_DIR takes every option that this tree's joey starts it
+# with. One that does not know an option ends there, so the image would build and the
+# machine would never come up.
+stratum_src_starts() {   # SOURCE_DIR WHO
+    local src="$1" who="$2" options o lacks=""
+    options="$(stratumd_options)" || options=""
+    if [[ "$options" != *--listen* || "$options" != *--keyfile* ]]; then
+        echo "==> $who: $STRATUM_JOEY does not show which options it starts stratumd with (tools/stratum-src.sh, stratumd_options)" >&2
+        return 1
+    fi
+    for o in $options; do
+        grep -qF -- "\"$o\"" "$src/src/cmd/stratumd/run.c" 2>/dev/null || lacks="$lacks $o"
+    done
+    [[ -n "$lacks" ]] || return 0
+    echo "==> $who: the stratumd of $src does not take$lacks, which this tree's joey starts it with: the image would build, and the machine would not come up" >&2
+    printf '    bring it up to date: git -C %q pull --ff-only (with its local changes committed or stashed first),\n' "$src" >&2
+    echo "    or set STRATUM_SRC to a checkout that is up to date" >&2
+    return 1
+}
+
 # True when SOURCE_DIR is Stratum's tree; otherwise says why, as WHO, and is false.
 stratum_src_ok() {   # SOURCE_DIR WHO
     local src="$1" who="$2"
-    [[ -f "$src/src/btree_engine/engine.c" ]] && return 0
+    if [[ -f "$src/src/btree_engine/engine.c" ]]; then
+        stratum_src_starts "$src" "$who"
+        return
+    fi
     if [[ -f "$src/v2/src/btree_engine/engine.c" ]]; then
         echo "==> $who: $src is a Stratum checkout from before its tree moved to the repository root (the tree is under v2/ there)" >&2
         printf '    bring it up to date: git -C %q pull --ff-only (with its local changes committed or stashed first),\n' "$src" >&2

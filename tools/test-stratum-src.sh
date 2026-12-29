@@ -10,6 +10,7 @@ set -uo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 STRATUM_SRC_SH="${STRATUM_SRC_SH:-$REPO_ROOT/tools/stratum-src.sh}"
 BUILD_SH="${BUILD_SH:-$REPO_ROOT/tools/build.sh}"
+export STRATUM_JOEY="${STRATUM_JOEY:-$REPO_ROOT/usr/joey/joey.c}"   # a sabotaged copy lies elsewhere
 # shellcheck disable=SC1090
 . "$STRATUM_SRC_SH"
 
@@ -23,12 +24,18 @@ trap 'chmod -R u+rwx "$W" 2>/dev/null; rm -rf "${W:?}"' EXIT
 # Three homes: the tree at the checkout's root; a checkout from before the move, with
 # the tree under v2/ and the old prototype's tree at the root (its own src/, include/
 # and CMakeLists.txt, as the real one has); and no checkout.
+takes() {   # TREE OPTION...: its stratumd reads these
+    local run="$1/src/cmd/stratumd/run.c" o; shift; mkdir -p "$(dirname "$run")"; : > "$run"
+    for o in "$@"; do printf '        if (!strcmp(a, "%s") && i + 1 < argc) {\n' "$o" >> "$run"; done
+}
+# shellcheck disable=SC2046
 mkold() {
     mkdir -p "$1/v2/src/btree_engine" "$1/src/cmd" "$1/include"
     : > "$1/CMakeLists.txt"; : > "$1/src/CMakeLists.txt"; : > "$1/src/cmd/stratum.c"; : > "$1/include/stratum.h"
-    : > "$1/v2/CMakeLists.txt"; : > "$1/v2/src/btree_engine/engine.c"
+    : > "$1/v2/CMakeLists.txt"; : > "$1/v2/src/btree_engine/engine.c"; takes "$1/v2" $(stratumd_options)
 }
-mknew() { mkdir -p "$1/src/btree_engine" "$1/include" "$1/third_party"; : > "$1/CMakeLists.txt"; : > "$1/src/btree_engine/engine.c"; }
+# shellcheck disable=SC2046
+mknew() { mkdir -p "$1/src/btree_engine" "$1/include" "$1/third_party"; : > "$1/CMakeLists.txt"; : > "$1/src/btree_engine/engine.c"; takes "$1" $(stratumd_options); }
 mknew "$W/new/projects/stratum"; mkold "$W/old/projects/stratum"; mkdir -p "$W/none"
 where() { ( HOME="$W/$1"; unset STRATUM_SRC; stratum_src_dir ); }
 
@@ -66,6 +73,36 @@ if [[ "$(id -u)" != 0 ]]; then
     assert_eq "$(said "cannot be read")" said "as unreadable, not as some other tree"
     chmod 755 "$W/unread"
 fi
+
+echo "== stratum_src_starts: a stratumd that this tree's joey can start"
+has() { [[ " $(stratumd_options | tr '\n' ' ')" == *" $1 "* ]] && echo yes || echo no; }
+for o in --listen --keyfile --device-fd --read-only --commit-interval; do assert_eq "$(has "$o")" yes "joey's $o is among the options that are looked for"; done
+assert_eq "$(has --no-session)$(has --consctl-fd)" nono "and those of login, which the same file has, are not"
+mkdir -p "$W/joey"; real="$STRATUM_JOEY"; STRATUM_JOEY="$W/joey/joey.c"
+cat > "$STRATUM_JOEY" <<'JOEY'
+    static const char before[] = "login\0" "--of-login\0";
+    static const char virtio[] = "stratumd\0/dev/x", tail[] = "\0--listen\0/srv/a\0--keyfile\0/bin/k\0--two-in-one\0";
+    // once "--of-a-comment" stood here
+    static const char after[] = "--brand-new";
+    t_putstr("joey: stratumd-boot t_spawn_full_argv FAILED\n");
+    static const char more[] = "--of-another";
+JOEY
+mknew "$W/starts"
+assert_eq "$(verdict "$W/starts")" ok "a stratumd that takes them all is one to build"
+takes "$W/starts" --listen --keyfile --two-in-one
+assert_eq "$(verdict "$W/starts")" refused "one that does not know a new option is refused"
+assert_eq "$(said "does not take --brand-new, which this tree's joey starts it with")" said "and the refusal names that option, and no other"
+assert_eq "$(said "git -C $W/starts pull --ff-only")" said "and the pull that brings it up to date"
+takes "$W/starts" --listen --keyfile --two-in-one --brand-new-too
+assert_eq "$(verdict "$W/starts")" refused "a longer option of the same beginning is another one"
+takes "$W/starts" --listen --keyfile --brand-new
+assert_eq "$(verdict "$W/starts")" refused "an option in the middle of a string is looked for as well"
+rm "$W/starts/src/cmd/stratumd/run.c"
+assert_eq "$(verdict "$W/starts")" refused "a stratumd whose options cannot be read is refused"
+mknew "$W/starts"; echo "int main(void) { return 0; }" > "$STRATUM_JOEY"
+assert_eq "$(verdict "$W/starts")" refused "a joey that shows no options is refused, never taken for one without any"
+assert_eq "$(said "does not show which options it starts stratumd with")" said "and that is what the refusal says"
+STRATUM_JOEY="$real"
 
 echo "== stratum_build_dir_fits"
 cache() { mkdir -p "$1"; printf 'CMAKE_HOME_DIRECTORY:INTERNAL=%s\n' "$2" > "$1/CMakeCache.txt"; : > "$1/object.o"; }
