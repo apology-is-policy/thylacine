@@ -12,7 +12,7 @@ hazards: [haz-single-waiter-rendez, haz-death-path-wake]
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Admission (October 1, D7)
 
@@ -693,6 +693,10 @@ the role park + the blocking client send), and (L) the Haul identity
 cape (`cape`).)
 
 ## Tests
+
+Each move of a byte tells the other side's pollers and its blocked reader or writer
+(`srvconn.each_move_tells_the_pollers`, `srvconn.a_try_wakes_a_blocked_reader`), and a writer on a
+full c2s ring ends with the connection (`srvconn.what_ends_a_clients_write`).
 
 The poll contract's tests live with the real `sys_poll_for_proc` in
 `kernel/test/test_poll.c`: `poll.devsrv_client_row` (every bit of the

@@ -671,6 +671,9 @@ int  weft_reap_sweep_for_test(u64 now_ns);
 // exec's address-space swap can land.
 void weft_reap_test_set_window_hook(void (*fn)(void));
 
+// The kthread waits for a first binding: asleep, and with no deadline.
+bool weft_reaper_rests_for_test(void);
+
 // The runner's, after a test: drops the shares and the reaper's test bindings that the test
 // left, and answers how many. A full share table refuses every later one.
 u32  weft_test_release(void);
