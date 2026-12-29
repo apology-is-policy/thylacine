@@ -155,6 +155,7 @@ void test_rendez_caught_wake_child_exit(void);
 void test_rendez_caught_wake_tty_susp(void);
 void test_rendez_caught_wake_tty_cont(void);
 void test_rendez_caught_wake_orphan_hup_cont(void);
+void test_rendez_each_post_wakes(void);
 void test_rendez_caught_note_one_unwind(void);
 void test_rendez_caught_note_tail_discards_and_releases(void);
 void test_rendez_restart_undone_on_refused_frame(void);
@@ -1084,6 +1085,8 @@ void test_notewait_suspend_handler_installed_late(void); // no handler when the 
 void test_notewait_suspend_bad_sp_keeps_eintr(void); // the tail refuses it: no re-issue
 void test_notewait_suspend_in_a_handler(void); // no nesting: the wait ends, the note waits
 void test_notewait_take_sleeps_until_posted(void); // the queue's hook wakes a masked taker
+void test_notewait_untake_wakes_another_taker(void); // a note given back is a post
+void test_notewait_a_coalesced_note_ends_a_wait(void); // no slot of its own, the same wake
 void test_notewait_take_wakes_for_its_word(void); // so does a note at the thread
 void test_notewait_take_times_out(void); // EAGAIN at the deadline
 void test_notewait_take_unwinds_for_another_note(void); // a handler owed ends the wait
@@ -1148,6 +1151,7 @@ void test_notes_direct_deliverable_takes_no_claim(void);
 void test_notes_direct_fallback_records_its_sender(void);
 void test_notes_direct_move_survives_a_full_ring(void);
 void test_notes_direct_unconsume_after_the_mark_goes_to_the_queue(void);
+void test_notes_direct_words_moved_wake_the_queue(void);
 void test_notes_usr_notes_die_apart(void);
 void test_notes_family_past_the_first_byte(void);
 void test_notes_every_direct_family_fits_past_a_full_ring(void);
@@ -1358,9 +1362,15 @@ void test_cons_blocking_read_wakeup(void);
 void test_cons_tx_role_serializes_writers(void);
 void test_cons_kernel_writer_bracket(void);              // #152
 void test_cons_tx_room_wait_and_deadline(void);
+void test_cons_tx_flush_wakes_the_writer(void);
 void test_cons_caught_note_ends_read(void);
 void test_cons_caught_note_ends_frozen_read(void);
 void test_cons_caught_note_ends_slot_wait(void);
+void test_cons_what_is_said_goes_out(void);
+void test_cons_line_gives_a_writer_its_room(void);
+void test_cons_manager_is_woken(void);
+void test_cons_drain_reader_is_woken(void);
+void test_cons_slot_goes_to_the_next_reader(void);
 void test_cons_caught_note_ends_write_waits(void);
 void test_cons_caught_note_ends_room_wait(void);
 void test_cons_short_write_mirrors_what_went_out(void);

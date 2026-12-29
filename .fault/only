@@ -1,0 +1,15 @@
+kernel/cons.c:cons_diag_line_push:cons_tx_kick:1
+kernel/cons.c:cons_diag_line_say:cons_tx_kick:1
+kernel/cons.c:cons_diag_line_say:wakeup:1
+kernel/cons.c:cons_drain_close:poll_waiter_list_wake:1
+kernel/cons.c:cons_drain_close:wakeup:1
+kernel/cons.c:cons_drain_tap_bulk:wakeup:1
+kernel/cons.c:cons_drain_tap_bulk:wakeup:2
+kernel/cons.c:cons_emit_bulk:cons_tx_kick:1
+kernel/cons.c:cons_feed_intr_past_refusal:wakeup:1
+kernel/cons.c:cons_held_write:cons_tx_kick:1
+kernel/cons.c:cons_input_read:poll_waiter_list_wake:1
+kernel/cons.c:cons_reader_slot_release:poll_waiter_list_wake:1
+kernel/cons.c:cons_rx_fx_release:wakeup:2
+kernel/cons.c:cons_serial_push_wait:cons_tx_kick:1
+kernel/cons.c:cons_write_turn:cons_tx_kick:1

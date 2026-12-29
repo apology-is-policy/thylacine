@@ -1917,6 +1917,10 @@ going on Halcyon takes 0.8 percent of a processor in the app and 4 in the helper
 M-13 **Networking.** slirp throughput (iperf-equivalent through `hostfwd`), DNS, and
 whether the guest's Weft stack needs anything slirp does not do (no ICMP, no inbound
 without hostfwd).
+**Ran 2026-12-29, the speed** (QEMU's user network, a listener on the Mac and `nc` in the guest, an M2 Air, 8 s
+for each connection). 46 to 50 MB/s come into the guest and 25 to 30 go out of it. That is the whole way, `netd` and
+`nc` included, not the user network alone. A connection stands 20 to 60 ms after the line was typed, and the prompt
+is back at most 63 ms after the Mac's side has closed. Not in this: names, UDP and connections into the guest.
 
 M-14 **Audio.** `-audiodev coreaudio` with virtio-sound: output latency and dropouts
 (nocturne's own gate), then the same over `-audiodev dbus` -> CoreAudio in the app.
