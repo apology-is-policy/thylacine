@@ -10,7 +10,7 @@ validated-by: [gate-smp]
 locks: [lock-proc-table]
 design: ["docs/ARCHITECTURE.md", "docs/IDENTITY-DESIGN.md", "docs/LINEAGE.md"]
 created: 2026-08-01
-updated: 2026-12-27
+updated: 2026-12-29
 ---
 ## Session posting ownership
 
@@ -358,7 +358,9 @@ reaper; kproc adopts only once init is gone), and the site performed a
 single incidental reap before extincting on it. Pinned by
 `proc.wait_pid_for_skips_adopted_orphan_zombie`, which builds the boot's
 exact arrangement — an adopted orphan ZOMBIE ahead of the target, with
-distinct statuses so the pid *and* the status each discriminate.
+distinct statuses so the pid *and* the status each discriminate. A child that is
+a ZOMBIE already when it is adopted woke its old parent, not the new one: the
+adoption wakes that one itself (`proc.orphan_reparent_zombie_to_init`).
 
 ### The image outlives the Proc that made it, so restrictions follow the image
 
@@ -501,7 +503,8 @@ into someone else's program.**
 exec takes the Proc's turn (`proc_exec_turn_take`: a compare-and-swap of `exec_builder`
 from NULL; Linux's `cred_guard_mutex`), and gives it back after a failed load, a refused
 claim or the swap. Who finds it taken waits on `exec_waiters` with a hook and a rendez of
-its own, registered before the condition is read (I-9), and comes round again. The wait is a
+its own, registered before the condition is read (I-9), and comes round again
+(`proc.exec_turn_is_handed_on`). The wait is a
 plain `sleep`: a death ends it, among them the claim below of the thread that held the turn,
 and a caught note does not. `proc_free` ends the kernel if a turn was left taken.
 

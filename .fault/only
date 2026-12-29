@@ -1,0 +1,15 @@
+kernel/proc.c:proc_seat_op:seat_moved_locked:1
+kernel/proc.c:job_stop_fan_locked:smp_resched_others:1
+kernel/proc.c:proc_seat_op:seat_moved_locked:2
+kernel/proc.c:proc_job_stop_self:smp_resched_others:1
+kernel/cons.c:cons_deliver_partial_line_locked:wake_data:1
+kernel/cons.c:cons_rx_take_locked:wake_mgr:1
+kernel/smp.c:smp_enable_secondary_preemption:smp_resched_others:1
+kernel/cons.c:cons_side_offer_locked:wake_mgr:1
+kernel/proc.c:proc_exec_claim:smp_resched_others:1
+kernel/proc.c:group_terminate:smp_resched_others:1
+kernel/proc.c:proc_seat_fail_locked:seat_moved_locked:1
+kernel/proc.c:proc_stop_wake_cascade_locked:smp_resched_others:1
+kernel/proc.c:proc_job_stop_queued:smp_resched_others:1
+kernel/account.c:account_refund:pressure_deliver:1
+kernel/proc.c:proc_job_stop_proc:smp_resched_others:1

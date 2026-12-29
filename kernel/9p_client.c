@@ -512,6 +512,9 @@ static void client_orphan_share_locked(struct p9_client *c, u64 share_id) {
 // that comes first is handed to it. A malformed header, out-of-range tag,
 // oversize frame, or a reply on a tag whose frame has not reached the wire is a
 // protocol violation -> mark dead.
+// The frame may give a tag, a fid slot or room back: whoever read it says so behind
+// this call, in the same hold (client_send_progress_signal). A private session need
+// not: every op that could wait for one of them is refused there.
 // The dispatch of a reply nobody owns, to a tag in flight. One that fails left
 // the tag and its slot held, so the session fails closed, as it does for an
 // owned reply.
@@ -577,7 +580,6 @@ static void client_apply_reply_locked(struct p9_client *c, struct p9_rpc *rpc, s
     } else {
         rpc->apply_rc = p9_session_dispatch_rmsg(&c->session, c->transport.recv_buf,
                                                  len, rpc->out);
-        client_send_progress_signal(c);   // the tag is free
     }
     if (rpc->apply_rc == 0) client_fill_into_locked(rpc);
     if (rpc->apply_rc < 0) client_mark_dead_locked(c, false);
@@ -998,6 +1000,9 @@ static int client_wait(struct p9_client *c, struct p9_rpc *rpc) {
             int sr = rpc->noted ? sleep(&rpc->rendez, rpc_wait_cond, rpc)
                                 : sleep_noteintr(&rpc->rendez, rpc_wait_cond, rpc);
             if (t) { t->stop_unwinds = false; t->stop_unwound = false; }
+#ifdef KERNEL_TESTS
+            if (sr != SLEEP_OK && c->left_wait_for_test) c->left_wait_for_test(c);
+#endif
             client_lock(c);
             if (sr == SLEEP_NOTEINTR && !rpc->done && !rpc->dead) {
                 if (rpc->be_reader) {
@@ -1977,7 +1982,8 @@ int p9_client_progress_step(struct p9_client *c, u64 now_ns) {
         // which of the two meets it first is a race, and both must answer the same.
         if (rc == P9_TRANSPORT_HUNGUP) rc = 1;
         else if (rc > 0) {
-            if (p9_session_mark_sent(&c->session, p->sending->tag)) client_send_progress_signal(c);
+            // A slot is owed a reply now, and nobody waits for one on a private session.
+            (void)p9_session_mark_sent(&c->session, p->sending->tag);
             p->sending->sending = false;
             p->sending = NULL;
         }
@@ -2275,6 +2281,9 @@ static int p9_client_init_storage(struct p9_client *c,
     c->dead           = false;
     c->devgone        = false;
     c->rx_got         = 0;
+#ifdef KERNEL_TESTS
+    c->left_wait_for_test = NULL;
+#endif
     c->frames_rx          = 0;     // #210 demux counters (explicit for the
     c->demux_owned        = 0;     // destroy->init recycled-client shape,
     c->demux_orphan       = 0;     // same reason as the cache-mode flags)

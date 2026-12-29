@@ -12,7 +12,7 @@ hazards: [haz-death-path-wake]
 abis: []
 design: [docs/NET-DESIGN.md]
 created: 2026-07-31
-updated: 2026-12-26
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -166,7 +166,10 @@ the poller looks, so the woken poller samples again.
   the park is bounded by the 20 ms collector sweep (`DEV9P_POLL_GC_NS`): a
   poller's departure signals nothing (the core unhooks without telling the
   Dev), and only the sweep finds an arm whose pollers have all gone. With no
-  arm linked the park is unbounded.
+  arm linked the park is unbounded, and also in the test mode that leaves the
+  sweep out (`DEV9P_POLL_GC_SKIP`): 20 ms would hide a kick that was lost
+  (`dev9p.poll_kthread_hears_of_others`; the poller's own settle is
+  `dev9p.poll_an_answer_ends_the_settle`'s).
 
 **A SHORTAGE IS NOT AN ANSWER.** `p9_client_submit_async` reports no free tag
 or a full send ring as `-P9_E_AGAIN` (NP-4b, [[sub-kernel-ninep-client]]) and
