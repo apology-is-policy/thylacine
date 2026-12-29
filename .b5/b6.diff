@@ -657,6 +657,67 @@ index b9c680d..6763c4e 100644
  }
  
  void CurlHandle::enableAltSvc()
+diff --git a/Source/WebCore/platform/network/curl/PublicSuffixStoreCurl.cpp b/Source/WebCore/platform/network/curl/PublicSuffixStoreCurl.cpp
+index c813bc8..999d559 100644
+--- a/Source/WebCore/platform/network/curl/PublicSuffixStoreCurl.cpp
++++ b/Source/WebCore/platform/network/curl/PublicSuffixStoreCurl.cpp
+@@ -28,11 +28,22 @@
+ 
+ #include <libpsl.h>
+ #include <wtf/URL.h>
++#if PLATFORM(THYLACINE)
++#include <wtf/text/MakeString.h>
++#endif
+ 
+ namespace WebCore {
+ 
+ bool PublicSuffixStore::platformIsPublicSuffix(StringView domain) const
+ {
++#if PLATFORM(THYLACINE)
++    // Compare the labels without the DNS root dot, including for direct queries.
++    if (domain.endsWith('.')) {
++        domain = domain.left(domain.length() - 1);
++        if (domain.endsWith('.'))
++            return false;
++    }
++#endif
+     if (domain.isEmpty())
+         return false;
+ 
+@@ -52,6 +63,18 @@ static String topPrivatelyControlledDomainInternal(const psl_ctx_t* psl, const c
+ 
+ String PublicSuffixStore::platformTopPrivatelyControlledDomain(StringView domain) const
+ {
++#if PLATFORM(THYLACINE)
++    // The dot belongs to the site key. Only the suffix lookup uses the shorter name.
++    bool hasTrailingDot = domain.endsWith('.');
++    if (hasTrailingDot) {
++        auto host = domain.left(domain.length() - 1);
++        if (host.isEmpty() || host.endsWith('.'))
++            return { }; // Keep the whole host as the fallback for empty labels at the end.
++        if (host == "localhost"_s || URL::hostIsIPAddress(host))
++            return domain.toString();
++        domain = host;
++    }
++#endif
+     if (platformIsPublicSuffix(domain))
+         return String();
+ 
+@@ -67,7 +90,14 @@ String PublicSuffixStore::platformTopPrivatelyControlledDomain(StringView domain
+ 
+     const psl_ctx_t* psl = psl_builtin();
+     ASSERT(psl);
++#if PLATFORM(THYLACINE)
++    auto site = topPrivatelyControlledDomainInternal(psl, domainUTF8.data() + position);
++    if (hasTrailingDot && !site.isEmpty())
++        return makeString(site, '.');
++    return site;
++#else
+     return topPrivatelyControlledDomainInternal(psl, domainUTF8.data() + position);
++#endif
+ }
+ 
+ } // namespace WebCore
 diff --git a/Source/WebCore/storage/StorageMap.h b/Source/WebCore/storage/StorageMap.h
 index 5e18fdb..3835cd1 100644
 --- a/Source/WebCore/storage/StorageMap.h
@@ -2279,6 +2340,151 @@ index 83f4ef3..27d59f9 100644
  
      CheckedPtr speculativeLoadManager = m_speculativeLoadManager.get();
      bool canUseSpeculativeRevalidation = frameID && speculativeLoadManager && canRequestUseSpeculativeRevalidation(request);
+diff --git a/Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.cpp b/Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.cpp
+index 014fb9d..dbc6e1f 100644
+--- a/Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.cpp
++++ b/Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.cpp
+@@ -363,12 +363,36 @@ RefPtr<Storage> Storage::open(const String& baseCachePath, Mode mode, size_t cap
+ }
+ 
+ using RecordFileTraverseFunction = Function<void (const String& fileName, const String& hashString, const String& type, bool isBlob, const String& recordDirectoryPath)>;
++#if PLATFORM(THYLACINE)
++static void traversePartitionFiles(const String& partitionPath, const String& expectedType, NOESCAPE const RecordFileTraverseFunction& function)
++{
++    traverseDirectory(partitionPath, [&](const String& actualType, DirectoryEntryType entryType) {
++        if (entryType != DirectoryEntryType::Directory)
++            return;
++        if (!expectedType.isEmpty() && expectedType != actualType)
++            return;
++        String recordDirectoryPath = FileSystem::pathByAppendingComponent(partitionPath, actualType);
++        traverseDirectory(recordDirectoryPath, [&function, &recordDirectoryPath, &actualType](const String& fileName, DirectoryEntryType entryType) {
++            if (entryType != DirectoryEntryType::File || fileName.length() < Key::hashStringLength())
++                return;
++
++            String hashString = fileName.left(Key::hashStringLength());
++            auto isBlob = fileName.length() > Key::hashStringLength() && fileName.endsWith(blobSuffix);
++            function(fileName, hashString, actualType, isBlob, recordDirectoryPath);
++        });
++    });
++}
++
++#endif
+ static void traverseRecordsFiles(const String& recordsPath, const String& expectedType, NOESCAPE const RecordFileTraverseFunction& function)
+ {
+     traverseDirectory(recordsPath, [&](const String& partitionName, DirectoryEntryType entryType) {
+         if (entryType != DirectoryEntryType::Directory)
+             return;
+         String partitionPath = FileSystem::pathByAppendingComponent(recordsPath, partitionName);
++#if PLATFORM(THYLACINE)
++        traversePartitionFiles(partitionPath, expectedType, function);
++#else
+         traverseDirectory(partitionPath, [&](const String& actualType, DirectoryEntryType entryType) {
+             if (entryType != DirectoryEntryType::Directory)
+                 return;
+@@ -384,6 +408,7 @@ static void traverseRecordsFiles(const String& recordsPath, const String& expect
+                 function(fileName, hashString, actualType, isBlob, recordDirectoryPath);
+             });
+         });
++#endif
+     });
+ }
+ 
+@@ -845,8 +870,12 @@ void Storage::remove(const Vector<Key>& keys, CompletionHandler<void()>&& comple
+     ASSERT(RunLoop::isMain());
+ 
+     auto keysToRemove = WTF::compactMap(keys, [&](auto& key) -> std::optional<Key> {
++#if PLATFORM(THYLACINE)
++        // A partition walk can name a queued record even while the filter is being rebuilt.
++#else
+         if (!mayContain(key))
+             return std::nullopt;
++#endif
+         removeFromPendingWriteOperations(key);
+         return key;
+     });
+@@ -1045,7 +1074,13 @@ void Storage::dispatchWriteOperation(std::unique_ptr<WriteOperation> writeOperat
+     // This was added already when starting the store but filter might have been wiped.
+     addToRecordFilter(record.key);
+ 
++#if PLATFORM(THYLACINE)
++    // There is at most one active write. Queue it with deletions so its file and main-loop
++    // completion both precede those of a subsequent removal.
++    serialBackgroundIOQueue().dispatch([this, protectedThis = Ref { *this }, identifier, record = crossThreadCopy(WTF::move(record)), storeBlobInMemoryCache = writeOperation.storeBlobInMemoryCache()]() mutable {
++#else
+     backgroundIOQueue().dispatch([this, protectedThis = Ref { *this }, identifier, record = crossThreadCopy(WTF::move(record)), storeBlobInMemoryCache = writeOperation.storeBlobInMemoryCache()]() mutable {
++#endif
+         auto recordDirectoryPath = recordDirectoryPathForKey(record.key);
+         auto recordPath = recordPathForKey(record.key);
+         FileSystem::makeAllDirectories(recordDirectoryPath);
+@@ -1150,7 +1185,12 @@ void Storage::traverseWithinRootPath(const String& rootPath, const String& type,
+ 
+     auto traverseOperation = TraverseOperation::create(WTF::move(traverseHandler));
+     ioQueue().dispatch([this, protectedThis = Ref { *this }, traverseOperation = WTF::move(traverseOperation), flags, rootPath = crossThreadCopy(rootPath), type = crossThreadCopy(type)]() mutable {
++#if PLATFORM(THYLACINE)
++        auto walk = flags.contains(TraverseFlag::SinglePartition) ? traversePartitionFiles : traverseRecordsFiles;
++        walk(rootPath, type, [this, protectedThis, expectedType = type, flags, traverseOperation](const String& fileName, const String& hashString, const String& type, bool isBlob, const String& recordDirectoryPath) {
++#else
+         traverseRecordsFiles(rootPath, type, [this, protectedThis, expectedType = type, flags, traverseOperation](const String& fileName, const String& hashString, const String& type, bool isBlob, const String& recordDirectoryPath) {
++#endif
+             ASSERT(type == expectedType || expectedType.isEmpty());
+             if (isBlob)
+                 return;
+@@ -1238,7 +1278,41 @@ void Storage::traverse(const String& type, const String& partition, OptionSet<Tr
+ {
+     auto partitionHashAsString = Key::partitionToPartitionHashAsString(partition, salt());
+     auto rootPath = FileSystem::pathByAppendingComponent(recordsPathIsolatedCopy(), partitionHashAsString);
++#if PLATFORM(THYLACINE)
++    assertIsMainThread();
++    // A partition clear needs the same records as a lookup. Take headers on the main loop
++    // before a queued write can become active. The newest write for a key wins.
++    HashMap<Key, std::pair<Record, size_t>> writes;
++    auto remember = [&](const auto& operation) {
++        assertIsMainThread();
++        auto& record = operation->record();
++        if (record.key.partition() != partition || (!type.isEmpty() && record.key.type() != type))
++            return;
++        writes.ensure(record.key, [&] {
++            return std::pair { Record { record.key, record.timeStamp, record.header, { }, record.bodyHash }, record.body.size() };
++        });
++    };
++    for (auto& operation : m_pendingWriteOperations)
++        remember(operation);
++    for (auto& operation : m_activeWriteOperations.values())
++        remember(operation);
++
++    flags.add(TraverseFlag::SinglePartition);
++    traverseWithinRootPath(rootPath, type, flags, [partition, type, writes = WTF::move(writes), handler = WTF::move(traverseHandler)](const Record* record, const RecordInfo& info) mutable {
++        if (record) {
++            // Check the decoded key as well as its directory. Visit a buffered replacement only once.
++            auto& key = record->key;
++            if (!key.isNull() && key.partition() == partition && (type.isEmpty() || key.type() == type) && !writes.contains(key))
++                handler(record, info);
++            return;
++        }
++        for (auto& [item, size] : writes.values())
++            handler(&item, { size, -1, 0, { }, { } });
++        handler(nullptr, { });
++    });
++#else
+     traverseWithinRootPath(rootPath, type, flags, WTF::move(traverseHandler));
++#endif
+ }
+ 
+ void Storage::setCapacity(size_t capacity)
+diff --git a/Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.h b/Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.h
+index 7b403c7..8fab99a 100644
+--- a/Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.h
++++ b/Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.h
+@@ -120,6 +120,9 @@ public:
+         ComputeWorth = 1 << 0,
+         ShareCount = 1 << 1,
+         LastAccessedRecordPerPartition = 1 << 2,
++#if PLATFORM(THYLACINE)
++        SinglePartition = 1 << 3,
++#endif
+     };
+     using TraverseHandler = Function<void (const Record*, const RecordInfo&)>;
+     // Null record signals end.
 diff --git a/Source/WebKit/NetworkProcess/curl/NetworkProcessMainCurl.cpp b/Source/WebKit/NetworkProcess/curl/NetworkProcessMainCurl.cpp
 index d01bd56..bea6bda 100644
 --- a/Source/WebKit/NetworkProcess/curl/NetworkProcessMainCurl.cpp

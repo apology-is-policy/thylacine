@@ -83,9 +83,57 @@ static_assert(!waitsForSharedHost(Shared { true, here, { { 1 } }, true }, pendin
 #include "NavigationIdentifierPolicy.h"
 #include "OwnOrigin.h"
 #include <WebCore/MessagePortChannelRegistry.h>
+#include <WebCore/PublicSuffixStore.h>
+#include <WebCore/RegistrableDomain.h>
 #include <array>
 #include <cstdio>
 #include <wtf/MainThread.h>
+
+static unsigned wrongSiteAnswers()
+{
+    using namespace WebCore;
+    unsigned wrong = 0;
+    auto check = [&](bool ok, const char* name) {
+        if (!ok) {
+            printf("PLACE wrong site: %s\n", name);
+            ++wrong;
+        }
+    };
+    auto site = [&](const char* host, const char* expected) {
+        URL url { makeString("https://"_s, String::fromUTF8(host), '/') };
+        RegistrableDomain result { url };
+        check(url.isValid() && url.host() == String::fromUTF8(host) && result.string() == String::fromUTF8(expected), host);
+        return result;
+    };
+    check(site("example.com.", "example.com.") == site("a.example.com.", "example.com."), "com siblings with dot");
+    check(site("example.com", "example.com") == site("a.example.com", "example.com"), "com siblings");
+    auto a = site("a.co.uk.", "a.co.uk.");
+    auto plain = site("a.co.uk", "a.co.uk");
+    check(a != site("b.co.uk.", "b.co.uk."), "co.uk siblings with dot");
+    check(plain != site("b.co.uk", "b.co.uk"), "co.uk siblings");
+    check(a == site("x.a.co.uk.", "a.co.uk."), "co.uk child with dot");
+    check(plain == site("x.a.co.uk", "a.co.uk"), "co.uk child");
+    check(a != site("co.uk.", "co.uk."), "public suffix with dot");
+    check(plain != site("co.uk", "co.uk"), "public suffix");
+    check(a != plain, "different final dots");
+    check(site("a.github.io.", "a.github.io.") != site("b.github.io.", "b.github.io."), "private suffix with dot");
+    check(site("a.github.io", "a.github.io") != site("b.github.io", "b.github.io"), "private suffix");
+    check(site("localhost.", "localhost.") != site("localhost", "localhost"), "localhost");
+
+    auto& store = PublicSuffixStore::singleton();
+    check(store.isPublicSuffix("co.uk."_s) && store.isPublicSuffix("co.uk"_s), "direct suffix");
+    check(store.isPublicSuffix(".co.uk."_s) && store.isPublicSuffix(".co.uk"_s), "cookie domain");
+    check(!store.isPublicSuffix("a.co.uk."_s) && !store.isPublicSuffix(".a.co.uk."_s), "registrable domain");
+    check(store.topPrivatelyControlledDomain("co.uk."_s).isEmpty(), "bare suffix");
+    check(store.topPrivatelyControlledDomain(".a.co.uk."_s) == "a.co.uk."_s, "cookie site");
+    check(store.topPrivatelyControlledDomain("127.0.0.1"_s) == "127.0.0.1"_s, "IPv4");
+    check(store.topPrivatelyControlledDomain("[::1]"_s) == "[::1]"_s, "IPv6");
+    check(store.topPrivatelyControlledDomain("."_s).isEmpty() && store.topPrivatelyControlledDomain("..."_s).isEmpty(), "only dots");
+    check(store.topPrivatelyControlledDomain("a.co.uk.."_s).isEmpty(), "repeated final dots");
+    check(store.domainWithoutPublicSuffix("x.a.co.uk."_s) == "x.a"_s, "labels before suffix");
+    check(store.publicSuffix(URL { "https://x.a.co.uk./"_s }) == "co.uk."_s, "URL suffix");
+    return wrong;
+}
 
 static unsigned wrongPortAnswers()
 {
@@ -356,7 +404,9 @@ template<class Place> static unsigned wrongAnswers(bool isLoud)
 int main()
 {
     WTF::initializeMainThread();
-    unsigned wrong = wrongPortAnswers();
+    unsigned wrong = wrongSiteAnswers();
+    printf("PLACE %s sites: %u wrong answers\n", wrong ? "RED" : "ok", wrong);
+    wrong = wrongPortAnswers();
     printf("PLACE %s ports: %u wrong answers\n", wrong ? "RED" : "ok", wrong);
     wrong = wrongWebsiteAnswers();
     printf("PLACE %s websites: %u wrong answers\n", wrong ? "RED" : "ok", wrong);

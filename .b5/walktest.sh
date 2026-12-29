@@ -355,7 +355,7 @@ js=$counted => ~asked 2 \| $o/w\.html \| - \| 2/2
 js=$counted => ~asked 2 \| $o/w\.html \| - \| 2/2
 open=$web/v.html => v - - | web/v.html | - | 3/3
 js=$counted => asked 1 | web/v.html | - | 3/3
-js=document.title='...'; fetch('/forget-cache').then(() => { document.title = 'cleared'; }) => cleared | web/v.html | - | 3/3
+js=document.title='...'; setTimeout(() => fetch('/forget-cache').then(() => { document.title = 'cleared'; }), 1200) => cleared | web/v.html | - | 3/3
 open=$other/v.html => ~v - - \| $o/v\.html \| - \| 4/4
 js=$counted => ~asked 2 \| $o/v\.html \| - \| 4/4
 open=$web/w.html => w - - | web/w.html | - | 5/5
@@ -366,6 +366,12 @@ js=document.title='...'; fetch('$web/counted-page.html').then(r => r.text()).the
 open=$web/counted-page.html => page 2 | web/counted-page.html | - | 7/7
 open=$other/v.html => ~v - - \| $o/v\.html \| - \| 8/8
 open=$web/counted-page.html => page 2 | web/counted-page.html | - | 9/9
+js=document.title='...'; fetch('/counted?quick').then(r => r.text()).then(n => fetch('/forget-cache').then(() => { document.title = 'cleared after ' + n; })) => cleared after 4 | web/counted-page.html | - | 9/9
+open=$other/v.html => ~v - - \| $o/v\.html \| - \| 10/10
+js=$counted => ~asked 2 \| $o/v\.html \| - \| 10/10
+open=$web/v.html => v - - | web/v.html | - | 11/11
+js=document.title='...'; setTimeout(() => fetch('/counted?quick').then(r => r.text()).then(n => { document.title = 'asked ' + n; }), 1200) => asked 5 | web/v.html | - | 11/11
+js=document.title='...'; fetch('/counted?quick').then(r => r.text()).then(n => { document.title = 'asked ' + n; }) => asked 5 | web/v.html | - | 11/11
 STEPS
 # A worker that pages share is found by its origin, its address and its name. Local pages have none, a website has.
 joins="document.title = '...'; const worker = new SharedWorker('data:text/javascript,' + encodeURIComponent('let n = 0; onconnect = event => event.ports[0].postMessage(++n)'), 'count'); worker.onerror = () => { document.title = 'no worker'; }; worker.port.onmessage = event => { document.title = 'joined as ' + event.data; }"
@@ -635,7 +641,7 @@ STEPS
 # size believed for what the cache keeps: it is charged the real size that it holds in memory, the address and the words along with it.
 cat > one/fills-index.html <<'PAGE'
 <!DOCTYPE html><title>...</title><script>
-const big = 'x'.repeat(1 << 20), records = 20, indexes = 4;
+const big = 'x'.repeat(1 << 20), records = 36, indexes = 1;
 const open = (name, version, upgrade) => new Promise((done, fail) => {
     const request = indexedDB.open(name, version);
     if (upgrade) request.onupgradeneeded = () => upgrade(request.result, request.transaction);
