@@ -85,14 +85,18 @@ pub fn property_limit(path: &str) -> usize {
 // Print only fixed or component-checked paths and a bounded hex prefix.
 // Device tree bytes can contain control characters. Keep up to four
 // SoC translation rows. A bad last row can invalidate the first one.
-pub(super) fn mismatch(path: &str, raw: &[u8]) {
+fn describe(path: &str, raw: &[u8]) -> String {
     let limit = if path == "/soc/ranges" { 64 } else { 32 };
-    say!(
-        "warden: /hw{} has {} bytes, starts {:02x?}",
+    format!(
+        "/hw{} has {} bytes, starts {:02x?}",
         path,
         raw.len(),
         &raw[..raw.len().min(limit)]
-    );
+    )
+}
+
+pub(super) fn mismatch(path: &str, raw: &[u8]) {
+    say!("warden: {}", describe(path, raw));
 }
 
 pub trait Tree {
@@ -100,18 +104,16 @@ pub trait Tree {
     fn prop(&self, path: &str) -> Result<Option<Vec<u8>>>;
     fn dirs(&self, path: &str) -> Result<Vec<String>>;
 
+    fn checked_prop(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        self.prop(path)
+            .inspect_err(|_| say!("warden: cannot read /hw{}", path))
+    }
+
     fn required(&self, path: &str) -> Result<Vec<u8>> {
-        match self.prop(path) {
-            Ok(Some(bytes)) => Ok(bytes),
-            Ok(None) => {
-                say!("warden: missing /hw{}", path);
-                Err("missing device tree property")
-            }
-            Err(why) => {
-                say!("warden: cannot read /hw{}", path);
-                Err(why)
-            }
-        }
+        self.checked_prop(path)?.ok_or_else(|| {
+            say!("warden: missing /hw{}", path);
+            "missing device tree property"
+        })
     }
 
     // Keep the bytes when a required node is disabled. Optional
@@ -119,8 +121,7 @@ pub trait Tree {
     fn rejected_status(&self, node: &str) -> Result<Option<Vec<u8>>> {
         let path = format!("{node}/status");
         Ok(self
-            .prop(&path)
-            .inspect_err(|_| say!("warden: cannot read /hw{}", path))?
+            .checked_prop(&path)?
             .filter(|s| !matches!(s.as_slice(), b"okay\0" | b"ok\0")))
     }
 
@@ -235,16 +236,50 @@ pub(super) fn board(t: &impl Tree) -> Result<()> {
     t.widths("")
 }
 
+// Do not report unrelated siblings on a successful search. Keep only
+// the formatted evidence from the original reads, never entire properties.
+// A tree can have several buses. Bound the total across all of them to
+// one directory's worth, and keep looking for a valid host after that.
+#[derive(Default)]
+struct Skipped {
+    lines: Vec<String>,
+    omitted: usize,
+}
+
+impl Skipped {
+    fn note(&mut self, line: impl FnOnce() -> String) {
+        if self.lines.len() < 256 {
+            self.lines.push(line());
+        } else {
+            self.omitted += 1;
+        }
+    }
+
+    fn report(self) {
+        if self.lines.is_empty() {
+            say!("warden: no emmc2-bus or emmc2bus under /hw");
+        }
+        for line in self.lines {
+            say!("warden: {}", line);
+        }
+        if self.omitted != 0 {
+            say!("warden: {} more EMMC2 candidates omitted", self.omitted);
+        }
+    }
+}
+
 pub(super) fn discover(t: &impl Tree, expected_base: Option<u64>) -> Result<DeviceNode> {
     board(t)?;
     let mut host = None;
+    let mut skipped = Skipped::default();
     for parent in t.dirs("")? {
         if !matches!(parent.split('@').next(), Some("emmc2bus" | "emmc2-bus")) {
             continue;
         }
         component(&parent)?;
         let bus = format!("/{parent}");
-        if t.rejected_status(&bus)?.is_some() {
+        if let Some(raw) = t.rejected_status(&bus)? {
+            skipped.note(|| describe(&format!("{bus}/status"), &raw));
             continue;
         }
         let compat = t.required(&format!("{bus}/compatible"))?;
@@ -254,13 +289,24 @@ pub(super) fn discover(t: &impl Tree, expected_base: Option<u64>) -> Result<Devi
         }
         t.widths(&bus)?;
         let ranges = t.required(&format!("{bus}/ranges"))?;
-        for child in t.dirs(&bus)? {
+        let children = t.dirs(&bus)?;
+        if children.is_empty() {
+            skipped.note(|| format!("no children under /hw{bus}"));
+        }
+        for child in children {
             component(&child)?;
             let path = format!("{bus}/{child}");
-            if t.rejected_status(&path)?.is_some() {
+            if let Some(raw) = t.rejected_status(&path)? {
+                skipped.note(|| describe(&format!("{path}/status"), &raw));
                 continue;
             }
-            if t.prop(&format!("{path}/compatible"))?.as_deref() != Some(b"brcm,bcm2711-emmc2\0") {
+            let key = format!("{path}/compatible");
+            let compatible = t.checked_prop(&key)?;
+            if compatible.as_deref() != Some(b"brcm,bcm2711-emmc2\0") {
+                skipped.note(|| match compatible {
+                    Some(raw) => describe(&key, &raw),
+                    None => format!("missing /hw{key}"),
+                });
                 continue;
             }
             if host.is_some() {
@@ -283,7 +329,11 @@ pub(super) fn discover(t: &impl Tree, expected_base: Option<u64>) -> Result<Devi
             host = Some((path, window));
         }
     }
-    let (path, window) = host.ok_or("no enabled EMMC2 host")?;
+    let Some((path, window)) = host else {
+        skipped.report();
+        return Err("no enabled EMMC2 host");
+    };
+    drop(skipped);
     // Compare the alias as bytes. Never use an alias as a path to open.
     let alias = t.required("/aliases/mmc0")?;
     if alias != format!("{path}\0").as_bytes() {

@@ -41,7 +41,8 @@ class Reader(unittest.TestCase):
         self.out = self.root / "image"
         for name, text in {
             "board-owner": b"board-owner: record=3 ask-only",
-            "cardfs": b"cardfs: /srv/card read-only no request had to be repeated NOT CLEAN, at ",
+            "cardfs": (b"cardfs: /srv/card read-only no request had to be repeated "
+                       b"NOT CLEAN, at 1 request(s) failed for good"),
             "power-key": b"power-key: /ctl/power",
             "board-read": b"board-read: /bin/warden /board-read.card",
             "examples/qemu-owner": b"QEMU ONLY record=3 owner-scenario",
@@ -112,11 +113,15 @@ class Reader(unittest.TestCase):
         # Keep all old role markers. A matching message in the reader
         # cannot make up for a server without the final count.
         client = self.root / "board-read"
-        client.write_bytes(client.read_bytes() + b"no request had to be repeated NOT CLEAN, at ")
-        for report in (b"", b"no request had to be repeated", b"NOT CLEAN, at "):
-            (self.root / "cardfs").write_bytes(elf(b"cardfs: /srv/card read-only " + report))
+        messages = (b"no request had to be repeated", b"NOT CLEAN, at ", b"request(s) failed for good")
+        client.write_bytes(client.read_bytes() + b" ".join(messages))
+        server = self.root / "cardfs"
+        good = server.read_bytes()
+        for missing in messages:
+            self.assertIn(missing, good)
+            server.write_bytes(good.replace(missing, b""))
             for profile in ("cm4", "qemu", "qemu-owner"):
-                with self.subTest(profile=profile, report=report), self.assertRaisesRegex(
+                with self.subTest(profile=profile, missing=missing), self.assertRaisesRegex(
                         ValueError, "bin/cardfs"):
                     self.image(profile)
 

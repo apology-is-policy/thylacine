@@ -73,9 +73,10 @@ The check assumes trusted compiler output and checks no control flow.
 `tools/board-read-ramfs.py` requires one profile. All use
 [[sub-board-owner]]'s board-read as joey, a private [[sub-warden]]
 example, cardfs, power-key and the matching salt and sizes in a
-read-only board-read.card. Require both the no-retries and NOT CLEAN
-messages in cardfs itself for all three profiles. Older reports with
-only the first message missed fallback and recovery. Verify the source revision and
+read-only board-read.card. Require the no-retries, NOT CLEAN and
+permanent failure messages in cardfs itself for all three profiles.
+The first two alone can miss a request that ended in error. Text in
+the reader cannot qualify a server. Verify the source revision and
 check the full report at runtime even when every byte matched.
 Only `--cm4` includes the physical owner.
 `--qemu` omits it. `--qemu-owner` builds the simulated owner's example
