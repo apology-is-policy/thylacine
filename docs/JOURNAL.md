@@ -23,6 +23,34 @@ needed the operator.
 
 ---
 
+## 2026-12-29 -- corona: somebody has to press a key before a window gets the clipboard
+
+Branch corona/own-clipboard, after the entry of December 28. Opus 5.6. The clipboard stays off by default.
+
+**What the operator decided** (2026-12-29), on the two questions that entry left open:
+
+- A program with a tile of its own may use the clipboard only after a real key press or click in its tile since it got the focus. Until then a program could open a window, get the focus by that, and read what somebody had copied elsewhere.
+- The compositor may tell Halcyon which such program has the focus (`FocusGained`), so that the status bar shows its mode. The other way, a row in the layout file, would have told every reader of that file who uses the clipboard.
+
+**How the press is kept.** The compositor holds one number: which program has the focus and has been handed a press. The loop that hands out the keys sets it, a focus that goes elsewhere clears it, and so does a trusted screen. It belongs to the program and not to its registration, since a program may first connect because of the key it was just given. What stays: a window that opens under the hands of somebody who is typing gets the next key. HALCYON-INTERACTION section 9 says so.
+
+**What the review found (round 3, Opus reading Opus: one of the third severity, three of the fourth).** The chord that leaves a window counted as a press in it (S29-785). Super's own key-down goes past the chords to the program that has the focus; so a program that opened a window and took the focus got the clipboard from the very chord with which the user went away from it. Shift, Control, Alt and Super by themselves count for nothing now. I had read the same rule an hour before and missed it, because I began at the function that takes the key and not at its caller.
+
+The other three were tests that could not fail (S29-786). The leg "a key from before the trusted screen" moved the focus first, which clears the press anyway; the bar's last APP came with the program's end, which brings it too. The functions that hand out a press are now compiled as they stand, with the real keymap, and run over every key and value.
+
+**What the first guest runs found (S29-794), on the Pi.** Three reds, none of them the compositor's or the service's.
+
+- My probe waited for a key where none can arrive. It asked and slept on an ordinary event ring, where only a blocking wait or a call of the program's own fetches what the compositor says; a key press is no answer to a call. The library says so at `poll_fd`, and the storage probe beside it does it right. An "a" sent three seconds after the Super that went missing showed it in one run: neither arrived.
+- The leg with a held key went by the clock: a second and a half for the key to go down. It holds Enter now. The terminal's first line says that the key is down, the focus moves, and the lines after it say that it is still held.
+- That leg was then red with cause: the image on the Pi carried a Lictor of December 26, from before "a press of a key that is down is a repeat" (63285f832), and there every repeat is a press. So it does find the fault it was written for.
+
+03dbc4c1a and 0148d44d1 lack the lines that name their author; both are of this session.
+
+**Checked, at caef0a236 (main's wheel merged in).** On the Pi: the 23 programs' check; host tests of libhalcyon (279), interaction-native (28), halcyond (763), lictor (210), tapestryd (177); the clipboard's scenario, once. The admission checker with 35 planted faults ran at the tip before the merge.
+On the Mac: one session image, the clipboard's scenario twice, both green (177 s and 176 s). The leg that moves the focus faster than it can be told had 1,089 and 1,088 records merged there, 192 on the Pi.
+
+**Not run:** the kernel suite and the boot gates on this tip; nothing under kernel/ differs from main.
+
 ## 2026-12-29 (aux): the wheel while a program prints, and rows that were shown twice
 
 The Mac runner arc, station 11 (audit and gates), on main 7eec6ca07. Opus 5.6.
