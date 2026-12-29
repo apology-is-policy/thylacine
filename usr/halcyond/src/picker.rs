@@ -105,8 +105,8 @@ pub enum PickerKey {
 
 /// Map a KEY press (rune-first, then evdev code) to a picker key. Enter and
 /// Space both commit (9.4); j/k move like the menu's.
-pub fn picker_key(code: u16, rune: u32) -> PickerKey {
-    match rune {
+pub fn picker_key(code: u16, rune: u32, shift: bool) -> PickerKey {
+    match crate::input::command_rune(rune, shift) {
         0x6b => PickerKey::Up,              // k
         0x6a => PickerKey::Down,            // j
         0x0d | 0x0a | 0x20 => PickerKey::Commit, // Enter / Space
@@ -609,11 +609,11 @@ mod tests {
 
     #[test]
     fn space_and_enter_both_commit() {
-        assert_eq!(picker_key(0, 0x20), PickerKey::Commit, "space rune commits");
-        assert_eq!(picker_key(57, 0), PickerKey::Commit, "space code commits");
-        assert_eq!(picker_key(28, 0), PickerKey::Commit, "enter commits");
-        assert_eq!(picker_key(103, 0), PickerKey::Up);
-        assert_eq!(picker_key(0, 0x6a), PickerKey::Down);
+        assert_eq!(picker_key(0, 0x20, false), PickerKey::Commit, "space rune commits");
+        assert_eq!(picker_key(57, 0, false), PickerKey::Commit, "space code commits");
+        assert_eq!(picker_key(28, 0, false), PickerKey::Commit, "enter commits");
+        assert_eq!(picker_key(103, 0, false), PickerKey::Up);
+        assert_eq!(picker_key(0, 0x6a, false), PickerKey::Down);
     }
 
     #[test]
