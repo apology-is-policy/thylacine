@@ -253,7 +253,7 @@ pub fn once(card: Option<Card>, room: &mut [u8], w: &mut impl World) -> bool {
 struct Watched {
     /// While the card was served. A look that did not find the server then proves nothing later.
     served: Option<Others>,
-    /// Behind the end of a Warden that ended first.
+    /// Who was left before the session was closed, when the Warden had ended by then.
     left: Option<Left>,
 }
 
@@ -285,18 +285,19 @@ fn left(w: &mut impl World) -> Left {
 
 /// Nobody may have the slot whom no Warden watches (section 12). It says nothing of the card, so it comes behind the verdict.
 fn alone(seen: Watched, w: &mut impl World) {
-    let left = match seen.left {
-        Some(left) => left,
-        None => left(w),
+    let (left, open) = match seen.left {
+        Some(left) => (left, " That was seen before the session was closed."),
+        None => (left(w), ""),
     };
-    w.say(format_args!("{}", match (left, seen.served) {
-        (Left::Watched, _) => "the Warden still runs.",
+    let what = match (left, seen.served) {
+        (Left::Watched, _) => return w.say(format_args!("the Warden still runs.")),
+        (Left::Nobody, None) => return w.say(format_args!("neither the card's server nor the slot's owner is seen. No card was served, so nothing shows that they would be.")),
         (Left::Somebody, _) => "THE CARD'S SERVER OR THE SLOT'S OWNER RAN ON WITHOUT A WARDEN.",
-        (Left::Nobody, None) => "neither the card's server nor the slot's owner is seen. No card was served, so nothing shows that they would be.",
         (Left::Nobody, Some(Others { server: true, owner: true })) => "neither the card's server nor the slot's owner runs. Both did while the card was served.",
         (Left::Nobody, Some(Others { server: true, owner: false })) => "the card's server does not run any more. No owner of the slot was seen, then or now.",
-        (Left::Nobody, Some(_)) | (Left::Unknown, _) => "nobody can say whether the card's server still runs.",
-    }))
+        (Left::Nobody, Some(_)) | (Left::Unknown, _) => return w.say(format_args!("nobody can say whether the card's server still runs.")),
+    };
+    w.say(format_args!("{what}{open}"))
 }
 
 fn all(card: &Card, room: &mut [u8], w: &mut impl World, seen: &mut Watched) -> Option<u64> {
@@ -315,12 +316,17 @@ fn all(card: &Card, room: &mut [u8], w: &mut impl World, seen: &mut Watched) -> 
         sizes(card, &mut until, w)?;
         compare(card, room, &mut until, w)
     })();
-    // The close ends the server. Without a Warden it has to have ended before.
-    if !matches!(w.look(), Seen::Runs) {
-        seen.left = Some(left(w));
+    // The close ends the server, so whoever is to have ended by itself is looked for before. When the reading went wrong, the Warden
+    // may be about to end, and its end may be seen a moment later than the server's.
+    let kept = matches!(w.look(), Seen::Runs);
+    if read.is_none() || !kept {
+        seen.left = Some(left(w)).filter(|left| !matches!(left, Left::Watched));
     }
     w.close();
     let bytes = read?;
+    if !kept {
+        void!(w, "the Warden has ended before the session was closed.");
+    }
     timely!(w, until.next(w, ENDING));
     loop {
         match w.look() {

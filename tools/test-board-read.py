@@ -26,9 +26,13 @@ TESTS = 20
 # Written as a call, for that refuses a name that stands twice.
 FAULTS = dict(
     nobody_looks_who_outlives_it=("    alone(seen, w);\n", ""),
-    looked_for_behind_the_close=("    if !matches!(w.look(), Seen::Runs) {\n        seen.left = Some(left(w));\n    }\n    w.close();\n", "    w.close();\n"),
-    looked_for_with_a_warden_there=("    if !matches!(w.look(), Seen::Runs) {\n        seen.left", "    if true {\n        seen.left"),
-    found_and_asked_again=("        Some(left) => left,\n        None => left(w),", "        _ => left(w),"),
+    looked_for_behind_the_close=("    if read.is_none() || !kept {\n", "    if false {\n"),
+    looked_for_with_a_warden_there=("    if read.is_none() || !kept {\n", "    if true {\n"),
+    a_read_that_failed_does_not_wait=("    if read.is_none() || !kept {\n", "    if !kept {\n"),
+    a_warden_that_runs_is_an_answer=(".filter(|left| !matches!(left, Left::Watched))", ""),
+    gone_before_the_close_and_it_counts=("    if !kept {\n        void!", "    if false {\n        void!"),
+    found_and_asked_again=("        Some(left) => (left, \" That", "        Some(_) => (left(w), \" That"),
+    behind_the_close_and_said_to_be_before=("        None => (left(w), \"\"),", "        None => (left(w), \" That was seen before the session was closed.\"),"),
     they_outlive_it_and_nobody_says_so=("        _ => Left::Somebody,\n", "        _ => Left::Nobody,\n"),
     the_owner_may_stay=("Some(Others { server: false, owner: false }) => return Left::Nobody,", "Some(Others { server: false, .. }) => return Left::Nobody,"),
     the_server_may_stay=("Some(Others { server: false, owner: false }) => return Left::Nobody,", "Some(Others { owner: false, .. }) => return Left::Nobody,"),

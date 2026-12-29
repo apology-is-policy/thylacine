@@ -86,7 +86,8 @@ A byte that is wrong on purpose has to be seen. Behind each read it looks whethe
 with 0 behind that makes the comparison count, for the owner is asked once more there. Before `THE CARD READS RIGHT.` it says how many bytes that were, some 1.1 MB of each partition,
 and that the last line of the card's server has to say whether the card needed help for it: good bytes do not show that. Any other end is said to be void. A read that never comes back leaves the machine without a verdict.
 Behind the verdict it says whether anybody has the slot without a Warden (`alone`). It looks at the processes by name, `cardfs` and `board-owner`, once the Warden has ended (`left`), up to 50 times with a tenth of a second between, by count and not by the
-clock, for the clock may be what was wrong. When the Warden ended first, it looks before it closes the session, for the close alone ends the server, with the pipe or without it (round 58, F2). It looks once while the card is served too, and says which of the two it saw then: a list that never
+clock, for the clock may be what was wrong. The close alone ends the server, with the pipe or without it, so a reading that went wrong looks before it closes, up to five seconds long, and the sentence then says `That was seen before the session was closed.` (round 58, F2; that the Warden's end may be seen a moment later than the server's is Astra's, #bare-metal 1421).
+A reading that was right is void too when the Warden has ended before the close. It looks once while the card is served too, and says which of the two it saw then: a list that never
 had the server's name proves nothing by not having it later, and is said to say nothing, and so is one that was read where no card was served.
 The keeper of a shutdown lives on and is not meant.
 Of the reader's 60 seconds for startup, [[sub-warden]] allows 10 each
@@ -165,7 +166,7 @@ firmware that changes the clock between two questions is found late.
 `warden-dies`: the Warden ends in the middle of partition 3, the read under way fails with -5, and neither of the two is left. The same over the card's server of f1ed34b38, which knows no pipe: it reads on, the reader finds it for the whole of its five seconds and says so.
 `tools/test-board-first.py --mutants`: 7 tests of the first program, 17 planted faults. The image that only asks was started once on
 the emulated Pi 4 (2026-12-29, 3e7e6812f): 60 answers in 59 s, refused as not fitting, the Warden ended with 0, and the last line came. Never on a board.
-`tools/test-board-read.py --mutants`: 20 tests of the reader, one over a card of 4 GiB that the maker made, 72 planted faults.
+`tools/test-board-read.py --mutants`: 20 tests of the reader, one over a card of 4 GiB that the maker made, 76 planted faults.
 The maker test also checks the 4096 MiB default against the explicit size.
 On the emulated Pi 4 at `2377f7151` the reader accepted 234 locations and
 rejected a wrong salt and a flipped bit. See `docs/BOARD-CARD-WARDEN.md`

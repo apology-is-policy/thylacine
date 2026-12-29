@@ -44,6 +44,8 @@ struct Made {
     fails: Option<(usize, i64)>,
     began: u64,
     closed: Option<u64>,
+    /// How often the Warden was looked at before the close.
+    before: usize,
     reads: Vec<(usize, u64, usize)>,
     log: Vec<&'static str>,
     said: Vec<String>,
@@ -80,6 +82,7 @@ fn made() -> Made {
         fails: None,
         began: 0,
         closed: None,
+        before: 0,
         reads: vec![],
         log: vec![],
         said: vec![],
@@ -199,6 +202,7 @@ impl World for Made {
     fn close(&mut self) {
         self.call("close");
         self.closed = Some(self.now);
+        self.before = self.waits;
     }
 }
 
@@ -206,6 +210,7 @@ const RIGHT: &str = "THE CARD READS RIGHT.";
 const VOID: &str = "the comparison is VOID. It says nothing of the card.";
 const ALONE: &str = "neither the card's server nor the slot's owner runs. Both did while the card was served.";
 const NEVER: &str = "neither the card's server nor the slot's owner is seen. No card was served, so nothing shows that they would be.";
+const OPEN: &str = " That was seen before the session was closed.";
 const LIVES: &str = "THE CARD'S SERVER OR THE SLOT'S OWNER RAN ON WITHOUT A WARDEN.";
 const UNKNOWN: &str = "nobody can say whether the card's server still runs.";
 const STILL: &str = "the Warden still runs.";
@@ -220,7 +225,8 @@ fn run(mut w: Made) -> (bool, Made) {
     let end = w.said[w.said.len() - 3..].to_vec();
     assert_eq!((&end[0][..], &end[2][..]), (if good { RIGHT } else { VOID }, LAST));
     if (w.others)(1) == NONE && (w.others)(0) == BOTH && !w.unkept {
-        assert_eq!(end[1], if !w.over { STILL } else if w.closed.is_some() && w.serves { ALONE } else { NEVER });
+        let said = end[1].strip_suffix(OPEN).filter(|_| !good).unwrap_or(&end[1]);
+        assert_eq!(said, if !w.over { STILL } else if w.closed.is_some() && w.serves { ALONE } else { NEVER });
     }
     assert_eq!(w.said.iter().filter(|s| s.contains("RIGHT")).count(), good as usize);
     (good, w)
@@ -239,6 +245,8 @@ fn a_right_card_is_read_and_said_to_be_right_at_the_very_end() {
     assert!(good);
     assert_eq!(w.log, ["start", "attach", "write 2", "open 2", "write 3", "open 3", "close"]);
     assert!(w.now >= w.closed.unwrap() + w.lingers);
+    // Nothing is waited for before the close.
+    assert!(w.closed.unwrap() - w.began < w.reads.len() as u64 * w.takes + SECOND);
     assert_eq!(w.said.len(), 8);
     let bytes: u64 = w.reads.iter().map(|&(p, at, n)| (n as u64).min((CARD.sectors[p] * 512).saturating_sub(at))).sum();
     assert_eq!(w.said[3], std::format!("{bytes} bytes were compared, at both ends, the middle and places in between, and not the rest of the two partitions."));
@@ -322,7 +330,8 @@ fn nobody_outlives_the_warden() {
     for (others, line, asked) in ends {
         for dies in [None, Some(100 * SECOND)] {
             let (good, w) = run(Made { others, dies, slow: dies.map(|_| ("read", 9, 200 * SECOND)), ..made() });
-            assert_eq!((good, &w.said[w.said.len() - 2][..]), (dies.is_none(), line));
+            let open = if good || line == UNKNOWN { "" } else { OPEN };
+            assert_eq!((good, &w.said[w.said.len() - 2][..]), (dies.is_none(), &format!("{line}{open}")[..]));
             assert_eq!(w.asked, asked);
             if good {
                 last += (w.now - w.closed.unwrap() - w.lingers) / (SECOND / 10);
@@ -342,13 +351,24 @@ fn nobody_outlives_the_warden() {
 fn a_server_that_only_the_close_ends_is_found() {
     let dies = || Made { dies: Some(100 * SECOND), slow: Some(("read", 9, 200 * SECOND)), ..made() };
     let (said, w) = void(Made { unkept: true, ..dies() });
-    assert_eq!((said.as_str(), &w.said[w.said.len() - 2][..], w.asked), ("the Warden has ended while the card was read.", LIVES, 50));
+    assert_eq!((said.as_str(), &w.said[w.said.len() - 2][..], w.asked), ("the Warden has ended while the card was read.", &format!("{LIVES}{OPEN}")[..], 50));
     // With a Warden to the end nobody asks before the close, and one look is enough behind it.
     let (good, w) = run(Made { unkept: true, others: |n| if n == 0 { SERVER } else { NONE }, ..made() });
     assert_eq!((good, w.asked), (true, 1));
     // One that ends by itself has until then.
     let (_, w) = void(Made { others: |n| if n < 40 { BOTH } else { NONE }, ..dies() });
-    assert_eq!((w.asked, &w.said[w.said.len() - 2][..]), (40, ALONE));
+    assert_eq!((w.asked, &w.said[w.said.len() - 2][..]), (40, &format!("{ALONE}{OPEN}")[..]));
+    // The server goes first and a read fails, and the Warden's end is seen a moment later: that is waited for before the close.
+    for (dies, open, asked) in [(4 * SECOND, OPEN, 1), (6 * SECOND, "", 1)] {
+        let (said, w) = void(Made { dies: Some(dies), fails: Some((9, -5)), ..made() });
+        assert!(said.ends_with(" answer -5."), "{said}");
+        assert_eq!((w.asked, &w.said[w.said.len() - 2][..]), (asked, &format!("{ALONE}{open}")[..]));
+    }
+    // All was read and right, and then there is no Warden any more: nobody asked the owner to the end.
+    let last = run(made()).1.before;
+    let (said, w) = void(Made { dies: Some(100 * SECOND), slow: Some(("look", last, 200 * SECOND)), ..made() });
+    assert_eq!((said.as_str(), w.before > last), ("the Warden has ended before the session was closed.", true));
+    assert_eq!(w.said[w.said.len() - 2], format!("{ALONE}{OPEN}"));
 }
 
 /// All its reads are right, and it even ends with 0.
