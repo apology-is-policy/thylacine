@@ -185,6 +185,7 @@ void *alloc_user_bytes(struct MemoryAccount *sponsor, size_t bytes, unsigned fla
                        bool spare, bool exempt);
 void *alloc_user_bytes_asking(struct MemoryAccount *sponsor, size_t bytes, unsigned flags, bool exempt);
 void free_user_bytes(void *at, size_t bytes);
+void free_user_bytes_unwritten(void *at, size_t bytes);  // as free_pages_unwritten
 
 // The kernel memory a user Proc's existence costs that is not a user page (a
 // thread's kernel stack and slot, ARCH 7.3.5): charged to the same pool, with
@@ -242,7 +243,15 @@ struct page *alloc_pages(unsigned order, unsigned flags);
 // and 32 at most, until there is one or nothing idle is left. Charges nothing. Same
 // calling context as alloc_user_pages; with KP_NOWAIT it is alloc_pages.
 struct page *alloc_pages_reclaiming(unsigned order, unsigned flags);
+// What was in a block goes with it: a page that is free holds nothing, whoever had it, so that no
+// file, no message and no key outlives its owner in the memory of the machine. Wiping is most of
+// the cost of a free, and grows with the block: a caller that holds a spinlock takes its blocks
+// off under it and frees them behind it, unless it is a page or two.
 void free_pages(struct page *p, unsigned order);
+// The same for a large block and a caller that holds no spinlock: the CPU is offered in between.
+void free_pages_in_turns(struct page *p, unsigned order);
+// For a block that has had nothing but zeros written to it since it was allocated.
+void free_pages_unwritten(struct page *p, unsigned order);
 // For pages of alloc_pages that nobody may have again, since a device could still write there: whoever
 // paid for them pays no longer, and they stay taken. Pages of the pool stay in its count, for it has
 // no room for others in their place.

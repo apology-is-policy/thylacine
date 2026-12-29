@@ -258,10 +258,24 @@ static u32 capacity_reclaim(u32 want) {
 // Public alloc / free API.
 // ---------------------------------------------------------------------------
 
+// Through the kernel's direct map, which no TTBR0 change touches. DC ZVA clears a block of the
+// CPU's own size, 2 KiB at most, without reading what is there; DCZID_EL0 says the size, or that
+// it is not to be used.
+static void pages_wipe(struct page *p, size_t n) {
+    u8 *at = pa_to_kva(page_to_pa(p));
+    u8 *const end = at + n * PAGE_SIZE;
+    u64 id;
+    __asm__ __volatile__("mrs %0, dczid_el0" : "=r"(id));
+    if (id & (1u << 4)) {
+        for (; at < end; at += 8) *(u64 *)at = 0;
+        return;
+    }
+    const size_t block = (size_t)4 << (id & 15u);
+    for (; at < end; at += block) __asm__ __volatile__("dc zva, %0" :: "r"(at) : "memory");
+}
+
 void pages_zero(struct page *p, size_t n) {
-    // Through the kernel's direct map, which no TTBR0 change touches.
-    u64 *q = pa_to_kva(page_to_pa(p));
-    for (size_t i = 0; i < n * (PAGE_SIZE / 8); i++) q[i] = 0;
+    pages_wipe(p, n);
 
     // Drained into the inner-shareable domain before the caller has the pages:
     // another CPU may map one at another VA (a user page fault installs the PTE
@@ -451,8 +465,30 @@ void *alloc_user_bytes_asking(struct MemoryAccount *sponsor, size_t bytes, unsig
 void free_user_bytes(void *at, size_t bytes) {
     if (at) free_pages(pa_to_page(kva_to_pa(at)), bytes_order(bytes));
 }
+void free_user_bytes_unwritten(void *at, size_t bytes) {
+    if (at) free_pages_unwritten(pa_to_page(kva_to_pa(at)), bytes_order(bytes));
+}
 
+// Wiped while whoever had it still pays for it, so that the pool has no room for the next before
+// this is done. No barrier: the block becomes free under a lock, and its next owner took that.
 void free_pages(struct page *p, unsigned order) {
+    if (!p) return;
+    pages_wipe(p, (size_t)1 << order);
+    free_pages_unwritten(p, order);
+}
+
+void free_pages_in_turns(struct page *p, unsigned order) {
+    if (!p) return;
+    const size_t whole = (size_t)1 << order;
+    for (size_t at = 0; at < whole; at += SCHED_LOOP_STRIDE) {
+        const size_t n = whole - at < SCHED_LOOP_STRIDE ? whole - at : SCHED_LOOP_STRIDE;
+        pages_wipe(p + at, n);
+        sched_loop_offer(at + n - 1);
+    }
+    free_pages_unwritten(p, order);
+}
+
+void free_pages_unwritten(struct page *p, unsigned order) {
     if (!p) return;
     // B-1a': the pool's ONE return site. Whoever frees a user page -- a
     // detach, a decommit, a COW put, a pagemap take, a table reclaim,
