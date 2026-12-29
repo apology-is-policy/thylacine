@@ -696,7 +696,7 @@ on note 'snare:int' {
 
 Registers a handler that fires when a note of the named class arrives in the shell's notes fd. The handler runs in the main loop, not in a signal context. There are no async-signal-safe constraints; `printf`, `malloc`, `read` are all safe.
 
-Multiple handlers for the same note class accumulate (in registration order). Handlers fire synchronously when poll returns the note.
+Multiple handlers for the same note class accumulate (in registration order). Handlers fire synchronously when poll returns the note. `$status` is behind a handler what it was before it.
 
 ### 10.8 The `mask note` block
 

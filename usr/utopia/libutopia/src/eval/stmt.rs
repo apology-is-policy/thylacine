@@ -106,16 +106,19 @@
 // === Implicit-fail (scripture 8.1 + 8.3 + 8.9) ===
 //
 // In script mode (`env.interactive == false`) and outside a `try`
-// block (`env.implicit_fail_suppressed == 0`), a non-zero $status
-// after a statement causes the enclosing function (or script) to
-// return with that $status. This is `set -e`'s intent done correctly
-// per scripture. Interactive mode (`env.interactive == true`)
-// suppresses this -- typing a command that fails at the REPL just
-// sets $status and prints a fresh prompt.
+// block, a non-zero $status after a statement causes the enclosing
+// function (or script) to return with that $status. This is `set -e`'s
+// intent done correctly per scripture. Interactive mode
+// (`env.interactive == true`) suppresses this -- typing a command that
+// fails at the REPL just sets $status and prints a fresh prompt.
+//
+// In a `try` block (`env.in_try`, scripture 7.7) it ends the block, in
+// either mode, and `catch` runs. The two are one flow, `Failed`: whoever
+// meets it first, a `try` or a function's call, takes it.
 //
 // The `?` postfix on a command (`build?` per scripture 8.2) forces
 // fail-propagate regardless of mode -- even at the interactive
-// prompt, a `?`-marked command's non-zero exit triggers Return.
+// prompt, a `?`-marked command's non-zero exit triggers Failed.
 //
 // === Function-call semantics ===
 //
@@ -172,6 +175,10 @@ pub enum StatementFlow {
     Normal,
     /// Exit the enclosing function. $status carries the exit code.
     Return,
+    /// A command failed where a failure ends the block; $status and
+    /// $errstr are the command's. The enclosing `try` catches it, and
+    /// without one it exits the function as a `Return` does.
+    Failed,
     /// Exit the enclosing loop.
     Break,
     /// Skip to the next iteration of the enclosing loop.
@@ -186,10 +193,10 @@ pub fn eval_script(env: &mut Env, script: &Script) -> EvalResult<StatementFlow> 
 
 /// Walk a sequence of statements (a function body, a brace-block,
 /// the top-level of a script). Short-circuits on Return/Break/
-/// Continue. After each statement that returned `Normal`, checks
+/// Continue/Failed. After each statement that returned `Normal`, checks
 /// for fail-propagate conditions (the `?` postfix on a Pipeline OR
-/// implicit-fail in script mode without try-suppression) and
-/// converts to `Return` if triggered.
+/// implicit-fail in script mode and in a `try`) and converts to
+/// `Failed` if triggered.
 pub fn eval_block(env: &mut Env, stmts: &[Statement]) -> EvalResult<StatementFlow> {
     // Bound eval-stack recursion (scripture 8.1). Function calls, `source`, and
     // `eval` all re-enter through eval_block; without a cap, `fn f { f }`, a
@@ -227,7 +234,7 @@ fn eval_block_inner(env: &mut Env, stmts: &[Statement]) -> EvalResult<StatementF
         match flow {
             StatementFlow::Normal => {
                 if env.status() != 0 && should_propagate_failure(env, stmt) {
-                    return Ok(StatementFlow::Return);
+                    return Ok(StatementFlow::Failed);
                 }
             }
             other => return Ok(other),
@@ -300,12 +307,11 @@ fn eval_and_or(env: &mut Env, list: &AndOrList) -> EvalResult<StatementFlow> {
 // ---------------------------------------------------------------------
 
 /// Whether a non-zero $status after `stmt` should propagate as
-/// Return. True if:
+/// Failed. True if:
 ///   - the statement is a Pipeline whose first element has the `?`
 ///     postfix set (scripture 8.2 -- visible fail-propagate), OR
-///   - the env is in script mode (`!interactive`) AND not inside a
-///     try-block (`implicit_fail_suppressed == 0`) (scripture 8.3 +
-///     8.9 -- implicit-fail).
+///   - the env is in script mode (`!interactive`) or in the body of a
+///     `try` (scripture 7.7 + 8.3 + 8.9 -- implicit-fail).
 fn should_propagate_failure(env: &Env, stmt: &Statement) -> bool {
     // A visible `?` postfix on the leading command forces propagation even at
     // the interactive prompt (scripture 8.2) -- for a plain Pipeline OR for the
@@ -317,8 +323,7 @@ fn should_propagate_failure(env: &Env, stmt: &Statement) -> bool {
         StatementKind::AndOr(list) => leads_with_fail_propagate(&list.first),
         _ => false,
     };
-    let implicit = !env.interactive && env.implicit_fail_suppressed == 0;
-    explicit || implicit
+    explicit || !env.interactive || env.in_try
 }
 
 // ---------------------------------------------------------------------
@@ -1389,13 +1394,14 @@ fn invoke_function(
     }
 
     // Normalize control-flow that escaped the function body:
-    //   Return -> Normal at the call site (function returned;
-    //     $status already reflects the result).
+    //   Return / Failed -> Normal at the call site (function returned;
+    //     $status already reflects the result, and whether that ends the
+    //     caller's block is asked there).
     //   Break / Continue -> Normal at the call site (no enclosing
     //     loop to consume them; rc convention is to swallow at the
     //     function boundary).
     match result {
-        Ok(StatementFlow::Return) => Ok(StatementFlow::Normal),
+        Ok(StatementFlow::Return) | Ok(StatementFlow::Failed) => Ok(StatementFlow::Normal),
         Ok(StatementFlow::Break) | Ok(StatementFlow::Continue) => {
             Ok(StatementFlow::Normal)
         }
@@ -2361,7 +2367,7 @@ fn eval_while(env: &mut Env, stmt: &WhileStmt) -> EvalResult<StatementFlow> {
         match eval_block(env, &stmt.body)? {
             StatementFlow::Normal | StatementFlow::Continue => continue,
             StatementFlow::Break => break,
-            StatementFlow::Return => return Ok(StatementFlow::Return),
+            out @ (StatementFlow::Return | StatementFlow::Failed) => return Ok(out),
         }
     }
     env.status_set(0);
@@ -2385,7 +2391,7 @@ fn eval_for(env: &mut Env, stmt: &ForStmt) -> EvalResult<StatementFlow> {
         match eval_block(env, &stmt.body)? {
             StatementFlow::Normal | StatementFlow::Continue => continue,
             StatementFlow::Break => break,
-            StatementFlow::Return => return Ok(StatementFlow::Return),
+            out @ (StatementFlow::Return | StatementFlow::Failed) => return Ok(out),
         }
     }
     env.status_set(0);
@@ -2413,39 +2419,38 @@ fn eval_case_stmt(env: &mut Env, stmt: &CaseStmt) -> EvalResult<StatementFlow> {
 // Try / Catch
 // ---------------------------------------------------------------------
 
+/// The body ends at its first failure (scripture 7.7), and so does whatever it calls:
+/// `in_try` holds until the body has ended. A `return`, a `break`, a `continue` and an
+/// `exit` are no failures, whatever $status they carry.
 fn eval_try(env: &mut Env, stmt: &TryStmt) -> EvalResult<StatementFlow> {
-    // The catch decision below reads $status after the body. A body that runs
-    // nothing succeeds, as `if` / `while` / `for` / `case` do when they run
-    // nothing; otherwise the previous command's failure would fire the catch.
+    // A body that runs nothing succeeds, as `if` / `while` / `for` / `case` do when
+    // they run nothing.
     if stmt.body.is_empty() {
         env.status_set(0);
     }
-    env.implicit_fail_suppressed = env.implicit_fail_suppressed.saturating_add(1);
+    let outside = core::mem::replace(&mut env.in_try, true);
     let body_result = eval_block(env, &stmt.body);
-    env.implicit_fail_suppressed = env.implicit_fail_suppressed.saturating_sub(1);
+    env.in_try = outside;
 
-    let triggered = match &body_result {
-        Ok(_) => env.status() != 0,
-        Err(_) => true,
-    };
-
-    if let Err(e) = &body_result {
-        // The body raised an eval error -- expose it via $errstr
-        // and set $status to 1 (rc convention for catch-handled
-        // failure). The error itself is NOT propagated; the catch
-        // block handles it.
-        let mut s = String::new();
-        let _ = write!(&mut s, "{}", e.kind);
-        env.errstr_set(s);
-        env.status_set(1);
+    match body_result {
+        Ok(StatementFlow::Failed) => {}
+        Ok(flow) => return Ok(flow),
+        // A Ctrl-C ends the whole line, also one that a recursion met on its way to its bound.
+        Err(_) if env.interrupt_pending() => return Ok(StatementFlow::Return),
+        Err(e) => {
+            // An eval error is caught like a command's failure: $errstr says it, and
+            // $status is 1 (rc convention).
+            let mut s = String::new();
+            let _ = write!(&mut s, "{}", e.kind);
+            env.errstr_set(s);
+            env.status_set(1);
+        }
     }
-
-    if triggered {
-        return eval_block(env, &stmt.catch);
+    // Nothing to do about the failure is how it is let pass (scripture 8.1).
+    if stmt.catch.is_empty() {
+        env.status_set(0);
     }
-    // Body succeeded -- propagate its flow as-is (including any
-    // Return/Break/Continue that escaped the body).
-    body_result
+    eval_block(env, &stmt.catch)
 }
 
 // ---------------------------------------------------------------------
@@ -3032,8 +3037,13 @@ fn dispatch_note(env: &mut Env, note: &Note) -> bool {
         // failing statement records it in $errstr). The body runs to
         // completion before the next note is drained, so handlers for
         // distinct notes never interleave (N-3-style serialization at the
-        // shell layer).
+        // shell layer). It is no part of what it came behind, which may be
+        // a `mask note` in a `try`: its failure ends no block, and $status
+        // stays the command's.
+        let (in_try, status) = (core::mem::replace(&mut env.in_try, false), env.status());
         let _ = eval_block(env, &body);
+        env.in_try = in_try;
+        env.status_set(status);
         false
     } else {
         // PTY-4b: an unhandled tty:hup is carrier loss (the pts host closed
@@ -3457,5 +3467,108 @@ mod tests {
         eval_block(&mut env, &s.statements).expect("runs");
         assert_eq!(env.get("n").0.len(), 3);
         assert_eq!(env.get("after").as_scalar(), "yes");
+    }
+
+    /// `src` in an env of its own, at the prompt or in a script: the flow, and what `out` holds.
+    fn run(interactive: bool, src: &str) -> (StatementFlow, String, i32) {
+        let mut env = Env::new();
+        env.interactive = interactive;
+        let s = crate::parser::parse(src).expect("parses");
+        let flow = eval_block(&mut env, &s.statements).expect("runs");
+        assert!(!env.in_try, "{src}");
+        let out: Vec<String> = env.get("out").0.clone();
+        (flow, out.join(" "), env.status())
+    }
+
+    #[test]
+    fn a_try_ends_at_its_first_failure() {
+        for at_the_prompt in [true, false] {
+            for (src, out) in [
+                // the first of three, the second, the last, none
+                ("try { (( 0 )); out = ($out b); out = ($out c) } catch { out = ($out caught $status) }", "caught 1"),
+                ("try { out = a; (( 0 )); out = ($out c) } catch { out = ($out caught) }", "a caught"),
+                ("try { out = a; (( 0 )) } catch { out = ($out caught) }", "a caught"),
+                ("try { out = a; (( 1 )) } catch { out = ($out caught) }", "a"),
+                // a program that is not there, with its own status
+                ("try { nosuchprogram; out = b } catch { out = ($out caught $status) }", "caught 127"),
+                // an error of the shell's own
+                ("try { out = a; (( 1 / 0 )); out = ($out c) } catch { out = ($out caught $status) }", "a caught 1"),
+                // a function, a loop, a branch and braces in it end at their first failure too
+                ("fn f { out = ($out in); (( 0 )); out = ($out on) }; try { f; out = ($out b) } catch { out = ($out caught) }", "in caught"),
+                ("fn g { (( 0 )); out = ($out on) }; fn f { g; out = ($out on) }; try { f; out = ($out b) } catch { out = ($out caught) }", "caught"),
+                ("l = (1 2 3); try { for (x in $l) { out = ($out $x); (( $x < 2 )) }; out = ($out b) } catch { out = ($out caught) }", "1 2 caught"),
+                ("n = (); try { while (1) { n = ($n x); (( $#n < 3 )) } } catch { out = $#n }", "3"),
+                ("try { if (1) { (( 0 )); out = b } } catch { out = ($out caught) }", "caught"),
+                ("try { { (( 0 )); out = b } } catch { out = ($out caught) }", "caught"),
+                // a question is no failure, and neither is what an `||` made good
+                ("try { if (0) { out = no }; while (0) { out = no }; out = a } catch { out = caught }", "a"),
+                ("try { (( 0 )) || (( 1 )); out = a } catch { out = caught }", "a"),
+                ("try { (( 0 )) && (( 1 )); out = a } catch { out = caught }", "caught"),
+                // the inner one catches, and what fails in its catch is for the outer one
+                ("try { try { (( 0 )); out = no } catch { out = inner }; out = ($out on) } catch { out = ($out outer) }", "inner on"),
+                ("try { try { (( 0 )) } catch { out = inner; (( 0 )); out = ($out no) }; out = ($out no) } catch { out = ($out outer) }", "inner outer"),
+                // nothing to do about it is how it is let pass
+                ("try { (( 0 )); out = no } catch { }; out = ($out on $status)", "on 0"),
+                ("(( 1 )); try { } catch { out = no }; out = ($out on)", "on"),
+            ] {
+                let (flow, got, _) = run(at_the_prompt, src);
+                assert_eq!((flow, got.as_str()), (StatementFlow::Normal, out), "prompt {at_the_prompt}: {src}");
+            }
+        }
+    }
+
+    #[test]
+    fn behind_a_try_the_mode_is_what_it_was() {
+        // In a script a failure ends it, also one in the catch. At the prompt a function goes on.
+        assert_eq!(run(false, "try { (( 1 )) } catch { }; (( 0 )); out = no"), (StatementFlow::Failed, String::new(), 1));
+        assert_eq!(run(false, "try { (( 0 )) } catch { (( 0 )); out = no }; out = no"), (StatementFlow::Failed, String::new(), 1));
+        assert_eq!(run(true, "fn f { (( 0 )); out = on }; try { (( 0 )) } catch { }; f").1, "on");
+        assert_eq!(run(true, "fn f { (( 0 )); out = on }; try { (( 0 )) } catch { f }").1, "on");
+        assert_eq!(run(true, "try { (( 1 / 0 )) } catch { }; (( 0 )); out = on").1, "on");
+        assert_eq!(run(true, "(( 0 )); try { } catch { out = no }; out = ($out $status)").1, "0");
+        // A function that failed is a command that failed: an `||` behind it takes it, and at the prompt the line goes on.
+        assert_eq!(run(false, "fn f { (( 0 )); out = no }; fn g { out = on }; f || g").1, "on");
+        assert_eq!(run(true, "fn f { nosuchprogram?; out = no }; f; out = ($out on $status)").1, "on 127");
+    }
+
+    #[test]
+    fn leaving_a_try_is_no_failure() {
+        for at_the_prompt in [true, false] {
+            assert_eq!(run(at_the_prompt, "fn f { try { return 3; out = no } catch { out = caught }; out = no }; fn g { out = ($out got $status) }; f || g").1, "got 3");
+            // `(( ))` fails first, so these are caught and never reach the word behind it.
+            assert_eq!(run(at_the_prompt, "l = (1 2); for (x in $l) { try { (( 0 )); break } catch { out = ($out $x) } }").1, "1 2");
+            // With nothing failed they leave the block and the round.
+            assert_eq!(run(at_the_prompt, "l = (1 2); for (x in $l) { try { out = ($out $x); break } catch { out = no } }").1, "1");
+            assert_eq!(run(at_the_prompt, "l = (1 2); for (x in $l) { try { continue } catch { out = no }; out = no }; out = ($out on)").1, "on");
+        }
+        // An `exit` in the block or in what it calls runs no catch on its way.
+        for src in ["try { exit 3; out = no } catch { out = no }; out = no", "fn f { exit 3 }; try { f; out = no } catch { out = no }; out = no"] {
+            assert_eq!(run(true, src), (StatementFlow::Return, String::new(), 3), "{src}");
+        }
+    }
+
+    #[test]
+    fn an_interrupt_in_a_try_is_not_caught() {
+        for failing in ["(( 0 ))", "(( 1 / 0 ))"] {
+            let mut env = Env::new();
+            env.interactive = true;
+            env.set_interrupt();
+            let s = crate::parser::parse(&alloc::format!("try {{ {failing} }} catch {{ out = no }}; out = no\n")).expect("parses");
+            assert_eq!(eval_block(&mut env, &s.statements), Ok(StatementFlow::Return), "{failing}");
+            assert!(env.get("out").0.is_empty(), "{failing}");
+        }
+    }
+
+    #[test]
+    fn a_handler_is_no_part_of_what_it_came_behind() {
+        let mut env = Env::new();
+        env.interactive = true;
+        let s = crate::parser::parse("on note 'n' { (( 0 )); ran = on }\n").expect("parses");
+        eval_block(&mut env, &s.statements).expect("registers");
+        env.in_try = true;
+        env.status_set(5);
+        let note = Note { name: String::from("n"), arg: 0, from: None, timestamp_ns: 0 };
+        dispatch_note(&mut env, &note);
+        assert_eq!((env.get("ran").as_scalar().as_str(), env.status(), env.in_try), ("on", 5, true));
     }
 }
