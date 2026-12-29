@@ -1131,6 +1131,14 @@ when the older bytes land, and an answer would be from before them. Until audit
 round 62 the leg reported such a run as landed. The refusal is the server's own;
 nothing is lost, and the operation can be tried again.
 
+A lock cannot be held back so: a lock call goes to the server past a flush that
+failed (ARCH 9.6.11), and an unlock that is not sent keeps everybody out. The
+bytes would then land behind those of the lock's next holder, on another session.
+So for a lock call the run gets a last try when the wait has given up: it lands, or
+it is lost as a refused run is, with the error on the open. A last close sends no
+unlock ahead of a run it leaves held: the closer that lands the run gives the lock
+up behind it, as for a thread a death has reached.
+
 **A stat by name asks again.** The walk-fused getattr (POUNCE) learns which
 file it reached only from the walk. When the leaf is a held file, the leg
 flushes and the stat asks again: the query form walks again, and the bind form

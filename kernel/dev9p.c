@@ -781,6 +781,15 @@ static int wb_flush_locked(struct dev9p_priv *p, u64 qid_path) {
     return wb_flush_run_locked(p, qid_path, p->wb_run);
 }
 
+// For a lock call, which goes to the server whatever became of the run (ARCH 9.6.11). Held
+// still, for want of room, the run would land behind the next owner's bytes: it has its last
+// try, and lands or is lost with its error on the latch.
+static int wb_flush_for_lock_locked(struct dev9p_priv *p, u64 qid_path) {
+    u64 run = p->wb_run;
+    int rc  = wb_flush_run_locked(p, qid_path, run);
+    return rc != -T_E_NOSPC ? rc : wb_flush_try_locked(p, qid_path, run, /*may_retry=*/false);
+}
+
 // For a caller that changes the file: on 0 nothing is held and nothing in the air, and
 // neither can be before the caller lets the lock go.
 static int wb_flush_all_locked(struct dev9p_priv *p, u64 qid_path) {
@@ -4110,7 +4119,7 @@ static int dev9p_lock_sync(struct Spoor *c, u32 how) {
     if (close_may_wait()) {
         spin_lock(&p->wb_lock);
         if (p->wb_len || p->wb_flushers)
-            rc = wb_flush_locked(p, c->qid.path);
+            rc = wb_flush_for_lock_locked(p, c->qid.path);
         wb_unlock(p);
         if (close_may_wait()) return rc;   // a death mid-flush keeps the run
     }
@@ -4131,7 +4140,8 @@ static int dev9p_lock_sync(struct Spoor *c, u32 how) {
 // write through what keeps c alive goes straight through.
 //
 // A thread that may not wait (a death reached it, or reaches it here) cannot
-// send. With nothing else holding c, its last reference follows at once and
+// send, and one whose run the server has no room for sends no unlock ahead of
+// it. With nothing else holding c, its last reference follows at once and
 // hands the run to a closer with the clunk, which releases the locks. With a
 // holder that might never let go (a map's reference, the image cache's keep), a
 // closer does the flush and the unlock now. Either way the run stays in the
@@ -4175,7 +4185,7 @@ static int dev9p_fd_close(struct Spoor *c, bool heard) {
     // for the clunk or a closer. Any other answer, a refusal among them, is the
     // server's.
     bool granted = __atomic_exchange_n(&p->lock_granted, false, __ATOMIC_SEQ_CST);
-    if (granted && close_may_wait()) {
+    if (granted && !staged && close_may_wait()) {
         int lr = lock_release_all(p);
         granted = (wb_note_cancelled(lr) && p9_client_fid_held(p->client, lock_fid(p))) ||
                   !close_may_wait();
