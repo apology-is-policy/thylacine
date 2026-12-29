@@ -29,7 +29,7 @@
 #include <thylacine/weft.h>
 #include <thylacine/types.h>
 
-#include "../arch/arm64/timer.h"     // timer_now_ns -- wb_flush_wait's deadline
+#include "../arch/arm64/timer.h"     // timer_now_ns -- the age of a held run
 #include "../mm/slub.h"
 
 _Static_assert(DEV9P_PRIV_MAGIC == 0x44395050u, "dev9p priv magic drift");
@@ -435,16 +435,20 @@ static int wb_write_run(struct p9_client *cl, u32 fid, u64 off, u32 total,
 //
 // SINGLE-FLIGHT (the SA-F1 close, scripture @3c889c09): a second flush-
 // needing party (fsync / non-append write / wstat on a dup-shared fd)
-// yield-waits here until the in-flight flush retires. A DUPLICATE flush
+// waits here until the in-flight flush retires. A DUPLICATE flush
 // would be unsound, not merely redundant: it completes while the FIRST
 // flusher's remaining chunks are still in flight, an ordering-dependent
 // through-write then lands, and the first flusher's stale residual chunks
 // silently overwrite it. The flusher may be a peer on the same open, or a closer
 // with the ager's job (12.7), which every open that is written to for longer than a
-// second meets; it is parked in the 9P recv for as long as the server takes. Nobody
-// wakes the wait, which is a timed sleep (wb_flush_wait): no park/wake surface, no
-// single-waiter hazard, no new I-9 leg. A kill and a caught note end it with the run
-// kept, as they do inside the flush.
+// second meets. Whoever ends a flight wakes all that wait (wb_unlock; a list, for
+// there can be many). A kill and a caught note end the wait with the run kept, as
+// they do inside the flush.
+//
+// Only its server can hold a flusher up. A stop waits for the flush (stop_held):
+// parked with its Twrite in the air, the flusher would hold the file's writers and
+// readers, and the session's closer with all it serves, for as long as its user
+// likes. Linux's writeback is not stopped either: a SIGSTOP takes effect behind it.
 //
 // The flusher count freezes the run: while it is nonzero, stagers wait and
 // growth reallocation is impossible, so the
@@ -475,36 +479,35 @@ static bool wb_note_cancelled(int err) {
     return err == -P9_E_INTR && t && t->note_call_unwound;
 }
 
-// Waiting out another thread's flush, or a closer's job. Whoever flushes may be
-// parked on its server for as long as that likes, and wakes nobody when it is done,
-// so the wait is a sleep that doubles to a bound. A death ends it, and a caught
-// note: the call applied nothing, and the run stays staged.
-#define WB_FLUSH_WAIT_NS_MIN 1000000ull
-#define WB_FLUSH_WAIT_NS_MAX 64000000ull
-static u64 g_wb_flush_sleeps;
+static u64 g_wb_flush_sleeps;          // waits for another thread's flight
 
 #ifdef KERNEL_TESTS
+static void (*g_wb_window[DEV9P_WINDOWS])(void *);
+static void  *g_wb_window_arg[DEV9P_WINDOWS];
+
+void dev9p_wb_test_window(enum dev9p_window w, void (*fn)(void *), void *arg) {
+    g_wb_window_arg[w] = arg;
+    __atomic_store_n(&g_wb_window[w], fn, __ATOMIC_RELEASE);
+}
+
+// Taken by exchange, here or by the runner's release: exactly one of them.
+static void wb_test_window(enum dev9p_window w) {
+    void (*fn)(void *) = __atomic_exchange_n(&g_wb_window[w], NULL, __ATOMIC_ACQ_REL);
+    if (fn) fn(g_wb_window_arg[w]);
+}
+
+static u32 g_wb_fail_buffers;
+
+u32 dev9p_wb_fail_buffers_for_test(u32 n) {
+    return __atomic_exchange_n(&g_wb_fail_buffers, n, __ATOMIC_RELAXED);
+}
+
 u64 dev9p_wb_flush_sleeps(void) {
     return __atomic_load_n(&g_wb_flush_sleeps, __ATOMIC_RELAXED);
 }
+#else
+#define wb_test_window(w) ((void)0)
 #endif // KERNEL_TESTS
-
-static int wb_flush_wait_never(void *arg) { (void)arg; return 0; }
-
-// 0, or -T_E_IO for a death and -T_E_INTR for a caught note. *waits counts the sleeps.
-static int wb_flush_wait(u64 *backoff, u64 *waits) {
-    struct Thread *t = current_thread();
-    if (thread_die_pending(t))         return -T_E_IO;
-    if (thread_caught_note_unwinds(t)) return -T_E_INTR;
-    __atomic_fetch_add(waits, 1u, __ATOMIC_RELAXED);
-    struct Rendez r;
-    rendez_init(&r);
-    int sr = tsleep_noteintr(&r, wb_flush_wait_never, NULL, timer_now_ns() + *backoff);
-    if (*backoff < WB_FLUSH_WAIT_NS_MAX) *backoff *= 2;
-    if (sr == TSLEEP_INTR)     return -T_E_IO;
-    if (sr == TSLEEP_NOTEINTR) return -T_E_INTR;
-    return 0;
-}
 
 // A refused run is reported as EIO unless the server refused for space (vote
 // M28, Linux's mapping_set_error): a server's EINTR or EAGAIN would tell the
@@ -635,37 +638,65 @@ static void wb_loss_record(struct p9_client *cl, struct dev9p_fkey k, int err) {
     spin_unlock(&t->lock);
 }
 
-// Until no flush of the run is in the air. The caller holds wb_lock, which is let go
-// meanwhile. 0, or what ended the wait.
-static int wb_flight_wait_locked(struct dev9p_priv *p) {
-    u64 backoff = WB_FLUSH_WAIT_NS_MIN;
-    int rc = 0;
-    while (rc == 0 && p->wb_flushers != 0) {
-        spin_unlock(&p->wb_lock);
-        rc = wb_flush_wait(&backoff, &g_wb_flush_sleeps);
-        spin_lock(&p->wb_lock);
-    }
-    return rc;
+// Let wb_lock go. If a flight ended in this hold, whoever waits for one is woken
+// behind it: nothing bounds how many there are.
+static void wb_unlock(struct dev9p_priv *p) {
+    bool ended  = p->wb_ended;
+    p->wb_ended = false;
+    spin_unlock(&p->wb_lock);
+    if (ended) poll_waiter_list_wake(&p->wb_waiters);
 }
 
-// One try at the flush. With `may_retry`, a run refused for want of room stays
-// staged with nothing latched, and the answer is WB_FLUSH_AGAIN.
+static int wb_flight_ended(void *arg) {
+    return ((const struct poll_waiter *)arg)->ready ? 1 : 0;
+}
+
+// Sleep until a flight ends. The caller holds wb_lock and saw one in the air; the
+// lock is let go meanwhile, behind the hook, so no end is missed. What stands now is
+// for the caller to look at. 0, or -T_E_IO for a death and -T_E_INTR for a caught
+// note: the call applied nothing, and the run stays staged.
+static int wb_flight_wait_locked(struct dev9p_priv *p) {
+    struct Rendez      r;
+    struct poll_waiter pw;
+    rendez_init(&r);
+    poll_waiter_init(&pw, &r);
+    poll_waiter_list_register(&p->wb_waiters, &pw);
+    wb_unlock(p);
+    __atomic_fetch_add(&g_wb_flush_sleeps, 1u, __ATOMIC_RELAXED);
+    int sr = sleep_noteintr(&r, wb_flight_ended, &pw);
+    poll_waiter_list_unregister(&pw);
+    spin_lock(&p->wb_lock);
+    return sr == SLEEP_INTR ? -T_E_IO : sr == SLEEP_NOTEINTR ? -T_E_INTR : 0;
+}
+
+// One try at the flush of run number `run`, or of whatever is held (WB_ANY_RUN).
+// Another's flight is waited for; a run that is gone behind it is owed no more, and
+// one begun since is nobody's debt. With `may_retry`, a run refused for want of room
+// stays staged with nothing latched, and the answer is WB_FLUSH_AGAIN.
 #define WB_FLUSH_AGAIN 1
-static int wb_flush_try_locked(struct dev9p_priv *p, u64 qid_path, bool may_retry) {
-    int wr = wb_flight_wait_locked(p);
-    if (wr != 0) return wr;
-    if (p->wb_len == 0) return p->wb_err ? -(p->wb_err) : 0;
+#define WB_ANY_RUN     0ull
+static int wb_flush_try_locked(struct dev9p_priv *p, u64 qid_path, u64 run, bool may_retry) {
+    const bool any = run == WB_ANY_RUN;
+    while (p->wb_flushers != 0 && (any || p->wb_run == run)) {
+        int wr = wb_flight_wait_locked(p);
+        if (wr != 0) return wr;
+    }
+    if (p->wb_len == 0 || !(any || p->wb_run == run)) return p->wb_err ? -(p->wb_err) : 0;
     u64 off   = p->wb_off;
     u32 total = p->wb_len;
     u8 *buf   = p->wb_buf;
     bool inside_open = p->wb_known;
     p->wb_flushers++;
-    spin_unlock(&p->wb_lock);
+    wb_unlock(p);
     // The own install's guard (LARDER-DESIGN 13): a change whose drop comes
     // before this snapshot reached the server before the run did.
     u64 seq0 = larder_gen_snapshot(&p->client->larder);
 
+    struct Thread *t = current_thread();
+    const bool held = t->stop_held;
+    t->stop_held = true;
     int err = wb_write_run(p->client, p->fid, off, total, buf);
+    t->stop_held = held;
     // Own-write invalidates move per-write -> per-FLUSH (fs_cache.tla
     // OwnWrite realized at the wire moment). The attr drops on BOTH arms
     // (size/mtime/cvers changed server-side even on a partial land). Pages:
@@ -699,6 +730,7 @@ static int wb_flush_try_locked(struct dev9p_priv *p, u64 qid_path, bool may_retr
 
     spin_lock(&p->wb_lock);
     p->wb_flushers--;
+    p->wb_ended = true;
     if (err) {
         // Neither a death nor a caught note is the server failing the write:
         // the one refused or abandoned the Twrite, the other had it cancelled
@@ -725,18 +757,31 @@ static int wb_flush_try_locked(struct dev9p_priv *p, u64 qid_path, bool may_retr
     return 0;
 }
 
-// The wait for the closes a refused run is behind holds no flusher's place: one
-// of them may be a job that flushes this same run, and it waits for that place.
-// The run it leaves staged may be gone when the wait ends, its refusal latched.
-static int wb_flush_locked(struct dev9p_priv *p, u64 qid_path) {
+// Land run number `run`, or whatever is held. The wait for the closes a refused run is
+// behind holds no flusher's place: one of them may be a job that flushes this same run,
+// and it waits for that place. The run it leaves staged may be gone when the wait ends,
+// its refusal latched.
+static int wb_flush_run_locked(struct dev9p_priv *p, u64 qid_path, u64 run) {
     struct room_try room = room_try_begin(p);
-    int rc = wb_flush_try_locked(p, qid_path, room.owed != 0);
+    int rc = wb_flush_try_locked(p, qid_path, run, room.owed != 0);
     if (rc != WB_FLUSH_AGAIN) return rc;
     rc = -T_E_NOSPC;
-    spin_unlock(&p->wb_lock);
+    wb_unlock(p);
     bool again = room_try_again(&room, &rc);
     spin_lock(&p->wb_lock);
-    return again ? wb_flush_try_locked(p, qid_path, false) : rc;
+    return again ? wb_flush_try_locked(p, qid_path, run, false) : rc;
+}
+
+// For a caller that owes what was written before it came: the run that stands now.
+// It waits for no later one, however busy the file's writer is.
+static int wb_flush_locked(struct dev9p_priv *p, u64 qid_path) {
+    return wb_flush_run_locked(p, qid_path, p->wb_run);
+}
+
+// For a caller that changes the file: on 0 nothing is held and nothing in the air, and
+// neither can be before the caller lets the lock go.
+static int wb_flush_all_locked(struct dev9p_priv *p, u64 qid_path) {
+    return wb_flush_run_locked(p, qid_path, WB_ANY_RUN);
 }
 
 // Staging has stopped for good (the anchor is gone, never set again) and no
@@ -827,9 +872,20 @@ static void wb_ager_arm(void);
 // held it is the strict mount's plain write-through (a non-append, an oversize write, a
 // priv with no anchor). Lets wb_lock go. 0, or a negative errno with nothing written.
 static long wb_go_through_locked(struct dev9p_priv *p, struct Spoor *c) {
-    int fe = p->wb_len ? wb_flush_locked(p, c->qid.path) : 0;
-    spin_unlock(&p->wb_lock);
+    int fe = p->wb_len ? wb_flush_all_locked(p, c->qid.path) : 0;
+    wb_unlock(p);
     return (long)fe;
+}
+
+static u8 *wb_buffer(u32 cap) {
+#ifdef KERNEL_TESTS
+    u32 n = __atomic_load_n(&g_wb_fail_buffers, __ATOMIC_RELAXED);
+    if (n != 0) {
+        __atomic_store_n(&g_wb_fail_buffers, n - 1u, __ATOMIC_RELAXED);
+        return NULL;
+    }
+#endif
+    return kmalloc(cap, KP_NOWAIT);
 }
 
 // The dev9p_write staging decision. Returns:
@@ -844,7 +900,7 @@ static long wb_write_prepare(struct dev9p_priv *p, struct Spoor *c,
     for (;;) {
         if (p->wb_err) {
             int e = p->wb_err;
-            spin_unlock(&p->wb_lock);
+            wb_unlock(p);
             return -(long)e;
         }
         // The append anchor for this write: the live run's end, else the
@@ -859,9 +915,9 @@ static long wb_write_prepare(struct dev9p_priv *p, struct Spoor *c,
         // it could reach the server first, and a commit between the two would keep
         // zeros where the run belongs.
         if (stageable && p->wb_flushers != 0) {
-            int we = wb_flight_wait_locked(p);
+            int we = wb_flight_wait_locked(p);   // then all is looked at anew
             if (we != 0) {
-                spin_unlock(&p->wb_lock);
+                wb_unlock(p);
                 return (long)we;
             }
             continue;
@@ -874,7 +930,7 @@ static long wb_write_prepare(struct dev9p_priv *p, struct Spoor *c,
         if ((u64)p->wb_len + (u64)count > (u64)DEV9P_WB_CAP) {
             int fe = wb_flush_locked(p, c->qid.path);
             if (fe != 0) {
-                spin_unlock(&p->wb_lock);
+                wb_unlock(p);
                 return (long)fe;
             }
             continue;
@@ -891,7 +947,7 @@ static long wb_write_prepare(struct dev9p_priv *p, struct Spoor *c,
             if (ncap > (u32)DEV9P_WB_CAP) ncap = DEV9P_WB_CAP;
             if (!wb_budget_charge((u64)(ncap - p->wb_cap)))
                 return wb_go_through_locked(p, c);
-            u8 *nb = kmalloc(ncap, KP_NOWAIT);
+            u8 *nb = wb_buffer(ncap);
             if (!nb) {
                 wb_budget_uncharge((u64)(ncap - p->wb_cap));
                 return wb_go_through_locked(p, c);
@@ -905,10 +961,11 @@ static long wb_write_prepare(struct dev9p_priv *p, struct Spoor *c,
         if (begins) {
             p->wb_off   = offset;
             p->wb_since = timer_now_ns();
+            p->wb_run++;
         }
         co_copy(p->wb_buf + p->wb_len, data, count);
         p->wb_len += count;
-        spin_unlock(&p->wb_lock);
+        wb_unlock(p);
         if (begins) wb_ager_arm();
         return (long)count;
     }
@@ -922,7 +979,7 @@ static void wb_note_through(struct dev9p_priv *p, u64 offset, u32 accepted) {
     spin_lock(&p->wb_lock);
     if (p->wb_known && offset + (u64)accepted > p->wb_base)
         p->wb_base = offset + (u64)accepted;
-    spin_unlock(&p->wb_lock);
+    wb_unlock(p);
 }
 
 // fstat on the staging fd reports size = max(server view, the staged run's end) --
@@ -939,7 +996,7 @@ static u64 wb_held_end(struct dev9p_priv *p) {
     if (!p->wb_eligible) return 0;
     spin_lock(&p->wb_lock);
     u64 end = p->wb_len ? p->wb_off + (u64)p->wb_len : 0;
-    spin_unlock(&p->wb_lock);
+    wb_unlock(p);
     return end;
 }
 
@@ -1211,44 +1268,23 @@ static u64 g_wb_leg_sleeps;
 u64 dev9p_wb_leg_sleeps(void) {
     return __atomic_load_n(&g_wb_leg_sleeps, __ATOMIC_RELAXED);
 }
-
-static void (*g_wb_leg_window)(void *);
-static void  *g_wb_leg_window_arg;
-static void (*g_wb_look_window)(void *);
-static void  *g_wb_look_window_arg;
-
-// Taken by exchange, by the leg or by the runner's release: exactly one of them.
-void dev9p_wb_test_look_window(void (*fn)(void *), void *arg) {
-    g_wb_look_window_arg = arg;
-    __atomic_store_n(&g_wb_look_window, fn, __ATOMIC_RELEASE);
-}
-
-void dev9p_wb_test_leg_window(void (*fn)(void *), void *arg) {
-    g_wb_leg_window_arg = arg;
-    __atomic_store_n(&g_wb_leg_window, fn, __ATOMIC_RELEASE);
-}
-
-static void (*g_wb_sweep_window)(void *);
-static void  *g_wb_sweep_window_arg;
-
-void dev9p_wb_test_sweep_window(void (*fn)(void *), void *arg) {
-    g_wb_sweep_window_arg = arg;
-    __atomic_store_n(&g_wb_sweep_window, fn, __ATOMIC_RELEASE);
-}
-
-static void (*g_wb_report_window)(void *);
-static void  *g_wb_report_window_arg;
-
-void dev9p_wb_test_report_window(void (*fn)(void *), void *arg) {
-    g_wb_report_window_arg = arg;
-    __atomic_store_n(&g_wb_report_window, fn, __ATOMIC_RELEASE);
-}
 #endif // KERNEL_TESTS
 
+#define WB_LEG_WAIT_NS_MIN 1000000ull
+#define WB_LEG_WAIT_NS_MAX 64000000ull
+
+static int wb_never_cond(void *arg) { (void)arg; return 0; }
+
 static int wb_leg_wait(u64 *backoff) {
-    int rc = wb_flush_wait(backoff, &g_wb_leg_waits);
-    if (rc == 0) __atomic_fetch_add(&g_wb_leg_sleeps, 1u, __ATOMIC_RELAXED);
-    return rc;
+    __atomic_fetch_add(&g_wb_leg_waits, 1u, __ATOMIC_RELAXED);
+    struct Rendez r;
+    rendez_init(&r);
+    int sr = tsleep_noteintr(&r, wb_never_cond, NULL, timer_now_ns() + *backoff);
+    if (*backoff < WB_LEG_WAIT_NS_MAX) *backoff *= 2;
+    if (sr == TSLEEP_INTR)     return -T_E_IO;
+    if (sr == TSLEEP_NOTEINTR) return -T_E_INTR;
+    __atomic_fetch_add(&g_wb_leg_sleeps, 1u, __ATOMIC_RELAXED);
+    return 0;
 }
 
 // Before an open's operation on a plain file: land what the file's holder
@@ -1285,16 +1321,13 @@ static int wb_holder_flush(struct p9_client *cl, struct dev9p_fkey k,
                            const struct dev9p_priv *self, struct wb_pin *pin,
                            int *refused) {
     if (!cl->loose) return 0;
-#ifdef KERNEL_TESTS
-    void (*before)(void *) = __atomic_exchange_n(&g_wb_look_window, NULL, __ATOMIC_ACQ_REL);
-    if (before) before(g_wb_look_window_arg);
-#endif
+    wb_test_window(DEV9P_WINDOW_LOOK);
     u64 path = k.path;
     bool changing = pin != NULL;
     if (!changing && __atomic_load_n(&g_wb_reg_count, __ATOMIC_ACQUIRE) == 0)
         return 0;
     struct wb_reg_bucket *b = wb_reg_bucket_of(cl, path);
-    u64 backoff = WB_FLUSH_WAIT_NS_MIN;
+    u64 backoff = WB_LEG_WAIT_NS_MIN;
     u64 lim     = ~0ull;    // the entries not yet passed registered before this
     int out     = 0;
     for (;;) {
@@ -1321,7 +1354,7 @@ static int wb_holder_flush(struct p9_client *cl, struct dev9p_fkey k,
                 h->wb_known = false;
                 wb_release_dead_locked(h);
             }
-            spin_unlock(&h->wb_lock);
+            wb_unlock(h);
             if (!held) continue;
             // A Spoor whose last reference has gone is closing (spoor_tryref
             // refuses it), and its dev9p_close hands the run to a job that
@@ -1335,20 +1368,15 @@ static int wb_holder_flush(struct p9_client *cl, struct dev9p_fkey k,
         }
         spin_unlock(&b->lock);
 
-#ifdef KERNEL_TESTS
-        if (n > 0) {
-            void (*window)(void *) = __atomic_exchange_n(&g_wb_leg_window, NULL,
-                                                         __ATOMIC_ACQ_REL);
-            if (window) window(g_wb_leg_window_arg);
-        }
-#endif
+        if (n > 0) wb_test_window(DEV9P_WINDOW_LEG);
         int stop = 0;
         for (u32 i = 0; i < n; i++) {
             struct dev9p_priv *h = hs[i];
             if (stop == 0) {
                 spin_lock(&h->wb_lock);
                 int rc = 0;
-                if (h->wb_len || h->wb_flushers) rc = wb_flush_locked(h, path);
+                if (h->wb_len || h->wb_flushers)
+                    rc = changing ? wb_flush_all_locked(h, path) : wb_flush_locked(h, path);
                 else if (h->wb_err && !e0[i])    rc = -(h->wb_err);   // refused since the look
                 if (rc != 0 && wb_note_cancelled(rc))                  stop = -T_E_INTR;
                 else if (rc != 0 && thread_die_pending(current_thread())) stop = -T_E_IO;
@@ -1356,7 +1384,7 @@ static int wb_holder_flush(struct p9_client *cl, struct dev9p_fkey k,
                     h->wb_known = false;
                     wb_release_dead_locked(h);
                 }
-                spin_unlock(&h->wb_lock);
+                wb_unlock(h);
                 __atomic_fetch_add(&g_wb_holder_flushes, 1u, __ATOMIC_RELAXED);
                 if (stop == 0) {
                     out = 1;
@@ -1520,12 +1548,12 @@ int dev9p_loom_register(struct Spoor *c) {
     } else if (p->wb_eligible) {
         spin_lock(&p->wb_lock);
         rc = p->wb_err ? -(p->wb_err) : 0;
-        if (!rc && (p->wb_len || p->wb_flushers)) rc = wb_flush_locked(p, c->qid.path);
+        if (!rc && (p->wb_len || p->wb_flushers)) rc = wb_flush_all_locked(p, c->qid.path);
         if (!rc) {                   // a failure leaves the priv as it was
             p->wb_known = false;
             wb_release_dead_locked(p);
         }
-        spin_unlock(&p->wb_lock);
+        wb_unlock(p);
     }
     // A flush installed its run's pages as own pages -- this open's, or the
     // holder's through the leg above -- and the ring's WRITEs bypass the Larder,
@@ -1845,6 +1873,7 @@ static int dev9p_stat_native(struct Spoor *c, struct t_stat *out) {
     u64 held_end = wb_held_end(p);
     struct larder_who who = wb_who_of(p, c);
     if (cacheable && larder_attr_serve_who(l, key, &who, out, &seq0)) {
+        wb_test_window(DEV9P_WINDOW_SERVE);
         if (held_end > out->size) out->size = held_end;
         co_patch_stat(p, out);
         return 0;
@@ -2889,7 +2918,7 @@ static void wb_close_swap(struct dev9p_priv *p, struct dev9p_close_job *j,
     j->off    = p->wb_off;
     p->wb_buf = NULL;
     p->wb_len = 0;
-    spin_unlock(&p->wb_lock);
+    wb_unlock(p);
     if (b) {
         j->reg.path = p->wb_reg.path;
         struct dev9p_wb_reg **pp = wb_reg_link_locked(b, &p->wb_reg);
@@ -2921,14 +2950,11 @@ u32 dev9p_wb_test_release_knobs(void) {
     u32 left = 0;
     if (__atomic_exchange_n(&g_wb_fail_close_jobs, 0u, __ATOMIC_RELAXED) != 0)
         left |= DEV9P_TEST_KNOB_CLOSE_JOB;
-    if (__atomic_exchange_n(&g_wb_leg_window, NULL, __ATOMIC_ACQ_REL))
-        left |= DEV9P_TEST_KNOB_LEG_WINDOW;
-    if (__atomic_exchange_n(&g_wb_look_window, NULL, __ATOMIC_ACQ_REL))
-        left |= DEV9P_TEST_KNOB_LEG_WINDOW;
-    if (__atomic_exchange_n(&g_wb_sweep_window, NULL, __ATOMIC_ACQ_REL))
-        left |= DEV9P_TEST_KNOB_LEG_WINDOW;
-    if (__atomic_exchange_n(&g_wb_report_window, NULL, __ATOMIC_ACQ_REL))
-        left |= DEV9P_TEST_KNOB_REPORT_WINDOW;
+    if (__atomic_exchange_n(&g_wb_fail_buffers, 0u, __ATOMIC_RELAXED) != 0)
+        left |= DEV9P_TEST_KNOB_BUFFER;
+    for (u32 w = 0; w < DEV9P_WINDOWS; w++)
+        if (__atomic_exchange_n(&g_wb_window[w], NULL, __ATOMIC_ACQ_REL))
+            left |= DEV9P_TEST_KNOB_WINDOW << w;
     s64 bias = __atomic_exchange_n(&g_wb_test_budget_bias, 0, __ATOMIC_RELAXED);
     if (bias != 0) {
         __atomic_fetch_sub(&g_wb_budget_used, (u64)bias, __ATOMIC_RELAXED);
@@ -3269,11 +3295,11 @@ static long dev9p_read(struct Spoor *c, void *buf, long n, s64 off) {
                 u64 take = re - offset;
                 if (take > (u64)count) take = (u64)count;
                 co_copy((u8 *)buf, p->wb_buf + (offset - rs), take);
-                spin_unlock(&p->wb_lock);
+                wb_unlock(p);
                 return (long)take;
             }
         }
-        spin_unlock(&p->wb_lock);
+        wb_unlock(p);
     }
     struct larder *l = &p->client->larder;
     bool cacheable = __atomic_load_n(&p->client->cacheable, __ATOMIC_RELAXED);
@@ -3578,11 +3604,7 @@ static int dev9p_fsync(struct Spoor *c, u32 datasync) {
     if (c->qid.type == 0) {
         int lr = wb_holder_flush(p->client, wb_key_of(p, c->qid.path), p, NULL, &refused);
         if (lr < 0) return lr;
-#ifdef KERNEL_TESTS
-        void (*window)(void *) = __atomic_exchange_n(&g_wb_report_window, NULL,
-                                                     __ATOMIC_ACQ_REL);
-        if (window) window(g_wb_report_window_arg);
-#endif
+        wb_test_window(DEV9P_WINDOW_REPORT);
     }
     // F1 write-behind: flush the staged run FIRST -- fsync is the reliable
     // error channel (the voted NFS model), so a latched flush error
@@ -3600,7 +3622,7 @@ static int dev9p_fsync(struct Spoor *c, u32 datasync) {
             // party's, not yet retired) is WAITED for inside -- fsync's
             // contract needs those bytes durable before the Tfsync.
             fe = wb_flush_locked(p, c->qid.path);
-        spin_unlock(&p->wb_lock);
+        wb_unlock(p);
         // A flush a caught note cancelled or a death cut short lost nothing:
         // the run stays held, and nothing is told.
         if (fe != 0 && (wb_note_cancelled(fe) || thread_die_pending(current_thread())))
@@ -3747,10 +3769,13 @@ static int dev9p_lock_flush_job_run(struct p9_close_job *job,
         rc = wb_flush_locked(p, c->qid.path);
     wb_release_dead_locked(p);       // a no-op while the anchor stands
     bool gone = p->wb_len == 0 && p->wb_flushers == 0;
-    // The run has landed or is lost: a closer takes no note, does not die, and waits
-    // for no room (p9_attached_closes_owed). So none stands that the ager has to hear of.
+    // The run that stood has landed or is lost: a closer takes no note, does not die, and
+    // waits for no room (p9_attached_closes_owed). One begun since was passed over by the
+    // ager for the mark, so it hears of it here.
     p->wb_aging = false;
-    spin_unlock(&p->wb_lock);
+    bool later = p->wb_len != 0;
+    wb_unlock(p);
+    if (later) wb_ager_arm();
     if (!j->release_locks) return rc;
     // Past the last close nothing stages again, so with its run gone the open
     // leaves the registry now, not at its last reference (12.6): another open
@@ -3783,9 +3808,10 @@ static void dev9p_lock_flush_job_release(struct p9_close_job *job) {
     kfree(j);
 }
 
-// Queue that job. 0, or a negative errno with nothing queued.
-static int dev9p_lock_flush_queue(struct dev9p_priv *p, struct Spoor *c,
-                                  bool release_locks, bool staged) {
+// Queue that job, with a reference of the caller's to c. 0, or a negative errno with
+// nothing queued and the reference still the caller's.
+static int lock_flush_give(struct dev9p_priv *p, struct Spoor *c,
+                           bool release_locks, bool staged) {
     if (!p->attached_owner) return -T_E_IO;     // a test's bare client
     struct dev9p_lock_flush_job *j = kmalloc(sizeof(*j), 0);
     if (!j) return -T_E_NOMEM;
@@ -3794,13 +3820,20 @@ static int dev9p_lock_flush_queue(struct dev9p_priv *p, struct Spoor *c,
     j->c             = c;
     j->release_locks = release_locks;
     j->staged        = staged;
-    spoor_ref(c);
     if (p9_attached_defer_close(p->attached_owner, P9_NOFID, &j->job) != 0) {
-        spoor_clunk(c);            // the caller's reference keeps it open
         kfree(j);
         return -T_E_NOMEM;
     }
     return 0;
+}
+
+// The same for a caller that keeps its reference.
+static int dev9p_lock_flush_queue(struct dev9p_priv *p, struct Spoor *c,
+                                  bool release_locks, bool staged) {
+    spoor_ref(c);
+    int rc = lock_flush_give(p, c, release_locks, staged);
+    if (rc != 0) spoor_clunk(c);       // never the last
+    return rc;
 }
 
 // =============================================================================
@@ -3845,35 +3878,36 @@ static u64 wb_sweep(u64 now) {
                 spin_lock(&h->wb_lock);
                 u64  at  = h->wb_since + DEV9P_WB_AGE_NS;
                 bool any = h->wb_len != 0 && !h->wb_aging;
+                // On its way with somebody's flush. A caught note may yet end that one, so
+                // the run is looked at again.
+                if (h->wb_flushers != 0) at = now + DEV9P_WB_AGE_NS;
                 bool old = any && at <= now;
                 // A Spoor past its last reference is closing, and its close hands
                 // the run on.
                 if (old && !spoor_tryref(h->wb_spoor)) any = old = false;
                 if (old) h->wb_aging = true;
-                spin_unlock(&h->wb_lock);
+                wb_unlock(h);
                 if (old)                              due[n++] = h->wb_spoor;
                 else if (any && (!next || at < next)) next = at;
             }
             spin_unlock(&b->lock);
             for (u32 k = 0; k < n; k++) {
+                // The job takes the reference, so what may be the open's last clunk is
+                // counted with the job (p9_attached_closes_wait).
                 struct dev9p_priv *h = priv_of(due[k]);
-                if (dev9p_lock_flush_queue(h, due[k], /*release_locks=*/false,
-                                           /*staged=*/true) != 0) {
-                    // No memory, or a test's bare client: a second later again.
-                    spin_lock(&h->wb_lock);
-                    h->wb_aging = false;
-                    spin_unlock(&h->wb_lock);
-                    if (!next || now + DEV9P_WB_AGE_NS < next) next = now + DEV9P_WB_AGE_NS;
-                    more = false;                        // it would be found again now
-                }
+                if (lock_flush_give(h, due[k], /*release_locks=*/false,
+                                    /*staged=*/true) == 0) continue;
+                // No memory, or a test's bare client: a second later again.
+                spin_lock(&h->wb_lock);
+                h->wb_aging = false;
+                wb_unlock(h);
+                if (!next || now + DEV9P_WB_AGE_NS < next) next = now + DEV9P_WB_AGE_NS;
+                more = false;                            // it would be found again now
                 spoor_clunk(due[k]);   // may be the last reference: dev9p_close, which never waits
             }
         }
     }
-#ifdef KERNEL_TESTS
-    void (*behind)(void *) = __atomic_exchange_n(&g_wb_sweep_window, NULL, __ATOMIC_ACQ_REL);
-    if (behind) behind(g_wb_sweep_window_arg);
-#endif
+    wb_test_window(DEV9P_WINDOW_SWEEP);
     return next;
 }
 
@@ -3890,7 +3924,7 @@ static void wb_ager_turn(void) {
     for (;;) {
         u64 next = wb_ager_look(timer_now_ns());
         if (!next) return;
-        (void)tsleep(&g_wb_ager, wb_flush_wait_never, NULL, next);
+        (void)tsleep(&g_wb_ager, wb_never_cond, NULL, next);
     }
 }
 
@@ -3911,11 +3945,32 @@ u64 dev9p_wb_since_for_test(struct Spoor *c) {
     if (!p) return 0;
     spin_lock(&p->wb_lock);
     u64 since = p->wb_len ? p->wb_since : 0;
-    spin_unlock(&p->wb_lock);
+    wb_unlock(p);
     return since;
 }
 
 bool dev9p_wb_ager_armed_for_test(void) { return wb_ager_armed_cond(NULL) != 0; }
+
+void dev9p_wb_test_flight(struct Spoor *c, enum dev9p_flight what) {
+    struct dev9p_priv *p = priv_of(c);
+    if (!p) return;
+    spin_lock(&p->wb_lock);
+    if (what == DEV9P_FLIGHT_BEGINS) {
+        p->wb_flushers++;
+    } else {
+        if (what != DEV9P_FLIGHT_GIVEN_UP) p->wb_base = p->wb_off + p->wb_len;
+        if (what == DEV9P_FLIGHT_LANDS)    p->wb_len = 0;
+        if (what == DEV9P_FLIGHT_NEXT) {
+            p->wb_off   = p->wb_base;
+            p->wb_since = timer_now_ns();
+            p->wb_run++;
+        } else {
+            p->wb_flushers--;
+        }
+        p->wb_ended = true;
+    }
+    wb_unlock(p);
+}
 #endif // KERNEL_TESTS
 
 // A loose cached open binds a fid on its first need, by walking the run that
@@ -4038,12 +4093,12 @@ static int dev9p_lock_sync(struct Spoor *c, u32 how) {
         spin_lock(&p->wb_lock);
         if (p->wb_len || p->wb_flushers)
             rc = wb_flush_locked(p, c->qid.path);
-        spin_unlock(&p->wb_lock);
+        wb_unlock(p);
         if (close_may_wait()) return rc;   // a death mid-flush keeps the run
     }
     spin_lock(&p->wb_lock);
     bool staged = p->wb_len || p->wb_flushers;
-    spin_unlock(&p->wb_lock);
+    wb_unlock(p);
     if (!staged) return 0;
     if (!p->fid_owned) return -T_E_IO;         // a test's bare client
     return dev9p_lock_flush_queue(p, c, /*release_locks=*/false, /*staged=*/true);
@@ -4075,13 +4130,13 @@ static int dev9p_fd_close(struct Spoor *c, bool heard) {
     if (p->wb_eligible) {
         spin_lock(&p->wb_lock);
         if (close_may_wait())
-            rc = wb_flush_locked(p, c->qid.path);   // or the latched failure
+            rc = wb_flush_all_locked(p, c->qid.path);   // or the latched failure
         else if (!p->wb_len && p->wb_err)
             rc = -(p->wb_err);
         p->wb_known = false;
         staged = p->wb_len || p->wb_flushers;
         wb_release_dead_locked(p);
-        spin_unlock(&p->wb_lock);
+        wb_unlock(p);
         if (staged) rc = 0;                // no loss yet: whoever lands it reports
         // Nothing is held and nothing stages after this: another open may hold
         // the file now (12.6).
@@ -4562,12 +4617,12 @@ static int dev9p_wstat_on(struct dev9p_priv *p, struct Spoor *c, u32 valid, u32 
         // second disjunct is unreachable today (retire zeroes wb_len and
         // drops the count under ONE lock hold), but a future retire-protocol
         // change must not let a Tsetattr (a truncate) race ahead of an
-        // in-flight flush's Twrites -- the wait inside wb_flush_locked
+        // in-flight flush's Twrites -- the wait inside wb_flush_all_locked
         // covers it either way.
-        if (p->wb_len || p->wb_flushers) fe = wb_flush_locked(p, c->qid.path);
+        if (p->wb_len || p->wb_flushers) fe = wb_flush_all_locked(p, c->qid.path);
         p->wb_known = false;
         wb_release_dead_locked(p);
-        spin_unlock(&p->wb_lock);
+        wb_unlock(p);
         if (fe != 0) return dev9p_wire_errno(fe);
     }
     struct p9_setattr sa;

@@ -688,6 +688,11 @@ void test_p9_closer_dying_lock_release_flushes_shared_run(void) {
     TEST_EXPECT_EQ((u64)(s64)crc, 0ull, "the shared file's close later loses nothing");
 }
 
+static void wbs_release(void *arg) {
+    (void)arg;
+    (void)dev9p.lock_sync(g_t1_spoor, DEV_LOCK_SYNC_RELEASE);
+}
+
 // A held run is flushed a second after its first byte, though nobody closes, syncs or
 // looks at the file (LARDER-DESIGN 12.7), and the open goes on holding what comes later.
 void test_p9_closer_an_old_run_lands(void) {
@@ -979,7 +984,7 @@ void test_p9_closer_a_run_behind_the_look_arms_the_ager(void) {
     g_wbc_behind = &w;
     if (opened) {
         u64 at = dev9p_wb_since_for_test(w.f) + DEV9P_WB_AGE_NS;
-        dev9p_wb_test_sweep_window(wbc_begins, NULL);
+        dev9p_wb_test_window(DEV9P_WINDOW_SWEEP, wbc_begins, NULL);
         next  = dev9p_wb_sweep_for_test(at);
         armed = dev9p_wb_ager_armed_for_test();
         if (g_wbc_later) {
@@ -1030,6 +1035,186 @@ void test_p9_closer_an_old_runs_job_clunks_before_it_is_done(void) {
     TEST_ASSERT(srv_clunked(&rec, w.fid), "and its end sends the Tclunk");
     TEST_ASSERT(rec.write_at < rec.clunk_at, "in that order");
     TEST_EXPECT_EQ(rec.owed, 1ull, "while the job is still owed");
+}
+
+// A run that a program's own flush has in the air is on its way: the ager queues no job
+// beside it. A caught note can end that flush, so it looks again a second later.
+void test_p9_closer_an_old_run_in_the_air_is_not_queued(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct p9_closer_stats base = closer_now();
+    struct wbc w = {0};
+    bool opened = wbc_open(&w);
+    u64  at = 0, n1 = 0, n2 = 1;
+    u64  jobs1 = 1;
+    if (opened) {
+        at = dev9p_wb_since_for_test(w.f) + DEV9P_WB_AGE_NS;
+        dev9p_wb_test_flight(w.f, DEV9P_FLIGHT_BEGINS);
+        n1    = dev9p_wb_sweep_for_test(at);
+        jobs1 = closer_now().pending + closer_now().jobs - base.pending - base.jobs;
+        dev9p_wb_test_flight(w.f, DEV9P_FLIGHT_GIVEN_UP);
+        n2    = dev9p_wb_sweep_for_test(at + DEV9P_WB_AGE_NS);
+        TEST_YIELD_UNTIL_SOFT(wbc_nwrite() != 0 && closer_quiet());
+    }
+    u32 sent = wbc_nwrite();
+    int crc  = w.f ? wbc_fd_close(w.f) : 0;
+    wbc_end(&w);
+    TEST_YIELD_UNTIL_SOFT(closer_quiet());
+
+    TEST_ASSERT(opened, "a staged file on a closer session");
+    TEST_EXPECT_EQ(jobs1, 0ull, "no job is queued beside the flush");
+    TEST_EXPECT_EQ(n1, at + DEV9P_WB_AGE_NS, "but the ager comes back");
+    TEST_EXPECT_EQ(n2, 0ull, "and has the run on its way then");
+    TEST_EXPECT_EQ((u64)sent, 1ull, "to the server");
+    TEST_EXPECT_EQ((s64)crc, 0ll, "the close loses nothing");
+}
+
+// A closer's job owes the run that stood when it came. The writer has the next one in the
+// air before the closer runs: the job is over, the session's next entry has its turn, and
+// the ager hears of the run that it passed over for the job's mark.
+void test_p9_closer_a_flush_job_owes_one_run(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct wbc w = {0};
+    bool opened = wbc_open(&w), started = false, waited = false, over = false, armed = false;
+    u32  w1 = 1, w2 = 0;
+    u64  n = 1;
+    if (opened) {
+        struct dev9p_priv *p = (struct dev9p_priv *)w.f->aux;
+        dev9p_wb_test_flight(w.f, DEV9P_FLIGHT_BEGINS);
+        spin_lock(&p->wb_lock);
+        p->wb_aging = true;                        // as the ager's own job is queued
+        spin_unlock(&p->wb_lock);
+        (void)dev9p_wb_sweep_for_test(0);          // takes the flag down
+        u64 s0     = dev9p_wb_flush_sleeps();
+        g_t1_spoor = w.f;
+        started    = test_dying_start(&g_wbc_thread, wbs_release, NULL, /*dead_now=*/true);
+        if (started) {
+            TEST_YIELD_UNTIL(test_dying_done(&g_wbc_thread));
+            test_dying_reap(&g_wbc_thread);
+        }
+        TEST_YIELD_UNTIL_SOFT(dev9p_wb_flush_sleeps() > s0);
+        waited = dev9p_wb_flush_sleeps() > s0;
+        dev9p_wb_test_flight(w.f, DEV9P_FLIGHT_NEXT);
+        TEST_YIELD_UNTIL_SOFT(closer_quiet());
+        over  = closer_quiet();
+        armed = dev9p_wb_ager_armed_for_test();
+        w1    = wbc_nwrite();
+        dev9p_wb_test_flight(w.f, DEV9P_FLIGHT_GIVEN_UP);
+        TEST_YIELD_UNTIL_SOFT(closer_quiet());     // a job that stayed for it
+        n = dev9p_wb_sweep_for_test(dev9p_wb_since_for_test(w.f) + DEV9P_WB_AGE_NS);
+        TEST_YIELD_UNTIL_SOFT(wbc_nwrite() != 0 && closer_quiet());
+        w2 = wbc_nwrite();
+    }
+    int crc = w.f ? wbc_fd_close(w.f) : 0;
+    wbc_end(&w);
+    TEST_YIELD_UNTIL_SOFT(closer_quiet());
+
+    TEST_ASSERT(opened, "a staged file on a closer session");
+    TEST_ASSERT(started && waited, "premise: a job waits for the peer's flush");
+    TEST_ASSERT(over, "and is over when that lands, though the next is in the air");
+    TEST_EXPECT_EQ((u64)w1, 0ull, "with nothing sent");
+    TEST_ASSERT(armed, "the ager is armed for the run that stands");
+    TEST_EXPECT_EQ(n, 0ull, "and has it on its way in its time");
+    TEST_EXPECT_EQ((u64)w2, 1ull, "to the server");
+    TEST_EXPECT_EQ((s64)crc, 0ll, "the close loses nothing");
+}
+
+// A program that is stopped (^Z) with its flush in the air holds nobody up. The stop waits
+// for the flush, so the file's writer goes on when the server has answered; the program
+// parks behind it, with nothing in its hands, and its fsync ends well when it is continued.
+// 0: stopped while the flush waits for room. 1: with its Twrite sent.
+static struct test_dying g_wbs_peer;
+static int               g_wbs_rc;
+static long              g_wbs_got;
+
+static void wbs_fsync(void *arg) {
+    (void)arg;
+    g_wbs_rc = dev9p.fsync(g_t1_spoor, 0);
+}
+
+static void wbs_append(void *arg) {
+    (void)arg;
+    u8 tail[16] = {0};
+    g_wbs_got = dev9p.write(g_t1_spoor, tail, sizeof(tail), WBC_LEN);
+}
+
+static void wbs_stop(const struct test_dying *d, bool on) {
+    irq_state_t s = proc_table_lock_acquire();
+    if (on) (void)proc_job_stop_proc(d->proc);
+    else    proc_job_cont_proc(d->proc);
+    proc_table_lock_release(s);
+}
+
+static bool wbs_stop_parked(const struct test_dying *d) {
+    struct test_thread_view v = test_dying_view(d);
+    return v.present && v.state == THREAD_SLEEPING && v.on_debug_rendez;
+}
+
+static int wbs_never(void *arg) { (void)arg; return 0; }
+
+// *done: it ended by itself.
+static void wbs_finish(struct test_dying *d, bool *done) {
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(d));
+    *done = test_dying_done(d);
+    if (!*done) test_dying_kill(d);
+    TEST_YIELD_UNTIL(test_dying_done(d));
+    test_dying_reap(d);
+}
+
+void test_p9_closer_a_stop_waits_for_the_flush(void) {
+    for (u32 i = 0; i < 2; i++) {
+        TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+        struct wbc w = {0};
+        bool opened = wbc_open(&w), started = false, waits = false, wrote = false, parked = false,
+             peer = false, synced = false;
+        u32  air = 0, seats = 1, held = 0;
+        g_wbs_rc  = 1;
+        g_wbs_got = 0;
+        if (opened) {
+            struct p9_client  *c = w.a->client;
+            struct dev9p_priv *p = (struct dev9p_priv *)w.f->aux;
+            g_t1_spoor = w.f;
+            if (i == 0) closer_stall(c);
+            else        hold_reader(c, true);
+            started = test_dying_start(&g_wbc_thread, wbs_fsync, NULL, /*dead_now=*/false);
+            TEST_YIELD_UNTIL_SOFT(!started || (test_dying_parked(&g_wbc_thread) &&
+                                               (i ? wbc_nwrite() == 1u : closer_send_waits(c))));
+            waits = started && test_dying_parked(&g_wbc_thread);
+            air   = wbc_nwrite();
+            if (started) wbs_stop(&g_wbc_thread, true);
+            struct Rendez r;
+            rendez_init(&r);
+            (void)tsleep(&r, wbs_never, NULL, timer_now_ns() + 20000000ull);   // it has seen it
+            peer = test_dying_start(&g_wbs_peer, wbs_append, NULL, /*dead_now=*/false);
+            TEST_YIELD_UNTIL_SOFT(!peer || test_dying_parked(&g_wbs_peer) || test_dying_done(&g_wbs_peer));
+            wbc_unstall(&w);
+            if (peer) wbs_finish(&g_wbs_peer, &wrote);
+            TEST_YIELD_UNTIL_SOFT(!started || wbs_stop_parked(&g_wbc_thread) || test_dying_done(&g_wbc_thread));
+            parked = started && wbs_stop_parked(&g_wbc_thread);
+            spin_lock(&p->wb_lock);
+            seats = p->wb_flushers;
+            held  = p->wb_len;
+            spin_unlock(&p->wb_lock);
+            if (started) wbs_stop(&g_wbc_thread, false);
+            if (started) wbs_finish(&g_wbc_thread, &synced);
+        }
+        struct srv_rec rec; rec_take(&rec);
+        int crc = w.f ? wbc_fd_close(w.f) : 0;
+        wbc_end(&w);
+        TEST_YIELD_UNTIL_SOFT(closer_quiet());
+
+        TEST_ASSERT(opened && started && peer, "a staged file, its program's fsync, and a writer");
+        TEST_ASSERT(waits, "premise: the fsync's flush waits");
+        TEST_EXPECT_EQ((u64)air, (u64)i, i ? "with its Twrite sent" : "for room to send it");
+        TEST_ASSERT(wrote, "the writer goes on, though the program is stopped");
+        TEST_EXPECT_EQ((u64)g_wbs_got, 16ull, "with all it wrote");
+        TEST_ASSERT(parked, "the stop parks the program behind its flush");
+        TEST_EXPECT_EQ((u64)seats, 0ull, "with no flusher's place");
+        TEST_EXPECT_EQ((u64)held, 16ull, "and the writer's bytes are held");
+        TEST_ASSERT(synced, "continued, it goes on");
+        TEST_EXPECT_EQ((s64)g_wbs_rc, 0ll, "and its fsync has succeeded");
+        TEST_EXPECT_EQ((u64)rec.nwrite, 1ull, "the run was sent once");
+        TEST_EXPECT_EQ((s64)crc, 0ll, "the close loses nothing");
+    }
 }
 
 // A plain exit close waits for its server (I-38: the parent's wait returns after
@@ -1405,10 +1590,7 @@ void test_p9_closer_job_waits_out_a_peer_flush(void) {
     u32  nwrite_mid = 1, inside = 0, past = 1;
     u8   pg[16];
     if (opened) {
-        struct dev9p_priv *p = (struct dev9p_priv *)w.f->aux;
-        spin_lock(&p->wb_lock);
-        p->wb_flushers++;          // the peer: wbc_open's run is frozen, on the wire
-        spin_unlock(&p->wb_lock);
+        dev9p_wb_test_flight(w.f, DEV9P_FLIGHT_BEGINS);   // the peer: wbc_open's run is on the wire
         spoor_ref(w.f);            // the holder
         sleeps0 = dev9p_wb_flush_sleeps();
         g_t1_spoor = w.f;
@@ -1428,10 +1610,7 @@ void test_p9_closer_job_waits_out_a_peer_flush(void) {
         larder_page_install_own(&w.a->client->larder, w.f->qid.path, 0, 0, chunk, WBC_LEN);
         inside = larder_page_serve(&w.a->client->larder, w.f->qid.path, 0, 0,
                                    sizeof(pg), 0, pg, NULL);
-        spin_lock(&p->wb_lock);
-        p->wb_flushers--;
-        p->wb_len = 0;
-        spin_unlock(&p->wb_lock);
+        dev9p_wb_test_flight(w.f, DEV9P_FLIGHT_LANDS);
         TEST_YIELD_UNTIL_SOFT(closer_now().jobs > base.jobs);
         TEST_YIELD_UNTIL_SOFT(closer_quiet());
         past = larder_page_serve(&w.a->client->larder, w.f->qid.path, 0, 0,
@@ -1479,10 +1658,7 @@ void test_p9_closer_job_drops_a_flush_that_retired_first(void) {
     u32  inside = 0, past = 1;
     u8   pg[16];
     if (opened) {
-        struct dev9p_priv *p = (struct dev9p_priv *)w.f->aux;
-        spin_lock(&p->wb_lock);
-        p->wb_flushers++;          // the flush: wbc_open's run, on the wire
-        spin_unlock(&p->wb_lock);
+        dev9p_wb_test_flight(w.f, DEV9P_FLIGHT_BEGINS);   // the flush: wbc_open's run is on the wire
         g_t1_spoor = w.f;
         g_wbc_crc  = 1;
         started = test_dying_start(&g_wbc_thread, hc_sync_close, NULL, /*dead_now=*/true);
@@ -1496,10 +1672,7 @@ void test_p9_closer_job_drops_a_flush_that_retired_first(void) {
         larder_page_install_own(&w.a->client->larder, w.f->qid.path, 0, 0, chunk, WBC_LEN);
         inside = larder_page_serve(&w.a->client->larder, w.f->qid.path, 0, 0,
                                    sizeof(pg), 0, pg, NULL);
-        spin_lock(&p->wb_lock);
-        p->wb_flushers--;
-        p->wb_len = 0;
-        spin_unlock(&p->wb_lock);
+        dev9p_wb_test_flight(w.f, DEV9P_FLIGHT_LANDS);
         TEST_YIELD_UNTIL_SOFT(closer_now().jobs >= base.jobs + 2);
         TEST_YIELD_UNTIL_SOFT(closer_quiet());
         past = larder_page_serve(&w.a->client->larder, w.f->qid.path, 0, 0,
@@ -1534,10 +1707,7 @@ void test_p9_closer_job_reports_a_first_jobs_loss(void) {
     struct wbc w = {0};
     bool opened = wbc_open(&w), started = false;
     if (opened) {
-        struct dev9p_priv *p = (struct dev9p_priv *)w.f->aux;
-        spin_lock(&p->wb_lock);
-        p->wb_flushers++;          // holds the first job until both are queued
-        spin_unlock(&p->wb_lock);
+        dev9p_wb_test_flight(w.f, DEV9P_FLIGHT_BEGINS);   // holds the first job until both are queued
         p9_close_flush_quiet_for_test(true);
         g_rec_a.fail_writes = 1;
         g_t1_spoor = w.f;
@@ -1547,9 +1717,7 @@ void test_p9_closer_job_reports_a_first_jobs_loss(void) {
             TEST_YIELD_UNTIL(test_dying_done(&g_wbc_thread));
             test_dying_reap(&g_wbc_thread);
         }
-        spin_lock(&p->wb_lock);
-        p->wb_flushers--;          // the run stays staged: the first job lands it
-        spin_unlock(&p->wb_lock);
+        dev9p_wb_test_flight(w.f, DEV9P_FLIGHT_GIVEN_UP);   // the run stays: the first job lands it
         TEST_YIELD_UNTIL_SOFT(closer_now().jobs >= base.jobs + 2);
         TEST_YIELD_UNTIL_SOFT(closer_quiet());
         p9_close_flush_quiet_for_test(false);
