@@ -1,7 +1,7 @@
 # Warden and the CM4 card server
 
-28 December 2026. This is the broker part of
-[the board storage design](BOARD-STORAGE-DESIGN.md), sections 4 and 6–8.
+29 December 2026. This is the broker part of
+[the board storage design](BOARD-STORAGE-DESIGN.md), sections 4, 6–8 and 11.
 The first broker changes build on Leda's card server at `37143511f`.
 The first QEMU boot through both disk services used `9047268ea`
 and reached a disk-backed root. It needs the byte service fix, bounded
@@ -47,8 +47,13 @@ final tree exposed under `/hw`, including any changes by the emulator.
   line on an ordinary boot no longer fails at 4 KiB. Other properties
   keep the 4 KiB bound.
 
-The example supplies `emmc2-hz=100000000` and `emmc2-io-mv=3300` behind
-the descriptor. These are fixture inputs. Check the emulated controller's
+In the branch for section 11 the example supplies
+`emmc2-hz=100000000-100000000` and `emmc2-io-mv=3300` after the descriptor.
+The endpoints are equal because this fixture has one known rate.
+The QEMU login test needs the pool writable. The separate physical
+comparison must always include the third word `read-only`.
+Build Warden and cardfs together. The range replaces the single number
+in the earlier guest runs. Check the emulated controller's
 clock before drawing conclusions about its transfer rates. The regular
 executable has no fixture entry point, even with those two disk words,
 the marker and `--with-fixtures`. Ordinary numeric disk selections stay
@@ -141,6 +146,16 @@ PID before its next wait, drains the remaining exits and keeps supervising
 the compositor, network and shutdown service. It can restart those services
 under their usual policies. It never restarts the card server. The final
 exit status on a card boot remains 1 when no service needs supervision.
+
+**Open issue for a portable system.** Warden reports card loss with
+`t_putstr` through `SYS_PUTS` and `cons_log_write`. When Aurora selects
+`logserial 1` on the primary display, only the serial log receives that
+line. The power keeper's shutdown exception does not cover Warden
+(`DISPLAY-MODES.md` section 3.5). Keep the serial transcript for these
+trials. A writable system needs a visible, bounded warning after the
+server stops, including a way to report the loss of Warden itself.
+Test with a live graphical session and during secure attention. Never
+delay revocation for the display or infer visibility from the log.
 
 ## Round 53 review and guest checks
 
@@ -329,8 +344,825 @@ each link before relying on `imperium power` and `fshalt`.
    prove the physical wiring or authorize the SD voltage and clock.
    Keep the QEMU Warden off hardware.
 
+## Private CM4 runs from RAM (section 11, 29 December)
+
+These runs need an isolated first program with the normal Warden authority
+and boot namespace, including `/hw`, `/bin` and `/dev/null`. Use a RAM
+root and no card disk words. Only the read rehearsal requires a QEMU
+marker. No flag to the installed Warden selects these programs. They skip
+ordinary discovery and restarts. No other service gets the mailbox page.
+
+### First read the firmware alone
+
+For the emulator and the unit, use the same private initrd. Build in
+a trusted checkout with the ARM64 target installed, no ambient Rust
+flag overrides and a new filename on a local filesystem. Run the
+packaging checks from the repository root. The last two commands
+each link the three programs and need a build bay.
+
+```sh
+python3 -B tools/test-board-query-ramfs.py
+out=$(mktemp -d)
+python3 -B tools/board-query-ramfs.py "$out/query.cpio"
+python3 -B tools/board-query-ramfs.py --check "$out/query.cpio"
+```
+
+The output is an uncompressed newc initrd. It contains one directory
+and three executable files, all mode 0555. The kernel supplies the
+device mounts. No disk image, keys, firmware, kernel or DTB go into
+this archive. Do not write it to a card as a disk image. In a guest,
+give the kernel the initrd separately and ensure its actual start and
+end reach the final device tree. The bare `pi4` case in
+`tools/board-boots.py` removes these properties.
+
+| In RAM | Built from | Responsibility |
+| --- | --- | --- |
+| `bin/joey` | `board-first` | PID 1 starts Warden once, reports its exit and stays without a login. |
+| `bin/warden` | `warden --example cm4-query` | Select the firmware diagnostic alone. |
+| `bin/board-owner` | `board-owner` | Ask the firmware and print the observations. |
+
+The packaging tool applies the normal vendor patches, uses the workspace
+linker settings and builds into a fresh private Cargo target directory.
+It reads only the named artifacts. AArch64 ELF headers and expected
+strings help detect accidental substitutions. They cannot authenticate
+code. Trust rests on the sources, build environment and the complete RAM
+image. The owner understands both modes. Only the diagnostic Warden
+selects its mode here. The output is checked for builder paths, exact
+bytes and member modes before publication without replacement.
+`--check` compares with a fresh build using the same sources and
+toolchain. Save the version lines from `rustc -Vv` and `cargo -V` with
+the source revision, packer output and printed SHA-256.
+
+On the day of a trial, run `--check` again on the actual archive against
+the reviewed sources and toolchain. For a read profile, use the same
+profile and the `written` file paired with that card. Stop on any
+difference. Historical digests below identify experiments only.
+
+The first program grants Warden only `HW_CREATE`, with the inherited
+ability to narrow the child grant. Its three streams point to
+`/dev/null`. Output uses the direct console syscall. PID 1 checks that
+specific child at 100 ms intervals with a nominal 90-second limit.
+The exit code is the verdict. A timeout or lost child is inconclusive,
+and the child may still run. Do not start another trial in this boot.
+There is no readiness line to PID 1 in this profile.
+
+The diagnostic Warden
+starts only `/bin/board-owner` with `ask-only`, null input and no fourth
+descriptor. It does not resolve or grant a slot. Allow 10 seconds for
+`READY\n`, then 75 seconds for a clean exit. The owner prints the first
+four answers, changes and a summary on the serial log. Save the longest
+of the sixty waits in microseconds (rounded up). It is the interval
+from after sending to the start of the poll that sees the matching
+reply. It can include scheduling delays and excludes the initial wait
+for mailbox space. The 59 seconds in the report is the nominal spacing
+of the sixty samples. An exit of zero means the observation completed. A missing measurement or a selector
+at 1.8 V can be useful diagnostic output. Neither permits card access.
+
+Warden follows the firmware's mailbox phandle, checks the low DMA alias
+and translates the entire page through the 1/1 SoC bus below a 2/1 root.
+A contradictory `linux,phandle`, duplicate definition or oversized tree
+fails before launch. The walk admits 2,048 nodes, 256 children per node
+and 255 bytes per node path. The descriptor carries `0xfe00b880+0x40`.
+The actual allowance covers `0xfe00b000+4096`, including VCHIQ and the
+second USB window. Neither driver may bind here. The owner has no IRQ
+or service posting right. Its DMA ceiling of 4,096 bytes is per object.
+The owner allocates one object. Once told to this driver, its address
+stays set aside on final release even if firmware could still write it
+(BOARD-MEMORY-DESIGN section 20).
+
+On refusal, keep all Warden lines naming the failing properties under
+`/hw`. A missing provider property has only a path. A mismatch shows
+the length and up to 32 bytes in hex from the check itself. The one
+exception is `/soc/ranges`, up to 64 bytes. This covers all three
+16-byte rows in the scan. For a rejected slot translation keep both the bus
+`ranges` and the controller `reg` lines. Compare with the tree passed
+to this boot. The Linux tree is a wiring reference. Its phandle numbers
+need not match. For a malformed, reserved, conflicting or duplicate
+identifier, keep the lines for each supplied spelling (`phandle` or
+`linux,phandle`). A duplicate includes both defining nodes.
+
+If Warden reports `no enabled EMMC2 host`, look above it for the search
+result. A missing bus and an empty bus have distinct messages. For a
+disabled bus or controller, check its `status`. For another controller,
+check its `compatible`, which can also be absent. Warden saves the first
+256 explanations across all candidate buses and counts any further
+omissions. It still searches past that limit. With a matching host the
+skips stay quiet.
+
+### Then compare without writing
+
+Build the `cm4-read` example for the physical comparison only. It calls
+`warden::cm4::read_only` directly. Keep it off the unit until the clock
+bounds, card reset and settled 3.3 V signalling have independent evidence.
+The Linux observation at 1.8 V does not establish those conditions.
+
+A dedicated RAM first program supplies known data and a wrong-data control.
+No login, automount or writable pool may race that client. Give Warden
+HW_CREATE, POWER, TCB_DIAL, MAY_POST_SERVICE and the broker allowance.
+Use null stdin and stderr and a private stdout pipe. Only Warden starts
+the keeper and grants it POWER and TCB_DIAL with empty hardware rights.
+
+1. Warden also checks the slot at `0xfe340000`, its clock provider and
+   channel 51, both supplies, selector polarity and settling declaration.
+   These describe wiring. They cannot establish its current state.
+2. Start the buttonless shutdown keeper with its empty hardware allowance.
+   Give only the owner the writer of a new pipe as fd 3 (`record=3`).
+   Close the parent copy immediately after spawn. One monotonic 10-second
+   deadline covers the 16-byte EMC1 record, EOF, exact `READY\n` on
+   stdout and live children. The two streams may arrive in either order.
+3. Match the record to the translated slot and the fixed profile. Require
+   a quiet, open owner reply pipe. Only then give cardfs the controller,
+   `emmc2-hz=71000000-140000000`, `emmc2-io-mv=3300` and `read-only`.
+   Give it a separate 10 seconds. Poll the owner's stdout alongside the
+   server's readiness pipe. Its closure withdraws the record even if the
+   owner is still alive and blocked printing the reason.
+4. After cardfs reports ready, ask the owner with a single `?` on stdin.
+   Require a fresh `SAME\n` within five seconds. There is only one
+   outstanding request. Reject already queued or surplus bytes. Freshness
+   also depends on the trusted owner starting its query after taking the
+   byte. Only now send `STAYING\n` to PID 1. The server posts before
+   readiness. Wait for the exact line, EOF and a live Warden before opening
+   the service. Refuse an unsuccessful close of the publication pipe.
+5. Keep polling the reply pipe with at most 100 ms between child checks.
+   After each two seconds of service since publication or the last
+   live confirmation, send another `?`. Give it five seconds. Continue
+   checking the owner, keeper and server during that exchange. If the
+   server exits cleanly while an answer is arriving, finish that answer
+   and ask again after exit. A silent owner with stdout still open
+   cannot keep the run alive. The interval excludes scheduling delays.
+   Clunk both fids and close the byte connection to end the service.
+   Allow for the final reports to drain. On clean server exit require
+   one more fresh answer within five seconds. The first
+   program accepts the comparison only if the byte checks and Warden's
+   exit both succeeded. Any failure voids the whole run, including reads
+   in flight. A process exit cannot cancel a command already in the card.
+
+Targeted waits retire exited PIDs. A wait error drops the uncertain PID
+from cleanup. Unwinding attempts to stop the server before the owner and
+the keeper. If the owner hung up before explaining its refusal, stop
+the card server immediately and give the owner up to a second to finish.
+Check only its PID and only while tracked. A stalled clock cuts that
+wait short. No grace applies to an open pipe or a successful run. This
+cannot guarantee delivery to a blocked console. A failed kill can leave a child alive. Never grant a replacement
+or continue to another trial within that boot. The watch detects loss
+after the fact and cannot prove stability between samples.
+
+### Rehearse the reader in QEMU only
+
+Build the separate `qemu-read` example and put the empty boolean
+`thylacine,qemu-read` under `/chosen`. Keep the CM4 slot description.
+Omit `thylacine,qemu-card` and both disk selections. The marker catches
+mix-ups. It cannot authenticate an emulator. Keep this program out of
+physical archives and reject its `QEMU ONLY` warning in the packer.
+
+This example checks the wiring and starts the same shutdown keeper and
+read-only server, with a fixed 100 MHz input and 3.3 V. It never grants
+the mailbox, inherits no EMC1 pipe and makes no firmware claim. It uses
+the same publication and end conditions except for owner checks. A failed
+physical query or comparison cannot fall back to this entry. The installed
+Warden, login fixture and both physical entries reject the read marker.
+
+Self-review found two ways a first program could wait indefinitely. A
+failed stdout close now fails the run. A completed idle poll or timed
+sleep with a stalled clock also fails, even after publication. Adjacent
+data events may share a tick. This does not rescue a blocked syscall.
+The reader needs its own timeout and must discard data on any failure.
+
+### Package the read profiles
+
+Use a trusted checkout and a private directory on a local filesystem.
+Under a build lease, run these commands from the root with new filenames.
+The regular sparse file is disposable. Nothing here flashes a device.
+
+```sh
+python3 -B tools/test-board-query-ramfs.py
+python3 -B tools/test-board-read-ramfs.py
+python3 -B tools/board-read-card.py card.img written --mib 4096
+python3 -B tools/board-read-ramfs.py --qemu written read-qemu.cpio
+python3 -B tools/board-read-ramfs.py --qemu --check written read-qemu.cpio
+```
+
+Keep the full cardfs report with the reader verdict. RIGHT means the
+tested bytes matched under the required supervision. A separate question
+is how the slot handled requests. Require the revised round 57C report
+before drawing that conclusion. Save the reported clock ceiling and
+line count. A clean final line looks like this (the numbers can vary).
+
+```text
+cardfs: no request had to be repeated, at 50000 kHz at most over 4 line(s)
+```
+
+A line starting `cardfs: NOT CLEAN, at` can report three conditions
+together. Keep the line even on VOID.
+
+* Fallback to one data line at 25 MHz includes its cause.
+* `N request(s) failed for good` counts each attempted request that
+  ended in error once, even if the client shut down normally after
+  EIO. Save the last cause. Requests refused before the transfer, such
+  as an out-of-range request or one after known card loss, do not count.
+* The recovery count and last cause cover successful retries, recovered
+  CMD8 loss, driver-issued stops (CMD12) and command CRC errors after
+  reads. Several symptoms can count as one recovery.
+
+Earlier builds could report a clean slot after fallback or recovery,
+and 57B could still do so after a permanent failure. The reader no
+longer echoes the verdicts. Every read packer checks for the clean,
+NOT CLEAN and permanent failure messages in cardfs itself. These
+markers cannot prove the report ran or qualify the bus for writes.
+A missing or incomplete report leaves slot health unknown.
+
+Keep `written` with that card. Only the line containing its salt and
+sector counts enters the archive as `/board-read.card` with mode 0444.
+Link the dedicated `board-read` as `/bin/joey`, the chosen example as
+`/bin/warden` and include `/bin/power-key` and `/bin/cardfs`. The
+`--qemu` profile omits `/bin/board-owner`. Use the explicit emulated slot
+and monitor check above with this disposable image. The read marker
+replaces the login fixture marker and both disk words. A good run
+requires the reader's final positive verdict after closing the entire
+session. Treat a missing verdict as inconclusive. Check the image before
+and after the guest. Compare all bytes including the sparse regions, or
+hash the file length and every data extent with its offset and length.
+
+Use the 4096 MiB default above. The previous 256 MiB example failed
+before the first comparison. In this rehearsal QEMU 10.0.11 supplied a
+standard-capacity card, which the driver deliberately refuses. A small
+image can pass every archive check while still being unusable as a card.
+Recreate the fixture and its matching descriptor together. The 4096 MiB
+image exercises only the addresses it covers. Even a successful comparison
+on a larger card would leave the higher addresses untested. Rebuild the
+read archives from the reviewed sources with the revised cardfs report.
+
+For offline packaging review only, `--cm4` instead of `--qemu` selects
+the physical entry and adds `/bin/board-owner`. Always give it a
+different output path. Never put the emulator binary on the unit.
+The packer checks each role and rejects QEMU warnings anywhere in a
+physical executable. `--check` compares the complete archive to a
+fresh build, including the comparison line. It does not inspect the
+disk. None of the profiles modifies a boot partition or qualifies the
+electrical conditions for a physical run.
+
+Review of Leda's `acfdba4d2` found a clock rollback hidden by taking
+the maximum, a deadline gap on the last read and child exit, and
+missing time accounting for attach and size probes. `82cf48e03`
+keeps one clock history and checks the return from each operation.
+The deadlines are 60 seconds to start, 600 for the session, 60 to end.
+A call that never returns can still leave the machine without a verdict.
+
+### Rehearse the owner protocol in QEMU only
+
+`--qemu-owner` is a separate build. It requires the `qemu-owner`
+example in the board-owner package and `qemu-owner-read` in the
+Warden package. If either example is missing, stop there. Never
+substitute a physical owner or change the chosen marker to force a run.
+
+```sh
+python3 -B tools/board-read-ramfs.py --qemu-owner written owner-test.cpio
+python3 -B tools/board-read-ramfs.py --qemu-owner --check written owner-test.cpio
+```
+
+Start from the same emulated CM4 slot and disposable 4 GiB image.
+Omit the login disk words, `thylacine,qemu-card` and `thylacine,qemu-read`.
+For a positive control put the following properties in `/chosen`.
+
+```dts
+thylacine,qemu-owner;
+thylacine,owner-scenario = "good";
+```
+
+The example owner reads the scenario itself. Give it only the standard
+streams, the private record writer and the descriptor for an empty
+grant. Both examples must announce `QEMU ONLY`. Keep the actual EMC1
+profile, translated slot check, queries and server lifetime. This
+exercises the pipe protocol without a mailbox or a DMA allocation for
+the owner. The controller still belongs exclusively to cardfs.
+
+Use one fresh guest per scenario. The agreed negative cases are
+`high-after=N`, `refused-after=N`, `silent-after=N`, `slow-after=N` and
+`stuck-after=N`. For `slow-after`, the owner sees 1.8 V and delays its
+explanation by 500 ms. Require the reader's failure before that
+explanation. Otherwise the transcript cannot distinguish withdrawal
+before the message from withdrawal on process exit.
+N counts successful observations, decimal 0 to 3600. Each challenge
+(`?`) also consumes an observation. Pick a value that the test
+reaches before the final exchange. The first fault
+must void the comparison. If a server was started it must stop. In
+the stuck case insist on a live challenge while the server is still
+active. A timeout imposed by the host or a run that ended before
+reaching the fault proves nothing. Only the good control may deliver
+a positive verdict. These are acceptance criteria for the joint guest
+run. A host test alone cannot show what crossed fd 3 in a guest.
+
+### Losing the monotonic clock
+
+The board owner's mailbox and request loop use one checked clock. The
+card controller uses its own. Both require two increasing, nonzero
+samples before the first mapping. Only these drivers opt in. A single
+check at driver entry missed both the mailbox spin and the controller
+pause if time failed later.
+
+The device clock uses `ordered_monotonic_ns` from the first startup
+read through the last spin. The userspace fast path emits ISB and
+`MRS Xt, CNTVCT_EL0` together. The board builds also enable
+`libthyla-rs/ordered-counter` for other readers such as sleep. Ordinary
+builds keep the lighter path outside the device clock. The fallback
+syscall and the rules for MMIO and DMA are unchanged.
+
+Each packer checks every linked cardfs and board-owner, including the
+emulated owner. In allocated executable sections it requires at least
+one counter read in the file and an ISB immediately before each read
+in the same section. Read-only data shares the executable segment and
+does not count. This catches accidental instruction changes. It cannot
+establish control flow or clock progress on the unit.
+
+A regular sample may equal the previous one at most 2^20 times in a
+row. That is a bound on iterations, never an estimate of elapsed time.
+A completed nonzero idle wait must show progress at once. Reject zero,
+rollback and the final hour of the counter, which leaves headroom for
+every board deadline. An initial failure returns a probe error. After
+acquisition the register interfaces have no way to return a time error.
+Exit the whole process with EXIT_SERVE (73), including during controller
+setup. Do not wait to print, drain the speaker, reissue a command or
+recycle the DMA buffer. This closes the owner's pipes or the card
+connection and voids the comparison. A syscall that never returns
+still needs an outside timeout.
+
+Self-review traced the single-thread clock history across mailbox,
+poll and sleep, the absence of a shared speaker reference, and the
+whole-process exit. No grant, wire format or supervisor policy changes.
+
+### First read guest, 29 December
+
+Leda reported three starts on the Linux Pi in QEMU 10.0.11, raspi4b
+(Yap 1308). The emulator kernel came from `3e7e6812f`. The first
+failure was the 256 MiB card above. The second returned 13 (EACCES)
+on an attempted write open of partition 2. Mode 0400 let the kernel
+deny it before cardfs could return 30 (EROFS).
+
+With `2377f7151`, both disks advertise mode 0600 for the system
+principal. Self-review traced the refusal through the server. Tlopen
+checks writability before granting a fid its access mode. Twrite
+requires an open fid with write access. In this profile the controller
+also refuses writes after `only_read`. The system partition stays
+read-only even in the ordinary profile. Keep the exact EROFS check.
+
+The Mac build with Rust 1.97.1 reproduced a 781264-byte QEMU archive,
+SHA-256 `d3c9b7a9dfaf18d70398c10e6bb8be12ad408c37c74fc31d576f80d52c9ea8e8`.
+At 5.6 seconds the reader reported success after 234 locations and
+2242876 bytes across both partitions. The sparse image digest was
+unchanged. A different salt failed at partition 2 byte 0 and a flipped
+bit failed at byte 100. This tests the synthetic rate and voltage.
+It does not exercise the physical slot, owner handshake or firmware.
+
+An EOF used to produce the same message as malformed bytes. Warden
+now names the pipe and the reply still outstanding. A closed pipe need
+not mean an exited process. The failure and cleanup paths stay the same.
+
+### Review 57A, first diagnostic
+
+In the Warden host transcript a withdrawn owner may exit with an error
+200 ms after the server stops. A silent process with the same hangup
+is stopped at one second. Both runs fail. A clock stall and an EOF
+before readiness are separate cases. The expired-reply assertion first
+counted the new zero-time hangup check as another wait. It now checks
+the poll count and elapsed time. The failed run and its correction are
+host evidence only. The provider tests remove and corrupt each additional
+clock, supply and bus property before any launch. They also check the
+hex limit with a 4096-byte property containing escape characters.
+
+### Review 57A, live checks
+
+`python3 -B tools/test-board-guards.py --mutants` runs the pure clock and
+EMC1 suites and recompiles each injected fault in isolation. A fault
+must fail its named test. In particular, change the status of each GPIO
+answer independently. The operator's 99,997,560 Hz measurement is still
+insufficient for a grant. Its selector read high, and even a low level
+does not prove a reset or maintained bounds.
+
+In the Warden transcript a 4.5 second session needs four questions,
+including both endpoint checks. Another session ends between the two
+parts of an answer. Silence on the second question stops the server
+after a further five seconds. Loss of the shutdown keeper during the
+watch must stop it within the next polling step. The tests exercise
+software decisions and cannot demonstrate ordering on real hardware.
+
+### Combined owner and reader in QEMU, 29 December
+
+The Mac and Linux tables in this section and the next are historical.
+These builds predate the linked counter check and the revised cardfs
+report. Their final line covered repeated transfers only.
+
+Leda ran ten guests at `3476b4ca3` on the Linux Pi with QEMU 10.0.11
+and the kernel from `3e7e6812f` (Yap 1322). Each used the same 4096 MiB
+card with salt `0123456789abcdef`. The before and after card digests
+matched on every run. Only the two positive controls returned RIGHT.
+Each read 2,242,876 bytes and reported no repeated requests.
+
+| Guest | Observed result |
+| --- | --- |
+| `--qemu` | RIGHT with the synthetic clock and no owner. |
+| `--qemu-owner`, `good` | RIGHT through the record pipe and owner protocol. The clock bounds limited the card to 35 MHz. |
+| `high-after=0` | No record. Warden never started cardfs. |
+| `high-after=1` | Cardfs started. Owner stdout closed before SAME and Warden withheld the card. |
+| `stuck-after=1` | Cardfs started. The five-second challenge deadline expired before publication. |
+| `high-after=3` | The server stopped during comparison. The next read returned EIO and the result was VOID. |
+| `refused-after=3` | The server stopped during comparison. The next read returned EIO and the result was VOID. |
+| `silent-after=3` | The server stopped during comparison. The next read returned EIO and the result was VOID. |
+| `stuck-after=3` | Every byte matched. Warden exited with status 1 without a fresh SAME, so the reader returned VOID. |
+| Reader paired by hand with the `qemu-card` Warden | The pool opened for writing. The reader returned VOID before reading any bytes. |
+
+In the three EIO cases the read failed while Warden was stopping the
+server. The reader never observed Warden's death in its separate check
+after each read. The host test
+`a_warden_that_ends_while_the_card_is_read_ends_the_reading` covers
+that branch. The late stall proves that matching bytes alone cannot
+earn a positive verdict. The reported result does not locate the
+timeout in a periodic or final challenge. The host test
+`challenge_during_service_and_again_after_exit` distinguishes those
+paths. The digest compares final contents. It cannot rule out a write
+followed by restoration of the original bytes. The physical mailbox
+and slot remain untested.
+
+Leda built both guest archives on the Mac at `3476b4ca3` with rustc
+1.97.1 (`8bab26f4f`) and Cargo 1.97.1. Both matched fresh builds.
+Astra checked the two archive hashes and the corresponding build and
+`--check` logs against Leda's report (Yap 1325).
+
+| Guest archive | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `--qemu` | 787432 | `8b55d267cd83268480940c1549cbdc52008885355f5c7c34a361e2bcd13989b8` |
+| `--qemu-owner` | 955000 | `9a21e9e874deca3d8e4cc3b39a9566749c5f2417681ecaae96463e4fd38ef580` |
+
+### Offline builds of the combined revision, 29 December
+
+Astra built `65a005482` on ARM64 Linux with rustc 1.98.1
+(`48a229cea`) and Cargo 1.98.1 (`797e8a9bc`), targeting
+`aarch64-unknown-none`. The two commits used here have identical
+`usr` and `tools` trees. Only the dossiers changed after `3476b4ca3`.
+All four Linux archives matched fresh `--check` builds. These hashes
+identify offline builds. The guest runs above used the Mac builds.
+
+| Linux RAM archive | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Firmware query | 530964 | `fc0fb288dbcf960a18bc5adde15a2ea11add436ba10598619149b9ea8430aa2f` |
+| `--cm4` read | 966744 | `a718100a00a3c9cfda2671765d2323158f38448cc386175ec3a926a1aa6fa007` |
+| `--qemu` | 795472 | `44c313c770d972edf8786c07110ed282785f67cd17d4ebf597e58a8dff17f6aa` |
+| `--qemu-owner` | 963184 | `9e75b1ca19c139ea1c6f2d01df66afad62090cc5b6566276b358ded44cc5061b` |
+
+For each QEMU profile, re-encoding every newc member reproduced the
+original archive on each side. The two builds agreed on names, order,
+modes and the 41-byte `board-read.card` (196605 and 8058880 sectors).
+Only executable bodies differed. Their embedded compiler versions
+agreed with the two build reports. The host and compiler changed together,
+so these checks cannot isolate the cause to the compiler alone. Preserve
+the source revision, `rustc -Vv`, `cargo -V`, descriptor and packer output
+together when comparing a future build.
+
+The Linux query and CM4 read archives shared the physical owner. Only
+the latter included cardfs. The three read archives shared identical
+reader, cardfs, keeper and descriptor bytes. All four Wardens differed.
+The CM4 read build uses the 4096 MiB descriptor for packaging tests.
+Do not infer the physical card geometry or electrical state from it.
+
+On this revision the Linux Pi passed 8 query and 9 read packaging tests,
+18 reader tests, 15 owner and firmware tests, 43 Warden tests and 66
+controller and cardfs tests. This included both host cases named above.
+
+### Review 57B, Linux builds on 29 December
+
+These hashes predate 57C. Keep them for comparison only.
+
+At `5a1bd7507` Astra checked Leda's `1d089de21` and the Warden and
+packer changes together on ARM64 Linux. Rust 1.98.1 (`48a229cea`)
+and Cargo 1.98.1 (`797e8a9bc`) targeted `aarch64-unknown-none`.
+The query and CM4 read each matched a second, fresh build. The QEMU
+archives below were linked once each. All three readers used the same
+41-byte descriptor as the previous Linux run.
+
+| RAM archive | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Firmware query | 531460 | `6024c9f6816528859a5d7d74a2c51b2e6e39c600f2328a022b16cca9a946f42e` |
+| `--cm4` read | 963104 | `c8f899d9695062589af52d3ae5e08e21d47b5f09cfeae37fec2ac6c32685819d` |
+| `--qemu` | 796520 | `dff932ce3e145e14e8659086ba06d9180687548ecd23360b94fa67525518724a` |
+| `--qemu-owner` | 964616 | `7b93d72cd82d4e726b91955fe8a2bc0bfb5f72897b01f658598c0ac814454b54` |
+
+Deleting the ISB in a scratch build gave a linked board-owner that
+the query packer refused at file offset `0x5e30`. No archive appeared.
+The original files matched their hashes after restoration. The six
+driver copies in the old Linux archives above also failed the new
+adjacency check. The old barrier was in the caller, farther from the
+shared counter read. This checks instruction placement only.
+
+A separate pass through the executable load segments of the new files
+found two counter reads in each driver copy, all twelve immediately
+preceded by ISB. The ordinary Warden, owner and cardfs also linked
+without the private Cargo feature.
+
+The host passed 11 query and 10 read packaging tests, 45 Warden
+tests and 14 clock and controller-record tests. Each of 64 Warden and
+19 guard faults compiled and failed its named test. In particular,
+truncating the SoC ranges after two rows hid the invalid third row.
+In that test the query still refused to launch. The missing bytes
+in its refusal were the regression.
+
+Self-review checked the 256-byte slot window and physical base, the
+bounded hex output from the original property values, distinct archive
+roles and rejection before publication. No grant or disk mode changed.
+
+### Review 57B in the emulated Pi 4
+
+Leda verified the inputs and started the query and both QEMU archives
+in QEMU 10.0.11 (`raspi4b`, kernel from `3e7e6812f`, SHA-256 prefix
+`e3415000150f1047`). The kernel sources were unchanged at `5a1bd7507`.
+Astra checked the two run summaries against Leda's report (Yap 1352).
+The physical read archive was only built and compared offline.
+
+The query used the exact 531460-byte archive above with no card.
+It completed 60 observations. The longest wait reported was 61 µs.
+The firmware answered the clock state tag but gave no values for the
+measured rate or selector. The zero rate in the summary represents a
+missing measurement. The owner declined to vouch for a card. The kernel
+retained one 4 KiB DMA page on owner exit. Warden exited zero
+and PID 1 reported no disk, login or retry. This tests the query path
+through the physical owner's code. It gives no evidence about the
+response times or measured clock on the uConsole.
+
+The nine card starts used the 4096 MiB fixture with salt
+`0123456789abcdef`. Only the two positive controls returned RIGHT,
+with four data lines and no recovery. The guest never produced
+`NOT CLEAN`. Host tests exercise that report.
+
+| Read scenario | Starts | Observed result |
+| --- | ---: | --- |
+| `--qemu` | 1 | RIGHT, 50 MHz ceiling. |
+| `--qemu-owner`, `good` | 1 | RIGHT, 2,242,876 bytes compared, 35 MHz ceiling. |
+| `high-after=3` | 2 | VOID, EIO at byte 2033152 of partition 2. |
+| `slow-after=3` | 2 | Same EIO. VOID at 3.1 s preceded the owner's explanation at 3.6 s. |
+| `silent-after=3` | 1 | VOID, EIO at byte 1312256 of partition 3. |
+| `stuck-after=3` | 1 | All bytes right, clean server report, confirmation lost. Warden exited 1 and the result was VOID. |
+| `qemu-card` Warden substituted | 1 | Opening partition 3 for writing succeeded. VOID before reading data. |
+
+The substitution is a negative control for the emulator only. Replacing
+just `bin/warden` in the QEMU read archive reproduced the 843944-byte
+test image, SHA-256
+`8990cb0857811cab1ab0b080cab4121359062be88c2cc20309b308678ddd1ac8`.
+
+The first `slow-after=3` harness failed. It waited for the explanation,
+then searched forward for VOID which had already arrived. It timed out
+after 90 s. Replaying that order reproduced the failure. Leda changed
+the order in the harness, reran that case and `high-after=3` with the
+same images and saw both pass. The final harness checks byte offsets
+in the complete transcript. The first explanation must follow the
+failed read, regardless of where VOID falls or how the socket splits
+the lines. Both delayed transcripts passed that check. The immediate
+high-selector control had the opposite order.
+
+The original sparse-file check treated any failed search for the next
+extent as end of data. The corrected check accepts only ENXIO for that
+case and rejects an incomplete extent read. Scratch tests caught an
+I/O error and a short read. Leda reproduced the before and after digest
+prefix `ea5676638d9303af` with the stricter check on the same fixture
+and detected both a changed bit in the last extent and zeros written
+into a hole. The nine runs reported matching digests under the earlier
+check. Neither check can exclude an intervening write followed by
+restoration. No physical card was exercised.
+
+### Review 57C, Linux builds on 29 December
+
+`af364d3cb` includes Leda's `a721b87b5`. These first builds exposed
+a console race during simulated card removal. For further rehearsal
+use the builds at `f1ed34b38` below.
+
+Each archive matched a second fresh link on ARM64 Linux with the
+57B toolchain. The descriptor, including the 4096 MiB fixture sizes,
+is unchanged. Only the query and two QEMU archives went to rehearsal.
+
+| RAM archive | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Firmware query | 531356 | `343623313d25bb7e2f5d59ac69adf47141400838900c1855ccba314eb1a14add` |
+| `--cm4` read | 968104 | `1a3860d5ad0c755e517911f105c0788e92347c565b0e06448ee4f99980a860bd` |
+| `--qemu` | 801152 | `5df1735f64215b3acc00c3bc1097db02651b9024fd73cfcb16e6691d0bc683c1` |
+| `--qemu-owner` | 964784 | `ca1e4124dc357926d9d3404ca0b61cbfef3ed02de2a0ef11f0cadc2742cd9334` |
+
+All four new Warden tests failed on the preceding code. The revised
+code passed 49 tests and caught all 71 individually planted faults
+in their named tests. In one fixture 260 skipped nodes preceded a
+working slot. Success stayed quiet. Removing its `compatible`
+gave 256 explanations and five omissions. Self-review checked that
+the cap only limits output, duplicate IDs retain both property names
+when present and the tested refusals happen before any driver
+launch or publication.
+
+The host passed 72 controller and cardfs tests, 18 reader tests and
+21 packaging tests. The revised packer rejected the cardfs from
+all three 57B read archives and repacked all three new archives
+byte for byte. The reader no longer carried either cardfs verdict.
+The query omitted cardfs. All twelve linked counter reads across the
+six driver copies immediately followed ISB. The ordinary Warden,
+board-owner and cardfs also linked.
+
+Leda ran QEMU 10.0.11 on `raspi4b` with the rehearsal kernel built
+from `ed36831a6` (SHA-256 prefix `d3fbaec4fa680119`). Astra checked
+the kernel digest, run summaries and serial logs. Six of the first
+nine starts passed. The two property refusals showed the expected
+bytes, then the harness accessed `.d` on a bytes value. Both passed
+when repeated with `.decode()`.
+
+Ejecting the emulated card after partition 2 caused the harness to
+time out after 90 seconds. The raw serial log preserved the cause.
+
+```text
+board-read: partition 3, byte 0: 4096 bytes asked for, answer cardfs: the card is gone
+-5.
+```
+
+The server reported one permanent failure and `NOT CLEAN`. The reader
+returned VOID, but the complete error line never appeared. A formatter
+made one system call per fragment. Leda changed both first programs
+to prepare each line and submit it in one call in `f1ed34b38`. This
+removes the gap between fragments. It cannot guarantee delivery
+through a stalled console.
+
+### Review 57C after the console fix
+
+At `f1ed34b38` on the same host, all four private archives matched a
+second link. Only `bin/joey` changed in each archive. The driver
+copies and all twelve counter sites were identical. The fifth archive
+is a negative control for QEMU only. Starting with the new `--qemu`
+archive, Leda's swap tool replaced only `bin/warden` with that
+revision's `qemu-card` example. Never use that archive on hardware.
+
+| RAM archive | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Firmware query | 529716 | `a7abe306d969880fed93644349e5a14c1adb86726ddc818edc542a265995bd4b` |
+| `--cm4` read | 970472 | `6f501e86911982f7b3d38ebc95fbd11df974bc5b028863e847af8e7b769ce2ae` |
+| `--qemu` | 803520 | `4623c2d3cabe5dc672793b5a91944efe1ceb6d0ddc98efcdd3e70ca9c9be390d` |
+| `--qemu-owner` | 967152 | `ddaecac6c3dcc3f7e1a66ea7d45bd3844f954e7de7e6675320c78b79443709eb` |
+| QEMU writable control | 851168 | `1d368310f06e1dd3e890af79e51f2227eea72499507f502f2c2c6e3c9e0b0036` |
+
+The ARM64 host passed 7 board-first tests, 18 reader tests, 21
+packaging tests and 13 console checker controls. The source check
+flagged both previous formatters when restored in a scratch copy.
+The corrected tree had no such match. This check recognizes the
+direct `write_str` pattern. It does not cover every way to split
+a line or resolve all variable test strings.
+
+Leda repeated all nine scenarios and added the writable control on
+the same emulated Pi and kernel. Astra checked the ten serial logs
+and the harness results. Only the two positive controls returned
+RIGHT. The eight starts with a card all reported matching before
+and after digests (prefix `ea5676638d9303af`).
+
+| Scenario | Result in the final run |
+| --- | --- |
+| `good` and `read` | Each compared 2,242,876 bytes. No repeats, four lines, 35 and 50 MHz ceilings respectively. |
+| `high-after=3` | EIO at byte 2033152 of partition 2, then VOID. No final server report. |
+| `slow-after=3` | EIO at byte 1967616 of partition 2. VOID preceded the owner's explanation. No final server report. |
+| `stuck-after=3` | Clean server report, Warden exited 1, VOID. |
+| `pulled` | The 4096-byte read at the start of partition 3 printed its complete `answer -5.` line. NOT CLEAN, one permanent failure, card gone, VOID. |
+| `mmc-off` | All nine bytes of the controller's disabled status appeared before the no-host error. No card server. VOID. |
+| `writes` | Partition 3 opened for writing. The reader refused it before comparing data. VOID. |
+| `query-phandle` | Both mailbox properties appeared with values `00000031` and `7ffffff1`. No owner launched. |
+| `query` | 60 answers in 59 seconds. Longest wait 87 µs. No usable clock measurement. Warden exited zero. |
+
+The withdrawal offsets depend on progress at the time of the
+challenge. Loss of the owner can stop the server before it reports,
+so a missing line leaves recovery history unknown. The `--cm4` read
+archive was only built and checked offline. The runs give no evidence
+about card reset, firmware timing or signalling on the uConsole.
+
 ## Verification and remaining work
 
+* Review 57A on 29 December used Leda's `7b882e335` with the Warden
+  and clock changes through `a65aacdca` and the separate owner entry.
+  The Linux Pi ran 43 Warden tests and caught all 60 faults. Its
+  five clock and nine EMC1 tests caught eight and eleven faults
+  respectively. The two packaging suites ran eight tests each. The
+  ordinary Warden and all five examples linked for bare ARM64. The
+  owner rehearsal checks used the Warden with a host process double
+  and synthetic owner ELF markers. See the combined guest runs above
+  for the subsequent end-to-end checks with the simulated owner.
+  Self-review checked descriptor 3, the final capability mask, no
+  service permission for the simulated owner, child retirement on
+  challenge failure and the distinct post-exit confirmation.
+
+* 29 December, rebuilt on ARM64 Linux with Rust and Cargo 1.98.1 over
+  `2377f7151` and the EOF diagnostics. The default 4096 MiB sparse
+  card with salt `0123456789abcdef` had partition lengths 196605 and
+  8058880 sectors. Both comparison archives contained its exact
+  41-byte descriptor, the same reader and drivers, and different
+  Wardens. Only the physical reader included the mailbox owner.
+  All three archives passed fresh `--check` builds and local digest
+  checks. The host passed 15 packaging tests, 37 Warden tests, 63
+  controller and cardfs tests and 17 reader tests. All 52 Warden
+  mutations compiled and failed the intended test, including the
+  old EOF diagnostic. No guest was run with these Linux artifacts.
+
+  **All three archives below are superseded.** The firmware query and
+  physical read predate the fix for discarded refused firmware pages
+  (57A F1). The QEMU read has no firmware owner. Neither reader has
+  the revised recovery report. Do not select any of them for a trial.
+
+  | RAM archive | Bytes | SHA-256 |
+  | --- | ---: | --- |
+  | QEMU read | 789408 | `6f1c2a10c0625daa098c236e78c1ecf657d194d3d4bb5198aa049b804af82205` |
+  | Physical read, offline only | 951728 | `1630fd5ea6fdcd037a6aeb497aa2e43ccd0298ec1ab4018391cb04b7c97d3cbb` |
+  | Firmware query | 520876 | `4086672a79b85195f77b5dc4c97082f094e270de8c88d6adba7423e0354bec58` |
+
+* On 29 December Leda reported the first firmware-only guest at
+  `3e7e6812f` (Yap 1302). The Mac used Rust and Cargo 1.97.1 and a
+  kernel patched for the emulator. The query image was 512420 bytes,
+  SHA-256 `182ea9feee1a47828a8a47a448bde95c79e772b31317b82d4bd024246b6a84f0`.
+  It rebuilt identically. The emulated firmware answered 60 times in
+  59 seconds but supplied no measurement or selector values. The owner
+  declined to vouch for a card. The kernel retained one DMA page, the
+  Warden exited zero and PID 1 reported no disk, login or retry. This
+  is one guest diagnostic before the driver clock change. It says
+  nothing about real firmware or the card data path.
+* Self-review checked mandatory mode selection, ELF roles, exact
+  members, new-file publication and the line from the matching card.
+  Eight query and seven reader packaging tests passed. On ARM64 Linux
+  the paired clock changes and reader at `82cf48e03` passed 36 Warden
+  and 17 reader tests. These earlier read artifacts are superseded.
+  A 256 MiB sparse fixture with salt
+  `0123456789abcdef` gave sector counts 196605 and 194560. A fresh
+  build reproduced the QEMU archive, 789380 bytes, SHA-256
+  `bd8bf295ad24c8a174b67b8eae2669e9dff82f8e6d2ddfece578f1f9a7fafc7b`.
+  The guarded query rebuilt identically at 520876 bytes, SHA-256
+  `556e97c9a1577995137cd9432a16d01a4d7f74b40e5a79824709e6303104b5cd`.
+  Compiler versions and source revisions matter when comparing images.
+  These Linux builds used Rust and Cargo 1.98.1.
+* On 29 December ARM64 Linux passed 111 libdriver tests with defaults
+  disabled, including five tests of time progress, and ten owner
+  tests. Eight temporary clock mutations compiled and failed the
+  intended tests. They admit a fixed startup time, infinite repeats,
+  an unchanged timeout, zero, saturation or rollback, fail to renew the
+  budget or reject an ordinary repeated tick. Both drivers, power-key,
+  installed Warden and all four examples linked for bare ARM64. The
+  tests use a simulated clock. They do not measure physical timing or
+  exercise a real group exit on the device.
+* On 29 December on ARM64 Linux, 36 host tests passed and all 51
+  injected faults failed the intended test. The tests execute both read
+  entries with simulated hardware, children and time. Rust 1.98.1 linked
+  the three drivers, installed Warden and four examples offline for
+  `aarch64-unknown-none`. My first binary check wrongly expected STAYING
+  to identify a comparison. The ordinary boot also uses it. Checking
+  roles instead found `record=3` only in the physical reader among the
+  Wardens, the owner name only in that reader and the query, and the
+  QEMU warning only in the two emulator entries. Both readers contained
+  the complete STAYING line and read-only word. These are build checks.
+* The earlier combined query at `9a3630329` built twice on that host
+  (rustc 1.98.1 48a229cea, Cargo 1.98.1 797e8a9bc). Both archives were
+  520236 bytes, SHA-256
+  `eaf2965efc8f6566f845ee7a57724f552f0ddfcf4fcb2e20ef201cf07091bfe8`.
+  The member listing contained only bin and the three expected programs.
+  All seven board-first tests passed and caught 17 faults. This checks
+  Leda's clock and final-message changes at `b36d37876`. No new guest
+  or physical result is inferred from either build.
+* On 29 December the eight synthetic packaging tests passed. They
+  cover the build selection, member order, bytes, modes, substituted
+  programs, stale extras, missing or linked artifacts, builder-path
+  failure and refusing replacement. In an initial mutation run an
+  inverted machine check could make the negative test pass because a
+  different member failed first. The revised test checks a valid and
+  each invalid input per role in isolation. Nine temporary mutations
+  then failed their intended tests. Review of `board-first` at
+  `28eac950f` traced null descriptors, the capability mask, the
+  targeted wait and the inherited boot namespace. Two findings went
+  to Leda in Yap 1285. A failed clock can leave the poll running
+  indefinitely, and a timed-out child can still print after PID 1's
+  last line. Do not infer quiescence from that line.
+* On 29 December with the board owner at `407c18dfa`, 32 Warden
+  tests passed on ARM64 Linux. All 42 planted faults compiled and
+  failed the intended test. This includes 238 record and readiness
+  split/order combinations in the clean run. The initial harness
+  build exposed a private test-double accessor (E0624), now visible
+  to the parent test module. An early run then caught a queued
+  `SAME` before controller launch. Check for pending bytes both
+  before the grant and around each request. The paired review of
+  the owner protocol added revocation by stdout closure with the
+  process still alive, tested during probe and after publication.
+  Self-review traced descriptor inheritance, page rounding, disposal
+  of outstanding DMA, targeted waits and cleanup order. The host
+  tests substitute the process, time and hardware interfaces.
+* The offline locked release build with Rust 1.98.1 linked
+  `board-owner`, `power-key`, `cardfs`, Warden, both examples and a
+  temporary entry calling `read_only` for `aarch64-unknown-none`.
+  Only the temporary link contained `record=3`, the physical bounds
+  and `read-only`. Only the diagnostic contained `ask-only`. Neither
+  ordinary Warden nor the QEMU example contained the owner name.
+  The build emitted the toolchain warning for `outline-atomics`.
+  These are link and string checks. No guest or physical run of the
+  new owner pair is claimed here.
+* On the section 11 draft at `6d824e5cd`, the ARM64 Linux host
+  reproduced E0425 in the Warden harness. It still called the retired
+  `cardfs::boot::input_hz`. The repaired harness passes the whole
+  argument list after the grant to `cardfs::boot::told`, both in the
+  spawn check and for three fixture rates. It checks both endpoints
+  and that the ordinary QEMU login still has a writable pool.
+  All 24 tests passed with Rust 1.98.1. All 27 planted faults compiled
+  and failed the intended test, including the old syntax and each
+  incorrect endpoint. These host checks use process doubles. They
+  do not qualify a guest boot or permit a physical launch.
 * On 28 December at `e95b2301c` the ARM64 Linux Pi passed all 23 Warden
   tests. All 24 injected faults compiled and failed the intended test,
   including the changed keeper identity and acceptance of a wait error.
@@ -407,8 +1239,8 @@ each link before relying on `imperium power` and `fshalt`.
   If that request fails it tries a nonblocking reap and fails boot.
   If termination fails, the child may still be alive.
   No replacement is started.
-* Physical boot still needs a trusted board owner to attest settled
-  3.3 V signalling and clock bounds across card access. The supplied
+* Physical boot still needs independent evidence of a reset card,
+  settled 3.3 V signalling and clock bounds throughout access. The supplied
   Linux sample reported selector high and 1.8 V. Clock 12 measured
   99,997,560 Hz while Linux reported 100,000,003 Hz. Treating the sample
   as a ceiling could pick a divisor of 250 and exceed 400 kHz. Neither

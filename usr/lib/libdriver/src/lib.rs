@@ -22,6 +22,8 @@
 
 extern crate alloc;
 
+#[cfg(any(feature = "driver", test))]
+mod clock;
 pub mod dtb;
 pub mod manifest;
 pub mod readyline;

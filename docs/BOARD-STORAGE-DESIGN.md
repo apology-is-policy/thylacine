@@ -115,7 +115,9 @@ puts the same version text on both: joey is to compare an identity for each plac
   is done again, three times in all. That goes for a write as well: the same blocks written twice are the same blocks, however many of them came over before. After that the request is
   answered with EIO. Every wait has an end, and a request has one too: after 30 s it is not waited for any longer and not tried again, however well each of its blocks comes and however many transfers it is made of. Then the
   card is brought back, for at most some seconds more. The start has an end as well: 8.5 s for both tries, for whoever waits for the server ends it after 10, and then nobody hears why. A card that is slow
-  is named on the console, when a request takes 2 s and then whenever one takes twice as long as any before.
+  is named on the console, when a request takes 2 s and then whenever one takes twice as long as any before. So is one that needs its second or third try: good bytes do not show that, so what was
+  good only with help is counted (a try that was done again, a read that the controller had not ended, a spoiled command behind good blocks), and the console hears of the first, of each doubling, and when the client goes of all of it in one line:
+  the pace, whether the card is held back at one line and 25 MHz, how many requests never got good, and how many did only with help. That line begins with `NOT CLEAN`, or says `no request had to be repeated` when there was nothing of the kind.
 - **The card says of itself that something went wrong** (its status has an error that is not about a command's checksum), in the answer to a write, at its end, in the status after it, or while
   it is brought back from another fault. A write is not tried again then, for the error can be about any sector, and a second write that goes well would hide it. It is answered with EIO. For a read
   the error is about that read, since whatever was before it was over and without one, and a read is tried again. What the card finds while it sends the data of a read stands in its next answer and nowhere else, so a read
@@ -193,3 +195,78 @@ Only the board shows: real cards and their timing, the caches, the power, and wh
   Refused with it: the driver inside stratumd.
 - Vote 42: when the card's server dies, the machine says so and wants a restart (section 6), until a later design does better. Refused: to design
   the recovery first.
+
+## 11. Who vouches for the slot (voted 2026-12-28, dec-2026-12-28-who-vouches-for-the-slot; with Astra, #bare-metal 1214 to 1223; her review: docs/BOARD-CARD-OWNER-REVIEW.md in 349fbe9a0)
+
+The card's driver may not touch a real slot before somebody has said two things about it: its signals are at 3.3 V, and its input clock lies between two
+known bounds. The registers for neither belong to the card's server. A program of its own asks the firmware, the **board's owner**, and the Warden
+starts it before the server.
+
+**What is known of the unit.** Under its Linux the slot ran at 1.8 V, and the firmware measured 99,997,560 Hz where Linux said 100,000,003. The published
+boards join the card's supply to the system's 3.3 V, and the switch for the slot (`SD_PWR_ON`) is not connected: nobody here can take the power from the card.
+
+**The clock.** A sample is no bound, so the profile of the unit pins a pair, L = 71,000,000 and U = 140,000,000 Hz, that the owner and the server both know. The owner
+refuses a sample outside of it. The driver divides by an even number d for which every input of the pair is right in the slow phase: 200,000 d <= L and
+U <= 400,000 d. For this pair that is 350. It refuses a pair that has no such d. The pair leaves a factor of 1.4 to either side of the sample, far more than a crystal and a PLL
+drift. What it does not hold off is a firmware that sets the clock anew while the card is used. The owner asks again while it lives, which finds that
+late and proves nothing about the time between. A checksum makes a wrong byte unlikely and does not exclude it. So the bounds want a reason of their own,
+and **this is a prerequisite that is not met yet**. What there is:
+
+- The mailbox belongs to the owner alone, so nothing in Thylacine asks the firmware for another rate.
+- The firmware scales its core clock by itself, 200 to 500 MHz on this chip. `core_freq_fixed=1` in `config.txt` ends that, and is documented to keep "any
+  peripherals that use the core clock" at one speed (Raspberry Pi's documentation, *Overclocking options*).
+- That says nothing yet of the slot's clock, which has a source and a divider of its own (Astra, 1225). Which source, and whether it is one with the core's, the unit's
+  own Linux can say: a reading of both clocks, their parents and rates, before the first start with a card.
+- The core clock is a danger of its own. Linux's driver for this controller (`sdhci-iproc.c`, `sdhci_iproc_bcm2711_get_min_clock`) knows that it hangs "when the difference between
+  the core clock and the bus clock is too great", seen with an empty slot, a card's bus at 100 kHz and the core at 500 MHz *or more*. Its cure is a bus of 200 kHz at the least, which is
+  where this driver's floor comes from; the floor is needed at 500 MHz already. For the first starts the core stays at 500 besides: no `hdmi_enable_4kp60`,
+  which makes it 550, and no `core_freq` or `gpu_freq` above it.
+
+What it changes in the driver: `Card::start` takes both bounds; the time between two writes in the slow phase comes from the 200 kHz floor, 20 us, since a
+rate computed from U would make it too short (Astra, 1215). The server is told both, `emmc2-hz=71000000-140000000`, and prints the card's rate with "at most",
+rounded up to the next kHz. A clock that is known, as QEMU's, is both bounds: there is no second form. A last word, `read-only`, keeps every command that writes from the card.
+
+**The voltage.** Anything but a selector that is an output, not inverted, and low is refused, and so is every answer that is not whole. A low selector says
+where the switch stands now and nothing about the card. That the firmware has just read the kernel from it speaks for 3.3 V, and is written down as an
+observation: the firmware may have moved the switch afterwards. The sentence is *SD signalling or card reset state unverified. Card boot disabled.*
+It says nothing of buttons, for none of them is known to take the slot's power away.
+
+**The owner.** It holds the page of the mailbox (0xfe00b000, which the second window of the USB controller shares, and no other driver gets) and one page of the memory for devices.
+It asks Astra's four questions in one text, by `usr/lib/vcmail`: one at a time, one second for an answer, and after a question without a good answer the page is the firmware's
+and nothing is asked any more. A good answer goes to the Warden as one record of 16 bytes over a pipe that it was born with (`EMC1`, the controller's address, U,
+3300), then the end of the file, then READY. It lives on as long as the server does. It is not started again; when it is gone, the server is stopped.
+It is `/bin/board-owner` (`usr/board-owner`), with one word behind its grant: `ask-only` for the first start of the unit, which says the answers of a minute and
+has nothing to vouch with, or `record=3`. It asks again each second, and at once for a `?` on its stdin, which it answers with `SAME`: so the Warden's last look
+is an answer that is newer than the look, and not only a process that is still there (with Astra, 1264 to 1270). The end of its stdout takes its word back, before
+any sentence: a console can make who writes to it wait.
+
+**The Warden's half** is Astra's: the shutdown keeper first, then the owner, then the server. One deadline covers the owner's two pipes: the record, its end, READY, and an owner that
+still lives. The server has a time of its own after that (its start alone may take 8.5 s), and the owner is looked at all through it and once more before joey
+is told that there is a card (the server posts `/srv/card` before its own READY, Astra, 1228). The record is compared with the grant, the server's two words are made from it, and no other leaf ever gets the mailbox's page, not even after the owner's end.
+
+**The order on the unit**
+
+1. The owner alone, from RAM: it asks, and the console has the four answers as they came, those that it cannot use too. The program is the one of step 2,
+   but its Warden gives it no descriptor 3 and not the word `record=3`, and gives nobody the controller, so the card is not touched whatever the firmware says.
+   The first program is `usr/board-first`: it starts the Warden once, says how it ended, and stays without a login.
+2. Reading alone, from RAM, both partitions, on a card made for this. The bytes to compare with are in the image: both ends of each partition, the middle, reads that
+   begin and end inside of a sector, and data that differs from sector to sector and between the partitions, for the same wrong sector read twice agrees with
+   itself. One comparison is wrong on purpose and has to fail. The server is told `read-only`, so a write is refused (that no command that writes goes out is seen on the host, where each command is noted; a guest has no such list). It serves the first program alone, and that
+   stays so: the reader is a first program made for this test, or a way through joey that opens the pool for reading and starts nothing from it (Astra, 1228).
+   When the owner ends, or a later sample leaves the pair, the owner exits and the Warden ends the card's server and itself. The reader looks at the Warden behind each read, so the whole comparison is void, what was on its way too: the end of a
+   process takes its rights and not the command that the card has already got. A result counts when the reader has ended and the owner was asked once more after it.
+   The reader is `usr/board-read`, and `tools/board-read-card.py` makes its card. The image has a salt and the two sizes, from which any sector's bytes follow, in place of the bytes themselves.
+3. Only then a pool on a card that may be lost, and later the cuts of the power (section 9, step 6). Before that Stratum needs the timer that its design has and nobody built: it
+   commits when a program syncs, under pressure and at an orderly end, so what nobody synced is lost in a cut however old it is. Seen on the emulated Pi: of a
+   file whose writing had ended about 115 s before the machine was killed, 14.4 of 20 MB were there.
+
+**A card that cannot be at 1.8 V** would take one unknown out of step 2: an SDHC card of the older kind (SD 2.0, 4 to 32 GB, without the UHS mark), for 1.8 V came
+with SD 3.0. Its own register says it (SD_SPEC 2, SD_SPEC3 clear). The slot's voltage, its settling and the clock have to be shown for it all the same. The unit's own
+card is no such card: it ran at 1.8 V there.
+
+**Tests.** `tools/test-mailbox.py` has the channel over a made-up firmware. QEMU's firmware knows the state of the clock, and leaves the measured rate and both
+questions about the selector without an answer (QEMU 10.0), so there the owner has to refuse: that is its test in a guest. A good answer comes from a
+made-up firmware, on the host and in a guest (`usr/board-owner/examples/qemu-owner`). None has been seen on the unit yet.
+
+**Open.** The reason for the clock's bounds (above). What a pool that is written does when the owner ends: step 3 needs its own answer, for a write that is cut
+there is not void as a comparison is.
