@@ -86,6 +86,8 @@ code:
   - macrunner/qemu-patches/0028-audio-play-what-a-stopped-voice-has-left.patch
   - macrunner/qemu-patches/0029-audio-say-once-that-a-voice-cannot-be-opened.patch
   - macrunner/qemu-patches/0030-hw-virtio-stop-the-ioeventfds-of-a-device-once.patch
+  - macrunner/qemu-patches/0031-hw-input-save-the-lamps-of-a-virtio-keyboard.patch
+  - macrunner/qemu-patches/0032-hw-input-a-lamp-only-for-a-device-with-keys.patch
   - macrunner/virgl-patches/0001-vrend-Relax-the-GLSL-ES-version-requirement.patch
   - macrunner/virgl-patches/0002-vrend-Use-integer-vertex-attribute-on-ANGLE-on-Apple.patch
   - macrunner/virgl-patches/0003-vrend-detect-missing-feat_draw_elements_base_vertex.patch
@@ -118,7 +120,7 @@ hazards: []
 abis: []
 design: ["docs/MAC-RUNNER.md", "docs/SYSTEM-DISK-DESIGN.md"]
 created: 2026-12-23
-updated: 2026-12-27
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -435,6 +437,14 @@ command line, where the person's own system comes from, and what is done when ei
    it returns. A start within it returns too, since `ioeventfd_started` stands until the outer stop is through.
    Stopping hands on the pending notifications, whose handlers take messages, and taking one writes to the ring
    where the guest has put it.
+16. `hw/input/virtio-input.c` and `virtio-input-hid.c`, 0031: the keyboard's lamps are saved with it, in a
+   subsection that is there only when one is lit, and QEMU's display is told of them as the keyboard becomes the
+   active one again. The subsection hangs on the class's description (`vdc->vmsd`), which `virtio_load` reads
+   before `vmstate_virtio`. On the device's own it would come after that one, whose loader takes every name that
+   begins with `virtio` for a subsection of its own and refuses the machine for one it does not know.
+   A keyboard that is reset has its lamps out, so a guest that starts anew does not find the last one's lit.
+17. `hw/input/virtio-input-hid.c`, 0032: a lamp that a guest sets on a device without keys (a mouse, a tablet) is
+   logged as the guest's error. QEMU's input layer asserts that only a handler of keys has lamps.
 
 **OpenGL in the helper** (`docs/MAC-RUNNER.md` 4.3). virglrenderer turns what the guest sends into OpenGL
 ES calls; ANGLE carries them out on Metal; epoxy finds ANGLE's functions, by opening `libangle.dylib` at

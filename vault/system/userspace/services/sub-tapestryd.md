@@ -12,7 +12,7 @@ hazards: [haz-driver-panic-dos]
 abis: []
 design: ["docs/TAPESTRY.md", "docs/AURORA-CONFIG.md"]
 created: 2026-08-02
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## The serve loop asks Lictor only on news (November 18, operator vote 147)
 
@@ -4609,6 +4609,15 @@ drain is read at a phase that is not 0, and the rule's `Episode` arm and
 so the scenario's positions never come with the reading of the return, and a
 pass that handed a drain's events on before reading its seat would pass it
 too (round R3 F5; the scenario's header says so).
+
+Caps Lock is Lictor's to keep and the compositor's to be told (2026-12-29): its key may be
+pressed at a trusted screen, whose keys no drain brings. A batch says the lock's state as an
+event, `EV_LED`/`LED_CAPSL`, before its first key and where it changes (sub-lictor), and the
+pass takes it into `Mods::caps` in the stream's order; the key itself is handed on like any
+other and turns nothing here. `Mods::rune` makes the letter of it, for a press and a repeat.
+The seat's return and a `SYN_DROPPED` let go of the keys (`Mods::release`) and leave the lock,
+which the next batch says again. The leg in `ls-gfx.exp` types letters, a sign, Shift with a
+letter and the number pad around two presses of the key.
 
 A drain the broker does not answer is said once (`tapestryd: the broker did
 not answer the keyboard's drain; its input is not read`); the compositor

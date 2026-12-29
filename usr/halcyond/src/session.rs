@@ -24,7 +24,7 @@ use beacon::verbs::{parse as parse_verbs, Rule};
 use halcyond::ballast::{self, Ballast};
 use halcyond::chrome::{abbrev_home, body_of_placard, parse_leaves_all, parse_rect, tile_name};
 use halcyond::downq::DownQueue;
-use halcyond::input::{normal_key, Mode, NormalAct};
+use halcyond::input::{normal_key, Mode, NormalAct, MOD_SHIFT};
 use halcyond::layout::{sheet_for, Sheet, View};
 use kaua_term::key::map_key;
 use halcyond::menu::{
@@ -719,7 +719,7 @@ impl SessionTile {
         self.refresh_flat();
         let (_, cell_h, _) = gs.mono_cell();
         let page_rows = ((self.surf_h() / cell_h) / 2).max(1);
-        let act = normal_key(e.code, e.rune);
+        let act = normal_key(e.code, e.rune, e.mods & MOD_SHIFT != 0);
         let n = self.flat.len();
         match act {
             NormalAct::ScrollLines(k) => {

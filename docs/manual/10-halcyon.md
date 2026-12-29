@@ -228,7 +228,8 @@ marker appears on the row of the shell's prompt, and the keyboard now moves
 the marker instead of typing into the shell. `k` or the up arrow moves up a
 line, `u` or Page Up moves up half the tile's height, and `g` or Home moves to
 the oldest line; `j`, `d`, `G` and their counterparts move down. The view
-follows the marker. `i` returns to the prompt and to typing.
+follows the marker. `i` returns to the prompt and to typing. The letters are the
+same with Caps Lock on; `G` takes Shift.
 
 `v` starts a selection at the marker, which then extends the selection as it
 moves; `v` again, or Escape, ends it. A selection cannot be copied in a
