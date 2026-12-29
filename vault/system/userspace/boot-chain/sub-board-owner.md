@@ -162,8 +162,9 @@ firmware that changes the clock between two questions is found late.
 
 ## Provenance
 
-`tools/test-board-owner.py --mutants`: 15 tests over the real channel and the real record and six of the made-up firmware, 85 planted faults. On the emulated Pi 4 at 4eb60e01e (2026-12-29) fifteen starts were as they have to be, and the thirteen over a card left its bytes as they were. `late-after=2`: answers of 2.5 s are good, the comparison is right, and the thread names each that was longer than any before (2500 ms, 2501 ms). `silent-after=3`: void at 6.1 s of the start.
-`warden-dies`: the Warden ends in the middle of partition 3, the read under way fails with -5, and neither of the two is left. The same over the card's server of f1ed34b38, which knows no pipe: it reads on, the reader finds it for the whole of its five seconds and says so.
+`tools/test-board-owner.py --mutants`: 15 tests over the real channel and the real record and six of the made-up firmware, 85 planted faults. On the emulated Pi 4 fifteen starts of 3a17dd27f (2026-12-29, 10:36Z to 10:40Z), with the archives that `tools/board-read-ramfs.py` made, were as they have to be, and the thirteen over a card left its bytes as they were. `late-after=2`: answers of 2.5 s are good, the comparison is right, and the thread names the one that was longer than any before (2501 ms). `silent-after=3`: the server is stopped at 6.1 s of the start.
+A rehearsal is of the packer's files. A plain `cargo build` of these programs reads the counter without ISB outside the device clock, so it makes other programs than the unit would run.
+`warden-dies`: the Warden ends in the middle of partition 3, the read under way fails with -5, and neither of the two is left, seen before the session was closed. The same over the card's server of f1ed34b38, which knows no pipe: it reads on, the reader finds it for the whole of its five seconds and says so.
 `tools/test-board-first.py --mutants`: 7 tests of the first program, 17 planted faults. The image that only asks was started once on
 the emulated Pi 4 (2026-12-29, 3e7e6812f): 60 answers in 59 s, refused as not fitting, the Warden ended with 0, and the last line came. Never on a board.
 `tools/test-board-read.py --mutants`: 20 tests of the reader, one over a card of 4 GiB that the maker made, 77 planted faults.
