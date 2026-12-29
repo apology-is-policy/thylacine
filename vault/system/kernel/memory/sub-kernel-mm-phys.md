@@ -59,9 +59,15 @@ table lists it as a trigger surface in its own right.
   have nothing left. It charges nothing. An order above 9 (2 MiB) and `KP_NOWAIT`
   reclaim nothing. A block of the user pool (`user_block`) and `dma_create_body`
   allocate by it.
-- `free_pages(p, order)` — magazine first (`mag_free` returns false
-  for any order but 0), buddy fallback. NULL is a no-op. A `PG_USER`
+- `free_pages(p, order)` — wipes the block (below), then magazine first (`mag_free`
+  returns false for any order but 0), buddy fallback. NULL is a no-op. A `PG_USER`
   page returns its user-pool charge here first (B-1a'; below).
+- `free_pages_in_turns(p, order)` — the same for a large block and a caller that holds no
+  spin lock: 256 pages at a time, the CPU offered in between ([[sub-kernel-sched]]).
+- `free_pages_unwritten(p, order)` — without the wipe, for a block that has had nothing but
+  zeros written to it since it was allocated. Three callers: an eager Burrow whose maker is
+  to die half way, a kernel stack that could not be made whole, and a Larder table that is
+  given back under its lock because the next one was refused.
 - `alloc_user_pages(order, flags, exempt)` — the user pool's allocation
   (B-1a' round-1 close, 2026-09-23; "The user pool" below): charge the
   pool, `alloc_pages`, tag the head page `PG_USER`; NULL with nothing
@@ -264,6 +270,21 @@ it ends whatever peers put back meanwhile. The TCB's block reclaims as a user's 
 refused, its block can be. Witnesses: `phys.idle_memory_goes_for_a_block`, for a program, the TCB and
 device memory, and that a cache's page, `KP_NOWAIT` and an impossible order ask for nothing;
 `phys.a_block_that_cannot_be_made_is_given_up` for both bounds.
+
+**What is free holds nothing** (operator vote 2026-12-29). Until then `free_pages` gave a block back as
+it was, and only an allocation zeroed. No program could read another's bytes, but the memory of the
+machine kept them: 24 s behind a logout 64.7 MB of 64 MB of a home's text were in free pages (`ramsee.py`
+over the whole of the guest's memory), nearly all of it the Larder's. The wipe is `pages_wipe`, which
+`pages_zero` shares: `DC ZVA`, which clears a block of the CPU's cache without reading it, by the size that
+`DCZID_EL0` says, and words where the CPU prohibits it. It runs before the charge goes back, so the pool
+has no room for the next while it lasts. It needs no barrier: the block becomes free under a lock that
+its next owner takes. Objects are wiped by their cache ([[sub-kernel-mm-slub]]), a stack by its poison
+([[sub-kernel-thread]]). Blocks that `pages_set_aside` keeps are not wiped, for a device may still
+write there, nor is a board's memory for devices ([[sub-kernel-devmem]]).
+Witnesses: `phys.what_comes_back_is_wiped` (every way back, by a mark in each word),
+`phys.a_wipe_is_exact` (both means, and nothing beside the pages asked for),
+`long_loops.a_block_is_wiped` (the CPU is offered). The allocation still zeroes for `KP_ZERO`: a block
+that was never given out is as the board left it, and no mark says which one that is.
 
 **Kernel data that a user pays for.** `alloc_user_bytes(sponsor, bytes, flags, spare, exempt)`
 and `free_user_bytes` give a block of the pool by its size in bytes and its address in the direct

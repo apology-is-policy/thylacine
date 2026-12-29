@@ -20,6 +20,7 @@
 #include <thylacine/exec.h>
 #include <thylacine/handle.h>
 #include <thylacine/image.h>
+#include <thylacine/larder.h>
 #include <thylacine/memaccount.h>
 #include <thylacine/mmio_handle.h>
 #include <thylacine/page.h>
@@ -2529,4 +2530,52 @@ void test_long_loops_dying_file_map(void) {
     TEST_ASSERT(g_ll[2], "what was there is there, and all that is paid for");
     TEST_ASSERT(g_ll[3], "control: one that is not to die does");
     TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
+}
+
+// The wipe of what comes back: a large block, and a session's cache of files with its pages,
+// which are taken off under its lock and freed behind it.
+static struct larder g_ll_cache[2];
+static bool ll_cached(struct larder *l, u32 pages) {
+    static const u8 byte[1] = { 7 };
+    larder_init(l);
+    larder_use_pool(l);
+    for (u32 i = 0; i < pages; i++) larder_page_install(l, larder_gen_snapshot(l), 9, i, 1, byte, 1);
+    return l->page_bufs == pages;
+}
+static void ll_wiped_block_child(void *arg) {
+    (void)arg;
+    struct page *few = alloc_pages(6, 0), *many = alloc_pages(10, 0);
+    g_ll[0] = few && many && test_beside_start();
+    free_pages_in_turns(few, 6);
+    g_ll[1] = !test_beside_ran();
+    free_pages_in_turns(many, 10);
+    g_ll[2] = test_beside_ran();
+    exits("ok");
+}
+static void ll_wiped_cache_child(void *arg) {
+    (void)arg;
+    const bool few = ll_cached(&g_ll_cache[0], 64), many = ll_cached(&g_ll_cache[1], 600);
+    g_ll[0] = few && many && test_beside_start();
+    larder_destroy(&g_ll_cache[0]);
+    g_ll[1] = !test_beside_ran();
+    larder_destroy(&g_ll_cache[1]);
+    g_ll[2] = test_beside_ran();
+    exits("ok");
+}
+static const char *ll_wiped(void (*child)(void *)) {
+    for (u32 i = 0; i < 6; i++) g_ll[i] = false;
+    int pid = rfork(RFPROC, child, NULL), st = -1;
+    int got = pid > 0 ? wait_pid_for(pid, 0, &st) : -1;
+    bool beside = test_beside_end();
+    if (!(pid > 0 && got == pid && st == 0 && beside && g_ll[0])) return "fixture: a few pages and many, and a thread beside";
+    if (!g_ll[1]) return "control: 64 pages are wiped in one go";
+    return g_ll[2] ? NULL : "many let the thread beside run";
+}
+void test_long_loops_a_block_is_wiped(void) {
+    const char *err = ll_wiped(ll_wiped_block_child);
+    TEST_ASSERT(err == NULL, err);
+}
+void test_long_loops_a_cache_is_wiped(void) {
+    const char *err = ll_wiped(ll_wiped_cache_child);
+    TEST_ASSERT(err == NULL, err);
 }

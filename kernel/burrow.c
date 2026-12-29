@@ -193,7 +193,7 @@ struct Burrow *burrow_create_anon(size_t size, bool exempt) {
         size_t n = whole - at < SCHED_LOOP_STRIDE ? whole - at : SCHED_LOOP_STRIDE;
         pages_zero(pages + at, n);
         if (sched_loop_pause(at + n - 1)) {
-            free_pages(pages, order);
+            free_pages_unwritten(pages, order);
             kmem_cache_free(g_vmo_cache, v);
             return NULL;
         }
@@ -1042,7 +1042,7 @@ static void burrow_free_counted(struct Burrow *v, size_t *put) {
     case BURROW_TYPE_ANON:
         if (!v->pages)
             extinction("burrow_free_internal(ANON) with pages already NULL (double-free)");
-        free_pages(v->pages, v->order);
+        free_pages_in_turns(v->pages, v->order);
         v->pages = NULL;
         break;
     case BURROW_TYPE_MMIO:

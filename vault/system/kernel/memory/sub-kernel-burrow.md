@@ -181,7 +181,8 @@ deliberately so: it is the tripwire for a future caller that frees without it.
 ### Eager and sparse are two different lifetimes
 
 Two types hold **one contiguous chunk** in `pages` with an `order`; the free
-arm calls `free_pages` once. Four types hold a **sparse per-page slot table** --
+arm calls `free_pages_in_turns` once, which wipes it and offers the CPU as it goes
+([[sub-kernel-mm-phys]]). Four types hold a **sparse per-page slot table** --
 the pagemap `pm` ([[sub-kernel-pagemap]]; B-1a' replaced the flat `filepages`
 array), each slot absent until faulted in, its nodes allocated as slots fill and
 charged to the mapping address space for ANON_LAZY and CODE (uncharged for FILE, the
@@ -880,7 +881,7 @@ A chunk can be 256 MiB (`SYS_BURROW_ATTACH`), and a populate the whole budget.
 `burrow_create_anon` takes its block unzeroed and zeroes it 256 pages at a time
 (`pages_zero`), and `burrow_lazy_populate` fills page by page; both ask
 `sched_loop_pause` in between and answer a dying thread as they answer a full pool,
-with everything given back. So neither may be called under a spin lock.
+with everything given back (the block unwiped: it has had nothing but zeros written to it). So neither may be called under a spin lock.
 `SYS_BURROW_ATTACH` zeroed under `as->lock` until 2026-12-25, and every page fault
 of the process waited for it. It charges under the lock, makes the block without it,
 and takes it again to find a place and map. With no place left the block and the
