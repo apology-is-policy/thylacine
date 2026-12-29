@@ -8,6 +8,9 @@ usage: as_input_guest.py <qtest socket> up               bring every device up i
        as_input_guest.py <qtest socket> drain            the events each device has delivered since, as they are
        as_input_guest.py <qtest socket> reports <w> <h>  the same, a pointer device's as the reports the
                                                          compositor makes of them on a screen w x h
+       as_input_guest.py <qtest socket> lamp <0|1>       put the keyboard's Caps Lock lamp out, or light it, and
+                                                         then light Num Lock's, as Lictor does
+       as_input_guest.py <qtest socket> stray            tell the devices that have no lamps to light one
 A device is given 64 buffers, and QEMU drops a report it has no buffers for: of more than 64 events
 on one device between two reads, not all are seen.
 """
@@ -93,6 +96,12 @@ def ram(i):
     return b, b + 0x1000, b + 0x2000, b + 0x3000  # desc, avail, used, buffers
 
 
+# A device's status queue, behind those: two descriptors, the first of them in use.
+def lamp_ram(i):
+    b = RAM + 0x10000 * (i + 1) + 0x4000
+    return b, b + 0x100, b + 0x200, b + 0x300
+
+
 def ev_bits(q, devcfg, ev):
     q.wr("b", devcfg + 0, 0x11)
     q.wr("b", devcfg + 1, ev)
@@ -123,7 +132,7 @@ def up(q):
         q.wr("b", common + 0x14, 11)
         if not q.rd("b", common + 0x14) & 8:
             sys.exit("as_input_guest: device %d refused the features" % i)
-        q.cmd("memset 0x%x %d 0" % (desc, 0x4000))
+        q.cmd("memset 0x%x %d 0" % (desc, 0x5000))
         q.wr("w", common + 0x16, 0)  # the event queue
         if q.rd("w", common + 0x18) < QSZ:
             sys.exit("as_input_guest: device %d has an event queue under %d" % (i, QSZ))
@@ -137,6 +146,14 @@ def up(q):
         q.wr("w", common + 0x1C, 1)
         notify = base + caps[2][1] + q.rd("w", common + 0x1E) * caps[2][2]
         kind = kind_of(q, devcfg)
+        desc, avail, used, event = lamp_ram(i)
+        q.wr("w", common + 0x16, 1)
+        q.wr("w", common + 0x18, 2)
+        q.wr("q", common + 0x20, desc)
+        q.wr("q", common + 0x28, avail)
+        q.wr("q", common + 0x30, used)
+        q.write(desc, struct.pack("<QIHH", event, 8, 0, 0))
+        q.wr("w", common + 0x1C, 1)
         q.wr("b", common + 0x14, 15)  # DRIVER_OK: QEMU makes this device its newest handler
         q.wr("w", notify, 0)
         # Where `drain` keeps how far it has read: the word after the buffers.
@@ -165,6 +182,31 @@ def taken(q):
             seen = (seen + 1) & 0xFFFF
         q.wr("w", bufs + 8 * QSZ, seen)
         yield kind_of(q, devcfg), events
+
+
+def lamp(q):
+    tell(q, True, ((1, int(sys.argv[3])), (0, 1)))  # LED_CAPSL, LED_NUML
+
+
+def stray(q):
+    tell(q, False, ((1, 1),))
+
+
+def tell(q, keyboard, lamps):
+    for i, _cfg, base, caps in devices(q, False):
+        if (kind_of(q, base + caps[4][1]) == "keyboard") != keyboard:
+            continue
+        common = base + caps[1][1]
+        _desc, avail, used, event = lamp_ram(i)
+        q.wr("w", common + 0x16, 1)
+        notify = base + caps[2][1] + q.rd("w", common + 0x1E) * caps[2][2]
+        for led, lit in lamps:
+            q.write(event, struct.pack("<HHI", 0x11, led, lit))  # EV_LED
+            told = (q.rd("w", avail + 2) + 1) & 0xFFFF
+            q.wr("w", avail + 2, told)
+            q.wr("w", notify, 1)
+            if q.rd("w", used + 2) != told:
+                sys.exit("as_input_guest: input[%d] has not read its lamp" % i)
 
 
 def raw(event):
@@ -215,4 +257,4 @@ def reports(q):
 
 
 q = Qtest(sys.argv[1])
-{"up": up, "drain": drain, "reports": reports}[sys.argv[2]](q)
+{"up": up, "drain": drain, "reports": reports, "lamp": lamp, "stray": stray}[sys.argv[2]](q)
