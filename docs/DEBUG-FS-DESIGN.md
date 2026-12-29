@@ -1788,6 +1788,32 @@ lets the debugger choose, is §5h. Regressions: the focus-selection leg of
 `devproc.debug_stop_start_resume` (every arm) and the F-4 leg of `devproc.debug_regs` (read, write and an exited
 focus through the real regs path).
 
+### 5c.8 The one wait that a stop does not end (2026-12-28, LARDER-DESIGN 12.2)
+
+5c.2 parks a sleeper where it stands because a sleeper holds no lock. A thread that sends a file's held bytes to
+the server holds something else: the file's one flusher's place. Everybody who writes to the file or looks at it waits for
+that flush, and so may the session's closer, with every close and every timed save behind it. None of
+them belongs to the program that was stopped. Parked there with its Twrite in the air, a program under Ctrl-Z would hold
+them until somebody typed `fg`.
+
+So a stop waits for the flush. `Thread.stop_held` is set around the writes of one run and nothing else
+(`wb_flush_try_locked`), and `thread_stop_requested` answers no while it stands. Three places ask it: the stop detours of
+`sleep` and `tsleep`, and the 9P client's own park (`client_stop_pending`). The thread parks at the first sleep behind the flush, or at its
+return to EL0. Linux does the same: it waits for writeback in a sleep that no signal ends, so a SIGSTOP takes effect behind it.
+
+- **How long.** As long as the server takes to answer for at most 256 KiB (12.2's cap). A server that does not answer keeps
+  the stop from settling, and a `waitstop` waiting, as any thread does that still runs in the kernel. A kill ends the flush's waits at
+  once (I-24), and the run stays held for the close to send.
+- **What it costs a debugger.** The debugger of a file server that has stopped it cannot stop that server's clients inside a flush
+  until it continues the server, or kills them.
+- **What it does not touch.** The predicate is about one thread. `proc_stop_requested` is unchanged, so the Proc counts as stopped only
+  when this thread has parked, and no debugger reads its registers before. In `specs/debug_stop.tla` it is a
+  thread that still runs in the kernel, which every stop has always had to wait for; no action is new.
+- **Cancelling the write instead** (Tflush, as a caught note does) was looked at and left: the wait for the Rflush holds the same place,
+  and it could not be stopped either.
+
+Witnesses: `rendez.a_held_stop_parks_no_sleep`, `p9_closer.a_stop_waits_for_the_flush`.
+
 ---
 
 ## 5d. EXITKILL — die-with-launcher (the launched-target death-release)

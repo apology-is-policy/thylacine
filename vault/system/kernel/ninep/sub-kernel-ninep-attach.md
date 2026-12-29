@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-27
+updated: 2026-12-29
 ---
 ## The closer's queue and the reclaim (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
@@ -517,7 +517,9 @@ the kick arrived before the retiree's switch.
   nothing: `struct p9_late_shares` is made with the session, a list of as many identifiers as the
   registry has entries, each once (a server may have one share for many askers, as netd has for a
   flow: S29-697), and one closer entry (`own`) that is queued while the list has any and is
-  never freed by a closer. The closer gives them back (`late_shares_run`,
+  never freed by a closer. That entry may be queued again as soon as its run is over, so `closer_serve`
+  reads its `own` and `job`, which nobody writes after it is made, before the job lets go, and nothing
+  of it behind that. The closer gives them back (`late_shares_run`,
   `weft_share_give_back`, [[sub-kernel-weft]]), for the claim takes the process table's lock and the
   last hold on a block frees it. With the list full the share stays the server's. The end of the
   machine does not wait for these: they are not in `jobs_left`. (An entry and a job for each

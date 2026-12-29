@@ -859,12 +859,24 @@ Fuchsia minfs writeback) all buffer client-side under close-to-open.
   OUTSIDE it — blocking 9P never under a spinlock — and re-locks to retire
   the run). Flushes are **SINGLE-FLIGHT**: a second flush-needing party
   (a concurrent fsync / non-append write / wstat on a dup-shared fd)
-  waits at the flush entry until the in-flight flush retires: a timed
-  sleep that doubles to 64 ms, which nobody wakes (so there is no
-  park/wake surface, no single-waiter hazard, no new I-9 leg). The flusher
+  waits at the flush entry until the in-flight flush retires. It sleeps on a
+  list (`wb_waiters`) that whoever ends a flight wakes behind the unlock
+  (`wb_unlock`), hooked before the lock is let go, so no end is missed (I-9).
+  How much it waits for depends on what it owes. Runs are numbered (`wb_run`):
+  an fsync, an observing leg and a closer's job owe what was written before
+  they came, and wait for that run alone, however busy the writer behind it
+  is. A write that goes through, a wstat, a changing leg, a registration with
+  Loom and the last descriptor's close change what the file is or who may
+  write it, and need nothing held and nothing in the air. The flusher
   may be a closer with the ager's job (12.7), so a program with one thread
-  meets the wait too, for as long as the server takes; a kill ends it, and a
-  caught note ends it with EINTR, the run staged as it was. Duplicate concurrent flushes are FORBIDDEN, not merely
+  meets the wait too, for as long as the server takes. A kill ends it, the run
+  staged as it was. So does a caught note, with EINTR, in the calls that a note
+  may enter at all: an open with OINTR and F_SETLKW. A plain file's write,
+  fsync, ftruncate and close take none, as Linux's do not. A stop ends a
+  waiter's sleep as it ends any (it parks, and holds nobody up), and a
+  FLUSHER's not at all: that one parks behind its flush (DEBUG-FS-DESIGN 5c.8),
+  or a stopped program would hold the file's writers and readers, and its
+  session's closer, until somebody continued it. Duplicate concurrent flushes are FORBIDDEN, not merely
   idempotent: a duplicate that completes lets an ordering-dependent
   through-write land while the FIRST flusher's remaining stale chunks
   are still in flight — an interior write overlapping the frozen run
@@ -879,7 +891,7 @@ Fuchsia minfs writeback) all buffer client-side under close-to-open.
   pins the buffer (no growth reallocation while a flusher reads it).
   Death mid-stage: #926 closes handles at exit → the last descriptor's close
   flushes (`dev9p_fd_close`). It can meet a holder's flush, and waits it out in
-  `wb_flush_locked`. `Dev.close` at the last reference never waits.
+  `wb_flush_all_locked`. `Dev.close` at the last reference never waits.
 
 ### 12.3 What it does NOT change
 
@@ -1230,14 +1242,17 @@ see them. Linux's client, whose `cache=loose` 12.1 follows, hands such pages to 
   way for bytes to reach the server, and a server's refusal latches on the holder and in the client's record as it does for every other leg.
 - **Who does it.** One kernel thread, the *ager*. It sleeps without a deadline while nothing is held. The first run held arms it; it then wakes at the oldest run's
   second, walks the holders' registry, and hands each run that is due to the closer of its own session as a flush job, with a reference on the
-  holder's Spoor (`spoor_tryref`, as a leg takes it). It never waits for a server itself, so a server that does not answer keeps
-  its own session's closer and nobody else's runs.
+  holder's Spoor (`spoor_tryref`, as a leg takes it), which the job gives back. It never waits for a server itself, so a server that
+  does not answer keeps its own session's closer and nobody else's runs. Nothing but that server can keep the closer: a run that
+  somebody's flush has in the air is passed over and looked at a second later, a job waits for one run and not for the ones behind it, and
+  a program that is stopped inside a flush finishes the flush first (DEBUG-FS-DESIGN 5c.8).
 - **Armed once.** A stager arms the ager when it finds it unarmed, after its run is visible; the ager disarms before it looks. One of the two sees the other
-  (I-9; `specs/wb_ager.tla`: while the ager sleeps without an end, each held run has a job on its way). A job leaves no run
-  standing that it would have to be told of: on a closer a flush ends its run, landed or refused, and a refused one is lost and said so, as ever.
+  (I-9; `specs/wb_ager.tla`: while the ager sleeps without an end, each held run has a job on its way). On a closer a flush ends its
+  run, landed or refused, and a refused one is lost and said so, as ever. A run begun while a job stood was passed over for that job's
+  mark, so the job arms the ager for it when it lets the mark go.
 - **What it costs.** A file written and closed within a second, which is nearly all of 12's mix, never meets it. A slow writer sends one
-  Twrite a second instead of none. An append made while the flush is in the air waits for it (12.2): one round trip to the server, at
-  most once a second for a file.
+  Twrite a second instead of none. An append made while the flush is in the air waits for what is left of it (12.2), a Twrite for each
+  msize of the run, at most once a second for a file.
 - **What a power cut leaves.** Every byte of a file up to some moment, and none behind a gap: what is written through goes behind what is held.
   Two files can be of moments up to a second apart, since one may lie in the kernel while a later write to the other has gone through.
 - **Off** with `thylacine.commit-interval=0` (POWER-DESIGN 10): the shutdown's test has to find such bytes still in the kernel. The kernel reads that word

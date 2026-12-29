@@ -67,7 +67,7 @@ locks: []
 abis: []
 design: ["docs/LIFE-SUPPORT.md"]
 created: 2026-08-01
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -542,7 +542,8 @@ so it saves a file with `mv` between two file servers before the cut. A scenario
 see that a program has synced switches the clock off (`lc_saves_when_asked`, which sets
 `THYLACINE_COMMIT_INTERVAL` to 0 for `run-vm.sh`; a value from outside stands): `ls-corvus-kept`,
 `ls-first-start`, `ls-nora-kept`, and `ls-power` for the shutdown's own save. `ls-power-cut` shows the clock, the kernel's and the file
-server's apart. `lc_elevate` gives a scenario a shell that holds what it asks for. The tool refuses an
+server's apart. Only the system creates a file on its own mount (`dev9p_create_admits`: an imperium gives a right and changes no
+principal), so it writes to three files that the bake puts in `/var/lib/power-cut`. `lc_elevate` gives a scenario a shell that holds what it asks for. The tool refuses an
 image that a machine has open: it asks for an fcntl lock itself, since QEMU's lock and the file
 server's do not see each other on Linux, and `qemu-img info` does not refuse on macOS. The lock lasts
 as long as the script or its server does, and is gone when the script returns. The library
@@ -686,6 +687,13 @@ per full gate ≈ 3 s against a run measured in tens of minutes.
      The loop now waits for all three; the 6 s bound and the three distinct
      failure messages are unchanged, so a prompt that never completes still
      fails by name.
+     Which line came first is state too: `expect` takes the first arm that
+     matches anywhere in what one read brought, so `lc_run_expect_hardfail`
+     and its `_re` form look in front of the line that they wait for before
+     they pass (`lc_before`, 2026-12-29). A failure line printed first had
+     passed whenever both came in one read. A caller's failure pattern may
+     still be a wider form of the wanted line, or one that a good run prints
+     behind it.
   3. **On a console-renderer image the transcript mirrors the console, so the
      gate may COUNT rows but never assume them.** Every daemon witness is a
      transcript row (kernel #76 routes `SYS_PUTS` to the bound renderer). The

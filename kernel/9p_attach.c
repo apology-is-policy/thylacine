@@ -1300,8 +1300,9 @@ static void closer_serve(struct p9_closer *self, struct p9_attached *a) {
         // The job lets go before its entry counts as done. Its reference can be the
         // open's last (the ager's jobs hold one, LARDER-DESIGN 12.7), and then this is
         // where the file's Tclunk goes out: an op that waits for the room it gives back
-        // (p9_attached_closes_wait) is sent once more, and must come behind it. An entry
-        // of the job's own may be queued again from here on: it is not looked at again.
+        // (p9_attached_closes_wait) is sent once more, and must come behind it. A job's own
+        // entry may be queued again since its run ended; `own` and `job` are never written
+        // after the entry is made, so they are read here, and nothing of it below.
         const bool own = e->own, lone = e->job != NULL && !own;
         if (e->job) e->job->release(e->job);
 

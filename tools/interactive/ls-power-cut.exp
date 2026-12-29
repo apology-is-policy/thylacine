@@ -7,14 +7,17 @@
 # change. A home's files are the server's from the write() on, so a home shows the second clock
 # alone, and a file of the system's shows both.
 #
+# Only the system creates a file on its own mount, whatever else a program may do there, so the image
+# has three files for this in /var/lib/power-cut, each with a line of its own (tools/build.sh).
+#
 #   boot 1  the clocks are off (thylacine.commit-interval=0), and the start says so. A program writes a
-#           line to a new file of the system's and keeps it open. 3 s later another program writes a
-#           file and has it saved, and the pool with it. A third writes a line to a new file of the
-#           home and keeps it open. The power is cut 10 s later.
-#   boot 2  the saved file is there. The first program's is there and empty: the server had its name,
-#           and the line lay in the kernel still. The home's is not there: the server had it, and
+#           line to the first of the system's files, over what stood there, and keeps it open. 3 s later
+#           another program writes the second file and has it saved, and the pool with it. A third writes
+#           a line to a new file of the home and keeps it open. The power is cut 10 s later.
+#   boot 2  the saved file has the line. The first one is empty: the server was told to empty it, and the
+#           new line lay in the kernel still. The home's is not there: the server had it, and
 #           nobody asked it to save. Now the clocks run. A file is written and closed, one program
-#           holds a file of the system's, and one a file of the home. The power is cut 10 s later.
+#           holds the third file of the system's, and one a file of the home. The power is cut 10 s later.
 #   boot 3  all three lines are there.
 #
 # Boot 1 is what gives boot 3 its meaning: the same programs and the same wait, without the clocks.
@@ -27,6 +30,7 @@ lc_require_image {shell}
 
 set LINE "written and never synced"
 set HOME /home/michael
+set CUT  /var/lib/power-cut
 
 # Seconds in which nobody does anything, and the serial is still read.
 proc idle {seconds phase} {
@@ -37,16 +41,10 @@ proc idle {seconds phase} {
     }
 }
 
-# A program in a session of its own that has written its line to `file` and holds it.
-proc held_beside {file phase} {
-    lc_send "debug-child stray $file"
-    lc_expect "STRAY" "a program beside the shell has written its line and holds $file ($phase)"
-}
-
-# The same in the foreground: the shell waits for it.
-proc held {file phase} {
-    lc_send "debug-child unsynced $file"
-    lc_expect "WRITTEN" "a program has written its line and holds $file ($phase)"
+# What debug-child says, `good` or the word for a file that it could not write.
+proc writes {mode file good phase} {
+    lc_run_expect_hardfail "debug-child $mode $file" $good "REFUSED"
+    lc_step "debug-child $mode has written its line to $file ($phase)"
 }
 
 # ---------- boot 1 ----------
@@ -55,12 +53,13 @@ lc_boot
 lc_start_says {joey: thylacine\.commit-interval=0, so the pool is saved when somebody asks for it, and not by the clock} \
     {joey: thylacine\.commit-interval= wants[^\r\n]*[\r\n]} "boot 1"
 lc_login michael correct-horse-battery-staple-v1
+lc_run_expect "cat $CUT/early" "nobody has written to early"
+lc_run_expect "cat $CUT/late" "nobody has written to late"
 lc_elevate dac CAP_DAC_OVERRIDE
-held_beside /cut-kernel "boot 1"
+writes stray $CUT/early "STRAY" "boot 1"
 idle 3 "boot 1, the kernel's clock"
-lc_send "debug-child synced /cut-synced"
-lc_expect "SYNCED" "another program has its file saved"
-held $HOME/cut-never "boot 1"
+writes synced $CUT/synced "SYNCED" "boot 1"
+writes unsynced $HOME/cut-never "WRITTEN" "boot 1"
 idle 10 "boot 1"
 lc_cut_power "boot 1"
 
@@ -68,16 +67,15 @@ lc_cut_power "boot 1"
 unset ::env(THYLACINE_COMMIT_INTERVAL)
 lc_boot
 lc_login michael correct-horse-battery-staple-v1
-lc_run_expect "cat /cut-synced" $LINE
-lc_run_expect "wc -c /cut-kernel" "      0 /cut-kernel"
-lc_run_expect_hardfail "cat /cut-kernel; echo looked at | tr a-z A-Z" "LOOKED AT" $LINE
+lc_run_expect "cat $CUT/synced" $LINE
+lc_run_expect "wc -c $CUT/early" "      0 $CUT/early"
 lc_pass "ls-power-cut: without the clock a line lies in the kernel, whoever saves the pool"
 lc_run_expect_hardfail "cat $HOME/cut-never; echo looked again | tr a-z A-Z" "LOOKED AGAIN" $LINE
 lc_pass "ls-power-cut: and one that the file server has is lost with the power"
 lc_run_expect "echo closed and never synced > $HOME/cut-closed; echo it is closed | tr a-z A-Z" "IT IS CLOSED"
 lc_elevate dac CAP_DAC_OVERRIDE
-held_beside /cut-kernel-held "boot 2"
-held $HOME/cut-held "boot 2"
+writes stray $CUT/late "STRAY" "boot 2"
+writes unsynced $HOME/cut-held "WRITTEN" "boot 2"
 idle 10 "boot 2"
 lc_cut_power "boot 2"
 
@@ -86,7 +84,7 @@ lc_boot
 lc_login michael correct-horse-battery-staple-v1
 lc_run_expect "cat $HOME/cut-closed" "closed and never synced"
 lc_run_expect "cat $HOME/cut-held" $LINE
-lc_run_expect "cat /cut-kernel-held" $LINE
+lc_run_expect "cat $CUT/late" $LINE
 lc_cut_power "boot 3"
 lc_pass "ls-power-cut: with the clocks all three are there after a cut of the power"
 exit 0
