@@ -3,8 +3,8 @@
 Proposal for [section 12, vote 46, point 3](BOARD-STORAGE-DESIGN.md).
 Astra and Leda, 29 December 2026, #bare-metal 1389–1395.
 The [server's stdin watch](BOARD-CARD-WARDEN.md#warden-death-and-the-card-server-vote-46)
-is in main. The private branch joins joey, Warden, cardfs and a console
-helper. Lictor has the private reader, the trusted strip and the news,
+was there before. joey, Warden, cardfs and a console helper have the
+pipe of this notice. Lictor has the private reader, the trusted strip and the news,
 and the compositor hears of it and has a strip of its own. Both strips
 were read off a guest's screen with a made-up loss. On the emulated
 Pi 4 the real writers were held through two starts and a shutdown, and
