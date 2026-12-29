@@ -765,7 +765,7 @@ static void demux_frame_locked(struct p9_client *c, size_t len) {
 // stopped either, so a closer in its exit close keeps the reader role and its
 // flush gets its reply.
 static bool client_stop_pending(struct Thread *t) {
-    return t && t->proc && proc_stop_requested(t->proc);
+    return t && thread_stop_requested(t);
 }
 
 // Has a stop of the caller's Proc come since the caller cleared its thread's

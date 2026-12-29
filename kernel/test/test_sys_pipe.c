@@ -899,6 +899,7 @@ void test_sys_prw_no_room_for_the_stage(void) {
 // may not know the flag and hold the next one. A file's write is whole there too.
 #define SA_LEN 8u
 static u32  g_sa_calls;
+static u32  g_sa_stop_at;           // its caller's Proc is stopped in this call
 static bool g_sa_stored, g_sa_ask;
 static struct {
     struct Proc  *p;
@@ -909,9 +910,17 @@ static struct {
     u32           calls[8];
 } g_sa;
 
+static void sa_job(bool stopped) {
+    irq_state_t s = proc_table_lock_acquire();
+    if (stopped) (void)proc_job_stop_proc(g_sa.p);
+    else         proc_job_cont_proc(g_sa.p);
+    proc_table_lock_release(s);
+}
+
 static long sa_io(void) {
     g_sa_calls++;
     if (g_sa_ask) sched_set_need_resched_for_test(smp_cpu_idx_self());
+    if (g_sa_calls == g_sa_stop_at) sa_job(true);
     return 1;
 }
 static long sa_read(struct Spoor *c, void *buf, long n, s64 off) {
@@ -1015,6 +1024,51 @@ void test_sys_prw_a_long_call_gives_way(void) {
     TEST_ASSERT(up && leg.joined, "a Spoor, a page, a peer and a thread");
     TEST_EXPECT_EQ(leg.rc, (long)SA_LEN, "the write is whole");
     TEST_ASSERT(g_gw_seen > 0, "a thread that waits for this CPU ran beside it");
+}
+
+// A stop finds a call of many steps between two of them, whatever the Dev did about it:
+// a held write's flush puts one off (Thread.stop_held), and a Dev that never sleeps meets
+// none. The rest of the call waits for the program to be continued, and is not cut short.
+#define SP_AT 3u
+static int                     g_sp_tid;
+static u32                     g_sp_calls;
+static struct test_thread_view g_sp_view;
+
+static long sp_call(void *arg) {
+    g_sp_tid = current_thread()->tid;
+    return (long)(arg ? sys_read_staged(g_sa.p, g_sa.fd, g_sa.va, SA_LEN, false, 0)
+                      : sys_write_staged(g_sa.p, g_sa.fd, g_sa.va, SA_LEN, false, 0));
+}
+
+static bool sp_look(void *arg) {
+    (void)arg;
+    g_sp_calls = g_sa_calls;
+    g_sp_view  = test_thread_view(g_sa.p, g_sp_tid);
+    return false;                       // no note: a stop park takes none
+}
+
+static void sp_go_on(void *arg) { (void)arg; sa_job(false); }
+
+void test_sys_prw_a_long_call_parks_for_a_stop(void) {
+    for (u32 k = 0; k < 2; k++) {
+        const bool up = sa_open();
+        g_sa_calls   = g_sp_calls = 0;
+        g_sa_stored  = k != 0;          // a read goes on only then
+        g_sa_stop_at = SP_AT;
+        g_sp_view    = (struct test_thread_view){0};
+        struct test_caught_leg leg = test_caught_run(up ? g_sa.p : NULL, sp_call, sp_look, sp_go_on,
+                                                     k ? (void *)1 : NULL, false);
+        g_sa_stop_at = 0;
+        const u32 calls = g_sa_calls;
+        test_caught_proc_free(g_sa.p, &leg);
+
+        TEST_ASSERT(up && leg.joined, "a Spoor of that Dev, a page and a thread");
+        TEST_ASSERT(leg.parked, "the call parks");
+        TEST_ASSERT(g_sp_view.on_debug_rendez, "for the stop");
+        TEST_EXPECT_EQ(g_sp_calls, SP_AT, "behind the step in which it came");
+        TEST_EXPECT_EQ(leg.rc, (long)SA_LEN, "continued, it moves the rest");
+        TEST_EXPECT_EQ(calls, SA_LEN, "one step after the other");
+    }
 }
 
 // A buffer outside the user half is EFAULT for the positioned twins exactly as

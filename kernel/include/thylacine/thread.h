@@ -646,7 +646,13 @@ struct Thread {
     // written (notes_deliver_tail). A death before that gives the hold back (exits_term).
     // Owner-only; KP_ZERO inits it false; not rfork-propagated. In the padding: no size change.
     bool               note_holds_copies;
-    u8                 _pad_prowl3[1];
+    // A stop waits for what this thread does while set: none of its sleeps parks for one, and
+    // none unwinds for one, so it parks at the first sleep behind, or at its EL0 return. For a
+    // thread that others wait for, and that nobody but its server can hold up (dev9p.c, a flush
+    // of held writes): parked there it would hold them for as long as its user likes. A death and
+    // a caught note end its waits as ever. Owner-only; a setter saves and restores; KP_ZERO;
+    // not rfork-propagated. The last byte of the padding: no size change.
+    bool               stop_held;
 
     // Task #96: the FP/SIMD half of the note-delivery context save.
     //
