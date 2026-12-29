@@ -33,7 +33,7 @@ class Reader(unittest.TestCase):
         self.out = self.root / "image"
         for name, text in {
             "board-owner": b"board-owner: record=3 ask-only",
-            "cardfs": b"cardfs: /srv/card read-only",
+            "cardfs": b"cardfs: /srv/card read-only no request had to be repeated",
             "power-key": b"power-key: /ctl/power",
             "board-read": b"board-read: /bin/warden /board-read.card",
             "examples/qemu-owner": b"QEMU ONLY record=3 owner-scenario",
@@ -84,6 +84,16 @@ class Reader(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.image("cm4")
             program.write_bytes(original)
+
+    def test_every_read_profile_requires_the_retry_report(self):
+        # Keep all old role markers. A matching message in the reader
+        # cannot make up for a server without the final count.
+        (self.root / "cardfs").write_bytes(elf(b"cardfs: /srv/card read-only"))
+        client = self.root / "board-read"
+        client.write_bytes(client.read_bytes() + b"no request had to be repeated")
+        for profile in ("cm4", "qemu", "qemu-owner"):
+            with self.subTest(profile=profile), self.assertRaisesRegex(ValueError, "bin/cardfs"):
+                self.image(profile)
 
     def test_owner_fixture_rejects_mixed_roles_and_unmarked_programs(self):
         for target, profile, source in (

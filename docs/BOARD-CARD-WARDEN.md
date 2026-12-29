@@ -510,6 +510,13 @@ python3 -B tools/board-read-ramfs.py --qemu written read-qemu.cpio
 python3 -B tools/board-read-ramfs.py --qemu --check written read-qemu.cpio
 ```
 
+Every read profile requires the retry report in the cardfs executable.
+Keep the final cardfs line with the reader verdict. A clean run says
+`cardfs: no request had to be repeated`. If any requests needed another
+attempt, record their count and the last cause even when the bytes
+ultimately matched. A missing line leaves retry behavior unknown.
+The packaging check cannot show that the code ran or the bus was stable.
+
 Keep `written` with that card. Only the line containing its salt and
 sector counts enters the archive as `/board-read.card` with mode 0444.
 Link the dedicated `board-read` as `/bin/joey`, the chosen example as

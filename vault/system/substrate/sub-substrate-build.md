@@ -65,7 +65,10 @@ name. The front ends separately fix the programs and expected members.
 `tools/board-read-ramfs.py` requires one profile. All use
 [[sub-board-owner]]'s board-read as joey, a private [[sub-warden]]
 example, cardfs, power-key and the matching salt and sizes in a
-read-only board-read.card. Only `--cm4` includes the physical owner.
+read-only board-read.card. Require the no-retries message body in
+cardfs itself for all three profiles, so an older server cannot silently
+omit evidence of marginal reads. Check the actual final line at runtime.
+Only `--cm4` includes the physical owner.
 `--qemu` omits it. `--qemu-owner` builds the simulated owner's example
 separately and requires QEMU warnings in both example binaries. Reject
 QEMU warnings in every physical executable. Do not select

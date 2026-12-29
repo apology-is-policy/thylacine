@@ -25,7 +25,10 @@ import mkcpio  # noqa: E402
 # tree. Markers catch accidental substitution, they do not authenticate code.
 COMMON = (
     ("bin/joey", "board-read", (b"board-read:", b"/bin/warden", b"/board-read.card")),
-    ("bin/cardfs", "cardfs", (b"cardfs:", b"/srv/card", b"read-only")),
+    # The prefix is added by Text::line at runtime. Check the message
+    # body independently so a pre-retry-report server cannot be packed.
+    ("bin/cardfs", "cardfs", (b"cardfs:", b"/srv/card", b"read-only",
+                              b"no request had to be repeated")),
     ("bin/power-key", "power-key", (b"power-key:", b"/ctl/power")),
 )
 PROFILES = {
