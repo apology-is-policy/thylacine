@@ -25,6 +25,8 @@ code:
   - tools/interactive/ls-ut-paste.exp
   - tools/interactive/ls-halcyon-paste-flow.exp
   - tools/interactive/ls-halcyon-transcript.exp
+  - tools/interactive/ls-halcyon-seen.exp
+  - tools/interactive/gfx_differ.py
   - tools/interactive/ls-halcyon-clipboard-restart.exp
   - tools/interactive/ls-halcyon-clipboard-uploads.exp
   - tools/interactive/ls-halcyon-session-media.exp
@@ -130,6 +132,14 @@ parts, and wants them found and copied as two characters. A search is live and s
 for each key of its text, so `look_for` awaits one answer a key, and `row_of` goes on to the
 newest match (`G`, the search, `N`), for legs print the same numbers again. It ran green on
 2026-12-25.
+
+`ls-halcyon-seen` boots that bake too and reads pictures, with the guest's cursor in them:
+the cursor is on a plane of its own that no framebuffer has, so `vnc_capture.py` fetches it
+beside the framebuffer and puts it where the scenario says, and the guest is asked for the
+place itself before the pointer moves on. No colour is written down in it: the chip's is read
+off the bar for each of the five modes, and the tile must have NOR's on one character, VIS's
+on what was gone over, and neither while the shell has the keys. `gfx_differ.py` counts the
+pixels of a box in which two pictures differ, and one undo in Nora must leave none.
 
 `ls-halcyon-clipboard-restart` boots that bake too, with the compositor's lever of
 `ls-halcyon-session-restart` armed. It copies a line, lets the compositor die, and wants the

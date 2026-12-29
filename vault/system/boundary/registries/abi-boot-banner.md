@@ -23,6 +23,7 @@ mirrors:
   - "tools/interactive/ls-session-account.exp"
   - "tools/interactive/ls-halcyon-paste-flow.exp"
   - "tools/interactive/ls-halcyon-transcript.exp"
+  - "tools/interactive/ls-halcyon-seen.exp"
   - "tools/interactive/ls-halcyon-clipboard-restart.exp"
   - "tools/interactive/ls-halcyon-clipboard-uploads.exp"
   - "tools/interactive/ls-halcyon-paste-latency.exp"
@@ -646,9 +647,9 @@ session. It is a new mirror of the unchanged prefix.
 The opt-in `ls-halcyon-transcript` scenario fails on `EXTINCTION:` at every wait of its
 session. It is a new mirror of the unchanged prefix.
 
-### Clipboard restart and uploads consumers (December 29)
+### Clipboard restart, uploads and pictures consumers (December 29)
 
-The opt-in `ls-halcyon-clipboard-restart` and `ls-halcyon-clipboard-uploads` scenarios fail
+The opt-in `ls-halcyon-clipboard-restart`, `ls-halcyon-clipboard-uploads` and `ls-halcyon-seen` scenarios fail
 on `EXTINCTION:` at every wait of their sessions. They are new mirrors of the unchanged
 prefix.
 
