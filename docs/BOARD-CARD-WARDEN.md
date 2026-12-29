@@ -140,6 +140,33 @@ If the budget runs out, shutdown can again be unavailable. An existing
 PL061 driver retains its usual policy. This does not implement the
 AXP221 button or prove that the PMIC will cut power.
 
+### Warden death and the card server (vote 46)
+
+Start cardfs with a pipe for stdin in every profile, including the
+emulated login and all three RAM comparison entries. Warden alone holds
+the writer. It never writes a byte. Only cardfs gets the reader. The
+writer travels with the actual Child through readiness and
+publication. The comparison keeps it in the server watch. The resident
+Warden keeps that Child outside the restart set, even while restarting
+a keeper or the compositor. Reaping the server releases the writer
+before another wait. A failed wait also releases it, before logging.
+An empty nonblocking wait leaves it live. Never signal an uncertain PID.
+
+The server needs its own watcher before any register access. EOF,
+an unexpected byte or a failed read must terminate the whole process,
+even if the main thread is serving a request or its reporter is blocked.
+The Warden's last thread closes the writer even on abrupt exit. Ordinary
+reparenting alone leaves the driver in possession of its slot. Install
+the two ends together. Neither the shutdown keeper nor the owner's
+separate question pipe can serve as the server's watch.
+
+Explicit withdrawal still stops the server first. There is no last save,
+new grant or retry. A write the card already accepted can finish. EOF
+requires the kernel to close the writer and the watcher to run. This
+mechanism cannot detect a Warden that stops making progress while still
+holding the writer. It gives no hard bound on scheduler or exit delays.
+Exercise stalled supervision before enabling a writable pool on the unit.
+
 Once the server ends, both disks remain unavailable until restart. A
 normal close during shutdown gets a separate message. Warden clears the
 PID before its next wait, drains the remaining exits and keeps supervising
@@ -156,6 +183,8 @@ trials. A writable system needs a visible, bounded warning after the
 server stops, including a way to report the loss of Warden itself.
 Test with a live graphical session and during secure attention. Never
 delay revocation for the display or infer visibility from the log.
+[The proposed warning](BOARD-CARD-LOSS.md) uses a second pipe. The
+stdin watch above cannot by itself prove that cardfs has stopped.
 
 ## Round 53 review and guest checks
 
@@ -411,11 +440,15 @@ starts only `/bin/board-owner` with `ask-only`, null input and no fourth
 descriptor. It does not resolve or grant a slot. Allow 10 seconds for
 `READY\n`, then 75 seconds for a clean exit. The owner prints the first
 four answers, changes and a summary on the serial log. Save the longest
-of the sixty waits in microseconds (rounded up). It is the interval
+of up to sixty waits in microseconds (rounded up). It is the interval
 from after sending to the start of the poll that sees the matching
 reply. It can include scheduling delays and excludes the initial wait
-for mailbox space. The 59 seconds in the report is the nominal spacing
-of the sixty samples. An exit of zero means the observation completed. A missing measurement or a selector
+for mailbox space. Allow three seconds for a firmware answer, including
+a final poll that may run later. After the first answer and readiness,
+the owner starts another iteration only while fewer than 60 answers
+have arrived and less than a minute has elapsed. A started iteration
+can finish later. Save the actual count and elapsed whole seconds.
+An exit of zero means the observation completed. A missing measurement or a selector
 at 1.8 V can be useful diagnostic output. Neither permits card access.
 
 Warden follows the firmware's mailbox phandle, checks the low DMA alias
@@ -477,7 +510,12 @@ the keeper and grants it POWER and TCB_DIAL with empty hardware rights.
    server's readiness pipe. Its closure withdraws the record even if the
    owner is still alive and blocked printing the reason.
 4. After cardfs reports ready, ask the owner with a single `?` on stdin.
-   Require a fresh `SAME\n` within five seconds. There is only one
+   Require a fresh `SAME\n` strictly before eight seconds elapse. One
+   periodic query may be in flight and the next must be fresh. Allow
+   three seconds for each plus margin for mailbox space, scheduling
+   and reporting. Start the deadline before the write and keep it
+   through the last liveness check. A fragment cannot reset it. EOF
+   and a wrong answer still fail immediately. There is only one
    outstanding request. Reject already queued or surplus bytes. Freshness
    also depends on the trusted owner starting its query after taking the
    byte. Only now send `STAYING\n` to PID 1. The server posts before
@@ -485,14 +523,14 @@ the keeper and grants it POWER and TCB_DIAL with empty hardware rights.
    the service. Refuse an unsuccessful close of the publication pipe.
 5. Keep polling the reply pipe with at most 100 ms between child checks.
    After each two seconds of service since publication or the last
-   live confirmation, send another `?`. Give it five seconds. Continue
+   live confirmation, send another `?`. Give it eight seconds. Continue
    checking the owner, keeper and server during that exchange. If the
    server exits cleanly while an answer is arriving, finish that answer
    and ask again after exit. A silent owner with stdout still open
    cannot keep the run alive. The interval excludes scheduling delays.
    Clunk both fids and close the byte connection to end the service.
    Allow for the final reports to drain. On clean server exit require
-   one more fresh answer within five seconds. The first
+   one more fresh answer within eight seconds. The first
    program accepts the comparison only if the byte checks and Warden's
    exit both succeeded. Any failure voids the whole run, including reads
    in flight. A process exit cannot cancel a command already in the card.
@@ -648,9 +686,40 @@ reaches before the final exchange. The first fault
 must void the comparison. If a server was started it must stop. In
 the stuck case insist on a live challenge while the server is still
 active. A timeout imposed by the host or a run that ended before
-reaching the fault proves nothing. Only the good control may deliver
-a positive verdict. These are acceptance criteria for the joint guest
-run. A host test alone cannot show what crossed fd 3 in a guest.
+reaching the fault proves nothing. A host test alone cannot show what
+crossed fd 3 in a guest.
+
+For a second positive control use `late-after=2`. Later answers are
+good but take 2.5 seconds each. Require RIGHT through the fresh
+post-exit check. A slow answer is distinct from silence.
+
+For the Warden death case use `good` and add the empty property
+`thylacine,warden-dies;` under `/chosen`. Every other entry refuses this
+marker. The owner rehearsal rejects payloads and mixed failures before
+launch. At the first check at least three seconds after closing the publication
+pipe with a live server, Warden exits its whole process with status 1.
+No child cleanup runs in userspace. If cardfs finishes first, the run
+is void and missed the fault. Require partition 2 complete, partition 3
+started but incomplete and a VOID verdict. A read already in flight
+can fail with EIO (`-5`). The reader can also notice Warden's death
+when it checks after a read. Neither result alone shows that the
+watch fired. Require silence from cardfs after Warden dies, including
+no final report.
+
+PID 1 must see both cardfs and the slot owner during service, then
+neither after Warden's death **while the reader still holds its
+session open**. Closing that session can itself end cardfs. Require
+evidence of when the count happened even if the reader prints it
+after VOID. Missing, unknown, still-running or post-close-only results
+fail this check. A process listing excludes zombies and cannot
+certify reap.
+
+As a negative control repeat with an old cardfs that ignores stdin.
+Require the check to fail with
+`THE CARD'S SERVER OR THE SLOT'S OWNER RAN ON WITHOUT A WARDEN.`
+before accepting the positive run. Keep the shutdown keeper available.
+This controlled exit exercises kernel close at process death. Repeat
+with an external kill before relying on that path for writes.
 
 ### Losing the monotonic clock
 
@@ -741,8 +810,8 @@ does not prove a reset or maintained bounds.
 In the Warden transcript a 4.5 second session needs four questions,
 including both endpoint checks. Another session ends between the two
 parts of an answer. Silence on the second question stops the server
-after a further five seconds. Loss of the shutdown keeper during the
-watch must stop it within the next polling step. The tests exercise
+after a further eight seconds under vote 46. Loss of the shutdown
+keeper during the watch must stop it within the next polling step. The tests exercise
 software decisions and cannot demonstrate ordering on real hardware.
 
 ### Combined owner and reader in QEMU, 29 December
@@ -1029,6 +1098,155 @@ challenge. Loss of the owner can stop the server before it reports,
 so a missing line leaves recovery history unknown. The `--cm4` read
 archive was only built and checked offline. The runs give no evidence
 about card reset, firmware timing or signalling on the uConsole.
+
+### Review 58, Warden lifetime and confirmation tests, 29 December
+
+The first pair uses Leda's `2d7476b3c` with the Warden changes in
+this checkpoint. These are rehearsal inputs. Keep the 57C results
+separate. No physical slot, display or battery test is implied.
+
+* On ARM64 Linux with Rust 1.98.1, the Warden suite passed 53 tests.
+  Restoring just the five-second constant turned four red, including
+  the split answer at the final check. The new transcript accepts
+  7,999,999,999 ns and rejects 8,000,000,000 ns. A hangup after
+  `SA` stops the server at 3.2 seconds into the exchange.
+* The first pass failed the keyless keeper test. It expected a live
+  writer on the last empty wait after already reaping the server. The
+  corrected test requires it open through keeper restarts and closed
+  at that wait. Production code did not change.
+* The first 81 injected faults failed their named tests. Review 58 F5
+  added a check at the diagnostic call itself. Reran the 53 tests and
+  five targeted faults, including a new one holding the writer past
+  that call. All five were caught, 82 distinct faults in total.
+* Also passed the first program (7), reader (19), SD and cardfs (74),
+  owner (21), mailbox (9), clock (5), EMC1 (9), shutdown (52) and
+  packaging (11 query, 10 read) suites. The four standard archives
+  rebuilt byte for byte. The write control substitutes only the
+  `qemu-card` Warden. The read profiles share the 41-byte descriptor
+  for the 4096 MiB fixture, salt `0123456789abcdef`.
+
+| Rehearsal input | Bytes | SHA-256 |
+|---|---:|---|
+| Query only | 529940 | `7cfd9ee57c78f6e68c720336009d6063cd995dc5401eda69fb751f69bc0499e6` |
+| CM4 read, offline only | 978672 | `2e67024431714a760548e2d1eb599b85ddc2272edb7e8fea2ba3bd25fe736b59` |
+| QEMU read | 811568 | `cb35edfc178ab1c710ecec403b83caed61945084a8f67c1c15a648deef998a2f` |
+| QEMU owner and reader | 975008 | `cbb502676ab7643169591b3623ae57c72a9150ab30bbaa03c6f598a740d3523c` |
+| QEMU write control | 859264 | `2450c960aced3707225396f2248626bfe88c0250415563607d15412fc1b674b9` |
+
+These first archives have two known limitations. The owner can block
+logging a slow answer and miss confirmation (F1). The reader closes
+its session before checking for survivors (F2). Both are reasons to
+retain these archives as controls only.
+
+### Review 58, guest checks and their limits, 29 December
+
+Leda ran QEMU 10.0.11 with kernel `d3fbaec4fa680119`. On the first
+pair (`ff7c3ffaa`) 11 of 14 script checks passed. The script missed
+EIO from the in-flight read, expected a resident Warden to leave in
+the write control and expected a newer reader in the old-Warden
+fixture. In the negative control the old server (`f1ed34b38`)
+printed its final line and the reader still reported no survivors.
+The last line exposed the false pass.
+
+Leda moved the owner's slow message to a separate thread and the
+reader's first survivor check ahead of close (`8ea51cf86`). The
+combined revision `101e9af86` failed in the guest. The cardfs watch
+tried to commit a stack that was already backed. The kernel refused.
+Revision `4eb60e01e` removed the redundant commit.
+
+Leda substituted the reader, both owners and cardfs built directly
+with Cargo at `4eb60e01e`. All 15 revised script checks passed on
+this mixed set. The old Warden lacked a pipe and cardfs refused to start.
+The late answer still gave RIGHT. The write control printed one pool
+report. With Warden dead, a partition 3 read returned `-5`, cardfs
+gave no final report and the reader found neither process. With the
+old server the reader now detected a survivor. That server continued
+for six seconds after Warden died, until the reader closed.
+
+**Binary comparison.** None of the five supplied member digests matched
+the fresh `4eb60e01e` builds. The four substitutions lacked the packer's
+`libthyla-rs/ordered-counter` and path remapping. The device clock
+orders its own reads, but these programs could use unordered reads
+elsewhere. The simulated owner was 16 bytes larger. Power-key came
+from the older archive. Its only changes in the fresh ELF sections
+were three bytes of source line numbers in `.rodata`, consistent with
+the one-line shift in `libthyla-rs` (4519 to 4520 and twice 4658 to
+4659). Keep the 15 results as observations of that combination only.
+
+On ARM64 Linux with Rust 1.98.1 the clean `4eb60e01e` build passed
+271 host tests, including 20 reader and 53 Warden tests. All four
+packer outputs matched a second build byte for byte. All 23 timer
+reads across their 17 executable members had ISB immediately before
+them. The separate QEMU write control replaces only the Warden in
+the QEMU read archive. Its `qemu-card` example uses the ordinary build
+without the feature and has one unordered read. It never owns the
+physical slot. Keep this exception specific to that control.
+
+**When were survivors counted?** On EIO both immediate waits can still see
+Warden running. The reader then closes its session and takes the
+count later. The same sentence reports either ordering. The run
+demonstrates a failed read and silence, but leaves the time of that
+count unproven. Leda changed the reader in `4cea10a7a`, included
+in `3a17dd27f`. After a failed read it allows up to five seconds
+for Warden to end, then as much again for the other two. If Warden
+ends in time it records the result before closing. A Warden already
+gone at the final check before close also voids an otherwise successful
+read. For both death cases require the expected process result
+followed by `That was seen before the session was closed.`
+
+### Review 58B, checked rehearsal inputs
+
+Built from `3a17dd27f` on ARM64 Linux with the same toolchain. The
+20 reader and 21 owner tests passed. Each standard archive matched
+a fresh build. Only the reader and the two owner binaries changed
+from the packed `4eb60e01e` set. The same 23 timer reads were ordered.
+The separate write control uses exactly the ordinary example below.
+The startup change is absent from all five.
+
+| Rehearsal input | Bytes | SHA-256 |
+|---|---:|---|
+| Query only | 537100 | `c8a8be510970008606cc5442a0371f69e5e566ebf69670da283d2b3f1c2c1f7d` |
+| CM4 read, offline only | 986048 | `a1b2252c9ff366a9ba617200cc889720f5bf961fd887bb9bb6a41a48e122386f` |
+| QEMU read | 811784 | `d95e01b447a2b27266e2ec7993e7d4a74b52f3362885897a21a67aa74b269c6c` |
+| QEMU owner and reader | 982480 | `8f23e3ba4107e2c6f549741763a92215b9c0c12e3da052392868cda07a00dab1` |
+| QEMU write control | 859480 | `6412bde688234554267b473c35bebcd8f1edd978bd6476c7a0a0db6e36b4da39` |
+
+The QEMU write control uses `bin/warden` from
+`cargo build --release --locked --offline -p warden --example qemu-card`
+in `usr/`. Its SHA-256 is `1a553702aff15d4654e0b3aad0b6b73fa7c20b4bb133ec25bd837188e8fa0e17`.
+Only that member has the expected unordered read at file offset
+`0x9054`. The control and three diagnostic archives went to Leda
+with the same 41-byte descriptor as in review 58. The physical CM4
+read archive stayed offline.
+
+### Review 58B, checked guest runs on 29 December
+
+Leda verified the four supplied archive digests above before starting
+the guests. All 15 checks passed with kernel `d3fbaec4fa680119` and
+QEMU 10.0.11 (`raspi4b`), from 10:36:32 to 10:40:17 UTC. Thirteen
+used an emulated card. The card contents matched before and after.
+Leda made two additional archives for negative controls. One used
+the old server in the owner archive. The other used an old Warden
+with the current reader and server.
+
+* In `warden-dies` the in-flight read returned `-5`. The reader found
+  neither server nor owner and explicitly reported that it checked
+  before closing the session.
+* In `unkept` the same check found the old server (`f1ed34b38`)
+  still running before close. A reader that closes first can miss it.
+* `silent-after=3` stopped at 6.1 seconds. `stuck-after=3` reached
+  the deadline at 11.2 seconds. `late-after=2` gave RIGHT and the
+  slow answer of 2501 ms was reported once.
+
+These observations apply to the RAM rehearsals. They do not establish
+recovery after a physical power cut, progress of a stalled supervisor,
+or the clock and signalling voltage at a cold CM4 handoff.
+
+**Outstanding.** The ordinary login path in this build can log
+before stopping a failed startup. Reorder that path before using a
+real owner for a writable pool. The supervising thread must also be
+able to check the slot while console output is held. A user-visible
+warning and recovery of a writable pool need separate tests.
 
 ## Verification and remaining work
 

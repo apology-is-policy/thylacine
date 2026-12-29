@@ -43,9 +43,14 @@ pub enum Then {
     Stuck,
     /// The slot is switched as with `High`, and the console makes the owner wait for its first sentence.
     Slow,
+    /// Each answer is good and takes `LATE`.
+    Late,
 }
 
-/// `good`, or `high-after=N`, `refused-after=N`, `silent-after=N`, `stuck-after=N`, `slow-after=N`: so many good answers and then that, N up to 3600.
+/// Near to the longest that the channel waits, and more than half of what the Warden gives an owner.
+const LATE: u64 = 2_500_000_000;
+
+/// `good`, or `high-after=N`, `refused-after=N`, `silent-after=N`, `stuck-after=N`, `slow-after=N`, `late-after=N`: so many good answers and then that, N up to 3600.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Scenario(pub Option<(u32, Then)>);
 
@@ -63,6 +68,7 @@ impl Scenario {
             "silent" => Then::Silent,
             "stuck" => Then::Stuck,
             "slow" => Then::Slow,
+            "late" => Then::Late,
             _ => return None,
         };
         let plain = n.bytes().all(|c| c.is_ascii_digit()) && (n == "0" || !n.starts_with('0'));
@@ -99,6 +105,9 @@ impl<W: World, F: FnOnce()> World for Held<W, F> {
         self.back = true;
         self.warden.take_back()
     }
+    fn slowest(&mut self, ms: u64) {
+        self.warden.slowest(ms)
+    }
     fn say(&mut self, what: core::fmt::Arguments) {
         if let Some(wait) = self.wait.take_if(|_| self.back) {
             wait();
@@ -121,6 +130,8 @@ pub struct MadeUp<T> {
     good: u32,
     page: [u32; WORDS],
     mail: Option<u32>,
+    /// When that mail is there.
+    due: u64,
 }
 
 impl<T> MadeUp<T> {
@@ -128,7 +139,7 @@ impl<T> MadeUp<T> {
     pub const WORDS: usize = WORDS;
 
     pub fn new(scenario: Scenario, time: T) -> MadeUp<T> {
-        MadeUp { time, scenario, good: 0, page: [0; WORDS], mail: None }
+        MadeUp { time, scenario, good: 0, page: [0; WORDS], mail: None, due: 0 }
     }
 }
 
@@ -136,7 +147,7 @@ impl<T: Time> Mail for MadeUp<T> {
     fn get(&mut self, at: u32) -> u32 {
         match at {
             FROM => self.mail.take().unwrap_or(0),
-            FROM_STATUS if self.mail.is_none() => EMPTY,
+            FROM_STATUS if self.mail.is_none() || self.time.now() < self.due => EMPTY,
             FROM_STATUS => 1,
             TO_STATUS => EMPTY,
             _ => 0,
@@ -157,6 +168,7 @@ impl<T: Time> Mail for MadeUp<T> {
                 }
                 Then::Silent => return,
                 Then::Stuck => self.time.stand_still(),
+                Then::Late => self.due = self.time.now() + LATE,
             },
             _ => self.good += 1,
         }
@@ -212,6 +224,7 @@ mod tests {
         now: u64,
         asks: u32,
         wrote: Vec<String>,
+        slowest: Vec<u64>,
     }
 
     impl World for Warden {
@@ -241,13 +254,16 @@ mod tests {
         fn take_back(&mut self) {
             self.wrote.push("back".into());
         }
+        fn slowest(&mut self, ms: u64) {
+            self.slowest.push(ms);
+        }
         fn say(&mut self, _: core::fmt::Arguments) {}
     }
 
     #[test]
     fn a_scenario_is_one_word_or_none() {
         assert_eq!(Scenario::read(b"good\0"), Some(Scenario(None)));
-        for (text, n, then) in [("high-after=0\0", 0, Then::High), ("refused-after=7\0", 7, Then::Refused), ("silent-after=60\0", 60, Then::Silent), ("stuck-after=3600\0", 3600, Then::Stuck), ("slow-after=3\0", 3, Then::Slow)] {
+        for (text, n, then) in [("high-after=0\0", 0, Then::High), ("refused-after=7\0", 7, Then::Refused), ("silent-after=60\0", 60, Then::Silent), ("stuck-after=3600\0", 3600, Then::Stuck), ("slow-after=3\0", 3, Then::Slow), ("late-after=2\0", 2, Then::Late)] {
             assert_eq!(Scenario::read(text.as_bytes()), Some(Scenario(Some((n, then)))));
         }
         for text in ["", "\0", "good", "good\0\0", "Good\0", "good \0", "high\0", "high-after=\0", "high-after=3601\0", "high-after=-1\0", "high-after=+1\0", "high-after=01\0", "low-after=1\0", "high-after=1 good\0", "high-after=99999999999\0"] {
@@ -274,6 +290,20 @@ mod tests {
                 want.push("back");
                 assert_eq!(w.wrote, want, "{then:?} after {n}");
             }
+        }
+    }
+
+    /// It is late and right, so it is vouched for; and each takes that long, not only the first of them.
+    #[test]
+    fn a_firmware_that_takes_its_time() {
+        let mut w = Warden { asks: 50, ..Warden::default() };
+        assert!(own(Task::Record, &mut channel(Scenario(Some((3, Then::Late)))), &mut w));
+        assert_eq!((w.wrote.len(), w.wrote.last().unwrap().as_str(), &w.slowest[..]), (52, "SAME", &[2_500][..]));
+        let mut c = channel(Scenario(Some((1, Then::Late))));
+        for late in [false, true, true] {
+            let mut text = QUERY;
+            assert_eq!((c.ask(&mut text), text), (Ok(()), GOOD));
+            assert_eq!(c.took() / 1_000_000, if late { 2_500 } else { 0 });
         }
     }
 
@@ -304,6 +334,7 @@ mod tests {
             fn take_back(&mut self) {
                 self.1.borrow_mut().push("back");
             }
+            fn slowest(&mut self, _: u64) {}
             fn say(&mut self, _: core::fmt::Arguments) {
                 self.1.borrow_mut().push("said");
             }

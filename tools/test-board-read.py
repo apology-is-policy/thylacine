@@ -22,9 +22,31 @@ import hostc  # noqa: E402
 
 SOURCE = hostc.ROOT / "usr/board-read/src"
 MAKER = hostc.ROOT / "tools/board-read-card.py"
-TESTS = 18
+TESTS = 20
 # Written as a call, for that refuses a name that stands twice.
 FAULTS = dict(
+    nobody_looks_who_outlives_it=("    alone(seen, w);\n", ""),
+    looked_for_behind_the_close=("    if read.is_none() || !kept {\n", "    if false {\n"),
+    looked_for_with_a_warden_there=("    if read.is_none() || !kept {\n", "    if true {\n"),
+    a_read_that_failed_does_not_wait=("    if read.is_none() || !kept {\n", "    if !kept {\n"),
+    a_warden_that_runs_is_an_answer=(".filter(|left| !matches!(left, Left::Watched))", ""),
+    gone_before_the_close_and_it_counts=("    if !kept {\n        void!", "    if false {\n        void!"),
+    found_and_asked_again=("        Some(left) => (left, \" That", "        Some(_) => (left(w), \" That"),
+    behind_the_close_and_said_to_be_before=("        None => (left(w), \"\"),", "        None => (left(w), \" That was seen before the session was closed.\"),"),
+    they_outlive_it_and_nobody_says_so=("    Left::Somebody\n}\n", "    Left::Nobody\n}\n"),
+    the_owner_may_stay=("Some(Others { server: false, owner: false }) => return Left::Nobody,", "Some(Others { server: false, .. }) => return Left::Nobody,"),
+    the_server_may_stay=("Some(Others { server: false, owner: false }) => return Left::Nobody,", "Some(Others { owner: false, .. }) => return Left::Nobody,"),
+    a_look_that_never_saw_one=("(Left::Nobody, Some(Others { server: true, owner: true }))", "(Left::Nobody, Some(Others { server: false, .. } | Others { owner: true, .. }))"),
+    an_owner_that_was_never_seen=("(Left::Nobody, Some(Others { server: true, owner: true }))", "(Left::Nobody, Some(Others { server: true, .. }))"),
+    no_card_and_all_is_well=("(Left::Nobody, None) =>", "(Left::Nobody, None) if false =>", "(Left::Nobody, Some(Others { server: true, owner: true })) =>", "(Left::Nobody, None | Some(Others { server: true, owner: true })) =>"),
+    nobody_looked_while_it_served=("        seen.served = Some(w.others().unwrap_or(Others { server: false, owner: false }));\n", ""),
+    a_look_that_failed_while_it_served=("Some(w.others().unwrap_or(Others { server: false, owner: false }))", "w.others()"),
+    asked_while_the_warden_runs=("    while matches!(w.look(), Seen::Runs) {\n", "    while false {\n"),
+    nobody_knows_and_all_is_well=("            None => return Left::Unknown,", "            None => return Left::Nobody,"),
+    waited_for_too_long=("pub const OUTLIVING: u32 = 50;", "pub const OUTLIVING: u32 = 70;"),
+    waited_for_too_short=("pub const OUTLIVING: u32 = 50;", "pub const OUTLIVING: u32 = 45;"),
+    a_warden_that_runs_is_taken_for_gone=("            return Left::Watched;\n", "            break;\n"),
+    the_others_get_what_is_left=("    for _ in 0..OUTLIVING {\n", "    for _ in pauses..OUTLIVING {\n"),
     any_end_counts=("Seen::Ended(0) => {", "Seen::Ended(_) => {"),
     does_not_wait_for_the_end=("until.next(w, ENDING));\n", "until.next(w, ENDING));\n    if true { return Some(bytes); }\n"),
     does_not_close=("    w.close();\n", ""),

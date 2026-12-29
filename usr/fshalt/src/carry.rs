@@ -493,6 +493,8 @@ fn save<M: Machine>(
         m.pause();
     }
     say!(m, "the file server has stopped");
+    // On a card its server says then how the slot did. Nobody else waits for that line, and the power would cut it off.
+    m.pause();
     Ok(Kept::Everything)
 }
 
