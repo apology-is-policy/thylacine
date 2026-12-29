@@ -415,8 +415,8 @@ impl Driver for Lictor {
             let result = unsafe { t_poll(poll.as_mut_ptr(), poll.len(), sleep_ms) };
             if result < 0 { lictor::backend::diagnostic(&alloc::format!("lictor: poll failed {}\n", result)); return Err(Error::Hardware); }
             if let Some(fd) = reader.filter(|_| poll[card_at].revents != 0) {
-                // Both writers are reserved for life. Once both are gone
-                // the pipe cannot become live again, even across a restart.
+                // Only cardfs keeps a writer after startup. Once all copies
+                // are gone the pipe stays closed across Lictor restarts.
                 let event = lictor::notice::sample(poll[card_at].revents, T_POLLHUP, || {
                     // SAFETY: one writable byte, only on clean hang-up.
                     unsafe { t_read(fd, [0u8].as_mut_ptr(), 1) }

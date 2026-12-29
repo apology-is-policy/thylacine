@@ -14,8 +14,9 @@ pub(super) enum Profile {
     Comparison,
 }
 
-// Warden owns both inherited slots. Never close 4 twice: after loss it
-// can be reused by an unrelated restart. No Clone, spare dup or exec.
+// Warden owns both inherited slots until publication or rollback.
+// Only the reader survives into supervision. A restart can reuse fd 4,
+// so even Drop must forget the withdrawn writer. No Clone or spare dup.
 pub(super) struct Notice {
     writing: bool,
 }

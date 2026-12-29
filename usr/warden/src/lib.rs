@@ -682,10 +682,14 @@ fn finish_bind(mut residents: Residents, card: Option<card::Plan>) -> i64 {
         }
     }
     line.push('\n');
-    if libthyla_rs::io::stdout().write_all(line.as_bytes()).is_err() {
+    let published = libthyla_rs::io::stdout().write_all(line.as_bytes());
+    // No second cardfs will ever be started. Leave it the sole notice
+    // writer before any console wait, even if keep() never runs. The
+    // Child still holds the independent writer that stops the server.
+    if let Some(pair) = &mut residents.notice { pair.withdraw(); }
+    if published.is_err() {
         let failed_card = card_child.is_some();
         if let Some(child) = card_child.take() {
-            if let Some(pair) = &mut residents.notice { pair.withdraw(); }
             stop_required(child);
             if let Some(keeper) = new_keeper {
                 stop_required(keeper);
@@ -1168,14 +1172,14 @@ fn keep(residents: Residents, mut card_child: Option<Child>) -> i64 {
     // A card boot cannot outlive this server. Remember that verdict even
     // after retiring its PID, without abandoning the display or power key.
     let card_required = card_child.is_some();
-    let Residents { mut kept, services, mut notice } = residents;
+    let Residents { mut kept, services, notice } = residents;
     while !kept.is_empty() || card_child.is_some() {
         let now = now_ms();
         let idle = kept.iter().filter_map(|k| k.watch.idle_ms(now)).min();
         if let Some(ms) = idle {
             listen(&mut kept, ms.min(READY_POLL_MS as u64) as u32);
         }
-        if !reap(&mut kept, &services, &mut card_child, &mut notice, idle.is_none()) {
+        if !reap(&mut kept, &services, &mut card_child, idle.is_none()) {
             break;
         }
         kept.retain_mut(|k| match k.watch.due(now_ms()) {
@@ -1221,7 +1225,7 @@ fn listen(kept: &mut [Kept], ms: u32) {
 /// a blocking wait found no child. A card exit consumes just its own
 /// PID. Drain the rest of the ready children in the same round.
 fn reap(kept: &mut Vec<Kept>, services: &[(i32, String)], card_child: &mut Option<Child>,
-        notice: &mut Option<notice::Notice>, mut wait: bool) -> bool {
+        mut wait: bool) -> bool {
     loop {
         let mut word: i32 = 0;
         let hang = if wait { 0 } else { libthyla_rs::T_WAIT_WNOHANG };
@@ -1233,11 +1237,10 @@ fn reap(kept: &mut Vec<Kept>, services: &[(i32, String)], card_child: &mut Optio
             if got == 0 && !wait {
                 return true;
             }
-            // Lost track. Close the writer before any console wait. The
+            // Lost track. Close the stop pipe before any console wait. The
             // PID is uncertain, so neither signal it nor claim a reap.
             if let Some(child) = card_child.take() {
                 let pid = child.pid();
-                if let Some(pair) = notice { pair.withdraw(); }
                 drop(child);
                 say!("warden: cannot track cardfs pid={}. Both disks unavailable until restart", pid);
             }
@@ -1258,9 +1261,7 @@ fn reap(kept: &mut Vec<Kept>, services: &[(i32, String)], card_child: &mut Optio
             None
         };
         if card_child.as_ref().map(Child::pid) == Some(got as i32) {
-            // Even a clean exit is permanent. Neither a blocked console
-            // nor another wait may keep the notice writer alive.
-            if let Some(pair) = notice { pair.withdraw(); }
+            // Even a clean exit is permanent. Retire the stop pipe and PID.
             *card_child = None;
             if code == Some(0) {
                 say!("warden: cardfs pid={} ended normally (code 0). Both disks closed until restart", got);

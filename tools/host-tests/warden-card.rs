@@ -350,6 +350,9 @@ macro_rules! say {
         // A console write can block. Inspect ownership at the call,
         // before the next drain or the end of the enclosing scope.
         crate::event(|l| {
+            if l.mode.starts_with("notice-") && !l.line.is_empty() {
+                assert_eq!(l.closed, [4], "notice retained across console wait: {s}");
+            }
             if s.contains("up (READY) -> serving /srv/card") {
                 assert!(!l.line.is_empty() && crate::card_writer_live());
             } else if s.contains("cardfs pid=")
@@ -762,6 +765,10 @@ mod libthyla_rs {
                 if crate::mode().starts_with("board-") {
                     crate::owner::publish()?;
                 }
+                if crate::mode().starts_with("notice-") {
+                    assert!(crate::event(|l| l.closed.is_empty()));
+                    assert!(crate::card_writer_live());
+                }
                 if matches!(crate::mode(), "pipe" | "notice-pipe") {
                     return Err(());
                 }
@@ -776,6 +783,9 @@ mod libthyla_rs {
             return 0;
         }
         assert_eq!(fd, 1);
+        if crate::mode().starts_with("notice-") {
+            crate::event(|l| assert_eq!(l.closed, [4]));
+        }
         if crate::mode().starts_with("board-") {
             return crate::owner::close_report();
         }
@@ -801,6 +811,9 @@ mod libthyla_rs {
             l.reaps += 1;
             if l.reaps == 1 {
                 assert!(crate::card_writer_live());
+                if l.mode.starts_with("notice-") {
+                    assert_eq!(l.closed, [4]);
+                }
             }
             if l.mode == "lost-draining" {
                 assert_eq!(blocking, l.reaps == 1 || l.reaps == 3);
