@@ -161,7 +161,7 @@ def writer(case, says):
 def begin(c, rec, says, second):
     rec["dir"], rec["second"] = f"{HOME}/own-{rec['case']}-{rec['id']}", second
     second = second or f"{rec['dir']}/second"; rec["second"] = second
-    if second.startswith(CUT): rec["before"] = len(numbers(c.ask(f"cat {second}"), 2))
+    if second.startswith(CUT): rec["before"], rec["bytes"] = len(numbers(c.ask(f"cat {second}"), 2)), size(c, second)
     c.ask(f"mkdir {rec['dir']}; echo '{writer(rec['case'], says)}' > {rec['dir']}/writer")
     return f"ut {rec['dir']}/writer {rec['dir']} {second}"
 
@@ -182,7 +182,15 @@ def numbers(text, fields):
 
 
 def nth(k, i):
+    """The how manyeth of the writer's numbers K I is."""
+    if k < 1 or not 1 <= i <= 8: raise Fault(f"{k} {i} is no number of the writer's")
     return (k - 1) * 8 + i
+
+
+def size(c, path):
+    got = re.search(rb"\n *(\d+) *\n", plain(c.ask(f"cat {path} | wc -c")))
+    if not got: raise Fault(f"no size of {path}")
+    return int(got[1])
 
 
 def look(c, old):
@@ -190,13 +198,15 @@ def look(c, old):
     need, last, needbig = old["need"], old["last"], old["needbig"]; name = f"{old['case']}'s"
     for path, fields in ((old["dir"] + "/lines", 3), (old["second"], 2)):
         text = plain(c.ask(f"cat {path}")); rows = numbers(text, fields)
-        if path.startswith(CUT): rows = rows[old.get("before", 0):]
+        whole = size(c, path) - sum(len(" ".join(map(str, r))) + 1 for r in rows)          # what is in it beside the rows, seen or not
+        if path.startswith(CUT): whole += sum(len(" ".join(map(str, r))) + 1 for r in rows[:old["before"]]) - old["bytes"]; rows = rows[old["before"]:]
         got = [nth(r[0], r[1]) for r in rows]
         if got != list(range(1, len(got) + 1)): raise Fault(f"{name} {path}: the numbers are not one behind the other: {got[:3]} ... {got[-5:]}")
         if len(got) < need: raise Fault(f"{name} {path}: {len(got)} lines, and number {need} was said more than {OLD:.0f} s before the end")
         if last and len(got) > last + 1: raise Fault(f"{name} {path}: {len(got)} lines, and the last that was said is {last}")
         torn = [l for l in text.split(b"\n") if re.match(rb"\d", l) and not re.fullmatch(rb"\d+(?: \d+){%d}" % (fields - 1), l) and not l.startswith(b"done-")]
         if torn: raise Fault(f"{name} {path}: a line that is none: {torn[:2]}")
+        if whole: raise Fault(f"{name} {path}: {whole} bytes more than its lines have")
         print(f"{name} {path}: {len(got)} lines, {need} needed, {last} said", flush=True)
     if needbig:
         text = plain(c.ask(f"for (k in $(seq 1 {needbig})) {{ {' && '.join(big('/tmp', '/tmp/want'))} && cmp /tmp/want {old['dir']}/big-^$k && echo whole $k || echo broken $k }}"))

@@ -107,6 +107,7 @@ class Machine:
             if p == self.rec.get("dir", "?") + "/lines": return b"".join(b"%d %d %d\r\n" % x for x in self.lines), 0
             return b"cat: no such file\r\n", 1
         if m := re.match(rb"for \(k in \$\(seq 1 (\d+)\)\) \{ seq", line): return self.f.get("big", lambda b: b)(b"".join(b"whole %d\r\n" % k for k in range(1, int(m[1]) + 1))), 0
+        if m := re.fullmatch(rb"cat (\S+) \| wc -c", line): return b"  %d\r\n" % self.f.get("size", lambda n: n)(len(self.shell(b"cat " + m[1])[0].replace(b"\r\n", b"\n"))), 0
         if b"wc -c" in line: return b"  40000000\r\n", 0
         return b"", 0
 
@@ -143,16 +144,19 @@ class Machine:
                 self.say(b"\x1b[2K" + c + b"\n" + told + b"\x1b[0mdone-" + mark.split()[0] + b" %d\r\n" % status + PROMPT)
 
 
-OLD = {"case": "high", "dir": "/home/michael/own-high-1", "second": t.CUT + "/early", "before": 0, "need": 20, "last": 30, "needbig": 2, "lastbig": 3, "ready": 20.0, "shell": 60.0, "writes": 90.0}
+OLD = {"case": "high", "dir": "/home/michael/own-high-1", "second": t.CUT + "/early", "before": 3, "bytes": 40, "need": 20, "last": 30, "needbig": 2, "lastbig": 3, "ready": 20.0, "shell": 60.0, "writes": 90.0}
 
 
 def nums(n, three=False):
     return b"".join(b"%d %d" % (x // 8 + 1, x % 8 + 1) + (b" 17000000%02d" % (x % 100) if three else b"") + b"\r\n" for x in range(n))
 
 
+HEAD = b"nobody has written to early\r\n1 1\r\n1 2\r\n1 3\r\n"      # what was in the file before that start wrote
+
+
 def kept(lines=31, second=31, **more):
     """What the start before left, whole."""
-    return {OLD["dir"] + "/lines": nums(lines, True), OLD["second"]: b"nobody has written to early\r\n" + nums(second), **more}
+    return {OLD["dir"] + "/lines": nums(lines, True), OLD["second"]: HEAD + nums(second), **more}
 
 
 def swap(x, y): return {"say": lambda b: b.replace(x, y)}
@@ -225,7 +229,14 @@ CASES = [
     ("the system's lines are missing", "last", {"files": kept(second=3)}, "3 lines, and number 20"),
     ("one more is fine", "last", {"files": kept(second=30)}, "ok"),
     ("more than were written", "last", {"files": kept(lines=33)}, "33 lines, and the last"),
-    ("a hole", "last", {"files": {**kept(), OLD["second"]: nums(9) + nums(30)[70:]}}, "not one behind the other"),
+    ("a hole", "last", {"files": {**kept(), OLD["second"]: HEAD + nums(9) + nums(30)[70:]}}, "not one behind the other"),
+    ("a wrong number that counts the same", "last", {"files": {**kept(), OLD["dir"] + "/lines": nums(31, True).replace(b"\n2 1 ", b"\n1 9 ")}}, "1 9 is no number of the writer's"),
+    ("a wrong number, the system's file", "last", {"files": {**kept(), OLD["second"]: HEAD + nums(31).replace(b"2 1\r", b"1 9\r")}}, "1 9 is no number of the writer's"),
+    ("a wrong number that is said", "stuck", swap(b"w 2 1\r\n", b"w 1 9\r\n"), "1 9 is no number of the writer's"),
+    ("a line of something else", "last", {"files": {**kept(), OLD["second"]: HEAD + nums(31).replace(b"2 1\r", b"NUL\0\r\n2 1\r")}}, "early: 5 bytes more than its lines have"),
+    ("what was there before is gone", "last", {"files": {**kept(), OLD["second"]: HEAD[29:] + nums(31)}}, "early: -28 bytes more than its lines have"),
+    ("no size", "last", {"files": kept(), "size": lambda n: -1}, "no size of"),
+    ("one byte more", "last", {"files": kept(), "size": lambda n: n + 1}, "/lines: 1 bytes more than its lines have"),
     ("a torn line", "last", {"files": {**kept(), OLD["dir"] + "/lines": nums(30, True) + b"4 7 17\0\0\r\n"}}, "a line that is none"),
     ("a broken big file", "last", {"files": kept(), "big": lambda b: b.replace(b"whole 2", b"broken 2")}, "whole are [1] of 1 to 2"),
     ("a file that is gone", "last", {"files": {}}, "ended with 1"),
