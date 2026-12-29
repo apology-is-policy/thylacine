@@ -161,7 +161,7 @@ keeper's log exception.
 
 ## Reporting loss to the normal session
 
-**Proposed operator choice for Lictor news (pending).** Add an opt-in
+**Operator vote 50, 29 December 2026.** Add an opt-in
 fourth class, `CARD = 8`, to the existing news mask. This bit itself
 means both disks are unavailable until restart. Report it once per
 interested connection in phase zero, including on first interest after
@@ -175,6 +175,16 @@ can cause it or be inferred from it. The alternative, following M37,
 puts a counter in `Stats` under `GPU` and wakes display readers for a
 storage event. That would change every reply for a fact that occurs
 at most once. Votes 48 and 49 cover the words and placement only.
+
+The client currently seeds all interests on startup and after an
+interrupted or failed read. Only SEAT, INPUT and GPU can be seeded
+that way. A CARD bit can come only from an actual four-byte reply.
+If an interruption might have consumed that reply before the thread
+could record it, close the old connection and open a fresh one. Its
+own reader state recovers any outstanding loss. Preserve bits already
+published to the consumer. Once loss is known a new connection is
+unnecessary. Report a failed connection through the normal failure
+path. Never convert an error to disk loss.
 
 ## Checks before activation
 
