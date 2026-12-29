@@ -2,6 +2,9 @@
 // is vouched for, and lose the word in the middle of it. It says of no slot that it is safe. Never in an image for a board.
 //
 // Everything above the mailbox's registers is /bin/board-owner's own. It gets no hardware, and ends when it is given some.
+//
+// `board-owner fill-log`, which anybody may type, only fills what the kernel keeps of the log while a trusted panel stands open. Until
+// that is full a line of the log waits for nobody, and a Warden or an owner that says something before it acts would not be seen.
 
 #![no_std]
 #![no_main]
@@ -14,7 +17,7 @@ use firmware::{Held, MadeUp, Scenario, Then, Time, PAGE};
 use libdriver::driver::{run, Clock, Driver};
 use libdriver::resource::BoundResources;
 use libdriver::Error;
-use libthyla_rs::{env, memory, time};
+use libthyla_rs::{env, memory, t_putstr, time};
 use vcmail::Channel;
 
 #[global_allocator]
@@ -31,6 +34,7 @@ impl Time for Real<'_> {
         self.0.after_timeout();
     }
     fn stand_still(&mut self) -> ! {
+        say(format_args!("QEMU ONLY: it stands still from now on"));
         loop {
             let _ = time::sleep(time::Duration::from_nanos(u32::MAX as u64));
         }
@@ -81,7 +85,23 @@ impl Driver for Rehearsal {
     }
 }
 
+/// Lines shorter than any that a Warden or an owner says, and more of them than the kernel keeps (kernel/cons.c, `CONS_HELD_SIZE`).
+fn fill_the_log() -> i64 {
+    let mut line = *b"fill 000 ..............\n";
+    for n in 0..400u32 {
+        for (at, tens) in [(5, 100), (6, 10), (7, 1)] {
+            line[at] = b'0' + (n / tens % 10) as u8;
+        }
+        let _ = t_putstr(core::str::from_utf8(&line).unwrap_or_default());
+    }
+    0
+}
+
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
+    let args = env::args();
+    if args.len() == 2 && args.get_str(1) == Some("fill-log") {
+        return fill_the_log();
+    }
     run::<Rehearsal>()
 }

@@ -43,12 +43,15 @@ pub enum Then {
     Stuck,
     /// The slot is switched as with `High`, and the console makes the owner wait for its first sentence.
     Slow,
-    /// Each answer is good and takes `LATE`.
+    /// Each answer is good and takes `LATE`, and `LONGER` more than the one before.
     Late,
 }
 
 /// Near to the longest that the channel waits, and more than half of what the Warden gives an owner.
 const LATE: u64 = 2_500_000_000;
+/// So the owner has a new longest answer each time and says so each time, also while the console makes who writes to it wait.
+const LONGER: u64 = 8_000_000;
+const LONGEST: u64 = 2_900_000_000;
 
 /// `good`, or `high-after=N`, `refused-after=N`, `silent-after=N`, `stuck-after=N`, `slow-after=N`, `late-after=N`: so many good answers and then that, N up to 3600.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,7 +122,7 @@ impl<W: World, F: FnOnce()> World for Held<W, F> {
 pub trait Time {
     fn now(&mut self) -> u64;
     fn pause(&mut self, ns: u64);
-    /// Never comes back.
+    /// Says so, and never comes back.
     fn stand_still(&mut self) -> !;
 }
 
@@ -132,6 +135,8 @@ pub struct MadeUp<T> {
     mail: Option<u32>,
     /// When that mail is there.
     due: u64,
+    /// How long the next late answer takes.
+    late: u64,
 }
 
 impl<T> MadeUp<T> {
@@ -139,7 +144,7 @@ impl<T> MadeUp<T> {
     pub const WORDS: usize = WORDS;
 
     pub fn new(scenario: Scenario, time: T) -> MadeUp<T> {
-        MadeUp { time, scenario, good: 0, page: [0; WORDS], mail: None, due: 0 }
+        MadeUp { time, scenario, good: 0, page: [0; WORDS], mail: None, due: 0, late: LATE }
     }
 }
 
@@ -168,7 +173,10 @@ impl<T: Time> Mail for MadeUp<T> {
                 }
                 Then::Silent => return,
                 Then::Stuck => self.time.stand_still(),
-                Then::Late => self.due = self.time.now() + LATE,
+                Then::Late => {
+                    self.due = self.time.now() + self.late;
+                    self.late = LONGEST.min(self.late + LONGER);
+                }
             },
             _ => self.good += 1,
         }
@@ -293,17 +301,18 @@ mod tests {
         }
     }
 
-    /// It is late and right, so it is vouched for; and each takes that long, not only the first of them.
+    /// It is late and right, so it is vouched for; and each takes longer than the one before, as far as the channel waits.
     #[test]
     fn a_firmware_that_takes_its_time() {
-        let mut w = Warden { asks: 50, ..Warden::default() };
+        let mut w = Warden { asks: 100, ..Warden::default() };
         assert!(own(Task::Record, &mut channel(Scenario(Some((3, Then::Late)))), &mut w));
-        assert_eq!((w.wrote.len(), w.wrote.last().unwrap().as_str(), &w.slowest[..]), (52, "SAME", &[2_500][..]));
+        let grown: Vec<u64> = (0..=50).map(|n| 2_500 + 8 * n).collect();
+        assert_eq!((w.wrote.len(), w.wrote.last().unwrap().as_str(), w.slowest), (102, "SAME", grown));
         let mut c = channel(Scenario(Some((1, Then::Late))));
-        for late in [false, true, true] {
+        for late in [0, 2_500, 2_508, 2_516] {
             let mut text = QUERY;
             assert_eq!((c.ask(&mut text), text), (Ok(()), GOOD));
-            assert_eq!(c.took() / 1_000_000, if late { 2_500 } else { 0 });
+            assert_eq!(c.took() / 1_000_000, late);
         }
     }
 
