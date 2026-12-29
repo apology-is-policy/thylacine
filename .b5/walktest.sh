@@ -641,12 +641,17 @@ STEPS
 # size believed for what the cache keeps: it is charged the real size that it holds in memory, the address and the words along with it.
 cat > one/fills-index.html <<'PAGE'
 <!DOCTYPE html><title>...</title><script>
-const big = 'x'.repeat(1 << 20), records = 36, indexes = 1;
+const big = 'x'.repeat(1 << 20), records = 20, indexes = 4;
 const open = (name, version, upgrade) => new Promise((done, fail) => {
     const request = indexedDB.open(name, version);
-    if (upgrade) request.onupgradeneeded = () => upgrade(request.result, request.transaction);
+    // The failed open reports AbortError. Keep the upgrade transaction for its specific error.
+    let transaction;
+    if (upgrade) request.onupgradeneeded = () => {
+        transaction = request.transaction;
+        upgrade(request.result, transaction);
+    };
     request.onsuccess = () => done(request.result);
-    request.onerror = () => fail(request.error || new Error('open'));
+    request.onerror = () => fail(transaction?.error || request.error || new Error('open'));
     request.onblocked = () => fail(new Error('blocked'));
 });
 (async () => {
@@ -659,14 +664,16 @@ const open = (name, version, upgrade) => new Promise((done, fail) => {
     base.close();
     const indexed = await open('fill', 2, (db, all) => all.objectStore('s').createIndex('small', 'id'));
     await new Promise((done, fail) => {
-        const lookup = indexed.transaction('s').objectStore('s').index('small').get(17);
-        lookup.onsuccess = () => lookup.result?.id === 17 ? done() : fail(new Error('small lookup'));
+        const read = indexed.transaction('s');
+        const lookup = read.objectStore('s').index('small').get(17);
+        read.oncomplete = () => lookup.result?.id === 17 ? done() : fail(new Error('small lookup'));
+        read.onabort = () => fail(read.error || new Error('read aborted'));
         lookup.onerror = () => fail(lookup.error);
     });
     indexed.close();
     let kept = 'kept';
     try { (await open('fill', 3, (db, all) => { const store = all.objectStore('s'); for (let i = 0; i < indexes; i++) store.createIndex('i' + i, 'idx'); })).close(); }
-    catch (error) { kept = 'refused'; }
+    catch (error) { kept = error.name === 'Error' ? error.message : error.name; }
     document.title = `fills-index: small found, large ${kept}`;
 })().catch(error => { document.title = `fills-index: ${error}`; });
 </script>
@@ -693,7 +700,7 @@ const big = 'p'.repeat(1 << 20), most = 150;
 </script>
 PAGE
 run fills-index <<STEPS
-open=file://$one/fills-index.html => fills-index: small found, large refused | /one/fills-index.html | /one/ | 1/1
+open=file://$one/fills-index.html => fills-index: small found, large QuotaExceededError | /one/fills-index.html | /one/ | 1/1
 STEPS
 run fills-cache <<STEPS
 open=file://$one/fills-cache.html => ~fills-cache: QuotaExceededError at (?:[45]\d|6[0-3]) \| /one/fills-cache\.html \| /one/ \| 1/1

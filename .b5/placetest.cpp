@@ -127,7 +127,8 @@ static unsigned wrongSiteAnswers()
     check(store.topPrivatelyControlledDomain("co.uk."_s).isEmpty(), "bare suffix");
     check(store.topPrivatelyControlledDomain(".a.co.uk."_s) == "a.co.uk."_s, "cookie site");
     check(store.topPrivatelyControlledDomain("127.0.0.1"_s) == "127.0.0.1"_s, "IPv4");
-    check(store.topPrivatelyControlledDomain("[::1]"_s) == "[::1]"_s, "IPv6");
+    check(store.topPrivatelyControlledDomain("::1"_s) == "::1"_s, "IPv6 literal");
+    site("[::1]", "[::1]");
     check(store.topPrivatelyControlledDomain("."_s).isEmpty() && store.topPrivatelyControlledDomain("..."_s).isEmpty(), "only dots");
     check(store.topPrivatelyControlledDomain("a.co.uk.."_s).isEmpty(), "repeated final dots");
     check(store.domainWithoutPublicSuffix("x.a.co.uk."_s) == "x.a"_s, "labels before suffix");
