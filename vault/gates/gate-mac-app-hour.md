@@ -24,8 +24,10 @@ What a chord or a new size did is asked of the compositor (`/dev/tapestry/layout
 answers after a chord may be the one from before.
 
 The app's `--home`, `--state-keys` and `--snarf-memory` keep it away from the person's systems, keychain and
-clipboard. The figures are the kernel's (`proc_pid_rusage`: the footprint, the CPU time and how much of it on a fast
-core, the time its threads waited for a core, the instructions; `/ctl/memory` and `/ctl/procs` in the guest). An
+clipboard. The figures are the kernel's (`proc_pid_rusage`: the footprint, the CPU time and how much of it in macOS's
+kernel and on a fast core, the time its threads waited for a core, the instructions; `proc_pidinfo`: the page faults,
+the Mach traps, and what each of the guest's processors has run for;
+`/ctl/memory` and `/ctl/procs` in the guest). An
 answer that takes more than a second is told with these figures from before and after it, the Mac's load, its
 busiest programs, and the processor time of the person's own programs in the guest beside that of a round ago; the
 run goes on and is red at its end. The kernel tells nobody of another's processor time, so what the helper used

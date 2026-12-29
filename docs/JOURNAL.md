@@ -23,6 +23,25 @@ needed the operator.
 
 ---
 
+## 2026-12-29 -- aux: a theme picked while a program prints, and a review of the one flow
+
+**The theme.** A tile and its terminal are two processes. When a theme is picked, the rows that are on their way between them are in the old colours, and nothing on the wire says where the new ones begin. Five such rows stayed in the history on the test bench. halcyond reads it from the cells now: a colour that only the later palette has, or its plain cell. That is a guess, and the dossier names its gaps. A palette was also handed from one thread of the terminal to the other in pieces; it goes under a lock now, as the size did already.
+
+**A fifth review** (UUU: P0 0, P1 0, P2 0, P3 8) read the cures of the fourth and the themes. What was wrong for a person:
+
+- in a table of more than a thousand rows an empty cell gave up its column, so the rest of its row stood under the wrong heading. The cure of the fourth review had only moved the place where it began;
+- a history of short commands took up to five times its charge, because a block was charged for its lines and not for itself;
+- half of a line that had left the screen kept the old theme's colours;
+- in Normal mode the wheel went over whatever was higher than its step: the middle of a tall picture could not be seen.
+
+**What the tests did not see, and why.** The test of the wheel in Normal mode moved the view by hand while the cursor stood still. No caller does that. The new test does what the session does and keeps a record of every pixel that was in view; it found two things that the review had not: the cursor had no band on an empty row of the live screen, and between two tall pictures the last pixels of the first were never shown. The test of the history's charge had sixteen kinds of rows, and each of them wrote one zone, where a shell writes two for each command. One of the shapes that I added has no rows at all, and the test waited for the first dropped row for ever. It looked like a slow test on a busy machine until a sample of the running program showed the loop. It has a second bound now.
+
+**The cure of the wheel was slow.** It asked the layout for one row after another, seventeen times for a history of 33,000 rows, and each time a whole block was laid. In the middle of a table of that length one notch took seventeen paints. No test counted it; I had timed the paint and not what comes before it. A notch lays each block in view once now, and a test counts them.
+
+**The hour test** keeps the processor time of each of the guest's processors, inside and outside of macOS's kernel, the page faults and the Mach traps of each round. One answer of 4.3 s in an earlier run could not be explained from what was kept.
+
+**Tried:** the host tests of the terminal, the tiles, the compositor and the shell on GitHub's Linux (halcyond 725), and the build for the device. 143 faults planted in halcyond, one at a time: 141 were red in the test that names them. One was held by no test, for the last row was excused in both directions where only one has nothing beyond it, and one was red in two other tests, for no row of the layout's flows took two lines. Both are red in their own tests now. 256 random sessions of a program that speaks while the view is scrolled, no difference between the screen and the history. In a guest with the new programs: the wheel, the clicks on objects, a tile whose surface is lost, and a session from the login to its end. **Not tried:** the hour test with an unlocked screen, for which the new figures were made. The time that a notch takes was measured on GitHub's machines and not in a guest. The order in which a close and a lost surface are worked off, and the lock around the palette, are held by no unit test.
+
 ## 2026-12-28 -- corona: the processor that stopped was held by macOS, and aux had known it for five days
 
 My entry of the day ("a processor that stops for seconds", further down) left S29-774 open: on the Mac one access of the guest's kernel to its own
