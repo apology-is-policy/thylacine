@@ -219,6 +219,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "card-notice"
+version = "0.1.0"
+dependencies = [
+ "libthyla-rs",
+]
+
+[[package]]
 name = "cardfs"
 version = "0.1.0"
 dependencies = [

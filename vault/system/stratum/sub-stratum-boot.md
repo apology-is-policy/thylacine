@@ -381,6 +381,12 @@ not LOOSE, and its server keeps the kernel from caching it. `tools/test-joey-dis
 made-up spawn: what is said, and what each stratumd is born with. In a guest it ran first on 2026-12-28, on QEMU's Raspberry Pi: both stratumds
 came up from the card, and the ladder ran with its root there.
 
+**Who hears that the card is gone** (`docs/BOARD-CARD-LOSS.md`, votes 48 and 49). Where the image has a system's disk and the two words are `card/2` and
+`card/3` (`disks_on_card`), `warden_start` makes one pipe more, gives the Warden its reader as descriptor 3 and its writer as 4 with the word
+`card-notice=3,4`, and closes joey's writer behind the spawn: held here, the end would never come. Behind the boot, with the console open, `card_notice_start` starts
+`/bin/card-notice` with that reader, and with a copy of the console that can only be written (`t_dup`), for what is typed is not for it. When it does not start, a line says so and the machine goes on. A loss before
+that is joey's own failed boot. `tools/test-joey-disks.py` runs both functions too, in both shapes of the build. The Warden's half is not there yet, so no guest has run this.
+
 **A machine without a network device** has no netd, no `/net`, and goes on. Of the ladder's rungs the ones that need `/net` stand inside its mount;
 `/go-net` stands behind it and is fatal, so such a machine did not start. It is left out now where warden's ready line names no netd
 (`netd_kept`), under a state of its own, `net=NO-NETD`: there is no such device, or its driver never came up, and joey cannot tell which. Where netd

@@ -48,6 +48,23 @@ the entire process lifetime. Cardfs never operates on it. No writable
 publication if required setup fails. No physical query, comparison
 or other disk profile arms the notice.
 
+**The words and the numbers** (agreed 29 December, #bare-metal 1524 to 1530).
+A Warden that serves a card is told one of two words in argv, and refuses
+to start any driver without one:
+
+| Word | Who says it | What it means |
+|---|---|---|
+| `card-notice=3,4` | joey, when the image has a system disk and the command line says `card/2` and `card/3` | descriptor 3 is the reader, 4 the writer |
+| `card-notice=none` | `usr/board-read` alone, the first program of the private comparison archives | nobody is there to be told |
+
+A word without a card plan is refused as well, and so is one that is
+malformed or stands twice. `usr/board-first` has no card and says nothing.
+cardfs gets the writer as its descriptor 3 with the word `notice=3` behind
+its grant. It checks before the first register that somebody reads there,
+and never uses it again. The word and `read-only` exclude each other.
+`/bin/card-notice` has the reader as stdin and the console, for writing
+alone, as stdout. joey starts it when the boot is complete.
+
 **Server first.** On loss of the owner's word, stop cardfs immediately.
 Never block that action on a console, graphics, the owner's final report
 or the notice. On a confirmed cardfs exit, release Warden's notice

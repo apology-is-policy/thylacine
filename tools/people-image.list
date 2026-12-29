@@ -30,6 +30,7 @@ in bin/diorama
 in bin/imperium
 in bin/power-key
 in bin/cardfs
+in bin/card-notice
 in bin/board-owner
 in bin/fshalt
 in bin/ut

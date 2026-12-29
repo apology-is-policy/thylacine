@@ -7861,6 +7861,108 @@ static unsigned long text_put(char *out, unsigned long n, const char *text, unsi
     return n;
 }
 
+// Whether both disks are asked for on a card, which is asked before anybody drives one. What the words are worth is for
+// disks_find to say, in a sentence: here a word that is not right is no card.
+static int disks_on_card(void) {
+    static const char sys_word[] = "thylacine.system-disk=", pool_word[] = "thylacine.pool-disk=";
+    return sysdisk_wanted() && disk_at(sys_word, sizeof(sys_word) - 1) == DISK_CARD + CARD_SYSTEM
+                            && disk_at(pool_word, sizeof(pool_word) - 1) == DISK_CARD + CARD_POOL;
+}
+
+// === When both disks go away (docs/BOARD-CARD-LOSS.md) ===
+//
+// The news is the end of a pipe that nobody writes to. The Warden and the card's server hold its writers, so with the last of
+// them no command can go to the card any more. Joey makes the pipe, hands both ends to the Warden, and lets its own writer
+// go at once: held here, the end would never come. Its reader is /bin/card-notice's when the boot is over; a loss before that ends the
+// boot, and joey says so itself.
+static long g_card_notice = -1;
+
+// `console` can be read as well, and what is typed is not for this program.
+static void card_notice_start(long console) {
+    static const char name[] = "card-notice";
+    if (g_card_notice < 0) return;
+    long out = t_dup(console, T_RIGHT_WRITE), pid = -1;
+    long null = t_open(T_WALK_OPEN_FROM_ROOT, "/dev/null", 9, T_OWRITE);
+    if (out >= 0 && null >= 0) {
+        unsigned int fds[3] = { (unsigned int)g_card_notice, (unsigned int)out, (unsigned int)null };
+        struct t_sys_spawn_args a = { .name_va = (unsigned long)name, .argv_data_va = (unsigned long)name,
+                                  .name_len = sizeof(name) - 1, .argv_data_len = sizeof(name), .argc = 1,
+                                  .fd_list_va = (unsigned long)fds, .fd_count = 3 };
+        pid = t_spawn_full_argv(&a);
+    }
+    if (out >= 0) (void)t_close(out);
+    if (null >= 0) (void)t_close(null);
+    (void)t_close(g_card_notice);
+    g_card_notice = -1;
+    if (pid > 0) joey_daemon_record(pid, name);
+    // The disks are there, and a machine that works is worth more than this sentence.
+    else t_putstr("joey: card-notice did not start: the console will not say it when the card's disks go\n");
+}
+
+// The Warden: its pid, or none, and -2 when there is no pipe for it, which was said then. `wd_rd` is where its READY comes from.
+static long warden_start(long *wd_rd) {
+    static const char wd_name[] = "warden";
+    // Where both disks are on a card, one word more: where the two ends of the news of its end are.
+#if THYLA_BOOT_PROBES
+    static const char   wd_argv[] = "warden\0--with-fixtures\0card-notice=3,4";
+    const unsigned int  wd_argc   = 2;
+#else
+    static const char   wd_argv[] = "warden\0card-notice=3,4";
+    const unsigned int  wd_argc   = 1;
+#endif
+    const unsigned int  on_card   = disks_on_card() ? 1 : 0;
+    const unsigned long wd_len    = on_card ? sizeof(wd_argv) : sizeof(wd_argv) - sizeof("card-notice=3,4");
+    // net-2b-2: grant the warden MAY_POST_SERVICE so it can confer the bit
+    // on a persistent driver that serves a namespace (netd posts /srv/net).
+    // joey is console-attached here (pre-relinquish) AND holds the bit, so
+    // the kernel grant gate passes; the warden then re-confers it one hop to
+    // netd (the #827b delegation).
+    // H-4b-1: CAP_CSPRNG_READ rides the same one-hop shape -- the warden
+    // never draws entropy itself; it confers the bit on the one driver
+    // whose manifest declares `caps = ["csprng"]` (tapestryd, which mints
+    // the one-shot placement claims). I-2: a child holds at most its
+    // parent's caps, so the warden must hold the bit to pass it down.
+    // CAP_POWER and CAP_TCB_DIAL likewise, for power-key alone
+    // (docs/POWER-DESIGN.md section 2).
+    // COMPOSITOR-SUPERVISION.md section 3: a warden that started the
+    // compositor or a driver it restarts stays to keep it, so joey waits for
+    // its readiness line -- the handshake the warden uses with its own
+    // drivers -- and records it among the daemons it never waits for. Its
+    // fd 1 is that pipe; 0 and 2 are /dev/null. A warden with nothing to
+    // keep exits after binding with no line, and joey reaps it.
+    long wd_wr = -1, card_wr = -1;
+    long wd_null = t_open(T_WALK_OPEN_FROM_ROOT, "/dev/null", 9, T_ORDWR);
+    if (wd_null < 0 || t_pipe(wd_rd, &wd_wr) < 0) {
+        t_putstr("joey: warden readiness pipe FAILED\n");
+        return -2;
+    }
+    if (on_card && t_pipe(&g_card_notice, &card_wr) < 0) {
+        t_putstr("joey: the pipe that tells of the card's end FAILED\n");
+        return -2;
+    }
+    unsigned int wd_fds[5] = { (unsigned int)wd_null, (unsigned int)wd_wr, (unsigned int)wd_null,
+                               (unsigned int)g_card_notice, (unsigned int)card_wr };
+    struct joey_service_record wrec = { .a = {
+        .name_va       = (unsigned long)wd_name,
+        .argv_data_va  = (unsigned long)wd_argv,
+        .name_len      = sizeof(wd_name) - 1,
+        .argv_data_len = wd_len,
+        .argc          = wd_argc + on_card,
+        .fd_list_va    = (unsigned long)wd_fds,
+        .fd_count      = on_card ? 5 : 3,
+        .cap_mask      = T_CAP_HW_CREATE | T_CAP_CSPRNG_READ | T_CAP_POWER | T_CAP_TCB_DIAL,
+        .perm_flags    = T_SPAWN_PERM_MAY_POST_SERVICE | T_SPAWN_PERM_SEAT_MANAGER,
+        .ext_flags     = T_SPAWN_EXT_ACCOUNT,
+    }, .acct = { .account_h = (unsigned int)g_services_account,
+                 .incarnation = g_services_incarnation } };
+    long wd_pid = g_services_account < 0 ? -1 : t_spawn_full_argv(&wrec.a);
+    // joey must hold no writer, or the end of file never comes.
+    (void)t_close(wd_wr);
+    if (card_wr >= 0) (void)t_close(card_wr);
+    (void)t_close(wd_null);
+    return wd_pid;
+}
+
 // The arguments of the stratumd for the disk that is `at`: its device, and then `tail`, which starts with the NUL behind
 // that. Returns their length.
 #define SD_ARGV_HEAD 48u
@@ -9953,57 +10055,8 @@ static int joey_main(void) {
     int compositor_kept = 0;   // warden is resident and keeps one
     int netd_kept = 0;         // or netd
     {
-        static const char wd_name[] = "warden";
-#if THYLA_BOOT_PROBES
-        static const char   wd_argv[] = "warden\0--with-fixtures";
-        const unsigned int  wd_argc   = 2;
-#else
-        static const char   wd_argv[] = "warden";
-        const unsigned int  wd_argc   = 1;
-#endif
-        // net-2b-2: grant the warden MAY_POST_SERVICE so it can confer the bit
-        // on a persistent driver that serves a namespace (netd posts /srv/net).
-        // joey is console-attached here (pre-relinquish) AND holds the bit, so
-        // the kernel grant gate passes; the warden then re-confers it one hop to
-        // netd (the #827b delegation).
-        // H-4b-1: CAP_CSPRNG_READ rides the same one-hop shape -- the warden
-        // never draws entropy itself; it confers the bit on the one driver
-        // whose manifest declares `caps = ["csprng"]` (tapestryd, which mints
-        // the one-shot placement claims). I-2: a child holds at most its
-        // parent's caps, so the warden must hold the bit to pass it down.
-        // CAP_POWER and CAP_TCB_DIAL likewise, for power-key alone
-        // (docs/POWER-DESIGN.md section 2).
-        // COMPOSITOR-SUPERVISION.md section 3: a warden that started the
-        // compositor or a driver it restarts stays to keep it, so joey waits for
-        // its readiness line -- the handshake the warden uses with its own
-        // drivers -- and records it among the daemons it never waits for. Its
-        // fd 1 is that pipe; 0 and 2 are /dev/null. A warden with nothing to
-        // keep exits after binding with no line, and joey reaps it.
-        long wd_rd = -1, wd_wr = -1;
-        long wd_null = t_open(T_WALK_OPEN_FROM_ROOT, "/dev/null", 9, T_ORDWR);
-        if (wd_null < 0 || t_pipe(&wd_rd, &wd_wr) < 0) {
-            t_putstr("joey: warden readiness pipe FAILED\n");
-            return 1;
-        }
-        unsigned int wd_fds[3] = { (unsigned int)wd_null, (unsigned int)wd_wr,
-                                   (unsigned int)wd_null };
-        struct joey_service_record wrec = { .a = {
-            .name_va       = (unsigned long)wd_name,
-            .argv_data_va  = (unsigned long)wd_argv,
-            .name_len      = sizeof(wd_name) - 1,
-            .argv_data_len = sizeof(wd_argv),
-            .argc          = wd_argc,
-            .fd_list_va    = (unsigned long)wd_fds,
-            .fd_count      = 3,
-            .cap_mask      = T_CAP_HW_CREATE | T_CAP_CSPRNG_READ | T_CAP_POWER | T_CAP_TCB_DIAL,
-            .perm_flags    = T_SPAWN_PERM_MAY_POST_SERVICE | T_SPAWN_PERM_SEAT_MANAGER,
-            .ext_flags     = T_SPAWN_EXT_ACCOUNT,
-        }, .acct = { .account_h = (unsigned int)g_services_account,
-                     .incarnation = g_services_incarnation } };
-        long wd_pid = g_services_account < 0 ? -1 : t_spawn_full_argv(&wrec.a);
-        // joey must hold no writer, or the end of file never comes.
-        (void)t_close(wd_wr);
-        (void)t_close(wd_null);
+        long wd_rd = -1, wd_pid = warden_start(&wd_rd);
+        if (wd_pid == -2) return 1;   // it was said
         if (wd_pid <= 0) {
             (void)t_close(wd_rd);
             t_putstr("joey: t_spawn(\"warden\") FAILED\n");
@@ -15542,6 +15595,7 @@ static int joey_main(void) {
             t_putstr("joey: t_console_open FAILED -- persisting without a login console\n");
         for (;;) { int st = 0; (void)t_wait_pid(&st); }
     }
+    card_notice_start(console_fd);
     wait_for_the_renderer();
     session_getty_loop(console_fd, consctl_fd);
     return 1;   // unreachable -- session_getty_loop never returns
