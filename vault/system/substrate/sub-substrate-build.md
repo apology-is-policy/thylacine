@@ -50,7 +50,7 @@ locks: []
 abis: []
 design: ["docs/TOOLING.md"]
 created: 2026-08-01
-updated: 2026-12-27
+updated: 2026-12-29
 ---
 ## The fid cap check (2026-12-15)
 
@@ -389,7 +389,10 @@ no `stratumd` target: building it fails with a CMake error that names no fix.
 So it is refused first, with the `git -C <checkout> pull --ff-only` that brings
 it up to date (local changes put away first) or an up-to-date `STRATUM_SRC` as
 the way out; so is a source that is not Stratum's tree, cannot be read, is not a
-directory, or is not there, each said as such. `kernel`, `all` and `stratumd`
+directory, or is not there, each said as such. A Stratum that is too old for this tree's `joey` is refused too: `stratumd` ends at an option that it
+does not know, so such an image would build and never come up. The options that are looked for are those that stand in `joey.c` between the first name of a
+`stratumd` and the last sentence of the boot's, so a new one is asked for as soon as it is written there; the refusal names those that are missing, and a `joey.c`
+that shows none is refused as well. `kernel`, `all` and `stratumd`
 refuse before any step runs, so no kernel, userspace or sysroot work (a sysroot
 rebuild empties `build/pouch`) is spent on a build that cannot finish;
 `build_stratumd` and `build_stratum_host_tools` refuse again on their own paths,
@@ -818,8 +821,8 @@ pane's limit). `configs/ci.config` selects a serial shell for existing
 interactive scenarios; the default profile starts the Halcyon session.
 Use an explicit `HALCYON_SESSION=y` override for graphical session gates.
 
-Every bake's pool also carries the symlink prover's fixture at
-`/lib/pouch-links` (B-3f', 2026-10-20): the files `target` and `sub/leaf` and
+The pool of a developer's image, and not of one for people (`tools/people-image.list`), also carries `/var/lib/power-cut`, three files that
+`ls-power-cut` writes to, and the symlink prover's fixture at `/lib/pouch-links` (B-3f', 2026-10-20): the files `target` and `sub/leaf` and
 real links of each shape the prover reads -- `live -> target`,
 `dead -> nosuch`, `dir -> sub`, `abs -> /lib/pouch-links/target`,
 `loop -> loop` and `chain -> live` -- the dangling `long`, whose target is

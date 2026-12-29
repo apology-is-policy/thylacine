@@ -6911,6 +6911,10 @@ void el0_birth_park(struct exception_context *ctx) {
     el0_stop_park(ctx, t, p, birth_park_wake_cond);
 }
 
+bool thread_stop_requested(const struct Thread *t) {
+    return t->proc && !t->stop_held && proc_stop_requested(t->proc);
+}
+
 // 8c-2 stop-of-a-sleeper (DEBUG-FS-DESIGN 5c.2): the nested stop park a
 // blocking sleep()/tsleep() detours into when a stop is pending on the
 // caller's Proc -- a debugger stop OR (PTY-1f) a job-control stop; the detour

@@ -1167,6 +1167,7 @@ struct test_case g_tests[] = {
     { "dtb.pci_mem_window",            test_dtb_pci_mem_window,            false, NULL },
     { "dtb.pci_mem_window64",          test_dtb_pci_mem_window64,          false, NULL },
     { "dtb.bootargs_whole_words",      test_dtb_bootargs_whole_words,      false, NULL },
+    { "dtb.bootargs_number",           test_dtb_bootargs_number,           false, NULL },
     { "harness.skip_line_composes_clean", test_harness_skip_line_composes_clean, false, NULL },
     { "harness.scratch_is_runner_owned", test_harness_scratch_is_runner_owned, false, NULL },
     { "harness.scratch_freed_after_its_test", test_harness_scratch_freed_after_its_test, false, NULL },
@@ -1356,6 +1357,8 @@ struct test_case g_tests[] = {
                                        test_rendez_death_only_sleeps_past_latch, false, NULL },
     { "rendez.stopped_sleeper_holds_latch",
                                        test_rendez_stopped_sleeper_holds_latch, false, NULL },
+    { "rendez.a_held_stop_parks_no_sleep",
+                                       test_rendez_a_held_stop_parks_no_sleep, false, NULL },
     { "rendez.latch_wake_skips_stop_park",
                                        test_rendez_latch_wake_skips_stop_park, false, NULL },
     { "rendez.stop_wake_skips_stop_park",
@@ -4437,6 +4440,13 @@ struct test_case g_tests[] = {
     { "dev9p.wga_failure_at_an_unknown_name", test_dev9p_wga_failure_at_an_unknown_name, false, NULL },
     { "dev9p.wb_last_close_with_holder", test_dev9p_wb_last_close_with_holder, false, NULL },
     { "dev9p.wb_dying_waiter_leaves_flush_wait", test_dev9p_wb_dying_waiter_leaves_flush_wait, false, NULL },
+    { "dev9p.wb_flush_wait_sleeps",    test_dev9p_wb_flush_wait_sleeps,    false, NULL },
+    { "dev9p.wb_flush_wait_ends_for_a_caught_note",
+                                       test_dev9p_wb_flush_wait_ends_for_a_caught_note, false, NULL },
+    { "dev9p.wb_flush_wait_owes_the_run_it_met",
+                                       test_dev9p_wb_flush_wait_owes_the_run_it_met, false, NULL },
+    { "dev9p.wb_no_memory_keeps_the_order",
+                                       test_dev9p_wb_no_memory_keeps_the_order, false, NULL },
     { "dev9p.cached_open_loose_lock",  test_dev9p_cached_open_loose_lock,  false, NULL },
     { "dev9p.image_keeps_charge_while_open",
                                        test_dev9p_image_keeps_charge_while_open, false, NULL },
@@ -4492,6 +4502,8 @@ struct test_case g_tests[] = {
                                        test_dev9p_m23_peer_read_fstat_fsync_land_the_run, false, NULL },
     { "dev9p.m23_stat_by_name_lands_and_asks_again",
                                        test_dev9p_m23_stat_by_name_lands_and_asks_again, false, NULL },
+    { "dev9p.m23_stat_by_name_while_the_run_lands",
+                                       test_dev9p_m23_stat_by_name_while_the_run_lands, false, NULL },
     { "dev9p.m23_peer_write_lands_the_run_first",
                                        test_dev9p_m23_peer_write_lands_the_run_first, false, NULL },
     { "dev9p.m23_peer_write_stops_an_idle_holder",
@@ -4618,6 +4630,10 @@ struct test_case g_tests[] = {
                                        test_dev9p_m24_strict_client_runs_no_leg, false, NULL },
     { "dev9p.wb_nonappend_writethrough", test_dev9p_wb_nonappend_writethrough, false, NULL },
     { "dev9p.wb_fstat_staged_size",    test_dev9p_wb_fstat_staged_size,        false, NULL },
+    { "dev9p.wb_fstat_while_the_run_lands",
+                                       test_dev9p_wb_fstat_while_the_run_lands, false, NULL },
+    { "dev9p.wb_budget_keeps_the_order",
+                                       test_dev9p_wb_budget_keeps_the_order, false, NULL },
     { "dev9p.wb_cap_flush",            test_dev9p_wb_cap_flush,                false, NULL },
     { "dev9p.wb_budget_fallback",      test_dev9p_wb_budget_fallback,          false, NULL },
     { "dev9p.wb_populate_readback",    test_dev9p_wb_populate_readback,        false, NULL },
@@ -4671,6 +4687,29 @@ struct test_case g_tests[] = {
                                        test_p9_closer_dying_last_close_with_holder, false, NULL },
     { "p9_closer.dying_last_close_with_cache_keep",
                                        test_p9_closer_dying_last_close_with_cache_keep, false, NULL },
+    { "p9_closer.an_old_run_lands",    test_p9_closer_an_old_run_lands,    false, NULL },
+    { "p9_closer.an_old_run_is_queued_once",
+                                       test_p9_closer_an_old_run_is_queued_once, false, NULL },
+    { "p9_closer.old_runs_land_in_their_turn",
+                                       test_p9_closer_old_runs_land_in_their_turn, false, NULL },
+    { "p9_closer.old_runs_past_one_look_land",
+                                       test_p9_closer_old_runs_past_one_look_land, false, NULL },
+    { "p9_closer.an_old_run_without_a_job_is_tried_again",
+                                       test_p9_closer_an_old_run_without_a_job_is_tried_again, false, NULL },
+    { "p9_closer.the_ager_lands_a_run_by_itself",
+                                       test_p9_closer_the_ager_lands_a_run_by_itself, false, NULL },
+    { "p9_closer.a_run_behind_the_look_arms_the_ager",
+                                       test_p9_closer_a_run_behind_the_look_arms_the_ager, false, NULL },
+    { "p9_closer.an_old_runs_job_clunks_before_it_is_done",
+                                       test_p9_closer_an_old_runs_job_clunks_before_it_is_done, false, NULL },
+    { "p9_closer.the_sweep_keeps_no_open",
+                                       test_p9_closer_the_sweep_keeps_no_open, false, NULL },
+    { "p9_closer.an_old_run_in_the_air_is_not_queued",
+                                       test_p9_closer_an_old_run_in_the_air_is_not_queued, false, NULL },
+    { "p9_closer.a_flush_job_owes_one_run",
+                                       test_p9_closer_a_flush_job_owes_one_run, false, NULL },
+    { "p9_closer.a_stop_waits_for_the_flush",
+                                       test_p9_closer_a_stop_waits_for_the_flush, false, NULL },
     { "p9_closer.dying_lock_release_flushes_shared_run",
                                        test_p9_closer_dying_lock_release_flushes_shared_run, false, NULL },
     { "p9_closer.forced_exit_close_hands_off_flush",
@@ -5149,6 +5188,7 @@ struct test_case g_tests[] = {
     { "sys_prw.no_room_for_the_stage",                  test_sys_prw_no_room_for_the_stage,                  false, NULL },
     { "sys_prw.a_short_answer_goes_on",                 test_sys_prw_a_short_answer_goes_on,                 false, NULL },
     { "sys_prw.a_long_call_gives_way",                  test_sys_prw_a_long_call_gives_way,                  false, NULL },
+    { "sys_prw.a_long_call_parks_for_a_stop",           test_sys_prw_a_long_call_parks_for_a_stop,           false, NULL },
     { "sys_pipe.dup_spoor_handle_acquires_ref",        test_sys_pipe_dup_spoor_handle_acquires_ref,        false, NULL },
     { "sys_pipe.full_table_publishes_nothing",         test_sys_pipe_full_table_publishes_nothing,         false, NULL },
     { "sys_pipe.ring_comes_out_of_the_pool",          test_sys_pipe_ring_comes_out_of_the_pool,          false, NULL },
@@ -6819,9 +6859,14 @@ void test_run_all(void) {
         if (wb_knobs != 0 || closer_knobs != 0) {
             uart_puts("CLOSER-KNOB(");
             if (wb_knobs & DEV9P_TEST_KNOB_CLOSE_JOB)     uart_puts("close-job,");
-            if (wb_knobs & DEV9P_TEST_KNOB_LEG_WINDOW)    uart_puts("leg-window,");
-            if (wb_knobs & DEV9P_TEST_KNOB_REPORT_WINDOW) uart_puts("report-window,");
             if (wb_knobs & DEV9P_TEST_KNOB_BUDGET)        uart_puts("budget,");
+            if (wb_knobs & DEV9P_TEST_KNOB_BUFFER)        uart_puts("run-buffer,");
+            static const char *const windows[DEV9P_WINDOWS] = {
+                "look-window,", "leg-window,", "sweep-window,", "report-window,", "serve-window,",
+                "given-window,",
+            };
+            for (u32 w = 0; w < DEV9P_WINDOWS; w++)
+                if (wb_knobs & (DEV9P_TEST_KNOB_WINDOW << w)) uart_puts(windows[w]);
             if (closer_knobs & P9_CLOSER_TEST_KNOB_SPAWN) uart_puts("closer-spawn,");
             if (closer_knobs & P9_CLOSER_TEST_KNOB_NODE)  uart_puts("closer-node,");
             if (closer_knobs & P9_CLOSER_TEST_KNOB_HOLD)  uart_puts("spawn-hold,");

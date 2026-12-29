@@ -87,6 +87,9 @@ lazily-allocated array + page buffer.
   not serve first (the walk_attrs free-populate, and the plain walk's one
   Tgetattr, vote M36: its reply installs the attributes and the generation
   when it names the file the walk bound and carries the whole basic set).
+- `larder_changed_since` — whether an event has named the file since a snapshot: an
+  answer taken with it may be from before the event ([[sub-kernel-ninep-dev9p]]'s stat
+  by name).
 
 **Dentry** (`(parent-qid.path, name[0..name_len)) → child | ENOENT`):
 - `larder_walk_serve` — serve a whole resolver run under ONE lock hold:
