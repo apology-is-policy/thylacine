@@ -2981,9 +2981,9 @@ void test_9p_srvconn_transport_attach_stamps_conn_ends(void) {
                     ce = rp->client->client_end;
                     se = rp->client->server_end;
                 }
-                opener   = dev9p_create_admits(root, 0x2222u);
-                poster   = dev9p_create_admits(root, 0x3333u);
-                attacher = dev9p_create_admits(root, 0x1234u);
+                opener   = dev9p_create_admits(root, 0x2222u, 0);
+                poster   = dev9p_create_admits(root, 0x3333u, 0);
+                attacher = dev9p_create_admits(root, 0x1234u, CAP_HOSTOWNER);
                 srvconn_teardown(cn);
                 spoor_clunk(root);
             }

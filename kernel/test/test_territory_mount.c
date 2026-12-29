@@ -1175,6 +1175,115 @@ void test_territory_mount_covered_self_mount_refused(void) {
     spoor_unref(mp); spoor_unref(same); spoor_unref(a); spoor_unref(q);
 }
 
+// A directory mounted on itself with MREPL|MCREATE is the point's own entry
+// (ARCH 9.5): the covered directory, taking creates. It holds the point's Spoor
+// and not the caller's, a later MAFTER goes behind it, and nothing else makes it:
+// each refusal is one flag, or the point's type, away.
+void test_territory_mount_own_entry(void) {
+    struct Territory *p = territory_alloc();
+    struct Spoor *mp   = mkmp(41u);
+    struct Spoor *same = mkmp(41u);             // the caller's handle on the same directory
+    struct Spoor *a    = spoor_alloc(&devnone);
+    struct Spoor *fp   = spoor_alloc(&devnone); // a FILE point
+    struct Spoor *fs   = spoor_alloc(&devnone);
+    TEST_ASSERT(p && mp && same && a && fp && fs, "alloc");
+    fp->qid.path = 42u; fs->qid.path = 42u;
+
+    const u32 no[] = { 0, MREPL, MCREATE, MBEFORE | MCREATE, MAFTER | MCREATE,
+                       MREPL | MCREATE | MNOEXEC, MREPL | MCREATE | MPHENO_LINUX };
+    int refused = 0;
+    for (u32 i = 0; i < sizeof no / sizeof no[0]; i++) refused += mount(p, same, mp, no[i]) == -3;
+    TEST_EXPECT_EQ(refused, (int)(sizeof no / sizeof no[0]), "any other flags: a cycle, as before");
+    TEST_EXPECT_EQ(mount(p, fs, fp, MREPL | MCREATE), -3, "a file on itself: refused");
+    TEST_EXPECT_EQ(territory_nmounts(p), 0, "nothing installed");
+    TEST_EXPECT_EQ(mp->ref + same->ref + fp->ref + fs->ref, 4, "no ref taken");
+
+    TEST_EXPECT_EQ(mount(p, same, mp, MREPL | MCREATE), 0, "a directory on itself, to take creates");
+    TEST_EXPECT_EQ(territory_nmounts(p), 1, "one entry");
+    TEST_EXPECT_EQ(mp->ref, 2, "it holds the point");
+    TEST_EXPECT_EQ(same->ref, 1, "and not the caller's handle, which may be an opened one");
+    TEST_EXPECT_EQ(mount(p, same, mp, MREPL | MCREATE), 0, "once more: the same table");
+    TEST_EXPECT_EQ(territory_nmounts(p), 1, "still one entry");
+    TEST_EXPECT_EQ(mp->ref, 2, "and one ref");
+
+    TEST_EXPECT_EQ(mount(p, a, mp, MAFTER), 0, "A MAFTER -> [own, A], no second covered entry");
+    TEST_EXPECT_EQ(territory_nmounts(p), 2, "two entries");
+    u32 f0 = 0, f1 = 0;
+    struct Spoor *m0 = mount_member_at(p, mp, 0, &f0);
+    struct Spoor *m1 = mount_member_at(p, mp, 1, &f1);
+    TEST_ASSERT(m0 == mp && f0 == (MCOVERED | MCREATE), "member 0 is the point's own, taking creates");
+    TEST_ASSERT(m1 == a && f1 == MAFTER, "member 1 is A");
+    if (m0) spoor_clunk(m0);
+    if (m1) spoor_clunk(m1);
+    TEST_EXPECT_EQ(territory_mount_check(p), 0, "the table is sound");
+    TEST_EXPECT_EQ(mount(p, same, mp, MAFTER), -3, "the point into its own union: refused");
+
+    TEST_EXPECT_EQ(mount(p, same, mp, MREPL | MCREATE), 0, "over a union it replaces the group");
+    TEST_EXPECT_EQ(territory_nmounts(p), 1, "the own entry alone");
+    TEST_EXPECT_EQ(a->ref, 1, "A's entry ref dropped");
+    TEST_EXPECT_EQ(mount(p, a, mp, MREPL), 0, "and MREPL replaces it");
+    TEST_EXPECT_EQ(mp->ref, 1, "the point is let go");
+
+    territory_unref(p);
+    spoor_unref(mp); spoor_unref(same); spoor_unref(a); spoor_unref(fp); spoor_unref(fs);
+}
+
+// Somebody mounted the own entry, so unlike a covered one it stays when the last
+// other member goes, and one more unmount takes it. A clone has its own.
+void test_territory_mount_own_entry_stays(void) {
+    struct Territory *p = territory_alloc();
+    struct Spoor *a  = spoor_alloc(&devnone);
+    struct Spoor *b  = spoor_alloc(&devnone);
+    struct Spoor *mp = mkmp(43u);
+    TEST_ASSERT(p && a && b && mp, "alloc");
+    TEST_EXPECT_EQ(mount(p, mp, mp, MREPL | MCREATE), 0, "own");
+    TEST_EXPECT_EQ(mount(p, a, mp, MAFTER), 0, "A MAFTER -> [own, A]");
+    TEST_EXPECT_EQ(mount(p, b, mp, MBEFORE), 0, "B MBEFORE -> [B, own, A]");
+
+    struct Territory *child = territory_clone(p);
+    TEST_ASSERT(child != NULL, "territory_clone");
+    TEST_EXPECT_EQ(mp->ref, 3, "the point: test + parent's entry + child's");
+
+    TEST_EXPECT_EQ(unmount(p, mp), 0, "B goes");
+    TEST_EXPECT_EQ(unmount(p, mp), 0, "A goes, past the own entry before it");
+    TEST_EXPECT_EQ(a->ref + b->ref, 4, "each: test + the child's entry");
+    TEST_EXPECT_EQ(territory_nmounts(p), 1, "the own entry stays");
+    u32 f = 0;
+    struct Spoor *m = mount_member_at(p, mp, 0, &f);
+    TEST_ASSERT(m == mp && f == (MCOVERED | MCREATE), "as it was mounted");
+    if (m) spoor_clunk(m);
+    TEST_EXPECT_EQ(territory_mount_check(p), 0, "a point holding its own entry alone is sound");
+    TEST_EXPECT_EQ(unmount(p, mp), 0, "it goes when it stands alone");
+    TEST_EXPECT_EQ(territory_nmounts(p), 0, "a plain directory again");
+    TEST_EXPECT_EQ(unmount(p, mp), -1, "nothing is left to unmount");
+    TEST_EXPECT_EQ(territory_nmounts(child), 3, "the child's union is untouched (I-1)");
+    TEST_EXPECT_EQ(mp->ref, 2, "and holds the point");
+
+    territory_unref(child);
+    territory_unref(p);
+    TEST_EXPECT_EQ(mp->ref, 1, "all let go");
+    spoor_unref(a); spoor_unref(b); spoor_unref(mp);
+}
+
+// ns names the own entry for what it does.
+void test_territory_mount_own_entry_format_ns(void) {
+    struct Territory *p = territory_alloc();
+    struct Spoor *a  = spoor_alloc(&devnone);
+    struct Spoor *mp = mkmp(44u);
+    TEST_ASSERT(p && a && mp, "alloc");
+    mp->path = mkname("u");
+    TEST_ASSERT(mp->path != NULL, "mkname u");
+    TEST_EXPECT_EQ(mount(p, mp, mp, MREPL | MCREATE), 0, "own");
+    TEST_EXPECT_EQ(mount(p, a, mp, MAFTER | MCREATE), 0, "A MAFTER|MCREATE");
+    char buf[128];
+    u64 n = territory_format_ns(p, 0, buf, sizeof(buf) - 1);
+    buf[n] = '\0';
+    TEST_ASSERT(mnt_streq(buf, "mount /u /u covered create\nmount /u #-\nbinds: 0\n"),
+        "the own entry says that it takes creates");
+    territory_unref(p);
+    spoor_unref(a); spoor_unref(mp);
+}
+
 // A clone copies the covered entry like any other (one ref on the point per
 // table), and each Territory's union then lives on its own (I-1): unmounting
 // in the child dissolves the child's union, covered entry included, and leaves

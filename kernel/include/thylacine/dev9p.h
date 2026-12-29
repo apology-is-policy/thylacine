@@ -48,6 +48,7 @@
 #define THYLACINE_DEV9P_H
 
 #include <thylacine/types.h>
+#include <thylacine/caps.h>      // caps_t (dev9p_create_admits)
 #include <thylacine/poll.h>      // struct poll_waiter_list (who waits for a flush)
 #include <thylacine/spinlock.h>  // spin_lock_t (the write-behind wb_lock)
 #include <thylacine/syscall.h>   // struct t_stat (the cached-open co_stat field)
@@ -508,12 +509,14 @@ bool dev9p_spoor_origin(struct Spoor *c, const struct Path **name, char *dc);
 // sentinel) for a non-dev9p Spoor, an unrecorded value, or an out-of-range one.
 s64 dev9p_create_errno(struct Spoor *c);
 
-// M7 (IDENTITY-DESIGN 9.7): may `principal` create through the 9P session `c`
-// belongs to? True only for one of the session's two recorded ends
-// (p9_client_set_ends), and never for PRINCIPAL_INVALID, so a session whose ends
-// were never stamped admits no create. A Spoor of any other Dev is not a 9P
-// session and answers true; a dev9p Spoor without a valid priv answers false.
-bool dev9p_create_admits(struct Spoor *c, u32 principal);
+// M7 (IDENTITY-DESIGN 9.7): may a Proc of `principal` that holds `caps` create
+// through the 9P session `c` belongs to? True for one of the session's two
+// recorded ends (p9_client_set_ends), and for a holder of CAP_HOSTOWNER where
+// BOTH ends are PRINCIPAL_SYSTEM, since the server then names the system as the
+// creator (M158). Never for PRINCIPAL_INVALID, so a session whose ends were
+// never stamped admits no create. A Spoor of any other Dev is not a 9P session
+// and answers true; a dev9p Spoor without a valid priv answers false.
+bool dev9p_create_admits(struct Spoor *c, u32 principal, caps_t caps);
 // Failed Tlopen cause in [-4095,-2], otherwise -1; only before clunk.
 s64 dev9p_open_errno(struct Spoor *c);
 

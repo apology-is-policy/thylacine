@@ -1893,7 +1893,8 @@ admitted only to a principal at one of the session's two ends:
 - the **server end**, the service's poster (`SrvConn.server_principal`). A
   caller-supplied transport has none.
 
-Any other principal gets `EACCES`; this covers a Proc creating through a mount it
+Any other principal gets `EACCES`, the host owner on the system's own sessions
+excepted (below); this covers a Proc creating through a mount it
 inherited from another identity. A session whose ends were never recorded admits no
 create. The check sits at both kernel paths that create through a session, the sync
 chokepoint (`spoor_create_install`) and Loom's directory-mutation gate for `MKDIR`,
@@ -1917,10 +1918,19 @@ were a second door, found by the M8 self-audit before either rule had run.)
   pool would still let any user delete system's files there. No create applied a mask
   either (F-5's was never built), so a system program that asked for 0666 or 0777 made
   a world-writable file or directory on the pool; M8 closes that.
-- **Elevation is not an end.** The legate grants `CAP_HOSTOWNER` / `CAP_DAC_OVERRIDE`,
-  which override rwx; neither makes a Proc a session end. An elevated user may modify
-  existing objects on system's mount but cannot create there; administration that
-  must create on the system pool runs as system.
+- **Elevation is not an end, but the host owner creates where both ends are the
+  system's (operator votes 2026-12-26 and 2026-12-29, M151 and M158).** The legate
+  grants `CAP_HOSTOWNER` / `CAP_DAC_OVERRIDE`, which override rwx; neither makes a
+  Proc a session end. Through a session whose two ends are both `PRINCIPAL_SYSTEM` a
+  new file is the system's whoever asks for it, and that is the right owner for one
+  that the host owner makes, as a file that root makes is root's. So a Proc with
+  `CAP_HOSTOWNER` is admitted there. `CAP_DAC_OVERRIDE` is not enough: it overrides
+  a directory's mode and says nothing of whose the new file is.
+  One system end is not enough either. login attaches every home as system, and the
+  home's server end, the user's proxy, would give the file the user's name. A
+  transport that the caller supplied has no server end, so nothing is admitted there
+  by this rule. (Until M158 an elevated user could change what was on system's mount
+  and create nothing there.)
 - **No ABI change.** The syscall arguments and the wire are unchanged. The only new
   behaviour is a refusal, and `EACCES` is already in the create errno set.
 - **Long term:** per-user attach (Plan 9's newns), where each login attaches the pool as

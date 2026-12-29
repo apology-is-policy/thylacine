@@ -821,8 +821,11 @@ is at one of the session's two ends (IDENTITY-DESIGN 9.7 M7). The client
 end is the identity the server authenticates: a `/srv` connection's opener,
 or the attacher of a transport the caller supplies. The server end is the
 service's poster. The directory's mode does not change the answer, and
-neither does an elevation's DAC override. A name that already exists still
-answers -T_E_EXIST to a caller who may search the directory, as above.
+neither does an elevation's DAC override. The host owner's authority
+(CAP_HOSTOWNER) does in one case: where both ends are the system, its holder
+is admitted and the file is the system's (operator vote 2026-12-29). A name
+that already exists still answers -T_E_EXIST to a caller who may search the
+directory, as above.
 
 Loom's `MKDIR`, `MKNOD` and `SYMLINK` ask the same admission when they are
 submitted and complete with -T_E_ACCES, whether or not the name exists:
@@ -864,7 +867,7 @@ closed handle in range answers the resolver's errno, not -T_E_BADF.
 | flags outside the supported set, or naming more than one of MREPL, MBEFORE and MAFTER | -T_E_INVAL |
 | a source handle that is not live (an index at or above the table size, judged at full width, included), or lacks RIGHT_READ | -T_E_BADF |
 | a source whose type differs from the point's, or an ordered mount at a file | -T_E_NOTDIR, as before |
-| a mount that would close a cycle in the mount graph (I-3) | -T_E_LOOP |
+| a mount that would close a cycle in the mount graph (I-3), a mount point on itself included, unless it is a directory and the flags are exactly MREPL and MCREATE (ARCH 9.5; operator vote 2026-12-29) | -T_E_LOOP |
 | a mount table holding `PGRP_MOUNT_CAP` (1024) entries, or a union's first mount, which adds two, at one below it (ARCH 9.1) | -T_E_NOSPC |
 | no memory for the mount's entries; they are allocated before the table is touched, so nothing changed (ARCH 9.1) | -T_E_NOMEM |
 
