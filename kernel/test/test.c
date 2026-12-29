@@ -2865,6 +2865,7 @@ struct test_case g_tests[] = {
     { "cons.tx_role_serializes_writers", test_cons_tx_role_serializes_writers, false, NULL },
     { "cons.kernel_writer_bracket",    test_cons_kernel_writer_bracket,    false, NULL },
     { "cons.tx_room_wait_and_deadline", test_cons_tx_room_wait_and_deadline, false, NULL },
+    { "cons.tx_flush_wakes_the_writer", test_cons_tx_flush_wakes_the_writer, false, NULL },
     { "cons.caught_note_ends_read",        test_cons_caught_note_ends_read,        false, NULL },
     { "cons.caught_note_ends_frozen_read", test_cons_caught_note_ends_frozen_read, false, NULL },
     { "cons.caught_note_ends_slot_wait",   test_cons_caught_note_ends_slot_wait,   false, NULL },

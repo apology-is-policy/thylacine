@@ -3261,7 +3261,10 @@ void test_cons_tx_role_serializes_writers(void) {
 //       TSLEEP_TIMEDOUT arm outright instead hangs the boot here, which is the
 //       same property observed the other way round.
 //   (B) drop the `if (freed) wakeup(...)` from cons_tx_drain_from_irq -> the
-//       parked writer is never woken, times out, and returns 0 instead of 1.
+//       parked writer is never woken, and the wait for it runs out. That needs
+//       the writer's own deadline to be later: at it a sleep looks once more,
+//       finds the room, and goes on as if it had been woken.
+//       The same from cons_tx_drain_until, for tx_flush_wakes_the_writer.
 
 static volatile u32  g_txw_ran;
 static volatile long g_txw_ret;
@@ -3276,6 +3279,101 @@ static void txw_writer(void *arg) {
     g_txw_ran++;
     g_txw_ret = cons_output_write(" ", 1);   // SPACE: see the filler note below
     g_txw_ran++;
+}
+
+static void txw_fill_with_spaces(void) {
+    for (u32 i = 0; i < TXW_FILL_MAX; i++) fx_txw_fill()[i] = (u8)' ';
+}
+
+static bool txw_interrupt(void) {
+    cons_tx_drain_from_irq();
+    return true;
+}
+
+// Part (B), for each of the two drains that free room. Lifting the stall arms no interrupt, so
+// `drain` is the only one that can wake the writer.
+static void txw_woken_by(u32 cap, bool (*drain)(void)) {
+    g_txw_ran = 0;
+    g_txw_ret = -999;
+
+    // Part (A) asserts only AFTER its unstall, and this does the same --
+    // it records into locals across the stalled window and asserts once the
+    // stall is lifted. This is deliberate: TEST_ASSERT returns from the test on
+    // failure, so an assertion INSIDE the window would leave the console TX ring
+    // permanently stalled, and every later test that writes real console bytes
+    // would then block 20 ms per byte against a ring that can never drain --
+    // turning a clean FAIL into a mystery timeout. A test's failure mode must
+    // not destroy the diagnosis (#74/#85/#87 are all that bug in other clothes).
+    uart_test_tx_stall(true);
+    cons_test_tx_room_wait_far(TEST_FAR_NS);
+
+    // Fill to exactly full from this thread: every push fits, so this never
+    // parks and the role is released before the contender starts.
+    long b_filled   = cons_output_write(fx_txw_fill(), (long)cap);
+    u32  b_cnt_full = cons_test_tx_ring_count();
+    u32  waits0     = cons_test_tx_room_waits();
+
+    bool w = test_dying_start(&g_txw_slot, txw_writer, NULL, /*dead_now=*/false);
+    u32 b_waits = waits0, b_ran_parked = 0, b_cnt_parked = 0;
+    u32 b_freed = 0, b_cnt_left = 0, b_ran_silent = 0;
+    if (w) {
+        // Wait for the PARK ITSELF, not for a proxy. Inferring the park from
+        // "it ran and has not finished" would be both timing-dependent and
+        // vacuous if we freed a slot before the writer reached the wait. The
+        // loop exits the moment it parks.
+        TEST_YIELD_UNTIL_SOFT(cons_test_tx_room_waits() != waits0 ||
+                              g_txw_ran >= 2u);
+        b_waits      = cons_test_tx_room_waits();
+        b_ran_parked = g_txw_ran;
+        b_cnt_parked = cons_test_tx_ring_count();
+
+        // Now make the wake come from PRODUCTION, not from this test. Silently
+        // discard all but two bytes (wake=false, so the writer stays parked
+        // even though the ring has room -- tsleep re-checks its cond only on a
+        // wake); the real drain below then moves those two and
+        // delivers the wake under test. Two bytes is also all the filler that
+        // ever reaches the console from this test.
+        b_freed      = cons_test_tx_ring_free(cap - 2u, false);
+        b_cnt_left   = cons_test_tx_ring_count();
+        b_ran_silent = g_txw_ran;
+    }
+
+    uart_test_tx_stall(false);
+
+    // The drain runs before the assertions so the parked writer always gets its
+    // wake and completes -- otherwise a failing assertion here would strand it
+    // and the join below would have nothing to join.
+    bool b_drained  = false;
+    u32  b_ran_done = 0;
+    long b_ret      = -999;
+    if (w) {
+        b_drained  = drain();
+        TEST_YIELD_UNTIL_SOFT(g_txw_ran >= 2u);
+        b_ran_done = g_txw_ran;
+        b_ret      = g_txw_ret;
+    }
+    cons_test_tx_room_wait_far(0u);
+    cons_test_tx_ring_free(cap, true);
+    u32 b_cnt_end = cons_test_tx_ring_count();
+
+    TEST_ASSERT(w, "start the contender");
+    TEST_EXPECT_EQ((u32)b_filled, cap, "ring filled to capacity without parking");
+    TEST_EXPECT_EQ(b_cnt_full, cap, "ring full");
+    TEST_ASSERT(b_waits > waits0, "the contender PARKED on the room-wait");
+    TEST_EXPECT_EQ(b_ran_parked, 1u, "parked writer has not completed");
+    TEST_EXPECT_EQ(b_cnt_parked, cap, "ring still full while parked");
+    TEST_EXPECT_EQ(b_freed, cap - 2u, "silently freed all but two bytes");
+    TEST_EXPECT_EQ(b_cnt_left, 2u, "two bytes left to drain");
+    TEST_EXPECT_EQ(b_ran_silent, 1u, "a silent free does NOT wake the writer");
+    TEST_ASSERT(b_drained, "the two bytes went out");
+    TEST_EXPECT_EQ(b_ran_done, 2u, "writer woke and completed");
+    TEST_EXPECT_EQ(b_ret, 1L,
+                   "the parked byte was written");
+    TEST_EXPECT_EQ(b_cnt_end, 0u, "filler discarded");
+
+    TEST_YIELD_UNTIL(test_dying_done(&g_txw_slot));
+    test_dying_reap(&g_txw_slot);
+    cons_settle_mgr();
 }
 
 void test_cons_tx_room_wait_and_deadline(void) {
@@ -3297,7 +3395,7 @@ void test_cons_tx_room_wait_and_deadline(void) {
     // survives lands in the boot log next to this test's own PASS line. Spaces
     // are invisible there; '.' produced a "..PASS" that reads like corruption
     // in a log whose trustworthiness is the whole reason this test exists.
-    for (u32 i = 0; i < TXW_FILL_MAX; i++) fx_txw_fill()[i] = (u8)' ';
+    txw_fill_with_spaces();
 
     cons_test_tx_ring_free(cap, true);
     TEST_EXPECT_EQ(cons_test_tx_ring_count(), 0u, "ring empty before the test");
@@ -3334,84 +3432,17 @@ void test_cons_tx_room_wait_and_deadline(void) {
                    "filler discarded -- no test padding reached the console");
 
     // --- (B) the room-wait I-9 wake -----------------------------------------
-    g_txw_ran = 0;
-    g_txw_ret = -999;
+    txw_woken_by(cap, txw_interrupt);
+}
 
-    // Part (A) asserted only AFTER its unstall, and part (B) does the same --
-    // it records into locals across the stalled window and asserts once the
-    // stall is lifted. This is deliberate: TEST_ASSERT returns from the test on
-    // failure, so an assertion INSIDE the window would leave the console TX ring
-    // permanently stalled, and every later test that writes real console bytes
-    // would then block 20 ms per byte against a ring that can never drain --
-    // turning a clean FAIL into a mystery timeout. A test's failure mode must
-    // not destroy the diagnosis (#74/#85/#87 are all that bug in other clothes).
-    uart_test_tx_stall(true);
-
-    // Fill to exactly full from this thread: every push fits, so this never
-    // parks and the role is released before the contender starts.
-    long b_filled   = cons_output_write(fx_txw_fill(), (long)cap);
-    u32  b_cnt_full = cons_test_tx_ring_count();
-    u32  waits0     = cons_test_tx_room_waits();
-
-    bool w = test_dying_start(&g_txw_slot, txw_writer, NULL, /*dead_now=*/false);
-    u32 b_waits = waits0, b_ran_parked = 0, b_cnt_parked = 0;
-    u32 b_freed = 0, b_cnt_left = 0, b_ran_silent = 0;
-    if (w) {
-        // Wait for the PARK ITSELF, not for a proxy. Inferring the park from
-        // "it ran and has not finished" would be both timing-dependent and
-        // vacuous if we freed a slot before the writer reached the wait. The
-        // loop exits the moment it parks, keeping us well inside the deadline.
-        TEST_YIELD_UNTIL_SOFT(cons_test_tx_room_waits() != waits0 ||
-                              g_txw_ran >= 2u);
-        b_waits      = cons_test_tx_room_waits();
-        b_ran_parked = g_txw_ran;
-        b_cnt_parked = cons_test_tx_ring_count();
-
-        // Now make the wake come from PRODUCTION, not from this test. Silently
-        // discard all but two bytes (wake=false, so the writer stays parked
-        // even though the ring has room -- tsleep re-checks its cond only on a
-        // wake); the real cons_tx_drain_from_irq below then moves those two and
-        // delivers the wake under test. Two bytes is also all the filler that
-        // ever reaches the console from this test.
-        b_freed      = cons_test_tx_ring_free(cap - 2u, false);
-        b_cnt_left   = cons_test_tx_ring_count();
-        b_ran_silent = g_txw_ran;
-    }
-
-    uart_test_tx_stall(false);
-
-    // The drain runs before the assertions so the parked writer always gets its
-    // wake and completes -- otherwise a failing assertion here would strand it
-    // and the join below would have nothing to join.
-    u32  b_ran_done = 0;
-    long b_ret      = -999;
-    if (w) {
-        cons_tx_drain_from_irq();
-        TEST_YIELD_UNTIL_SOFT(g_txw_ran >= 2u);
-        b_ran_done = g_txw_ran;
-        b_ret      = g_txw_ret;
-    }
+// The kernel's own flush frees room as well, and owes the parked writer the same wake.
+void test_cons_tx_flush_wakes_the_writer(void) {
+    const u32 cap = cons_test_tx_ring_capacity();
+    TEST_ASSERT(cap + 64u <= TXW_FILL_MAX, "filler must exceed the ring -- grow TXW_FILL_MAX");
+    TEST_ASSERT(cons_test_tx_armed(), "TX ring must be armed or this test is vacuous");
+    txw_fill_with_spaces();
     cons_test_tx_ring_free(cap, true);
-    u32 b_cnt_end = cons_test_tx_ring_count();
-
-    TEST_ASSERT(w, "start the contender");
-    TEST_EXPECT_EQ((u32)b_filled, cap, "ring filled to capacity without parking");
-    TEST_EXPECT_EQ(b_cnt_full, cap, "ring full");
-    TEST_ASSERT(b_waits > waits0, "the contender PARKED on the room-wait");
-    TEST_EXPECT_EQ(b_ran_parked, 1u, "parked writer has not completed");
-    TEST_EXPECT_EQ(b_cnt_parked, cap, "ring still full while parked");
-    TEST_EXPECT_EQ(b_freed, cap - 2u, "silently freed all but two bytes");
-    TEST_EXPECT_EQ(b_cnt_left, 2u, "two bytes left to drain");
-    TEST_EXPECT_EQ(b_ran_silent, 1u, "a silent free does NOT wake the writer");
-    TEST_EXPECT_EQ(b_ran_done, 2u, "writer woke and completed");
-    TEST_EXPECT_EQ(b_ret, 1L,
-                   "the parked byte was written -- a LOST wake in "
-                   "cons_tx_drain_from_irq would instead time out and return 0");
-    TEST_EXPECT_EQ(b_cnt_end, 0u, "filler discarded");
-
-    TEST_YIELD_UNTIL(test_dying_done(&g_txw_slot));
-    test_dying_reap(&g_txw_slot);
-    cons_settle_mgr();
+    txw_woken_by(cap, cons_kernel_flush);
 }
 
 // ---------------------------------------------------------------------------

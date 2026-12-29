@@ -1358,6 +1358,7 @@ void test_cons_blocking_read_wakeup(void);
 void test_cons_tx_role_serializes_writers(void);
 void test_cons_kernel_writer_bracket(void);              // #152
 void test_cons_tx_room_wait_and_deadline(void);
+void test_cons_tx_flush_wakes_the_writer(void);
 void test_cons_caught_note_ends_read(void);
 void test_cons_caught_note_ends_frozen_read(void);
 void test_cons_caught_note_ends_slot_wait(void);

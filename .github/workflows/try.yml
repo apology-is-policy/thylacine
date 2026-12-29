@@ -1,0 +1,47 @@
+# THROWAWAY: not to land.
+name: aux-kernel
+on:
+  push:
+    branches: ['try/aux-kernel**']
+permissions:
+  contents: read
+jobs:
+  suite:
+    name: ${{ matrix.g.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        g:
+          - {name: wakes-0, ref: '', part: '0 19 4'}
+          - {name: wakes-1, ref: '', part: '1 19 4'}
+          - {name: wakes-2, ref: '', part: '2 19 4'}
+          - {name: wakes-3, ref: '', part: '3 19 4'}
+          - {name: wakes-4, ref: '', part: '4 19 4'}
+          - {name: wakes-5, ref: '', part: '5 19 4'}
+          - {name: wakes-6, ref: '', part: '6 19 4'}
+          - {name: wakes-7, ref: '', part: '7 19 4'}
+          - {name: wakes-8, ref: '', part: '8 19 4'}
+          - {name: wakes-9, ref: '', part: '9 19 4'}
+          - {name: wakes-10, ref: '', part: '10 19 4'}
+          - {name: wakes-11, ref: '', part: '11 19 4'}
+          - {name: wakes-12, ref: '', part: '12 19 4'}
+          - {name: wakes-13, ref: '', part: '13 19 4'}
+          - {name: wakes-14, ref: '', part: '14 19 4'}
+          - {name: wakes-15, ref: '', part: '15 19 4'}
+          - {name: wakes-16, ref: '', part: '16 19 4'}
+          - {name: wakes-17, ref: '', part: '17 19 4'}
+          - {name: wakes-18, ref: '', part: '18 19 4'}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.g.ref }}
+      - name: tools
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update -qq && sudo apt-get install -y -qq clang-22 lld-22 llvm-22 qemu-system-arm > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+          clang-22 --version | head -n 1; qemu-system-aarch64 --version | head -n 1; nproc
+      - name: wakes
+        run: python3 -B -u .fault/wakerun.py ${{ matrix.g.part }}

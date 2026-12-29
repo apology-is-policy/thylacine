@@ -298,6 +298,7 @@ void cons_test_tx_disarm(void);          // as before cons_tx_arm, which ends it
 bool cons_test_tx_polled(void);          // a thread drains the ring, for no interrupt does
 u32  cons_test_tx_ring_capacity(void);
 u64  cons_test_tx_room_wait_ns(void);
+void cons_test_tx_room_wait_far(u64 ns);   // the writer's deadline; 0: the ordinary one
 #endif // KERNEL_TESTS
 
 // #95/#129: the INPUT-path counters. NULL args are skipped. Surfaced at
