@@ -66,7 +66,7 @@ longer than this program.
 `examples/qemu-owner` is the owner over a firmware that is made up, for the emulated board, whose own firmware does not know the slot. Everything above the
 mailbox's registers is the program that a board gets (`Channel`, `own`, `machine.rs`), so that the Warden's side and the loss of the word can be rehearsed. It takes no
 grant, says `QEMU ONLY`, and goes wrong as `/chosen/thylacine,owner-scenario` says: `good`, or so many good answers and then 1.8 V (`high-after=N`), a refusal
-(`refused-after=N`), silence (`silent-after=N`) or an owner that lives and does nothing (`stuck-after=N`). It has not run in a guest yet, and must be in no image for a board.
+(`refused-after=N`), silence (`silent-after=N`) or an owner that lives and does nothing (`stuck-after=N`). It must be in no image for a board.
 
 `usr/board-first` is `/bin/joey` of the image that only asks, for the emulator and for the unit: it starts `/bin/warden` once, which is
 [[sub-warden]]'s `cm4-query` there, with `T_CAP_HW_CREATE` and nothing else, looks each 100 ms for its end, at most 90 s, says how it ended and stays. A
@@ -129,9 +129,8 @@ not answered costs a second of one CPU, once, for the program ends with it.
 Look for a way to a record without a whole good answer; for a sentence before stdout is closed; for a `SAME` whose question began before
 its `?` was taken; for a page that is used again after `Error::Lost`; for anything allocated behind `have_own`.
 
-No host test runs `machine.rs` or a `main.rs`. That `take_back` closes both pipes shows in a guest whose owner loses its word. A reader whose `open_to_write` answered
-30 by itself, or whose `look` made an orderly end of a wait that failed, would pass a good rehearsal: that takes a run over a server that may write, and one with a Warden that ends badly.
-Neither was made yet. A `dma_rmb` that is missing behind the mailbox's answer shows nowhere but on a board, if at all.
+No host test runs `machine.rs` or a `main.rs`. What a good rehearsal cannot show of them, the bad ones do (below): that `take_back` closes both pipes, that `open_to_write` does not
+answer 30 by itself, and that `look` hands on how the Warden ended. A `dma_rmb` that is missing behind the mailbox's answer shows nowhere but on a board, if at all.
 
 ## Seams
 
@@ -153,5 +152,15 @@ The maker test also checks the 4096 MiB default against the explicit size.
 On the emulated Pi 4 at `2377f7151` the reader accepted 234 locations and
 rejected a wrong salt and a flipped bit. See `docs/BOARD-CARD-WARDEN.md`
 for both earlier failures and the limits of the rehearsal.
+At `3476b4ca3` ten more starts there, each with the card's bytes the same before and after:
+
+| The tree says | What came of it |
+|---|---|
+| no owner (`--qemu`), and `good` with the made-up one | right, 2,242,876 bytes, no request repeated. With the owner's bounds the card's clock was 35 MHz at most |
+| `high-after=0` | no record, and no server |
+| `high-after=1`, `stuck-after=1` | the server was up, and the reader never heard of a card. The second took the Warden's five seconds |
+| `high-after=3`, `refused-after=3`, `silent-after=3` | the server ended in the middle of the reading: void at the next read |
+| `stuck-after=3` | every byte was right, and the Warden got no `SAME` and ended with 1: void |
+| no owner, and a server that may write | the pool opened for writing: void, and nothing was read |
 `tools/test-mailbox.py --mutants`: the channel, 35 faults. QEMU's firmware does not know the measured rate and the selector, so in a guest
 the owner has to refuse.

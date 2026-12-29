@@ -46,7 +46,7 @@ It is three layers, and only the outermost makes a system call:
 So the same code runs over a made-up controller on the host, over QEMU's and over
 the board's. The host model and the emulated Pi have both run.
 The 4096 MiB QEMU comparison at `2377f7151` passed with a matching
-disk digest before and after the run. The physical board is untested.
+disk digest before and after the run, and again at `3476b4ca3`, with an input clock that it knew only the bounds of too. The physical board is untested.
 
 ## Contract
 
