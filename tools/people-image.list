@@ -123,6 +123,7 @@ in /lib/halcyon/profile
 in /lib/halcyon/session
 out /lib/halcyon/theme.toml        # HALCYON_THEME's: people have Halcyon's own look, and themes to choose from
 in /lib/halcyon/themes/
+in /lib/keymap/
 in /lib/ndb/local
 in /manual/
 in /deck/                          # the manual's page on lantern shows them

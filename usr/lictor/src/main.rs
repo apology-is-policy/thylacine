@@ -7,7 +7,7 @@ use alloc::{vec::Vec, vec};
 use libdriver::{driver::{run, Driver}, resource::BoundResources, Error};
 use libthyla_rs::{io::Write, *};
 use lictor::{backend::{gpu::Gpu, input::InputDev, intake, screen::Screen, device::{Device, Presentation, Retire},
-    server::Conn, seat::{Seat, Input}}, endpoint as ep, gap::{self, Gap, Glass, Next}, gpu_api::{admit, met, Met, Request, Stats}, news, rest::Left, wire::Wire};
+    server::Conn, seat::{Seat, Input}}, choice::Choice, endpoint as ep, follow, gap::{self, Gap, Glass, Next}, gpu_api::{admit, met, Met, Request, Stats}, news, rest::Left, wire::Wire};
 #[global_allocator]
 static ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 const MAX_CONNS: usize = 16;
@@ -100,6 +100,8 @@ struct Lictor {
     /// `/dev/seat`: readable while the kernel has news of the seat or of the
     /// compositor it designates that STATUS or CLIENT has not told.
     news: i64,
+    /// Readable while the readers of the keyboard's layout have news (follow.rs).
+    keymap: i64,
     /// Present only on the two-disk card profile, until EOF or fault.
     card_reader: bool,
     #[cfg(feature = "test-mode")]
@@ -155,10 +157,11 @@ impl Driver for Lictor {
             lictor::backend::diagnostic(&alloc::format!("lictor: /dev/seat did not open ({})\n", news));
             return Err(Error::Hardware);
         }
+        let keymap = follow::start().map_err(|_| Error::Hardware)?;
         // The input devices go to their own thread, so a GPU wait here never leaves a
         // ring undrained. Last: nothing after it can fail the probe.
         let wake = intake::start(devices)?;
-        Ok(Self { device, screen, inputs, seat: Seat::default(), wake, news, card_reader,
+        Ok(Self { device, screen, inputs, seat: Seat::default(), wake, news, keymap, card_reader,
             #[cfg(feature = "test-mode")] loss_after_ms })
     }
     fn serve(mut self, _resources: &BoundResources) -> Result<(), Error> {
@@ -303,6 +306,12 @@ impl Driver for Lictor {
                             let mut bytes = Vec::new(); accepted.put(&mut bytes); Ok(bytes)
                         }
                     }
+                    Request::Keymap { word } if self.seat.phase == 0 => {
+                        match core::str::from_utf8(&word).ok().and_then(Choice::parse) {
+                            Some(choice) => { follow::choose(choice); Ok(Vec::new()) }
+                            None => Err(Error::BadField),
+                        }
+                    }
                     request if self.seat.phase == 0 => {
                         let taken = match request {
                             Request::TakeCompletions => Some(news::COMPLETIONS),
@@ -365,6 +374,8 @@ impl Driver for Lictor {
             poll.push(TPollFd { fd: self.wake as i32, events: T_POLLIN, revents: 0 });
             let news_at = poll.len();
             poll.push(TPollFd { fd: self.news as i32, events: T_POLLIN, revents: 0 });
+            let keymap_at = poll.len();
+            poll.push(TPollFd { fd: self.keymap as i32, events: T_POLLIN, revents: 0 });
             let card_at = poll.len();
             if let Some(fd) = reader {
                 poll.push(TPollFd { fd: fd as i32, events: T_POLLIN | T_POLLOUT, revents: 0 });
@@ -431,6 +442,9 @@ impl Driver for Lictor {
                 }
             }
             if poll[wake_at].revents & T_POLLIN != 0 { intake::drain_wake(self.wake); }
+            // Also while a question is up: whoever answers it may just have changed the layout
+            // on the Mac, and types by what they see there.
+            if poll[keymap_at].revents & T_POLLIN != 0 { self.seat.keymap(follow::news(self.keymap)); }
             if poll[news_at].revents & !T_POLLIN != 0 {
                 lictor::backend::diagnostic("lictor: the kernel took the seat's news away\n");
                 return Err(Error::Hardware);

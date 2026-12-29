@@ -4920,6 +4920,24 @@ build $(git -C "$REPO_ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknow
         echo "==> populate pool: /lib/beacon/verbs baked + readback-verified (BEACON 7 system tier)"
     fi
 
+    # The keyboard layouts that can be chosen by name (TAPESTRY.md 18.4), with the
+    # licence of the tables that they were made of.
+    local keymap keymaps=0
+    on_disk mkdir /lib/keymap \
+        || { echo "==> populate pool: mkdir /lib/keymap FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
+    for keymap in "$REPO_ROOT"/usr/lib/keymap/*; do
+        pool_write "/lib/keymap/${keymap##*/}" < "$keymap" \
+            || { echo "==> populate pool: write /lib/keymap/${keymap##*/} FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
+        keymaps=$((keymaps + 1))
+    done
+    on_disk sync \
+        || { echo "==> populate pool: sync (keymaps) FAILED" >&2; kill -TERM "$stratumd_pid"; exit 1; }
+    for keymap in "$REPO_ROOT"/usr/lib/keymap/*; do
+        on_disk read "/lib/keymap/${keymap##*/}" | cmp -s - "$keymap" \
+            || { echo "==> populate pool: /lib/keymap/${keymap##*/} readback MISMATCH" >&2; kill -TERM "$stratumd_pid"; exit 1; }
+    done
+    echo "==> populate pool: /lib/keymap baked + readback-verified ($keymaps files)"
+
     # H-2: the renderer-choice lever (the cfg-4 gated-bake precedent). Under
     # THYLACINE_HALCYON=1 the device boots halcyond (joey reads the one-token
     # /lib/halcyon/renderer file post-pivot; absent = aurora, fail-safe).
