@@ -108,6 +108,14 @@ death after a read is covered by a host test. See the ten guest results
 in `docs/BOARD-CARD-WARDEN.md` and [[sub-board-owner]] for coverage
 and limits. No physical slot result follows from these runs.
 
+At `5a1bd7507` the query completed 60 observations on the emulated Pi.
+It had no slot grant and no usable firmware measurement. In two
+`slow-after=3` runs the reader lost the server before the owner gave
+its reason. A harness that searched for VOID after that reason missed
+the earlier verdict. Check the order of the failed read and explanation
+in the complete transcript. See the 57B results in
+`docs/BOARD-CARD-WARDEN.md` for hashes and the corrected replay.
+
 ## Required card storage (2026-12-28)
 
 The ordinary entry point refuses a card boot until a trusted board owner can
