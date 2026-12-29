@@ -1,0 +1,216 @@
+{
+"ft_given_up_looks_no_more": [
+"kernel/dev9p.c",
+[
+[
+"    if (!again && rc != -T_E_NOSPC) return rc;\n",
+"    if (!again) return rc;\n"
+]
+],
+"p9_closer.a_wait_given_up_looks_again"
+],
+"ft_given_up_drops": [
+"kernel/dev9p.c",
+[
+[
+"run, keep && !again);",
+"run, keep && again);"
+]
+],
+"p9_closer.refused_leg_keeps_the_run"
+],
+"ft_cached_tells_a_name": [
+"kernel/stalk.c",
+[
+[
+"                    if (cwhy != T_E_INTR && nrun > 1) {\n                        i           = ends[0];\n                        pounce_past = ends[nrun - 1];\n",
+"                    if (cwhy == 0 && nrun > 1) {\n                        i           = ends[0];\n                        pounce_past = ends[nrun - 1];\n"
+]
+],
+"stalk.fused_failure_keeps_the_x_gate"
+],
+"ft_cached_asks_again": [
+"kernel/stalk.c",
+[
+[
+"                    if (cwhy != T_E_INTR && nrun > 1) {\n                        i           = ends[0];\n                        pounce_past = ends[nrun - 1];\n",
+"                    if (cwhy != T_E_INTR && nrun > 1) {\n                        i           = ends[0];\n                        pounce_past = 0;\n"
+]
+],
+"stalk.a_failed_run_is_not_asked_again"
+],
+"ft_walk_asks_again": [
+"kernel/stalk.c",
+[
+[
+"                if (why && why != T_E_NOENT && why != T_E_INTR && nrun > 1) {\n                    i           = ends[0];\n                    pounce_past = ends[nrun - 1];\n",
+"                if (why && why != T_E_NOENT && why != T_E_INTR && nrun > 1) {\n                    i           = ends[0];\n                    pounce_past = 0;\n"
+]
+],
+"stalk.a_failed_run_is_not_asked_again"
+],
+"ft_close_unlocks_first": [
+"kernel/dev9p.c",
+[
+[
+"    if (granted && !staged && close_may_wait()) {\n",
+"    if (granted && close_may_wait()) {\n"
+]
+],
+"p9_closer.close_unlocks_behind_a_held_run"
+],
+"ft_lock_passes_a_held_run": [
+"kernel/dev9p.c",
+[
+[
+"    return wb_flush_run_locked(p, qid_path, p->wb_run, /*keep=*/false);\n",
+"    return wb_flush_run_locked(p, qid_path, p->wb_run, /*keep=*/true);\n"
+]
+],
+"p9_closer.lock_passes_no_held_run"
+],
+"ad_unlock_owes_all": [
+"kernel/dev9p.c",
+[
+[
+"    return wb_flush_run_locked(p, qid_path, p->wb_run, /*keep=*/false);\n",
+"    return wb_flush_run_locked(p, qid_path, WB_ANY_RUN, /*keep=*/false);\n"
+]
+],
+"dev9p.wb_flush_wait_owes_the_run_it_met"
+],
+"ab_wait_owes_all": [
+"kernel/dev9p.c",
+[
+[
+"    return wb_flush_run_locked(p, qid_path, p->wb_run, /*keep=*/true);\n",
+"    return wb_flush_run_locked(p, qid_path, WB_ANY_RUN, /*keep=*/true);\n"
+]
+],
+"dev9p.wb_flush_wait_owes_the_run_it_met, p9_closer.a_flush_job_owes_one_run"
+],
+"ft_leg_passes_a_held_run": [
+"kernel/dev9p.c",
+[
+[
+"                else if (rc != 0 && h->wb_len)                         stop = rc;   // a latch holds no run\n",
+""
+]
+],
+"p9_closer.refused_leg_keeps_the_run"
+],
+"ft_leg_passes_for_who_asks": [
+"kernel/dev9p.c",
+[
+[
+"                else if (rc != 0 && h->wb_len)                         stop = rc;   // a latch holds no run\n",
+"                else if (rc != 0 && h->wb_len && changing)                         stop = rc;   // a latch holds no run\n"
+]
+],
+"p9_closer.refused_leg_keeps_the_run"
+],
+"ft_leg_drops_the_anchor": [
+"kernel/dev9p.c",
+[
+[
+"                if (changing && stop == 0) {\n",
+"                if (changing) {\n"
+]
+],
+"p9_closer.refused_leg_keeps_the_run"
+],
+"ft_waits_for_all": [
+"kernel/dev9p.c",
+[
+[
+"static int dev9p_stat_landed(struct Spoor *c, struct t_stat *out) { return stat_of(c, out, true); }",
+"static int dev9p_stat_landed(struct Spoor *c, struct t_stat *out) {\n    struct dev9p_priv *p = priv_of(c);\n    if (p) { spin_lock(&p->wb_lock); if (p->wb_len || p->wb_flushers) (void)wb_flush_all_locked(p, c->qid.path); wb_unlock(p); }\n    return stat_of(c, out, true);\n}"
+]
+],
+"dev9p.wb_flush_wait_owes_the_run_it_met"
+],
+"ft_skips_itself": [
+"kernel/dev9p.c",
+[
+[
+"lands ? NULL : p, NULL, NULL);",
+"p, NULL, NULL);"
+]
+],
+"dev9p.wb_fstat_tells_the_time_behind_the_run"
+],
+"ft_fstat_asks_the_size": [
+"kernel/syscall.c",
+[
+[
+"    int sr = spoor_stat_landed(c, out_k);",
+"    int sr = spoor_stat_native(c, out_k); (void)spoor_stat_landed;"
+]
+],
+"dev9p.wb_fstat_tells_the_time_behind_the_run"
+],
+"ft_seek_lands": [
+"kernel/syscall.c",
+[
+[
+"        if (spoor_stat_native(c, &ks) != 0)         { spoor_clunk(c); return -T_E_IO; }\n        s64 size",
+"        if (spoor_stat_landed(c, &ks) != 0)         { spoor_clunk(c); return -T_E_IO; }\n        s64 size"
+]
+],
+"dev9p.wb_fstat_tells_the_time_behind_the_run"
+],
+"ft_size_lands": [
+"kernel/dev9p.c",
+[
+[
+"return stat_of(c, out, false); }",
+"return stat_of(c, out, true); }"
+]
+],
+"dev9p.wb_fstat_tells_the_time_behind_the_run"
+],
+"ft_stops_staging": [
+"kernel/dev9p.c",
+[
+[
+"lands ? NULL : p, NULL, NULL);\n        if (lr < 0) return lr;",
+"lands ? NULL : p, NULL, NULL);\n        if (lr < 0) return lr;\n        if (lands) p->wb_known = false;"
+]
+],
+"dev9p.wb_fstat_tells_the_time_behind_the_run"
+],
+"ft_tells_the_refusal": [
+"kernel/dev9p.c",
+[
+[
+"        int lr = wb_holder_flush(p->client, wb_key_of(p, c->qid.path), lands ? NULL : p, NULL, NULL);\n        if (lr < 0) return lr;",
+"        int re = 0;\n        int lr = wb_holder_flush(p->client, wb_key_of(p, c->qid.path), lands ? NULL : p, NULL, &re);\n        if (lr < 0) return lr;\n        if (re < 0) return re;"
+]
+],
+"dev9p.wb_fstat_leaves_a_refusal_to_the_writer"
+],
+"ft_held_end_beside": [
+"kernel/dev9p.c",
+[
+[
+"    u64 held_end = lands ? 0 : wb_held_end(p);",
+"    u64 held_end = wb_held_end(p);"
+]
+],
+"dev9p.wb_flush_wait_owes_the_run_it_met"
+],
+"ft_held_end_before": [
+"kernel/dev9p.c",
+[
+[
+"    // LARDER-DESIGN 12.6: what the file's holder holds lands first. A run that is refused\n",
+"    const u64 held0 = wb_held_end(p);\n    // LARDER-DESIGN 12.6: what the file's holder holds lands first. A run that is refused\n"
+],
+[
+"    u64 held_end = lands ? 0 : wb_held_end(p);",
+"    u64 held_end = held0;"
+]
+],
+"dev9p.wb_fstat_leaves_a_refusal_to_the_writer"
+]
+}

@@ -272,6 +272,10 @@ struct Dev {
                             const char **name, int nname);
     int             (*stat)(struct Spoor *c, u8 *dp, int n);
     int             (*stat_native)(struct Spoor *c, struct t_stat *out);
+    // stat_landed(c, out): stat_native for fstat, which is asked for the times too. What
+    // the Dev still holds of c's own writes reaches the file first, so the times are the
+    // ones behind them. NULL: the Dev holds none, and stat_native tells all.
+    int             (*stat_landed)(struct Spoor *c, struct t_stat *out);
     // wstat_bind(c): before SYS_WSTAT reads the stat its policy judges, make
     // stat_native report the file as it is now, not as it was at open. A failure
     // refuses the wstat with that errno. NULL-permitted.
@@ -336,9 +340,11 @@ struct Dev {
     //     to the caller; sts may be scribbled. The caller proceeds with the
     //     normal walk + open path, whose outcome is the observable one.
     //   - NULL after dev_walk_failed(-errno): the open must not go on (dev9p:
-    //     a write-behind leg ended by a caught note or a death, LARDER-DESIGN
-    //     12.6), and the caller fails it with that errno. The caller zeroes the
-    //     thread's walk_errno before the call.
+    //     a write-behind leg ended by a caught note or a death, or that could
+    //     not land its run, LARDER-DESIGN 12.6). The caller fails it with that
+    //     errno, or, for a run of more than one name, whose directories it has
+    //     not checked yet, asks again one name at a time (EINTR names none). The
+    //     caller zeroes the thread's walk_errno before the call.
     // `c` may be lent (spoor_lend). This is the one hook whose result may hold on to its
     // base, and what it holds is then the lender, never `c`.
     struct Spoor *(*open_cached)(struct Spoor *c, const char *const *names,

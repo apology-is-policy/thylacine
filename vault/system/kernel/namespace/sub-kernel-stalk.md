@@ -739,7 +739,9 @@ returning each walked component's full attributes. Then:
   answer a failure past its first name with an Rlerror for the whole op, as Stratum
   does for a mid-run EIO, and only the base was checked, so the reason would otherwise
   tell a caller with no search on `secret` that `secret/x` exists
-  (`stalk.fused_failure_keeps_the_x_gate`). A miss with a run of one is reported as it
+  (`stalk.fused_failure_keeps_the_x_gate`, for the cached open's reason too). The whole run goes that
+  way (`pounce_past`): a fused walk of what is left would ask for the same failure once for each name,
+  and a write-behind leg waits before it gives one (`stalk.a_failed_run_is_not_asked_again`). A miss with a run of one is reported as it
   stands. A caught note's `EINTR` names no component, and a step would walk again with
   the note claimed, so the resolution fails with it at once (M15 round 6 F4;
   `dev9p.m23_stalk_eintr_names_no_component`).
@@ -797,8 +799,9 @@ asynchronously) and falls back to the normal walk, whose split/cross machinery
 owns the crossing. A NULL return reveals nothing — the observable outcome
 is the normal path's — unless the Dev recorded why with `dev_walk_failed`:
 the resolver clears `walk_errno` before the call, and a NULL with it set fails
-the open with that errno (dev9p's holder leg, interrupted by a caught note or
-ended by a death, with the file's run still held; M15 round 5, R5b-F3).
+the open with that errno (dev9p's holder leg, interrupted by a caught note,
+ended by a death or left without room for the run, which is held still; M15 round 5, R5b-F3). A
+run of more than one name goes name by name first, as **A failed run** above, unless the reason is EINTR.
 
 ### The final hop
 

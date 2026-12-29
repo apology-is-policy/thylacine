@@ -1375,6 +1375,7 @@ static struct Spoor *stalk_resolve(struct Proc *p, struct Spoor *start,
     bool          trailing_slash;
     bool          nofollow_final;
     bool          pounce_skip_one;
+    u64           pounce_past;    // up to here in `path` one component at a time (0: none)
     u64           i;
 
     // D-1 restart: a symlink expansion that re-anchors (absolute target) or
@@ -1395,6 +1396,7 @@ restart:
     // split-for-expansion sites; cleared the moment a component reaches the
     // per-component arm.
     pounce_skip_one = false;
+    pounce_past     = 0;
     // #82: does this path end in a separator, asserting a directory? Computed
     // from the RAW current buffer -- the tokenizer below drops the trailing
     // run, so by the time resolution finishes nothing remembers it was there.
@@ -1655,7 +1657,7 @@ restart:
         // Disabled when the path contains '..' (pounce_ok) or the Dev lacks
         // the slot -- those take the per-component loop unchanged.
         // =====================================================================
-        if (pounce_ok && !pounce_skip_one && !union_base && parent->dev &&
+        if (pounce_ok && !pounce_skip_one && i > pounce_past && !union_base && parent->dev &&
             parent->dev->walk_attrs && logical_depth < STALK_MAX_DEPTH &&
             (run || (run = proc_stage_try(current_thread()->proc, sizeof(*run))))) {
             // -- Gather the run. The already-tokenized component is names[0];
@@ -1738,9 +1740,17 @@ restart:
                 struct Spoor *co = parent->dev->open_cached(
                         parent, (const char *const *)names, lens, nrun, sts);
                 if (!co && current_thread()->walk_errno != 0) {
-                    // The Dev ended the operation (a write-behind leg's caught
-                    // note or death, LARDER-DESIGN 12.6): no fallback.
-                    err = current_thread()->walk_errno;
+                    // The Dev ended the operation (a write-behind leg's, LARDER-DESIGN
+                    // 12.6). As for a fused walk's failure below: with more than one
+                    // name the reason may be about a file past a directory that this
+                    // caller cannot search.
+                    int cwhy = current_thread()->walk_errno;
+                    if (cwhy != T_E_INTR && nrun > 1) {
+                        i           = ends[0];
+                        pounce_past = ends[nrun - 1];
+                        goto per_component;
+                    }
+                    err = cwhy;
                     goto fail;
                 }
                 if (co) {
@@ -1823,13 +1833,12 @@ restart:
                 // RPC-free), or this run failed at a name it cannot name.
                 // Not a walk failure -- nothing about the path was learned.
                 // Release the untouched clone, rewind the gather to just past
-                // the first component, and resolve per-component: the outer
-                // loop re-tokenizes the rest, each iteration consuming at least
-                // one name, and on a latched session each walk_attrs returns
-                // the sentinel instantly, so the whole resolution degrades to
-                // today's loop.
+                // the first component, and resolve per-component to the run's
+                // end: the outer loop re-tokenizes the rest, each iteration
+                // consuming at least one name.
                 if (nc) { nc->aux = NULL; spoor_unref(nc); }
-                i = ends[0];
+                i           = ends[0];
+                pounce_past = ends[nrun - 1];
                 goto per_component;
             }
             if (!w) {
@@ -1839,12 +1848,14 @@ restart:
                 // component. Only the base was X-checked, so with more than one name
                 // a reason could answer past a directory this caller cannot search,
                 // and tell it that a name exists. Take the run one component at a
-                // time, whose X-checks come first; each step that gets through
-                // shortens the run, so this ends. A caught note's EINTR names no
+                // time, whose X-checks come first, and all of it: a fused walk of
+                // what is left would ask for the same failure again, and a Dev may
+                // have waited for it. A caught note's EINTR names no
                 // component, and a step would walk again with the note claimed.
                 if (nc) { nc->aux = NULL; spoor_unref(nc); }
                 if (why && why != T_E_NOENT && why != T_E_INTR && nrun > 1) {
-                    i = ends[0];
+                    i           = ends[0];
+                    pounce_past = ends[nrun - 1];
                     goto per_component;
                 }
                 err = why ? why : T_E_NOENT;
@@ -2328,6 +2339,7 @@ per_component:
                 pounce_ok      = pounce_ok && !path_has_dotdot(path, pathlen);
                 trailing_slash = path_has_trailing_slash(path, pathlen);
                 nofollow_final = nofollow_req && !trailing_slash;
+                pounce_past    = 0;
                 i = 0;
                 continue;
             }
