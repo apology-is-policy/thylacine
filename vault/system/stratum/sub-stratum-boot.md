@@ -398,15 +398,22 @@ shape prints.
 
 What goes where is found out on the two bare trees, before the pivot and before the first mount: a walk
 through the namespace would cross into what is mounted by then. `sysdisk_plan` starts from the system's top
-directories. One that the pool has none of gets a place there, and it, like one that is empty in the
-pool, is mounted whole. One with something in it is a union, the pool's first, and what both have below is
-looked at in the same way, because a union has one level: the pool's `/lib/halcyon` would hide all of the
-system's. So the work is bounded by the directories that the host owner made: 47 below the top, 8 deep, with
-paths of 160 bytes. What is over the 47 or the 160, cannot be opened, or is no directory where the system has one stays in
+directories, and `sysdisk_top` says what becomes of each. `/lib`, `/etc`, `/manual` and `/deck` are unions, the pool's
+own first, which takes the creates (operator votes M151 and M158: a host owner's file goes in front of the
+system's). Any other (`/goroot`) is mounted whole; one that has something in it in the pool is a union as well. What
+the pool has none of gets a place there. A union has one level, so the pool's `/lib/halcyon` would hide all of the
+system's: what both have below is looked at in the same way. Below `/lib` and `/etc` (`SYSDISK_EACH`) the walk goes
+by the system's names and makes in the pool what it has none of; elsewhere it goes by the pool's, so that work is
+bounded by the directories that the host owner made. There is room for 47 below the top, 8 deep, with paths of 160
+bytes; the system's own are about a dozen (`shared()` in `tools/test-joey-sysdisk.py` counts them from
+`tools/people-image.list` and allows 32). A directory for which there is no mount left is not made, since an empty one
+without a union would hide the system's (`sysdisk_room`); neither is one that the pool cannot take, and the system's is
+seen there with a line that no file can go in front of it (`sysdisk_alone`). What the pool has and is over the 47 or the 160, cannot be opened, or is no directory where the system has one stays in
 front of the system's, which is not seen there (`sysdisk_left`). A directory 8 deep, one that does not say what is in it and
 one that joey may look for no name in are a union all the same, and a directory in them hides the system's of that name
-(`sysdisk_below`). Each has one line, and the start goes on, since nobody could mend it from inside. `tools/test-joey-sysdisk.py` runs the plan over two trees in memory. After
-the pivot `sysdisk_bind` mounts them, parents first, and the initrd's `lib/` goes in front of `/lib` then.
+(`sysdisk_below`). Each has one line, and the start goes on, since nobody could mend it from inside. A directory of the
+system's that cannot be read ends the start. `tools/test-joey-sysdisk.py` runs the plan over two trees in memory, and refuses each mount once. After
+the pivot `sysdisk_bind` mounts them (at a union two mounts, `sysdisk_mine`'s of the pool's own directory on itself with `MREPL|MCREATE`, then the system's `MAFTER`), parents first, and the initrd's `lib/` goes in front of `/lib` then.
 
 The mount is LOOSE, which is right for a disk that takes no writes. Its first check is the text of
 `/thylacine-version` on it against the initrd's: both have a number that was drawn for the bake. A step that

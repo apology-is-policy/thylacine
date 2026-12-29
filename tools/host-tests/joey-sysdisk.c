@@ -16,6 +16,7 @@
 #define T_ONOFOLLOW 0x20u
 #define T_MREPL    1
 #define T_MAFTER   4
+#define T_MCREATE  8
 #define T_WALK_CREATE_DMDIR 0x80000000u
 struct t_stat { unsigned char qid_type; };
 
@@ -63,9 +64,20 @@ static long give(struct tree *t, const char *path, int file) {
     }
     printf("no handle is left\n"); exit(2);
 }
+static struct tree *bin_t; static char bin_at[MAXPATH]; static int no_bin;    /* what is behind the programs of /bin */
 static long t_open(long at, const char *name, size_t len, unsigned flags) {
     char path[MAXPATH], kind;
-    if (at == T_WALK_OPEN_FROM_ROOT) return give(&initrd, "version", find(&initrd, "version", &kind));
+    if (at == T_WALK_OPEN_FROM_ROOT && !strcmp(name, "/bin/sh")) {
+        snprintf(path, sizeof(path), "%.*s/sh", MAXPATH - 4, bin_at);
+        return flags != (T_OPATH | T_ONOFOLLOW) || !bin_t || find(bin_t, path, &kind) == -1 ? -2 : give(bin_t, path, 0);
+    }
+    if (at == T_WALK_OPEN_FROM_ROOT && !strcmp(name, "/lib/shcompat") && find(&pool, name + 1, &kind) == -1) return -2;
+    if (at == T_WALK_OPEN_FROM_ROOT && !strncmp(name, "/bin/", 5)) return give(&initrd, "version", find(&initrd, "version", &kind));
+    if (at == T_WALK_OPEN_FROM_ROOT) {   /* behind the pivot: the pool's own is the first there */
+        snprintf(path, sizeof(path), "%.*s", (int)len - 1, name + 1);
+        if (flags != T_OPATH || find(&pool, path, &kind) == -1 || kind != '/') { fprintf(stderr, "%s: no directory of the pool's\n", path); bad = 1; return -2; }
+        return give(&pool, path, -1);
+    }
     if (len == 1 && name[0] == '.') return marked(handle[at].t, handle[at].path, '!') ? -13 : give(handle[at].t, handle[at].path, -1);
     for (size_t i = 0, part = 0; i < len; i++) if ((part = name[i] == '/' ? 0 : part + 1) > 255) return -22;
     snprintf(path, sizeof(path), "%s%s%.*s", handle[at].path, *handle[at].path ? "/" : "", (int)len, name);
@@ -143,9 +155,21 @@ static int t_fsync(long h, unsigned long data) {
     saved = handle[h].t == &pool && find(&pool, "var/lib/corvus", &kind) >= 0 && find(&pool, "being-made", &kind) == -1;
     return 0;
 }
+/* "behind": the pool's own takes the creates, and the system's is behind it. "bare": behind nothing. */
+static int mounts, no_mount;
 static long t_mount(const char *path, size_t len, long src, int flags) {
-    if (strlen(path) != len || strcmp(path + 1, handle[src].path) || handle[src].t != &sys) { fprintf(stderr, "%s: not from its place\n", path); bad = 1; }
-    say("%s %s\n", flags == T_MREPL ? "whole" : flags == T_MAFTER ? "behind" : "?", path); return 0;
+    static char mine[MAXPATH]; int own = flags == (T_MREPL | T_MCREATE);
+    if (len == 4 && !strcmp(path, "/bin")) {
+        if (flags != T_MAFTER) { fprintf(stderr, "/bin: not behind its programs\n"); bad = 1; }
+        if (no_bin) return -12;
+        bin_t = handle[src].t; snprintf(bin_at, sizeof(bin_at), "%s", handle[src].path);
+        return 0;
+    }
+    if (strlen(path) != len || strcmp(path + 1, handle[src].path) || handle[src].t != (own ? &pool : &sys)) { fprintf(stderr, "%s: not from its place\n", path); bad = 1; }
+    if (++mounts == no_mount) return -12;
+    if (!own) say("%s %s\n", flags == T_MREPL ? "whole" : flags != T_MAFTER ? "?" : strcmp(mine, path) ? "bare" : "behind", path);
+    snprintf(mine, sizeof(mine), "%s", own ? path : "");
+    return 0;
 }
 static void joey_put_line(const char *const *parts, size_t count) { for (size_t i = 0; i < count; i++) say("%s", parts[i]); }
 static const char *itoa_dec(long v, char *b, size_t n) { snprintf(b, n, "%ld", v); return b; }
@@ -160,7 +184,7 @@ static void fill(struct tree *t, const char *list) {
         p += n; while (*p == ' ') p++;
     }
 }
-#define SYS "thylacine-version=one lib/ lib/halcyon/ lib/halcyon/profile lib/halcyon/themes/ lib/halcyon/themes/a lib/ndb/ lib/ndb/local manual/ manual/1 etc/ etc/ssl/ etc/ssl/ca "
+#define SYS "thylacine-version=one lib/ lib/halcyon/ lib/halcyon/profile lib/halcyon/themes/ lib/halcyon/themes/a lib/ndb/ lib/ndb/local manual/ manual/1 etc/ etc/ssl/ etc/ssl/ca goroot/ goroot/bin/ goroot/bin/go "
 #define POOL "thylacine-version=mine lib/ lib/aurora/ lib/aurora/config etc/ var/ var/lib/ "
 #define SEEN "joey: the system's disk is in the tree: "
 static int look(long a, long b) {   /* as the start does it: nothing is asked of the pool beside another build's disk */
@@ -168,7 +192,7 @@ static int look(long a, long b) {   /* as the start does it: nothing is asked of
     return n < 0 ? -1 : sysdisk_look(a, b, text, n);
 }
 static void started(const char *name, int want_rc, const char *want) {
-    memset(&g_sysdisk, 0, sizeof(g_sysdisk)); said[0] = 0; step = saved = 0;
+    memset(&g_sysdisk, 0, sizeof(g_sysdisk)); said[0] = 0; step = saved = mounts = 0;
     fill(&initrd, "version=one"); memset(handle, 0, sizeof(handle));
     long a = give(&sys, "", -1), b = give(&pool, "", -1);
     int rc = look(a, b); if (rc == 0) rc = sysdisk_bind(a);
@@ -179,6 +203,16 @@ static void started(const char *name, int want_rc, const char *want) {
 }
 static void run(const char *name, const char *s, const char *p, int want_rc, const char *want) {
     fill(&sys, s); fill(&pool, p); started(name, want_rc, want);
+}
+/* The shell behind /bin, once the two trees are joined; `s` is NULL for an image whose system is in the pool. */
+static void shim(const char *name, const char *s, const char *p, const char *want) {
+    fill(&sys, s ? s : ""); fill(&pool, p); fill(&initrd, "version=one");
+    memset(&g_sysdisk, 0, sizeof(g_sysdisk)); memset(handle, 0, sizeof(handle)); step = mounts = 0; bin_t = NULL;
+    long a = give(&sys, "", -1), b = give(&pool, "", -1);
+    if (s && (look(a, b) || sysdisk_bind(a))) { bad = 1; fprintf(stderr, "FAIL %s: the trees are not joined\n", name); }
+    said[0] = 0; bin_shim(s ? a : -1);
+    int open = 0; for (int i = 1; i < HANDLES; i++) open += handle[i].used;
+    if (strcmp(said, want) || open != 2) { bad = 1; fprintf(stderr, "FAIL %s: %d handles: %s", name, open, said); }
 }
 static int by_name(const void *a, const void *b) { return strcmp(a, b); }
 static void holds(const char *name, const char *want) {   /* what the pool has, by name */
@@ -194,19 +228,43 @@ static char *many(const char *f, int n, const char *front) {
 }
 
 int main(void) {
-    run("a fresh pool", SYS, POOL, 0, "behind /lib\nwhole /manual\nwhole /etc\n" SEEN "2 directories whole, 1 behind the pool's own OK\n");
-#define MOUNTED "behind /lib\nwhole /manual\nwhole /etc\n" SEEN "2 directories whole, 1 behind the pool's own OK\n"
+#define B(path) "behind " path "\n"
+#define HALCYON B("/lib/halcyon") B("/lib/halcyon/themes")
+#define ETC B("/etc") B("/etc/ssl")
+#define GO "whole /goroot\n"
+#define TREE(whole, behind) SEEN whole " directories whole, " behind " behind the pool's own OK\n"
+#define MOUNTED B("/lib") HALCYON B("/lib/ndb") B("/manual") ETC GO TREE("1", "7")
+    run("a fresh pool", SYS, POOL, 0, MOUNTED);
+    /* Each mount refused: the start ends there, and says where. */
+    int all = mounts;
+    if (all != 15) { bad = 1; fprintf(stderr, "FAIL a fresh pool: %d mounts\n", all); }
+    for (int i = 1; i <= all; i++) {
+        static const char *const at[] = { "/lib", "/lib/halcyon", "/lib/halcyon/themes", "/lib/ndb", "/manual", "/etc", "/etc/ssl", "/goroot" };
+        static char want[1 << 10], name[64]; size_t n = 0; snprintf(name, sizeof(name), "mount %d is refused", i);
+        for (int k = 0; k < (i - 1) / 2; k++) n += (size_t)snprintf(want + n, sizeof(want) - n, "behind %s\n", at[k]);
+        snprintf(want + n, sizeof(want) - n, "joey: the system's disk: no mount at %s FAILED\n", at[(i - 1) / 2]);
+        no_mount = i; run(name, SYS, POOL, -1, want); no_mount = 0;
+    }
+#define SHELL "lib/shcompat/ lib/shcompat/sh@ "
+#define SHIM "joey: UM-6 /bin/sh shim "
+    shim("a shell of the system's", SYS SHELL, POOL, SHIM "mount OK (union /bin: devramfs + shcompat)\n");
+    shim("a shell in the pool", NULL, POOL SHELL, SHIM "mount OK (union /bin: devramfs + shcompat)\n");
+    shim("no shell on two disks", SYS, POOL, SHIM "SKIPPED (no /lib/shcompat)\n");
+    shim("no shell on one", NULL, POOL, SHIM "SKIPPED (no /lib/shcompat)\n");
+    shim("a shim without a shell", SYS "lib/shcompat/ ", POOL, SHIM "FAILED: no sh in it\n");
+    no_bin = 1; shim("no mount at /bin", SYS SHELL, POOL, SHIM "t_mount(/bin MAFTER) FAILED\n"); no_bin = 0;
 #define READY(was) "joey: the pool was " was " and has now what a first start needs OK\n"
-#define NOBODYS "etc/\nlib/\nlib/aurora/\nmanual/\nthylacine-version=one\ntmp/\nvar/\nvar/lib/\nvar/lib/corvus/\nvar/lib/corvus/unfounded=This system has no owner yet.\n\n"
+#define MADE "etc/\netc/ssl/\ngoroot/\nlib/\nlib/aurora/\nlib/halcyon/\nlib/halcyon/themes/\nlib/ndb/\nmanual/\nthylacine-version=one\ntmp/\nvar/\nvar/lib/\nvar/lib/corvus/\n"
+#define NOBODYS MADE "var/lib/corvus/unfounded=This system has no owner yet.\n\n"
     run("a new pool", SYS, "", 0, READY("empty") MOUNTED);
     holds("a new pool", NOBODYS);
     if (!saved) { bad = 1; fprintf(stderr, "FAIL a new pool: it was not saved when it was whole\n"); }
-    /* What the first start does to it before the first mount: the last two steps are the places of /manual and /etc. */
-    int steps = step - 2;
+    /* What the first start does to it before the first mount: the last seven steps make the places for what is mounted. */
+    int steps = step - 7;
     if (steps < 12) { bad = 1; fprintf(stderr, "FAIL a new pool: %d steps are too few\n", steps); }
     started("the second start", 0, MOUNTED);
     holds("the second start", NOBODYS);
-    for (volatile int i = 1; i <= steps; i++) {
+    for (volatile int i = 1; i <= steps + 7; i++) {
         static char name[64]; char kind; snprintf(name, sizeof(name), "a cut before step %d", i);
         fill(&sys, SYS); fill(&pool, "");
         cut_at = i;
@@ -216,6 +274,7 @@ int main(void) {
         int marked_new = find(&pool, "being-made", &kind) != -1;
         started(name, 0, marked_new ? READY("not finished") MOUNTED : left ? MOUNTED : READY("empty") MOUNTED);
         holds(name, NOBODYS);
+        if (i > steps) continue;
         /* The same step refused: the start ends there and says so, and the next one does it all. */
         snprintf(name, sizeof(name), "step %d is refused", i);
         fill(&pool, ""); refuse_at = i;
@@ -232,97 +291,112 @@ int main(void) {
         holds(name, NOBODYS);
     }
     run("the mark in a pool with an owner", SYS, "being-made thylacine-version=an-older-one-with-a-longer-text var/ var/lib/ var/lib/corvus/ var/lib/corvus/founded", 0, READY("not finished") MOUNTED);
-    holds("the mark in a pool with an owner", "etc/\nlib/\nlib/aurora/\nmanual/\nthylacine-version=one\ntmp/\nvar/\nvar/lib/\nvar/lib/corvus/\nvar/lib/corvus/founded\n");
+    holds("the mark in a pool with an owner", MADE "var/lib/corvus/founded\n");
 #define NEW_ENDS(what) "joey: the new pool: " what " FAILED\n"
     run("an owner beside the word for none", SYS, "being-made var/ var/lib/ var/lib/corvus/ var/lib/corvus/unfounded=before var/lib/corvus/system-wrap", 0, READY("not finished") MOUNTED);
-    holds("an owner beside the word for none", "etc/\nlib/\nlib/aurora/\nmanual/\nthylacine-version=one\ntmp/\nvar/\nvar/lib/\nvar/lib/corvus/\nvar/lib/corvus/system-wrap\nvar/lib/corvus/unfounded=before\n");
+    holds("an owner beside the word for none", MADE "var/lib/corvus/system-wrap\nvar/lib/corvus/unfounded=before\n");
     run("a name that begins like it", SYS, "being-made var/ var/lib/ var/lib/corvus/ var/lib/corvus/unfounded.old", 0, READY("not finished") MOUNTED);
-    holds("a name that begins like it", "etc/\nlib/\nlib/aurora/\nmanual/\nthylacine-version=one\ntmp/\nvar/\nvar/lib/\nvar/lib/corvus/\nvar/lib/corvus/unfounded.old\n");
+    holds("a name that begins like it", MADE "var/lib/corvus/unfounded.old\n");
     run("the mark, and an owner that nobody can see", SYS, "being-made var/ var/lib/ var/lib/corvus/ var/lib/corvus/! var/lib/corvus/founded", -1, NEW_ENDS("nobody can say whether the system has an owner"));
     run("a list of corvus's that breaks off", SYS, "being-made var/ var/lib/ var/lib/corvus/ var/lib/corvus/? var/lib/corvus/founded", -1, NEW_ENDS("nobody can say whether the system has an owner"));
     run("the mark, and a file in a directory's place", SYS, "being-made tmp", -1, NEW_ENDS("it takes no directory tmp"));
     run("a new pool that takes nothing", SYS, "+", -1, NEW_ENDS("it takes no file being-made"));
 #define UNREAD "joey: the pool cannot be read, so nobody can say whether it is new\n"
-    run("a pool whose top cannot be listed", SYS, "!", 0, UNREAD "whole /lib\nwhole /manual\nwhole /etc\n" SEEN "3 directories whole, 0 behind the pool's own OK\n");
-    run("a pool whose top breaks off", SYS, "?", 0, UNREAD "whole /lib\nwhole /manual\nwhole /etc\n" SEEN "3 directories whole, 0 behind the pool's own OK\n");
-    run("one file is no new pool", SYS, "mine", 0, "whole /lib\nwhole /manual\nwhole /etc\n" SEEN "3 directories whole, 0 behind the pool's own OK\n");
+    run("a pool whose top cannot be listed", SYS, "!", 0, UNREAD MOUNTED);
+    run("a pool whose top breaks off", SYS, "?", 0, UNREAD MOUNTED);
+    run("one file is no new pool", SYS, "mine", 0, MOUNTED);
     run("a new pool and another build's disk", "thylacine-version=two lib/", "", -1, "joey: the system's disk: it is of another build than this kernel's files FAILED\n");
-    run("a file of the owner's", SYS, POOL "lib/halcyon/ lib/halcyon/profile", 0,
-        "behind /lib\nbehind /lib/halcyon\nwhole /manual\nwhole /etc\n" SEEN "2 directories whole, 2 behind the pool's own OK\n");
-    run("an empty directory", SYS, POOL "lib/halcyon/", 0,
-        "behind /lib\nwhole /lib/halcyon\nwhole /manual\nwhole /etc\n" SEEN "3 directories whole, 1 behind the pool's own OK\n");
-    run("one that the system does not have", SYS, POOL "lib/mine/ lib/mine/a manual/ manual/2", 0,
-        "behind /lib\nbehind /manual\nwhole /etc\n" SEEN "1 directories whole, 2 behind the pool's own OK\n");
+    run("a file of the owner's", SYS, POOL "lib/halcyon/ lib/halcyon/profile", 0, MOUNTED);
+    run("one that the system does not have", SYS, POOL "lib/mine/ lib/mine/a manual/ manual/2 manual/mine/", 0, MOUNTED);
+    /* Below /manual and /deck only what the pool has too is a union, and nothing is made there. */
+    run("below the manual", SYS "manual/pictures/ manual/pictures/a deck/ deck/more/ deck/more/1", POOL "deck/ deck/more/", 0,
+        B("/lib") HALCYON B("/lib/ndb") B("/manual") ETC GO B("/deck") B("/deck/more") TREE("1", "9"));
+    holds("below the manual", "deck/\ndeck/more/\netc/\netc/ssl/\ngoroot/\nlib/\nlib/aurora/\nlib/aurora/config\nlib/halcyon/\nlib/halcyon/themes/\nlib/ndb/\nmanual/\nthylacine-version=mine\nvar/\nvar/lib/\n");
+#define BUT_GO B("/lib") HALCYON B("/lib/ndb") B("/manual") ETC
+    run("the deck", SYS "deck/ deck/1", POOL, 0, BUT_GO GO B("/deck") TREE("1", "8"));
+    run("an empty toolchain", SYS, POOL "goroot/", 0, MOUNTED);
+    run("a toolchain of the owner's", SYS, POOL "goroot/ goroot/bin/ goroot/mine", 0, BUT_GO B("/goroot") B("/goroot/bin") TREE("0", "9"));
 #define HIDDEN(what) "joey: the system's disk: " what ", so the system's is not seen there\n"
 #define BELOW(what) "joey: the system's disk: " what ", so a directory in it hides the system's of that name\n"
+#define ALONE(what) "joey: the system's disk: " what ", so no file can go in front of the system's there\n"
     run("a file in a directory's place", SYS, POOL "lib/halcyon", 0,
-        HIDDEN("the pool has something else at /lib/halcyon") "behind /lib\nwhole /manual\nwhole /etc\n" SEEN "2 directories whole, 1 behind the pool's own OK\n");
+        HIDDEN("the pool has something else at /lib/halcyon") B("/lib") B("/lib/ndb") B("/manual") ETC GO TREE("1", "5"));
     run("a link in a directory's place", SYS, POOL "lib/halcyon@ manual@", 0, HIDDEN("the pool has something else at /lib/halcyon")
-        HIDDEN("the pool has something else at /manual") "behind /lib\nwhole /etc\n" SEEN "1 directories whole, 1 behind the pool's own OK\n");
+        HIDDEN("the pool has something else at /manual") B("/lib") B("/lib/ndb") ETC GO TREE("1", "4"));
 #define N64 "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn"
-    run("a long name of the owner's own", SYS, POOL "lib/" N64 N64 N64 "/", 0,
-        "behind /lib\nwhole /manual\nwhole /etc\n" SEEN "2 directories whole, 1 behind the pool's own OK\n");
-    run("a long path that both have", SYS "lib/" N64 "/ lib/" N64 "/" N64 "/ lib/" N64 "/" N64 "/" N64 "/", POOL "lib/" N64 "/ lib/" N64 "/" N64 "/ lib/" N64 "/" N64 "/" N64 "/ ", 0,
-        HIDDEN("a path of the pool's is too long, in /lib/" N64 "/" N64) "behind /lib\nbehind /lib/" N64 "\nbehind /lib/" N64 "/" N64
-        "\nwhole /manual\nwhole /etc\n" SEEN "2 directories whole, 3 behind the pool's own OK\n");
-    run("one that cannot be listed", SYS, POOL "lib/halcyon/ lib/halcyon/!", 0,
-        BELOW("the pool's own cannot be listed: /lib/halcyon") "behind /lib\nbehind /lib/halcyon\nwhole /manual\nwhole /etc\n" SEEN "2 directories whole, 2 behind the pool's own OK\n");
-    run("one that breaks off", SYS, POOL "lib/ndb/ lib/ndb/a lib/ndb/?", 0,
-        BELOW("the pool's own cannot be listed: /lib/ndb") "behind /lib\nbehind /lib/ndb\nwhole /manual\nwhole /etc\n" SEEN "2 directories whole, 2 behind the pool's own OK\n");
-    run("one that breaks off at once", SYS, POOL "lib/ndb/ lib/ndb/? lib/ndb/a", 0,
-        BELOW("the pool's own cannot be listed: /lib/ndb") "behind /lib\nbehind /lib/ndb\nwhole /manual\nwhole /etc\n" SEEN "2 directories whole, 2 behind the pool's own OK\n");
+    run("a long name of the owner's own", SYS, POOL "lib/" N64 N64 N64 "/", 0, MOUNTED);
+#define LONG_ONES "lib/" N64 "/ lib/" N64 "/" N64 "/ lib/" N64 "/" N64 "/" N64 "/ "
+#define TO_THERE B("/lib") HALCYON B("/lib/ndb") B("/lib/" N64) B("/lib/" N64 "/" N64) B("/manual") ETC GO TREE("1", "9")
+    run("a long path that both have", SYS LONG_ONES, POOL LONG_ONES, 0, HIDDEN("a path is too long, in /lib/" N64 "/" N64) TO_THERE);
+    run("a long path that the pool has not", SYS LONG_ONES, POOL, 0, ALONE("a path is too long, in /lib/" N64 "/" N64) TO_THERE);
 #define N150 N64 N64 "nnnnnnnnnnnnnnnnnnnnnn"
     run("the longest path that there is room for", SYS "lib/" N150 "nnnn/", POOL "lib/" N150 "nnnn/", 0,
-        "behind /lib\nwhole /lib/" N150 "nnnn\nwhole /manual\nwhole /etc\n" SEEN "3 directories whole, 1 behind the pool's own OK\n");
-    run("one byte more", SYS "lib/" N150 "nnnnn/", POOL "lib/" N150 "nnnnn/", 0,
-        HIDDEN("a path of the pool's is too long, in /lib") "behind /lib\nwhole /manual\nwhole /etc\n" SEEN "2 directories whole, 1 behind the pool's own OK\n");
+        B("/lib") HALCYON B("/lib/ndb") B("/lib/" N150 "nnnn") B("/manual") ETC GO TREE("1", "8"));
+    run("one byte more", SYS "lib/" N150 "nnnnn/", POOL "lib/" N150 "nnnnn/", 0, HIDDEN("a path is too long, in /lib") MOUNTED);
+    /* By the system's names it does not matter that the pool's says nothing of its own. */
+    run("a list that nobody needs", SYS, POOL "lib/halcyon/ lib/halcyon/! lib/ndb/ lib/ndb/?", 0, MOUNTED);
+    run("one that cannot be listed", SYS, POOL "manual/ manual/!", 0, BELOW("the pool's own cannot be listed: /manual") MOUNTED);
+    run("one that breaks off", SYS, POOL "manual/ manual/a manual/?", 0, BELOW("the pool's own cannot be listed: /manual") MOUNTED);
+    static const char *const unlisted[] = { "goroot/ goroot/!", "goroot/ goroot/? goroot/a", "goroot/ goroot/a goroot/?" };
+    for (int i = 0; i < 3; i++) {
+        static char p[256]; snprintf(p, sizeof(p), "%s%s", POOL, unlisted[i]);
+        run("a toolchain that cannot be listed", SYS, p, 0, BELOW("the pool's own cannot be listed: /goroot") BUT_GO B("/goroot") TREE("0", "8"));
+    }
     run("one that cannot be looked at", SYS, POOL "lib/ndb/ lib/ndb/#", 0,
-        HIDDEN("the pool's own cannot be read: /lib/ndb") "behind /lib\nwhole /manual\nwhole /etc\n" SEEN "2 directories whole, 1 behind the pool's own OK\n");
+        HIDDEN("the pool's own cannot be read: /lib/ndb") B("/lib") HALCYON B("/manual") ETC GO TREE("1", "6"));
     run("one that no name is looked for in", SYS "lib/halcyon/more/ lib/halcyon/more/a ", POOL "lib/halcyon/ lib/halcyon/themes/ lib/halcyon/more/ lib/halcyon/% lib/ndb/ lib/ndb/a", 0,
-        BELOW("the pool's own cannot be looked into: /lib/halcyon") "behind /lib\nbehind /lib/halcyon\nbehind /lib/ndb\nwhole /manual\nwhole /etc\n" SEEN "2 directories whole, 3 behind the pool's own OK\n");
+        BELOW("the pool's own cannot be looked into: /lib/halcyon") B("/lib") B("/lib/halcyon") B("/lib/ndb") B("/manual") ETC GO TREE("1", "6"));
     run("a pool that no name is looked for in", SYS, POOL "%", 0, UNREAD HIDDEN("the pool's own cannot be read: /lib") HIDDEN("the pool's own cannot be read: /manual")
-        HIDDEN("the pool's own cannot be read: /etc") SEEN "0 directories whole, 0 behind the pool's own OK\n");
-    run("a pool that takes no directory", SYS, "+ lib/ lib/a", 0, HIDDEN("the pool takes no directory /manual") HIDDEN("the pool takes no directory /etc")
-        "behind /lib\n" SEEN "0 directories whole, 1 behind the pool's own OK\n");
+        HIDDEN("the pool's own cannot be read: /etc") HIDDEN("the pool's own cannot be read: /goroot") TREE("0", "0"));
+    run("a pool that takes no directory", SYS, "+ lib/ lib/a", 0, ALONE("the pool takes no directory /lib/halcyon") ALONE("the pool takes no directory /lib/ndb")
+        HIDDEN("the pool takes no directory /manual") HIDDEN("the pool takes no directory /etc") HIDDEN("the pool takes no directory /goroot") B("/lib") TREE("0", "1"));
     run("nine deep", SYS "lib/x/ lib/x/x/ lib/x/x/x/ lib/x/x/x/x/ lib/x/x/x/x/x/ lib/x/x/x/x/x/x/ lib/x/x/x/x/x/x/x/ lib/x/x/x/x/x/x/x/x/",
         POOL "lib/x/ lib/x/x/ lib/x/x/x/ lib/x/x/x/x/ lib/x/x/x/x/x/ lib/x/x/x/x/x/x/ lib/x/x/x/x/x/x/x/ lib/x/x/x/x/x/x/x/x/", 0,
-        BELOW("the pool shares directories too deep down, at /lib/x/x/x/x/x/x/x") "behind /lib\nbehind /lib/x\nbehind /lib/x/x\nbehind /lib/x/x/x\nbehind /lib/x/x/x/x\n"
-        "behind /lib/x/x/x/x/x\nbehind /lib/x/x/x/x/x/x\nbehind /lib/x/x/x/x/x/x/x\nwhole /manual\nwhole /etc\n" SEEN "2 directories whole, 8 behind the pool's own OK\n");
+        BELOW("the pool shares directories too deep down, at /lib/x/x/x/x/x/x/x") B("/lib") HALCYON B("/lib/ndb") B("/lib/x") B("/lib/x/x") B("/lib/x/x/x")
+        B("/lib/x/x/x/x") B("/lib/x/x/x/x/x") B("/lib/x/x/x/x/x/x") B("/lib/x/x/x/x/x/x/x") B("/manual") ETC GO TREE("1", "14"));
 
-    /* 60 that both have, over more than one read of the directory: 47 beside /lib itself have room, and the top's always do. */
-    static char want[1 << 15]; size_t at = 0;
-    for (int i = 47; i < 60; i++) at += (size_t)snprintf(want + at, sizeof(want) - at, "joey: the system's disk: the pool shares too many directories, at /lib/a-directory-that-both-have-%d, so the system's is not seen there\n", i);
-    at += (size_t)snprintf(want + at, sizeof(want) - at, "behind /lib\n");
-    for (int i = 0; i < 47; i++) at += (size_t)snprintf(want + at, sizeof(want) - at, "whole /lib/a-directory-that-both-have-%d\n", i);
-    snprintf(want + at, sizeof(want) - at, "whole /manual\nwhole /etc\n" SEEN "49 directories whole, 1 behind the pool's own OK\n");
-    run("more than there is room for", many("lib/a-directory-that-both-have-%d/ lib/a-directory-that-both-have-%d/x ", 60, SYS),
-        many("lib/a-directory-that-both-have-%d/ ", 60, POOL), 0, want);
+    /* 60 below /lib, over more than one read of the directory: 47 beside /lib itself have room, and the top's always do. The
+     * pool's own hides the system's where there is no room, and where it has none it gets none. */
+#define TOPS "thylacine-version=one lib/ manual/ manual/1 etc/ etc/a goroot/ goroot/a "
+    static char want[1 << 15], s[1 << 15], p[1 << 15];
+    for (int has = 1; has >= 0; has--) {
+        size_t at = 0; char kind;
+        for (int i = 47; i < 60; i++) at += (size_t)snprintf(want + at, sizeof(want) - at, has
+            ? HIDDEN("the pool shares too many directories, at /lib/a-directory-that-both-have-%d") : ALONE("it has too many directories, at /lib/a-directory-that-both-have-%d"), i);
+        at += (size_t)snprintf(want + at, sizeof(want) - at, B("/lib"));
+        for (int i = 0; i < 47; i++) at += (size_t)snprintf(want + at, sizeof(want) - at, B("/lib/a-directory-that-both-have-%d"), i);
+        snprintf(want + at, sizeof(want) - at, B("/manual") B("/etc") GO TREE("1", "50"));
+        run(has ? "more than there is room for" : "more than there is room for, and the pool has none", many("lib/a-directory-that-both-have-%d/ lib/a-directory-that-both-have-%d/x ", 60, TOPS),
+            many("lib/a-directory-that-both-have-%d/ ", has ? 60 : 0, POOL), 0, want);
+        if (find(&pool, "lib/a-directory-that-both-have-46", &kind) == -1 || (find(&pool, "lib/a-directory-that-both-have-47", &kind) == -1) == has) {
+            bad = 1; fprintf(stderr, "FAIL more than there is room for: the pool has the wrong ones\n");
+        }
+    }
 
-    /* The same with a file in each: the pool's are in front. */
-    at = 0;
-    for (int i = 47; i < 49; i++) at += (size_t)snprintf(want + at, sizeof(want) - at, "joey: the system's disk: the pool shares too many directories, at /lib/d%d, so the system's is not seen there\n", i);
-    at += (size_t)snprintf(want + at, sizeof(want) - at, "behind /lib\n");
-    for (int i = 0; i < 47; i++) at += (size_t)snprintf(want + at, sizeof(want) - at, "behind /lib/d%d\n", i);
-    snprintf(want + at, sizeof(want) - at, "whole /manual\nwhole /etc\n" SEEN "2 directories whole, 48 behind the pool's own OK\n");
-    run("more that both have files in", many("lib/d%d/ lib/d%d/x ", 49, SYS), many("lib/d%d/ lib/d%d/mine ", 49, POOL), 0, want);
-
-    /* What is below the top has taken all that it may: 16 more have room at the top, in front of or whole, and no more. */
-    at = (size_t)snprintf(want, sizeof(want), "behind /lib\n");
-    for (int i = 0; i < 47; i++) at += (size_t)snprintf(want + at, sizeof(want) - at, "whole /lib/d%d\n", i);
-    for (int i = 0; i < 16; i++) at += (size_t)snprintf(want + at, sizeof(want) - at, "behind /t%d\n", i);
-    snprintf(want + at, sizeof(want) - at, SEEN "47 directories whole, 17 behind the pool's own OK\n");
-    static char s[1 << 15], p[1 << 15];
+    /* What is below the top has taken all that it may: 16 more have room at the top, behind the pool's or whole, and no more. */
+    size_t at = (size_t)snprintf(want, sizeof(want), B("/lib"));
+    for (int i = 0; i < 47; i++) at += (size_t)snprintf(want + at, sizeof(want) - at, B("/lib/d%d"), i);
+    for (int i = 0; i < 16; i++) at += (size_t)snprintf(want + at, sizeof(want) - at, B("/t%d"), i);
+    snprintf(want + at, sizeof(want) - at, TREE("0", "64"));
     snprintf(s, sizeof(s), "%s", many("lib/d%d/ lib/d%d/x ", 47, "thylacine-version=one lib/ ")); snprintf(p, sizeof(p), "%s", many("lib/d%d/ ", 47, "lib/ "));
     size_t sn = strlen(s), pn = strlen(p);
     snprintf(s + sn, sizeof(s) - sn, "%s", many("t%d/ t%d/x ", 16, "")); snprintf(p + pn, sizeof(p) - pn, "%s", many("t%d/ t%d/mine ", 16, ""));
     run("a top that is full", s, p, 0, want);
     snprintf(s + sn, sizeof(s) - sn, "%s", many("t%d/ t%d/x ", 17, ""));
     run("one more at the top", s, p, -1, "joey: the system's disk: it has too many directories at its top, at /t16 FAILED\n");
+    static char full[1 << 15]; snprintf(full, sizeof(full), HIDDEN("the pool shares too many directories, at /t16") "%s", want);
+    size_t end = strlen(p);
+    snprintf(p + end, sizeof(p) - end, "t16/ ");
+    run("one more at the top, and the pool has it", s, p, 0, full);
+    snprintf(p + end, sizeof(p) - end, "t16/ t16/mine ");
+    run("one more at the top, with a file in it", s, p, 0, full);
 
 #define ENDS(what) "joey: the system's disk: " what " FAILED\n"
     run("the system's top cannot be read", SYS "!", POOL, -1, ENDS("its top cannot be read"));
     run("the system's top breaks off", SYS "?", POOL, -1, ENDS("its top cannot be read"));
     run("a directory of the system's cannot be read", SYS "lib/ndb/#", POOL "lib/halcyon/ lib/ndb/", -1, ENDS("a directory of its own cannot be read, in /lib"));
+    run("a directory of the system's cannot be listed", SYS "lib/ndb/!", POOL, -1, ENDS("a directory of its own cannot be listed: /lib/ndb"));
+    run("a list of the system's breaks off", SYS "etc/ssl/?", POOL, -1, ENDS("a directory of its own cannot be listed: /etc/ssl"));
     run("another build's", "thylacine-version=two lib/", POOL, -1, ENDS("it is of another build than this kernel's files"));
     run("a longer text", "thylacine-version=one, lib/", POOL, -1, ENDS("it is of another build than this kernel's files"));
     run("no text", "thylacine-version= lib/", POOL, -1, ENDS("it does not say what it is"));

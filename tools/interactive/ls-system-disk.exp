@@ -1,16 +1,16 @@
 #!/usr/bin/expect -f
 # ls-system-disk -- the system's files are on a disk of their own, and the host owner's come first
-# (docs/SYSTEM-DISK-DESIGN.md 5).
+# (docs/SYSTEM-DISK-DESIGN.md 5 and 7.6).
 #
-#   boot 1  the start puts the system's disk into the tree. A file of /lib/halcyon is the system's, a
-#           whole directory (/manual) is there, and nobody makes a file in either.
-#   pool    the host owner gets a /lib/halcyon/profile of their own (tools/pool-edit.sh).
-#   boot 2  theirs is found, and the rest of /lib/halcyon is still the system's.
-#   pool    it is taken away again, and its directory stays, empty.
-#   boot 3  the system's is back. Who holds the authority to write to any file (imperium dac) writes to one of
-#           the pool's, and is told of one on the system's disk that its file system is read-only.
+#   boot 1  the start puts the system's disk into the tree. A file of /lib/halcyon is the system's, /manual is
+#           there, and an ordinary user makes a file in neither. A shell with imperium's `dac` does (7.6): a copy
+#           beside the system's file, renamed to its name, is found in place of it by everybody. A directory is
+#           made too, and the system's own file cannot be written to. The ordinary user cannot remove the new one.
+#   boot 2  after a power cut the same places are shared, the owner's file is still the one that is found, and the
+#           rest of /lib/halcyon is still the system's. It is removed, and the system's is back at once; that one
+#           cannot be removed. The same shell writes to one of the pool's own files.
 #
-# The disk has the same bytes after the three as before them. A power cut ends each of them.
+# The disk has the same bytes after the two as before them.
 
 set ::env(THYLACINE_ACCEL) hvf
 
@@ -59,20 +59,10 @@ proc profile {phase} {
 
 proc log_in {} { lc_login michael correct-horse-battery-staple-v1 }
 
-# A mode keeps an ordinary user from writing, so it says nothing of the disk. This asks as one whom no mode keeps.
-proc write_by_authority {} {
-    lc_send "imperium dac"
-    lc_expect "as pid" "the request is posted"
-    lc_raw_send "\001b" "the SAK"
-    lc_expect "cons: SAK (episode)" "the trusted path opens"
-    lc_expect "imperium key: " "the key is asked for"
-    lc_raw_send "imperium-key-michael-v1\r" "the key"
-    lc_expect "Authority conferred to the requesting process." "the key is the right one"
-    lc_raw_send "\r" "Enter closes the panel"
-    lc_expect "imperium: conferred" "the grant is redeemed"
-    lc_expect "Thylacine textual shell" "the shell with the authority"
-    lc_run_expect "echo by-the-owner | tee -a /thylacine-version | tr a-z A-Z; tail -n 1 /thylacine-version | tr y Y" "bY-the-owner"
-    lc_run_expect "echo by-the-owner | tee -a /lib/ndb/local" "read-only file system"
+# One command, and how it ended: 0 is right, and anything else is what `want` says.
+proc ends {cmd want} { lc_run_expect "$cmd; echo word-\$status | tr a-z A-Z" "WORD- $want" }
+
+proc leave {} {
     lc_send "exit"
     lc_expect "imperium: relinquished" "the shell with the authority ends"
 }
@@ -81,39 +71,45 @@ set before [sum_of $system]
 
 lc_boot
 lassign [in_the_tree "boot 1"] whole behind
-if {$whole < 1 || $behind < 1} { lc_fail "a fresh pool shares /lib with the system and has no /manual: $whole and $behind" }
+if {$behind < 7} { lc_fail "/lib, /etc, /manual and what is below the first two are shared: $behind" }
 log_in
 set its [profile "boot 1"]
 if {$its ni {LEGACY INSTRUMENT}} { lc_fail "the system's $F is one of two words, and not $its" }
 lc_run_expect "ls /manual" "02-first-start"
-foreach dir {/lib/halcyon /manual} {
-    lc_run_expect "echo mine > $dir/mine; echo word-\$status | tr a-z A-Z" "WORD- 1"
-}
-lc_cut_power "boot 1"
+foreach dir {/lib/halcyon /manual} { ends "echo mine > $dir/mine" 1 }
+ends "echo the-owners > /tmp/one" 0
+ends "echo another > /tmp/two" 0
 
-set file [file join [file dirname [lc_pool]] system-disk.profile]
-set f [open $file w]; puts $f "the-owners"; close $f
-lc_disk "the host owner has a $F of their own" "mkdir /lib/halcyon" "write $F $file"
-file delete $file
+lc_elevate dac CAP_DAC_OVERRIDE
+lc_run_expect "echo over | tee -a $F" "read-only file system"
+ends "cp /tmp/one $F.new" 0
+lc_run_expect "stat $F.new | tr a-z A-Z" "UID: SYSTEM"
+ends "mv $F.new $F" 0
+ends "mkdir /manual/mine" 0
+# This one is on the disk when mv says so, and so is all that was done to the pool before it.
+ends "mv /tmp/two /lib/halcyon/mine" 0
+leave
+if {[profile "boot 1, the owner's"] ne "THE-OWNERS"} { lc_fail "the owner's own file does not come first" }
+ends "rm $F" 1
+lc_cut_power "boot 1"
 
 lc_boot
 lassign [in_the_tree "boot 2"] whole2 behind2
-if {$whole2 != $whole || $behind2 != $behind + 1} { lc_fail "one more directory is shared, and none is lost: $whole2 and $behind2 after $whole and $behind" }
+if {$whole2 != $whole || $behind2 != $behind} { lc_fail "the same places are shared after a restart: $whole2 and $behind2 after $whole and $behind" }
 log_in
-if {[profile "boot 2"] ne "THE-OWNERS"} { lc_fail "the host owner's own file does not come first" }
+if {[profile "boot 2"] ne "THE-OWNERS"} { lc_fail "the owner's own file is gone after a restart" }
 lc_run_expect "ls /lib/halcyon | tr a-z A-Z" "THEMES"
-lc_run_expect "cat /lib/halcyon/themes/nightjar.toml > /dev/null; echo word-\$status | tr a-z A-Z" "WORD- 0"
-lc_cut_power "boot 2"
+ends "cat /lib/halcyon/themes/nightjar.toml > /dev/null" 0
+lc_run_expect "cat /lib/halcyon/mine | tr a-z A-Z" "ANOTHER"
 
-lc_disk "it is taken away, and its directory stays" "rm $F"
-lc_boot
-lassign [in_the_tree "boot 3"] whole3 behind3
-if {$whole3 != $whole + 1 || $behind3 != $behind} { lc_fail "an empty directory of the pool's hides nothing: $whole3 and $behind3 after $whole and $behind" }
-log_in
-if {[profile "boot 3"] ne $its} { lc_fail "the system's file is not back" }
-write_by_authority
+lc_elevate dac CAP_DAC_OVERRIDE
+ends "rm $F" 0
+lc_run_expect "rm $F" "read-only file system"
+lc_run_expect "echo by-the-owner | tee -a /thylacine-version | tr a-z A-Z; tail -n 1 /thylacine-version | tr y Y" "bY-the-owner"
+leave
+if {[profile "boot 2, removed"] ne $its} { lc_fail "the system's file is not back" }
 lc_quit
 
 if {[sum_of $system] ne $before} { lc_fail "the system's disk has other bytes than before" }
-lc_pass "ls-system-disk: the host owner's files come before the system's, and nothing wrote to the system's disk"
+lc_pass "ls-system-disk: the host owner makes files that come before the system's, and nothing wrote to the system's disk"
 exit 0
