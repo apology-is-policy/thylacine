@@ -752,6 +752,144 @@ fn bad_providers_identify_the_property_before_launch() {
     });
 }
 
+fn refusal(t: &Tree, ask: bool) -> String {
+    let (rc, run) = start(t, if ask { "board-ask" } else { "board-bad" }, 16, 6, false);
+    assert!(rc == 1 && run.launches.is_empty() && !run.published);
+    event(|l| l.messages.clone())
+}
+
+#[test]
+fn no_host_explains_the_search() {
+    let mut t = ram();
+    let roots = t.dirs.get_mut("").unwrap();
+    roots.retain(|name| name != "emmc2-bus@fe000000");
+    assert!(refusal(&t, false).contains("no emmc2-bus or emmc2bus under /hw"));
+
+    let mut t = ram();
+    t.dirs.get_mut(BUS).unwrap().clear();
+    assert!(refusal(&t, false).contains(&format!("no children under /hw{BUS}")));
+
+    let mut t = ram();
+    let key = format!("{NODE}/compatible");
+    t.props.remove(&key);
+    assert!(refusal(&t, false).contains(&format!("missing /hw{key}")));
+    for path in [format!("{BUS}/status"), format!("{NODE}/status"), key] {
+        let mut t = ram();
+        t.props.insert(path.clone(), vec![27, 0, 10, 255]);
+        let text = refusal(&t, false);
+        assert!(text.contains(&format!("/hw{path} has 4 bytes, starts [1b, 00, 0a, ff]")));
+        assert!(!text.contains('\x1b'));
+        t.props.insert(path.clone(), vec![27; 4097]);
+        let text = refusal(&t, false);
+        assert!(text.contains(&format!("cannot read /hw{path}")));
+        assert!(!text.contains("no enabled EMMC2 host"));
+    }
+}
+
+#[test]
+fn skipped_siblings_stay_quiet_on_success() {
+    let mut t = ram();
+    for child in ["off", "different", "missing"] {
+        t.dirs.get_mut(BUS).unwrap().insert(0, child.into());
+        t.dirs.insert(format!("{BUS}/{child}"), vec![]);
+    }
+    t.props
+        .insert(format!("{BUS}/off/status"), b"disabled\0".to_vec());
+    t.props
+        .insert(format!("{BUS}/different/compatible"), vec![27; 4096]);
+    let (rc, r) = start(&t, "board-ok", 16, 6, false);
+    assert!(rc == 0 && r.published);
+    assert!(!event(|l| l.messages.contains(&format!("/hw{BUS}/"))));
+    t.props
+        .insert(format!("{NODE}/status"), b"disabled\0".to_vec());
+    let text = refusal(&t, false);
+    for field in [
+        "off/status",
+        "different/compatible",
+        "missing/compatible",
+        "mmc@7e340000/status",
+    ] {
+        assert!(text.contains(&format!("/hw{BUS}/{field}")), "{field}");
+    }
+    assert!(text.contains("4096 bytes"));
+    assert_eq!(text.matches("1b").count(), 32);
+}
+
+#[test]
+fn report_limit_does_not_limit_discovery() {
+    let mut t = ram();
+    // Two extra buses before the real one. A global bound on remembered
+    // lines must neither hide a valid host nor restart at the next bus.
+    for bus in ["emmc2bus@a", "emmc2-bus@b"] {
+        t.dirs.get_mut("").unwrap().insert(0, bus.into());
+        for key in ["compatible", "#address-cells", "#size-cells", "ranges"] {
+            t.props.insert(
+                format!("/{bus}/{key}"),
+                t.props[&format!("{BUS}/{key}")].clone(),
+            );
+        }
+        let children: Vec<_> = (0..130).map(|i| format!("other@{i}")).collect();
+        for child in &children {
+            t.dirs.insert(format!("/{bus}/{child}"), vec![]);
+        }
+        t.dirs.insert(format!("/{bus}"), children);
+    }
+    let (rc, r) = start(&t, "board-ok", 16, 6, false);
+    assert!(rc == 0 && r.published);
+    assert!(!event(
+        |l| l.messages.contains("other@") || l.messages.contains("omitted")
+    ));
+    t.props.remove(&format!("{NODE}/compatible"));
+    let text = refusal(&t, false);
+    assert_eq!(text.matches("missing /hw/emmc2").count(), 256);
+    assert!(text.contains("5 more EMMC2 candidates omitted"));
+}
+
+#[test]
+fn rejected_phandles_show_the_property_and_bytes() {
+    let mailbox = "/soc/mailbox@7e00b880";
+    let key = format!("{mailbox}/phandle");
+    let linux = format!("{mailbox}/linux,phandle");
+    let mut t = ram();
+    t.props.insert(linux.clone(), cells(&[0x32]));
+    let text = refusal(&t, true);
+    for (name, value) in [(&key, "31"), (&linux, "32")] {
+        assert!(text.contains(&format!(
+            "/hw{name} has 4 bytes, starts [00, 00, 00, {value}]"
+        )));
+    }
+
+    for name in [&key, &linux] {
+        for bytes in [vec![27, 10], vec![], cells(&[0]), cells(&[u32::MAX])] {
+            let mut t = ram();
+            t.props.remove(&key);
+            t.props.insert(name.clone(), bytes.clone());
+            let text = refusal(&t, true);
+            let line = format!("/hw{name} has {} bytes, starts {bytes:02x?}", bytes.len());
+            assert!(text.contains(&line));
+            assert!(!text.contains('\x1b'));
+        }
+    }
+
+    let mut t = ram();
+    t.props.insert(linux.clone(), cells(&[0x31]));
+    assert!(board::diagnostic(&t).is_ok());
+    t.props.remove(&key);
+    assert!(board::diagnostic(&t).is_ok());
+    t.props.insert("/chosen/phandle".into(), cells(&[0x31]));
+    let text = refusal(&t, true);
+    for field in ["/chosen/phandle", &linux] {
+        assert!(text.contains(&format!("/hw{field} has 4 bytes, starts [00, 00, 00, 31]")));
+    }
+    assert!(!text.contains(&format!("/hw{key} has")));
+    t.props.insert(key.clone(), cells(&[0x31]));
+    let text = refusal(&t, true);
+    assert!(text.contains(&format!("/hw{key} has")));
+    assert!(text.contains(&format!("/hw{linux} has")));
+    t.props.insert(linux.clone(), vec![0; 4097]);
+    assert!(refusal(&t, true).contains(&format!("cannot read /hw{linux}")));
+}
+
 #[test]
 fn query_reports_late_soc_rows_with_a_bound() {
     let mut t = ram();

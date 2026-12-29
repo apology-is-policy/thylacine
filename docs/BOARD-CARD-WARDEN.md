@@ -437,7 +437,17 @@ exception is `/soc/ranges`, up to 64 bytes. This covers all three
 16-byte rows in the scan. For a rejected slot translation keep both the bus
 `ranges` and the controller `reg` lines. Compare with the tree passed
 to this boot. The Linux tree is a wiring reference. Its phandle numbers
-need not match.
+need not match. For a malformed, reserved, conflicting or duplicate
+identifier, keep the lines for each supplied spelling (`phandle` or
+`linux,phandle`). A duplicate includes both defining nodes.
+
+If Warden reports `no enabled EMMC2 host`, look above it for the search
+result. A missing bus and an empty bus have distinct messages. For a
+disabled bus or controller, check its `status`. For another controller,
+check its `compatible`, which can also be absent. Warden saves the first
+256 explanations across all candidate buses and counts any further
+omissions. It still searches past that limit. With a matching host the
+skips stay quiet.
 
 ### Then compare without writing
 
@@ -534,7 +544,7 @@ python3 -B tools/board-read-ramfs.py --qemu --check written read-qemu.cpio
 
 Keep the full cardfs report with the reader verdict. RIGHT means the
 tested bytes matched under the required supervision. A separate question
-is whether the slot needed recovery. Require the revised round 57B report
+is how the slot handled requests. Require the revised round 57C report
 before drawing that conclusion. Save the reported clock ceiling and
 line count. A clean final line looks like this (the numbers can vary).
 
@@ -542,16 +552,24 @@ line count. A clean final line looks like this (the numbers can vary).
 cardfs: no request had to be repeated, at 50000 kHz at most over 4 line(s)
 ```
 
-A line starting `cardfs: NOT CLEAN, at` records fallback or recovery
-even with RIGHT. Save the reason for falling back to one data line at
-25 MHz, the recovery count and the last cause when present. The count
-includes repeated transfers, recovered CMD8 loss, driver-issued stops
-(CMD12) and command CRC errors after reads. Several symptoms can count
-as one recovery. A missing or incomplete report leaves this unknown.
+A line starting `cardfs: NOT CLEAN, at` can report three conditions
+together. Keep the line even on VOID.
 
-Earlier builds could print the no-retries message after fallback or
-recovery. Every read packer now checks both message bodies in cardfs.
-These markers cannot prove the report ran or qualify the bus for writes.
+* Fallback to one data line at 25 MHz includes its cause.
+* `N request(s) failed for good` counts each attempted request that
+  ended in error once, even if the client shut down normally after
+  EIO. Save the last cause. Requests refused before the transfer, such
+  as an out-of-range request or one after known card loss, do not count.
+* The recovery count and last cause cover successful retries, recovered
+  CMD8 loss, driver-issued stops (CMD12) and command CRC errors after
+  reads. Several symptoms can count as one recovery.
+
+Earlier builds could report a clean slot after fallback or recovery,
+and 57B could still do so after a permanent failure. The reader no
+longer echoes the verdicts. Every read packer checks for the clean,
+NOT CLEAN and permanent failure messages in cardfs itself. These
+markers cannot prove the report ran or qualify the bus for writes.
+A missing or incomplete report leaves slot health unknown.
 
 Keep `written` with that card. Only the line containing its salt and
 sector counts enters the archive as `/board-read.card` with mode 0444.
@@ -810,6 +828,8 @@ On this revision the Linux Pi passed 8 query and 9 read packaging tests,
 controller and cardfs tests. This included both host cases named above.
 
 ### Review 57B, Linux builds on 29 December
+
+These hashes predate 57C. Keep them for comparison only.
 
 At `5a1bd7507` Astra checked Leda's `1d089de21` and the Warden and
 packer changes together on ARM64 Linux. Rust 1.98.1 (`48a229cea`)

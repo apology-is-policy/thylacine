@@ -25,10 +25,11 @@ import mkcpio  # noqa: E402
 # tree. Markers catch accidental substitution, they do not authenticate code.
 COMMON = (
     ("bin/joey", "board-read", (b"board-read:", b"/bin/warden", b"/board-read.card")),
-    # Text::line adds the prefix at runtime. The earlier, incomplete
-    # report also had the positive marker. Require both in cardfs.
+    # Text::line adds the prefix at runtime. Older reports had both
+    # verdicts but could call a request that failed every try clean.
     ("bin/cardfs", "cardfs", (b"cardfs:", b"/srv/card", b"read-only",
-                              b"no request had to be repeated", b"NOT CLEAN, at ")),
+                              b"no request had to be repeated", b"NOT CLEAN, at ",
+                              b"request(s) failed for good")),
     ("bin/power-key", "power-key", (b"power-key:", b"/ctl/power")),
 )
 PROFILES = {

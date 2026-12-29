@@ -63,7 +63,26 @@ fn cells(t: &impl Tree, path: &str, expected: &[u32]) -> Result<()> {
 // A phandle is local to this tree. Resolve every referenced provider
 // unambiguously, including against duplicate definitions outside /soc.
 // Bound both work and memory. Never open a path taken from a property.
-struct Links(Vec<(u32, String)>);
+struct Links(Vec<Link>);
+
+struct Link {
+    node: String,
+    id: u32,
+    standard: bool,
+    linux: bool,
+}
+
+// A duplicate is only known after sorting. The validated four-byte
+// values round-trip exactly. Remember which names actually supplied
+// them so even a linux,phandle alone is reported at its own path.
+fn show_ids(node: &str, standard: Option<&[u8]>, linux: Option<&[u8]>) {
+    if let Some(raw) = standard {
+        mismatch(&format!("{node}/phandle"), raw);
+    }
+    if let Some(raw) = linux {
+        mismatch(&format!("{node}/linux,phandle"), raw);
+    }
+}
 
 impl Links {
     fn read(t: &impl Tree) -> Result<Self> {
@@ -71,22 +90,28 @@ impl Links {
         let mut links = Vec::new();
         let mut nodes = 1;
         while let Some(path) = todo.pop() {
-            let a = t.prop(&format!("{path}/phandle"))?;
-            let b = t.prop(&format!("{path}/linux,phandle"))?;
-            if a.is_some() && b.is_some() && a != b {
-                say!("warden: conflicting phandles at /hw{}", path);
-                return Err("conflicting phandles");
-            }
+            let a = t.checked_prop(&format!("{path}/phandle"))?;
+            let b = t.checked_prop(&format!("{path}/linux,phandle"))?;
+            let (a, b) = (a.as_deref(), b.as_deref());
             if let Some(raw) = a.or(b) {
+                if a.is_some() && b.is_some() && a != b {
+                    show_ids(&path, a, b);
+                    return Err("conflicting phandles");
+                }
                 let id = u32::from_be_bytes(raw.try_into().map_err(|_| {
-                    say!("warden: bad phandle at /hw{}", path);
+                    show_ids(&path, a, b);
                     "bad phandle"
                 })?);
                 if id == 0 || id == u32::MAX {
-                    say!("warden: reserved phandle at /hw{}", path);
+                    show_ids(&path, a, b);
                     return Err("reserved phandle");
                 }
-                links.push((id, path.clone()));
+                links.push(Link {
+                    node: path.clone(),
+                    id,
+                    standard: a.is_some(),
+                    linux: b.is_some(),
+                });
             }
             for name in t.dirs(&path)? {
                 card::component(&name)?;
@@ -97,13 +122,16 @@ impl Links {
                 todo.push(format!("{path}/{name}"));
             }
         }
-        links.sort_unstable_by_key(|e| e.0);
-        if let Some(pair) = links.windows(2).find(|p| p[0].0 == p[1].0) {
-            say!(
-                "warden: duplicate phandle at /hw{} and /hw{}",
-                pair[0].1,
-                pair[1].1
-            );
+        links.sort_unstable_by_key(|e| e.id);
+        if let Some(pair) = links.windows(2).find(|p| p[0].id == p[1].id) {
+            for link in pair {
+                let bytes = link.id.to_be_bytes();
+                show_ids(
+                    &link.node,
+                    link.standard.then_some(bytes.as_slice()),
+                    link.linux.then_some(bytes.as_slice()),
+                );
+            }
             return Err("ambiguous CM4 provider");
         }
         Ok(Self(links))
@@ -113,8 +141,8 @@ impl Links {
         provider_node(t, node, compat)?;
         self.0
             .iter()
-            .find(|e| e.1 == node)
-            .map(|e| e.0)
+            .find(|e| e.node == node)
+            .map(|e| e.id)
             .ok_or_else(|| {
                 say!("warden: no phandle for /hw{}", node);
                 "no CM4 provider phandle"

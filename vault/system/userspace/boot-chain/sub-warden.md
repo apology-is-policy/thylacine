@@ -91,9 +91,18 @@ and wrong cells with their length and up to 32 bytes of hex (64 for
 root identity and status, bus cell widths, SoC ranges and the mmc0
 alias. Check the physical slot base during translation while both
 properties are live. Report both ranges and reg on failure. Use the
-original bytes, never a second lookup or raw console text. Keep
-skipping disabled optional siblings. After a failure unwind the server
-first. Only on owner stdout hangup, poll its tracked PID for up to one
+original bytes, never a second lookup or raw console text. Report
+the actual phandle names and values on each offending node. Preserve
+both name flags with the validated ID so a duplicate found after sorting
+can still be shown as the four original big-endian bytes.
+
+Skip disabled optional siblings silently on success. If the slot
+search ends with no host, distinguish missing and empty buses from
+rejected status and missing or different compatibility. Keep only the
+first 256 formatted explanations across buses and count omissions.
+The output bound must never truncate the search.
+
+After a failure unwind the server first. Only on owner stdout hangup, poll its tracked PID for up to one
 second to let its error report finish. Reaping or losing the PID removes
 it from cleanup. This cannot change failure into success or retry a grant.
 
