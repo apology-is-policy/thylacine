@@ -456,10 +456,13 @@ class Hour:
 
     def fill(self):
         """The guest's caches keep what was read, up to limits of their own: the kernel's for the files of the home, and
-        the file server's of 128 MB. They are full before the first round, so that what grows from then on is a leak."""
-        said = self.tell("cat /goroot/bin/gopls /goroot/bin/go > some; cat some some some some > full; cat full > /dev/null; ls -l full", BUILD)
-        if max(map(int, re.findall(r"\d+", said)), default=0) < 140e6:
-            raise Failed(f"no file of 140 MB to fill the caches with: {said[:200]!r}")
+        the file server's of 128 MB. They are full before the first round, so that what grows from then on is a leak.
+        The file server lets go of whole pieces, a file's or 8 MB of a long one. So these files are as long as what a round
+        adds: with one long file the cache stood up to 8 MB under its limit until the last piece of it was gone, 40
+        rounds later, and close to it from then on."""
+        said = self.tell("cat /goroot/bin/gopls /goroot/bin/go > some; mkdir full; for (n in $(seq 1 64)) { head -c 2400000 some > full/^$n }; cat full/* > /dev/null; ls -l full", BUILD)
+        if len(re.findall(r"\b2400000\b", said)) != 64:
+            raise Failed(f"not 64 files of 2.4 MB to fill the caches with: {said[:200]!r}")
 
     def memory(self):
         """Megabytes the guest's kernel has given out, files kept for the next reader among them, and what each
@@ -566,13 +569,14 @@ def main():
         for n in (1, len(rounds)):
             h.expect(f"the file of round {n}", h.tell(f"cat note{n}"), f"round {n}, by hand")
         h.quit()
-        if grown := growth(rounds, h.say):
-            raise Failed("; ".join(grown))
+        wrong = growth(rounds, h.say)   # all that is wrong is said: another look costs another hour
         h.say(f"{len(h.answers)} answers of the shell: {statistics.median(h.answers)} s, at most {max(h.answers)}")
         if h.late:
-            raise Failed(f"an answer came late: {'; '.join(h.late)}")
+            wrong.append(f"an answer came late: {', '.join(h.late)}")
         if len(rounds) >= 30 > (seen := sum(r["lit"] for r in rounds)):
-            raise Failed(f"the Mac's display was on in {seen} rounds of {len(rounds)}: the window was not drawn for long enough")
+            wrong.append(f"the Mac's display was on in {seen} rounds of {len(rounds)}: the window was not drawn for long enough")
+        if wrong:
+            raise Failed("; ".join(wrong))
         h.say(f"PASS: {len(rounds)} rounds, the Mac's display on in {sum(r['lit'] for r in rounds)}")
     except Failed as e:
         h.say(f"FAIL: {e}")
