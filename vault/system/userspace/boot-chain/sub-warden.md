@@ -125,6 +125,14 @@ the earlier verdict. Check the order of the failed read and explanation
 in the complete transcript. See the 57B results in
 `docs/BOARD-CARD-WARDEN.md` for hashes and the corrected replay.
 
+In review 57C, the disabled-slot and conflicting-mailbox controls
+at `f1ed34b38` printed the checked bytes in QEMU and stopped before
+launching the corresponding driver. Simulated card removal produced
+one complete read error and one permanent failure on normal client
+close. Owner loss can instead interrupt cardfs before its report.
+A clean report cannot replace Warden's final success. The serial
+regression and all ten results are in `docs/BOARD-CARD-WARDEN.md`.
+
 ## Required card storage (2026-12-28)
 
 The ordinary entry point refuses a card boot until a trusted board owner can
