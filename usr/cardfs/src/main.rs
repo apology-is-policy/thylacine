@@ -21,7 +21,7 @@ use core::fmt;
 use cardfs::boot::{talk, told, End, Line, Pen, Reader, Said, Text};
 use cardfs::card::{NoDisks, OnCard};
 use cardfs::{Server, MOST};
-use libdriver::driver::{map_mmio, run, Driver, DriverVa};
+use libdriver::driver::{map_mmio, run, Clock, Driver, DriverVa};
 use libdriver::resource::BoundResources;
 use libdriver::Error;
 use libthyla_rs::hardware::Mmio;
@@ -67,6 +67,7 @@ fn speak(said: &Reader<'static>, control: &Control) -> Result<(), libthyla_rs::e
 }
 
 struct Window {
+    clock: Clock,
     mmio: Mmio,
     /// Where the controller starts in the pages that are mapped.
     at: usize,
@@ -80,13 +81,14 @@ impl Regs for Window {
         self.mmio.write_u32(self.at + at as usize, value)
     }
     fn now(&mut self) -> u64 {
-        time::monotonic_ns()
+        self.clock.now()
     }
     fn pause(&mut self, ns: u64) {
         let end = self.now().saturating_add(ns);
         // The kernel's own clock goes round once a millisecond.
         if ns >= 1_000_000 {
             let _ = time::sleep(time::Duration::from_nanos(ns));
+            self.clock.after_timeout();
         }
         while self.now() < end {
             core::hint::spin_loop();
@@ -122,8 +124,9 @@ impl Driver for CardServer {
         if len < 0x100 {
             return Err(Error::NoSuchResource);
         }
+        let clock = Clock::start()?;
         let mmio = map_mmio(res, 0, &mut DriverVa::new())?;
-        let window = Window { mmio, at: (base & 0xfff) as usize };
+        let window = Window { clock, mmio, at: (base & 0xfff) as usize };
         let disks = OnCard::start(window, input, read_only).map_err(|why| {
             say(format_args!("the controller at {base:#x}: {why}"));
             Error::Hardware

@@ -24,7 +24,7 @@ hazards: []
 abis: []
 design: ["docs/BOARD-STORAGE-DESIGN.md"]
 created: 2026-12-28
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -161,6 +161,12 @@ thread is made with its whole stack committed, or not at all.
   noticing.
 
 ## Error paths
+
+The controller thread takes a checked [[sub-libdriver-grant]] clock
+before mapping EMMC2. The speaker has no access to its history. A lost
+clock or stalled spin after acquisition ends the entire process, also
+during card setup. No request is retried and no speaker drain delays
+withdrawal. Such an exit voids the RAM comparison.
 
 | What | What the client sees | What the console says |
 |---|---|---|

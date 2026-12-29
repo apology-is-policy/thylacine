@@ -479,8 +479,41 @@ sleep with a stalled clock also fails, even after publication. Adjacent
 data events may share a tick. This does not rescue a blocked syscall.
 The reader needs its own timeout and must discard data on any failure.
 
+### Losing the monotonic clock
+
+The board owner's mailbox and request loop use one checked clock. The
+card controller uses its own. Both require two increasing, nonzero
+samples before the first mapping. Only these drivers opt in. A single
+check at driver entry missed both the mailbox spin and the controller
+pause if time failed later.
+
+A regular sample may equal the previous one at most 2^20 times in a
+row. That is a bound on iterations, never an estimate of elapsed time.
+A completed nonzero idle wait must show progress at once. Reject zero,
+rollback and the final hour of the counter, which leaves headroom for
+every board deadline. An initial failure returns a probe error. After
+acquisition the register interfaces have no way to return a time error.
+Exit the whole process with EXIT_SERVE (73), including during controller
+setup. Do not wait to print, drain the speaker, reissue a command or
+recycle the DMA buffer. This closes the owner's pipes or the card
+connection and voids the comparison. A syscall that never returns
+still needs an outside timeout.
+
+Self-review traced the single-thread clock history across mailbox,
+poll and sleep, the absence of a shared speaker reference, and the
+whole-process exit. No grant, wire format or supervisor policy changes.
+
 ## Verification and remaining work
 
+* On 29 December ARM64 Linux passed 111 libdriver tests with defaults
+  disabled, including five tests of time progress, and ten owner
+  tests. Eight temporary clock mutations compiled and failed the
+  intended tests. They admit a fixed startup time, infinite repeats,
+  an unchanged timeout, zero, saturation or rollback, fail to renew the
+  budget or reject an ordinary repeated tick. Both drivers, power-key,
+  installed Warden and all four examples linked for bare ARM64. The
+  tests use a simulated clock. They do not measure physical timing or
+  exercise a real group exit on the device.
 * On 29 December on ARM64 Linux, 36 host tests passed and all 51
   injected faults failed the intended test. The tests execute both read
   entries with simulated hardware, children and time. Rust 1.98.1 linked

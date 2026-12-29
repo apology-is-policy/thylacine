@@ -28,7 +28,7 @@ hazards: []
 abis: []
 design: ["docs/BOARD-STORAGE-DESIGN.md section 11"]
 created: 2026-12-28
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -90,6 +90,13 @@ register that starts the question, `taken_back` a read barrier after the one tha
 - [[inv-i34]]: its grant is the mailbox and 4 KiB for devices. It has no window on the card's controller, so it cannot touch the card whatever the firmware says.
 
 ## Error paths
+
+The firmware transport and request loop borrow one [[sub-libdriver-grant]]
+clock on the owner thread. Check progress before mapping and on expired
+waits. Bound repeated identical samples in the mailbox spin. On clock
+loss after acquisition, exit the process immediately. That closes the
+reply and record pipes even if a diagnostic writer would have blocked.
+Never recycle a DMA page on this path.
 
 | What | What happens |
 |---|---|

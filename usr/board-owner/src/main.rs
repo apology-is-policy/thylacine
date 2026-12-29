@@ -14,7 +14,7 @@ use core::fmt::{self, Write as _};
 
 use board_owner::{for_the_firmware, own, task, Event, Task, World};
 use emc1::SIZE;
-use libdriver::driver::{alloc_dma, map_mmio, run, Driver, DriverVa};
+use libdriver::driver::{alloc_dma, map_mmio, run, Clock, Driver, DriverVa};
 use libdriver::resource::BoundResources;
 use libdriver::Error;
 use libthyla_rs::hardware::{Dma, Mmio};
@@ -61,14 +61,15 @@ fn say(what: fmt::Arguments) {
     }
 }
 
-struct Box {
+struct Box<'a> {
+    clock: &'a Clock,
     registers: Mmio,
     /// Where the mailbox starts in the page that is mapped.
     at: usize,
     page: Dma,
 }
 
-impl Mail for Box {
+impl Mail for Box<'_> {
     fn get(&mut self, at: u32) -> u32 {
         self.registers.read_u32(self.at + at as usize)
     }
@@ -88,11 +89,11 @@ impl Mail for Box {
         dma_rmb()
     }
     fn now(&mut self) -> u64 {
-        time::monotonic_ns()
+        self.clock.now()
     }
     fn pause(&mut self, ns: u64) {
-        let end = time::monotonic_ns().saturating_add(ns);
-        while time::monotonic_ns() < end {
+        let end = self.clock.now().saturating_add(ns);
+        while self.clock.now() < end {
             core::hint::spin_loop();
         }
     }
@@ -111,17 +112,20 @@ fn write_all(fd: i64, bytes: &[u8]) -> bool {
     true
 }
 
-struct Warden(Task);
+struct Warden<'a>(Task, &'a Clock);
 
-impl World for Warden {
+impl World for Warden<'_> {
     fn now(&mut self) -> u64 {
-        time::monotonic_ns()
+        self.1.now()
     }
     fn wait(&mut self, until: u64) -> Event {
         loop {
-            let left = until.saturating_sub(time::monotonic_ns());
+            let left = until.saturating_sub(self.1.now());
             if self.0 == Task::AskOnly {
-                let _ = time::sleep(time::Duration::from_nanos(left));
+                if left > 0 {
+                    let _ = time::sleep(time::Duration::from_nanos(left));
+                    self.1.after_timeout();
+                }
                 return Event::Time;
             }
             let mut input = TPollFd { fd: 0, events: T_POLLIN, revents: 0 };
@@ -136,7 +140,7 @@ impl World for Warden {
                 let got = unsafe { t_read(0, one.as_mut_ptr(), 1) };
                 return if got == 1 && one[0] == b'?' { Event::Asked } else { Event::Gone };
             }
-            if time::monotonic_ns() >= until {
+            if left == 0 || self.1.after_timeout() >= until {
                 return Event::Time;
             }
         }
@@ -193,7 +197,11 @@ fn one_cell(path: &str, is: u32) -> bool {
 
 struct Owner {
     task: Task,
-    mail: Channel<Box>,
+    clock: Clock,
+    registers: Mmio,
+    at: usize,
+    page: Dma,
+    theirs: u32,
 }
 
 impl Driver for Owner {
@@ -208,6 +216,7 @@ impl Driver for Owner {
         if len < 0x40 {
             return Err(Error::NoSuchResource);
         }
+        let clock = Clock::start()?;
         let mut va = DriverVa::new();
         let registers = map_mmio(res, 0, &mut va)?;
         let page = alloc_dma(res, PAGE, &mut va)?;
@@ -218,17 +227,21 @@ impl Driver for Owner {
             say(format_args!("the tree does not say where the firmware finds the page at {:#x}", page.paddr()));
             Error::Hardware
         })?;
-        let mail = Channel::new(Box { registers, at: (base & 0xfff) as usize, page }, theirs, PAGE / 4).map_err(|_| Error::Hardware)?;
-        Ok(Owner { task, mail })
+        Ok(Owner { task, clock, registers, at: (base & 0xfff) as usize, page, theirs })
     }
 
-    fn serve(mut self, _res: &BoundResources) -> Result<(), Error> {
+    fn serve(self, _res: &BoundResources) -> Result<(), Error> {
         // From here on nothing is allocated and every page is there: the card's server lives no longer than this program.
         if !memory::have_own(DEEP, 0) {
             say(format_args!("no room for the memory that this program needs"));
             return Err(Error::Hardware);
         }
-        let good = own(self.task, &mut self.mail, &mut Warden(self.task));
+        // The channel and the request loop alternate on this thread. A
+        // rollback between them must be visible to the next reader.
+        let Owner { task, clock, registers, at, page, theirs } = self;
+        let io = Box { registers, at, page, clock: &clock };
+        let mut mail = Channel::new(io, theirs, PAGE / 4).map_err(|_| Error::Hardware)?;
+        let good = own(task, &mut mail, &mut Warden(task, &clock));
         if good { Ok(()) } else { Err(Error::Hardware) }
     }
 }
