@@ -9555,14 +9555,15 @@ s64 weft_map_claimed(struct Proc *p, struct dev9p_priv *priv,
         weft_pin_drop(v);                // the claimed registration pin
         retain_hold_put(mapped);
         retain_hold_put(pinned);
-        return -1;
+        return -T_E_NOMEM;
     }
-    if (burrow_share_into(p, v, va, VMA_PROT_RW) != 0) {
+    const int shared = burrow_share_into(p, v, va, VMA_PROT_RW);
+    if (shared != 0) {
         spin_unlock(&p->as->lock);
         weft_pin_drop(v);
         retain_hold_put(mapped);
         retain_hold_put(pinned);
-        return -1;
+        return shared;
     }
     vma_retain_in(p->as, va, v, mapped);
     const int filled = burrow_fill(p, v, va, bsize);    // lets the lock go

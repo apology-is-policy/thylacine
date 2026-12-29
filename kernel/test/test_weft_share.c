@@ -718,7 +718,7 @@ void test_weft_unshare_disarm(void) {
 }
 
 // The R2-F3 budget: a non-exempt client whose shared-in pages fill its space's page budget
-// cannot take another share (fails clean: -1, no VMA, no ref, no charge), and one with more than
+// cannot take another share (fails clean: -ENOMEM, no VMA, no ref, no charge), and one with more than
 // the 128 MiB that used to be everybody's bound can. The SYSTEM TCB is exempt.
 void test_weft_shared_map_budget_cap(void) {
     struct Proc *client = make_proc();     // principal 0 -> NON-exempt
@@ -734,8 +734,8 @@ void test_weft_shared_map_budget_cap(void) {
     const u32 full = client->as->page_budget, once = 128u * 256u;
     TEST_ASSERT(full > once, "(premise) a budget past the old bound");
     client->as->shared_map_pages = full;
-    TEST_EXPECT_EQ(share_locked(client, v, WEFT_TEST_VA, VMA_PROT_RW), -1,
-        "an over-budget share is refused");
+    TEST_EXPECT_EQ(share_locked(client, v, WEFT_TEST_VA, VMA_PROT_RW), -(int)T_E_NOMEM,
+        "an over-budget share is refused, as no room");
     TEST_EXPECT_EQ(burrow_mapping_count(v), m0, "no mapping ref taken");
     TEST_ASSERT(vma_lookup(client, WEFT_TEST_VA) == NULL, "no VMA installed");
     TEST_EXPECT_EQ(client->as->shared_map_pages, full, "the refused share charged nothing");
@@ -1571,12 +1571,26 @@ static const char *map_retention(const struct share_pay *f, struct dev9p_priv *p
         MR(again > 0, "shared again");
         id = (u64)again;
     }
-    u32 count = c->as->shared_map_pages;
-    c->as->shared_map_pages = c->as->page_budget;
-    s64 no = weft_map_claimed(c, priv, id, 0, 0);
-    c->as->shared_map_pages = count;
-    MR(no == -1 && !priv->weft && kept(f->maker) == 0u && kept(f->taker) == 0u,
-       "a map past the client's limit costs neither side");
+    // No room for it, in each of three ways. The caller can tell that from a share that is none.
+    static const char *const no_room[] = {
+        "a map past what others may lend the client costs neither side",
+        "one past its mappings neither", "one past its addresses neither" };
+    const u32 count = c->as->shared_map_pages, maps = c->as->vma_count;
+    for (u32 way = 0; way < 3u; way++) {
+        if (way) id = (u64)sys_weft_share_for_proc(s, WEFT_TEST_VA, 2u * PAGE_SIZE);
+        MR((s64)id > 0 && kept(f->maker) == 2u, "shared for the next refusal");
+        s64 all = 0;
+        if (way == 0u) c->as->shared_map_pages = c->as->page_budget;
+        if (way == 1u) c->as->vma_count = PROC_VMA_MAX;
+        if (way == 2u) all = sys_burrow_reserve_for_proc(c, BURROW_RESERVE_MAX, VMA_PROT_RW, 0);
+        const s64 no = weft_map_claimed(c, priv, id, 0, 0);
+        if (way == 0u) c->as->shared_map_pages = count;
+        if (way == 1u) c->as->vma_count = maps;
+        const bool back = way != 2u || (all > 0 && !sys_burrow_detach_for_proc(c, (u64)all, BURROW_RESERVE_MAX));
+        MR(back, "(premise) every address taken, and given back");
+        MR(no == -T_E_NOMEM && !priv->weft && kept(f->maker) == 0u && kept(f->taker) == 0u &&
+           c->as->shared_map_pages == count && c->as->vma_count == maps, no_room[way]);
+    }
 
     // Plain memory is shared as a ring. One whose geometry is none is mapped before that is
     // known, so its mapping goes again, and both claims with it.
@@ -1949,7 +1963,7 @@ static const char *retention_ends_last(const struct share_pay *f, struct dev9p_p
             break;
         case LAST_LIMIT:
             c->as->shared_map_pages = c->as->page_budget;
-            ok = weft_map_claimed(c, priv, id, 0, 0) == -1;
+            ok = weft_map_claimed(c, priv, id, 0, 0) == -T_E_NOMEM;
             c->as->shared_map_pages = count;
             break;
         case LAST_PIN:       pay_close(priv, c); break;

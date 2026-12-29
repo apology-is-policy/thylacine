@@ -598,7 +598,7 @@ dataplane arc the user committed.
     `ring_va → netd's backing ANON Burrow`, validates ANON + size + **RW-only (W^X, like
     `SYS_BURROW_ATTACH`)**, takes the **I-30 pin** (`burrow_ref`), mints a kernel-scoped
     `share_id`, and returns it; netd embeds `share_id` + geometry in `Rweft`.
-  - **`SYS_WEFT_MAP(data_fd, hint_va) → ring_va / -1`** (guest-side, syscall 82). The native
+  - **`SYS_WEFT_MAP(data_fd, hint_va) → ring_va / -1 / -ENOMEM (no room)`** (guest-side, syscall 82). The native
     client calls it lazily, on the first large transfer: resolve `data_fd → (client, F)` via
     `dev9p_client_fid`; if unbound, issue `Tweft(F)` → `Rweft(share_id, geom)`; join
     `share_id → the pinned Burrow`; `burrow_share_into(guest, burrow, hint_va, RW)`; record

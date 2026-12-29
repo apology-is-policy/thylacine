@@ -17,7 +17,7 @@ design:
   - "docs/NET-THROUGHPUT.md"
   - "docs/reference/125-weft.md"
 created: 2026-08-02
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -461,7 +461,10 @@ recorded as a claim this area upholds rather than one it owns.
 **[[inv-i32]]** — the client's cross-Proc pin is charged to a dedicated per-Proc
 budget. The pages are the *sharer's* commitment, so the client's ordinary page
 count is untouched; this separate axis is what bounds a client's pin, including
-across a sharer crash.
+across a sharer crash. A client past it hears `-T_E_NOMEM`, as one does that has
+no VMA or no addresses left (S29-699, 2026-12-29; it was -1, the answer for a
+share that is none): `weft.map_pays_retention` refuses a map in each of the three
+ways and looks that neither side pays.
 
 **And the sharer's own charge had nothing settling it at all.** The daemon
 detaches its ring when a flow closes — every closed zero-copy flow — while the

@@ -183,7 +183,7 @@ mod tests {
         // Control: others' places leave no such run, and then there is nothing to wait for.
         w.alloc(100 * MIB, 8, 1).unwrap();
         w.alloc(100 * MIB, 8, 2).unwrap();
-        assert!(!w.would_fit(160 * MIB, 7, |id| id == 9 || id == 1) && w.would_fit(56 * MIB, 7, nine));
+        assert!(!w.would_fit(100 * MIB, 7, |id| id == 9 || id == 1) && w.would_fit(56 * MIB, 7, nine));
     }
     #[test]
     fn waiting_is_for_a_place_of_ones_own_that_would_do() {
