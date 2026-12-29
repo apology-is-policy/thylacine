@@ -1,0 +1,7 @@
+kernel/9p_attach.c:closer_serve:poll_waiter_list_wake:1
+kernel/proc.c:proc_job_resume_one_locked:proc_wake_or_owe:1
+kernel/proc.c:proc_job_stop_one_locked:proc_wake_or_owe:1
+kernel/proc.c:proc_reparent_children:proc_wake_or_owe:1
+kernel/proc.c:thread_exit_self:pts_interaction_wake:1
+kernel/pts.c:pts_mint:pti_wake:1
+kernel/weft.c:weft_reap_register:wakeup:1

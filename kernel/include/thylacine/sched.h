@@ -191,6 +191,8 @@ void sched_mark_tick_armed(void);
 // Undo it on this secondary (its timer base must be empty); read it for any CPU.
 void sched_test_clear_tick_armed(void);
 bool sched_test_tick_armed(unsigned cpu);
+// Timed sleeps since the last call that their deadline ended with the condition met, and the last one's condition.
+u32 sched_rescued_take_for_test(int (**cond)(void *arg));
 #endif // KERNEL_TESTS
 void sched_idle_park(bool tickless);
 
