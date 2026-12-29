@@ -91,7 +91,7 @@ disk digest before and after the run, and again at `3476b4ca3`, with an input cl
   not the one that speaks, which may wait a minute for the console.
 - **People hear of its end** ([[dec-2026-12-29-what-people-see-when-the-card-is-gone]], `docs/BOARD-CARD-LOSS.md`). With the word `notice=3` its descriptor 3 is the end of a pipe that somebody
   reads. `heard` asks for that before a register is touched, and nothing here uses it again, not even to close it: it goes with the last thread, when no command can go to the card any more. The Warden has the only other
-  writer. The word does not go together with `read-only`. `/bin/card-notice` is what joey starts at the pipe's other end for the text console ([[sub-stratum-boot]]): it waits for a hang-up without anything to
+  writer, and closes it right behind its readiness line. The word does not go together with `read-only`. `/bin/card-notice` is what joey starts at the pipe's other end for the text console ([[sub-stratum-boot]]): it waits for a hang-up without anything to
   read, asks once more by a read that has to give 0, writes the voted sentence in one call and ends. A byte, an error or a descriptor that is no pipe is a line in the log and never the sentence. The sentence is `card_notice::WORDS`.
 - **It ends when the card is gone** (`End::Gone`): the answer to whoever asked, why, the last line, and an exit with an error.
 
@@ -251,7 +251,7 @@ beside a virtio disk is to be measured on QEMU (design, section 8).
 are made up (`model.rs`), with each fault of the design's section 6 at each step.
 `--mutants` plants 334 faults in the driver and the server. That every page is there before `READY` has no test on the host, and neither has the thread that waits for the Warden: a guest has to show both. The second was seen on the emulated Pi 4 with the packer's archives of b331ab159 ([[sub-board-owner]]), with a server that has no such thread as the control. A guest is also what told that a build did not start at all, for a call that the kernel refuses (101e9af86).
 
-`tools/test-card-notice.py`: nine tests and 28 planted faults, over a pipe that is made up and a strip in memory. It also holds `tools/interactive/gfx_notice.py`, with which two scenarios read a guest's screen, against the painter. That descriptor 3 is held to the end, and that the sentence comes on a console, no guest has shown yet.
+`tools/test-card-notice.py`: nine tests and 28 planted faults, over a pipe that is made up and a strip in memory. It also holds `tools/interactive/gfx_notice.py`, with which two scenarios read a guest's screen, against the painter. In a guest (QEMU's Raspberry Pi 4, 2026-12-29, 82820d8ef): with descriptor 3 held through two starts, a long read and `fshalt` the sentence never came, and with this program killed it came 0.2 s later, once.
 
 **The strip for a screen** (`usr/card-notice/src/strip.rs`). Whoever paints it needs no font: the sentence is one alpha picture for each of a display's five scales, 77 KB, baked by
 `tools/bake-card-notice.py` out of the face, size, box and whole advances of the trusted screen's label ([[sub-lictor]]). `strip::paint` gives every pixel of a strip once, the sentence in the middle, of one

@@ -6,8 +6,10 @@ The [server's stdin watch](BOARD-CARD-WARDEN.md#warden-death-and-the-card-server
 is in main. The private branch joins joey, Warden, cardfs and a console
 helper. Lictor has the private reader, the trusted strip and the news,
 and the compositor hears of it and has a strip of its own. Both strips
-were read off a guest's screen with a made-up loss. Storage tests on
-the emulated Pi 4 and any physical use remain separate.
+were read off a guest's screen with a made-up loss. On the emulated
+Pi 4 the real writers were held through two starts and a shutdown, and
+with the server killed the console had the sentence 0.2 s later. Any
+physical use remains separate.
 The operator approved its words and its place on 29 December 2026
 (votes 48 and 49, dec-2026-12-29-what-people-see-when-the-card-is-gone).
 The private spawn convention below reserves no new kernel interface.

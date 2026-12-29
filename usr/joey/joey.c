@@ -7872,8 +7872,8 @@ static int disks_on_card(void) {
 
 // === When both disks go away (docs/BOARD-CARD-LOSS.md) ===
 //
-// The news is the end of a pipe that nobody writes to. The Warden and the card's server hold its writers, so with the last of
-// them no command can go to the card any more. Joey makes the pipe, hands both ends to the Warden, and lets its own writer
+// The news is the end of a pipe that nobody writes to. The Warden holds a writer through its readiness line, and in service the card's
+// server alone holds one, so with that one gone no command can go to the card any more. Joey makes the pipe, hands both ends to the Warden, and lets its own writer
 // go at once: held here, the end would never come. Its reader is /bin/card-notice's when the boot is over. A loss that the boot meets
 // ends it, and joey says so itself; one that it does not meet any more waits in the pipe, whose end stays.
 static long g_card_notice = -1;

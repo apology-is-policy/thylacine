@@ -385,7 +385,7 @@ came up from the card, and the ladder ran with its root there.
 `card/3` (`disks_on_card`), `warden_start` makes one pipe more, gives the Warden its reader as descriptor 3 and its writer as 4 with the word
 `card-notice=3,4`, and closes joey's writer behind the spawn: held here, the end would never come. Behind the boot, with the console open, `card_notice_start` starts, once the console's renderer listens, since it says its sentence only once,
 `/bin/card-notice` (by its path: behind the pivot joey stands in `/`, and the initial RAM image is the first at `/bin`, so no page of it has to come from a disk that is gone) with that reader, and with a copy of the console that can only be written (`t_dup`), for what is typed is not for it. When it does not start, a line says so and the machine goes on. A loss before
-that is joey's own failed boot. `tools/test-joey-disks.py` runs both functions too, in both shapes of the build. The Warden's half is not there yet, so no guest has run this.
+that is joey's own failed boot. `tools/test-joey-disks.py` runs both functions too, in both shapes of the build. On QEMU's Raspberry Pi 4 (2026-12-29) the program was there from the login to the shutdown and said nothing, and with the card's server killed the sentence stood on the console 0.2 s later, once.
 
 **A machine without a network device** has no netd, no `/net`, and goes on. Of the ladder's rungs the ones that need `/net` stand inside its mount;
 `/go-net` stands behind it and is fatal, so such a machine did not start. It is left out now where warden's ready line names no netd

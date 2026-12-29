@@ -1,6 +1,6 @@
 //! What a person is told when the server of the card is gone, and both disks with it (docs/BOARD-CARD-LOSS.md, votes 48
-//! and 49), and the wait for it. The news is the end of a pipe that nobody ever writes to: the Warden and the card's server
-//! hold its writers, so when the last of them is closed no command can go to the card any more.
+//! and 49), and the wait for it. The news is the end of a pipe that nobody ever writes to: in service the card's server
+//! alone holds a writer, so when that is closed no command can go to the card any more.
 
 #![no_std]
 
