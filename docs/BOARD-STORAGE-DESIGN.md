@@ -232,11 +232,11 @@ observation: the firmware may have moved the switch afterwards. The sentence is 
 It says nothing of buttons, for none of them is known to take the slot's power away.
 
 **The owner.** It holds the page of the mailbox (0xfe00b000, which the second window of the USB controller shares, and no other driver gets) and one page of the memory for devices.
-It asks Astra's four questions in one text, by `usr/lib/vcmail`: one at a time, one second for an answer, and after a question without a good answer the page is the firmware's
+It asks Astra's four questions in one text, by `usr/lib/vcmail`: one at a time, three seconds for an answer (section 12), and after a question without a good answer the page is the firmware's
 and nothing is asked any more. A good answer goes to the Warden as one record of 16 bytes over a pipe that it was born with (`EMC1`, the controller's address, U,
 3300), then the end of the file, then READY. It lives on as long as the server does. It is not started again; when it is gone, the server is stopped.
 It is `/bin/board-owner` (`usr/board-owner`), with one word behind its grant: `ask-only` for the first start of the unit, which says the answers of a minute and
-has nothing to vouch with, or `record=3`. It asks again each second, and at once for a `?` on its stdin, which it answers with `SAME`: so the Warden's last look
+has nothing to vouch with, or `record=3`. It asks again a second behind each answer, and at once for a `?` on its stdin, which it answers with `SAME`: so the Warden's last look
 is an answer that is newer than the look, and not only a process that is still there (with Astra, 1264 to 1270). The end of its stdout takes its word back, before
 any sentence: a console can make who writes to it wait.
 
@@ -287,10 +287,11 @@ Nothing is written to a slot that nobody vouches for, and nobody has to work out
 **What it costs.** Less than a power cut: the card keeps its power and finishes what it has taken, and Stratum overwrites nothing that it has committed. What was written more than about six seconds before is
 there. What programs still hold is lost, an unsaved text among it.
 
-**Before the first pool on the unit** (none of it is built yet):
+**Before the first pool on the unit** (1 and 2: the owner's half is built, the Warden's eight seconds come with it or neither lands; 3 and 4 are not built):
 
 1. *Silence is made rare.* The owner gives the firmware three seconds for an answer in place of one. Linux had one second as well, and a patch of May 2025 raises it to three, because the firmware took longer over a
-   question about the display. The Warden waits eight for its `SAME`, since a question may be under way when it asks.
+   question about the display. The Warden waits eight for its `SAME`, since a question may be under way when it asks. The owner leaves a second between an answer and its next question, so a firmware that is busy is not pressed, and the look that
+   only asks ends by the clock, a minute after its first answer, for the Warden ends it after 75 s.
 2. *Silence is measured.* The owner of a written pool names on the console each answer that took longer than any before, from a tenth of a second on. The image that only asks says the longest of its sixty already.
 3. *The sentence is seen.* What the Warden says of a lost card goes to the log, and with a session on the screen the log goes to the serial line alone (DISPLAY-MODES 3.5). So this one sentence gets a way
    of its own to the person: fixed words, sent once, after the server is stopped, and never waited for. No exception for the Warden's log as a whole, and none of the shutdown keeper's rights. The death of the
