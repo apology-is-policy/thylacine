@@ -91,9 +91,10 @@ proc strip_at {name rows off {tries 10}} {
 proc start {} {
     global lc_boot_timeout PASSWORD started
     lc_boot
-    want {lictor: trusted screen [0-9]+x[0-9]+ at [^\r\n]*[\r\n]} "Lictor starts" $lc_boot_timeout
+    want {lictor: broker posted[\r\n]} "Lictor starts" $lc_boot_timeout
     set started [clock seconds]
     login $lc_boot_timeout instrument
+    lc_step "the session took [expr {[clock seconds] - $started}] of the $::loss_after s"
 }
 proc login {secs profile} {
     global PASSWORD
