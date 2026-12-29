@@ -42,7 +42,7 @@ HOME, CUT = "/home/michael", "/var/lib/power-cut"
 SYSTEM = {"high": "early", "silent": "late", "stuck": "synced"}       # the system's own file of each cut: the kernel holds its bytes back for a second, and a home's not
 PLAYS = {"late": "late", "high": "high", "panel": "high", "silent": "silent", "stuck": "stuck"}      # what the made-up firmware does behind N good answers
 SLOT, STILL = rb"board-owner: the slot is not what it was, so the card's server has to end", rb"board-owner: QEMU ONLY: it stands still from now on"
-# What tells that the word is gone, and within how many seconds the sentence has to come, behind which the card is written no more: an owner that stands still is found out after eight. In `panel` the cause is that the person lets the console go.
+# What tells that the word is gone, and within how many seconds the sentence has to come, behind which the card is written no more: an owner that stands still is found out after eight. In `panel` it counts from where the person lets the console go; the owner may be ended there before it could say a word, and then the Warden's reason has to be there.
 CAUSE = {"high": (SLOT, 1), "silent": (SLOT, 1), "stuck": (STILL, 11), "killed": (rb"joey: DAEMON EXITED: warden pid=\d+ signal=9", 2), "panel": (SLOT, 5)}
 FATE = {"stuck": "stop requested: board deadline expired", "killed": "", **dict.fromkeys(("high", "silent", "panel"), "(?:stop requested|exited|reaped): owner closed stdout(?: before SAME)?")}    # what the Warden may say of its owner behind a loss; behind a silent end of the pipe it says nothing when it has reaped it first
 LIMIT, HOLD, QUIET, OLD = int(os.environ.get("LIMIT", 900)), 30, 20, 10.0    # OLD: what was written longer than this before the loss has to be there
@@ -329,7 +329,7 @@ def gone(c, rec, start, card, panel=None):
     last = card.stat().st_mtime - c.began; pattern, bound = CAUSE[case]; said_at = lambda what: [c.when(m.start()) for m in re.finditer(what, c.all)]
     news = [(c.when(m.start()), m) for m in re.finditer(rb"warden: lost cardfs pid=(\d+) [^\r\n]*", c.all)]
     why = [(c.when(m.start(1)), *(x.decode() for x in m.groups())) for m in re.finditer(HEAD + rb"warden: slot watch ended \(owner pid=(\d+) ([^)\r\n]*)\): ([^\r\n]*)", c.all)]
-    if len(found := said_at(pattern)) != 1 or len(said_at(STILL)) != (case == "stuck"): raise Fault(f"what ended the owner's word is said {len(found)} times, and that it stands still {len(said_at(STILL))} times")
+    if len(found := said_at(pattern)) != 1 and not (panel and not found and why) or len(said_at(STILL)) != (case == "stuck"): raise Fault(f"what ended the owner's word is said {len(found)} times, and that it stands still {len(said_at(STILL))} times")
     cause = panel["closed"] if panel else found[0]; first = min([sentence, *(t for t, *_ in news), *(w[0] for w in why)] + [cause] * (case != "stuck"))
     ends = re.findall(HEAD + rb"warden: \S+ pid=(\d+) exited", c.all)
     if ends not in ([], [b"%d" % rec["pids"][1]]): raise Fault(f"the Warden names children that ended: {ends}, and its owner was {rec['pids'][1]}")

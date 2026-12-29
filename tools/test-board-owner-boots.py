@@ -28,7 +28,7 @@ GONE = b"warden: lost cardfs pid=12 code=Some(73) signal=None. Both disks unavai
 SLOT = b"board-owner: the slot is not what it was, so the card's server has to end\r\n"
 STILL = b"board-owner: QEMU ONLY: it stands still from now on\r\n"
 STDOUT = b"warden: slot watch ended (owner pid=13 exited): owner closed stdout before SAME\r\n"
-WHY = {"stuck": b"warden: slot watch ended (owner pid=13 stop requested): board deadline expired\r\n", "high": STDOUT, "silent": STDOUT, "panel": STDOUT}
+WHY = {"stuck": b"warden: slot watch ended (owner pid=13 stop requested): board deadline expired\r\n", "high": STDOUT, "silent": STDOUT, "panel": b"warden: slot watch ended (owner pid=13 stop requested): owner closed stdout\r\n"}
 KILLED = b"joey: DAEMON EXITED: warden pid=7 signal=9\r\n"
 TOOK = b"board-owner: the firmware took %d ms for an answer, longer than for any before\r\n"
 ASKED = b"".join(b"board-owner: %s: 00030001 answered 80000008: 0000000c 00000001\r\n" % w
@@ -139,8 +139,9 @@ class Machine:
         yield self.f.get("goes on", 0.1)
         self.stop = True
         if self.f.get("last write"): self.start(self.more(self.f["last write"]))
-        if early := self.f.get("warden first"): yield from self.log(WHY[kind])
-        if kind in ("high", "silent", "panel"):
+        if kind == "panel" and not self.f.get("owner speaks"): early = b""        # it waits for the full log, and the Warden ends it there
+        elif early := self.f.get("warden first"): yield from self.log(WHY[kind])
+        if kind in ("high", "silent") or kind == "panel" and self.f.get("owner speaks"):
             for line in ASKED.splitlines(True) if kind != "silent" else (): yield from self.log(line)
             yield from self.log(SLOT)
         if kind == "killed": yield from self.log(KILLED)
@@ -358,7 +359,7 @@ CASES = [
     ("a reason in the middle of a line", "stuck", swap(WHY["stuck"], WHY["stuck"] + b"w 9 9 " + WHY["stuck"]), "why the Warden's look at the slot ended"),
     ("another reason, stuck", "stuck", swap(b"board deadline expired", b"owner closed stdout"), "why the Warden's look at the slot ended"),
     ("a deadline, high", "high", swap(b"owner closed stdout before SAME", b"board deadline expired"), "why the Warden's look at the slot ended"),
-    ("a deadline, panel", "panel", swap(b"owner closed stdout before SAME", b"board deadline expired"), "why the Warden's look at the slot ended"),
+    ("a deadline, panel", "panel", swap(b"owner closed stdout", b"board deadline expired"), "why the Warden's look at the slot ended"),
     ("an owner that is lost", "high", swap(b"13 exited)", b"13 failed or untracked)"), "why the Warden's look at the slot ended"),
     ("the reason of another owner", "stuck", swap(b"pid=13 stop", b"pid=5 stop"), "why the Warden's look at the slot ended"),
     ("a dead Warden's reason", "killed", swap(WORDS, WHY["stuck"] + WORDS), "why the Warden's look at the slot ended"),
@@ -397,17 +398,20 @@ CASES = [
     ("a log that was nearly full", "panel", {"fill": 340}, "the kernel's log was not full under the panel: 8160 bytes"),
     ("filled before the panel", "panel", {"fills": 0}, "the kernel's log was not full under the panel: 0 bytes"),
     ("filled behind the loss", "panel", {"fills": 34}, "the kernel's log was not full under the panel: 0 bytes"),
-    ("behind the shell's prompt", "panel", {"shell": 0}, "ok"),
-    ("behind the shell's prompt, the Warden first", "panel", {"shell": 0, "warden first": 1, "fill": 341}, "ok"),
+    ("behind the shell's prompt", "panel", {"shell": 0, "fill": 341, "notice": 12.5}, "ok"),
+    ("an owner that has its say", "panel", {"owner speaks": 1}, "ok"),
+    ("an owner that has its say behind the shell's prompt", "panel", {"shell": 0, "owner speaks": 1, "fill": 341}, "ok"),
+    ("an owner that has its say twice", "panel", {"owner speaks": 1, "log": lambda b: b * 2 if b == SLOT else b}, "what ended the owner's word is said 2 times"),
+    ("nobody says why, panel", "panel", swap(WHY["panel"], b""), "what ended the owner's word is said 0 times"),
     ("a stop that takes a while, panel", "panel", {"goes on": 60}, "the card is written while the panel is open"),
     ("a write that puts the key off", "panel", {"last write": 5}, "ok"),
     ("a write behind the key", "panel", {"last write": 12}, "s behind the sentence"),
-    ("a write between the key and the sentence", "panel", {"last write": 12, "notice": 3}, "s before the key alone"),
-    ("lost before the panel", "panel", {"rate": 2.0}, "the slot is not what it was"),
+    ("a write between the key and the sentence", "panel", {"last write": 12, "notice": 13}, "s before the key alone"),
+    ("lost before the panel", "panel", {"rate": 2.0}, "Both disks are unavailable"),
     ("no loss under the panel", "panel", {"rate": 1.0}, "the card is written while the panel is open"),
     ("too early, panel", "panel", {"N": 120}, "too early: the slot is lost"),
     ("no sentence behind the panel", "panel", swap(WORDS, b""), "no the sentence"),
-    ("a late sentence behind the panel", "panel", {"notice": 8}, "s behind the cause, and 5 s are at once"),
+    ("a late sentence behind the panel", "panel", {"notice": 20}, "s behind the cause, and 5 s are at once"),
     ("the machine ends under the panel", "panel", {"ends": 1}, "the machine ended"),
     # what was there
     ("lines are missing", "last", {"files": kept(lines=19)}, "19 lines, and number 20"),
@@ -504,7 +508,7 @@ FAULTS = [
     ("rec[\"need\"], rec[\"last\"], rec[\"needbig\"], rec[\"lastbig\"] = old[-1], len(w)", "rec[\"need\"], rec[\"last\"], rec[\"needbig\"], rec[\"lastbig\"] = 1, len(w)"), ("nth(*rows[-1][:2]), 0, rows[-1][0] - 1, 0", "1, 0, 0, 0"),
     ("whole != list(range(1, needbig + 1))", "len(whole) > needbig"), ("rows[old[\"before\"]:]", "rows"), ("- old[\"bytes\"]", "- 0"), ("(k - 1) * 8 + i", "(k - 1) * 9 + i"), ("not 1 <= i <= 8", "not 1 <= i <= 9"), ("if k < 1 or", "if"),
     ("for old in chain: look(c, old)", "for old in chain[-1:]: look(c, old)"), ("for old in chain: look(c, old)", "for old in chain[:1]: look(c, old)"), ("pids[:2] != rec", "pids[1:2] != rec"), ("len(rows) != 1: raise Fault(f\"{name}", "len(rows) > 1: raise Fault(f\"{name}"),
-    ("(case == \"stuck\"): raise", "0 and 0: raise"), ("found := said_at(pattern)) != 1", "found := said_at(pattern)) < 0"), ("len(why) > (case != \"killed\")", "len(why) > 2"), ("(case == \"stuck\" and not why)", "0"), ("p == str(rec[\"pids\"][1])", "p"), ("ends not in ([], [b\"%d\" % rec[\"pids\"][1]])", "len(ends) > 1"),
+    ("(case == \"stuck\"): raise", "0 and 0: raise"), ("found := said_at(pattern)) != 1", "found := said_at(pattern)) < 0"), ("not (panel and not found and why)", "not panel"), ("not (panel and not found and why)", "not (panel and not found)"), ("not (panel and not found and why)", "not (not found and why)"), ("len(why) > (case != \"killed\")", "len(why) > 2"), ("(case == \"stuck\" and not why)", "0"), ("p == str(rec[\"pids\"][1])", "p"), ("ends not in ([], [b\"%d\" % rec[\"pids\"][1]])", "len(ends) > 1"),
     ("ends != [b\"%d\" % rec[\"warden\"]]", "len(ends) != 1"), ("!= [b\"warden: lost cardfs pid=%d code=Some(73) signal=None. Both disks unavailable until restart\" % rec[\"pids\"][0]]", "== []"),
     ("for x in (\"kernel\", \"archive\")", "for x in (\"archive\",)"), ("for x in (\"kernel\", \"archive\")", "for x in (\"kernel\",)"), ("rec[\"rate\"] = rec[\"n\"] / (first - rec[\"ready\"])", "rec[\"rate\"] = 3.0"),
     ("old.get(\"writes\", 0)", "0"), ("if kind not in (\"first\", \"last\"): a", "a"), ("if kind not in (\"first\", \"last\"): a[\"chain\"]", "if 0: a[\"chain\"]"), ("chain + [rec]", "[rec]"), ("(\",snapshot=on\" if kind == \"trial\" else \"\")", "\"\""), ("(\",snapshot=on\" if kind == \"trial\" else \"\")", "\",snapshot=on\""),
