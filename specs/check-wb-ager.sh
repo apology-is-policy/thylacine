@@ -11,11 +11,13 @@ export PATH="/opt/homebrew/opt/openjdk/bin:$PATH"
 JAR=${TLA_JAR:-/tmp/tla2tools.jar}
 TMP=$(mktemp -d) || exit 1
 trap 'rm -rf "$TMP"' EXIT
-ALL="wb_ager:clean:8376
+ALL="wb_ager:clean:0
 wb_ager_buggy_clear_late:NoneForgotten
 wb_ager_buggy_arm_early:NoneForgotten
 wb_ager_buggy_refused_marked:NoneForgotten
-wb_ager_buggy_young_ignored:NoneForgotten"
+wb_ager_buggy_young_ignored:NoneForgotten
+wb_ager_buggy_air_forgotten:NoneForgotten
+wb_ager_buggy_job_silent:NoneForgotten"
 export JAVA_OPTS="${JAVA_OPTS:--Xmx900m}"
 one() {   # cfg, wanted. A temporary directory each: every TLC unpacks the
           # standard modules into it, and two that share one parse half a file.

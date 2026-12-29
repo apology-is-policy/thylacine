@@ -5046,9 +5046,12 @@ flushed a second after its first byte. That thread sleeps without an end while n
 | action | binds to |
 |---|---|
 | `Begin`, `Second` | `wb_write_prepare`: the first bytes and `wb_since` under `wb_lock`; `wb_ager_arm` behind the unlock |
-| `HolderFlush` | any other flush of the run (`wb_flush_locked`) |
+| `FlushStart`, `FlushLands`, `FlushGivenUp` | any other flush of the run (`wb_flush_try_locked`: `wb_flushers` up; down with the run retired or lost; down with it kept, for a caught note or a death) |
 | `Clear`, `Look`, `Looked`, `Wake` | `dev9p_wb_ager_main`: the flag down, `wb_sweep` over the holders' registry, `tsleep` to the time it found or `sleep` until armed |
-| `LookQueue`, `LookRefused` | `wb_sweep`: `wb_aging` up and `dev9p_lock_flush_queue`; its refusal takes the mark down and looks again a second later |
-| `Job` | `dev9p_lock_flush_job_run`: the flush and `wb_aging` down, in one hold of `wb_lock` at its end. A closer's flush ends its run, landed or lost |
+| `LookAir` | `wb_sweep`: `wb_flushers` is not 0, so no job, and a look again a second later |
+| `LookQueue`, `LookRefused` | `wb_sweep`: `wb_aging` up and `lock_flush_give`; its refusal takes the mark down and looks again a second later |
+| `JobStart`, `JobTakesOver` | `dev9p_lock_flush_job_run`: the flush and `wb_aging` down, in one hold of `wb_lock` at its end. A closer's flush ends its run, landed or lost |
+| `JobWaits`, `JobOver` | the same job behind another's flight (`wb_flight_wait_locked`); `met` is `wb_run` as it was when the job came |
+| `JobArms` | its `wb_ager_arm`, behind the unlock, for a run begun meanwhile |
 
 Gate: `specs/check-wb-ager.sh`. Clean count: 8,376 distinct. The four buggy cfgs each fire `NoneForgotten`.
