@@ -1192,13 +1192,10 @@ define_class!(
         #[unsafe(method(flagsChanged:))]
         fn flags_changed(&self, ev: &NSEvent) {
             self.settle_modifiers(ev);
+            self.settle_caps(ev);
             let vk = ev.keyCode();
-            if vk == keymap::CAPS_LOCK {
-                // macOS reports the lock's state, not the key: one event per toggle.
-                self.key(vk, true);
-                self.key(vk, false);
-                return;
-            }
+            // macOS reports the lock's state, not the key: one event per toggle.
+            if vk == keymap::CAPS_LOCK { return; }
             let was_held = self.ivars().held.borrow().holds(vk);
             let Some(down) = keymap::modifier_is_down(vk, ev.modifierFlags().0, was_held) else { return };
             if down != was_held { self.key(vk, down); }
@@ -1971,6 +1968,16 @@ impl GuestView {
         }
     }
 
+    // The guest's Caps Lock is made the Mac's before a key goes there, which may have been turned where the view
+    // could not see it.
+    fn settle_caps(&self, ev: &NSEvent) {
+        let on = ev.modifierFlags().contains(NSEventModifierFlags::CapsLock);
+        if self.ivars().display().caps.differs(on) {
+            self.key(keymap::CAPS_LOCK, true);
+            self.key(keymap::CAPS_LOCK, false);
+        }
+    }
+
     fn send(&self, ev: Input) {
         self.ivars().display().input.send(ev).ok();
     }
@@ -1993,6 +2000,7 @@ impl GuestView {
 
     fn key_goes_down(&self, ev: &NSEvent) {
         self.settle_modifiers(ev);
+        self.settle_caps(ev);
         self.key(ev.keyCode(), true);
     }
 

@@ -23,6 +23,30 @@ needed the operator.
 
 ---
 
+## 2026-12-29 -- aux: Caps Lock, the number pad, and a machine that could not be opened again
+
+**What did not work.** Caps Lock did nothing, the number pad typed nothing, and neither did the key beside the left Shift of an ISO keyboard. The operator had asked for keyboard layouts; these three need none and came to light when the table of keys was read for the design (which waits for answers).
+
+**Two locks.** The Mac has a Caps Lock and the guest has one, and each can be turned where the other does not see it. The app compares them at each key by the lamp that the guest lights, and presses the guest's key where they differ. The guest's lock lives in Lictor alone, for the press may be made at a trusted screen.
+
+**Review VVV** (P0 0, P1 1, P2 2, P3 4) read it before it landed. What was wrong for a person:
+
+- a machine saved with Caps Lock on could never be opened again. QEMU does not save a keyboard's lamps, so there is a patch of ours that does; the reviewer read QEMU's loader and saw that it would take the new section for one of its own and give up. No version with this patch had been given to anybody;
+- a system from before this change sets no lamp, which reads like a lamp that is out: the app would have pressed the key every two seconds. Num Lock's lamp is lit now and tells the two apart;
+- a guest that answered late was pressed back and forth. My first cure still did that at a lag of six seconds, because the answer to the first press was taken for that to the second; a test over lags from 0 to 40 seconds found it;
+- in Halcyon's Normal mode a letter is a command, and with the lock on none of them worked, the one that leaves the mode among them;
+- in a tile about as high as the wheel's step a strip of a picture could be passed over. This one was on main already.
+
+The reviewer's random test then ran with the cure in it, 800 sessions on GitHub's machines, and found one more that was on main: a long line whose beginning has left the terminal's screen had no row for that beginning, so in Normal mode the wheel passed over it.
+
+**What the tests did not see, and why.** The leg that saves a machine with a lamp lit, and loads it, needs a QEMU with the patch. GitHub's machines have Homebrew's, so it said SKIP there, and ended as if all were well; on this Mac it had not run yet. The reviewer found the fault from QEMU's source alone. Two of my planted faults were green at first; the tests are sharper now.
+
+**A guest could end its machine.** While I tried the patch by hand I sent the lamp to the mouse by mistake, and QEMU stopped at an assert. Any guest can do that to a QEMU without our patch 0032.
+
+**Control-F2 that did nothing.** The leg with real keys was red once on GitHub's macOS 26: the keys of macOS's menu shortcut opened no menu of the app's. The first experiment pressed them 336 times, in front of the app and of TextEdit, and all opened. The second went in the red leg's own order and had one more: the first start on that Mac, three tries of it, and none of the 51 after. So in the third each start was of a bundle that the Mac had never seen, the app and an empty program of two menus by turns. On one of the Macs the empty one was the first, and did not open either, until another program had been to the front. It is macOS's. The leg makes one start before those that count, and says what it saw.
+
+**Tried:** the host tests of the terminal, the tiles, the compositor, the shell and Lictor on GitHub's Linux (halcyond 728, lictor 203), and the build for the device; the app's 352 tests on macOS 15 and 26; 43 faults planted in the lock's own code and 16 in halcyond's, each red in a test that names it; 800 random sessions of the wheel. The save with a lamp lit, by hand, in the QEMU of today, with the first form of the patch and with the cure. In a guest on the Mac, on an image of this tree: `ls-gfx`, which types letters with Caps Lock and the number pad, `ls-gfx-chords`, and eight scenarios of the trusted screen and its keyboard. The app's headless test, whole, with the patched QEMU; with the one from before `caps-saved` is red and the other legs of Caps Lock are green. **Not tried:** real presses of Caps Lock on a keyboard that hangs on this Mac, Sticky Keys, and a Caps Lock that macOS gives another meaning.
+
 ## 2026-12-29 -- Leda: what a program has written is on the disk about six seconds later
 
 Until this run Thylacine saved when somebody asked: a program that synced, a file server that ran short of room, a shutdown. A program that wrote and never asked could lose everything since the start when the power went. The uConsole runs on a battery, so its power will go.

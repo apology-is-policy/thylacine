@@ -11,7 +11,7 @@ say comes back as files in a shared folder. The questions of the first start are
 recovery phrase above all, so the screen is read: the alphabet is typed at the first prompt, and its picture
 says what each letter looks like.
 
-Each round is about a minute: an answer of the shell, a program changed, built by Go and run, a file written in
+Each round is about a minute: an answer of the shell (in the first one typed with Caps Lock too), a program changed, built by Go and run, a file written in
 nora, a page of the manual, a tile opened and closed by its chords, the window resized and back, a file through the
 shared folder each way, the clipboard each way, and every tenth round DOSBox-X. The compositor is asked what it
 has on the screen after a chord and a resize. After each round the app, its helper, the guest and each of its
@@ -33,7 +33,7 @@ BOOT, ANSWER, BUILD = 240, 60, 300  # seconds a start, an answer of the shell an
 LATE = 1  # an answer that takes longer is a fault: a person wonders by then
 SHARE = "/mnt/mac/folders/hour"
 COPIED = "copied on the Mac"  # what the clipboard of the test's own has at first
-SHIFT, COMMAND = 0x20002, 0x100008  # NSEvent's flags, each with the left key's own bit
+SHIFT, COMMAND, LOCK = 0x20002, 0x100008, 0x10000  # NSEvent's flags, each held key's with the left one's own bit
 KEYS = dict(zip("asdfhgzxcvbqweryt123465=97-80]ou[ip\nlj'k;\\,/nm.\t `",
     [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0xb, 0xc, 0xd, 0xe, 0xf, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a,
      0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d,
@@ -103,6 +103,7 @@ class Hour:
         self.log = open(out / "said", "a", buffering=1)
         self.began, self.runs, self.letters, self.count = time.monotonic(), 0, {}, 0
         self.pipe = self.proc = None
+        self.lock = 0  # LOCK while the script's Caps Lock is on
         self.answers, self.late = [], []  # seconds; what was late
         self.ran = {}  # seconds of a processor that each of the person's programs had used by the last round
 
@@ -169,14 +170,19 @@ class Hour:
             raise Failed("the app does not read its script any more")
 
     def press(self, code, flags=0, modifier=None):
+        flags |= self.lock
         if modifier:
             self.step(f"flags {modifier:x} {flags:x}")
         self.step(f"down {code:x} {flags:x}")
         time.sleep(0.008)
         self.step(f"up {code:x} {flags:x}")
         if modifier:
-            self.step(f"flags {modifier:x} 0")
+            self.step(f"flags {modifier:x} {self.lock:x}")
         time.sleep(0.008)
+
+    def caps_lock(self):
+        self.lock ^= LOCK
+        self.step(f"flags 39 {self.lock:x}")
 
     def type(self, text):
         for c in text:
@@ -383,6 +389,16 @@ class Hour:
         took = {}
         self.expect("echo", self.tell(f"echo round {n}"), f"round {n}\n")
         took["echo"] = self.took
+        if n == 1:
+            # The app goes by the guest's lamp 2 s after it has pressed the guest's key: had the lamp not
+            # followed, it would press the key again, and the second letter would be a small one.
+            self.type("echo ")
+            self.caps_lock()
+            self.type("a")
+            time.sleep(2.5)
+            self.type("b1")
+            self.caps_lock()
+            self.expect("Caps Lock", self.tell("c"), "AB1c\n")
         said = f'package main; import "os"; func init() {{ os.Stdout.WriteString("round {n};") }}'
         self.type(f"clear; cd /home/{NAME}/sums; rm -f ../total; echo '{said}' > round.go\n")
         out = self.tell("go build -o ../total .; cd; ./total", BUILD)

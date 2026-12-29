@@ -5,6 +5,7 @@
 // window, or alone when only --mac-line is given. The remaining arguments are a test's (view::Options).
 mod archive;
 mod asks;
+mod caps;
 mod clone;
 mod display;
 mod flush;
