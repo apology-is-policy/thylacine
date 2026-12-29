@@ -1067,8 +1067,10 @@ impl Tile {
     /// Normal-mode selection goes with it: to stay on its row while that is in
     /// view, or fills it, and else to go to the next one towards the view that
     /// is. By a count of rows it would pull the view over a row that is higher
-    /// than the wheel's step. Between two such rows neither is in view: the view
-    /// goes to the end of the one before it goes to the other.
+    /// than the wheel's step. Where the next one is more than a view away, the
+    /// view first goes to the end of the row that the cursor is on, and then to
+    /// that of the last one before the next: a row that is about as high as the
+    /// view is not wholly in it on either side of a step.
     ///
     /// A block is laid once here for all its rows, and none that is out of view
     /// but those of the row that the cursor leaves and of the one it goes to.
@@ -1119,14 +1121,21 @@ impl Tile {
                 end = mid;
             }
         }
-        *scroll_up = near(self.place_in(&mut seen, rows, end, None, sheet, gs));
-        self.laid_last += seen.laid.len();
+        let (mut to, mut row) = (near(self.place_in(&mut seen, rows, end, None, sheet, gs)), end);
         let over = |to: i32| to.abs_diff(was) > viewh.max(0) as u32;
-        if edge != was && over(*scroll_up) && !over(su) {
-            *scroll_up = edge;
-            return cursor;
+        if over(to) && !over(su) {
+            for stop in [cursor, out] {
+                let at = near(self.place_in(&mut seen, rows, stop, None, sheet, gs));
+                // On the way, and not where the view was: else it would stand.
+                if was.min(su) < at && at < was.max(su) {
+                    (to, row) = (at, stop);
+                    break;
+                }
+            }
         }
-        end
+        self.laid_last += seen.laid.len();
+        *scroll_up = to;
+        row
     }
 
     /// Where flat row `i` is in the flow: its top and its height. With `view`,
@@ -1833,7 +1842,8 @@ fn prov_inverse(
 /// PL-4: the (block-relative y, h) spans of `live`'s laid lines that have grid
 /// row `r`'s columns, also right of the tile. A soft-wrapped row can span several laid lines; a laid
 /// line shared by two grid rows bands for both (matching the mono full-row
-/// band), and so does a picture. Empty for a row past `prov`.
+/// band), and so does a picture. What of a line has left the screen is the
+/// screen's first row's: no other row has it. Empty for a row past `prov`.
 fn live_row_spans(
     live: &LaidBlock,
     prov: &[(usize, usize, usize)],
@@ -1844,6 +1854,7 @@ fn live_row_spans(
         return Vec::new();
     };
     let end = start + cols;
+    let start = if r == 0 { 0 } else { start };
     let mut spans = Vec::new();
     for line in live.lines.iter() {
         if line.src_item != item || line.src_row != row {
@@ -3908,64 +3919,135 @@ mod tests {
         t
     }
 
+    /// A tile with pictures as high as its view, a pixel less and a pixel more:
+    /// under one another, and under one to three lines.
+    fn view_high_things(sheet: &Sheet, zones: bool, h: usize) -> Tile {
+        let z = |b: &str| alloc::format!("\x1b]1936;v1;{b}\x1b\\");
+        let mut v = vt::Vt::with_palette(40, 8, sheet.theme.terminal);
+        v.set_capture_events(true);
+        let mut p = kaua_term::Producer::new(&v);
+        let mut t = Tile::new(40, 8, sheet.theme.terminal);
+        let part = |i: usize| (0..i % 4).map(|k| alloc::format!("line {i}.{k}\r\n")).collect::<String>()
+            + &z(&alloc::format!("obj;type=inline-image;ref={:032x}", i % 3 + 1)) + "caption" + &z("/obj") + "\r\n";
+        let said = (0..36).map(part).collect::<Vec<_>>().join(&if zones { z("/zone") + &z("zone;k=output") } else { String::new() });
+        seam_step(&mut t, &mut p, &mut v, (z("zone;k=prompt") + "$ " + &seam_command("view", &(said + "end\r\n"))).as_bytes());
+        for i in 1..=3 {
+            let tall = h as u32 + i - 2;
+            assert!(t.place_image(i as u128, 64, tall, vec![0xFF33_6699; 64 * tall as usize]));
+        }
+        t
+    }
+
     /// The wheel in Normal mode shows a reader all there is, up and down: the
     /// view goes on by no less than a step, and every line and picture is in it.
     #[test]
     fn the_wheel_goes_over_nothing_in_normal_mode() {
-        let (w, h) = (264usize, 200usize);
         for (n, sheet) in both_profiles().iter().flat_map(|s| [s, s]).enumerate() {
-            let mut gs = GlyphSource::new_vendored(1024);
-            let mut cart = Cartoon::new();
-            let mut t = tall_things(sheet, n % 2 == 1);
-            assert_eq!(t.scrollback.frozen_blocks().len() > 7, n % 2 == 1, "premise: each in a block of its own");
-            let step = 3 * gs.mono_cell().1;
-            let flat = Rows::of(&t.scrollback, t.grid.dims().1);
-            let mut sel = crate::select::Sel::at(flat.len() - 3, crate::select::Stamp::of(&t.scrollback, &flat));
-            let mut su = 0;
-            let top = t.render(&mut cart, w, h, &mut gs, sheet, &mut su, None) - h as i32;
-            assert!(top > 20 * h as i32 / 2, "premise: {top}");
-            for up in [true, false] {
-                let (mut notches, mut stayed, mut short) = (0, 0, 0);
-                // Of the whole flow, from its top: what was in view.
-                let mut seen = vec![false; top as usize + h];
-                let mut look = |su: i32| seen[(top - su) as usize..][..h].fill(true);
-                look(su);
-                while su != if up { top } else { 0 } {
-                    let was = su;
-                    su += if up { step } else { -step };
-                    let to = t.follow(w, h, &mut gs, sheet, was, &mut su, &flat, sel.cursor());
-                    let there = su;
-                    let stays = to == sel.cursor();
-                    stayed += stays as i32;
-                    sel.go(to);
-                    let mark = selection_mark(&t.scrollback, &flat, &sel);
-                    let content = t.render(&mut cart, w, h, &mut gs, sheet, &mut su, mark);
-                    assert_eq!(content - h as i32, top, "premise: nothing is said meanwhile");
-                    let at = alloc::format!("profile {n}, up {up}, from {was}: {su}, row {to}");
-                    assert_eq!(there, su, "the paint leaves the view: {at}");
-                    let gone = if up { su - was } else { was - su };
-                    let whole = gone >= step.min(if up { top - was } else { was });
-                    assert!(whole || stays && gone > 0, "the view was pulled back: {at}");
-                    short += !whole as i32;
-                    look(su);
-                    let banded = cart.ops.iter().any(|o| matches!(o, Op::Rect { x: 0, y, h: bh, color, .. } if *color == sheet.sel_bg && *y < h as i32 && y + *bh as i32 > 0));
-                    assert!(banded, "the cursor is in view: {at}");
-                    notches += 1;
-                }
-                assert!(notches > 60 && stayed > notches / 2 && short < 4, "premise: {notches} {stayed} {short}");
-                let flow = whole_flow(&t, t.painted.width, sheet, &mut gs);
-                let mut pieces = 0;
-                for ((_, laid), &(_, y, _)) in flow.iter().zip(t.frame.iter()) {
-                    let y = y + top - su;
-                    for (py, ph) in laid.lines.iter().map(|l| (l.y, l.h)).chain(laid.pictures.iter().map(|p| (p.y, p.h))) {
-                        let of = (y + py) as usize..(y + py + ph) as usize;
-                        assert!(seen[of.clone()].iter().all(|&s| s), "profile {n}, up {up}: {of:?} was never in view");
-                        pieces += 1;
-                    }
-                }
-                assert!(pieces > 60, "premise: {pieces}");
+            let zones = n % 2 == 1;
+            let mut t = tall_things(sheet, zones);
+            assert_eq!(t.scrollback.frozen_blocks().len() > 7, zones, "premise: each in a block of its own");
+            for [notches, stayed, short, stopped] in wheel_all_over(&mut t, sheet, 200, &alloc::format!("profile {n}")) {
+                assert!(notches > 60 && stayed > notches / 2 && short < 4 && stopped == 0, "{notches} {stayed} {short} {stopped}");
             }
         }
+    }
+
+    /// The same in a tile that is little higher than the wheel's step, or as high.
+    #[test]
+    fn the_wheel_goes_over_nothing_in_a_low_tile() {
+        for (n, sheet) in both_profiles().iter().flat_map(|s| [s, s]).enumerate() {
+            let step = 3 * GlyphSource::new_vendored(1024).mono_cell().1 as usize;
+            for h in [step, step + 1, step + 7, step + 18] {
+                let mut t = view_high_things(sheet, n % 2 == 1, h);
+                assert_eq!(t.scrollback.frozen_blocks().len() > 30, n % 2 == 1, "premise: each in a block of its own");
+                for [notches, stayed, short, stopped] in wheel_all_over(&mut t, sheet, h, &alloc::format!("profile {n}, view {h}")) {
+                    std::println!("LOW profile {n} view {h}: {notches} {stayed} {short} {stopped}");
+                    assert!(notches > 60 && short <= 72, "at most two stops for a picture: {notches} {short}");
+                }
+            }
+        }
+    }
+
+    /// A line that has partly left the screen, higher than the view: all of it.
+    #[test]
+    fn the_wheel_goes_over_no_part_of_a_line_that_is_leaving_the_screen() {
+        for (n, sheet) in both_profiles().iter().enumerate() {
+            let mut v = vt::Vt::with_palette(40, 8, sheet.theme.terminal);
+            v.set_capture_events(true);
+            let mut p = kaua_term::Producer::new(&v);
+            let mut t = Tile::new(40, 8, sheet.theme.terminal);
+            let said = (0..150).map(|i| alloc::format!("line {i}\r\n")).collect::<String>() + &"a long line ".repeat(150);
+            seam_step(&mut t, &mut p, &mut v, seam_command("say", &said).as_bytes());
+            assert!(t.grid.top_continues(), "premise: the line began before the screen's first row");
+            let mut gs = GlyphSource::new_vendored(1024);
+            t.render(&mut Cartoon::new(), 264, 200, &mut gs, sheet, &mut 0, None);
+            let (live, prov) = t.live_block();
+            let laid = layout_block(&live, t.painted.width, sheet, &mut gs);
+            let tall: i32 = live_row_spans(&laid, &prov, 0, 40).iter().map(|&(_, h)| h).sum();
+            assert!(tall > 400, "the first row has the line's beginning: {tall}");
+            wheel_all_over(&mut t, sheet, 200, &alloc::format!("profile {n}"));
+        }
+    }
+
+    /// Takes the view of `t`, `h` high, by the wheel to its top and back, and says
+    /// of each way: the notches; those that left the cursor on its row; those that
+    /// went less than a step; and of these the ones that moved the cursor.
+    fn wheel_all_over(t: &mut Tile, sheet: &Sheet, h: usize, of: &str) -> [[i32; 4]; 2] {
+        let w = 264usize;
+        let mut gs = GlyphSource::new_vendored(1024);
+        let mut cart = Cartoon::new();
+        let step = 3 * gs.mono_cell().1;
+        let flat = Rows::of(&t.scrollback, t.grid.dims().1);
+        let mut sel = crate::select::Sel::at(flat.len() - 3, crate::select::Stamp::of(&t.scrollback, &flat));
+        let mut su = 0;
+        let top = t.render(&mut cart, w, h, &mut gs, sheet, &mut su, None) - h as i32;
+        assert!(top > 10 * h as i32, "premise: {of}: {top}");
+        [true, false].map(|up| {
+            let [mut notches, mut stayed, mut short, mut stopped] = [0; 4];
+            // Of the whole flow, from its top: what was in view.
+            let mut seen = vec![false; top as usize + h];
+            let mut look = |su: i32| seen[(top - su) as usize..][..h].fill(true);
+            look(su);
+            while su != if up { top } else { 0 } {
+                let was = su;
+                su += if up { step } else { -step };
+                let to = t.follow(w, h, &mut gs, sheet, was, &mut su, &flat, sel.cursor());
+                let there = su;
+                let stays = to == sel.cursor();
+                sel.go(to);
+                let mark = selection_mark(&t.scrollback, &flat, &sel);
+                let content = t.render(&mut cart, w, h, &mut gs, sheet, &mut su, mark);
+                assert_eq!(content - h as i32, top, "premise: nothing is said meanwhile");
+                let at = alloc::format!("{of}, up {up}, from {was}: {su}, row {to}");
+                assert_eq!(there, su, "the paint leaves the view: {at}");
+                let gone = if up { su - was } else { was - su };
+                if gone == 0 && to == if up { 0 } else { flat.len() - 1 } {
+                    // The last row on this way is wholly in view; behind it is nothing but room.
+                    break;
+                }
+                assert!(gone > 0, "the view was pulled back: {at}");
+                let whole = gone >= step.min(if up { top - was } else { was });
+                look(su);
+                let banded = cart.ops.iter().any(|o| matches!(o, Op::Rect { x: 0, y, h: bh, color, .. } if *color == sheet.sel_bg && *y < h as i32 && y + *bh as i32 > 0));
+                assert!(banded, "the cursor is in view: {at}");
+                notches += 1;
+                stayed += stays as i32;
+                short += !whole as i32;
+                stopped += (!whole && !stays) as i32;
+            }
+            let flow = whole_flow(t, t.painted.width, sheet, &mut gs);
+            let mut pieces = 0;
+            for ((_, laid), &(_, y, _)) in flow.iter().zip(t.frame.iter()) {
+                let y = y + top - su;
+                for (py, ph) in laid.lines.iter().map(|l| (l.y, l.h)).chain(laid.pictures.iter().map(|p| (p.y, p.h))) {
+                    let piece = (y + py) as usize..(y + py + ph) as usize;
+                    assert!(seen[piece.clone()].iter().all(|&s| s), "{of}, up {up}: {piece:?} was never in view");
+                    pieces += 1;
+                }
+            }
+            assert!(pieces > 60, "premise: {of}: {pieces}");
+            [notches, stayed, short, stopped]
+        })
     }
 
     /// The view's edge keeps its place in a picture that gets another height, and
@@ -8643,7 +8725,9 @@ mod tests {
         assert_eq!(live_run_underline(&laid, &prov, 2, 5, 9, 1), [(line.y + line.h - 1, 300, 300)]);
         let (x, y, _) = crate::layout::caret_in_block(&laid, line.src_item, line.src_row, from + 250, &sheet);
         assert_eq!((x, y), (300, line.y), "a caret there is at the edge");
-        assert_eq!(live_row_spans(&laid, &[(line.src_item, line.src_row, from + 400)], 0, 100), []);
+        let behind = |cols: usize| (line.src_item, line.src_row, from + cols);
+        assert_eq!(live_row_spans(&laid, &[behind(0), behind(400)], 1, 100), []);
+        assert_eq!(live_row_spans(&laid, &[behind(400)], 0, 100), [(line.y, line.h)], "what is before the screen's first row is its own");
     }
 
     /// A label over a full store is whole: what waits is painted first, and the store begun anew.

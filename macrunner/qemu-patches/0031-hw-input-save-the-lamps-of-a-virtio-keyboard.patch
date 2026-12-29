@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thylacine <aux@local>
+Date: Tue, 29 Dec 2026 01:42:54 +0100
+Subject: [PATCH] hw/input: save the lamps of a virtio keyboard
+
+A guest tells its keyboard which lamps are lit when that changes, and a display
+that keeps the host's locks and the guest's together goes by them. They were not
+part of the device's state. After a load all lamps were out until the next
+change, so a guest with Caps Lock on had the lock turned the wrong way round.
+
+They are saved in a subsection, only when one is lit, and the display is told
+once the keyboard is the active one again. The subsection belongs to the class's
+own description, which virtio_load() reads before the subsections of "virtio":
+one of the device's description would come behind those, be taken for one of
+them by the beginning of its name, and end the load.
+
+A keyboard that is reset has its lamps out. They stayed as the last driver had
+left them, and the next one found them lit.
+---
+ hw/input/virtio-input-hid.c |  9 +++++++++
+ hw/input/virtio-input.c     | 38 ++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 47 insertions(+)
+
+diff --git a/hw/input/virtio-input-hid.c b/hw/input/virtio-input-hid.c
+index 1019d6b..26a8891 100644
+--- a/hw/input/virtio-input-hid.c
++++ b/hw/input/virtio-input-hid.c
+@@ -184,7 +184,16 @@ static void virtio_input_hid_change_active(VirtIOInput *vinput)
+ 
+     if (vinput->active) {
+         qemu_input_handler_activate(vhid->hs);
++        if (vhid->ledstate) {
++            /* A keyboard that was loaded: the guest will not say it again. */
++            qemu_input_handler_set_leds_mask(vhid->hs, vhid->ledstate);
++        }
+     } else {
++        if (vhid->ledstate) {
++            /* A keyboard that is reset has its lamps out. */
++            vhid->ledstate = 0;
++            qemu_input_handler_set_leds_mask(vhid->hs, 0);
++        }
+         qemu_input_handler_deactivate(vhid->hs);
+     }
+ }
+diff --git a/hw/input/virtio-input.c b/hw/input/virtio-input.c
+index 6494cfb..e3622d5 100644
+--- a/hw/input/virtio-input.c
++++ b/hw/input/virtio-input.c
+@@ -290,6 +290,43 @@ static void virtio_input_device_unrealize(DeviceState *dev)
+     virtio_cleanup(vdev);
+ }
+ 
++static bool virtio_input_leds_needed(void *opaque)
++{
++    VirtIOInputHID *vhid = (VirtIOInputHID *)
++        object_dynamic_cast(OBJECT(opaque), TYPE_VIRTIO_INPUT_HID);
++
++    return vhid && vhid->ledstate;
++}
++
++static const VMStateDescription vmstate_virtio_input_leds = {
++    .name = "virtio-input-device/leds",
++    .minimum_version_id = 1,
++    .version_id = 1,
++    .needed = virtio_input_leds_needed,
++    .fields = (const VMStateField[]) {
++        VMSTATE_INT32(ledstate, VirtIOInputHID),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
++/*
++ * What a device of this class has besides the queues. virtio_load() reads it
++ * before the subsections of "virtio", which take whatever name begins with
++ * that word for one of theirs: none can hang on vmstate_virtio_input.
++ */
++static const VMStateDescription vmstate_virtio_input_device = {
++    .name = "virtio-input-device",
++    .minimum_version_id = VIRTIO_INPUT_VM_VERSION,
++    .version_id = VIRTIO_INPUT_VM_VERSION,
++    .fields = (const VMStateField[]) {
++        VMSTATE_END_OF_LIST()
++    },
++    .subsections = (const VMStateDescription * const []) {
++        &vmstate_virtio_input_leds,
++        NULL
++    }
++};
++
+ static const VMStateDescription vmstate_virtio_input = {
+     .name = "virtio-input",
+     .minimum_version_id = VIRTIO_INPUT_VM_VERSION,
+@@ -320,6 +357,7 @@ static void virtio_input_class_init(ObjectClass *klass, const void *data)
+     vdc->get_features = virtio_input_get_features;
+     vdc->set_status   = virtio_input_set_status;
+     vdc->reset        = virtio_input_reset;
++    vdc->vmsd         = &vmstate_virtio_input_device;
+ }
+ 
+ static const TypeInfo virtio_input_info = {
+-- 
+2.43.0
+

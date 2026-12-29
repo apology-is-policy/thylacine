@@ -73,7 +73,7 @@ hazards: [haz-budget-stored-not-derived]
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md", "docs/BEACON.md", "docs/KAUA-TERM.md", "docs/HALCYON-INSTRUMENT.md"]
 created: 2026-09-05
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## The session re-attaches after a compositor restart (December 15, votes M99 and M100, M86 d2)
 
@@ -1184,8 +1184,10 @@ cells a step (42 px at 100 %, where a raw line is 16 px in legacy and 19 in
 Instrument), and only while `holds_normal_frame`; a key that goes to the program
 sets it to 0. In Normal mode the cursor follows before the next paint or key
 (`Tile::follow`): it stays on its row while that is in view, or fills it, and goes
-else to the nearest row that is, though not before the view has been at the end of a
-row that is higher than it. The layout says where the rows are; by a count of
+else to the nearest row that is. Where that one is more than a view away, the view
+stops on the way, at the end of the cursor's row and then of the last row before the
+next: a picture as high as the view, or higher, is wholly in it on neither side of a
+step. The layout says where the rows are; by a count of
 rows the cursor went past a picture, a `pre` or a long line in one step, and the
 view with it. A notch lays each block in view once for all its rows
 (`View::Places`, `LaidBlock::place_of`), and the one that the cursor leaves; a
@@ -1459,7 +1461,9 @@ says otherwise.
 A session tile spawns its `kaua-term` with `--beacon rich`, so the shell it hosts
 emits the frames the SpanMap reads. Beyond hosting, the tile carries a modal
 interaction of its own. `Mode` is `Insert` (keys flow to the pts) or `Normal` (a
-selection state): Esc enters Normal, but only when the VT is on its normal screen
+selection state). A letter there is a command and goes by the key: `input::command_rune` takes
+Caps Lock off again before the four tables (Normal mode, menu, theme picker, key reference)
+read it, and only Shift makes `G` of `g`. Esc enters Normal, but only when the VT is on its normal screen
 -- a full-screen app owns Esc -- and a `Record::Mode(AltScreen)` (the app switching
 TO full-screen) leaves Normal on the spot (B-F5), so a selection cannot outlive the
 screen it was made on. Since s7 F3, that same ingest point -- where `Record::Mode`
