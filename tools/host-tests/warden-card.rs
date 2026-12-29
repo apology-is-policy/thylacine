@@ -333,6 +333,10 @@ struct Log {
     card_reaped: bool,
     now_ms: u64,
     compositor_starts: usize,
+    in_worker: bool,
+    joined: bool,
+    panic_quiet: bool,
+    key_restarted: bool,
     fixture_binds: usize,
     line: Vec<u8>,
     messages: String,
@@ -350,6 +354,14 @@ macro_rules! say {
         // A console write can block. Inspect ownership at the call,
         // before the next drain or the end of the enclosing scope.
         crate::event(|l| {
+            assert!(!l.in_worker, "console call from owner worker: {s}");
+            if s.contains("slot watch ended") {
+                assert!(l.joined && !crate::card_writer_live());
+            }
+            if l.mode.starts_with("board-pool") && s.contains("writable owner startup failed") {
+                assert_eq!(l.closed, [4]);
+                assert!(!crate::card_writer_live());
+            }
             if l.mode.starts_with("notice-") && !l.line.is_empty() {
                 assert_eq!(l.closed, [4], "notice retained across console wait: {s}");
             }
@@ -377,7 +389,7 @@ mod notice;
 mod cm4;
 #[path = "warden-owner.rs"]
 mod owner;
-use owner::{monotonic_ns, sleep, PollEvents, PollSet, PollTimeout, Read, Write};
+use owner::{sleep, PollEvents, PollSet, PollTimeout, Read, Write};
 use std::time::Duration;
 const READY_POLL_MS: u32 = 100;
 
@@ -701,6 +713,79 @@ mod libthyla_rs {
         ends[1].revents = writer;
         1
     }
+    pub mod last_words {
+        pub fn withhold() { crate::event(|l| l.panic_quiet = true); }
+    }
+    pub mod time {
+        pub fn ordered_monotonic_ns() -> u64 { crate::owner::sample() }
+        #[allow(dead_code)]
+        pub fn monotonic_ns() -> u64 { panic!("unordered board clock") }
+    }
+    pub mod sync {
+        pub struct Mutex<T>(std::sync::Mutex<T>);
+        impl<T> Mutex<T> {
+            pub fn new(t: T) -> Self { Self(std::sync::Mutex::new(t)) }
+            pub fn lock(&self) -> std::sync::MutexGuard<'_, T> { self.0.lock().unwrap() }
+        }
+    }
+
+    // Deterministic scheduler for the real worker body. The first wait
+    // yields to it until loss or cancellation. No host thread timing.
+    pub mod service_worker {
+        use super::err::Error;
+        use std::{cell::RefCell, marker::PhantomData};
+        type Job = Box<dyn FnOnce(bool)>;
+        thread_local! { static JOB: RefCell<Option<Job>> = const { RefCell::new(None) }; }
+        pub struct Control(bool);
+        impl Control {
+            pub fn ready(&self) -> Result<(), Error> { Ok(()) }
+            pub fn stopping(&self) -> bool { self.0 || crate::owner::cancelled() }
+        }
+        pub fn discard() {
+            JOB.with(|slot| drop(slot.borrow_mut().take()));
+        }
+        pub fn run(cancel: bool) {
+            let job = JOB.with(|slot| slot.borrow_mut().take());
+            if let Some(job) = job {
+                crate::event(|l| l.in_worker = true);
+                job(cancel);
+                crate::event(|l| l.in_worker = false);
+            }
+        }
+        pub struct ServiceWorker<S>(PhantomData<S>);
+        impl<S: Send + Sync + 'static> ServiceWorker<S> {
+            pub fn new(state: S, f: fn(&S, &Control) -> Result<(), Error>) -> Result<Self, Error> {
+                assert!(crate::event(|l| l.panic_quiet));
+                if crate::mode() == "board-pool-worker" { return Err(Error::Denied); }
+                JOB.with(|slot| {
+                    let job: Job = Box::new(move |cancel| { let _ = f(&state, &Control(cancel)); });
+                    assert!(slot.borrow_mut().replace(job).is_none());
+                });
+                // A failed constructor can leave worker state retained
+                // if its own attempt to join the spawned thread failed.
+                if crate::mode() == "board-pool-join-new" { return Err(Error::Io); }
+                Ok(Self(PhantomData))
+            }
+            pub fn check(&self) -> Result<(), Error> {
+                if crate::mode() == "board-pool-expired" { crate::owner::delayed_setup(); }
+                if crate::mode() == "board-pool-back-fresh" { crate::owner::reverse_setup(); }
+                if matches!(crate::mode(), "board-pool-check" | "board-pool-join-start") {
+                    Err(Error::Io)
+                } else { Ok(()) }
+            }
+            pub fn shutdown(&mut self) -> Result<(), Error> {
+                if matches!(crate::mode(), "board-pool-join" | "board-pool-join-start") {
+                    return Err(Error::Io);
+                }
+                run(true);
+                crate::event(|l| l.joined = true);
+                Ok(())
+            }
+        }
+        impl<S> Drop for ServiceWorker<S> {
+            fn drop(&mut self) { run(true); }
+        }
+    }
     pub mod process {
         pub(crate) use crate::owner::pipe;
     }
@@ -715,6 +800,8 @@ mod libthyla_rs {
                 "notice-repeat" => &[b"card-notice=3,4", b"card-notice=3,4"],
                 "notice-bad" => &[b"card-notice=3,5"],
                 s if s.starts_with("board-ask") => &[],
+                "board-pool-none" => &[b"card-notice=none"],
+                s if s.starts_with("board-pool") => &[b"card-notice=3,4"],
                 "notice-live" => &[b"--with-fixtures", b"card-notice=3,4"],
                 s if s.starts_with("notice-") => &[b"card-notice=3,4"],
                 _ => &[b"card-notice=none"],
@@ -726,6 +813,7 @@ mod libthyla_rs {
         pub enum Error {
             NotFound,
             Denied,
+            Io,
         }
     }
     pub mod fs {
@@ -772,6 +860,10 @@ mod libthyla_rs {
                 if matches!(crate::mode(), "pipe" | "notice-pipe") {
                     return Err(());
                 }
+                if crate::mode().starts_with("board-pool") {
+                    assert!(crate::card_writer_live());
+                    assert!(crate::event(|l| l.closed.is_empty()));
+                }
                 crate::event(|l| l.line.extend(data));
                 Ok(())
             }
@@ -787,6 +879,9 @@ mod libthyla_rs {
             crate::event(|l| assert_eq!(l.closed, [4]));
         }
         if crate::mode().starts_with("board-") {
+            if crate::mode().starts_with("board-pool") {
+                crate::event(|l| assert_eq!(l.closed, [4]));
+            }
             return crate::owner::close_report();
         }
         0
@@ -797,6 +892,7 @@ mod libthyla_rs {
             return crate::event(|l| {
                 l.shutdown_checks += 1;
                 match l.mode {
+                    "board-pool-lost-key" if crate::card_writer_live() => -1,
                     "button-dead" => 90,
                     "button-untracked" => -1,
                     "keeper-lost" | "notice-keeper" if l.starts > 0 => 90,
@@ -806,6 +902,9 @@ mod libthyla_rs {
             });
         }
         assert_eq!(pid, -1);
+        if crate::mode().starts_with("board-pool") {
+            return crate::owner::wait_pool(flags, word);
+        }
         let blocking = flags == T_WAIT_PACKED;
         crate::event(|l| {
             l.reaps += 1;
@@ -915,8 +1014,15 @@ fn now_ms() -> u64 {
 fn listen(kept: &mut [Kept], ms: u32) {
     for k in kept {
         if let Some(s) = k.start.take() {
-            assert!(matches!(k.what, Keep::Compositor));
-            assert_eq!(s.child.pid(), 42);
+            if mode() == "board-pool-restart" {
+                assert_eq!(k.name(), "power-key");
+                assert_eq!(s.child.pid(), 93);
+                assert!(card_writer_live());
+                event(|l| l.key_restarted = true);
+            } else {
+                assert!(matches!(k.what, Keep::Compositor));
+                assert_eq!(s.child.pid(), 42);
+            }
             assert!(s.pipe.is_none() && s.said.is_empty());
             k.watch.ready(now_ms());
         }
