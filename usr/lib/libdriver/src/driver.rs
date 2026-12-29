@@ -101,6 +101,42 @@ pub fn bind() -> Result<BoundResources, Error> {
     BoundResources::parse_descriptor(desc)
 }
 
+/// For the device thread of a driver that cannot function without
+/// deadlines. Acquire in probe, before touching the device. Share only
+/// within this thread so mailbox and owner waits see one clock history.
+pub struct Clock(core::cell::Cell<crate::clock::Progress>);
+
+impl Clock {
+    pub fn start() -> Result<Self, Error> {
+        let progress = crate::clock::Progress::start(libthyla_rs::time::ordered_monotonic_ns)
+            .ok_or(Error::Hardware)?;
+        Ok(Self(core::cell::Cell::new(progress)))
+    }
+
+    pub fn now(&self) -> u64 {
+        self.sample(false)
+    }
+
+    /// Call after a nonzero timed wait expired, never after early data.
+    pub fn after_timeout(&self) -> u64 {
+        self.sample(true)
+    }
+
+    fn sample(&self, waited: bool) -> u64 {
+        let now = libthyla_rs::time::ordered_monotonic_ns();
+        let mut progress = self.0.get();
+        if !progress.accept(now, waited) {
+            // SAFETY: the hardware may already be active. A failed clock
+            // cannot be encoded in Regs::now or Mail::now. Withdraw every
+            // handle, including the owner's stdout, before any potentially
+            // blocking output. Do not retry or free in-flight DMA here.
+            unsafe { t_exit_group(EXIT_SERVE) }
+        }
+        self.0.set(progress);
+        now
+    }
+}
+
 /// The framework entry. A driver's `main` is just `libdriver::run::<MyDriver>()`.
 /// Never returns -- exits the Proc with a lifecycle status code.
 pub fn run<D: Driver>() -> ! {

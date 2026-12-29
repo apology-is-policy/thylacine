@@ -24,7 +24,7 @@ hazards: []
 abis: []
 design: ["docs/BOARD-STORAGE-DESIGN.md"]
 created: 2026-12-28
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -44,15 +44,20 @@ It is three layers, and only the outermost makes a system call:
 | `usr/cardfs/src/main.rs` | the program: a libdriver driver that maps the registers, posts the service and says `READY` |
 
 So the same code runs over a made-up controller on the host, over QEMU's and over
-the board's. **It has run over the made-up one alone so far.**
+the board's. The host model and the emulated Pi have both run.
+The 4096 MiB QEMU comparison at `2377f7151` passed with a matching
+disk digest before and after the run, and again at `3476b4ca3`, with an input clock that it knew only the bounds of too. The physical board is untested.
 
 ## Contract
 
 - **Started by the warden** for `brcm,bcm2711-emmc2`, with the register window, no
-  interrupt and no memory for devices. `argv` has four words: the name, libdriver's descriptor,
-  `emmc2-hz=<200000..818400000>` and `emmc2-io-mv=3300`. The rate is an upper
-  bound of the true one, for a rate below it would drive the card above its limit.
-  Anything else ends the program before it maps a register (`boot::input_hz`).
+  interrupt and no memory for devices. `argv` has four words, or five: the name, libdriver's descriptor,
+  `emmc2-hz=<least>-<most>`, `emmc2-io-mv=3300`, and `read-only` where nothing may be written. The controller's
+  input clock lies between the two rates as long as the server lives: above `most` the card is driven faster than it bears, and below `least` the controller may hang.
+  Anything else ends the program before it maps a register (`boot::told`), and so do bounds for which no divider makes 200 to 400 kHz out of every
+  rate between them, before the controller is touched (`Input::is_fit`; 71 to 140 MHz has one, 350; a sample over and times the root of two has none).
+- **With `read-only`** no command that writes goes to the card (`Card::only_read`): the pool opens for reading alone, as on a card that takes no writes, and joey, which opens it
+  for writing, does not start from it.
 - **`/srv/card` is a byte service** (`DMSRVBYTE`): joey attaches to it with `SYS_ATTACH_9P_SRV`, and a read here waits.
   Posted without that bit, the open itself would attach, joey's attach would be refused, and an empty ring would look like the client's end.
 - **`/srv/card` serves one client in its life**: the first program, by the pid that
@@ -61,7 +66,9 @@ the board's. **It has run over the made-up one alone so far.**
 - **Two files**, `2` (the system's, for reading) and `3` (the pool's), each open once
   at a time. They begin and end where their partitions do. A write past the end is refused whole;
   a new size, a creation, a removal, a truncation and `O_APPEND` are refused. The pool of a card that takes
-  no writes opens for reading alone (EROFS).
+  no writes opens for reading alone (EROFS). The mode is 0600 for both files, whatever can be written: it says who may open
+  one, and the kernel answers EACCES out of it before the server is asked. Until 2026-12-29 a disk that takes no writes had 0400,
+  so its EROFS reached nobody; the first write-open probe on the emulated board showed it.
 - **`Twalkgetattr` gets ENOSYS.** The kernel caches a mount that answers it, and a
   disk out of the kernel's memory would live on when the card is gone.
 - **A Twrite is answered when the card has programmed the data.** The card's own cache is off, and a card that comes
@@ -73,8 +80,8 @@ the board's. **It has run over the made-up one alone so far.**
 
 ## Mechanism
 
-`Card::start` resets the controller, raises 3.3 V, and identifies the card at no more than
-400 kHz (this chip can hang at 100). It refuses what it does not drive with a sentence: a card of the first version, one of
+`Card::start` resets the controller, raises 3.3 V, and identifies the card at 200 to
+400 kHz (this chip can hang at 100), whatever the input is between its bounds. Between two writes to a register there are 20 us then, four rounds of the slowest clock, for the true rate is not known. It refuses what it does not drive with a sentence: a card of the first version, one of
 standard capacity, a locked one, one that does not run at 3.3 V. Then 25 MHz, and
 with `Pace::Best` four lines and High Speed, each only if the first sector then reads as before.
 A start at its best that fails on the way is done once more from the reset on, with one line at 25 MHz, and
@@ -82,6 +89,7 @@ A start at its best that fails on the way is done once more from the reset on, w
 All of it together has one end (`START`, 8.5 s: both tries, every way back, and the first sector, which `Card::first` keeps for the
 partitions), for the Warden waits 10 s for READY and then ends the server without a reason. If the second start fails for want of time, what went wrong with the first is told. On the
 made-up card, which needs 1.9 s to get up there, no start takes longer than 8.6 s, with one kind of fault anywhere and with three at once.
+What comes behind a CMD55 is sent only when the card's answer says that it took that (`next_is_its_own`), as Linux does: without it CMD42 is the card's lock and CMD6 another switch.
 There is no way to 1.8 V in it: a card that is switched stays there until its power goes, and the slot's
 power cannot be cut on this board. For the same reason a card with extensions (CMD48) is asked whether somebody has left its
 cache on (`is_cached`), and 1.2 s are given to each of the two looks, for the standard allows the card a second. One that has the registers and does not give them may
@@ -106,6 +114,12 @@ says it:
   error may be about any sector and a second try that goes well would hide it. A
   read is, since whatever was before it was over and without one. What the card finds while it sends stands in its next answer, once: so a read ends with a CMD13 of its own, or that
   answer would be the next write's, and no flush would ever say yes again (round 54A, F1).
+
+**Good bytes do not say what they took**, so what was good only with help is counted, with the last cause (`Card::repeated`): a try that was done again, a first CMD8 that nobody heard, a read that got its CMD12 from
+the driver, and COM_CRC_ERROR behind good blocks. A request that comes to nothing after every try is counted beside that (`Card::never_good`), at the one place that each of them leaves by (`tried`). `OnCard::tell` says it at the first and each time the count has doubled. `boot::last` always leaves a last line when the client goes (`Whole`): the pace, and either
+`no request had to be repeated` or `NOT CLEAN` with why the card is held back and what was counted, both kinds. The first of the two is said of nothing else, for whoever looks for a clean run looks for that line alone. One
+that is missing says nothing. A wire that loses every tenth block brings right bytes too, and so does a card that runs on one line because the others are broken (round 57B, F1). And a client that
+hears of an error may go in order as well: without the second count a card that had failed three times running was told of as a clean one (57C, F1).
 
 So each answer is read before the lines are reset, also by a driver that comes late
 and finds an error of the data beside it (`failed`). Two things are excused (`excused`). A write that ends
@@ -159,6 +173,12 @@ thread is made with its whole stack committed, or not at all.
 
 ## Error paths
 
+The controller thread takes a checked [[sub-libdriver-grant]] clock
+before mapping EMMC2. The speaker has no access to its history. A lost
+clock or stalled spin after acquisition ends the entire process, also
+during card setup. No request is retried and no speaker drain delays
+withdrawal. Such an exit voids the RAM comparison.
+
 | What | What the client sees | What the console says |
 |---|---|---|
 | a word, the table, the card or the controller does not fit | nobody at `/srv/card` | a sentence, and no `READY` |
@@ -166,6 +186,8 @@ thread is made with its whole stack committed, or not at all.
 | the card says an error to a write | EIO, and EIO for each Tfsync from then on | the same |
 | the card takes no writes | EROFS for who opens the pool to write | that it does not, at the start |
 | the card is slow | nothing up to 30 s for one request, then EIO | how long one took: 2 s, and each time that it doubles |
+| a transfer is good only when it is done again | nothing | how many so far and the last cause: at the first, and each time that they double |
+| the client goes in order | nothing | how many were repeated, or that none was |
 | the card is gone | EIO for everything, for good | the same |
 | the client breaks the protocol | the connection ends, both disks with it | why, and that a restart is what helps |
 
@@ -204,7 +226,7 @@ beside a virtio disk is to be measured on QEMU (design, section 8).
 
 `tools/test-card.py` runs both crates' tests on the host: a controller and a card that
 are made up (`model.rs`), with each fault of the design's section 6 at each step.
-`--mutants` plants 234 faults in the driver and the server. That every page is there before `READY` has no test on the host.
+`--mutants` plants 315 faults in the driver and the server. That every page is there before `READY` has no test on the host.
 
 ## Provenance
 (generated -- incoming `touched` backlinks, newest first; never hand-written)

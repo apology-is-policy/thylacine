@@ -486,6 +486,7 @@ fn shell() -> i64 {
     }
 
     let mut buf = [0u8; 256];
+    let mut unread = true;
     let exit_code: i32 = loop {
         let mut cons_ready = false;
         let mut notes_ready = false;
@@ -552,8 +553,16 @@ fn shell() -> i64 {
             // goes past the key it needs. A console session's children read no console.
             let wanted = if repl.job_control() { 1 } else { buf.len() };
             match io::stdin().read(&mut buf[..wanted]) {
-                Ok(0) | Err(_) => break repl.exit_code(),
+                Ok(0) | Err(_) => {
+                    // Such a shell drew a prompt and is gone: without a word, the next line
+                    // typed goes to the shell it was started from.
+                    if unread && io::stdout_is_live() {
+                        libthyla_rs::eprintln!("\nut: the input ended before anything was typed, so this shell ends");
+                    }
+                    break repl.exit_code();
+                }
                 Ok(n) => {
+                    unread = false;
                     let ended = repl.feed_announcing(&buf[..n], &mut out, &mut || {
                         clip.line_accepted()
                     });

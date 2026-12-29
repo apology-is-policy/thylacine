@@ -23,7 +23,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-03
-updated: 2026-12-28
+updated: 2026-12-29
 area: userspace
 ---
 ## Graphical elevation banner
@@ -581,7 +581,11 @@ buffer cap returns `NoChange` rather than truncating. A history append failure i
 ignored entirely — append-only, so a torn write loses at most the trailing line.
 
 The two paths that *do* end the session are Ctrl-D on an empty buffer (exit with
-the last command's status) and a read returning EOF or an error.
+the last command's status) and a read returning EOF or an error. When that is the
+very first read of a shell with a live stdout, the shell says so (`ut: the input ended
+before anything was typed, so this shell ends`): what the console's shell starts gets an
+input that has ended, so a second `ut` there draws a prompt and is gone, and the next line
+typed goes to the first one.
 
 ## Performance
 

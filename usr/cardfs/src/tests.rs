@@ -1,7 +1,7 @@
 use crate::card::{NoDisks, OnCard};
 use crate::*;
-use sdhci::model::{Fault, Model, HOST_HZ};
-use sdhci::{Card, Error, Pace, Slot, TableError};
+use sdhci::model::{Fault, Model, HOST};
+use sdhci::{Card, Error, Input, Pace, Slot, TableError};
 use std::vec::Vec;
 use std::{format, vec};
 
@@ -58,7 +58,7 @@ fn text(s: &str) -> Vec<u8> {
 
 impl<'a> Client<'a> {
     fn new(m: &'a mut Model) -> Client<'a> {
-        let card = Card::start(m, HOST_HZ, Slot::Mute, Pace::Best).unwrap();
+        let card = Card::start(m, HOST, Slot::Mute, Pace::Best).unwrap();
         let mut disks = OnCard::new(card).unwrap();
         disks.card().regs().seen.clear();
         Client { server: Server::new(disks), tag: 7, out: vec![0xee; MOST] }
@@ -66,7 +66,11 @@ impl<'a> Client<'a> {
 
     /// With the version and the root as fid 0.
     fn ready(m: &'a mut Model) -> Client<'a> {
-        let mut c = Client::new(m);
+        Client::over(Client::new(m).server)
+    }
+
+    fn over(server: Server<OnCard<&'a mut Model>>) -> Client<'a> {
+        let mut c = Client { server, tag: 7, out: vec![0xee; MOST] };
         assert_eq!(c.version(u32::MAX, "9P2000.L"), (MOST as u32, "9P2000.L".into()));
         c.attach(0).unwrap();
         c
@@ -222,7 +226,7 @@ fn there_are_two_files_and_nothing_else() {
     assert_eq!(c.walk(9, 10, &[]), Err(E_BADF));
     assert_eq!(c.walk(1, 1, &["2"]), walked(&[qid(0, 2)]), "in place");
     assert_eq!(c.attr(0), Ok((0o040500, 0xffff_fffe, 0xffff_fffe, 0)));
-    assert_eq!(c.attr(1), Ok((0o100400, 0xffff_fffe, 0xffff_fffe, SYSTEM_AT.1 * 512)));
+    assert_eq!(c.attr(1), Ok((0o100600, 0xffff_fffe, 0xffff_fffe, SYSTEM_AT.1 * 512)), "who may open it, not whether it takes a write");
     assert_eq!(c.attr(3), Ok((0o100600, 0xffff_fffe, 0xffff_fffe, POOL_AT.1 * 512)));
     c.lopen(2, 0).unwrap();
     assert_eq!(c.walk(2, 9, &[]), Err(E_INVAL), "an open one is not walked from");
@@ -487,12 +491,12 @@ fn a_card_that_takes_no_writes_has_no_pool() {
         let mut c = Client::ready(&mut m);
         let mut all = vec![];
         c.server.disks().found(|what| all.push(format!("{what}")));
-        assert_eq!(all[0], "a card of 32 MiB at 50000 kHz over 4 line(s)");
+        assert_eq!(all[0], "a card of 32 MiB at 50000 kHz at most over 4 line(s)");
         assert_eq!(all[1..].len(), (how != 0) as usize);
-        assert!(all[1..].iter().all(|s| s.starts_with("the card takes no writes")));
+        assert!(all[1..].iter().all(|s| s.starts_with("nothing is written to the card")));
         c.walk(0, 3, &["3"]).unwrap();
-        let mode = if how == 0 { 0o100600 } else { 0o100400 };
-        assert_eq!(c.attr(3).unwrap().0, mode);
+        // With another mode the kernel would refuse the open itself, with EACCES, and nobody would hear why.
+        assert_eq!(c.attr(3).unwrap().0, 0o100600);
         for access in [1, 2] {
             assert_eq!(c.lopen(3, access).map(|_| ()), if how == 0 { Ok(()) } else { Err(E_ROFS) });
             c.clunk(3).unwrap();
@@ -501,12 +505,24 @@ fn a_card_that_takes_no_writes_has_no_pool() {
         c.lopen(3, 0).unwrap();
         assert_eq!(c.read(3, 0, 512).unwrap(), sector(POOL_AT.0));
     }
+    // The same for a card that would take them, when the server is told to read alone.
+    for read_only in [false, true] {
+        let mut m = model();
+        let mut c = Client::over(Server::new(OnCard::start(&mut m, HOST, read_only).unwrap()));
+        c.walk(0, 3, &["3"]).unwrap();
+        assert_eq!(c.attr(3).unwrap().0, 0o100600);
+        assert_eq!(c.lopen(3, 2).map(|_| ()), if read_only { Err(E_ROFS) } else { Ok(()) });
+    }
+    // The clock is said as what it is at the most, in whole kHz.
+    let (mut m, mut all) = (model(), vec![]);
+    OnCard::start(&mut m, Input { least: 99_997_560, most: 100_000_003 }, false).unwrap().found(|what| all.push(format!("{what}")));
+    assert_eq!(all, ["a card of 32 MiB at 25001 kHz at most over 4 line(s)"]);
     // And what it says when it is held back.
     let mut m = model();
     m.broken_line = true;
     let mut all = vec![];
-    OnCard::new(Card::start(&mut m, HOST_HZ, Slot::Mute, Pace::Best).unwrap()).unwrap().found(|what| all.push(format!("{what}")));
-    assert_eq!(all, ["a card of 32 MiB at 25000 kHz over 1 line(s)", "it is held back for what went wrong with it at its best: CMD17 failed, the controller's status is 0x00208000"]);
+    OnCard::new(Card::start(&mut m, HOST, Slot::Mute, Pace::Best).unwrap()).unwrap().found(|what| all.push(format!("{what}")));
+    assert_eq!(all, ["a card of 32 MiB at 25000 kHz at most over 1 line(s)", "it is held back for what went wrong with it at its best: CMD17 failed, the controller's status is 0x00208000"]);
 }
 
 /// A card that is slow is told of, and not at each request.
@@ -528,6 +544,111 @@ fn a_slow_card_is_told_of() {
     assert_eq!(read(500, 9), ["a request took 4 s"]);
     assert_eq!(read(800, 30), ["a request took 24 s"]);
     assert_eq!(read(900, 30), none);
+}
+
+/// The client gets good bytes and no word of what it took, so the console gets it: at the first, and then when they are twice as many.
+#[test]
+fn what_had_to_be_repeated_is_told() {
+    let mut m = model();
+    let mut c = Client::open(&mut m);
+    let end = |c: &mut Client| {
+        let mut said = std::string::String::new();
+        c.server.disks().at_the_end(|what| said = format!("{what}"));
+        said
+    };
+    assert_eq!(end(&mut c), "no request had to be repeated, at 50000 kHz at most over 4 line(s)");
+    let line = |n: u32| format!("{n} request(s) had to be repeated or ended from here and were good then, the last one after this: CMD17 failed, the controller's status is 0x00018000");
+    for (n, told_now) in [(1, true), (2, true), (3, false), (4, true), (5, false), (6, false), (7, false), (8, true)] {
+        let at = c.card().commands + 1;
+        c.card().plan = vec![(at, Fault::NoAnswer)];
+        assert_eq!(c.read(3, 0, 512).unwrap(), sector(POOL_AT.0));
+        assert_eq!(told(c.server.disks()), if told_now { vec![line(n)] } else { vec![] });
+        c.read(3, 0, 512).unwrap();
+        assert_eq!(told(c.server.disks()), [""; 0], "a good one after it");
+        assert_eq!(end(&mut c), format!("NOT CLEAN, at 50000 kHz at most over 4 line(s); {}", line(n)));
+    }
+}
+
+/// Whoever looks for one line looks for the last one. A card that runs on one line because the others are broken brings the
+/// right bytes too, and without one repeated request.
+#[test]
+fn a_card_that_is_held_back_is_not_clean() {
+    let mut m = model();
+    m.broken_line = true;
+    let mut c = Client::open(&mut m);
+    let held = "NOT CLEAN, at 25000 kHz at most over 1 line(s); held back for this: CMD17 failed, the controller's status is 0x00208000";
+    let end = |c: &mut Client| {
+        let mut said = std::string::String::new();
+        c.server.disks().at_the_end(|what| said = format!("{what}"));
+        said
+    };
+    assert_eq!(c.read(3, 0, 512).unwrap(), sector(POOL_AT.0));
+    assert_eq!(end(&mut c), held);
+    let at = c.card().commands + 1;
+    c.card().plan = vec![(at, Fault::NoAnswer)];
+    c.read(3, 0, 512).unwrap();
+    let both = end(&mut c);
+    assert_eq!(both, format!("{held}; 1 request(s) had to be repeated or ended from here and were good then, the last one after this: CMD17 failed, the controller's status is 0x00018000"));
+    assert!(!both.contains("no request had to be repeated"));
+    let line = crate::boot::Text::line(format_args!("{both}"));
+    assert!(line.as_str().ends_with("0x00018000\n"), "it fits");
+}
+
+/// A client that hears of an error and goes in order gets the last line too, and a card that failed is no clean one, though
+/// nothing was good only with help.
+#[test]
+fn a_card_that_failed_is_not_clean() {
+    use crate::boot::{last, End, Said};
+    let end = |c: &mut Client| {
+        let mut said = Said::new();
+        let (pen, reader) = said.split();
+        assert!(last(Ok(End::Closed), c.server.disks(), pen));
+        std::string::String::from(reader.get(0).unwrap())
+    };
+    let mut m = model();
+    let mut c = Client::open(&mut m);
+    let at = c.card().commands;
+    c.card().plan = vec![(at + 1, Fault::NoAnswer), (at + 3, Fault::NoAnswer), (at + 5, Fault::NoAnswer)];
+    assert_eq!(c.read(3, 0, 512), Err(E_IO));
+    let failed = "cardfs: NOT CLEAN, at 50000 kHz at most over 4 line(s); 1 request(s) failed for good, the last one with this: CMD17 failed, the controller's status is 0x00018000";
+    assert_eq!(end(&mut c), format!("{failed}\n"));
+    // One that was good at the second try, behind it: both are said.
+    let at = c.card().commands + 1;
+    c.card().plan = vec![(at, Fault::NoAnswer)];
+    c.read(3, 0, 512).unwrap();
+    assert_eq!(end(&mut c), format!("{failed}; 1 request(s) had to be repeated or ended from here and were good then, the last one after this: CMD17 failed, the controller's status is 0x00018000\n"));
+    let at = c.card().commands + 1;
+    c.card().plan = vec![(at, Fault::Deselected)];
+    assert_eq!(c.read(3, 0, 512), Err(E_IO));
+    assert!(end(&mut c).contains("; 2 request(s) failed for good, the last one with this: the card is gone; 1 request(s)"));
+}
+
+/// The longest that it can get: each number at its end, and the longest sentence of the driver in each place.
+#[test]
+fn the_last_line_has_room_for_all_of_it() {
+    use crate::{boot::Text, card::Whole};
+    let long = sdhci::Error::Controller("the controller's CMD12 did not get to the card, which went on sending");
+    let all = Whole { pace: (u32::MAX, 4), held_back: Some(long), failed: Some((u32::MAX, long)), repeated: Some((u32::MAX, long)) };
+    let line = Text::line(format_args!("{all}"));
+    assert_eq!(line.as_str(), format!("cardfs: {all}\n"));
+}
+
+/// The end of the program, by why there is nobody any more.
+#[test]
+fn the_last_line_is_there_whatever_ended_it() {
+    use crate::boot::{last, End, Said};
+    let mut m = model();
+    let mut c = Client::open(&mut m);
+    for (served, good, want) in [
+        (Ok(End::Closed), true, "cardfs: no request had to be repeated, at 50000 kHz at most over 4 line(s)\n"),
+        (Ok(End::Broken("a reason")), false, "cardfs: a reason; both disks are gone until the machine starts again\n"),
+        (Err(-4), false, "cardfs: nobody can be waited for: -4\n"),
+    ] {
+        let mut said = Said::new();
+        let (pen, reader) = said.split();
+        assert_eq!(last(served, c.server.disks(), pen), good);
+        assert_eq!((reader.get(0), reader.get(1)), (Some(want), None));
+    }
 }
 
 #[test]
@@ -567,29 +688,34 @@ fn a_card_that_is_gone_is_an_error_for_good() {
 fn a_card_without_our_table_has_no_disks() {
     let mut m = model();
     m.data.insert(0, [0; 512]);
-    let card = Card::start(&mut m, HOST_HZ, Slot::Mute, Pace::Best).unwrap();
+    let card = Card::start(&mut m, HOST, Slot::Mute, Pace::Best).unwrap();
     assert_eq!(OnCard::new(card).err(), Some(NoDisks::Table(TableError::NoTable)));
 }
 
 #[test]
 fn it_is_told_the_rate_and_the_voltage() {
-    let told = |words: &[&str]| crate::boot::input_hz(&words.iter().map(|w| Some(*w)).collect::<Vec<_>>());
+    let told = |words: &[&str]| crate::boot::told(&words.iter().map(|w| Some(*w)).collect::<Vec<_>>());
     let volts = "emmc2-io-mv=3300";
-    for (rate, hz) in [("emmc2-hz=200000", 200_000), ("emmc2-hz=100000003", 100_000_003), ("emmc2-hz=818400000", 818_400_000)] {
-        assert_eq!(told(&[rate, volts]), Ok(hz));
+    for (rate, least, most) in [("emmc2-hz=200000-200000", 200_000, 200_000), ("emmc2-hz=71000000-140000000", 71_000_000, 140_000_000), ("emmc2-hz=1-4294967295", 1, u32::MAX)] {
+        assert_eq!(told(&[rate, volts]), Ok((Input { least, most }, false)));
+        assert_eq!(told(&[rate, volts, "read-only"]), Ok((Input { least, most }, true)));
     }
-    for rate in ["", "emmc2-hz=", "emmc2-hz=199999", "emmc2-hz=818400001", "emmc2-hz=0200000", "emmc2-hz=+200000", "emmc2-hz=-200000", "emmc2-hz= 200000", "emmc2-hz=200000 ", "emmc2-hz=200_000",
-        "emmc2-hz=4295167296", "emmc2-hz=18446744073709751616", "emmc2-hz=0x30d400", "EMMC2-HZ=200000", "200000", "hz=200000", volts]
+    for rate in ["", "emmc2-hz=", "emmc2-hz=-", "emmc2-hz=200000", "emmc2-hz=200000-", "emmc2-hz=-200000", "emmc2-hz=0-200000", "emmc2-hz=0200000-300000", "emmc2-hz=200000-0300000", "emmc2-hz=+200000-300000",
+        "emmc2-hz=200000-+300000", "emmc2-hz= 200000-300000", "emmc2-hz=200000-300000 ", "emmc2-hz=200000--300000", "emmc2-hz=200000-300000-", "emmc2-hz=200000-300000-400000", "emmc2-hz=200_000-300_000",
+        "emmc2-hz=200000-4294967296", "emmc2-hz=4295167296-4295167297", "emmc2-hz=200000-18446744073709751616", "emmc2-hz=0x30d400-0x30d401", "emmc2-hz=emmc2-hz=200000-300000", "EMMC2-HZ=200000-300000", "200000-300000", volts]
     {
         assert!(told(&[rate, volts]).is_err(), "{rate}");
     }
-    let rate = "emmc2-hz=100000000";
+    let rate = "emmc2-hz=100000000-100000000";
+    for word in ["", "read-write", "read-only ", "Read-only", volts, rate] {
+        assert!(told(&[rate, volts, word]).is_err(), "{word}");
+    }
     for v in ["", "emmc2-io-mv=1800", "emmc2-io-mv=3300 ", "emmc2-io-mv=03300", "emmc2-io-mv=", "3300", rate] {
         assert!(told(&[rate, v]).is_err(), "{v}");
     }
-    assert!(told(&[]).is_err() && told(&[rate]).is_err() && told(&[volts]).is_err() && told(&[volts, rate]).is_err() && told(&[rate, volts, volts]).is_err());
+    assert!(told(&[]).is_err() && told(&[rate]).is_err() && told(&[volts]).is_err() && told(&[volts, rate]).is_err() && told(&[rate, volts, "read-only", "read-only"]).is_err());
     // A word that is no text.
-    assert!(crate::boot::input_hz(&[Some(rate), None]).is_err() && crate::boot::input_hz(&[None, Some(volts)]).is_err());
+    assert!([[Some(rate), None], [None, Some(volts)]].iter().all(|w| crate::boot::told(w).is_err()) && crate::boot::told(&[Some(rate), Some(volts), None]).is_err());
 }
 
 /// A line that brings the client's bytes, and takes the answers, a few at a time.
@@ -621,7 +747,7 @@ impl crate::boot::Line for Pieces<'_> {
 }
 
 fn run(m: &mut Model, line: &mut Pieces) -> (crate::boot::End, usize) {
-    let mut server = Server::new(OnCard::new(Card::start(m, HOST_HZ, Slot::Mute, Pace::Best).unwrap()).unwrap());
+    let mut server = Server::new(OnCard::new(Card::start(m, HOST, Slot::Mute, Pace::Best).unwrap()).unwrap());
     let (mut asked, mut answer) = (vec![0; MOST].into_boxed_slice(), vec![0; MOST].into_boxed_slice());
     let mut told = 0;
     let end = crate::boot::talk(&mut server, line, (&mut asked[..]).try_into().unwrap(), (&mut answer[..]).try_into().unwrap(), |d| d.tell(|_| told += 1));
@@ -725,7 +851,7 @@ fn an_answer_is_out_before_a_word_about_it() {
     }
     let all = [message(P9_TVERSION, 0xffff, &[&u32::MAX.to_le_bytes(), &text("9P2000.L")]), message(P9_TCLUNK, 8, &[&9u32.to_le_bytes()])].concat();
     let (mut m, order) = (model(), RefCell::new(vec![]));
-    let mut server = Server::new(OnCard::new(Card::start(&mut m, HOST_HZ, Slot::Mute, Pace::Best).unwrap()).unwrap());
+    let mut server = Server::new(OnCard::new(Card::start(&mut m, HOST, Slot::Mute, Pace::Best).unwrap()).unwrap());
     let (mut asked, mut answer) = (vec![0; MOST].into_boxed_slice(), vec![0; MOST].into_boxed_slice());
     let _ = crate::boot::talk(&mut server, &mut Order(&all, &order), (&mut asked[..]).try_into().unwrap(), (&mut answer[..]).try_into().unwrap(), |_| order.borrow_mut().push("a word"));
     // An Rversion of 21 bytes and an Rlerror of 11.
@@ -751,9 +877,9 @@ fn every_sentence_has_its_place() {
     // The end alone, and a line that is too long: it is cut, and is still a line.
     let mut said = Said::new();
     let (pen, reader) = said.split();
-    pen.end(format_args!("{}\u{e4}", "x".repeat(500)));
+    pen.end(format_args!("{}\u{e4}", "x".repeat(600)));
     let line = reader.get(0).unwrap();
-    assert!(line.len() == 240 && line.starts_with("cardfs: xxx") && line.ends_with("x\n"));
+    assert!(line.len() == 512 && line.starts_with("cardfs: xxx") && line.ends_with("x\n"));
     assert_eq!(Text::line(format_args!("gr\u{fc}n")).as_str(), "cardfs: grn\n");
 }
 
