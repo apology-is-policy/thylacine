@@ -203,8 +203,10 @@ series against a server, an account and the kernel's own rounding, on every buil
 
 A fresh live kernel peer matching the declared session may select HIO1 on one
 unused ctl fid. The normal compositor owner orders terminal snapshots, focus
-loss, retirement, reset and HIA decisions in one bounded 64-record journal per
-connection. At most one read parks on that fid. Clunk/reset/disconnect removes
+loss, retirement, reset and HIA decisions in one bounded journal per connection,
+which merges what nobody has read yet (libhalcyon's `Journal`): every tile whose
+foreground job changes adds to it, as often as a program likes, with the clipboard on
+or off. A stream that finds no room for it is refused with ENOMEM. At most one read parks on that fid. Clunk/reset/disconnect removes
 it; flush cancels the pending tag. Overflow poisons all unread history and clears
 that connection's published contexts. Exact HIA retries use the existing cached
 decision and never repeat kernel ACK/CHECK. Kernel generation zero is the initial

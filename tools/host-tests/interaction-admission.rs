@@ -500,11 +500,12 @@ fn ordered_producer_replays_decision_without_repeating_kernel_authority() {
     conn.ordered_control(&mut c,0,&p.encode()).unwrap();
     assert!(matches!(c.ordered_pop(3).unwrap().unwrap().body,Body::Terminal{subject:30,..}));
     assert!(matches!(c.ordered_pop(3).unwrap().unwrap().body,Body::Decision{result:Ok(_),..}));
+    // Twice away before anybody reads: the first time is told.
     c.layout.epoch=10;c.interaction_focus_lost(0);c.layout.epoch=12;c.interaction_focus_lost(0);
     let q=Request{op:Op::Check,request:3,..p};conn.ordered_control(&mut c,0,&q.encode()).unwrap();
     assert!(matches!(c.ordered_pop(3).unwrap().unwrap().body,Body::FocusLost{epoch:10,..}));
-    assert!(matches!(c.ordered_pop(3).unwrap().unwrap().body,Body::FocusLost{epoch:12,..}));
     let decision=c.ordered_pop(3).unwrap().unwrap();
+    assert!(matches!(decision.body,Body::Decision{..}));
     let checks=K.with(|k|k.borrow().checks);conn.ordered_control(&mut c,0,&q.encode()).unwrap();
     assert_eq!(c.ordered_pop(3).unwrap().unwrap().body,decision.body);
     assert_eq!(K.with(|k|k.borrow().checks),checks);
@@ -515,7 +516,10 @@ fn ordered_producer_replays_decision_without_repeating_kernel_authority() {
 fn ordered_overflow_retires_context_and_reopen_cannot_revive_it() {
     let (mut c,p)=active();c.ordered_install(3).unwrap();
     let first=c.ordered_pop(3).unwrap().unwrap();
-    for _ in 0..65 {c.interaction_focus_lost(0);}
+    for _ in 0..1000 {c.interaction_focus_lost(0);}
+    assert!(check(&mut c,p),"no program can fill the journal");
+    // A loss whose epoch no record can hold.
+    let epoch=std::mem::replace(&mut c.layout.epoch,u64::MAX);c.interaction_focus_lost(0);c.layout.epoch=epoch;
     assert_eq!(c.ordered_pop(3),Err(E_IO));
     assert!(!check(&mut c,p));
     c.ordered_remove(3);c.ordered_install(3).unwrap();

@@ -464,8 +464,9 @@ control-deadline, reply-cancellation and resource-ledger work still follows.
 ## Ordered ownership delivery (October 2)
 
 The compositor now delivers terminal snapshots, focus loss, binding retirement,
-seat reset and admission decisions through one ordered 80-byte stream. A fixed
-64-record journal fails closed on overflow. The session executor drains it
+seat reset and admission decisions through one ordered 80-byte stream. Its journal
+fails closed on overflow, which merging the unread records excludes since December 29
+(HALCYON-INTERACTION-ORDERED). The session executor drains it
 independently of its HSC cancellation lane; coalesced drawing notices confer no
 clipboard authority. One read and one write may be pending without sharing their
 buffers; an early decision cannot escape before its write completion.

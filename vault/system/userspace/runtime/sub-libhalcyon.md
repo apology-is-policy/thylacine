@@ -40,7 +40,7 @@ hazards: []
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md section 13", "docs/HALCYON-VISUAL.md", "docs/HALCYON-INSTRUMENT.md", "docs/AURORA-CONFIG.md"]
 created: 2026-09-05
-updated: 2026-12-27
+updated: 2026-12-29
 ---
 ## `fund` -- who pays for a surface's pixels (2026-12-24)
 
@@ -82,10 +82,16 @@ same messages, so the session compositor's rebuild after a compositor restart
 ## Ordered ownership codec and journal
 
 `interaction_events` defines the strict 80-byte HIO1 notification/decision record,
-a 64-record journal and contiguous-sequence receiver. Sequence gaps, malformed
+a journal and a contiguous-sequence receiver. Sequence gaps, malformed
 records or journal overflow poison the history. Initial normal seat generation
-zero is valid; it is not absence of seat membership. Inline journal storage is
-bounded to 8 KiB. See HALCYON-INTERACTION-ORDERED for the field table and limits.
+zero is valid; it is not absence of seat membership. `Journal::push` merges what is
+unread (the first loss of the focus, the last foreground job, the end), never across a
+decision, and `CAPACITY` (334 records, reserved whole by `new`) is what that can leave
+at most, so no program can fill it. That a merged journal tells a reader no less
+is shown by `a_merged_journal_tells_a_reader_no_less` in halcyond's interaction owner,
+which hears the same happenings merged and one by one, its terminals' hosts
+(`hostbindings`) beside it. `merged` counts what was spared. See
+HALCYON-INTERACTION-ORDERED for the field table and limits.
 
 ## Seat control core (October 2)
 
