@@ -18,7 +18,7 @@ hazards: []
 abis: []
 design: ["docs/KAUA-TERM.md"]
 created: 2026-09-05
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Sealed terminal binding (October 1)
 
@@ -120,7 +120,11 @@ a bell, an OSC, an alt-screen enter/leave — having applied the byte's cell
 effect. The producer flushes a pending `CellDiff` before acting on each
 boundary, so the ORDER between records is guaranteed: a Beacon zone frame lands
 between exactly the cells it separates, a scrolled row precedes the screen that
-no longer holds it. Consecutive scrolls coalesce into one `ScrollOff`.
+no longer holds it. Consecutive scrolls coalesce into one `ScrollOff`. A `CellDiff`
+follows every `ScrollOff`, or a run of them, also when no cell, cursor or flag is
+another than before (`scrolled`; a program that says one line over and over): until it
+comes the consumer takes the rows that left for the first ones of its grid
+([[sub-halcyond]]), and without it the screen would lose them for good.
 
 **A whole-screen erase is three records, in an order the tile depends on
 (TC-1, HALCYON 14.13).** The vt hands the erased screen over as ordinary `Scroll`

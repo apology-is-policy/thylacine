@@ -858,10 +858,16 @@ or goes, and, once it is a line of the history, when the tile gets another
 width; a picture higher than the view keeps the same place of it at the view's
 edge, whatever size it is given; a row of the live grid is cut anew then, and the view keeps its distance
 from the end. A row of the live grid is followed into the history, into
-whichever block it lands. Nothing below it
+whichever block it lands, and is shown once at every moment: the screen begins behind
+the rows that the history has already. Nothing below it
 moves because rows leave the screen or a command ends ("One flow", below). A
-line that leaves the history takes the view to the oldest row. The tail is followed again once the
-view is back at it, and a key for the program takes it there. A program that
+line that leaves the history takes the view to the oldest row, and the wheel goes
+on from there. In Normal mode the view is held the same way, and a step counts from
+where it stands, whatever has landed since the last frame. A run that is selected stays so
+while its line is in view, and is let go when the wheel takes the view past it. The tail is
+followed again once the
+view is back at it: a key for the program takes it there, and in Normal mode a key that
+takes the cursor to the last line of text. A program that
 has the whole screen gets nothing: a tile sends it no wheel.
 
 **One flow (2026-12-28).** A tile keeps its history and its live screen apart
@@ -1863,6 +1869,11 @@ CellDiff is flushed before every ScrollOff/Control/Mode) -- so a zone frame land
 at the exact point between the cells it separates, and a scroll-off after a
 zone-open lands in the new zone.
 
+*As built (noted 2026-12-29):* no CellDiff goes out before a ScrollOff. The rows of a
+boundary go first and one CellDiff follows them, now also when no cell changed. The two
+can straddle reads, and the grid still has the rows then that the history has already;
+the tile's screen begins behind them, so each row is shown once.
+
 **14.11.3 The render composition.**
 
 > **SUPERSEDED for the normal screen by §14.13 (proportional-live,
@@ -1949,9 +1960,10 @@ dropped moves to the oldest row that remains, its object cleared. A tile's
 live-grid rows follow their text too. The transcript counts the rows scrolled
 off the grid and remembers, for each line a scroll-off completed, how many
 rows it added. A grid row that stays moves up one per row scrolled, counted
-at the producer's repaint that shows the rows gone and not when they arrive:
-the two records can straddle reads, and a paint between them put the selection
-on another line's text, where the band and Enter acted. One that
+as the rows arrive. They and the producer's repaint that shows them gone can
+straddle reads, and between the two the screen begins behind the rows that have
+arrived (2026-12-29; until then it was shown whole, and a paint there had those
+rows twice, for which the view of a Normal mode moved). One that
 left is found in the history row its line joined (both halves of a
 soft-wrapped line land on that one row, and a clear that moves the screen into
 the history takes the selection with it), or on the grid's first row, where its
@@ -2431,7 +2443,7 @@ clean.
 - **The rule.** After a whole-screen erase on the normal screen, the tile's view
   pins the live tail's top to the view's top: the rest of the view is the cleared
   screen, and the history stays above it, reachable by scrolling up. The pin holds
-  until the next `ScrollOff` (output filled the screen, a program scrolled it up
+  until the repaint behind the next `ScrollOff` (output filled the screen, a program scrolled it up
   with SU or a scroll region whose top is row 0, or a shrink of the tile pushed
   rows off), and then the ordinary bottom-anchored flow resumes. While pinned, the
   history ends exactly at the view's top edge and the tail sits under its own top

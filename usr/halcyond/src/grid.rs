@@ -157,9 +157,10 @@ impl Grid {
     /// Apply a CellDiff: position-keyed writes (out-of-bounds dropped) then the
     /// cursor. Intra-batch order is irrelevant -- each entry is a full cell at a
     /// position, so a later write to the same cell simply wins (as it would on a
-    /// real screen). The producer guarantees a CellDiff is flushed before every
-    /// ScrollOff / Control / Mode, so the grid is coherent at every record
-    /// boundary.
+    /// real screen). The producer sends one behind the ScrollOffs of a boundary
+    /// and before every Control / Mode, so the grid is the producer's screen at
+    /// each of these; behind a ScrollOff it still has the rows that left
+    /// (`Transcript::rows_here`).
     pub fn apply_celldiff(
         &mut self,
         changed: &[(u16, u16, Cell)],
@@ -183,6 +184,22 @@ impl Grid {
             self.wrapped[i] = wrapped.get(i).copied().unwrap_or(false);
         }
         self.top_continues = top_continues;
+    }
+
+    /// The first `n` rows go and the others move up. `on`: the last of them goes
+    /// on in the first that stays.
+    pub fn drop_top(&mut self, n: usize, on: bool) {
+        let n = n.min(self.rows);
+        if n == 0 {
+            return;
+        }
+        let (blank, stay) = (self.blank(), (self.rows - n) * self.cols);
+        self.cells.copy_within(n * self.cols.., 0);
+        self.cells[stay..].fill(blank);
+        self.wrapped.copy_within(n.., 0);
+        self.wrapped[self.rows - n..].fill(false);
+        self.cursor.0 = self.cursor.0.saturating_sub(n as u16);
+        self.top_continues = on;
     }
 
     /// Resize to new dims (halcyond drives this on a tile relayout; the tile
