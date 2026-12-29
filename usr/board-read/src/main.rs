@@ -4,7 +4,9 @@
 #![no_std]
 #![no_main]
 
-use core::fmt::{self, Write as _};
+extern crate alloc;
+
+use core::fmt;
 
 use board_read::{once, Card, Heard, Seen, World, PARTS, SECOND};
 use libthyla_rs::fs::File;
@@ -24,15 +26,6 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 const WRITTEN: &str = "/board-read.card";
 const SERVER: &str = "/srv/card";
 static mut ROOM: [u8; 64 * 1024] = [0; 64 * 1024];
-
-struct Console;
-
-impl fmt::Write for Console {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        let _ = t_putstr(s);
-        Ok(())
-    }
-}
 
 struct Machine {
     warden: Option<Child>,
@@ -58,7 +51,8 @@ impl World for Machine {
         let _ = sleep(Duration::from_millis(100));
     }
     fn say(&mut self, what: fmt::Arguments) {
-        let _ = writeln!(Console, "board-read: {what}");
+        // In one call: between two, another program's line can land in the middle of this one.
+        let _ = t_putstr(&alloc::format!("board-read: {what}\n"));
     }
     fn start(&mut self) -> bool {
         let mut warden = Command::new("/bin/warden");

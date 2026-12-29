@@ -4,7 +4,9 @@
 #![no_std]
 #![no_main]
 
-use core::fmt::{self, Write as _};
+extern crate alloc;
+
+use core::fmt;
 
 use board_first::{once, Seen, World, SECOND};
 use libthyla_rs::process::{Child, Command, Stdio};
@@ -13,15 +15,6 @@ use libthyla_rs::{t_putstr, T_CAP_HW_CREATE};
 
 #[global_allocator]
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
-
-struct Console;
-
-impl fmt::Write for Console {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        let _ = t_putstr(s);
-        Ok(())
-    }
-}
 
 struct Machine(Option<Child>);
 
@@ -46,7 +39,8 @@ impl World for Machine {
         let _ = sleep(Duration::from_millis(100));
     }
     fn say(&mut self, what: fmt::Arguments) {
-        let _ = writeln!(Console, "board-first: {what}");
+        // In one call: between two, another program's line can land in the middle of this one.
+        let _ = t_putstr(&alloc::format!("board-first: {what}\n"));
     }
 }
 
