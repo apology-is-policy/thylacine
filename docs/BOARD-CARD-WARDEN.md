@@ -1216,7 +1216,7 @@ gone at the final check before close also voids an otherwise successful
 read. For both death cases require the expected process result
 followed by `That was seen before the session was closed.`
 
-### Review 58B, checked inputs for the next rehearsal
+### Review 58B, checked rehearsal inputs
 
 Built from `3a17dd27f` on ARM64 Linux with the same toolchain. The
 20 reader and 21 owner tests passed. Each standard archive matched
@@ -1240,6 +1240,29 @@ Only that member has the expected unordered read at file offset
 `0x9054`. The control and three diagnostic archives went to Leda
 with the same 41-byte descriptor as in review 58. The physical CM4
 read archive stayed offline.
+
+### Review 58B, checked guest runs on 29 December
+
+Leda verified the four supplied archive digests above before starting
+the guests. All 15 checks passed with kernel `d3fbaec4fa680119` and
+QEMU 10.0.11 (`raspi4b`), from 10:36:32 to 10:40:17 UTC. Thirteen
+used an emulated card. The card contents matched before and after.
+Leda made two additional archives for negative controls. One used
+the old server in the owner archive. The other used an old Warden
+with the current reader and server.
+
+* In `warden-dies` the in-flight read returned `-5`. The reader found
+  neither server nor owner and explicitly reported that it checked
+  before closing the session.
+* In `unkept` the same check found the old server (`f1ed34b38`)
+  still running before close. A reader that closes first can miss it.
+* `silent-after=3` stopped at 6.1 seconds. `stuck-after=3` reached
+  the deadline at 11.2 seconds. `late-after=2` gave RIGHT and the
+  slow answer of 2501 ms was reported once.
+
+These observations apply to the RAM rehearsals. They do not establish
+recovery after a physical power cut, progress of a stalled supervisor,
+or the clock and signalling voltage at a cold CM4 handoff.
 
 ### Separate Warden startup change on `3a17dd27f`
 
