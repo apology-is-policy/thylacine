@@ -1077,7 +1077,7 @@ enum {
     //                   fully mapped + writable; alignment NOT required — the
     //                   kernel stores byte-by-byte for alignment tolerance)
     //
-    // The kernel dispatches to dev->stat_native. Every Dev a namespace fd can
+    // The kernel dispatches to dev->stat_landed or stat_native. Every Dev a namespace fd can
     // carry implements it except devcap (/cap); a slotless Dev answers -T_E_IO.
     //
     // Rights: none (kind-gate only, the SYS_LSEEK precedent) — #46. fstat

@@ -4016,6 +4016,95 @@ void test_p9_closer_refused_op_gets_itself_a_closer(void) {
     TEST_EXPECT_EQ((u64)o.rc, (u64)(s64)-T_E_NOSPC, "the server's refusal stands");
 }
 
+// A leg whose wait for room gives up, in the state of the test above: the run that it owed
+// is held still. So what stood behind the leg is refused: another open's change would be
+// undone when the older bytes land, and a stat would be told of a time from before them.
+enum rl_op { RL_CHANGE, RL_ASK, RL_OWN, RL_OPS };
+static struct Spoor *g_rl_peer;
+
+static void rl_entry(void *arg) {
+    struct t_stat st;
+    switch ((enum rl_op)(u64)arg) {
+    case RL_CHANGE: g_rr.rc = dev9p.wstat_native(g_rl_peer, T_WSTAT_SIZE, 0, 0, 0, 0, NULL); break;
+    case RL_ASK:    g_rr.rc = dev9p.stat_native(g_rl_peer, &st);  break;
+    case RL_OWN:    g_rr.rc = dev9p.stat_landed(g_t1_spoor, &st); break;
+    case RL_OPS:    break;
+    }
+}
+
+void test_p9_closer_refused_leg_keeps_the_run(void) {
+    static const char *const who[RL_OPS] = { "another open's truncate", "another open's fstat", "the writer's own fstat" };
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct wbc w = {0};
+    struct p9_attached *s = NULL;
+    u32  fs = P9_NOFID, sent[RL_OPS] = {0}, left[RL_OPS] = {0};
+    long rc[RL_OPS] = { 1, 1, 1 };
+    bool stuck = false, owed = false, stages = false;
+    bool opened = wbc_open(&w);
+    g_rl_peer = opened ? pw_open_peer(&w) : NULL;
+    struct dev9p_priv *fp = opened ? (struct dev9p_priv *)w.f->aux : NULL;
+    // Its open's leg asked by the number that the walk named, another one here: the run is held yet.
+    bool held = g_rl_peer && fp->wb_len == WBC_LEN;
+    if (held) {
+        g_rec_b = (struct srv_rec){0};
+        s = closer_session(stall_init(fx_stall(), &g_rec_b));
+    }
+    if (s && p9_client_walk_one(s->client, 0, &fs, (const u8 *)"s", 1, NULL) == 0) {
+        __atomic_store_n(&fx_stall()->stalled, true, __ATOMIC_RELEASE);
+        (void)p9_closer_fail_spawns_for_test(0xffffffffu);
+        if (p9_attached_defer_clunk(s, fs) == 0)
+            TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&fx_stall()->blocked, __ATOMIC_ACQUIRE));
+        stuck = closer_now().idle == 0 && closer_now().threads == 1;
+    }
+    if (stuck) owed = rr_owe(w.a, P9_TWRITE, /*for_good=*/false);
+    bool done = owed;
+    for (u32 i = 0; done && i < RL_OPS; i++) {
+        u32 n0     = g_rec_a.nmsg;
+        g_t1_spoor = w.f;
+        g_rr.rc    = 1;
+        if (!test_dying_start(&g_rr_thread, rl_entry, (void *)(u64)i, /*dead_now=*/false)) { done = false; break; }
+        TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_rr_thread));
+        done = test_dying_done(&g_rr_thread);
+        if (!done) test_dying_kill(&g_rr_thread);
+        TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_rr_thread));
+        if (test_dying_done(&g_rr_thread)) test_dying_reap(&g_rr_thread);
+        rc[i]   = g_rr.rc;
+        sent[i] = g_rec_a.nmsg - n0;
+        left[i] = fp->wb_len;
+    }
+    stages = fp && fp->wb_known;
+    (void)p9_closer_fail_spawns_for_test(0);
+    rr_gate_open();
+    if (held) stall_release(fx_stall());
+    TEST_YIELD_UNTIL_SOFT(closer_quiet());
+    g_rec_a.room_type = 0;
+    int sync = 1, crc = 1;
+    struct srv_rec rec = {0};
+    if (!g_rr_thread.proc && closer_quiet()) {
+        if (owed) sync = dev9p.fsync(w.f, 0);
+        rec_take(&rec);
+        if (g_rl_peer) (void)wbc_fd_close(g_rl_peer);
+        if (w.f) crc = wbc_fd_close(w.f);
+        wbc_end(&w);
+        if (s) p9_attached_unref(s);
+        if (held) p9_mq_loopback_destroy(&fx_stall()->mq);
+    }
+
+    TEST_ASSERT(opened && held, "a held run, and another open of its file");
+    TEST_ASSERT(stuck && owed, "a close behind the only closer, which is stuck");
+    TEST_ASSERT(done, "no op waits for ever");
+    for (u32 i = 0; i < RL_OPS; i++) {
+        TEST_EXPECT_EQ((u64)rc[i], (u64)(s64)-T_E_NOSPC, who[i]);
+        TEST_EXPECT_EQ((u64)sent[i], 1ull, "only the run was sent, and refused");
+        TEST_EXPECT_EQ((u64)left[i], (u64)WBC_LEN, "it is held still");
+    }
+    TEST_ASSERT(stages, "and its writer goes on staging");
+    TEST_EXPECT_EQ((u64)(s64)sync, 0ull, "with room again an fsync");
+    TEST_EXPECT_EQ((u64)rec.nwrite, 1ull, "lands it");
+    TEST_EXPECT_EQ((u64)rec.write_sum, (u64)wbc_sum(), "byte for byte");
+    TEST_EXPECT_EQ((u64)(s64)crc, 0ull, "the close reports nothing lost");
+}
+
 // The op's own session is being served, behind the gate, while another session's
 // close finds no closer and none can be made. The op's room is on its way, so the
 // refusals are not its own to give up for (R2K-4): it looks more often than the ten

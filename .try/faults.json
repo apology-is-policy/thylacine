@@ -1,0 +1,126 @@
+{
+"ft_leg_passes_a_held_run": [
+"kernel/dev9p.c",
+[
+[
+"                else if (rc != 0 && h->wb_len && (changing || h->wb_run == run)) stop = rc;\n",
+"                (void)run;\n"
+]
+],
+"p9_closer.refused_leg_keeps_the_run"
+],
+"ft_leg_passes_for_who_asks": [
+"kernel/dev9p.c",
+[
+[
+"h->wb_len && (changing || h->wb_run == run)) stop = rc;",
+"h->wb_len && changing && run) stop = rc;"
+]
+],
+"p9_closer.refused_leg_keeps_the_run"
+],
+"ft_leg_drops_the_anchor": [
+"kernel/dev9p.c",
+[
+[
+"                if (changing && stop == 0) {\n",
+"                if (changing) {\n"
+]
+],
+"p9_closer.refused_leg_keeps_the_run"
+],
+"ft_skips_itself": [
+"kernel/dev9p.c",
+[
+[
+"lands ? NULL : p, NULL, NULL);",
+"p, NULL, NULL);"
+]
+],
+"dev9p.wb_fstat_tells_the_time_behind_the_run"
+],
+"ft_fstat_asks_the_size": [
+"kernel/syscall.c",
+[
+[
+"    int sr = spoor_stat_landed(c, out_k);",
+"    int sr = spoor_stat_native(c, out_k); (void)spoor_stat_landed;"
+]
+],
+"dev9p.wb_fstat_tells_the_time_behind_the_run"
+],
+"ft_seek_lands": [
+"kernel/syscall.c",
+[
+[
+"        if (spoor_stat_native(c, &ks) != 0)         { spoor_clunk(c); return -T_E_IO; }\n        s64 size",
+"        if (spoor_stat_landed(c, &ks) != 0)         { spoor_clunk(c); return -T_E_IO; }\n        s64 size"
+]
+],
+"dev9p.wb_fstat_tells_the_time_behind_the_run"
+],
+"ft_size_lands": [
+"kernel/dev9p.c",
+[
+[
+"return stat_of(c, out, false); }",
+"return stat_of(c, out, true); }"
+]
+],
+"dev9p.wb_fstat_tells_the_time_behind_the_run"
+],
+"ft_stops_staging": [
+"kernel/dev9p.c",
+[
+[
+"lands ? NULL : p, NULL, NULL);\n        if (lr < 0) return lr;",
+"lands ? NULL : p, NULL, NULL);\n        if (lr < 0) return lr;\n        if (lands) p->wb_known = false;"
+]
+],
+"dev9p.wb_fstat_tells_the_time_behind_the_run"
+],
+"ft_tells_the_refusal": [
+"kernel/dev9p.c",
+[
+[
+"        int lr = wb_holder_flush(p->client, wb_key_of(p, c->qid.path), lands ? NULL : p, NULL, NULL);\n        if (lr < 0) return lr;",
+"        int re = 0;\n        int lr = wb_holder_flush(p->client, wb_key_of(p, c->qid.path), lands ? NULL : p, NULL, &re);\n        if (lr < 0) return lr;\n        if (re < 0) return re;"
+]
+],
+"dev9p.wb_fstat_leaves_a_refusal_to_the_writer"
+],
+"ft_waits_for_all": [
+"kernel/dev9p.c",
+[
+[
+"static int dev9p_stat_landed(struct Spoor *c, struct t_stat *out) { return stat_of(c, out, true); }",
+"static int dev9p_stat_landed(struct Spoor *c, struct t_stat *out) {\n    struct dev9p_priv *p = priv_of(c);\n    if (p) { spin_lock(&p->wb_lock); if (p->wb_len || p->wb_flushers) (void)wb_flush_all_locked(p, c->qid.path); wb_unlock(p); }\n    return stat_of(c, out, true);\n}"
+]
+],
+"dev9p.wb_flush_wait_owes_the_run_it_met"
+],
+"ft_held_end_beside": [
+"kernel/dev9p.c",
+[
+[
+"    u64 held_end = lands ? 0 : wb_held_end(p);",
+"    u64 held_end = wb_held_end(p);"
+]
+],
+"dev9p.wb_flush_wait_owes_the_run_it_met"
+],
+"ft_held_end_before": [
+"kernel/dev9p.c",
+[
+[
+"    // LARDER-DESIGN 12.6: what the file's holder holds lands first. A run that the\n",
+"    const u64 held0 = wb_held_end(p);\n    // LARDER-DESIGN 12.6: what the file's holder holds lands first. A run that the\n"
+],
+[
+"    u64 held_end = lands ? 0 : wb_held_end(p);",
+"    u64 held_end = held0;"
+]
+],
+"dev9p.wb_fstat_leaves_a_refusal_to_the_writer"
+]
+}
