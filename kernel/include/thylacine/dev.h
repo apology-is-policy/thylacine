@@ -272,6 +272,10 @@ struct Dev {
                             const char **name, int nname);
     int             (*stat)(struct Spoor *c, u8 *dp, int n);
     int             (*stat_native)(struct Spoor *c, struct t_stat *out);
+    // stat_landed(c, out): stat_native for fstat, which is asked for the times too. What
+    // the Dev still holds of c's own writes reaches the file first, so the times are the
+    // ones behind them. NULL: the Dev holds none, and stat_native tells all.
+    int             (*stat_landed)(struct Spoor *c, struct t_stat *out);
     // wstat_bind(c): before SYS_WSTAT reads the stat its policy judges, make
     // stat_native report the file as it is now, not as it was at open. A failure
     // refuses the wstat with that errno. NULL-permitted.

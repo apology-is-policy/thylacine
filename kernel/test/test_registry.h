@@ -2691,6 +2691,8 @@ void test_dev9p_m24_failed_change_drops_what_it_staled(void);
 void test_dev9p_m24_strict_client_runs_no_leg(void);
 void test_dev9p_wb_nonappend_writethrough(void);
 void test_dev9p_wb_fstat_staged_size(void);
+void test_dev9p_wb_fstat_tells_the_time_behind_the_run(void);
+void test_dev9p_wb_fstat_leaves_a_refusal_to_the_writer(void);
 void test_dev9p_wb_fstat_while_the_run_lands(void);
 void test_dev9p_wb_budget_keeps_the_order(void);
 void test_dev9p_wb_cap_flush(void);
