@@ -37,7 +37,7 @@ use halcyond::select::{FlatRow, Rows, Sel, Stamp, GRID_BLOCK};
 use halcyond::session_init;
 use halcyond::tile::Tile;
 use halcyond::tile::{selection_bands, selection_mark, Bands, Mark, GRID_KEY};
-use halcyond::tiles::{plan_tiles, when_none_is_left, Next, Seen};
+use halcyond::tiles::{ends_the_session, plan_tiles, when_none_is_left, Next, Seen};
 use halcyond::turns::{Turn, Turns};
 use kaua_term::wire::{encode_input, parse_record, FrameDecoder, Input};
 use kaua_term::{Record, ScreenMode};
@@ -185,6 +185,21 @@ fn layout_verb(troot: i64, cmd: &str) -> bool {
     layout_verb_in(troot, cmd, &mut chromeset::VerbBudget::pass())
 }
 
+/// Closes a pane. A terminal in it is counted no more from here on, though it stays
+/// in the map until its surface ends.
+fn close_pane(troot: i64, tiles: &mut BTreeMap<u32, SessionTile>, id: u32) -> bool {
+    let took = layout_verb(troot, &format!("close {}", id));
+    if let Some(t) = tiles.get_mut(&id) {
+        t.goes |= took;
+    }
+    took
+}
+
+/// Whether closing `id` would end the session.
+fn is_the_last(tiles: &BTreeMap<u32, SessionTile>, id: u32) -> bool {
+    ends_the_session(tiles.iter().map(|(&id, t)| (id, t.goes)), id)
+}
+
 /// `layout_verb` on a shared retry budget: a plan of many verbs (the reset)
 /// naps at most one verb's worth across the whole pass (r2 C-F8).
 fn layout_verb_in(troot: i64, cmd: &str, budget: &mut chromeset::VerbBudget) -> bool {
@@ -232,8 +247,7 @@ fn tile_verb(act: &str) -> Option<(&str, u32)> {
 }
 
 /// The size of the stack holding leaf `id`, off the layout (1 for a stack
-/// of one; the final-tile rule's input when a menu choice, not a header
-/// press, asks for a close).
+/// of one).
 pub(crate) fn tile_count(troot: i64, id: u32) -> u32 {
     read_file(troot, "layout")
         .map(|l| {
@@ -308,6 +322,8 @@ struct SessionTile {
     /// at one pixel, as does a session with no other tile, and until its size
     /// comes nothing is laid out for it.
     sized: bool,
+    /// The compositor took the close of its pane, and its surface has yet to end.
+    goes: bool,
     /// The binding announcements its sealed host may still make.
     announces: halcyond::hostbindings::Announces,
     /// One came since the session last looked.
@@ -2521,17 +2537,16 @@ pub fn run(home: Option<String>) -> i64 {
                         }
                         "close" => {
                             if let Some((id, _, protected)) = pending_close.take() {
-                                // Re-derive the count at resolution, not the snapshot
-                                // taken when the dialog opened: the final-tile
-                                // protection must hold against the CURRENT tree.
+                                // Asked again at resolution, not the answer of when the
+                                // dialog opened: the final-tile
+                                // protection must hold against the CURRENT tiles.
                                 // Super+Q carries no such protection (6.5): it is
-                                // the structural act, and the only reading under
-                                // which a pane holding a RETAINED tile can be
-                                // removed at all.
-                                if protected && tile_count(troot, id) <= 1 {
+                                // the structural act, by which a person ends the
+                                // session with its last tile.
+                                if protected && is_the_last(&tiles, id) {
                                     status.notify("FINAL TILE IS PROTECTED", true);
                                 } else {
-                                    layout_verb(troot, &format!("close {}", id));
+                                    close_pane(troot, &mut tiles, id);
                                     relayout = true;
                                 }
                             }
@@ -3118,8 +3133,9 @@ pub fn run(home: Option<String>) -> i64 {
                 // session's authority (the compositor judges every write; a
                 // refused one is a no-op here). Focus expands the tile (the
                 // container's `active` follows focus); `x` closes it through
-                // the tile's existing lifecycle unless it is its stack's final
-                // tile, which is protected (the status notice says so);
+                // the tile's existing lifecycle, and the pane goes with its
+                // only one, unless it is the last tile of all, which is
+                // protected (the status notice says so);
                 // a secondary press summons the tile menu; the placard's
                 // action re-admits a closed empty leaf to the spawn plan.
                 tile_actions.extend(chrome.take_actions());
@@ -3130,7 +3146,7 @@ pub fn run(home: Option<String>) -> i64 {
                             relayout = true;
                         }
                         ChromeAction::Close { id, count } => {
-                            if count <= 1 {
+                            if is_the_last(&tiles, id) {
                                 say!("halcyond: final tile is protected (pane {})", id);
                                 status.notify("FINAL TILE IS PROTECTED", true);
                             } else if tiles.get(&id).is_some_and(|t| t.tile.running()) {
@@ -3154,16 +3170,16 @@ pub fn run(home: Option<String>) -> i64 {
                                     status.notify("CANNOT CONFIRM CLOSE -- TRY AGAIN", true);
                                 }
                             } else {
-                                layout_verb(troot, &format!("close {}", id));
+                                close_pane(troot, &mut tiles, id);
                                 relayout = true;
                             }
                         }
-                        ChromeAction::Menu { id, count, x, y } => {
+                        ChromeAction::Menu { id, x, y, .. } => {
                             let (name, retained) = tiles
                                 .get(&id)
                                 .map(|t| (t.program.clone(), t.fate != Fate::Live))
                                 .unwrap_or_default();
-                            if menus.open(tile_menu(id, &name, count, retained), x, y, (x, y, 0, 0), &sheet, &mut gs) {
+                            if menus.open(tile_menu(id, &name, !is_the_last(&tiles, id), retained), x, y, (x, y, 0, 0), &sheet, &mut gs) {
                                 menu_leaf = None;
                             }
                         }
@@ -3407,7 +3423,7 @@ pub fn run(home: Option<String>) -> i64 {
                                     pending_close = None;
                                     status.notify("CANNOT CONFIRM CLOSE -- TRY AGAIN", true);
                                 }
-                            } else if layout_verb(troot, &format!("close {}", id)) {
+                            } else if close_pane(troot, &mut tiles, id) {
                                 relayout = true;
                             } else {
                                 // The compositor refused it (a pane this seat does
@@ -3909,6 +3925,7 @@ fn surface_lost(tiles: &mut BTreeMap<u32, SessionTile>, places: &mut Option<Pane
     let key = relayout::free_waiting_key(|k| tiles.contains_key(&k));
     t.drop_surface();
     t.sized = false;
+    t.goes = false;
     t.leaf = key;
     if let Some(p) = places.as_mut() {
         if !p.rehome(leaf, key) {

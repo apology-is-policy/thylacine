@@ -7,12 +7,12 @@ import AppKit
 guard ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true" else {
     print("realkeys: not on a Mac that may be somebody's"); exit(77)
 }
-let keys: [String: CGKeyCode] = ["a": 0, "h": 4, "q": 0xc, "j": 0x26, "`": 0x32, "escape": 0x35, "f2": 0x78, "right": 0x7c, "down": 0x7d]
+let keys: [String: CGKeyCode] = ["a": 0, "h": 4, "q": 0xc, "j": 0x26, "`": 0x32, "escape": 0x35, "tab": 0x30, "space": 0x31, "4": 0x15, "f2": 0x78, "right": 0x7c, "down": 0x7d, "up": 0x7e]
 let modifiers: [(name: String, flag: CGEventFlags, key: CGKeyCode)] = [
     ("command", .maskCommand, 0x37), ("shift", .maskShift, 0x38), ("control", .maskControl, 0x3b),
 ]
 // What a keyboard says with these beside the modifiers; macOS's own shortcuts are matched with it.
-let own: [String: CGEventFlags] = ["f2": .maskSecondaryFn, "right": [.maskSecondaryFn, .maskNumericPad], "down": [.maskSecondaryFn, .maskNumericPad]]
+let own: [String: CGEventFlags] = ["f2": .maskSecondaryFn, "right": [.maskSecondaryFn, .maskNumericPad], "down": [.maskSecondaryFn, .maskNumericPad], "up": [.maskSecondaryFn, .maskNumericPad]]
 
 func rest(_ s: Double) { RunLoop.main.run(until: Date(timeIntervalSinceNow: s)) }
 

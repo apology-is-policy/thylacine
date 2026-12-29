@@ -263,6 +263,14 @@ Evidence stays in `build/macrunner-app-test/<leg>/`.
   not reach the guest, and Shift-Command-Q then closes the menu and brings Log Out's
   question, on both (2026-12-28): the leg wants it so, because the manual says it. It
   is in no other gate, for it cannot run on a person's Mac.
+- `headless.sh real` has the Mac's own shortcuts too (`macs_leg`): Command-Space opens Spotlight
+  before the switch is on, while Finder is in front, while Finder is in front and the app hangs,
+  and once the app is killed. While the window has the keys Command-Tab, Command-Space,
+  Shift-Command-4 and Control-Up are the guest's and no window of macOS's comes up. The three
+  other Spotlights are what says that "nothing came up" is not a Mac that has no Spotlight.
+  Its first run was red for a fault of the leg (2026-12-29): the app refused `--choose` beside
+  `--attach` and ended at once, and an app started by `open` loses what it says. The leg looks
+  whether the app is there before it presses a key, and keeps its error output.
 - `headless.sh real` was red once with nothing wrong in the app (2026-12-29): on a Mac
   with macOS 26 that had just been set up, Control-F2 opened no menu. An app of two empty
   menus does the same there when it is the first (each start a bundle that the Mac had

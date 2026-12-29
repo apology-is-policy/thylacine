@@ -1,0 +1,69 @@
+# THROWAWAY: not to land. The Mac app's tests, and headless.sh's leg with real keys: with the app as it is, and where it does not take them.
+name: aux-app
+on:
+  push:
+    branches: ['try/aux-app**']
+permissions:
+  contents: read
+env:
+  RUSTUP_TOOLCHAIN: 1.97.1
+  CARGO_INCREMENTAL: 0
+  HOMEBREW_NO_AUTO_UPDATE: 1
+jobs:
+  mac:
+    name: ${{ matrix.g.name }}
+    runs-on: ${{ matrix.g.on }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        g:
+          - {name: app-15, on: macos-15}
+          - {name: app-26, on: macos-26}
+          - {name: app-26-nowatch, on: macos-26}
+    steps:
+      - uses: actions/checkout@v4
+      - name: tools
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal -t aarch64-unknown-none > "$RUNNER_TEMP/rust" 2>&1 || { tail -n 5 "$RUNNER_TEMP/rust"; exit 1; }
+          rustc --version; sw_vers -productVersion; xcrun --show-sdk-version; uname -m
+          python3 -B tools/patch-crates.py
+          brew install qemu > "$RUNNER_TEMP/brew" 2>&1 || { tail -n 20 "$RUNNER_TEMP/brew"; exit 1; }
+          qemu-system-aarch64 --version | head -n 1; qemu-system-aarch64 -display help
+      - name: an app without the watch
+        if: contains(matrix.g.name, 'nowatch')
+        run: |
+          python3 - <<'PY'
+          p = 'macrunner/app/src/main.rs'; s = open(p).read(); a = '    watch_shortcuts(delegate.clone());\n'
+          assert s.count(a) == 1; open(p, 'w').write(s.replace(a, '    if false {\n        watch_shortcuts(delegate.clone());\n    }\n'))
+          PY
+      - name: the app's tests
+        run: |
+          cd macrunner/app; cargo test --release --locked > "$RUNNER_TEMP/tests" 2>&1 || { tail -n 40 "$RUNNER_TEMP/tests"; exit 1; }; grep 'test result' "$RUNNER_TEMP/tests"; cargo build --release --locked 2>&1 | tail -n 2
+      - name: Caps Lock
+        run: |
+          bash macrunner/app/test/headless.sh caps > "$RUNNER_TEMP/caps" 2>&1 || r=$?; cat "$RUNNER_TEMP/caps"
+          grep -q '^caps: the guest' "$RUNNER_TEMP/caps" || r=1
+          [ "${r:-0}" = 0 ] || { cd build/macrunner-app-test/caps; head -c 3000 app.out hand.out up.out qemu.out; grep -aE 'dbus_kbd|input_event_key' trace.log | tail -n 40; exit 1; }
+      - name: real keys
+        if: always()
+        run: |
+          bash macrunner/app/test/headless.sh real > "$RUNNER_TEMP/real" 2>&1 || r=$?
+          cat "$RUNNER_TEMP/real"
+          (cd build/macrunner-app-test/real; for f in first with menu menuq without macs0 macs1 macs2 macs3 macs4 macs5 macs6; do echo "== $f"; cat $f.out; done; echo "== macs.err"; cat macs.err)
+          case '${{ matrix.g.name }}' in
+          *nowatch) [ "$(grep -c 'FAIL' "$RUNNER_TEMP/real")" = 1 ] && grep -q "Command-Space is not macOS's (macs4)" "$RUNNER_TEMP/real" || { echo "THE CONTROL IS NOT RED AS WANTED"; exit 1; } ;;
+          *) exit ${r:-0} ;;
+          esac
+      - name: with both taken out of the app both legs are red
+        if: always() && matrix.g.name == 'app-15'
+        run: |
+          python3 - <<'PY'
+          p = 'macrunner/app/src/main.rs'; s = open(p).read(); a = '.is_some_and(|view| view.command_key(ev)) {'
+          assert s.count(a) == 1; open(p, 'w').write(s.replace(a, '.is_some_and(|view| false && view.command_key(ev)) {'))
+          p = 'macrunner/app/src/view.rs'; s = open(p).read(); a = 'if self.ivars().display().caps.differs(on) {'
+          assert s.count(a) == 1; open(p, 'w').write(s.replace(a, 'if self.ivars().display().caps.differs(on) && false {'))
+          PY
+          (cd macrunner/app && cargo build --release --locked 2>&1 | tail -n 2); ls -l macrunner/app/target/release/thylacine-mac
+          if bash macrunner/app/test/headless.sh caps > "$RUNNER_TEMP/off" 2>&1; then cat "$RUNNER_TEMP/off"; echo "CAPS CONTROL GREEN: wrong"; exit 1; else cat "$RUNNER_TEMP/off"; grep -q '^caps: FAIL: input differs' "$RUNNER_TEMP/off" || exit 1; echo "caps control red, as wanted"; fi
+          if bash macrunner/app/test/headless.sh real; then echo "CONTROL GREEN: wrong"; exit 1; else echo "control red, as wanted"; fi
