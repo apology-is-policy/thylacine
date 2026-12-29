@@ -89,20 +89,35 @@ reporting failure to the runtime. No console access or child wait on
 that path. A blocked log can delay reaping, never a scheduled worker's
 withdrawal of the slot.
 
-One thread owns all waits. Roll back tracked children in reverse on
-startup failure. During service, either child's exit or loss of wait
-tracking cancels the worker before any diagnostic. On a confirmed
-server exit give the owner up to one second to finish reporting, then
-retire it if still tracked. The notice has no dependency on that wait.
-Never signal an
-uncertain or retired PID. No card replacement. Keep the notice reader
-for Lictor restarts. Process death closes every Warden writer.
+Use ordered counter reads throughout the CM4 checks. In the example
+suppress panic output before launching any children. Worker state owns
+a second reference to a per-launch reason until shutdown frees it.
+The worker closes the stop writer before storing a static error under
+the reason lock. One thread owns all waits. On loss it cancels and
+joins the worker before reading that reason. Hold no lock across
+a wait, signal or log. A shutdown error forces silent group exit.
+If construction fails, require exclusive ownership of the reason
+before proceeding. A timed-out constructor can retain its state when
+its own join fails. In that case also exit the group silently.
 
-The ARM64 Linux host ran 62 clean tests. Across the runs all 114
-faults failed their designated test. The final 68 included every new
-fault and both earlier report tests. These runs simulate time, pipes,
-scheduling and child exits. See BOARD-CARD-WARDEN for the test repairs
-and the guest evidence still needed.
+On failed startup unwind the server and withdraw the notice writer
+before allowing a tracked owner up to one second to explain a hangup.
+Skip the grace for an open pipe unless it already moved to the worker.
+In service allow the same grace after confirmed server exit. Stop a
+still tracked owner, then report any watch failure before the cardfs
+loss line. A nonzero exit is still a positive reap. Never signal an
+uncertain or retired PID. Cancellation alone is quiet. No card
+replacement. Keep the notice reader for Lictor restarts. Process
+death closes every Warden writer.
+
+After audit 61, the ARM64 Linux host passed 67 clean Warden tests.
+All 129 compiled faults failed their designated test on the same
+sources. These tests simulate time, pipes, scheduling and child
+exits. The bare
+ARM64 Warden and all seven examples linked offline. The ordered
+clock helper in the CM4 query, read and writable guest programs
+contains the instruction barrier. See BOARD-CARD-WARDEN for
+guest evidence on the earlier revision and the repeat still needed.
 
 This grants no hardware to the owner. Physical writable admission
 still needs a real owner, exclusive page grants and the evidence

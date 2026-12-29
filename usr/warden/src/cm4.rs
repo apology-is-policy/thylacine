@@ -11,7 +11,10 @@ use super::{
     board, card, driver_command, spawn_driver, start_required, stop_required, Hardware,
     READY_POLL_MS,
 };
-use super::{monotonic_ns, sleep, Child, Duration, File, PollEvents, PollSet, PollTimeout, Stdio};
+// Deadlines and rollback detection can take adjacent samples. Always
+// order the counter here, including when ordered-counter is disabled.
+use libthyla_rs::time::ordered_monotonic_ns;
+use super::{sleep, Child, Duration, File, PollEvents, PollSet, PollTimeout, Stdio};
 use super::{Read, Write};
 use alloc::string::String;
 use libdriver::supervise::READY_WAIT_MS;
@@ -38,21 +41,27 @@ impl Watch {
         self.0.as_mut().ok_or("lost child")
     }
 
-    fn ended(&mut self) -> Result<bool> {
+    // A nonzero exit is still a positive reap. Preserve that distinction
+    // when waiting for a refusing owner to finish its diagnostic.
+    fn completion(&mut self) -> Result<Option<bool>> {
         match self.child()?.try_wait() {
-            Ok(None) => Ok(false),
+            Ok(None) => Ok(None),
             Ok(Some(status)) => {
                 self.0.take();
-                if status.success() {
-                    Ok(true)
-                } else {
-                    Err("child failed")
-                }
+                Ok(Some(status.success()))
             }
             Err(_) => {
                 self.0.take();
                 Err("cannot track child")
             }
+        }
+    }
+
+    fn ended(&mut self) -> Result<bool> {
+        match self.completion()? {
+            None => Ok(false),
+            Some(true) => Ok(true),
+            Some(false) => Err("child failed"),
         }
     }
 
@@ -83,7 +92,7 @@ struct Deadline {
 
 impl Deadline {
     fn new(ms: u64) -> Result<Self> {
-        let last = monotonic_ns();
+        let last = ordered_monotonic_ns();
         if last == 0 {
             return Err("no monotonic clock");
         }
@@ -94,9 +103,12 @@ impl Deadline {
     }
 
     fn left(&mut self) -> Result<u32> {
-        let now = monotonic_ns();
-        if now < self.last || now >= self.end {
-            return Err("board deadline expired or clock lost");
+        let now = ordered_monotonic_ns();
+        if now < self.last {
+            return Err("board clock lost or reversed");
+        }
+        if now >= self.end {
+            return Err("board deadline expired");
         }
         self.last = now;
         Ok((self.end - now).div_ceil(MS).min(u64::from(READY_POLL_MS)) as u32)
@@ -125,7 +137,7 @@ fn exchange(
     receive(&mut PollSet::with_capacity(2), until, output, reply, record, withdrawn, live)
 }
 
-// The installed watcher keeps one poll set for its lifetime.
+// The writable QEMU watcher keeps one poll set for its lifetime.
 fn receive(
     ps: &mut PollSet,
     until: &mut Deadline,
@@ -249,18 +261,18 @@ fn wait_for_report(owner: &mut Watch) -> Result<()> {
     let mut until = Deadline::new(1_000)?;
     // Bound attempts as well as time, even on repeated early wakeups.
     for _ in 0..1_000u32.div_ceil(READY_POLL_MS) {
-        if owner.ended()? {
+        if owner.completion()?.is_some() {
             return Ok(());
         }
         let ms = until.left()?;
         sleep(Duration::from_millis(u64::from(ms))).map_err(|_| "owner wait failed")?;
-        let now = monotonic_ns();
+        let now = ordered_monotonic_ns();
         if now <= until.last {
             return Err("owner wait clock stalled");
         }
         until.last = now;
     }
-    owner.ended()?;
+    owner.completion()?;
     Ok(())
 }
 
@@ -323,13 +335,12 @@ fn watch_output(output: &File, timeout: PollTimeout) -> Result<()> {
 fn watch_on(ps: &mut PollSet, output: &File, timeout: PollTimeout) -> Result<()> {
     ps.clear();
     ps.add(output, PollEvents::READ);
-    if ps
-        .poll(timeout)
-        .map_err(|_| "owner poll failed")?
-        .next()
-        .is_some()
-    {
-        return Err("unexpected owner output");
+    if let Some(event) = ps.poll(timeout).map_err(|_| "owner poll failed")?.next() {
+        return Err(if event.is_hup() {
+            "owner closed stdout"
+        } else {
+            "unexpected owner output"
+        });
     }
     Ok(())
 }
@@ -490,7 +501,7 @@ fn serve_read(
         })?;
     }
     drop(ready);
-    let mut last = monotonic_ns();
+    let mut last = ordered_monotonic_ns();
     if last < probe.last {
         return Err("card watch lost its clock");
     }
@@ -501,7 +512,7 @@ fn serve_read(
     if unsafe { libthyla_rs::t_close(1) } < 0 {
         return Err("cannot close publication pipe");
     }
-    let published = monotonic_ns();
+    let published = ordered_monotonic_ns();
     if published < last {
         return Err("card publication lost its clock");
     }
@@ -528,7 +539,7 @@ fn serve_read(
                     }
                     Ok(())
                 })?;
-                let now = monotonic_ns();
+                let now = ordered_monotonic_ns();
                 if now < last {
                     return Err("card challenge lost its clock");
                 }
@@ -542,7 +553,7 @@ fn serve_read(
             sleep(Duration::from_millis(u64::from(READY_POLL_MS)))
                 .map_err(|_| "card watch failed")?;
         }
-        let now = monotonic_ns();
+        let now = ordered_monotonic_ns();
         if now <= last {
             return Err("card watch clock stalled");
         }

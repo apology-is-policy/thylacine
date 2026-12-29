@@ -28,6 +28,8 @@ struct Run {
     lines_first: bool,
     line_split: usize,
     polls: usize,
+    at_tick: usize,
+    previous_tick: u64,
 }
 impl Run {
     // When SA and then ME (or EOF) become visible, measured from the
@@ -53,6 +55,27 @@ impl Run {
 thread_local! { static RUN: RefCell<Run> = RefCell::new(Run::default()); }
 fn step<T>(f: impl FnOnce(&mut Run) -> T) -> T {
     RUN.with(|r| f(&mut r.borrow_mut()))
+}
+
+// Fail exactly between adjacent observations, preserving the first
+// sample at that tick. A poll or syscall is not a prerequisite.
+pub(super) fn sample() -> u64 {
+    step(|r| {
+        if r.now != r.previous_tick {
+            r.at_tick = 0;
+            r.previous_tick = r.now;
+        }
+        r.at_tick += 1;
+        match (mode(), r.now, r.at_tick) {
+            ("board-pool-back-idle", 101_000_000, 2)
+            | ("board-pool-back-question", 2_001_000_000, 3) => r.now - 1,
+            _ => r.now,
+        }
+    })
+}
+
+pub(super) fn reverse_setup() {
+    step(|r| r.now -= 1);
 }
 
 pub(super) fn monotonic_ns() -> u64 {
@@ -135,7 +158,11 @@ impl Write for File {
     fn write_all(&mut self, buf: &[u8]) -> Result<(), ()> {
         assert_eq!((self.as_raw_fd(), buf), (5, &b"?"[..]));
         step(|r| {
-            assert_eq!(r.launches, [KEY, OWNER, SERVER]);
+            if mode() == "board-pool-restart" && r.published {
+                assert_eq!(r.launches, [KEY, OWNER, SERVER, 93]);
+            } else {
+                assert_eq!(r.launches, [KEY, OWNER, SERVER]);
+            }
             assert_eq!(r.published, r.requests != 0);
             r.questions.push((r.now, r.reaped.contains(&SERVER)));
             r.requests += 1;
@@ -143,6 +170,10 @@ impl Write for File {
             assert!(stdout.is_empty());
             match mode() {
                 "board-broken" => return Err(()),
+                "board-pool-race" if r.published => {
+                    stdout.push_back(vec![]);
+                    return Err(());
+                }
                 "board-silent" => {}
                 "board-partial-hup" => {
                     stdout.push_back(b"SA".to_vec());
@@ -150,7 +181,7 @@ impl Write for File {
                 }
                 "board-stuck" | "board-fixture-stuck" if r.requests == 2 => {}
                 "board-pool-partial" if r.published => stdout.push_back(b"SA".to_vec()),
-                "board-pool-stuck" if r.published => {}
+                "board-pool-stuck" | "board-pool-restart" if r.published => {}
                 "board-pool-wrong" if r.published => stdout.push_back(b"NO\n".to_vec()),
                 "board-wrong" | "board-pool-before" => stdout.push_back(b"NO\n".to_vec()),
                 "board-final" if r.requests == 2 => stdout.push_back(vec![]),
@@ -260,7 +291,14 @@ pub(super) fn spawn(cmd: &Command) -> Result<Child, ()> {
     };
     step(|r| {
         if cmd.power {
-            assert!(r.launches.is_empty());
+            if mode() == "board-pool-restart" && r.published {
+                assert_eq!(r.reaped, [KEY]);
+                assert!(card_writer_live() && r.closed);
+                assert_eq!(cmd.args.len(), 1);
+                child.pid = 93;
+            } else {
+                assert!(r.launches.is_empty());
+            }
             assert_eq!((cmd.caps, cmd.perm), (T_CAP_POWER | T_CAP_TCB_DIAL, 0));
             assert_eq!(grant.compatible, SHUTDOWN_KEEPER);
             assert_eq!((a.mmio_count, a.dma_max), (0, 0));
@@ -333,7 +371,7 @@ pub(super) fn spawn(cmd: &Command) -> Result<Child, ()> {
                     stdout.push_back(data.to_vec());
                 }
             }
-            if mode() == "board-ask-eof" {
+            if matches!(mode(), "board-ask-eof" | "board-pool-refused") {
                 stdout.clear();
                 stdout.push_back(vec![]);
             }
@@ -373,7 +411,7 @@ pub(super) fn spawn(cmd: &Command) -> Result<Child, ()> {
             child.stdout = Some(File(vec![7]));
             if matches!(
                 mode(),
-                "board-probe-hup" | "board-pool-probe" | "board-report" | "board-report-stalled"
+                "board-probe-hup" | "board-pool-probe" | "board-pool-report" | "board-report" | "board-report-stalled"
             ) {
                 r.pipes.get_mut(&6).unwrap().push_back(vec![]);
             }
@@ -417,6 +455,11 @@ pub(super) fn check(pid: i32) -> Result<Option<ExitStatus>, ()> {
             (OWNER, "board-ask" | "board-ask-eof") => r.sleeping,
             (OWNER, "board-report") => r.now >= 201_000_000,
             (OWNER, "board-ask-timeout") => false,
+            (OWNER, "board-pool-refused" | "board-pool-report") if r.now > 1_000_000 => {
+                assert!(!card_writer_live());
+                assert_eq!(event(|l| l.closed.clone()), [4]);
+                r.now >= 201_000_000
+            }
             (OWNER, "board-pool-idle") if r.reaped.contains(&SERVER) => {
                 r.now >= 601_000_000
             }
@@ -457,7 +500,8 @@ pub(super) fn check(pid: i32) -> Result<Option<ExitStatus>, ()> {
         r.reaped.push(pid);
         Ok(Some(ExitStatus(i32::from(matches!(
             mode(),
-            "board-server-error" | "board-sim-error" | "board-report"
+            // An owner that reports a withdrawal exits unsuccessfully.
+            "board-server-error" | "board-sim-error" | "board-report" | "board-pool-idle"
         )))))
     })
 }
@@ -1182,6 +1226,14 @@ fn owner_fixture_is_a_separate_ram_entry() {
 // Sample the syscall boundary. The harness will unwind after this point.
 // Only a guest can demonstrate the kernel's close and the watcher's exit.
 pub(crate) fn abrupt_exit(status: i64) -> ! {
+    if matches!(mode(), "board-pool-join" | "board-pool-join-start" | "board-pool-join-new") {
+        assert!(card_writer_live() && !event(|l| l.joined));
+        assert_eq!(step(|r| r.published), mode() == "board-pool-join");
+        if mode() == "board-pool-join-new" {
+            libthyla_rs::service_worker::discard();
+        }
+        std::panic::panic_any(("join", status));
+    }
     let now = step(|r| {
         assert!(r.published && r.closed && card_writer_live());
         assert!(r.reaped.is_empty() && r.stops.is_empty());
@@ -1319,12 +1371,30 @@ pub(super) fn cancelled() -> bool {
 
 // The supervisor makes no progress while the worker runs. An unrelated
 // exit gives it one trip round the drain loop before the slot is lost.
-pub(super) fn wait_pool(flags: i32) -> i64 {
+pub(super) fn wait_pool(flags: i32, word: &mut i32) -> i64 {
     let round = event(|l| {
         assert_eq!(l.closed, [4]);
         l.reaps += 1;
         l.reaps
     });
+    let round = if mode() == "board-pool-restart" {
+        assert!(round < 24, "no restart");
+        if round == 1 {
+            assert!(card_writer_live());
+            step(|r| r.reaped.push(KEY));
+            return i64::from(KEY);
+        }
+        if !event(|l| l.key_restarted) {
+            assert!(card_writer_live());
+            assert_ne!(flags & libthyla_rs::T_WAIT_WNOHANG, 0);
+            return 0;
+        }
+        if step(|r| r.reaped.contains(&SERVER)) {
+            assert!(!card_writer_live());
+            return -1;
+        }
+        2
+    } else { round };
     if round == 1 {
         assert_eq!(flags, libthyla_rs::T_WAIT_PACKED);
         assert!(card_writer_live());
@@ -1340,11 +1410,12 @@ pub(super) fn wait_pool(flags: i32) -> i64 {
     let pid = match mode() {
         "board-pool-lost-draining" => return -1,
         "board-pool-owner" => OWNER,
-        "board-pool-server" | "board-pool-report-lost" => SERVER,
+        "board-pool-server" | "board-pool-report-lost" | "board-pool-join" => SERVER,
         _ => {
             libthyla_rs::service_worker::run(false);
             assert!(!card_writer_live());
             step(|r| r.withdrawn = Some(r.now));
+            *word = 73 << 8;
             SERVER
         }
     };
@@ -1444,6 +1515,7 @@ fn pool_fails_closed_during_a_blocked_wait() {
         ("board-pool-partial", 10_000, 2),
         ("board-pool-deadline", 10_000, 2),
         ("board-pool-wrong", 2_000, 2),
+        ("board-pool-race", 2_000, 2),
         ("board-pool-surplus", 2_000, 2),
         ("board-pool-hup", 0, 1),
         ("board-pool-idle", 400, 1),
@@ -1472,6 +1544,94 @@ fn pool_renews_through_thirty_seconds_of_silence_on_console() {
     let r = run_pool("board-pool-late");
     assert!(r.closed && r.published);
     assert_eq!(r.withdrawn, Some(30_001_000_000));
+    assert!(!event(|l| l.messages.contains("slot watch ended")));
     assert_eq!(r.questions, [0, 2000, 6500, 11000, 15500, 20000, 24500, 29000]
         .map(|ms| ((ms + 1) * 1_000_000, false)));
+}
+
+#[test]
+fn pool_start_refusal_can_report_after_rollback() {
+    for case in ["board-pool-refused", "board-pool-report"] {
+        let r = run_pool(case);
+        assert!(!r.published && r.requests == 0);
+        assert_eq!(r.now, 201_000_000);
+        if case == "board-pool-refused" {
+            assert_eq!(r.launches, [KEY, OWNER]);
+            assert_eq!(r.reaped, [OWNER, KEY]);
+            assert_eq!(r.stops, [KEY]);
+        } else {
+            assert_eq!(r.launches, [KEY, OWNER, SERVER]);
+            assert_eq!(r.reaped, [SERVER, OWNER, KEY]);
+            assert_eq!(r.stop_times, [(SERVER, 1_000_000), (KEY, 201_000_000)]);
+        }
+    }
+    // Still holding stdout at rejection grants no reporting grace.
+    let open = run_pool("board-pool-before");
+    assert_eq!(open.now, 1_000_000);
+    let hung = run_pool("board-pool-probe");
+    assert_eq!(hung.stop_times, [(SERVER, 1_000_000), (OWNER, 1_001_000_000), (KEY, 1_001_000_000)]);
+}
+
+#[test]
+fn pool_describes_loss_only_after_join() {
+    for (case, reason) in [
+        ("board-pool-stuck", "board deadline expired"),
+        ("board-pool-wrong", "wrong board line"),
+        ("board-pool-idle", "owner closed stdout"),
+        ("board-pool-race", "owner closed stdout"),
+        ("board-pool-frozen", "owner watch clock stalled"),
+    ] {
+        run_pool(case);
+        let fate = if case == "board-pool-idle" { "exited" } else { "stop requested" };
+        let report = format!("warden: slot watch ended (owner pid={OWNER} {fate}): {reason}");
+        event(|l| {
+            assert!(l.joined && !l.in_worker);
+            assert_eq!(l.messages.matches("slot watch ended").count(), 1);
+            let (before, _) = l.messages.split_once("warden: lost cardfs pid=92 code=Some(73)").unwrap();
+            assert!(before.contains(&report), "{case}: {}", l.messages);
+        });
+    }
+}
+
+#[test]
+fn pool_join_failure_exits_without_console() {
+    for case in ["board-pool-join", "board-pool-join-start", "board-pool-join-new"] {
+        let exit = std::panic::catch_unwind(|| run_pool(case))
+            .err()
+            .expect("survived a failed join");
+        assert_eq!(exit.downcast_ref::<(&str, i64)>(), Some(&("join", 1)));
+        assert!(!card_writer_live());
+        event(|l| {
+            assert!(!l.joined);
+            assert!(!l.messages.contains("slot watch ended"));
+            assert!(!l.messages.contains("writable owner startup failed"));
+        });
+    }
+}
+
+#[test]
+fn pool_checks_adjacent_counter_samples() {
+    let bad = run_pool("board-pool-back-fresh");
+    assert!(!bad.published && bad.requests == 1);
+    assert!(event(|l| l.messages.contains("stale owner at handoff")));
+    for (case, tick, why) in [
+        ("board-pool-back-idle", 101_000_000, "owner watch clock reversed"),
+        ("board-pool-back-question", 2_001_000_000, "owner challenge clock reversed"),
+    ] {
+        let r = run_pool(case);
+        assert!(r.published && r.closed);
+        assert_eq!(r.requests, 1);
+        assert_eq!(r.withdrawn, Some(tick));
+        assert!(event(|l| l.messages.contains(why)));
+    }
+}
+
+#[test]
+fn pool_survives_another_resident_restarting() {
+    let r = run_pool("board-pool-restart");
+    assert!(r.published && r.closed && event(|l| l.key_restarted));
+    assert_eq!(r.launches, [KEY, OWNER, SERVER, 93]);
+    assert_eq!(r.reaped, [KEY, SERVER, OWNER]);
+    assert_eq!(r.requests, 2);
+    assert_eq!(r.withdrawn, Some(10_001_000_000));
 }
