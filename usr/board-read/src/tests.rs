@@ -10,6 +10,11 @@ struct Made {
     file: Option<(File, [u64; 2])>,
     now: u64,
     stands: bool,
+    /// What look number so and so at the clock shows instead, once.
+    shows: Option<(usize, fn(u64) -> u64)>,
+    looks: usize,
+    hears: usize,
+    waits: usize,
     pause: u64,
     starts: bool,
     /// What the Warden says, a piece for each look. None is the end.
@@ -26,6 +31,8 @@ struct Made {
     /// How many bytes of an answer come at the most, and what a read takes.
     piece: usize,
     takes: u64,
+    /// What one call takes more: the name that the log has for it, or the number of a read, a hear or a look at the Warden.
+    slow: Option<(&'static str, usize, u64)>,
     spoils: fn(usize, u64, &mut [u8]),
     /// The answer of read number so and so.
     fails: Option<(usize, i64)>,
@@ -42,6 +49,10 @@ fn made() -> Made {
         file: None,
         now: 7 * SECOND,
         stands: false,
+        shows: None,
+        looks: 0,
+        hears: 0,
+        waits: 0,
         pause: SECOND / 10,
         starts: true,
         says: [Some(&b"STAYING\n"[..]), None].into(),
@@ -54,6 +65,7 @@ fn made() -> Made {
         maps: |p, s| (p, s),
         piece: usize::MAX,
         takes: SECOND / 1000,
+        slow: None,
         spoils: |_, _, _| {},
         fails: None,
         began: 0,
@@ -64,9 +76,26 @@ fn made() -> Made {
     }
 }
 
+impl Made {
+    fn call(&mut self, name: &'static str) {
+        self.log.push(name);
+        self.lag(name, 0);
+    }
+    fn lag(&mut self, name: &'static str, n: usize) {
+        if let Some((.., long)) = self.slow.filter(|s| (s.0, s.1) == (name, n)) {
+            self.now += long;
+        }
+    }
+}
+
 impl World for Made {
     fn now(&mut self) -> u64 {
-        self.now
+        self.now += !self.stands as u64;
+        self.looks += 1;
+        match self.shows {
+            Some((n, shows)) if n == self.looks => shows(self.now),
+            _ => self.now,
+        }
     }
     fn pause(&mut self) {
         if !self.stands {
@@ -79,12 +108,14 @@ impl World for Made {
     }
     fn start(&mut self) -> bool {
         assert_eq!(self.log, [""; 0]);
-        self.log.push("start");
         self.began = self.now;
+        self.call("start");
         self.starts
     }
     fn look(&mut self) -> Seen {
         assert_eq!(self.log[0], "start");
+        self.waits += 1;
+        self.lag("look", self.waits);
         let over = match (self.dies, self.closed) {
             (Some(at), _) => self.now >= self.began + at,
             (_, Some(at)) => self.now >= at + self.lingers,
@@ -93,6 +124,8 @@ impl World for Made {
         if over { self.with.map_or(Seen::Lost, Seen::Ended) } else { Seen::Runs }
     }
     fn hear(&mut self, into: &mut [u8]) -> Heard {
+        self.hears += 1;
+        self.lag("hear", self.hears);
         match self.says.pop_front() {
             None => Heard::Nothing,
             Some(None) => Heard::End,
@@ -105,20 +138,21 @@ impl World for Made {
         }
     }
     fn attach(&mut self) -> bool {
-        self.log.push("attach");
+        self.call("attach");
         self.serves
     }
     fn open_to_write(&mut self, which: usize) -> i64 {
-        self.log.push(["write 2", "write 3"][which]);
+        self.call(["write 2", "write 3"][which]);
         self.to_write
     }
     fn open(&mut self, which: usize) -> Option<u64> {
-        self.log.push(["open 2", "open 3"][which]);
+        self.call(["open 2", "open 3"][which]);
         (self.sizes[which] != 0).then_some(self.sizes[which])
     }
     fn read(&mut self, which: usize, at: u64, into: &mut [u8]) -> i64 {
         self.reads.push((which, at, into.len()));
         self.now += self.takes;
+        self.lag("read", self.reads.len());
         if let Some((n, answer)) = self.fails {
             if self.reads.len() == n {
                 return answer;
@@ -138,7 +172,7 @@ impl World for Made {
         n as i64
     }
     fn close(&mut self) {
-        self.log.push("close");
+        self.call("close");
         self.closed = Some(self.now);
     }
 }
@@ -311,12 +345,64 @@ fn short_answers_are_put_together() {
 
 #[test]
 fn a_clock_that_stands_still_ends_every_wait() {
-    let (said, w) = void(Made { now: 0, ..made() });
-    assert_eq!((said.as_str(), w.log.len()), ("the clock cannot be read.", 0));
-    let (said, _) = void(Made { stands: true, says: VecDeque::new(), ..made() });
-    assert_eq!(said, "the clock stands still.");
+    for now in [0, u64::MAX - SECOND] {
+        let (said, w) = void(Made { now, stands: true, ..made() });
+        assert_eq!((said.as_str(), w.log.len()), ("the clock cannot be read.", 0));
+    }
+    let (said, w) = void(Made { stands: true, says: VecDeque::new(), ..made() });
+    assert_eq!((said.as_str(), w.log.len()), ("the clock stands still.", 1));
     let (said, w) = void(Made { takes: 5 * SECOND, ..made() });
     assert_eq!((said.as_str(), w.reads.len()), ("it takes too long.", 120));
+}
+
+/// A right card behind a clock that is wrong in one look only, whichever it is.
+#[test]
+fn a_clock_that_was_wrong_once_is_never_believed_again() {
+    let (_, w) = run(made());
+    let (looks, reads) = (w.looks, w.reads.len());
+    assert!(looks > reads + 10);
+    for (shows, why) in [((|_| 0) as fn(u64) -> u64, "the clock goes back."), (|now| now - SECOND / 5, "the clock goes back.")] {
+        for n in (2..=looks).filter(|n| *n < 20 || n % 23 == 0 || n + 10 > looks) {
+            let (said, w) = void(Made { shows: Some((n, shows)), ..made() });
+            assert_eq!((said.as_str(), w.looks), (why, n));
+        }
+    }
+    // The first look has nothing before it: a clock that then goes back is caught by the second.
+    let (said, w) = void(Made { shows: Some((1, |now| now + SECOND)), ..made() });
+    assert_eq!((said.as_str(), w.log.len()), ("the clock goes back.", 1));
+    let (said, w) = void(Made { shows: Some((1, |_| 0)), ..made() });
+    assert_eq!((said.as_str(), w.log.len()), ("the clock cannot be read.", 0));
+}
+
+/// Every answer is the right one, and one of them comes late.
+#[test]
+fn what_comes_late_is_no_answer() {
+    let (_, w) = run(made());
+    let (last, waits) = (w.reads.len(), w.waits);
+    for (name, n, long, calls) in [
+        ("start", 0, 60, 1),
+        ("hear", 2, 60, 1),
+        ("look", 2, 60, 1),
+        ("attach", 0, 600, 2),
+        ("write 2", 0, 600, 3),
+        ("open 3", 0, 600, 6),
+        ("read", 1, 600, 6),
+        ("read", last, 600, 6),
+        ("close", 0, 600, 7),
+        ("look", waits, 60, 7),
+    ] {
+        let (said, w) = void(Made { slow: Some((name, n, long * SECOND)), ..made() });
+        // A session that was begun is closed.
+        let closed = (2..7).contains(&calls) as usize;
+        let reads = if calls == 7 { last } else if name == "read" { n } else { 0 };
+        assert_eq!((said.as_str(), w.log.len(), w.reads.len()), ("it takes too long.", calls + closed, reads), "{name} {n}");
+    }
+    // The end of the Warden's line, and its own end, each at the last look that counts, and at the one behind it.
+    let nothing = |n| std::iter::repeat_n(Some(&b""[..]), n).chain(made().says).collect();
+    assert!(run(Made { says: nothing(597), ..made() }).0);
+    assert_eq!(void(Made { says: nothing(599), ..made() }).0, "it takes too long.");
+    assert!(run(Made { lingers: 59 * SECOND + SECOND / 2, pause: SECOND / 2, ..made() }).0);
+    assert_eq!(void(Made { lingers: 59 * SECOND + SECOND / 2 + 1000, pause: SECOND / 2, ..made() }).0, "it takes too long.");
 }
 
 #[test]

@@ -14,7 +14,7 @@ mod tests;
 pub const SECOND: u64 = 1_000_000_000;
 /// The Warden gives the owner and the card's server 10 s each to start, and 5 s for the owner's word between them and it.
 pub const STARTING: u64 = 60 * SECOND;
-/// Some 5 MB, on a bus that may be slow.
+/// The session, the sizes, and some 5 MB on a bus that may be slow.
 pub const READING: u64 = 600 * SECOND;
 /// The server's last answer, and the owner's.
 pub const ENDING: u64 = 60 * SECOND;
@@ -122,7 +122,8 @@ pub trait World {
     fn close(&mut self);
 }
 
-/// Up to when something is waited for.
+/// The one clock of the whole run, and up to when the present part of it may take. It is looked at behind every call that may
+/// block and before anything is accepted: what comes late is no answer, and a clock that was wrong once is never believed again.
 struct Until {
     end: u64,
     before: u64,
@@ -135,15 +136,29 @@ impl Until {
         Ok(Until { end, before })
     }
 
-    /// Whether there is time left.
+    /// The next part begins, if the one before it is over in time.
+    fn next(&mut self, w: &mut impl World, long: u64) -> Result<(), &'static str> {
+        self.look(w)?;
+        self.end = self.before.saturating_add(long);
+        Ok(())
+    }
+
+    /// Whether there is time left. Between two looks the kernel was called, so a clock that shows the same time stands.
     fn look(&mut self, w: &mut impl World) -> Result<(), &'static str> {
-        self.before = w.now().max(self.before);
-        if self.before < self.end { Ok(()) } else { Err("it takes too long") }
+        let now = w.now();
+        if now < self.before {
+            return Err("the clock goes back");
+        }
+        if now == self.before {
+            return Err("the clock stands still");
+        }
+        self.before = now;
+        if now < self.end { Ok(()) } else { Err("it takes too long") }
     }
 
     fn pause(&mut self, w: &mut impl World) -> Result<(), &'static str> {
         w.pause();
-        if w.now() <= self.before { Err("the clock stands still") } else { self.look(w) }
+        self.look(w)
     }
 }
 
@@ -222,19 +237,24 @@ fn all(card: &Card, room: &mut [u8], w: &mut impl World) -> Option<()> {
         void!(w, "the Warden cannot be started.");
     }
     there_is_a_card(&mut until, w)?;
+    timely!(w, until.next(w, READING));
     let read = (|| {
         if !w.attach() {
             void!(w, "the card's server cannot be reached.");
         }
-        sizes(card, w)?;
-        compare(card, room, w)
+        timely!(w, until.look(w));
+        sizes(card, &mut until, w)?;
+        compare(card, room, &mut until, w)
     })();
     w.close();
     read?;
-    let mut until = timely!(w, Until::new(w, ENDING));
+    timely!(w, until.next(w, ENDING));
     loop {
         match w.look() {
-            Seen::Ended(0) => return Some(()),
+            Seen::Ended(0) => {
+                timely!(w, until.look(w));
+                return Some(());
+            }
             Seen::Ended(n) => void!(w, "the Warden has ended with {n}."),
             Seen::Lost => void!(w, "nobody can say how the Warden ended."),
             Seen::Runs => timely!(w, until.pause(w)),
@@ -265,13 +285,15 @@ fn there_is_a_card(until: &mut Until, w: &mut impl World) -> Option<()> {
     }
 }
 
-fn sizes(card: &Card, w: &mut impl World) -> Option<()> {
+fn sizes(card: &Card, until: &mut Until, w: &mut impl World) -> Option<()> {
     for (which, part) in PARTS.iter().enumerate() {
         let e = w.open_to_write(which);
+        timely!(w, until.look(w));
         if e != READ_ONLY {
             void!(w, "partition {part} opened for writing has to answer {READ_ONLY}, and answers {e}.");
         }
         let (has, wanted) = (w.open(which), card.sectors[which] * SECTOR as u64);
+        timely!(w, until.look(w));
         if has != Some(wanted) {
             void!(w, "partition {part} has {has:?} bytes, and should have {wanted}.");
         }
@@ -279,8 +301,7 @@ fn sizes(card: &Card, w: &mut impl World) -> Option<()> {
     Some(())
 }
 
-fn compare(card: &Card, room: &mut [u8], w: &mut impl World) -> Option<()> {
-    let mut until = timely!(w, Until::new(w, READING));
+fn compare(card: &Card, room: &mut [u8], until: &mut Until, w: &mut impl World) -> Option<()> {
     let (mut places, mut bytes, mut wrong) = (0u32, 0u64, 0u32);
     for (which, part) in PARTS.iter().enumerate() {
         let size = card.sectors[which] * SECTOR as u64;
@@ -290,10 +311,10 @@ fn compare(card: &Card, room: &mut [u8], w: &mut impl World) -> Option<()> {
             let mut done = 0;
             // Each read asks for all that is wanted, so one past the end shows whether the end is kept.
             while done < asked as u64 {
-                timely!(w, until.look(w));
                 let at = place + done;
                 let want = room.len().min((asked as u64 - done) as usize);
                 let n = w.read(which, at, &mut room[..want]);
+                timely!(w, until.look(w));
                 if n < 0 || n as usize > want || n as u64 > there - done {
                     void!(w, "partition {part}, byte {at}: {want} bytes asked for, answer {n}.");
                 }

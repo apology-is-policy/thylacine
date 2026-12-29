@@ -4,12 +4,13 @@
 CARD is a new file: a partition table, a first partition for the firmware (empty, or the bytes of --boot), and two of ours. In
 those it writes the sectors that the program reads, each with bytes of its own, and leaves holes everywhere else: a wrong
 sector has the wrong bytes, whether it was written or not. WRITTEN is a new file with the one line that the RAM image takes
-as /board-read.card. This never opens a device: who puts the image on a card names the card.
+as /board-read.card. Both are made or none. This never opens a device: who puts the image on a card names the card.
 """
 import argparse
 import os
 import pathlib
 import re
+import stat
 import struct
 import sys
 
@@ -60,12 +61,23 @@ def table(extents: list[tuple[int, int, int]]) -> bytes:
     return b"\0" * 446 + rows.ljust(64, b"\0") + b"\x55\xaa"
 
 
-def make(card: pathlib.Path, written: pathlib.Path, salt: int, mib: int, boot: bytes, first_mib: int, system_mib: int) -> str:
+def firmware(boot: pathlib.Path, most: int) -> bytes:
+    # Not to wait for the other end of a pipe, which has no business here either.
+    with open(boot, "rb", opener=lambda path, flags: os.open(path, flags | os.O_NONBLOCK)) as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise ValueError(f"--boot {boot} is not a regular file")
+        got = f.read(most + 1)
+    if len(got) > most:
+        raise ValueError(f"--boot {boot} has more than the {most // MIB} MiB of the first partition")
+    return got
+
+
+def make(card: pathlib.Path, written: pathlib.Path, salt: int, mib: int, boot: pathlib.Path | None, first_mib: int, system_mib: int) -> str:
     """The last partition ends with the card, so its highest sectors have the card's highest addresses."""
     if mib < 1 or mib * MIB // SECTOR > 1 << 32:
         raise ValueError("a partition table counts 2 TiB of sectors")
-    if len(boot) > first_mib * MIB:
-        raise ValueError(f"--boot has {len(boot)} bytes, and the first partition {first_mib} MiB")
+    if first_mib < 1:
+        raise ValueError("the first partition wants 1 MiB")
     per = MIB // SECTOR
     # An odd number of sectors in one of the two, so nothing rests on a size that is round.
     system, pool = (1 + first_mib) * per, (1 + first_mib + system_mib) * per
@@ -73,7 +85,24 @@ def make(card: pathlib.Path, written: pathlib.Path, salt: int, mib: int, boot: b
     if min(count for _, _, count in extents[1:]) < LEAST:
         raise ValueError(f"each of our partitions wants {LEAST} sectors")
     line = f"salt={salt:016x} 2={extents[1][2]} 3={extents[2][2]}\n"
-    with card.open("xb") as f:
+    first = firmware(boot, first_mib * MIB) if boot else b""
+    mine = []
+    try:
+        # A name that is there already, or both names for one file, end here.
+        for path in (card, written):
+            path.open("xb").close()
+            mine.append(path)
+        fill(card, salt, mib, first, extents)
+        written.write_text(line)
+    except BaseException:
+        for path in mine:
+            path.unlink()
+        raise
+    return line
+
+
+def fill(card: pathlib.Path, salt: int, mib: int, boot: bytes, extents: list[tuple[int, int, int]]) -> None:
+    with card.open("r+b") as f:
         f.truncate(mib * MIB)
         f.write(table(extents))
         f.seek(extents[0][1] * SECTOR)
@@ -84,9 +113,6 @@ def make(card: pathlib.Path, written: pathlib.Path, salt: int, mib: int, boot: b
                 f.write(sector(salt, part, number))
         f.flush()
         os.fsync(f.fileno())
-    with written.open("x") as f:
-        f.write(line)
-    return line
 
 
 def main() -> int:
@@ -103,7 +129,7 @@ def main() -> int:
         p.error("--salt wants 16 hex digits")
     try:
         line = make(a.card, a.written, int(a.salt, 16) if a.salt else int.from_bytes(os.urandom(8), "big"), a.mib,
-                    a.boot.read_bytes() if a.boot else b"", a.first_mib, a.system_mib)
+                    a.boot, a.first_mib, a.system_mib)
     except (OSError, ValueError) as e:
         sys.exit(f"FAIL: {e}")
     print(f"{a.card}: {a.mib} MiB. {a.written}: {line}", end="")

@@ -21,11 +21,11 @@ import hostc  # noqa: E402
 
 SOURCE = hostc.ROOT / "usr/board-read/src"
 MAKER = hostc.ROOT / "tools/board-read-card.py"
-TESTS = 15
+TESTS = 17
 # Written as a call, for that refuses a name that stands twice.
 FAULTS = dict(
-    any_end_counts=("Seen::Ended(0) => return Some(())", "Seen::Ended(_) => return Some(())"),
-    does_not_wait_for_the_end=("    let mut until = timely!(w, Until::new(w, ENDING));\n    loop {", "    let mut until = timely!(w, Until::new(w, ENDING));\n    if true { return Some(()); }\n    loop {"),
+    any_end_counts=("Seen::Ended(0) => {", "Seen::Ended(_) => {"),
+    does_not_wait_for_the_end=("until.next(w, ENDING));\n", "until.next(w, ENDING));\n    if true { return Some(()); }\n"),
     does_not_close=("    w.close();\n", ""),
     closes_only_a_good_one=("    w.close();\n    read?;", "    read?;\n    w.close();"),
     any_line_will_do=("&& said[..n] == wanted[..n]", ""),
@@ -52,9 +52,16 @@ FAULTS = dict(
     other_scattered_ones=("card.word(which, u64::MAX, i)", "card.word(which, u64::MAX - 1, i)"),
     never_proven=("        if unproven && wrong == 0 {", "        if false {"),
     no_clock=(".filter(|_| before != 0)", ""),
-    waits_for_a_clock_that_stands=("if w.now() <= self.before { Err(\"the clock stands still\") } else { self.look(w) }", "self.look(w)"),
-    waits_without_end=("if self.before < self.end { Ok(()) } else { Err(\"it takes too long\") }", "Ok(())"),
-    reads_without_end=("                timely!(w, until.look(w));\n", ""),
+    waits_for_a_clock_that_stands=("if now == self.before {", "if false {"),
+    goes_back_with_the_clock=("if now < self.before {", "if false {"),
+    keeps_the_latest_time=("        let now = w.now();\n        if now < self", "        let now = w.now().max(self.before + 1);\n        if now < self"),
+    waits_without_end=("if now < self.end { Ok(()) } else { Err(\"it takes too long\") }", "Ok(())"),
+    a_new_part_forgives=("        self.look(w)?;\n        self.end", "        self.before = w.now();\n        self.end"),
+    a_late_attach=("        timely!(w, until.look(w));\n        sizes(", "        sizes("),
+    a_late_no=("        timely!(w, until.look(w));\n        if e", "        if e"),
+    a_late_size=("        timely!(w, until.look(w));\n        if has", "        if has"),
+    a_late_read=("                timely!(w, until.look(w));\n                if n < 0", "                if n < 0"),
+    a_late_end=("                timely!(w, until.look(w));\n                return Some(());", "                return Some(());"),
     no_time_to_end=("pub const ENDING: u64 = 60 * SECOND;", "pub const ENDING: u64 = 10 * SECOND;"),
     any_number=("digits.bytes().all(|b| b.is_ascii_digit()) && ", ""),
     any_salt=("salt.len() == 16 && ", ""),
@@ -91,12 +98,25 @@ def made(cards: pathlib.Path) -> None:
     cards.mkdir()
 
     def maker(card: str, line: str, *more: str) -> int:
-        return subprocess.run([sys.executable, "-B", str(MAKER), str(cards / card), str(cards / line), *more], capture_output=True).returncode
+        return subprocess.run([sys.executable, "-B", str(MAKER), str(cards / card), str(cards / line), *more], capture_output=True, timeout=hostc.PATIENCE).returncode
 
     if maker("card", "card.line", "--mib", "4096", "--system-mib", "8") or maker("other", "other.line", "--mib", "4096", "--system-mib", "8"):
         sys.exit("FAIL: the maker makes no card")
-    if not maker("card", "new.line") or not maker("new", "card.line") or not maker("small", "small.line", "--mib", "67"):
-        sys.exit("FAIL: the maker writes over a file, or makes a card that is too small")
+    os.mkfifo(cards / "pipe")
+    (cards / "long").write_bytes(b"x" * ((1 << 20) + 1))
+    before = {p.name: p.stat().st_size for p in cards.iterdir()}
+    for card, line, *more in (("card", "new.line"), ("new", "card.line"), ("new", "new"), ("new", "../cards/new"), ("small", "small.line", "--mib", "67"),
+                              ("new", "new.line", "--first-mib", "0"), ("new", "new.line", "--boot", str(cards)), ("new", "new.line", "--boot", str(cards / "pipe")),
+                              ("new", "new.line", "--boot", "/dev/zero"), ("new", "new.line", "--boot", str(cards / "none")),
+                              ("new", "new.line", "--first-mib", "1", "--boot", str(cards / "long"))):
+        if not maker(card, line, *more) or {p.name: p.stat().st_size for p in cards.iterdir()} != before:
+            sys.exit(f"FAIL: the maker takes {card} {line} {more}, or leaves something behind")
+    if maker("firm", "firm.line", "--first-mib", "2", "--boot", str(cards / "long")):
+        sys.exit("FAIL: the maker does not take the firmware")
+    with (cards / "firm").open("rb") as f:
+        f.seek(1 << 20)
+        if f.read((1 << 20) + 2) != (cards / "long").read_bytes() + b"\0":
+            sys.exit("FAIL: the firmware is not in its partition")
     maker("spoilt", "spoilt.line", "--mib", "4096", "--system-mib", "8", "--salt", (cards / "card.line").read_text()[5:21])
     if (cards / "spoilt.line").read_text() != (cards / "card.line").read_text():
         sys.exit("FAIL: the same salt makes another card")

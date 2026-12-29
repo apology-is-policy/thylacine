@@ -69,8 +69,10 @@ has to answer EROFS. Then it reads both partitions at the places of `plan` and c
 borders of sectors, a run of 1 MiB, 64 scattered sectors, and each sector whose number has one bit alone or all below it, where a lost bit of the address shows.
 A byte that is wrong on purpose has to be seen. It closes the whole session, which ends the server, and only a Warden that ends with 0 behind that makes the
 comparison count, for the owner is asked once more there. Any other end is said to be void. A read that never comes back leaves the machine without a verdict.
+The whole run has one clock, which is looked at behind each call that may block and before anything is accepted. An answer that comes late is none, and a clock
+that shows 0, an earlier time or the same time twice voids the run, whatever it shows afterwards. The start has 60 s, the session with all reads 600 s, the end 60 s.
 `tools/board-read-card.py` makes the card's image and the line for `/board-read.card` in the RAM image (a salt and the two sizes). It has the pattern and the list of
-places for itself, writes those sectors alone, and never opens a device.
+places for itself, writes those sectors alone, and never opens a device. It makes both files or none.
 
 ## Data structures
 
@@ -121,6 +123,6 @@ firmware that changes the clock between two questions is found late.
 
 `tools/test-board-owner.py --mutants`: 10 tests over the real channel and the real record, 41 planted faults.
 `tools/test-board-first.py --mutants`: 7 tests of the first program, 17 planted faults. It was not started on a machine yet.
-`tools/test-board-read.py --mutants`: 15 tests of the reader, one over a card of 4 GiB that the maker made, 38 planted faults. Not started on a machine yet.
+`tools/test-board-read.py --mutants`: 17 tests of the reader, one over a card of 4 GiB that the maker made, 45 planted faults. Not started on a machine yet.
 `tools/test-mailbox.py --mutants`: the channel, 35 faults. QEMU's firmware does not know the measured rate and the selector, so in a guest
 the owner has to refuse.
