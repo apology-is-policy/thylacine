@@ -47,6 +47,10 @@ Branch corona/hi3-port. Opus 5.6. The branch of December 24 and 25 (corona/trans
 
 **Checked so far.** halcyond's 839 host tests; a type check of the 23 programs that depend on it, with no unused code that main does not have; in a session on the Pi, on the kernel of corona/spare-pages, the scenarios ls-halcyon-wheel and ls-halcyon-menu-click whole. Of 27 planted faults the tests caught 19. Eight got past them and are owed a test or a reason: the wheel's share of a drag, the caret that leads for ever, a search that goes home without the wheel's part, the uncounted half line and styles, a still copy that forgets its place, dropped history that is still shown, and a late badge in the console's cache. Not run: the scenarios on the Mac, a review of the port.
 
+**The eight, read again (written, not yet run).** The late badge had its test; the fault script had asked for another. The wheel's share of a drag was compared between two frames that both lost it, so the test now also says where the view has to be. The others got a test of their own, or a smaller screen where the uncounted part is most of the whole. `reader_cost` is held to its own sentence there: a reader takes at most half of what is asked for.
+
+**The clipboard was empty after the compositor came back (S29-799, on main).** The verification plan of the clipboard names a restart of the renderer, and no test had one. The design says that committed contents survive it; the code made a new broker, with a new empty store, for each lane. The value and its count now go from the old lane to the next. Two scenarios are written for open rows of that plan, `ls-halcyon-clipboard-restart` and `ls-halcyon-clipboard-uploads`; neither has run. A wait of the second would never have ended while images kept coming; a fake serial line showed that before a guest did.
+
 ## 2026-12-29 -- corona: somebody has to press a key before a window gets the clipboard
 
 Branch corona/own-clipboard, after the entry of December 28. Opus 5.6. The clipboard stays off by default.

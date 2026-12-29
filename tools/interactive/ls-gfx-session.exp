@@ -44,7 +44,7 @@
 #         the loaded systems it read from /proc (N is not 0) and lands in the
 #         tile's transcript as objects ("presents objs"); two tiles.
 #   H-4d  the MENU in a session tile: `ls /lib/halcyon` typed into the shell
-#         -> objects; Esc, `b` (the previous obj run), Enter -> the verb menu
+#         -> objects; Esc, `[o` (the previous object), Enter -> the verb menu
 #         is placed by the SESSION compositor ("menu N placed ... for path");
 #         Enter picks `ls` -> "menu ran: ls -l -- '...'" typed into the tile.
 #

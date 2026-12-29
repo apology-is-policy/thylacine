@@ -2,7 +2,7 @@
 //! No Surface/EventRing or normal presentation wait is borrowed here. Public
 //! clipboard dispatch shares this owner with the native protocol adapter.
 //! All retirement callbacks finish before acknowledgement of a trusted episode.
-use halcyond::{hostbindings::{Bindings, Desired}, interaction::Interaction, paneroute::Routes, relink::Closed};
+use halcyond::{clipboard::Kept, hostbindings::{Bindings, Desired}, interaction::Interaction, paneroute::Routes, relink::Closed};
 use libhalcyon::seat_control::{Op, Participant, Snapshot};
 use libthyla_rs::{
     err::{Error, Result},
@@ -130,8 +130,9 @@ impl Link {
     /// A lane that cannot be set up is one that ended: what it opened is
     /// handed back to listen on. The coordinator ties a member to a control
     /// lane at its Join, so one whose channel never opened owes nothing past
-    /// the session's connection.
-    pub fn new(setup: Setup, principal: u32) -> core::result::Result<Self, Remains> {
+    /// the session's connection. It goes on from what the last lane `kept`, which has
+    /// that again when this one could not be set up.
+    pub fn new(setup: Setup, principal: u32, kept: &mut Kept) -> core::result::Result<Self, Remains> {
         let Setup { reservation, admission, snapshot } = setup;
         let mut remains = Remains {
             channel: None,
@@ -141,14 +142,16 @@ impl Link {
             next: 1,
             closed: Closed { control: true, session: false },
         };
-        let Ok(interaction) = Interaction::new(snapshot.registration, principal) else {
+        let Ok(interaction) = Interaction::resume(snapshot.registration, principal, kept) else {
             return Err(remains);
         };
         let Ok(channel) = Channel::open() else {
+            *kept = interaction.keep();
             return Err(remains);
         };
         remains.closed.control = false;
         let Ok(admission) = tapestry::ordered::Channel::from_file(admission) else {
+            *kept = interaction.keep();
             remains.channel = Some(channel);
             return Err(remains);
         };
@@ -171,11 +174,12 @@ impl Link {
         };
         match link.send(Op::Join) {
             Ok(()) => Ok(link),
-            Err(_) => Err(link.into_remains()),
+            Err(_) => Err(link.into_remains(kept)),
         }
     }
-    fn into_remains(self) -> Remains {
-        let Self { channel, admission, _reservation, seat, next, closed, .. } = self;
+    fn into_remains(self, kept: &mut Kept) -> Remains {
+        let Self { channel, admission, _reservation, seat, next, closed, interaction, .. } = self;
+        *kept = interaction.keep();
         Remains { channel: Some(channel), admission, _reservation, state: seat.state(), next, closed }
     }
     fn send(&mut self, op: Op) -> Result<()> {
@@ -218,10 +222,11 @@ impl Link {
     }
     /// The lane ends (vote M100): every application connection retires first,
     /// so each clipboard or interaction request in flight ends with its
-    /// connection. Nothing more is asked over the channels that remain.
-    pub fn abandon(mut self, apps: &mut impl Applications) -> Result<Remains> {
+    /// connection. Nothing more is asked over the channels that remain. What was
+    /// copied is `kept` for the next lane.
+    pub fn abandon(mut self, apps: &mut impl Applications, kept: &mut Kept) -> Result<Remains> {
         apps.retire(&mut self.interaction)?;
-        Ok(self.into_remains())
+        Ok(self.into_remains(kept))
     }
     /// Called before draining admission records. Coalescing may hide a removal,
     /// but never its new route incarnation. No app output exists yet; the app

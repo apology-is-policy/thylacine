@@ -23,6 +23,8 @@ mirrors:
   - "tools/interactive/ls-session-account.exp"
   - "tools/interactive/ls-halcyon-paste-flow.exp"
   - "tools/interactive/ls-halcyon-transcript.exp"
+  - "tools/interactive/ls-halcyon-clipboard-restart.exp"
+  - "tools/interactive/ls-halcyon-clipboard-uploads.exp"
   - "tools/interactive/ls-halcyon-paste-latency.exp"
   - "tools/interactive/ls-halcyon-pointer.exp"
   - "tools/interactive/ls-display-follow.exp (EXTINCTION: only)"
@@ -194,7 +196,7 @@ literal-mentions:
   - "tools/interactive/go8d.exp (a prose note)"
   - "tools/check-console-lines.py (exempts the base line by its text; a reword only drops the exemption, and the check then fails)"
 created: 2026-08-01
-updated: 2026-12-26
+updated: 2026-12-29
 ---
 ## The surface
 
@@ -640,6 +642,12 @@ session. It is a new mirror of the unchanged prefix.
 
 The opt-in `ls-halcyon-transcript` scenario fails on `EXTINCTION:` at every wait of its
 session. It is a new mirror of the unchanged prefix.
+
+### Clipboard restart and uploads consumers (December 29)
+
+The opt-in `ls-halcyon-clipboard-restart` and `ls-halcyon-clipboard-uploads` scenarios fail
+on `EXTINCTION:` at every wait of their sessions. They are new mirrors of the unchanged
+prefix.
 
 ### Paste-latency consumer (November 17)
 

@@ -75,6 +75,14 @@ pub struct Snapshot {
     pub length: usize,
 }
 
+/// What outlives the lane that a session's service runs on: the value, and the count of the
+/// values so far. A transfer does not.
+#[derive(Default)]
+pub struct Kept {
+    current: Rc<Vec<u8>>,
+    generation: u64,
+}
+
 pub struct Clipboard {
     session: u64,
     current: Rc<Vec<u8>>,
@@ -86,18 +94,26 @@ pub struct Clipboard {
 }
 impl Clipboard {
     pub fn new(session: u64) -> Result<Self, Failure> {
+        Self::resume(session, &mut Kept::default())
+    }
+    /// One that goes on from `kept`, which stays where it is if this fails.
+    pub fn resume(session: u64, kept: &mut Kept) -> Result<Self, Failure> {
         if session == 0 {
             return Err(Failure::Invalid);
         }
+        let Kept { current, generation } = core::mem::take(kept);
         Ok(Self {
             session,
-            current: Rc::new(Vec::new()),
-            generation: 0,
+            current,
+            generation,
             next_id: 1,
             writes: [None, None],
             reads: [None, None],
             pending_commit: None,
         })
+    }
+    pub fn keep(self) -> Kept {
+        Kept { current: self.current, generation: self.generation }
     }
     pub fn generation(&self) -> u64 {
         self.generation

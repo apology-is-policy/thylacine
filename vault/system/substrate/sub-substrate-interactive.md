@@ -25,6 +25,8 @@ code:
   - tools/interactive/ls-ut-paste.exp
   - tools/interactive/ls-halcyon-paste-flow.exp
   - tools/interactive/ls-halcyon-transcript.exp
+  - tools/interactive/ls-halcyon-clipboard-restart.exp
+  - tools/interactive/ls-halcyon-clipboard-uploads.exp
   - tools/interactive/ls-halcyon-session-media.exp
   - tools/interactive/ls-halcyon-session-short.exp
   - tools/interactive/ls-halcyon-session-dosbox.exp
@@ -128,6 +130,18 @@ parts, and wants them found and copied as two characters. A search is live and s
 for each key of its text, so `look_for` awaits one answer a key, and `row_of` goes on to the
 newest match (`G`, the search, `N`), for legs print the same numbers again. It ran green on
 2026-12-25.
+
+`ls-halcyon-clipboard-restart` boots that bake too, with the compositor's lever of
+`ls-halcyon-session-restart` armed. It copies a line, lets the compositor die, and wants the
+line from a process started after that and in the prompt of the shell from before; a second
+copy has to be the next value of the clipboard and not the first of a new count.
+
+`ls-halcyon-clipboard-uploads` needs the qualification service and an ordinary kernel. Two
+tiles run View without end, one image after another, so both of the service's places for
+uploads are in use; in a third tile ten texts are put on the clipboard and read back, and the
+tile's history of more than 100,000 bytes is copied. Its `until` counts the images of each
+tile while it waits, so the run says how much went on beside the clipboard. Neither of the
+two has run yet.
 
 A bounded wait with a braced block goes through `lc_within`. `expect -timeout N {arms}`
 reads the block as one pattern and arms nothing, so it waits out its time and returns,

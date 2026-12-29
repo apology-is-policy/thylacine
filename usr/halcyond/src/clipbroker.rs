@@ -9,7 +9,7 @@
 //! A graphical focus loss records an epoch boundary for an outstanding Get or
 //! Commit: an earlier admitted decision may finish, but a later one cannot use
 //! focus that returned in the meantime. Controller loss/SAK cancels immediately.
-use crate::clipboard::{Clipboard, CommitTicket, Owner, ReadTicket, Snapshot};
+use crate::clipboard::{Clipboard, CommitTicket, Kept, Owner, ReadTicket, Snapshot};
 use alloc::vec::Vec;
 use libhalcyon::{
     interaction_control::{Op, Reply, Request},
@@ -71,13 +71,19 @@ const _: () = assert!(core::mem::size_of::<Broker>() <= 1024);
 
 impl Broker {
     pub fn new(session: u64) -> Result<Self, Failure> {
+        Self::resume(session, &mut Kept::default())
+    }
+    pub fn resume(session: u64, kept: &mut Kept) -> Result<Self, Failure> {
         Ok(Self {
-            store: Clipboard::new(session)?,
+            store: Clipboard::resume(session, kept)?,
             session,
             seat: None,
             next: 1,
             pending: None,
         })
+    }
+    pub fn keep(self) -> Kept {
+        self.store.keep()
     }
     pub fn generation(&self) -> u64 {
         self.store.generation()

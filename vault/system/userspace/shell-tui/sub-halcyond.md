@@ -235,7 +235,13 @@ verdict waits for it, and one from an older epoch is dropped: the coordinator
 forgets a member with no control lane when its connection goes. A fresh `Link`
 joins; until joined it admits nothing. One that cannot be made hands back what
 it opened and waits for the same verdict; a control channel that never opened
-counts as closed, for the same reason. kaua-term-probe compiles `relink.rs`
+counts as closed, for the same reason. **What was copied goes from lane to lane**
+(S29-799): `Link::abandon` leaves the clipboard's value and its count in `serve_owner`'s
+`clipboard::Kept`, the next `Link::new` takes them from there (`Interaction::resume`),
+and a link that cannot be made gives them back. A transfer ends with its lane. Until
+December 29 each lane began with an empty clipboard. Host test
+`what_was_copied_outlives_the_lane_and_a_transfer_does_not`; in a guest
+`ls-halcyon-clipboard-restart`. kaua-term-probe compiles `relink.rs`
 by path beside `paneplace.rs`. Host tests
 `a_lane_that_heard_both_ends_close_owes_nothing_whatever_the_session_knows`,
 `the_sessions_own_ring_answers_for_the_sessions_connection`,

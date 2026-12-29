@@ -1473,8 +1473,10 @@ fn serve_owner(
         .map_err(|_| Error::NoMemory)?;
     // From here: a Link that does not come up may have sent its Join.
     shared.may_owe.store(setup.is_some(), core::sync::atomic::Ordering::Release);
+    // What was copied, while no lane has it.
+    let mut kept = halcyond::clipboard::Kept::default();
     let mut seat = match setup {
-        Some(s) => Some(crate::session_seat::Link::new(s, shared.principal).map_err(|_| Error::Io)?),
+        Some(s) => Some(crate::session_seat::Link::new(s, shared.principal, &mut kept).map_err(|_| Error::Io)?),
         None => None,
     };
     const BRING_UP_NS: u64 = 4_000_000_000;
@@ -1578,7 +1580,7 @@ fn serve_owner(
         if relink.outlived(epoch) {
             if let Some(s) = seat.take() {
                 let routes = shared.mail.lock().routes;
-                remains = Some(s.abandon(&mut Applications { conns: &mut conns, pool: &mut pool, routes })?);
+                remains = Some(s.abandon(&mut Applications { conns: &mut conns, pool: &mut pool, routes }, &mut kept)?);
             }
             relink.ended(libthyla_rs::time::monotonic_ns());
         }
@@ -1596,7 +1598,7 @@ fn serve_owner(
             if let Some((e, setup)) = pending {
                 if relink.may_install(e, epoch) {
                     relink.installed(e);
-                    match crate::session_seat::Link::new(setup, shared.principal) {
+                    match crate::session_seat::Link::new(setup, shared.principal, &mut kept) {
                         Ok(link) => {
                             shared.may_owe.store(link.may_owe(), core::sync::atomic::Ordering::Release);
                             seat = Some(link);
@@ -1624,7 +1626,7 @@ fn serve_owner(
             shared.may_owe.store(s.may_owe(), core::sync::atomic::Ordering::Release);
             if pumped.is_err() {
                 if let Some(s) = seat.take() {
-                    remains = Some(s.abandon(&mut Applications { conns: &mut conns, pool: &mut pool, routes })?);
+                    remains = Some(s.abandon(&mut Applications { conns: &mut conns, pool: &mut pool, routes }, &mut kept)?);
                 }
                 relink.ended(libthyla_rs::time::monotonic_ns());
                 continue;

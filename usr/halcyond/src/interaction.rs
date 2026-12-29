@@ -6,7 +6,7 @@
 //! does. Transport storage still follows Channel's separate CQE/drop discipline.
 //! No kernel peer sampling or application wire dispatch is performed here.
 use crate::{
-    clipboard::Owner,
+    clipboard::{Kept, Owner},
     clipbroker::{Broker, Completed, Target, ADMISSION_MS},
     controllers::{Controllers, ModeReport, Modes, Peer, RouteKey, Terminal},
 };
@@ -56,14 +56,23 @@ const _: () = assert!(core::mem::size_of::<Interaction>() <= 18 * 1024);
 
 impl Interaction {
     pub fn new(session: u64, principal: u32) -> Result<Self, Failure> {
+        Self::resume(session, principal, &mut Kept::default())
+    }
+    /// The next lane's: what was copied on the last one, `kept`, is still the value. If this
+    /// fails, `kept` has it as before.
+    pub fn resume(session: u64, principal: u32, kept: &mut Kept) -> Result<Self, Failure> {
         Ok(Self {
             controllers: Controllers::new(session, principal)?,
-            broker: Broker::new(session)?,
+            broker: Broker::resume(session, kept)?,
             normal: None,
             flight: None,
             closed: false,
             parked: false,
         })
+    }
+    /// The lane is over: what the next one goes on from.
+    pub fn keep(self) -> Kept {
+        self.broker.keep()
     }
     fn idle(&self) -> Result<(), Failure> {
         if self.flight.is_some() {
@@ -672,6 +681,27 @@ mod tests {
         assert_eq!(i.put(b"closed".to_vec()), Err(Failure::Denied));
         assert_eq!(i.generation(), 2);
     }
+    /// A compositor that is started anew gets another lane, with a number of its own.
+    #[test]
+    fn what_was_copied_outlives_the_lane_and_a_transfer_does_not() {
+        let mut i = owner();
+        let s = register(&mut i);
+        copy(&mut i, s, b"one");
+        copy(&mut i, s, b"two");
+        let staged = stage(&mut i, s, b"never committed");
+        let mut kept = i.keep();
+        assert!(Interaction::resume(0, 1000, &mut kept).is_err(), "premise: no session has the number 0");
+        let mut i = Interaction::resume(2, 1000, &mut kept).unwrap();
+        assert_eq!(i.generation(), 2, "a program that knew the value knows it still");
+        assert_eq!(Interaction::resume(3, 1000, &mut kept).unwrap().generation(), 0, "one lane took it");
+        i.seat(Some(2));
+        let s = register(&mut i);
+        assert_eq!(i.cancel_transfer(peer(), s, staged), Ok(false), "it went with its lane");
+        assert_eq!(read(&mut i, s), (2, b"two".to_vec()));
+        copy(&mut i, s, b"three");
+        assert_eq!(read(&mut i, s), (3, b"three".to_vec()));
+    }
+
     #[test]
     fn the_sessions_own_copy_goes_before_what_an_application_waits_for() {
         let mut i = owner();

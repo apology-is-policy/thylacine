@@ -3711,8 +3711,8 @@ mod tests {
         assert!(d.t.inspect() && d.t.insp().is_some());
     }
 
-    /// What is asked for before a reader begins is more than that takes, whatever
-    /// the history is made of.
+    /// What is asked for before a reader begins is twice what that takes, or more, whatever
+    /// the history is made of: the other half is for their first keys.
     #[test]
     fn a_reader_takes_no_more_than_was_asked_for() {
         let z = |s: &str| alloc::format!("\x1b]1936;v1;{s}\x1b\\");
@@ -3730,14 +3730,17 @@ mod tests {
             ("a table", open.clone() + &z("table;cols=llllllll") + &(z("row") + &(z("cell") + "x" + &z("/cell") + "  ").repeat(8) + &z("/row") + "\r\n").repeat(22)),
         ];
         let sheet = daylight_sheet(100);
-        for (what, bytes) in said {
-            let mut d = Desk::new(&sheet, 80, 24, (900, 500), bytes.as_bytes());
-            let asked = d.t.reader_cost();
-            let (r, most, _) = crate::short::peak(|| d.t.copied());
-            assert!(most > 0 && most <= asked as isize, "{what}: {most} of {asked}");
-            d.t.begin(r);
-            let (_, most, _) = crate::short::peak(|| d.keys("kkgg"));
-            assert!(most > 0, "premise: a frame and keys take memory, {what}");
+        for (what, bytes) in &said {
+            for (cols, rows) in [(80, 24), (20, 4)] {
+                let mut d = Desk::new(&sheet, cols, rows, (900, 500), bytes.as_bytes());
+                let asked = d.t.reader_cost() as isize;
+                let (r, most, _) = crate::short::peak(|| d.t.copied());
+                std::println!("{what}, {cols}x{rows}: {most} of {asked}, {} %", 100 * most / asked);
+                assert!(most > 0 && most <= asked / 2, "{what}, {cols}x{rows}: {most} of {asked}");
+                d.t.begin(r);
+                let (_, most, _) = crate::short::peak(|| d.keys("kkgg"));
+                assert!(most > 0, "premise: a frame and keys take memory, {what}");
+            }
         }
     }
 
@@ -4822,11 +4825,111 @@ mod tests {
                 let at = alloc::format!("seed {seed}, step {k}, from {was} to {to}, view {h}, the caret from row {row}");
                 let [a, b] = both.each_ref().map(|r| (r.su, r.t.insp().unwrap().caret()));
                 assert_eq!((one.0, a), (two.0, b), "{at}");
+                assert_eq!(b.0, to2.min(b.0 + two.0.max(0)), "{at}: a notch moves the view by its step");
                 let differ = (0..h).find(|&y| one.1[y * w..][..w] != two.1[y * w..][..w]);
                 assert_eq!(differ, None, "{at}: row {differ:?} of the view");
             }
         }
         assert!(above > 40 && below > 40 && within > 5, "premise: {above} {below} {within}");
+    }
+
+    /// Of the view and the caret, the one that was moved last has its way when the tile gets
+    /// lower: after the wheel the view stands and the caret comes along, after a key the view
+    /// goes to the caret.
+    #[test]
+    fn a_lower_tile_shows_what_was_moved_last() {
+        let (w, h) = (600usize, 300usize);
+        for (n, sheet) in both_profiles().iter().enumerate() {
+            let mut gs = GlyphSource::new_vendored(1024);
+            let step = 3 * gs.mono_cell().1;
+            let mut r = Seat::new(40, 8, sheet);
+            r.hears(&(0..300).map(|i| alloc::format!("{i}\r\n")).collect::<String>());
+            r.t.inspect();
+            r.sees(0, (w, h), &mut gs, sheet);
+            for by_wheel in [true, false] {
+                let at = alloc::format!("profile {n}, the wheel last: {by_wheel}");
+                go_row(&mut r.t, 150);
+                r.sees(r.su, (w, h), &mut gs, sheet);
+                let to = if by_wheel { r.su + 2 * step } else { r.su };
+                if !by_wheel {
+                    go_row(&mut r.t, 156);
+                }
+                let top = r.sees(to, (w, h), &mut gs, sheet).0;
+                let row = r.t.insp().unwrap().caret().0;
+                assert_eq!(row, if by_wheel { 150 } else { 156 }, "premise, {at}: it shows");
+                let (y, _) = caret_at(&mut r.t, sheet, &mut gs);
+                assert!(y > step, "premise, {at}: at {y}, under what will show");
+                let now = r.sees(r.su, (w, step as usize), &mut gs, sheet).0;
+                let caret = r.t.insp().unwrap().caret().0;
+                assert_eq!((now == top, caret == row), (by_wheel, !by_wheel), "{at}: the view from {top} to {now}, the caret on {caret}");
+                let (y, lh) = caret_at(&mut r.t, sheet, &mut gs);
+                assert!(y >= 0 && y + lh <= step, "{at}: the caret at {y}, {lh} high");
+            }
+        }
+    }
+
+    /// A search text given up takes the view back to where that was asked for; a notch that
+    /// comes before the frame which shows that, on whichever side of the key, counts from there.
+    #[test]
+    fn a_notch_beside_a_search_given_up_counts_from_home() {
+        let (w, h) = (600usize, 300usize);
+        for (n, sheet) in both_profiles().iter().enumerate() {
+            let mut gs = GlyphSource::new_vendored(1024);
+            let step = 3 * gs.mono_cell().1;
+            let mut r = Seat::new(40, 8, sheet);
+            r.hears(&(0..300).map(|i| alloc::format!("{i}\r\n")).collect::<String>());
+            r.t.inspect();
+            r.sees(0, (w, h), &mut gs, sheet);
+            for (k, by) in [step, -step, 0].into_iter().flat_map(|by| [(0, by), (1, by)]) {
+                go_row(&mut r.t, 150);
+                r.sees(r.su, (w, h), &mut gs, sheet);
+                let home = r.su;
+                press(&mut r.t, "/250", sheet, &mut gs);
+                r.sees(r.su, (w, h), &mut gs, sheet);
+                let there = r.su;
+                assert!((home - there).abs() > h as i32, "premise: from {home} to {there}");
+                if k == 0 {
+                    press(&mut r.t, "\x1b", sheet, &mut gs);
+                    r.sees(there + by, (w, h), &mut gs, sheet);
+                } else {
+                    wheel(&mut r.t, there, there + by);
+                    r.su = there + by;
+                    press(&mut r.t, "\x1b", sheet, &mut gs);
+                    r.sees(r.su, (w, h), &mut gs, sheet);
+                }
+                assert_eq!(r.su, home + by, "profile {n}, the key {}: from {there}", ["first", "last"][k]);
+            }
+        }
+    }
+
+    /// Who begins to read finds the view where it stood, on the screen or in the history,
+    /// also when the program has spoken since the last frame.
+    #[test]
+    fn a_reader_begins_in_the_view_that_was_shown() {
+        let (w, h) = (264usize, 100usize);
+        for (n, sheet) in both_profiles().iter().enumerate() {
+            let mut gs = GlyphSource::new_vendored(1024);
+            let [mut screen, mut history] = [0; 2];
+            for up in 1..=30 {
+                for said in [0, 1, 3, 20] {
+                    let mut r = Seat::new(40, 14, sheet);
+                    let line = |i: i32| alloc::format!("{i} {}\r\n", "long ".repeat((i % 3) as usize * 6));
+                    r.hears(&(0..40).map(line).collect::<String>());
+                    r.sees(0, (w, h), &mut gs, sheet);
+                    let top = r.sees(up * 17, (w, h), &mut gs, sheet).0;
+                    match r.t.held.expect("premise: held").at {
+                        Place::Row { .. } => screen += 1,
+                        Place::Line(_) => history += 1,
+                        Place::Tail { .. } => unreachable!("nobody reads"),
+                    }
+                    r.hears(&(40..40 + said).map(line).collect::<String>());
+                    assert!(r.t.inspect());
+                    let now = r.sees(r.su, (w, h), &mut gs, sheet).0;
+                    assert_eq!(now, top, "profile {n}, {} px up, {said} lines since", up * 17);
+                }
+            }
+            assert!(screen > 20 && history > 20, "premise: {screen} {history}");
+        }
     }
 
     /// Where the caret goes with the wheel: nowhere from a line that shows whole or fills the
@@ -9021,6 +9124,7 @@ mod tests {
         assert!(blocks > 30, "premise: it all fits");
         t.inspect();
         assert!(t.scrollback.frozen_blocks().len() < blocks, "the oldest went for the copies");
+        assert_eq!(view(&t).scrollback.blocks_dropped(), t.scrollback.blocks_dropped(), "and from the view with them");
         let held = t.insp().unwrap().cost(&view(&t).scrollback);
         assert!(t.scrollback.stored_cost() + held <= stored);
         t.leave_inspection();

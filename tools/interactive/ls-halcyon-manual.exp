@@ -57,7 +57,7 @@
 #      control), then each key must change it; `p` returns to typing; Escape in
 #      a full-screen program never opens Normal mode (its control: the same
 #      Escape on the ordinary screen did).
-#  11. [Objects] `w` / `b` step between objects, Enter opens the object's menu,
+#  11. [Objects] `]o` / `[o` step between objects, Enter opens the object's menu,
 #      Escape closes it without running anything, and a click on the object
 #      opens the same menu, whose first command runs on exactly that object.
 #      [History] Super+K reaches the rail's owner and leaves no history rows.
