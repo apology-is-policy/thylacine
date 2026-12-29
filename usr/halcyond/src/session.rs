@@ -38,6 +38,7 @@ use halcyond::session_init;
 use halcyond::tile::Tile;
 use halcyond::tile::{selection_bands, selection_mark, Bands, Mark, GRID_KEY};
 use halcyond::tiles::{plan_tiles, when_none_is_left, Next, Seen};
+use halcyond::turns::{Turn, Turns};
 use kaua_term::wire::{encode_input, parse_record, FrameDecoder, Input};
 use kaua_term::{Record, ScreenMode};
 use libhalcyon::scale;
@@ -350,6 +351,8 @@ struct SessionTile {
     /// The wheel moved the view in Normal mode, from here, and the cursor has yet
     /// to follow.
     wheeled: Option<i32>,
+    /// Whose turn it is in Normal mode, and the event that waits for the next frame.
+    turns: Turns<tapestry::Event>,
     /// The pointer's last surface position (a BTN event carries none).
     ptr: (i32, i32),
     /// None = live; Some(code) = the child is gone. Under the legacy
@@ -530,6 +533,7 @@ impl SessionTile {
             trail_painted: String::new(),
             scroll_up: 0,
             wheeled: None,
+            turns: Turns::new(),
             ptr: (0, 0),
             exit: None,
             fate: Fate::Live,
@@ -639,9 +643,39 @@ impl SessionTile {
         }
         if self.mode == Mode::Normal {
             self.wheeled.get_or_insert(self.scroll_up);
+            self.turns.owes(Turn::Wheel);
+        }
+        if self.scroll_up == 0 {
+            self.tile.let_go();
         }
         self.scroll_up = to;
         self.dirty = true;
+    }
+
+    /// Whether `e` waits for the next frame, which is to show what came before
+    /// it: then it is kept, and read again behind that. A tile without pixels has
+    /// no frame to wait for.
+    fn waits(&mut self, e: &tapestry::Event) -> bool {
+        if self.mode != Mode::Normal || !self.drawable() {
+            return false;
+        }
+        let turn = match e.kind {
+            TEV_SCROLL => Turn::Wheel,
+            TEV_KEY if normal_key(e.code, e.rune, e.mods & MOD_SHIFT != 0) == NormalAct::Act => Turn::Place,
+            TEV_KEY => Turn::Key,
+            _ => return false,
+        };
+        let waits = self.turns.waits(turn);
+        if waits {
+            self.turns.keep(*e);
+        }
+        waits
+    }
+
+    /// The surface is gone, and with it what came on it and still waits.
+    fn drop_surface(&mut self) {
+        self.surf = None;
+        self.turns = Turns::new();
     }
 
     /// The cursor goes where the wheel took the view. Before anything asks for
@@ -653,11 +687,19 @@ impl SessionTile {
         self.refresh_flat();
         let (w, h) = (self.surf_w() as usize, self.surf_h() as usize);
         if let Some(s) = self.sel.as_mut() {
-            let to = self.tile.follow(w, h, gs, sheet, was, &mut self.scroll_up, &self.flat, s.cursor());
-            if to != s.cursor() {
+            let run = s.run().and_then(|_| selection_mark(&self.tile.scrollback, &self.flat, s));
+            if let Some(to) = self.tile.follow(w, h, gs, sheet, was, &mut self.scroll_up, &self.flat, s.cursor(), run) {
                 s.go(to);
             }
         }
+    }
+
+    /// Behind a key that moved the cursor.
+    fn cursor_went(&mut self) {
+        if self.sel.as_ref().is_some_and(|s| self.tile.at_the_end(&self.flat, s.cursor())) {
+            self.scroll_up = 0;
+        }
+        self.dirty = true;
     }
 
     /// Back to Insert: the prompt, re-anchored at the bottom.
@@ -666,6 +708,8 @@ impl SessionTile {
         self.sel = None;
         self.scroll_up = 0;
         self.dirty = true;
+        // A key that still waits was meant for this mode, not for the program.
+        self.turns = Turns::new();
         #[cfg(feature = "test-mode")]
         say!("halcyond: session tile leaf={} insert mode", self.leaf);
     }
@@ -687,12 +731,10 @@ impl SessionTile {
                 self.mode = Mode::Normal;
                 self.flat_seq = u64::MAX;
                 self.refresh_flat();
-                // The cursor starts on the grid's cursor row -- the prompt --
+                // The cursor starts on the screen's cursor row -- the prompt --
                 // not the screen's last (usually blank) row.
                 let n = self.flat.len();
-                let (crow, _, _) = self.tile.grid.cursor();
-                let grid_rows = self.tile.grid.dims().1;
-                let cursor = (n.saturating_sub(grid_rows) + crow).min(n.saturating_sub(1));
+                let cursor = (self.flat.hist() + self.tile.cursor_row()).min(n.saturating_sub(1));
                 self.sel = Some(Sel::at(
                     cursor,
                     Stamp::of(&self.tile.scrollback, &self.flat),
@@ -710,7 +752,7 @@ impl SessionTile {
                 say!(
                     "halcyond: session tile leaf={} history {} rows",
                     self.leaf,
-                    n.saturating_sub(grid_rows)
+                    self.flat.hist()
                 );
             }
             return None;
@@ -726,13 +768,13 @@ impl SessionTile {
                 if let Some(s) = self.sel.as_mut() {
                     s.mv(-k, n);
                 }
-                self.dirty = true;
+                self.cursor_went();
             }
             NormalAct::ScrollHalfPage(k) => {
                 if let Some(s) = self.sel.as_mut() {
                     s.mv(-k * page_rows, n);
                 }
-                self.dirty = true;
+                self.cursor_went();
             }
             NormalAct::Top => {
                 if let Some(s) = self.sel.as_mut() {
@@ -744,7 +786,7 @@ impl SessionTile {
                 if let Some(s) = self.sel.as_mut() {
                     s.go(n.saturating_sub(1));
                 }
-                self.dirty = true;
+                self.cursor_went();
             }
             NormalAct::ToggleSelect if e.value == 1 => {
                 if let Some(s) = self.sel.as_mut() {
@@ -1016,6 +1058,7 @@ impl SessionTile {
             return Ok(()); // retain semantic dirtiness while pixels are absent
         }
         self.dirty = false;
+        self.turns.painted();
         let (sw, sh) = (self.surf_w() as usize, self.surf_h() as usize);
         if self.mode == Mode::Normal {
             self.follow_wheel(gs, sheet);
@@ -2638,7 +2681,8 @@ pub fn run(home: Option<String>) -> i64 {
             for (&leaf, t) in tiles.iter_mut() {
                 loop {
                     let Some(surf) = t.surf.as_mut() else { break };
-                    match surf.poll_event() {
+                    match t.turns.next().map_or_else(|| surf.poll_event(), |e| Ok(Some(e))) {
+                        Ok(Some(e)) if t.waits(&e) => break,
                         Ok(Some(e)) => match {
                             #[cfg(feature = "test-mode")]
                             if !lat.is_open() {
@@ -2688,6 +2732,9 @@ pub fn run(home: Option<String>) -> i64 {
                                 if modal {
                                     if let Some(req) = t.normal_input(&e, &rules, &sheet, &mut gs) {
                                         menu_req = Some((leaf, req));
+                                    }
+                                    if t.dirty {
+                                        t.turns.owes(Turn::Key);
                                     }
                                 } else if let Some(kev) = map_key(e.code, e.rune, e.mods, e.value) {
                                     wire_out.clear();
@@ -2750,7 +2797,10 @@ pub fn run(home: Option<String>) -> i64 {
                             TEV_FOCUS | TEV_LAYOUT => relayout = true,
                             _ => {}
                         },
-                        Ok(None) => break,
+                        Ok(None) => {
+                            t.turns.all_read();
+                            break;
+                        }
                         Err(TapError::Gone) => {
                             gone = true;
                             break;
@@ -3837,7 +3887,7 @@ fn session_gone(
         p.compositor_gone();
     }
     for t in tiles.values_mut() {
-        t.surf = None;
+        t.drop_surface();
     }
     *chrome = chromeset::ChromeSet::new(ring.clone());
     *menus = menuset::MenuSet::new(ring.clone());
@@ -3857,7 +3907,7 @@ fn surface_lost(tiles: &mut BTreeMap<u32, SessionTile>, places: &mut Option<Pane
         return;
     };
     let key = relayout::free_waiting_key(|k| tiles.contains_key(&k));
-    t.surf = None;
+    t.drop_surface();
     t.sized = false;
     t.leaf = key;
     if let Some(p) = places.as_mut() {
@@ -3995,7 +4045,7 @@ fn reattach_session(
         Ok(x) => x,
         Err(e) => {
             for t in tiles.values_mut() {
-                t.surf = None;
+                t.drop_surface();
             }
             return Err(e);
         }
@@ -4323,7 +4373,7 @@ fn rebuild(
                 }
                 None => {
                     say!("halcyond: tile {} lost its pane; it is placed anew", old);
-                    t.surf = None;
+                    t.drop_surface();
                 }
             }
         }
