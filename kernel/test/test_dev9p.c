@@ -47,6 +47,7 @@
 
 #include "../../mm/phys.h"             // the user pool, full
 #include "../../mm/slub.h"             // kmalloc (the wb heap scratch)
+#include "../../arch/arm64/exception.h"
 #include "../../arch/arm64/uart.h"
 
 // File-scope fixtures: neither fits the 16 KiB test thread stack. The client
@@ -159,6 +160,7 @@ static u32  g_ga_gid = 0x5678u;      // F-5: the gid every Rgetattr reports
 static u32  g_ga_fail_ecode;         // != 0: every Tgetattr answers Rlerror(ecode)
 static struct Proc *g_ga_kill_proc;  // marked dying as the next Tgetattr is answered
 static u64  g_ga_gen;                // B-3h: the generation every Rgetattr reports
+static bool g_ga_follows;            // the file is as long as the Twrites made it, and its mtime is their count
 static u32  g_tgetattr_seen;         // B-3h: Tgetattrs since the last lock_wire_reset
 static u64  g_tgetattr_mask;         // B-3h: the last Tgetattr's request mask
 static u32  g_tgetattr_fid;          // the last Tgetattr's fid
@@ -788,10 +790,13 @@ static int dev9p_responder(void *ctx, const u8 *req, size_t req_len,
           resp[o + 2] = (u8)(g >> 16); resp[o + 3] = (u8)(g >> 24); o += 4; }
         resp[o] = 1; o += 8;                                 // nlink = 1
         o += 8;                                              // rdev = 0
-        resp[o] = 0x00; resp[o + 1] = 0x01; o += 8;          // size = 0x100
+        { u64 n = g_ga_follows ? g_twrite_total : 0x100u;    // size
+          for (int b = 0; b < 8; b++) resp[o + b] = (u8)(n >> (8 * b));
+          o += 8; }
         resp[o] = 0x00; resp[o + 1] = 0x10; o += 8;          // blksize = 4096
         resp[o] = 1; o += 8;                                 // blocks = 1
-        o += 8 * 8;                                          // a/m/c/b times = 0
+        if (g_ga_follows) resp[o + 2 * 8] = (u8)g_twrite_seen;   // mtime_sec, behind atime's two
+        o += 8 * 8;                                          // a/m/c/b times
         for (int b = 0; b < 8; b++) resp[o + b] = (u8)(g_ga_gen >> (8 * b));
         o += 8 + 8;                                          // gen; data_version = 0
         (void)o;                                             // o == total here
@@ -9190,6 +9195,102 @@ void test_dev9p_wb_fstat_staged_size(void) {
     wb_test_end(root);
 }
 
+// The writer's own fstat is told the time behind its writes, and it stands still until the
+// next one. SEEK_END asks for the size alone and leaves the bytes held.
+void test_dev9p_wb_fstat_tells_the_time_behind_the_run(void) {
+    struct Proc *p = current_thread()->proc;
+    u8 *chunk = wb_scratch();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    for (u32 k = 0; k < 2048; k++) chunk[k] = wb_pat(k);
+    for (u32 i = 0; i < 2; i++) {
+        struct Spoor *root = NULL;
+        struct Spoor *f = wb_make_created(&root);
+        TEST_ASSERT(f != NULL, "create");
+        spoor_ref(f);
+        hidx_t h = handle_alloc(p, KOBJ_SPOOR, RIGHT_WRITE, f);
+        if (h < 0) spoor_clunk(f);
+        wb_wire_reset();
+        g_twrite_pat_on = true;
+        g_ga_follows = true;
+        struct t_stat one = {0}, two = {0}, end = {0};
+        long w0 = dev9p.write(f, chunk, 1536, 0);
+        s64  r1 = -1;
+        if (i == 0) r1 = sys_fstat_for_proc(p, (u64)h, &one);
+        else {
+            struct exception_context ctx;
+            for (int k = 0; k < 31; k++) ctx.regs[k] = 0;
+            ctx.regs[8] = SYS_LSEEK;
+            ctx.regs[0] = (u64)h;
+            ctx.regs[2] = T_SEEK_END;
+            TEST_SYSCALL_DISPATCH(&ctx);
+            r1 = (s64)ctx.regs[0];
+        }
+        u32  sent1 = g_twrite_seen, len1 = dev9p_priv_of(f)->wb_len;
+        long w1 = i ? 0 : dev9p.write(f, chunk + 1536, 512, 1536);
+        u32  sent2 = g_twrite_seen, len2 = dev9p_priv_of(f)->wb_len;
+        s64  r2 = sys_fstat_for_proc(p, (u64)h, &two);
+        u32  sent3 = g_twrite_seen;
+        int  sync = dev9p.fsync(f, 0);
+        s64  r3 = sys_fstat_for_proc(p, (u64)h, &end);
+        u32  sent4 = g_twrite_seen;
+        if (h >= 0) handle_close(p, h);
+        spoor_clunk(f);
+        bool pat = g_twrite_pat_ok;
+        g_ga_follows = false;
+        wb_test_end(root);
+
+        TEST_ASSERT(h >= 0, "a descriptor");
+        TEST_EXPECT_EQ((u64)w0, 1536ull, "the write is held");
+        TEST_EXPECT_EQ(r1, i ? 1536ll : 0ll, i ? "SEEK_END answers the length with it" : "the fstat answers");
+        TEST_EXPECT_EQ((u64)sent1, i ? 0ull : 1ull, i ? "and sends nothing" : "behind the run");
+        TEST_EXPECT_EQ((u64)len1, i ? 1536ull : 0ull, i ? "it is held as before" : "nothing is held");
+        if (i == 0) {
+            TEST_EXPECT_EQ(one.size, 1536ull, "the size has every byte");
+            TEST_EXPECT_EQ(one.mtime_sec, 1ull, "and the time is the one behind them");
+            TEST_EXPECT_EQ((u64)w1, 512ull, "the next write");
+            TEST_EXPECT_EQ((u64)sent2, 1ull, "is held again");
+            TEST_EXPECT_EQ((u64)len2, 512ull, "as a run");
+        }
+        TEST_EXPECT_EQ(r2, 0ll, "the next fstat answers");
+        TEST_EXPECT_EQ((u64)sent3, i ? 1ull : 2ull, "behind it");
+        TEST_EXPECT_EQ(two.size, i ? 1536ull : 2048ull, "with all of it");
+        TEST_EXPECT_EQ((u64)(s64)sync, 0ull, "an fsync");
+        TEST_EXPECT_EQ((u64)sent4, (u64)sent3, "finds nothing to send");
+        TEST_EXPECT_EQ(r3, 0ll, "and an fstat behind it");
+        TEST_EXPECT_EQ(end.mtime_sec, two.mtime_sec, "has the time that the one before was told");
+        TEST_EXPECT_EQ(end.mtime_sec, (u64)sent3, "PREMISE: the server's clock goes with the writes");
+        TEST_ASSERT(pat, "every byte as written");
+    }
+}
+
+// A run that the server refuses while its writer asks for the times: the fstat answers with
+// what the file has, and the writer's next write is told.
+void test_dev9p_wb_fstat_leaves_a_refusal_to_the_writer(void) {
+    struct Spoor *root = NULL;
+    struct Spoor *f = wb_make_created(&root);
+    TEST_ASSERT(f != NULL, "create");
+    u8 *chunk = wb_scratch();
+    TEST_ASSERT(chunk != NULL, "scratch");
+    wb_wire_reset();
+    g_ga_follows = true;
+    long w0 = dev9p.write(f, chunk, 512, 0);
+    g_twrite_fail_ecode = T_E_NOSPC;
+    struct t_stat st = {0};
+    int  sr = dev9p.stat_landed(f, &st);
+    u32  left = dev9p_priv_of(f)->wb_len, unasked = g_twrite_fail_ecode;
+    long w1 = dev9p.write(f, chunk, 512, 512);
+    g_twrite_fail_ecode = 0;
+    (void)d9_close(f);
+    g_ga_follows = false;
+    wb_test_end(root);
+
+    TEST_EXPECT_EQ((u64)w0, 512ull, "the write is held");
+    TEST_EXPECT_EQ((u64)unasked, 0ull, "PREMISE: the server refused the run");
+    TEST_EXPECT_EQ((u64)(s64)sr, 0ull, "the fstat answers");
+    TEST_EXPECT_EQ((u64)left, 0ull, "nothing is held any more");
+    TEST_EXPECT_EQ((u64)w1, (u64)(s64)-T_E_NOSPC, "the next write is told");
+}
+
 // What another thread's flush leaves when its Rwrite has come: the attr dropped, then
 // the run retired. The bytes are the server's.
 static void run_lands(struct dev9p_priv *p, bool forgets) {
@@ -11934,7 +12035,7 @@ static long g_wbf_rc;
 
 enum wbf_call {
     WBF_FSYNC, WBF_APPEND, WBF_INSIDE,             // the holder's: a write inside the file
-    WBF_UNLOCK, WBF_TRUNCATE, WBF_RING, WBF_CLOSE,
+    WBF_UNLOCK, WBF_TRUNCATE, WBF_RING, WBF_CLOSE, WBF_FSTAT,
     WBF_PEER_FSYNC, WBF_PEER_WRITE,                // another open's, by its leg
     WBF_CALLS
 };
@@ -11952,6 +12053,7 @@ static void wbf_op(void *arg) {
     case WBF_TRUNCATE:   g_wbf_rc = dev9p.wstat_native(f, T_WSTAT_SIZE, 0, 0, 0, 0, NULL); break;
     case WBF_RING:       g_wbf_rc = dev9p_loom_register(f);                     break;
     case WBF_CLOSE:      g_wbf_rc = dev9p.fd_close(f, true);                    break;
+    case WBF_FSTAT:      { struct t_stat st; g_wbf_rc = dev9p.stat_landed(f, &st); break; }
     case WBF_PEER_FSYNC: g_wbf_rc = dev9p.fsync(g_wbf_peer, 0);                 break;
     case WBF_PEER_WRITE: g_wbf_rc = dev9p.write(g_wbf_peer, b, 256, 0);         break;
     case WBF_CALLS:      break;
@@ -12048,6 +12150,7 @@ void test_dev9p_wb_flush_wait_owes_the_run_it_met(void) {
         [WBF_TRUNCATE]   = { true,  0, "a truncate" },
         [WBF_RING]       = { true,  0, "a ring's registration" },
         [WBF_CLOSE]      = { true,  0, "the last descriptor's close" },
+        [WBF_FSTAT]      = { false, 0, "an fstat" },
         [WBF_PEER_FSYNC] = { false, 0, "another open's fsync" },
         [WBF_PEER_WRITE] = { true,  1, "another open's write" },
     };
@@ -12094,14 +12197,15 @@ void test_dev9p_wb_flush_wait_owes_the_run_it_met(void) {
 // A caught note ends the wait: the call answers EINTR and has applied nothing, and the
 // run stays held.
 void test_dev9p_wb_flush_wait_ends_for_a_caught_note(void) {
-    for (u32 i = 0; i < 2; i++) {
+    static const enum wbf_call calls[] = { WBF_FSYNC, WBF_APPEND, WBF_FSTAT };
+    for (u32 i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
         struct Spoor *root = NULL;
         struct Spoor *f = wbf_begin(&root, false);
         TEST_ASSERT(f != NULL, "a held run, and a flush of it in the air");
         struct dev9p_priv *fp = dev9p_priv_of(f);
         struct Proc *p = test_caught_proc(/*linux_pheno=*/true);
         struct test_caught_leg leg = test_caught_run(p, wbf_noted, NULL, wbf_peer_ends,
-                                                     WBF_ARG(i ? WBF_APPEND : WBF_FSYNC), false);
+                                                     WBF_ARG(calls[i]), false);
         u32 len  = fp->wb_len;
         u32 seen = g_twrite_seen;
         wbf_peer_ends(NULL);
